@@ -29,10 +29,14 @@ type protectedResponseMetadata struct {
 	Error   string      `json:"error"`
 }
 
+// protectedChunk 为一次正文轮询的回复。页面给每个响应块编号（从 0 起），Base 为 Data[0] 的编号；Data 为页面里全部还没被 Go 确认的块，
+// 所以 Done 时 Data 一定带着到结尾为止的全部数据。Missing 为页面里找不到这个请求的状态（页面已刷新或导航），与原先一样按流结束处理
 type protectedChunk struct {
-	Data  []string `json:"data"`
-	Done  bool     `json:"done"`
-	Error string   `json:"error"`
+	Base    int64    `json:"base"`
+	Data    []string `json:"data"`
+	Done    bool     `json:"done"`
+	Error   string   `json:"error"`
+	Missing bool     `json:"missing"`
 }
 
 // SendProtected 通过固定指纹 Camoufox 页面发送请求，保留原生 TLS、HTTP/2、请求头、Cookie 和页面指纹
@@ -60,8 +64,8 @@ func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers 
 	expression := fmt.Sprintf(`(() => {
   const id = %s;
   const requests = window.__aistudioProtectedRequests ||= new Map();
-  const state = {controller: new AbortController(), status: 0, headers: [], chunks: [], done: false, error: "", wake: null};
-  const notify = () => { const wake = state.wake; if (wake) { state.wake = null; wake(); } };
+  const state = {controller: new AbortController(), status: 0, headers: [], chunks: [], base: 0, done: false, error: "", waiters: new Set()};
+  const notify = () => { for (const wake of [...state.waiters]) wake(); };
   requests.set(id, state);
   (async () => {
     try {
@@ -79,7 +83,7 @@ func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers 
       const reader = response.body.getReader();
       for (;;) {
         const {value, done} = await reader.read();
-        while (state.chunks.length >= 8) {
+        while (state.chunks.length >= %d) {
           if (state.controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
           await new Promise(resolve => setTimeout(resolve, 5));
         }
@@ -99,7 +103,7 @@ func (worker *Worker) SendProtected(ctx context.Context, rawURL string, headers 
     }
   })();
   return true;
-})()`, encodedID, encodedURL, encodedHeaders, encodedBody)
+})()`, encodedID, encodedURL, encodedHeaders, encodedBody, protectedPageChunkLimit)
 	startCtx, cancelStart := context.WithTimeout(context.Background(), protectedStartTimeout)
 	_, err = client.evaluateBool(startCtx, contextID, expression)
 	cancelStart()
@@ -139,8 +143,9 @@ func (worker *Worker) waitProtectedHeaders(ctx context.Context, requestID string
   const state = window.__aistudioProtectedRequests.get(%s);
   if (state && state.status === 0 && !state.error && !state.done) {
     await new Promise((resolve) => {
-      const timer = setTimeout(() => { state.wake = null; resolve(); }, %d);
-      state.wake = () => { clearTimeout(timer); resolve(); };
+      const wake = () => { clearTimeout(timer); state.waiters.delete(wake); resolve(); };
+      const timer = setTimeout(wake, %d);
+      state.waiters.add(wake);
     });
   }
   return JSON.stringify({status: state.status, headers: state.headers, error: state.error});
@@ -294,6 +299,9 @@ type protectedResponseBody struct {
 	buffer []byte
 	done   bool
 	closed bool
+	// next 为已收下的响应块数，也就是下一块的编号：每次轮询把它带给页面，页面只删编号小于它的块（已确认），
+	// 被放弃的轮询（5 秒没等到回复，迟到的回复被丢弃）带走的块下一次轮询会原样再拿到
+	next int64
 	// lastProgress 为最近一次成功轮询的时间，用于判断浏览器是否长时间无响应
 	lastProgress time.Time
 	// pollInterval 为空轮询后的等待时间，收到数据时恢复到下限
@@ -313,7 +321,7 @@ func (body *protectedResponseBody) Read(target []byte) (int, error) {
 		if body.lastProgress.IsZero() {
 			body.lastProgress = time.Now()
 		}
-		chunk, err := body.worker.readProtectedChunk(body.requestID)
+		chunk, err := body.worker.readProtectedChunk(body.requestID, body.next)
 		if err != nil {
 			if body.worker.transientPollFailure(err, body.lastProgress) {
 				continue
@@ -322,17 +330,44 @@ func (body *protectedResponseBody) Read(target []byte) (int, error) {
 			return 0, errors.Join(err, body.worker.cancelProtectedRequest(body.requestID))
 		}
 		body.lastProgress = time.Now()
+		if chunk.Missing {
+			// 页面里找不到请求状态（页面已刷新或导航，状态随旧文档一起没了）：与原先一样按流结束处理，缓冲里已收下的数据照常交出
+			body.done = true
+			break
+		}
 		if chunk.Error != "" {
+			// 页面读流报错：与原先一样不交出同一次带回的数据、直接报错（首字前同账号重新生成的判定不变），并取消、删除页面里的请求
 			body.done = true
 			return 0, errors.Join(errors.New(chunk.Error), body.worker.cancelProtectedRequest(body.requestID))
 		}
-		for _, data := range chunk.Data {
+		// 页面只删 Go 确认过的块，回复总是从 next 开始；编号更小的是已收下的重发块（跳过），更大说明中间缺了块（不应出现），
+		// 出现就报错结束，不静默丢掉
+		if chunk.Base > body.next {
+			body.done = true
+			return 0, errors.Join(fmt.Errorf("浏览器响应块编号不连续：期望 %d，收到从 %d 开始", body.next, chunk.Base),
+				body.worker.cancelProtectedRequest(body.requestID))
+		}
+		for index, data := range chunk.Data {
+			if chunk.Base+int64(index) < body.next {
+				continue
+			}
 			body.buffer, err = base64.StdEncoding.AppendDecode(body.buffer, []byte(data))
 			if err != nil {
-				return 0, fmt.Errorf("解码浏览器响应块: %w", err)
+				// 解不开的块没有收下，下一次轮询还会原样交回，接着读会把这次已解码的部分再交出一遍：直接结束并取消页面里的请求，
+				// 这次带回的数据一律不交出（进入循环时缓冲是空的，里面只有这次带回的数据）
+				body.buffer = nil
+				body.done = true
+				return 0, errors.Join(fmt.Errorf("解码浏览器响应块: %w", err), body.worker.cancelProtectedRequest(body.requestID))
 			}
+			body.next++
 		}
-		body.done = chunk.Done
+		if chunk.Done {
+			// 页面读流已正常结束，这次回复带着到结尾为止的全部数据：在后台删除页面里的请求状态，不在这里等回复，
+			// 免得浏览器忙时拖慢结束（Close 此时直接返回）
+			body.done = true
+			go body.worker.releaseProtectedRequest(body.requestID)
+			break
+		}
 		if len(chunk.Data) > 0 || body.pollInterval == 0 {
 			body.pollInterval = protectedPollMin
 		}
@@ -371,25 +406,27 @@ func (body *protectedResponseBody) Close() error {
 	return body.worker.cancelProtectedRequest(body.requestID)
 }
 
-func (worker *Worker) readProtectedChunk(requestID string) (protectedChunk, error) {
+// readProtectedChunk 取页面里还没被确认的响应块。ack 为 Go 已收下的块数：页面先删掉编号小于 ack 的块，再返回其余全部；
+// 这次的回复丢了（命令超时被放弃）也不要紧，下一次带同样的 ack 会再拿到。页面不在这里删除请求状态：正常结束时
+// Go 收齐最后一块后由 releaseProtectedRequest 删除，读流报错、出错或取消时由 cancelProtectedRequest 删除
+func (worker *Worker) readProtectedChunk(requestID string, ack int64) (protectedChunk, error) {
 	encodedID, _ := json.Marshal(requestID)
 	// 长轮询：没有新数据时在页面里等到有数据、结束或超时才返回。原先每个进行中的请求
 	// 每 10～100ms 向浏览器发一条空命令，并发高时这些命令占满浏览器与本程序的 CPU，新请求生成 proof 也要排队
 	expression := fmt.Sprintf(`(async () => {
   const state = window.__aistudioProtectedRequests?.get(%s);
-  if (!state) return JSON.stringify({done: true});
+  if (!state) return JSON.stringify({missing: true});
+  const drop = Math.min(Math.max(%d - state.base, 0), state.chunks.length);
+  if (drop > 0) { state.chunks.splice(0, drop); state.base += drop; }
   if (state.chunks.length === 0 && !state.done) {
     await new Promise((resolve) => {
-      const timer = setTimeout(() => { state.wake = null; resolve(); }, %d);
-      state.wake = () => { clearTimeout(timer); resolve(); };
+      const wake = () => { clearTimeout(timer); state.waiters.delete(wake); resolve(); };
+      const timer = setTimeout(wake, %d);
+      state.waiters.add(wake);
     });
   }
-  const data = state.chunks.splice(0);
-  const done = state.done && state.chunks.length === 0;
-  const error = state.error;
-  if (done) window.__aistudioProtectedRequests.delete(%s);
-  return JSON.stringify({data, done, error});
-})()`, encodedID, protectedLongPollWait.Milliseconds(), encodedID)
+  return JSON.stringify({base: state.base, data: state.chunks, done: state.done, error: state.error});
+})()`, encodedID, ack, protectedLongPollWait.Milliseconds())
 	ctx, cancel := context.WithTimeout(context.Background(), protectedPollTimeout)
 	defer cancel()
 	value, err := worker.client.evaluateString(ctx, worker.contextID, expression)
@@ -422,18 +459,32 @@ func (worker *Worker) cancelProtectedRequest(requestID string) error {
 	return err
 }
 
+// releaseProtectedRequest 在 Go 收齐最后一块（页面读流正常结束）之后删除页面里的请求状态，复用 cancelProtectedRequest 的命令
+// （fetch 已结束，abort 不起作用），在后台执行、期限 2 秒。浏览器忙、2 秒没等到回复时命令仍会在页面执行；
+// 控制连接断开或页面换了文档时请求状态本来就随之没了。原先在带结束标记的那次轮询里删除，那次回复一丢，最后的数据就跟着丢了
+func (worker *Worker) releaseProtectedRequest(requestID string) {
+	_ = worker.cancelProtectedRequest(requestID)
+}
+
 const (
+	// protectedPageChunkLimit 为页面里还没被 Go 确认的响应块上限（含已经交出、等下一次轮询确认的）：到达上限时页面暂停读取，
+	// 由 HTTP/2 流控让上游等待。原先只数还没交出的块、上限 8；确认要晚一次轮询，上限翻倍，单位时间能交出的块数与原来相同
+	protectedPageChunkLimit = 16
 	// protectedStartTimeout 为让页面发起受保护请求的命令期限
 	protectedStartTimeout = 15 * time.Second
-	// protectedPollTimeout 为单次轮询命令的期限
-	protectedPollTimeout = 5 * time.Second
-	// protectedLongPollWait 为页面内长轮询的最长等待：有数据会立即返回，必须小于 protectedPollTimeout
-	protectedLongPollWait = time.Second
 	// protectedPollMin 与 protectedPollMax 为轮询间隔的下限与上限：有新数据时 10ms，连续空轮询逐步放宽到 100ms
 	protectedPollMin = 10 * time.Millisecond
 	protectedPollMax = 100 * time.Millisecond
 	// protectedStallLimit 为连续轮询失败的容忍时长：浏览器在这段时间内一直没有回应才判定请求失败
 	protectedStallLimit = 60 * time.Second
+)
+
+// protectedPollTimeout 与 protectedLongPollWait 为变量只是为了测试里调小（见 protected_ack_test.go），运行时不改
+var (
+	// protectedPollTimeout 为单次轮询命令的期限
+	protectedPollTimeout = 5 * time.Second
+	// protectedLongPollWait 为页面内长轮询的最长等待：有数据会立即返回，必须小于 protectedPollTimeout
+	protectedLongPollWait = time.Second
 )
 
 // transientPollFailure 判断轮询失败是否只是浏览器暂时繁忙：命令超时、控制连接仍然正常，

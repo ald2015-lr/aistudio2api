@@ -61,7 +61,7 @@ user 文本中的 YouTube 链接先转为 external media part，链接从文本�
 3. 在页面 bundle 的 `default_MakerSuite` 命名空间中定位调用 `.snapshot({` 且包含 `content` 的高层函数
 4. 填入唯一 bootstrap 提示词，为官网 `GenerateContent` 安装 `beforeRequestSent` 拦截并点击 Run
 5. 页面调用 snapshot 时保存 WAA service；请求进入拦截阶段后保存公共请求头，通过 `network.failRequest` 在浏览器内终止，并校验请求正文中的实际模型
-6. 每个请求先把提示词写入页面输入框（最多重试 5 秒直到页面值一致），再调用保存的 service 取 proof；受保护请求由页面原生 `fetch` 发送，响应经 BiDi 分块交回 Go
+6. 每个请求先把提示词写入页面输入框（最多重试 5 秒直到页面值一致），再调用保存的 service 取 proof；受保护请求由页面原生 `fetch` 发送，响应经 BiDi 分块交回 Go：页面给响应块编号，Go 每次轮询带上已收下的块数，页面只删已确认的块，单次轮询超时被放弃时数据留在页面里、下一次轮询原样再拿到
 
 - bootstrap 的 `GenerateContent` 在发往上游前终止，不产生生成用量；`TEMPORARY_CHAT=true` 同时关闭预热页的自动保存
 - 取消 Worker 启动会关闭 BiDi、终止 Camoufox 进程树并删除临时 profile；启动页面停在其他状态时返回包含当前 URL 的启动错误
