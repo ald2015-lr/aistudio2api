@@ -74,16 +74,26 @@ func TrailingAccountError(err error) bool {
 }
 
 // trailingAfterCall 判断 err 是上游在函数调用之后结束生成的错误，可以按 stop 正常结束：本服务自己的结束原因（工具约束违约、
-// 原生续写被拒改换号、命中停止序列、取消与期限）与 ctx 已结束时不算
+// 原生续写被拒改换号、命中停止序列、取消与期限）与 ctx 已结束时不算。
+//
+// 两帧之间读流出错（ProtocolEvidenceError.betweenFrames）照旧算：浏览器通道的这类错误原先被改写成 EOF（Build 的响应列表原先只写
+// “响应列表没有正常结束”、不带原错误）、按上游结束生成处理，
+// 保留原错误（stickyReadError）之后，错误链上可能带期限或取消（浏览器 60 秒没有回应、页面读流报错时取消命令也超时），
+// 不因此改判为本服务自己的结束，已交出函数调用的请求照旧按 stop 结束。本服务自己的期限与取消在 ctx 上，已在前面判过；
+// 帧中间或逗号之后的读流错误原先就是原文，照旧按错误链判断
 func trailingAfterCall(ctx context.Context, err error) bool {
 	if err == nil || ctx.Err() != nil {
 		return false
 	}
 	var violation *ToolContractError
 	var prefill *PrefillRetryError
+	var evidence *ProtocolEvidenceError
 	switch {
-	case errors.As(err, &violation), errors.As(err, &prefill), errors.Is(err, errStopSequenceMatched),
-		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+	case errors.As(err, &violation), errors.As(err, &prefill), errors.Is(err, errStopSequenceMatched):
+		return false
+	case errors.As(err, &evidence) && evidence.betweenFrames:
+		return true
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return false
 	}
 	return true

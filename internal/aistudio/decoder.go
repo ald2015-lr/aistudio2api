@@ -20,6 +20,11 @@ type ProtocolEvidenceError struct {
 	Raw    json.RawMessage
 	// Err 为导致解析失败的原始错误（如读取上游响应超时），保留错误链供重试判断使用
 	Err error
+	// betweenFrames 表示 Err 是落在两帧之间、先被 Decoder.More 读到的读流错误（GenerateContent 的 field 1 或根数组的结束括号之前，
+	// 见 decodeGenerateItems；Build 的响应列表、Interaction 的事件列表的结束括号之前，见 unterminatedListError）：More 把错误丢掉、
+	// 只返回 false，之后再读才拿到。浏览器通道的响应体出错后只报一次、之后报 io.EOF，没有 stickyReadError 之前这里一律是 EOF
+	// （Build 与 Interaction 原先不带原错误）；trailingAfterCall 据此按原来的口径判断（见 trailing.go）
+	betweenFrames bool
 }
 
 // PromptFeedbackError 表示上游拒绝当前输入且没有返回候选
@@ -143,76 +148,136 @@ func decodeJSONValue(raw []byte) (json.RawMessage, error) {
 	return value, nil
 }
 
-func decodeGenerateItems(source io.Reader, consume func(json.RawMessage) error) error {
+// streamBreakPlace 为解码 GenerateContent 流出错时进行到哪里（见 decodeGenerateItems）
+type streamBreakPlace int
+
+const (
+	// breakInside 为出错落在一个值的中间（帧或流尾读到一半），或者不是读流出错（JSON 语法错误、形状不符、流尾的上游错误等）
+	breakInside streamBreakPlace = iota
+	// breakBetween 为读流出错或提前结束落在两个值之间（两帧之间、field 1 或根数组的结束括号之前）：已经收到的帧都是完整的
+	breakBetween
+	// breakAfterRoot 为根数组已经闭合（结尾括号已收到）之后才读流出错
+	breakAfterRoot
+)
+
+// betweenValues 判断 JSON 解码器的错误是读流出错或提前结束、且落在两个值之间：不是 JSON 语法错误，缓冲里也没有读到一半的值
+// （剩下的只有空白）。Token 读不出下一个记号时缓冲里只有空白；Decode 出错时缓冲里是这个值已经收到的部分，逗号之后什么都没收到时为空
+// （干净结束时报 io.EOF，收到一部分时报 io.ErrUnexpectedEOF）。稀疏补全把待输出的字节交完才会交出底层的读错误，不会留在中间
+func betweenValues(decoder *json.Decoder, err error) bool {
+	var syntax *json.SyntaxError
+	if err == nil || errors.As(err, &syntax) {
+		return false
+	}
+	rest, _ := io.ReadAll(decoder.Buffered())
+	return len(bytes.TrimSpace(rest)) == 0
+}
+
+// breakAt 返回解码器出错的位置：落在两个值之间时为 place，否则为 breakInside
+func breakAt(decoder *json.Decoder, err error, place streamBreakPlace) streamBreakPlace {
+	if betweenValues(decoder, err) {
+		return place
+	}
+	return breakInside
+}
+
+// afterMoreError 为 Decoder.More 返回 false 之后、读 field 1 或根数组的结束括号时 Token 报的错误。两帧之间读流出错时 More 先读到错误、
+// 把它丢掉只返回 false，这里再读一次才拿到（底层正文包了 stickyReadError，拿到的是原错误；干净结束时为 io.EOF），记为 betweenFrames
+func afterMoreError(decoder *json.Decoder, path string, err error) (streamBreakPlace, error) {
+	place := breakAt(decoder, err, breakBetween)
+	return place, &ProtocolEvidenceError{
+		Method: "GenerateContent", Path: path, Detail: err.Error(), Err: err, betweenFrames: place == breakBetween,
+	}
+}
+
+// unterminatedListError 为 Build 的响应列表、Interaction 的事件列表读不到结束括号时的协议证据错误，detail 为原来的写法
+// （“响应列表没有正常结束”“事件列表没有正常结束”）。Decoder.More 返回 false 之后 Token 读出的错误多半是两个元素之间读流出错：
+// More 把错误丢掉，Token 再读才拿到（底层正文包了 stickyReadError，拿到的是原错误）。这时与 GenerateContent 的 afterMoreError 相同，
+// 写原错误、错误链上是原错误、记为 betweenFrames（Build 已交出函数调用时 trailingAfterCall 照旧按上游结束生成判断）；原先只写 detail、
+// 不带原错误，页面读流报错、BiDi 断开、浏览器无回应在账本与日志里都看不出来。干净结束（io.EOF）、JSON 语法错误（列表里出现 }）
+// 与读到的不是结束括号时照旧只写 detail、不带原错误
+func unterminatedListError(method string, decoder *json.Decoder, err error, detail string) *ProtocolEvidenceError {
+	var syntax *json.SyntaxError
+	if err == nil || err == io.EOF || errors.As(err, &syntax) {
+		return &ProtocolEvidenceError{Method: method, Path: "$[0]", Detail: detail}
+	}
+	return &ProtocolEvidenceError{Method: method, Path: "$[0]", Detail: err.Error(), Err: err, betweenFrames: betweenValues(decoder, err)}
+}
+
+// decodeGenerateItems 按网络顺序读取 GenerateContent 流 [[帧...], 流尾状态]，逐帧交给 consume。出错时另返回出错的位置（见 streamBreakPlace）：
+// 读流出错或提前结束落在两个值之间、或根数组已经闭合时，由 DecodeGenerateStream 判断回答是否已经完整
+func decodeGenerateItems(source io.Reader, consume func(json.RawMessage) error) (streamBreakPlace, error) {
 	decoder := json.NewDecoder(newSparseJSONReader(source))
 	decoder.UseNumber()
 	rootStart, err := decoder.Token()
 	if err != nil {
-		return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: err.Error(), Err: err}
+		return breakInside, &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: err.Error(), Err: err}
 	}
 	if delimiter, ok := rootStart.(json.Delim); !ok || delimiter != '[' {
-		return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: "根值不是数组"}
+		return breakInside, &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: "根值不是数组"}
 	}
 	if !decoder.More() {
-		return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: "根数组缺少 field 1"}
+		return breakInside, &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: "根数组缺少 field 1"}
 	}
 	fieldStart, err := decoder.Token()
 	if err != nil {
-		return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$[0]", Detail: err.Error(), Err: err}
+		return breakInside, &ProtocolEvidenceError{Method: "GenerateContent", Path: "$[0]", Detail: err.Error(), Err: err}
 	}
 	// field 1 为 null（[null,[code,message]] 这种只有流尾状态的形状）：没有帧，照常读取流尾，流尾是错误时交出上游错误，
 	// 否则由完成帧校验报“流结束前没有完成帧”（原先报“field 1 不是 repeated 数组”，丢掉了流尾的状态码）
 	if fieldStart != nil {
 		if delimiter, ok := fieldStart.(json.Delim); !ok || delimiter != '[' {
-			return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$[0]", Detail: "field 1 不是 repeated 数组"}
+			return breakInside, &ProtocolEvidenceError{Method: "GenerateContent", Path: "$[0]", Detail: "field 1 不是 repeated 数组"}
 		}
 		index := 0
 		for decoder.More() {
 			var raw json.RawMessage
 			if err := decoder.Decode(&raw); err != nil {
-				return &ProtocolEvidenceError{Method: "GenerateContent", Path: fmt.Sprintf("$[0][%d]", index), Detail: err.Error(), Err: err}
+				return breakAt(decoder, err, breakBetween),
+					&ProtocolEvidenceError{Method: "GenerateContent", Path: fmt.Sprintf("$[0][%d]", index), Detail: err.Error(), Err: err}
 			}
 			if err := consume(append(json.RawMessage(nil), raw...)); err != nil {
-				return err
+				return breakInside, err
 			}
 			index++
 		}
 		if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
 			if err != nil {
-				return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$[0]", Detail: err.Error(), Err: err}
+				return afterMoreError(decoder, "$[0]", err)
 			}
-			return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$[0]", Detail: "field 1 没有正常结束"}
+			return breakInside, &ProtocolEvidenceError{Method: "GenerateContent", Path: "$[0]", Detail: "field 1 没有正常结束"}
 		}
 	}
 	fieldIndex := 1
 	for decoder.More() {
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
-			return &ProtocolEvidenceError{Method: "GenerateContent", Path: fmt.Sprintf("$[%d]", fieldIndex), Detail: err.Error(), Err: err}
+			return breakAt(decoder, err, breakBetween),
+				&ProtocolEvidenceError{Method: "GenerateContent", Path: fmt.Sprintf("$[%d]", fieldIndex), Detail: err.Error(), Err: err}
 		}
 		// 流尾 google.rpc 状态 [[...帧], [code, message, details]]：code 不为 0 时按状态码返回上游错误（429 冷却换号、5xx 重试、
 		// 400 按请求错误）。原先跳过，最后都成了“流结束前没有完成帧”。完成帧之后的流尾错误同样返回，先于完成帧校验
 		if fieldIndex == 1 {
 			if err := playgroundTrailerError(raw); err != nil {
-				return err
+				return breakInside, err
 			}
 		}
 		fieldIndex++
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
 		if err != nil {
-			return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: err.Error(), Err: err}
+			return afterMoreError(decoder, "$", err)
 		}
-		return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: "根数组没有正常结束"}
+		return breakInside, &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: "根数组没有正常结束"}
 	}
 	var extra json.RawMessage
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
-			return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: "响应后存在第二个根值", Raw: extra}
+			return breakInside, &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: "响应后存在第二个根值", Raw: extra}
 		}
-		return &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: err.Error(), Err: err}
+		// 根数组已经闭合之后读流出错（如浏览器在 HTTP/2 流结束之前断开）：根数组后面只有空白时按完成处理，见 DecodeGenerateStream
+		return breakAt(decoder, err, breakAfterRoot), &ProtocolEvidenceError{Method: "GenerateContent", Path: "$", Detail: err.Error(), Err: err}
 	}
-	return nil
+	return breakInside, nil
 }
 
 // trailerError 解码流式响应列表之后的 google.rpc 状态 [code, message, details]：code 为 0 时返回 nil，否则按状态码换算的 HTTP 状态

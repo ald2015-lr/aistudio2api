@@ -712,6 +712,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if !build {
 		guard = newToolGuard(contract)
 	}
+	// breaks 暂存当前这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go 的 streamBreakNotes）：重新生成时清空，
+	// 请求按正常完成结束时写出，以错误结束时丢弃。发送与 long- 续写各轮的上下文都从 ctx 派生，settleStreamBreak 经它暂存
+	breaks := &streamBreakNotes{}
+	ctx = contextWithStreamBreakNotes(ctx, breaks)
 	// source 为整理成线格式之前的请求：改回补用户消息与因结束原因换输入都在它上面改，再按第一次发送的步骤重建
 	// （因工具约束重新生成时另把工具要求写得更明确，见 rebuild）
 	source := request
@@ -898,7 +902,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		regenerations := regenerationBudgetFrom(ctx)
 		var err error
 		for {
-			reader := &streamReadFailure{source: observeStreamActivity(ctx, response.Body)}
+			reader := &streamReadFailure{source: streamSource(ctx, response.Body)}
 			err = decodeStream(reader, emit)
 			if violation := guard.violation(err, finish); violation != nil {
 				// 工具约束未满足：还没交出事件时同账号重新生成（工具要求写得更明确），否则以 *ToolContractError 结束（扣住的事件不交出）
@@ -982,8 +986,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			stopClose()
 			_ = response.Body.Close()
 			// 只交出最后一次的用量与结束事件；输出与停止序列从头计（停止序列暂存的正文属于丢弃的这次，没有交出过），
-			// 工具约束的核对从头计（扣住的事件属于丢弃的这次）
+			// 工具约束的核对从头计（扣住的事件属于丢弃的这次）；丢弃的这次暂存的读流中断 WARN 不写
 			usage, usageModel, finish = nil, "", nil
+			breaks.reset()
 			output = generatedOutputParts{}
 			guard.reset()
 			matcher = newStopSequenceMatcher(request.Config.StopSequences)
@@ -1017,6 +1022,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			case <-ctx.Done():
 				return
 			}
+			// 命中停止序列同样是正常完成：long- 续写前面各轮回答已经完整之后的读流中断照常写 WARN
+			breaks.flush(ctx)
 			_ = send(Event{Kind: EventFinish, FinishReason: "stop_sequence", StopSequence: matchedStopSequence})
 			return
 		}
@@ -1045,6 +1052,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			return
 		}
+		// 请求按正常完成结束（交出的就是最后这次尝试）：写出这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go）
+		breaks.flush(ctx)
 		if calledFunction && finish != nil {
 			// 内容策略类结束原因、long- 续写后续轮次失败同样按 stop 结束，原因挂在结束事件上
 			finishAfterCall(finish, trailing)
@@ -1131,17 +1140,27 @@ func (c *Client) sendPlayground(
 		if err := DecodeGenerateStream(source, decoder, emit); err != nil {
 			return err
 		}
-		return decoder.End()
+		if err := decoder.End(); err != nil {
+			return err
+		}
+		// 回答已经完整之后读流中断、按正常完成处理的：记下一行 WARN，Generate 在请求按正常完成结束时写出（本服务自己结束了请求时
+		// 交回原错误，见 stream_break.go）
+		return settleStreamBreak(ctx, decoder.streamBreak, 0)
 	}, nil
 }
 
 // DecodeGenerateStream 按网络到达顺序解码 GenerateContent repeated 帧。流正常结束（流尾不是错误）时，只出现过读不出的结束原因的流在最后
-// 按 unspecified 结束（见 FrameDecoder.flushPendingFinish）
+// 按 unspecified 结束（见 FrameDecoder.flushPendingFinish）。回答已经完整之后才读流中断（完成帧已经收到，之后根数组已经闭合、或在两个值之间
+// 读流出错或提前结束，见 stream_break.go）时同样按正常结束返回 nil，原错误记在 decoder.streamBreak，由调用方经 settleStreamBreak 写 WARN
 func DecodeGenerateStream(source io.Reader, decoder *FrameDecoder, emit func(Event) error) error {
-	if err := decodeGenerateItems(source, func(raw json.RawMessage) error {
+	place, err := decodeGenerateItems(source, func(raw json.RawMessage) error {
+		finished := decoder.finished
 		events, err := decoder.Decode(raw)
 		if err != nil {
 			return err
+		}
+		if finished && len(events) > 0 {
+			decoder.outputAfterFinish = true
 		}
 		for _, event := range events {
 			if err := emit(event); err != nil {
@@ -1149,8 +1168,18 @@ func DecodeGenerateStream(source io.Reader, decoder *FrameDecoder, emit func(Eve
 			}
 		}
 		return nil
-	}); err != nil {
-		return err
+	})
+	if err != nil {
+		switch {
+		case place == breakAfterRoot && (decoder.finished || decoder.pendingFinish):
+			// 根数组已经闭合，流尾也已经读完、不是错误：与正常结束相同（只出现过读不出的结束原因的，与干净结束一样按 unspecified 结束）。
+			// 没有完成帧时照旧交出原错误（协议位置 $: <原错误>，错误链上是原错误），不换成“流结束前没有完成帧”
+			decoder.streamBreak = newStreamBreak(gcMethod, "根数组结束之后", err)
+		case place == breakBetween && decoder.finished && !decoder.outputAfterFinish:
+			decoder.streamBreak = newStreamBreak(gcMethod, "完成帧之后", err)
+		default:
+			return err
+		}
 	}
 	for _, event := range decoder.flushPendingFinish() {
 		if err := emit(event); err != nil {

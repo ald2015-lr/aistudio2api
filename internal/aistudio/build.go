@@ -791,7 +791,8 @@ func DecodeBuildStream(source io.Reader, decoder *BuildStreamDecoder, emit func(
 		}
 	}
 	if token, err := stream.Token(); err != nil || token != json.Delim(']') {
-		return &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$[0]", Detail: "响应列表没有正常结束"}
+		// 两块之间读流出错时写原错误（见 unterminatedListError），干净结束照旧只写“响应列表没有正常结束”
+		return unterminatedListError(buildProxyStreamedMethod, stream, err, "响应列表没有正常结束")
 	}
 	for stream.More() {
 		var raw json.RawMessage

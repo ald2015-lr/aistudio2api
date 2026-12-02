@@ -592,7 +592,7 @@ func (c *Client) decodeLongRounds(
 			stopClose()
 			return body.Close()
 		})
-		source = observeStreamActivity(roundCtx, body)
+		source = streamSource(roundCtx, body)
 	}
 	for round := 0; ; round++ {
 		decoder := NewFrameDecoder()
@@ -692,6 +692,11 @@ func (c *Client) decodeLongRounds(
 		}
 		if err == nil {
 			err = decoder.End()
+		}
+		if err == nil {
+			// 这一轮的回答已经完整之后才读流中断（见 stream_break.go）：与普通请求一样按这一轮正常结束，写一行 WARN；
+			// 这一轮被生成服务结束或请求已结束时交回原错误，照下面这一轮失败的规则处理
+			err = settleStreamBreak(roundCtx, decoder.streamBreak, round+1)
 		}
 		if err != nil {
 			if round == 0 || emitFailed || ctx.Err() != nil {

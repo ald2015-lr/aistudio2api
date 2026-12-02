@@ -23,6 +23,15 @@
 #   AI Studio stream closed before finish  上游在结束帧之前断流
 #   只有 context deadline exceeded 本身   旧版本的整段 REQUEST_TIMEOUT（或计数、视频、转写请求）；带 "AI Studio … 协议位置"
 #                                        或 "BiDi … 等待回复超时" 的是上游或浏览器链路超时，归到上游断流，不是本服务期限
+#   AI Studio … 协议位置 $[0]: <原错误>   上游流或浏览器取数在两帧之间断开（GenerateContent、Interaction 的事件列表、Build 的响应列表）。
+#                                        原错误为 TypeError / NetworkError / AbortError（页面 fetch 读流报错）、BiDi 连接已断开、
+#                                        BiDi … 等待回复超时或 context deadline exceeded（浏览器 60 秒没有回应）、BiDi … 失败 /
+#                                        页面表达式异常 / 浏览器响应块编号不连续 / 解码或解析浏览器响应块（浏览器取数本身出错）、
+#                                        EOF（上游干净收流）；旧版本帧间的这些都写成 $[0]: EOF（Interaction、Build 写成“…没有正常结束”），
+#                                        分不开。按原错误的开头分：Camoufox 退出的 "BiDi 连接已断开: … 最近输出=…TypeError…" 归浏览器
+#                                        连接断开；带 "BiDi … 等待回复超时" 的（含页面读流报错时取消命令也超时）先归浏览器链路超时
+# 回答已经完整之后才读流中断的请求按正常完成记录，不算截断：请求按正常完成结束时请求时间线有一行 WARN
+# "回答已完整，之后读流中断，按正常完成 | …"（被同账号重新生成放弃的尝试不写），第 4 段统计
 #
 # 用法（放在程序目录的 tools/ 下运行，或用 APP_DIR 指定程序目录）：
 #   bash tools/diag_regen.sh
@@ -402,6 +411,37 @@ def strip_reason(text):
     return INTERACTION_REASON_RE.sub(r"\1", text or "")
 
 
+# ---------- 帧间读流中断的来源（aistudio stickyReadError 写原文之后） ----------
+def proto_cause(error):
+    # aistudio/decoder.go ProtocolEvidenceError "AI Studio <方法> 协议位置 <位置>: <原错误>" 里位置之后的原错误（含之后各行），
+    # 不是这个形状时为空串
+    match = re.search(r"协议位置 \S+: (.*)", error or "", re.S)
+    return match.group(1).strip() if match else ""
+
+
+def browser_break_kind(cause):
+    # 按原错误的开头判断帧间读流中断的来源："conn" 浏览器连接断开、"read" 浏览器读流报错、"browser" 浏览器取数出错、
+    # "stall" 浏览器无回应，都不是时为空串。cause 为 proto_cause 取出的原错误，或 "回答已完整，之后读流中断" 这一行的 原错误=
+    # （多行以 " / " 连接）。先看开头是不是 "BiDi 连接已断开"：Camoufox 自行退出时这一行带着最近输出（camoufoxnative/browser_exit.go，
+    # 以 ⏎ 分隔），里面常有 Firefox 的 "JavaScript error: … TypeError: …"，不能按全文先匹配 TypeError。页面读流报错（camoufoxnative
+    # 页面状态的 error，String(error)）以 JS 错误名开头（TypeError、AbortError 等）；errors.Join 合并的取消命令结果在之后各行
+    low = (cause or "").strip().lower()
+    head = re.split(r"\n| / ", low, maxsplit=1)[0]
+    if head.startswith("bidi ") and "连接已断开" in head:
+        return "conn"
+    if re.match(r"[a-z]*error\b", head) or (
+            not head.startswith("bidi ") and re.search(r"typeerror|networkerror|aborterror|network error", head)):
+        return "read"
+    # 浏览器取数本身出错（camoufoxnative protectedResponseBody 同样只报一次、之后报 EOF，旧版本也写成 $[0]: EOF）：BiDi 命令失败
+    # （bidiCommandError "BiDi <方法> 失败: {…}"，浏览器上下文被销毁或导航时出现）、页面表达式异常、响应块编号不连续、解码或解析响应块。
+    # 按第一行判断，先于下面按全文匹配的“等待回复超时”（取消命令也超时的在之后各行）
+    if (head.startswith("bidi ") and "失败" in head) or re.match(r"(页面表达式异常|浏览器响应块编号不连续|解码浏览器响应块|解析浏览器响应块)", head):
+        return "browser"
+    if "等待回复超时" in low or "deadline exceeded" in low or "没有回应" in low:
+        return "stall"
+    return ""
+
+
 # ---------- 结束原因分类（文案均已在代码里核实，见每条注释） ----------
 def end_class(row):
     state, status, error = row["state"], row["status"], strip_reason(strip_page(row["error"]))
@@ -455,7 +495,8 @@ def end_class(row):
     if "协议错误码 4:" in error or "deadline expired" in low or "deadline_exceeded" in low:
         return "Google 侧期限（协议错误码 4：Deadline expired before operation could complete.）", "upstream_deadline"
     # 浏览器链路超时（camoufoxnative/bidi.go："BiDi <方法> 等待回复超时: context deadline exceeded"）：满足 DeadlineExceeded（504），
-    # 但不是本服务期限，必须先于下面的 context deadline exceeded 判断
+    # 但不是本服务期限，必须先于下面的 context deadline exceeded 判断。页面读流报错或取数出错时取消命令也超时的（errors.Join 合并，
+    # 第一行 TypeError…、下一行 BiDi … 等待回复超时，对外同样 504）也归在这里
     if "bidi " in low and "等待回复超时" in error:
         return "浏览器链路超时（BiDi 等待回复超时）", "proto_break"
     # 没有本服务前缀的 ctx 到期：旧版本 dataRequestContext 的整段 REQUEST_TIMEOUT（含流式输出），或计数、视频、转写等其他数据请求。
@@ -469,12 +510,25 @@ def end_class(row):
         return "上游流没有结束帧就关闭（stream closed before finish）", "stream_closed"
     if "stream closed before first event" in low:
         return "首事件前上游流关闭", "stream_closed"
-    # aistudio/decoder.go ProtocolEvidenceError："AI Studio <方法> 协议位置 $[…]: <读取错误>"：上游途中断开也可能报成协议错误；
-    # 读取错误为 context deadline exceeded 时是浏览器连续 60 秒没有回应（上游链路超时，不是本服务期限）。
-    # 断流落在两个元素之间（逗号之前）时读取错误被吞掉，只报“…没有正常结束”（Build 的响应列表、Playground 的 field 1 与根数组、
-    # Interactions 的事件列表），同样是中途断开
+    # aistudio/decoder.go ProtocolEvidenceError："AI Studio <方法> 协议位置 $[…]: <读取错误>"：上游途中断开也可能报成协议错误。
+    # 两帧之间的读取错误现在写原文（aistudio stickyReadError；旧版本被 JSON 解码器吞掉，一律写成 $[0]: EOF），按原错误的开头分（browser_break_kind）：
+    #   BiDi 连接已断开                            浏览器控制连接断开或 Camoufox 退出（先判：退出时的最近输出里常带 TypeError）
+    #   TypeError / NetworkError / AbortError     浏览器读流报错（页面 fetch 读响应体出错，camoufoxnative 页面状态的 error）
+    #   context deadline exceeded / 没有回应        浏览器连续 60 秒没有回应（上游链路超时，不是本服务期限；"BiDi … 等待回复超时" 在上面已归类）
+    #   BiDi … 失败 / 页面表达式异常 / 响应块出错     浏览器取数本身出错（BiDi 命令失败、页面里的表达式出错、响应块编号不连续或解不开）
+    # Build 的响应列表、Interactions 的事件列表在两个元素之间断开时现在同样写原文；旧版本只报“…没有正常结束”，同样是中途断开。
+    # WAA_BACKEND=go 的 HTTP/2 正文出错写 "stream error: …"、"http2: …" 等，同样是中途断开
     if "协议位置" in error:
-        if re.search(r"eof|reset|closed|broken pipe|timeout|deadline|i/o|connection|没有正常结束", low):
+        kind = browser_break_kind(proto_cause(error))
+        if kind == "conn":
+            return "浏览器连接断开（BiDi 连接已断开，报为协议错误）", "proto_break"
+        if kind == "read":
+            return "浏览器读流报错（页面 fetch 读响应体出错，报为协议错误）", "proto_break"
+        if kind == "browser":
+            return "浏览器取数出错（BiDi 命令失败、页面表达式异常或响应块出错，报为协议错误）", "proto_break"
+        if kind == "stall":
+            return "浏览器无回应（取数 60 秒没有回应，报为协议错误）", "proto_break"
+        if re.search(r"eof|reset|closed|broken pipe|timeout|deadline|i/o|connection|stream error|http2|没有正常结束", low):
             return "上游流中途断开（报为协议错误）", "proto_break"
         return "上游协议解析错误·" + short_text(error, 40), "proto"
     if status == 429 or "HTTP 429" in error:
@@ -503,10 +557,19 @@ def attempt_class(error):
         return "Google 侧期限（协议错误码 4）"
     if re.search(r"HTTP 5\d\d", error):
         return "5xx 上游错误"
+    # 帧间读流错误写原文之后（aistudio stickyReadError）：原错误以 TypeError 等开头的是页面 fetch 读响应体出错，取消命令的结果
+    # （errors.Join 合并，可能是 BiDi … 等待回复超时）在之后各行，先于下面的 bidi 判断
+    if "协议位置" in error and browser_break_kind(proto_cause(error)) == "read":
+        return "浏览器读流报错"
+    # 浏览器取数本身出错（页面表达式异常、响应块编号不连续或解不开；BiDi … 失败 下面按 bidi 同样归到这里）
+    if "协议位置" in error and browser_break_kind(proto_cause(error)) == "browser":
+        return "浏览器/Worker 失败"
     # BiDi 等待回复超时（"BiDi <方法> 等待回复超时: context deadline exceeded"）与浏览器连接断开带 deadline 也不是超时，先于"超时"判断；
     # 协议位置不能整体提前：首事件超时或期限取消的尝试也可能报成协议位置
     if "bidi" in lower or "closed network" in lower:
         return "浏览器/Worker 失败"
+    if re.search(r"typeerror|networkerror|aborterror|network error", lower):
+        return "浏览器读流报错"
     if "首事件超时" in error or "deadline exceeded" in lower:
         return "超时"
     if "协议位置" in error:
@@ -1399,7 +1462,7 @@ else:
         for key in ("本服务首事件前期限", "本服务首事件后空闲期限", "本服务扣住期间空闲期限", "本服务总时长上限", "停在 换号退避",
                     "协议错误码 4", "stream closed before finish",
                     "stream closed before first event", "context deadline exceeded", "Deadline expired", "后请求超时", "后请求已取消",
-                    "协议位置", "context canceled"):
+                    "协议位置", "context canceled", "TypeError", "BiDi 连接已断开", "等待回复超时"):
             if key.lower() in error.lower():
                 texts[key] += 1
     print(f"  账本 error 文案命中：{top(texts, 12) if texts else '无'}")
@@ -1410,6 +1473,29 @@ else:
           "（状态 504、没有首事件且耗时到了 REQUEST_TIMEOUT 的除外：旧版本在换号退避中到期的文本）；stream closed before finish = 上游断流；"
           "interaction failed 后面接的上游原因不计入命中；"
           "客户端看到的 504 文案都相同（api/official_errors.go；停在换号退避、限流换号前等待的照旧按上一次的错误返回）")
+    # aistudio/stream_break.go streamBreakNote：回答已经完整之后才读流中断、按正常完成处理（请求记 completed，不算截断）
+    breaks = [e for row in window_rows for e in progress.get(row["id"], []) if e["msg"].startswith("回答已完整，之后读流中断，按正常完成")]
+    if breaks:
+        def break_cause(entry):
+            # 按原错误的开头分（browser_break_kind）：Camoufox 退出的 "BiDi 连接已断开: … 最近输出=…TypeError…" 归 BiDi 连接已断开
+            cause = fields(entry["msg"]).get("原错误", "")
+            kind = browser_break_kind(cause)
+            if kind == "conn":
+                return "BiDi 连接已断开"
+            if kind == "read":
+                return "浏览器读流报错"
+            if kind == "browser":
+                return "浏览器取数出错"
+            if kind == "stall":
+                return "浏览器无回应"
+            if cause == "EOF":
+                return "干净结束（EOF）"
+            return "其他·" + short_text(cause, 30)
+        print(f"  \"回答已完整，之后读流中断，按正常完成\"（WARN，请求按正常完成结束时才写，不算截断）：{len(breaks)} 条；"
+              f"情形 {top(collections.Counter(fields(e['msg']).get('情形', '?') for e in breaks), 3)}；"
+              f"原错误 {top(collections.Counter(break_cause(e) for e in breaks), 5)}")
+    else:
+        print("  \"回答已完整，之后读流中断，按正常完成\"：无")
     finished_cancel = [row for row in window_rows if row["kind"] == "cancel"]
     print(f"  \"请求已取消\"（request.finished WARN，app/request_logging.go requestOutcome）：{len(finished_cancel)}")
     if quota_after_output:

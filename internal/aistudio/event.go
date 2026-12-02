@@ -39,6 +39,11 @@ type FrameDecoder struct {
 	// generation 为本流保留的那条生成的标记（帧索引 4 的 [id, 序号] 中 id 的原文）：上游偶尔在同一个流里交错发出两条独立生成，
 	// 只保留第一条出现候选帧（候选不为空）的生成，其他标记的帧整帧丢弃（见 generationMarker）。空串表示还没有出现带标记的候选帧
 	generation string
+	// outputAfterFinish 表示完成帧之后的帧又交出了事件（正文、工具调用、来源等）：回答在完成帧时还没有完整，之后读流中断不按完成处理
+	outputAfterFinish bool
+	// streamBreak 为回答已经完整之后读流中断、按正常完成处理的那一次（见 stream_break.go）：DecodeGenerateStream 记下，
+	// 调用方在完成帧校验之后经 settleStreamBreak 写 WARN
+	streamBreak *streamBreak
 }
 
 // gcMethod 为 Playground GenerateContent 写进协议证据与容错日志的方法名

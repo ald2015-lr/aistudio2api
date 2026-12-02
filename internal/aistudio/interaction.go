@@ -472,9 +472,13 @@ func (c *Client) generateInteraction(ctx context.Context, request GenerateReques
 				return ctx.Err()
 			}
 		}
-		err := decodeInteractionStream(observeStreamActivity(ctx, response.Body), send, decodeToleranceFrom(ctx), func() *Usage {
+		brk, err := decodeInteractionStreamBreak(streamSource(ctx, response.Body), send, decodeToleranceFrom(ctx), func() *Usage {
 			return localCompleteUsage(request, output)
 		})
+		if err == nil {
+			// 最终 interaction 已经交出之后才读流中断：按正常完成处理并写一行 WARN（本服务自己结束了请求时交回原错误，见 stream_break.go）
+			err = settleStreamBreak(ctx, brk, 0)
+		}
 		if closeErr := response.Body.Close(); err == nil && ctx.Err() == nil {
 			err = closeErr
 		}
@@ -512,60 +516,93 @@ func DecodeInteractionStream(source io.Reader, emit func(Event) error) error {
 }
 
 // decodeInteractionStream 为 DecodeInteractionStream 的实现，容错写进 tolerance（见 decode_tolerance.go）。estimate 返回本地估算的用量：
-// 最终 interaction 带着用量却读不出、或最终 interaction 为空时用它代替（generateInteraction 按已交出的正文与思考估算）；为 nil 时丢掉用量
+// 最终 interaction 带着用量却读不出、或最终 interaction 为空时用它代替（generateInteraction 按已交出的正文与思考估算）；为 nil 时丢掉用量。
+// 最终 interaction 之后的读流中断按正常结束返回 nil（不写 WARN；generateInteraction 经 decodeInteractionStreamBreak 写）
 func decodeInteractionStream(source io.Reader, emit func(Event) error, tolerance *decodeTolerance, estimate func() *Usage) error {
+	_, err := decodeInteractionStreamBreak(source, emit, tolerance, estimate)
+	return err
+}
+
+// decodeInteractionStreamBreak 与 decodeInteractionStream 相同，另返回按正常结束处理的读流中断（没有时为 nil）：最终 interaction 已经交出、
+// 之后没有再交出内容，在两个事件之间或事件列表的结束括号之前读流出错或提前结束（见 stream_break.go）。事件列表结束之后的读流出错原先就不报错
+// （流尾读不到时 More 返回假，按没有流尾处理）
+func decodeInteractionStreamBreak(
+	source io.Reader, emit func(Event) error, tolerance *decodeTolerance, estimate func() *Usage,
+) (*streamBreak, error) {
 	decoder := json.NewDecoder(newSparseJSONReader(source))
 	decoder.UseNumber()
 	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
-		return &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$", Detail: "根值不是数组"}
+		return nil, &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$", Detail: "根值不是数组"}
 	}
 	if !decoder.More() {
-		return &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$", Detail: "根数组缺少事件列表"}
+		return nil, &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$", Detail: "根数组缺少事件列表"}
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim('[') {
-		return &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$[0]", Detail: "事件列表不是数组"}
+		return nil, &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$[0]", Detail: "事件列表不是数组"}
 	}
 	finished := false
+	// outputAfterFinal 表示最终 interaction 之后的事件又交出了内容：回答在最终 interaction 时还没有完整，之后读流中断不按完成处理
+	outputAfterFinal := false
 	// delivered 表示已经交出过正文或媒体：最终状态读不出时据此决定按 other 结束还是报错
 	delivered := false
 	track := func(event Event) error {
+		if finished {
+			outputAfterFinal = true
+		}
 		if event.Kind == EventMedia || event.Kind == EventText && event.Text != "" {
 			delivered = true
 		}
 		return emit(event)
 	}
+	// completed 判断最终 interaction 已经交出、之后读流出错或提前结束落在两个事件之间（见 stream_break.go）：按正常结束处理
+	completed := func(err error, path string, evidence error) *streamBreak {
+		if !finished || outputAfterFinal || !betweenValues(decoder, err) {
+			return nil
+		}
+		return &streamBreak{method: interactionMethod, after: "最终 interaction 之后", path: path, cause: err, err: evidence}
+	}
 	for index := 0; decoder.More(); index++ {
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
-			return &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: fmt.Sprintf("$[0][%d]", index), Detail: err.Error(), Err: err}
+			path := fmt.Sprintf("$[0][%d]", index)
+			evidence := &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: path, Detail: err.Error(), Err: err}
+			if brk := completed(err, path, evidence); brk != nil {
+				return brk, nil
+			}
+			return nil, evidence
 		}
 		done, err := decodeInteractionEvent(raw, track, tolerance, delivered, estimate)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		finished = finished || done
 	}
 	if token, err := decoder.Token(); err != nil || token != json.Delim(']') {
-		return &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$[0]", Detail: "事件列表没有正常结束"}
+		// 两个事件之间读流出错时写原错误（见 unterminatedListError），干净结束照旧只写“事件列表没有正常结束”
+		evidence := unterminatedListError(interactionMethod, decoder, err, "事件列表没有正常结束")
+		if brk := completed(err, "$[0]", evidence); brk != nil {
+			return brk, nil
+		}
+		return nil, evidence
 	}
 	trailing := make([]json.RawMessage, 0, 3)
 	for decoder.More() {
 		var raw json.RawMessage
 		if err := decoder.Decode(&raw); err != nil {
-			return &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$", Detail: err.Error(), Err: err}
+			return nil, &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$", Detail: err.Error(), Err: err}
 		}
 		trailing = append(trailing, raw)
 	}
 	if len(trailing) > 0 {
 		// 流尾 field 2 为 google.rpc.Status：[code, message, details]；为 null、[] 或状态码为 null 时按 0（成功），与 Build 代理共用 trailerError
 		if err := trailerError(interactionMethod, trailing[0], tolerance); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if !finished {
-		return &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$", Detail: "流结束前没有最终 interaction"}
+		return nil, &ProtocolEvidenceError{Method: "CreateInteractionStream", Path: "$", Detail: "流结束前没有最终 interaction"}
 	}
-	return nil
+	return nil, nil
 }
 
 // decodeInteractionEvent 解码单个流事件，返回是否为最终 interaction。最终状态 2、3 按 stop 结束，6 按 max_tokens 结束，4、5 为失败与取消
