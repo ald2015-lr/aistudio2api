@@ -23,6 +23,12 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
+// closeRuntimeHooks 为关闭运行时（newRuntime 返回的 closeRuntime）的测试钩子，只给包内测试用，生产为空：beforeWorkersClose 在关闭 Worker
+// 之前调用，测试据此断言登记表与模型目录缓存在关闭 Worker 之前已经落盘（被强杀时不丢）
+var closeRuntimeHooks struct {
+	beforeWorkersClose atomic.Pointer[func()]
+}
+
 // newRuntime 装配单个生成服务实例
 func newRuntime(
 	launchCtx context.Context,
@@ -154,11 +160,17 @@ func newRuntime(
 	service.permissionDenied = openPermissionDeniedRegistry(store.PrimaryDirectory(), requests)
 	// 组织停用 AI Studio 的账户（见 org_disabled.go）：登记表跨重启保留，载入账户池后恢复标记，重启后仍不参与调度
 	service.orgDisabled = openOrgDisabledRegistry(store.PrimaryDirectory(), requests)
-	// 续签换掉登录签名 Cookie 时在提交处更新两张登记表记下的登录签名，不当作重新上传（见 authRuntimeRefresher.renewed）
-	refresher.renewed = service.noteLoginIdentity
+	// 重启或更新后仍是需要登录的账户（见 auth_required.go）：登记表跨重启保留，模型目录缓存恢复之后按记录恢复
+	service.authRequired = openAuthRequiredRegistry(store.PrimaryDirectory(), requests)
+	// 需要登录记录到了复核时间时低速启动浏览器只判定登录（见 auth_review.go），服务进入运行后与 keepWarm 一起开始
+	service.authReview = newAuthReview(service)
+	// 续签换掉登录签名 Cookie 时在提交处更新各登记表记下的登录签名，不当作重新上传，并按续签成功清除需要登录记录（见 authRuntimeRefresher.renewed）
+	refresher.renewed = service.noteRenewed
 	// 服务停止期间替换了认证文件或删除了账户目录：账户池与登记表都载入后对照一次（账户目录扫描第一次看到的文件只记作基准）；
 	// 按登录签名清除了登记的账户在新账户自动处理队列建好后加入验证（见 reconcileAuthFiles）
 	reconciled := append(service.reconcilePermissionDenied(), service.reconcileOrgDisabled()...)
+	// 单模型 403 冷却的递增档位随登记保存（见 permissionDeniedLevel）：对账之后种回，重启后冷却到期再 403 时接着升档、不从第 1 档重新计
+	service.seedForbiddenLevels(time.Now())
 	// 按登记整理需要验证账号的暂停（见 reconcileVerifyRequiredPauses）：只在一个模型上要求验证的账户把整户暂停改为只暂停这个模型，
 	// 两个及以上模型、还没有暂停的补写整户暂停。要在对照之后（认证文件已更新的账户先清除登记）、首次预热之前，免得预热为它们冷启动 Worker
 	// 只为再吃一次 403，也免得只在一个模型上要求验证的账户的 Worker 被当成整户暂停释放
@@ -178,6 +190,10 @@ func newRuntime(
 	// 后台只低速刷新缺失与过期的账户（见 catalog_cache.go、catalog_sync.go）。要在账户目录扫描与新账户处理开始之前
 	catalogCache := openCatalogCache(catalogCacheDir, requests)
 	service.catalogSync.attach(catalogCache, catalogCache.restore(pool, client, pool.BuildEnabled()))
+	// 按需要登录记录恢复（见 restoreAuthRequired）：重启前浏览器停在登录页的账户挂上保持、仍不可调度；接口证据等疑似停放，冷启动与选号排在最后。
+	// 装上这个修复的那一次重启就生效：旧版本目录缓存里的需要登录记录（ar）迁入为停放的疑似；模型目录缓存最后是旧版本写的（回退旧版本
+	// 一段时间后再升级）时，需要重新登录的记录降为停放的疑似、交给后台复核。要在首次预热之前
+	restoreSummary := service.restoreAuthRequired(catalogCache.legacyAuthMarks(), catalogCache.writtenByOlderVersion())
 	// Drive 授权状态跨重启保留（见 drive_state.go）：账户池载入认证文件后、开始调度之前恢复，gemini-omni 的视频输入（及不能内联的图片）不必重新试号
 	driveStates := openDriveStateMemory(driveStatePath(), requests)
 	driveStates.attach(pooled)
@@ -192,6 +208,8 @@ func newRuntime(
 	// 要在开始处理队列与扫描目录之前。stampsToken 为本实例的编号，关闭时只有最新装配的实例写出新的记录
 	stampsToken := authFileStampsOwner.Add(1)
 	admin.reconcileAuthFiles(loadAuthFileStamps(authFileStampsPath(), requests), reconciled)
+	// 停服期间重新上传的已在上面按重新上传清除记录：之后写一行恢复的汇总（持久）
+	service.logAuthRestoreSummary(restoreSummary)
 	go admin.onboard.run(lifecycle)
 	// 生成服务实例存活期间自动识别新增、删除与重新登录的账户目录
 	go admin.watchAccountDirectories(lifecycle)
@@ -214,16 +232,31 @@ func newRuntime(
 		// 停用原因与新账户处理记录都是合并几秒后才写文件，关闭时立即写出，退出前的变化不会丢失
 		admin.onboard.flush()
 		accountDisableNotes.flush()
+		// 需要登录记录、403 无权限与组织停用的登记（平时几秒内合并写入）与模型目录缓存（平时最多每 30 秒）在关闭 Worker 之前先写出：
+		// 关闭 Worker 是关停里最长、最可能被强杀的一段（./start.sh restart 等 STOP_TIMEOUT 90 秒后直接 SIGKILL），原先它们排在关闭 Worker
+		// 之后，被强杀时最后几秒的 403 登记与组织停用（重启后整个丢失）、最近 30 秒的目录缓存都会丢。关闭期间的变化在最后再写一次
+		service.authRequired.flush()
+		service.permissionDenied.flush()
+		service.orgDisabled.flush()
+		if flushErr := catalogCache.flush(); flushErr != nil {
+			requests.log("service", "WARN", "模型目录缓存写入失败 | 错误="+flushErr.Error())
+		}
 		// 只有轮换 Cookie 变化、还没写盘的认证状态（最多 30 秒，见 aistudio/cookie_write.go）：先在关闭 Worker 之前写出并改为直接写盘
 		// （Worker 多、关闭超过 STOP_TIMEOUT 被强杀时也已落盘），Worker 都关了之后再写一次，收尾仍在进行的请求的写回
 		if flushErr := pool.SetStorageDeferral(false); flushErr != nil {
 			requests.log("service", "WARN", "暂存的认证 Cookie 写盘失败 | 错误="+flushErr.Error())
 		}
+		if hook := closeRuntimeHooks.beforeWorkersClose.Load(); hook != nil {
+			(*hook)()
+		}
 		err := workers.Close()
 		if flushErr := pool.FlushAllDeferredStorage(); flushErr != nil {
 			requests.log("service", "WARN", "暂存的认证 Cookie 写盘失败 | 错误="+flushErr.Error())
 		}
-		// Worker 都已关闭、暂存的 Cookie 已写盘：写下各账户认证文件的状态，下次启动对照服务停止期间重新上传的认证文件（见 auth_file_stamps.go）
+		// Worker 都已关闭、暂存的 Cookie 已写盘：冻结认证文件写入（之后还在收尾的请求的写回一律丢弃，见 aistudio.FreezeStorageWrites），
+		// 再写下各账户认证文件的状态，下次启动对照服务停止期间重新上传的认证文件（见 auth_file_stamps.go）。原先这份记录写出之后在途请求
+		// 写回的 Cookie 会改掉认证文件，下次启动被当成服务停止期间的重新上传，清掉 403 无权限与组织停用的登记并排队验证
+		pool.FreezeStorageWrites()
 		saveAuthFileStamps(authFileStampsPath(), pool, stampsToken, requests)
 		// 推迟写盘的模型资格成功时间（最多 30 秒，见 aistudio/model_access_deferral.go）：Worker 都关了、收尾的请求都已记下成功之后写出，
 		// 之后改为立即写
@@ -234,10 +267,11 @@ func newRuntime(
 		proxyPool.flush()
 		transport.CloseIdleConnections()
 		headers.Close()
-		// 403 无权限账户与组织停用账户的登记平时几秒后合并写入，关闭时立即写入，进程退出也不丢最后几秒的变化
+		// 403 无权限账户、组织停用账户与需要登录记录的登记已在关闭 Worker 之前写出：这里再写出关闭期间的变化（没有变化时是空操作）
 		service.permissionDenied.flush()
 		service.orgDisabled.flush()
-		// 模型目录缓存平时最多每 30 秒写一次，停止服务时调度器退出前已写过；这里兜底（没有变化时是空操作）
+		service.authRequired.flush()
+		// 模型目录缓存同样已在关闭 Worker 之前写出（停止服务时调度器退出前也写过）；这里写出关闭期间的变化（没有变化时是空操作）
 		if flushErr := catalogCache.close(); flushErr != nil {
 			requests.log("service", "WARN", "模型目录缓存写入失败 | 错误="+flushErr.Error())
 		}
@@ -383,17 +417,23 @@ type accountWorkerManager struct {
 	stopBackground context.CancelFunc
 	// startupSlots 限制同时冷启动的浏览器 Worker 数，容量随 warmConcurrency 热更新（见 startupSlots）
 	startupSlots startupSlots
+	// reviewSlots 为占用中的后台复核名额（见 tryAcquireReviewSlot）：后台浏览器复核的启动只用它，不占 startupSlots
+	reviewSlots atomic.Int32
 	// refresher 在 Worker 启动阶段确认登录失效时恢复认证；为空时只把账户标为需要登录
 	refresher *authRuntimeRefresher
 	// launch 启动单个账户的 WAA Worker，为空时使用 newWAAWorker（测试替换为不启动浏览器的实现）
 	launch func(context.Context, string, camoufoxnative.Options) (*aistudio.NativeWorker, error)
 	// coldStartGate 为冷启动闸门（出口限流期间按路径放行，见 egress_guard.go）；nil 时不限
 	coldStartGate atomic.Pointer[coldStartGateFunc]
-	// authSuspects 为疑似登录失效的账户（目录缓存记过需要登录、认证文件没变），预热时排在最后（见 catalog_sync.go）；nil 时为空
-	authSuspects atomic.Pointer[map[string]struct{}]
-	// authRequired 为账户确认需要登录后写“账号需要登录”日志的生成服务回调（见 worker_unschedulable.go）；newTrackedService 挂上，
+	// parked 为停放的疑似账户与各自的原判定（需要登录记录里种类为停放的疑似的，见 auth_required.go）：冷启动与选号路径排在最后
+	// （见 deferParked、splitParked），由生成服务的 publishParked 写入；nil 时为空
+	parked atomic.Pointer[map[string]parkedAccount]
+	// authRequired 为账户确认需要登录后写需要登录记录与“账号需要登录”日志的生成服务回调（见 worker_unschedulable.go）；newTrackedService 挂上，
 	// nil 时只登记释放 Worker、不写日志
 	authRequired atomic.Pointer[authRequiredHook]
+	// browserReady 为新启动的浏览器已登录（startAuthenticatedWorker 成功）时的生成服务回调，参数为账户与这次启动的出口键：计入同一出口成批判定、
+	// 清除需要登录记录（见 noteWorkerBrowserReady）；newTrackedService 挂上，nil 时不调用
+	browserReady atomic.Pointer[func(accountID string, egress string)]
 	// proxyPool 为进程级 IP 池（见 proxy_pool.go）：没有自己代理的账户每次启动 Worker 时申请出口租约，浏览器确认关闭后归还。
 	// 测试构造的管理器为 nil（方法对 nil 安全），行为与没有 IP 池时完全一样
 	proxyPool *proxyPool
@@ -439,6 +479,8 @@ type accountWorkerPreparer struct {
 	source string
 	// cause 为新 Worker 的槽位从哪来（空槽位、替换、原槽位，见 worker_stop_cause.go），发布前由 ensureWorker 设置，写进“WAA Worker 就绪”的“起因=”
 	cause string
+	// egress 为这次启动浏览器实际用的出口键（IP 池租约、账户代理或全局代理，aistudio.EgressKey 规范化；空为直连），只在新启动的 Worker 上有
+	egress string
 }
 
 type accountWorkerUpdate struct {
@@ -527,6 +569,8 @@ type accountWorkerInitError struct {
 	err error
 	// authHandled 表示启动阶段已经处理过登录失效（已恢复一次或已标为需要登录），上层不再恢复第二次
 	authHandled bool
+	// egress 为这次启动浏览器实际用的出口键（见 accountWorkerPreparer.egress）：停在登录页时同一出口成批判定按它分组（见 authMarkFromCause）
+	egress string
 }
 
 func (err *accountWorkerInitError) Error() string {
@@ -1474,7 +1518,14 @@ func (manager *accountWorkerManager) startReservedWorker(
 		manager.requests.log(label, "INFO", fixedWorkerRefusedText(leaseErr))
 		return nil, &accountWorkerInitError{err: leaseErr}
 	}
-	manager.requests.log(label, "INFO", "WAA Worker 启动 | 1/7 | 初始化页面 | 页面模型="+bootstrapModel)
+	// 这次启动的出口：申请过 IP 池出口后 options.Proxy 已是租约地址（或账户、全局代理），停在登录页时同一出口成批判定按它分组
+	egress := aistudio.EgressKey(options.Proxy)
+	// 后台浏览器复核的启动（见 auth_review.go）在启动与启动失败两行带“来源=登录复核”：诊断脚本据此与预热、扩容等冷启动分开统计
+	reviewSource := ""
+	if authReviewStartup(ctx) {
+		reviewSource = " | 来源=" + workerStartReview
+	}
+	manager.requests.log(label, "INFO", "WAA Worker 启动 | 1/7 | 初始化页面 | 页面模型="+bootstrapModel+reviewSource)
 	initTimeout := time.Duration(manager.initTimeout.Load())
 	initCtx, cancel := context.WithTimeout(ctx, initTimeout)
 	options.Model = bootstrapModel
@@ -1533,14 +1584,14 @@ func (manager *accountWorkerManager) startReservedWorker(
 			return nil, err
 		}
 		manager.requests.log(label, "ERROR", fmt.Sprintf(
-			"WAA Worker 启动失败 | 页面模型=%s | 耗时=%s | 错误=%s%s",
-			bootstrapModel, time.Since(startedAt).Round(time.Millisecond), strings.TrimSpace(initErr.Error()), slot,
+			"WAA Worker 启动失败 | 页面模型=%s%s | 耗时=%s | 错误=%s%s",
+			bootstrapModel, reviewSource, time.Since(startedAt).Round(time.Millisecond), strings.TrimSpace(initErr.Error()), slot,
 		))
 		// launch 已返回：浏览器确认退出时账户缓存锁已释放；没能确认退出的浏览器仍持锁（camoufoxnative 保留到进程退出），清理会取不到锁而跳过
 		if cacheAttached.Load() {
 			manager.healBrowserCache(account.id, label, options.StorageStatePath, initErr)
 		}
-		return nil, &accountWorkerInitError{err: initErr}
+		return nil, &accountWorkerInitError{err: initErr, egress: egress}
 	}
 	manager.noteBrowserCacheHealed(account.id)
 	// 出口租约随浏览器确认关闭（NativeWorker.Close 成功，与本机中转释放同一时机）归还：发布、替换、丢弃都经 Close
@@ -1548,7 +1599,7 @@ func (manager *accountWorkerManager) startReservedWorker(
 	return &accountWorkerPreparer{
 		account: account, worker: worker, bootstrapModel: bootstrapModel, manager: manager,
 		runtimeLease: runtimeLease, ownsLease: ownsLease, startedAt: startedAt, pending: true,
-		source: workerStartSourceFrom(ctx),
+		source: workerStartSourceFrom(ctx), egress: egress,
 	}, nil
 }
 
@@ -2211,11 +2262,13 @@ func (manager *accountWorkerManager) startAuthenticatedWorker(ctx context.Contex
 		// 固定分配下账户的固定端口暂停使用（冷却中或被其他进程占用）：不占启动名额、不换端口，等端口恢复（名额到手后申请时再判一次）
 		return nil, &accountWorkerInitError{err: err}
 	}
+	manager.logParkedStart(ctx, accountID)
 	generation := manager.pool.AuthGeneration(accountID)
 	worker, err := manager.startOrgCheckedWorker(ctx, accountID, model)
 	if err == nil {
 		manager.persistStartupCookies(accountID, generation, worker)
 		manager.persistStartupLocalStorage(accountID, generation, worker)
+		manager.noteBrowserReady(accountID, worker)
 	}
 	if err != nil && aistudio.OrgDisabledFailure(err) {
 		// 组织停用（页面停在组织停用页、已立即失败，或启动期间被其他路径确认）：不是登录失效，不续签、不标需要登录
@@ -2235,7 +2288,7 @@ func (manager *accountWorkerManager) startAuthenticatedWorker(ctx context.Contex
 	if manager.refresher == nil {
 		marked, markErr := lease.MarkAuthenticationFailure(err)
 		if marked && markErr == nil {
-			manager.confirmAuthRequired(accountID, lease.Account().Config.Label, authFromStartup, err)
+			manager.confirmAuthRequired(accountID, lease.Account().Config.Label, authMarkFromCause(authFromStartup, err))
 		}
 		return nil, &accountWorkerInitError{err: errors.Join(err, markErr), authHandled: true}
 	}
@@ -2250,6 +2303,7 @@ func (manager *accountWorkerManager) startAuthenticatedWorker(ctx context.Contex
 	if err == nil {
 		manager.persistStartupCookies(accountID, renewed, worker)
 		manager.persistStartupLocalStorage(accountID, renewed, worker)
+		manager.noteBrowserReady(accountID, worker)
 		return worker, nil
 	}
 	if aistudio.DefinitiveAuthenticationFailure(err) {
@@ -2341,10 +2395,49 @@ func (manager *accountWorkerManager) markStartupAuthRequired(
 		manager.refresher.publish()
 	}
 	if marked {
-		// 启动失败的账户没有驻留 Worker，释放登记不做任何事；只写“账号需要登录 | 来源=启动”
-		manager.confirmAuthRequired(accountID, account.Config.Label, authFromStartup, cause)
+		// 启动失败的账户没有驻留 Worker，释放登记不做任何事；只写需要登录记录与“账号需要登录 | 来源=启动”（停在登录页为浏览器证据）
+		manager.confirmAuthRequired(accountID, account.Config.Label, authMarkFromCause(authFromStartup, cause))
 	}
 	return marked, err
+}
+
+// noteBrowserReady 在新启动的 Worker 已登录（浏览器停在 AI Studio 输入框，或纯 Go 运行时载入了页面）后调用生成服务的回调
+// （见 browserReady）：计入同一出口成批判定，清除账户的需要登录记录。复用已驻留的 Worker（没有新启动浏览器）时不调用
+func (manager *accountWorkerManager) noteBrowserReady(accountID string, preparer *accountWorkerPreparer) {
+	if manager == nil || preparer == nil || !preparer.pending {
+		return
+	}
+	if ready := manager.browserReady.Load(); ready != nil && *ready != nil {
+		(*ready)(accountID, preparer.egress)
+	}
+}
+
+// logParkedStart 在启动停放的疑似账户（重启前判定需要登录、冷启动与选号排在最后，见 auth_required.go）的 Worker 之前写一行，按冷启动来源
+// 写为什么挑到它（见 parkedStartReason）；冷启动成功即清除记录，停在登录页时按浏览器证据重新记下
+func (manager *accountWorkerManager) logParkedStart(ctx context.Context, accountID string) {
+	note, parked := manager.parkedOf(accountID)
+	if !parked || manager.requests == nil {
+		return
+	}
+	source := workerStartSourceFrom(ctx)
+	manager.requests.log(manager.workerLabel(accountID), "INFO", fmt.Sprintf(
+		"启动停放的疑似账户（%s） | 启动来源=%s | 原判定=%s（来源=%s，于 %s）",
+		parkedStartReason(source), orDash(source), authBasisText(note.basis), orDash(note.source), note.at.UTC().Format(time.RFC3339),
+	))
+}
+
+// parkedStartReason 返回启动停放的疑似账户的原因（按冷启动来源）：预热、替补、扩容、补覆盖（含补充池）都按候选顺序把停放的账户排在最后，
+// 挑到它说明没有其他可用账户；按需为请求现场：没有其他可用账户（请求现场冷启动排在最后，转写、Live、Veo 有别的可用候选时不选它），
+// 或请求固定了这个账户（指定账户、文件或会话绑定）；重开为生成请求发送时原 Worker 已不在、重新启动
+func parkedStartReason(source string) string {
+	switch source {
+	case workerStartOnDemand:
+		return "没有其他可用账户，或请求固定了这个账户"
+	case workerStartReopen:
+		return "原 Worker 已不在，重新启动"
+	default:
+		return "没有其他可用账户"
+	}
 }
 
 // promote 为请求现场提升备用账户（来源默认为按需；补覆盖由调用方标记）
@@ -2591,10 +2684,9 @@ func (manager *accountWorkerManager) fillWarm(ctx context.Context, first chan<- 
 			busy, standbyBusyErr = manager.runtimeAvailable(busy)
 			runtimeBusyErr = errors.Join(runtimeBusyErr, readyBusyErr, standbyBusyErr)
 			pendingBusy = pendingBusy || len(busy) > 0
-			// 坏号（连续裸限流）移出，能服务主用模型多的排前、其次看热门模型，同分时近期成功过的排前（见 rankColdCandidates）
-			ready = manager.rankColdCandidates(partition, ready)
-			// 疑似登录失效的账户（目录缓存记过需要登录、认证文件没变，见 catalog_sync.go）排在最后，预热先用没有嫌疑的账户
-			ready = manager.deferAuthSuspects(ready)
+			// 坏号（连续裸限流）移出，能服务主用模型多的排前、其次看热门模型，同分时近期成功过的排前（见 rankColdCandidates）；
+			// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）排在最后，预热先用别的账户
+			ready = manager.deferParked(manager.rankColdCandidates(partition, ready))
 			readyCount += len(ready)
 			started := ready[:min(slots, len(ready))]
 			for _, accountID := range started {
@@ -3065,6 +3157,14 @@ type trackedService struct {
 	permissionDenied *permissionDeniedRegistry
 	// orgDisabled 为组织停用 AI Studio 的账户的登记表（见 org_disabled.go），保存在账户目录，跨重启保留；为空时只写账户池的标记
 	orgDisabled *orgDisabledRegistry
+	// authRequired 为需要登录记录的登记表（见 auth_required.go），保存在账户目录，跨重启保留；为空时（测试直接构造的服务）不记录、不挂保持
+	authRequired *authRequiredRegistry
+	// authRecordMu 串行化需要登录记录与账户池保持的成对修改（记录、清除、启动恢复），保持“启用账户有需要重新登录记录 ⇔ 挂着保持”
+	authRecordMu sync.Mutex
+	// authRestoreAt 为本代生成服务启动时按记录恢复的时刻（早于它的记录为重启前已判定），newRuntime 装配时写入、之后只读
+	authRestoreAt time.Time
+	// authReview 为后台浏览器复核器（见 auth_review.go）：需要登录记录到了复核时间时低速启动浏览器只判定登录；为空时（测试直接构造的服务）不复核
+	authReview *authReview
 	// reauthOnboard 为新账户自动处理队列：重新上传认证文件后验证通过的账户又返回 403 时改记那次的结果（见 accountOnboarder.noteForbidden）；
 	// 为空时不记
 	reauthOnboard atomic.Pointer[accountOnboarder]
@@ -3193,10 +3293,15 @@ func newTrackedService(
 		workers.afterRetire.Store(&refill)
 		running := tracked.Running
 		workers.serviceActive.Store(&running)
-		// 认证续签器与 Worker 启动阶段确认需要登录时同样写“账号需要登录”（见 worker_unschedulable.go）
+		// 认证续签器与 Worker 启动阶段确认需要登录时同样写需要登录记录与“账号需要登录”（见 worker_unschedulable.go）
 		note := authRequiredHook(tracked.noteAuthRequired)
 		workers.authRequired.Store(&note)
+		// 新启动的浏览器已登录：计入同一出口成批判定，清除需要登录记录（见 auth_required.go）
+		ready := tracked.noteWorkerBrowserReady
+		workers.browserReady.Store(&ready)
 	}
+	// 目录同步的“疑似失效=”与状态接口的 auth_suspects 沿用原字段名，值为停放的疑似账户数
+	tracked.catalogSync.parkedCount = tracked.parkedTotal
 	// aistudio 内部识别出组织停用（目录同步、CountTokens、上传、视频等）与 Worker 启动时页面停在组织停用页（confirmOrgDisabled）
 	// 都经这个回调进入组织停用状态（见 org_disabled.go）
 	pool.SetOrgDisabledReporter(tracked.reportOrgDisabled)
@@ -3285,7 +3390,7 @@ func (service *trackedService) Start(ctx context.Context, launching func()) ([]a
 		launching()
 	}
 	models := service.modelSnapshot()
-	// 目录已在 newRuntime 从写盘缓存恢复：启动时只排缺失、不一致、疑似失效与过期的账户，由后台低速刷新，不再全量同步
+	// 目录已在 newRuntime 从写盘缓存恢复：启动时只排缺失、不一致与过期的账户，由后台低速刷新，不再全量同步
 	service.requests.log("service", "INFO", service.catalogSync.plan().startLine(len(models)))
 	catalogReady, _, catalogDone := service.catalogSync.start(dataContext)
 	// 登录复核与目录调度器同时开始：启动期间目录同步遇到的上游 401 同样先记疑似登录失效、复核后才标记（见 auth_recheck.go）
@@ -3334,6 +3439,8 @@ func (service *trackedService) Start(ctx context.Context, launching func()) ([]a
 	// 进入运行后再开始补齐与出口判定：keepWarm 每个周期补齐常驻 Worker（首轮预热失败后的重试也由它进行，已在预热时直接返回）；
 	// 出口判定器用自己的计时器，不放进 keepWarmPass：清扫死槽位会同步等浏览器关闭，会拖慢限速调整与安全阀计时
 	go service.keepWarm(dataContext)
+	// 后台浏览器复核（见 auth_review.go）：自己等满 10 分钟、各分区首轮预热都出了结果才开始第一轮；Start 不等它返回（同登录复核）
+	go service.authReview.run(dataContext)
 	go service.egress.run(dataContext)
 	go service.warmAfterLaunch(dataContext, firstWarm, warmStartedAt)
 	return models, true, nil
@@ -3629,6 +3736,11 @@ func (service *trackedService) finishStop(transitionDone chan struct{}, modelRef
 	resetErr := service.workers.ResetAll()
 	service.enterStopStep(stepFlushWrites)
 	service.stopDeferredCookieWrites()
+	// 需要登录记录（平时 2 秒内合并写入）、403 无权限与组织停用的登记（平时 3 秒）：停止服务时立即写出。进程内重建时新一代在进程内共用
+	// 同一份登记表；停止之后进程被强杀（停止服务后再退出、关闭超时）也不丢最后几秒的变化
+	service.authRequired.flush()
+	service.permissionDenied.flush()
+	service.orgDisabled.flush()
 	// 坏号记忆平时最多每 30 秒写一次：停止服务时立即写出。重建运行时（进程内重启、重建服务的配置保存）先停旧服务、再建新一代
 	// （新一代此时读文件）、最后才关闭旧一代，原先旧一代在关闭时才写，新一代读到的是旧数据，随后又被新一代的第一次写盘整份覆盖
 	if err := service.workers.badAccountMemory().save(); err != nil && service.requests != nil {
@@ -3801,7 +3913,8 @@ func (service *trackedService) syncAccountModels(ctx context.Context, accountID 
 	return models, err
 }
 
-// removeAccountModelRetry 移除已删除或移出号池的账户的后台同步任务与疑似失效记录
+// removeAccountModelRetry 移除已删除或移出号池的账户的后台目录同步任务、登录复核的记录（疑似登录失效与定期复核）与坏号记录
+// （需要登录记录由调用方另调 dropAuthRecord 删除）
 func (service *trackedService) removeAccountModelRetry(accountID string) {
 	service.catalogSync.forget(accountID)
 	service.authRecheck.forget(accountID)
@@ -4005,7 +4118,8 @@ func (service *trackedService) GenerateVideo(ctx context.Context, request aistud
 	if !ok {
 		return aistudio.VideoOperation{}, fmt.Errorf("video service 不可用")
 	}
-	// 出口限流期间不固定账户（没有指定账户、首帧不是已上传文件）的 Veo 只在热 Worker 与未受限出口的备用账户里选号（见 videoCandidates）
+	// 不固定账户（没有指定账户、首帧不是已上传文件）的 Veo：出口限流期间只在热 Worker 与未受限出口的备用账户里选号，有别的可用候选时
+	// 不选停放的疑似账户（见 videoCandidates）
 	if strings.TrimSpace(request.AccountID) == "" && (request.StartImage == nil || request.StartImage.File == nil) {
 		request.AllowedAccountIDs = service.videoCandidates(requestCtx, request.Model)
 	}
@@ -4433,7 +4547,8 @@ func (service *trackedService) acquireLease(
 		if len(removedReady) > 0 && warmCandidates == 0 && len(groups.StandbyReady) == 0 && !opening && !warmOnly && !immediate &&
 			(coveragePausedAt.IsZero() || time.Since(coveragePausedAt) >= egressCoverageRetry) &&
 			(groups.EarliestCooldown.IsZero() || time.Until(groups.EarliestCooldown) > service.egress.limitedCooldown()) {
-			coverageID = removedReady[0]
+			// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）排在最后
+			coverageID = service.workers.deferParked(removedReady)[0]
 			groups.StandbyReady = []string{coverageID}
 			snapshot.standby = 1
 		}
@@ -6287,8 +6402,10 @@ func (service *trackedService) generateForModel(
 			service.egress.observeOutcome(egressObservation{
 				Key: egressKey, AccountID: request.AccountID, Ultra: egressUltra, Outcome: egressSuccess, At: now,
 			})
-			// 真正成功过的账户：清掉登录复核的退避（见 auth_recheck.go）与坏号记录，记为近期成功（预热与替补优先，见 bad_accounts.go）
+			// 真正成功过的账户：清掉登录复核的退避（见 auth_recheck.go）、需要登录记录（停放的疑似，见 auth_required.go；没有记录时只取读锁）
+			// 与坏号记录，记为近期成功（预热与替补优先，见 bad_accounts.go）
 			service.authRecheck.noteSuccess(request.AccountID)
+			service.forgetAuthRecord(request.AccountID, authClearRequestOK, false)
 			service.workers.badAccountMemory().observe(request.AccountID, accountLabel, egressSuccess)
 			service.permissionDeniedSucceeded(request.AccountID, modelID, lease.Channel(), lease.CheckedAt())
 			if lease.Channel() == aistudio.ChannelBuild {
@@ -6697,7 +6814,10 @@ func (service *trackedService) generateForModel(
 			attempted[request.AccountID] = struct{}{}
 		} else if modelDenied {
 			cooldownScope := lease.CooldownScope(modelID)
-			until, level := service.forbidden.recordModel(request.AccountID, cooldownScope, time.Now())
+			deniedAt := time.Now()
+			until, level := service.forbidden.recordModel(request.AccountID, cooldownScope, deniedAt)
+			// 档位随上面的 403 登记写盘（见 permissionDeniedLevel）：重启后冷却到期再 403 时接着升档，不从第 1 档重新计
+			service.permissionDenied.setLevel(request.AccountID, modelID, lease.Channel(), level, deniedAt, until)
 			reason := forbiddenModelReasonPrefix + err.Error()
 			if stateErr := service.pool.MarkCooldownIfGeneration(
 				request.AccountID, cooldownScope, lease.ModelAccessGeneration(), lease.CheckedAt(), until, reason,
@@ -6836,7 +6956,7 @@ func (service *trackedService) generateForModel(
 		}
 		if authMarked {
 			// 账号已需要登录：统一写“账号需要登录”，它的驻留 Worker 登记释放（空闲即关，忙碌等请求结束），槽位由预热补上
-			service.noteAuthRequired(request.AccountID, accountLabel, authFromGeneration, err)
+			service.noteAuthRequired(request.AccountID, accountLabel, authMarkFromCause(authFromGeneration, err))
 			service.workers.releaseUnschedulable(request.AccountID, unschedulableAuthRequired)
 		}
 		if recoveryErr != nil {
@@ -8072,7 +8192,7 @@ func (service *trackedService) settleStreamError(
 		if marked {
 			// 流内确认需要登录：驻留 Worker 不再是任何模型的候选，登记释放（这次请求释放租约后关闭），写“账号需要登录”
 			service.workers.releaseUnschedulable(lease.Account().ID, unschedulableAuthRequired)
-			service.noteAuthRequired(lease.Account().ID, accountLabel, authFromStream, err)
+			service.noteAuthRequired(lease.Account().ID, accountLabel, authMarkFromCause(authFromStream, err))
 		}
 		return nil
 	}

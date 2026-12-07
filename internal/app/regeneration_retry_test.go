@@ -247,8 +247,8 @@ func TestPrefillRetryOnAnotherAccount(t *testing.T) {
 	}
 }
 
-// TestAuthRequiredFlushesDeferredCookies 账号被标为需要登录时先写出暂存的轮换 Cookie 再记认证文件的修改时间：原先暂存稍后写盘（这里是
-// 停止服务时写出）会改掉修改时间，下次启动按“认证文件改过”清掉记录，失效账户又排到预热前面
+// TestAuthRequiredFlushesDeferredCookies 账号被标为需要登录时先写出暂存的轮换 Cookie 再记认证文件的修改时间（目录缓存的 ar/am，
+// 只为回退旧版本保留）：原先暂存稍后写盘（这里是停止服务时写出）会改掉修改时间，回退后的旧版本按“认证文件改过”清掉记录
 func TestAuthRequiredFlushesDeferredCookies(t *testing.T) {
 	ctx := context.Background()
 	root, dir := t.TempDir(), filepath.Join(t.TempDir(), "model-catalogs")
@@ -294,10 +294,10 @@ func TestAuthRequiredFlushesDeferredCookies(t *testing.T) {
 	if err := cache.flush(); err != nil {
 		t.Fatal(err)
 	}
-	second := newCatalogGeneration(t, root, nil)
-	summary := openCatalogCache(dir, requests).restore(second.pool, second.client, true)
-	if _, suspect := summary.Suspects[accountID]; !suspect {
-		t.Fatal("认证文件在记需要登录之后没有变过，重启后应列为疑似失效")
+	// 回退旧版本时按 ar/am 列疑似失效：am 要等于之后不再变化的认证文件修改时间
+	entry, _ := openCatalogCache(dir, requests).entryOf(accountID)
+	if modTime, _ := fileModTime(path); entry.AuthRequiredAt == 0 || entry.AuthModTime != modTime.UnixNano() {
+		t.Fatalf("记需要登录时的修改时间应是写出暂存之后的：am=%d 文件=%d", entry.AuthModTime, modTime.UnixNano())
 	}
 }
 

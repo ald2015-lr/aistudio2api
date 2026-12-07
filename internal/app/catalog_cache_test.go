@@ -197,7 +197,7 @@ func readCatalogIndex(t *testing.T, dir string) catalogIndex {
 }
 
 // TestCatalogCacheRoundTrip 同步→写盘→新一代载入：模型全部字段、生成默认值（内容键一致）、Build 目录、权益、
-// ar/am/en/ez 都带回；认证文件没变过的需要登录记录列为疑似失效；恢复不发目录请求
+// ar/am/en/ez 都带回（ar 由 legacyAuthMarks 交给需要登录记录迁入）；恢复不发目录请求
 func TestCatalogCacheRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	root, dir := t.TempDir(), filepath.Join(t.TempDir(), "model-catalogs")
@@ -245,8 +245,8 @@ func TestCatalogCacheRoundTrip(t *testing.T) {
 	if summary.FromDisk != 1 || summary.Blobs != 1 || len(summary.Stale) != 0 {
 		t.Fatalf("恢复结果 %+v", summary)
 	}
-	if _, suspect := summary.Suspects[accountID]; !suspect {
-		t.Fatal("认证文件没变过的需要登录记录应列为疑似失效")
+	if marks := restored.legacyAuthMarks(); marks[accountID] == 0 {
+		t.Fatal("缓存里的需要登录记录（ar）应原样带回，交给需要登录记录迁入")
 	}
 	data, tier, ok := second.client.AccountCatalog(accountID)
 	if !ok || tier != aistudio.BenefitTierPro || data.ContentKey() != firstData.ContentKey() {

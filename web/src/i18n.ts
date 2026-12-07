@@ -797,6 +797,72 @@ const zhCN = {
   'accounts.orgDisabledSourceLogin': '登录',
   'accounts.orgDisabledSourceRequest': '请求',
   'accounts.orgDisabledSourceRecheck': '登录复核',
+  'accounts.authParked': '停放',
+  'accounts.authParkedAfterRestart': '重启后停放',
+  'accounts.authParkedWhenEnabled': '启用后停放',
+  'accounts.authRecordRestored': '重启前已判定 · {source} · {time}',
+  'accounts.authRecordLine': '{source} · {time}',
+  'accounts.authRecordLoginTitle': '需要重新登录：浏览器停在 Google 登录页，重启后仍不调度',
+  'accounts.authRecordParkedTitle':
+    '停放的疑似：冷启动与选号排在最后，只在没有其他账户可用时才启动（冷启动成功或请求成功即恢复正常）',
+  'accounts.authRecordParkedDisabledTitle':
+    '停放的疑似（账户已停用）：停用期间不参与调度；启用后冷启动与选号排在最后，只在没有其他账户可用时才启动',
+  'accounts.authRecordParkedHeldTitle':
+    '需要登录（重启后停放）：本次运行内按接口 401、确认身份页或同一出口成批判定需要登录，本次运行内仍不调度；证据只够停放，重启后就绪、只在没有其他账户可用时才启动',
+  'accounts.authRecordRestoredNote': '重启前已判定',
+  'accounts.authRecordBasis': '依据：{basis}',
+  'accounts.authRecordSource': '来源：{source} · {time}',
+  'accounts.authRecordPage': '页面：{page}',
+  'accounts.authRecordReview': '后台复核：{time}',
+  'accounts.authRecordSeparator': '；',
+  'accounts.authBasisLoginPage': '浏览器登录页',
+  'accounts.authBasisChallenge': '确认身份页',
+  'accounts.authBasisBatch': '同一出口成批',
+  'accounts.authBasisApi': '接口 401',
+  'accounts.authBasisLegacy': '旧版本记录',
+  'accounts.authSourceStartup': '启动',
+  'accounts.authSourceVerify': '管理验证',
+  'accounts.authSourceGeneration': '生成',
+  'accounts.authSourceStream': '流内',
+  'accounts.authSourceReplay': '续签重放',
+  'accounts.authSourceCatalog': '目录同步',
+  'accounts.authSourceOther': '其他请求',
+  'accounts.authSourceReview': '后台复核',
+  'accounts.authSourceLegacy': '旧版本目录缓存',
+  'accounts.filterParked': '停放的疑似',
+  'accounts.filterParkedHelp':
+    '重启前判定需要登录、但证据只够停放的账户（接口 401、确认身份页、同一出口成批的登录页、旧版本记录）：冷启动与选号排在最后，预热、请求现场冷启动、扩容、替补、补充池都先用别的账户，转写、Live 与不固定账户的 Veo 有别的可用账户时不选它们，只有没有其他候选时才启动，冷启动成功或请求成功即恢复正常；后台浏览器复核逐个低速确认。本次运行内按接口证据等标为需要登录的账户状态仍是需要登录（写“重启后停放”），停用账户的停放记录写“启用后停放”，都不在这里',
+  'accounts.authRecordsTitle': '需要重新登录记录',
+  'accounts.authRecordsSummary': '重启前已判定的需要重新登录 {restored} 个、停放的疑似 {parked} 个',
+  'accounts.authRecordsCurrent': '（本次运行判定的需要重新登录 {count} 个）',
+  'accounts.authRecordsParkedHeld': '（本次运行需要登录、重启后停放 {count} 个）',
+  'accounts.authRecordsHelp':
+    '需要登录的判定写在账户目录的 .auth-required.json，重启或更新后保留。Worker 启动或管理验证时浏览器停在 Google 登录页的账户（需要重新登录）重启后仍不调度；接口 401、确认身份等挑战页、同一出口短时间内成批出现的登录页与旧版本记录只停放（状态就绪，只在没有其他账户可用时才启动）。重新登录、验证通过、重新导入、重新上传认证文件、Worker 启动成功、请求成功都会清除记录。后台浏览器复核只判定登录（同时 1 个、两次开始至少间隔 10 秒、每 10 分钟最多 40 个；服务运行满 10 分钟且首轮预热出结果后才开始，出口限流时暂停）：能登录就先写回浏览器 Cookie 再清除记录、恢复就绪；仍停在登录页的记为需要重新登录，24 小时后再复核（管理验证判定的 1 小时后先复核一次），之后按 2 倍退避、最长 7 天（同一出口成批停放的账户在出口有过浏览器成功之前仍只停放）；此刻不可调度的记录先复核，每 4 个名额留 1 个给停放的。“解除”按所选时间范围与种类清除记录（默认只解除重启前已判定的）：需要重新登录的账户立即恢复就绪、停放的恢复正常排序，仍然失效的下次使用时重新判定',
+  'accounts.authReviewLine':
+    '后台复核：待复核 {due}（不可调度 {blocked}） · 进行中 {running} · 下一轮 {next}',
+  'accounts.authReviewPaused': '后台复核：待复核 {due}（不可调度 {blocked}） · 暂停（{reason}）',
+  'accounts.authReviewPauseFirstWarm': '等首轮预热',
+  'accounts.authReviewDetail':
+    '最近 1 小时后台复核：恢复 {recovered} · 仍停在登录页 {login} · 确认身份页 {challenge} · 接口仍 401 {api} · 组织停用 {org} · 出错 {failed} · 跳过 {skipped}。待复核里此刻不可调度（需要登录）的排在前面，每 4 个名额留 1 个给停放的。复核用 Worker 的方式启动一次浏览器、只判定登录：能登录时先把浏览器 Cookie 写回认证文件再关闭浏览器，不发布 Worker、不占冷启动名额',
+  'accounts.authClearScope': '解除范围',
+  'accounts.authClearScopeAll': '全部',
+  'accounts.authClearScope1h': '最近 1 小时标记的',
+  'accounts.authClearScope6h': '最近 6 小时标记的',
+  'accounts.authClearScope24h': '最近 24 小时标记的',
+  'accounts.authClearRestoredOnly': '只解除重启前已判定的',
+  'accounts.authClearRestoredOnlyHelp':
+    '勾上时只解除重启前已判定的记录（可与时间范围组合，如最近 6 小时标记的），本次运行内判定的不动；取消勾选时按时间范围解除全部',
+  'accounts.authClearKind': '解除种类',
+  'accounts.authClearKindBoth': '两种',
+  'accounts.authClearKindLogin': '需要重新登录',
+  'accounts.authClearKindSuspect': '停放的疑似',
+  'accounts.authRecordsClear': '解除',
+  'accounts.authRecordsClearHelp': '按所选范围与种类解除需要登录记录：先取将解除的个数，确认后提交',
+  'accounts.authRecordsClearConfirm':
+    '解除 {count} 条需要登录记录（重启前已判定 {restored} 条，含需要重新登录与停放的疑似；本次运行判定 {current} 条）？{released} 个需要登录的账户会立即恢复就绪，停放的疑似恢复正常排序；仍然失效的账户下次使用时会重新判定。',
+  'accounts.authRecordsCleared': '已解除 {cleared} 个（恢复就绪 {released} 个）',
+  'accounts.authRecordsNone': '没有符合条件的需要登录记录',
+  'accounts.authRecordsViewParked': '在账户列表查看停放的疑似',
   'models.allChannels': '全部通道',
   'models.pricingAll': '免费与付费',
   'models.pricingFree': '仅免费',
@@ -918,11 +984,15 @@ const zhCN = {
   'app.driveDetail':
     '启用账户的 Google Drive 授权状态：可用为换到过 Drive token 或经本服务登录时完成了 Drive 授权，不可用为没有 Drive 授权（多半是只导入 Cookie 的账户），空间已满为有 Drive 授权、但上传时 Drive 返回存储空间已满（storageQuotaExceeded，有这类账户时另起一行显示），未知为还没试过。没有 Drive 授权或空间已满的账户，普通模型的附件直接内联发送，不冷却、不换号。gemini-omni 的视频输入（及不能内联的图片）要先上传到账户的 Drive，只交给可用或未知的账户，只剩不可用的账户时返回 400；PNG、JPEG、WebP、HEIC、HEIF、BMP、TIFF 图片按官网直接内联发送（GIF 转为 PNG），不需要 Drive，任何账户都能处理。经本服务的登录流程登录（账户页“登录”或“添加账户”）会完成官网的 Drive 授权，随即记为可用。可用、不可用、空间已满各记 24 小时，写在 runtime/model-catalogs/drive-accounts.json，重启后沿用；换到 Drive token 不清除空间已满、上传成功时清除，更新认证文件后重新探测，管理验证通过时清除不可用与空间已满的记录',
   'app.authRecheckDetail':
-    '上游 401 先记疑似登录失效、冷却 5 分钟，用磁盘 Cookie 复核仍是 401 才标需要登录；按接口判定需要登录的账户每 15 分钟低速复核一轮，通过即恢复；浏览器判定未登录的（管理验证判定未登录、Worker 启动时跳到登录页）不复核，需要重新登录或更新认证文件。最近一小时：排除 {cleared}、确认 {confirmed}、恢复 {recovered}、仍失效 {invalid}。坏号为连续裸限流的账号，2 小时内不参与预热与替补',
+    '上游 401 先记疑似登录失效、冷却 5 分钟，用磁盘 Cookie 复核仍是 401 才标需要登录；按接口判定需要登录的账户每 15 分钟低速复核一轮，通过即恢复；浏览器判定未登录的（管理验证判定未登录、Worker 启动时跳到登录页）不走这里的接口复核，由后台浏览器复核低速确认（见账户页“需要重新登录记录”），也可以重新登录或更新认证文件。最近一小时：排除 {cleared}、确认 {confirmed}、恢复 {recovered}、仍失效 {invalid}。坏号为连续裸限流的账号，2 小时内不参与预热与替补',
   'app.catalogSyncPaused': '目录同步暂停到 {time}（{reason}）',
   'app.catalogPauseUpstream': '上游 429',
   'app.catalogPauseEgress': '出口限流',
-  'app.catalogSyncPending': '目录待同步 {count} · 疑似失效待探测 {suspects}',
+  'app.catalogSyncPending': '目录待同步 {count}',
+  'app.authRecordsLine': '需要重新登录记录 · 重启前 {restored} · 停放 {parked} · 待复核 {due}',
+  'app.authRecordsDetail':
+    '最近 1 小时后台复核：恢复 {recovered} · 仍停在登录页 {login} · 确认身份页 {challenge} · 接口仍 401 {api} · 组织停用 {org} · 出错 {failed} · 跳过 {skipped}',
+  'app.authRecordsPaused': '后台复核暂停：{reason}',
   'app.catalogSyncDetail':
     '模型目录保存在 runtime/model-catalogs，重启直接载入；缺失或超过 24 小时的账户在后台低速刷新（只刷空闲账户），遇到上游 429 或出口限流时暂停',
   'app.egressLimited':
@@ -2822,6 +2892,76 @@ const en: Record<TranslationKey, string> = {
   'accounts.orgDisabledSourceLogin': 'Login',
   'accounts.orgDisabledSourceRequest': 'Request',
   'accounts.orgDisabledSourceRecheck': 'Login recheck',
+  'accounts.authParked': 'Parked',
+  'accounts.authParkedAfterRestart': 'parked after restart',
+  'accounts.authParkedWhenEnabled': 'parked once enabled',
+  'accounts.authRecordRestored': 'Judged before restart · {source} · {time}',
+  'accounts.authRecordLine': '{source} · {time}',
+  'accounts.authRecordLoginTitle':
+    'Login required: the browser stopped on the Google sign-in page; the account stays unscheduled after restarts',
+  'accounts.authRecordParkedTitle':
+    'Parked suspect: placed last for cold starts and account selection, started only when no other account is available (a successful cold start or request restores it)',
+  'accounts.authRecordParkedDisabledTitle':
+    'Parked suspect (account disabled): not scheduled while disabled; once enabled it is placed last for cold starts and account selection and started only when no other account is available',
+  'accounts.authRecordParkedHeldTitle':
+    'Login required (parked after restart): judged as needing login in this run by an API 401, a confirm-identity page or a batch on one egress, so it stays unscheduled in this run; the evidence is only good enough to park it, so after a restart it is ready and started only when no other account is available',
+  'accounts.authRecordRestoredNote': 'Judged before the restart',
+  'accounts.authRecordBasis': 'Basis: {basis}',
+  'accounts.authRecordSource': 'Source: {source} · {time}',
+  'accounts.authRecordPage': 'Page: {page}',
+  'accounts.authRecordReview': 'Background review: {time}',
+  'accounts.authRecordSeparator': '; ',
+  'accounts.authBasisLoginPage': 'browser sign-in page',
+  'accounts.authBasisChallenge': 'confirm-identity page',
+  'accounts.authBasisBatch': 'batch on one egress',
+  'accounts.authBasisApi': 'API 401',
+  'accounts.authBasisLegacy': 'older version record',
+  'accounts.authSourceStartup': 'worker start',
+  'accounts.authSourceVerify': 'admin verify',
+  'accounts.authSourceGeneration': 'generation',
+  'accounts.authSourceStream': 'in stream',
+  'accounts.authSourceReplay': 'renewal replay',
+  'accounts.authSourceCatalog': 'catalog sync',
+  'accounts.authSourceOther': 'other request',
+  'accounts.authSourceReview': 'background review',
+  'accounts.authSourceLegacy': 'older catalog cache',
+  'accounts.filterParked': 'Parked suspects',
+  'accounts.filterParkedHelp':
+    'Accounts judged as needing login before the restart whose evidence is only good enough to park them (API 401, confirm-identity page, sign-in pages in a batch on one egress, older version records): they are placed last for cold starts and account selection, so prewarming, on-the-spot cold starts, scale-out, replacements and the extra pool use other accounts first, transcription, Live and Veo without a fixed account do not pick them while another usable account exists, and they are started only when nothing else is available; a successful cold start or request restores them. A slow background browser review confirms them one by one. Accounts marked as needing login by an API 401 or similar in this run still show login required ("parked after restart") and disabled accounts with a parked record show "parked once enabled"; neither is listed here',
+  'accounts.authRecordsTitle': 'Login-required records',
+  'accounts.authRecordsSummary':
+    '{restored} login-required judged before restart, {parked} parked suspects',
+  'accounts.authRecordsCurrent': '({count} login-required judged in this run)',
+  'accounts.authRecordsParkedHeld': '({count} need login in this run, parked after restart)',
+  'accounts.authRecordsHelp':
+    'Login-required verdicts are kept in .auth-required.json in the account directory and survive restarts and updates. An account whose browser stopped on the Google sign-in page during a worker start or an admin verification (login required) stays unscheduled after a restart; API 401s, confirm-identity and other challenge pages, sign-in pages that show up in a batch on one egress and older version records are only parked (ready, started only when no other account is available). Signing in again, a passing verification, re-importing, re-uploading the auth file, a successful worker start and a successful request all clear the record. A background browser review only checks the login (one at a time, at least 10 seconds between starts, at most 40 every 10 minutes; it starts once the service has run for 10 minutes and the first prewarm has a result, and pauses while the egress is rate limited): when the browser can sign in, its cookies are written back first and the record is cleared (the account becomes ready again); an account still on the sign-in page is recorded as login required and reviewed again after 24 hours (one judged by an admin verification is first reviewed after 1 hour), then with a 2x backoff up to 7 days (accounts parked as a batch on one egress stay parked until that egress has had a successful browser sign-in); records whose accounts cannot be scheduled right now are reviewed first, with one slot in four left for parked ones. "Clear" removes the records in the selected time range and kind (by default only those judged before the restart): login-required accounts become ready at once and parked ones go back to normal ordering; an account that is still expired is judged again the next time it is used',
+  'accounts.authReviewLine':
+    'Background review: {due} due ({blocked} unschedulable) · {running} running · next round {next}',
+  'accounts.authReviewPaused':
+    'Background review: {due} due ({blocked} unschedulable) · paused ({reason})',
+  'accounts.authReviewPauseFirstWarm': 'waiting for the first prewarm',
+  'accounts.authReviewDetail':
+    'Background review in the last hour: {recovered} recovered · {login} still on the sign-in page · {challenge} confirm-identity page · {api} API still 401 · {org} organization disabled · {failed} errors · {skipped} skipped. Due records whose accounts cannot be scheduled right now (login required) are reviewed first, with one slot in four left for parked ones. A review starts a browser once the way a worker does and only checks the login: when it can sign in, the browser cookies are written back to the auth file before the browser is closed; no worker is published and no cold-start slot is used',
+  'accounts.authClearScope': 'Scope',
+  'accounts.authClearScopeAll': 'All',
+  'accounts.authClearScope1h': 'Marked in the last hour',
+  'accounts.authClearScope6h': 'Marked in the last 6 hours',
+  'accounts.authClearScope24h': 'Marked in the last 24 hours',
+  'accounts.authClearRestoredOnly': 'Only judged before restart',
+  'accounts.authClearRestoredOnlyHelp':
+    'When checked, only records judged before the restart are cleared (combinable with a time range, such as marked in the last 6 hours) and records judged in this run are left alone; unchecked, everything in the time range is cleared',
+  'accounts.authClearKind': 'Kind',
+  'accounts.authClearKindBoth': 'Both kinds',
+  'accounts.authClearKindLogin': 'Login required',
+  'accounts.authClearKindSuspect': 'Parked suspects',
+  'accounts.authRecordsClear': 'Clear',
+  'accounts.authRecordsClearHelp':
+    'Clear the login-required records in the selected scope and kind: the number is fetched first, then you confirm',
+  'accounts.authRecordsClearConfirm':
+    'Clear {count} login records ({restored} judged before the restart, login required and parked suspects alike; {current} judged in this run)? {released} accounts that need login become ready at once and parked suspects go back to normal ordering; an account that is still expired is judged again the next time it is used.',
+  'accounts.authRecordsCleared': 'Cleared {cleared} (restored to ready: {released})',
+  'accounts.authRecordsNone': 'No login-required records match',
+  'accounts.authRecordsViewParked': 'View parked suspects in the list',
   'models.allChannels': 'All channels',
   'models.pricingAll': 'Free & paid',
   'models.pricingFree': 'Free only',
@@ -2952,11 +3092,16 @@ const en: Record<TranslationKey, string> = {
   'app.driveDetail':
     "Google Drive authorization of enabled accounts: available accounts have obtained a Drive token or completed Drive authorization when signing in through this service, unavailable accounts have no Drive authorization (usually accounts imported with cookies only), storage full accounts are authorized but Drive rejected an upload because their storage is full (storageQuotaExceeded; shown on a line of its own only when there are such accounts), unknown accounts have not been tried yet. For accounts without Drive authorization or with full storage, attachments for regular models are sent inline, with no cooldown and no account switch. Video input for gemini-omni (and images in formats that cannot be sent inline) is uploaded to the account's Drive first, so it only goes to available or unknown accounts, and returns 400 when only unavailable accounts are left; PNG, JPEG, WebP, HEIC, HEIF, BMP and TIFF images are sent inline like the website does (GIF is converted to PNG), need no Drive and work on any account. Signing an account in through this service's login flow (Login or Add account on the Accounts page) completes the website's Drive authorization and marks the account available. All three states are kept for 24 hours in runtime/model-catalogs/drive-accounts.json and survive a restart; obtaining a Drive token does not clear the storage full state but a successful upload does, updating the auth file probes the account again, and a passing admin verification clears the unavailable and storage full records",
   'app.authRecheckDetail':
-    'An upstream 401 first marks the login as suspected (5-minute cooldown); it is rechecked with the saved cookies and only marked as login-required if it is still 401. Accounts marked login-required by the API are rechecked every 15 minutes and restored when the recheck passes; accounts the browser found logged out (an admin verification found no login, or a worker start landed on the sign-in page) are not rechecked and need a new login or an updated auth file. Last hour: {cleared} cleared, {confirmed} confirmed, {recovered} recovered, {invalid} still invalid. Bad accounts kept getting bare rate limits and are left out of prewarm and replacements for 2 hours',
+    'An upstream 401 first marks the login as suspected (5-minute cooldown); it is rechecked with the saved cookies and only marked as login-required if it is still 401. Accounts marked login-required by the API are rechecked every 15 minutes and restored when the recheck passes; accounts the browser found logged out (an admin verification found no login, or a worker start landed on the sign-in page) are not rechecked through the API; the slow background browser review confirms them (see Login-required records on the Accounts page), or sign in again or update the auth file. Last hour: {cleared} cleared, {confirmed} confirmed, {recovered} recovered, {invalid} still invalid. Bad accounts kept getting bare rate limits and are left out of prewarm and replacements for 2 hours',
   'app.catalogSyncPaused': 'Catalog sync paused until {time} ({reason})',
   'app.catalogPauseUpstream': 'upstream 429',
   'app.catalogPauseEgress': 'egress rate limited',
-  'app.catalogSyncPending': '{count} catalogs pending · {suspects} suspected logins to probe',
+  'app.catalogSyncPending': '{count} catalogs pending',
+  'app.authRecordsLine':
+    'Login records · {restored} from before restart · {parked} parked · {due} due',
+  'app.authRecordsDetail':
+    'Background review in the last hour: {recovered} recovered · {login} still on the sign-in page · {challenge} confirm-identity page · {api} API still 401 · {org} organization disabled · {failed} errors · {skipped} skipped',
+  'app.authRecordsPaused': 'background review paused: {reason}',
   'app.catalogSyncDetail':
     'Model catalogs are saved in runtime/model-catalogs and loaded directly on restart; accounts whose catalog is missing or older than 24 hours are refreshed slowly in the background (idle accounts only), pausing on upstream 429 or while the egress is rate limited',
   'app.egressLimited':

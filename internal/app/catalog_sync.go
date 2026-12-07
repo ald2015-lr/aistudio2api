@@ -13,7 +13,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// 模型目录的后台调度：目录写盘缓存（catalog_cache.go）恢复后，只低速刷新缺失、恢复时指纹不一致、疑似登录失效、
+// 模型目录的后台调度：目录写盘缓存（catalog_cache.go）恢复后，只低速刷新缺失、恢复时指纹不一致、
 // 失败待重试与过期（24 小时 ±10%）的账户，并且只取空闲账户（TryRefreshAccountModels，不让正在服务长流的热 Worker
 // 暂停接新请求）。替换原来的启动全量 fan-out（32 并发，1.24 万账户约 3.5 万个请求、6–13 分钟，诊断 diag_busy_2141）
 // 与失败账户每 30 秒全量重试：
@@ -24,6 +24,8 @@ import (
 //     “AI Studio app is disabled” 即清除状态、恢复调度；复查遇到其他失败按退避顺延（1 分钟起到 24 小时，401 直接顺延一个间隔），
 //     状态清除（认证文件更新、管理员清除）后任务改回常规优先级、立即同步。
 //
+// 目录同步成功不影响任何登录判定：用磁盘 Cookie 的 Go 通道通过不说明浏览器能登录（需要登录记录与停放的疑似见 auth_required.go）。
+//
 // 管理操作（验证、登录、导入、批量启用）照旧立即同步（syncNow 与 refreshAccountModelCatalog），不受暂停与速率限制
 
 // catalogPriority 为后台同步任务的优先级（数值小的先取）
@@ -32,7 +34,6 @@ type catalogPriority uint8
 const (
 	catalogPriorityMissing    catalogPriority = iota // 启用、就绪、没有目录
 	catalogPriorityStale                             // 恢复时指纹不一致（或 Build 目录没有恢复）
-	catalogPriorityAuthProbe                         // 疑似登录失效（缓存记过需要登录、认证文件没变）
 	catalogPriorityRetry                             // 失败后按账户退避
 	catalogPriorityExpired                           // 上次成功同步 + TTL×U(0.9,1.1) 已到
 	catalogPriorityOrgRecheck                        // 所属组织停用了 AI Studio：长间隔复查（见 org_disabled.go）
@@ -168,7 +169,7 @@ func (stats *catalogSyncStats) hour(now time.Time) catalogStatBucket {
 
 // catalogStatusCounts 为状态与日志用的任务计数；orgRecheck 为等待长间隔复查的组织停用账户
 type catalogStatusCounts struct {
-	missing, stale, probe, retry, expired, queued, orgRecheck int
+	missing, stale, retry, expired, queued, orgRecheck int
 }
 
 // catalogSyncer 为模型目录的后台调度器；方法全部 nil 安全（测试直接构造的服务没有调度器）
@@ -191,7 +192,6 @@ type catalogSyncer struct {
 	egressDeferredAt time.Time
 	fromDisk         int
 	stale            map[string]struct{}
-	suspects         map[string]struct{}
 	stats            catalogSyncStats
 	// cachedAccounts 与 cachedEnabled 为有目录的账户与其中启用的账户（对照账户池时更新，缺失账户同步成功时累加）
 	cachedAccounts, cachedEnabled int
@@ -224,18 +224,21 @@ type catalogSyncer struct {
 	egressPaused func(key string) bool
 	// probe 为请求的模型不在任何账户目录里时的限频读目录（见 catalog_probe.go）
 	probe missingModelProbe
+	// parkedCount 返回停放的疑似账户数（启动行、汇总行的“疑似失效=”与状态接口的 auth_suspects 沿用原字段名，见 auth_required.go 的
+	// parkedTotal：本次运行内仍是需要登录的不算），由生成服务注入；为空时为 0。它要查账户池，只在 syncer.mu 之外调用
+	parkedCount func() int
 }
 
 // newCatalogSyncer 创建调度器（不带磁盘缓存，newRuntime 用 attach 挂上）
 func newCatalogSyncer(service *trackedService) *catalogSyncer {
 	return &catalogSyncer{
 		service: service, tasks: make(map[string]*catalogTask),
-		stale: make(map[string]struct{}), suspects: make(map[string]struct{}),
-		wake: make(chan struct{}, 1),
+		stale: make(map[string]struct{}),
+		wake:  make(chan struct{}, 1),
 	}
 }
 
-// attach 挂上写盘缓存与启动恢复的结果：恢复时指纹不一致的账户排在缺失之后，疑似失效的账户排在其后、预热时排最后
+// attach 挂上写盘缓存与启动恢复的结果：恢复时指纹不一致的账户排在缺失之后
 func (syncer *catalogSyncer) attach(cache *catalogCache, summary catalogRestoreSummary) {
 	if syncer == nil {
 		return
@@ -247,10 +250,14 @@ func (syncer *catalogSyncer) attach(cache *catalogCache, summary catalogRestoreS
 	for accountID := range summary.Stale {
 		syncer.stale[accountID] = struct{}{}
 	}
-	for accountID := range summary.Suspects {
-		syncer.suspects[accountID] = struct{}{}
+}
+
+// parkedTotal 返回停放的疑似账户数（见 parkedCount）；要查账户池，调用方不持有 syncer.mu
+func (syncer *catalogSyncer) parkedTotal() int {
+	if syncer == nil || syncer.parkedCount == nil {
+		return 0
 	}
-	syncer.publishSuspectsLocked()
+	return syncer.parkedCount()
 }
 
 func (syncer *catalogSyncer) clock() time.Time {
@@ -370,7 +377,7 @@ func (syncer *catalogSyncer) taskLocked(accountID string) *catalogTask {
 }
 
 // classifyLocked 返回新任务的优先级、时间与连续失败次数：没有目录为缺失（不早于缓存记的下次重试），
-// 恢复时不一致、疑似失效、失败待重试依次排后，其余按上次成功同步 + TTL×U(0.9,1.1)。调用方持有 syncer.mu
+// 恢复时不一致、失败待重试依次排后，其余按上次成功同步 + TTL×U(0.9,1.1)。调用方持有 syncer.mu
 func (syncer *catalogSyncer) classifyLocked(accountID string, hasCatalog bool, now time.Time) (catalogPriority, time.Time, int) {
 	entry, cached := syncer.cache.entryOf(accountID)
 	retryAt := unixTime(entry.NextRetry)
@@ -379,9 +386,6 @@ func (syncer *catalogSyncer) classifyLocked(accountID string, hasCatalog bool, n
 	}
 	if _, stale := syncer.stale[accountID]; stale {
 		return catalogPriorityStale, now, 0
-	}
-	if _, suspect := syncer.suspects[accountID]; suspect {
-		return catalogPriorityAuthProbe, now, 0
 	}
 	if cached && entry.Failures > 0 {
 		return catalogPriorityRetry, laterOf(now, retryAt), entry.Failures
@@ -421,20 +425,12 @@ func (syncer *catalogSyncer) reconcile(now time.Time) {
 	defer syncer.mu.Unlock()
 	syncer.lastReconcile = now
 	cachedAccounts, cachedEnabled := 0, 0
-	droppedSuspect := false
 	for _, status := range statuses {
 		hasCatalog := len(status.Models) > 0
 		if hasCatalog {
 			cachedAccounts++
 			if status.Enabled {
 				cachedEnabled++
-			}
-		}
-		if status.State == aistudio.AccountAuthRequired {
-			// 已确认需要登录（aistudio 内部标记、没有经 app 的 noteAuthRequired，账户也可能没有任务）：不再是“疑似失效、等待探测”
-			if _, suspect := syncer.suspects[status.ID]; suspect {
-				delete(syncer.suspects, status.ID)
-				droppedSuspect = true
 			}
 		}
 		if orgRecheckable(status) {
@@ -455,9 +451,6 @@ func (syncer *catalogSyncer) reconcile(now time.Time) {
 		syncer.scheduleLocked(task, priority, due)
 	}
 	syncer.cachedAccounts, syncer.cachedEnabled = cachedAccounts, cachedEnabled
-	if droppedSuspect {
-		syncer.publishSuspectsLocked()
-	}
 }
 
 // countsLocked 返回任务计数（遍历任务，按 catalogStatusCacheTTL 缓存）；调用方持有 syncer.mu
@@ -473,8 +466,6 @@ func (syncer *catalogSyncer) countsLocked(now time.Time) catalogStatusCounts {
 			counts.missing++
 		case catalogPriorityStale:
 			counts.stale++
-		case catalogPriorityAuthProbe:
-			counts.probe++
 		case catalogPriorityRetry:
 			counts.retry++
 		case catalogPriorityExpired:
@@ -512,13 +503,14 @@ func (syncer *catalogSyncer) plan() catalogPlan {
 	}
 	now := syncer.clock()
 	syncer.reconcile(now)
+	suspects := syncer.parkedTotal()
 	syncer.mu.Lock()
 	defer syncer.mu.Unlock()
 	syncer.statusCacheAt = time.Time{}
 	counts := syncer.countsLocked(now)
 	return catalogPlan{
 		fromDisk: syncer.fromDisk, missing: counts.missing, expired: counts.expired,
-		stale: counts.stale, suspects: len(syncer.suspects),
+		stale: counts.stale, suspects: suspects,
 	}
 }
 
@@ -679,9 +671,15 @@ func (syncer *catalogSyncer) periodic(ctx context.Context) {
 	now := syncer.clock()
 	syncer.mu.Lock()
 	reconcile := now.Sub(syncer.lastReconcile) >= catalogReconcileInterval
+	summaryDue := now.Sub(syncer.lastSummary) >= catalogSummaryInterval
 	syncer.mu.Unlock()
 	if reconcile {
 		syncer.reconcile(now)
+	}
+	// 停放的疑似账户数要查账户池，在锁外取
+	parked := 0
+	if summaryDue {
+		parked = syncer.parkedTotal()
 	}
 	syncer.mu.Lock()
 	apply := syncer.applyPending && now.Sub(syncer.lastApplied) >= catalogApplyInterval
@@ -690,8 +688,8 @@ func (syncer *catalogSyncer) periodic(ctx context.Context) {
 		syncer.lastApplied = now
 	}
 	summary := ""
-	if now.Sub(syncer.lastSummary) >= catalogSummaryInterval {
-		summary = syncer.summaryLocked(now)
+	if summaryDue && now.Sub(syncer.lastSummary) >= catalogSummaryInterval {
+		summary = syncer.summaryLocked(now, parked)
 	}
 	syncer.mu.Unlock()
 	if apply && ctx.Err() == nil {
@@ -703,8 +701,9 @@ func (syncer *catalogSyncer) periodic(ctx context.Context) {
 	}
 }
 
-// summaryLocked 返回 5 分钟汇总日志并清零汇总计数（这段时间没有任何同步且没有暂停时为空）；调用方持有 syncer.mu
-func (syncer *catalogSyncer) summaryLocked(now time.Time) string {
+// summaryLocked 返回 5 分钟汇总日志并清零汇总计数（这段时间没有任何同步且没有暂停时为空）；parked 为调用方在锁外取的停放的疑似账户数。
+// 调用方持有 syncer.mu
+func (syncer *catalogSyncer) summaryLocked(now time.Time, parked int) string {
 	syncer.lastSummary = now
 	window := syncer.stats.summary
 	syncer.stats.summary = catalogStatBucket{}
@@ -723,7 +722,7 @@ func (syncer *catalogSyncer) summaryLocked(now time.Time) string {
 	return fmt.Sprintf(
 		"模型目录后台同步 | 成功=%d | 失败=%d | 限流429=%d | 空目录=%d | 账户忙推后=%d | 缺失=%d | 过期=%d | 疑似失效=%d | 队列=%d | 暂停到=%s | 原因=%s",
 		window.synced, window.failed, window.rateLimited, window.empty, window.busy,
-		counts.missing, counts.expired, len(syncer.suspects), counts.queued, pausedUntil, reason,
+		counts.missing, counts.expired, parked, counts.queued, pausedUntil, reason,
 	)
 }
 
@@ -786,10 +785,6 @@ func (syncer *catalogSyncer) dispatch(ctx context.Context, tasks *sync.WaitGroup
 			task.running = false
 			if syncer.tasks[task.accountID] == task {
 				delete(syncer.tasks, task.accountID)
-			}
-			if !exists || status.State == aistudio.AccountAuthRequired {
-				// 已删除或已确认需要登录（例如由登录复核确认、aistudio 内部标记）：不再是“疑似失效、等待探测”
-				syncer.dropSuspectLocked(task.accountID)
 			}
 			syncer.statusCacheAt = time.Time{}
 			syncer.roundDoneLocked(task.accountID, false, false, nil)
@@ -867,7 +862,7 @@ func (syncer *catalogSyncer) syncNow(ctx context.Context, accountID string) ([]a
 	return models, err
 }
 
-// forget 移除账户的任务与嫌疑（账户删除或移出号池后）
+// forget 移除账户的任务（账户删除或移出号池后）
 func (syncer *catalogSyncer) forget(accountID string) {
 	if syncer == nil {
 		return
@@ -876,27 +871,16 @@ func (syncer *catalogSyncer) forget(accountID string) {
 	defer syncer.mu.Unlock()
 	syncer.removeLocked(accountID)
 	delete(syncer.stale, accountID)
-	if _, suspect := syncer.suspects[accountID]; suspect {
-		delete(syncer.suspects, accountID)
-		syncer.publishSuspectsLocked()
-	}
 	if _, inRound := syncer.round[accountID]; inRound {
 		delete(syncer.round, accountID)
 		syncer.finishRoundIfDoneLocked()
 	}
 }
 
-// noteAuthRequired 记录账户被标为需要登录：移出疑似失效；stat 一次认证文件，把时间与当时的修改时间写进缓存（ar/am）。
-// 下次启动时认证文件没变过的账户列为疑似失效，预热排最后、优先低速探测；syncer 为 nil 时不处理，没有缓存时只移出嫌疑
+// noteAuthRequired 记录账户被标为需要登录：stat 一次认证文件，把时间与当时的修改时间写进缓存（ar/am）。只为回退旧版本服务
+// （旧版本据此列疑似失效；本版本的需要登录记录见 auth_required.go）；syncer 为 nil 或没有缓存时不处理
 func (syncer *catalogSyncer) noteAuthRequired(accountID string, at time.Time) {
-	if syncer == nil {
-		return
-	}
-	// 已确认需要登录：移出疑似失效（预热排序与“疑似失效=”计数只算还没有结论的），之后由登录复核或人工恢复处理
-	syncer.mu.Lock()
-	syncer.dropSuspectLocked(accountID)
-	syncer.mu.Unlock()
-	if syncer.cache == nil {
+	if syncer == nil || syncer.cache == nil {
 		return
 	}
 	var modTime time.Time
@@ -913,7 +897,7 @@ func (syncer *catalogSyncer) noteAuthRequired(accountID string, at time.Time) {
 
 // buildChannelEnabled 在运行中新启用 Build 通道后（UPSTREAM_CHANNELS 热更新，见 applyUpstreamChannels）把还没有 Build 目录的账户
 // 排进后台同步：与启动时 Build 目录没有恢复相同，记为“恢复时不一致”、立即到期，受同样的速率与暂停约束。只调整按过期排着的任务
-// （缺失、失败待重试、疑似失效与组织停用复查的任务照原优先级，它们同步时同样会读 Build 目录）；还没有任务的账户由对照账户池补任务时按此归类。
+// （缺失、失败待重试与组织停用复查的任务照原优先级，它们同步时同样会读 Build 目录）；还没有任务的账户由对照账户池补任务时按此归类。
 // syncer 为 nil 时不处理
 func (syncer *catalogSyncer) buildChannelEnabled() {
 	if syncer == nil || syncer.service == nil {
@@ -956,38 +940,13 @@ func (syncer *catalogSyncer) requeue(accountID string) {
 	syncer.kick()
 }
 
-// noteAuthValid 记录账户登录已确认有效（管理验证通过）：移出嫌疑并清掉缓存里的需要登录记录（ar/am）。
-// 随后的目录同步若失败（如上游 429），账户也不再按疑似失效排在预热最后，下次启动也不再列为疑似失效；syncer 为 nil 时不处理
+// noteAuthValid 记录账户登录已确认有效（管理验证通过、浏览器登录、认证文件更新）：清掉缓存里的需要登录记录（ar/am）。
+// 只为回退旧版本服务（回退后旧版本不再把它列为疑似失效）；syncer 为 nil 或没有缓存时不处理
 func (syncer *catalogSyncer) noteAuthValid(accountID string) {
-	if syncer == nil {
+	if syncer == nil || syncer.cache == nil {
 		return
 	}
-	syncer.mu.Lock()
-	syncer.dropSuspectLocked(accountID)
-	syncer.mu.Unlock()
-	if syncer.cache != nil {
-		syncer.cache.clearAuthRequired(accountID)
-	}
-}
-
-// publishSuspectsLocked 把疑似失效账户交给 Worker 管理器（预热时排最后）；调用方持有 syncer.mu
-func (syncer *catalogSyncer) publishSuspectsLocked() {
-	if syncer.service == nil || syncer.service.workers == nil {
-		return
-	}
-	suspects := make(map[string]struct{}, len(syncer.suspects))
-	for accountID := range syncer.suspects {
-		suspects[accountID] = struct{}{}
-	}
-	syncer.service.workers.authSuspects.Store(&suspects)
-}
-
-// dropSuspectLocked 移出嫌疑；调用方持有 syncer.mu
-func (syncer *catalogSyncer) dropSuspectLocked(accountID string) {
-	if _, suspect := syncer.suspects[accountID]; suspect {
-		delete(syncer.suspects, accountID)
-		syncer.publishSuspectsLocked()
-	}
+	syncer.cache.clearAuthRequired(accountID)
 }
 
 // afterRefresh 处理一次单账户同步的结果（后台任务与管理操作共用）：成功写缓存、排下次过期刷新；失败按种类全局暂停、
@@ -1050,8 +1009,8 @@ func (syncer *catalogSyncer) afterRefresh(ctx context.Context, accountID string,
 	}
 }
 
-// succeededLocked 处理成功：写缓存（同时清掉失败与需要登录记录），移出嫌疑，排下次过期刷新，后台结果合并应用。
-// 调用方持有 syncer.mu，返回前释放
+// succeededLocked 处理成功：写缓存（同时清掉失败记录与回退旧版本用的需要登录记录 ar/am），排下次过期刷新，后台结果合并应用。
+// 不影响任何登录判定（需要登录记录与停放的疑似见 auth_required.go）。调用方持有 syncer.mu，返回前释放
 func (syncer *catalogSyncer) succeededLocked(
 	accountID string,
 	models []aistudio.Model,
@@ -1064,7 +1023,6 @@ func (syncer *catalogSyncer) succeededLocked(
 	wasMissing := task.priority == catalogPriorityMissing
 	task.failures = 0
 	delete(syncer.stale, accountID)
-	syncer.dropSuspectLocked(accountID)
 	syncer.successStreak++
 	if syncer.successStreak >= catalogPauseResetSuccesses {
 		syncer.pauseLevel = 0
@@ -1119,8 +1077,8 @@ func (syncer *catalogSyncer) succeededLocked(
 	syncer.mu.Unlock()
 }
 
-// authRequiredLocked 处理登录失效（401 / Code 16，modelsForLease 已把账户标为需要登录）：移出队列与嫌疑，
-// 由 noteAuthRequired 统一写“账号需要登录 | 来源=目录同步”（不再另写失败日志）。运行时上游 401 先记疑似登录失效、由登录复核确认
+// authRequiredLocked 处理登录失效（401 / Code 16，modelsForLease 已把账户标为需要登录）：移出队列，
+// 由 noteAuthRequired 统一写需要登录记录与“账号需要登录 | 来源=目录同步”（接口证据，不再另写失败日志）。运行时上游 401 先记疑似登录失效、由登录复核确认
 // （见 auth_recheck.go）：账户还没被标记时不移出队列，推后到复核之后再同步。调用方持有 syncer.mu，返回前释放
 func (syncer *catalogSyncer) authRequiredLocked(accountID string, err error, now time.Time) {
 	syncer.stats.add(now, func(bucket *catalogStatBucket) { bucket.failed++ })
@@ -1132,14 +1090,13 @@ func (syncer *catalogSyncer) authRequiredLocked(accountID string, err error, now
 		return
 	}
 	syncer.removeLocked(accountID)
-	syncer.dropSuspectLocked(accountID)
 	syncer.roundDoneLocked(accountID, false, false, err)
 	syncer.mu.Unlock()
 	label := accountID
 	if status, ok := syncer.service.pool.StatusOf(accountID); ok && status.Label != "" {
 		label = status.Label
 	}
-	syncer.service.noteAuthRequired(accountID, label, authFromCatalog, err)
+	syncer.service.noteAuthRequired(accountID, label, authMarkFromCause(authFromCatalog, err))
 	syncer.service.publishModelAccess()
 }
 
@@ -1251,15 +1208,13 @@ func (syncer *catalogSyncer) orgCleared(accountID string) {
 	syncer.kick()
 }
 
-// noteOrgDisabled 记录账户进入组织停用状态（见 enterOrgDisabled）：任务改排到 due 的长间隔复查，不再每分钟重试；
-// 疑似失效的记录随之移出（组织停用不是登录失效）。syncer 为 nil 时不处理
+// noteOrgDisabled 记录账户进入组织停用状态（见 enterOrgDisabled）：任务改排到 due 的长间隔复查，不再每分钟重试。syncer 为 nil 时不处理
 func (syncer *catalogSyncer) noteOrgDisabled(accountID string, due time.Time) {
 	if syncer == nil {
 		return
 	}
 	syncer.mu.Lock()
 	defer syncer.mu.Unlock()
-	syncer.dropSuspectLocked(accountID)
 	task := syncer.taskLocked(accountID)
 	task.failures = 0
 	syncer.scheduleLocked(task, catalogPriorityOrgRecheck, due)
@@ -1371,11 +1326,12 @@ func catalogErrorSummary(err error) string {
 	return text
 }
 
-// status 返回状态接口的目录同步状态（计数来自调度器，不在状态请求里遍历账户池）
+// status 返回状态接口的目录同步状态（计数来自调度器，不在状态请求里遍历账户池；停放的疑似账户数在锁外按停放的记录一次加锁查账户池）
 func (syncer *catalogSyncer) status() *api.AdminCatalogSync {
 	if syncer == nil {
 		return nil
 	}
+	parked := syncer.parkedTotal()
 	syncer.mu.Lock()
 	defer syncer.mu.Unlock()
 	now := syncer.clock()
@@ -1383,7 +1339,7 @@ func (syncer *catalogSyncer) status() *api.AdminCatalogSync {
 	hour := syncer.stats.hour(now)
 	status := &api.AdminCatalogSync{
 		Cached: syncer.cachedAccounts, FromDisk: syncer.fromDisk, Missing: counts.missing, Expired: counts.expired,
-		AuthSuspects: len(syncer.suspects), Queued: counts.queued, Running: syncer.running,
+		AuthSuspects: parked, Queued: counts.queued, Running: syncer.running,
 		Synced1h: hour.synced, Failed1h: hour.failed + hour.empty, RateLimited1h: hour.rateLimited, SkippedBusy1h: hour.busy,
 	}
 	if now.Before(syncer.pausedUntil) {
@@ -1392,23 +1348,4 @@ func (syncer *catalogSyncer) status() *api.AdminCatalogSync {
 		status.PauseReason = catalogPauseEgress
 	}
 	return status
-}
-
-// deferAuthSuspects 把疑似登录失效的账户移到候选最后（稳定排序）：预热先用没有嫌疑的账户，疑似失效的由目录调度器逐个探测。
-// 嫌疑来自目录缓存（记过需要登录、认证文件之后没变过），不改登录判定
-func (manager *accountWorkerManager) deferAuthSuspects(accountIDs []string) []string {
-	suspects := manager.authSuspects.Load()
-	if suspects == nil || len(*suspects) == 0 || len(accountIDs) < 2 {
-		return accountIDs
-	}
-	result := make([]string, 0, len(accountIDs))
-	var deferred []string
-	for _, accountID := range accountIDs {
-		if _, suspect := (*suspects)[accountID]; suspect {
-			deferred = append(deferred, accountID)
-			continue
-		}
-		result = append(result, accountID)
-	}
-	return append(result, deferred...)
 }

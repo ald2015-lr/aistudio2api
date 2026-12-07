@@ -1286,7 +1286,8 @@ func adminAccountEqual(left *api.AdminAccount, right *api.AdminAccount) bool {
 		left.ProxyPoolActive == right.ProxyPoolActive && left.ProxyPoolPinned == right.ProxyPoolPinned &&
 		left.ProxyPoolFixedPort == right.ProxyPoolFixedPort && left.OrgDisabled == right.OrgDisabled &&
 		left.Restriction == right.Restriction && left.Transition == right.Transition &&
-		left.ActiveRequests == right.ActiveRequests && left.DeviceBoundSession == right.DeviceBoundSession
+		left.ActiveRequests == right.ActiveRequests && left.DeviceBoundSession == right.DeviceBoundSession &&
+		adminAuthRecordEqual(left.AuthRecord, right.AuthRecord)
 }
 
 // equalBoolPointer 按值比较两个可选布尔
@@ -1295,6 +1296,18 @@ func equalBoolPointer(left *bool, right *bool) bool {
 		return left == right
 	}
 	return *left == *right
+}
+
+// adminAuthRecordEqual 逐字段比较两个账户的需要登录记录（可选，按值比较），时间按时刻比较：AdminAuthRecord 加字段时要同时加在这里
+// （TestAdminAuthRecordEqualCoversFields 用反射检查）
+func adminAuthRecordEqual(left *api.AdminAuthRecord, right *api.AdminAuthRecord) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.Kind == right.Kind && left.Basis == right.Basis && left.Evidence == right.Evidence && left.Source == right.Source &&
+		left.Page == right.Page && left.At.Equal(right.At) && left.FirstAt.Equal(right.FirstAt) && left.Count == right.Count &&
+		left.Restored == right.Restored && left.ReviewAt.Equal(right.ReviewAt) && left.Reviews == right.Reviews &&
+		left.Message == right.Message
 }
 
 // adminCooldownsEqual 判断两份冷却列表相同（含顺序与是否为 nil）；AdminCooldown 加字段时要同时加在这里（TestAdminCooldownEqualCoversFields）

@@ -584,9 +584,9 @@ func TestSyncNowWithoutSyncer(t *testing.T) {
 	syncer.attach(nil, catalogRestoreSummary{})
 }
 
-// TestCatalogNoteAuthValidClearsSuspect 管理验证通过（noteAuthValid）即移出嫌疑、清掉缓存里的需要登录记录，
-// 不等随后的目录同步成功；落盘后下一代运行时不再把它列为疑似失效
-func TestCatalogNoteAuthValidClearsSuspect(t *testing.T) {
+// TestCatalogNoteAuthValidClearsLegacyMark 管理验证通过、浏览器登录、认证文件更新（noteAuthValid）清掉缓存里的需要登录记录（ar/am，
+// 只为回退旧版本保留），不发目录请求；落盘后下一代运行时不再交出它（legacyAuthMarks）
+func TestCatalogNoteAuthValidClearsLegacyMark(t *testing.T) {
 	const accountID = "suspect@example.com"
 	root, dir := t.TempDir(), filepath.Join(t.TempDir(), "model-catalogs")
 	catalogTestAccounts(t, root, accountID)
@@ -604,19 +604,13 @@ func TestCatalogNoteAuthValidClearsSuspect(t *testing.T) {
 	}
 
 	env := newSyncTestEnvAt(t, root)
-	env.service.workers = &accountWorkerManager{}
-	if summary := env.restoreFrom(dir); len(summary.Suspects) != 1 {
-		t.Fatalf("疑似失效 %v，期望 %s", summary.Suspects, accountID)
+	env.restoreFrom(dir)
+	if marks := env.syncer.cache.legacyAuthMarks(); marks[accountID] != now.Unix() {
+		t.Fatalf("恢复后应交出缓存里的需要登录记录，实际 %v", marks)
 	}
 	env.syncer.noteAuthValid(accountID)
-	if env.syncer.status().AuthSuspects != 0 {
-		t.Fatal("验证通过后应移出嫌疑")
-	}
-	if suspects := env.service.workers.authSuspects.Load(); suspects != nil && len(*suspects) != 0 {
-		t.Fatalf("Worker 管理器的疑似失效 %v，应为空", *suspects)
-	}
 	if entry, _ := env.syncer.cache.entryOf(accountID); entry.AuthRequiredAt != 0 || entry.AuthModTime != 0 {
-		t.Fatal("验证通过后应清掉缓存里的需要登录记录")
+		t.Fatal("登录确认有效后应清掉缓存里的需要登录记录")
 	}
 	if env.catalog.callCount() != 0 {
 		t.Fatal("noteAuthValid 不应发目录请求")
@@ -624,60 +618,15 @@ func TestCatalogNoteAuthValidClearsSuspect(t *testing.T) {
 	if err := env.syncer.cache.flush(); err != nil {
 		t.Fatal(err)
 	}
-	next := newSyncTestEnvAt(t, root)
-	if summary := next.restoreFrom(dir); len(summary.Suspects) != 0 {
-		t.Fatalf("落盘后下一代仍列为疑似失效：%v", summary.Suspects)
+	if marks := openCatalogCache(dir, nil).legacyAuthMarks(); len(marks) != 0 {
+		t.Fatalf("落盘后下一代仍交出需要登录记录：%v", marks)
 	}
 }
 
-// TestCatalogConfirmedSuspectDropped 疑似失效的账户确认需要登录后移出“疑似失效”：经 noteAuthRequired（登录复核确认、管理验证等）
-// 时立即移出；aistudio 内部标记、没有经 app 的，对照账户池或调度时发现它需要登录同样移出（原先确认失效的一直算在“疑似失效”里）
-func TestCatalogConfirmedSuspectDropped(t *testing.T) {
-	ids := []string{"confirmed@example.com", "internal@example.com"}
-	root, dir := t.TempDir(), filepath.Join(t.TempDir(), "model-catalogs")
-	catalogTestAccounts(t, root, ids...)
-	now := time.Now()
-	first := syncTestCacheFor(t, root, dir, catalogTestData(t, "alpha"), map[string]time.Time{ids[0]: now, ids[1]: now})
-	cache := openCatalogCache(dir, nil)
-	for _, accountID := range ids {
-		account, err := first.pool.Account(accountID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		modTime, _ := fileModTime(account.StoragePath)
-		cache.noteAuthRequired(accountID, now, modTime)
-	}
-	if err := cache.flush(); err != nil {
-		t.Fatal(err)
-	}
-	env := newSyncTestEnvAt(t, root)
-	env.service.workers = &accountWorkerManager{}
-	if summary := env.restoreFrom(dir); len(summary.Suspects) != 2 {
-		t.Fatalf("疑似失效 %v，期望两个", summary.Suspects)
-	}
-	env.syncer.noteAuthRequired(ids[0], time.Now())
-	if got := env.syncer.status().AuthSuspects; got != 1 {
-		t.Fatalf("确认需要登录后疑似失效 = %d，期望 1", got)
-	}
-	if suspects := env.service.workers.authSuspects.Load(); suspects == nil || len(*suspects) != 1 {
-		t.Fatalf("Worker 管理器的疑似失效应只剩一个：%v", suspects)
-	}
-	if entry, _ := env.syncer.cache.entryOf(ids[0]); entry.AuthRequiredAt == 0 {
-		t.Fatal("确认需要登录仍应记进缓存")
-	}
-	if err := env.gen.pool.MarkAuthRequired(ids[1], "HTTP 401"); err != nil {
-		t.Fatal(err)
-	}
-	env.start(t)
-	waitCatalog(t, "调度时发现需要登录、移出疑似失效", func() bool { return env.syncer.status().AuthSuspects == 0 })
-	if calls := env.catalog.callsFor(ids[1]); calls != 0 {
-		t.Fatalf("需要登录的账户不应同步，实际 %d 次", calls)
-	}
-}
-
-// TestAuthSuspectsPrewarmLastAndProbe 缓存记过需要登录、认证文件之后没变过的账户列为疑似失效：预热排最后、
-// 优先探测，探测成功后清掉嫌疑；认证文件变过的不列嫌疑并清掉记录
-func TestAuthSuspectsPrewarmLastAndProbe(t *testing.T) {
+// TestCatalogRestoreKeepsLegacyMarks 恢复目录缓存不再按认证文件的修改时间列疑似失效、也不清 ar：记过需要登录的账户不论认证文件改没改过
+// 都交给 legacyAuthMarks（由 restoreAuthRequired 按 .auth-required.json 的时间迁入为停放的疑似，见 auth_required.go）。目录同步不再为它们
+// 排探测，启动行与状态的“疑似失效”为停放的疑似账户数；停放的账户在预热候选里排最后
+func TestCatalogRestoreKeepsLegacyMarks(t *testing.T) {
 	ids := []string{"suspect@example.com", "relogin@example.com", "fine@example.com"}
 	root, dir := t.TempDir(), filepath.Join(t.TempDir(), "model-catalogs")
 	catalogTestAccounts(t, root, ids...)
@@ -703,38 +652,48 @@ func TestAuthSuspectsPrewarmLastAndProbe(t *testing.T) {
 
 	env := newSyncTestEnvAt(t, root)
 	env.service.workers = &accountWorkerManager{}
-	summary := env.restoreFrom(dir)
-	if len(summary.Suspects) != 1 {
-		t.Fatalf("疑似失效 %v，期望只有 %s", summary.Suspects, ids[0])
+	env.syncer.parkedCount = env.service.parkedTotal
+	env.restoreFrom(dir)
+	marks := env.syncer.cache.legacyAuthMarks()
+	if len(marks) != 2 || marks[ids[0]] == 0 || marks[ids[1]] == 0 {
+		t.Fatalf("记过需要登录的两个账户都应交出（不看 am），实际 %v", marks)
 	}
-	if entry, _ := env.syncer.cache.entryOf(ids[1]); entry.AuthRequiredAt != 0 || entry.AuthModTime != 0 {
-		t.Fatal("认证文件变过的账户应清掉需要登录记录")
+	if entry, _ := env.syncer.cache.entryOf(ids[1]); entry.AuthRequiredAt == 0 {
+		t.Fatal("恢复不应再清掉认证文件改过的账户的 ar（回退旧版本时照旧可用）")
 	}
-	if order := env.service.workers.deferAuthSuspects(slices.Clone(ids)); !slices.Equal(order, []string{ids[1], ids[2], ids[0]}) {
-		t.Fatalf("预热顺序 %v，疑似失效应排最后", order)
+	// 旧版本记录迁入为停放的疑似（见 restoreAuthRequired），发布停放集合
+	env.service.authRequired = newAuthRequiredRegistry("", nil)
+	if migrated := env.service.authRequired.migrateLegacy(marks, env.service.pool.LoginIdentity, now); migrated != 2 {
+		t.Fatalf("应迁入两条旧版本记录，实际 %d", migrated)
 	}
+	env.service.dropAuthRecord(ids[1])
+	env.service.publishParked()
 	if plan := env.syncer.plan(); plan.suspects != 1 {
-		t.Fatalf("启动计划 %+v", plan)
+		t.Fatalf("启动计划的疑似失效应为停放的疑似账户数，实际 %+v", plan)
 	}
-	if task, _ := env.task(ids[0]); task.priority != catalogPriorityAuthProbe {
-		t.Fatalf("疑似失效账户应按探测优先级排队，实际 %d", task.priority)
+	if task, _ := env.task(ids[0]); task.priority != catalogPriorityExpired {
+		t.Fatalf("停放的账户按常规过期排队，不再优先探测，实际优先级 %d", task.priority)
+	}
+	if order := env.service.workers.deferParked(slices.Clone(ids)); !slices.Equal(order, []string{ids[1], ids[2], ids[0]}) {
+		t.Fatalf("候选顺序 %v，停放的疑似应排最后", order)
 	}
 	env.start(t)
-	waitCatalog(t, "探测疑似失效账户", func() bool { return env.catalog.callCount() == 1 })
-	waitCatalog(t, "探测成功清掉嫌疑", func() bool { return env.syncer.status().AuthSuspects == 0 })
-	if env.catalog.callsFor(ids[0]) != 1 {
-		t.Fatal("应先探测疑似失效账户")
+	time.Sleep(50 * time.Millisecond)
+	if calls := env.catalog.callCount(); calls != 0 {
+		t.Fatalf("没有过期的账户不应同步（不再为疑似失效排探测），实际 %d 次", calls)
 	}
-	if order := env.service.workers.deferAuthSuspects(slices.Clone(ids)); !slices.Equal(order, ids) {
-		t.Fatal("嫌疑清掉后预热顺序应不变")
+	if got := env.syncer.status().AuthSuspects; got != 1 {
+		t.Fatalf("状态的 auth_suspects 应为停放的疑似账户数，实际 %d", got)
 	}
-	waitCatalog(t, "探测成功清掉缓存里的需要登录记录", func() bool {
-		entry, _ := env.syncer.cache.entryOf(ids[0])
-		return entry.AuthRequiredAt == 0 && entry.At > 0
-	})
-	time.Sleep(30 * time.Millisecond)
-	if calls := env.catalog.callCount(); calls != 1 {
-		t.Fatalf("没有过期的账户不应同步，实际 %d 次", calls)
+	// 本次运行内被标为需要登录的停放记录（接口证据等，重启后才停放）不算停放：auth_suspects 与“疑似失效=”只算状态不是需要登录的
+	if err := env.service.pool.MarkAuthRequired(ids[0], "接口 401"); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.syncer.status().AuthSuspects; got != 0 {
+		t.Fatalf("本次运行内仍是需要登录的不算停放，实际 auth_suspects=%d", got)
+	}
+	if split := env.service.parkedSplit(); split.parked != 0 || split.authRequired != 1 || split.disabled != 0 {
+		t.Fatalf("停放的记录按状态分成停放 %d、本次运行需要登录 %d、停用 %d，期望 0、1、0", split.parked, split.authRequired, split.disabled)
 	}
 }
 

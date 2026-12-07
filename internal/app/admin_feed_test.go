@@ -1068,6 +1068,28 @@ func TestAdminAccountEqualCoversFields(t *testing.T) {
 	}
 }
 
+// TestAdminAuthRecordEqualCoversFields 账户的需要登录记录（AdminAccount.AuthRecord）逐字段参与比较：记录只改了次数、复核时间等
+// 一个字段时集中推送照常发布新版本
+func TestAdminAuthRecordEqualCoversFields(t *testing.T) {
+	assertEqualCovers(t, reflect.TypeFor[api.AdminAuthRecord](), func(left, right reflect.Value) bool {
+		return adminAuthRecordEqual(left.Addr().Interface().(*api.AdminAuthRecord), right.Addr().Interface().(*api.AdminAuthRecord))
+	})
+	at := time.Now()
+	left := api.AdminAccount{ID: "a", AuthRecord: &api.AdminAuthRecord{Kind: "login", At: at, FirstAt: at}}
+	right := api.AdminAccount{ID: "a", AuthRecord: &api.AdminAuthRecord{Kind: "login", At: at.UTC(), FirstAt: at.UTC()}}
+	if !adminAccountEqual(&left, &right) {
+		t.Fatal("值相同（指针不同、同一时刻）的需要登录记录应相等")
+	}
+	right.AuthRecord.Count = 2
+	if adminAccountEqual(&left, &right) {
+		t.Fatal("需要登录记录的次数不同时应不相等")
+	}
+	right.AuthRecord = nil
+	if adminAccountEqual(&left, &right) {
+		t.Fatal("一方没有需要登录记录时应不相等")
+	}
+}
+
 // TestAdminCooldownEqualCoversFields AdminCooldown 的每个字段都参与比较
 func TestAdminCooldownEqualCoversFields(t *testing.T) {
 	assertEqualCovers(t, reflect.TypeFor[api.AdminCooldown](), func(left, right reflect.Value) bool {

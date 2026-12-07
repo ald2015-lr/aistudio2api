@@ -129,7 +129,7 @@ func TestDriveInlineFallbackLog(t *testing.T) {
 	}
 
 	// 人工恢复登录（管理验证通过等）清掉生成服务里这个账号的“Drive 不可用”记忆
-	service.noteLoginRestored(account)
+	service.noteLoginRestored(account, "管理验证通过")
 	upstream.driveMu.Lock()
 	forgotten := append([]string(nil), upstream.forgotten...)
 	upstream.driveMu.Unlock()

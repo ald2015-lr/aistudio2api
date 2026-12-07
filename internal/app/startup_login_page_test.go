@@ -67,7 +67,7 @@ func TestStartupLoginPageMarksAuthRequired(t *testing.T) {
 				t.Fatalf("没有租约的启动不应取租约、续签或重复启动: LastUsed=%v 续签=%d 启动=%d",
 					status.LastUsed, counts.refreshes.Load(), launches.Load())
 			}
-			logged := hasLogContaining(service.requests, "账号需要登录 | 来源=启动 | 出口=直连 | 出口限流中=否 | 错误=隔离登录态失效 url=https://accounts.google.com/v3/signin/confirmidentifier")
+			logged := hasLogContaining(service.requests, "账号需要登录 | 来源=启动 | 证据=浏览器确认身份页 | 重启后=停放 | 出口=直连 | 出口限流中=否 | 错误=隔离登录态失效 url=https://accounts.google.com/v3/signin/confirmidentifier")
 			if !item.wantMarked {
 				if status.State != aistudio.AccountReady || logged {
 					t.Fatalf("不应标需要登录: state=%s 日志=%v", status.State, serviceLogMessages(service.requests))

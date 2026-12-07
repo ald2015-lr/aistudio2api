@@ -223,11 +223,11 @@ func (admin *runtimeAdmin) reconcileAuthFiles(previous map[string]authFileStamp,
 }
 
 // reuploadedWhileStopped 把服务停止期间换上认证文件的失效账户按重新上传处理（failure 为它的失效状态，写进日志）：与运行中重新上传相同，
-// 清除这个账户的 403 无权限登记与冷却、需要验证账号的暂停、组织停用或受限、疑似登录失效冷却与登录复核记录，再加入验证队列
-// （手动停用的只记为跳过）。账户池载入的就是新文件、还没有 Worker，不用关闭浏览器与推进认证代际
+// 清除这个账户的 403 无权限登记与冷却、需要验证账号的暂停、组织停用或受限、需要登录记录（重启前判定需要登录的放开、改回就绪）、
+// 疑似登录失效冷却与登录复核记录，再加入验证队列（手动停用的只记为跳过）。账户池载入的就是新文件、还没有 Worker，不用关闭浏览器与推进认证代际
 func (admin *runtimeAdmin) reuploadedWhileStopped(accountID string, failure string) {
 	admin.service.forgetPermissionDenied(accountID, reauthSourceStopped)
-	admin.service.noteLoginRestored(accountID)
+	admin.service.noteLoginRestored(accountID, reauthSourceStopped)
 	admin.requests.log("auth", "INFO", fmt.Sprintf(
 		"服务停止期间认证文件已重新上传，已清除旧判定，加入验证 | 账户=%s | 状态=%s", accountID, failure,
 	))

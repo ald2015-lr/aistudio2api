@@ -43,6 +43,14 @@ func (admin *runtimeAdmin) reauthFailure(summary aistudio.AccountLoginSummary) s
 	if _, listed := admin.service.orgDisabledIdentity(summary.ID); listed {
 		return "组织停用"
 	}
+	// 需要登录记录（见 auth_required.go）：停用账户挂着的需要重新登录（启用账户的已在第一条判断），以及就绪但停放的疑似。
+	// 认证文件按重新上传处理时清除记录（停服期间的由 reconcileAuthFiles 对照，只差轮换 Cookie 的仍按其他进程回写保留）
+	if entry, recorded := admin.service.authRequired.entryOf(summary.ID); recorded {
+		if entry.Kind == authKindLogin {
+			return "需要登录（重启前已判定）"
+		}
+		return "停放的疑似（重启前判定需要登录）"
+	}
 	return ""
 }
 

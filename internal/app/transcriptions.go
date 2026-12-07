@@ -154,6 +154,9 @@ func (service *trackedService) transcriptionCandidates(ctx context.Context, mode
 		return nil, err
 	}
 	service.withoutLimitedStandby(&groups)
+	// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）：账户池在候选里按账户 ID 轮转选号、不看候选顺序，排在最后不起作用，
+	// 还有别的可用候选时从备用账户里去掉（见 withoutParkedStandby）
+	service.workers.withoutParkedStandby(&groups)
 	warmAvailable := append(append([]string(nil), groups.WarmReady...), groups.WarmAvailable...)
 	candidates := service.pool.OrderCandidates(warmAvailable, modelID)
 	candidates = append(candidates, service.pool.OrderCandidates(groups.StandbyReady, modelID)...)

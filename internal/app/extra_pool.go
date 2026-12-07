@@ -782,7 +782,8 @@ func (manager *accountWorkerManager) buildExtraView(
 		}
 		sample = append(sample, member.ID)
 	}
-	ranked := manager.deferAuthSuspects(manager.rankColdCandidates(aistudio.PoolScopeExtra, sample))
+	// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）排在最后
+	ranked := manager.deferParked(manager.rankColdCandidates(aistudio.PoolScopeExtra, sample))
 	view.cold = slices.Clone(ranked[:min(len(ranked), extraColdKeep)])
 	return view
 }

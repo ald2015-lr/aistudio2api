@@ -22,7 +22,7 @@ import (
 //     上传、视频的 401，管理页停用，认证文件变化，目录被同步成空，重启后读回或其他进程写入的需要验证账号暂停等；
 //   - 淘汰循环对它空闲即关，忙碌等请求结束；不排空、不要求可接替账户、不走排空超时，关闭后只补齐预热，不按冷却模型挑替补。
 // 淘汰选号（pickIdleVictimFor）把它排在死槽位之前，按需替换、现场回收、空闲回收都先关它。
-// “账号需要登录”日志由 noteAuthRequired 统一写（持久行，同账号 1 分钟最多一条），是第 5 项（需要登录误判）的诊断依据
+// “账号需要登录”日志与需要登录记录由 noteAuthRequired 统一写（持久行，同账号 1 分钟最多一条），是第 5 项（需要登录误判）的诊断依据
 
 // 不可调度的原因（与 aistudio.WarmWorkerState.Unschedulable 一致），写进“WAA Worker 释放 | 原因=”
 const (
@@ -66,6 +66,7 @@ const (
 	authFromCatalog                                  // 模型目录同步的 401
 	authFromVerify                                   // 管理页验证判定登录已失效
 	authFromOther                                    // 其他请求（CountTokens、文件、视频、Live 等）的 401，经登录复核确认
+	authFromReview                                   // 后台浏览器复核判定登录已失效（见 auth_required.go）
 )
 
 // String 返回来源在日志中的写法
@@ -85,6 +86,8 @@ func (source authRequiredSource) String() string {
 		return "管理验证"
 	case authFromOther:
 		return "其他请求"
+	case authFromReview:
+		return "后台复核"
 	default:
 		return "未知"
 	}
@@ -108,8 +111,8 @@ func authRequiredSourceFrom(ctx context.Context) authRequiredSource {
 	return authFromReplay
 }
 
-// authRequiredHook 为 Worker 管理器在账户确认需要登录后调用的生成服务回调（写“账号需要登录”，见 noteAuthRequired）
-type authRequiredHook func(accountID, label string, source authRequiredSource, cause error)
+// authRequiredHook 为 Worker 管理器在账户确认需要登录后调用的生成服务回调（写需要登录记录与“账号需要登录”，见 noteAuthRequired）
+type authRequiredHook func(accountID, label string, mark authMark)
 
 // authRequiredNotes 为“账号需要登录”日志的去重状态：每个账号最近一次写日志的时间；零值可用
 type authRequiredNotes struct {
@@ -153,20 +156,21 @@ func (manager *accountWorkerManager) releaseUnschedulable(accountID string, reas
 	manager.registerUnschedulable(accountID, current)
 }
 
-// confirmAuthRequired 在账户确认需要登录、标记已写入后调用：登记释放它的驻留 Worker，并经生成服务写“账号需要登录”
-// （服务没有挂上回调时只登记释放）。认证续签器与 Worker 启动路径用它，manager 为 nil 时不做任何事
-func (manager *accountWorkerManager) confirmAuthRequired(accountID, label string, source authRequiredSource, cause error) {
-	manager.confirmAuthRequiredWith(accountID, label, source, cause, "")
+// confirmAuthRequired 在账户确认需要登录、标记已写入后调用：登记释放它的驻留 Worker，并经生成服务写需要登录记录与“账号需要登录”
+// （服务没有挂上回调时只登记释放）。mark 为标记的来源与证据（见 auth_evidence.go）。认证续签器与 Worker 启动路径用它，manager 为 nil 时不做任何事
+func (manager *accountWorkerManager) confirmAuthRequired(accountID, label string, mark authMark) {
+	manager.confirmAuthRequiredWith(accountID, label, mark, "")
 }
 
 // confirmAuthRequiredWith 与 confirmAuthRequired 相同，extra 非空时追加在“账号需要登录”日志末尾（如登录复核的“复核=仍失效”）
-func (manager *accountWorkerManager) confirmAuthRequiredWith(accountID, label string, source authRequiredSource, cause error, extra string) {
+func (manager *accountWorkerManager) confirmAuthRequiredWith(accountID, label string, mark authMark, extra string) {
 	if manager == nil {
 		return
 	}
 	manager.releaseUnschedulable(accountID, unschedulableAuthRequired)
 	if note := manager.authRequired.Load(); note != nil {
-		(*note)(accountID, label, source, withAuthNoteExtra(cause, extra))
+		mark.cause = withAuthNoteExtra(mark.cause, extra)
+		(*note)(accountID, label, mark)
 	}
 }
 
@@ -243,10 +247,12 @@ func unschedulableReasonsText(reasons map[string]int) string {
 	return strings.Join(parts, "、")
 }
 
-// noteAuthRequired 统一写“账号需要登录”日志（持久行，同账号 1 分钟最多一条），把需要登录的时间记进模型目录缓存
-// （catalogSyncer.noteAuthRequired，供疑似失效账号的预热排序与探测顺序，并移出疑似失效），并给登录复核记下证据来源。只在账号此刻确实需要登录（停用账号的认证结果写成停用，同样算）
-// 时写：登录在这之前已被替换、标记没有写入时不写。带账号的出口与出口是否判定限流，第 5 项（需要登录误判）按 来源 × 出口限流中 统计
-func (service *trackedService) noteAuthRequired(accountID, label string, source authRequiredSource, cause error) {
+// noteAuthRequired 为需要登录标记的唯一写入入口（mark 为调用方显式给出的来源与证据，见 auth_evidence.go）：写需要登录记录（recordAuthMark：
+// 持久记录、账户池的保持、登录复核的证据类型与停放集合，见 auth_required.go），把需要登录的时间记进模型目录缓存（ar/am，只给回退旧版本用），
+// 再写“账号需要登录”日志（持久行，同账号 1 分钟最多一条）。只在账号此刻确实需要登录（停用账号的认证结果写成停用，同样算）时写：
+// 登录在这之前已被替换、标记没有写入时不写。日志带证据、重启后的处理、账号的出口与出口是否判定限流，第 5 项（需要登录误判）按
+// 来源 × 出口限流中 统计
+func (service *trackedService) noteAuthRequired(accountID, label string, mark authMark) {
 	if service == nil || service.pool == nil || service.requests == nil {
 		return
 	}
@@ -256,15 +262,17 @@ func (service *trackedService) noteAuthRequired(accountID, label string, source 
 		return
 	}
 	now := time.Now()
-	// 证据来源（登录复核只复核接口证据，见 auth_recheck.go）与目录缓存的需要登录记录每次都记，不受下面日志去重的限制。
-	// 管理验证另按浏览器结论重记（见 verifyLogin）
-	service.authRecheck.noteMarked(accountID, source == authFromStartup)
+	// 记录、证据类型与目录缓存的需要登录记录每次都记，不受下面日志去重的限制
+	entry := service.recordAuthMark(accountID, label, mark, now)
 	service.catalogSync.noteAuthRequired(accountID, now)
 	if !service.authNotes.allow(accountID, now) {
 		return
 	}
-	// 状态接口里“最近 10 分钟新增需要登录”按这条日志计数（同账号 1 分钟最多一次）
-	service.authMarks.add(now)
+	// 状态接口里“最近 10 分钟新增需要登录”按这条日志计数（同账号 1 分钟最多一次）；后台复核再次确认本来就需要登录的账户不算新增
+	if !mark.reconfirm {
+		service.authMarks.add(now)
+	}
+	cause := mark.cause
 	extra := ""
 	var noted *authNoteExtraError
 	if errors.As(cause, &noted) {
@@ -279,8 +287,9 @@ func (service *trackedService) noteAuthRequired(accountID, label string, source 
 		label = accountID
 	}
 	service.requests.logDurable(label, "WARN", fmt.Sprintf(
-		"账号需要登录 | 来源=%s | 出口=%s | 出口限流中=%s | 错误=%s%s",
-		source, aistudio.EgressLabel(key), limited, authRequiredCauseSummary(cause), extra,
+		"账号需要登录 | 来源=%s | 证据=%s | 重启后=%s | 出口=%s | 出口限流中=%s | 错误=%s%s",
+		mark.source, authEvidenceText(mark), authAfterRestartText(entry), aistudio.EgressLabel(key), limited,
+		authRequiredCauseSummary(cause), extra,
 	))
 }
 

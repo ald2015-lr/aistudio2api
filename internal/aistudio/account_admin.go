@@ -276,8 +276,8 @@ func (p *AccountPool) SetEnabled(accountID string, enabled bool) (*Account, bool
 		account.State = AccountDisabled
 		account.stateMessage = ""
 	} else if wasDisabled {
-		account.State = initialAccountState(account.Config, account.StorageState)
-		account.stateMessage = ""
+		// 挂着需要登录保持（重启前浏览器判定需要登录）的账户启用后仍是需要登录（见 reenableLocked）
+		account.reenableLocked()
 	}
 	// 启用状态影响模型可用通道的统计与候选资格（与 SaveConfig 相同）
 	p.eligibilityVersion++

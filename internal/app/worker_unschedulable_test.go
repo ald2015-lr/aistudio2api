@@ -112,7 +112,7 @@ func TestAuthRequiredWorkerReleasedImmediately(t *testing.T) {
 	if hasLogContaining(requests, "冷却淘汰") || hasLogContaining(requests, "替补") {
 		t.Fatalf("不可调度释放不写冷却淘汰、不启替补，日志 = %v", serviceLogMessages(requests))
 	}
-	if !hasLogContaining(requests, "账号需要登录 | 来源=续签重放 | 出口=直连 | 出口限流中=否 | 错误=") {
+	if !hasLogContaining(requests, "账号需要登录 | 来源=续签重放 | 证据=接口 | 重启后=停放 | 出口=直连 | 出口限流中=否 | 错误=") {
 		t.Fatalf("应记录账号需要登录，日志 = %v", serviceLogMessages(requests))
 	}
 	// 预热补位：B 接替（A 需要登录，不再预热）
@@ -602,7 +602,7 @@ func TestVerifyLoginKeepsCatalog(t *testing.T) {
 		if !waitUntil(3*time.Second, func() bool { return !slices.Contains(admin.workers.WarmAccountIDs(), accountID) }) {
 			t.Fatalf("验证判定登录失效后应释放 Worker，驻留 Worker = %v", admin.workers.WarmAccountIDs())
 		}
-		if !hasLogContaining(admin.requests, "账号需要登录 | 来源=管理验证 | 出口=直连 | 出口限流中=否 | 错误=跳转到登录页") {
+		if !hasLogContaining(admin.requests, "账号需要登录 | 来源=管理验证 | 证据=浏览器确认身份页 | 重启后=停放 | 出口=直连 | 出口限流中=否 | 错误=跳转到登录页") {
 			t.Fatalf("应记录账号需要登录，日志 = %v", serviceLogMessages(admin.requests))
 		}
 	})
@@ -667,22 +667,22 @@ func TestAuthRequiredLogFields(t *testing.T) {
 	pool, _ := testAccountPool(t, a, b)
 	registry, _ := newConsoleTestRegistry(consoleQueueSize, consoleDurableQueueSize)
 	service := &trackedService{pool: pool, requests: registry}
-	service.noteAuthRequired(a, "label-a", authFromGeneration, authFailureError())
+	service.noteAuthRequired(a, "label-a", apiMark(authFromGeneration, authFailureError()))
 	if entries := durableMessages(registry); len(entries) != 0 {
 		t.Fatalf("账号仍可调度时不应写，日志 = %v", entries)
 	}
 	if err := pool.MarkAuthRequired(a, "HTTP 401"); err != nil {
 		t.Fatal(err)
 	}
-	service.noteAuthRequired(a, "label-a", authFromGeneration, authFailureError())
+	service.noteAuthRequired(a, "label-a", apiMark(authFromGeneration, authFailureError()))
 	entries := durableMessages(registry)
-	want := "账号需要登录 | 来源=生成 | 出口=直连 | 出口限流中=否 | 错误=AI Studio GenerateContent 返回 HTTP 401"
+	want := "账号需要登录 | 来源=生成 | 证据=接口 | 重启后=停放 | 出口=直连 | 出口限流中=否 | 错误=AI Studio GenerateContent 返回 HTTP 401"
 	if len(entries) != 1 || entries[0].Source != "label-a" || entries[0].Level != "WARN" || !strings.HasPrefix(entries[0].Message, want) ||
 		strings.Contains(entries[0].Message, "\n") {
 		t.Fatalf("应写一条持久行 %q（错误压成一行），实际 %+v", want, entries)
 	}
 	// 同账号 1 分钟内不再写（续签重放、生成、流内可能先后确认同一次失效）
-	service.noteAuthRequired(a, "label-a", authFromStream, authFailureError())
+	service.noteAuthRequired(a, "label-a", apiMark(authFromStream, authFailureError()))
 	if entries := durableMessages(registry); len(entries) != 0 {
 		t.Fatalf("同账号 1 分钟内应只写一条，日志 = %v", entries)
 	}
@@ -692,17 +692,18 @@ func TestAuthRequiredLogFields(t *testing.T) {
 	if err := pool.MarkAuthRequired(b, "HTTP 401"); err != nil {
 		t.Fatal(err)
 	}
-	service.noteAuthRequired(b, "", authFromVerify, nil)
+	// 管理验证浏览器停在登录页：浏览器证据，重启后仍需要登录
+	service.noteAuthRequired(b, "", browserMark(authFromVerify, "https://accounts.google.com/v3/signin/identifier?flowName=x", "", nil))
 	entries = durableMessages(registry)
 	if len(entries) != 1 || entries[0].Source != b ||
-		entries[0].Message != "账号需要登录 | 来源=管理验证 | 出口=直连 | 出口限流中=是 | 错误=-" {
+		entries[0].Message != "账号需要登录 | 来源=管理验证 | 证据=浏览器登录页 | 重启后=仍需要登录 | 出口=直连 | 出口限流中=是 | 错误=-" {
 		t.Fatalf("另一个账号应照常写，实际 %+v", entries)
 	}
 	// 过了 1 分钟同账号可以再写；过长的错误截断
 	service.authNotes.mu.Lock()
 	service.authNotes.logged[a] = time.Now().Add(-authRequiredNoteInterval - time.Second)
 	service.authNotes.mu.Unlock()
-	service.noteAuthRequired(a, "label-a", authFromStream, errors.New(strings.Repeat("长", 500)))
+	service.noteAuthRequired(a, "label-a", apiMark(authFromStream, errors.New(strings.Repeat("长", 500))))
 	entries = durableMessages(registry)
 	if len(entries) != 1 || !strings.Contains(entries[0].Message, "来源=流内") ||
 		!strings.HasSuffix(entries[0].Message, strings.Repeat("长", authRequiredCauseLimit)+"…") {
@@ -736,7 +737,7 @@ func TestAuthRequiredSourceLabels(t *testing.T) {
 			if status := authTestStatus(t, pool); status.State != aistudio.AccountAuthRequired {
 				t.Fatalf("应标为需要登录，实际 %s", status.State)
 			}
-			if !hasLogContaining(manager.requests, "账号需要登录 | 来源=启动 | 出口=直连") || hasLogContaining(manager.requests, "来源=续签重放") {
+			if !hasLogContaining(manager.requests, "账号需要登录 | 来源=启动 | 证据=接口 | 重启后=停放 | 出口=直连") || hasLogContaining(manager.requests, "来源=续签重放") {
 				t.Fatalf("启动阶段的登录失效应记为启动，日志 = %v", serviceLogMessages(manager.requests))
 			}
 		})
@@ -781,7 +782,7 @@ func TestStreamAuthRequiredReleasesWorker(t *testing.T) {
 	if !waitUntil(3*time.Second, func() bool { return !slices.Contains(manager.WarmAccountIDs(), partitionNormalA) }) {
 		t.Fatalf("请求结束后应释放 Worker，驻留 Worker = %v", manager.WarmAccountIDs())
 	}
-	if !hasLogContaining(requests, "账号需要登录 | 来源=流内 | 出口=直连 | 出口限流中=否") ||
+	if !hasLogContaining(requests, "账号需要登录 | 来源=流内 | 证据=接口 | 重启后=停放 | 出口=直连 | 出口限流中=否") ||
 		!waitUntil(time.Second, func() bool { return hasLogContaining(requests, "WAA Worker 释放 | 原因=需要登录") }) {
 		t.Fatalf("应记录流内需要登录与释放，日志 = %v", serviceLogMessages(requests))
 	}
@@ -809,7 +810,7 @@ func TestGenerationAuthRequiredReleasesWorker(t *testing.T) {
 	if !waitUntil(3*time.Second, func() bool { return !slices.Contains(manager.WarmAccountIDs(), partitionNormalA) }) {
 		t.Fatalf("请求结束后应释放 Worker，驻留 Worker = %v", manager.WarmAccountIDs())
 	}
-	if !hasLogContaining(requests, "账号需要登录 | 来源=生成 | 出口=直连 | 出口限流中=否") ||
+	if !hasLogContaining(requests, "账号需要登录 | 来源=生成 | 证据=接口 | 重启后=停放 | 出口=直连 | 出口限流中=否") ||
 		!waitUntil(time.Second, func() bool { return hasLogContaining(requests, "WAA Worker 释放 | 原因=需要登录") }) {
 		t.Fatalf("应记录生成路径的需要登录与释放，日志 = %v", serviceLogMessages(requests))
 	}

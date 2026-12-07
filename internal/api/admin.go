@@ -71,6 +71,9 @@ type AdminStatus struct {
 	CatalogSync *AdminCatalogSync `json:"catalog_sync,omitempty"`
 	// AuthRecheck 为登录复核（疑似登录失效的复核与需要登录账户的定期复核）的状态；服务未运行时为空
 	AuthRecheck *AdminAuthRecheck `json:"auth_recheck,omitempty"`
+	// AuthRecords 为需要登录记录（重启后仍需要重新登录、停放的疑似）与后台浏览器复核的状态（见 AdminAuthRecords）；没有记录、
+	// 最近一小时也没有复核结论时省略
+	AuthRecords *AdminAuthRecords `json:"auth_records,omitempty"`
 	// BadAccounts 为现在标为坏号（连续裸限流、期间没有成功）、移出预热、扩容与替补候选的账号数
 	BadAccounts int `json:"bad_accounts,omitempty"`
 	// ProxyPool 为 IP 池的实时状态（见 AdminProxyPool）：关闭且没有浏览器在用旧出口时省略
@@ -291,7 +294,7 @@ type AdminCatalogSync struct {
 	FromDisk      int       `json:"from_disk"`     // 本代运行时启动时从磁盘恢复的账户
 	Missing       int       `json:"missing"`       // 启用、就绪却没有目录的账户
 	Expired       int       `json:"expired"`       // 目录超过有效期、等待刷新的账户
-	AuthSuspects  int       `json:"auth_suspects"` // 疑似登录失效、等待探测的账户
+	AuthSuspects  int       `json:"auth_suspects"` // 停放的疑似账户数（沿用原字段名：重启前判定需要登录、冷启动与选号排最后）
 	Queued        int       `json:"queued"`
 	Running       int       `json:"running"`
 	PausedUntil   time.Time `json:"paused_until,omitempty"`
@@ -576,6 +579,99 @@ type AdminAccount struct {
 	// 原地续签（没有材料，或只有 Windows 能续签），与启动、导入时那行“设备绑定会话”WARN 同一口径；前端在账户行显示徽标，提示改用浏览器登录
 	// （Windows 上也可以 Chrome 导入）。按账户池缓存的判断给出，列表轮询不解析认证扩展
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
+	// AuthRecord 为账户的需要登录记录（见 AdminAuthRecord）：重启后仍需要重新登录、或停放的疑似（就绪，冷启动与选号排最后）；没有记录时省略
+	AuthRecord *AdminAuthRecord `json:"auth_record,omitempty"`
+}
+
+// AdminAuthRecord 为一个账户的需要登录记录（跨重启保留，写在账户目录的 .auth-required.json）。Kind 为 login（需要重新登录：Worker 启动或
+// 管理验证时浏览器停在 Google 登录页，重启后仍不可调度）或 suspect（停放的疑似：接口 401、确认身份或挑战页、同一出口成批的登录页、
+// 旧版本记录，重启后仍就绪，只在没有其他账户可用时才启动）；Basis 为依据（login_page、challenge_page、batch、api、legacy），
+// Evidence 为证据（browser、api、legacy），Source 为最近一次标记的来源（启动、管理验证、生成、后台复核等），Page 为浏览器证据的页面
+// （host+path，不含查询参数）；At、FirstAt 为最近一次与第一次的时间，Count 为次数；Restored 为记录早于本代生成服务按记录恢复的时刻
+// （重启前已判定）；ReviewAt 为下一次后台复核的时间，Reviews 为复核过的次数；Message 为最近一次的原文（已打码、截短）
+type AdminAuthRecord struct {
+	Kind     string    `json:"kind"`
+	Basis    string    `json:"basis"`
+	Evidence string    `json:"evidence"`
+	Source   string    `json:"source"`
+	Page     string    `json:"page,omitempty"`
+	At       time.Time `json:"at"`
+	FirstAt  time.Time `json:"first_at"`
+	Count    int       `json:"count"`
+	Restored bool      `json:"restored,omitempty"`
+	ReviewAt time.Time `json:"review_at,omitzero"`
+	Reviews  int       `json:"reviews,omitempty"`
+	Message  string    `json:"message,omitempty"`
+}
+
+// AdminAuthRecordEntry 为需要登录记录列表（GET /api/accounts/auth-records）的一项：账户 ID、显示名与它的记录
+type AdminAuthRecordEntry struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	AdminAuthRecord
+}
+
+// AdminAuthRecords 为状态接口里的需要登录记录与后台浏览器复核：Login、Parked 为需要重新登录与停放的疑似（种类为 suspect）的记录数，
+// ParkedAuthRequired 为 Parked 里本次运行内仍是需要登录的（接口证据、确认身份页、同一出口成批在本次运行内照旧不可调度，重启后才停放），
+// ParkedDisabled 为 Parked 里停用的账户（不参与调度，启用后才停放），其余为停放（启用、不是需要登录，冷启动与选号排最后）；
+// RestoredLogin、RestoredParked 为其中重启前已判定的；ReviewDue 为复核时间已到的记录数（含停用、组织停用的账户：它们不复核），
+// ReviewDueBlocked 为其中账户此刻不可调度（需要登录）的（复核排在前面），ReviewRunning 为进行中的后台复核；NextRound 为下一轮复核的时间
+// （生成服务进入运行不满 10 分钟时为第一轮最早开始的时间；满了还在等首轮预热时省略），PauseReason 为暂停原因（满 10 分钟后仍在等首轮预热、
+// 出口限流）；以下为最近一小时的复核结论：Recovered 为浏览器能登录（清除记录），LoginPage 为仍停在 Google 登录页，Challenge 为确认身份页，
+// StillAPI 为浏览器已登录、写回 Cookie 后接口仍 401，OrgDisabled 为组织停用，Failed 为出错（网络、代理、超时等），Skipped 为推后
+// （出口限流、正在启动、端口暂停等）
+type AdminAuthRecords struct {
+	Login              int       `json:"login"`
+	Parked             int       `json:"parked"`
+	ParkedAuthRequired int       `json:"parked_auth_required"`
+	ParkedDisabled     int       `json:"parked_disabled"`
+	RestoredLogin      int       `json:"restored_login"`
+	RestoredParked     int       `json:"restored_parked"`
+	ReviewDue          int       `json:"review_due"`
+	ReviewDueBlocked   int       `json:"review_due_blocked"`
+	ReviewRunning      int       `json:"review_running"`
+	NextRound          time.Time `json:"next_round,omitzero"`
+	PauseReason        string    `json:"pause_reason,omitempty"`
+	Recovered1h        int       `json:"recovered_1h"`
+	LoginPage1h        int       `json:"login_page_1h"`
+	Challenge1h        int       `json:"challenge_1h"`
+	StillAPI1h         int       `json:"still_api_1h"`
+	OrgDisabled1h      int       `json:"org_disabled_1h,omitempty"`
+	Failed1h           int       `json:"failed_1h"`
+	Skipped1h          int       `json:"skipped_1h"`
+}
+
+// AuthRecordsService 为管理服务可选实现的需要登录记录能力：实现时 GET /api/accounts/auth-records 返回记录列表，
+// POST /api/accounts/auth-records/clear 解除记录；没有实现时两个接口都返回 404（旧的管理服务与测试替身不受影响）
+type AuthRecordsService interface {
+	AuthRecords(context.Context) ([]AdminAuthRecordEntry, error)
+	ClearAuthRecords(context.Context, AuthRecordsClearInput) (AuthRecordsClearResult, error)
+}
+
+// AuthRecordsClearInput 为解除需要登录记录的条件：AccountIDs 为指定的账户（不区分大小写），All 为全部；Kind 为 login、suspect 或空（两种）；
+// Since、Until 按记录的最近一次时间过滤（含两端）；RestoredOnly 只解除重启前已判定的；AccountIDs、All、Since、Until、RestoredOnly
+// 都没有时按无效请求返回 400。DryRun 只返回将解除的个数，不解除（管理页的确认框用）
+type AuthRecordsClearInput struct {
+	AccountIDs   []string  `json:"account_ids"`
+	All          bool      `json:"all"`
+	Kind         string    `json:"kind,omitempty"`
+	Since        time.Time `json:"since,omitzero"`
+	Until        time.Time `json:"until,omitzero"`
+	RestoredOnly bool      `json:"restored_only,omitempty"`
+	DryRun       bool      `json:"dry_run,omitempty"`
+}
+
+// Selective 返回是否给了选择条件（账户、全部、时间范围或只解除重启前已判定的）
+func (input AuthRecordsClearInput) Selective() bool {
+	return input.All || len(input.AccountIDs) > 0 || !input.Since.IsZero() || !input.Until.IsZero() || input.RestoredOnly
+}
+
+// AuthRecordsClearResult 为解除需要登录记录的结果：Cleared 为解除（DryRun 时为将解除）的记录数，Restored 为其中重启前已判定的
+// （其余为本次运行内判定的），Released 为其中由需要登录恢复就绪的账户数（DryRun 时为此刻需要登录、将恢复的启用账户数）
+type AuthRecordsClearResult struct {
+	Cleared  int `json:"cleared"`
+	Restored int `json:"restored"`
+	Released int `json:"released"`
 }
 
 // AccountInput 表示已有账户配置
@@ -975,6 +1071,8 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/accounts/permission-denied", s.handlePermissionDenied)
 	mux.HandleFunc("POST /api/accounts/permission-denied/clear", s.handleClearPermissionDenied)
 	mux.HandleFunc("POST /api/accounts/org-disabled/clear", s.handleClearOrgDisabled)
+	mux.HandleFunc("GET /api/accounts/auth-records", s.handleAuthRecords)
+	mux.HandleFunc("POST /api/accounts/auth-records/clear", s.handleClearAuthRecords)
 	mux.HandleFunc("GET /api/requests", s.handleRequests)
 	mux.HandleFunc("POST /api/requests/{id}/cancel", s.handleCancelRequest)
 	mux.HandleFunc("GET /api/events", s.handleAdminEvents)
@@ -1223,6 +1321,54 @@ func (s *server) handleClearOrgDisabled(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"cleared": cleared})
+}
+
+// handleAuthRecords 返回需要登录记录（需要重新登录与停放的疑似）列表 {"accounts":[...]}，按最近一次从新到旧；
+// 管理服务没有实现 AuthRecordsService 时返回 404
+func (s *server) handleAuthRecords(w http.ResponseWriter, r *http.Request) {
+	records, ok := s.config.Admin.(AuthRecordsService)
+	if !ok {
+		writeAdminError(w, http.StatusNotFound, "not_found", "不支持需要登录记录")
+		return
+	}
+	entries, err := records.AuthRecords(r.Context())
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	if entries == nil {
+		entries = []AdminAuthRecordEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string][]AdminAuthRecordEntry{"accounts": entries})
+}
+
+// handleClearAuthRecords 解除需要登录记录：按指定账户、全部、时间范围、种类、只解除重启前已判定的筛选（选择条件都没有、种类不认识时 400），
+// dry_run 只返回将解除的个数；返回 {"cleared":N,"released":M}
+func (s *server) handleClearAuthRecords(w http.ResponseWriter, r *http.Request) {
+	records, ok := s.config.Admin.(AuthRecordsService)
+	if !ok {
+		writeAdminError(w, http.StatusNotFound, "not_found", "不支持需要登录记录")
+		return
+	}
+	var input AuthRecordsClearInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if !input.Selective() {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "需要 account_ids、all、since、until 或 restored_only")
+		return
+	}
+	if input.Kind != "" && input.Kind != "login" && input.Kind != "suspect" {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "kind 只能是 login、suspect 或省略")
+		return
+	}
+	result, err := records.ClearAuthRecords(r.Context(), input)
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *server) handleClearPermissionDenied(w http.ResponseWriter, r *http.Request) {

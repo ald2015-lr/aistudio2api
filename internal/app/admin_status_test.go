@@ -32,7 +32,7 @@ func TestStatusIncludesEgressAndCatalogSync(t *testing.T) {
 	if err := env.pool.MarkAuthRequired("a@example.com", "HTTP 401"); err != nil {
 		t.Fatal(err)
 	}
-	service.noteAuthRequired("a@example.com", "", authFromGeneration, authFailureError())
+	service.noteAuthRequired("a@example.com", "", apiMark(authFromGeneration, authFailureError()))
 	admin := &runtimeAdmin{pool: env.pool, service: service, requests: service.requests, workers: env.manager}
 
 	stopped, err := admin.Status(context.Background())

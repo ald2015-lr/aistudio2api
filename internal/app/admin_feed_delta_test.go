@@ -481,6 +481,7 @@ func (source *feedScenarioSource) forceChange(kind int) {
 		} else {
 			account.Message = "检查点"
 		}
+		account.AuthRecord = feedScenarioAuthRecord(account)
 		return
 	}
 	list := slices.Clone(source.cooldowns[account.ID])
@@ -498,6 +499,29 @@ func (source *feedScenarioSource) forceChange(kind int) {
 // feedScenarioUntil 为场景里冷却的恢复时间（固定值，金样可复现）
 var feedScenarioUntil = time.Date(2026, 12, 7, 8, 0, 0, 0, time.UTC)
 
+// feedScenarioAuthRecord 为场景里账户的需要登录记录（AdminAccount.AuthRecord，固定内容，金样可复现）：状态为需要登录或说明为“需要重新登录”
+// 时为重启前已判定的需要重新登录，停用的账户为停放的疑似，其余没有。改状态、说明、启用时随之重算（每次换新的指针，不原地改），不多取
+// 随机数：记录只在账户的这几个字段也变了时才变，哪些账户在哪个版本变了与不带记录时相同（种子覆盖的判定不变）。金样里的账户增量、整份
+// 与检查点由此带上 auth_record，页面端回放核对按账户整条合并时保留这个字段
+func feedScenarioAuthRecord(account *api.AdminAccount) *api.AdminAuthRecord {
+	switch {
+	case account.State == "auth_required" || account.Message == "需要重新登录":
+		return &api.AdminAuthRecord{
+			Kind: authKindLogin, Basis: authBasisLoginPage, Evidence: authEvidenceBrowserName, Source: "启动",
+			Page: "accounts.google.com/v3/signin/identifier", At: feedScenarioUntil.Add(-time.Hour), FirstAt: feedScenarioUntil.Add(-2 * time.Hour),
+			Count: 1, Restored: true, ReviewAt: feedScenarioUntil.Add(23 * time.Hour),
+		}
+	case !account.Enabled:
+		return &api.AdminAuthRecord{
+			Kind: authKindSuspect, Basis: authBasisAPI, Evidence: authEvidenceAPIName, Source: "生成",
+			At: feedScenarioUntil.Add(-30 * time.Minute), FirstAt: feedScenarioUntil.Add(-3 * time.Hour), Count: 2,
+			ReviewAt: feedScenarioUntil.Add(time.Hour), Reviews: 1, Message: "HTTP 401",
+		}
+	default:
+		return nil
+	}
+}
+
 // mutate 随机改一处（先撤掉上一次临时的重复账户与 scatter）
 func (source *feedScenarioSource) mutate(rng *rand.Rand) {
 	if source.duplicate >= 0 {
@@ -514,10 +538,13 @@ func (source *feedScenarioSource) mutate(rng *rand.Rand) {
 	switch rng.Intn(16) {
 	case 0, 1, 2:
 		account.State = []string{"ready", "busy", "cooldown", "auth_required"}[rng.Intn(4)]
+		account.AuthRecord = feedScenarioAuthRecord(account)
 	case 3:
 		account.Message = []string{"", "每日限额", "需要重新登录"}[rng.Intn(3)]
+		account.AuthRecord = feedScenarioAuthRecord(account)
 	case 4:
 		account.Enabled = !account.Enabled
+		account.AuthRecord = feedScenarioAuthRecord(account)
 	case 5:
 		model := feedScenarioModels[rng.Intn(len(feedScenarioModels))]
 		if index := slices.Index(account.Models, model); index >= 0 {
@@ -572,6 +599,7 @@ func (source *feedScenarioSource) mutate(rng *rand.Rand) {
 		for index := range source.accounts {
 			if rng.Intn(4) != 0 {
 				source.accounts[index].State = []string{"ready", "busy"}[rng.Intn(2)]
+				source.accounts[index].AuthRecord = feedScenarioAuthRecord(&source.accounts[index])
 			}
 		}
 	case 15:

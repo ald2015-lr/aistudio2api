@@ -73,6 +73,88 @@ export interface Account {
   // extra 为账户与补充池（EXTRA_POOL）的关系：worker 为 Worker 计入补充池（含启动中），member 为补充池成员（有模型冷却、其他模型可用；
   // Worker 驻留在主分区或没有 Worker）。按最近一次对账的成员缓存，账户列表不随成员变化推送；补充池关闭且没有补充池 Worker 时没有
   extra?: AccountExtra
+  // auth_record 为账户的需要登录记录（跨重启保留）：需要重新登录（重启后仍不可调度）或停放的疑似（就绪，只在没有其他账户可用时才启动）；
+  // 没有记录时没有这个字段，旧版服务端不返回
+  auth_record?: AuthRecord
+}
+
+// AuthRecordKind 为需要登录记录的种类：login 为需要重新登录（Worker 启动或管理验证时浏览器停在 Google 登录页，重启后仍不可调度），
+// suspect 为停放的疑似（接口 401、确认身份页、同一出口成批、旧版本记录，重启后仍就绪、冷启动与选号排最后）
+export type AuthRecordKind = 'login' | 'suspect'
+
+// AuthRecordBasis 为记录的依据：浏览器登录页、确认身份或挑战页、同一出口成批的登录页、接口 401、旧版本目录缓存
+export type AuthRecordBasis = 'login_page' | 'challenge_page' | 'batch' | 'api' | 'legacy'
+
+// AuthRecord 为一个账户的需要登录记录：source 为最近一次标记的来源（服务端的中文枚举：启动、管理验证、生成、目录同步、后台复核等），
+// page 为浏览器证据的页面（host+path），at、first_at 为最近一次与第一次的时间，restored 为重启前已判定（早于本代生成服务恢复记录的时刻），
+// review_at 为下一次后台复核的时间，message 为最近一次的原文（已打码、截短）
+export interface AuthRecord {
+  kind: AuthRecordKind
+  basis: AuthRecordBasis
+  evidence: 'browser' | 'api' | 'legacy'
+  source: string
+  page?: string
+  at: string
+  first_at: string
+  count: number
+  restored?: boolean
+  review_at?: string
+  reviews?: number
+  message?: string
+}
+
+// AuthRecordEntry 为需要登录记录列表（/api/accounts/auth-records）的一项
+export interface AuthRecordEntry extends AuthRecord {
+  id: string
+  label: string
+}
+
+// AuthRecordsStatus 为状态接口里的需要登录记录与后台浏览器复核：login、parked 为需要重新登录与停放的疑似（种类 suspect）的记录数，
+// parked_auth_required 为 parked 里本次运行内仍是需要登录的（接口证据等在本次运行内照旧不可调度，重启后才停放；旧版服务端没有），
+// parked_disabled 为 parked 里停用的账户（不参与调度，启用后才停放；旧版服务端没有），restored_* 为其中重启前已判定的；
+// review_due 为复核时间已到的记录数，review_due_blocked 为其中账户此刻不可调度（需要登录）的（复核排在前面；旧版服务端没有），
+// review_running 为进行中的复核，next_round 为下一轮的时间（生成服务进入运行不满 10 分钟时为第一轮最早开始的时间），pause_reason 为
+// 暂停原因（服务端的中文枚举：满 10 分钟后仍在等首轮预热、出口限流）；*_1h 为最近一小时的复核结论。没有记录、最近一小时也没有复核时没有，
+// 旧版服务端不返回
+export interface AuthRecordsStatus {
+  login: number
+  parked: number
+  parked_auth_required?: number
+  parked_disabled?: number
+  restored_login: number
+  restored_parked: number
+  review_due: number
+  review_due_blocked?: number
+  review_running: number
+  next_round?: string
+  pause_reason?: string
+  recovered_1h: number
+  login_page_1h: number
+  challenge_1h: number
+  still_api_1h: number
+  org_disabled_1h?: number
+  failed_1h: number
+  skipped_1h: number
+}
+
+// AuthRecordsClearInput 为解除需要登录记录的条件：account_ids、all、since/until（记录的最近一次时间）、restored_only 至少给一个；
+// kind 不给时两种都解除；dry_run 只返回将解除的个数
+export interface AuthRecordsClearInput {
+  account_ids?: string[]
+  all?: boolean
+  kind?: AuthRecordKind
+  since?: string
+  until?: string
+  restored_only?: boolean
+  dry_run?: boolean
+}
+
+// AuthRecordsClearResult 为解除的结果：cleared 为解除（dry_run 时为将解除）的记录数，restored 为其中重启前已判定的（旧版服务端没有），
+// released 为其中由需要登录恢复就绪的账户数
+export interface AuthRecordsClearResult {
+  cleared: number
+  restored?: number
+  released: number
 }
 
 // AccountExtra 为账户与补充池的关系
@@ -330,7 +412,9 @@ export interface AuthRecheckStatus {
 
 // CatalogSyncStatus 为模型目录写盘缓存与后台同步的状态（服务运行时才有；旧版服务端不返回）：
 // cached 为有目录的账户（含来自磁盘的），from_disk 为本代运行时启动时从磁盘恢复的，missing 为启用、就绪却没有目录的，
-// expired 为超过有效期等待刷新的，auth_suspects 为疑似登录失效、等待探测的；queued、running 为排队与进行中的同步；
+// expired 为超过有效期等待刷新的，auth_suspects 沿用原字段名，为停放的疑似账户数（重启前判定需要登录、冷启动与选号排最后；本次运行内
+// 仍是需要登录、重启后才停放的不算）；
+// queued、running 为排队与进行中的同步；
 // paused_until 与 pause_reason（上游 429 | 出口限流）为暂停；*_1h 为最近一小时的计数，skipped_busy_1h 为账户有进行中的请求、推后刷新的次数
 export interface CatalogSyncStatus {
   cached?: number
@@ -446,6 +530,8 @@ export interface ServiceStatus {
   egress_summary?: EgressSummary
   // auth_recheck 为登录复核的状态，服务未运行时没有
   auth_recheck?: AuthRecheckStatus
+  // auth_records 为需要登录记录（重启前已判定的需要重新登录、停放的疑似）与后台浏览器复核的状态；没有记录、最近一小时也没有复核时没有
+  auth_records?: AuthRecordsStatus
   // bad_accounts 为标为坏号（连续裸限流、期间没有成功）、移出预热与替补候选的账号数
   bad_accounts?: number
   // proxy_pool 为 IP 池的实时状态：IP 池开启，或关闭后仍有浏览器在用旧出口时才有；旧版服务端不返回

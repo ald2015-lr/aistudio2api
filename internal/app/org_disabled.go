@@ -357,7 +357,14 @@ func (registry *orgDisabledRegistry) save() {
 	if err == nil {
 		err = writeFileAtomic(path, append(data, '\n'), 0o600)
 	}
-	if err != nil && registry.requests != nil {
+	if err == nil {
+		return
+	}
+	// 没写成：变化仍在内存，重新标记，下一次变化或停止服务、关闭时的 flush 再写（原先标记已清除，关闭时不再写，这批登记重启后丢失）
+	registry.mu.Lock()
+	registry.dirty = true
+	registry.mu.Unlock()
+	if registry.requests != nil {
 		registry.requests.log("service", "WARN", fmt.Sprintf("组织停用账户记录保存失败 | 错误=%v", err))
 	}
 }
@@ -559,14 +566,15 @@ func (service *trackedService) orgDisabledRecheck(accountID string) (time.Time, 
 	return entry.CheckAt, entry.RecheckFailures
 }
 
-// noteLoginIdentity 本服务自己续签或写回换掉了账户的登录签名 Cookie：更新 403 无权限与组织停用两张登记表里记下的指纹，
-// 不当作重新上传（见 authRuntimeRefresher.renewed 与 deniedAuthUpdated）
+// noteLoginIdentity 本服务自己续签或写回换掉了账户的登录签名 Cookie：更新 403 无权限、组织停用与需要登录记录三张登记表里记下的指纹，
+// 不当作重新上传（见 authRuntimeRefresher.renewed 与 deniedAuthUpdated）；需要登录记录不清除，只同步指纹（下次启动不按换了登录删除）
 func (service *trackedService) noteLoginIdentity(accountID string, identity string) {
 	if service == nil {
 		return
 	}
 	service.permissionDenied.setIdentity(accountID, identity)
 	service.orgDisabled.setIdentity(accountID, identity)
+	service.authRequired.setIdentity(accountID, identity)
 }
 
 // watchedLogin 返回账户是否在 403 无权限或组织停用登记表里（目录扫描对它们另按文件内容判断认证文件是否更新，见 deniedAuthUpdated）

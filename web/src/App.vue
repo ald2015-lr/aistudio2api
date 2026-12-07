@@ -289,7 +289,7 @@ const workerSets = computed(() => ({
   extra: new Set(status.value?.workers?.extra_ids ?? []),
 }))
 
-// catalogSyncLine 为侧栏的模型目录同步行：暂停中（上游 429 或出口限流）、有缺失或有疑似失效时才显示
+// catalogSyncLine 为侧栏的模型目录同步行：暂停中（上游 429 或出口限流）或有缺失时才显示
 // catalogPauseReason 为目录同步暂停原因的显示：服务端给的是固定的中文枚举（上游 429、出口限流），按界面语言显示
 function catalogPauseReason(reason: string): string {
   if (reason === '上游 429') return t('app.catalogPauseUpstream')
@@ -317,10 +317,10 @@ const catalogSyncLine = computed(() => {
       text: tf('app.catalogSyncPaused', { time, reason: catalogPauseReason(sync.pause_reason) }),
     }
   }
+  // 目录同步不再为疑似登录失效的账户排探测（停放的疑似见需要登录记录），这里只显示缺失目录的账户
   const missing = sync.missing ?? 0
-  const suspects = sync.auth_suspects ?? 0
-  if (missing === 0 && suspects === 0) return null
-  return { paused: false, text: tf('app.catalogSyncPending', { count: missing, suspects }) }
+  if (missing === 0) return null
+  return { paused: false, text: tf('app.catalogSyncPending', { count: missing }) }
 })
 
 // authRecheckLine 为侧栏的登录复核行：有疑似登录失效、最近 10 分钟有新增需要登录或有坏号时才显示
@@ -341,6 +341,40 @@ const authRecheckLine = computed(() => {
       invalid: recheck?.still_invalid_1h ?? 0,
     }),
     warn: suspects > 0 || recent > 0,
+  }
+})
+
+// authRecordsPauseReason 为后台复核暂停原因（服务端的中文枚举：等首轮预热、出口限流）的显示
+function authRecordsPauseReason(reason: string): string {
+  if (reason === '等首轮预热') return t('accounts.authReviewPauseFirstWarm')
+  return catalogPauseReason(reason)
+}
+
+// authRecordsLine 为侧栏的需要登录记录行：有重启前已判定的需要重新登录或停放的疑似时显示；悬停为最近一小时后台复核的结论
+// （含组织停用，与暂停原因）。停放只算启用、状态不是需要登录的（本次运行内按接口证据等标为需要登录、重启后才停放的与停用的不算）
+const authRecordsLine = computed(() => {
+  const records = status.value?.auth_records
+  if (records === undefined) return null
+  const restored = records.restored_login
+  const parked = Math.max(
+    records.parked - (records.parked_auth_required ?? 0) - (records.parked_disabled ?? 0),
+    0,
+  )
+  if (restored + parked === 0) return null
+  const detail = tf('app.authRecordsDetail', {
+    recovered: records.recovered_1h,
+    login: records.login_page_1h,
+    challenge: records.challenge_1h,
+    api: records.still_api_1h,
+    org: records.org_disabled_1h ?? 0,
+    failed: records.failed_1h,
+    skipped: records.skipped_1h,
+  })
+  return {
+    text: tf('app.authRecordsLine', { restored, parked, due: records.review_due }),
+    detail: records.pause_reason
+      ? `${detail} — ${tf('app.authRecordsPaused', { reason: authRecordsPauseReason(records.pause_reason) })}`
+      : detail,
   }
 })
 
@@ -1610,6 +1644,14 @@ onUnmounted(() => {
             {{ authRecheckLine.text }}
           </div>
           <div
+            v-if="authRecordsLine"
+            v-tooltip="authRecordsLine.detail"
+            class="cell-truncate"
+            data-testid="sidebar-auth-records"
+          >
+            {{ authRecordsLine.text }}
+          </div>
+          <div
             v-if="driveLine"
             v-tooltip="`${driveLine.text} — ${t('app.driveDetail')}`"
             class="cell-truncate"
@@ -1734,6 +1776,7 @@ onUnmounted(() => {
           :extra-pool="status?.extra_pool ?? null"
           :proxy-pool="status?.proxy_pool ?? null"
           :cooldowns="cooldowns"
+          :auth-records="status?.auth_records ?? null"
           @refresh="loadAccountData"
           @notice="showNotice"
         />

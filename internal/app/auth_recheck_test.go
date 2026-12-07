@@ -180,7 +180,7 @@ func TestAuthSuspectRecheckConfirmsAndReleasesWorker(t *testing.T) {
 		t.Fatalf("标记后驻留 Worker 应被释放，驻留 Worker = %v", manager.WarmAccountIDs())
 	}
 	if !waitUntil(3*time.Second, func() bool {
-		return hasLogContaining(requests, "账号需要登录 | 来源=生成 | 出口=直连 | 出口限流中=否 | 错误=AI Studio GenerateContent 返回 HTTP 401", "| 复核=仍失效")
+		return hasLogContaining(requests, "账号需要登录 | 来源=生成 | 证据=接口 | 重启后=停放 | 出口=直连 | 出口限流中=否 | 错误=AI Studio GenerateContent 返回 HTTP 401", "| 复核=仍失效")
 	}) {
 		t.Fatalf("应记录复核确认的需要登录，日志 = %v", serviceLogMessages(requests))
 	}
@@ -401,7 +401,7 @@ func TestAuthRequiredRecentCount(t *testing.T) {
 	if err := pool.MarkAuthRequired("recent@example.com", "HTTP 401"); err != nil {
 		t.Fatal(err)
 	}
-	service.noteAuthRequired("recent@example.com", "", authFromGeneration, errors.New("401"))
+	service.noteAuthRequired("recent@example.com", "", apiMark(authFromGeneration, errors.New("401")))
 	if got := service.authMarks.count(time.Now(), authRecentWindow); got != 1 {
 		t.Fatalf("写一条需要登录后计数 = %d，期望 1", got)
 	}
@@ -430,8 +430,8 @@ func TestAuthRecheckSkipsBrowserEvidence(t *testing.T) {
 		}
 	}
 	// A：Worker 启动跳到登录页（浏览器证据）；B：生成 401（接口证据）
-	service.noteAuthRequired(partitionNormalA, "", authFromStartup, errors.New("AI Studio 登录页跳转"))
-	service.noteAuthRequired(partitionNormalB, "", authFromGeneration, authFailureError())
+	service.noteAuthRequired(partitionNormalA, "", browserMark(authFromStartup, "accounts.google.com/v3/signin/identifier", "", errors.New("AI Studio 登录页跳转")))
+	service.noteAuthRequired(partitionNormalB, "", apiMark(authFromGeneration, authFailureError()))
 	startRecheckLoop(t, ctx, recheck)
 	if !waitUntil(5*time.Second, func() bool { return testStatus(t, pool, partitionNormalB).State == aistudio.AccountReady }) {
 		t.Fatal("接口证据的账号复核通过应恢复就绪")
@@ -446,7 +446,7 @@ func TestAuthRecheckSkipsBrowserEvidence(t *testing.T) {
 		t.Fatalf("浏览器证据的账号不应复核（复核 %d 次）也不应恢复", prober.probed(partitionNormalA))
 	}
 	// 之后按接口证据再被标记：恢复复核
-	service.noteAuthRequired(partitionNormalA, "", authFromGeneration, authFailureError())
+	service.noteAuthRequired(partitionNormalA, "", apiMark(authFromGeneration, authFailureError()))
 	if !waitUntil(5*time.Second, func() bool { return testStatus(t, pool, partitionNormalA).State == aistudio.AccountReady }) {
 		t.Fatal("按接口证据再被标记后应照常复核恢复")
 	}
@@ -518,7 +518,7 @@ func TestNoteLoginRestoredClears(t *testing.T) {
 	recheck.mu.Lock()
 	recheck.recordLocked(partitionNormalA).failures = 3
 	recheck.mu.Unlock()
-	service.noteLoginRestored(partitionNormalA)
+	service.noteLoginRestored(partitionNormalA, "管理验证通过")
 	if recheck.suspected(partitionNormalA) || suspectCooldown(t, pool, partitionNormalA) != "" {
 		t.Fatal("人工恢复登录后应清掉疑似记录与疑似登录失效冷却")
 	}

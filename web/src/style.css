@@ -587,6 +587,14 @@ button[aria-busy='true']::before {
     font-family: inherit;
   }
 
+  /* 停放的疑似（重启前判定需要登录、证据只够停放：冷启动与选号排最后）：石板灰，比失效类状态弱一级 */
+  .tag-parked {
+    border-color: rgb(148 163 184 / 55%);
+    background: rgb(148 163 184 / 12%);
+    color: #cbd5e1;
+    font-family: inherit;
+  }
+
   /* 补充池成员（可补充）：同色的浅色描边，比计入补充池的 Worker 弱一级 */
   .tag-extra-member {
     border-color: rgb(16 185 129 / 35%);

@@ -3,6 +3,7 @@ package aistudio
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"os"
 	"strings"
 	"time"
@@ -22,6 +23,8 @@ import (
 //   - 认证文件的修改时间在未来（从时钟偏快的机器拷来、解压保留了时间、手动 touch）时按刚写过处理，但最多等 rotatingCookieWriteInterval
 //   - 磁盘文件在暂存之后被外部改过（重新上传等，按修改时间与大小判断）或账户认证代际变了（新登录、续签）时丢弃暂存，以磁盘为准
 //   - 其他 Cookie 变化照常立即写；账户删除时丢弃暂存
+//   - 进程关闭（或进程内重建时关闭旧一代）时，Worker 都已关闭、暂存全部写出之后冻结写入（FreezeStorageWrites），再写停服记录
+//     （app 的 auth-files.json）：之后还在收尾的请求的写回一律丢弃，下次启动不会把本服务自己的写回当成服务停止期间的重新上传
 //
 // 只影响本机磁盘写入的频率，不改变发给 Google 的任何请求：本进程正常运行与正常停止时，发出的 Cookie 与每次都写盘时相同。
 // 进程被强杀（OOM、kill -9、守护脚本判定卡死后结束进程）时每个账号最多丢失 rotatingCookieWriteInterval 内的轮换 Cookie，
@@ -125,9 +128,13 @@ type syncedStorage struct {
 }
 
 // writeStorageLocked 把认证状态写盘并丢弃暂存（暂存的内容已经是 state 的底），写成功后记下文件状态与内容指纹（见 StorageFileSynced）。
-// 账户目录已被删除时报错，不把目录建回来（atomicWriteExistingDirFile）。调用方持有 account.storageMu
+// 账户目录已被删除时报错，不把目录建回来（atomicWriteExistingDirFile）。写入已冻结（见 FreezeStorageWrites）时只丢弃暂存、返回 nil：
+// 不写文件，也不改记下的文件状态（停服记录按它写出）。调用方持有 account.storageMu
 func (account *Account) writeStorageLocked(state StorageState) error {
 	account.dropDeferredStorageLocked()
+	if account.storageFrozen.Load() {
+		return nil
+	}
 	digest, err := writeStorageStateDigest(account.StoragePath, state, atomicWriteExistingDirFile)
 	if err != nil {
 		account.storageSynced.Store(nil)
@@ -348,6 +355,38 @@ func (p *AccountPool) FlushAllDeferredStorage() error {
 		account.storageMu.Unlock()
 	}
 	return first
+}
+
+// ErrStorageWritesFrozen 表示账户池的认证文件写入已冻结（生成服务已关闭，见 FreezeStorageWrites）：保存新登录（SaveStorageState、
+// SaveLoadedStorageState）与续签提交（RefreshStorageState）返回它，不只改内存
+var ErrStorageWritesFrozen = errors.New("生成服务已关闭，认证文件不再写入")
+
+// FreezeStorageWrites 冻结全部账户的认证文件写入（生成服务关闭时，Worker 都已关闭、暂存写出之后，写停服记录之前调用）：之后还在收尾的
+// 请求写回的 Cookie 与 localStorage 一律丢弃（不写文件、不改记下的文件状态，内存照常更新，见 writeStorageLocked），保存新登录与续签提交
+// 返回 ErrStorageWritesFrozen。原先停服记录（app 的 auth-files.json）写出之后在途请求的写回会改掉认证文件，下次启动被当成服务停止期间
+// 的重新上传，清掉 403 无权限与组织停用的登记并排队验证。先在 mu 内给每个账户置位，再逐个取一次账户的 storageMu，等已经开始的写入
+// 结束：返回之后磁盘上的认证文件不再被本账户池改动。冻结后不能解除，账户池随生成服务一起废弃；之后加入的账户同样冻结
+func (p *AccountPool) FreezeStorageWrites() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.storageFrozen.Store(true)
+	accounts := append([]*Account(nil), p.accounts...)
+	for _, account := range accounts {
+		account.storageFrozen.Store(true)
+	}
+	p.mu.Unlock()
+	for _, account := range accounts {
+		account.storageMu.Lock()
+		account.dropDeferredStorageLocked()
+		account.storageMu.Unlock()
+	}
+}
+
+// StorageWritesFrozen 判断账户池的认证文件写入是否已冻结（见 FreezeStorageWrites）
+func (p *AccountPool) StorageWritesFrozen() bool {
+	return p != nil && p.storageFrozen.Load()
 }
 
 func storageCookiesEqual(left []StateCookie, right []StateCookie) bool {

@@ -586,6 +586,8 @@ func (manager *accountWorkerManager) pickReplacement(ctx context.Context, partit
 	// 与预热同一排序（见 rankColdCandidates）：近期成功过、对主用模型长时间冷却的账号（仍能服务登记的其他模型）整组排在前面时，
 	// 上千个这样的账号会用完下面的核对名额，能服务主用模型的账号轮不到；只看冷却键的核对也会选中目录里没有主用模型的近期成功账号
 	standby = manager.rankColdCandidates(partition, standby)
+	// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）排在最后：前面的候选用完核对名额（replacementScanLimit）时轮不到它们
+	standby = manager.deferParked(standby)
 	avoid := manager.deadSlotModelsFor(partition)
 	if len(models) > 0 {
 		avoid = append(slices.Clone(avoid), models...)

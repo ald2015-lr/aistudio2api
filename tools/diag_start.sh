@@ -291,6 +291,12 @@ LOGIN_PREFIX = "隔离登录态失效 url="
 LOGIN_URL_RE = re.compile(r"隔离登录态失效 url=https?://([^?#\s；|]+)")
 login_fail, login_relayed, login_fail_accounts, login_paths = 0, 0, set(), collections.Counter()
 login_marked, login_marked_accounts = 0, set()
+# 后台浏览器复核（需要登录记录到期后低速启动一次浏览器、只判定登录，见 docs/logging.md 的“需要登录记录与重启”）：它的
+# “WAA Worker 启动 | 1/7 …”与“WAA Worker 启动失败 | …”两行带“来源=登录复核”，停在登录页时写“账号需要登录 | 来源=后台复核”，
+# 每个账户另写一行“后台登录复核结果 | 结果=…”。这些启动单独统计，不算预热、扩容等冷启动的浪费
+REVIEW_SOURCE = "登录复核"
+review_starts, review_login_fail, review_login_accounts, review_marked = 0, 0, set(), 0
+review_results, review_accounts = collections.Counter(), set()
 page_total, page_heads, page_groups, page_samples, page_kinds = collections.Counter(), collections.Counter(), collections.Counter(), {}, {}
 # 分组键相同的失败可能根因不同（改版、整页刷新、一直没加载出来）：按（分组, 失败原因）另统计这几项的分布（见 PAGE_DIST），各留最近一条样本
 page_dist = {}
@@ -492,6 +498,9 @@ for p in paths:
             if head.startswith(("WAA Worker", "Ultra Worker", "Pro Worker")):
                 heads[head] += 1
                 f = fields(msg)
+                review_start = f.get("来源") == REVIEW_SOURCE
+                if head == "WAA Worker 启动" and review_start and step and step.group(1) == "1":
+                    review_starts += 1
                 if head == "WAA Worker 就绪":
                     ready_accounts.add(source)
                 # 原错误另带页面快照时，“错误=”字段之外还要拼回快照之后的本机代理中转说明（start_error）；页面快照见最后一段
@@ -507,6 +516,8 @@ for p in paths:
                         ready_secs.append(seconds)
                 if "失败" in head:
                     which = "" if head == "WAA Worker 启动失败" else f"（{head}）"
+                    if review_start:
+                        which = "（后台复核）"
                     kind = restriction_kind(error)
                     if org_disabled_error(error):
                         # 组织停用单独归类（后台扩容、替补等其他失败日志带同一错误时注明是哪一种）；启动失败另按新旧文案计数、账号去重
@@ -529,8 +540,12 @@ for p in paths:
                             region_fail += 1
                             region_fail_accounts.add(source)
                     elif LOGIN_PREFIX in error:
-                        fail_reasons[DIGITS.sub("#", collapse_exception(error or msg.split("\n")[0]))[:170]] += 1
-                        if head == "WAA Worker 启动失败":
+                        fail_reasons[DIGITS.sub("#", collapse_exception(error or msg.split("\n")[0]))[:170] + which] += 1
+                        if head == "WAA Worker 启动失败" and review_start:
+                            # 后台复核的启动：到期的需要登录记录本来就多半停在登录页，单独统计
+                            review_login_fail += 1
+                            review_login_accounts.add(source)
+                        elif head == "WAA Worker 启动失败":
                             login_fail += 1
                             login_fail_accounts.add(source)
                             if "；本机代理中转：" in error:
@@ -635,6 +650,11 @@ for p in paths:
             if head == "账号需要登录" and fields(msg).get("来源") == "启动" and LOGIN_PREFIX in msg:
                 login_marked += 1
                 login_marked_accounts.add(source)
+            elif head == "账号需要登录" and fields(msg).get("来源") == "后台复核":
+                review_marked += 1
+            if head == "后台登录复核结果":
+                review_results[fields(msg).get("结果", "?")] += 1
+                review_accounts.add(source)
             if head == ORG_ENTER:
                 org_enter_sources[fields(msg).get("来源", "?")] += 1
                 org_enter_accounts.add(source)
@@ -692,15 +712,21 @@ if region_fail:
     print("  为这些账户或全局代理换用 AI Studio 支持地区的出口")
 if login_fail or login_marked:
     paths = "、".join(f"{path}×{count}" for path, count in login_paths.most_common(5)) or "-"
-    print(f"启动停在 Google 登录或确认身份页（隔离登录态失效）：启动失败 {login_fail} 次，涉及 {len(login_fail_accounts)} 个账号，"
+    print(f"启动停在 Google 登录或确认身份页（隔离登录态失效，不含后台复核的启动）：启动失败 {login_fail} 次，涉及 {len(login_fail_accounts)} 个账号，"
           f"其中带本机代理中转失败说明的 {login_relayed} 次（出口有问题，不标需要登录）；页面 {paths}")
     print(f"  同期“账号需要登录 | 来源=启动”（错误为登录页）{login_marked} 条、{len(login_marked_accounts)} 个账号；"
           f"停在登录页却没有对应需要登录行的账号 {len(login_fail_accounts - login_marked_accounts)} 个")
     if login_fail - login_relayed > 0 and not login_marked:
         print("  → 一条“账号需要登录 | 来源=启动”都没有：程序早于“启动落到登录页标需要登录”的修复，这些账号会被预热、扩容反复冷启动，升级后每个账号只再失败一次")
     else:
-        print("  → 已标需要登录的账号不再被预热、扩容、替补启动（Linux 上不能续签）：重新登录、更新认证文件或在管理页点“验证”后恢复；"
-              "重启后每个账号最多再试一次")
+        print("  → 已标需要登录的账号不再被预热、扩容、替补启动（Linux 上不能续签）：停在登录页的重启后仍是需要登录、不调度，"
+              "停在确认身份页的只停放（只在没有其他账户可用时才启动），都由后台浏览器复核低速确认；"
+              "重新登录、更新认证文件或在管理页点“验证”后立即恢复")
+if review_starts or review_login_fail or review_results:
+    results = "、".join(f"{name} {n}" for name, n in review_results.most_common()) or "-"
+    print(f"后台浏览器复核（需要登录记录到期后低速启动一次浏览器、只判定登录，不是冷启动浪费）：启动 {review_starts} 次，"
+          f"其中停在 Google 登录或确认身份页 {review_login_fail} 次、{len(review_login_accounts)} 个账号；"
+          f"复核结果 {sum(review_results.values())} 个账号（{results}）；同期“账号需要登录 | 来源=后台复核” {review_marked} 条")
 if denied is not None:
     print(f"冷却列表里有 403 无权限冷却的账号 {len(denied)} 个；启动失败的账号 {len(fail_accounts)} 个，其中有 403 冷却的 {len(fail_accounts & denied)} 个；"
           f"就绪的账号 {len(ready_accounts)} 个，其中有 403 冷却的 {len(ready_accounts & denied)} 个")

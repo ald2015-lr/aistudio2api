@@ -959,8 +959,9 @@ func (admin *runtimeAdmin) refreshAccountLoginFrom(
 	if err := lease.Release(); err != nil {
 		return false, err
 	}
-	// 与 reloadAccountCredentials 同一处理：清掉疑似失效、登录复核记录与疑似登录失效冷却（原先这条路径只清 403），旧的判定不跟到新登录上
-	admin.service.noteLoginRestored(accountID)
+	// 与 reloadAccountCredentials 同一处理：清掉需要登录记录（停用账户同样）、登录复核记录与疑似登录失效冷却（原先这条路径只清 403），
+	// 旧的判定不跟到新登录上
+	admin.service.noteLoginRestored(accountID, "认证文件更新")
 	return true, nil
 }
 
@@ -1043,6 +1044,8 @@ func (admin *runtimeAdmin) detachAccount(accountID string) error {
 	accountDisableNotes.clearAutomatic(accountID)
 	admin.service.permissionDenied.clearAccount(accountID)
 	admin.service.orgDisabled.clearAccount(accountID)
+	// 需要登录记录随账户移出删除：目录放回后加入的是新的账户，从头判定
+	admin.service.dropAuthRecord(accountID)
 	// Build 生成的按账号暂停记录随账户移出删除：目录放回后加入的是新的账户（没有暂停标记），从头判定
 	admin.service.buildPauses().forget(accountID)
 	return errors.Join(admin.workers.Remove(accountID), admin.headers.Remove(accountID))
@@ -1107,8 +1110,8 @@ func (admin *runtimeAdmin) reloadAccountLogin(
 	if err := lease.Release(); err != nil {
 		return false, err
 	}
-	// 清掉疑似失效、登录复核记录与疑似登录失效冷却（与管理验证通过、浏览器登录同一处理）
-	admin.service.noteLoginRestored(account.ID)
+	// 清掉需要登录记录、登录复核记录与疑似登录失效冷却（与管理验证通过、浏览器登录同一处理）
+	admin.service.noteLoginRestored(account.ID, "认证文件更新")
 	admin.syncAccountModelCatalog(ctx, account)
 	return true, nil
 }

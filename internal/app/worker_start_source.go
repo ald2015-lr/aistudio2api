@@ -5,7 +5,8 @@ import (
 	"strings"
 )
 
-// Worker 冷启动的来源：写进“WAA Worker 就绪”日志的“来源=”，冷启动闸门按它区分补覆盖（见 egress_guard.go 的 coldStartPath）
+// Worker 冷启动的来源：写进“WAA Worker 就绪”日志的“来源=”，冷启动闸门按它区分补覆盖（见 egress_guard.go 的 coldStartPath）。
+// 登录复核为后台浏览器复核（见 auth_review.go）：只判定登录，浏览器随即关闭、不发布 Worker，不经冷启动闸门
 const (
 	workerStartPrewarm     = "预热"
 	workerStartReplacement = "替补"
@@ -13,6 +14,7 @@ const (
 	workerStartOnDemand    = "按需"
 	workerStartCoverage    = "补覆盖"
 	workerStartReopen      = "重开"
+	workerStartReview      = "登录复核"
 )
 
 type workerStartSourceKey struct{}

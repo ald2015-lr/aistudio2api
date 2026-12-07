@@ -65,8 +65,9 @@ type catalogEntry struct {
 	// Failures 与 NextRetry 为连续失败次数与下次重试（unix 秒）：重启后不立刻重打失败账户
 	Failures  int   `json:"f,omitempty"`
 	NextRetry int64 `json:"nr,omitempty"`
-	// AuthRequiredAt 与 AuthModTime 为最近一次被标需要登录的时间（unix 秒）与当时认证文件的修改时间（unix 纳秒），
-	// 成功同步或验证通过时清零；用于疑似失效账号的预热排序与探测顺序
+	// AuthRequiredAt 与 AuthModTime 为最近一次被标需要登录的时间（unix 秒）与当时认证文件的修改时间（unix 纳秒），成功同步或验证通过时清零。
+	// 只为回退旧版本保留（旧版本据此列疑似失效）：本版本的需要登录记录在账户目录的 .auth-required.json（见 auth_required.go），
+	// 启动时只把晚于那份记录的 ar 迁入为停放的疑似（见 legacyAuthMarks）
 	AuthRequiredAt int64 `json:"ar,omitempty"`
 	AuthModTime    int64 `json:"am,omitempty"`
 	// Empties 与 EmptySince 为 ListModels 连续返回空列表的次数与第一次为空的时间（unix 秒）
@@ -74,11 +75,13 @@ type catalogEntry struct {
 	EmptySince int64 `json:"ez,omitempty"`
 }
 
-// catalogIndex 为 index.json
+// catalogIndex 为 index.json。AuthRecords 为写这份 index 的版本带的需要登录记录格式版本（authRequiredVersion）：本版本每次写都带上，
+// 旧版本写 index 时没有这个字段（按自己的结构整份重写，会把它丢掉），启动时据此认出本版本上次运行之后旧版本运行过（见 writtenByOlderVersion）
 type catalogIndex struct {
-	Version  int                     `json:"version"`
-	SavedAt  time.Time               `json:"saved_at"`
-	Accounts map[string]catalogEntry `json:"accounts"`
+	Version     int                     `json:"version"`
+	SavedAt     time.Time               `json:"saved_at"`
+	AuthRecords int                     `json:"auth_records,omitempty"`
+	Accounts    map[string]catalogEntry `json:"accounts"`
 }
 
 // catalogBlob 为 blobs/<键>.json：Playground 存 ListModels 原文（恢复时用同一个解析器重新解析，一次得到模型与默认值，
@@ -115,6 +118,8 @@ type catalogCache struct {
 	saveInterval time.Duration
 	// foreignWarned 为已提示过磁盘上是另一个版本的 index（只提示一次）
 	foreignWarned bool
+	// olderWriter 为打开时磁盘上的 index 是旧版本写的（缓存格式版本相同、没有 AuthRecords，见 catalogIndex），只在打开时写入
+	olderWriter bool
 }
 
 // catalogRestoreSummary 为启动恢复的结果，交给调度器排任务
@@ -124,8 +129,6 @@ type catalogRestoreSummary struct {
 	Blobs    int
 	// Stale 为恢复了、但指纹与运行态不一致（或 Build 目录没有恢复）的账户：排在缺失之后尽快刷新
 	Stale map[string]struct{}
-	// Suspects 为疑似登录失效的账户：缓存记过需要登录，认证文件之后没变过
-	Suspects map[string]struct{}
 	// TierMismatch、Missing、Version、Removed 为跳过的账户数：权益不符、blob 缺失或损坏、版本不符、已删除账户
 	TierMismatch, Missing, Version, Removed int
 	Duration                                time.Duration
@@ -150,6 +153,9 @@ func openCatalogCache(dir string, requests *requestRegistry) *catalogCache {
 		if index.Version == catalogCacheVersion && index.Accounts != nil {
 			cache.entries = index.Accounts
 		}
+		// 磁盘上有 index（不存在、损坏时 saved_at 为零）、缓存格式版本相同而没有 AuthRecords：最后写它的是旧版本。
+		// 缓存格式版本不同的不算（本版本不写它，之后一直认不出来，见 errCatalogIndexForeign）
+		cache.olderWriter = !index.SavedAt.IsZero() && index.Version == catalogCacheVersion && index.AuthRecords == 0
 		return nil
 	})
 	if err != nil {
@@ -277,9 +283,10 @@ func (cache *catalogCache) removeBadBlob(key string, kind string) {
 }
 
 // restore 把缓存恢复进账户池与 Client：一次加锁恢复账户池（aistudio.RestoreCatalogs），每份 blob 只解析一次、
-// 多个账户共用。记过需要登录的条目（ar > 0）stat 一次认证文件：修改时间等于 am 的列为疑似失效，变过的（重新登录过）清掉 ar
+// 多个账户共用。需要登录记录（ar/am）不在这里处理：本版本按 .auth-required.json 恢复，旧版本留下的 ar 由 legacyAuthMarks 交给
+// restoreAuthRequired 迁入（不看 am，也不再清 ar：回退旧版本时照旧可用）
 func (cache *catalogCache) restore(pool *aistudio.AccountPool, client catalogPrimer, buildEnabled bool) catalogRestoreSummary {
-	summary := catalogRestoreSummary{Stale: make(map[string]struct{}), Suspects: make(map[string]struct{})}
+	summary := catalogRestoreSummary{Stale: make(map[string]struct{})}
 	if cache == nil || pool == nil {
 		return summary
 	}
@@ -391,23 +398,6 @@ func (cache *catalogCache) restore(pool *aistudio.AccountPool, client catalogPri
 		}
 	}
 	cache.mu.Unlock()
-	// 疑似失效：缓存记过需要登录，认证文件的修改时间与当时相同（用户没有重新登录过）
-	cleared := 0
-	for accountID, entry := range entries {
-		if entry.AuthRequiredAt == 0 {
-			continue
-		}
-		account, err := pool.Account(accountID)
-		if err != nil {
-			continue
-		}
-		if modTime, ok := fileModTime(account.StoragePath); ok && modTime.UnixNano() == entry.AuthModTime {
-			summary.Suspects[accountID] = struct{}{}
-			continue
-		}
-		cache.clearAuthRequired(accountID)
-		cleared++
-	}
 	summary.Duration = time.Since(startedAt)
 	cache.log("INFO", fmt.Sprintf(
 		"模型目录缓存载入 | 账户=%d | 目录=%d | 耗时=%s | 跳过=权益不符 %d、文件缺失 %d、版本不符 %d、已删除账户 %d",
@@ -415,6 +405,39 @@ func (cache *catalogCache) restore(pool *aistudio.AccountPool, client catalogPri
 		summary.TierMismatch, summary.Missing, summary.Version, summary.Removed,
 	))
 	return summary
+}
+
+// writtenByOlderVersion 返回打开时磁盘上的 index 是不是旧版本写的（见 catalogIndex.AuthRecords）：本版本上次运行之后旧版本运行过
+// （回退旧版本一段时间后再升级），那段时间旧版本不读写需要登录记录，账户可能已经恢复，按记录恢复的需要重新登录降为停放的疑似
+// （见 restoreAuthRequired）。是时把缓存记为有变化，最多 30 秒内（或关闭时）带上本版本的标记重写 index：下一次启动不再当成回退过。
+// 第一次装上本版本时同样是旧版本写的，那时还没有需要重新登录记录，没有影响
+func (cache *catalogCache) writtenByOlderVersion() bool {
+	if cache == nil {
+		return false
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.olderWriter {
+		cache.markDirtyLocked()
+	}
+	return cache.olderWriter
+}
+
+// legacyAuthMarks 返回缓存里记过需要登录的账户与记下的时间（ar，unix 秒）：旧版本（以及回退旧版本期间）留下的需要登录记录，
+// 由 restoreAuthRequired 把晚于 .auth-required.json 的迁入为停放的疑似（见 authRequiredRegistry.migrateLegacy）
+func (cache *catalogCache) legacyAuthMarks() map[string]int64 {
+	if cache == nil {
+		return nil
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	marks := make(map[string]int64)
+	for accountID, entry := range cache.entries {
+		if entry.AuthRequiredAt > 0 {
+			marks[accountID] = entry.AuthRequiredAt
+		}
+	}
+	return marks
 }
 
 // fileModTime 返回文件的修改时间；文件不存在或路径为空时 ok 为假
@@ -715,7 +738,7 @@ func (cache *catalogCache) saveLocked(
 			return nil, nil, nil, fmt.Errorf("写入模型目录 blob: %w", err)
 		}
 	}
-	data, err := json.Marshal(catalogIndex{Version: catalogCacheVersion, SavedAt: now.UTC(), Accounts: merged})
+	data, err := json.Marshal(catalogIndex{Version: catalogCacheVersion, SavedAt: now.UTC(), AuthRecords: authRequiredVersion, Accounts: merged})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("编码模型目录缓存 index: %w", err)
 	}

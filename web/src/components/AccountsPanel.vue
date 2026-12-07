@@ -25,6 +25,11 @@ import type {
   AccountDraft,
   AccountRestriction,
   AccountState,
+  AuthRecord,
+  AuthRecordBasis,
+  AuthRecordKind,
+  AuthRecordsClearInput,
+  AuthRecordsStatus,
   ChromeImportProfile,
   Cooldown,
   FamilyGroup,
@@ -41,6 +46,7 @@ import type {
   WorkerState,
 } from '@/types'
 import { maskProxy, proxyHasAuth } from '@/proxy'
+import { serverNow } from '@/serverClock'
 import { proxyPoolActive, proxyPoolFixedStatic, slotLabel } from '@/proxyPool'
 import {
   DEFAULT_LIMITS,
@@ -71,6 +77,7 @@ import StudioKeysPanel from './StudioKeysPanel.vue'
 import ProxyInput from './ProxyInput.vue'
 import UiIcon from './UiIcon.vue'
 import UiPager from './UiPager.vue'
+import UiSelect from './UiSelect.vue'
 import FamilyBadge from './vault/FamilyBadge.vue'
 import FamilyFilterMenu from './vault/FamilyFilterMenu.vue'
 import SecretMenu from './vault/SecretMenu.vue'
@@ -90,6 +97,8 @@ const props = defineProps<{
   // proxyPool 为状态接口的 IP 池实时状态（每 3 秒更新）：assignments 给出每个账户当前用的端口或会话；没有开启时为 null
   proxyPool: ProxyPoolStatus | null
   cooldowns: Cooldown[]
+  // authRecords 为状态接口的需要登录记录与后台浏览器复核（没有记录、旧版服务端时为 null）
+  authRecords?: AuthRecordsStatus | null
 }>()
 
 const emit = defineEmits<{
@@ -839,6 +848,225 @@ async function clearOrgDisabled(): Promise<void> {
   }
 }
 
+// ---------- 需要登录记录（重启前已判定的需要重新登录、停放的疑似） ----------
+
+// authSourceKeys 为需要登录记录的来源（服务端的中文枚举）的界面文案；不认识的来源原样显示
+const authSourceKeys: Record<string, TranslationKey> = {
+  启动: 'accounts.authSourceStartup',
+  管理验证: 'accounts.authSourceVerify',
+  生成: 'accounts.authSourceGeneration',
+  流内: 'accounts.authSourceStream',
+  续签重放: 'accounts.authSourceReplay',
+  目录同步: 'accounts.authSourceCatalog',
+  其他请求: 'accounts.authSourceOther',
+  后台复核: 'accounts.authSourceReview',
+  旧版本目录缓存: 'accounts.authSourceLegacy',
+}
+
+// authBasisKeys 为记录依据的界面文案
+const authBasisKeys: Record<AuthRecordBasis, TranslationKey> = {
+  login_page: 'accounts.authBasisLoginPage',
+  challenge_page: 'accounts.authBasisChallenge',
+  batch: 'accounts.authBasisBatch',
+  api: 'accounts.authBasisApi',
+  legacy: 'accounts.authBasisLegacy',
+}
+
+function authSourceText(source: string): string {
+  const key = authSourceKeys[source]
+  return key === undefined ? source : t(key)
+}
+
+function authBasisText(basis: AuthRecordBasis): string {
+  const key = authBasisKeys[basis]
+  return key === undefined ? basis : t(key)
+}
+
+// authRecordLine 为需要重新登录账户状态下的小字：重启前已判定的写明“重启前已判定”，都带来源与本地时间
+function authRecordLine(record: AuthRecord | undefined): string {
+  if (record === undefined) return ''
+  const values = { source: authSourceText(record.source), time: formatDateTime(record.at) }
+  return record.restored === true
+    ? tf('accounts.authRecordRestored', values)
+    : tf('accounts.authRecordLine', values)
+}
+
+// authRecordTooltip 为状态旁的悬停说明：种类的含义、是否重启前已判定、依据、来源与时间、页面、下次后台复核与原文。
+// 停放的疑似按账户此刻的状态分三种说法：停放（启用、不是需要登录）、本次运行内仍是需要登录（重启后才停放，见 parkedAfterRestart）与
+// 停用（启用后才停放，见 parkedWhenEnabled）
+function authRecordTooltip(account: Account): string {
+  const record = account.auth_record
+  if (record === undefined) return ''
+  let title = t('accounts.authRecordParkedTitle')
+  if (record.kind === 'login') title = t('accounts.authRecordLoginTitle')
+  else if (parkedAfterRestart(account)) title = t('accounts.authRecordParkedHeldTitle')
+  else if (parkedWhenEnabled(account)) title = t('accounts.authRecordParkedDisabledTitle')
+  const parts = [title]
+  if (record.restored === true) parts.push(t('accounts.authRecordRestoredNote'))
+  parts.push(tf('accounts.authRecordBasis', { basis: authBasisText(record.basis) }))
+  parts.push(
+    tf('accounts.authRecordSource', {
+      source: authSourceText(record.source),
+      time: formatDateTime(record.at),
+    }),
+  )
+  if (record.page) parts.push(tf('accounts.authRecordPage', { page: record.page }))
+  if (record.review_at) {
+    parts.push(tf('accounts.authRecordReview', { time: formatDateTime(record.review_at) }))
+  }
+  if (record.message) parts.push(record.message)
+  return parts.join(t('accounts.authRecordSeparator'))
+}
+
+// parkedNow 为账户现在是停放的疑似：记录种类为停放的疑似、启用、状态不是需要登录（冷启动与选号排最后；与服务端 parkedSplit 同一口径）
+function parkedNow(account: Account): boolean {
+  return (
+    account.auth_record?.kind === 'suspect' &&
+    account.state !== 'auth_required' &&
+    account.state !== 'disabled'
+  )
+}
+
+// parkedWhenEnabled 为停用账户带停放的疑似记录（管理员停用了接口 401 的账户、新账户自动处理验证后自动停用等）：不参与调度，
+// 启用后才停放（不算在“停放的疑似”里）
+function parkedWhenEnabled(account: Account): boolean {
+  return account.auth_record?.kind === 'suspect' && account.state === 'disabled'
+}
+
+// parkedAfterRestart 为本次运行内按接口证据、确认身份页、同一出口成批标为需要登录的账户：记录种类也是停放的疑似，但本次运行内
+// 状态仍是需要登录、不可调度，重启后才停放（不算在“停放的疑似”里）
+function parkedAfterRestart(account: Account): boolean {
+  return account.auth_record?.kind === 'suspect' && account.state === 'auth_required'
+}
+
+// parkedCount 为停放的疑似账户数（状态筛选“停放的疑似”的计数，只算现在停放的）
+const parkedCount = computed(() => props.accounts.filter(parkedNow).length)
+
+// parkedRecords 为需要登录记录块里“停放的疑似”的个数（状态接口的停放记录数减去本次运行内仍是需要登录的与停用的；旧版服务端没有后两者，按 0）
+const parkedRecords = computed(() => {
+  const records = props.authRecords
+  if (!records) return 0
+  return Math.max(
+    records.parked - (records.parked_auth_required ?? 0) - (records.parked_disabled ?? 0),
+    0,
+  )
+})
+
+// authReviewPauseText 为后台复核暂停原因（服务端的中文枚举：等首轮预热、出口限流）的界面文案
+function authReviewPauseText(reason: string): string {
+  if (reason === '等首轮预热') return t('accounts.authReviewPauseFirstWarm')
+  if (reason === '出口限流') return t('app.catalogPauseEgress')
+  return reason
+}
+
+// authReviewText 为需要登录记录块里后台复核的一行：待复核个数（其中此刻不可调度、复核排在前面的个数）、进行中、下一轮时间或暂停原因
+const authReviewText = computed(() => {
+  const records = props.authRecords
+  if (!records) return ''
+  if (records.pause_reason) {
+    return tf('accounts.authReviewPaused', {
+      due: records.review_due,
+      blocked: records.review_due_blocked ?? 0,
+      reason: authReviewPauseText(records.pause_reason),
+    })
+  }
+  return tf('accounts.authReviewLine', {
+    due: records.review_due,
+    blocked: records.review_due_blocked ?? 0,
+    running: records.review_running,
+    next: records.next_round ? formatDateTime(records.next_round) : '—',
+  })
+})
+
+// authReviewDetail 为后台复核一行的悬停说明：复核方式与最近一小时的结论（含组织停用，各项之和为复核过的个数）
+const authReviewDetail = computed(() => {
+  const records = props.authRecords
+  if (!records) return ''
+  return tf('accounts.authReviewDetail', {
+    recovered: records.recovered_1h,
+    login: records.login_page_1h,
+    challenge: records.challenge_1h,
+    api: records.still_api_1h,
+    org: records.org_disabled_1h ?? 0,
+    failed: records.failed_1h,
+    skipped: records.skipped_1h,
+  })
+})
+
+// AuthClearScope 为一键解除的时间范围：全部、最近 1/6/24 小时标记的（按服务端时钟，见 serverNow）；可与“只解除重启前已判定的”组合
+// （authClearRestoredOnly，默认勾上：只解除重启前那批，不动本次运行内判定的）
+type AuthClearScope = 'all' | '1h' | '6h' | '24h'
+// AuthClearKind 为一键解除的种类：两种、需要重新登录、停放的疑似
+type AuthClearKind = 'both' | AuthRecordKind
+const authClearScopeOptions: { value: AuthClearScope; label: TranslationKey }[] = [
+  { value: 'all', label: 'accounts.authClearScopeAll' },
+  { value: '1h', label: 'accounts.authClearScope1h' },
+  { value: '6h', label: 'accounts.authClearScope6h' },
+  { value: '24h', label: 'accounts.authClearScope24h' },
+]
+const authClearKindOptions: { value: AuthClearKind; label: TranslationKey }[] = [
+  { value: 'both', label: 'accounts.authClearKindBoth' },
+  { value: 'login', label: 'accounts.authClearKindLogin' },
+  { value: 'suspect', label: 'accounts.authClearKindSuspect' },
+]
+const authClearHours: Record<'1h' | '6h' | '24h', number> = { '1h': 1, '6h': 6, '24h': 24 }
+const authClearScope = ref<AuthClearScope>('all')
+const authClearRestoredOnly = ref(true)
+const authClearKind = ref<AuthClearKind>('both')
+const authClearing = ref(false)
+
+// authClearInput 按所选的时间范围、是否只解除重启前已判定的与种类组成解除条件
+function authClearInput(): AuthRecordsClearInput {
+  const input: AuthRecordsClearInput = {}
+  const scope = authClearScope.value
+  if (authClearRestoredOnly.value) input.restored_only = true
+  if (scope !== 'all') {
+    input.since = new Date(serverNow() - authClearHours[scope] * 3_600_000).toISOString()
+  } else if (!authClearRestoredOnly.value) {
+    input.all = true
+  }
+  if (authClearKind.value !== 'both') input.kind = authClearKind.value
+  return input
+}
+
+// clearAuthRecords 一键解除需要登录记录：先按同样的条件取将解除的个数（dry_run），确认后提交；解除后需要重新登录的账户立即恢复就绪、
+// 停放的恢复正常排序，仍然失效的下次使用时重新判定
+async function clearAuthRecords(): Promise<void> {
+  if (authClearing.value) return
+  authClearing.value = true
+  try {
+    const input = authClearInput()
+    const preview = await api.clearAuthRecords({ ...input, dry_run: true })
+    if (preview.cleared === 0) {
+      emit('notice', t('accounts.authRecordsNone'), 'success')
+      return
+    }
+    if (
+      !(await confirmAction(
+        tf('accounts.authRecordsClearConfirm', {
+          count: preview.cleared,
+          restored: preview.restored ?? 0,
+          current: Math.max(preview.cleared - (preview.restored ?? 0), 0),
+          released: preview.released,
+        }),
+        t('accounts.authRecordsClear'),
+      ))
+    )
+      return
+    const result = await trackPendingWrite(api.clearAuthRecords(input))
+    emit(
+      'notice',
+      tf('accounts.authRecordsCleared', { cleared: result.cleared, released: result.released }),
+      'success',
+    )
+    emit('refresh')
+  } catch (error) {
+    actionError(error)
+  } finally {
+    authClearing.value = false
+  }
+}
+
 // ---------- 弹窗与单账户操作 ----------
 
 const showEditor = ref(false)
@@ -1198,8 +1426,9 @@ async function removeAccount(account: Account): Promise<void> {
 
 // ---------- 筛选、排序、分页与选择 ----------
 
-// problem 为“出问题”：只汇总 403 无权限的账户，按原因列出。需要登录、组织已停用、不可用各有单独的状态筛选，不计入
-type StateFilter = 'all' | 'problem' | AccountState
+// problem 为“出问题”：只汇总 403 无权限的账户，按原因列出。需要登录、组织已停用、不可用各有单独的状态筛选，不计入。
+// parked 为停放的疑似（重启前判定需要登录、证据只够停放：启用、不是需要登录，冷启动与选号排最后）
+type StateFilter = 'all' | 'problem' | 'parked' | AccountState
 // ProblemKind 为出问题账户的 403 类型：需要验证账号（含 403 记录已清除、整户暂停还在的账户）、多个模型、只有一个模型；
 // 陈旧的 403 记录不计入（见 PERMISSION_DENIED_STALE_HOURS）。以后有新的 403 类型在这里加
 type ProblemKind = 'verify' | 'verify_model' | 'forbidden' | 'model_forbidden'
@@ -1856,6 +2085,19 @@ async function viewVerifyRequired(): Promise<void> {
   accountListAnchor.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
+// viewParked 在账户列表里查看停放的疑似：状态筛选切到“停放的疑似”，清空搜索与其他筛选（同 viewVerifyRequired），滚动到账户列表
+async function viewParked(): Promise<void> {
+  stateFilter.value = 'parked'
+  query.value = ''
+  workerFilter.value = 'all'
+  tierFilter.value = 'all'
+  poolFilter.value = 'all'
+  familyFilter.value = 'all'
+  vaultFilter.value = 'all'
+  await nextTick()
+  accountListAnchor.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
 // ---------- 账号资料与家庭组（只用于查看、复制与分类显示，不参与调度） ----------
 // 账户按规范化邮箱（label 去首尾空白转小写）关联资料与家庭组；一个邮箱可能对应多个账户行。每行要用的装饰预先算进 Map，
 // 模板与筛选里只做 O(1) 查找。资料或家庭组文件出错（或拉取失败）时与它有关的徽标、钥匙与计数都不显示，筛选栏给出入口
@@ -1981,7 +2223,9 @@ const filterResult = computed(() => {
   const familyIds = familiesFailed.value ? new Set<string>() : matchFamilyIds(term)
   const viaFamily = new Set<string>()
   const list = props.accounts.filter((account) => {
-    if (stateFilter.value === 'problem') {
+    if (stateFilter.value === 'parked') {
+      if (!parkedNow(account)) return false
+    } else if (stateFilter.value === 'problem') {
       const kinds = problemInfo.value.kinds.get(account.id)
       if (kinds === undefined) return false
       if (problemKind.value !== 'all' && !kinds.has(problemKind.value)) return false
@@ -3282,6 +3526,112 @@ function closeBulkPanel(): void {
         </button>
       </div>
 
+      <!-- 需要重新登录记录（跨重启保留）：重启前浏览器停在登录页、仍不调度的账户，与停放的疑似（就绪，只在没有其他账户可用时才启动）；
+           后台低速复核逐个确认，这里可以按范围与种类一键解除（先取个数再确认） -->
+      <div
+        v-if="authRecords && authRecords.login + authRecords.parked > 0"
+        class="rounded-lg border border-slate-500/30 bg-slate-500/5 p-3 text-sm"
+        data-testid="auth-records-block"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+            <span
+              v-tooltip="t('accounts.authRecordsHelp')"
+              class="font-bold text-slate-200"
+              tabindex="0"
+            >
+              {{ t('accounts.authRecordsTitle') }}
+            </span>
+            <span class="text-gray-300">
+              {{
+                tf('accounts.authRecordsSummary', {
+                  restored: authRecords.restored_login,
+                  parked: parkedRecords,
+                })
+              }}
+            </span>
+            <span v-if="authRecords.login > authRecords.restored_login" class="text-gray-400">
+              {{
+                tf('accounts.authRecordsCurrent', {
+                  count: authRecords.login - authRecords.restored_login,
+                })
+              }}
+            </span>
+            <!-- 本次运行内按接口证据等标为需要登录（状态仍是需要登录、不可调度），重启后才停放：不算在停放的疑似里 -->
+            <span
+              v-if="(authRecords.parked_auth_required ?? 0) > 0"
+              v-tooltip="t('accounts.authRecordParkedHeldTitle')"
+              class="text-gray-400"
+              tabindex="0"
+            >
+              {{
+                tf('accounts.authRecordsParkedHeld', {
+                  count: authRecords.parked_auth_required ?? 0,
+                })
+              }}
+            </span>
+            <span v-tooltip="authReviewDetail" class="text-xs text-gray-400" tabindex="0">
+              {{ authReviewText }}
+            </span>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <UiSelect
+              v-model="authClearScope"
+              class="input min-w-[11rem] py-1 text-xs"
+              :aria-label="t('accounts.authClearScope')"
+              data-testid="auth-records-scope"
+            >
+              <option
+                v-for="option in authClearScopeOptions"
+                :key="option.value"
+                :value="option.value"
+              >
+                {{ t(option.label) }}
+              </option>
+            </UiSelect>
+            <label
+              v-tooltip="t('accounts.authClearRestoredOnlyHelp')"
+              class="flex items-center gap-1 text-xs text-gray-300"
+            >
+              <input
+                v-model="authClearRestoredOnly"
+                type="checkbox"
+                data-testid="auth-records-restored-only"
+              />
+              {{ t('accounts.authClearRestoredOnly') }}
+            </label>
+            <UiSelect
+              v-model="authClearKind"
+              class="input min-w-[9rem] py-1 text-xs"
+              :aria-label="t('accounts.authClearKind')"
+              data-testid="auth-records-kind"
+            >
+              <option
+                v-for="option in authClearKindOptions"
+                :key="option.value"
+                :value="option.value"
+              >
+                {{ t(option.label) }}
+              </option>
+            </UiSelect>
+            <button
+              v-tooltip="t('accounts.authRecordsClearHelp')"
+              class="btn btn-sm"
+              type="button"
+              :disabled="authClearing"
+              :aria-busy="authClearing"
+              data-testid="auth-records-clear"
+              @click="clearAuthRecords"
+            >
+              {{ t('accounts.authRecordsClear') }}
+            </button>
+            <button v-if="parkedCount > 0" class="btn btn-sm" type="button" @click="viewParked">
+              {{ t('accounts.authRecordsViewParked') }}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <!-- 模型冷却概况：按模型统计冷却中的账号与恢复倒计时 -->
       <div v-if="cooldownSummary.entries > 0" class="rounded-lg border border-yellow-500/30 bg-yellow-500/5 p-3 text-sm">
         <div class="flex flex-wrap items-baseline gap-x-4 gap-y-1">
@@ -3542,6 +3892,20 @@ function closeBulkPanel(): void {
               <span class="dot bg-red-500"></span>
               {{ t('accounts.filterProblem') }}
               <span class="seg-count">{{ problemReasons.size }}</span>
+            </button>
+            <!-- 停放的疑似：只在有这样的账户或正在按它筛选时显示 -->
+            <button
+              v-if="parkedCount > 0 || stateFilter === 'parked'"
+              v-tooltip="t('accounts.filterParkedHelp')"
+              class="seg-item"
+              :class="{ active: stateFilter === 'parked' }"
+              type="button"
+              data-testid="accounts-filter-parked"
+              @click="stateFilter = 'parked'"
+            >
+              <span class="dot bg-slate-400"></span>
+              {{ t('accounts.filterParked') }}
+              <span class="seg-count">{{ parkedCount }}</span>
             </button>
           </div>
         </div>
@@ -3907,7 +4271,42 @@ function closeBulkPanel(): void {
                   <span class="flex items-center gap-2 text-xs" :class="stateTextClass[account.state]">
                     <span class="dot" :class="stateDotClass[account.state]"></span>
                     {{ accountStateLabel(account) }}
+                    <!-- 停放的疑似：冷启动与选号排在最后，只在没有其他账户可用时才启动（悬停看依据、来源、时间与下次复核）；
+                         本次运行内按接口证据等标为需要登录的，状态仍是需要登录，写“重启后停放”；停用账户写“启用后停放” -->
+                    <span
+                      v-if="parkedNow(account)"
+                      v-tooltip="authRecordTooltip(account)"
+                      class="tag tag-parked shrink-0"
+                      tabindex="0"
+                      data-testid="account-parked"
+                      >{{ t('accounts.authParked') }}</span
+                    >
+                    <span
+                      v-else-if="parkedAfterRestart(account)"
+                      v-tooltip="authRecordTooltip(account)"
+                      class="shrink-0 text-[11px] text-gray-400"
+                      tabindex="0"
+                      data-testid="account-parked-after-restart"
+                      >{{ t('accounts.authParkedAfterRestart') }}</span
+                    >
+                    <span
+                      v-else-if="parkedWhenEnabled(account)"
+                      v-tooltip="authRecordTooltip(account)"
+                      class="shrink-0 text-[11px] text-gray-400"
+                      tabindex="0"
+                      data-testid="account-parked-when-enabled"
+                      >{{ t('accounts.authParkedWhenEnabled') }}</span
+                    >
                   </span>
+                  <!-- 需要重新登录（浏览器停在登录页）：写明重启前已判定、来源与时间 -->
+                  <span
+                    v-if="account.auth_record?.kind === 'login'"
+                    v-tooltip="authRecordTooltip(account)"
+                    class="mt-0.5 block max-w-full overflow-hidden text-[11px] text-ellipsis whitespace-nowrap text-red-300"
+                    tabindex="0"
+                    data-testid="account-auth-record"
+                    >{{ authRecordLine(account.auth_record) }}</span
+                  >
                   <span
                     v-if="transitionText(account) !== ''"
                     v-tooltip="t('accounts.transitionHelp')"

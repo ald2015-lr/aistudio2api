@@ -22,6 +22,11 @@ export function serverTime(time: string): number {
   return Date.parse(time) - (offsets.length === 0 ? 0 : Math.max(...offsets))
 }
 
+// serverNow 返回按时钟差换算的服务端当前毫秒时刻（没有样本时按本机时钟）：按服务端时间筛选的条件（如“最近 N 小时”）用它
+export function serverNow(): number {
+  return Date.now() + (offsets.length === 0 ? 0 : Math.max(...offsets))
+}
+
 // elapsedSecondsSince 返回从服务端时刻 since 到本机时刻 now 的已用整秒数，since 晚于 now（时钟差估计偏小）时为 0
 export function elapsedSecondsSince(since: string, now: number): number {
   const start = serverTime(since)

@@ -4,6 +4,9 @@ import type {
   AccountDraft,
   AccountLoginInput,
   AdminEvent,
+  AuthRecordEntry,
+  AuthRecordsClearInput,
+  AuthRecordsClearResult,
   BulkDeleteResult,
   BulkEnableInput,
   BulkEnableResult,
@@ -98,6 +101,11 @@ interface PermissionDeniedResponse {
 export interface AccountProblemLists {
   permissionDenied: PermissionDeniedAccount[]
   orgDisabled: OrgDisabledAccount[]
+}
+
+// AuthRecordsResponse 为需要登录记录列表（旧版服务端没有这个接口，返回 404）
+interface AuthRecordsResponse {
+  accounts?: AuthRecordEntry[] | null
 }
 
 // PermissionDeniedClearResponse 为清除接口的结果：cleared 为清除了记录的账户数；lifted 为一并解除需要验证账号整户暂停的账户数
@@ -364,6 +372,15 @@ export const api = {
   // clearOrgDisabled 清除组织停用账户的状态：立即恢复调度（仍是组织停用时会重新列出）
   clearOrgDisabled: (input: { account_ids?: string[]; all?: boolean }) =>
     requestJSON<PermissionDeniedClearResponse>('/api/accounts/org-disabled/clear', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  // authRecords 读取需要登录记录（重启前已判定的需要重新登录、停放的疑似），按最近一次从新到旧
+  authRecords: async () =>
+    (await requestJSON<AuthRecordsResponse>('/api/accounts/auth-records')).accounts ?? [],
+  // clearAuthRecords 解除需要登录记录：需要重新登录的账户立即恢复就绪、停放的恢复正常排序；dry_run 只返回将解除的个数
+  clearAuthRecords: (input: AuthRecordsClearInput) =>
+    requestJSON<AuthRecordsClearResult>('/api/accounts/auth-records/clear', {
       method: 'POST',
       body: JSON.stringify(input),
     }),

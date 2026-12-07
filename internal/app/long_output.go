@@ -167,7 +167,7 @@ func (service *trackedService) continuationFailureState(attempt continuationAtte
 			service.requests.logRequestProgress(attempt.requestID, attempt.accountLabel, "WARN", "自动续写失败后写回账号状态失败 | 原因="+progressReason(stateErr))
 		case marked:
 			service.workers.releaseUnschedulable(lease.Account().ID, unschedulableAuthRequired)
-			service.noteAuthRequired(lease.Account().ID, attempt.accountLabel, authFromStream, err)
+			service.noteAuthRequired(lease.Account().ID, attempt.accountLabel, authMarkFromCause(authFromStream, err))
 		}
 		return
 	}

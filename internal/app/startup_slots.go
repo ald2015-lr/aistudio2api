@@ -154,11 +154,32 @@ func immediateStartup(ctx context.Context) bool {
 	return immediate
 }
 
+type authReviewStartupKey struct{}
+
+// withAuthReviewStartup 标记后台浏览器复核（见 auth_review.go）发起的 Worker 启动：用独立的复核名额（authReviewConcurrency 个），
+// 不占 WARM_STARTUP_CONCURRENCY 的冷启动名额，也不让请求的冷启动为它让行；复核名额已满时立即按容量已满返回，不排队
+func withAuthReviewStartup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, authReviewStartupKey{}, true)
+}
+
+func authReviewStartup(ctx context.Context) bool {
+	review, _ := ctx.Value(authReviewStartupKey{}).(bool)
+	return review
+}
+
 // acquireStartupSlot 为一次浏览器冷启动取得名额。纯 Go 后端不启动浏览器，只受活动 Worker 上限约束，不占名额。
-// 后台启动等待名额时到期按槽位已满返回（预热本轮不再启动新的，稍后重试），不记为账户预热失败
+// 后台启动等待名额时到期按槽位已满返回（预热本轮不再启动新的，稍后重试），不记为账户预热失败。
+// 后台浏览器复核的启动用独立的复核名额（见 withAuthReviewStartup）
 func (manager *accountWorkerManager) acquireStartupSlot(ctx context.Context, label string, executablePath string) (func(), error) {
 	if executablePath == "" {
 		return func() {}, nil
+	}
+	if authReviewStartup(ctx) {
+		release, ok := manager.tryAcquireReviewSlot()
+		if !ok {
+			return nil, fmt.Errorf("%w: 复核名额已满", errAccountWorkerCapacity)
+		}
+		return release, nil
 	}
 	if immediateStartup(ctx) {
 		release, ok := manager.startupSlots.tryAcquire(manager.warmConcurrencyValue)

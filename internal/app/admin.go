@@ -253,6 +253,7 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 		Egress:        egress,
 		EgressSummary: egressSummary,
 		AuthRecheck:   authRecheck,
+		AuthRecords:   admin.service.authRecordsStatus(),
 		BadAccounts:   admin.workers.badAccountMemory().count(),
 		ProxyPool:     admin.ipPool().status(),
 		BuildChannel:  buildChannel,
@@ -301,6 +302,8 @@ func (admin *runtimeAdmin) accountsFrom(statuses []aistudio.AccountStatus) []api
 	}
 	admin.ipPool().markAccounts(accounts)
 	admin.workers.markExtraAccounts(accounts)
+	// 需要登录记录（重启前已判定的需要重新登录、停放的疑似，见 auth_required_admin.go）
+	admin.service.markAuthRecords(accounts)
 	return accounts
 }
 
@@ -795,6 +798,8 @@ func (admin *runtimeAdmin) removeAccount(remove accountRemover) (*aistudio.Accou
 	admin.service.removeAccountModelRetry(accountID)
 	admin.service.permissionDenied.clearAccount(accountID)
 	admin.service.orgDisabled.clearAccount(accountID)
+	// 需要登录记录随账户删除（重新上传的同 ID 账户从头判定）
+	admin.service.dropAuthRecord(accountID)
 	// Build 生成的按账号暂停记录随账户删除：不再一直显示等待试探，重新上传的同 ID 账户从头判定
 	admin.service.buildPauses().forget(accountID)
 	if err := errors.Join(admin.workers.Remove(accountID), admin.headers.Remove(accountID)); err != nil {
@@ -896,8 +901,8 @@ func (admin *runtimeAdmin) LoginAccount(ctx context.Context, accountID string) (
 	if err := lease.Release(); err != nil {
 		return api.AdminAccount{}, err
 	}
-	// 清掉疑似失效、登录复核记录与疑似登录失效冷却（与管理验证通过、认证文件更新同一处理）
-	admin.service.noteLoginRestored(account.ID)
+	// 清掉需要登录记录、登录复核记录与疑似登录失效冷却（与管理验证通过、认证文件更新同一处理）
+	admin.service.noteLoginRestored(account.ID, "浏览器登录")
 	// 重新上传后验证未通过（仍需登录等）的记录改记为已恢复，面板不再计入
 	admin.onboard.noteManualRestored(account.ID, "管理页重新登录成功")
 	if result.DriveError == "" {
@@ -1013,6 +1018,11 @@ func (admin *runtimeAdmin) verifyLogin(ctx context.Context, accountID string) (a
 		return aistudio.LoginVerification{}, errors.Join(err, lease.Release())
 	}
 	defer poolLease.release()
+	// 验证浏览器会话的出口：浏览器证据的同一出口成批判定按它分组（见 auth_required.go）
+	verifyEgress := aistudio.EgressKey(verifyProxy)
+	if verifyEgress == "" {
+		verifyEgress, _ = admin.pool.EgressKeyOf(account.ID)
+	}
 	request := admin.loginRequest(account, account.Directory, verifyProxy)
 	request.OnboardingCompleted = admin.onboardingLogger(account.Config.Label, "账户验证")
 	verification, err := admin.login.Verify(ctx, request, account.StorageState)
@@ -1026,6 +1036,8 @@ func (admin *runtimeAdmin) verifyLogin(ctx context.Context, accountID string) (a
 	// apiCheck 为接口复核的结论（写进“账户验证完成”）：通过、401、出错、跳过（浏览器未登录或服务不支持复核）
 	apiCheck := "跳过"
 	if verification.Authenticated {
+		// 浏览器已到 AI Studio：计入同一出口成批判定的浏览器成功次数（接口复核的结论不影响这一条）
+		admin.service.noteBrowserLoggedIn(verifyEgress)
 		if prober, ok := admin.service.service.(loginProber); ok {
 			probeCtx, cancel := context.WithTimeout(ctx, authRecheckTimeout)
 			probeErr := prober.ProbeLogin(probeCtx, lease)
@@ -1102,17 +1114,21 @@ func (admin *runtimeAdmin) verifyLogin(ctx context.Context, accountID string) (a
 		return aistudio.LoginVerification{}, err
 	}
 	if verification.Authenticated {
-		// 验证通过即清掉目录缓存里的需要登录记录与疑似失效、登录复核的记录与疑似登录失效冷却（不等随后的同步成功：
+		// 验证通过即清掉需要登录记录（不论账户是否停用）、登录复核的记录与疑似登录失效冷却（不等随后的同步成功：
 		// 同步可能因上游 429 失败），与浏览器登录、认证文件更新同一处理
-		admin.service.noteLoginRestored(account.ID)
+		admin.service.noteLoginRestored(account.ID, "管理验证通过")
 		admin.syncAccountModelCatalog(ctx, account)
 	} else {
 		admin.service.publishModelAccess()
-		// 验证判定登录已失效：登记释放驻留 Worker（不等 keepWarm 补登记），写“账号需要登录 | 来源=管理验证”
+		// 验证判定登录已失效：登记释放驻留 Worker（不等 keepWarm 补登记），写需要登录记录与“账号需要登录 | 来源=管理验证”。
+		// 浏览器判定未登录是浏览器证据（停在登录页的重启后仍需要登录，确认身份等页只停放；定期登录复核不复核它）；
+		// 浏览器已登录、接口 401 是接口证据（重启后只停放，照常复核）
+		mark := browserMark(authFromVerify, verification.PageURL, verifyEgress, errors.New(reason))
+		if apiCheck == "401" {
+			mark = apiMark(authFromVerify, errors.New(reason))
+		}
 		admin.workers.releaseUnschedulable(account.ID, unschedulableAuthRequired)
-		admin.service.noteAuthRequired(account.ID, account.Config.Label, authFromVerify, errors.New(reason))
-		// 浏览器判定未登录是浏览器证据，定期登录复核（接口、磁盘 Cookie）不复核它；浏览器已登录、接口 401 是接口证据，照常复核
-		admin.service.authRecheck.noteMarked(account.ID, apiCheck != "401")
+		admin.service.noteAuthRequired(account.ID, account.Config.Label, mark)
 	}
 	page := verification.PageURL
 	if page == "" {
@@ -1266,6 +1282,7 @@ func (admin *runtimeAdmin) account(accountID string) (api.AdminAccount, error) {
 		accounts := []api.AdminAccount{adminAccountDTO(status)}
 		admin.ipPool().markAccounts(accounts)
 		admin.workers.markExtraAccounts(accounts)
+		admin.service.markAuthRecords(accounts)
 		return accounts[0], nil
 	}
 	return api.AdminAccount{}, accountOperationError(fmt.Errorf("%w: %s", aistudio.ErrAccountNotFound, accountID))

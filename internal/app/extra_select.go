@@ -499,7 +499,8 @@ func (run *extraRun) fullGroups(ctx context.Context) {
 	if len(cold) > 1 {
 		cold = run.service.pool.PreferWarmPool(cold)
 	}
-	run.fullCold = cold
+	// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）排在最后，没有别的冷成员时才现场冷启动它
+	run.fullCold = manager.deferParked(cold)
 }
 
 // take 为借用动作：在热分类的空闲 Worker 里取租约（平均调用开启且两类都有时先取没有进行中请求的）。取到时记下借用、计借出次数，

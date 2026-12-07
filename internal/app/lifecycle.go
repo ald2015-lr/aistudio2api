@@ -607,6 +607,30 @@ func (manager *runtimeManager) ClearOrgDisabled(ctx context.Context, input api.P
 	return 0, nil
 }
 
+// AuthRecords 返回当前生成服务的需要登录记录列表（见 auth_required_admin.go）；生成服务的管理实现不支持时为空
+func (manager *runtimeManager) AuthRecords(ctx context.Context) ([]api.AdminAuthRecordEntry, error) {
+	if admin, ok := manager.generation().admin.(api.AuthRecordsService); ok {
+		return admin.AuthRecords(ctx)
+	}
+	return nil, nil
+}
+
+// ClearAuthRecords 解除当前生成服务的需要登录记录（需要重新登录的账户立即恢复就绪、停放的恢复正常排序）；不支持时什么都不做
+func (manager *runtimeManager) ClearAuthRecords(
+	ctx context.Context, input api.AuthRecordsClearInput,
+) (api.AuthRecordsClearResult, error) {
+	if admin, ok := manager.generation().admin.(api.AuthRecordsService); ok {
+		return admin.ClearAuthRecords(ctx, input)
+	}
+	return api.AuthRecordsClearResult{}, nil
+}
+
+// 管理接口经进程级的 runtimeManager 转给当前生成服务：需要登录记录的列表与解除接口靠它实现 api.AuthRecordsService（否则 404）
+var (
+	_ api.AuthRecordsService = (*runtimeManager)(nil)
+	_ api.AuthRecordsService = (*runtimeAdmin)(nil)
+)
+
 // Requests 返回进程级活动请求
 func (manager *runtimeManager) Requests(ctx context.Context) ([]api.AdminRequest, error) {
 	return manager.generation().admin.Requests(ctx)

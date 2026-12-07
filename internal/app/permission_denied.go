@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -46,6 +47,18 @@ type permissionDeniedModel struct {
 	// LastRequest 为最近一次 403 的请求来源（见 permissionDeniedRequest）；旧版本保存的文件里没有，照常读入。每次登记都换成这一次的，
 	// 这一次拿不到时清空，不留下更早那次的来源
 	LastRequest *permissionDeniedRequest `json:"last_request,omitempty"`
+	// Levels 为各通道（键为通道名）单模型 403 冷却的递增档位（见 permissionDeniedLevel）：启动时种回 forbiddenTracker，重启后冷却到期
+	// 再 403 时接着升档。旧版本保存的文件里没有，照常读入（从第 1 档起）；本分叉的旧版本重写文件时丢掉它，回退后同样从第 1 档起
+	Levels map[string]permissionDeniedLevel `json:"levels,omitempty"`
+}
+
+// permissionDeniedLevel 为单模型 403 冷却在一个通道上的档位（见 forbiddenTracker.recordModel）：Level 为档位（1 起），At 为最近一次 403
+// 的时间，Until 为本档冷却的到期时间。原先档位只在内存，重启（含进程内重建生成服务）后冷却到期再 403 从第 1 档（30 分钟）重新计，
+// 每次重启每个账户、通道与模型最多多试两次
+type permissionDeniedLevel struct {
+	Level int       `json:"level"`
+	At    time.Time `json:"at"`
+	Until time.Time `json:"until"`
 }
 
 // permissionDeniedRequest 为一个模型最近一次 403 的请求来源：管理员没有调用过这个模型却看到它的 403 时，据此看出是谁、从哪个接口、
@@ -257,15 +270,17 @@ func (registry *permissionDeniedRegistry) succeeded(accountID string, modelID st
 // 原先只要有账户级条目，任一模型成功（含 403 之前就已发出、之后才结束的请求）都清除全部登记与暂停：只在一个模型上要求验证的账户
 // 被别的模型的成功解除，又被调度、再 403、再释放 Worker。在每个成功的请求上调用：先在读锁下判断这次成功要不要改登记，
 // 什么都不改时（没有登记；单个模型需要验证的账户在别的模型上成功、这个通道没有普通 403 条目——这类账户照常服务其他模型，
-// 是最常见的情况）只走读锁，不与其他成功的请求争用；要改时再取写锁重新核对
+// 是最常见的情况）只走读锁，不与其他成功的请求争用；要改时再取写锁重新核对。
+// 这个模型这个通道保存的冷却档位（见 permissionDeniedLevel）随成功一并删掉，与内存里的档位同时清零（forbiddenTracker.resetModel）
 func (registry *permissionDeniedRegistry) succeededAt(accountID string, modelID string, channel aistudio.Channel, checkedAt time.Time) bool {
 	if registry == nil {
 		return false
 	}
 	registry.mu.RLock()
 	verified, index, removable := registry.successChangeLocked(accountID, modelID, channel, checkedAt)
+	leveled := registry.levelListedLocked(accountID, modelID, channel)
 	registry.mu.RUnlock()
-	if !verified && !removable {
+	if !verified && !removable && !leveled {
 		return false
 	}
 	registry.mu.Lock()
@@ -275,6 +290,10 @@ func (registry *permissionDeniedRegistry) succeededAt(accountID string, modelID 
 		delete(registry.accounts, accountID)
 		registry.scheduleSaveLocked()
 		return true
+	}
+	// 需要验证账号的条目（不按通道清除）同样删掉这个通道的档位：内存里的档位在每次成功时都清零
+	if leveled = registry.forgetLevelLocked(accountID, modelID, channel); leveled && !removable {
+		registry.scheduleSaveLocked()
 	}
 	if !removable {
 		return false
@@ -310,6 +329,98 @@ func (registry *permissionDeniedRegistry) successChangeLocked(
 		return false, 0, false
 	}
 	return false, index, true
+}
+
+// levelListedLocked 判断账户在该模型该通道上保存了冷却档位；调用方持有 mu（读锁即可）
+func (registry *permissionDeniedRegistry) levelListedLocked(accountID string, modelID string, channel aistudio.Channel) bool {
+	account := registry.accounts[accountID]
+	if account == nil {
+		return false
+	}
+	model := account.Models[modelID]
+	if model == nil {
+		return false
+	}
+	_, exists := model.Levels[string(channel)]
+	return exists
+}
+
+// forgetLevelLocked 删掉账户在该模型该通道上保存的冷却档位，返回是否删了；调用方持有 mu（写锁）
+func (registry *permissionDeniedRegistry) forgetLevelLocked(accountID string, modelID string, channel aistudio.Channel) bool {
+	if !registry.levelListedLocked(accountID, modelID, channel) {
+		return false
+	}
+	model := registry.accounts[accountID].Models[modelID]
+	delete(model.Levels, string(channel))
+	if len(model.Levels) == 0 {
+		model.Levels = nil
+	}
+	return true
+}
+
+// setLevel 记下账户在该模型该通道上单模型 403 冷却的档位（level，at 为这次 403 的时间，until 为本档冷却的到期时间），随登记写盘、
+// 启动时种回（见 seedForbiddenLevels）。只在已登记这个模型时记（生成路径在 forbiddenTracker.recordModel 之前已经登记过这次 403）
+func (registry *permissionDeniedRegistry) setLevel(
+	accountID string, modelID string, channel aistudio.Channel, level int, at time.Time, until time.Time,
+) {
+	if registry == nil || accountID == "" || modelID == "" || level <= 0 {
+		return
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	account := registry.accounts[accountID]
+	if account == nil {
+		return
+	}
+	model := account.Models[modelID]
+	if model == nil {
+		return
+	}
+	if model.Levels == nil {
+		model.Levels = make(map[string]permissionDeniedLevel, 1)
+	}
+	model.Levels[string(channel)] = permissionDeniedLevel{Level: level, At: at, Until: until}
+	registry.scheduleSaveLocked()
+}
+
+// permissionDeniedLevelEntry 为登记里保存的一个冷却档位（见 levelEntries）
+type permissionDeniedLevelEntry struct {
+	accountID string
+	modelID   string
+	channel   aistudio.Channel
+	level     permissionDeniedLevel
+}
+
+// levelEntries 返回登记里保存的全部冷却档位（启动时种回 forbiddenTracker，见 seedForbiddenLevels），按账户、模型、通道排序
+func (registry *permissionDeniedRegistry) levelEntries() []permissionDeniedLevelEntry {
+	if registry == nil {
+		return nil
+	}
+	registry.mu.RLock()
+	var entries []permissionDeniedLevelEntry
+	for accountID, account := range registry.accounts {
+		for modelID, model := range account.Models {
+			if model == nil {
+				continue
+			}
+			for channel, level := range model.Levels {
+				entries = append(entries, permissionDeniedLevelEntry{
+					accountID: accountID, modelID: modelID, channel: aistudio.Channel(channel), level: level,
+				})
+			}
+		}
+	}
+	registry.mu.RUnlock()
+	slices.SortFunc(entries, func(left, right permissionDeniedLevelEntry) int {
+		if order := strings.Compare(left.accountID, right.accountID); order != 0 {
+			return order
+		}
+		if order := strings.Compare(left.modelID, right.modelID); order != 0 {
+			return order
+		}
+		return strings.Compare(string(left.channel), string(right.channel))
+	})
+	return entries
 }
 
 // accountLevelPermissionDenied 判断 403 原文是否说明是账户级的问题（需要验证账号：Your account must be verified …
@@ -649,6 +760,7 @@ func (registry *permissionDeniedRegistry) list() []permissionDeniedEntry {
 		for modelID, model := range account.Models {
 			copied := *model
 			copied.Channels = slices.Clone(model.Channels)
+			copied.Levels = maps.Clone(model.Levels)
 			entry.models = append(entry.models, permissionDeniedModelEntry{modelID: modelID, model: copied})
 			entry.count += model.Count
 			if entry.firstAt.IsZero() || model.FirstAt.Before(entry.firstAt) {
@@ -712,7 +824,14 @@ func (registry *permissionDeniedRegistry) save() {
 	if err == nil {
 		err = writeFileAtomic(path, append(data, '\n'), 0o600)
 	}
-	if err != nil && registry.requests != nil {
+	if err == nil {
+		return
+	}
+	// 没写成：变化仍在内存，重新标记，下一次变化或停止服务、关闭时的 flush 再写（原先标记已清除，关闭时不再写，这批登记重启后丢失）
+	registry.mu.Lock()
+	registry.dirty = true
+	registry.mu.Unlock()
+	if registry.requests != nil {
 		registry.requests.log("service", "WARN", fmt.Sprintf("403 无权限账户记录保存失败 | 错误=%v", err))
 	}
 }
@@ -725,6 +844,8 @@ func (registry *permissionDeniedRegistry) snapshotLocked() map[string]*permissio
 		for modelID, model := range account.Models {
 			modelCopy := *model
 			modelCopy.Channels = slices.Clone(model.Channels)
+			// 档位表在锁外编码：深拷贝，之后的 setLevel 不与编码同时读写同一个 map
+			modelCopy.Levels = maps.Clone(model.Levels)
 			copied.Models[modelID] = &modelCopy
 		}
 		snapshot[accountID] = copied
@@ -906,6 +1027,47 @@ func (service *trackedService) reconcilePermissionDenied() []string {
 		service.requests.log("service", "INFO", fmt.Sprintf("清除已不在账户池中的账户的 403 无权限记录 | 账户=%d", missing))
 	}
 	return updated
+}
+
+// forbiddenSeedCounts 为启动时种回 403 冷却档位的计数（见 seedForbiddenLevels）：scopes 为种回的作用域（账户、通道与模型）数，
+// second、third 为其中第 2 档与第 3 档及以上的个数
+type forbiddenSeedCounts struct {
+	scopes, second, third int
+}
+
+// seedForbiddenLevels 在启动时（reconcilePermissionDenied 之后：登录签名变了、账户已删除的登记已经清除）把 403 登记里保存的单模型冷却档位
+// （见 permissionDeniedLevel）种回 forbiddenTracker：最近一次 403 在 forbiddenModelWindow（24 小时）内或本档冷却还没到期的才种回，
+// 更早的本来就从第 1 档重新计（见 recordModel）。随后按服务停止期间重新上传清除登记的账户（reconcileAuthFiles → forgetPermissionDenied）
+// 档位一并清零。进程内重建生成服务时登记表在进程内共用，新一代同样种回。有种回时写一行汇总（持久）
+func (service *trackedService) seedForbiddenLevels(now time.Time) forbiddenSeedCounts {
+	var counts forbiddenSeedCounts
+	if service == nil || service.permissionDenied == nil || service.forbidden == nil {
+		return counts
+	}
+	for _, entry := range service.permissionDenied.levelEntries() {
+		level := entry.level
+		if now.Sub(level.At) > forbiddenModelWindow && !now.Before(level.Until) {
+			continue
+		}
+		scope := aistudio.ChannelCooldownScope(entry.channel, entry.modelID)
+		if !service.forbidden.seed(entry.accountID, scope, level.Level, level.At, level.Until) {
+			continue
+		}
+		counts.scopes++
+		switch {
+		case level.Level >= 3:
+			counts.third++
+		case level.Level == 2:
+			counts.second++
+		}
+	}
+	if counts.scopes > 0 && service.requests != nil {
+		// 持久行：启动时控制台队列可能还没有消费者
+		service.requests.logDurable("service", "INFO", fmt.Sprintf(
+			"启动时恢复 403 冷却档位 | 作用域=%d | 第 2 档=%d | 第 3 档及以上=%d", counts.scopes, counts.second, counts.third,
+		))
+	}
+	return counts
 }
 
 // verifyReconcileCounts 为启动时整理需要验证账号的暂停的各项计数（见 reconcileVerifyRequiredPauses），汇总行只写计数、不写账户

@@ -483,14 +483,21 @@ func (capacity *standbyCapacity) idleVictim(partition aistudio.PoolScope) bool {
 }
 
 // expandable 返回可以在后台扩容的备用账户：所在分区未满，或分区已满但有冷却中（剩余不少于 ShortCooldownMax）的空闲 Worker 可以替换；
-// 优先没有 Worker 的账户，其次按能服务的主用模型个数、再按热门模型个数从多到少（见 preferred）
+// 优先没有 Worker 的账户，其次按能服务的主用模型个数、再按热门模型个数从多到少（见 preferred）。分两层：先不停放的，
+// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）只在不停放的都不行时才选
 func (capacity *standbyCapacity) expandable(standby []string) string {
-	for _, candidates := range [][]string{capacity.manager.coldAccounts(standby), standby} {
-		for _, segment := range capacity.preferred(candidates) {
-			for _, accountID := range segment {
-				partition := capacity.partition(accountID)
-				if capacity.room(partition) || capacity.coolingVictim(partition) {
-					return accountID
+	normal, parked := capacity.manager.splitParked(standby)
+	for _, tier := range [][]string{normal, parked} {
+		if len(tier) == 0 {
+			continue
+		}
+		for _, candidates := range [][]string{capacity.manager.coldAccounts(tier), tier} {
+			for _, segment := range capacity.preferred(candidates) {
+				for _, accountID := range segment {
+					partition := capacity.partition(accountID)
+					if capacity.room(partition) || capacity.coolingVictim(partition) {
+						return accountID
+					}
 				}
 			}
 		}
@@ -516,8 +523,30 @@ func (capacity *standbyCapacity) reclaimDead(ctx context.Context, standby []stri
 }
 
 // promotable 返回现场启动 Worker 的备用账户：所在分区未满时优先没有 Worker 的账户；
-// allowVictim 时（没有热候选）分区已满但同分区有可淘汰的空闲 Worker 也可以。同样按能服务的主用模型个数、再按热门模型个数从多到少（见 preferred）
+// allowVictim 时（没有热候选）分区已满但同分区有可淘汰的空闲 Worker 也可以。同样按能服务的主用模型个数、再按热门模型个数从多到少（见 preferred）。
+// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）排在后面，分四层：不停放的有空槽、不停放的可替换空闲 Worker（allowVictim）、
+// 停放的有空槽、停放的可替换（allowVictim）
 func (capacity *standbyCapacity) promotable(standby []string, allowVictim bool) string {
+	normal, parked := capacity.manager.splitParked(standby)
+	for _, tier := range [][]string{normal, parked} {
+		if len(tier) == 0 {
+			continue
+		}
+		if accountID := capacity.promotableWithRoom(tier); accountID != "" {
+			return accountID
+		}
+		if !allowVictim {
+			continue
+		}
+		if accountID := capacity.promotableWithVictim(tier); accountID != "" {
+			return accountID
+		}
+	}
+	return ""
+}
+
+// promotableWithRoom 返回所在分区未满的备用账户，优先没有 Worker 的（见 promotable）
+func (capacity *standbyCapacity) promotableWithRoom(standby []string) string {
 	for _, candidates := range [][]string{capacity.manager.coldAccounts(standby), standby} {
 		for _, segment := range capacity.preferred(candidates) {
 			for _, accountID := range segment {
@@ -527,9 +556,11 @@ func (capacity *standbyCapacity) promotable(standby []string, allowVictim bool) 
 			}
 		}
 	}
-	if !allowVictim {
-		return ""
-	}
+	return ""
+}
+
+// promotableWithVictim 返回所在分区已满、但同分区有可淘汰的空闲 Worker 的备用账户（见 promotable）
+func (capacity *standbyCapacity) promotableWithVictim(standby []string) string {
 	for _, segment := range capacity.preferred(standby) {
 		for _, accountID := range segment {
 			if capacity.idleVictim(capacity.partition(accountID)) {

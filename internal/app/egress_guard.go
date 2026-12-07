@@ -944,17 +944,29 @@ func (service *trackedService) filterLimitedStandby(ids []string, limited map[st
 	return kept, removed
 }
 
-// videoCandidates 出口限流期间给不固定账户的 Veo 选号限定候选（Veo 原本不限定候选，由账户池在全部账户里选号，见 withoutLimitedStandby）：
-// 热 Worker 在前，去掉受限出口上的备用账户。没有出口受限、分类失败或没有剔除任何账户时返回 nil，照旧不限定候选
+// videoCandidates 给不固定账户的 Veo 选号限定候选（Veo 原本不限定候选，由账户池在全部账户里按账户 ID 轮转选号，不看候选顺序）：
+//   - 出口限流期间去掉受限出口上的备用账户（见 withoutLimitedStandby）；
+//   - 有停放的疑似账户（重启前判定需要登录，见 auth_required.go）时，还有别的可用候选就去掉停放的备用账户（见 withoutParkedStandby）：
+//     原先它们与正常账户同等被选中、请求现场冷启动，日志却写“没有其他可用账户”。
+//
+// 热 Worker 在前。两种情况都没有、分类失败或没有剔除任何账户时返回 nil，照旧不限定候选
 func (service *trackedService) videoCandidates(ctx context.Context, model string) []string {
-	if !service.egress.anyLimited() {
+	limited := service.egress.anyLimited()
+	if !limited && service.workers.parkedCount() == 0 {
 		return nil
 	}
 	modelID := strings.TrimPrefix(strings.TrimSpace(model), "models/")
 	groups, err := service.pool.ClassifyCandidates(ctx, aistudio.AccountSelection{
 		ModelID: modelID, Method: "predictLongRunning", Pool: aistudio.PoolScopeFromContext(ctx),
 	}, service.workers.WarmAccountIDs())
-	if err != nil || !service.withoutLimitedStandby(&groups) {
+	if err != nil {
+		return nil
+	}
+	removed := limited && service.withoutLimitedStandby(&groups)
+	if service.workers.withoutParkedStandby(&groups) {
+		removed = true
+	}
+	if !removed {
 		return nil
 	}
 	return slices.Concat(groups.WarmReady, groups.WarmAvailable, groups.WarmBusy, groups.StandbyReady, groups.StandbyBusy)

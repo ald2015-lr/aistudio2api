@@ -274,11 +274,12 @@ func (recheck *authRecheck) gate(lease *aistudio.AccountLease, cause error) bool
 	return false
 }
 
-// noteLoginRestored 在人工恢复了账户的登录之后调用（浏览器登录、认证文件更新、管理验证通过），三条路径同一处理：
-// 目录缓存里的需要登录记录与疑似失效（catalogSyncer.noteAuthValid）、登录复核的疑似记录与退避（authRecheck.forget），
+// noteLoginRestored 在人工恢复了账户的登录之后调用（浏览器登录、认证文件更新、管理验证通过、Chrome 重新导入、服务停止期间重新上传，
+// source 为事件，写进日志），各路径同一处理：目录缓存里的需要登录记录（catalogSyncer.noteAuthValid，只为回退旧版本）、登录复核的疑似记录
+// 与退避（authRecheck.forget）、需要登录记录（forgetAuthRecord，不论账户是否停用：重启前判定需要登录的账户放开保持、改回就绪），
 // 以及疑似登录失效的全局冷却（authSuspectReasonPrefix）。原先只有验证通过清了前两项的一部分：随后的目录同步失败（如上游 429）、
 // 或出口限流期间复核暂停时，刚验证有效的账号最多还要等 authSuspectCooldown 才能调度；浏览器登录与认证文件更新则一直带着嫌疑
-func (service *trackedService) noteLoginRestored(accountID string) {
+func (service *trackedService) noteLoginRestored(accountID string, source string) {
 	if service == nil {
 		return
 	}
@@ -289,6 +290,8 @@ func (service *trackedService) noteLoginRestored(accountID string) {
 	if forgetter, ok := service.service.(driveUnavailableForgetter); ok {
 		forgetter.ForgetDriveUnavailable(accountID)
 	}
+	// 恢复判定按事件本身，不看模型资格的成功时间（验证通过、浏览器登录会 ResetModelAccess）
+	service.forgetAuthRecord(accountID, source, true)
 	if service.pool == nil {
 		return
 	}
@@ -463,12 +466,15 @@ func (recheck *authRecheck) egressPausedFor(key string) bool {
 	return recheck.service.egress.catalogPaused(key)
 }
 
-// startRoundLocked 开始一轮定期复核：取启用、需要登录、退避已到期的账户（没有记录的最先），最多 roundLimit 个。调用方持有 mu
+// startRoundLocked 开始一轮定期复核：取启用、需要登录、退避已到期的账户（没有记录的最先），最多 roundLimit 个。
+// 需要登录记录里种类为需要重新登录的（浏览器证据，重启前判定的也在内，见 auth_required.go）与本次运行内按浏览器证据标记的不复核。调用方持有 mu
 func (recheck *authRecheck) startRoundLocked(now time.Time) {
 	recheck.nextRound = now.Add(recheck.roundValue())
 	// 上一轮还没做完（账户忙、出口限流）或期间只有疑似账户的结果：先写它的汇总（每个轮次边界最多一条），剩下的并入本轮
 	recheck.writeRoundLocked(now)
 	required := recheck.service.pool.AuthRequiredAccountIDs()
+	// 锁顺序 recheck.mu → 登记表（叶子锁）：新进程内存里没有证据标记时，按记录跳过挂着保持的账户
+	browserRecorded := recheck.service.authRequired.loginSet()
 	type due struct {
 		accountID string
 		at        time.Time
@@ -483,6 +489,10 @@ func (recheck *authRecheck) startRoundLocked(now time.Time) {
 			continue
 		}
 		if _, suspect := recheck.suspects[accountID]; suspect {
+			continue
+		}
+		if _, recorded := browserRecorded[accountID]; recorded {
+			recheck.round.browser++
 			continue
 		}
 		var at time.Time
@@ -674,7 +684,8 @@ func (recheck *authRecheck) finishSuspect(suspect *authSuspect, generation uint6
 			return
 		}
 		if marked {
-			service.workers.confirmAuthRequiredWith(accountID, label, suspect.source, suspect.cause, "复核=仍失效")
+			// 用磁盘 Cookie 复核仍是 401：接口证据（重启后只停放，浏览器冷启动常能自愈）
+			service.workers.confirmAuthRequiredWith(accountID, label, apiMark(suspect.source, suspect.cause), "复核=仍失效")
 			service.publishModelAccess()
 		}
 	case aistudio.OrgDisabledFailure(probeErr):
@@ -751,6 +762,8 @@ func (recheck *authRecheck) finishPeriodic(accountID string, startedAt time.Time
 		recheck.mu.Unlock()
 		service.catalogSync.noteAuthValid(accountID)
 		service.catalogSync.requeue(accountID)
+		// 已在租约内改回就绪（只会有接口证据的记录：需要重新登录的不复核）：清除需要登录记录
+		service.forgetAuthRecord(accountID, authClearRecheckOK, false)
 		service.requests.log(label, "INFO", fmt.Sprintf(
 			"登录复核恢复 | 复核次数=%d | 耗时=%s | 接口认证正常，账号恢复就绪",
 			attempts, now.Sub(startedAt).Round(time.Millisecond),

@@ -125,7 +125,7 @@ func TestUnschedulableHooksNilSafe(t *testing.T) {
 	if added := service.registerUnschedulableWorkers(); added != 0 {
 		t.Fatalf("补登记 = %d", added)
 	}
-	service.noteAuthRequired("a@example.com", "a@example.com", authFromGeneration, errors.New("401"))
+	service.noteAuthRequired("a@example.com", "a@example.com", apiMark(authFromGeneration, errors.New("401")))
 	service.catalogSync.noteAuthRequired("a@example.com", time.Now())
 	for source, text := range map[authRequiredSource]string{
 		authFromGeneration: "生成", authFromStream: "流内", authFromReplay: "续签重放",

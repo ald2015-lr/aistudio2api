@@ -192,6 +192,26 @@ func (tracker *forbiddenTracker) resetModel(accountID string, scope string) {
 	tracker.mu.Unlock()
 }
 
+// seed 按 403 登记里保存的档位（见 permissionDeniedLevel）种回一个作用域（scope 同 recordModel）的冷却档位：last 为最近一次 403 的时间，
+// until 为本档冷却的到期时间。重启（含进程内重建生成服务）后冷却到期再 403 时按 recordModel 的规则接着升档，不从第 1 档重新计。
+// 内存里已有同样或更高的档位时不覆盖；返回是否种回
+func (tracker *forbiddenTracker) seed(accountID string, scope string, level int, last time.Time, until time.Time) bool {
+	if tracker == nil || accountID == "" || scope == "" || level <= 0 {
+		return false
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.models == nil {
+		tracker.models = make(map[forbiddenModelKey]forbiddenModelStrike)
+	}
+	key := forbiddenModelKey{accountID: accountID, scope: scope}
+	if existing, exists := tracker.models[key]; exists && existing.level >= level {
+		return false
+	}
+	tracker.models[key] = forbiddenModelStrike{level: level, last: last, until: until}
+	return true
+}
+
 // forbiddenModelCooldownUntil 返回单模型 403 第 level 档的冷却到期时间
 func forbiddenModelCooldownUntil(level int, now time.Time) time.Time {
 	switch {

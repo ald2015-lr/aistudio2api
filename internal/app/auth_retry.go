@@ -28,7 +28,8 @@ type authRuntimeRefresher struct {
 	publish func()
 	// renewed 在续签提交新的认证状态后调用，参数为账户与新的登录签名指纹（aistudio.LoginIdentity）；为空时不调用。
 	// 续签会换掉登录签名 Cookie，403 无权限登记要在提交时更新记下的登录签名：原先要等账户目录扫描发现磁盘与内存一起变了才更新，
-	// 扫描第一次看到这个文件之前（启动后几十秒内）或停止前十几秒内续签的，会被当作重新上传，清除登记与 403 冷却、冷却档位从头计
+	// 扫描第一次看到这个文件之前（启动后几十秒内）或停止前十几秒内续签的，会被当作重新上传，清除登记与 403 冷却、冷却档位从头计。
+	// 生成服务挂上的回调另按续签成功清除需要登录记录（见 noteRenewed）
 	renewed func(accountID string, identity string)
 	// waitLimit 为续签等待同账户其他请求结束的上限，为 0 时使用 authRefreshWaitLimit
 	waitLimit time.Duration
@@ -213,7 +214,8 @@ func (refresher *authRuntimeRefresher) markAuthenticationRequired(ctx context.Co
 	}
 	if marked && err == nil {
 		account := lease.Account()
-		refresher.workers.confirmAuthRequired(account.ID, account.Config.Label, authRequiredSourceFrom(ctx), cause)
+		// Worker 启动恢复链上停在登录页为浏览器证据，请求的续签重放为接口证据（见 authMarkFromCause）
+		refresher.workers.confirmAuthRequired(account.ID, account.Config.Label, authMarkFromCause(authRequiredSourceFrom(ctx), cause))
 	}
 	return errors.Join(cause, err)
 }

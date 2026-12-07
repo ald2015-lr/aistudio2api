@@ -174,6 +174,7 @@ func (admin *runtimeAdmin) DeleteAccounts(ctx context.Context, input api.BulkDel
 		for _, accountID := range missing {
 			admin.service.permissionDenied.clearAccount(accountID)
 			admin.service.orgDisabled.clearAccount(accountID)
+			admin.service.dropAuthRecord(accountID)
 		}
 	}
 	result.Deleted = len(deleted)

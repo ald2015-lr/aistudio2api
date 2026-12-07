@@ -574,7 +574,10 @@ type Account struct {
 	storageSynced atomic.Pointer[syncedStorage]
 	// storageLoaded 为本服务最近一次从外部读入的认证文件（载入账户，或目录扫描载入的重新上传，见 SaveLoadedStorageState）原始内容的指纹，
 	// 本服务之后自己写回认证文件也不变（见 StorageFileKnown）
-	storageLoaded         atomic.Pointer[StorageDigest]
+	storageLoaded atomic.Pointer[StorageDigest]
+	// storageFrozen 为认证文件不再写入（生成服务关闭、写出停服记录之前置位，见 cookie_write.go 的 FreezeStorageWrites）：在 p.mu 内置位，
+	// 写入路径在 storageMu 内读取
+	storageFrozen         atomic.Bool
 	authGeneration        uint64
 	authCheckedAt         time.Time
 	modelAccessGeneration uint64
@@ -647,6 +650,10 @@ type Account struct {
 	orgDisabled       bool
 	orgDisabledKind   Restriction
 	orgDisabledReason string
+	// authHold 非空表示 app 层按持久记录认定账户需要重新登录（浏览器证据，见 app/auth_required.go），值为显示的原因：
+	// 启用账户的状态推导（启用、目录恢复）一律得出需要登录，租约路径确认有效（markAuthenticationLocked 的 required=false）也不放开；
+	// 只由 app 的显式事件（SetAuthHold、ReleaseAuthRequired）与管理员级的就绪操作（setAccountState 写就绪）撤下。受账户池 mu 保护
+	authHold string
 	// transition 为管理页启停账户之后的后台收尾阶段（见 SetTransition），受账户池 mu 保护
 	transition AccountTransition
 }
@@ -724,6 +731,10 @@ type AccountSelection struct {
 }
 
 const preferredBootstrapModelID = "gemini-flash-latest"
+
+// DefaultBootstrapModel 为账户没有可初始化的模型目录时用的 WAA 初始化模型（即首选的初始化模型）：只给 app 的后台登录复核用
+// （需要登录的账户不进目录同步，补不上目录；复核只判定登录，页面停在 Google 登录或确认身份页在核对初始化模型之前就已判定）
+const DefaultBootstrapModel = preferredBootstrapModelID
 
 // ModelAccessKey 返回关联真实目录模型的独立资格键
 func ModelAccessKey(scope string, modelID string) string {
@@ -868,6 +879,9 @@ type AccountPool struct {
 	orgDisabledReporter atomic.Pointer[OrgDisabledReporter]
 	// storageDirect 为不再暂存轮换 Cookie、每次都直接写盘（生成服务停止后，见 cookie_write.go 的 SetStorageDeferral）
 	storageDirect atomic.Bool
+	// storageFrozen 为认证文件写入已冻结（生成服务关闭时，见 cookie_write.go 的 FreezeStorageWrites）：之后加入账户池的账户同样冻结，
+	// 在 mu 内置位与读取
+	storageFrozen atomic.Bool
 	// accessDeferral 为推迟写盘只推进 CheckedAt 的模型资格成功（生成服务运行期间，见 model_access_deferral.go）；
 	// accessFlushScheduled 为已安排计时写盘，受 mu 保护；accessFlushInterval 只给测试改小，为 0 时取 deferredModelAccessFlushInterval
 	accessDeferral       atomic.Bool
@@ -1523,6 +1537,10 @@ func (p *AccountPool) Add(account *Account) (resultErr error) {
 	}
 	p.accounts = append(p.accounts, account)
 	p.byID[account.ID] = account
+	if p.storageFrozen.Load() {
+		// 关闭之后才加入的账户（目录扫描收尾时导入）同样不再写认证文件（见 FreezeStorageWrites）
+		account.storageFrozen.Store(true)
+	}
 	p.catalogVersion++
 	p.accountsVersion++
 	p.eligibilityVersion++
@@ -2334,7 +2352,8 @@ func (p *AccountPool) markAuthenticationLocked(
 		account.State = AccountDisabled
 	} else if required {
 		account.State = AccountAuthRequired
-	} else if account.State == AccountAuthRequired {
+	} else if account.State == AccountAuthRequired && account.authHold == "" {
+		// 挂着需要登录保持的账户（重启前浏览器判定需要登录，见 Account.authHold）只由 app 的显式事件放开，租约路径确认有效不改回就绪
 		account.State = AccountReady
 	}
 	if required {
@@ -2347,6 +2366,104 @@ func (p *AccountPool) markAuthenticationLocked(
 	}
 	p.notifyLocked()
 	return true
+}
+
+// SetAuthHold 挂上（reason 非空）或撤下（reason 为空）账户的需要登录保持（见 Account.authHold），返回状态是否变了：
+//   - 挂上：启用、就绪的账户改为需要登录，原因为 reason；已是需要登录、没有原因的（认证文件缺签名 Cookie），或原因就是上一次保持写入的
+//     （如重启恢复时的“重启前已判定 · 来源=启动 · <旧时间>”，后台复核再次确认后要换成新的来源与时间）写入 reason，其他原因不改；
+//     停用账户只记下保持，启用时推导为需要登录（见 SetEnabled、SaveConfig）；
+//   - 撤下：只撤下保持，不改状态（要把需要登录放开为就绪用 ReleaseAuthRequired）。
+//
+// 账户不存在时返回 ErrAccountNotFound
+func (p *AccountPool) SetAuthHold(accountID string, reason string) (bool, error) {
+	if p == nil {
+		return false, ErrAccountNotFound
+	}
+	reason = strings.TrimSpace(reason)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[strings.TrimSpace(accountID)]
+	if account == nil {
+		return false, fmt.Errorf("%w: %s", ErrAccountNotFound, accountID)
+	}
+	previous := account.authHold
+	account.authHold = reason
+	if reason == "" || !account.Config.Enabled {
+		return false, nil
+	}
+	switch {
+	case account.State == AccountReady:
+		account.State = AccountAuthRequired
+		account.stateMessage = reason
+		// 之前开始、较晚返回的租约结果不能把它改回就绪（与管理操作写入的认证结果相同）
+		account.authCheckedAt = time.Now().UTC()
+		p.accountChangedLocked(account)
+		p.notifyLocked()
+		return true, nil
+	case account.State == AccountAuthRequired && account.stateMessage != reason &&
+		(strings.TrimSpace(account.stateMessage) == "" || previous != "" && account.stateMessage == previous):
+		account.stateMessage = reason
+		p.accountChangedLocked(account)
+		p.notifyLocked()
+	}
+	return false, nil
+}
+
+// ReleaseAuthRequired 撤下账户的需要登录保持；启用、需要登录的账户按认证状态重新推导（签名 Cookie 齐全为就绪），原因清空，
+// 返回是否由需要登录变为就绪。app 的显式恢复事件（管理验证通过、浏览器重新登录、重新上传、续签成功、管理员解除等，见 app/auth_required.go）
+// 用它放开重启前判定、挂着保持的账户，以及运行中按接口证据标为需要登录的账户。账户不存在时返回 ErrAccountNotFound
+func (p *AccountPool) ReleaseAuthRequired(accountID string) (bool, error) {
+	if p == nil {
+		return false, ErrAccountNotFound
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[strings.TrimSpace(accountID)]
+	if account == nil {
+		return false, fmt.Errorf("%w: %s", ErrAccountNotFound, accountID)
+	}
+	account.authHold = ""
+	if !account.Config.Enabled || account.State != AccountAuthRequired {
+		return false, nil
+	}
+	account.State = initialAccountState(account.Config, account.StorageState)
+	account.stateMessage = ""
+	account.authCheckedAt = time.Now().UTC()
+	p.accountChangedLocked(account)
+	p.notifyLocked()
+	return account.State == AccountReady, nil
+}
+
+// AuthHold 返回账户的需要登录保持的原因（见 Account.authHold），没有保持或账户不存在时为空
+func (p *AccountPool) AuthHold(accountID string) string {
+	if p == nil {
+		return ""
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	account := p.byID[strings.TrimSpace(accountID)]
+	if account == nil {
+		return ""
+	}
+	return account.authHold
+}
+
+// AuthHeldAccountIDs 返回挂着需要登录保持的账户（见 Account.authHold，含停用账户），按账户 ID 排序：app 据此放开登记表里已没有对应记录的保持
+// （进程内重建时两代生成服务共用记录、各有各的账户池，见 app/auth_required.go 的 releaseOrphanHolds）
+func (p *AccountPool) AuthHeldAccountIDs() []string {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	held := make([]string, 0)
+	for _, account := range p.accounts {
+		if account != nil && account.authHold != "" {
+			held = append(held, account.ID)
+		}
+	}
+	slices.Sort(held)
+	return held
 }
 
 // AuthGeneration 返回账户当前的认证代际；账户不存在时返回 0
@@ -2425,6 +2542,10 @@ func (l *AccountLease) saveStorageState(state StorageState, unlessSame bool) err
 	}
 	l.account.storageMu.Lock()
 	defer l.account.storageMu.Unlock()
+	if l.account.storageFrozen.Load() {
+		// 生成服务已关闭（见 FreezeStorageWrites）：新登录不能只改内存、不落盘
+		return ErrStorageWritesFrozen
+	}
 	write := l.account.writeStorageLocked
 	if unlessSame {
 		write = l.account.writeStorageUnlessSameLocked
@@ -2523,6 +2644,10 @@ func (l *AccountLease) RefreshStorageState(
 	}
 	l.account.storageMu.Lock()
 	defer l.account.storageMu.Unlock()
+	if l.account.storageFrozen.Load() {
+		// 生成服务已关闭（见 FreezeStorageWrites）：续签的新 Cookie 不能只改内存、不落盘，否则提交回调会把登记表的登录签名改成磁盘上没有的那个
+		return ErrStorageWritesFrozen
+	}
 	l.pool.mu.Lock()
 	currentGeneration := l.account.authGeneration
 	l.pool.mu.Unlock()
@@ -2622,8 +2747,7 @@ func (l *AccountLease) SaveConfig(value AccountConfig) error {
 		l.account.State = AccountDisabled
 		l.account.stateMessage = ""
 	} else if wasDisabled {
-		l.account.State = initialAccountState(value, l.account.StorageState)
-		l.account.stateMessage = ""
+		l.account.reenableLocked()
 	}
 	// 启用状态影响模型可用通道的统计与候选资格
 	l.pool.eligibilityVersion++
@@ -3148,6 +3272,11 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 			if account.State == AccountUnavailable {
 				account.State = AccountReady
 				account.stateMessage = ""
+				if account.authHold != "" {
+					// 挂着需要登录保持（重启前浏览器判定需要登录）：目录同步成功不说明浏览器能登录
+					account.State = AccountAuthRequired
+					account.stateMessage = account.authHold
+				}
 			}
 			p.accountChangedLocked(account)
 		}, nil
@@ -4565,6 +4694,10 @@ func (p *AccountPool) setAccountState(accountID string, state AccountState, reas
 		// 管理操作（重新登录、验证）写入的认证结果同样参与顺序判断：此前开始的请求较晚返回的结果不能覆盖它
 		account.authCheckedAt = time.Now().UTC()
 	}
+	if state == AccountReady {
+		// 管理员级的就绪操作（验证通过、浏览器登录、重新载入、重新导入；停用账户同样）撤下需要登录保持，app 随后清除持久记录
+		account.authHold = ""
+	}
 	p.accountChangedLocked(account)
 	p.notifyLocked()
 	return nil
@@ -4694,6 +4827,17 @@ func initialAccountState(accountConfig AccountConfig, state StorageState) Accoun
 		}
 	}
 	return AccountReady
+}
+
+// reenableLocked 推导停用后重新启用的账户的状态（SetEnabled、SaveConfig 共用）：按登录 Cookie 推导，原因清空；挂着需要登录保持
+// （重启前浏览器判定需要登录，见 Account.authHold）时推导为需要登录、原因为保持的原因。调用方持有账户池 mu
+func (account *Account) reenableLocked() {
+	account.State = initialAccountState(account.Config, account.StorageState)
+	account.stateMessage = ""
+	if account.State == AccountReady && account.authHold != "" {
+		account.State = AccountAuthRequired
+		account.stateMessage = account.authHold
+	}
 }
 
 func readAccountConfig(filePath string) (AccountConfig, error) {
