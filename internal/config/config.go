@@ -28,6 +28,9 @@ const (
 	defaultMaxActiveWorkers   = 10
 	defaultWarmConcurrency    = 2
 	defaultAccountConcurrency = 2
+	// defaultOtherQueueWait 为不在主用列表里的模型的排队上限默认值（OTHER_QUEUE_WAIT）：与出口排队上限、常见的 Ultra/Pro 排队上限一致，
+	// 加 5 秒余量后不超过流式请求扣住响应头的 50 秒
+	defaultOtherQueueWait = 30 * time.Second
 	// defaultUltraWarmWorkerLimit 与 defaultUltraMaxActiveWorkers 为 Ultra 分区的常驻与峰值 Worker 数
 	defaultUltraWarmWorkerLimit  = 2
 	defaultUltraMaxActiveWorkers = 5
@@ -110,6 +113,7 @@ var configKeys = [...]string{
 	"PRIMARY_QUEUE_WAIT",
 	"ULTRA_PRIMARY_MODELS",
 	"ULTRA_PRIMARY_QUEUE_WAIT",
+	"OTHER_QUEUE_WAIT",
 	"MODEL_FALLBACKS",
 	"MODEL_FALLBACK_SCOPE",
 	"TEMPORARY_CHAT",
@@ -206,6 +210,12 @@ type Config struct {
 	// UltraPrimaryQueueWait 为 Ultra 主用模型的排队上限（ULTRA_PRIMARY_QUEUE_WAIT，规则与 PrimaryQueueWait 相同：默认 10s，
 	// 未配置时不超过 REQUEST_TIMEOUT，保存时写具体值）；0 表示不排队；不能超过 RequestTimeout
 	UltraPrimaryQueueWait time.Duration `json:"-"`
+	// OtherQueueWait 为不在请求号池对应主用列表里的模型（其他模型）的排队上限（OTHER_QUEUE_WAIT，默认 30s，未配置时不超过 REQUEST_TIMEOUT，
+	// 保存后立即生效）：这些模型的生成请求因容量原因（账号全部忙碌、没有空闲的 Worker 槽位、Worker 启动或扩容中、补充池忙碌或扩容、
+	// 等首个 Worker 预热）累计排队超过它即按 429 返回并带 Retry-After，规则与 PrimaryQueueWait 相同（冷却等待不计、现场冷启动抵扣），
+	// 出口限速排队另有自己的上限。0 表示关闭（与原先相同，一直排到 REQUEST_TIMEOUT），与 PrimaryQueueWait 的 0（不排队）含义不同；
+	// 不能超过 RequestTimeout
+	OtherQueueWait time.Duration `json:"-"`
 	// ModelFallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规范写法 源模型=目标1|目标2，逗号分隔，默认 gemini-4-argon=gemini-4-carbon,gemini-4-carbon=gemini-4-argon，
 	// 保存后立即生效，见 model_fallback.go 与 app/model_fallback.go）：请求的模型在号池里没有可用额度、还没有交出任何事件时按顺序改用目标模型。
 	// 写空值表示没有规则；进程环境变量的空值不生效（与其他配置项相同），清空只能在 .env 里写空值或在管理页清空
@@ -358,6 +368,7 @@ func Default() Config {
 		PrimaryQueueWait:       defaultPrimaryQueueWait,
 		UltraPrimaryModels:     slices.Clone(defaultUltraPrimaryModels),
 		UltraPrimaryQueueWait:  defaultPrimaryQueueWait,
+		OtherQueueWait:         defaultOtherQueueWait,
 		UltraOnlyModels:        slices.Clone(defaultUltraOnlyModels),
 		PaidOnlyModels:         slices.Clone(defaultPaidOnlyModels),
 		ModelFallbacks:         DefaultModelFallbacks,
@@ -512,6 +523,9 @@ func Load(path string) (Config, error) {
 	models("ULTRA_PRIMARY_MODELS", &cfg.UltraPrimaryModels)
 	cfg.UltraPrimaryQueueWait = defaultPrimaryQueueWaitFor(cfg.RequestTimeout)
 	duration("ULTRA_PRIMARY_QUEUE_WAIT", true, parseOptionalDuration, &cfg.UltraPrimaryQueueWait)
+	// 其他模型的排队上限：没有写（或写法无效）时按默认 30s，但不超过请求超时；0 为关闭
+	cfg.OtherQueueWait = defaultOtherQueueWaitFor(cfg.RequestTimeout)
+	duration("OTHER_QUEUE_WAIT", true, parseOptionalDuration, &cfg.OtherQueueWait)
 	// 额度用完改用其他模型：MODEL_FALLBACKS 键存在时按写的值（空值表示没有规则），写法无效时按默认值并记入无效项；
 	// MODEL_FALLBACK_SCOPE 空值沿用默认 ultra
 	_ = loader.field("MODEL_FALLBACKS", false, func(value string) error {
@@ -658,6 +672,7 @@ func (c Config) save(path string, kept map[string]string, omitted map[string]str
 		"PRIMARY_QUEUE_WAIT":       c.PrimaryQueueWait.String(),
 		"ULTRA_PRIMARY_MODELS":     strings.Join(c.UltraPrimaryModels, ","),
 		"ULTRA_PRIMARY_QUEUE_WAIT": c.UltraPrimaryQueueWait.String(),
+		"OTHER_QUEUE_WAIT":         c.OtherQueueWait.String(),
 		"MODEL_FALLBACKS":          c.ModelFallbacks,
 		"MODEL_FALLBACK_SCOPE":     c.ModelFallbackScope,
 		"TEMPORARY_CHAT":           strconv.FormatBool(c.TemporaryChat),
@@ -718,6 +733,14 @@ func defaultPrimaryQueueWaitFor(requestTimeout time.Duration) time.Duration {
 		return requestTimeout
 	}
 	return defaultPrimaryQueueWait
+}
+
+// defaultOtherQueueWaitFor 返回没有配置 OTHER_QUEUE_WAIT 时的其他模型排队上限：默认 30s，但不超过请求超时（理由同 defaultPrimaryQueueWaitFor）
+func defaultOtherQueueWaitFor(requestTimeout time.Duration) time.Duration {
+	if requestTimeout > 0 && requestTimeout < defaultOtherQueueWait {
+		return requestTimeout
+	}
+	return defaultOtherQueueWait
 }
 
 // ParseUpstreamChannels 把逗号分隔的通道列表拆成去空白的小写名称
@@ -806,6 +829,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		PrimaryQueueWait       string            `json:"primary_queue_wait"`
 		UltraPrimaryModels     []string          `json:"ultra_primary_models"`
 		UltraPrimaryQueueWait  string            `json:"ultra_primary_queue_wait"`
+		OtherQueueWait         string            `json:"other_queue_wait"`
 		ModelFallbacks         string            `json:"model_fallbacks"`
 		ModelFallbackScope     string            `json:"model_fallback_scope"`
 		TemporaryChat          bool              `json:"temporary_chat"`
@@ -861,6 +885,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		PrimaryQueueWait:       c.PrimaryQueueWait.String(),
 		UltraPrimaryModels:     ultraPrimaryModels,
 		UltraPrimaryQueueWait:  c.UltraPrimaryQueueWait.String(),
+		OtherQueueWait:         c.OtherQueueWait.String(),
 		ModelFallbacks:         c.ModelFallbacks,
 		ModelFallbackScope:     c.ModelFallbackScope,
 		TemporaryChat:          c.TemporaryChat,
@@ -920,6 +945,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		PrimaryQueueWait       string             `json:"primary_queue_wait"`
 		UltraPrimaryModels     *[]string          `json:"ultra_primary_models"`
 		UltraPrimaryQueueWait  string             `json:"ultra_primary_queue_wait"`
+		OtherQueueWait         string             `json:"other_queue_wait"`
 		ModelFallbacks         *string            `json:"model_fallbacks"`
 		ModelFallbackScope     string             `json:"model_fallback_scope"`
 		TemporaryChat          bool               `json:"temporary_chat"`
@@ -983,6 +1009,13 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 			return err
 		}
 	}
+	// 其他模型的排队上限：旧版数据没有该字段时按默认 30s（不超过请求超时），显式的 0s 为关闭
+	otherQueueWait := defaultOtherQueueWaitFor(requestTimeout)
+	if strings.TrimSpace(value.OtherQueueWait) != "" {
+		if otherQueueWait, err = parseOptionalDuration("OTHER_QUEUE_WAIT", value.OtherQueueWait); err != nil {
+			return err
+		}
+	}
 	// 额度用完改用其他模型：旧版数据没有这些字段（或为 null）时按默认值处理，显式的空字符串表示没有规则；规则按规范写法整理
 	modelFallbacks := DefaultModelFallbacks
 	if value.ModelFallbacks != nil {
@@ -1040,6 +1073,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		PrimaryQueueWait:       primaryQueueWait,
 		UltraPrimaryModels:     ultraPrimaryModels,
 		UltraPrimaryQueueWait:  ultraPrimaryQueueWait,
+		OtherQueueWait:         otherQueueWait,
 		ModelFallbacks:         modelFallbacks,
 		ModelFallbackScope:     modelFallbackScope,
 		TemporaryChat:          value.TemporaryChat,

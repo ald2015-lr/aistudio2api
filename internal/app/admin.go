@@ -1533,6 +1533,15 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	} else if ultraPrimaryQueueWait > requestTimeout {
 		ultraPrimaryQueueWait = requestTimeout
 	}
+	// 其他模型的排队上限（OTHER_QUEUE_WAIT）：旧版页面保存时不带该字段，沿用现值（超过新的请求超时时按它封顶，理由同上）；0 表示关闭
+	otherQueueWait := saved.OtherQueueWait
+	if strings.TrimSpace(value.OtherQueueWait) != "" {
+		if otherQueueWait, err = time.ParseDuration(strings.TrimSpace(value.OtherQueueWait)); err != nil {
+			return api.RuntimeConfig{}, invalidConfigError(fmt.Errorf("OTHER_QUEUE_WAIT 无效: %w", err))
+		}
+	} else if otherQueueWait > requestTimeout {
+		otherQueueWait = requestTimeout
+	}
 	// 额度用完改用其他模型：旧版页面保存时不带这些字段，沿用现值；规则按规范写法保存，写法无效时由下面的 Validate 拒绝
 	modelFallbacks, modelFallbackScope := saved.ModelFallbacks, saved.ModelFallbackScope
 	if value.ModelFallbacks != nil {
@@ -1590,6 +1599,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		PrimaryQueueWait:       primaryQueueWait,
 		UltraPrimaryModels:     ultraPrimaryModels,
 		UltraPrimaryQueueWait:  ultraPrimaryQueueWait,
+		OtherQueueWait:         otherQueueWait,
 		ModelFallbacks:         modelFallbacks,
 		ModelFallbackScope:     modelFallbackScope,
 		TemporaryChat:          value.TemporaryChat,
@@ -2404,6 +2414,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		PrimaryQueueWait:       cfg.PrimaryQueueWait.String(),
 		UltraPrimaryModels:     &ultraPrimaryModels,
 		UltraPrimaryQueueWait:  cfg.UltraPrimaryQueueWait.String(),
+		OtherQueueWait:         cfg.OtherQueueWait.String(),
 		ModelFallbacks:         &modelFallbacks,
 		ModelFallbackScope:     cfg.ModelFallbackScope,
 		ProxyPool:              proxyPoolToAPI(cfg.ProxyPool),

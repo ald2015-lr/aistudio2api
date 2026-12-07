@@ -146,8 +146,8 @@ func (service *trackedService) quotaJitterDelay() time.Duration {
 	return quotaJitterMin + rand.N(quotaJitterSpread)
 }
 
-// waitQuotaJitter 在限流类换号前等待 delay：主用模型的等待截到排队预算剩余（budget 为 nil 时不截），不大于 0 时不等待；
-// 请求结束时返回它的错误
+// waitQuotaJitter 在限流类换号前等待 delay：带排队预算的请求（主用模型，以及 OTHER_QUEUE_WAIT 开启时的其他模型）的等待截到排队预算剩余
+// （budget 为 nil 时不截；其他模型这段等待不计入预算，见 leaveQueue），不大于 0 时不等待；请求结束时返回它的错误
 func waitQuotaJitter(ctx context.Context, delay time.Duration, budget *leaseWaitBudget) error {
 	if budget != nil {
 		delay = min(delay, budget.remaining())

@@ -675,6 +675,15 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		}
 		ultraPrimaryQueueWait = parsed
 	}
+	// 其他模型的排队上限（OTHER_QUEUE_WAIT）：同样在提交时省略按生效值比较
+	otherQueueWait := active.OtherQueueWait
+	if strings.TrimSpace(value.OtherQueueWait) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(value.OtherQueueWait))
+		if err != nil {
+			return false
+		}
+		otherQueueWait = parsed
+	}
 	// 默认代理按规范值比较（幂等、无副作用）：写法不同但上游相同时不误报需要重启
 	saved := config.Config{
 		AuthStates: value.AuthStates, Proxy: config.CanonicalProxy(value.Proxy),
@@ -692,7 +701,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		ProPool: active.ProPool, ProWarmWorkerLimit: active.ProWarmWorkerLimit, ProMaxActiveWorkers: active.ProMaxActiveWorkers,
 		UltraOnlyModels: active.UltraOnlyModels, PaidOnlyModels: active.PaidOnlyModels,
 		PrimaryModels: active.PrimaryModels, PrimaryQueueWait: primaryQueueWait, StreamDataHeartbeat: active.StreamDataHeartbeat,
-		UltraPrimaryModels: active.UltraPrimaryModels, UltraPrimaryQueueWait: ultraPrimaryQueueWait,
+		UltraPrimaryModels: active.UltraPrimaryModels, UltraPrimaryQueueWait: ultraPrimaryQueueWait, OtherQueueWait: otherQueueWait,
 		ProxyPool: active.ProxyPool, OmniIgnoreSystemPrompt: active.OmniIgnoreSystemPrompt, OmniImageBinding: active.OmniImageBinding,
 		ModelFallbacks: active.ModelFallbacks, ModelFallbackScope: active.ModelFallbackScope,
 		StudioKeyDelaySeconds: active.StudioKeyDelaySeconds, AbnormalFinishError: active.AbnormalFinishError,
@@ -830,6 +839,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		slices.Equal(saved.StreamPlaygroundModels, active.StreamPlaygroundModels) &&
 		slices.Equal(saved.PrimaryModels, active.PrimaryModels) && saved.PrimaryQueueWait == active.PrimaryQueueWait &&
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
+		saved.OtherQueueWait == active.OtherQueueWait &&
 		slices.Equal(saved.UltraOnlyModels, active.UltraOnlyModels) && slices.Equal(saved.PaidOnlyModels, active.PaidOnlyModels) &&
 		saved.ModelFallbacks == active.ModelFallbacks && saved.ModelFallbackScope == active.ModelFallbackScope &&
 		saved.StudioKeyDelaySeconds == active.StudioKeyDelaySeconds &&

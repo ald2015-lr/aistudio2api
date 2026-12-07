@@ -378,8 +378,9 @@ func TestUpdateRuntimeConfigUltraPrimaryModels(t *testing.T) {
 			t.Fatalf("排队上限 %q 应返回 invalid_config，实际 err=%v", wait, err)
 		}
 	}
-	// 旧版页面把请求超时调到 Ultra 排队上限以下：按请求超时封顶，不报页面上没有的字段无效
+	// 旧版页面把请求超时调到 Ultra 排队上限以下：按请求超时封顶，不报页面上没有的字段无效（旧版页面同样没有其他模型的排队上限）
 	value.UltraPrimaryModels, value.UltraPrimaryQueueWait = nil, ""
+	value.OtherQueueWait = ""
 	if err := config.Default().Save(path); err != nil {
 		t.Fatal(err)
 	}
@@ -419,7 +420,7 @@ func TestUpdateRuntimeConfigUltraPrimaryModels(t *testing.T) {
 }
 
 // TestUltraPrimaryModelsHotReload 保存配置后 Ultra 主用模型列表与排队上限立即生效（不重启生成服务），Worker 管理器同步收到两份列表；
-// 旧版页面保存时沿用现值；清空后 Ultra 号池的模型恢复默认排队
+// 旧版页面保存时沿用现值；清空后 Ultra 号池的模型恢复默认排队（按其他模型的排队上限 OTHER_QUEUE_WAIT）
 func TestUltraPrimaryModelsHotReload(t *testing.T) {
 	clearAppConfigEnv(t)
 	clearPrimaryConfigEnv(t)
@@ -498,8 +499,10 @@ func TestUltraPrimaryModelsHotReload(t *testing.T) {
 	if _, listed := service.primaryPolicyFor(aistudio.PoolScopeUltra, testRuntimeModel); listed {
 		t.Fatal("清空后应立即恢复默认排队")
 	}
-	if got := manager.StreamStartWait(ultraCtx, testRuntimeModel); got != 0 {
-		t.Fatalf("清空后流式首事件等待下限 = %s，期望 0", got)
+	// 清空后按其他模型处理：写出响应头前的等待为其他模型的排队上限（OTHER_QUEUE_WAIT，每次保存都随之应用，这里为默认的 30s）加 5 秒。
+	// 原先期望 0：这里直接构造的生成服务没有设置其他模型的排队上限，保存时又只在它变化时才应用，与生效配置不一致的 0 一直留着
+	if got, want := manager.StreamStartWait(ultraCtx, testRuntimeModel), cfg.OtherQueueWait+primaryStreamStartGrace; got != want {
+		t.Fatalf("清空后流式首事件等待下限 = %s，期望按其他模型的排队上限加 5 秒：%s", got, want)
 	}
 }
 

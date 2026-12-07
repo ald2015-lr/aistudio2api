@@ -51,6 +51,12 @@ import (
 // 预算不用 context 超时，不会取消进行中的启动；不等待的选号（acquireWarmLeaseNow）本来就不排队。
 // 这只是对症状的处理：根本上要让容量跟上并发（更多 Worker；单账号并发受每分钟次数上限约束（ACCOUNT_RPM_LIMIT），不宜调高），
 // 或让冷却的账号及时让出 Worker。
+//
+// 不在请求号池对应列表里的模型（其他模型）另有一份同样规则的排队预算（OTHER_QUEUE_WAIT，见 other_queue.go）：原先没有预算，
+// 有没冷却的号、只是 Worker 都在忙时一直排到 REQUEST_TIMEOUT，额度用完的模型被持续请求时等待的请求越积越多。其他模型的预算
+// 只限选号里因容量原因的排队，不按墙钟计：取得租约之后的尝试（失败的上游往返、上传、准备 proof）、失败处理与换号退避不计入
+// （见 leaseWaitBudget.outside），出口限速与驻留账号额度用完这两种出口排队仍按自己的上限（egressQueueWaitMax），同样不计入；
+// 出口令牌优先、排队进度与额度换号规则都按非主用模型处理（见 leaseWaitBudget.primaryModel）。
 
 const (
 	// primaryRetryFallback 为排队上限为 0（不排队）时 Retry-After 的建议间隔，也是 Ultra 主用模型额度不足而号池里可能还有额度时的建议间隔
@@ -215,18 +221,28 @@ func (service *trackedService) primaryPolicyFor(pool aistudio.PoolScope, model s
 // StreamStartWait 返回流式请求写出响应头前等待首个事件的下限：主用模型为所在号池列表的排队上限加余量。预算按请求计，失败的尝试
 // 与退避都计入截止时间，排队超限与 Ultra 主用模型额度不足的 429 在这之前以 HTTP 状态返回，不是 200 之后的流内错误。请求自己现场
 // 冷启动延后截止时间时，Ultra 主用模型另外通过 aistudio.StreamStartHold 推迟写出响应头（见 holdStreamStart）；普通号池的主用模型
-// 在现场冷启动或候选冷却而延后截止时间时仍可能是流内错误。其他模型返回 0，由 API 层按默认心跳间隔处理。号池取请求 context 里的号池（/ultra 与
+// 在现场冷启动或候选冷却而延后截止时间时仍可能是流内错误。号池取请求 context 里的号池（/ultra 与
 // 普通路径的标记，见 api.poolScopeMiddleware）；模型名是 API 层解析好的规范 ID，这里不再解析别名（那要在热路径上拿账户池锁）
 //
-// 出口限流判定成立期间（见 egress_guard.go），不在主用列表里的模型按出口排队整个请求最多 egressQueueWaitMax，同样等到上限加余量
-// （默认 35s，不超过 API 层的 streamStartHoldMax 50s），让出口限速排队超限的 429 以 HTTP 状态返回，而不是 200 之后的流内错误
+// 其他模型（不在请求号池对应的列表里）按 其他模型排队上限（OTHER_QUEUE_WAIT）与出口限流判定成立期间的出口排队上限
+// （egressQueueWaitMax，见 egress_guard.go）中较长者加余量（默认都是 30s，即 35s），让两种排队超限的 429 以 HTTP 状态返回，
+// 而不是 200 之后的流内错误。其他模型的截止时间还会因出口排队与不在排队的时长（取得租约后的尝试、失败处理与换号退避）延后：
+// 出口排队结束时写出响应头前的等待同步延长同样的时长；不在排队的那段进行中不按等待到期写出响应头、结束时按它的时长延长
+// （见 leaseWaitBudget.holdStreamStart），尝试跨过原来写出响应头的时刻、失败后再排队超限也以 HTTP 状态返回；与主用模型一样，
+// 请求自己现场冷启动或候选冷却延后了截止时间时仍可能是流内错误。两者都没有时（OTHER_QUEUE_WAIT=0 且没有出口判定）返回 0，
+// 由 API 层按默认心跳间隔处理。API 层另把扣住响应头的总时长限制在 50 秒（streamStartHoldMax）：OTHER_QUEUE_WAIT 超过 45 秒，
+// 或出口排队、尝试（含失败处理）与容量排队合计超过约 45 秒时，排队超限的 429 同样会变成流内错误
 func (service *trackedService) StreamStartWait(ctx context.Context, model string) time.Duration {
 	policy, listed := service.primaryPolicyFor(aistudio.PoolScopeFromContext(ctx), model)
 	if !listed {
+		wait := service.otherQueueWaitValue()
 		if service.egress.anyLimited() {
-			return service.egressQueueWaitFor() + primaryStreamStartGrace
+			wait = max(wait, service.egressQueueWaitFor())
 		}
-		return 0
+		if wait <= 0 {
+			return 0
+		}
+		return wait + primaryStreamStartGrace
 	}
 	return policy.queueWait + primaryStreamStartGrace
 }
@@ -246,25 +262,53 @@ func (service *trackedService) primaryBudget(modelID string, pool aistudio.PoolS
 	return budget
 }
 
-// primaryQueueExceededMessage 为排队超限时写进请求进度的一句话，末尾追加超限时的候选快照（busy.Detail，见 waitQueued）
+// primaryQueueExceededMessage 为主用模型排队超限时写进请求进度的一句话，末尾追加超限时的候选快照（busy.Detail，见 waitQueued）
 func primaryQueueExceededMessage(busy *aistudio.CapacityBusyError) string {
-	if busy.Limit <= 0 {
-		return fmt.Sprintf("主用模型不排队，立即返回 429 | 原因=%s | 总耗时=%s | 尝试=%d%s",
-			busy.Reason, busy.Elapsed.Round(time.Millisecond), busy.Attempt, busy.Detail)
+	return queueExceededMessage(busy, true)
+}
+
+// queueExceededMessage 为排队超限时写进请求进度的一句话，末尾追加超限时的候选快照（busy.Detail，见 waitQueued）。
+// primary 为请求的模型在号池对应的主用列表里（首段“主用模型”，原有文案不变）；其他模型首段为“其他模型”：上限为其他模型排队上限
+// （OTHER_QUEUE_WAIT），原因为出口限速或驻留账号该模型额度已用完时为出口排队的上限（egressQueueWaitMax）
+func queueExceededMessage(busy *aistudio.CapacityBusyError, primary bool) string {
+	subject := "主用模型"
+	if !primary {
+		subject = "其他模型"
 	}
-	return fmt.Sprintf("主用模型排队超过 %s，立即返回 429 | 原因=%s | 已排队=%s | 总耗时=%s | 尝试=%d%s",
-		busy.Limit, busy.Reason, busy.Waited.Round(time.Millisecond), busy.Elapsed.Round(time.Millisecond), busy.Attempt, busy.Detail)
+	if busy.Limit <= 0 {
+		return fmt.Sprintf("%s不排队，立即返回 429 | 原因=%s | 总耗时=%s | 尝试=%d%s",
+			subject, busy.Reason, busy.Elapsed.Round(time.Millisecond), busy.Attempt, busy.Detail)
+	}
+	return fmt.Sprintf("%s排队超过 %s，立即返回 429 | 原因=%s | 已排队=%s | 总耗时=%s | 尝试=%d%s",
+		subject, busy.Limit, busy.Reason, busy.Waited.Round(time.Millisecond), busy.Elapsed.Round(time.Millisecond), busy.Attempt, busy.Detail)
 }
 
 // leaseWaitBudget 为一个主用模型请求的排队预算：截止时间 = 创建时间 + 排队上限 + 现场冷启动抵扣 + 冷却等待，按墙钟计。
 // 截止时间已过后对账号忙碌、没有空闲槽位、Worker 启动或扩容中这些容量原因返回 CapacityBusyError；冷却原因不受限，
-// 等待的时间也不计入。只在请求 goroutine 内使用（generateWithRetry 与它同步调用的选号、现场冷启动），不需要加锁
+// 等待的时间也不计入。其他模型的排队预算（OTHER_QUEUE_WAIT，other 为真，见 other_queue.go）规则相同，另外两点：出口排队的时间
+// 从截止时间里扣除（egress），只计选号里的排队、不按墙钟计（不在排队的时长同样扣除，见 outside）。只在请求 goroutine 内使用
+// （generateWithRetry 与它同步调用的选号、现场冷启动），不需要加锁
 type leaseWaitBudget struct {
 	limit     time.Duration
 	startedAt time.Time
 	// coldStart 为请求自己现场冷启动的浏览器启动时长（合计不超过 INIT_TIMEOUT），cooling 为候选全部冷却时排队的时间：都延后截止时间
 	coldStart time.Duration
 	cooling   time.Duration
+	// other 为其他模型（不在请求号池对应的主用列表里）的排队预算（OTHER_QUEUE_WAIT，见 otherBudget）；零值为主用模型的预算。
+	// 创建后不再改变：出口排队、出口令牌优先与排队进度按它区分（见 primaryModel）
+	other bool
+	// egress 为其他模型按出口排队（出口限速、驻留账号该模型额度已用完）的时间：出口排队另有上限（egressQueueWaitMax），
+	// 不计入其他模型的排队上限，同样延后截止时间（见 creditEgress）；主用模型的出口排队照常计入预算，总为 0
+	egress time.Duration
+	// outside 为其他模型的请求不在选号里排队的时长：取得租约之后的尝试本身（复制文件、上传附件、准备 WAA proof、等上游直到失败）、
+	// 随后的失败处理（等同账号关闭失败的 Worker、换号退避、限流换号前的等待），以及回到原账号等 Worker 关闭。这些都不是因容量原因
+	// 排队，同样延后截止时间（见 leaveQueue、rejoinQueue）；awaySince 为进行中的这一段的开始时刻，零值表示正在选号。
+	// 主用模型的预算按墙钟计（失败的尝试与退避都计入），两者总为零
+	outside   time.Duration
+	awaySince time.Time
+	// creditHold 为其他模型的流式请求写出响应头前的等待延长记录（见 holdStreamStart）：出口排队与不在排队的时长延后截止时间时，
+	// 写出响应头前的等待同步延长同样的时长，不在排队的那段进行中不按等待到期写出响应头（见 leaveQueue）
+	creditHold *aistudio.StreamStartHold
 	// attempts 为已开始的尝试次数（每次选号加一），写进排队超限的错误
 	attempts int
 	modelID  string
@@ -297,14 +341,66 @@ func leaseWaitBudgetFromContext(ctx context.Context) *leaseWaitBudget {
 	return budget
 }
 
-// deadline 返回排队截止时间
+// deadline 返回排队截止时间：其他模型的请求不在选号里时（awaySince 不为零）截止时间随时间延后，剩余的排队预算保持不变
 func (budget *leaseWaitBudget) deadline() time.Time {
-	return budget.startedAt.Add(budget.limit + budget.coldStart + budget.cooling)
+	return budget.startedAt.Add(budget.limit + budget.coldStart + budget.cooling + budget.egress + budget.outside + budget.away())
+}
+
+// away 返回进行中的这一段不在排队的时长（正在选号时为 0）
+func (budget *leaseWaitBudget) away() time.Duration {
+	if budget.awaySince.IsZero() {
+		return 0
+	}
+	return time.Since(budget.awaySince)
 }
 
 // failFastOnQuota 判断请求是否在没有额度时立即返回 429（Ultra 主用模型）；没有预算时为 false
 func (budget *leaseWaitBudget) failFastOnQuota() bool {
 	return budget != nil && budget.quotaFailFast
+}
+
+// primaryModel 判断预算是否属于主用模型（请求号池对应的 PRIMARY_MODELS 或 ULTRA_PRIMARY_MODELS）：出口令牌优先、出口排队计入预算、
+// 容量原因的排队不写排队进度只对主用模型成立。没有预算或其他模型的预算（OTHER_QUEUE_WAIT）为 false
+func (budget *leaseWaitBudget) primaryModel() bool {
+	return budget != nil && !budget.other
+}
+
+// creditEgress 把其他模型按出口排队的时间从排队预算中扣除（延后截止时间）：出口排队整个请求另有上限（egressQueueWaitMax），
+// 两个上限各管各的；流式请求写出响应头前的等待同步延长同样的时长（见 holdStreamStart）。主用模型的出口排队照常计入预算，
+// 没有预算时同样不做任何事
+func (budget *leaseWaitBudget) creditEgress(elapsed time.Duration) {
+	if budget == nil || !budget.other || elapsed <= 0 {
+		return
+	}
+	budget.egress += elapsed
+	budget.creditHold.Extend(elapsed)
+}
+
+// leaveQueue 标记其他模型的请求离开排队：取得租约、开始一次尝试（generateWithRetry），或回到原账号等 Worker 关闭。
+// 之后的时间不计入排队上限（截止时间随时间延后，剩余的排队预算保持不变），直到下一次选号开始（beginAttempt）或 rejoinQueue；
+// 流式请求这期间不按等待到期写出响应头（aistudio.StreamStartHold.BeginAway，只受 API 层 50 秒的总上限约束，见 holdStreamStart）。
+// 已离开时不重复记。返回这次调用是否开始了一段（调用方据此决定要不要自己调用 rejoinQueue）。
+// 主用模型的预算按墙钟计、没有预算时都不做任何事，返回 false
+func (budget *leaseWaitBudget) leaveQueue() bool {
+	if budget == nil || !budget.other || !budget.awaySince.IsZero() {
+		return false
+	}
+	budget.awaySince = time.Now()
+	budget.creditHold.BeginAway()
+	return true
+}
+
+// rejoinQueue 结束 leaveQueue 开始的一段：时长记进 outside（延后截止时间），流式请求写出响应头前的等待同步延长同样的时长、
+// 恢复按等待到期写出（aistudio.StreamStartHold.EndAway，距写出响应头的剩余时间与离开时相同，见 holdStreamStart）。
+// 改用其他模型（MODEL_FALLBACKS）时源模型的预算同样以此结束最后一次尝试开始的那段（见 generateForModel）。不在这样一段里时不做任何事
+func (budget *leaseWaitBudget) rejoinQueue() {
+	if budget == nil || budget.awaySince.IsZero() {
+		return
+	}
+	away := time.Since(budget.awaySince)
+	budget.awaySince = time.Time{}
+	budget.outside += away
+	budget.creditHold.EndAway(away)
 }
 
 // remaining 返回距排队截止时间还有多久（已过时不大于 0）
@@ -317,9 +413,11 @@ func (budget *leaseWaitBudget) expired() bool {
 	return budget != nil && budget.remaining() <= 0
 }
 
-// beginAttempt 记一次尝试（generateWithRetry 每次选号前调用）；没有预算时不做任何事
+// beginAttempt 记一次尝试（generateWithRetry 每次选号前调用）：其他模型的请求随之回到排队（结束上一次尝试开始的一段，见 rejoinQueue）；
+// 没有预算时不做任何事
 func (budget *leaseWaitBudget) beginAttempt() {
 	if budget != nil {
+		budget.rejoinQueue()
 		budget.attempts++
 	}
 }
@@ -330,10 +428,20 @@ func (budget *leaseWaitBudget) beginAttempt() {
 // 启动结束后改为按抵扣的时长延后，与排队截止时间同步：截止时间之前的 429 都以 HTTP 状态返回。推迟的总时长不超过抵扣的上限
 // （INIT_TIMEOUT）：抵扣用完后（例如第一次启动挂到 INIT_TIMEOUT 失败、随后又现场冷启动另一个备用账号）不再推迟，抵扣不了的启动时间
 // 不会让 429 以 HTTP 状态返回，多等只会让客户端更久收不到任何字节。API 层另把推迟限制在开始等首个事件后 50 秒内（见
-// api.streamStartHoldMax），免得前面的反向代理按读超时断开。普通号池的主用模型不推迟（行为不变），那里冷启动后的排队超限仍可能是流内错误
+// api.streamStartHoldMax），免得前面的反向代理按读超时断开。普通号池的主用模型不推迟（行为不变），那里冷启动后的排队超限仍可能是流内错误。
+//
+// 其他模型（OTHER_QUEUE_WAIT 开启时）同样不为现场冷启动推迟，另记下 creditHold：出口排队延后截止时间时，写出响应头前的等待同步延长
+// 同样的时长（creditEgress）；不在排队的那段（取得租约后的尝试本身、失败处理与换号退避，回到原账号等 Worker 关闭，见 leaveQueue）
+// 进行中不按等待到期写出响应头，结束时按它的时长延长（aistudio.StreamStartHold.BeginAway、EndAway）。API 层只等 StreamStartWait
+// （上限加 5 秒），否则一次 8 秒后失败的尝试之后再排满上限，429 就晚于写出响应头的时刻、成了流内错误；原先只在下一次选号时才延长，
+// 尝试本身跨过写出响应头的时刻（先排二十多秒、再有一次十几秒后才失败的尝试）时响应头已按时提交，之后的排队超限照样在流内返回。
+// 代价是首个事件来得慢的请求要到首个事件或总上限才写出响应头（原先最晚 StreamStartWait）；扣住同样受 API 层 50 秒的限制
 func (budget *leaseWaitBudget) holdStreamStart(hold *aistudio.StreamStartHold) {
-	if budget.failFastOnQuota() {
+	switch {
+	case budget.failFastOnQuota():
 		budget.streamHold = hold
+	case budget != nil && budget.other:
+		budget.creditHold = hold
 	}
 }
 
@@ -410,7 +518,8 @@ func (budget *leaseWaitBudget) wait(ctx context.Context, changed <-chan struct{}
 	}
 }
 
-// exhausted 构造排队超限错误：已排队为总耗时减去现场冷启动与冷却等待，建议重试间隔为排队上限（为 0 时 5s），限定在 1s 到 30s
+// exhausted 构造排队超限错误：已排队为总耗时减去现场冷启动、冷却等待与（其他模型的）出口排队和不在排队的时长，
+// 建议重试间隔为排队上限（为 0 时 5s），限定在 1s 到 30s
 func (budget *leaseWaitBudget) exhausted(reason string) error {
 	retry := budget.limit
 	if retry <= 0 {
@@ -421,7 +530,7 @@ func (budget *leaseWaitBudget) exhausted(reason string) error {
 	elapsed := now.Sub(budget.startedAt)
 	return &aistudio.CapacityBusyError{
 		ModelID: budget.modelID, Pool: budget.pool, Reason: reason,
-		Waited: max(elapsed-budget.coldStart-budget.cooling, 0), Limit: budget.limit,
+		Waited: max(elapsed-budget.coldStart-budget.cooling-budget.egress-budget.outside-budget.away(), 0), Limit: budget.limit,
 		Elapsed: elapsed, ColdStart: budget.coldStart - budget.expansion, Expansion: budget.expansion,
 		Attempt: budget.attempts, Until: now.Add(retry),
 	}

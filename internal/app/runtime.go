@@ -165,6 +165,7 @@ func newRuntime(
 	service.setDowngradeGuard(cfg.DowngradeGuard)
 	service.setStreamPlaygroundModels(cfg.StreamPlaygroundModels)
 	service.setPrimaryModelSettings(cfg.PrimaryModels, cfg.PrimaryQueueWait, cfg.UltraPrimaryModels, cfg.UltraPrimaryQueueWait)
+	service.setOtherQueueWait(cfg.OtherQueueWait)
 	service.setModelFallbacks(cfg.ModelFallbacks, cfg.ModelFallbackScope)
 	// 模型目录写盘缓存：一次加锁恢复账户池与 Client 的目录与权益（含 Pro/Ultra 的权益头），启动时不发目录请求即可预热，
 	// 后台只低速刷新缺失与过期的账户（见 catalog_cache.go、catalog_sync.go）。要在账户目录扫描与新账户处理开始之前
@@ -1493,9 +1494,9 @@ func (manager *accountWorkerManager) startReservedWorker(
 	if launch == nil {
 		launch = newWAAWorker
 	}
-	// 主用模型请求自己的现场冷启动：浏览器启动本身按实测时长延后排队截止时间（请求在等自己的 Worker，不是在排队，
-	// 合计不超过 INIT_TIMEOUT，见 primary_models.go），Ultra 主用模型的流式请求在启动期间推迟写出响应头（同样以还能抵扣的时长为限）；
-	// 预热与后台扩容没有预算
+	// 带排队预算的请求（主用模型，以及 OTHER_QUEUE_WAIT 开启时的其他模型）自己的现场冷启动：浏览器启动本身按实测时长延后排队截止时间
+	// （请求在等自己的 Worker，不是在排队，合计不超过 INIT_TIMEOUT，见 primary_models.go），Ultra 主用模型的流式请求在启动期间推迟写出
+	// 响应头（同样以还能抵扣的时长为限）；预热与后台扩容没有预算
 	var budget *leaseWaitBudget
 	if !backgroundStartup(ctx) {
 		budget = leaseWaitBudgetFromContext(ctx)
@@ -3115,6 +3116,9 @@ type trackedService struct {
 	// primaryModels 为两份主用模型列表与排队上限（普通号池 PRIMARY_MODELS / PRIMARY_QUEUE_WAIT 与 Ultra 号池
 	// ULTRA_PRIMARY_MODELS / ULTRA_PRIMARY_QUEUE_WAIT，可热更新，见 primary_models.go）
 	primaryModels atomic.Pointer[primaryModelSettings]
+	// otherQueueWait 为不在主用列表里的模型的排队上限（OTHER_QUEUE_WAIT，纳秒，0 为关闭，可热更新，见 other_queue.go）；
+	// 测试直接构造的服务为 0（关闭，与原先相同）
+	otherQueueWait atomic.Int64
 	// modelFallbacks 为额度用完改用其他模型的规则与范围（MODEL_FALLBACKS、MODEL_FALLBACK_SCOPE，可热更新，见 model_fallback.go）；
 	// 为 nil 时不改用（测试直接构造的服务）
 	modelFallbacks atomic.Pointer[modelFallbackSettings]
@@ -4179,15 +4183,16 @@ func (service *trackedService) acquireLease(
 		failures = newWorkerStartupFailures()
 	}
 	failedWorkers := failures.accounts
-	// 主用模型的选号带排队预算（见 primary_models.go）：容量原因的等待累计超过上限时 wait 返回 CapacityBusyError，没有预算时不限时
+	// 生成请求的选号带排队预算（主用模型见 primary_models.go，其他模型的 OTHER_QUEUE_WAIT 见 other_queue.go）：容量原因的等待
+	// 累计超过上限时 wait 返回 CapacityBusyError，没有预算时不限时
 	budget := leaseWaitBudgetFromContext(ctx)
 	// 候选全部冷却时的排队累计（生成请求整个请求共用一份，见 cooling_wait.go）；没有时只按这次选号累计
 	cooled := coolingWaitFromContext(ctx)
 	if cooled == nil {
 		cooled = &coolingWait{}
 	}
-	// 主用模型的生成选号在出口令牌桶受限时优先取得令牌（只影响出口准入，见 aistudio/egress_rate.go）
-	selection.EgressPriority = budget != nil
+	// 主用模型的生成选号在出口令牌桶受限时优先取得令牌（只影响出口准入，见 aistudio/egress_rate.go）；其他模型带的排队预算不算
+	selection.EgressPriority = budget.primaryModel()
 	// 出口限流（见 egress_guard.go）：egressKey 为本轮复查时受限的出口（等待原因是出口限速或驻留额度用完时归属它），egressBucketWait 为
 	// 候选里有因出口令牌桶已满按忙碌分组的；egressLeave 为进入“出口限速”排队的离开函数（原因变化或选号结束时调用）。
 	// 非主用模型按出口排队的时间整个请求累计（egressWaitBudgetFrom，没有时只按本次选号累计），超过上限按 429 返回
@@ -4253,7 +4258,7 @@ func (service *trackedService) acquireLease(
 		if reason != waitReasonEgress && reason != waitReasonResidentExhausted {
 			return service.waitQueued(ctx, progress, budget, waiter.wake, delay, reason, detail)
 		}
-		if budget != nil {
+		if budget.primaryModel() {
 			// 主用模型：出口限速的等待照常计入排队预算（PRIMARY_QUEUE_WAIT），超限时建议重试时间按出口的排队长度估计
 			err := service.waitQueued(ctx, progress, budget, waiter.wake, delay, reason, detail)
 			var busy *aistudio.CapacityBusyError
@@ -4266,13 +4271,15 @@ func (service *trackedService) acquireLease(
 			}
 			return err
 		}
-		// 非主用模型：没有排队预算，原先一直排到首事件前期限（线上“超时 504（排队中）”）；按出口排队整个请求累计不超过 egressQueueWaitFor
+		// 非主用模型：原先没有排队预算、一直排到首事件前期限（线上“超时 504（排队中）”）；按出口排队整个请求累计不超过 egressQueueWaitFor。
+		// 带其他模型的排队预算（OTHER_QUEUE_WAIT）时出口排队不计入它（两个上限各管各的，见 creditEgress），这里的逻辑不变
 		limit := service.egressQueueWaitFor()
 		waited := egressBudget.total() + egressWaitedHere
 		if waited < limit {
 			startedAt := time.Now()
 			err := service.waitQueued(ctx, progress, nil, waiter.wake, min(delay, limit-waited), reason, detail)
 			elapsed := time.Since(startedAt)
+			budget.creditEgress(elapsed)
 			if egressBudget != nil {
 				waited = egressBudget.add(elapsed)
 			} else {
@@ -4627,8 +4634,9 @@ func (service *trackedService) acquireLease(
 			continue
 		}
 		// 还有没冷却的备用账户，只是所在分区没有空槽、也没有可回收或可替换的空闲 Worker：这是容量原因，按没有空闲的 Worker 槽位排队
-		// （主用模型受排队预算限制，其余模型等到请求超时），不按全部冷却返回 429，也不按冷却等待绕过排队预算。EarliestCooldown 是
-		// 候选集里最早恢复的账户（常常是冷却中的热 Worker 或其他备用账户），不代表槽位何时空出，原先据此返回的 Retry-After 可能长达几小时。
+		// （主用模型受排队预算限制，其他模型受 OTHER_QUEUE_WAIT 限制、为 0 时等到请求超时），不按全部冷却返回 429，也不按冷却等待绕过
+		// 排队预算。EarliestCooldown 是候选集里最早恢复的账户（常常是冷却中的热 Worker 或其他备用账户），不代表槽位何时空出，
+		// 原先据此返回的 Retry-After 可能长达几小时。
 		// 降级判定的 Playground 优先选号除外：它全部冷却时调用方立即改为不限通道选号
 		// 补覆盖放回的账户拿不到槽位（分区已满、没有可替换的空闲 Worker）不在这里等：它是出口限流期间剔除的备用账户，
 		// 按下面出口限流的分支排队（非主用模型受出口排队上限约束），原先按没有空闲的 Worker 槽位一直排到请求期限
@@ -5406,6 +5414,12 @@ func (service *trackedService) generateForModel(
 	// 可以重放就不再排除这个账号，按原来的排队位置重新选号（不固定到它，见下文 errWorkerResetReady 的处理）
 	var deferredReset *workerReset
 	deferredAccountID := ""
+	// 主用模型（按请求的号池取普通列表 PRIMARY_MODELS 或 Ultra 列表 ULTRA_PRIMARY_MODELS，见 primaryPolicyFor）的请求带一份排队预算，
+	// 整个请求共用：换号重试不重新计时，失败的尝试与退避都计入截止时间，
+	// 截止时间过后只接受立即可用的账号，否则按 429 结束（见 primary_models.go）；其他模型按 OTHER_QUEUE_WAIT 带一份预算
+	// （见 other_queue.go），同样整个请求共用，但只计选号里的排队：取得租约之后的尝试、失败处理与换号退避不计入（见 leaveQueue），
+	// 关闭（0）时为 nil，原样排队
+	budget := service.requestBudget(modelID, scope)
 	// returnToDeferred 在请求不能再换号时（why 为原因，reason 为写进进度的错误）回到 deferredReset 的原账号：一直等后台关闭结束，
 	// 能重放时安排下一次尝试在原账号重放（replay）；请求在等待中超时或被取消时把 err 换成带等待原因的 ctx 错误（ended，504/499 映射不变，
 	// 原先丢掉 ctx 错误、按上次的 Code 5 失败对外 502）；没有要等的原账号、请求已结束、后台放弃或关闭出错时两者都为 false，按原来的错误结束
@@ -5419,7 +5433,13 @@ func (service *trackedService) generateForModel(
 		service.requests.logRequestProgress(request.ID, "service", "WARN",
 			why+"，回到原账号等待 Worker 恢复后重放 | 原因="+progressReason(reason))
 		waitStartedAt := time.Now()
+		// 等原账号关闭失败的 Worker 不是因容量原因排队：其他模型的排队预算不计这段时间。尝试失败后回到这里时这一段在取得租约时
+		// 已经开始（到下一次选号才结束）；在选号里回到这里时（换号没有可用账号、Drive 选号用尽）由这里开始与结束
+		left := budget.leaveQueue()
 		finished, waitErr := pending.wait(requestCtx, workerResetWaitUnbounded)
+		if left {
+			budget.rejoinQueue()
+		}
 		if waitErr != nil {
 			err = workerResetWaitEnded(err, waitErr, time.Since(waitStartedAt))
 			return false, true
@@ -5432,10 +5452,6 @@ func (service *trackedService) generateForModel(
 		maxAttempts++
 		return true, false
 	}
-	// 主用模型（按请求的号池取普通列表 PRIMARY_MODELS 或 Ultra 列表 ULTRA_PRIMARY_MODELS，见 primaryPolicyFor）的请求带一份排队预算，
-	// 整个请求共用：换号重试不重新计时，失败的尝试与退避都计入截止时间，
-	// 截止时间过后只接受立即可用的账号，否则按 429 结束（见 primary_models.go）；其他模型为 nil，原样排队
-	budget := service.primaryBudget(modelID, scope)
 	// 额度失败计入换号上限（见 quota_switch.go 与 primary_models.go）：不固定账号与文件绑定的请求额度失败分两类计数（每日类、限流类，
 	// 见 quotaSwitchPolicy.classOf），两类都不计入连续失败上限、不退避；某类额度失败超过它的换号上限，或额度失败后换号没有已启动的 Worker、
 	// 其余候选全部冷却、没有其他可换的账号时按 PrimaryQuotaError 结束。Ultra 主用模型（ULTRA_PRIMARY_MODELS）沿用原规则：
@@ -5457,8 +5473,9 @@ func (service *trackedService) generateForModel(
 	// 排队进度同样整个请求共用一份，带上请求 ID：主路由（没有排查记录）的排队原因与回收记录也能写进请求时间线（见 queue_progress.go）
 	progress := newLeaseWaitProgress(request.ID)
 	baseCtx := withLeaseWaitBudget(requestCtx, budget)
-	if budget == nil {
-		// 非主用模型按“出口限速”的排队整个请求累计不超过 egressQueueWaitMax，换号重试不重新计时（见 egress_wait.go）
+	if !budget.primaryModel() {
+		// 非主用模型按“出口限速”的排队整个请求累计不超过 egressQueueWaitMax，换号重试不重新计时（见 egress_wait.go）；
+		// 带其他模型的排队预算时同样如此，出口排队不计入那份预算
 		baseCtx = withEgressWaitBudget(baseCtx)
 	}
 	acquireCtx := withExtraPlan(withLeaseWaitProgress(withDispatchOrder(baseCtx), progress), borrowPlan)
@@ -5609,7 +5626,7 @@ func (service *trackedService) generateForModel(
 		// Build 生成全局暂停中、到了试探时间（见 build_pause.go）：这次选号先取一个已启动 Worker、现在就能用的 Build 账号作为试探
 		// （只走 Build、忽略暂停；不等待，也不在请求路径上冷启动 Worker，没有热的 Build Worker 时最多发起一次后台扩容）；
 		// 取不到就按原条件选号。连续 buildProbeQueueAfter 次都取不到时（号池持续饱和，空出的槽位马上被排队的请求取走），之后的试探
-		// 改为排队等已启动 Worker 的 Build 租约，最多 probeQueueWait（主用模型不超过排队预算剩余的一半；输入超限后只接受立即可用
+		// 改为排队等已启动 Worker 的 Build 租约，最多 probeQueueWait（带排队预算的请求不超过排队预算剩余的一半；输入超限后只接受立即可用
 		// 账号的再试不排队），等不到同样按原条件选号（按请求到达的先后排回原来的位置）。不固定账号、不限定 Playground（文件、语音），
 		// 不是 Worker 重建后的重放或更高权益账号的再试，且号池里有账号的 Build 能生成该模型才能试探；其中优先不限定通道的请求：降级判定的 Playground 优先（Build 上按估算加
 		// CountTokens 判定）与流式优先 Playground 的模型（Build 上只能一次性返回）只在试探到期超过 buildProbeRelax 仍没有别的请求
@@ -5796,8 +5813,9 @@ func (service *trackedService) generateForModel(
 					keepImageDeniedEnd(progressReason(acquireErr))
 					break
 				}
-				// 主用模型排队超过上限：立即按 429 结束，不换号、不复制文件、不冷却、不退避
-				service.requests.logRequestProgress(request.ID, "service", "WARN", primaryQueueExceededMessage(capacityBusy))
+				// 排队超过上限（主用模型的排队上限、其他模型的 OTHER_QUEUE_WAIT 或出口排队上限）：立即按 429 结束，不换号、不复制文件、
+				// 不冷却、不退避，也不交给 MODEL_FALLBACKS
+				service.requests.logRequestProgress(request.ID, "service", "WARN", queueExceededMessage(capacityBusy, budget.primaryModel()))
 				err = acquireErr
 				break
 			}
@@ -5882,6 +5900,9 @@ func (service *trackedService) generateForModel(
 			break
 		}
 		lease = nextLease
+		// 其他模型的请求取得租约即离开排队：这次尝试本身（复制文件、上传附件、准备 WAA proof、等上游直到失败）与随后的失败处理、
+		// 换号退避都不计入排队上限，到下一次选号开始时（beginAttempt）回到排队（见 leaveQueue）；主用模型不变（按墙钟计）
+		budget.leaveQueue()
 		borrowPlan.adoptReplay(lease, replay)
 		// warmOnlyAttempt：这次选号因上一次额度失败只用已启动的 Worker；sameAccountQuotaAttempt：上一次尝试是同账号换通道的额度失败。
 		// 两个标记都在这里清除，这次尝试在 Build 上被官网停用、只是换通道时据此恢复（见下文 buildDisabled）
@@ -7040,6 +7061,10 @@ func (service *trackedService) generateForModel(
 		// 不改用时 err 不变，改用过而所有目标都不可用时换成按源模型原来的错误、Retry-After 取最早恢复的包装
 		next, run, finalErr := service.continueWithModelFallback(requestCtx, entry, resourceID, diag, generationStartedAt, fallback, err)
 		if next != nil {
+			// 源模型的排队预算到此为止：结束最后一次尝试开始的不在排队的一段（其他模型，见 leaveQueue），流式请求写出响应头前的等待恢复
+			// 按到期判断（改用时已从改用时刻起按目标模型重新计，见 aistudio.StreamStartHold.RestartWait），目标模型另带自己的预算。
+			// 不改用、以错误结束时不结束这一段：错误事件交给 API 层之前不会因为恢复按到期判断而先写出响应头
+			budget.rejoinQueue()
 			service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, *next, resourceID, destination, diag, run)
 			return
 		}

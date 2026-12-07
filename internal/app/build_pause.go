@@ -53,10 +53,10 @@ const (
 	buildProbeRelax = 5 * time.Minute
 	// buildProbeQueueAfter 为试探连续几次没有取得立即可用的 Build 账号后改为排队等 Build 租约：全局暂停时 Build 那一半额度不可用，
 	// 号池更容易持续饱和（各账号的并发或每分钟请求已满、空出的槽位马上被排队的请求取走），只取立即可用的账号可能几个小时都试探不到；
-	// buildProbeQueueWait 为排队的最长时间（主用模型的请求另不超过排队预算剩余的一半，见 probeQueueWait），等不到就照常选号
+	// buildProbeQueueWait 为排队的最长时间（带排队预算的请求另不超过排队预算剩余的一半，见 probeQueueWait），等不到就照常选号
 	buildProbeQueueAfter = 3
 	buildProbeQueueWait  = 5 * time.Second
-	// buildProbeQueueMin 为排队试探至少要有的等待时间：主用模型的排队预算剩余太少时这次仍只取立即可用的账号
+	// buildProbeQueueMin 为排队试探至少要有的等待时间：排队预算剩余太少时这次仍只取立即可用的账号
 	buildProbeQueueMin = 500 * time.Millisecond
 )
 
@@ -324,8 +324,8 @@ func (tracker *buildPauseTracker) probeUnresolved(missed bool) {
 	}
 }
 
-// probeQueueWait 返回排队试探最多等待的时间：buildProbeQueueWait；主用模型的请求不超过排队预算剩余的一半（其余留给随后照常的选号），
-// 不到 buildProbeQueueMin 时为 0（这次仍只取立即可用的账号）
+// probeQueueWait 返回排队试探最多等待的时间：buildProbeQueueWait；带排队预算的请求（主用模型，以及 OTHER_QUEUE_WAIT 开启时的其他模型）
+// 不超过排队预算剩余的一半（其余留给随后照常的选号），不到 buildProbeQueueMin 时为 0（这次仍只取立即可用的账号）
 func probeQueueWait(budget *leaseWaitBudget) time.Duration {
 	wait := buildProbeQueueWait
 	if budget != nil {

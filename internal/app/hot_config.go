@@ -219,6 +219,7 @@ func liveFieldsEqual(saved config.Config, active config.Config) bool {
 		slices.Equal(saved.StreamPlaygroundModels, active.StreamPlaygroundModels) &&
 		slices.Equal(saved.PrimaryModels, active.PrimaryModels) && saved.PrimaryQueueWait == active.PrimaryQueueWait &&
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
+		saved.OtherQueueWait == active.OtherQueueWait &&
 		slices.Equal(saved.UltraOnlyModels, active.UltraOnlyModels) && slices.Equal(saved.PaidOnlyModels, active.PaidOnlyModels) &&
 		saved.ModelFallbacks == active.ModelFallbacks && saved.ModelFallbackScope == active.ModelFallbackScope &&
 		saved.StudioKeyDelaySeconds == active.StudioKeyDelaySeconds &&
@@ -340,10 +341,18 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	admin.service.setDowngradeGuard(saved.DowngradeGuard)
 	admin.service.setStreamPlaygroundModels(saved.StreamPlaygroundModels)
 	admin.service.setPrimaryModelSettings(saved.PrimaryModels, saved.PrimaryQueueWait, saved.UltraPrimaryModels, saved.UltraPrimaryQueueWait)
+	// OTHER_QUEUE_WAIT：下一个请求立即按保存的值创建排队预算，进行中的请求沿用开始时的那一份（见 other_queue.go）。与主用模型的设置
+	// 一样每次保存都应用（生成服务里的值万一与生效配置不一致，保存任何设置即恢复）；与生效配置不同时另写一行更新日志
+	// （“配置已热更新”汇总行的字段不变）
+	otherQueueChanged := saved.OtherQueueWait != generation.config.OtherQueueWait
+	admin.service.setOtherQueueWait(saved.OtherQueueWait)
 	// MODEL_FALLBACKS、MODEL_FALLBACK_SCOPE：下一个以额度用完结束的请求立即按新规则（见 model_fallback.go）
 	fallbackChanged := admin.service.setModelFallbacks(saved.ModelFallbacks, saved.ModelFallbackScope)
 	generation.config = saved
 	manager.mu.Unlock()
+	if otherQueueChanged {
+		manager.requests.log("service", "INFO", "其他模型排队上限已更新并立即生效 | OTHER_QUEUE_WAIT="+otherQueueWaitSummary(saved.OtherQueueWait))
+	}
 	if bindingChanged {
 		manager.requests.log("service", "INFO", fmt.Sprintf("视频模型带图校验值设置已更新并立即生效 | 开启=%t（OMNI_IMAGE_BINDING）", saved.OmniImageBinding))
 	}

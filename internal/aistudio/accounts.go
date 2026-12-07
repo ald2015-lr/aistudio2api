@@ -180,7 +180,7 @@ func (e *AllCoolingError) ErrorCode() string {
 }
 
 // CapacityBusyError 表示主用模型（PRIMARY_MODELS 或 ULTRA_PRIMARY_MODELS）的请求在排队上限（PRIMARY_QUEUE_WAIT 或
-// ULTRA_PRIMARY_QUEUE_WAIT）内没有等到空闲的账号或 Worker 槽位：
+// ULTRA_PRIMARY_QUEUE_WAIT）内、其他模型的请求在其他模型排队上限（OTHER_QUEUE_WAIT）内没有等到空闲的账号或 Worker 槽位：
 // 号池容量（峰值 Worker 数 × 单账户并发）低于当前并发时，请求不再排队到请求超时，立即按 429 返回并带 Retry-After，
 // 由客户端稍后重试。只在等待原因是账号忙碌、没有空闲槽位、Worker 启动或扩容中时产生；候选全部冷却仍按 AllCoolingError 处理
 type CapacityBusyError struct {
@@ -189,7 +189,8 @@ type CapacityBusyError struct {
 	Pool PoolScope
 	// Reason 为最后一次等待的原因（账号全部忙碌、没有空闲的 Worker 槽位等）
 	Reason string
-	// Waited 为计入排队上限的时间（整个请求共用一份预算：总耗时减去请求自己现场冷启动与候选冷却的等待），Limit 为排队上限
+	// Waited 为计入排队上限的时间（整个请求共用一份预算：总耗时减去请求自己现场冷启动与候选冷却的等待；其他模型（OTHER_QUEUE_WAIT）
+	// 另不含出口排队与不在选号里的时长，即取得租约后的尝试、失败处理与换号退避），Limit 为排队上限
 	Waited time.Duration
 	Limit  time.Duration
 	// Elapsed 为请求从第一次选号起的总耗时（含失败的尝试、换号退避与现场冷启动），ColdStart 为其中请求自己现场冷启动的时长，

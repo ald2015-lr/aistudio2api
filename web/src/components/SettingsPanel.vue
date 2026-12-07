@@ -90,6 +90,7 @@ type EditableKey =
   | 'primary_queue_wait'
   | 'ultra_primary_models'
   | 'ultra_primary_queue_wait'
+  | 'other_queue_wait'
   | 'model_fallbacks'
   | 'model_fallback_scope'
   | 'waa_backend'
@@ -148,6 +149,7 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'primary_queue_wait',
   'ultra_primary_models',
   'ultra_primary_queue_wait',
+  'other_queue_wait',
   'model_fallbacks',
   'model_fallback_scope',
   'waa_backend',
@@ -308,6 +310,7 @@ const form = reactive<ServiceConfig>({
   primary_queue_wait: '10s',
   ultra_primary_models: [...DEFAULT_ULTRA_PRIMARY_MODELS],
   ultra_primary_queue_wait: '10s',
+  other_queue_wait: '30s',
   model_fallbacks: DEFAULT_MODEL_FALLBACKS,
   model_fallback_scope: 'ultra',
   waa_backend: 'camoufox',
@@ -680,6 +683,11 @@ function validate(value: ServiceConfig): string {
   if (Number.isNaN(ultraPrimaryWait) || ultraPrimaryWait > durationMillis(value.request_timeout)) {
     return t('settings.invalidUltraPrimaryQueueWait')
   }
+  // 其他模型的排队上限可以为 0（关闭，一直排到请求超时），同样不能超过请求超时
+  const otherWait = durationMillis(value.other_queue_wait ?? '0s')
+  if (Number.isNaN(otherWait) || otherWait > durationMillis(value.request_timeout)) {
+    return t('settings.invalidOtherQueueWait')
+  }
   if (!modelFallbacksValid(value.model_fallbacks)) return t('settings.invalidModelFallbacks')
   // 权益规则不能写 long- 开头的名称（续写前缀在到达账户池之前就去掉了），与服务端校验一致
   for (const [models, key] of [
@@ -1025,8 +1033,12 @@ async function doSave(includeBlurFields: boolean): Promise<ServiceConfig | null>
     ) {
       form.model_fallbacks = saved.model_fallbacks
     }
-    // 两个主用模型排队上限在旧版服务端可能没有返回，只在两边都有值时同步
-    for (const key of ['primary_queue_wait', 'ultra_primary_queue_wait'] as const) {
+    // 三个排队上限在旧版服务端可能没有返回，只在两边都有值时同步
+    for (const key of [
+      'primary_queue_wait',
+      'ultra_primary_queue_wait',
+      'other_queue_wait',
+    ] as const) {
       const local = form[key]
       const remote = saved[key]
       if (
@@ -1171,6 +1183,8 @@ watch(
       form.ultra_primary_models = [...(config.ultra_primary_models ?? DEFAULT_ULTRA_PRIMARY_MODELS)]
       ultraPrimaryModelsText.value = form.ultra_primary_models.join(', ')
       form.ultra_primary_queue_wait = config.ultra_primary_queue_wait ?? '10s'
+      // 其他模型的排队上限：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这个字段）
+      form.other_queue_wait = config.other_queue_wait ?? '30s'
       // 权益规则：新版服务端总是返回（没有规则时为空数组），旧版不返回时按默认值显示
       form.ultra_only_models = [...(config.ultra_only_models ?? DEFAULT_ULTRA_ONLY_MODELS)]
       ultraOnlyModelsText.value = form.ultra_only_models.join(', ')
@@ -2214,6 +2228,26 @@ onBeforeUnmount(() => {
           <HelpText
             class="mt-2 block text-xs text-gray-500"
             :text="t('settings.ultraPrimaryHelp')"
+          />
+        </div>
+        <div class="mt-4 border-t border-[#30363d] pt-4">
+          <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <label class="block">
+              <span class="mb-1 block text-sm font-medium text-gray-400">{{
+                t('settings.otherQueueWait')
+              }}</span>
+              <input
+                v-model.trim="form.other_queue_wait"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                placeholder="30s"
+                required
+                autocomplete="off"
+              />
+            </label>
+          </div>
+          <HelpText
+            class="mt-2 block text-xs text-gray-500"
+            :text="t('settings.otherQueueWaitHelp')"
           />
         </div>
       </div>

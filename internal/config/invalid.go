@@ -194,6 +194,8 @@ func (c *Config) resetKey(key string) {
 		c.PaidOnlyModels = slices.Clone(defaults.PaidOnlyModels)
 	case "ULTRA_PRIMARY_QUEUE_WAIT":
 		c.UltraPrimaryQueueWait = defaultPrimaryQueueWaitFor(c.RequestTimeout)
+	case "OTHER_QUEUE_WAIT":
+		c.OtherQueueWait = defaultOtherQueueWaitFor(c.RequestTimeout)
 	case "MODEL_FALLBACKS":
 		c.ModelFallbacks = defaults.ModelFallbacks
 	case "MODEL_FALLBACK_SCOPE":
@@ -425,6 +427,16 @@ var configChecks = []configCheck{
 		}
 		if c.UltraPrimaryQueueWait > c.RequestTimeout {
 			return fmt.Errorf("ULTRA_PRIMARY_QUEUE_WAIT 不能超过 REQUEST_TIMEOUT")
+		}
+		return nil
+	}},
+	// 其他模型的排队上限：0 为关闭（一直排到 REQUEST_TIMEOUT），不能超过请求超时
+	{keys: []string{"OTHER_QUEUE_WAIT"}, check: func(c Config) error {
+		if c.OtherQueueWait < 0 {
+			return fmt.Errorf("OTHER_QUEUE_WAIT 必须是 0 或正数时长")
+		}
+		if c.OtherQueueWait > c.RequestTimeout {
+			return fmt.Errorf("OTHER_QUEUE_WAIT 不能超过 REQUEST_TIMEOUT")
 		}
 		return nil
 	}},

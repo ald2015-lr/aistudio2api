@@ -76,6 +76,8 @@ func TestLegacyShortRequestTimeoutLoads(t *testing.T) {
 	delete(fields, "primary_models")
 	delete(fields, "ultra_primary_queue_wait")
 	delete(fields, "ultra_primary_models")
+	// 旧版 JSON 同样没有其他模型的排队上限（OTHER_QUEUE_WAIT）：按请求超时封顶的规则见 other_queue_wait_test.go
+	delete(fields, "other_queue_wait")
 	legacyData, _ := json.Marshal(fields)
 	var decoded Config
 	if err := json.Unmarshal(legacyData, &decoded); err != nil {

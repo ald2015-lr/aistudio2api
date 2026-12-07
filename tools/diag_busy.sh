@@ -8,8 +8,9 @@
 # 用法（放在程序目录的 tools/ 下运行，或用 APP_DIR 指定程序目录）：
 #   bash tools/diag_busy.sh
 #   MINUTES=120 bash tools/diag_busy.sh          统计最近 120 分钟（默认 60；第 5 段另按 QE_MINUTES 回看）
-#   MODEL=<模型> bash tools/diag_busy.sh          重点分析的模型（默认取 PRIMARY_MODELS、ULTRA_PRIMARY_MODELS 中号池繁忙最多的一个，
-#                                                 都没有设置时取号池繁忙或请求最多的模型）
+#   MODEL=<模型> bash tools/diag_busy.sh          重点分析的模型（默认取窗口内号池繁忙最多的模型，主用模型与其他模型都算、数量相同时
+#                                                 主用列表里的优先；窗口内没有号池繁忙时取 PRIMARY_MODELS、ULTRA_PRIMARY_MODELS 的第一个，
+#                                                 都没有设置时取请求最多的模型）
 #   QE_MINUTES=720 bash tools/diag_busy.sh        第 5 段（裸 Quota exceeded 逐账号）回看的分钟数（默认取 MINUTES 与 360 中较大者）
 #   WITHIN=5,15,60 bash tools/diag_busy.sh        第 5 段"出现后 X 分钟内再成功"的 X（分钟，逗号分隔）；最大值为判定窗口：只对第一次出现在
 #                                                 这么久以前的账号下结论（太平洋时间零点前任何时候再成功都算恢复，不限于窗口内），
@@ -721,7 +722,8 @@ window_rows = [row for row in rows if row["end"] >= SINCE]
 
 
 def pick_model():
-    # 重点模型：MODEL 指定的；否则在两份主用模型列表里取窗口内号池繁忙最多的（都没有时取第一个）；没有主用模型时取号池繁忙或请求最多的
+    # 重点模型：MODEL 指定的；否则取窗口内号池繁忙最多的模型（主用模型与 OTHER_QUEUE_WAIT 开启后的其他模型都会按号池繁忙 429，
+    # 不只在主用模型列表里找；数量相同时列表里的优先）；窗口内没有号池繁忙时取两份主用模型列表的第一个；没有主用模型时取请求最多的
     # （窗口内没有请求时按第 5 段的回看范围找）
     explicit = model_key(ENV.get("MODEL"))
     if explicit:
@@ -732,15 +734,20 @@ def pick_model():
         for model in config.get(key) or []:
             if model_key(model) and model_key(model) not in [m for m, _ in listed]:
                 listed.append((model_key(model), name))
-    if listed:
-        counts = [(sum(1 for model in busy if matches(model, candidate)), candidate, name) for candidate, name in listed]
-        best = max(counts, key=lambda item: item[0])
-        if best[0] > 0:
-            return best[1], f"{best[2]} 中号池繁忙最多（{best[0]} 个）"
-        return listed[0][0], f"{listed[0][1]} 的第一个"
     if busy:
-        model, count = collections.Counter(busy).most_common(1)[0]
-        return model, f"号池繁忙最多的模型（{count} 个）"
+        # 列表里的模型按 matches 归并（上游标明的带版本后缀的模型名算作同一个），其余按模型名计
+        listed_names = dict(listed)
+        counts = collections.Counter(
+            next((candidate for candidate in listed_names if matches(model, candidate)), model_key(model)) for model in busy)
+        model, count = max(counts.items(), key=lambda item: (item[1], item[0] in listed_names))
+        if model in listed_names:
+            return model, f"号池繁忙最多（{count} 个，{listed_names[model]}）"
+        if not config:
+            # 读不到服务配置（OFFLINE=1、管理接口连不上）时没有主用模型列表，不说它在不在列表里
+            return model, f"号池繁忙最多的模型（{count} 个；读不到配置，分不出在不在主用模型列表里）"
+        return model, f"号池繁忙最多的模型（{count} 个，不在主用模型列表里）"
+    if listed:
+        return listed[0][0], f"{listed[0][1]} 的第一个"
     for data, scope in ((window_rows, ""), (rows, f"，回看 {QE_MINUTES} 分钟")):
         requested = collections.Counter(row["model"] for row in data if row["model"]).most_common(1)
         if requested:
@@ -797,6 +804,33 @@ def pool_label(pool, normal="普通号池"):
 def partition_label(pool):
     # 主用模型供给条目的分区：pool 为 ultra、pro 时是 Ultra/Pro 主用模型在该分区的供给，空为普通主用模型
     return {"ultra": "Ultra 分区", "pro": "Pro 分区"}.get(pool or "", "普通分区")
+
+
+def queue_kind(row):
+    # 请求的模型在不在它号池对应的主用模型列表里（app/primary_models.go primaryPolicyFor）：/ultra 与 /pro 只查 Ultra 列表，
+    # 普通路径先查普通列表，ULTRA_EXCLUSIVE=false 时普通列表里没有的再查 Ultra 列表。主用模型的排队上限按墙钟计，失败的尝试与退避都计入；
+    # 其他模型（OTHER_QUEUE_WAIT，app/other_queue.go）只计选号时的排队，失败的尝试不计入。读不到配置时为空（分不出）
+    if not config:
+        return ""
+    normal = [model_key(m) for m in config.get("primary_models") or []]
+    ultra = [model_key(m) for m in config.get("ultra_primary_models") or []]
+    if row["pool"] in ("ultra", "pro"):
+        listed = ultra
+    else:
+        listed = normal if config.get("ultra_exclusive") else normal + ultra
+    return "主用" if model_key(row["model"]) in listed else "其他"
+
+
+def burned_note(kinds):
+    # kinds 为有此前失败尝试的请求按 queue_kind 的计数：说明失败尝试的耗时算不算进排队上限
+    primary, other = kinds.get("主用", 0), kinds.get("其他", 0)
+    if kinds.get(""):
+        return "主用模型的失败尝试计入排队上限，其他模型的不计；读不到配置，分不出是哪一种"
+    if not other:
+        return "都是主用模型，这段时间计入排队上限"
+    if not primary:
+        return "都是其他模型，这段时间不计入排队上限：OTHER_QUEUE_WAIT 只计选号时的排队，失败后回到排队、排满剩下的排队时间才 429"
+    return f"主用模型 {primary} 个，这段时间计入排队上限；其他模型 {other} 个，不计入"
 
 rpm_limit = config.get("account_rpm_limit")
 concurrency = config.get("per_account_concurrency")
@@ -904,6 +938,8 @@ if config:
           f"选号策略 {config.get('routing_strategy')}")
     print(f"  主用模型 PRIMARY_MODELS={','.join(config.get('primary_models') or []) or '(空)'}  排队上限 PRIMARY_QUEUE_WAIT={config.get('primary_queue_wait')}  "
           f"REQUEST_TIMEOUT={config.get('request_timeout')}  FIRST_EVENT_TIMEOUT={config.get('first_event_timeout')}")
+    if "other_queue_wait" in config:
+        print(f"  其他模型排队上限 OTHER_QUEUE_WAIT={config.get('other_queue_wait')}（0s 为关闭，一直排到 REQUEST_TIMEOUT）")
     if config.get("ultra_primary_models"):
         print(f"  Ultra/Pro 主用模型（/ultra 与 /pro）ULTRA_PRIMARY_MODELS={','.join(config.get('ultra_primary_models') or [])}  "
               f"排队上限 ULTRA_PRIMARY_QUEUE_WAIT={config.get('ultra_primary_queue_wait')}")
@@ -997,6 +1033,7 @@ else:
         attempts = collections.Counter(f"第 {info['attempt']} 次" if info["attempt"] else "未写" for _, info in parsed)
         prior = collections.Counter(len(row["attempts"]) for row, _ in parsed)
         prior_classes = collections.Counter(attempt_class(a.get("error")) for row, _ in parsed for a in row["attempts"])
+        burned_kinds = collections.Counter(queue_kind(row) for row, _ in parsed if row["attempts"])
         if title == "全部模型" or len(model_busy) != len(busy_rows):
             pools = collections.Counter(pool_label(row["pool"]) for row, _ in parsed)
             print(f"    {title}：{len(data)} 个（{top(pools)}）；最后等待原因：{top(reasons, 6, len(data))}")
@@ -1018,13 +1055,13 @@ else:
                   f"P90 {secs(pct(elapsed, .9))}；含现场冷启动 {cold} 个")
             if burned:
                 print(f"      有此前失败尝试的 {len(burned)} 个：失败尝试合计耗时 中位 {secs(pct(burned, .5))} / P90 {secs(pct(burned, .9))}"
-                      f"（这段时间计入排队上限）；这些失败尝试的原因：{top(prior_classes, 5)}")
+                      f"（{burned_note(burned_kinds)}）；这些失败尝试的原因：{top(prior_classes, 5)}")
         if title == MODEL:
             pure = prior.get(0, 0)
             VERDICTS.append(
                 f"{MODEL} 的号池繁忙 {len(data)} 个中，{share(pure, len(data))} 没有发出过任何上游请求（纯排队，最多的原因"
-                f"“{reasons.most_common(1)[0][0]}”）" + (f"，其余在排队上限内先遇到了上游失败（最多的是 {prior_classes.most_common(1)[0][0]}）"
-                                                     if prior_classes else ""))
+                f"“{reasons.most_common(1)[0][0]}”）" + (f"，其余先遇到了上游失败（最多的是 {prior_classes.most_common(1)[0][0]}；"
+                                                     f"{burned_note(burned_kinds)}）" if prior_classes else ""))
 
 
 def busy_cause(info):
@@ -1049,10 +1086,11 @@ def busy_cause(info):
     return "热 Worker 全忙（并发超过容量）"
 
 
-# 排队超限的进度（日志）：主用模型容量原因的等待不写“排队等待”，超限时写“主用模型排队超过…”，新版本带候选快照与驻留冷却
-exceeded = [e for e in logs if e["t"] >= SINCE and (e["msg"].startswith("主用模型排队超过") or e["msg"].startswith("主用模型不排队"))]
+# 排队超限的进度（日志）：主用模型容量原因的等待不写“排队等待”，超限时写“主用模型排队超过…”，新版本带候选快照与驻留冷却；
+# 其他模型（OTHER_QUEUE_WAIT）照常写“排队等待”，超限时写“其他模型排队超过…”（同样带候选快照）
+exceeded = [e for e in logs if e["t"] >= SINCE and e["msg"].startswith(("主用模型排队超过", "主用模型不排队", "其他模型排队超过"))]
 print()
-print("  ▶ 排队超限进度（运行日志“主用模型排队超过 …，立即返回 429”）")
+print("  ▶ 排队超限进度（运行日志“主用模型排队超过 …”与“其他模型排队超过 …，立即返回 429”）")
 if not exceeded:
     print("    窗口内没有这类日志")
 else:

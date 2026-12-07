@@ -53,11 +53,11 @@ const (
 	driveBusyRetry = 10 * time.Second
 	// driveBusyReason 为这种 429 的原因（写进管理日志）
 	driveBusyReason = "有 Drive 授权的账号都在忙或本请求已试过"
-	// restoredDriveQueueMin 为只因恢复出来的历史图片需要 Drive 时排队至少要有的时间：主用模型的排队预算剩余太少时只取立即可用的账号
+	// restoredDriveQueueMin 为只因恢复出来的历史图片需要 Drive 时排队至少要有的时间：排队预算剩余太少时只取立即可用的账号
 	restoredDriveQueueMin = 500 * time.Millisecond
 )
 
-// restoredDriveQueueWait 为只因恢复出来的历史图片需要 Drive 时，在记着 Drive 可用的账号上最多排队的时间（主用模型另不超过排队预算
+// restoredDriveQueueWait 为只因恢复出来的历史图片需要 Drive 时，在记着 Drive 可用的账号上最多排队的时间（带排队预算的请求另不超过排队预算
 // 剩余的一半，见 restoredQueueWait），等不到就换回链接文本按普通请求选号。只给包内测试改短
 var restoredDriveQueueWait = 10 * time.Second
 

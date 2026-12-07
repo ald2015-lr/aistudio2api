@@ -1088,6 +1088,9 @@ export interface ServiceConfig {
   // 规则与 primary_queue_wait 相同。旧版服务端不返回这两个字段
   ultra_primary_models?: string[]
   ultra_primary_queue_wait?: string
+  // other_queue_wait 为不在上面两份列表里的模型（其他模型）因容量原因排队的上限（OTHER_QUEUE_WAIT，默认 30s），超过即返回 429；
+  // 0s 表示关闭（一直排到请求超时，与 primary_queue_wait 的 0s“不排队”不同），不能超过请求超时，保存后立即生效。旧版服务端不返回这个字段
+  other_queue_wait?: string
   // model_fallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规则 源模型=目标1|目标2，逗号分隔，空字符串表示没有规则），
   // model_fallback_scope 为生效范围（MODEL_FALLBACK_SCOPE：ultra 只对 /ultra 请求、all 普通路径、/pro 与 /ultra、off 关闭）；都保存后立即生效。
   // 服务端总是返回这两个字段，因此这里不是可选字段

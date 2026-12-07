@@ -378,14 +378,18 @@ func (manager *accountWorkerManager) closeWorkerResets() {
 }
 
 // workerResetWaitFor 返回不固定账号、还能换号的请求等待同账号关闭失败 Worker 的上限：默认 defaultWorkerResetWait（resetWait 可改，
-// 测试使用，0 为不等待）；主用模型的请求带排队预算，最多等 primaryWorkerResetWait 且不超过剩余预算的四分之一，预算用完时不等待
+// 测试使用，0 为不等待）；主用模型的请求带排队预算，最多等 primaryWorkerResetWait 且不超过剩余预算的四分之一，预算用完时不等待。
+// 其他模型带排队预算（OTHER_QUEUE_WAIT）时沿用默认上限，同样不超过剩余预算的四分之一
 func (service *trackedService) workerResetWaitFor(budget *leaseWaitBudget) time.Duration {
 	wait := defaultWorkerResetWait
 	if configured := service.resetWait.Load(); configured != nil {
 		wait = max(*configured, 0)
 	}
+	if budget.primaryModel() {
+		wait = min(wait, primaryWorkerResetWait)
+	}
 	if budget != nil {
-		wait = max(min(wait, primaryWorkerResetWait, budget.remaining()/4), 0)
+		wait = max(min(wait, budget.remaining()/4), 0)
 	}
 	return wait
 }

@@ -713,6 +713,9 @@ type RuntimeConfig struct {
 	// （可以为空数组）；UltraPrimaryQueueWait 为它的排队上限（ULTRA_PRIMARY_QUEUE_WAIT，时长文本）；保存时没有这些字段（旧版页面）则沿用现值
 	UltraPrimaryModels    *[]string `json:"ultra_primary_models,omitempty"`
 	UltraPrimaryQueueWait string    `json:"ultra_primary_queue_wait,omitempty"`
+	// OtherQueueWait 为不在主用列表里的模型（其他模型）的排队上限（OTHER_QUEUE_WAIT，时长文本，0s 表示关闭、一直排到请求超时，
+	// 与 PrimaryQueueWait 的 0s 不同），保存后立即生效；读取时总是返回，保存时没有该字段（旧版页面）则沿用现值
+	OtherQueueWait string `json:"other_queue_wait,omitempty"`
 	// ModelFallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规则 源模型=目标1|目标2，逗号分隔，空字符串表示没有规则），ModelFallbackScope 为
 	// 生效范围（MODEL_FALLBACK_SCOPE：ultra、all、off）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
 	ModelFallbacks     *string `json:"model_fallbacks,omitempty"`

@@ -13,17 +13,21 @@ import (
 // 并给出按实测时长延长的等待（不超过开始时给出的上限）；API 层在启动进行中把等待截止时间先延后这个上限，启动结束后改为按实测时长延后
 // （见 api.awaitStreamStart）：推迟的总时长不超过排队预算能抵扣的启动时长（INIT_TIMEOUT），抵扣用完后的启动不再推迟；API 层另把
 // 推迟限制在开始等首个事件后 50 秒内（api.streamStartHoldMax），免得前面的反向代理按读超时断开。
-// 只有需要这样做的请求（Ultra 主用模型，见 app 包 primary_models.go）由生成服务调用；API 层只为流式请求创建，同一时间只有一个等待方。
+// 只有需要这样做的请求（Ultra 主用模型，见 app 包 primary_models.go；不在主用列表里的模型用 Extend 与 BeginAway/EndAway，
+// 见 other_queue.go）由生成服务调用；API 层只为流式请求创建，同一时间只有一个等待方。
 // nil 安全：方法都可以在 nil 上调用
 type StreamStartHold struct {
 	mu sync.Mutex
-	// extension 为已结束的现场冷启动按实测时长延长的等待，starting 为进行中的现场冷启动数，
+	// extension 为已结束的现场冷启动按实测时长延长的等待（另加 Extend、EndAway 给出的延长），starting 为进行中的现场冷启动数，
 	// pending 为进行中的现场冷启动最多还能延长的等待（开始时给出的上限中最大的一个，全部结束后清零）
 	extension time.Duration
 	starting  int
 	pending   time.Duration
+	// awaySince 为进行中的不在排队的一段的开始时刻（见 BeginAway），零值表示没有：这期间 API 层不按等待到期写出响应头
+	awaySince time.Time
 	// restartedAt 为生成服务改用其他模型（额度用完，见 RestartWait）的时刻，零值表示没有改用；restartWait 为目标模型要等首个事件多久，
-	// restartBase 为改用时已结束的现场冷启动延长的等待（改用之后只再加之后的启动延长的部分）
+	// restartBase 为改用时已有的延长（改用之后只再加之后的延长：已结束的现场冷启动，以及改用时进行中的不在排队的一段在改用之前的部分，
+	// 见 RestartWait）
 	restartedAt time.Time
 	restartWait time.Duration
 	restartBase time.Duration
@@ -87,6 +91,52 @@ func (hold *StreamStartHold) EndColdStart(extend time.Duration) {
 	hold.notify()
 }
 
+// Extend 把写出响应头前的等待再延长 d（不大于 0 时不延长），与现场冷启动的延长累加：生成服务把一段时间从排队预算里扣除（延后了
+// 排队截止时间），又要让之后的排队超限仍以 HTTP 状态返回时调用（不在主用列表里的模型的出口排队，见 app 包 other_queue.go）。
+// 合计同样不超过 API 层的上限（streamStartHoldMax）
+func (hold *StreamStartHold) Extend(d time.Duration) {
+	if hold == nil || d <= 0 {
+		return
+	}
+	hold.mu.Lock()
+	hold.extension += d
+	hold.mu.Unlock()
+	hold.notify()
+}
+
+// awayLimit 为不在排队的一段进行中时 Limit 额外加上的等待：远大于 API 层的总上限（streamStartHoldMax），由 API 层按总上限截断
+const awayLimit = 24 * time.Hour
+
+// BeginAway 标记生成服务开始一段不在排队、之后仍可能排队超限的时间，之后由 EndAway 结束：不在主用列表里的模型（app 包 other_queue.go）
+// 取得租约后的尝试本身、随后的失败处理与换号退避都不计入排队上限，排队截止时间随这段时间延后，尝试失败后回到排队、排满剩下的排队时间
+// 才以号池繁忙 429 结束。这段进行中 API 层不按等待到期写出响应头，只受总上限（streamStartHoldMax）约束：原先只在回到排队时按这段的
+// 时长延长，尝试跨过写出响应头的时刻（例如先排二十多秒、再有一次十几秒后才失败的尝试）时响应头已按时提交，之后的排队超限只能在流内
+// 返回。代价是首个事件来得慢的请求要到首个事件或总上限才写出响应头。已在这样一段里时不重新开始
+func (hold *StreamStartHold) BeginAway() {
+	if hold == nil {
+		return
+	}
+	hold.mu.Lock()
+	if hold.awaySince.IsZero() {
+		hold.awaySince = time.Now()
+	}
+	hold.mu.Unlock()
+	hold.notify()
+}
+
+// EndAway 结束 BeginAway 开始的一段，并把写出响应头前的等待延长 extend（这段的时长，与排队截止时间延后的时长相同；不大于 0 时不延长）：
+// 结束后距写出响应头的剩余时间与这段开始时相同，不会因结束而立即写出响应头。不在这样一段里时只延长
+func (hold *StreamStartHold) EndAway(extend time.Duration) {
+	if hold == nil {
+		return
+	}
+	hold.mu.Lock()
+	hold.awaySince = time.Time{}
+	hold.extension += max(extend, 0)
+	hold.mu.Unlock()
+	hold.notify()
+}
+
 // Extension 返回写出响应头前的等待当前要延长多久：已结束的现场冷启动按实测时长延长的等待，有启动在进行中时另加它最多还能延长的等待
 func (hold *StreamStartHold) Extension() time.Duration {
 	if hold == nil {
@@ -104,32 +154,45 @@ func (hold *StreamStartHold) Extension() time.Duration {
 // 重发（ABNORMAL_FINISH_ERROR 打开时的同账号重新生成与续写回退，见 app 包 runtime.go 的 observeHold）：API 层写出响应头前的等待
 // 从现在起重新计，至少再等 wait（这次生成的模型的 StreamStartWait；不大于 0 时按 API 层给请求的模型的等待）与 API 层原来的等待中较长的一个，
 // 合计仍不超过 API 层的上限（streamStartHoldMax）。原先只按源模型等：源模型很晚才额度用完、或目标模型还要排队时，响应头先按源模型提交，
-// 目标模型首事件前的错误也变成 200 之后的流内错误
+// 目标模型首事件前的错误也变成 200 之后的流内错误。改用时有不在排队的一段在进行中（见 BeginAway）时，这段在改用之前的部分不算改用之后的
+// 延长：这段结束时 EndAway 按整段延长，改用时刻起的等待只再加改用之后的部分
 func (hold *StreamStartHold) RestartWait(wait time.Duration) {
 	if hold == nil {
 		return
 	}
 	hold.mu.Lock()
-	hold.restartedAt = time.Now()
+	now := time.Now()
+	hold.restartedAt = now
 	hold.restartWait = max(wait, 0)
 	hold.restartBase = hold.extension
+	if !hold.awaySince.IsZero() {
+		hold.restartBase += now.Sub(hold.awaySince)
+	}
 	hold.mu.Unlock()
 	hold.notify()
 }
 
 // Limit 返回从 startedAt（调用生成服务的时刻）起写出响应头前最多等多久，不含 API 层的总上限：wait（API 层按请求的模型给出的等待）加当前要
-// 延长的等待（见 Extension）；改用过其他模型时取它与“改用时刻起 max(wait, 目标模型的等待) 加改用之后的现场冷启动延长”中较晚的一个。nil 上为 wait
+// 延长的等待（见 Extension）；改用过其他模型时取它与“改用时刻起 max(wait, 目标模型的等待) 加改用之后的延长”中较晚的一个；不在排队的一段
+// 进行中（见 BeginAway）时另加 awayLimit，实际只受 API 层的总上限约束。nil 上为 wait。各项在同一把锁内读取：EndAway 同时改两项，
+// 分开读可能读到结束后的状态与结束前的延长，算出一个偏小的值、提前写出响应头
 func (hold *StreamStartHold) Limit(startedAt time.Time, wait time.Duration) time.Duration {
 	if hold == nil {
 		return wait
 	}
-	extension := hold.Extension()
-	limit := wait + extension
 	hold.mu.Lock()
-	restartedAt, restartWait, base := hold.restartedAt, hold.restartWait, hold.restartBase
+	extension := hold.extension
+	if hold.starting > 0 {
+		extension += hold.pending
+	}
+	restartedAt, restartWait, base, away := hold.restartedAt, hold.restartWait, hold.restartBase, !hold.awaySince.IsZero()
 	hold.mu.Unlock()
+	limit := wait + extension
 	if !restartedAt.IsZero() {
 		limit = max(limit, restartedAt.Sub(startedAt)+max(wait, restartWait)+max(extension-base, 0))
+	}
+	if away {
+		limit += awayLimit
 	}
 	return limit
 }

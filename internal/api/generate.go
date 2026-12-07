@@ -30,7 +30,8 @@ func heartbeatInterval() time.Duration {
 }
 
 // streamStartHoldMax 为首个事件之前扣住流式响应头的总时长上限，从调用生成服务算起：包括生成服务自己阻塞的时间（降级判定严格模式
-// 等到判定出结果才返回）、写出响应头前的等待（主用模型为排队上限加余量，PRIMARY_QUEUE_WAIT 配得很大时也不超过它）与现场冷启动推迟的等待。
+// 等到判定出结果才返回）、写出响应头前的等待（主用模型为排队上限加余量，PRIMARY_QUEUE_WAIT 配得很大时也不超过它）、现场冷启动推迟的等待
+// 与不在主用列表里的模型尝试进行中扣住的等待（见 aistudio.StreamStartHold.BeginAway）。
 // 扣住期间连接上没有任何字节，前面的反向代理与中转读不到响应头时按读超时断开（nginx 默认 60 秒，Cloudflare 100 秒），断开还会取消
 // 请求与进行中的启动，客户端重试又要从头冷启动。到时照常先回 200 再推流（之后有心跳），更晚的错误在流内返回
 const streamStartHoldMax = 50 * time.Second
@@ -238,8 +239,8 @@ func generateWithin(ctx context.Context, service aistudio.Service, request aistu
 // awaitStreamStart 在写出流式响应头前最多等待 wait 等首个事件：首个事件为错误时返回该错误，由调用方按非流式返回
 // HTTP 状态和错误对象（参数错误、无可用账号、全部冷却、号池繁忙、降级拒绝等不再变成 200 之后的流内错误）；
 // wait 内没有事件时照常开始推流，返回的事件流从首个事件开始重放。ctx 里有 aistudio.StreamStartHold 时，等待截止时间按它当前要延长的
-// 等待延后（生成服务现场冷启动进行中为这次启动最多还能延长的等待，结束后为实测时长；额度用完改用其他模型时从改用时刻起按目标模型重新等，
-// 见 StreamStartHold.Limit），合计不超过 streamStartHoldMax
+// 等待延后（生成服务现场冷启动进行中为这次启动最多还能延长的等待，结束后为实测时长；额度用完改用其他模型时从改用时刻起按目标模型重新等；
+// 不在主用列表里的模型取得租约后、回到排队之前不按等待到期，见 StreamStartHold.Limit），合计不超过 streamStartHoldMax
 func awaitStreamStart(ctx context.Context, events <-chan aistudio.Event, wait time.Duration) (<-chan aistudio.Event, error) {
 	return awaitStreamStartWithin(ctx, events, wait, streamStartHoldMax)
 }
