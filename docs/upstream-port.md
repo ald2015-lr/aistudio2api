@@ -1,6 +1,6 @@
 # 原项目 v0.3.16 / v0.3.17 移植计划（不含 -build）
 
-> **状态（2026-12-07）**：评估已完成，等用户对第六节的事项做决定；用户已明确 `-build` 写代码助手模型不做。本文随实施推进更新，文中的文件位置以评估时的代码为准，实施时以最新代码为准。
+> **状态（2026-12-07）**：用户 12-07 回复“按推荐”，按第五节顺序分批实施；批 1 已完成。用户已明确 `-build` 写代码助手模型不做。本文随实施推进更新，文中的文件位置以评估时的代码为准，实施时以最新代码为准。
 
 - 对照的代码：分叉 main ccd91c6；原项目（Mag1cFall/AIStudio2API）v0.3.15 ddb1af5、v0.3.16 3a85bde、v0.3.17 5deae85。
 - 文中“分叉”指本仓库，“原项目”指 Mag1cFall/AIStudio2API。把握分大、中、小；依据标【读码】【探针】。
@@ -18,7 +18,9 @@
    - 10 分钟内有 3 个账号遇到，就全部暂停 Build，之后约每 30 分钟放一个请求去试，成功就恢复。
 
    你日志里几乎都是“通道 playground”，和这种情况吻合。这是推断，把握中。
-4. **想确认的话，可以跑附一的只读脚本**（可选）。如果结果显示 Build 已经全局暂停，你可以在设置页把“上游通道”（`UPSTREAM_CHANNELS`）改成 `playground`，保存后立即生效，能省掉每半小时一次的试探。不改也不影响使用。
+4. **想确认的话，可以跑只读脚本 `bash tools/diag_build.sh`**（可选，用法见附一）。如果结果显示 Build 已经全局暂停，你可以在设置页把“上游通道”（`UPSTREAM_CHANNELS`）改成 `playground`，保存后立即生效，能省掉每半小时一次的试探。
+   - 代价：之后不再试探，官网恢复 Build 后不会自动用回；只在 Build 目录里的模型（如 `gemini-4-argon`）在改回之前从模型列表消失、用不了；输入超过 Playground 账号上限（如 131072 token）的请求，不再返回写明上限、客户端能压缩上下文后重试的 400（OpenAI 附 `context_length_exceeded`），改为和安全拦截一样的 400（`PROHIBITED_CONTENT`），靠前者自动压缩上下文的客户端会卡住。用这类模型、或客户端常发超长上下文的话，建议不改。
+   - 不改也不影响 Playground 能接的请求。
 5. 原项目这两版里，还有十几项**不碰禁区、值得移植**的小修和优化，见第二节。另有几项**要用户特批**，见第三节。
 
 ## 二、值得移植、不碰禁区的改动
@@ -130,11 +132,11 @@
 
 | 顺序 | 内容 | 工作量 |
 |---|---|---|
-| 进行中 | 额度 P1 收尾、推送 | — |
-| 1 | 批 1：附一的检查脚本放进仓库（`tools/diag_build.sh`），README 和文档写清 Build 通道和原项目“Build 新协议”的区别 | 约 0.5 天 |
+| 已完成 | 额度 P1（已推送，f92b1ed） | — |
+| 1 | 批 1：附一的检查脚本放进仓库（`tools/diag_build.sh`），README 和文档写清 Build 通道和原项目“Build 新协议”的区别（已完成） | 约 0.5 天 |
 | 2 | 批 2：小修，第二节第 1～6 项，加 12、14 | 约 2～2.5 天 |
 | 3 | 批 3：性能和体验，第二节第 7～10 项，加管理页推送 | 约 3.5～5 天 |
-| 4 | 批 4：你批了的特批项（3.1、3.2、3.3） | 约 1～1.5 天 |
+| 4 | 批 4：特批项 3.1、3.2；3.3 等附二第 3 条的输出与 Plus 账户数再定 | 约 1～1.5 天（含 3.3 的约 0.5 天） |
 | 5 | 额度 P2/P3，加号池额度一览（第 11 项） | 原计划再加 1～1.5 天 |
 | 6 | 模型目录只存一份 | 约 1～2 天 |
 | 7 | 多服务器 1a，然后 1b、2、3 | 原计划 |
@@ -146,34 +148,35 @@
 
 ## 六、待用户决定的事项
 
-用户回复“按推荐”即同意下面全部推荐：
+用户回复“按推荐”即同意下面全部推荐。用户 12-07 已回复“按推荐”，每条末尾【】里是回复后的处理：
 
-1. 第二节：做 1～10、12、14，不做 13，11 并入 P3。
-2. 第 6 项 Drive 按钮：按“页面适配”处理。
-3. 3.1 bindingPrompt 换写法：批。
-4. 3.2 Go 编译器升级：批。另外请把附二第 1 条的输出发我。
-5. 3.3 请求对齐：先把附二第 3 条的输出和 Plus 账户数发我，我再给建议。
-6. 3.4 Drive token 缓存：等数据再定。
-7. 3.5 迁移账户的任务接口：暂不做。
-8. 顺带发现的两项：管理页推送放进批 3，模型目录只存一份放在 P2/P3 之后。
-9. 可选：跑附一，把结果发我。如果 Build 已经全局暂停，要不要把上游通道改成只走 playground，由你决定。
+1. 第二节：做 1～10、12、14，不做 13，11 并入 P3。【已同意：1～6、12、14 在批 2，7～10 在批 3，11 并入 P3，13 不做；第 9 项先看附二第 2 条的输出，不到 2 秒就不做，仍请发来】
+2. 第 6 项 Drive 按钮：按“页面适配”处理。【已同意，批 2】
+3. 3.1 bindingPrompt 换写法：批。【已同意，批 4】
+4. 3.2 Go 编译器升级：批。另外请把附二第 1 条的输出发我。【已同意，批 4 照做工具链升级；附二第 1 条的输出仍请发来】
+5. 3.3 请求对齐：先把附二第 3 条的输出和 Plus 账户数发我，我再给建议。【仍在等：附二第 3 条的输出与 Plus 账户数】
+6. 3.4 Drive token 缓存：等数据再定。【等数据：第二节第 10 项（批 3）上线后 1～2 天的上传计时（换 token 的占比），以及附二第 4 条的 Drive 授权比例】
+7. 3.5 迁移账户的任务接口：暂不做。【已同意，暂不做】
+8. 顺带发现的两项：管理页推送放进批 3，模型目录只存一份放在 P2/P3 之后。【已同意】
+9. 可选：跑附一，把结果发我。如果 Build 已经全局暂停，要不要把上游通道改成只走 playground，由你决定。【批 1 已把脚本放进仓库，跑 `bash tools/diag_build.sh` 即可（见附一）；结果待用户提供，改不改上游通道由用户决定】
 
 ## 七、实施细节（技术附录）
 
 ### 7.1 每批的文件、关键位置与测试
 
-#### 批 1：Build 方案 A（0.5 天）
+#### 批 1：Build 方案 A（0.5 天，已完成）
 - **文件**：
-  - 新增 tools/diag_build.sh，内容是 build_check.sh 原文；脚本正文不改，最多在文件头补一行用法注释。
-  - README.md 和 README_en.md 的诊断段（diag_403 第 9 段的说明在 README.md:220 附近）加三样：用法；读法（正文 1.3 的四条）；说明分叉的 build 是应用代理，原项目的 assistant 通道（`-build`）分叉没有。
-  - docs/build.md 开头补一句同样的区分。
+  - 新增 tools/diag_build.sh：以评估时的检查脚本为基础，第 2 段的统计口径不变，按 tools/ 下其他诊断脚本的惯例调整：文件头说明与用法、程序目录识别（APP、APP_DIR）、DAYS 与 PYTHON 校验、`.env` 与进程环境的读法和服务一致、账本复制前的大小与空间检查；第 3 段的时间换成本机时间，去掉评估阶段的措辞。复查后又改了几处：`.env` 读不到时第 1 段不按默认值下结论，进程环境读不到时注明可能另有覆盖；第 3 段把“运行时装配 | 1/3”与 start.sh 的启动分隔行记为服务启动，按日志推断日志末尾时的状态（只剩试探也算全局暂停，暂停之后有服务启动算已清零）；有 `-wal` 而没有 `-shm` 时读临时副本；打码补上 IPv6、host:port:用户名:密码、不带协议的 用户名:密码@ 与 Bearer/Basic；用词改为“用量账本”“Build 上失败的尝试（含最终失败的那次）”。第 2 轮复查后：读不到与不存在分开写（`runtime/`、`logs/` 进不去时第 2、3 段不再写“找不到”“没有运行日志”，第 4 段同样提示换用户）；`UPSTREAM_CHANNELS` 为空、含 playground 与 build 以外的值或重复时，按服务的校验写“服务不接受”，不回落到默认值；“启动后清零”的结论行提示过十几分钟再跑；输出里指原项目时写明仓库名，不只写“上游”（同一份输出里“上游”指 AI Studio）。
+  - README.md 和 README_en.md 的“官网停用 Build 通道的生成”一节末尾加三样：用法；读法（与附一的“结果怎么看”相同）；说明分叉的 Build 通道是应用代理，原项目的 assistant 通道（`-build`）分叉没有。
+  - docs/build.md 开头补一段同样的区分。
   - 没有新配置项，不改 .env.example。
 - **冲突**：P1 改了 README.md 和 README_en.md（各 +27 行），合并时手工对齐。
 - **测试**：
   - `bash -n`。
-  - 用几套模拟的程序目录（完整数据、带 WAL 的账本、空目录、只开 Playground）各跑一遍，输出与评估时的结果一致。
-  - 跑前跑后 sha256 不变。
-  - 输出里不能出现合成数据中的明文邮箱、代理口令、IP、`sk-`/`AIza` key。
+  - 用几套模拟的程序目录（完整数据、带 WAL 的账本、空目录、只开 Playground）各跑一遍：与评估时的脚本相比，第 2 段的数字相同，不同的只是有意改动的措辞、第 3 段的时间与结论行、第 4 段的注释；空目录放在 tools/ 下自动识别时认不出程序目录、退出码为 1（用 `APP=` 指定时照常输出）。
+  - 另造场景：`.env` 为 0600 时用 nobody 跑（第 1 段写“无法判断”）、进程环境读不到、日志读不出、`runtime/` 与 `logs/` 为 0700 时用 nobody 跑、全局暂停之后重启、只剩试探、有 `-wal` 而没有 `-shm`；`UPSTREAM_CHANNELS` 的十几种写法与服务的 `config.Load` 逐一对照（报不报错、得到的通道）。
+  - 跑前跑后 sha256 不变（服务停止后留着 `-wal` 与 `-shm` 时，`-shm` 的内容与修改时间可能变，账本主文件与 `-wal` 不变）。
+  - 输出里不能出现合成数据中的明文邮箱、代理口令、IP（含 IPv6）、`sk-`/`AIza` key。
 
 #### 批 2：小修（约 2–2.5 天，可选项另加约 1 天）
 1. **unavailable_models**：
@@ -255,7 +258,7 @@
 3. **并行载入**：
    - account_discover.go:74-111 LoadTolerant 读文件那一段改成 max(GOMAXPROCS,8) 个 worker（原项目 accounts.go:757-776）；读完后的处理仍按目录顺序单线程做。
    - 覆盖度：pool_catalog_cache.go:295-299 改成一遍查表，保留 tierRuleAllowsAccountModelLocked。
-   - 前提：服务器日志里 1/3 到 2/3 的间隔不少于 3 秒（附 3 第 2 条）。
+   - 前提：服务器日志里 1/3 到 2/3 的间隔不少于 2 秒（附二第 2 条；不到 2 秒就不做，与第二节第 9 项一致）。
 4. **收尾顺序**：
    - app/runtime.go:7660-7690 改成先 close(destination)，再 Cleanup、Release；Release 出错只写日志，不再往已关闭的流里发。
    - 要保证清理仍在释放租约之前完成，账户占用数在清理之后才减少。
@@ -348,7 +351,7 @@
 
 ### 7.3 未核实项
 
-1. 用户的 `UPSTREAM_CHANNELS` 实际值，以及 Build 是否处在全局暂停：等脚本结果。
+1. 用户的 `UPSTREAM_CHANNELS` 实际值，以及 Build 是否处在全局暂停：等 `tools/diag_build.sh` 的结果（它按日志推断；现在是否全局暂停以 `bash tools/diag_start.sh` 状态段的“Build 通道：…”为准）。
 2. 新协议账户上，Build 应用代理是否另有变化：没有官网现场证据。【中】
 3. 已迁移账户在官网实际走哪个接口：需要 HAR。哪边更接近官网现场：【小】
 4. 请求形态 ①②③：没有抓包证据；主用模型有没有能力码 18、Plus 账户有多少，都要等用户核对；③ 原项目自己的文档前后矛盾。
@@ -359,8 +362,8 @@
    - 1.26 最新补丁号，离线查不到；
    - “Go 1.27 标准库是 Unicode 17”是推断【中】；
    - 新的 x/* 会不会把 go 行抬到 1.26【小】。
-8. 号池里实际有没有“没有方法”的模型。原项目说现场遇到过；附 3 第 3 条能查。
-9. 启动载入耗时：附 3 第 2 条能查。
+8. 号池里实际有没有“没有方法”的模型。原项目说现场遇到过；附二第 3 条能查。
+9. 启动载入耗时：附二第 2 条能查。
 10. Drive 授权账户的比例，以及换 token 往返的耗时。它们决定第 2 节第 10 项和 3.4 的价值。
 11. 目录私有副本真实占多少内存：真实目录大小未知。
 12. 第 2 节第 4、7 项的工作量是本次合成估的，因为 frontend_ui 报告被截断。
@@ -369,312 +372,42 @@
 15. `-build` 写代码助手的额度有多大、可选哪些模型：即方案 B 的收益，未知。
 16. 分叉 Build 通道和 Playground 的额度是否独立：分叉 README 说独立，原项目文档说免费账户共用同一模型的每日次数，未核实。
 
-## 附一：Build 只读检查脚本（批 1 会放进 tools/diag_build.sh）
+## 附一：Build 只读检查脚本（已放进 tools/diag_build.sh）
 
 - 只读：不发网络请求，不改配置、记录和账户。
-- 不输出密码、代理凭据、IP 和 API key，邮箱打了码。
-- 在 4 套模拟数据上跑过，跑前跑后文件都没变。60 万条请求记录时只占约 18 MB 内存，几秒跑完。
-- 用 root 跑，还能看到运行中的程序是否有环境变量覆盖了 .env。
+- 不输出密码、代理凭据、IP（含 IPv6）和 API key，邮箱打了码。
+- 在 4 套模拟数据上跑过，跑前跑后文件都没变。60 万条请求记录时峰值内存约 23 MB，几秒跑完。
+- 用 root 跑（或用运行服务的用户跑），才读得到服务写成 0600 的 .env、账本与模型目录缓存，还能看到运行中的程序是否有环境变量覆盖了 .env；运行日志一般谁都能读。读不到 .env 时第 1 段写“无法判断”，其他段读不到时写明，和“找不到”分开写。
 
-把下面整段复制，粘到服务器终端。它会先把脚本写到 `/tmp/build_check.sh`，再到程序目录执行，默认看最近 7 天。想看 14 天，把最后一行改成 `cd /www/wwwroot/Chat2API/build && DAYS=14 bash /tmp/build_check.sh`。
+服务器更新到含批 1 的代码后，在程序目录执行，默认看最近 7 天：
 
 ```bash
-cat > /tmp/build_check.sh <<'BUILD_CHECK_EOF'
-#!/usr/bin/env bash
-# Build 通道只读检查（合成数据试跑过；不改任何配置、记录与账户，不发网络请求，不输出密码、代理凭据、IP 与 API key，邮箱打码）
-# 用法：在程序目录里执行  bash build_check.sh            （默认看最近 7 天）
-#       或              APP=/opt/aistudio2api DAYS=14 bash build_check.sh
-# 读：.env 的白名单项、本机 aistudio2api 进程环境里的同名项（读得到时）、runtime/requests.db（只读打开）、
-#     logs/aistudio2api.log 与 .1 里含 Build 暂停/恢复字样的行、runtime/model-catalogs/ 的 index.json 与 blobs、auth/ 下的账户目录名
-set -u
-APP="${APP:-$(pwd)}"
-DAYS="${DAYS:-7}"
-command -v python3 >/dev/null 2>&1 || { echo "需要 python3"; exit 1; }
-# 本机进程环境里的同名项（与程序一致：非空的进程环境覆盖 .env）：只取白名单键，读不到（非 root）时说明
-PROC_ENV=""
-for p in $(pgrep -x aistudio2api 2>/dev/null); do
-  d="$(readlink "/proc/$p/cwd" 2>/dev/null)" || continue
-  [ "$(readlink -f "$d")" = "$(readlink -f "$APP")" ] || continue
-  if [ -r "/proc/$p/environ" ]; then
-    PROC_ENV="$PROC_ENV$(tr '\0' '\n' < "/proc/$p/environ" | grep -E '^(UPSTREAM_CHANNELS|STREAM_PLAYGROUND_MODELS|WAA_BACKEND|AISTUDIO_AUTH_STATES)=.*[^[:space:]]' | sed "s/^/pid=$p /")
-"
-  else
-    PROC_ENV="${PROC_ENV}pid=$p 进程环境读不到（换 root 执行才能看进程环境是否覆盖 .env）
-"
-  fi
-done
-WORK="$(mktemp -d)" || { echo "建临时目录失败"; exit 1; }
-trap '[ -n "${WORK:-}" ] && [ -d "$WORK" ] && rm -rf -- "$WORK"' EXIT
-APP="$APP" DAYS="$DAYS" PROC_ENV="$PROC_ENV" WORK="$WORK" python3 -I - <<'PY'
-import collections, datetime, json, os, re, shutil, sqlite3, urllib.parse
-
-APP, DAYS, WORK = os.environ["APP"], int(os.environ.get("DAYS") or 7), os.environ["WORK"]
-EMAIL = re.compile(r"([A-Za-z0-9._+-]{1,64})(?:@|%40)([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})")
-SECRETS = [(re.compile(r"AIza[0-9A-Za-z_\-]{16,}"), "AIza***"), (re.compile(r"\bsk-[A-Za-z0-9_\-]{6,}"), "sk-***"),
-           (re.compile(r"ya29\.[0-9A-Za-z_\-.]+"), "ya29.***"), (re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)[^/\s:@]+:[^/\s@]+@[^/\s]*"), r"\1***:***@***"),
-           (re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b"), "<IP>")]
-
-
-def mask(text):
-    text = str(text or "")
-    for pattern, repl in SECRETS:
-        text = pattern.sub(repl, text)
-    return EMAIL.sub(lambda m: m.group(1)[:2] + "***@***", text)
-
-
-def short(text, limit=150):
-    text = re.sub(r"\s+", " ", mask(text)).strip()
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-print("==================== Build 通道只读检查 %s ====================" % datetime.datetime.now().astimezone().strftime("%F %T %z"))
-print("程序目录：%s；统计最近 %d 天" % (mask(APP), DAYS))
-
-# ---------- 1. 配置 ----------
-print("\n== 1. 配置（只列与通道有关的非敏感项）")
-WANTED = ("UPSTREAM_CHANNELS", "STREAM_PLAYGROUND_MODELS", "WAA_BACKEND", "AISTUDIO_AUTH_STATES")
-env = {}
-try:
-    with open(os.path.join(APP, ".env"), encoding="utf-8", errors="replace") as handle:
-        for line in handle:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            if key.startswith("export "):
-                key = key[len("export "):].strip()
-            if key in WANTED:
-                env[key] = value.strip().strip('"').strip("'")
-except OSError as error:
-    print(".env 读不到（%s）" % type(error).__name__)
-for key in WANTED:
-    shown = env.get(key)
-    print("  %s=%s" % (key, mask(shown) if shown is not None else "（.env 没写，按默认值%s）" % (
-        "：playground,build" if key == "UPSTREAM_CHANNELS" else "：camoufox" if key == "WAA_BACKEND" else "")))
-channels = [c.strip().lower() for c in (env.get("UPSTREAM_CHANNELS") or "playground,build").split(",") if c.strip()]
-proc = os.environ.get("PROC_ENV", "").strip()
-if proc:
-    print("  运行中进程的环境（覆盖 .env）：")
-    for line in proc.splitlines():
-        print("    " + mask(line))
-        if "UPSTREAM_CHANNELS=" in line:
-            channels = [c.strip().lower() for c in line.split("UPSTREAM_CHANNELS=", 1)[1].split(",") if c.strip()]
-else:
-    print("  （本机没有找到在这个目录运行的 aistudio2api 进程，或进程环境里没有这几项；管理页保存的设置写在 .env 里）")
-print("  → 生效的上游通道：%s；%s" % (",".join(channels) or "（空）",
-      "启用了 Build 应用代理通道" if "build" in channels else "没有启用 Build 通道，Build 的任何变化都影响不到生成"))
-
-# ---------- 2. 账本 ----------
-print("\n== 2. 请求账本 runtime/requests.db（最近 %d 天）" % DAYS)
-db = os.path.join(APP, "runtime", "requests.db")
-
-
-def open_db(path):
-    if not os.path.isfile(path):
-        return None, "找不到 %s" % path
-    try:
-        uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
-        if not os.path.exists(path + "-wal"):
-            uri += "&immutable=1"
-        conn = sqlite3.connect(uri, uri=True, timeout=15)
-        conn.execute("PRAGMA query_only = ON")
-        conn.execute("SELECT 1 FROM requests LIMIT 1").fetchall()
-        return conn, ""
-    except Exception as error:
-        first = str(error)
-    try:  # 只读打开失败（-shm 没有权限等）时复制到临时目录再读，程序目录不动
-        copy = os.path.join(WORK, "requests.db")
-        shutil.copyfile(path, copy)
-        if os.path.isfile(path + "-wal"):
-            shutil.copyfile(path + "-wal", copy + "-wal")
-        conn = sqlite3.connect(copy, timeout=15)
-        conn.execute("SELECT 1 FROM requests LIMIT 1").fetchall()
-        return conn, "只读打开失败（%s），改读临时副本" % first
-    except Exception as error:
-        return None, "账本读不出：%s；%s" % (first, error)
-
-
-def category(error):
-    text = error or ""
-    if "PROXY_GENERATION_DISABLED" in text:
-        return "PROXY_GENERATION_DISABLED（官网停用 Build 代理生成）"
-    if re.search(r"HTTP 429|RESOURCE_EXHAUSTED|exhausted|quota|额度|冷却", text, re.I):
-        return "429/额度/冷却"
-    if re.search(r"HTTP 403|PERMISSION_DENIED|permission|verify|验证", text, re.I):
-        return "403/权限/验证"
-    if re.search(r"HTTP 5\d\d|Internal error|unavailable", text, re.I):
-        return "上游 5xx"
-    if re.search(r"deadline|timeout|超时", text, re.I):
-        return "超时"
-    if re.search(r"协议|EOF|没有完成的回复|protocol", text, re.I):
-        return "协议/流中断"
-    return "其他"
-
-
-conn, note = open_db(db)
-if conn is None:
-    print(note)
-else:
-    if note:
-        print(note)
-    since = int((datetime.datetime.now().timestamp() - DAYS * 86400) * 1000)
-    cursor = conn.execute("SELECT time, channel, status, state, error, attempts FROM requests WHERE time >= ?", (since,))
-    total, finals, build_states, failed = 0, collections.Counter(), collections.Counter(), collections.Counter()
-    attempt_count, rescued, per_day, accounts, disabled_final = 0, 0, collections.Counter(), set(), 0
-    reasons, texts = collections.Counter(), collections.Counter()
-    for at, channel, status, state, error, raw_attempts in cursor:  # 边读边统计，不把几天的记录一次读进内存
-        if isinstance(error, bytes):
-            error = error.decode("utf-8", "replace")
-        if isinstance(raw_attempts, bytes):
-            raw_attempts = raw_attempts.decode("utf-8", "replace")
-        total += 1
-        finals[channel or "（未选到通道）"] += 1
-        if channel == "build":
-            build_states[(state, status)] += 1
-            if state != "completed" and error:
-                failed[short(error)] += 1
-        if error and "PROXY_GENERATION_DISABLED" in error:
-            disabled_final += 1
-        if not raw_attempts or "build" not in raw_attempts:
-            continue
-        try:
-            items = json.loads(raw_attempts) or []
-        except ValueError:
-            items = []
-        build_items = [a for a in items if isinstance(a, dict) and a.get("channel") == "build"] if isinstance(items, list) else []
-        if build_items and channel == "playground" and state == "completed":
-            rescued += 1
-        for a in build_items:
-            attempt_count += 1
-            accounts.add(a.get("account") or "")
-            per_day[datetime.datetime.fromtimestamp(at / 1000).strftime("%m-%d")] += 1
-            reasons[category(a.get("error"))] += 1
-            texts[short(a.get("error"))] += 1
-    print("请求 %d 个；按最终通道：%s" % (total, "，".join("%s %d" % kv for kv in finals.most_common()) or "无"))
-    if build_states:
-        print("最终走 Build 的 %d 个：%s" % (sum(build_states.values()), "，".join("%s/%s %d" % (state, status, n) for (state, status), n in
-              build_states.most_common())))
-        for text, n in failed.most_common(5):
-            print("  失败 %d 次：%s" % (n, text))
-    print("Build 上失败后换走的尝试 %d 次（涉及 %d 个账户）；其中之后在 Playground 完成的请求 %d 个；最终错误带 PROXY_GENERATION_DISABLED 的请求 %d 个" % (
-        attempt_count, len([a for a in accounts if a]), rescued, disabled_final))
-    if attempt_count:
-        for name, n in reasons.most_common():
-            print("  按原因：%s %d 次" % (name, n))
-        for text, n in texts.most_common(5):
-            print("  原文 %d 次：%s" % (n, text))
-        print("  按天：%s" % "，".join("%s %d" % kv for kv in sorted(per_day.items())))
-    latest = conn.execute("SELECT MAX(time) FROM requests").fetchone()[0]
-    if latest:
-        print("账本最新一条：%s" % datetime.datetime.fromtimestamp(latest / 1000).astimezone().strftime("%F %T %z"))
-    conn.close()
-
-# ---------- 3. 运行日志 ----------
-print("\n== 3. 运行日志里的 Build 暂停与恢复（logs/aistudio2api.log 与 .1）")
-KEYS = (("官网停用了 Build 通道的生成（PROXY_GENERATION_DISABLED），暂停 Build", "暂停"), ("Build 通道的生成已恢复，解除暂停", "恢复"),
-        ("Build 生成暂停中，这次请求作为试探改走 Build", "试探"), ("改走 Playground 重试", "当次改走 Playground"))
-events, seen_files = [], 0
-for name in ("aistudio2api.log.1", "aistudio2api.log"):
-    path = os.path.join(APP, "logs", name)
-    if not os.path.isfile(path):
-        continue
-    seen_files += 1
-    with open(path, "rb") as handle:
-        for raw in handle:
-            if b"Build" not in raw:
-                continue
-            try:
-                item = json.loads(raw)
-            except ValueError:
-                continue
-            message = str(item.get("msg") or "")
-            for key, kind in KEYS:
-                if key in message:
-                    scope = "全部账号" if "范围=全部账号" in message else ("该账号" if "范围=该账号" in message else "")
-                    events.append((str(item.get("time") or ""), kind, scope, mask(item.get("source"))))
-if not seen_files:
-    print("没有运行日志")
-elif not events:
-    print("没有 Build 暂停、恢复与试探的记录（启用了 Build 且没有这些行时，说明这段日志里 Build 没有遇到 PROXY_GENERATION_DISABLED）")
-else:
-    counts = collections.Counter((kind, scope) for _, kind, scope, _ in events)
-    print("、".join("%s%s %d 行" % (kind, "（%s）" % scope if scope else "", n) for (kind, scope), n in sorted(counts.items())))
-    for at, kind, scope, source in [e for e in events if e[1] in ("暂停", "恢复")][-5:]:
-        print("  %s %s%s 来源=%s" % (at[:19], kind, "（%s）" % scope if scope else "", source))
-    last = [e for e in events if e[1] in ("暂停", "恢复")]
-    if last and last[-1][1] == "暂停" and last[-1][2] == "全部账号":
-        print("  → 最近一次是全局暂停、之后没有恢复：Build 现在不接生成，请求都走 Playground（每 30 分钟左右放一个请求去试探）")
-
-# ---------- 4. 模型目录缓存 ----------
-print("\n== 4. 模型目录缓存 runtime/model-catalogs/")
-cat_dir = os.path.join(APP, "runtime", "model-catalogs")
-GEMINI4 = re.compile(r"^(?:models/)?gemini-4(?![0-9])", re.I)
-try:
-    with open(os.path.join(cat_dir, "index.json"), encoding="utf-8") as handle:
-        index = json.load(handle)
-    entries = index.get("accounts") if isinstance(index, dict) and index.get("version") == 1 else None
-    if not isinstance(entries, dict):
-        print("index.json 的版本或格式不认识（version=%s），确认脚本与程序是同一版本" % (index.get("version") if isinstance(index, dict) else "?"))
-except (OSError, ValueError) as error:
-    entries = None
-    print("index.json 读不出（%s）" % type(error).__name__)
-if isinstance(entries, dict):
-    pool = set()
-    for root in (os.environ.get("AISTUDIO_AUTH_STATES") or env.get("AISTUDIO_AUTH_STATES") or "auth").split(","):
-        root = root.strip()
-        path = root if os.path.isabs(root) else os.path.join(APP, root)
-        if os.path.isdir(path):
-            for item in os.scandir(path):
-                if item.is_dir() and any(os.path.isfile(os.path.join(item.path, f)) for f in ("account.json", "storage-state.json")):
-                    pool.add(item.name)
-    live = {k: v for k, v in entries.items() if not pool or k in pool}
-    build_synced = sum(1 for v in live.values() if isinstance(v, dict) and v.get("bs"))
-    build_models = sum(1 for v in live.values() if isinstance(v, dict) and v.get("b"))
-    print("目录缓存里有记录的号池账户 %d 个（账户目录里共 %d 个）；同步过 Build 目录的 %d 个，其中 Build 目录非空的 %d 个" % (len(live), len(pool), build_synced, build_models))
-    blobs = collections.defaultdict(list)
-    for account, value in live.items():
-        if isinstance(value, dict) and value.get("p"):
-            blobs[value["p"]].append(value.get("t"))
-    marked, plain, bad = [], [], 0
-    for key, tiers in blobs.items():
-        try:
-            with open(os.path.join(cat_dir, "blobs", key + ".json"), encoding="utf-8") as handle:
-                raw = json.load(handle).get("raw")
-            rows = raw[0] if isinstance(raw, list) and raw and isinstance(raw[0], list) else None
-        except (OSError, ValueError, AttributeError):
-            rows = None
-        if rows is None:
-            bad += 1
-            continue
-        hit = False
-        for row in rows:
-            if isinstance(row, list) and row and isinstance(row[0], str) and GEMINI4.match(row[0]):
-                f79 = row[78] if len(row) > 78 else None
-                if isinstance(f79, list) and len(f79) > 3 and f79[3] == 2 and f79[2] in (1, True):
-                    hit = True
-        (marked if hit else plain).append((key, tiers))
-    names = {0: "Free", 1: "Pro", 2: "Ultra", 3: "Plus"}
-    print("号池引用的 Playground 目录 %d 份：带 [null,null,1,2] 的 %d 份（共用它们的账户 %d 个），不带的 %d 份（账户 %d 个），读不出的 %d 份" % (
-        len(blobs), len(marked), sum(len(t) for _, t in marked), len(plain), sum(len(t) for _, t in plain), bad))
-    for key, tiers in sorted(marked, key=lambda x: -len(x[1]))[:5]:
-        print("  带标记 %s…：%d 个账户（%s）" % (key[:8], len(tiers), "、".join("%s %d" % (names.get(t, "未知"), n) for t, n in collections.Counter(tiers).most_common())))
-    print("  注：目录按内容共用一份原文，[null,null,1,2] 不改变内容键（探针已证实），带标记只说明号池里出现过被迁移的账户，不能按账户区分；")
-    print("      它说的是 Interaction 迁移（gemini-4 等改走 CreateInteraction），与 Build 应用代理通道、Build 对话新协议都不是一回事")
-PY
-BUILD_CHECK_EOF
-cd /www/wwwroot/Chat2API/build && bash /tmp/build_check.sh
+cd /www/wwwroot/Chat2API/build && bash tools/diag_build.sh            # 最近 7 天
+cd /www/wwwroot/Chat2API/build && DAYS=14 bash tools/diag_build.sh    # 最近 14 天（账本只保留约 90 天）
 ```
 
-结果怎么看：
-- 第 1 段“生效的上游通道”里没有 build：Build 怎么变都和你无关。
-- 有 build，同时满足下面两条，说明 Build 在你这里实际已经停用：
-  - 第 2 段 Build 上的失败几乎都是 `PROXY_GENERATION_DISABLED`；
-  - 第 3 段最后一次是“全局暂停”，之后没有“恢复”。
+- 脚本只读文件，跑它不需要重启。批 1 本身只有脚本与文档：`git reset --hard` 之后可以先跑脚本，再按需要 `./start.sh build`、`./start.sh restart`（同时更新到的程序改动要重启才生效）。
+- 也可以只把 `tools/diag_build.sh` 拷到服务器上，用 `APP=/www/wwwroot/Chat2API/build bash diag_build.sh` 运行。
+- 已经重启过（含重建生成服务）的，暂停状态从头判定，第 3 段多半只能写“启动后已清零”：过十几分钟、有请求经过 Build 之后再跑一次。Build 仍被停用时，10 分钟内 3 个账号遇到就会重新全局暂停。
 
-  这时可以把上游通道改成 `playground`，可改可不改。
-- 有 build，而且最终走 Build 完成的请求不少：Build 对你的账号还能用，保持现状。
+依次输出 4 段：配置（生效的上游通道）、用量账本、运行日志里 Build 的暂停与恢复、模型目录缓存。各段的内容、`APP`、`PYTHON` 等参数见脚本开头的说明与 README 的“官网停用 Build 通道的生成”一节。
+
+结果怎么看：
+- 第 1 段“生效的上游通道”里没有 `build`：Build 怎么变都和你无关。写“读不到 .env，无法判断”时，换 root 再跑。写“服务不接受”时，`UPSTREAM_CHANNELS` 写错了（空、playground 与 build 以外的值或重复），服务启动或重建生成服务时会报错，先按提示改正。
+- 有 `build`，同时满足下面两条，说明 Build 在你这里实际已经停用：
+  - 第 2 段 Build 上失败的尝试几乎都是 `PROXY_GENERATION_DISABLED`；
+  - 第 3 段最后一次是“全局暂停”，或者只剩“试探”（第 3 段数的“试探”是日志里的“Build 生成暂停中，这次请求作为试探改走 Build”，只在全局暂停中写；按账号暂停到期后的试探不写这一行），之后都没有“恢复”，也没有“服务启动”。第 3 段的“→”结论行会写明。
+
+  这时 Playground 能接的请求都在 Playground 完成（只能经 Build 调用的模型返回 503，超过 Playground 输入上限的返回 400）。可以把上游通道改成 `playground`（保存后立即生效），可改可不改：
+  - 好处：省掉每半小时一次的试探；
+  - 代价：之后不再试探，官网恢复 Build 后不会自动用回；只在 Build 目录里的模型（如 `gemini-4-argon`）在改回之前从模型列表消失、用不了；输入超过 Playground 账号上限（如 131072 token）的请求，不再返回写明上限、客户端能压缩上下文后重试的 400（OpenAI 附 `context_length_exceeded`，Anthropic 以 `prompt is too long:` 开头），改为和安全拦截一样的 400（`PROHIBITED_CONTENT`，OpenAI 为 `content_policy_violation`），靠前者自动压缩上下文的客户端会卡住。用这类模型、或客户端常发超长上下文的话，建议不改；
+  - 第 1 段写明 `UPSTREAM_CHANNELS` 来自进程环境时，管理页保存改不了它，要改启动环境。
+- 有 `build`，而且最终走 Build 完成的请求不少：Build 对你的账号还能用，保持现状。
 - 第 4 段“带 [null,null,1,2] 的”多于 0 份：号池里有被 Google 迁移的账户，对应 3.5，和 Build 无关。
+- 第 3 段是按日志推断的，不是现在的状态：
+  - 只读 `.log` 与 `.1`。暂停与恢复只在状态变化时各写一行，全局暂停持续较久时，那一行可能已随日志轮转删掉；试探行只在全局暂停中写，所以只剩试探也算全局暂停；
+  - 暂停状态不持久化，服务重启或重建生成服务后从头判定，所以最后一次暂停之后有“服务启动”时，状态已清零，过十几分钟、有请求经过 Build 之后再跑一次；
+  - 现在是否全局暂停，以 `bash tools/diag_start.sh` 状态段的“Build 通道：…”、管理页“服务配置 → 上游通道”下方或 `GET /api/status` 的 `build_channel` 为准。
 
 ## 附二：其他只读查看
 

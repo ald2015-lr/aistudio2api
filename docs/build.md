@@ -2,6 +2,8 @@
 
 AI Studio 的 Build 应用经官网宿主页调用 MakerSuite 代理 RPC 访问 Gemini API，这部分调用使用与 Playground 分开计算的额度。服务把 Build 作为与 Playground 对等的生成通道：同一账户同时拥有两份额度，生成请求按账户与通道的组合调度。本文定义代理 RPC 的 wire、请求头与 WAA、模型目录与资格、调度与冷却、Gemini API JSON 的逐字段映射、响应解码、错误与额度处理，以及通道的配置与显示。WAA proof 的生成见 [WAA 实现](waa.md)，Playground 的 `GenerateContent` 见 [协议规范](protocol.md)。
 
+本文的 Build 通道即 Build 应用代理（`ProxyStreamedCall`、`ProxyUnaryCall`），与原项目（上游 Mag1cFall/AIStudio2API）v0.3.17 适配的“Build 新协议”不是一回事：后者指 Build 页面右侧的写代码助手（模型名带 `-build`，新协议为 `AppletGenerationService/StreamRunAgentTask`），本服务没有这类模型，那次改动不影响 Playground 与本通道。官网停用经 Build 代理的生成（`PROXY_GENERATION_DISABLED`）时，服务自动暂停 Build、当次请求改走 Playground（见 [协议规范](protocol.md) 的“Build 代理”一节）；本机 Build 实际还在不在用、运行日志里最近是否全局暂停，可以用 `bash tools/diag_build.sh` 只读检查，用法与结果的读法见 README 的[官网停用 Build 通道的生成](../README.md#官网停用-build-通道的生成)；现在是否全局暂停以 `bash tools/diag_start.sh` 的状态段或 `GET /api/status` 的 `build_channel` 为准。
+
 ## 1. 官网机制与通道配置
 
 Build 应用运行在 `*.scf.usercontent.goog` 的 blob 沙箱 iframe 中。宿主页先向 iframe 发送 `bootstrap` 消息与 `MessagePort`，iframe 内的 shim 接管匹配 `https://generativelanguage.googleapis.com/.*`、`https://ai.studio/.*` 与 `applet:.*` 的 `fetch`，再通过端口发送 `fetch`、`websocket_open`、`get_host_url`、`get_model_quota` 等消息。用户选择付费 API key 时，宿主页携带该 key 直连 Gemini API；AIStudio2API 实现无 key 的 MakerSuite 代理分支。

@@ -1567,6 +1567,30 @@ Build 通道响应的每一块都带 `modelVersion`：前面的内容块沿用�
 - **不持久化**：暂停状态只在进程内，服务重启（含重建生成服务）后从头判定，最多再有几个请求在 Build 上遇到这个错误，都会无缝改走 Playground；这比把可能早已恢复的暂停状态带过重启更稳妥
 - 也可以在“服务配置 → 上游通道”去掉 Build（或改 `UPSTREAM_CHANNELS=playground`），保存后立即生效、不需要重启；以后重新勾选 Build 同样立即生效，启动时就缓存过的 Build 模型目录立即可用，没有缓存的账户由后台目录同步逐个补齐（补齐前这些账户只走 Playground）
 
+**一键诊断**：`bash tools/diag_build.sh`（在程序目录下运行，或用 `APP=/path/to/app` 指定程序目录）只读检查 Build 通道在本机的实际情况（本机启用了 Build 通道没有，Build 上的失败是不是几乎都是 `PROXY_GENERATION_DISABLED`，运行日志里最近是不是全局暂停）：
+
+```bash
+bash tools/diag_build.sh                     # 最近 7 天
+DAYS=14 bash tools/diag_build.sh             # 最近 14 天（账本只保留约 90 天，更大时照常查）
+APP=/path/to/app bash tools/diag_build.sh    # 指定程序目录（APP_DIR 同样可用）
+PYTHON=python3.11 bash tools/diag_build.sh   # 指定 Python（3.7 及以上）
+```
+
+- 内容（依次 4 段）：
+  - 第 1 段，本机是否启用 Build 通道：`.env` 与运行中进程环境里的 `UPSTREAM_CHANNELS`（另列 `STREAM_PLAYGROUND_MODELS`、`WAA_BACKEND`、`AISTUDIO_AUTH_STATES`），与服务一致，非空的进程环境变量优先于 `.env`，最后写生效的上游通道
+  - 第 2 段，用量账本最近 `DAYS` 天（默认 7）：最终走 Build 的请求（按结果与状态码）与 Build 上失败的尝试（含请求最终失败、没有再换走的那次；按原因、原文与按天，原因分 `PROXY_GENERATION_DISABLED`、429/额度/冷却、403/权限/验证、上游 5xx、超时、协议/流中断与其他），以及其中多少请求之后在 Playground 完成
+  - 第 3 段，运行日志（`logs/aistudio2api.log` 与 `.1`）：Build 的暂停（该账号、全部账号）、恢复、试探与当次改走 Playground 各几行，最近 5 次暂停、恢复与服务启动（“运行时装配 | 1/3”与 start.sh 的启动分隔行），以及“→”结论行：按日志推断日志末尾时的状态（全局暂停、只剩试探、服务启动后已清零、已恢复、个别账号暂停）
+  - 第 4 段，模型目录缓存：号池里是否出现过被迁移的账户（Playground 目录里 gemini-4 行的 field 79 为 `[null,null,1,2]`），以及同步过 Build 目录的账户数
+- 结果怎么看：
+  - 第 1 段“生效的上游通道”里没有 `build`：Build 怎么变都和本机无关。写“读不到 .env，无法判断”时，用 root 或运行服务的用户重跑；写“服务不接受”时，`UPSTREAM_CHANNELS` 写错了（空、`playground` 与 `build` 以外的值或重复，服务启动或重建生成服务时报错），先按提示改正
+  - 有 `build`，同时第 2 段 Build 上失败的尝试几乎都是 `PROXY_GENERATION_DISABLED`、第 3 段最后一次是“全局暂停”或者只剩“试探”（第 3 段数的“试探”是运行日志里的“Build 生成暂停中，这次请求作为试探改走 Build”，只在全局暂停中写；按账号暂停到期后的试探不写这一行），之后都没有“恢复”，也没有“服务启动”（第 3 段的“→”结论行会写明）：Build 在本机实际已被官网停用。这时 Playground 能接的请求都在 Playground 完成（只能经 Build 调用的模型返回 503，超过 Playground 输入上限的返回 400），服务约每 30 分钟放一个请求去 Build 试探。可以在“服务配置 → 上游通道”去掉 Build（或改 `UPSTREAM_CHANNELS=playground`），保存后立即生效，省掉每半小时一次的试探；代价是之后不再试探，官网恢复 Build 的生成后不会自动用回；只在 Build 目录里的模型（如 `gemini-4-argon`）在重新勾选 Build 之前从模型列表消失、无法调用；输入超过 Playground 账号上限（如 131072 token）的请求不再返回写明上限、客户端可以压缩上下文后重试的 400（OpenAI 附 `context_length_exceeded`，Anthropic 以 `prompt is too long:` 开头），改为与安全拦截相同的 400（`PROHIBITED_CONTENT`，OpenAI 为 `content_policy_violation`，见[错误响应格式](#错误响应格式)），靠前者自动压缩上下文的客户端会卡在这个错误上。可改可不改，不改也不影响 Playground 能接的请求；依赖这类模型、或客户端常发超长上下文时建议保持不变。第 1 段写明 `UPSTREAM_CHANNELS` 来自进程环境时，管理页保存改不了它，要改启动环境
+  - 有 `build`，而且最终走 Build 完成的请求不少：Build 对本机的账户还能用，保持现状
+  - 第 4 段“带 [null,null,1,2] 的”多于 0 份：号池里出现过被 Google 迁移的账户（gemini-4 等），与 Build 无关，说明见上文 `tools/diag_403.sh` 的第 9 段
+  - 第 3 段是按日志推断，不是当前状态：只读 `.log` 与 `.1`；暂停与恢复只在状态变化时各写一行，全局暂停持续较久时那一行可能已随日志轮转删掉（试探行只在全局暂停中写，所以只剩试探也算全局暂停）；暂停状态不持久化，服务重启或重建生成服务后从头判定（所以最后一次暂停之后有“服务启动”时，状态已清零：这时过十几分钟、有请求经过 Build 之后再跑一次，Build 仍被官网停用时，10 分钟内 3 个账号遇到就会重新全局暂停）。脚本只读文件，跑它不需要重启服务：更新代码（`git reset --hard`）后可以先跑脚本，再按需要 `./start.sh build`、`./start.sh restart`。现在是否全局暂停，以 `bash tools/diag_start.sh` 状态段的“Build 通道：…”、管理页“服务配置 → 上游通道”下方或 `GET /api/status` 的 `build_channel` 为准
+- 只读：不发网络请求，不改任何配置、记录与账户；账本以只读方式打开（只读打开失败、或有 `-wal` 而没有 `-shm` 时复制到系统临时目录再读，退出时删除），运行日志只解析含 Build 的行与服务启动的行。不输出密码、代理凭据、IP（含 IPv6）、API key 与令牌，邮箱已打码，进程环境只取上面 4 项的非空值；服务由别的用户（如 root）运行时，要用 root 或运行服务的用户执行才读得到它的 `.env`（服务写成 0600）、账本与模型目录缓存（同样只有属主能读）和进程环境，运行日志一般谁都能读（umask 为 027、077 时 `logs/`、`runtime/` 目录别的用户也进不去）；读不到时各段写明（与“不存在”分开写），第 1 段不下结论
+
+**本服务的 Build 通道与原项目（上游 Mag1cFall/AIStudio2API）v0.3.17 的“Build 新协议”不是一回事**：本服务的 Build 通道是 Build 应用代理（Build 应用经官网宿主页调用 `ProxyStreamedCall`、`ProxyUnaryCall` 访问 Gemini API，见 [Build 通道](docs/build.md)）。原项目 v0.3.17 适配的“Build 新协议”指 Build 页面右侧的写代码助手（模型名带 `-build`，新协议为 `AppletGenerationService/StreamRunAgentTask`），本服务没有这类模型，那次改动不影响本服务的 Playground 与 Build 通道；官网停用 Build 代理生成的情况由上面的自动暂停处理。
+
 ### 拒绝被降级的回复（降级判定）
 
 默认开启（服务配置页"拒绝被上游降级的回复"，修改后立即生效）。请求列表中的模型时（默认只有 `gemini-3.1-pro-preview`，`-nothinking`、`-128` 等别名同样适用），本服务在把正文交给客户端之前判断这次是否被上游换成了其他模型；判定为降级就取消上游请求，按 Google 输入被内容策略拦截（PROHIBITED_CONTENT）的官方措辞返回 HTTP 400：说明为 "Input blocked: The model could not generate output because the input violates Google's Generative AI Prohibited Use policy. If you think this was an error, send feedback. (blockReason: PROHIBITED_CONTENT)"（含官方链接），Gemini 格式的 `status` 为 `INVALID_ARGUMENT`，OpenAI 格式的 `code` 为 `content_policy_violation`，与上游真的拦截时相同。不把降级的内容发给用户，也不换号重试。其他模型不受影响。
