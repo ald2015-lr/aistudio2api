@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/gofrs/flock"
 )
@@ -86,35 +87,76 @@ func accountDirectoryComplete(directory string) bool {
 	return fileExists(filepath.Join(directory, accountConfigName)) && fileExists(filepath.Join(directory, storageStateName))
 }
 
-// clearAccountDirectory 处理新建账户时已经存在、却不是完整账户的同名路径（调用方已确认 accountDirectoryComplete 为假）。
-// 多半是删除账户之后被迟到的写入建了回来（账户文件现在都不再建目录，见 atomicWriteExistingDirFile；旧版本的 SaveConfig 会留下只有
-// account.json 的目录），或外部同步（rsync 整体替换）还没完成。不存在时什么也不做；空目录删掉，之后照常新建（os.Remove 只删空目录：
-// 检查之后又写进了东西时删除失败、报错，不会连带删掉）；目录里有东西、或同名的不是目录时返回 AccountDirectoryLeftoverError，不删除，
-// 只有 account.json 与认证文件其中一个时在 Missing 写明缺的那个；检查之后两个都写好了（外部同步刚好完成）时按已存在的账户报
-// ErrAccountExists。原先这几种情形都到最后改名时才失败，报的是“保存账户目录: rename …: file exists”（os.Rename 不覆盖已有的目录，
-// 空目录也一样），有其中一个文件时报 ErrAccountExists
+// accountDirectoryStepHook 只在测试里赋值（默认 nil，生产路径只多一次判空）：新建账户处理同名路径时，在读取目录（"readdir"）、删除空目录
+// （"remove"）与把临时目录改名到位（"rename"）之前以这一步的名称调用。测试借它在检查与这几步之间确定地换掉同名路径（同一邮箱并发新建的
+// 另一方删掉空目录并改名到位、外部同步写进了文件、换成了文件等），不靠负载与运气
+var accountDirectoryStepHook func(step string)
+
+// clearAccountDirectory 处理新建账户时已经存在、却不是完整账户的同名路径（Create 开头已确认 accountDirectoryComplete 为假；改名失败后
+// 也用它重新判断，见 renameAccountDirectory）。多半是删除账户之后被迟到的写入建了回来（账户文件现在都不再建目录，见
+// atomicWriteExistingDirFile；旧版本的 SaveConfig 会留下只有 account.json 的目录），或外部同步（rsync 整体替换）还没完成。不存在时什么
+// 也不做；空目录删掉，之后照常新建（只删空目录，见 removeEmptyAccountDirectory）；目录里有东西、或同名的不是目录时返回
+// AccountDirectoryLeftoverError，不删除，只有 account.json 与认证文件其中一个时在 Missing 写明缺的那个；检查之后两个都写好了（外部同步
+// 刚好完成）时按已存在的账户报 ErrAccountExists（规则见 inspectAccountDirectory）。原先这几种情形都到最后改名时才失败，报的是“保存账户
+// 目录: rename …: file exists”（os.Rename 不覆盖已有的目录，空目录也一样），有其中一个文件时报 ErrAccountExists。
+// 删除失败多半是检查之后同名路径变了：同一邮箱并发新建的另一方删掉了这个空目录、把建好的账户改名到位（删除报 directory not empty），
+// 外部同步写进了文件，或换成了文件、符号链接（删除报 not a directory）。这时按此刻的状态用同一套规则重新判断一次：完整的账户报
+// ErrAccountExists，残留报 AccountDirectoryLeftoverError，已经不在时照常新建，仍是空目录才是删除本身失败、报错。原先删除失败一律报
+// “删除空的账户目录: remove …: directory not empty”（带服务器上的绝对路径），并发新建的输家偶尔拿不到 ErrAccountExists 或 ErrAccountLeased
 func clearAccountDirectory(id string, directory string) error {
-	info, err := os.Lstat(directory)
-	if errors.Is(err, fs.ErrNotExist) {
+	empty, err := inspectAccountDirectory(id, directory)
+	if err != nil || !empty {
+		return err
+	}
+	if accountDirectoryStepHook != nil {
+		accountDirectoryStepHook("remove")
+	}
+	removeErr := removeEmptyAccountDirectory(directory)
+	if removeErr == nil || errors.Is(removeErr, fs.ErrNotExist) {
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("读取账户目录: %w", err)
+	if empty, err := inspectAccountDirectory(id, directory); err != nil || !empty {
+		return err
 	}
-	if !info.IsDir() {
-		return &AccountDirectoryLeftoverError{ID: id, Directory: directory, NotDirectory: true}
-	}
-	entries, err := os.ReadDir(directory)
-	if errors.Is(err, fs.ErrNotExist) {
-		// Lstat 之后目录被删掉了（同一邮箱并发新建时另一方删掉了这个空目录，或外部同步、手工删除）：与 Lstat 时就不存在一样照常新建，
-		// 之后由发布租约与改名的检查决定谁建成。原先报“读取账户目录: readdirent …: no such file or directory”（带服务器上的绝对路径），
-		// 并发新建的输家拿不到 ErrAccountExists 或 ErrAccountLeased，本来能照常新建的也失败
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("读取账户目录: %w", err)
-	}
-	if len(entries) > 0 {
+	return fmt.Errorf("删除空的账户目录: %w", removeErr)
+}
+
+// inspectAccountDirectory 判断新建账户时同名路径此刻的状态，开头的检查与删除、改名失败后的重新判断都用这一份规则：不存在返回
+// (false, nil)，照常新建；空目录返回 (true, nil)，由调用方删掉后照常新建；account.json 与认证文件都在时返回 ErrAccountExists；同名的
+// 不是目录、目录里有别的东西或只有其中一个账户文件时返回 AccountDirectoryLeftoverError；读取失败时返回错误
+func inspectAccountDirectory(id string, directory string) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		info, err := os.Lstat(directory)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("读取账户目录: %w", err)
+		}
+		if !info.IsDir() {
+			return false, &AccountDirectoryLeftoverError{ID: id, Directory: directory, NotDirectory: true}
+		}
+		if accountDirectoryStepHook != nil {
+			accountDirectoryStepHook("readdir")
+		}
+		entries, err := os.ReadDir(directory)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Lstat 之后目录被删掉了（同一邮箱并发新建时另一方删掉了这个空目录，或外部同步、手工删除）：与 Lstat 时就不存在一样照常新建，
+			// 之后由发布租约与改名的检查决定谁建成。原先报“读取账户目录: readdirent …: no such file or directory”（带服务器上的绝对路径），
+			// 并发新建的输家拿不到 ErrAccountExists 或 ErrAccountLeased，本来能照常新建的也失败
+			return false, nil
+		}
+		if err != nil && attempt == 1 {
+			// Lstat 之后同名路径被换成了文件等（读取报 not a directory）：从 Lstat 起重新判断一次，按同名的不是目录报残留；再失败才是
+			// 读取本身出错。原先报“读取账户目录: open …: not a directory”（带服务器上的绝对路径）
+			continue
+		}
+		if err != nil {
+			return false, fmt.Errorf("读取账户目录: %w", err)
+		}
+		if len(entries) == 0 {
+			return true, nil
+		}
 		names := make([]string, len(entries))
 		for index, entry := range entries {
 			names[index] = entry.Name()
@@ -122,18 +164,51 @@ func clearAccountDirectory(id string, directory string) error {
 		leftover := &AccountDirectoryLeftoverError{ID: id, Directory: directory, Entries: names}
 		switch config, storage := fileExists(filepath.Join(directory, accountConfigName)), fileExists(filepath.Join(directory, storageStateName)); {
 		case config && storage:
-			return fmt.Errorf("%w: %s", ErrAccountExists, id)
+			return false, fmt.Errorf("%w: %s", ErrAccountExists, id)
 		case config:
 			leftover.Missing = storageStateName
 		case storage:
 			leftover.Missing = accountConfigName
 		}
-		return leftover
+		return false, leftover
 	}
-	if err := os.Remove(directory); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("删除空的账户目录: %w", err)
+}
+
+// removeEmptyAccountDirectory 只删除空目录（rmdir）：检查之后目录里又写进了东西时报 directory not empty，同名的被换成了文件或符号链接时
+// 报 not a directory，都不删除，由调用方重新判断。原先用 os.Remove，它先按文件删除，检查之后同名的被换成了文件时会把文件删掉、照常新建
+func removeEmptyAccountDirectory(directory string) error {
+	for {
+		err := syscall.Rmdir(directory)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			return &fs.PathError{Op: "remove", Path: directory, Err: err}
+		}
 	}
-	return nil
+}
+
+// renameAccountDirectory 把写好的临时目录改名为以邮箱命名的账户目录（调用方持有发布租约）。改名失败多半是检查之后同名路径又有了东西：
+// 同一邮箱并发新建的另一方改名完成、已归还发布租约，外部同步刚好完成或写到一半，空的残留目录被建了回来，或换成了文件（os.Rename 不覆盖
+// 已有的目录，空目录也一样）。这时按 clearAccountDirectory 同一套规则重新判断：完整的账户报 ErrAccountExists，残留报
+// AccountDirectoryLeftoverError，空目录删掉、已经不在时再改名一次，仍然失败才报“保存账户目录”。原先只认出完整的账户，其余一律报
+// “保存账户目录: rename …: file exists”（换成文件时是 not a directory），带服务器上的绝对路径
+func renameAccountDirectory(id string, temporary string, directory string) error {
+	for attempt := 1; ; attempt++ {
+		if accountDirectoryStepHook != nil {
+			accountDirectoryStepHook("rename")
+		}
+		err := os.Rename(temporary, directory)
+		if err == nil {
+			return nil
+		}
+		if clearErr := clearAccountDirectory(id, directory); clearErr != nil {
+			return clearErr
+		}
+		if attempt == 2 {
+			return fmt.Errorf("保存账户目录: %w", err)
+		}
+	}
 }
 
 // SetEnabled 不取租约，立即把账户的启用状态写回 account.json 并在账户池生效（管理页启停账户，见 app 的 setAccountEnabled）：

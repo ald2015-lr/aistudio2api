@@ -1080,13 +1080,10 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := os.Rename(temporary, directory); err != nil {
-		// 检查之后同一邮箱的完整账户目录已经建好（并发新建的另一方改名完成、已归还发布租约，或外部同步刚好完成）：与开头的检查一样按已存在的
-		// 账户报 ErrAccountExists。原先报“保存账户目录: rename …: file exists”（os.Rename 不覆盖已有的目录），带服务器上的绝对路径
-		if accountDirectoryComplete(directory) {
-			return nil, nil, errors.Join(fmt.Errorf("%w: %s", ErrAccountExists, id), publishLease.Release())
-		}
-		return nil, nil, errors.Join(fmt.Errorf("保存账户目录: %w", err), publishLease.Release())
+	// 检查之后同名路径又有了东西（并发新建的另一方改名完成、已归还发布租约，外部同步刚好完成等）时按开头同一套规则重新判断：完整的账户报
+	// ErrAccountExists，残留报 AccountDirectoryLeftoverError（见 renameAccountDirectory）
+	if err := renameAccountDirectory(id, temporary, directory); err != nil {
+		return nil, nil, errors.Join(err, publishLease.Release())
 	}
 	if err := validatePersistentAccountFiles(account); err != nil {
 		return nil, nil, errors.Join(err, os.RemoveAll(directory), publishLease.Release())

@@ -458,7 +458,9 @@ func TestCreateRejectsIncompleteAccountDirectory(t *testing.T) {
 // TestConcurrentCreateSameEmail 同一邮箱并发新建（两个浏览器登录窗口、Chrome 导入与浏览器登录撞上），同名的空目录还在：每轮恰好一个
 // 建成，其余只拿到 ErrAccountExists 或 ErrAccountLeased，不拿到带服务器绝对路径的底层错误，不留临时目录，建成的目录是完整的账户。
 // 两种节奏都试：建成的一方一直持有发布租约（输家在发布租约上失败），或建成后立即归还（输家走到改名）。原先检查空目录时另一方刚好把它删掉，
-// 报“读取账户目录: readdirent …: no such file or directory”；输家走到改名时报“保存账户目录: rename …: file exists”
+// 报“读取账户目录: readdirent …: no such file or directory”；输家走到改名时报“保存账户目录: rename …: file exists”；输家看到空目录、
+// 删除之前另一方已删掉空目录并改名到位时报“删除空的账户目录: remove …: directory not empty”（只在负载下偶发，确定的时序见
+// TestCreateRechecksChangedAccountDirectory）
 func TestConcurrentCreateSameEmail(t *testing.T) {
 	const id = "race@example.com"
 	for _, releaseAtOnce := range []bool{false, true} {
@@ -518,6 +520,151 @@ func TestConcurrentCreateSameEmail(t *testing.T) {
 			}
 			assertNoTemporaryAccountDirs(t, root)
 		}
+	}
+}
+
+// TestCreateRechecksChangedAccountDirectory 新建账户检查同名路径之后、读取目录／删除空目录／改名到位之前同名路径被换掉（同一邮箱并发新建的
+// 另一方删掉空目录并把建好的账户改名到位、外部同步写进了文件或刚好完成、空的残留目录被建了回来、换成了文件）：按此刻的状态用检查的同一套
+// 规则重新判断——完整的账户报 ErrAccountExists，残留报 AccountDirectoryLeftoverError、不删除，已经不在或是空目录时照常新建；不报带服务器
+// 绝对路径的底层错误，不留临时目录，失败时归还发布租约；改名本身失败（临时目录不见了）时只再试一次，报“保存账户目录”。经
+// accountDirectoryStepHook 在这几步之前换掉同名路径，不靠负载与运气。原先删除空目录之前另一方已改名到位时报“删除空的账户目录: remove …:
+// directory not empty”（TestConcurrentCreateSameEmail 在负载下偶发失败），换成文件时把文件删掉后照常新建；读取之前换成文件时报“读取账户
+// 目录: open …: not a directory”；改名之前换成残留、空目录或文件时报“保存账户目录: rename …”
+func TestCreateRechecksChangedAccountDirectory(t *testing.T) {
+	const id = "race@example.com"
+	const (
+		otherAccount  = "另一方建好的账户" // 另一方用 Create 删掉空目录、建好并改名到位，持有发布租约到本方返回
+		synced        = "外部同步完成"   // account.json 与认证文件都在
+		partial       = "外部同步写到一半" // 只有 account.json
+		removed       = "目录被删掉"
+		emptied       = "空目录被建了回来"
+		replaced      = "换成了文件"
+		temporaryGone = "临时目录不见了"
+	)
+	for _, test := range []struct {
+		step   string
+		change string
+	}{
+		{"readdir", otherAccount}, {"readdir", partial}, {"readdir", removed}, {"readdir", replaced},
+		{"remove", otherAccount}, {"remove", partial}, {"remove", removed}, {"remove", replaced},
+		{"rename", synced}, {"rename", partial}, {"rename", emptied}, {"rename", replaced}, {"rename", temporaryGone},
+	} {
+		t.Run(test.step+"之前"+test.change, func(t *testing.T) {
+			root := t.TempDir()
+			directory := filepath.Join(root, id)
+			if err := os.Mkdir(directory, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			store := NewAccountStore(root)
+			var other *AccountPublishLease
+			calls := make(map[string]int)
+			t.Cleanup(func() { accountDirectoryStepHook = nil })
+			accountDirectoryStepHook = func(step string) {
+				calls[step]++
+				if step != test.step || calls[step] != 1 {
+					return
+				}
+				var err error
+				switch test.change {
+				case otherAccount:
+					_, other, err = store.Create(DefaultAccountConfig(id), testStorageState("OTHER"))
+				case synced, partial:
+					files := []string{accountConfigName}
+					if test.change == synced {
+						files = append(files, storageStateName)
+					}
+					err = os.MkdirAll(directory, 0o700)
+					for _, file := range files {
+						err = errors.Join(err, os.WriteFile(filepath.Join(directory, file), []byte("{}\n"), 0o600))
+					}
+				case removed:
+					err = os.Remove(directory)
+				case emptied:
+					err = os.Mkdir(directory, 0o700)
+				case replaced:
+					if err = os.Remove(directory); errors.Is(err, fs.ErrNotExist) {
+						err = nil
+					}
+					err = errors.Join(err, os.WriteFile(directory, []byte("x"), 0o600))
+				case temporaryGone:
+					temporaries, _ := filepath.Glob(filepath.Join(root, ".account-*.tmp"))
+					if len(temporaries) != 1 {
+						t.Fatalf("应有一个临时目录，得到 %v", temporaries)
+					}
+					err = os.RemoveAll(temporaries[0])
+				}
+				if err != nil {
+					t.Fatalf("换掉同名路径失败：%v", err)
+				}
+			}
+			account, publish, err := store.Create(DefaultAccountConfig(id), testStorageState("NEW"))
+			accountDirectoryStepHook = nil
+			if calls[test.step] == 0 {
+				t.Fatalf("没有走到 %s 这一步", test.step)
+			}
+			var leftover *AccountDirectoryLeftoverError
+			switch test.change {
+			case otherAccount, synced:
+				if account != nil || publish != nil || !errors.Is(err, ErrAccountExists) {
+					t.Fatalf("应返回 ErrAccountExists，得到 %v", err)
+				}
+				if !accountDirectoryComplete(directory) {
+					t.Fatal("已存在的账户目录不应被改动")
+				}
+				if test.change == otherAccount {
+					if value := diskSAPISID(t, filepath.Join(directory, storageStateName)); value != "OTHER" {
+						t.Fatalf("另一方的认证文件 = %q", value)
+					}
+				}
+			case partial:
+				if account != nil || publish != nil || !errors.As(err, &leftover) || leftover.Missing != storageStateName ||
+					strings.Join(leftover.Entries, ",") != accountConfigName {
+					t.Fatalf("应返回缺认证文件的 AccountDirectoryLeftoverError，得到 %v", err)
+				}
+				if entries, err := os.ReadDir(directory); err != nil || len(entries) != 1 {
+					t.Fatalf("残留不应被删除：%v（%v）", entries, err)
+				}
+			case replaced:
+				if account != nil || publish != nil || !errors.As(err, &leftover) || !leftover.NotDirectory {
+					t.Fatalf("应返回同名的不是目录的 AccountDirectoryLeftoverError，得到 %v", err)
+				}
+				if data, err := os.ReadFile(directory); err != nil || string(data) != "x" {
+					t.Fatalf("同名的文件不应被删除：%q（%v）", data, err)
+				}
+			case removed, emptied:
+				if err != nil || account == nil || publish == nil {
+					t.Fatalf("应照常新建，得到 %v", err)
+				}
+				if err := publish.Release(); err != nil {
+					t.Fatal(err)
+				}
+				if value := diskSAPISID(t, account.StoragePath); account.Directory != directory || value != "NEW" {
+					t.Fatalf("新账户目录 %s、认证文件 %q", account.Directory, value)
+				}
+			case temporaryGone:
+				if account != nil || publish != nil || errors.Is(err, ErrAccountExists) || errors.As(err, &leftover) ||
+					!errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "保存账户目录: rename ") {
+					t.Fatalf("改名本身失败时应报“保存账户目录”，得到 %v", err)
+				}
+				if calls["rename"] != 2 {
+					t.Fatalf("改名本身失败时应只再试一次，改名了 %d 次", calls["rename"])
+				}
+			}
+			if other != nil {
+				if err := other.Release(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertNoTemporaryAccountDirs(t, root)
+			// 失败时也归还了发布租约：同一账户的租约可以再次取得
+			lock, _, err := acquireAccountFileLease(filepath.Join(directory, storageStateName))
+			if err != nil {
+				t.Fatalf("发布租约没有归还：%v", err)
+			}
+			if err := lock.Unlock(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
