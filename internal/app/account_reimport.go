@@ -28,8 +28,9 @@ var chromeDiscover = chromeauth.Discover
 
 // errAccountExists 返回添加的账户已经存在、没有重复添加的错误（409 account_exists），消息带账户邮箱。loaded 为账户已在号池中
 // （浏览器添加时登录的是已有账户）：按它的状态处理，需要登录时用“重新登录”（账户行只对需要登录的启用账户显示这个按钮），
-// 停用的先启用，其他状态不需要再添加；否则是同邮箱的账户目录已在 auth 目录下、还没被目录扫描载入（store.Create 遇到已有账户文件，
-// 浏览器添加与 Chrome 导入新账号都会遇到），它不在账户列表里，等目录扫描载入。原先一律提示“对该账户使用重新登录”，
+// 停用的先启用，其他状态不需要再添加；否则是同邮箱的账户目录已在 auth 目录下、还没被目录扫描载入（store.Create 遇到 account.json 与
+// 认证文件都在的完整账户目录，浏览器添加与 Chrome 导入新账号都会遇到），它不在账户列表里，等目录扫描载入。只有其中一个文件的不完整目录
+// 目录扫描载入不了，store.Create 按残留报 409 account_directory_leftover（见 aistudio.AccountDirectoryLeftoverError），不走这里。原先一律提示“对该账户使用重新登录”，
 // 多数状态下列表里没有这个按钮。管理页从消息里取出邮箱，按列表里该账户的状态显示本地化文案（见 AccountsPanel.vue 的 accountExistsNotice）
 func errAccountExists(accountID string, loaded bool) error {
 	accountID = strings.TrimSpace(accountID)

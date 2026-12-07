@@ -269,3 +269,25 @@ func TestMissingModelProbeFromLeaseSelection(t *testing.T) {
 		t.Fatal("读到之后新模型应在目录里，客户端重试可用")
 	}
 }
+
+// TestMissingModelProbeSkipsSuffixedListedModel 目录里有的模型带思考等级后缀、-nothinking、long- 前缀等写法在选号时按目录里没有失败
+// （协议层只给模型列表里的模型解析这些写法，没有方法等不在模型列表里的目录模型带后缀请求时原样走到选号）：去掉后的模型名在目录里，
+// 读了目录也不会多出这个名字，不读；去掉后仍不在目录里的照常读
+func TestMissingModelProbeSkipsSuffixedListedModel(t *testing.T) {
+	env, catalog, _ := newProbeTestEnv(t)
+	for _, name := range []string{"alpha-high", "models/alpha-low", "long-alpha", "alpha-nothinking", "long-alpha-xhigh"} {
+		env.service.noteMissingModel(missingSelection(name), fmt.Errorf("%w: 模型 %s", aistudio.ErrModelNotFound, name))
+		env.syncer.waitProbe()
+		if reads := catalog.readAccounts(); len(reads) != 0 {
+			t.Fatalf("%s 去掉后缀后的 alpha 在目录里，不应读目录，实际读了 %v", name, reads)
+		}
+	}
+	if lines := probeLogLines(env.service); len(lines) != 0 {
+		t.Fatalf("不应写读目录日志：%+v", lines)
+	}
+	env.service.noteMissingModel(missingSelection("gamma-high"), fmt.Errorf("%w: 模型 gamma-high", aistudio.ErrModelNotFound))
+	env.syncer.waitProbe()
+	if reads := catalog.readAccounts(); len(reads) == 0 {
+		t.Fatal("去掉后缀后仍不在目录里的模型名应照常读目录")
+	}
+}

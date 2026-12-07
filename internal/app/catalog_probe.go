@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
 // 新模型上线时立即读目录（限频版）：目录 24 小时（±10%）刷新一轮，官网上线新模型后最长约 26 小时才出现在全部账户，
@@ -37,7 +38,9 @@ type missingModelProbe struct {
 }
 
 // noteMissingModel 在选号以“目录中没有请求模型”失败后调用：只有号池里确实没有账户列出这个模型时（不是方法或能力不支持）
-// 才交给调度器限频地读目录
+// 才交给调度器限频地读目录。带思考等级后缀、long- 前缀等写法（见 api.RequestModelBases）去掉后的模型名已在目录里时也不读：
+// 协议层只给模型列表里的模型解析这些写法，模型列表不列的目录模型（没有方法的、只在其他号池可用的）带后缀请求时原样走到选号，
+// 读了目录也不会多出这个名字。new-api 缓存了旧模型列表里的后缀写法时，原先每个这样的名字都会触发读目录
 func (service *trackedService) noteMissingModel(selection aistudio.AccountSelection, err error) {
 	if service == nil || service.catalogSync == nil || !errors.Is(err, aistudio.ErrModelNotFound) {
 		return
@@ -45,6 +48,11 @@ func (service *trackedService) noteMissingModel(selection aistudio.AccountSelect
 	modelID := strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
 	if modelID == "" || service.pool.ModelListedIn(selection.Pool, modelID) {
 		return
+	}
+	for _, base := range api.RequestModelBases(modelID) {
+		if base != modelID && service.pool.ModelListedIn(selection.Pool, base) {
+			return
+		}
 	}
 	service.catalogSync.probeMissingModel(modelID, selection.Pool)
 }

@@ -162,7 +162,8 @@ func readStudioKeyFile(directory string) (studioKeyFile, bool, error) {
 }
 
 // writeStudioKeyFile 以 0600 原子写入记录：内存里新建的（版本 0）与没有 Key 的记录写成 studioKeyVersion；读出来的带 Key 的记录保留原来的
-// 版本（旧版本没有核对过的 Key 不会因为改写记录就算核对过）
+// 版本（旧版本没有核对过的 Key 不会因为改写记录就算核对过）。directory 是账户目录：已被删除时报错，不把目录建回来
+// （获取 Key 结束、归还租约之后才写记录，账户可能刚好被删除）
 func writeStudioKeyFile(directory string, record studioKeyFile) error {
 	if record.Version <= 0 || record.Key == "" {
 		record.Version = studioKeyVersion
@@ -171,7 +172,7 @@ func writeStudioKeyFile(directory string, record studioKeyFile) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(directory, studioKeyFileName), append(data, '\n'), 0o600)
+	return writeExistingDirFileAtomic(filepath.Join(directory, studioKeyFileName), append(data, '\n'), 0o600)
 }
 
 // studioKeyView 把记录转成列表项（不含完整 Key）；verdict 为记录里的 Key 是否作废（见 studioKeyJob.invalidFor）。作废的 Key 列为

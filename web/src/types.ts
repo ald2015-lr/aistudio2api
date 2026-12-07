@@ -886,7 +886,12 @@ export interface Model {
   channels?: UpstreamChannel[]
   // build_unary 为真表示模型需要订阅权益，在 Build 通道只能一次性返回整段回复
   build_unary?: boolean
+  // unavailable 为本服务调用不了模型的原因（只在管理目录里有）：paid_api_key 为只对付费 API key 开放，no_methods 为上游没有提供
+  // 任何方法；这类模型没有 channels，不在公开 API 的模型列表里
+  unavailable?: ModelUnavailableReason
 }
+
+export type ModelUnavailableReason = 'paid_api_key' | 'no_methods'
 
 export type UpstreamChannel = 'playground' | 'build'
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 )
 
@@ -130,6 +131,30 @@ func (c *Client) applyBenefitTier(method string, accountID string, header http.H
 	if value := tier.HeaderValue(); value != "" {
 		header.Set("X-AIStudio-G1-Tier", value)
 	}
+}
+
+const (
+	// ModelUnavailablePaidKey 表示模型只对付费 API key 开放（access_modes 非空且取值都是 1）：本服务以账户登录调用，任何订阅权益都调用不了
+	ModelUnavailablePaidKey = "paid_api_key"
+	// ModelUnavailableNoMethods 表示上游没有为模型提供任何调用方法
+	ModelUnavailableNoMethods = "no_methods"
+)
+
+// modelUnavailableReason 返回模型调用不了的原因（ModelUnavailablePaidKey 或 ModelUnavailableNoMethods），看不出原因时为空。
+// 参照原项目 Mag1cFall/AIStudio2API 5deae85；access_modes 含 1 以外取值的模型不在这里判断，照常按权益（见 modelAllowedByTier）。
+// 只给管理目录标注原因（见 CatalogModels）：传入的是各账户目录合并后的条目（方法与访问模式取并集，见 mergeModelSets），号池里没有账户能
+// 调用这个模型时据此说明为什么。能不能调用、进不进各号池的模型列表（GET /v1/models、/pro、/ultra、补充池合并与 MODEL_FALLBACKS 的目标）
+// 不看这里，按各账户自己的目录与启用的通道判断（见 callableChannelsInLocked）：合并条目代替不了逐个账户的判断，各账户目录对同一模型的
+// 访问模式不一致（一个不限、一个只限付费 key）时并集为 [1]，Playground 目录没有方法的模型也可能由 Build 目录声明 generateContent。
+// 直接请求调用不了的模型时选号与对外错误不变
+func modelUnavailableReason(model Model) string {
+	switch {
+	case len(model.AccessModes) > 0 && !slices.ContainsFunc(model.AccessModes, func(mode int64) bool { return mode != 1 }):
+		return ModelUnavailablePaidKey
+	case len(model.Methods) == 0:
+		return ModelUnavailableNoMethods
+	}
+	return ""
 }
 
 func modelAllowedByTier(model Model, tier BenefitTier) bool {

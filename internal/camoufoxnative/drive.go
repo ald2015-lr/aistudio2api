@@ -17,10 +17,13 @@ const accessTokenPath = "/$rpc/google.internal.alkali.applications.makersuite.v1
 // driveConsentTimeout 为一次 Drive 授权流程的最长耗时
 const driveConsentTimeout = 3 * time.Minute
 
-// driveAccessButtonExpression 返回 History 页未被遮挡的 Allow Drive access 按钮
-const driveAccessButtonExpression = `[...document.querySelectorAll('button[aria-label="Allow Drive access"]')].find(button => {
+// driveAccessButtonExpression 返回 Drive 授权的确认按钮：授权对话框（ms-auth-request-dialog）操作区里不是 borderless 样式（取消）
+// 的按钮，按页面结构找、与界面语言无关；兼容旧版 History 页英文 aria-label 的 Allow Drive access。只取宽高都大于 0、中心点没被
+// 别的元素遮住的第一个（按文档顺序）。原先只认英文 aria-label，中文等界面一个都找不到，Drive 这一步等满 driveConsentTimeout 后失败
+// （选择器与可见判断同上游 5deae85；点击仍由 clickWhenPresent 用真实指针动作完成）
+const driveAccessButtonExpression = `[...document.querySelectorAll('ms-auth-request-dialog mat-dialog-actions button:not([variant="borderless"]), button[aria-label="Allow Drive access"]')].find(button => {
   const box = button.getBoundingClientRect();
-  return button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
+  return box.width > 0 && box.height > 0 && button.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
 }) || null`
 
 // driveApproveExpression 返回 OAuth 同意页的 Allow 按钮

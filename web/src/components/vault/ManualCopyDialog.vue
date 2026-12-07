@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from '@/i18n'
+import { vOverlayClose } from '@/overlay'
 import { closeManualCopy, manualCopy } from '@/vault'
 import UiIcon from '../UiIcon.vue'
 
@@ -42,13 +43,13 @@ onBeforeUnmount(() => window.clearTimeout(idleTimer))
   <Transition name="dialog">
     <div
       v-if="manualCopy.open"
+      v-overlay-close="closeManualCopy"
       class="modal-overlay"
       style="z-index: 55"
       role="dialog"
       aria-modal="true"
       :aria-label="t('vault.manualCopyTitle')"
       data-testid="vault-manual-copy"
-      @click.self="closeManualCopy"
       @keydown.esc="closeManualCopy"
       @pointermove="armIdle"
       @keydown="armIdle"

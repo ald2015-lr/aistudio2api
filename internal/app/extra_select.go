@@ -104,18 +104,22 @@ func extraPlanFrom(ctx context.Context) *extraPlan {
 	return plan
 }
 
-// ownModelLocked 判断本路由的号池原本就提供这个模型（与 /v1/models 同口径）；调用方持有 plan.mu
+// ownModelLocked 判断本路由的号池原本就提供这个模型（与 /v1/models 同口径：按生成请求判断，见 aistudio.ModelGenerationServableIn）；
+// 调用方持有 plan.mu。原先不限方法判断：本路由账户的目录列出、却没有账户能生成的模型（Playground 没有方法、只有补充池账户的 Build 能生成，
+// 或只有 countTokens）也算本路由提供，不按只能由补充池服务借用，默认地址的模型列表合并补充池列出了它，请求却以模型不存在（404）结束
 func (plan *extraPlan) ownModelLocked() bool {
 	if !plan.ownKnown {
-		plan.own, plan.ownKnown = plan.service.pool.ModelServableIn(plan.scope, plan.modelID), true
+		plan.own, plan.ownKnown = plan.service.pool.ModelGenerationServableIn(plan.scope, plan.modelID), true
 	}
 	return plan.own
 }
 
-// extraModelLocked 判断补充池的号池（按补充池的权益掩码）提供这个模型；调用方持有 plan.mu
+// extraModelLocked 判断补充池的号池（按补充池的权益掩码）提供这个模型，与 ownModelLocked 同口径；调用方持有 plan.mu。补充池账户的目录
+// 列出、却没有账户能生成的模型不在补充池的列表里，不按只能由补充池服务处理：与没有补充池时一样按模型不存在（404）返回，原先按“模型在列、
+// 此刻借不到”返回 503
 func (plan *extraPlan) extraModelLocked() bool {
 	if !plan.extraKnown {
-		plan.extraModel, plan.extraKnown = plan.service.pool.ModelServableIn(aistudio.PoolScopeExtra, plan.modelID), true
+		plan.extraModel, plan.extraKnown = plan.service.pool.ModelGenerationServableIn(aistudio.PoolScopeExtra, plan.modelID), true
 	}
 	return plan.extraModel
 }
@@ -735,7 +739,9 @@ func (service *trackedService) extraDefaultPaidFor(ctx context.Context) bool {
 	return live.Enabled && live.DefaultPaid
 }
 
-// extraOnlyModel 判断默认地址上的模型只能由补充池服务：本路由的号池不提供、补充池的号池提供（count_tokens 据此借用补充池）
+// extraOnlyModel 判断默认地址上的模型只能由补充池服务：本路由的号池不提供、补充池的号池提供（count_tokens 据此借用补充池）。
+// count_tokens 不是生成请求，按不限方法的 ModelServableIn 判断（本路由账户的目录只有 countTokens 的模型照常由本路由计数），
+// 不按生成借用的 ModelGenerationServableIn
 func (service *trackedService) extraOnlyModel(ctx context.Context, model string) bool {
 	if !service.extraDefaultPaidFor(ctx) {
 		return false

@@ -283,12 +283,23 @@ func InteractionInlineImage(part Part) bool {
 
 // InteractionInlineImageMIME 返回 InteractionInlineImage 为真的图片按文件头识别出的标准 MIME（image/png、image/jpeg、image/webp、
 // image/heic、image/heif、image/bmp、image/tiff），不是这类图片时 ok 为 false。客户端或中转标错类型的（声明为 image/svg+xml 而数据是
-// PNG、image/jpg 一类别名等）按实际格式取：Playground 与 Build 把 inline data 的 MIME 原样发给官网，标错的类型会被拒绝
+// PNG、image/jpg 一类别名等）按实际格式取：Playground 与 Build 把 inline data 的 MIME 原样发给官网，标错的类型会被拒绝。
+// 结果与先判断 InteractionInlineImage 再取格式相同，只识别一次格式（解析 MIME 有分配，模型历史整理对每个内联媒体都要调用）
 func InteractionInlineImageMIME(part Part) (string, bool) {
-	if !InteractionInlineImage(part) {
+	if part.InlineData == nil {
 		return "", false
 	}
-	return interactionImageInputMIME[imageFormatOf(part.InlineData)].mime, true
+	format := imageFormatOf(part.InlineData)
+	if _, inline := interactionImageInputEnum[format]; !inline {
+		return "", false
+	}
+	return interactionImageInputMIME[format].mime, true
+}
+
+// InlineGIF 判断 part 是按文件头识别的 GIF 内联图片（MIME 为 image/* 或未声明类型，数据以 GIF87a、GIF89a 开头，见 imageFormatOf）。
+// 协议层整理模型历史里的内联媒体时 GIF 原样保留（见 api 层 dropModelHistoryMedia）
+func InlineGIF(part Part) bool {
+	return part.InlineData != nil && imageFormatOf(part.InlineData) == interactionGIF
 }
 
 // InteractionDriveMedia 判断 part 是 Interaction 模型要先上传到账号 Drive 再以文件引用发送的内联附件：视频、音频、PDF 等其他文件，

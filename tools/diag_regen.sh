@@ -669,10 +669,13 @@ def load_bodies(connection, ids):
     for index in range(0, len(wanted), 500):
         chunk = wanted[index:index + 500]
         marks = ",".join("?" * len(chunk))
+        # 正文按 BLOB 读出、再按 UTF-8 解码（坏字节换成 U+FFFD）：旧版本截断正文时会切坏末尾的多字节字符，客户端也可能发来非法 UTF-8，
+        # 按 TEXT 读时 sqlite3 解码失败、整批抛错，调用处吞掉错误后当作没有正文，正文指纹与流式判断整段静默失效
         for rid, request, request_size, response, response_size in connection.execute(
-                f"SELECT id, request, request_size, response, response_size FROM bodies WHERE id IN ({marks})", chunk):
-            result[rid] = {"request": request or "", "request_size": request_size or 0,
-                           "response": response or "", "response_size": response_size or 0}
+                f"SELECT id, CAST(request AS BLOB), request_size, CAST(response AS BLOB), response_size FROM bodies WHERE id IN ({marks})",
+                chunk):
+            result[rid] = {"request": (request or b"").decode("utf-8", "replace"), "request_size": request_size or 0,
+                           "response": (response or b"").decode("utf-8", "replace"), "response_size": response_size or 0}
     return result, total
 
 

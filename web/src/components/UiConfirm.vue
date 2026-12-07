@@ -2,6 +2,7 @@
 import { nextTick, ref, watch } from 'vue'
 import { confirmState, settleConfirm } from '@/confirm'
 import { useI18n } from '@/i18n'
+import { vOverlayClose } from '@/overlay'
 
 const { t } = useI18n()
 const cancelButton = ref<HTMLButtonElement>()
@@ -20,10 +21,10 @@ watch(
   <Transition name="dialog">
     <div
       v-if="confirmState.open"
+      v-overlay-close="() => settleConfirm(false)"
       class="modal-overlay"
       role="alertdialog"
       aria-modal="true"
-      @click.self="settleConfirm(false)"
       @keydown.esc="settleConfirm(false)"
     >
       <div

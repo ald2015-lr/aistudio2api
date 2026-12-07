@@ -541,3 +541,82 @@ func TestGeminiEmptyThoughtSignatureInput(t *testing.T) {
 		t.Fatalf("模型轮 parts %+v，期望 %+v", got, want)
 	}
 }
+
+// TestGeminiGroundingEmptyChunkIndicesOmitted Gemini 输出的 groundingSupports 里没有来源下标的条目（上游没给，或给了空数组）
+// 省略 groundingChunkIndices，不再输出 null 或 []，与官方 API 省略空的 repeated 字段一致；有下标的照常输出。非流式、SSE 流式与
+// JSON 数组流式三种写法相同
+func TestGeminiGroundingEmptyChunkIndicesOmitted(t *testing.T) {
+	events := []aistudio.Event{
+		{Kind: aistudio.EventText, Text: "Hello world"},
+		{Kind: aistudio.EventGrounding, Grounding: &aistudio.GroundingMetadata{
+			Chunks: []aistudio.GroundingChunk{{Source: "web", URI: "https://example.com/a", Title: "A"}},
+			Supports: []aistudio.GroundingSupport{
+				{Segment: aistudio.GroundingSegment{EndIndex: 5, Text: "Hello"}},
+				{Segment: aistudio.GroundingSegment{StartIndex: 6, EndIndex: 11, Text: "world"}, ChunkIndices: []int{}},
+				{Segment: aistudio.GroundingSegment{EndIndex: 11, Text: "Hello world"}, ChunkIndices: []int{0}, ConfidenceScores: []float64{0.9}},
+			},
+		}},
+		{Kind: aistudio.EventFinish, FinishReason: "stop"},
+	}
+	body := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	for _, path := range []string{
+		"/v1beta/models/test-model:generateContent",
+		"/v1beta/models/test-model:streamGenerateContent?alt=sse",
+		"/v1beta/models/test-model:streamGenerateContent",
+	} {
+		handler := NewHandler(&scriptedService{events: events}, Config{APIKey: "sk-test"})
+		recorder := postJSON(t, handler, path, body, nil)
+		raw := recorder.Body.String()
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("%s: status=%d body=%s", path, recorder.Code, raw)
+		}
+		if strings.Contains(raw, `"groundingChunkIndices":null`) || strings.Contains(raw, `"groundingChunkIndices":[]`) {
+			t.Fatalf("%s: 空的 groundingChunkIndices 不应输出：%s", path, raw)
+		}
+		var chunks []map[string]json.RawMessage
+		switch {
+		case strings.HasSuffix(path, ":generateContent"):
+			var response map[string]json.RawMessage
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+				t.Fatalf("%s: 响应无法解析: %v %s", path, err, raw)
+			}
+			chunks = append(chunks, response)
+		case strings.HasSuffix(path, "?alt=sse"):
+			for _, frame := range strings.Split(raw, "\n\n") {
+				if data, ok := strings.CutPrefix(strings.TrimSpace(frame), "data: "); ok {
+					var chunk map[string]json.RawMessage
+					if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+						t.Fatalf("%s: SSE 帧无法解析: %v %s", path, err, data)
+					}
+					chunks = append(chunks, chunk)
+				}
+			}
+		default:
+			if err := json.Unmarshal(recorder.Body.Bytes(), &chunks); err != nil {
+				t.Fatalf("%s: JSON 数组无法解析: %v %s", path, err, raw)
+			}
+		}
+		var supports []map[string]json.RawMessage
+		for _, chunk := range chunks {
+			var candidates []struct {
+				GroundingMetadata *struct {
+					GroundingSupports []map[string]json.RawMessage `json:"groundingSupports"`
+				} `json:"groundingMetadata"`
+			}
+			if err := json.Unmarshal(chunk["candidates"], &candidates); err == nil && len(candidates) > 0 && candidates[0].GroundingMetadata != nil {
+				supports = append(supports, candidates[0].GroundingMetadata.GroundingSupports...)
+			}
+		}
+		if len(supports) != 3 {
+			t.Fatalf("%s: groundingSupports 共 %d 条，期望 3：%s", path, len(supports), raw)
+		}
+		for index, support := range supports[:2] {
+			if _, ok := support["groundingChunkIndices"]; ok || support["segment"] == nil {
+				t.Fatalf("%s: 第 %d 条没有来源下标，应只有 segment、不带 groundingChunkIndices：%v", path, index, support)
+			}
+		}
+		if indices := string(supports[2]["groundingChunkIndices"]); indices != "[0]" || string(supports[2]["confidenceScores"]) != "[0.9]" {
+			t.Fatalf("%s: 有来源下标的条目 groundingChunkIndices=%s confidenceScores=%s", path, indices, supports[2]["confidenceScores"])
+		}
+	}
+}

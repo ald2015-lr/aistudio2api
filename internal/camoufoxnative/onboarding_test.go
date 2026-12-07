@@ -22,7 +22,8 @@ import (
 // fakeOnboardingDOMLib 为 node 里执行首次使用页表达式的最小 DOM 替身：元素带属性、文字、可见性（hidden 属性与 style 里的
 // display:none 为 display:none，display:contents 的元素自己 checkVisibility 为假，style 里的 visibility 往下继承）、
 // getComputedStyle（只有 display 与 visibility）、位置
-// （rect，没有时为零尺寸）、事件与一个只支持标签、类、属性（=、*=）、:disabled 与后代组合的选择器引擎；勾选框 click 时切换状态
+// （rect，没有时为零尺寸）、contains、document.elementFromPoint（命中测试见 elementAt）、事件与一个只支持标签、类、属性（=、*=，
+// 引号里的值可带空格与逗号）、:disabled、:not(单个复合选择器) 与后代组合的选择器引擎；勾选框 click 时切换状态
 // 并派发 click、input、change。被点击的元素记在 clicks（data-name）。文字是文本节点（nodeType 3、data）；textContent 与 innerText
 // 默认在子节点之间补一个空格，gluedText 为真时照真实浏览器：textContent 直接相连，innerText 只在块级元素（常见块级标签、style 里
 // display 为 block/flex/grid、flex 容器的子元素）前后换行，相邻的行内元素直接相连（Angular 去掉了模板里只含空白的文本节点时就是这样）
@@ -42,8 +43,30 @@ class TextNode {
   get textContent() { return this.data; }
   get innerText() { return this.data; }
 }
+// splitSelector 按 separator（逗号或空白）切开选择器，引号、方括号与圆括号里的不切（属性值里的空格与逗号、:not(...) 的内容）
+const splitSelector = (text, separator) => {
+  const parts = [''];
+  let depth = 0;
+  let quote = '';
+  for (const char of text) {
+    if (quote) {
+      if (char === quote) quote = '';
+    } else if (char === '"' || char === "'") {
+      quote = char;
+    } else if (char === '[' || char === '(') {
+      depth++;
+    } else if (char === ']' || char === ')') {
+      depth--;
+    } else if (depth === 0 && separator.test(char)) {
+      parts.push('');
+      continue;
+    }
+    parts[parts.length - 1] += char;
+  }
+  return parts.map(part => part.trim()).filter(part => part !== '');
+};
 const parseCompound = text => {
-  const parts = {tag: null, classes: [], attrs: [], pseudos: []};
+  const parts = {tag: null, classes: [], attrs: [], pseudos: [], nots: []};
   let index = 0;
   const tag = /^(\*|[a-zA-Z][\w-]*)/.exec(text);
   if (tag) {
@@ -55,6 +78,7 @@ const parseCompound = text => {
     let match;
     if ((match = /^\.([\w-]+)/.exec(rest))) parts.classes.push(match[1]);
     else if ((match = /^\[([\w-]+)(?:(\*?=)(?:"([^"]*)"|([^\]]*)))?\]/.exec(rest))) parts.attrs.push({name: match[1], op: match[2] || null, value: match[3] ?? match[4] ?? null});
+    else if ((match = /^:not\(((?:"[^"]*"|[^")])*)\)/.exec(rest))) parts.nots.push(parseCompound(match[1].trim()));
     else if ((match = /^:([\w-]+)/.exec(rest))) parts.pseudos.push(match[1]);
     else throw new Error('不支持的选择器 ' + text);
     index += match[0].length;
@@ -75,10 +99,10 @@ const matchCompound = (element, parts) => {
     if (pseudo !== 'disabled') throw new Error('不支持的伪类 ' + pseudo);
     if (!(['button', 'input'].includes(element.localName) && element.disabled)) return false;
   }
-  return true;
+  return !parts.nots.some(inner => matchCompound(element, inner));
 };
 const matchComplex = (element, selector) => {
-  const compounds = selector.trim().split(/\s+/).map(parseCompound);
+  const compounds = splitSelector(selector, /\s/).map(parseCompound);
   if (!matchCompound(element, compounds[compounds.length - 1])) return false;
   let node = element.parentElement;
   for (let index = compounds.length - 2; index >= 0; index--) {
@@ -144,7 +168,11 @@ class Element {
     });
     return text;
   }
-  matches(selector) { return selector.split(',').some(item => matchComplex(this, item)); }
+  matches(selector) { return splitSelector(selector, /,/).some(item => matchComplex(this, item)); }
+  contains(node) {
+    for (let current = node; current; current = current.parentElement) if (current === this) return true;
+    return false;
+  }
   closest(selector) {
     for (let node = this; node; node = node.parentElement) if (node.matches(selector)) return node;
     return null;
@@ -214,6 +242,17 @@ const at = (element, left) => {
   element.rect = {left, right: left + 100, top: 0, bottom: 30, width: 100, height: 30};
   return element;
 };
+// elementAt 为 document.elementFromPoint 的命中测试：可见（checkVisibility）、宽高都大于 0、矩形含 (x, y) 的元素里取文档顺序
+// 最后的一个（后出现的画在上面：弹层与遮罩挂在 body 末尾，子元素盖住父元素）；没有时为 null
+const elementAt = (x, y) => {
+  let found = null;
+  for (const element of currentHTML.querySelectorAll('*')) {
+    const rect = element.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0 && x >= rect.left && x < rect.left + rect.width && y >= rect.top && y < rect.top + rect.height &&
+      element.checkVisibility()) found = element;
+  }
+  return found;
+};
 // mount 挂载一页：body 为 null 时模拟新文档还在解析 head
 const mount = (body, pathname, readyState = 'complete') => {
   currentHTML = body ? h('html', {}, body) : h('html', {}, h('head', {}));
@@ -226,6 +265,7 @@ const mount = (body, pathname, readyState = 'complete') => {
     title: 'Welcome to AI Studio | Google AI Studio',
     querySelectorAll: selector => [currentHTML, ...currentHTML.querySelectorAll('*')].filter(element => element.matches(selector)),
     getElementById: id => currentHTML.querySelectorAll('*').find(element => element.id === id) || null,
+    elementFromPoint: elementAt,
   };
   clicks = [];
 };

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // requestBodyLimit 是单个请求或响应正文保存的最大字节数
@@ -514,10 +515,34 @@ func (capture *bodyCapture) add(data []byte) {
 	capture.mu.Unlock()
 }
 
+// result 返回保存的正文与原始字节数。正文超过上限、按字节截断时，截断处可能落在多字节字符中间（中文 3 字节、emoji 4 字节）：
+// 去掉末尾不完整的那个字符（最多 3 字节），管理页正文末尾不再出现 U+FFFD，诊断脚本按 UTF-8 读正文也不出错；原始字节数不变。
+// 没有截断的正文原样保存（客户端发来的非法 UTF-8 不改）
 func (capture *bodyCapture) result() (string, int64) {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
-	return string(capture.data), capture.size
+	data := capture.data
+	if capture.size > int64(len(data)) {
+		data = trimIncompleteUTF8(data)
+	}
+	return string(data), capture.size
+}
+
+// trimIncompleteUTF8 去掉按字节截断留下的末尾不完整 UTF-8 多字节序列（原项目 v0.3.16 ledger.go 的同名函数，分叉的正文是 []byte）：
+// 从末尾往前最多看 3 个字节，遇到的第一个非续字节开头的序列是合法多字节字符的前半截时从它截掉；这个序列完整或本来就不合法，
+// 或最后 3 个字节都是续字节（完整的 4 字节字符，或本来就不合法）时原样返回
+func trimIncompleteUTF8(data []byte) []byte {
+	end := len(data)
+	for cut := 1; cut < utf8.UTFMax && cut <= end; cut++ {
+		start := end - cut
+		if utf8.RuneStart(data[start]) {
+			if utf8.FullRune(data[start:end]) {
+				return data
+			}
+			return data[:start]
+		}
+	}
+	return data
 }
 
 // captureReader 在读取请求正文时复制前缀

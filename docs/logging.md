@@ -800,9 +800,11 @@ INFO  service  模型名 gemini-4-argon-xhigh[1m] 末尾的 [1m]（Claude Code 1
 | `图片 size <WxH> 按最接近的宽高比 <W:H> 发送（不缩放、不裁切）` | `/v1/images/generations` 的 `size` 不是原先接受的三种、宽高比又不精确对应模型可选的宽高比：按最接近的一种发送，返回的图片是模型这一档的实际尺寸 |
 | `图片 size <WxH> 按最接近的分辨率 <512/2K/4K> 发送` | 同上，按面积推断出的分辨率不是模型默认的 1K（客户端写了 `quality` 时以 `quality` 为准，不记这一行） |
 | `图片 output_format=<格式>：本服务不转码，按模型输出的格式原样返回（响应的 output_format 为实际格式）` | gpt-image 客户端要求 `jpeg`、`webp` 等格式：不转码，响应顶层 `output_format` 写实际格式（通常为 `png`） |
+| `模型历史里有 <N> 个上游不接受的内联媒体，已去掉、不发给上游（原样发送会被拒绝；带思考签名的留下签名，从本服务链接恢复的换回链接文本） \| 类型=<类型> <个数>、…` | assistant（model）消息里有上游不接受的内联媒体（`application/octet-stream` 的二进制、AVIF、7z、Matroska、`audio/x-m4a` 等，规则见 [protocol.md](protocol.md) 的“模型历史里上游不接受的内联媒体”）：去掉后发送，原样发出会被上游以 400 拒绝、客户端回传同一段历史时整段会话每轮都 400。类型为去掉参数、转小写的基础类型（没有声明为“未声明”，写法不合规为“无法解析”），按出现顺序最多分别列 6 种、其余合计，不写媒体内容与客户端原文。按文件头认得出、只是标错类型的图片改成标准 MIME 发送，不记这一行 |
 
 ```text
 WARN  service  图片 size 1024x1792 按最接近的宽高比 9:16 发送（不缩放、不裁切）
+WARN  service  模型历史里有 2 个上游不接受的内联媒体，已去掉、不发给上游（原样发送会被拒绝；带思考签名的留下签名，从本服务链接恢复的换回链接文本） | 类型=image/avif 1、application/x-7z-compressed 1
 ```
 
 Anthropic `max_tokens` 为 `0` 的预热请求不调用上游、不进入生成服务，没有请求进度；请求结果写一行 INFO `预热完成（max_tokens 为 0，未调用上游，不计入用量账本）`（带模型、没有账户，状态 `completed`；模型不存在的 404 照常记“请求失败”），预热请求（含这类 404）都不写入用量账本，开启 `REQUEST_BODY_LOG` 时也不保存正文；排查记录（`/trace/`）的时间线写一行 `max_tokens 为 0：只做提示缓存预热，不调用上游，返回空内容、stop_reason 为 max_tokens（input_tokens 为本地估算）`。
@@ -1585,7 +1587,7 @@ WARN  service  续接状态写入排队已满，丢弃 <COUNT> 次改动（状�
 
 管理页的用量看板通过 `GET /api/usage`、`GET /api/usage/records`、`GET /api/usage/records.csv` 与 `GET /api/requests/{id}/body` 查询，与其他控制面接口一样需要管理令牌。主报告带 `pairs=0`，不含账户×模型组合；展开排行行时以 `pairs_account` 或 `pairs_model` 另读这一行的组合（参数见 [protocol.md](protocol.md)），不带这些参数的脚本与旧版页面照旧拿到全部组合。
 
-`REQUEST_BODY_LOG=true` 时，账本同时保存通过 API key 校验的 POST 请求与响应的原始正文（token 计数请求与 `max_tokens` 为 `0` 的预热请求除外），各截断到 64 KiB 并记录原始字节数，只保留最近 1000 条；流式响应保存 SSE 原文。正文包含提示词与模型输出，以明文保存在本机。用量页的请求详情中按请求 ID 查看正文。
+`REQUEST_BODY_LOG=true` 时，账本同时保存通过 API key 校验的 POST 请求与响应的原始正文（token 计数请求与 `max_tokens` 为 `0` 的预热请求除外），各截断到 64 KiB 并记录原始字节数，只保留最近 1000 条；流式响应保存 SSE 原文。截断处落在多字节字符中间（中文 3 字节、emoji 4 字节）时去掉末尾这半个字符（最多 3 字节），保存的正文比 64 KiB 略短，原始字节数照旧是完整正文的字节数；没有截断的正文按原样保存（客户端发来的非法 UTF-8 不改）。旧版本截断时会留下半个字符，管理页正文末尾显示 `�`，`tools/diag_regen.sh` 按 BLOB 读正文、坏字节换成 `�`，不受影响。正文包含提示词与模型输出，以明文保存在本机。用量页的请求详情中按请求 ID 查看正文。
 
 ## 管理事件流
 

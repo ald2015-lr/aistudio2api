@@ -582,6 +582,10 @@ const poolAccountCount = computed(
   () => accounts.value.filter((account) => account.proxy.trim() === '').length,
 )
 
+// callableModels 为管理目录里本服务调用得了的模型：试用页与设置页只列它们。只对付费 API key 开放、上游没有提供方法的模型
+// （unavailable，模型目录页照常列出并标明原因）不在公开 API 的模型列表里，选了必定 404
+const callableModels = computed(() => models.value.filter((model) => !model.unavailable))
+
 // proxyPoolLine 为侧栏 Worker 区下方的 IP 池一行：静态显示端口占用、冷却与共用，动态显示会话数与换会话次数，
 // 有旧出口、仍走默认代理的 Worker、外部占用、已删账户占用时追加；悬停列出冷却端口与裸 429 最多的端口。
 // 静态 IP 的固定分配下改为每端口账户数与暂停的端口（共用端口是常态，不因共用标黄；有暂停的端口或已删账户占用时标黄）
@@ -1688,7 +1692,7 @@ onUnmounted(() => {
           :loading="loading.config"
           :error="errors.config"
           :running="serviceState === 'running' || serviceState === 'launching'"
-          :models="models"
+          :models="callableModels"
           :proxy-pool-status="status?.proxy_pool ?? null"
           :build-channel-status="status?.build_channel ?? null"
           :pro-accounts="proTierAccounts"
@@ -1704,7 +1708,7 @@ onUnmounted(() => {
         />
         <PlaygroundPanel
           v-else
-          :models="models"
+          :models="callableModels"
           :accounts="accounts"
           :api-key="config?.proxy_api_key ?? ''"
           :pro-pool="config?.pro_pool ?? true"

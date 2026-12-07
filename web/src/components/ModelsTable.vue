@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { channelLabelKey, useI18n } from '@/i18n'
 import { usePaging } from '@/paging'
-import type { Model, UpstreamChannel } from '@/types'
+import type { Model, ModelUnavailableReason, UpstreamChannel } from '@/types'
 import UiIcon from './UiIcon.vue'
 import UiPager from './UiPager.vue'
 
@@ -53,6 +53,17 @@ const { page, pageSize, pageItems } = usePaging(
 watch([query, selectedMethod, selectedChannel, pricing], () => {
   page.value = 1
 })
+
+// unavailableLabel 与 unavailableHelp 为本服务调用不了的模型（只对付费 API key 开放、上游没有提供方法）的标注与悬停说明，
+// 文案参照原项目 Mag1cFall/AIStudio2API 5deae85；这类模型不在公开 API 的模型列表里，也不列进试用页与设置页的模型选择
+const unavailableLabel = {
+  paid_api_key: 'models.paidKeyOnly',
+  no_methods: 'models.noMethods',
+} as const satisfies Record<ModelUnavailableReason, string>
+const unavailableHelp = {
+  paid_api_key: 'models.paidKeyOnlyHelp',
+  no_methods: 'models.noMethodsHelp',
+} as const satisfies Record<ModelUnavailableReason, string>
 
 // capabilityNames 返回模型明确启用的能力名称
 function capabilityNames(model: Model): string[] {
@@ -181,10 +192,18 @@ function collapseAll(): void {
                     <div class="flex min-w-0 items-center gap-2">
                       <strong class="cell-truncate text-gray-200">{{ model.name }}</strong>
                       <span
-                        v-if="model.paid"
+                        v-if="model.paid && !model.unavailable"
                         class="shrink-0 rounded border border-amber-700/60 bg-amber-900/20 px-1.5 text-[10px] leading-4 text-amber-300"
                       >
                         {{ t('models.paid') }}
+                      </span>
+                      <span
+                        v-if="model.unavailable"
+                        v-tooltip="t(unavailableHelp[model.unavailable])"
+                        class="shrink-0 rounded border border-[#30363d] bg-[#0d1117] px-1.5 text-[10px] leading-4 text-gray-400"
+                        tabindex="0"
+                      >
+                        {{ t(unavailableLabel[model.unavailable]) }}
                       </span>
                     </div>
                     <code class="cell-truncate block text-xs text-blue-400">{{ model.id }}</code>
@@ -210,6 +229,7 @@ function collapseAll(): void {
                       >
                         {{ method }}
                       </span>
+                      <span v-if="model.methods.length === 0" class="text-gray-600">—</span>
                     </div>
                   </td>
                   <td class="text-right font-mono text-xs text-gray-300">
@@ -223,6 +243,9 @@ function collapseAll(): void {
                   <td></td>
                   <td colspan="5" class="bg-[#0d1117]">
                     <div class="space-y-3 py-2">
+                      <p v-if="model.unavailable" class="text-xs leading-5 text-amber-300">
+                        {{ t(unavailableHelp[model.unavailable]) }}
+                      </p>
                       <p v-if="model.description" class="text-xs leading-5 text-gray-400">
                         {{ model.description }}
                       </p>

@@ -150,7 +150,8 @@ func mustReload(t *testing.T, pool *aistudio.AccountPool, accountID string) aist
 
 // TestCreateExistingAccountConflict 浏览器添加的账户已经存在：登录拿到邮箱后立即返回 409 account_exists（消息带邮箱，按状态说明：
 // 需要登录时重新登录、停用的先启用、其他状态不用再添加），已有账户的认证文件不变、不就地覆盖；账户目录在磁盘上已存在、尚未进账户池时
-// （store.Create 报 ErrAccountExists）同样返回 409，消息说明等目录扫描载入
+// （store.Create 报 ErrAccountExists）同样返回 409，消息说明等目录扫描载入。只有 account.json 的残留目录（旧版本在账户目录被删除后写回配置
+// 留下的，目录扫描载入不了）不说“目录扫描会自动载入它”，返回 409 account_directory_leftover，写明缺认证文件、怎么处理
 func TestCreateExistingAccountConflict(t *testing.T) {
 	isolateDisableNotes(t)
 	admin, _, accounts := enableTestAdmin(t, "a@example.com")
@@ -178,6 +179,28 @@ func TestCreateExistingAccountConflict(t *testing.T) {
 	if !errors.As(err, &operation) || operation.code != "account_exists" ||
 		!strings.Contains(operation.message, "账户目录已存在: b@example.com，没有重复添加：目录扫描会自动载入它") {
 		t.Fatalf("账户目录已存在时应返回 409 account_exists 并说明等目录扫描载入，得到 %v", err)
+	}
+
+	// 只剩 account.json 的残留目录（认证文件已不在）：目录扫描不会载入它，不能再说“目录扫描会自动载入它”
+	leftoverDirectory := writeEnableTestAccount(t, root, "c@example.com", true)
+	if err := os.Remove(aistudio.StorageStatePath(leftoverDirectory)); err != nil {
+		t.Fatal(err)
+	}
+	if accountFilesSettled(leftoverDirectory, time.Now().Add(time.Hour)) {
+		t.Fatal("测试前提：只有 account.json 的目录不会被目录扫描载入")
+	}
+	_, err = admin.addAccount(context.Background(), aistudio.DefaultAccountConfig("c@example.com"), authTestState(t, "NEW", false), "", nil)
+	var leftover *aistudio.AccountDirectoryLeftoverError
+	if !errors.As(err, &leftover) || leftover.Missing != "storage-state.json" || leftover.HTTPStatus() != http.StatusConflict ||
+		leftover.ErrorCode() != "account_directory_leftover" || errors.As(err, &operation) {
+		t.Fatalf("只有 account.json 的目录应返回 409 account_directory_leftover，得到 %v", err)
+	}
+	if message := err.Error(); strings.Contains(message, "目录扫描会自动载入它") ||
+		!strings.Contains(message, "账户目录不完整: c@example.com") || !strings.Contains(message, "没有 storage-state.json") {
+		t.Fatalf("残留目录的说明不对：%s", message)
+	}
+	if _, err := os.Stat(filepath.Join(leftoverDirectory, "account.json")); err != nil {
+		t.Fatalf("残留目录不应被自动删除：%v", err)
 	}
 }
 

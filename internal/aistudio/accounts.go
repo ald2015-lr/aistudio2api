@@ -1045,10 +1045,16 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 		return nil, nil, err
 	}
 	accountConfig.Label = id
-	// 同一邮箱的账户已经存在：在写临时目录之前报 ErrAccountExists（原先到改名时才失败，报的是“file exists”），
-	// 管理端据此提示对该账户使用重新登录
-	if accountDirectoryExists(filepath.Join(root, id)) {
+	directory := filepath.Join(root, id)
+	// 同一邮箱的账户已经存在（account.json 与认证文件都在）：在写临时目录之前报 ErrAccountExists（原先到改名时才失败，报的是“file exists”），
+	// 管理端据此提示对该账户使用重新登录或等目录扫描载入
+	if accountDirectoryComplete(directory) {
 		return nil, nil, fmt.Errorf("%w: %s", ErrAccountExists, id)
+	}
+	// 同名目录还在、却不是完整的账户（删除账户后的残留、外部同步还没完成）：空目录删掉后照常新建，只有其中一个账户文件或有其他残留时
+	// 报出残留项、不自动删除（见 clearAccountDirectory）
+	if err := clearAccountDirectory(id, directory); err != nil {
+		return nil, nil, err
 	}
 	temporary, err := os.MkdirTemp(root, ".account-*.tmp")
 	if err != nil {
@@ -1061,7 +1067,6 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 	if err := WriteStorageState(filepath.Join(temporary, storageStateName), state); err != nil {
 		return nil, nil, err
 	}
-	directory := filepath.Join(root, id)
 	account, err := loadAccount(temporary)
 	if err != nil {
 		return nil, nil, err
@@ -1076,6 +1081,11 @@ func (s *AccountStore) Create(accountConfig AccountConfig, state StorageState) (
 		return nil, nil, err
 	}
 	if err := os.Rename(temporary, directory); err != nil {
+		// 检查之后同一邮箱的完整账户目录已经建好（并发新建的另一方改名完成、已归还发布租约，或外部同步刚好完成）：与开头的检查一样按已存在的
+		// 账户报 ErrAccountExists。原先报“保存账户目录: rename …: file exists”（os.Rename 不覆盖已有的目录），带服务器上的绝对路径
+		if accountDirectoryComplete(directory) {
+			return nil, nil, errors.Join(fmt.Errorf("%w: %s", ErrAccountExists, id), publishLease.Release())
+		}
 		return nil, nil, errors.Join(fmt.Errorf("保存账户目录: %w", err), publishLease.Release())
 	}
 	if err := validatePersistentAccountFiles(account); err != nil {
@@ -1349,16 +1359,31 @@ func (p *AccountPool) sortedAccountIndicesLocked() []int {
 	return p.sortedIndices
 }
 
-// CatalogModels 返回完整目录，每项带有启用账户可以调用的通道
+// CatalogModels 返回完整目录，每项带有启用账户可以调用的通道，口径与模型列表相同（见 callableChannelsInLocked）。没有账户能调用、又看得出
+// 原因的模型（见 modelUnavailableReason）在 Unavailable 标明原因、没有通道，保持原顺序排在最后（参照原项目 Mag1cFall/AIStudio2API 5deae85
+// 的 callableFirst）；有账户能调用的照常列出通道、不标注（合并条目的访问模式为 [1] 而有账户的目录不限访问模式、Playground 目录没有方法而
+// Build 目录能生成时都是这样）。没有方法的模型 Methods 为空切片，JSON 为 []、不为 null（各账户目录合并时已是空切片，这里兜底）
 func (p *AccountPool) CatalogModels(models []Model) []Model {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	catalog := make([]Model, len(models))
-	for index, model := range models {
-		model.Channels = p.modelChannelsInLocked(model, PoolScopeAll)
-		catalog[index] = model
+	catalog := make([]Model, 0, len(models))
+	var unavailable []Model
+	for _, model := range models {
+		if model.Methods == nil {
+			model.Methods = []string{}
+		}
+		model.Channels = p.callableChannelsInLocked(model, PoolScopeAll)
+		model.Unavailable = ""
+		if len(model.Channels) == 0 {
+			model.Unavailable = modelUnavailableReason(model)
+		}
+		if model.Unavailable != "" {
+			unavailable = append(unavailable, model)
+			continue
+		}
+		catalog = append(catalog, model)
 	}
-	return catalog
+	return append(catalog, unavailable...)
 }
 
 // EligibleModels 返回至少一个启用账户具有模型资格的目录项
@@ -2571,7 +2596,9 @@ func (l *AccountLease) BeginAuthRefresh() (func(), bool) {
 	}, true
 }
 
-// SaveConfig 在租约内原子写回账户固定配置
+// SaveConfig 在租约内原子写回账户固定配置。写之前核对账户文件还在（与 SetEnabled、EnableLoadedAccount 相同）：账户目录在程序外
+// 被删除（rsync 整体替换、手工删除）或 storage-state.json 已不在时返回 ErrAccountNotFound、不写文件，内存里的配置也不变。
+// 原先不核对就写，把目录建了回来、里面只有 account.json，目录扫描载入不了，同一邮箱再添加时又被它挡住
 func (l *AccountLease) SaveConfig(value AccountConfig) error {
 	if l == nil || l.account == nil || l.pool == nil {
 		return fmt.Errorf("账户租约未初始化")
@@ -2583,6 +2610,9 @@ func (l *AccountLease) SaveConfig(value AccountConfig) error {
 	}
 	l.account.storageMu.Lock()
 	defer l.account.storageMu.Unlock()
+	if err := validatePersistentAccountFiles(l.account); err != nil {
+		return err
+	}
 	if err := writeAccountConfig(l.account.ConfigPath, value); err != nil {
 		return err
 	}
@@ -4694,6 +4724,8 @@ func readAccountConfig(filePath string) (AccountConfig, error) {
 	return value, nil
 }
 
+// writeAccountConfig 原子写回 account.json（缩进编码、末尾换行、0600）。只写进已有的目录（账户目录、新建账户的临时目录）：
+// 账户目录已被删除时报错，不把目录建回来
 func writeAccountConfig(filePath string, value AccountConfig) error {
 	if err := value.Validate(); err != nil {
 		return err
@@ -4702,7 +4734,7 @@ func writeAccountConfig(filePath string, value AccountConfig) error {
 	if err != nil {
 		return fmt.Errorf("编码 %s: %w", accountConfigName, err)
 	}
-	return atomicWriteFile(filePath, append(data, '\n'), 0o600)
+	return atomicWriteExistingDirFile(filePath, append(data, '\n'), 0o600)
 }
 
 // readRuntime 读取账户运行态（冷却、资源绑定、模型资格等缓存）。
@@ -4779,6 +4811,7 @@ func emptyRuntimeState() accountRuntimeState {
 	}
 }
 
+// writeRuntime 原子写回 runtime-state.json（缩进编码、末尾换行、0600）；账户目录已被删除时报错，不把目录建回来
 func writeRuntime(filePath string, value accountRuntimeState) error {
 	if filePath == "" {
 		return nil
@@ -4787,7 +4820,7 @@ func writeRuntime(filePath string, value accountRuntimeState) error {
 	if err != nil {
 		return fmt.Errorf("编码 %s: %w", runtimeStateName, err)
 	}
-	return atomicWriteFile(filePath, append(data, '\n'), 0o600)
+	return atomicWriteExistingDirFile(filePath, append(data, '\n'), 0o600)
 }
 
 type runtimeStateMutation func(*Account, *accountRuntimeState) (bool, func(*Account), error)

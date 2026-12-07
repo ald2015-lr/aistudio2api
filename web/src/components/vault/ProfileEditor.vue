@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '@/api'
 import { useI18n, type TranslationKey } from '@/i18n'
+import { vOverlayClose } from '@/overlay'
 import type { ProfileUpdateInput, VaultField } from '@/types'
 import {
   SECRET_INPUT_ATTRS,
@@ -212,7 +213,7 @@ function placeholder(field: VaultField): string {
 
 <template>
   <Teleport to="body">
-    <div class="modal-overlay" data-testid="profile-editor" @click.self="close">
+    <div v-overlay-close="close" class="modal-overlay" data-testid="profile-editor">
       <div
         class="mx-4 max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-lg border border-line bg-panel p-5 shadow-xl sm:p-6"
         role="dialog"

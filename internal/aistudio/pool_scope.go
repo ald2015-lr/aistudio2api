@@ -482,18 +482,34 @@ func (p *AccountPool) CanonicalModelIDIn(scope PoolScope, modelID string) string
 	return modelID
 }
 
-// EligibleModelsIn 与 EligibleModels 相同，但只计号池内的启用账户：/ultra 的模型列表只列 Ultra 号池账户可用的模型
+// EligibleModelsIn 与 EligibleModels 相同，但只计号池内的启用账户：/ultra 的模型列表只列 Ultra 号池账户可用的模型。
+// 只列本服务调用得了的模型，按各账户自己的目录与启用的通道判断（见 callableChannelsInLocked）：合并目录里没有任何方法的模型原先按
+// playground 通道列出，new-api 等拉取模型列表后每次调用都是 404，现在只在有账户的 Build 目录能生成它时列出；只对付费 API key 开放的
+// 模型照旧因各账户的访问模式不允许任何权益而不列
 func (p *AccountPool) EligibleModelsIn(scope PoolScope, models []Model) []Model {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	eligible := make([]Model, 0, len(models))
 	for _, model := range models {
-		if channels := p.modelChannelsInLocked(model, scope); len(channels) > 0 {
+		if channels := p.callableChannelsInLocked(model, scope); len(channels) > 0 {
 			model.Channels = channels
 			eligible = append(eligible, model)
 		}
 	}
 	return eligible
+}
+
+// callableChannelsInLocked 返回号池内能调用目录模型的通道，模型列表（EligibleModelsIn）与管理目录（CatalogModels）都按它判断。
+// 传入的是各账户目录合并后的条目（方法与访问模式取并集，见 mergeModelSets），能不能调用照选号的口径逐个账户核对它自己的目录与 Build 目录
+// （modelChannelsInLocked），不按合并条目判断：各账户目录对同一模型的访问模式不一致时（一个不限、一个只限付费 key [1]），并集为 [1]，
+// 不限的账户照常能接。合并条目没有任何方法时按生成请求（generateContent）查：本服务的生成请求都按这个方法选号，Playground 目录没有这个
+// 方法的账户接不了（原先不限方法查，按 playground 列出），Build 目录声明了 generateContent 的账户经 Build 通道照算；有方法时与
+// modelChannelsInLocked 相同。调用方持有 p.mu
+func (p *AccountPool) callableChannelsInLocked(model Model, scope PoolScope) []string {
+	if len(model.Methods) == 0 {
+		model = Model{ID: model.ID, Methods: []string{"generateContent"}}
+	}
+	return p.modelChannelsInLocked(model, scope)
 }
 
 // EnabledAccountsIn 与 EnabledAccounts 相同，但只统计号池内的账户。按候选索引的紧凑数组扫描（每个请求都要算一次换号上限）
@@ -572,8 +588,10 @@ func (e *ModelInOtherPoolError) PublicHint() string {
 	return "This model is available through the " + strings.Join(prefixes, " or ") + " endpoints."
 }
 
-// ModelServableIn 判断号池里是否有启用账户能经某个启用的上游通道调用模型（目录、权益、权益规则与通道都允许），与模型列表的口径相同
-// （见 EligibleModelsIn），按目录版本记忆；只在错误路径与后台检查上调用
+// ModelServableIn 判断号池里是否有启用账户能经某个启用的上游通道调用模型（目录、权益、权益规则与通道都允许），按目录版本记忆；只在后台检查
+// （权益规则提示）与 count_tokens 是否借用补充池上调用。只按模型 ID 判断，先按生成请求查、再不限方法查：账户目录列出、却没有账户能生成的
+// 模型（Playground 目录没有 generateContent，也没有账户的 Build 目录能生成）这里仍算能服务（模型列表不列出它，见 callableChannelsInLocked），
+// 所以只用于这类不限于生成的判断；生成请求能否借用补充池按 ModelGenerationServableIn 判断
 func (p *AccountPool) ModelServableIn(scope PoolScope, modelID string) bool {
 	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
 	if p == nil || modelID == "" {
@@ -581,17 +599,27 @@ func (p *AccountPool) ModelServableIn(scope PoolScope, modelID string) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.modelServableInLocked(scope, modelID)
+	return p.modelGenerationServableInLocked(scope, modelID) || len(p.modelChannelsInLocked(Model{ID: modelID}, scope)) > 0
 }
 
-// modelServableInLocked 为 ModelServableIn 的实现：先按生成请求（generateContent）判断，再按不限方法判断；调用方持有 p.mu
-func (p *AccountPool) modelServableInLocked(scope PoolScope, modelID string) bool {
-	for _, model := range []Model{{ID: modelID, Methods: []string{"generateContent"}}, {ID: modelID}} {
-		if len(p.modelChannelsInLocked(model, scope)) > 0 {
-			return true
-		}
+// ModelGenerationServableIn 判断号池里是否有启用账户能经某个启用的上游通道接这个模型的生成请求：账户的 Playground 目录声明了
+// generateContent，或启用了 Build 通道、账户的 Build 目录声明了 generateContent（目录、权益、权益规则与通道都允许，不看 Build 生成暂停），
+// 与模型列表对生成请求的口径相同（见 callableChannelsInLocked），按目录版本记忆。补充池的生成借用（app 的 extraPlan）按它判断本路由与补充池
+// 能不能接：原先按不限方法的 ModelServableIn 判断，本路由账户的目录列出、却没有账户能生成的模型（Playground 没有方法、只有补充池账户的
+// Build 能生成）算作本路由能服务，不按只能由补充池服务借用，默认地址的模型列表合并补充池列出了它，请求却以模型不存在（404）结束
+func (p *AccountPool) ModelGenerationServableIn(scope PoolScope, modelID string) bool {
+	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	if p == nil || modelID == "" {
+		return false
 	}
-	return false
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.modelGenerationServableInLocked(scope, modelID)
+}
+
+// modelGenerationServableInLocked 为 ModelGenerationServableIn 的实现；调用方持有 p.mu
+func (p *AccountPool) modelGenerationServableInLocked(scope PoolScope, modelID string) bool {
+	return len(p.modelChannelsInLocked(Model{ID: modelID, Methods: []string{"generateContent"}}, scope)) > 0
 }
 
 // OtherPoolsServing 返回选择的号池（selection.Pool）不包含、又能服务这次请求的 Pro 与 Ultra 号池（按 Pro、Ultra 的顺序），供普通路径的

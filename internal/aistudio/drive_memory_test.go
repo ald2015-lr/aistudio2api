@@ -475,13 +475,41 @@ func TestInlineDataPartEncoding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blob, ok := wire[2].([]any)
-	if len(wire) != 3 || wire[0] != nil || wire[1] != nil || !ok || len(blob) != 2 ||
-		blob[0] != "image/png" || blob[1] != base64.StdEncoding.EncodeToString(data) {
-		t.Fatalf("inline data wire = %#v", wire)
+	// Blob 里的数据是 []byte（见 encodePart），比较编码后的 JSON：与原先放 Base64 字符串时逐字节相同
+	encoded, err := json.Marshal(wire)
+	if err != nil || string(encoded) != `[null,null,["image/png","`+base64.StdEncoding.EncodeToString(data)+`"]]` {
+		t.Fatalf("inline data wire = %s（%v）", encoded, err)
 	}
 	if _, err := encodePart(Part{InlineData: &Blob{MIME: "image/png"}}); err == nil {
 		t.Fatal("没有数据的 inline data 应报错")
+	}
+	// 固定用例：Base64 三种补齐（1、2、3 字节）、带参数的 MIME（服务自己输出的 PCM 音频，模型历史过滤也保留它）、带思考标记与语音元数据
+	// （内联分支不看这两项）与签名；MIME 与数据都非空的都要编码成功，写法与原先放 Base64 字符串时相同
+	for _, test := range []struct {
+		part Part
+		want string
+	}{
+		{part: Part{InlineData: &Blob{MIME: "image/jpeg", Data: []byte{0xff}}}, want: `[null,null,["image/jpeg","/w=="]]`},
+		{part: Part{InlineData: &Blob{MIME: "application/pdf", Data: []byte{0xfb, 0xff}}}, want: `[null,null,["application/pdf","+/8="]]`},
+		{
+			part: Part{InlineData: &Blob{MIME: "audio/L16;codec=pcm;rate=24000", Data: []byte{0x00, 0x10, 0xff}}},
+			want: `[null,null,["audio/L16;codec=pcm;rate=24000","ABD/"]]`,
+		},
+		{
+			part: Part{
+				InlineData: &Blob{MIME: "audio/L16;codec=pcm;rate=24000", Data: []byte("pcm")}, Thought: true,
+				SpeechMetadata: &SpeechMetadata{Speaker: "A"}, ThoughtSignature: "sig",
+			},
+			want: `[null,null,["audio/L16;codec=pcm;rate=24000","cGNt"],null,null,null,null,null,null,null,null,null,null,null,"sig"]`,
+		},
+	} {
+		wire, err := encodePart(test.part)
+		if err != nil {
+			t.Fatalf("%s：编码报错 %v", test.part.InlineData.MIME, err)
+		}
+		if encoded, err := json.Marshal(wire); err != nil || string(encoded) != test.want {
+			t.Fatalf("%s：inline data wire = %s（%v），期望 %s", test.part.InlineData.MIME, encoded, err, test.want)
+		}
 	}
 	contents, _ := inlineImageContents()
 	if encoded, err := encodeContents(contents); err != nil || len(encoded) != 1 {

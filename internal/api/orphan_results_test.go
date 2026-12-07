@@ -205,7 +205,7 @@ func TestOrphanResultsAnywhereInHistory(t *testing.T) {
 			if orphanShape(test.contents) != original {
 				t.Fatal("不应改动传入的历史")
 			}
-			normalized, _ := normalizeTurnSplits(test.contents)
+			normalized, _, _ := normalizeTurnSplits(test.contents)
 			if got := orphanShape(normalized); got != test.want {
 				t.Fatalf("整理后 =\n%s\n期望 =\n%s", got, test.want)
 			}
@@ -235,7 +235,7 @@ func TestOrphanResultsResponsesEmptyUserMessage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		normalized, _ := normalizeTurnSplits(contents)
+		normalized, _, _ := normalizeTurnSplits(contents)
 		if got, want := orphanShape(normalized), `user[text:hi] assistant[call:lookup] tool[result:lookup]`; got != want {
 			t.Fatalf("空消息 %s：整理后 = %s，期望 %s", empty, got, want)
 		}
@@ -254,7 +254,7 @@ func TestOrphanResultMediaFollowsText(t *testing.T) {
 		{Role: aistudio.RoleAssistant, Parts: []aistudio.Part{orphanCall("a", "shot")}},
 		{Role: aistudio.RoleTool, Parts: []aistudio.Part{orphanResult("x", "old_shot", `{}`), image(), orphanResult("a", "shot", `{}`), image()}},
 	}
-	normalized, _ := normalizeTurnSplits(contents)
+	normalized, _, _ := normalizeTurnSplits(contents)
 	want := `user[text:截图] assistant[call:shot] tool[result:shot] ` +
 		`user[text:以下是上面工具调用返回的图片或文件：,text:[工具 shot 返回的图片 1],media,text:Tool result old_shot: {},media]`
 	if got := orphanShape(normalized); got != want {

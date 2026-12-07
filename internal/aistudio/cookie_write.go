@@ -125,10 +125,10 @@ type syncedStorage struct {
 }
 
 // writeStorageLocked 把认证状态写盘并丢弃暂存（暂存的内容已经是 state 的底），写成功后记下文件状态与内容指纹（见 StorageFileSynced）。
-// 调用方持有 account.storageMu
+// 账户目录已被删除时报错，不把目录建回来（atomicWriteExistingDirFile）。调用方持有 account.storageMu
 func (account *Account) writeStorageLocked(state StorageState) error {
 	account.dropDeferredStorageLocked()
-	digest, err := writeStorageStateDigest(account.StoragePath, state)
+	digest, err := writeStorageStateDigest(account.StoragePath, state, atomicWriteExistingDirFile)
 	if err != nil {
 		account.storageSynced.Store(nil)
 		return err

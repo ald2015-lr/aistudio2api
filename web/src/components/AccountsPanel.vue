@@ -17,6 +17,7 @@ import { stateDotClass, stateKeys, stateTextClass } from '@/accountState'
 import { copyText } from '@/clipboard'
 import { confirmAction } from '@/confirm'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
+import { vOverlayClose } from '@/overlay'
 import { usePaging } from '@/paging'
 import type {
   Account,
@@ -919,7 +920,8 @@ function messageOf(error: unknown): string {
 }
 
 // accountErrorKeys 为账户写操作中按错误码显示本地化文案的错误：录入的时区无效（400 invalid_timezone）。
-// 添加的账户已经存在（409 account_exists）另按账户状态选文案，见 accountExistsNotice
+// 添加的账户已经存在（409 account_exists）另按账户状态选文案，见 accountExistsNotice；同邮箱的路径是残留或不完整的账户目录
+// （409 account_directory_leftover）见 accountLeftoverNotice
 const accountErrorKeys: Record<string, TranslationKey> = {
   invalid_timezone: 'accounts.invalidTimezone',
 }
@@ -940,10 +942,22 @@ function accountExistsNotice(message: string): string {
   return tf('accounts.accountExistsReady', { email })
 }
 
+// accountLeftoverNotice 返回添加账户时同邮箱的路径还在、却不是完整账户（409 account_directory_leftover：删除账户后的残留、只有
+// account.json 或只有认证文件的不完整目录、同名的是文件，没有添加）的提示：从服务端消息里取出邮箱，按界面语言说明怎么处理。
+// 服务端消息另列出目录里的残留项（只有中文）；取不出邮箱时原样显示服务端消息
+function accountLeftoverNotice(message: string): string {
+  const email = accountEmailPattern.exec(message)?.[0].toLowerCase()
+  return email === undefined ? message : tf('accounts.accountDirectoryLeftover', { email })
+}
+
 // actionError 将账户写操作错误发送到全局通知
 function actionError(error: unknown): void {
   if (error instanceof ApiError && error.code === 'account_exists') {
     emit('notice', accountExistsNotice(error.message), 'error')
+    return
+  }
+  if (error instanceof ApiError && error.code === 'account_directory_leftover') {
+    emit('notice', accountLeftoverNotice(error.message), 'error')
     return
   }
   const key = error instanceof ApiError ? accountErrorKeys[error.code] : undefined
@@ -2597,6 +2611,30 @@ function openVerifyDialog(): void {
   showVerifyDialog.value = true
 }
 
+function closeVerifyDialog(): void {
+  showVerifyDialog.value = false
+}
+
+// closeDialogOnEscape 按 Esc 关闭账户页打开着的弹窗（编辑账户、浏览器登录、Chrome 导入、批量验证），经各自的关闭函数：浏览器登录、
+// Chrome 导入进行中时照旧不关。页内控件已经处理过的 Esc（下拉框、浮层收起时 preventDefault）、输入法组字中的 Esc（含 Safari 结束组字后
+// 才派发、isComposing 为假而 keyCode 为 229 的那一下），以及焦点在叠在上面的其他模态框（确认框、手动复制框等，它们自己处理 Esc）里时不算
+function closeDialogOnEscape(event: KeyboardEvent): void {
+  if (
+    event.key !== 'Escape' ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229
+  )
+    return
+  if (event.target instanceof Element && event.target.closest('[aria-modal="true"]')) return
+  if (showEditor.value) closeEditor()
+  else if (showBrowserLogin.value) closeBrowserLogin()
+  else if (showChromeImport.value) closeChromeImport()
+  else if (showVerifyDialog.value) closeVerifyDialog()
+}
+onMounted(() => window.addEventListener('keydown', closeDialogOnEscape))
+onBeforeUnmount(() => window.removeEventListener('keydown', closeDialogOnEscape))
+
 // startVerify 按所选范围与并发批量验证账户
 async function startVerify(): Promise<void> {
   const targets = verifyTargets.value
@@ -4094,7 +4132,7 @@ function closeBulkPanel(): void {
 
     <Teleport to="body">
       <!-- 批量验证 -->
-      <div v-if="showVerifyDialog" class="modal-overlay" @click.self="showVerifyDialog = false">
+      <div v-if="showVerifyDialog" v-overlay-close="closeVerifyDialog" class="modal-overlay">
         <form
           class="mx-4 w-full max-w-md rounded-lg border border-[#30363d] bg-[#161b22] p-6 shadow-xl"
           @submit.prevent="startVerify"
@@ -4105,7 +4143,7 @@ function closeBulkPanel(): void {
               class="rounded p-1 text-gray-500 hover:bg-[#30363d] hover:text-white"
               type="button"
               :aria-label="t('common.close')"
-              @click="showVerifyDialog = false"
+              @click="closeVerifyDialog"
             >
               <UiIcon name="close" :size="16" />
             </button>
@@ -4135,7 +4173,7 @@ function closeBulkPanel(): void {
           </label>
           <p class="mt-3 text-xs leading-5 text-gray-500">{{ t('accounts.verifyHint') }}</p>
           <div class="mt-6 flex gap-2">
-            <button class="btn flex-1" type="button" @click="showVerifyDialog = false">
+            <button class="btn flex-1" type="button" @click="closeVerifyDialog">
               {{ t('common.cancel') }}
             </button>
             <button
@@ -4150,7 +4188,7 @@ function closeBulkPanel(): void {
       </div>
 
       <!-- 编辑账户 -->
-      <div v-if="showEditor" class="modal-overlay" @click.self="closeEditor">
+      <div v-if="showEditor" v-overlay-close="closeEditor" class="modal-overlay">
         <form
           class="mx-4 w-full max-w-md rounded-lg border border-[#30363d] bg-[#161b22] p-6 shadow-xl"
           @submit.prevent="saveAccount"
@@ -4220,7 +4258,7 @@ function closeBulkPanel(): void {
       </div>
 
       <!-- 浏览器登录 -->
-      <div v-if="showBrowserLogin" class="modal-overlay" @click.self="closeBrowserLogin">
+      <div v-if="showBrowserLogin" v-overlay-close="closeBrowserLogin" class="modal-overlay">
         <form
           class="mx-4 w-full max-w-md rounded-lg border border-[#30363d] bg-[#161b22] p-6 shadow-xl"
           @submit.prevent="beginBrowserLogin"
@@ -4288,7 +4326,7 @@ function closeBulkPanel(): void {
       </div>
 
       <!-- Chrome 导入 -->
-      <div v-if="showChromeImport" class="modal-overlay" @click.self="closeChromeImport">
+      <div v-if="showChromeImport" v-overlay-close="closeChromeImport" class="modal-overlay">
         <form
           class="mx-4 w-full max-w-lg rounded-lg border border-[#30363d] bg-[#161b22] p-6 shadow-xl"
           @submit.prevent="importChromeAccounts"

@@ -110,7 +110,10 @@ function isSelected(item: Item): boolean {
   return item.kind === 'mode' ? model.value === item.mode : model.value === `group:${item.group.id}`
 }
 
+// onKeydown 上下键移动选中项、回车选择；输入法组字中的按键（选候选词、回车上屏）交给输入法，不移动、不选择。
+// Safari 先结束组字再派发上屏的回车，这时 isComposing 为假，只能靠 keyCode 229（输入法处理的按键）认出来
 function onKeydown(event: KeyboardEvent): void {
+  if (event.isComposing || event.keyCode === 229) return
   const count = items.value.length
   if (count === 0) return
   if (event.key === 'ArrowDown') {

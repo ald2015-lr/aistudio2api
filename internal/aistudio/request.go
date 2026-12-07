@@ -2,7 +2,6 @@ package aistudio
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -220,7 +219,10 @@ func encodePart(part Part) ([]any, error) {
 		if part.InlineData.MIME == "" || len(part.InlineData.Data) == 0 {
 			return nil, fmt.Errorf("inline data 缺少 MIME 或数据")
 		}
-		wire := []any{nil, nil, []any{part.InlineData.MIME, base64.StdEncoding.EncodeToString(part.InlineData.Data)}}
+		// 数据以 []byte 原样放进数组，由 json.Marshal 编成标准 Base64（带填充）字符串：与原先先 EncodeToString 再放进数组编出的
+		// 请求体逐字节相同（Base64 字符都不需要 JSON 转义），省掉 EncodeToString 的字节缓冲与转成的字符串两份与 Base64 等长的分配
+		// （4 MiB 的图每次编码少分配约 11 MiB，原项目 v0.3.17）。这一项只交给 json.Marshal，不要按 string 读
+		wire := []any{nil, nil, []any{part.InlineData.MIME, part.InlineData.Data}}
 		return setPartThoughtSignature(wire, part.ThoughtSignature), nil
 	}
 	if part.ExternalMedia != nil {

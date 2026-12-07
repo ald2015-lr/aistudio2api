@@ -29,10 +29,11 @@ const prefillContinuationPrompt = aistudio.PrefillContinuationPrompt
 //     否则上游返回 400 "Requests ending with a model turn are not supported"
 //   - 历史中任何位置关联不到调用的工具结果（客户端截断或压缩上下文时把调用那一轮裁掉了、同一个结果发了两次）：改写成文字说明，
 //     放在这组工具结果之后的用户消息里；关联上而没有名称的结果补上调用的名称，见 orphanResultsAsText
+//   - 模型消息里上游不接受的内联媒体（原样发送会被拒绝，整段会话每轮 400）：去掉，认得出的图片改成标准 MIME，见 dropModelHistoryMedia
 //
-// 除孤立工具结果与结果名称外只调整分轮，不改动任何内容与思考签名；返回修正后的历史与修正次数
+// 除孤立工具结果、结果名称与模型消息里的内联媒体外只调整分轮，不改动任何内容与思考签名；返回修正后的历史与修正次数
 func normalizeTurns(contents []aistudio.Content) ([]aistudio.Content, int) {
-	result, fixes := normalizeTurnSplits(contents)
+	result, fixes, _ := normalizeTurnSplits(contents)
 	// 以模型的文字消息结尾时补一条用户消息；以工具调用结尾说明缺少工具结果，属于客户端错误，保持原样
 	if aistudio.EndsWithModelText(result) {
 		result = aistudio.AppendPrefillContinuation(result)
@@ -41,9 +42,13 @@ func normalizeTurns(contents []aistudio.Content) ([]aistudio.Content, int) {
 	return result, fixes
 }
 
-// normalizeTurnSplits 同 normalizeTurns，但历史以模型的文字消息结尾时不补用户消息（由调用方按模型决定，见 prepareGenerate）
-func normalizeTurnSplits(contents []aistudio.Content) ([]aistudio.Content, int) {
-	contents, fixes := orphanResultsAsText(contents)
+// normalizeTurnSplits 同 normalizeTurns，但历史以模型的文字消息结尾时不补用户消息（由调用方按模型决定，见 prepareGenerate）；
+// 另返回从模型消息里去掉的内联媒体类型（见 dropModelHistoryMedia，生成请求据此在请求日志写一行 WARN）。先去掉模型消息里上游不接受的
+// 媒体，再整理分轮：只有这类媒体的模型消息整条去掉后前后的模型消息照常合并，末尾的这种消息去掉后不再按预填充补续写提示
+func normalizeTurnSplits(contents []aistudio.Content) ([]aistudio.Content, int, []string) {
+	contents, fixes, dropped := dropModelHistoryMedia(contents)
+	contents, orphans := orphanResultsAsText(contents)
+	fixes += orphans
 	result := make([]aistudio.Content, 0, len(contents)+2)
 	// pendingMedia 为当前这组工具结果中取出的图片，这组工具结果结束后放进紧随其后的用户消息
 	var pendingMedia []aistudio.Part
@@ -93,7 +98,7 @@ func normalizeTurnSplits(contents []aistudio.Content) ([]aistudio.Content, int) 
 		}}, result...)
 		fixes++
 	}
-	return result, fixes
+	return result, fixes, dropped
 }
 
 // orphanResultsAsText 在整段历史里为工具结果找对应的调用（改写成文字参照上游 Mag1cFall/AIStudio2API d94bf91，关联顺序与说明位置不同：
@@ -371,9 +376,14 @@ func hasFunctionCall(content aistudio.Content) bool {
 //
 // 历史以模型的文字消息结尾（预填充、续写）时按解析后的模型处理：接受以模型轮结尾的模型（aistudio.NativePrefillModel，
 // 3.5 以前的模型与 gemma-）原样发送、靠模型原生续写（标记 PrefillTail，上游仍拒绝时生成服务改回补用户消息重试一次），
-// 其余模型在末尾补一条请模型从这里接着写的用户消息
+// 其余模型在末尾补一条请模型从这里接着写的用户消息。
+// 模型消息里去掉了上游不接受的内联媒体时在请求日志写一行 WARN（个数与类型，见 dropModelHistoryMedia）
 func (s *server) prepareGenerate(ctx context.Context, request *aistudio.GenerateRequest) (bool, error) {
-	request.Contents, _ = normalizeTurnSplits(request.Contents)
+	var dropped []string
+	request.Contents, _, dropped = normalizeTurnSplits(request.Contents)
+	if note := modelMediaDroppedNote(dropped); note != "" {
+		request.Notes = append(request.Notes, note)
+	}
 	hide, err := s.applyModelAlias(ctx, request)
 	if err != nil || !aistudio.EndsWithModelText(request.Contents) {
 		return hide, err

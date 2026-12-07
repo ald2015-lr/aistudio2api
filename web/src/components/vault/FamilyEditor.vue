@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { VaultApiError, api } from '@/api'
 import { useI18n } from '@/i18n'
+import { vOverlayClose } from '@/overlay'
 import type { FamilyBlockResult, FamilyCreateInput, FamilyGroup, FamilyUpdateInput } from '@/types'
 import {
   PALETTE_SIZE,
@@ -229,7 +230,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
 
 <template>
   <Teleport to="body">
-    <div class="modal-overlay" data-testid="family-editor" @click.self="emit('close')">
+    <div v-overlay-close="() => emit('close')" class="modal-overlay" data-testid="family-editor">
       <div
         class="mx-4 max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-lg border border-line bg-panel p-5 shadow-xl sm:p-6"
         :class="color !== null ? famClass(color) : ''"

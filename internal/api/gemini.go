@@ -1404,7 +1404,11 @@ func geminiGroundingMetadata(metadata aistudio.GroundingMetadata) map[string]any
 					"partIndex": support.Segment.PartIndex, "startIndex": support.Segment.StartIndex,
 					"endIndex": support.Segment.EndIndex, "text": support.Segment.Text,
 				},
-				"groundingChunkIndices": support.ChunkIndices,
+			}
+			// 没有来源下标（上游没给、给了空数组，或下标都读不出被跳过）时省略这一项，与官方 Gemini API 省略空的 repeated 字段一致
+			// （原项目 v0.3.17）；原先照写，上游没给时输出 null、给了空数组时输出 []
+			if len(support.ChunkIndices) > 0 {
+				value["groundingChunkIndices"] = support.ChunkIndices
 			}
 			if len(support.ConfidenceScores) > 0 {
 				value["confidenceScores"] = support.ConfidenceScores

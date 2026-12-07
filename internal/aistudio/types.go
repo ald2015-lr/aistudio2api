@@ -361,6 +361,10 @@ type Model struct {
 	Channels          []string            `json:"channels,omitempty"`
 	// BuildUnary 只在管理页目录中设置：模型需要订阅权益，在 Build 通道只能一次性返回整段回复（见 BuildUsesUnary）
 	BuildUnary bool `json:"build_unary,omitempty"`
+	// Unavailable 只在管理页目录中设置：本服务调用不了模型的原因，取值为 paid_api_key（只对付费 API key 开放）或 no_methods
+	// （上游没有提供任何方法），见 modelUnavailableReason 与 CatalogModels。账户目录、写盘缓存与公开目录里总为空，按 omitempty 不写进 JSON，
+	// 账户目录指纹（accountCatalogFingerprint）与升级前相同
+	Unavailable string `json:"unavailable,omitempty"`
 	// ExtraHighThinking 表示 Playground 目录的思考设置（field 72）列出了 Extra High（等级列表含 5，或默认等级就是 5，见
 	// extraHighThinkingSupported）：模型列表只给这类模型列出 -xhigh 别名，这类模型收到 xhigh 时按 Extra High 发送。
 	// 不写进 JSON：账户目录指纹（accountCatalogFingerprint）按目录的 JSON 计算，写进去会让升级后全部账户的指纹变化、目录按过期重新同步；

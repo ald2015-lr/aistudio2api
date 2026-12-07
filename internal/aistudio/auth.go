@@ -202,19 +202,20 @@ func LoadStorageStateDigest(filePath string) (StorageState, StorageDigest, error
 	return state, sha256.Sum256(data), nil
 }
 
-// WriteStorageState 原子写回 Playwright storage state
+// WriteStorageState 原子写回 Playwright storage state，所在目录不存在时创建（新建账户写临时目录等）
 func WriteStorageState(filePath string, state StorageState) error {
-	_, err := writeStorageStateDigest(filePath, state)
+	_, err := writeStorageStateDigest(filePath, state, atomicWriteFile)
 	return err
 }
 
-// writeStorageStateDigest 与 WriteStorageState 相同，另返回写入内容的指纹
-func writeStorageStateDigest(filePath string, state StorageState) (StorageDigest, error) {
+// writeStorageStateDigest 按 write 原子写入认证状态，另返回写入内容的指纹。写已有账户目录里的认证文件时 write 为
+// atomicWriteExistingDirFile（见 writeStorageLocked）：账户目录已被删除时报错，不把目录建回来
+func writeStorageStateDigest(filePath string, state StorageState, write func(string, []byte, os.FileMode) error) (StorageDigest, error) {
 	data, err := encodeStorageState(state)
 	if err != nil {
 		return StorageDigest{}, err
 	}
-	if err := atomicWriteFile(filePath, data, 0o600); err != nil {
+	if err := write(filePath, data, 0o600); err != nil {
 		return StorageDigest{}, err
 	}
 	return sha256.Sum256(data), nil
@@ -476,15 +477,30 @@ func sameSiteText(value http.SameSite) string {
 	}
 }
 
+// atomicWriteFile 以同目录唯一临时文件写入、同步到磁盘后改名替换目标文件；所在目录不存在时创建
 func atomicWriteFile(filePath string, data []byte, mode os.FileMode) error {
+	return atomicWrite(filePath, data, mode, true)
+}
+
+// atomicWriteExistingDirFile 与 atomicWriteFile 相同，只是所在目录不存在时报错（创建临时文件失败、no such file or directory），
+// 不创建目录（原项目 v0.3.16）。账户目录里的认证文件、account.json 与 runtime-state.json 都用它写：账户被删除、或目录在程序外
+// 被删除之后，迟到的写入不会把目录建回来、留下载入不了的残留目录（同一邮箱再添加时被它挡住）
+func atomicWriteExistingDirFile(filePath string, data []byte, mode os.FileMode) error {
+	return atomicWrite(filePath, data, mode, false)
+}
+
+func atomicWrite(filePath string, data []byte, mode os.FileMode, createDir bool) error {
 	target, err := filepath.Abs(filePath)
 	if err != nil {
 		return fmt.Errorf("解析文件路径: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return fmt.Errorf("创建文件目录: %w", err)
+	directory := filepath.Dir(target)
+	if createDir {
+		if err := os.MkdirAll(directory, 0o755); err != nil {
+			return fmt.Errorf("创建文件目录: %w", err)
+		}
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(target), "."+filepath.Base(target)+"-*.tmp")
+	temporary, err := os.CreateTemp(directory, "."+filepath.Base(target)+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("创建临时文件: %w", err)
 	}

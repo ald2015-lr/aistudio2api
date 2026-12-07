@@ -109,6 +109,8 @@ const zhCN = {
     '{email} 已在号池中、已停用，没有重复添加：在账户列表里启用它即可，启用后需要登录时再对它使用“重新登录”',
   'accounts.accountDirectoryExists':
     '{email} 的账户目录已在 auth 目录下，没有重复添加：目录扫描会自动载入它，载入后需要登录时再对它使用“重新登录”',
+  'accounts.accountDirectoryLeftover':
+    'auth 目录下 {email} 的同名路径不是完整的账户（删除账户后留下的残留、外部同步还没完成，或同名的是文件），没有添加：外部同步没完成时稍后再试；否则到服务器上确认它不再需要后手工删除，再重新添加',
   'accounts.invalidTimezone':
     '时区无效：请填写 IANA 时区名（如 Asia/Shanghai），不能含空白或不可见字符',
   'accounts.transitionDraining': '已停用，等 {count} 个请求结束后关闭 Worker',
@@ -803,6 +805,11 @@ const zhCN = {
   'models.collapseAll': '全部收起',
   'models.description': '说明',
   'models.options': '能力选项',
+  'models.paidKeyOnly': '仅限付费 API key',
+  'models.paidKeyOnlyHelp':
+    '官网只对付费 API key 开放这个模型，本服务以账户登录使用，调用不了；不列入公开 API 的模型列表',
+  'models.noMethods': '不能经 API 调用',
+  'models.noMethodsHelp': '上游没有为这个模型提供可调用的方法；不列入公开 API 的模型列表',
   'logs.compact': '精简',
   'logs.compactHint': '隐藏 Worker 启动等过程日志，并把一分钟内连续出现的同类信息合并为一行',
   'logs.extraFilter': '只看补充池',
@@ -2097,6 +2104,8 @@ const en: Record<TranslationKey, string> = {
     '{email} is already in the pool and disabled, so it was not added again: enable it in the account list, then use "Log in again" on it if it needs login',
   'accounts.accountDirectoryExists':
     'The folder for {email} is already in the auth directory, so it was not added again: the directory scan loads it automatically; use "Log in again" on it once loaded if it needs login',
+  'accounts.accountDirectoryLeftover':
+    'The path for {email} in the auth directory is not a complete account (left over after the account was deleted, an external sync that has not finished, or a file with that name), so the account was not added: if a sync is still running, try again later; otherwise check it on the server, delete it by hand once you are sure it is not needed, and add the account again',
   'accounts.invalidTimezone':
     'Invalid time zone: enter an IANA time zone name such as Asia/Shanghai, without spaces or invisible characters',
   'accounts.transitionDraining':
@@ -2821,6 +2830,12 @@ const en: Record<TranslationKey, string> = {
   'models.collapseAll': 'Collapse all',
   'models.description': 'Description',
   'models.options': 'Options',
+  'models.paidKeyOnly': 'Paid API key only',
+  'models.paidKeyOnlyHelp':
+    'The official website offers this model only to paid API keys; this service signs in with accounts, so it cannot call it. It is not listed in the public API model list',
+  'models.noMethods': 'Not callable via API',
+  'models.noMethodsHelp':
+    'The upstream provides no callable methods for this model. It is not listed in the public API model list',
   'logs.compact': 'Compact',
   'logs.compactHint': 'Hide worker startup steps and merge repeated messages within a minute into one row',
   'logs.extraFilter': 'Extra pool only',
