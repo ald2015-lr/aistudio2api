@@ -79,9 +79,12 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Check And Build Frontend
         working-directory: web
+        # npm test 为前端单元测试（node --test，带 --experimental-strip-types 直接跑 TypeScript，Node 22.13 起可用），
+        # 其中回放 Go 生成的管理事件流增量金样（internal/app/testdata/admin_feed_stream.json）
         run: |
           npm ci
           npm run lint
+          npm test
           npm run build
       - uses: actions/setup-go@v7
         with:

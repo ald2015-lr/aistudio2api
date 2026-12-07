@@ -1,6 +1,6 @@
 # 原项目 v0.3.16 / v0.3.17 移植计划（不含 -build）
 
-> **状态（2026-12-07）**：用户 12-07 回复“按推荐”，按第五节顺序分批实施；批 1、批 2 已上线，批 3 进行中。用户已明确 `-build` 写代码助手模型不做。本文随实施推进更新，文中的文件位置以评估时的代码为准，实施时以最新代码为准。
+> **状态（2026-12-07）**：用户 12-07 回复“按推荐”，按第五节顺序分批实施；批 1、批 2 已上线，批 3 已完成、待上线。用户已明确 `-build` 写代码助手模型不做。本文随实施推进更新，文中的文件位置以评估时的代码为准，实施时以最新代码为准。
 
 - 对照的代码：分叉 main ccd91c6；原项目（Mag1cFall/AIStudio2API）v0.3.15 ddb1af5、v0.3.16 3a85bde、v0.3.17 5deae85。
 - 文中“分叉”指本仓库，“原项目”指 Mag1cFall/AIStudio2API。把握分大、中、小；依据标【读码】【探针】。
@@ -136,7 +136,7 @@
 | 已完成 | 额度 P1（已推送，f92b1ed） | — |
 | 1 | 批 1：附一的检查脚本放进仓库（`tools/diag_build.sh`），README 和文档写清 Build 通道和原项目“Build 新协议”的区别（已完成） | 约 0.5 天 |
 | 2 | 批 2：小修，第二节第 1～6 项，加 12、14（已完成） | 约 2～2.5 天 |
-| 3 | 批 3：性能和体验，第二节第 7～10 项，加管理页推送 | 约 3.5～5 天 |
+| 3 | 批 3：性能和体验，第二节第 7～10 项，加管理页推送（已完成） | 约 3.5～5 天 |
 | 4 | 批 4：特批项 3.1、3.2；3.3 等附二第 3 条的输出与 Plus 账户数再定 | 约 1～1.5 天（含 3.3 的约 0.5 天） |
 | 5 | 额度 P2/P3，加号池额度一览（第 11 项） | 原计划再加 1～1.5 天 |
 | 6 | 模型目录只存一份 | 约 1～2 天 |
@@ -246,28 +246,36 @@
      - SaveConfig（accounts.go:2574）写盘前先调 validatePersistentAccountFiles。
      - Create 遇到空目录时先 os.Remove 再继续；遇到有残留的目录，给出明确的中文错误，不自动删除。
 
-#### 批 3：性能与体验（约 2.5–3 天）
-1. **日志漂移**：
-   - 位置：App.vue:1062-1067 的 flushLogs 从头部 splice；LogsPanel.vue:46 的 ROW_HEIGHT=30、:94 的 rows=groupLogs、:157-171 的虚拟窗口、:266-291 的 autoScroll。
-   - 修法：不在底部时，按被丢掉的显示行数把 scrollTop 往回减 `n*30`。注意这里的行是 groupLogs 分组之后的行，不是日志条数。
-   - 缓冲保持 1500。
-2. **事件队列与账户快照**：
-   - 把 app/admin.go:2153-2265（newEventSubscriber、enqueueLocked、trimPendingLocked、activate、next）换成原项目 request_registry.go 的 O(1) 版本；常量沿用分叉 admin.go:89-93 的值。
-   - 新增 accountsPublishMu 和 publishAccounts。
-   - 抽出 adminAccountsSnapshot(pool, workers)，给 Accounts、publishModelAccessNow（runtime.go:3714）、publishRuntimeSnapshot（admin.go:1230）共用。ipPool().markAccounts 和 markExtraAccounts 现在在 admin.go:292-300 与 runtime.go:3721-3728 各写了一份，一并收进去。
-   - 不搬原项目 markAuthenticationRequired 里的同步推送。
-   - 测试：新旧队列做差分测试，结果一致。
-   - 锁顺序：accountsPublishMu → pool.mu / proxyPool.mu → registry.mu → subscriber.mu。
-3. **并行载入**：
-   - account_discover.go:74-111 LoadTolerant 读文件那一段改成 max(GOMAXPROCS,8) 个 worker（原项目 accounts.go:757-776）；读完后的处理仍按目录顺序单线程做。
-   - 覆盖度：pool_catalog_cache.go:295-299 改成一遍查表，保留 tierRuleAllowsAccountModelLocked。
-   - 前提：服务器日志里 1/3 到 2/3 的间隔不少于 2 秒（附二第 2 条；不到 2 秒就不做，与第二节第 9 项一致）。
-4. **收尾顺序**：
-   - app/runtime.go:7660-7690 改成先 close(destination)，再 Cleanup、Release；Release 出错只写日志，不再往已关闭的流里发。
-   - 要保证清理仍在释放租约之前完成，账户占用数在清理之后才减少。
-   - 换号前的同步清理（6299-6301）留待以后再评估。
-   - 上传计时：在 upload.go 和 drive_memory.go 的“内联附件处理完成”那行加 `换token=…|上传=…`，另记一行“临时 Drive 副本删除 | 个数 | 耗时”。只加计时，不改 upload.go 的并发和请求形态，评审时要确认这一点。
-   - 先看 Drive 授权账户的比例：可用的很少，就往后放。
+#### 批 3：性能与体验（约 2.5–3 天，已完成）
+按设计与评审调整后的范围做完：第二节第 7 项与“另立项”的账户列表推送（管理页推送）全做；第 8 项并入管理页推送；第 9 项按你 12-07 的日志（载入 4705 个账户约 1.05 秒，不到 2 秒）不做，只加了载入耗时日志；第 10 项只做了计时，改顺序等数据再定。
+
+1. **管理页推送（“另立项”的账户列表推送）**：
+   - 集中推送（app/admin_feed.go）：全进程只建一份状态、账户列表与冷却列表，有变化才推。列表最多每秒一次：两次构建至少隔 1.05 秒，与账户池 `Status()` 的 1 秒缓存对齐；取走账户列表标记的构建 1.05 秒后再补建一次，低负载下忙碌变就绪约 2 秒内到页面。状态最多每 100 毫秒一次。每个版本只编码一次，所有连接共用字节。没有管理页连接时不构建，有连接时 30 秒兜底一次。`GET /api/accounts`、`/api/cooldowns` 读取时另构建所读的那份、有变化即推送，不计入节拍：外部程序频繁读一份列表时，另一份列表、补建与兜底照常按节拍进行。
+   - 触发只置标记，由推送协程构建：`registry.publishLocked` 对每个 request 事件统一标记（markModelFallback 和以后新增的发事件函数都覆盖到），publishRuntimeSnapshot、publishModelAccessNow、publishCooldownsNow 也只标记。构建不取 manager.mu，buildMu 在最外层；开着管理页时启动、停止、重启服务和保存需要重建服务的配置都不会卡住，有带超时的 `-race` 回归测试。
+   - 增量：现在的管理页连接 `/api/events?delta=1`，每次连上（含重连）先收一份整份，之后只收 `accounts_delta`、`cooldowns_delta`（带递增的 `seq`）；版本号接不上（断档）时用一次 GET 补全（GET 也带 `seq`）。不带参数的旧页面照常收整份，只是改为有变化才发。页面端的合并在 web/src/adminFeed.ts，`npm test`（`node --experimental-strip-types --test`）回放 Go 侧生成的金样，CI 在 lint 之后加了这一步。协议见 docs/protocol.md。
+   - 实测（探针，4700 个账户、每个 60 个模型）：1 个页面、每秒 3 个请求，0.36～0.38 核降到 0.05～0.10 核；每秒 30 个请求，1.30～1.37 核降到 0.12～0.14 核；3 个页面、每秒 30 个请求，2.4～3.0 核降到约 0.14 核。旧页面每个连接约 9.8 MB/s（每秒最多一份整份）；增量页面 10 个账户变化约 24 KB。
+   - 有管理页连接时每 10 分钟、最后一个连接断开时各写一行 `管理页推送 | …` 统计，用来在服务器上确认 CPU 和流量（见 docs/logging.md）。
+2. **日志漂移（第二节第 7 项）**：
+   - 原写的“按被丢掉的显示行数减 `n*30`”不成立：屏幕上的行是筛选、合并之后的显示项；请求的第一条事件被丢掉后，整行会移到下一条事件的位置；合并组的第一个成员被丢掉后，组的 key 会变。
+   - 改为只改 web/src/components/LogsPanel.vue：不在底部时，按 row.key 找视口里各行在新列表中的位置，取新旧下标之差的众数补偿 scrollTop（`viewportShift` :311，`watch(items)` :338）。组件更新前读位置，更新后写入。视口加 `overflow-anchor: none`（:481）。补偿写入 scrollTop 同样触发 scroll 事件，`syncScroll`（:266）读到的还是补偿写入的位置时只读位置、不按“回到底部”恢复自动滚动：停在底部点“自动滚动”暂停后，每批新增一两行时补偿后离底部不到两行，原先第一批就把暂停又打开。App.vue 的 1500 条缓冲和 120 毫秒合并不变。
+   - 行为变化：改筛选、切精简模式时同样保持视口里的内容（原来保持像素位置）。被挤出 1500 条缓冲的行仍然看不到（每秒 15～30 行时约 50～100 秒）；合并组来了新成员会移到末尾，这是原有语义。
+   - 验证（脚本都不进仓库）：
+     - node 脚本直接取 LogsPanel.vue 里的 `viewportShift`，按 logs.ts 的口径重放 flushLogs，合成数据刷新 2500 次。视口里仍在原位的行：精简 51.4% → 99.1%，非精简 35.4% → 99.5%，只看警告 73.4% → 99.6%，搜索 74.9% → 99.8%。9 条断言通过：请求第一条事件被裁、合并组第一个成员被裁、合并组来了新成员、只看警告、scrollTop=0、视口里的行全被丢弃、自动滚动、输入搜索词等。
+     - 无头 Chrome 里挂真实组件，刷新 500 次：精简 68.4% → 99.6%，非精简 49.6% → 99.6%；自动滚动、顶部被裁照常，没有报错。`overflow-anchor: none` 在这个测试里没有可见差别（去掉也是 99.5%），作为防御保留。
+     - 无头 Chrome 断言停在底部暂停的情形：缓冲区满、每批 1～3 行，精简与非精简，20 批后都仍是暂停、视口顶行不变；混合日志精简视图每批 1、3、5 行，40 批都不恢复；暂停后用户用滚轮滚回底部照常恢复，开着时往上翻照常暂停。
+     - 门禁时仍要在真实浏览器里往上翻半屏、看一两分钟：触控板惯性滚动时的手感，无头测试测不到。
+3. **事件队列与账户快照（第二节第 8 项）：并入管理页推送，O(1) 队列不做**：
+   - accountsPublishMu、publishAccounts、adminAccountsSnapshot 都被集中推送取代：同一份快照只构建一次，按版本号先后发布。原先 Accounts、publishModelAccessNow、publishRuntimeSnapshot 各建一遍账户列表，现在两份列表共用一次 `Status()`。没有单独做 publishAccounts。
+   - O(1) 事件队列不做：照搬原项目的写法与现有队列对跑差分（40 个种子各 6 万步），结果一致；但积压约 2250 个事件时，每次入队只从 1.28 微秒降到 0.023 微秒，按每个页面每秒 100 个事件算，省下不到单核的 0.02%，不值得多一套要复查的代码。
+4. **并行载入（第二节第 9 项）：不做，只加了载入耗时日志**：
+   - app/runtime.go 载入账户之后加一行 `账户载入完成 | 账户=N | 跳过=M | 耗时=…`。它不以“运行时装配”开头，tools/diag_build.sh 不会把它当成服务启动；docs/logging.md 已同步。
+   - 并行载入（account_discover.go 的 LoadTolerant 改用多个 worker）和覆盖度一遍算完（pool_catalog_cache.go）不做：你 12-07 的日志显示载入 4705 个账户约 1.05 秒（“运行时装配 | 1/3”到“2/3”），不到 2 秒的门槛。以后账户数或账户文件明显变大时，可以用 `grep -h "账户载入完成" logs/aistudio2api.log.1 logs/aistudio2api.log | tail -3` 复核，不少于 2 秒再考虑。按 4700 个合成账户估算，每个账户的文件超过约 17～22 KB 时，串行载入就会超过 2 秒。
+5. **收尾顺序与上传计时（第二节第 10 项）：只做了计时，改顺序等数据**：
+   - 上传分项计时：参照原项目 v0.3.17 的 InlineMediaTiming，用 context 上的记录带出（aistudio/upload_timing.go）。“内联附件处理完成”那一行末尾追加 `| 换token=… | 上传=… | 绑定=…`，只在真的上传过时写；Build 通道、记忆命中、Drive 未授权、空间已满都不写。upload.go 只加了 9 行取时间与写记录（`git diff -U0 -- internal/aistudio/upload.go` 可逐行核对），并发、请求、取消与错误分支都没变。
+   - “先回完答案再删 Drive 副本”的改顺序本批不做，原因有两条：
+     - 先看这行计时和带图请求里真正上传 Drive 的比例，再决定值不值得改；
+     - 它牵涉关停流程和管理页刷新。评审指出：用 WaitGroup 等清理，管不到客户端已断开的请求，有 Add 与 Wait 并发的误用风险，closeRuntime 多等的 10 秒也不在关停期限内；释放租约后还要补一次管理页的账户刷新。
+   - 查看：`grep -h "内联附件处理完成" logs/aistudio2api.log.1 logs/aistudio2api.log | grep "换token=" | tail -20`。
 
 #### 批 4：特批项（批准后做）
 1. **bindingPrompt**：

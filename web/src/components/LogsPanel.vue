@@ -86,6 +86,10 @@ const scrollTop = ref(0)
 const viewportHeight = ref(600)
 let resizeObserver: ResizeObserver | undefined
 let scrollFrame = 0
+// compensatedTop 为补偿滚动（见 watch(items)）写入后视口的 scrollTop，-1 为没有：程序写 scrollTop 同样触发 scroll 事件，syncScroll
+// 读到的还是这个位置时不按“回到底部”恢复自动滚动。停在底部暂停后，缓冲区已满、每批新增一两行时，补偿后视口离底部不到两行，
+// 不跳过就会把刚暂停的自动滚动又打开、视口被拖到底部
+let compensatedTop = -1
 
 watch(compact, (value) => {
   writeStorage(COMPACT_KEY, String(value))
@@ -258,12 +262,15 @@ function closeDetail(): void {
   selectedKey.value = ''
 }
 
-// syncScroll 读取滚动位置；离开底部时暂停自动滚动，回到底部时恢复
+// syncScroll 读取滚动位置；离开底部时暂停自动滚动，回到底部时恢复。位置还是补偿滚动写入的（不是用户滚动的）时只读位置
 function syncScroll(): void {
   scrollFrame = 0
   const element = viewport.value
   if (element === undefined) return
   scrollTop.value = element.scrollTop
+  const compensated = compensatedTop
+  compensatedTop = -1
+  if (element.scrollTop === compensated) return
   const atBottom = element.scrollTop + element.clientHeight >= element.scrollHeight - ROW_HEIGHT * 2
   if (autoScroll.value !== atBottom) autoScroll.value = atBottom
 }
@@ -296,8 +303,60 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape' && selectedKey.value !== '') closeDetail()
 }
 
-watch(items, () => {
-  if (autoScroll.value) scrollToBottom()
+// viewportShift 返回列表从 prev 换成 next 后，视口要移动多少行（正数为往下），才能让视口里的内容留在原处：缓冲区满后头部的旧日志被丢弃、
+// 合并组随新成员移到末尾、请求的第一条事件被丢弃后整行移到下一条事件的位置……视口里的行都会换下标。取视口里各行（prev 的 [first, last)）
+// 在 next 中的下标与原下标之差的众数，多数行留在原处，单独移走的少数行（随新成员移走的合并组、跳到后面的请求行）不带着视口走；
+// 票数相同时取最上面那一行的差。按 row.key 找：合并组的 item.key 是第一个成员的，第一个成员被丢弃后会变，row 是最新的成员。
+// 视口里的行在 next 里都没有了（都被丢弃或筛掉）时返回 0，不动
+function viewportShift(
+  prev: readonly LogItem[],
+  next: readonly LogItem[],
+  first: number,
+  last: number,
+): number {
+  const position = new Map<string, number>()
+  next.forEach((item, index) => position.set(item.row.key, index))
+  const votes = new Map<number, number>()
+  for (let index = Math.max(0, first); index < Math.min(last, prev.length); index++) {
+    const found = position.get(prev[index]!.row.key)
+    if (found !== undefined) votes.set(found - index, (votes.get(found - index) ?? 0) + 1)
+  }
+  let shift = 0
+  let best = 0
+  for (const [delta, count] of votes) {
+    if (count > best) {
+      shift = delta
+      best = count
+    }
+  }
+  return shift
+}
+
+// 日志或筛选变化时：自动滚动中跟到底部；往上翻着看时按 viewportShift 补偿滚动位置，新日志进来、旧日志被丢弃时视口不再被拖走。
+// 回调在组件更新之前执行（watch 默认 flush: 'pre'），这时视口的 scrollTop 还是用户正在看的位置；补偿在更新之后的 nextTick 里写入，
+// 浏览器在这之间不会绘制。视口另加 overflow-anchor: none，免得浏览器自己的滚动锚定再调一次
+watch(items, (next, prev) => {
+  if (autoScroll.value) {
+    scrollToBottom()
+    return
+  }
+  const element = viewport.value
+  if (element === undefined || prev === undefined || prev.length === 0 || next.length === 0) return
+  const top = element.scrollTop
+  const shift = viewportShift(
+    prev,
+    next,
+    Math.floor(top / ROW_HEIGHT),
+    Math.ceil((top + element.clientHeight) / ROW_HEIGHT),
+  )
+  if (shift === 0) return
+  void nextTick(() => {
+    const current = viewport.value
+    if (current === undefined) return
+    current.scrollTop = top + shift * ROW_HEIGHT
+    scrollTop.value = current.scrollTop
+    compensatedTop = current.scrollTop
+  })
 })
 
 onMounted(() => {
@@ -417,7 +476,11 @@ onBeforeUnmount(() => {
     <div class="flex min-h-0 flex-1 flex-col xl:flex-row">
       <!-- 列表 -->
       <div class="relative flex min-h-0 min-w-0 flex-1 flex-col">
-        <div ref="viewport" class="min-h-0 flex-1 overflow-auto" @scroll="onScroll">
+        <div
+          ref="viewport"
+          class="min-h-0 flex-1 overflow-auto [overflow-anchor:none]"
+          @scroll="onScroll"
+        >
           <div
             v-if="items.length === 0"
             class="mt-16 flex flex-col items-center gap-2 text-sm text-gray-600"

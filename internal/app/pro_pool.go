@@ -51,6 +51,8 @@ func (manager *runtimeManager) installGeneration(next *runtimeGeneration) *runti
 	defer manager.mu.Unlock()
 	previous := manager.current
 	manager.current = next
+	// 集中推送按它构建（见 feedBuilder）：推送协程不取 manager.mu
+	manager.installed.Store(next)
 	manager.syncGenerationPoolRules(next, configured)
 	return previous
 }

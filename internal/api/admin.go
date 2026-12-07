@@ -884,7 +884,55 @@ type AdminRequest struct {
 // AdminEvent 表示管理端增量事件
 type AdminEvent struct {
 	Type string `json:"type"`
+	// Seq 为集中推送（见 app 的 adminFeed）的 status、accounts、cooldowns 事件与增量事件 accounts_delta、cooldowns_delta 的版本号：
+	// 每种列表各自递增，起点为进程里第一次推送时的 Unix 微秒数；其他事件与步骤变化时即时推送的 status 为 0、不输出
+	Seq  uint64 `json:"seq,omitempty"`
 	Data any    `json:"data"`
+	// Encoded 为整条事件预先编码好的 JSON（集中推送的版本只编码一次，所有连接共用同一份字节）：非空时直接写出，不再编码
+	Encoded []byte `json:"-"`
+}
+
+// AdminAccountsDelta 为增量事件 accounts_delta 的 data（只发给带 ?delta=1 的管理事件流连接）：把版本 Base 的账户列表，或 Base 与
+// 事件 seq 之间任一版本的列表，变成事件 seq 的版本。页面先去掉 Removed 与 Accounts 里的账户，其余账户保持原来的相对顺序，再把
+// Accounts 依次放到 Indexes 指定的位置（新列表里的下标，从小到大），结果共 Total 个账户；对不上时重新读取 GET /api/accounts
+type AdminAccountsDelta struct {
+	Base     uint64         `json:"base"`
+	Total    int            `json:"total"`
+	Accounts []AdminAccount `json:"accounts"`
+	Indexes  []int          `json:"indexes"`
+	Removed  []string       `json:"removed"`
+}
+
+// AdminCooldownsDelta 为增量事件 cooldowns_delta 的 data（只发给带 ?delta=1 的连接）：Accounts 列出的账户的冷却整组替换为 Cooldowns 里
+// 这些账户现在的冷却（没有的即清空）。页面先去掉这些账户的全部冷却，其余冷却保持原来的相对顺序，再把 Cooldowns 依次放到 Indexes 指定的
+// 位置（新列表里的下标，从小到大），结果共 Total 条；对不上时重新读取 GET /api/cooldowns。Base 的含义同 AdminAccountsDelta
+type AdminCooldownsDelta struct {
+	Base      uint64          `json:"base"`
+	Total     int             `json:"total"`
+	Accounts  []string        `json:"accounts"`
+	Cooldowns []AdminCooldown `json:"cooldowns"`
+	Indexes   []int           `json:"indexes"`
+}
+
+// AdminListVersions 为管理服务可选实现的带版本号的账户列表与冷却列表：有管理页连接时返回事件流集中推送的当前版本（先构建一次，
+// 与事件流是同一份数据、同一个 seq，增量事件可以接着合并），没有管理页连接时照常现建、seq 为 0。实现时 GET /api/accounts、
+// /api/cooldowns 的返回另带 seq（为 0 时不带），没有实现时（测试替身）与原先逐字节相同
+type AdminListVersions interface {
+	AccountsVersioned(context.Context) ([]AdminAccount, uint64, error)
+	CooldownsVersioned(context.Context) ([]AdminCooldown, uint64, error)
+}
+
+type adminEventsDeltaKey struct{}
+
+// WithAdminEventsDelta 标记管理事件流连接接收增量事件（GET /api/events?delta=1）
+func WithAdminEventsDelta(ctx context.Context) context.Context {
+	return context.WithValue(ctx, adminEventsDeltaKey{}, true)
+}
+
+// AdminEventsDelta 判断管理事件流连接是否接收增量事件（accounts_delta、cooldowns_delta）；不带 delta=1 的连接（旧页面）照常收整份列表
+func AdminEventsDelta(ctx context.Context) bool {
+	delta, _ := ctx.Value(adminEventsDeltaKey{}).(bool)
+	return delta
 }
 
 func (s *server) registerAdmin(mux *http.ServeMux) {
@@ -963,7 +1011,20 @@ func (s *server) handleAdminModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string][]aistudio.Model{"models": models})
 }
 
+// handleAccounts 返回账户列表；管理服务实现了 AdminListVersions 时另带集中推送的版本号 seq（为 0 时不带，与原先逐字节相同）
 func (s *server) handleAccounts(w http.ResponseWriter, r *http.Request) {
+	if versions, ok := s.config.Admin.(AdminListVersions); ok {
+		accounts, seq, err := versions.AccountsVersioned(r.Context())
+		if err != nil {
+			writeAdminUpstreamError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Accounts []AdminAccount `json:"accounts"`
+			Seq      uint64         `json:"seq,omitempty"`
+		}{accounts, seq})
+		return
+	}
 	accounts, err := s.config.Admin.Accounts(r.Context())
 	if err != nil {
 		writeAdminUpstreamError(w, err)
@@ -1099,7 +1160,20 @@ func (s *server) handleUpdateRuntimeConfig(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// handleCooldowns 返回冷却列表；管理服务实现了 AdminListVersions 时另带集中推送的版本号 seq（同 handleAccounts）
 func (s *server) handleCooldowns(w http.ResponseWriter, r *http.Request) {
+	if versions, ok := s.config.Admin.(AdminListVersions); ok {
+		cooldowns, seq, err := versions.CooldownsVersioned(r.Context())
+		if err != nil {
+			writeAdminUpstreamError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Cooldowns []AdminCooldown `json:"cooldowns"`
+			Seq       uint64          `json:"seq,omitempty"`
+		}{cooldowns, seq})
+		return
+	}
 	cooldowns, err := s.config.Admin.Cooldowns(r.Context())
 	if err != nil {
 		writeAdminUpstreamError(w, err)
@@ -1182,8 +1256,14 @@ func (s *server) handleCancelRequest(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// handleAdminEvents 为管理事件流（SSE）：带 ?delta=1 的连接（新页面）在第一份整份列表之后改收增量事件 accounts_delta、
+// cooldowns_delta，不带的（旧页面）照常收整份列表
 func (s *server) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
-	events, err := s.config.Admin.Events(r.Context())
+	ctx := r.Context()
+	if r.URL.Query().Get("delta") == "1" {
+		ctx = WithAdminEventsDelta(ctx)
+	}
+	events, err := s.config.Admin.Events(ctx)
 	if err != nil {
 		writeAdminUpstreamError(w, err)
 		return
@@ -1201,7 +1281,14 @@ func (s *server) handleAdminEvents(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
-			if err := writeSSE(w, "", event); err != nil {
+			// 集中推送的事件带预先编码好的字节（所有连接共用），直接写出
+			var err error
+			if len(event.Encoded) > 0 {
+				err = writeSSEData(w, event.Encoded)
+			} else {
+				err = writeSSE(w, "", event)
+			}
+			if err != nil {
 				return
 			}
 		}

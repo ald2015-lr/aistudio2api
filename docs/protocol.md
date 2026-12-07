@@ -1340,7 +1340,7 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | --- | ---: | --- |
 | `GET /api/status` | 200 | `AdminStatus` |
 | `GET /api/models` | 200 | `{"models":[Model,...]}` |
-| `GET /api/accounts` | 200 | `{"accounts":[AdminAccount,...]}` |
+| `GET /api/accounts` | 200 | `{"accounts":[AdminAccount,...],"seq"?:N}`：有管理页事件流连接时返回集中推送的当前版本（先构建一次，与事件流同一份数据）并带它的 `seq`，没有连接时照常现建、不带 `seq`（见下文“管理事件流”的增量） |
 | `POST /api/accounts` | 201 | `{"account":AdminAccount}` |
 | `GET /api/accounts/import/chrome` | 200 | `{"profiles":[ChromeImportProfile,...]}` |
 | `POST /api/accounts/import/chrome` | 201 | `ChromeImportResult`：`{"accounts":[AdminAccount,...],"failed":[ChromeImportFailure,...]}` |
@@ -1359,7 +1359,7 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | `POST /api/proxy/pool/fixed/ports/{port}/restore` | 200 | `{"port":N,"restored":bool}`，见下文“IP 池固定分配” |
 | `POST /api/proxy/pool/fixed/auto/resume` | 200 | `{"resumed":bool,"halted_at"?:time,"skipped":N}`（无请求体），见下文“IP 池固定分配” |
 | `POST /api/proxy/pool/fixed/accounts/{id}/rotate` | 200 | `{"account_id":"…","from":"…","to":"…","restarted":N}`（无请求体），见下文“IP 池固定分配” |
-| `GET /api/cooldowns` | 200 | `{"cooldowns":[AdminCooldown,...]}` |
+| `GET /api/cooldowns` | 200 | `{"cooldowns":[AdminCooldown,...],"seq"?:N}`，`seq` 同 `GET /api/accounts` |
 | `GET /api/accounts/permission-denied` | 200 | `{"accounts":[AdminPermissionDenied,...],"org_disabled":[AdminOrgDisabled,...]}`，`accounts` 按最近一次 403 从新到旧；`org_disabled` 为组织停用 AI Studio 的账户（见下文“组织停用 AI Studio 的账户”） |
 | `POST /api/egress/{id}/withdraw`、`resume` | 200 | `AdminStatus`（动作后的最新状态）；`{id}` 为 `AdminEgress.id`。`withdraw` 撤销该出口的判定，30 分钟内不再判定（交回逐级冷却），`resume` 取消撤销、回到 `normal`；只改内存，不落盘、不是配置项。没有这个出口或管理端不支持时 404 |
 | `POST /api/accounts/org-disabled/clear` | 200 | 请求体同下一行；清除组织停用状态、立即恢复调度，返回 `{"cleared":<清除的账户数>}` |
@@ -1367,7 +1367,7 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | `GET /api/requests` | 200 | `{"requests":[AdminRequest,...]}` |
 | `POST /api/requests/{id}/cancel` | 204 | 空 body |
 | `DELETE /api/logs` | 204 | 空 body |
-| `GET /api/events` | 200 SSE | `{"type":"<TYPE>","data":<DTO>}` |
+| `GET /api/events` | 200 SSE | `{"type":"<TYPE>","seq"?:N,"data":<DTO>}`（集中推送的 `status`、`accounts`、`cooldowns` 带 `seq`）；带 `?delta=1` 时账户列表与冷却列表在第一份整份之后改发增量事件 `accounts_delta`、`cooldowns_delta`，取其他值或不带时照常整份（见下文“管理事件流”） |
 | `GET /api/usage` | 200 | `UsageReport`；必填 `from`、`to`（RFC 3339，不超过 93 天），可选 `tz`、`bucket`、`stack` 与按维度逗号分隔的 `model`、`account`、`channel`、`protocol`、`state`、`pool`（`normal`、`pro` 或 `ultra`）筛选；`stack` 与分项 `groups` 同样包含 `pool`。账户×模型组合明细 `pairs`：不带参数或 `pairs=1` 时与原先相同返回全部组合；`pairs=0` 不聚合组合，`pairs` 为空数组，其余字段不变（管理页的主报告这样请求）；`pairs_account=<账户>` 或 `pairs_model=<模型>`（二选一，取值原样使用、可以为空即未分配的那一行）只返回这一行的组合，时间范围与各维度筛选与主报告相同，组合的统计与主报告里这一行的组合逐项相同，其余字段（`totals`、`buckets`、`groups`、`series`、`options` 等）为空或零值；该维度原有筛选不含这个取值时 `pairs` 为空。`pairs` 取 `0`、`1` 以外的值、两个行参数同时出现或与 `pairs=0` 同时出现时 400 |
 | `GET /api/usage/records`、`records.csv` | 200 | `{"items":[UsageRecord,...],"next_cursor"?}` 或带 BOM 的 UTF-8 CSV；另接受 `status`、`q`（请求 ID、错误或回复指纹）、`cursor`、`limit`（1 到 200）与 `extra=1`（只要由补充池服务的请求，其他取值等于不带；补充池附表还不存在时为空）；记录与 CSV 带 `pool`（`normal`、`pro` 或 `ultra`，按入口），记录另有可选的 `extra`（由补充池服务时为 `true`，CSV 的列不变） |
 | `GET /api/requests/{id}/body` | 200 / 404 | `RequestBody`；只在 `REQUEST_BODY_LOG=true` 时保存 |
@@ -1387,7 +1387,7 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 
 | DTO | 字段 |
 | --- | --- |
-| `AdminStatus` | `state`、`running`、`ready`、`version`、`active_requests`、`accounts`、`workers`、`ultra_accounts`、`ultra_workers`、`pro_accounts`、`pro_workers`（Pro 号池与 Pro 分区，`PRO_POOL=false` 时各项为 0；`workers` 只含普通分区）、可选 `pro_pool_notice`（`AdminProPoolNotice`：`.env` 与进程环境变量都没有写 `PRO_POOL`、开关按默认开启且有 Pro 号池账户时返回：`pro_accounts`、`source`（升级前 Pro 账户所在、建议从中分出 Pro 容量的分区：保存的 `ULTRA_INCLUDE_PRO` 为 `true` 时为 `ultra`，否则为 `normal`）、`pro_available`、`normal_available`、`ultra_available`、当前的 `warm_worker_limit`、`max_active_workers`、`ultra_warm_worker_limit`、`ultra_max_active_workers`、`pro_warm_worker_limit`、`pro_max_active_workers` 与按 Pro 可用账户占它与来源分区可用账户之和的比例得出的 `suggested_pro_warm_worker_limit`、`suggested_pro_max_active_workers`、`suggested_warm_worker_limit`、`suggested_max_active_workers`、`suggested_ultra_warm_worker_limit`、`suggested_ultra_max_active_workers`，不是来源的分区建议值与当前值相同）、可选 `primary_supply`（`AdminPrimarySupply` 数组，`PRIMARY_MODELS` 与 `ULTRA_PRIMARY_MODELS` 的每个模型各一项，同一模型在两份列表里时有两项；两份列表都为空、服务未运行或还没统计过时省略）；服务运行时另有 `egress`（`AdminEgress` 数组，出口的限流判定与限速：出口不超过 16 个时全部列出、含正常的，否则只列出判定成立或已撤销的、正常的不列出，这时全部正常则省略）、`egress_summary`（`AdminEgressSummary`，全部出口的汇总计数）、`catalog_sync`（`AdminCatalogSync`，模型目录缓存与后台同步）、`auth_recheck`（`AdminAuthRecheck`，登录复核）；`bad_accounts` 为现在标为坏号（连续裸限流、期间没有成功）、移出预热、扩容与替补候选的账号数；可选 `proxy_pool`（`AdminProxyPool`：`PROXY_POOL_MODE` 不为 `off`，或关闭后仍有浏览器在用旧出口时返回）；可选 `build_channel`（`AdminBuildChannel`：服务运行且 `UPSTREAM_CHANNELS` 启用了 Build 时返回，见“Build 代理”一节）；可选 `balanced`（`AdminBalanced`：`ROUTING_STRATEGY=balanced` 且服务运行、已统计过一次时返回，关闭或服务停止时省略，见 README“平均调用”一节）；可选 `transition`（正在进行的启动或停止步骤：启动为 `prepare_catalog`、`wait_catalog`、`start_prewarm`，停止为 `cancel_requests`、`wait_catalog_stop`、`close_workers`、`flush_writes`，启动失败的清理同样经过后三个；没有步骤时省略）与 `transition_since`（进入该步骤的服务端时刻，RFC 3339）；`time`（生成这份状态的服务端时刻，RFC 3339，总有，管理页据此按服务端时钟换算步骤的已用时间；管理事件流的状态推送按连接去重，比较时不含它）；`extra_pool`（`AdminExtraPool`，补充池，`EXTRA_POOL=false` 且没有补充池 Worker 时省略） |
+| `AdminStatus` | `state`、`running`、`ready`、`version`、`active_requests`、`accounts`、`workers`、`ultra_accounts`、`ultra_workers`、`pro_accounts`、`pro_workers`（Pro 号池与 Pro 分区，`PRO_POOL=false` 时各项为 0；`workers` 只含普通分区）、可选 `pro_pool_notice`（`AdminProPoolNotice`：`.env` 与进程环境变量都没有写 `PRO_POOL`、开关按默认开启且有 Pro 号池账户时返回：`pro_accounts`、`source`（升级前 Pro 账户所在、建议从中分出 Pro 容量的分区：保存的 `ULTRA_INCLUDE_PRO` 为 `true` 时为 `ultra`，否则为 `normal`）、`pro_available`、`normal_available`、`ultra_available`、当前的 `warm_worker_limit`、`max_active_workers`、`ultra_warm_worker_limit`、`ultra_max_active_workers`、`pro_warm_worker_limit`、`pro_max_active_workers` 与按 Pro 可用账户占它与来源分区可用账户之和的比例得出的 `suggested_pro_warm_worker_limit`、`suggested_pro_max_active_workers`、`suggested_warm_worker_limit`、`suggested_max_active_workers`、`suggested_ultra_warm_worker_limit`、`suggested_ultra_max_active_workers`，不是来源的分区建议值与当前值相同）、可选 `primary_supply`（`AdminPrimarySupply` 数组，`PRIMARY_MODELS` 与 `ULTRA_PRIMARY_MODELS` 的每个模型各一项，同一模型在两份列表里时有两项；两份列表都为空、服务未运行或还没统计过时省略）；服务运行时另有 `egress`（`AdminEgress` 数组，出口的限流判定与限速：出口不超过 16 个时全部列出、含正常的，否则只列出判定成立或已撤销的、正常的不列出，这时全部正常则省略）、`egress_summary`（`AdminEgressSummary`，全部出口的汇总计数）、`catalog_sync`（`AdminCatalogSync`，模型目录缓存与后台同步）、`auth_recheck`（`AdminAuthRecheck`，登录复核）；`bad_accounts` 为现在标为坏号（连续裸限流、期间没有成功）、移出预热、扩容与替补候选的账号数；可选 `proxy_pool`（`AdminProxyPool`：`PROXY_POOL_MODE` 不为 `off`，或关闭后仍有浏览器在用旧出口时返回）；可选 `build_channel`（`AdminBuildChannel`：服务运行且 `UPSTREAM_CHANNELS` 启用了 Build 时返回，见“Build 代理”一节）；可选 `balanced`（`AdminBalanced`：`ROUTING_STRATEGY=balanced` 且服务运行、已统计过一次时返回，关闭或服务停止时省略，见 README“平均调用”一节）；可选 `transition`（正在进行的启动或停止步骤：启动为 `prepare_catalog`、`wait_catalog`、`start_prewarm`，停止为 `cancel_requests`、`wait_catalog_stop`、`close_workers`、`flush_writes`，启动失败的清理同样经过后三个；没有步骤时省略）与 `transition_since`（进入该步骤的服务端时刻，RFC 3339）；`time`（生成这份状态的服务端时刻，RFC 3339，总有，管理页据此按服务端时钟换算步骤的已用时间；管理事件流的状态推送按连接去重，比较时不含它，生成时刻早于已发出那份的不再发出）；`extra_pool`（`AdminExtraPool`，补充池，`EXTRA_POOL=false` 且没有补充池 Worker 时省略） |
 | `AdminBalanced` | 平均调用的概况，`keepWarm` 约每 30 秒统计一次并缓存，状态请求只读缓存：`quota_day`（当前太平洋时间额度日，如 `2026-11-18`；每日限额在太平洋时间零点恢复）、`gap`（轮换门槛，驻留号比接替它的备用号多发这么多次才换下，现为 50）、`normal`、`ultra`（`AdminBalancedPartition`，普通与 Ultra 分区各一份）、可选 `pro`（Pro 分区，只在 Pro 号池有可调度账号时返回）、`rotations_1h`、`rotations_today`（最近 1 小时与本额度日完成的轮换数：旧号已关闭的才算，全部分区合计，进行中、取消或失败的不计）。“今日发送数”为本进程在当前额度日里真正发往上游的生成请求数（每次发送都计，含换号重试、401 续签后的重放、`long-` 续写的每一轮与重新生成；Live、Veo、`countTokens` 与文件操作不计），与用量报告按服务器本地日、每个请求一行的口径不同 |
 | `AdminBalancedPartition` | `accounts`（分区号池内启用、且不是不可调度的账号数：需要验证账号的整户暂停、需要登录、组织停用等不算）、`used`（其中今天发送过的账号数）、`min`、`median`、`p90`、`max`（这些账号今日发送数的最少、中位（下中位）、p90 与最多，就近取秩；没有账号时都为 0）、`rotating`（进行中的轮换数：还没开始的、先启后停等接替就绪的与旧号只等手上请求跑完的都算）、可选 `paused_reason`（最近一次判断里轮换暂停的原因，没有暂停时省略，取值如 `出口限流中`、`有冷却占位或不可调度的 Worker 等着淘汰`、`替补没有启动，暂停 5 分钟`、`分区内没有可接替的备用号`、`没有多余的排空名额，在跑的号都在忙`、`备用号能服务的主用或热门模型比在跑的号少`） |
 | `AdminBuildChannel` | `paused`（Build 生成全局暂停）、可选 `since`（全局暂停开始时间）、可选 `next_probe`（下次放行试探的时间）、可选 `probing`（试探进行中）、`paused_accounts`（不在全局暂停时为按账号暂停中的账号数，到期等待试探的不算；全局暂停时所有账号都不走 Build、各账号也不单独试探，为遇到过 PROXY_GENERATION_DISABLED、还记着的全部账号数，含各自暂停已到期的）、可选 `awaiting_probe`（不在全局暂停时按账号暂停已到期、等它在 Build 上的下一次结果的账号数；全局暂停时为 0，没有时省略）；`since`、`next_probe` 只在全局暂停时输出（`omitzero`，不暂停时没有这两个字段）；进程内状态，服务重启后从头判定 |
@@ -1414,6 +1414,8 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | `BulkDeleteInput` | `account_ids`（必填；去掉首尾空白、去重，没有账户时返回 400） |
 | `BulkDeleteResult` | `deleted`（本次删除数）、`missing`（号池里已经没有的账户数，已删除或从未载入，同时清除它的 403 记录，不算失败）、`failed`（`{id,code,message}` 数组，`code` 为 `account_busy`（等不到账户空闲）或其他错误码）、`remaining`（号池里还有、超过单次上限 500 本次没有处理的账户数；已经没有的账户计入 `missing`，不计入这里） |
 | `AdminCooldown` | `account_id`、`account_label`、`model_id`、`until`、可选 `reason` |
+| `AdminAccountsDelta` | 增量事件 `accounts_delta` 的 `data`：`base`（起点版本号）、`total`（新列表的账户数）、`accounts`（变了的账户，含新增与挪了位置的，按新列表的顺序）、`indexes`（这些账户在新列表里的下标，从小到大，与 `accounts` 一一对应）、`removed`（删掉的账户 ID，按字典序）；三个数组总有，没有时为 `[]` |
+| `AdminCooldownsDelta` | 增量事件 `cooldowns_delta` 的 `data`：`base`、`total`（新列表的冷却条数）、`accounts`（冷却有变化的账户 ID，按字典序，含冷却全部清空的）、`cooldowns`（这些账户现在的全部冷却，按新列表的顺序）、`indexes`（这些冷却在新列表里的下标，从小到大）；三个数组总有 |
 | `AdminPermissionDenied` | `id`、`label`、`models`、`count`（各模型次数之和）、`first_at`、`last_at`；`models` 每项为 `model`、`channels`（返回过 403、之后还没有成功过的通道）、`count`、`first_at`、`last_at`、可选 `message`（上游原文，最多 300 字符） |
 | `AdminRequest` | `id`、`model`、`account_id`、`account_label`、`state`、`started_at`、可选 `channel`、`pool`（`/ultra` 请求为 `ultra`，`/pro` 请求为 `pro`）；可选 `extra`（这次或最后一次尝试的租约借自补充池时为 `true`） |
 | `AdminLog` | `time`、`level`、`source`、`message`、`event`；请求事件携带 `request`，包含 `id`、`state`、HTTP `status`、`model`、`path`（`/ultra`、`/pro` 请求带前缀）、`pool`（`/ultra` 请求为 `ultra`，`/pro` 请求为 `pro`）、`duration_ms`、`tool_calls`、`usage` 与诊断字段，字段口径见 [logging.md](logging.md)；请求事件的 `request.extra` 为由补充池服务（最后一次尝试的租约借自补充池），只在为真时出现 |
@@ -1562,7 +1564,34 @@ Chrome 导入列表按 `Preferences.account_info` 中的 Gaia ID 与邮箱逐个
 | `accounts` | `{"accounts":[AdminAccount,...]}` |
 | `log` | `AdminLog` |
 | `cooldowns` | `[AdminCooldown,...]` |
+| `accounts_delta` | `AdminAccountsDelta`，只发给带 `?delta=1` 的连接 |
+| `cooldowns_delta` | `AdminCooldownsDelta`，只发给带 `?delta=1` 的连接 |
 | `request` | `AdminRequest`，状态变化时重复发送同一 ID |
+
+`status`、`accounts`、`cooldowns` 由全进程共用的集中推送构建（`internal/app/admin_feed.go`）：同一份快照只构建、编码一次，所有连接收到同一份字节；有变化才推送（账户列表、冷却列表逐字段与上一份比较，状态比较时不含 `time`），账户列表与冷却列表最多每秒推送一次（构建变慢时按 10 倍构建耗时加长，最长 5 秒；`GET /api/accounts`、`/api/cooldowns` 的读取另算，见下文增量一节），状态最多每 100 毫秒一次。请求事件之后约 1～2 秒内推送（账户多于 200 个时账户池的状态列表缓存 1 秒，忙碌与就绪的切换最晚约 2 秒；账户与模型目录在请求之外的变化先经原有的 3 秒合并）；有连接时每 30 秒兜底构建一次（冷却到期这类按时间发生的变化），没有变化不推送。这三种事件带 `seq`：各自递增的版本号，起点为进程里第一次推送时的 Unix 微秒数（进程重启后一定更大），同一连接收到的 `seq` 只增不减；步骤变化等即时推送的 `status` 不带 `seq`。旧版本的页面忽略 `seq`，照常整份替换。
+
+**增量（`GET /api/events?delta=1`）**：账户上千时整份账户列表每份几 MB，每次变化都发整份时慢链路被占满、浏览器每秒解析几十 MB。带 `delta=1` 的连接（现在的管理页）第一份账户列表与冷却列表仍是整份，之后改收只含变化部分的增量：
+
+- 每个版本记下相对上一个版本变了哪些账户（账户列表：新增、删除、内容变了或与其他账户的相对顺序变了的账户；冷却列表：冷却有变化的账户，按账户整组）。连接按它上次发出的版本 `base` 把其间（最多最近 64 个版本）的变化合起来，生成到当前版本的增量；跟得上的连接 `base` 都是上一个版本，共用同一份编码。
+- 增量的事件 `seq` 为当前版本，`data.base` 为这个连接上一份（整份或增量）的版本号：同一连接上每份的 `base` 等于上一份的 `seq`。增量把版本 `base` 的列表，或 `base` 与 `seq` 之间任一版本的列表，变成版本 `seq`：先去掉增量列出的账户（`accounts_delta` 的 `accounts` 与 `removed`；`cooldowns_delta` 的 `accounts` 这些账户的全部冷却），其余条目保持原来的相对顺序，再把增量里的条目依次放到 `indexes` 指定的位置，结果应正好 `total` 条。
+- 改发整份（`accounts`、`cooldowns`，带 `seq`）的情形：连接落后超过 64 个版本；其间有不能按账户表示的变化（账户 ID 重复、同一账户的冷却不相连、列表是否为 `null` 变了）；变了的条目超过新列表的一半（增量不比整份小多少）。
+- `GET /api/accounts`、`/api/cooldowns` 在有管理页连接时先构建一次，再返回集中推送的当前版本与它的 `seq`（与事件流同一份数据、同一个版本号，构建出的新版本照常推给各连接），页面拿它补全之后接着合并增量；没有连接时照常现建、不带 `seq`。读取触发的构建不受“最多每秒一次”的限制（管理操作之后的读取要看到操作的结果，不论有没有变化标记都构建），也不推后推送的节拍：外部程序频繁读取一份列表时，各连接收到这份列表的频率随读取频率（旧页面每次都是整份），另一份列表照常按节拍推送。
+
+页面端的规则（`web/src/adminFeed.ts`，`npm test` 回放 Go 生成的金样 `internal/app/testdata/admin_feed_stream.json` 核对与服务端一致）：
+
+| 收到 | 本地版本号 | 处理 |
+| --- | --- | --- |
+| 整份（事件流的 `accounts`、`cooldowns` 或 GET 的结果） | — | 没有 `seq`（旧版服务、没有管理页连接时的 GET）：照旧替换，本地版本号清空；本地没有版本号或 `seq` 不小于本地：替换；否则是更旧的一份，丢弃 |
+| 增量 | 没有 | 接不上：重新读取（GET）；补全的读取正在进行时先存着（见下） |
+| 增量 | `seq` 不大于本地 | 丢弃（本地已有不旧于它的，例如 GET 先到） |
+| 增量 | `base` 不大于本地、`seq` 大于本地 | 合并；条数或下标对不上时按接不上处理 |
+| 增量 | `base` 大于本地（断档） | 接不上：重新读取；补全的读取正在进行时先存着（见下） |
+
+- 事件流（重新）连接时清空两份列表的版本号：新连接的第一份一定是整份（服务重启后版本号重新起算）；连接之前发出、之后才返回的 GET 结果不采用。重连不需要 GET；断档时读 GET 补全，不重连（重连会清空日志页）。
+- 补全的 GET 同一时间只发一次。读取进行中收到的、接不上的增量先存着（最多 64 份，再多丢掉最早的），GET 的结果处理之后按到达顺序重新处理：`seq` 不大于读到的版本的丢弃，接得上的合并，仍然接不上的（读取之后又断档）再读一次。同一连接上每份增量的 `base` 等于上一份的 `seq`，读到的版本不早于触发读取的那份增量，所以读取期间服务端接着推来的增量读完都接得上：列表持续变化、GET 又慢时也只读一次，不会一次接一次地整份读取。读取失败或读到的没有 `seq` 时丢掉存下的增量；读取期间重连时旧连接上存下的作废、读到的结果也不采用；之后的断档会再要求。
+- 合并出新数组再整体换上（没变的条目沿用原对象），依赖数组引用的监听与整份替换时一样触发。
+
+兼容：旧页面（不带 `delta=1`）收到的事件与原先相同，只多一个 `seq`；现在的页面连接旧版服务（回退之后没刷新页面）时服务端忽略这个参数、推不带 `seq` 的整份，页面照旧替换。浏览器端可以关掉增量：在开发者工具的控制台执行 `localStorage.aistudio2api_events_delta='0'` 后刷新，事件流不带 `delta=1`，回到整份推送（删掉这一项恢复），不用改服务端。
 
 管理错误统一为：
 

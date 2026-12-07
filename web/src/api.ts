@@ -52,9 +52,19 @@ import type {
   VaultStartEmptyResult,
   VaultView,
 } from '@/types'
+import { readStorage } from '@/storage'
 
+// AccountsResponse、CooldownsResponse 的 seq 为管理事件流集中推送的版本号：有管理页连接时服务端返回推送里当前的那一份并带上它，
+// 旧版服务与没有管理页连接时现建的结果没有
 interface AccountsResponse {
   accounts: Account[]
+  seq?: number
+}
+
+// VersionedList 为带版本号的整份列表（GET /api/accounts、/api/cooldowns）：seq 为 undefined 时服务端没有给版本号
+export interface VersionedList<T> {
+  list: T[]
+  seq: number | undefined
 }
 
 interface AccountResponse {
@@ -71,6 +81,7 @@ interface ModelsResponse {
 
 interface CooldownsResponse {
   cooldowns: Cooldown[]
+  seq?: number
 }
 
 interface RequestsResponse {
@@ -297,6 +308,21 @@ function parseAdminEvent(raw: string): AdminEvent | undefined {
   }
 
   const type = value.type
+  if (type === 'accounts_delta' || type === 'cooldowns_delta') {
+    // 增量事件必须带版本号与起点版本号，缺了无法按版本合并
+    const data = value.data
+    if (
+      !('seq' in value) ||
+      typeof value.seq !== 'number' ||
+      typeof data !== 'object' ||
+      data === null ||
+      !('base' in data) ||
+      typeof data.base !== 'number'
+    ) {
+      return undefined
+    }
+    return value as AdminEvent
+  }
   if (
     type !== 'status' &&
     type !== 'log' &&
@@ -313,9 +339,16 @@ function parseAdminEvent(raw: string): AdminEvent | undefined {
 
 export const api = {
   status: () => requestJSON<ServiceStatus>('/api/status'),
-  accounts: async () => (await requestJSON<AccountsResponse>('/api/accounts')).accounts,
+  // accounts、cooldowns 返回列表与集中推送的版本号（见 VersionedList；增量合并见 adminFeed.ts）
+  accounts: async (): Promise<VersionedList<Account>> => {
+    const body = await requestJSON<AccountsResponse>('/api/accounts')
+    return { list: body.accounts, seq: body.seq }
+  },
   models: async () => (await requestJSON<ModelsResponse>('/api/models')).models,
-  cooldowns: async () => (await requestJSON<CooldownsResponse>('/api/cooldowns')).cooldowns,
+  cooldowns: async (): Promise<VersionedList<Cooldown>> => {
+    const body = await requestJSON<CooldownsResponse>('/api/cooldowns')
+    return { list: body.cooldowns, seq: body.seq }
+  },
   permissionDenied: async () =>
     (await requestJSON<PermissionDeniedResponse>('/api/accounts/permission-denied')).accounts ?? [],
   // accountProblemLists 一次读取 403 无权限账户与所属组织停用了 AI Studio 的账户（同一个接口）
@@ -558,16 +591,25 @@ export const api = {
     vaultPost<VaultStartEmptyResult>('/api/vault/start-empty', { file }),
 }
 
-// openAdminEvents 建立唯一的管理状态 SSE 连接
 // EventsState 为管理事件流的连接状态：closed 表示浏览器不再自动重连（例如返回 401/403）
 export type EventsState = 'open' | 'reconnecting' | 'closed'
 
+// EVENTS_DELTA_STORAGE_KEY 为增量推送在浏览器端的开关：本地存储里这一项为 0 时事件流不带 delta=1，退回整份推送（排查问题用，
+// 不用改服务端；刷新页面后生效）
+const EVENTS_DELTA_STORAGE_KEY = 'aistudio2api_events_delta'
+
+// adminEventsURL 返回管理事件流的地址：默认带 delta=1，账户列表与冷却列表在第一份整份之后改收增量（旧版服务忽略这个参数，照常推整份）
+function adminEventsURL(): string {
+  return readStorage(EVENTS_DELTA_STORAGE_KEY) === '0' ? '/api/events' : '/api/events?delta=1'
+}
+
+// openAdminEvents 建立唯一的管理状态 SSE 连接
 export function openAdminEvents(
   onEvent: (event: AdminEvent) => void,
   onOpen: () => void,
   onState: (state: EventsState) => void = () => {},
 ): EventConnection {
-  const source = new EventSource('/api/events')
+  const source = new EventSource(adminEventsURL())
   source.onopen = () => {
     onState('open')
     onOpen()

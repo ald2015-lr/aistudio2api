@@ -115,6 +115,9 @@ type runtimeManager struct {
 	// vault 为账号资料与家庭组（见 vault.go）：进程级，第一次调用管理接口时才打开（启动与装配零 I/O、零日志），
 	// 跨生成服务重建保留；测试直接构造的管理器为零值，configPath 为空时只在内存
 	vault vaultHolder
+	// installed 为 installGeneration 换上的当前实例（与 current 同时写），管理页集中推送按它构建、不取 mu（见 feedBuilder）；
+	// 测试直接构造、没有经过 installGeneration 的管理器为 nil
+	installed atomic.Pointer[runtimeGeneration]
 }
 
 // newRuntimeManager 创建进程级管理器与初始生成服务。
@@ -468,6 +471,17 @@ func (manager *runtimeManager) Accounts(ctx context.Context) ([]api.AdminAccount
 	return manager.generation().admin.Accounts(ctx)
 }
 
+// AccountsVersioned 返回账户列表与管理页集中推送的版本号（GET /api/accounts，见 api.AdminListVersions）：有管理页连接时为集中推送
+// 为这次读取构建的当前版本（按 installGeneration 记下的实例构建，不取 manager.mu），否则照常现建、版本号为 0
+func (manager *runtimeManager) AccountsVersioned(ctx context.Context) ([]api.AdminAccount, uint64, error) {
+	return adminAccountsVersioned(ctx, manager.requests, manager.Accounts)
+}
+
+// CooldownsVersioned 返回冷却列表与管理页集中推送的版本号（GET /api/cooldowns），同 AccountsVersioned
+func (manager *runtimeManager) CooldownsVersioned(ctx context.Context) ([]api.AdminCooldown, uint64, error) {
+	return adminCooldownsVersioned(ctx, manager.requests, manager.Cooldowns)
+}
+
 // CreateAccount 在当前生成服务创建账户
 func (manager *runtimeManager) CreateAccount(ctx context.Context, input api.AccountCreateInput) (api.AdminAccount, error) {
 	return manager.generation().admin.CreateAccount(ctx, input)
@@ -606,6 +620,16 @@ func (manager *runtimeManager) CancelRequest(ctx context.Context, id string) err
 // Events 创建生成服务实例切换期间持续可用的管理事件流
 func (manager *runtimeManager) Events(ctx context.Context) (<-chan api.AdminEvent, error) {
 	return openAdminEvents(ctx, manager.lifecycle, manager.requests, manager)
+}
+
+// feedBuilder 返回管理页集中推送（见 admin_feed.go）构建状态、账户列表与冷却列表用的当前实例管理端：读 installGeneration 记下的
+// 指针，不取 manager.mu——startService 持有 mu 的写锁时会调 StartService / StopService，推送协程在这时构建也不会等这把锁。
+// 测试直接构造、没有经过 installGeneration 的管理器返回 nil，按管理器自己的方法构建
+func (manager *runtimeManager) feedBuilder() adminFeedBuilder {
+	if generation := manager.installed.Load(); generation != nil && generation.admin != nil {
+		return generation.admin
+	}
+	return nil
 }
 
 // RecordAccessStart 记录公开 API 请求开始；会在生成调用链内被回调，不能在持锁期间调用实例方法

@@ -381,7 +381,8 @@ func TestProxyPoolFixedNotifySentinel(t *testing.T) {
 	}
 }
 
-// TestNewRuntimeWiresFixedAccountsHook 生成服务装配时把账户列表的合并推送接到 IP 池：回调触发后管理页收到 accounts 事件，账户带固定端口
+// TestNewRuntimeWiresFixedAccountsHook 生成服务装配时把账户列表的合并推送接到 IP 池：管理页收到的账户列表（集中推送，见 admin_feed.go）
+// 带固定端口；回调排上合并推送，合并推送标记集中推送后重新构建账户列表（没有变化时不再发出）
 func TestNewRuntimeWiresFixedAccountsHook(t *testing.T) {
 	isolateDisableNotes(t)
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -414,10 +415,20 @@ func TestNewRuntimeWiresFixedAccountsHook(t *testing.T) {
 	if hook == nil {
 		t.Fatal("装配后 IP 池应登记账户列表推送的回调")
 	}
-	events := requests.activateSubscriber(requests.subscribe(ctx), nil, nil)
-	hook()
+	fixedPort := func(accounts []api.AdminAccount) bool {
+		for _, account := range accounts {
+			if account.ID == ids[0] && account.ProxyPoolFixedPort != 0 {
+				return true
+			}
+		}
+		return false
+	}
+	events, err := openAdminEvents(ctx, ctx, requests, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
 	deadline := time.After(10 * time.Second)
-	for {
+	for received := false; !received; {
 		select {
 		case event := <-events:
 			if event.Type != "accounts" {
@@ -425,13 +436,28 @@ func TestNewRuntimeWiresFixedAccountsHook(t *testing.T) {
 			}
 			data, _ := event.Data.(map[string]any)
 			accounts, _ := data["accounts"].([]api.AdminAccount)
-			for _, account := range accounts {
-				if account.ID == ids[0] && account.ProxyPoolFixedPort != 0 {
-					return
-				}
+			if !fixedPort(accounts) {
+				t.Fatalf("管理页收到的账户列表没有固定端口: %+v", accounts)
 			}
+			received = true
 		case <-deadline:
-			t.Fatal("回调触发后管理页没有收到带固定端口的账户列表")
+			t.Fatal("管理页没有收到账户列表")
 		}
+	}
+	feed := requests.adminFeed()
+	builds := feed.stats.builds[adminFeedListLane].Load()
+	hook()
+	if !admin.service.modelAccessPublishPending.Load() {
+		t.Fatal("回调应排上账户列表的合并推送")
+	}
+	if !waitUntil(10*time.Second, func() bool {
+		return !admin.service.modelAccessPublishPending.Load() && feed.dirty[adminFeedAccounts].Load() == 0 &&
+			feed.stats.builds[adminFeedListLane].Load() > builds
+	}) {
+		t.Fatal("合并推送之后集中推送没有重新构建账户列表")
+	}
+	version := feed.current[adminFeedAccounts].Load()
+	if accounts, _ := version.data.(map[string]any)["accounts"].([]api.AdminAccount); !fixedPort(accounts) {
+		t.Fatalf("集中推送的账户列表没有固定端口: %+v", accounts)
 	}
 }

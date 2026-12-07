@@ -1,9 +1,7 @@
 package app
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -73,6 +71,8 @@ type requestRegistry struct {
 	consoleHandler slog.Handler
 	// dropReportInterval 大于 0 时替代 consoleDropReportInterval（只给包内测试调低）
 	dropReportInterval time.Duration
+	// feed 为管理页的集中推送（见 admin_feed.go），第一个管理页连接建立时创建
+	feed atomic.Pointer[adminFeed]
 }
 
 type eventSubscriber struct {
@@ -290,14 +290,32 @@ func adminAccountCounts(counts aistudio.AccountStateCounts) api.AdminAccountCoun
 }
 
 func (admin *runtimeAdmin) Accounts(context.Context) ([]api.AdminAccount, error) {
-	statuses := admin.pool.Status()
+	return admin.accountsFrom(admin.pool.Status()), nil
+}
+
+// accountsFrom 由账户池状态列表生成管理接口的账户列表（GET /api/accounts 与集中推送共用）：标上 IP 池的固定端口、默认出口与补充池关系
+func (admin *runtimeAdmin) accountsFrom(statuses []aistudio.AccountStatus) []api.AdminAccount {
 	accounts := make([]api.AdminAccount, 0, len(statuses))
 	for _, status := range statuses {
 		accounts = append(accounts, adminAccountDTO(status))
 	}
 	admin.ipPool().markAccounts(accounts)
 	admin.workers.markExtraAccounts(accounts)
-	return accounts, nil
+	return accounts
+}
+
+// feedLists 为集中推送（见 admin_feed.go）构建账户列表与冷却列表：两份共用一次账户池状态（Status() 在账户池锁内整理全部账户）
+func (admin *runtimeAdmin) feedLists(wantAccounts bool, wantCooldowns bool) ([]api.AdminAccount, []api.AdminCooldown) {
+	statuses := admin.pool.Status()
+	var accounts []api.AdminAccount
+	var cooldowns []api.AdminCooldown
+	if wantAccounts {
+		accounts = admin.accountsFrom(statuses)
+	}
+	if wantCooldowns {
+		cooldowns = adminCooldownsFrom(statuses, time.Now())
+	}
+	return accounts, cooldowns
 }
 
 // normalizeAccountProxy 规范化管理接口提交的账户代理（见 config.NormalizeProxy），出错按 400 invalid_account 返回。
@@ -1226,19 +1244,20 @@ func (admin *runtimeAdmin) syncAccountModelCatalog(ctx context.Context, account 
 	admin.service.publishModelAccess()
 }
 
-// publishRuntimeSnapshot 推送管理页权威运行状态
+// publishRuntimeSnapshot 推送管理页权威运行状态：状态与模型目录立即推送；账户列表与冷却列表只标记，由集中推送的协程构建
+// （见 admin_feed.go）。会在 runtimeManager 持有 manager.mu 写锁时被调用（startService 调 StartService / StopService），
+// 这里不能同步构建或等待构建。没有管理页连接时不推送，也不整理模型目录
 func (admin *runtimeAdmin) publishRuntimeSnapshot(ctx context.Context, status api.AdminStatus) {
-	models, err := admin.Models(ctx)
-	if err != nil {
+	admin.requests.noteAdminFeed(feedLists)
+	if !admin.requests.hasSubscribers() {
 		return
 	}
-	accounts, err := admin.Accounts(ctx)
+	models, err := admin.Models(ctx)
 	if err != nil {
 		return
 	}
 	admin.requests.publish(api.AdminEvent{Type: "status", Data: status})
 	admin.requests.publish(api.AdminEvent{Type: "models", Data: map[string]any{"models": models}})
-	admin.requests.publish(api.AdminEvent{Type: "accounts", Data: map[string]any{"accounts": accounts}})
 }
 
 // account 返回单个账户的管理视图：直接构建这一个账户的状态，不经过 Status() 的全量列表与缓存，管理操作刚写入的变化立即可见
@@ -1275,9 +1294,10 @@ func (admin *runtimeAdmin) loginRequest(account *aistudio.Account, directory str
 	}
 }
 
+// adminAccountDTO 投影一个账户的管理视图。Models 直接用账户池给的模型列表（账户池按目录缓存、只读，见 aistudio 的
+// accountStatusModelsLocked），不再逐个账户复制：账户上千时每次整理全部账户要多分配几 MB；调用方不得修改它
 func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
-	models := make([]string, len(status.Models))
-	copy(models, status.Models)
+	models := status.Models
 	message := status.Message
 	if !status.Enabled {
 		// 停用账户显示停用原因与时间；所属组织停用了 AI Studio（或服务受限等）时接上这个原因（新账户自动处理验证未通过的停用原因里
@@ -1654,54 +1674,10 @@ func (admin *runtimeAdmin) Cooldowns(context.Context) ([]api.AdminCooldown, erro
 	return adminCooldownList(admin.pool), nil
 }
 
-// adminCooldownList 为管理接口的冷却列表（GET /api/cooldowns 与“cooldowns”推送事件共用）：全局 * 冷却按账户目录里的每个模型展开，
-// 每个键取较晚的一条
+// adminCooldownList 为管理接口的冷却列表（GET /api/cooldowns；集中推送与账户列表共用一次账户池状态，见 feedLists）：
+// 全局 * 冷却按账户目录里的每个模型展开，每个键取较晚的一条（见 adminCooldownsFrom）
 func adminCooldownList(pool *aistudio.AccountPool) []api.AdminCooldown {
-	statuses := pool.Status()
-	cooldowns := make([]api.AdminCooldown, 0)
-	now := time.Now()
-	for _, account := range statuses {
-		models := make(map[string]struct{}, len(account.Models))
-		for _, modelID := range account.Models {
-			models[modelID] = struct{}{}
-		}
-		effective := make(map[string]aistudio.CooldownState)
-		if global, ok := account.Cooldowns["*"]; ok && global.Active(now) {
-			for modelID := range models {
-				effective[modelID] = global
-			}
-		}
-		for key, cooldown := range account.Cooldowns {
-			if key == "*" || !cooldown.Active(now) {
-				continue
-			}
-			modelID, build := strings.CutPrefix(key, string(aistudio.ChannelBuild)+":")
-			if _, ok := models[modelID]; !ok && !build {
-				continue
-			}
-			if current, ok := effective[key]; !ok || cooldown.Until.After(current.Until) {
-				effective[key] = cooldown
-			}
-		}
-		modelIDs := make([]string, 0, len(effective))
-		for modelID := range effective {
-			modelIDs = append(modelIDs, modelID)
-		}
-		sort.Strings(modelIDs)
-		for _, key := range modelIDs {
-			cooldown := effective[key]
-			channel := string(aistudio.ChannelPlayground)
-			modelID, build := strings.CutPrefix(key, string(aistudio.ChannelBuild)+":")
-			if build {
-				channel = string(aistudio.ChannelBuild)
-			}
-			cooldowns = append(cooldowns, api.AdminCooldown{
-				AccountID: account.ID, AccountLabel: account.Label, Channel: channel,
-				ModelID: modelID, Until: cooldown.Until, Reason: cooldown.Reason, Verify: aistudio.VerifyCooldownKind(cooldown.Reason),
-			})
-		}
-	}
-	return cooldowns
+	return adminCooldownsFrom(pool.Status(), time.Now())
 }
 
 func (admin *runtimeAdmin) Requests(context.Context) ([]api.AdminRequest, error) {
@@ -1729,7 +1705,9 @@ func (admin *runtimeAdmin) Events(ctx context.Context) (<-chan api.AdminEvent, e
 	return openAdminEvents(ctx, admin.lifecycle, admin.requests, admin)
 }
 
-// openAdminEvents 创建绑定进程生命周期的管理事件流
+// openAdminEvents 创建绑定进程生命周期的管理事件流。状态、账户列表与冷却列表的更新由集中推送构建（见 admin_feed.go）：全部连接
+// 共用同一份快照与编码，有变化才推送；初始事件里的账户列表与冷却列表同样取集中推送的当前版本（必要时先同步构建一次）。
+// ctx 带 api.WithAdminEventsDelta 的连接（GET /api/events?delta=1）在第一份整份列表之后改收增量事件
 func openAdminEvents(
 	ctx context.Context,
 	lifecycle context.Context,
@@ -1738,170 +1716,75 @@ func openAdminEvents(
 ) (<-chan api.AdminEvent, error) {
 	eventCtx, cancel := context.WithCancel(ctx)
 	stopLifecycle := context.AfterFunc(lifecycle, cancel)
+	fail := func(err error) (<-chan api.AdminEvent, error) {
+		stopLifecycle()
+		cancel()
+		return nil, err
+	}
 	subscriber := requests.subscribe(eventCtx)
 	models, err := source.Models(eventCtx)
 	if err != nil {
-		stopLifecycle()
-		cancel()
-		return nil, err
+		return fail(err)
 	}
 	status, err := source.Status(eventCtx)
 	if err != nil {
-		stopLifecycle()
-		cancel()
-		return nil, err
+		return fail(err)
 	}
-	accounts, err := source.Accounts(eventCtx)
+	conn, accounts, cooldowns, err := requests.adminFeed().attach(source, api.AdminEventsDelta(ctx))
 	if err != nil {
-		stopLifecycle()
-		cancel()
-		return nil, err
-	}
-	cooldowns, err := source.Cooldowns(eventCtx)
-	if err != nil {
-		stopLifecycle()
-		cancel()
-		return nil, err
+		return fail(err)
 	}
 	live := requests.activateSubscriber(
 		subscriber,
 		[]api.AdminEvent{
 			{Type: "status", Data: status},
 			{Type: "models", Data: map[string]any{"models": models}},
-			{Type: "accounts", Data: map[string]any{"accounts": accounts}},
+			accounts.notice(),
 		},
-		[]api.AdminEvent{{Type: "cooldowns", Data: cooldowns}},
+		[]api.AdminEvent{cooldowns.notice()},
 	)
-	events := make(chan api.AdminEvent, 16)
+	// 不带缓冲：集中推送的快照在写出协程接收之前一直改取最新版本（见 adminFeedSend），慢链路上在途的快照最多两份（正在写的一份与
+	// 交出时的最新版本），不会排着几份旧的全量快照
+	events := make(chan api.AdminEvent)
 	go func() {
 		defer stopLifecycle()
 		defer cancel()
 		defer close(events)
-		var refreshTimer *time.Timer
-		var refresh <-chan time.Time
-		refreshAccounts := false
-		refreshCooldowns := false
-		defer func() {
-			if refreshTimer != nil {
-				refreshTimer.Stop()
-			}
-		}()
-		var statuses statusDedupe
-		send := func(event api.AdminEvent) bool {
-			if !statuses.fresh(event) {
-				return true
-			}
-			select {
-			case events <- event:
-				return true
-			case <-eventCtx.Done():
-				return false
-			}
-		}
-		scheduleRequestRefresh := func(event api.AdminEvent) {
-			request := event.Data.(api.AdminRequest)
-			if request.State != "queued" {
-				refreshAccounts = true
-			}
-			if request.State != "queued" && request.State != "running" {
-				refreshCooldowns = true
-			}
-			if refresh != nil {
-				return
-			}
-			if refreshTimer == nil {
-				refreshTimer = time.NewTimer(adminRequestRefreshLatency)
-			} else {
-				refreshTimer.Reset(adminRequestRefreshLatency)
-			}
-			refresh = refreshTimer.C
-		}
+		defer conn.close()
 		for {
+			var event api.AdminEvent
 			select {
-			case event, ok := <-live:
+			case received, ok := <-live:
 				if !ok {
 					return
 				}
-				if !send(event) {
-					return
-				}
-				if event.Type == "request" {
-					scheduleRequestRefresh(event)
-				}
-			case <-refresh:
-				refresh = nil
-				accountsChanged := refreshAccounts
-				cooldownsChanged := refreshCooldowns
-				refreshAccounts = false
-				refreshCooldowns = false
-				updates, err := adminRequestStateUpdates(eventCtx, source, accountsChanged, cooldownsChanged)
-				if err != nil {
-					return
-				}
-				for _, update := range updates {
-					if !send(update) {
-						return
-					}
-				}
+				event = received
 			case <-eventCtx.Done():
 				return
+			}
+			send, pending := conn.prepare(event)
+			for pending {
+				// 这一类已经有新版本时先改取（写出协程同时在等时 select 随机选，可能交出旧版本）
+				select {
+				case <-send.changed:
+					send, pending = conn.latest(send.kind)
+					continue
+				default:
+				}
+				select {
+				case events <- send.event:
+					conn.commit(send)
+					pending = false
+				case <-send.changed:
+					// 等写出协程接收期间这一类有了新版本：改取最新版本（按这个连接已发出的版本重算增量；状态与已发出的相同时不再发）
+					send, pending = conn.latest(send.kind)
+				case <-eventCtx.Done():
+					return
+				}
 			}
 		}
 	}()
 	return events, nil
-}
-
-// statusDedupe 为一个管理页连接的状态快照去重：last 为最近一次发出的状态快照（生成时刻 Time 清零后编码）
-type statusDedupe struct {
-	last []byte
-}
-
-// fresh 判断事件是否要发出：内容与上一次发出的状态快照相同（只是生成时刻 Time 不同不算变化，Time 每次都不同）的不再发出，
-// 其余事件总是发出
-func (dedupe *statusDedupe) fresh(event api.AdminEvent) bool {
-	status, ok := event.Data.(api.AdminStatus)
-	if !ok || event.Type != "status" {
-		return true
-	}
-	status.Time = time.Time{}
-	encoded, err := json.Marshal(status)
-	if err != nil {
-		return true
-	}
-	if bytes.Equal(encoded, dedupe.last) {
-		return false
-	}
-	dedupe.last = encoded
-	return true
-}
-
-// adminRequestStateUpdates 合并请求状态引起的管理页快照变化
-func adminRequestStateUpdates(
-	ctx context.Context,
-	source adminEventSource,
-	accountsChanged bool,
-	cooldownsChanged bool,
-) ([]api.AdminEvent, error) {
-	status, err := source.Status(ctx)
-	if err != nil {
-		return nil, err
-	}
-	updates := []api.AdminEvent{{Type: "status", Data: status}}
-	if accountsChanged {
-		accounts, accountsErr := source.Accounts(ctx)
-		if accountsErr != nil {
-			return nil, accountsErr
-		}
-		updates = append(updates, api.AdminEvent{Type: "accounts", Data: map[string]any{"accounts": accounts}})
-	}
-	if cooldownsChanged {
-		cooldowns, cooldownsErr := source.Cooldowns(ctx)
-		if cooldownsErr != nil {
-			return nil, cooldownsErr
-		}
-		updates = append(updates, api.AdminEvent{Type: "cooldowns", Data: cooldowns})
-	}
-	return updates, nil
 }
 
 // start 登记活动请求；经 /ultra 进入的请求标记为 Ultra 号池
@@ -2179,6 +2062,10 @@ func (subscriber *eventSubscriber) enqueueLocked(event api.AdminEvent) {
 	case "status", "models", "accounts", "cooldowns":
 		for index := len(subscriber.pending) - 1; index >= 0; index-- {
 			if subscriber.pending[index].Type == event.Type {
+				// 状态快照保留生成时刻较新的一份：集中推送构建的状态与步骤变化时即时推送的状态交错到达时，晚到的旧快照不覆盖新的
+				if event.Type == "status" && olderStatus(event, subscriber.pending[index]) {
+					return
+				}
 				subscriber.pending[index] = event
 				return
 			}
@@ -2203,6 +2090,13 @@ func (subscriber *eventSubscriber) enqueueLocked(event api.AdminEvent) {
 	if subscriber.pendingRequests >= adminRequestCompactAt {
 		subscriber.trimPendingLocked("request", adminRequestRetain)
 	}
+}
+
+// olderStatus 判断状态事件 event 的生成时刻早于 than 的（任一方没有生成时刻时不算）
+func olderStatus(event api.AdminEvent, than api.AdminEvent) bool {
+	status, ok := event.Data.(api.AdminStatus)
+	pending, pendingOK := than.Data.(api.AdminStatus)
+	return ok && pendingOK && !status.Time.IsZero() && status.Time.Before(pending.Time)
 }
 
 func (subscriber *eventSubscriber) trimPendingLocked(eventType string, retain int) {
@@ -2340,9 +2234,20 @@ func (registry *requestRegistry) activateSubscriber(
 }
 
 func (registry *requestRegistry) publishLocked(event api.AdminEvent) {
+	registry.noteAdminFeedLocked(event)
 	for subscriber := range registry.subscribers {
 		subscriber.enqueue(event)
 	}
+}
+
+// hasSubscribers 判断有没有管理页连接（订阅者）：没有时即时推送的快照不必整理
+func (registry *requestRegistry) hasSubscribers() bool {
+	if registry == nil {
+		return false
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	return len(registry.subscribers) > 0
 }
 
 // publish 向管理页订阅者发布增量事件

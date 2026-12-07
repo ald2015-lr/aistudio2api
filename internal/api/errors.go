@@ -80,6 +80,21 @@ func writeSSE(w http.ResponseWriter, event string, payload any) error {
 	return http.NewResponseController(w).Flush()
 }
 
+// writeSSEData 写入预先编码好的事件数据（管理事件流的集中推送：多个连接共用同一份字节）并刷新网络缓冲；
+// data 为紧凑 JSON（json.Marshal 的输出不含换行），写出的内容与 writeSSE 逐字节相同，只是不再编码、不经 Fprintf 复制
+func writeSSEData(w http.ResponseWriter, data []byte) error {
+	if _, err := io.WriteString(w, "data: "); err != nil {
+		return err
+	}
+	if _, err := w.Write(data); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(w, "\n\n"); err != nil {
+		return err
+	}
+	return http.NewResponseController(w).Flush()
+}
+
 // writeSSEText 写入文本事件并刷新网络缓冲
 func writeSSEText(w http.ResponseWriter, data string) error {
 	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {

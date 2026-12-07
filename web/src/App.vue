@@ -8,20 +8,34 @@ import {
   onUnmounted,
   reactive,
   ref,
+  toRaw,
   useId,
   watch,
 } from 'vue'
+import {
+  acceptFetched,
+  acceptFull,
+  newListVersion,
+  receiveAccountsDelta,
+  receiveCooldownsDelta,
+  requestResync,
+  resetListVersion,
+  resyncDone,
+  type ListVersion,
+} from '@/adminFeed'
 import { api, openAdminEvents, type EventConnection, type EventsState } from '@/api'
 import { assetReloadBlocked, recoverFromAssetError, useUnsavedGuard } from '@/assetRecovery'
 import { useI18n, type TranslationKey } from '@/i18n'
 import type {
   Account,
+  AccountsDelta,
   AdminLog,
   AdminEvent,
   BalancedPartition,
   EgressStatus,
   Model,
   Cooldown,
+  CooldownsDelta,
   RequestSummary,
   ServiceConfig,
   ServiceStatus,
@@ -122,6 +136,10 @@ const logs = ref<AdminLog[]>([])
 const accounts = ref<Account[]>([])
 const models = ref<Model[]>([])
 const cooldowns = ref<Cooldown[]>([])
+// accountsVersion、cooldownsVersion 为两份列表在页面上的版本号与事件流连接序号：事件流带 delta=1，第一份整份之后收增量，
+// 按版本号合并或丢弃，断档时重新读取（规则见 adminFeed.ts）
+const accountsVersion = newListVersion<AccountsDelta>()
+const cooldownsVersion = newListVersion<CooldownsDelta>()
 const requests = ref<RequestSummary[]>([])
 const config = ref<ServiceConfig | null>(null)
 const startPending = ref(false)
@@ -950,13 +968,19 @@ async function loadStatus(): Promise<void> {
   }
 }
 
-async function loadAccounts(): Promise<void> {
+// loadAccounts 读取账户列表，返回读取是否成功
+async function loadAccounts(): Promise<boolean> {
   loading.accounts = accounts.value.length === 0
   errors.accounts = ''
+  const epoch = accountsVersion.epoch
   try {
-    accounts.value = await api.accounts()
+    const { list, seq } = await api.accounts()
+    // 比本地这份旧的（推送已经更新）或事件流在读取期间重新连接过的结果不采用
+    if (acceptFetched(accountsVersion, seq, epoch)) accounts.value = list
+    return true
   } catch (error) {
     errors.accounts = messageOf(error)
+    return false
   } finally {
     loading.accounts = false
   }
@@ -978,16 +1002,53 @@ async function loadModels(): Promise<void> {
   }
 }
 
-async function loadCooldowns(): Promise<void> {
+// loadCooldowns 读取冷却列表，返回读取是否成功
+async function loadCooldowns(): Promise<boolean> {
   loading.cooldowns = cooldowns.value.length === 0
   errors.cooldowns = ''
+  const epoch = cooldownsVersion.epoch
   try {
-    cooldowns.value = await api.cooldowns()
+    const { list, seq } = await api.cooldowns()
+    if (acceptFetched(cooldownsVersion, seq, epoch)) cooldowns.value = list
+    return true
   } catch (error) {
     errors.cooldowns = messageOf(error)
+    return false
   } finally {
     loading.cooldowns = false
   }
+}
+
+// resync 在增量接不上（断档或对不上）时重新读取整份：同一时间只读一次，读取期间收到的接不上的增量先存着，读完按到达顺序交回
+// deliver 重新处理：版本号不大于读到的丢弃，接得上的合并，仍然接不上的（读取之后又断档）再读一次（规则见 adminFeed.ts 的
+// requestResync、resyncDone）。load 意外抛错时按读取失败结束，之后的断档照常再要求
+async function resync<D>(
+  version: ListVersion<D>,
+  load: () => Promise<boolean>,
+  deliver: (seq: number, delta: D) => void,
+): Promise<void> {
+  if (!requestResync(version)) return
+  let ok = false
+  try {
+    ok = await load()
+  } finally {
+    for (const queued of resyncDone(version, ok)) deliver(queued.seq, queued.delta)
+  }
+}
+
+// receiveAccounts 处理账户列表的一份增量（事件流收到的，或补全的读取结束后交回的）：合并出新数组再整体换上（没变的账户沿用原对象），
+// 只看数组引用的监听照常触发
+function receiveAccounts(seq: number, delta: AccountsDelta): void {
+  const merged = receiveAccountsDelta(accountsVersion, toRaw(accounts.value), seq, delta)
+  if (merged === 'resync') void resync(accountsVersion, loadAccounts, receiveAccounts)
+  else if (Array.isArray(merged)) accounts.value = merged
+}
+
+// receiveCooldowns 处理冷却列表的一份增量，同 receiveAccounts
+function receiveCooldowns(seq: number, delta: CooldownsDelta): void {
+  const merged = receiveCooldownsDelta(cooldownsVersion, toRaw(cooldowns.value), seq, delta)
+  if (merged === 'resync') void resync(cooldownsVersion, loadCooldowns, receiveCooldowns)
+  else if (Array.isArray(merged)) cooldowns.value = merged
 }
 
 async function loadRequests(): Promise<void> {
@@ -1112,7 +1173,11 @@ function handleAdminEvent(event: AdminEvent): void {
     return
   }
   if (event.type === 'accounts') {
-    accounts.value = event.data.accounts
+    if (acceptFull(accountsVersion, event.seq)) accounts.value = event.data.accounts
+    return
+  }
+  if (event.type === 'accounts_delta') {
+    receiveAccounts(event.seq, event.data)
     return
   }
   if (event.type === 'models') {
@@ -1120,7 +1185,11 @@ function handleAdminEvent(event: AdminEvent): void {
     return
   }
   if (event.type === 'cooldowns') {
-    cooldowns.value = event.data
+    if (acceptFull(cooldownsVersion, event.seq)) cooldowns.value = event.data
+    return
+  }
+  if (event.type === 'cooldowns_delta') {
+    receiveCooldowns(event.seq, event.data)
     return
   }
   replaceByID(requests.value, event.data)
@@ -1147,6 +1216,9 @@ onMounted(async () => {
   eventConnection = openAdminEvents(
     handleAdminEvent,
     () => {
+      // 新连接的第一份账户列表与冷却列表一定是整份：清空版本号（服务重启后版本号重新起算）
+      resetListVersion(accountsVersion)
+      resetListVersion(cooldownsVersion)
       pendingLogs = []
       if (logFlushTimer !== undefined) {
         window.clearTimeout(logFlushTimer)

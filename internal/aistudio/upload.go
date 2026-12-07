@@ -879,7 +879,9 @@ func (s *PooledService) UploadInlineMediaToLease(
 			return rewritten, temporary, nil
 		}
 	}
+	tokenStartedAt := time.Now()
 	token, uploadErr := s.accessTokenForLease(targetCtx, target)
+	tokenElapsed := time.Since(tokenStartedAt)
 	drive, ok := s.client.transport.(DriveTransport)
 	if uploadErr == nil && !ok {
 		uploadErr = fmt.Errorf("AI Studio transport 不支持 Drive")
@@ -897,6 +899,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 	}
 	// 上传之前读认证代际：存储空间已满与上传成功按它记进记忆（见 noteDriveUpload）
 	generation, current := s.driveAuthGeneration(target)
+	uploadStartedAt := time.Now()
 	uploadCtx, cancelUploads := context.WithCancel(targetCtx)
 	resultChannel := make(chan uploadResult, len(jobs))
 	for index, job := range jobs {
@@ -924,6 +927,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 		}
 	}
 	cancelUploads()
+	uploadElapsed := time.Since(uploadStartedAt)
 	copyOffset := len(temporary.copies)
 	// storageFull 为有附件的上传返回 403 storageQuotaExceeded，otherFailure 为有别的失败（第一个失败之后取消的其余上传不算）
 	storageFull, otherFailure := false, false
@@ -952,6 +956,7 @@ func (s *PooledService) UploadInlineMediaToLease(
 		uploadErr = errors.Join(uploadErr, s.markLeaseAuthFailure(target, uploadErr))
 		return nil, nil, errors.Join(uploadErr, temporary.Cleanup())
 	}
+	bindStartedAt := time.Now()
 	for index, job := range jobs {
 		file := results[index].file
 		if bindErr := target.BindFileResource(targetCtx, file, int64(len(job.blob.Data)), "assistants"); bindErr != nil {
@@ -971,6 +976,10 @@ func (s *PooledService) UploadInlineMediaToLease(
 	)
 	if stateErr != nil {
 		return nil, nil, errors.Join(stateErr, temporary.Cleanup())
+	}
+	// 分项耗时只在附件真的上传成功时写（见 InlineMediaTiming）
+	if timing := InlineMediaTimingFromContext(ctx); timing != nil && len(jobs) > 0 {
+		timing.Token, timing.Upload, timing.Bind, timing.Uploaded = tokenElapsed, uploadElapsed, time.Since(bindStartedAt), len(jobs)
 	}
 	return rewritten, temporary, nil
 }

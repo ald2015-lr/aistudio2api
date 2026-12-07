@@ -53,6 +53,14 @@ func TestAdminAccountExtra(t *testing.T) {
 		t.Fatalf("补充池关闭时账户列表 JSON 不应出现 extra：%s err=%v", data, err)
 	}
 
+	// 推送的账户列表由集中推送构建（见 admin_feed.go）、有变化才发出：补充池开启之前就连上管理页事件流，开启后的推送才看得到变化
+	subscribeCtx, unsubscribe := context.WithCancel(env.ctx)
+	defer unsubscribe()
+	subscription, err := openAdminEvents(subscribeCtx, subscribeCtx, env.requests, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	env.setExtra(true, 2, 3)
 	env.member(t, aistudio.BenefitTierPro, proPartitionB)
 	env.promote(t, proPartitionB)
@@ -69,9 +77,6 @@ func TestAdminAccountExtra(t *testing.T) {
 			t.Fatalf("单个账户 %s 的 extra = %q err=%v，期望 %q", accountID, account.Extra, err, extra)
 		}
 	}
-	subscribeCtx, unsubscribe := context.WithCancel(env.ctx)
-	defer unsubscribe()
-	subscription := env.requests.activateSubscriber(env.requests.subscribe(subscribeCtx), nil, nil)
 	env.service.publishModelAccessNow()
 	published := false
 	for !published {
@@ -80,10 +85,13 @@ func TestAdminAccountExtra(t *testing.T) {
 			if event.Type != "accounts" {
 				continue
 			}
-			published = true
 			list := event.Data.(map[string]any)["accounts"].([]api.AdminAccount)
-			if extras := accountExtras(list); !equalStringMaps(extras, want) {
-				t.Fatalf("推送的账户列表 extra = %v，期望 %v", extras, want)
+			// 第一份是连接建立时的（补充池还没开启），之后推送的那份要带上 extra
+			if extras := accountExtras(list); len(extras) > 0 {
+				published = true
+				if !equalStringMaps(extras, want) {
+					t.Fatalf("推送的账户列表 extra = %v，期望 %v", extras, want)
+				}
 			}
 		case <-time.After(5 * time.Second):
 			t.Fatal("没有推送账户列表")

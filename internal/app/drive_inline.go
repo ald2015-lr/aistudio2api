@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -68,6 +69,17 @@ type driveSummarySource interface {
 // inlineMediaUploader 为能把内联附件上传到租约账号 Drive 的生成服务（aistudio.PooledService，generateWithRetry 按匿名接口断言）
 type inlineMediaUploader interface {
 	UploadInlineMediaToLease(context.Context, *aistudio.AccountLease, []aistudio.Content, *aistudio.TemporaryFileCopies) ([]aistudio.Content, *aistudio.TemporaryFileCopies, error)
+}
+
+// inlineMediaTimingFields 返回“内联附件处理完成”一行末尾的分项耗时 ` | 换token=… | 上传=… | 绑定=…`（各项精确到毫秒，不到 0.5ms 写 0s）：
+// 换 Drive token、全部附件并发上传到全部返回、绑定资源与写回账户状态。只在附件真的上传过时有（aistudio.InlineMediaTiming 的 Uploaded
+// 大于 0）；Build 通道直接携带附件、没有上传时为空，这一行与原来相同
+func inlineMediaTimingFields(timing aistudio.InlineMediaTiming) string {
+	if timing.Uploaded == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" | 换token=%s | 上传=%s | 绑定=%s",
+		timing.Token.Round(time.Millisecond), timing.Upload.Round(time.Millisecond), timing.Bind.Round(time.Millisecond))
 }
 
 // 生产路径靠类型断言接上 Drive 选号、状态计数与附件上传：断言失败时静默跳过（Drive 选号整体失效、/api/status 不再返回 drive），

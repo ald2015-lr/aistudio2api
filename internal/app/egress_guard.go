@@ -1601,7 +1601,8 @@ func (guard *egressGuard) adminStatus() ([]api.AdminEgress, *api.AdminEgressSumm
 // adminStatusAbnormal 只列出判定成立或已撤销的出口（排序同 status），正常的只计入汇总。IP 池开启后出口很多
 // （静态每个端口一个，动态每个会话一个、与账户数相当），全部列出会让每 3 秒一次的状态轮询带上几百上万条记录；正常的出口也不投影计数
 // （各出口 10 分钟历史求和）。账户池计数只取判定器有状态的出口（EgressSnapshotFor），其余出口只按账户池给的总数计入正常：
-// 管理页事件流有请求时最快每 50ms 取一次状态，逐个构造全部出口会让账户池锁被长时间占着
+// 有管理页连接、有请求时集中推送最多每 100ms 取一次状态（全进程一次，与连接数无关，见 admin_feed.go），逐个构造全部出口会让账户池锁
+// 被长时间占着
 func (guard *egressGuard) adminStatusAbnormal() ([]api.AdminEgress, *api.AdminEgressSummary) {
 	snapshot, total := guard.poolSnapshotFor(guard.stateKeys())
 	now := guard.clock()

@@ -549,13 +549,24 @@ func TestAdminCooldownVerifyKind(t *testing.T) {
 	}
 }
 
-// watchCooldownEvents 订阅管理事件，返回收到的“cooldowns”推送（按到达顺序）
-func watchCooldownEvents(t *testing.T, requests *requestRegistry) func() [][]api.AdminCooldown {
+// watchCooldownEvents 经管理页事件流订阅（冷却列表由集中推送构建，见 admin_feed.go），先读到连接建立时的那份冷却列表，
+// 返回之后收到的“cooldowns”推送（按到达顺序）
+func watchCooldownEvents(t *testing.T, admin *runtimeAdmin) func() [][]api.AdminCooldown {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	subscriber := requests.subscribe(ctx)
-	events := requests.activateSubscriber(subscriber, nil, nil)
+	events, err := openAdminEvents(ctx, ctx, admin.requests, admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for initial := false; !initial; {
+		select {
+		case event := <-events:
+			initial = event.Type == "cooldowns"
+		case <-time.After(5 * time.Second):
+			t.Fatal("没有收到初始的冷却列表")
+		}
+	}
 	var mu sync.Mutex
 	var received [][]api.AdminCooldown
 	go func() {
@@ -598,22 +609,34 @@ func TestModelVerifyClearPublishesCooldowns(t *testing.T) {
 		}
 		return true
 	}
-	received := watchCooldownEvents(t, admin.requests)
-	cooled()
+	received := watchCooldownEvents(t, admin)
+	// 集中推送只在列表有变化时发出：先让管理页收到带验证冷却的列表，清掉之后的那份才算变化
+	coolAndPublish := func() {
+		t.Helper()
+		cooled()
+		admin.service.publishCooldownsNow()
+		if !waitUntil(3*time.Second, func() bool {
+			events := received()
+			return len(events) > 0 && !verifyFree(events[len(events)-1])
+		}) {
+			t.Fatalf("写入验证冷却并推送后管理页应收到带验证冷却的列表，收到 %d 次", len(received()))
+		}
+	}
+	coolAndPublish()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if account, err := admin.VerifyAccount(ctx, accountID); err != nil || account.Authenticated == nil || !*account.Authenticated {
 		t.Fatalf("验证应通过: %+v err=%v", account, err)
 	}
-	// 合并推送要 3 秒：1 秒内收到的只能是立即推送
-	if !waitUntil(time.Second, func() bool {
+	// 合并推送要 3 秒，集中推送最多每秒构建一次：2 秒内收到的只能是立即推送
+	if !waitUntil(2*time.Second, func() bool {
 		events := received()
 		return len(events) > 0 && verifyFree(events[len(events)-1])
 	}) {
 		t.Fatalf("验证通过后应立即推送不含验证冷却的冷却列表，收到 %d 次", len(received()))
 	}
+	coolAndPublish()
 	before := len(received())
-	cooled()
 	admin.service.forgetPermissionDenied(accountID, "认证文件更新")
 	if !waitUntil(2*modelAccessPublishDelay, func() bool {
 		events := received()

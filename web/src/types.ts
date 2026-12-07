@@ -1182,12 +1182,37 @@ export interface ProxyTestResult {
   slot?: string
 }
 
+// AccountsDelta 为增量事件 accounts_delta 的 data（事件流带 delta=1 时才有）：把版本 base（或 base 与事件 seq 之间任一版本）的
+// 账户列表变成事件 seq 的版本。先去掉 removed 与 accounts 里的账户，其余保持原来的相对顺序，再把 accounts 依次放到 indexes 指定的
+// 位置（新列表里的下标，从小到大），结果共 total 个账户（合并见 adminFeed.ts）
+export interface AccountsDelta {
+  base: number
+  total: number
+  accounts: Account[]
+  indexes: number[]
+  removed: string[]
+}
+
+// CooldownsDelta 为增量事件 cooldowns_delta 的 data：accounts 列出的账户的冷却整组替换为 cooldowns 里这些账户现在的冷却（没有的即清空），
+// 先去掉这些账户的全部冷却，再把 cooldowns 依次放到 indexes 指定的位置，结果共 total 条；base 同 AccountsDelta
+export interface CooldownsDelta {
+  base: number
+  total: number
+  accounts: string[]
+  cooldowns: Cooldown[]
+  indexes: number[]
+}
+
+// AdminEvent 为管理事件流的事件。seq 为集中推送的版本号（status、accounts、cooldowns 与两种增量事件；旧版服务与步骤变化时即时推送的
+// status 没有）
 export type AdminEvent =
-  | { type: 'status'; data: ServiceStatus }
+  | { type: 'status'; seq?: number; data: ServiceStatus }
   | { type: 'log'; data: AdminLog }
-  | { type: 'accounts'; data: { accounts: Account[] } }
+  | { type: 'accounts'; seq?: number; data: { accounts: Account[] } }
   | { type: 'models'; data: { models: Model[] } }
-  | { type: 'cooldowns'; data: Cooldown[] }
+  | { type: 'cooldowns'; seq?: number; data: Cooldown[] }
+  | { type: 'accounts_delta'; seq: number; data: AccountsDelta }
+  | { type: 'cooldowns_delta'; seq: number; data: CooldownsDelta }
   | { type: 'request'; data: RequestSummary }
 
 export type PlaygroundProtocol = 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini'

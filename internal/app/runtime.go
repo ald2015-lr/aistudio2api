@@ -37,10 +37,17 @@ func newRuntime(
 	startedAt := time.Now()
 	requests.log("service", "INFO", "运行时装配 | 1/3 | 载入账户")
 	store := aistudio.NewAccountStore(strings.Split(cfg.AuthStates, ",")...)
+	loadStartedAt := time.Now()
 	accounts, loadFailures := store.LoadTolerant()
+	loadElapsed := time.Since(loadStartedAt).Round(time.Millisecond)
 	for _, failure := range loadFailures {
 		requests.log("service", "WARN", "跳过无法载入的账户目录 | 错误="+strings.TrimSpace(failure.Error()))
 	}
+	// 载入账户（读全部账户目录）的耗时单独一行，启动时并行载入值不值得做按它判断（见 docs/upstream-port.md 第二节第 9 项）。
+	// 不以“运行时装配”开头：tools/diag_build.sh 把“运行时装配 | 1/3”记为一次服务启动
+	requests.log("service", "INFO", fmt.Sprintf(
+		"账户载入完成 | 账户=%d | 跳过=%d | 耗时=%s", len(accounts), len(loadFailures), loadElapsed,
+	))
 	logDeviceBoundSessions(requests, accounts, "启动时")
 	if err := launchCtx.Err(); err != nil {
 		return nil, nil, nil, err
@@ -3705,32 +3712,31 @@ func (service *trackedService) publishCooldowns() {
 	service.publishModelAccess()
 }
 
-// publishCooldownsNow 立即推送冷却列表（管理页上的手动操作使用：清除 403 记录、验证通过）
+// publishCooldownsNow 推送冷却列表（管理页上的手动操作使用：清除 403 记录、验证通过）：标记集中推送的冷却列表（见 admin_feed.go），
+// 不等合并推送的 3 秒，由推送协程按节拍构建、有变化才推送；没有管理页连接时不构建
 func (service *trackedService) publishCooldownsNow() {
 	if service == nil || service.pool == nil || service.requests == nil || service.lifecycle != nil && service.lifecycle.Err() != nil {
 		return
 	}
 	service.cooldownsPublishPending.Store(false)
-	service.requests.publish(api.AdminEvent{Type: "cooldowns", Data: adminCooldownList(service.pool)})
+	service.requests.noteAdminFeed(feedCooldowns)
 }
 
-// publishModelAccessNow 立即推送账户列表与模型目录（管理页上的手动操作使用）；有待推送的冷却列表时一并推送
+// publishModelAccessNow 推送账户列表与模型目录（管理页上的手动操作与合并推送使用）；有待推送的冷却列表时一并推送。账户列表、
+// 冷却列表与状态只标记集中推送（见 admin_feed.go），由推送协程构建，不在调用方的协程里整理全部账户；模型目录立即推送，
+// 没有管理页连接时不整理
 func (service *trackedService) publishModelAccessNow() {
 	if service.lifecycle.Err() != nil {
 		return
 	}
+	kinds := feedAccounts | feedStatus
 	if service.cooldownsPublishPending.Swap(false) {
-		defer service.requests.publish(api.AdminEvent{Type: "cooldowns", Data: adminCooldownList(service.pool)})
+		kinds |= feedCooldowns
 	}
-	statuses := service.pool.Status()
-	accounts := make([]api.AdminAccount, 0, len(statuses))
-	for _, status := range statuses {
-		accounts = append(accounts, adminAccountDTO(status))
+	service.requests.noteAdminFeed(kinds)
+	if service.requests.hasSubscribers() {
+		service.requests.publish(api.AdminEvent{Type: "models", Data: map[string]any{"models": service.catalogModels()}})
 	}
-	service.workers.ipPool().markAccounts(accounts)
-	service.workers.markExtraAccounts(accounts)
-	service.requests.publish(api.AdminEvent{Type: "accounts", Data: map[string]any{"accounts": accounts}})
-	service.requests.publish(api.AdminEvent{Type: "models", Data: map[string]any{"models": service.catalogModels()}})
 }
 
 // refreshAccountModelCatalog 立即同步单个账户的目录（管理操作、导入与批量启用：不受后台同步的暂停与速率限制）
@@ -6006,12 +6012,14 @@ func (service *trackedService) generateForModel(
 				err = fmt.Errorf("内联附件上传服务不可用")
 			} else {
 				uploadStartedAt := time.Now()
+				// mediaTiming 带回换 token、上传与绑定的分项耗时，只在附件真的上传成功时写入（见 aistudio.InlineMediaTiming）
+				var mediaTiming aistudio.InlineMediaTiming
 				uploadContents, heldImages := request.Contents, []heldInlineImage(nil)
 				if interactionModel {
 					uploadContents, heldImages = holdInlineImages(request.Contents)
 				}
 				request.Contents, attemptCopies, err = uploader.UploadInlineMediaToLease(
-					requestCtx, lease, uploadContents, attemptCopies,
+					aistudio.ContextWithInlineMediaTiming(requestCtx, &mediaTiming), lease, uploadContents, attemptCopies,
 				)
 				if err == nil {
 					request.Contents, err = restoreInlineImages(request.Contents, heldImages)
@@ -6070,7 +6078,8 @@ func (service *trackedService) generateForModel(
 					}
 				} else if err == nil {
 					service.requests.log(accountLabel, "INFO", fmt.Sprintf(
-						"内联附件处理完成 | 附件=%d | 原始=%dB | 耗时=%s", mediaCount, mediaBytes, uploadElapsed,
+						"内联附件处理完成 | 附件=%d | 原始=%dB | 耗时=%s%s", mediaCount, mediaBytes, uploadElapsed,
+						inlineMediaTimingFields(mediaTiming),
 					))
 				}
 			}
