@@ -29,6 +29,13 @@ var closeRuntimeHooks struct {
 	beforeWorkersClose atomic.Pointer[func()]
 }
 
+// newRuntimeHooks 为装配运行时（newRuntime）的测试钩子，只给包内测试用，生产为空：rpcTransport 非空时代替协议客户端普通 RPC 的
+// MakerSuite HTTP 传输（公共头发现与 HTTP 发送；外面照常包着认证续签重放），测试据此把管理验证的接口复核、目录同步等接到本地假上游，
+// 不连外网。只在装配时读一次；受保护的生成请求（WorkerProtectedTransport）仍用 MakerSuite HTTP 传输，启动 Worker 之后才会用到
+var newRuntimeHooks struct {
+	rpcTransport atomic.Pointer[aistudio.RPCTransport]
+}
+
 // newRuntime 装配单个生成服务实例
 func newRuntime(
 	launchCtx context.Context,
@@ -120,8 +127,13 @@ func newRuntime(
 	}
 	refresher := newAuthRuntimeRefresher(workers, headers, requests, cfg.Proxy)
 	workers.refresher = refresher
+	// 普通 RPC 的发送：生产为 MakerSuite HTTP 传输；包内测试经 newRuntimeHooks 换成本地假上游
+	var rpcTransport aistudio.RPCTransport = transport
+	if hooked := newRuntimeHooks.rpcTransport.Load(); hooked != nil {
+		rpcTransport = *hooked
+	}
 	client, err := aistudio.NewClient(aistudio.ClientOptions{
-		Transport:       &authRetryTransport{transport: transport, refresher: refresher},
+		Transport:       &authRetryTransport{transport: rpcTransport, refresher: refresher},
 		Protected:       &authRetryProtectedTransport{transport: protected, refresher: refresher},
 		ContextProvider: requestContext,
 	})

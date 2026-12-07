@@ -209,6 +209,153 @@ func TestExtraStartOnlyColdAccounts(t *testing.T) {
 	}
 }
 
+// TestExtraLaunchRelayNotLost 补充池预热的接力不会因为撞上另一次正在跑的补充池预热而丢掉。WSC=2 时补充池预热每次只发起 1 个启动，
+// 补满靠每个启动成功后的接力；第一个启动在途时，另一次补充池预热（对账、keepWarm 主预热之后的补充池预热或别的接力）按快照认为启动仍在途、
+// 不再补，它还占着锁时第一个启动成功，接力撞上 TryLock。原先接力被直接丢掉，补充池停在 1 个 Worker，要等下一轮 keepWarm（测试里没有）；
+// 现在撞上锁的接力记下重跑请求，占着锁的一方释放之前按最新的成员缓存再跑一轮，补到 2 个。CI 上 TestExtraStartOnlyColdAccounts 与
+// TestExtraMaxAttempts 偶发只启动了 1 个就是这个竞态：对账自己的那次补充池预热还没释放锁，第一个启动已经成功、接力被丢
+func TestExtraLaunchRelayNotLost(t *testing.T) {
+	env := newExtraEnv(t, []string{partitionNormalA}, []string{proPartitionA, proPartitionB}, 1, 3, 1, 3, 3, 4)
+	env.member(t, aistudio.BenefitTierPro, proPartitionA, proPartitionB)
+	gate := make(chan struct{})
+	env.mu.Lock()
+	env.gate = gate
+	env.mu.Unlock()
+	// 对账发起第一个补充池启动（每次只发起 1 个），启动停在 gate
+	env.service.extraPass(env.ctx)
+	if !waitUntil(5*time.Second, func() bool { return len(env.launches()) == 1 }) {
+		t.Fatalf("对账应发起 1 个补充池启动，实际 %v", env.launches())
+	}
+	// 另一次补充池预热：第一个启动仍在途，按快照不再补；钩子让它跑完这一轮后占着锁，直到放行
+	held, proceed := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	hook := func() {
+		once.Do(func() {
+			close(held)
+			<-proceed
+		})
+	}
+	env.manager.extraLaunchHeld.Store(&hook)
+	t.Cleanup(func() { env.manager.extraLaunchHeld.Store(nil) })
+	launched := make(chan struct{})
+	go func() {
+		defer close(launched)
+		env.manager.extraLaunch(env.manager.extraView.Load())
+	}()
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("第二次补充池预热应占住锁")
+	}
+	// 放行第一个启动：成功后的接力撞上锁；等它的 goroutine 结束（接力已经返回），再放开锁
+	close(gate)
+	env.manager.extraLaunches.Wait()
+	close(proceed)
+	<-launched
+	env.waitLaunches(t)
+	if got := env.in(aistudio.PoolScopeExtra); !slices.Equal(got, []string{proPartitionA, proPartitionB}) {
+		t.Fatalf("补充池 Worker = %v，期望两个冷成员都已启动（撞上锁的接力不应丢）", got)
+	}
+	if got := env.launches(); len(got) != 2 {
+		t.Fatalf("补充池预热启动了 %v，期望每个冷成员各一次", got)
+	}
+}
+
+// TestExtraLaunchRerunKeepsMainStarted 撞上锁的 keepWarm 补充池预热（extraLaunchAfterPrewarm(view, true)，这一轮刚发起了主预热）
+// 由别的调用替它跑时，仍按主预热在运行计（I8，见 extraLaunchRoomWith）：fillWarm 还没置 fillActive 时补充池最多 1 个在途，不按主预热
+// 不在运行给 max(1, WSC−1)，与不撞锁时同一调用的结果相同。替它跑的是占着锁的一方（对账或接力，mainStarted=false）重跑，或新取到锁的接力；
+// 随后撞上锁的接力不把它改回普通的重跑请求。若沿用跑这一轮的调用自己的 mainStarted，WSC=4 时补充池一下子补到 3 个在途、
+// 抢先占走后台冷启动名额
+func TestExtraLaunchRerunKeepsMainStarted(t *testing.T) {
+	ids := extraIDsOf("rerun-main", 4)
+	env := newExtraEnv(t, ids, nil, 0, 1, 0, 1, 4, 4)
+	env.manager.warmConcurrency.Store(4)
+	env.manager.startupSlots.resized()
+	gate := make(chan struct{})
+	env.mu.Lock()
+	env.gate = gate
+	env.mu.Unlock()
+	var opened sync.Once
+	open := func() { opened.Do(func() { close(gate) }) }
+	t.Cleanup(open)
+	inflight := func() int {
+		env.manager.extraMu.Lock()
+		defer env.manager.extraMu.Unlock()
+		return len(env.manager.extraStarting)
+	}
+	// 对账（mainStarted=false）时只有 1 个成员：发起 1 个启动（停在 gate），钩子让它跑完这一轮后占着锁，直到放行
+	env.member(t, aistudio.BenefitTierFree, ids[0])
+	held, proceed := make(chan struct{}), make(chan struct{})
+	var once, released sync.Once
+	release := func() { released.Do(func() { close(proceed) }) }
+	t.Cleanup(release)
+	hook := func() {
+		once.Do(func() {
+			close(held)
+			<-proceed
+		})
+	}
+	env.manager.extraLaunchHeld.Store(&hook)
+	t.Cleanup(func() { env.manager.extraLaunchHeld.Store(nil) })
+	passed := make(chan struct{})
+	go func() {
+		defer close(passed)
+		env.service.extraPass(env.ctx)
+	}()
+	select {
+	case <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("对账的补充池预热应占住锁")
+	}
+	// 等这个启动走到 gate（已打上补充池标记），下面的对账才把它计为留存的补充池 Worker、补充池目标为 4 个
+	if !waitUntil(5*time.Second, func() bool { return len(env.launches()) == 1 }) || inflight() != 1 {
+		t.Fatalf("前提：对账应发起 1 个补充池启动，冷启动 %v，在途 %d 个", env.launches(), inflight())
+	}
+	// 占着锁期间又有 3 个成员加入；keepWarm 这一轮刚发起了主预热（fillWarm 还没置 fillActive），接着的补充池预热撞上锁，
+	// 随后一次接力（mainStarted=false）也撞上锁
+	env.member(t, aistudio.BenefitTierFree, ids[1:]...)
+	view := env.service.extraReconcile(env.ctx)
+	if view == nil || env.manager.extraTarget(view) != 4 || env.manager.fillActive.Load() {
+		t.Fatal("前提：补充池目标为 4 个、主预热的 fillActive 还没置上")
+	}
+	env.manager.extraLaunchAfterPrewarm(view, true)
+	env.manager.extraLaunch(view)
+	if got, again := inflight(), env.manager.extraLaunchAgain.Load(); got != 1 || again != extraRerunMain {
+		t.Fatalf("撞上锁的两次调用应只记下带主预热的重跑请求：在途 %d 个，重跑请求 %d（期望 %d）", got, again, extraRerunMain)
+	}
+	release()
+	select {
+	case <-passed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("占着锁的一方放行后应重跑一轮并返回")
+	}
+	if got := inflight(); got != 1 {
+		t.Fatalf("撞上锁的 keepWarm 补充池预热重跑之后补充池在途 %d 个，期望仍为 1（按主预热在运行计最多 1 个，已有 1 个在途）", got)
+	}
+	// 对照：不撞锁时同一调用同样不发起
+	env.manager.extraLaunchAfterPrewarm(env.manager.extraView.Load(), true)
+	if got := inflight(); got != 1 {
+		t.Fatalf("不撞锁的 keepWarm 补充池预热之后补充池在途 %d 个，期望 1", got)
+	}
+	// 新取到锁的接力（mainStarted=false）取走 keepWarm 留下的重跑请求：keepWarm 撞锁、记下请求之后占着锁的一方释放，它重跑之前
+	// 这次接力先取到锁。这一轮同样按主预热在运行计，重跑请求随之取走
+	env.manager.extraLaunchAgain.Store(extraRerunMain)
+	env.manager.extraLaunch(env.manager.extraView.Load())
+	if got, again := inflight(), env.manager.extraLaunchAgain.Load(); got != 1 || again != extraRerunNone {
+		t.Fatalf("取走 keepWarm 重跑请求的接力之后补充池在途 %d 个，期望 1；重跑请求 %d，应已取走", got, again)
+	}
+	// 之后的接力照常按主预热不在运行计，补到 max(1, WSC−1)=3 个在途（上面的 1 个不是别的上限挡住的）；放行之后补满 4 个
+	env.manager.extraLaunch(env.manager.extraView.Load())
+	if got := inflight(); got != 3 {
+		t.Fatalf("接力之后补充池在途 %d 个，期望 max(1, WSC−1)=3", got)
+	}
+	open()
+	env.waitLaunches(t)
+	if got := env.in(aistudio.PoolScopeExtra); !slices.Equal(got, ids) {
+		t.Fatalf("补充池 Worker = %v，期望 4 个成员都已启动", got)
+	}
+}
+
 // TestExtraStartCountsInExtra 补充池 Worker 计入补充池、不占家分区的槽位：补充池启动之后家分区仍能扩容到自己的峰值
 func TestExtraStartCountsInExtra(t *testing.T) {
 	env := newExtraEnv(t, nil, []string{proPartitionA, proPartitionB, "pro-c@example.com"}, 0, 1, 1, 2, 1, 1)

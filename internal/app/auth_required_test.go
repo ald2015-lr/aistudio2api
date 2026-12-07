@@ -327,14 +327,30 @@ func TestAuthRequiredLegacyMigration(t *testing.T) {
 	}
 }
 
-// authRestartGen 为一代生成服务：newRuntime 装配、不 Start（没有 Worker、目录同步与复核循环，不发网络请求）。每一代开始前忘掉进程级的登记表，
-// 模拟换了一个新进程
+// authRestartGen 为一代生成服务：newRuntime 装配、不 Start（没有 Worker、目录同步与复核循环）；协议客户端的普通 RPC 接本地假上游 upstream，
+// 不连外网。每一代开始前忘掉进程级的登记表，模拟换了一个新进程
 type authRestartGen struct {
 	stop    context.CancelFunc
 	service *trackedService
 	admin   *runtimeAdmin
 	close   func() error
 	closed  bool
+	// upstream 为这一代的普通 RPC 假上游
+	upstream *restartGenUpstream
+}
+
+// restartGenUpstream 为 authRestartGen 的普通 RPC 假上游，登录一律按有效应答：ListModels 与 GetAiStudioBenefitTier 同目录测试的
+// catalogRPCTransport（testRuntimeModel 一个模型、权益 Free），Build 模型目录（ProxyUnaryCall）为空列表；各方法的请求次数见 count
+type restartGenUpstream struct {
+	catalogRPCTransport
+}
+
+func (upstream *restartGenUpstream) Do(ctx context.Context, rpc aistudio.RPCRequest) (*aistudio.RPCResponse, error) {
+	response, err := upstream.catalogRPCTransport.Do(ctx, rpc)
+	if err == nil && rpc.Method == "ProxyUnaryCall" {
+		response.Body = io.NopCloser(strings.NewReader(`["{\"models\":[]}"]`))
+	}
+	return response, err
 }
 
 // forgetAuthRegistries 忘掉 root 对应的进程级登记表（需要登录、403 无权限、组织停用）
@@ -359,12 +375,19 @@ func startAuthRestartGen(t *testing.T, root string) *authRestartGen {
 	cfg.AuthStates = root
 	cfg.WAABackend = config.WAABackendGo
 	lifecycle, stop := context.WithCancel(ctx)
+	// 普通 RPC 接本地假上游：管理验证“浏览器已登录”之后的接口复核（ProbeLogin），验证通过、浏览器登录、Chrome 重新导入与重新上传之后的
+	// 目录同步都经它。原先用 newRuntime 装配的 MakerSuite HTTP 传输直连 Google：没有外网时按网络错误放行，CI 拿到真实的 401
+	// （测试 Cookie 是假的），接口复核判定失效、目录同步经续签重放把账户重新标成需要登录
+	upstream := &restartGenUpstream{catalogRPCTransport{listModels: catalogTestRaw(t, catalogTestRow(testRuntimeModel, 0.7))}}
+	var hooked aistudio.RPCTransport = upstream
+	previous := newRuntimeHooks.rpcTransport.Swap(&hooked)
 	service, admin, closeRuntime, err := newRuntime(ctx, lifecycle, cfg, requests, nil)
+	newRuntimeHooks.rpcTransport.Store(previous)
 	if err != nil {
 		cancel()
 		t.Fatal(err)
 	}
-	gen := &authRestartGen{stop: stop, service: service, admin: admin, close: closeRuntime}
+	gen := &authRestartGen{stop: stop, service: service, admin: admin, close: closeRuntime, upstream: upstream}
 	t.Cleanup(func() {
 		gen.shutdown(t)
 		admin.pool.WaitBackground()
@@ -926,6 +949,10 @@ func TestAuthRecordClearedByVerifyEvenDisabled(t *testing.T) {
 	gen.admin.login = &verifyTestLogin{verification: aistudio.LoginVerification{Authenticated: true}}
 	if account, err := gen.admin.VerifyAccount(context.Background(), accountID); err != nil || account.Authenticated == nil || !*account.Authenticated {
 		t.Fatalf("验证应通过：%+v err=%v", account, err)
+	}
+	// 浏览器已登录之后的接口复核走真实的 ProbeLogin，经本地假上游（不连外网）按登录有效应答
+	if gen.upstream.count("GetAiStudioBenefitTier") == 0 || !hasLogContaining(gen.service.requests, "账户验证完成 | 已认证=true", "接口复核=通过") {
+		t.Fatalf("接口复核应经假上游并通过：GetAiStudioBenefitTier %d 次，日志 = %v", gen.upstream.count("GetAiStudioBenefitTier"), gen.logs())
 	}
 	if _, recorded := gen.service.authRequired.entryOf(accountID); recorded || pool.AuthHold(accountID) != "" {
 		t.Fatal("停用账户验证通过也应清除记录与保持")

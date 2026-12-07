@@ -169,9 +169,15 @@ type extraState struct {
 	// extraIdleReason、extraIdleAt 为补充池预热等待与失败日志的去重（与主预热的 noteWarmIdle 同一规则、各记各的，extraMu）
 	extraIdleReason string
 	extraIdleAt     time.Time
-	// extraLaunchMu 防止补充池预热重入（TryLock）；extraLaunches 跟踪补充池预热的 goroutine，Close 时等它们退出
-	extraLaunchMu sync.Mutex
-	extraLaunches sync.WaitGroup
+	// extraLaunchMu 防止补充池预热重入（TryLock）；extraLaunchAgain 为撞上锁的调用记下的重跑请求（extraRerun*），占着锁的一方释放之前
+	// 按它再跑一轮，其中有 keepWarm 刚发起主预热之后的调用（mainStarted）时重跑同样按主预热在运行计（见 extraLaunchWith）；
+	// extraLaunches 跟踪补充池预热的 goroutine，Close 时等它们退出
+	extraLaunchMu    sync.Mutex
+	extraLaunchAgain atomic.Int32
+	extraLaunches    sync.WaitGroup
+	// extraLaunchHeld 只给包内测试：补充池预热持锁跑完一轮、释放 extraLaunchMu 之前调用（生产为空），测试据此让一次补充池预热占着锁，
+	// 核对这期间撞上锁的接力不会丢、keepWarm 的 mainStarted 随重跑请求带上
+	extraLaunchHeld atomic.Pointer[func()]
 	// extraView 为 extraPass 算好的成员缓存（见 extraView）；补充池关闭且没有补充池 Worker 时为 nil
 	extraView atomic.Pointer[extraView]
 	// extraLastLaunch 为最近一次发起补充池预热的时刻（UnixNano），防饿死用；extraPausedUntil 为出口限流暂停冷启动后的退避期限
@@ -1052,7 +1058,8 @@ func (manager *accountWorkerManager) extraLaunchRoomWith(mainStarted bool) int {
 	return limit - starting
 }
 
-// extraLaunch 为补充池预热（对账时调用，每个补充池启动成功后再调用一次以便连续补满；TryLock 防重入）：补充池开启、各主分区的首轮预热都已
+// extraLaunch 为补充池预热（对账时调用，每个补充池启动成功后再调用一次以便连续补满；TryLock 防重入，撞上锁的调用记下重跑请求、
+// 由占着锁的一方再跑一轮，见 extraLaunchWith）：补充池开启、各主分区的首轮预热都已
 // 出结果、不在出口暂停的退避期内时，从冷成员里补到 extraTarget（常驻数与成员数取小），每次最多 extraLaunchRoom 个。
 // 启动按后台冷启动名额排队（让给按需启动），只用补充池的空槽、不替换（ensureWorker 返回容量已满），冷启动闸门按超出常驻处理。
 // 低于目标却发不出启动时按 noteWarmIdle 的规则写预热等待。生成服务不在运行时（停服、重建期间）什么也不做：上一个启动成功后的接续
@@ -1063,19 +1070,63 @@ func (manager *accountWorkerManager) extraLaunch(view *extraView) {
 
 // extraLaunchAfterPrewarm 为 keepWarmPass 在主分区补齐预热之后发起的补充池预热（I8）：mainStarted 为这一轮刚发起了主预热，
 // 在途上限按主预热在运行计（见 extraLaunchRoomWith）。原先补充池预热在对账里、先于主预热发起，主预热那一刻没在运行时补充池先按
-// max(1, WSC−1) 发起冷启动、占住后台冷启动名额，同一轮紧接着要补齐的主分区只能拿到剩下的名额。view 为 nil（补充池关闭且没有补充池 Worker）
-// 时什么也不做
+// max(1, WSC−1) 发起冷启动、占住后台冷启动名额，同一轮紧接着要补齐的主分区只能拿到剩下的名额。撞上正在跑的补充池预热时 mainStarted
+// 随重跑请求记下，替它跑的那一轮同样按主预热在运行计（见 extraLaunchWith）。view 为 nil（补充池关闭且没有补充池 Worker）时什么也不做
 func (manager *accountWorkerManager) extraLaunchAfterPrewarm(view *extraView, mainStarted bool) {
 	manager.extraLaunchWith(view, mainStarted)
 }
 
-// extraLaunchWith 为 extraLaunch 的实现（mainStarted 见 extraLaunchAfterPrewarm）
+// 补充池预热的重跑请求（extraLaunchAgain）：没有、有、有且其中有 keepWarm 刚发起主预热之后的调用（mainStarted，重跑按主预热在运行计）。
+// 请求与它带的 mainStarted 在同一个值里一起记下、一起取走，取走请求的那一轮一定拿到其中的 mainStarted
+const (
+	extraRerunNone int32 = iota
+	extraRerunPlain
+	extraRerunMain
+)
+
+// extraLaunchWith 为 extraLaunch 的实现（mainStarted 见 extraLaunchAfterPrewarm）。同一时刻只跑一轮（extraLaunchMu）：撞上正在跑的
+// 一轮时记下重跑请求（extraLaunchAgain，mainStarted 为真时记成 extraRerunMain）就返回，由占着锁的一方释放之前按最新的成员缓存
+// 再跑一轮。原先撞上锁直接返回：占着锁的一方按它开始时的快照（刚成功的启动仍在途）已决定不再补，这次接力就丢了，补充池停在半路，
+// 要等下一轮 keepWarm（每 5 秒）才接着补
 func (manager *accountWorkerManager) extraLaunchWith(view *extraView, mainStarted bool) {
-	if view == nil || manager.lifecycle.Err() != nil || !manager.extraSettingsValue().enabled || !manager.serviceRunning() ||
-		!manager.extraLaunchMu.TryLock() {
-		return
+	for {
+		if view == nil || manager.lifecycle.Err() != nil || !manager.extraSettingsValue().enabled || !manager.serviceRunning() {
+			return
+		}
+		if !manager.extraLaunchMu.TryLock() {
+			// 占着锁的一方可能恰好在记下之前看过重跑请求、正要返回：记下之后再试一次，取到锁就自己跑。mainStarted 为假时不把已记下的
+			// extraRerunMain 改回 extraRerunPlain
+			if mainStarted {
+				manager.extraLaunchAgain.Store(extraRerunMain)
+			} else {
+				manager.extraLaunchAgain.CompareAndSwap(extraRerunNone, extraRerunPlain)
+			}
+			if !manager.extraLaunchMu.TryLock() {
+				return
+			}
+		}
+		// 先取走重跑请求再取这一轮的快照：在这之前记下请求的调用，它们的变化（启动已结束、新的成员缓存）这一轮都看得到。其中有 keepWarm
+		// 刚发起主预热之后的调用（mainStarted）时，这一轮同样按主预热在运行计，不论跑这一轮的是占着锁的一方重跑还是新取到锁的调用：
+		// 不然对账或接力（mainStarted=false）替它跑的这一轮里 fillWarm 可能还没置 fillActive，补充池按 max(1, WSC−1) 抢先占走后台冷启动名额
+		if manager.extraLaunchAgain.Swap(extraRerunNone) == extraRerunMain {
+			mainStarted = true
+		}
+		manager.extraLaunchLocked(view, mainStarted)
+		if hook := manager.extraLaunchHeld.Load(); hook != nil {
+			(*hook)()
+		}
+		manager.extraLaunchMu.Unlock()
+		if manager.extraLaunchAgain.Load() == extraRerunNone {
+			return
+		}
+		// 占着锁期间有调用撞上了锁：按最新的成员缓存再跑一轮。mainStarted 已为真（本次调用或已取走的撞锁请求）时沿用，
+		// 刚发起的主预热可能仍读不到 fillActive；这次撞锁请求带的 mainStarted 在下一轮开头随请求取走
+		view = manager.extraView.Load()
 	}
-	defer manager.extraLaunchMu.Unlock()
+}
+
+// extraLaunchLocked 为补充池预热的一轮（见 extraLaunch），调用方持有 extraLaunchMu
+func (manager *accountWorkerManager) extraLaunchLocked(view *extraView, mainStarted bool) {
 	now := time.Now()
 	owned := manager.extraOwned.Load()
 	manager.extraMu.Lock()
