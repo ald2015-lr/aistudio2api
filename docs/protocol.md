@@ -286,7 +286,7 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 | 59 | thinking summaries（思考摘要） | 85 | TTS 分段说话人 |
 | 46 | Live 实时翻译 | | |
 
-未知能力码按原值保留为 `capability_code_<N>` 或 `secondary_capability_code_<N>`。
+未知能力码按原值保留为 `capability_code_<N>` 或 `secondary_capability_code_<N>`。能力码 18（官网 EnhancedCivicAnswers）没有语义键，只保留为 `capability_code_18`；GenerateContent 据它决定 generation config 第 14 项发不发（见 [GenerateContent](#generatecontent)）。
 
 公开模型对象为已知主能力码增加以下语义键：
 
@@ -410,7 +410,7 @@ Content 形状：
 | JSON 索引 | protobuf field | 内容 |
 | ---: | ---: | --- |
 | 1 | 2 | 文本 |
-| 2 | 3 | inline data `[mime, base64]` |
+| 2 | 3 | inline data（Blob）`[mime, base64]`；带显示名时为 `[mime, base64, null, null, null, "inline-media-<N>"]`（Blob field 6） |
 | 5 | 6 | Drive file `[fileId]` |
 | 6 | 7 | 外部媒体 `[mime, url]` |
 | 7 | 8 | executable code `[languageCode, code]` |
@@ -420,6 +420,8 @@ Content 形状：
 | 12 | 13 | thought boolean |
 | 14 | 15 | thought signature |
 | 22 | 23 | transcription metadata `[text, speaker?, timestamp spans?]` |
+
+内联附件的显示名（Blob field 6，原项目 Mag1cFall/AIStudio2API v0.3.17 照官网对齐）：整个请求的内联数据按对话顺序（各角色、各轮）从 1 累计编号，用户轮的写成 `inline-media-<N>`，模型轮与工具结果轮的只占序号、不带名字；文本、Drive file、外部媒体等不占序号。编号规则与内联附件上传到 Drive 时起文件名的规则相同（见 [Drive 上传与文件 Part](#drive-上传与文件-part)）：上传成功后这些 Part 换成 Drive file Part，不带显示名；账户没有 Drive 授权、存储空间已满等改为内联发送时，对话没有截断的话用户轮的 Blob 带上同一个名字。上传按完整对话编号，Responses `truncation: auto` 删掉最早的轮次后，编码按截断后实际发送的对话重新从 1 编号，名字可能与上传时的文件名不同（内联发送时并没有这个名字的 Drive 文件，不冲突；原项目同样先截断再编码）。CountTokens 与 GenerateContent 共用这套编码，计数请求同样带显示名。显示名只写进请求体，不进 WAA binding：binding 里的内联数据照旧只是原字节的 Base64，binding 原文与加显示名之前逐字节相同。
 
 system instruction：
 
@@ -471,7 +473,7 @@ generation config 字段：
 | 6 | 7 | topK |
 | 7 | 8 | response MIME type |
 | 8 | 9 | response schema |
-| 13 | 14 | 固定值 `1` |
+| 13 | 14 | EnhancedCivicAnswers：模型目录主能力码含 18、且 response modalities 不含 AUDIO（`3`）时为 `1`，否则留空 |
 | 14 | 15 | response modalities：TEXT=`1`、IMAGE=`2`、AUDIO=`3` |
 | 15 | 16 | speech config |
 | 16 | 17 | thinking config `[1, budget?, null, level]` |
@@ -506,6 +508,8 @@ response modalities：
 | image | `[2]` | image route |
 | image + text | `[2,1]` | 显式组合请求 |
 | audio | `[3]` | speech / music route |
+
+generation config 第 14 项按原项目 Mag1cFall/AIStudio2API v0.3.17 照官网对齐（原先一律写 `1`）：目录明确不带能力码 18 的模型、以及请求音频输出（TTS 等）时留空，数组长度不变；图片、图片加文本输出照常写 `1`。Playground 生成总是先取到账户目录里的模型条目（目录没载入时先载入，目录里没有这个模型时报模型不存在、不发请求），所以实际发送时都按目录的能力码判断；不带目录信息的默认值（只在测试与 Build 的参数校验里出现）按带能力码 18 处理，与原先一样写 `1`（音频输出时同样留空）。这一判断只在生成时由能力码推出，不写进目录写盘缓存的内容键。
 
 AUDIO 采用独立输出模态。JSON Schema type code 为 string=`1`、number=`2`、integer=`3`、boolean=`4`、array=`5`、object=`6`；schema 支持 format、description、nullable、enum、items、properties、required 和 field 23 `propertyOrdering`。
 
@@ -612,7 +616,7 @@ AUDIO 采用独立输出模态。JSON Schema type code 为 string=`1`、number=`
 | candidate content | `$[0][frame][0][0][0]` | `[[parts], "model"]` |
 | candidate finish | `$[0][frame][0][0][1]` | finish reason code |
 | Part text | `...parts[part][1]` | text |
-| Part inline data | `...parts[part][2]` | `[mime, base64]` |
+| Part inline data | `...parts[part][2]` | `[mime, base64]`；GenerateContent 与 CountTokens 请求里用户轮的为 `[mime, base64, null, null, null, "inline-media-<N>"]`（Blob field 6 显示名，见 Part 字段表） |
 | Part function call | `...parts[part][10]` | `[name, Struct, callId?]` |
 | Part thought | `...parts[part][12]` | boolean |
 | Part signature | `...parts[part][14]` | signature |
@@ -1012,7 +1016,7 @@ GenerateAccessToken ["users/me"]
 
 Drive token、上传和下载使用文件所属账户的固定出口。文件 ID 与账户绑定写入 `runtime-state.json`；生成请求可以组合不同账户的文件，其他账户的文件会临时复制到本次生成账户，并在请求结束后回收副本。回收临时副本（复制的文件与内联附件上传的文件）时 `DriveDelete` 返回 404（文件已被外部删除或回收）按已删除处理、照常解绑，解绑时映射已经不在同样算成功（按上游 Mag1cFall/AIStudio2API a9a4aa5 移植）；原先 404 时既不解绑、`runtime-state.json` 留下已不存在文件的绑定，又把 404 并进这次尝试的错误。生成请求是否换号只按这次尝试本身的错误（文件复制、附件上传与生成）判断，回收副本的错误照旧并进返回与日志的错误，但不参与换号判断：原先并进去之后再判断，生成以不可换号的错误失败、清理时 Drive 返回 404、429 或 5xx 时会换到另一个账户再失败一次（额度冷却与单模型 403 早已只看这次尝试本身的错误）。
 
-生成请求的内联附件优先上传到本次生成账户，正文使用 Drive file Part。`GenerateAccessToken` 返回 `401` 或协议 Code 16 表示账户没有授权 Google Drive，包括 `OAuth error: unauthorized_client` 与 `Request is missing required authentication credential`（导入的账户多半没有走过官网的 Drive 同意，这些账户用 Cookie 认证的其他 RPC 与生成都正常）：正文保留原始 inline data Part，请求在这个账户上继续生成（Interaction 模型能内联的图片——PNG、JPEG、WebP、HEIC、HEIF、BMP、TIFF——按官网内联发送、不经这里；视频等需要 Drive 的附件改为换有 Drive 授权的账户，见 [Omni Interaction](#omni-interaction)），不写冷却、不换号、不改账户状态，也不计入登录失效与换号的次数；管理日志写 `Drive 未授权，附件改为内联`（同账户 10 分钟最多一行，见 [logging.md](logging.md)）。账户没有 Drive 授权时附件内联发送，服务不为此另设大小上限（仍只有公开接口的请求体上限），过大的文件可能被上游以 400 拒绝；较大或要重复使用的附件可先经 `/v1/files` 上传、再按文件 ID 引用。服务按账户记住“Drive 不可用”，有效期 24 小时（原先 6 小时，没有 Drive 授权的账户每 6 小时就要被请求重新试一遍；账户获得 Drive 授权只发生在重新登录或人工操作之后，两者都会让记录失效或清除），记录带着发出那次 `GenerateAccessToken` 之前的认证代际：重新登录、续签或更新认证文件推进认证代际后失效，管理验证通过时清除，任何路径换 token 成功也清除并改记“Drive 可用”（24 小时，同样带认证代际，供 Interaction 模型带视频等需要 Drive 的附件的请求选号）；记录有效期间这个账户的内联附件不再调用 `GenerateAccessToken`。两种记录写在 `runtime/model-catalogs/drive-accounts.json`（账户 ID、状态、记下时间与认证文件登录签名 Cookie 的指纹；有变化最多每 30 秒写一次，同一状态的续期最多每小时写一次，停止服务时立即写出），装配运行时按记下时间恢复，账户已删除、认证文件已换成另一个登录或已过期的记录不恢复；读到较旧快照的一方不删除比快照新的记录（读快照之后重新登录、另一个请求按新代际记下的），旧登录的结果也不覆盖新代际的记录。签名 Cookie 缺失、登录页跳转等登录失效照旧按登录失效处理；内联发送后账户若其实已登出，随后的 `GenerateContent` 返回 401，由生成的认证流程处理。Drive 上传（`DriveUpload`，可续传上传为 `DriveUploadInit`、`DriveUploadChunk`）返回 403、正文的 `reason` 为 `"storageQuotaExceeded"`（账户的 Drive 存储空间已满）时，这次的附件全部保留原始 inline data Part 随生成请求内联发送（同一批里已上传成功的副本不引用，留在临时文件里随本次尝试结束删除），不写冷却、不换号、不计入认证失败与 403 自动暂停，管理日志写 `Drive 空间已满，附件改为内联`；只认这一种原因，Drive 的其他 403（`rateLimitExceeded` 等）或空间已满与其他失败同时出现时保持失败语义（按上游 Mag1cFall/AIStudio2API efda79b、e6f067a 移植；与上游 e6f067a 不同，已上传的那几份也不引用，整批按内联发送）。服务另记“空间已满”（有效期与“Drive 不可用”相同的 24 小时，同样带认证代际、写进 `drive-accounts.json`，状态写 `f`）：记录有效期间这个账户的内联附件直接内联、不换 token、不上传，Interaction 模型需要 Drive 的附件与“Drive 不可用”一样不选它（选到时换号），`/v1/files` 上传把它排到候选最后；换到 Drive token 不清除这条记录（空间满与授权无关），任何路径的 Drive 上传成功、重新登录、管理验证通过时清除。其他需要 Drive 的路径（`/v1/files` 上传、文件下载与删除、跨账户复制文件引用、转写的临时上传）遇到 `GenerateAccessToken` 的 401 只让这次尝试失败、按原有逻辑换号（换号只在本请求内排除失败的账户），不写全局冷却，同样记住“Drive 不可用”；不固定账户的文件上传先试没有这条记录的账户，有记录的账户排在最后仍会尝试。原先除 `unauthorized_client` 外的 401 让附件尝试失败、对账户写 2 分钟模型无关的全局冷却后换号，冷却原因以 `附件授权失败` 开头；没有 Drive 授权的账户一多，带图请求把大部分驻留 Worker 挡住，纯文字请求也用不上。其他令牌错误保持失败语义。Drive 上传、下载、删除的 Bearer 401 同样不改账户状态。上传使用公开适配器输出的 MIME 和字节内容；内联 GIF 在适配层提取首帧并编码为 `image/png`。图片、音频、视频、PDF 等附件的支持范围由所选模型决定。普通文本和 YouTube 外部媒体保持各自的 Part 编码。
+生成请求的内联附件优先上传到本次生成账户，正文使用 Drive file Part。上传时 Drive 文件名为 `inline-media-<N>`（整个请求的内联附件按对话顺序累计编号，编号规则与改为内联发送时用户轮 Blob 的显示名相同；Responses `truncation: auto` 截断对话后显示名按截断后的对话重新编号，可能与这里的文件名不同，见 [Content、Part 与 system](#contentpart-与-system)）。`GenerateAccessToken` 返回 `401` 或协议 Code 16 表示账户没有授权 Google Drive，包括 `OAuth error: unauthorized_client` 与 `Request is missing required authentication credential`（导入的账户多半没有走过官网的 Drive 同意，这些账户用 Cookie 认证的其他 RPC 与生成都正常）：正文保留原始 inline data Part，请求在这个账户上继续生成（Interaction 模型能内联的图片——PNG、JPEG、WebP、HEIC、HEIF、BMP、TIFF——按官网内联发送、不经这里；视频等需要 Drive 的附件改为换有 Drive 授权的账户，见 [Omni Interaction](#omni-interaction)），不写冷却、不换号、不改账户状态，也不计入登录失效与换号的次数；管理日志写 `Drive 未授权，附件改为内联`（同账户 10 分钟最多一行，见 [logging.md](logging.md)）。账户没有 Drive 授权时附件内联发送，服务不为此另设大小上限（仍只有公开接口的请求体上限），过大的文件可能被上游以 400 拒绝；较大或要重复使用的附件可先经 `/v1/files` 上传、再按文件 ID 引用。服务按账户记住“Drive 不可用”，有效期 24 小时（原先 6 小时，没有 Drive 授权的账户每 6 小时就要被请求重新试一遍；账户获得 Drive 授权只发生在重新登录或人工操作之后，两者都会让记录失效或清除），记录带着发出那次 `GenerateAccessToken` 之前的认证代际：重新登录、续签或更新认证文件推进认证代际后失效，管理验证通过时清除，任何路径换 token 成功也清除并改记“Drive 可用”（24 小时，同样带认证代际，供 Interaction 模型带视频等需要 Drive 的附件的请求选号）；记录有效期间这个账户的内联附件不再调用 `GenerateAccessToken`。两种记录写在 `runtime/model-catalogs/drive-accounts.json`（账户 ID、状态、记下时间与认证文件登录签名 Cookie 的指纹；有变化最多每 30 秒写一次，同一状态的续期最多每小时写一次，停止服务时立即写出），装配运行时按记下时间恢复，账户已删除、认证文件已换成另一个登录或已过期的记录不恢复；读到较旧快照的一方不删除比快照新的记录（读快照之后重新登录、另一个请求按新代际记下的），旧登录的结果也不覆盖新代际的记录。签名 Cookie 缺失、登录页跳转等登录失效照旧按登录失效处理；内联发送后账户若其实已登出，随后的 `GenerateContent` 返回 401，由生成的认证流程处理。Drive 上传（`DriveUpload`，可续传上传为 `DriveUploadInit`、`DriveUploadChunk`）返回 403、正文的 `reason` 为 `"storageQuotaExceeded"`（账户的 Drive 存储空间已满）时，这次的附件全部保留原始 inline data Part 随生成请求内联发送（同一批里已上传成功的副本不引用，留在临时文件里随本次尝试结束删除），不写冷却、不换号、不计入认证失败与 403 自动暂停，管理日志写 `Drive 空间已满，附件改为内联`；只认这一种原因，Drive 的其他 403（`rateLimitExceeded` 等）或空间已满与其他失败同时出现时保持失败语义（按上游 Mag1cFall/AIStudio2API efda79b、e6f067a 移植；与上游 e6f067a 不同，已上传的那几份也不引用，整批按内联发送）。服务另记“空间已满”（有效期与“Drive 不可用”相同的 24 小时，同样带认证代际、写进 `drive-accounts.json`，状态写 `f`）：记录有效期间这个账户的内联附件直接内联、不换 token、不上传，Interaction 模型需要 Drive 的附件与“Drive 不可用”一样不选它（选到时换号），`/v1/files` 上传把它排到候选最后；换到 Drive token 不清除这条记录（空间满与授权无关），任何路径的 Drive 上传成功、重新登录、管理验证通过时清除。其他需要 Drive 的路径（`/v1/files` 上传、文件下载与删除、跨账户复制文件引用、转写的临时上传）遇到 `GenerateAccessToken` 的 401 只让这次尝试失败、按原有逻辑换号（换号只在本请求内排除失败的账户），不写全局冷却，同样记住“Drive 不可用”；不固定账户的文件上传先试没有这条记录的账户，有记录的账户排在最后仍会尝试。原先除 `unauthorized_client` 外的 401 让附件尝试失败、对账户写 2 分钟模型无关的全局冷却后换号，冷却原因以 `附件授权失败` 开头；没有 Drive 授权的账户一多，带图请求把大部分驻留 Worker 挡住，纯文字请求也用不上。其他令牌错误保持失败语义。Drive 上传、下载、删除的 Bearer 401 同样不改账户状态。上传使用公开适配器输出的 MIME 和字节内容；内联 GIF 在适配层提取首帧并编码为 `image/png`。图片、音频、视频、PDF 等附件的支持范围由所选模型决定。普通文本和 YouTube 外部媒体保持各自的 Part 编码。
 
 OpenAI 文件入口接收 `multipart/form-data` 的 `file` 与 `purpose`，单文件上限为 512 MiB。未知长度的请求使用 Drive resumable upload 和 8 MiB 分块；上传完成后 `POST /v1/files` 返回持久文件对象，`GET /v1/files/{id}` 从资源绑定读取文件名、大小、purpose 与创建时间。客户端取消会终止上传并释放账户租约。
 

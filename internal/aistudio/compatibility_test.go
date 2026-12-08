@@ -85,7 +85,7 @@ func TestFunctionCallThoughtSignature(t *testing.T) {
 			wire, err := encodePart(Part{FunctionCall: &FunctionCall{
 				ID: "call_123", Name: "fixture", Arguments: json.RawMessage(`{"value":"ok"}`),
 				ThoughtSignature: test.signature,
-			}})
+			}}, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -99,7 +99,7 @@ func TestFunctionCallThoughtSignature(t *testing.T) {
 // TestSignatureOnlyPartWire 只带签名的 Part（Anthropic thinking/redacted_thinking、Responses reasoning、Gemini 原生只带 thoughtSignature
 // 的部分）按官网写法编码为空正文加签名 [null,"",…,签名]；带正文的签名 Part 不变；binding 照旧为这个 Part 计一个空占位
 func TestSignatureOnlyPartWire(t *testing.T) {
-	wire, err := encodePart(Part{ThoughtSignature: "sig-only"})
+	wire, err := encodePart(Part{ThoughtSignature: "sig-only"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestSignatureOnlyPartWire(t *testing.T) {
 	if want := `[null,"",null,null,null,null,null,null,null,null,null,null,null,null,"sig-only"]`; string(encoded) != want {
 		t.Fatalf("只带签名的 Part = %s，期望 %s", encoded, want)
 	}
-	wire, err = encodePart(Part{Text: "answer", ThoughtSignature: "sig-text"})
+	wire, err = encodePart(Part{Text: "answer", ThoughtSignature: "sig-text"}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +290,8 @@ func TestYouTubeBindingMatchesRequestBody(t *testing.T) {
 		t.Fatalf("bindingPrompt = %q，期望 %q（外部视频为空占位，链接后的汉字保留）", prompt, " 看下讲了什么")
 	}
 	var pending []FunctionCall
-	wire, err := encodeContent(request.Contents[0], &pending)
+	mediaIndex := 0
+	wire, err := encodeContent(request.Contents[0], &pending, &mediaIndex)
 	if err != nil {
 		t.Fatal(err)
 	}

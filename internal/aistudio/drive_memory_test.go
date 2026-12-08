@@ -471,7 +471,7 @@ func TestTranscribeDriveUnavailableNoCooldown(t *testing.T) {
 // 与原先 unauthorized_client 的回退相同；整段内容（文字加内联图片）能正常编码
 func TestInlineDataPartEncoding(t *testing.T) {
 	data := []byte{1, 2, 3}
-	wire, err := encodePart(Part{InlineData: &Blob{MIME: "image/png", Data: data}})
+	wire, err := encodePart(Part{InlineData: &Blob{MIME: "image/png", Data: data}}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -480,13 +480,15 @@ func TestInlineDataPartEncoding(t *testing.T) {
 	if err != nil || string(encoded) != `[null,null,["image/png","`+base64.StdEncoding.EncodeToString(data)+`"]]` {
 		t.Fatalf("inline data wire = %s（%v）", encoded, err)
 	}
-	if _, err := encodePart(Part{InlineData: &Blob{MIME: "image/png"}}); err == nil {
+	if _, err := encodePart(Part{InlineData: &Blob{MIME: "image/png"}}, "inline-media-1"); err == nil {
 		t.Fatal("没有数据的 inline data 应报错")
 	}
 	// 固定用例：Base64 三种补齐（1、2、3 字节）、带参数的 MIME（服务自己输出的 PCM 音频，模型历史过滤也保留它）、带思考标记与语音元数据
-	// （内联分支不看这两项）与签名；MIME 与数据都非空的都要编码成功，写法与原先放 Base64 字符串时相同
+	// （内联分支不看这两项）与签名；MIME 与数据都非空的都要编码成功，写法与原先放 Base64 字符串时相同。带显示名（用户轮的内联附件，
+	// 见 encodeContent）时 Blob 补到 6 项，field 6 为显示名，签名照旧在 Part field 15
 	for _, test := range []struct {
 		part Part
+		name string
 		want string
 	}{
 		{part: Part{InlineData: &Blob{MIME: "image/jpeg", Data: []byte{0xff}}}, want: `[null,null,["image/jpeg","/w=="]]`},
@@ -502,8 +504,16 @@ func TestInlineDataPartEncoding(t *testing.T) {
 			},
 			want: `[null,null,["audio/L16;codec=pcm;rate=24000","cGNt"],null,null,null,null,null,null,null,null,null,null,null,"sig"]`,
 		},
+		{
+			part: Part{InlineData: &Blob{MIME: "image/png", Data: []byte{1, 2, 3}}}, name: "inline-media-2",
+			want: `[null,null,["image/png","AQID",null,null,null,"inline-media-2"]]`,
+		},
+		{
+			part: Part{InlineData: &Blob{MIME: "image/webp", Data: []byte{0xff}}, ThoughtSignature: "sig"}, name: "inline-media-7",
+			want: `[null,null,["image/webp","/w==",null,null,null,"inline-media-7"],null,null,null,null,null,null,null,null,null,null,null,"sig"]`,
+		},
 	} {
-		wire, err := encodePart(test.part)
+		wire, err := encodePart(test.part, test.name)
 		if err != nil {
 			t.Fatalf("%s：编码报错 %v", test.part.InlineData.MIME, err)
 		}

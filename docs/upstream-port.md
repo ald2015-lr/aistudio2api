@@ -76,7 +76,9 @@
 - 工作量：约 0.5 天。把握：中。
 - 不包括 x/net、x/crypto 等依赖库升级，那些会动到网络特征，推荐不做。
 
-### 3.3 Playground 请求和官网对齐的三处（先核对，再决定）
+### 3.3 Playground 请求和官网对齐的三处（用户 12-08 决定：第 1、2 处做，第 3 处不做）
+- 用户 12-08 核对后决定：号池里没有 Plus 账户（只有普通、Pro、Ultra），第 3 处不做；主力模型都带能力码 18，第 1、2 处在批 4 做（见第六节第 5 项）。下面是决定前的评估，留作记录。
+
 原项目 v0.3.17 说下面三处是照官网现场改的：
 1. 内联附件加上显示名 `inline-media-序号`，算 token 的请求也带。
 2. 请求里的 `config[13]` 改成“模型目录里有能力码 18、并且不是音频输出时才发”。我们现在一律发。
@@ -94,7 +96,8 @@
   2. 在管理页看一下 Plus 账户有几个。是 0 的话，第 3 处就不用做。
 - 核对后，我建议批第 2 处和第 1 处，第 3 处看 Plus 账户数再定。约 0.5 天，上线后观察 1～2 天。把握：中。
 
-### 3.4 Drive token 按账户缓存（等数据再定）
+### 3.4 Drive token 按账户缓存（不做）
+- 用户 12-08 决定不做：Drive 授权账户的比例不清楚，缓存的收益没法估（见第六节第 6 项）。下面是决定前的评估，留作记录。
 - 是什么：带图请求不再每次都重新换一次 Drive token，改成每个账户缓存 50 分钟。这会改动上传部分发请求的次数，属于禁区边缘。
 - 推荐：先做第二节第 10 项的上传计时，看 1～2 天数据。换 token 的时间占比明显再批。Drive 授权的账户少的话，多半不用做。
 
@@ -155,8 +158,8 @@
 2. 第 6 项 Drive 按钮：按“页面适配”处理。【已同意，批 2】
 3. 3.1 bindingPrompt 换写法：批。【已同意，批 4】
 4. 3.2 Go 编译器升级：批。另外请把附二第 1 条的输出发我。【已同意，批 4 照做工具链升级；附二第 1 条的输出仍请发来】
-5. 3.3 请求对齐：先把附二第 3 条的输出和 Plus 账户数发我，我再给建议。【仍在等：附二第 3 条的输出与 Plus 账户数】
-6. 3.4 Drive token 缓存：等数据再定。【等数据：第二节第 10 项（批 3）上线后 1～2 天的上传计时（换 token 的占比），以及附二第 4 条的 Drive 授权比例】
+5. 3.3 请求对齐：先把附二第 3 条的输出和 Plus 账户数发我，我再给建议。【用户 12-08 已决定：①② 做、③ 不做。③ 不做是因为用户没有 Plus 账户（号池只有普通、Pro、Ultra）；能力码 18 主力模型都带，② 之后主力模型的文字与图片请求与原先相同，只有音频输出（TTS 等）与不带能力码 18 的模型不再发 config[13]。①② 在批 4 照做：用户轮内联附件带显示名 inline-media-序号（CountTokens 同样带，binding 原文不变）；config[13] 只在目录带能力码 18、且不是音频输出时发送，不带目录信息的默认值照旧发送】
+6. 3.4 Drive token 缓存：等数据再定。【用户 12-08 已决定：不做。Drive 授权账户的比例不清楚，缓存的收益没法估】
 7. 3.5 迁移账户的任务接口：暂不做。【已同意；用户数据显示只有 1 个账户被迁移，确定不做】
 8. 顺带发现的两项：管理页推送放进批 3，模型目录只存一份放在 P2/P3 之后。【已同意】
 9. 可选：跑附一，把结果发我。如果 Build 已经全局暂停，要不要把上游通道改成只走 playground，由你决定。【批 1 已把脚本放进仓库；用户 12-07 的结果：`UPSTREAM_CHANNELS=playground`，本来就没开 Build，不用改】
@@ -285,14 +288,14 @@
      - 把旧实现留在 _test.go 里作对照，用固定种子跑至少 20 万组随机输入。
      - 跑 compatibility_test、interaction_binding_test、interaction_image_test、interaction_steps_test。
      - 上线后用 `/trace/` 比对 interaction.go:409-410 记录的 binding 字节数和 sha256。
-2. **请求形态 ①②③**：
+2. **请求形态 ①②③**（①② 已做；③ 不做，用户 12-08 决定，号池没有 Plus 账户）：
    - ①：request.go 的 encodeContent 加序号参数：所有角色都计数，只给没有文件名的 user 轮命名，和 upload.go:870 的 inline-media-N 保持一致；encodePart 写 Blob field 6；compatibility_test.go:293 的调用点跟着改。
    - ②：generate.go:249 的 wire[13] 改为“EnhancedCivicAnswers 且输出模态不含 3”。models.go 的 GenerationDefaults 新字段要加 `json:"-"`，否则 catalog_restore.go:72 的内容键会变一次、触发全部目录缓存重写；能力码 18 在 models.go:238 已经记成 capability_code_N。
-   - ③：benefit.go:53-65 加 RequestHeaderValue（Plus 返回空），applyBenefitTier（:120-131）改用它。camoufoxnative/protected.go:194 本来就跳过空头，不用改。
-   - 文档：docs/protocol.md:27、186 的权益表，GenerationConfig 第 14 项和 Blob field 6 的说明，docs/build.md:70 附近的请求头说明。
+   - ③（不做，用户 12-08 决定；benefit.go 没动）：benefit.go:53-65 加 RequestHeaderValue（Plus 返回空），applyBenefitTier（:120-131）改用它。camoufoxnative/protected.go:194 本来就跳过空头，不用改。
+   - 文档：docs/protocol.md:27、186 的权益表，GenerationConfig 第 14 项和 Blob field 6 的说明，docs/build.md:70 附近的请求头说明（权益表与请求头说明属 ③，没改）。
    - 冲突：和批 2 的 []byte 改动在 encodePart 的同一个内联分支里，先做批 2 再 rebase。
    - 测试：
-     - 四种权益 × 带或不带权益头的方法，包括 ProxyUnaryCall 和 Interaction。
+     - 四种权益 × 带或不带权益头的方法，包括 ProxyUnaryCall 和 Interaction（属 ③，不做）。
      - config[13] 的四种情形。
      - 命名：跨轮序号正确；CountTokens 带名字；换成 Drive 引用后不受影响；bindingPrompt 输出不变。
      - go vet，加 -race。
@@ -307,7 +310,7 @@
      - 在有网的机器上，用新工具链跑 go vet、`go test -race`，并用 govulncheck 对两个版本各跑一次做对比。
      - 服务器重建后冒烟：Playground 流式、HTTPS 与 SOCKS5 代理出口、proxy_probe、附件上传。
      - 对比升级前后的 RSS 和 CPU。
-4. **Drive token 缓存**（等数据）：
+4. **Drive token 缓存**（不做，用户 12-08 决定；下面是原计划，留作记录）：
    - drive_memory.go:354-359 的 accessTokenForLease 按“账户对象＋认证代次”缓存 50 分钟，同账户的并发请求合并成一次。
    - upload.go 的上传、下载、删除遇到 401 时作废缓存、重新换，只重试一次。
    - Drive 授权记忆的语义不变；token 不进日志和界面。
@@ -354,7 +357,7 @@
   所以 P1 合入后再做批 2–4。
 - **批与批之间**：
   - request.go 的 encodePart：批 2 的 []byte 对批 4 的显示名。
-  - benefit.go：批 2 的 modelUnavailableReason 对批 4 的 RequestHeaderValue。
+  - benefit.go：批 2 的 modelUnavailableReason 对批 4 的 RequestHeaderValue（③ 不做，已不存在）。
   - ModelsTable.vue、App.vue、UsagePanel：批 2 对 P3 的额度卡片。
 - **多服务器**：
   - docs/cluster-plan.md:71/112/695 是按“x/crypto v0.55.0、go.sum 不变”设计的。批 4 只加 toolchain 行，不动 go.sum；x/crypto 的升级留给 C3。
@@ -365,7 +368,7 @@
 1. 用户的 `UPSTREAM_CHANNELS` 实际值，以及 Build 是否处在全局暂停：【已确认】12-07 `tools/diag_build.sh` 显示 `UPSTREAM_CHANNELS=playground`，本来就没开 Build，暂停与否与本机无关。
 2. 新协议账户上，Build 应用代理是否另有变化：没有官网现场证据。【中】
 3. 已迁移账户在官网实际走哪个接口：需要 HAR。哪边更接近官网现场：【小】【不再需要】号池里只有 1 个账户被迁移（12-07 `tools/diag_build.sh` 第 4 段），3.5 确定不做。
-4. 请求形态 ①②③：没有抓包证据；主用模型有没有能力码 18、Plus 账户有多少，都要等用户核对；③ 原项目自己的文档前后矛盾。
+4. 请求形态 ①②③：没有抓包证据；主用模型有没有能力码 18、Plus 账户有多少，都要等用户核对；③ 原项目自己的文档前后矛盾。【已确认】用户 12-08：主力模型都带能力码 18，号池没有 Plus 账户，③ 不做；①② 照原项目在批 4 做了，仍没有抓包证据，上线后看 400 INVALID_ARGUMENT 的比例与带图、TTS 的成功率。
 5. 模型轮里的 BMP、TIFF、GIF 上游收不收。【小】
 6. AI Studio 的真实 DOM（ms-auth-request-dialog、variant="borderless"）没有在线核对。【中】
 7. Go 版本相关：
@@ -375,7 +378,7 @@
    - 新的 x/* 会不会把 go 行抬到 1.26【小】。
 8. 号池里实际有没有“没有方法”的模型。原项目说现场遇到过；附二第 3 条能查。
 9. 启动载入耗时：【已确认】12-07 用户日志显示载入 4705 个账户约 1.05 秒，第二节第 9 项不做。
-10. Drive 授权账户的比例，以及换 token 往返的耗时。它们决定第 2 节第 10 项和 3.4 的价值。
+10. Drive 授权账户的比例，以及换 token 往返的耗时。它们决定第 2 节第 10 项和 3.4 的价值。【3.4 不再需要】用户 12-08 已决定 3.4 不做；第 2 节第 10 项的改收尾顺序做不做，仍看这两项。
 11. 目录私有副本真实占多少内存：真实目录大小未知。
 12. 第 2 节第 4、7 项的工作量是本次合成估的，因为 frontend_ui 报告被截断。
 13. “new-api 不中转 Gemini Live”是推断；“404 不在 new-api 默认的自动禁用条件里”来自记忆。【中】

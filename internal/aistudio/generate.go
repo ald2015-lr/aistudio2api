@@ -246,7 +246,11 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if responseSchema != nil {
 		wire[8] = responseSchema
 	}
-	wire[13] = int64(1)
+	// 第 14 项（EnhancedCivicAnswers）：官网只在模型目录的主能力码含 18、且输出模态不含音频（3）时写 1（原项目 v0.3.17 照官网对齐，
+	// 原先一律发送）。目录明确不带能力码 18 或请求音频输出时留空，数组长度不变；不带目录信息的默认值照旧发送（见 NoEnhancedCivicAnswers）
+	if !defaults.NoEnhancedCivicAnswers && !slices.Contains(responseModalities, int64(3)) {
+		wire[13] = int64(1)
+	}
 	if responseModalities != nil {
 		wire[14] = responseModalities
 	}

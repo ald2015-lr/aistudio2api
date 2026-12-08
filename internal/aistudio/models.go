@@ -82,6 +82,12 @@ type GenerationDefaults struct {
 	ImageRoute bool
 	// OutputResolution 表示支持输出分辨率（官网会带 imageConfig 与扩展槽位）
 	OutputResolution bool
+	// NoEnhancedCivicAnswers 表示 ListModels 主能力码（field 65）不含 18（EnhancedCivicAnswers）：GenerateContent 的 GenerationConfig
+	// 第 14 项（config[13]）不发送（见 encodeGenerationConfig，原项目 v0.3.17 照官网对齐）。写成否定是为了零值照旧发送：
+	// 目录解析出的默认值按能力码填写；手工构造、不带目录信息的默认值（Playground 生成总是先取到目录条目，只有测试与 Build 的参数校验
+	// 会这样）与改前一样发送。不参与目录内容键（json:"-"）：它完全由能力码推出，能力码已在 Model.Capabilities 里，
+	// 加这一项不改变 catalogContentKey，写盘缓存不会因此整体重写
+	NoEnhancedCivicAnswers bool `json:"-"`
 	// InteractionStream 表示官网经 CreateInteractionStream 生成的模型
 	InteractionStream bool
 	// VideoResolution 为视频输出分辨率选项（video_output_resolutions）的第一项，即官网 Omni 的默认分辨率；
@@ -364,6 +370,7 @@ func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.
 		Thinking: capabilities["thinking"], ThinkingBudget: capabilities["thinking_budget"],
 		ThinkingLevel: capabilities["thinking_level"], DefaultThinkingLevel: 2,
 		ImageRoute: capabilities["image_route"], OutputResolution: capabilities["output_resolution"],
+		NoEnhancedCivicAnswers: !capabilities["capability_code_18"],
 	}
 	maxOutput, err := optionalIntField(row, 6, path, evidence)
 	if err != nil {

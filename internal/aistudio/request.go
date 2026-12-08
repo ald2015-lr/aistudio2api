@@ -98,6 +98,7 @@ func (c *Client) CountTokensForAccount(ctx context.Context, accountID string, re
 func encodeContents(contents []Content) ([]any, error) {
 	wire := make([]any, 0, len(contents))
 	var pendingCalls []FunctionCall
+	mediaIndex := 0
 	for index, content := range contents {
 		if len(content.Parts) == 0 {
 			continue
@@ -105,7 +106,7 @@ func encodeContents(contents []Content) ([]any, error) {
 		if content.Role == RoleUser && !slices.ContainsFunc(content.Parts, func(part Part) bool { return part.FunctionResult != nil }) {
 			pendingCalls = nil
 		}
-		encoded, err := encodeContent(content, &pendingCalls)
+		encoded, err := encodeContent(content, &pendingCalls, &mediaIndex)
 		if err != nil {
 			return nil, fmt.Errorf("编码 content %d: %w", index, err)
 		}
@@ -114,7 +115,10 @@ func encodeContents(contents []Content) ([]any, error) {
 	return wire, nil
 }
 
-func encodeContent(content Content, pendingCalls *[]FunctionCall) ([]any, error) {
+// encodeContent 编码一条对话轮。mediaIndex 为整个请求内联附件的累计序号：各角色、各轮的内联数据都计数，计数顺序与
+// upload.go 给内联附件起 Drive 文件名（inline-media-序号）相同；只有用户轮的内联数据带显示名 inline-media-序号（Blob field 6，
+// 原项目 v0.3.17 照官网对齐），模型轮与工具结果轮的只计数、不命名。名字只写进请求体，不改 content（bindingPrompt 照旧只读原内容）
+func encodeContent(content Content, pendingCalls *[]FunctionCall, mediaIndex *int) ([]any, error) {
 	content = attachYouTubeMedia(content)
 	role := ""
 	switch content.Role {
@@ -148,7 +152,14 @@ func encodeContent(content Content, pendingCalls *[]FunctionCall) ([]any, error)
 				*pendingCalls = slices.Delete(*pendingCalls, matched, matched+1)
 			}
 		}
-		encoded, err := encodePart(part)
+		inlineName := ""
+		if part.InlineData != nil {
+			*mediaIndex++
+			if content.Role == RoleUser {
+				inlineName = fmt.Sprintf("inline-media-%d", *mediaIndex)
+			}
+		}
+		encoded, err := encodePart(part, inlineName)
 		if err != nil {
 			return nil, fmt.Errorf("编码 part %d: %w", index, err)
 		}
@@ -157,7 +168,8 @@ func encodeContent(content Content, pendingCalls *[]FunctionCall) ([]any, error)
 	return []any{parts, role}, nil
 }
 
-func encodePart(part Part) ([]any, error) {
+// encodePart 编码一个 Part；inlineName 只用于内联数据，非空时写进 Blob field 6（显示名，见 encodeContent）
+func encodePart(part Part, inlineName string) ([]any, error) {
 	variants := 0
 	if part.Text != "" {
 		variants++
@@ -222,7 +234,12 @@ func encodePart(part Part) ([]any, error) {
 		// 数据以 []byte 原样放进数组，由 json.Marshal 编成标准 Base64（带填充）字符串：与原先先 EncodeToString 再放进数组编出的
 		// 请求体逐字节相同（Base64 字符都不需要 JSON 转义），省掉 EncodeToString 的字节缓冲与转成的字符串两份与 Base64 等长的分配
 		// （4 MiB 的图每次编码少分配约 11 MiB，原项目 v0.3.17）。这一项只交给 json.Marshal，不要按 string 读
-		wire := []any{nil, nil, []any{part.InlineData.MIME, part.InlineData.Data}}
+		blob := []any{part.InlineData.MIME, part.InlineData.Data}
+		if inlineName != "" {
+			// Blob field 6 为显示名：官网的内联附件在 GenerateContent 与 CountTokens 里都带（原项目 v0.3.17）
+			blob = append(blob, nil, nil, nil, inlineName)
+		}
+		wire := []any{nil, nil, blob}
 		return setPartThoughtSignature(wire, part.ThoughtSignature), nil
 	}
 	if part.ExternalMedia != nil {

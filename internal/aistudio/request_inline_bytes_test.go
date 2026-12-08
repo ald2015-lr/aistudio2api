@@ -14,7 +14,9 @@ import (
 // 内联数据先 EncodeToString 成 Base64 字符串再放进数组。函数体照抄改前的代码，只把调用链换成 legacy 版本；legacyEncodePart 照抄
 // 改前的整个 encodePart（含内容个数与内联数据的校验），不调用新的 encodePart：新实现在内联分支多报错、少报错或编得不同，都会与改前
 // 不一致。各分支共用的小函数（setPartThoughtSignature、encodeFilePart 等）这一改动没有碰，照旧共用。以后有意改变请求形态（例如给
-// 内联附件加显示名、改 GenerateContent 的某一项、改某种 Part 的写法）时，这几份对照要跟着改，或者连同这个测试一起删掉
+// 内联附件加显示名、改 GenerateContent 的某一项、改某种 Part 的写法）时，这几份对照要跟着改，或者连同这个测试一起删掉。
+// 内联附件加显示名（移植计划 3.3①）时照此补上了同样的命名：legacyEncodeContents 与 legacyEncodeContent 按同一规则计序号，
+// legacyEncodePart 把显示名写进 Blob field 6；对照的仍只是内联数据放 Base64 字符串还是 []byte 这一点，命名本身另见 request_alignment_test.go
 
 // legacyEncodeGenerateContentRequest 为改前的 EncodeGenerateContentRequest（generate.go），只把 encodeContents 换成 legacyEncodeContents
 func legacyEncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDefaults, runtime RequestContext) ([]byte, error) {
@@ -115,6 +117,7 @@ func legacyEncodeCountTokensRequest(request TokenCountRequest) ([]byte, error) {
 func legacyEncodeContents(contents []Content) ([]any, error) {
 	wire := make([]any, 0, len(contents))
 	var pendingCalls []FunctionCall
+	mediaIndex := 0
 	for index, content := range contents {
 		if len(content.Parts) == 0 {
 			continue
@@ -122,7 +125,7 @@ func legacyEncodeContents(contents []Content) ([]any, error) {
 		if content.Role == RoleUser && !slices.ContainsFunc(content.Parts, func(part Part) bool { return part.FunctionResult != nil }) {
 			pendingCalls = nil
 		}
-		encoded, err := legacyEncodeContent(content, &pendingCalls)
+		encoded, err := legacyEncodeContent(content, &pendingCalls, &mediaIndex)
 		if err != nil {
 			return nil, fmt.Errorf("编码 content %d: %w", index, err)
 		}
@@ -132,7 +135,7 @@ func legacyEncodeContents(contents []Content) ([]any, error) {
 }
 
 // legacyEncodeContent 为改前的 encodeContent，只把 encodePart 换成 legacyEncodePart
-func legacyEncodeContent(content Content, pendingCalls *[]FunctionCall) ([]any, error) {
+func legacyEncodeContent(content Content, pendingCalls *[]FunctionCall, mediaIndex *int) ([]any, error) {
 	content = attachYouTubeMedia(content)
 	role := ""
 	switch content.Role {
@@ -166,7 +169,14 @@ func legacyEncodeContent(content Content, pendingCalls *[]FunctionCall) ([]any, 
 				*pendingCalls = slices.Delete(*pendingCalls, matched, matched+1)
 			}
 		}
-		encoded, err := legacyEncodePart(part)
+		inlineName := ""
+		if part.InlineData != nil {
+			*mediaIndex++
+			if content.Role == RoleUser {
+				inlineName = fmt.Sprintf("inline-media-%d", *mediaIndex)
+			}
+		}
+		encoded, err := legacyEncodePart(part, inlineName)
 		if err != nil {
 			return nil, fmt.Errorf("编码 part %d: %w", index, err)
 		}
@@ -177,7 +187,7 @@ func legacyEncodeContent(content Content, pendingCalls *[]FunctionCall) ([]any, 
 
 // legacyEncodePart 为改前的 encodePart，整段照抄（只改了函数名），不调用新的 encodePart：原先只照抄内联附件分支、先调用新的
 // encodePart 再替换，新实现在内联分支对合法数据多报的错会原样出现在改前一侧，比较成了自比较
-func legacyEncodePart(part Part) ([]any, error) {
+func legacyEncodePart(part Part, inlineName string) ([]any, error) {
 	variants := 0
 	if part.Text != "" {
 		variants++
@@ -239,7 +249,11 @@ func legacyEncodePart(part Part) ([]any, error) {
 		if part.InlineData.MIME == "" || len(part.InlineData.Data) == 0 {
 			return nil, fmt.Errorf("inline data 缺少 MIME 或数据")
 		}
-		wire := []any{nil, nil, []any{part.InlineData.MIME, base64.StdEncoding.EncodeToString(part.InlineData.Data)}}
+		blob := []any{part.InlineData.MIME, base64.StdEncoding.EncodeToString(part.InlineData.Data)}
+		if inlineName != "" {
+			blob = append(blob, nil, nil, nil, inlineName)
+		}
+		wire := []any{nil, nil, blob}
 		return setPartThoughtSignature(wire, part.ThoughtSignature), nil
 	}
 	if part.ExternalMedia != nil {
@@ -563,11 +577,16 @@ func TestInlineBytesEncodingMatchesLegacy(t *testing.T) {
 				if !inlineOnlyPart(part) || len(part.InlineData.Data) >= 1<<20 {
 					continue
 				}
-				wire, err := encodePart(part)
+				// 一半带显示名（用户轮的写法）、一半不带（模型轮与工具结果轮）
+				inlineName := ""
+				if inlineChecked%2 == 1 {
+					inlineName = "inline-media-1"
+				}
+				wire, err := encodePart(part, inlineName)
 				if err != nil {
 					t.Fatalf("第 %d 组：只带内联数据的 Part（MIME %q、%d 字节）编码报错：%v", index, part.InlineData.MIME, len(part.InlineData.Data), err)
 				}
-				legacyWire, err := legacyEncodePart(part)
+				legacyWire, err := legacyEncodePart(part, inlineName)
 				if err != nil {
 					t.Fatalf("第 %d 组：改前的实现对只带内联数据的 Part 报错：%v", index, err)
 				}
