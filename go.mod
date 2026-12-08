@@ -2,6 +2,8 @@ module github.com/Mag1cFall/AIStudio2API
 
 go 1.25.0
 
+toolchain go1.26.11
+
 require (
 	github.com/bogdanfinn/fhttp v0.6.8
 	github.com/bogdanfinn/tls-client v1.15.1

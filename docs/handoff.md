@@ -50,7 +50,7 @@
 | 多服务器 C1（`ac66176`） | 完成，在 main（12-08 补完变基后的门禁） |
 | CI 偶发 `TestRateLimitEscalatesUntilRetired` | 修复中（synctest），单独提交 |
 | 多服务器 C2～C5 | 没开始。计划见 `docs/cluster-plan.md` §6～§9 |
-| 移植批 4（3.1 bindingPrompt 两遍写法、3.2 Go 1.26 工具链、3.3） | 没开始。3.3 在等用户；“启动时装配两遍”已改（见 1.2），缺门禁 |
+| 移植批 4（3.1 bindingPrompt 两遍写法、3.2 Go 1.26 工具链、3.3 ①②） | 已在 `wip-batch4` 提交（叠在“启动时装配两遍”的 `82fa078` 之上，3.1、3.3 ①②、3.2 各一个提交），internal/aistudio 的 `-race` 与定向测试通过、复查意见已改，缺第 3 节的全部门禁（含整个 internal/app）。3.3 ③（Plus 账户的 TIER0 请求头）与 3.4 Drive token 缓存按用户 12-08 的决定不做；“启动时装配两遍”已改（见 1.2），缺门禁 |
 | 额度 P2/P3（学习期试探闸门与可观测性） | 没开始。要点见第 5 节 |
 | 模型目录按内容只存一份 | 没开始 |
 | 多服务器 1b、2、3 | 没开始 |
@@ -66,7 +66,7 @@ export XDG_CACHE_HOME=$(mktemp -d)     # 每个 go test 进程一个，用完删
 (cd web && npm ci && npm run build)     # go vet/build 需要 internal/webui/dist（已被 .gitignore 忽略）
 ```
 
-- go.mod 要求 go 1.25.0，`ba4137d` 用了 Go 1.25 才正式提供的 `testing/synctest`。本机默认 go 若是 1.24，会自动下载 1.25.0 工具链；不要设 `GOTOOLCHAIN=local`。
+- go.mod 要求 go 1.25.0，`ba4137d` 用了 Go 1.25 才正式提供的 `testing/synctest`；批 4 起 go.mod 另有 `toolchain go1.26.11`。本机默认 go 低于 1.26.11（如 1.24、1.25.0）时会自动下载 go1.26.11 工具链，门禁就用它跑；toolchain 行只是最低版本，本机更高（如 1.27）时直接用本机版本，要按 1.26.11 跑就设 `GOTOOLCHAIN=go1.26.11`；不要设 `GOTOOLCHAIN=local`。最低版本另用 `GOTOOLCHAIN=go1.25.0` 检查（见 3.2，与 CI 的 Check Minimum Go Version 相同）。
 - 机器只有 4 核时，不要同时跑两个全量 `go test`。
 
 ### 3.2 全部门禁（每个提交都要跑，与 CI 一致）
@@ -77,6 +77,7 @@ go vet ./...
 go build -mod=readonly -o /tmp/aistudio2api ./cmd/aistudio2api
 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/aistudio2api
 GOOS=darwin  GOARCH=arm64 go build -o /dev/null ./cmd/aistudio2api
+GOTOOLCHAIN=go1.25.0 go vet ./... && GOTOOLCHAIN=go1.25.0 go build -mod=readonly -o /dev/null ./cmd/aistudio2api   # 最低版本
 go test -mod=readonly -race -timeout 20m ./cmd/... ./internal/...
 (cd web && npm run lint && npm test && npm run build)
 bash -n tools/*.sh
@@ -188,7 +189,7 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 2. **多服务器 C2**：模式、节点身份与认领闸门（`docs/cluster-plan.md` §6），连同上面第 4 节第 6 条。
 3. **C3**：SSH 通道、分发器、装机、状态与设置同步（§7）。**需要用户准备一台 Ubuntu 22.04 新服务器实测**；root 密码只在装机时用一次，不保存。
 4. **C4**：请求转发、快速失败、分配与计划内迁移（§8），读过载刹车状态；**C5**：运维闭环（§9）。
-5. **移植批 4**（`docs/upstream-port.md`）：3.1 `service.go` 的 bindingPrompt 两遍写法（输出逐字节相同，用户已批准）；3.2 Go 1.26 最新补丁版工具链；3.3 等用户数据。
+5. **移植批 4**（`docs/upstream-port.md`）：3.1 `service.go` 的 bindingPrompt 两遍写法（输出逐字节相同）、3.2 `toolchain go1.26.11`、3.3 ①②（内联附件显示名、config[13] 按能力码 18）已在 `wip-batch4` 提交，跑完第 3 节的全部门禁后并进 main，上线前看第 7 节更新命令下的说明。3.3 ③ 与 3.4 按用户 12-08 的决定不做（号池没有 Plus 账户；Drive 授权账户的比例不清楚）。
 6. **额度 P2**：`QUOTA_PROBE_LIMIT` 默认 1（0 关闭）。某“请求号池×模型”10 分钟内出现过每日类额度失败、之后没有成功时进入学习期，需要为该模型冷启动的选号先过闸门：同时最多 1 个试探；已有可用 Worker 的请求不受影响；试探在途时其他需要冷启动的请求等结果（计入排队上限，没有上限时立即 429）；试探成功立即退出学习期；连续 3 次每日 429 暂停 2 分钟、翻倍、最长 30 分钟、成功清零；暂停期间需冷启动的请求立即以 `PrimaryQuotaError` 返回 429（Retry-After 为剩余暂停时间），`MODEL_FALLBACKS` 照常。复用 `probe_gate.go`，另建一个实例，与过载刹车互不挡死（过载试探被 P2 拒绝算“没有过载证据”）。
 7. **额度 P3**：`/api/status` 与管理页号池面板显示学习中、暂停中的“号池×模型”；状态变化写一行 `额度试探 | 模型= | 号池= | 状态= | 在途= | 连续失败= | 近 1 分钟拦下=`，同键每分钟最多一行；同步 docs/logging.md；并入号池额度一览。
 8. 模型目录按内容只存一份。
@@ -198,10 +199,9 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 
 ## 6. 等用户回复的事项
 
-- Drive 授权的账户比例。
-- 移植计划附二第 3 条的输出，以及 Plus 账户数（决定移植第 3.3 项）。
-- 服务器上的 `go version`（决定工具链升级的做法）。
 - （可选）管理页“需要重新登录”与 403 的账号数，用来核对重启修复的效果。
+
+Drive 授权的账户比例、移植计划附二第 3 条的输出与 Plus 账户数、服务器的 `go version` 用户 12-08 已答复或已决定，见 `docs/upstream-port.md` 第六节第 4～6 项。
 
 ## 7. 必须遵守的约束（摘要）
 
@@ -218,5 +218,7 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
   ```bash
   git fetch https://github.com/ald2015-lr/aistudio2api.git main && git reset --hard FETCH_HEAD -- && ./start.sh build && ./start.sh restart
   ```
+
+  批 4 并进 main 后的第一次更新：服务器的 Go 是 go1.25.0，低于 go.mod 的 `toolchain go1.26.11`，`./start.sh build` 会先经 GOPROXY（默认 proxy.golang.org）下载 go1.26.11 工具链一次，存进 Go 模块缓存，以后复用（原先模块缓存是热的，Go 部分不用联网）。下载失败时构建在前端构建与 Go 编译之前就报错退出，`&&` 不会执行 restart，运行中的服务不受影响；proxy.golang.org 不通时把命令里的 `./start.sh build` 换成 `USE_CN_MIRROR=1 ./start.sh build`（工具链与依赖都走 goproxy.cn）。
 
   更新挑北京时间凌晨 5～7 点的低峰；更新后看哪些日志与管理页，见 `f8115eb` 与 `6d7c082` 的提交信息和 docs/logging.md。

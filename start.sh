@@ -343,7 +343,7 @@ build() {
         have "$tool" || missing+=("$tool")
     done
     if ((${#missing[@]})); then
-        fail "源码构建需要 Go 1.25+、Node.js 22.13+ 或 24+、npm；缺少：${missing[*]}"
+        fail "源码构建需要 Go 1.25+（本机较低时自动下载 go.mod 指定的编译版本）、Node.js 22.13+ 或 24+、npm；缺少：${missing[*]}"
         return 1
     fi
     if [[ ! -f web/package-lock.json ]]; then
@@ -354,13 +354,31 @@ build() {
     node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null)"
     [[ "$node_major" =~ ^[0-9]+$ ]] || node_major=0
     ((node_major >= 22)) || warn "Node.js 版本为 $(node -v 2>/dev/null)，前端构建要求 22.13+ 或 24+"
-    info "$(go version)"
 
     local npm_args=()
     if [[ "${USE_CN_MIRROR:-0}" == "1" ]]; then
         export GOPROXY="${GOPROXY:-https://goproxy.cn,direct}"
         npm_args+=(--registry=https://registry.npmmirror.com)
         info "使用国内镜像：GOPROXY=$GOPROXY，npm registry=registry.npmmirror.com"
+    fi
+
+    # go.mod 的 go 行是能编译的最低版本，toolchain 行是 go 命令至少要用的编译版本：本机 Go 低于 toolchain 行、GOTOOLCHAIN
+    # 为默认的 auto 时，go 命令第一次运行就经 GOPROXY 下载该版本（存进 Go 模块缓存，以后复用），所以放在镜像设置之后、前端构建
+    # 之前；本机 Go 更高时直接用本机版本，不换成 toolchain 行的版本
+    local go_line go_used go_want
+    go_want="$(sed -n 's/^toolchain //p' go.mod)"
+    if ! go_line="$(go version)"; then
+        fail "准备 Go 工具链失败${go_want:+（go.mod 指定 $go_want，本机 Go 较低时要下载）}；网络不通可尝试 USE_CN_MIRROR=1，或 GOTOOLCHAIN=local ./start.sh build 用本机 Go（不低于 1.25）编译"
+        return 1
+    fi
+    info "$go_line"
+    go_used="$(awk '{print $3}' <<<"$go_line")"
+    if [[ -n "$go_want" && "$go_used" != "$go_want" ]]; then
+        if [[ "$(printf '%s\n' "$go_used" "$go_want" | sort -V | head -n 1)" == "$go_used" ]]; then
+            warn "本次用 $go_used 编译，低于 go.mod 指定的 $go_want：GOTOOLCHAIN=local（环境变量、go env -w 或 Go 安装目录的 go.env）时不会自动下载，去掉这项设置或安装 $go_want 后重新构建"
+        else
+            info "本次用 $go_used 编译，高于 go.mod 指定的 $go_want（toolchain 行只是最低版本）；要固定用 $go_want 可设 GOTOOLCHAIN=$go_want ./start.sh build"
+        fi
     fi
 
     # 依赖未变化时跳过 npm ci，重复构建快很多
@@ -386,7 +404,7 @@ build() {
     info "构建 Go 程序..."
     if ! go build -trimpath -o "$BIN.tmp" ./cmd/aistudio2api; then
         rm -f "$BIN.tmp"
-        fail "Go 构建失败；Go 低于 1.25 时会自动下载工具链，网络不通可尝试 USE_CN_MIRROR=1 或安装 Go 1.25+"
+        fail "Go 构建失败；下载依赖时网络不通可尝试 USE_CN_MIRROR=1"
         return 1
     fi
     # 先写临时文件再替换，运行中的进程不受影响

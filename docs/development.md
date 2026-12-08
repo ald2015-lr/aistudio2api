@@ -9,7 +9,7 @@ AIStudio2API 使用 Go 直接调用 Google AI Studio 的 MakerSuite 私有协议
 | 场景 | 必需组件 | 说明 |
 | --- | --- | --- |
 | Release 运行 | `aistudio2api` | 首次启动自动准备 Camoufox，不需要 Python、Node.js 或 Playwright |
-| 源码运行 | Go 1.25.0+、Node.js 22.13+ 或 24+、配套 npm | Node.js 只用于构建 Vue 管理端 |
+| 源码运行 | Go 1.25.0+、Node.js 22.13+ 或 24+、配套 npm | Node.js 只用于构建 Vue 管理端；go.mod 的 go 行是最低版本，toolchain 行要求至少用 Go 1.26.11 编译，本机较低时 go 命令经 GOPROXY 自动下载，本机更高时用本机版本（要固定用 1.26.11 可设 `GOTOOLCHAIN=go1.26.11`；`GOTOOLCHAIN=local` 时一律用本机版本） |
 | Windows Chrome 导入 | Windows amd64、稳定版 Chrome | Go 程序直接读取本机 Profile 的 OAuth/DBSC 材料 |
 
 Windows 用户可以直接运行根目录的 `start.bat`。脚本优先启动已有的 `aistudio2api.exe`；源码目录缺少可执行文件时才执行 `npm ci`、前端构建与 Go 构建。程序启动后自动打开管理页面，生成服务初始保持停止；账户登录、日志查看和生成服务启停均在该页面完成。
@@ -938,7 +938,7 @@ go vet ./...
 
 Windows 发布包包含 `aistudio2api.exe` 与 `start.bat`；其他平台使用同一 Go 程序。Camoufox 在首次启动时自动准备；`WAA_BACKEND=go` 时在首次浏览器登录时准备。贡献内容聚焦单一功能或协议变更，并使用脱敏后的请求与响应样例。
 
-GitHub Actions 对 `main` 提交和 Pull Request 执行前端 lint、类型检查、构建，以及 `go.mod` 最低版本的 Go 检查。发布包使用当前稳定版 Go 构建，覆盖 Windows amd64、Linux amd64/arm64、macOS amd64/arm64。推送 `v*` 版本标签后自动创建 Release，附上二进制、启动文件、示例配置和文档；含 `-` 的标签发布为预发布版本。也可以在 Actions 页面手动运行 Build And Release 并填写版本号（如 `v1.0.0`），工作流先在 `main` 当前提交上创建该标签再构建发布；只能从 `main` 发布，标签已指向其他提交时拒绝。普通构建产物在 Actions 中保留七天，Release 附件长期保留。
+GitHub Actions 对 `main` 提交和 Pull Request 执行前端 lint、类型检查、构建，用 `go.mod` toolchain 行的版本跑 gofmt 与 Go 单元测试，再另装 go 行的最低版本（Go 1.25.0）执行 `go vet` 与构建。发布包使用当前稳定版 Go 构建，覆盖 Windows amd64、Linux amd64/arm64、macOS amd64/arm64。推送 `v*` 版本标签后自动创建 Release，附上二进制、启动文件、示例配置和文档；含 `-` 的标签发布为预发布版本。也可以在 Actions 页面手动运行 Build And Release 并填写版本号（如 `v1.0.0`），工作流先在 `main` 当前提交上创建该标签再构建发布；只能从 `main` 发布，标签已指向其他提交时拒绝。普通构建产物在 Actions 中保留七天，Release 附件长期保留。
 
 源码提交包含协议实现、前端源码和公开文档。本机账户状态、Cookie、token、proof、提示正文、响应正文和运行产物留在本机。
 

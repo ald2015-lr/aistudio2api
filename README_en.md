@@ -70,7 +70,7 @@
 
 - **Windows Release Runtime**: Windows 10 or later, `aistudio2api.exe`, and `start.bat`
 - **Linux Release Runtime**: Extract `linux-amd64.tar.gz` and run `./aistudio2api`; Camoufox needs the Firefox system libraries, on Debian/Ubuntu run `sudo apt install libgtk-3-0 libasound2 libnss3 libdbus-glib-1-2 libxtst6 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 fonts-liberation`
-- **Source Build**: Go 1.25.0+, Node.js 22.13+ or 24+, and its bundled npm
+- **Source Build**: Go 1.25.0+ (builds use at least Go 1.26.11 from the go.mod toolchain line; the go command downloads it automatically when the local Go is older and uses the local Go when it is newer), Node.js 22.13+ or 24+, and its bundled npm
 - **Operating System**: Windows, macOS, Linux
 - **Memory**: 2GB+ available memory for one account; each resident prewarmed account adds about 0.6GB
 - **Network**: Stable internet connection to Google AI Studio
@@ -103,7 +103,7 @@ The first launch downloads Camoufox for the current platform to `runtime/camoufo
 
 #### 1. Install Dependencies
 
-- Go 1.25.0 or later
+- Go 1.25.0 or later. The go.mod toolchain line makes Go 1.26.11 the minimum for builds: with an older local Go, the first go command downloads it through GOPROXY and caches it; a newer local Go is used as is (set `GOTOOLCHAIN=go1.26.11` to build with exactly 1.26.11); with `GOTOOLCHAIN=local` the local Go is always used
 - Node.js 22.13+ or 24+, with its bundled npm
 
 #### 2. Clone the Project
@@ -130,7 +130,7 @@ The first Linux or macOS launch also prepares the matching Camoufox build automa
 
 ### Method 3: Linux Server in the Background (start.sh)
 
-`start.sh` runs the service as a background process and builds it from source when the executable is missing (Go 1.25+, Node.js 22.13+ or 24+); add `USE_CN_MIRROR=1` when the build network is slow:
+`start.sh` runs the service as a background process and builds it from source when the executable is missing (Go 1.25+, downloading Go 1.26.11 from the go.mod toolchain line when the local Go is older; Node.js 22.13+ or 24+); add `USE_CN_MIRROR=1` when the build network is slow (both the Go toolchain and modules then come from goproxy.cn):
 
 ```bash
 chmod +x start.sh

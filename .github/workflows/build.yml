@@ -86,9 +86,23 @@ jobs:
           npm run lint
           npm test
           npm run build
+      - name: Read Go Versions
+        id: go-versions
+        # go.mod 的 go 行是能编译的最低版本，toolchain 行是 ./start.sh build 至少要用的编译版本（本机 Go 更高时用本机版本）；
+        # CI 的 gofmt 与单元测试固定用 toolchain 行的版本，最低版本检查用 go 行的版本，下面两次 setup-go 按读出的版本显式安装。
+        # 不用 go-version-file：setup-go 读 go.mod 时，GOTOOLCHAIN=local（本任务的环境）下只认 go 行、不认 toolchain 行
+        run: |
+          minimum="$(sed -nE 's/^go ([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' go.mod)"
+          toolchain="$(sed -nE 's/^toolchain go([0-9]+\.[0-9]+\.[0-9]+)$/\1/p' go.mod)"
+          if [[ -z "$minimum" || -z "$toolchain" ]]; then
+            echo "go.mod 的 go 行与 toolchain 行都要写到补丁号（如 go 1.25.0、toolchain go1.26.11）" >&2
+            exit 1
+          fi
+          echo "minimum=$minimum" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v7
         with:
-          go-version-file: go.mod
+          go-version: ${{ steps.go-versions.outputs.toolchain }}
           cache-dependency-path: go.sum
       - name: Check Go Formatting
         run: |
@@ -103,10 +117,24 @@ jobs:
         # internal/app 整包 -race 在 CI 上约 7～8 分钟，go test 默认每个包 10 分钟超时，显式放宽到 20 分钟
         env:
           CGO_ENABLED: '1'
-        run: go test -mod=readonly -race -timeout 20m ./cmd/... ./internal/...
-      - name: Check Minimum Go Version
         run: |
           go version
+          go test -mod=readonly -race -timeout 20m ./cmd/... ./internal/...
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ steps.go-versions.outputs.minimum }}
+          cache: false
+      - name: Check Minimum Go Version
+        # 用 go 行写的最低版本真正检查与编译一遍；GOTOOLCHAIN=local：go 命令就用刚装的这个版本，不按 toolchain 行切换
+        env:
+          GOTOOLCHAIN: local
+          MINIMUM_GO: go${{ steps.go-versions.outputs.minimum }}
+        run: |
+          go version
+          if [[ "$(go env GOVERSION)" != "$MINIMUM_GO" ]]; then
+            echo "最低版本检查应使用 $MINIMUM_GO，实际为 $(go env GOVERSION)" >&2
+            exit 1
+          fi
           go vet ./...
           go build -mod=readonly ./cmd/aistudio2api
       - uses: actions/setup-go@v7

@@ -56,7 +56,7 @@
 
 - **Windows Release 运行**: Windows 10 或更高版本、`aistudio2api.exe` 和 `start.bat`
 - **Linux Release 运行**: 解压 `linux-amd64.tar.gz` 后运行 `./aistudio2api`，Camoufox 需要 Firefox 系运行库，Debian/Ubuntu 执行 `sudo apt install libgtk-3-0 libasound2 libnss3 libdbus-glib-1-2 libxtst6 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 fonts-liberation`
-- **源码运行**: Go 1.25.0+、Node.js 22.13+ 或 24+，以及配套 npm
+- **源码运行**: Go 1.25.0+（至少用 go.mod 的 toolchain 行指定的 Go 1.26.11 编译：本机较低时 go 命令自动下载，本机更高时用本机版本）、Node.js 22.13+ 或 24+，以及配套 npm
 - **操作系统**: Windows、macOS、Linux
 - **内存**: 单账户建议 2GB+ 可用内存，每个常驻预热账户约增加 0.6GB
 - **网络**: 稳定的互联网连接访问 Google AI Studio
@@ -89,7 +89,7 @@ copy .env.example .env
 
 #### 1. 安装依赖
 
-- Go 1.25.0 或更高版本
+- Go 1.25.0 或更高版本。go.mod 的 toolchain 行要求至少用 Go 1.26.11 编译：本机较低时，go 命令第一次运行会经 GOPROXY 自动下载并缓存；本机更高时直接用本机版本（要固定用 1.26.11 可设 `GOTOOLCHAIN=go1.26.11`）；设了 `GOTOOLCHAIN=local` 时一律用本机版本
 - Node.js 22.13+ 或 24+，以及配套 npm
 
 #### 2. 克隆项目
@@ -116,7 +116,7 @@ Linux 与 macOS 首次运行同样会自动准备对应平台的 Camoufox。
 
 ### 方式三：Linux 服务器后台运行（start.sh）
 
-`start.sh` 以后台进程管理服务，缺少可执行文件时自动构建（需要 Go 1.25+、Node.js 22.13+ 或 24+），构建网络不通时可加 `USE_CN_MIRROR=1`：
+`start.sh` 以后台进程管理服务，缺少可执行文件时自动构建（需要 Go 1.25+，本机低于 go.mod 指定的 Go 1.26.11 时自动下载；Node.js 22.13+ 或 24+），构建网络不通时可加 `USE_CN_MIRROR=1`（Go 工具链与依赖都走 goproxy.cn）：
 
 ```bash
 chmod +x start.sh
