@@ -118,6 +118,10 @@ type runtimeManager struct {
 	// installed 为 installGeneration 换上的当前实例（与 current 同时写），管理页集中推送按它构建、不取 mu（见 feedBuilder）；
 	// 测试直接构造、没有经过 installGeneration 的管理器为 nil
 	installed atomic.Pointer[runtimeGeneration]
+	// boot 为 newRuntimeManager 装配并换上的初始实例与装配它的配置（只在 AUTO_START=true 时记下；由 mu 保护，见 boot_start.go）：
+	// AUTO_START 的那一次自动启动（autoStartService）在可证明等价时直接启动它，不再停止、重新装配、换实例。任何一次启动尝试
+	// （含放弃与失败）、StopService、installGeneration 都清除它；测试直接构造的管理器为 nil，启动照旧重建。C2 起只在集群模式关闭时记下
+	boot *bootGeneration
 }
 
 // newRuntimeManager 创建进程级管理器与初始生成服务。
@@ -156,6 +160,11 @@ func newRuntimeManager(
 		return nil, err
 	}
 	manager.installGeneration(generation)
+	if cfg.AutoStart {
+		manager.mu.Lock()
+		manager.boot = &bootGeneration{generation: generation, config: cfg}
+		manager.mu.Unlock()
+	}
 	go manager.superviseService()
 	return manager, nil
 }
@@ -202,7 +211,7 @@ func buildRuntimeGeneration(
 	}, nil
 }
 
-// StartService 从最新配置创建并启动新生成服务（用户启动、自动启动与应用配置）
+// StartService 从最新配置创建并启动新生成服务（管理页与接口的启动；AUTO_START 的自动启动经 autoStartService）
 func (manager *runtimeManager) StartService(ctx context.Context) (api.AdminStatus, error) {
 	return manager.startService(ctx, true)
 }
@@ -210,14 +219,25 @@ func (manager *runtimeManager) StartService(ctx context.Context) (api.AdminStatu
 // startService 启动生成服务。user 为 false 时是监督器的自动重启：不改变用户期望的运行状态，
 // 用户已经停止服务时直接放弃。开始启动之后用户按了停止（stops 变化）时同样放弃
 func (manager *runtimeManager) startService(ctx context.Context, user bool) (api.AdminStatus, error) {
+	return manager.startServiceWith(ctx, user, false)
+}
+
+// startServiceWith 为 startService 的实现；adoptBoot 只由 autoStartService 传真（见 boot_start.go）
+func (manager *runtimeManager) startServiceWith(ctx context.Context, user, adoptBoot bool) (api.AdminStatus, error) {
 	if user {
 		manager.intent.running.Store(true)
 	}
 	stops := manager.intent.stops.Load()
 	manager.startMu.Lock()
 	defer manager.startMu.Unlock()
+	// 自动启动、初始实例还在时先按启动规则读一次配置（与下面重建时一样在 startMu 内、mu 之外读文件）；
+	// 读取或校验失败时不复用，由下面原有的路径照旧停止、重新读取并返回同一个错误
+	reloaded, reloadedOK := manager.reloadForBoot(adoptBoot)
 
 	manager.mu.Lock()
+	// 初始实例只有第一次启动尝试可能直接启动：这次不论复用、重建、放弃还是失败，之后的启动（含监督器的重试）都照旧重建
+	boot := manager.boot
+	manager.boot = nil
 	// 与 StopService 在同一把锁内检查：要么停止看到 startCancel 并取消启动，要么启动看到停止并放弃
 	if manager.shuttingDown || manager.intent.stops.Load() != stops || !manager.intent.running.Load() {
 		manager.mu.Unlock()
@@ -229,6 +249,13 @@ func (manager *runtimeManager) startService(ctx context.Context, user bool) (api
 		manager.mu.Unlock()
 		return status, err
 	}
+	// 初始实例还没启动或停止过、配置与装配时相同：直接启动它（见 boot_start.go）
+	if reloadedOK && boot.adoptable(current, reloaded) {
+		launchCtx, launchCancel := context.WithCancel(manager.lifecycle)
+		manager.startCancel = launchCancel
+		manager.mu.Unlock()
+		return manager.startBootGeneration(ctx, current, launchCtx, launchCancel)
+	}
 	if _, err := current.admin.StopService(ctx); err != nil {
 		manager.mu.Unlock()
 		return api.AdminStatus{}, err
@@ -237,13 +264,8 @@ func (manager *runtimeManager) startService(ctx context.Context, user bool) (api
 	manager.startCancel = launchCancel
 	manager.mu.Unlock()
 
-	cfg, err := config.Load(manager.configPath)
+	cfg, err := manager.loadServiceConfig()
 	if err != nil {
-		manager.finishStart(launchCancel)
-		return api.AdminStatus{}, err
-	}
-	manager.overrides.Apply(&cfg)
-	if err := cfg.Validate(); err != nil {
 		manager.finishStart(launchCancel)
 		return api.AdminStatus{}, err
 	}
@@ -276,6 +298,20 @@ func (manager *runtimeManager) startService(ctx context.Context, user bool) (api
 	return status, startErr
 }
 
+// loadServiceConfig 按启动规则读取生成服务配置：.env 与进程环境 → 命令行 --auth/--proxy 覆盖 → 校验
+// （C2 起覆盖改为 effectiveOverrides，N11：只改这一处）
+func (manager *runtimeManager) loadServiceConfig() (config.Config, error) {
+	cfg, err := config.Load(manager.configPath)
+	if err != nil {
+		return config.Config{}, err
+	}
+	manager.overrides.Apply(&cfg)
+	if err := cfg.Validate(); err != nil {
+		return config.Config{}, err
+	}
+	return cfg, nil
+}
+
 // beginShutdown 在进程开始退出时调用：取消正在进行的生成服务启动，之后不再启动（监督器的自动重启也不会），
 // 不改变用户期望的运行状态
 func (manager *runtimeManager) beginShutdown() {
@@ -301,6 +337,8 @@ func (manager *runtimeManager) StopService(ctx context.Context) (api.AdminStatus
 	manager.mu.Lock()
 	manager.intent.running.Store(false)
 	manager.intent.stops.Add(1)
+	// 停止之后的启动一律重新装配
+	manager.boot = nil
 	cancel := manager.startCancel
 	current := manager.current
 	manager.mu.Unlock()

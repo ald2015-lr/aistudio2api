@@ -4,8 +4,8 @@
 
 ## 0. 现状
 
-- **main = `67b4f3c`，CI 通过，可以上线。** 包含移植批 1～3、同名账户并发新建竞态修复、重启后保留“需要重新登录”与 403 状态、CI 测试不出网修复、模型过载快速失败、CI 测试超时放宽。
-- **开发分支 `claude/affectionate-hawking-7bf2l3` = main + 2 个提交 + 本文档。** 两个提交（偶发测试修复、多服务器 C1）都没走完门禁，**还不能并进 main**，见第 3 节。
+- **main = `09c03a9`（= `67b4f3c` + `ba4137d` + `ac66176` + 本文档）。** `ba4137d` 与 `ac66176` 12-08 补完独立复查与全部门禁后快进进 main；推送后 CI（run 48040743518）有一个原有的负载相关偶发失败 `TestRateLimitEscalatesUntilRetired`，修复单独提交（改用 `testing/synctest`），修好前 main 的 CI 是红的。上线以 CI 变绿之后的 main 为准。
+- **开发分支 `claude/affectionate-hawking-7bf2l3` = main + “启动时只装配一遍”。** 它还没在合并后的树上跑全部门禁，**还不能并进 main**。
 - CI（`.github/workflows/build.yml`）只在推送 main、打 `v*` 标签、PR 和手动触发时运行，**推送开发分支不会跑 CI**。
 - 停下的原因：用户要求停下；另外后台复查用的额度本周已用完（12-10 13:00 UTC 恢复）。每小时自动巡检已停用（没有删除）。
 
@@ -33,9 +33,10 @@
 |---|---|---|---|
 | `ba4137d` | 两个原有偶发测试：`TestExtraPrewarmAfterMain`（成员改为 Pro，避开主预热）、`TestRetryKeepsQueuePosition`（改用 `testing/synctest`）；顺带修生产缺陷：`forwardPoolChanges` 先唤醒队首再取下一次变化的通道，中间的账户池变化会丢，队首最长晚 1 秒才发现空账号；新增 `TestPoolChangeAfterWakeNotLost` | 实现者在负载下复现与验证（改后 0 失败）；`internal/app` 整包在两核加占用下跑 2 次、分片 1 次，全部通过 | **独立复查、全部门禁** |
 | `ac66176` | 多服务器批 1a 的 C1 归属内核：新包 `internal/cluster`、IP 池“本机拥有端口”、账户包与各登记表按账户导出导入、迁出/迁入/认领对账、入口守卫钩子、`removeAccountWith`、`AccountStore.MoveOut/MoveIn`；集群关闭金样 `cluster_off_golden`。休眠代码：没有配置项、不接网络、集群关闭时行为逐字节不变 | 规格、三部分实现、两轮独立复查与修复、变基前全部门禁（在 `f8115eb` 上）；变基到 `67b4f3c` 后两路交叉复查与修复、金样在新基准上重新生成并逐字节核对 | **变基后的全部门禁** |
+| 本提交 | 启动时运行时只装配一遍：AUTO_START 的自动启动在初始实例没启动或停止过、重新读取的配置与装配时相同时直接启动它（manager.boot，见 boot_start.go），其余启动照旧停止并重新装配；不加配置项、金样不变 | 规格、实现、独立复查（2 条小问题已改）、计时（4700 个账户交接 2.13s→1.9ms） | **与 CI 偶发修复合并后的全部门禁** |
 | 本文档 | docs/handoff.md | — | — |
 
-开发分支上这两个提交是叠在一起推的：`67b4f3c → ba4137d → ac66176`。两者改的文件不重叠（C1 不改 `internal/app/runtime.go`），叠好后 `go vet ./...` 与 `go build` 通过。
+开发分支上的顺序是 `67b4f3c → ba4137d → ac66176 → 09c03a9（本文档）→ 本提交`。前两个提交是叠在一起推的，改的文件不重叠（C1 不改 `internal/app/runtime.go`），叠好后 `go vet ./...` 与 `go build` 通过。本提交叠在本文档之后。
 
 ## 2. 各项任务状态
 
@@ -45,10 +46,11 @@
 | 重启后保留失效状态 | 完成，在 main；用户计划北京时间 12-09 05:00～07:00 更新 |
 | 模型过载快速失败 | 完成，在 main；与重启修复一起更新 |
 | CI 测试不出网、超时放宽 | 完成，在 main |
-| 偶发测试修复（`ba4137d`） | 实现完，缺独立复查与门禁 |
-| 多服务器 C1（`ac66176`） | 实现与复查完，缺变基后的门禁 |
+| 偶发测试修复（`ba4137d`） | 完成，在 main（12-08 补完复查与门禁） |
+| 多服务器 C1（`ac66176`） | 完成，在 main（12-08 补完变基后的门禁） |
+| CI 偶发 `TestRateLimitEscalatesUntilRetired` | 修复中（synctest），单独提交 |
 | 多服务器 C2～C5 | 没开始。计划见 `docs/cluster-plan.md` §6～§9 |
-| 移植批 4（3.1 bindingPrompt 两遍写法、3.2 Go 1.26 工具链、3.3） | 没开始。3.3 与“启动时装配两遍”的小修在等用户 |
+| 移植批 4（3.1 bindingPrompt 两遍写法、3.2 Go 1.26 工具链、3.3） | 没开始。3.3 在等用户；“启动时装配两遍”已改（见 1.2），缺门禁 |
 | 额度 P2/P3（学习期试探闸门与可观测性） | 没开始。要点见第 5 节 |
 | 模型目录按内容只存一份 | 没开始 |
 | 多服务器 1b、2、3 | 没开始 |
@@ -170,6 +172,8 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
    - `buildRuntimeGeneration` 的 gate 参数由 nil 改为节点或主控的 gate。
    - `pruneClusterDirs` 接到启动时与每日一次。
    - `CLUSTER_*` 放进 `configKeys`，保存时按“文件里有就沿用、没有就不写”处理（计划 N4），否则管理页保存一次设置，主控就会变回 off。
+   - 启动时只装配一遍（`manager.boot`，boot_start.go）：C2 的 `newRuntimeManager` 只在集群模式关闭时记下 boot（惰性实例与主控的初始实例都不记；惰性实例的 gate 也是 nil，不能用 gate==nil 代替模式判断）；409 闸门放在 `startServiceWith` 开头、置 `intent.running` 之前（同时挡住 `StartService` 与 `autoStartService`）；`switchGeneration` 装好真实实例后直接启动它，不得再经 `StartService`/`autoStartService`（否则真实实例装配两遍）；切换集群模式时在 `mu` 内清除 boot；读配置只有 `loadServiceConfig` 一处，改为 `effectiveOverrides().Apply`。
+   - auth-files.json 的暂存要在 `runCommand` 调 `newRuntimeManager` 之前（惰性实例就是它装配的初始实例），放回要在 `switchGeneration` 装配真实实例之前；惰性实例要在真实实例装配之后才关闭（先关会因实例编号仍是最新而把放回的记录改写成空记录，见 auth_file_stamps.go:73-101）。
 7. **C3/C4 的提醒**：设置同步要决定是否同步 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE`；C4 判断节点能否服务时，读节点上按（分区，模型）的过载刹车状态（`probe_gate` 的 `Snapshot`），P2 之后再读额度试探闸门。
 8. **生产上的小偏差（已知、未改）**：补充池 `extraStart` 已记入启动中、但还没打补充池标记的极短时间里，`extraTarget` 会暂时少 1；如果对账恰好落在这段时间，接力可能少补一个，下一轮 keepWarm（5 秒内）补回。
 9. **模型过载的已知边界**：neon 在 `/ultra` 上流量太低，不会成立刹车；高流量下过载比例在 0.85～0.88 附近时会间歇成立。上线前可在服务器上用 `HOURS=72 HOURLY=1 bash tools/diag_overload.sh` 回放，按 `/pro`、`/ultra` 看代价，再决定是否把 `OVERLOAD_PAUSE` 设为 0（只收紧、不拒绝）。
@@ -197,7 +201,6 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 - Drive 授权的账户比例。
 - 移植计划附二第 3 条的输出，以及 Plus 账户数（决定移植第 3.3 项）。
 - 服务器上的 `go version`（决定工具链升级的做法）。
-- “启动时运行时装配两遍、每次启动多花约 5 秒”的小修，改不改。
 - （可选）管理页“需要重新登录”与 403 的账号数，用来核对重启修复的效果。
 
 ## 7. 必须遵守的约束（摘要）

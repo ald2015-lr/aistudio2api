@@ -51,6 +51,8 @@ func (manager *runtimeManager) installGeneration(next *runtimeGeneration) *runti
 	defer manager.mu.Unlock()
 	previous := manager.current
 	manager.current = next
+	// 换上的不再是进程启动时装配的那个实例（或就是它、但已经经过一次启动）：之后的启动照旧重建（见 boot_start.go）
+	manager.boot = nil
 	// 集中推送按它构建（见 feedBuilder）：推送协程不取 manager.mu
 	manager.installed.Store(next)
 	manager.syncGenerationPoolRules(next, configured)

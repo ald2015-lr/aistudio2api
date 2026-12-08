@@ -6,10 +6,10 @@ import (
 	"strings"
 )
 
-// runAutoStart 在管理监听就绪后发起一次启动；失败后的重试由 superviseService 负责
+// runAutoStart 在管理监听就绪后发起一次启动（进程启动时装配的实例没启动过、配置没变时直接启动它，见 boot_start.go）；失败后的重试由 superviseService 负责
 func runAutoStart(ctx context.Context, manager *runtimeManager) {
 	manager.requests.log("service", "INFO", "自动启动生成服务 | AUTO_START=true")
-	_, err := manager.StartService(ctx)
+	_, err := manager.autoStartService(ctx)
 	if err == nil || ctx.Err() != nil {
 		return
 	}

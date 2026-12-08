@@ -7,9 +7,9 @@
 > - **登记表**：按账户导出与导入的是 9 张登记表加出口状态，比 §5.1 多了需要登录记录（auth_required）；403 冷却档位随 403 登记的 `models[].levels` 一起走。导出改在独占登记的回调里（账户已独占、Worker 已关、Cookie 已写盘），不在登记之前：排空期间才结束的请求写下的 403、档位、组织停用与需要登录记录不会丢。模型目录缓存条目里的 `ar`/`am` 导出时清零，导入需要登录记录时把 horizon 推到迁入时刻，节点下次启动不会把旧标记迁入为停放。
 > - **N1 守卫的范围**：除了 §1.2 列的四处，还补了绑定（端口为 0 时不取段内地址，原先会 panic）、首次迁移、跟随过渡 Worker、重新平均分配与坏 IP 自动换对迁出中端口的处理；端口不归本机时按新的暂停原因 `not_owned` 暂停使用。
 > - **迁入不走目录扫描的通用导入**：通用导入会按“重新导入”清掉 403 与组织停用、排队验证并联网同步目录。迁入改为直接载入，载入后按启动对账的规则施加保持、停放、受限标记、403 档位、目录、Drive 与今日发送数（迁入等于一次原地重启）。顺序改为：解包校验（坏包不留副作用）→ 端口加进 owned（一个账户都没迁入成功时撤回本次新加的）→ 写登记表（必须项落盘）→ epoch 表记 active → 改名到位 → 载入。迁入目录名为 `auth/.incoming/<id>.<epoch>`（不是 `<id>`），崩溃后按 epoch 表判断提交没有。改名用新增的 `AccountStore.MoveIn`，与同名账户并发新建同一套规则（持有账户文件锁、不覆盖已有目录、残留报出）。
-> - **入口守卫**：接口为 `AdmitStartup`、`AdmitScan`、`AuthRoot`、`CompleteAttach`，判定 `entryDecision` 有四种（`entryAllow` 照常载入、`entryStage` 暂存、`entrySkip` 本轮跳过、`entryAttach` 按迁入补完；§5.3 草案里的 `gateDecision` 与模型过载刹车（`probe_gate.go`）的类型同名，改用此名）；`buildRuntimeGeneration` 多一个 `gate` 参数，C1 恒传 nil。节点侧的判定（按本机 epoch 表）由 `clusterKernel` 实现，主控侧留给 C2。
+> - **入口守卫**：接口为 `AdmitStartup`、`AdmitScan`、`AuthRoot`、`CompleteAttach`，判定 `entryDecision` 有四种（`entryAllow` 照常载入、`entryStage` 暂存、`entrySkip` 本轮跳过、`entryAttach` 按迁入补完；§5.3 草案里的 `gateDecision` 与模型过载刹车（`probe_gate.go`）的类型同名，改用此名）；`buildRuntimeGeneration` 多一个 `gate` 参数，C1 恒传 nil。C2 起工厂按每次装配的账户目录选 gate：惰性实例（`runtime/cluster/empty-auth`）传 nil（`prepareAuthRoot` 要求账户目录与守卫管辖的一致，cluster_entry_guard.go:178-180），真实实例传节点内核，主控传主控守卫。节点侧的判定（按本机 epoch 表）由 `clusterKernel` 实现，主控侧留给 C2。
 > - **`removeAccountWith`**：移出方式为 `accountRemoval`（停止起因、目录处理、释放原因、成功日志）；`removeAccount` 保留为“删除”方式的薄封装，单个删除与批量删除的调用点不变。迁出成功后另外删掉随包走了的缓存类登记（会话记录、模型目录、坏号、Drive、新账户处理记录）。
-> - **认证文件状态记录**（auth-files.json，N12）：迁入改名之前删掉其中同 ID 的条目（运行中这份文件本来不存在，只是防御）。惰性实例装配时会读掉并删除这份记录（K9），C2 必须在惰性装配之前暂存、真实实例装配之前放回。
+> - **认证文件状态记录**（auth-files.json，N12）：迁入改名之前删掉其中同 ID 的条目（运行中这份文件本来不存在，只是防御）。惰性实例装配时会读掉并删除这份记录（K9），C2 必须在 `runCommand` 调用 `newRuntimeManager` 之前（惰性实例就是它装配的初始实例）暂存，在 `switchGeneration` 装配真实实例之前放回；惰性实例要在真实实例装配之后才关闭（先关会因实例编号仍是最新而把放回的记录改写成空记录，见 auth_file_stamps.go 的 `authFileStampsOwner`）。
 > - **测试**：同一进程里不起两个实例，迁出迁入测试直接装配两台机器的管理端，切换时换一份停用原因（导出 → 包 → 清空 → 导入的往返）；崩溃按磁盘状态构造，测试钩子 `clusterTestHook` 为 `func(step string) error`（注入某一步失败）。
 > - **集群关闭金样**（C2 起变基时以此为准）：金样除了集群会碰到的表面，还记录了 GET/PUT `/api/config` 的 `RuntimeConfig` 正文、保存设置后 `.env` 的全部字节，以及停止服务的响应与第一条事件里的 `AdminStatus`；§2.2 第 3 条原先说额度修复不会让它失效，不对，已改正。基准改到这些（例如 P2 加配置键、P3 给状态加字段）时，变基后在新基准、不含任何集群代码的干净副本里只放金样测试、用 `-update` 重新生成，再放回集群代码验证逐字节一致，不得在带集群代码的树上直接 `-update`（§4.2 第 2 条）。C1 变基到 67b4f3c 时就是这样做的：金样只多了 6d7c082 的 `overload_retry`、`overload_pause` 两个字段与 `.env` 里 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE` 两行，带 C1 代码逐字节通过。
 > - **复查第 1 轮的修正**（C2 接入时以此为准）：跨设备移动在删除原目录之前先把它改成账户目录里点开头的隐藏名（`.moved-*`），强杀不会留下缺文件、照常载入的账户目录；同一 epoch 的迁出重放先清掉上次中断留下的 `detached/<id>.<epoch>/dir`。号池里没有、本机 epoch 表却仍是 active 且目录还在的账户（迁入后载入失败、启动时载入失败）按号池外迁出，不报 missing；missing 只在本机磁盘上也没有时报，同时删掉本机的 active 记录。迁入从写第一份登记表之前到改名到位一直持有账户文件锁；必须落盘的登记写不进去时按 `disk_full`/`internal` 拒绝；改名已经完成、只是之后同步目录失败的按完成处理（`cluster.MovedError`）。迁出、迁入、认领的错误文案不带服务器上的绝对路径；账户包里的路径每段不超过 255 字节、整条不超过 1024 字节、不超过 32 级。迁入的 403 档位以包为准，迁出后源端内存里的档位一并清掉。
@@ -100,8 +100,8 @@
 | N7 | §3.1 第 2 步预检只看 `sshd -T` 的 allowtcpforwarding | 有的镜像配了 `AllowUsers`、`AllowGroups`、`DenyUsers`，或者 `AuthorizedKeysFile` 不是默认值，或者 `DisableForwarding yes`、`PubkeyAuthentication no`。这些情况下 aistudio 用户登不上，或者转发被禁 | 预检改用 `sshd -T -C user=aistudio,host=<主控>,addr=<主控IP>` 取该用户的生效配置。不满足时停在预检，给出明确提示，**不自动改 sshd 配置** | 中【推理】 |
 | N8 | §4.3“目录扫描跳过 `auth/.incoming/`、`auth/.staging/`” | 已经天然跳过：`DiscoverDirectories` 跳过所有点开头的子目录（aistudio/account_discover.go:54），启动时的 `LoadTolerant` 也走它 | 这一条不用改代码，只补测试锁住这个行为 | 大【读码】 |
 | N9 | §4.3 入口守卫只改目录扫描 | 新账户还有两条路不经扫描：浏览器添加（`CreateAccount` app/admin.go:313 起，经 `addAccount` :531 走 `store.Create` 后直接加入号池）和 Chrome 导入。启动装配时 `newRuntime` 也直接 `LoadTolerant`（runtime.go:39-40） | 守卫分三处：① 目录扫描加钩子（account_watch.go `scan`，`LoadDirectory` 之前）；② 装配前预处理：`buildRuntimeGeneration`（lifecycle.go:175）在 `newRuntime` 之前，把未分配的目录移进 `.staging`，这样不用改 runtime.go；③ 节点模式下 `CreateAccount` 和 `ImportChromeAccounts`，C2～C3 直接拒绝，C4 改为“写暂存、主控提交” | 大【读码】 |
-| N10 | §4.8 节点以惰性实例启动，`AUTO_START=true` 由认领闸门把关 | `runServer` 在 `cfg.AutoStart` 为真时无条件调用 `runAutoStart`（app.go:243-251）。惰性实例没有账户，会写“自动启动未成功 \| 没有可用账户”，start.sh 的 `wait_ready` 就当成“没有可用账户”，跑一遍 `account_diagnose`，提示会误导人 | 节点在认领前跳过 `runAutoStart`。`StartService` 返回 409 `cluster_unclaimed`。监督器 `intent.running` 保持为假。认领后由 `switchGeneration` 按 `AUTO_START` 启动 | 大【读码】 |
-| N11 | §4.8 认领后“调用 `switchGeneration`，内部走 `startService` 的换实例逻辑” | `manager.overrides` 在 `startService`（lifecycle.go:234）、`applyLiveFields`（hot_config.go:279）、`decorateCurrent` 里都是无锁读。`requiresRebuild` 比较 `AuthStates`（hot_config.go:195），惰性期间如果覆盖值没同步，热更新会被判成“需要重建”而跳过 | 惰性目录的覆盖改用原子指针（`manager.clusterAuth`），所有 `overrides.Apply` 改为 `effectiveOverrides().Apply`。用 -race 测试覆盖“认领与保存设置并发” | 大【读码】 |
+| N10 | §4.8 节点以惰性实例启动，`AUTO_START=true` 由认领闸门把关 | `runServer` 在 `cfg.AutoStart` 为真时无条件调用 `runAutoStart`（app.go:243-251）。惰性实例没有账户，会写“自动启动未成功 \| 没有可用账户”，start.sh 的 `wait_ready` 就当成“没有可用账户”，跑一遍 `account_diagnose`，提示会误导人 | 节点在认领前跳过 `runAutoStart`。`StartService` 返回 409 `cluster_unclaimed`。监督器 `intent.running` 保持为假。认领后由 `switchGeneration` 按 `AUTO_START` 启动。闸门放在 `startServiceWith`（`StartService` 与 AUTO_START 的 `autoStartService` 共用）开头、置 `intent.running` 之前，监督器因而不会对惰性实例调用 `startService(ctx,false)`。 | 大【读码】 |
+| N11 | §4.8 认领后“调用 `switchGeneration`，内部走 `startService` 的换实例逻辑” | `manager.overrides` 在 `startService`（lifecycle.go:234）、`applyLiveFields`（hot_config.go:279）、`decorateCurrent` 里都是无锁读。`requiresRebuild` 比较 `AuthStates`（hot_config.go:195），惰性期间如果覆盖值没同步，热更新会被判成“需要重建”而跳过 | 惰性目录的覆盖改用原子指针（`manager.clusterAuth`），所有 `overrides.Apply` 改为 `effectiveOverrides().Apply`。用 -race 测试覆盖“认领与保存设置并发”。启动时直接启动初始实例的修复（`manager.boot`）只在集群模式关闭时记下，惰性实例永远不会被直接启动；启动读配置集中在 `loadServiceConfig`，改 `effectiveOverrides().Apply` 只改这一处。 | 大【读码】 |
 | N12 | §1.4 迁移要带的进程级缓存列了目录缓存、bad-accounts、drive-accounts、quota-usage | `runtime/model-catalogs/` 下还有 `auth-files.json`（auth_file_stamps.go:36、:47）。另外 `accountDisableNotes` 是包级单例（account_notes.go），`catalogCacheDir` 是包级变量 | `auth-files.json` 不进账户包：迁入后关闭时由最新实例重写。**同一进程里不能起两个实例来模拟主控和节点**，两节点测试必须用两个进程（C2 起） | 大【读码】 |
 | N13 | §4.2“非固定的静态池：owned 就是分给该台的端口子集” | 非固定静态池挑端口不经 `fixedPortsLocked`：`pickFreeLocked`（proxy_pool.go:947）、`pickSharedLocked`（:978，第三轮连段内检查都没有）、`defaultPortLocked`（:2349，等待时直接返回 `portStart+offset`） | 批 1a 只支持：固定分配的静态池、动态 IP、账户自带代理、只有 `PROXY` 的单出口（页面提示多台共用一个出口）。**非固定静态池拒绝分配**，提示“请先开启固定分配（PROXY_POOL_FIXED=true）”。这样少改 3 个热路径 | 大【读码】 |
 | N14 | §7.3 白名单只列了部分路径 | 现有 `/api/*` 共 60 多条（api/admin.go:888-929、egress.go:22-23、ledger.go:269-272、router.go:104-110、vault.go:36-46）。漏了 `GET /api/models`、`/api/debug/*`、`studio-keys` 的 fetch/stop/export/clear、`accounts/proxy/follow-default`、`proxy/pool/fixed/accounts/{id}/rotate`；而 egress 只有两条 POST，没有 GET | 按 §7.5（C3）的完整矩阵实现，未列出的一律 404 | 大【读码】 |
@@ -507,12 +507,14 @@ registries.json                       （accountRegistries）
    - 认领前跳过 AUTO_START，`StartService` 返回 409；
    - 认领时对账，然后 `switchGeneration` 换上真实账户目录的实例，再按 AUTO_START 启动；
    - 运行中收到再次认领时只对差异。
+   - 惰性实例就是 `newRuntimeManager` 装配的初始实例，不记 `manager.boot`（单机“启动时只装配一遍”只对集群关闭时的初始实例生效）；真实实例只由 `switchGeneration` 装配一次，`AUTO_START=true` 时由它直接启动，不依赖 `startService` 对 STOPPED 实例的重建。
 4. 节点内部接口 `/internal/cluster/v1/*`：令牌鉴权，只在 node 模式注册。
 5. 主控：
    - 首次进入 controller 时收编：本机全部账户登记为 owner=local、epoch=1，端口段全部登记为 local；
    - 主控入口守卫接上：新 ID 登记为本机，已归属节点的 ID 暂存（C4 才推送）；
    - 账户删除时同步删除归属记录；
    - 每次启动对账：已载入、但归属表没有的账户补登记为本机，所以手工改目录之后表会自愈。
+   - C2 第一版主控不记 `manager.boot`，启动照旧装配两遍；但入口守卫、owned 端口（收编时整段归本机）与启动时的 `recoverIncoming` 仍要在 `newRuntimeManager` 装配初始实例之前就位：`AUTO_START=false` 时初始实例要服务很久，事后装上的守卫只作用于之后的目录扫描（cluster_entry_guard.go:66-72），不补做装配前预处理。以后要让主控也省掉这一遍：给 `bootGeneration` 加 gate 字段，复用条件加“工厂这次会选的 gate 与它相同”。
 6. 节点模式下 `PUT /api/config` 拒绝改 `LISTEN_ADDR`、`PROXY_API_KEY`、`AISTUDIO_AUTH_STATES`（`CLUSTER_*` 本来就不在这个 DTO 里），也拒绝 `CreateAccount` 和 `ImportChromeAccounts`（C4 才开放）。
 7. start.sh：`wait_ready` 和 `status` 认得惰性节点。
 8. 文档：三份文档加 `CLUSTER_MODE`；docs/logging.md 加新日志行。
@@ -528,8 +530,8 @@ registries.json                       （accountRegistries）
 | internal/app | cluster_mode.go（新） | `resolveClusterMode` |
 | | cluster_node.go（新） | 节点侧：惰性、认领、`switchGeneration`、状态、内部接口实现 |
 | | cluster_controller.go（新） | 主控侧：收编、守卫接入、`/api/cluster/summary`、`/api/cluster/settings` |
-| | app.go | `runCommand` 解析模式（节点时设惰性覆盖）；`runServer` 认领前跳过 `runAutoStart`；`rootHandler` 在 node 模式挂 `/internal/cluster/v1/` |
-| | lifecycle.go | `StartService` 加闸门（1 行）；`effectiveOverrides`（N11）；`UpdateRuntimeConfig` 之后调用 `applyClusterConfig`；`DeleteAccount`、批量删除之后通知归属表（经 `removeAccountWith` 的钩子） |
+| | app.go | `runCommand` 解析模式（节点时设惰性覆盖、暂存 auth-files.json；集群模式下先就位守卫与 owned）后再调 `newRuntimeManager`；`runServer` 认领前跳过 `runAutoStart`；`rootHandler` 在 node 模式挂 `/internal/cluster/v1/` |
+| | lifecycle.go | `startServiceWith` 开头、置 `intent.running` 之前加闸门（1 行，`StartService` 与 `autoStartService` 都经过它）；`newRuntimeManager` 只在集群模式关闭时记下 `boot`；`loadServiceConfig` 改用 `effectiveOverrides`；`effectiveOverrides`（N11）；`UpdateRuntimeConfig` 之后调用 `applyClusterConfig`；`DeleteAccount`、批量删除之后通知归属表（经 `removeAccountWith` 的钩子） |
 | | hot_config.go | `manager.overrides.Apply` 改为 `manager.effectiveOverrides().Apply`（1 行） |
 | | admin.go | `UpdateRuntimeConfig`：`CLUSTER_*` 进 keep 和 unset（N4）；节点模式下拒绝改节点专属键（约 15 行） |
 | internal/api | cluster_internal.go（新） | 内部接口路由、令牌常量时间比较、回环来源检查 |
@@ -593,8 +595,10 @@ type clusterNode struct {
 }
 // effectiveOverrides 返回命令行覆盖加集群惰性覆盖（N11：原子读取，不再无锁读字段）
 func (manager *runtimeManager) effectiveOverrides() dataConfigOverrides
-// switchGeneration 未认领 → 认领：在 startMu 内按最新 .env 构建真实账户目录的实例，installGeneration 换上，关闭惰性实例；
-// 之后按 AUTO_START 设 intent.running 并启动。只在 node 模式、未认领时调用
+// switchGeneration 未认领 → 认领（只在 node 模式、未认领时调用）：持 startMu；清除惰性覆盖 → 放回暂存的 auth-files.json → 按最新 .env
+// （effectiveOverrides）以节点内核为 gate 装配真实实例 → installGeneration 换上（同时清除 boot）→ 取消惰性实例生命周期 → 按 AUTO_START
+// 置 intent.running 并直接启动这个新实例（同 startService 换上新实例之后的写法，lifecycle.go:284-298）→ 关闭惰性实例。
+// 不得再经 StartService/autoStartService（真实实例会装配两遍）；持 startMu（不可重入）时也不得调用 startService
 func (manager *runtimeManager) switchGeneration(ctx context.Context) error
 // handleClaim 校验 controller_id 与协议主版本 → reconcileAssignment（C1，传进程级 IP 池：丢弃的没提交迁入与认领时移走的账户的固定条目
 // 在里面释放）→ setClusterPorts → 未认领时 switchGeneration
@@ -645,7 +649,7 @@ C2 不改界面。节点自己的管理页（经 `ssh -L` 打开时）会看到�
 
 | 键 | 默认 | 热更新 | 说明（同步写入 README.md、README_en.md、.env.example） |
 |---|---|---|---|
-| `CLUSTER_MODE` | `off` | 是，规则如下：off→controller：开启后立即收编并装上守卫，行为与 off 相同直到加入节点；controller→off：有节点持有账户时拒绝保存，否则立即生效；→node 只能由主控装机写入；节点上改它不生效（以惰性实例运行并告警）。写错时由身份文件决定（见 `resolveClusterMode`） | .env.example 写成注释行 `# CLUSTER_MODE=off`，从没写过时管理页保存也不会写出这一行 |
+| `CLUSTER_MODE` | `off` | 是，规则如下：off→controller：开启后立即收编并装上守卫（同时在 `mu` 内清除 `manager.boot`），行为与 off 相同直到加入节点；controller→off：有节点持有账户时拒绝保存，否则立即生效；→node 只能由主控装机写入；节点上改它不生效（以惰性实例运行并告警）。写错时由身份文件决定（见 `resolveClusterMode`） | .env.example 写成注释行 `# CLUSTER_MODE=off`，从没写过时管理页保存也不会写出这一行 |
 
 ### 6.8 测试清单
 
@@ -663,6 +667,7 @@ C2 不改界面。节点自己的管理页（经 `ssh -L` 打开时）会看到�
 - 并发：认领与管理页保存设置、与停止服务并发，-race 不报。
 - 主控收编：首次进入 controller 后 `accounts.json`、`ports.json` 完整；之后在 auth/ 手工加目录，扫描会补登记；删除账户后归属表跟着删。
 - start.sh：用构建出的真实二进制以 node 模式（`WAA_BACKEND=go`）在临时目录跑 `START_WAIT=30 ./start.sh start`，几秒内返回 0 并提示等待主控分配，不调用 `account_diagnose`。这一项为集成测试，`-short` 时跳过。
+- 节点日志里“运行时装配 | 1/3”恰好两次（惰性一次、`2/3 … 账户=0`；真实实例一次）；认领前 `StartService` 与 `autoStartService` 都返回 409，监督器不启动惰性实例；单机 `AUTO_START=true` 只装配一次、停止再启动照旧重建（cluster_off 金样不变）。
 
 ### 6.9 验收标准
 
@@ -675,7 +680,8 @@ C2 不改界面。节点自己的管理页（经 `ssh -L` 打开时）会看到�
 - **风险**：
   - 保存设置抹掉 `CLUSTER_MODE`（已有 N4 的测试）；
   - 认领闸门有缺陷时节点永远起不来（只影响集群用户）；
-  - 惰性覆盖有竞态（已用 -race 测试覆盖）。
+  - 惰性覆盖有竞态（已用 -race 测试覆盖）；
+  - 与“启动时只装配一遍”的交互：惰性实例被误直接启动（节点以 0 个账户运行）、认领时真实实例装配两遍；靠“只在 off 时记 boot”、闸门位置与上面的两进程测试防住。
 - **回滚**：
   - 主控：没有节点时把 `CLUSTER_MODE` 改回 off；
   - 代码：revert。`runtime/cluster/` 下的文件可以留着，off 模式不读它们，只在 `state.json` 存在时告警。
