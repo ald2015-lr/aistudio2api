@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -157,43 +158,49 @@ func assertCooldownAround(t *testing.T, until time.Time, want time.Duration, lab
 }
 
 // TestModelForbiddenCoolsAccount 账号对某个模型返回 403 无权限时只被白耗一次：该通道该模型写入 30 分钟冷却（状态里可见，
-// 原因写明无权限），之后的请求直接选别的账号；这次换号不退避，驻留 Worker 成了该模型的死槽位时登记淘汰，并写冷却日志
+// 原因写明无权限），之后的请求直接选别的账号；这次换号不退避，驻留 Worker 成了该模型的死槽位时登记淘汰，并写冷却日志。
+// 在 synctest 气泡里按假时钟走（假上游每次调用耗时 1ms，气泡里不花墙钟时间；同一请求反复再试的回归在请求期限处按超时失败，
+// 而不是空转）：第一个请求的用时正好是 403 与换号后两次上游调用的耗时。原先按墙钟要求低于 180ms（一般失败的第一次退避为 200ms），
+// 请求途中（写冷却、写盘、写日志、选号）一次超过 180ms 的调度、GC 或写盘停顿就会失败
 func TestModelForbiddenCoolsAccount(t *testing.T) {
-	upstream := &forbiddenUpstream{denied: map[string]bool{forbiddenBad: true}}
-	service, pool := primaryBusyService(t, upstream, forbiddenBad, forbiddenGood)
-	preverifyRuntimeModelAccess(t, pool, forbiddenGood)
-	const requests = 4
-	for index := range requests {
-		text, err, elapsed := runAccountRequest(t, service, fmt.Sprintf("req-forbidden-%d", index), "")
-		if err != nil || text != "hello" {
-			t.Fatalf("请求 %d：text=%q err=%v", index, text, err)
+	synctest.Test(t, func(t *testing.T) {
+		const latency = time.Millisecond
+		upstream := &forbiddenUpstream{denied: map[string]bool{forbiddenBad: true}, delay: latency}
+		service, pool := primaryBusyService(t, upstream, forbiddenBad, forbiddenGood)
+		preverifyRuntimeModelAccess(t, pool, forbiddenGood)
+		const requests = 4
+		for index := range requests {
+			text, err, elapsed := runAccountRequest(t, service, fmt.Sprintf("req-forbidden-%d", index), "")
+			if err != nil || text != "hello" {
+				t.Fatalf("请求 %d：text=%q err=%v", index, text, err)
+			}
+			if noWait := 2 * latency; index == 0 && elapsed != noWait {
+				t.Fatalf("单模型 403 换号用时 %s（假时钟），期望 %s：不再退避（原先固定退避 200ms）", elapsed, noWait)
+			}
 		}
-		if index == 0 && elapsed >= 180*time.Millisecond {
-			t.Fatalf("单模型 403 换号用时 %s，期望不再退避（原先固定退避 200ms）", elapsed)
+		calls := upstream.called()
+		want := []string{forbiddenBad, forbiddenGood, forbiddenGood, forbiddenGood, forbiddenGood}
+		if !slices.Equal(calls, want) {
+			t.Fatalf("尝试顺序 = %v，期望 403 的账号只被尝试一次：%v", calls, want)
 		}
-	}
-	calls := upstream.called()
-	want := []string{forbiddenBad, forbiddenGood, forbiddenGood, forbiddenGood, forbiddenGood}
-	if !slices.Equal(calls, want) {
-		t.Fatalf("尝试顺序 = %v，期望 403 的账号只被尝试一次：%v", calls, want)
-	}
-	until, reason, cooling := modelCooldownUntil(t, pool, forbiddenBad, testRuntimeModel)
-	if !cooling || !strings.Contains(reason, "无权限（模型）") || !strings.Contains(reason, "The caller does not have permission") {
-		t.Fatalf("403 的账号应有该模型的冷却：cooling=%v reason=%q", cooling, reason)
-	}
-	assertCooldownAround(t, until, forbiddenModelFirstCooldown, "第一次 403")
-	if !pool.AccountCoolingDown(forbiddenBad, testRuntimeModel) {
-		t.Fatal("403 的账号应对该模型处于冷却")
-	}
-	if pool.AccountCoolingDown(forbiddenBad, "") {
-		t.Fatal("单模型 403 不应暂停整个账号")
-	}
-	if !hasLogContaining(service.requests, "账号冷却", "类型=无权限", "范围="+testRuntimeModel) {
-		t.Fatalf("应记录无权限冷却日志，日志 = %v", serviceLogMessages(service.requests))
-	}
-	if got := service.workers.retirementCount(); got != 1 {
-		t.Fatalf("唯一启用通道冷却后驻留 Worker 成了死槽位，应登记淘汰，登记数 = %d", got)
-	}
+		until, reason, cooling := modelCooldownUntil(t, pool, forbiddenBad, testRuntimeModel)
+		if !cooling || !strings.Contains(reason, "无权限（模型）") || !strings.Contains(reason, "The caller does not have permission") {
+			t.Fatalf("403 的账号应有该模型的冷却：cooling=%v reason=%q", cooling, reason)
+		}
+		assertCooldownAround(t, until, forbiddenModelFirstCooldown, "第一次 403")
+		if !pool.AccountCoolingDown(forbiddenBad, testRuntimeModel) {
+			t.Fatal("403 的账号应对该模型处于冷却")
+		}
+		if pool.AccountCoolingDown(forbiddenBad, "") {
+			t.Fatal("单模型 403 不应暂停整个账号")
+		}
+		if !hasLogContaining(service.requests, "账号冷却", "类型=无权限", "范围="+testRuntimeModel) {
+			t.Fatalf("应记录无权限冷却日志，日志 = %v", serviceLogMessages(service.requests))
+		}
+		if got := service.workers.retirementCount(); got != 1 {
+			t.Fatalf("唯一启用通道冷却后驻留 Worker 成了死槽位，应登记淘汰，登记数 = %d", got)
+		}
+	})
 }
 
 // TestModelForbiddenCountsTowardFailureLimit 多个账号对该模型都返回 403：每个都写入冷却、换号不退避，但仍计入连续失败上限，
@@ -446,13 +453,19 @@ func TestForbiddenModelLevelsPerChannel(t *testing.T) {
 	check(start.Add(7*time.Hour), playground, 1)
 }
 
-// playgroundForbiddenUpstream 对 Playground 通道的每次生成返回 403 无权限，Build 通道正常返回；记录"账号/通道"
+// playgroundForbiddenUpstream 对 Playground 通道的每次生成返回 403 无权限，Build 通道正常返回；记录"账号/通道"。
+// 每次调用耗时 1ms（只有放进 synctest 气泡的 TestModelForbiddenFallsBackToOtherChannel 用它，气泡里不花墙钟时间）：
+// 同一请求反复再试的回归在请求期限处按超时失败，而不是空转到 -timeout
 type playgroundForbiddenUpstream struct {
 	channelRecorder
 }
 
+// playgroundForbiddenLatency 为 playgroundForbiddenUpstream 每次调用的耗时
+const playgroundForbiddenLatency = time.Millisecond
+
 func (upstream *playgroundForbiddenUpstream) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
 	events, err := upstream.channelRecorder.Generate(ctx, request)
+	time.Sleep(playgroundForbiddenLatency)
 	if lease, ok := aistudio.AccountLeaseFromContext(ctx); ok && lease.Channel() == aistudio.ChannelPlayground {
 		for range events {
 		}
@@ -465,38 +478,42 @@ func (upstream *playgroundForbiddenUpstream) Generate(ctx context.Context, reque
 }
 
 // TestModelForbiddenFallsBackToOtherChannel 单模型 403 只冷却返回 403 的通道：同一账号的另一通道可用时在那里再试一次
-// （不算换号、不退避），另一通道仍能服务该模型时不登记淘汰
+// （不算换号、不退避），另一通道仍能服务该模型时不登记淘汰。
+// 在 synctest 气泡里按假时钟走：用时正好是 Playground 与 Build 两次上游调用的耗时。原先按墙钟要求低于 180ms，
+// 请求途中一次超过 180ms 的调度、GC 或写盘停顿就会失败
 func TestModelForbiddenFallsBackToOtherChannel(t *testing.T) {
-	upstream := &playgroundForbiddenUpstream{}
-	service, pool := primaryBusyService(t, upstream, forbiddenBad)
-	pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
-	target := aistudio.Model{ID: streamTestModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}
-	if err := pool.SetCatalog(forbiddenBad, aistudio.BenefitTierFree, []aistudio.Model{target}); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.SetBuildCatalog(forbiddenBad, []aistudio.Model{target}); err != nil {
-		t.Fatal(err)
-	}
-	text, err, elapsed := runModelRequest(t, service, "req-forbidden-channel", "", streamTestModel)
-	if err != nil || text != "hello" {
-		t.Fatalf("应在同一账号的 Build 通道完成：text=%q err=%v calls=%v", text, err, upstream.called())
-	}
-	want := []string{forbiddenBad + "/playground", forbiddenBad + "/build"}
-	if calls := upstream.called(); !slices.Equal(calls, want) {
-		t.Fatalf("尝试 = %v，期望 %v", calls, want)
-	}
-	if elapsed >= 180*time.Millisecond {
-		t.Fatalf("换通道用时 %s，期望不退避", elapsed)
-	}
-	if _, _, cooling := modelCooldownUntil(t, pool, forbiddenBad, streamTestModel); !cooling {
-		t.Fatal("Playground 通道应冷却该模型")
-	}
-	if _, _, cooling := modelCooldownUntil(t, pool, forbiddenBad, aistudio.ChannelCooldownScope(aistudio.ChannelBuild, streamTestModel)); cooling {
-		t.Fatal("Build 通道没有返回 403，不应冷却")
-	}
-	if got := service.workers.retirementCount(); got != 0 {
-		t.Fatalf("另一通道仍能服务该模型时不应登记淘汰，登记数 = %d", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &playgroundForbiddenUpstream{}
+		service, pool := primaryBusyService(t, upstream, forbiddenBad)
+		pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
+		target := aistudio.Model{ID: streamTestModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}
+		if err := pool.SetCatalog(forbiddenBad, aistudio.BenefitTierFree, []aistudio.Model{target}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.SetBuildCatalog(forbiddenBad, []aistudio.Model{target}); err != nil {
+			t.Fatal(err)
+		}
+		text, err, elapsed := runModelRequest(t, service, "req-forbidden-channel", "", streamTestModel)
+		if err != nil || text != "hello" {
+			t.Fatalf("应在同一账号的 Build 通道完成：text=%q err=%v calls=%v", text, err, upstream.called())
+		}
+		want := []string{forbiddenBad + "/playground", forbiddenBad + "/build"}
+		if calls := upstream.called(); !slices.Equal(calls, want) {
+			t.Fatalf("尝试 = %v，期望 %v", calls, want)
+		}
+		if noWait := 2 * playgroundForbiddenLatency; elapsed != noWait {
+			t.Fatalf("换通道用时 %s（假时钟），期望 %s：不退避", elapsed, noWait)
+		}
+		if _, _, cooling := modelCooldownUntil(t, pool, forbiddenBad, streamTestModel); !cooling {
+			t.Fatal("Playground 通道应冷却该模型")
+		}
+		if _, _, cooling := modelCooldownUntil(t, pool, forbiddenBad, aistudio.ChannelCooldownScope(aistudio.ChannelBuild, streamTestModel)); cooling {
+			t.Fatal("Build 通道没有返回 403，不应冷却")
+		}
+		if got := service.workers.retirementCount(); got != 0 {
+			t.Fatalf("另一通道仍能服务该模型时不应登记淘汰，登记数 = %d", got)
+		}
+	})
 }
 
 // TestModelForbiddenStrikesPerChannel 生成请求按通道记档：同一请求先后在 Playground 与 Build 上 403，两个通道各记一份第一档

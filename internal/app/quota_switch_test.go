@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -19,15 +20,30 @@ import (
 // 普通号池额度换号规则的测试（见 quota_switch.go）：每日类、限流类各有换号上限，限流类失败后只用已启动的 Worker，
 // 出口正常时第 2 次限流类换号前短暂等待，出口限流时按出口判定调整，每请求最多尝试 generateSwitchCeiling 个不同账号
 
-// switchUpstream 让 fail 中的账号按给出的错误失败（每次调用都失败），其余账号正常返回；记录“账号/通道”
+// switchUpstream 让 fail 中的账号按给出的错误失败（每次调用都失败），其余账号正常返回；记录“账号/通道”。
+// latency 为每次调用返回前的耗时（见 withLatency），零值时立即返回
 type switchUpstream struct {
-	mu    sync.Mutex
-	fail  map[string]func() error
-	calls []string
+	mu      sync.Mutex
+	fail    map[string]func() error
+	calls   []string
+	latency time.Duration
 }
 
 func newSwitchUpstream() *switchUpstream {
 	return &switchUpstream{fail: make(map[string]func() error)}
+}
+
+// switchLatency 为放进 synctest 气泡的测试给 switchUpstream 设的每次调用耗时（气泡里不花墙钟时间）：气泡里假时钟只在协程都阻塞时前进，
+// 假上游不阻塞时，同一请求反复换号再试的回归一直不推进时钟，请求的 20 秒期限不会到，测试空转到 -timeout 才整包失败；有了耗时，
+// 这种回归在请求期限处按超时失败。“不退避、立即返回”的用时因此正好是各次上游调用的耗时之和
+const switchLatency = time.Millisecond
+
+// withLatency 让每次调用先等 latency 再返回（只有放进 synctest 气泡的测试设置，见 switchLatency），返回 upstream 本身
+func (upstream *switchUpstream) withLatency(latency time.Duration) *switchUpstream {
+	upstream.mu.Lock()
+	defer upstream.mu.Unlock()
+	upstream.latency = latency
+	return upstream
 }
 
 // failAll 让 accountIDs 中的账号都按 failure 失败
@@ -53,8 +69,11 @@ func (upstream *switchUpstream) Generate(ctx context.Context, request aistudio.G
 	}
 	upstream.mu.Lock()
 	upstream.calls = append(upstream.calls, request.AccountID+"/"+channel)
-	failure := upstream.fail[request.AccountID]
+	failure, latency := upstream.fail[request.AccountID], upstream.latency
 	upstream.mu.Unlock()
+	if latency > 0 {
+		time.Sleep(latency)
+	}
 	if failure != nil {
 		return nil, failure()
 	}
@@ -156,62 +175,72 @@ func expectProgress(t *testing.T, service *trackedService, fragments ...string) 
 }
 
 // TestNormalQuotaRateLimitSwitchLimit 6 个热账号都返回裸限流、非主用模型：限流类失败 3 次（换号 2 次）后立即按换号上限返回额度不足
-// （429，Retry-After 约 5s，不是上游 RPCError）；限流类失败后只用已启动的 Worker
+// （429，Retry-After 为 5s，不是上游 RPCError）；限流类失败后只用已启动的 Worker。
+// 在 synctest 气泡里按假时钟走（假上游每次调用耗时 switchLatency）：用时正好是 3 次上游调用的耗时，Retry-After 正好 5s。原先按墙钟
+// 只要求用时不超过 1s、Retry-After 在 [4s, 6s]，请求途中（写盘、写日志、选号）或结束后一次超过 1s 的调度、GC 或写盘停顿就会失败
 func TestNormalQuotaRateLimitSwitchLimit(t *testing.T) {
-	accounts := switchTestIDs(6)
-	upstream := newSwitchUpstream().failAll(bareRateFailure, accounts...)
-	service, pool := primaryBusyService(t, upstream, accounts...)
-	countJitter(service)
-	_, err, elapsed := runModelRequest(t, service, "req-normal-rate", "", testRuntimeModel)
-	quota := expectQuotaError(t, err)
-	if calls := upstream.called(); len(calls) != normalRateLimitSwitchLimit+1 {
-		t.Fatalf("上游调用 = %v，期望 %d 次", calls, normalRateLimitSwitchLimit+1)
-	}
-	if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonRateLimit || quota.RateHits != 3 ||
-		quota.QuotaHits != 0 || quota.Accounts != 3 || quota.ModelID != testRuntimeModel {
-		t.Fatalf("额度不足错误 = %+v", quota)
-	}
-	expectRetryAfter(t, quota, 4*time.Second, 6*time.Second)
-	if elapsed > time.Second {
-		t.Fatalf("用时 %s，期望不退避、立即返回", elapsed)
-	}
-	expectProgress(t, service,
-		"限流 429，换号重试（只用已启动的 Worker）| 限流失败=1/2 | 类型=限流 | 额度失败=0/4",
-		"限流 429，换号重试（只用已启动的 Worker）| 限流失败=2/2",
-		"换号上限，立即返回 429 | 原因=限流失败已达换号上限 | 额度失败=0 | 限流失败=3 | 尝试账号=3 | 总耗时=",
-	)
-	if message := err.Error(); !strings.HasPrefix(message, "额度不足：模型 "+testRuntimeModel+" 换号重试已达上限") ||
-		strings.Contains(message, "主用模型") {
-		t.Fatalf("错误文案 = %q", message)
-	}
-	if count := service.requests.count(); count != 0 {
-		t.Fatalf("请求结束后仍有 %d 个活动请求", count)
-	}
-	assertNoBusyAccounts(t, pool)
+	synctest.Test(t, func(t *testing.T) {
+		accounts := switchTestIDs(6)
+		upstream := newSwitchUpstream().failAll(bareRateFailure, accounts...).withLatency(switchLatency)
+		service, pool := primaryBusyService(t, upstream, accounts...)
+		countJitter(service)
+		_, err, elapsed := runModelRequest(t, service, "req-normal-rate", "", testRuntimeModel)
+		quota := expectQuotaError(t, err)
+		if calls := upstream.called(); len(calls) != normalRateLimitSwitchLimit+1 {
+			t.Fatalf("上游调用 = %v，期望 %d 次", calls, normalRateLimitSwitchLimit+1)
+		}
+		if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonRateLimit || quota.RateHits != 3 ||
+			quota.QuotaHits != 0 || quota.Accounts != 3 || quota.ModelID != testRuntimeModel {
+			t.Fatalf("额度不足错误 = %+v", quota)
+		}
+		expectRetryAfter(t, quota, primaryRetryFallback, primaryRetryFallback)
+		if noWait := time.Duration(normalRateLimitSwitchLimit+1) * switchLatency; elapsed != noWait {
+			t.Fatalf("用时 %s（假时钟），期望 %s：不退避、立即返回", elapsed, noWait)
+		}
+		expectProgress(t, service,
+			"限流 429，换号重试（只用已启动的 Worker）| 限流失败=1/2 | 类型=限流 | 额度失败=0/4",
+			"限流 429，换号重试（只用已启动的 Worker）| 限流失败=2/2",
+			"换号上限，立即返回 429 | 原因=限流失败已达换号上限 | 额度失败=0 | 限流失败=3 | 尝试账号=3 | 总耗时=",
+		)
+		if message := err.Error(); !strings.HasPrefix(message, "额度不足：模型 "+testRuntimeModel+" 换号重试已达上限") ||
+			strings.Contains(message, "主用模型") {
+			t.Fatalf("错误文案 = %q", message)
+		}
+		if count := service.requests.count(); count != 0 {
+			t.Fatalf("请求结束后仍有 %d 个活动请求", count)
+		}
+		assertNoBusyAccounts(t, pool)
+	})
 }
 
-// TestNormalQuotaDailySwitchLimit 6 个热账号都返回每日限额：每日类失败 5 个账号后立即返回额度不足，不退避
+// TestNormalQuotaDailySwitchLimit 6 个热账号都返回每日限额：每日类失败 5 个账号后立即返回额度不足，不退避。
+// 在 synctest 气泡里按假时钟走，同 TestNormalQuotaRateLimitSwitchLimit：用时正好是 5 次上游调用的耗时，Retry-After 正好 5s
+// （原先按墙钟只要求用时不超过 1s、Retry-After 在 [4s, 6s]）
 func TestNormalQuotaDailySwitchLimit(t *testing.T) {
-	accounts := switchTestIDs(6)
-	upstream := newSwitchUpstream().failAll(dailyQuotaFailure, accounts...)
-	service, pool := primaryBusyService(t, upstream, accounts...)
-	_, err, elapsed := runModelRequest(t, service, "req-normal-daily", "", testRuntimeModel)
-	quota := expectQuotaError(t, err)
-	if calls := upstream.called(); len(calls) != normalQuotaSwitchLimit+1 {
-		t.Fatalf("上游调用 = %v，期望 %d 次", calls, normalQuotaSwitchLimit+1)
-	}
-	if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonLimit || quota.QuotaHits != 5 || quota.RateHits != 0 {
-		t.Fatalf("额度不足错误 = %+v", quota)
-	}
-	expectRetryAfter(t, quota, 4*time.Second, 6*time.Second)
-	if elapsed > time.Second {
-		t.Fatalf("用时 %s，期望每日类换号不退避", elapsed)
-	}
-	expectProgress(t, service, "额度 429，换号重试 | 额度失败=1/4 | 类型=每日限额", "额度 429，换号重试 | 额度失败=4/4")
-	assertNoBusyAccounts(t, pool)
+	synctest.Test(t, func(t *testing.T) {
+		accounts := switchTestIDs(6)
+		upstream := newSwitchUpstream().failAll(dailyQuotaFailure, accounts...).withLatency(switchLatency)
+		service, pool := primaryBusyService(t, upstream, accounts...)
+		_, err, elapsed := runModelRequest(t, service, "req-normal-daily", "", testRuntimeModel)
+		quota := expectQuotaError(t, err)
+		if calls := upstream.called(); len(calls) != normalQuotaSwitchLimit+1 {
+			t.Fatalf("上游调用 = %v，期望 %d 次", calls, normalQuotaSwitchLimit+1)
+		}
+		if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonLimit || quota.QuotaHits != 5 || quota.RateHits != 0 {
+			t.Fatalf("额度不足错误 = %+v", quota)
+		}
+		expectRetryAfter(t, quota, primaryRetryFallback, primaryRetryFallback)
+		if noWait := time.Duration(normalQuotaSwitchLimit+1) * switchLatency; elapsed != noWait {
+			t.Fatalf("用时 %s（假时钟），期望 %s：每日类换号不退避", elapsed, noWait)
+		}
+		expectProgress(t, service, "额度 429，换号重试 | 额度失败=1/4 | 类型=每日限额", "额度 429，换号重试 | 额度失败=4/4")
+		assertNoBusyAccounts(t, pool)
+	})
 }
 
-// TestNormalQuotaPrimaryModelSameLimits 普通号池的主用模型（带排队预算、不快速失败）与非主用模型的换号上限相同
+// TestNormalQuotaPrimaryModelSameLimits 普通号池的主用模型（带排队预算、不快速失败）与非主用模型的换号上限相同。
+// 各子测试在 synctest 气泡里按假时钟走，同 TestNormalQuotaRateLimitSwitchLimit：用时正好是各次上游调用的耗时，Retry-After 正好 5s
+// （原先按墙钟只要求用时不超过 1s、Retry-After 在 [4s, 6s]，一次超过 1s 的停顿就会失败）
 func TestNormalQuotaPrimaryModelSameLimits(t *testing.T) {
 	accounts := switchTestIDs(6)
 	for _, test := range []struct {
@@ -224,31 +253,36 @@ func TestNormalQuotaPrimaryModelSameLimits(t *testing.T) {
 		{name: "限流类", failure: bareRateFailure, calls: normalRateLimitSwitchLimit + 1, reason: primaryQuotaReasonRateLimit},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			upstream := newSwitchUpstream().failAll(test.failure, accounts...)
-			service, _ := primaryBusyService(t, upstream, accounts...)
-			countJitter(service)
-			service.setPrimaryModelSettings([]string{testRuntimeModel}, 10*time.Second, nil, 0)
-			_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeNormal, "req-normal-primary", "")
-			quota := expectQuotaError(t, err)
-			if calls := upstream.called(); len(calls) != test.calls {
-				t.Fatalf("上游调用 = %v，期望 %d 次", calls, test.calls)
-			}
-			if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != test.reason || quota.Pool != aistudio.PoolScopeNormal {
-				t.Fatalf("额度不足错误 = %+v", quota)
-			}
-			if !strings.HasPrefix(err.Error(), "额度不足：普通号池的模型 ") {
-				t.Fatalf("错误文案 = %q", err.Error())
-			}
-			expectRetryAfter(t, quota, 4*time.Second, 6*time.Second)
-			if elapsed > time.Second {
-				t.Fatalf("用时 %s，期望立即返回", elapsed)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				upstream := newSwitchUpstream().failAll(test.failure, accounts...).withLatency(switchLatency)
+				service, _ := primaryBusyService(t, upstream, accounts...)
+				countJitter(service)
+				service.setPrimaryModelSettings([]string{testRuntimeModel}, 10*time.Second, nil, 0)
+				_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeNormal, "req-normal-primary", "")
+				quota := expectQuotaError(t, err)
+				if calls := upstream.called(); len(calls) != test.calls {
+					t.Fatalf("上游调用 = %v，期望 %d 次", calls, test.calls)
+				}
+				if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != test.reason || quota.Pool != aistudio.PoolScopeNormal {
+					t.Fatalf("额度不足错误 = %+v", quota)
+				}
+				if !strings.HasPrefix(err.Error(), "额度不足：普通号池的模型 ") {
+					t.Fatalf("错误文案 = %q", err.Error())
+				}
+				expectRetryAfter(t, quota, primaryRetryFallback, primaryRetryFallback)
+				if noWait := time.Duration(test.calls) * switchLatency; elapsed != noWait {
+					t.Fatalf("用时 %s（假时钟），期望 %s：立即返回", elapsed, noWait)
+				}
+			})
 		})
 	}
 }
 
 // TestNormalQuotaJitterBeforeSecondRateSwitch 出口正常时只在第 2 次限流类换号前等待一次；主用模型的排队预算已过时不等待；
-// 出口限速生效（令牌桶已错开重试）时不等待
+// 出口限速生效（令牌桶已错开重试）时不等待。
+// “默认等待”子测试在 synctest 气泡里按假时钟走：截到排队预算剩余的等待正好是 50ms。原先按墙钟只要求不超过 500ms，记下 startedAt
+// 之后一次超过 500ms 的调度或 GC 停顿就会失败（预算剩余已不到 0，不再等待，用时就是停顿本身）。其余 3 个子测试的换号前等待
+// 不实际等待（countJitter），只断言次数，没有时间窗口，留在气泡外
 func TestNormalQuotaJitterBeforeSecondRateSwitch(t *testing.T) {
 	accounts := switchTestIDs(6)
 	for _, test := range []struct {
@@ -284,22 +318,24 @@ func TestNormalQuotaJitterBeforeSecondRateSwitch(t *testing.T) {
 		})
 	}
 	t.Run("默认等待 300–800ms", func(t *testing.T) {
-		service := &trackedService{}
-		for range 50 {
-			if delay := service.quotaJitterDelay(); delay < quotaJitterMin || delay >= quotaJitterMin+quotaJitterSpread {
-				t.Fatalf("默认等待 = %s", delay)
+		synctest.Test(t, func(t *testing.T) {
+			service := &trackedService{}
+			for range 50 {
+				if delay := service.quotaJitterDelay(); delay < quotaJitterMin || delay >= quotaJitterMin+quotaJitterSpread {
+					t.Fatalf("默认等待 = %s", delay)
+				}
 			}
-		}
-		budget := &leaseWaitBudget{limit: 50 * time.Millisecond, startedAt: time.Now()}
-		startedAt := time.Now()
-		if err := waitQuotaJitter(context.Background(), time.Second, budget); err != nil || time.Since(startedAt) > 500*time.Millisecond {
-			t.Fatalf("等待应截到排队预算剩余：err=%v 用时 %s", err, time.Since(startedAt))
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if err := waitQuotaJitter(ctx, time.Second, nil); !errors.Is(err, context.Canceled) {
-			t.Fatalf("请求结束时应返回它的错误: %v", err)
-		}
+			budget := &leaseWaitBudget{limit: 50 * time.Millisecond, startedAt: time.Now()}
+			startedAt := time.Now()
+			if err := waitQuotaJitter(context.Background(), time.Second, budget); err != nil || time.Since(startedAt) != budget.limit {
+				t.Fatalf("等待应截到排队预算剩余 %s：err=%v 用时 %s（假时钟）", budget.limit, err, time.Since(startedAt))
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := waitQuotaJitter(ctx, time.Second, nil); !errors.Is(err, context.Canceled) {
+				t.Fatalf("请求结束时应返回它的错误: %v", err)
+			}
+		})
 	})
 }
 
@@ -369,27 +405,31 @@ func TestNormalQuotaDailyAllowsColdStart(t *testing.T) {
 }
 
 // TestNormalQuotaCoolingDownNotCounted 租约账号都在发出前已冷却（请求没有发到上游）：不计入额度上限、不退避，
-// 只计入每请求硬上限，试满 generateSwitchCeiling 个账号后按原错误结束
+// 只计入每请求硬上限，试满 generateSwitchCeiling 个账号后按原错误结束。
+// 在 synctest 气泡里按假时钟走（假上游每次调用耗时 switchLatency）：用时正好是 8 次尝试的耗时。原先按墙钟只要求不超过 1s，
+// 8 次尝试途中一次超过 1s 的调度、GC 或写盘停顿就会失败
 func TestNormalQuotaCoolingDownNotCounted(t *testing.T) {
-	accounts := switchTestIDs(10)
-	upstream := newSwitchUpstream().failAll(coolingDownFailure, accounts...)
-	service, pool := primaryBusyService(t, upstream, accounts...)
-	_, err, elapsed := runModelRequest(t, service, "req-normal-cooling-down", "", testRuntimeModel)
-	var quota *aistudio.PrimaryQuotaError
-	if errors.As(err, &quota) || !errors.Is(err, aistudio.ErrAccountCoolingDown) {
-		t.Fatalf("err=%v，期望按发出前已冷却结束、不按额度不足", err)
-	}
-	if calls := upstream.accounts(); len(calls) != generateSwitchCeiling || len(sortedUnique(calls)) != generateSwitchCeiling {
-		t.Fatalf("上游调用 = %v，期望 %d 个不同账号", calls, generateSwitchCeiling)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("用时 %s，期望不退避", elapsed)
-	}
-	expectProgress(t, service, fmt.Sprintf("已尝试 %d 个账号，不再换号 | 原因=", generateSwitchCeiling))
-	if progressLogged(service, "额度失败=") || progressLogged(service, "限流失败=") {
-		t.Fatal("发出前已冷却不应计入额度失败")
-	}
-	assertNoBusyAccounts(t, pool)
+	synctest.Test(t, func(t *testing.T) {
+		accounts := switchTestIDs(10)
+		upstream := newSwitchUpstream().failAll(coolingDownFailure, accounts...).withLatency(switchLatency)
+		service, pool := primaryBusyService(t, upstream, accounts...)
+		_, err, elapsed := runModelRequest(t, service, "req-normal-cooling-down", "", testRuntimeModel)
+		var quota *aistudio.PrimaryQuotaError
+		if errors.As(err, &quota) || !errors.Is(err, aistudio.ErrAccountCoolingDown) {
+			t.Fatalf("err=%v，期望按发出前已冷却结束、不按额度不足", err)
+		}
+		if calls := upstream.accounts(); len(calls) != generateSwitchCeiling || len(sortedUnique(calls)) != generateSwitchCeiling {
+			t.Fatalf("上游调用 = %v，期望 %d 个不同账号", calls, generateSwitchCeiling)
+		}
+		if noWait := time.Duration(generateSwitchCeiling) * switchLatency; elapsed != noWait {
+			t.Fatalf("用时 %s（假时钟），期望 %s：不退避", elapsed, noWait)
+		}
+		expectProgress(t, service, fmt.Sprintf("已尝试 %d 个账号，不再换号 | 原因=", generateSwitchCeiling))
+		if progressLogged(service, "额度失败=") || progressLogged(service, "限流失败=") {
+			t.Fatal("发出前已冷却不应计入额度失败")
+		}
+		assertNoBusyAccounts(t, pool)
+	})
 }
 
 // TestGenerateSwitchCeiling 20 个账号混合 5xx、单模型 403 与发出前已冷却（硬失败不到连续失败上限）：最多在 8 个不同账号上尝试

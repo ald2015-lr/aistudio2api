@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -496,37 +497,42 @@ func TestReplacementRatePerMinute(t *testing.T) {
 }
 
 // TestPrimaryBudgetCreditsOwnExpansion 主用模型等这次选号发起的后台扩容（N4）：等待的时间延后截止时间（与现场冷启动共用 INIT_TIMEOUT 的抵扣），
-// 不再排队上限一到就 429；抵扣用完后按普通容量原因处理
+// 不再排队上限一到就 429；抵扣用完后按普通容量原因处理。
+// 在 synctest 气泡里按假时钟走：4 次各 60ms 的等待正好抵扣 240ms，截止时间延后同样的时长，剩余的排队预算正好还是 50ms；
+// 抵扣上限 30ms 时正好抵扣 30ms。原先按墙钟计，只有 budget.wait 里的时间计入抵扣，两次等待之间或最后一次等待之后
+// 一次超过 50ms 的调度或 GC 停顿就用完了 50ms 的排队上限，截止时间已过
 func TestPrimaryBudgetCreditsOwnExpansion(t *testing.T) {
-	budget := &leaseWaitBudget{limit: 50 * time.Millisecond, startedAt: time.Now(), expansionCredit: time.Second, modelID: testRuntimeModel}
-	ctx := context.Background()
-	for range 4 {
-		if err := budget.wait(ctx, nil, 60*time.Millisecond, waitReasonExpanding); err != nil {
-			t.Fatalf("等后台扩容时不应按排队超限结束，实际 %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		budget := &leaseWaitBudget{limit: 50 * time.Millisecond, startedAt: time.Now(), expansionCredit: time.Second, modelID: testRuntimeModel}
+		ctx := context.Background()
+		for range 4 {
+			if err := budget.wait(ctx, nil, 60*time.Millisecond, waitReasonExpanding); err != nil {
+				t.Fatalf("等后台扩容时不应按排队超限结束，实际 %v", err)
+			}
 		}
-	}
-	if budget.coldStart < 200*time.Millisecond || budget.expired() {
-		t.Fatalf("抵扣 = %s，截止时间应已延后", budget.coldStart)
-	}
-	limited := &leaseWaitBudget{limit: 20 * time.Millisecond, startedAt: time.Now(), expansionCredit: 30 * time.Millisecond, modelID: testRuntimeModel}
-	var err error
-	for range 10 {
-		if err = limited.wait(ctx, nil, 20*time.Millisecond, waitReasonExpanding); err != nil {
-			break
+		if budget.coldStart != 240*time.Millisecond || budget.remaining() != budget.limit {
+			t.Fatalf("抵扣 = %s、排队预算剩余 %s（假时钟），期望抵扣 240ms、截止时间延后同样的时长", budget.coldStart, budget.remaining())
 		}
-	}
-	if !isCapacityBusy(err) || limited.coldStart > 30*time.Millisecond {
-		t.Fatalf("抵扣用完后应按排队超限结束: err=%v 抵扣=%s", err, limited.coldStart)
-	}
-	plain := &leaseWaitBudget{limit: 20 * time.Millisecond, startedAt: time.Now(), expansionCredit: time.Second, modelID: testRuntimeModel}
-	for range 10 {
-		if err = plain.wait(ctx, nil, 20*time.Millisecond, "账号全部忙碌"); err != nil {
-			break
+		limited := &leaseWaitBudget{limit: 20 * time.Millisecond, startedAt: time.Now(), expansionCredit: 30 * time.Millisecond, modelID: testRuntimeModel}
+		var err error
+		for range 10 {
+			if err = limited.wait(ctx, nil, 20*time.Millisecond, waitReasonExpanding); err != nil {
+				break
+			}
 		}
-	}
-	if !isCapacityBusy(err) || plain.coldStart != 0 {
-		t.Fatalf("其他容量原因不抵扣: err=%v 抵扣=%s", err, plain.coldStart)
-	}
+		if !isCapacityBusy(err) || limited.coldStart != limited.expansionCredit {
+			t.Fatalf("抵扣用完后应按排队超限结束: err=%v 抵扣=%s（假时钟），期望正好抵扣到上限 %s", err, limited.coldStart, limited.expansionCredit)
+		}
+		plain := &leaseWaitBudget{limit: 20 * time.Millisecond, startedAt: time.Now(), expansionCredit: time.Second, modelID: testRuntimeModel}
+		for range 10 {
+			if err = plain.wait(ctx, nil, 20*time.Millisecond, "账号全部忙碌"); err != nil {
+				break
+			}
+		}
+		if !isCapacityBusy(err) || plain.coldStart != 0 {
+			t.Fatalf("其他容量原因不抵扣: err=%v 抵扣=%s", err, plain.coldStart)
+		}
+	})
 }
 
 // TestPrimaryBudgetExpansionHoldsStreamStart 等后台扩容延后截止时间时，Ultra 主用模型的流式请求写出响应头前的等待同步推迟

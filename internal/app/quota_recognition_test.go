@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -136,11 +137,14 @@ func TestUsageLimitAppliesDailyQuota(t *testing.T) {
 	}
 }
 
-// usageLimitUpstream 让 limited 中的账号对每次生成返回 C 的每日限额 429，其余账号正常返回；记录“账号/通道”
+// usageLimitUpstream 让 limited 中的账号对每次生成返回 C 的每日限额 429，其余账号正常返回；记录“账号/通道”。
+// latency 为每次调用返回前的耗时：只有放进 synctest 气泡的测试设置（气泡里不花墙钟时间），同一请求反复再试的回归在请求期限处
+// 按超时失败，而不是空转到 -timeout；零值时立即返回
 type usageLimitUpstream struct {
 	mu      sync.Mutex
 	limited map[string]bool
 	calls   []string
+	latency time.Duration
 }
 
 func (upstream *usageLimitUpstream) Models(context.Context) ([]aistudio.Model, error) {
@@ -164,8 +168,11 @@ func (upstream *usageLimitUpstream) Generate(ctx context.Context, request aistud
 	}
 	upstream.mu.Lock()
 	upstream.calls = append(upstream.calls, request.AccountID+"/"+channel)
-	limited := upstream.limited[request.AccountID]
+	limited, latency := upstream.limited[request.AccountID], upstream.latency
 	upstream.mu.Unlock()
+	if latency > 0 {
+		time.Sleep(latency)
+	}
 	if limited {
 		method := "GenerateContent"
 		if channel == string(aistudio.ChannelBuild) {
@@ -183,8 +190,12 @@ func (upstream *usageLimitUpstream) Generate(ctx context.Context, request aistud
 // TestUsageLimitSwitchesAccount 请求遇到 C 后立即换号、不退避：
 //   - 已判定两个通道共用额度：同一账号两个通道一起冷却，不再去另一个通道白试，直接换到另一个账号完成，驻留 Worker 登记淘汰；
 //   - 观察中：先在同一账号的另一个通道再试一次（记一次“共用”证据），两个通道都冷却后换号并登记淘汰
+//
+// “已判定共用”在 synctest 气泡里按假时钟走（假上游每次调用耗时 1ms）：换号用时正好是两次上游调用的耗时。原先按墙钟要求低于 180ms
+// （一般失败的第一次退避为 200ms），请求途中（写冷却、写盘、写日志、选号）一次超过 180ms 的调度、GC 或写盘停顿就会失败。
+// “观察中”不断言用时、冷却以小时计，没有亚秒窗口，留在气泡外：共用证据要求同账号另一通道的租约检查时间严格晚于本通道达到限额的
+// 时刻（quotaSharing.dailyLimitHit 的 leaseCheckedAt.After(pending.since)），气泡里假时钟在这之间不前进，两者相等，证据不记
 func TestUsageLimitSwitchesAccount(t *testing.T) {
-	skipNearQuotaDay(t, rotationMinRemaining+time.Minute)
 	const limited, healthy = "a-usage@example.com", "b-usage@example.com"
 	for _, shared := range []bool{true, false} {
 		name := "观察中"
@@ -192,49 +203,67 @@ func TestUsageLimitSwitchesAccount(t *testing.T) {
 			name = "已判定共用"
 		}
 		t.Run(name, func(t *testing.T) {
-			upstream := &usageLimitUpstream{limited: map[string]bool{limited: true}}
-			service, pool := rateLadderService(t, upstream, limited, healthy)
 			if shared {
-				markQuotaShared(service, rateLadderModel)
+				synctest.Test(t, func(t *testing.T) { runUsageLimitSwitch(t, limited, healthy, true) })
+				return
 			}
-			text, err, elapsed := runModelRequest(t, service, "req-usage-limit", "", rateLadderModel)
-			if err != nil || text != "hello" {
-				t.Fatalf("应换到另一个账号完成：text=%q err=%v calls=%v", text, err, upstream.called())
-			}
-			want := []string{limited + "/" + string(aistudio.ChannelPlayground)}
-			if !shared {
-				want = append(want, limited+"/"+string(aistudio.ChannelBuild))
-			}
-			calls := upstream.called()
-			if len(calls) != len(want)+1 || !slices.Equal(calls[:len(want)], want) || !strings.HasPrefix(calls[len(want)], healthy+"/") {
-				t.Fatalf("尝试 = %v，期望先 %v、再换到 %s", calls, want, healthy)
-			}
-			// 一般失败的第一次退避为 200ms：额度 429 换号不退避
-			if shared && elapsed >= 180*time.Millisecond {
-				t.Fatalf("换号用时 %s，期望不退避", elapsed)
-			}
-			playground, build := rateCooldowns(t, pool, limited)
-			for label, until := range map[string]time.Time{"Playground": playground, "Build": build} {
-				if remaining := time.Until(until); remaining < rotationMinRemaining {
-					t.Fatalf("%s 冷却剩余 %s，期望冷却到太平洋时间次日零点", label, remaining)
-				}
-			}
-			if got := service.workers.retirementCount(); got != 1 {
-				t.Fatalf("两个通道都冷却后驻留 Worker 成了死槽位，应登记淘汰，登记数 = %d", got)
-			}
-			if got := rateLimitFailures(service, rateLadderModel); got != 0 || countSourceLogs(service.requests, "", "连续限流") != 0 {
-				t.Fatalf("每日限额不应走逐级冷却：号池级限流记录 %d 个，日志 = %v", got, serviceLogMessages(service.requests))
-			}
-			if got := countSourceLogs(service.requests, limited, "账号冷却 | 类型=每日限额", usageLimitLogFields); got != len(want) {
-				t.Fatalf("应有 %d 行带上限、指标与模型的每日限额冷却，日志 = %v", len(want), serviceLogMessages(service.requests))
-			}
-			service.quota.mu.Lock()
-			stats := service.quota.models[rateLadderModel]
-			service.quota.mu.Unlock()
-			if wantShared := map[bool]int{true: quotaSharedMinEvidence, false: 1}[shared]; stats == nil || stats.Shared != wantShared {
-				t.Fatalf("通道共用证据 = %+v，期望共用 %d 次", stats, wantShared)
-			}
+			runUsageLimitSwitch(t, limited, healthy, false)
 		})
+	}
+}
+
+// usageLimitLatency 为“已判定共用”放进气泡时假上游每次调用的耗时
+const usageLimitLatency = time.Millisecond
+
+// runUsageLimitSwitch 为 TestUsageLimitSwitchesAccount 的一个子测试：shared 为模型已判定两个通道共用额度（这时在 synctest 气泡里调用）
+func runUsageLimitSwitch(t *testing.T, limited, healthy string, shared bool) {
+	// 每日限额冷却到太平洋时间次日零点，剩余要不少于 rotationMinRemaining 才登记淘汰。“已判定共用”在气泡里，假时钟从
+	// 2000-01-01 00:00 UTC 起，离太平洋时间零点 8 小时，不会跳过；“观察中”按墙钟判断
+	skipNearQuotaDay(t, rotationMinRemaining+time.Minute)
+	upstream := &usageLimitUpstream{limited: map[string]bool{limited: true}}
+	if shared {
+		upstream.latency = usageLimitLatency
+	}
+	service, pool := rateLadderService(t, upstream, limited, healthy)
+	if shared {
+		markQuotaShared(service, rateLadderModel)
+	}
+	text, err, elapsed := runModelRequest(t, service, "req-usage-limit", "", rateLadderModel)
+	if err != nil || text != "hello" {
+		t.Fatalf("应换到另一个账号完成：text=%q err=%v calls=%v", text, err, upstream.called())
+	}
+	want := []string{limited + "/" + string(aistudio.ChannelPlayground)}
+	if !shared {
+		want = append(want, limited+"/"+string(aistudio.ChannelBuild))
+	}
+	calls := upstream.called()
+	if len(calls) != len(want)+1 || !slices.Equal(calls[:len(want)], want) || !strings.HasPrefix(calls[len(want)], healthy+"/") {
+		t.Fatalf("尝试 = %v，期望先 %v、再换到 %s", calls, want, healthy)
+	}
+	// 一般失败的第一次退避为 200ms：额度 429 换号不退避，用时正好是两次上游调用的耗时（假时钟）
+	if noWait := 2 * usageLimitLatency; shared && elapsed != noWait {
+		t.Fatalf("换号用时 %s（假时钟），期望 %s：不退避", elapsed, noWait)
+	}
+	playground, build := rateCooldowns(t, pool, limited)
+	for label, until := range map[string]time.Time{"Playground": playground, "Build": build} {
+		if remaining := time.Until(until); remaining < rotationMinRemaining {
+			t.Fatalf("%s 冷却剩余 %s，期望冷却到太平洋时间次日零点", label, remaining)
+		}
+	}
+	if got := service.workers.retirementCount(); got != 1 {
+		t.Fatalf("两个通道都冷却后驻留 Worker 成了死槽位，应登记淘汰，登记数 = %d", got)
+	}
+	if got := rateLimitFailures(service, rateLadderModel); got != 0 || countSourceLogs(service.requests, "", "连续限流") != 0 {
+		t.Fatalf("每日限额不应走逐级冷却：号池级限流记录 %d 个，日志 = %v", got, serviceLogMessages(service.requests))
+	}
+	if got := countSourceLogs(service.requests, limited, "账号冷却 | 类型=每日限额", usageLimitLogFields); got != len(want) {
+		t.Fatalf("应有 %d 行带上限、指标与模型的每日限额冷却，日志 = %v", len(want), serviceLogMessages(service.requests))
+	}
+	service.quota.mu.Lock()
+	stats := service.quota.models[rateLadderModel]
+	service.quota.mu.Unlock()
+	if wantShared := map[bool]int{true: quotaSharedMinEvidence, false: 1}[shared]; stats == nil || stats.Shared != wantShared {
+		t.Fatalf("通道共用证据 = %+v，期望共用 %d 次", stats, wantShared)
 	}
 }
 
