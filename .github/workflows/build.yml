@@ -100,9 +100,10 @@ jobs:
           fi
       - name: Run Unit Tests
         # 竞态检测需要 cgo；发布构建仍使用 CGO_ENABLED=0
+        # internal/app 整包 -race 在 CI 上约 7～8 分钟，go test 默认每个包 10 分钟超时，显式放宽到 20 分钟
         env:
           CGO_ENABLED: '1'
-        run: go test -mod=readonly -race ./cmd/... ./internal/...
+        run: go test -mod=readonly -race -timeout 20m ./cmd/... ./internal/...
       - name: Check Minimum Go Version
         run: |
           go version
