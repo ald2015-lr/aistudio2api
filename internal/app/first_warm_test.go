@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -434,28 +435,33 @@ func TestFirstWarmWaitHonorsDeadline(t *testing.T) {
 }
 
 // TestPrimaryBudgetCreditsFirstWarm 主用模型等首轮预热的第一个 Worker 与等后台扩容一样按现场冷启动抵扣（合计不超过 INIT_TIMEOUT），
-// 排队上限一到不会就按 429 结束；抵扣用完后按普通容量原因处理
+// 排队上限一到不会就按 429 结束；抵扣用完后按普通容量原因处理。
+// 在 synctest 气泡里按假时钟走：每次等待正好 60ms、全部计入抵扣，等待之间假时钟不前进，抵扣正好 240ms、截止时间还剩整个
+// 50ms 的上限；抵扣用完时正好封顶 30ms，断言收紧为相等。原先按墙钟计，等待之外不计入抵扣的时间只有 50ms 的余地，
+// 循环里一次超过 50ms 的调度或 GC 停顿就让截止时间提前到期，CI 上会偶发失败
 func TestPrimaryBudgetCreditsFirstWarm(t *testing.T) {
-	budget := &leaseWaitBudget{limit: 50 * time.Millisecond, startedAt: time.Now(), expansionCredit: time.Second, modelID: testRuntimeModel}
-	ctx := context.Background()
-	for range 4 {
-		if err := budget.wait(ctx, nil, 60*time.Millisecond, waitReasonFirstWarm); err != nil {
-			t.Fatalf("等首轮预热时不应按排队超限结束，实际 %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		budget := &leaseWaitBudget{limit: 50 * time.Millisecond, startedAt: time.Now(), expansionCredit: time.Second, modelID: testRuntimeModel}
+		ctx := context.Background()
+		for range 4 {
+			if err := budget.wait(ctx, nil, 60*time.Millisecond, waitReasonFirstWarm); err != nil {
+				t.Fatalf("等首轮预热时不应按排队超限结束，实际 %v", err)
+			}
 		}
-	}
-	if budget.coldStart < 200*time.Millisecond || budget.expired() {
-		t.Fatalf("抵扣 = %s，截止时间应已延后", budget.coldStart)
-	}
-	limited := &leaseWaitBudget{limit: 20 * time.Millisecond, startedAt: time.Now(), expansionCredit: 30 * time.Millisecond, modelID: testRuntimeModel}
-	var err error
-	for range 10 {
-		if err = limited.wait(ctx, nil, 20*time.Millisecond, waitReasonFirstWarm); err != nil {
-			break
+		if budget.coldStart != 240*time.Millisecond || budget.expired() {
+			t.Fatalf("抵扣 = %s，期望 4 次等待共 240ms，截止时间应已延后", budget.coldStart)
 		}
-	}
-	if !isCapacityBusy(err) || limited.coldStart > 30*time.Millisecond {
-		t.Fatalf("抵扣用完后应按排队超限结束: err=%v 抵扣=%s", err, limited.coldStart)
-	}
+		limited := &leaseWaitBudget{limit: 20 * time.Millisecond, startedAt: time.Now(), expansionCredit: 30 * time.Millisecond, modelID: testRuntimeModel}
+		var err error
+		for range 10 {
+			if err = limited.wait(ctx, nil, 20*time.Millisecond, waitReasonFirstWarm); err != nil {
+				break
+			}
+		}
+		if !isCapacityBusy(err) || limited.coldStart != 30*time.Millisecond {
+			t.Fatalf("抵扣用完后应按排队超限结束: err=%v 抵扣=%s（期望封顶 30ms）", err, limited.coldStart)
+		}
+	})
 }
 
 // TestServiceStepsAndStatus 启动与停止的步骤：经状态推送依次看到 start_prewarm，进入运行后清除；停止依次经过 cancel_requests、
@@ -1093,33 +1099,37 @@ func TestStopWhileLaunching(t *testing.T) {
 }
 
 // TestStopWaitsCatalogStep 停止时模型目录同步还没停：步骤经过 wait_catalog_stop，同步停下后再关闭 Worker；已经停了的不经过这一步
-// （TestServiceStepsAndStatus）
+// （TestServiceStepsAndStatus）。在 synctest 气泡里按假时钟走：模拟同步停得慢的 200ms 定时器只在气泡里的协程都阻塞时到期，
+// 那时停止流程已经检查过同步还没停、停在 wait_catalog_stop 里等。原先按墙钟计，推送 cancel_requests 到检查同步是否已停之间
+// 停顿超过 200ms 时同步已经“停了”，步骤里没有 wait_catalog_stop，CI 上会偶发失败
 func TestStopWaitsCatalogStep(t *testing.T) {
-	env := newFirstWarmEnv(t, []string{partitionNormalA}, nil, 1, 1, 0, 1)
-	env.start(t)
-	if !waitUntil(5*time.Second, func() bool { return len(env.manager.WarmAccountIDs()) == 1 }) {
-		t.Fatal("首轮预热没有就绪")
-	}
-	// 模拟后台目录同步停得慢：停止开始后 200ms 才结束
-	catalogDone := make(chan struct{})
-	env.service.lifecycleMu.Lock()
-	env.service.modelRefreshDone = catalogDone
-	env.service.lifecycleMu.Unlock()
-	var once sync.Once
-	steps := recordSteps(env.service)
-	record := env.service.statusPublisher.Load()
-	env.service.setStatusPublisher(func() {
-		if name, _ := env.service.Step(); name == stepCancelRequests {
-			once.Do(func() { time.AfterFunc(200*time.Millisecond, func() { close(catalogDone) }) })
+	synctest.Test(t, func(t *testing.T) {
+		env := newFirstWarmEnv(t, []string{partitionNormalA}, nil, 1, 1, 0, 1)
+		env.start(t)
+		if !waitUntil(5*time.Second, func() bool { return len(env.manager.WarmAccountIDs()) == 1 }) {
+			t.Fatal("首轮预热没有就绪")
 		}
-		(*record)()
+		// 模拟后台目录同步停得慢：停止开始后 200ms 才结束
+		catalogDone := make(chan struct{})
+		env.service.lifecycleMu.Lock()
+		env.service.modelRefreshDone = catalogDone
+		env.service.lifecycleMu.Unlock()
+		var once sync.Once
+		steps := recordSteps(env.service)
+		record := env.service.statusPublisher.Load()
+		env.service.setStatusPublisher(func() {
+			if name, _ := env.service.Step(); name == stepCancelRequests {
+				once.Do(func() { time.AfterFunc(200*time.Millisecond, func() { close(catalogDone) }) })
+			}
+			(*record)()
+		})
+		if ok, err := env.service.Stop(); err != nil || !ok {
+			t.Fatalf("Stop = (%t, %v)", ok, err)
+		}
+		if got := steps(); !slices.Equal(got, []string{stepCancelRequests, stepWaitCatalogStop, stepCloseWorkers, stepFlushWrites, ""}) {
+			t.Fatalf("目录同步还没停时的停止步骤推送 = %v", got)
+		}
 	})
-	if ok, err := env.service.Stop(); err != nil || !ok {
-		t.Fatalf("Stop = (%t, %v)", ok, err)
-	}
-	if got := steps(); !slices.Equal(got, []string{stepCancelRequests, stepWaitCatalogStop, stepCloseWorkers, stepFlushWrites, ""}) {
-		t.Fatalf("目录同步还没停时的停止步骤推送 = %v", got)
-	}
 }
 
 // TestNewRuntimeWiresStatusPublisher 装配运行时（newRuntime）时把步骤变化的状态推送接到管理页事件：生成服务推送一次，订阅者收到一份

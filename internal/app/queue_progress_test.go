@@ -316,104 +316,115 @@ func TestQueueWaitQuickLeaseLogsNothing(t *testing.T) {
 }
 
 // TestQueueWaitTimeoutKeepsErrorsIs 请求在排队中超时：错误带上最后的等待原因与已等待时间，仍满足 errors.Is(context.DeadlineExceeded)
-// （对外 504 不变），不留下等待者；请求被取消时同样带原因并满足 errors.Is(context.Canceled)
+// （对外 504 不变），不留下等待者；请求被取消时同样带原因并满足 errors.Is(context.Canceled)。
+// 在 synctest 气泡里按假时钟走：300ms 后取消的定时器只在选号排进等待队列、协程都阻塞之后才到期，取消时一定已在排队；
+// 两次的已排队时间正好是 700ms 与 300ms，断言收紧为完整文案。原先按墙钟计，建好定时器到开始选号之间停顿超过 300ms 时
+// 请求在排队之前就被取消，原样返回不带最后原因的 context.Canceled，CI 上会偶发失败
 func TestQueueWaitTimeoutKeepsErrorsIs(t *testing.T) {
-	service, pool := primaryBusyService(t, nil, primaryTestA)
-	release := holdLease(t, pool, primaryTestA)
-	defer release()
-	result, cancel := startQueuedRequest(service, "req-queue-timeout", 700*time.Millisecond)
-	defer cancel()
-	var got queuedResult
-	select {
-	case got = <-result:
-	case <-time.After(5 * time.Second):
-		t.Fatal("请求超时后没有结束")
-	}
-	if !errors.Is(got.err, context.DeadlineExceeded) || finalRequestState(got.err) != "failed" {
-		t.Fatalf("err = %v，期望仍满足 context.DeadlineExceeded", got.err)
-	}
-	if !regexp.MustCompile(`^排队 \d+(\.\d+)?m?s 后请求超时（最后原因=账号全部忙碌）: context deadline exceeded$`).MatchString(got.err.Error()) {
-		t.Fatalf("超时错误文案 = %q，期望带最后原因与已等待", got.err.Error())
-	}
-	if waiters := dispatchWaiters(service); waiters != 0 {
-		t.Fatalf("超时退出后仍有 %d 个等待者", waiters)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		service, pool := primaryBusyService(t, nil, primaryTestA)
+		release := holdLease(t, pool, primaryTestA)
+		defer release()
+		result, cancel := startQueuedRequest(service, "req-queue-timeout", 700*time.Millisecond)
+		defer cancel()
+		var got queuedResult
+		select {
+		case got = <-result:
+		case <-time.After(5 * time.Second):
+			t.Fatal("请求超时后没有结束")
+		}
+		if !errors.Is(got.err, context.DeadlineExceeded) || finalRequestState(got.err) != "failed" {
+			t.Fatalf("err = %v，期望仍满足 context.DeadlineExceeded", got.err)
+		}
+		if got.err.Error() != "排队 700ms 后请求超时（最后原因=账号全部忙碌）: context deadline exceeded" {
+			t.Fatalf("超时错误文案 = %q，期望带最后原因与已等待 700ms", got.err.Error())
+		}
+		if waiters := dispatchWaiters(service); waiters != 0 {
+			t.Fatalf("超时退出后仍有 %d 个等待者", waiters)
+		}
 
-	// 请求被取消
-	ctx, cancelAcquire := context.WithCancel(service.lifecycle)
-	ctx, _ = queueProgressContext(ctx, "req-queue-cancel", time.Hour, time.Hour)
-	time.AfterFunc(300*time.Millisecond, cancelAcquire)
-	lease, err := service.acquireWarmLease(ctx, aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"})
-	if lease != nil || !errors.Is(err, context.Canceled) || finalRequestState(err) != "cancelled" ||
-		!strings.Contains(err.Error(), "后请求已取消（最后原因=账号全部忙碌）") {
-		t.Fatalf("取消时 lease=%v err=%v，期望带最后原因且仍满足 context.Canceled", lease, err)
-	}
+		// 请求被取消
+		ctx, cancelAcquire := context.WithCancel(service.lifecycle)
+		ctx, _ = queueProgressContext(ctx, "req-queue-cancel", time.Hour, time.Hour)
+		time.AfterFunc(300*time.Millisecond, cancelAcquire)
+		lease, err := service.acquireWarmLease(ctx, aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"})
+		if lease != nil || !errors.Is(err, context.Canceled) || finalRequestState(err) != "cancelled" ||
+			err.Error() != "排队 300ms 后请求已取消（最后原因=账号全部忙碌）: context canceled" {
+			t.Fatalf("取消时 lease=%v err=%v，期望带最后原因且仍满足 context.Canceled", lease, err)
+		}
 
-	// 没有排队过（立即取消）时原样返回 ctx 错误
-	canceled, cancelNow := context.WithCancel(service.lifecycle)
-	cancelNow()
-	canceled, _ = queueProgressContext(canceled, "req-queue-none", 0, time.Hour)
-	if _, err := service.acquireWarmLease(canceled, aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"}); err != context.Canceled {
-		t.Fatalf("没有排队过时 err = %v，期望原样的 context.Canceled", err)
-	}
+		// 没有排队过（立即取消）时原样返回 ctx 错误
+		canceled, cancelNow := context.WithCancel(service.lifecycle)
+		cancelNow()
+		canceled, _ = queueProgressContext(canceled, "req-queue-none", 0, time.Hour)
+		if _, err := service.acquireWarmLease(canceled, aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"}); err != context.Canceled {
+			t.Fatalf("没有排队过时 err = %v，期望原样的 context.Canceled", err)
+		}
+	})
 }
 
 // TestQueueWaitExcludesUpstreamTime 换号重试排队中超时：错误里的"排队 X"只算各次选号排队的时间，不含上一次尝试在上游处理的时间。
-// 原先从第一次排队一直按墙钟算，上游处理了几分钟、换号排队十几秒就超时的请求报成"排队 5m0s 后请求超时"
+// 原先从第一次排队一直按墙钟算，上游处理了几分钟、换号排队十几秒就超时的请求报成"排队 5m0s 后请求超时"。
+// 在 synctest 气泡里按假时钟走：第一次排队正好 1s，首事件超时正好 1.5s、换号退避 200ms，换号后排到 4s 的请求期限，报告的排队
+// 正好是 总时长 − 上游处理 − 退避（2.3s），上下限收紧为这个值。原先按墙钟计，这次尝试发出请求之前停顿超过约 800ms 时
+// 换号后的排队被挤短，报告的排队低于 1.5s 的下限，CI 上会偶发失败
 func TestQueueWaitExcludesUpstreamTime(t *testing.T) {
-	const (
-		timeout      = 4 * time.Second
-		firstQueue   = time.Second
-		upstreamTime = 1500 * time.Millisecond
-	)
-	// primary-a 收到请求后一直不发事件，首事件超时（upstreamTime）后换号；primary-b 一直满着，换号后排队到请求超时
-	upstream := newStallingService(primaryTestA)
-	service, pool := primaryBusyService(t, upstream, primaryTestA, primaryTestB)
-	service.firstEventTimeout.Store(int64(upstreamTime))
-	releaseA := holdLease(t, pool, primaryTestA)
-	releaseB := holdLease(t, pool, primaryTestB)
-	defer releaseB()
-	startedAt := time.Now()
-	result, cancel := startQueuedRequest(service, "req-queue-upstream", timeout)
-	defer cancel()
-	if !waitUntil(3*time.Second, func() bool { return dispatchWaiters(service) > 0 }) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			timeout      = 4 * time.Second
+			firstQueue   = time.Second
+			upstreamTime = 1500 * time.Millisecond
+		)
+		// primary-a 收到请求后一直不发事件，首事件超时（upstreamTime）后换号；primary-b 一直满着，换号后排队到请求超时
+		upstream := newStallingService(primaryTestA)
+		service, pool := primaryBusyService(t, upstream, primaryTestA, primaryTestB)
+		service.firstEventTimeout.Store(int64(upstreamTime))
+		releaseA := holdLease(t, pool, primaryTestA)
+		releaseB := holdLease(t, pool, primaryTestB)
+		defer releaseB()
+		startedAt := time.Now()
+		result, cancel := startQueuedRequest(service, "req-queue-upstream", timeout)
+		defer cancel()
+		if !waitUntil(3*time.Second, func() bool { return dispatchWaiters(service) > 0 }) {
+			releaseA()
+			t.Fatal("请求应进入调度等待队列")
+		}
+		time.Sleep(firstQueue - time.Since(startedAt))
 		releaseA()
-		t.Fatal("请求应进入调度等待队列")
-	}
-	time.Sleep(firstQueue - time.Since(startedAt))
-	releaseA()
-	var got queuedResult
-	select {
-	case got = <-result:
-	case <-time.After(timeout + 5*time.Second):
-		t.Fatal("请求超时后没有结束")
-	}
-	elapsed := time.Since(startedAt)
-	if !errors.Is(got.err, context.DeadlineExceeded) {
-		t.Fatalf("err = %v，期望仍满足 context.DeadlineExceeded", got.err)
-	}
-	match := regexp.MustCompile(`^排队 (\S+) 后请求超时（最后原因=账号全部忙碌）: context deadline exceeded$`).FindStringSubmatch(got.err.Error())
-	if match == nil {
-		t.Fatalf("超时错误文案 = %q", got.err.Error())
-	}
-	waited, err := time.ParseDuration(match[1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	upstream.mu.Lock()
-	calls := slices.Clone(upstream.calls)
-	upstream.mu.Unlock()
-	if !slices.Equal(calls, []string{primaryTestA}) {
-		t.Fatalf("上游调用 = %v，期望只在 primary-a 上首事件超时一次", calls)
-	}
-	t.Logf("报告排队 %s，总时长 %s", waited, elapsed)
-	// 排队 = 第一次排队（约 1s）+ 换号后排队（总时长减去上游处理与退避）：不含上游处理的 1.5s，也不只算第二次排队
-	if limit := elapsed - upstreamTime + 300*time.Millisecond; waited > limit {
-		t.Fatalf("报告排队 %s，超过总时长 %s 减去上游处理 %s：上游处理的时间被算成了排队", waited, elapsed, upstreamTime)
-	}
-	if waited < firstQueue+500*time.Millisecond {
-		t.Fatalf("报告排队 %s，期望累计两次选号的排队（第一次约 %s）", waited, firstQueue)
-	}
+		var got queuedResult
+		select {
+		case got = <-result:
+		case <-time.After(timeout + 5*time.Second):
+			t.Fatal("请求超时后没有结束")
+		}
+		elapsed := time.Since(startedAt)
+		if !errors.Is(got.err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v，期望仍满足 context.DeadlineExceeded", got.err)
+		}
+		match := regexp.MustCompile(`^排队 (\S+) 后请求超时（最后原因=账号全部忙碌）: context deadline exceeded$`).FindStringSubmatch(got.err.Error())
+		if match == nil {
+			t.Fatalf("超时错误文案 = %q", got.err.Error())
+		}
+		waited, err := time.ParseDuration(match[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		upstream.mu.Lock()
+		calls := slices.Clone(upstream.calls)
+		upstream.mu.Unlock()
+		if !slices.Equal(calls, []string{primaryTestA}) {
+			t.Fatalf("上游调用 = %v，期望只在 primary-a 上首事件超时一次", calls)
+		}
+		t.Logf("报告排队 %s，总时长 %s", waited, elapsed)
+		// 排队 = 第一次排队（1s）+ 换号后排队（总时长减去上游处理与退避）：不含上游处理的 1.5s，也不只算第二次排队
+		want := elapsed - upstreamTime - generateRetryBackoff(1)
+		if waited > want {
+			t.Fatalf("报告排队 %s，超过总时长 %s 减去上游处理 %s 与退避（%s）：上游处理的时间被算成了排队", waited, elapsed, upstreamTime, want)
+		}
+		if waited < want {
+			t.Fatalf("报告排队 %s，期望累计两次选号的排队（第一次 %s，共 %s）", waited, firstQueue, want)
+		}
+	})
 }
 
 // TestPrimaryCapacityWaitWritesNoQueueLine 主用模型容量原因的排队不写排队进度（超限时已有"主用模型排队超过…"一句）；

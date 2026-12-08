@@ -40,132 +40,141 @@ func acquirePrimary(ctx context.Context, service *trackedService, pool aistudio.
 
 // TestPrimaryQueueWaitBounded 主用模型的选号在账号全部忙碌时最多排队 PRIMARY_QUEUE_WAIT，超过即返回 CapacityBusyError
 // （带排队原因、实际排队时间与 1s 到 30s 的建议重试时间）；排队上限为 0 时立即返回；退出后不留下等待者与租约；
-// 不在列表里的模型照常一直排队，账号空闲后立即取得
+// 不在列表里的模型照常一直排队，账号空闲后立即取得。
+// 在 synctest 气泡里按假时钟走：排队正好在 300ms 的上限返回，建议重试间隔正好是 1s 与 5s，上限为 0 时用时为 0，账号空闲后
+// 在同一时刻取得，断言收紧为相等。原先按墙钟计，取得错误到计算建议重试间隔之间、或上限为 0 的选号里停顿超过 500ms，
+// 记下空闲时刻之后停顿超过 1s（兜底复查）时，CI 上会偶发失败
 func TestPrimaryQueueWaitBounded(t *testing.T) {
-	service, pool := primaryBusyService(t, nil, primaryTestA)
-	ctx, cancel := context.WithTimeout(service.lifecycle, 10*time.Second)
-	defer cancel()
-	release := holdLease(t, pool, primaryTestA)
+	synctest.Test(t, func(t *testing.T) {
+		service, pool := primaryBusyService(t, nil, primaryTestA)
+		ctx, cancel := context.WithTimeout(service.lifecycle, 10*time.Second)
+		defer cancel()
+		release := holdLease(t, pool, primaryTestA)
 
-	service.setPrimaryModels([]string{"models/" + strings.ToUpper(testRuntimeModel)}, 300*time.Millisecond)
-	lease, err, elapsed := acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
-	var busy *aistudio.CapacityBusyError
-	if lease != nil || !errors.As(err, &busy) {
-		t.Fatalf("账号全部忙碌时 lease=%v err=%v，期望号池繁忙错误", lease, err)
-	}
-	if elapsed < 300*time.Millisecond || elapsed > 2*time.Second {
-		t.Fatalf("排队 %s 后返回，期望约 300ms（允许复查一次候选的余量）", elapsed)
-	}
-	if busy.ModelID != testRuntimeModel || busy.Limit != 300*time.Millisecond || busy.Waited < 250*time.Millisecond || busy.Reason == "" {
-		t.Fatalf("号池繁忙错误 = %+v，期望带模型、上限 300ms、实际排队时间与原因", busy)
-	}
-	if retry := time.Until(busy.RetryAt()); retry < 500*time.Millisecond || retry > 1500*time.Millisecond {
-		t.Fatalf("建议重试间隔 = %s，期望排队上限不足 1s 时按 1s", retry)
-	}
-	if !strings.Contains(err.Error(), "号池繁忙：模型 "+testRuntimeModel+" 暂时没有空闲的账号或 Worker，请稍后重试") ||
-		strings.Contains(err.Error(), "Ultra") {
-		t.Fatalf("错误文案 = %q", err.Error())
-	}
-	if busy.HTTPStatus() != http.StatusTooManyRequests || busy.ErrorCode() != "rate_limit_exceeded" {
-		t.Fatalf("公开状态 = %d %s，期望 429 rate_limit_exceeded", busy.HTTPStatus(), busy.ErrorCode())
-	}
-	if waiters := dispatchWaiters(service); waiters != 0 {
-		t.Fatalf("排队超限退出后仍有 %d 个等待者", waiters)
-	}
+		service.setPrimaryModels([]string{"models/" + strings.ToUpper(testRuntimeModel)}, 300*time.Millisecond)
+		lease, err, elapsed := acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
+		var busy *aistudio.CapacityBusyError
+		if lease != nil || !errors.As(err, &busy) {
+			t.Fatalf("账号全部忙碌时 lease=%v err=%v，期望号池繁忙错误", lease, err)
+		}
+		if elapsed != 300*time.Millisecond {
+			t.Fatalf("排队 %s 后返回，期望正好排队上限 300ms", elapsed)
+		}
+		if busy.ModelID != testRuntimeModel || busy.Limit != 300*time.Millisecond || busy.Waited != 300*time.Millisecond || busy.Reason == "" {
+			t.Fatalf("号池繁忙错误 = %+v，期望带模型、上限 300ms、实际排队时间 300ms 与原因", busy)
+		}
+		if retry := time.Until(busy.RetryAt()); retry != time.Second {
+			t.Fatalf("建议重试间隔 = %s，期望排队上限不足 1s 时按 1s", retry)
+		}
+		if !strings.Contains(err.Error(), "号池繁忙：模型 "+testRuntimeModel+" 暂时没有空闲的账号或 Worker，请稍后重试") ||
+			strings.Contains(err.Error(), "Ultra") {
+			t.Fatalf("错误文案 = %q", err.Error())
+		}
+		if busy.HTTPStatus() != http.StatusTooManyRequests || busy.ErrorCode() != "rate_limit_exceeded" {
+			t.Fatalf("公开状态 = %d %s，期望 429 rate_limit_exceeded", busy.HTTPStatus(), busy.ErrorCode())
+		}
+		if waiters := dispatchWaiters(service); waiters != 0 {
+			t.Fatalf("排队超限退出后仍有 %d 个等待者", waiters)
+		}
 
-	// 排队上限 0：不排队，立即返回，建议 5s 后重试
-	service.setPrimaryModels([]string{testRuntimeModel}, 0)
-	lease, err, elapsed = acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
-	if lease != nil || !errors.As(err, &busy) || elapsed > 500*time.Millisecond {
-		t.Fatalf("排队上限为 0 时 lease=%v err=%v 用时 %s，期望立即返回号池繁忙", lease, err, elapsed)
-	}
-	if retry := time.Until(busy.RetryAt()); retry < 4*time.Second || retry > 6*time.Second {
-		t.Fatalf("排队上限为 0 时建议重试间隔 = %s，期望约 5s", retry)
-	}
-	if waiters := dispatchWaiters(service); waiters != 0 {
-		t.Fatalf("不排队退出后仍有 %d 个等待者", waiters)
-	}
+		// 排队上限 0：不排队，立即返回，建议 5s 后重试
+		service.setPrimaryModels([]string{testRuntimeModel}, 0)
+		lease, err, elapsed = acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
+		if lease != nil || !errors.As(err, &busy) || elapsed != 0 {
+			t.Fatalf("排队上限为 0 时 lease=%v err=%v 用时 %s，期望立即返回号池繁忙", lease, err, elapsed)
+		}
+		if retry := time.Until(busy.RetryAt()); retry != 5*time.Second {
+			t.Fatalf("排队上限为 0 时建议重试间隔 = %s，期望 5s", retry)
+		}
+		if waiters := dispatchWaiters(service); waiters != 0 {
+			t.Fatalf("不排队退出后仍有 %d 个等待者", waiters)
+		}
 
-	// 不在列表里的模型照常排队：700ms 内不返回，账号空闲后立即取得
-	service.setPrimaryModels([]string{"other-model"}, 0)
-	type acquired struct {
-		lease *aistudio.AccountLease
-		err   error
-	}
-	result := make(chan acquired, 1)
-	go func() {
-		lease, err, _ := acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
-		result <- acquired{lease: lease, err: err}
-	}()
-	select {
-	case got := <-result:
-		t.Fatalf("不在列表里的模型不应提前返回：lease=%v err=%v", got.lease, got.err)
-	case <-time.After(700 * time.Millisecond):
-	}
-	releasedAt := time.Now()
-	release()
-	select {
-	case got := <-result:
-		if got.err != nil {
-			t.Fatalf("账号空闲后选号失败: %v", got.err)
+		// 不在列表里的模型照常排队：700ms 内不返回，账号空闲后立即取得
+		service.setPrimaryModels([]string{"other-model"}, 0)
+		type acquired struct {
+			lease *aistudio.AccountLease
+			err   error
 		}
-		if waited := time.Since(releasedAt); waited >= schedulingRecheck {
-			t.Fatalf("账号空闲后 %s 才取得租约，期望被立即唤醒", waited)
+		result := make(chan acquired, 1)
+		go func() {
+			lease, err, _ := acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
+			result <- acquired{lease: lease, err: err}
+		}()
+		select {
+		case got := <-result:
+			t.Fatalf("不在列表里的模型不应提前返回：lease=%v err=%v", got.lease, got.err)
+		case <-time.After(700 * time.Millisecond):
 		}
-		if err := got.lease.Release(); err != nil {
-			t.Fatal(err)
+		releasedAt := time.Now()
+		release()
+		select {
+		case got := <-result:
+			if got.err != nil {
+				t.Fatalf("账号空闲后选号失败: %v", got.err)
+			}
+			if waited := time.Since(releasedAt); waited != 0 {
+				t.Fatalf("账号空闲后 %s 才取得租约，期望被立即唤醒（不等 %s 的兜底复查）", waited, schedulingRecheck)
+			}
+			if err := got.lease.Release(); err != nil {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("账号空闲后没有取得租约")
 		}
-	case <-ctx.Done():
-		t.Fatal("账号空闲后没有取得租约")
-	}
-	if waiters := dispatchWaiters(service); waiters != 0 {
-		t.Fatalf("选号结束后仍有 %d 个等待者", waiters)
-	}
-	assertLeasesReleased(t, pool)
+		if waiters := dispatchWaiters(service); waiters != 0 {
+			t.Fatalf("选号结束后仍有 %d 个等待者", waiters)
+		}
+		assertLeasesReleased(t, pool)
+	})
 }
 
 // TestPrimaryQueueWaitUltraScope /ultra 请求的排队预算按 Ultra 主用模型列表：只在普通列表里的模型在 /ultra 上不再快速失败（照常排队）；
-// 在 Ultra 列表里时只看 Ultra 号池，Ultra 账号忙碌时即使普通账号空闲也按号池繁忙返回，错误写明 Ultra 号池；普通路径不受影响
+// 在 Ultra 列表里时只看 Ultra 号池，Ultra 账号忙碌时即使普通账号空闲也按号池繁忙返回，错误写明 Ultra 号池；普通路径不受影响。
+// 在 synctest 气泡里按假时钟走：建立 600ms 的请求期限到选号开始计时之间假时钟不前进，用时正好 600ms，断言收紧为相等。
+// 原先按墙钟计，建立期限之后、选号开始计时之前停顿超过 100ms 时用时不到 500ms，CI 上会偶发失败
 func TestPrimaryQueueWaitUltraScope(t *testing.T) {
-	service, pool := primaryBusyService(t, nil, primaryTestA, primaryTestB)
-	if err := pool.SetCatalog(primaryTestB, aistudio.BenefitTierUltra, []aistudio.Model{{
-		ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(service.lifecycle, 10*time.Second)
-	defer cancel()
-	release := holdLease(t, pool, primaryTestB)
-	defer release()
-	ultraCtx := aistudio.ContextWithPoolScope(ctx, aistudio.PoolScopeUltra)
+	synctest.Test(t, func(t *testing.T) {
+		service, pool := primaryBusyService(t, nil, primaryTestA, primaryTestB)
+		if err := pool.SetCatalog(primaryTestB, aistudio.BenefitTierUltra, []aistudio.Model{{
+			ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(service.lifecycle, 10*time.Second)
+		defer cancel()
+		release := holdLease(t, pool, primaryTestB)
+		defer release()
+		ultraCtx := aistudio.ContextWithPoolScope(ctx, aistudio.PoolScopeUltra)
 
-	// 只在普通列表里：/ultra 请求没有排队预算，照常排队到请求结束，不按号池繁忙提前返回
-	service.setPrimaryModels([]string{testRuntimeModel}, 0)
-	if budget := service.primaryBudget(testRuntimeModel, aistudio.PoolScopeUltra); budget != nil {
-		t.Fatalf("普通列表的模型在 Ultra 号池不应有排队预算: %+v", budget)
-	}
-	queueCtx, queueCancel := context.WithTimeout(ultraCtx, 600*time.Millisecond)
-	lease, err, elapsed := acquirePrimary(queueCtx, service, aistudio.PoolScopeUltra)
-	queueCancel()
-	var busy *aistudio.CapacityBusyError
-	if lease != nil || errors.As(err, &busy) || !errors.Is(err, context.DeadlineExceeded) || elapsed < 500*time.Millisecond {
-		t.Fatalf("普通列表的模型在 /ultra 上 lease=%v err=%v 用时 %s，期望照常排队到请求结束", lease, err, elapsed)
-	}
+		// 只在普通列表里：/ultra 请求没有排队预算，照常排队到请求结束，不按号池繁忙提前返回
+		service.setPrimaryModels([]string{testRuntimeModel}, 0)
+		if budget := service.primaryBudget(testRuntimeModel, aistudio.PoolScopeUltra); budget != nil {
+			t.Fatalf("普通列表的模型在 Ultra 号池不应有排队预算: %+v", budget)
+		}
+		queueCtx, queueCancel := context.WithTimeout(ultraCtx, 600*time.Millisecond)
+		lease, err, elapsed := acquirePrimary(queueCtx, service, aistudio.PoolScopeUltra)
+		queueCancel()
+		var busy *aistudio.CapacityBusyError
+		if lease != nil || errors.As(err, &busy) || !errors.Is(err, context.DeadlineExceeded) || elapsed != 600*time.Millisecond {
+			t.Fatalf("普通列表的模型在 /ultra 上 lease=%v err=%v 用时 %s，期望照常排队到请求结束（600ms）", lease, err, elapsed)
+		}
 
-	// 在 Ultra 列表里：只看 Ultra 号池，立即按号池繁忙返回
-	service.setPrimaryModelSettings(nil, 0, []string{testRuntimeModel}, 0)
-	lease, err, _ = acquirePrimary(ultraCtx, service, aistudio.PoolScopeUltra)
-	if lease != nil || !errors.As(err, &busy) || busy.Pool != aistudio.PoolScopeUltra || !strings.Contains(err.Error(), "Ultra") {
-		t.Fatalf("Ultra 账号忙碌时 lease=%v err=%v，期望写明 Ultra 号池的号池繁忙错误", lease, err)
-	}
-	// 普通路径不受 Ultra 账号忙碌影响
-	lease, err, _ = acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
-	if err != nil || lease.Account().ID != primaryTestA {
-		t.Fatalf("普通路径应取得空闲的普通账号：lease=%v err=%v", lease, err)
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatal(err)
-	}
+		// 在 Ultra 列表里：只看 Ultra 号池，立即按号池繁忙返回
+		service.setPrimaryModelSettings(nil, 0, []string{testRuntimeModel}, 0)
+		lease, err, _ = acquirePrimary(ultraCtx, service, aistudio.PoolScopeUltra)
+		if lease != nil || !errors.As(err, &busy) || busy.Pool != aistudio.PoolScopeUltra || !strings.Contains(err.Error(), "Ultra") {
+			t.Fatalf("Ultra 账号忙碌时 lease=%v err=%v，期望写明 Ultra 号池的号池繁忙错误", lease, err)
+		}
+		// 普通路径不受 Ultra 账号忙碌影响
+		lease, err, _ = acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
+		if err != nil || lease.Account().ID != primaryTestA {
+			t.Fatalf("普通路径应取得空闲的普通账号：lease=%v err=%v", lease, err)
+		}
+		if err := lease.Release(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // TestPrimaryCoolingKeepsQueueing 候选全部冷却时沿用原规则：一分钟内恢复的冷却照常排队等待，不计入排队预算，
