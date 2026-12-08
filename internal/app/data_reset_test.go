@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -165,37 +166,41 @@ func startBackgroundReset(t *testing.T, service *trackedService, accountID strin
 // TestTranscriptionResetSkipsResettingCandidate 转写经真实的 PooledService.Transcribe 在 alice 上遇到协议 Code 5、alice 的关闭要等同账号
 // 另一个请求（300ms 后结束）时，唯一的另一个候选 bob 有进行中的后台关闭（登记着独占等待，要等 bob 的长流结束）：bob 不算可换的候选，
 // 照旧等 alice 的关闭完成后在 alice 重放成功。换到 bob 的话会在 aistudio 层的取租约里排到 bob 的关闭结束，alice 先关闭完成也用不上，
-// 等满 REQUEST_TIMEOUT 后 504
+// 等满 REQUEST_TIMEOUT 后 504。在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：alice 另一个请求的 300ms 租约从发起转写时起算，
+// 用时一定不少于 300ms（下限由 250ms 收紧为 300ms）。原先按墙钟计，排上 300ms 的释放到记下开始时间之间的调度或 GC 停顿超过约 50ms 时
+// 剩余不到 250ms；超过 300ms 时租约在发起前已释放，转写约 1ms 就成功，CI 上会偶发失败
 func TestTranscriptionResetSkipsResettingCandidate(t *testing.T) {
-	service, transport, closed := dataResetTestService(t, map[string]int{resetTestAlice: 1}, resetTestAlice, resetTestBob)
-	service.timeout.Store(int64(2 * time.Second))
-	endBobStream := startBackgroundReset(t, service, resetTestBob)
-	defer endBobStream()
-	const holdFor = 300 * time.Millisecond
-	releaseAlice := holdLease(t, service.pool, resetTestAlice)
-	defer releaseAlice()
-	time.AfterFunc(holdFor, releaseAlice)
-	audio := []byte("RIFF-reset-test")
-	startedAt := time.Now()
-	_, err := service.Transcribe(context.Background(), aistudio.TranscriptionRequest{
-		ID: "transcribe-reset-test", Model: testRuntimeModel, Name: "reset.wav", MIME: "audio/wav",
-		Size: int64(len(audio)), Reader: bytes.NewReader(audio),
+	synctest.Test(t, func(t *testing.T) {
+		service, transport, closed := dataResetTestService(t, map[string]int{resetTestAlice: 1}, resetTestAlice, resetTestBob)
+		service.timeout.Store(int64(2 * time.Second))
+		endBobStream := startBackgroundReset(t, service, resetTestBob)
+		defer endBobStream()
+		const holdFor = 300 * time.Millisecond
+		releaseAlice := holdLease(t, service.pool, resetTestAlice)
+		defer releaseAlice()
+		time.AfterFunc(holdFor, releaseAlice)
+		audio := []byte("RIFF-reset-test")
+		startedAt := time.Now()
+		_, err := service.Transcribe(context.Background(), aistudio.TranscriptionRequest{
+			ID: "transcribe-reset-test", Model: testRuntimeModel, Name: "reset.wav", MIME: "audio/wav",
+			Size: int64(len(audio)), Reader: bytes.NewReader(audio),
+		})
+		elapsed := time.Since(startedAt)
+		if err != nil {
+			t.Fatalf("Transcribe 失败（%s 后，调用=%v）: %v，期望等 alice 的关闭完成后在 alice 重放成功", elapsed, transport.called(), err)
+		}
+		if calls := transport.called(); !slices.Equal(calls, []string{resetTestAlice, resetTestAlice}) {
+			t.Fatalf("生成调用 = %v，期望 alice 失败后关闭完成、在 alice 重放", calls)
+		}
+		if elapsed < holdFor || elapsed > holdFor+time.Second {
+			t.Fatalf("用时 %s，期望约等到 alice 另一个请求结束（%s）", elapsed, holdFor)
+		}
+		endBobStream()
+		waitResetsSettled(t, service.workers)
+		if got := closed[resetTestAlice](); got != 1 {
+			t.Fatalf("alice 的 Worker 关闭 %d 次，期望 1 次", got)
+		}
 	})
-	elapsed := time.Since(startedAt)
-	if err != nil {
-		t.Fatalf("Transcribe 失败（%s 后，调用=%v）: %v，期望等 alice 的关闭完成后在 alice 重放成功", elapsed, transport.called(), err)
-	}
-	if calls := transport.called(); !slices.Equal(calls, []string{resetTestAlice, resetTestAlice}) {
-		t.Fatalf("生成调用 = %v，期望 alice 失败后关闭完成、在 alice 重放", calls)
-	}
-	if elapsed < holdFor-50*time.Millisecond || elapsed > holdFor+time.Second {
-		t.Fatalf("用时 %s，期望约等到 alice 另一个请求结束（%s）", elapsed, holdFor)
-	}
-	endBobStream()
-	waitResetsSettled(t, service.workers)
-	if got := closed[resetTestAlice](); got != 1 {
-		t.Fatalf("alice 的 Worker 关闭 %d 次，期望 1 次", got)
-	}
 }
 
 // TestBidiResetSkipsResettingCandidate 不固定账号的 Live 在 alice 上遇到协议 Code 5、alice 有长流时，唯一的另一个候选 bob 有进行中的
@@ -233,70 +238,75 @@ func TestBidiResetSkipsResettingCandidate(t *testing.T) {
 // TestBidiSetupDeadline Live 会话建立阶段的期限（liveResetWait，这里 300ms）：经真实的 PooledService.OpenBidi，取租约排队到期时以 503 结束，
 // 不挂到长流结束或客户端断开。覆盖不固定账号、所有候选都有进行中的后台关闭（awaitLiveReset 只处理只剩一个账号的情况）；
 // 固定账号先在取租约里排队（并发已满）、之后同账号才登记后台关闭（awaitLiveReset 检查时还没有）；以及 alice 遇到 Code 5 后恢复回调
-// 返回未恢复、换到并发已满的 bob 排队（恢复回调返回后重新计时）三种情况
+// 返回未恢复、换到并发已满的 bob 排队（恢复回调返回后重新计时）三种情况。
+// 各子测试在 synctest 气泡里按假时钟走：“先排队后登记关闭”的 150ms 后台关闭要到 Live 已在 alice 的取租约里排队（气泡里的协程都阻塞）后
+// 才登记，awaitLiveReset 检查时一定还没有；用时下限由 250ms 收紧为建立期限 300ms（“换号后排队”为 50ms 的关闭等待加重新计时的 300ms）。
+// 原先按墙钟计，排上 150ms 的登记到 OpenBidi 排队之间停顿超过约 150ms 时后台关闭先登记，请求按“没有关闭重建”的 503 结束，CI 上会偶发失败
 func TestBidiSetupDeadline(t *testing.T) {
 	for _, mode := range []string{"所有候选都在关闭", "先排队后登记关闭", "换号后排队"} {
 		t.Run(mode, func(t *testing.T) {
-			var failing map[string]int
-			var wantCalls []string
-			if mode == "换号后排队" {
-				failing = map[string]int{resetTestAlice: 1}
-				wantCalls = []string{resetTestAlice}
-			}
-			service, transport, _ := dataResetTestService(t, failing, resetTestAlice, resetTestBob)
-			const limit = 300 * time.Millisecond
-			service.timeout.Store(int64(limit))
-			request := aistudio.BidiRequest{Model: testRuntimeModel}
-			switch mode {
-			case "所有候选都在关闭":
-				for _, accountID := range []string{resetTestAlice, resetTestBob} {
-					endStream := startBackgroundReset(t, service, accountID)
+			synctest.Test(t, func(t *testing.T) {
+				var failing map[string]int
+				var wantCalls []string
+				if mode == "换号后排队" {
+					failing = map[string]int{resetTestAlice: 1}
+					wantCalls = []string{resetTestAlice}
+				}
+				service, transport, _ := dataResetTestService(t, failing, resetTestAlice, resetTestBob)
+				const limit = 300 * time.Millisecond
+				service.timeout.Store(int64(limit))
+				request := aistudio.BidiRequest{Model: testRuntimeModel}
+				switch mode {
+				case "所有候选都在关闭":
+					for _, accountID := range []string{resetTestAlice, resetTestBob} {
+						endStream := startBackgroundReset(t, service, accountID)
+						defer endStream()
+					}
+				case "先排队后登记关闭":
+					// alice 的并发（2）被一个长流和一个短请求占满；Live 固定 alice 排队后，短请求遇到 Code 5，经后台关闭转成独占等待
+					request.AccountID = resetTestAlice
+					endStream := holdLease(t, service.pool, resetTestAlice)
 					defer endStream()
+					failed, err := service.pool.AcquireFor(context.Background(), aistudio.AccountSelection{AccountID: resetTestAlice})
+					if err != nil {
+						t.Fatal(err)
+					}
+					generation := service.workers.WorkerGeneration(resetTestAlice)
+					time.AfterFunc(150*time.Millisecond, func() {
+						_, _ = service.workers.scheduleWorkerReset(resetTestAlice, generation, failed, workerResetRequest)
+					})
+				case "换号后排队":
+					// alice 有长流，Code 5 后的关闭等不到（不固定账号只等 50ms 就换号）；bob 的并发（2）被两个长流占满
+					for _, accountID := range []string{resetTestAlice, resetTestBob, resetTestBob} {
+						endStream := holdLease(t, service.pool, accountID)
+						defer endStream()
+					}
 				}
-			case "先排队后登记关闭":
-				// alice 的并发（2）被一个长流和一个短请求占满；Live 固定 alice 排队后，短请求遇到 Code 5，经后台关闭转成独占等待
-				request.AccountID = resetTestAlice
-				endStream := holdLease(t, service.pool, resetTestAlice)
-				defer endStream()
-				failed, err := service.pool.AcquireFor(context.Background(), aistudio.AccountSelection{AccountID: resetTestAlice})
-				if err != nil {
-					t.Fatal(err)
+				ctx, cancel := context.WithTimeout(service.lifecycle, 3*time.Second)
+				defer cancel()
+				startedAt := time.Now()
+				_, err := service.OpenBidi(ctx, request)
+				elapsed := time.Since(startedAt)
+				var notReady *aistudio.AccountsNotReadyError
+				if !errors.As(err, &notReady) || ctx.Err() != nil {
+					t.Fatalf("%s 后 err=%v，期望在建立期限内以号池暂时不可用（503）结束", elapsed, err)
 				}
-				generation := service.workers.WorkerGeneration(resetTestAlice)
-				time.AfterFunc(150*time.Millisecond, func() {
-					_, _ = service.workers.scheduleWorkerReset(resetTestAlice, generation, failed, workerResetRequest)
-				})
-			case "换号后排队":
-				// alice 有长流，Code 5 后的关闭等不到（不固定账号只等 50ms 就换号）；bob 的并发（2）被两个长流占满
-				for _, accountID := range []string{resetTestAlice, resetTestBob, resetTestBob} {
-					endStream := holdLease(t, service.pool, accountID)
-					defer endStream()
+				if !strings.Contains(err.Error(), "Live 会话建立在 300ms 内没有取到账号") || errors.Is(err, context.Canceled) {
+					t.Fatalf("err = %v，期望写建立期限内没有取到账号，且不按取消处理", err)
 				}
-			}
-			ctx, cancel := context.WithTimeout(service.lifecycle, 3*time.Second)
-			defer cancel()
-			startedAt := time.Now()
-			_, err := service.OpenBidi(ctx, request)
-			elapsed := time.Since(startedAt)
-			var notReady *aistudio.AccountsNotReadyError
-			if !errors.As(err, &notReady) || ctx.Err() != nil {
-				t.Fatalf("%s 后 err=%v，期望在建立期限内以号池暂时不可用（503）结束", elapsed, err)
-			}
-			if !strings.Contains(err.Error(), "Live 会话建立在 300ms 内没有取到账号") || errors.Is(err, context.Canceled) {
-				t.Fatalf("err = %v，期望写建立期限内没有取到账号，且不按取消处理", err)
-			}
-			if elapsed < limit-50*time.Millisecond || elapsed > limit+time.Second {
-				t.Fatalf("用时 %s，期望约建立期限 %s", elapsed, limit)
-			}
-			if calls := transport.called(); !slices.Equal(calls, wantCalls) {
-				t.Fatalf("Live 建立调用 = %v，期望 %v（没有取到租约时不进入上游）", calls, wantCalls)
-			}
-			if mode == "换号后排队" && !workerResetLogged(service, "账号切换") {
-				t.Fatal("alice 未恢复后应换号")
-			}
-			if mode == "先排队后登记关闭" && service.workers.pendingWorkerReset(resetTestAlice) == nil {
-				t.Fatal("alice 应已登记后台关闭")
-			}
+				if elapsed < limit || elapsed > limit+time.Second {
+					t.Fatalf("用时 %s，期望约建立期限 %s", elapsed, limit)
+				}
+				if calls := transport.called(); !slices.Equal(calls, wantCalls) {
+					t.Fatalf("Live 建立调用 = %v，期望 %v（没有取到租约时不进入上游）", calls, wantCalls)
+				}
+				if mode == "换号后排队" && !workerResetLogged(service, "账号切换") {
+					t.Fatal("alice 未恢复后应换号")
+				}
+				if mode == "先排队后登记关闭" && service.workers.pendingWorkerReset(resetTestAlice) == nil {
+					t.Fatal("alice 应已登记后台关闭")
+				}
+			})
 		})
 	}
 }

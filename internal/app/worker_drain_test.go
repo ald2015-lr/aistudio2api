@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -440,47 +441,51 @@ func TestRetirementNeedsSpareForSameModel(t *testing.T) {
 }
 
 // TestOtherModelsPreferDeadSlots 其他模型的请求先落在对主用模型是死槽位的 Worker 上，主用模型的请求随后立即取得还能服务它的 Worker；
-// 死槽位的租约位用完后其他模型的请求再用其余 Worker
+// 死槽位的租约位用完后其他模型的请求再用其余 Worker。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：“立即取得”是取租约的假时钟用时为 0（原先只要求不超过 200ms）。
+// 原先按墙钟计，取租约期间的调度或 GC 停顿超过 200ms 时失败，CI 上会偶发失败
 func TestOtherModelsPreferDeadSlots(t *testing.T) {
-	accounts := []string{"drain-c@example.com", "drain-d@example.com"}
-	env := newDrainEnv(t, accounts, 2, 2)
-	env.promote(t, accounts...)
-	dead, capable := accounts[1], accounts[0]
-	env.coolPro(t, dead)
-	flash := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"}
-	var leases []*aistudio.AccountLease
-	defer func() {
-		for _, lease := range leases {
-			_ = lease.Release()
+	synctest.Test(t, func(t *testing.T) {
+		accounts := []string{"drain-c@example.com", "drain-d@example.com"}
+		env := newDrainEnv(t, accounts, 2, 2)
+		env.promote(t, accounts...)
+		dead, capable := accounts[1], accounts[0]
+		env.coolPro(t, dead)
+		flash := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"}
+		var leases []*aistudio.AccountLease
+		defer func() {
+			for _, lease := range leases {
+				_ = lease.Release()
+			}
+		}()
+		for range 2 {
+			lease, err := env.service.acquireWarmLease(env.ctx, flash)
+			if err != nil {
+				t.Fatal(err)
+			}
+			leases = append(leases, lease)
+			if lease.Account().ID != dead {
+				t.Fatalf("其他模型的请求应先用主用模型的死槽位 %s，实际 %s", dead, lease.Account().ID)
+			}
 		}
-	}()
-	for range 2 {
-		lease, err := env.service.acquireWarmLease(env.ctx, flash)
+		startedAt := time.Now()
+		pro, err := env.service.acquireWarmLease(env.ctx, aistudio.AccountSelection{ModelID: drainProModel, Method: "generateContent"})
 		if err != nil {
 			t.Fatal(err)
 		}
-		leases = append(leases, lease)
-		if lease.Account().ID != dead {
-			t.Fatalf("其他模型的请求应先用主用模型的死槽位 %s，实际 %s", dead, lease.Account().ID)
+		leases = append(leases, pro)
+		if pro.Account().ID != capable || time.Since(startedAt) != 0 {
+			t.Fatalf("主用模型的请求应立即取得 %s，实际 %s，用时 %s", capable, pro.Account().ID, time.Since(startedAt))
 		}
-	}
-	startedAt := time.Now()
-	pro, err := env.service.acquireWarmLease(env.ctx, aistudio.AccountSelection{ModelID: drainProModel, Method: "generateContent"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	leases = append(leases, pro)
-	if pro.Account().ID != capable || time.Since(startedAt) > 200*time.Millisecond {
-		t.Fatalf("主用模型的请求应立即取得 %s，实际 %s，用时 %s", capable, pro.Account().ID, time.Since(startedAt))
-	}
-	spill, err := env.service.acquireWarmLease(env.ctx, flash)
-	if err != nil {
-		t.Fatal(err)
-	}
-	leases = append(leases, spill)
-	if spill.Account().ID != capable {
-		t.Fatalf("死槽位满后其他模型的请求应用其余 Worker，实际 %s", spill.Account().ID)
-	}
+		spill, err := env.service.acquireWarmLease(env.ctx, flash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leases = append(leases, spill)
+		if spill.Account().ID != capable {
+			t.Fatalf("死槽位满后其他模型的请求应用其余 Worker，实际 %s", spill.Account().ID)
+		}
+	})
 }
 
 // TestRequestPathStandbyAvoidsPrimaryCooled 请求路径为其他模型启动备用账号（后台扩容与现场启动）时优先没有在主用模型上冷却的账号，

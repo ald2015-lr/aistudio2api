@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -179,69 +180,74 @@ func forbiddenEventCount(tracker *forbiddenTracker) int {
 
 // TestOmniImageDeniedTriesTwoAccounts 带内联图片的 Omni 请求被官网以 HTTP 403 / 协议错误码 7 拒绝：只试 2 个账户（第一次 403 后换一个账户
 // 再试一次，第二次仍 403 就结束，不再连换 5 个），账户不进入单模型冷却、不计入多模型 403 暂停、不登记为 403 无权限账户、不计入出口判定，
-// 两次之间不退避；每次写一行请求日志（第 n/2 个账户、OMNI_IMAGE_BINDING 的值），对外按 InteractionImageRejectedError（400）结束
+// 两次之间不退避；每次写一行请求日志（第 n/2 个账户、OMNI_IMAGE_BINDING 的值），对外按 InteractionImageRejectedError（400）结束。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：两次调用之间没有退避或等待时在同一假时刻，间隔必须为 0
+// （原先只要求小于 150ms，即第一次退避 200ms 的 3/4）。原先按墙钟计，第一次 403 到第二次调用之间的调度或 GC 停顿超过 150ms 时
+// 按“退避了”失败，CI 上会偶发失败
 func TestOmniImageDeniedTriesTwoAccounts(t *testing.T) {
-	pngData, _, _ := omniTestImages(t)
-	accounts := []string{"a-omni@example.com", "b-omni@example.com", "c-omni@example.com", "d-omni@example.com", "e-omni@example.com"}
-	upstream := &omniDeniedUpstream{denyImages: true}
-	service, pool, registry := omniDeniedService(t, upstream, accounts...)
-	text, err, _ := runOmniDriveRequest(t, service, omniImageRequest("req-image-denied", pngData))
-	var rejected *aistudio.InteractionImageRejectedError
-	if text != "" || !errors.As(err, &rejected) {
-		t.Fatalf("text=%q err=%v，期望以带图请求被拒绝结束", text, err)
-	}
-	if rejected.Tried != 2 || rejected.Images != 1 || !rejected.ImageBinding || rejected.Model != omniDriveModel ||
-		rejected.HTTPStatus() != http.StatusBadRequest {
-		t.Fatalf("对外错误 = %+v", rejected)
-	}
-	var rpcError *aistudio.RPCError
-	if !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusForbidden {
-		t.Fatalf("内部错误应带最后一次上游 403: %v", err)
-	}
-	calls := upstream.snapshot()
-	if len(calls) != 2 || calls[0].account == calls[1].account || calls[0].images != 1 || !calls[0].binding || !calls[1].binding {
-		t.Fatalf("Generate = %+v，期望在 2 个不同账户上各发一次、OMNI_IMAGE_BINDING 开启", calls)
-	}
-	// 计入连续失败时第一次换号前退避 200ms（generateRetryBackoff）
-	if gap := calls[1].at.Sub(calls[0].at); gap >= generateRetryBackoff(1)*3/4 {
-		t.Fatalf("两次之间不应退避，间隔 %s", gap)
-	}
-	assertNoAccountCooldown(t, pool)
-	if entries := registry.list(); len(entries) != 0 {
-		t.Fatalf("不应登记为 403 无权限账户: %+v", entries)
-	}
-	if count := forbiddenEventCount(service.forbidden); count != 0 {
-		t.Fatalf("不应计入多模型 403 暂停与单模型 403 档位: %d", count)
-	}
-	if count := egressOtherCount(service.egress); count != 0 {
-		t.Fatalf("不应计入出口判定: %d", count)
-	}
-	messages := requestLogMessages(service.requests, "req-image-denied")
-	want := []string{
-		imageDeniedNote(1, 2, imageDeniedSwitch, true, 1),
-		imageDeniedNote(2, 2, imageDeniedLimitReached, true, 1),
-	}
-	var notes []string
-	for _, message := range messages {
-		if strings.HasPrefix(message, "视频模型带图请求被官网拒绝") {
-			notes = append(notes, message)
+	synctest.Test(t, func(t *testing.T) {
+		pngData, _, _ := omniTestImages(t)
+		accounts := []string{"a-omni@example.com", "b-omni@example.com", "c-omni@example.com", "d-omni@example.com", "e-omni@example.com"}
+		upstream := &omniDeniedUpstream{denyImages: true}
+		service, pool, registry := omniDeniedService(t, upstream, accounts...)
+		text, err, _ := runOmniDriveRequest(t, service, omniImageRequest("req-image-denied", pngData))
+		var rejected *aistudio.InteractionImageRejectedError
+		if text != "" || !errors.As(err, &rejected) {
+			t.Fatalf("text=%q err=%v，期望以带图请求被拒绝结束", text, err)
 		}
-		if strings.Contains(message, "换号重试") || strings.Contains(message, "已连续") {
-			t.Fatalf("不应按一般失败写换号或连续失败: %q", message)
+		if rejected.Tried != 2 || rejected.Images != 1 || !rejected.ImageBinding || rejected.Model != omniDriveModel ||
+			rejected.HTTPStatus() != http.StatusBadRequest {
+			t.Fatalf("对外错误 = %+v", rejected)
 		}
-	}
-	if !slices.Equal(notes, want) {
-		t.Fatalf("请求日志 = %q\n期望 %q", notes, want)
-	}
-	if !strings.Contains(want[0], "第 1/2 个账户，换一个账户再试 | OMNI_IMAGE_BINDING=true | 图片=1 张") ||
-		!strings.Contains(want[1], "第 2/2 个账户，不再换号，按 400 返回") {
-		t.Fatalf("日志写法 = %q", want)
-	}
-	for _, message := range serviceLogMessages(service.requests) {
-		if strings.Contains(message, "账号冷却") || strings.Contains(message, "账号自动暂停") || strings.Contains(message, "账号切换") {
-			t.Fatalf("不应冷却、暂停或写账号切换: %q", message)
+		var rpcError *aistudio.RPCError
+		if !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusForbidden {
+			t.Fatalf("内部错误应带最后一次上游 403: %v", err)
 		}
-	}
+		calls := upstream.snapshot()
+		if len(calls) != 2 || calls[0].account == calls[1].account || calls[0].images != 1 || !calls[0].binding || !calls[1].binding {
+			t.Fatalf("Generate = %+v，期望在 2 个不同账户上各发一次、OMNI_IMAGE_BINDING 开启", calls)
+		}
+		// 计入连续失败时第一次换号前退避 200ms（generateRetryBackoff）；气泡里不退避时两次调用在同一假时刻
+		if gap := calls[1].at.Sub(calls[0].at); gap != 0 {
+			t.Fatalf("两次之间不应退避，间隔 %s", gap)
+		}
+		assertNoAccountCooldown(t, pool)
+		if entries := registry.list(); len(entries) != 0 {
+			t.Fatalf("不应登记为 403 无权限账户: %+v", entries)
+		}
+		if count := forbiddenEventCount(service.forbidden); count != 0 {
+			t.Fatalf("不应计入多模型 403 暂停与单模型 403 档位: %d", count)
+		}
+		if count := egressOtherCount(service.egress); count != 0 {
+			t.Fatalf("不应计入出口判定: %d", count)
+		}
+		messages := requestLogMessages(service.requests, "req-image-denied")
+		want := []string{
+			imageDeniedNote(1, 2, imageDeniedSwitch, true, 1),
+			imageDeniedNote(2, 2, imageDeniedLimitReached, true, 1),
+		}
+		var notes []string
+		for _, message := range messages {
+			if strings.HasPrefix(message, "视频模型带图请求被官网拒绝") {
+				notes = append(notes, message)
+			}
+			if strings.Contains(message, "换号重试") || strings.Contains(message, "已连续") {
+				t.Fatalf("不应按一般失败写换号或连续失败: %q", message)
+			}
+		}
+		if !slices.Equal(notes, want) {
+			t.Fatalf("请求日志 = %q\n期望 %q", notes, want)
+		}
+		if !strings.Contains(want[0], "第 1/2 个账户，换一个账户再试 | OMNI_IMAGE_BINDING=true | 图片=1 张") ||
+			!strings.Contains(want[1], "第 2/2 个账户，不再换号，按 400 返回") {
+			t.Fatalf("日志写法 = %q", want)
+		}
+		for _, message := range serviceLogMessages(service.requests) {
+			if strings.Contains(message, "账号冷却") || strings.Contains(message, "账号自动暂停") || strings.Contains(message, "账号切换") {
+				t.Fatalf("不应冷却、暂停或写账号切换: %q", message)
+			}
+		}
+	})
 }
 
 // TestOmniImageDeniedThenSucceeds 带图请求第一次 403、换一个账户成功：成功的请求照常返回，被拒的账户不冷却、不登记

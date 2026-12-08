@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -1245,41 +1246,45 @@ func TestWorkerResetCanceledByResetAllAndClose(t *testing.T) {
 }
 
 // TestSweepFailedWorkersDoesNotBlock 失败 Worker 巡检只登记后台关闭、不等待，不推迟 keepWarm 的其余步骤；
-// 后台关闭期间账号一直不接新请求（原先每轮最多等 3 秒，等不到又放开账号），重复巡检沿用同一次，其他请求结束后关闭并写日志
+// 后台关闭期间账号一直不接新请求（原先每轮最多等 3 秒，等不到又放开账号），重复巡检沿用同一次，其他请求结束后关闭并写日志。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：“只登记不等待”是每轮巡检的假时钟用时为 0（原先只要求不超过 500ms），
+// tryLease 的 200ms 与等后台关闭结束的轮询也按假时钟走。原先按墙钟计，巡检期间的调度或 GC 停顿超过 500ms 时失败，CI 上会偶发失败
 func TestSweepFailedWorkersDoesNotBlock(t *testing.T) {
-	service, closed := workerResetTestService(t, nil, resetTestAlice)
-	manager := service.workers
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	// stub Worker 不生成 proof：准备失败后 Worker 进入失败状态
-	if _, err := currentWorker(manager, resetTestAlice).Prepare(ctx, aistudio.ProtectedRequest{}); err == nil {
-		t.Fatal("stub Worker 应准备失败")
-	}
-	if !manager.WorkerFailed(resetTestAlice) {
-		t.Fatal("Worker 应处于失败状态")
-	}
-	release := holdLease(t, service.pool, resetTestAlice)
-	for round := range 2 {
-		startedAt := time.Now()
-		manager.sweepFailedWorkers(ctx)
-		if elapsed := time.Since(startedAt); elapsed > 500*time.Millisecond {
-			t.Fatalf("第 %d 轮巡检用时 %s，期望只登记不等待", round+1, elapsed)
+	synctest.Test(t, func(t *testing.T) {
+		service, closed := workerResetTestService(t, nil, resetTestAlice)
+		manager := service.workers
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		// stub Worker 不生成 proof：准备失败后 Worker 进入失败状态
+		if _, err := currentWorker(manager, resetTestAlice).Prepare(ctx, aistudio.ProtectedRequest{}); err == nil {
+			t.Fatal("stub Worker 应准备失败")
 		}
-		if err := tryLease(service.pool, resetTestAlice, 200*time.Millisecond); err == nil {
-			t.Fatalf("第 %d 轮：后台关闭期间账号不应发出新租约", round+1)
+		if !manager.WorkerFailed(resetTestAlice) {
+			t.Fatal("Worker 应处于失败状态")
 		}
-		if got := pendingResets(manager); got != 1 {
-			t.Fatalf("第 %d 轮登记了 %d 次后台关闭，期望沿用同一次", round+1, got)
+		release := holdLease(t, service.pool, resetTestAlice)
+		for round := range 2 {
+			startedAt := time.Now()
+			manager.sweepFailedWorkers(ctx)
+			if elapsed := time.Since(startedAt); elapsed != 0 {
+				t.Fatalf("第 %d 轮巡检用时 %s，期望只登记不等待", round+1, elapsed)
+			}
+			if err := tryLease(service.pool, resetTestAlice, 200*time.Millisecond); err == nil {
+				t.Fatalf("第 %d 轮：后台关闭期间账号不应发出新租约", round+1)
+			}
+			if got := pendingResets(manager); got != 1 {
+				t.Fatalf("第 %d 轮登记了 %d 次后台关闭，期望沿用同一次", round+1, got)
+			}
 		}
-	}
-	release()
-	waitResetsSettled(t, manager)
-	if got := closed[resetTestAlice](); got != 1 {
-		t.Fatalf("Worker 关闭 %d 次，期望 1 次", got)
-	}
-	if !workerResetLogged(service, "常驻 Worker 已失败，后台关闭以便重新预热") {
-		t.Fatal("巡检发起的关闭完成后应写日志")
-	}
+		release()
+		waitResetsSettled(t, manager)
+		if got := closed[resetTestAlice](); got != 1 {
+			t.Fatalf("Worker 关闭 %d 次，期望 1 次", got)
+		}
+		if !workerResetLogged(service, "常驻 Worker 已失败，后台关闭以便重新预热") {
+			t.Fatal("巡检发起的关闭完成后应写日志")
+		}
+	})
 }
 
 // bidiRecoveryService 是测试用的 Live 上游：打开会话时报告 Worker 版本后按协议 Code 5 失败，记录 RecoverWAARuntime 的结果

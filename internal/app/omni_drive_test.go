@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -466,36 +467,41 @@ func TestAdminStatusDriveCounts(t *testing.T) {
 }
 
 // TestOmniDriveBusyAvailableQueues 记着 Drive 可用的账号在忙、另有一批状态未知（实际没有 Drive）的账号时：最多试一个 Worker 已就绪的
-// 状态未知账号，之后排队等可用账号空出、在它上面成功，不把未知账号试满每请求换号硬上限后按 503 结束；主用模型排队超过预算时按 429 返回
+// 状态未知账号，之后排队等可用账号空出、在它上面成功，不把未知账号试满每请求换号硬上限后按 503 结束；主用模型排队超过预算时按 429 返回。
+// “等可用账号空出”在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：z-drive 的 600ms 租约到第一次选号时一定还在，
+// 用时一定不少于 600ms（下限由 550ms 收紧为 600ms）。原先按墙钟计，排上 600ms 的释放到发起请求之间的调度或 GC 停顿超过约 50ms 时
+// 用时下限失败；超过 600ms 时第一次选号就取得 z-drive、不试状态未知的账号，上传顺序也失败，CI 上会偶发失败
 func TestOmniDriveBusyAvailableQueues(t *testing.T) {
 	accounts := []string{"z-drive@example.com"}
 	for index := range generateSwitchCeiling + 1 {
 		accounts = append(accounts, fmt.Sprintf("unknown-%02d@example.com", index))
 	}
 	t.Run("等可用账号空出", func(t *testing.T) {
-		upstream := newOmniDriveUpstream(accounts, "z-drive@example.com")
-		upstream.remember("z-drive@example.com", aistudio.DriveStateAvailable)
-		service, pool := omniDriveService(t, upstream)
-		pool.SetPerAccountConcurrency(1)
-		release := holdLease(t, pool, "z-drive@example.com")
-		const hold = 600 * time.Millisecond
-		timer := time.AfterFunc(hold, release)
-		defer timer.Stop()
-		text, err, elapsed := runOmniDriveRequest(t, service, newAPIVideoRequest("req-busy", omniDriveModel))
-		if err != nil || text != "ok" {
-			t.Fatalf("应等记着 Drive 可用的账号空出后成功：text=%q err=%v", text, err)
-		}
-		calls, uploads, _ := upstream.snapshot()
-		if !slices.Equal(calls, []string{"z-drive@example.com"}) {
-			t.Fatalf("Generate 调用 = %v，期望只在记着 Drive 可用的账号上", calls)
-		}
-		if len(uploads) != 2 || !strings.HasPrefix(uploads[0], "unknown-") || uploads[1] != "z-drive@example.com" {
-			t.Fatalf("上传 = %v，期望只试一个状态未知的账号、再在可用账号上上传", uploads)
-		}
-		if elapsed < hold-50*time.Millisecond {
-			t.Fatalf("用了 %s，期望排队等可用账号空出（约 %s）", elapsed, hold)
-		}
-		assertNoAccountCooldown(t, pool)
+		synctest.Test(t, func(t *testing.T) {
+			upstream := newOmniDriveUpstream(accounts, "z-drive@example.com")
+			upstream.remember("z-drive@example.com", aistudio.DriveStateAvailable)
+			service, pool := omniDriveService(t, upstream)
+			pool.SetPerAccountConcurrency(1)
+			release := holdLease(t, pool, "z-drive@example.com")
+			const hold = 600 * time.Millisecond
+			timer := time.AfterFunc(hold, release)
+			defer timer.Stop()
+			text, err, elapsed := runOmniDriveRequest(t, service, newAPIVideoRequest("req-busy", omniDriveModel))
+			if err != nil || text != "ok" {
+				t.Fatalf("应等记着 Drive 可用的账号空出后成功：text=%q err=%v", text, err)
+			}
+			calls, uploads, _ := upstream.snapshot()
+			if !slices.Equal(calls, []string{"z-drive@example.com"}) {
+				t.Fatalf("Generate 调用 = %v，期望只在记着 Drive 可用的账号上", calls)
+			}
+			if len(uploads) != 2 || !strings.HasPrefix(uploads[0], "unknown-") || uploads[1] != "z-drive@example.com" {
+				t.Fatalf("上传 = %v，期望只试一个状态未知的账号、再在可用账号上上传", uploads)
+			}
+			if elapsed < hold {
+				t.Fatalf("用了 %s，期望排队等可用账号空出（约 %s）", elapsed, hold)
+			}
+			assertNoAccountCooldown(t, pool)
+		})
 	})
 	t.Run("主用模型排队超过预算", func(t *testing.T) {
 		upstream := newOmniDriveUpstream(accounts, "z-drive@example.com")
@@ -825,37 +831,42 @@ func TestOmniDriveRestoredImageLenient(t *testing.T) {
 
 // TestOmniDriveRestoredVideoNeedsDrive 恢复出来的上一轮视频（“把它改成夜景”这类编辑要让模型看到原视频）与客户端附件一样选号：
 // 记着 Drive 可用的账号在忙时照常排队等它空出、没有热 Worker 时冷启动它，状态都未知时逐个试到有 Drive 的账号，都在上传后把视频发给模型；
-// 只在换满每请求换号硬上限、记着可用的账号都在长时间冷却时换回链接文本。原先与只有图片时一样只等 10 秒、不冷启动，多半换回链接文本
+// 只在换满每请求换号硬上限、记着可用的账号都在长时间冷却时换回链接文本。原先与只有图片时一样只等 10 秒、不冷启动，多半换回链接文本。
+// “可用账号在忙时排队”在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：z-drive 的 800ms 租约从发起请求时起算，
+// 用时一定不少于 800ms（下限由 750ms 收紧为 800ms）。原先按墙钟计，排上 800ms 的释放到发起请求之间的调度或 GC 停顿超过约 50ms 时
+// 用时下限失败，CI 上会偶发失败
 func TestOmniDriveRestoredVideoNeedsDrive(t *testing.T) {
 	t.Run("可用账号在忙时排队", func(t *testing.T) {
-		previous := restoredDriveQueueWait
-		restoredDriveQueueWait = 200 * time.Millisecond
-		t.Cleanup(func() { restoredDriveQueueWait = previous })
-		accounts := []string{"a-nodrive@example.com", "z-drive@example.com"}
-		upstream := newOmniDriveUpstream(accounts, "z-drive@example.com")
-		upstream.remember("a-nodrive@example.com", aistudio.DriveStateUnavailable)
-		upstream.remember("z-drive@example.com", aistudio.DriveStateAvailable)
-		service, pool := omniDriveService(t, upstream)
-		pool.SetPerAccountConcurrency(1)
-		release := holdLease(t, pool, "z-drive@example.com")
-		const hold = 800 * time.Millisecond
-		timer := time.AfterFunc(hold, release)
-		defer timer.Stop()
-		text, err, elapsed := runOmniDriveRequest(t, service, restoredVideoRequest("req-video-busy"))
-		if err != nil || text != "ok" {
-			t.Fatalf("应排队等记着 Drive 可用的账号空出后成功：text=%q err=%v", text, err)
-		}
-		if elapsed < hold-50*time.Millisecond {
-			t.Fatalf("用了 %s，期望排队等可用账号空出（约 %s），不按只有图片时的限时换回链接文本", elapsed, hold)
-		}
-		if calls, uploads, _ := upstream.snapshot(); !slices.Equal(calls, []string{"z-drive@example.com"}) || !slices.Equal(uploads, calls) {
-			t.Fatalf("Generate=%v 上传=%v，期望在记着 Drive 可用的账号上把视频上传发送", calls, uploads)
-		}
-		assertRestoredSentAsFile(t, upstream)
-		if progressLogged(service, "按链接文本发送") {
-			t.Fatal("可用账号只是在忙时不应换回链接文本")
-		}
-		assertNoAccountCooldown(t, pool)
+		synctest.Test(t, func(t *testing.T) {
+			previous := restoredDriveQueueWait
+			restoredDriveQueueWait = 200 * time.Millisecond
+			t.Cleanup(func() { restoredDriveQueueWait = previous })
+			accounts := []string{"a-nodrive@example.com", "z-drive@example.com"}
+			upstream := newOmniDriveUpstream(accounts, "z-drive@example.com")
+			upstream.remember("a-nodrive@example.com", aistudio.DriveStateUnavailable)
+			upstream.remember("z-drive@example.com", aistudio.DriveStateAvailable)
+			service, pool := omniDriveService(t, upstream)
+			pool.SetPerAccountConcurrency(1)
+			release := holdLease(t, pool, "z-drive@example.com")
+			const hold = 800 * time.Millisecond
+			timer := time.AfterFunc(hold, release)
+			defer timer.Stop()
+			text, err, elapsed := runOmniDriveRequest(t, service, restoredVideoRequest("req-video-busy"))
+			if err != nil || text != "ok" {
+				t.Fatalf("应排队等记着 Drive 可用的账号空出后成功：text=%q err=%v", text, err)
+			}
+			if elapsed < hold {
+				t.Fatalf("用了 %s，期望排队等可用账号空出（约 %s），不按只有图片时的限时换回链接文本", elapsed, hold)
+			}
+			if calls, uploads, _ := upstream.snapshot(); !slices.Equal(calls, []string{"z-drive@example.com"}) || !slices.Equal(uploads, calls) {
+				t.Fatalf("Generate=%v 上传=%v，期望在记着 Drive 可用的账号上把视频上传发送", calls, uploads)
+			}
+			assertRestoredSentAsFile(t, upstream)
+			if progressLogged(service, "按链接文本发送") {
+				t.Fatal("可用账号只是在忙时不应换回链接文本")
+			}
+			assertNoAccountCooldown(t, pool)
+		})
 	})
 	t.Run("可用账号没有热 Worker 时冷启动", func(t *testing.T) {
 		accounts := []string{"a-nodrive@example.com", "z-drive@example.com"}
@@ -1141,38 +1152,43 @@ func TestDrivePlanSelectionLists(t *testing.T) {
 }
 
 // TestOmniDriveManyAvailableExcludesOthers 记着 Drive 可用的账号多于其余账号时选号改为排除其余账号：可用账号都在忙时同样只试一个
-// 状态未知的账号，之后排队等可用账号空出，不选到另一个空闲的状态未知账号
+// 状态未知的账号，之后排队等可用账号空出，不选到另一个空闲的状态未知账号。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：z1 的 400ms 租约到第一次选号时一定还在，用时一定不少于 400ms
+// （下限由 350ms 收紧为 400ms）。原先按墙钟计，排上 400ms 的释放到发起请求之间的调度或 GC 停顿超过约 50ms 时用时下限失败；
+// 超过 400ms 时第一次选号就取得 z1、不试状态未知的账号，上传顺序也失败，CI 上会偶发失败
 func TestOmniDriveManyAvailableExcludesOthers(t *testing.T) {
-	drive := []string{"z1-drive@example.com", "z2-drive@example.com", "z3-drive@example.com"}
-	accounts := append([]string{"a-unknown@example.com", "b-unknown@example.com"}, drive...)
-	upstream := newOmniDriveUpstream(accounts, drive...)
-	for _, accountID := range drive {
-		upstream.remember(accountID, aistudio.DriveStateAvailable)
-	}
-	service, pool := omniDriveService(t, upstream)
-	pool.SetPerAccountConcurrency(1)
-	releases := make([]func(), 0, len(drive))
-	for _, accountID := range drive {
-		releases = append(releases, holdLease(t, pool, accountID))
-	}
-	const hold = 400 * time.Millisecond
-	timer := time.AfterFunc(hold, releases[0])
-	defer timer.Stop()
-	text, err, elapsed := runOmniDriveRequest(t, service, newAPIVideoRequest("req-many", omniDriveModel))
-	if err != nil || text != "ok" {
-		t.Fatalf("text=%q err=%v", text, err)
-	}
-	calls, uploads, _ := upstream.snapshot()
-	if !slices.Equal(calls, []string{"z1-drive@example.com"}) || !slices.Equal(uploads, []string{"a-unknown@example.com", "z1-drive@example.com"}) {
-		t.Fatalf("Generate=%v 上传=%v，期望试一个状态未知的账号后排队等记着 Drive 可用的账号", calls, uploads)
-	}
-	if elapsed < hold-50*time.Millisecond {
-		t.Fatalf("用了 %s，期望排队等可用账号空出", elapsed)
-	}
-	for _, release := range releases[1:] {
-		release()
-	}
-	assertNoAccountCooldown(t, pool)
+	synctest.Test(t, func(t *testing.T) {
+		drive := []string{"z1-drive@example.com", "z2-drive@example.com", "z3-drive@example.com"}
+		accounts := append([]string{"a-unknown@example.com", "b-unknown@example.com"}, drive...)
+		upstream := newOmniDriveUpstream(accounts, drive...)
+		for _, accountID := range drive {
+			upstream.remember(accountID, aistudio.DriveStateAvailable)
+		}
+		service, pool := omniDriveService(t, upstream)
+		pool.SetPerAccountConcurrency(1)
+		releases := make([]func(), 0, len(drive))
+		for _, accountID := range drive {
+			releases = append(releases, holdLease(t, pool, accountID))
+		}
+		const hold = 400 * time.Millisecond
+		timer := time.AfterFunc(hold, releases[0])
+		defer timer.Stop()
+		text, err, elapsed := runOmniDriveRequest(t, service, newAPIVideoRequest("req-many", omniDriveModel))
+		if err != nil || text != "ok" {
+			t.Fatalf("text=%q err=%v", text, err)
+		}
+		calls, uploads, _ := upstream.snapshot()
+		if !slices.Equal(calls, []string{"z1-drive@example.com"}) || !slices.Equal(uploads, []string{"a-unknown@example.com", "z1-drive@example.com"}) {
+			t.Fatalf("Generate=%v 上传=%v，期望试一个状态未知的账号后排队等记着 Drive 可用的账号", calls, uploads)
+		}
+		if elapsed < hold {
+			t.Fatalf("用了 %s，期望排队等可用账号空出", elapsed)
+		}
+		for _, release := range releases[1:] {
+			release()
+		}
+		assertNoAccountCooldown(t, pool)
+	})
 }
 
 // TestOmniDriveCeilingWithAvailableReturns429 换满每请求换号硬上限时号池里还有记着 Drive 可用的账号（这里的记录都已过时）：
