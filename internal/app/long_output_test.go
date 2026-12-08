@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -426,57 +427,68 @@ func TestLongOutputDrainAndResetLimits(t *testing.T) {
 }
 
 // TestGenerateContextRenewTotalCapped 续写每轮重新计算的总时长上限不超过绝对总时长上限（总时长上限的 longOutputDurationFactor 倍），
-// 到期原因里的期限为绝对总时长上限
+// 到期原因里的期限为绝对总时长上限。在 synctest 气泡里按假时钟走：每 25ms 续期一次，100ms 的每轮总时长上限一定还没到；
+// 最后一次续期越过绝对总时长上限，正好在 600ms 截断。原先按墙钟计，两次续期之间的调度或 GC 停顿超过 75ms 时这一轮的总时长上限
+// 先到期、续期失败
 func TestGenerateContextRenewTotalCapped(t *testing.T) {
-	const maxDuration = 100 * time.Millisecond
-	gc := newGenerateContext(context.Background(), time.Now(), 50*time.Millisecond, maxDuration)
-	defer gc.cancel()
-	if !gc.beginStreaming() {
-		t.Fatal("切到首事件后失败")
-	}
-	deadline := time.Now().Add(maxDuration * longOutputDurationFactor)
-	for time.Now().Before(deadline.Add(-maxDuration / 2)) {
-		if !gc.renewTotal() {
-			t.Fatalf("还没到绝对总时长上限时续期失败: %v", gc.Err())
+	synctest.Test(t, func(t *testing.T) {
+		const maxDuration = 100 * time.Millisecond
+		gc := newGenerateContext(context.Background(), time.Now(), 50*time.Millisecond, maxDuration)
+		defer gc.cancel()
+		if !gc.beginStreaming() {
+			t.Fatal("切到首事件后失败")
 		}
-		time.Sleep(maxDuration / 4)
-	}
-	gc.renewTotal()
-	awaitDone(t, gc, 2*maxDuration, "绝对总时长上限")
-	if elapsed := time.Since(gc.startedAt); elapsed > maxDuration*longOutputDurationFactor+maxDuration/2 {
-		t.Fatalf("用时 %s，期望在绝对总时长上限 %s 截断", elapsed, maxDuration*longOutputDurationFactor)
-	}
-	if cause := gc.deadlineCause(); cause == nil || cause.stage != serviceDeadlineTotal || cause.limit != maxDuration*longOutputDurationFactor {
-		t.Fatalf("到期原因 = %+v，期望总时长上限且期限为绝对总时长上限", cause)
-	}
+		deadline := time.Now().Add(maxDuration * longOutputDurationFactor)
+		for time.Now().Before(deadline.Add(-maxDuration / 2)) {
+			if !gc.renewTotal() {
+				t.Fatalf("还没到绝对总时长上限时续期失败: %v", gc.Err())
+			}
+			time.Sleep(maxDuration / 4)
+		}
+		gc.renewTotal()
+		awaitDone(t, gc, 2*maxDuration, "绝对总时长上限")
+		if elapsed := time.Since(gc.startedAt); elapsed != maxDuration*longOutputDurationFactor {
+			t.Fatalf("用时 %s，期望正好在绝对总时长上限 %s 截断", elapsed, maxDuration*longOutputDurationFactor)
+		}
+		if cause := gc.deadlineCause(); cause == nil || cause.stage != serviceDeadlineTotal || cause.limit != maxDuration*longOutputDurationFactor {
+			t.Fatalf("到期原因 = %+v，期望总时长上限且期限为绝对总时长上限", cause)
+		}
+	})
 }
 
-// TestGenerateContextRenewTotal 续写开始新一轮时总时长上限从此刻重新计算；首事件前不改期限
+// TestGenerateContextRenewTotal 续写开始新一轮时总时长上限从此刻重新计算；首事件前不改期限。在 synctest 气泡里按假时钟走：
+// 200ms 时续期，300ms 的总时长上限一定还没到，之后正好在续期后 300ms（建立后 500ms）到期。原先按墙钟计，第一次 sleep 与续期之间
+// 的调度或 GC 停顿超过 100ms 时原期限已经到期、续期失败，续期后到第二次检查之间的停顿超过 100ms 时新期限也会先到
 func TestGenerateContextRenewTotal(t *testing.T) {
-	gc := newGenerateContext(context.Background(), time.Now(), 50*time.Millisecond, 300*time.Millisecond)
-	defer gc.cancel()
-	if gc.renewTotal() {
-		t.Fatal("首事件前不应重新计算总时长上限")
-	}
-	if !gc.beginStreaming() {
-		t.Fatal("切到首事件后失败")
-	}
-	time.Sleep(200 * time.Millisecond)
-	if !gc.renewTotal() {
-		t.Fatal("首事件后应重新计算总时长上限")
-	}
-	time.Sleep(200 * time.Millisecond)
-	if err := gc.Err(); err != nil {
-		t.Fatalf("重新计算后 400ms 时不应到期（原期限 300ms），得到 %v", err)
-	}
-	awaitDone(t, gc, time.Second, "重新计算后的总时长上限")
-	if cause := gc.deadlineCause(); cause == nil || cause.stage != serviceDeadlineTotal {
-		t.Fatalf("到期原因 = %+v，期望总时长上限", cause)
-	}
-	var nilContext *generateContext
-	if nilContext.renewTotal() {
-		t.Fatal("nil 上下文应返回 false")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		gc := newGenerateContext(context.Background(), time.Now(), 50*time.Millisecond, 300*time.Millisecond)
+		defer gc.cancel()
+		if gc.renewTotal() {
+			t.Fatal("首事件前不应重新计算总时长上限")
+		}
+		if !gc.beginStreaming() {
+			t.Fatal("切到首事件后失败")
+		}
+		time.Sleep(200 * time.Millisecond)
+		if !gc.renewTotal() {
+			t.Fatal("首事件后应重新计算总时长上限")
+		}
+		time.Sleep(200 * time.Millisecond)
+		if err := gc.Err(); err != nil {
+			t.Fatalf("重新计算后 400ms 时不应到期（原期限 300ms），得到 %v", err)
+		}
+		awaitDone(t, gc, time.Second, "重新计算后的总时长上限")
+		if elapsed := time.Since(gc.startedAt); elapsed != 500*time.Millisecond {
+			t.Fatalf("用时 %s 到期，期望正好在 200ms 时重新计算的总时长上限 500ms", elapsed)
+		}
+		if cause := gc.deadlineCause(); cause == nil || cause.stage != serviceDeadlineTotal {
+			t.Fatalf("到期原因 = %+v，期望总时长上限", cause)
+		}
+		var nilContext *generateContext
+		if nilContext.renewTotal() {
+			t.Fatal("nil 上下文应返回 false")
+		}
+	})
 }
 
 // TestUpstreamActivityPause 暂停时空闲时间为 0；恢复时从此刻重新计

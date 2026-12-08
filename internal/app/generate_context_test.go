@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -97,38 +98,42 @@ func TestGenerateContextStartDeadline(t *testing.T) {
 }
 
 // TestGenerateContextExtends U2：首事件前期限到期前 beginStreaming 成功，之前派生的子的期限随之变为总时长上限，
-// 越过旧期限 3 倍时间仍未结束，到总时长上限时以总时长上限结束
+// 越过旧期限 3 倍时间仍未结束，到总时长上限时以总时长上限结束。在 synctest 气泡里按假时钟走：建立上下文到 beginStreaming 之间
+// 假时钟不动，100ms 的首事件前期限一定还没到；到期时用时正好是总时长上限。原先按墙钟计，这几句之间的调度或 GC 停顿超过 100ms 时
+// 首事件前期限已经到期，beginStreaming 失败
 func TestGenerateContextExtends(t *testing.T) {
-	const start, total = 100 * time.Millisecond, 700 * time.Millisecond
-	startedAt := time.Now()
-	gc := newGenerateContext(context.Background(), startedAt, start, total)
-	defer gc.cancel()
-	child, cancelChild := context.WithCancel(gc)
-	defer cancelChild()
-	if !gc.beginStreaming() {
-		t.Fatal("期限到期前 beginStreaming 应成功")
-	}
-	if deadline, _ := child.Deadline(); !deadline.Equal(startedAt.Add(total)) {
-		t.Fatalf("子的期限 = %v，期望延长到总时长上限 %v", deadline, startedAt.Add(total))
-	}
-	select {
-	case <-child.Done():
-		t.Fatalf("延长后子在旧期限的 3 倍时间内结束: %v", child.Err())
-	case <-time.After(time.Until(startedAt.Add(3 * start))):
-	}
-	if !stillRunning(gc) {
-		t.Fatalf("延长后在旧期限的 3 倍时间内结束: %v", gc.Err())
-	}
-	awaitDone(t, child, time.Until(startedAt.Add(total))+deadlineSlack, "延长后的子")
-	if elapsed := time.Since(startedAt); elapsed < total-deadlineEarly {
-		t.Fatalf("用时 %s 就结束，期望不早于总时长上限 %s", elapsed, total)
-	}
-	if gc.Err() != context.DeadlineExceeded || child.Err() != context.DeadlineExceeded {
-		t.Fatalf("Err = %v / %v，期望 DeadlineExceeded", gc.Err(), child.Err())
-	}
-	if cause := gc.deadlineCause(); cause == nil || cause.stage != serviceDeadlineTotal || cause.limit != total || gc.startExpired() {
-		t.Fatalf("deadlineCause = %+v，期望总时长上限 %s", cause, total)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const start, total = 100 * time.Millisecond, 700 * time.Millisecond
+		startedAt := time.Now()
+		gc := newGenerateContext(context.Background(), startedAt, start, total)
+		defer gc.cancel()
+		child, cancelChild := context.WithCancel(gc)
+		defer cancelChild()
+		if !gc.beginStreaming() {
+			t.Fatal("期限到期前 beginStreaming 应成功")
+		}
+		if deadline, _ := child.Deadline(); !deadline.Equal(startedAt.Add(total)) {
+			t.Fatalf("子的期限 = %v，期望延长到总时长上限 %v", deadline, startedAt.Add(total))
+		}
+		select {
+		case <-child.Done():
+			t.Fatalf("延长后子在旧期限的 3 倍时间内结束: %v", child.Err())
+		case <-time.After(time.Until(startedAt.Add(3 * start))):
+		}
+		if !stillRunning(gc) {
+			t.Fatalf("延长后在旧期限的 3 倍时间内结束: %v", gc.Err())
+		}
+		awaitDone(t, child, time.Until(startedAt.Add(total))+deadlineSlack, "延长后的子")
+		if elapsed := time.Since(startedAt); elapsed != total {
+			t.Fatalf("用时 %s 结束，期望正好在总时长上限 %s", elapsed, total)
+		}
+		if gc.Err() != context.DeadlineExceeded || child.Err() != context.DeadlineExceeded {
+			t.Fatalf("Err = %v / %v，期望 DeadlineExceeded", gc.Err(), child.Err())
+		}
+		if cause := gc.deadlineCause(); cause == nil || cause.stage != serviceDeadlineTotal || cause.limit != total || gc.startExpired() {
+			t.Fatalf("deadlineCause = %+v，期望总时长上限 %s", cause, total)
+		}
+	})
 }
 
 // TestGenerateContextBeginAfterExpiry U3：首事件前期限到期后 beginStreaming 返回 false，Err 仍为 DeadlineExceeded
@@ -307,33 +312,37 @@ func TestGenerateContextChildRegistration(t *testing.T) {
 }
 
 // TestGenerateContextWithTimeoutChild U8：首事件前派生的 WithTimeout 自己的期限更短时按自己的结束；
-// 长于生成请求上下文当时的期限时标准库直接返回 WithCancel，延长后跟着延长、不再有自己的期限（记录标准库行为）
+// 长于生成请求上下文当时的期限时标准库直接返回 WithCancel，延长后跟着延长、不再有自己的期限（记录标准库行为）。
+// 在 synctest 气泡里按假时钟走：第二个上下文建立到 beginStreaming 之间假时钟不动，100ms 的首事件前期限一定还没到。原先按墙钟计，
+// 这几句之间的调度或 GC 停顿超过 100ms 时首事件前期限已经到期，beginStreaming 失败
 func TestGenerateContextWithTimeoutChild(t *testing.T) {
-	gc := newGenerateContext(context.Background(), time.Now(), time.Second, time.Hour)
-	defer gc.cancel()
-	short, cancelShort := context.WithTimeout(gc, 50*time.Millisecond)
-	defer cancelShort()
-	awaitDone(t, short, deadlineSlack, "期限更短的子")
-	if short.Err() != context.DeadlineExceeded || !stillRunning(gc) {
-		t.Fatalf("期限更短的子应按自己的期限结束、不影响请求: %v / %v", short.Err(), gc.Err())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		gc := newGenerateContext(context.Background(), time.Now(), time.Second, time.Hour)
+		defer gc.cancel()
+		short, cancelShort := context.WithTimeout(gc, 50*time.Millisecond)
+		defer cancelShort()
+		awaitDone(t, short, deadlineSlack, "期限更短的子")
+		if short.Err() != context.DeadlineExceeded || !stillRunning(gc) {
+			t.Fatalf("期限更短的子应按自己的期限结束、不影响请求: %v / %v", short.Err(), gc.Err())
+		}
 
-	startedAt := time.Now()
-	gc = newGenerateContext(context.Background(), startedAt, 100*time.Millisecond, time.Hour)
-	defer gc.cancel()
-	long, cancelLong := context.WithTimeout(gc, 200*time.Millisecond)
-	defer cancelLong()
-	if !gc.beginStreaming() {
-		t.Fatal("beginStreaming 应成功")
-	}
-	if deadline, _ := long.Deadline(); !deadline.Equal(startedAt.Add(time.Hour)) {
-		t.Fatalf("期限更长的子 Deadline = %v，期望跟着延长到总时长上限", deadline)
-	}
-	select {
-	case <-long.Done():
-		t.Fatalf("期限更长的子在延长后不应按自己的 200ms 结束: %v", long.Err())
-	case <-time.After(time.Until(startedAt.Add(600 * time.Millisecond))):
-	}
+		startedAt := time.Now()
+		gc = newGenerateContext(context.Background(), startedAt, 100*time.Millisecond, time.Hour)
+		defer gc.cancel()
+		long, cancelLong := context.WithTimeout(gc, 200*time.Millisecond)
+		defer cancelLong()
+		if !gc.beginStreaming() {
+			t.Fatal("beginStreaming 应成功")
+		}
+		if deadline, _ := long.Deadline(); !deadline.Equal(startedAt.Add(time.Hour)) {
+			t.Fatalf("期限更长的子 Deadline = %v，期望跟着延长到总时长上限", deadline)
+		}
+		select {
+		case <-long.Done():
+			t.Fatalf("期限更长的子在延长后不应按自己的 200ms 结束: %v", long.Err())
+		case <-time.After(time.Until(startedAt.Add(600 * time.Millisecond))):
+		}
+	})
 }
 
 // TestServiceDeadlineErrorText U9：三种本服务期限的错误文本；只满足 DeadlineExceeded、不满足 Canceled，状态记 failed；
@@ -410,31 +419,35 @@ func TestServiceDeadlineErrorText(t *testing.T) {
 }
 
 // TestGenerateContextRequestTimeoutAboveTotal U10：REQUEST_TIMEOUT 不短于总时长上限时总上限取 REQUEST_TIMEOUT；
-// 首事件前到期标为首事件前，首事件后到期标为总时长上限
+// 首事件前到期标为首事件前，首事件后到期标为总时长上限。在 synctest 气泡里按假时钟走：streaming 建立到 beginStreaming 之间
+// 假时钟不动，80ms 的首事件前期限一定还没到。原先按墙钟计，这两句之间的调度或 GC 停顿超过 80ms 时首事件前期限已经到期，
+// beginStreaming 失败
 func TestGenerateContextRequestTimeoutAboveTotal(t *testing.T) {
-	if got := generateMaxDurationFor(2 * time.Hour); got != 2*time.Hour {
-		t.Fatalf("REQUEST_TIMEOUT=2h 时总上限 = %s", got)
-	}
-	if got := generateMaxDurationFor(time.Second); got != generateMaxDuration {
-		t.Fatalf("REQUEST_TIMEOUT=1s 时总上限 = %s，期望 %s", got, generateMaxDuration)
-	}
-	const limit = 80 * time.Millisecond
-	start := newGenerateContext(context.Background(), time.Now(), limit, limit/2)
-	if start.maxDuration != limit || start.startLimit != limit {
-		t.Fatalf("总上限 = %s，期望取 REQUEST_TIMEOUT %s", start.maxDuration, limit)
-	}
-	awaitDone(t, start, limit+deadlineSlack, "首事件前")
-	if cause := start.deadlineCause(); cause == nil || cause.stage != serviceDeadlineStart {
-		t.Fatalf("cause = %+v，期望首事件前", cause)
-	}
-	streaming := newGenerateContext(context.Background(), time.Now(), limit, limit/2)
-	if !streaming.beginStreaming() {
-		t.Fatal("beginStreaming 应成功")
-	}
-	awaitDone(t, streaming, limit+deadlineSlack, "首事件后")
-	if cause := streaming.deadlineCause(); cause == nil || cause.stage != serviceDeadlineTotal || cause.limit != limit {
-		t.Fatalf("cause = %+v，期望总时长上限 %s", cause, limit)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		if got := generateMaxDurationFor(2 * time.Hour); got != 2*time.Hour {
+			t.Fatalf("REQUEST_TIMEOUT=2h 时总上限 = %s", got)
+		}
+		if got := generateMaxDurationFor(time.Second); got != generateMaxDuration {
+			t.Fatalf("REQUEST_TIMEOUT=1s 时总上限 = %s，期望 %s", got, generateMaxDuration)
+		}
+		const limit = 80 * time.Millisecond
+		start := newGenerateContext(context.Background(), time.Now(), limit, limit/2)
+		if start.maxDuration != limit || start.startLimit != limit {
+			t.Fatalf("总上限 = %s，期望取 REQUEST_TIMEOUT %s", start.maxDuration, limit)
+		}
+		awaitDone(t, start, limit+deadlineSlack, "首事件前")
+		if cause := start.deadlineCause(); cause == nil || cause.stage != serviceDeadlineStart {
+			t.Fatalf("cause = %+v，期望首事件前", cause)
+		}
+		streaming := newGenerateContext(context.Background(), time.Now(), limit, limit/2)
+		if !streaming.beginStreaming() {
+			t.Fatal("beginStreaming 应成功")
+		}
+		awaitDone(t, streaming, limit+deadlineSlack, "首事件后")
+		if cause := streaming.deadlineCause(); cause == nil || cause.stage != serviceDeadlineTotal || cause.limit != limit {
+			t.Fatalf("cause = %+v，期望总时长上限 %s", cause, limit)
+		}
+	})
 }
 
 // TestFirstGenerateEventClosedAfterContextEnds U11：尝试的上下文已结束、上游没发错误就关闭了事件流时按 ctx 的错误返回，
@@ -531,142 +544,165 @@ func (activity *heldActivity) keepActive(interval time.Duration, done <-chan str
 }
 
 // TestGenerateContextHoldUpstream 扣住上游事件期间退出首事件前的固定期限：上游持续活动时越过首事件前期限的数倍仍不结束，期限为总时长上限；
-// 上游停下后约一个空闲期限按扣住期间空闲到期（仍算首事件前：startExpired、startDeadlineError 照常标注），错误文本写明扣住
+// 上游停下后约一个空闲期限按扣住期间空闲到期（仍算首事件前：startExpired、startDeadlineError 照常标注），错误文本写明扣住。
+// 在 synctest 气泡里按假时钟走：keepActive 的协程在每个 20ms 的整点都记下活动（它被挂起时假时钟不动），100ms 的扣住期间空闲期限
+// 不会在 400ms 内到期；停下后正好在最后一次活动（停下时或之前 20ms）之后一个空闲期限到期。原先按墙钟计，keepActive 的协程或
+// 计时器的调度停顿超过 80ms 时空闲期限提前到期。done 经 sync.OnceFunc 关闭，断言失败时也会关闭，ticker 协程退出，气泡能结束
 func TestGenerateContextHoldUpstream(t *testing.T) {
-	const start, total = 100 * time.Millisecond, 10 * time.Second
-	startedAt := time.Now()
-	gc := newGenerateContext(context.Background(), startedAt, start, total)
-	defer gc.cancel()
-	activity := &heldActivity{}
-	if !gc.holdUpstream(activity.quiet) {
-		t.Fatal("首事件前应能扣住")
-	}
-	if deadline, _ := gc.Deadline(); !deadline.Equal(startedAt.Add(total)) {
-		t.Fatalf("扣住期间期限 = %v，期望总时长上限 %v", deadline, startedAt.Add(total))
-	}
-	done := make(chan struct{})
-	activity.keepActive(20*time.Millisecond, done)
-	time.Sleep(4 * start)
-	if !stillRunning(gc) {
-		t.Fatalf("上游持续活动时不应到期: %v %+v", gc.Err(), gc.deadlineCause())
-	}
-	close(done)
-	stoppedAt := time.Now()
-	awaitDone(t, gc, start+deadlineSlack, "扣住期间空闲")
-	if quiet := time.Since(stoppedAt); quiet < start-deadlineEarly-20*time.Millisecond {
-		t.Fatalf("上游停下 %s 就到期，期望约一个空闲期限 %s", quiet, start)
-	}
-	cause := gc.deadlineCause()
-	if gc.Err() != context.DeadlineExceeded || cause == nil || !cause.held || cause.stage != serviceDeadlineIdle || cause.limit != start || !gc.startExpired() {
-		t.Fatalf("Err=%v cause=%+v，期望扣住期间空闲", gc.Err(), cause)
-	}
-	cut, ok := gc.startDeadlineError(context.Canceled, "扣住上游事件")
-	if !ok || cut.label() != "扣住期间空闲" ||
-		cut.Error() != "本服务扣住期间空闲期限 100ms 到期（生成服务扣住上游事件等待工具调用，上游没有动静）: context deadline exceeded" {
-		t.Fatalf("标注 = %v %v", ok, cut)
-	}
-	if gc.holdUpstream(activity.quiet) || gc.beginStreaming() {
-		t.Fatal("已结束时不应再扣住或切到首事件后")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const start, total = 100 * time.Millisecond, 10 * time.Second
+		startedAt := time.Now()
+		gc := newGenerateContext(context.Background(), startedAt, start, total)
+		defer gc.cancel()
+		activity := &heldActivity{}
+		if !gc.holdUpstream(activity.quiet) {
+			t.Fatal("首事件前应能扣住")
+		}
+		if deadline, _ := gc.Deadline(); !deadline.Equal(startedAt.Add(total)) {
+			t.Fatalf("扣住期间期限 = %v，期望总时长上限 %v", deadline, startedAt.Add(total))
+		}
+		done := make(chan struct{})
+		stopActivity := sync.OnceFunc(func() { close(done) })
+		defer stopActivity()
+		activity.keepActive(20*time.Millisecond, done)
+		time.Sleep(4 * start)
+		if !stillRunning(gc) {
+			t.Fatalf("上游持续活动时不应到期: %v %+v", gc.Err(), gc.deadlineCause())
+		}
+		stopActivity()
+		stoppedAt := time.Now()
+		awaitDone(t, gc, start+deadlineSlack, "扣住期间空闲")
+		if quiet := time.Since(stoppedAt); quiet < start-20*time.Millisecond || quiet > start {
+			t.Fatalf("上游停下 %s 后到期，期望最后一次活动（停下时或之前 20ms）之后正好一个空闲期限 %s", quiet, start)
+		}
+		cause := gc.deadlineCause()
+		if gc.Err() != context.DeadlineExceeded || cause == nil || !cause.held || cause.stage != serviceDeadlineIdle || cause.limit != start || !gc.startExpired() {
+			t.Fatalf("Err=%v cause=%+v，期望扣住期间空闲", gc.Err(), cause)
+		}
+		cut, ok := gc.startDeadlineError(context.Canceled, "扣住上游事件")
+		if !ok || cut.label() != "扣住期间空闲" ||
+			cut.Error() != "本服务扣住期间空闲期限 100ms 到期（生成服务扣住上游事件等待工具调用，上游没有动静）: context deadline exceeded" {
+			t.Fatalf("标注 = %v %v", ok, cut)
+		}
+		if gc.holdUpstream(activity.quiet) || gc.beginStreaming() {
+			t.Fatal("已结束时不应再扣住或切到首事件后")
+		}
+	})
 }
 
 // TestGenerateContextHoldEnd 扣住的尝试没有交出首事件就结束（endHold）：首事件前期限恢复并顺延扣住的时长（不立即到期），之后按首事件前到期，
-// 错误文本写明扣住的时间不计入；扣住之后交出首事件（beginStreaming）时期限为总时长上限
+// 错误文本写明扣住的时间不计入；扣住之后交出首事件（beginStreaming）时期限为总时长上限。在 synctest 气泡里按假时钟走：
+// keepActive 的协程在每个 20ms 的整点都记下活动，150ms 的扣住期间空闲期限不会在扣住的 300ms 内到期；扣住正好 300ms，
+// 顺延后的期限正好是建立后 450ms。原先按墙钟计，keepActive 的协程停顿超过 130ms 时扣住期间提前空闲到期，
+// endHold 之后检查期限、是否仍在运行之前的停顿也会让顺延后的期限先到
 func TestGenerateContextHoldEnd(t *testing.T) {
-	const start, total = 150 * time.Millisecond, 10 * time.Second
-	startedAt := time.Now()
-	gc := newGenerateContext(context.Background(), startedAt, start, total)
-	defer gc.cancel()
-	activity := &heldActivity{}
-	gc.holdUpstream(activity.quiet)
-	done := make(chan struct{})
-	activity.keepActive(20*time.Millisecond, done)
-	time.Sleep(2 * start)
-	close(done)
-	gc.endHold()
-	gc.endHold()
-	if deadline, _ := gc.Deadline(); deadline.Before(startedAt.Add(3*start)) || deadline.After(time.Now().Add(start)) {
-		t.Fatalf("退出扣住后期限 = %v，期望首事件前期限顺延扣住的时长", deadline.Sub(startedAt))
-	}
-	if !stillRunning(gc) {
-		t.Fatalf("退出扣住后不应立即到期: %v", gc.Err())
-	}
-	awaitDone(t, gc, start+deadlineSlack, "顺延后的首事件前期限")
-	cause := gc.deadlineCause()
-	if cause == nil || cause.held || cause.stage != serviceDeadlineStart || cause.heldFor < 2*start-deadlineEarly {
-		t.Fatalf("cause=%+v，期望首事件前且记下扣住时长", cause)
-	}
-	if text := cause.Error(); !regexp.MustCompile(`^本服务首事件前期限 150ms 到期（扣住上游事件的 \d+ms 不计入）: context deadline exceeded$`).MatchString(text) {
-		t.Fatalf("错误文本 = %q", text)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const start, total = 150 * time.Millisecond, 10 * time.Second
+		startedAt := time.Now()
+		gc := newGenerateContext(context.Background(), startedAt, start, total)
+		defer gc.cancel()
+		activity := &heldActivity{}
+		gc.holdUpstream(activity.quiet)
+		done := make(chan struct{})
+		activity.keepActive(20*time.Millisecond, done)
+		time.Sleep(2 * start)
+		close(done)
+		gc.endHold()
+		gc.endHold()
+		if deadline, _ := gc.Deadline(); !deadline.Equal(startedAt.Add(3 * start)) {
+			t.Fatalf("退出扣住后期限 = %v，期望首事件前期限顺延扣住的 %s", deadline.Sub(startedAt), 2*start)
+		}
+		if !stillRunning(gc) {
+			t.Fatalf("退出扣住后不应立即到期: %v", gc.Err())
+		}
+		awaitDone(t, gc, start+deadlineSlack, "顺延后的首事件前期限")
+		if elapsed := time.Since(startedAt); elapsed != 3*start {
+			t.Fatalf("用时 %s 结束，期望正好在顺延后的首事件前期限 %s", elapsed, 3*start)
+		}
+		cause := gc.deadlineCause()
+		if cause == nil || cause.held || cause.stage != serviceDeadlineStart || cause.heldFor != 2*start {
+			t.Fatalf("cause=%+v，期望首事件前且记下扣住时长 %s", cause, 2*start)
+		}
+		if text := cause.Error(); text != "本服务首事件前期限 150ms 到期（扣住上游事件的 300ms 不计入）: context deadline exceeded" {
+			t.Fatalf("错误文本 = %q", text)
+		}
 
-	streaming := newGenerateContext(context.Background(), startedAt, time.Second, total)
-	defer streaming.cancel()
-	streaming.holdUpstream(activity.quiet)
-	if !streaming.beginStreaming() {
-		t.Fatal("扣住后应能交出首事件")
-	}
-	if deadline, _ := streaming.Deadline(); !deadline.Equal(startedAt.Add(total)) {
-		t.Fatalf("交出首事件后期限 = %v，期望总时长上限", deadline.Sub(startedAt))
-	}
-	streaming.endHold()
-	if deadline, _ := streaming.Deadline(); !deadline.Equal(startedAt.Add(total)) || streaming.holdUpstream(activity.quiet) {
-		t.Fatal("首事件后不应再扣住或退出扣住")
-	}
+		streaming := newGenerateContext(context.Background(), startedAt, time.Second, total)
+		defer streaming.cancel()
+		streaming.holdUpstream(activity.quiet)
+		if !streaming.beginStreaming() {
+			t.Fatal("扣住后应能交出首事件")
+		}
+		if deadline, _ := streaming.Deadline(); !deadline.Equal(startedAt.Add(total)) {
+			t.Fatalf("交出首事件后期限 = %v，期望总时长上限", deadline.Sub(startedAt))
+		}
+		streaming.endHold()
+		if deadline, _ := streaming.Deadline(); !deadline.Equal(startedAt.Add(total)) || streaming.holdUpstream(activity.quiet) {
+			t.Fatal("首事件后不应再扣住或退出扣住")
+		}
+	})
 }
 
-// TestGenerateContextHoldTotal 扣住期间上游一直活动、到总时长上限时按扣住期间的总时长上限到期
+// TestGenerateContextHoldTotal 扣住期间上游一直活动、到总时长上限时按扣住期间的总时长上限到期。在 synctest 气泡里按假时钟走：
+// keepActive 的协程在每个 10ms 的整点都记下活动（它被挂起时假时钟不动），50ms 的扣住期间空闲期限不会先到，正好在 300ms 的
+// 总时长上限到期。原先按墙钟计，keepActive 的协程或计时器的调度停顿超过 40ms 时先按扣住期间空闲到期
 func TestGenerateContextHoldTotal(t *testing.T) {
-	const start, total = 50 * time.Millisecond, 300 * time.Millisecond
-	startedAt := time.Now()
-	gc := newGenerateContext(context.Background(), startedAt, start, total)
-	defer gc.cancel()
-	activity := &heldActivity{}
-	done := make(chan struct{})
-	defer close(done)
-	activity.keepActive(10*time.Millisecond, done)
-	gc.holdUpstream(activity.quiet)
-	awaitDone(t, gc, total+deadlineSlack, "扣住期间的总时长上限")
-	if elapsed := time.Since(startedAt); elapsed < total-deadlineEarly {
-		t.Fatalf("用时 %s 就结束，期望不早于总时长上限 %s", elapsed, total)
-	}
-	cause := gc.deadlineCause()
-	if cause == nil || !cause.held || cause.stage != serviceDeadlineTotal || cause.label() != "扣住期间总时长上限" ||
-		cause.Error() != "本服务总时长上限 300ms 到期（生成服务扣住上游事件等待工具调用）: context deadline exceeded" {
-		t.Fatalf("cause=%+v %v", cause, cause)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const start, total = 50 * time.Millisecond, 300 * time.Millisecond
+		startedAt := time.Now()
+		gc := newGenerateContext(context.Background(), startedAt, start, total)
+		defer gc.cancel()
+		activity := &heldActivity{}
+		done := make(chan struct{})
+		defer close(done)
+		activity.keepActive(10*time.Millisecond, done)
+		gc.holdUpstream(activity.quiet)
+		awaitDone(t, gc, total+deadlineSlack, "扣住期间的总时长上限")
+		if elapsed := time.Since(startedAt); elapsed != total {
+			t.Fatalf("用时 %s 结束，期望正好在总时长上限 %s", elapsed, total)
+		}
+		cause := gc.deadlineCause()
+		if cause == nil || !cause.held || cause.stage != serviceDeadlineTotal || cause.label() != "扣住期间总时长上限" ||
+			cause.Error() != "本服务总时长上限 300ms 到期（生成服务扣住上游事件等待工具调用）: context deadline exceeded" {
+			t.Fatalf("cause=%+v %v", cause, cause)
+		}
+	})
 }
 
 // TestGenerateContextHoldLongRound long- 续写在扣住期间开始下一轮：总时长上限照常从此刻重新计算，登记的这一轮结束函数在扣住期间同样生效
-// （空闲到期只结束这一轮，之后仍没有动静才结束整个请求）
+// （空闲到期只结束这一轮，之后仍没有动静才结束整个请求）。在 synctest 气泡里按假时钟走：扣住后 20ms 登记下一轮，100ms 的扣住期间
+// 空闲期限一定还没到，总时长上限正好从扣住后 20ms 重新计算。原先按墙钟计，扣住到登记之间的调度或 GC 停顿超过 80ms 时
+// 空闲期限已经到期、请求已结束，登记失败
 func TestGenerateContextHoldLongRound(t *testing.T) {
-	const start, total = 100 * time.Millisecond, 10 * time.Second
-	startedAt := time.Now()
-	gc := newGenerateContext(context.Background(), startedAt, start, total)
-	defer gc.cancel()
-	activity := &heldActivity{}
-	gc.holdUpstream(activity.quiet)
-	time.Sleep(20 * time.Millisecond)
-	interrupted := make(chan error, 1)
-	if _, ok := gc.beginLongRound(func(err error) { interrupted <- err }); !ok {
-		t.Fatal("扣住期间应能登记下一轮")
-	}
-	if deadline, _ := gc.Deadline(); !deadline.After(startedAt.Add(total)) {
-		t.Fatalf("开始下一轮后总时长上限应从此刻重新计算：%v", deadline.Sub(startedAt))
-	}
-	select {
-	case err := <-interrupted:
-		if err == nil || err.Error() != "本服务扣住期间空闲期限 100ms 到期（生成服务扣住上游事件等待工具调用，上游没有动静）" {
-			t.Fatalf("结束这一轮的原因 = %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		const start, total = 100 * time.Millisecond, 10 * time.Second
+		startedAt := time.Now()
+		gc := newGenerateContext(context.Background(), startedAt, start, total)
+		defer gc.cancel()
+		activity := &heldActivity{}
+		gc.holdUpstream(activity.quiet)
+		time.Sleep(20 * time.Millisecond)
+		interrupted := make(chan error, 1)
+		if _, ok := gc.beginLongRound(func(err error) { interrupted <- err }); !ok {
+			t.Fatal("扣住期间应能登记下一轮")
 		}
-	case <-time.After(start + deadlineSlack):
-		t.Fatal("扣住期间空闲到期时应只结束这一轮")
-	}
-	if !stillRunning(gc) {
-		t.Fatalf("只结束这一轮时请求不应结束: %v", gc.Err())
-	}
-	awaitDone(t, gc, start+deadlineSlack, "这一轮结束后仍没有动静")
-	if cause := gc.deadlineCause(); cause == nil || !cause.held || cause.stage != serviceDeadlineIdle {
-		t.Fatalf("cause=%+v，期望扣住期间空闲", cause)
-	}
+		if deadline, _ := gc.Deadline(); !deadline.Equal(startedAt.Add(20*time.Millisecond + total)) {
+			t.Fatalf("开始下一轮后总时长上限应从此刻重新计算：%v", deadline.Sub(startedAt))
+		}
+		select {
+		case err := <-interrupted:
+			if err == nil || err.Error() != "本服务扣住期间空闲期限 100ms 到期（生成服务扣住上游事件等待工具调用，上游没有动静）" {
+				t.Fatalf("结束这一轮的原因 = %v", err)
+			}
+		case <-time.After(start + deadlineSlack):
+			t.Fatal("扣住期间空闲到期时应只结束这一轮")
+		}
+		if !stillRunning(gc) {
+			t.Fatalf("只结束这一轮时请求不应结束: %v", gc.Err())
+		}
+		awaitDone(t, gc, start+deadlineSlack, "这一轮结束后仍没有动静")
+		if cause := gc.deadlineCause(); cause == nil || !cause.held || cause.stage != serviceDeadlineIdle {
+			t.Fatalf("cause=%+v，期望扣住期间空闲", cause)
+		}
+	})
 }
