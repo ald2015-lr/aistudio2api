@@ -94,7 +94,8 @@ func runPrimaryRequestWith(t *testing.T, service *trackedService, clientCtx cont
 // ultraPrimaryUpstream 是 Ultra 主用模型测试的上游：quota 中的账号返回额度 429（quotaErr 非 nil 时返回它给出的错误，否则为每日限额），
 // inputLimit 中的返回以 429 写的输入超限，coolingDown 中的先执行 beforeCoolingDown、再返回租约账号已进入冷却的裸哨兵，
 // runtimeFailures 中账号的前几次调用先执行 beforeRuntimeFailure、再返回协议 Code 5（要重建 Worker），其余正常返回；
-// 记录调用的账号与复制文件的目标账号
+// 记录调用的账号与复制文件的目标账号。latency 不为 0 时每次生成先睡这么久再返回（模拟上游往返耗时，只由在 synctest 气泡里
+// 运行的测试设置，见 ultraUpstreamLatency）；为 0（默认）时立即返回，其余测试的行为不变
 type ultraPrimaryUpstream struct {
 	mu                   sync.Mutex
 	quota                map[string]bool
@@ -105,8 +106,22 @@ type ultraPrimaryUpstream struct {
 	runtimeFailures      map[string]int
 	beforeRuntimeFailure func(accountID string)
 	allQuota             bool
+	latency              time.Duration
 	calls                []string
 	copies               []string
+}
+
+// ultraUpstreamLatency 为在 synctest 气泡里运行的测试给 ultraPrimaryUpstream 设的上游往返耗时（气泡里不花墙钟时间）：
+// 假时钟只在气泡里的协程都阻塞时前进，假上游不阻塞时，同一请求反复换号再试的回归一直不推进时钟，请求的 20 秒期限不会到，
+// 测试空转到 -timeout 才整包失败；有了耗时，这种回归在请求期限处按超时失败。也让每次尝试的时刻各不相同，不出现同一时刻的租约与冷却
+const ultraUpstreamLatency = time.Millisecond
+
+// ultraNoWait 返回请求一次也没有退避、排队等计时等待时的用时：在 synctest 气泡里按假时钟计，正好是这次请求各次上游调用的
+// 假耗时（ultraUpstreamLatency）之和。断言“不退避”“立即返回”的测试原先按墙钟要求用时不超过 400ms、1s 或 3s（一般失败换号前的
+// 退避为 200ms + 400ms + …，见 generateRetryBackoff），请求途中写盘、写日志、选号时一次超过这个上限的调度或 GC 停顿就失败；
+// 放进气泡后停顿不计入用时，断言也收紧为正好等于这个值
+func ultraNoWait(calls []string) time.Duration {
+	return time.Duration(len(calls)) * ultraUpstreamLatency
 }
 
 // ultraDailyQuotaError 构造按模型的每日限额 429（另给 2 小时的重试建议）
@@ -163,8 +178,11 @@ func (upstream *ultraPrimaryUpstream) Generate(_ context.Context, request aistud
 	if runtimeFailure {
 		upstream.runtimeFailures[request.AccountID]--
 	}
-	hook, quotaErr, coolingHook := upstream.beforeRuntimeFailure, upstream.quotaErr, upstream.beforeCoolingDown
+	hook, quotaErr, coolingHook, latency := upstream.beforeRuntimeFailure, upstream.quotaErr, upstream.beforeCoolingDown, upstream.latency
 	upstream.mu.Unlock()
+	if latency > 0 {
+		time.Sleep(latency)
+	}
 	switch {
 	case quota:
 		if quotaErr != nil {
@@ -755,51 +773,57 @@ func TestUltraPrimaryNoSlotStillCapacity(t *testing.T) {
 
 // TestUltraPrimaryQuotaSwitchLimit 6 个热账号都返回额度 429：Ultra 主用模型额度失败 3 次后立即返回额度不足（429，Retry-After 约 5s，
 // 对外不带上游原文），不退避；普通号池的主用模型与 Ultra 号池的非主用模型按普通号池的换号上限（每日类 normalQuotaSwitchLimit）
-// 试 5 个账号后同样立即返回额度不足（见 quota_switch.go），不再把 6 个账号都试一遍
+// 试 5 个账号后同样立即返回额度不足（见 quota_switch.go），不再把 6 个账号都试一遍。
+// 各子测试在 synctest 气泡里按假时钟走：“不退避、立即返回”原先按墙钟要求整个请求用时不超过 1s，请求途中（写盘、写日志、选号）
+// 一次 1s 的调度或 GC 停顿就失败（第一次上游调用前停顿 1s，改前次次失败）；Retry-After 按墙钟只留 ±1s 的误差，结束到检查之间
+// 停顿超过 1s 也会失败。气泡里停顿不计入用时：用时正好是各次上游调用的假耗时（见 ultraNoWait），建议重试间隔正好 5s（primaryRetryFallback）
 func TestUltraPrimaryQuotaSwitchLimit(t *testing.T) {
 	accounts := ultraTestIDs(6)
 	t.Run("Ultra 主用模型", func(t *testing.T) {
-		upstream := &ultraPrimaryUpstream{allQuota: true}
-		service, pool := primaryBusyService(t, upstream, accounts...)
-		markUltra(t, pool, accounts...)
-		setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-		_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-quota", "")
-		var quota *aistudio.PrimaryQuotaError
-		if !errors.As(err, &quota) {
-			t.Fatalf("err=%v，期望额度不足", err)
-		}
-		if calls := upstream.called(); len(calls) != primaryQuotaSwitchLimit+1 {
-			t.Fatalf("上游调用 = %v，期望 %d 次", calls, primaryQuotaSwitchLimit+1)
-		}
-		if quota.Reason != primaryQuotaReasonLimit || quota.QuotaHits != 3 || quota.Pool != aistudio.PoolScopeUltra || quota.ModelID != testRuntimeModel {
-			t.Fatalf("额度不足错误 = %+v", quota)
-		}
-		if retry := time.Until(quota.RetryAt()); retry < 4*time.Second || retry > 6*time.Second {
-			t.Fatalf("建议重试间隔 = %s，期望约 5s", retry)
-		}
-		if quota.HTTPStatus() != http.StatusTooManyRequests || quota.ErrorCode() != "rate_limit_exceeded" || quota.Cause == nil {
-			t.Fatalf("公开状态 = %d %s cause=%v", quota.HTTPStatus(), quota.ErrorCode(), quota.Cause)
-		}
-		var rpcError *aistudio.RPCError
-		if errors.As(err, &rpcError) {
-			t.Fatal("额度不足错误不应被当成上游 RPCError（不实现 Unwrap）")
-		}
-		if elapsed > time.Second {
-			t.Fatalf("用时 %s，期望不退避、立即返回", elapsed)
-		}
-		for _, fragment := range []string{
-			"额度 429，换号重试（只用已启动的 Worker）| 额度失败=1/2",
-			"额度 429，换号重试（只用已启动的 Worker）| 额度失败=2/2",
-			"Ultra 主用模型额度不足，立即返回 429 | 原因=额度失败已达换号上限 | 额度失败=3 | 总耗时=",
-		} {
-			if !progressLogged(service, fragment) {
-				t.Fatalf("请求进度应写明 %q", fragment)
+		synctest.Test(t, func(t *testing.T) {
+			upstream := &ultraPrimaryUpstream{allQuota: true, latency: ultraUpstreamLatency}
+			service, pool := primaryBusyService(t, upstream, accounts...)
+			markUltra(t, pool, accounts...)
+			setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+			_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-quota", "")
+			var quota *aistudio.PrimaryQuotaError
+			if !errors.As(err, &quota) {
+				t.Fatalf("err=%v，期望额度不足", err)
 			}
-		}
-		if count := service.requests.count(); count != 0 {
-			t.Fatalf("请求结束后仍有 %d 个活动请求", count)
-		}
-		assertNoBusyAccounts(t, pool)
+			calls := upstream.called()
+			if len(calls) != primaryQuotaSwitchLimit+1 {
+				t.Fatalf("上游调用 = %v，期望 %d 次", calls, primaryQuotaSwitchLimit+1)
+			}
+			if quota.Reason != primaryQuotaReasonLimit || quota.QuotaHits != 3 || quota.Pool != aistudio.PoolScopeUltra || quota.ModelID != testRuntimeModel {
+				t.Fatalf("额度不足错误 = %+v", quota)
+			}
+			if retry := time.Until(quota.RetryAt()); retry != primaryRetryFallback {
+				t.Fatalf("建议重试间隔 = %s（假时钟），期望正好 %s", retry, primaryRetryFallback)
+			}
+			if quota.HTTPStatus() != http.StatusTooManyRequests || quota.ErrorCode() != "rate_limit_exceeded" || quota.Cause == nil {
+				t.Fatalf("公开状态 = %d %s cause=%v", quota.HTTPStatus(), quota.ErrorCode(), quota.Cause)
+			}
+			var rpcError *aistudio.RPCError
+			if errors.As(err, &rpcError) {
+				t.Fatal("额度不足错误不应被当成上游 RPCError（不实现 Unwrap）")
+			}
+			if elapsed != ultraNoWait(calls) {
+				t.Fatalf("用时 %s（假时钟），期望 %s：不退避、立即返回", elapsed, ultraNoWait(calls))
+			}
+			for _, fragment := range []string{
+				"额度 429，换号重试（只用已启动的 Worker）| 额度失败=1/2",
+				"额度 429，换号重试（只用已启动的 Worker）| 额度失败=2/2",
+				"Ultra 主用模型额度不足，立即返回 429 | 原因=额度失败已达换号上限 | 额度失败=3 | 总耗时=",
+			} {
+				if !progressLogged(service, fragment) {
+					t.Fatalf("请求进度应写明 %q", fragment)
+				}
+			}
+			if count := service.requests.count(); count != 0 {
+				t.Fatalf("请求结束后仍有 %d 个活动请求", count)
+			}
+			assertNoBusyAccounts(t, pool)
+		})
 	})
 	for _, test := range []struct {
 		name  string
@@ -810,45 +834,48 @@ func TestUltraPrimaryQuotaSwitchLimit(t *testing.T) {
 		{name: "Ultra 号池的非主用模型", ultra: true, scope: aistudio.PoolScopeUltra},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			upstream := &ultraPrimaryUpstream{allQuota: true}
-			service, pool := primaryBusyService(t, upstream, accounts...)
-			if test.ultra {
-				markUltra(t, pool, accounts...)
-			} else {
-				service.setPrimaryModelSettings([]string{testRuntimeModel}, 10*time.Second, []string{testRuntimeModel}, 10*time.Second)
-			}
-			_, err, elapsed := runScopedPrimaryRequest(t, service, test.scope, "req-quota-all", "")
-			var quota *aistudio.PrimaryQuotaError
-			var rpcError *aistudio.RPCError
-			if !errors.As(err, &quota) || errors.As(err, &rpcError) {
-				t.Fatalf("err=%v，期望按普通号池的换号上限返回额度不足（不是上游 RPCError）", err)
-			}
-			if calls := upstream.called(); len(calls) != normalQuotaSwitchLimit+1 {
-				t.Fatalf("上游调用 = %v，期望 %d 次", calls, normalQuotaSwitchLimit+1)
-			}
-			if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonLimit || quota.QuotaHits != normalQuotaSwitchLimit+1 ||
-				quota.Accounts != normalQuotaSwitchLimit+1 || quota.Pool != test.scope {
-				t.Fatalf("额度不足错误 = %+v", quota)
-			}
-			if retry := time.Until(quota.RetryAt()); retry < 4*time.Second || retry > 6*time.Second {
-				t.Fatalf("建议重试间隔 = %s，期望约 5s", retry)
-			}
-			if elapsed > time.Second {
-				t.Fatalf("用时 %s，期望每日类换号不退避、立即返回", elapsed)
-			}
-			for _, fragment := range []string{
-				"额度 429，换号重试 | 额度失败=1/4",
-				"额度 429，换号重试 | 额度失败=4/4",
-				"换号上限，立即返回 429 | 原因=额度失败已达换号上限 | 额度失败=5 | 限流失败=0 | 尝试账号=5",
-			} {
-				if !progressLogged(service, fragment) {
-					t.Fatalf("请求进度应写明 %q", fragment)
+			synctest.Test(t, func(t *testing.T) {
+				upstream := &ultraPrimaryUpstream{allQuota: true, latency: ultraUpstreamLatency}
+				service, pool := primaryBusyService(t, upstream, accounts...)
+				if test.ultra {
+					markUltra(t, pool, accounts...)
+				} else {
+					service.setPrimaryModelSettings([]string{testRuntimeModel}, 10*time.Second, []string{testRuntimeModel}, 10*time.Second)
 				}
-			}
-			if strings.Contains(err.Error(), "主用模型") || !strings.Contains(err.Error(), "换号重试已达上限") {
-				t.Fatalf("普通号池的额度不足文案 = %q", err.Error())
-			}
-			assertNoBusyAccounts(t, pool)
+				_, err, elapsed := runScopedPrimaryRequest(t, service, test.scope, "req-quota-all", "")
+				var quota *aistudio.PrimaryQuotaError
+				var rpcError *aistudio.RPCError
+				if !errors.As(err, &quota) || errors.As(err, &rpcError) {
+					t.Fatalf("err=%v，期望按普通号池的换号上限返回额度不足（不是上游 RPCError）", err)
+				}
+				calls := upstream.called()
+				if len(calls) != normalQuotaSwitchLimit+1 {
+					t.Fatalf("上游调用 = %v，期望 %d 次", calls, normalQuotaSwitchLimit+1)
+				}
+				if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonLimit || quota.QuotaHits != normalQuotaSwitchLimit+1 ||
+					quota.Accounts != normalQuotaSwitchLimit+1 || quota.Pool != test.scope {
+					t.Fatalf("额度不足错误 = %+v", quota)
+				}
+				if retry := time.Until(quota.RetryAt()); retry != primaryRetryFallback {
+					t.Fatalf("建议重试间隔 = %s（假时钟），期望正好 %s", retry, primaryRetryFallback)
+				}
+				if elapsed != ultraNoWait(calls) {
+					t.Fatalf("用时 %s（假时钟），期望 %s：每日类换号不退避、立即返回", elapsed, ultraNoWait(calls))
+				}
+				for _, fragment := range []string{
+					"额度 429，换号重试 | 额度失败=1/4",
+					"额度 429，换号重试 | 额度失败=4/4",
+					"换号上限，立即返回 429 | 原因=额度失败已达换号上限 | 额度失败=5 | 限流失败=0 | 尝试账号=5",
+				} {
+					if !progressLogged(service, fragment) {
+						t.Fatalf("请求进度应写明 %q", fragment)
+					}
+				}
+				if strings.Contains(err.Error(), "主用模型") || !strings.Contains(err.Error(), "换号重试已达上限") {
+					t.Fatalf("普通号池的额度不足文案 = %q", err.Error())
+				}
+				assertNoBusyAccounts(t, pool)
+			})
 		})
 	}
 }
@@ -920,41 +947,46 @@ func TestUltraPrimaryRecoveryReplayCooledSwitches(t *testing.T) {
 
 // TestUltraPrimaryQuotaRemainingNotReady 额度 429 之后号池里剩下能服务该模型的账号都暂时不可调度（需要重新登录），换号上限
 // （可调度账号数，不看模型）却还没用完：选号得到 AccountsNotReadyError 时按“没有其他可换的账号”返回额度不足（429，Retry-After 约 5s），
-// 不以上一次不带 Retry-After 的上游额度 429 结束
+// 不以上一次不带 Retry-After 的上游额度 429 结束。在 synctest 气泡里按假时钟走：“立即返回”原先按墙钟要求整个请求用时不超过 1s，
+// 请求途中一次 1s 的调度、GC 或写盘停顿就失败（第一次上游调用前停顿 1s，改前次次失败）；气泡里停顿不计入用时，用时正好是两次
+// 上游调用的假耗时（见 ultraNoWait），建议重试间隔正好 5s
 func TestUltraPrimaryQuotaRemainingNotReady(t *testing.T) {
-	accounts := ultraTestIDs(4)
-	upstream := &ultraPrimaryUpstream{quota: map[string]bool{accounts[0]: true, accounts[1]: true}}
-	service, pool := primaryBusyService(t, upstream, accounts...)
-	markUltra(t, pool, accounts[0], accounts[1], accounts[3])
-	// 第三个账号是 Ultra 账号、就绪，但目录里没有这个模型：计入换号上限，却不是候选
-	if err := pool.SetCatalog(accounts[2], aistudio.BenefitTierUltra, []aistudio.Model{{
-		ID: drainProModel, Methods: []string{"generateContent", "countTokens"}, Capabilities: map[string]bool{"chat_model": true},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	// 第四个账号能服务这个模型，但需要重新登录：选号的无账户错误为 AccountsNotReadyError
-	if err := pool.MarkAuthRequired(accounts[3], "Cookie 失效"); err != nil {
-		t.Fatal(err)
-	}
-	setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-	_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-not-ready", "")
-	var quota *aistudio.PrimaryQuotaError
-	if !errors.As(err, &quota) || quota.Reason != primaryQuotaReasonNoOther || quota.QuotaHits != 2 {
-		t.Fatalf("err=%v，期望额度不足（没有其他可换的账号）", err)
-	}
-	if retry := time.Until(quota.RetryAt()); retry < 4*time.Second || retry > 6*time.Second {
-		t.Fatalf("建议重试间隔 = %s，期望约 5s", retry)
-	}
-	if calls := upstream.called(); len(calls) != 2 || slices.Contains(calls, accounts[2]) || slices.Contains(calls, accounts[3]) {
-		t.Fatalf("上游调用 = %v，期望只有前两个账号", calls)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("用时 %s，期望立即返回", elapsed)
-	}
-	if !progressLogged(service, "Ultra 主用模型额度不足，立即返回 429 | 原因=没有其他可换的账号 | 额度失败=2") {
-		t.Fatal("请求进度应写明没有其他可换的账号")
-	}
-	assertNoBusyAccounts(t, pool)
+	synctest.Test(t, func(t *testing.T) {
+		accounts := ultraTestIDs(4)
+		upstream := &ultraPrimaryUpstream{quota: map[string]bool{accounts[0]: true, accounts[1]: true}, latency: ultraUpstreamLatency}
+		service, pool := primaryBusyService(t, upstream, accounts...)
+		markUltra(t, pool, accounts[0], accounts[1], accounts[3])
+		// 第三个账号是 Ultra 账号、就绪，但目录里没有这个模型：计入换号上限，却不是候选
+		if err := pool.SetCatalog(accounts[2], aistudio.BenefitTierUltra, []aistudio.Model{{
+			ID: drainProModel, Methods: []string{"generateContent", "countTokens"}, Capabilities: map[string]bool{"chat_model": true},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		// 第四个账号能服务这个模型，但需要重新登录：选号的无账户错误为 AccountsNotReadyError
+		if err := pool.MarkAuthRequired(accounts[3], "Cookie 失效"); err != nil {
+			t.Fatal(err)
+		}
+		setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+		_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-not-ready", "")
+		var quota *aistudio.PrimaryQuotaError
+		if !errors.As(err, &quota) || quota.Reason != primaryQuotaReasonNoOther || quota.QuotaHits != 2 {
+			t.Fatalf("err=%v，期望额度不足（没有其他可换的账号）", err)
+		}
+		if retry := time.Until(quota.RetryAt()); retry != primaryRetryFallback {
+			t.Fatalf("建议重试间隔 = %s（假时钟），期望正好 %s", retry, primaryRetryFallback)
+		}
+		calls := upstream.called()
+		if len(calls) != 2 || slices.Contains(calls, accounts[2]) || slices.Contains(calls, accounts[3]) {
+			t.Fatalf("上游调用 = %v，期望只有前两个账号", calls)
+		}
+		if elapsed != ultraNoWait(calls) {
+			t.Fatalf("用时 %s（假时钟），期望 %s：立即返回", elapsed, ultraNoWait(calls))
+		}
+		if !progressLogged(service, "Ultra 主用模型额度不足，立即返回 429 | 原因=没有其他可换的账号 | 额度失败=2") {
+			t.Fatal("请求进度应写明没有其他可换的账号")
+		}
+		assertNoBusyAccounts(t, pool)
+	})
 }
 
 // ultraColdStartService 返回浏览器后端的生成服务：两个 Ultra 账号，A 已有驻留 Worker，B 是没冷却的备用账号，extra 为排在 B 之后的
@@ -1041,59 +1073,66 @@ func TestUltraPrimaryQuotaNoColdStart(t *testing.T) {
 }
 
 // TestUltraPrimaryWarmOnlySelection 只用已启动 Worker 的选号：没有热候选时不现场冷启动，立即返回没有立即可用的账号并发起后台扩容；
-// 热 Worker 都忙时照常排队、受排队预算限制；标记只作用于带它的那次选号
+// 热 Worker 都忙时照常排队、受排队预算限制；标记只作用于带它的那次选号。在 synctest 气泡里按假时钟走：“立即返回”原先按墙钟要求
+// 第二次选号用时不超过 200ms，选号途中一次超过 200ms 的调度或 GC 停顿就失败（第二次选号入口停顿 350ms，改前次次失败）；
+// 气泡里停顿不计入用时，立即返回的用时正好为 0，排队到预算用完的用时正好是 400ms 的排队上限
 func TestUltraPrimaryWarmOnlySelection(t *testing.T) {
-	service, launched := ultraColdStartService(t, &ultraPrimaryUpstream{}, 300*time.Millisecond)
-	setUltraPrimaryModels(service, []string{testRuntimeModel}, 400*time.Millisecond)
-	ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), 10*time.Second)
-	defer cancel()
-	selection := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent", Pool: aistudio.PoolScopeUltra}
-	budgetCtx := func() context.Context {
-		return withLeaseWaitBudget(ctx, service.primaryBudget(testRuntimeModel, aistudio.PoolScopeUltra))
-	}
-	// A 忙碌：热 Worker 都忙，排队到预算用完后按号池繁忙返回，不冷启动 B
-	release := holdLease(t, service.pool, primaryTestA)
-	startedAt := time.Now()
-	lease, err := service.acquireWarmLease(withoutColdStart(budgetCtx()), selection)
-	var busy *aistudio.CapacityBusyError
-	if lease != nil || !errors.As(err, &busy) || time.Since(startedAt) < 400*time.Millisecond {
-		t.Fatalf("热 Worker 忙碌时 lease=%v err=%v 用时 %s，期望排队到预算用完", lease, err, time.Since(startedAt))
-	}
-	select {
-	case accountID := <-launched:
-		t.Fatalf("热 Worker 忙碌时不应启动备用账号，实际启动了 %s", accountID)
-	default:
-	}
-	release()
-	// 排除 A：没有热候选，只剩备用账号 B，立即返回并发起后台扩容
-	excluded := selection
-	excluded.ExcludedAccountIDs = []string{primaryTestA}
-	startedAt = time.Now()
-	lease, err = service.acquireWarmLease(withoutColdStart(budgetCtx()), excluded)
-	var noImmediate *noImmediateLeaseError
-	if lease != nil || !errors.As(err, &noImmediate) || noImmediate.reason != primaryQuotaReasonNoWarm || time.Since(startedAt) > 200*time.Millisecond {
-		t.Fatalf("只剩备用账号时 lease=%v err=%v 用时 %s，期望立即返回没有已启动的 Worker", lease, err, time.Since(startedAt))
-	}
-	select {
-	case accountID := <-launched:
-		if accountID != primaryTestB {
-			t.Fatalf("后台扩容启动了 %s，期望 B", accountID)
+	synctest.Test(t, func(t *testing.T) {
+		const queueWait = 400 * time.Millisecond
+		service, launched := ultraColdStartService(t, &ultraPrimaryUpstream{}, 300*time.Millisecond)
+		setUltraPrimaryModels(service, []string{testRuntimeModel}, queueWait)
+		ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), 10*time.Second)
+		defer cancel()
+		selection := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent", Pool: aistudio.PoolScopeUltra}
+		budgetCtx := func() context.Context {
+			return withLeaseWaitBudget(ctx, service.primaryBudget(testRuntimeModel, aistudio.PoolScopeUltra))
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("应为 B 发起后台扩容")
-	}
-	// 后台扩容完成后 B 是已启动的 Worker，再选号直接取得
-	if !waitUntil(3*time.Second, func() bool { return slices.Contains(service.workers.ReadyWarmAccountIDs(), primaryTestB) }) {
-		t.Fatal("后台扩容应让 B 就绪")
-	}
-	lease, err = service.acquireWarmLease(withoutColdStart(budgetCtx()), excluded)
-	if err != nil || lease.Account().ID != primaryTestB {
-		t.Fatalf("B 就绪后应取得 B：lease=%v err=%v", lease, err)
-	}
-	_ = lease.Release()
-	if coldStartBlocked(ctx) || coldStartBlocked(budgetCtx()) {
-		t.Fatal("标记不应出现在没有加它的 context 上")
-	}
+		// A 忙碌：热 Worker 都忙，排队到预算用完后按号池繁忙返回，不冷启动 B
+		release := holdLease(t, service.pool, primaryTestA)
+		startedAt := time.Now()
+		lease, err := service.acquireWarmLease(withoutColdStart(budgetCtx()), selection)
+		elapsed := time.Since(startedAt)
+		var busy *aistudio.CapacityBusyError
+		if lease != nil || !errors.As(err, &busy) || elapsed != queueWait {
+			t.Fatalf("热 Worker 忙碌时 lease=%v err=%v 用时 %s（假时钟），期望排队到 %s 的预算用完", lease, err, elapsed, queueWait)
+		}
+		select {
+		case accountID := <-launched:
+			t.Fatalf("热 Worker 忙碌时不应启动备用账号，实际启动了 %s", accountID)
+		default:
+		}
+		release()
+		// 排除 A：没有热候选，只剩备用账号 B，立即返回并发起后台扩容
+		excluded := selection
+		excluded.ExcludedAccountIDs = []string{primaryTestA}
+		startedAt = time.Now()
+		lease, err = service.acquireWarmLease(withoutColdStart(budgetCtx()), excluded)
+		elapsed = time.Since(startedAt)
+		var noImmediate *noImmediateLeaseError
+		if lease != nil || !errors.As(err, &noImmediate) || noImmediate.reason != primaryQuotaReasonNoWarm || elapsed != 0 {
+			t.Fatalf("只剩备用账号时 lease=%v err=%v 用时 %s（假时钟），期望立即返回没有已启动的 Worker", lease, err, elapsed)
+		}
+		select {
+		case accountID := <-launched:
+			if accountID != primaryTestB {
+				t.Fatalf("后台扩容启动了 %s，期望 B", accountID)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("应为 B 发起后台扩容")
+		}
+		// 后台扩容完成后 B 是已启动的 Worker，再选号直接取得
+		if !waitUntil(3*time.Second, func() bool { return slices.Contains(service.workers.ReadyWarmAccountIDs(), primaryTestB) }) {
+			t.Fatal("后台扩容应让 B 就绪")
+		}
+		lease, err = service.acquireWarmLease(withoutColdStart(budgetCtx()), excluded)
+		if err != nil || lease.Account().ID != primaryTestB {
+			t.Fatalf("B 就绪后应取得 B：lease=%v err=%v", lease, err)
+		}
+		_ = lease.Release()
+		if coldStartBlocked(ctx) || coldStartBlocked(budgetCtx()) {
+			t.Fatal("标记不应出现在没有加它的 context 上")
+		}
+	})
 }
 
 // TestUltraPrimaryStreamHoldDuringColdStart Ultra 主用模型的流式请求第一次尝试现场冷启动备用账号：启动期间写出响应头前的等待一直保持
@@ -1258,58 +1297,63 @@ func TestUltraPrimaryStreamedQuotaAfterColdStart(t *testing.T) {
 }
 
 // TestUltraPrimaryPlaygroundFirstFallsBack 降级判定的 Playground 优先选号在 Playground 候选全部冷却（不到一分钟）时立即返回全部冷却，
-// 调用方照原逻辑改为不限通道选号，在同一账号的 Build 通道完成，不对外返回 429
+// 调用方照原逻辑改为不限通道选号，在同一账号的 Build 通道完成，不对外返回 429。在 synctest 气泡里按假时钟走：“立即返回”原先按墙钟
+// 要求选号用时不超过 200ms，选号途中一次超过 200ms 的调度或 GC 停顿就失败（选号入口停顿 350ms，改前次次失败）；气泡里停顿不计入用时，
+// 选号用时正好为 0，经 Generate 在 Build 通道完成的用时正好是一次上游调用的假耗时（原先按墙钟只要求不超过 3s）
 func TestUltraPrimaryPlaygroundFirstFallsBack(t *testing.T) {
-	upstream := &ultraPrimaryUpstream{}
-	service, pool := primaryBusyService(t, upstream, primaryTestA)
-	pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
-	markUltra(t, pool, primaryTestA)
-	if err := pool.SetBuildCatalog(primaryTestA, []aistudio.Model{{
-		ID: testRuntimeModel, Methods: []string{"generateContent", "countTokens"}, Capabilities: map[string]bool{"chat_model": true},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-	// 只冷却 Playground 通道（冷却键为模型名），Build 通道照常可用
-	coolModelFor(t, pool, primaryTestA, testRuntimeModel, 20*time.Second)
-	guard := config.DefaultDowngradeGuard()
-	guard.Enabled, guard.Models = true, []string{testRuntimeModel}
-	service.setDowngradeGuard(guard)
-	service.state.Store(serviceRunning)
-	service.dataContext = service.lifecycle
-	ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), 10*time.Second)
-	defer cancel()
-	// 选号本身：Playground 优先在冷却不到一分钟时也立即返回全部冷却，调用方据此改为不限通道选号
-	playground := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent", Pool: aistudio.PoolScopeUltra, PlaygroundFirst: true}
-	startedAt := time.Now()
-	_, err := service.acquireWarmLease(withLeaseWaitBudget(ctx, service.primaryBudget(testRuntimeModel, aistudio.PoolScopeUltra)), playground)
-	if !playgroundUnavailable(err) || time.Since(startedAt) > 200*time.Millisecond {
-		t.Fatalf("Playground 优先选号 err=%v 用时 %s，期望立即返回全部冷却", err, time.Since(startedAt))
-	}
-	request := aistudio.GenerateRequest{
-		ID: "req-ultra-playground-first", Model: testRuntimeModel,
-		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
-	}
-	startedAt = time.Now()
-	events, err := service.Generate(ctx, request)
-	if err != nil {
-		t.Fatalf("Generate err=%v，期望改为不限通道选号后完成", err)
-	}
-	var text string
-	for event := range events {
-		switch event.Kind {
-		case aistudio.EventText:
-			text += event.Text
-		case aistudio.EventError:
-			t.Fatalf("不应以错误结束: %v", event.Err)
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &ultraPrimaryUpstream{latency: ultraUpstreamLatency}
+		service, pool := primaryBusyService(t, upstream, primaryTestA)
+		pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
+		markUltra(t, pool, primaryTestA)
+		if err := pool.SetBuildCatalog(primaryTestA, []aistudio.Model{{
+			ID: testRuntimeModel, Methods: []string{"generateContent", "countTokens"}, Capabilities: map[string]bool{"chat_model": true},
+		}}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if text != "hello" || time.Since(startedAt) > 3*time.Second {
-		t.Fatalf("text=%q 用时 %s，期望在 Build 通道立即完成", text, time.Since(startedAt))
-	}
-	if calls := upstream.called(); !slices.Equal(calls, []string{primaryTestA}) {
-		t.Fatalf("上游调用 = %v", calls)
-	}
+		setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+		// 只冷却 Playground 通道（冷却键为模型名），Build 通道照常可用
+		coolModelFor(t, pool, primaryTestA, testRuntimeModel, 20*time.Second)
+		guard := config.DefaultDowngradeGuard()
+		guard.Enabled, guard.Models = true, []string{testRuntimeModel}
+		service.setDowngradeGuard(guard)
+		service.state.Store(serviceRunning)
+		service.dataContext = service.lifecycle
+		ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), 10*time.Second)
+		defer cancel()
+		// 选号本身：Playground 优先在冷却不到一分钟时也立即返回全部冷却，调用方据此改为不限通道选号
+		playground := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent", Pool: aistudio.PoolScopeUltra, PlaygroundFirst: true}
+		startedAt := time.Now()
+		_, err := service.acquireWarmLease(withLeaseWaitBudget(ctx, service.primaryBudget(testRuntimeModel, aistudio.PoolScopeUltra)), playground)
+		if elapsed := time.Since(startedAt); !playgroundUnavailable(err) || elapsed != 0 {
+			t.Fatalf("Playground 优先选号 err=%v 用时 %s（假时钟），期望立即返回全部冷却", err, elapsed)
+		}
+		request := aistudio.GenerateRequest{
+			ID: "req-ultra-playground-first", Model: testRuntimeModel,
+			Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
+		}
+		startedAt = time.Now()
+		events, err := service.Generate(ctx, request)
+		if err != nil {
+			t.Fatalf("Generate err=%v，期望改为不限通道选号后完成", err)
+		}
+		var text string
+		for event := range events {
+			switch event.Kind {
+			case aistudio.EventText:
+				text += event.Text
+			case aistudio.EventError:
+				t.Fatalf("不应以错误结束: %v", event.Err)
+			}
+		}
+		calls := upstream.called()
+		if elapsed := time.Since(startedAt); text != "hello" || elapsed != ultraNoWait(calls) {
+			t.Fatalf("text=%q 用时 %s（假时钟，立即完成时为 %s），期望在 Build 通道立即完成", text, elapsed, ultraNoWait(calls))
+		}
+		if !slices.Equal(calls, []string{primaryTestA}) {
+			t.Fatalf("上游调用 = %v", calls)
+		}
+	})
 }
 
 // TestUltraPrimaryInputLimitNotQuota 以 429 返回的输入超限不算额度失败：按 400 的原错误结束，不换号、不按额度不足返回
@@ -1363,15 +1407,18 @@ func TestUltraPrimaryFileBoundCopiesFiles(t *testing.T) {
 }
 
 // TestUltraPrimaryAccountCoolingDownCounts 租约账号在发出前进入冷却（ErrAccountCoolingDown，请求没有发到上游）：
-// 任何模型都按已冷却处理，不计入连续失败上限、不退避；Ultra 主用模型只在拦下它的冷却剩余不少于 rotationMinRemaining 时记一次每日类额度失败
+// 任何模型都按已冷却处理，不计入连续失败上限、不退避；Ultra 主用模型只在拦下它的冷却剩余不少于 rotationMinRemaining 时记一次每日类额度失败。
+// 各子测试在 synctest 气泡里按假时钟走：“不退避”原先按墙钟要求整个请求用时不超过 400ms（一般失败的退避为 200ms + 400ms），
+// 3～6 次尝试途中（写盘、写日志、选号）一次超过 400ms 的调度或 GC 停顿就失败（第一次上游调用前停顿 1s，改前三个子测试次次失败）；
+// 气泡里停顿不计入用时，用时正好是各次上游调用的假耗时（见 ultraNoWait），长冷却计数的建议重试间隔正好 5s（原先按墙钟只留 ±1s）
 func TestUltraPrimaryAccountCoolingDownCounts(t *testing.T) {
-	// coolingUpstream 让每个账号都返回裸哨兵
+	// coolingUpstream 让每个账号都返回裸哨兵（每次调用有 ultraUpstreamLatency 的假耗时）
 	coolingUpstream := func(accounts []string) *ultraPrimaryUpstream {
 		cooling := make(map[string]bool, len(accounts))
 		for _, accountID := range accounts {
 			cooling[accountID] = true
 		}
-		return &ultraPrimaryUpstream{coolingDown: cooling}
+		return &ultraPrimaryUpstream{coolingDown: cooling, latency: ultraUpstreamLatency}
 	}
 	// coolBeforeBlocked 让账号返回裸哨兵前先写入 cooldown 时长的全局冷却（模拟同账号别的请求刚遇到额度 429）
 	coolBeforeBlocked := func(upstream *ultraPrimaryUpstream, pool *aistudio.AccountPool, cooldown time.Duration) {
@@ -1380,78 +1427,87 @@ func TestUltraPrimaryAccountCoolingDownCounts(t *testing.T) {
 		}
 	}
 	t.Run("Ultra 主用模型长冷却计数", func(t *testing.T) {
-		accounts := ultraTestIDs(4)
-		upstream := coolingUpstream(accounts)
-		service, pool := primaryBusyService(t, upstream, accounts...)
-		coolBeforeBlocked(upstream, pool, 2*time.Hour)
-		markUltra(t, pool, accounts...)
-		setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-		_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-cooling-long", "")
-		var quota *aistudio.PrimaryQuotaError
-		if !errors.As(err, &quota) || quota.Reason != primaryQuotaReasonLimit || quota.QuotaHits != 3 || quota.RateHits != 0 ||
-			!errors.Is(quota.Cause, aistudio.ErrAccountCoolingDown) {
-			t.Fatalf("err=%v，期望每日类额度失败达到换号上限", err)
-		}
-		if got := upstream.called(); len(got) != primaryQuotaSwitchLimit+1 {
-			t.Fatalf("上游调用 = %v，期望 3 次", got)
-		}
-		// 裸哨兵没有恢复时间：建议重试取 5s
-		if retry := time.Until(quota.RetryAt()); retry < 4*time.Second || retry > 6*time.Second {
-			t.Fatalf("建议重试间隔 = %s，期望约 5s", retry)
-		}
-		// 一般失败的退避为 200ms + 400ms：不退避时远小于它
-		if elapsed > 400*time.Millisecond {
-			t.Fatalf("用时 %s，期望不退避", elapsed)
-		}
-		if !progressLogged(service, "额度 429，换号重试（只用已启动的 Worker）| 额度失败=1/2 | 类型=发出前已冷却") {
-			t.Fatal("请求进度应写明发出前已冷却记一次每日类额度失败")
-		}
-		assertNoBusyAccounts(t, pool)
+		synctest.Test(t, func(t *testing.T) {
+			accounts := ultraTestIDs(4)
+			upstream := coolingUpstream(accounts)
+			service, pool := primaryBusyService(t, upstream, accounts...)
+			coolBeforeBlocked(upstream, pool, 2*time.Hour)
+			markUltra(t, pool, accounts...)
+			setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+			_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-cooling-long", "")
+			var quota *aistudio.PrimaryQuotaError
+			if !errors.As(err, &quota) || quota.Reason != primaryQuotaReasonLimit || quota.QuotaHits != 3 || quota.RateHits != 0 ||
+				!errors.Is(quota.Cause, aistudio.ErrAccountCoolingDown) {
+				t.Fatalf("err=%v，期望每日类额度失败达到换号上限", err)
+			}
+			got := upstream.called()
+			if len(got) != primaryQuotaSwitchLimit+1 {
+				t.Fatalf("上游调用 = %v，期望 3 次", got)
+			}
+			// 裸哨兵没有恢复时间：建议重试取 5s
+			if retry := time.Until(quota.RetryAt()); retry != primaryRetryFallback {
+				t.Fatalf("建议重试间隔 = %s（假时钟），期望正好 %s", retry, primaryRetryFallback)
+			}
+			// 一般失败的退避为 200ms + 400ms：不退避时用时只有各次上游调用的假耗时
+			if elapsed != ultraNoWait(got) {
+				t.Fatalf("用时 %s（假时钟），期望 %s：不退避", elapsed, ultraNoWait(got))
+			}
+			if !progressLogged(service, "额度 429，换号重试（只用已启动的 Worker）| 额度失败=1/2 | 类型=发出前已冷却") {
+				t.Fatal("请求进度应写明发出前已冷却记一次每日类额度失败")
+			}
+			assertNoBusyAccounts(t, pool)
+		})
 	})
 	t.Run("Ultra 主用模型短冷却不计数", func(t *testing.T) {
-		accounts := ultraTestIDs(4)
-		upstream := coolingUpstream(accounts)
-		service, pool := primaryBusyService(t, upstream, accounts...)
-		coolBeforeBlocked(upstream, pool, 30*time.Second)
-		markUltra(t, pool, accounts...)
-		setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-		_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-cooling-short", "")
-		var quota *aistudio.PrimaryQuotaError
-		if errors.As(err, &quota) || !errors.Is(err, aistudio.ErrAccountCoolingDown) {
-			t.Fatalf("err=%v，期望换号次数用完后以账户已进入冷却结束、不按额度不足结束", err)
-		}
-		if got := upstream.called(); len(got) != len(accounts) {
-			t.Fatalf("上游调用 = %v，期望 4 个账号都试一遍", got)
-		}
-		if elapsed > 400*time.Millisecond {
-			t.Fatalf("用时 %s，期望不退避", elapsed)
-		}
-		if progressLogged(service, "额度 429") || progressLogged(service, "限流 429") {
-			t.Fatal("短冷却的连带拦截不应记额度失败")
-		}
-		assertNoBusyAccounts(t, pool)
+		synctest.Test(t, func(t *testing.T) {
+			accounts := ultraTestIDs(4)
+			upstream := coolingUpstream(accounts)
+			service, pool := primaryBusyService(t, upstream, accounts...)
+			coolBeforeBlocked(upstream, pool, 30*time.Second)
+			markUltra(t, pool, accounts...)
+			setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+			_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-cooling-short", "")
+			var quota *aistudio.PrimaryQuotaError
+			if errors.As(err, &quota) || !errors.Is(err, aistudio.ErrAccountCoolingDown) {
+				t.Fatalf("err=%v，期望换号次数用完后以账户已进入冷却结束、不按额度不足结束", err)
+			}
+			got := upstream.called()
+			if len(got) != len(accounts) {
+				t.Fatalf("上游调用 = %v，期望 4 个账号都试一遍", got)
+			}
+			if elapsed != ultraNoWait(got) {
+				t.Fatalf("用时 %s（假时钟），期望 %s：不退避", elapsed, ultraNoWait(got))
+			}
+			if progressLogged(service, "额度 429") || progressLogged(service, "限流 429") {
+				t.Fatal("短冷却的连带拦截不应记额度失败")
+			}
+			assertNoBusyAccounts(t, pool)
+		})
 	})
 	t.Run("非主用模型不计入连续失败上限", func(t *testing.T) {
-		accounts := ultraTestIDs(6)
-		upstream := coolingUpstream(accounts)
-		service, pool := primaryBusyService(t, upstream, accounts...)
-		markUltra(t, pool, accounts...)
-		_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-other-cooling-down", "")
-		var quota *aistudio.PrimaryQuotaError
-		if errors.As(err, &quota) || !errors.Is(err, aistudio.ErrAccountCoolingDown) {
-			t.Fatalf("非主用模型 err=%v，期望以账户已进入冷却结束", err)
-		}
-		// 6 次超过连续失败上限 generateFailureLimit=5：发出前已冷却不计入
-		if got := upstream.called(); len(got) != len(accounts) {
-			t.Fatalf("上游调用 = %v，期望 6 个账号都试一遍", got)
-		}
-		if elapsed > 400*time.Millisecond {
-			t.Fatalf("用时 %s，期望不退避", elapsed)
-		}
-		if progressLogged(service, "已连续 5 次失败，不再换号") {
-			t.Fatal("发出前已冷却不应计入连续失败上限")
-		}
-		assertNoBusyAccounts(t, pool)
+		synctest.Test(t, func(t *testing.T) {
+			accounts := ultraTestIDs(6)
+			upstream := coolingUpstream(accounts)
+			service, pool := primaryBusyService(t, upstream, accounts...)
+			markUltra(t, pool, accounts...)
+			_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-other-cooling-down", "")
+			var quota *aistudio.PrimaryQuotaError
+			if errors.As(err, &quota) || !errors.Is(err, aistudio.ErrAccountCoolingDown) {
+				t.Fatalf("非主用模型 err=%v，期望以账户已进入冷却结束", err)
+			}
+			// 6 次超过连续失败上限 generateFailureLimit=5：发出前已冷却不计入
+			got := upstream.called()
+			if len(got) != len(accounts) {
+				t.Fatalf("上游调用 = %v，期望 6 个账号都试一遍", got)
+			}
+			if elapsed != ultraNoWait(got) {
+				t.Fatalf("用时 %s（假时钟），期望 %s：不退避", elapsed, ultraNoWait(got))
+			}
+			if progressLogged(service, "已连续 5 次失败，不再换号") {
+				t.Fatal("发出前已冷却不应计入连续失败上限")
+			}
+			assertNoBusyAccounts(t, pool)
+		})
 	})
 }
 
@@ -1483,51 +1539,55 @@ func TestPrimaryQuotaClassOf(t *testing.T) {
 }
 
 // TestUltraPrimaryMinuteQuotaWiderLimit 8 个热账号都返回分钟限额 429：限流类另有更宽的换号上限，6 次后按限流失败已达换号上限结束
-// （Retry-After 为本请求遇到的限流冷却中最早的恢复，约 50s），每个试过的账号整个冷却，不退避
+// （Retry-After 为本请求遇到的限流冷却中最早的恢复，约 50s），每个试过的账号整个冷却，不退避。在 synctest 气泡里按假时钟走：
+// “不退避”原先按墙钟要求整个请求用时不超过 1s，请求途中一次 1s 的调度、GC 或写盘停顿就失败（第一次上游调用前停顿 1s，改前次次失败，
+// 350ms 时通过）；气泡里停顿不计入用时，用时正好是 6 次上游调用的假耗时（见 ultraNoWait）
 func TestUltraPrimaryMinuteQuotaWiderLimit(t *testing.T) {
-	accounts := ultraTestIDs(8)
-	windowStart := time.Now().Add(-10 * time.Second)
-	upstream := &ultraPrimaryUpstream{
-		allQuota: true, quotaErr: func(string) error { return globalMinuteQuotaError(windowStart) },
-	}
-	service, pool := primaryBusyService(t, upstream, accounts...)
-	markUltra(t, pool, accounts...)
-	setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-	_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-minute", "")
-	var quota *aistudio.PrimaryQuotaError
-	if !errors.As(err, &quota) || quota.Reason != primaryQuotaReasonRateLimit || quota.RateHits != primaryRateLimitSwitchLimit+1 || quota.QuotaHits != 0 {
-		t.Fatalf("err=%v，期望限流失败已达换号上限", err)
-	}
-	calls := upstream.called()
-	if len(calls) != primaryRateLimitSwitchLimit+1 {
-		t.Fatalf("上游调用 = %v，期望 %d 次", calls, primaryRateLimitSwitchLimit+1)
-	}
-	// window_start_time 只到秒：窗口结束为取整后的窗口开始加 1 分钟，距现在 49 到 50 秒之间（减去请求用时），按它精确比较
-	if want := time.Unix(windowStart.Unix(), 0).Add(time.Minute); !quota.RetryAt().Equal(want) {
-		t.Fatalf("建议重试时间 = %s（%s 后），期望分钟窗口结束 %s", quota.RetryAt(), time.Until(quota.RetryAt()), want)
-	}
-	// 一般失败的退避为 200ms + 400ms + 800ms + …：不退避时远小于它
-	if elapsed > time.Second {
-		t.Fatalf("用时 %s，期望不退避", elapsed)
-	}
-	for _, fragment := range []string{
-		"限流 429，换号重试（只用已启动的 Worker）| 限流失败=1/5 | 类型=分钟限额",
-		"限流失败=5/5",
-		"Ultra 主用模型额度不足，立即返回 429 | 原因=限流失败已达换号上限 | 额度失败=0 | 限流失败=6 | 总耗时=",
-	} {
-		if !progressLogged(service, fragment) {
-			t.Fatalf("请求进度应写明 %q", fragment)
+	synctest.Test(t, func(t *testing.T) {
+		accounts := ultraTestIDs(8)
+		windowStart := time.Now().Add(-10 * time.Second)
+		upstream := &ultraPrimaryUpstream{
+			allQuota: true, quotaErr: func(string) error { return globalMinuteQuotaError(windowStart) }, latency: ultraUpstreamLatency,
 		}
-	}
-	for _, accountID := range calls {
-		if !pool.AccountCoolingDown(accountID, "") {
-			t.Fatalf("试过的账号 %s 应整个冷却", accountID)
+		service, pool := primaryBusyService(t, upstream, accounts...)
+		markUltra(t, pool, accounts...)
+		setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+		_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-minute", "")
+		var quota *aistudio.PrimaryQuotaError
+		if !errors.As(err, &quota) || quota.Reason != primaryQuotaReasonRateLimit || quota.RateHits != primaryRateLimitSwitchLimit+1 || quota.QuotaHits != 0 {
+			t.Fatalf("err=%v，期望限流失败已达换号上限", err)
 		}
-	}
-	if !strings.Contains(quota.Error(), "限流失败 6 次") {
-		t.Fatalf("错误文案 %q 应写明限流失败次数", quota.Error())
-	}
-	assertNoBusyAccounts(t, pool)
+		calls := upstream.called()
+		if len(calls) != primaryRateLimitSwitchLimit+1 {
+			t.Fatalf("上游调用 = %v，期望 %d 次", calls, primaryRateLimitSwitchLimit+1)
+		}
+		// window_start_time 只到秒：窗口结束为取整后的窗口开始加 1 分钟，距现在 49 到 50 秒之间（减去请求用时），按它精确比较
+		if want := time.Unix(windowStart.Unix(), 0).Add(time.Minute); !quota.RetryAt().Equal(want) {
+			t.Fatalf("建议重试时间 = %s（%s 后），期望分钟窗口结束 %s", quota.RetryAt(), time.Until(quota.RetryAt()), want)
+		}
+		// 一般失败的退避为 200ms + 400ms + 800ms + …：不退避时用时只有各次上游调用的假耗时
+		if elapsed != ultraNoWait(calls) {
+			t.Fatalf("用时 %s（假时钟），期望 %s：不退避", elapsed, ultraNoWait(calls))
+		}
+		for _, fragment := range []string{
+			"限流 429，换号重试（只用已启动的 Worker）| 限流失败=1/5 | 类型=分钟限额",
+			"限流失败=5/5",
+			"Ultra 主用模型额度不足，立即返回 429 | 原因=限流失败已达换号上限 | 额度失败=0 | 限流失败=6 | 总耗时=",
+		} {
+			if !progressLogged(service, fragment) {
+				t.Fatalf("请求进度应写明 %q", fragment)
+			}
+		}
+		for _, accountID := range calls {
+			if !pool.AccountCoolingDown(accountID, "") {
+				t.Fatalf("试过的账号 %s 应整个冷却", accountID)
+			}
+		}
+		if !strings.Contains(quota.Error(), "限流失败 6 次") {
+			t.Fatalf("错误文案 %q 应写明限流失败次数", quota.Error())
+		}
+		assertNoBusyAccounts(t, pool)
+	})
 }
 
 // TestUltraPrimaryMixedQuotaClasses 两类额度失败分开计数：前 3 次分钟限额（不到限流类上限）、后 3 次每日限额，
