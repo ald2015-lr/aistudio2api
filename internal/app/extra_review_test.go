@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -203,36 +204,41 @@ func TestExtraLaunchStopsWithService(t *testing.T) {
 }
 
 // TestExtraOwnBusyStaysInMain 本路由自己的补充池 Worker 在忙（1 秒后空出）、另有一个没冷却的冷备用号：额度 429 之后只用已启动 Worker 的选号
-// 与补充池关闭时一样按账号全部忙碌等它，不按“额度 429 后没有已启动的 Worker”立即返回；排队快照的热忙碌数不把它与补充池忙碌重复计
+// 与补充池关闭时一样按账号全部忙碌等它，不按“额度 429 后没有已启动的 Worker”立即返回；排队快照的热忙碌数不把它与补充池忙碌重复计。
+// 在 synctest 气泡里按假时钟走：释放协程的 1 秒 sleep 与 startedAt 从同一假时刻起算，账户正好在开始选号 1 秒后空出，用时下限收紧为 1 秒。
+// 原先按墙钟计，释放协程开始 sleep 到记下 startedAt 之间停顿超过 200ms 时，剩下的占用不到 800ms，用时检查失败（停顿超过 1 秒时
+// 账户已经空出，选号直接取得它），CI 上会偶发失败
 func TestExtraOwnBusyStaysInMain(t *testing.T) {
-	own, standby := "ownbusy-normal-a@example.com", "ownbusy-normal-b@example.com"
-	env := newBorrowEnv(t, []string{own, standby}, nil, nil, 1, 2)
-	env.cool(t, own)
-	env.lend(t, own)
-	release := occupy(t, env.pool, own)
-	go func() {
-		time.Sleep(time.Second)
-		release()
-	}()
-	ctx := withoutColdStart(aistudio.ContextWithPoolScope(env.ctx, aistudio.PoolScopeNormal))
-	startedAt := time.Now()
-	account, err := env.acquire(t, ctx, testRuntimeModel, 10*time.Second)
-	if err != nil || account != own {
-		t.Fatalf("选号得到 %q、错误 %v，期望等本路由的补充池 Worker 空出后取到 %s", account, err, own)
-	}
-	if elapsed := time.Since(startedAt); elapsed < 800*time.Millisecond {
-		t.Fatalf("用了 %s，应等到它空出", elapsed)
-	}
-	if got := env.launches(); slices.Contains(got, standby) {
-		t.Fatalf("只用已启动 Worker 的选号不应冷启动：%v", got)
-	}
-	// 排队快照：忙碌的 L 留在主分组里，热忙碌数按不含 L 的主分组写，只计在补充池忙碌里
-	run := &extraRun{active: true, hotDone: true, mainBusy: 0, hot: aistudio.AccountCandidateGroups{WarmBusy: []string{own}}}
-	snapshot := queueSnapshot{warmBusy: 1}
-	run.annotate(&snapshot)
-	if text := snapshot.text(time.Now()); snapshot.warmBusy != 0 || snapshot.extraBusy != 1 || !strings.Contains(text, "补充池忙碌=1") {
-		t.Fatalf("排队快照 = %q（热忙碌 %d、补充池忙碌 %d），期望热忙碌 0、补充池忙碌 1", text, snapshot.warmBusy, snapshot.extraBusy)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		own, standby := "ownbusy-normal-a@example.com", "ownbusy-normal-b@example.com"
+		env := newBorrowEnv(t, []string{own, standby}, nil, nil, 1, 2)
+		env.cool(t, own)
+		env.lend(t, own)
+		release := occupy(t, env.pool, own)
+		go func() {
+			time.Sleep(time.Second)
+			release()
+		}()
+		ctx := withoutColdStart(aistudio.ContextWithPoolScope(env.ctx, aistudio.PoolScopeNormal))
+		startedAt := time.Now()
+		account, err := env.acquire(t, ctx, testRuntimeModel, 10*time.Second)
+		if err != nil || account != own {
+			t.Fatalf("选号得到 %q、错误 %v，期望等本路由的补充池 Worker 空出后取到 %s", account, err, own)
+		}
+		if elapsed := time.Since(startedAt); elapsed < time.Second {
+			t.Fatalf("用了 %s，应等到它在 1 秒后空出", elapsed)
+		}
+		if got := env.launches(); slices.Contains(got, standby) {
+			t.Fatalf("只用已启动 Worker 的选号不应冷启动：%v", got)
+		}
+		// 排队快照：忙碌的 L 留在主分组里，热忙碌数按不含 L 的主分组写，只计在补充池忙碌里
+		run := &extraRun{active: true, hotDone: true, mainBusy: 0, hot: aistudio.AccountCandidateGroups{WarmBusy: []string{own}}}
+		snapshot := queueSnapshot{warmBusy: 1}
+		run.annotate(&snapshot)
+		if text := snapshot.text(time.Now()); snapshot.warmBusy != 0 || snapshot.extraBusy != 1 || !strings.Contains(text, "补充池忙碌=1") {
+			t.Fatalf("排队快照 = %q（热忙碌 %d、补充池忙碌 %d），期望热忙碌 0、补充池忙碌 1", text, snapshot.warmBusy, snapshot.extraBusy)
+		}
+	})
 }
 
 // TestExtraOwnReplayCountsInExtra 本路由借来的账户（默认地址的 Free 成员）发送时 Worker 失败、重建后在原账号重放：按留存口径仍是成员，

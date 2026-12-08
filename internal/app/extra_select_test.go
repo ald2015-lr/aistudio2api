@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -547,6 +548,10 @@ func TestExtraOverflowTriggers(t *testing.T) {
 //   - 跨号池：/ultra 请求 argon，Ultra 号池全部冷却，补充池里跨号池借来的 Pro 成员空闲时借到；它在忙时立即按全部冷却返回 429，不为补充池等待；
 //   - 本路由：/pro 请求 argon，能跑它的只有 /pro 自己的 Pro 成员（补充池 Worker），它在忙、1 秒后空出：忙碌的 L 留在主分组里，与补充池关闭时
 //     一样按账号全部忙碌等它（不立即返回 429）
+//
+// 本路由的子测试在 synctest 气泡里按假时钟走：释放协程的 1 秒 sleep 与 startedAt 从同一假时刻起算，用时下限收紧为 1 秒。原先按墙钟计，
+// 释放协程开始 sleep 到记下 startedAt 之间停顿超过 200ms 时，剩下的占用不到 800ms，用时检查失败，CI 上会偶发失败。跨号池的子测试
+// 只有不超过 3 秒的用时上限（快速失败只用几毫秒），1 秒以内的停顿打不破它，仍按墙钟走
 func TestExtraFailFastPreserved(t *testing.T) {
 	t.Run("跨号池不为补充池等待", func(t *testing.T) {
 		cooled, lent := "failfast-ultra@example.com", "failfast-pro-b@example.com"
@@ -572,26 +577,28 @@ func TestExtraFailFastPreserved(t *testing.T) {
 		}
 	})
 	t.Run("本路由的忙碌 Worker 照常等待", func(t *testing.T) {
-		cooled, own := "failfast-pro-a@example.com", "failfast-pro-own@example.com"
-		env := newBorrowEnv(t, nil, nil, []string{cooled, own}, 1, 2)
-		env.service.setPrimaryModelSettings(nil, 0, []string{borrowPaidModel}, 10*time.Second)
-		env.promote(t, cooled)
-		coolModelFor(t, env.pool, cooled, borrowPaidModel, 2*time.Hour)
-		env.cool(t, own)
-		env.lend(t, own)
-		release := occupy(t, env.pool, own)
-		go func() {
-			time.Sleep(time.Second)
-			release()
-		}()
-		startedAt := time.Now()
-		account, err := env.generate(t, aistudio.PoolScopePro, borrowPaidModel, 20*time.Second)
-		if err != nil || account != own {
-			t.Fatalf("本路由的补充池 Worker 在忙：服务账户 %q、错误 %v，期望等它空出后由 %s 服务（与补充池关闭时相同）", account, err, own)
-		}
-		if elapsed := time.Since(startedAt); elapsed < 800*time.Millisecond {
-			t.Fatalf("用了 %s，应等到它空出", elapsed)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			cooled, own := "failfast-pro-a@example.com", "failfast-pro-own@example.com"
+			env := newBorrowEnv(t, nil, nil, []string{cooled, own}, 1, 2)
+			env.service.setPrimaryModelSettings(nil, 0, []string{borrowPaidModel}, 10*time.Second)
+			env.promote(t, cooled)
+			coolModelFor(t, env.pool, cooled, borrowPaidModel, 2*time.Hour)
+			env.cool(t, own)
+			env.lend(t, own)
+			release := occupy(t, env.pool, own)
+			go func() {
+				time.Sleep(time.Second)
+				release()
+			}()
+			startedAt := time.Now()
+			account, err := env.generate(t, aistudio.PoolScopePro, borrowPaidModel, 20*time.Second)
+			if err != nil || account != own {
+				t.Fatalf("本路由的补充池 Worker 在忙：服务账户 %q、错误 %v，期望等它空出后由 %s 服务（与补充池关闭时相同）", account, err, own)
+			}
+			if elapsed := time.Since(startedAt); elapsed < time.Second {
+				t.Fatalf("用了 %s，应等到它在 1 秒后空出", elapsed)
+			}
+		})
 	})
 }
 

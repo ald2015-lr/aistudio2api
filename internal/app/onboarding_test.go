@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -144,51 +145,55 @@ func TestOnboardingEnablesVerifiedDisabledAccount(t *testing.T) {
 }
 
 // TestOnboardingSaveDebounced 处理结果合并几秒后写一次 .onboarding.json（原先每处理完一个账户就完整重写一次），
-// flush 与停止处理时立即写出
+// flush 与停止处理时立即写出。合并间隔改为 200ms 之后（包级变量，改写与恢复留在气泡外）在 synctest 气泡里按假时钟走：第一次 finish
+// 排下的合并保存（time.AfterFunc）在 50 次 finish 与“不应立即写文件”的检查之后才到期。原先按墙钟计，第一次 finish 到这项检查之间
+// 停顿超过 200ms 时合并保存已经写出文件（或只写出一部分记录），CI 上会偶发失败
 func TestOnboardingSaveDebounced(t *testing.T) {
 	previous := onboardingSaveDelay
 	onboardingSaveDelay = 200 * time.Millisecond
 	t.Cleanup(func() { onboardingSaveDelay = previous })
-	onboarder := newTestOnboarder(nil, t.TempDir())
-	finish := func(index int) {
-		id := fmt.Sprintf("u%03d@example.com", index)
-		onboarder.mu.Lock()
-		onboarder.processing[id] = &onboardPending{queuedAt: time.Now()}
-		onboarder.mu.Unlock()
-		if result := onboarder.finish(id, onboardVerified, "", false); result != onboardVerified {
-			t.Fatalf("结果 = %q", result)
+	synctest.Test(t, func(t *testing.T) {
+		onboarder := newTestOnboarder(nil, t.TempDir())
+		finish := func(index int) {
+			id := fmt.Sprintf("u%03d@example.com", index)
+			onboarder.mu.Lock()
+			onboarder.processing[id] = &onboardPending{queuedAt: time.Now()}
+			onboarder.mu.Unlock()
+			if result := onboarder.finish(id, onboardVerified, "", false); result != onboardVerified {
+				t.Fatalf("结果 = %q", result)
+			}
 		}
-	}
-	for index := range 50 {
-		finish(index)
-	}
-	if _, err := os.Stat(onboarder.path); !os.IsNotExist(err) {
-		t.Fatal("处理结果不应立即写文件")
-	}
-	waitFor(t, "合并保存", func() bool {
-		_, err := os.Stat(onboarder.path)
-		return err == nil
+		for index := range 50 {
+			finish(index)
+		}
+		if _, err := os.Stat(onboarder.path); !os.IsNotExist(err) {
+			t.Fatal("处理结果不应立即写文件")
+		}
+		waitFor(t, "合并保存", func() bool {
+			_, err := os.Stat(onboarder.path)
+			return err == nil
+		})
+		if records := readOnboardingFile(t, onboarder.path); len(records) != 50 {
+			t.Fatalf("文件中有 %d 条记录，期望 50", len(records))
+		}
+
+		finish(50)
+		onboarder.flush()
+		if records := readOnboardingFile(t, onboarder.path); len(records) != 51 {
+			t.Fatalf("flush 后文件中有 %d 条记录，期望 51", len(records))
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			onboarder.run(ctx)
+		}()
+		finish(51)
+		cancel()
+		<-done
+		if records := readOnboardingFile(t, onboarder.path); len(records) != 52 {
+			t.Fatalf("停止处理后文件中有 %d 条记录，期望 52", len(records))
+		}
 	})
-	if records := readOnboardingFile(t, onboarder.path); len(records) != 50 {
-		t.Fatalf("文件中有 %d 条记录，期望 50", len(records))
-	}
-
-	finish(50)
-	onboarder.flush()
-	if records := readOnboardingFile(t, onboarder.path); len(records) != 51 {
-		t.Fatalf("flush 后文件中有 %d 条记录，期望 51", len(records))
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		onboarder.run(ctx)
-	}()
-	finish(51)
-	cancel()
-	<-done
-	if records := readOnboardingFile(t, onboarder.path); len(records) != 52 {
-		t.Fatalf("停止处理后文件中有 %d 条记录，期望 52", len(records))
-	}
 }

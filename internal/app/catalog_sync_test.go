@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -354,67 +355,74 @@ func startGaps(starts []time.Time) []time.Duration {
 }
 
 // TestCatalogSyncRate 并发不超过上限、两次开始的间隔不小于设定；没有缓存（有缺失、有目录的启用账户不到填充目标）时用填充速率，
-// 否则用常规速率
+// 否则用常规速率。各子测试在 synctest 气泡里按假时钟走：调度器按上次开始的时间（lastStart）控制间隔，任务协程在同一假时刻进到假目录服务
+// 记下开始时间，间隔正好是设定值（并发到上限时更长），检查收紧为不小于设定值。原先按墙钟计、只留 15ms 余量：调度器记下 lastStart 之后、
+// 任务协程记下开始时间之前停顿超过约 15ms（例如 350ms 的调度或 GC 停顿）时，这次记下的开始时间推后，与下一个按时开始的任务挨得很近，
+// CI 上会偶发失败
 func TestCatalogSyncRate(t *testing.T) {
 	t.Run("填充", func(t *testing.T) {
-		ids := make([]string, 10)
-		for index := range ids {
-			ids[index] = fmt.Sprintf("fill-%02d@example.com", index)
-		}
-		env := newSyncTestEnv(t, ids...)
-		env.catalog.delay = 200 * time.Millisecond
-		env.syncer.fillInterval = 40 * time.Millisecond
-		env.syncer.interval = time.Second
-		_, synced, _ := env.start(t)
-		select {
-		case <-synced:
-		case <-time.After(10 * time.Second):
-			t.Fatal("填充没有完成")
-		}
-		env.catalog.mu.Lock()
-		peak, starts := env.catalog.peak, slices.Clone(env.catalog.starts)
-		env.catalog.mu.Unlock()
-		if peak > catalogFillConcurrency || peak < 3 {
-			t.Fatalf("填充期并发峰值 %d，期望 3–%d", peak, catalogFillConcurrency)
-		}
-		for _, gap := range startGaps(starts) {
-			if gap < 40*time.Millisecond-15*time.Millisecond {
-				t.Fatalf("填充期两次开始间隔 %s，小于设定的 40ms", gap)
+		synctest.Test(t, func(t *testing.T) {
+			ids := make([]string, 10)
+			for index := range ids {
+				ids[index] = fmt.Sprintf("fill-%02d@example.com", index)
 			}
-		}
+			env := newSyncTestEnv(t, ids...)
+			env.catalog.delay = 200 * time.Millisecond
+			env.syncer.fillInterval = 40 * time.Millisecond
+			env.syncer.interval = time.Second
+			_, synced, _ := env.start(t)
+			select {
+			case <-synced:
+			case <-time.After(10 * time.Second):
+				t.Fatal("填充没有完成")
+			}
+			env.catalog.mu.Lock()
+			peak, starts := env.catalog.peak, slices.Clone(env.catalog.starts)
+			env.catalog.mu.Unlock()
+			if peak > catalogFillConcurrency || peak < 3 {
+				t.Fatalf("填充期并发峰值 %d，期望 3–%d", peak, catalogFillConcurrency)
+			}
+			for _, gap := range startGaps(starts) {
+				if gap < 40*time.Millisecond {
+					t.Fatalf("填充期两次开始间隔 %s，小于设定的 40ms", gap)
+				}
+			}
+		})
 	})
 	t.Run("常规", func(t *testing.T) {
-		ids := []string{"cached@example.com"}
-		for index := range 5 {
-			ids = append(ids, fmt.Sprintf("regular-%02d@example.com", index))
-		}
-		env := newSyncTestEnv(t, ids...)
-		if err := env.gen.pool.SetCatalog("cached@example.com", aistudio.BenefitTierFree, env.catalog.data.Models()); err != nil {
-			t.Fatal(err)
-		}
-		env.catalog.delay = 150 * time.Millisecond
-		env.syncer.fillTarget = 1
-		env.syncer.interval = 60 * time.Millisecond
-		_, synced, _ := env.start(t)
-		select {
-		case <-synced:
-		case <-time.After(10 * time.Second):
-			t.Fatal("同步没有完成")
-		}
-		env.catalog.mu.Lock()
-		peak, starts := env.catalog.peak, slices.Clone(env.catalog.starts)
-		env.catalog.mu.Unlock()
-		if peak > catalogSyncConcurrency {
-			t.Fatalf("常规并发峰值 %d，超过 %d", peak, catalogSyncConcurrency)
-		}
-		if len(starts) != 5 {
-			t.Fatalf("应同步 5 个缺失账户，实际 %d 次", len(starts))
-		}
-		for _, gap := range startGaps(starts) {
-			if gap < 60*time.Millisecond-15*time.Millisecond {
-				t.Fatalf("常规两次开始间隔 %s，小于设定的 60ms", gap)
+		synctest.Test(t, func(t *testing.T) {
+			ids := []string{"cached@example.com"}
+			for index := range 5 {
+				ids = append(ids, fmt.Sprintf("regular-%02d@example.com", index))
 			}
-		}
+			env := newSyncTestEnv(t, ids...)
+			if err := env.gen.pool.SetCatalog("cached@example.com", aistudio.BenefitTierFree, env.catalog.data.Models()); err != nil {
+				t.Fatal(err)
+			}
+			env.catalog.delay = 150 * time.Millisecond
+			env.syncer.fillTarget = 1
+			env.syncer.interval = 60 * time.Millisecond
+			_, synced, _ := env.start(t)
+			select {
+			case <-synced:
+			case <-time.After(10 * time.Second):
+				t.Fatal("同步没有完成")
+			}
+			env.catalog.mu.Lock()
+			peak, starts := env.catalog.peak, slices.Clone(env.catalog.starts)
+			env.catalog.mu.Unlock()
+			if peak > catalogSyncConcurrency {
+				t.Fatalf("常规并发峰值 %d，超过 %d", peak, catalogSyncConcurrency)
+			}
+			if len(starts) != 5 {
+				t.Fatalf("应同步 5 个缺失账户，实际 %d 次", len(starts))
+			}
+			for _, gap := range startGaps(starts) {
+				if gap < 60*time.Millisecond {
+					t.Fatalf("常规两次开始间隔 %s，小于设定的 60ms", gap)
+				}
+			}
+		})
 	})
 }
 
