@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -129,46 +130,50 @@ const (
 // TestRegenerationVariantAndFirstEventTimeout 因函数调用格式错误重新生成：换了随机后缀（第二次的请求体与第一次后缀不同，原来的后缀不再出现），
 // 并且首事件计时按每次发送重新起算。FIRST_EVENT_TIMEOUT=1.5s，上游每次 800ms 后才出流帧：第一次以函数调用格式错误结束，重新生成那次返回正文。
 // 原先首事件计时从第一次发送算起、重新生成时不重置，第 1.5 秒取消尝试、记成首事件超时并换号，换号后又是同样两次，最后对外 504、
-// 共 4 次上游发送；现在同一账号 2 次发送即交出正文
+// 共 4 次上游发送；现在同一账号 2 次发送即交出正文。在 synctest 气泡里按假时钟走：每次发送的首个流帧一定在发送后 800ms 到达，
+// 离 1.5s 的首事件超时还有 700ms。原先按墙钟计，读上游响应体的协程在等完 800ms 之后、读出流帧之前被挂起超过约 700ms 时
+// 这次尝试按首事件超时取消、换号，CI 上会偶发失败
 func TestRegenerationVariantAndFirstEventTimeout(t *testing.T) {
-	accounts := switchTestIDs(2)
-	transport := newScriptedTransport(func(_ string, call int, _ string) *aistudio.RPCResponse {
-		body := regenTestText
-		if call == 1 {
-			body = regenTestMalformed
+	synctest.Test(t, func(t *testing.T) {
+		accounts := switchTestIDs(2)
+		transport := newScriptedTransport(func(_ string, call int, _ string) *aistudio.RPCResponse {
+			body := regenTestText
+			if call == 1 {
+				body = regenTestMalformed
+			}
+			return playgroundResponse(http.StatusOK, &delayedBody{delay: 800 * time.Millisecond, data: strings.NewReader(body)})
+		})
+		service := regenerationTestService(t, transport, accounts, testRuntimeModel)
+		service.firstEventTimeout.Store(int64(1500 * time.Millisecond))
+		request := aistudio.GenerateRequest{
+			ID: "req-regen-variant", Model: testRuntimeModel,
+			Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "查一下天气"}}}},
 		}
-		return playgroundResponse(http.StatusOK, &delayedBody{delay: 800 * time.Millisecond, data: strings.NewReader(body)})
+		diag := newGenerationDiagnostics(request, "未发送")
+		service.repeatNonce.Store(true)
+		if !service.maybeAddPromptNonce(&request, diag, false) || diag.promptNonce == "" {
+			t.Fatal("应加上随机后缀")
+		}
+		text, finish, err := runRegenerationRequest(t, service, request, diag)
+		if err != nil || text != "hi" || finish != "stop" {
+			t.Fatalf("重新生成后应交出正文：text=%q finish=%q err=%v", text, finish, err)
+		}
+		bodies, order := transport.sent()
+		if len(order) != 2 || order[0] != order[1] {
+			t.Fatalf("应在同一账号发送 2 次（第一次 + 重新生成 1 次），实际发送顺序 %v", order)
+		}
+		first, second := bodies[order[0]][0], bodies[order[0]][1]
+		if !strings.Contains(first, diag.promptNonce) || strings.Contains(second, diag.promptNonce) || first == second {
+			t.Fatal("重新生成的请求体应换一个随机后缀，原来的后缀不再出现")
+		}
+		if !strings.Contains(second, "查一下天气") {
+			t.Fatal("重新生成只换后缀，提示词照旧")
+		}
+		expectProgress(t, service, "同账号重新生成 | 第 1/2 次 | 结束原因=malformed_function_call", "输入=已换随机后缀")
+		if progressLogged(service, "上游首事件超时") {
+			t.Fatal("上游每次都按时返回，重新生成不应被记成首事件超时")
+		}
 	})
-	service := regenerationTestService(t, transport, accounts, testRuntimeModel)
-	service.firstEventTimeout.Store(int64(1500 * time.Millisecond))
-	request := aistudio.GenerateRequest{
-		ID: "req-regen-variant", Model: testRuntimeModel,
-		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "查一下天气"}}}},
-	}
-	diag := newGenerationDiagnostics(request, "未发送")
-	service.repeatNonce.Store(true)
-	if !service.maybeAddPromptNonce(&request, diag, false) || diag.promptNonce == "" {
-		t.Fatal("应加上随机后缀")
-	}
-	text, finish, err := runRegenerationRequest(t, service, request, diag)
-	if err != nil || text != "hi" || finish != "stop" {
-		t.Fatalf("重新生成后应交出正文：text=%q finish=%q err=%v", text, finish, err)
-	}
-	bodies, order := transport.sent()
-	if len(order) != 2 || order[0] != order[1] {
-		t.Fatalf("应在同一账号发送 2 次（第一次 + 重新生成 1 次），实际发送顺序 %v", order)
-	}
-	first, second := bodies[order[0]][0], bodies[order[0]][1]
-	if !strings.Contains(first, diag.promptNonce) || strings.Contains(second, diag.promptNonce) || first == second {
-		t.Fatal("重新生成的请求体应换一个随机后缀，原来的后缀不再出现")
-	}
-	if !strings.Contains(second, "查一下天气") {
-		t.Fatal("重新生成只换后缀，提示词照旧")
-	}
-	expectProgress(t, service, "同账号重新生成 | 第 1/2 次 | 结束原因=malformed_function_call", "输入=已换随机后缀")
-	if progressLogged(service, "上游首事件超时") {
-		t.Fatal("上游每次都按时返回，重新生成不应被记成首事件超时")
-	}
 }
 
 // TestRegenerationSkippedWithoutNonce 没加随机后缀的请求（这里是 REPEAT_PROMPT_NONCE 关闭）以函数调用格式错误结束时不在同账号原样重发，

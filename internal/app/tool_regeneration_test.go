@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -295,7 +296,9 @@ const (
 
 // TestToolHoldOutlivesRequestTimeout 强制调用指定函数、上游持续输出正文、过了比 REQUEST_TIMEOUT 更久才出调用：扣住期间请求上下文退出
 // 首事件前的固定期限、改按上游活动判空闲，流式与非流式都正常返回 200 与调用（扣住的正文在调用之前交出），只发送 1 次；
-// 原先首事件前期限照常计，到期按 504 结束
+// 原先首事件前期限照常计，到期按 504 结束。每个子测试在自己的 synctest 气泡里按假时钟走：上游每 200ms 出一段，相邻两段一定相隔 200ms，
+// 不会碰到 500ms 的扣住期间空闲期限，用时正好是 6 段间隔的 1.2s。原先按墙钟计，读上游响应体的协程在两段之间被挂起超过约 300ms 时
+// 按扣住期间空闲到期、返回 504，CI 上会偶发失败
 func TestToolHoldOutlivesRequestTimeout(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		name := "非流式"
@@ -303,30 +306,32 @@ func TestToolHoldOutlivesRequestTimeout(t *testing.T) {
 			name = "流式"
 		}
 		t.Run(name, func(t *testing.T) {
-			accounts := switchTestIDs(1)
-			transport := newScriptedTransport(func(string, int, string) *aistudio.RPCResponse {
-				chunks := []string{"[[" + toolTestTextFrame("part0")}
-				for index := 1; index < 6; index++ {
-					chunks = append(chunks, ","+toolTestTextFrame(fmt.Sprintf("part%d", index)))
+			synctest.Test(t, func(t *testing.T) {
+				accounts := switchTestIDs(1)
+				transport := newScriptedTransport(func(string, int, string) *aistudio.RPCResponse {
+					chunks := []string{"[[" + toolTestTextFrame("part0")}
+					for index := 1; index < 6; index++ {
+						chunks = append(chunks, ","+toolTestTextFrame(fmt.Sprintf("part%d", index)))
+					}
+					chunks = append(chunks, ","+toolTestCallFrame+","+toolTestStopFrame+"]]")
+					return playgroundResponse(http.StatusOK, newPacedBody(200*time.Millisecond, chunks...))
+				})
+				service := toolRegenerationTestService(t, transport, accounts...)
+				service.timeout.Store(int64(500 * time.Millisecond))
+				startedAt := time.Now()
+				recorder := postToolChat(t, service, stream)
+				body := recorder.Body.String()
+				if recorder.Code != http.StatusOK || !strings.Contains(body, `"Kei_Workflow"`) || !strings.Contains(body, "part5") {
+					t.Fatalf("状态 %d，响应 %s，期望 200、扣住的正文与函数调用", recorder.Code, body)
 				}
-				chunks = append(chunks, ","+toolTestCallFrame+","+toolTestStopFrame+"]]")
-				return playgroundResponse(http.StatusOK, newPacedBody(200*time.Millisecond, chunks...))
+				if elapsed := time.Since(startedAt); elapsed != 6*200*time.Millisecond {
+					t.Fatalf("用时 %s，期望上游持续输出正好 1.2s（假时钟，超过 REQUEST_TIMEOUT）", elapsed)
+				}
+				if _, order := transport.sent(); len(order) != 1 {
+					t.Fatalf("满足约束时只发送 1 次，实际 %v", order)
+				}
+				expectProgress(t, service, "工具约束要求必须调用：正文与思考扣住到调用出现 | 要求=Kei_Workflow | 首个上游事件=")
 			})
-			service := toolRegenerationTestService(t, transport, accounts...)
-			service.timeout.Store(int64(500 * time.Millisecond))
-			startedAt := time.Now()
-			recorder := postToolChat(t, service, stream)
-			body := recorder.Body.String()
-			if recorder.Code != http.StatusOK || !strings.Contains(body, `"Kei_Workflow"`) || !strings.Contains(body, "part5") {
-				t.Fatalf("状态 %d，响应 %s，期望 200、扣住的正文与函数调用", recorder.Code, body)
-			}
-			if elapsed := time.Since(startedAt); elapsed < time.Second {
-				t.Fatalf("用时 %s，期望上游持续输出约 1 秒（超过 REQUEST_TIMEOUT）", elapsed)
-			}
-			if _, order := transport.sent(); len(order) != 1 {
-				t.Fatalf("满足约束时只发送 1 次，实际 %v", order)
-			}
-			expectProgress(t, service, "工具约束要求必须调用：正文与思考扣住到调用出现 | 要求=Kei_Workflow | 首个上游事件=")
 		})
 	}
 }
@@ -369,69 +374,73 @@ func TestToolContractNotEgressFailure(t *testing.T) {
 // TestToolHoldEndsBeforeAccountSwitch 扣住过上游事件的尝试以可换号的错误结束（账号 A 持续输出正文约 450ms 后只回复文字、重新生成那次
 // 503）：换到账号 B 前退出扣住（endHold），B 一直没有首个事件时按首事件前期限到期（504），期限顺延了扣住的时长（错误写明不计入的扣住时长），
 // 不是按 A 留下的扣住状态以“扣住期间空闲”到期；扣住的正文不交出。原先没有 endHold 时 B 的等待仍按 A 的上游活动判扣住期间空闲，
-// 也不再受首事件前期限约束
+// 也不再受首事件前期限约束。在 synctest 气泡里按假时钟走：A 的正文每 150ms 一段，扣住的时长正好 450ms，换号退避 200ms 后 B 开始等首事件，
+// 请求正好在 400ms + 450ms 时按首事件前期限结束。原先按墙钟计，400ms 的首事件前期限要容下 A 首个事件之前的选号、发送与换号前 200ms 的退避，
+// A 首个事件之前停顿超过约 200ms 时期限在换号退避中到期（错误接着上一次的 503，不满足 DeadlineExceeded），CI 上会偶发失败
 func TestToolHoldEndsBeforeAccountSwitch(t *testing.T) {
-	accounts := switchTestIDs(2)
-	var mu sync.Mutex
-	first := ""
-	transport := newScriptedTransport(func(accountID string, call int, _ string) *aistudio.RPCResponse {
-		mu.Lock()
-		if first == "" {
-			first = accountID
+	synctest.Test(t, func(t *testing.T) {
+		accounts := switchTestIDs(2)
+		var mu sync.Mutex
+		first := ""
+		transport := newScriptedTransport(func(accountID string, call int, _ string) *aistudio.RPCResponse {
+			mu.Lock()
+			if first == "" {
+				first = accountID
+			}
+			isFirst := accountID == first
+			mu.Unlock()
+			switch {
+			case isFirst && call == 1:
+				return playgroundResponse(http.StatusOK, newPacedBody(150*time.Millisecond,
+					"[["+toolTestTextFrame("part0"), ","+toolTestTextFrame("part1"), ","+toolTestTextFrame("part2"), ","+toolTestStopFrame+"]]"))
+			case isFirst:
+				return playgroundResponse(http.StatusServiceUnavailable, io.NopCloser(strings.NewReader(`[14,"The service is currently unavailable."]`)))
+			default:
+				// 账号 B：返回响应头后一直没有首个事件
+				return playgroundResponse(http.StatusOK, newPacedBody(time.Minute, "[[", "]]"))
+			}
+		})
+		service := toolRegenerationTestService(t, transport, accounts...)
+		const requestTimeout = 400 * time.Millisecond
+		service.timeout.Store(int64(requestTimeout))
+		request := aistudio.GenerateRequest{
+			ID: "req-hold-switch", Model: testRuntimeModel,
+			Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "run the workflow"}}}},
+			Tools: aistudio.Tools{
+				Functions: []aistudio.FunctionDeclaration{{
+					Name: "Kei_Workflow", Parameters: json.RawMessage(`{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}`),
+				}},
+				ToolConfig: aistudio.ToolConfig{Mode: "required", AllowedFunctionNames: []string{"Kei_Workflow"}},
+			},
 		}
-		isFirst := accountID == first
-		mu.Unlock()
-		switch {
-		case isFirst && call == 1:
-			return playgroundResponse(http.StatusOK, newPacedBody(150*time.Millisecond,
-				"[["+toolTestTextFrame("part0"), ","+toolTestTextFrame("part1"), ","+toolTestTextFrame("part2"), ","+toolTestStopFrame+"]]"))
-		case isFirst:
-			return playgroundResponse(http.StatusServiceUnavailable, io.NopCloser(strings.NewReader(`[14,"The service is currently unavailable."]`)))
-		default:
-			// 账号 B：返回响应头后一直没有首个事件
-			return playgroundResponse(http.StatusOK, newPacedBody(time.Minute, "[[", "]]"))
+		var result deadlineResult
+		select {
+		case result = <-startGenerated(t, service, request, nil):
+		case <-time.After(10 * time.Second):
+			t.Fatal("请求没有结束")
+		}
+		if result.nonError() != 0 || result.err == nil {
+			t.Fatalf("事件 = %+v，期望不交出扣住的正文、以错误结束", result.events)
+		}
+		var cut *serviceDeadlineError
+		if !errors.As(result.err, &cut) || cut.stage != serviceDeadlineStart || cut.held || cut.heldFor != 450*time.Millisecond ||
+			!strings.Contains(result.err.Error(), "本服务首事件前期限 400ms 到期（扣住上游事件的 450ms 不计入）") {
+			t.Fatalf("err = %v（%+v），期望换号后按首事件前期限到期、写明扣住的 450ms 不计入（假时钟）", result.err, cut)
+		}
+		if !errors.Is(result.err, context.DeadlineExceeded) {
+			t.Fatalf("err = %v，期望满足 DeadlineExceeded（对外 504）", result.err)
+		}
+		// 期限顺延了扣住的时长：正好在 REQUEST_TIMEOUT 加上扣住的时长时结束
+		if elapsed := result.endedAt.Sub(result.startedAt); elapsed != requestTimeout+cut.heldFor {
+			t.Fatalf("用时 %s，期望正好是首事件前期限 %s 加扣住的 %s（假时钟）", elapsed, requestTimeout, cut.heldFor)
+		}
+		_, order := transport.sent()
+		if len(order) != 3 || order[0] != order[1] || order[2] == order[0] {
+			t.Fatalf("发送顺序 = %v，期望 A 发送 2 次（第二次 503）后换到 B", order)
+		}
+		expectProgress(t, service, "工具约束未满足，同账号重新生成", "本服务期限截断 | 阶段=首事件前 | 期限=400ms")
+		if progressLogged(service, "阶段=扣住期间空闲") || progressLogged(service, "停在=扣住上游事件") {
+			t.Fatal("换号后不应再按扣住状态判期限")
 		}
 	})
-	service := toolRegenerationTestService(t, transport, accounts...)
-	const requestTimeout = 400 * time.Millisecond
-	service.timeout.Store(int64(requestTimeout))
-	request := aistudio.GenerateRequest{
-		ID: "req-hold-switch", Model: testRuntimeModel,
-		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "run the workflow"}}}},
-		Tools: aistudio.Tools{
-			Functions: []aistudio.FunctionDeclaration{{
-				Name: "Kei_Workflow", Parameters: json.RawMessage(`{"type":"object","properties":{"task":{"type":"string"}},"required":["task"]}`),
-			}},
-			ToolConfig: aistudio.ToolConfig{Mode: "required", AllowedFunctionNames: []string{"Kei_Workflow"}},
-		},
-	}
-	var result deadlineResult
-	select {
-	case result = <-startGenerated(t, service, request, nil):
-	case <-time.After(10 * time.Second):
-		t.Fatal("请求没有结束")
-	}
-	if result.nonError() != 0 || result.err == nil {
-		t.Fatalf("事件 = %+v，期望不交出扣住的正文、以错误结束", result.events)
-	}
-	var cut *serviceDeadlineError
-	if !errors.As(result.err, &cut) || cut.stage != serviceDeadlineStart || cut.held || cut.heldFor < 300*time.Millisecond ||
-		!strings.Contains(result.err.Error(), "本服务首事件前期限 400ms 到期（扣住上游事件的 ") || !strings.Contains(result.err.Error(), " 不计入）") {
-		t.Fatalf("err = %v（%+v），期望换号后按首事件前期限到期、写明扣住的时长不计入", result.err, cut)
-	}
-	if !errors.Is(result.err, context.DeadlineExceeded) {
-		t.Fatalf("err = %v，期望满足 DeadlineExceeded（对外 504）", result.err)
-	}
-	// 期限顺延了扣住的时长：结束时间不早于 REQUEST_TIMEOUT 加上扣住的时长
-	if elapsed := result.endedAt.Sub(result.startedAt); elapsed < requestTimeout+cut.heldFor-50*time.Millisecond {
-		t.Fatalf("用时 %s，期望不早于首事件前期限 %s 加扣住的 %s", elapsed, requestTimeout, cut.heldFor)
-	}
-	_, order := transport.sent()
-	if len(order) != 3 || order[0] != order[1] || order[2] == order[0] {
-		t.Fatalf("发送顺序 = %v，期望 A 发送 2 次（第二次 503）后换到 B", order)
-	}
-	expectProgress(t, service, "工具约束未满足，同账号重新生成", "本服务期限截断 | 阶段=首事件前 | 期限=400ms")
-	if progressLogged(service, "阶段=扣住期间空闲") || progressLogged(service, "停在=扣住上游事件") {
-		t.Fatal("换号后不应再按扣住状态判期限")
-	}
 }

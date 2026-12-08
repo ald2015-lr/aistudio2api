@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -16,7 +17,9 @@ import (
 )
 
 // backoffFailureService 是首事件前期限在换号退避中到期的测试上游：每次调用都按 fail 失败（直接返回错误，或 stream 为真时返回一个
-// 没有任何事件就关闭的事件流），hang 为真时首事件前一直不发事件、挂起到本次尝试被取消（配合 FIRST_EVENT_TIMEOUT）。记录调用次数
+// 没有任何事件就关闭的事件流），hang 为真时首事件前一直不发事件、挂起到本次尝试被取消（配合 FIRST_EVENT_TIMEOUT）。记录调用次数。
+// 每次调用花 1ms（测试在 synctest 气泡里，是假时钟的 1ms）：换号再试若回归成不等待、不停地再试，会在首事件前期限处结束，
+// 而不是在气泡里假时钟不前进、空转到 -timeout
 type backoffFailureService struct {
 	fail   error
 	stream bool
@@ -38,6 +41,7 @@ func (service *backoffFailureService) Generate(ctx context.Context, _ aistudio.G
 	service.mu.Lock()
 	service.calls++
 	service.mu.Unlock()
+	time.Sleep(time.Millisecond)
 	switch {
 	case service.hang:
 		events := make(chan aistudio.Event)
@@ -74,7 +78,10 @@ type backoffClientView struct {
 // 没有本服务前缀，请求日志与账本看起来像 Google 侧期限（码 4）或上游错误；现在 request.error 为
 // “本服务首事件前期限 <期限> 到期（停在 换号退避|限流换号前等待）: <上一次错误>”，写一行本服务期限截断的进度。
 // 客户端看到的与修复前逐字节相同（OpenAI 与 Gemini 原生两种接口）：码 4 与首事件超时为 504 官方原句，上游 503、429 照旧按上一次的
-// 错误返回 503、429，其他 5xx（协议错误码 13 的 500 INTERNAL）与首事件前断流为 500，访问日志（账本）的状态随之相同、不是取消
+// 错误返回 503、429，其他 5xx（协议错误码 13 的 500 INTERNAL）与首事件前断流为 500，访问日志（账本）的状态随之相同、不是取消。
+// 每个子测试在自己的 synctest 气泡里按假时钟走：第一次尝试在 1ms 失败（首事件超时在 51ms），180ms 的期限一定在 200ms 的退避或 2s 的
+// 换号前等待中到期，用时正好 180ms。原先按墙钟计，第一次发送之前或第一次限流写入冷却之后停顿超过约 130ms～180ms 时，期限在等上游
+// 首事件时或第二次尝试之前就到期（首事件超时、首事件前断流、限流换号前等待），停在的阶段与客户端看到的状态码都不对，CI 上会偶发失败
 func TestGenerateStartDeadlineInRetryBackoff(t *testing.T) {
 	const limit = 180 * time.Millisecond
 	twoAccounts := []string{"alice@example.com", "bob@example.com"}
@@ -173,58 +180,60 @@ func TestGenerateStartDeadlineInRetryBackoff(t *testing.T) {
 			},
 		} {
 			t.Run(test.name+"/"+endpoint.name, func(t *testing.T) {
-				upstream := &backoffFailureService{fail: test.upstream.fail, stream: test.upstream.stream, hang: test.upstream.hang}
-				service, pool := runningGenerateService(t, upstream, context.Background(), limit, test.accounts...)
-				service.firstEventTimeout.Store(int64(test.firstEvent))
-				if test.jitter > 0 {
-					service.quotaJitter = func() time.Duration { return test.jitter }
-				}
-				admin := &accessLogCapture{}
-				handler := api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin})
-				request := httptest.NewRequest(http.MethodPost, endpoint.path, strings.NewReader(endpoint.body))
-				request.Header.Set("Authorization", "Bearer sk-test")
-				request.Header.Set("Content-Type", "application/json")
-				recorder := httptest.NewRecorder()
-				startedAt := time.Now()
-				handler.ServeHTTP(recorder, request)
-				elapsed := time.Since(startedAt)
-
-				// 客户端看到的与修复前相同：状态码、正文逐字节一致，不含本服务的中文说明，也没有多出 Retry-After
-				if body := strings.TrimSpace(recorder.Body.String()); recorder.Code != test.client.status || body != endpoint.want ||
-					recorder.Header().Get("Retry-After") != "" {
-					t.Fatalf("客户端收到 %d %s（Retry-After=%q），期望与修复前相同：%d %s",
-						recorder.Code, body, recorder.Header().Get("Retry-After"), test.client.status, endpoint.want)
-				}
-				if elapsed < limit-deadlineEarly || elapsed > limit+deadlineSlack {
-					t.Fatalf("用时 %s，期望约首事件前期限 %s", elapsed, limit)
-				}
-				if calls := upstream.callCount(); calls != test.calls {
-					t.Fatalf("上游调用 %d 次，期望 %d 次（失败后在%s中到期、没有下一次尝试）", calls, test.calls, test.where)
-				}
-				admin.mu.Lock()
-				entries := append([]api.AccessLog(nil), admin.entries...)
-				admin.mu.Unlock()
-				if len(entries) != 1 {
-					t.Fatalf("访问日志条数 = %d，期望 1", len(entries))
-				}
-				// request.error 与用量账本的 error 都取自访问日志的 Error，账本的 status 取自访问日志的 Status
-				want := "本服务首事件前期限 180ms 到期（停在 " + test.where + "）: " + test.prior
-				if entry := entries[0]; entry.Status != test.client.status || entry.Error != want || entry.Canceled {
-					t.Fatalf("访问日志 status=%d canceled=%v error=%q，期望 %d、%q", entry.Status, entry.Canceled, entry.Error, test.client.status, want)
-				}
-				if !progressLoggedAll(service, "本服务期限截断 | 阶段=首事件前 | 期限=180ms", "停在="+test.where, "原因="+test.prior) {
-					t.Fatalf("应写一条本服务首事件前期限截断的进度日志（停在 %s，原因为上一次的错误）", test.where)
-				}
-				if !waitUntil(5*time.Second, func() bool {
-					for _, status := range pool.Status() {
-						if status.State == aistudio.AccountBusy {
-							return false
-						}
+				synctest.Test(t, func(t *testing.T) {
+					upstream := &backoffFailureService{fail: test.upstream.fail, stream: test.upstream.stream, hang: test.upstream.hang}
+					service, pool := runningGenerateService(t, upstream, context.Background(), limit, test.accounts...)
+					service.firstEventTimeout.Store(int64(test.firstEvent))
+					if test.jitter > 0 {
+						service.quotaJitter = func() time.Duration { return test.jitter }
 					}
-					return true
-				}) {
-					t.Fatal("租约没有释放")
-				}
+					admin := &accessLogCapture{}
+					handler := api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin})
+					request := httptest.NewRequest(http.MethodPost, endpoint.path, strings.NewReader(endpoint.body))
+					request.Header.Set("Authorization", "Bearer sk-test")
+					request.Header.Set("Content-Type", "application/json")
+					recorder := httptest.NewRecorder()
+					startedAt := time.Now()
+					handler.ServeHTTP(recorder, request)
+					elapsed := time.Since(startedAt)
+
+					// 客户端看到的与修复前相同：状态码、正文逐字节一致，不含本服务的中文说明，也没有多出 Retry-After
+					if body := strings.TrimSpace(recorder.Body.String()); recorder.Code != test.client.status || body != endpoint.want ||
+						recorder.Header().Get("Retry-After") != "" {
+						t.Fatalf("客户端收到 %d %s（Retry-After=%q），期望与修复前相同：%d %s",
+							recorder.Code, body, recorder.Header().Get("Retry-After"), test.client.status, endpoint.want)
+					}
+					if elapsed != limit {
+						t.Fatalf("用时 %s，期望正好是首事件前期限 %s（假时钟）", elapsed, limit)
+					}
+					if calls := upstream.callCount(); calls != test.calls {
+						t.Fatalf("上游调用 %d 次，期望 %d 次（失败后在%s中到期、没有下一次尝试）", calls, test.calls, test.where)
+					}
+					admin.mu.Lock()
+					entries := append([]api.AccessLog(nil), admin.entries...)
+					admin.mu.Unlock()
+					if len(entries) != 1 {
+						t.Fatalf("访问日志条数 = %d，期望 1", len(entries))
+					}
+					// request.error 与用量账本的 error 都取自访问日志的 Error，账本的 status 取自访问日志的 Status
+					want := "本服务首事件前期限 180ms 到期（停在 " + test.where + "）: " + test.prior
+					if entry := entries[0]; entry.Status != test.client.status || entry.Error != want || entry.Canceled {
+						t.Fatalf("访问日志 status=%d canceled=%v error=%q，期望 %d、%q", entry.Status, entry.Canceled, entry.Error, test.client.status, want)
+					}
+					if !progressLoggedAll(service, "本服务期限截断 | 阶段=首事件前 | 期限=180ms", "停在="+test.where, "原因="+test.prior) {
+						t.Fatalf("应写一条本服务首事件前期限截断的进度日志（停在 %s，原因为上一次的错误）", test.where)
+					}
+					if !waitUntil(5*time.Second, func() bool {
+						for _, status := range pool.Status() {
+							if status.State == aistudio.AccountBusy {
+								return false
+							}
+						}
+						return true
+					}) {
+						t.Fatal("租约没有释放")
+					}
+				})
 			})
 		}
 	}
