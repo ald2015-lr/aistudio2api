@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -137,125 +138,129 @@ func TestUpdateRuntimeConfigOtherQueueWait(t *testing.T) {
 }
 
 // TestOtherQueueWaitHotReload ⑦：保存配置后其他模型排队上限立即生效（不重启生成服务）：新请求按新值，进行中的请求沿用开始时的上限；
-// 改为 0 后关闭（流式首事件等待恢复默认）；变化时写一行更新日志
+// 改为 0 后关闭（流式首事件等待恢复默认）；变化时写一行更新日志。在 synctest 气泡里按假时钟走（保存配置写盘不推进假时钟）：
+// 新请求 B 正好在 300ms、进行中的请求 A 正好在开始后 2s 以号池繁忙结束。原先按墙钟计、各留 400ms 误差，任一请求排队中或结束到
+// 量用时之间停顿超过 400ms 时用时超过上限加误差，CI 上会偶发失败
 func TestOtherQueueWaitHotReload(t *testing.T) {
-	clearAppConfigEnv(t)
-	clearPrimaryConfigEnv(t)
-	clearOtherQueueConfigEnv(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	path := filepath.Join(t.TempDir(), ".env")
-	cfg := config.Default()
-	cfg.OtherQueueWait = 2 * time.Second
-	// 单账号并发与 primaryBusyService 一致（为 1）：热更新会按保存的值重设并发，账号被占着时请求才会排队
-	cfg.PerAccountConcurrency = 1
-	if err := cfg.Save(path); err != nil {
-		t.Fatal(err)
-	}
-	service, pool := primaryBusyService(t, nil, primaryTestA)
-	release := holdLease(t, pool, primaryTestA)
-	defer release()
-	service.catalog = emptyCatalog{}
-	service.setPrimaryModelSettings(cfg.PrimaryModels, cfg.PrimaryQueueWait, cfg.UltraPrimaryModels, cfg.UltraPrimaryQueueWait)
-	service.setOtherQueueWait(cfg.OtherQueueWait)
-	requests := service.requests
-	admin := &runtimeAdmin{lifecycle: ctx, pool: pool, service: service, requests: requests, workers: service.workers, configPath: path, config: cfg}
-	manager := &runtimeManager{
-		lifecycle: ctx, configPath: path, activeManagement: cfg, requests: requests, apiKey: newAPIKeyHolder(cfg.ProxyAPIKey),
-		intent: &serviceIntent{}, current: &runtimeGeneration{service: service, admin: admin, config: cfg},
-	}
-	if got := manager.StreamStartWait(normalPoolContext(), testRuntimeModel); got != 2*time.Second+primaryStreamStartGrace {
-		t.Fatalf("流式首事件等待下限 = %s，期望 2s 加余量", got)
-	}
-
-	// 进行中的请求 A 按开始时的 2s
-	type outcome struct {
-		err     error
-		elapsed time.Duration
-	}
-	first := make(chan outcome, 1)
-	go func() {
-		_, err, elapsed := runOtherRequest(t, service, "req-other-hot-a", 20*time.Second)
-		first <- outcome{err: err, elapsed: elapsed}
-	}()
-	if !waitUntil(2*time.Second, func() bool { return dispatchWaiters(service) == 1 }) {
-		t.Fatal("请求 A 应在排队")
-	}
-
-	value := runtimeConfigDTO(cfg)
-	value.OtherQueueWait = "300ms"
-	updated, err := manager.UpdateRuntimeConfig(ctx, value)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated.ServiceRestartRequired {
-		t.Fatal("其他模型排队上限热更新后不应要求重启生成服务")
-	}
-	if got := service.otherQueueWaitValue(); got != 300*time.Millisecond {
-		t.Fatalf("保存后应立即生效，得到 %s", got)
-	}
-	if manager.current.config.OtherQueueWait != 300*time.Millisecond {
-		t.Fatalf("热更新后生效配置 = %s", manager.current.config.OtherQueueWait)
-	}
-	if got := manager.StreamStartWait(normalPoolContext(), testRuntimeModel); got != 300*time.Millisecond+primaryStreamStartGrace {
-		t.Fatalf("流式首事件等待下限 = %s，期望新上限加余量", got)
-	}
-	if !hasLogContaining(requests, "其他模型排队上限已更新并立即生效 | OTHER_QUEUE_WAIT=300ms") {
-		t.Fatalf("应写一行其他模型排队上限的更新日志：%v", serviceLogMessages(requests))
-	}
-
-	// 新请求 B 按新值 300ms
-	_, err, elapsed := runOtherRequest(t, service, "req-other-hot-b", 20*time.Second)
-	var busy *aistudio.CapacityBusyError
-	if !errors.As(err, &busy) || busy.Limit != 300*time.Millisecond || elapsed > 300*time.Millisecond+otherBudgetSlack {
-		t.Fatalf("新请求 err=%v 用时 %s，期望按新上限 300ms 返回号池繁忙", err, elapsed)
-	}
-	select {
-	case got := <-first:
-		if !errors.As(got.err, &busy) || busy.Limit != 2*time.Second || got.elapsed < 2*time.Second || got.elapsed > 2*time.Second+otherBudgetSlack {
-			t.Fatalf("进行中的请求 err=%v 用时 %s，期望沿用开始时的 2s", got.err, got.elapsed)
+	synctest.Test(t, func(t *testing.T) {
+		clearAppConfigEnv(t)
+		clearPrimaryConfigEnv(t)
+		clearOtherQueueConfigEnv(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		path := filepath.Join(t.TempDir(), ".env")
+		cfg := config.Default()
+		cfg.OtherQueueWait = 2 * time.Second
+		// 单账号并发与 primaryBusyService 一致（为 1）：热更新会按保存的值重设并发，账号被占着时请求才会排队
+		cfg.PerAccountConcurrency = 1
+		if err := cfg.Save(path); err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("进行中的请求没有结束")
-	}
+		service, pool := primaryBusyService(t, nil, primaryTestA)
+		release := holdLease(t, pool, primaryTestA)
+		defer release()
+		service.catalog = emptyCatalog{}
+		service.setPrimaryModelSettings(cfg.PrimaryModels, cfg.PrimaryQueueWait, cfg.UltraPrimaryModels, cfg.UltraPrimaryQueueWait)
+		service.setOtherQueueWait(cfg.OtherQueueWait)
+		requests := service.requests
+		admin := &runtimeAdmin{lifecycle: ctx, pool: pool, service: service, requests: requests, workers: service.workers, configPath: path, config: cfg}
+		manager := &runtimeManager{
+			lifecycle: ctx, configPath: path, activeManagement: cfg, requests: requests, apiKey: newAPIKeyHolder(cfg.ProxyAPIKey),
+			intent: &serviceIntent{}, current: &runtimeGeneration{service: service, admin: admin, config: cfg},
+		}
+		if got := manager.StreamStartWait(normalPoolContext(), testRuntimeModel); got != 2*time.Second+primaryStreamStartGrace {
+			t.Fatalf("流式首事件等待下限 = %s，期望 2s 加余量", got)
+		}
 
-	// 改为 0：关闭，新请求原样排到请求期限
-	value.OtherQueueWait = "0s"
-	if _, err := manager.UpdateRuntimeConfig(ctx, value); err != nil {
-		t.Fatal(err)
-	}
-	if got := service.otherQueueWaitValue(); got != 0 {
-		t.Fatalf("改为 0 后应关闭，得到 %s", got)
-	}
-	if got := manager.StreamStartWait(normalPoolContext(), testRuntimeModel); got != 0 {
-		t.Fatalf("关闭后流式首事件等待下限 = %s，期望 0", got)
-	}
-	if !hasLogContaining(requests, "其他模型排队上限已更新并立即生效 | OTHER_QUEUE_WAIT=0（关闭，排队到 REQUEST_TIMEOUT）") {
-		t.Fatalf("关闭时的更新日志应写明关闭：%v", serviceLogMessages(requests))
-	}
-	_, err, _ = runOtherRequest(t, service, "req-other-hot-c", 500*time.Millisecond)
-	if errors.As(err, &busy) || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("关闭后 err=%v，期望排到请求期限", err)
-	}
+		// 进行中的请求 A 按开始时的 2s
+		type outcome struct {
+			err     error
+			elapsed time.Duration
+		}
+		first := make(chan outcome, 1)
+		go func() {
+			_, err, elapsed := runOtherRequest(t, service, "req-other-hot-a", 20*time.Second)
+			first <- outcome{err: err, elapsed: elapsed}
+		}()
+		if !waitUntil(2*time.Second, func() bool { return dispatchWaiters(service) == 1 }) {
+			t.Fatal("请求 A 应在排队")
+		}
 
-	// 只保存其他设置（排队上限不变）不写这一行，但照样应用保存的值：生成服务里的值与生效配置不一致时（这里手动改成 0 模拟）随之恢复，
-	// 与主用模型的设置一样每次保存都应用，不只在值变化时才设置
-	value.OtherQueueWait = "2s"
-	if _, err := manager.UpdateRuntimeConfig(ctx, value); err != nil {
-		t.Fatal(err)
-	}
-	service.setOtherQueueWait(0)
-	before := countLogsContaining(requests, "其他模型排队上限已更新")
-	value.MinOutputTokens++
-	if _, err := manager.UpdateRuntimeConfig(ctx, value); err != nil {
-		t.Fatal(err)
-	}
-	if after := countLogsContaining(requests, "其他模型排队上限已更新"); after != before {
-		t.Fatalf("排队上限没变时不应写更新日志：%d → %d", before, after)
-	}
-	if got := service.otherQueueWaitValue(); got != 2*time.Second {
-		t.Fatalf("保存其他设置后其他模型排队上限 = %s，期望按生效配置恢复为 2s", got)
-	}
+		value := runtimeConfigDTO(cfg)
+		value.OtherQueueWait = "300ms"
+		updated, err := manager.UpdateRuntimeConfig(ctx, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if updated.ServiceRestartRequired {
+			t.Fatal("其他模型排队上限热更新后不应要求重启生成服务")
+		}
+		if got := service.otherQueueWaitValue(); got != 300*time.Millisecond {
+			t.Fatalf("保存后应立即生效，得到 %s", got)
+		}
+		if manager.current.config.OtherQueueWait != 300*time.Millisecond {
+			t.Fatalf("热更新后生效配置 = %s", manager.current.config.OtherQueueWait)
+		}
+		if got := manager.StreamStartWait(normalPoolContext(), testRuntimeModel); got != 300*time.Millisecond+primaryStreamStartGrace {
+			t.Fatalf("流式首事件等待下限 = %s，期望新上限加余量", got)
+		}
+		if !hasLogContaining(requests, "其他模型排队上限已更新并立即生效 | OTHER_QUEUE_WAIT=300ms") {
+			t.Fatalf("应写一行其他模型排队上限的更新日志：%v", serviceLogMessages(requests))
+		}
+
+		// 新请求 B 按新值 300ms
+		_, err, elapsed := runOtherRequest(t, service, "req-other-hot-b", 20*time.Second)
+		var busy *aistudio.CapacityBusyError
+		if !errors.As(err, &busy) || busy.Limit != 300*time.Millisecond || elapsed != 300*time.Millisecond {
+			t.Fatalf("新请求 err=%v 用时 %s，期望按新上限 300ms 返回号池繁忙", err, elapsed)
+		}
+		select {
+		case got := <-first:
+			if !errors.As(got.err, &busy) || busy.Limit != 2*time.Second || got.elapsed != 2*time.Second {
+				t.Fatalf("进行中的请求 err=%v 用时 %s，期望沿用开始时的 2s", got.err, got.elapsed)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("进行中的请求没有结束")
+		}
+
+		// 改为 0：关闭，新请求原样排到请求期限
+		value.OtherQueueWait = "0s"
+		if _, err := manager.UpdateRuntimeConfig(ctx, value); err != nil {
+			t.Fatal(err)
+		}
+		if got := service.otherQueueWaitValue(); got != 0 {
+			t.Fatalf("改为 0 后应关闭，得到 %s", got)
+		}
+		if got := manager.StreamStartWait(normalPoolContext(), testRuntimeModel); got != 0 {
+			t.Fatalf("关闭后流式首事件等待下限 = %s，期望 0", got)
+		}
+		if !hasLogContaining(requests, "其他模型排队上限已更新并立即生效 | OTHER_QUEUE_WAIT=0（关闭，排队到 REQUEST_TIMEOUT）") {
+			t.Fatalf("关闭时的更新日志应写明关闭：%v", serviceLogMessages(requests))
+		}
+		_, err, _ = runOtherRequest(t, service, "req-other-hot-c", 500*time.Millisecond)
+		if errors.As(err, &busy) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("关闭后 err=%v，期望排到请求期限", err)
+		}
+
+		// 只保存其他设置（排队上限不变）不写这一行，但照样应用保存的值：生成服务里的值与生效配置不一致时（这里手动改成 0 模拟）随之恢复，
+		// 与主用模型的设置一样每次保存都应用，不只在值变化时才设置
+		value.OtherQueueWait = "2s"
+		if _, err := manager.UpdateRuntimeConfig(ctx, value); err != nil {
+			t.Fatal(err)
+		}
+		service.setOtherQueueWait(0)
+		before := countLogsContaining(requests, "其他模型排队上限已更新")
+		value.MinOutputTokens++
+		if _, err := manager.UpdateRuntimeConfig(ctx, value); err != nil {
+			t.Fatal(err)
+		}
+		if after := countLogsContaining(requests, "其他模型排队上限已更新"); after != before {
+			t.Fatalf("排队上限没变时不应写更新日志：%d → %d", before, after)
+		}
+		if got := service.otherQueueWaitValue(); got != 2*time.Second {
+			t.Fatalf("保存其他设置后其他模型排队上限 = %s，期望按生效配置恢复为 2s", got)
+		}
+	})
 }
 
 // TestOtherQueueWaitAppliedAtStartup 生成服务装配（newRuntime）时按配置应用 OTHER_QUEUE_WAIT：默认 30s，配置的非默认值同样生效，
