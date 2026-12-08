@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -27,7 +28,7 @@ import (
 // 真正接不了的情形（Playground 目录不列该模型、UPSTREAM_CHANNELS 只有 build）仍按原来的 503 结束
 
 // coolingUpstream 在 buildOffUpstream 之上按账号给 Playground、Build 各排一串错误（依次返回，用完后照常：Build 照常为
-// PROXY_GENERATION_DISABLED），并按顺序记下每次调用的模型
+// PROXY_GENERATION_DISABLED），并按顺序记下每次调用的模型；设了 latency（见 buildOffUpstream）时排着的错误也先模拟这段耗时
 type coolingUpstream struct {
 	buildOffUpstream
 	playgroundErrors map[string][]error
@@ -53,6 +54,9 @@ func (upstream *coolingUpstream) Generate(ctx context.Context, request aistudio.
 	}
 	upstream.mu.Unlock()
 	if queued != nil {
+		if upstream.latency > 0 {
+			time.Sleep(upstream.latency)
+		}
 		return nil, queued
 	}
 	return upstream.buildOffUpstream.Generate(ctx, request)
@@ -251,7 +255,8 @@ func coolingCatalogs(accounts []string, models ...string) map[string][]string {
 // TestBuildDisabledPlaygroundCooling 支持该模型的账号的 Playground 都在冷却、Build 还没被本服务暂停时，请求在它们的 Build 上
 // 依次遇到 PROXY_GENERATION_DISABLED：每个账号只白试一次 Build（暂停后不再选它的 Build），之后按全部冷却返回 429，Retry-After 为
 // 最早恢复的 Playground；不以“Playground 接不了”的 503 结束。k 为支持该模型的账号数，部分账号支持时同样如此。
-// 冷却短于排队上限时等它恢复，在同账号的 Playground 完成
+// 冷却短于排队上限时等它恢复，在同账号的 Playground 完成（这个子测试在 synctest 气泡里按假时钟走，见其中的注释；其余子测试的冷却
+// 以小时计、Retry-After 有几秒的容差，亚秒停顿碰不到，不放进气泡）
 func TestBuildDisabledPlaygroundCooling(t *testing.T) {
 	t.Run("k=1：暂停到期后每次都是 429", func(t *testing.T) {
 		upstream := &coolingUpstream{}
@@ -282,25 +287,33 @@ func TestBuildDisabledPlaygroundCooling(t *testing.T) {
 		}
 	})
 	t.Run("冷却短于排队上限：等它恢复后在同账号的 Playground 完成", func(t *testing.T) {
-		upstream := &coolingUpstream{}
-		accounts := []string{buildOffA}
-		catalogs := coolingCatalogs(accounts, buildOffShared)
-		service, _, _ := coolingService(t, upstream, aistudio.BenefitTierFree, coolingDefaultChannels, accounts, catalogs, catalogs)
-		coolPlayground(t, service.pool, buildOffA, buildOffShared, 1500*time.Millisecond)
-		startedAt := time.Now()
-		result := postCooling(t, service, upstream, "/v1/chat/completions", buildOffShared, false)
-		if text := result.recorder.Body.String(); result.recorder.Code != http.StatusOK || !strings.Contains(text, "hello from playground") {
-			t.Fatalf("状态 %d，响应 %s，期望等冷却结束后经 Playground 成功", result.recorder.Code, text)
-		}
-		if want := []string{buildOffA + "/build", buildOffA + "/playground"}; !slices.Equal(result.calls, want) {
-			t.Fatalf("尝试 = %v，期望 %v", result.calls, want)
-		}
-		if elapsed := time.Since(startedAt); elapsed < time.Second {
-			t.Fatalf("用时 %s，应等到 Playground 冷却结束", elapsed)
-		}
-		if !progressLogged(service, coolingSwitchNote) {
-			t.Fatal("进度应写明账号留在候选里")
-		}
+		// 在 synctest 气泡里按假时钟走：写入的 1.5s 冷却到请求在 A 的 Build 上被拒时一定还剩 1.5s，用时为等到冷却结束（最后一次不足
+		// 1 秒的等待加不到 cooldownWakeJitter 的随机延后）再加 Playground 那次调用的假耗时，落在 [1.5s+1ms, 2s+1ms) 内。原先按墙钟计、
+		// 只要求不少于 1s：写入冷却（含写盘）到请求开始之间停顿超过 0.5s 时，剩余冷却加随机延后可能不到 1s（停顿 1s 时次次失败），
+		// 停顿超过 1.5s 时冷却已到期，请求直接走 Playground、不经 Build
+		synctest.Test(t, func(t *testing.T) {
+			const cooldown = 1500 * time.Millisecond
+			upstream := &coolingUpstream{}
+			upstream.latency = buildOffLatency
+			accounts := []string{buildOffA}
+			catalogs := coolingCatalogs(accounts, buildOffShared)
+			service, _, _ := coolingService(t, upstream, aistudio.BenefitTierFree, coolingDefaultChannels, accounts, catalogs, catalogs)
+			coolPlayground(t, service.pool, buildOffA, buildOffShared, cooldown)
+			startedAt := time.Now()
+			result := postCooling(t, service, upstream, "/v1/chat/completions", buildOffShared, false)
+			if text := result.recorder.Body.String(); result.recorder.Code != http.StatusOK || !strings.Contains(text, "hello from playground") {
+				t.Fatalf("状态 %d，响应 %s，期望等冷却结束后经 Playground 成功", result.recorder.Code, text)
+			}
+			if want := []string{buildOffA + "/build", buildOffA + "/playground"}; !slices.Equal(result.calls, want) {
+				t.Fatalf("尝试 = %v，期望 %v", result.calls, want)
+			}
+			if elapsed := time.Since(startedAt); elapsed < cooldown+buildOffLatency || elapsed >= cooldown+cooldownWakeJitter+buildOffLatency {
+				t.Fatalf("用时 %s（假时钟），应等到 Playground 的 %s 冷却结束、加不到 %s 的随机延后后再试", elapsed, cooldown, cooldownWakeJitter)
+			}
+			if !progressLogged(service, coolingSwitchNote) {
+				t.Fatal("进度应写明账号留在候选里")
+			}
+		})
 	})
 	t.Run("k=1 流式", func(t *testing.T) {
 		upstream := &coolingUpstream{}
@@ -651,7 +664,8 @@ func coolingColdStandby(t *testing.T, service *trackedService, accountID string)
 
 // TestBuildDisabledQuotaSwitchAsPlaygroundOnly 本请求在 Playground 上遇到额度 429、同账号改走 Build 又被官网停用：Build 被拒只是换通道，
 // 之后与只启用 Playground 时那次额度 429 之后的处理相同（两种通道配置对照）：下一次选号只用已启动的 Worker、第 2 次起的限流类换号前
-// 等待照常进行（等待中首事件前期限到期时按那次额度 429 结束）、没有其他账号时 Retry-After 取 5 秒与这次冷却中较早者
+// 等待照常进行（等待中首事件前期限到期时按那次额度 429 结束）、没有其他账号时 Retry-After 取 5 秒与这次冷却中较早者。
+// “第 2 次换号前等待中首事件前期限到期”的 4 个子测试在 synctest 气泡里按假时钟走（300ms 的期限，见其中的注释）
 func TestBuildDisabledQuotaSwitchAsPlaygroundOnly(t *testing.T) {
 	for _, channels := range coolingChannelConfigs {
 		playgroundOnly := len(channels.list) == 1
@@ -718,39 +732,45 @@ func TestBuildDisabledQuotaSwitchAsPlaygroundOnly(t *testing.T) {
 				}
 			})
 			t.Run("第 2 次换号前等待中首事件前期限到期：按那次额度 429 结束（"+cooldown.name+"，"+channels.name+"）", func(t *testing.T) {
-				// 换号前等待（2 秒）中本服务首事件前期限（300ms）到期，请求按上一次的错误结束：对外照旧是那次额度 429，与只启用 Playground 时
-				// 相同，不因最后一次尝试是 B 的 Build 被拒而换成“Playground 接不了”的 503
-				const limit = 300 * time.Millisecond
-				upstream := &coolingUpstream{playgroundErrors: map[string][]error{
-					buildOffA: {coolingMinuteQuotaAfter(cooldown.delay), coolingMinuteQuotaAfter(cooldown.delay)},
-					buildOffB: {coolingMinuteQuotaAfter(cooldown.delay), coolingMinuteQuotaAfter(cooldown.delay)},
-				}}
-				accounts := []string{buildOffA, buildOffB, buildOffC}
-				catalogs := coolingCatalogs(accounts, buildOffShared)
-				service, pool, _ := coolingService(t, upstream, aistudio.BenefitTierFree, channels.list, accounts, catalogs, catalogs)
-				allowQuotaCooldown(t, pool, buildOffA)
-				allowQuotaCooldown(t, pool, buildOffB)
-				service.timeout.Store(int64(limit))
-				service.quotaJitter = func() time.Duration { return 2 * time.Second }
-				result := postCooling(t, service, upstream, "/v1/chat/completions", buildOffShared, false)
-				if text := result.recorder.Body.String(); result.recorder.Code != http.StatusTooManyRequests ||
-					!strings.Contains(text, "Resource has been exhausted") || strings.Contains(text, "Build channel") {
-					t.Fatalf("状态 %d，响应 %s，期望按那次额度 429 结束", result.recorder.Code, text)
-				}
-				if len(result.entries) != 1 || !strings.Contains(result.entries[0].Error, "停在 限流换号前等待") ||
-					!strings.Contains(result.entries[0].Error, "Quota exceeded for quota metric") {
-					t.Fatalf("访问日志 = %+v，期望停在限流换号前等待、原因为那次额度 429", result.entries)
-				}
-				want := []string{buildOffA + "/playground", buildOffA + "/build", buildOffB + "/playground", buildOffB + "/build"}
-				if playgroundOnly {
-					want = []string{buildOffA + "/playground", buildOffB + "/playground"}
-				}
-				if !slices.Equal(result.calls, want) {
-					t.Fatalf("尝试 = %v，期望 %v", result.calls, want)
-				}
-				if progressLogged(service, coolingEndNote) {
-					t.Fatal("不应按 Build 不可用结束")
-				}
+				synctest.Test(t, func(t *testing.T) {
+					// 换号前等待（2 秒）中本服务首事件前期限（300ms）到期，请求按上一次的错误结束：对外照旧是那次额度 429，与只启用 Playground 时
+					// 相同，不因最后一次尝试是 B 的 Build 被拒而换成“Playground 接不了”的 503。
+					// 在 synctest 气泡里按假时钟走：期限要在 A、B 的各次尝试都做完、请求进入换号前等待之后才到期（每次调用 1ms 假耗时，到期时
+					// 正在等待）。原先按墙钟计，前面的尝试途中停顿超过 300ms 时期限提前到期：停在第一次调用时按 504 结束，默认通道停在
+					// A 的 Build 时按 Build 不可用的 503 结束
+					const limit = 300 * time.Millisecond
+					upstream := &coolingUpstream{playgroundErrors: map[string][]error{
+						buildOffA: {coolingMinuteQuotaAfter(cooldown.delay), coolingMinuteQuotaAfter(cooldown.delay)},
+						buildOffB: {coolingMinuteQuotaAfter(cooldown.delay), coolingMinuteQuotaAfter(cooldown.delay)},
+					}}
+					upstream.latency = buildOffLatency
+					accounts := []string{buildOffA, buildOffB, buildOffC}
+					catalogs := coolingCatalogs(accounts, buildOffShared)
+					service, pool, _ := coolingService(t, upstream, aistudio.BenefitTierFree, channels.list, accounts, catalogs, catalogs)
+					allowQuotaCooldown(t, pool, buildOffA)
+					allowQuotaCooldown(t, pool, buildOffB)
+					service.timeout.Store(int64(limit))
+					service.quotaJitter = func() time.Duration { return 2 * time.Second }
+					result := postCooling(t, service, upstream, "/v1/chat/completions", buildOffShared, false)
+					if text := result.recorder.Body.String(); result.recorder.Code != http.StatusTooManyRequests ||
+						!strings.Contains(text, "Resource has been exhausted") || strings.Contains(text, "Build channel") {
+						t.Fatalf("状态 %d，响应 %s，期望按那次额度 429 结束", result.recorder.Code, text)
+					}
+					if len(result.entries) != 1 || !strings.Contains(result.entries[0].Error, "停在 限流换号前等待") ||
+						!strings.Contains(result.entries[0].Error, "Quota exceeded for quota metric") {
+						t.Fatalf("访问日志 = %+v，期望停在限流换号前等待、原因为那次额度 429", result.entries)
+					}
+					want := []string{buildOffA + "/playground", buildOffA + "/build", buildOffB + "/playground", buildOffB + "/build"}
+					if playgroundOnly {
+						want = []string{buildOffA + "/playground", buildOffB + "/playground"}
+					}
+					if !slices.Equal(result.calls, want) {
+						t.Fatalf("尝试 = %v，期望 %v", result.calls, want)
+					}
+					if progressLogged(service, coolingEndNote) {
+						t.Fatal("不应按 Build 不可用结束")
+					}
+				})
 			})
 		}
 		t.Run("分钟限额的冷却超过 5 秒：Retry-After 为 5 秒（"+channels.name+"）", func(t *testing.T) {

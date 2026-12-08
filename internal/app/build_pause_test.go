@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -33,14 +34,16 @@ const (
 	buildOffStreamMessage = "PROXY_GENERATION_DISABLED: streamGenerateContent is not supported"
 	buildOffUnaryMessage  = "PROXY_GENERATION_DISABLED: generateContent is not supported"
 
-	// buildOffNoBackoff 为“不退避”的用时上限：换号前最短的退避为 200ms（generateRetryBackoff），整个请求用时低于它说明一次也没有退避
-	buildOffNoBackoff = 150 * time.Millisecond
+	// buildOffLatency 为放进 synctest 气泡的测试给假上游设的往返耗时（buildOffUpstream.latency，气泡里不花墙钟时间）
+	buildOffLatency = time.Millisecond
 )
 
 // buildOffUpstream 是测试用的上游：Build 通道返回 PROXY_GENERATION_DISABLED（trailer 为真时作为首个错误事件，即流尾状态；
 // 否则作为错误响应；unary 为真时按单次代理调用），recovered 后 Build 正常；playgroundCap 为真时 Playground 返回账号输入上限，
 // playgroundQuota 为真时 Playground 返回每日额度 429；buildFailing 中的账号的 Build 返回 503（先于 PROXY_GENERATION_DISABLED）。
-// 成功时正文为“hello from <通道>”
+// 成功时正文为“hello from <通道>”。latency 为每次调用模拟的上游往返耗时，只有放进 synctest 气泡的测试设置（为零时不等待，
+// 与原来相同）：气泡里假时钟只在协程都阻塞时前进，假上游不阻塞时，同一请求反复再试的回归一直不推进时钟，请求的期限不会到，
+// 测试空转到 -timeout 才整包失败；有了耗时，这种回归在请求期限处按超时失败
 type buildOffUpstream struct {
 	channelRecorder
 	trailer         bool
@@ -49,6 +52,7 @@ type buildOffUpstream struct {
 	playgroundQuota bool
 	buildFailing    []string
 	recovered       atomic.Bool
+	latency         time.Duration
 }
 
 // buildOffQuotaError 为 Playground 的每日额度 429
@@ -66,6 +70,9 @@ func (upstream *buildOffUpstream) Generate(ctx context.Context, request aistudio
 	upstream.mu.Lock()
 	upstream.calls = append(upstream.calls, request.AccountID+"/"+channel)
 	upstream.mu.Unlock()
+	if upstream.latency > 0 {
+		time.Sleep(upstream.latency)
+	}
 	switch {
 	case channel == string(aistudio.ChannelBuild) && slices.Contains(upstream.buildFailing, request.AccountID):
 		return nil, &aistudio.RPCError{
@@ -171,6 +178,13 @@ func runBuildOffRequest(t *testing.T, service *trackedService, upstream *buildOf
 	return text, err, upstream.called()[before:], time.Since(startedAt)
 }
 
+// buildOffNoWait 返回请求一次也没有退避、排队等计时等待时的用时：在 synctest 气泡里按假时钟计，正好是这次请求各次上游调用的假耗时之和。
+// 断言“不退避”的测试原先按墙钟要求整个请求用时低于 150ms（换号前最短的退避为 200ms，见 generateRetryBackoff），请求途中写盘、
+// 调度或 GC 停顿超过 150ms 就失败（CI 上出现过超过 300ms 的停顿）；放进气泡后停顿不计入用时，断言也收紧为正好等于这个值
+func buildOffNoWait(calls []string) time.Duration {
+	return time.Duration(len(calls)) * buildOffLatency
+}
+
 // runtimeLogCount 返回运行日志（不含请求进度）里包含 text 的行数
 func runtimeLogCount(service *trackedService, text string) int {
 	service.requests.mu.Lock()
@@ -219,7 +233,9 @@ func warningCount(service *trackedService, scope string) int {
 
 // TestBuildDisabledSwitchesToPlayground 生成请求在 Build 上遇到 PROXY_GENERATION_DISABLED：不返回客户端，立即在同账号的 Playground 重试，
 // 客户端拿到 Playground 的正常结果；流式与非流式、错误响应与流尾状态、流式代理与单次代理调用都一样。不冷却、不退避；
-// 该账号随即暂停 Build（下一个请求直接走它的 Playground），WARN 只写一行
+// 该账号随即暂停 Build（下一个请求直接走它的 Playground），WARN 只写一行。
+// 各子测试在 synctest 气泡里按假时钟走：“不退避”原先按墙钟要求整个请求用时低于 150ms，请求途中（写盘、写日志、选号）一次超过 150ms 的
+// 调度或 GC 停顿就失败（第一次上游调用时停顿 350ms，改前次次失败）；气泡里停顿不计入用时，用时正好是两次上游调用的假耗时（见 buildOffNoWait）
 func TestBuildDisabledSwitchesToPlayground(t *testing.T) {
 	channels := []aistudio.Channel{aistudio.ChannelBuild, aistudio.ChannelPlayground}
 	for _, test := range []struct {
@@ -233,108 +249,113 @@ func TestBuildDisabledSwitchesToPlayground(t *testing.T) {
 		{name: "非流式、流尾状态", trailer: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			upstream := &buildOffUpstream{trailer: test.trailer, unary: test.unary}
-			service, pool, _ := buildOffService(t, upstream, channels, []string{buildOffA, buildOffB}, []string{buildOffA, buildOffB})
-			text, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, test.stream, "req-buildoff-1")
-			if err != nil || text != "hello from playground" {
-				t.Fatalf("正文 = %q err = %v，期望 Playground 的正常结果", text, err)
-			}
-			if want := []string{buildOffA + "/build", buildOffA + "/playground"}; !slices.Equal(calls, want) {
-				t.Fatalf("尝试 = %v，期望 %v（同账号改走 Playground）", calls, want)
-			}
-			if elapsed >= buildOffNoBackoff {
-				t.Fatalf("用时 %s，改走 Playground 不应退避", elapsed)
-			}
-			if !progressLogged(service, "改走 Playground 重试 | 同账号=是") {
-				t.Fatal("请求进度应写明改走 Playground")
-			}
-			assertNoBuildOffCooldown(t, pool, buildOffA, buildOffB)
+			synctest.Test(t, func(t *testing.T) {
+				upstream := &buildOffUpstream{trailer: test.trailer, unary: test.unary, latency: buildOffLatency}
+				service, pool, _ := buildOffService(t, upstream, channels, []string{buildOffA, buildOffB}, []string{buildOffA, buildOffB})
+				text, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, test.stream, "req-buildoff-1")
+				if err != nil || text != "hello from playground" {
+					t.Fatalf("正文 = %q err = %v，期望 Playground 的正常结果", text, err)
+				}
+				if want := []string{buildOffA + "/build", buildOffA + "/playground"}; !slices.Equal(calls, want) {
+					t.Fatalf("尝试 = %v，期望 %v（同账号改走 Playground）", calls, want)
+				}
+				if elapsed != buildOffNoWait(calls) {
+					t.Fatalf("用时 %s（假时钟），期望 %s：改走 Playground 不应退避", elapsed, buildOffNoWait(calls))
+				}
+				if !progressLogged(service, "改走 Playground 重试 | 同账号=是") {
+					t.Fatal("请求进度应写明改走 Playground")
+				}
+				assertNoBuildOffCooldown(t, pool, buildOffA, buildOffB)
 
-			_, err, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, test.stream, "req-buildoff-2")
-			if err != nil || !slices.Equal(calls, []string{buildOffA + "/playground"}) {
-				t.Fatalf("第二个请求尝试 = %v err = %v，期望该账号的 Build 已暂停、直接走 Playground", calls, err)
-			}
-			if got := warningCount(service, "该账号"); got != 1 {
-				t.Fatalf("按账号暂停的 WARN 写了 %d 行，期望 1 行", got)
-			}
-			if runtimeLogCount(service, "账号切换") != 0 {
-				t.Fatal("改走 Playground 不应逐个请求写“账号切换”")
-			}
-			if status := service.buildPauses().status(); status.Paused || status.PausedAccounts != 1 {
-				t.Fatalf("状态 = %+v，期望 1 个账号暂停、没有全局暂停", status)
-			}
+				_, err, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, test.stream, "req-buildoff-2")
+				if err != nil || !slices.Equal(calls, []string{buildOffA + "/playground"}) {
+					t.Fatalf("第二个请求尝试 = %v err = %v，期望该账号的 Build 已暂停、直接走 Playground", calls, err)
+				}
+				if got := warningCount(service, "该账号"); got != 1 {
+					t.Fatalf("按账号暂停的 WARN 写了 %d 行，期望 1 行", got)
+				}
+				if runtimeLogCount(service, "账号切换") != 0 {
+					t.Fatal("改走 Playground 不应逐个请求写“账号切换”")
+				}
+				if status := service.buildPauses().status(); status.Paused || status.PausedAccounts != 1 {
+					t.Fatalf("状态 = %+v，期望 1 个账号暂停、没有全局暂停", status)
+				}
+			})
 		})
 	}
 }
 
 // TestBuildDisabledGlobalPauseAndProbe 10 分钟内 3 个不同账号遇到即全局暂停（一个请求里依次换号，客户端无感知），之后不再走 Build；
 // 30 分钟后放行一个真实请求试探：试探失败时这次请求照常换到 Playground、不重复写 WARN，下次试探顺延；试探成功即解除全局与各账号暂停，
-// 写一行 INFO，选号与通道顺序恢复原样
+// 写一行 INFO，选号与通道顺序恢复原样。在 synctest 气泡里按假时钟走：第一个请求依次换号的“不退避”原先按墙钟要求用时低于 150ms，
+// 途中一次超过 150ms 的停顿就失败；气泡里用时正好是 4 次上游调用的假耗时（见 buildOffNoWait）
 func TestBuildDisabledGlobalPauseAndProbe(t *testing.T) {
-	upstream := &buildOffUpstream{}
-	accounts := []string{buildOffA, buildOffB, buildOffC, buildOffD}
-	// 只有 D 能经 Playground 调用：A、B、C 遇到后只能换号
-	service, pool, now := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelBuild, aistudio.ChannelPlayground}, accounts, []string{buildOffD})
-	text, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-global-1")
-	want := []string{buildOffA + "/build", buildOffB + "/build", buildOffC + "/build", buildOffD + "/playground"}
-	if err != nil || text != "hello from playground" || !slices.Equal(calls, want) {
-		t.Fatalf("正文 = %q err = %v 尝试 = %v，期望依次换号后在 D 的 Playground 完成 %v", text, err, calls, want)
-	}
-	if elapsed >= buildOffNoBackoff {
-		t.Fatalf("用时 %s，换号不应退避", elapsed)
-	}
-	if !pool.BuildGenerationPaused() || warningCount(service, "全部账号") != 1 || warningCount(service, "该账号") != 2 {
-		t.Fatalf("全局暂停 = %t，全局 WARN %d 行、按账号 WARN %d 行，期望全局暂停且分别为 1、2 行",
-			pool.BuildGenerationPaused(), warningCount(service, "全部账号"), warningCount(service, "该账号"))
-	}
-	status := service.buildPauses().status()
-	if !status.Paused || status.PausedAccounts != 3 || !status.NextProbe.Equal(now.Add(buildPauseInterval)) || !status.Since.Equal(*now) {
-		t.Fatalf("状态 = %+v，期望全局暂停、3 个账号、下次试探在 %s 后", status, buildPauseInterval)
-	}
-	assertNoBuildOffCooldown(t, pool, accounts...)
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &buildOffUpstream{latency: buildOffLatency}
+		accounts := []string{buildOffA, buildOffB, buildOffC, buildOffD}
+		// 只有 D 能经 Playground 调用：A、B、C 遇到后只能换号
+		service, pool, now := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelBuild, aistudio.ChannelPlayground}, accounts, []string{buildOffD})
+		text, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-global-1")
+		want := []string{buildOffA + "/build", buildOffB + "/build", buildOffC + "/build", buildOffD + "/playground"}
+		if err != nil || text != "hello from playground" || !slices.Equal(calls, want) {
+			t.Fatalf("正文 = %q err = %v 尝试 = %v，期望依次换号后在 D 的 Playground 完成 %v", text, err, calls, want)
+		}
+		if elapsed != buildOffNoWait(calls) {
+			t.Fatalf("用时 %s（假时钟），期望 %s：换号不应退避", elapsed, buildOffNoWait(calls))
+		}
+		if !pool.BuildGenerationPaused() || warningCount(service, "全部账号") != 1 || warningCount(service, "该账号") != 2 {
+			t.Fatalf("全局暂停 = %t，全局 WARN %d 行、按账号 WARN %d 行，期望全局暂停且分别为 1、2 行",
+				pool.BuildGenerationPaused(), warningCount(service, "全部账号"), warningCount(service, "该账号"))
+		}
+		status := service.buildPauses().status()
+		if !status.Paused || status.PausedAccounts != 3 || !status.NextProbe.Equal(now.Add(buildPauseInterval)) || !status.Since.Equal(*now) {
+			t.Fatalf("状态 = %+v，期望全局暂停、3 个账号、下次试探在 %s 后", status, buildPauseInterval)
+		}
+		assertNoBuildOffCooldown(t, pool, accounts...)
 
-	_, err, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, false, "req-global-2")
-	if err != nil || !slices.Equal(calls, []string{buildOffD + "/playground"}) {
-		t.Fatalf("全局暂停后尝试 = %v err = %v，期望直接走 Playground", calls, err)
-	}
+		_, err, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, false, "req-global-2")
+		if err != nil || !slices.Equal(calls, []string{buildOffD + "/playground"}) {
+			t.Fatalf("全局暂停后尝试 = %v err = %v，期望直接走 Playground", calls, err)
+		}
 
-	// 到了试探时间：放行一个真实请求走 Build，失败时这次请求照常换到 Playground
-	*now = now.Add(buildPauseInterval + time.Minute)
-	text, err, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-probe-fail")
-	if err != nil || text != "hello from playground" || !slices.Equal(calls, []string{buildOffA + "/build", buildOffD + "/playground"}) {
-		t.Fatalf("试探失败：正文 = %q err = %v 尝试 = %v，期望 A 的 Build 试探后在 D 的 Playground 完成", text, err, calls)
-	}
-	if !progressLogged(service, "这次请求作为试探改走 Build") || !pool.BuildGenerationPaused() {
-		t.Fatal("试探应写进请求进度，失败后仍全局暂停")
-	}
-	if warningCount(service, "全部账号") != 1 || warningCount(service, "该账号") != 2 {
-		t.Fatal("试探失败不应重复写 WARN")
-	}
-	if status := service.buildPauses().status(); !status.NextProbe.Equal(now.Add(buildPauseInterval)) {
-		t.Fatalf("试探失败后下次试探 = %s，期望顺延 %s", status.NextProbe, buildPauseInterval)
-	}
-	_, _, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-not-due")
-	if !slices.Equal(calls, []string{buildOffD + "/playground"}) {
-		t.Fatalf("没到试探时间时尝试 = %v，期望不走 Build", calls)
-	}
+		// 到了试探时间：放行一个真实请求走 Build，失败时这次请求照常换到 Playground
+		*now = now.Add(buildPauseInterval + time.Minute)
+		text, err, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-probe-fail")
+		if err != nil || text != "hello from playground" || !slices.Equal(calls, []string{buildOffA + "/build", buildOffD + "/playground"}) {
+			t.Fatalf("试探失败：正文 = %q err = %v 尝试 = %v，期望 A 的 Build 试探后在 D 的 Playground 完成", text, err, calls)
+		}
+		if !progressLogged(service, "这次请求作为试探改走 Build") || !pool.BuildGenerationPaused() {
+			t.Fatal("试探应写进请求进度，失败后仍全局暂停")
+		}
+		if warningCount(service, "全部账号") != 1 || warningCount(service, "该账号") != 2 {
+			t.Fatal("试探失败不应重复写 WARN")
+		}
+		if status := service.buildPauses().status(); !status.NextProbe.Equal(now.Add(buildPauseInterval)) {
+			t.Fatalf("试探失败后下次试探 = %s，期望顺延 %s", status.NextProbe, buildPauseInterval)
+		}
+		_, _, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-not-due")
+		if !slices.Equal(calls, []string{buildOffD + "/playground"}) {
+			t.Fatalf("没到试探时间时尝试 = %v，期望不走 Build", calls)
+		}
 
-	// 官网恢复后的下一次试探成功：解除全局与各账号暂停，写一行 INFO
-	*now = now.Add(buildPauseInterval + time.Minute)
-	upstream.recovered.Store(true)
-	text, err, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, false, "req-probe-ok")
-	if err != nil || text != "hello from build" || !slices.Equal(calls, []string{buildOffA + "/build"}) {
-		t.Fatalf("试探成功：正文 = %q err = %v 尝试 = %v，期望 A 的 Build 完成", text, err, calls)
-	}
-	if pool.BuildGenerationPaused() || runtimeLogCount(service, "Build 通道的生成已恢复，解除暂停 | 范围=全部账号") != 1 {
-		t.Fatal("试探成功应解除全局暂停并写一行 INFO")
-	}
-	if status := service.buildPauses().status(); status.Paused || status.PausedAccounts != 0 || !status.NextProbe.IsZero() {
-		t.Fatalf("恢复后状态 = %+v，期望没有任何暂停", status)
-	}
-	_, _, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-after")
-	if !slices.Equal(calls, []string{buildOffA + "/build"}) {
-		t.Fatalf("恢复后尝试 = %v，期望通道顺序与原来一致（Build 在前）", calls)
-	}
+		// 官网恢复后的下一次试探成功：解除全局与各账号暂停，写一行 INFO
+		*now = now.Add(buildPauseInterval + time.Minute)
+		upstream.recovered.Store(true)
+		text, err, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, false, "req-probe-ok")
+		if err != nil || text != "hello from build" || !slices.Equal(calls, []string{buildOffA + "/build"}) {
+			t.Fatalf("试探成功：正文 = %q err = %v 尝试 = %v，期望 A 的 Build 完成", text, err, calls)
+		}
+		if pool.BuildGenerationPaused() || runtimeLogCount(service, "Build 通道的生成已恢复，解除暂停 | 范围=全部账号") != 1 {
+			t.Fatal("试探成功应解除全局暂停并写一行 INFO")
+		}
+		if status := service.buildPauses().status(); status.Paused || status.PausedAccounts != 0 || !status.NextProbe.IsZero() {
+			t.Fatalf("恢复后状态 = %+v，期望没有任何暂停", status)
+		}
+		_, _, calls, _ = runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-after")
+		if !slices.Equal(calls, []string{buildOffA + "/build"}) {
+			t.Fatalf("恢复后尝试 = %v，期望通道顺序与原来一致（Build 在前）", calls)
+		}
+	})
 }
 
 // TestBuildAccountPauseExpiry 按账号的暂停到期后，该账号在 Build 上的下一次真实请求就是试探：再遇到就再暂停一段（不重复写 WARN，
@@ -378,7 +399,9 @@ func pauseBuildGlobally(t *testing.T, service *trackedService, accountIDs ...str
 }
 
 // TestBuildDisabledInputLimit 输入超过 Playground 上限、要改走 Build 的请求：Build 全局暂停时不再改走 Build，直接按 400 返回并写明
-// 上限与原因；还没有全局暂停时改走 Build 遇到 PROXY_GENERATION_DISABLED，同样按这个 400 结束，不把原文交给客户端；都不冷却账号
+// 上限与原因；还没有全局暂停时改走 Build 遇到 PROXY_GENERATION_DISABLED，同样按这个 400 结束，不把原文交给客户端；都不冷却账号。
+// “改走 Build 时遇到”在 synctest 气泡里按假时钟走：它断言一次即结束、不退避，原先按墙钟要求用时低于 150ms，途中一次超过 150ms 的停顿
+// 就失败；气泡里用时正好是两次上游调用的假耗时（见 buildOffNoWait）。“全局暂停中”不断言用时，不放进气泡
 func TestBuildDisabledInputLimit(t *testing.T) {
 	channels := []aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild}
 	assertInputUnavailable := func(t *testing.T, err error) {
@@ -407,19 +430,23 @@ func TestBuildDisabledInputLimit(t *testing.T) {
 		assertNoBuildOffCooldown(t, pool, buildOffA, buildOffB, buildOffC)
 	})
 	t.Run("改走 Build 时遇到", func(t *testing.T) {
-		upstream := &buildOffUpstream{playgroundCap: true}
-		service, pool, _ := buildOffService(t, upstream, channels, []string{buildOffA}, []string{buildOffA})
-		_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, false, "req-cap-build")
-		assertInputUnavailable(t, err)
-		if !slices.Equal(calls, []string{buildOffA + "/playground", buildOffA + "/build"}) || elapsed >= buildOffNoBackoff {
-			t.Fatalf("尝试 = %v 用时 %s，期望 Playground 超限后改走 Build 一次即结束", calls, elapsed)
-		}
-		assertNoBuildOffCooldown(t, pool, buildOffA)
+		synctest.Test(t, func(t *testing.T) {
+			upstream := &buildOffUpstream{playgroundCap: true, latency: buildOffLatency}
+			service, pool, _ := buildOffService(t, upstream, channels, []string{buildOffA}, []string{buildOffA})
+			_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, false, "req-cap-build")
+			assertInputUnavailable(t, err)
+			if !slices.Equal(calls, []string{buildOffA + "/playground", buildOffA + "/build"}) || elapsed != buildOffNoWait(calls) {
+				t.Fatalf("尝试 = %v 用时 %s（假时钟，不退避时为 %s），期望 Playground 超限后改走 Build 一次即结束", calls, elapsed, buildOffNoWait(calls))
+			}
+			assertNoBuildOffCooldown(t, pool, buildOffA)
+		})
 	})
 }
 
 // TestBuildOnlyModelPaused 只能经 Build 调用的模型：Build 全局暂停时不发上游请求，直接返回只能经 Build 调用、官网已停用的 503；
-// 还没有全局暂停时在 Build 上依次遇到，3 个账号后进入全局暂停并结束，不无限换号
+// 还没有全局暂停时在 Build 上依次遇到，3 个账号后进入全局暂停并结束，不无限换号。
+// “依次遇到后结束”在 synctest 气泡里按假时钟走：它断言换号不退避，原先按墙钟要求用时低于 150ms，途中一次超过 150ms 的停顿就失败；
+// 气泡里用时正好是 3 次上游调用的假耗时（见 buildOffNoWait）。“全局暂停中”不发上游请求、不断言用时，不放进气泡
 func TestBuildOnlyModelPaused(t *testing.T) {
 	channels := []aistudio.Channel{aistudio.ChannelBuild, aistudio.ChannelPlayground}
 	accounts := []string{buildOffA, buildOffB, buildOffC, buildOffD}
@@ -442,18 +469,20 @@ func TestBuildOnlyModelPaused(t *testing.T) {
 		}
 	})
 	t.Run("依次遇到后结束", func(t *testing.T) {
-		upstream := &buildOffUpstream{}
-		service, pool, _ := buildOffService(t, upstream, channels, accounts, accounts)
-		_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffOnly, false, "req-only-switch")
-		assertModelUnavailable(t, err)
-		want := []string{buildOffA + "/build", buildOffB + "/build", buildOffC + "/build"}
-		if !slices.Equal(calls, want) || elapsed >= buildOffNoBackoff {
-			t.Fatalf("尝试 = %v 用时 %s，期望 3 个账号后全局暂停并结束 %v", calls, elapsed, want)
-		}
-		if !pool.BuildGenerationPaused() {
-			t.Fatal("应进入全局暂停")
-		}
-		assertNoBuildOffCooldown(t, pool, accounts...)
+		synctest.Test(t, func(t *testing.T) {
+			upstream := &buildOffUpstream{latency: buildOffLatency}
+			service, pool, _ := buildOffService(t, upstream, channels, accounts, accounts)
+			_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffOnly, false, "req-only-switch")
+			assertModelUnavailable(t, err)
+			want := []string{buildOffA + "/build", buildOffB + "/build", buildOffC + "/build"}
+			if !slices.Equal(calls, want) || elapsed != buildOffNoWait(calls) {
+				t.Fatalf("尝试 = %v 用时 %s（假时钟，不退避时为 %s），期望 3 个账号后全局暂停并结束 %v", calls, elapsed, buildOffNoWait(calls), want)
+			}
+			if !pool.BuildGenerationPaused() {
+				t.Fatal("应进入全局暂停")
+			}
+			assertNoBuildOffCooldown(t, pool, accounts...)
+		})
 	})
 }
 
@@ -658,22 +687,25 @@ func TestBuildPauseQuotaExhaustedKeeps429(t *testing.T) {
 }
 
 // TestBuildDisabledPrefersPlaygroundAfterBuild 在 Build 上遇到 PROXY_GENERATION_DISABLED、同账号没有 Playground 可用而换号后，
-// 下一个账号先 Playground，不在它的 Build 上再白试一次
+// 下一个账号先 Playground，不在它的 Build 上再白试一次。在 synctest 气泡里按假时钟走：换号“不退避”原先按墙钟要求用时低于 150ms，
+// 途中一次超过 150ms 的停顿就失败；气泡里用时正好是两次上游调用的假耗时（见 buildOffNoWait）
 func TestBuildDisabledPrefersPlaygroundAfterBuild(t *testing.T) {
-	upstream := &buildOffUpstream{}
-	// A 只有 Build 能接，B 两个通道都能接；Build 在前
-	service, _, _ := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelBuild, aistudio.ChannelPlayground},
-		[]string{buildOffA, buildOffB}, []string{buildOffB})
-	text, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-prefer-playground")
-	if err != nil || text != "hello from playground" {
-		t.Fatalf("正文 = %q err = %v", text, err)
-	}
-	if want := []string{buildOffA + "/build", buildOffB + "/playground"}; !slices.Equal(calls, want) {
-		t.Fatalf("尝试 = %v，期望 %v（换号后先 Playground）", calls, want)
-	}
-	if elapsed >= buildOffNoBackoff {
-		t.Fatalf("用时 %s，换号不应退避", elapsed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &buildOffUpstream{latency: buildOffLatency}
+		// A 只有 Build 能接，B 两个通道都能接；Build 在前
+		service, _, _ := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelBuild, aistudio.ChannelPlayground},
+			[]string{buildOffA, buildOffB}, []string{buildOffB})
+		text, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-prefer-playground")
+		if err != nil || text != "hello from playground" {
+			t.Fatalf("正文 = %q err = %v", text, err)
+		}
+		if want := []string{buildOffA + "/build", buildOffB + "/playground"}; !slices.Equal(calls, want) {
+			t.Fatalf("尝试 = %v，期望 %v（换号后先 Playground）", calls, want)
+		}
+		if elapsed != buildOffNoWait(calls) {
+			t.Fatalf("用时 %s（假时钟），期望 %s：换号不应退避", elapsed, buildOffNoWait(calls))
+		}
+	})
 }
 
 // TestBuildPauseWindow 全局判定只数 buildPauseWindow（10 分钟）内遇到的不同账号：跨过窗口的不算，窗口内凑满 3 个才全局暂停；
@@ -917,24 +949,27 @@ func TestBuildProbeRelaxedForDowngradeGuardTraffic(t *testing.T) {
 }
 
 // TestBuildDisabledInputLimitAcrossAccounts 输入超过 Playground 上限、还没有全局暂停：改走 Build 遇到 PROXY_GENERATION_DISABLED 后
-// 依次换账号的 Build 再试（不退避），第 3 个账号遇到即全局暂停，按写明上限的 400 结束
+// 依次换账号的 Build 再试（不退避），第 3 个账号遇到即全局暂停，按写明上限的 400 结束。在 synctest 气泡里按假时钟走：“不退避”原先
+// 按墙钟要求 4 次尝试的用时低于 150ms，途中一次超过 150ms 的停顿就失败；气泡里用时正好是 4 次上游调用的假耗时（见 buildOffNoWait）
 func TestBuildDisabledInputLimitAcrossAccounts(t *testing.T) {
-	upstream := &buildOffUpstream{playgroundCap: true}
-	accounts := []string{buildOffA, buildOffB, buildOffC}
-	service, pool, _ := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild}, accounts, accounts)
-	_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-cap-across")
-	want := []string{buildOffA + "/playground", buildOffA + "/build", buildOffB + "/build", buildOffC + "/build"}
-	if !slices.Equal(calls, want) || elapsed >= buildOffNoBackoff {
-		t.Fatalf("尝试 = %v 用时 %s，期望 %v 且不退避", calls, elapsed, want)
-	}
-	var unavailable *aistudio.BuildGenerationUnavailableError
-	if !errors.As(err, &unavailable) || unavailable.Reason != aistudio.BuildUnavailableInputLimit || unavailable.InputLimit != 131072 {
-		t.Fatalf("err = %v，期望写明上限 131072 的输入超限 400", err)
-	}
-	if !pool.BuildGenerationPaused() {
-		t.Fatal("3 个账号遇到后应全局暂停")
-	}
-	assertNoBuildOffCooldown(t, pool, accounts...)
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &buildOffUpstream{playgroundCap: true, latency: buildOffLatency}
+		accounts := []string{buildOffA, buildOffB, buildOffC}
+		service, pool, _ := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild}, accounts, accounts)
+		_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-cap-across")
+		want := []string{buildOffA + "/playground", buildOffA + "/build", buildOffB + "/build", buildOffC + "/build"}
+		if !slices.Equal(calls, want) || elapsed != buildOffNoWait(calls) {
+			t.Fatalf("尝试 = %v 用时 %s（假时钟，不退避时为 %s），期望 %v 且不退避", calls, elapsed, buildOffNoWait(calls), want)
+		}
+		var unavailable *aistudio.BuildGenerationUnavailableError
+		if !errors.As(err, &unavailable) || unavailable.Reason != aistudio.BuildUnavailableInputLimit || unavailable.InputLimit != 131072 {
+			t.Fatalf("err = %v，期望写明上限 131072 的输入超限 400", err)
+		}
+		if !pool.BuildGenerationPaused() {
+			t.Fatal("3 个账号遇到后应全局暂停")
+		}
+		assertNoBuildOffCooldown(t, pool, accounts...)
+	})
 }
 
 // TestBuildDisabledInputLimitKeepsLimit 改走 Build 后中途以其他原因失败（A 的 Build 返回 503，清空了 inputLimitErr），随后遇到
@@ -1005,41 +1040,45 @@ func TestBuildProbeInputLimitDuringPause(t *testing.T) {
 }
 
 // TestBuildProbeDoesNotColdStart 全局暂停中的试探只取已启动 Worker 的 Build 账号：能经 Build 接的只有没有 Worker 的备用账号时，
-// 不在请求路径上冷启动它（最多发起后台扩容），这次请求立即照常走 Playground，用户不多等冷启动
+// 不在请求路径上冷启动它（最多发起后台扩容），这次请求立即照常走 Playground，用户不多等冷启动。在 synctest 气泡里按假时钟走：
+// “立即”原先按墙钟要求用时不超过 1s，途中一次 1s 的停顿就失败；气泡里用时正好是一次上游调用的假耗时（见 buildOffNoWait），
+// 在请求路径上等冷启动（launch 阻塞到 release 关闭或期限到）会让用时多出来
 func TestBuildProbeDoesNotColdStart(t *testing.T) {
-	upstream := &buildOffUpstream{}
-	accounts := []string{buildOffA, buildOffB, buildOffC, buildOffD}
-	service, pool, now := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelBuild, aistudio.ChannelPlayground}, accounts, []string{buildOffD})
-	pauseBuildGlobally(t, service, buildOffA, buildOffB, buildOffC)
-	// A 没有 Worker（备用账号）；B、C、D 的 Build 都在冷却：试探能用的 Build 账号只有要冷启动的 A
-	service.workers.accounts[buildOffA].warm.Store(false)
-	service.workers.accounts[buildOffA].worker = nil
-	release := make(chan struct{})
-	launched := make(chan string, 4)
-	service.workers.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
-		launched <- accountID
-		select {
-		case <-release:
-		case <-ctx.Done():
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &buildOffUpstream{latency: buildOffLatency}
+		accounts := []string{buildOffA, buildOffB, buildOffC, buildOffD}
+		service, pool, now := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelBuild, aistudio.ChannelPlayground}, accounts, []string{buildOffD})
+		pauseBuildGlobally(t, service, buildOffA, buildOffB, buildOffC)
+		// A 没有 Worker（备用账号）；B、C、D 的 Build 都在冷却：试探能用的 Build 账号只有要冷启动的 A
+		service.workers.accounts[buildOffA].warm.Store(false)
+		service.workers.accounts[buildOffA].worker = nil
+		release := make(chan struct{})
+		launched := make(chan string, 4)
+		service.workers.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
+			launched <- accountID
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("测试不启动 Worker")
 		}
-		return nil, errors.New("测试不启动 Worker")
-	}
-	t.Cleanup(func() { close(release) })
-	buildScope := aistudio.ChannelCooldownScope(aistudio.ChannelBuild, buildOffShared)
-	for _, accountID := range []string{buildOffB, buildOffC, buildOffD} {
-		if err := pool.MarkCooldownIfGeneration(accountID, buildScope, pool.ModelAccessGeneration(accountID), time.Now().Add(2*time.Hour),
-			time.Now().Add(3*time.Hour), "每日限额: test"); err != nil {
-			t.Fatal(err)
+		t.Cleanup(func() { close(release) })
+		buildScope := aistudio.ChannelCooldownScope(aistudio.ChannelBuild, buildOffShared)
+		for _, accountID := range []string{buildOffB, buildOffC, buildOffD} {
+			if err := pool.MarkCooldownIfGeneration(accountID, buildScope, pool.ModelAccessGeneration(accountID), time.Now().Add(2*time.Hour),
+				time.Now().Add(3*time.Hour), "每日限额: test"); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	*now = now.Add(buildPauseInterval + time.Second)
-	_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-probe-cold")
-	if err != nil || !slices.Equal(calls, []string{buildOffD + "/playground"}) || elapsed > time.Second {
-		t.Fatalf("尝试 = %v err = %v 用时 %s，期望不冷启动、立即照常走 Playground", calls, err, elapsed)
-	}
-	if status := service.buildPauses().status(); status.Probing || !status.NextProbe.Equal(now.Add(buildProbeRetry)) {
-		t.Fatalf("状态 = %+v，期望试探没有结论、%s 后再放行", status, buildProbeRetry)
-	}
+		*now = now.Add(buildPauseInterval + time.Second)
+		_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-probe-cold")
+		if err != nil || !slices.Equal(calls, []string{buildOffD + "/playground"}) || elapsed != buildOffNoWait(calls) {
+			t.Fatalf("尝试 = %v err = %v 用时 %s（假时钟，不等待时为 %s），期望不冷启动、立即照常走 Playground", calls, err, elapsed, buildOffNoWait(calls))
+		}
+		if status := service.buildPauses().status(); status.Probing || !status.NextProbe.Equal(now.Add(buildProbeRetry)) {
+			t.Fatalf("状态 = %+v，期望试探没有结论、%s 后再放行", status, buildProbeRetry)
+		}
+	})
 }
 
 // TestBuildProbeSkipsModelsBuildCannotServe 到了试探时间，Build 接不了的模型（这里只在 Playground 目录里）的请求不拿来试探：
@@ -1171,25 +1210,29 @@ func TestBuildProbeOtherFailureRetriesSoon(t *testing.T) {
 }
 
 // TestBuildDisabledInputLimitBusyBuild 输入超过 Playground 上限、还没有全局暂停：A 改走 Build 遇到 PROXY_GENERATION_DISABLED 后，
-// 其余能经 Build 的账号只是忙（没有立即可用的账号，不是因为暂停没有候选）：仍按写明上限（131072）的输入超限 400 结束，不按号池繁忙返回
+// 其余能经 Build 的账号只是忙（没有立即可用的账号，不是因为暂停没有候选）：仍按写明上限（131072）的输入超限 400 结束，不按号池繁忙返回。
+// 在 synctest 气泡里按假时钟走：“不退避、不排队”原先按墙钟要求用时低于 150ms，途中一次超过 150ms 的停顿就失败；气泡里用时正好是
+// 两次上游调用的假耗时（见 buildOffNoWait），排队等 B 空出（按兜底复查间隔计时）或退避都会让用时多出来
 func TestBuildDisabledInputLimitBusyBuild(t *testing.T) {
-	upstream := &buildOffUpstream{playgroundCap: true}
-	service, pool, _ := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild},
-		[]string{buildOffA, buildOffB}, []string{buildOffA})
-	pool.SetPerAccountConcurrency(1)
-	holdAccountSlots(t, pool, buildOffB)
-	_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-cap-busy")
-	if want := []string{buildOffA + "/playground", buildOffA + "/build"}; !slices.Equal(calls, want) || elapsed >= buildOffNoBackoff {
-		t.Fatalf("尝试 = %v 用时 %s，期望 %v 且不退避、不排队", calls, elapsed, want)
-	}
-	var unavailable *aistudio.BuildGenerationUnavailableError
-	if !errors.As(err, &unavailable) || unavailable.Reason != aistudio.BuildUnavailableInputLimit || unavailable.InputLimit != 131072 ||
-		unavailable.HTTPStatus() != http.StatusBadRequest {
-		t.Fatalf("err = %v（%T），期望写明上限 131072 的输入超限 400", err, err)
-	}
-	if pool.BuildGenerationPaused() {
-		t.Fatal("只有 1 个账号遇到，不应全局暂停")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &buildOffUpstream{playgroundCap: true, latency: buildOffLatency}
+		service, pool, _ := buildOffService(t, upstream, []aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild},
+			[]string{buildOffA, buildOffB}, []string{buildOffA})
+		pool.SetPerAccountConcurrency(1)
+		holdAccountSlots(t, pool, buildOffB)
+		_, err, calls, elapsed := runBuildOffRequest(t, service, upstream, buildOffShared, true, "req-cap-busy")
+		if want := []string{buildOffA + "/playground", buildOffA + "/build"}; !slices.Equal(calls, want) || elapsed != buildOffNoWait(calls) {
+			t.Fatalf("尝试 = %v 用时 %s（假时钟，不退避、不排队时为 %s），期望 %v 且不退避、不排队", calls, elapsed, buildOffNoWait(calls), want)
+		}
+		var unavailable *aistudio.BuildGenerationUnavailableError
+		if !errors.As(err, &unavailable) || unavailable.Reason != aistudio.BuildUnavailableInputLimit || unavailable.InputLimit != 131072 ||
+			unavailable.HTTPStatus() != http.StatusBadRequest {
+			t.Fatalf("err = %v（%T），期望写明上限 131072 的输入超限 400", err, err)
+		}
+		if pool.BuildGenerationPaused() {
+			t.Fatal("只有 1 个账号遇到，不应全局暂停")
+		}
+	})
 }
 
 // TestBuildSuccessOnOtherAccountKeepsPause 只有 A 按账号暂停时，没有暂停记录的 B 在 Build 上成功不解除 A 的暂停（官网可能只对 A 停用），
