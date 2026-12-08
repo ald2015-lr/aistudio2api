@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -1194,7 +1195,11 @@ func TestModelFallbackStreamStartRestart(t *testing.T) {
 }
 
 // TestModelFallbackEndsWithRequest 改用之后请求超时（REQUEST_TIMEOUT 的首事件前期限）或被取消：按那次的错误结束（超时为 504 的
-// DeadlineExceeded，取消为 499 的 Canceled），不再试规则里后面的目标，也不换成源模型的 429；日志写“请求已结束”，改用记录恢复为源模型
+// DeadlineExceeded，取消为 499 的 Canceled），不再试规则里后面的目标，也不换成源模型的 429；日志写“请求已结束”，改用记录恢复为源模型。
+// 每个子测试在 synctest 气泡里按假时钟走：“超时”的 300ms 期限从请求开始按假时钟计，argon 全部冷却到改用 carbon 之间假时钟不前进，
+// carbon 一定在期限之前发出、在上游阻塞到期限。原先按墙钟计，请求开始到改用 carbon 之间调度、GC 或写盘停顿超过 300ms 时期限已到：
+// 停顿在改用之前时请求以 argon 的全部冷却（429）结束，在选号之前时上游一个请求也没收到。“取消”没有这样的窗口（等上游阻塞后取消），
+// 与“超时”共用同一段代码，一起放进气泡
 func TestModelFallbackEndsWithRequest(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -1204,46 +1209,48 @@ func TestModelFallbackEndsWithRequest(t *testing.T) {
 		{name: "取消", want: context.Canceled},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			accounts := ultraTestIDs(2)
-			upstream := &fallbackUpstream{block: map[string]bool{fallbackTarget: true}, blocked: make(chan string, 4)}
-			service, pool := fallbackService(t, upstream, aistudio.BenefitTierUltra, config.ModelFallbackScopeUltra, accounts...)
-			// 两个目标：第一个 carbon 在上游阻塞到请求结束，第二个 gemini-budget-chat 能正常回复，但请求已结束，不应再试
-			service.setModelFallbacks(fallbackSource+"="+fallbackTarget+"|"+fallbackBudget, config.ModelFallbackScopeUltra)
-			coolAll(t, pool, fallbackSource, 3*time.Hour, accounts...)
-			request := aistudio.GenerateRequest{ID: "req-ended-" + test.name, Model: fallbackSource}
-			if test.want == context.DeadlineExceeded {
-				service.timeout.Store(int64(300 * time.Millisecond))
-			} else {
-				go func() {
-					select {
-					case <-upstream.blocked:
-						if err := service.requests.cancel(request.ID); err != nil {
-							t.Error(err)
+			synctest.Test(t, func(t *testing.T) {
+				accounts := ultraTestIDs(2)
+				upstream := &fallbackUpstream{block: map[string]bool{fallbackTarget: true}, blocked: make(chan string, 4)}
+				service, pool := fallbackService(t, upstream, aistudio.BenefitTierUltra, config.ModelFallbackScopeUltra, accounts...)
+				// 两个目标：第一个 carbon 在上游阻塞到请求结束，第二个 gemini-budget-chat 能正常回复，但请求已结束，不应再试
+				service.setModelFallbacks(fallbackSource+"="+fallbackTarget+"|"+fallbackBudget, config.ModelFallbackScopeUltra)
+				coolAll(t, pool, fallbackSource, 3*time.Hour, accounts...)
+				request := aistudio.GenerateRequest{ID: "req-ended-" + test.name, Model: fallbackSource}
+				if test.want == context.DeadlineExceeded {
+					service.timeout.Store(int64(300 * time.Millisecond))
+				} else {
+					go func() {
+						select {
+						case <-upstream.blocked:
+							if err := service.requests.cancel(request.ID); err != nil {
+								t.Error(err)
+							}
+						case <-time.After(10 * time.Second):
 						}
-					case <-time.After(10 * time.Second):
-					}
-				}()
-			}
-			result := runFallbackRequest(t, service, aistudio.PoolScopeUltra, request)
-			if !errors.Is(result.err, test.want) {
-				t.Fatalf("err = %v，期望按请求结束的错误（%v）返回", result.err, test.want)
-			}
-			var exhausted *modelFallbackExhaustedError
-			var cooling *aistudio.AllCoolingError
-			if errors.As(result.err, &exhausted) || errors.As(result.err, &cooling) {
-				t.Fatalf("err = %v，请求已结束时不应换成源模型的 429", result.err)
-			}
-			if models := upstream.models(); !slices.Equal(models, []string{fallbackTarget}) {
-				t.Fatalf("上游收到 %v，期望只有 carbon（请求已结束，不再试后面的目标）", models)
-			}
-			if result.served != fallbackSource {
-				t.Fatalf("改用记录报告 %q，请求以错误结束时应恢复为源模型", result.served)
-			}
-			if !progressLogged(service, "按 MODEL_FALLBACKS 改用其他模型也没有成功，请求已结束（") ||
-				progressLogged(service, "按 MODEL_FALLBACKS 改用 "+fallbackBudget) {
-				t.Fatal("日志应写明请求已结束，且不再改用后面的目标")
-			}
-			assertNoBusyAccounts(t, pool)
+					}()
+				}
+				result := runFallbackRequest(t, service, aistudio.PoolScopeUltra, request)
+				if !errors.Is(result.err, test.want) {
+					t.Fatalf("err = %v，期望按请求结束的错误（%v）返回", result.err, test.want)
+				}
+				var exhausted *modelFallbackExhaustedError
+				var cooling *aistudio.AllCoolingError
+				if errors.As(result.err, &exhausted) || errors.As(result.err, &cooling) {
+					t.Fatalf("err = %v，请求已结束时不应换成源模型的 429", result.err)
+				}
+				if models := upstream.models(); !slices.Equal(models, []string{fallbackTarget}) {
+					t.Fatalf("上游收到 %v，期望只有 carbon（请求已结束，不再试后面的目标）", models)
+				}
+				if result.served != fallbackSource {
+					t.Fatalf("改用记录报告 %q，请求以错误结束时应恢复为源模型", result.served)
+				}
+				if !progressLogged(service, "按 MODEL_FALLBACKS 改用其他模型也没有成功，请求已结束（") ||
+					progressLogged(service, "按 MODEL_FALLBACKS 改用 "+fallbackBudget) {
+					t.Fatal("日志应写明请求已结束，且不再改用后面的目标")
+				}
+				assertNoBusyAccounts(t, pool)
+			})
 		})
 	}
 }

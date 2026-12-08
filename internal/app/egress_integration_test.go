@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -112,36 +113,41 @@ func coolModel(t *testing.T, pool *aistudio.AccountPool, accountID string, model
 }
 
 // TestEgressLimitedShortCooldownNoStrike 判定成立期间裸 429 只冷却本通道（测试改小为 2s）、不建档位，日志写“出口限流不升档 | 出口=直连”；
-// 冷却到期后再失败仍是短冷却，不升到第 2 档。短冷却取 2s：-race 下慢的 CI 机器上一次请求从写入冷却到读回可能超过 200ms，
-// 读回时冷却已到期会被当成没有冷却
+// 冷却到期后再失败仍是短冷却，不升到第 2 档。在 synctest 气泡里按假时钟走：请求开始到写入冷却只有假上游的 1ms，恢复时间离请求开始
+// 落在 [2s, 3s] 内；写入到读回之间假时钟不前进，读回时冷却一定还在；等冷却到期也不花墙钟时间。原先按墙钟计，请求开始到写入冷却之间
+// 停顿达到 1 秒时恢复时间离开始超过 3s，断言失败；写入到读回之间停顿超过短冷却时冷却已到期，被当成没有冷却（短冷却原为 200ms，
+// 曾为 -race 下慢的 CI 机器改大到 2s；放进气泡后不再靠这个余量，2s 在假时钟下也不拖慢测试）
 func TestEgressLimitedShortCooldownNoStrike(t *testing.T) {
-	upstream := &bareRateUpstream{limited: map[string]bool{"a@example.com": true}, midStream: map[string]bool{}}
-	service, pool := firstEventTestService(t, upstream, 0, "a@example.com")
-	service.rateLimitLadder = testRateLadder
-	service.rateLimits = newRateLimitGuard()
-	service.egress = newEgressGuard(pool, service.requests)
-	const shortCooldown = 2 * time.Second
-	service.egress.shortCooldown = shortCooldown
-	forceEgressLimited(service, 30*time.Second)
-	for round := 1; round <= 2; round++ {
-		startedAt := time.Now()
-		text, err, _ := runModelRequest(t, service, fmt.Sprintf("req-egress-short-%d", round), "a@example.com", testRuntimeModel)
-		var rpcError *aistudio.RPCError
-		if text != "" || !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("第 %d 次：text=%q err=%v，期望固定账号的请求按原错误结束", round, text, err)
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &bareRateUpstream{limited: map[string]bool{"a@example.com": true}, midStream: map[string]bool{}}
+		service, pool := firstEventTestService(t, upstream, 0, "a@example.com")
+		service.rateLimitLadder = testRateLadder
+		service.rateLimits = newRateLimitGuard()
+		service.egress = newEgressGuard(pool, service.requests)
+		const shortCooldown = 2 * time.Second
+		service.egress.shortCooldown = shortCooldown
+		forceEgressLimited(service, 30*time.Second)
+		for round := 1; round <= 2; round++ {
+			startedAt := time.Now()
+			text, err, _ := runModelRequest(t, service, fmt.Sprintf("req-egress-short-%d", round), "a@example.com", testRuntimeModel)
+			var rpcError *aistudio.RPCError
+			if text != "" || !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("第 %d 次：text=%q err=%v，期望固定账号的请求按原错误结束", round, text, err)
+			}
+			until, reason, ok := modelCooldownUntil(t, pool, "a@example.com", testRuntimeModel)
+			if !ok || until.Sub(startedAt) < shortCooldown || until.Sub(startedAt) > shortCooldown+time.Second ||
+				!strings.HasPrefix(reason, "限流: 出口限流短冷却，") || strings.Contains(reason, "连续限流第") {
+				t.Fatalf("第 %d 次冷却 = %s 后、原因 %q，期望约 2s 的出口限流短冷却、没有档位", round, until.Sub(startedAt), reason)
+			}
+			if got := countSourceLogs(service.requests, "", "账号冷却 | 类型=限流", "出口限流不升档 | 出口=直连"); got != round {
+				t.Fatalf("“出口限流不升档”日志 %d 条，期望 %d 条", got, round)
+			}
+			time.Sleep(time.Until(until) + 20*time.Millisecond)
 		}
-		until, reason, ok := modelCooldownUntil(t, pool, "a@example.com", testRuntimeModel)
-		if !ok || until.Sub(startedAt) > shortCooldown+time.Second || !strings.HasPrefix(reason, "限流: 出口限流短冷却，") || strings.Contains(reason, "连续限流第") {
-			t.Fatalf("第 %d 次冷却 = %s 后、原因 %q，期望约 2s 的出口限流短冷却、没有档位", round, until.Sub(startedAt), reason)
+		if countSourceLogs(service.requests, "", "连续限流=第") != 0 || countSourceLogs(service.requests, "", "号池级限流") != 0 {
+			t.Fatal("判定成立期间不应走逐级冷却与号池级判定")
 		}
-		if got := countSourceLogs(service.requests, "", "账号冷却 | 类型=限流", "出口限流不升档 | 出口=直连"); got != round {
-			t.Fatalf("“出口限流不升档”日志 %d 条，期望 %d 条", got, round)
-		}
-		time.Sleep(time.Until(until) + 20*time.Millisecond)
-	}
-	if countSourceLogs(service.requests, "", "连续限流=第") != 0 || countSourceLogs(service.requests, "", "号池级限流") != 0 {
-		t.Fatal("判定成立期间不应走逐级冷却与号池级判定")
-	}
+	})
 }
 
 // TestEgressDemoteWritesAccountCooldown 判定期间账号连续被拒、与出口按比例拒绝区分得开时写 30 分钟账号冷却（原因不以“连续限流第”开头，
@@ -351,36 +357,40 @@ func TestEgressRemovedStandbyNotAllCooling(t *testing.T) {
 }
 
 // TestEgressLimitedNonPrimaryQueueCap 非主用模型按出口排队整个请求累计不超过上限（测试改小为 400ms）：超过按“出口限速”429 返回，
-// 建议重试时间为判定的；请求里已累计的排队时间照样计入
+// 建议重试时间为判定的；请求里已累计的排队时间照样计入。在 synctest 气泡里按假时钟走：选号的时间全在出口排队里，第一次的用时与
+// 排队时间都正好 400ms，已累计 300ms 的第二次正好再排 100ms（排队时间 400ms）。原先按墙钟计，测试量的用时还包括不在排队里的
+// 调度、GC 或写盘停顿，第二次开始计时之后这样的停顿超过约 150ms 时用时超过“排队时间减 150ms”，断言失败
 func TestEgressLimitedNonPrimaryQueueCap(t *testing.T) {
-	env := newEgressEnv(t, []string{"a@example.com"}, []string{"b@example.com"}, 1, 2, 0)
-	verdict := forceEgressLimited(env.service, 9*time.Second)
-	coolModel(t, env.pool, "a@example.com", testRuntimeModel, egressLimitedCooldown, "限流: 出口限流短冷却，Quota exceeded")
-	env.service.egressQueueWait = 400 * time.Millisecond
-	selection := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"}
-	ctx, cancel := context.WithTimeout(env.service.lifecycle, 10*time.Second)
-	defer cancel()
-	startedAt := time.Now()
-	_, err := env.service.acquireWarmLease(ctx, selection)
-	elapsed := time.Since(startedAt)
-	var busy *aistudio.CapacityBusyError
-	if !errors.As(err, &busy) || busy.Reason != waitReasonEgress || busy.Limit != 400*time.Millisecond || busy.Waited < 400*time.Millisecond {
-		t.Fatalf("err=%v，期望非主用模型按出口限速排队 400ms 后返回", err)
-	}
-	if elapsed < 350*time.Millisecond || elapsed > 3*time.Second || !busy.Until.Equal(verdict.RetryAt) {
-		t.Fatalf("用时 %s、建议重试偏差 %s", elapsed, busy.Until.Sub(verdict.RetryAt))
-	}
-	// 同一请求换号重试时已排队 300ms：这次只再排约 100ms
-	requestCtx := withEgressWaitBudget(ctx)
-	egressWaitBudgetFrom(requestCtx).add(300 * time.Millisecond)
-	startedAt = time.Now()
-	_, err = env.service.acquireWarmLease(requestCtx, selection)
-	if elapsed := time.Since(startedAt); !errors.As(err, &busy) || busy.Waited < 400*time.Millisecond || elapsed > busy.Waited-150*time.Millisecond {
-		t.Fatalf("err=%v 用时 %s，期望按整个请求累计的上限更早返回（已累计 300ms）", err, elapsed)
-	}
-	if entry := env.service.egress.status(); len(entry) != 1 || entry[0].LocalRejects1m != 2 {
-		t.Fatalf("状态 = %+v，期望记两次本地 429", entry)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		env := newEgressEnv(t, []string{"a@example.com"}, []string{"b@example.com"}, 1, 2, 0)
+		verdict := forceEgressLimited(env.service, 9*time.Second)
+		coolModel(t, env.pool, "a@example.com", testRuntimeModel, egressLimitedCooldown, "限流: 出口限流短冷却，Quota exceeded")
+		env.service.egressQueueWait = 400 * time.Millisecond
+		selection := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"}
+		ctx, cancel := context.WithTimeout(env.service.lifecycle, 10*time.Second)
+		defer cancel()
+		startedAt := time.Now()
+		_, err := env.service.acquireWarmLease(ctx, selection)
+		elapsed := time.Since(startedAt)
+		var busy *aistudio.CapacityBusyError
+		if !errors.As(err, &busy) || busy.Reason != waitReasonEgress || busy.Limit != 400*time.Millisecond || busy.Waited != 400*time.Millisecond {
+			t.Fatalf("err=%v，期望非主用模型按出口限速排队 400ms 后返回", err)
+		}
+		if elapsed != 400*time.Millisecond || !busy.Until.Equal(verdict.RetryAt) {
+			t.Fatalf("用时 %s、建议重试偏差 %s，期望用时正好 400ms（全在出口排队里）", elapsed, busy.Until.Sub(verdict.RetryAt))
+		}
+		// 同一请求换号重试时已排队 300ms：这次只再排约 100ms
+		requestCtx := withEgressWaitBudget(ctx)
+		egressWaitBudgetFrom(requestCtx).add(300 * time.Millisecond)
+		startedAt = time.Now()
+		_, err = env.service.acquireWarmLease(requestCtx, selection)
+		if elapsed := time.Since(startedAt); !errors.As(err, &busy) || busy.Waited != 400*time.Millisecond || elapsed != 100*time.Millisecond {
+			t.Fatalf("err=%v 用时 %s，期望按整个请求累计的上限更早返回（已累计 300ms，再排 100ms）", err, elapsed)
+		}
+		if entry := env.service.egress.status(); len(entry) != 1 || entry[0].LocalRejects1m != 2 {
+			t.Fatalf("状态 = %+v，期望记两次本地 429", entry)
+		}
+	})
 }
 
 // TestEgressLimitedOtherEgressExpands 备用账号在另一个（未受限的）代理出口上时照常提升
