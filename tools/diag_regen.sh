@@ -450,6 +450,11 @@ def end_class(row):
         return ("达到输出上限（limited）" if state == "limited" else "完成"), "ok"
     if state == "blocked":
         return "上游终止生成（blocked，安全等原因）", "blocked"
+    # app/request_logging.go requestOutcome：模型过载刹车拒绝（OVERLOAD_PAUSE，state=overload_paused，503，错误以“模型过载刹车中，未发往上游”
+    # 开头）在选号之前就结束，没有发往上游、没有尝试记录，不是截断，也不是上游或本服务内部错误；不计入截断后的重发（CUT_FOR_RETRY）。
+    # 到过上游、因过载结束的（模型过载快速失败、换号用尽仍过载）照旧按下面的 503 归类
+    if state == "overload_paused" or error.startswith("模型过载刹车中"):
+        return "模型过载刹车拒绝（没有发往上游，503）", "overload_paused"
     # 本服务自己的期限，必须先于"排队"判断：首事件前期限在排队或回到原账号等待时到期，错误为
     # "本服务首事件前期限 5m0s 到期: 排队 4m59.9s 后请求超时（最后原因=…）: context deadline exceeded"
     cut = row.get("cut")

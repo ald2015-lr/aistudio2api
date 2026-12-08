@@ -14,7 +14,8 @@ import (
 // （见 api.awaitStreamStart）：推迟的总时长不超过排队预算能抵扣的启动时长（INIT_TIMEOUT），抵扣用完后的启动不再推迟；API 层另把
 // 推迟限制在开始等首个事件后 50 秒内（api.streamStartHoldMax），免得前面的反向代理按读超时断开。
 // 只有需要这样做的请求（Ultra 主用模型，见 app 包 primary_models.go；不在主用列表里的模型用 Extend 与 BeginAway/EndAway，
-// 见 other_queue.go）由生成服务调用；API 层只为流式请求创建，同一时间只有一个等待方。
+// 见 other_queue.go；模型过载的试探、收紧与刹车中的请求用 Pin/Unpin，见 overload_run.go）由生成服务调用；API 层只为流式请求创建，
+// 同一时间只有一个等待方；API 层按等待到期写出响应头时经 CommitIfDue 记下，生成服务据 Committed 知道之后的错误只能放进流里。
 // nil 安全：方法都可以在 nil 上调用
 type StreamStartHold struct {
 	mu sync.Mutex
@@ -31,6 +32,13 @@ type StreamStartHold struct {
 	restartedAt time.Time
 	restartWait time.Duration
 	restartBase time.Duration
+	// pinned 为生成服务扣住响应头的次数（见 Pin），与不在排队的一段、现场冷启动各自计数：大于 0 时 API 层不按等待到期写出响应头
+	pinned int
+	// scheduledAt、holdMax 为 API 层调用生成服务的时刻与扣住响应头的总上限（见 SetSchedule），零值为没有设置
+	scheduledAt time.Time
+	holdMax     time.Duration
+	// committed 为 API 层已按等待到期写出响应头（见 CommitIfDue），之后的错误只能放进流里
+	committed bool
 	// changed 在状态变化时非阻塞地写入（容量 1），唤醒等待方复查
 	changed chan struct{}
 }
@@ -174,27 +182,115 @@ func (hold *StreamStartHold) RestartWait(wait time.Duration) {
 
 // Limit 返回从 startedAt（调用生成服务的时刻）起写出响应头前最多等多久，不含 API 层的总上限：wait（API 层按请求的模型给出的等待）加当前要
 // 延长的等待（见 Extension）；改用过其他模型时取它与“改用时刻起 max(wait, 目标模型的等待) 加改用之后的延长”中较晚的一个；不在排队的一段
-// 进行中（见 BeginAway）时另加 awayLimit，实际只受 API 层的总上限约束。nil 上为 wait。各项在同一把锁内读取：EndAway 同时改两项，
+// 进行中（见 BeginAway）或扣住响应头（见 Pin）时另加 awayLimit，实际只受 API 层的总上限约束。nil 上为 wait。各项在同一把锁内读取：EndAway 同时改两项，
 // 分开读可能读到结束后的状态与结束前的延长，算出一个偏小的值、提前写出响应头
 func (hold *StreamStartHold) Limit(startedAt time.Time, wait time.Duration) time.Duration {
 	if hold == nil {
 		return wait
 	}
 	hold.mu.Lock()
+	defer hold.mu.Unlock()
+	return hold.limitLocked(startedAt, wait)
+}
+
+// limitLocked 为 Limit 的计算（扣住响应头时同不在排队的一段一样另加 awayLimit，见 Pin）。调用方持有 mu
+func (hold *StreamStartHold) limitLocked(startedAt time.Time, wait time.Duration) time.Duration {
 	extension := hold.extension
 	if hold.starting > 0 {
 		extension += hold.pending
 	}
-	restartedAt, restartWait, base, away := hold.restartedAt, hold.restartWait, hold.restartBase, !hold.awaySince.IsZero()
-	hold.mu.Unlock()
 	limit := wait + extension
-	if !restartedAt.IsZero() {
-		limit = max(limit, restartedAt.Sub(startedAt)+max(wait, restartWait)+max(extension-base, 0))
+	if !hold.restartedAt.IsZero() {
+		limit = max(limit, hold.restartedAt.Sub(startedAt)+max(wait, hold.restartWait)+max(extension-hold.restartBase, 0))
 	}
-	if away {
+	if !hold.awaySince.IsZero() || hold.pinned > 0 {
 		limit += awayLimit
 	}
 	return limit
+}
+
+// SetSchedule 记下 API 层调用生成服务的时刻与扣住响应头的总上限（API 层为流式请求创建这份记录后立即调用）：生成服务据此算出距写出
+// 响应头还剩多久（见 CapRemaining）。只记下，不改变写出响应头的时刻
+func (hold *StreamStartHold) SetSchedule(startedAt time.Time, holdMax time.Duration) {
+	if hold == nil {
+		return
+	}
+	hold.mu.Lock()
+	hold.scheduledAt, hold.holdMax = startedAt, holdMax
+	hold.mu.Unlock()
+}
+
+// CapRemaining 返回 now 时距 API 层扣住响应头的总上限还剩多久（调用生成服务的时刻 + 总上限 − now，可能为负）：模型过载时流式请求按它判断
+// 还来不来得及再试一次（见 app 包 overload_guard.go），排队用掉的时间自然算在里面。没有设置（非流式请求、没有经过 API 层的调用）时 ok 为假，
+// 不套用这个上限
+func (hold *StreamStartHold) CapRemaining(now time.Time) (time.Duration, bool) {
+	if hold == nil {
+		return 0, false
+	}
+	hold.mu.Lock()
+	defer hold.mu.Unlock()
+	if hold.scheduledAt.IsZero() {
+		return 0, false
+	}
+	return hold.scheduledAt.Add(hold.holdMax).Sub(now), true
+}
+
+// Pin 扣住响应头（计数，与不在排队的一段、现场冷启动各自计数，Unpin 撤销一次）：扣住期间 API 层不按等待到期写出响应头，只受总上限
+// （streamStartHoldMax）约束。模型过载的试探、收紧中与刹车中继续换号或不再换号的请求用它保证 503 以 HTTP 状态返回，不是 200 之后的
+// 流内错误（见 app 包 overload_run.go）。响应头已经写出时不扣住、返回假（调用方按已写出处理）；nil 上返回假
+func (hold *StreamStartHold) Pin() bool {
+	if hold == nil {
+		return false
+	}
+	hold.mu.Lock()
+	if hold.committed {
+		hold.mu.Unlock()
+		return false
+	}
+	hold.pinned++
+	hold.mu.Unlock()
+	hold.notify()
+	return true
+}
+
+// Unpin 撤销一次 Pin（改用其他模型之前：目标模型按自己的等待写出响应头）；没有扣住时不做任何事
+func (hold *StreamStartHold) Unpin() {
+	if hold == nil {
+		return
+	}
+	hold.mu.Lock()
+	if hold.pinned > 0 {
+		hold.pinned--
+	}
+	hold.mu.Unlock()
+	hold.notify()
+}
+
+// CommitIfDue 由 API 层在判定等待已到、按到期写出响应头之前调用（startedAt 为调用生成服务的时刻，holdMax 为总上限）：在锁内复查，生成服务
+// 刚扣住（Pin）而还没到总上限时返回假（API 层继续等），否则记下响应头已写出、返回真。判断与记下在同一把锁里：生成服务要么在写出之前扣住
+// （之后的 503 仍以 HTTP 状态返回），要么看到已写出（Pin 返回假、Committed 为真，按原有规则继续换号），不会两边都以为对方没动。
+// 只看扣住：没有扣住时与原先一样按 API 层的判定写出。nil 上为真
+func (hold *StreamStartHold) CommitIfDue(startedAt time.Time, holdMax time.Duration) bool {
+	if hold == nil {
+		return true
+	}
+	hold.mu.Lock()
+	defer hold.mu.Unlock()
+	if hold.pinned > 0 && time.Since(startedAt) < holdMax {
+		return false
+	}
+	hold.committed = true
+	return true
+}
+
+// Committed 判断 API 层是否已按等待到期写出响应头（首个事件之前，之后的错误只能放进流里）；nil 上为假
+func (hold *StreamStartHold) Committed() bool {
+	if hold == nil {
+		return false
+	}
+	hold.mu.Lock()
+	defer hold.mu.Unlock()
+	return hold.committed
 }
 
 // State 返回已延长的等待与是否有现场冷启动在进行中

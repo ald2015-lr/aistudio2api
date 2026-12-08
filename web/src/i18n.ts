@@ -334,6 +334,16 @@ const zhCN = {
   'settings.buildChannelAwaitingMore': '；另有 {count} 个账号暂停已到期，等待试探',
   'settings.buildChannelAwaiting':
     'Build 通道生成：{count} 个账号的暂停已到期，等待试探（它们在 Build 上的下一次请求成功即恢复，再遇到就再暂停）',
+  'settings.overloadNormal': '模型过载：正常',
+  'settings.overloadPrefix': '模型过载：',
+  'settings.overloadKeyPaused':
+    '{pool} · {model} 刹车中，恢复 {until}，第 {level} 级，本段已拒绝 {rejected}',
+  'settings.overloadKeyAwaiting':
+    '{pool} · {model} 暂停已到期，等下一个请求试探，第 {level} 级，本段已拒绝 {rejected}',
+  'settings.overloadKeyProbing': '{pool} · {model} 试探中，第 {level} 级，本段已拒绝 {rejected}',
+  'settings.overloadKeyHot': '{pool} · {model} 收紧中（过载后最多再换 {retry} 个账号）',
+  'settings.overloadHour':
+    '（最近 1 小时：成立 {trips} 次，刹车拒绝 {rejected}，过载快速失败 {fastFailed}，换号用尽仍过载 {exhausted}）',
   'settings.streamPlaygroundModels': '流式优先 Playground 的模型',
   'settings.streamPlaygroundModelsHelp':
     '需要订阅权益的模型在 Build 通道只能一次性返回整段回复，流式输出会在最后一次性出现。列表中的模型的流式请求先用 Playground（逐块返回）；Playground 账号都在忙时立即改用 Build，不排队等待 Playground。逗号分隔的模型 ID；留空时 Playground 与 Build 照常轮询（默认）。非流式请求不受影响，降级判定拦截的模型按降级判定处理。修改后立即生效。',
@@ -349,6 +359,10 @@ const zhCN = {
   'settings.otherQueueWaitHelp':
     '不在上面两份主用模型列表里的模型（其他模型）因容量原因（账号全部忙碌、没有空闲的 Worker 槽位、Worker 启动或扩容中、补充池忙碌或扩容、等首个 Worker 预热）排队累计超过这个时长，就返回 429 并带 Retry-After，让客户端稍后重试，不再一直排队到请求超时。只算选号时的排队：失败的尝试、换号退避与候选全部冷却的等待都不计入，请求自己现场冷启动浏览器的时间按实测时长抵扣（最多为初始化超时）；出口限速的排队仍按它自己的 30 秒上限。流式请求写出响应头前相应多等这个时长加 5 秒，取得账号后、首个事件之前也一直等（合计最多 50 秒），让 429 以 HTTP 状态返回（前面反向代理的读超时要大于 50 秒；超过 45 秒时排队超限的 429 会改在流内返回）。默认 30s；0 表示关闭（与原先相同，一直排到请求超时；注意与主用模型排队上限的 0“不排队”不同）；不能超过请求超时。修改后立即生效，进行中的请求沿用开始时的上限。',
   'settings.ultraPrimaryQueueWait': 'Ultra/Pro 排队上限',
+  'settings.overloadRetry': '模型过载后最多再换账号数',
+  'settings.overloadPause': '模型过载刹车暂停',
+  'settings.overloadHelp':
+    '某个模型被上游判为过载（503，协议错误码 14：high demand、service unavailable）时尽快失败，不再挨个换号把失败拖到几十秒。判定按“分区 × 模型”：最近的尝试里过载占九成以上（至少 40 个样本、过载来自不同账号与不同请求）才成立。刹车暂停不为 0 时，成立后暂停这么久不往上游发这个模型的新请求，直接返回 503 并带 Retry-After 与 X-AIStudio2API-Reason: model_overload_pause；到期后放一个请求试探，试探失败暂停翻倍（最长 8 倍），任何成功立即解除。刹车中（“最多再换账号数”不为 0 时）响应头还没写出的请求遇到过载即停；已写出响应头（已是 200 流）的按原规则继续换号。“最多再换账号数”为过载比例高（只收紧时）或试探的请求遇到过载后最多再换几个账号，之后返回 503（model_overloaded）；0 表示不收紧、照旧换号（刹车中的试探与进行中的请求同样照旧换号）。排查路由 /trace/ 与指定账号的请求不受刹车拦截；过载不改用其他模型、不冷却账号。默认 1 与 15s；刹车暂停为 0 表示不刹车（只收紧），两项都为 0 时与没有这项功能时完全相同。修改后立即生效，刹车暂停改为 0 时立即解除全部暂停。',
   'settings.ultraPrimaryHelp':
     'Ultra/Pro 主用模型列表作用于 /ultra 与 /pro 请求（Pro 号池跳过只限 Ultra 的模型）；关闭“Ultra 号池的账户只服务 /ultra 请求”时，普通路径上不在上方普通列表里、但在这份列表里的模型（通常是只有 Ultra 号池的账户能服务的模型）也按这里的规则。这些模型没有额度时立即返回 429 并带 Retry-After，而不是在服务里一直换号重试：候选账户全部冷却时立即返回；请求中遇到额度 429 后，每日额度用完时最多再换 2 次账户，分钟限额与限流最多再换 5 次，每次额度失败后的那次换号只用已启动的 Worker，不为它现场冷启动备用账户。排队上限只限制等空闲账户或 Worker 的时间，规则与上方相同（0 表示不排队，不能超过请求超时）。逗号分隔的模型 ID，默认 gemini-4-argon；清空即关闭。修改后立即生效。',
   'channel.playground': 'Playground',
@@ -912,6 +926,20 @@ const zhCN = {
   'app.ultraPrimarySupplyDetail':
     'Ultra 主用模型 {model}：热为 Ultra 分区能服务它的常驻 Worker，冷却为 Ultra 分区对它冷却中的常驻 Worker（含 2 分钟内到期的短冷却，冷却到期前服务不了它），备用为 Ultra 号池里还能服务它的空闲账号（关闭 Pro 独立号池、开启“Pro 账户并入 Ultra 号池”时含 Pro 账户，最多统计 1000 个），约每 30 秒更新。备用为 0 表示 Ultra 号池里没有还能服务该模型的空闲账号（当天额度可能已用完，太平洋时间零点重置）；额度不足时该模型的请求立即返回 429，不在服务里排队重试',
   'app.proPrimarySupplyModel': 'Pro 主用 {model}：',
+  'app.overloadModel': '过载刹车 {model}：',
+  'app.ultraOverloadModel': 'Ultra 过载刹车 {model}：',
+  'app.proOverloadModel': 'Pro 过载刹车 {model}：',
+  'app.overloadHotModel': '过载收紧 {model}：',
+  'app.ultraOverloadHotModel': 'Ultra 过载收紧 {model}：',
+  'app.proOverloadHotModel': 'Pro 过载收紧 {model}：',
+  'app.overloadPaused': '剩 {seconds} 秒 · 已拒绝 {rejected}',
+  'app.overloadAwaiting': '等下一个请求试探 · 已拒绝 {rejected}',
+  'app.overloadProbing': '试探中 · 已拒绝 {rejected}',
+  'app.overloadHot': '过载后最多再换 {retry} 个账号',
+  'app.overloadDetail':
+    '{pool} · {model} 持续过载（上游 503、协议错误码 14）：新请求直接返回 503 与 Retry-After，不发往上游；到期后放一个请求试探，成功即解除，失败暂停翻倍。第 {level} 级（最高 3 级），本段试探 {probes} 次、已拒绝 {rejected} 个请求，自 {since} 起，恢复 {until}',
+  'app.overloadHotDetail':
+    '{pool} · {model} 过载比例高（刹车暂停为 0，只收紧）：请求遇到过载后最多再换 {retry} 个账号，之后返回 503；自 {since} 起',
   'app.proPrimarySupplyDetail':
     'Ultra/Pro 主用模型 {model} 在 Pro 分区的供给：热为 Pro 分区能服务它的常驻 Worker，冷却为 Pro 分区对它冷却中的常驻 Worker（含 2 分钟内到期的短冷却），备用为 Pro 号池里还能服务它的空闲账号（最多统计 1000 个），约每 30 秒更新。备用为 0 表示 Pro 号池里没有还能服务该模型的空闲账号（当天额度可能已用完，太平洋时间零点重置）；额度不足时 /pro 上该模型的请求立即返回 429，不借用 Ultra 号池',
   'app.prewarmActive': '预热中 · 进行 {inflight} · 本轮 {launched}',
@@ -1154,6 +1182,8 @@ const zhCN = {
   'settings.invalidPrimaryQueueWait': '主用模型排队上限应为 0（不排队）或不超过请求超时的时长，例如 10s',
   'settings.invalidOtherQueueWait':
     '其他模型排队上限应为 0（关闭）或不超过请求超时的时长，例如 30s',
+  'settings.invalidOverloadRetry': '模型过载后最多再换账号数应为 0（不收紧，照旧换号）到 4 的整数',
+  'settings.invalidOverloadPause': '模型过载刹车暂停应为 0（不刹车）或 5s 到 5m 的时长，例如 15s',
   'settings.invalidTierRuleModels': '{field}不能写 long- 开头的名称，请写基础模型 ID',
   'settings.invalidUltraPrimaryQueueWait':
     'Ultra 主用模型排队上限应为 0（不排队）或不超过请求超时的时长，例如 10s',
@@ -1260,6 +1290,7 @@ const zhCN = {
   'usage.canceled': '取消',
   'usage.rateLimited': '限流 429',
   'usage.otherErrors': '其他错误',
+  'usage.overloadPaused': '过载刹车拒绝',
   'usage.successRate': '成功率',
   'usage.successRateHelp': '成功 ÷（请求 − 客户端取消）。工具调用、达到输出上限与上游终止都计为成功',
   'usage.quality': '降级拦截率',
@@ -1324,6 +1355,7 @@ const zhCN = {
   'usage.state.limited': '达到输出上限',
   'usage.state.blocked': '上游终止',
   'usage.state.failed': '失败',
+  'usage.state.overload_paused': '过载刹车拒绝',
   'usage.state.cancelled': '已取消',
   'usage.downgrade': '降级判定',
   'usage.downgrade.rejected': '因降级拒绝',
@@ -2405,6 +2437,18 @@ const en: Record<TranslationKey, string> = {
     '; the pause of {count} more account(s) has expired, awaiting a probe',
   'settings.buildChannelAwaiting':
     'Build generation: the pause of {count} account(s) has expired, awaiting a probe (their next request on Build clears it on success or pauses them again)',
+  'settings.overloadNormal': 'Model overload: normal',
+  'settings.overloadPrefix': 'Model overload: ',
+  'settings.overloadKeyPaused':
+    '{pool} · {model} braking until {until}, level {level}, {rejected} rejected in this pause',
+  'settings.overloadKeyAwaiting':
+    '{pool} · {model} pause ended, awaiting a probe by the next request, level {level}, {rejected} rejected in this pause',
+  'settings.overloadKeyProbing':
+    '{pool} · {model} probing, level {level}, {rejected} rejected in this pause',
+  'settings.overloadKeyHot':
+    '{pool} · {model} tightened (at most {retry} more account(s) after an overload)',
+  'settings.overloadHour':
+    ' (last hour: tripped {trips} times, {rejected} rejected by the brake, {fastFailed} failed fast, {exhausted} still overloaded after switching)',
   'settings.streamPlaygroundModels': 'Models that stream via Playground first',
   'settings.streamPlaygroundModelsHelp':
     'Models that need a subscription return the whole reply at once on the Build channel, so streamed output appears all at once at the end. Streaming requests for the listed models use Playground first (streamed chunk by chunk) and switch to Build immediately when every Playground account is busy, without waiting for Playground. Comma-separated model IDs; leave empty to let Playground and Build rotate as usual (default). Non-streaming requests are not affected, and models covered by the downgrade guard follow the downgrade guard. Changes apply immediately.',
@@ -2420,6 +2464,10 @@ const en: Record<TranslationKey, string> = {
   'settings.otherQueueWaitHelp':
     'Requests for models that are in neither primary model list above (other models) get a 429 with Retry-After once they have queued this long in total for capacity reasons (every account busy, no free worker slot, a worker starting or scaling up, the extra pool busy or scaling up, waiting for the first worker to warm up), so the client retries later instead of queuing until the request timeout. Only queuing while picking an account counts: failed attempts, retry backoff and waiting while every candidate is cooling down do not, and the browser start-up of a cold start the request runs for itself is credited by its measured time (at most the init timeout); queuing on a rate-limited egress keeps its own 30-second limit. Streaming requests hold the response headers for this long plus 5 seconds, and also from getting an account until the first event (at most 50 seconds in total), so that the 429 comes back as an HTTP status (reverse proxies in front need a read timeout above 50 seconds; above 45 seconds a queue-limit 429 is sent inside the stream instead). Defaults to 30s; 0 turns it off (queue until the request timeout as before, unlike the primary model queue limit, where 0 means never queue); it cannot exceed the request timeout. Changes apply immediately; requests already running keep the limit they started with.',
   'settings.ultraPrimaryQueueWait': 'Ultra/Pro queue limit',
+  'settings.overloadRetry': 'Accounts to try after a model overload',
+  'settings.overloadPause': 'Model overload pause',
+  'settings.overloadHelp':
+    'Fails fast when the upstream reports a model as overloaded (503, RPC code 14: high demand, service unavailable) instead of switching accounts one by one and stretching the failure to tens of seconds. The check is per partition and model: it trips only when overloads make up at least 90% of the recent attempts (at least 40 samples, from different accounts and different requests). With a non-zero pause, new requests for that model are not sent upstream for this long once it trips; they get a 503 with Retry-After and X-AIStudio2API-Reason: model_overload_pause. When the pause ends one request goes through as a probe: a failed probe doubles the pause (up to 8 times), and any success lifts it at once. While braking (with "Accounts to try" above 0), a request whose response headers are not written yet stops at its next overload; one that already started a 200 stream keeps switching accounts under the usual rules. "Accounts to try" is how many more accounts a request may try after an overload while the overload ratio is high (tighten only) or while probing, before it gets a 503 (model_overloaded); 0 means no tightening: requests switch accounts as usual, including probes and requests in flight while braking. /trace/ requests and requests for a specific account are never braked; an overload never switches to another model and never cools an account down. Defaults to 1 and 15s; a pause of 0 never brakes (tighten only), and with both at 0 the service behaves exactly as without this feature. Changes apply immediately; setting the pause to 0 lifts every pause at once.',
   'settings.ultraPrimaryHelp':
     'The Ultra/Pro primary model list applies to /ultra and /pro requests (the Pro pool skips Ultra-only models). When "Ultra-pool accounts only serve /ultra requests" is off, models on normal paths that are not in the normal list above but are in this list (usually models only Ultra-pool accounts can serve) follow these rules too. When these models are out of quota the request gets a 429 with Retry-After right away instead of switching accounts inside the service over and over: it returns at once when every candidate account is cooling down, and after a quota 429 during a request it switches accounts at most 2 more times when the daily quota is used up and at most 5 more times for per-minute limits and rate limits; the switch right after each quota failure uses only workers that are already running and never cold-starts a standby account for it. The queue limit only bounds the wait for a free account or worker and follows the same rules as above (0 never queues; it cannot exceed the request timeout). Comma-separated model IDs; defaults to gemini-4-argon; clear it to turn this off. Changes apply immediately.',
   'channel.playground': 'Playground',
@@ -3013,6 +3061,20 @@ const en: Record<TranslationKey, string> = {
   'app.ultraPrimarySupplyDetail':
     "Ultra primary model {model}: warm is the number of resident workers in the Ultra partition that can serve it, cooling the number of resident workers in the Ultra partition cooling down for it (including short cooldowns ending within 2 minutes; they cannot serve it until the cooldown ends), standby the number of idle Ultra-pool accounts that still can (including Pro accounts when they are put in the Ultra pool with the separate Pro pool off; counted up to 1000), refreshed about every 30 seconds. Standby 0 means no idle Ultra-pool account can serve this model any more (the day's quota is probably used up; it resets at midnight Pacific time). When quota runs out, requests for this model get a 429 right away instead of queuing and retrying inside the service",
   'app.proPrimarySupplyModel': 'Pro primary {model}:',
+  'app.overloadModel': 'Overload brake {model}:',
+  'app.ultraOverloadModel': 'Ultra overload brake {model}:',
+  'app.proOverloadModel': 'Pro overload brake {model}:',
+  'app.overloadHotModel': 'Overload tightening {model}:',
+  'app.ultraOverloadHotModel': 'Ultra overload tightening {model}:',
+  'app.proOverloadHotModel': 'Pro overload tightening {model}:',
+  'app.overloadPaused': '{seconds}s left · {rejected} rejected',
+  'app.overloadAwaiting': 'awaiting a probe · {rejected} rejected',
+  'app.overloadProbing': 'probing · {rejected} rejected',
+  'app.overloadHot': 'at most {retry} more account(s) after an overload',
+  'app.overloadDetail':
+    '{model} keeps being overloaded in the {pool} partition (upstream 503, RPC code 14): new requests get a 503 with Retry-After and are not sent upstream; when the pause ends one request goes through as a probe, a success lifts the brake and a failure doubles the pause. Level {level} (at most 3), {probes} probe(s) and {rejected} rejected request(s) in this pause, since {since}, until {until}',
+  'app.overloadHotDetail':
+    '{model} has a high overload ratio in the {pool} partition (pause is 0, tighten only): after an overload a request tries at most {retry} more account(s), then gets a 503; since {since}',
   'app.proPrimarySupplyDetail':
     "Supply of the Ultra/Pro primary model {model} in the Pro partition: warm is the number of resident workers in the Pro partition that can serve it, cooling the number of resident workers in the Pro partition cooling down for it (including short cooldowns ending within 2 minutes), standby the number of idle Pro-pool accounts that still can (counted up to 1000), refreshed about every 30 seconds. Standby 0 means no idle Pro-pool account can serve this model any more (the day's quota is probably used up; it resets at midnight Pacific time). When quota runs out, /pro requests for this model get a 429 right away and never borrow the Ultra pool",
   'app.prewarmActive': 'Prewarming · {inflight} running · {launched} this round',
@@ -3268,6 +3330,10 @@ const en: Record<TranslationKey, string> = {
     'Primary model queue limit must be 0 (never queue) or a duration not longer than the request timeout, such as 10s',
   'settings.invalidOtherQueueWait':
     'Queue limit for other models must be 0 (off) or a duration not longer than the request timeout, such as 30s',
+  'settings.invalidOverloadRetry':
+    'Accounts to try after a model overload must be an integer from 0 (no tightening, switch as usual) to 4',
+  'settings.invalidOverloadPause':
+    'Model overload pause must be 0 (never brake) or a duration from 5s to 5m, such as 15s',
   'settings.invalidTierRuleModels': '{field} cannot contain names starting with long-; write the base model ID',
   'settings.invalidUltraPrimaryQueueWait':
     'Ultra primary model queue limit must be 0 (never queue) or a duration not longer than the request timeout, such as 10s',
@@ -3375,6 +3441,7 @@ const en: Record<TranslationKey, string> = {
   'usage.canceled': 'Canceled',
   'usage.rateLimited': 'Rate limited 429',
   'usage.otherErrors': 'Other errors',
+  'usage.overloadPaused': 'Overload brake',
   'usage.successRate': 'Success rate',
   'usage.successRateHelp': 'Succeeded ÷ (requests − client cancellations). Tool calls, output limits and upstream stops count as succeeded',
   'usage.quality': 'Downgrade rejections',
@@ -3439,6 +3506,7 @@ const en: Record<TranslationKey, string> = {
   'usage.state.limited': 'Output limit reached',
   'usage.state.blocked': 'Stopped upstream',
   'usage.state.failed': 'Failed',
+  'usage.state.overload_paused': 'Overload brake',
   'usage.state.cancelled': 'Canceled',
   'usage.downgrade': 'Downgrade check',
   'usage.downgrade.rejected': 'Rejected as downgraded',

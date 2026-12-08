@@ -88,6 +88,7 @@ type UsageStats struct {
 	Succeeded       int64        `json:"succeeded"`
 	Failed          int64        `json:"failed"`
 	Canceled        int64        `json:"canceled"`
+	OverloadPaused  int64        `json:"overload_paused"` // 被模型过载刹车拒绝、没有发往上游的请求数（状态 overload_paused，同时计入 Failed）
 	RateLimited     int64        `json:"rate_limited"`
 	InputTokens     int64        `json:"input_tokens"`
 	ReasoningTokens int64        `json:"reasoning_tokens"`

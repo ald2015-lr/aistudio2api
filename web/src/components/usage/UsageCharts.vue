@@ -9,6 +9,7 @@ import {
   assignColors,
   dimensions,
   otherColor,
+  otherFailures,
   readPreference,
   successRate,
   writePreference,
@@ -179,9 +180,14 @@ const outcomesOption = computed(() => {
         buckets.map((item) => item.rate_limited),
       ),
       bar(
+        t('usage.overloadPaused'),
+        '#f97316',
+        buckets.map((item) => item.overload_paused ?? 0),
+      ),
+      bar(
         t('usage.otherErrors'),
         '#ef4444',
-        buckets.map((item) => item.failed - item.rate_limited),
+        buckets.map((item) => otherFailures(item)),
       ),
       bar(
         t('usage.canceled'),

@@ -78,11 +78,14 @@ func (admin *runtimeAdmin) RecordAccessStart(entry api.AccessLog) {
 	admin.recordRequestLog(entry.Account, "INFO", "request.started", "请求开始", data)
 }
 
-// requestOutcome 判定请求结果状态、日志级别与摘要，区分工具调用、限制与失败
+// requestOutcome 判定请求结果状态、日志级别与摘要，区分工具调用、限制与失败。模型过载刹车拒绝（没有发往上游的 503，见
+// api.MarkAccessLogOverloadPaused）单独记为 overload_paused：汇总键本来就含状态，不需要迁移；用量汇总里同样计入失败（见 requestdb 的 aggregate）
 func requestOutcome(entry api.AccessLog) (string, string, string) {
 	switch {
 	case entry.Canceled || entry.Status == 499:
 		return "cancelled", "WARN", "请求已取消"
+	case entry.OverloadPaused && entry.Status == http.StatusServiceUnavailable:
+		return "overload_paused", "WARN", "模型过载刹车中，未发往上游"
 	case entry.Status >= http.StatusBadRequest || entry.Error != "":
 		return "failed", "ERROR", "请求失败"
 	case entry.Warmup:

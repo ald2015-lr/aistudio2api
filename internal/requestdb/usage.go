@@ -148,12 +148,14 @@ func storedPool(value string) string {
 	return value
 }
 
-// aggregate 累计一组条目；耗时与首个事件只统计成功请求，工具调用、输出上限与上游终止都计为成功
+// aggregate 累计一组条目；耗时与首个事件只统计成功请求，工具调用、输出上限与上游终止都计为成功；模型过载刹车拒绝（overload_paused）
+// 计入失败，另单独计数
 type aggregate struct {
 	requests        int64
 	succeeded       int64
 	failed          int64
 	canceled        int64
+	overloadPaused  int64
 	rateLimited     int64
 	inputTokens     int64
 	reasoningTokens int64
@@ -179,6 +181,9 @@ func (total *aggregate) add(value *entry) {
 	switch value.state {
 	case "failed":
 		total.failed += value.requests
+	case "overload_paused":
+		total.failed += value.requests
+		total.overloadPaused += value.requests
 	case "cancelled":
 		total.canceled += value.requests
 	default:
@@ -208,7 +213,7 @@ func (total *aggregate) add(value *entry) {
 func (total *aggregate) stats() api.UsageStats {
 	stats := api.UsageStats{
 		Requests: total.requests, Succeeded: total.succeeded, Failed: total.failed, Canceled: total.canceled,
-		RateLimited: total.rateLimited, InputTokens: total.inputTokens, ReasoningTokens: total.reasoningTokens,
+		OverloadPaused: total.overloadPaused, RateLimited: total.rateLimited, InputTokens: total.inputTokens, ReasoningTokens: total.reasoningTokens,
 		ReplyTokens: total.replyTokens, TotalTokens: total.totalTokens,
 		DowngradeChecked: total.downgradeChecked, DowngradeRejected: total.downgradeRejected,
 		Replies: total.replies, DuplicateReplies: total.duplicates,

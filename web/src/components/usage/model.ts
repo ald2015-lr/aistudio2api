@@ -198,6 +198,11 @@ export function liveRange(range: RangePreset): boolean {
   return range !== 'yesterday' && range !== 'lastMonth' && range !== 'custom'
 }
 
+// otherFailures 返回失败里除限流 429 与模型过载刹车拒绝（没有发往上游，旧版服务端不返回时按 0）以外的部分
+export function otherFailures(stats: UsageStats): number {
+  return stats.failed - stats.rate_limited - (stats.overload_paused ?? 0)
+}
+
 // successRate 返回排除客户端取消后的成功比例
 export function successRate(stats: UsageStats): number | null {
   const counted = stats.requests - stats.canceled
@@ -250,9 +255,10 @@ export const protocolLabels: Record<string, string> = {
   interactions: 'Gemini Interactions',
 }
 
-// stateTone 返回请求结果徽标的色调：失败红、取消灰、完成与工具调用绿，达到输出上限与上游终止黄
+// stateTone 返回请求结果徽标的色调：失败红、模型过载刹车拒绝（没有发往上游）橙、取消灰、完成与工具调用绿，达到输出上限与上游终止黄
 export function stateTone(state: string): string {
   if (state === 'failed') return 'bg-red-500/15 text-red-300'
+  if (state === 'overload_paused') return 'bg-orange-500/15 text-orange-300'
   if (state === 'cancelled') return 'bg-gray-500/15 text-gray-300'
   if (state === 'completed' || state === 'tool_calls') return 'bg-green-500/15 text-green-300'
   return 'bg-yellow-500/15 text-yellow-300'

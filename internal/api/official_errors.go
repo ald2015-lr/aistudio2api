@@ -91,6 +91,13 @@ func publicErrorFor(err error, model string) publicError {
 		}
 		return publicError{Status: http.StatusBadRequest, RPC: "INVALID_ARGUMENT", Message: aistudio.DowngradePublicMessage, Kind: publicKindBlocked}
 	}
+	// 模型过载（上游 503、协议错误码 14）结束的请求（刹车拒绝、过载快速失败、换号用尽仍过载，见 aistudio.ModelOverloadedError）：一律按 503
+	// UNAVAILABLE 与官方过载文案返回（Messages 格式为 overloaded_error，Gemini 为 UNAVAILABLE），Retry-After 与消息末尾的重试提示按它的 RetryAt。
+	// 必须在 RPCError 之前认：刹车拒绝没有上游错误，落到后面会成为 “The service is currently unavailable.” 与 api_error
+	var overloaded *aistudio.ModelOverloadedError
+	if errors.As(err, &overloaded) {
+		return publicError{Status: http.StatusServiceUnavailable, RPC: "UNAVAILABLE", Message: officialOverloadedMessage, Kind: publicKindOverloaded}
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return publicError{Status: http.StatusGatewayTimeout, RPC: "DEADLINE_EXCEEDED", Message: officialDeadlineMessage}
 	}
@@ -628,11 +635,12 @@ func publicErrorWithRetry(err error, model string) (publicError, int64) {
 	return public, seconds
 }
 
-// LimitReasonHeader 为 429 响应上区分本地与上游原因的响应头（N5）：对外文案与状态码不变（兼容中转与客户端），
-// 只多一个头，客户端、中转与排查时据此知道 429 是本地排队或冷却产生的，还是上游拒绝
+// LimitReasonHeader 为 429 响应与模型过载的 503 响应上区分原因的响应头（N5）：对外文案与状态码不变（兼容中转与客户端），
+// 只多一个头，客户端、中转与排查时据此知道 429 是本地排队或冷却产生的，还是上游拒绝；503 只在模型过载时写（见 setLimitReason），
+// 区分请求到过上游、因过载结束与刹车中本地拒绝
 const LimitReasonHeader = "X-AIStudio2API-Reason"
 
-// 429 原因响应头的取值
+// 原因响应头的取值：前四个只写在 429 上，模型过载的两个只写在 503 上
 const (
 	// LimitReasonLocalQueue 为本地排队超限（号池繁忙：没有空闲的账号或 Worker），请求多半没有发往上游
 	LimitReasonLocalQueue = "local_queue"
@@ -642,10 +650,22 @@ const (
 	LimitReasonUpstreamQuota = "upstream_quota"
 	// LimitReasonEgressLimited 为出口限流：出口限速排队超限，所在出口正在限流、换号已达上限，或要冷启动的 Worker 被出口闸门暂停
 	LimitReasonEgressLimited = "egress_limited"
+	// LimitReasonModelOverloaded 为模型过载（503）：请求到过上游、因上游过载（协议错误码 14）结束，含过载快速失败与换号用尽仍过载
+	LimitReasonModelOverloaded = "model_overloaded"
+	// LimitReasonOverloadPause 为模型过载刹车中（503）：请求被本地拒绝，没有发往上游
+	LimitReasonOverloadPause = "model_overload_pause"
 )
 
-// limitReasonFor 返回 429 的原因（判断顺序与 publicErrorFor 一致），不认识的错误为空（不写响应头）
+// limitReasonFor 返回 429 与模型过载 503 的原因（判断顺序与 publicErrorFor 一致），不认识的错误为空（不写响应头）。
+// 模型过载的包装（aistudio.ModelOverloadedError）最先认：它能 Unwrap 到上游的 RPCError，放在后面会被当成 upstream_quota
 func limitReasonFor(err error) string {
+	var overloaded *aistudio.ModelOverloadedError
+	if errors.As(err, &overloaded) {
+		if overloaded.Kind == aistudio.ModelOverloadKindPaused {
+			return LimitReasonOverloadPause
+		}
+		return LimitReasonModelOverloaded
+	}
 	var quota *aistudio.PrimaryQuotaError
 	if errors.As(err, &quota) {
 		// Ultra 主用模型在出口限流时达到换号上限：Kind 仍是 QuotaFailUltraPrimary（文案不变），按 Reason 认出口限流
@@ -675,12 +695,19 @@ func limitReasonFor(err error) string {
 	return ""
 }
 
-// setLimitReason 在 429 响应上写原因响应头（见 LimitReasonHeader）
+// setLimitReason 在 429 响应与模型过载的 503 响应上写原因响应头（见 LimitReasonHeader）：503 只写模型过载的两个取值，上游原样的 503
+// （功能关闭时的过载、其他 5xx）与其他 503 照旧不写
 func setLimitReason(w http.ResponseWriter, err error, status int) {
-	if status != http.StatusTooManyRequests {
-		return
+	reason := ""
+	switch status {
+	case http.StatusTooManyRequests:
+		reason = limitReasonFor(err)
+	case http.StatusServiceUnavailable:
+		if reason = limitReasonFor(err); reason != LimitReasonModelOverloaded && reason != LimitReasonOverloadPause {
+			reason = ""
+		}
 	}
-	if reason := limitReasonFor(err); reason != "" {
+	if reason != "" {
 		w.Header().Set(LimitReasonHeader, reason)
 	}
 }

@@ -197,6 +197,8 @@ func newRuntime(
 	service.setStreamPlaygroundModels(cfg.StreamPlaygroundModels)
 	service.setPrimaryModelSettings(cfg.PrimaryModels, cfg.PrimaryQueueWait, cfg.UltraPrimaryModels, cfg.UltraPrimaryQueueWait)
 	service.setOtherQueueWait(cfg.OtherQueueWait)
+	// 模型过载快速失败（OVERLOAD_RETRY、OVERLOAD_PAUSE，见 overload_guard.go）：热更新只在保存设置时应用，启动后生效的就是这里设置的值
+	service.setOverloadSettings(cfg.OverloadRetry, cfg.OverloadPause)
 	service.setModelFallbacks(cfg.ModelFallbacks, cfg.ModelFallbackScope)
 	// 模型目录写盘缓存：一次加锁恢复账户池与 Client 的目录与权益（含 Pro/Ultra 的权益头），启动时不发目录请求即可预热，
 	// 后台只低速刷新缺失与过期的账户（见 catalog_cache.go、catalog_sync.go）。要在账户目录扫描与新账户处理开始之前
@@ -3184,6 +3186,10 @@ type trackedService struct {
 	// 经 buildPauses 读取（测试直接构造的实例在第一次使用时建立）
 	buildPause     *buildPauseTracker
 	buildPauseOnce sync.Once
+	// overload 为模型过载（上游 503、协议错误码 14）的判定与刹车（见 overload_guard.go），进程内、不持久化；经 overloadGuard 读取
+	// （测试直接构造的实例在第一次使用时建立）。零值设置即关闭（OVERLOAD_RETRY 与 OVERLOAD_PAUSE 都为 0），与旧版相同
+	overload     *overloadGuard
+	overloadOnce sync.Once
 	// quota 学习各模型 Build 与 Playground 是否共用每日额度，结论跨重启保存
 	quota *quotaSharing
 	// tierRuleNotes 记下已写进运行日志的权益规则提示（见 tier_rules.go），同样的内容不重复写
@@ -3298,6 +3304,7 @@ func newTrackedService(
 	}
 	tracked.catalogSync = newCatalogSyncer(tracked)
 	tracked.buildPause = newBuildPauseTracker(pool, requests)
+	tracked.overload = newOverloadGuard(lifecycle, pool, requests)
 	// 冷却淘汰成功后立即补齐预热，不等 keepWarm 的下一个周期；是否在运行由 prewarmIfRunning 判断。
 	// 替补只在生成服务运行时启动，排空超时按请求超时与总时长上限计算（见 worker_drain.go）
 	if workers != nil {
@@ -5350,6 +5357,8 @@ func (service *trackedService) generateForModel(
 	var temporaryCopies *aistudio.TemporaryFileCopies
 	// forwarding 为已交给 forwardEvents：它一进入就注册了自己的恢复与清理，负责释放租约并关闭事件流
 	forwarding := false
+	// overload 为这次运行的模型过载状态（见 overload_run.go，入口判断时建立）；功能关闭时为 nil，下面的调用都不做任何事
+	var overload *overloadRun
 	defer func() {
 		value := recover()
 		if value == nil {
@@ -5363,6 +5372,7 @@ func (service *trackedService) generateForModel(
 		// 换号重试中 panic：把错误交给协议层，取消请求并限时读完这次尝试的事件流后释放持有的租约（与正常路径先读完再释放的顺序相同），
 		// 清理临时文件副本，按失败结束本请求，不让进程退出
 		err := service.recoveredPanic(request.ID, "service", "生成重试", value)
+		overload.settle("生成重试 panic")
 		api.SetAccessLogError(requestCtx, err)
 		select {
 		case destination <- aistudio.Event{Kind: aistudio.EventError, Err: err}:
@@ -5397,6 +5407,9 @@ func (service *trackedService) generateForModel(
 	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
 	unbound := requestedAccountID == "" && resourceID == ""
 	fileBound := requestedAccountID == "" && resourceID != ""
+	// 模型过载刹车（OVERLOAD_RETRY、OVERLOAD_PAUSE 不全为 0，见 overload_guard.go）：请求号池能用到的分区对该模型都在刹车中时，在选号之前
+	// 拒绝（503，没有发往上游，下面不选号、不排队、不准备附件，按原有的结束分支返回）或领试探票；排查请求与指定账号的请求不拦截、只计入观测
+	overload = service.overloadGuard().admit(scope, modelID, request.ID, trace != nil || requestedAccountID != "")
 	// schedulable 为号池内可调度的账户数（补充池的换号上限用，见下文 borrowPlan）
 	schedulable := 0
 	if unbound || fileBound {
@@ -5411,6 +5424,19 @@ func (service *trackedService) generateForModel(
 	// firstHeldAt 为交出回复的那次发送扣住第一个上游事件的时刻（工具约束要求必须调用，见 firstEventDeadline.heldAt），没有扣住时为零值
 	var firstHeldAt time.Time
 	var err error
+	if overload != nil {
+		if rejection := overload.rejection(); rejection != nil {
+			err, maxAttempts = rejection, 0
+		}
+		// 入口判断写进请求时间线（拒绝、领到试探票；改用其他模型的目标被挡下时写记为不可用）；试探与入口时就在收紧中的请求从放行起扣住
+		// 流式响应头
+		overloadRequestID := request.ID
+		overload.fallbackTarget = fallback != nil
+		overload.attach(aistudio.StreamStartHoldFromContext(clientCtx), func(source string, level string, message string) {
+			trace.Note(message)
+			service.requests.logRequestProgress(overloadRequestID, source, level, message)
+		})
+	}
 	originalContents := request.Contents
 	// interactionModel：Interaction 模型（gemini-omni，见 aistudio.InteractionModel）的请求带内联附件（没有内联附件时不查模型，与原先相同）。
 	// 能内联的图片（PNG、JPEG、WebP、HEIC、HEIF、BMP、TIFF，按文件头识别）照官网原字节内联发送（Content field 2，不经 Drive）：选号前把 GIF
@@ -5419,7 +5445,7 @@ func (service *trackedService) generateForModel(
 	inlineCount, _ := inlineMediaInput(originalContents)
 	interactionModel := inlineCount > 0 && service.pool.InteractionModel(modelID)
 	imageHint := ""
-	if interactionModel {
+	if interactionModel && err == nil {
 		prepared, report, prepareErr := aistudio.PrepareInteractionImages(requestCtx, originalContents)
 		if prepareErr != nil {
 			err = prepareErr
@@ -5442,7 +5468,8 @@ func (service *trackedService) generateForModel(
 	// borrowPlan 为补充池（EXTRA_POOL）的借用计划（见 extra_select.go）：不固定账户、不引用文件或视频、不需要 Drive、不在降级判定中的请求可以借用，
 	// 选号上下文带上它，acquireLease 据此借用。请求开始时补充池开启时换号上限计入可借出的补充池 Worker（不超过每请求换号硬上限）；
 	// 补充池关闭时只有这一次分配，各处判断都为假
-	borrowPlan := service.newExtraPlan(requestCtx, scope, modelID, unbound && !driveRequired && diag.guard() == nil)
+	// 模型过载的试探只在请求号池自己的分区里试（试探票按分区），不借补充池
+	borrowPlan := service.newExtraPlan(requestCtx, scope, modelID, unbound && !driveRequired && diag.guard() == nil && !overload.isProbe())
 	if maxAttempts > 0 {
 		maxAttempts = borrowPlan.attemptCeiling(maxAttempts, schedulable)
 	}
@@ -6050,6 +6077,8 @@ func (service *trackedService) generateForModel(
 			service.requests.logRequestProgress(request.ID, "service", "INFO", omniSelectionNote(selection, service.pool.CandidateIndexSummary(selection)))
 		}
 		request.AccountID = lease.Account().ID
+		// leasePartition 为租约账号的家分区（补充池借来的账号同样是它自己的分区）：模型过载按（分区，模型）判定，功能关闭时不查
+		leasePartition := overload.partitionOf(lease)
 		workerGeneration := service.workers.WorkerGeneration(request.AccountID)
 		// triedBefore：本请求之前已在这个账号上尝试过（已记进 tried）。这次只在它的 Build 上被官网停用时据此决定是否把它移出 tried
 		// （不占每请求换号硬上限，见下文 buildDisabled 的 default 分支）
@@ -6281,6 +6310,11 @@ func (service *trackedService) generateForModel(
 			service.requests.logRequestProgress(noteRequestID, noteSource, "INFO", message)
 		})
 		attemptCtx = aistudio.ContextWithRegenerationBudget(attemptCtx, regenerations)
+		// 流尾的模型过载在同账号重发前按过载策略决定（过载收紧中、刹车中与试探时不重发，见 overload_run.go）；功能关闭时不挂，与原先相同
+		attemptPolicy := overload.policy(leasePartition, request.AccountID)
+		if attemptPolicy != nil {
+			attemptCtx = aistudio.ContextWithOverloadPolicy(attemptCtx, attemptPolicy)
+		}
 		regenerationsBefore = regenerations.Used()
 		// 重新生成与续写回退的重发各自重新起算首事件计时，剩余不够再来一次时不重新生成（见 aistudio/regenerate.go）
 		attemptCtx = aistudio.ContextWithFirstEventClock(attemptCtx, firstEvent)
@@ -6424,6 +6458,8 @@ func (service *trackedService) generateForModel(
 				// Build 生成暂停中的试探成功，或暂停过的账号在 Build 上成功：解除暂停（见 build_pause.go）；没有暂停记录时不加锁
 				pauses.succeeded(request.AccountID, accountLabel, probeAttempt)
 			}
+			// 模型过载：计入成功，该分区在刹车中即解除（试探成功、进行中的请求成功或排查请求成功）
+			overload.succeeded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt))
 		}
 		// 首事件前期限在这次尝试中到期：记下停在哪一步，写进最终错误（见 startDeadlineError）
 		if err != nil && startCutWhere == "" && phase.startExpired() &&
@@ -6932,6 +6968,18 @@ func (service *trackedService) generateForModel(
 				service.requests.logRequestProgress(request.ID, accountLabel, "WARN", "输入超过模型上限（提示词过长），不换号、不冷却，按 400 返回 | 原因="+progressReason(err))
 			}
 		}
+		// 模型过载（上游 503、协议错误码 14，见 overload_run.go）：先计入按（分区，模型）的判定（可能就此成立刹车），试探在票所属分区的第一个
+		// 过载处出结论；再按收紧与刹车的规则决定是否不再换号：不再换号时不回原账号、不退避，循环后包装为过载快速失败。功能关闭时不做任何事；
+		// 出口判定照旧按上面的其他失败计入（不改口径）
+		overload.absorb(attemptPolicy)
+		if overload != nil && generated && requestCtx.Err() == nil && aistudio.ModelOverloadFailure(attemptErr) {
+			overload.overloaded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt), attemptErr)
+			if retryable && overload.afterOverload(overloadAttempt{
+				partition: leasePartition, label: accountLabel, err: attemptErr, backoff: generateRetryBackoff(hardFailures + 1),
+			}) {
+				retryable = false
+			}
+		}
 		// countsHard：这次失败换号时计入连续失败上限（hardFailures，见下文）。没等到关闭就换号时 recoverWorker 一定为 false，
 		// 是否计入只看这几项
 		countsHard := (!cooled || modelForbidden) && !switchedToBuild && !inputLimitRetry && !quotaFailure && !buildDisabled && !driveMissing &&
@@ -7179,7 +7227,9 @@ func (service *trackedService) generateForModel(
 	if startCutBetween {
 		markStartCut = phase.betweenAttemptsDeadlineError
 	}
+	cutApplied := false
 	if cut, ok := markStartCut(err, startCutWhere); ok {
+		cutApplied = true
 		reason := progressReason(err)
 		err = cut
 		where := cut.where
@@ -7197,7 +7247,12 @@ func (service *trackedService) generateForModel(
 	if errors.As(err, &verifyBlocked) && verifyBlocked.VerifyParked() && verifyBlocked.Pool == aistudio.PoolScopeAll {
 		verifyBlocked.Pool = scope
 	}
+	// 以模型过载结束：包装为过载快速失败或换号用尽仍过载（对外 503、Retry-After 与原因头，见 overloadRun.wrapEnd）；首事件前期限截断、
+	// 请求已结束与额度不足等照原来的错误返回
+	err = overload.wrapEnd(requestCtx, err, cutApplied, len(tried))
 	if err != nil {
+		// runErr 为这次运行（这个模型）自己的结束错误：改用其他模型之后最终错误换成按源模型的包装，试探的解除原因仍按这次运行写
+		runErr := err
 		// 额度用完、还没有交出任何事件：按 MODEL_FALLBACKS 改用其他模型（见 model_fallback.go），按目标模型重新走一遍；
 		// 不改用时 err 不变，改用过而所有目标都不可用时换成按源模型原来的错误、Retry-After 取最早恢复的包装
 		next, run, finalErr := service.continueWithModelFallback(requestCtx, entry, resourceID, diag, generationStartedAt, fallback, err)
@@ -7206,11 +7261,27 @@ func (service *trackedService) generateForModel(
 			// 按到期判断（改用时已从改用时刻起按目标模型重新计，见 aistudio.StreamStartHold.RestartWait），目标模型另带自己的预算。
 			// 不改用、以错误结束时不结束这一段：错误事件交给 API 层之前不会因为恢复按到期判断而先写出响应头
 			budget.rejoinQueue()
+			// 试探请求改用其他模型：源模型这边没有过载证据就结束（额度不足等），解除刹车、不翻倍；撤销本运行对响应头的扣住，目标模型按自己的等待
+			overload.settle(overloadSettleWhy(err) + "，改用其他模型")
+			overload.unpin()
 			service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, *next, resourceID, destination, diag, run)
 			return
 		}
 		// 最终出口：生成服务停止或重启结束的请求按 serviceStoppedError 返回（换号循环与改用其他模型都已按原来的取消处理完）
 		err = endedRequestError(requestCtx, finalErr)
+		var overloaded *aistudio.ModelOverloadedError
+		if errors.As(err, &overloaded) {
+			if overloaded.Kind == aistudio.ModelOverloadKindPaused {
+				// 模型过载刹车拒绝（没有发往上游）：请求日志与用量账本单独记为 overload_paused
+				api.MarkAccessLogOverloadPaused(requestCtx)
+			}
+			// 最近一小时的刹车拒绝、快速失败与换号用尽仍过载都在请求最终以它结束时计（刹车拒绝与账本 overload_paused 同口径）：改用其他模型时
+			// 目标模型以过载结束的记为目标“不可用”、按源模型的错误结束，不到这里
+			service.overloadGuard().noteEnd(overloaded.Kind)
+		}
+		// 试探请求以没有过载证据的错误结束（额度不足、全部冷却、号池繁忙、取消等）：解除刹车、不翻倍；以错误结束时不撤销扣住。原因按这次运行
+		// 自己的结束错误（改用其他模型的目标领了试探票时，不写成源模型的错误）
+		overload.settle(overloadSettleWhy(runErr))
 		if activity != nil {
 			api.SetAccessLogUpstreamBytes(requestCtx, activity.bytes.Load())
 		}
@@ -7224,6 +7295,8 @@ func (service *trackedService) generateForModel(
 		close(destination)
 		return
 	}
+	// 试探票在票所属分区以外成功（多分区号池）时同样没有过载证据：解除，不翻倍
+	overload.settle(overloadSettleWhy(nil))
 	forwarding = true
 	if diag != nil {
 		diag.regenerations, diag.regenerationsBefore = regenerations, regenerationsBefore

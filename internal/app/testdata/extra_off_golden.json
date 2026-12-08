@@ -149,6 +149,7 @@
         "INFO service 服务配置已保存 [runtime.message]",
         "INFO service 数据型心跳设置已更新并立即生效 | 开启=true [runtime.message]",
         "INFO service 视频模型忽略系统提示设置已更新并立即生效 | 开启=true [runtime.message]",
+        "INFO service 模型过载快速失败设置已更新并立即生效 | OVERLOAD_RETRY=1 | OVERLOAD_PAUSE=\u003c时长\u003e（最长 \u003c时长\u003e） [runtime.message]",
         "INFO service 额度用完改用其他模型的设置已更新并立即生效 | MODEL_FALLBACKS=gemini-4-argon=gemini-4-carbon,gemini-4-carbon=gemini-4-argon | MODEL_FALLBACK_SCOPE=ultra [runtime.message]",
         "INFO service 权益规则已更新并立即生效 | 仅 Ultra gemini-4-carbon；仅付费 gemini-3.1-pro-preview [runtime.message]",
         "INFO service 配置已热更新 | 常驻 Worker=2 | 峰值 Worker=3 | Ultra 常驻 Worker=1 | Ultra 峰值 Worker=1 | Ultra 独占=true | Pro 并入 Ultra=false | Pro 独立号池=true | Pro 常驻 Worker=1 | Pro 峰值 Worker=2 | 权益规则=仅 Ultra gemini-4-carbon；仅付费 gemini-3.1-pro-preview | 预热并发=1 | 单账户并发=2 | 单账户每分钟上限=10 次 | 策略=round-robin | 上游通道=playground,build | 请求超时=\u003c时长\u003e | 首事件超时=\u003c时长\u003e | 忽略客户端 seed=false | 降级判定=gemini-3.1-pro-preview（严格模式，内容延后不限时，190 tok/s，拒绝返回 400） | 流式优先 Playground=关闭 | 主用模型=关闭 | Ultra/Pro 主用模型=关闭 | 自动续写=开启（默认总上限 262144） | IP 池=关闭 [runtime.message]",

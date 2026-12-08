@@ -1,0 +1,717 @@
+#!/usr/bin/env bash
+# AIStudio2API 模型过载快速失败与刹车的回放诊断：用用量账本里真实的请求与每次上游尝试，按“过载快速失败 + 模型级刹车”的规则
+# （app/overload_guard.go 的判定、probe_gate.go 的暂停与试探、overload_run.go 的换号决定）反事实地重放，按 号池（/pro、/ultra、默认地址）
+# × 模型 分别估算成功率、刹车段数与解除原因、立即拒绝与快速失败的代价（其中现网本来成功的个数）、失败请求的耗时与首事件前的过载尝试。
+# 只读：只以只读方式打开用量账本（SQLite），不联网、不访问管理接口、不改任何配置或文件；只输出聚合数字，不输出账号、请求 ID 与提示词。
+# 临时文件放在 mktemp -d 建的目录里，退出时删除（建不了时直接退出）。数字是回放口径，不是现网保证（假设见输出末尾）。
+#
+# 用法（放在程序目录的 tools/ 下运行，或用 APP_DIR 指定程序目录）：
+#   bash tools/diag_overload.sh                      最近 24 小时出现过“协议错误码 14”的全部模型，按 .env 里的 OVERLOAD_RETRY、OVERLOAD_PAUSE
+#                                                    （没有写时按默认 1、15s）回放
+#   HOURS=72 bash tools/diag_overload.sh             回看的小时数（默认 24）
+#   MODELS=gemini-4-neon,gemini-4-argon bash tools/diag_overload.sh   只看这些模型
+#   RETRY=2 PAUSE=30s bash tools/diag_overload.sh    按指定设置回放（PAUSE 写时长，整数按秒）；RETRY=0 PAUSE=0 时回放结果与现网逐项相同
+#   COMMIT=35 bash tools/diag_overload.sh            假定流式请求开始后多少秒写出响应头（主用模型约为排队上限加 5 秒；账本没有流式标记，
+#                                                    默认 35，0 表示全部按非流式算）
+#   HOURLY=1 bash tools/diag_overload.sh             另按小时（UTC）输出请求数、现网与回放的失败率、其中立即拒绝的个数
+#   CHECK=1 bash tools/diag_overload.sh              另以 RETRY=0 PAUSE=0 回放一遍，核对与现网逐项相同（回放本身的自检）
+#   SELFTEST=1 bash tools/diag_overload.sh           用合成账本（/pro 与 /ultra 两个号池）跑一遍并做上面的核对，不读程序目录
+#   APP_DIR=/path/to/app bash tools/diag_overload.sh 指定程序目录（含 .env、runtime/ 的目录）；LEDGER_DB=… 指定账本副本
+set -u
+script_dir="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+if [ -z "${APP_DIR:-}" ]; then
+  for candidate in "$script_dir/.." "$script_dir" "$PWD" /www/wwwroot/Chat2API/build; do
+    if [ -f "$candidate/start.sh" ]; then APP_DIR="$(cd "$candidate" && pwd)"; break; fi
+  done
+fi
+APP_DIR="${APP_DIR:-/www/wwwroot/Chat2API/build}"
+DB="${LEDGER_DB:-$APP_DIR/runtime/requests.db}"
+command -v python3 >/dev/null || { echo "需要 python3：apt install -y python3"; exit 1; }
+python3 -I -c 'import sqlite3' 2>/dev/null || { echo "python3 没有 sqlite3 模块（自行编译时缺 sqlite 开发包），读不了用量账本"; exit 1; }
+case "${HOURS:-24}" in "" | *[!0-9.]*) echo "HOURS 必须是正数"; exit 1 ;; esac
+# .env 里的两项设置（没有写时按默认值；进程环境变量 RETRY、PAUSE 优先）
+env_value() { grep -E "^$1=" "$APP_DIR/.env" 2>/dev/null | tail -n 1 | cut -d= -f2- | tr -d '"[:space:]'; }
+# mktemp 失败（TMPDIR 不存在、磁盘已满）时 WORK 为空，临时文件会写到根目录且不会清理：直接退出
+WORK="$(mktemp -d)" && [ -n "$WORK" ] && [ -d "$WORK" ] || { echo "无法创建临时目录（检查 TMPDIR 与磁盘空间）"; exit 1; }
+trap 'rm -rf "$WORK"' EXIT
+
+cat > "$WORK/diag_overload.py" <<'PY'
+import collections
+import heapq
+import json
+import math
+import os
+import random
+import re
+import shutil
+import sqlite3
+import sys
+import time
+import urllib.parse
+
+ENV = os.environ
+OVERLOAD = "协议错误码 14"
+SUCCESS_STATES = ("completed", "tool_calls", "blocked", "limited")
+# 新版本写下的刹车拒绝（state=overload_paused）与过载快速失败（错误以“模型过载快速失败”开头）不是原始行为：跳过并计数
+NEW_STATE = "overload_paused"
+NEW_FASTFAIL = "模型过载快速失败"
+POOL_LABELS = {"": "默认地址", "pro": "/pro", "ultra": "/ultra"}
+
+# 判定、刹车与换号决定的常量，与 app/overload_guard.go 的 defaultOverloadParams 相同（不做参数）：样本按尝试开始时刻取整桶都开始于
+# 一分钟以前的最近 6 个 10 秒桶（成熟延迟 60s，不取包含 now−60s 的那一桶），不足 40 个时往前补到 40 个、不早于 30 分钟，遇到连续 5 分钟
+# 没有任何尝试开始即停（空档以前的样本不再参与）；成立要求样本 ≥40、过载 ≥5、比例 ≥0.9、
+# 最近 40 个样本的过载来自 ≥2 个账号与 ≥2 个请求、Wilson 下界（z=2.576）≥0.82（解除后 10 分钟内 0.75），以及按结束时刻最近 60 秒
+# 过载比例 ≥0.9；暂停 PAUSE·2^级别（最多 3 级）；试探认领后 30 秒没有结论放开，到期后 10 分钟没有请求解除（级别清掉，之后再成立从
+# 第 0 级、按 0.82 起算）；只收紧时闲置 10 分钟退出同样不保留 10 分钟内按 0.75 再次进入；流式扣住响应头最多 50 秒，余量 5 秒
+RULE = dict(maturity=60.0, window=60.0, max_age=1800.0, gap=300.0, min_samples=40, min_overloads=5, ratio=0.9, z=2.576, l_trip=0.82,
+            l_retrip=0.75, level_hold=600.0, max_level=3, hard_cap=30.0, idle_release=600.0, cap=50.0, margin=5.0)
+
+
+def fail(message):
+    print(message)
+    sys.exit(1)
+
+
+def parse_seconds(name, value, default):
+    # 时长写法：0、15、15s、1m30s、500ms（整数按秒）
+    text = (value or "").strip()
+    if text == "":
+        return default
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return float(text)
+    total, matched = 0.0, ""
+    for amount, unit in re.findall(r"(\d+(?:\.\d+)?)(ms|s|m|h)", text):
+        total += float(amount) * {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}[unit]
+        matched += amount + unit
+    if matched != text:
+        fail("%s 写法无效：%r（例如 15s、1m、0）" % (name, value))
+    return total
+
+
+def parse_retry(value, default):
+    text = (value or "").strip()
+    if text == "":
+        return default
+    if not text.isdigit():
+        fail("RETRY 必须是 0 到 4 的整数：%r" % value)
+    return int(text)
+
+
+GO_UNITS = {"ns": 1e-9, "us": 1e-6, "\u00b5s": 1e-6, "\u03bcs": 1e-6, "ms": 1e-3, "s": 1.0, "m": 60.0, "h": 3600.0}
+
+
+def parse_go_duration(value):
+    # 与服务读 .env 时相同（config.Load 用 time.ParseDuration）：带单位的数，可以多段（1m30s、1.5s、500ms），或单独的 0；
+    # 不带单位的整数（30）不认。返回秒，写法不对时为 None
+    text = (value or "").strip()
+    if text in ("0", "+0", "-0"):
+        return 0.0
+    sign = 1.0
+    if text[:1] in ("+", "-"):
+        sign, text = (-1.0 if text[0] == "-" else 1.0), text[1:]
+    total, pos = 0.0, 0
+    for matched in re.finditer(r"(\d+(?:\.\d*)?|\.\d+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)", text):
+        if matched.start() != pos:
+            return None
+        total += float(matched.group(1)) * GO_UNITS[matched.group(2)]
+        pos = matched.end()
+    if pos == 0 or pos != len(text):
+        return None
+    return sign * total
+
+
+def env_retry(value):
+    # .env 的 OVERLOAD_RETRY 按服务的规则：0 到 4 的整数（strconv.Atoi）；写法无效或超出范围时服务按默认值 1 运行。返回值与说明（有效时为空）
+    text = (value or "").strip()
+    if re.fullmatch(r"[+-]?\d+", text) and 0 <= int(text) <= 4:
+        return int(text), ""
+    return 1, "（.env 的值 %r 无效，服务按默认值 1 运行，这里同样按 1）" % value
+
+
+def env_pause(value):
+    # .env 的 OVERLOAD_PAUSE 按服务的规则：Go 时长写法的 0 或 5s 到 5m；写法无效（例如不带单位的 30）或超出范围时服务按默认值 15s 运行。
+    # 返回秒与说明（有效时为空）
+    seconds = parse_go_duration(value)
+    if seconds is not None and (seconds == 0 or 5 <= seconds <= 300):
+        return seconds, ""
+    return 15.0, "（.env 的值 %r 无效：服务只认 0 或 5s 到 5m 的时长写法（例如 30s），按默认值 15s 运行，这里同样按 15s）" % value
+
+
+def settings():
+    # RETRY、PAUSE 环境变量优先（显式指定，PAUSE 的整数按秒，写错或超出范围时报错退出），其次 .env 的 OVERLOAD_RETRY、OVERLOAD_PAUSE
+    # （ENV_RETRY、ENV_PAUSE，SELFTEST 时不读；按服务读 .env 的规则解析，无效时与服务一样按默认值并在输出里注明），都没有时按默认 1、15s；
+    # 返回设置与每项的来源
+    retry, retry_source = 1, "默认值"
+    if (ENV.get("RETRY") or "").strip():
+        retry, retry_source = parse_retry(ENV.get("RETRY"), 1), "环境变量 RETRY"
+    elif (ENV.get("ENV_RETRY") or "").strip():
+        retry, note = env_retry(ENV.get("ENV_RETRY"))
+        retry_source = " .env" + note
+    pause, pause_source = 15.0, "默认值"
+    if (ENV.get("PAUSE") or "").strip():
+        pause, pause_source = parse_seconds("PAUSE", ENV.get("PAUSE"), 15.0), "环境变量 PAUSE"
+    elif (ENV.get("ENV_PAUSE") or "").strip():
+        pause, note = env_pause(ENV.get("ENV_PAUSE"))
+        pause_source = " .env" + note
+    params = dict(retry=retry, pause=pause, commit=parse_seconds("COMMIT", ENV.get("COMMIT"), 35.0))
+    return params, "OVERLOAD_RETRY 取%s，OVERLOAD_PAUSE 取%s" % (retry_source, pause_source)
+
+
+def wilson_lower(overloads, total, z):
+    if total <= 0:
+        return 0.0
+    phat = overloads / total
+    z2 = z * z
+    return (phat + z2 / (2 * total) - z * math.sqrt(phat * (1 - phat) / total + z2 / (4 * total * total))) / (1 + z2 / total)
+
+
+def backoff(failures):
+    # 换号退避（app/runtime.go generateRetryBackoff）：0.2s 起翻倍，最多 2s
+    delay = 0.2
+    for _ in range(1, failures):
+        delay = min(delay * 2, 2.0)
+    return min(delay, 2.0)
+
+
+def attempts_of(raw):
+    try:
+        items = json.loads(raw or "[]") or []
+    except ValueError:
+        return []
+    return [a for a in items if isinstance(a, dict)] if isinstance(items, list) else []
+
+
+class Request:
+    """账本里的一个请求：按 queue_ms 把每次失败的尝试排开，估算每次尝试的结束时刻"""
+    __slots__ = ("arrival", "steps", "success_at", "success_start", "outcome", "latency", "hour")
+
+    def __init__(self, row):
+        finished_ms, status, state, error, raw, duration, first_event, queue = row
+        duration = max(int(duration or 0), 0) / 1000.0
+        first_event = max(int(first_event or 0), 0) / 1000.0
+        queue = max(int(queue or 0), 0) / 1000.0
+        self.arrival = finished_ms / 1000.0 - duration
+        self.hour = time.strftime("%m-%d %H:00", time.gmtime(self.arrival))
+        self.latency = duration
+        items = attempts_of(raw)
+        responded = state in SUCCESS_STATES or first_event > 0
+        if responded:
+            self.outcome = "success"
+        elif status == 499 or state == "cancelled":
+            self.outcome = "cancelled"
+        elif OVERLOAD in (error or "") and not (error or "").startswith("本服务"):
+            self.outcome = "overload"
+        else:
+            self.outcome = "other"
+        failed = items if responded else items[:-1]
+        last = None if responded or not items else items[-1]
+        durations = [max(int(a.get("duration_ms") or 0), 0) / 1000.0 for a in failed]
+        hard = 0
+        backoffs = []
+        for _ in failed:
+            hard += 1
+            backoffs.append(backoff(hard) if hard < 5 else 0.0)
+        gap = max(queue - sum(durations) - sum(backoffs), 0.0)
+        share = gap / (len(failed) + 1) if failed else gap
+
+        def kind(a):
+            # 借自补充池的尝试属于账号自己的家分区，账本里没有家分区，不计入请求号池的键
+            if a.get("extra"):
+                return "borrowed"
+            return "overload" if OVERLOAD in (a.get("error") or "") else "neutral"
+        steps = []
+        cursor = self.arrival
+        for index, a in enumerate(failed):
+            cursor += share + durations[index]
+            steps.append((cursor, kind(a), durations[index], a.get("account") or ""))
+            cursor += backoffs[index]
+        if last is not None:
+            d = max(int(last.get("duration_ms") or 0), 0) / 1000.0
+            steps.append((max(self.arrival + queue + d, cursor), kind(last), d, last.get("account") or ""))
+        self.success_at = self.arrival + first_event if responded and first_event > 0 else (self.arrival + duration if responded else None)
+        # 成功那次尝试的开始时刻：取得最后一个账号的时刻（queue_ms 的定义）
+        self.success_start = self.arrival + queue if responded else None
+        self.steps = steps
+
+
+class Gate:
+    """一个“号池×模型”键的窗口判定与刹车状态机（规则同 app/overload_guard.go 与 probe_gate.go）"""
+
+    def __init__(self, params):
+        self.params = params
+        self.window = collections.deque()      # 按结束时刻最近 60 秒的 (t, 是否过载)
+        self.o60 = self.s60 = 0
+        self.recent = collections.deque(maxlen=RULE["min_samples"])
+        self.starts = {}   # 按尝试开始时刻的 10 秒桶：桶号 → [过载, 成功]
+        self.durations = collections.deque(maxlen=20)
+        self.state = "normal"
+        self.until = self.started = self.claimed_at = 0.0
+        self.level = self.saved_level = 0
+        self.released_at = -1e18
+        self.probe = None
+        self.epoch = 0
+        # 只收紧（PAUSE=0）时的过载中：hot_released_at 为最近一次退出（10 分钟内再次进入按 0.75），last_seen 为最近一次观测（闲置 10 分钟即退出）
+        self.hot = False
+        self.hot_released_at = -1e18
+        self.last_seen = -1e18
+        self.episodes = self.probes = 0
+        self.paused_total = 0.0
+        self.releases = collections.Counter()
+        self.unknown = 0
+
+    def _prune(self, now):
+        while self.window and self.window[0][0] < now - RULE["window"]:
+            _, overload = self.window.popleft()
+            if overload:
+                self.o60 -= 1
+            else:
+                self.s60 -= 1
+
+    def _add(self, now, overload, account, rid, start):
+        self._prune(now)
+        self.last_seen = now
+        self.window.append((now, overload))
+        if overload:
+            self.o60 += 1
+        else:
+            self.s60 += 1
+        if not account:
+            # 账本没有记账号的尝试各算一个账号（只用于计不同账号数，不输出）
+            self.unknown += 1
+            account = "?%d" % self.unknown
+        self.recent.append((now, overload, account, rid))
+        slot = self.starts.setdefault(int(start // 10), [0, 0])
+        slot[0 if overload else 1] += 1
+        if len(self.starts) > 400:
+            floor = int((now - RULE["max_age"]) // 10)
+            for key in [k for k in self.starts if k < floor]:
+                del self.starts[key]
+
+    def condition(self, now, lower=None):
+        r = RULE
+        self._prune(now)
+        n60 = self.o60 + self.s60
+        if self.o60 == 0 or self.o60 / max(n60, 1) < r["ratio"]:
+            return False
+        # 整桶都开始于 now−maturity 之前的最近 window/10 个桶（与 overloadKey.startSample 相同：不取包含 now−maturity 的那一桶），
+        # 往前补时遇到连续 gap 没有任何尝试开始即停
+        hi = int((now - r["maturity"]) // 10) - 1
+        lo = hi - int(r["window"] // 10)
+        floor = int((now - r["max_age"]) // 10)
+        gap = max(int(r["gap"] // 10), 1) if r["gap"] > 0 else 0
+        o = n = empty = 0
+        slot = hi
+        while slot >= floor and (slot > lo or n < r["min_samples"]):
+            counts = self.starts.get(slot)
+            if counts and counts[0] + counts[1] > 0:
+                o += counts[0]
+                n += counts[0] + counts[1]
+                empty = 0
+            else:
+                empty += 1
+                if gap and empty >= gap:
+                    break
+            slot -= 1
+        if n < r["min_samples"] or o < r["min_overloads"] or o / n < r["ratio"]:
+            return False
+        overloads = [e for e in self.recent if e[1]]
+        if len({e[2] for e in overloads}) < 2 or len({e[3] for e in overloads}) < 2:
+            return False
+        if lower is None:
+            lower = r["l_retrip"] if now - self.released_at < r["level_hold"] else r["l_trip"]
+        return wilson_lower(o, n, r["z"]) >= lower
+
+    def hot_at(self, now):
+        # 过载中的键闲置 10 分钟（没有过载或成功）即退出（与 overloadGuard.expireHotLocked 相同）：之后再进入按 0.82，不按退出后 10 分钟内的 0.75
+        if self.hot and now - self.last_seen >= RULE["idle_release"]:
+            self.hot, self.hot_released_at = False, -1e18
+        return self.hot
+
+    def set_hot(self, now, value):
+        if self.hot and not value:
+            self.hot_released_at = now
+        self.hot = value
+
+    def hot_lower(self, now):
+        # 过载中复查按 0.75；不在过载中时退出后 10 分钟内再次进入按 0.75，否则 0.82（与 overloadGuard.updateHotLocked 相同）
+        if self.hot or now - self.hot_released_at < RULE["level_hold"]:
+            return RULE["l_retrip"]
+        return RULE["l_trip"]
+
+    def estimate(self):
+        if not self.durations:
+            return 10.0
+        values = sorted(self.durations)
+        return values[len(values) // 2]
+
+    def braking(self):
+        return self.state != "normal"
+
+    def release(self, now, why, keep=True):
+        # keep 为假（到期后 10 分钟没有请求）时级别清掉：之后再成立从第 0 级、按 0.82 起算（与 probe_gate.go 的 overdue 相同）
+        if self.state == "normal":
+            return
+        self.paused_total += now - self.started
+        self.state, self.saved_level, self.released_at, self.probe = "normal", self.level, now, None
+        if not keep:
+            self.saved_level, self.released_at = 0, -1e18
+        self.epoch += 1
+        self.releases[why] += 1
+
+    def tick(self, now):
+        if self.state == "probing" and now >= max(self.until, self.claimed_at) + RULE["hard_cap"]:
+            self.release(now, "试探超时放开")
+        elif self.state == "paused" and now >= self.until + RULE["idle_release"]:
+            self.release(now, "到期后 10 分钟没有请求", keep=False)
+
+    def admit(self, now, rid):
+        self.tick(now)
+        if self.state == "normal":
+            return "pass", None
+        if self.state == "paused" and now < self.until:
+            return "reject", None
+        if self.state == "paused":
+            self.state, self.probe, self.claimed_at = "probing", rid, now
+            self.probes += 1
+            return "probe", self.epoch
+        return "reject", None
+
+    def valid(self, rid, epoch):
+        return self.state == "probing" and self.probe == rid and self.epoch == epoch
+
+    def overload(self, now, duration, account, rid):
+        self.tick(now)
+        self.hot_at(now)
+        self._add(now, True, account, rid, now - duration)
+        self.durations.append(duration)
+        if self.state == "normal":
+            cond = self.condition(now)
+            if self.params["pause"] > 0 and cond:
+                self.state = "paused"
+                self.level = self.saved_level if now - self.released_at < RULE["level_hold"] else 0
+                self.until, self.started = now + self.params["pause"] * (2 ** self.level), now
+                self.epoch += 1
+                self.episodes += 1
+            elif self.params["pause"] <= 0:
+                self.set_hot(now, self.condition(now, self.hot_lower(now)))
+
+    def success(self, now, account, rid, start):
+        self.tick(now)
+        self.hot_at(now)
+        self._add(now, False, account, rid, start)
+        if self.state != "normal":
+            self.release(now, "成功")
+        if self.params["pause"] <= 0 and self.hot:
+            self.set_hot(now, self.condition(now, RULE["l_retrip"]))
+
+    def probe_failed(self, now):
+        self.level = min(self.level + 1, RULE["max_level"])
+        self.until, self.state, self.probe = now + self.params["pause"] * (2 ** self.level), "paused", None
+
+    def close(self, now):
+        if self.state != "normal":
+            self.paused_total += now - self.started
+
+
+def replay(requests, params):
+    """按到达与尝试结束的时刻顺序重放一个键的全部请求；返回每个请求的回放结果（结果类别、耗时）与闸门"""
+    enabled = params["retry"] > 0 or params["pause"] > 0
+    gate = Gate(params)
+    heap, seq = [], 0
+    for rid, req in enumerate(requests):
+        heapq.heappush(heap, (req.arrival, seq, "arrive", rid, -1))
+        seq += 1
+    result, state, last_time = {}, {}, 0.0
+    while heap:
+        now, _, kind, rid, index = heapq.heappop(heap)
+        last_time = max(last_time, now)
+        req = requests[rid]
+        if kind == "arrive":
+            decision, epoch = gate.admit(now, rid) if enabled else ("pass", None)
+            if decision == "reject":
+                result[rid] = ("rejected", 0.0)
+                continue
+            pinned = decision == "probe" or (gate.hot_at(now) and params["retry"] > 0 and params["pause"] <= 0)
+            state[rid] = dict(probe=decision == "probe", epoch=epoch, evidence=False, tight=pinned, pinned=pinned, after=0, hard=0,
+                              done=False)
+            for i, step in enumerate(req.steps):
+                heapq.heappush(heap, (step[0], seq, "step", rid, i))
+                seq += 1
+            end = req.success_at if req.success_at is not None else req.arrival + req.latency
+            heapq.heappush(heap, (end, seq, "success" if req.success_at is not None else "end", rid, -1))
+            seq += 1
+            continue
+        st = state.get(rid)
+        if st is None or st["done"]:
+            continue
+        if kind == "success":
+            if enabled:
+                gate.success(now, "", rid, req.success_start if req.success_start is not None else now)
+            st["done"] = True
+            result[rid] = ("success", now - req.arrival)
+            continue
+        if kind == "end":
+            st["done"] = True
+            result[rid] = (req.outcome, req.latency)
+            if enabled and st["probe"] and not st["evidence"] and gate.valid(rid, st["epoch"]):
+                gate.release(now, "试探没有过载证据")
+            continue
+        step = req.steps[index]
+        if step[1] != "overload" or not enabled:
+            continue
+        st["hard"] += 1
+        gate.overload(now, step[2], step[3], rid)
+        if st["probe"] and not st["evidence"] and gate.valid(rid, st["epoch"]):
+            gate.probe_failed(now)
+        if st["probe"]:
+            st["evidence"] = True
+        is_last = index == len(req.steps) - 1 and req.success_at is None
+        if is_last:
+            continue
+        elapsed = now - req.arrival
+        commit = RULE["cap"] if st["pinned"] else params["commit"]
+        committed = params["commit"] > 0 and elapsed >= commit
+        cap_ok = params["commit"] <= 0 or RULE["cap"] - elapsed >= gate.estimate() + backoff(st["hard"]) + 0.2 + RULE["margin"]
+        stop = False
+        if committed:
+            stop = False
+        elif st["probe"] or st["tight"]:
+            stop = (params["retry"] > 0 and st["after"] >= params["retry"]) or not cap_ok
+        elif gate.braking():
+            stop = params["retry"] > 0 or not cap_ok
+            if not stop:
+                st["pinned"] = True
+        elif gate.hot and params["retry"] > 0 and params["pause"] <= 0:
+            st["tight"] = st["pinned"] = True
+            stop = st["after"] >= params["retry"] or not cap_ok
+        if stop:
+            st["done"] = True
+            result[rid] = ("fastfail", now - req.arrival)
+            continue
+        if st["probe"] or st["tight"]:
+            st["after"] += 1
+    gate.close(last_time)
+    return result, gate
+
+
+def quant(values, q):
+    # 分位数（秒）的文字；没有值时为 -
+    if not values:
+        return "-"
+    values = sorted(values)
+    return "%.1fs" % values[min(len(values) - 1, int(q * (len(values) - 1) + 0.5))]
+
+
+def report(label, requests, result, gate, hourly):
+    total = len(requests)
+    old_success = sum(1 for r in requests if r.outcome == "success")
+    new_success = sum(1 for rid in range(total) if result.get(rid, ("?",))[0] == "success")
+    rejected = [rid for rid, v in result.items() if v[0] == "rejected"]
+    fastfail = [rid for rid, v in result.items() if v[0] == "fastfail"]
+    lost_rejected = sum(1 for rid in rejected if requests[rid].outcome == "success")
+    lost_fast = sum(1 for rid in fastfail if requests[rid].outcome == "success")
+    old_fail = [r.latency for r in requests if r.outcome != "success"]
+    new_fail = [v[1] for v in result.values() if v[0] != "success"]
+    old_over = sum(1 for r in requests for s in r.steps if s[1] == "overload")
+    new_over = 0
+    for rid, v in result.items():
+        if v[0] == "rejected":
+            continue
+        cutoff = requests[rid].arrival + v[1] if v[0] == "fastfail" else float("inf")
+        new_over += sum(1 for s in requests[rid].steps if s[1] == "overload" and s[0] <= cutoff + 1e-9)
+    print("== %s：%d 个请求" % (label, total))
+    print("  成功率：现网 %.2f%% → 回放 %.2f%%（少成功 %d 个：刹车拒绝里现网成功的 %d 个，快速失败里现网后来成功的 %d 个）" % (
+        100.0 * old_success / max(total, 1), 100.0 * new_success / max(total, 1), old_success - new_success, lost_rejected, lost_fast))
+    releases = "、".join("%s %d" % item for item in gate.releases.most_common()) or "无"
+    print("  刹车：%d 段，试探 %d 次，暂停合计 %.1f 分钟，解除（%s）；立即拒绝 %d 个（其中现网本来就失败的 %d 个）；快速失败 %d 个" % (
+        gate.episodes, gate.probes, gate.paused_total / 60.0, releases, len(rejected), len(rejected) - lost_rejected, len(fastfail)))
+    print("  失败请求耗时：现网 中位 %s / P90 %s → 回放 中位 %s / P90 %s（失败 %d → %d 个）" % (
+        quant(old_fail, 0.5), quant(old_fail, 0.9), quant(new_fail, 0.5), quant(new_fail, 0.9), len(old_fail), len(new_fail)))
+    print("  首事件前的过载尝试：现网 %d 次 → 回放约 %d 次" % (old_over, new_over))
+    if hourly:
+        by_hour = collections.OrderedDict()
+        for rid, r in sorted(enumerate(requests), key=lambda x: x[1].arrival):
+            h = by_hour.setdefault(r.hour, [0, 0, 0, 0])
+            h[0] += 1
+            h[1] += r.outcome != "success"
+            v = result.get(rid, ("?", 0))
+            h[2] += v[0] != "success"
+            h[3] += v[0] == "rejected"
+        print("  按小时（UTC，请求 / 现网失败率 / 回放失败率 / 其中立即拒绝）：")
+        for hour, (n, old_f, new_f, rej) in by_hour.items():
+            print("    %s %6d / %5.1f%% / %5.1f%% / %d" % (hour, n, 100.0 * old_f / n, 100.0 * new_f / n, rej))
+
+
+def identical(requests, result):
+    """RETRY=0 PAUSE=0 的回放结果是否与现网逐项相同：每个请求的结果类别一致，失败的耗时一致，成功的首事件时刻一致"""
+    for rid, req in enumerate(requests):
+        outcome, elapsed = result.get(rid, ("?", 0.0))
+        if outcome != req.outcome:
+            return False
+        expected = (req.success_at - req.arrival) if outcome == "success" else req.latency
+        if abs(elapsed - expected) > 1e-6:
+            return False
+    return True
+
+
+def open_db(path, work):
+    if not path or not os.path.isfile(path):
+        fail("找不到用量账本 %s（APP_DIR 指向程序目录，或用 LEDGER_DB 指定账本副本）" % path)
+    problems = []
+    try:
+        # 账本是 WAL 模式：服务运行时 -wal、-shm 都在，按普通只读读者打开；没有 -wal 时加 immutable=1，不在程序目录里新建 -wal、-shm
+        uri = "file:" + urllib.parse.quote(os.path.abspath(path)) + "?mode=ro"
+        if not os.path.exists(path + "-wal"):
+            uri += "&immutable=1"
+        connection = sqlite3.connect(uri, uri=True, timeout=15)
+        connection.execute("PRAGMA query_only = ON")
+        connection.execute("SELECT 1 FROM requests LIMIT 1").fetchall()
+        return connection, ""
+    except Exception as exc:
+        problems.append(str(exc))
+    # 只读打开失败（例如 WAL 的共享内存文件没有读权限）时复制到临时目录再读；临时目录空间不够或账本太大时放弃
+    size = os.path.getsize(path) + (os.path.getsize(path + "-wal") if os.path.isfile(path + "-wal") else 0)
+    if work and size < 4 << 30 and shutil.disk_usage(work).free > size * 2:
+        try:
+            copy = os.path.join(work, "requests-copy.db")
+            shutil.copyfile(path, copy)
+            if os.path.isfile(path + "-wal"):
+                shutil.copyfile(path + "-wal", copy + "-wal")
+            connection = sqlite3.connect(copy, timeout=15)
+            connection.execute("SELECT 1 FROM requests LIMIT 1").fetchall()
+            return connection, "只读打开失败（%s），改读临时副本" % problems[0]
+        except Exception as exc:
+            problems.append(str(exc))
+    fail("无法读取用量账本：" + "；".join(problems))
+
+
+def load(connection, hours, models):
+    # requests 表（internal/requestdb/requestdb.go）：time 为完成时间（Unix 毫秒），*_ms 为毫秒；attempts 为最终结果之前每次失败的上游尝试
+    # （JSON 数组，元素含 account、channel、error、duration_ms，借自补充池的另有 extra，见 api/ledger.go RequestAttempt）；pool 为号池
+    # （ultra、pro，默认地址为空）。只读 pool、模型与结果，账号只用于计不同账号数，不输出
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(requests)")}
+    pool_column = "pool" if "pool" in columns else "''"
+    since = int(time.time() * 1000 - hours * 3600 * 1000)
+    if not models:
+        models = [m for (m,) in connection.execute(
+            "SELECT DISTINCT model FROM requests WHERE time >= ? AND (attempts LIKE ? OR error LIKE ?)",
+            (since, "%" + OVERLOAD + "%", "%" + OVERLOAD + "%"))]
+    groups, skipped = collections.defaultdict(list), collections.Counter()
+    for model in models:
+        for row in connection.execute(
+                "SELECT " + pool_column + ", time, status, state, error, attempts, duration_ms, first_event_ms, queue_ms FROM requests "
+                "WHERE model = ? AND time >= ? AND protocol != 'count_tokens'", (model, since)):
+            if row[3] == NEW_STATE or (row[4] or "").startswith(NEW_FASTFAIL):
+                skipped[(row[0] or "", model)] += 1
+                continue
+            groups[(row[0] or "", model)].append(Request(row[1:]))
+    return groups, skipped
+
+
+def selftest_db(work):
+    """合成账本：/pro 1300 个请求、3000 个账号，/ultra 200 个请求、23 个账号；前 9 小时每小时前半小时几乎全过载（p=0.99），其余 p=0.1"""
+    rng = random.Random(7)
+    path = os.path.join(work, "selftest-requests.db")
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE requests (id TEXT, time INTEGER, protocol TEXT, model TEXT, pool TEXT, status INTEGER, state TEXT, "
+                 "error TEXT, attempts TEXT, duration_ms INTEGER, first_event_ms INTEGER, queue_ms INTEGER)")
+    start = time.time() - 20 * 3600
+    rows = []
+    for pool, count, accounts in (("pro", 1300, 3000), ("ultra", 200, 23)):
+        for i in range(count):
+            at = start + rng.random() * 18 * 3600
+            hot = (at - start) % 3600 < 1800 and (at - start) < 9 * 3600
+            p = 0.99 if hot else 0.1
+            attempts, t, ok = [], 0.0, False
+            for k in range(5):
+                t += 0.3
+                if rng.random() < p:
+                    d = 9.0 * math.exp(rng.gauss(0, 0.6))
+                    attempts.append({"account": "a%d" % rng.randrange(accounts), "channel": "playground", "duration_ms": int(d * 1000),
+                                     "error": "AI Studio GenerateContent 返回 HTTP 503、协议错误码 14: This model is currently experiencing high demand."})
+                    t += d + (backoff(k + 1) if k < 4 else 0)
+                else:
+                    first = 4.0 * math.exp(rng.gauss(0, 0.5))
+                    ok = True
+                    rows.append(("%s-%d" % (pool, i), int((at + t + first + 20) * 1000), "openai-chat", "selftest-model", pool, 200,
+                                 "completed", "", json.dumps(attempts), int((t + first + 20) * 1000), int((t + first) * 1000), int(t * 1000)))
+                    break
+            if not ok:
+                last = attempts[-1]
+                rows.append(("%s-%d" % (pool, i), int((at + t) * 1000), "openai-chat", "selftest-model", pool, 503, "failed", last["error"],
+                             json.dumps(attempts), int(t * 1000), 0, int((t - last["duration_ms"] / 1000.0) * 1000)))
+    # 新版本写下的刹车拒绝与快速失败行：回放跳过
+    rows.append(("pro-new-1", int((start + 3600) * 1000), "openai-chat", "selftest-model", "pro", 503, NEW_STATE,
+                 "模型过载刹车中，未发往上游 | 号池=/pro | 模型=selftest-model", "[]", 1, 0, 0))
+    rows.append(("pro-new-2", int((start + 3601) * 1000), "openai-chat", "selftest-model", "pro", 503, "failed",
+                 NEW_FASTFAIL + " | 号池=/pro | 模型=selftest-model：AI Studio GenerateContent 返回 HTTP 503、协议错误码 14: …", "[]", 9000, 0, 0))
+    conn.executemany("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+    return path
+
+
+def main():
+    params, origin = settings()
+    if params["retry"] > 4:
+        fail("RETRY 必须是 0 到 4 的整数：%d" % params["retry"])
+    if params["pause"] != 0 and not 5 <= params["pause"] <= 300:
+        fail("PAUSE 必须是 0（不刹车）或 5s 到 5m 的时长：%gs" % params["pause"])
+    try:
+        hours = float(ENV.get("HOURS") or 24)
+    except ValueError:
+        fail("HOURS 必须是正数")
+    work = ENV.get("WORK_DIR") or ""
+    selftest = bool(ENV.get("SELFTEST"))
+    check = selftest or bool(ENV.get("CHECK"))
+    if selftest:
+        db = selftest_db(work)
+        source = "合成账本（SELFTEST=1）"
+    else:
+        db = ENV.get("DB_PATH") or ""
+        source = db
+    connection, note = open_db(db, work)
+    models = [m.strip() for m in (ENV.get("MODELS") or "").split(",") if m.strip()]
+    groups, skipped = load(connection, hours, models)
+    connection.close()
+    print("用量账本：%s%s；最近 %g 小时" % (source, "（%s）" % note if note else "", hours))
+    print("回放设置：OVERLOAD_RETRY=%d OVERLOAD_PAUSE=%gs（最长 %gs；%s）COMMIT=%gs；判定常量与 app/overload_guard.go 相同" % (
+        params["retry"], params["pause"], params["pause"] * 8, origin, params["commit"]))
+    if not groups:
+        print("最近 %g 小时没有出现过“%s”的请求（或 MODELS 指定的模型没有请求），没有可回放的内容" % (hours, OVERLOAD))
+    failures = []
+    zero = dict(params, retry=0, pause=0.0)
+    for (pool, model), requests in sorted(groups.items(), key=lambda kv: (["", "pro", "ultra"].index(kv[0][0]) if kv[0][0] in ("", "pro", "ultra") else 3, -len(kv[1]))):
+        requests.sort(key=lambda r: r.arrival)
+        result, gate = replay(requests, params)
+        label = "%s · %s" % (POOL_LABELS.get(pool, pool), model)
+        if skipped.get((pool, model)):
+            label += "（跳过新版本已写过的刹车拒绝与快速失败 %d 条）" % skipped[(pool, model)]
+        report(label, requests, result, gate, bool(ENV.get("HOURLY")))
+        if check:
+            same, _ = replay(requests, zero)
+            if not identical(requests, same):
+                failures.append(label)
+    if check:
+        if failures:
+            print("自检：RETRY=0 PAUSE=0 时回放与现网不一致：" + "；".join(failures))
+        else:
+            print("自检：RETRY=0 PAUSE=0 时回放与现网逐项相同（%d 组）" % len(groups))
+    print("说明：被放行请求的每次尝试结果与耗时与现网相同；尝试结束时间按 queue_ms 估算；借自补充池的尝试不计入请求号池的键；被拒绝按 0 秒 503 计；"
+          "账本没有流式标记，COMMIT 秒后视为已写出响应头（之后按原规则换号）；快速失败的请求在那次过载结束时以 503 结束、之后的尝试不发生。"
+          "数字是回放口径，只输出聚合数字（不含账号、请求 ID 与提示词）。")
+    if check and failures:
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()
+PY
+
+env_retry=""
+env_pause=""
+if [ -z "${SELFTEST:-}" ]; then
+  env_retry="$(env_value OVERLOAD_RETRY)"
+  env_pause="$(env_value OVERLOAD_PAUSE)"
+fi
+ENV_RETRY="$env_retry" ENV_PAUSE="$env_pause" DB_PATH="$DB" WORK_DIR="$WORK" python3 -I "$WORK/diag_overload.py"

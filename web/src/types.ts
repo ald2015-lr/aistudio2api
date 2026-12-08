@@ -538,6 +538,8 @@ export interface ServiceStatus {
   proxy_pool?: ProxyPoolStatus
   // build_channel 为 Build 通道生成的暂停状态（官网停用经 Build 代理的生成时）：服务运行且启用了 Build 时才有；旧版服务端不返回
   build_channel?: BuildChannelStatus
+  // model_overload 为模型过载快速失败与刹车的状态：OVERLOAD_RETRY 与 OVERLOAD_PAUSE 都为 0 或服务未运行时没有；旧版服务端不返回
+  model_overload?: ModelOverloadStatus
   // drive 为启用账户的 Google Drive 授权状态计数（gemini-omni 的视频输入及不能内联的图片只交给可用或未知的账户，PNG、JPEG、WebP 等能内联的图片不需要 Drive）；旧版服务端不返回
   drive?: DriveCounters
   // balanced 为平均调用（ROUTING_STRATEGY=balanced）的概况：开启且服务运行时才有；旧版服务端不返回
@@ -647,6 +649,41 @@ export interface BuildChannelStatus {
   probing?: boolean
   paused_accounts: number
   awaiting_probe?: number
+}
+
+// ModelOverloadStatus 为模型过载（上游 503、协议错误码 14）快速失败与刹车的状态：retry、pause 为生效的 OVERLOAD_RETRY 与 OVERLOAD_PAUSE，
+// max_pause 为试探失败翻倍到最高级别时的暂停（OVERLOAD_PAUSE 为 0 时没有）；keys 为刹车中与只收紧时过载中的“分区 × 模型”（按开始时刻排，
+// 最多 20 个，没有时省略）；hour 为最近一小时的计数。服务端只放状态变化时才改变的字段，剩余时间由页面按 until 与服务端时钟换算
+export interface ModelOverloadStatus {
+  retry: number
+  pause: string
+  max_pause?: string
+  keys?: ModelOverloadKey[]
+  hour: ModelOverloadHour
+}
+
+// ModelOverloadKey 为一个“分区 × 模型”：partition 为租约账号的家分区（补充池借来的账号记在它自己的分区）；state 为 paused（暂停中，
+// until 为恢复时刻，过了 until 为已到期、等下一个请求试探）、probing（试探中）或 hot（OVERLOAD_PAUSE 为 0 时过载比例高、只收紧换号，
+// 没有 until）；level 为级别（暂停为 OVERLOAD_PAUSE × 2^级别，最高 3 级），rejected 为这一段已拒绝（没有发往上游）的请求数，probes 为试探次数
+export interface ModelOverloadKey {
+  partition: WorkerPartition
+  model: string
+  state: 'paused' | 'probing' | 'hot'
+  since: string
+  until?: string
+  level: number
+  rejected: number
+  probes: number
+}
+
+// ModelOverloadHour 为最近一小时的计数：trips 为成立次数（进入暂停或收紧），rejected 为以刹车拒绝结束的请求数（与用量页的过载刹车拒绝
+// 同口径），fast_failed 为以过载快速失败、exhausted 为以换号用尽仍过载结束的请求数；三项都按请求最终的结束计，改用其他模型时目标模型
+// 以过载结束（被刹车挡下、快速失败或换号用尽）的不算，那个请求按源模型的错误结束
+export interface ModelOverloadHour {
+  trips: number
+  rejected: number
+  fast_failed: number
+  exhausted: number
 }
 
 // ProxyPoolMode 为 IP 池模式：off 关闭（没有自己代理的账户用默认代理），static 静态 IP（端口段里每个浏览器独占一个端口），
@@ -899,7 +936,16 @@ export interface AdminLog {
 // RequestLog 对应请求日志的结构化载荷
 export interface RequestLog {
   id: string
-  state: 'running' | 'completed' | 'tool_calls' | 'limited' | 'blocked' | 'failed' | 'cancelled'
+  // overload_paused 为被模型过载刹车拒绝、没有发往上游的 503（同时计入失败）
+  state:
+    | 'running'
+    | 'completed'
+    | 'tool_calls'
+    | 'limited'
+    | 'blocked'
+    | 'failed'
+    | 'overload_paused'
+    | 'cancelled'
   model?: string
   method?: string
   // path 保留 /ultra、/pro 前缀；pool 为 ultra 表示请求经 /ultra 进入，只用 Ultra 号池的账户，pro 表示经 /pro 进入，只用 Pro 号池的账户
@@ -1182,6 +1228,11 @@ export interface ServiceConfig {
   // other_queue_wait 为不在上面两份列表里的模型（其他模型）因容量原因排队的上限（OTHER_QUEUE_WAIT，默认 30s），超过即返回 429；
   // 0s 表示关闭（一直排到请求超时，与 primary_queue_wait 的 0s“不排队”不同），不能超过请求超时，保存后立即生效。旧版服务端不返回这个字段
   other_queue_wait?: string
+  // overload_retry 为模型过载（上游 503、协议错误码 14）后最多再换的账号数（OVERLOAD_RETRY，0 到 4，默认 1；0 表示不收紧、照旧换号），
+  // overload_pause 为模型过载刹车的起始暂停（OVERLOAD_PAUSE，默认 15s；0s 表示不刹车，否则 5s 到 5m，试探失败翻倍、最长 8 倍）；
+  // 都保存后立即生效，两项都为 0 时与没有这项功能时相同。旧版服务端不返回这两个字段
+  overload_retry?: number
+  overload_pause?: string
   // model_fallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规则 源模型=目标1|目标2，逗号分隔，空字符串表示没有规则），
   // model_fallback_scope 为生效范围（MODEL_FALLBACK_SCOPE：ultra 只对 /ultra 请求、all 普通路径、/pro 与 /ultra、off 关闭）；都保存后立即生效。
   // 服务端总是返回这两个字段，因此这里不是可选字段
@@ -1376,6 +1427,8 @@ export interface UsageStats {
   succeeded: number
   failed: number
   canceled: number
+  // overload_paused 为被模型过载刹车拒绝、没有发往上游的请求数（已计入 failed）；旧版服务端不返回
+  overload_paused?: number
   rate_limited: number
   input_tokens: number
   reasoning_tokens: number

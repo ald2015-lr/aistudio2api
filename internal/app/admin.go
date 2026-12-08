@@ -262,6 +262,8 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 		Balanced: admin.workers.balancedStatus(running),
 		// 补充池概况（见 extra_pool.go）：关闭且没有补充池 Worker 时为空，只读对账算好的成员缓存
 		ExtraPool: admin.workers.extraStatus(members, warm, starting, occupied, unschedulable),
+		// 模型过载快速失败与刹车（见 overload_admin.go）：功能关闭或服务未运行时为空
+		ModelOverload: admin.service.overloadAdminStatus(running),
 		// 服务端时刻与启动、停止步骤（见 service_step.go）：管理页按服务端时钟换算步骤的已用时间
 		Time: time.Now(),
 	}
@@ -1579,6 +1581,17 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	} else if otherQueueWait > requestTimeout {
 		otherQueueWait = requestTimeout
 	}
+	// 模型过载快速失败（OVERLOAD_RETRY、OVERLOAD_PAUSE）：旧版页面保存时不带这些字段，沿用现值（0 是有效值：不收紧、不刹车）；
+	// 超出范围（重试 0 到 4，暂停 0 或 5s 到 5m）由下面的 Validate 拒绝，返回 400
+	overloadRetry, overloadPause := saved.OverloadRetry, saved.OverloadPause
+	if value.OverloadRetry != nil {
+		overloadRetry = *value.OverloadRetry
+	}
+	if strings.TrimSpace(value.OverloadPause) != "" {
+		if overloadPause, err = time.ParseDuration(strings.TrimSpace(value.OverloadPause)); err != nil {
+			return api.RuntimeConfig{}, invalidConfigError(fmt.Errorf("OVERLOAD_PAUSE 无效: %w", err))
+		}
+	}
 	// 额度用完改用其他模型：旧版页面保存时不带这些字段，沿用现值；规则按规范写法保存，写法无效时由下面的 Validate 拒绝
 	modelFallbacks, modelFallbackScope := saved.ModelFallbacks, saved.ModelFallbackScope
 	if value.ModelFallbacks != nil {
@@ -1637,6 +1650,8 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		UltraPrimaryModels:     ultraPrimaryModels,
 		UltraPrimaryQueueWait:  ultraPrimaryQueueWait,
 		OtherQueueWait:         otherQueueWait,
+		OverloadRetry:          overloadRetry,
+		OverloadPause:          overloadPause,
 		ModelFallbacks:         modelFallbacks,
 		ModelFallbackScope:     modelFallbackScope,
 		TemporaryChat:          value.TemporaryChat,
@@ -2286,6 +2301,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 	media := cfg.Media.Normalized()
 	proxyPoolFixed := cfg.ProxyPool.Fixed
 	proxyPoolFixedAutoReplace := cfg.ProxyPoolFixedAutoReplace
+	overloadRetry := cfg.OverloadRetry
 	streamPlaygroundModels := append([]string{}, cfg.StreamPlaygroundModels...)
 	primaryModels := append([]string{}, cfg.PrimaryModels...)
 	ultraPrimaryModels := append([]string{}, cfg.UltraPrimaryModels...)
@@ -2337,6 +2353,8 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		UltraPrimaryModels:     &ultraPrimaryModels,
 		UltraPrimaryQueueWait:  cfg.UltraPrimaryQueueWait.String(),
 		OtherQueueWait:         cfg.OtherQueueWait.String(),
+		OverloadRetry:          &overloadRetry,
+		OverloadPause:          cfg.OverloadPause.String(),
 		ModelFallbacks:         &modelFallbacks,
 		ModelFallbackScope:     cfg.ModelFallbackScope,
 		ProxyPool:              proxyPoolToAPI(cfg.ProxyPool),

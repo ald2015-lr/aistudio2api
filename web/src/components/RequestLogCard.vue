@@ -178,6 +178,10 @@ function number(value: number, digits = 0): string {
 .state-cancelled {
   color: #e3b341;
 }
+/* 模型过载刹车拒绝：本地返回的 503，没有发往上游（与到过上游的失败区分） */
+.state-overload_paused {
+  color: #f0883e;
+}
 .state-failed,
 .request-error {
   color: #ff7b72;

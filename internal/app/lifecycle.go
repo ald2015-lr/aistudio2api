@@ -750,6 +750,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		UltraOnlyModels: active.UltraOnlyModels, PaidOnlyModels: active.PaidOnlyModels,
 		PrimaryModels: active.PrimaryModels, PrimaryQueueWait: primaryQueueWait, StreamDataHeartbeat: active.StreamDataHeartbeat,
 		UltraPrimaryModels: active.UltraPrimaryModels, UltraPrimaryQueueWait: ultraPrimaryQueueWait, OtherQueueWait: otherQueueWait,
+		OverloadRetry: active.OverloadRetry, OverloadPause: active.OverloadPause,
 		ProxyPool: active.ProxyPool, OmniIgnoreSystemPrompt: active.OmniIgnoreSystemPrompt, OmniImageBinding: active.OmniImageBinding,
 		ModelFallbacks: active.ModelFallbacks, ModelFallbackScope: active.ModelFallbackScope,
 		StudioKeyDelaySeconds: active.StudioKeyDelaySeconds, AbnormalFinishError: active.AbnormalFinishError,
@@ -758,6 +759,17 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	// 坏 IP 自动换的上限：提交时省略（旧版页面）按生效值比较
 	if value.ProxyPoolFixedAutoReplace != nil {
 		saved.ProxyPoolFixedAutoReplace = *value.ProxyPoolFixedAutoReplace
+	}
+	// 模型过载快速失败（OVERLOAD_RETRY、OVERLOAD_PAUSE）：提交时省略（旧版页面）按生效值比较
+	if value.OverloadRetry != nil {
+		saved.OverloadRetry = *value.OverloadRetry
+	}
+	if strings.TrimSpace(value.OverloadPause) != "" {
+		parsed, err := time.ParseDuration(strings.TrimSpace(value.OverloadPause))
+		if err != nil {
+			return false
+		}
+		saved.OverloadPause = parsed
 	}
 	// 获取 API Key 的间隔：提交时省略（旧版页面）按生效值比较
 	if value.StudioKeyDelay != nil {
@@ -888,6 +900,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		slices.Equal(saved.PrimaryModels, active.PrimaryModels) && saved.PrimaryQueueWait == active.PrimaryQueueWait &&
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
 		saved.OtherQueueWait == active.OtherQueueWait &&
+		saved.OverloadRetry == active.OverloadRetry && saved.OverloadPause == active.OverloadPause &&
 		slices.Equal(saved.UltraOnlyModels, active.UltraOnlyModels) && slices.Equal(saved.PaidOnlyModels, active.PaidOnlyModels) &&
 		saved.ModelFallbacks == active.ModelFallbacks && saved.ModelFallbackScope == active.ModelFallbackScope &&
 		saved.StudioKeyDelaySeconds == active.StudioKeyDelaySeconds &&

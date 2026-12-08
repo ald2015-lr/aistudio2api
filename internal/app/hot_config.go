@@ -220,6 +220,7 @@ func liveFieldsEqual(saved config.Config, active config.Config) bool {
 		slices.Equal(saved.PrimaryModels, active.PrimaryModels) && saved.PrimaryQueueWait == active.PrimaryQueueWait &&
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
 		saved.OtherQueueWait == active.OtherQueueWait &&
+		saved.OverloadRetry == active.OverloadRetry && saved.OverloadPause == active.OverloadPause &&
 		slices.Equal(saved.UltraOnlyModels, active.UltraOnlyModels) && slices.Equal(saved.PaidOnlyModels, active.PaidOnlyModels) &&
 		saved.ModelFallbacks == active.ModelFallbacks && saved.ModelFallbackScope == active.ModelFallbackScope &&
 		saved.StudioKeyDelaySeconds == active.StudioKeyDelaySeconds &&
@@ -350,6 +351,17 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	fallbackChanged := admin.service.setModelFallbacks(saved.ModelFallbacks, saved.ModelFallbackScope)
 	generation.config = saved
 	manager.mu.Unlock()
+	// OVERLOAD_RETRY、OVERLOAD_PAUSE：下一次决定立即按新值（见 overload_guard.go），OVERLOAD_PAUSE 改为 0 时立即解除全部暂停（各写一行解除结论），
+	// 两项都改为 0 时另清空判定窗口。与其他模型的排队上限一样每次保存都应用（生成服务里的值与生效配置不一致时随之恢复），设置变化时另写一行；
+	// 在 manager.mu 之外应用：解除会写运行日志、标记管理页状态（仍在 liveConfigMu 内，与其他保存逐次进行）。设置行与守卫的状态变化行一样走
+	// logDurable（很少出现又必须留下，控制台队列满也不丢）；OVERLOAD_PAUSE 改为 0 时各个暂停的解除结论行在应用时先写，这一行在它们之后
+	overload := admin.service.overloadGuard()
+	pausedBefore := overload.pauseValue() > 0
+	if changed, released := admin.service.setOverloadSettings(saved.OverloadRetry, saved.OverloadPause); changed {
+		manager.requests.logDurable("service", "INFO", overload.settingsLine(saved.OverloadRetry, saved.OverloadPause,
+			pausedBefore && saved.OverloadPause <= 0, released))
+		manager.requests.noteAdminFeed(feedStatus)
+	}
 	if otherQueueChanged {
 		manager.requests.log("service", "INFO", "其他模型排队上限已更新并立即生效 | OTHER_QUEUE_WAIT="+otherQueueWaitSummary(saved.OtherQueueWait))
 	}

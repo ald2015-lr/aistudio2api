@@ -140,8 +140,10 @@ def group_by_model(rows):
         g[r.get("model") or "?"].append((r.get("duration_ms") or 0) / 1000)
     return g
 rows = list(finished.values())
+# 模型过载刹车拒绝（state=overload_paused，app/overload_guard.go）是本地立即返回的 503、没有发往上游，单列一组，不算进其他失败
 for title, picked in (("429 失败", [r for r in rows if r.get("state") == "failed" and r.get("status") == 429]),
                       ("其他失败", [r for r in rows if r.get("state") == "failed" and r.get("status") != 429]),
+                      ("模型过载刹车拒绝（没有发往上游）", [r for r in rows if r.get("state") == "overload_paused"]),
                       ("客户端取消", [r for r in rows if r.get("state") == "cancelled"])):
     print(f"  {title}：共 {len(picked)} 个，其中耗时 ≥ 290 秒的 {sum(1 for r in picked if (r.get('duration_ms') or 0) >= 290000)} 个")
     for model, values in sorted(group_by_model(picked).items(), key=lambda x: -len(x[1]))[:8]:

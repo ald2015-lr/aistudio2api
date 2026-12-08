@@ -169,7 +169,10 @@ func (s *server) generateStream(ctx context.Context, request aistudio.GenerateRe
 	}
 	startedAt := time.Now()
 	holdMax := streamStartHoldLimit()
-	ctx = aistudio.WithStreamStartHold(ctx, aistudio.NewStreamStartHold())
+	// 生成服务据调用时刻与总上限算出距写出响应头还剩多久（模型过载时判断还来不来得及再试一次，见 aistudio.StreamStartHold.CapRemaining）
+	hold := aistudio.NewStreamStartHold()
+	hold.SetSchedule(startedAt, holdMax)
+	ctx = aistudio.WithStreamStartHold(ctx, hold)
 	wait := s.streamStartWait(ctx, request.Model)
 	events, err := generateWithin(ctx, s.service, request, startedAt.Add(holdMax))
 	if err != nil {
@@ -291,12 +294,19 @@ func awaitStreamStartSince(
 			continue
 		}
 		// 等待已到：恰好已有事件时仍先按首个事件处理（生成服务很晚才返回时事件往往已在等待），首个事件为错误时照旧按 HTTP 状态返回；
-		// 没有事件时照常开始推流
+		// 没有事件时照常开始推流。开始推流之前在等待延长记录的锁内复查并记下响应头已写出（CommitIfDue）：生成服务刚扣住响应头
+		// （模型过载的请求，见 aistudio.StreamStartHold.Pin）而还没到总上限时继续等，之后的 503 仍以 HTTP 状态返回
 		select {
 		case first, ok = <-events:
 			received = true
 		default:
-			return events, false, nil
+			if hold.CommitIfDue(startedAt, holdMax) {
+				return events, false, nil
+			}
+			// 刚被扣住：按新的截止时间重设计时器继续等（复查与重设之间恰好到期时让计时器立即再到一次）
+			if expired() {
+				timer.Reset(0)
+			}
 		}
 	}
 	if !ok {

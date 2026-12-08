@@ -17,6 +17,7 @@ import type {
   BuildChannelStatus,
   DowngradeGuardConfig,
   Model,
+  ModelOverloadStatus,
   ProxyPoolConfig,
   ProxyPoolMode,
   ProxyPoolStatus,
@@ -31,6 +32,8 @@ import ProxyPoolSettings from './ProxyPoolSettings.vue'
 import UiIcon from './UiIcon.vue'
 import UiSelect from './UiSelect.vue'
 import { readStorage, writeStorage } from '@/storage'
+import { serverTime, useSecondClock } from '@/serverClock'
+import { overloadPauseAwaiting } from '@/overloadStatus'
 
 const props = defineProps<{
   config: ServiceConfig | null
@@ -42,6 +45,8 @@ const props = defineProps<{
   proxyPoolStatus: ProxyPoolStatus | null
   // buildChannelStatus 为状态接口的 Build 通道生成暂停状态（没有启用 Build、服务未运行或旧版服务端时为 null）
   buildChannelStatus?: BuildChannelStatus | null
+  // modelOverloadStatus 为状态接口的模型过载快速失败与刹车状态（两项设置都为 0、服务未运行或旧版服务端时为 null）
+  modelOverloadStatus?: ModelOverloadStatus | null
   // proAccounts 为权益为 Pro 的账户数（按账户列表）：开启 Pro 独立号池且有 Pro 账户时 IP 池的端口需求才计入 Pro 分区
   proAccounts?: number
   // poolAccounts 为没有自己代理的账户数（按账户列表）：开启 IP 池固定分配前估算每个端口的账户数
@@ -91,6 +96,8 @@ type EditableKey =
   | 'ultra_primary_models'
   | 'ultra_primary_queue_wait'
   | 'other_queue_wait'
+  | 'overload_retry'
+  | 'overload_pause'
   | 'model_fallbacks'
   | 'model_fallback_scope'
   | 'waa_backend'
@@ -150,6 +157,8 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'ultra_primary_models',
   'ultra_primary_queue_wait',
   'other_queue_wait',
+  'overload_retry',
+  'overload_pause',
   'model_fallbacks',
   'model_fallback_scope',
   'waa_backend',
@@ -311,6 +320,8 @@ const form = reactive<ServiceConfig>({
   ultra_primary_models: [...DEFAULT_ULTRA_PRIMARY_MODELS],
   ultra_primary_queue_wait: '10s',
   other_queue_wait: '30s',
+  overload_retry: 1,
+  overload_pause: '15s',
   model_fallbacks: DEFAULT_MODEL_FALLBACKS,
   model_fallback_scope: 'ultra',
   waa_backend: 'camoufox',
@@ -524,6 +535,68 @@ const buildChannelWarn = computed(() => {
   )
 })
 
+// overloadPartitionKeys 为模型过载状态里分区的显示名
+const overloadPartitionKeys: Record<string, TranslationKey> = {
+  normal: 'app.partitionNormal',
+  ultra: 'pool.ultra',
+  pro: 'pool.pro',
+}
+
+// overloadClock 返回模型过载状态里的恢复时刻（本地时间的时分秒）
+function overloadClock(value: string | undefined): string {
+  const time = Date.parse(value ?? '')
+  if (!Number.isFinite(time)) return '-'
+  return new Date(time).toLocaleTimeString(locale.value, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+// overloadSettingsNow 为有暂停中的键时每秒刷新的本机时刻：暂停到期后、下一个请求认领试探之前状态不变、不重推，按它改写为等下一个请求试探
+const overloadSettingsNow = useSecondClock(() =>
+  (props.modelOverloadStatus?.keys ?? []).some((key) => key.state === 'paused'),
+)
+
+// modelOverloadText 为“其他模型排队上限”下方的模型过载状态（仿 buildChannelText）：没有刹车时写正常，刹车中的“分区 × 模型”逐个写
+// 恢复时刻、级别与本段拒绝数（过了恢复时刻写暂停已到期、等下一个请求试探，与侧栏一致），试探中与只收紧时分别写明；最近一小时有成立、
+// 拒绝或失败时附计数。功能关闭、服务未运行时不显示
+const modelOverloadText = computed(() => {
+  const status = props.modelOverloadStatus
+  if (!status) return ''
+  const hour = status.hour
+  const counts =
+    hour && hour.trips + hour.rejected + hour.fast_failed + hour.exhausted > 0
+      ? tf('settings.overloadHour', {
+          trips: hour.trips,
+          rejected: hour.rejected,
+          fastFailed: hour.fast_failed,
+          exhausted: hour.exhausted,
+        })
+      : ''
+  const keys = status.keys ?? []
+  if (keys.length === 0) return t('settings.overloadNormal') + counts
+  const separator = locale.value === 'zh-CN' ? '；' : '; '
+  const lines = keys.map((key) => {
+    const values = {
+      pool: t(overloadPartitionKeys[key.partition] ?? 'app.partitionNormal'),
+      model: key.model,
+      level: key.level,
+      rejected: key.rejected,
+    }
+    if (key.state === 'hot')
+      return tf('settings.overloadKeyHot', { ...values, retry: status.retry })
+    if (key.state === 'probing') return tf('settings.overloadKeyProbing', values)
+    if (overloadPauseAwaiting(key, overloadSettingsNow.value, serverTime))
+      return tf('settings.overloadKeyAwaiting', values)
+    return tf('settings.overloadKeyPaused', { ...values, until: overloadClock(key.until) })
+  })
+  return t('settings.overloadPrefix') + lines.join(separator) + counts
+})
+
+// modelOverloadWarn 为有刹车或收紧中的键时用提示色
+const modelOverloadWarn = computed(() => (props.modelOverloadStatus?.keys ?? []).length > 0)
+
 // toggleUpstreamChannel 切换通道并保持配置顺序，至少保留一个通道
 function toggleUpstreamChannel(channel: UpstreamChannel, event: Event): void {
   const target = event.target
@@ -687,6 +760,23 @@ function validate(value: ServiceConfig): string {
   const otherWait = durationMillis(value.other_queue_wait ?? '0s')
   if (Number.isNaN(otherWait) || otherWait > durationMillis(value.request_timeout)) {
     return t('settings.invalidOtherQueueWait')
+  }
+  // 模型过载后最多再换的账号数为 0（不收紧，照旧换号）到 4 的整数；刹车暂停为 0（不刹车）或 5s 到 5m（旧版服务端不返回时没有这两项）
+  const overloadRetry = value.overload_retry
+  if (
+    overloadRetry !== undefined &&
+    (typeof overloadRetry !== 'number' ||
+      !Number.isInteger(overloadRetry) ||
+      overloadRetry < 0 ||
+      overloadRetry > 4)
+  ) {
+    return t('settings.invalidOverloadRetry')
+  }
+  if (value.overload_pause !== undefined) {
+    const pause = durationMillis(value.overload_pause)
+    if (Number.isNaN(pause) || (pause !== 0 && (pause < 5_000 || pause > 300_000))) {
+      return t('settings.invalidOverloadPause')
+    }
   }
   if (!modelFallbacksValid(value.model_fallbacks)) return t('settings.invalidModelFallbacks')
   // 权益规则不能写 long- 开头的名称（续写前缀在到达账户池之前就去掉了），与服务端校验一致
@@ -1033,11 +1123,12 @@ async function doSave(includeBlurFields: boolean): Promise<ServiceConfig | null>
     ) {
       form.model_fallbacks = saved.model_fallbacks
     }
-    // 三个排队上限在旧版服务端可能没有返回，只在两边都有值时同步
+    // 三个排队上限与模型过载刹车暂停在旧版服务端可能没有返回，只在两边都有值时同步（15000ms 保存为 15s 等）
     for (const key of [
       'primary_queue_wait',
       'ultra_primary_queue_wait',
       'other_queue_wait',
+      'overload_pause',
     ] as const) {
       const local = form[key]
       const remote = saved[key]
@@ -1185,6 +1276,9 @@ watch(
       form.ultra_primary_queue_wait = config.ultra_primary_queue_wait ?? '10s'
       // 其他模型的排队上限：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这个字段）
       form.other_queue_wait = config.other_queue_wait ?? '30s'
+      // 模型过载快速失败的两项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这两个字段）
+      form.overload_retry = config.overload_retry ?? 1
+      form.overload_pause = config.overload_pause ?? '15s'
       // 权益规则：新版服务端总是返回（没有规则时为空数组），旧版不返回时按默认值显示
       form.ultra_only_models = [...(config.ultra_only_models ?? DEFAULT_ULTRA_ONLY_MODELS)]
       ultraOnlyModelsText.value = form.ultra_only_models.join(', ')
@@ -2249,6 +2343,46 @@ onBeforeUnmount(() => {
             class="mt-2 block text-xs text-gray-500"
             :text="t('settings.otherQueueWaitHelp')"
           />
+        </div>
+        <div class="mt-4 border-t border-[#30363d] pt-4">
+          <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <label class="block">
+              <span class="mb-1 block text-sm font-medium text-gray-400">{{
+                t('settings.overloadRetry')
+              }}</span>
+              <input
+                v-model.number="form.overload_retry"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                type="number"
+                min="0"
+                max="4"
+                step="1"
+                required
+                data-testid="settings-overload-retry"
+              />
+            </label>
+            <label class="block">
+              <span class="mb-1 block text-sm font-medium text-gray-400">{{
+                t('settings.overloadPause')
+              }}</span>
+              <input
+                v-model.trim="form.overload_pause"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                placeholder="15s"
+                required
+                autocomplete="off"
+                data-testid="settings-overload-pause"
+              />
+            </label>
+          </div>
+          <HelpText class="mt-2 block text-xs text-gray-500" :text="t('settings.overloadHelp')" />
+          <span
+            v-if="modelOverloadText"
+            class="mt-1 block text-xs"
+            :class="modelOverloadWarn ? 'text-yellow-400' : 'text-gray-400'"
+            data-testid="settings-overload-status"
+            >{{ modelOverloadText }}</span
+          >
         </div>
       </div>
 

@@ -63,6 +63,8 @@ type accessLogMetadata struct {
 	fallbackFrom string
 	// extra 为最后一次尝试的租约借自补充池（EXTRA_POOL，见 SetAccessLogExtra）
 	extra bool
+	// overloadPaused 为请求被模型过载刹车拒绝、没有发往上游（见 MarkAccessLogOverloadPaused）
+	overloadPaused bool
 	// startedModel 为写 request.started 时的模型名（客户端请求的名字：协议层已解析名称后缀与 long- 前缀，号池目录里的别名还没换成
 	// 正式 ID）；request.finished 在它与最终模型不同时另记 requested_model，403 无权限账户登记记作最近一次请求的请求名
 	startedModel string
@@ -115,6 +117,7 @@ type accessLogSnapshot struct {
 	servedModel     string
 	fallbackFrom    string
 	extra           bool
+	overloadPaused  bool
 	downgrade       *aistudio.DowngradeDecision
 	requestErr      string
 	trailingError   string
@@ -568,7 +571,7 @@ func (metadata *accessLogMetadata) snapshot() accessLogSnapshot {
 		generation: metadata.generation,
 		model:      metadata.model, startedModel: metadata.startedModel, account: metadata.account, channel: metadata.channel, finishReason: metadata.finishReason, replyHash: metadata.replyHash, servedModel: metadata.servedModel, downgrade: metadata.downgrade,
 		requestErr: metadata.err, trailingError: metadata.trailingError, canceled: metadata.canceled, fallbackFrom: metadata.fallbackFrom,
-		extra:         metadata.extra,
+		extra: metadata.extra, overloadPaused: metadata.overloadPaused,
 		failureStatus: metadata.failureStatus,
 		firstEvent:    metadata.firstEvent, firstOutput: metadata.firstOutput,
 		upstreamBytes: metadata.upstreamBytes, usage: metadata.usage, toolCalls: metadata.toolCalls,
@@ -604,6 +607,16 @@ func MarkAccessLogScheduled(ctx context.Context) {
 		if !metadata.startedAt.IsZero() {
 			metadata.queueWait = time.Since(metadata.startedAt)
 		}
+		metadata.mu.Unlock()
+	}
+}
+
+// MarkAccessLogOverloadPaused 标记请求被模型过载刹车拒绝、没有发往上游（见 aistudio.ModelOverloadPaused）：请求日志与用量账本把这类 503
+// 单独记为 overload_paused，不与到过上游的过载失败和其他本地 503 混在一起（见 app 的 requestOutcome）
+func MarkAccessLogOverloadPaused(ctx context.Context) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.overloadPaused = true
 		metadata.mu.Unlock()
 	}
 }
@@ -885,7 +898,7 @@ func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handle
 				Method: r.Method, Path: path, Model: snapshot.model, RequestedModel: snapshot.startedModel, Account: snapshot.account, Channel: snapshot.channel,
 				FinishReason: snapshot.finishReason, ReplyHash: snapshot.replyHash, Error: snapshot.requestErr, TrailingError: snapshot.trailingError,
 				ServedModel: snapshot.servedModel, Downgrade: snapshot.downgrade, FallbackFrom: snapshot.fallbackFrom, Extra: snapshot.extra,
-				Canceled: snapshot.canceled, Generation: snapshot.generation, Attempts: snapshot.attempts,
+				Canceled: snapshot.canceled, Generation: snapshot.generation, Attempts: snapshot.attempts, OverloadPaused: snapshot.overloadPaused,
 				Authorized: snapshot.authorized, Warmup: snapshot.warmup, Disconnect: disconnect,
 			})
 		}

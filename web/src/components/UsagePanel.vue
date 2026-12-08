@@ -15,6 +15,7 @@ import { useUsageFormat } from './usage/format'
 import {
   dimensions,
   liveRange,
+  otherFailures,
   poolValues,
   ratio,
   rateTone,
@@ -312,10 +313,20 @@ const kpis = computed(() => {
           value: compact(totals.rate_limited),
           tone: totals.rate_limited > 0 ? 'text-yellow-400' : undefined,
         },
+        // 模型过载刹车拒绝（没有发往上游的 503）单独列出，不算进其他错误；范围内没有时不显示
+        ...((totals.overload_paused ?? 0) > 0
+          ? [
+              {
+                label: t('usage.overloadPaused'),
+                value: compact(totals.overload_paused ?? 0),
+                tone: 'text-orange-300',
+              },
+            ]
+          : []),
         {
           label: t('usage.otherErrors'),
-          value: compact(totals.failed - totals.rate_limited),
-          tone: totals.failed - totals.rate_limited > 0 ? 'text-red-400' : undefined,
+          value: compact(otherFailures(totals)),
+          tone: otherFailures(totals) > 0 ? 'text-red-400' : undefined,
         },
       ],
       delta: delta(

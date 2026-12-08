@@ -380,7 +380,7 @@ SUCCESS = ("completed", "tool_calls", "limited")
 ok = [r for r in rows if r["state"] in SUCCESS]
 states = collections.Counter(r["state"] for r in rows)
 names = {"completed": "正常完成", "tool_calls": "工具调用", "limited": "达到输出上限", "blocked": "被上游中止",
-         "failed": "失败", "cancelled": "客户端取消"}
+         "failed": "失败", "overload_paused": "模型过载刹车拒绝（没有发往上游）", "cancelled": "客户端取消"}
 print("  " + "，".join(f"{names.get(k, k)} {v}" for k, v in states.most_common()))
 blocked = [r for r in rows if r["state"] == "blocked"]
 if blocked:

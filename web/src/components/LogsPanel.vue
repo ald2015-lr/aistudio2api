@@ -69,6 +69,8 @@ const requestStateClass: Record<RequestLog['state'], string> = {
   limited: 'badge-amber',
   blocked: 'badge-amber',
   cancelled: 'badge-amber',
+  // 模型过载刹车拒绝：本地返回的 503，没有发往上游，与到过上游的失败区分颜色
+  overload_paused: 'badge-amber',
   failed: 'badge-red',
 }
 

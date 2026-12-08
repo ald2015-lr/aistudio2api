@@ -197,3 +197,84 @@ func TestStreamStartHoldAwayRestart(t *testing.T) {
 		t.Fatalf("改用后的等待上限 = %s，期望约 %s（改用时刻 + 目标模型的 2s + 改用之后的约 100ms，不含改用之前的约 200ms）", got, want)
 	}
 }
+
+// TestStreamStartHoldPin 模型过载的扣住响应头（Pin/Unpin）：计数，扣住时等待上限同不在排队的一段一样只受 API 层总上限约束，与 BeginAway 各自计数、
+// 互不撤销；开始与撤销都通知等待方；距总上限的剩余（CapRemaining）按 SetSchedule 记下的调用时刻与上限算，没设置时不套用；nil 上安全
+func TestStreamStartHoldPin(t *testing.T) {
+	var none *StreamStartHold
+	none.SetSchedule(time.Now(), time.Minute)
+	none.Unpin()
+	if none.Pin() || none.Committed() || !none.CommitIfDue(time.Now(), time.Minute) {
+		t.Fatal("nil 上 Pin 为假、Committed 为假、CommitIfDue 为真")
+	}
+	if _, ok := none.CapRemaining(time.Now()); ok {
+		t.Fatal("nil 上不套用扣住上限")
+	}
+	hold := NewStreamStartHold()
+	const wait = 5 * time.Second
+	startedAt := time.Now().Add(-2 * time.Second)
+	if _, ok := hold.CapRemaining(time.Now()); ok {
+		t.Fatal("没有 SetSchedule 时不套用扣住上限")
+	}
+	hold.SetSchedule(startedAt, 50*time.Second)
+	if remaining, ok := hold.CapRemaining(startedAt.Add(10 * time.Second)); !ok || remaining != 40*time.Second {
+		t.Fatalf("距总上限的剩余 = %s（%v），期望 40s", remaining, ok)
+	}
+	if !hold.Pin() || !hold.Pin() {
+		t.Fatal("还没写出响应头时应能扣住")
+	}
+	select {
+	case <-hold.Changed():
+	default:
+		t.Fatal("扣住后应有通知")
+	}
+	if got := hold.Limit(startedAt, wait); got < time.Hour {
+		t.Fatalf("扣住时的等待上限 = %s，期望远大于总上限", got)
+	}
+	hold.Unpin()
+	if got := hold.Limit(startedAt, wait); got < time.Hour {
+		t.Fatal("扣了两次、撤销一次，仍应扣住")
+	}
+	// 与不在排队的一段各自计数：结束那段不撤销扣住，撤销扣住不结束那段
+	hold.BeginAway()
+	hold.EndAway(time.Second)
+	if got := hold.Limit(startedAt, wait); got < time.Hour {
+		t.Fatal("EndAway 不应撤销扣住")
+	}
+	hold.BeginAway()
+	hold.Unpin()
+	<-hold.Changed()
+	if got := hold.Limit(startedAt, wait); got < time.Hour {
+		t.Fatal("Unpin 不应结束不在排队的一段")
+	}
+	hold.EndAway(0)
+	if got := hold.Limit(startedAt, wait); got != wait+time.Second {
+		t.Fatalf("都结束后的等待上限 = %s，期望 5s + 那段的 1s", got)
+	}
+	hold.Unpin()
+	if got := hold.Limit(startedAt, wait); got != wait+time.Second {
+		t.Fatal("多余的 Unpin 不应改变等待上限")
+	}
+}
+
+// TestStreamStartHoldCommit API 层判定等待已到、写出响应头之前在锁内复查（CommitIfDue）：扣住时（还没到总上限）不写出；没有扣住时与原先一样写出、
+// 记下已写出，之后 Pin 返回假、Committed 为真；扣住到总上限时照样写出
+func TestStreamStartHoldCommit(t *testing.T) {
+	hold := NewStreamStartHold()
+	startedAt := time.Now().Add(-time.Second)
+	if !hold.Pin() || hold.CommitIfDue(startedAt, time.Minute) || hold.Committed() {
+		t.Fatal("扣住时不应写出")
+	}
+	hold.Unpin()
+	if !hold.CommitIfDue(startedAt, time.Minute) || !hold.Committed() {
+		t.Fatal("没有扣住时应记下已写出")
+	}
+	if hold.Pin() {
+		t.Fatal("已写出响应头后不应再扣住")
+	}
+	capped := NewStreamStartHold()
+	capped.Pin()
+	if !capped.CommitIfDue(time.Now().Add(-2*time.Second), time.Second) || !capped.Committed() {
+		t.Fatal("扣住到总上限时照样写出")
+	}
+}

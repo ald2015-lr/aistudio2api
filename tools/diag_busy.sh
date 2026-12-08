@@ -389,6 +389,10 @@ def attempt_class(error):
         return "403 无权限"
     if "HTTP 400" in error:
         return "400·" + short_text(error, 40)
+    # 模型过载（HTTP 503、协议错误码 14：high demand、service unavailable）单列：多半是模型层面的，换号很少有用；
+    # OVERLOAD_RETRY、OVERLOAD_PAUSE 开启时按 app/overload_guard.go 的判定收紧或刹车
+    if "HTTP 503" in error and "协议错误码 14" in error:
+        return "5xx 上游过载（码 14）"
     if re.search(r"HTTP 5\d\d", error):
         return "5xx 上游错误"
     if "首事件超时" in error or "deadline exceeded" in lower or "timeout" in lower or "超时" in error:
@@ -434,6 +438,18 @@ def row_class(row):
         return "发出前已冷却 429"
     if status == 429 or "HTTP 429" in error:
         return "上游 429·" + quota_class(error)
+    # 模型过载（app/overload_guard.go、overload_run.go；对外都是 503 The model is overloaded，原因头 model_overload_pause 或 model_overloaded）：
+    # 刹车拒绝的账本状态为 overload_paused，错误以“模型过载刹车中，未发往上游”开头（没有发往上游、没有尝试记录）；到过上游的按情形以
+    # “模型过载快速失败”（刹车中或收紧时不再换号）与“换号用尽仍过载”（正常状态按原有规则换号用尽）开头，保留上游“协议错误码 14”原文；
+    # 两项设置都为 0（功能关闭）或旧版本时为上游原样的 503
+    if state == "overload_paused" or error.startswith("模型过载刹车中"):
+        return "503 模型过载刹车拒绝（没有发往上游）"
+    if error.startswith("模型过载快速失败"):
+        return "503 模型过载快速失败"
+    if error.startswith("换号用尽仍过载"):
+        return "503 换号用尽仍过载"
+    if status == 503 and "协议错误码 14" in error:
+        return "503 上游过载（码 14，功能关闭或旧版）"
     # 官网停用了 Build 通道的生成、请求又只能经 Build 处理（aistudio/build_pause.go BuildGenerationUnavailableError，对外 503）：
     # 不是号池不可用，单独成类。错误原文以“官网停用了 Build 通道的生成（PROXY_GENERATION_DISABLED）”开头，Playground 接不了（没有启用
     # Playground，或这次请求能用的账户的 Playground 都接不了该模型）写“Playground 通道接不了模型”，只能经 Build 调用的模型写“只能经 Build
@@ -889,6 +905,20 @@ if status:
               f"空闲备用账号 {supply.get('standby')}{'+' if supply.get('standby_capped') else ''} 个{cooling}")
     if supplies:
         print("    （约 30 秒统计一次；warm 不含冷却中与排空中的，cooling 为所有支持的启用通道都在冷却的驻留 Worker，含 2 分钟内的短冷却）")
+    # 模型过载刹车（app/overload_admin.go）：刹车中与只收紧时过载中的“分区 × 模型”，与最近一小时的计数；功能关闭或旧版本没有这个字段
+    model_overload = status.get("model_overload")
+    if isinstance(model_overload, dict):
+        hour = model_overload.get("hour") or {}
+        keys = [item for item in model_overload.get("keys") or [] if isinstance(item, dict)]
+        states = {"paused": "暂停中", "probing": "试探中", "hot": "收紧中"}
+        lines = []
+        for item in keys:
+            until = parse_time(item.get("until") or "")
+            lines.append(f"{partition_label(item.get('partition'))}·{item.get('model')} {states.get(item.get('state'), item.get('state'))}"
+                         + (f" 到 {local(until)}" if until and until.year > 2000 else "")
+                         + f" 第 {item.get('level') or 0} 级 本段拒绝 {item.get('rejected') or 0} 试探 {item.get('probes') or 0}")
+        print(f"  模型过载：{'；'.join(lines) if lines else '正常'}（最近 1 小时：成立 {hour.get('trips') or 0}，刹车拒绝 {hour.get('rejected') or 0}，"
+              f"快速失败 {hour.get('fast_failed') or 0}，换号用尽仍过载 {hour.get('exhausted') or 0}）")
     catalog_sync = status.get("catalog_sync")
     if isinstance(catalog_sync, dict):
         # 没有暂停时服务端给的是零值时间 0001-01-01，按没有处理
@@ -940,6 +970,11 @@ if config:
           f"REQUEST_TIMEOUT={config.get('request_timeout')}  FIRST_EVENT_TIMEOUT={config.get('first_event_timeout')}")
     if "other_queue_wait" in config:
         print(f"  其他模型排队上限 OTHER_QUEUE_WAIT={config.get('other_queue_wait')}（0s 为关闭，一直排到 REQUEST_TIMEOUT）")
+    if "overload_retry" in config:
+        # 模型过载快速失败与刹车（app/overload_guard.go）：两项都为 0 时关闭，与旧版相同
+        overload_off = config.get("overload_retry") == 0 and config.get("overload_pause") in ("0s", "0")
+        print(f"  模型过载快速失败 OVERLOAD_RETRY={config.get('overload_retry')}  OVERLOAD_PAUSE={config.get('overload_pause')}"
+              + ("（两项都为 0，已关闭）" if overload_off else "（0 分别为不收紧、不刹车）"))
     if config.get("ultra_primary_models"):
         print(f"  Ultra/Pro 主用模型（/ultra 与 /pro）ULTRA_PRIMARY_MODELS={','.join(config.get('ultra_primary_models') or [])}  "
               f"排队上限 ULTRA_PRIMARY_QUEUE_WAIT={config.get('ultra_primary_queue_wait')}")

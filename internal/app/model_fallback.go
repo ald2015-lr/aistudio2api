@@ -392,7 +392,8 @@ func (service *trackedService) continueWithModelFallback(
 		run.sourceAccount, run.sourceChannel = api.AccessLogTarget(requestCtx)
 	} else {
 		// 目标模型的运行以错误结束：记下结果。额度用完时它的恢复时间参与 Retry-After；只是暂时不可用（号池繁忙、出口限流、发出前冷却等）
-		// 而错误带建议重试时间时同样参与：几秒后再发多半就能改用过去，不按源模型的十几小时
+		// 而错误带建议重试时间时同样参与：几秒后再发多半就能改用过去，不按源模型的十几小时。目标以模型过载结束时只有刹车给出的恢复时刻参与
+		// （见 fallbackRetryApplies）
 		target := run.current
 		run.current = ""
 		if reason, until, quota := modelQuotaEnd(err, now); quota {
@@ -403,7 +404,7 @@ func (service *trackedService) continueWithModelFallback(
 			run.results = append(run.results, fmt.Sprintf("%s 不可用（%s）", target, progressReason(err)))
 			run.outcomes = append(run.outcomes, target+" 不可用")
 			var provider interface{ RetryAt() time.Time }
-			if requestCtx.Err() == nil && errors.As(err, &provider) {
+			if requestCtx.Err() == nil && fallbackRetryApplies(err) && errors.As(err, &provider) {
 				run.earliest = earlierTime(run.earliest, provider.RetryAt())
 			}
 		}
@@ -431,6 +432,14 @@ func (service *trackedService) continueWithModelFallback(
 	final := &modelFallbackExhaustedError{err: run.sourceErr, retryAt: run.earliest, tried: strings.Join(run.outcomes, "；")}
 	service.endModelFallback(requestCtx, run, "按源模型的错误返回")
 	return nil, run, final
+}
+
+// fallbackRetryApplies 判断目标模型的运行结束错误带的建议重试时刻能否参与最终错误的 Retry-After：模型过载（aistudio.ModelOverloadedError）
+// 只认刹车给出的恢复时刻（目标模型在刹车中：入口被拒、刹车中快速失败或换号用尽，再过这么久才可能改用过去）；正常状态换号用尽与只收紧时的
+// 建议重试（5s、15s）不参与，最终 429 的 Retry-After 与关闭模型过载快速失败时相同（源模型与其余目标中最早的恢复时刻）。其他错误照旧参与
+func fallbackRetryApplies(err error) bool {
+	var overloaded *aistudio.ModelOverloadedError
+	return !errors.As(err, &overloaded) || overloaded.Braking
 }
 
 // modelFallbackBlocked 返回额度用完的请求不改用其他模型的原因（写进日志），能改用时返回空串

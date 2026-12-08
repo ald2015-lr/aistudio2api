@@ -9,6 +9,7 @@ const stateKeys: Record<string, TranslationKey> = {
   limited: 'usage.state.limited',
   blocked: 'usage.state.blocked',
   failed: 'usage.state.failed',
+  overload_paused: 'usage.state.overload_paused',
   cancelled: 'usage.state.cancelled',
 }
 

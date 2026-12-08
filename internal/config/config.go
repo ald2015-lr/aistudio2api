@@ -31,6 +31,14 @@ const (
 	// defaultOtherQueueWait 为不在主用列表里的模型的排队上限默认值（OTHER_QUEUE_WAIT）：与出口排队上限、常见的 Ultra/Pro 排队上限一致，
 	// 加 5 秒余量后不超过流式请求扣住响应头的 50 秒
 	defaultOtherQueueWait = 30 * time.Second
+	// defaultOverloadRetry、defaultOverloadPause 为模型过载快速失败的默认设置（OVERLOAD_RETRY、OVERLOAD_PAUSE，见 app/overload_guard.go）：
+	// 过载比例高或刹车试探时过载后最多再换 1 个账号，刹车起始暂停 15 秒（试探失败翻倍，最长 8 倍）；
+	// maxOverloadRetry 为 OVERLOAD_RETRY 的上限，minOverloadPause、maxOverloadPause 为 OVERLOAD_PAUSE 不为 0 时的取值范围
+	defaultOverloadRetry = 1
+	maxOverloadRetry     = 4
+	defaultOverloadPause = 15 * time.Second
+	minOverloadPause     = 5 * time.Second
+	maxOverloadPause     = 5 * time.Minute
 	// defaultUltraWarmWorkerLimit 与 defaultUltraMaxActiveWorkers 为 Ultra 分区的常驻与峰值 Worker 数
 	defaultUltraWarmWorkerLimit  = 2
 	defaultUltraMaxActiveWorkers = 5
@@ -114,6 +122,8 @@ var configKeys = [...]string{
 	"ULTRA_PRIMARY_MODELS",
 	"ULTRA_PRIMARY_QUEUE_WAIT",
 	"OTHER_QUEUE_WAIT",
+	"OVERLOAD_RETRY",
+	"OVERLOAD_PAUSE",
 	"MODEL_FALLBACKS",
 	"MODEL_FALLBACK_SCOPE",
 	"TEMPORARY_CHAT",
@@ -216,6 +226,14 @@ type Config struct {
 	// 出口限速排队另有自己的上限。0 表示关闭（与原先相同，一直排到 REQUEST_TIMEOUT），与 PrimaryQueueWait 的 0（不排队）含义不同；
 	// 不能超过 RequestTimeout
 	OtherQueueWait time.Duration `json:"-"`
+	// OverloadRetry 为模型过载（上游 503、协议错误码 14）后最多再换的账号数（OVERLOAD_RETRY，默认 1，0 到 4，保存后立即生效）：
+	// 某个模型在一个分区里过载比例高（只收紧时）或刹车试探的请求遇到过载后，最多再换这么多个账号，之后以 503 结束；刹车中进行中的请求
+	// （响应头还没写出）遇到过载即停。0 表示不收紧，照旧换号（刹车仍按 OverloadPause 拒绝新请求）
+	OverloadRetry int `json:"overload_retry"`
+	// OverloadPause 为模型过载刹车的起始暂停（OVERLOAD_PAUSE，默认 15s，0 或 5s 到 5m，保存后立即生效）：某个模型在一个分区里持续过载时
+	// 暂停这么久不往上游发新请求（直接返回 503 与 Retry-After），到期后放一个请求试探，试探失败暂停翻倍（最长 8 倍），任何成功立即解除。
+	// 0 表示不刹车（只按 OverloadRetry 收紧）；两项都为 0 时与没有这项功能时完全相同（见 app/overload_guard.go）
+	OverloadPause time.Duration `json:"-"`
 	// ModelFallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规范写法 源模型=目标1|目标2，逗号分隔，默认 gemini-4-argon=gemini-4-carbon,gemini-4-carbon=gemini-4-argon，
 	// 保存后立即生效，见 model_fallback.go 与 app/model_fallback.go）：请求的模型在号池里没有可用额度、还没有交出任何事件时按顺序改用目标模型。
 	// 写空值表示没有规则；进程环境变量的空值不生效（与其他配置项相同），清空只能在 .env 里写空值或在管理页清空
@@ -369,6 +387,8 @@ func Default() Config {
 		UltraPrimaryModels:     slices.Clone(defaultUltraPrimaryModels),
 		UltraPrimaryQueueWait:  defaultPrimaryQueueWait,
 		OtherQueueWait:         defaultOtherQueueWait,
+		OverloadRetry:          defaultOverloadRetry,
+		OverloadPause:          defaultOverloadPause,
 		UltraOnlyModels:        slices.Clone(defaultUltraOnlyModels),
 		PaidOnlyModels:         slices.Clone(defaultPaidOnlyModels),
 		ModelFallbacks:         DefaultModelFallbacks,
@@ -526,6 +546,9 @@ func Load(path string) (Config, error) {
 	// 其他模型的排队上限：没有写（或写法无效）时按默认 30s，但不超过请求超时；0 为关闭
 	cfg.OtherQueueWait = defaultOtherQueueWaitFor(cfg.RequestTimeout)
 	duration("OTHER_QUEUE_WAIT", true, parseOptionalDuration, &cfg.OtherQueueWait)
+	// 模型过载快速失败：空值沿用默认（1、15s），0 表示关闭对应的一项；写法无效或超出范围时按默认值并记入无效项（范围由联动校验检查）
+	integer("OVERLOAD_RETRY", true, parseNonNegativeInt, &cfg.OverloadRetry)
+	duration("OVERLOAD_PAUSE", true, parseOptionalDuration, &cfg.OverloadPause)
 	// 额度用完改用其他模型：MODEL_FALLBACKS 键存在时按写的值（空值表示没有规则），写法无效时按默认值并记入无效项；
 	// MODEL_FALLBACK_SCOPE 空值沿用默认 ultra
 	_ = loader.field("MODEL_FALLBACKS", false, func(value string) error {
@@ -673,6 +696,8 @@ func (c Config) save(path string, kept map[string]string, omitted map[string]str
 		"ULTRA_PRIMARY_MODELS":     strings.Join(c.UltraPrimaryModels, ","),
 		"ULTRA_PRIMARY_QUEUE_WAIT": c.UltraPrimaryQueueWait.String(),
 		"OTHER_QUEUE_WAIT":         c.OtherQueueWait.String(),
+		"OVERLOAD_RETRY":           strconv.Itoa(c.OverloadRetry),
+		"OVERLOAD_PAUSE":           c.OverloadPause.String(),
 		"MODEL_FALLBACKS":          c.ModelFallbacks,
 		"MODEL_FALLBACK_SCOPE":     c.ModelFallbackScope,
 		"TEMPORARY_CHAT":           strconv.FormatBool(c.TemporaryChat),
@@ -741,6 +766,23 @@ func defaultOtherQueueWaitFor(requestTimeout time.Duration) time.Duration {
 		return requestTimeout
 	}
 	return defaultOtherQueueWait
+}
+
+// validateOverloadRetry 校验模型过载后最多再换的账号数（OVERLOAD_RETRY）：0 到 maxOverloadRetry 的整数
+func validateOverloadRetry(retry int) error {
+	if retry < 0 || retry > maxOverloadRetry {
+		return fmt.Errorf("OVERLOAD_RETRY 必须是 0 到 %d 的整数（0 表示不收紧，照旧换号）", maxOverloadRetry)
+	}
+	return nil
+}
+
+// validateOverloadPause 校验模型过载刹车的起始暂停（OVERLOAD_PAUSE）：0（不刹车）或 minOverloadPause 到 maxOverloadPause 的时长。
+// 下限挡住几百毫秒这类误写（暂停一到期就试探，等于没有刹车）；上限为 5 分钟，翻倍到最长 8 倍也只有 40 分钟
+func validateOverloadPause(pause time.Duration) error {
+	if pause != 0 && (pause < minOverloadPause || pause > maxOverloadPause) {
+		return fmt.Errorf("OVERLOAD_PAUSE 必须是 0（不刹车）或 5s 到 5m 的时长")
+	}
+	return nil
 }
 
 // ParseUpstreamChannels 把逗号分隔的通道列表拆成去空白的小写名称
@@ -830,6 +872,8 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		UltraPrimaryModels     []string          `json:"ultra_primary_models"`
 		UltraPrimaryQueueWait  string            `json:"ultra_primary_queue_wait"`
 		OtherQueueWait         string            `json:"other_queue_wait"`
+		OverloadRetry          int               `json:"overload_retry"`
+		OverloadPause          string            `json:"overload_pause"`
 		ModelFallbacks         string            `json:"model_fallbacks"`
 		ModelFallbackScope     string            `json:"model_fallback_scope"`
 		TemporaryChat          bool              `json:"temporary_chat"`
@@ -886,6 +930,8 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		UltraPrimaryModels:     ultraPrimaryModels,
 		UltraPrimaryQueueWait:  c.UltraPrimaryQueueWait.String(),
 		OtherQueueWait:         c.OtherQueueWait.String(),
+		OverloadRetry:          c.OverloadRetry,
+		OverloadPause:          c.OverloadPause.String(),
 		ModelFallbacks:         c.ModelFallbacks,
 		ModelFallbackScope:     c.ModelFallbackScope,
 		TemporaryChat:          c.TemporaryChat,
@@ -946,6 +992,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		UltraPrimaryModels     *[]string          `json:"ultra_primary_models"`
 		UltraPrimaryQueueWait  string             `json:"ultra_primary_queue_wait"`
 		OtherQueueWait         string             `json:"other_queue_wait"`
+		OverloadRetry          *int               `json:"overload_retry"`
+		OverloadPause          string             `json:"overload_pause"`
 		ModelFallbacks         *string            `json:"model_fallbacks"`
 		ModelFallbackScope     string             `json:"model_fallback_scope"`
 		TemporaryChat          bool               `json:"temporary_chat"`
@@ -1016,6 +1064,13 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 			return err
 		}
 	}
+	// 模型过载快速失败：旧版数据没有这些字段时按默认值（1、15s），显式的 0 与 0s 为关闭对应的一项
+	overloadPause := defaultOverloadPause
+	if strings.TrimSpace(value.OverloadPause) != "" {
+		if overloadPause, err = parseOptionalDuration("OVERLOAD_PAUSE", value.OverloadPause); err != nil {
+			return err
+		}
+	}
 	// 额度用完改用其他模型：旧版数据没有这些字段（或为 null）时按默认值处理，显式的空字符串表示没有规则；规则按规范写法整理
 	modelFallbacks := DefaultModelFallbacks
 	if value.ModelFallbacks != nil {
@@ -1074,6 +1129,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		UltraPrimaryModels:     ultraPrimaryModels,
 		UltraPrimaryQueueWait:  ultraPrimaryQueueWait,
 		OtherQueueWait:         otherQueueWait,
+		OverloadRetry:          intOrDefault(value.OverloadRetry, defaultOverloadRetry),
+		OverloadPause:          overloadPause,
 		ModelFallbacks:         modelFallbacks,
 		ModelFallbackScope:     modelFallbackScope,
 		TemporaryChat:          value.TemporaryChat,

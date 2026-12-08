@@ -737,7 +737,8 @@ for record in ordered:
     stats["paths"][record.get("path") or "-"] += 1
     day = stats["days"][show(parse_time(record.get("time")))[:10]]
     day[0] += 1
-    day[1] += record.get("state") not in ("failed", "cancelled")
+    # 成功的请求数：失败、取消与模型过载刹车拒绝（overload_paused，没有发往上游的 503）都不算
+    day[1] += record.get("state") not in ("failed", "cancelled", "overload_paused")
 if ledger == "ok":
     for model_id in models_of_interest:
         stats = by_model.get(model_id)

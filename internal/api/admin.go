@@ -86,6 +86,8 @@ type AdminStatus struct {
 	Balanced *AdminBalanced `json:"balanced,omitempty"`
 	// ExtraPool 为补充池（EXTRA_POOL，见 AdminExtraPool）；EXTRA_POOL=false 且没有补充池 Worker 时为空（不输出）
 	ExtraPool *AdminExtraPool `json:"extra_pool,omitempty"`
+	// ModelOverload 为模型过载快速失败与刹车的状态（见 AdminModelOverload）：OVERLOAD_RETRY 与 OVERLOAD_PAUSE 都为 0（功能关闭）或服务未运行时省略
+	ModelOverload *AdminModelOverload `json:"model_overload,omitempty"`
 	// Transition 为生成服务正在进行的启动或停止步骤，没有时省略。
 	// 启动：prepare_catalog 准备模型目录，wait_catalog 等待首个账户读取模型目录（没有目录缓存时），start_prewarm 开始后台预热 WAA Worker
 	// （首轮预热不等结果，服务随即进入运行，预热进度见 Workers.Prewarm）；
@@ -205,6 +207,44 @@ type AdminBuildChannel struct {
 	Probing        bool      `json:"probing,omitempty"`
 	PausedAccounts int       `json:"paused_accounts"`
 	AwaitingProbe  int       `json:"awaiting_probe,omitempty"`
+}
+
+// AdminModelOverload 表示模型过载（上游 503、协议错误码 14）快速失败与刹车的状态：Retry、Pause 为生效的 OVERLOAD_RETRY 与
+// OVERLOAD_PAUSE（时长文本），MaxPause 为试探失败翻倍到最高级别时的暂停（OVERLOAD_PAUSE=0 时省略）；Keys 为刹车中（暂停或试探中）
+// 与只收紧时过载中的“分区 × 模型”，按开始时刻排，最多 20 个；Hour 为最近一小时的计数。只放状态变化时才改变的字段（剩余时间由页面按
+// Until 与服务端时钟换算），集中推送按内容去重，没有变化时不重发
+type AdminModelOverload struct {
+	Retry    int                     `json:"retry"`
+	Pause    string                  `json:"pause"`
+	MaxPause string                  `json:"max_pause,omitempty"`
+	Keys     []AdminModelOverloadKey `json:"keys,omitempty"`
+	Hour     AdminModelOverloadHour  `json:"hour"`
+}
+
+// AdminModelOverloadKey 表示一个“分区 × 模型”的刹车或收紧状态：Partition 为分区（normal、ultra、pro，即租约账号的家分区，补充池借来的
+// 账号记在它自己的分区）；State 为 paused（暂停中，Until 为恢复时刻，含已到期等下一个请求试探）、probing（试探中，Until 为这一段暂停
+// 的到期时刻）或 hot（OVERLOAD_PAUSE=0 时过载比例高、只收紧换号，没有 Until 与级别）；Since 为这一段开始的时刻；Level 为级别
+// （暂停为 OVERLOAD_PAUSE×2^级别，最高 3 级）；Rejected 为这一段被刹车挡下、没有发往上游的这个模型的请求数（含按 MODEL_FALLBACKS
+// 改用过来的目标模型请求），Probes 为试探次数。只收紧的键闲置 10 分钟（没有过载或成功的尝试）即退出、不再列出
+type AdminModelOverloadKey struct {
+	Partition string    `json:"partition"`
+	Model     string    `json:"model"`
+	State     string    `json:"state"`
+	Since     time.Time `json:"since"`
+	Until     time.Time `json:"until,omitzero"`
+	Level     int       `json:"level"`
+	Rejected  int       `json:"rejected"`
+	Probes    int       `json:"probes"`
+}
+
+// AdminModelOverloadHour 为最近一小时的计数：Trips 为成立次数（进入暂停或收紧，试探失败延长不算），Rejected 为以刹车拒绝（没有发往上游）
+// 结束的请求数（与账本 overload_paused 同口径），FastFailed 为以过载快速失败、Exhausted 为以换号用尽仍过载结束的请求数。三项都按请求最终的
+// 结束计：改用其他模型时目标模型以过载结束（被刹车挡下、快速失败或换号用尽）的不算，那个请求按源模型的错误结束
+type AdminModelOverloadHour struct {
+	Trips      int `json:"trips"`
+	Rejected   int `json:"rejected"`
+	FastFailed int `json:"fast_failed"`
+	Exhausted  int `json:"exhausted"`
 }
 
 // AdminAuthRecheck 表示登录复核：上游 401 先记疑似登录失效、写短冷却并用磁盘 Cookie 复核，仍是 401 才标需要登录；
@@ -495,7 +535,9 @@ type AccessLog struct {
 	FallbackFrom string
 	// Extra 为请求由补充池服务（最后一次尝试的租约借自补充池，见 SetAccessLogExtra）
 	Extra bool
-	Error string
+	// OverloadPaused 为请求被模型过载刹车拒绝、没有发往上游（见 MarkAccessLogOverloadPaused）：状态为 503 时请求日志与用量账本记为 overload_paused
+	OverloadPaused bool
+	Error          string
 	// TrailingError 为上游在已交给客户端的函数调用之后结束生成的原因（流尾错误、流中断、拦截请求、内容策略类结束原因）：请求按正常完成
 	// 记录（Error 为空、状态不变），原因写进请求日志与用量账本的错误详情
 	TrailingError string
@@ -812,6 +854,11 @@ type RuntimeConfig struct {
 	// OtherQueueWait 为不在主用列表里的模型（其他模型）的排队上限（OTHER_QUEUE_WAIT，时长文本，0s 表示关闭、一直排到请求超时，
 	// 与 PrimaryQueueWait 的 0s 不同），保存后立即生效；读取时总是返回，保存时没有该字段（旧版页面）则沿用现值
 	OtherQueueWait string `json:"other_queue_wait,omitempty"`
+	// OverloadRetry 为模型过载（上游 503、协议错误码 14）后最多再换的账号数（OVERLOAD_RETRY，0 到 4，0 表示不收紧、照旧换号），
+	// OverloadPause 为模型过载刹车的起始暂停（OVERLOAD_PAUSE，时长文本，0s 表示不刹车，否则 5s 到 5m）；都保存后立即生效，
+	// 读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值（0 是有效值，OverloadRetry 用指针区分缺省）
+	OverloadRetry *int   `json:"overload_retry,omitempty"`
+	OverloadPause string `json:"overload_pause,omitempty"`
 	// ModelFallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规则 源模型=目标1|目标2，逗号分隔，空字符串表示没有规则），ModelFallbackScope 为
 	// 生效范围（MODEL_FALLBACK_SCOPE：ultra、all、off）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
 	ModelFallbacks     *string `json:"model_fallbacks,omitempty"`

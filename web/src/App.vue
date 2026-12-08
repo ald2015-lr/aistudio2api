@@ -34,6 +34,7 @@ import type {
   BalancedPartition,
   EgressStatus,
   Model,
+  ModelOverloadKey,
   Cooldown,
   CooldownsDelta,
   RequestSummary,
@@ -58,7 +59,8 @@ import {
   proxyPoolFixedActive,
   proxyPoolPauseReasonKey,
 } from '@/proxyPool'
-import { elapsedSecondsSince, syncServerClock, useSecondClock } from '@/serverClock'
+import { elapsedSecondsSince, serverTime, syncServerClock, useSecondClock } from '@/serverClock'
+import { overloadLabelKey, overloadPauseAwaiting, overloadPauseRemaining } from '@/overloadStatus'
 import { readStorage, writeStorage } from '@/storage'
 import { profileEditor, setVaultNoticeHandler, vaultDraftDirty, vaultNav } from '@/vault'
 
@@ -832,6 +834,84 @@ const proPrimarySupply = computed(() =>
   proWorkers.value ? primarySupplyRows.value.filter((supply) => supply.pool === 'pro') : [],
 )
 
+// overloadKeys 为模型过载刹车（暂停、试探中）与只收紧时过载中的“分区 × 模型”，只在生成服务运行时显示（旧版服务端不返回）
+const overloadKeys = computed<ModelOverloadKey[]>(() =>
+  serviceState.value === 'running' ? (status.value?.model_overload?.keys ?? []) : [],
+)
+// overloadClockNow 为有暂停中的键时每秒刷新的本机时刻：剩余时间按服务端给的恢复时刻与服务端时钟换算，服务端不推送倒计时
+const overloadClockNow = useSecondClock(() =>
+  overloadKeys.value.some((key) => key.state === 'paused' && key.until !== undefined),
+)
+// overloadTime 返回提示里的时刻（本地时间的时分秒）
+function overloadTime(value: string | undefined): string {
+  const time = Date.parse(value ?? '')
+  if (!Number.isFinite(time)) return '-'
+  return new Date(time).toLocaleTimeString(locale.value, {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+// overloadLine 为侧栏一个模型过载键的一行：暂停中写剩余秒数（过了恢复时刻写等下一个请求试探）与本段已拒绝数，试探中、只收紧时分别写明；
+// detail 为悬停说明（级别、试探次数、开始与恢复时刻）
+function overloadLine(key: ModelOverloadKey) {
+  const values = { model: key.model, rejected: key.rejected }
+  const pool = t(partitionLabels[key.partition] ?? 'app.partitionNormal')
+  const retry = status.value?.model_overload?.retry ?? 0
+  let text: string
+  if (key.state === 'hot') {
+    text = tf('app.overloadHot', { retry })
+  } else if (key.state === 'probing') {
+    text = tf('app.overloadProbing', values)
+  } else {
+    text = overloadPauseAwaiting(key, overloadClockNow.value, serverTime)
+      ? tf('app.overloadAwaiting', values)
+      : tf('app.overloadPaused', {
+          ...values,
+          seconds: overloadPauseRemaining(key, overloadClockNow.value, serverTime) ?? 0,
+        })
+  }
+  const detail =
+    key.state === 'hot'
+      ? tf('app.overloadHotDetail', {
+          pool,
+          model: key.model,
+          retry,
+          since: overloadTime(key.since),
+        })
+      : tf('app.overloadDetail', {
+          pool,
+          model: key.model,
+          level: key.level,
+          probes: key.probes,
+          rejected: key.rejected,
+          since: overloadTime(key.since),
+          until: overloadTime(key.until),
+        })
+  return {
+    key: `${key.partition}:${key.model}`,
+    // 行前缀按分区；只收紧时过载中的键写“过载收紧”，不写“刹车”（见 overloadLabelKey）
+    label: tf(overloadLabelKey(key), { model: key.model }),
+    text,
+    detail,
+  }
+}
+
+// overloadLines 为各分区的模型过载行（普通、Ultra、Pro 分别显示在各自的 Worker 行下面）
+const overloadLines = computed(() => {
+  const lines: Record<WorkerPartition, ReturnType<typeof overloadLine>[]> = {
+    normal: [],
+    ultra: [],
+    pro: [],
+  }
+  for (const key of overloadKeys.value) {
+    const partition = key.partition in lines ? key.partition : 'normal'
+    lines[partition].push(overloadLine(key))
+  }
+  return lines
+})
+
 // limitedEgress 为侧栏的出口限流行：只显示判定成立（limited，黄色）或已撤销（rejected，灰色）的出口，正常的不显示
 // （服务端已只返回非正常的出口，这里仍过滤一次以兼容旧版服务端）。IP 池的端口占用、冷却与裸 429 最多的端口在 Worker 区下方的 IP 池行里，
 // 两处不重复：出口行按限流判定，IP 池行按端口与会话
@@ -1535,6 +1615,16 @@ onUnmounted(() => {
             </span>
           </div>
           <div
+            v-for="line in overloadLines.normal"
+            :key="`overload:${line.key}`"
+            v-tooltip="line.detail"
+            class="flex flex-wrap items-baseline gap-x-1 text-yellow-400"
+            data-testid="sidebar-overload"
+          >
+            <span class="max-w-full min-w-0 truncate">{{ line.label }}</span>
+            <span class="whitespace-nowrap">{{ line.text }}</span>
+          </div>
+          <div
             v-for="egress in limitedEgress"
             :key="`egress:${egress.id}`"
             v-tooltip="egressDetail(egress)"
@@ -1589,6 +1679,16 @@ onUnmounted(() => {
             </span>
           </div>
           <div
+            v-for="line in overloadLines.ultra"
+            :key="`overload:${line.key}`"
+            v-tooltip="line.detail"
+            class="flex flex-wrap items-baseline gap-x-1 text-yellow-400"
+            data-testid="sidebar-overload"
+          >
+            <span class="max-w-full min-w-0 truncate">{{ line.label }}</span>
+            <span class="whitespace-nowrap">{{ line.text }}</span>
+          </div>
+          <div
             v-if="proWorkers"
             v-tooltip="
               tf('app.proWorkersDetail', {
@@ -1625,6 +1725,16 @@ onUnmounted(() => {
                 })
               }}
             </span>
+          </div>
+          <div
+            v-for="line in overloadLines.pro"
+            :key="`overload:${line.key}`"
+            v-tooltip="line.detail"
+            class="flex flex-wrap items-baseline gap-x-1 text-yellow-400"
+            data-testid="sidebar-overload"
+          >
+            <span class="max-w-full min-w-0 truncate">{{ line.label }}</span>
+            <span class="whitespace-nowrap">{{ line.text }}</span>
           </div>
           <div
             v-if="extraPool"
@@ -1810,6 +1920,9 @@ onUnmounted(() => {
           :models="callableModels"
           :proxy-pool-status="status?.proxy_pool ?? null"
           :build-channel-status="status?.build_channel ?? null"
+          :model-overload-status="
+            serviceState === 'running' ? (status?.model_overload ?? null) : null
+          "
           :pro-accounts="proTierAccounts"
           :pool-accounts="poolAccountCount"
           @saved="config = $event"

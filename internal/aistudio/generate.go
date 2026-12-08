@@ -949,6 +949,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				}
 				elapsed := time.Since(attemptStarted)
 				reason += " | " + regenerationDetail(err, finish, elapsed)
+				// 流尾为模型过载（协议错误码 14）、app 层挂了过载策略（OVERLOAD_RETRY、OVERLOAD_PAUSE 不全为 0，见 overload.go）：过载收紧中、
+				// 刹车中或本请求是试探时不在同账号原样重发（不占重新生成次数），交出这次的错误按 app 层的换号规则处理；没挂策略时与原先相同
+				overloadPolicy := OverloadPolicyFromContext(ctx)
+				resendOverload := overloadPolicy != nil && ModelOverloadFailure(err)
+				if resendOverload && !overloadPolicy.AllowSameAccountResend() {
+					ReportRequestNote(ctx, "客户端还没收到内容，流尾为模型过载（协议错误码 14），过载收紧中不在同账号重发，交给换号规则 | "+reason)
+					break
+				}
 				// 三次生成共用首事件前期限（REQUEST_TIMEOUT），首事件超时每次重发重新起算：剩余时间不够再来一次（按本次耗时的 1.2 倍估计）
 				// 就按这次的结果结束，免得长思考模型把本可以交出的结果拖成 504、白白多烧一次额度。必须调用时扣住过事件的这次，
 				// 首事件超时按到扣住第一个事件的耗时判断（见 toolGuard.firstEventElapsed）
@@ -975,6 +983,12 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 						ReportRequestNote(ctx, "客户端还没收到内容，但"+denied+"，不重新生成 | "+reason)
 						break
 					}
+				}
+				if resendOverload {
+					// 被放弃的这次过载计入 app 层的过载判定（最后一次由 app 层的换号规则记，不在这里重复）
+					var overloadErr *RPCError
+					errors.As(err, &overloadErr)
+					overloadPolicy.ObserveResend(overloadErr, elapsed)
 				}
 				input := "原样重发"
 				if variedOK {
