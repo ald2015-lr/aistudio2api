@@ -142,7 +142,8 @@ func newRuntimeManager(
 	manager.factory = func(
 		launchCtx context.Context, parentLifecycle context.Context, cfg config.Config, requests *requestRegistry,
 	) (*runtimeGeneration, error) {
-		return buildRuntimeGeneration(launchCtx, parentLifecycle, cfg, requests, manager.proxyPool)
+		// 多服务器的入口守卫：还没有接入集群模式（C2 起按模式传入），恒为 nil
+		return buildRuntimeGeneration(launchCtx, parentLifecycle, cfg, requests, manager.proxyPool, nil)
 	}
 	manager.ultraExclusive.Store(cfg.UltraExclusive)
 	manager.streamDataHeartbeat.Store(cfg.StreamDataHeartbeat)
@@ -174,20 +175,27 @@ func newProcessProxyPool(configPath string, requests *requestRegistry) *proxyPoo
 	})
 }
 
-// buildRuntimeGeneration 从配置快照创建账户池、Worker 与协议运行时；proxyPool 为进程级 IP 池（可以为 nil）
+// buildRuntimeGeneration 从配置快照创建账户池、Worker 与协议运行时；proxyPool 为进程级 IP 池（可以为 nil）。gate 为多服务器的入口守卫
+// （见 cluster_entry_guard.go）：为 nil（集群模式关闭）时什么也不多做；不为 nil 时装配之前先把不归本机的账户目录移进暂存
+// （prepareAuthRoot，newRuntime 不必改动），装配之后交给新实例的目录扫描
 func buildRuntimeGeneration(
 	launchCtx context.Context,
 	parentLifecycle context.Context,
 	cfg config.Config,
 	requests *requestRegistry,
 	proxyPool *proxyPool,
+	gate clusterEntryGate,
 ) (*runtimeGeneration, error) {
+	if err := prepareAuthRoot(cfg.AuthStates, gate, func(level, message string) { requests.log("auth", level, message) }); err != nil {
+		return nil, err
+	}
 	lifecycle, lifecycleCancel := context.WithCancel(parentLifecycle)
 	service, admin, closeRuntime, err := newRuntime(launchCtx, lifecycle, cfg, requests, proxyPool)
 	if err != nil {
 		lifecycleCancel()
 		return nil, err
 	}
+	admin.setClusterGate(gate)
 	return &runtimeGeneration{
 		service: service, admin: admin, config: cfg,
 		lifecycleCancel: lifecycleCancel, closeRuntime: closeRuntime,

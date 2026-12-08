@@ -136,3 +136,47 @@ func (manager *accountWorkerManager) saveQuotaUsage() error {
 func quotaUsagePath() string {
 	return filepath.Join(catalogCacheDir, quotaUsageFileName)
 }
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// quotaUsageBundleEntry 为账户包里一个账号的今日发送数：DayKey、Day 为源端的额度日（太平洋时间），Count 为这个额度日里的发送数
+type quotaUsageBundleEntry struct {
+	DayKey int32  `json:"day_key"`
+	Day    string `json:"day"`
+	Count  uint32 `json:"count"`
+}
+
+// exportQuotaUsage 返回账号今日发送数编码后的条目（取自账户池内存里的计数 QuotaDayUsage，不读文件：文件只在平均调用开启时写）；
+// 今天没有发送过时为 nil。迁出回调里调用
+func exportQuotaUsage(pool *aistudio.AccountPool, accountID string) (json.RawMessage, error) {
+	if pool == nil {
+		return nil, nil
+	}
+	snapshot := pool.QuotaDayUsage()
+	count := snapshot.Counts[accountID]
+	if count == 0 || snapshot.DayKey == 0 {
+		return nil, nil
+	}
+	return json.Marshal(quotaUsageBundleEntry{DayKey: snapshot.DayKey, Day: snapshot.Day, Count: count})
+}
+
+// decodeQuotaUsage 解析账户包里的今日发送数（raw 为空时为 nil）：迁入时只解析，账户进账户池之后由 seedImportedQuotaUsage 并回
+func decodeQuotaUsage(raw json.RawMessage) (*quotaUsageBundleEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var entry *quotaUsageBundleEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return nil, errors.New("今日发送数无法解析: " + err.Error())
+	}
+	return entry, nil
+}
+
+// seedImportedQuotaUsage 把迁入账号的今日发送数并回账户池（SeedQuotaDayUsage：不是同一个太平洋额度日时丢弃，同一额度日取两边较大的），
+// 返回是否并回了
+func seedImportedQuotaUsage(pool *aistudio.AccountPool, accountID string, entry *quotaUsageBundleEntry) bool {
+	if pool == nil || entry == nil || entry.Count == 0 || accountID == "" {
+		return false
+	}
+	return pool.SeedQuotaDayUsage(entry.DayKey, map[string]uint32{accountID: entry.Count})
+}

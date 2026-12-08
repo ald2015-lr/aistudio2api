@@ -233,3 +233,33 @@ func (admin *runtimeAdmin) reuploadedWhileStopped(accountID string, failure stri
 	))
 	admin.queueReauthIfEnabled(accountID, reauthSourceStopped)
 }
+
+// dropAuthFileStamp 从认证文件状态记录里删掉一个账户（多服务器迁入把账户目录改名到位之前调用，见 cluster_accounts.go）。记录在运行中本来
+// 不存在（装配时读完即删、正常关闭时才写），文件不存在时什么也不做；存在时（惰性实例与真实实例交接期间，或旧驻留留下的）删掉同 ID 的条目并
+// 原子重写，免得下次启动把迁入的认证文件当成服务停止期间重新上传、清掉随包带来的 403、组织停用与需要登录记录。读不出或版本不符的记录
+// 原样不动（下次启动本来就不对照它）
+func dropAuthFileStamp(path string, accountID string) error {
+	if path == "" || accountID == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var file authFileStampsFile
+	if err := json.Unmarshal(data, &file); err != nil || file.Version != authFileStampsVersion {
+		return nil
+	}
+	if _, recorded := file.Accounts[accountID]; !recorded {
+		return nil
+	}
+	delete(file.Accounts, accountID)
+	data, err = json.Marshal(file)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o600)
+}

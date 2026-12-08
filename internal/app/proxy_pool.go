@@ -194,6 +194,9 @@ type proxyPool struct {
 	saveMu          sync.Mutex
 	// fixed 为固定分配（PROXY_POOL_FIXED）的分配表、预留与暂停记录（见 proxy_pool_fixed.go）；关闭时只有删除账户会改它
 	fixed proxyPoolFixed
+	// cluster 为多服务器（集群）下本机拥有的端口（见 proxy_pool_cluster.go）：为 nil 时没有启用集群，挑端口、固定表、绑定与日志全部与原来
+	// 逐字节一致（C1 里恒为 nil，C2 起认领后设置）
+	cluster *proxyPoolCluster
 }
 
 // proxyPoolSettings 为生效配置与预先算好的值
@@ -1956,7 +1959,8 @@ func (pool *proxyPool) accountPreview(accountID string) (proxyPoolPreview, bool)
 		} else {
 			port, _ = pool.defaultPortLocked(accountID, &state, &proxyPoolBatch{now: pool.now()})
 		}
-		if port == 0 {
+		if port == 0 || !pool.clusterUsableLocked(port) {
+			// 集群：固定端口不归本机时不拿别台的 IP 测试（没有启用集群时恒可用）
 			return proxyPoolPreview{}, false
 		}
 		preview.slot, preview.url = strconv.Itoa(port), pool.staticURLLocked(port)
@@ -2309,6 +2313,11 @@ func (pool *proxyPool) bindingLocked(accountID string, state *proxyPoolAccount, 
 				hold = pool.fixedAutoHoldLocked(lease, port)
 			}
 			return &aistudio.ProxyBinding{URL: lease.url, Slot: lease.slot, Active: true, EgressTag: lease.egressTag, Hold: hold}
+		}
+		if port == 0 {
+			// 集群模式下本机一个可分配的端口都没有（off 模式下 fixedPortsLocked 不为空，到不了这里）：不取段内 URL（下标越界会 panic），
+			// 只带暂停说明（fixedHoldTextLocked 按 not_owned 写），账户不参与调度
+			return &aistudio.ProxyBinding{Hold: hold}
 		}
 		return &aistudio.ProxyBinding{URL: pool.staticURLLocked(port), Slot: strconv.Itoa(port), Hold: hold}
 	}

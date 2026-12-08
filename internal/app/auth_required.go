@@ -1064,13 +1064,18 @@ func (registry *authRequiredRegistry) scheduleSaveLocked() {
 
 // save 合并几秒内的多次变化后写一次文件：锁内只复制一份快照，编码（紧凑 JSON，4700 条约 1.5 MB）与写盘在锁外（同 orgDisabledRegistry.save）
 func (registry *authRequiredRegistry) save() {
+	_ = registry.saveErr()
+}
+
+// saveErr 为 save 的实现，另外返回写盘的错误（没有待写的变化时为 nil；失败时照样记 WARN、保留待写标记）
+func (registry *authRequiredRegistry) saveErr() error {
 	registry.saveMu.Lock()
 	defer registry.saveMu.Unlock()
 	registry.mu.Lock()
 	registry.saveTimer = nil
 	if !registry.dirty || registry.path == "" {
 		registry.mu.Unlock()
-		return
+		return nil
 	}
 	// 先清除标记再复制：两步之间的变化会被这份快照带上，并重新标记、稍后再写一次，不会丢失
 	registry.dirty = false
@@ -1088,7 +1093,7 @@ func (registry *authRequiredRegistry) save() {
 		err = writeFileAtomic(path, append(data, '\n'), 0o600)
 	}
 	if err == nil {
-		return
+		return nil
 	}
 	// 没写成（磁盘满、目录权限、路径被占）：变化仍在内存，重新标记，下一次变化或停止服务、关闭时的 flush 再写
 	registry.mu.Lock()
@@ -1097,12 +1102,18 @@ func (registry *authRequiredRegistry) save() {
 	if registry.requests != nil {
 		registry.requests.log("service", "WARN", fmt.Sprintf("需要重新登录记录保存失败 | 错误=%v", err))
 	}
+	return err
 }
 
 // flush 立即写入还没保存的变化（生成服务停止与关闭时调用）
 func (registry *authRequiredRegistry) flush() {
+	_ = registry.flushErr()
+}
+
+// flushErr 同 flush，另外返回写盘的错误（多服务器迁入时这份登记必须落盘，见 cluster_bundle.go）
+func (registry *authRequiredRegistry) flushErr() error {
 	if registry == nil {
-		return
+		return nil
 	}
 	registry.mu.Lock()
 	if registry.saveTimer != nil {
@@ -1110,7 +1121,7 @@ func (registry *authRequiredRegistry) flush() {
 		registry.saveTimer = nil
 	}
 	registry.mu.Unlock()
-	registry.save()
+	return registry.saveErr()
 }
 
 // authRecordURLPattern 匹配原文里的 url=<地址>（到空白或“；”为止），记录与原因里只留 host+path
@@ -1705,4 +1716,92 @@ func (service *trackedService) logAuthRestoreSummary(summary authRestoreSummary)
 		login, loginDisabled, parkedTotal, parked[authBasisAPI], parked[authBasisChallenge], parked[authBasisBatch], parked[authBasisLegacy],
 		summary.migrated, summary.demoted, summary.relogin, reuploaded, summary.removed, denied, orgDisabled,
 	))
+}
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// exportAccount 返回账户的需要登录记录编码后的条目（原样：复核时间与次数都带上；Egress 是出口编号、Identity 是登录签名指纹，都不是原文）；
+// 没有记录时为 nil。迁出回调里调用。只读
+func (registry *authRequiredRegistry) exportAccount(accountID string) (json.RawMessage, error) {
+	entry, exists := registry.entryOf(accountID)
+	if !exists {
+		return nil, nil
+	}
+	return json.Marshal(entry)
+}
+
+// importAccount 迁入账户的需要登录记录并立即写盘（stageAccount 之后 flushErr；写不进去时返回 registryWriteError）。返回写入的记录副本
+// （没有时为 nil）
+func (registry *authRequiredRegistry) importAccount(accountID string, raw json.RawMessage, now time.Time) (*authRequiredEntry, error) {
+	copied, err := registry.stageAccount(accountID, raw, now)
+	if err != nil {
+		return nil, err
+	}
+	if err := registry.flushErr(); err != nil {
+		return nil, &registryWriteError{err: err}
+	}
+	return copied, nil
+}
+
+// stageAccount 为 importAccount 的内存部分（rename 之前调用，包为准、整体替换）：raw 为空或种类不认识（与载入相同，丢掉）时删除本地同 ID
+// 的记录，否则替换。不论有没有记录都把 horizon 推到 now 并标记待写（写盘后文件的 saved_at 不早于 now）：本地模型目录缓存里旧驻留留下的
+// ar（迁出的包里已清零，见 catalogCache.exportAccount）不晚于它，下次启动不会被当成旧版本的标记迁入停放（K5；节点从没写过这份文件时
+// horizon 为零，否则会全部迁入）。合并几秒后写盘，多服务器整批迁入时由调用方在提交之前整批写一次（见 persistImportedRegistries：整批
+// 只写一次，horizon 一次推到 now）。返回写入的记录副本（没有时为 nil）
+func (registry *authRequiredRegistry) stageAccount(accountID string, raw json.RawMessage, now time.Time) (*authRequiredEntry, error) {
+	if registry == nil {
+		return nil, nil
+	}
+	var entry *authRequiredEntry
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return nil, fmt.Errorf("需要登录记录无法解析: %w", err)
+		}
+	}
+	if entry != nil && entry.Kind != authKindLogin && entry.Kind != authKindSuspect {
+		entry = nil
+	}
+	registry.mu.Lock()
+	registry.horizon = laterOf(registry.horizon, now)
+	if entry == nil {
+		delete(registry.accounts, accountID)
+	} else {
+		stored := *entry
+		registry.accounts[accountID] = &stored
+	}
+	registry.scheduleSaveLocked()
+	registry.mu.Unlock()
+	if entry == nil {
+		return nil, nil
+	}
+	copied := *entry
+	return &copied, nil
+}
+
+// restoreAuthRequiredOf 迁入的账户进账户池之后按需要登录记录恢复，规则同启动时的 restoreAuthRequired（迁入等于一次原地重启）：需要重新登录
+// 挂上保持、接口定期复核跳过它，复核时间保持原值（已到期的由后台复核尽快处理）；停放的疑似复核时间为零或已过的排到 10 分钟后，重建停放
+// 集合。最后只标记管理页集中推送（不在这里构建）。保持的原因是否写“重启前已判定”与管理页的标记、一键解除“重启前已判定”的范围用同一个
+// 判断（authRecordRestored：记录时间早于本节点这一代生成服务的启动时刻）：源端在本节点启动之后才判定的记录按本次运行内判定显示，不写
+// “重启前已判定”。没有记录时什么也不做，返回是否恢复了
+func (service *trackedService) restoreAuthRequiredOf(accountID string, now time.Time) bool {
+	if service == nil || service.pool == nil || service.authRequired == nil {
+		return false
+	}
+	entry, exists := service.authRequired.entryOf(accountID)
+	if !exists {
+		return false
+	}
+	service.authRecordMu.Lock()
+	if entry.Kind == authKindLogin {
+		_, _ = service.pool.SetAuthHold(accountID, authHoldReason(entry, authRecordRestored(entry, service.authRestoreAt)))
+	} else {
+		service.authRequired.ensureReviewAt(accountID, now, now.Add(authRestoreReviewDelay))
+		service.publishParked()
+	}
+	service.authRecordMu.Unlock()
+	if entry.Kind == authKindLogin {
+		service.authRecheck.noteMarked(accountID, true)
+	}
+	service.noteAuthRecordsChanged()
+	return true
 }

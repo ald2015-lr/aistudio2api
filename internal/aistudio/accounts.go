@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/cluster"
 	appconfig "github.com/Mag1cFall/AIStudio2API/internal/config"
 	"github.com/gofrs/flock"
 )
@@ -1171,6 +1172,140 @@ func (s *AccountStore) Delete(account *Account) error {
 	}
 	if deleteErr != nil {
 		return fmt.Errorf("删除账户目录: %w", deleteErr)
+	}
+	return nil
+}
+
+// MoveOut 把属于当前存储的稳定账户目录移到 target（多服务器迁出，见 app 的 detachAccounts：账户包已经落盘，原目录作为备份移进
+// runtime/cluster/detached/）。归属检查与 Delete 相同（目录名等于账户 ID、在本存储的账户路径下），另外不能是账户路径本身、目录必须存在、
+// target 不能在账户目录里面；target 已经存在时返回 cluster.ErrTargetExists，什么也不动。先改名（同一文件系统内原子完成），账户路径在
+// 别的挂载点、改名报跨设备（EXDEV）时改为复制到 target 同目录的临时目录、逐个 fsync、改名到位，再把原目录改成点开头的隐藏名后删除
+// （见 cluster.MoveDir）。返回 nil 或 *cluster.MovedError（改名已经完成，之后同步目录、删除隐藏的原目录或释放锁失败）时目录已经移走
+// （见 cluster.Moved），其余错误时没有移走。账户池的删除路径里调用时（AccountReservation.Remove 的回调，persistenceLocked 为真）账户已
+// 独占、运行状态已锁定，不再取锁；否则与 Delete 一样先取账户文件锁与运行状态锁。还没写盘的暂存 Cookie 丢弃：迁出的内容以账户包为准
+// （调用方打包之前已经写盘）。错误文案里只有账户 ID 与文件名，不带服务器上的绝对路径
+func (s *AccountStore) MoveOut(account *Account, target string) (err error) {
+	if account == nil || strings.TrimSpace(account.ID) == "" || strings.TrimSpace(account.Directory) == "" {
+		return fmt.Errorf("账户未初始化")
+	}
+	directory, err := filepath.Abs(account.Directory)
+	if err != nil {
+		return fmt.Errorf("解析账户目录: %w", err)
+	}
+	defer func() { err = cluster.Pathless(err, filepath.Dir(directory)) }()
+	if filepath.Base(directory) != account.ID {
+		return fmt.Errorf("账户目录与稳定 ID 不匹配")
+	}
+	destination, err := s.checkMoveOut(directory, account.ID, target)
+	if err != nil {
+		return err
+	}
+	account.storageMu.Lock()
+	lockedByPool := account.persistenceLocked
+	// 目录要移走了：丢弃还没写盘的 Cookie，计时到期时不再写回
+	account.dropDeferredStorageLocked()
+	account.storageMu.Unlock()
+	if lockedByPool {
+		return moveAccountDirectory(directory, destination)
+	}
+	leaseLock, _, err := acquireAccountFileLease(account.StoragePath)
+	if errors.Is(err, errAccountLeaseBusy) {
+		return fmt.Errorf("%w: %s", ErrAccountLeased, account.ID)
+	}
+	if err != nil {
+		return err
+	}
+	account.runtimeMu.Lock()
+	runtimeLock, runtimeErr := lockRuntimeState(context.Background(), account)
+	if runtimeErr != nil {
+		account.runtimeMu.Unlock()
+		if leaseLock != nil {
+			_ = leaseLock.Unlock()
+		}
+		return runtimeErr
+	}
+	moveErr := moveAccountDirectory(directory, destination)
+	var unlockErr error
+	if runtimeLock != nil {
+		unlockErr = runtimeLock.Unlock()
+	}
+	account.runtimeMu.Unlock()
+	if leaseLock != nil {
+		unlockErr = errors.Join(unlockErr, leaseLock.Unlock())
+	}
+	return cluster.AfterMove(moveErr, unlockErr)
+}
+
+// MoveOutDirectory 把账户根目录下以 id 命名、却不在账户池里的账户目录移到 target（多服务器迁出号池外的账户：迁入后载入失败、等目录扫描
+// 补完的，或启动时载入失败的，见 app 的 detachUnloaded）。只支持单个账户根目录；目录必须存在，target 的规则与结果同 MoveOut。移动期间
+// 持有账户文件锁（与新建账户、迁入同一把），拿不到时返回 ErrAccountLeased。错误文案不带服务器上的绝对路径
+func (s *AccountStore) MoveOutDirectory(id string, target string) (err error) {
+	root, err := s.moveInRoot(id)
+	if err != nil {
+		return err
+	}
+	defer func() { err = cluster.Pathless(err, root) }()
+	directory := filepath.Join(root, id)
+	destination, err := s.checkMoveOut(directory, id, target)
+	if err != nil {
+		return err
+	}
+	leaseLock, _, err := acquireAccountFileLease(filepath.Join(directory, storageStateName))
+	if errors.Is(err, errAccountLeaseBusy) {
+		return fmt.Errorf("%w: %s", ErrAccountLeased, id)
+	}
+	if err != nil {
+		return err
+	}
+	moveErr := moveAccountDirectory(directory, destination)
+	var unlockErr error
+	if leaseLock != nil {
+		unlockErr = leaseLock.Unlock()
+	}
+	return cluster.AfterMove(moveErr, unlockErr)
+}
+
+// checkMoveOut 为迁出的检查（MoveOut、MoveOutDirectory 共用）：账户目录属于当前存储、不是账户路径本身、存在且是目录，target 不在账户目录
+// 里面；返回 target 的绝对路径
+func (s *AccountStore) checkMoveOut(directory, id, target string) (string, error) {
+	owned, err := s.ownsDirectory(directory)
+	if err != nil {
+		return "", err
+	}
+	if !owned {
+		return "", fmt.Errorf("账户目录不属于当前 AccountStore: %s", id)
+	}
+	for _, source := range s.paths {
+		if absolute, err := filepath.Abs(source); err == nil && absolute == directory {
+			return "", fmt.Errorf("账户目录就是账户路径本身，不能迁出: %s", id)
+		}
+	}
+	destination, err := filepath.Abs(target)
+	if err != nil {
+		return "", fmt.Errorf("解析迁出目录: %w", err)
+	}
+	if relative, err := filepath.Rel(directory, destination); err != nil ||
+		relative == "." || relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("迁出目录不能在账户目录里面: %s", id)
+	}
+	info, err := os.Lstat(directory)
+	if os.IsNotExist(err) {
+		return "", fmt.Errorf("账户目录不存在: %s", id)
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取账户目录: %w", err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("账户路径不是目录: %s", id)
+	}
+	return destination, nil
+}
+
+// moveAccountDirectory 为 MoveOut 的移动：cluster.MoveDir（先改名，跨设备时复制、fsync、隐藏后删除），错误保留 cluster.ErrTargetExists、
+// *cluster.MovedError 供调用方区分
+func moveAccountDirectory(directory, target string) error {
+	if _, err := cluster.MoveDir(directory, target, nil); err != nil {
+		return fmt.Errorf("迁出账户目录: %w", err)
 	}
 	return nil
 }

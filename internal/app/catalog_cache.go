@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -120,6 +121,13 @@ type catalogCache struct {
 	foreignWarned bool
 	// olderWriter 为打开时磁盘上的 index 是旧版本写的（缓存格式版本相同、没有 AuthRecords，见 catalogIndex），只在打开时写入
 	olderWriter bool
+	// primer 为 restore 时交进来的 Client（预置 Client 侧目录与权益），集群迁入的账户按账户恢复时用（见 restoreAccount）；
+	// 只有集群迁入读它
+	primer catalogPrimer
+	// forced 为集群迁入（与迁入失败的回滚）改过的账户 → 序号：下一次写盘时内存里的记录（或没有记录）直接盖过磁盘上的，不按 at 新者胜合并
+	// （旧驻留留下的条目不复活，见 importAccount、forgetAccount）；写盘成功后去掉。没有集群迁入时永远为空
+	forced   map[string]uint64
+	forceSeq uint64
 }
 
 // catalogRestoreSummary 为启动恢复的结果，交给调度器排任务
@@ -296,6 +304,7 @@ func (cache *catalogCache) restore(pool *aistudio.AccountPool, client catalogPri
 		_, err := pool.Account(accountID)
 		return err == nil
 	}
+	cache.primer = client
 	entries := maps.Clone(cache.entries)
 	cache.mu.Unlock()
 	if len(entries) == 0 {
@@ -627,6 +636,7 @@ func (cache *catalogCache) flush() error {
 	}
 	entries := maps.Clone(cache.entries)
 	pending := maps.Clone(cache.pending)
+	forced := maps.Clone(cache.forced)
 	known := cache.known
 	gc := time.Since(cache.lastGC) >= catalogGCInterval
 	cache.dirty = false
@@ -636,7 +646,7 @@ func (cache *catalogCache) flush() error {
 	var collected, dropped []string
 	err := cache.withLock(func() error {
 		var saveErr error
-		adopted, collected, dropped, saveErr = cache.saveLocked(entries, pending, known, gc)
+		adopted, collected, dropped, saveErr = cache.saveLocked(entries, pending, forced, known, gc)
 		return saveErr
 	})
 	cache.mu.Lock()
@@ -667,6 +677,12 @@ func (cache *catalogCache) flush() error {
 	if gc {
 		cache.lastGC = time.Now()
 	}
+	// 迁入改过的账户已按内存写进 index：去掉这次写出的记号（写盘期间又改过的留到下一次）
+	for accountID, seq := range forced {
+		if cache.forced[accountID] == seq {
+			delete(cache.forced, accountID)
+		}
+	}
 	for key, data := range pending {
 		if current, exists := cache.pending[key]; exists && string(current) == string(data) {
 			delete(cache.pending, key)
@@ -690,6 +706,7 @@ var errCatalogIndexForeign = errors.New("模型目录缓存 index 版本不符")
 func (cache *catalogCache) saveLocked(
 	entries map[string]catalogEntry,
 	pending map[string][]byte,
+	forced map[string]uint64,
 	known func(string) bool,
 	gc bool,
 ) (map[string]catalogEntry, []string, []string, error) {
@@ -710,10 +727,24 @@ func (cache *catalogCache) saveLocked(
 		}
 		merged[accountID] = entry
 	}
+	// 集群迁入改过的账户：内存为准（迁入的条目盖过旧驻留留下的、at 可能更新的条目；迁入时包里没有目录的删掉磁盘上的旧条目）。
+	// 没有集群迁入时 forced 为空，与原来相同
+	for accountID := range forced {
+		delete(adopted, accountID)
+		if entry, kept := entries[accountID]; kept {
+			merged[accountID] = entry
+		} else {
+			delete(merged, accountID)
+		}
+	}
 	now := time.Now()
 	var dropped []string
 	if gc && known != nil {
 		for accountID, entry := range merged {
+			if _, imported := forced[accountID]; imported {
+				// 集群迁入的账户这时可能还没进账户池（迁入在载入目录之前写缓存），不按“已删除账户”清理
+				continue
+			}
 			if now.Sub(unixTime(entry.At)) > catalogEntryGCAge && !known(accountID) {
 				delete(merged, accountID)
 				delete(adopted, accountID)
@@ -791,4 +822,172 @@ func (cache *catalogCache) collectBlobsLocked(entries map[string]catalogEntry, n
 // close 停止写盘计时器并立即写出（关闭运行时调用；没有变化时是空操作）
 func (cache *catalogCache) close() error {
 	return cache.flush()
+}
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// catalogBundleEntry 为账户包里一个账户的模型目录：Entry 为 index 里的记录（ar、am 已清零），Playground、Build 为两个目录 blob 的原文
+// （blobs/<键>.json 的内容，迁入时按内容键校验）
+type catalogBundleEntry struct {
+	Entry      catalogEntry    `json:"entry"`
+	Playground json.RawMessage `json:"playground"`
+	Build      json.RawMessage `json:"build,omitempty"`
+}
+
+// blobData 返回 blob 的内容：先取还没写盘的（pending），再读磁盘；内容键与 key 对不上（缺失、损坏、版本不符）时为 nil
+func (cache *catalogCache) blobData(key string, kind string) []byte {
+	cache.mu.Lock()
+	data, pending := cache.pending[key]
+	cache.mu.Unlock()
+	if !pending {
+		var err error
+		if data, err = os.ReadFile(cache.blobPath(key)); err != nil {
+			return nil
+		}
+	}
+	if blobKeyOf(data, kind) != key {
+		return nil
+	}
+	return data
+}
+
+// exportAccount 返回账户的模型目录编码后的条目（迁出回调里调用）：index 记录（需要登录的 ar、am 清零：本版本的需要登录记录随
+// .auth-required.json 走，带过去会被迁入方当成旧版本的标记停放，K5）加两个 blob 的原文。没有记录、没有 Playground 目录或它的 blob
+// 缺失时为 nil（不带目录，迁入方照新账户同步）；只有 Build 的 blob 缺失时不带 Build（迁入方之后补同步）。只读
+func (cache *catalogCache) exportAccount(accountID string) (json.RawMessage, error) {
+	entry, exists := cache.entryOf(accountID)
+	if !exists || entry.Playground == "" {
+		return nil, nil
+	}
+	playground := cache.blobData(entry.Playground, catalogBlobPlayground)
+	if playground == nil {
+		return nil, nil
+	}
+	entry.AuthRequiredAt, entry.AuthModTime = 0, 0
+	bundle := catalogBundleEntry{Entry: entry, Playground: playground}
+	if entry.BuildSynced && entry.Build != "" {
+		if build := cache.blobData(entry.Build, catalogBlobBuild); build != nil {
+			bundle.Build = build
+		} else {
+			bundle.Entry.Build, bundle.Entry.BuildSynced = "", false
+		}
+	}
+	return json.Marshal(bundle)
+}
+
+// importAccount 迁入账户的模型目录并尽力立即写盘（stageAccount 之后 flush：失败时照常留在内存、下个间隔重试，返回写盘错误）。返回是否导入了
+// 目录
+func (cache *catalogCache) importAccount(accountID string, raw json.RawMessage) (bool, error) {
+	imported, err := cache.stageAccount(accountID, raw)
+	if err != nil || !imported {
+		return imported, err
+	}
+	return true, cache.flush()
+}
+
+// stageAccount 为 importAccount 的内存部分（rename 之前调用，包为准、整体替换）：raw 为空时删除本地同 ID 的记录（磁盘上旧驻留留下的条目在
+// 下一次写盘时一并删除，见 forced）；否则两个 blob 按内容键校验（对不上返回错误、什么也不改）后放进待写，记录（ar、am 清零）盖过本地的，
+// 合并到下一次写盘（多服务器整批迁入时由调用方整批写一次，见 persistImportedRegistries；恢复进账户池时待写的 blob 照样读得到）。返回是否
+// 导入了目录
+func (cache *catalogCache) stageAccount(accountID string, raw json.RawMessage) (bool, error) {
+	if cache == nil {
+		return false, nil
+	}
+	var bundle *catalogBundleEntry
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &bundle); err != nil {
+			return false, fmt.Errorf("模型目录无法解析: %w", err)
+		}
+	}
+	if bundle == nil {
+		cache.forgetAccount(accountID)
+		return false, nil
+	}
+	entry := bundle.Entry
+	if entry.Playground == "" || blobKeyOf(bundle.Playground, catalogBlobPlayground) != entry.Playground {
+		return false, errors.New("模型目录的 Playground 内容与键不符")
+	}
+	if entry.BuildSynced && entry.Build != "" && blobKeyOf(bundle.Build, catalogBlobBuild) != entry.Build {
+		return false, errors.New("模型目录的 Build 内容与键不符")
+	}
+	entry.AuthRequiredAt, entry.AuthModTime = 0, 0
+	cache.mu.Lock()
+	if _, pending := cache.pending[entry.Playground]; !pending {
+		cache.pending[entry.Playground] = slices.Clone([]byte(bundle.Playground))
+	}
+	if entry.BuildSynced && entry.Build != "" {
+		if _, pending := cache.pending[entry.Build]; !pending {
+			cache.pending[entry.Build] = slices.Clone([]byte(bundle.Build))
+		}
+	}
+	cache.entries[accountID] = entry
+	cache.forceLocked(accountID)
+	cache.markDirtyLocked()
+	cache.mu.Unlock()
+	return true, nil
+}
+
+// forgetAccount 删除账户的记录（集群迁入时包里没有目录、迁入失败回滚）：下一次写盘时磁盘上的同 ID 条目一并删除（forced）
+func (cache *catalogCache) forgetAccount(accountID string) {
+	if cache == nil {
+		return
+	}
+	cache.mu.Lock()
+	delete(cache.entries, accountID)
+	cache.forceLocked(accountID)
+	cache.markDirtyLocked()
+	cache.mu.Unlock()
+}
+
+// forceLocked 记下账户下一次写盘时以内存为准（见 forced）；调用方持有 cache.mu
+func (cache *catalogCache) forceLocked(accountID string) {
+	if cache.forced == nil {
+		cache.forced = make(map[string]uint64)
+	}
+	cache.forceSeq++
+	cache.forced[accountID] = cache.forceSeq
+}
+
+// restoreAccount 把迁入账户的目录恢复进账户池与 Client（账户进账户池之后调用，与启动时的 restore 同一做法：一个账户、一次加锁），
+// 返回是否恢复了（没有目录、blob 缺失或权益不符时为假：启用的账户照扫描路径同步目录）
+func (cache *catalogCache) restoreAccount(pool *aistudio.AccountPool, accountID string) bool {
+	if cache == nil || pool == nil {
+		return false
+	}
+	entry, exists := cache.entryOf(accountID)
+	if !exists || entry.Playground == "" {
+		return false
+	}
+	data := cache.blobData(entry.Playground, catalogBlobPlayground)
+	if data == nil {
+		return false
+	}
+	playground, _, _, err := decodeCatalogBlob(data, catalogBlobPlayground)
+	if err != nil {
+		return false
+	}
+	item := aistudio.CatalogRestore{
+		AccountID: accountID, Tier: aistudio.BenefitTier(entry.Tier), Playground: playground.Models(),
+		EmptyCount: entry.Empties, EmptySince: unixTime(entry.EmptySince),
+	}
+	if entry.BuildSynced && entry.Build != "" {
+		if build := cache.blobData(entry.Build, catalogBlobBuild); build != nil {
+			if _, models, _, err := decodeCatalogBlob(build, catalogBlobBuild); err == nil {
+				item.Build, item.BuildSynced = models, true
+			}
+		}
+	} else if entry.BuildSynced {
+		item.Build, item.BuildSynced = []aistudio.Model{}, true
+	}
+	result := pool.RestoreCatalogs([]aistudio.CatalogRestore{item})
+	if !slices.Contains(result.Restored, accountID) {
+		return false
+	}
+	cache.mu.Lock()
+	primer := cache.primer
+	cache.mu.Unlock()
+	if primer != nil {
+		primer.PrimeAccountCatalog(accountID, aistudio.BenefitTier(entry.Tier), playground)
+	}
+	return true
 }

@@ -50,6 +50,9 @@ type runtimeAdmin struct {
 	modelSyncPending atomic.Bool
 	// statusMu 串行化步骤变化时状态快照的生成与推送（publishStatus）：后生成的快照后到达管理页
 	statusMu sync.Mutex
+	// entryGate 为多服务器的入口守卫（见 cluster_entry_guard.go）：集群模式关闭时为空，目录扫描与原来逐字节一致；生成服务装配之后由
+	// buildRuntimeGeneration 设置，目录扫描在后台协程读取
+	entryGate atomic.Pointer[clusterGateSlot]
 }
 
 // requestRegistry 保存活动请求与事件订阅
@@ -780,23 +783,50 @@ func (admin *runtimeAdmin) DeleteAccount(_ context.Context, accountID string) er
 // accountRemover 把账户移出号池：调用 deleteDirectory 删除认证目录，成功后返回移出的账户
 type accountRemover func(deleteDirectory func(*aistudio.Account) error) (*aistudio.Account, error)
 
-// removeAccount 删除账户，单个删除（DeleteAccount）与批量删除（DeleteAccounts）共用：remove 移出号池时关闭账户的 Worker 并删除
-// 认证目录，之后清除模型目录重试、403 无权限记录、Build 生成的按账号暂停记录、Worker 与固定出口、停用原因，写“账户已删除”日志。
-// 不刷新、不推送模型快照，也不移除新账户自动处理记录，由调用方处理（批量删除整批只做一次）。
-// 移出号池失败时返回的账户为 nil、错误为 remove 的原始错误；移出后清理失败时返回账户与错误，不清除停用原因、不写日志（与原先一致）
+// accountRemoval 为把账户移出号池的方式：删除账户（deleteRemoval）或多服务器迁出（见 cluster_accounts.go 的 migrateRemoval）。
+// 两者的清理步骤相同（见 removeAccountWith），只有下面几项不同
+type accountRemoval struct {
+	// stopCause 为关闭账户 Worker 时停止日志的起因（workerStopDelete、workerStopMigrate）
+	stopCause string
+	// directory 在 Worker 关闭之后处理认证目录：删除为 store.Delete；迁出为把账户包落盘、再把目录移进迁出目录
+	directory func(*aistudio.Account) error
+	// releaseReason 为释放固定位置那一行日志的原因
+	releaseReason string
+	// finished 返回成功后写的那一行日志（label 为账户名）
+	finished func(label string) string
+}
+
+// deleteRemoval 返回删除账户的移出方式（单个删除与批量删除）：停止起因“删除”、删除认证目录、写“账户已删除”
+func (admin *runtimeAdmin) deleteRemoval() accountRemoval {
+	return accountRemoval{
+		stopCause: workerStopDelete, directory: admin.store.Delete, releaseReason: "账户已删除",
+		finished: func(label string) string { return "账户已删除 | 账户=" + label },
+	}
+}
+
+// removeAccount 删除账户，单个删除（DeleteAccount）与批量删除（DeleteAccounts）共用：按删除的方式调用 removeAccountWith，
+// 关闭账户的 Worker 并删除认证目录，写“账户已删除”日志
 func (admin *runtimeAdmin) removeAccount(remove accountRemover) (*aistudio.Account, error) {
+	return admin.removeAccountWith(remove, admin.deleteRemoval())
+}
+
+// removeAccountWith 把账户移出号池（how 为删除或迁出）：remove 移出号池时关闭账户的 Worker（停止起因按 how）并处理认证目录
+// （how.directory），之后清除模型目录重试、403 无权限记录、组织停用、需要登录记录、Build 生成的按账号暂停记录、Worker 与固定出口、
+// 停用原因，写成功的那一行日志。不刷新、不推送模型快照，也不移除新账户自动处理记录，由调用方处理（批量删除整批只做一次）。
+// 移出号池失败时返回的账户为 nil、错误为 remove 的原始错误；移出后清理失败时返回账户与错误，不清除停用原因、不写日志（与原先一致）
+func (admin *runtimeAdmin) removeAccountWith(remove accountRemover, how accountRemoval) (*aistudio.Account, error) {
 	removed, err := remove(func(account *aistudio.Account) error {
-		if workerErr := admin.workers.ResetFor(account.ID, workerStopDelete); workerErr != nil {
+		if workerErr := admin.workers.ResetFor(account.ID, how.stopCause); workerErr != nil {
 			return workerErr
 		}
-		return admin.store.Delete(account)
+		return how.directory(account)
 	})
 	if err != nil {
 		return nil, err
 	}
 	accountID := removed.ID
 	// 固定分配：释放这个账户的固定位置（只删这一条，不重排其他账户；休眠的表同样释放）
-	admin.ipPool().releaseFixed(accountID, "账户已删除")
+	admin.ipPool().releaseFixed(accountID, how.releaseReason)
 	admin.service.removeAccountModelRetry(accountID)
 	admin.service.permissionDenied.clearAccount(accountID)
 	admin.service.orgDisabled.clearAccount(accountID)
@@ -813,7 +843,7 @@ func (admin *runtimeAdmin) removeAccount(remove accountRemover) (*aistudio.Accou
 	if label == "" {
 		label = accountID
 	}
-	admin.requests.log("auth", "INFO", "账户已删除 | 账户="+label)
+	admin.requests.log("auth", "INFO", how.finished(label))
 	return removed, nil
 }
 

@@ -433,24 +433,52 @@ func (syncer *catalogSyncer) reconcile(now time.Time) {
 				cachedEnabled++
 			}
 		}
-		if orgRecheckable(status) {
-			// 所属组织停用了 AI Studio：只排长间隔复查（时间取登记表，重启后照旧），不按缺失、过期或失败重试
-			syncer.orgRecheckLocked(status.ID, now)
-			continue
-		}
-		if !catalogEligible(status) {
-			continue
-		}
-		if _, exists := syncer.tasks[status.ID]; exists {
-			continue
-		}
-		task := &catalogTask{accountID: status.ID, index: -1}
-		syncer.tasks[status.ID] = task
-		priority, due, failures := syncer.classifyLocked(status.ID, hasCatalog, now)
-		task.failures = failures
-		syncer.scheduleLocked(task, priority, due)
+		syncer.reconcileAccountLocked(status, hasCatalog, now)
 	}
 	syncer.cachedAccounts, syncer.cachedEnabled = cachedAccounts, cachedEnabled
+}
+
+// reconcileAccountLocked 为对照账户池时一个账户的处理（reconcile、queueAccounts）：组织停用的只排长间隔复查；可同步却没有任务的补任务
+// （按 classifyLocked 归类）；其余不动。调用方持有 syncer.mu
+func (syncer *catalogSyncer) reconcileAccountLocked(status aistudio.AccountStatus, hasCatalog bool, now time.Time) {
+	if orgRecheckable(status) {
+		// 所属组织停用了 AI Studio：只排长间隔复查（时间取登记表，重启后照旧），不按缺失、过期或失败重试
+		syncer.orgRecheckLocked(status.ID, now)
+		return
+	}
+	if !catalogEligible(status) {
+		return
+	}
+	if _, exists := syncer.tasks[status.ID]; exists {
+		return
+	}
+	task := &catalogTask{accountID: status.ID, index: -1}
+	syncer.tasks[status.ID] = task
+	priority, due, failures := syncer.classifyLocked(status.ID, hasCatalog, now)
+	task.failures = failures
+	syncer.scheduleLocked(task, priority, due)
+}
+
+// queueAccounts 按对照账户池的同一规则给这些账户补任务并唤醒调度器（多服务器迁入的账户进账户池之后调用，迁入等于一次原地重启，不等下一次
+// 对照账户池）：可同步的（启用且就绪、忙碌或冷却）没有目录时按缺失立即到期，有目录时按上次同步排过期刷新，都走后台同步（不清账户的全局
+// 冷却、受速率与暂停约束）；组织停用的只排长间隔复查；需要登录、停用等不可同步的不排。不在账户池的跳过。syncer 为 nil 时不处理
+func (syncer *catalogSyncer) queueAccounts(accountIDs []string) {
+	if syncer == nil || syncer.service == nil || len(accountIDs) == 0 {
+		return
+	}
+	statuses := make([]aistudio.AccountStatus, 0, len(accountIDs))
+	for _, accountID := range accountIDs {
+		if status, ok := syncer.service.pool.StatusOf(accountID); ok {
+			statuses = append(statuses, status)
+		}
+	}
+	now := syncer.clock()
+	syncer.mu.Lock()
+	for _, status := range statuses {
+		syncer.reconcileAccountLocked(status, len(status.Models) > 0, now)
+	}
+	syncer.mu.Unlock()
+	syncer.kick()
 }
 
 // countsLocked 返回任务计数（遍历任务，按 catalogStatusCacheTTL 缓存）；调用方持有 syncer.mu

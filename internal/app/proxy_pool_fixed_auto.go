@@ -269,6 +269,12 @@ func (pool *proxyPool) fixedAutoReplaceLocked(port int, rule string, now time.Ti
 	if auto.limit <= 0 || users == 0 {
 		return 0
 	}
+	if !pool.clusterCandidateLocked(port) {
+		// 集群：正在迁出（或已不归本机）的端口不自动换 IP、不计数：账户跟着端口组迁移，这个端口按原规则暂停
+		pool.queueFixedLogLocked("service", "INFO", false, fmt.Sprintf(
+			"IP 池固定端口不自动换 IP：端口正在迁出或不归本机（集群），按暂停处理 | 端口=%d | 原因=%s | 账户=%d", port, fixedRuleLabel(rule), users))
+		return 0
+	}
 	count := pool.fixedAutoNoteLocked(port, "", now)
 	movers := pool.fixedUsersLocked(port)
 	// 连锁要在记下这个端口上的账户之前数（记下之后每个账户都在 affected 里）
@@ -327,10 +333,13 @@ func (pool *proxyPool) fixedAutoReplaceLocked(port int, rule string, now time.Ti
 	fixed.excluded[port] = now
 	auto.replaced[port] = proxyPoolFixedReplaced{at: now, rule: rule, moved: len(moves)}
 	delete(auto.noTarget, port)
+	// 集群：新停用的端口与搬动记进上报（没有启用集群时什么也不做）
+	pool.noteClusterExcludedLocked(port, now, true)
 	touched := make(map[int]struct{}, len(moves))
 	var moved []int
 	for _, move := range moves {
 		pool.fixedSetLocked(move.Account, move.To, now, fixedSourceAuto)
+		pool.noteClusterAutoMoveLocked(move.Account, port, move.To, now)
 		if _, ok := touched[move.To]; !ok {
 			touched[move.To] = struct{}{}
 			moved = append(moved, move.To)
@@ -351,7 +360,8 @@ func (pool *proxyPool) fixedAutoReplaceLocked(port int, rule string, now time.Ti
 	return len(moves)
 }
 
-// fixedAutoTargetsLocked 返回自动换 IP 可以挪去的端口（升序）：当前端口段内、没有停用、此刻不暂停（冷却、被其他进程占用都不算）、不是 port。
+// fixedAutoTargetsLocked 返回自动换 IP 可以挪去的端口（升序）：当前端口段内、没有停用、此刻不暂停（冷却、被其他进程占用都不算）、不是 port；
+// 集群模式下只取本机可以新分配的端口（别台的与正在迁出的不是目标）。
 // 不用 fixedPortsLocked（段内全部停用时退回全部）与 fixedPickLeast 的 avoid（全部暂停时退回全部）：没有可挪的端口时宁可暂停，不挪到坏端口上
 func (pool *proxyPool) fixedAutoTargetsLocked(port int, now time.Time) []int {
 	var targets []int
@@ -359,7 +369,7 @@ func (pool *proxyPool) fixedAutoTargetsLocked(port int, now time.Time) []int {
 		return nil
 	}
 	for candidate := pool.settings.portStart; candidate <= pool.settings.portEnd; candidate++ {
-		if candidate == port || pool.fixedExcludedLocked(candidate) {
+		if candidate == port || pool.fixedExcludedLocked(candidate) || !pool.clusterCandidateLocked(candidate) {
 			continue
 		}
 		if reason, _ := pool.fixedPauseLocked(candidate, now); reason != "" {
@@ -372,12 +382,16 @@ func (pool *proxyPool) fixedAutoTargetsLocked(port int, now time.Time) []int {
 
 // fixedAutoUsableLocked 返回相对门槛的三个数：usable 为自动换 port 之后还能用的端口（不是 port、没有停用、不在冷却、没被其他进程占用，即可挪的
 // 目标数），base 为参与计算的端口（端口段里除去没有停用、不在冷却、被其他进程占用的端口；port 此刻已在冷却，计入），locked 为除去的端口数。
-// 被其他进程占用不算坏，所以不计入分母；占用的端口同时在冷却或已停用时按坏的计入
+// 被其他进程占用不算坏，所以不计入分母；占用的端口同时在冷却或已停用时按坏的计入。集群模式下只计本机可以新分配的端口（别台的端口
+// 既不是可挪的目标，也不计入分母，否则别台能用的端口让门槛永远不触发）
 func (pool *proxyPool) fixedAutoUsableLocked(port int, now time.Time) (usable, base, locked int) {
 	if pool.settings.size == 0 {
 		return 0, 0, 0
 	}
 	for candidate := pool.settings.portStart; candidate <= pool.settings.portEnd; candidate++ {
+		if !pool.clusterCandidateLocked(candidate) {
+			continue
+		}
 		excluded, cooling := pool.fixedExcludedLocked(candidate), pool.coolingLocked(candidate, now)
 		if _, elsewhere := pool.lockedElsewhere[candidate]; elsewhere && candidate != port && !excluded && !cooling {
 			locked++
@@ -466,7 +480,8 @@ func (pool *proxyPool) fixedAutoHeldLocked(accountID string) bool {
 // 时为 halted，当时没有可挪的端口时为 no_target；其余（上限为 0 时冷却的、重启读回的冷却、被其他进程占用）为空
 func (pool *proxyPool) fixedAutoPausedLocked(port int, reason string) string {
 	auto := &pool.fixed.auto
-	if auto.limit <= 0 {
+	if auto.limit <= 0 || reason == fixedPauseNotOwned {
+		// 集群的端口不归本机与自动换无关
 		return ""
 	}
 	if key := "p" + strconv.Itoa(port); auto.halted() && reason != fixedPauseLockedElsewhere {

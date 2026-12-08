@@ -86,6 +86,9 @@ type proxyPoolPausedError struct {
 
 func (err *proxyPoolPausedError) Error() string {
 	if err.Port == 0 {
+		if err.Reason == fixedPauseNotOwned {
+			return "IP 池固定分配没有本机可用的端口（集群）"
+		}
 		return "IP 池固定分配没有可用的端口（全部暂停使用）"
 	}
 	return fmt.Sprintf("IP 池固定端口 %d 暂停使用：%s；固定分配不换端口", err.Port, fixedPauseDetail(err.Reason, err.Until))
@@ -222,6 +225,10 @@ func (pool *proxyPool) queueFixedLogLocked(source, level string, durable bool, m
 
 // fixedSetLocked 把账户分到端口（同端口时不变）；分到正在暂停的端口时安排一次全量扫描（登记暂停、恢复时重推）
 func (pool *proxyPool) fixedSetLocked(accountID string, port int, now time.Time, source string) {
+	if port == 0 && pool.cluster != nil {
+		// 集群：调用方都已挡住端口 0（本机没有可分配的端口），这里兜底，固定表永不出现端口 0（off 模式下到不了这里）
+		return
+	}
 	fixed := &pool.fixed
 	if previous, ok := fixed.entries[accountID]; ok {
 		if previous.port == port {
@@ -288,7 +295,9 @@ func (pool *proxyPool) fixedUsersLocked(port int) []string {
 	return ids
 }
 
-// fixedPortsLocked 返回参与分配的端口 U（升序）：当前端口段内、没有停用的（含外部占用的端口）；段内全部停用时退为段内全部端口
+// fixedPortsLocked 返回参与分配的端口 U（升序）：当前端口段内、没有停用的（含外部占用的端口）；段内全部停用时退为段内全部端口。
+// 集群模式下只取本机可以新分配的端口（owned 里、不在迁出中，见 clusterCandidateLocked），结果为空时返回空、不退回整段：
+// 调用方按“没有本机可用的端口”处理，不写端口 0
 func (pool *proxyPool) fixedPortsLocked() []int {
 	size := pool.settings.size
 	if size == 0 {
@@ -296,11 +305,11 @@ func (pool *proxyPool) fixedPortsLocked() []int {
 	}
 	ports := make([]int, 0, size)
 	for port := pool.settings.portStart; port <= pool.settings.portEnd; port++ {
-		if _, excluded := pool.fixed.excluded[port]; !excluded {
+		if _, excluded := pool.fixed.excluded[port]; !excluded && pool.clusterCandidateLocked(port) {
 			ports = append(ports, port)
 		}
 	}
-	if len(ports) == 0 {
+	if len(ports) == 0 && pool.cluster == nil {
 		for port := pool.settings.portStart; port <= pool.settings.portEnd; port++ {
 			ports = append(ports, port)
 		}
@@ -405,6 +414,11 @@ func (pool *proxyPool) fixedSweepReservedLocked(now time.Time) {
 // fixedPauseLocked 返回端口此刻暂停使用的原因与恢复（或下次检查）时间：冷却中（按冷却规则），或有“被其他进程占用”的记录（探测确认释放后才
 // 解除，与默认出口同一口径）。外部占用、规则 A/B 计数未到、整体故障保护拦下的冷却、锁出错退避都不暂停。纯计算，不登记
 func (pool *proxyPool) fixedPauseLocked(port int, now time.Time) (string, time.Time) {
+	if pool.cluster != nil && !pool.clusterUsableLocked(port) {
+		// 集群：端口不归本机（主控没有分给本机或已经收回；端口 0 为本机一个可分配的端口都没有）：暂停使用、等主控迁移，不换端口。
+		// 没有恢复时间（零值）：不参与 nextCheck，归属变化时由 setClusterPorts 等重算（见 proxy_pool_cluster.go）
+		return fixedPauseNotOwned, time.Time{}
+	}
 	if state := pool.ports[port]; state != nil && now.Before(state.coolUntil) {
 		switch state.coolRule {
 		case proxyPoolRuleUpstream:
@@ -432,6 +446,8 @@ func fixedPauseLabel(reason string) string {
 		return "冷却中"
 	case fixedPauseLockedElsewhere:
 		return "被其他进程占用"
+	case fixedPauseNotOwned:
+		return "端口不归本机（集群）"
 	default:
 		return "全部端口暂停使用"
 	}
@@ -441,6 +457,9 @@ func fixedPauseLabel(reason string) string {
 func fixedPauseDetail(reason string, until time.Time) string {
 	if reason == fixedPauseLockedElsewhere {
 		return "被其他进程占用，释放后恢复"
+	}
+	if reason == fixedPauseNotOwned {
+		return "端口不归本机（集群），等主控迁移"
 	}
 	return fixedPauseLabel(reason) + "，恢复=" + until.UTC().Format(time.RFC3339)
 }
@@ -454,6 +473,11 @@ func (pool *proxyPool) fixedHoldTextLocked(port int, now time.Time) string {
 		return ""
 	case fixedPauseLockedElsewhere:
 		return fmt.Sprintf("IP 池固定端口 %d 被其他进程占用，释放后恢复；固定分配不换端口", port)
+	case fixedPauseNotOwned:
+		if port == 0 {
+			return "IP 池固定分配没有本机可用的端口（集群），暂停使用"
+		}
+		return fmt.Sprintf("IP 池固定端口 %d 不归本机（集群），暂停使用、等主控迁移；固定分配不换端口", port)
 	case fixedPauseCoolingUpstream:
 		return fmt.Sprintf("IP 池固定端口 %d 冷却中（连续出口连不通），恢复=%s；固定分配不换端口", port, until.UTC().Format(time.RFC3339))
 	case fixedPauseCoolingRateLimited:
@@ -508,10 +532,17 @@ func (pool *proxyPool) fixedPortChangedLocked(port int, now time.Time) {
 			message = fmt.Sprintf("IP 池固定端口暂停使用 | 端口=%d | 原因=被其他进程占用（多个进程不要共用同一端口段） | 下次检查=%s | 账户=%d | 固定分配不换端口",
 				port, until.UTC().Format(time.RFC3339), count)
 		}
+		if reason == fixedPauseNotOwned {
+			message = fmt.Sprintf("IP 池固定端口暂停使用 | 端口=%d | 原因=端口不归本机（集群） | 账户=%d | 等主控迁移，固定分配不换端口", port, count)
+		}
 		pool.queueFixedLogLocked("service", "WARN", true, message)
 	}
 	fixed.nextCheck = time.Time{}
 	for _, hold := range fixed.held {
+		if hold.until.IsZero() {
+			// 没有恢复时间的暂停（只有集群的端口不归本机）不按时间检查，归属变化时重算（off 模式下暂停都有恢复或检查时间）
+			continue
+		}
 		if fixed.nextCheck.IsZero() || hold.until.Before(fixed.nextCheck) {
 			fixed.nextCheck = hold.until
 		}
@@ -631,11 +662,16 @@ func (pool *proxyPool) fixedReconcileLocked(present map[string]bool, now time.Ti
 		}
 		assign, kept := fixedPlanInitial(participants, ports, prior)
 		for _, accountID := range participants {
+			port, ok := assign[accountID]
+			if !ok {
+				// 集群模式下本机没有可分配的端口（off 模式下 ports 不为空，每个账户都有分配）：不写端口 0，之后按需惰性分配
+				continue
+			}
 			source := fixedSourceBalance
-			if previous, ok := prior[accountID]; ok && previous.Port == assign[accountID] {
+			if previous, ok := prior[accountID]; ok && previous.Port == port {
 				source = fixedSourceAffinity
 			}
-			pool.fixedSetLocked(accountID, assign[accountID], now, source)
+			pool.fixedSetLocked(accountID, port, now, source)
 		}
 		fixed.since, fixed.start, fixed.end = now, start, end
 		pool.fixedMarkDirtyLocked()
@@ -698,6 +734,10 @@ func (pool *proxyPool) fixedReconcileLocked(present map[string]bool, now time.Ti
 				port, pool.fixedCountLocked(port)))
 		case !present[accountID] && !has:
 			port := fixedPickLeast(ports, pool.fixedLoadLocked, avoid)
+			if port == 0 {
+				// 集群模式下本机没有可分配的端口（off 模式下 ports 不为空）：不写端口 0，之后按需惰性分配
+				continue
+			}
 			pool.fixedSetLocked(accountID, port, now, fixedSourceNew)
 			summary.assigned++
 		}
@@ -877,6 +917,12 @@ func (pool *proxyPool) acquireFixedLocked(lease *proxyPoolLease, now time.Time) 
 			}
 		}
 		if port == 0 {
+			if pool.cluster != nil && len(pool.fixedPortsLocked()) == 0 {
+				// 集群：本机一个可分配的端口都没有（不是全部暂停）
+				lease.refused = &proxyPoolPausedError{Reason: fixedPauseNotOwned}
+				return append(logs, proxyPoolLog{source: lease.logSource(), level: "WARN", message: fmt.Sprintf(
+					"IP 池固定分配没有本机可用的端口（集群），不分配 | 用途=%s", proxyPoolKindLabel(lease.kind))})
+			}
 			lease.refused = &proxyPoolPausedError{Reason: fixedPauseNoPort}
 			return append(logs, proxyPoolLog{source: lease.logSource(), level: "WARN", message: fmt.Sprintf(
 				"IP 池固定分配没有可用的端口（全部暂停使用），不分配 | 用途=%s", proxyPoolKindLabel(lease.kind))})
@@ -893,8 +939,9 @@ func (pool *proxyPool) acquireFixedLocked(lease *proxyPoolLease, now time.Time) 
 			return append(logs, followLogs...)
 		}
 		if serving := pool.attachedWorkerLeaseLocked(lease.accountID); serving != nil && serving.pooled && serving.port != 0 &&
-			serving.port != port && pool.currentStaticLocked(serving) && !pool.fixedExcludedLocked(serving.port) {
-			// 过渡 Worker 所在的端口已“换 IP”停用时不跟随（它已登记后台关闭），改用固定端口
+			serving.port != port && pool.currentStaticLocked(serving) && !pool.fixedExcludedLocked(serving.port) &&
+			pool.clusterUsableLocked(serving.port) {
+			// 过渡 Worker 所在的端口已“换 IP”停用时不跟随（它已登记后台关闭），改用固定端口；集群模式下端口不归本机时同样不跟随
 			if reason, _ := pool.fixedPauseLocked(serving.port, now); reason == "" {
 				port, source = serving.port, "跟随运行中的 Worker"
 			}
@@ -913,6 +960,11 @@ func (pool *proxyPool) acquireFixedLocked(lease *proxyPoolLease, now time.Time) 
 // fixedRefuseLocked 拒绝申请：记下原因，返回 WARN 行
 func (pool *proxyPool) fixedRefuseLocked(lease *proxyPoolLease, port int, reason string, until time.Time) proxyPoolLog {
 	lease.refused = &proxyPoolPausedError{Port: port, Reason: reason, Until: until}
+	if port == 0 {
+		// 集群：本机一个可分配的端口都没有（off 模式下已有账户总有固定端口，到不了这里）
+		return proxyPoolLog{source: lease.logSource(), level: "WARN", message: fmt.Sprintf(
+			"IP 池固定分配没有本机可用的端口（集群），不分配 | 用途=%s", proxyPoolKindLabel(lease.kind))}
+	}
 	return proxyPoolLog{source: lease.logSource(), level: "WARN", message: fmt.Sprintf(
 		"IP 池固定端口暂停使用，不分配 | 端口=%d | 原因=%s | 用途=%s", port, fixedPauseLabel(reason), proxyPoolKindLabel(lease.kind))}
 }
@@ -985,7 +1037,7 @@ func (pool *proxyPool) fixedAdoptPortLocked(accountID string, used int, now time
 	// 还没进账户池：重新平均分配不把它当成已不在账户池的记录清理（进账户池后的同步、新增回滚时去掉）
 	pool.fixed.adding[accountID] = now
 	inRange, excluded := pool.inRangeLocked(used), pool.fixedExcludedLocked(used)
-	if inRange && !excluded {
+	if inRange && !excluded && pool.clusterCandidateLocked(used) {
 		pool.fixedSetLocked(accountID, used, now, source)
 		pool.queueFixedLogLocked(accountID, "INFO", false, fmt.Sprintf("IP 池固定分配 | 端口=%d | 来源=%s | 该端口账户=%d",
 			used, label, pool.fixedCountLocked(used)))
@@ -993,9 +1045,19 @@ func (pool *proxyPool) fixedAdoptPortLocked(accountID string, used int, now time
 	}
 	pool.fixedSweepReservedLocked(now)
 	port := fixedPickLeast(pool.fixedPortsLocked(), pool.fixedLoadLocked, pool.fixedPausedFuncLocked(now))
+	if port == 0 {
+		// 集群：本机一个可分配的端口都没有（off 模式下 fixedPortsLocked 不为空）：不写端口 0，之后按需惰性分配
+		pool.queueFixedLogLocked(accountID, "WARN", true, fmt.Sprintf(
+			"IP 池固定分配没有本机可用的端口（集群），暂不分配 | 来源=%s | %s用的端口 %d 不能用", label, label, used))
+		return
+	}
 	pool.fixedSetLocked(accountID, port, now, source)
 	why := "已不在端口段内"
-	if inRange {
+	switch {
+	case inRange && !excluded:
+		// 只有集群模式会走到：端口在段内、没有停用，但已不归本机或正在迁出
+		why = "已不归本机（集群）"
+	case inRange:
 		why = "已换 IP 停用"
 	}
 	pool.queueFixedLogLocked(accountID, "INFO", false, fmt.Sprintf("IP 池固定分配 | 端口=%d | 来源=%s | 该端口账户=%d | %s用的端口 %d %s，改分到账户最少的端口",
@@ -1296,6 +1358,10 @@ func (pool *proxyPool) fixedRebalance(known map[string]struct{}, dryRun bool) (a
 	at := make(map[string]time.Time, len(fixed.entries))
 	stray := pool.fixedStrayFuncLocked(known, now)
 	for accountID, entry := range fixed.entries {
+		if pool.cluster != nil && pool.inRangeLocked(entry.port) && !pool.clusterCandidateLocked(entry.port) {
+			// 集群：正在迁出、不归本机的端口上的账户跟着端口组迁移，不参与重新平均，也不清理（段外的照常挪进本机的端口）
+			continue
+		}
 		if stray(accountID) {
 			pruned = append(pruned, accountID)
 			continue
@@ -1384,6 +1450,11 @@ func (pool *proxyPool) fixedReassign(port int, dryRun bool) (api.ProxyPoolFixedR
 		pool.mu.Unlock()
 		return api.ProxyPoolFixedReassignResult{}, nil, errProxyPoolPortOutOfRange()
 	}
+	if !pool.clusterCandidateLocked(port) {
+		// 集群：只给本机拥有的端口换 IP（正在迁出、不归本机的由主控处理）
+		pool.mu.Unlock()
+		return api.ProxyPoolFixedReassignResult{}, nil, errProxyPoolPortNotOwned()
+	}
 	now := pool.now()
 	var targets []int
 	for _, candidate := range pool.fixedPortsLocked() {
@@ -1420,6 +1491,7 @@ func (pool *proxyPool) fixedReassign(port int, dryRun bool) (api.ProxyPoolFixedR
 	var logs []proxyPoolLog
 	if !dryRun {
 		pool.fixed.excluded[port] = now
+		pool.noteClusterExcludedLocked(port, now, false)
 		touched := map[int]struct{}{port: {}}
 		for _, move := range moves {
 			pool.fixedSetLocked(move.Account, move.To, now, fixedSourceReassign)

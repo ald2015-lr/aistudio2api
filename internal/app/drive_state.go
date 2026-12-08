@@ -249,3 +249,88 @@ func (memory *driveStateMemory) close() error {
 	memory.mu.Unlock()
 	return memory.save()
 }
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// exportAccount 返回账号的 Drive 授权状态记录编码后的条目（状态有效、带登录签名、记下时间在保留时长内的）；没有时为 nil。迁出回调里调用。只读
+func (memory *driveStateMemory) exportAccount(accountID string, now time.Time) (json.RawMessage, error) {
+	if memory == nil {
+		return nil, nil
+	}
+	memory.mu.Lock()
+	entry, exists := memory.entries[accountID]
+	memory.mu.Unlock()
+	if !exists || !memory.keep(entry, now) {
+		return nil, nil
+	}
+	return json.Marshal(entry)
+}
+
+// importAccount 迁入账号的 Drive 授权状态记录（包为准、整体替换）：raw 为空或不该保留时删除本地同 ID 的记录，否则替换；按间隔合并写盘
+// （缓存，崩溃时丢失可以接受）。返回是否导入了记录（进账户池之后按 restoreAccount 恢复进生成服务的记忆）
+func (memory *driveStateMemory) importAccount(accountID string, raw json.RawMessage, now time.Time) (bool, error) {
+	if memory == nil {
+		return false, nil
+	}
+	var entry *driveStateEntry
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return false, fmt.Errorf("Drive 授权状态记录无法解析: %w", err)
+		}
+	}
+	keep := entry != nil && memory.keep(*entry, now)
+	memory.mu.Lock()
+	defer memory.mu.Unlock()
+	current, had := memory.entries[accountID]
+	switch {
+	case keep && had && current == *entry:
+		return true, nil
+	case keep:
+		memory.entries[accountID] = *entry
+	case had:
+		delete(memory.entries, accountID)
+	default:
+		return false, nil
+	}
+	memory.dirty = true
+	memory.scheduleSaveLocked()
+	return keep, nil
+}
+
+// forget 删除账号的记录（集群迁入失败回滚）
+func (memory *driveStateMemory) forget(accountID string) {
+	if memory == nil {
+		return
+	}
+	memory.mu.Lock()
+	defer memory.mu.Unlock()
+	if _, exists := memory.entries[accountID]; !exists {
+		return
+	}
+	delete(memory.entries, accountID)
+	memory.dirty = true
+	memory.scheduleSaveLocked()
+}
+
+// restoreAccount 把迁入账号的记录恢复进生成服务的记忆（账户进账户池之后调用，与启动时的 attach 同一做法：按登录签名核对，认证文件换成
+// 另一个登录的不恢复；生成服务里已有这个账号的状态时不覆盖），返回是否恢复了
+func (memory *driveStateMemory) restoreAccount(service driveRecordStore, accountID string) bool {
+	if memory == nil || service == nil {
+		return false
+	}
+	memory.mu.Lock()
+	entry, exists := memory.entries[accountID]
+	memory.mu.Unlock()
+	if !exists {
+		return false
+	}
+	state := aistudio.DriveStateUnavailable
+	switch entry.State {
+	case "a":
+		state = aistudio.DriveStateAvailable
+	case "f":
+		state = aistudio.DriveStateStorageFull
+	}
+	record := aistudio.DriveRecord{AccountID: accountID, State: state, CheckedAt: time.Unix(entry.At, 0), Identity: entry.Identity}
+	return service.RestoreDriveRecords([]aistudio.DriveRecord{record}) > 0
+}

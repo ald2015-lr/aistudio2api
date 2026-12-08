@@ -337,13 +337,18 @@ func (registry *orgDisabledRegistry) scheduleSaveLocked() {
 
 // save 合并几秒内的多次变化后写一次文件：锁内只复制一份快照，编码与写盘在锁外（同 permissionDeniedRegistry.save）
 func (registry *orgDisabledRegistry) save() {
+	_ = registry.saveErr()
+}
+
+// saveErr 为 save 的实现，另外返回写盘的错误（没有待写的变化时为 nil；失败时照样记 WARN、保留待写标记）
+func (registry *orgDisabledRegistry) saveErr() error {
 	registry.saveMu.Lock()
 	defer registry.saveMu.Unlock()
 	registry.mu.Lock()
 	registry.saveTimer = nil
 	if !registry.dirty || registry.path == "" {
 		registry.mu.Unlock()
-		return
+		return nil
 	}
 	registry.dirty = false
 	path := registry.path
@@ -358,7 +363,7 @@ func (registry *orgDisabledRegistry) save() {
 		err = writeFileAtomic(path, append(data, '\n'), 0o600)
 	}
 	if err == nil {
-		return
+		return nil
 	}
 	// 没写成：变化仍在内存，重新标记，下一次变化或停止服务、关闭时的 flush 再写（原先标记已清除，关闭时不再写，这批登记重启后丢失）
 	registry.mu.Lock()
@@ -367,12 +372,18 @@ func (registry *orgDisabledRegistry) save() {
 	if registry.requests != nil {
 		registry.requests.log("service", "WARN", fmt.Sprintf("组织停用账户记录保存失败 | 错误=%v", err))
 	}
+	return err
 }
 
 // flush 立即写入还没保存的变化（生成服务关闭时调用）
 func (registry *orgDisabledRegistry) flush() {
+	_ = registry.flushErr()
+}
+
+// flushErr 同 flush，另外返回写盘的错误（多服务器迁入时这份登记必须落盘，见 cluster_bundle.go）
+func (registry *orgDisabledRegistry) flushErr() error {
 	if registry == nil {
-		return
+		return nil
 	}
 	registry.mu.Lock()
 	if registry.saveTimer != nil {
@@ -380,7 +391,7 @@ func (registry *orgDisabledRegistry) flush() {
 		registry.saveTimer = nil
 	}
 	registry.mu.Unlock()
-	registry.save()
+	return registry.saveErr()
 }
 
 // orgDisabledEmailPattern 匹配原文里的邮箱，打码为前两位 + ***@***（与页面快照、tools/diag_*.sh 的打码规则一致）
@@ -684,4 +695,86 @@ func (admin *runtimeAdmin) ClearOrgDisabled(_ context.Context, input api.Permiss
 		admin.requests.log("auth", "INFO", fmt.Sprintf("已清除组织停用账户的状态 | 账户=%d", cleared))
 	}
 	return cleared, nil
+}
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// exportAccount 返回账户的组织停用（与服务受限等）登记编码后的条目（原样）；没有登记时为 nil。迁出回调里调用。只读
+func (registry *orgDisabledRegistry) exportAccount(accountID string) (json.RawMessage, error) {
+	entry, listed := registry.entryOf(accountID)
+	if !listed {
+		return nil, nil
+	}
+	return json.Marshal(entry)
+}
+
+// importAccount 迁入账户的组织停用登记并立即写盘（stageAccount 之后 flushErr；写不进去时返回 registryWriteError）。返回写入的条目副本
+// （没有时为 nil）
+func (registry *orgDisabledRegistry) importAccount(accountID string, raw json.RawMessage) (*orgDisabledEntry, error) {
+	copied, err := registry.stageAccount(accountID, raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := registry.flushErr(); err != nil {
+		return nil, &registryWriteError{err: err}
+	}
+	return copied, nil
+}
+
+// stageAccount 为 importAccount 的内存部分（rename 之前调用，包为准、整体替换）：raw 为空时删除本地同 ID 的条目，否则替换；合并几秒后
+// 写盘（多服务器整批迁入时由调用方在提交之前整批写一次，见 persistImportedRegistries）。返回写入的条目副本（进号池后恢复标记与复查时间、
+// 核对登录签名用；没有时为 nil）
+func (registry *orgDisabledRegistry) stageAccount(accountID string, raw json.RawMessage) (*orgDisabledEntry, error) {
+	if registry == nil {
+		return nil, nil
+	}
+	var entry *orgDisabledEntry
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return nil, fmt.Errorf("组织停用登记无法解析: %w", err)
+		}
+	}
+	registry.mu.Lock()
+	if entry == nil {
+		if _, had := registry.accounts[accountID]; had {
+			delete(registry.accounts, accountID)
+			registry.scheduleSaveLocked()
+		}
+	} else {
+		stored := *entry
+		registry.accounts[accountID] = &stored
+		registry.scheduleSaveLocked()
+	}
+	registry.mu.Unlock()
+	if entry == nil {
+		return nil, nil
+	}
+	copied := *entry
+	return &copied, nil
+}
+
+// restoreOrgDisabledOf 迁入的账户进账户池之后按登记恢复组织停用（与服务受限等）的标记（规则同启动时的 reconcileOrgDisabled：按登记的种类
+// 标记、不参与调度），模型目录改排到登记的复查时间（没有时按长间隔复查），标记变了时合并推送账户状态。账户不在登记表里时什么也不做，
+// 返回是否恢复了
+func (service *trackedService) restoreOrgDisabledOf(accountID string, now time.Time) bool {
+	if service == nil || service.pool == nil || service.orgDisabled == nil {
+		return false
+	}
+	entry, listed := service.orgDisabled.entryOf(accountID)
+	if !listed {
+		return false
+	}
+	marked, err := service.pool.MarkOrgDisabled(accountID, service.orgDisabledKind(accountID))
+	if err != nil {
+		return false
+	}
+	checkAt := entry.CheckAt
+	if checkAt.IsZero() {
+		checkAt = now.Add(orgDisabledRecheck)
+	}
+	service.catalogSync.noteOrgDisabled(accountID, checkAt)
+	if marked {
+		service.publishModelAccess()
+	}
+	return true
 }

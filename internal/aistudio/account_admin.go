@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/cluster"
 	"github.com/gofrs/flock"
 )
 
@@ -209,6 +210,131 @@ func renameAccountDirectory(id string, temporary string, directory string) error
 			return fmt.Errorf("保存账户目录: %w", err)
 		}
 	}
+}
+
+// moveInRoot 返回迁入用的账户根目录（绝对路径）并校验账户 ID：迁入只支持单个账户根目录（与新建账户相同），ID 直接用作目录名
+func (s *AccountStore) moveInRoot(id string) (string, error) {
+	if s == nil || len(s.paths) != 1 {
+		return "", fmt.Errorf("迁入账户需要一个账户根目录")
+	}
+	if err := cluster.ValidAccountID(id); err != nil {
+		return "", err
+	}
+	root, err := filepath.Abs(s.paths[0])
+	if err != nil {
+		return "", fmt.Errorf("解析账户根目录: %w", err)
+	}
+	return root, nil
+}
+
+// CheckMoveIn 判断迁入 id 时账户根目录下的同名路径此刻能不能放（多服务器迁入写登记表之前先看一眼，免得白写；MoveIn 改名时还会按同一规则
+// 再判断）：不存在或是空目录时返回 nil，完整的账户返回 ErrAccountExists，残留返回 AccountDirectoryLeftoverError（规则见
+// inspectAccountDirectory）。错误文案不带服务器上的绝对路径（见 cluster.Pathless）
+func (s *AccountStore) CheckMoveIn(id string) error {
+	root, err := s.moveInRoot(id)
+	if err != nil {
+		return err
+	}
+	_, err = inspectAccountDirectory(id, filepath.Join(root, id))
+	return cluster.Pathless(err, root)
+}
+
+// MoveInLease 为迁入期间持有的账户文件锁（.leases/<id>.lock，与新建账户的发布租约、账户租约同一把）：多服务器迁入从写第一份登记表之前
+// 一直持有到改名到位（见 app 的 prepareAttach、finishAttach），同一邮箱的并发新建在登记被改写之前就按 ErrAccountLeased 失败，迁入的
+// 回滚也就不会删掉新建账户的登记。持有期间用 Check 复查、MoveIn 改名；Release 释放（可以重复调用）
+type MoveInLease struct {
+	id, root string
+	lock     *flock.Flock
+}
+
+// AcquireMoveIn 为迁入 id 取得账户文件锁：被占用（同一邮箱正在新建、在账户池里有租约，或另一个迁入）时返回 ErrAccountLeased
+func (s *AccountStore) AcquireMoveIn(id string) (*MoveInLease, error) {
+	root, err := s.moveInRoot(id)
+	if err != nil {
+		return nil, err
+	}
+	lock, _, err := acquireAccountFileLease(filepath.Join(root, id, storageStateName))
+	if errors.Is(err, errAccountLeaseBusy) {
+		return nil, fmt.Errorf("%w: %s", ErrAccountLeased, id)
+	}
+	if err != nil {
+		return nil, cluster.Pathless(err, root)
+	}
+	return &MoveInLease{id: id, root: root, lock: lock}, nil
+}
+
+// Check 在持有锁时复查同名路径（规则同 CheckMoveIn）
+func (lease *MoveInLease) Check() error {
+	_, err := inspectAccountDirectory(lease.id, filepath.Join(lease.root, lease.id))
+	return cluster.Pathless(err, lease.root)
+}
+
+// MoveIn 在持有锁时把迁入的账户目录 incoming 改名为账户根目录下以 id 命名的账户目录（规则见 AccountStore.MoveIn）
+func (lease *MoveInLease) MoveIn(incoming string) error {
+	return cluster.Pathless(moveInLocked(lease.id, lease.root, incoming), lease.root)
+}
+
+// Release 释放账户文件锁；重复调用时什么也不做
+func (lease *MoveInLease) Release() error {
+	if lease == nil || lease.lock == nil {
+		return nil
+	}
+	lock := lease.lock
+	lease.lock = nil
+	return cluster.Pathless(lock.Unlock(), lease.root)
+}
+
+// MoveIn 把迁入的账户目录 incoming 改名为账户根目录下以 id 命名的账户目录（多服务器迁入的补完，见 app 的 resumeAttach、recoverIncoming；
+// 迁入本身先取 AcquireMoveIn 再用 MoveInLease.MoveIn）。incoming 必须在账户根目录下（解包在 .incoming 里，与账户目录在同一个文件系统）、
+// 是完整的账户目录（account.json 与认证文件都在）。同名路径的规则与新建账户完全相同（见 clearAccountDirectory、renameAccountDirectory）：
+// 不存在时直接改名，空目录删掉后改名，完整的账户报 ErrAccountExists，残留报 AccountDirectoryLeftoverError，改名失败后按此刻的状态重判
+// 一次，永不覆盖已有的目录。改名期间持有账户文件锁（拿不到时返回 ErrAccountLeased：同一邮箱并发新建时一方改名完成、另一方按已存在的
+// 账户报错）。改名后同步账户根目录与 incoming 的上级目录：改名已经完成、之后同步或释放锁失败时返回 *cluster.MovedError（按移动成功，
+// 见 cluster.Moved）。错误文案不带服务器上的绝对路径
+func (s *AccountStore) MoveIn(id string, incoming string) error {
+	lease, err := s.AcquireMoveIn(id)
+	if err != nil {
+		return err
+	}
+	moveErr := lease.MoveIn(incoming)
+	return cluster.AfterMove(moveErr, lease.Release())
+}
+
+// moveInSyncDir 为改名到位之后同步目录，只给测试替换（模拟同步失败）；生产为 cluster.SyncDir
+var moveInSyncDir = cluster.SyncDir
+
+// moveInLocked 为 MoveIn 的改名（调用方持有账户文件锁）
+func moveInLocked(id, root, incoming string) error {
+	source, err := filepath.Abs(incoming)
+	if err != nil {
+		return fmt.Errorf("解析迁入目录: %w", err)
+	}
+	if relative, err := filepath.Rel(root, source); err != nil || relative == "." || relative == ".." ||
+		strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("迁入目录不在账户根目录下: %s", id)
+	}
+	info, err := os.Lstat(source)
+	if err != nil {
+		return fmt.Errorf("读取迁入目录: %w", err)
+	}
+	if !info.IsDir() || !accountDirectoryComplete(source) {
+		return fmt.Errorf("迁入目录不是完整的账户目录: %s", id)
+	}
+	directory := filepath.Join(root, id)
+	if accountDirectoryComplete(directory) {
+		return fmt.Errorf("%w: %s", ErrAccountExists, id)
+	}
+	if err := clearAccountDirectory(id, directory); err != nil {
+		return err
+	}
+	if err := renameAccountDirectory(id, source, directory); err != nil {
+		return err
+	}
+	if err := errors.Join(moveInSyncDir(root), moveInSyncDir(filepath.Dir(source))); err != nil {
+		// 改名已经完成：按移动成功返回，由调用方记一行 WARN
+		return &cluster.MovedError{Err: fmt.Errorf("%w: %w", cluster.ErrNotDurable, err)}
+	}
+	return nil
 }
 
 // SetEnabled 不取租约，立即把账户的启用状态写回 account.json 并在账户池生效（管理页启停账户，见 app 的 setAccountEnabled）：

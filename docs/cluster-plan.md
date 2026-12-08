@@ -2,6 +2,20 @@
 
 > **状态（2026-12-07）**：这是多服务器批 1a（C1～C5）的实施计划，随实施推进更新；设计见 [cluster.md](cluster.md)。文中的接口、类型与文件名是计划草案，以最终代码为准。
 
+> **进度（2026-12-08）**：**C1 归属内核已完成**（休眠代码：没有配置项、没有接网络、没有管理接口；集群模式关闭时 `proxyPool.cluster` 与入口守卫都为 nil，程序行为与加入多服务器之前逐字节一致，见 [development.md](development.md) 的“多服务器归属内核”）。C2～C5 未开始。C1 与本计划 §5 的差异（以代码为准）：
+>
+> - **登记表**：按账户导出与导入的是 9 张登记表加出口状态，比 §5.1 多了需要登录记录（auth_required）；403 冷却档位随 403 登记的 `models[].levels` 一起走。导出改在独占登记的回调里（账户已独占、Worker 已关、Cookie 已写盘），不在登记之前：排空期间才结束的请求写下的 403、档位、组织停用与需要登录记录不会丢。模型目录缓存条目里的 `ar`/`am` 导出时清零，导入需要登录记录时把 horizon 推到迁入时刻，节点下次启动不会把旧标记迁入为停放。
+> - **N1 守卫的范围**：除了 §1.2 列的四处，还补了绑定（端口为 0 时不取段内地址，原先会 panic）、首次迁移、跟随过渡 Worker、重新平均分配与坏 IP 自动换对迁出中端口的处理；端口不归本机时按新的暂停原因 `not_owned` 暂停使用。
+> - **迁入不走目录扫描的通用导入**：通用导入会按“重新导入”清掉 403 与组织停用、排队验证并联网同步目录。迁入改为直接载入，载入后按启动对账的规则施加保持、停放、受限标记、403 档位、目录、Drive 与今日发送数（迁入等于一次原地重启）。顺序改为：解包校验（坏包不留副作用）→ 端口加进 owned（一个账户都没迁入成功时撤回本次新加的）→ 写登记表（必须项落盘）→ epoch 表记 active → 改名到位 → 载入。迁入目录名为 `auth/.incoming/<id>.<epoch>`（不是 `<id>`），崩溃后按 epoch 表判断提交没有。改名用新增的 `AccountStore.MoveIn`，与同名账户并发新建同一套规则（持有账户文件锁、不覆盖已有目录、残留报出）。
+> - **入口守卫**：接口为 `AdmitStartup`、`AdmitScan`、`AuthRoot`、`CompleteAttach`，判定 `entryDecision` 有四种（`entryAllow` 照常载入、`entryStage` 暂存、`entrySkip` 本轮跳过、`entryAttach` 按迁入补完；§5.3 草案里的 `gateDecision` 与模型过载刹车（`probe_gate.go`）的类型同名，改用此名）；`buildRuntimeGeneration` 多一个 `gate` 参数，C1 恒传 nil。节点侧的判定（按本机 epoch 表）由 `clusterKernel` 实现，主控侧留给 C2。
+> - **`removeAccountWith`**：移出方式为 `accountRemoval`（停止起因、目录处理、释放原因、成功日志）；`removeAccount` 保留为“删除”方式的薄封装，单个删除与批量删除的调用点不变。迁出成功后另外删掉随包走了的缓存类登记（会话记录、模型目录、坏号、Drive、新账户处理记录）。
+> - **认证文件状态记录**（auth-files.json，N12）：迁入改名之前删掉其中同 ID 的条目（运行中这份文件本来不存在，只是防御）。惰性实例装配时会读掉并删除这份记录（K9），C2 必须在惰性装配之前暂存、真实实例装配之前放回。
+> - **测试**：同一进程里不起两个实例，迁出迁入测试直接装配两台机器的管理端，切换时换一份停用原因（导出 → 包 → 清空 → 导入的往返）；崩溃按磁盘状态构造，测试钩子 `clusterTestHook` 为 `func(step string) error`（注入某一步失败）。
+> - **集群关闭金样**（C2 起变基时以此为准）：金样除了集群会碰到的表面，还记录了 GET/PUT `/api/config` 的 `RuntimeConfig` 正文、保存设置后 `.env` 的全部字节，以及停止服务的响应与第一条事件里的 `AdminStatus`；§2.2 第 3 条原先说额度修复不会让它失效，不对，已改正。基准改到这些（例如 P2 加配置键、P3 给状态加字段）时，变基后在新基准、不含任何集群代码的干净副本里只放金样测试、用 `-update` 重新生成，再放回集群代码验证逐字节一致，不得在带集群代码的树上直接 `-update`（§4.2 第 2 条）。C1 变基到 67b4f3c 时就是这样做的：金样只多了 6d7c082 的 `overload_retry`、`overload_pause` 两个字段与 `.env` 里 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE` 两行，带 C1 代码逐字节通过。
+> - **复查第 1 轮的修正**（C2 接入时以此为准）：跨设备移动在删除原目录之前先把它改成账户目录里点开头的隐藏名（`.moved-*`），强杀不会留下缺文件、照常载入的账户目录；同一 epoch 的迁出重放先清掉上次中断留下的 `detached/<id>.<epoch>/dir`。号池里没有、本机 epoch 表却仍是 active 且目录还在的账户（迁入后载入失败、启动时载入失败）按号池外迁出，不报 missing；missing 只在本机磁盘上也没有时报，同时删掉本机的 active 记录。迁入从写第一份登记表之前到改名到位一直持有账户文件锁；必须落盘的登记写不进去时按 `disk_full`/`internal` 拒绝；改名已经完成、只是之后同步目录失败的按完成处理（`cluster.MovedError`）。迁出、迁入、认领的错误文案不带服务器上的绝对路径；账户包里的路径每段不超过 255 字节、整条不超过 1024 字节、不超过 32 级。迁入的 403 档位以包为准，迁出后源端内存里的档位一并清掉。
+> - **复查第 2 轮的修正**（C2 接入时以此为准）：迁入按批（每批至多 64 个，`attachBatch`）：各登记表只改内存，提交之前整批写一次，再同步迁入目录、账户目录与 IP 池记录所在的目录（账户目录可以在单独的卷上，`runtime/cluster` 卷上的 fsync 约束不了它），epoch 表整批一次记 active；迁出的清理不逐个写盘，整批结束后各表写一次（原先逐个账户整表重写，账户上千时以分钟计、全程持有内核的锁）。认领对账改为 `reconcileAssignment(kernel, pool, assigned, now, log)`：传进程级 IP 池，丢弃的没提交迁入（提交之前固定表已写）与认领时移走的账户的固定条目在里面释放（K17 不再由调用方另调），结果多一个 `Discarded`；`handleClaim` 在这之后才 `setClusterPorts`。补记迁出只校验、不解开写盘（`cluster.VerifyBundle`），读包出错报 `internal`、写 epoch 表失败报 `epochs`，不再一律报 `bundle`。迁入的账户的模型目录同步按启动的规则排进后台（`catalogSyncer.queueAccounts`），不立即联网同步：需要重新登录的不排、记录与保持原样，组织停用的只排长间隔复查。迁入后载入失败的账户，在源端队列里的排队状态写进 `.onboarding.json`，今日发送数导入时就并回账户池，号池外迁出与重启都不丢。迁移日志追加失败且截不回时停用，要重新打开（打开时截掉结尾的半行）。
+> - **待用户确认**：账户包必然带登录 Cookie（storage-state.json）、账户自带代理（account.json，含代理账号密码）与 AI Studio API Key（studio-key.json，有才带）；manifest、registries.json、日志与错误文案里没有这些原文，包内文件要做到不出现原文只能另加加密层。
+
 - 读码基线：origin/main b19c2bc（只读副本 /home/user/aistudio2api）。本任务没有改动任何已跟踪文件；为验证 SSH 前提写过一个未跟踪探针 `internal/mediastore/zz_probe_plan-cluster_ssh_test.go`，已删除，`git status` 干净。
 - 依据：最终设计 final_design.md、复核 verify.md、额度方案（P1/P2/P3）。
 - 把握分大、中、小；依据标【读码】【探针】【推理】。
@@ -142,7 +156,7 @@
 2. **P1、P2、P3 全部合入后**：依次做 C2 → C3 → C4 → C5。
    - C4 的“节点能否服务”要读 P2 的试探暂停状态。
    - C3 的 i18n.ts、App.vue 等 P3 合入后再改。
-3. 集群金样（§4.2）只覆盖集群会碰到的表面。额度修复改 `/api/config`、`/api/status` 的 JSON 不会让它失效；这两份 JSON 由各自原有的测试负责。
+3. 集群金样（§4.2）不只覆盖集群会碰到的表面：它还逐字节记录了管理页保存设置时 GET 与 PUT `/api/config` 的完整 `RuntimeConfig` 正文、保存之后 `.env` 的全部字节，以及停止服务的响应与 `/api/events` 第一条事件里的完整 `AdminStatus`（`omitempty` 且为空的字段不出现）。所以额度修复（P2 加配置键、P3 给状态加字段）与别的基准改动只要动到这几处输出，金样就会变：C1 变基到 67b4f3c 时，与集群无关的模型过载修复 6d7c082 只因为加了 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE` 两个配置项，金样就多了两个字段与 `.env` 的两行（它给 `AdminStatus` 加的 `model_overload` 在服务未运行时省略，没有进金样）。这种差异不是集群代码的回归，按 §4.2 第 2 条在新基准、不含任何集群代码时重新生成；不得在带集群代码的树上直接 `-update`。
 
 ---
 
@@ -190,6 +204,7 @@ XDG_CACHE_HOME=$(mktemp -d) CGO_ENABLED=1 go test -mod=readonly -race ./cmd/... 
    - C1 改的正是固定分配的挑端口路径，这三份是最重要的防线。
 2. **新增集群金样** `internal/app/cluster_off_golden_test.go` 加 `testdata/cluster_off_golden.json`：
    - 生成时机：在 C1 的第一个提交里，**先在没改代码的基线上**用 `-update` 生成（沿用 extra_off_golden 的做法），之后每个子批次都必须原样通过。
+   - 基准变了时重新生成：金样还记录了 GET/PUT `/api/config` 的正文、`.env` 的全部字节与 `AdminStatus`（§2.2 第 3 条），基准改到这些时，变基之后金样必然不同。做法：把新基准 `git archive` 成干净副本（补上被忽略的 `internal/webui/dist`），里面只放 `cluster_off_golden_test.go`（基准新增的配置键先补进它清空的 `clusterOffConfigKeys`，否则进程环境里设了这些键时结果随环境变化），用 `-update` 生成（同一场景跑两遍、逐字节相同才写入）；再回到带集群代码的树，不带 `-update` 验证逐字节一致。**不得在带集群代码的树上直接 `-update`**：那样会把集群代码造成的差异写进金样，金样就发现不了回归。
    - 场景用假生成服务工厂（同 extra_off_golden 的 `goldenUpstream`）：固定分配开启、3 个端口、4 个账户，账户邮箱都用 example.com。
    - 走真实的 `rootHandler`（app.go:302）加 `api.NewHandler`，依次记录状态码、响应头（去掉 Date）和正文：
      - `GET /health`
@@ -320,7 +335,7 @@ type detachSpec struct {
 type detachOutcome struct {
 	Detached []detachedAccount // 包已 fsync 落盘
 	Busy     []string          // 期限内没空闲：登记已撤销，账户原样留在本机，下一轮再迁
-	Missing  []string          // 号池里没有，且 epochs 里也没有这个 epoch 的包
+	Missing  []string          // 号池里没有、本机磁盘上也没有（账户目录与这个 epoch 的包都没有）；epochs 里仍是 active、目录还在的按号池外迁出
 }
 type detachedAccount struct{ ID string; Epoch uint64; Bundle string; SHA256 string; Size int64 }
 
@@ -581,7 +596,8 @@ func (manager *runtimeManager) effectiveOverrides() dataConfigOverrides
 // switchGeneration 未认领 → 认领：在 startMu 内按最新 .env 构建真实账户目录的实例，installGeneration 换上，关闭惰性实例；
 // 之后按 AUTO_START 设 intent.running 并启动。只在 node 模式、未认领时调用
 func (manager *runtimeManager) switchGeneration(ctx context.Context) error
-// handleClaim 校验 controller_id 与协议主版本 → reconcileAssignment（C1）→ setClusterPorts → 未认领时 switchGeneration
+// handleClaim 校验 controller_id 与协议主版本 → reconcileAssignment（C1，传进程级 IP 池：丢弃的没提交迁入与认领时移走的账户的固定条目
+// 在里面释放）→ setClusterPorts → 未认领时 switchGeneration
 func (manager *runtimeManager) handleClaim(ctx context.Context, claim cluster.Claim) (cluster.ClaimResult, error)
 func (manager *runtimeManager) nodeStatus(ctx context.Context) (cluster.NodeStatus, error)
 ```
@@ -1433,6 +1449,8 @@ sshd 的 fd 上限（ssh.service 默认软限制 1024）不改 sshd 配置，靠
 | POST | `/owner` | C2 | `{"kind":"response|file|video|operation|media","ids":[…]}` | `{"owned":[…]}` |
 | POST | `/node-settings` | C3 | `{"browser_nice":5,"capacity":{…}}` | `{"applied":true}` |
 | GET | `/models?pool=` | C4 | — | 该号池的模型目录加 `digest` |
+
+`accounts/detach` 的 `missing` 为号池里没有、本机磁盘上也没有（账户目录与这个 epoch 的包都没有）的账户，节点同时删掉它在本机 epoch 表里的 active 记录；本机 epoch 表仍是 active、账户目录还在（载入失败）的不报 missing，按号池外迁出（C1 的 `detachUnloaded`）。
 
 NodeStatus（C2 起，逐批补字段）：
 

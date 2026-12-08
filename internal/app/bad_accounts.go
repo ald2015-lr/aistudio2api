@@ -373,3 +373,66 @@ func (manager *accountWorkerManager) withoutBadAccounts(accountIDs []string) []s
 	}
 	return kept
 }
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// keepAt 返回按 now 过滤后的记录（与写盘同一口径：过期的坏号与超过 badAccountSuccessKeep 的成功记录清零），以及是否还有内容
+func (entry badAccountEntry) keepAt(now int64) (badAccountEntry, bool) {
+	if entry.Until <= now {
+		entry.Until = 0
+	}
+	if now-entry.Success >= int64(badAccountSuccessKeep/time.Second) {
+		entry.Success = 0
+	}
+	return entry, entry.Until > 0 || entry.Success > 0
+}
+
+// exportAccount 返回账号的坏号记忆编码后的条目（还在坏号期内、或 24 小时内成功过的）；没有时为 nil。迁出回调里调用。只读
+func (memory *badAccountMemory) exportAccount(accountID string, now time.Time) (json.RawMessage, error) {
+	if memory == nil {
+		return nil, nil
+	}
+	memory.mu.Lock()
+	entry, exists := memory.entries[accountID]
+	memory.mu.Unlock()
+	if !exists {
+		return nil, nil
+	}
+	if entry, keep := entry.keepAt(now.Unix()); keep {
+		return json.Marshal(entry)
+	}
+	return nil, nil
+}
+
+// importAccount 迁入账号的坏号记忆（包为准、整体替换）：raw 为空或已过期时删除本地同 ID 的记录，否则替换；连续裸限流计数从 0 开始。
+// 按间隔合并写盘（坏号记忆是缓存，崩溃时丢失可以接受）
+func (memory *badAccountMemory) importAccount(accountID string, raw json.RawMessage, now time.Time) error {
+	if memory == nil {
+		return nil
+	}
+	var entry *badAccountEntry
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return fmt.Errorf("坏号记忆无法解析: %w", err)
+		}
+	}
+	keep := false
+	if entry != nil {
+		*entry, keep = entry.keepAt(now.Unix())
+	}
+	memory.mu.Lock()
+	defer memory.mu.Unlock()
+	delete(memory.streaks, accountID)
+	_, had := memory.entries[accountID]
+	switch {
+	case keep:
+		memory.entries[accountID] = *entry
+	case had:
+		delete(memory.entries, accountID)
+	default:
+		return nil
+	}
+	memory.dirty = true
+	memory.scheduleSaveLocked()
+	return nil
+}

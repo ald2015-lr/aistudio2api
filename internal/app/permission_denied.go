@@ -801,13 +801,18 @@ func (registry *permissionDeniedRegistry) scheduleSaveLocked() {
 // save 合并几秒内的多次变化后写一次文件。锁内只复制一份快照（复制在读锁下进行，成功请求的查表不必等它），编码与写盘在锁外：
 // 登记表可能有上万个账户，原先在锁内编码整张表，每次写文件都让所有成功的请求等上百毫秒
 func (registry *permissionDeniedRegistry) save() {
+	_ = registry.saveErr()
+}
+
+// saveErr 为 save 的实现，另外返回写盘的错误（没有待写的变化时为 nil；失败时照样记 WARN、保留待写标记）
+func (registry *permissionDeniedRegistry) saveErr() error {
 	registry.saveMu.Lock()
 	defer registry.saveMu.Unlock()
 	registry.mu.Lock()
 	registry.saveTimer = nil
 	if !registry.dirty || registry.path == "" {
 		registry.mu.Unlock()
-		return
+		return nil
 	}
 	// 先清除标记再复制：两步之间的变化会被这份快照带上，并重新标记、稍后再写一次，不会丢失
 	registry.dirty = false
@@ -825,7 +830,7 @@ func (registry *permissionDeniedRegistry) save() {
 		err = writeFileAtomic(path, append(data, '\n'), 0o600)
 	}
 	if err == nil {
-		return
+		return nil
 	}
 	// 没写成：变化仍在内存，重新标记，下一次变化或停止服务、关闭时的 flush 再写（原先标记已清除，关闭时不再写，这批登记重启后丢失）
 	registry.mu.Lock()
@@ -834,6 +839,7 @@ func (registry *permissionDeniedRegistry) save() {
 	if registry.requests != nil {
 		registry.requests.log("service", "WARN", fmt.Sprintf("403 无权限账户记录保存失败 | 错误=%v", err))
 	}
+	return err
 }
 
 // snapshotLocked 复制全部登记；调用方持有 mu（读锁即可）
@@ -855,8 +861,13 @@ func (registry *permissionDeniedRegistry) snapshotLocked() map[string]*permissio
 
 // flush 立即写入还没保存的变化（生成服务关闭时调用）
 func (registry *permissionDeniedRegistry) flush() {
+	_ = registry.flushErr()
+}
+
+// flushErr 同 flush，另外返回写盘的错误（多服务器迁入时这份登记必须落盘，见 cluster_bundle.go）
+func (registry *permissionDeniedRegistry) flushErr() error {
 	if registry == nil {
-		return
+		return nil
 	}
 	registry.mu.Lock()
 	if registry.saveTimer != nil {
@@ -864,7 +875,7 @@ func (registry *permissionDeniedRegistry) flush() {
 		registry.saveTimer = nil
 	}
 	registry.mu.Unlock()
-	registry.save()
+	return registry.saveErr()
 }
 
 // forgetPermissionDenied 认证文件更新（外部更新、浏览器登录、重新导入）后清除账户的 403 无权限状态：登记表里的条目、
@@ -1449,4 +1460,146 @@ func (service *trackedService) permissionDeniedEntries() []permissionDeniedEntry
 		return nil
 	}
 	return service.permissionDenied.list()
+}
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// exportAccount 返回账户的 403 登记编码后的条目（整个账户条目原样深拷贝，含各通道单模型 403 冷却的档位 Levels）；没有登记时为 nil。
+// 迁出回调里调用（账户已独占：排空期间才结束的请求写下的 403 与档位都已在表里）。只读
+func (registry *permissionDeniedRegistry) exportAccount(accountID string) (json.RawMessage, error) {
+	if registry == nil {
+		return nil, nil
+	}
+	registry.mu.RLock()
+	copied := clonePermissionDeniedAccount(registry.accounts[accountID])
+	registry.mu.RUnlock()
+	if copied == nil {
+		return nil, nil
+	}
+	return json.Marshal(copied)
+}
+
+// clonePermissionDeniedAccount 深拷贝一个账户的登记（通道、档位与请求来源都复制；nil 时为 nil）
+func clonePermissionDeniedAccount(account *permissionDeniedAccount) *permissionDeniedAccount {
+	if account == nil {
+		return nil
+	}
+	copied := &permissionDeniedAccount{Identity: account.Identity, Models: make(map[string]*permissionDeniedModel, len(account.Models))}
+	for modelID, model := range account.Models {
+		if model == nil {
+			continue
+		}
+		modelCopy := *model
+		modelCopy.Channels = slices.Clone(model.Channels)
+		modelCopy.Levels = maps.Clone(model.Levels)
+		if model.LastRequest != nil {
+			last := *model.LastRequest
+			modelCopy.LastRequest = &last
+		}
+		copied.Models[modelID] = &modelCopy
+	}
+	return copied
+}
+
+// importAccount 迁入账户的 403 登记并立即写盘（stageAccount 之后 flushErr；写不进去时返回 registryWriteError，内存里的改动由调用方撤销）。
+// 返回写入的条目副本（没有时为 nil）
+func (registry *permissionDeniedRegistry) importAccount(accountID string, raw json.RawMessage) (*permissionDeniedAccount, error) {
+	copied, err := registry.stageAccount(accountID, raw)
+	if err != nil {
+		return nil, err
+	}
+	if err := registry.flushErr(); err != nil {
+		return nil, &registryWriteError{err: err}
+	}
+	return copied, nil
+}
+
+// stageAccount 为 importAccount 的内存部分（rename 之前调用，包为准、整体替换）：raw 为空时删除本地同 ID 的条目（旧驻留留下的不复活）；
+// 否则按载入时的规则整理（没有通道的模型丢掉）后替换，每个模型计一次新建登记（号池级 403 判定成立后照常能撤销），合并几秒后写盘（多服务器
+// 整批迁入时由调用方在提交之前整批写一次，见 persistImportedRegistries）。返回写入的条目副本（进号池后种回档位、核对登录签名用；没有时为 nil）
+func (registry *permissionDeniedRegistry) stageAccount(accountID string, raw json.RawMessage) (*permissionDeniedAccount, error) {
+	if registry == nil {
+		return nil, nil
+	}
+	var account *permissionDeniedAccount
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &account); err != nil {
+			return nil, fmt.Errorf("403 无权限登记无法解析: %w", err)
+		}
+	}
+	if account != nil {
+		for modelID, model := range account.Models {
+			if model == nil || len(model.Channels) == 0 {
+				delete(account.Models, modelID)
+			}
+		}
+		if len(account.Models) == 0 {
+			account = nil
+		}
+	}
+	registry.mu.Lock()
+	if account == nil {
+		if _, had := registry.accounts[accountID]; had {
+			delete(registry.accounts, accountID)
+			registry.scheduleSaveLocked()
+		}
+	} else {
+		registry.accounts[accountID] = account
+		for modelID := range account.Models {
+			registry.created[modelID]++
+		}
+		registry.scheduleSaveLocked()
+	}
+	copied := clonePermissionDeniedAccount(account)
+	registry.mu.Unlock()
+	return copied, nil
+}
+
+// levelEntriesOf 返回账户在登记里保存的冷却档位（同 levelEntries，只取这个账户）
+func (registry *permissionDeniedRegistry) levelEntriesOf(accountID string) []permissionDeniedLevelEntry {
+	if registry == nil {
+		return nil
+	}
+	registry.mu.RLock()
+	var entries []permissionDeniedLevelEntry
+	if account := registry.accounts[accountID]; account != nil {
+		for modelID, model := range account.Models {
+			if model == nil {
+				continue
+			}
+			for channel, level := range model.Levels {
+				entries = append(entries, permissionDeniedLevelEntry{
+					accountID: accountID, modelID: modelID, channel: aistudio.Channel(channel), level: level,
+				})
+			}
+		}
+	}
+	registry.mu.RUnlock()
+	slices.SortFunc(entries, func(left, right permissionDeniedLevelEntry) int {
+		if order := strings.Compare(left.modelID, right.modelID); order != 0 {
+			return order
+		}
+		return strings.Compare(string(left.channel), string(right.channel))
+	})
+	return entries
+}
+
+// seedForbiddenLevelsOf 把迁入账户登记里保存的单模型 403 冷却档位种回 forbiddenTracker（规则同启动时的 seedForbiddenLevels：最近一次 403
+// 在 24 小时内或本档冷却还没到期的才种回），之后冷却到期再 403 时接着升档、不从第 1 档重新计。不写汇总行（档位数并进迁入的日志），
+// 返回种回的作用域数。冷却本身在 runtime-state.json 里，随账户目录载入即生效
+func (service *trackedService) seedForbiddenLevelsOf(accountID string, now time.Time) int {
+	if service == nil || service.permissionDenied == nil || service.forbidden == nil {
+		return 0
+	}
+	seeded := 0
+	for _, entry := range service.permissionDenied.levelEntriesOf(accountID) {
+		level := entry.level
+		if now.Sub(level.At) > forbiddenModelWindow && !now.Before(level.Until) {
+			continue
+		}
+		if service.forbidden.seed(entry.accountID, aistudio.ChannelCooldownScope(entry.channel, entry.modelID), level.Level, level.At, level.Until) {
+			seeded++
+		}
+	}
+	return seeded
 }

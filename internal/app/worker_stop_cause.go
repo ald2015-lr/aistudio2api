@@ -29,6 +29,8 @@ const (
 	workerStopDisable = "停用"
 	// workerStopDelete 为删除账户
 	workerStopDelete = "删除"
+	// workerStopMigrate 为多服务器迁出账户（见 cluster_accounts.go 的 detachAccounts）
+	workerStopMigrate = "迁出"
 	// workerStopLogin 为管理页浏览器登录前关闭账户的 Worker
 	workerStopLogin = "登录"
 	// workerStopReimport 为 Chrome 就地重新导入

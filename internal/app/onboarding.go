@@ -180,6 +180,10 @@ type accountOnboarder struct {
 	// restored 为最近一次重新上传后验证通过（已恢复）的账户与那次的时间（reauthWatchWindow 之内），noteForbidden 先在这里查：
 	// 它在生成请求的 403 路径上，不在这张表里的账户不取 mu（mu 在保存处理记录时持有，要整份编码并写盘）
 	restored sync.Map
+	// imported 为多服务器迁入、在源端队列里、还没进账户池的账户的排队状态（rename 之前导入，到载入成功时由 requeueImported 放进队列；载入
+	// 失败时一直留到目录扫描补完或再迁出）：与队列一样写进文件的 explicit/reauth（重启后 load 按它恢复），号池外迁出时随包导出。为 nil 时
+	// 按空处理（测试直接构造的实例），写入时再建
+	imported map[string]onboardImport
 }
 
 func defaultOnboardingPolicy() api.OnboardingPolicy {
@@ -306,6 +310,11 @@ func (onboarder *accountOnboarder) load() {
 
 // saveLocked 原子写入处理记录；调用方持有 mu。等待中的合并保存随之完成
 func (onboarder *accountOnboarder) saveLocked() {
+	_ = onboarder.saveLockedErr()
+}
+
+// saveLockedErr 为 saveLocked 的实现，另外返回写盘的错误（多服务器迁入时处理记录必须落盘，见 cluster_bundle.go）；调用方持有 mu
+func (onboarder *accountOnboarder) saveLockedErr() error {
 	onboarder.savePending = false
 	explicit := make(map[string]time.Time)
 	reauth := make(map[string]time.Time)
@@ -319,17 +328,28 @@ func (onboarder *accountOnboarder) saveLocked() {
 			}
 		}
 	}
+	// 迁入后还没进账户池的同样写进去（集群模式关闭时这张表为空，文件与原来逐字节相同）
+	for id, item := range onboarder.imported {
+		if _, queued := explicit[id]; !queued && !item.explicitAt.IsZero() {
+			explicit[id] = item.explicitAt
+		}
+		if _, queued := reauth[id]; !queued && !item.reauthAt.IsZero() {
+			reauth[id] = item.reauthAt
+		}
+	}
 	content, err := json.MarshalIndent(onboardFile{
 		Version: 1, Policy: onboarder.policy, Accounts: onboarder.records, Explicit: explicit, Reauth: reauth,
 	}, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
 	if err := writeFileAtomic(onboarder.path, content, 0o600); err != nil {
 		if onboarder.admin != nil && onboarder.admin.requests != nil {
 			onboarder.admin.requests.log("service", "WARN", "新账户自动处理记录保存失败 | "+err.Error())
 		}
+		return err
 	}
+	return nil
 }
 
 // scheduleSaveLocked 在 onboardingSaveDelay 后保存一次，期间的多次变化合并写入；调用方持有 mu
@@ -339,6 +359,23 @@ func (onboarder *accountOnboarder) scheduleSaveLocked() {
 	}
 	onboarder.savePending = true
 	time.AfterFunc(onboardingSaveDelay, onboarder.flush)
+}
+
+// flushErr 同 flush，另外返回写盘的错误（多服务器整批迁入时处理记录必须落盘，见 persistImportedRegistries）：没写成时重新排一次合并保存
+func (onboarder *accountOnboarder) flushErr() error {
+	if onboarder == nil {
+		return nil
+	}
+	onboarder.mu.Lock()
+	defer onboarder.mu.Unlock()
+	if !onboarder.savePending {
+		return nil
+	}
+	if err := onboarder.saveLockedErr(); err != nil {
+		onboarder.scheduleSaveLocked()
+		return err
+	}
+	return nil
 }
 
 // flush 写出等待合并保存的处理结果；生成服务停止与关闭时也调用。没有待保存的变化时什么都不做
@@ -698,8 +735,22 @@ func (onboarder *accountOnboarder) forgetMany(accountIDs []string) {
 	for _, accountID := range accountIDs {
 		delete(onboarder.records, accountID)
 		delete(onboarder.pending, accountID)
+		delete(onboarder.imported, accountID)
 	}
 	onboarder.saveLocked()
+	onboarder.mu.Unlock()
+}
+
+// forgetDeferred 与 forget 相同，只是合并几秒后写入（多服务器迁出的清理：整批迁出结束后由调用方各表写一次，见 flushAccountRegistries）
+func (onboarder *accountOnboarder) forgetDeferred(accountID string) {
+	if onboarder == nil || accountID == "" {
+		return
+	}
+	onboarder.mu.Lock()
+	delete(onboarder.records, accountID)
+	delete(onboarder.pending, accountID)
+	delete(onboarder.imported, accountID)
+	onboarder.scheduleSaveLocked()
 	onboarder.mu.Unlock()
 }
 
@@ -1220,4 +1271,130 @@ func (onboarder *accountOnboarder) updatePolicy(policy api.OnboardingPolicy) err
 	))
 	onboarder.signal()
 	return nil
+}
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// onboardBundleEntry 为账户包里一个账户的新账户处理状态：Record 为处理记录（没有时账户在源端还是新账户），Pending 为在源端队列里
+// （等待或正在处理），ExplicitAt、ReauthAt 为“处理现有停用账户”加入与换上新认证文件后加入的时间（见 onboardPending）
+type onboardBundleEntry struct {
+	Record     *onboardRecord `json:"record,omitempty"`
+	Pending    bool           `json:"pending,omitempty"`
+	ExplicitAt time.Time      `json:"explicit_at,omitzero"`
+	ReauthAt   time.Time      `json:"reauth_at,omitzero"`
+}
+
+// onboardImport 为迁入时导入的待处理状态：账户进账户池之后才放进队列（见 requeueImported），之前记在 accountOnboarder.imported 里
+type onboardImport struct {
+	pending              bool
+	explicitAt, reauthAt time.Time
+}
+
+// exportAccount 返回账户的处理记录与在队列里的状态编码后的条目；都没有时为 nil。迁出回调里调用（号池外迁出时账户不在队列，在源端队列里的
+// 排队状态取 imported）。只读
+func (onboarder *accountOnboarder) exportAccount(accountID string) (json.RawMessage, error) {
+	if onboarder == nil {
+		return nil, nil
+	}
+	onboarder.mu.Lock()
+	var entry onboardBundleEntry
+	if record, done := onboarder.records[accountID]; done {
+		entry.Record = &record
+	}
+	item := onboarder.pending[accountID]
+	if item == nil {
+		item = onboarder.processing[accountID]
+	}
+	if item != nil {
+		entry.Pending, entry.ExplicitAt, entry.ReauthAt = true, item.explicitAt, item.reauthAt
+	} else if held, ok := onboarder.imported[accountID]; ok && held.pending {
+		entry.Pending, entry.ExplicitAt, entry.ReauthAt = true, held.explicitAt, held.reauthAt
+	}
+	onboarder.mu.Unlock()
+	if entry.Record == nil && !entry.Pending {
+		return nil, nil
+	}
+	return json.Marshal(entry)
+}
+
+// importAccount 迁入账户的处理记录并立即写入文件（stageAccount 之后 flushErr，K6；写不进去时返回 registryWriteError）。返回待处理状态
+func (onboarder *accountOnboarder) importAccount(accountID string, raw json.RawMessage, now time.Time) (onboardImport, error) {
+	imported, err := onboarder.stageAccount(accountID, raw, now)
+	if err != nil {
+		return onboardImport{}, err
+	}
+	if err := onboarder.flushErr(); err != nil {
+		return onboardImport{}, &registryWriteError{err: err}
+	}
+	return imported, nil
+}
+
+// stageAccount 为 importAccount 的内存部分（rename 之前调用）：有记录时原样写进 records（重新上传后验证通过、还在 24 小时窗口内的同时恢复
+// restored，同 load），没有时删除本地同 ID 的记录（旧驻留留下的不复活；与源端一样是新账户，下次启动按新增处理）。不调用 enqueue、不放进
+// 队列：在源端队列里的记进 imported（与队列一样写进文件的 explicit/reauth，账户载入失败、等目录扫描补完期间重启或再迁出都不丢），由
+// requeueImported 在账户进账户池之后放进去（这时放进去，处理时账户还不在账户池会被丢掉）。合并几秒后写盘，多服务器整批迁入时由调用方在提交
+// 之前整批写一次（见 persistImportedRegistries）。返回待处理状态
+func (onboarder *accountOnboarder) stageAccount(accountID string, raw json.RawMessage, now time.Time) (onboardImport, error) {
+	if onboarder == nil {
+		return onboardImport{}, nil
+	}
+	var entry onboardBundleEntry
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &entry); err != nil {
+			return onboardImport{}, fmt.Errorf("新账户处理记录无法解析: %w", err)
+		}
+	}
+	imported := onboardImport{explicitAt: entry.ExplicitAt, reauthAt: entry.ReauthAt}
+	imported.pending = entry.Pending || !entry.ExplicitAt.IsZero() || !entry.ReauthAt.IsZero()
+	onboarder.mu.Lock()
+	defer onboarder.mu.Unlock()
+	delete(onboarder.pending, accountID)
+	if record := entry.Record; record != nil {
+		onboarder.records[accountID] = *record
+		if record.Source == onboardSourceReauth && record.Outcome == reauthRestored && now.Sub(record.At) <= reauthWatchWindow {
+			onboarder.restored.Store(accountID, record.At)
+		} else {
+			onboarder.restored.Delete(accountID)
+		}
+	} else {
+		delete(onboarder.records, accountID)
+		onboarder.restored.Delete(accountID)
+	}
+	if imported.pending {
+		if onboarder.imported == nil {
+			onboarder.imported = make(map[string]onboardImport)
+		}
+		onboarder.imported[accountID] = imported
+	} else {
+		delete(onboarder.imported, accountID)
+	}
+	onboarder.scheduleSaveLocked()
+	return imported, nil
+}
+
+// requeueImported 迁入的账户进账户池之后，把在源端队列里的放进队列（带“处理现有停用账户”与重新验证的时间，同 load 恢复的写法）并写入文件，
+// 同时从 imported 里去掉；不在源端队列里的什么也不做。不经 enqueue：已有处理记录的重新验证项（reauthAt）照样放进去
+func (onboarder *accountOnboarder) requeueImported(accountID string, imported onboardImport, now time.Time) {
+	if onboarder == nil {
+		return
+	}
+	onboarder.mu.Lock()
+	_, held := onboarder.imported[accountID]
+	delete(onboarder.imported, accountID)
+	if !imported.pending {
+		if held {
+			onboarder.scheduleSaveLocked()
+		}
+		onboarder.mu.Unlock()
+		return
+	}
+	if _, active := onboarder.processing[accountID]; !active {
+		onboarder.pending[accountID] = &onboardPending{queuedAt: now, explicitAt: imported.explicitAt, reauthAt: imported.reauthAt}
+		if !imported.explicitAt.IsZero() {
+			accountDisableNotes.noteExplicitRequest(imported.explicitAt)
+		}
+		onboarder.saveLocked()
+	}
+	onboarder.mu.Unlock()
+	onboarder.signal()
 }

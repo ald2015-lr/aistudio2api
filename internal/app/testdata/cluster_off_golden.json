@@ -1,0 +1,402 @@
+{
+  "phases": [
+    {
+      "name": "装配",
+      "logs": [
+        "INFO service 运行时装配 | 1/3 | 载入账户 [runtime.message]",
+        "INFO service 账户载入完成 | 账户=4 | 跳过=0 | 耗时=<时长> [runtime.message]",
+        "INFO service 运行时装配 | 2/3 | WAA 后端=go | 账户=4 [runtime.message]",
+        "INFO service 运行时装配 | 3/3 | 创建协议客户端 [runtime.message]",
+        "INFO service IP 池已更新 | 模式=静态 | 出口=http://127.0.0.1 | 端口=20001-20003（3 个） | 需要=18 | 固定分配=开启 [runtime.message]",
+        "INFO service IP 池固定分配已开启 | 端口=20001-20003（参与 3 个） | 账户=4 | 每端口=1-2 | 保留原端口=0 | 新分配=4 | 运行中不在固定端口的 Worker=0（关闭后改用固定端口；立即切换：停止服务后再启动） [runtime.message]",
+        "INFO auth 新账户自动处理已开启 | 现有 4 个账户记为基线不做改动，之后新增的账户将自动验证、通过后启用 [runtime.message]",
+        "INFO service 协议运行时就绪 | 账户=4 | 耗时=<时长> [runtime.message]"
+      ],
+      "fixed": "{\n  \"version\": 1,\n  \"since\": \"<时刻>\",\n  \"port_start\": 20001,\n  \"port_end\": 20003,\n  \"accounts\": {\n    \"golden-cluster-a@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-b@example.com\": {\n      \"port\": 20002,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-c@example.com\": {\n      \"port\": 20003,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-d@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    }\n  }\n}\n"
+    },
+    {
+      "name": "接口",
+      "http": [
+        {
+          "request": "GET /health",
+          "status": 200,
+          "header": [
+            "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, X-Goog-API-Key, Api-Key, Anthropic-Version, Anthropic-Beta",
+            "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Origin: *",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"status\":\"ok\"}\n"
+        },
+        {
+          "request": "GET /api/cluster/summary",
+          "status": 401,
+          "header": [
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"error\":{\"code\":\"admin_token_required\",\"message\":\"需要管理令牌：用启动日志中带 admin_token 参数的地址打开管理页面，或在请求头 X-Admin-Token 中携带 .admin-token 文件的内容\"}}\n"
+        },
+        {
+          "request": "GET /api/cluster/summary [管理令牌]",
+          "status": 404,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: text/plain; charset=utf-8",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "404 page not found\n"
+        },
+        {
+          "request": "PUT /api/cluster/settings [管理令牌] [Content-Type: application/json]",
+          "status": 404,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: text/plain; charset=utf-8",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "404 page not found\n"
+        },
+        {
+          "request": "POST /api/cluster/nodes [管理令牌] [Content-Type: application/json]",
+          "status": 404,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: text/plain; charset=utf-8",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "404 page not found\n"
+        },
+        {
+          "request": "GET /internal/cluster/v1/status",
+          "status": 401,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: text/html; charset=utf-8",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "<!doctype html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>需要管理令牌</title>\n<style>body{margin:0;background:#0d1117;color:#c9d1d9;font:15px/1.7 system-ui,sans-serif}main{max-width:640px;margin:12vh auto;padding:0 16px}\nh1{font-size:20px;color:#fff}code{background:#161b22;border:1px solid #30363d;border-radius:4px;padding:1px 6px}</style></head>\n<body><main>\n<h1>需要管理令牌</h1>\n<p>管理页面需要令牌才能打开。服务启动时会在日志中打印带令牌的地址（<code>/?admin_token=…</code>），用它打开一次后浏览器会记住登录。</p>\n<p>令牌保存在程序目录的 <code>.admin-token</code> 文件中；Linux 上也可以运行 <code>./start.sh status</code> 查看完整地址。设置 <code>ADMIN_PASSWORD</code> 后也可以用密码登录。</p>\n<h1 lang=\"en\">Admin token required</h1>\n<p lang=\"en\">Open the address with <code>?admin_token=…</code> printed in the startup log once; the browser then remembers the login. The token is stored in the <code>.admin-token</code> file next to the program.</p>\n</main></body></html>\n"
+        },
+        {
+          "request": "GET /internal/cluster/v1/status [X-Cluster-Token: golden-cluster-token]",
+          "status": 401,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: text/html; charset=utf-8",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "<!doctype html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>需要管理令牌</title>\n<style>body{margin:0;background:#0d1117;color:#c9d1d9;font:15px/1.7 system-ui,sans-serif}main{max-width:640px;margin:12vh auto;padding:0 16px}\nh1{font-size:20px;color:#fff}code{background:#161b22;border:1px solid #30363d;border-radius:4px;padding:1px 6px}</style></head>\n<body><main>\n<h1>需要管理令牌</h1>\n<p>管理页面需要令牌才能打开。服务启动时会在日志中打印带令牌的地址（<code>/?admin_token=…</code>），用它打开一次后浏览器会记住登录。</p>\n<p>令牌保存在程序目录的 <code>.admin-token</code> 文件中；Linux 上也可以运行 <code>./start.sh status</code> 查看完整地址。设置 <code>ADMIN_PASSWORD</code> 后也可以用密码登录。</p>\n<h1 lang=\"en\">Admin token required</h1>\n<p lang=\"en\">Open the address with <code>?admin_token=…</code> printed in the startup log once; the browser then remembers the login. The token is stored in the <code>.admin-token</code> file next to the program.</p>\n</main></body></html>\n"
+        },
+        {
+          "request": "POST /internal/cluster/v1/claim [Content-Type: application/json]",
+          "status": 401,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: text/html; charset=utf-8",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "<!doctype html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>需要管理令牌</title>\n<style>body{margin:0;background:#0d1117;color:#c9d1d9;font:15px/1.7 system-ui,sans-serif}main{max-width:640px;margin:12vh auto;padding:0 16px}\nh1{font-size:20px;color:#fff}code{background:#161b22;border:1px solid #30363d;border-radius:4px;padding:1px 6px}</style></head>\n<body><main>\n<h1>需要管理令牌</h1>\n<p>管理页面需要令牌才能打开。服务启动时会在日志中打印带令牌的地址（<code>/?admin_token=…</code>），用它打开一次后浏览器会记住登录。</p>\n<p>令牌保存在程序目录的 <code>.admin-token</code> 文件中；Linux 上也可以运行 <code>./start.sh status</code> 查看完整地址。设置 <code>ADMIN_PASSWORD</code> 后也可以用密码登录。</p>\n<h1 lang=\"en\">Admin token required</h1>\n<p lang=\"en\">Open the address with <code>?admin_token=…</code> printed in the startup log once; the browser then remembers the login. The token is stored in the <code>.admin-token</code> file next to the program.</p>\n</main></body></html>\n"
+        },
+        {
+          "request": "POST /internal/cluster/v1/claim [Content-Type: application/json] [X-Cluster-Token: golden-cluster-token]",
+          "status": 401,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: text/html; charset=utf-8",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "<!doctype html>\n<html lang=\"zh-CN\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>需要管理令牌</title>\n<style>body{margin:0;background:#0d1117;color:#c9d1d9;font:15px/1.7 system-ui,sans-serif}main{max-width:640px;margin:12vh auto;padding:0 16px}\nh1{font-size:20px;color:#fff}code{background:#161b22;border:1px solid #30363d;border-radius:4px;padding:1px 6px}</style></head>\n<body><main>\n<h1>需要管理令牌</h1>\n<p>管理页面需要令牌才能打开。服务启动时会在日志中打印带令牌的地址（<code>/?admin_token=…</code>），用它打开一次后浏览器会记住登录。</p>\n<p>令牌保存在程序目录的 <code>.admin-token</code> 文件中；Linux 上也可以运行 <code>./start.sh status</code> 查看完整地址。设置 <code>ADMIN_PASSWORD</code> 后也可以用密码登录。</p>\n<h1 lang=\"en\">Admin token required</h1>\n<p lang=\"en\">Open the address with <code>?admin_token=…</code> printed in the startup log once; the browser then remembers the login. The token is stored in the <code>.admin-token</code> file next to the program.</p>\n</main></body></html>\n"
+        },
+        {
+          "request": "GET /v1/models [API Key]",
+          "status": 200,
+          "header": [
+            "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, X-Goog-API-Key, Api-Key, Anthropic-Version, Anthropic-Beta",
+            "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Origin: *",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"data\":[],\"object\":\"list\"}\n"
+        },
+        {
+          "request": "GET /v1/models [API Key] [X-Cluster-Hop: 1] [X-Cluster-Token: golden-cluster-token]",
+          "status": 200,
+          "header": [
+            "Access-Control-Allow-Headers: Authorization, Content-Type, X-API-Key, X-Goog-API-Key, Api-Key, Anthropic-Version, Anthropic-Beta",
+            "Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Origin: *",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"data\":[],\"object\":\"list\"}\n"
+        },
+        {
+          "request": "GET /api/accounts [管理令牌]",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"accounts\":[{\"id\":\"golden-cluster-a@example.com\",\"label\":\"golden-cluster-a@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001},{\"id\":\"golden-cluster-b@example.com\",\"label\":\"golden-cluster-b@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20002\",\"proxy_pool_fixed_port\":20002},{\"id\":\"golden-cluster-c@example.com\",\"label\":\"golden-cluster-c@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20003\",\"proxy_pool_fixed_port\":20003},{\"id\":\"golden-cluster-d@example.com\",\"label\":\"golden-cluster-d@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001}]}\n"
+        },
+        {
+          "request": "GET /api/accounts [管理令牌] [X-Cluster-Node: n1]",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"accounts\":[{\"id\":\"golden-cluster-a@example.com\",\"label\":\"golden-cluster-a@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001},{\"id\":\"golden-cluster-b@example.com\",\"label\":\"golden-cluster-b@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20002\",\"proxy_pool_fixed_port\":20002},{\"id\":\"golden-cluster-c@example.com\",\"label\":\"golden-cluster-c@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20003\",\"proxy_pool_fixed_port\":20003},{\"id\":\"golden-cluster-d@example.com\",\"label\":\"golden-cluster-d@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001}]}\n"
+        },
+        {
+          "request": "GET /api/events?cluster_node=n1 [管理令牌] 第一条事件",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-cache",
+            "Connection: keep-alive",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: text/event-stream",
+            "Referrer-Policy: no-referrer",
+            "X-Accel-Buffering: no",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"data\":{\"accounts\":{\"auth_required\":0,\"busy\":0,\"cooldown\":0,\"org_disabled\":0,\"ready\":0,\"total\":4},\"active_requests\":0,\"drive\":{\"available\":0,\"unavailable\":0,\"unknown\":0},\"pro_accounts\":{\"auth_required\":0,\"busy\":0,\"cooldown\":0,\"org_disabled\":0,\"ready\":0,\"total\":0},\"pro_workers\":{\"dead\":0,\"draining\":0,\"max\":5,\"occupied\":0,\"retiring\":0,\"starting\":0,\"target\":0,\"unschedulable\":0,\"warm\":0,\"warm_limit\":2},\"proxy_pool\":{\"affinity_hits\":0,\"affinity_misses\":0,\"capacity\":18,\"cooling\":0,\"endpoint\":\"http://127.0.0.1\",\"external\":0,\"fixed\":{\"accounts\":4,\"auto\":{\"halted\":false,\"limit\":10,\"recent\":0,\"window_minutes\":30},\"max_per_port\":2,\"min_per_port\":1,\"mode\":\"static\",\"paused_accounts\":0,\"paused_ports\":0,\"ports\":3,\"since\":\"<时刻>\"},\"in_use\":0,\"leases\":0,\"mode\":\"static\",\"orphaned\":0,\"pinned_default\":0,\"port_end\":20003,\"port_start\":20001,\"relay_limit\":\"<上限>\",\"shared\":0,\"stale\":0,\"total\":3,\"unpooled\":0},\"ready\":false,\"running\":false,\"state\":\"STOPPED\",\"ultra_accounts\":{\"auth_required\":0,\"busy\":0,\"cooldown\":0,\"org_disabled\":0,\"ready\":0,\"total\":0},\"ultra_workers\":{\"dead\":0,\"draining\":0,\"max\":5,\"occupied\":0,\"retiring\":0,\"starting\":0,\"target\":0,\"unschedulable\":0,\"warm\":0,\"warm_limit\":2},\"workers\":{\"dead\":0,\"draining\":0,\"max\":10,\"occupied\":0,\"prewarm\":{\"active\":false,\"inflight\":0,\"launched\":0,\"loop_age_seconds\":0,\"round_seconds\":0},\"retiring\":0,\"starting\":0,\"target\":0,\"unschedulable\":0,\"warm\":0}},\"type\":\"status\"}"
+        }
+      ],
+      "logs": [
+        "INFO request 请求完成 [request.finished] {\"id\":\"<请求>\",\"state\":\"completed\",\"method\":\"GET\",\"path\":\"/v1/models\",\"status\":200,\"duration_ms\":\"<时长>\"}",
+        "INFO request 请求完成 [request.finished] {\"id\":\"<请求>\",\"state\":\"completed\",\"method\":\"GET\",\"path\":\"/v1/models\",\"status\":200,\"duration_ms\":\"<时长>\"}"
+      ],
+      "fixed": "{\n  \"version\": 1,\n  \"since\": \"<时刻>\",\n  \"port_start\": 20001,\n  \"port_end\": 20003,\n  \"accounts\": {\n    \"golden-cluster-a@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-b@example.com\": {\n      \"port\": 20002,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-c@example.com\": {\n      \"port\": 20003,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-d@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    }\n  }\n}\n"
+    },
+    {
+      "name": "保存设置",
+      "http": [
+        {
+          "request": "GET /api/config [管理令牌]",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"auth_states\":\"auth\",\"listen_addr\":\"127.0.0.1:2048\",\"proxy_api_key\":\"golden-api-key\",\"active_listen_addr\":\"127.0.0.1:2048\",\"active_proxy_api_key\":\"golden-api-key\",\"management_restart_required\":false,\"service_restart_required\":false,\"proxy\":\"\",\"init_timeout\":\"<时长>\",\"request_timeout\":\"<时长>\",\"first_event_timeout\":\"<时长>\",\"warm_worker_limit\":5,\"max_active_workers\":10,\"warm_startup_concurrency\":2,\"per_account_concurrency\":2,\"routing_strategy\":\"round-robin\",\"upstream_channels\":[\"playground\",\"build\"],\"temporary_chat\":false,\"ignore_client_seed\":false,\"repeat_prompt_nonce\":true,\"min_output_tokens\":60000,\"waa_backend\":\"go\",\"account_rpm_limit\":10,\"studio_key_delay\":30,\"downgrade_guard\":{\"enabled\":true,\"models\":[\"gemini-3.1-pro-preview\"],\"speed_threshold\":190,\"min_tokens\":150,\"min_window_ms\":2500,\"fuzzy_low\":160,\"fuzzy_high\":220,\"count_timeout_ms\":1500,\"fast_mode\":false,\"memory_minutes\":30,\"max_hold_ms\":0,\"reject_status\":400},\"ultra_exclusive\":true,\"ultra_include_pro\":false,\"ultra_warm_worker_limit\":2,\"ultra_max_active_workers\":5,\"pro_pool\":true,\"pro_warm_worker_limit\":2,\"pro_max_active_workers\":5,\"extra_pool\":false,\"extra_pool_mode\":\"share\",\"extra_pool_default_paid\":true,\"extra_pool_include_ultra\":false,\"extra_warm_worker_limit\":40,\"extra_max_active_workers\":50,\"ultra_only_models\":[\"gemini-4-carbon\"],\"paid_only_models\":[\"gemini-3.1-pro-preview\"],\"stream_data_heartbeat\":true,\"omni_ignore_system_prompt\":true,\"omni_image_binding\":true,\"abnormal_finish_error\":false,\"long_output_enabled\":true,\"long_output_max_tokens\":262144,\"stream_playground_models\":[],\"primary_models\":[],\"primary_queue_wait\":\"<时长>\",\"ultra_primary_models\":[\"gemini-4-argon\"],\"ultra_primary_queue_wait\":\"<时长>\",\"other_queue_wait\":\"<时长>\",\"overload_retry\":1,\"overload_pause\":\"<时长>\",\"model_fallbacks\":\"gemini-4-argon=gemini-4-carbon,gemini-4-carbon=gemini-4-argon\",\"model_fallback_scope\":\"ultra\",\"proxy_pool\":{\"mode\":\"static\",\"url\":\"http://127.0.0.1:20001\",\"port_start\":20001,\"port_end\":20003},\"proxy_pool_fixed\":true,\"proxy_pool_fixed_auto_replace\":10,\"media_output\":\"inline\",\"media_base_url\":\"\",\"media_retention\":\"7d\",\"media_max_size\":\"20GB\"}\n"
+        },
+        {
+          "request": "PUT /api/config [管理令牌] [Content-Type: application/json]",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"auth_states\":\"auth\",\"listen_addr\":\"127.0.0.1:2048\",\"proxy_api_key\":\"golden-api-key\",\"active_listen_addr\":\"127.0.0.1:2048\",\"active_proxy_api_key\":\"golden-api-key\",\"management_restart_required\":false,\"service_restart_required\":false,\"proxy\":\"\",\"init_timeout\":\"<时长>\",\"request_timeout\":\"<时长>\",\"first_event_timeout\":\"<时长>\",\"warm_worker_limit\":5,\"max_active_workers\":10,\"warm_startup_concurrency\":2,\"per_account_concurrency\":2,\"routing_strategy\":\"round-robin\",\"upstream_channels\":[\"playground\",\"build\"],\"temporary_chat\":false,\"ignore_client_seed\":false,\"repeat_prompt_nonce\":true,\"min_output_tokens\":60000,\"waa_backend\":\"go\",\"account_rpm_limit\":10,\"studio_key_delay\":30,\"downgrade_guard\":{\"enabled\":true,\"models\":[\"gemini-3.1-pro-preview\"],\"speed_threshold\":190,\"min_tokens\":150,\"min_window_ms\":2500,\"fuzzy_low\":160,\"fuzzy_high\":220,\"count_timeout_ms\":1500,\"fast_mode\":false,\"memory_minutes\":30,\"max_hold_ms\":0,\"reject_status\":400},\"ultra_exclusive\":true,\"ultra_include_pro\":false,\"ultra_warm_worker_limit\":2,\"ultra_max_active_workers\":5,\"pro_pool\":true,\"pro_warm_worker_limit\":2,\"pro_max_active_workers\":5,\"extra_pool\":false,\"extra_pool_mode\":\"share\",\"extra_pool_default_paid\":true,\"extra_pool_include_ultra\":false,\"extra_warm_worker_limit\":40,\"extra_max_active_workers\":50,\"ultra_only_models\":[\"gemini-4-carbon\"],\"paid_only_models\":[\"gemini-3.1-pro-preview\"],\"stream_data_heartbeat\":true,\"omni_ignore_system_prompt\":true,\"omni_image_binding\":true,\"abnormal_finish_error\":false,\"long_output_enabled\":true,\"long_output_max_tokens\":262144,\"stream_playground_models\":[],\"primary_models\":[],\"primary_queue_wait\":\"<时长>\",\"ultra_primary_models\":[\"gemini-4-argon\"],\"ultra_primary_queue_wait\":\"<时长>\",\"other_queue_wait\":\"<时长>\",\"overload_retry\":1,\"overload_pause\":\"<时长>\",\"model_fallbacks\":\"gemini-4-argon=gemini-4-carbon,gemini-4-carbon=gemini-4-argon\",\"model_fallback_scope\":\"ultra\",\"proxy_pool\":{\"mode\":\"static\",\"url\":\"http://127.0.0.1:20001\",\"port_start\":20001,\"port_end\":20003},\"proxy_pool_fixed\":true,\"proxy_pool_fixed_auto_replace\":10,\"media_output\":\"inline\",\"media_base_url\":\"\",\"media_retention\":\"7d\",\"media_max_size\":\"20GB\"}\n"
+        }
+      ],
+      "logs": [
+        "INFO service 服务配置已保存 [runtime.message]"
+      ],
+      "fixed": "{\n  \"version\": 1,\n  \"since\": \"<时刻>\",\n  \"port_start\": 20001,\n  \"port_end\": 20003,\n  \"accounts\": {\n    \"golden-cluster-a@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-b@example.com\": {\n      \"port\": 20002,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-c@example.com\": {\n      \"port\": 20003,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-d@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    }\n  }\n}\n"
+    },
+    {
+      "name": "导入新账户",
+      "http": [
+        {
+          "request": "GET /api/accounts [管理令牌]",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"accounts\":[{\"id\":\"golden-cluster-a@example.com\",\"label\":\"golden-cluster-a@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001},{\"id\":\"golden-cluster-b@example.com\",\"label\":\"golden-cluster-b@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20002\",\"proxy_pool_fixed_port\":20002},{\"id\":\"golden-cluster-c@example.com\",\"label\":\"golden-cluster-c@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20003\",\"proxy_pool_fixed_port\":20003},{\"id\":\"golden-cluster-d@example.com\",\"label\":\"golden-cluster-d@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001},{\"id\":\"golden-cluster-e@example.com\",\"label\":\"golden-cluster-e@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20002\",\"proxy_pool_fixed_port\":20002}]}\n"
+        }
+      ],
+      "logs": [
+        "INFO golden-cluster-e@example.com IP 池固定分配 | 端口=20002 | 来源=新增 | 该端口账户=2 [runtime.message]",
+        "INFO auth 自动导入账户 | 账户=golden-cluster-e@example.com | 账户是手动停用的，保持停用 [runtime.message]"
+      ],
+      "fixed": "{\n  \"version\": 1,\n  \"since\": \"<时刻>\",\n  \"port_start\": 20001,\n  \"port_end\": 20003,\n  \"accounts\": {\n    \"golden-cluster-a@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-b@example.com\": {\n      \"port\": 20002,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-c@example.com\": {\n      \"port\": 20003,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-d@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-e@example.com\": {\n      \"port\": 20002,\n      \"at\": \"<时刻>\",\n      \"source\": \"new\"\n    }\n  }\n}\n"
+    },
+    {
+      "name": "删除账户",
+      "http": [
+        {
+          "request": "DELETE /api/accounts/golden-cluster-b@example.com [管理令牌]",
+          "status": 204,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": ""
+        },
+        {
+          "request": "GET /api/accounts [管理令牌]",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"accounts\":[{\"id\":\"golden-cluster-a@example.com\",\"label\":\"golden-cluster-a@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001},{\"id\":\"golden-cluster-c@example.com\",\"label\":\"golden-cluster-c@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20003\",\"proxy_pool_fixed_port\":20003},{\"id\":\"golden-cluster-d@example.com\",\"label\":\"golden-cluster-d@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001},{\"id\":\"golden-cluster-e@example.com\",\"label\":\"golden-cluster-e@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20002\",\"proxy_pool_fixed_port\":20002}]}\n"
+        }
+      ],
+      "logs": [
+        "INFO golden-cluster-b@example.com IP 池固定分配已释放 | 端口=20002 | 原因=账户已删除 | 该端口账户=1 [runtime.message]",
+        "INFO auth 账户已删除 | 账户=golden-cluster-b@example.com [runtime.message]"
+      ],
+      "fixed": "{\n  \"version\": 1,\n  \"since\": \"<时刻>\",\n  \"port_start\": 20001,\n  \"port_end\": 20003,\n  \"accounts\": {\n    \"golden-cluster-a@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-c@example.com\": {\n      \"port\": 20003,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-d@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-e@example.com\": {\n      \"port\": 20002,\n      \"at\": \"<时刻>\",\n      \"source\": \"new\"\n    }\n  }\n}\n"
+    },
+    {
+      "name": "停止再启动",
+      "http": [
+        {
+          "request": "POST /api/control/stop [管理令牌]",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"state\":\"STOPPED\",\"running\":false,\"ready\":false,\"version\":\"<版本>\",\"active_requests\":0,\"accounts\":{\"total\":4,\"ready\":0,\"busy\":0,\"cooldown\":0,\"auth_required\":0,\"org_disabled\":0},\"workers\":{\"warm\":0,\"starting\":0,\"target\":0,\"max\":10,\"occupied\":0,\"dead\":0,\"draining\":0,\"retiring\":0,\"prewarm\":{\"active\":false,\"inflight\":0,\"launched\":0,\"round_seconds\":0,\"loop_age_seconds\":0},\"unschedulable\":0},\"ultra_accounts\":{\"total\":0,\"ready\":0,\"busy\":0,\"cooldown\":0,\"auth_required\":0,\"org_disabled\":0},\"ultra_workers\":{\"warm\":0,\"starting\":0,\"occupied\":0,\"dead\":0,\"draining\":0,\"retiring\":0,\"unschedulable\":0,\"target\":0,\"warm_limit\":2,\"max\":5},\"pro_accounts\":{\"total\":0,\"ready\":0,\"busy\":0,\"cooldown\":0,\"auth_required\":0,\"org_disabled\":0},\"pro_workers\":{\"warm\":0,\"starting\":0,\"occupied\":0,\"dead\":0,\"draining\":0,\"retiring\":0,\"unschedulable\":0,\"target\":0,\"warm_limit\":2,\"max\":5},\"proxy_pool\":{\"mode\":\"static\",\"endpoint\":\"http://127.0.0.1\",\"port_start\":20001,\"port_end\":20003,\"total\":3,\"in_use\":0,\"leases\":0,\"capacity\":18,\"shared\":0,\"cooling\":0,\"external\":0,\"stale\":0,\"unpooled\":0,\"orphaned\":0,\"pinned_default\":0,\"affinity_hits\":0,\"affinity_misses\":0,\"relay_limit\":\"<上限>\",\"fixed\":{\"mode\":\"static\",\"since\":\"<时刻>\",\"ports\":3,\"accounts\":4,\"min_per_port\":1,\"max_per_port\":2,\"paused_ports\":0,\"paused_accounts\":0,\"auto\":{\"limit\":10,\"window_minutes\":30,\"recent\":0,\"halted\":false}}},\"drive\":{\"available\":0,\"unavailable\":0,\"unknown\":0},\"time\":\"<时刻>\"}\n"
+        },
+        {
+          "request": "POST /api/control/start [管理令牌]",
+          "status": 400,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"error\":{\"code\":\"account_required\",\"message\":\"请先启用一个可用账户\"}}\n"
+        },
+        {
+          "request": "GET /api/accounts [管理令牌]",
+          "status": 200,
+          "header": [
+            "Cache-Control: no-store",
+            "Content-Security-Policy: frame-ancestors 'none'",
+            "Content-Type: application/json",
+            "Referrer-Policy: no-referrer",
+            "X-Content-Type-Options: nosniff",
+            "X-Frame-Options: DENY"
+          ],
+          "body": "{\"accounts\":[{\"id\":\"golden-cluster-a@example.com\",\"label\":\"golden-cluster-a@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001},{\"id\":\"golden-cluster-c@example.com\",\"label\":\"golden-cluster-c@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20003\",\"proxy_pool_fixed_port\":20003},{\"id\":\"golden-cluster-d@example.com\",\"label\":\"golden-cluster-d@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20001\",\"proxy_pool_fixed_port\":20001},{\"id\":\"golden-cluster-e@example.com\",\"label\":\"golden-cluster-e@example.com\",\"enabled\":false,\"state\":\"disabled\",\"proxy\":\"\",\"locale\":\"en-US\",\"timezone\":\"UTC\",\"models\":[],\"benefit_tier\":\"Free\",\"message\":\"停用原因：金样：手动停用（<时刻>）\",\"benefit_tier_known\":false,\"pool\":\"normal\",\"proxy_pool_slot\":\"20002\",\"proxy_pool_fixed_port\":20002}]}\n"
+        }
+      ],
+      "logs": [
+        "INFO service 生成服务停止 | Worker=0 [runtime.message]",
+        "INFO service 生成服务已处于停止状态 [runtime.message]",
+        "INFO service 生成服务停止 | Worker=0 [runtime.message]",
+        "INFO service 生成服务已处于停止状态 [runtime.message]",
+        "INFO service 运行时装配 | 1/3 | 载入账户 [runtime.message]",
+        "INFO service 账户载入完成 | 账户=4 | 跳过=0 | 耗时=<时长> [runtime.message]",
+        "INFO service 运行时装配 | 2/3 | WAA 后端=go | 账户=4 [runtime.message]",
+        "INFO service 运行时装配 | 3/3 | 创建协议客户端 [runtime.message]",
+        "INFO service IP 池固定分配已开启（沿用分配表） | 端口=20001-20003（参与 3 个） | 账户=4 | 新分配=0 | 释放=0 | 段外重分=0 | 每端口=1-2 | 运行中不在固定端口的 Worker=0 [runtime.message]",
+        "INFO service 协议运行时就绪 | 账户=4 | 耗时=<时长> [runtime.message]",
+        "INFO service 生成服务启动 | 1/2 | 准备模型目录 | 缓存=0 | 来自磁盘=0 | 待同步=0 | 过期=0 | 不一致=0 | 疑似失效=0 [runtime.message]",
+        "ERROR service 生成服务启动失败 | 耗时=<时长> | 错误=没有符合条件的 AI Studio 账户 [runtime.message]"
+      ],
+      "fixed": "{\n  \"version\": 1,\n  \"since\": \"<时刻>\",\n  \"port_start\": 20001,\n  \"port_end\": 20003,\n  \"accounts\": {\n    \"golden-cluster-a@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-c@example.com\": {\n      \"port\": 20003,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-d@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-e@example.com\": {\n      \"port\": 20002,\n      \"at\": \"<时刻>\",\n      \"source\": \"new\"\n    }\n  }\n}\n"
+    },
+    {
+      "name": "关闭",
+      "logs": [],
+      "fixed": "{\n  \"version\": 1,\n  \"since\": \"<时刻>\",\n  \"port_start\": 20001,\n  \"port_end\": 20003,\n  \"accounts\": {\n    \"golden-cluster-a@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-c@example.com\": {\n      \"port\": 20003,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-d@example.com\": {\n      \"port\": 20001,\n      \"at\": \"<时刻>\",\n      \"source\": \"balance\"\n    },\n    \"golden-cluster-e@example.com\": {\n      \"port\": 20002,\n      \"at\": \"<时刻>\",\n      \"source\": \"new\"\n    }\n  }\n}\n"
+    }
+  ],
+  "env": "AISTUDIO_AUTH_STATES=auth\nLISTEN_ADDR=127.0.0.1:2048\nPROXY_API_KEY=golden-api-key\nPROXY=\nPROXY_POOL_MODE=static\nPROXY_POOL_URL=http://127.0.0.1:20001\nPROXY_POOL_PORT_START=20001\nPROXY_POOL_PORT_END=20003\nPROXY_POOL_FIXED=true\nPROXY_POOL_FIXED_AUTO_REPLACE=10\nINIT_TIMEOUT=2m0s\nREQUEST_TIMEOUT=5m0s\nFIRST_EVENT_TIMEOUT=0s\nSTREAM_DATA_HEARTBEAT=true\nWARM_WORKER_LIMIT=5\nMAX_ACTIVE_WORKERS=10\nULTRA_EXCLUSIVE=true\nULTRA_INCLUDE_PRO=false\nPRO_POOL=true\nULTRA_ONLY_MODELS=gemini-4-carbon\nPAID_ONLY_MODELS=gemini-3.1-pro-preview\nULTRA_WARM_WORKER_LIMIT=2\nULTRA_MAX_ACTIVE_WORKERS=5\nPRO_WARM_WORKER_LIMIT=2\nPRO_MAX_ACTIVE_WORKERS=5\nEXTRA_POOL=false\nEXTRA_POOL_MODE=share\nEXTRA_POOL_DEFAULT_PAID=true\nEXTRA_POOL_INCLUDE_ULTRA=false\nEXTRA_WARM_WORKER_LIMIT=40\nEXTRA_MAX_ACTIVE_WORKERS=50\nWARM_STARTUP_CONCURRENCY=2\nPER_ACCOUNT_CONCURRENCY=2\nACCOUNT_RPM_LIMIT=10\nSTUDIO_KEY_DELAY=30\nROUTING_STRATEGY=round-robin\nUPSTREAM_CHANNELS=playground,build\nSTREAM_PLAYGROUND_MODELS=\nPRIMARY_MODELS=\nPRIMARY_QUEUE_WAIT=10s\nULTRA_PRIMARY_MODELS=gemini-4-argon\nULTRA_PRIMARY_QUEUE_WAIT=10s\nOTHER_QUEUE_WAIT=30s\nOVERLOAD_RETRY=1\nOVERLOAD_PAUSE=15s\nMODEL_FALLBACKS=gemini-4-argon=gemini-4-carbon,gemini-4-carbon=gemini-4-argon\nMODEL_FALLBACK_SCOPE=ultra\nTEMPORARY_CHAT=false\nIGNORE_CLIENT_SEED=false\nREPEAT_PROMPT_NONCE=true\nABNORMAL_FINISH_ERROR=false\nMIN_OUTPUT_TOKENS=60000\nLONG_OUTPUT_ENABLED=true\nLONG_OUTPUT_MAX_TOKENS=262144\nDOWNGRADE_GUARD=true\nDOWNGRADE_GUARD_MODELS=gemini-3.1-pro-preview\nDOWNGRADE_SPEED_THRESHOLD=190\nDOWNGRADE_MIN_TOKENS=150\nDOWNGRADE_MIN_WINDOW_MS=2500\nDOWNGRADE_FUZZY_LOW=160\nDOWNGRADE_FUZZY_HIGH=220\nDOWNGRADE_COUNT_TIMEOUT_MS=1500\nDOWNGRADE_FAST_MODE=false\nDOWNGRADE_MAX_HOLD_MS=0\nDOWNGRADE_MEMORY_MINUTES=30\nDOWNGRADE_REJECT_STATUS=400\nWAA_BACKEND=go\nMEDIA_OUTPUT=inline\nMEDIA_BASE_URL=\nMEDIA_RETENTION=7d\nMEDIA_MAX_SIZE=20GB\nOMNI_IGNORE_SYSTEM_PROMPT=true\nOMNI_IMAGE_BINDING=true\nAUTO_START=false\nREQUEST_BODY_LOG=false\nADMIN_PASSWORD=\n",
+  "files": [
+    ".env 0600",
+    "auth/ 0700",
+    "auth/.disable-reasons.json 0600",
+    "auth/.leases/ 0700",
+    "auth/.leases/golden-cluster-b@example.com.lock 0600",
+    "auth/.leases/golden-cluster-b@example.com.runtime.lock 0600",
+    "auth/.leases/golden-cluster-e@example.com.lock 0600",
+    "auth/.leases/golden-cluster-e@example.com.runtime.lock 0600",
+    "auth/.onboarding.json 0600",
+    "auth/golden-cluster-a@example.com/ 0700",
+    "auth/golden-cluster-a@example.com/account.json 0600",
+    "auth/golden-cluster-a@example.com/storage-state.json 0600",
+    "auth/golden-cluster-c@example.com/ 0700",
+    "auth/golden-cluster-c@example.com/account.json 0600",
+    "auth/golden-cluster-c@example.com/storage-state.json 0600",
+    "auth/golden-cluster-d@example.com/ 0700",
+    "auth/golden-cluster-d@example.com/account.json 0600",
+    "auth/golden-cluster-d@example.com/storage-state.json 0600",
+    "auth/golden-cluster-e@example.com/ 0700",
+    "auth/golden-cluster-e@example.com/account.json 0600",
+    "auth/golden-cluster-e@example.com/storage-state.json 0600",
+    "runtime/ 0700",
+    "runtime/model-catalogs/ 0700",
+    "runtime/model-catalogs/auth-files.json 0600",
+    "runtime/proxy-pool-fixed.json 0600"
+  ]
+}

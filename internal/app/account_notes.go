@@ -272,12 +272,18 @@ func (store *disableNotes) scheduleSaveLocked() {
 // 持有 mu 时只复制一份记录，编码与写入在 mu 之外进行：记录上万条时编码要几十毫秒，原先全程持有 mu，
 // 管理页构建账户列表（每个停用账户查一次原因）与停用、启用都要等它；writeMu 一直持有到写完，较旧的快照不会最后落盘
 func (store *disableNotes) flush() {
+	_ = store.flushErr()
+}
+
+// flushErr 为 flush 的实现，另外返回写盘的错误（没有待保存的变化时为 nil；失败时照样记 WARN、保留待保存标记）：多服务器迁入时手动停用的
+// 记录必须落盘，见 cluster_bundle.go
+func (store *disableNotes) flushErr() error {
 	store.writeMu.Lock()
 	defer store.writeMu.Unlock()
 	store.mu.Lock()
 	if !store.dirty || store.path == "" {
 		store.mu.Unlock()
-		return
+		return nil
 	}
 	store.dirty = false
 	path, backup := store.path, store.backupPending
@@ -295,7 +301,7 @@ func (store *disableNotes) flush() {
 		err = writeFileAtomic(path, append(data, '\n'), 0o600)
 	}
 	if err == nil {
-		return
+		return nil
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
@@ -304,6 +310,7 @@ func (store *disableNotes) flush() {
 		"停用记录保存失败，手动停用的账户重启后可能被按默认启用；下一次保存或关闭时重试 | 文件=%s | 错误=%s",
 		path, strings.TrimSpace(err.Error()),
 	))
+	return err
 }
 
 // backupUnreadable 改写读不出来的停用记录文件之前，用硬链接另存原文件（读不出来的文件也能保留），供人工恢复其中的记录；
@@ -328,4 +335,54 @@ func (store *disableNotes) logLocked(level string, message string) {
 	if store.requests != nil {
 		store.requests.log("auth", level, message)
 	}
+}
+
+// ---- 集群迁移：按账户导出与导入（见 cluster_bundle.go） ----
+
+// exportAccount 返回账户的停用原因编码后的条目（原因、时间与是否自动停用，原样）；没有记录时为 nil。迁出回调里调用。只读
+func (store *disableNotes) exportAccount(accountID string) (json.RawMessage, error) {
+	store.mu.Lock()
+	note, exists := store.notes[accountID]
+	store.mu.Unlock()
+	if !exists {
+		return nil, nil
+	}
+	return json.Marshal(note)
+}
+
+// importAccount 迁入账户的停用原因（见 stageAccount）：手动停用的立即写入文件再返回（这条记录丢了，停用的账户重启后会按默认启用，同 set；
+// 写不进去时返回 registryWriteError），其余合并几秒后写入
+func (store *disableNotes) importAccount(accountID string, raw json.RawMessage) error {
+	manual, err := store.stageAccount(accountID, raw)
+	if err != nil || !manual {
+		return err
+	}
+	if err := store.flushErr(); err != nil {
+		return &registryWriteError{err: err}
+	}
+	return nil
+}
+
+// stageAccount 为 importAccount 的内存部分（rename 与载入之前调用：载入时按它判断是否保持停用，见 enableUnmarkedAccounts，K7；包为准、
+// 整体替换）：raw 为空时删除本地同 ID 的记录，否则原样替换（时间不改成现在），都合并几秒后写入（多服务器整批迁入时由调用方在提交之前整批
+// 写一次，见 persistImportedRegistries）。manual 为导入的是手动停用的记录（必须落盘）
+func (store *disableNotes) stageAccount(accountID string, raw json.RawMessage) (manual bool, err error) {
+	var note *disableNote
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &note); err != nil {
+			return false, fmt.Errorf("停用原因无法解析: %w", err)
+		}
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if note == nil {
+		if _, exists := store.notes[accountID]; exists {
+			delete(store.notes, accountID)
+			store.scheduleSaveLocked()
+		}
+		return false, nil
+	}
+	store.notes[accountID] = *note
+	store.scheduleSaveLocked()
+	return !note.Auto, nil
 }

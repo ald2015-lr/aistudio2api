@@ -133,6 +133,14 @@ func (watcher *accountWatcher) scan(ctx context.Context) {
 		if _, exists := known[id]; exists || !accountFilesSettled(directory, now) {
 			continue
 		}
+		// 多服务器的入口守卫（见 cluster_entry_guard.go）：集群模式关闭时为 nil，照常载入
+		if gate := watcher.admin.clusterGate(); gate != nil {
+			admitted, attached := watcher.admitClusterDirectory(ctx, gate, id, directory, now)
+			changed = changed || attached
+			if !admitted {
+				continue
+			}
+		}
 		account, err := watcher.admin.store.LoadDirectory(directory)
 		if err != nil {
 			watcher.reportImportFailure(directory, err)
