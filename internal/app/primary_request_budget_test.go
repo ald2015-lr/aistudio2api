@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -425,50 +426,58 @@ func (upstream *retryQueueUpstream) Generate(ctx context.Context, request aistud
 }
 
 // TestRetryKeepsQueuePosition 换号重试按请求到达的先后排回队列：R 先到、第一次尝试 403 时 N1-N3 已在排队，R 的重试排在它们前面，
-// 先取得空出的账号。原先重试排到队尾，主用模型的截止时间却照常从请求开始计，最早到的 R 反而 429，按到达顺序四个请求都来得及
+// 先取得空出的账号。原先重试排到队尾，主用模型的截止时间却照常从请求开始计，最早到的 R 反而 429，按到达顺序四个请求都来得及。
+// 整个过程在 synctest 气泡里按假时钟走：时间只在气泡里的协程都阻塞时前进，N1-N3 在 350ms 排队、R 在 600ms 403 后排回、700ms 放出
+// 账号、每个请求占用 300ms 都落在确定的时刻，N3 的余量（取得账号 1.6s，截止 1.85s）不受机器负载影响；放出账号时其余请求都已回到等待，
+// 唤醒的只有队首。原先按墙钟计，负载高时调度延迟累计超过这 250ms，N3 偶发排队超限 429
 func TestRetryKeepsQueuePosition(t *testing.T) {
-	upstream := &retryQueueUpstream{}
-	service, pool := primaryBusyService(t, upstream, forbiddenBad, forbiddenGood)
-	service.setPrimaryModels([]string{testRuntimeModel}, 1500*time.Millisecond)
-	releaseGood := holdLease(t, pool, forbiddenGood)
-	startedAt := time.Now()
-	type result struct {
-		name string
-		err  error
-		at   time.Duration
-	}
-	results := make(chan result, 4)
-	run := func(name string) {
-		_, err, _ := runPrimaryRequest(t, service, "req-"+name)
-		results <- result{name: name, err: err, at: time.Since(startedAt)}
-	}
-	go run("R")
-	if !waitUntil(2*time.Second, func() bool { return len(upstream.called()) == 1 }) {
-		t.Fatal("R 应先取得 forbiddenBad")
-	}
-	time.Sleep(time.Until(startedAt.Add(350 * time.Millisecond)))
-	for index, name := range []string{"N1", "N2", "N3"} {
-		go run(name)
-		if !waitUntil(2*time.Second, func() bool { return dispatchWaiters(service) == index+1 }) {
-			t.Fatalf("%s 应排队", name)
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &retryQueueUpstream{}
+		service, pool := primaryBusyService(t, upstream, forbiddenBad, forbiddenGood)
+		service.setPrimaryModels([]string{testRuntimeModel}, 1500*time.Millisecond)
+		releaseGood := holdLease(t, pool, forbiddenGood)
+		startedAt := time.Now()
+		type result struct {
+			name string
+			err  error
+			at   time.Duration
 		}
-	}
-	if !waitUntil(2*time.Second, func() bool { return dispatchWaiters(service) == 4 }) {
-		t.Fatal("R 的换号重试应排队")
-	}
-	time.Sleep(time.Until(startedAt.Add(700 * time.Millisecond)))
-	releaseGood()
-	finished := make(map[string]time.Duration, 4)
-	for range 4 {
-		got := <-results
-		if got.err != nil {
-			t.Errorf("%s 在 %s 失败：%v", got.name, got.at.Round(time.Millisecond), got.err)
+		results := make(chan result, 4)
+		run := func(name string) {
+			_, err, _ := runPrimaryRequest(t, service, "req-"+name)
+			results <- result{name: name, err: err, at: time.Since(startedAt)}
 		}
-		finished[got.name] = got.at
-	}
-	for _, name := range []string{"N1", "N2", "N3"} {
-		if finished["R"] >= finished[name] {
-			t.Fatalf("先到的 R 应先完成：%v", finished)
+		go run("R")
+		synctest.Wait()
+		if len(upstream.called()) != 1 {
+			t.Fatal("R 应先取得 forbiddenBad")
 		}
-	}
+		time.Sleep(time.Until(startedAt.Add(350 * time.Millisecond)))
+		for index, name := range []string{"N1", "N2", "N3"} {
+			go run(name)
+			synctest.Wait()
+			if waiters := dispatchWaiters(service); waiters != index+1 {
+				t.Fatalf("%s 应排队，等待队列 %d 个", name, waiters)
+			}
+		}
+		// R 的第一次尝试 600ms 时 403，换号重试排回队列
+		time.Sleep(time.Until(startedAt.Add(700 * time.Millisecond)))
+		if waiters := dispatchWaiters(service); waiters != 4 {
+			t.Fatalf("R 的换号重试应排队，等待队列 %d 个", waiters)
+		}
+		releaseGood()
+		finished := make(map[string]time.Duration, 4)
+		for range 4 {
+			got := <-results
+			if got.err != nil {
+				t.Errorf("%s 在 %s 失败：%v", got.name, got.at.Round(time.Millisecond), got.err)
+			}
+			finished[got.name] = got.at
+		}
+		for _, name := range []string{"N1", "N2", "N3"} {
+			if finished["R"] >= finished[name] {
+				t.Fatalf("先到的 R 应先完成：%v", finished)
+			}
+		}
+	})
 }

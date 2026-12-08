@@ -406,14 +406,17 @@ func TestExtraStopClearsView(t *testing.T) {
 }
 
 // TestExtraPrewarmAfterMain keepWarmPass 的补充池预热排在主分区补齐预热之后（I8）：主分区低于常驻数、这一轮发起主预热时，
-// 补充池这一轮最多发起 1 个冷启动（按主预热在运行计），不按主预热不在运行给 max(1, WSC−1)
+// 补充池这一轮最多发起 1 个冷启动（按主预热在运行计），不按主预热不在运行给 max(1, WSC−1)。
+// 补充池成员用 Pro 账户、Pro 分区常驻数为 0（主预热不启动它们），普通分区只有给主预热补齐的账户，两边不抢同一批账户。原先成员是
+// 普通账户，主预热的 fillWarm 协程可能先把三个成员都开始启动（补充池跳过启动中的账户，这一轮没有可启动的成员），或补充池挑中的成员
+// 在 ensureWorker 里输给主预热（已在启动，立即结束），读到的补充池在途数为 0，偶发“补充池这一轮应发起 1 个冷启动”
 func TestExtraPrewarmAfterMain(t *testing.T) {
 	members := []string{"after-main-m1@example.com", "after-main-m2@example.com", "after-main-m3@example.com"}
 	spares := []string{"after-main-s1@example.com", "after-main-s2@example.com", "after-main-s3@example.com"}
-	env := newExtraEnv(t, append(slices.Clone(members), spares...), nil, 3, 4, 0, 1, 3, 3)
+	env := newExtraEnv(t, spares, members, 3, 4, 0, 1, 3, 3)
 	env.manager.warmConcurrency.Store(3)
 	env.manager.startupSlots.resized()
-	env.member(t, aistudio.BenefitTierFree, members...)
+	env.member(t, aistudio.BenefitTierPro, members...)
 	gate := make(chan struct{})
 	env.mu.Lock()
 	env.gate = gate

@@ -399,6 +399,9 @@ type accountWorkerManager struct {
 	dispatch        *dispatchQueue
 	victimMu        sync.Mutex
 	victims         map[string]struct{}
+	// poolChangesForwarded 只给包内测试：forwardPoolChanges 每转发完一次账户池变化（唤醒各队首与淘汰循环之后、等下一次变化之前）调用，
+	// 生产为空
+	poolChangesForwarded atomic.Pointer[func()]
 	// retirements 为账号进入长时间冷却、等待空闲后淘汰的驻留 Worker（见 worker_retire.go），retirePending 为其数量的无锁镜像；
 	// retireWake 唤醒淘汰循环（容量 1，重复唤醒合并）；afterRetire 在淘汰成功后补齐预热，由生成服务按运行状态设置
 	retireMu      sync.Mutex
@@ -838,16 +841,22 @@ func (manager *accountWorkerManager) reserveReapVictim(partition aistudio.PoolSc
 	return victim
 }
 
-// forwardPoolChanges 在账户池租约或状态变化后唤醒排队请求，并让待淘汰的冷却 Worker 在租约释放后被关闭
+// forwardPoolChanges 在账户池租约或状态变化后唤醒排队请求，并让待淘汰的冷却 Worker 在租约释放后被关闭。
+// 先取下一次变化的通道再唤醒：原先唤醒之后才取，唤醒到取通道之间发生的变化（紧接着另一个请求释放租约等）关掉的是还没取的那个通道，
+// 取到的已是新通道，这次变化就丢了；队首已按上一次变化复查过、回去等待，空出的账号要等兜底复查（1s）才被看到
 func (manager *accountWorkerManager) forwardPoolChanges() {
+	changed := manager.pool.Changed()
 	for {
-		changed := manager.pool.Changed()
 		select {
 		case <-manager.lifecycle.Done():
 			return
 		case <-changed:
-			manager.dispatch.wakeHeads()
-			manager.wakeRetire()
+		}
+		changed = manager.pool.Changed()
+		manager.dispatch.wakeHeads()
+		manager.wakeRetire()
+		if hook := manager.poolChangesForwarded.Load(); hook != nil {
+			(*hook)()
 		}
 	}
 }
