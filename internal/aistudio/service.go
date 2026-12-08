@@ -110,11 +110,16 @@ func NewWorkerProtectedTransport(options WorkerProtectedTransportOptions) (*Work
 
 // DoProtected 写入 fresh proof 后通过 Camoufox 发送 GenerateContent 或 Build 代理请求
 func (t *WorkerProtectedTransport) DoProtected(ctx context.Context, request GenerateRequest, rpc RPCRequest) (*RPCResponse, error) {
-	prompt, err := bindingPrompt(request)
+	// Build 代理请求的 binding 只从代理请求体算出（buildBindingPrompt），其余按 bindingPrompt。原先先对所有请求算一次 bindingPrompt，
+	// Build 请求再用请求体的结果（连同错误）整个覆盖：那一次是白算，改成二选一后两种请求得到的原文、proof 字段与错误都与原先相同
+	var prompt string
+	var err error
 	proofField := 5
 	if rpc.Method == buildProxyStreamedMethod || rpc.Method == buildProxyUnaryMethod {
 		prompt, err = buildBindingPrompt(rpc.Body)
 		proofField = buildProofField
+	} else {
+		prompt, err = bindingPrompt(request)
 	}
 	if err != nil {
 		return nil, err
@@ -240,27 +245,63 @@ func (t *WorkerProtectedTransport) doPrepared(
 	return response, nil
 }
 
+// bindingPrompt 返回交给 WAA 算 proof 的原文（组成规则不能改，差一个字节带图请求就会被官网拒绝）：各轮先经 attachYouTubeMedia
+// （与请求编码同一个函数），所有 Part 按顺序以单个空格连接，文本为原文，inline data 为原字节的 base64.StdEncoding，file 为 file ID，
+// 其余为空串；没有任何轮时按 ErrInvalidArgument 报错。
+//
+// 两遍写法：第一遍每轮只调一次 attachYouTubeMedia、存下结果并累计总长度，第二遍一次 Grow 到准确长度后按顺序写入，内联数据经
+// base64.NewEncoder 直接写进同一个 Builder。原先每张内联图片先 EncodeToString 成独立字符串（编码缓冲与转成字符串各一份），
+// 再由 strings.Join 整体复制一遍，4 MB 的图片约多分配 11 MB。结果与原先的写法逐字节相同（见 binding_prompt_test.go 的差分测试）
 func bindingPrompt(request GenerateRequest) (string, error) {
 	if len(request.Contents) == 0 {
 		return "", fmt.Errorf("%w: GenerateContent contents 不能为空", ErrInvalidArgument)
 	}
-	values := make([]string, 0)
-	for _, content := range request.Contents {
-		content = attachYouTubeMedia(content)
-		for _, part := range content.Parts {
+	turns := make([][]Part, len(request.Contents))
+	size, count := 0, 0
+	for index, content := range request.Contents {
+		parts := attachYouTubeMedia(content).Parts
+		turns[index] = parts
+		count += len(parts)
+		for partIndex := range parts {
+			part := &parts[partIndex]
 			switch {
 			case part.Text != "":
-				values = append(values, part.Text)
+				size += len(part.Text)
 			case part.InlineData != nil:
-				values = append(values, base64.StdEncoding.EncodeToString(part.InlineData.Data))
+				size += base64.StdEncoding.EncodedLen(len(part.InlineData.Data))
 			case part.File != nil:
-				values = append(values, part.File.ID)
-			default:
-				values = append(values, "")
+				size += len(part.File.ID)
 			}
 		}
 	}
-	return strings.Join(values, " "), nil
+	if count == 0 {
+		return "", nil
+	}
+	var binding strings.Builder
+	// 各 Part 的长度加上 count-1 个分隔空格
+	binding.Grow(size + count - 1)
+	first := true
+	for _, parts := range turns {
+		for partIndex := range parts {
+			part := &parts[partIndex]
+			if !first {
+				binding.WriteByte(' ')
+			}
+			first = false
+			switch {
+			case part.Text != "":
+				binding.WriteString(part.Text)
+			case part.InlineData != nil:
+				// 写进 strings.Builder 不会出错；Close 写出末尾不足 3 字节的一组与补齐的 =
+				encoder := base64.NewEncoder(base64.StdEncoding, &binding)
+				_, _ = encoder.Write(part.InlineData.Data)
+				_ = encoder.Close()
+			case part.File != nil:
+				binding.WriteString(part.File.ID)
+			}
+		}
+	}
+	return binding.String(), nil
 }
 
 // RequestContext 返回账户时区
