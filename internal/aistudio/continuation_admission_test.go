@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -373,60 +374,64 @@ func TestContinuationEgressToken(t *testing.T) {
 }
 
 // TestContinuationShortCooldownWait 轮与轮交界时账号刚进入分钟限额这类短冷却：续写的下一轮等冷却结束再发（不直接发送后失败）；
-// 长冷却（每日限额）不等，发送被冷却拦下后按 max_tokens 结束、已输出内容完整返回
+// 长冷却（每日限额）不等，发送被冷却拦下后按 max_tokens 结束、已输出内容完整返回。在 synctest 气泡里按假时钟走：轮末写入的
+// 300ms 分钟限额冷却到第 2 轮准入时一定还在，第 2 轮正好在冷却结束时发出。原先按墙钟计，写入冷却到第 2 轮准入之间停顿超过 300ms 时
+// 冷却已到期，第 2 轮不等就发出、进度里没有“等账号短冷却”，CI 上会偶发失败
 func TestContinuationShortCooldownWait(t *testing.T) {
-	model, defaults := longPlainModel("plain-test")
-	for _, test := range []struct {
-		name   string
-		hold   time.Duration
-		reason string
-		short  bool
-	}{
-		{name: "分钟限额", hold: 300 * time.Millisecond, reason: MinuteQuotaKind + ": test", short: true},
-		{name: "每日限额", hold: 10 * time.Hour, reason: DailyQuotaKind + ": test"},
-	} {
-		pool := newRateTestPool(t, time.Minute, 0, 2, indexTestAccount(longTestAccount, BenefitTierFree, indexTestCatalog()))
-		lease := mustTryAcquire(t, pool, AccountSelection{ModelID: indexTestModel, Method: "generateContent", AccountID: longTestAccount})
-		recorder := &sendRecorder{t: t, pool: pool}
-		upstream := &longUpstream{
-			streams: []string{
-				longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 100, 110)),
-				longStream(longTextFrame("二", false), longFinishFrame(1, "", 10, 5, 15)),
-			},
-			gate: recorder.send,
-		}
-		var until time.Time
-		ctx, progress := observeProgress(ContextWithAccountLease(context.Background(), lease), func(item ContinuationProgress) {
-			if item.Stage == ContinuationRoundEnd && item.Next {
-				until = time.Now().Add(test.hold)
-				if err := pool.MarkCooldownIfGeneration(longTestAccount, "", pool.ModelAccessGeneration(longTestAccount), time.Now(), until, test.reason); err != nil {
-					t.Errorf("%s: 写冷却: %v", test.name, err)
+	synctest.Test(t, func(t *testing.T) {
+		model, defaults := longPlainModel("plain-test")
+		for _, test := range []struct {
+			name   string
+			hold   time.Duration
+			reason string
+			short  bool
+		}{
+			{name: "分钟限额", hold: 300 * time.Millisecond, reason: MinuteQuotaKind + ": test", short: true},
+			{name: "每日限额", hold: 10 * time.Hour, reason: DailyQuotaKind + ": test"},
+		} {
+			pool := newRateTestPool(t, time.Minute, 0, 2, indexTestAccount(longTestAccount, BenefitTierFree, indexTestCatalog()))
+			lease := mustTryAcquire(t, pool, AccountSelection{ModelID: indexTestModel, Method: "generateContent", AccountID: longTestAccount})
+			recorder := &sendRecorder{t: t, pool: pool}
+			upstream := &longUpstream{
+				streams: []string{
+					longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 100, 110)),
+					longStream(longTextFrame("二", false), longFinishFrame(1, "", 10, 5, 15)),
+				},
+				gate: recorder.send,
+			}
+			var until time.Time
+			ctx, progress := observeProgress(ContextWithAccountLease(context.Background(), lease), func(item ContinuationProgress) {
+				if item.Stage == ContinuationRoundEnd && item.Next {
+					until = time.Now().Add(test.hold)
+					if err := pool.MarkCooldownIfGeneration(longTestAccount, "", pool.ModelAccessGeneration(longTestAccount), time.Now(), until, test.reason); err != nil {
+						t.Errorf("%s: 写冷却: %v", test.name, err)
+					}
+				}
+			})
+			request := longRequest(model.ID, true)
+			request.LongOutputDefaultTokens = 1000
+			summary := runLongWith(t, longClient(t, upstream, model, defaults), ctx, request)
+			_, times, errs := recorder.snapshot()
+			if test.short {
+				if summary.text != "一二" || len(times) != 2 || errs[1] != nil || !times[1].Equal(until) {
+					t.Fatalf("%s: 正文=%q 发送=%v 错误=%v，期望等到冷却结束（%s）时发出第 2 轮", test.name, summary.text, times, errs, until)
+				}
+				if !waitedFor(progress(), 2, ContinuationWaitCooldown) {
+					t.Fatalf("%s: 应报告等账号短冷却: %+v", test.name, progress())
+				}
+			} else {
+				var cooling *AccountCoolingDownError
+				if summary.text != "一" || len(errs) != 2 || !errors.As(errs[1], &cooling) || len(summary.errs) != 0 ||
+					len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
+					t.Fatalf("%s: 正文=%q 发送错误=%v 汇总=%+v，期望不等、被冷却拦下后按 max_tokens 结束", test.name, summary.text, errs, summary)
+				}
+				if waitedFor(progress(), 2, ContinuationWaitCooldown) {
+					t.Fatalf("%s: 长冷却不应等待", test.name)
 				}
 			}
-		})
-		request := longRequest(model.ID, true)
-		request.LongOutputDefaultTokens = 1000
-		summary := runLongWith(t, longClient(t, upstream, model, defaults), ctx, request)
-		_, times, errs := recorder.snapshot()
-		if test.short {
-			if summary.text != "一二" || len(times) != 2 || errs[1] != nil || times[1].Before(until) {
-				t.Fatalf("%s: 正文=%q 发送=%v 错误=%v，期望等冷却结束后发出第 2 轮", test.name, summary.text, times, errs)
-			}
-			if !waitedFor(progress(), 2, ContinuationWaitCooldown) {
-				t.Fatalf("%s: 应报告等账号短冷却: %+v", test.name, progress())
-			}
-		} else {
-			var cooling *AccountCoolingDownError
-			if summary.text != "一" || len(errs) != 2 || !errors.As(errs[1], &cooling) || len(summary.errs) != 0 ||
-				len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
-				t.Fatalf("%s: 正文=%q 发送错误=%v 汇总=%+v，期望不等、被冷却拦下后按 max_tokens 结束", test.name, summary.text, errs, summary)
-			}
-			if waitedFor(progress(), 2, ContinuationWaitCooldown) {
-				t.Fatalf("%s: 长冷却不应等待", test.name)
-			}
+			_ = lease.Release()
 		}
-		_ = lease.Release()
-	}
+	})
 }
 
 // TestLowerContinuationThinking 模拟续写后续轮次的思考强度只降不升：客户端关闭思考（预算 0）时只支持预算的模型第二轮仍按 0 发送

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -164,65 +165,69 @@ func TestMarkAuthenticationRequiredIfGeneration(t *testing.T) {
 	}
 }
 
-// TestWaitForAuthRefreshWaitsForOtherLeases 续签等待同账户其他正常请求结束；其他租约已提交新认证时立即返回
+// TestWaitForAuthRefreshWaitsForOtherLeases 续签等待同账户其他正常请求结束；其他租约已提交新认证时立即返回。
+// 在 synctest 气泡里按假时钟走：“立即返回”用的 50ms 期限到 WaitForAuthRefresh 开头检查 ctx 时一定还没到，等满 50ms 期限的一步
+// 也立即完成。原先按墙钟计，建这个 ctx 到检查 ctx 之间停顿超过 50ms 时直接返回 context deadline exceeded，CI 上会偶发失败
 func TestWaitForAuthRefreshWaitsForOtherLeases(t *testing.T) {
-	pool := testPoolWithAccount(t, "alice@example.com")
-	ctx := context.Background()
-	refresher, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "alice@example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer refresher.Release()
-	other, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "alice@example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer other.Release()
-	end, ok := refresher.BeginAuthRefresh()
-	if !ok {
-		t.Fatal("BeginAuthRefresh 被拒绝")
-	}
-	defer end()
-
-	shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer cancel()
-	if err := refresher.WaitForAuthRefresh(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("其他请求未结束时应等到期限，实际 %v", err)
-	}
-
-	done := make(chan error, 1)
-	go func() {
-		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
-		defer waitCancel()
-		done <- refresher.WaitForAuthRefresh(waitCtx)
-	}()
-	if err := other.Release(); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case err := <-done:
+	synctest.Test(t, func(t *testing.T) {
+		pool := testPoolWithAccount(t, "alice@example.com")
+		ctx := context.Background()
+		refresher, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "alice@example.com"})
 		if err != nil {
-			t.Fatalf("其他请求结束后应立即返回，实际 %v", err)
+			t.Fatal(err)
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("其他请求结束后仍在等待")
-	}
+		defer refresher.Release()
+		other, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "alice@example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer other.Release()
+		end, ok := refresher.BeginAuthRefresh()
+		if !ok {
+			t.Fatal("BeginAuthRefresh 被拒绝")
+		}
+		defer end()
 
-	// 续签窗口期间账户不接新租约：先结束窗口，再由另一个租约保存新登录
-	end()
-	saver, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "alice@example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer saver.Release()
-	if err := saver.SaveStorageState(testStorageState("RELOGIN")); err != nil {
-		t.Fatal(err)
-	}
-	immediateCtx, immediateCancel := context.WithTimeout(ctx, 50*time.Millisecond)
-	defer immediateCancel()
-	if err := refresher.WaitForAuthRefresh(immediateCtx); err != nil {
-		t.Fatalf("其他租约已提交新认证时应立即返回，实际 %v", err)
-	}
+		shortCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		if err := refresher.WaitForAuthRefresh(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("其他请求未结束时应等到期限，实际 %v", err)
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+			defer waitCancel()
+			done <- refresher.WaitForAuthRefresh(waitCtx)
+		}()
+		if err := other.Release(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("其他请求结束后应立即返回，实际 %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("其他请求结束后仍在等待")
+		}
+
+		// 续签窗口期间账户不接新租约：先结束窗口，再由另一个租约保存新登录
+		end()
+		saver, err := pool.AcquireFor(ctx, AccountSelection{AccountID: "alice@example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer saver.Release()
+		if err := saver.SaveStorageState(testStorageState("RELOGIN")); err != nil {
+			t.Fatal(err)
+		}
+		immediateCtx, immediateCancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer immediateCancel()
+		if err := refresher.WaitForAuthRefresh(immediateCtx); err != nil {
+			t.Fatalf("其他租约已提交新认证时应立即返回，实际 %v", err)
+		}
+	})
 }
 
 // TestForwardEventsConfirmsAuthOnFinish 流式请求只在正常结束时确认登录有效：正文之后才返回的 401 写回需要登录，

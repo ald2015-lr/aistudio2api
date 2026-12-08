@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -820,56 +821,60 @@ func TestSchedulingIndexMatchesBruteForce(t *testing.T) {
 	t.Logf("分类中因每分钟请求已满按忙碌处理的候选累计 %d 个，因出口令牌桶已满的 %d 个", fuzzer.rateLimited, fuzzer.egressLimited)
 }
 
-// TestSchedulingIndexCooldownExpiry 冷却到期后候选自动回到可用列表，最早恢复时间来自冷却堆
+// TestSchedulingIndexCooldownExpiry 冷却到期后候选自动回到可用列表，最早恢复时间来自冷却堆。在 synctest 气泡里按假时钟走：
+// a 的 80ms 冷却到第一次分类时一定还在，等它到期的 sleep 也立即完成。原先按墙钟计，写入 a 的冷却到第一次分类之间（中间还要写 b 的冷却）
+// 停顿超过 80ms 时 a 已恢复，“全部冷却”的分类里 a 可用、最早恢复时间成了 b 的 1 小时，CI 上会偶发失败
 func TestSchedulingIndexCooldownExpiry(t *testing.T) {
-	catalog := indexTestCatalog()
-	pool := NewAccountPool([]*Account{
-		indexTestAccount("a@example.com", BenefitTierFree, catalog),
-		indexTestAccount("b@example.com", BenefitTierFree, catalog),
-	}, 2)
-	ctx := context.Background()
-	selection := AccountSelection{ModelID: indexTestModel, Method: "generateContent"}
-	now := time.Now()
-	until := now.Add(80 * time.Millisecond)
-	if err := pool.MarkCooldownIfGeneration("a@example.com", "", pool.ModelAccessGeneration("a@example.com"), now, until, "测试"); err != nil {
-		t.Fatal(err)
-	}
-	later := now.Add(time.Hour)
-	if err := pool.MarkCooldownIfGeneration("b@example.com", indexTestModel, pool.ModelAccessGeneration("b@example.com"), now, later, "测试"); err != nil {
-		t.Fatal(err)
-	}
-	groups, err := pool.ClassifyCandidates(ctx, selection, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(groups.StandbyReady) != 0 || !groups.Eligible || !groups.EarliestCooldown.Equal(until.UTC()) {
-		t.Fatalf("全部冷却时分类 = %+v，期望没有候选且最早恢复时间为 %s", groups, until)
-	}
-	time.Sleep(time.Until(until) + 20*time.Millisecond)
-	groups, err = pool.ClassifyCandidates(ctx, selection, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(groups.StandbyReady, []string{"a@example.com"}) || !groups.EarliestCooldown.Equal(later.UTC()) {
-		t.Fatalf("冷却到期后分类 = %+v，期望 a 可用且最早恢复时间为 %s", groups, later)
-	}
-	pool.mu.Lock()
-	err = pool.verifySchedulingIndexLocked()
-	pool.mu.Unlock()
-	if err != nil {
-		t.Fatalf("冷却到期后索引不一致: %v", err)
-	}
-	// 清除冷却后 b 立即回到可用列表
-	if err := pool.ClearCooldownIfGeneration("b@example.com", indexTestModel, pool.ModelAccessGeneration("b@example.com"), time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	groups, err = pool.ClassifyCandidates(ctx, selection, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(groups.StandbyReady) != 2 || !groups.EarliestCooldown.IsZero() {
-		t.Fatalf("清除冷却后分类 = %+v，期望两个账户都可用", groups)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		catalog := indexTestCatalog()
+		pool := NewAccountPool([]*Account{
+			indexTestAccount("a@example.com", BenefitTierFree, catalog),
+			indexTestAccount("b@example.com", BenefitTierFree, catalog),
+		}, 2)
+		ctx := context.Background()
+		selection := AccountSelection{ModelID: indexTestModel, Method: "generateContent"}
+		now := time.Now()
+		until := now.Add(80 * time.Millisecond)
+		if err := pool.MarkCooldownIfGeneration("a@example.com", "", pool.ModelAccessGeneration("a@example.com"), now, until, "测试"); err != nil {
+			t.Fatal(err)
+		}
+		later := now.Add(time.Hour)
+		if err := pool.MarkCooldownIfGeneration("b@example.com", indexTestModel, pool.ModelAccessGeneration("b@example.com"), now, later, "测试"); err != nil {
+			t.Fatal(err)
+		}
+		groups, err := pool.ClassifyCandidates(ctx, selection, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(groups.StandbyReady) != 0 || !groups.Eligible || !groups.EarliestCooldown.Equal(until.UTC()) {
+			t.Fatalf("全部冷却时分类 = %+v，期望没有候选且最早恢复时间为 %s", groups, until)
+		}
+		time.Sleep(time.Until(until) + 20*time.Millisecond)
+		groups, err = pool.ClassifyCandidates(ctx, selection, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(groups.StandbyReady, []string{"a@example.com"}) || !groups.EarliestCooldown.Equal(later.UTC()) {
+			t.Fatalf("冷却到期后分类 = %+v，期望 a 可用且最早恢复时间为 %s", groups, later)
+		}
+		pool.mu.Lock()
+		err = pool.verifySchedulingIndexLocked()
+		pool.mu.Unlock()
+		if err != nil {
+			t.Fatalf("冷却到期后索引不一致: %v", err)
+		}
+		// 清除冷却后 b 立即回到可用列表
+		if err := pool.ClearCooldownIfGeneration("b@example.com", indexTestModel, pool.ModelAccessGeneration("b@example.com"), time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		groups, err = pool.ClassifyCandidates(ctx, selection, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(groups.StandbyReady) != 2 || !groups.EarliestCooldown.IsZero() {
+			t.Fatalf("清除冷却后分类 = %+v，期望两个账户都可用", groups)
+		}
+	})
 }
 
 // TestSchedulingIndexSaveConfig 账户经 SaveConfig 停用后立即退出候选，重新启用后回来

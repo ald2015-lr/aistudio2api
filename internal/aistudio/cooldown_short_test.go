@@ -3,6 +3,7 @@ package aistudio
 import (
 	"maps"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -139,43 +140,47 @@ func TestClearCooldownKeepsShortGlobal(t *testing.T) {
 	}
 }
 
-// TestShortCooldownBoundary 剩余不到 ShortCooldownMax 的全局冷却保留，超过的被清除（成功写回与清除冷却两条路径）
+// TestShortCooldownBoundary 剩余不到 ShortCooldownMax 的全局冷却保留，超过的被清除（成功写回与清除冷却两条路径）。
+// 在 synctest 气泡里按假时钟走：写入冷却到成功写回、清除冷却按当前时间判断剩余之间假时钟不前进，剩余正好是 2 分钟加减 1 秒。
+// 原先按墙钟计，“2 分钟加 1 秒”只有 1 秒余量，这之间停顿超过 1 秒时剩余已不到 ShortCooldownMax，冷却被当作短冷却保留，CI 上会偶发失败
 func TestShortCooldownBoundary(t *testing.T) {
-	const id = "alice@example.com"
-	for _, test := range []struct {
-		remaining time.Duration
-		kept      bool
-	}{
-		{ShortCooldownMax - time.Second, true},
-		{ShortCooldownMax + time.Second, false},
-	} {
-		for _, path := range []string{"成功写回", "清除冷却"} {
-			pool := testPoolWithAccount(t, id)
-			generation := pool.ModelAccessGeneration(id)
-			t1 := time.Now().Add(-time.Minute)
-			markTestCooldown(t, pool, id, "", t1, time.Now().Add(test.remaining))
-			var err error
-			if path == "成功写回" {
-				_, err = pool.MarkModelAccessVerifiedIfGeneration(id, "flash", generation, t1.Add(time.Second))
-			} else {
-				err = pool.ClearCooldownIfGeneration(id, "flash", generation, t1.Add(time.Second))
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := pool.AccountCoolingDown(id, ""); got != test.kept {
-				t.Fatalf("%s 剩余 %s：仍冷却=%t，期望 %t", path, test.remaining, got, test.kept)
+	synctest.Test(t, func(t *testing.T) {
+		const id = "alice@example.com"
+		for _, test := range []struct {
+			remaining time.Duration
+			kept      bool
+		}{
+			{ShortCooldownMax - time.Second, true},
+			{ShortCooldownMax + time.Second, false},
+		} {
+			for _, path := range []string{"成功写回", "清除冷却"} {
+				pool := testPoolWithAccount(t, id)
+				generation := pool.ModelAccessGeneration(id)
+				t1 := time.Now().Add(-time.Minute)
+				markTestCooldown(t, pool, id, "", t1, time.Now().Add(test.remaining))
+				var err error
+				if path == "成功写回" {
+					_, err = pool.MarkModelAccessVerifiedIfGeneration(id, "flash", generation, t1.Add(time.Second))
+				} else {
+					err = pool.ClearCooldownIfGeneration(id, "flash", generation, t1.Add(time.Second))
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := pool.AccountCoolingDown(id, ""); got != test.kept {
+					t.Fatalf("%s 剩余 %s：仍冷却=%t，期望 %t", path, test.remaining, got, test.kept)
+				}
 			}
 		}
-	}
-	minute := MinuteQuotaKind + ": x"
-	if !shortCooldownActive(CooldownState{Until: time.Now().Add(time.Minute), Reason: minute}, time.Now()) ||
-		!shortCooldownActive(CooldownState{Until: time.Now().Add(time.Minute), Reason: RateLimitKind + ": x"}, time.Now()) ||
-		shortCooldownActive(CooldownState{Until: time.Now().Add(time.Minute), Reason: "上传转录文件: x"}, time.Now()) ||
-		shortCooldownActive(CooldownState{Until: time.Now().Add(-time.Second), Reason: minute}, time.Now()) ||
-		shortCooldownActive(CooldownState{}, time.Now()) {
-		t.Fatal("shortCooldownActive 判断错误")
-	}
+		minute := MinuteQuotaKind + ": x"
+		if !shortCooldownActive(CooldownState{Until: time.Now().Add(time.Minute), Reason: minute}, time.Now()) ||
+			!shortCooldownActive(CooldownState{Until: time.Now().Add(time.Minute), Reason: RateLimitKind + ": x"}, time.Now()) ||
+			shortCooldownActive(CooldownState{Until: time.Now().Add(time.Minute), Reason: "上传转录文件: x"}, time.Now()) ||
+			shortCooldownActive(CooldownState{Until: time.Now().Add(-time.Second), Reason: minute}, time.Now()) ||
+			shortCooldownActive(CooldownState{}, time.Now()) {
+			t.Fatal("shortCooldownActive 判断错误")
+		}
+	})
 }
 
 // TestSuccessClearsShortNonQuotaGlobalCooldown 账号全局 * 上剩余不到 ShortCooldownMax、但不是分钟限额或限流的冷却（转录上传失败等
@@ -259,33 +264,37 @@ func TestTryMarkCooldownResult(t *testing.T) {
 	}
 }
 
-// TestWarmWorkerStatesShortCooling 淘汰选号不把剩余不到 ShortCooldownMax 的冷却当作冷却中；Dead 仍按 minRemaining 判断
+// TestWarmWorkerStatesShortCooling 淘汰选号不把剩余不到 ShortCooldownMax 的冷却当作冷却中；Dead 仍按 minRemaining 判断。
+// 在 synctest 气泡里按假时钟走：写入冷却到 WarmWorkerStates 按当前时间判断剩余之间假时钟不前进。原先按墙钟计，“全局 2 分钟加 1 秒”
+// 只有 1 秒余量，这之间停顿超过 1 秒时剩余已不到 ShortCooldownMax，Cooling 为 false，CI 上会偶发失败
 func TestWarmWorkerStatesShortCooling(t *testing.T) {
-	const id = "alice@example.com"
-	for _, test := range []struct {
-		name      string
-		scope     string
-		modelID   string
-		remaining time.Duration
-		cooling   bool
-		dead      bool
-		checkDead bool
-	}{
-		{name: "全局 30 秒", remaining: 30 * time.Second, cooling: false, dead: false, checkDead: true},
-		{name: "全局 3 分钟", remaining: 3 * time.Minute, cooling: true, dead: false, checkDead: true},
-		{name: "全局 2 小时", remaining: 2 * time.Hour, cooling: true, dead: true, checkDead: true},
-		{name: "模型 30 秒", scope: "flash", modelID: "flash", remaining: 30 * time.Second, cooling: false},
-		{name: "全局 2 分钟加 1 秒", remaining: ShortCooldownMax + time.Second, cooling: true},
-		{name: "全局 2 分钟减 1 秒", remaining: ShortCooldownMax - time.Second, cooling: false},
-	} {
-		pool := testPoolWithAccount(t, id)
-		markTestCooldown(t, pool, id, test.scope, time.Now().Add(-time.Minute), time.Now().Add(test.remaining))
-		state, ok := pool.WarmWorkerStates([]string{id}, test.modelID, 15*time.Minute)[id]
-		if !ok {
-			t.Fatalf("%s：没有返回状态", test.name)
+	synctest.Test(t, func(t *testing.T) {
+		const id = "alice@example.com"
+		for _, test := range []struct {
+			name      string
+			scope     string
+			modelID   string
+			remaining time.Duration
+			cooling   bool
+			dead      bool
+			checkDead bool
+		}{
+			{name: "全局 30 秒", remaining: 30 * time.Second, cooling: false, dead: false, checkDead: true},
+			{name: "全局 3 分钟", remaining: 3 * time.Minute, cooling: true, dead: false, checkDead: true},
+			{name: "全局 2 小时", remaining: 2 * time.Hour, cooling: true, dead: true, checkDead: true},
+			{name: "模型 30 秒", scope: "flash", modelID: "flash", remaining: 30 * time.Second, cooling: false},
+			{name: "全局 2 分钟加 1 秒", remaining: ShortCooldownMax + time.Second, cooling: true},
+			{name: "全局 2 分钟减 1 秒", remaining: ShortCooldownMax - time.Second, cooling: false},
+		} {
+			pool := testPoolWithAccount(t, id)
+			markTestCooldown(t, pool, id, test.scope, time.Now().Add(-time.Minute), time.Now().Add(test.remaining))
+			state, ok := pool.WarmWorkerStates([]string{id}, test.modelID, 15*time.Minute)[id]
+			if !ok {
+				t.Fatalf("%s：没有返回状态", test.name)
+			}
+			if state.Cooling != test.cooling || test.checkDead && state.Dead != test.dead {
+				t.Fatalf("%s：Cooling=%t Dead=%t，期望 Cooling=%t Dead=%t", test.name, state.Cooling, state.Dead, test.cooling, test.dead)
+			}
 		}
-		if state.Cooling != test.cooling || test.checkDead && state.Dead != test.dead {
-			t.Fatalf("%s：Cooling=%t Dead=%t，期望 Cooling=%t Dead=%t", test.name, state.Cooling, state.Dead, test.cooling, test.dead)
-		}
-	}
+	})
 }

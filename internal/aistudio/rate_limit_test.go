@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -62,39 +63,49 @@ func sendAndRelease(t *testing.T, pool *AccountPool, selection AccountSelection)
 }
 
 // TestAccountRateLimitBlocksAfterSends 窗口内发满上限后不再给生成租约，最早可用时间为第一次发送加窗口；窗口释放后
-// AcquireFor 按这个时间自行醒来取得租约，不需要别的唤醒
+// AcquireFor 按这个时间自行醒来取得租约，不需要别的唤醒。在 synctest 气泡里按假时钟走：到 TryAcquireFor、tryAcquireLocked 判断时
+// 300ms 的窗口一定还满，AcquireFor 正好在窗口释放时醒来。原先按墙钟计，发满到判断之间停顿超过 300ms 时 3 次发送都已出窗口，
+// 第 4 个租约直接取得，CI 上会偶发失败。气泡里假时钟不会自己走，3 次发送会记在同一时刻，“第一次发送加窗口”就分不出用的是哪一次发送：
+// 每次发送后让假时钟前进 1ms（确定的假时间，不是余量），并检查 3 个时刻各不相同
 func TestAccountRateLimitBlocksAfterSends(t *testing.T) {
-	const window = 300 * time.Millisecond
-	pool := newRateTestPool(t, window, 3, 2, indexTestAccount("a@example.com", BenefitTierFree, indexTestCatalog()))
-	for range 3 {
-		sendAndRelease(t, pool, rateTestSelection)
-	}
-	if lease, waitable, err := pool.TryAcquireFor(context.Background(), rateTestSelection); lease != nil || !waitable || err != nil {
-		t.Fatalf("发满 3 次后第 4 个租约 = %v（可等待=%v）%v，期望取不到且可等待", lease != nil, waitable, err)
-	}
-	pool.mu.Lock()
-	first := pool.byID["a@example.com"].rate.sent[0]
-	lease, earliest, waitable, err := pool.tryAcquireLocked(rateTestSelection, time.Now())
-	pool.mu.Unlock()
-	if want := time.Unix(0, first+int64(window)).UTC(); lease != nil || !waitable || err != nil || !earliest.Equal(want) {
-		t.Fatalf("满窗时 tryAcquireLocked = %v %s %v %v，期望最早 %s", lease != nil, earliest, waitable, err, want)
-	}
-	if _, _, pending, _ := rateSnapshot(pool, "a@example.com"); pending != 0 {
-		t.Fatalf("取不到租约时不应预占，pending=%d", pending)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const window = 300 * time.Millisecond
+		pool := newRateTestPool(t, window, 3, 2, indexTestAccount("a@example.com", BenefitTierFree, indexTestCatalog()))
+		for range 3 {
+			sendAndRelease(t, pool, rateTestSelection)
+			time.Sleep(time.Millisecond)
+		}
+		if lease, waitable, err := pool.TryAcquireFor(context.Background(), rateTestSelection); lease != nil || !waitable || err != nil {
+			t.Fatalf("发满 3 次后第 4 个租约 = %v（可等待=%v）%v，期望取不到且可等待", lease != nil, waitable, err)
+		}
+		pool.mu.Lock()
+		sent := slices.Clone(pool.byID["a@example.com"].rate.sent)
+		lease, earliest, waitable, err := pool.tryAcquireLocked(rateTestSelection, time.Now())
+		pool.mu.Unlock()
+		if len(sent) != 3 || sent[0] >= sent[1] || sent[1] >= sent[2] {
+			t.Fatalf("3 次发送的时刻 = %v，期望 3 个各不相同的递增时刻", sent)
+		}
+		first := sent[0]
+		if want := time.Unix(0, first+int64(window)).UTC(); lease != nil || !waitable || err != nil || !earliest.Equal(want) {
+			t.Fatalf("满窗时 tryAcquireLocked = %v %s %v %v，期望最早 %s", lease != nil, earliest, waitable, err, want)
+		}
+		if _, _, pending, _ := rateSnapshot(pool, "a@example.com"); pending != 0 {
+			t.Fatalf("取不到租约时不应预占，pending=%d", pending)
+		}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	acquired, err := pool.AcquireFor(ctx, rateTestSelection)
-	if err != nil {
-		t.Fatalf("窗口释放后应取得租约: %v", err)
-	}
-	if now := time.Now(); now.Before(earliest) {
-		t.Fatalf("在窗口释放（%s）之前就取得了租约（%s）", earliest, now)
-	}
-	if err := acquired.Release(); err != nil {
-		t.Fatal(err)
-	}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		acquired, err := pool.AcquireFor(ctx, rateTestSelection)
+		if err != nil {
+			t.Fatalf("窗口释放后应取得租约: %v", err)
+		}
+		if now := time.Now(); !now.Equal(earliest) {
+			t.Fatalf("在 %s 取得了租约，期望正好在窗口释放（%s）时自行醒来取得", now, earliest)
+		}
+		if err := acquired.Release(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // TestAccountRateReservationRefundedWhenNotSent 取得但没有发出的生成租约占着名额；释放时退还预占并唤醒等待方
