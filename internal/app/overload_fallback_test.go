@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -192,8 +192,24 @@ const (
 )
 
 // newOverloadFallbackEnv 建立改用测试的环境：accounts 个 Free 账号（普通分区）都能用两个虚构模型，MODEL_FALLBACKS 为源模型改用目标模型
-// （所有号池），过载设置为 retry 与 pause，判定常量为 params；源模型在全部账号上冷却 3 小时
+// （所有号池），过载设置为 retry 与 pause，判定常量为 params；源模型在全部账号上冷却 3 小时。公开 API 经本机回环 TCP（见 overloadEnv.serve）
 func newOverloadFallbackEnv(t *testing.T, transport *overloadTransport, params overloadParams, retry int, pause time.Duration, accounts ...string) *overloadEnv {
+	t.Helper()
+	env := overloadFallbackEnvService(t, transport, params, retry, pause, accounts...)
+	env.serve(t, false)
+	return env
+}
+
+// newOverloadFallbackBubbleEnv 同 newOverloadFallbackEnv，但公开 API 经内存管道，供 testing/synctest 气泡里的测试用（见 overloadEnv.serve）
+func newOverloadFallbackBubbleEnv(t *testing.T, transport *overloadTransport, params overloadParams, retry int, pause time.Duration, accounts ...string) *overloadEnv {
+	t.Helper()
+	env := overloadFallbackEnvService(t, transport, params, retry, pause, accounts...)
+	env.serve(t, true)
+	return env
+}
+
+// overloadFallbackEnvService 建立改用测试的环境里公开 API 以外的部分（见 newOverloadFallbackEnv）
+func overloadFallbackEnvService(t *testing.T, transport *overloadTransport, params overloadParams, retry int, pause time.Duration, accounts ...string) *overloadEnv {
 	t.Helper()
 	client, err := aistudio.NewClient(aistudio.ClientOptions{Transport: &catalogRPCTransport{}, Protected: transport})
 	if err != nil {
@@ -228,10 +244,7 @@ func newOverloadFallbackEnv(t *testing.T, transport *overloadTransport, params o
 	guard.params = params
 	service.setOverloadSettings(retry, pause)
 	coolAll(t, pool, overloadFallbackSrc, 3*time.Hour, accounts...)
-	admin := &accessLogCapture{}
-	server := httptest.NewServer(api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin, TraceDir: t.TempDir()}))
-	t.Cleanup(server.Close)
-	return &overloadEnv{service: service, pool: pool, guard: guard, admin: admin, server: server, transport: transport}
+	return &overloadEnv{service: service, pool: pool, guard: guard, transport: transport}
 }
 
 // replyForModel 返回按模型给出结果的上游：目标模型为 target，其余正常回复
@@ -325,22 +338,27 @@ func TestOverloadFallbackTargetFastFail(t *testing.T) {
 }
 
 // TestOverloadFallbackTargetProbeSettle 目标模型刹车到期、改用过来的请求领到试探票，目标模型以裸 429 结束（没有过载证据）：刹车解除，结论行的
-// 结束原因按目标模型自己的结束错误（额度不足），不写成源模型的候选全部冷却
+// 结束原因按目标模型自己的结束错误（额度不足），不写成源模型的候选全部冷却。
+// 在 testing/synctest 的气泡里按假时钟走（公开 API 经内存管道，见 newOverloadFallbackBubbleEnv）：试探认领后 1s 内没有结论即解除
+// （overloadIntegrationParams 的 probeHardCap），假时钟只在气泡里的协程都阻塞时前进，认领之后的 CPU、GC 或写盘停顿不会让这个上限到期。
+// 原先按墙钟计，认领之后（发往上游之前、或写入限流冷却之后）停顿 1s，刹车已按“试探超时放开”解除，结论行不再是“试探没有过载证据（额度不足）”
 func TestOverloadFallbackTargetProbeSettle(t *testing.T) {
-	transport := &overloadTransport{reply: replyForModel(overloadReplyBare)}
-	env := newOverloadFallbackEnv(t, transport, overloadIntegrationParams(), 1, 200*time.Millisecond, switchTestIDs(3)...)
-	countJitter(env.service)
-	key := gateKey{partition: aistudio.PoolScopeNormal, model: overloadFallbackDst}
-	env.guard.gate.Trip(key, 0)
-	waitGateState(t, env.guard, key, gateExpired)
-	if response := env.postFallbackChat(t); response.status != http.StatusTooManyRequests {
-		t.Fatalf("应按源模型的 429 结束：status=%d body=%s", response.status, response.body)
-	}
-	if env.guard.gate.State(key) != gateNormal {
-		t.Fatal("试探没有过载证据应解除")
-	}
-	if overloadLogged(env.service, "模型过载暂停解除 | 分区=普通 | 模型="+overloadFallbackDst+" | 原因=试探没有过载证据（额度不足）") != 1 ||
-		overloadLogged(env.service, "原因=试探没有过载证据（候选全部冷却）") != 0 {
-		t.Fatal("解除原因应按目标模型自己的结束错误")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		transport := &overloadTransport{reply: replyForModel(overloadReplyBare)}
+		env := newOverloadFallbackBubbleEnv(t, transport, overloadIntegrationParams(), 1, 200*time.Millisecond, switchTestIDs(3)...)
+		countJitter(env.service)
+		key := gateKey{partition: aistudio.PoolScopeNormal, model: overloadFallbackDst}
+		env.guard.gate.Trip(key, 0)
+		waitGateState(t, env.guard, key, gateExpired)
+		if response := env.postFallbackChat(t); response.status != http.StatusTooManyRequests {
+			t.Fatalf("应按源模型的 429 结束：status=%d body=%s", response.status, response.body)
+		}
+		if env.guard.gate.State(key) != gateNormal {
+			t.Fatal("试探没有过载证据应解除")
+		}
+		if overloadLogged(env.service, "模型过载暂停解除 | 分区=普通 | 模型="+overloadFallbackDst+" | 原因=试探没有过载证据（额度不足）") != 1 ||
+			overloadLogged(env.service, "原因=试探没有过载证据（候选全部冷却）") != 0 {
+			t.Fatal("解除原因应按目标模型自己的结束错误")
+		}
+	})
 }

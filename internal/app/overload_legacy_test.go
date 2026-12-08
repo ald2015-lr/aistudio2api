@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -231,53 +232,59 @@ func TestOverloadLegacyStream(t *testing.T) {
 
 // TestOverloadLegacyPrimaryMasked 现状追踪 C1、C2（两项都为 0）：其余账号都忙时 503 之后的换号以号池繁忙 429 结束（503 被盖掉），与旧版相同——
 // C1 主用模型排队上限 1s（预算已过、只接受立即可用的账号，不退避）、C2 其他模型 OTHER_QUEUE_WAIT=2s（退避 0.2s 后排满 2s）；
-// 开启且刹车中时 C1 同样的请求以过载 503 结束（停在下一次选号之前）
+// 开启且刹车中时 C1 同样的请求以过载 503 结束（停在下一次选号之前）。
+// 在 testing/synctest 的气泡里按假时钟走（环境见 newOverloadBubbleEnv：这个测试不经公开 API，但环境里的 httptest 服务器在气泡里也要走内存管道）：
+// “C1 开启刹车中”300ms 时成立的刹车一定落在请求已过入口、第一次发送（1.2s）还没回来的时候。原先按墙钟计，建好定时器到发起请求之间停顿
+// 超过约 300ms 时刹车已先成立，请求在入口被拒（模型过载刹车中，未发往上游）；刹车在 1.2s 的 503 之后才成立时又以号池繁忙结束。
+// C1、C2 的用时由不少于 1.2s、3.4s 收紧为假时钟下正好 1.2s、3.4s
 func TestOverloadLegacyPrimaryMasked(t *testing.T) {
-	for _, test := range []struct {
-		name    string
-		enabled bool
-		primary time.Duration
-		other   time.Duration
-		minimum time.Duration
-	}{
-		{name: "C1", primary: time.Second, minimum: 1200 * time.Millisecond},
-		{name: "C2", other: 2 * time.Second, minimum: 3400 * time.Millisecond},
-		{name: "C1 开启刹车中", enabled: true, primary: time.Second},
-	} {
-		accounts := switchTestIDs(3)
-		transport := &overloadTransport{latency: 1200 * time.Millisecond}
-		retry, pause := 0, time.Duration(0)
-		if test.enabled {
-			retry, pause = 1, time.Minute
-		}
-		env := newOverloadEnv(t, transport, defaultOverloadParams(), retry, pause, accounts...)
-		env.pool.SetPerAccountConcurrency(1)
-		release1 := holdLease(t, env.pool, accounts[1])
-		release2 := holdLease(t, env.pool, accounts[2])
-		if test.primary > 0 {
-			env.service.setPrimaryModels([]string{testRuntimeModel}, test.primary)
-		}
-		env.service.setOtherQueueWait(test.other)
-		if test.enabled {
-			timer := time.AfterFunc(300*time.Millisecond, func() { env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0) })
-			defer timer.Stop()
-		}
-		result := <-startGenerated(t, env.service, overloadTestRequest("req-legacy-"+test.name), nil)
-		release1()
-		release2()
-		var busy *aistudio.CapacityBusyError
-		if !test.enabled {
-			if elapsed := result.endedAt.Sub(result.startedAt); !errors.As(result.err, &busy) || transport.count() != 1 || elapsed < test.minimum {
-				t.Fatalf("%s：关闭时应以号池繁忙结束：err=%v 上游 %d 次 用时 %s", test.name, result.err, transport.count(), elapsed)
+	synctest.Test(t, func(t *testing.T) {
+		for _, test := range []struct {
+			name    string
+			enabled bool
+			primary time.Duration
+			other   time.Duration
+			took    time.Duration
+		}{
+			{name: "C1", primary: time.Second, took: 1200 * time.Millisecond},
+			{name: "C2", other: 2 * time.Second, took: 3400 * time.Millisecond},
+			{name: "C1 开启刹车中", enabled: true, primary: time.Second},
+		} {
+			accounts := switchTestIDs(3)
+			transport := &overloadTransport{latency: 1200 * time.Millisecond}
+			retry, pause := 0, time.Duration(0)
+			if test.enabled {
+				retry, pause = 1, time.Minute
 			}
-			expectLegacyOff(t, env.guard)
-			continue
+			env := newOverloadBubbleEnv(t, transport, defaultOverloadParams(), retry, pause, accounts...)
+			env.pool.SetPerAccountConcurrency(1)
+			release1 := holdLease(t, env.pool, accounts[1])
+			release2 := holdLease(t, env.pool, accounts[2])
+			if test.primary > 0 {
+				env.service.setPrimaryModels([]string{testRuntimeModel}, test.primary)
+			}
+			env.service.setOtherQueueWait(test.other)
+			if test.enabled {
+				timer := time.AfterFunc(300*time.Millisecond, func() { env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0) })
+				defer timer.Stop()
+			}
+			result := <-startGenerated(t, env.service, overloadTestRequest("req-legacy-"+test.name), nil)
+			release1()
+			release2()
+			var busy *aistudio.CapacityBusyError
+			if !test.enabled {
+				if elapsed := result.endedAt.Sub(result.startedAt); !errors.As(result.err, &busy) || transport.count() != 1 || elapsed != test.took {
+					t.Fatalf("%s：关闭时应以号池繁忙结束：err=%v 上游 %d 次 用时 %s（期望 %s）", test.name, result.err, transport.count(), elapsed, test.took)
+				}
+				expectLegacyOff(t, env.guard)
+				continue
+			}
+			overloaded := requireOverloadError(t, result.err, aistudio.ModelOverloadKindFastFail)
+			if errors.As(result.err, &busy) || transport.count() != 1 || overloaded.Partition != aistudio.PoolScopeNormal {
+				t.Fatalf("刹车中应以过载快速失败结束、不再选号：err=%v 上游 %d 次", result.err, transport.count())
+			}
 		}
-		overloaded := requireOverloadError(t, result.err, aistudio.ModelOverloadKindFastFail)
-		if errors.As(result.err, &busy) || transport.count() != 1 || overloaded.Partition != aistudio.PoolScopeNormal {
-			t.Fatalf("刹车中应以过载快速失败结束、不再选号：err=%v 上游 %d 次", result.err, transport.count())
-		}
-	}
+	})
 }
 
 // TestOverloadSameAccountResend 同账号重发（流尾 503）：正常状态（开启、判定没有成立）照旧在第一个账号重发 2 次，中间两次计入判定；

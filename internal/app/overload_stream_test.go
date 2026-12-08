@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -79,7 +80,12 @@ func TestOverloadStreamProbeHTTPStatus(t *testing.T) {
 }
 
 // TestOverloadStreamCommitted 刹车在请求进行中成立：响应头已写出（等待到期、已是 200 流）时按原有规则继续换号、不截停，最终 200 + 流内过载错误，
-// 消息末尾带重试提示，请求进度写一行“响应头已写出，按原规则换号”；响应头还没写出时在下一次过载处停下，以 HTTP 503 返回
+// 消息末尾带重试提示，请求进度写一行“响应头已写出，按原规则换号”；响应头还没写出时在下一次过载处停下，以 HTTP 503 返回。
+// 每一行在 testing/synctest 的气泡里按假时钟走（t.Parallel 留在气泡外；公开 API 经内存管道，见 newOverloadBubbleEnv）：“未写出”1s 时成立的刹车
+// 一定落在请求已过入口、第一次尝试（3s）还没回来的时候。原先按墙钟计，建好定时器到请求过入口之间停顿 1s 时刹车已先成立，请求在入口被拒
+// （model_overload_pause）。“已写出”两行与它共用同一段代码，一起放进气泡：10s 写出响应头、10.5s 成立刹车、11s 第一次尝试过载的先后在假时钟下
+// 也是确定的（按墙钟只差 0.5s～1s）。“未写出”的 Retry-After 由 50～63 秒收紧为假时钟下的 58～61 秒（3s 时结束，离 1s 时成立的 1 分钟暂停
+// 到期剩 58s，另加 0～3 秒抖动）
 func TestOverloadStreamCommitted(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -96,36 +102,38 @@ func TestOverloadStreamCommitted(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			transport := &overloadTransport{delay: func(index int) time.Duration {
-				if index == 1 {
-					return test.first
+			synctest.Test(t, func(t *testing.T) {
+				transport := &overloadTransport{delay: func(index int) time.Duration {
+					if index == 1 {
+						return test.first
+					}
+					return 0
+				}}
+				env := newOverloadBubbleEnv(t, transport, defaultOverloadParams(), 1, time.Minute, switchTestIDs(6)...)
+				timer := time.AfterFunc(test.trip, func() { env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0) })
+				defer timer.Stop()
+				path, body := overloadRequestFor(test.protocol, true)
+				response := env.post(t, path, body)
+				if !test.committed {
+					expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 58, 61)
+					if isEventStream(response) || transport.count() != 1 {
+						t.Fatalf("响应头还没写出时应在下一次过载处停下、以 HTTP 503 返回：上游 %d 次 content-type=%q", transport.count(), response.header.Get("Content-Type"))
+					}
+					return
 				}
-				return 0
-			}}
-			env := newOverloadEnv(t, transport, defaultOverloadParams(), 1, time.Minute, switchTestIDs(6)...)
-			timer := time.AfterFunc(test.trip, func() { env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0) })
-			defer timer.Stop()
-			path, body := overloadRequestFor(test.protocol, true)
-			response := env.post(t, path, body)
-			if !test.committed {
-				expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 50, 63)
-				if isEventStream(response) || transport.count() != 1 {
-					t.Fatalf("响应头还没写出时应在下一次过载处停下、以 HTTP 503 返回：上游 %d 次 content-type=%q", transport.count(), response.header.Get("Content-Type"))
+				if response.status != http.StatusOK || !isEventStream(response) || transport.count() != 5 {
+					t.Fatalf("响应头已写出时应按原有规则换满 5 个账号、以 200 流返回：status=%d 上游 %d 次", response.status, transport.count())
 				}
-				return
-			}
-			if response.status != http.StatusOK || !isEventStream(response) || transport.count() != 5 {
-				t.Fatalf("响应头已写出时应按原有规则换满 5 个账号、以 200 流返回：status=%d 上游 %d 次", response.status, transport.count())
-			}
-			if !strings.Contains(response.body, test.want) || !strings.Contains(response.body, "The model is overloaded. Please try again later. Please try again in ") {
-				t.Fatalf("流内错误应为过载并带重试提示：%s", response.body)
-			}
-			if overloadLogged(env.service, "模型过载刹车中，响应头已写出，按原规则换号") != 1 {
-				t.Fatal("应写一行响应头已写出、按原规则换号")
-			}
-			if entry := env.last(t, 1); !strings.HasPrefix(entry.Error, "换号用尽仍过载") || entry.Status != http.StatusServiceUnavailable {
-				t.Fatalf("账本 status=%d error=%q", entry.Status, entry.Error)
-			}
+				if !strings.Contains(response.body, test.want) || !strings.Contains(response.body, "The model is overloaded. Please try again later. Please try again in ") {
+					t.Fatalf("流内错误应为过载并带重试提示：%s", response.body)
+				}
+				if overloadLogged(env.service, "模型过载刹车中，响应头已写出，按原规则换号") != 1 {
+					t.Fatal("应写一行响应头已写出、按原规则换号")
+				}
+				if entry := env.last(t, 1); !strings.HasPrefix(entry.Error, "换号用尽仍过载") || entry.Status != http.StatusServiceUnavailable {
+					t.Fatalf("账本 status=%d error=%q", entry.Status, entry.Error)
+				}
+			})
 		})
 	}
 }
@@ -168,49 +176,59 @@ func TestOverloadStreamHoldCap(t *testing.T) {
 
 // TestOverloadRetryZero OVERLOAD_RETRY=0（不收紧）、OVERLOAD_PAUSE>0：刹车照样拒绝新请求，但进行中的请求与试探遇到过载都按原有规则换号
 // （换满 5 个，以换号用尽仍过载结束；刹车中结束时建议重试按暂停到期，不是 5s，免得客户端几秒后重试又被拒绝）；流式试探仍受扣住上限约束
-// （剩余不够时不再试一次）
+// （剩余不够时不再试一次）。
+// 每个子测试在 testing/synctest 的气泡里按假时钟走（公开 API 经内存管道，见 newOverloadBubbleEnv）：“进行中”100ms 时成立的刹车一定落在请求
+// 已过入口、第一次发送（300ms）还没回来的时候；两个试探子测试的试探认领后 1s 内一定出结论（overloadIntegrationParams 的 probeHardCap）。
+// 原先按墙钟计，“进行中”建好定时器到请求过入口之间停顿超过约 100ms 时刹车已先成立，请求在入口被拒（model_overload_pause）；试探认领后、
+// 第一次发往上游之前停顿 1s，试探按超时解除：“试探”的第一次过载不再让暂停翻倍，流式试探的 Retry-After 也由 1～3 秒变成 5 秒
 func TestOverloadRetryZero(t *testing.T) {
 	key := overloadKeyOf(aistudio.PoolScopeNormal)
 	t.Run("进行中", func(t *testing.T) {
-		transport := &overloadTransport{latency: 300 * time.Millisecond}
-		env := newOverloadEnv(t, transport, defaultOverloadParams(), 0, time.Minute, switchTestIDs(6)...)
-		timer := time.AfterFunc(100*time.Millisecond, func() { env.guard.gate.Trip(key, 0) })
-		defer timer.Stop()
-		response := env.chat(t, false)
-		// 暂停 1 分钟、约 0.1 秒时成立，请求约 4.5 秒后结束：剩约 55 秒（另加最多 3 秒抖动）
-		expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 45, 64)
-		if transport.count() != 5 || !strings.HasPrefix(env.last(t, 1).Error, "换号用尽仍过载") || strings.Contains(env.last(t, 1).Error, "建议重试=5s") {
-			t.Fatalf("OVERLOAD_RETRY=0 时进行中的请求应按原有规则换 5 个账号、按暂停到期建议重试：上游 %d 次 error=%q", transport.count(), env.last(t, 1).Error)
-		}
-		if rejected := env.chat(t, false); rejected.reason() != api.LimitReasonOverloadPause || transport.count() != 5 {
-			t.Fatal("OVERLOAD_RETRY=0 时刹车照样拒绝新请求")
-		}
+		synctest.Test(t, func(t *testing.T) {
+			transport := &overloadTransport{latency: 300 * time.Millisecond}
+			env := newOverloadBubbleEnv(t, transport, defaultOverloadParams(), 0, time.Minute, switchTestIDs(6)...)
+			timer := time.AfterFunc(100*time.Millisecond, func() { env.guard.gate.Trip(key, 0) })
+			defer timer.Stop()
+			response := env.chat(t, false)
+			// 暂停 1 分钟、0.1 秒时成立，请求 4.5 秒时结束（假时钟）：剩 55.6 秒，向上取整为 56 秒，另加 0～3 秒抖动
+			expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 56, 59)
+			if transport.count() != 5 || !strings.HasPrefix(env.last(t, 1).Error, "换号用尽仍过载") || strings.Contains(env.last(t, 1).Error, "建议重试=5s") {
+				t.Fatalf("OVERLOAD_RETRY=0 时进行中的请求应按原有规则换 5 个账号、按暂停到期建议重试：上游 %d 次 error=%q", transport.count(), env.last(t, 1).Error)
+			}
+			if rejected := env.chat(t, false); rejected.reason() != api.LimitReasonOverloadPause || transport.count() != 5 {
+				t.Fatal("OVERLOAD_RETRY=0 时刹车照样拒绝新请求")
+			}
+		})
 	})
 	t.Run("试探", func(t *testing.T) {
-		transport := &overloadTransport{}
-		env := newOverloadEnv(t, transport, overloadIntegrationParams(), 0, 200*time.Millisecond, switchTestIDs(6)...)
-		env.guard.gate.Trip(key, 0)
-		waitGateState(t, env.guard, key, gateExpired)
-		response := env.chat(t, false)
-		expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 1, 8)
-		if transport.count() != 5 || !strings.HasPrefix(env.last(t, 1).Error, "换号用尽仍过载") {
-			t.Fatalf("OVERLOAD_RETRY=0 时试探应按原有规则换 5 个账号：上游 %d 次", transport.count())
-		}
-		if statuses := env.guard.gate.Snapshot(); len(statuses) != 1 || statuses[0].level != 1 {
-			t.Fatalf("试探的第一次过载仍让暂停翻倍：%+v", statuses)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			transport := &overloadTransport{}
+			env := newOverloadBubbleEnv(t, transport, overloadIntegrationParams(), 0, 200*time.Millisecond, switchTestIDs(6)...)
+			env.guard.gate.Trip(key, 0)
+			waitGateState(t, env.guard, key, gateExpired)
+			response := env.chat(t, false)
+			expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 1, 8)
+			if transport.count() != 5 || !strings.HasPrefix(env.last(t, 1).Error, "换号用尽仍过载") {
+				t.Fatalf("OVERLOAD_RETRY=0 时试探应按原有规则换 5 个账号：上游 %d 次", transport.count())
+			}
+			if statuses := env.guard.gate.Snapshot(); len(statuses) != 1 || statuses[0].level != 1 {
+				t.Fatalf("试探的第一次过载仍让暂停翻倍：%+v", statuses)
+			}
+		})
 	})
 	t.Run("流式试探受扣住上限约束", func(t *testing.T) {
-		transport := &overloadTransport{}
-		env := newOverloadEnv(t, transport, overloadIntegrationParams(), 0, 200*time.Millisecond, switchTestIDs(6)...)
-		injectOverloadEstimate(env, 3, 46*time.Second)
-		env.guard.gate.Trip(key, 0)
-		waitGateState(t, env.guard, key, gateExpired)
-		response := env.chat(t, true)
-		expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 1, 3)
-		if isEventStream(response) || transport.count() != 1 || !strings.Contains(env.last(t, 1).Error, "原因=距写出响应头只剩") {
-			t.Fatalf("流式试探剩余不够时应不再试：上游 %d 次", transport.count())
-		}
+		synctest.Test(t, func(t *testing.T) {
+			transport := &overloadTransport{}
+			env := newOverloadBubbleEnv(t, transport, overloadIntegrationParams(), 0, 200*time.Millisecond, switchTestIDs(6)...)
+			injectOverloadEstimate(env, 3, 46*time.Second)
+			env.guard.gate.Trip(key, 0)
+			waitGateState(t, env.guard, key, gateExpired)
+			response := env.chat(t, true)
+			expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 1, 3)
+			if isEventStream(response) || transport.count() != 1 || !strings.Contains(env.last(t, 1).Error, "原因=距写出响应头只剩") {
+				t.Fatalf("流式试探剩余不够时应不再试：上游 %d 次", transport.count())
+			}
+		})
 	})
 }
 

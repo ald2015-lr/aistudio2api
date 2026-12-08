@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -153,17 +155,36 @@ func overloadIntegrationParams() overloadParams {
 }
 
 // overloadEnv 为集成测试的环境：运行中的生成服务（真实 PooledService 与 Client，上游为 transport）、过载判定、访问日志与公开 API
+// （server，post 经 client 发请求）
 type overloadEnv struct {
 	service   *trackedService
 	pool      *aistudio.AccountPool
 	guard     *overloadGuard
 	admin     *accessLogCapture
 	server    *httptest.Server
+	client    *http.Client
 	transport *overloadTransport
 }
 
-// newOverloadEnv 建立环境：accounts 个 Free 账号都有已启动的 Worker（普通分区），过载设置为 retry 与 pause（都为 0 时关闭），判定常量为 params
+// newOverloadEnv 建立环境：accounts 个 Free 账号都有已启动的 Worker（普通分区），过载设置为 retry 与 pause（都为 0 时关闭），判定常量为 params；
+// 公开 API 经本机回环 TCP 的 httptest 服务器与 http.DefaultClient
 func newOverloadEnv(t *testing.T, transport *overloadTransport, params overloadParams, retry int, pause time.Duration, accounts ...string) *overloadEnv {
+	t.Helper()
+	env := overloadEnvService(t, transport, params, retry, pause, accounts...)
+	env.serve(t, false)
+	return env
+}
+
+// newOverloadBubbleEnv 同 newOverloadEnv，但公开 API 经内存管道（见 serve），供 testing/synctest 气泡里的测试用
+func newOverloadBubbleEnv(t *testing.T, transport *overloadTransport, params overloadParams, retry int, pause time.Duration, accounts ...string) *overloadEnv {
+	t.Helper()
+	env := overloadEnvService(t, transport, params, retry, pause, accounts...)
+	env.serve(t, true)
+	return env
+}
+
+// overloadEnvService 建立环境里公开 API 以外的部分（见 newOverloadEnv）
+func overloadEnvService(t *testing.T, transport *overloadTransport, params overloadParams, retry int, pause time.Duration, accounts ...string) *overloadEnv {
 	t.Helper()
 	client, err := aistudio.NewClient(aistudio.ClientOptions{Transport: &catalogRPCTransport{}, Protected: transport})
 	if err != nil {
@@ -186,11 +207,85 @@ func newOverloadEnv(t *testing.T, transport *overloadTransport, params overloadP
 	guard := service.overloadGuard()
 	guard.params = params
 	service.setOverloadSettings(retry, pause)
-	admin := &accessLogCapture{}
-	server := httptest.NewServer(api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin, TraceDir: t.TempDir()}))
-	t.Cleanup(server.Close)
-	return &overloadEnv{service: service, pool: pool, guard: guard, admin: admin, server: server, transport: transport}
+	return &overloadEnv{service: service, pool: pool, guard: guard, transport: transport}
 }
+
+// serve 让公开 API（api.NewHandler，访问日志记进 env.admin）开始服务。inMemory 为假时是本机回环 TCP 的 httptest 服务器与 http.DefaultClient；
+// 为真时同样的 httptest 服务器（同样的 http.Server 与关闭时等连接结束）改经内存管道（net.Pipe）接受连接，客户端也经它拨号，没有网络 I/O。
+// synctest 气泡里要用后者：假时钟要等气泡里的协程都持久阻塞才前进，阻塞在回环 TCP 的 Accept 与读写上的协程不算持久阻塞，假时钟永不前进
+// （测试挂到 -timeout）；内存管道的读写阻塞在气泡里创建的通道上，是持久阻塞
+func (env *overloadEnv) serve(t *testing.T, inMemory bool) {
+	t.Helper()
+	env.admin = &accessLogCapture{}
+	handler := api.NewHandler(env.service, api.Config{APIKey: "sk-test", Admin: env.admin, TraceDir: t.TempDir()})
+	if !inMemory {
+		env.server = httptest.NewServer(handler)
+		t.Cleanup(env.server.Close)
+		env.client = http.DefaultClient
+		return
+	}
+	listener := newPipeListener()
+	env.server = &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
+	env.server.Start()
+	transport := &http.Transport{DialContext: listener.dial}
+	env.client = &http.Client{Transport: transport}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		env.server.Close()
+	})
+}
+
+// pipeListener 为内存管道的监听：dial 建一对 net.Pipe，服务端一端交给 Accept
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (listener *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-listener.conns:
+		return conn, nil
+	case <-listener.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (listener *pipeListener) Close() error {
+	listener.once.Do(func() { close(listener.closed) })
+	return nil
+}
+
+func (listener *pipeListener) Addr() net.Addr {
+	return pipeAddr{}
+}
+
+// dial 为客户端拨号（http.Transport.DialContext）：不看地址，建一对管道，等 Accept 取走服务端一端
+func (listener *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	server, client := net.Pipe()
+	select {
+	case listener.conns <- server:
+		return client, nil
+	case <-listener.closed:
+		server.Close()
+		client.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		server.Close()
+		client.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// pipeAddr 为内存管道监听的地址（服务器 URL 为 http://pipe）
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
 
 // overloadKeyOf 返回测试模型在普通分区上的闸门键（测试账号都是 Free，经公开 API 的普通路径为普通号池）
 func overloadKeyOf(partition aistudio.PoolScope) gateKey {
@@ -245,7 +340,7 @@ func (env *overloadEnv) post(t *testing.T, path string, body string) overloadRes
 	request.Header.Set("Anthropic-Version", "2023-06-01")
 	request.Header.Set("Content-Type", "application/json")
 	startedAt := time.Now()
-	response, err := http.DefaultClient.Do(request)
+	response, err := env.client.Do(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,139 +424,151 @@ func expectOverloadResponse(t *testing.T, response overloadResponse, reason stri
 // TestOverloadBrakeFlow 非流式请求经公开 API 的完整过程（规格 3.1、5.2、6.1、6.2）：
 //  1. 正常状态按原有规则换 5 个账号仍过载：换号用尽仍过载（503、model_overloaded、Retry-After 约 5s），文案不写“快速失败”
 //  2. 第二个请求的第一次过载让判定成立（过载来自 2 个请求），刹车中遇过载即停：过载快速失败，只发 1 次
-//  3. 暂停中立即拒绝：503、model_overload_pause、Retry-After 为剩余，没有发往上游，账本 state=overload_paused，attempts 为空、排队约 0
+//  3. 暂停中立即拒绝：503、model_overload_pause、Retry-After 为剩余，没有发往上游，账本 state=overload_paused，attempts 为空、排队为 0
 //  4. 到期后的第一个请求作为试探：过载后再换 1 个账号仍过载即停（503、model_overloaded），暂停翻倍
 //  5. 上游恢复后到期的试探成功：解除（写解除结论行），之后照常
+//
+// 在 testing/synctest 的气泡里按假时钟走（公开 API 经内存管道，见 newOverloadBubbleEnv）：第 2 步成立的 1s 暂停到第 3 步的请求时一定还在，
+// 第 4 步的试探认领后 1s 内一定出结论（overloadIntegrationParams 的 probeHardCap），试探失败后 2s 的暂停到下一个请求时也还在。原先按墙钟计，
+// 第 2 步之后读账本与日志、到发出第 3 步的请求之间停顿 1s，暂停已到期，第 3 步的请求作为试探发往上游、以 model_overloaded 结束。
+// 不靠改大暂停时长；第 3 步的用时与排队由不超过 1s、100ms 收紧为假时钟下的确定值 0
 func TestOverloadBrakeFlow(t *testing.T) {
-	transport := &overloadTransport{}
-	env := newOverloadEnv(t, transport, overloadIntegrationParams(), 1, time.Second, switchTestIDs(6)...)
-	key := overloadKeyOf(aistudio.PoolScopeNormal)
+	synctest.Test(t, func(t *testing.T) {
+		transport := &overloadTransport{}
+		env := newOverloadBubbleEnv(t, transport, overloadIntegrationParams(), 1, time.Second, switchTestIDs(6)...)
+		key := overloadKeyOf(aistudio.PoolScopeNormal)
 
-	exhausted := env.chat(t, false)
-	expectOverloadResponse(t, exhausted, api.LimitReasonModelOverloaded, 5, 8)
-	if sends := transport.count(); sends != 5 {
-		t.Fatalf("正常状态应按原有规则换 5 个账号，上游收到 %d 次", sends)
-	}
-	if state := env.guard.gate.State(key); state != gateNormal {
-		t.Fatalf("过载只来自一个请求时不应成立：状态 %d", state)
-	}
-	entry := env.last(t, 1)
-	if state, _, _ := requestOutcome(entry); state != "failed" || !strings.HasPrefix(entry.Error, "换号用尽仍过载 | 号池=默认 | 模型="+testRuntimeModel+" | 分区=普通 | 本请求过载 5 次、试过 5 个账号 | 建议重试=") ||
-		!strings.Contains(entry.Error, "协议错误码 14") || strings.Contains(entry.Error, "快速失败") || len(entry.Attempts) != 5 {
-		t.Fatalf("换号用尽仍过载的账本：state=%s error=%q attempts=%d", state, entry.Error, len(entry.Attempts))
-	}
+		exhausted := env.chat(t, false)
+		expectOverloadResponse(t, exhausted, api.LimitReasonModelOverloaded, 5, 8)
+		if sends := transport.count(); sends != 5 {
+			t.Fatalf("正常状态应按原有规则换 5 个账号，上游收到 %d 次", sends)
+		}
+		if state := env.guard.gate.State(key); state != gateNormal {
+			t.Fatalf("过载只来自一个请求时不应成立：状态 %d", state)
+		}
+		entry := env.last(t, 1)
+		if state, _, _ := requestOutcome(entry); state != "failed" || !strings.HasPrefix(entry.Error, "换号用尽仍过载 | 号池=默认 | 模型="+testRuntimeModel+" | 分区=普通 | 本请求过载 5 次、试过 5 个账号 | 建议重试=") ||
+			!strings.Contains(entry.Error, "协议错误码 14") || strings.Contains(entry.Error, "快速失败") || len(entry.Attempts) != 5 {
+			t.Fatalf("换号用尽仍过载的账本：state=%s error=%q attempts=%d", state, entry.Error, len(entry.Attempts))
+		}
 
-	fast := env.chat(t, false)
-	expectOverloadResponse(t, fast, api.LimitReasonModelOverloaded, 1, 2)
-	if sends := transport.count(); sends != 6 {
-		t.Fatalf("刹车成立后遇过载即停，上游应只多收到 1 次，实际共 %d 次", sends)
-	}
-	if state := env.guard.gate.State(key); state != gatePaused {
-		t.Fatalf("应成立刹车：状态 %d", state)
-	}
-	entry = env.last(t, 2)
-	if state, _, _ := requestOutcome(entry); state != "failed" || !strings.HasPrefix(entry.Error, "模型过载快速失败 | 号池=默认 | 模型="+testRuntimeModel+" | 分区=普通 | 原因=刹车中遇过载即停 | 本请求过载 1 次、试过 1 个账号") ||
-		!strings.Contains(entry.Error, "协议错误码 14") {
-		t.Fatalf("过载快速失败的账本：state=%s error=%q", state, entry.Error)
-	}
-	if overloadLogged(env.service, "模型过载，暂停新请求 | 分区=普通 | 模型="+testRuntimeModel) != 1 ||
-		overloadLogged(env.service, "模型过载，不再换号，返回 503 | 原因=刹车中遇过载即停") != 1 {
-		t.Fatal("应写成立日志与不再换号的请求进度")
-	}
+		fast := env.chat(t, false)
+		expectOverloadResponse(t, fast, api.LimitReasonModelOverloaded, 1, 2)
+		if sends := transport.count(); sends != 6 {
+			t.Fatalf("刹车成立后遇过载即停，上游应只多收到 1 次，实际共 %d 次", sends)
+		}
+		if state := env.guard.gate.State(key); state != gatePaused {
+			t.Fatalf("应成立刹车：状态 %d", state)
+		}
+		entry = env.last(t, 2)
+		if state, _, _ := requestOutcome(entry); state != "failed" || !strings.HasPrefix(entry.Error, "模型过载快速失败 | 号池=默认 | 模型="+testRuntimeModel+" | 分区=普通 | 原因=刹车中遇过载即停 | 本请求过载 1 次、试过 1 个账号") ||
+			!strings.Contains(entry.Error, "协议错误码 14") {
+			t.Fatalf("过载快速失败的账本：state=%s error=%q", state, entry.Error)
+		}
+		if overloadLogged(env.service, "模型过载，暂停新请求 | 分区=普通 | 模型="+testRuntimeModel) != 1 ||
+			overloadLogged(env.service, "模型过载，不再换号，返回 503 | 原因=刹车中遇过载即停") != 1 {
+			t.Fatal("应写成立日志与不再换号的请求进度")
+		}
 
-	paused := env.chat(t, false)
-	expectOverloadResponse(t, paused, api.LimitReasonOverloadPause, 1, 2)
-	if sends := transport.count(); sends != 6 || paused.elapsed > time.Second {
-		t.Fatalf("暂停中应立即拒绝、不发往上游：上游共 %d 次，用时 %s", sends, paused.elapsed)
-	}
-	entry = env.last(t, 3)
-	if state, level, message := requestOutcome(entry); state != "overload_paused" || level != "WARN" || message != "模型过载刹车中，未发往上游" ||
-		!strings.HasPrefix(entry.Error, "模型过载刹车中，未发往上游 | 号池=默认 | 模型="+testRuntimeModel+" | 分区=普通（恢复 ") ||
-		strings.Contains(entry.Error, "协议错误码 14") || len(entry.Attempts) != 0 || entry.QueueWait > 100*time.Millisecond || entry.Account != "" {
-		t.Fatalf("刹车拒绝的账本：state=%s error=%q attempts=%d queue=%s account=%q", state, entry.Error, len(entry.Attempts), entry.QueueWait, entry.Account)
-	}
-	if row := requestRow(entry, time.Now()); row.State != "overload_paused" || row.Status != http.StatusServiceUnavailable {
-		t.Fatalf("账本记录 state=%s status=%d", row.State, row.Status)
-	}
-	if overloadLogged(env.service, "模型过载刹车中，未发往上游，返回 503 | 分区=普通 | 恢复=") != 1 {
-		t.Fatal("拒绝应写进请求进度")
-	}
+		paused := env.chat(t, false)
+		expectOverloadResponse(t, paused, api.LimitReasonOverloadPause, 1, 2)
+		if sends := transport.count(); sends != 6 || paused.elapsed != 0 {
+			t.Fatalf("暂停中应立即拒绝、不发往上游：上游共 %d 次，用时 %s", sends, paused.elapsed)
+		}
+		entry = env.last(t, 3)
+		if state, level, message := requestOutcome(entry); state != "overload_paused" || level != "WARN" || message != "模型过载刹车中，未发往上游" ||
+			!strings.HasPrefix(entry.Error, "模型过载刹车中，未发往上游 | 号池=默认 | 模型="+testRuntimeModel+" | 分区=普通（恢复 ") ||
+			strings.Contains(entry.Error, "协议错误码 14") || len(entry.Attempts) != 0 || entry.QueueWait != 0 || entry.Account != "" {
+			t.Fatalf("刹车拒绝的账本：state=%s error=%q attempts=%d queue=%s account=%q", state, entry.Error, len(entry.Attempts), entry.QueueWait, entry.Account)
+		}
+		if row := requestRow(entry, time.Now()); row.State != "overload_paused" || row.Status != http.StatusServiceUnavailable {
+			t.Fatalf("账本记录 state=%s status=%d", row.State, row.Status)
+		}
+		if overloadLogged(env.service, "模型过载刹车中，未发往上游，返回 503 | 分区=普通 | 恢复=") != 1 {
+			t.Fatal("拒绝应写进请求进度")
+		}
 
-	waitGateState(t, env.guard, key, gateExpired)
-	probe := env.chat(t, false)
-	expectOverloadResponse(t, probe, api.LimitReasonModelOverloaded, 2, 4)
-	if sends := transport.count(); sends != 8 {
-		t.Fatalf("试探过载后应再换 1 个账号，上游共收到 %d 次，期望 8", sends)
-	}
-	entry = env.last(t, 4)
-	if !strings.Contains(entry.Error, "原因=已再换 1 个账号 | 本请求过载 2 次、试过 2 个账号") {
-		t.Fatalf("试探的快速失败文案 %q", entry.Error)
-	}
-	statuses := env.guard.gate.Snapshot()
-	if len(statuses) != 1 || statuses[0].level != 1 || statuses[0].state != gatePaused || statuses[0].probes != 1 {
-		t.Fatalf("试探失败应翻倍为第 1 级、重新暂停：%+v", statuses)
-	}
-	if overloadLogged(env.service, "本请求作为模型过载试探发送 | 分区=普通 | 级别=0") != 1 ||
-		overloadLogged(env.service, "模型过载，按收紧规则换号 | 本请求过载=1 | 还能再换=0 个") != 1 ||
-		overloadLogged(env.service, "模型过载试探失败，暂停延长 | 分区=普通 | 模型="+testRuntimeModel+" | 级别=1（暂停 2s）") != 1 {
-		t.Fatal("试探、收紧换号与试探失败应写日志")
-	}
-	again := env.chat(t, false)
-	expectOverloadResponse(t, again, api.LimitReasonOverloadPause, 1, 3)
-	if transport.count() != 8 {
-		t.Fatal("试探失败后的暂停中应立即拒绝")
-	}
+		waitGateState(t, env.guard, key, gateExpired)
+		probe := env.chat(t, false)
+		expectOverloadResponse(t, probe, api.LimitReasonModelOverloaded, 2, 4)
+		if sends := transport.count(); sends != 8 {
+			t.Fatalf("试探过载后应再换 1 个账号，上游共收到 %d 次，期望 8", sends)
+		}
+		entry = env.last(t, 4)
+		if !strings.Contains(entry.Error, "原因=已再换 1 个账号 | 本请求过载 2 次、试过 2 个账号") {
+			t.Fatalf("试探的快速失败文案 %q", entry.Error)
+		}
+		statuses := env.guard.gate.Snapshot()
+		if len(statuses) != 1 || statuses[0].level != 1 || statuses[0].state != gatePaused || statuses[0].probes != 1 {
+			t.Fatalf("试探失败应翻倍为第 1 级、重新暂停：%+v", statuses)
+		}
+		if overloadLogged(env.service, "本请求作为模型过载试探发送 | 分区=普通 | 级别=0") != 1 ||
+			overloadLogged(env.service, "模型过载，按收紧规则换号 | 本请求过载=1 | 还能再换=0 个") != 1 ||
+			overloadLogged(env.service, "模型过载试探失败，暂停延长 | 分区=普通 | 模型="+testRuntimeModel+" | 级别=1（暂停 2s）") != 1 {
+			t.Fatal("试探、收紧换号与试探失败应写日志")
+		}
+		again := env.chat(t, false)
+		expectOverloadResponse(t, again, api.LimitReasonOverloadPause, 1, 3)
+		if transport.count() != 8 {
+			t.Fatal("试探失败后的暂停中应立即拒绝")
+		}
 
-	transport.setReply(replyAlways(overloadReplySuccess))
-	waitGateState(t, env.guard, key, gateExpired)
-	recovered := env.chat(t, false)
-	if recovered.status != http.StatusOK || recovered.reason() != "" || recovered.header.Get("Retry-After") != "" {
-		t.Fatalf("上游恢复后试探应成功：status=%d body=%s", recovered.status, recovered.body)
-	}
-	if state := env.guard.gate.State(key); state != gateNormal {
-		t.Fatalf("试探成功应解除：状态 %d", state)
-	}
-	if overloadLogged(env.service, "模型过载暂停解除 | 分区=普通 | 模型="+testRuntimeModel+" | 原因=试探成功") != 1 {
-		t.Fatal("解除应写一行结论")
-	}
-	if level, _, ok := env.guard.gate.LastRelease(key); !ok || level != 1 {
-		t.Fatalf("解除后 10 分钟内保留级别：%d %v", level, ok)
-	}
-	normal := env.chat(t, false)
-	if normal.status != http.StatusOK || transport.count() != 10 {
-		t.Fatalf("解除后照常：status=%d 上游共 %d 次", normal.status, transport.count())
-	}
-	status, _ := env.guard.snapshot()
-	if status.hour.rejected != 2 || status.hour.fastFailed != 2 || status.hour.exhausted != 1 || status.hour.trips != 1 {
-		t.Fatalf("最近一小时计数 %+v", status.hour)
-	}
+		transport.setReply(replyAlways(overloadReplySuccess))
+		waitGateState(t, env.guard, key, gateExpired)
+		recovered := env.chat(t, false)
+		if recovered.status != http.StatusOK || recovered.reason() != "" || recovered.header.Get("Retry-After") != "" {
+			t.Fatalf("上游恢复后试探应成功：status=%d body=%s", recovered.status, recovered.body)
+		}
+		if state := env.guard.gate.State(key); state != gateNormal {
+			t.Fatalf("试探成功应解除：状态 %d", state)
+		}
+		if overloadLogged(env.service, "模型过载暂停解除 | 分区=普通 | 模型="+testRuntimeModel+" | 原因=试探成功") != 1 {
+			t.Fatal("解除应写一行结论")
+		}
+		if level, _, ok := env.guard.gate.LastRelease(key); !ok || level != 1 {
+			t.Fatalf("解除后 10 分钟内保留级别：%d %v", level, ok)
+		}
+		normal := env.chat(t, false)
+		if normal.status != http.StatusOK || transport.count() != 10 {
+			t.Fatalf("解除后照常：status=%d 上游共 %d 次", normal.status, transport.count())
+		}
+		status, _ := env.guard.snapshot()
+		if status.hour.rejected != 2 || status.hour.fastFailed != 2 || status.hour.exhausted != 1 || status.hour.trips != 1 {
+			t.Fatalf("最近一小时计数 %+v", status.hour)
+		}
+	})
 }
 
 // TestOverloadInflightStops 刹车成立时进行中的非流式请求在下一次过载处停下（响应头还没写出）：以过载快速失败结束，不再按原有规则换满 5 个；
-// 刹车关闭时同样的请求照旧换 5 个账号
+// 刹车关闭时同样的请求照旧换 5 个账号。
+// 每个子测试在 testing/synctest 的气泡里按假时钟走（公开 API 经内存管道，见 newOverloadBubbleEnv）：150ms 时成立的刹车一定落在请求已过入口、
+// 第一次发送（400ms）还没回来的时候。原先按墙钟计，建好定时器到请求过入口之间停顿超过约 150ms 时刹车已先成立，请求在入口被拒
+// （model_overload_pause），测的就不再是进行中的请求；刹车关闭的子测试与它共用同一段代码，一起放进气泡
 func TestOverloadInflightStops(t *testing.T) {
 	for _, braking := range []bool{false, true} {
 		t.Run(fmt.Sprintf("刹车=%v", braking), func(t *testing.T) {
-			transport := &overloadTransport{latency: 400 * time.Millisecond}
-			env := newOverloadEnv(t, transport, defaultOverloadParams(), 1, 5*time.Second, switchTestIDs(6)...)
-			if braking {
-				timer := time.AfterFunc(150*time.Millisecond, func() { env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0) })
-				defer timer.Stop()
-			}
-			response := env.chat(t, false)
-			if response.status != http.StatusServiceUnavailable || response.reason() != api.LimitReasonModelOverloaded {
-				t.Fatalf("status=%d reason=%q", response.status, response.reason())
-			}
-			entry := env.last(t, 1)
-			if braking {
-				if transport.count() != 1 || !strings.HasPrefix(entry.Error, "模型过载快速失败") || !strings.Contains(entry.Error, "原因=刹车中遇过载即停") {
-					t.Fatalf("进行中的请求应在下一次过载处停下：上游 %d 次 error=%q", transport.count(), entry.Error)
+			synctest.Test(t, func(t *testing.T) {
+				transport := &overloadTransport{latency: 400 * time.Millisecond}
+				env := newOverloadBubbleEnv(t, transport, defaultOverloadParams(), 1, 5*time.Second, switchTestIDs(6)...)
+				if braking {
+					timer := time.AfterFunc(150*time.Millisecond, func() { env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0) })
+					defer timer.Stop()
 				}
-				return
-			}
-			if transport.count() != 5 || !strings.HasPrefix(entry.Error, "换号用尽仍过载") {
-				t.Fatalf("没有刹车时照旧换 5 个账号：上游 %d 次 error=%q", transport.count(), entry.Error)
-			}
+				response := env.chat(t, false)
+				if response.status != http.StatusServiceUnavailable || response.reason() != api.LimitReasonModelOverloaded {
+					t.Fatalf("status=%d reason=%q", response.status, response.reason())
+				}
+				entry := env.last(t, 1)
+				if braking {
+					if transport.count() != 1 || !strings.HasPrefix(entry.Error, "模型过载快速失败") || !strings.Contains(entry.Error, "原因=刹车中遇过载即停") {
+						t.Fatalf("进行中的请求应在下一次过载处停下：上游 %d 次 error=%q", transport.count(), entry.Error)
+					}
+					return
+				}
+				if transport.count() != 5 || !strings.HasPrefix(entry.Error, "换号用尽仍过载") {
+					t.Fatalf("没有刹车时照旧换 5 个账号：上游 %d 次 error=%q", transport.count(), entry.Error)
+				}
+			})
 		})
 	}
 }
