@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -416,40 +417,43 @@ func TestQueueWaitExcludesUpstreamTime(t *testing.T) {
 }
 
 // TestPrimaryCapacityWaitWritesNoQueueLine 主用模型容量原因的排队不写排队进度（超限时已有"主用模型排队超过…"一句）；
-// 冷却等待不受排队上限限制，照常写
+// 冷却等待不受排队上限限制，照常写。在 synctest 气泡里按假时钟走：写入的 400ms 冷却到选号时一定还在，冷却等待的排队进度一定写出；
+// 原先按墙钟计，写入冷却到开始选号之间停顿超过 400ms 时冷却已到期，选号不等待、不写这一行
 func TestPrimaryCapacityWaitWritesNoQueueLine(t *testing.T) {
-	service, pool := primaryBusyService(t, nil, primaryTestA)
-	release := holdLease(t, pool, primaryTestA)
-	service.setPrimaryModels([]string{testRuntimeModel}, 2500*time.Millisecond)
-	text, err, _ := runPrimaryRequest(t, service, "req-primary-noline")
-	var busy *aistudio.CapacityBusyError
-	if text != "" || !errors.As(err, &busy) {
-		t.Fatalf("text=%q err=%v，期望号池繁忙", text, err)
-	}
-	if !progressLogged(service, "主用模型排队超过 2.5s") {
-		t.Fatal("应写主用模型排队超限的一句")
-	}
-	if lines := queueProgressLines(service, "req-primary-noline", "排队等待"); len(lines) != 0 {
-		t.Fatalf("主用模型容量原因的排队不应写排队进度：%v", lines)
-	}
-	release()
+	synctest.Test(t, func(t *testing.T) {
+		service, pool := primaryBusyService(t, nil, primaryTestA)
+		release := holdLease(t, pool, primaryTestA)
+		service.setPrimaryModels([]string{testRuntimeModel}, 2500*time.Millisecond)
+		text, err, _ := runPrimaryRequest(t, service, "req-primary-noline")
+		var busy *aistudio.CapacityBusyError
+		if text != "" || !errors.As(err, &busy) {
+			t.Fatalf("text=%q err=%v，期望号池繁忙", text, err)
+		}
+		if !progressLogged(service, "主用模型排队超过 2.5s") {
+			t.Fatal("应写主用模型排队超限的一句")
+		}
+		if lines := queueProgressLines(service, "req-primary-noline", "排队等待"); len(lines) != 0 {
+			t.Fatalf("主用模型容量原因的排队不应写排队进度：%v", lines)
+		}
+		release()
 
-	// 冷却等待：宽限为 0 时第一次等待就写，原因为账号冷却中
-	until := time.Now().Add(400 * time.Millisecond)
-	if err := pool.MarkCooldownIfGeneration(primaryTestA, testRuntimeModel, pool.ModelAccessGeneration(primaryTestA), time.Now(), until, "分钟限额"); err != nil {
-		t.Fatal(err)
-	}
-	ctx, _ := queueProgressContext(service.lifecycle, "req-primary-cooling", 0, time.Hour)
-	lease, err, _ := acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
-	if err != nil {
-		t.Fatalf("冷却结束后应取得租约: %v", err)
-	}
-	_ = lease.Release()
-	if lines := queueProgressLines(service, "req-primary-cooling", "排队等待 | 原因="+waitReasonCooling); len(lines) != 1 {
-		t.Fatalf("主用模型的冷却等待应写排队进度：%v", lines)
-	} else if !strings.Contains(lines[0].Message, "最早恢复=") {
-		t.Fatalf("冷却等待的排队进度应带最早恢复时间：%q", lines[0].Message)
-	}
+		// 冷却等待：宽限为 0 时第一次等待就写，原因为账号冷却中
+		until := time.Now().Add(400 * time.Millisecond)
+		if err := pool.MarkCooldownIfGeneration(primaryTestA, testRuntimeModel, pool.ModelAccessGeneration(primaryTestA), time.Now(), until, "分钟限额"); err != nil {
+			t.Fatal(err)
+		}
+		ctx, _ := queueProgressContext(service.lifecycle, "req-primary-cooling", 0, time.Hour)
+		lease, err, _ := acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
+		if err != nil {
+			t.Fatalf("冷却结束后应取得租约: %v", err)
+		}
+		_ = lease.Release()
+		if lines := queueProgressLines(service, "req-primary-cooling", "排队等待 | 原因="+waitReasonCooling); len(lines) != 1 {
+			t.Fatalf("主用模型的冷却等待应写排队进度：%v", lines)
+		} else if !strings.Contains(lines[0].Message, "最早恢复=") {
+			t.Fatalf("冷却等待的排队进度应带最早恢复时间：%q", lines[0].Message)
+		}
+	})
 }
 
 // TestImmediateAcquireLogsNoQueueLine 不等待的选号（流式优先 Playground 的第一步）没有立即可用的账号时直接返回，不写排队进度、不记等待原因

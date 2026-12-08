@@ -10,19 +10,24 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// 连续裸限流逐级冷却的测试：档位时长在服务实例上改小（{150ms, 300ms, 30m, 2h}），“冷却到期后再失败”真实等待毫秒级的冷却到期
+// 连续裸限流逐级冷却的测试：档位时长在服务实例上改小（{150ms, 300ms, 30m, 2h}），“冷却到期后再失败”等待毫秒级的冷却到期。
+// 断言档位与调用次数的测试在 testing/synctest 的气泡里按假时钟走（见 testRateLadder），等待在气泡里立即完成
 
 // rateLadderModel 为 Playground 与 Build 目录都支持的测试模型（testRuntimeModel 带转录能力，Build 通道不支持它）
 const rateLadderModel = "rate-ladder-model"
 
-// testRateLadder 为测试用的档位：前两档只有几百毫秒（等到期不拖慢测试），第三档起与默认相同。不再改小：冷却写入后请求还要判断
-// 同一账号能否换通道再试，冷却在这之前就到期时（-race 下调度停顿几十毫秒）同一请求会在冷却到期后再试一次并升档，档位与调用次数都对不上
+// testRateLadder 为测试用的档位：前两档只有几百毫秒（等到期不拖慢测试），第三档起与默认相同。冷却写入后请求还要判断同一账号能否
+// 换通道再试（AccountChannelAvailable），按墙钟计时，这之间的调度或 GC 停顿超过本档时长时冷却已到期，同一请求会在另一通道再试一次并升档，
+// 档位与调用次数都对不上（CI 上出现过超过第 2 档 300ms 的停顿，-race 下几十毫秒的停顿更常见）。所以断言档位、调用次数，依赖这段
+// 时间里冷却还在的测试都放进 testing/synctest 的气泡：假时钟只在气泡里的协程都阻塞时前进，CPU 或 GC 停顿不会让冷却提前到期；
+// 不靠改大档位。气泡外用它的测试不断言这些
 var testRateLadder = []time.Duration{150 * time.Millisecond, 300 * time.Millisecond, rateLimitLevel3, rateLimitLevel4}
 
 // bareRateUpstream 让 limited 中的账号对每次生成返回裸限流 429（只有 “Quota exceeded”，没有额度信息与恢复时间），midStream 中的账号
@@ -65,6 +70,10 @@ func (upstream *bareRateUpstream) Generate(ctx context.Context, request aistudio
 	upstream.calls = append(upstream.calls, request.AccountID+"/"+channel)
 	limited, midStream := upstream.limited[request.AccountID], upstream.midStream[request.AccountID]
 	upstream.mu.Unlock()
+	// 模拟上游往返耗时 1ms（synctest 气泡里不花墙钟时间）：气泡里假时钟只在协程都阻塞时前进，假上游不阻塞时，同一账号反复再试的
+	// 回归一直不推进时钟，请求的 20 秒期限不会到，测试空转到 -timeout 才整包失败；有了耗时，这种回归在请求期限处按超时失败。
+	// 也让下一次请求取得租约一定晚于上一次请求的租约（成功按租约时间写回检查时间），不出现同一时刻的租约与记录
+	time.Sleep(time.Millisecond)
 	if limited {
 		return nil, bareRateLimitError()
 	}
@@ -110,7 +119,7 @@ func rateCooldowns(t *testing.T, pool *aistudio.AccountPool, accountID string) (
 	return status.Cooldowns[rateLadderModel].Until, status.Cooldowns[aistudio.ChannelCooldownScope(aistudio.ChannelBuild, rateLadderModel)].Until
 }
 
-// waitRateCooldownExpired 等到账号两个通道上的冷却都到期（模拟“冷却到期后再取得租约”）
+// waitRateCooldownExpired 等到账号两个通道上的冷却都到期（模拟“冷却到期后再取得租约”）；在 synctest 气泡里按假时钟立即完成
 func waitRateCooldownExpired(t *testing.T, pool *aistudio.AccountPool, accountID string) {
 	t.Helper()
 	playground, build := rateCooldowns(t, pool, accountID)
@@ -288,151 +297,172 @@ func TestQuotaSharingSharedFor(t *testing.T) {
 }
 
 // TestRateLimitEscalatesUntilRetired 账号对模型一直裸限流：每次冷却到期后再失败升一档（两个通道共用档位并同步冷却），
-// 第 3 档起两个通道剩余都不少于 rotationMinRemaining，驻留 Worker 登记淘汰；第 1、2 档不登记
+// 第 3 档起两个通道剩余都不少于 rotationMinRemaining，驻留 Worker 登记淘汰；第 1、2 档不登记。在 synctest 气泡里按假时钟走：
+// 写入冷却到判断同账号能否换通道再试之间的停顿不会让冷却到期，每次请求只白试一次（原先按墙钟计，CI 上 req-ladder-2 写入第 2 档之后
+// 停顿超过 300ms，同一请求在 Playground 再试、升到第 3 档，第 2 档就登记了淘汰）
 func TestRateLimitEscalatesUntilRetired(t *testing.T) {
-	// 第 3 档要剩余不少于 rotationMinRemaining 才是死槽位
-	skipNearQuotaDay(t, rotationMinRemaining+time.Minute)
-	const limited, healthy = "a-rate@example.com", "b-rate@example.com"
-	upstream := &bareRateUpstream{limited: map[string]bool{limited: true}}
-	service, pool := rateLadderService(t, upstream, limited, healthy)
-	for level := 1; level <= 3; level++ {
-		if level > 1 {
-			waitRateCooldownExpired(t, pool, limited)
+	synctest.Test(t, func(t *testing.T) {
+		// 第 3 档要剩余不少于 rotationMinRemaining 才是死槽位（气泡的假时钟从 2000-01-01 00:00 UTC 起，离太平洋时间零点 8 小时，不会跳过）
+		skipNearQuotaDay(t, rotationMinRemaining+time.Minute)
+		const limited, healthy = "a-rate@example.com", "b-rate@example.com"
+		upstream := &bareRateUpstream{limited: map[string]bool{limited: true}}
+		service, pool := rateLadderService(t, upstream, limited, healthy)
+		for level := 1; level <= 3; level++ {
+			if level > 1 {
+				waitRateCooldownExpired(t, pool, limited)
+			}
+			failRateRequest(t, service, fmt.Sprintf("req-ladder-%d", level), limited)
+			if got := countSourceLogs(service.requests, limited, "账号冷却 | 类型=限流", fmt.Sprintf("连续限流=第 %d 档 | 同步=两个通道", level)); got != 1 {
+				t.Fatalf("第 %d 次失败后日志 = %v，期望一条第 %d 档的冷却", level, serviceLogMessages(service.requests), level)
+			}
+			if level < 3 && service.workers.retirementCount() != 0 {
+				t.Fatalf("第 %d 档不应登记淘汰", level)
+			}
 		}
-		failRateRequest(t, service, fmt.Sprintf("req-ladder-%d", level), limited)
-		if got := countSourceLogs(service.requests, limited, "账号冷却 | 类型=限流", fmt.Sprintf("连续限流=第 %d 档 | 同步=两个通道", level)); got != 1 {
-			t.Fatalf("第 %d 次失败后日志 = %v，期望一条第 %d 档的冷却", level, serviceLogMessages(service.requests), level)
+		// 同一账号两个通道都已冷却：每次都只白试一次，不再换到另一个通道
+		if calls := upstream.called(); len(calls) != 3 {
+			t.Fatalf("上游调用 = %v，期望每次请求只试一次", calls)
 		}
-		if level < 3 && service.workers.retirementCount() != 0 {
-			t.Fatalf("第 %d 档不应登记淘汰", level)
+		playground, build := rateCooldowns(t, pool, limited)
+		for name, until := range map[string]time.Time{"Playground": playground, "Build": build} {
+			if remaining := time.Until(until); remaining < rotationMinRemaining {
+				t.Fatalf("第 3 档后 %s 剩余 %s，期望不少于 %s", name, remaining, rotationMinRemaining)
+			}
 		}
-	}
-	// 同一账号两个通道都已冷却：每次都只白试一次，不再换到另一个通道
-	if calls := upstream.called(); len(calls) != 3 {
-		t.Fatalf("上游调用 = %v，期望每次请求只试一次", calls)
-	}
-	playground, build := rateCooldowns(t, pool, limited)
-	for name, until := range map[string]time.Time{"Playground": playground, "Build": build} {
-		if remaining := time.Until(until); remaining < rotationMinRemaining {
-			t.Fatalf("第 3 档后 %s 剩余 %s，期望不少于 %s", name, remaining, rotationMinRemaining)
+		if !pool.AccountLongCooling(limited, rateLadderModel, rotationMinRemaining) {
+			t.Fatal("第 3 档后该模型应成为死槽位")
 		}
-	}
-	if !pool.AccountLongCooling(limited, rateLadderModel, rotationMinRemaining) {
-		t.Fatal("第 3 档后该模型应成为死槽位")
-	}
-	if got := service.workers.retirementCount(); got != 1 {
-		t.Fatalf("第 3 档后应登记淘汰，登记数 = %d", got)
-	}
-	// 冷却期间不固定账号的请求直接选另一个账号
-	if text, err, _ := runModelRequest(t, service, "req-ladder-other", "", rateLadderModel); err != nil || text != "hello" {
-		t.Fatalf("另一个账号应完成请求：text=%q err=%v", text, err)
-	}
+		if got := service.workers.retirementCount(); got != 1 {
+			t.Fatalf("第 3 档后应登记淘汰，登记数 = %d", got)
+		}
+		// 冷却期间不固定账号的请求直接选另一个账号
+		if text, err, _ := runModelRequest(t, service, "req-ladder-other", "", rateLadderModel); err != nil || text != "hello" {
+			t.Fatalf("另一个账号应完成请求：text=%q err=%v", text, err)
+		}
+	})
 }
 
-// TestRateLimitStrikeResetBySuccess 账号到第 2 档、冷却到期后成功一次：档位清零并写一行“限流档位清零”，之后再失败从第 1 档起
+// TestRateLimitStrikeResetBySuccess 账号到第 2 档、冷却到期后成功一次：档位清零并写一行“限流档位清零”，之后再失败从第 1 档起。
+// 在 synctest 气泡里按假时钟走，同 TestRateLimitEscalatesUntilRetired
 func TestRateLimitStrikeResetBySuccess(t *testing.T) {
-	const account = "a-reset@example.com"
-	upstream := &bareRateUpstream{limited: map[string]bool{account: true}}
-	service, pool := rateLadderService(t, upstream, account)
-	failRateRequest(t, service, "req-reset-1", account)
-	waitRateCooldownExpired(t, pool, account)
-	failRateRequest(t, service, "req-reset-2", account)
-	if countSourceLogs(service.requests, account, "连续限流=第 2 档") != 1 {
-		t.Fatalf("应到第 2 档，日志 = %v", serviceLogMessages(service.requests))
-	}
-	waitRateCooldownExpired(t, pool, account)
-	upstream.set(account, false)
-	if text, err, _ := runModelRequest(t, service, "req-reset-ok", account, rateLadderModel); err != nil || text != "hello" {
-		t.Fatalf("冷却到期后应成功：text=%q err=%v", text, err)
-	}
-	// 成功记录在后台写入，回调写日志
-	pool.WaitBackground()
-	if countSourceLogs(service.requests, account, "限流档位清零 | 范围=", "| 此前连续=第 2 档") != 1 {
-		t.Fatalf("成功后应写档位清零，日志 = %v", serviceLogMessages(service.requests))
-	}
-	upstream.set(account, true)
-	failRateRequest(t, service, "req-reset-3", account)
-	if got := countSourceLogs(service.requests, account, "连续限流=第 1 档"); got != 2 {
-		t.Fatalf("清零后再失败应从第 1 档起：第 1 档日志 %d 条，日志 = %v", got, serviceLogMessages(service.requests))
-	}
-	if countSourceLogs(service.requests, account, "连续限流=第 3 档") != 0 {
-		t.Fatal("清零后不应升到第 3 档")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const account = "a-reset@example.com"
+		upstream := &bareRateUpstream{limited: map[string]bool{account: true}}
+		service, pool := rateLadderService(t, upstream, account)
+		failRateRequest(t, service, "req-reset-1", account)
+		waitRateCooldownExpired(t, pool, account)
+		failRateRequest(t, service, "req-reset-2", account)
+		if countSourceLogs(service.requests, account, "连续限流=第 2 档") != 1 {
+			t.Fatalf("应到第 2 档，日志 = %v", serviceLogMessages(service.requests))
+		}
+		waitRateCooldownExpired(t, pool, account)
+		upstream.set(account, false)
+		if text, err, _ := runModelRequest(t, service, "req-reset-ok", account, rateLadderModel); err != nil || text != "hello" {
+			t.Fatalf("冷却到期后应成功：text=%q err=%v", text, err)
+		}
+		// 成功记录在后台写入，回调写日志
+		pool.WaitBackground()
+		if countSourceLogs(service.requests, account, "限流档位清零 | 范围=", "| 此前连续=第 2 档") != 1 {
+			t.Fatalf("成功后应写档位清零，日志 = %v", serviceLogMessages(service.requests))
+		}
+		upstream.set(account, true)
+		failRateRequest(t, service, "req-reset-3", account)
+		if got := countSourceLogs(service.requests, account, "连续限流=第 1 档 | 同步=两个通道"); got != 2 {
+			t.Fatalf("清零后再失败应从第 1 档起、同步两个通道：第 1 档日志 %d 条，日志 = %v", got, serviceLogMessages(service.requests))
+		}
+		if countSourceLogs(service.requests, account, "连续限流=第 3 档") != 0 {
+			t.Fatal("清零后不应升到第 3 档")
+		}
+		// 每次失败的请求只白试一次（两个通道都已冷却，不在另一通道再试）
+		if calls := upstream.called(); len(calls) != 4 {
+			t.Fatalf("上游调用 = %v，期望 3 次失败、1 次成功各试一次", calls)
+		}
+	})
 }
 
 // TestRateLimitSystemicDoesNotEscalate 号池内 5 个账号都裸限流、又没有任何成功：判定为号池级限流，只写一条 WARN，冷却到期后再失败
-// 也不升档；号池里有一次成功后判定解除，再失败照常升档
+// 也不升档；号池里有一次成功后判定解除，再失败照常升档。在 synctest 气泡里按假时钟走，同 TestRateLimitEscalatesUntilRetired
+// （按墙钟计时停顿超过第 1 档时，不升档的续冷却每次都已到期，固定账号的请求在两个通道间来回再试，直到请求超时）
 func TestRateLimitSystemicDoesNotEscalate(t *testing.T) {
-	accounts := make([]string, 0, 5)
-	limited := make(map[string]bool)
-	for index := range 5 {
-		accountID := fmt.Sprintf("a-systemic-%d@example.com", index)
-		accounts = append(accounts, accountID)
-		limited[accountID] = true
-	}
-	upstream := &bareRateUpstream{limited: limited}
-	service, pool := rateLadderService(t, upstream, accounts...)
-	for round := 1; round <= 2; round++ {
-		for index, accountID := range accounts {
-			if round > 1 {
-				waitRateCooldownExpired(t, pool, accountID)
+	synctest.Test(t, func(t *testing.T) {
+		accounts := make([]string, 0, 5)
+		limited := make(map[string]bool)
+		for index := range 5 {
+			accountID := fmt.Sprintf("a-systemic-%d@example.com", index)
+			accounts = append(accounts, accountID)
+			limited[accountID] = true
+		}
+		upstream := &bareRateUpstream{limited: limited}
+		service, pool := rateLadderService(t, upstream, accounts...)
+		for round := 1; round <= 2; round++ {
+			for index, accountID := range accounts {
+				if round > 1 {
+					waitRateCooldownExpired(t, pool, accountID)
+				}
+				failRateRequest(t, service, fmt.Sprintf("req-systemic-%d-%d", round, index), accountID)
 			}
-			failRateRequest(t, service, fmt.Sprintf("req-systemic-%d-%d", round, index), accountID)
 		}
-	}
-	if got := countSourceLogs(service.requests, "service", "号池级限流 | 模型="+rateLadderModel+" | 号池内 10 分钟内至少 5 个账号返回限流且没有成功，不升级冷却"); got != 1 {
-		t.Fatalf("号池级限流告警 %d 条，期望 1 条；日志 = %v", got, serviceLogMessages(service.requests))
-	}
-	for _, accountID := range accounts {
-		if countSourceLogs(service.requests, accountID, "连续限流=第 2 档") != 0 {
-			t.Fatalf("号池级限流时 %s 不应升档", accountID)
+		if got := countSourceLogs(service.requests, "service", "号池级限流 | 模型="+rateLadderModel+" | 号池内 10 分钟内至少 5 个账号返回限流且没有成功，不升级冷却"); got != 1 {
+			t.Fatalf("号池级限流告警 %d 条，期望 1 条；日志 = %v", got, serviceLogMessages(service.requests))
 		}
-	}
-	// 第二轮每个账号都按号池级限流不升档
-	if got := countSourceLogs(service.requests, "", "连续限流=第 1 档", "号池级限流不升档"); got < len(accounts) {
-		t.Fatalf("号池级限流不升档的冷却日志 %d 条，期望至少 %d 条", got, len(accounts))
-	}
-	// 一个账号恢复并成功：判定解除，另一个账号冷却到期后再失败升到第 2 档
-	waitRateCooldownExpired(t, pool, accounts[0])
-	upstream.set(accounts[0], false)
-	if text, err, _ := runModelRequest(t, service, "req-systemic-ok", accounts[0], rateLadderModel); err != nil || text != "hello" {
-		t.Fatalf("恢复的账号应成功：text=%q err=%v", text, err)
-	}
-	waitRateCooldownExpired(t, pool, accounts[1])
-	failRateRequest(t, service, "req-systemic-after", accounts[1])
-	if countSourceLogs(service.requests, accounts[1], "连续限流=第 2 档") != 1 {
-		t.Fatalf("成功之后应照常升档，日志 = %v", serviceLogMessages(service.requests))
-	}
+		for _, accountID := range accounts {
+			if countSourceLogs(service.requests, accountID, "连续限流=第 2 档") != 0 {
+				t.Fatalf("号池级限流时 %s 不应升档", accountID)
+			}
+		}
+		// 第二轮每个账号都按号池级限流不升档
+		if got := countSourceLogs(service.requests, "", "连续限流=第 1 档", "号池级限流不升档"); got < len(accounts) {
+			t.Fatalf("号池级限流不升档的冷却日志 %d 条，期望至少 %d 条", got, len(accounts))
+		}
+		// 一个账号恢复并成功：判定解除，另一个账号冷却到期后再失败升到第 2 档
+		waitRateCooldownExpired(t, pool, accounts[0])
+		upstream.set(accounts[0], false)
+		if text, err, _ := runModelRequest(t, service, "req-systemic-ok", accounts[0], rateLadderModel); err != nil || text != "hello" {
+			t.Fatalf("恢复的账号应成功：text=%q err=%v", text, err)
+		}
+		waitRateCooldownExpired(t, pool, accounts[1])
+		failRateRequest(t, service, "req-systemic-after", accounts[1])
+		if countSourceLogs(service.requests, accounts[1], "连续限流=第 2 档") != 1 {
+			t.Fatalf("成功之后应照常升档，日志 = %v", serviceLogMessages(service.requests))
+		}
+	})
 }
 
 // TestRateLimitAfterOutputDoesNotEscalate 已向客户端输出内容后的流内裸限流照常冷却，但不作为“冷却到期后仍失败”的证据：
-// 冷却到期后再次在流内失败仍为第 1 档；首事件前的失败照常升档
+// 冷却到期后再次在流内失败仍为第 1 档；首事件前的失败照常升档（只试一次、升到第 2 档）。在 synctest 气泡里按假时钟走，
+// 同 TestRateLimitEscalatesUntilRetired
 func TestRateLimitAfterOutputDoesNotEscalate(t *testing.T) {
-	const account = "a-midstream@example.com"
-	upstream := &bareRateUpstream{limited: map[string]bool{}, midStream: map[string]bool{account: true}}
-	service, pool := rateLadderService(t, upstream, account)
-	for index := range 2 {
-		if index > 0 {
-			waitRateCooldownExpired(t, pool, account)
+	synctest.Test(t, func(t *testing.T) {
+		const account = "a-midstream@example.com"
+		upstream := &bareRateUpstream{limited: map[string]bool{}, midStream: map[string]bool{account: true}}
+		service, pool := rateLadderService(t, upstream, account)
+		for index := range 2 {
+			if index > 0 {
+				waitRateCooldownExpired(t, pool, account)
+			}
+			text, err, _ := runModelRequest(t, service, fmt.Sprintf("req-midstream-%d", index), account, rateLadderModel)
+			var rpcError *aistudio.RPCError
+			if text != "hello" || !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("第 %d 次：text=%q err=%v，期望输出正文后流内 429", index+1, text, err)
+			}
 		}
-		text, err, _ := runModelRequest(t, service, fmt.Sprintf("req-midstream-%d", index), account, rateLadderModel)
-		var rpcError *aistudio.RPCError
-		if text != "hello" || !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("第 %d 次：text=%q err=%v，期望输出正文后流内 429", index+1, text, err)
+		if got := countSourceLogs(service.requests, account, "连续限流=第 1 档", "| 已输出内容后"); got != 2 {
+			t.Fatalf("已输出内容后的限流应两次都为第 1 档：%d 条，日志 = %v", got, serviceLogMessages(service.requests))
 		}
-	}
-	if got := countSourceLogs(service.requests, account, "连续限流=第 1 档", "| 已输出内容后"); got != 2 {
-		t.Fatalf("已输出内容后的限流应两次都为第 1 档：%d 条，日志 = %v", got, serviceLogMessages(service.requests))
-	}
-	waitRateCooldownExpired(t, pool, account)
-	upstream.mu.Lock()
-	upstream.midStream[account] = false
-	upstream.limited[account] = true
-	upstream.mu.Unlock()
-	failRateRequest(t, service, "req-midstream-first", account)
-	if countSourceLogs(service.requests, account, "连续限流=第 2 档") != 1 {
-		t.Fatalf("首事件前的失败应照常升档，日志 = %v", serviceLogMessages(service.requests))
-	}
+		waitRateCooldownExpired(t, pool, account)
+		upstream.mu.Lock()
+		upstream.midStream[account] = false
+		upstream.limited[account] = true
+		upstream.mu.Unlock()
+		failRateRequest(t, service, "req-midstream-first", account)
+		if countSourceLogs(service.requests, account, "连续限流=第 2 档") != 1 || countSourceLogs(service.requests, account, "连续限流=第 3 档") != 0 {
+			t.Fatalf("首事件前的失败应照常升到第 2 档，日志 = %v", serviceLogMessages(service.requests))
+		}
+		// 两个通道都已冷却：首事件前的失败只白试一次，不在另一通道再试
+		if calls := upstream.called(); len(calls) != 3 {
+			t.Fatalf("上游调用 = %v，期望流内失败两次、首事件前的失败一次", calls)
+		}
+	})
 }
 
 // uploadRateUpstream 让 Playground 租约的内联附件上传返回 Drive 的裸 429（Build 通道直接携带 inlineData，不经 Drive）；

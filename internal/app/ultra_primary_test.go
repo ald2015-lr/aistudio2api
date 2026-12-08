@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -667,63 +668,70 @@ type primarySupplyEntry struct {
 }
 
 // TestUltraPrimaryAllCoolingFailsFast Ultra 主用模型候选全部冷却时立即返回全部冷却（不论 400ms 还是 30s 后恢复），Retry-After
-// 为剩余冷却时间，进度写明立即返回；普通号池的主用模型与 Ultra 号池的非主用模型遇到 400ms 的冷却仍然原地等待
+// 为剩余冷却时间，进度写明立即返回；普通号池的主用模型与 Ultra 号池的非主用模型遇到 400ms 的冷却仍然原地等待。
+// 各子测试在 synctest 气泡里按假时钟走：写入的 400ms 冷却到选号、发请求时一定还在；“仍等待”的用时为 400ms 加不到 500ms 的
+// 随机延后（cooldownWakeJitter），落在 [400ms, 900ms) 内。原先按墙钟计，写入冷却（含写盘）到选号之间停顿超过 400ms 时冷却已到期，
+// 400ms 子测试直接取得租约；停顿超过约 100ms 时“仍等待”只靠随机延后凑够 300ms，CI 上会偶发失败
 func TestUltraPrimaryAllCoolingFailsFast(t *testing.T) {
 	for _, cooldown := range []time.Duration{400 * time.Millisecond, 30 * time.Second} {
 		t.Run(cooldown.String(), func(t *testing.T) {
-			service, pool := primaryBusyService(t, nil, primaryTestA)
-			markUltra(t, pool, primaryTestA)
-			setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-			coolModelFor(t, pool, primaryTestA, testRuntimeModel, cooldown)
-			until := time.Now().Add(cooldown)
-			ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), 10*time.Second)
-			defer cancel()
-			lease, err, elapsed := acquirePrimary(ctx, service, aistudio.PoolScopeUltra)
-			var cooling *aistudio.AllCoolingError
-			if lease != nil || !errors.As(err, &cooling) || elapsed > 200*time.Millisecond {
-				t.Fatalf("lease=%v err=%v 用时 %s，期望约 200ms 内返回全部冷却", lease, err, elapsed)
-			}
-			if diff := cooling.RetryAt().Sub(until); diff < -100*time.Millisecond || diff > 100*time.Millisecond {
-				t.Fatalf("最早恢复 = %s，期望约 %s", cooling.RetryAt(), until)
-			}
-			if waiters := dispatchWaiters(service); waiters != 0 {
-				t.Fatalf("立即返回后仍有 %d 个等待者", waiters)
-			}
-			// 经 generateWithRetry：进度写明候选全部冷却立即返回，不向上游发送
-			_, err, elapsed = runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-cooling", "")
-			if !errors.As(err, &cooling) || elapsed > 500*time.Millisecond {
-				t.Fatalf("请求 err=%v 用时 %s，期望立即返回全部冷却", err, elapsed)
-			}
-			if !progressLogged(service, "Ultra 主用模型候选全部冷却，立即返回 429 | 最早恢复=") {
-				t.Fatal("请求进度应写明 Ultra 主用模型候选全部冷却")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				service, pool := primaryBusyService(t, nil, primaryTestA)
+				markUltra(t, pool, primaryTestA)
+				setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+				coolModelFor(t, pool, primaryTestA, testRuntimeModel, cooldown)
+				until := time.Now().Add(cooldown)
+				ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), 10*time.Second)
+				defer cancel()
+				lease, err, elapsed := acquirePrimary(ctx, service, aistudio.PoolScopeUltra)
+				var cooling *aistudio.AllCoolingError
+				if lease != nil || !errors.As(err, &cooling) || elapsed > 200*time.Millisecond {
+					t.Fatalf("lease=%v err=%v 用时 %s，期望约 200ms 内返回全部冷却", lease, err, elapsed)
+				}
+				if diff := cooling.RetryAt().Sub(until); diff < -100*time.Millisecond || diff > 100*time.Millisecond {
+					t.Fatalf("最早恢复 = %s，期望约 %s", cooling.RetryAt(), until)
+				}
+				if waiters := dispatchWaiters(service); waiters != 0 {
+					t.Fatalf("立即返回后仍有 %d 个等待者", waiters)
+				}
+				// 经 generateWithRetry：进度写明候选全部冷却立即返回，不向上游发送
+				_, err, elapsed = runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-cooling", "")
+				if !errors.As(err, &cooling) || elapsed > 500*time.Millisecond {
+					t.Fatalf("请求 err=%v 用时 %s，期望立即返回全部冷却", err, elapsed)
+				}
+				if !progressLogged(service, "Ultra 主用模型候选全部冷却，立即返回 429 | 最早恢复=") {
+					t.Fatal("请求进度应写明 Ultra 主用模型候选全部冷却")
+				}
+			})
 		})
 	}
 	t.Run("普通号池与非主用模型仍等待", func(t *testing.T) {
-		for _, test := range []struct {
-			name  string
-			ultra bool
-			scope aistudio.PoolScope
-		}{
-			{name: "普通号池的主用模型", scope: aistudio.PoolScopeNormal},
-			{name: "Ultra 号池的非主用模型", ultra: true, scope: aistudio.PoolScopeUltra},
-		} {
-			service, pool := primaryBusyService(t, nil, primaryTestA)
-			if test.ultra {
-				markUltra(t, pool, primaryTestA)
-				setUltraPrimaryModels(service, []string{"other-model"}, 0)
-			} else {
-				service.setPrimaryModelSettings([]string{testRuntimeModel}, 0, []string{testRuntimeModel}, 0)
+		synctest.Test(t, func(t *testing.T) {
+			for _, test := range []struct {
+				name  string
+				ultra bool
+				scope aistudio.PoolScope
+			}{
+				{name: "普通号池的主用模型", scope: aistudio.PoolScopeNormal},
+				{name: "Ultra 号池的非主用模型", ultra: true, scope: aistudio.PoolScopeUltra},
+			} {
+				service, pool := primaryBusyService(t, nil, primaryTestA)
+				if test.ultra {
+					markUltra(t, pool, primaryTestA)
+					setUltraPrimaryModels(service, []string{"other-model"}, 0)
+				} else {
+					service.setPrimaryModelSettings([]string{testRuntimeModel}, 0, []string{testRuntimeModel}, 0)
+				}
+				coolModelFor(t, pool, primaryTestA, testRuntimeModel, 400*time.Millisecond)
+				ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, test.scope), 10*time.Second)
+				lease, err, elapsed := acquirePrimary(ctx, service, test.scope)
+				cancel()
+				if err != nil || elapsed < 400*time.Millisecond || elapsed >= 900*time.Millisecond {
+					t.Fatalf("%s：lease=%v err=%v 用时 %s，期望等到 400ms 的冷却结束（加不到 500ms 的随机延后）后取得租约", test.name, lease, err, elapsed)
+				}
+				_ = lease.Release()
 			}
-			coolModelFor(t, pool, primaryTestA, testRuntimeModel, 400*time.Millisecond)
-			ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, test.scope), 10*time.Second)
-			lease, err, elapsed := acquirePrimary(ctx, service, test.scope)
-			cancel()
-			if err != nil || elapsed < 300*time.Millisecond {
-				t.Fatalf("%s：lease=%v err=%v 用时 %s，期望等到冷却结束后取得租约", test.name, lease, err, elapsed)
-			}
-			_ = lease.Release()
-		}
+		})
 	})
 }
 

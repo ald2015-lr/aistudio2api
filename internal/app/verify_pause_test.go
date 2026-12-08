@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -364,7 +365,9 @@ func testAccountDirectory(t *testing.T, pool *aistudio.AccountPool, accountID st
 }
 
 // TestVerifyPauseLiftedDropsRelease 暂停写入时账号忙碌、释放已登记：请求结束前暂停被解除（验证通过、认证文件更新、任一模型成功、
-// 清除 403 记录、到期），账户恢复可调度，释放登记作废，不误关刚恢复的账户的 Worker
+// 清除 403 记录、到期），账户恢复可调度，释放登记作废，不误关刚恢复的账户的 Worker。
+// 在 synctest 气泡里按假时钟走：“到期”写入的 800ms 暂停到补登记释放时一定还在；原先按墙钟计，写入暂停到补登记之间停顿超过 800ms 时
+// 暂停已到期，补登记为 0
 func TestVerifyPauseLiftedDropsRelease(t *testing.T) {
 	lifts := []struct {
 		name string
@@ -392,49 +395,51 @@ func TestVerifyPauseLiftedDropsRelease(t *testing.T) {
 	}
 	for _, testCase := range lifts {
 		t.Run(testCase.name, func(t *testing.T) {
-			manager, pool, requests := partitionTestManager(t, []string{partitionNormalA}, nil, 1, 1, 0, 1)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			service := unschedulableTestService(ctx, manager, pool, requests)
-			withPermissionDenied(t, service)
-			if _, err := manager.promote(ctx, partitionNormalA, testRuntimeModel); err != nil {
-				t.Fatal(err)
-			}
-			release := holdLease(t, pool, partitionNormalA)
-			defer release()
-			// 两个模型要求验证（整户）：任一模型成功即解除
-			for _, modelID := range []string{testRuntimeModel, "second-model"} {
-				service.recordPermissionDenied(partitionNormalA, modelID, aistudio.ChannelPlayground,
-					"AI Studio GenerateContent 返回 HTTP 403、协议错误码 7: "+verifyRequiredMessage, time.Now().Add(-time.Second), nil)
-			}
-			if testCase.short {
-				until := time.Now().Add(800 * time.Millisecond)
-				if err := pool.MarkCooldownIfGeneration(
-					partitionNormalA, "", pool.ModelAccessGeneration(partitionNormalA), time.Now(), until, verifyRequiredPauseReason,
-				); err != nil {
+			synctest.Test(t, func(t *testing.T) {
+				manager, pool, requests := partitionTestManager(t, []string{partitionNormalA}, nil, 1, 1, 0, 1)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				service := unschedulableTestService(ctx, manager, pool, requests)
+				withPermissionDenied(t, service)
+				if _, err := manager.promote(ctx, partitionNormalA, testRuntimeModel); err != nil {
 					t.Fatal(err)
 				}
-			} else {
-				pauseVerifyRequired(t, pool, partitionNormalA)
-			}
-			if added := service.registerUnschedulableWorkers(); added != 1 {
-				t.Fatalf("暂停中的驻留 Worker 应补登记释放，新增 = %d", added)
-			}
-			testCase.lift(t, service, partitionNormalA)
-			if reasons := pool.UnschedulableSet([]string{partitionNormalA}); len(reasons) != 0 {
-				t.Fatalf("暂停解除后应恢复可调度，实际 %v", reasons)
-			}
-			release()
-			time.Sleep(600 * time.Millisecond)
-			if !slices.Contains(manager.WarmAccountIDs(), partitionNormalA) {
-				t.Fatalf("暂停解除后不应关闭刚恢复的账户的 Worker，日志 = %v", serviceLogMessages(requests))
-			}
-			if !waitUntil(time.Second, func() bool { return manager.retirementCount() == 0 }) {
-				t.Fatalf("暂停解除后释放登记应作废，登记数 = %d", manager.retirementCount())
-			}
-			if hasLogContaining(requests, "WAA Worker 释放") {
-				t.Fatalf("不应释放刚恢复的账户的 Worker，日志 = %v", serviceLogMessages(requests))
-			}
+				release := holdLease(t, pool, partitionNormalA)
+				defer release()
+				// 两个模型要求验证（整户）：任一模型成功即解除
+				for _, modelID := range []string{testRuntimeModel, "second-model"} {
+					service.recordPermissionDenied(partitionNormalA, modelID, aistudio.ChannelPlayground,
+						"AI Studio GenerateContent 返回 HTTP 403、协议错误码 7: "+verifyRequiredMessage, time.Now().Add(-time.Second), nil)
+				}
+				if testCase.short {
+					until := time.Now().Add(800 * time.Millisecond)
+					if err := pool.MarkCooldownIfGeneration(
+						partitionNormalA, "", pool.ModelAccessGeneration(partitionNormalA), time.Now(), until, verifyRequiredPauseReason,
+					); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					pauseVerifyRequired(t, pool, partitionNormalA)
+				}
+				if added := service.registerUnschedulableWorkers(); added != 1 {
+					t.Fatalf("暂停中的驻留 Worker 应补登记释放，新增 = %d", added)
+				}
+				testCase.lift(t, service, partitionNormalA)
+				if reasons := pool.UnschedulableSet([]string{partitionNormalA}); len(reasons) != 0 {
+					t.Fatalf("暂停解除后应恢复可调度，实际 %v", reasons)
+				}
+				release()
+				time.Sleep(600 * time.Millisecond)
+				if !slices.Contains(manager.WarmAccountIDs(), partitionNormalA) {
+					t.Fatalf("暂停解除后不应关闭刚恢复的账户的 Worker，日志 = %v", serviceLogMessages(requests))
+				}
+				if !waitUntil(time.Second, func() bool { return manager.retirementCount() == 0 }) {
+					t.Fatalf("暂停解除后释放登记应作废，登记数 = %d", manager.retirementCount())
+				}
+				if hasLogContaining(requests, "WAA Worker 释放") {
+					t.Fatalf("不应释放刚恢复的账户的 Worker，日志 = %v", serviceLogMessages(requests))
+				}
+			})
 		})
 	}
 }

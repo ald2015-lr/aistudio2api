@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -168,34 +169,38 @@ func TestPrimaryQueueWaitUltraScope(t *testing.T) {
 }
 
 // TestPrimaryCoolingKeepsQueueing 候选全部冷却时沿用原规则：一分钟内恢复的冷却照常排队等待，不计入排队预算，
-// 排队上限为 0 也不会按号池繁忙返回；冷却结束后取得租约
+// 排队上限为 0 也不会按号池繁忙返回；冷却结束后取得租约。在 synctest 气泡里按假时钟走：写入的 400ms 冷却到选号时一定还在，
+// 等冷却为剩余的 400ms 加不到 500ms 的随机延后。原先按墙钟计，写入冷却（含写盘）到开始选号之间停顿超过约 100ms 时，
+// 只靠随机延后凑够 300ms，CI 上会偶发失败
 func TestPrimaryCoolingKeepsQueueing(t *testing.T) {
-	service, pool := primaryBusyService(t, nil, primaryTestA)
-	ctx, cancel := context.WithTimeout(service.lifecycle, 10*time.Second)
-	defer cancel()
-	until := time.Now().Add(400 * time.Millisecond)
-	if err := pool.MarkCooldownIfGeneration(primaryTestA, testRuntimeModel, pool.ModelAccessGeneration(primaryTestA), time.Now(), until, "分钟限额"); err != nil {
-		t.Fatal(err)
-	}
-	service.setPrimaryModels([]string{testRuntimeModel}, 0)
-	lease, err, elapsed := acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
-	if err != nil {
-		t.Fatalf("冷却结束后应取得租约，实际 err=%v", err)
-	}
-	if elapsed < 300*time.Millisecond {
-		t.Fatalf("冷却中 %s 就取得了租约，期望等到冷却结束", elapsed)
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatal(err)
-	}
-	// 一分钟内不恢复的冷却仍按全部冷却返回，不是号池繁忙
-	if err := pool.MarkCooldownIfGeneration(primaryTestA, testRuntimeModel, pool.ModelAccessGeneration(primaryTestA), time.Now(), time.Now().Add(2*time.Hour), "每日限额"); err != nil {
-		t.Fatal(err)
-	}
-	var cooling *aistudio.AllCoolingError
-	if _, err, _ := acquirePrimary(ctx, service, aistudio.PoolScopeNormal); !errors.As(err, &cooling) {
-		t.Fatalf("全部长时间冷却时 err=%v，期望全部冷却错误", err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		service, pool := primaryBusyService(t, nil, primaryTestA)
+		ctx, cancel := context.WithTimeout(service.lifecycle, 10*time.Second)
+		defer cancel()
+		until := time.Now().Add(400 * time.Millisecond)
+		if err := pool.MarkCooldownIfGeneration(primaryTestA, testRuntimeModel, pool.ModelAccessGeneration(primaryTestA), time.Now(), until, "分钟限额"); err != nil {
+			t.Fatal(err)
+		}
+		service.setPrimaryModels([]string{testRuntimeModel}, 0)
+		lease, err, elapsed := acquirePrimary(ctx, service, aistudio.PoolScopeNormal)
+		if err != nil {
+			t.Fatalf("冷却结束后应取得租约，实际 err=%v", err)
+		}
+		if elapsed < 300*time.Millisecond {
+			t.Fatalf("冷却中 %s 就取得了租约，期望等到冷却结束", elapsed)
+		}
+		if err := lease.Release(); err != nil {
+			t.Fatal(err)
+		}
+		// 一分钟内不恢复的冷却仍按全部冷却返回，不是号池繁忙
+		if err := pool.MarkCooldownIfGeneration(primaryTestA, testRuntimeModel, pool.ModelAccessGeneration(primaryTestA), time.Now(), time.Now().Add(2*time.Hour), "每日限额"); err != nil {
+			t.Fatal(err)
+		}
+		var cooling *aistudio.AllCoolingError
+		if _, err, _ := acquirePrimary(ctx, service, aistudio.PoolScopeNormal); !errors.As(err, &cooling) {
+			t.Fatalf("全部长时间冷却时 err=%v，期望全部冷却错误", err)
+		}
+	})
 }
 
 // runPrimaryRequest 执行一次主用模型的生成请求，返回正文、错误与用时

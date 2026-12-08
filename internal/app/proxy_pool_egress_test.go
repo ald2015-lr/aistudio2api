@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -305,116 +306,125 @@ func TestLimitedStandbyKeepsPooledAccounts(t *testing.T) {
 }
 
 // TestProxyPortCooledRelaxesLadder 端口冷却撤回误伤（§18 第 4 条，规则 A）：a 在端口上裸限流被逐级冷却，归还后 b 拿到同一端口也裸限流，
-// 端口冷却；回调撤回 a 与 b 的逐级冷却（包括 b 刚写的这一次）、让正用端口的 b 换端口重启。裸 429 的冷却行末尾带端口
+// 端口冷却；回调撤回 a 与 b 的逐级冷却（包括 b 刚写的这一次）、让正用端口的 b 换端口重启。裸 429 的冷却行末尾带端口。
+// 在 synctest 气泡里按假时钟走：撤回在后台执行，可能赶在 b 的请求判断同账号能否换通道再试之前把 b 缩成 100ms 的短冷却，按墙钟计时
+// 这之间停顿超过 100ms 时短冷却已到期，b 在另一通道再试，而 b 的 Worker 已登记换端口重启，再试要重新启动 Worker、连外网
 func TestProxyPortCooledRelaxesLadder(t *testing.T) {
-	skipNearQuotaDay(t, time.Hour)
-	upstream := &bareRateUpstream{limited: map[string]bool{"a@example.com": true, "b@example.com": true}, midStream: map[string]bool{}}
-	service, pool := rateLadderService(t, upstream, "a@example.com", "b@example.com")
-	// 第 1 档 2 分钟：比撤回后的短冷却长，又不到淘汰门槛（不登记淘汰，不干扰后台关闭的检查）
-	service.rateLimitLadder = []time.Duration{2 * time.Minute, 5 * time.Minute, rateLimitLevel3, rateLimitLevel4}
-	service.egress = newEgressGuard(pool, service.requests)
-	service.egress.shortCooldown = 100 * time.Millisecond
-	t.Cleanup(service.egress.relaxWG.Wait)
-	ipPool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
-	ipPool.configure(staticProxyPool(10001, 10001), "", 2)
-	ipPool.attach(pool)
-	service.workers.proxyPool = ipPool
-	ipPool.setPortCooledHook(service.proxyPortCooled)
+	synctest.Test(t, func(t *testing.T) {
+		// 假时钟从 2000-01-01 00:00 UTC 起，离太平洋时间零点 8 小时，不会跳过
+		skipNearQuotaDay(t, time.Hour)
+		upstream := &bareRateUpstream{limited: map[string]bool{"a@example.com": true, "b@example.com": true}, midStream: map[string]bool{}}
+		service, pool := rateLadderService(t, upstream, "a@example.com", "b@example.com")
+		// 第 1 档 2 分钟：比撤回后的短冷却长，又不到淘汰门槛（不登记淘汰，不干扰后台关闭的检查）
+		service.rateLimitLadder = []time.Duration{2 * time.Minute, 5 * time.Minute, rateLimitLevel3, rateLimitLevel4}
+		service.egress = newEgressGuard(pool, service.requests)
+		service.egress.shortCooldown = 100 * time.Millisecond
+		t.Cleanup(service.egress.relaxWG.Wait)
+		ipPool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
+		ipPool.configure(staticProxyPool(10001, 10001), "", 2)
+		ipPool.attach(pool)
+		service.workers.proxyPool = ipPool
+		ipPool.setPortCooledHook(service.proxyPortCooled)
 
-	leaseA := ipPool.acquire("a@example.com", "a@example.com", proxyPoolKindWorker, "a", "")
-	leaseA.attach(&fakeProxyCloser{})
-	failRateRequest(t, service, "r-a", "a@example.com")
-	if until, _ := rateCooldowns(t, pool, "a@example.com"); time.Until(until) < time.Minute {
-		t.Fatalf("a 应被逐级冷却第 1 档（2 分钟），到期 %s", until)
-	}
-	leaseA.release()
-	leaseB := ipPool.acquire("b@example.com", "b@example.com", proxyPoolKindWorker, "b", "")
-	leaseB.attach(&fakeProxyCloser{})
-	defer leaseB.release()
-	if leaseB.Slot() != "10001" {
-		t.Fatalf("b 的端口 = %q", leaseB.Slot())
-	}
-	// b 刚在别的出口上成功过：到这个端口就被拒是 IP 的证据
-	markProxyPoolProven(ipPool, "b@example.com")
-	failRateRequest(t, service, "r-b", "b@example.com")
-	service.egress.relaxWG.Wait()
-	if status := ipPool.status(); status.Cooling != 1 {
-		t.Fatalf("两个账号在同一端口裸限流后应冷却：%+v", status)
-	}
-	for _, id := range []string{"a@example.com", "b@example.com"} {
-		status, _ := pool.StatusOf(id)
-		cooldown := status.Cooldowns[rateLadderModel]
-		if !strings.HasPrefix(cooldown.Reason, "限流: 出口限流撤回（原第 1 档），") || time.Until(cooldown.Until) > time.Second {
-			t.Fatalf("%s 的冷却应撤回到短冷却：%+v", id, cooldown)
+		leaseA := ipPool.acquire("a@example.com", "a@example.com", proxyPoolKindWorker, "a", "")
+		leaseA.attach(&fakeProxyCloser{})
+		failRateRequest(t, service, "r-a", "a@example.com")
+		if until, _ := rateCooldowns(t, pool, "a@example.com"); time.Until(until) < time.Minute {
+			t.Fatalf("a 应被逐级冷却第 1 档（2 分钟），到期 %s", until)
 		}
-	}
-	if got := countSourceLogs(service.requests, "service", "IP 池端口冷却：撤回逐级冷却并换端口重启 Worker", "端口=10001",
-		"规则=不同账号返回限流", "撤回账号=2", "重启 Worker=1"); got != 1 {
-		t.Fatalf("撤回日志 %d 条", got)
-	}
-	if got := countSourceLogs(service.requests, "", "账号冷却 | 类型=限流", "连续限流=第 1 档", "| 端口=10001"); got < 2 {
-		t.Fatalf("裸 429 的冷却行应带端口，得到 %d 条", got)
-	}
-	deadline := time.Now().Add(10 * time.Second)
-	for service.workers.hasWorker("b@example.com") {
-		if time.Now().After(deadline) {
-			t.Fatal("正用冷却端口的 b 的 Worker 应在后台关闭")
+		leaseA.release()
+		leaseB := ipPool.acquire("b@example.com", "b@example.com", proxyPoolKindWorker, "b", "")
+		leaseB.attach(&fakeProxyCloser{})
+		defer leaseB.release()
+		if leaseB.Slot() != "10001" {
+			t.Fatalf("b 的端口 = %q", leaseB.Slot())
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !service.workers.hasWorker("a@example.com") {
-		t.Fatal("已经不用这个端口的 a 不应被关闭 Worker")
-	}
-	waitForLog(t, service.requests, "IP 池端口冷却，已关闭用这个端口的 Worker")
+		// b 刚在别的出口上成功过：到这个端口就被拒是 IP 的证据
+		markProxyPoolProven(ipPool, "b@example.com")
+		failRateRequest(t, service, "r-b", "b@example.com")
+		service.egress.relaxWG.Wait()
+		if status := ipPool.status(); status.Cooling != 1 {
+			t.Fatalf("两个账号在同一端口裸限流后应冷却：%+v", status)
+		}
+		for _, id := range []string{"a@example.com", "b@example.com"} {
+			status, _ := pool.StatusOf(id)
+			cooldown := status.Cooldowns[rateLadderModel]
+			if !strings.HasPrefix(cooldown.Reason, "限流: 出口限流撤回（原第 1 档），") || time.Until(cooldown.Until) > time.Second {
+				t.Fatalf("%s 的冷却应撤回到短冷却：%+v", id, cooldown)
+			}
+		}
+		if got := countSourceLogs(service.requests, "service", "IP 池端口冷却：撤回逐级冷却并换端口重启 Worker", "端口=10001",
+			"规则=不同账号返回限流", "撤回账号=2", "重启 Worker=1"); got != 1 {
+			t.Fatalf("撤回日志 %d 条", got)
+		}
+		if got := countSourceLogs(service.requests, "", "账号冷却 | 类型=限流", "连续限流=第 1 档", "| 端口=10001"); got < 2 {
+			t.Fatalf("裸 429 的冷却行应带端口，得到 %d 条", got)
+		}
+		deadline := time.Now().Add(10 * time.Second)
+		for service.workers.hasWorker("b@example.com") {
+			if time.Now().After(deadline) {
+				t.Fatal("正用冷却端口的 b 的 Worker 应在后台关闭")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !service.workers.hasWorker("a@example.com") {
+			t.Fatal("已经不用这个端口的 a 不应被关闭 Worker")
+		}
+		waitForLog(t, service.requests, "IP 池端口冷却，已关闭用这个端口的 Worker")
+	})
 }
 
 // TestProxyPortCooledPardonsBadAccount 端口冷却撤回误伤也撤回坏号记忆（复查 1-1、2-2）：a 在独占端口上连续两次裸 429 被标坏号
 // （只在这个端口上被拒），归还后刚在别的出口上成功过的 b 在同一端口裸 429，规则 A 冷却端口；a 不再是坏号（回到预热、扩容与替补的候选），
-// b 的连续次数清零（换到好端口后再偶发一次裸 429 不标坏号），撤回日志带撤回坏号数
+// b 的连续次数清零（换到好端口后再偶发一次裸 429 不标坏号），撤回日志带撤回坏号数。在 synctest 气泡里按假时钟走：a 的第 1、2 档
+// （testRateLadder）与 b 撤回后的 100ms 短冷却在请求判断同账号能否换通道再试时都还在，同 TestProxyPortCooledRelaxesLadder
 func TestProxyPortCooledPardonsBadAccount(t *testing.T) {
-	skipNearQuotaDay(t, time.Hour)
-	upstream := &bareRateUpstream{limited: map[string]bool{"a@example.com": true, "b@example.com": true}, midStream: map[string]bool{}}
-	service, pool := rateLadderService(t, upstream, "a@example.com", "b@example.com")
-	service.egress = newEgressGuard(pool, service.requests)
-	service.egress.shortCooldown = 100 * time.Millisecond
-	t.Cleanup(service.egress.relaxWG.Wait)
-	memory := openBadAccountMemory("", service.requests)
-	service.workers.badAccounts.Store(memory)
-	ipPool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
-	ipPool.configure(staticProxyPool(10001, 10001), "", 2)
-	ipPool.attach(pool)
-	service.workers.proxyPool = ipPool
-	ipPool.setPortCooledHook(service.proxyPortCooled)
+	synctest.Test(t, func(t *testing.T) {
+		// 假时钟从 2000-01-01 00:00 UTC 起，离太平洋时间零点 8 小时，不会跳过
+		skipNearQuotaDay(t, time.Hour)
+		upstream := &bareRateUpstream{limited: map[string]bool{"a@example.com": true, "b@example.com": true}, midStream: map[string]bool{}}
+		service, pool := rateLadderService(t, upstream, "a@example.com", "b@example.com")
+		service.egress = newEgressGuard(pool, service.requests)
+		service.egress.shortCooldown = 100 * time.Millisecond
+		t.Cleanup(service.egress.relaxWG.Wait)
+		memory := openBadAccountMemory("", service.requests)
+		service.workers.badAccounts.Store(memory)
+		ipPool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
+		ipPool.configure(staticProxyPool(10001, 10001), "", 2)
+		ipPool.attach(pool)
+		service.workers.proxyPool = ipPool
+		ipPool.setPortCooledHook(service.proxyPortCooled)
 
-	leaseA := ipPool.acquire("a@example.com", "a@example.com", proxyPoolKindWorker, "a", "")
-	leaseA.attach(&fakeProxyCloser{})
-	failRateRequest(t, service, "r-a1", "a@example.com")
-	waitRateCooldownExpired(t, pool, "a@example.com")
-	failRateRequest(t, service, "r-a2", "a@example.com")
-	if !memory.bad("a@example.com") {
-		t.Fatal("前提：a 连续两次裸 429 后应标坏号")
-	}
-	leaseA.release()
-	leaseB := ipPool.acquire("b@example.com", "b@example.com", proxyPoolKindWorker, "b", "")
-	leaseB.attach(&fakeProxyCloser{})
-	defer leaseB.release()
-	markProxyPoolProven(ipPool, "b@example.com")
-	failRateRequest(t, service, "r-b", "b@example.com")
-	service.egress.relaxWG.Wait()
-	if status := ipPool.status(); status.Cooling != 1 {
-		t.Fatalf("端口应冷却：%+v", status)
-	}
-	if memory.bad("a@example.com") {
-		t.Fatal("端口按规则 A 冷却（被拒的是 IP）后，a 不应再是坏号")
-	}
-	memory.observe("b@example.com", "b", egressBare)
-	if memory.bad("b@example.com") {
-		t.Fatal("b 的连续裸限流次数应随撤回清零，之后一次裸 429 不标坏号")
-	}
-	if got := countSourceLogs(service.requests, "service", "IP 池端口冷却：撤回逐级冷却并换端口重启 Worker", "端口=10001",
-		"规则=不同账号返回限流", "撤回账号=2", "撤回坏号=1"); got != 1 {
-		t.Fatalf("撤回日志应带撤回坏号数，得到 %d 条", got)
-	}
+		leaseA := ipPool.acquire("a@example.com", "a@example.com", proxyPoolKindWorker, "a", "")
+		leaseA.attach(&fakeProxyCloser{})
+		failRateRequest(t, service, "r-a1", "a@example.com")
+		waitRateCooldownExpired(t, pool, "a@example.com")
+		failRateRequest(t, service, "r-a2", "a@example.com")
+		if !memory.bad("a@example.com") {
+			t.Fatal("前提：a 连续两次裸 429 后应标坏号")
+		}
+		leaseA.release()
+		leaseB := ipPool.acquire("b@example.com", "b@example.com", proxyPoolKindWorker, "b", "")
+		leaseB.attach(&fakeProxyCloser{})
+		defer leaseB.release()
+		markProxyPoolProven(ipPool, "b@example.com")
+		failRateRequest(t, service, "r-b", "b@example.com")
+		service.egress.relaxWG.Wait()
+		if status := ipPool.status(); status.Cooling != 1 {
+			t.Fatalf("端口应冷却：%+v", status)
+		}
+		if memory.bad("a@example.com") {
+			t.Fatal("端口按规则 A 冷却（被拒的是 IP）后，a 不应再是坏号")
+		}
+		memory.observe("b@example.com", "b", egressBare)
+		if memory.bad("b@example.com") {
+			t.Fatal("b 的连续裸限流次数应随撤回清零，之后一次裸 429 不标坏号")
+		}
+		if got := countSourceLogs(service.requests, "service", "IP 池端口冷却：撤回逐级冷却并换端口重启 Worker", "端口=10001",
+			"规则=不同账号返回限流", "撤回账号=2", "撤回坏号=1"); got != 1 {
+			t.Fatalf("撤回日志应带撤回坏号数，得到 %d 条", got)
+		}
+	})
 }
 
 // TestProxyPortCooledResetsWorkerOnUpstream 规则 B（连续 2 次连不上上游代理）冷却端口时只让正用端口的 Worker 换端口重启，不撤回冷却；

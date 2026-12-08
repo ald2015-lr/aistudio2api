@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -62,44 +63,48 @@ func TestAcquireLeaseCoolingAfterDeadline(t *testing.T) {
 }
 
 // TestAcquireLeaseCoolingCumulative 冷却排队按整个请求累计：同一份累计里已等了 59.8 秒时，600ms 后恢复的冷却也不再等、立即按全部冷却返回；
-// 新的一份累计照常等到恢复取得租约，等的时间计入累计
+// 新的一份累计照常等到恢复取得租约，等的时间计入累计。在 synctest 气泡里按假时钟走：cool() 写入的 600ms 冷却到第二次选号时一定还在，
+// 等冷却为剩余的 600ms 加不到 500ms 的随机延后（cooldownWakeJitter）。原先按墙钟计，写入冷却后的调度、GC 或写盘停顿超过约 100ms 时
+// 剩余已不到 500ms，只靠随机延后凑够等待时间，CI 上会偶发失败
 func TestAcquireLeaseCoolingCumulative(t *testing.T) {
-	service, pool := primaryBusyService(t, nil, primaryTestA)
-	cool := func() {
-		t.Helper()
-		if err := pool.MarkCooldownIfGeneration(primaryTestA, testRuntimeModel, pool.ModelAccessGeneration(primaryTestA), time.Now(),
-			time.Now().Add(600*time.Millisecond), "分钟限额"); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		service, pool := primaryBusyService(t, nil, primaryTestA)
+		cool := func() {
+			t.Helper()
+			if err := pool.MarkCooldownIfGeneration(primaryTestA, testRuntimeModel, pool.ModelAccessGeneration(primaryTestA), time.Now(),
+				time.Now().Add(600*time.Millisecond), "分钟限额"); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	selection := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"}
+		selection := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"}
 
-	cool()
-	spent := withCoolingWait(service.lifecycle)
-	coolingWaitFromContext(spent).add(cooldownQueueLimit - 200*time.Millisecond)
-	startedAt := time.Now()
-	lease, err := service.acquireWarmLease(spent, selection)
-	if lease != nil {
+		cool()
+		spent := withCoolingWait(service.lifecycle)
+		coolingWaitFromContext(spent).add(cooldownQueueLimit - 200*time.Millisecond)
+		startedAt := time.Now()
+		lease, err := service.acquireWarmLease(spent, selection)
+		if lease != nil {
+			_ = lease.Release()
+		}
+		var cooling *aistudio.AllCoolingError
+		if !errors.As(err, &cooling) || time.Since(startedAt) >= 300*time.Millisecond {
+			t.Fatalf("累计已近上限时 err = %v（%s），期望立即按全部冷却返回", err, time.Since(startedAt))
+		}
+
+		fresh := withCoolingWait(service.lifecycle)
+		startedAt = time.Now()
+		lease, err = service.acquireWarmLease(fresh, selection)
+		if err != nil {
+			t.Fatalf("新的累计应等到冷却结束取得租约，实际 %v", err)
+		}
 		_ = lease.Release()
-	}
-	var cooling *aistudio.AllCoolingError
-	if !errors.As(err, &cooling) || time.Since(startedAt) >= 300*time.Millisecond {
-		t.Fatalf("累计已近上限时 err = %v（%s），期望立即按全部冷却返回", err, time.Since(startedAt))
-	}
-
-	fresh := withCoolingWait(service.lifecycle)
-	startedAt = time.Now()
-	lease, err = service.acquireWarmLease(fresh, selection)
-	if err != nil {
-		t.Fatalf("新的累计应等到冷却结束取得租约，实际 %v", err)
-	}
-	_ = lease.Release()
-	if elapsed := time.Since(startedAt); elapsed < 500*time.Millisecond {
-		t.Fatalf("%s 就取得了租约，期望等到冷却结束", elapsed)
-	}
-	if waited := coolingWaitFromContext(fresh).waited(); waited < 500*time.Millisecond {
-		t.Fatalf("累计的冷却排队 = %s，期望计入这次约 600ms 的等待", waited)
-	}
+		if elapsed := time.Since(startedAt); elapsed < 500*time.Millisecond {
+			t.Fatalf("%s 就取得了租约，期望等到冷却结束", elapsed)
+		}
+		if waited := coolingWaitFromContext(fresh).waited(); waited < 500*time.Millisecond {
+			t.Fatalf("累计的冷却排队 = %s，期望计入这次约 600ms 的等待", waited)
+		}
+	})
 }
 
 // TestGenerateCoolingAfterDeadlineFastFails 生成请求的唯一账号冷却 30 秒、首事件前期限 1 秒：选号立即按全部冷却结束，请求以 AllCoolingError
@@ -162,33 +167,38 @@ func (upstream *coolingSwapUpstream) Generate(ctx context.Context, request aistu
 }
 
 // TestGenerateCoolingWaitSharedAcrossAttempts 冷却排队按整个请求累计（经请求上下文注入 1 秒的上限）：第一次选号等了约 700ms 冷却，
-// 额度失败换号后另一个账号又要冷却约 700ms，累计超过上限，立即结束，不再等第二次（原先每次选号各自从 0 计）
+// 额度失败换号后另一个账号又要冷却约 700ms，累计超过上限，立即结束，不再等第二次（原先每次选号各自从 0 计）。
+// 在 synctest 气泡里按假时钟走：另一个账号的 700ms 冷却在第一次失败时写入，换号选号时一定还在；第一次等冷却为 700ms 加不到 500ms 的
+// 随机延后（cooldownWakeJitter），假时钟下用时在 [700ms, 1.2s) 内，不受停顿影响。原先按墙钟计，这之间的调度或 GC 停顿超过 700ms 时
+// 冷却已到期，换号直接取得账号完成请求，用时也会超过 1.3s 的上限
 func TestGenerateCoolingWaitSharedAcrossAttempts(t *testing.T) {
-	accounts := []string{"swap-a@example.com", "swap-b@example.com"}
-	upstream := &coolingSwapUpstream{bareRateUpstream: &bareRateUpstream{limited: map[string]bool{}}, accounts: accounts, swap: 700 * time.Millisecond}
-	service, pool := firstEventTestService(t, upstream, 0, accounts...)
-	upstream.pool = pool
-	for _, accountID := range accounts {
-		if err := pool.MarkCooldownIfGeneration(accountID, testRuntimeModel, pool.ModelAccessGeneration(accountID), time.Now(),
-			time.Now().Add(700*time.Millisecond), "分钟限额"); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		accounts := []string{"swap-a@example.com", "swap-b@example.com"}
+		upstream := &coolingSwapUpstream{bareRateUpstream: &bareRateUpstream{limited: map[string]bool{}}, accounts: accounts, swap: 700 * time.Millisecond}
+		service, pool := firstEventTestService(t, upstream, 0, accounts...)
+		upstream.pool = pool
+		for _, accountID := range accounts {
+			if err := pool.MarkCooldownIfGeneration(accountID, testRuntimeModel, pool.ModelAccessGeneration(accountID), time.Now(),
+				time.Now().Add(700*time.Millisecond), "分钟限额"); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	text, err, elapsed := runPrimaryRequestWith(t, service, withCoolingWaitLimit(service.lifecycle, time.Second), "req-cooling-shared", "")
-	if text != "" || err == nil {
-		t.Fatalf("累计超过上限后应立即结束：text=%q err=%v，调用 %v", text, err, upstream.called())
-	}
-	var cooling *aistudio.AllCoolingError
-	var quota *aistudio.PrimaryQuotaError
-	if !errors.As(err, &cooling) && !errors.As(err, &quota) {
-		t.Fatalf("err = %v，期望按全部冷却或额度不足（429）结束", err)
-	}
-	if calls := upstream.called(); len(calls) != 1 {
-		t.Fatalf("上游生成调用 = %v，期望只有第一次", calls)
-	}
-	if elapsed >= 1300*time.Millisecond {
-		t.Fatalf("%s 后才结束，期望第一次等冷却后不再等第二次", elapsed)
-	}
+		text, err, elapsed := runPrimaryRequestWith(t, service, withCoolingWaitLimit(service.lifecycle, time.Second), "req-cooling-shared", "")
+		if text != "" || err == nil {
+			t.Fatalf("累计超过上限后应立即结束：text=%q err=%v，调用 %v", text, err, upstream.called())
+		}
+		var cooling *aistudio.AllCoolingError
+		var quota *aistudio.PrimaryQuotaError
+		if !errors.As(err, &cooling) && !errors.As(err, &quota) {
+			t.Fatalf("err = %v，期望按全部冷却或额度不足（429）结束", err)
+		}
+		if calls := upstream.called(); len(calls) != 1 {
+			t.Fatalf("上游生成调用 = %v，期望只有第一次", calls)
+		}
+		if elapsed < 700*time.Millisecond || elapsed >= 1300*time.Millisecond {
+			t.Fatalf("%s 后结束，期望第一次等完约 700ms 的冷却后不再等第二次", elapsed)
+		}
+	})
 }
 
 // TestModelFallbackCoolingQueueSpent 普通路径（MODEL_FALLBACKS 范围 all）argon 在全部账户上冷却 2 秒、这个请求的冷却排队上限只剩不到

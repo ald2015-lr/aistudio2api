@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -190,26 +191,30 @@ func TestOtherQueueWaitDisabled(t *testing.T) {
 // TestOtherQueueWaitCoolingNotCounted ③：候选全部冷却、1 分钟内恢复时照常原地等，等待不计入其他模型的排队上限。
 // 上限 1s、冷却 900ms（冷却到期后的最后一次复查另有不到 500ms 的随机延后），账号一直被占到 1.7s：冷却结束后的忙碌等待（容量原因，
 // 计入上限）不到 1s，冷却不计入时截止时间在 1.9s 以后，请求等到账号空出后成功；冷却若被计入，截止时间在 1s，冷却结束后的忙碌等待
-// 立即或很快按号池繁忙结束
+// 立即或很快按号池繁忙结束。在 synctest 气泡里按假时钟走：写入冷却到开始排队之间假时钟不前进，900ms 的冷却整段落在排队里，
+// 账号正好在开始排队后 1.7s 空出，用时不少于 1.7s。原先按墙钟计，写入冷却（含写盘）到开始排队之间停顿超过 200ms 时，
+// 不计入上限的冷却等待（剩余冷却加随机延后）可能不到 700ms，截止时间早于账号空出，请求按号池繁忙结束，CI 上会偶发失败
 func TestOtherQueueWaitCoolingNotCounted(t *testing.T) {
-	recorder := &channelRecorder{}
-	service, pool := primaryBusyService(t, recorder, primaryTestA)
-	service.setOtherQueueWait(time.Second)
-	coolModelFor(t, pool, primaryTestA, testRuntimeModel, 900*time.Millisecond)
-	// 账号在冷却期间就被占着（冷却中的候选按冷却等待，不按忙碌），1.7s 时才空出
-	release := holdLease(t, pool, primaryTestA)
-	timer := time.AfterFunc(1700*time.Millisecond, release)
-	defer timer.Stop()
-	text, err, elapsed := runOtherRequest(t, service, "req-other-cooling", 20*time.Second)
-	if err != nil || text != "hello" {
-		t.Fatalf("text=%q err=%v，冷却等待不计入上限，期望冷却结束、账号空出后成功", text, err)
-	}
-	if elapsed < 1600*time.Millisecond {
-		t.Fatalf("用时 %s，期望等到冷却结束、账号空出（约 1.7s）", elapsed)
-	}
-	if calls := recorder.called(); len(calls) != 1 {
-		t.Fatalf("上游调用 = %v，期望冷却结束后发送一次", calls)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		recorder := &channelRecorder{}
+		service, pool := primaryBusyService(t, recorder, primaryTestA)
+		service.setOtherQueueWait(time.Second)
+		coolModelFor(t, pool, primaryTestA, testRuntimeModel, 900*time.Millisecond)
+		// 账号在冷却期间就被占着（冷却中的候选按冷却等待，不按忙碌），1.7s 时才空出
+		release := holdLease(t, pool, primaryTestA)
+		timer := time.AfterFunc(1700*time.Millisecond, release)
+		defer timer.Stop()
+		text, err, elapsed := runOtherRequest(t, service, "req-other-cooling", 20*time.Second)
+		if err != nil || text != "hello" {
+			t.Fatalf("text=%q err=%v，冷却等待不计入上限，期望冷却结束、账号空出后成功", text, err)
+		}
+		if elapsed < 1700*time.Millisecond {
+			t.Fatalf("用时 %s，期望等到冷却结束、账号空出（1.7s）", elapsed)
+		}
+		if calls := recorder.called(); len(calls) != 1 {
+			t.Fatalf("上游调用 = %v，期望冷却结束后发送一次", calls)
+		}
+	})
 }
 
 // TestOtherQueueWaitCreditsColdStart ④：请求自己现场冷启动的浏览器启动时长延后截止时间（规则与主用模型相同）：600ms 的冷启动失败后，
