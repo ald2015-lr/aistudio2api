@@ -1,13 +1,14 @@
-# 交接文档（2026-12-08）
+# 交接文档（2026-12-09）
 
-这份文档记录到 2026-12-08 为止的开发状态，方便接手的人从中断处继续。各项改动的细节以提交信息、`docs/upstream-port.md`、`docs/cluster.md`、`docs/cluster-plan.md` 为准，这里只写现状、缺口和下一步。
+这份文档记录到 2026-12-09 为止的开发状态，方便接手的人从中断处继续。各项改动的细节以提交信息、`docs/upstream-port.md`、`docs/cluster.md`、`docs/cluster-plan.md` 为准，这里只写现状、缺口和下一步。
 
 ## 0. 现状
 
-- **main = `09c03a9`（= `67b4f3c` + `ba4137d` + `ac66176` + 本文档）。** `ba4137d` 与 `ac66176` 12-08 补完独立复查与全部门禁后快进进 main；推送后 CI（run 48040743518）有一个原有的负载相关偶发失败 `TestRateLimitEscalatesUntilRetired`，修复单独提交（改用 `testing/synctest`），修好前 main 的 CI 是红的。上线以 CI 变绿之后的 main 为准。
-- **开发分支 `claude/affectionate-hawking-7bf2l3` = main + “启动时只装配一遍”。** 它还没在合并后的树上跑全部门禁，**还不能并进 main**。
+- **main = `d37684c`，CI 绿（run 48100542620）。** 12-08 先把 `ba4137d`、`ac66176` 与本文档第一版 `09c03a9` 快进进 main（那次 CI 因原有偶发 `TestRateLimitEscalatesUntilRetired` 变红），之后 `82fa078`（启动时只装配一遍）、`a980965`（这个偶发改用 `testing/synctest`）与移植批 4 的 `8920030`、`54a7d8c`、`d37684c` 一起快进进 main，CI 变绿。
+- **开发分支 `claude/affectionate-hawking-7bf2l3` = main + 墙钟测试加固 30 个提交（`a9d8c75`～`278e5c1`，只改 `_test.go`）+ 本文档。** 第 3 节的全部门禁、金样与负载复跑都已通过（门禁标签 `g278e5c1`），按 3.6 快进进 main 后看 CI。做法与遗留见第 8 节。
 - CI（`.github/workflows/build.yml`）只在推送 main、打 `v*` 标签、PR 和手动触发时运行，**推送开发分支不会跑 CI**。
-- 停下的原因：用户要求停下；另外后台复查用的额度本周已用完（12-10 13:00 UTC 恢复）。每小时自动巡检已停用（没有删除）。
+- 用户 12-08 决定：服务器等这一轮工作全部做完后统一更新（更新命令与批 4 之后第一次更新的说明见第 7 节）。
+- 运维脚本 `tools/split-migrate.sh` 只在分支 `claude/split-migrate`（`17fdc70`），不进 main，见第 9 节。
 
 ## 1. 分支与提交
 
@@ -26,33 +27,46 @@
 | `87b2321` | CI 修复：`internal/app` 的 `TestMain` 默认装离线传输、`newRuntimeHooks.rpcTransport` 注入点；补充池预热接力丢失的真实竞态 | 绿 |
 | `6d7c082` | 模型过载快速失败与刹车（`OVERLOAD_RETRY` 默认 1、`OVERLOAD_PAUSE` 默认 15s；`probe_gate.go`、`overload_guard.go`） | 绿 |
 | `67b4f3c` | CI 的 `go test` 加 `-timeout 20m` | 绿 |
+| `ba4137d` | 两个原有偶发测试（`TestExtraPrewarmAfterMain`、`TestRetryKeepsQueuePosition`）；顺带修 `forwardPoolChanges` 丢账户池变化的生产缺陷，新增 `TestPoolChangeAfterWakeNotLost` | — |
+| `ac66176` | 多服务器批 1a 的 C1 归属内核（`internal/cluster`；休眠代码，集群关闭时行为逐字节不变，金样 `cluster_off_golden`） | — |
+| `09c03a9` | 本文档第一版 | **红**（原有偶发，见 `a980965`） |
+| `82fa078` | 启动时运行时只装配一遍（`manager.boot`，boot_start.go；4700 个账户交接 2.13s→1.9ms） | — |
+| `a980965` | CI 偶发 `TestRateLimitEscalatesUntilRetired` 改在 `testing/synctest` 气泡里按假时钟走 | — |
+| `8920030` | 移植批 4 的 3.1：bindingPrompt 先累计长度再一次写入的两遍写法，binding 输出与报错逐字节不变 | — |
+| `54a7d8c` | 移植批 4 的 3.3 ①②：用户轮内联附件带显示名 `inline-media-N`；config[13] 只在目录主能力码含 18 且不是音频输出时发送 | — |
+| `d37684c` | 移植批 4 的 3.2：go.mod 加 `toolchain go1.26.11`，CI 与 `./start.sh build` 相应调整 | 绿 |
+
+同一次推送的几个提交只有最后一个有 CI 结果（表里写“—”）。
 
 ### 1.2 开发分支上 main 之后的提交
 
-| 提交 | 内容 | 已做 | 没做 |
-|---|---|---|---|
-| `ba4137d` | 两个原有偶发测试：`TestExtraPrewarmAfterMain`（成员改为 Pro，避开主预热）、`TestRetryKeepsQueuePosition`（改用 `testing/synctest`）；顺带修生产缺陷：`forwardPoolChanges` 先唤醒队首再取下一次变化的通道，中间的账户池变化会丢，队首最长晚 1 秒才发现空账号；新增 `TestPoolChangeAfterWakeNotLost` | 实现者在负载下复现与验证（改后 0 失败）；`internal/app` 整包在两核加占用下跑 2 次、分片 1 次，全部通过 | **独立复查、全部门禁** |
-| `ac66176` | 多服务器批 1a 的 C1 归属内核：新包 `internal/cluster`、IP 池“本机拥有端口”、账户包与各登记表按账户导出导入、迁出/迁入/认领对账、入口守卫钩子、`removeAccountWith`、`AccountStore.MoveOut/MoveIn`；集群关闭金样 `cluster_off_golden`。休眠代码：没有配置项、不接网络、集群关闭时行为逐字节不变 | 规格、三部分实现、两轮独立复查与修复、变基前全部门禁（在 `f8115eb` 上）；变基到 `67b4f3c` 后两路交叉复查与修复、金样在新基准上重新生成并逐字节核对 | **变基后的全部门禁** |
-| 本提交 | 启动时运行时只装配一遍：AUTO_START 的自动启动在初始实例没启动或停止过、重新读取的配置与装配时相同时直接启动它（manager.boot，见 boot_start.go），其余启动照旧停止并重新装配；不加配置项、金样不变 | 规格、实现、独立复查（2 条小问题已改）、计时（4700 个账户交接 2.13s→1.9ms） | **与 CI 偶发修复合并后的全部门禁** |
-| 本文档 | docs/handoff.md | — | — |
+| 提交 | 内容 | 已做 |
+|---|---|---|
+| `a9d8c75`～`8914f9d`（12 个） | 墙钟测试加固首轮：internal/app 11 组、internal/aistudio 1 组，共 108 个测试 | 每组独立复查、两个反驳者、修复；整合后最终审查与修复；全部门禁 |
+| `cbd440e`～`278e5c1`（18 个） | 墙钟测试加固补查：internal/aistudio 3 组、internal/api 4 组、internal/app 11 组，共 139 个测试 | 同上 |
+| 本提交 | docs/handoff.md 更新到 12-09 | — |
 
-开发分支上的顺序是 `67b4f3c → ba4137d → ac66176 → 09c03a9（本文档）→ 本提交`。前两个提交是叠在一起推的，改的文件不重叠（C1 不改 `internal/app/runtime.go`），叠好后 `go vet ./...` 与 `go build` 通过。本提交叠在本文档之后。
+测试个数按各提交第一行的说法，细节以提交说明为准。
 
 ## 2. 各项任务状态
 
 | 任务 | 状态 |
 |---|---|
 | 移植批 1、2、3 | 完成，在 main |
-| 重启后保留失效状态 | 完成，在 main；用户计划北京时间 12-09 05:00～07:00 更新 |
-| 模型过载快速失败 | 完成，在 main；与重启修复一起更新 |
+| 重启后保留失效状态 | 完成，在 main；用户的服务器还没更新到这一版（见第 0 节） |
+| 模型过载快速失败 | 完成，在 main |
 | CI 测试不出网、超时放宽 | 完成，在 main |
-| 偶发测试修复（`ba4137d`） | 完成，在 main（12-08 补完复查与门禁） |
-| 多服务器 C1（`ac66176`） | 完成，在 main（12-08 补完变基后的门禁） |
-| CI 偶发 `TestRateLimitEscalatesUntilRetired` | 修复中（synctest），单独提交 |
-| 多服务器 C2～C5 | 没开始。计划见 `docs/cluster-plan.md` §6～§9 |
-| 移植批 4（3.1 bindingPrompt 两遍写法、3.2 Go 1.26 工具链、3.3 ①②） | 已在 `wip-batch4` 提交（叠在“启动时装配两遍”的 `82fa078` 之上，3.1、3.3 ①②、3.2 各一个提交），internal/aistudio 的 `-race` 与定向测试通过、复查意见已改，缺第 3 节的全部门禁（含整个 internal/app）。3.3 ③（Plus 账户的 TIER0 请求头）与 3.4 Drive token 缓存按用户 12-08 的决定不做；“启动时装配两遍”已改（见 1.2），缺门禁 |
-| 额度 P2/P3（学习期试探闸门与可观测性） | 没开始。要点见第 5 节 |
+| 偶发测试修复（`ba4137d`） | 完成，在 main |
+| 多服务器 C1（`ac66176`） | 完成，在 main |
+| CI 偶发 `TestRateLimitEscalatesUntilRetired`（`a980965`） | 完成，在 main |
+| 启动时只装配一遍（`82fa078`） | 完成，在 main |
+| 移植批 4（3.1、3.2、3.3 ①②） | 完成，在 main（`8920030`、`54a7d8c`、`d37684c`，CI 绿）。3.3 ③（Plus 账户的 TIER0 请求头）与 3.4 Drive token 缓存按用户 12-08 的决定不做 |
+| 墙钟测试加固 | 完成，全部门禁通过（`g278e5c1`），随本文档并进 main；见第 8 节 |
+| “上游 429”标签 | 没开始。见第 5 节第 2 项 |
+| 额度 P2/P3（学习期试探闸门与可观测性）＋号池额度一览 | 没开始。要点见第 5 节 |
 | 模型目录按内容只存一份 | 没开始 |
+| 原项目 v0.3.18 评估 | 没开始 |
+| 多服务器 C2～C5 | 没开始。计划见 `docs/cluster-plan.md` §6～§9 |
 | 多服务器 1b、2、3 | 没开始 |
 
 ## 3. 还没跑的检查与命令
@@ -98,50 +112,22 @@ sudo unshare -n sh -c 'ip link set lo up; cd internal/app && /tmp/app.test -test
 - 只有回环网卡，任何外呼都会失败。更严格的做法是在命名空间里起一个假 DNS 与假 Google（自签 CA、经 `SSL_CERT_FILE` 信任，一律回 HTTP 401 与 `[16,"Request is missing required authentication credential…"]`），模拟 CI 能连外网的情形；`87b2321` 与 `6d7c082` 的门禁都按这个做过。
 - 对 `internal/aistudio`、`internal/api`、`internal/cluster` 同样各跑一次。
 
-### 3.4 `ba4137d`（偶发测试修复）还要做的
+### 3.4 负载下复跑与金样（本批另跑的）
 
-1. **独立复查**，重点：
-   - `internal/app/runtime.go` 的 `forwardPoolChanges` 改动（生产代码），以及默认为 nil 的测试钩子 `poolChangesForwarded`；
-   - `synctest` 是本仓库第一次使用，确认没有和其他测试互相干扰；
-   - 三个测试仍然验证原来要验证的性质，没有放宽断言。
-2. **负载下复现**（改前应失败、改后应 0 失败）：
+```bash
+go test -race -count=1 -run '^(TestClusterOffGolden|TestProxyPoolOffGolden|TestProxyPoolFixedOnGolden|TestProxyPoolFixedOnGoldenAutoReplace|TestExtraOffGolden)$' ./internal/app
+git diff --exit-code -- internal/app/testdata            # 金样不应变化
+go test -c -race -o /tmp/app.test ./internal/app
+taskset -c 0 nice -n 10 yes >/dev/null &                   # 同一个核上占 CPU
+cd internal/app && GOMAXPROCS=8 taskset -c 0 nice -n 10 /tmp/app.test -test.run '<要复跑的测试>' -test.count=100
+kill %1
+```
 
-   ```bash
-   go test -c -race -o /tmp/app.test ./internal/app
-   taskset -c 0 nice -n 10 yes >/dev/null &      # 同一个核上占 CPU
-   cd internal/app && GOMAXPROCS=8 taskset -c 0 nice -n 10 /tmp/app.test \
-     -test.run '^(TestExtraPrewarmAfterMain|TestRetryKeepsQueuePosition|TestPoolChangeAfterWakeNotLost)$' \
-     -test.count=200
-   kill %1
-   ```
-
-3. 第 3.2、3.3 节的全部门禁。
-4. 禁区检查：`git diff --name-only 67b4f3c ba4137d` 只能有 `internal/app` 下的 `runtime.go`、`dispatch_test.go`、`extra_review2_test.go`、`primary_request_budget_test.go`。
-
-### 3.5 `ac66176`（多服务器 C1）还要做的
-
-1. 金样（C1 的核心保证）：
-
-   ```bash
-   go test -race -count=1 -run '^(TestClusterOffGolden|TestProxyPoolOffGolden|TestProxyPoolFixedOnGolden|TestProxyPoolFixedOnGoldenAutoReplace|TestExtraOffGolden)$' ./internal/app
-   git diff --name-status ba4137d ac66176 -- internal/app/testdata   # 只应有 A internal/app/testdata/cluster_off_golden.json
-   go test -race -count=1 ./internal/cluster
-   ```
-
-2. 禁区检查（只看 C1 这一个提交，因为 `ba4137d` 本身改了 `runtime.go`）：
-
-   ```bash
-   git diff --name-only ba4137d ac66176 | grep -E \
-     '^internal/(waa|chromeauth|proxyrelay|camoufoxnative)/|proxydial|^internal/aistudio/(runtime_go|runtime_native|upload|service)\.go$|^internal/app/(runtime|primary_models)\.go$|SettingsPanel\.vue|^internal/(api|config)/'
-   # 输出应为空
-   ```
-
-3. 第 3.2、3.3 节的全部门禁（含 `internal/cluster`）。
-4. 提交信息“测试”一节的前几条写的是变基前（`b838078`，基于 `f8115eb`）的数字，末尾有一条说明；门禁跑完后可以在开发分支上 `--amend` 补上新数字（开发分支允许 `--force-with-lease`，main 不允许改写历史）。
+`ba4137d`、`ac66176` 原来列在这里的复查与门禁步骤 12-08 已做完，见本文件的 git 历史。
 
 ### 3.6 并进 main 的做法
 
-两项都通过后，按顺序快进推 main，再看 CI：
+门禁通过后快进推 main，再看 CI：
 
 ```bash
 git fetch origin main
@@ -161,7 +147,7 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 ## 4. 已知风险与坑
 
 1. **测试连外网**：见第 3.3 节。`internal/app` 的 `TestMain` 已默认装离线传输（`main_test.go`），新测试要用上游时经 `newRuntimeHooks.rpcTransport` 或已有的假上游注入；其他包没有这层兜底。
-2. **`internal/app` 测试越来越慢**：CI 上约 480 秒，已放宽到 20 分钟。计时敏感的测试在负载下会偶发失败，修法是确定的同步或 `synctest`，不要拉长 sleep、不要跳过。
+2. **`internal/app` 测试越来越慢**：CI 上约 480 秒，已放宽到 20 分钟。计时敏感的测试在负载下会偶发失败，修法是确定的同步或 `synctest`，不要拉长 sleep、不要跳过。墙钟测试加固已改了约 250 个这类测试（第 8 节），但补查没有查完，以后再遇到同类偶发按第 8 节的办法改。
 3. **集群关闭金样随基准变化**：`cluster_off_golden.json` 记录了 `GET/PUT /api/config` 正文、保存后 `.env` 的全部字节和 `AdminStatus`。以后 P2 加配置键、P3 加状态字段时金样会变，这不是集群代码的回归。必须在**不含集群代码**的基准副本里只放金样测试、用 `-update` 重新生成，再回到带集群代码的树上验证逐字节一致；不得在带集群代码的树上 `-update`。新增配置键要补进测试里的 `clusterOffConfigKeys`。详见 `docs/cluster-plan.md` §4.2。
 4. **类型重名**：过载刹车的 `probe_gate.go` 用了 `gateDecision`、`gateState` 等名字，C1 的入口守卫因此改名为 `entryDecision`、`entryAllow` 等。集群代码不要再用 `gate*` 前缀。
 5. **账户包带登录 Cookie 与账户自带代理**：这是迁移本身的目的，设计（`docs/cluster.md` §6.5）已写明按机密对待：文件 0600、目录 0700，只经 SSH 传输，日志、错误与界面不出现原文。如要包内也不出现原文，C3 有了节点令牌后可以加一层由它派生密钥的 AES-GCM（可选）。
@@ -182,23 +168,26 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 11. **工作树共用远程引用**：多个工作树共用同一个 `origin/main`，任一处 fetch 后它就前进；比较与压提交要用固定的基准提交，不要用 `origin/main`。
 12. **编译缓存会很大**：多个工作树一起跑 `-race` 时，GOCACHE 能涨到几十 GB；磁盘紧时删 3 小时以上没用过的条目：`find "$GOCACHE" -type f -mmin +180 -delete`。
 13. **容器会被重启**：本次开发中云端容器重启过多次，进行中的测试与改动会中断；重新开始前先看 `git status`，核对未提交的修改。
+14. **两台服务器分一个 IP 池**：静态固定分配下账户的出口 IP 只由代理地址与端口决定；端口锁只认本机，看不到另一台服务器，两台的端口段必须靠配置保证不重叠。只拷账户目录、不搬端口也不缩小原服务器的端口段，账户会换出口 IP，两台还可能共用 IP。在多服务器 C2～C5 做好之前，按第 9 节的脚本拆。
 
-## 5. 原本打算的下一步
+## 5. 下一步
 
-1. 完成 `ba4137d` 的独立复查与门禁、`ac66176` 的门禁（第 3 节），依次并进 main，看 CI。
-2. **多服务器 C2**：模式、节点身份与认领闸门（`docs/cluster-plan.md` §6），连同上面第 4 节第 6 条。
-3. **C3**：SSH 通道、分发器、装机、状态与设置同步（§7）。**需要用户准备一台 Ubuntu 22.04 新服务器实测**；root 密码只在装机时用一次，不保存。
-4. **C4**：请求转发、快速失败、分配与计划内迁移（§8），读过载刹车状态；**C5**：运维闭环（§9）。
-5. **移植批 4**（`docs/upstream-port.md`）：3.1 `service.go` 的 bindingPrompt 两遍写法（输出逐字节相同）、3.2 `toolchain go1.26.11`、3.3 ①②（内联附件显示名、config[13] 按能力码 18）已在 `wip-batch4` 提交，跑完第 3 节的全部门禁后并进 main，上线前看第 7 节更新命令下的说明。3.3 ③ 与 3.4 按用户 12-08 的决定不做（号池没有 Plus 账户；Drive 授权账户的比例不清楚）。
-6. **额度 P2**：`QUOTA_PROBE_LIMIT` 默认 1（0 关闭）。某“请求号池×模型”10 分钟内出现过每日类额度失败、之后没有成功时进入学习期，需要为该模型冷启动的选号先过闸门：同时最多 1 个试探；已有可用 Worker 的请求不受影响；试探在途时其他需要冷启动的请求等结果（计入排队上限，没有上限时立即 429）；试探成功立即退出学习期；连续 3 次每日 429 暂停 2 分钟、翻倍、最长 30 分钟、成功清零；暂停期间需冷启动的请求立即以 `PrimaryQuotaError` 返回 429（Retry-After 为剩余暂停时间），`MODEL_FALLBACKS` 照常。复用 `probe_gate.go`，另建一个实例，与过载刹车互不挡死（过载试探被 P2 拒绝算“没有过载证据”）。
-7. **额度 P3**：`/api/status` 与管理页号池面板显示学习中、暂停中的“号池×模型”；状态变化写一行 `额度试探 | 模型= | 号池= | 状态= | 在途= | 连续失败= | 近 1 分钟拦下=`，同键每分钟最多一行；同步 docs/logging.md；并入号池额度一览。
-8. 模型目录按内容只存一份。
-9. 多服务器 1b（合并账本与诊断）、2（自动故障迁移与滚动更新）、3（体验与自动化）。
+1. 本批（墙钟测试加固＋本文档）快进进 main，看 CI。
+2. **“上游 429”标签**（约半天）：模型目录后台同步判断限流的 `CatalogRateLimited`（`internal/aistudio/catalog_restore.go:127`）把代理连不通（`net.OpError` 的 `dial`、`proxyconnect`）也算成限流，全局暂停的原因一律写 `catalogPauseUpstream`＝“上游 429”（`internal/app/catalog_sync.go:82`），运行日志 `模型目录同步暂停 | 原因=` 与状态接口里分不出是 Google 限流还是代理坏了。把原因分成“上游 429”与“代理连不通”，暂停行为不变；同步 docs/logging.md 里这几行的说明。
+3. **额度 P2**：`QUOTA_PROBE_LIMIT` 默认 1（0 关闭）。某“请求号池×模型”10 分钟内出现过每日类额度失败、之后没有成功时进入学习期，需要为该模型冷启动的选号先过闸门：同时最多 1 个试探；已有可用 Worker 的请求不受影响；试探在途时其他需要冷启动的请求等结果（计入排队上限，没有上限时立即 429）；试探成功立即退出学习期；连续 3 次每日 429 暂停 2 分钟、翻倍、最长 30 分钟、成功清零；暂停期间需冷启动的请求立即以 `PrimaryQuotaError` 返回 429（Retry-After 为剩余暂停时间），`MODEL_FALLBACKS` 照常。复用 `probe_gate.go`，另建一个实例，与过载刹车互不挡死（过载试探被 P2 拒绝算“没有过载证据”）。
+4. **额度 P3＋号池额度一览**：`/api/status` 与管理页号池面板显示学习中、暂停中的“号池×模型”；状态变化写一行 `额度试探 | 模型= | 号池= | 状态= | 在途= | 连续失败= | 近 1 分钟拦下=`，同键每分钟最多一行；同步 docs/logging.md。号池额度一览按“模型×号池”看可用、冷却、用尽与最早恢复时间，规格见 `docs/upstream-port.md` 第七节“并入 P3：号池额度一览”。用户问过能否看到每个账号的额度：上游不给剩余次数，只能知道用尽与否和恢复时间；可选加“按账户展开”（每个账户哪些模型用尽、几点恢复，数据在各账户的冷却记录里），用户还没决定。
+5. 模型目录按内容只存一份。
+6. 评估原项目 v0.3.18 有没有要移植的改动（约半天）。
+7. **多服务器 C2**：模式、节点身份与认领闸门（`docs/cluster-plan.md` §6），连同上面第 4 节第 6 条；**C3**：SSH 通道、分发器、装机、状态与设置同步（§7），**需要用户准备一台 Ubuntu 22.04 新服务器实测**，root 密码只在装机时用一次、不保存；**C4**：请求转发、快速失败、分配与计划内迁移（§8），读过载刹车状态；**C5**：运维闭环（§9）。之后是多服务器 1b（合并账本与诊断）、2（自动故障迁移与滚动更新）、3（体验与自动化）。
+
+12-09 告诉用户的顺序就是 2～7；因为用户的服务器常满负荷，也向用户提议过可以先做 P2/P3（减少额度用尽时无效的浏览器冷启动），用户还没答复，见第 6 节。
 
 每一批的做法：独立规格 → 实现 → 两轮独立复查 → 第 3 节的全部门禁 → 快进推 main → 看 CI。
 
 ## 6. 等用户回复的事项
 
+- 下一批先做“上游 429”标签还是先做额度 P2/P3（第 5 节）。
+- 号池额度一览要不要加“按账户展开”（第 5 节第 4 项）。
 - （可选）管理页“需要重新登录”与 403 的账号数，用来核对重启修复的效果。
 
 Drive 授权的账户比例、移植计划附二第 3 条的输出与 Plus 账户数、服务器的 `go version` 用户 12-08 已答复或已决定，见 `docs/upstream-port.md` 第六节第 4～6 项。
@@ -222,3 +211,22 @@ Drive 授权的账户比例、移植计划附二第 3 条的输出与 Plus 账�
   批 4 并进 main 后的第一次更新：服务器的 Go 是 go1.25.0，低于 go.mod 的 `toolchain go1.26.11`，`./start.sh build` 会先经 GOPROXY（默认 proxy.golang.org）下载 go1.26.11 工具链一次，存进 Go 模块缓存，以后复用（原先模块缓存是热的，Go 部分不用联网）。下载失败时构建在前端构建与 Go 编译之前就报错退出，`&&` 不会执行 restart，运行中的服务不受影响；proxy.golang.org 不通时把命令里的 `./start.sh build` 换成 `USE_CN_MIRROR=1 ./start.sh build`（工具链与依赖都走 goproxy.cn）。
 
   更新挑北京时间凌晨 5～7 点的低峰；更新后看哪些日志与管理页，见 `f8115eb` 与 `6d7c082` 的提交信息和 docs/logging.md。
+
+## 8. 墙钟测试加固（`a9d8c75`～`278e5c1`）
+
+- **起因**：CI 机器一次超过 300ms 的停顿（写盘、GC、抢 CPU）就能让按墙钟只留亚秒余量的测试失败，`a980965` 修的偶发就是这样。
+- **做法**：先列出按墙钟依赖 1 秒以内窗口、期限或用时上下限的测试；每个候选用 `go test -overlay` 在关键位置注入一次 350ms～1s 的停顿（overlay 里的辅助函数调 `syscall.Nanosleep`，被信号打断时续睡），改前确定失败、不注入时通过才算证实。证实的测试改在 `testing/synctest` 气泡里按假时钟走，用时与间隔断言收紧到假时钟下的确切值；需要真实 HTTP 连接的改经内存管道（`net.Pipe`）服务（internal/api 的 `newPipeServer`、`startStreamVia` 在 `cancel_diag_test.go`）。生产代码不变。
+- **结果**：30 个提交，首轮 12 组 108 个、补查 18 组 139 个测试，涉及 internal/app、internal/aistudio、internal/api 的 84 个测试文件。每组独立复查、两个反驳者、修复，整合后再做最终审查（范围、运行、复核三个视角）。第 3 节全部门禁（含隔离网络复跑）、金样与负载下复跑都通过，标签 `g278e5c1`。
+- **没改的**：
+  - 禁区里的 6 个（第 7 节不许改）：internal/proxyrelay 的 `TestReleasedListenerStaysWhileActive`、`TestHeaderLimits`、`TestConcurrentTunnels`，internal/camoufoxnative 的 `TestProtectedCloseAfterDoneDoesNotBlock`、`TestCompleteOnboardingLoop`、`TestProtectedStaleWaiterDoesNotDelayNewPoll`；其中 `TestConcurrentTunnels` 与 `TestProtectedStaleWaiterDoesNotDelayNewPoll` 没有做停顿证实。
+  - 证伪的 2 个（一次 350ms 或 1s 的停顿不会让它们失败）：`TestEgressConcurrentNoOversubscribe`、`TestLostWarmRaceNeverReportsAllCooling`。
+- **没查完**：补查到第 3 轮的上限就停了，第 3 轮还找到 23 个新的，所以可能还有遗漏。
+
+## 9. 运维脚本：按 IP 池端口段拆分到第二台服务器
+
+`tools/split-migrate.sh` 只在分支 `claude/split-migrate`（`17fdc70`，基于 `d37684c`），不进 main。12-09 用它把一台服务器静态固定 IP 池的端口段一分为二：原服务器热更新缩小端口段（不重启），后一段端口上的账户连同端口一起搬到第二台，每个账户的端口（出口 IP）不变。
+
+- 在原服务器上以 root 运行，子命令 `plan`（只读：检查两边、计算拆分点、预演第二台的 `.env`、从两台分别经代理测出口 IP）、`apply`（每步可从停下处继续）、`rollback`、`status`；第二台地址第一次用 `TARGET=root@<IP>` 指定，记在 `/root/split-migrate/target`。
+- 只支持 `PROXY_POOL_MODE=static` 且 `PROXY_POOL_FIXED` 为真；其他出口方式拒绝。第二台先预置固定分配表再第一次启动，启动后逐个核对端口与日志里的“沿用分配表 … 段外重分=0”，不一致就停掉第二台。
+- 第二台若是新版本、原服务器是重启修复之前的旧版本，旧版本记下的“需要登录”到了第二台会按“旧版本记录迁入”停放（第 4 节第 10 条），管理页的可用数暂时偏高，由后台浏览器复核陆续确认。
+- 这是多服务器 C2～C5 之前的过渡办法；分支上只有生成后的单个脚本（内嵌 Python 部分）。
