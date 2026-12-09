@@ -205,34 +205,40 @@ func TestTranscriptionResetSkipsResettingCandidate(t *testing.T) {
 
 // TestBidiResetSkipsResettingCandidate 不固定账号的 Live 在 alice 上遇到协议 Code 5、alice 有长流时，唯一的另一个候选 bob 有进行中的
 // 后台关闭：bob 不算可换的候选，恢复按不能换号处理，在 liveResetWait（REQUEST_TIMEOUT）内以 503 结束，不进入 bob 的取租约
-// （那里要排到 bob 的长流结束）
+// （那里要排到 bob 的长流结束）。
+// 在 synctest 气泡里按假时钟走：REQUEST_TIMEOUT（300ms）同时是 Live 的建立期限，从开始建立起算，到恢复回调里才解除（假上游直接取租约，
+// 不经选号观察回调）；取租约、遇到 Code 5 不花假时间，期限不会在恢复回调之前到期，alice 的关闭等满 liveResetWait 后以 503 结束，
+// 用时由 [250ms, 1.3s] 收紧为正好 300ms。原先按墙钟计，开始建立到恢复回调之间停顿超过 300ms（例如 350ms 的调度或 GC 停顿）时
+// 建立期限先到期，恢复按上下文已结束返回未恢复，假上游换到 bob 去取租约，CI 上会偶发失败
 func TestBidiResetSkipsResettingCandidate(t *testing.T) {
-	upstream, service, _, release := newBidiSwitchTest(t, resetTestAlice, resetTestBob)
-	defer release()
-	upstream.pool = service.pool
-	const limit = 300 * time.Millisecond
-	service.timeout.Store(int64(limit))
-	endBobStream := startBackgroundReset(t, service, resetTestBob)
-	defer endBobStream()
-	ctx, cancel := context.WithTimeout(service.lifecycle, 3*time.Second)
-	defer cancel()
-	startedAt := time.Now()
-	_, err := service.OpenBidi(ctx, aistudio.BidiRequest{Model: testRuntimeModel})
-	elapsed := time.Since(startedAt)
-	result := <-upstream.result
-	if slices.Contains(result.acquiring, resetTestBob) {
-		t.Fatalf("取租约的账号 = %v，bob 有进行中的后台关闭，不应换过去（用时 %s，err=%v）", result.acquiring, elapsed, err)
-	}
-	var notReady *aistudio.AccountsNotReadyError
-	if !errors.As(err, &notReady) || !strings.Contains(err.Error(), "内没有关闭重建") || ctx.Err() != nil {
-		t.Fatalf("err = %v，期望 alice 等满上限后以 503（没有关闭重建）结束", err)
-	}
-	if elapsed < limit-50*time.Millisecond || elapsed > limit+time.Second {
-		t.Fatalf("用时 %s，期望约 REQUEST_TIMEOUT %s", elapsed, limit)
-	}
-	release()
-	endBobStream()
-	waitResetsSettled(t, service.workers)
+	synctest.Test(t, func(t *testing.T) {
+		upstream, service, _, release := newBidiSwitchTest(t, resetTestAlice, resetTestBob)
+		defer release()
+		upstream.pool = service.pool
+		const limit = 300 * time.Millisecond
+		service.timeout.Store(int64(limit))
+		endBobStream := startBackgroundReset(t, service, resetTestBob)
+		defer endBobStream()
+		ctx, cancel := context.WithTimeout(service.lifecycle, 3*time.Second)
+		defer cancel()
+		startedAt := time.Now()
+		_, err := service.OpenBidi(ctx, aistudio.BidiRequest{Model: testRuntimeModel})
+		elapsed := time.Since(startedAt)
+		result := <-upstream.result
+		if slices.Contains(result.acquiring, resetTestBob) {
+			t.Fatalf("取租约的账号 = %v，bob 有进行中的后台关闭，不应换过去（用时 %s，err=%v）", result.acquiring, elapsed, err)
+		}
+		var notReady *aistudio.AccountsNotReadyError
+		if !errors.As(err, &notReady) || !strings.Contains(err.Error(), "内没有关闭重建") || ctx.Err() != nil {
+			t.Fatalf("err = %v，期望 alice 等满上限后以 503（没有关闭重建）结束", err)
+		}
+		if elapsed != limit {
+			t.Fatalf("用时 %s，期望正好 REQUEST_TIMEOUT %s", elapsed, limit)
+		}
+		release()
+		endBobStream()
+		waitResetsSettled(t, service.workers)
+	})
 }
 
 // TestBidiSetupDeadline Live 会话建立阶段的期限（liveResetWait，这里 300ms）：经真实的 PooledService.OpenBidi，取租约排队到期时以 503 结束，
@@ -313,43 +319,48 @@ func TestBidiSetupDeadline(t *testing.T) {
 
 // TestBidiSetupDeadlineSparesSession 建立期限只管取租约：取到租约后的建立（这里耗时为期限的 2 倍，相当于冷启动 Worker、握手）
 // 不受它限制，会话建立成功后，会话本身的上下文（由建立用的上下文派生）过了期限也不会被取消。覆盖直接建立，以及先在 alice 遇到 Code 5、
-// 关闭完成后重放（恢复回调返回后重新计时、取到租约后解除）两种情况
+// 关闭完成后重放（恢复回调返回后重新计时、取到租约后解除）两种情况。
+// 各子测试在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：300ms 的建立期限从开始取租约（重放时从恢复回调返回、重新计时）
+// 起算，取到租约时选号观察回调解除计时，其间不花假时间，期限不会在取到租约之前到期。原先按墙钟计，计时开始（或重新计时）到取到租约
+// 之间停顿超过 300ms（例如 350ms 的调度或 GC 停顿）时期限先到期，OpenBidi 按“建立在 300ms 内没有取到账号”的 503 结束，CI 上会偶发失败
 func TestBidiSetupDeadlineSparesSession(t *testing.T) {
 	for _, replay := range []bool{false, true} {
 		name := map[bool]string{false: "直接建立", true: "关闭后重放"}[replay]
 		t.Run(name, func(t *testing.T) {
-			failing := map[string]int{}
-			if replay {
-				failing[resetTestAlice] = 1
-			}
-			service, transport, closed := dataResetTestService(t, failing, resetTestAlice)
-			const limit = 300 * time.Millisecond
-			service.timeout.Store(int64(limit))
-			transport.setupDelay = 2 * limit
-			session, err := service.OpenBidi(service.lifecycle, aistudio.BidiRequest{Model: testRuntimeModel})
-			if err != nil || session == nil {
-				t.Fatalf("OpenBidi err=%v，期望建立成功（调用=%v）", err, transport.called())
-			}
-			want := []string{resetTestAlice}
-			if replay {
-				want = append(want, resetTestAlice)
-			}
-			if calls := transport.called(); !slices.Equal(calls, want) {
-				t.Fatalf("Live 建立调用 = %v，期望 %v", calls, want)
-			}
-			sessions := transport.openedSessions()
-			if len(sessions) != 1 {
-				t.Fatalf("建立了 %d 个会话，期望 1 个", len(sessions))
-			}
-			time.Sleep(limit + 100*time.Millisecond)
-			if err := sessions[0].Err(); err != nil {
-				t.Fatalf("会话上下文在建立期限之后被取消: %v（cause=%v）", err, context.Cause(sessions[0]))
-			}
-			if replay {
-				if got := closed[resetTestAlice](); got != 1 {
-					t.Fatalf("alice 的 Worker 关闭 %d 次，期望 1 次", got)
+			synctest.Test(t, func(t *testing.T) {
+				failing := map[string]int{}
+				if replay {
+					failing[resetTestAlice] = 1
 				}
-			}
+				service, transport, closed := dataResetTestService(t, failing, resetTestAlice)
+				const limit = 300 * time.Millisecond
+				service.timeout.Store(int64(limit))
+				transport.setupDelay = 2 * limit
+				session, err := service.OpenBidi(service.lifecycle, aistudio.BidiRequest{Model: testRuntimeModel})
+				if err != nil || session == nil {
+					t.Fatalf("OpenBidi err=%v，期望建立成功（调用=%v）", err, transport.called())
+				}
+				want := []string{resetTestAlice}
+				if replay {
+					want = append(want, resetTestAlice)
+				}
+				if calls := transport.called(); !slices.Equal(calls, want) {
+					t.Fatalf("Live 建立调用 = %v，期望 %v", calls, want)
+				}
+				sessions := transport.openedSessions()
+				if len(sessions) != 1 {
+					t.Fatalf("建立了 %d 个会话，期望 1 个", len(sessions))
+				}
+				time.Sleep(limit + 100*time.Millisecond)
+				if err := sessions[0].Err(); err != nil {
+					t.Fatalf("会话上下文在建立期限之后被取消: %v（cause=%v）", err, context.Cause(sessions[0]))
+				}
+				if replay {
+					if got := closed[resetTestAlice](); got != 1 {
+						t.Fatalf("alice 的 Worker 关闭 %d 次，期望 1 次", got)
+					}
+				}
+			})
 		})
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -391,78 +392,83 @@ func TestAuthReviewWaitsForFirstWarm(t *testing.T) {
 }
 
 // TestAuthReviewConcurrencyAndSlot 复核名额：容量为 authReviewConcurrency，已满时复核的启动立即按容量已满返回（复核名额已满）、不排队，
-// 也不占冷启动名额；复核循环同时只做一个，两次开始至少间隔 authReviewInterval（测试里改小）
+// 也不占冷启动名额；复核循环同时只做一个，两次开始至少间隔 authReviewInterval（测试里改小）。
+// 在 synctest 气泡里按假时钟走：复核循环从上次开始（lastStart）起算间隔，浏览器启动在同一假时刻记下开始时间，两次开始正好相隔 100ms，
+// 间隔下限由“三分之一、三次合计七成”收紧为正好一个间隔。原先按墙钟计，调度器记下 lastStart 之后、启动记下开始时间之前停顿超过 100ms
+// （例如 350ms 的调度或 GC 停顿）时，下一次复核到点立即开始，记下的间隔只剩约 5ms，CI 上会偶发失败
 func TestAuthReviewConcurrencyAndSlot(t *testing.T) {
-	accounts := []string{"rv8-a@example.com", "rv8-b@example.com", "rv8-c@example.com"}
-	env := newReviewTestEnv(t, "/opt/camoufox/camoufox", accounts...)
-	release, ok := env.manager.tryAcquireReviewSlot()
-	if !ok {
-		t.Fatal("应能取得复核名额")
-	}
-	if _, again := env.manager.tryAcquireReviewSlot(); again {
-		t.Fatalf("复核名额容量应为 %d", authReviewConcurrency)
-	}
-	ctx := withAuthReviewStartup(withWorkerStartSource(env.ctx, workerStartReview))
-	if _, err := env.manager.startReservedWorker(ctx, accounts[0], testRuntimeModel); !errors.Is(err, errAccountWorkerCapacity) ||
-		!strings.Contains(err.Error(), "复核名额已满") {
-		t.Fatalf("复核名额已满时应立即按容量已满返回，实际 %v", err)
-	}
-	if active, queued, deferred := env.manager.startupSlots.usage(); active+queued+deferred != 0 || env.launches.Load() != 0 {
-		t.Fatalf("不应占冷启动名额或启动浏览器：%d/%d/%d", active, queued, deferred)
-	}
-	release()
-	release()
-	if env.manager.reviewSlots.Load() != 0 {
-		t.Fatal("重复释放只应释放一次")
-	}
-	// 复核循环：三个到期的账户逐个复核，浏览器启动每次只有一个，两次开始至少间隔 interval
-	const interval = 100 * time.Millisecond
-	env.review.interval = interval
-	starts := make(chan time.Time, len(accounts))
-	env.setLaunch(func(accountID string) (*aistudio.NativeWorker, error) {
-		starts <- time.Now()
-		time.Sleep(5 * time.Millisecond)
-		worker, _ := aistudio.NewStubWorker(accountID, 0)
-		return worker, nil
+	synctest.Test(t, func(t *testing.T) {
+		accounts := []string{"rv8-a@example.com", "rv8-b@example.com", "rv8-c@example.com"}
+		env := newReviewTestEnv(t, "/opt/camoufox/camoufox", accounts...)
+		release, ok := env.manager.tryAcquireReviewSlot()
+		if !ok {
+			t.Fatal("应能取得复核名额")
+		}
+		if _, again := env.manager.tryAcquireReviewSlot(); again {
+			t.Fatalf("复核名额容量应为 %d", authReviewConcurrency)
+		}
+		ctx := withAuthReviewStartup(withWorkerStartSource(env.ctx, workerStartReview))
+		if _, err := env.manager.startReservedWorker(ctx, accounts[0], testRuntimeModel); !errors.Is(err, errAccountWorkerCapacity) ||
+			!strings.Contains(err.Error(), "复核名额已满") {
+			t.Fatalf("复核名额已满时应立即按容量已满返回，实际 %v", err)
+		}
+		if active, queued, deferred := env.manager.startupSlots.usage(); active+queued+deferred != 0 || env.launches.Load() != 0 {
+			t.Fatalf("不应占冷启动名额或启动浏览器：%d/%d/%d", active, queued, deferred)
+		}
+		release()
+		release()
+		if env.manager.reviewSlots.Load() != 0 {
+			t.Fatal("重复释放只应释放一次")
+		}
+		// 复核循环：三个到期的账户逐个复核，浏览器启动每次只有一个，两次开始至少间隔 interval
+		const interval = 100 * time.Millisecond
+		env.review.interval = interval
+		starts := make(chan time.Time, len(accounts))
+		env.setLaunch(func(accountID string) (*aistudio.NativeWorker, error) {
+			starts <- time.Now()
+			time.Sleep(5 * time.Millisecond)
+			worker, _ := aistudio.NewStubWorker(accountID, 0)
+			return worker, nil
+		})
+		for _, accountID := range accounts {
+			env.park(t, accountID)
+		}
+		runCtx, cancel := context.WithCancel(env.ctx)
+		defer cancel()
+		env.review.startDelay = time.Nanosecond
+		done := make(chan struct{})
+		go func() {
+			env.review.run(runCtx)
+			close(done)
+		}()
+		var times []time.Time
+		for range accounts {
+			select {
+			case at := <-starts:
+				times = append(times, at)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("复核没有全部开始，已开始 %d 个", len(times))
+			}
+		}
+		waitFor(t, "停放的记录全部复核完", func() bool { return env.service.authRequired.stats(time.Now(), time.Time{}).parked == 0 })
+		cancel()
+		<-done
+		if env.peak.Load() != authReviewConcurrency {
+			t.Fatalf("同时进行的复核应不超过 %d，实际 %d", authReviewConcurrency, env.peak.Load())
+		}
+		// 气泡里浏览器启动与开始复核（记下 lastStart）在同一假时刻（中间取模型、取名额不花假时间），每次的间隔正好是 interval
+		for index := 1; index < len(times); index++ {
+			if gap := times[index].Sub(times[index-1]); gap != interval {
+				t.Fatalf("两次开始的间隔 %s，应正好为 %s", gap, interval)
+			}
+		}
+		if total := times[len(times)-1].Sub(times[0]); total != time.Duration(len(times)-1)*interval {
+			t.Fatalf("%d 次开始共用 %s，应正好为 %d 个间隔 %s", len(times), total, len(times)-1, interval)
+		}
+		if status := env.service.authRecordsStatus(); status == nil || status.Recovered1h != len(accounts) || !status.NextRound.IsZero() {
+			t.Fatalf("状态接口（循环已退出）：%+v", status)
+		}
 	})
-	for _, accountID := range accounts {
-		env.park(t, accountID)
-	}
-	runCtx, cancel := context.WithCancel(env.ctx)
-	defer cancel()
-	env.review.startDelay = time.Nanosecond
-	done := make(chan struct{})
-	go func() {
-		env.review.run(runCtx)
-		close(done)
-	}()
-	var times []time.Time
-	for range accounts {
-		select {
-		case at := <-starts:
-			times = append(times, at)
-		case <-time.After(10 * time.Second):
-			t.Fatalf("复核没有全部开始，已开始 %d 个", len(times))
-		}
-	}
-	waitFor(t, "停放的记录全部复核完", func() bool { return env.service.authRequired.stats(time.Now(), time.Time{}).parked == 0 })
-	cancel()
-	<-done
-	if env.peak.Load() != authReviewConcurrency {
-		t.Fatalf("同时进行的复核应不超过 %d，实际 %d", authReviewConcurrency, env.peak.Load())
-	}
-	// 浏览器启动的时刻比开始复核稍晚（中间有取模型、取名额等，负载高时有抖动）：每次的间隔按三分之一、三次合计按七成核对
-	for index := 1; index < len(times); index++ {
-		if gap := times[index].Sub(times[index-1]); gap < interval/3 {
-			t.Fatalf("两次开始的间隔 %s 远小于 %s", gap, interval)
-		}
-	}
-	if total := times[len(times)-1].Sub(times[0]); total < time.Duration(len(times)-1)*interval*7/10 {
-		t.Fatalf("%d 次开始共用 %s，少于间隔 %s 的要求", len(times), total, interval)
-	}
-	if status := env.service.authRecordsStatus(); status == nil || status.Recovered1h != len(accounts) || !status.NextRound.IsZero() {
-		t.Fatalf("状态接口（循环已退出）：%+v", status)
-	}
 }
 
 // TestAuthReviewFailureBackoff 浏览器启动出错（网络、代理、超时、页面没有就绪等）不说明登录状态：记录不变，连续出错次数加一，

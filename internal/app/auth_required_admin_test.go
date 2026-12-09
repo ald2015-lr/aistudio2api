@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -162,6 +163,9 @@ func authAdminTestGen(t *testing.T) (*authRestartGen, string, map[string]string)
 	}
 	first.service.noteAuthRequired(parked, parked, apiMark(authFromCatalog, authFailureError()))
 	first.shutdown(t)
+	// 第一代的记录要严格早于第二代按记录恢复的时刻（authRecordRestored）：在 synctest 气泡里（TestAuthRecordsAdminFeed）关停与启动
+	// 不花假时间，不等的话两者是同一时刻、记录不算重启前已判定；按墙钟走的调用方只多等 5ms
+	time.Sleep(5 * time.Millisecond)
 	second := startAuthRestartGen(t, root)
 	if err := second.admin.onboard.updatePolicy(api.OnboardingPolicy{AutoVerify: false, AutoEnable: false, BatchSize: 10, Concurrency: 3}); err != nil {
 		t.Fatal(err)
@@ -420,52 +424,57 @@ func (page *authFeedPage) until(t *testing.T, events <-chan api.AdminEvent, time
 }
 
 // TestAuthRecordsAdminFeed 需要登录记录的变化经管理页集中推送的标记到页面（带 ?delta=1 的增量连接）：标记一条新的停放记录后，
-// 账户增量整条带上 auth_record、状态的 auth_records 跟着变；一键解除全部之后约 1 秒（列表两次构建的最短间隔）推到页面，不等合并推送的 3 秒
+// 账户增量整条带上 auth_record、状态的 auth_records 跟着变；一键解除全部之后约 1 秒（列表两次构建的最短间隔）推到页面，不等合并推送的 3 秒。
+// 在 synctest 气泡里按假时钟走：标记与一键解除都在下一次按节拍的构建（上次构建之后 adminFeedStatusCacheWait）推到页面，构建不花假时间，
+// 一键解除之后正好 1.05s，上限由 2s 收紧为这个值。原先按墙钟计，推送协程在推出标记的那次构建里停顿时，停顿计入构建耗时，两次构建的间隔
+// 按 10 倍耗时加长（350ms 的停顿拉到 3.5s），一键解除 3 秒多后才推到页面；一键解除之后的那次构建里停顿 1s 时也超过 2s，CI 上会偶发失败
 func TestAuthRecordsAdminFeed(t *testing.T) {
-	gen, _, ids := authAdminTestGen(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	events, err := openAdminEvents(api.WithAdminEventsDelta(ctx), ctx, gen.service.requests, gen.admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	page := &authFeedPage{deltaRecord: map[string]bool{}}
-	page.until(t, events, 5*time.Second, "初始的账户列表与状态", func() bool { return page.accounts != nil && page.status != nil })
-	if record := page.accounts[ids["login"]].AuthRecord; record == nil || !record.Restored {
-		t.Fatalf("初始的账户列表应带重启前已判定的记录：%+v", record)
-	}
-	if records := page.status.AuthRecords; records == nil || records.Login != 2 || records.Parked != 2 {
-		t.Fatalf("初始的状态应带需要登录记录的计数：%+v", records)
-	}
-	// 标记：没有记录的账户记一条停放的疑似（接口证据）；只变了一个账户，增量连接收到的是账户增量
-	started := time.Now()
-	gen.service.recordAuthMark(ids["normal"], ids["normal"], apiMark(authFromGeneration, authFailureError()), started)
-	page.until(t, events, 5*time.Second, "新的停放记录", func() bool {
-		record := page.accounts[ids["normal"]].AuthRecord
-		return record != nil && record.Kind == authKindSuspect && page.status.AuthRecords != nil && page.status.AuthRecords.Parked == 3
-	})
-	t.Logf("标记后 %s 推到页面", time.Since(started).Round(time.Millisecond))
-	if !page.deltaRecord[ids["normal"]] {
-		t.Fatal("新的停放记录应经账户增量整条带到页面（编码里有 auth_record）")
-	}
-	// 一键解除全部：需要重新登录的恢复就绪，账户行不再带记录，状态里没有需要登录记录
-	started = time.Now()
-	result, err := gen.admin.ClearAuthRecords(ctx, api.AuthRecordsClearInput{All: true})
-	if err != nil || result.Cleared != 5 || result.Released != 2 {
-		t.Fatalf("全部解除：%+v err=%v", result, err)
-	}
-	page.until(t, events, 5*time.Second, "解除的结果", func() bool {
-		for _, account := range page.accounts {
-			if account.AuthRecord != nil {
-				return false
-			}
+	synctest.Test(t, func(t *testing.T) {
+		gen, _, ids := authAdminTestGen(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		events, err := openAdminEvents(api.WithAdminEventsDelta(ctx), ctx, gen.service.requests, gen.admin)
+		if err != nil {
+			t.Fatal(err)
 		}
-		return page.accounts[ids["login"]].State == string(aistudio.AccountReady) &&
-			page.accounts[ids["fresh"]].State == string(aistudio.AccountReady) && page.status.AuthRecords == nil
+		page := &authFeedPage{deltaRecord: map[string]bool{}}
+		page.until(t, events, 5*time.Second, "初始的账户列表与状态", func() bool { return page.accounts != nil && page.status != nil })
+		if record := page.accounts[ids["login"]].AuthRecord; record == nil || !record.Restored {
+			t.Fatalf("初始的账户列表应带重启前已判定的记录：%+v", record)
+		}
+		if records := page.status.AuthRecords; records == nil || records.Login != 2 || records.Parked != 2 {
+			t.Fatalf("初始的状态应带需要登录记录的计数：%+v", records)
+		}
+		// 标记：没有记录的账户记一条停放的疑似（接口证据）；只变了一个账户，增量连接收到的是账户增量
+		started := time.Now()
+		gen.service.recordAuthMark(ids["normal"], ids["normal"], apiMark(authFromGeneration, authFailureError()), started)
+		page.until(t, events, 5*time.Second, "新的停放记录", func() bool {
+			record := page.accounts[ids["normal"]].AuthRecord
+			return record != nil && record.Kind == authKindSuspect && page.status.AuthRecords != nil && page.status.AuthRecords.Parked == 3
+		})
+		t.Logf("标记后 %s 推到页面", time.Since(started).Round(time.Millisecond))
+		if !page.deltaRecord[ids["normal"]] {
+			t.Fatal("新的停放记录应经账户增量整条带到页面（编码里有 auth_record）")
+		}
+		// 一键解除全部：需要重新登录的恢复就绪，账户行不再带记录，状态里没有需要登录记录
+		started = time.Now()
+		result, err := gen.admin.ClearAuthRecords(ctx, api.AuthRecordsClearInput{All: true})
+		if err != nil || result.Cleared != 5 || result.Released != 2 {
+			t.Fatalf("全部解除：%+v err=%v", result, err)
+		}
+		page.until(t, events, 5*time.Second, "解除的结果", func() bool {
+			for _, account := range page.accounts {
+				if account.AuthRecord != nil {
+					return false
+				}
+			}
+			return page.accounts[ids["login"]].State == string(aistudio.AccountReady) &&
+				page.accounts[ids["fresh"]].State == string(aistudio.AccountReady) && page.status.AuthRecords == nil
+		})
+		elapsed := time.Since(started)
+		t.Logf("一键解除后 %s 推到页面", elapsed.Round(time.Millisecond))
+		if elapsed != adminFeedStatusCacheWait {
+			t.Fatalf("一键解除后 %s 推到页面，期望正好 %s（列表两次构建的最短间隔，不等合并推送的 3 秒）", elapsed, adminFeedStatusCacheWait)
+		}
 	})
-	elapsed := time.Since(started)
-	t.Logf("一键解除后 %s 推到页面", elapsed.Round(time.Millisecond))
-	if elapsed > 2*time.Second {
-		t.Fatalf("一键解除后 %s 才推到页面，期望约 1～2 秒内（不等合并推送的 3 秒）", elapsed)
-	}
 }

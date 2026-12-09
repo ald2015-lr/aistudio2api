@@ -536,54 +536,54 @@ func TestPrimaryBudgetCreditsOwnExpansion(t *testing.T) {
 }
 
 // TestPrimaryBudgetExpansionHoldsStreamStart 等后台扩容延后截止时间时，Ultra 主用模型的流式请求写出响应头前的等待同步推迟
-// （与现场冷启动相同）：截止时间之前的 429 仍以 HTTP 状态返回；排队超限的文案把等后台扩容与现场冷启动分开写
+// （与现场冷启动相同）：截止时间之前的 429 仍以 HTTP 状态返回；排队超限的文案把等后台扩容与现场冷启动分开写。
+// 在 synctest 气泡里按假时钟走：hold 只在等后台扩容的 60ms 里标为启动中，synctest.Wait 之后后台等待一定停在这 60ms 的计时里，
+// 只查一次；延长与抵扣收紧为假时钟下的确切值（60ms，用完 80ms 的抵扣后排队超限）。原先按墙钟轮询，起协程之后测试停顿超过 60ms
+// （例如 350ms 的调度或 GC 停顿）时 hold 已结束启动中，轮询再也看不到，等满 1 秒后失败，CI 上会偶发失败
 func TestPrimaryBudgetExpansionHoldsStreamStart(t *testing.T) {
-	hold := aistudio.NewStreamStartHold()
-	budget := &leaseWaitBudget{
-		limit: 20 * time.Millisecond, startedAt: time.Now(), expansionCredit: 80 * time.Millisecond,
-		modelID: testRuntimeModel, pool: aistudio.PoolScopeUltra, quotaFailFast: true,
-	}
-	budget.holdStreamStart(hold)
-	ctx := context.Background()
-	waited := make(chan struct{})
-	go func() {
-		defer close(waited)
-		_ = budget.wait(ctx, nil, 60*time.Millisecond, waitReasonExpanding)
-	}()
-	deadline := time.Now().Add(time.Second)
-	for {
-		if _, starting := hold.State(); starting {
-			break
+	synctest.Test(t, func(t *testing.T) {
+		hold := aistudio.NewStreamStartHold()
+		budget := &leaseWaitBudget{
+			limit: 20 * time.Millisecond, startedAt: time.Now(), expansionCredit: 80 * time.Millisecond,
+			modelID: testRuntimeModel, pool: aistudio.PoolScopeUltra, quotaFailFast: true,
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("等后台扩容期间写出响应头前的等待应被推迟（hold 标为启动中）")
+		budget.holdStreamStart(hold)
+		ctx := context.Background()
+		waited := make(chan struct{})
+		go func() {
+			defer close(waited)
+			_ = budget.wait(ctx, nil, 60*time.Millisecond, waitReasonExpanding)
+		}()
+		// 后台等待停在 60ms 的计时里（气泡里的协程都阻塞）时查一次；用 t.Error 而不是 t.Fatal：主协程提前退出时等待还阻塞着，synctest 会报死锁
+		synctest.Wait()
+		if _, starting := hold.State(); !starting {
+			t.Error("等后台扩容期间写出响应头前的等待应被推迟（hold 标为启动中）")
 		}
-		time.Sleep(time.Millisecond)
-	}
-	<-waited
-	extension, starting := hold.State()
-	if starting || extension <= 0 || extension != budget.coldStart || budget.expansion != budget.coldStart {
-		t.Fatalf("等待结束后 hold 延长 %s（启动中=%v），抵扣 %s、其中扩容 %s，期望延长等于抵扣", extension, starting, budget.coldStart, budget.expansion)
-	}
-	var err error
-	for range 20 {
-		if err = budget.wait(ctx, nil, 20*time.Millisecond, waitReasonExpanding); err != nil {
-			break
+		<-waited
+		extension, starting := hold.State()
+		if starting || extension != 60*time.Millisecond || extension != budget.coldStart || budget.expansion != budget.coldStart {
+			t.Fatalf("等待结束后 hold 延长 %s（启动中=%v），抵扣 %s、其中扩容 %s，期望延长等于抵扣", extension, starting, budget.coldStart, budget.expansion)
 		}
-	}
-	var busy *aistudio.CapacityBusyError
-	if !errors.As(err, &busy) {
-		t.Fatalf("抵扣用完后应排队超限，实际 %v", err)
-	}
-	if busy.ColdStart != 0 || busy.Expansion != budget.coldStart || budget.coldStart > 80*time.Millisecond {
-		t.Fatalf("排队超限：现场冷启动 %s、等后台扩容 %s，抵扣 %s", busy.ColdStart, busy.Expansion, budget.coldStart)
-	}
-	if text := busy.Error(); strings.Contains(text, "含现场冷启动") || !strings.Contains(text, "（含等后台扩容 ") {
-		t.Fatalf("文案应只写等后台扩容：%s", text)
-	}
-	if extension, _ := hold.State(); extension != budget.coldStart {
-		t.Fatalf("hold 延长 %s，抵扣 %s，两者应同步", extension, budget.coldStart)
-	}
+		var err error
+		for range 20 {
+			if err = budget.wait(ctx, nil, 20*time.Millisecond, waitReasonExpanding); err != nil {
+				break
+			}
+		}
+		var busy *aistudio.CapacityBusyError
+		if !errors.As(err, &busy) {
+			t.Fatalf("抵扣用完后应排队超限，实际 %v", err)
+		}
+		if busy.ColdStart != 0 || busy.Expansion != budget.coldStart || budget.coldStart != 80*time.Millisecond {
+			t.Fatalf("排队超限：现场冷启动 %s、等后台扩容 %s，抵扣 %s", busy.ColdStart, busy.Expansion, budget.coldStart)
+		}
+		if text := busy.Error(); strings.Contains(text, "含现场冷启动") || !strings.Contains(text, "（含等后台扩容 ") {
+			t.Fatalf("文案应只写等后台扩容：%s", text)
+		}
+		if extension, _ := hold.State(); extension != budget.coldStart {
+			t.Fatalf("hold 延长 %s，抵扣 %s，两者应同步", extension, budget.coldStart)
+		}
+	})
 }
 
 // isCapacityBusy 判断错误是否为排队超限

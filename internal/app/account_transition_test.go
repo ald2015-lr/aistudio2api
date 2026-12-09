@@ -510,7 +510,10 @@ func TestToggleRefreshesIPPool(t *testing.T) {
 
 // TestDisableDuringUnleasedStartup 停用恰好碰上不持有账户租约的 Worker 启动（预热、无租约的按需提升）：停用收尾取得独占租约后
 // 可取消地等这次启动结束。这期间再启用立即返回（原先收尾卡在 Reset 的 startupMu 上，启用要等到启动结束），启动好的 Worker
-// 留给重新启用的账户；只停用时等启动结束后关闭刚启动的 Worker
+// 留给重新启用的账户；只停用时等启动结束后关闭刚启动的 Worker。
+// 各子测试在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：time.Sleep(200ms) 要等停用收尾的后台协程取得独占租约、
+// 停在等启动结束上才推进假时钟，检查时阶段一定是 draining；启停不花假时间，用时上限由 1s 收紧为 0。原先按墙钟计，收尾协程取独占租约
+// 之前停顿超过 200ms（例如 350ms 的调度或 GC 停顿）时检查看到的还是 closing；启停里停顿约 1s 时超过 1s 的用时上限，CI 上会偶发失败
 func TestDisableDuringUnleasedStartup(t *testing.T) {
 	for _, reenable := range []bool{true, false} {
 		name := "停用"
@@ -518,87 +521,89 @@ func TestDisableDuringUnleasedStartup(t *testing.T) {
 			name = "停用后再启用"
 		}
 		t.Run(name, func(t *testing.T) {
-			isolateDisableNotes(t)
-			admin, _, accounts := keepCatalogAdmin(t, "startup@example.com")
-			admin.operationWait = 5 * time.Second
-			manager := admin.workers
-			accountID := accounts[0].ID
-			launching, proceed := make(chan struct{}), make(chan struct{})
-			var proceedOnce sync.Once
-			release := func() { proceedOnce.Do(func() { close(proceed) }) }
-			t.Cleanup(release)
-			var mu sync.Mutex
-			var closes []func() int
-			var launchingOnce sync.Once
-			manager.launch = func(launchCtx context.Context, launched string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
-				launchingOnce.Do(func() { close(launching) })
+			synctest.Test(t, func(t *testing.T) {
+				isolateDisableNotes(t)
+				admin, _, accounts := keepCatalogAdmin(t, "startup@example.com")
+				admin.operationWait = 5 * time.Second
+				manager := admin.workers
+				accountID := accounts[0].ID
+				launching, proceed := make(chan struct{}), make(chan struct{})
+				var proceedOnce sync.Once
+				release := func() { proceedOnce.Do(func() { close(proceed) }) }
+				t.Cleanup(release)
+				var mu sync.Mutex
+				var closes []func() int
+				var launchingOnce sync.Once
+				manager.launch = func(launchCtx context.Context, launched string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
+					launchingOnce.Do(func() { close(launching) })
+					select {
+					case <-proceed:
+					case <-launchCtx.Done():
+						return nil, launchCtx.Err()
+					}
+					worker, closed := aistudio.NewStubWorker(launched, 0)
+					mu.Lock()
+					closes = append(closes, closed)
+					mu.Unlock()
+					return worker, nil
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				started := make(chan error, 1)
+				go func() {
+					_, err := manager.promote(ctx, accountID, testRuntimeModel)
+					started <- err
+				}()
 				select {
-				case <-proceed:
-				case <-launchCtx.Done():
-					return nil, launchCtx.Err()
+				case <-launching:
+				case <-ctx.Done():
+					t.Fatal("Worker 没有开始启动")
 				}
-				worker, closed := aistudio.NewStubWorker(launched, 0)
+				// 返回时收尾可能还没取得独占租约（账户上没有请求与独占操作，显示为 closing）
+				view := toggleWithin(t, admin, accountID, false, 0)
+				if view.Enabled || view.Transition == "" {
+					t.Fatalf("停用应立即生效并显示收尾阶段：%+v", view)
+				}
+				// 收尾已取得独占租约（账户上没有请求），在等启动结束：阶段为 draining，不是正在关闭
+				time.Sleep(200 * time.Millisecond)
+				if stage := transitionOf(t, admin, accountID); stage != aistudio.AccountDraining {
+					t.Fatalf("等启动结束期间阶段应为 draining，实际 %q", stage)
+				}
+				if reenable {
+					if view := toggleWithin(t, admin, accountID, true, 0); !view.Enabled {
+						t.Fatalf("再启用应立即生效：%+v", view)
+					}
+				}
+				release()
+				select {
+				case err := <-started:
+					if err != nil {
+						t.Fatalf("启动应完成：%v", err)
+					}
+				case <-ctx.Done():
+					t.Fatal("启动没有结束")
+				}
+				waitFor(t, "启停收尾结束", func() bool {
+					return !admin.transitions.active(accountID) && transitionOf(t, admin, accountID) == ""
+				})
 				mu.Lock()
-				closes = append(closes, closed)
+				counts := make([]int, 0, len(closes))
+				for _, closed := range closes {
+					counts = append(counts, closed())
+				}
 				mu.Unlock()
-				return worker, nil
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			started := make(chan error, 1)
-			go func() {
-				_, err := manager.promote(ctx, accountID, testRuntimeModel)
-				started <- err
-			}()
-			select {
-			case <-launching:
-			case <-ctx.Done():
-				t.Fatal("Worker 没有开始启动")
-			}
-			// 返回时收尾可能还没取得独占租约（账户上没有请求与独占操作，显示为 closing）
-			view := toggleWithin(t, admin, accountID, false, time.Second)
-			if view.Enabled || view.Transition == "" {
-				t.Fatalf("停用应立即生效并显示收尾阶段：%+v", view)
-			}
-			// 收尾已取得独占租约（账户上没有请求），在等启动结束：阶段为 draining，不是正在关闭
-			time.Sleep(200 * time.Millisecond)
-			if stage := transitionOf(t, admin, accountID); stage != aistudio.AccountDraining {
-				t.Fatalf("等启动结束期间阶段应为 draining，实际 %q", stage)
-			}
-			if reenable {
-				if view := toggleWithin(t, admin, accountID, true, time.Second); !view.Enabled {
-					t.Fatalf("再启用应立即生效：%+v", view)
+				warm := slices.Contains(manager.WarmAccountIDs(), accountID)
+				if reenable {
+					if !slices.Equal(counts, []int{0}) || !warm {
+						t.Fatalf("重新启用的账户应留着刚启动的 Worker：关闭次数 %v，驻留 %t", counts, warm)
+					}
+				} else if !slices.Equal(counts, []int{1}) || warm {
+					t.Fatalf("停用的账户应在启动结束后关闭刚启动的 Worker：关闭次数 %v，驻留 %t", counts, warm)
 				}
-			}
-			release()
-			select {
-			case err := <-started:
-				if err != nil {
-					t.Fatalf("启动应完成：%v", err)
+				if hasLogContaining(admin.requests, "账户停用收尾失败") {
+					t.Fatal("停用收尾不应失败")
 				}
-			case <-ctx.Done():
-				t.Fatal("启动没有结束")
-			}
-			waitFor(t, "启停收尾结束", func() bool {
-				return !admin.transitions.active(accountID) && transitionOf(t, admin, accountID) == ""
 			})
-			mu.Lock()
-			counts := make([]int, 0, len(closes))
-			for _, closed := range closes {
-				counts = append(counts, closed())
-			}
-			mu.Unlock()
-			warm := slices.Contains(manager.WarmAccountIDs(), accountID)
-			if reenable {
-				if !slices.Equal(counts, []int{0}) || !warm {
-					t.Fatalf("重新启用的账户应留着刚启动的 Worker：关闭次数 %v，驻留 %t", counts, warm)
-				}
-			} else if !slices.Equal(counts, []int{1}) || warm {
-				t.Fatalf("停用的账户应在启动结束后关闭刚启动的 Worker：关闭次数 %v，驻留 %t", counts, warm)
-			}
-			if hasLogContaining(admin.requests, "账户停用收尾失败") {
-				t.Fatal("停用收尾不应失败")
-			}
 		})
 	}
 }

@@ -511,39 +511,43 @@ func TestCatalogSync429GlobalPause(t *testing.T) {
 }
 
 // TestCatalogSyncSkipsBusyAccount 账户有活动租约时后台刷新不登记独占、不发请求，推后 2 分钟（±20%）并计 SkippedBusy1h；
-// 期间租约照常发出
+// 期间租约照常发出。在 synctest 气泡里按假时钟走：调度器启动后的第一次派发与推后都在记下 startedAt 的同一假时刻（random 固定为 0.5，
+// 不加抖动），推后正好 catalogBusyRetry，±1s 收紧为这个值。原先按墙钟计，记下 startedAt 到调度器推后忙碌账户之间（测试协程或调度、
+// 任务协程里）停顿约 1s 时超出 ±1s，CI 上会偶发失败
 func TestCatalogSyncSkipsBusyAccount(t *testing.T) {
-	const accountID = "busy@example.com"
-	root := t.TempDir()
-	catalogTestAccounts(t, root, accountID)
-	transport := &catalogRPCTransport{listModels: catalogTestRaw(t, catalogTestRow("alpha", 0.7))}
-	env := newSyncTestEnvWith(t, root, transport)
-	gen := env.gen
-	env.service.catalog = gen.pooled
-	if err := gen.pool.SetCatalog(accountID, aistudio.BenefitTierFree, env.catalog.data.Models()); err != nil {
-		t.Fatal(err)
-	}
-	env.syncer.attach(nil, catalogRestoreSummary{Stale: map[string]struct{}{accountID: {}}})
-	lease, err := gen.pool.AcquireFor(context.Background(), aistudio.AccountSelection{AccountID: accountID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release()
-	startedAt := time.Now()
-	env.start(t)
-	waitCatalog(t, "推后忙碌账户", func() bool { return env.syncer.status().SkippedBusy1h == 1 })
-	task, _ := env.task(accountID)
-	if delay := task.due.Sub(startedAt); delay < catalogBusyRetry-time.Second || delay > catalogBusyRetry+time.Second {
-		t.Fatalf("忙碌账户应推后 %s，实际 %s", catalogBusyRetry, delay)
-	}
-	if calls := transport.count("ListModels") + transport.count("GetAiStudioBenefitTier"); calls != 0 {
-		t.Fatalf("账户忙时不应发请求，实际 %d 次", calls)
-	}
-	other, err := gen.pool.AcquireFor(context.Background(), aistudio.AccountSelection{AccountID: accountID})
-	if err != nil {
-		t.Fatalf("后台刷新不应挡住新租约: %v", err)
-	}
-	_ = other.Release()
+	synctest.Test(t, func(t *testing.T) {
+		const accountID = "busy@example.com"
+		root := t.TempDir()
+		catalogTestAccounts(t, root, accountID)
+		transport := &catalogRPCTransport{listModels: catalogTestRaw(t, catalogTestRow("alpha", 0.7))}
+		env := newSyncTestEnvWith(t, root, transport)
+		gen := env.gen
+		env.service.catalog = gen.pooled
+		if err := gen.pool.SetCatalog(accountID, aistudio.BenefitTierFree, env.catalog.data.Models()); err != nil {
+			t.Fatal(err)
+		}
+		env.syncer.attach(nil, catalogRestoreSummary{Stale: map[string]struct{}{accountID: {}}})
+		lease, err := gen.pool.AcquireFor(context.Background(), aistudio.AccountSelection{AccountID: accountID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		startedAt := time.Now()
+		env.start(t)
+		waitCatalog(t, "推后忙碌账户", func() bool { return env.syncer.status().SkippedBusy1h == 1 })
+		task, _ := env.task(accountID)
+		if delay := task.due.Sub(startedAt); delay != catalogBusyRetry {
+			t.Fatalf("忙碌账户应推后 %s，实际 %s", catalogBusyRetry, delay)
+		}
+		if calls := transport.count("ListModels") + transport.count("GetAiStudioBenefitTier"); calls != 0 {
+			t.Fatalf("账户忙时不应发请求，实际 %d 次", calls)
+		}
+		other, err := gen.pool.AcquireFor(context.Background(), aistudio.AccountSelection{AccountID: accountID})
+		if err != nil {
+			t.Fatalf("后台刷新不应挡住新租约: %v", err)
+		}
+		_ = other.Release()
+	})
 }
 
 // TestCatalogFlushOnStopBeforeNextGeneration 停止服务时调度器退出前写盘：新一代恢复的缓存包含旧一代最后一次同步
@@ -738,27 +742,31 @@ func TestCatalogSyncPerAccountBackoff(t *testing.T) {
 	}
 }
 
-// TestCatalogSyncEgressPaused 出口限流时该出口上的账户推后 30 秒、不发请求，状态原因为“出口限流”；管理操作照常同步
+// TestCatalogSyncEgressPaused 出口限流时该出口上的账户推后 30 秒、不发请求，状态原因为“出口限流”；管理操作照常同步。
+// 在 synctest 气泡里按假时钟走：调度器启动后的第一次派发在记下 startedAt 的同一假时刻，推后正好 catalogEgressRetry，±1s 收紧为这个值。
+// 原先按墙钟计，记下 startedAt 到第一次派发之间（测试协程或调度器里）停顿约 1s 时超出 ±1s，CI 上会偶发失败
 func TestCatalogSyncEgressPaused(t *testing.T) {
-	const accountID = "a@example.com"
-	env := newSyncTestEnv(t, accountID)
-	var paused atomic.Bool
-	paused.Store(true)
-	env.syncer.egressPaused = func(string) bool { return paused.Load() }
-	startedAt := time.Now()
-	env.start(t)
-	waitCatalog(t, "出口限流推后", func() bool { return env.syncer.status().PauseReason == catalogPauseEgress })
-	task, _ := env.task(accountID)
-	if delay := task.due.Sub(startedAt); delay < catalogEgressRetry-time.Second || delay > catalogEgressRetry+time.Second {
-		t.Fatalf("出口限流应推后 %s，实际 %s", catalogEgressRetry, delay)
-	}
-	if calls := env.catalog.callCount(); calls != 0 {
-		t.Fatalf("出口限流时后台不应同步，实际 %d 次", calls)
-	}
-	models, err := env.syncer.syncNow(context.Background(), accountID)
-	if err != nil || len(models) != 1 || env.catalog.callCount() != 1 {
-		t.Fatalf("管理操作应照常同步，models=%v err=%v", models, err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const accountID = "a@example.com"
+		env := newSyncTestEnv(t, accountID)
+		var paused atomic.Bool
+		paused.Store(true)
+		env.syncer.egressPaused = func(string) bool { return paused.Load() }
+		startedAt := time.Now()
+		env.start(t)
+		waitCatalog(t, "出口限流推后", func() bool { return env.syncer.status().PauseReason == catalogPauseEgress })
+		task, _ := env.task(accountID)
+		if delay := task.due.Sub(startedAt); delay != catalogEgressRetry {
+			t.Fatalf("出口限流应推后 %s，实际 %s", catalogEgressRetry, delay)
+		}
+		if calls := env.catalog.callCount(); calls != 0 {
+			t.Fatalf("出口限流时后台不应同步，实际 %d 次", calls)
+		}
+		models, err := env.syncer.syncNow(context.Background(), accountID)
+		if err != nil || len(models) != 1 || env.catalog.callCount() != 1 {
+			t.Fatalf("管理操作应照常同步，models=%v err=%v", models, err)
+		}
+	})
 }
 
 // TestCatalogSyncExpiredRefresh 上次成功同步超过 24 小时（±10%）的账户后台刷新，没有过期的不刷新；刷新后下次到期为 24 小时后

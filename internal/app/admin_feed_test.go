@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -412,60 +413,65 @@ func TestAdminFeedStalledWriterGetsLatest(t *testing.T) {
 	}
 }
 
-// TestAdminFeedChangeOnlyAtMostOncePerSecond 列表没有变化时请求事件再多也不推送；每次构建都有变化时最多每秒推送一次
+// TestAdminFeedChangeOnlyAtMostOncePerSecond 列表没有变化时请求事件再多也不推送；每次构建都有变化时最多每秒推送一次。
+// 在 synctest 气泡里按假时钟走：推送协程从上次构建的时刻起每 adminFeedStatusCacheWait（1.05s）构建一次，测试在同一假时刻收到并记下，
+// 两份账户列表正好相隔 1.05s，间隔下限由 900ms 收紧为它。原先按墙钟计，测试收到一份账户列表之后、记下收到时刻之前停顿多久，
+// 下一份的间隔就少多久（350ms 的停顿只剩约 700ms，1s 的停顿只剩约 50ms），CI 上会偶发失败
 func TestAdminFeedChangeOnlyAtMostOncePerSecond(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	requests := newRequestRegistry(ctx)
-	feed := requests.adminFeed()
-	source := newFeedTestSource(3)
-	events := openFeedTestEvents(t, ctx, requests, source)
-	load := func(duration time.Duration) {
-		stop := time.After(duration)
-		for index := 0; ; index++ {
-			select {
-			case <-stop:
-				return
-			default:
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		requests := newRequestRegistry(ctx)
+		feed := requests.adminFeed()
+		source := newFeedTestSource(3)
+		events := openFeedTestEvents(t, ctx, requests, source)
+		load := func(duration time.Duration) {
+			stop := time.After(duration)
+			for index := 0; ; index++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				requestCycle(requests, fmt.Sprintf("load-%d", index), source.accounts[0].ID)
+				time.Sleep(20 * time.Millisecond)
 			}
-			requestCycle(requests, fmt.Sprintf("load-%d", index), source.accounts[0].ID)
-			time.Sleep(20 * time.Millisecond)
 		}
-	}
-	builds := feed.stats.builds[adminFeedListLane].Load()
-	go load(1500 * time.Millisecond)
-	received := collectFeedEvents(events, 1700*time.Millisecond)
-	if len(received["accounts"]) != 0 || len(received["cooldowns"]) != 0 {
-		t.Fatalf("列表没有变化时不应推送：账户 %d 份，冷却 %d 份", len(received["accounts"]), len(received["cooldowns"]))
-	}
-	if feed.stats.builds[adminFeedListLane].Load() == builds {
-		t.Fatal("有请求事件时应构建（只是没有变化不推送）")
-	}
+		builds := feed.stats.builds[adminFeedListLane].Load()
+		go load(1500 * time.Millisecond)
+		received := collectFeedEvents(events, 1700*time.Millisecond)
+		if len(received["accounts"]) != 0 || len(received["cooldowns"]) != 0 {
+			t.Fatalf("列表没有变化时不应推送：账户 %d 份，冷却 %d 份", len(received["accounts"]), len(received["cooldowns"]))
+		}
+		if feed.stats.builds[adminFeedListLane].Load() == builds {
+			t.Fatal("有请求事件时应构建（只是没有变化不推送）")
+		}
 
-	source.mu.Lock()
-	source.mutate = true
-	source.mu.Unlock()
-	go load(3200 * time.Millisecond)
-	var arrivals []time.Time
-	deadline := time.After(3500 * time.Millisecond)
-	for done := false; !done; {
-		select {
-		case event := <-events:
-			if event.Type == "accounts" {
-				arrivals = append(arrivals, time.Now())
+		source.mu.Lock()
+		source.mutate = true
+		source.mu.Unlock()
+		go load(3200 * time.Millisecond)
+		var arrivals []time.Time
+		deadline := time.After(3500 * time.Millisecond)
+		for done := false; !done; {
+			select {
+			case event := <-events:
+				if event.Type == "accounts" {
+					arrivals = append(arrivals, time.Now())
+				}
+			case <-deadline:
+				done = true
 			}
-		case <-deadline:
-			done = true
 		}
-	}
-	if len(arrivals) < 2 || len(arrivals) > 4 {
-		t.Fatalf("3.5 秒内每次构建都有变化时应推送 2～4 份账户列表，收到 %d 份", len(arrivals))
-	}
-	for index := 1; index < len(arrivals); index++ {
-		if gap := arrivals[index].Sub(arrivals[index-1]); gap < 900*time.Millisecond {
-			t.Fatalf("两份账户列表相隔 %s，期望最多每秒一份", gap)
+		if len(arrivals) < 2 || len(arrivals) > 4 {
+			t.Fatalf("3.5 秒内每次构建都有变化时应推送 2～4 份账户列表，收到 %d 份", len(arrivals))
 		}
-	}
+		for index := 1; index < len(arrivals); index++ {
+			if gap := arrivals[index].Sub(arrivals[index-1]); gap < adminFeedStatusCacheWait {
+				t.Fatalf("两份账户列表相隔 %s，期望最多每秒一份（列表两次构建至少相隔 %s）", gap, adminFeedStatusCacheWait)
+			}
+		}
+	})
 }
 
 // feedBusyPool 造 count 个在内存里的就绪账户（不写盘），模型目录只有 testRuntimeModel
@@ -499,51 +505,58 @@ func accountStateIn(event api.AdminEvent, accountID string) string {
 }
 
 // TestAdminFeedBusyToIdleWithinTwoSeconds 账户多于 200 个时账户池的 Status() 缓存 1 秒，释放租约不刷新缓存：请求结束后的第一次构建
-// 用到释放之前刚重建的缓存（还是忙碌），补充构建在缓存过期后再建一次，低负载下账户由忙碌变就绪在约 2 秒内推到管理页
+// 用到释放之前刚重建的缓存（还是忙碌）时，补充构建在缓存过期后再建一次，低负载下账户由忙碌变就绪在约 2 秒内推到管理页。
+// 在 synctest 气泡里按假时钟走：开始请求后 1.05s 的构建显示忙碌并排下 2.1s 的补充构建（它重建了状态缓存，到 3.1s 过期），测试在 2.55s
+// 释放租约，释放后第一次按节拍的构建在 2.1s+1.05s=3.15s，缓存已过期，直接显示就绪：用时正好 600ms，上限由 2.2s 收紧为这个值
+// （这样排下的时刻不经过“用到释放之前的缓存”那条路径，按墙钟走时也一样）。原先按墙钟计，推送协程在释放之前的构建里停顿时，
+// 停顿计入构建耗时，两次构建的间隔按 10 倍耗时加长（350ms 的停顿拉到 3.5s），释放后 3 秒多才显示就绪，CI 上会偶发失败
 func TestAdminFeedBusyToIdleWithinTwoSeconds(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	pool, accounts := feedBusyPool(t, 210)
-	requests := newRequestRegistry(ctx)
-	workers := newAccountWorkerManager(pool, accounts, requests, "", "", time.Minute, 1, 1, 1, false)
-	t.Cleanup(func() { _ = workers.Close() })
-	service := &trackedService{lifecycle: ctx, pool: pool, requests: requests, workers: workers, forbidden: newForbiddenTracker(), quota: newQuotaSharing("", requests)}
-	admin := &runtimeAdmin{lifecycle: ctx, pool: pool, service: service, requests: requests, workers: workers}
-	events := openFeedTestEvents(t, ctx, requests, admin)
-	target := accounts[7].ID
-	lease, _, err := pool.TryAcquireFor(ctx, aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent", AllowedAccountIDs: []string{target}})
-	if err != nil || lease == nil {
-		t.Fatalf("取得租约: %v", err)
-	}
-	requests.start(ctx, aistudio.GenerateRequest{ID: "busy-idle", Model: testRuntimeModel}, func() {})
-	requests.markRunning("busy-idle", target, target)
-	busyAt := time.Now()
-	for state := ""; state != string(aistudio.AccountBusy); {
-		state = accountStateIn(nextFeedEvent(t, events, "accounts", 4*time.Second), target)
-	}
-	t.Logf("开始请求后 %s 显示忙碌", time.Since(busyAt).Round(time.Millisecond))
-	// 等忙碌之后的补充构建做完，再让账户池的状态缓存在释放之前刚刚重建
-	time.Sleep(1500 * time.Millisecond)
-	if got := len(pool.Status()); got <= 200 {
-		t.Fatalf("测试前提：账户多于 200 个（%d）", got)
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatal(err)
-	}
-	releasedAt := time.Now()
-	requests.finish("busy-idle", "completed", nil)
-	time.Sleep(300 * time.Millisecond)
-	if version := requests.adminFeed().current[adminFeedAccounts].Load(); accountStateIn(version.notice(), target) == string(aistudio.AccountBusy) {
-		t.Log("请求结束后的第一次构建用到了释放之前的状态缓存（仍是忙碌），等补充构建")
-	}
-	for state := ""; state != string(aistudio.AccountReady); {
-		state = accountStateIn(nextFeedEvent(t, events, "accounts", 3*time.Second), target)
-	}
-	elapsed := time.Since(releasedAt)
-	t.Logf("释放租约后 %s 显示就绪", elapsed.Round(time.Millisecond))
-	if elapsed > 2200*time.Millisecond {
-		t.Fatalf("释放租约后 %s 才显示就绪，期望约 2 秒内", elapsed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		pool, accounts := feedBusyPool(t, 210)
+		requests := newRequestRegistry(ctx)
+		workers := newAccountWorkerManager(pool, accounts, requests, "", "", time.Minute, 1, 1, 1, false)
+		t.Cleanup(func() { _ = workers.Close() })
+		service := &trackedService{lifecycle: ctx, pool: pool, requests: requests, workers: workers, forbidden: newForbiddenTracker(), quota: newQuotaSharing("", requests)}
+		admin := &runtimeAdmin{lifecycle: ctx, pool: pool, service: service, requests: requests, workers: workers}
+		events := openFeedTestEvents(t, ctx, requests, admin)
+		target := accounts[7].ID
+		lease, _, err := pool.TryAcquireFor(ctx, aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent", AllowedAccountIDs: []string{target}})
+		if err != nil || lease == nil {
+			t.Fatalf("取得租约: %v", err)
+		}
+		requests.start(ctx, aistudio.GenerateRequest{ID: "busy-idle", Model: testRuntimeModel}, func() {})
+		requests.markRunning("busy-idle", target, target)
+		busyAt := time.Now()
+		for state := ""; state != string(aistudio.AccountBusy); {
+			state = accountStateIn(nextFeedEvent(t, events, "accounts", 4*time.Second), target)
+		}
+		t.Logf("开始请求后 %s 显示忙碌", time.Since(busyAt).Round(time.Millisecond))
+		// 等忙碌之后的补充构建做完（它重建的状态缓存到释放时还没过期，下面的 pool.Status() 读到的是这份缓存）
+		time.Sleep(1500 * time.Millisecond)
+		if got := len(pool.Status()); got <= 200 {
+			t.Fatalf("测试前提：账户多于 200 个（%d）", got)
+		}
+		if err := lease.Release(); err != nil {
+			t.Fatal(err)
+		}
+		releasedAt := time.Now()
+		requests.finish("busy-idle", "completed", nil)
+		time.Sleep(300 * time.Millisecond)
+		if version := requests.adminFeed().current[adminFeedAccounts].Load(); accountStateIn(version.notice(), target) == string(aistudio.AccountBusy) {
+			t.Log("释放租约 300ms 后页面上仍是忙碌（释放之后还没有按节拍的构建），等下一次构建")
+		}
+		for state := ""; state != string(aistudio.AccountReady); {
+			state = accountStateIn(nextFeedEvent(t, events, "accounts", 3*time.Second), target)
+		}
+		elapsed := time.Since(releasedAt)
+		t.Logf("释放租约后 %s 显示就绪", elapsed.Round(time.Millisecond))
+		// 假时钟下：忙碌在 1×adminFeedStatusCacheWait，释放在其后 1.5s，就绪在 3×adminFeedStatusCacheWait（补充构建之后一个间隔）
+		if want := 2*adminFeedStatusCacheWait - 1500*time.Millisecond; elapsed != want {
+			t.Fatalf("释放租约后 %s 显示就绪，期望正好 %s（释放后第一次按节拍的构建，约 2 秒内）", elapsed, want)
+		}
+	})
 }
 
 // feedLifecycleGeneration 为管理器测试的生成服务实例：真实的 runtimeAdmin 与 trackedService（启动、停止照常推送运行状态），
