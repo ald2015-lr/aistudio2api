@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -66,39 +69,122 @@ func startStream(t *testing.T, server *httptest.Server, path string, body string
 	return response, cancel, err
 }
 
-// TestCancelDiagnosticsBeforeFirstEvent 客户端在首个事件之前、响应头提交之前断开：记为 499，断开现场为客户端断开、首事件前、
-// 响应头未提交、没有写出任何字节、没有上游事件，距最近写出从请求进入服务算起
-func TestCancelDiagnosticsBeforeFirstEvent(t *testing.T) {
-	admin := &capturingAdmin{}
-	server := httptest.NewServer(NewHandler(&stallingService{}, Config{APIKey: "sk-test", Admin: admin}))
-	defer server.Close()
+// startStreamVia 同 startStream，但经 client 发起请求：synctest 气泡里的测试经内存管道的服务器与它自己的客户端（见 newPipeServer）
+func startStreamVia(t *testing.T, client *http.Client, server *httptest.Server, path string, body string) (*http.Response, context.CancelFunc, error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
-		strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+	request, _ := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+path, strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer sk-test")
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		if response, err := http.DefaultClient.Do(request); err == nil {
-			response.Body.Close()
+	request.Header.Set("Content-Type", "application/json")
+	response, err := client.Do(request)
+	return response, cancel, err
+}
+
+// newPipeServer 启动与 httptest.NewServer 相同的服务器（同样的 http.Server，关闭时同样等连接结束），只把监听换成内存管道（net.Pipe），
+// 返回经同一个监听拨号的客户端，没有网络 I/O。synctest 气泡里要用它：假时钟要等气泡里的协程都持久阻塞才前进，阻塞在回环 TCP 的
+// Accept 与读写上的协程不算持久阻塞，假时钟永不前进；内存管道的读写阻塞在气泡里创建的通道上，是持久阻塞。清理时先关客户端空闲连接再关服务器
+func newPipeServer(t *testing.T, handler http.Handler) (*httptest.Server, *http.Client) {
+	t.Helper()
+	listener := newPipeListener()
+	server := &httptest.Server{Listener: listener, Config: &http.Server{Handler: handler}}
+	server.Start()
+	transport := &http.Transport{DialContext: listener.dial}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		server.Close()
+	})
+	return server, &http.Client{Transport: transport}
+}
+
+// pipeListener 为内存管道的监听：dial 建一对 net.Pipe，服务端一端交给 Accept
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newPipeListener() *pipeListener {
+	return &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+}
+
+func (listener *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-listener.conns:
+		return conn, nil
+	case <-listener.closed:
+		return nil, net.ErrClosed
+	}
+}
+
+func (listener *pipeListener) Close() error {
+	listener.once.Do(func() { close(listener.closed) })
+	return nil
+}
+
+func (listener *pipeListener) Addr() net.Addr {
+	return pipeAddr{}
+}
+
+// dial 为客户端拨号（http.Transport.DialContext）：不看地址，建一对管道，等 Accept 取走服务端一端
+func (listener *pipeListener) dial(ctx context.Context, _, _ string) (net.Conn, error) {
+	server, client := net.Pipe()
+	select {
+	case listener.conns <- server:
+		return client, nil
+	case <-listener.closed:
+		server.Close()
+		client.Close()
+		return nil, net.ErrClosed
+	case <-ctx.Done():
+		server.Close()
+		client.Close()
+		return nil, ctx.Err()
+	}
+}
+
+// pipeAddr 为内存管道监听的地址（服务器 URL 为 http://pipe）
+type pipeAddr struct{}
+
+func (pipeAddr) Network() string { return "pipe" }
+func (pipeAddr) String() string  { return "pipe" }
+
+// TestCancelDiagnosticsBeforeFirstEvent 客户端在首个事件之前、响应头提交之前断开：记为 499，断开现场为客户端断开、首事件前、
+// 响应头未提交、没有写出任何字节、没有上游事件，距最近写出从请求进入服务算起。
+// 在 synctest 气泡里按假时钟走（服务器经内存管道，见 newPipeServer）：请求在假时刻 0 进入服务、200ms 断开，距最近写出与用时都正好 200ms。
+// 原先按墙钟计，客户端协程起来后 200ms 断开，要求请求在这之前已进入服务并记下开始时刻、两者都不少于 150ms；请求送达之前
+// （客户端协程发请求前、服务端记开始时刻前）停顿超过 50ms 时两者不到 150ms，停顿 350ms 时请求还没进服务就被取消、没有完成记录，CI 上会偶发失败
+func TestCancelDiagnosticsBeforeFirstEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		admin := &capturingAdmin{}
+		server, client := newPipeServer(t, NewHandler(&stallingService{}, Config{APIKey: "sk-test", Admin: admin}))
+		ctx, cancel := context.WithCancel(context.Background())
+		request, _ := http.NewRequestWithContext(ctx, http.MethodPost, server.URL+"/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
+			strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+		request.Header.Set("Authorization", "Bearer sk-test")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if response, err := client.Do(request); err == nil {
+				response.Body.Close()
+			}
+		}()
+		time.Sleep(200 * time.Millisecond)
+		cancel()
+		<-done
+		entry := awaitFinished(t, admin)
+		disconnect := entry.Disconnect
+		if entry.Status != 499 || disconnect == nil {
+			t.Fatalf("status=%d disconnect=%+v，期望 499 并带断开现场", entry.Status, disconnect)
 		}
-	}()
-	time.Sleep(200 * time.Millisecond)
-	cancel()
-	<-done
-	entry := awaitFinished(t, admin)
-	disconnect := entry.Disconnect
-	if entry.Status != 499 || disconnect == nil {
-		t.Fatalf("status=%d disconnect=%+v，期望 499 并带断开现场", entry.Status, disconnect)
-	}
-	if disconnect.Initiator != "client" || disconnect.Phase != "before_first_event" || disconnect.HeadersSent ||
-		disconnect.WrittenBytes != 0 || disconnect.WrittenChunks != 0 || disconnect.SinceUpstreamEventMS != nil ||
-		disconnect.SinceLastDataWriteMS != nil || disconnect.SinceHeadersSentMS != nil {
-		t.Fatalf("断开现场 = %+v", disconnect)
-	}
-	if disconnect.SinceLastWriteMS < 150 || disconnect.ElapsedMS < 150 || disconnect.SinceLastWriteMS > disconnect.ElapsedMS+1 {
-		t.Fatalf("没有写出过时距最近写出应从请求进入服务算起: %+v", disconnect)
-	}
+		if disconnect.Initiator != "client" || disconnect.Phase != "before_first_event" || disconnect.HeadersSent ||
+			disconnect.WrittenBytes != 0 || disconnect.WrittenChunks != 0 || disconnect.SinceUpstreamEventMS != nil ||
+			disconnect.SinceLastDataWriteMS != nil || disconnect.SinceHeadersSentMS != nil {
+			t.Fatalf("断开现场 = %+v", disconnect)
+		}
+		if disconnect.SinceLastWriteMS != 200 || disconnect.ElapsedMS != 200 {
+			t.Fatalf("没有写出过时距最近写出应从请求进入服务算起，与用时都正好 200ms: %+v", disconnect)
+		}
+	})
 }
 
 // TestCancelDiagnosticsMidStream 客户端收到首个事件后断开：断开现场为客户端断开、流中、响应头已提交、写出的字节与块数（首个事件很快到达，
@@ -144,36 +230,43 @@ func TestCancelDiagnosticsMidStream(t *testing.T) {
 }
 
 // TestCancelDiagnosticsRightAfterHeaders 写响应头后立即断开与阶段无关：首个事件在等待内就到、响应头随它提交，客户端（经 new-api 时是 new-api
-// 发现手机已走）一收到响应头就断开，阶段为“流中”，right_after_headers 为真；收到数据 1 秒以后才断开的不算；服务端取消的不算
+// 发现手机已走）一收到响应头就断开，阶段为“流中”，right_after_headers 为真；收到数据 1 秒以后才断开的不算；服务端取消的不算。
+// 两个子测试各在 synctest 气泡里按假时钟走（服务器经内存管道，见 newPipeServer）：断开距提交响应头正好 0 与 1.2s。原先按墙钟计，
+// “收到响应头就断开”要求提交响应头到服务端发现断开不到 1 秒，收到响应头之后、断开之前停顿 1s 时记成 false，CI 上会偶发失败
 func TestCancelDiagnosticsRightAfterHeaders(t *testing.T) {
 	for _, test := range []struct {
-		name  string
-		delay time.Duration
-		want  bool
+		name    string
+		delay   time.Duration
+		want    bool
+		sinceMS float64
 	}{
-		{name: "收到响应头就断开", delay: 0, want: true},
-		{name: "1 秒以后才断开", delay: 1200 * time.Millisecond, want: false},
+		{name: "收到响应头就断开", delay: 0, want: true, sinceMS: 0},
+		{name: "1 秒以后才断开", delay: 1200 * time.Millisecond, want: false, sinceMS: 1200},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			admin := &capturingAdmin{}
-			service := &stallingService{before: []aistudio.Event{{Kind: aistudio.EventReasoning, Text: "思考中"}}}
-			server := httptest.NewServer(NewHandler(service, Config{APIKey: "sk-test", Admin: admin}))
-			defer server.Close()
-			response, cancel, err := startStream(t, server, "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
-				`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
-			if err != nil {
-				t.Fatal(err)
-			}
-			time.Sleep(test.delay)
-			cancel()
-			response.Body.Close()
-			disconnect := awaitFinished(t, admin).Disconnect
-			if disconnect == nil || disconnect.Initiator != "client" || disconnect.Phase != "mid_stream" || !disconnect.HeadersSent {
-				t.Fatalf("断开现场 = %+v，期望客户端断开、流中、响应头已提交", disconnect)
-			}
-			if disconnect.RightAfterHeaders != test.want {
-				t.Fatalf("right_after_headers = %v，期望 %v: %+v（提交响应头后 %v）", disconnect.RightAfterHeaders, test.want, disconnect, *disconnect.SinceHeadersSentMS)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				admin := &capturingAdmin{}
+				service := &stallingService{before: []aistudio.Event{{Kind: aistudio.EventReasoning, Text: "思考中"}}}
+				server, client := newPipeServer(t, NewHandler(service, Config{APIKey: "sk-test", Admin: admin}))
+				response, cancel, err := startStreamVia(t, client, server, "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
+					`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(test.delay)
+				cancel()
+				response.Body.Close()
+				disconnect := awaitFinished(t, admin).Disconnect
+				if disconnect == nil || disconnect.Initiator != "client" || disconnect.Phase != "mid_stream" || !disconnect.HeadersSent {
+					t.Fatalf("断开现场 = %+v，期望客户端断开、流中、响应头已提交", disconnect)
+				}
+				if disconnect.RightAfterHeaders != test.want {
+					t.Fatalf("right_after_headers = %v，期望 %v: %+v（提交响应头后 %v）", disconnect.RightAfterHeaders, test.want, disconnect, *disconnect.SinceHeadersSentMS)
+				}
+				if *disconnect.SinceHeadersSentMS != test.sinceMS {
+					t.Fatalf("提交响应头后 %vms 断开，期望正好 %vms", *disconnect.SinceHeadersSentMS, test.sinceMS)
+				}
+			})
 		})
 	}
 	// 只按现场推算：服务端取消、没提交响应头的都不算
@@ -306,7 +399,10 @@ func TestHandlerPanicAfterHeadersCommitted(t *testing.T) {
 }
 
 // TestCancelDiagnosticsDataWrite 距最近数据写出只算中转会转发的数据：换行与 ": ping" 心跳不算（中转丢掉它们），数据型心跳与内容块算。
-// 关闭数据型心跳时一直只写换行心跳：距最近写出很短，距最近数据写出从最后一块内容算起
+// 关闭数据型心跳时一直只写换行心跳：距最近写出很短，距最近数据写出从最后一块内容算起。
+// 断开的部分在 synctest 气泡里按假时钟走（服务器经内存管道，见 newPipeServer）：30ms 的换行心跳在 300ms 断开时正好写了第 10 次，
+// 距最近写出正好 0、距最近数据写出（首个事件）正好 300ms。原先按墙钟计，要求断开前 150ms 内还写过心跳，服务端写心跳的协程在断开前
+// 150ms 以上开始停顿 350ms 时，停顿期间没有心跳，距最近写出超过 150ms，CI 上会偶发失败
 func TestCancelDiagnosticsDataWrite(t *testing.T) {
 	for _, test := range []struct {
 		data string
@@ -319,66 +415,84 @@ func TestCancelDiagnosticsDataWrite(t *testing.T) {
 			t.Fatalf("dataWrite(%q) = %v，期望 %v", test.data, got, test.want)
 		}
 	}
-	withHeartbeatInterval(t, 30*time.Millisecond)
-	admin := &capturingAdmin{}
-	service := &stallingService{before: []aistudio.Event{{Kind: aistudio.EventReasoning, Text: "思考中"}}}
-	server := httptest.NewServer(NewHandler(service, Config{APIKey: "sk-test", Admin: admin, StreamDataHeartbeat: func() bool { return false }}))
-	defer server.Close()
-	response, cancel, err := startStream(t, server, "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
-		`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	reader := bufio.NewReader(response.Body)
-	if line, err := reader.ReadString('\n'); err != nil || !strings.HasPrefix(line, "data: ") {
-		t.Fatalf("首行 = %q err=%v", line, err)
-	}
-	time.Sleep(300 * time.Millisecond)
-	cancel()
-	response.Body.Close()
-	disconnect := awaitFinished(t, admin).Disconnect
-	if disconnect == nil || disconnect.SinceLastDataWriteMS == nil {
-		t.Fatalf("断开现场 = %+v，期望带距最近数据写出", disconnect)
-	}
-	if disconnect.SinceLastWriteMS > 150 || *disconnect.SinceLastDataWriteMS < 250 {
-		t.Fatalf("换行心跳一直在写：距最近写出应很短（%.1fms），距最近数据写出应约 300ms（%.1fms）", disconnect.SinceLastWriteMS, *disconnect.SinceLastDataWriteMS)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		withHeartbeatInterval(t, 30*time.Millisecond)
+		admin := &capturingAdmin{}
+		service := &stallingService{before: []aistudio.Event{{Kind: aistudio.EventReasoning, Text: "思考中"}}}
+		server, client := newPipeServer(t, NewHandler(service, Config{APIKey: "sk-test", Admin: admin, StreamDataHeartbeat: func() bool { return false }}))
+		response, cancel, err := startStreamVia(t, client, server, "/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse",
+			`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reader := bufio.NewReader(response.Body)
+		if line, err := reader.ReadString('\n'); err != nil || !strings.HasPrefix(line, "data: ") {
+			t.Fatalf("首行 = %q err=%v", line, err)
+		}
+		// 内存管道没有 TCP 的接收缓冲：另起协程一直读走心跳，否则服务端第一次心跳就阻塞在刷新上
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			_, _ = io.Copy(io.Discard, reader)
+		}()
+		time.Sleep(300 * time.Millisecond)
+		// 第 10 次心跳与断开在同一假时刻：等它写完再断开，否则它的刷新与关闭管道赛跑，写失败时处理函数补写一块错误（数据），抢在断开现场之前
+		synctest.Wait()
+		cancel()
+		<-drained
+		response.Body.Close()
+		disconnect := awaitFinished(t, admin).Disconnect
+		if disconnect == nil || disconnect.SinceLastDataWriteMS == nil {
+			t.Fatalf("断开现场 = %+v，期望带距最近数据写出", disconnect)
+		}
+		if disconnect.SinceLastWriteMS != 0 || *disconnect.SinceLastDataWriteMS != 300 {
+			t.Fatalf("换行心跳一直在写：距最近写出应正好 0（%.1fms），距最近数据写出应正好 300ms（%.1fms）", disconnect.SinceLastWriteMS, *disconnect.SinceLastDataWriteMS)
+		}
+	})
 }
 
 // TestGenerateWithinLateResult 生成服务到时还没返回时照常开始推流，之后返回的错误转成流内的错误事件，返回的事件流原样转发；
-// 按时返回时原样返回（错误仍由调用方按 HTTP 状态返回）
+// 按时返回时原样返回（错误仍由调用方按 HTTP 状态返回）。
+// 在 synctest 气泡里按假时钟走：30ms 期限到时正好用时 30ms 返回，1s 期限也一定晚于立即返回的生成服务。原先按墙钟计，期限后只留
+// 90ms 余量（用时不超过 120ms），开始计时到 generateWithin 返回之间停顿 350ms 时用时超限；算出 1s 期限到 generateWithin 等结果之间
+// 停顿 1s 时到期与生成服务返回同时就绪、select 随机选，“按时返回”可能变成迟到的事件流，CI 上会偶发失败
 func TestGenerateWithinLateResult(t *testing.T) {
-	slow := &delayedService{delay: 150 * time.Millisecond, err: aistudio.ErrInvalidArgument}
-	startedAt := time.Now()
-	events, err := generateWithin(context.Background(), slow, aistudio.GenerateRequest{}, time.Now().Add(30*time.Millisecond))
-	if err != nil || events == nil || time.Since(startedAt) > 120*time.Millisecond {
-		t.Fatalf("到时应立即返回之后接上的事件流: events=%v err=%v 用时 %s", events, err, time.Since(startedAt))
-	}
-	event, ok := <-events
-	if !ok || event.Kind != aistudio.EventError || !errors.Is(event.Err, aistudio.ErrInvalidArgument) {
-		t.Fatalf("迟到的错误应转成错误事件: %+v ok=%v", event, ok)
-	}
-	if _, ok := <-events; ok {
-		t.Fatal("错误事件之后事件流应关闭")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		// 断言失败提前结束时取消：迟到结果的转发协程随之退出，气泡照常结束、报告失败（不留下阻塞的协程）
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		slow := &delayedService{delay: 150 * time.Millisecond, err: aistudio.ErrInvalidArgument}
+		startedAt := time.Now()
+		events, err := generateWithin(ctx, slow, aistudio.GenerateRequest{}, time.Now().Add(30*time.Millisecond))
+		if elapsed := time.Since(startedAt); err != nil || events == nil || elapsed != 30*time.Millisecond {
+			t.Fatalf("到时应正好用时 30ms 立即返回之后接上的事件流: events=%v err=%v 用时 %s", events, err, elapsed)
+		}
+		event, ok := <-events
+		if !ok || event.Kind != aistudio.EventError || !errors.Is(event.Err, aistudio.ErrInvalidArgument) {
+			t.Fatalf("迟到的错误应转成错误事件: %+v ok=%v", event, ok)
+		}
+		if _, ok := <-events; ok {
+			t.Fatal("错误事件之后事件流应关闭")
+		}
 
-	late := &delayedService{delay: 100 * time.Millisecond, events: []aistudio.Event{{Kind: aistudio.EventText, Text: "a"}, {Kind: aistudio.EventFinish}}}
-	events, err = generateWithin(context.Background(), late, aistudio.GenerateRequest{}, time.Now().Add(20*time.Millisecond))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var kinds []aistudio.EventKind
-	for event := range events {
-		kinds = append(kinds, event.Kind)
-	}
-	if len(kinds) != 2 || kinds[0] != aistudio.EventText || kinds[1] != aistudio.EventFinish {
-		t.Fatalf("迟到的事件流应原样转发: %v", kinds)
-	}
+		late := &delayedService{delay: 100 * time.Millisecond, events: []aistudio.Event{{Kind: aistudio.EventText, Text: "a"}, {Kind: aistudio.EventFinish}}}
+		events, err = generateWithin(ctx, late, aistudio.GenerateRequest{}, time.Now().Add(20*time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var kinds []aistudio.EventKind
+		for event := range events {
+			kinds = append(kinds, event.Kind)
+		}
+		if len(kinds) != 2 || kinds[0] != aistudio.EventText || kinds[1] != aistudio.EventFinish {
+			t.Fatalf("迟到的事件流应原样转发: %v", kinds)
+		}
 
-	quick := &delayedService{err: aistudio.ErrInvalidArgument}
-	if _, err := generateWithin(context.Background(), quick, aistudio.GenerateRequest{}, time.Now().Add(time.Second)); !errors.Is(err, aistudio.ErrInvalidArgument) {
-		t.Fatalf("按时返回的错误应原样返回: %v", err)
-	}
+		quick := &delayedService{err: aistudio.ErrInvalidArgument}
+		if _, err := generateWithin(ctx, quick, aistudio.GenerateRequest{}, time.Now().Add(time.Second)); !errors.Is(err, aistudio.ErrInvalidArgument) {
+			t.Fatalf("按时返回的错误应原样返回: %v", err)
+		}
+	})
 }
 
 // delayedService 等 delay 后返回 err 或 events
@@ -407,22 +521,26 @@ func (service *delayedService) Generate(ctx context.Context, _ aistudio.Generate
 }
 
 // TestStreamHoldCappedWhenGenerateBlocks 生成服务一直不返回（降级判定严格模式在判定出结果前不返回）时，扣住响应头最多到上限，
-// 之后照常提交响应头开始推流；原先要等生成服务返回后才开始计时
+// 之后照常提交响应头开始推流；原先要等生成服务返回后才开始计时。
+// 在 synctest 气泡里按假时钟走：80ms 上限到时正好用时 80ms 开始推流。原先按墙钟计，用时只要在 70ms～1s 之间，开始计时到开始推流之间
+// 停顿 1s 时用时超过 1s，CI 上会偶发失败
 func TestStreamHoldCappedWhenGenerateBlocks(t *testing.T) {
-	blocking := &delayedService{delay: time.Minute}
-	s := &server{service: blocking}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	startedAt := time.Now()
-	events, err := generateWithin(ctx, s.service, aistudio.GenerateRequest{Stream: true}, startedAt.Add(80*time.Millisecond))
-	if err != nil {
-		t.Fatal(err)
-	}
-	stream, _, err := awaitStreamStartSince(ctx, events, 40*time.Millisecond, 80*time.Millisecond, startedAt)
-	elapsed := time.Since(startedAt)
-	if err != nil || stream == nil || elapsed < 70*time.Millisecond || elapsed > time.Second {
-		t.Fatalf("stream=%v err=%v 用时 %s，期望约 80ms 时开始推流", stream, err, elapsed)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		blocking := &delayedService{delay: time.Minute}
+		s := &server{service: blocking}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		startedAt := time.Now()
+		events, err := generateWithin(ctx, s.service, aistudio.GenerateRequest{Stream: true}, startedAt.Add(80*time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream, _, err := awaitStreamStartSince(ctx, events, 40*time.Millisecond, 80*time.Millisecond, startedAt)
+		elapsed := time.Since(startedAt)
+		if err != nil || stream == nil || elapsed != 80*time.Millisecond {
+			t.Fatalf("stream=%v err=%v 用时 %s，期望正好 80ms 时开始推流", stream, err, elapsed)
+		}
+	})
 }
 
 // lateWatchContext 模拟 r.Context() 取消时断开观察还没被通知到：它实现 AfterFunc，context.AfterFunc 经 propagateCancel
