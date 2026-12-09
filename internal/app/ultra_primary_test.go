@@ -1014,38 +1014,45 @@ func ultraColdStartService(
 }
 
 // TestUltraPrimaryQuotaNoColdStart A 是热 Worker 且返回额度 429、B 是没冷却的备用账号：Ultra 主用模型不现场冷启动 B，立即返回额度不足
-// （Retry-After 约 5s），只为 B 发起后台扩容；非主用模型照常现场冷启动 B 并完成
+// （Retry-After 约 5s），只为 B 发起后台扩容；非主用模型照常现场冷启动 B 并完成。
+// “Ultra 主用模型”子测试在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进），假上游每次调用有 ultraUpstreamLatency 的
+// 假耗时：用时正好是这一次上游调用的假耗时（原先只要求短于 1.5s 的冷启动），建议重试间隔正好是 primaryRetryFallback（5s，原先
+// 留 ±1s）。原先按墙钟计，额度错误按当时的时间算出 5s 后的恢复时间，请求结束到 time.Until 之间一次 1s 的调度或 GC 停顿就让间隔
+// 落到 4s 以下而失败。“非主用模型”子测试只有不短于冷启动的用时下限，停顿只会让用时更长，留在气泡外
 func TestUltraPrimaryQuotaNoColdStart(t *testing.T) {
 	const launch = 1500 * time.Millisecond
 	t.Run("Ultra 主用模型", func(t *testing.T) {
-		upstream := &ultraPrimaryUpstream{quota: map[string]bool{primaryTestA: true}}
-		service, launched := ultraColdStartService(t, upstream, launch)
-		setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-		_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-standby", "")
-		var quota *aistudio.PrimaryQuotaError
-		if !errors.As(err, &quota) || quota.Reason != primaryQuotaReasonNoWarm || quota.QuotaHits != 1 {
-			t.Fatalf("err=%v，期望额度 429 后没有已启动的 Worker", err)
-		}
-		if elapsed >= launch {
-			t.Fatalf("用时 %s，不应同步等待 B 冷启动（%s）", elapsed, launch)
-		}
-		if retry := time.Until(quota.RetryAt()); retry < 4*time.Second || retry > 6*time.Second {
-			t.Fatalf("建议重试间隔 = %s，期望约 5s", retry)
-		}
-		if calls := upstream.called(); !slices.Equal(calls, []string{primaryTestA}) {
-			t.Fatalf("上游调用 = %v，期望只有 A", calls)
-		}
-		select {
-		case accountID := <-launched:
-			if accountID != primaryTestB {
-				t.Fatalf("后台扩容启动了 %s，期望 B", accountID)
+		synctest.Test(t, func(t *testing.T) {
+			upstream := &ultraPrimaryUpstream{quota: map[string]bool{primaryTestA: true}, latency: ultraUpstreamLatency}
+			service, launched := ultraColdStartService(t, upstream, launch)
+			setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+			_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-standby", "")
+			var quota *aistudio.PrimaryQuotaError
+			if !errors.As(err, &quota) || quota.Reason != primaryQuotaReasonNoWarm || quota.QuotaHits != 1 {
+				t.Fatalf("err=%v，期望额度 429 后没有已启动的 Worker", err)
 			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("应为备用账号 B 发起后台扩容")
-		}
-		if !progressLogged(service, "Ultra 主用模型额度不足，立即返回 429 | 原因=额度 429 后没有已启动的 Worker | 额度失败=1") {
-			t.Fatal("请求进度应写明没有已启动的 Worker")
-		}
+			calls := upstream.called()
+			if elapsed != ultraNoWait(calls) {
+				t.Fatalf("用时 %s（假时钟），期望 %s：不同步等待 B 冷启动（%s）", elapsed, ultraNoWait(calls), launch)
+			}
+			if retry := time.Until(quota.RetryAt()); retry != primaryRetryFallback {
+				t.Fatalf("建议重试间隔 = %s（假时钟），期望正好 %s", retry, primaryRetryFallback)
+			}
+			if !slices.Equal(calls, []string{primaryTestA}) {
+				t.Fatalf("上游调用 = %v，期望只有 A", calls)
+			}
+			select {
+			case accountID := <-launched:
+				if accountID != primaryTestB {
+					t.Fatalf("后台扩容启动了 %s，期望 B", accountID)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("应为备用账号 B 发起后台扩容")
+			}
+			if !progressLogged(service, "Ultra 主用模型额度不足，立即返回 429 | 原因=额度 429 后没有已启动的 Worker | 额度失败=1") {
+				t.Fatal("请求进度应写明没有已启动的 Worker")
+			}
+		})
 	})
 	t.Run("非主用模型", func(t *testing.T) {
 		upstream := &ultraPrimaryUpstream{quota: map[string]bool{primaryTestA: true}}
@@ -1199,59 +1206,65 @@ func TestUltraPrimaryStreamHoldDuringColdStart(t *testing.T) {
 // TestUltraPrimaryStreamHoldBoundedByCredit Ultra 主用模型的流式请求连着现场冷启动几个备用账号（每次启动都失败）：写出响应头前的
 // 等待合计最多推迟排队预算能抵扣的启动时长（INIT_TIMEOUT），抵扣用完后的启动不再推迟。原先每次现场冷启动都把响应头压到启动结束，
 // 第一次启动挂到 INIT_TIMEOUT 失败后再冷启动一个，客户端最长约 等待 + 2×INIT_TIMEOUT 收不到任何字节，多等的时间却抵扣不了，
-// 之后的额度不足照样是 200 之后的流内错误
+// 之后的额度不足照样是 200 之后的流内错误。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：每次启动正好 600ms，第一次正好抵扣 600ms，第二次启动时正好还剩
+// 100ms 可抵扣、必定推迟；每次启动期间要延长的合计正好是 INIT_TIMEOUT（原先只要求不超过）。原先按墙钟计，700ms 的 INIT_TIMEOUT
+// 对 600ms 的启动只留约 100ms：第一次启动开始到量启动时长（creditColdStart）之间一次超过约 100ms 的调度或 GC 停顿就让第一次
+// 抵扣满 INIT_TIMEOUT，第二次启动不再推迟写出响应头而失败
 func TestUltraPrimaryStreamHoldBoundedByCredit(t *testing.T) {
-	const launch = 600 * time.Millisecond
-	const initTimeout = 700 * time.Millisecond
-	const primaryTestC = "primary-c@example.com"
-	accounts := []string{primaryTestA, primaryTestB, primaryTestC}
-	service := coldStartTestService(t, launch, map[string]bool{primaryTestA: true, primaryTestB: true, primaryTestC: true}, accounts...)
-	service.service = &ultraPrimaryUpstream{}
-	markUltra(t, service.pool, accounts...)
-	setUltraPrimaryModels(service, []string{testRuntimeModel}, 200*time.Millisecond)
-	service.workers.initTimeout.Store(int64(initTimeout))
-	// 记下每次请求自己的现场冷启动开始时，写出响应头前的等待是否推迟、要延长多久
-	type launchState struct {
-		held      bool
-		extension time.Duration
-	}
-	var mu sync.Mutex
-	var launches []launchState
-	inner := service.workers.launch
-	service.workers.launch = func(ctx context.Context, accountID string, options camoufoxnative.Options) (*aistudio.NativeWorker, error) {
-		if hold := aistudio.StreamStartHoldFromContext(ctx); hold != nil {
-			_, starting := hold.State()
-			mu.Lock()
-			launches = append(launches, launchState{held: starting, extension: hold.Extension()})
-			mu.Unlock()
+	synctest.Test(t, func(t *testing.T) {
+		const launch = 600 * time.Millisecond
+		const initTimeout = 700 * time.Millisecond
+		const primaryTestC = "primary-c@example.com"
+		accounts := []string{primaryTestA, primaryTestB, primaryTestC}
+		service := coldStartTestService(t, launch, map[string]bool{primaryTestA: true, primaryTestB: true, primaryTestC: true}, accounts...)
+		service.service = &ultraPrimaryUpstream{latency: ultraUpstreamLatency}
+		markUltra(t, service.pool, accounts...)
+		setUltraPrimaryModels(service, []string{testRuntimeModel}, 200*time.Millisecond)
+		service.workers.initTimeout.Store(int64(initTimeout))
+		// 记下每次请求自己的现场冷启动开始时，写出响应头前的等待是否推迟、要延长多久
+		type launchState struct {
+			held      bool
+			extension time.Duration
 		}
-		return inner(ctx, accountID, options)
-	}
-	hold := aistudio.NewStreamStartHold()
-	clientCtx := aistudio.WithStreamStartHold(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), hold)
-	if _, err, _ := runPrimaryRequestWith(t, service, clientCtx, "req-ultra-hold-credit", ""); err == nil {
-		t.Fatal("备用账号全部启动失败时请求应以错误结束")
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(launches) < 3 {
-		t.Fatalf("请求自己现场冷启动了 %d 次，测试要求至少 3 次：%+v", len(launches), launches)
-	}
-	// 第一次启动：最多推迟 INIT_TIMEOUT；第二次只剩约 100ms 可抵扣，进行中合计仍是 INIT_TIMEOUT；第三次抵扣已用完，不推迟
-	if !launches[0].held || !launches[1].held {
-		t.Fatalf("还有抵扣时启动期间应推迟写出响应头：%+v", launches)
-	}
-	for index, state := range launches {
-		if state.extension > initTimeout {
-			t.Fatalf("第 %d 次启动期间要延长 %s，超过 INIT_TIMEOUT %s：%+v", index+1, state.extension, initTimeout, launches)
+		var mu sync.Mutex
+		var launches []launchState
+		inner := service.workers.launch
+		service.workers.launch = func(ctx context.Context, accountID string, options camoufoxnative.Options) (*aistudio.NativeWorker, error) {
+			if hold := aistudio.StreamStartHoldFromContext(ctx); hold != nil {
+				_, starting := hold.State()
+				mu.Lock()
+				launches = append(launches, launchState{held: starting, extension: hold.Extension()})
+				mu.Unlock()
+			}
+			return inner(ctx, accountID, options)
 		}
-		if index >= 2 && state.held {
-			t.Fatalf("第 %d 次启动时抵扣已用完，不应再推迟写出响应头：%+v", index+1, launches)
+		hold := aistudio.NewStreamStartHold()
+		clientCtx := aistudio.WithStreamStartHold(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), hold)
+		if _, err, _ := runPrimaryRequestWith(t, service, clientCtx, "req-ultra-hold-credit", ""); err == nil {
+			t.Fatal("备用账号全部启动失败时请求应以错误结束")
 		}
-	}
-	if extension, starting := hold.State(); starting || extension != initTimeout {
-		t.Fatalf("结束后延长 %s（进行中=%v），期望抵扣上限 %s", extension, starting, initTimeout)
-	}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(launches) < 3 {
+			t.Fatalf("请求自己现场冷启动了 %d 次，测试要求至少 3 次：%+v", len(launches), launches)
+		}
+		// 第一次启动：最多推迟 INIT_TIMEOUT；第二次只剩 100ms 可抵扣，进行中合计仍是 INIT_TIMEOUT；第三次抵扣已用完，不推迟
+		if !launches[0].held || !launches[1].held {
+			t.Fatalf("还有抵扣时启动期间应推迟写出响应头：%+v", launches)
+		}
+		for index, state := range launches {
+			if state.extension != initTimeout {
+				t.Fatalf("第 %d 次启动期间要延长 %s，期望正好是 INIT_TIMEOUT %s：%+v", index+1, state.extension, initTimeout, launches)
+			}
+			if index >= 2 && state.held {
+				t.Fatalf("第 %d 次启动时抵扣已用完，不应再推迟写出响应头：%+v", index+1, launches)
+			}
+		}
+		if extension, starting := hold.State(); starting || extension != initTimeout {
+			t.Fatalf("结束后延长 %s（进行中=%v），期望抵扣上限 %s", extension, starting, initTimeout)
+		}
+	})
 }
 
 // TestUltraPrimaryStreamedQuotaAfterColdStart 流式的 Ultra 主用模型请求：没有已启动的 Worker，第一次尝试现场冷启动备用账号，

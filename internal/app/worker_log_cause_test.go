@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -88,15 +89,20 @@ func TestAuthRefreshResetLogsCause(t *testing.T) {
 
 // TestDisableCompletionLogged 停用收尾结束写“账户停用完成”（原先只在失败时写“账户停用收尾失败”），关闭 Worker 的停止行写起因=停用；
 // 收尾时账户已重新启用、收尾期间又启用时都不写完成行。每种情况各用一个子测试：测试账户共用同一个账户 ID，上一个管理端的 Worker
-// 占着跨进程的运行租约，要等子测试结束清理后下一个才能启动
+// 占着跨进程的运行租约，要等子测试结束清理后下一个才能启动。
+// 经 toggleWithin 启停的三个子测试各在自己的 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：“立即返回”是启停的
+// 假时钟用时为 0（原先停用不超过 1s、再启用不超过 2s）。原先按墙钟计，停用途中（写 account.json、写日志）一次 1s 的调度、GC 或
+// 写盘停顿就超限失败。“收尾时已重新启用”直接调用 finishDisable，不计时，留在气泡外
 func TestDisableCompletionLogged(t *testing.T) {
 	t.Run("收尾完成", func(t *testing.T) {
-		admin, account := transitionTestAdmin(t)
-		toggleWithin(t, admin, account.ID, false, time.Second)
-		waitFor(t, "停用收尾结束", func() bool { return !admin.transitions.active(account.ID) })
-		if !hasLogContaining(admin.requests, "账户停用完成 | 耗时=") || !hasLogContaining(admin.requests, "WAA Worker 已停止", "起因=停用") {
-			t.Fatalf("停用收尾应写完成行与起因：%v", serviceLogMessages(admin.requests))
-		}
+		synctest.Test(t, func(t *testing.T) {
+			admin, account := transitionTestAdmin(t)
+			toggleWithin(t, admin, account.ID, false, 0)
+			waitFor(t, "停用收尾结束", func() bool { return !admin.transitions.active(account.ID) })
+			if !hasLogContaining(admin.requests, "账户停用完成 | 耗时=") || !hasLogContaining(admin.requests, "WAA Worker 已停止", "起因=停用") {
+				t.Fatalf("停用收尾应写完成行与起因：%v", serviceLogMessages(admin.requests))
+			}
+		})
 	})
 	t.Run("收尾时已重新启用", func(t *testing.T) {
 		admin, account := transitionTestAdmin(t)
@@ -106,46 +112,50 @@ func TestDisableCompletionLogged(t *testing.T) {
 		}
 	})
 	t.Run("释放租约后配置被改写", func(t *testing.T) {
-		// 收尾释放独占租约之后，别的租约（例如跟随默认代理的批量保存）可以立即取得账户并整份写配置：结束行按收尾在租约内读到的
-		// 停用状态决定。原先释放之后再读 account.Config.Enabled（与写方没有先后关系），这里读到改写后的值就不写完成行
-		admin, account := transitionTestAdmin(t)
-		var hookErr error
-		hook := func(accountID string) {
-			reservation, err := admin.pool.ReserveAccount(accountID)
-			if err != nil {
-				hookErr = err
-				return
+		synctest.Test(t, func(t *testing.T) {
+			// 收尾释放独占租约之后，别的租约（例如跟随默认代理的批量保存）可以立即取得账户并整份写配置：结束行按收尾在租约内读到的
+			// 停用状态决定。原先释放之后再读 account.Config.Enabled（与写方没有先后关系），这里读到改写后的值就不写完成行
+			admin, account := transitionTestAdmin(t)
+			var hookErr error
+			hook := func(accountID string) {
+				reservation, err := admin.pool.ReserveAccount(accountID)
+				if err != nil {
+					hookErr = err
+					return
+				}
+				lease, err := reservation.Wait(context.Background())
+				if err != nil {
+					hookErr = err
+					return
+				}
+				config := lease.Account().Config
+				config.Enabled = true
+				hookErr = errors.Join(lease.SaveConfig(config), lease.Release())
 			}
-			lease, err := reservation.Wait(context.Background())
-			if err != nil {
-				hookErr = err
-				return
+			finishDisableReleasedHook.Store(&hook)
+			t.Cleanup(func() { finishDisableReleasedHook.Store(nil) })
+			toggleWithin(t, admin, account.ID, false, 0)
+			waitFor(t, "停用收尾结束", func() bool { return !admin.transitions.active(account.ID) })
+			if hookErr != nil {
+				t.Fatal(hookErr)
 			}
-			config := lease.Account().Config
-			config.Enabled = true
-			hookErr = errors.Join(lease.SaveConfig(config), lease.Release())
-		}
-		finishDisableReleasedHook.Store(&hook)
-		t.Cleanup(func() { finishDisableReleasedHook.Store(nil) })
-		toggleWithin(t, admin, account.ID, false, time.Second)
-		waitFor(t, "停用收尾结束", func() bool { return !admin.transitions.active(account.ID) })
-		if hookErr != nil {
-			t.Fatal(hookErr)
-		}
-		if !hasLogContaining(admin.requests, "账户停用完成 | 耗时=") || !hasLogContaining(admin.requests, "WAA Worker 已停止", "起因=停用") {
-			t.Fatalf("Worker 已在租约内关闭，应写完成行：%v", serviceLogMessages(admin.requests))
-		}
+			if !hasLogContaining(admin.requests, "账户停用完成 | 耗时=") || !hasLogContaining(admin.requests, "WAA Worker 已停止", "起因=停用") {
+				t.Fatalf("Worker 已在租约内关闭，应写完成行：%v", serviceLogMessages(admin.requests))
+			}
+		})
 	})
 	t.Run("收尾期间又启用", func(t *testing.T) {
-		admin, account := transitionTestAdmin(t)
-		release := holdLease(t, admin.pool, account.ID)
-		toggleWithin(t, admin, account.ID, false, time.Second)
-		toggleWithin(t, admin, account.ID, true, 2*time.Second)
-		waitFor(t, "启用收尾结束", func() bool { return !admin.transitions.active(account.ID) })
-		release()
-		time.Sleep(100 * time.Millisecond)
-		if hasLogContaining(admin.requests, "账户停用完成") {
-			t.Fatal("取消的停用收尾不应写完成行")
-		}
+		synctest.Test(t, func(t *testing.T) {
+			admin, account := transitionTestAdmin(t)
+			release := holdLease(t, admin.pool, account.ID)
+			toggleWithin(t, admin, account.ID, false, 0)
+			toggleWithin(t, admin, account.ID, true, 0)
+			waitFor(t, "启用收尾结束", func() bool { return !admin.transitions.active(account.ID) })
+			release()
+			time.Sleep(100 * time.Millisecond)
+			if hasLogContaining(admin.requests, "账户停用完成") {
+				t.Fatal("取消的停用收尾不应写完成行")
+			}
+		})
 	})
 }

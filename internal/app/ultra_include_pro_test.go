@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -651,49 +652,54 @@ func TestGenerateExcludesProWhenIncluded(t *testing.T) {
 }
 
 // TestUltraPrimaryFailFastWithPro 只有 Pro 账户（模型只在它的 Build 目录里）且开启开关：/ultra 的 Ultra 主用模型由 Pro 经 Build 服务；
-// Pro 在该模型上冷却后立即返回全部冷却（429，带恢复时间），不排队
+// Pro 在该模型上冷却后立即返回全部冷却（429，带恢复时间），不排队。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进），假上游每次调用有 ultraUpstreamLatency 的假耗时：冷却后的请求
+// 不向上游发送，“立即返回”是用时正好为 0（原先只要求不超过 1s），最早恢复时间正好是写入的冷却期限（原先留 ±1s）。
+// 原先按墙钟计，冷却后的请求途中（选号、写日志、写盘）一次 1s 的调度或 GC 停顿就超限失败
 func TestUltraPrimaryFailFastWithPro(t *testing.T) {
-	upstream := &ultraPrimaryUpstream{}
-	service, pool := primaryBusyService(t, upstream, primaryTestA)
-	pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
-	other := aistudio.Model{ID: "other-model", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}
-	if err := pool.SetCatalog(primaryTestA, aistudio.BenefitTierPro, []aistudio.Model{other}); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.SetBuildCatalog(primaryTestA, []aistudio.Model{{
-		ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
-	_, err, _ := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-pro-off", "")
-	var notReady *aistudio.AccountsNotReadyError
-	if !errors.As(err, &notReady) || len(upstream.called()) != 0 {
-		t.Fatalf("关闭时没有 Ultra 号池账户：err = %v，调用 %v", err, upstream.called())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &ultraPrimaryUpstream{latency: ultraUpstreamLatency}
+		service, pool := primaryBusyService(t, upstream, primaryTestA)
+		pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
+		other := aistudio.Model{ID: "other-model", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}
+		if err := pool.SetCatalog(primaryTestA, aistudio.BenefitTierPro, []aistudio.Model{other}); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.SetBuildCatalog(primaryTestA, []aistudio.Model{{
+			ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		setUltraPrimaryModels(service, []string{testRuntimeModel}, 10*time.Second)
+		_, err, _ := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-pro-off", "")
+		var notReady *aistudio.AccountsNotReadyError
+		if !errors.As(err, &notReady) || len(upstream.called()) != 0 {
+			t.Fatalf("关闭时没有 Ultra 号池账户：err = %v，调用 %v", err, upstream.called())
+		}
 
-	pool.SetUltraIncludePro(true)
-	text, err, _ := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-pro", "")
-	if err != nil || text != "hello" || !slices.Equal(upstream.called(), []string{primaryTestA}) {
-		t.Fatalf("开启后应由 Pro 服务：text=%q err=%v 调用 %v", text, err, upstream.called())
-	}
+		pool.SetUltraIncludePro(true)
+		text, err, _ := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-pro", "")
+		if err != nil || text != "hello" || !slices.Equal(upstream.called(), []string{primaryTestA}) {
+			t.Fatalf("开启后应由 Pro 服务：text=%q err=%v 调用 %v", text, err, upstream.called())
+		}
 
-	until := time.Now().Add(30 * time.Second)
-	scope := aistudio.ChannelCooldownScope(aistudio.ChannelBuild, testRuntimeModel)
-	if err := pool.MarkCooldownIfGeneration(primaryTestA, scope, pool.ModelAccessGeneration(primaryTestA), time.Now(), until, "每日限额"); err != nil {
-		t.Fatal(err)
-	}
-	_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-pro-cooling", "")
-	var cooling *aistudio.AllCoolingError
-	if !errors.As(err, &cooling) || cooling.HTTPStatus() != http.StatusTooManyRequests || elapsed > time.Second {
-		t.Fatalf("Pro 冷却后：err = %v 用时 %s，期望立即返回全部冷却（429）", err, elapsed)
-	}
-	if diff := cooling.RetryAt().Sub(until); diff < -time.Second || diff > time.Second {
-		t.Fatalf("最早恢复 = %s，期望约 %s", cooling.RetryAt(), until)
-	}
-	if len(upstream.called()) != 1 {
-		t.Fatalf("冷却后不应向上游发送，调用 %v", upstream.called())
-	}
+		until := time.Now().Add(30 * time.Second)
+		scope := aistudio.ChannelCooldownScope(aistudio.ChannelBuild, testRuntimeModel)
+		if err := pool.MarkCooldownIfGeneration(primaryTestA, scope, pool.ModelAccessGeneration(primaryTestA), time.Now(), until, "每日限额"); err != nil {
+			t.Fatal(err)
+		}
+		_, err, elapsed := runScopedPrimaryRequest(t, service, aistudio.PoolScopeUltra, "req-ultra-pro-cooling", "")
+		var cooling *aistudio.AllCoolingError
+		if !errors.As(err, &cooling) || cooling.HTTPStatus() != http.StatusTooManyRequests || elapsed != 0 {
+			t.Fatalf("Pro 冷却后：err = %v 用时 %s（假时钟），期望立即返回全部冷却（429），用时正好为 0", err, elapsed)
+		}
+		if !cooling.RetryAt().Equal(until) {
+			t.Fatalf("最早恢复 = %s，期望正好 %s", cooling.RetryAt(), until)
+		}
+		if len(upstream.called()) != 1 {
+			t.Fatalf("冷却后不应向上游发送，调用 %v", upstream.called())
+		}
+	})
 }
 
 // TestUltraPrimaryInputLimitProToUltra /ultra 上并入的 Pro 碰到权益带来的输入上限：更高权益重试按真实权益比较，

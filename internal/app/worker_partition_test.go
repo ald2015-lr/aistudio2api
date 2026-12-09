@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -368,65 +369,70 @@ func TestStandbyPreferredPrimaryBeforeHot(t *testing.T) {
 }
 
 // TestUltraRequestWaitsForUltraCapacity Ultra 请求在 Ultra 分区已满且没有空闲 Worker 时排队，不淘汰空闲的普通 Worker；
-// 同分区的 Worker 空闲后被唤醒，在 Ultra 分区内替换完成调度
+// 同分区的 Worker 空闲后被唤醒，在 Ultra 分区内替换完成调度。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：释放到替换完成之间没有计时等待，被唤醒时用时正好为 0
+// （原先只要求不到 1s 的复查间隔 schedulingRecheck）。原先按墙钟计，释放之后、读到调度结果之前（唤醒、替换启动 Ultra B）一次 1s 的
+// 调度或 GC 停顿就超限失败；唤醒失效、只靠从排队起算的 1s 复查时，复查又可能在释放后不到 1s 就到点而漏报（气泡里这时用时为 999ms）
 func TestUltraRequestWaitsForUltraCapacity(t *testing.T) {
-	manager, pool, requests := partitionTestManager(t, []string{partitionNormalA}, []string{partitionUltraA, partitionUltraB}, 1, 3, 1, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	for _, accountID := range []string{partitionNormalA, partitionUltraA} {
-		if _, err := manager.promote(ctx, accountID, testRuntimeModel); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		manager, pool, requests := partitionTestManager(t, []string{partitionNormalA}, []string{partitionUltraA, partitionUltraB}, 1, 3, 1, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		for _, accountID := range []string{partitionNormalA, partitionUltraA} {
+			if _, err := manager.promote(ctx, accountID, testRuntimeModel); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	service := &trackedService{lifecycle: ctx, pool: pool, requests: requests, workers: manager}
-	release := holdLease(t, pool, partitionUltraA)
+		service := &trackedService{lifecycle: ctx, pool: pool, requests: requests, workers: manager}
+		release := holdLease(t, pool, partitionUltraA)
 
-	type acquired struct {
-		lease *aistudio.AccountLease
-		err   error
-	}
-	result := make(chan acquired, 1)
-	ultraCtx := aistudio.ContextWithPoolScope(ctx, aistudio.PoolScopeUltra)
-	go func() {
-		lease, err := service.acquireWarmLease(ultraCtx, aistudio.AccountSelection{ModelID: partitionUltraModel, Method: "generateContent"})
-		result <- acquired{lease: lease, err: err}
-	}()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		manager.dispatch.mu.Lock()
-		waiting := len(manager.dispatch.queues)
-		manager.dispatch.mu.Unlock()
-		if waiting > 0 {
-			break
+		type acquired struct {
+			lease *aistudio.AccountLease
+			err   error
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("Ultra 请求没有进入等待队列")
+		result := make(chan acquired, 1)
+		ultraCtx := aistudio.ContextWithPoolScope(ctx, aistudio.PoolScopeUltra)
+		go func() {
+			lease, err := service.acquireWarmLease(ultraCtx, aistudio.AccountSelection{ModelID: partitionUltraModel, Method: "generateContent"})
+			result <- acquired{lease: lease, err: err}
+		}()
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			manager.dispatch.mu.Lock()
+			waiting := len(manager.dispatch.queues)
+			manager.dispatch.mu.Unlock()
+			if waiting > 0 {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("Ultra 请求没有进入等待队列")
+			}
+			time.Sleep(time.Millisecond)
 		}
-		time.Sleep(time.Millisecond)
-	}
-	if got := sortedWarm(manager); !slices.Equal(got, []string{partitionNormalA, partitionUltraA}) {
-		t.Fatalf("等待期间不应淘汰普通 Worker，驻留 Worker = %v", got)
-	}
-	releasedAt := time.Now()
-	release()
-	select {
-	case got := <-result:
-		if got.err != nil {
-			t.Fatalf("Ultra 请求调度失败: %v", got.err)
+		if got := sortedWarm(manager); !slices.Equal(got, []string{partitionNormalA, partitionUltraA}) {
+			t.Fatalf("等待期间不应淘汰普通 Worker，驻留 Worker = %v", got)
 		}
-		defer got.lease.Release()
-		if got.lease.Account().ID != partitionUltraB {
-			t.Fatalf("Ultra 请求用到了 %s", got.lease.Account().ID)
+		releasedAt := time.Now()
+		release()
+		select {
+		case got := <-result:
+			if got.err != nil {
+				t.Fatalf("Ultra 请求调度失败: %v", got.err)
+			}
+			defer got.lease.Release()
+			if got.lease.Account().ID != partitionUltraB {
+				t.Fatalf("Ultra 请求用到了 %s", got.lease.Account().ID)
+			}
+			if waited := time.Since(releasedAt); waited != 0 {
+				t.Fatalf("同分区 Worker 空闲后 %s 才完成调度，期望被立即唤醒（假时钟下用时为 0）", waited)
+			}
+		case <-ctx.Done():
+			t.Fatal("Ultra 请求没有被唤醒")
 		}
-		if waited := time.Since(releasedAt); waited >= schedulingRecheck {
-			t.Fatalf("同分区 Worker 空闲后 %s 才完成调度，期望被立即唤醒", waited)
+		if got := sortedWarm(manager); !slices.Equal(got, []string{partitionNormalA, partitionUltraB}) {
+			t.Fatalf("Ultra 请求只应替换 Ultra Worker，驻留 Worker = %v", got)
 		}
-	case <-ctx.Done():
-		t.Fatal("Ultra 请求没有被唤醒")
-	}
-	if got := sortedWarm(manager); !slices.Equal(got, []string{partitionNormalA, partitionUltraB}) {
-		t.Fatalf("Ultra 请求只应替换 Ultra Worker，驻留 Worker = %v", got)
-	}
+	})
 }
 
 // TestDispatchKeyIgnoresExclusions 换号重试的排除列表不进队列键：排除了已尝试账户的请求与同模型的请求同队先到先得，
