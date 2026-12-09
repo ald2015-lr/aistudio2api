@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -652,65 +654,72 @@ func TestLongOutputInputLimitStops(t *testing.T) {
 }
 
 // TestLongOutputSameLeaseAndRateWindow 续写的每一轮都在同一个租约上发送（不换号），各计入该账号的每分钟上限；窗口已满时
-// 先等窗口释放（报告等待进度）再发下一轮
+// 先等窗口释放（报告等待进度）再发下一轮。
+// 在 synctest 气泡里按假时钟走：第 1 轮的发送到第 2 轮发送、第 3 轮准入时一定还在 600ms 的窗口里，第 3 轮正好在它过期时发出。
+// 原先按墙钟计，第 1 轮发送之后停顿超过约 600ms 时它已出窗口，窗口内的发送数成了 [1 1 2]、第 3 轮不用等，CI 上会偶发失败。
+// 气泡里假时钟不会自己走，第 1、2 轮会记在同一时刻、一起出窗口（发送数 [1 2 1]），分不出第 3 轮等的是哪一次发送：
+// 假上游每次发送后让假时钟前进 1ms（确定的假时间，不是余量），发送数要正好是 [1 2 2]，用时正好是窗口加第 3 轮发送后的 1ms
 func TestLongOutputSameLeaseAndRateWindow(t *testing.T) {
-	const window = 600 * time.Millisecond
-	pool := newRateTestPool(t, window, 2, 2,
-		indexTestAccount(longTestAccount, BenefitTierFree, indexTestCatalog()), indexTestAccount("b@example.com", BenefitTierFree, indexTestCatalog()))
-	lease := mustTryAcquire(t, pool, AccountSelection{ModelID: indexTestModel, Method: "generateContent", AccountID: longTestAccount})
-	defer func() { _ = lease.Release() }()
-	model, defaults := longPlainModel("plain-test")
-	// lives 为每轮发送（与 WorkerProtectedTransport 一样经租约记一次发送）之后账号窗口内的发送数
-	var lives []int
-	upstream := &longUpstream{
-		streams: []string{
-			longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 100, 110)),
-			longStream(longTextFrame("二", false), longFinishFrame(2, "", 10, 100, 110)),
-			longStream(longTextFrame("三", false), longFinishFrame(1, "", 10, 5, 15)),
-		},
-		send: func(ctx context.Context) {
-			if current, ok := AccountLeaseFromContext(ctx); ok {
-				if err := current.beginGenerationSend(indexTestModel); err != nil {
-					t.Errorf("记发送: %v", err)
+	synctest.Test(t, func(t *testing.T) {
+		const window = 600 * time.Millisecond
+		pool := newRateTestPool(t, window, 2, 2,
+			indexTestAccount(longTestAccount, BenefitTierFree, indexTestCatalog()), indexTestAccount("b@example.com", BenefitTierFree, indexTestCatalog()))
+		lease := mustTryAcquire(t, pool, AccountSelection{ModelID: indexTestModel, Method: "generateContent", AccountID: longTestAccount})
+		defer func() { _ = lease.Release() }()
+		model, defaults := longPlainModel("plain-test")
+		// lives 为每轮发送（与 WorkerProtectedTransport 一样经租约记一次发送）之后账号窗口内的发送数
+		var lives []int
+		upstream := &longUpstream{
+			streams: []string{
+				longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 100, 110)),
+				longStream(longTextFrame("二", false), longFinishFrame(2, "", 10, 100, 110)),
+				longStream(longTextFrame("三", false), longFinishFrame(1, "", 10, 5, 15)),
+			},
+			send: func(ctx context.Context) {
+				if current, ok := AccountLeaseFromContext(ctx); ok {
+					if err := current.beginGenerationSend(indexTestModel); err != nil {
+						t.Errorf("记发送: %v", err)
+					}
+					live, _, _, _ := rateSnapshot(pool, current.Account().ID)
+					lives = append(lives, live)
 				}
-				live, _, _, _ := rateSnapshot(pool, current.Account().ID)
-				lives = append(lives, live)
-			}
-		},
-	}
-	request := longRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 1000
-	startedAt := time.Now()
-	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, ContextWithAccountLease(context.Background(), lease), request)
-	if len(calls) != 3 || summary.text != "一二三" {
-		t.Fatalf("调用=%d 正文=%q", len(calls), summary.text)
-	}
-	for index, call := range calls {
-		if call.account != longTestAccount {
-			t.Fatalf("第 %d 轮在 %s 上发送，期望同一账号", index+1, call.account)
+				time.Sleep(time.Millisecond)
+			},
 		}
-	}
-	// 第 3 轮等到第 1 轮的发送过期才发：窗口内始终不超过上限 2；没有等待时第 3 轮发送后窗口内会有 3 次
-	if len(lives) != 3 || lives[0] != 1 || lives[1] != 2 || lives[2] > 2 {
-		t.Fatalf("每轮发送后窗口内的发送数 = %v，期望依次计入且第 3 轮发送后不超过上限 2", lives)
-	}
-	waited := false
-	for _, item := range progress {
-		waited = waited || item.Stage == ContinuationWaiting && item.Round == 3 && item.Wait > 0
-	}
-	if !waited || time.Since(startedAt) < window/2 {
-		t.Fatalf("第 3 轮应等账号每分钟窗口释放: 等待=%v 用时=%s 进度=%+v", waited, time.Since(startedAt), progress)
-	}
-	if admission := lease.continuationAdmission(indexTestModel, time.Now().Add(window)); admission.wait != 0 {
-		t.Fatalf("窗口过去后不应再等，得到 %s", admission.wait)
-	}
-	pool.SetAccountRateLimit(0)
-	if admission := lease.continuationAdmission(indexTestModel, time.Now()); admission.wait != 0 {
-		t.Fatalf("关闭每分钟上限后不应等待，得到 %s", admission.wait)
-	}
-	if _, _, pending, _ := rateSnapshot(pool, longTestAccount); pending != 0 {
-		t.Fatalf("各轮发出后预占 = %d，期望 0（续写的预占在发送时抵掉）", pending)
-	}
+		request := longRequest(model.ID, true)
+		request.LongOutputDefaultTokens = 1000
+		startedAt := time.Now()
+		summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, ContextWithAccountLease(context.Background(), lease), request)
+		if len(calls) != 3 || summary.text != "一二三" {
+			t.Fatalf("调用=%d 正文=%q", len(calls), summary.text)
+		}
+		for index, call := range calls {
+			if call.account != longTestAccount {
+				t.Fatalf("第 %d 轮在 %s 上发送，期望同一账号", index+1, call.account)
+			}
+		}
+		// 第 3 轮等到第 1 轮的发送过期才发：窗口内始终不超过上限 2；没有等待时第 3 轮发送后窗口内会有 3 次
+		if !slices.Equal(lives, []int{1, 2, 2}) {
+			t.Fatalf("每轮发送后窗口内的发送数 = %v，期望依次计入、第 3 轮正好等到第 1 轮的发送过期，发送后不超过上限 2（[1 2 2]）", lives)
+		}
+		waited := false
+		for _, item := range progress {
+			waited = waited || item.Stage == ContinuationWaiting && item.Round == 3 && item.Wait > 0
+		}
+		if elapsed := time.Since(startedAt); !waited || elapsed != window+time.Millisecond {
+			t.Fatalf("第 3 轮应等账号每分钟窗口释放: 等待=%v 用时=%s（期望正好 %s）进度=%+v", waited, elapsed, window+time.Millisecond, progress)
+		}
+		if admission := lease.continuationAdmission(indexTestModel, time.Now().Add(window)); admission.wait != 0 {
+			t.Fatalf("窗口过去后不应再等，得到 %s", admission.wait)
+		}
+		pool.SetAccountRateLimit(0)
+		if admission := lease.continuationAdmission(indexTestModel, time.Now()); admission.wait != 0 {
+			t.Fatalf("关闭每分钟上限后不应等待，得到 %s", admission.wait)
+		}
+		if _, _, pending, _ := rateSnapshot(pool, longTestAccount); pending != 0 {
+			t.Fatalf("各轮发出后预占 = %d，期望 0（续写的预占在发送时抵掉）", pending)
+		}
+	})
 }
 
 // TestNewLongOutputPlan 续写计划：官网续写的总上限取客户端上限或目录的续写总量，模拟续写取客户端上限或 LONG_OUTPUT_MAX_TOKENS；

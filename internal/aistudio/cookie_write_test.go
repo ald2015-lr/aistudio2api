@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -70,85 +71,96 @@ func TestOnlyRotatingCookiesChanged(t *testing.T) {
 }
 
 // TestRotatingCookieWriteThrottled 只有轮换 Cookie 变化、认证文件 30 秒内写过时不写盘：内存与 Go 通道读取（ReloadStorageState）
-// 拿到最新值，其他 Cookie 变化立即写（连同暂存的轮换值），Worker 冷启动前与计时到期时写盘，上一次写盘超过 30 秒时立即写
+// 拿到最新值，其他 Cookie 变化立即写（连同暂存的轮换值），Worker 冷启动前与计时到期时写盘，上一次写盘超过 30 秒时立即写。
+// 在 synctest 气泡里按假时钟走：把上一次写盘挪到 29.8 秒前之后，暂存到“间隔未到时不应写盘”的检查之间假时钟不前进，计时器正好在
+// 暂存后 200ms 写出（原先最多轮询 3 秒，现在检查 200ms 的前一刻还没写、正好 200ms 时写出）。原先按墙钟计，挪修改时间到暂存之间停顿
+// 超过 200ms 时间隔已到、s7 直接写盘，暂存到检查磁盘之间停顿超过 200ms 时计时器已写出 s7，CI 上会偶发失败。
+// 气泡里真正写盘得到的修改时间是墙钟时间，晚于假时钟，按“刚写过”处理（rotatingWriteWait 最多等一个间隔），“30 秒内不写盘”的几步
+// 照样暂存；按修改时间计算剩余的两步（31 秒前、29.8 秒前）都由 ageStorage 按假时钟设置修改时间
 func TestRotatingCookieWriteThrottled(t *testing.T) {
-	pool := testPoolWithAccount(t, "alice@example.com")
-	lease, err := pool.AcquireFor(context.Background(), AccountSelection{AccountID: "alice@example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release()
-	path := lease.Account().StoragePath
-	// 第一次带上轮换 Cookie：新增 Cookie，立即写
-	if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s1")); err != nil {
-		t.Fatal(err)
-	}
-	if got := diskCookie(t, path, "SIDCC"); got != "s1" {
-		t.Fatalf("新增 Cookie 应立即写盘，SIDCC=%q", got)
-	}
-	before, _ := os.Stat(path)
-	// 30 秒内只有轮换 Cookie 变化：不写盘，内存与 Go 通道读到的是最新值
-	if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s2")); err != nil {
-		t.Fatal(err)
-	}
-	if after, _ := os.Stat(path); !after.ModTime().Equal(before.ModTime()) || diskCookie(t, path, "SIDCC") != "s1" {
-		t.Fatal("只有轮换 Cookie 变化时 30 秒内不应写盘")
-	}
-	reloaded, err := lease.ReloadStorageState()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if value, _ := reloaded.CookieValue("SIDCC", aiStudioOrigin+"/", time.Now()); value != "s2" {
-		t.Fatalf("Go 通道读取应拿到暂存的最新 SIDCC，得到 %q", value)
-	}
-	// Set-Cookie 里只有轮换 Cookie 同样暂存
-	header := "SIDCC=s3; Domain=.google.com; Path=/; Secure; SameSite=None; Expires=" + time.Now().Add(2*time.Hour).UTC().Format(http.TimeFormat)
-	if err := lease.MergeSetCookieHeaders([]string{header}, aiStudioOrigin+"/", time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if diskCookie(t, path, "SIDCC") != "s1" {
-		t.Fatal("Set-Cookie 只有轮换 Cookie 时 30 秒内不应写盘")
-	}
-	// Worker 冷启动前写盘：浏览器与纯 Go runtime 从文件读到最新值
-	if err := pool.FlushDeferredStorage("alice@example.com"); err != nil {
-		t.Fatal(err)
-	}
-	if got := diskCookie(t, path, "SIDCC"); got != "s3" {
-		t.Fatalf("冷启动前应写出暂存的 SIDCC，得到 %q", got)
-	}
-	// 再次只有轮换变化（暂存），随后登录 Cookie 变化：立即写，连同暂存的轮换值
-	if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s4")); err != nil {
-		t.Fatal(err)
-	}
-	if err := lease.ReplaceCookies(rotatingTestCookies("NEW", "s5")); err != nil {
-		t.Fatal(err)
-	}
-	if diskCookie(t, path, "SAPISID") != "NEW" || diskCookie(t, path, "SIDCC") != "s5" {
-		t.Fatal("其他 Cookie 变化应立即写盘")
-	}
-	// 上一次写盘已超过 30 秒：只有轮换变化也立即写
-	ageStorage(t, path, rotatingCookieWriteInterval+time.Second)
-	if err := lease.ReplaceCookies(rotatingTestCookies("NEW", "s6")); err != nil {
-		t.Fatal(err)
-	}
-	if got := diskCookie(t, path, "SIDCC"); got != "s6" {
-		t.Fatalf("上次写盘超过 30 秒应立即写，SIDCC=%q", got)
-	}
-	// 计时到期写盘：把上一次写盘挪到 29.8 秒前，暂存约 200ms 后写出
-	ageStorage(t, path, rotatingCookieWriteInterval-200*time.Millisecond)
-	if err := lease.ReplaceCookies(rotatingTestCookies("NEW", "s7")); err != nil {
-		t.Fatal(err)
-	}
-	if diskCookie(t, path, "SIDCC") != "s6" {
-		t.Fatal("间隔未到时不应写盘")
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for diskCookie(t, path, "SIDCC") != "s7" {
-		if time.Now().After(deadline) {
-			t.Fatal("到写盘间隔后暂存的 SIDCC 应写出")
+	synctest.Test(t, func(t *testing.T) {
+		pool := testPoolWithAccount(t, "alice@example.com")
+		lease, err := pool.AcquireFor(context.Background(), AccountSelection{AccountID: "alice@example.com"})
+		if err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		defer lease.Release()
+		path := lease.Account().StoragePath
+		// 第一次带上轮换 Cookie：新增 Cookie，立即写
+		if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s1")); err != nil {
+			t.Fatal(err)
+		}
+		if got := diskCookie(t, path, "SIDCC"); got != "s1" {
+			t.Fatalf("新增 Cookie 应立即写盘，SIDCC=%q", got)
+		}
+		before, _ := os.Stat(path)
+		// 30 秒内只有轮换 Cookie 变化：不写盘，内存与 Go 通道读到的是最新值
+		if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s2")); err != nil {
+			t.Fatal(err)
+		}
+		if after, _ := os.Stat(path); !after.ModTime().Equal(before.ModTime()) || diskCookie(t, path, "SIDCC") != "s1" {
+			t.Fatal("只有轮换 Cookie 变化时 30 秒内不应写盘")
+		}
+		reloaded, err := lease.ReloadStorageState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value, _ := reloaded.CookieValue("SIDCC", aiStudioOrigin+"/", time.Now()); value != "s2" {
+			t.Fatalf("Go 通道读取应拿到暂存的最新 SIDCC，得到 %q", value)
+		}
+		// Set-Cookie 里只有轮换 Cookie 同样暂存
+		header := "SIDCC=s3; Domain=.google.com; Path=/; Secure; SameSite=None; Expires=" + time.Now().Add(2*time.Hour).UTC().Format(http.TimeFormat)
+		if err := lease.MergeSetCookieHeaders([]string{header}, aiStudioOrigin+"/", time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if diskCookie(t, path, "SIDCC") != "s1" {
+			t.Fatal("Set-Cookie 只有轮换 Cookie 时 30 秒内不应写盘")
+		}
+		// Worker 冷启动前写盘：浏览器与纯 Go runtime 从文件读到最新值
+		if err := pool.FlushDeferredStorage("alice@example.com"); err != nil {
+			t.Fatal(err)
+		}
+		if got := diskCookie(t, path, "SIDCC"); got != "s3" {
+			t.Fatalf("冷启动前应写出暂存的 SIDCC，得到 %q", got)
+		}
+		// 再次只有轮换变化（暂存），随后登录 Cookie 变化：立即写，连同暂存的轮换值
+		if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s4")); err != nil {
+			t.Fatal(err)
+		}
+		if err := lease.ReplaceCookies(rotatingTestCookies("NEW", "s5")); err != nil {
+			t.Fatal(err)
+		}
+		if diskCookie(t, path, "SAPISID") != "NEW" || diskCookie(t, path, "SIDCC") != "s5" {
+			t.Fatal("其他 Cookie 变化应立即写盘")
+		}
+		// 上一次写盘已超过 30 秒：只有轮换变化也立即写
+		ageStorage(t, path, rotatingCookieWriteInterval+time.Second)
+		if err := lease.ReplaceCookies(rotatingTestCookies("NEW", "s6")); err != nil {
+			t.Fatal(err)
+		}
+		if got := diskCookie(t, path, "SIDCC"); got != "s6" {
+			t.Fatalf("上次写盘超过 30 秒应立即写，SIDCC=%q", got)
+		}
+		// 计时到期写盘：把上一次写盘挪到 29.8 秒前，暂存约 200ms 后写出
+		ageStorage(t, path, rotatingCookieWriteInterval-200*time.Millisecond)
+		if err := lease.ReplaceCookies(rotatingTestCookies("NEW", "s7")); err != nil {
+			t.Fatal(err)
+		}
+		if diskCookie(t, path, "SIDCC") != "s6" {
+			t.Fatal("间隔未到时不应写盘")
+		}
+		// 假时钟走到暂存后 200ms 的前一刻仍不写盘，正好 200ms 时计时器写出（synctest.Wait 等计时器的回调写完）
+		time.Sleep(200*time.Millisecond - time.Nanosecond)
+		synctest.Wait()
+		if got := diskCookie(t, path, "SIDCC"); got != "s6" {
+			t.Fatalf("写盘间隔到之前不应写盘，SIDCC=%q", got)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if got := diskCookie(t, path, "SIDCC"); got != "s7" {
+			t.Fatalf("到写盘间隔后暂存的 SIDCC 应写出，得到 %q", got)
+		}
+	})
 }
 
 // TestRotatingCookieDeferralDroppedOnExternalChange 暂存之后认证文件被外部改过（重新上传等）：以磁盘为准，暂存丢弃，计时不会写回旧值
@@ -184,49 +196,53 @@ func TestRotatingCookieDeferralDroppedOnExternalChange(t *testing.T) {
 	}
 }
 
-// TestRotatingWriteWaitCapped 认证文件的修改时间在未来时按刚写过处理，但最多等一个写盘间隔（原先按修改时间算，未来 24 小时就暂存 24 小时）
+// TestRotatingWriteWaitCapped 认证文件的修改时间在未来时按刚写过处理，但最多等一个写盘间隔（原先按修改时间算，未来 24 小时就暂存 24 小时）。
+// 在 synctest 气泡里按假时钟走：记下开始时刻到暂存计算写盘时刻之间假时钟不前进，写盘时刻正好在一个写盘间隔之后。原先按墙钟计，
+// 上限只留 1 秒余量，这之间（含 ReplaceCookies 里的读写盘）停顿超过 1 秒时写盘时刻晚于开始时刻加间隔再加 1 秒，CI 上会偶发失败
 func TestRotatingWriteWaitCapped(t *testing.T) {
-	now := time.Now()
-	for _, test := range []struct {
-		name    string
-		modTime time.Time
-		want    time.Duration
-	}{
-		{name: "刚写过", modTime: now, want: rotatingCookieWriteInterval},
-		{name: "10 秒前", modTime: now.Add(-10 * time.Second), want: rotatingCookieWriteInterval - 10*time.Second},
-		{name: "未来 24 小时", modTime: now.Add(24 * time.Hour), want: rotatingCookieWriteInterval},
-		{name: "超过间隔", modTime: now.Add(-rotatingCookieWriteInterval - time.Second), want: -time.Second},
-	} {
-		if got := rotatingWriteWait(test.modTime, now); got != test.want {
-			t.Fatalf("%s：等待 %s，期望 %s", test.name, got, test.want)
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		for _, test := range []struct {
+			name    string
+			modTime time.Time
+			want    time.Duration
+		}{
+			{name: "刚写过", modTime: now, want: rotatingCookieWriteInterval},
+			{name: "10 秒前", modTime: now.Add(-10 * time.Second), want: rotatingCookieWriteInterval - 10*time.Second},
+			{name: "未来 24 小时", modTime: now.Add(24 * time.Hour), want: rotatingCookieWriteInterval},
+			{name: "超过间隔", modTime: now.Add(-rotatingCookieWriteInterval - time.Second), want: -time.Second},
+		} {
+			if got := rotatingWriteWait(test.modTime, now); got != test.want {
+				t.Fatalf("%s：等待 %s，期望 %s", test.name, got, test.want)
+			}
 		}
-	}
-	// 经 ReplaceCookies：修改时间在未来时照样暂存（不立即写），计时不超过一个写盘间隔
-	pool := testPoolWithAccount(t, "alice@example.com")
-	lease, err := pool.AcquireFor(context.Background(), AccountSelection{AccountID: "alice@example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release()
-	path := lease.Account().StoragePath
-	if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s1")); err != nil {
-		t.Fatal(err)
-	}
-	ageStorage(t, path, -24*time.Hour)
-	startedAt := time.Now()
-	if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s2")); err != nil {
-		t.Fatal(err)
-	}
-	if diskCookie(t, path, "SIDCC") != "s1" {
-		t.Fatal("修改时间在未来时按刚写过处理，暂存不立即写")
-	}
-	account := lease.Account()
-	account.storageMu.Lock()
-	deferred := account.deferredStorage
-	account.storageMu.Unlock()
-	if deferred == nil || deferred.due.Sub(startedAt) > rotatingCookieWriteInterval+time.Second {
-		t.Fatalf("暂存的写盘时刻应在一个写盘间隔之内：%+v", deferred)
-	}
+		// 经 ReplaceCookies：修改时间在未来时照样暂存（不立即写），计时不超过一个写盘间隔
+		pool := testPoolWithAccount(t, "alice@example.com")
+		lease, err := pool.AcquireFor(context.Background(), AccountSelection{AccountID: "alice@example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		path := lease.Account().StoragePath
+		if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s1")); err != nil {
+			t.Fatal(err)
+		}
+		ageStorage(t, path, -24*time.Hour)
+		startedAt := time.Now()
+		if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s2")); err != nil {
+			t.Fatal(err)
+		}
+		if diskCookie(t, path, "SIDCC") != "s1" {
+			t.Fatal("修改时间在未来时按刚写过处理，暂存不立即写")
+		}
+		account := lease.Account()
+		account.storageMu.Lock()
+		deferred := account.deferredStorage
+		account.storageMu.Unlock()
+		if deferred == nil || deferred.due.Sub(startedAt) != rotatingCookieWriteInterval {
+			t.Fatalf("暂存的写盘时刻应正好在一个写盘间隔之后：%+v", deferred)
+		}
+	})
 }
 
 // TestStorageDeferralStoppedWithService 生成服务停止后（SetStorageDeferral(false)）暂存全部写盘，之后只有轮换 Cookie 变化也直接写：
@@ -274,46 +290,62 @@ func TestStorageDeferralStoppedWithService(t *testing.T) {
 }
 
 // TestRotatingCookieDeferralDroppedOnAuthGeneration 暂存之后账户认证代际变了（新登录、续签）：计时到期不写回暂存的旧状态，
-// Go 通道读取以磁盘为准
+// Go 通道读取以磁盘为准。
+// 在 synctest 气泡里按假时钟走：把上一次写盘挪到 29.7 秒前之后，暂存（计时 300ms）到认证代际变化之间假时钟不前进，计时器一定在
+// 代际变了之后、等待的 700ms 之内到期。原先按墙钟计，挪修改时间到暂存之间停顿超过 300ms 时间隔已到、s2 直接写盘，暂存到代际变化之间
+// 停顿超过 300ms 时计时器先把 s2 写出；计时器的回调晚到 700ms 以后时暂存还没丢弃，CI 上会偶发失败
 func TestRotatingCookieDeferralDroppedOnAuthGeneration(t *testing.T) {
-	pool := testPoolWithAccount(t, "alice@example.com")
-	lease, err := pool.AcquireFor(context.Background(), AccountSelection{AccountID: "alice@example.com"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer lease.Release()
-	path := lease.Account().StoragePath
-	if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s1")); err != nil {
-		t.Fatal(err)
-	}
-	ageStorage(t, path, rotatingCookieWriteInterval-300*time.Millisecond)
-	if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s2")); err != nil {
-		t.Fatal(err)
-	}
-	account := lease.Account()
-	pool.mu.Lock()
-	account.authGeneration++
-	pool.mu.Unlock()
-	time.Sleep(700 * time.Millisecond)
-	if got := diskCookie(t, path, "SIDCC"); got != "s1" {
-		t.Fatalf("认证代际变了之后计时不应写回暂存的 SIDCC，磁盘为 %q", got)
-	}
-	account.storageMu.Lock()
-	deferred := account.deferredStorage
-	account.storageMu.Unlock()
-	if deferred != nil {
-		t.Fatal("认证代际变了之后暂存应丢弃")
-	}
-	// ReloadStorageState 只在认证代际一致时读文件，这里直接按账户池的读取路径确认以磁盘为准
-	account.storageMu.Lock()
-	state, err := pool.loadStorageLocked(account)
-	account.storageMu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if value, _ := state.CookieValue("SIDCC", aiStudioOrigin+"/", time.Now()); value != "s1" {
-		t.Fatalf("应以磁盘为准，SIDCC=%q", value)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		pool := testPoolWithAccount(t, "alice@example.com")
+		lease, err := pool.AcquireFor(context.Background(), AccountSelection{AccountID: "alice@example.com"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Release()
+		path := lease.Account().StoragePath
+		if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s1")); err != nil {
+			t.Fatal(err)
+		}
+		ageStorage(t, path, rotatingCookieWriteInterval-300*time.Millisecond)
+		stagedAt := time.Now()
+		if err := lease.ReplaceCookies(rotatingTestCookies("OLD", "s2")); err != nil {
+			t.Fatal(err)
+		}
+		// 间隔只剩 300ms：s2 暂存，计时器正好在 300ms 后到期（落在下面等待的 700ms 之内）
+		account := lease.Account()
+		account.storageMu.Lock()
+		staged, due := account.deferredStorage != nil, time.Time{}
+		if staged {
+			due = account.deferredStorage.due
+		}
+		account.storageMu.Unlock()
+		if got := diskCookie(t, path, "SIDCC"); got != "s1" || !staged || due.Sub(stagedAt) != 300*time.Millisecond {
+			t.Fatalf("间隔只剩 300ms 时应暂存、正好 300ms 后写盘：磁盘 SIDCC=%q 暂存=%v 写盘时刻=%s", got, staged, due)
+		}
+		pool.mu.Lock()
+		account.authGeneration++
+		pool.mu.Unlock()
+		time.Sleep(700 * time.Millisecond)
+		if got := diskCookie(t, path, "SIDCC"); got != "s1" {
+			t.Fatalf("认证代际变了之后计时不应写回暂存的 SIDCC，磁盘为 %q", got)
+		}
+		account.storageMu.Lock()
+		deferred := account.deferredStorage
+		account.storageMu.Unlock()
+		if deferred != nil {
+			t.Fatal("认证代际变了之后暂存应丢弃")
+		}
+		// ReloadStorageState 只在认证代际一致时读文件，这里直接按账户池的读取路径确认以磁盘为准
+		account.storageMu.Lock()
+		state, err := pool.loadStorageLocked(account)
+		account.storageMu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if value, _ := state.CookieValue("SIDCC", aiStudioOrigin+"/", time.Now()); value != "s1" {
+			t.Fatalf("应以磁盘为准，SIDCC=%q", value)
+		}
+	})
 }
 
 // TestStorageFileSynced 认证文件的修改时间与大小同本服务最近一次读入（载入账户）或写入时相同才算本服务自己的文件：
