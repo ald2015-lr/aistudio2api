@@ -316,31 +316,35 @@ func TestGenerateLongStreamOutlivesRequestTimeout(t *testing.T) {
 }
 
 // TestGenerateStartDeadlineIsServiceDeadline I2：首事件前上游一直没有事件：首事件前期限到期即结束，对外 504，
-// 错误写明是本服务的首事件前期限与停在哪一步；两个账号都挂起时同样只调用一次上游
+// 错误写明是本服务的首事件前期限与停在哪一步；两个账号都挂起时同样只调用一次上游。在 synctest 气泡里按假时钟走：首事件前期限
+// 从建立请求上下文时算起，请求在同一假时刻走到等待上游首事件，用时正好是 200ms。原先按墙钟计，建立上下文之后、generateWithRetry
+// 走到等待上游首事件之前被挂起（调度、GC）超过约 200ms 时期限在发出请求之前到期，错误里没有“停在 等待上游首事件”，CI 上会偶发失败
 func TestGenerateStartDeadlineIsServiceDeadline(t *testing.T) {
-	for _, accounts := range [][]string{{"alice@example.com"}, {"alice@example.com", "bob@example.com"}} {
-		upstream := &pacedService{script: pacedScript{hangFirst: true}}
-		service, pool := firstEventTestService(t, upstream, 0, accounts...)
-		states := watchRequestStates(t, service)
-		const limit = 200 * time.Millisecond
-		gc := newGenerateContext(service.lifecycle, time.Now(), limit, 10*time.Second)
-		result := runDeadlineRequest(t, service, states, deadlineRequest("req-start-deadline"), gc)
-		assertServiceDeadline(t, result.err, "本服务首事件前期限 200ms 到期（停在 等待上游首事件）")
-		if elapsed := result.endedAt.Sub(result.startedAt); elapsed < limit-deadlineEarly || elapsed > limit+deadlineSlack {
-			t.Fatalf("用时 %s，期望约 %s", elapsed, limit)
+	synctest.Test(t, func(t *testing.T) {
+		for _, accounts := range [][]string{{"alice@example.com"}, {"alice@example.com", "bob@example.com"}} {
+			upstream := &pacedService{script: pacedScript{hangFirst: true}}
+			service, pool := firstEventTestService(t, upstream, 0, accounts...)
+			states := watchRequestStates(t, service)
+			const limit = 200 * time.Millisecond
+			gc := newGenerateContext(service.lifecycle, time.Now(), limit, 10*time.Second)
+			result := runDeadlineRequest(t, service, states, deadlineRequest("req-start-deadline"), gc)
+			assertServiceDeadline(t, result.err, "本服务首事件前期限 200ms 到期（停在 等待上游首事件）")
+			if elapsed := result.endedAt.Sub(result.startedAt); elapsed != limit {
+				t.Fatalf("用时 %s，期望正好 %s（假时钟）", elapsed, limit)
+			}
+			if result.state != "failed" || result.nonError() != 0 || result.errEvents != 1 {
+				t.Fatalf("state=%s 事件=%v，期望只有一条错误事件、状态 failed", result.state, result.events)
+			}
+			if !progressLogged(service, "本服务期限截断 | 阶段=首事件前 | 期限=200ms") || !progressLogged(service, "停在=等待上游首事件") {
+				t.Fatal("应写一条本服务首事件前期限截断的进度日志")
+			}
+			calls, causes, _, running := upstream.snapshot()
+			if calls != 1 || running != 0 || len(causes) != 1 || !errors.Is(causes[0], context.DeadlineExceeded) {
+				t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望到期即结束、只调用一次", calls, running, causes)
+			}
+			assertLeasesReleased(t, pool)
 		}
-		if result.state != "failed" || result.nonError() != 0 || result.errEvents != 1 {
-			t.Fatalf("state=%s 事件=%v，期望只有一条错误事件、状态 failed", result.state, result.events)
-		}
-		if !progressLogged(service, "本服务期限截断 | 阶段=首事件前 | 期限=200ms") || !progressLogged(service, "停在=等待上游首事件") {
-			t.Fatal("应写一条本服务首事件前期限截断的进度日志")
-		}
-		calls, causes, _, running := upstream.snapshot()
-		if calls != 1 || running != 0 || len(causes) != 1 || !errors.Is(causes[0], context.DeadlineExceeded) {
-			t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望到期即结束、只调用一次", calls, running, causes)
-		}
-		assertLeasesReleased(t, pool)
-	}
+	})
 }
 
 // TestGenerateFirstEventAtDeadline I3：首事件恰在首事件前期限到期之后到达（与 ctx.Done 同时就绪，两条路径各约一半）：
@@ -374,29 +378,36 @@ func TestGenerateFirstEventAtDeadline(t *testing.T) {
 }
 
 // TestGenerateIdleDeadlineAfterFirstEvent I4：首事件后上游挂起：连续首事件后空闲期限没有事件时以本服务空闲期限结束（对外 504），
-// 错误写明已输出的事件数；上游被取消且在 generateWithRetry 返回前退出，租约释放
+// 错误写明已输出的事件数；上游被取消且在 generateWithRetry 返回前退出，租约释放。在 synctest 气泡里按假时钟走：首事件一定在 10ms
+// 到达、早于 200ms 的首事件前期限，首事件后正好 200ms 按空闲期限结束。原先按墙钟计，建立请求上下文之后、首事件到达之前
+// 被挂起（调度、GC）超过约 190ms 时首事件前期限先到期，请求以“本服务首事件前期限”结束，CI 上会偶发失败
 func TestGenerateIdleDeadlineAfterFirstEvent(t *testing.T) {
-	upstream := &pacedService{script: pacedScript{firstDelay: 10 * time.Millisecond, reasoning: 1, end: pacedHang}}
-	service, pool := firstEventTestService(t, upstream, 0, "alice@example.com")
-	states := watchRequestStates(t, service)
-	const limit = 200 * time.Millisecond
-	gc := newGenerateContext(service.lifecycle, time.Now(), limit, 10*time.Second)
-	result := runDeadlineRequest(t, service, states, deadlineRequest("req-idle-deadline"), gc)
-	assertServiceDeadline(t, result.err, "本服务首事件后空闲期限 200ms 到期（已输出 推理=1 正文=0）: context deadline exceeded")
-	if result.err.Error() != "本服务首事件后空闲期限 200ms 到期（已输出 推理=1 正文=0）: context deadline exceeded" {
-		t.Fatalf("错误文本 = %q", result.err.Error())
-	}
-	if idle := result.endedAt.Sub(result.firstAt); idle < limit-deadlineEarly || idle > limit+deadlineSlack {
-		t.Fatalf("首事件后 %s 结束，期望约 %s", idle, limit)
-	}
-	calls, causes, _, running := upstream.snapshot()
-	if calls != 1 || running != 0 || len(causes) != 1 || !errors.Is(causes[0], context.DeadlineExceeded) {
-		t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望上游以期限取消并在返回前退出", calls, running, causes)
-	}
-	if result.state != "failed" || !progressLogged(service, "本服务期限截断 | 阶段=首事件后空闲 | 期限=200ms") {
-		t.Fatalf("state=%s，期望 failed 并写本服务期限截断日志", result.state)
-	}
-	assertLeasesReleased(t, pool)
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &pacedService{script: pacedScript{firstDelay: 10 * time.Millisecond, reasoning: 1, end: pacedHang}}
+		service, pool := firstEventTestService(t, upstream, 0, "alice@example.com")
+		states := watchRequestStates(t, service)
+		const limit = 200 * time.Millisecond
+		gc := newGenerateContext(service.lifecycle, time.Now(), limit, 10*time.Second)
+		result := runDeadlineRequest(t, service, states, deadlineRequest("req-idle-deadline"), gc)
+		assertServiceDeadline(t, result.err, "本服务首事件后空闲期限 200ms 到期（已输出 推理=1 正文=0）: context deadline exceeded")
+		if result.err.Error() != "本服务首事件后空闲期限 200ms 到期（已输出 推理=1 正文=0）: context deadline exceeded" {
+			t.Fatalf("错误文本 = %q", result.err.Error())
+		}
+		if first := result.firstAt.Sub(result.startedAt); first != 10*time.Millisecond {
+			t.Fatalf("开始后 %s 收到首事件，期望正好 10ms（假时钟）", first)
+		}
+		if idle := result.endedAt.Sub(result.firstAt); idle != limit {
+			t.Fatalf("首事件后 %s 结束，期望正好 %s（假时钟）", idle, limit)
+		}
+		calls, causes, _, running := upstream.snapshot()
+		if calls != 1 || running != 0 || len(causes) != 1 || !errors.Is(causes[0], context.DeadlineExceeded) {
+			t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望上游以期限取消并在返回前退出", calls, running, causes)
+		}
+		if result.state != "failed" || !progressLogged(service, "本服务期限截断 | 阶段=首事件后空闲 | 期限=200ms") {
+			t.Fatalf("state=%s，期望 failed 并写本服务期限截断日志", result.state)
+		}
+		assertLeasesReleased(t, pool)
+	})
 }
 
 // forwardTest 为直接测 forwardEvents 的环境：已切到首事件后的生成请求上下文、租约、自己控制的事件流与网络活动
@@ -489,35 +500,39 @@ func TestForwardNetworkBytesKeepStreamAlive(t *testing.T) {
 	})
 }
 
-// TestForwardSlowConsumerNotIdle I6：下游读得慢（交付被阻塞超过空闲期限）不算上游空闲，照常完整结束
+// TestForwardSlowConsumerNotIdle I6：下游读得慢（交付被阻塞超过空闲期限）不算上游空闲，照常完整结束。在 synctest 气泡里按假时钟走：
+// 建立请求上下文与切到首事件后在同一假时刻，下游慢读的 600ms 是假时钟的 600ms。原先按墙钟计，首事件前期限只有 200ms，
+// 测试协程在建立上下文与切到首事件后之间被挂起（调度、GC）超过 200ms 时期限先到期、beginStreaming 失败，CI 上会偶发失败
 func TestForwardSlowConsumerNotIdle(t *testing.T) {
-	const idle = 200 * time.Millisecond
-	destination := make(chan aistudio.Event)
-	env := startForwardTest(t, idle, destination)
-	for range 3 {
-		env.source <- aistudio.Event{Kind: aistudio.EventReasoning, Text: "think", ProviderModel: testRuntimeModel}
-	}
-	env.source <- aistudio.Event{Kind: aistudio.EventText, Text: "hello", ProviderModel: testRuntimeModel}
-	env.source <- aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "STOP", ProviderModel: testRuntimeModel}
-	close(env.source)
-	select {
-	case event := <-destination:
-		if event.Kind != aistudio.EventReasoning {
-			t.Fatalf("首个事件 = %v", event)
+	synctest.Test(t, func(t *testing.T) {
+		const idle = 200 * time.Millisecond
+		destination := make(chan aistudio.Event)
+		env := startForwardTest(t, idle, destination)
+		for range 3 {
+			env.source <- aistudio.Event{Kind: aistudio.EventReasoning, Text: "think", ProviderModel: testRuntimeModel}
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("没有收到首事件")
-	}
-	time.Sleep(3 * idle)
-	events, err := collectEvents(t, destination, 5*time.Second)
-	if err != nil || len(events) != 5 || events[4].Kind != aistudio.EventFinish {
-		t.Fatalf("事件=%v err=%v，期望下游慢读时不截断", events, err)
-	}
-	<-env.done
-	if env.gc.deadlineCause() != nil {
-		t.Fatalf("不应按本服务期限结束: %+v", env.gc.deadlineCause())
-	}
-	assertLeasesReleased(t, env.pool)
+		env.source <- aistudio.Event{Kind: aistudio.EventText, Text: "hello", ProviderModel: testRuntimeModel}
+		env.source <- aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "STOP", ProviderModel: testRuntimeModel}
+		close(env.source)
+		select {
+		case event := <-destination:
+			if event.Kind != aistudio.EventReasoning {
+				t.Fatalf("首个事件 = %v", event)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("没有收到首事件")
+		}
+		time.Sleep(3 * idle)
+		events, err := collectEvents(t, destination, 5*time.Second)
+		if err != nil || len(events) != 5 || events[4].Kind != aistudio.EventFinish {
+			t.Fatalf("事件=%v err=%v，期望下游慢读时不截断", events, err)
+		}
+		<-env.done
+		if env.gc.deadlineCause() != nil {
+			t.Fatalf("不应按本服务期限结束: %+v", env.gc.deadlineCause())
+		}
+		assertLeasesReleased(t, env.pool)
+	})
 }
 
 // TestGenerateTotalDurationLimit I7：上游一直以低速出事件（空闲期限截不断）时到总时长上限结束，错误写明已输出的事件数。
@@ -556,28 +571,32 @@ func TestGenerateTotalDurationLimit(t *testing.T) {
 }
 
 // TestGenerateTerminalThenUpstreamHangs I8：上游发完 finish 后不关闭事件流：回复完整交给客户端、状态 completed，
-// 空闲期限后结束上游与租约并写日志，不把已完整的回复记成失败
+// 空闲期限后结束上游与租约并写日志，不把已完整的回复记成失败。在 synctest 气泡里按假时钟走：首事件后正好 200ms 结束转发。
+// 原先按墙钟计，200ms 的首事件前期限从建立请求上下文时算起，测试协程在建立上下文与开始请求之间被挂起（调度、GC）超过约 200ms 时
+// 期限在上游首事件之前到期，请求以失败结束而不是 completed，CI 上会偶发失败
 func TestGenerateTerminalThenUpstreamHangs(t *testing.T) {
-	upstream := &pacedService{script: pacedScript{reasoning: 1, end: pacedHangAfterFinish}}
-	service, pool := firstEventTestService(t, upstream, 0, "alice@example.com")
-	states := watchRequestStates(t, service)
-	const idle = 200 * time.Millisecond
-	gc := newGenerateContext(service.lifecycle, time.Now(), idle, 10*time.Second)
-	result := runDeadlineRequest(t, service, states, deadlineRequest("req-terminal-hang"), gc)
-	if result.err != nil || result.nonError() != 3 || result.state != "completed" {
-		t.Fatalf("err=%v 事件=%v state=%s，期望完整结果、状态 completed", result.err, result.events, result.state)
-	}
-	if elapsed := result.endedAt.Sub(result.firstAt); elapsed < idle-deadlineEarly || elapsed > idle+deadlineSlack {
-		t.Fatalf("首事件后 %s 结束转发，期望约空闲期限 %s", elapsed, idle)
-	}
-	calls, causes, _, running := upstream.snapshot()
-	if calls != 1 || running != 0 || len(causes) != 1 {
-		t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望上游被取消并退出", calls, running, causes)
-	}
-	if !progressLogged(service, "终态后上游事件流 200ms 内没有结束，结束转发") {
-		t.Fatal("应写终态后上游事件流没有结束的日志")
-	}
-	assertLeasesReleased(t, pool)
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &pacedService{script: pacedScript{reasoning: 1, end: pacedHangAfterFinish}}
+		service, pool := firstEventTestService(t, upstream, 0, "alice@example.com")
+		states := watchRequestStates(t, service)
+		const idle = 200 * time.Millisecond
+		gc := newGenerateContext(service.lifecycle, time.Now(), idle, 10*time.Second)
+		result := runDeadlineRequest(t, service, states, deadlineRequest("req-terminal-hang"), gc)
+		if result.err != nil || result.nonError() != 3 || result.state != "completed" {
+			t.Fatalf("err=%v 事件=%v state=%s，期望完整结果、状态 completed", result.err, result.events, result.state)
+		}
+		if elapsed := result.endedAt.Sub(result.firstAt); elapsed != idle {
+			t.Fatalf("首事件后 %s 结束转发，期望正好是空闲期限 %s（假时钟）", elapsed, idle)
+		}
+		calls, causes, _, running := upstream.snapshot()
+		if calls != 1 || running != 0 || len(causes) != 1 {
+			t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望上游被取消并退出", calls, running, causes)
+		}
+		if !progressLogged(service, "终态后上游事件流 200ms 内没有结束，结束转发") {
+			t.Fatal("应写终态后上游事件流没有结束的日志")
+		}
+		assertLeasesReleased(t, pool)
+	})
 }
 
 // runningGenerateService 返回经 startGenerate 的生成服务（生成服务运行中，dataContext 为 data，REQUEST_TIMEOUT 为 timeout）
@@ -800,55 +819,66 @@ func TestGenerateFirstEventTimeoutAtStartDeadline(t *testing.T) {
 	}
 }
 
-// TestGenerateQueueBoundedByStartDeadline I14：排队受首事件前期限约束（不是总时长上限），错误带排队原因
+// TestGenerateQueueBoundedByStartDeadline I14：排队受首事件前期限约束（不是总时长上限），错误带排队原因。在 synctest 气泡里按假时钟走：
+// 请求在建立上下文的同一假时刻进入排队，300ms 的首事件前期限一定在排队中到期，用时正好是 300ms。原先按墙钟计，期限从建立请求上下文时
+// 算起，测试协程在建立上下文与开始请求之间被挂起（调度、GC）超过 300ms 时，请求还没进入排队期限就已到期，错误里没有排队原因，
+// CI 上会偶发失败
 func TestGenerateQueueBoundedByStartDeadline(t *testing.T) {
-	upstream := &pacedService{script: pacedScript{reasoning: 1}}
-	service, pool := firstEventTestService(t, upstream, 0, "alice@example.com")
-	pool.SetPerAccountConcurrency(1)
-	release := holdLease(t, pool, "alice@example.com")
-	defer release()
-	const limit = 300 * time.Millisecond
-	gc := newGenerateContext(service.lifecycle, time.Now(), limit, 10*time.Second)
-	result := runDeadlineRequest(t, service, nil, deadlineRequest("req-queue-deadline"), gc)
-	assertServiceDeadline(t, result.err, "本服务首事件前期限 300ms 到期: 排队 ")
-	if elapsed := result.endedAt.Sub(result.startedAt); elapsed < limit-deadlineEarly || elapsed > limit+deadlineSlack {
-		t.Fatalf("用时 %s，期望约首事件前期限 %s（不是总时长上限）", elapsed, limit)
-	}
-	if calls, _, _, _ := upstream.snapshot(); calls != 0 {
-		t.Fatalf("上游调用 %d 次，期望排队中结束、没有发出", calls)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &pacedService{script: pacedScript{reasoning: 1}}
+		service, pool := firstEventTestService(t, upstream, 0, "alice@example.com")
+		pool.SetPerAccountConcurrency(1)
+		release := holdLease(t, pool, "alice@example.com")
+		defer release()
+		const limit = 300 * time.Millisecond
+		gc := newGenerateContext(service.lifecycle, time.Now(), limit, 10*time.Second)
+		result := runDeadlineRequest(t, service, nil, deadlineRequest("req-queue-deadline"), gc)
+		assertServiceDeadline(t, result.err, "本服务首事件前期限 300ms 到期: 排队 ")
+		if elapsed := result.endedAt.Sub(result.startedAt); elapsed != limit {
+			t.Fatalf("用时 %s，期望正好是首事件前期限 %s（假时钟，不是总时长上限）", elapsed, limit)
+		}
+		if calls, _, _, _ := upstream.snapshot(); calls != 0 {
+			t.Fatalf("上游调用 %d 次，期望排队中结束、没有发出", calls)
+		}
+	})
 }
 
-// TestGenerateDeferredResetBoundedByStartDeadline I15：回到原账号等关闭失败 Worker 受首事件前期限约束，错误带等待原因与上次失败
+// TestGenerateDeferredResetBoundedByStartDeadline I15：回到原账号等关闭失败 Worker 受首事件前期限约束，错误带等待原因与上次失败。
+// 在 synctest 气泡里按假时钟走：原账号的失败调用与等关闭失败 Worker 的 50ms 都在期限之前，1s 的首事件前期限一定在回到原账号等待时
+// 到期，用时正好是 1s。原先按墙钟计，期限从建立请求上下文时算起，测试协程在建立上下文与开始请求之间被挂起（调度、GC）约 950ms 以上时，
+// 期限在等关闭失败 Worker 的 50ms 里到期（错误里没有“回到原账号等待”），达到 1s 时请求在发出之前就已到期、上游收不到失败的调用，
+// CI 上会偶发失败
 func TestGenerateDeferredResetBoundedByStartDeadline(t *testing.T) {
-	upstream := newWorkerFailureService(map[string]int{resetTestAlice: 1})
-	service, _ := workerResetTestService(t, upstream, resetTestAlice, resetTestBob)
-	// bob 不支持该模型：换号找不到账号，回到原账号等待
-	if err := service.pool.SetCatalog(resetTestBob, aistudio.BenefitTierFree, []aistudio.Model{{
-		ID: "other-model", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	holder := newSiblingHolder(service.pool)
-	upstream.beforeFail = holder.hold
-	const limit = time.Second
-	gc := newGenerateContext(service.lifecycle, time.Now(), limit, 10*time.Second)
-	results := startDeadlineRequest(service, deadlineRequest("req-deferred-deadline"), gc, nil)
-	sibling := holder.lease(t)
-	defer func() { _ = sibling.Release() }()
-	var result deadlineResult
-	select {
-	case result = <-results:
-	case <-time.After(10 * time.Second):
-		t.Fatal("请求没有结束")
-	}
-	assertServiceDeadline(t, result.err, "本服务首事件前期限 1s 到期: 回到原账号等待 ")
-	if !strings.Contains(result.err.Error(), "协议错误码 5") {
-		t.Fatalf("错误文本 = %q，期望带上次的失败", result.err.Error())
-	}
-	if elapsed := result.endedAt.Sub(result.startedAt); elapsed < limit-deadlineEarly || elapsed > limit+deadlineSlack {
-		t.Fatalf("用时 %s，期望约首事件前期限 %s", elapsed, limit)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := newWorkerFailureService(map[string]int{resetTestAlice: 1})
+		service, _ := workerResetTestService(t, upstream, resetTestAlice, resetTestBob)
+		// bob 不支持该模型：换号找不到账号，回到原账号等待
+		if err := service.pool.SetCatalog(resetTestBob, aistudio.BenefitTierFree, []aistudio.Model{{
+			ID: "other-model", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		holder := newSiblingHolder(service.pool)
+		upstream.beforeFail = holder.hold
+		const limit = time.Second
+		gc := newGenerateContext(service.lifecycle, time.Now(), limit, 10*time.Second)
+		results := startDeadlineRequest(service, deadlineRequest("req-deferred-deadline"), gc, nil)
+		sibling := holder.lease(t)
+		defer func() { _ = sibling.Release() }()
+		var result deadlineResult
+		select {
+		case result = <-results:
+		case <-time.After(10 * time.Second):
+			t.Fatal("请求没有结束")
+		}
+		assertServiceDeadline(t, result.err, "本服务首事件前期限 1s 到期: 回到原账号等待 ")
+		if !strings.Contains(result.err.Error(), "协议错误码 5") {
+			t.Fatalf("错误文本 = %q，期望带上次的失败", result.err.Error())
+		}
+		if elapsed := result.endedAt.Sub(result.startedAt); elapsed != limit {
+			t.Fatalf("用时 %s，期望正好在首事件前期限 %s 结束（假时钟）", elapsed, limit)
+		}
+	})
 }
 
 // longStreamResetService 是 I16 的上游：请求 ID 为 longID 的按 script 慢速长流，其余请求花 1ms 后返回协议 Code 5（测试在 synctest 气泡里，
@@ -958,7 +988,10 @@ func (admin *accessLogCapture) RecordAccessLog(entry api.AccessLog) {
 }
 
 // TestAccessLogResultBeforeErrorEvent 首事件后以错误结束、事件流在错误之后迟迟不关闭时（本服务空闲期限截断后要读完事件流；
-// 上游错误之后不关闭事件流），API 层收到错误事件就写访问日志：工具调用数与用量必须在错误事件交给下游之前写好，不能等事件流关闭
+// 上游错误之后不关闭事件流），API 层收到错误事件就写访问日志：工具调用数与用量必须在错误事件交给下游之前写好，不能等事件流关闭。
+// 每个子测试在自己的 synctest 气泡里按假时钟走：请求开始与上游放入工具调用、用量事件在同一假时刻。原先按墙钟计，REQUEST_TIMEOUT 只有
+// 200ms，请求开始之后、上游事件转发之前被挂起（调度、GC）超过 200ms 时请求先按首事件前期限结束，访问日志里没有工具调用数与用量，
+// CI 上会偶发失败
 func TestAccessLogResultBeforeErrorEvent(t *testing.T) {
 	toolCall := aistudio.Event{Kind: aistudio.EventToolCall, ToolCall: &aistudio.FunctionCall{ID: "call-1", Name: "lookup", Arguments: []byte(`{}`)}}
 	usage := aistudio.Event{Kind: aistudio.EventUsage, Usage: &aistudio.Usage{InputTokens: 7, OutputTokens: 3, TotalTokens: 10}}
@@ -971,40 +1004,51 @@ func TestAccessLogResultBeforeErrorEvent(t *testing.T) {
 		{name: "上游错误", events: []aistudio.Event{toolCall, usage, {Kind: aistudio.EventError, Err: errors.New("上游流内错误")}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			upstream := &lingeringService{events: test.events, closeDelay: 300 * time.Millisecond, exited: make(chan struct{})}
-			service, pool := runningGenerateService(t, upstream, context.Background(), 200*time.Millisecond, "alice@example.com")
-			admin := &accessLogCapture{}
-			handler := api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin})
-			body := `{"model":"` + testRuntimeModel + `","stream":true,"messages":[{"role":"user","content":"hi"}]}`
-			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-			request.Header.Set("Authorization", "Bearer sk-test")
-			request.Header.Set("Content-Type", "application/json")
-			recorder := httptest.NewRecorder()
-			handler.ServeHTTP(recorder, request)
-			admin.mu.Lock()
-			entries := append([]api.AccessLog(nil), admin.entries...)
-			admin.mu.Unlock()
-			if len(entries) != 1 {
-				t.Fatalf("访问日志条数 = %d，期望 1", len(entries))
-			}
-			entry := entries[0]
-			if test.status != 0 && entry.Status != test.status {
-				t.Fatalf("访问日志 status=%d error=%q，期望 %d", entry.Status, entry.Error, test.status)
-			}
-			if entry.Error == "" {
-				t.Fatal("访问日志应记下错误")
-			}
-			if entry.ToolCalls != 1 || entry.Usage == nil || entry.Usage.TotalTokens != 10 {
-				t.Fatalf("访问日志 tool_calls=%d usage=%+v，期望错误事件之前已写入工具调用数与用量", entry.ToolCalls, entry.Usage)
-			}
-			select {
-			case <-upstream.exited:
-			case <-time.After(5 * time.Second):
-				t.Fatal("上游没有退出")
-			}
-			if !waitUntil(5*time.Second, func() bool { return pool.Status()[0].State == aistudio.AccountReady }) {
-				t.Fatal("租约没有释放")
-			}
+			synctest.Test(t, func(t *testing.T) {
+				upstream := &lingeringService{events: test.events, closeDelay: 300 * time.Millisecond, exited: make(chan struct{})}
+				service, pool := runningGenerateService(t, upstream, context.Background(), 200*time.Millisecond, "alice@example.com")
+				// 断言失败提前结束时也等上游退出：气泡的主协程退出后假时钟不再前进，上游还在等 closeDelay 会让气泡报死锁。
+				// 按假时钟最多等 5s（气泡里瞬间过完）：请求没走到上游（鉴权、校验或路由先拒绝）时 Generate 没被调用、exited 永不关闭，
+				// 无界等待会让主协程一直阻塞而后台计时器不停推进假时钟，空转到 -test.timeout 并吞掉断言失败的信息
+				t.Cleanup(func() {
+					select {
+					case <-upstream.exited:
+					case <-time.After(5 * time.Second):
+					}
+				})
+				admin := &accessLogCapture{}
+				handler := api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin})
+				body := `{"model":"` + testRuntimeModel + `","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+				request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+				request.Header.Set("Authorization", "Bearer sk-test")
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				admin.mu.Lock()
+				entries := append([]api.AccessLog(nil), admin.entries...)
+				admin.mu.Unlock()
+				if len(entries) != 1 {
+					t.Fatalf("访问日志条数 = %d，期望 1", len(entries))
+				}
+				entry := entries[0]
+				if test.status != 0 && entry.Status != test.status {
+					t.Fatalf("访问日志 status=%d error=%q，期望 %d", entry.Status, entry.Error, test.status)
+				}
+				if entry.Error == "" {
+					t.Fatal("访问日志应记下错误")
+				}
+				if entry.ToolCalls != 1 || entry.Usage == nil || entry.Usage.TotalTokens != 10 {
+					t.Fatalf("访问日志 tool_calls=%d usage=%+v，期望错误事件之前已写入工具调用数与用量", entry.ToolCalls, entry.Usage)
+				}
+				select {
+				case <-upstream.exited:
+				case <-time.After(5 * time.Second):
+					t.Fatal("上游没有退出")
+				}
+				if !waitUntil(5*time.Second, func() bool { return pool.Status()[0].State == aistudio.AccountReady }) {
+					t.Fatal("租约没有释放")
+				}
+			})
 		})
 	}
 }
