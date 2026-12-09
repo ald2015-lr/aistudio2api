@@ -241,54 +241,62 @@ func TestGenerateStartDeadlineInRetryBackoff(t *testing.T) {
 
 // TestBetweenAttemptsDeadlineError 两次尝试之间的等待因首事件前期限到期而结束：上一次的错误（上游 RPC 错误、429、取消、超时类）写在
 // 本服务前缀之后；错误链接着上一次的错误（对外照旧按它返回），含 context.Canceled 时只到 context.DeadlineExceeded（504、状态 failed，
-// 不会记成 cancelled）；不是首事件前期限到期（还在进行、被取消）或已经标注过时不标注
+// 不会记成 cancelled）；不是首事件前期限到期（还在进行、被取消）或已经标注过时不标注。
+// 在 synctest 气泡里按假时钟走：20ms 的首事件前期限（time.AfterFunc）从创建上下文起算，第一次检查与创建在同一假时刻，一定还没到期，
+// 等 Done 时假时钟正好前进 20ms（检查这个确切值）。原先按墙钟计，创建上下文到第一次检查之间停顿超过 20ms 时期限已经到期、第一次检查就标注，CI 上会偶发失败
 func TestBetweenAttemptsDeadlineError(t *testing.T) {
-	code4 := &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusGatewayTimeout, Code: 4, Message: "Deadline expired before operation could complete."}
-	quota := &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusTooManyRequests, Code: 8, Message: "Resource has been exhausted (e.g. check quota)."}
-	timeout := &firstEventTimeoutError{timeout: time.Second}
-	for _, test := range []struct {
-		prior error
-		// unwrap 为错误链的下一环；deadline 为最终错误满足 context.DeadlineExceeded
-		unwrap   error
-		deadline bool
-	}{
-		{prior: code4, unwrap: code4},
-		{prior: quota, unwrap: quota},
-		{prior: errors.Join(errors.New("连接被重置"), context.Canceled), unwrap: context.DeadlineExceeded, deadline: true},
-		{prior: timeout, unwrap: timeout, deadline: true},
-	} {
-		gc := newGenerateContext(context.Background(), time.Now(), 20*time.Millisecond, time.Hour)
-		if _, ok := gc.betweenAttemptsDeadlineError(test.prior, "换号退避"); ok {
-			t.Fatal("期限还没到期时不应标注")
+	synctest.Test(t, func(t *testing.T) {
+		code4 := &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusGatewayTimeout, Code: 4, Message: "Deadline expired before operation could complete."}
+		quota := &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusTooManyRequests, Code: 8, Message: "Resource has been exhausted (e.g. check quota)."}
+		timeout := &firstEventTimeoutError{timeout: time.Second}
+		for _, test := range []struct {
+			prior error
+			// unwrap 为错误链的下一环；deadline 为最终错误满足 context.DeadlineExceeded
+			unwrap   error
+			deadline bool
+		}{
+			{prior: code4, unwrap: code4},
+			{prior: quota, unwrap: quota},
+			{prior: errors.Join(errors.New("连接被重置"), context.Canceled), unwrap: context.DeadlineExceeded, deadline: true},
+			{prior: timeout, unwrap: timeout, deadline: true},
+		} {
+			createdAt := time.Now()
+			gc := newGenerateContext(context.Background(), createdAt, 20*time.Millisecond, time.Hour)
+			if _, ok := gc.betweenAttemptsDeadlineError(test.prior, "换号退避"); ok {
+				t.Fatal("期限还没到期时不应标注")
+			}
+			<-gc.Done()
+			if elapsed := time.Since(createdAt); elapsed != 20*time.Millisecond {
+				t.Fatalf("首事件前期限在创建后 %s 到期，期望正好 20ms（假时钟）", elapsed)
+			}
+			cut, ok := gc.betweenAttemptsDeadlineError(test.prior, "换号退避")
+			if !ok {
+				t.Fatalf("上一次为 %v：期限已到期，应标注", test.prior)
+			}
+			want := "本服务首事件前期限 20ms 到期（停在 换号退避）: " + test.prior.Error()
+			if cut.Error() != want {
+				t.Fatalf("错误文本 = %q，期望 %q", cut.Error(), want)
+			}
+			if next := errors.Unwrap(cut); next != test.unwrap {
+				t.Fatalf("上一次为 %v：错误链的下一环 = %v，期望 %v", test.prior, next, test.unwrap)
+			}
+			if errors.Is(cut, context.DeadlineExceeded) != test.deadline || errors.Is(cut, context.Canceled) ||
+				finalRequestState(cut) != "failed" || !gc.startExpired() {
+				t.Fatalf("上一次为 %v：DeadlineExceeded=%v（期望 %v），错误链里不能有 context.Canceled、状态应为 failed",
+					test.prior, errors.Is(cut, context.DeadlineExceeded), test.deadline)
+			}
+			if _, ok := gc.betweenAttemptsDeadlineError(cut, "换号退避"); ok {
+				t.Fatal("已经标注过的错误不应再标注")
+			}
 		}
-		<-gc.Done()
-		cut, ok := gc.betweenAttemptsDeadlineError(test.prior, "换号退避")
-		if !ok {
-			t.Fatalf("上一次为 %v：期限已到期，应标注", test.prior)
+		canceled := newGenerateContext(context.Background(), time.Now(), time.Hour, time.Hour)
+		canceled.cancel()
+		if _, ok := canceled.betweenAttemptsDeadlineError(quota, "换号退避"); ok {
+			t.Fatal("请求被取消（不是期限到期）时不应标注")
 		}
-		want := "本服务首事件前期限 20ms 到期（停在 换号退避）: " + test.prior.Error()
-		if cut.Error() != want {
-			t.Fatalf("错误文本 = %q，期望 %q", cut.Error(), want)
+		var nilContext *generateContext
+		if _, ok := nilContext.betweenAttemptsDeadlineError(quota, "换号退避"); ok {
+			t.Fatal("nil 上下文不应标注")
 		}
-		if next := errors.Unwrap(cut); next != test.unwrap {
-			t.Fatalf("上一次为 %v：错误链的下一环 = %v，期望 %v", test.prior, next, test.unwrap)
-		}
-		if errors.Is(cut, context.DeadlineExceeded) != test.deadline || errors.Is(cut, context.Canceled) ||
-			finalRequestState(cut) != "failed" || !gc.startExpired() {
-			t.Fatalf("上一次为 %v：DeadlineExceeded=%v（期望 %v），错误链里不能有 context.Canceled、状态应为 failed",
-				test.prior, errors.Is(cut, context.DeadlineExceeded), test.deadline)
-		}
-		if _, ok := gc.betweenAttemptsDeadlineError(cut, "换号退避"); ok {
-			t.Fatal("已经标注过的错误不应再标注")
-		}
-	}
-	canceled := newGenerateContext(context.Background(), time.Now(), time.Hour, time.Hour)
-	canceled.cancel()
-	if _, ok := canceled.betweenAttemptsDeadlineError(quota, "换号退避"); ok {
-		t.Fatal("请求被取消（不是期限到期）时不应标注")
-	}
-	var nilContext *generateContext
-	if _, ok := nilContext.betweenAttemptsDeadlineError(quota, "换号退避"); ok {
-		t.Fatal("nil 上下文不应标注")
-	}
+	})
 }

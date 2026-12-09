@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -605,55 +606,68 @@ func TestReauthUnusableFileShowsNewReason(t *testing.T) {
 	}
 }
 
-// TestReauthConcurrencyBounded 上千个账户一起换认证文件时按队列依次验证：同时验证的数量不超过并发设置；验证进行中加入新的账户立即返回
+// TestReauthConcurrencyBounded 上千个账户一起换认证文件时按队列依次验证：同时验证的数量不超过并发设置；验证进行中加入新的账户立即返回。
+// 在 synctest 气泡里按假时钟走：加入队列不等任何计时器，假时钟在这次调用期间不前进，用时检查收紧为 0。原先按墙钟只允许 1 秒，
+// 记下开始时刻到加入队列返回之间（持锁写入、GC 或 CPU 争用）停顿 1 秒就超出，CI 上会偶发失败
 func TestReauthConcurrencyBounded(t *testing.T) {
-	ids := make([]string, 0, 30)
-	for index := range 30 {
-		ids = append(ids, "u"+string(rune('a'+index/26))+string(rune('a'+index%26))+"@example.com")
-	}
-	extra := "late@example.com"
-	admin, onboarder, login := reauthTestAdmin(t, append(ids, extra)...)
-	var active, peak atomic.Int32
-	gate := make(chan struct{})
-	var gateOnce sync.Once
-	login.onVerify = func() {
-		current := active.Add(1)
-		for {
-			previous := peak.Load()
-			if current <= previous || peak.CompareAndSwap(previous, current) {
-				break
-			}
+	synctest.Test(t, func(t *testing.T) {
+		ids := make([]string, 0, 30)
+		for index := range 30 {
+			ids = append(ids, "u"+string(rune('a'+index/26))+string(rune('a'+index%26))+"@example.com")
 		}
-		<-gate
-		time.Sleep(2 * time.Millisecond)
-		active.Add(-1)
-	}
-	t.Cleanup(func() { gateOnce.Do(func() { close(gate) }) })
-	markReauthRequired(t, admin.pool, ids...)
-	for _, id := range ids {
-		onboarder.queueReauth(id, reauthSourceAuthFile)
-	}
-	done := make(chan []string)
-	go func() { done <- runReauthBatch(t, onboarder) }()
-	waitFor(t, "开始验证", func() bool { return active.Load() == 3 })
-	started := time.Now()
-	onboarder.queueReauth(extra, reauthSourceAuthFile)
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("验证进行中加入队列不应等待：%s", elapsed)
-	}
-	if status := onboarder.status(); status.Reauth != 31 || len(status.Processing) != 30 || status.Pending != 1 {
-		t.Fatalf("面板 reauth=%d processing=%d pending=%d，期望 31、30、1", status.Reauth, len(status.Processing), status.Pending)
-	}
-	gateOnce.Do(func() { close(gate) })
-	if batch := <-done; len(batch) != 30 {
-		t.Fatalf("本批 = %d 个", len(batch))
-	}
-	if peak.Load() != 3 || login.calls.Load() != 30 {
-		t.Fatalf("同时验证最多 %d 个（期望 3），共验证 %d 次（期望 30）", peak.Load(), login.calls.Load())
-	}
-	if outcomes := onboarder.status().ReauthOutcomes; outcomes[reauthRestored] != 30 {
-		t.Fatalf("重新上传后的结果计数 = %v", outcomes)
-	}
+		extra := "late@example.com"
+		admin, onboarder, login := reauthTestAdmin(t, append(ids, extra)...)
+		var active, peak atomic.Int32
+		gate := make(chan struct{})
+		var gateOnce sync.Once
+		login.onVerify = func() {
+			current := active.Add(1)
+			for {
+				previous := peak.Load()
+				if current <= previous || peak.CompareAndSwap(previous, current) {
+					break
+				}
+			}
+			<-gate
+			time.Sleep(2 * time.Millisecond)
+			active.Add(-1)
+		}
+		t.Cleanup(func() { gateOnce.Do(func() { close(gate) }) })
+		markReauthRequired(t, admin.pool, ids...)
+		for _, id := range ids {
+			onboarder.queueReauth(id, reauthSourceAuthFile)
+		}
+		done := make(chan []string, 1)
+		batchDone := make(chan struct{})
+		go func() {
+			defer close(batchDone)
+			done <- runReauthBatch(t, onboarder)
+		}()
+		// 检查失败提前结束时先放行验证、等本批处理完：主协程退出后气泡不再推进假时钟，还在验证里 sleep 的协程会被判为死锁
+		t.Cleanup(func() {
+			gateOnce.Do(func() { close(gate) })
+			<-batchDone
+		})
+		waitFor(t, "开始验证", func() bool { return active.Load() == 3 })
+		started := time.Now()
+		onboarder.queueReauth(extra, reauthSourceAuthFile)
+		if elapsed := time.Since(started); elapsed != 0 {
+			t.Fatalf("验证进行中加入队列不应等待：用了 %s", elapsed)
+		}
+		if status := onboarder.status(); status.Reauth != 31 || len(status.Processing) != 30 || status.Pending != 1 {
+			t.Fatalf("面板 reauth=%d processing=%d pending=%d，期望 31、30、1", status.Reauth, len(status.Processing), status.Pending)
+		}
+		gateOnce.Do(func() { close(gate) })
+		if batch := <-done; len(batch) != 30 {
+			t.Fatalf("本批 = %d 个", len(batch))
+		}
+		if peak.Load() != 3 || login.calls.Load() != 30 {
+			t.Fatalf("同时验证最多 %d 个（期望 3），共验证 %d 次（期望 30）", peak.Load(), login.calls.Load())
+		}
+		if outcomes := onboarder.status().ReauthOutcomes; outcomes[reauthRestored] != 30 {
+			t.Fatalf("重新上传后的结果计数 = %v", outcomes)
+		}
+	})
 }
 
 // TestReauthChromeReimportQueued 管理页 Chrome 就地重新导入已有的启用账户：导入后加入队列验证，来源写 Chrome 重新导入；停用的不加入

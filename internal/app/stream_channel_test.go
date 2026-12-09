@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -406,46 +407,51 @@ func TestStreamPlaygroundFailedColdStartNotRepeated(t *testing.T) {
 }
 
 // TestStreamPlaygroundRetriesKeepPreference 同一请求换号重试时每次尝试都先试 Playground：第一个 Playground 账号失败后
-// 换到另一个空闲的 Playground 账号，不会因为重试改走 Build
+// 换到另一个空闲的 Playground 账号，不会因为重试改走 Build。
+// 在 synctest 气泡里按假时钟走：playground-a 正好在 150ms 首事件超时，200ms 换号退避后换到 playground-b，它的上游不延迟，首个事件与发送在同一假时刻
+// 到达，不会碰到 150ms 的首事件超时。原先按墙钟计，playground-b 那次尝试在首个事件之前停顿 150ms 以上时它也按首事件超时失败、改走 build-a，
+// 尝试顺序的检查失败，CI 上会偶发失败
 func TestStreamPlaygroundRetriesKeepPreference(t *testing.T) {
-	upstream := newStallingService(streamPlaygroundA)
-	service, pool := firstEventTestService(t, upstream, 150*time.Millisecond, streamPlaygroundA, streamPlaygroundB, streamBuildA)
-	pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
-	target := aistudio.Model{ID: streamTestModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}
-	base := aistudio.Model{ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}
-	for _, accountID := range []string{streamPlaygroundA, streamPlaygroundB} {
-		if err := pool.SetCatalog(accountID, aistudio.BenefitTierFree, []aistudio.Model{base, target}); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		upstream := newStallingService(streamPlaygroundA)
+		service, pool := firstEventTestService(t, upstream, 150*time.Millisecond, streamPlaygroundA, streamPlaygroundB, streamBuildA)
+		pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
+		target := aistudio.Model{ID: streamTestModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}
+		base := aistudio.Model{ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}
+		for _, accountID := range []string{streamPlaygroundA, streamPlaygroundB} {
+			if err := pool.SetCatalog(accountID, aistudio.BenefitTierFree, []aistudio.Model{base, target}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := pool.SetCatalog(streamBuildA, aistudio.BenefitTierFree, []aistudio.Model{base}); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := pool.SetCatalog(streamBuildA, aistudio.BenefitTierFree, []aistudio.Model{base}); err != nil {
-		t.Fatal(err)
-	}
-	if err := pool.SetBuildCatalog(streamBuildA, []aistudio.Model{target}); err != nil {
-		t.Fatal(err)
-	}
-	service.setStreamPlaygroundModels([]string{streamTestModel})
-	preverifyModelAccess(t, pool, streamPlaygroundA, streamPlaygroundB, streamBuildA)
-	request := aistudio.GenerateRequest{
-		ID: "req-stream-retry", Model: streamTestModel, Stream: true,
-		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
-	}
-	requestCtx, requestCancel := context.WithTimeout(service.lifecycle, 20*time.Second)
-	defer requestCancel()
-	events := make(chan aistudio.Event, 8)
-	go service.generateWithRetry(service.lifecycle, requestCtx, requestCancel, time.Now(), request, "", events, newGenerationDiagnostics(request, "未发送"))
-	for event := range events {
-		if event.Kind == aistudio.EventError {
-			t.Fatalf("请求失败: %v", event.Err)
+		if err := pool.SetBuildCatalog(streamBuildA, []aistudio.Model{target}); err != nil {
+			t.Fatal(err)
 		}
-	}
-	upstream.mu.Lock()
-	calls := slices.Clone(upstream.calls)
-	upstream.mu.Unlock()
-	if !slices.Equal(calls, []string{streamPlaygroundA, streamPlaygroundB}) {
-		t.Fatalf("尝试顺序 = %v，期望先 %s 超时再换到 %s（仍走 Playground）", calls, streamPlaygroundA, streamPlaygroundB)
-	}
-	assertLeasesReleased(t, pool)
+		service.setStreamPlaygroundModels([]string{streamTestModel})
+		preverifyModelAccess(t, pool, streamPlaygroundA, streamPlaygroundB, streamBuildA)
+		request := aistudio.GenerateRequest{
+			ID: "req-stream-retry", Model: streamTestModel, Stream: true,
+			Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
+		}
+		requestCtx, requestCancel := context.WithTimeout(service.lifecycle, 20*time.Second)
+		defer requestCancel()
+		events := make(chan aistudio.Event, 8)
+		go service.generateWithRetry(service.lifecycle, requestCtx, requestCancel, time.Now(), request, "", events, newGenerationDiagnostics(request, "未发送"))
+		for event := range events {
+			if event.Kind == aistudio.EventError {
+				t.Fatalf("请求失败: %v", event.Err)
+			}
+		}
+		upstream.mu.Lock()
+		calls := slices.Clone(upstream.calls)
+		upstream.mu.Unlock()
+		if !slices.Equal(calls, []string{streamPlaygroundA, streamPlaygroundB}) {
+			t.Fatalf("尝试顺序 = %v，期望先 %s 超时再换到 %s（仍走 Playground）", calls, streamPlaygroundA, streamPlaygroundB)
+		}
+		assertLeasesReleased(t, pool)
+	})
 }
 
 // TestStreamPlaygroundGuardWins 模型同时在降级判定与流式优先列表中时按降级判定处理：Playground 账号忙碌时等 Playground，
@@ -529,33 +535,37 @@ func TestStreamPlaygroundStaysInPool(t *testing.T) {
 }
 
 // TestAcquireWarmLeaseNowDoesNotWait 不等待的选号：账号全部忙碌时立即返回没有立即可用的账号，不加入调度等待队列、不留下租约；
-// 有空闲账号时与 acquireWarmLease 一样取得租约
+// 有空闲账号时与 acquireWarmLease 一样取得租约。
+// 在 synctest 气泡里按假时钟走：不等待的选号不等任何计时器，假时钟在这次调用期间不前进，用时检查由不超过 1 秒收紧为 0。
+// 原先按墙钟计，记下开始时刻到检查用时之间（选号里或测试协程上）停顿 1 秒就超出，CI 上会偶发失败
 func TestAcquireWarmLeaseNowDoesNotWait(t *testing.T) {
-	service, pool, _ := streamChannelService(t, []string{streamPlaygroundA}, []string{streamBuildA}, nil)
-	// 限时只为回归时尽快失败：不等待的选号本身不应用到这个时限
-	ctx, cancel := context.WithTimeout(service.lifecycle, 5*time.Second)
-	defer cancel()
-	selection := aistudio.AccountSelection{ModelID: streamTestModel, Method: "generateContent", PlaygroundFirst: true}
-	lease, err := service.acquireWarmLeaseNow(ctx, selection, nil)
-	if err != nil || lease.Channel() != aistudio.ChannelPlayground || lease.Account().ID != streamPlaygroundA {
-		t.Fatalf("Playground 账号空闲时应立即取得：lease=%v err=%v", lease, err)
-	}
-	startedAt := time.Now()
-	_, busyErr := service.acquireWarmLeaseNow(ctx, selection, nil)
-	var noImmediate *noImmediateLeaseError
-	if !errors.As(busyErr, &noImmediate) {
-		t.Fatalf("账号全部忙碌时 err = %v，期望没有立即可用的账号", busyErr)
-	}
-	if elapsed := time.Since(startedAt); elapsed > time.Second {
-		t.Fatalf("不等待的选号用时 %s", elapsed)
-	}
-	if waiters := dispatchWaiters(service); waiters != 0 {
-		t.Fatalf("不等待的选号不应加入调度等待队列，实际 %d 个等待者", waiters)
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatal(err)
-	}
-	assertLeasesReleased(t, pool)
+	synctest.Test(t, func(t *testing.T) {
+		service, pool, _ := streamChannelService(t, []string{streamPlaygroundA}, []string{streamBuildA}, nil)
+		// 限时只为回归时尽快失败：不等待的选号本身不应用到这个时限
+		ctx, cancel := context.WithTimeout(service.lifecycle, 5*time.Second)
+		defer cancel()
+		selection := aistudio.AccountSelection{ModelID: streamTestModel, Method: "generateContent", PlaygroundFirst: true}
+		lease, err := service.acquireWarmLeaseNow(ctx, selection, nil)
+		if err != nil || lease.Channel() != aistudio.ChannelPlayground || lease.Account().ID != streamPlaygroundA {
+			t.Fatalf("Playground 账号空闲时应立即取得：lease=%v err=%v", lease, err)
+		}
+		startedAt := time.Now()
+		_, busyErr := service.acquireWarmLeaseNow(ctx, selection, nil)
+		var noImmediate *noImmediateLeaseError
+		if !errors.As(busyErr, &noImmediate) {
+			t.Fatalf("账号全部忙碌时 err = %v，期望没有立即可用的账号", busyErr)
+		}
+		if elapsed := time.Since(startedAt); elapsed != 0 {
+			t.Fatalf("不等待的选号用时 %s，期望为 0（假时钟）", elapsed)
+		}
+		if waiters := dispatchWaiters(service); waiters != 0 {
+			t.Fatalf("不等待的选号不应加入调度等待队列，实际 %d 个等待者", waiters)
+		}
+		if err := lease.Release(); err != nil {
+			t.Fatal(err)
+		}
+		assertLeasesReleased(t, pool)
+	})
 }
 
 // TestAcquireWarmLeaseNowColdStart 不等待的选号可以现场冷启动备用账号，但只在分区有空槽、冷启动名额空闲时：分区已满时不替换

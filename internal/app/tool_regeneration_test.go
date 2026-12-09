@@ -192,61 +192,69 @@ func TestToolChoiceExhaustedEndToEnd(t *testing.T) {
 }
 
 // TestFirstEventDeadlinePause 首事件计时暂停：生成服务扣住上游事件时不再到期，之后不被 start 重新启动；同一尝试内的重发照常重新起算；
-// 已停止或已触发时暂停不改变结果
+// 已停止或已触发时暂停不改变结果。在 synctest 气泡里按假时钟走：80ms 的首事件计时从 start 起算，暂停与 start 在同一假时刻，
+// 一定落在到期之前，暂停后等 200ms 也不会到期；重新起算后正好 80ms 到期（检查这个确切值）。原先按墙钟计，start 与 PauseFirstEvent
+// 之间测试协程停顿超过 80ms 时计时先到期，“暂停后不应到期”的检查失败，CI 上会偶发失败
 func TestFirstEventDeadlinePause(t *testing.T) {
-	fired := make(chan error, 1)
-	deadline := newFirstEventDeadline(80*time.Millisecond, func(err error) { fired <- err })
-	deadline.start()
-	deadline.PauseFirstEvent()
-	deadline.start()
-	select {
-	case err := <-fired:
-		t.Fatalf("暂停后不应到期：%v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	if !deadline.RestartFirstEvent() {
-		t.Fatal("暂停后的重发应能重新起算")
-	}
-	select {
-	case <-fired:
-	case <-time.After(2 * time.Second):
-		t.Fatal("重新起算后应照常到期")
-	}
-	if deadline.stop() == nil {
-		t.Fatal("到期后 stop 应返回首事件超时")
-	}
-	deadline.PauseFirstEvent()
-	if deadline.RestartFirstEvent() {
-		t.Fatal("已触发时不应重新起算")
-	}
-	// 关闭时暂停不改变首事件计时，但照常通知请求上下文退出首事件前的固定期限（回调），重发时照常重新起算空闲计时；停止后不再回调
-	off := newFirstEventDeadline(0, func(error) { t.Fatal("关闭时不应取消") })
-	holds, restarts := 0, 0
-	off.observeHold(func() { holds++ }, func() { restarts++ })
-	if off.holding() {
-		t.Fatal("还没扣住时不应标为扣住")
-	}
-	off.PauseFirstEvent()
-	off.start()
-	if !off.RestartFirstEvent() || holds != 1 || restarts != 1 || !off.holding() {
-		t.Fatalf("关闭时扣住与重发应照常回调：扣住 %d 次、重发 %d 次", holds, restarts)
-	}
-	if off.stop() != nil || !off.RestartFirstEvent() {
-		t.Fatal("关闭时暂停不改变结果")
-	}
-	off.PauseFirstEvent()
-	if holds != 1 || restarts != 1 {
-		t.Fatalf("停止后不应再回调：扣住 %d 次、重发 %d 次", holds, restarts)
-	}
-	// 开启时同样回调
-	on := newFirstEventDeadline(time.Hour, func(error) {})
-	onHolds := 0
-	on.observeHold(func() { onHolds++ }, nil)
-	on.start()
-	on.PauseFirstEvent()
-	if onHolds != 1 || !on.holding() || on.stop() != nil {
-		t.Fatalf("开启时扣住应回调一次：%d", onHolds)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		fired := make(chan error, 1)
+		deadline := newFirstEventDeadline(80*time.Millisecond, func(err error) { fired <- err })
+		deadline.start()
+		deadline.PauseFirstEvent()
+		deadline.start()
+		select {
+		case err := <-fired:
+			t.Fatalf("暂停后不应到期：%v", err)
+		case <-time.After(200 * time.Millisecond):
+		}
+		restartedAt := time.Now()
+		if !deadline.RestartFirstEvent() {
+			t.Fatal("暂停后的重发应能重新起算")
+		}
+		select {
+		case <-fired:
+			if elapsed := time.Since(restartedAt); elapsed != 80*time.Millisecond {
+				t.Fatalf("重新起算后 %s 到期，期望正好 80ms", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("重新起算后应照常到期")
+		}
+		if deadline.stop() == nil {
+			t.Fatal("到期后 stop 应返回首事件超时")
+		}
+		deadline.PauseFirstEvent()
+		if deadline.RestartFirstEvent() {
+			t.Fatal("已触发时不应重新起算")
+		}
+		// 关闭时暂停不改变首事件计时，但照常通知请求上下文退出首事件前的固定期限（回调），重发时照常重新起算空闲计时；停止后不再回调
+		off := newFirstEventDeadline(0, func(error) { t.Fatal("关闭时不应取消") })
+		holds, restarts := 0, 0
+		off.observeHold(func() { holds++ }, func() { restarts++ })
+		if off.holding() {
+			t.Fatal("还没扣住时不应标为扣住")
+		}
+		off.PauseFirstEvent()
+		off.start()
+		if !off.RestartFirstEvent() || holds != 1 || restarts != 1 || !off.holding() {
+			t.Fatalf("关闭时扣住与重发应照常回调：扣住 %d 次、重发 %d 次", holds, restarts)
+		}
+		if off.stop() != nil || !off.RestartFirstEvent() {
+			t.Fatal("关闭时暂停不改变结果")
+		}
+		off.PauseFirstEvent()
+		if holds != 1 || restarts != 1 {
+			t.Fatalf("停止后不应再回调：扣住 %d 次、重发 %d 次", holds, restarts)
+		}
+		// 开启时同样回调
+		on := newFirstEventDeadline(time.Hour, func(error) {})
+		onHolds := 0
+		on.observeHold(func() { onHolds++ }, nil)
+		on.start()
+		on.PauseFirstEvent()
+		if onHolds != 1 || !on.holding() || on.stop() != nil {
+			t.Fatalf("开启时扣住应回调一次：%d", onHolds)
+		}
+	})
 }
 
 // pacedBody 每隔 interval 读出 chunks 的下一段（第一段立即读出）：上游持续输出、过一会儿才出后面的帧；关闭后读取立即结束
@@ -336,24 +344,28 @@ func TestToolHoldOutlivesRequestTimeout(t *testing.T) {
 	}
 }
 
-// TestToolHoldIdleExpires 扣住期间上游连续 REQUEST_TIMEOUT 没有活动：按扣住期间空闲到期，504，请求日志写明阶段；扣住的正文不交出
+// TestToolHoldIdleExpires 扣住期间上游连续 REQUEST_TIMEOUT 没有活动：按扣住期间空闲到期，504，请求日志写明阶段；扣住的正文不交出。
+// 在 synctest 气泡里按假时钟走：首个扣住的流帧与发送在同一假时刻到达，300ms 的期限一定按扣住期间空闲到期，用时由 300ms～3s 收紧为
+// 正好 300ms。原先按墙钟计，发送到首个流帧到达之间停顿超过 300ms 时首事件前期限先到期，进度写成“阶段=首事件前”，CI 上会偶发失败
 func TestToolHoldIdleExpires(t *testing.T) {
-	accounts := switchTestIDs(1)
-	transport := newScriptedTransport(func(string, int, string) *aistudio.RPCResponse {
-		return playgroundResponse(http.StatusOK, newPacedBody(5*time.Second, "[["+toolTestTextFrame("part0"), ","+toolTestCallFrame+"]]"))
+	synctest.Test(t, func(t *testing.T) {
+		accounts := switchTestIDs(1)
+		transport := newScriptedTransport(func(string, int, string) *aistudio.RPCResponse {
+			return playgroundResponse(http.StatusOK, newPacedBody(5*time.Second, "[["+toolTestTextFrame("part0"), ","+toolTestCallFrame+"]]"))
+		})
+		service := toolRegenerationTestService(t, transport, accounts...)
+		service.timeout.Store(int64(300 * time.Millisecond))
+		startedAt := time.Now()
+		recorder := postToolChat(t, service, false)
+		elapsed := time.Since(startedAt)
+		if recorder.Code != http.StatusGatewayTimeout || strings.Contains(recorder.Body.String(), "part0") {
+			t.Fatalf("状态 %d，响应 %s，期望 504 且不交出扣住的正文", recorder.Code, recorder.Body.String())
+		}
+		if elapsed != 300*time.Millisecond {
+			t.Fatalf("用时 %s，期望正好一个空闲期限 300ms 后结束（假时钟）", elapsed)
+		}
+		expectProgress(t, service, "本服务期限截断 | 阶段=扣住期间空闲 | 期限=300ms", "停在=扣住上游事件")
 	})
-	service := toolRegenerationTestService(t, transport, accounts...)
-	service.timeout.Store(int64(300 * time.Millisecond))
-	startedAt := time.Now()
-	recorder := postToolChat(t, service, false)
-	elapsed := time.Since(startedAt)
-	if recorder.Code != http.StatusGatewayTimeout || strings.Contains(recorder.Body.String(), "part0") {
-		t.Fatalf("状态 %d，响应 %s，期望 504 且不交出扣住的正文", recorder.Code, recorder.Body.String())
-	}
-	if elapsed < 300*time.Millisecond || elapsed > 3*time.Second {
-		t.Fatalf("用时 %s，期望约一个空闲期限后结束", elapsed)
-	}
-	expectProgress(t, service, "本服务期限截断 | 阶段=扣住期间空闲 | 期限=300ms", "停在=扣住上游事件")
 }
 
 // TestToolContractNotEgressFailure 工具约束违约与出口无关：不计入出口的其他失败（包一层同样）

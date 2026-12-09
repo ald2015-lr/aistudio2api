@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -71,41 +72,46 @@ func serveAccessLog(t *testing.T, service *trackedService) (int, api.AccessLog) 
 }
 
 // TestGenerationSpeedAfterFirstChunk 请求日志的生成速度只计首个上游分块之后：首个分块之前的等待（排队、准备、同账号重新生成都在这之前）
-// 不算进时长；原来的平均速度（总耗时）照旧写出；只有一个分块时测不出，不写生成速度
+// 不算进时长；原来的平均速度（总耗时）照旧写出；只有一个分块时测不出，不写生成速度。
+// 在 synctest 气泡里按假时钟走：首个分块正好在 400ms、总耗时正好 600ms（首个分块与时长断言收紧为这两个确切值），生成速度正好是平均速度的 3 倍。
+// 原先按墙钟计，首个分块与最后一个分块之间停顿 200ms 以上时首个分块之后的时长不再小于总耗时的一半，“生成速度超过平均速度 2 倍”的检查失败，
+// CI 上会偶发失败
 func TestGenerationSpeedAfterFirstChunk(t *testing.T) {
-	usage := aistudio.Event{Kind: aistudio.EventUsage, Usage: &aistudio.Usage{InputTokens: 10, OutputTokens: 100, TotalTokens: 110}}
-	upstream := &speedService{stallingService: newStallingService(), events: []speedEvent{
-		{wait: 400 * time.Millisecond, event: aistudio.Event{Kind: aistudio.EventText, Text: "a"}},
-		{wait: 200 * time.Millisecond, event: aistudio.Event{Kind: aistudio.EventText, Text: "b"}},
-		{event: usage}, {event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
-	}}
-	service, _ := runningGenerateService(t, upstream, context.Background(), time.Minute, "alice@example.com")
-	status, entry := serveAccessLog(t, service)
-	if status != http.StatusOK {
-		t.Fatalf("status = %d", status)
-	}
-	if entry.FirstOutput < 400*time.Millisecond || entry.FirstOutput >= entry.Latency {
-		t.Fatalf("首个分块 = %s、总耗时 = %s，期望首个分块在 400ms 之后", entry.FirstOutput, entry.Latency)
-	}
-	data := requestLogData(entry)
-	window := (entry.Latency - entry.FirstOutput).Seconds()
-	if data.Usage == nil || data.Usage.GenerationTokensPerSecond != 100/window ||
-		data.Usage.AverageTokensPerSecond != 100/entry.Latency.Seconds() ||
-		data.Usage.GenerationTokensPerSecond <= 2*data.Usage.AverageTokensPerSecond {
-		t.Fatalf("速度 = %+v，期望生成速度只计首个分块之后（约为平均速度的 3 倍）", data.Usage)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		usage := aistudio.Event{Kind: aistudio.EventUsage, Usage: &aistudio.Usage{InputTokens: 10, OutputTokens: 100, TotalTokens: 110}}
+		upstream := &speedService{stallingService: newStallingService(), events: []speedEvent{
+			{wait: 400 * time.Millisecond, event: aistudio.Event{Kind: aistudio.EventText, Text: "a"}},
+			{wait: 200 * time.Millisecond, event: aistudio.Event{Kind: aistudio.EventText, Text: "b"}},
+			{event: usage}, {event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
+		}}
+		service, _ := runningGenerateService(t, upstream, context.Background(), time.Minute, "alice@example.com")
+		status, entry := serveAccessLog(t, service)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d", status)
+		}
+		if entry.FirstOutput != 400*time.Millisecond || entry.Latency != 600*time.Millisecond {
+			t.Fatalf("首个分块 = %s、总耗时 = %s，期望正好 400ms、600ms（假时钟）", entry.FirstOutput, entry.Latency)
+		}
+		data := requestLogData(entry)
+		window := (entry.Latency - entry.FirstOutput).Seconds()
+		if data.Usage == nil || data.Usage.GenerationTokensPerSecond != 100/window ||
+			data.Usage.AverageTokensPerSecond != 100/entry.Latency.Seconds() ||
+			data.Usage.GenerationTokensPerSecond <= 2*data.Usage.AverageTokensPerSecond {
+			t.Fatalf("速度 = %+v，期望生成速度只计首个分块之后（约为平均速度的 3 倍）", data.Usage)
+		}
 
-	// 只有一个分块：测不出生成速度，不写；原来的平均速度照旧
-	single := &speedService{stallingService: newStallingService(), events: []speedEvent{
-		{wait: 100 * time.Millisecond, event: aistudio.Event{Kind: aistudio.EventText, Text: "ab"}},
-		{event: usage}, {event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
-	}}
-	service, _ = runningGenerateService(t, single, context.Background(), time.Minute, "alice@example.com")
-	_, entry = serveAccessLog(t, service)
-	if data := requestLogData(entry); entry.FirstOutput != 0 || data.Usage == nil || data.Usage.GenerationTokensPerSecond != 0 ||
-		data.Usage.AverageTokensPerSecond <= 0 {
-		t.Fatalf("只有一个分块：first_output=%s usage=%+v", entry.FirstOutput, data.Usage)
-	}
+		// 只有一个分块：测不出生成速度，不写；原来的平均速度照旧
+		single := &speedService{stallingService: newStallingService(), events: []speedEvent{
+			{wait: 100 * time.Millisecond, event: aistudio.Event{Kind: aistudio.EventText, Text: "ab"}},
+			{event: usage}, {event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
+		}}
+		service, _ = runningGenerateService(t, single, context.Background(), time.Minute, "alice@example.com")
+		_, entry = serveAccessLog(t, service)
+		if data := requestLogData(entry); entry.FirstOutput != 0 || data.Usage == nil || data.Usage.GenerationTokensPerSecond != 0 ||
+			data.Usage.AverageTokensPerSecond <= 0 {
+			t.Fatalf("只有一个分块：first_output=%s usage=%+v", entry.FirstOutput, data.Usage)
+		}
+	})
 }
 
 // postToolChatLogged 经公开 API 发一次强制调用 Kei_Workflow 的非流式 Chat 请求，返回 HTTP 状态与写出的访问日志

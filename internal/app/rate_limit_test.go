@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -346,57 +347,66 @@ func TestRateWindowFilledLoggedAfterSilentFill(t *testing.T) {
 // TestRateWindowReleaseKeepsQueueOrder 每分钟窗口按时间释放时号池发调度信号，先排队的请求先取得名额：单账号 A、上限 1，
 // R1 在窗口满时排队，R2 在窗口释放后 600ms 到达（这时直接 TryAcquireFor，不看排队序）。R1 在窗口释放时即被唤醒完成，R2 不能抢先，
 // 要等 R1 那次发送的窗口释放。R1 的兜底复查（schedulingRecheck，约每 1s 一次）不落在窗口释放到 R2 到达之间，
-// 没有窗口释放的调度信号时 R1 要等到约 3s 的兜底复查，R2 先完成
+// 没有窗口释放的调度信号时 R1 要等到约 3s 的兜底复查，R2 先完成。
+// 在 synctest 气泡里按假时钟走：窗口正好在 2.2s 释放，R1 在释放的同一假时刻被唤醒完成（用时上限收紧为 0），兜底复查正好在 1s、2s、3s，
+// R2 正好在 R1 那次发送的窗口释放时（再过 2.2s）完成。原先按墙钟计，R1 的上游调用（或窗口释放到 R1 完成之间）停顿约 600ms 以上时
+// “窗口释放后 600ms 内完成”的检查失败，CI 上会偶发失败
 func TestRateWindowReleaseKeepsQueueOrder(t *testing.T) {
-	const window = 2200 * time.Millisecond
-	const r2Arrival = 2800 * time.Millisecond
-	service, upstream := rateTestService(t, []string{partitionNormalA}, 1, 1)
-	ctx, cancel := context.WithTimeout(service.lifecycle, 20*time.Second)
-	defer cancel()
-	if _, err := service.workers.promote(ctx, partitionNormalA, testRuntimeModel); err != nil {
-		t.Fatal(err)
-	}
-	service.pool.SetRateWindowForTest(window)
-	service.pool.SetAccountRateLimit(1)
-	filledAt := time.Now()
-	fillRateWindow(t, service.pool, partitionNormalA, 1)
-	releaseAt := time.Now().Add(window)
-
-	type result struct {
-		id   string
-		at   time.Time
-		text string
-		err  error
-	}
-	done := make(chan result, 2)
-	run := func(id string) {
-		text, err, _ := runScopedPrimaryRequest(t, service, aistudio.PoolScopeNormal, id, "")
-		done <- result{id, time.Now(), text, err}
-	}
-	// R1 立即到达并排队（窗口满），兜底复查约在 1s、2s、3s：窗口约在 2.2s 释放、R2 在 2.8s 到达，其间没有兜底复查
-	go run("req-rate-r1")
-	time.Sleep(time.Until(filledAt.Add(r2Arrival)))
-	go run("req-rate-r2")
-	var order []result
-	for range 2 {
-		select {
-		case got := <-done:
-			if got.err != nil || got.text != "hello" {
-				t.Fatalf("%s text=%q err=%v", got.id, got.text, got.err)
-			}
-			order = append(order, got)
-		case <-time.After(10 * time.Second):
-			t.Fatalf("请求没有全部完成，已完成 %v", order)
+	synctest.Test(t, func(t *testing.T) {
+		const window = 2200 * time.Millisecond
+		const r2Arrival = 2800 * time.Millisecond
+		service, upstream := rateTestService(t, []string{partitionNormalA}, 1, 1)
+		ctx, cancel := context.WithTimeout(service.lifecycle, 20*time.Second)
+		defer cancel()
+		if _, err := service.workers.promote(ctx, partitionNormalA, testRuntimeModel); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if order[0].id != "req-rate-r1" {
-		t.Fatalf("完成顺序 = [%s %s]，期望先排队的 R1 先完成", order[0].id, order[1].id)
-	}
-	// 兜底复查约在窗口释放后 800ms，600ms 内完成说明是窗口释放时唤醒的
-	if late := order[0].at.Sub(releaseAt); late > 600*time.Millisecond {
-		t.Fatalf("R1 在窗口释放后 %s 才完成，期望窗口释放时即被唤醒", late)
-	}
-	if calls := upstream.called(); len(calls) != 2 {
-		t.Fatalf("上游调用 = %v，期望 2 次", calls)
-	}
+		service.pool.SetRateWindowForTest(window)
+		service.pool.SetAccountRateLimit(1)
+		filledAt := time.Now()
+		fillRateWindow(t, service.pool, partitionNormalA, 1)
+		releaseAt := time.Now().Add(window)
+
+		type result struct {
+			id   string
+			at   time.Time
+			text string
+			err  error
+		}
+		done := make(chan result, 2)
+		run := func(id string) {
+			text, err, _ := runScopedPrimaryRequest(t, service, aistudio.PoolScopeNormal, id, "")
+			done <- result{id, time.Now(), text, err}
+		}
+		// R1 立即到达并排队（窗口满），兜底复查约在 1s、2s、3s：窗口约在 2.2s 释放、R2 在 2.8s 到达，其间没有兜底复查
+		go run("req-rate-r1")
+		time.Sleep(time.Until(filledAt.Add(r2Arrival)))
+		go run("req-rate-r2")
+		var order []result
+		for range 2 {
+			select {
+			case got := <-done:
+				if got.err != nil || got.text != "hello" {
+					t.Fatalf("%s text=%q err=%v", got.id, got.text, got.err)
+				}
+				order = append(order, got)
+			case <-time.After(10 * time.Second):
+				t.Fatalf("请求没有全部完成，已完成 %v", order)
+			}
+		}
+		if order[0].id != "req-rate-r1" {
+			t.Fatalf("完成顺序 = [%s %s]，期望先排队的 R1 先完成", order[0].id, order[1].id)
+		}
+		// 兜底复查在窗口释放后 800ms：假时钟下 R1 正好在窗口释放的时刻完成，说明是窗口释放时唤醒的
+		if late := order[0].at.Sub(releaseAt); late != 0 {
+			t.Fatalf("R1 在窗口释放后 %s 才完成，期望窗口释放时即被唤醒", late)
+		}
+		// R2 要等 R1 那次发送（在窗口释放的时刻）的窗口释放
+		if wait := order[1].at.Sub(releaseAt); wait != window {
+			t.Fatalf("R2 在窗口释放后 %s 才完成，期望等 R1 那次发送的窗口释放（%s）", wait, window)
+		}
+		if calls := upstream.called(); len(calls) != 2 {
+			t.Fatalf("上游调用 = %v，期望 2 次", calls)
+		}
+	})
 }

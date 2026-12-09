@@ -341,44 +341,53 @@ func TestReservedWorkerStartFlushesDeferredCookies(t *testing.T) {
 	}
 }
 
-// TestFirstEventDeadlineRestart 首事件计时的重新起算：关闭时总是真；起算后到期前重新起算，从这一刻再给一个完整的超时；已停止或已到期时返回假
+// TestFirstEventDeadlineRestart 首事件计时的重新起算：关闭时总是真；起算后到期前重新起算，从这一刻再给一个完整的超时；已停止或已到期时返回假。
+// 在 synctest 气泡里按假时钟走：重新起算正好在 800ms 计时的 400ms 处，之后 500ms 的“不应到期”窗口一定在重新起算后的 800ms 到期之前结束，
+// 到期时刻收紧为重新起算后正好 800ms。原先按墙钟计，400ms 的 sleep 之后停顿超过约 400ms 时第一次起算已经到期、重新起算返回假，
+// 重新起算到开始等 500ms 之间停顿超过 300ms 时到期落进“不应到期”的窗口，CI 上会偶发失败
 func TestFirstEventDeadlineRestart(t *testing.T) {
-	if !newFirstEventDeadline(0, func(error) {}).RestartFirstEvent() {
-		t.Fatal("关闭时重新起算应返回真")
-	}
-	fired := make(chan error, 1)
-	deadline := newFirstEventDeadline(800*time.Millisecond, func(cause error) { fired <- cause })
-	if deadline.FirstEventWindow() != 800*time.Millisecond {
-		t.Fatalf("FirstEventWindow = %s", deadline.FirstEventWindow())
-	}
-	deadline.start()
-	time.Sleep(400 * time.Millisecond)
-	if !deadline.RestartFirstEvent() {
-		t.Fatal("到期前重新起算应返回真")
-	}
-	select {
-	case <-fired:
-		t.Fatal("重新起算后不应按第一次起算的时刻到期")
-	case <-time.After(500 * time.Millisecond):
-	}
-	select {
-	case cause := <-fired:
-		var timeout *firstEventTimeoutError
-		if !errors.As(cause, &timeout) {
-			t.Fatalf("到期原因 = %v", cause)
+	synctest.Test(t, func(t *testing.T) {
+		if !newFirstEventDeadline(0, func(error) {}).RestartFirstEvent() {
+			t.Fatal("关闭时重新起算应返回真")
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("重新起算后应在一个完整的超时后到期")
-	}
-	if deadline.RestartFirstEvent() || deadline.stop() == nil {
-		t.Fatal("到期后重新起算应返回假，stop 应交出超时错误")
-	}
-	stopped := newFirstEventDeadline(time.Minute, func(error) {})
-	stopped.start()
-	_ = stopped.stop()
-	if stopped.RestartFirstEvent() {
-		t.Fatal("已停止时重新起算应返回假")
-	}
+		fired := make(chan error, 1)
+		deadline := newFirstEventDeadline(800*time.Millisecond, func(cause error) { fired <- cause })
+		if deadline.FirstEventWindow() != 800*time.Millisecond {
+			t.Fatalf("FirstEventWindow = %s", deadline.FirstEventWindow())
+		}
+		deadline.start()
+		time.Sleep(400 * time.Millisecond)
+		restartedAt := time.Now()
+		if !deadline.RestartFirstEvent() {
+			t.Fatal("到期前重新起算应返回真")
+		}
+		select {
+		case <-fired:
+			t.Fatal("重新起算后不应按第一次起算的时刻到期")
+		case <-time.After(500 * time.Millisecond):
+		}
+		select {
+		case cause := <-fired:
+			var timeout *firstEventTimeoutError
+			if !errors.As(cause, &timeout) {
+				t.Fatalf("到期原因 = %v", cause)
+			}
+			if elapsed := time.Since(restartedAt); elapsed != 800*time.Millisecond {
+				t.Fatalf("重新起算后 %s 到期，期望一个完整的超时 800ms", elapsed)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("重新起算后应在一个完整的超时后到期")
+		}
+		if deadline.RestartFirstEvent() || deadline.stop() == nil {
+			t.Fatal("到期后重新起算应返回假，stop 应交出超时错误")
+		}
+		stopped := newFirstEventDeadline(time.Minute, func(error) {})
+		stopped.start()
+		_ = stopped.stop()
+		if stopped.RestartFirstEvent() {
+			t.Fatal("已停止时重新起算应返回假")
+		}
+	})
 }
 
 // TestPromptNonceVariant 换随机后缀：每次换成新的后缀（连续两次也不同），预填充补上的用户消息在后时换的是原来带后缀的那条，
