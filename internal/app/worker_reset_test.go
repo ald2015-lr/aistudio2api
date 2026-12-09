@@ -546,7 +546,10 @@ func TestWorkerResetReturnsWhenSwitchingEnds(t *testing.T) {
 }
 
 // TestWorkerResetFallbackWaitEndsWithRequest 回到原账号等关闭结束时请求超时或被取消：按请求结束的错误结束（errors.Is 的 504/499、
-// cancelled 状态不变），错误写明在等 WAA Worker 恢复；原先丢掉 ctx 错误，按上次的 Code 5 失败对外 502
+// cancelled 状态不变），错误写明在等 WAA Worker 恢复；原先丢掉 ctx 错误，按上次的 Code 5 失败对外 502。
+// 各子测试在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：“timeout”的 1 秒请求期限一定在请求已回到原账号等待之后才到期。
+// 原先按墙钟计，请求开始到回到原账号等待之间（中间只等 50ms 的关闭，例如上游返回 Code 5 之前）一次约 950ms 以上的调度或 GC 停顿
+// 就让请求先超时，进度里没有“回到原账号等待”，CI 上会偶发失败
 func TestWorkerResetFallbackWaitEndsWithRequest(t *testing.T) {
 	for _, test := range []struct {
 		name    string
@@ -560,42 +563,44 @@ func TestWorkerResetFallbackWaitEndsWithRequest(t *testing.T) {
 		{name: "cancel", timeout: 20 * time.Second, cancel: true, want: context.Canceled, outcome: "请求已取消", state: "cancelled"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			upstream := newWorkerFailureService(map[string]int{resetTestAlice: 1})
-			service, _ := workerResetTestService(t, upstream, resetTestAlice, resetTestBob)
-			// bob 不支持该模型：换号找不到账号，回到原账号等待
-			if err := service.pool.SetCatalog(resetTestBob, aistudio.BenefitTierFree, []aistudio.Model{{
-				ID: "other-model", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
-			}}); err != nil {
-				t.Fatal(err)
-			}
-			holder := newSiblingHolder(service.pool)
-			upstream.beforeFail = holder.hold
-			ctx, cancel := context.WithCancel(service.lifecycle)
-			defer cancel()
+			synctest.Test(t, func(t *testing.T) {
+				upstream := newWorkerFailureService(map[string]int{resetTestAlice: 1})
+				service, _ := workerResetTestService(t, upstream, resetTestAlice, resetTestBob)
+				// bob 不支持该模型：换号找不到账号，回到原账号等待
+				if err := service.pool.SetCatalog(resetTestBob, aistudio.BenefitTierFree, []aistudio.Model{{
+					ID: "other-model", Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+				holder := newSiblingHolder(service.pool)
+				upstream.beforeFail = holder.hold
+				ctx, cancel := context.WithCancel(service.lifecycle)
+				defer cancel()
 
-			results := startResetTestRequestWithin(ctx, service, "req-reset-fallback-"+test.name, "", test.timeout)
-			sibling := holder.lease(t)
-			defer func() { _ = sibling.Release() }()
-			if !waitUntil(5*time.Second, func() bool {
-				return progressLogged(service, "换号没有可用账号，回到原账号等待 Worker 恢复后重放")
-			}) {
-				t.Fatal("换号找不到账号时应回到原账号等待")
-			}
-			if test.cancel {
-				cancel()
-			}
-			result := awaitResetTestResult(t, results, 10*time.Second)
-			if !errors.Is(result.err, test.want) || finalRequestState(result.err) != test.state {
-				t.Fatalf("err = %v，期望满足 %v、状态 %s", result.err, test.want, test.state)
-			}
-			if message := result.err.Error(); !strings.HasPrefix(message, "回到原账号等待 ") ||
-				!strings.Contains(message, "后"+test.outcome+"（最后原因=WAA Worker 恢复，上次失败=") ||
-				!strings.Contains(message, "协议错误码 5") {
-				t.Fatalf("错误文案 = %q，期望写明在等 WAA Worker 恢复与上次的失败", message)
-			}
-			if calls := upstream.called(); !slices.Equal(calls, []string{resetTestAlice}) {
-				t.Fatalf("上游调用 = %v，期望请求结束后不再重放", calls)
-			}
+				results := startResetTestRequestWithin(ctx, service, "req-reset-fallback-"+test.name, "", test.timeout)
+				sibling := holder.lease(t)
+				defer func() { _ = sibling.Release() }()
+				if !waitUntil(5*time.Second, func() bool {
+					return progressLogged(service, "换号没有可用账号，回到原账号等待 Worker 恢复后重放")
+				}) {
+					t.Fatal("换号找不到账号时应回到原账号等待")
+				}
+				if test.cancel {
+					cancel()
+				}
+				result := awaitResetTestResult(t, results, 10*time.Second)
+				if !errors.Is(result.err, test.want) || finalRequestState(result.err) != test.state {
+					t.Fatalf("err = %v，期望满足 %v、状态 %s", result.err, test.want, test.state)
+				}
+				if message := result.err.Error(); !strings.HasPrefix(message, "回到原账号等待 ") ||
+					!strings.Contains(message, "后"+test.outcome+"（最后原因=WAA Worker 恢复，上次失败=") ||
+					!strings.Contains(message, "协议错误码 5") {
+					t.Fatalf("错误文案 = %q，期望写明在等 WAA Worker 恢复与上次的失败", message)
+				}
+				if calls := upstream.called(); !slices.Equal(calls, []string{resetTestAlice}) {
+					t.Fatalf("上游调用 = %v，期望请求结束后不再重放", calls)
+				}
+			})
 		})
 	}
 }
@@ -683,7 +688,11 @@ func (service *requestRecordingService) calledBy(requestID string) []string {
 // 要冷启动并占一个 Worker 槽位：分区满（MAX_ACTIVE_WORKERS=2）时固定到它只能等槽位，而空出的槽位已被这次排队为备用账号发起的
 // 扩容占用，那个新 Worker 的空闲并发又被后面排队的请求拿走，请求一直等到超时（发现里 10 次有 5 次 4 秒后 504）。
 // 现在唤醒只是不再排除原账号，按原来的排队位置重新选号，哪个账号先能用就用哪个。
-// recheck-first 持有 resetMu，把关闭结束的通知推迟到请求按号池变化复查、发起扩容之后，固定复现发现里的先后顺序；natural 为自然顺序
+// recheck-first 持有 resetMu，把关闭结束的通知推迟到请求按号池变化复查、发起扩容之后，固定复现发现里的先后顺序；natural 为自然顺序。
+// 各子测试在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：扩容的 300ms 冷启动要到气泡里的协程都阻塞才推进，
+// 原账号关闭结束的通知一定先于扩容出来的 Worker 就绪送到排队的请求（recheck-first 放开 resetMu 靠号池变化触发的复查与扩容，不靠计时）。
+// 原先按墙钟计，后台关闭失败的 Worker 之后、关闭结束的通知送出之前一次 350ms 以上的调度或 GC 停顿就让扩容先就绪、请求用上它，
+// 进度里没有“原账号重新参与选号”，CI 上会偶发失败
 func TestSwitchQueueWakeKeepsUnpinnedSelection(t *testing.T) {
 	const (
 		// standby 为备用账号（没有 Worker），fill-first 下排在最前；failing 为热账号，有其他请求在输出时返回一次 Code 5；
@@ -700,213 +709,243 @@ func TestSwitchQueueWakeKeepsUnpinnedSelection(t *testing.T) {
 		{name: "natural"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			inner := newWorkerFailureService(map[string]int{failing: 1})
-			upstream := &requestRecordingService{
-				workerFailureService: inner, blockID: "req-wake-queued", release: make(chan struct{}),
-				byRequest: make(map[string][]string),
-			}
-			service, closed := workerResetTestService(t, upstream, standby, failing, full)
-			manager := service.workers
-			manager.maxActive.Store(2)
-			manager.warmTarget.Store(2)
-			standbyWorker := manager.accounts[standby]
-			standbyWorker.mu.Lock()
-			standbyWorker.worker = nil
-			standbyWorker.mu.Unlock()
-			standbyWorker.warm.Store(false)
-			// 冷启动 300ms：扩容的 Worker 就绪前原账号的关闭已经结束
-			launches := make(chan string, 8)
-			manager.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
-				select {
-				case launches <- accountID:
-				default:
+			synctest.Test(t, func(t *testing.T) {
+				inner := newWorkerFailureService(map[string]int{failing: 1})
+				upstream := &requestRecordingService{
+					workerFailureService: inner, blockID: "req-wake-queued", release: make(chan struct{}),
+					byRequest: make(map[string][]string),
 				}
-				timer := time.NewTimer(300 * time.Millisecond)
-				defer timer.Stop()
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					return nil, ctx.Err()
+				service, closed := workerResetTestService(t, upstream, standby, failing, full)
+				manager := service.workers
+				manager.maxActive.Store(2)
+				manager.warmTarget.Store(2)
+				standbyWorker := manager.accounts[standby]
+				standbyWorker.mu.Lock()
+				standbyWorker.worker = nil
+				standbyWorker.mu.Unlock()
+				standbyWorker.warm.Store(false)
+				// 冷启动 300ms（假时钟）：扩容的 Worker 就绪前原账号的关闭已经结束
+				launches := make(chan string, 8)
+				manager.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
+					select {
+					case launches <- accountID:
+					default:
+					}
+					timer := time.NewTimer(300 * time.Millisecond)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					worker, _ := aistudio.NewStubWorker(accountID, 0)
+					return worker, nil
 				}
-				worker, _ := aistudio.NewStubWorker(accountID, 0)
-				return worker, nil
-			}
-			releaseFull := []func(){holdLease(t, service.pool, full), holdLease(t, service.pool, full)}
-			defer func() {
-				for _, release := range releaseFull {
-					release()
-				}
-			}()
-			releaseQueued := sync.OnceFunc(func() { close(upstream.release) })
-			defer releaseQueued()
-			holder := newSiblingHolder(service.pool)
-			inner.beforeFail = holder.hold
+				releaseFull := []func(){holdLease(t, service.pool, full), holdLease(t, service.pool, full)}
+				defer func() {
+					for _, release := range releaseFull {
+						release()
+					}
+				}()
+				releaseQueued := sync.OnceFunc(func() { close(upstream.release) })
+				defer releaseQueued()
+				holder := newSiblingHolder(service.pool)
+				inner.beforeFail = holder.hold
 
-			results := startResetTestRequestWithin(service.lifecycle, service, "req-wake", "", 4*time.Second)
-			sibling := holder.lease(t)
-			if !waitUntil(5*time.Second, func() bool {
-				return progressLogged(service, "后台继续关闭失败的 Worker，换号重试") && dispatchWaiters(service) == 1
-			}) {
-				t.Fatalf("换号后应排队（分区已满、full 占满），上游调用 = %v", upstream.calledBy("req-wake"))
-			}
-			// 后到的请求排在它后面：之后扩容出来的 Worker 它也能用
-			queued := startResetTestRequestWithin(service.lifecycle, service, "req-wake-queued", "", 20*time.Second)
-			if !waitUntil(5*time.Second, func() bool { return dispatchWaiters(service) == 2 }) {
-				t.Fatal("后到的请求应同队排队")
-			}
-			if test.holdNotice {
-				manager.resetMu.Lock()
-			}
-			if err := sibling.Release(); err != nil {
+				results := startResetTestRequestWithin(service.lifecycle, service, "req-wake", "", 4*time.Second)
+				sibling := holder.lease(t)
+				if !waitUntil(5*time.Second, func() bool {
+					return progressLogged(service, "后台继续关闭失败的 Worker，换号重试") && dispatchWaiters(service) == 1
+				}) {
+					t.Fatalf("换号后应排队（分区已满、full 占满），上游调用 = %v", upstream.calledBy("req-wake"))
+				}
+				// 后到的请求排在它后面：之后扩容出来的 Worker 它也能用
+				queued := startResetTestRequestWithin(service.lifecycle, service, "req-wake-queued", "", 20*time.Second)
+				if !waitUntil(5*time.Second, func() bool { return dispatchWaiters(service) == 2 }) {
+					t.Fatal("后到的请求应同队排队")
+				}
 				if test.holdNotice {
-					manager.resetMu.Unlock()
+					manager.resetMu.Lock()
 				}
-				t.Fatal(err)
-			}
-			if test.holdNotice {
-				// failing 的 Worker 关闭、分区空出槽位后请求复查并为备用账号发起扩容，之后才放行关闭结束的通知（扩容还没就绪）
-				select {
-				case <-launches:
-					manager.resetMu.Unlock()
-				case <-time.After(5 * time.Second):
-					manager.resetMu.Unlock()
-					t.Fatal("failing 关闭后排队的请求应发起扩容")
+				if err := sibling.Release(); err != nil {
+					if test.holdNotice {
+						manager.resetMu.Unlock()
+					}
+					t.Fatal(err)
 				}
-			}
-			result := awaitResetTestResult(t, results, 10*time.Second)
-			if result.err != nil || result.text != "hello" {
-				t.Fatalf("text=%q err=%v 用时=%s 上游调用=%v，期望不固定到原账号、用先就绪的 Worker 成功",
-					result.text, result.err, result.elapsed, upstream.calledBy("req-wake"))
-			}
-			if calls := upstream.calledBy("req-wake"); test.holdNotice && !slices.Equal(calls, []string{failing, standby}) {
-				t.Fatalf("上游调用 = %v，期望 failing 失败后用扩容出来的 %s", calls, standby)
-			}
-			if !progressLogged(service, "换号排队中原账号的 WAA Worker 已关闭完成，原账号重新参与选号") {
-				t.Fatal("请求进度应写明原账号重新参与选号")
-			}
-			releaseQueued()
-			if other := awaitResetTestResult(t, queued, 10*time.Second); other.err != nil || other.text != "hello" {
-				t.Fatalf("后到的请求 text=%q err=%v，期望成功", other.text, other.err)
-			}
-			if got := closed[failing](); got != 1 {
-				t.Fatalf("failing 的 Worker 关闭 %d 次，期望 1 次", got)
-			}
-			waitResetsSettled(t, manager)
+				if test.holdNotice {
+					// failing 的 Worker 关闭、分区空出槽位后请求复查并为备用账号发起扩容，之后才放行关闭结束的通知（扩容还没就绪）
+					select {
+					case <-launches:
+						manager.resetMu.Unlock()
+					case <-time.After(5 * time.Second):
+						manager.resetMu.Unlock()
+						t.Fatal("failing 关闭后排队的请求应发起扩容")
+					}
+				}
+				result := awaitResetTestResult(t, results, 10*time.Second)
+				if result.err != nil || result.text != "hello" {
+					t.Fatalf("text=%q err=%v 用时=%s 上游调用=%v，期望不固定到原账号、用先就绪的 Worker 成功",
+						result.text, result.err, result.elapsed, upstream.calledBy("req-wake"))
+				}
+				if calls := upstream.calledBy("req-wake"); test.holdNotice && !slices.Equal(calls, []string{failing, standby}) {
+					t.Fatalf("上游调用 = %v，期望 failing 失败后用扩容出来的 %s", calls, standby)
+				}
+				if !progressLogged(service, "换号排队中原账号的 WAA Worker 已关闭完成，原账号重新参与选号") {
+					t.Fatal("请求进度应写明原账号重新参与选号")
+				}
+				releaseQueued()
+				if other := awaitResetTestResult(t, queued, 10*time.Second); other.err != nil || other.text != "hello" {
+					t.Fatalf("后到的请求 text=%q err=%v，期望成功", other.text, other.err)
+				}
+				if got := closed[failing](); got != 1 {
+					t.Fatalf("failing 的 Worker 关闭 %d 次，期望 1 次", got)
+				}
+				waitResetsSettled(t, manager)
+			})
 		})
 	}
 }
 
 // TestPrimaryBudgetLimitsWorkerResetWait 主用模型的请求带排队预算：等待关闭最多 1 秒且不超过剩余预算的四分之一，
-// 不在等关闭上用完预算（用完后只接受立即可用的账号，否则按 429 结束）
+// 不在等关闭上用完预算（用完后只接受立即可用的账号，否则按 429 结束）。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：1 秒的预算到算等待时一点没少，等关闭正好是四分之一 250ms，
+// 请求用时由不超过 1 秒收紧为 250ms。原先按墙钟计，算等待之前的停顿吃掉预算、之后的停顿计入用时：等待之前一次 1 秒、
+// 之后一次约 750ms 以上的调度或 GC 停顿就让用时超过 1 秒，CI 上会偶发失败
 func TestPrimaryBudgetLimitsWorkerResetWait(t *testing.T) {
-	upstream := newWorkerFailureService(map[string]int{resetTestAlice: 1})
-	service, _ := workerResetTestService(t, upstream, resetTestAlice, resetTestBob)
-	setWorkerResetWait(service, 5*time.Second)
-	service.setPrimaryModels([]string{testRuntimeModel}, time.Second)
-	holder := newSiblingHolder(service.pool)
-	upstream.beforeFail = holder.hold
+	synctest.Test(t, func(t *testing.T) {
+		upstream := newWorkerFailureService(map[string]int{resetTestAlice: 1})
+		service, _ := workerResetTestService(t, upstream, resetTestAlice, resetTestBob)
+		setWorkerResetWait(service, 5*time.Second)
+		service.setPrimaryModels([]string{testRuntimeModel}, time.Second)
+		holder := newSiblingHolder(service.pool)
+		upstream.beforeFail = holder.hold
 
-	result := awaitResetTestResult(t, startResetTestRequest(service.lifecycle, service, "req-reset-primary", ""), 10*time.Second)
-	sibling := holder.lease(t)
-	defer func() { _ = sibling.Release() }()
-	if result.err != nil || result.text != "hello" {
-		t.Fatalf("text=%q err=%v，期望换号后成功", result.text, result.err)
-	}
-	if result.elapsed > time.Second {
-		t.Fatalf("请求用时 %s，期望按剩余预算的四分之一等待（约 250ms）后换号", result.elapsed)
-	}
-	if calls := upstream.called(); !slices.Equal(calls, []string{resetTestAlice, resetTestBob}) {
-		t.Fatalf("上游调用 = %v，期望 alice 失败后换到 bob", calls)
-	}
+		result := awaitResetTestResult(t, startResetTestRequest(service.lifecycle, service, "req-reset-primary", ""), 10*time.Second)
+		sibling := holder.lease(t)
+		defer func() { _ = sibling.Release() }()
+		if result.err != nil || result.text != "hello" {
+			t.Fatalf("text=%q err=%v，期望换号后成功", result.text, result.err)
+		}
+		if result.elapsed != 250*time.Millisecond {
+			t.Fatalf("请求用时 %s，期望按剩余预算的四分之一等待（250ms）后换号", result.elapsed)
+		}
+		if calls := upstream.called(); !slices.Equal(calls, []string{resetTestAlice, resetTestBob}) {
+			t.Fatalf("上游调用 = %v，期望 alice 失败后换到 bob", calls)
+		}
+	})
 }
 
-// TestWorkerResetWaitFor 等待上限：默认 2 秒，可改为 0（不等待）；主用模型最多 1 秒且不超过剩余预算的四分之一，预算用完时不等待
+// TestWorkerResetWaitFor 等待上限：默认 2 秒，可改为 0（不等待）；主用模型最多 1 秒且不超过剩余预算的四分之一，预算用完时不等待。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：建好 800ms 的预算到算等待之间假时钟不动，剩余预算正好 800ms，
+// 等待由 [150ms, 200ms] 收紧为正好 200ms。原先按墙钟计，这两步之间一次 200ms 以上的调度或 GC 停顿就让等待不到 150ms
+// （350ms 的停顿得到 112ms），CI 上会偶发失败
 func TestWorkerResetWaitFor(t *testing.T) {
-	service := &trackedService{}
-	if got := service.workerResetWaitFor(nil); got != defaultWorkerResetWait {
-		t.Fatalf("默认等待 = %s，期望 %s", got, defaultWorkerResetWait)
-	}
-	setWorkerResetWait(service, 0)
-	if got := service.workerResetWaitFor(nil); got != 0 {
-		t.Fatalf("设为 0 时等待 = %s，期望不等待", got)
-	}
-	service.resetWait.Store(nil)
-	long := &leaseWaitBudget{limit: 20 * time.Second, startedAt: time.Now()}
-	if got := service.workerResetWaitFor(long); got != primaryWorkerResetWait {
-		t.Fatalf("预算充足时等待 = %s，期望 %s", got, primaryWorkerResetWait)
-	}
-	short := &leaseWaitBudget{limit: 800 * time.Millisecond, startedAt: time.Now()}
-	if got := service.workerResetWaitFor(short); got > 200*time.Millisecond || got < 150*time.Millisecond {
-		t.Fatalf("剩余预算 800ms 时等待 = %s，期望约 200ms", got)
-	}
-	expired := &leaseWaitBudget{limit: time.Second, startedAt: time.Now().Add(-2 * time.Second)}
-	if got := service.workerResetWaitFor(expired); got != 0 {
-		t.Fatalf("预算用完时等待 = %s，期望不等待", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		service := &trackedService{}
+		if got := service.workerResetWaitFor(nil); got != defaultWorkerResetWait {
+			t.Fatalf("默认等待 = %s，期望 %s", got, defaultWorkerResetWait)
+		}
+		setWorkerResetWait(service, 0)
+		if got := service.workerResetWaitFor(nil); got != 0 {
+			t.Fatalf("设为 0 时等待 = %s，期望不等待", got)
+		}
+		service.resetWait.Store(nil)
+		long := &leaseWaitBudget{limit: 20 * time.Second, startedAt: time.Now()}
+		if got := service.workerResetWaitFor(long); got != primaryWorkerResetWait {
+			t.Fatalf("预算充足时等待 = %s，期望 %s", got, primaryWorkerResetWait)
+		}
+		short := &leaseWaitBudget{limit: 800 * time.Millisecond, startedAt: time.Now()}
+		if got := service.workerResetWaitFor(short); got != 200*time.Millisecond {
+			t.Fatalf("剩余预算 800ms 时等待 = %s，期望 200ms", got)
+		}
+		expired := &leaseWaitBudget{limit: time.Second, startedAt: time.Now().Add(-2 * time.Second)}
+		if got := service.workerResetWaitFor(expired); got != 0 {
+			t.Fatalf("预算用完时等待 = %s，期望不等待", got)
+		}
+	})
 }
 
 // TestWorkerResetWakeWait 换号排队时原账号关闭结束的唤醒：结束且能重放时返回 errWorkerResetReady（已结束时不再等待），
-// 结束但不能重放时按一次调度信号返回 nil；唤醒经派生的等待上下文，请求上下文不取消，请求超时时仍返回 context.DeadlineExceeded
+// 结束但不能重放时按一次调度信号返回 nil；唤醒经派生的等待上下文，请求上下文不取消，请求超时时仍返回 context.DeadlineExceeded。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：50ms 的 AfterFunc 与请求期限要到 wakeWait 已在等待才到，
+// 三段“等待中”一定走等待中的分支，用时都正好 50ms（新加的断言，确认测到的是等待中的唤醒）。原先按墙钟计，排上 AfterFunc 到调用 wakeWait
+// 之间一次 50ms 以上的调度或 GC 停顿就让关闭先结束：能重放的一段改走“已结束”的分支照样通过（没测到等待中的唤醒），
+// 后台放弃的一段原样调用 blockingWait、等一个不会取消的上下文，测试挂到包的超时，CI 上会偶发失败
 func TestWorkerResetWakeWait(t *testing.T) {
-	blockingWait := func(ctx context.Context) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	waitCalled := false
-	signalWait := func(context.Context) error {
-		waitCalled = true
-		return nil
-	}
+	synctest.Test(t, func(t *testing.T) {
+		blockingWait := func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		waitCalled := false
+		signalWait := func(context.Context) error {
+			waitCalled = true
+			return nil
+		}
 
-	// 没有要等的原账号：只是原来的等待
-	var none *workerReset
-	if err := none.wakeWait(context.Background(), signalWait); err != nil || !waitCalled {
-		t.Fatalf("pending 为 nil 时 err=%v waitCalled=%v，期望原样等待", err, waitCalled)
-	}
-	base := context.Background()
-	if withWorkerResetWake(base, nil) != base || workerResetWakeFromContext(base) != nil {
-		t.Fatal("没有原账号时选号上下文应原样返回")
-	}
+		// 没有要等的原账号：只是原来的等待
+		var none *workerReset
+		if err := none.wakeWait(context.Background(), signalWait); err != nil || !waitCalled {
+			t.Fatalf("pending 为 nil 时 err=%v waitCalled=%v，期望原样等待", err, waitCalled)
+		}
+		base := context.Background()
+		if withWorkerResetWake(base, nil) != base || workerResetWakeFromContext(base) != nil {
+			t.Fatal("没有原账号时选号上下文应原样返回")
+		}
 
-	// 已经结束：能重放时不再等待，不能重放时照常等待、也不放进选号上下文
-	waitCalled = false
-	if err := finishedWorkerReset(true, false, nil).wakeWait(base, signalWait); !errors.Is(err, errWorkerResetReady) || waitCalled {
-		t.Fatalf("已结束且能重放时 err=%v waitCalled=%v，期望不等待直接返回 errWorkerResetReady", err, waitCalled)
-	}
-	expired := finishedWorkerReset(false, true, nil)
-	if err := expired.wakeWait(base, signalWait); err != nil || !waitCalled {
-		t.Fatalf("已结束但不能重放时 err=%v waitCalled=%v，期望照常等待", err, waitCalled)
-	}
-	if withWorkerResetWake(base, expired) != base {
-		t.Fatal("不能重放的关闭不应放进选号上下文")
-	}
+		// 已经结束：能重放时不再等待，不能重放时照常等待、也不放进选号上下文
+		waitCalled = false
+		if err := finishedWorkerReset(true, false, nil).wakeWait(base, signalWait); !errors.Is(err, errWorkerResetReady) || waitCalled {
+			t.Fatalf("已结束且能重放时 err=%v waitCalled=%v，期望不等待直接返回 errWorkerResetReady", err, waitCalled)
+		}
+		expired := finishedWorkerReset(false, true, nil)
+		if err := expired.wakeWait(base, signalWait); err != nil || !waitCalled {
+			t.Fatalf("已结束但不能重放时 err=%v waitCalled=%v，期望照常等待", err, waitCalled)
+		}
+		if withWorkerResetWake(base, expired) != base {
+			t.Fatal("不能重放的关闭不应放进选号上下文")
+		}
 
-	// 等待中结束且能重放：提前返回 errWorkerResetReady，请求上下文不受影响
-	ctx, cancel := context.WithCancel(base)
-	defer cancel()
-	pending := &workerReset{done: make(chan struct{})}
-	if workerResetWakeFromContext(withWorkerResetWake(ctx, pending)) != pending {
-		t.Fatal("还没结束的关闭应放进选号上下文")
-	}
-	time.AfterFunc(50*time.Millisecond, func() { pending.reset = true; close(pending.done) })
-	if err := pending.wakeWait(ctx, blockingWait); !errors.Is(err, errWorkerResetReady) || ctx.Err() != nil {
-		t.Fatalf("等待中关闭完成时 err=%v ctx.Err=%v，期望 errWorkerResetReady 且请求上下文不取消", err, ctx.Err())
-	}
+		// 等待中结束且能重放：提前返回 errWorkerResetReady，请求上下文不受影响
+		ctx, cancel := context.WithCancel(base)
+		defer cancel()
+		pending := &workerReset{done: make(chan struct{})}
+		if workerResetWakeFromContext(withWorkerResetWake(ctx, pending)) != pending {
+			t.Fatal("还没结束的关闭应放进选号上下文")
+		}
+		startedAt := time.Now()
+		time.AfterFunc(50*time.Millisecond, func() { pending.reset = true; close(pending.done) })
+		if err := pending.wakeWait(ctx, blockingWait); !errors.Is(err, errWorkerResetReady) || ctx.Err() != nil {
+			t.Fatalf("等待中关闭完成时 err=%v ctx.Err=%v，期望 errWorkerResetReady 且请求上下文不取消", err, ctx.Err())
+		}
+		if elapsed := time.Since(startedAt); elapsed != 50*time.Millisecond {
+			t.Fatalf("等待中关闭完成时用时 %s，期望等到 50ms 后关闭完成才返回", elapsed)
+		}
 
-	// 等待中结束但后台放弃：按一次调度信号返回 nil，调用方复查候选
-	gaveUp := &workerReset{done: make(chan struct{})}
-	time.AfterFunc(50*time.Millisecond, func() { gaveUp.expired = true; close(gaveUp.done) })
-	if err := gaveUp.wakeWait(ctx, blockingWait); err != nil {
-		t.Fatalf("等待中后台放弃时 err=%v，期望 nil（复查候选）", err)
-	}
+		// 等待中结束但后台放弃：按一次调度信号返回 nil，调用方复查候选
+		gaveUp := &workerReset{done: make(chan struct{})}
+		startedAt = time.Now()
+		time.AfterFunc(50*time.Millisecond, func() { gaveUp.expired = true; close(gaveUp.done) })
+		if err := gaveUp.wakeWait(ctx, blockingWait); err != nil {
+			t.Fatalf("等待中后台放弃时 err=%v，期望 nil（复查候选）", err)
+		}
+		if elapsed := time.Since(startedAt); elapsed != 50*time.Millisecond {
+			t.Fatalf("等待中后台放弃时用时 %s，期望等到 50ms 后放弃才返回", elapsed)
+		}
 
-	// 请求在等待中超时：返回请求的 ctx 错误
-	timeout, cancelTimeout := context.WithTimeout(base, 50*time.Millisecond)
-	defer cancelTimeout()
-	open := &workerReset{done: make(chan struct{})}
-	if err := open.wakeWait(timeout, blockingWait); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("请求超时时 err=%v，期望 context.DeadlineExceeded", err)
-	}
+		// 请求在等待中超时：返回请求的 ctx 错误
+		startedAt = time.Now()
+		timeout, cancelTimeout := context.WithTimeout(base, 50*time.Millisecond)
+		defer cancelTimeout()
+		open := &workerReset{done: make(chan struct{})}
+		if err := open.wakeWait(timeout, blockingWait); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("请求超时时 err=%v，期望 context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(startedAt); elapsed != 50*time.Millisecond {
+			t.Fatalf("请求超时时用时 %s，期望等到 50ms 的请求期限", elapsed)
+		}
+	})
 }
 
 // TestConcurrentWorkerFailuresResetOnce 同一 Worker 版本上并发失败的请求共用一次后台关闭：Worker 只关闭一次、版本只加一，两个请求都重放成功
@@ -996,39 +1035,43 @@ func TestQueuedRequestNotLeasedBeforeWorkerReset(t *testing.T) {
 }
 
 // TestCanceledRequestSchedulesResetWithoutWaiting 失败时请求已经取消：只登记后台关闭、不等待（固定账号也不等），请求立即结束；
-// 原先请求取消后完全不恢复，坏掉的 Worker 留到下一个请求再失败一次
+// 原先请求取消后完全不恢复，坏掉的 Worker 留到下一个请求再失败一次。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：“不等关闭就结束”是请求用时为 0（由不超过 1 秒收紧）。
+// 原先按墙钟计，请求路径上（取消之后、登记后台关闭前后）一次 1 秒的调度或 GC 停顿就超过上限，CI 上会偶发失败
 func TestCanceledRequestSchedulesResetWithoutWaiting(t *testing.T) {
-	upstream := newWorkerFailureService(map[string]int{resetTestAlice: 1})
-	service, closed := workerResetTestService(t, upstream, resetTestAlice, resetTestBob)
-	holder := newSiblingHolder(service.pool)
-	ctx, cancel := context.WithCancel(service.lifecycle)
-	defer cancel()
-	upstream.beforeFail = func(accountID string) {
-		holder.hold(accountID)
-		cancel()
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := newWorkerFailureService(map[string]int{resetTestAlice: 1})
+		service, closed := workerResetTestService(t, upstream, resetTestAlice, resetTestBob)
+		holder := newSiblingHolder(service.pool)
+		ctx, cancel := context.WithCancel(service.lifecycle)
+		defer cancel()
+		upstream.beforeFail = func(accountID string) {
+			holder.hold(accountID)
+			cancel()
+		}
 
-	result := awaitResetTestResult(t, startResetTestRequest(ctx, service, "req-reset-canceled", resetTestAlice), 5*time.Second)
-	sibling := holder.lease(t)
-	if result.err == nil {
-		t.Fatal("取消的请求应以错误结束")
-	}
-	if result.elapsed > time.Second {
-		t.Fatalf("请求用时 %s，期望不等关闭就结束", result.elapsed)
-	}
-	if calls := upstream.called(); !slices.Equal(calls, []string{resetTestAlice}) {
-		t.Fatalf("上游调用 = %v，期望取消后不重放", calls)
-	}
-	if pendingResets(service.workers) != 1 {
-		t.Fatal("请求取消时仍应登记后台关闭")
-	}
-	if err := sibling.Release(); err != nil {
-		t.Fatal(err)
-	}
-	waitResetsSettled(t, service.workers)
-	if got := closed[resetTestAlice](); got != 1 {
-		t.Fatalf("Worker 关闭 %d 次，期望 1 次", got)
-	}
+		result := awaitResetTestResult(t, startResetTestRequest(ctx, service, "req-reset-canceled", resetTestAlice), 5*time.Second)
+		sibling := holder.lease(t)
+		if result.err == nil {
+			t.Fatal("取消的请求应以错误结束")
+		}
+		if result.elapsed != 0 {
+			t.Fatalf("请求用时 %s，期望不等关闭就结束", result.elapsed)
+		}
+		if calls := upstream.called(); !slices.Equal(calls, []string{resetTestAlice}) {
+			t.Fatalf("上游调用 = %v，期望取消后不重放", calls)
+		}
+		if pendingResets(service.workers) != 1 {
+			t.Fatal("请求取消时仍应登记后台关闭")
+		}
+		if err := sibling.Release(); err != nil {
+			t.Fatal(err)
+		}
+		waitResetsSettled(t, service.workers)
+		if got := closed[resetTestAlice](); got != 1 {
+			t.Fatalf("Worker 关闭 %d 次，期望 1 次", got)
+		}
+	})
 }
 
 // TestWorkerResetCloseErrorSwitchesAccount 不固定账号的请求遇到关闭失败（浏览器关不掉）时换号，不按关闭的错误结束请求
@@ -1435,179 +1478,199 @@ func newBidiSwitchTest(t *testing.T, accountIDs ...string) (*bidiSwitchService, 
 }
 
 // TestBidiRecoverySwitchesAccount 不固定账号的 Live 会话遇到 Code 5、同账号有长流一直占着租约时，只等不固定账号的等待上限（这里 50ms），
-// 等不到返回未恢复、换到另一个账号，不挂到长流结束；长流结束后后台关闭照常完成
+// 等不到返回未恢复、换到另一个账号，不挂到长流结束；长流结束后后台关闭照常完成。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：用时正好是等待上限 50ms（由不超过 1 秒收紧）。原先按墙钟计，
+// 假上游计时的这段里（恢复回调前后）一次约 950ms 以上的调度或 GC 停顿就超过上限，CI 上会偶发失败
 func TestBidiRecoverySwitchesAccount(t *testing.T) {
-	upstream, service, closed, release := newBidiSwitchTest(t, resetTestAlice, resetTestBob)
-	defer release()
-	go func() { _, _ = service.OpenBidi(service.lifecycle, aistudio.BidiRequest{Model: testRuntimeModel}) }()
-	var result bidiSwitchResult
-	select {
-	case result = <-upstream.result:
-	case <-time.After(5 * time.Second):
-		t.Fatal("同账号有长流时 Live 会话建立一直在等关闭，没有换号")
-	}
-	if result.accountID != resetTestBob || len(result.recoveries) != 1 || result.recoveries[0].recovered || result.recoveries[0].err != nil {
-		t.Fatalf("结果 = %+v，期望 alice 未恢复后换到 bob", result)
-	}
-	if result.elapsed > time.Second {
-		t.Fatalf("用时 %s，期望在不固定账号的等待上限附近换号", result.elapsed)
-	}
-	release()
-	waitResetsSettled(t, service.workers)
-	if got := closed[resetTestAlice](); got != 1 {
-		t.Fatalf("alice 的 Worker 关闭 %d 次，期望长流结束后关闭 1 次", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream, service, closed, release := newBidiSwitchTest(t, resetTestAlice, resetTestBob)
+		defer release()
+		go func() { _, _ = service.OpenBidi(service.lifecycle, aistudio.BidiRequest{Model: testRuntimeModel}) }()
+		var result bidiSwitchResult
+		select {
+		case result = <-upstream.result:
+		case <-time.After(5 * time.Second):
+			t.Fatal("同账号有长流时 Live 会话建立一直在等关闭，没有换号")
+		}
+		if result.accountID != resetTestBob || len(result.recoveries) != 1 || result.recoveries[0].recovered || result.recoveries[0].err != nil {
+			t.Fatalf("结果 = %+v，期望 alice 未恢复后换到 bob", result)
+		}
+		if result.elapsed != 50*time.Millisecond {
+			t.Fatalf("用时 %s，期望等满不固定账号的等待上限 50ms 后换号", result.elapsed)
+		}
+		release()
+		waitResetsSettled(t, service.workers)
+		if got := closed[resetTestAlice](); got != 1 {
+			t.Fatalf("alice 的 Worker 关闭 %d 次，期望长流结束后关闭 1 次", got)
+		}
+	})
 }
 
 // TestBidiPinnedRecoveryBounded 固定账号（或只剩这个账号）的 Live 会话不能换号：最多等 REQUEST_TIMEOUT，到期按号池暂时不可用（503）结束，
-// 不因为 Live 没有期限而一直挂到同账号的长流结束；后台关闭照常继续
+// 不因为 Live 没有期限而一直挂到同账号的长流结束；后台关闭照常继续。
+// 各子测试在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：用时正好是 REQUEST_TIMEOUT 300ms（由 [250ms, 1.3s] 收紧）。
+// 原先按墙钟计有两个窗口：假上游不取租约、不经选号观察者，同为 300ms 的建立期限要到恢复回调才解除，OpenBidi 进入到调用恢复回调之间
+// 一次 300ms 以上的停顿就让期限先到、恢复回调按请求已结束返回未恢复（350ms 的停顿就失败）；等满 300ms 之后一次约 1 秒的停顿
+// 让用时超过 1.3s。CI 上会偶发失败
 func TestBidiPinnedRecoveryBounded(t *testing.T) {
 	for _, pinned := range []bool{true, false} {
 		name := map[bool]string{true: "固定账号", false: "只剩这个账号"}[pinned]
 		t.Run(name, func(t *testing.T) {
-			upstream, service, closed, release := newBidiSwitchTest(t, resetTestAlice)
-			defer release()
-			const limit = 300 * time.Millisecond
-			service.timeout.Store(int64(limit))
-			request := aistudio.BidiRequest{Model: testRuntimeModel}
-			if pinned {
-				request.AccountID = resetTestAlice
-			}
-			go func() { _, _ = service.OpenBidi(service.lifecycle, request) }()
-			var result bidiSwitchResult
-			select {
-			case result = <-upstream.result:
-			case <-time.After(5 * time.Second):
-				t.Fatal("Live 会话建立一直在等关闭")
-			}
-			var notReady *aistudio.AccountsNotReadyError
-			if len(result.recoveries) != 1 || result.recoveries[0].recovered || !errors.As(result.recoveries[0].err, &notReady) {
-				t.Fatalf("结果 = %+v，期望等满上限后返回号池暂时不可用", result)
-			}
-			if result.elapsed < limit-50*time.Millisecond || result.elapsed > limit+time.Second {
-				t.Fatalf("用时 %s，期望约 REQUEST_TIMEOUT %s", result.elapsed, limit)
-			}
-			release()
-			waitResetsSettled(t, service.workers)
-			if got := closed[resetTestAlice](); got != 1 {
-				t.Fatalf("alice 的 Worker 关闭 %d 次，期望 1 次", got)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				upstream, service, closed, release := newBidiSwitchTest(t, resetTestAlice)
+				defer release()
+				const limit = 300 * time.Millisecond
+				service.timeout.Store(int64(limit))
+				request := aistudio.BidiRequest{Model: testRuntimeModel}
+				if pinned {
+					request.AccountID = resetTestAlice
+				}
+				go func() { _, _ = service.OpenBidi(service.lifecycle, request) }()
+				var result bidiSwitchResult
+				select {
+				case result = <-upstream.result:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Live 会话建立一直在等关闭")
+				}
+				var notReady *aistudio.AccountsNotReadyError
+				if len(result.recoveries) != 1 || result.recoveries[0].recovered || !errors.As(result.recoveries[0].err, &notReady) {
+					t.Fatalf("结果 = %+v，期望等满上限后返回号池暂时不可用", result)
+				}
+				if result.elapsed != limit {
+					t.Fatalf("用时 %s，期望等满 REQUEST_TIMEOUT %s", result.elapsed, limit)
+				}
+				release()
+				waitResetsSettled(t, service.workers)
+				if got := closed[resetTestAlice](); got != 1 {
+					t.Fatalf("alice 的 Worker 关闭 %d 次，期望 1 次", got)
+				}
+			})
 		})
 	}
 }
 
 // TestBidiPinnedRetryBounded 固定账号（指定账户、会话绑定，或只剩这个账号）的 Live 会话等满 REQUEST_TIMEOUT 得到 503 后，
 // 客户端按同一账号重试：后台关闭仍登记着独占等待（同账号的长流还在输出），重试同样最多等 REQUEST_TIMEOUT 后以 503 结束，
-// 不进入没有期限的取租约、挂到长流结束；长流结束、关闭完成后重试照常进入上游
+// 不进入没有期限的取租约、挂到长流结束；长流结束、关闭完成后重试照常进入上游。
+// 各子测试在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：重试用时正好是 REQUEST_TIMEOUT 300ms（由 [250ms, 1.3s] 收紧）。
+// 原先按墙钟计有两个窗口：假上游经 pool.AcquireFor 取租约、不经选号观察者，同为 300ms 的建立期限要到恢复回调才解除，进入上游的
+// 两次 OpenBidi（第一次与关闭完成后那次）里调用恢复回调之前一次 300ms 以上的停顿就让期限先到、恢复回调按请求已结束返回未恢复
+// （350ms 的停顿就失败）；重试计时的这段里一次约 1 秒的停顿让用时超过 1.3s。CI 上会偶发失败
 func TestBidiPinnedRetryBounded(t *testing.T) {
 	const sessionToken = "bidi-session-reset-test"
 	for _, mode := range []string{"指定账户", "会话绑定", "只剩这个账号"} {
 		t.Run(mode, func(t *testing.T) {
-			accountIDs := []string{resetTestAlice}
-			if mode == "会话绑定" {
-				accountIDs = append(accountIDs, resetTestBob)
-			}
-			upstream, service, closed, release := newBidiSwitchTest(t, accountIDs...)
-			defer release()
-			upstream.pool = service.pool
-			const limit = 300 * time.Millisecond
-			service.timeout.Store(int64(limit))
-			request := aistudio.BidiRequest{Model: testRuntimeModel}
-			switch mode {
-			case "指定账户":
-				request.AccountID = resetTestAlice
-			case "会话绑定":
-				// 会话绑定在 alice 上：候选有 bob，但只能用 alice
-				lease, err := service.pool.AcquireFor(context.Background(), aistudio.AccountSelection{AccountID: resetTestAlice})
-				if err != nil {
-					t.Fatal(err)
+			synctest.Test(t, func(t *testing.T) {
+				accountIDs := []string{resetTestAlice}
+				if mode == "会话绑定" {
+					accountIDs = append(accountIDs, resetTestBob)
 				}
-				if err := lease.BindResource(sessionToken, "bidi-session"); err != nil {
-					t.Fatal(err)
+				upstream, service, closed, release := newBidiSwitchTest(t, accountIDs...)
+				defer release()
+				upstream.pool = service.pool
+				const limit = 300 * time.Millisecond
+				service.timeout.Store(int64(limit))
+				request := aistudio.BidiRequest{Model: testRuntimeModel}
+				switch mode {
+				case "指定账户":
+					request.AccountID = resetTestAlice
+				case "会话绑定":
+					// 会话绑定在 alice 上：候选有 bob，但只能用 alice
+					lease, err := service.pool.AcquireFor(context.Background(), aistudio.AccountSelection{AccountID: resetTestAlice})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := lease.BindResource(sessionToken, "bidi-session"); err != nil {
+						t.Fatal(err)
+					}
+					_ = lease.Release()
+					request.SessionToken = sessionToken
 				}
-				_ = lease.Release()
-				request.SessionToken = sessionToken
-			}
-			var notReady *aistudio.AccountsNotReadyError
-			go func() { _, _ = service.OpenBidi(service.lifecycle, request) }()
-			select {
-			case result := <-upstream.result:
-				if len(result.recoveries) != 1 || !errors.As(result.recoveries[0].err, &notReady) {
-					t.Fatalf("第一次结果 = %+v，期望等满上限后返回号池暂时不可用", result)
+				var notReady *aistudio.AccountsNotReadyError
+				go func() { _, _ = service.OpenBidi(service.lifecycle, request) }()
+				select {
+				case result := <-upstream.result:
+					if len(result.recoveries) != 1 || !errors.As(result.recoveries[0].err, &notReady) {
+						t.Fatalf("第一次结果 = %+v，期望等满上限后返回号池暂时不可用", result)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("第一次 Live 会话建立一直在等关闭")
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("第一次 Live 会话建立一直在等关闭")
-			}
-			ctx, cancel := context.WithTimeout(service.lifecycle, 3*time.Second)
-			defer cancel()
-			startedAt := time.Now()
-			_, err := service.OpenBidi(ctx, request)
-			elapsed := time.Since(startedAt)
-			if !errors.As(err, &notReady) || ctx.Err() != nil {
-				t.Fatalf("重试 %s 后 err=%v，期望在 REQUEST_TIMEOUT 内以号池暂时不可用（503）结束", elapsed, err)
-			}
-			if elapsed < limit-50*time.Millisecond || elapsed > limit+time.Second {
-				t.Fatalf("重试用时 %s，期望约 REQUEST_TIMEOUT %s", elapsed, limit)
-			}
-			select {
-			case result := <-upstream.result:
-				t.Fatalf("关闭没有结束时重试不应进入上游取租约: %+v", result)
-			default:
-			}
-			release()
-			waitResetsSettled(t, service.workers)
-			if got := closed[resetTestAlice](); got != 1 {
-				t.Fatalf("alice 的 Worker 关闭 %d 次，期望 1 次", got)
-			}
-			go func() { _, _ = service.OpenBidi(service.lifecycle, request) }()
-			select {
-			case result := <-upstream.result:
-				if len(result.recoveries) != 1 || !result.recoveries[0].recovered || result.recoveries[0].err != nil {
-					t.Fatalf("关闭完成后的重试结果 = %+v，期望 Worker 已重建、可以重放", result)
+				ctx, cancel := context.WithTimeout(service.lifecycle, 3*time.Second)
+				defer cancel()
+				startedAt := time.Now()
+				_, err := service.OpenBidi(ctx, request)
+				elapsed := time.Since(startedAt)
+				if !errors.As(err, &notReady) || ctx.Err() != nil {
+					t.Fatalf("重试 %s 后 err=%v，期望在 REQUEST_TIMEOUT 内以号池暂时不可用（503）结束", elapsed, err)
 				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("关闭完成后的重试没有进入上游")
-			}
+				if elapsed != limit {
+					t.Fatalf("重试用时 %s，期望等满 REQUEST_TIMEOUT %s", elapsed, limit)
+				}
+				select {
+				case result := <-upstream.result:
+					t.Fatalf("关闭没有结束时重试不应进入上游取租约: %+v", result)
+				default:
+				}
+				release()
+				waitResetsSettled(t, service.workers)
+				if got := closed[resetTestAlice](); got != 1 {
+					t.Fatalf("alice 的 Worker 关闭 %d 次，期望 1 次", got)
+				}
+				go func() { _, _ = service.OpenBidi(service.lifecycle, request) }()
+				select {
+				case result := <-upstream.result:
+					if len(result.recoveries) != 1 || !result.recoveries[0].recovered || result.recoveries[0].err != nil {
+						t.Fatalf("关闭完成后的重试结果 = %+v，期望 Worker 已重建、可以重放", result)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("关闭完成后的重试没有进入上游")
+				}
+			})
 		})
 	}
 }
 
 // TestBidiPinnedRecoveryReasons 固定账号的 Live 会话不能换号时，503 的原因按后台关闭的结果区分：ResetAll 期间不登记关闭（放弃）时
-// 立即返回、写“后台关闭已放弃”，不说“在 … 内没有关闭重建”；关闭出错时写关闭出错并带上它的错误；关闭还没结束时才写等满上限
+// 立即返回、写“后台关闭已放弃”，不说“在 … 内没有关闭重建”；关闭出错时写关闭出错并带上它的错误；关闭还没结束时才写等满上限。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：“立即返回”是用时为 0（由不超过 1 秒收紧）。原先按墙钟计，
+// 假上游计时的这段里（恢复回调前后）一次 1 秒的调度或 GC 停顿就超过上限，CI 上会偶发失败
 func TestBidiPinnedRecoveryReasons(t *testing.T) {
-	upstream, service, _, release := newBidiSwitchTest(t, resetTestAlice)
-	defer release()
-	resume := service.workers.pauseWorkerResets()
-	go func() {
-		_, _ = service.OpenBidi(service.lifecycle, aistudio.BidiRequest{Model: testRuntimeModel, AccountID: resetTestAlice})
-	}()
-	var result bidiSwitchResult
-	select {
-	case result = <-upstream.result:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Live 会话建立没有返回")
-	}
-	resume()
-	var notReady *aistudio.AccountsNotReadyError
-	if len(result.recoveries) != 1 || !errors.As(result.recoveries[0].err, &notReady) {
-		t.Fatalf("结果 = %+v，期望号池暂时不可用", result)
-	}
-	if text := result.recoveries[0].err.Error(); !strings.Contains(text, "后台关闭已放弃") || strings.Contains(text, "内没有关闭重建") {
-		t.Fatalf("ResetAll 期间的错误 = %q，期望写后台关闭已放弃", text)
-	}
-	if result.elapsed > time.Second {
-		t.Fatalf("用时 %s，后台关闭已放弃时不应等待", result.elapsed)
-	}
-	closeErr := errors.New("浏览器关不掉")
-	failed := liveResetExpired(service.lifecycle, finishedWorkerReset(false, false, closeErr), time.Minute)
-	if !errors.As(failed, &notReady) || !errors.Is(failed, closeErr) || !strings.Contains(failed.Error(), "关闭账号的失败 Worker 出错") ||
-		strings.Contains(failed.Error(), "内没有关闭重建") {
-		t.Fatalf("关闭出错时的错误 = %v，期望写关闭出错并带上它的错误", failed)
-	}
-	running := &workerReset{done: make(chan struct{})}
-	if text := liveResetExpired(service.lifecycle, running, time.Minute).Error(); !strings.Contains(text, "在 1m0s 内没有关闭重建") {
-		t.Fatalf("关闭还没结束时的错误 = %q，期望写等满上限", text)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream, service, _, release := newBidiSwitchTest(t, resetTestAlice)
+		defer release()
+		resume := service.workers.pauseWorkerResets()
+		go func() {
+			_, _ = service.OpenBidi(service.lifecycle, aistudio.BidiRequest{Model: testRuntimeModel, AccountID: resetTestAlice})
+		}()
+		var result bidiSwitchResult
+		select {
+		case result = <-upstream.result:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Live 会话建立没有返回")
+		}
+		resume()
+		var notReady *aistudio.AccountsNotReadyError
+		if len(result.recoveries) != 1 || !errors.As(result.recoveries[0].err, &notReady) {
+			t.Fatalf("结果 = %+v，期望号池暂时不可用", result)
+		}
+		if text := result.recoveries[0].err.Error(); !strings.Contains(text, "后台关闭已放弃") || strings.Contains(text, "内没有关闭重建") {
+			t.Fatalf("ResetAll 期间的错误 = %q，期望写后台关闭已放弃", text)
+		}
+		if result.elapsed != 0 {
+			t.Fatalf("用时 %s，后台关闭已放弃时不应等待", result.elapsed)
+		}
+		closeErr := errors.New("浏览器关不掉")
+		failed := liveResetExpired(service.lifecycle, finishedWorkerReset(false, false, closeErr), time.Minute)
+		if !errors.As(failed, &notReady) || !errors.Is(failed, closeErr) || !strings.Contains(failed.Error(), "关闭账号的失败 Worker 出错") ||
+			strings.Contains(failed.Error(), "内没有关闭重建") {
+			t.Fatalf("关闭出错时的错误 = %v，期望写关闭出错并带上它的错误", failed)
+		}
+		running := &workerReset{done: make(chan struct{})}
+		if text := liveResetExpired(service.lifecycle, running, time.Minute).Error(); !strings.Contains(text, "在 1m0s 内没有关闭重建") {
+			t.Fatalf("关闭还没结束时的错误 = %q，期望写等满上限", text)
+		}
+	})
 }
 
 // TestDataResetSwitchWait 转写与 Live 的恢复只在确实能换号时不等关闭完成：不固定账号、除已尝试的账号外还有能服务这次请求的候选
