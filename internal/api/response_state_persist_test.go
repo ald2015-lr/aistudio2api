@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -412,98 +413,104 @@ func (service *pacedRecordingService) request(t *testing.T, index int) aistudio.
 // TestResponseStatesAgentMessageSurviveRestart Codex 多智能体会话的 agent_message 输入项与超过 63 字节的函数名经续接状态入库、
 // 重启读回后不变：流式请求在静默期间改发 response.in_progress，结束后保存的节点带 agent_message 转成的 user 轮（全部为空的那一轮
 // 没有 Part）与原名的函数调用及其签名；重启后续接与不重启续接发往生成服务的对话逐字段相同，发往上游时函数名照旧截短
-// （状态库里存原名，截短只在编码层）
+// （状态库里存原名，截短只在编码层）。
+// 在 testing/synctest 的气泡里按假时钟走（处理器、生成服务的协程、心跳计时器都在气泡里建）：心跳间隔 20ms、静默阈值 60ms，
+// 上游送出 "working" 之后静默 250ms 才送工具调用，response.in_progress 正好 5 条（开头 1 条，静默期间 60、120、180、240ms 各 1 条），
+// 断言由不少于 2 条收紧为正好 5 条。原先按墙钟计，处理 "working" 时（写出之后、重设心跳计时器之前）停顿超过 250ms，
+// 重设计时器时工具调用已在通道里，没有一次心跳看到 60ms 的静默，只有开头那 1 条
 func TestResponseStatesAgentMessageSurviveRestart(t *testing.T) {
-	withHeartbeatInterval(t, 20*time.Millisecond)
-	responsesProgressAfterOverride.Store(int64(60 * time.Millisecond))
-	t.Cleanup(func() { responsesProgressAfterOverride.Store(0) })
-	longName := strings.Repeat("codex_apps_document_", 4) + "execute"
-	if len(longName) <= 63 {
-		t.Fatalf("测试用的函数名应超过 63 字节: %d", len(longName))
-	}
-	call := aistudio.Event{Kind: aistudio.EventToolCall, ThoughtSignature: "sig-call", ToolCall: &aistudio.FunctionCall{
-		ID: "call_1", Name: longName, Arguments: json.RawMessage(`{}`), ThoughtSignature: "sig-call",
-	}}
-	service := &pacedRecordingService{pacedService: pacedService{events: []pacedEvent{
-		{event: aistudio.Event{Kind: aistudio.EventText, Text: "working"}},
-		{delay: 250 * time.Millisecond, event: call},
-		{event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
-	}}}
-	persister := newMemoryStatePersister()
-	first := NewHandler(service, Config{APIKey: "sk-test", ResponseStates: persister})
-	body := `{"model":"gemini-2.5-flash","stream":true,` +
-		`"tools":[{"type":"function","name":"` + longName + `","parameters":{"type":"object"}}],"input":[` +
-		`{"type":"message","role":"user","content":"plan the task"},` +
-		`{"type":"agent_message","content":[{"type":"input_text","text":"worker report"},{"type":"encrypted_content","encrypted_content":"model wrote this"}]},` +
-		`{"type":"agent_message","content":[{"type":"input_text","text":""}]}]}`
-	recorder := postJSON(t, first, "/v1/responses", body, nil)
-	names, _, _ := responsesStreamEvents(t, recorder.Body.String())
-	if countName(names, "response.in_progress") < 2 || names[len(names)-1] != "response.completed" {
-		t.Fatalf("静默期间应改发 response.in_progress、流以 response.completed 结束: %v", names)
-	}
-	responseID := ""
-	for _, line := range strings.Split(recorder.Body.String(), "\n") {
-		var payload struct {
-			Type     string `json:"type"`
-			Response struct {
-				ID string `json:"id"`
-			} `json:"response"`
+	synctest.Test(t, func(t *testing.T) {
+		withHeartbeatInterval(t, 20*time.Millisecond)
+		responsesProgressAfterOverride.Store(int64(60 * time.Millisecond))
+		t.Cleanup(func() { responsesProgressAfterOverride.Store(0) })
+		longName := strings.Repeat("codex_apps_document_", 4) + "execute"
+		if len(longName) <= 63 {
+			t.Fatalf("测试用的函数名应超过 63 字节: %d", len(longName))
 		}
-		if strings.HasPrefix(line, "data: ") && json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload) == nil && payload.Type == "response.created" {
-			responseID = payload.Response.ID
+		call := aistudio.Event{Kind: aistudio.EventToolCall, ThoughtSignature: "sig-call", ToolCall: &aistudio.FunctionCall{
+			ID: "call_1", Name: longName, Arguments: json.RawMessage(`{}`), ThoughtSignature: "sig-call",
+		}}
+		service := &pacedRecordingService{pacedService: pacedService{events: []pacedEvent{
+			{event: aistudio.Event{Kind: aistudio.EventText, Text: "working"}},
+			{delay: 250 * time.Millisecond, event: call},
+			{event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
+		}}}
+		persister := newMemoryStatePersister()
+		first := NewHandler(service, Config{APIKey: "sk-test", ResponseStates: persister})
+		body := `{"model":"gemini-2.5-flash","stream":true,` +
+			`"tools":[{"type":"function","name":"` + longName + `","parameters":{"type":"object"}}],"input":[` +
+			`{"type":"message","role":"user","content":"plan the task"},` +
+			`{"type":"agent_message","content":[{"type":"input_text","text":"worker report"},{"type":"encrypted_content","encrypted_content":"model wrote this"}]},` +
+			`{"type":"agent_message","content":[{"type":"input_text","text":""}]}]}`
+		recorder := postJSON(t, first, "/v1/responses", body, nil)
+		names, _, _ := responsesStreamEvents(t, recorder.Body.String())
+		if countName(names, "response.in_progress") != 5 || names[len(names)-1] != "response.completed" {
+			t.Fatalf("静默期间应改发 response.in_progress（共 5 条）、流以 response.completed 结束: %v", names)
 		}
-	}
-	if responseID == "" {
-		t.Fatalf("没有 response.created: %s", recorder.Body.String())
-	}
+		responseID := ""
+		for _, line := range strings.Split(recorder.Body.String(), "\n") {
+			var payload struct {
+				Type     string `json:"type"`
+				Response struct {
+					ID string `json:"id"`
+				} `json:"response"`
+			}
+			if strings.HasPrefix(line, "data: ") && json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &payload) == nil && payload.Type == "response.created" {
+				responseID = payload.Response.ID
+			}
+		}
+		if responseID == "" {
+			t.Fatalf("没有 response.created: %s", recorder.Body.String())
+		}
 
-	persister.mu.Lock()
-	saved, ok := persister.data[responseID]
-	persister.mu.Unlock()
-	if !ok {
-		t.Fatalf("流式响应的节点应写进状态库: %v", persister.ids)
-	}
-	state, err := decodeResponseState(saved)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := []aistudio.Content{
-		{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "plan the task"}}},
-		{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "worker report"}, {Text: "model wrote this"}}},
-		{Role: aistudio.RoleUser},
-		{Role: aistudio.RoleAssistant, Parts: []aistudio.Part{
-			{Text: "working"},
-			{FunctionCall: &aistudio.FunctionCall{ID: "call_1", Name: longName, Arguments: json.RawMessage(`{}`), ThoughtSignature: "sig-call"}, ThoughtSignature: "sig-call"},
-		}},
-	}
-	if !reflect.DeepEqual(state.Contents, want) {
-		t.Fatalf("状态库里的节点:\n%+v\n期望:\n%+v", state.Contents, want)
-	}
-
-	continuation := fmt.Sprintf(`{"model":"gemini-2.5-flash","previous_response_id":%q,`+
-		`"input":[{"type":"function_call_output","call_id":"call_1","output":"done"}]}`, responseID)
-	postResponse(t, first, continuation)
-	restarted := NewHandler(service, Config{APIKey: "sk-test", ResponseStates: persister})
-	postResponse(t, restarted, continuation)
-	inMemory, afterRestart := service.request(t, 1), service.request(t, 2)
-	if !reflect.DeepEqual(afterRestart.Contents, inMemory.Contents) {
-		t.Fatalf("重启后续接的对话与不重启时不同:\n%+v\n%+v", afterRestart.Contents, inMemory.Contents)
-	}
-	agentTurn := false
-	for _, content := range afterRestart.Contents {
-		if content.Role == aistudio.RoleUser && reflect.DeepEqual(describeParts(content.Parts), []string{"text:worker report", "text:model wrote this"}) {
-			agentTurn = true
+		persister.mu.Lock()
+		saved, ok := persister.data[responseID]
+		persister.mu.Unlock()
+		if !ok {
+			t.Fatalf("流式响应的节点应写进状态库: %v", persister.ids)
 		}
-	}
-	if !agentTurn {
-		t.Fatalf("重启后续接应带上 agent_message 的 user 轮: %v", describeTurns(t, afterRestart.Contents))
-	}
-	encoded, err := aistudio.EncodeGenerateContentRequest(aistudio.GenerateRequest{Model: "gemini-2.5-flash", Contents: afterRestart.Contents},
-		aistudio.GenerationDefaults{MaxOutputTokens: 1024}, aistudio.RequestContext{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(encoded), longName) || !strings.Contains(string(encoded), `"`+longName[:50]+`_`) {
-		t.Fatalf("读回的历史调用发往上游时应为截短名: %s", encoded)
-	}
+		state, err := decodeResponseState(saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := []aistudio.Content{
+			{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "plan the task"}}},
+			{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "worker report"}, {Text: "model wrote this"}}},
+			{Role: aistudio.RoleUser},
+			{Role: aistudio.RoleAssistant, Parts: []aistudio.Part{
+				{Text: "working"},
+				{FunctionCall: &aistudio.FunctionCall{ID: "call_1", Name: longName, Arguments: json.RawMessage(`{}`), ThoughtSignature: "sig-call"}, ThoughtSignature: "sig-call"},
+			}},
+		}
+		if !reflect.DeepEqual(state.Contents, want) {
+			t.Fatalf("状态库里的节点:\n%+v\n期望:\n%+v", state.Contents, want)
+		}
+
+		continuation := fmt.Sprintf(`{"model":"gemini-2.5-flash","previous_response_id":%q,`+
+			`"input":[{"type":"function_call_output","call_id":"call_1","output":"done"}]}`, responseID)
+		postResponse(t, first, continuation)
+		restarted := NewHandler(service, Config{APIKey: "sk-test", ResponseStates: persister})
+		postResponse(t, restarted, continuation)
+		inMemory, afterRestart := service.request(t, 1), service.request(t, 2)
+		if !reflect.DeepEqual(afterRestart.Contents, inMemory.Contents) {
+			t.Fatalf("重启后续接的对话与不重启时不同:\n%+v\n%+v", afterRestart.Contents, inMemory.Contents)
+		}
+		agentTurn := false
+		for _, content := range afterRestart.Contents {
+			if content.Role == aistudio.RoleUser && reflect.DeepEqual(describeParts(content.Parts), []string{"text:worker report", "text:model wrote this"}) {
+				agentTurn = true
+			}
+		}
+		if !agentTurn {
+			t.Fatalf("重启后续接应带上 agent_message 的 user 轮: %v", describeTurns(t, afterRestart.Contents))
+		}
+		encoded, err := aistudio.EncodeGenerateContentRequest(aistudio.GenerateRequest{Model: "gemini-2.5-flash", Contents: afterRestart.Contents},
+			aistudio.GenerationDefaults{MaxOutputTokens: 1024}, aistudio.RequestContext{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encoded), longName) || !strings.Contains(string(encoded), `"`+longName[:50]+`_`) {
+			t.Fatalf("读回的历史调用发往上游时应为截短名: %s", encoded)
+		}
+	})
 }

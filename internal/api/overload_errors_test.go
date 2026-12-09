@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -87,56 +88,61 @@ func TestOverloadPublicErrors(t *testing.T) {
 }
 
 // TestOverloadWriters 三个写出函数（OpenAI、Gemini、Anthropic）与流内错误：503、Retry-After 与消息末尾的秒数一致、原因头为两个取值之一；
-// Messages 为 overloaded_error（流内同样），Gemini 为 UNAVAILABLE；正文与原因值不含中转的自动禁用关键词
+// Messages 为 overloaded_error（流内同样），Gemini 为 UNAVAILABLE；正文与原因值不含中转的自动禁用关键词。
+// 在 testing/synctest 的气泡里按假时钟走：overloadTestErrors 把建议重试时刻写成 time.Now() 加 15s，写出时 retryAfterSeconds 再取 time.Now()
+// 算剩余（向上取整，另加 [0, min(剩余/5s, 3)] 秒的随机抖动）；假时钟只在气泡里的协程都阻塞时前进，剩余正好 15s，Retry-After 只能在 [15, 18]。
+// 原先按墙钟计，两者之间停顿 1s 以上时剩余不到 14s，向上取整为 14、抖动为 [0, 2]，9 次写出里任一次取到 14 就失败
 func TestOverloadWriters(t *testing.T) {
-	errs, _ := overloadTestErrors()
-	for name, err := range errs {
-		want := LimitReasonModelOverloaded
-		if name == LimitReasonOverloadPause {
-			want = LimitReasonOverloadPause
-		}
-		for writer, write := range map[string]func(http.ResponseWriter, error){
-			"openai": writeOpenAIRequestError, "gemini": writeGeminiRequestError, "anthropic": writeAnthropicRequestError,
-		} {
+	synctest.Test(t, func(t *testing.T) {
+		errs, _ := overloadTestErrors()
+		for name, err := range errs {
+			want := LimitReasonModelOverloaded
+			if name == LimitReasonOverloadPause {
+				want = LimitReasonOverloadPause
+			}
+			for writer, write := range map[string]func(http.ResponseWriter, error){
+				"openai": writeOpenAIRequestError, "gemini": writeGeminiRequestError, "anthropic": writeAnthropicRequestError,
+			} {
+				recorder := httptest.NewRecorder()
+				write(recorder, err)
+				body := recorder.Body.String()
+				seconds, _ := strconv.Atoi(recorder.Header().Get("Retry-After"))
+				if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get(LimitReasonHeader) != want || seconds < 15 || seconds > 18 ||
+					!strings.Contains(body, "The model is overloaded. Please try again later. Please try again in "+strconv.Itoa(seconds)+"s.") {
+					t.Fatalf("%s/%s：status=%d Retry-After=%q reason=%q body=%s", name, writer, recorder.Code,
+						recorder.Header().Get("Retry-After"), recorder.Header().Get(LimitReasonHeader), body)
+				}
+				switch writer {
+				case "anthropic":
+					if !strings.Contains(body, `"type":"overloaded_error"`) {
+						t.Fatalf("%s：Messages 格式应为 overloaded_error：%s", name, body)
+					}
+				case "gemini":
+					if !strings.Contains(body, `"status":"UNAVAILABLE"`) || !strings.Contains(body, `"code":503`) {
+						t.Fatalf("%s：Gemini 格式应为 503 UNAVAILABLE：%s", name, body)
+					}
+				}
+				expectNoRelayKeywords(t, name+"/"+writer, body)
+			}
 			recorder := httptest.NewRecorder()
-			write(recorder, err)
-			body := recorder.Body.String()
-			seconds, _ := strconv.Atoi(recorder.Header().Get("Retry-After"))
-			if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get(LimitReasonHeader) != want || seconds < 15 || seconds > 18 ||
-				!strings.Contains(body, "The model is overloaded. Please try again later. Please try again in "+strconv.Itoa(seconds)+"s.") {
-				t.Fatalf("%s/%s：status=%d Retry-After=%q reason=%q body=%s", name, writer, recorder.Code,
-					recorder.Header().Get("Retry-After"), recorder.Header().Get(LimitReasonHeader), body)
-			}
-			switch writer {
-			case "anthropic":
-				if !strings.Contains(body, `"type":"overloaded_error"`) {
-					t.Fatalf("%s：Messages 格式应为 overloaded_error：%s", name, body)
+			for stream, body := range map[string]map[string]any{
+				"openai": openAIStreamError(recorder, err), "gemini": geminiStreamError(recorder, err), "anthropic": anthropicStreamError(recorder, err),
+			} {
+				data, _ := json.Marshal(body)
+				text := string(data)
+				if !strings.Contains(text, "The model is overloaded. Please try again later. Please try again in ") {
+					t.Fatalf("%s/流内 %s：应带重试提示：%s", name, stream, text)
 				}
-			case "gemini":
-				if !strings.Contains(body, `"status":"UNAVAILABLE"`) || !strings.Contains(body, `"code":503`) {
-					t.Fatalf("%s：Gemini 格式应为 503 UNAVAILABLE：%s", name, body)
+				if stream == "anthropic" && !strings.Contains(text, `"type":"overloaded_error"`) {
+					t.Fatalf("%s：流内 Messages 错误应为 overloaded_error：%s", name, text)
 				}
+				expectNoRelayKeywords(t, name+"/流内 "+stream, text)
 			}
-			expectNoRelayKeywords(t, name+"/"+writer, body)
 		}
-		recorder := httptest.NewRecorder()
-		for stream, body := range map[string]map[string]any{
-			"openai": openAIStreamError(recorder, err), "gemini": geminiStreamError(recorder, err), "anthropic": anthropicStreamError(recorder, err),
-		} {
-			data, _ := json.Marshal(body)
-			text := string(data)
-			if !strings.Contains(text, "The model is overloaded. Please try again later. Please try again in ") {
-				t.Fatalf("%s/流内 %s：应带重试提示：%s", name, stream, text)
-			}
-			if stream == "anthropic" && !strings.Contains(text, `"type":"overloaded_error"`) {
-				t.Fatalf("%s：流内 Messages 错误应为 overloaded_error：%s", name, text)
-			}
-			expectNoRelayKeywords(t, name+"/流内 "+stream, text)
+		for _, reason := range []string{LimitReasonModelOverloaded, LimitReasonOverloadPause} {
+			expectNoRelayKeywords(t, "原因值", reason)
 		}
-	}
-	for _, reason := range []string{LimitReasonModelOverloaded, LimitReasonOverloadPause} {
-		expectNoRelayKeywords(t, "原因值", reason)
-	}
+	})
 }
 
 // expectNoRelayKeywords 断言文本不含中转的自动禁用关键词（不分大小写；单词去掉下划线与连字符后比较）
@@ -152,39 +158,48 @@ func expectNoRelayKeywords(t *testing.T, name string, text string) {
 }
 
 // TestAwaitStreamStartPinned 生成服务扣住响应头（Pin）时等待到期也不写出：之后的错误按 HTTP 状态返回（不是 200 之后的流内错误）；
-// 没有扣住时等待到期写出响应头并记下已写出，之后 Pin 返回假；扣住到总上限时照样写出
+// 没有扣住时等待到期写出响应头并记下已写出，之后 Pin 返回假；扣住到总上限时照样写出。
+// 在 testing/synctest 的气泡里按假时钟走：送错误的协程在开始计时之前起跑，睡满 300ms 才送出；假时钟只在气泡里的协程都阻塞时前进，
+// 起跑到开始计时之间的停顿不会让它先送出，扣住时正好在 300ms 收到错误，扣住到总上限时正好在 300ms 写出，用时断言收紧为这两个确切值。
+// 原先按墙钟计，起跑到开始计时之间停顿超过 300ms 时错误已在通道里，awaitStreamStartSince 立即返回，用时远不到 300ms。
+// 送错误的协程结束前 t.Cleanup 一直等它：断言失败时它还在睡，气泡照样能结束，报出断言本身的失败
 func TestAwaitStreamStartPinned(t *testing.T) {
-	overloaded := errors.New("模型过载快速失败")
-	hold := aistudio.NewStreamStartHold()
-	ctx := aistudio.WithStreamStartHold(context.Background(), hold)
-	events := make(chan aistudio.Event, 1)
-	hold.Pin()
-	go func() {
-		time.Sleep(300 * time.Millisecond)
-		events <- aistudio.Event{Kind: aistudio.EventError, Err: overloaded}
-		close(events)
-	}()
-	startedAt := time.Now()
-	stream, _, err := awaitStreamStartSince(ctx, events, 50*time.Millisecond, time.Minute, startedAt)
-	if stream != nil || !errors.Is(err, overloaded) || time.Since(startedAt) < 300*time.Millisecond || hold.Committed() {
-		t.Fatalf("扣住时应等到错误、按 HTTP 状态返回：stream=%v err=%v committed=%v", stream, err, hold.Committed())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		overloaded := errors.New("模型过载快速失败")
+		hold := aistudio.NewStreamStartHold()
+		ctx := aistudio.WithStreamStartHold(context.Background(), hold)
+		events := make(chan aistudio.Event, 1)
+		hold.Pin()
+		fed := make(chan struct{})
+		t.Cleanup(func() { <-fed })
+		go func() {
+			defer close(fed)
+			time.Sleep(300 * time.Millisecond)
+			events <- aistudio.Event{Kind: aistudio.EventError, Err: overloaded}
+			close(events)
+		}()
+		startedAt := time.Now()
+		stream, _, err := awaitStreamStartSince(ctx, events, 50*time.Millisecond, time.Minute, startedAt)
+		if elapsed := time.Since(startedAt); stream != nil || !errors.Is(err, overloaded) || elapsed != 300*time.Millisecond || hold.Committed() {
+			t.Fatalf("扣住时应正好等到 300ms 时的错误、按 HTTP 状态返回：stream=%v err=%v 用时 %s committed=%v", stream, err, elapsed, hold.Committed())
+		}
 
-	free := aistudio.NewStreamStartHold()
-	pending := make(chan aistudio.Event)
-	defer close(pending)
-	stream, ready, err := awaitStreamStartSince(aistudio.WithStreamStartHold(context.Background(), free), pending, 50*time.Millisecond, time.Minute, time.Now())
-	if stream == nil || ready || err != nil || !free.Committed() || free.Pin() {
-		t.Fatalf("没有扣住时等待到期应写出响应头并记下：stream=%v ready=%v err=%v committed=%v", stream, ready, err, free.Committed())
-	}
+		free := aistudio.NewStreamStartHold()
+		pending := make(chan aistudio.Event)
+		defer close(pending)
+		stream, ready, err := awaitStreamStartSince(aistudio.WithStreamStartHold(context.Background(), free), pending, 50*time.Millisecond, time.Minute, time.Now())
+		if stream == nil || ready || err != nil || !free.Committed() || free.Pin() {
+			t.Fatalf("没有扣住时等待到期应写出响应头并记下：stream=%v ready=%v err=%v committed=%v", stream, ready, err, free.Committed())
+		}
 
-	capped := aistudio.NewStreamStartHold()
-	capped.Pin()
-	never := make(chan aistudio.Event)
-	defer close(never)
-	startedAt = time.Now()
-	stream, _, err = awaitStreamStartSince(aistudio.WithStreamStartHold(context.Background(), capped), never, 50*time.Millisecond, 300*time.Millisecond, startedAt)
-	if elapsed := time.Since(startedAt); stream == nil || err != nil || elapsed < 300*time.Millisecond || elapsed > 3*time.Second || !capped.Committed() {
-		t.Fatalf("扣住到总上限时应写出：stream=%v err=%v 用时 %s", stream, err, elapsed)
-	}
+		capped := aistudio.NewStreamStartHold()
+		capped.Pin()
+		never := make(chan aistudio.Event)
+		defer close(never)
+		startedAt = time.Now()
+		stream, _, err = awaitStreamStartSince(aistudio.WithStreamStartHold(context.Background(), capped), never, 50*time.Millisecond, 300*time.Millisecond, startedAt)
+		if elapsed := time.Since(startedAt); stream == nil || err != nil || elapsed != 300*time.Millisecond || !capped.Committed() {
+			t.Fatalf("扣住到总上限时应正好在 300ms 写出：stream=%v err=%v 用时 %s", stream, err, elapsed)
+		}
+	})
 }

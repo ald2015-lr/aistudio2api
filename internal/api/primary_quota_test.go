@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -204,65 +205,80 @@ func TestStreamRequestsCarryStartHold(t *testing.T) {
 }
 
 // TestAwaitStreamStartHoldsDuringColdStart 生成服务现场冷启动进行中，写出响应头前的等待过了也不开始推流：启动结束后才来的错误
-// （例如冷启动的账号返回额度 429）仍按 HTTP 状态返回；没有等待延长记录时照旧在等待时间到时开始推流
+// （例如冷启动的账号返回额度 429）仍按 HTTP 状态返回；没有等待延长记录时照旧在等待时间到时开始推流。
+// 在 testing/synctest 的气泡里按假时钟走：冷启动的协程在开始计时之前起跑，睡满 300ms 才结束冷启动、送出额度不足；假时钟只在气泡里的协程
+// 都阻塞时前进，起跑到开始计时之间的停顿不会让它先送出，有记录时正好在 300ms 收到错误，没有记录时正好在等待 50ms 到时开始推流，
+// 用时断言收紧为这两个确切值。原先按墙钟计，起跑到开始计时之间停顿超过 300ms 时错误已在通道里，awaitStreamStart 立即返回（用时只有
+// 几十微秒）；没有记录的那次在等待中停顿超过 250ms 时用时就到 300ms 以上。冷启动的协程结束前 t.Cleanup 一直等它：断言失败时
+// 它还在睡，气泡照样能结束，报出断言本身的失败
 func TestAwaitStreamStartHoldsDuringColdStart(t *testing.T) {
-	const wait = 50 * time.Millisecond
-	const launch = 300 * time.Millisecond
-	run := func(ctx context.Context, hold *aistudio.StreamStartHold) (<-chan aistudio.Event, error, time.Duration) {
-		events := make(chan aistudio.Event, 1)
-		hold.BeginColdStart(time.Second)
-		go func() {
-			time.Sleep(launch)
-			hold.EndColdStart(launch)
-			events <- aistudio.Event{Kind: aistudio.EventError, Err: primaryQuotaError(5 * time.Second)}
-			close(events)
-		}()
-		startedAt := time.Now()
-		stream, err := awaitStreamStart(ctx, events, wait)
-		return stream, err, time.Since(startedAt)
-	}
-	hold := aistudio.NewStreamStartHold()
-	stream, err, elapsed := run(aistudio.WithStreamStartHold(context.Background(), hold), hold)
-	var quota *aistudio.PrimaryQuotaError
-	if stream != nil || !errors.As(err, &quota) {
-		t.Fatalf("stream=%v err=%v 用时 %s，期望冷启动结束后的额度不足在写出响应头前返回", stream, err, elapsed)
-	}
-	if elapsed < launch {
-		t.Fatalf("用时 %s，期望等到冷启动结束（%s）", elapsed, launch)
-	}
-	if extension, starting := hold.State(); starting || extension != launch {
-		t.Fatalf("等待延长 %s（进行中=%v），期望 %s", extension, starting, launch)
-	}
-	// 没有等待延长记录（非 Ultra 主用模型的请求不改动它，效果相同）：等待时间到就开始推流，错误留在流里
-	stream, err, elapsed = run(context.Background(), nil)
-	if stream == nil || err != nil || elapsed >= launch {
-		t.Fatalf("stream=%v err=%v 用时 %s，没有等待延长记录时期望约 %s 后开始推流", stream, err, elapsed, wait)
-	}
-	drainEvents(stream)
+	synctest.Test(t, func(t *testing.T) {
+		const wait = 50 * time.Millisecond
+		const launch = 300 * time.Millisecond
+		run := func(ctx context.Context, hold *aistudio.StreamStartHold) (<-chan aistudio.Event, error, time.Duration) {
+			events := make(chan aistudio.Event, 1)
+			hold.BeginColdStart(time.Second)
+			launched := make(chan struct{})
+			t.Cleanup(func() { <-launched })
+			go func() {
+				defer close(launched)
+				time.Sleep(launch)
+				hold.EndColdStart(launch)
+				events <- aistudio.Event{Kind: aistudio.EventError, Err: primaryQuotaError(5 * time.Second)}
+				close(events)
+			}()
+			startedAt := time.Now()
+			stream, err := awaitStreamStart(ctx, events, wait)
+			return stream, err, time.Since(startedAt)
+		}
+		hold := aistudio.NewStreamStartHold()
+		stream, err, elapsed := run(aistudio.WithStreamStartHold(context.Background(), hold), hold)
+		var quota *aistudio.PrimaryQuotaError
+		if stream != nil || !errors.As(err, &quota) {
+			t.Fatalf("stream=%v err=%v 用时 %s，期望冷启动结束后的额度不足在写出响应头前返回", stream, err, elapsed)
+		}
+		if elapsed != launch {
+			t.Fatalf("用时 %s，期望正好等到冷启动结束（%s）", elapsed, launch)
+		}
+		if extension, starting := hold.State(); starting || extension != launch {
+			t.Fatalf("等待延长 %s（进行中=%v），期望 %s", extension, starting, launch)
+		}
+		// 没有等待延长记录（非 Ultra 主用模型的请求不改动它，效果相同）：等待时间到就开始推流，错误留在流里
+		stream, err, elapsed = run(context.Background(), nil)
+		if stream == nil || err != nil || elapsed != wait {
+			t.Fatalf("stream=%v err=%v 用时 %s，没有等待延长记录时期望正好 %s 后开始推流", stream, err, elapsed, wait)
+		}
+		drainEvents(stream)
+	})
 }
 
 // TestAwaitStreamStartExtendsAfterColdStart 现场冷启动结束后写出响应头前的等待截止时间延后启动时长：等待时间早已过去、
-// 启动结束后仍没有事件时，在 原等待 + 延长 时开始推流，不是启动一结束就开始，也不会等到启动开始时给出的上限
+// 启动结束后仍没有事件时，在 原等待 + 延长 时开始推流，不是启动一结束就开始，也不会等到启动开始时给出的上限。
+// 在 testing/synctest 的气泡里按假时钟走：100ms 时结束冷启动、延长 400ms，截止时间正好在 450ms，用时断言收紧为这个确切值。
+// 原先按墙钟计，用时上限（原等待 + 延长 + 1s）只留 1s 余量，截止时间到了之后（复查、写出响应头之前）或返回之后量用时之前
+// 停顿 1s 就超过上限（350ms 的停顿不会让它失败）
 func TestAwaitStreamStartExtendsAfterColdStart(t *testing.T) {
-	const wait = 50 * time.Millisecond
-	const extend = 400 * time.Millisecond
-	hold := aistudio.NewStreamStartHold()
-	hold.BeginColdStart(5 * time.Second)
-	timer := time.AfterFunc(100*time.Millisecond, func() { hold.EndColdStart(extend) })
-	defer timer.Stop()
-	events := make(chan aistudio.Event)
-	defer close(events)
-	ctx, cancel := context.WithTimeout(aistudio.WithStreamStartHold(context.Background(), hold), 5*time.Second)
-	defer cancel()
-	startedAt := time.Now()
-	stream, err := awaitStreamStart(ctx, events, wait)
-	elapsed := time.Since(startedAt)
-	if stream == nil || err != nil {
-		t.Fatalf("stream=%v err=%v 用时 %s，期望延长的等待结束后开始推流", stream, err, elapsed)
-	}
-	if elapsed < wait+extend-10*time.Millisecond || elapsed > wait+extend+time.Second {
-		t.Fatalf("用时 %s，期望约 %s（原等待 + 延长）", elapsed, wait+extend)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const wait = 50 * time.Millisecond
+		const extend = 400 * time.Millisecond
+		hold := aistudio.NewStreamStartHold()
+		hold.BeginColdStart(5 * time.Second)
+		timer := time.AfterFunc(100*time.Millisecond, func() { hold.EndColdStart(extend) })
+		defer timer.Stop()
+		events := make(chan aistudio.Event)
+		defer close(events)
+		ctx, cancel := context.WithTimeout(aistudio.WithStreamStartHold(context.Background(), hold), 5*time.Second)
+		defer cancel()
+		startedAt := time.Now()
+		stream, err := awaitStreamStart(ctx, events, wait)
+		elapsed := time.Since(startedAt)
+		if stream == nil || err != nil {
+			t.Fatalf("stream=%v err=%v 用时 %s，期望延长的等待结束后开始推流", stream, err, elapsed)
+		}
+		if elapsed != wait+extend {
+			t.Fatalf("用时 %s，期望正好 %s（原等待 + 延长）", elapsed, wait+extend)
+		}
+	})
 }
 
 // awaitHeldStream 在启动一直不结束的等待延长记录下等首个事件（事件流一直没有事件），返回开始推流前的用时
@@ -283,40 +299,50 @@ func awaitHeldStream(t *testing.T, hold *aistudio.StreamStartHold, wait time.Dur
 
 // TestAwaitStreamStartHoldBoundedByCredit 现场冷启动进行中写出响应头前的等待只延后这次启动还能抵扣的时长，启动比它久时到时照常
 // 开始推流：原先启动进行中一直不写出响应头，排队预算的抵扣（INIT_TIMEOUT）用完后再现场冷启动一次，客户端要多等整段启动
-// （默认最长约 等待 + 2×INIT_TIMEOUT）都收不到任何字节，换来的额度不足仍是流内错误
+// （默认最长约 等待 + 2×INIT_TIMEOUT）都收不到任何字节，换来的额度不足仍是流内错误。
+// 在 testing/synctest 的气泡里按假时钟走（awaitHeldStream 的事件流、ctx 与计时器都在气泡里建）：正好在 原等待 + 还能抵扣的时长（300ms）
+// 开始推流，抵扣用完时正好在原等待（50ms），用时断言收紧为这两个确切值。原先按墙钟计，两处用时上限都只留 1s 余量，
+// awaitHeldStream 计时期间停顿 1s 就超过上限（350ms 的停顿不会让它失败）
 func TestAwaitStreamStartHoldBoundedByCredit(t *testing.T) {
-	const wait = 50 * time.Millisecond
-	const credit = 250 * time.Millisecond
-	hold := aistudio.NewStreamStartHold()
-	hold.BeginColdStart(credit)
-	elapsed := awaitHeldStream(t, hold, wait, time.Minute)
-	if elapsed < wait+credit-10*time.Millisecond || elapsed > wait+credit+time.Second {
-		t.Fatalf("用时 %s，期望约 %s（原等待 + 还能抵扣的时长）", elapsed, wait+credit)
-	}
-	// 抵扣已用完（上限 0）：启动进行中也不推迟
-	none := aistudio.NewStreamStartHold()
-	none.BeginColdStart(0)
-	if elapsed := awaitHeldStream(t, none, wait, time.Minute); elapsed > wait+time.Second {
-		t.Fatalf("用时 %s，抵扣用完时期望约 %s 后开始推流", elapsed, wait)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const wait = 50 * time.Millisecond
+		const credit = 250 * time.Millisecond
+		hold := aistudio.NewStreamStartHold()
+		hold.BeginColdStart(credit)
+		elapsed := awaitHeldStream(t, hold, wait, time.Minute)
+		if elapsed != wait+credit {
+			t.Fatalf("用时 %s，期望正好 %s（原等待 + 还能抵扣的时长）", elapsed, wait+credit)
+		}
+		// 抵扣已用完（上限 0）：启动进行中也不推迟
+		none := aistudio.NewStreamStartHold()
+		none.BeginColdStart(0)
+		if elapsed := awaitHeldStream(t, none, wait, time.Minute); elapsed != wait {
+			t.Fatalf("用时 %s，抵扣用完时期望正好 %s 后开始推流", elapsed, wait)
+		}
+	})
 }
 
 // TestAwaitStreamStartHoldMax 推迟写出响应头最多到开始等待后 holdMax：前面的反向代理与中转读不到响应头时按读超时断开（nginx 默认
 // 60 秒），断开还会取消进行中的启动，原先一次 50 秒的冷启动在默认配置的 nginx 后面就成了 504。写出响应头前的等待本来就比 holdMax
-// 长时（PRIMARY_QUEUE_WAIT 配得很大）同样到上限就开始推流：原先上限取 max(holdMax, wait)，这种配置下响应头没有上限
+// 长时（PRIMARY_QUEUE_WAIT 配得很大）同样到上限就开始推流：原先上限取 max(holdMax, wait)，这种配置下响应头没有上限。
+// 在 testing/synctest 的气泡里按假时钟走（awaitHeldStream 的事件流、ctx 与计时器都在气泡里建）：两次分别正好在推迟上限 300ms 与 100ms
+// 开始推流，用时断言收紧为这两个确切值。原先按墙钟计，第二次的用时上限（等待 400ms 减 50ms）对 100ms 的上限只留 250ms 余量，
+// 上限到时之后、复查与写出之前停顿 350ms 就超过；第一次的用时上限只留 1s 余量
 func TestAwaitStreamStartHoldMax(t *testing.T) {
-	if streamStartHoldMax >= 60*time.Second {
-		t.Fatalf("streamStartHoldMax = %s，应短于 nginx 默认的读超时 60 秒", streamStartHoldMax)
-	}
-	hold := aistudio.NewStreamStartHold()
-	hold.BeginColdStart(time.Minute)
-	const holdMax = 300 * time.Millisecond
-	if elapsed := awaitHeldStream(t, hold, 50*time.Millisecond, holdMax); elapsed < holdMax-10*time.Millisecond || elapsed > holdMax+time.Second {
-		t.Fatalf("用时 %s，期望约 %s（推迟上限）", elapsed, holdMax)
-	}
-	const wait = 400 * time.Millisecond
-	const shortMax = 100 * time.Millisecond
-	if elapsed := awaitHeldStream(t, hold, wait, shortMax); elapsed < shortMax-10*time.Millisecond || elapsed >= wait-50*time.Millisecond {
-		t.Fatalf("用时 %s，等待（%s）比推迟上限长时期望到上限 %s 就开始推流", elapsed, wait, shortMax)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		if streamStartHoldMax >= 60*time.Second {
+			t.Fatalf("streamStartHoldMax = %s，应短于 nginx 默认的读超时 60 秒", streamStartHoldMax)
+		}
+		hold := aistudio.NewStreamStartHold()
+		hold.BeginColdStart(time.Minute)
+		const holdMax = 300 * time.Millisecond
+		if elapsed := awaitHeldStream(t, hold, 50*time.Millisecond, holdMax); elapsed != holdMax {
+			t.Fatalf("用时 %s，期望正好 %s（推迟上限）", elapsed, holdMax)
+		}
+		const wait = 400 * time.Millisecond
+		const shortMax = 100 * time.Millisecond
+		if elapsed := awaitHeldStream(t, hold, wait, shortMax); elapsed != shortMax {
+			t.Fatalf("用时 %s，等待（%s）比推迟上限长时期望正好到上限 %s 就开始推流", elapsed, wait, shortMax)
+		}
+	})
 }
