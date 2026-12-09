@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -289,47 +290,52 @@ func TestSweepDeadWorkersSkipsBusy(t *testing.T) {
 }
 
 // TestAcquireLeaseReclaimsDeadWorker 分区已满而驻留 Worker 的账号都全局冷却时，请求现场回收一个死槽位、启动备用账号，
-// 不等待“没有空闲的 Worker 槽位”复查，并在请求时间线写入回收记录
+// 不等待“没有空闲的 Worker 槽位”复查，并在请求时间线写入回收记录。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：“不等待复查”是取租约的假时钟用时为 0
+// （原先只要求低于 schedulingRecheck 的 1s）。原先按墙钟计，回收与冷启动实际只用约 0.2ms，但取租约期间
+// （含回收与备用账号冷启动）一次约 1s 的调度、GC 或写盘停顿就让用时达到 1s 而失败，CI 上会偶发失败
 func TestAcquireLeaseReclaimsDeadWorker(t *testing.T) {
-	manager, pool, requests := partitionTestManager(t, []string{partitionNormalA, partitionNormalB, partitionNormalC}, nil, 2, 2, 0, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	service := retireTestService(ctx, manager, pool, requests)
-	for _, accountID := range []string{partitionNormalA, partitionNormalB} {
-		if _, err := manager.promote(ctx, accountID, testRuntimeModel); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		manager, pool, requests := partitionTestManager(t, []string{partitionNormalA, partitionNormalB, partitionNormalC}, nil, 2, 2, 0, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		service := retireTestService(ctx, manager, pool, requests)
+		for _, accountID := range []string{partitionNormalA, partitionNormalB} {
+			if _, err := manager.promote(ctx, accountID, testRuntimeModel); err != nil {
+				t.Fatal(err)
+			}
+			coolGlobally(t, pool, accountID)
 		}
-		coolGlobally(t, pool, accountID)
-	}
-	trace := aistudio.NewTrace()
-	trace.SetRequestID("req-reclaim")
-	startedAt := time.Now()
-	lease, err := service.acquireWarmLease(aistudio.ContextWithTrace(ctx, trace), aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"})
-	if err != nil {
-		t.Fatalf("选号失败: %v", err)
-	}
-	defer lease.Release()
-	if lease.Account().ID != partitionNormalC {
-		t.Fatalf("应启动备用账号 C，实际 %s", lease.Account().ID)
-	}
-	if elapsed := time.Since(startedAt); elapsed >= schedulingRecheck {
-		t.Fatalf("回收死槽位用了 %s，不应等待调度复查", elapsed)
-	}
-	warm := sortedWarm(manager)
-	if len(warm) != 2 || !slices.Contains(warm, partitionNormalC) {
-		t.Fatalf("应只回收一个死槽位，驻留 Worker = %v", warm)
-	}
-	if !hasLogContaining(requests, "回收冷却占位") {
-		t.Fatalf("应记录回收日志，日志 = %v", serviceLogMessages(requests))
-	}
-	requests.mu.Lock()
-	defer requests.mu.Unlock()
-	for _, entry := range requests.logs {
-		if entry.Event == "request.progress" && entry.Request != nil && entry.Request.ID == "req-reclaim" && strings.Contains(entry.Message, "回收冷却占位") {
-			return
+		trace := aistudio.NewTrace()
+		trace.SetRequestID("req-reclaim")
+		startedAt := time.Now()
+		lease, err := service.acquireWarmLease(aistudio.ContextWithTrace(ctx, trace), aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent"})
+		if err != nil {
+			t.Fatalf("选号失败: %v", err)
 		}
-	}
-	t.Fatal("请求时间线应有回收死槽位的记录")
+		defer lease.Release()
+		if lease.Account().ID != partitionNormalC {
+			t.Fatalf("应启动备用账号 C，实际 %s", lease.Account().ID)
+		}
+		if elapsed := time.Since(startedAt); elapsed != 0 {
+			t.Fatalf("回收死槽位用了 %s，不应等待调度复查", elapsed)
+		}
+		warm := sortedWarm(manager)
+		if len(warm) != 2 || !slices.Contains(warm, partitionNormalC) {
+			t.Fatalf("应只回收一个死槽位，驻留 Worker = %v", warm)
+		}
+		if !hasLogContaining(requests, "回收冷却占位") {
+			t.Fatalf("应记录回收日志，日志 = %v", serviceLogMessages(requests))
+		}
+		requests.mu.Lock()
+		defer requests.mu.Unlock()
+		for _, entry := range requests.logs {
+			if entry.Event == "request.progress" && entry.Request != nil && entry.Request.ID == "req-reclaim" && strings.Contains(entry.Message, "回收冷却占位") {
+				return
+			}
+		}
+		t.Fatal("请求时间线应有回收死槽位的记录")
+	})
 }
 
 // TestAcquireLeaseNeverReclaimsBusyDeadWorker 死槽位的账号仍有进行中的请求时不被回收；还有没冷却的备用账号，
