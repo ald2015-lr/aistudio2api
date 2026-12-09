@@ -3,6 +3,7 @@ package aistudio
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -82,43 +83,47 @@ func TestStreamStartHoldExtensionLimit(t *testing.T) {
 }
 
 // TestStreamStartHoldExtend 生成服务直接延长写出响应头前的等待（不在主用列表里的模型的出口排队）：不大于 0 的不计，
-// 与现场冷启动的延长累加，改用其他模型之后的延长照样算进改用之后的等待；状态变化时通知等待方；nil 上安全
+// 与现场冷启动的延长累加，改用其他模型之后的延长照样算进改用之后的等待；状态变化时通知等待方；nil 上安全。
+// 在 synctest 气泡里按假时钟走：取 startedAt 到 RestartWait 之间假时钟不前进，改用时刻正好在 startedAt 之后 2s，改用后的等待上限
+// 正好是 7.4s（原先允许 ±50ms）。原先按墙钟计，这之间停顿超过 50ms 时改用时刻跟着推后，上限超出误差，CI 上会偶发失败
 func TestStreamStartHoldExtend(t *testing.T) {
-	var none *StreamStartHold
-	none.Extend(time.Second)
-	if none.Extension() != 0 {
-		t.Fatal("nil 上的 Extend 应不做任何事")
-	}
-	hold := NewStreamStartHold()
-	hold.Extend(0)
-	hold.Extend(-time.Second)
-	select {
-	case <-hold.Changed():
-		t.Fatal("不延长时不应通知")
-	default:
-	}
-	hold.Extend(300 * time.Millisecond)
-	select {
-	case <-hold.Changed():
-	default:
-		t.Fatal("延长后应有通知")
-	}
-	hold.BeginColdStart(time.Second)
-	hold.EndColdStart(200 * time.Millisecond)
-	hold.Extend(100 * time.Millisecond)
-	if got := hold.Extension(); got != 600*time.Millisecond {
-		t.Fatalf("要延长的等待 = %s，期望 300ms + 冷启动 200ms + 100ms", got)
-	}
-	startedAt := time.Now().Add(-2 * time.Second)
-	if got := hold.Limit(startedAt, 5*time.Second); got != 5600*time.Millisecond {
-		t.Fatalf("等待上限 = %s，期望 5s + 600ms", got)
-	}
-	// 改用其他模型后：从改用时刻起重新等，之后的延长照样加上
-	hold.RestartWait(3 * time.Second)
-	hold.Extend(400 * time.Millisecond)
-	if got := hold.Limit(startedAt, 5*time.Second); got < 7400*time.Millisecond-50*time.Millisecond || got > 7400*time.Millisecond+50*time.Millisecond {
-		t.Fatalf("改用后的等待上限 = %s，期望约 2s（改用时刻）+ 5s + 改用后的 400ms", got)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var none *StreamStartHold
+		none.Extend(time.Second)
+		if none.Extension() != 0 {
+			t.Fatal("nil 上的 Extend 应不做任何事")
+		}
+		hold := NewStreamStartHold()
+		hold.Extend(0)
+		hold.Extend(-time.Second)
+		select {
+		case <-hold.Changed():
+			t.Fatal("不延长时不应通知")
+		default:
+		}
+		hold.Extend(300 * time.Millisecond)
+		select {
+		case <-hold.Changed():
+		default:
+			t.Fatal("延长后应有通知")
+		}
+		hold.BeginColdStart(time.Second)
+		hold.EndColdStart(200 * time.Millisecond)
+		hold.Extend(100 * time.Millisecond)
+		if got := hold.Extension(); got != 600*time.Millisecond {
+			t.Fatalf("要延长的等待 = %s，期望 300ms + 冷启动 200ms + 100ms", got)
+		}
+		startedAt := time.Now().Add(-2 * time.Second)
+		if got := hold.Limit(startedAt, 5*time.Second); got != 5600*time.Millisecond {
+			t.Fatalf("等待上限 = %s，期望 5s + 600ms", got)
+		}
+		// 改用其他模型后：从改用时刻起重新等，之后的延长照样加上
+		hold.RestartWait(3 * time.Second)
+		hold.Extend(400 * time.Millisecond)
+		if got := hold.Limit(startedAt, 5*time.Second); got != 7400*time.Millisecond {
+			t.Fatalf("改用后的等待上限 = %s，期望 2s（改用时刻）+ 5s + 改用后的 400ms", got)
+		}
+	})
 }
 
 // TestStreamStartHoldAway 不在排队的一段（不在主用列表里的模型取得租约后的尝试、失败处理与换号退避）：进行中时等待上限远大于 API 层的
@@ -177,25 +182,30 @@ func TestStreamStartHoldAway(t *testing.T) {
 }
 
 // TestStreamStartHoldAwayRestart 这段进行中改用其他模型（或首个事件之前重发）：改用之后的等待只再加这段在改用之后的部分，不把改用之前的
-// 部分算进去（这段结束时 EndAway 按整段延长）；没有改用时整段都算
+// 部分算进去（这段结束时 EndAway 按整段延长）；没有改用时整段都算。
+// 在 synctest 气泡里按假时钟走：两次 sleep 正好让假时钟前进 200ms、100ms，其余语句之间假时钟不前进，等待上限正好是
+// 200ms + 2s + 100ms = 2.3s（原先允许 ±30ms）。原先按墙钟计，取 awayStarted 到 BeginAway、EndAway 到取 after 之间停顿超过 30ms 时，
+// 上限与按测试这边的时刻算出的期望值相差超出误差，CI 上会偶发失败
 func TestStreamStartHoldAwayRestart(t *testing.T) {
-	const wait = time.Second
-	const target = 2 * time.Second
-	hold := NewStreamStartHold()
-	startedAt := time.Now()
-	awayStarted := time.Now()
-	hold.BeginAway()
-	time.Sleep(200 * time.Millisecond)
-	hold.RestartWait(target)
-	restartedAt := time.Now()
-	time.Sleep(100 * time.Millisecond)
-	hold.EndAway(time.Since(awayStarted))
-	after := time.Since(restartedAt)
-	got := hold.Limit(startedAt, wait)
-	want := restartedAt.Sub(startedAt) + target + after
-	if got < want-30*time.Millisecond || got > want+30*time.Millisecond {
-		t.Fatalf("改用后的等待上限 = %s，期望约 %s（改用时刻 + 目标模型的 2s + 改用之后的约 100ms，不含改用之前的约 200ms）", got, want)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const wait = time.Second
+		const target = 2 * time.Second
+		hold := NewStreamStartHold()
+		startedAt := time.Now()
+		awayStarted := time.Now()
+		hold.BeginAway()
+		time.Sleep(200 * time.Millisecond)
+		hold.RestartWait(target)
+		restartedAt := time.Now()
+		time.Sleep(100 * time.Millisecond)
+		hold.EndAway(time.Since(awayStarted))
+		after := time.Since(restartedAt)
+		got := hold.Limit(startedAt, wait)
+		want := restartedAt.Sub(startedAt) + target + after
+		if want != 2300*time.Millisecond || got != want {
+			t.Fatalf("改用后的等待上限 = %s，期望 %s 且为 2.3s（改用时刻 200ms + 目标模型的 2s + 改用之后的 100ms，不含改用之前的 200ms）", got, want)
+		}
+	})
 }
 
 // TestStreamStartHoldPin 模型过载的扣住响应头（Pin/Unpin）：计数，扣住时等待上限同不在排队的一段一样只受 API 层总上限约束，与 BeginAway 各自计数、

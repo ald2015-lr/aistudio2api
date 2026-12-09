@@ -11,6 +11,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -413,7 +414,10 @@ func gatedResponse(body *gatedBody) func() (*RPCResponse, error) {
 }
 
 // TestToolGuardHoldsUntilCall 必须调用时正文与思考先扣住：调用出现之前事件流上没有任何事件（首事件计时暂停一次），调用到达后按原顺序
-// 先交出扣住的思考与正文、再交出调用，之后的事件照常转发；auto 模式只有 strict 的契约不扣住，正文立即交出
+// 先交出扣住的思考与正文、再交出调用，之后的事件照常转发；auto 模式只有 strict 的契约不扣住，正文立即交出。
+// 每个子测试在 synctest 气泡里按假时钟走：300ms 的等待只在解码协程读完 head、停在等 tail 之后才到期，到期时扣住的思考与正文
+// 一定已经解析过（首事件计时已暂停）；不扣住时思考在假时钟前进之前交出，用时正好为 0。原先按墙钟计，解码协程第一次读 head
+// 之前停顿超过 300ms 时，扣住的子测试看到首事件计时还没暂停、不扣住的子测试等不到思考，CI 上会偶发失败
 func TestToolGuardHoldsUntilCall(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -424,45 +428,53 @@ func TestToolGuardHoldsUntilCall(t *testing.T) {
 		{name: "strict 不扣住", tools: guardTools("auto", "", true)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			body := &gatedBody{
-				head:    strings.NewReader("[[" + guardThoughtFrame + "," + guardTextFrame + ","),
-				tail:    strings.NewReader(guardCallFrame + "," + guardAfterText + "," + regenStopFrame + "]]"),
-				release: make(chan struct{}),
-			}
-			upstream := &regenUpstream{responses: []func() (*RPCResponse, error){gatedResponse(body)}}
-			clock := &fakeFirstEventClock{window: time.Minute, restartOK: true}
-			ctx := ContextWithFirstEventClock(context.Background(), clock)
-			events, err := guardClient(t, "test", upstream).Generate(ctx, guardRequest(t, test.tools))
-			if err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case event := <-events:
+			synctest.Test(t, func(t *testing.T) {
+				body := &gatedBody{
+					head:    strings.NewReader("[[" + guardThoughtFrame + "," + guardTextFrame + ","),
+					tail:    strings.NewReader(guardCallFrame + "," + guardAfterText + "," + regenStopFrame + "]]"),
+					release: make(chan struct{}),
+				}
+				// 断言失败提前结束时放开 tail，解码协程读完退出（否则气泡按死锁报错，盖住失败原因）；正常走完时 release 已关闭，这里什么都不做
+				defer func() { _ = body.Close() }()
+				upstream := &regenUpstream{responses: []func() (*RPCResponse, error){gatedResponse(body)}}
+				clock := &fakeFirstEventClock{window: time.Minute, restartOK: true}
+				ctx := ContextWithFirstEventClock(context.Background(), clock)
+				startedAt := time.Now()
+				events, err := guardClient(t, "test", upstream).Generate(ctx, guardRequest(t, test.tools))
+				if err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case event := <-events:
+					if test.hold {
+						t.Fatalf("调用出现之前不应交出事件，收到 %s", event.Kind)
+					}
+					if event.Kind != EventReasoning {
+						t.Fatalf("不扣住时首个事件应为思考，收到 %s", event.Kind)
+					}
+					if elapsed := time.Since(startedAt); elapsed != 0 {
+						t.Fatalf("不扣住时思考应立即交出，用时 %s", elapsed)
+					}
+				case <-time.After(300 * time.Millisecond):
+					if !test.hold {
+						t.Fatal("不扣住时思考应立即交出")
+					}
+				}
+				if pauses := clock.pauses.Load(); test.hold && pauses != 1 || !test.hold && pauses != 0 {
+					t.Fatalf("首事件计时暂停 %d 次，扣住=%v", pauses, test.hold)
+				}
+				close(body.release)
+				got := collectEvents(t, events)
 				if test.hold {
-					t.Fatalf("调用出现之前不应交出事件，收到 %s", event.Kind)
+					want := []EventKind{EventReasoning, EventText, EventToolCall, EventText, EventUsage, EventFinish}
+					if fmt.Sprint(eventKinds(got)) != fmt.Sprint(want) || got[1].Text != "plain answer" || got[3].Text != "after call" {
+						t.Fatalf("事件 = %v，期望 %v（扣住的事件按原顺序在调用之前交出）", eventKinds(got), want)
+					}
 				}
-				if event.Kind != EventReasoning {
-					t.Fatalf("不扣住时首个事件应为思考，收到 %s", event.Kind)
+				if upstream.calls() != 1 {
+					t.Fatalf("满足约束时只发送 1 次，实际 %d", upstream.calls())
 				}
-			case <-time.After(300 * time.Millisecond):
-				if !test.hold {
-					t.Fatal("不扣住时思考应立即交出")
-				}
-			}
-			if pauses := clock.pauses.Load(); test.hold && pauses != 1 || !test.hold && pauses != 0 {
-				t.Fatalf("首事件计时暂停 %d 次，扣住=%v", pauses, test.hold)
-			}
-			close(body.release)
-			got := collectEvents(t, events)
-			if test.hold {
-				want := []EventKind{EventReasoning, EventText, EventToolCall, EventText, EventUsage, EventFinish}
-				if fmt.Sprint(eventKinds(got)) != fmt.Sprint(want) || got[1].Text != "plain answer" || got[3].Text != "after call" {
-					t.Fatalf("事件 = %v，期望 %v（扣住的事件按原顺序在调用之前交出）", eventKinds(got), want)
-				}
-			}
-			if upstream.calls() != 1 {
-				t.Fatalf("满足约束时只发送 1 次，实际 %d", upstream.calls())
-			}
+			})
 		})
 	}
 }
@@ -830,38 +842,45 @@ func delayedGuardResponse(delay time.Duration, body string) func() (*RPCResponse
 
 // TestToolGuardFirstEventWindowUsesHeldDelay 开启首事件超时时，扣住过事件的这次按“到扣住第一个事件的耗时”判断首事件超时够不够：
 // 首个事件立即到达并被扣住、整段较长（超过首事件超时）却只回复文字时照常重新生成；到扣住第一个事件就已超过首事件超时的 1/1.2 时
-// 不重新生成，说明写明是到扣住首个事件的耗时
+// 不重新生成，说明写明是到扣住首个事件的耗时。
+// 子测试“首事件很快、整段较长”在 synctest 气泡里按假时钟走：发送到扣住首个事件之间假时钟不前进（正好为 0），整段正好 250ms。
+// 原先按墙钟计，这之间停顿超过约 125ms（150ms 的首事件超时除以 1.2）时被当作等首事件就已不够，不重新生成、以违约结束，
+// CI 上会偶发失败。“等首事件就已不够”留在墙钟上：停顿只会让到扣住首个事件的耗时更长，结论不变；放进气泡时到扣住首个事件的耗时
+// 与整段耗时相同（都是 200ms），说明改写“本次耗时”，测不到它要检查的“本次到扣住首个事件的耗时”
 func TestToolGuardFirstEventWindowUsesHeldDelay(t *testing.T) {
 	t.Run("首事件很快、整段较长", func(t *testing.T) {
-		body := &gatedBody{
-			head:    strings.NewReader("[[" + guardThoughtFrame + ","),
-			tail:    strings.NewReader(guardTextFrame + "," + regenStopFrame + "]]"),
-			release: make(chan struct{}),
-		}
-		time.AfterFunc(250*time.Millisecond, func() { _ = body.Close() })
-		upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
-			gatedResponse(body),
-			streamResponse(regenStream("", guardCallFrame, regenStopFrame)),
-		}}
-		notes := &noteRecorder{}
-		clock := &fakeFirstEventClock{window: 150 * time.Millisecond, restartOK: true}
-		budget := NewRegenerationBudget()
-		ctx := ContextWithFirstEventClock(ContextWithRegenerationBudget(notes.context(context.Background()), budget), clock)
-		events, err := guardClient(t, "test", upstream).Generate(ctx, guardRequest(t, guardTools("required", guardFunction, false)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		got := collectEvents(t, events)
-		if kinds := eventKinds(got); len(got) != 3 || kinds[0] != EventToolCall || guardHasText(got, "plain answer") {
-			t.Fatalf("事件 = %v，期望重新生成后的调用", kinds)
-		}
-		if upstream.calls() != 2 || budget.Used() != 1 || clock.pauses.Load() != 1 || clock.restarts.Load() != 1 {
-			t.Fatalf("发送 %d 次、重新生成 %d 次、暂停 %d 次、重新起算 %d 次，请求说明 = %v",
-				upstream.calls(), budget.Used(), clock.pauses.Load(), clock.restarts.Load(), notes.notes)
-		}
-		if notes.count("首事件超时不到") != 0 || notes.count("工具约束未满足，同账号重新生成 | 原因=要求调用工具 Kei_Workflow") != 1 {
-			t.Fatalf("请求说明 = %v", notes.notes)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			body := &gatedBody{
+				head:    strings.NewReader("[[" + guardThoughtFrame + ","),
+				tail:    strings.NewReader(guardTextFrame + "," + regenStopFrame + "]]"),
+				release: make(chan struct{}),
+			}
+			time.AfterFunc(250*time.Millisecond, func() { _ = body.Close() })
+			upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
+				gatedResponse(body),
+				streamResponse(regenStream("", guardCallFrame, regenStopFrame)),
+			}}
+			notes := &noteRecorder{}
+			clock := &fakeFirstEventClock{window: 150 * time.Millisecond, restartOK: true}
+			budget := NewRegenerationBudget()
+			ctx := ContextWithFirstEventClock(ContextWithRegenerationBudget(notes.context(context.Background()), budget), clock)
+			events, err := guardClient(t, "test", upstream).Generate(ctx, guardRequest(t, guardTools("required", guardFunction, false)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := collectEvents(t, events)
+			if kinds := eventKinds(got); len(got) != 3 || kinds[0] != EventToolCall || guardHasText(got, "plain answer") {
+				t.Fatalf("事件 = %v，期望重新生成后的调用", kinds)
+			}
+			if upstream.calls() != 2 || budget.Used() != 1 || clock.pauses.Load() != 1 || clock.restarts.Load() != 1 {
+				t.Fatalf("发送 %d 次、重新生成 %d 次、暂停 %d 次、重新起算 %d 次，请求说明 = %v",
+					upstream.calls(), budget.Used(), clock.pauses.Load(), clock.restarts.Load(), notes.notes)
+			}
+			if notes.count("首事件超时不到") != 0 || notes.count("工具约束未满足，同账号重新生成 | 原因=要求调用工具 Kei_Workflow") != 1 ||
+				notes.count("| 第 1/2 次 | 本次耗时=250ms |") != 1 {
+				t.Fatalf("请求说明 = %v", notes.notes)
+			}
+		})
 	})
 	t.Run("等首事件就已不够", func(t *testing.T) {
 		upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
@@ -908,56 +927,64 @@ func (body *slowInterruptedBody) Read(buffer []byte) (int, error) {
 func (body *slowInterruptedBody) Close() error { return nil }
 
 // TestToolGuardHeldStreamRegenerationFirstEventWindow 必须调用时扣住的正文之后流中断（批次 B 的重新生成）：首事件超时同样按到扣住
-// 第一个事件的耗时判断，整段超过首事件超时、首个事件却很快时照常原样重发
+// 第一个事件的耗时判断，整段超过首事件超时、首个事件却很快时照常原样重发。
+// 在 synctest 气泡里按假时钟走：发送到扣住首个事件之间假时钟不前进（正好为 0），流中断前的 250ms 正好是本次耗时。原先按墙钟计，
+// 这之间停顿超过约 125ms（150ms 的首事件超时除以 1.2）时被当作等首事件就已不够，不重新生成、以违约结束，CI 上会偶发失败
 func TestToolGuardHeldStreamRegenerationFirstEventWindow(t *testing.T) {
-	upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
-		func() (*RPCResponse, error) {
-			return &RPCResponse{
-				StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}},
-				Body: &slowInterruptedBody{head: strings.NewReader("[[" + guardTextFrame + ","), delay: 250 * time.Millisecond},
-			}, nil
-		},
-		streamResponse(regenStream("", guardCallFrame, regenStopFrame)),
-	}}
-	notes := &noteRecorder{}
-	clock := &fakeFirstEventClock{window: 150 * time.Millisecond, restartOK: true}
-	ctx := ContextWithFirstEventClock(notes.context(context.Background()), clock)
-	events, err := guardClient(t, "test", upstream).Generate(ctx, guardRequest(t, guardTools("required", guardFunction, false)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := collectEvents(t, events)
-	if kinds := eventKinds(got); len(got) != 3 || kinds[0] != EventToolCall || guardHasText(got, "plain answer") {
-		t.Fatalf("事件 = %v，期望重新生成后的调用", kinds)
-	}
-	if upstream.calls() != 2 || notes.count("客户端还没收到内容，同账号重新生成 | 第 1/2 次 | 流中断") != 1 || notes.count("首事件超时不到") != 0 {
-		t.Fatalf("发送 %d 次，请求说明 = %v", upstream.calls(), notes.notes)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
+			func() (*RPCResponse, error) {
+				return &RPCResponse{
+					StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}},
+					Body: &slowInterruptedBody{head: strings.NewReader("[[" + guardTextFrame + ","), delay: 250 * time.Millisecond},
+				}, nil
+			},
+			streamResponse(regenStream("", guardCallFrame, regenStopFrame)),
+		}}
+		notes := &noteRecorder{}
+		clock := &fakeFirstEventClock{window: 150 * time.Millisecond, restartOK: true}
+		ctx := ContextWithFirstEventClock(notes.context(context.Background()), clock)
+		events, err := guardClient(t, "test", upstream).Generate(ctx, guardRequest(t, guardTools("required", guardFunction, false)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collectEvents(t, events)
+		if kinds := eventKinds(got); len(got) != 3 || kinds[0] != EventToolCall || guardHasText(got, "plain answer") {
+			t.Fatalf("事件 = %v，期望重新生成后的调用", kinds)
+		}
+		if upstream.calls() != 2 || notes.count("客户端还没收到内容，同账号重新生成 | 第 1/2 次 | 流中断 | 本次耗时=250ms |") != 1 || notes.count("首事件超时不到") != 0 {
+			t.Fatalf("发送 %d 次，请求说明 = %v", upstream.calls(), notes.notes)
+		}
+	})
 }
 
 // TestToolGuardRemainingDeadlineShort 请求期限的剩余不到本次整段耗时的 1.2 倍时不重新生成：只发送 1 次、以违约结束，
-// 请求说明写明剩余期限不足，重新生成次数没有被占用
+// 请求说明写明剩余期限不足，重新生成次数没有被占用。
+// 在 synctest 气泡里按假时钟走：500ms 的期限到第一次响应只过去 delayedGuardResponse 的 300ms，剩余正好 200ms。原先按墙钟计，
+// 建期限到 Generate 之间停顿超过 200ms 时，第一次响应处理时期限已到，事件流没有违约就结束，CI 上会偶发失败
 func TestToolGuardRemainingDeadlineShort(t *testing.T) {
-	upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
-		delayedGuardResponse(300*time.Millisecond, regenStream("", guardTextFrame, regenStopFrame)),
-		streamResponse(regenStream("", guardCallFrame, regenStopFrame)),
-	}}
-	notes := &noteRecorder{}
-	budget := NewRegenerationBudget()
-	ctx, cancel := context.WithTimeout(ContextWithRegenerationBudget(notes.context(context.Background()), budget), 500*time.Millisecond)
-	defer cancel()
-	events, err := guardClient(t, "test", upstream).Generate(ctx, guardRequest(t, guardTools("required", guardFunction, false)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := collectEvents(t, events)
-	if violation := guardContractError(got); len(got) != 1 || violation == nil || violation.Kind != ToolContractMissingCall || violation.Attempts != 1 {
-		t.Fatalf("事件 = %v，期望只有违约", eventKinds(got))
-	}
-	if upstream.calls() != 1 || budget.Used() != 0 ||
-		notes.count("工具约束未满足，剩余期限不足（不到本次耗时的 1.2 倍），不重新生成 | 剩余=") != 1 {
-		t.Fatalf("发送 %d 次、重新生成 %d 次，请求说明 = %v", upstream.calls(), budget.Used(), notes.notes)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
+			delayedGuardResponse(300*time.Millisecond, regenStream("", guardTextFrame, regenStopFrame)),
+			streamResponse(regenStream("", guardCallFrame, regenStopFrame)),
+		}}
+		notes := &noteRecorder{}
+		budget := NewRegenerationBudget()
+		ctx, cancel := context.WithTimeout(ContextWithRegenerationBudget(notes.context(context.Background()), budget), 500*time.Millisecond)
+		defer cancel()
+		events, err := guardClient(t, "test", upstream).Generate(ctx, guardRequest(t, guardTools("required", guardFunction, false)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collectEvents(t, events)
+		if violation := guardContractError(got); len(got) != 1 || violation == nil || violation.Kind != ToolContractMissingCall || violation.Attempts != 1 {
+			t.Fatalf("事件 = %v，期望只有违约", eventKinds(got))
+		}
+		if upstream.calls() != 1 || budget.Used() != 0 ||
+			notes.count("工具约束未满足，剩余期限不足（不到本次耗时的 1.2 倍），不重新生成 | 剩余=200ms |") != 1 {
+			t.Fatalf("发送 %d 次、重新生成 %d 次，请求说明 = %v", upstream.calls(), budget.Used(), notes.notes)
+		}
+	})
 }
 
 // TestToolGuardContentBlockedFinish 必须调用时上游以内容拦截类原因结束（safety 等）：加强工具要求对它基本没有作用，不重新生成、

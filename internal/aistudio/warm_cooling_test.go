@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -99,69 +100,73 @@ func TestWarmWorkerStatesNonGenerateModel(t *testing.T) {
 }
 
 // TestCoolingCandidateCount 冷却中的候选按调度分类口径计数：是该模型的候选、所有支持的启用通道都在冷却（含短冷却）才计；
-// 不是候选（目录不支持、不在号池）的账户、只冷却一个通道的账户与不在列表里的账户不计，冷却到期后不再计
+// 不是候选（目录不支持、不在号池）的账户、只冷却一个通道的账户与不在列表里的账户不计，冷却到期后不再计。
+// 在 synctest 气泡里按假时钟走：取 short 到三次写入 30ms 短冷却之间假时钟不前进，等它到期的 sleep 也立即完成。原先按墙钟计，
+// 这之间停顿超过 30ms 时期限已过，写入报“冷却期限必须在未来”，CI 上会偶发失败
 func TestCoolingCandidateCount(t *testing.T) {
-	model := warmCoolingModel(strikeModel)
-	other := warmCoolingModel("other-model")
-	ids := []string{"cool-a@example.com", "cool-b@example.com", "cool-c@example.com", "cool-d@example.com", "cool-e@example.com", "cool-f@example.com"}
-	accounts := []*Account{
-		indexTestAccount(ids[0], BenefitTierFree, []Model{model}),
-		indexTestAccount(ids[1], BenefitTierFree, []Model{model}),
-		indexTestAccount(ids[2], BenefitTierUltra, []Model{model}),
-		indexTestAccount(ids[3], BenefitTierFree, []Model{other}),
-		indexTestAccount(ids[4], BenefitTierFree, []Model{model}),
-		indexTestAccount(ids[5], BenefitTierFree, []Model{model}),
-	}
-	pool := NewAccountPool(accounts, 2)
-	for _, id := range ids {
-		if id == ids[3] {
-			continue
+	synctest.Test(t, func(t *testing.T) {
+		model := warmCoolingModel(strikeModel)
+		other := warmCoolingModel("other-model")
+		ids := []string{"cool-a@example.com", "cool-b@example.com", "cool-c@example.com", "cool-d@example.com", "cool-e@example.com", "cool-f@example.com"}
+		accounts := []*Account{
+			indexTestAccount(ids[0], BenefitTierFree, []Model{model}),
+			indexTestAccount(ids[1], BenefitTierFree, []Model{model}),
+			indexTestAccount(ids[2], BenefitTierUltra, []Model{model}),
+			indexTestAccount(ids[3], BenefitTierFree, []Model{other}),
+			indexTestAccount(ids[4], BenefitTierFree, []Model{model}),
+			indexTestAccount(ids[5], BenefitTierFree, []Model{model}),
 		}
-		if err := pool.SetBuildCatalog(id, []Model{model}); err != nil {
-			t.Fatal(err)
+		pool := NewAccountPool(accounts, 2)
+		for _, id := range ids {
+			if id == ids[3] {
+				continue
+			}
+			if err := pool.SetBuildCatalog(id, []Model{model}); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	pool.SetUpstreamChannels([]Channel{ChannelPlayground, ChannelBuild})
-	build := ChannelCooldownScope(ChannelBuild, strikeModel)
-	checkedAt := time.Now().Add(-time.Minute)
-	// a：两个通道都在短冷却（30 秒）；c：Ultra 账户两个通道都冷却 1 小时；d：两个目录都没有该模型（不是候选），全局冷却；
-	// e：只冷却 Playground；f：冷却但不在列表里
-	markTestCooldown(t, pool, ids[3], "", checkedAt, time.Now().Add(time.Hour))
-	for _, scope := range []string{strikeModel, build} {
-		markTestCooldown(t, pool, ids[0], scope, checkedAt, time.Now().Add(30*time.Second))
-		markTestCooldown(t, pool, ids[2], scope, checkedAt, time.Now().Add(time.Hour))
-		markTestCooldown(t, pool, ids[5], scope, checkedAt, time.Now().Add(time.Hour))
-	}
-	markTestCooldown(t, pool, ids[4], strikeModel, checkedAt, time.Now().Add(time.Hour))
-	listed := ids[:5]
-	selection := AccountSelection{ModelID: "models/" + strikeModel, Method: "generateContent"}
-	for scope, want := range map[PoolScope]int{PoolScopeNormal: 1, PoolScopeUltra: 1, PoolScopeAll: 2} {
-		selection.Pool = scope
-		if got := pool.CoolingCandidateCount(selection, listed); got != want {
-			t.Fatalf("号池 %q 的冷却候选 = %d，期望 %d", scope.String(), got, want)
+		pool.SetUpstreamChannels([]Channel{ChannelPlayground, ChannelBuild})
+		build := ChannelCooldownScope(ChannelBuild, strikeModel)
+		checkedAt := time.Now().Add(-time.Minute)
+		// a：两个通道都在短冷却（30 秒）；c：Ultra 账户两个通道都冷却 1 小时；d：两个目录都没有该模型（不是候选），全局冷却；
+		// e：只冷却 Playground；f：冷却但不在列表里
+		markTestCooldown(t, pool, ids[3], "", checkedAt, time.Now().Add(time.Hour))
+		for _, scope := range []string{strikeModel, build} {
+			markTestCooldown(t, pool, ids[0], scope, checkedAt, time.Now().Add(30*time.Second))
+			markTestCooldown(t, pool, ids[2], scope, checkedAt, time.Now().Add(time.Hour))
+			markTestCooldown(t, pool, ids[5], scope, checkedAt, time.Now().Add(time.Hour))
 		}
-	}
-	// 全局冷却的候选同样计入
-	markTestCooldown(t, pool, ids[1], "", checkedAt, time.Now().Add(time.Hour))
-	selection.Pool = PoolScopeNormal
-	if got := pool.CoolingCandidateCount(selection, listed); got != 2 {
-		t.Fatalf("b 全局冷却后普通号池的冷却候选 = %d，期望 2", got)
-	}
-	if got := pool.CoolingCandidateCount(selection, nil); got != 0 {
-		t.Fatalf("空列表的冷却候选 = %d", got)
-	}
-	var missing *AccountPool
-	if got := missing.CoolingCandidateCount(selection, listed); got != 0 {
-		t.Fatalf("nil 账户池的冷却候选 = %d", got)
-	}
-	// 冷却到期后不再计入
-	short := time.Now().Add(30 * time.Millisecond)
-	markTestCooldown(t, pool, ids[1], "", checkedAt.Add(time.Second), short)
-	for _, scope := range []string{strikeModel, build} {
-		markTestCooldown(t, pool, ids[0], scope, checkedAt.Add(time.Second), short)
-	}
-	time.Sleep(time.Until(short) + 20*time.Millisecond)
-	if got := pool.CoolingCandidateCount(selection, listed); got != 0 {
-		t.Fatalf("冷却到期后普通号池的冷却候选 = %d，期望 0", got)
-	}
+		markTestCooldown(t, pool, ids[4], strikeModel, checkedAt, time.Now().Add(time.Hour))
+		listed := ids[:5]
+		selection := AccountSelection{ModelID: "models/" + strikeModel, Method: "generateContent"}
+		for scope, want := range map[PoolScope]int{PoolScopeNormal: 1, PoolScopeUltra: 1, PoolScopeAll: 2} {
+			selection.Pool = scope
+			if got := pool.CoolingCandidateCount(selection, listed); got != want {
+				t.Fatalf("号池 %q 的冷却候选 = %d，期望 %d", scope.String(), got, want)
+			}
+		}
+		// 全局冷却的候选同样计入
+		markTestCooldown(t, pool, ids[1], "", checkedAt, time.Now().Add(time.Hour))
+		selection.Pool = PoolScopeNormal
+		if got := pool.CoolingCandidateCount(selection, listed); got != 2 {
+			t.Fatalf("b 全局冷却后普通号池的冷却候选 = %d，期望 2", got)
+		}
+		if got := pool.CoolingCandidateCount(selection, nil); got != 0 {
+			t.Fatalf("空列表的冷却候选 = %d", got)
+		}
+		var missing *AccountPool
+		if got := missing.CoolingCandidateCount(selection, listed); got != 0 {
+			t.Fatalf("nil 账户池的冷却候选 = %d", got)
+		}
+		// 冷却到期后不再计入
+		short := time.Now().Add(30 * time.Millisecond)
+		markTestCooldown(t, pool, ids[1], "", checkedAt.Add(time.Second), short)
+		for _, scope := range []string{strikeModel, build} {
+			markTestCooldown(t, pool, ids[0], scope, checkedAt.Add(time.Second), short)
+		}
+		time.Sleep(time.Until(short) + 20*time.Millisecond)
+		if got := pool.CoolingCandidateCount(selection, listed); got != 0 {
+			t.Fatalf("冷却到期后普通号池的冷却候选 = %d，期望 0", got)
+		}
+	})
 }
