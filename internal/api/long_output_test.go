@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -263,22 +264,27 @@ func TestLongOutputProtocolEntry(t *testing.T) {
 }
 
 // TestLongOutputHeartbeatBetweenRounds 续写两轮之间没有事件（准备下一轮、等账号每分钟窗口）时数据型心跳照常写出，保持连接；
-// 两轮的正文接在同一条流里，只有一个结束块
+// 两轮的正文接在同一条流里，只有一个结束块。
+// 在 synctest 气泡里按假时钟走：两轮之间 150ms 的静默里一定有 30ms 的心跳到期。原先按墙钟计，处理协程写出第一轮之后、
+// 重设心跳计时器之前停顿超过 150ms 时，第二轮已在等，重设时把已到期的心跳丢掉，两轮之间没有心跳，一次 350ms 的停顿就失败。
+// 心跳个数不收紧：150ms 的第 5 次心跳与第二轮同一时刻到，先后不定
 func TestLongOutputHeartbeatBetweenRounds(t *testing.T) {
-	withHeartbeatInterval(t, 30*time.Millisecond)
-	steps := []pacedStep{
-		{delay: 0, event: aistudio.Event{Kind: aistudio.EventText, Text: "第一轮"}},
-		{delay: 150 * time.Millisecond, event: aistudio.Event{Kind: aistudio.EventText, Text: "第二轮"}},
-		{delay: 0, event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
-	}
-	service := &pacedEventsService{modelListService: modelListService{models: longTestModels()}, steps: steps}
-	handler := NewHandler(service, Config{APIKey: "sk-test"})
-	recorder := postJSON(t, handler, "/v1beta/models/long-gemini-3.8-flash:streamGenerateContent?alt=sse",
-		`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, nil)
-	got := collapseRuns(geminiStreamKinds(t, recorder.Body.String()))
-	if want := []string{"text", "hb-text", "text", "finish"}; strings.Join(got, ",") != strings.Join(want, ",") {
-		t.Fatalf("流 = %v，期望两轮之间有心跳: %s", got, recorder.Body.String())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		withHeartbeatInterval(t, 30*time.Millisecond)
+		steps := []pacedStep{
+			{delay: 0, event: aistudio.Event{Kind: aistudio.EventText, Text: "第一轮"}},
+			{delay: 150 * time.Millisecond, event: aistudio.Event{Kind: aistudio.EventText, Text: "第二轮"}},
+			{delay: 0, event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
+		}
+		service := &pacedEventsService{modelListService: modelListService{models: longTestModels()}, steps: steps}
+		handler := NewHandler(service, Config{APIKey: "sk-test"})
+		recorder := postJSON(t, handler, "/v1beta/models/long-gemini-3.8-flash:streamGenerateContent?alt=sse",
+			`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`, nil)
+		got := collapseRuns(geminiStreamKinds(t, recorder.Body.String()))
+		if want := []string{"text", "hb-text", "text", "finish"}; strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("流 = %v，期望两轮之间有心跳: %s", got, recorder.Body.String())
+		}
+	})
 }
 
 // TestRequestModelBases 请求模型名可能对应的目录 ID：原名在前，依次逐个剥离后缀，long- 前缀去掉后再剥一遍；能按这些名称解析到的目录 ID
