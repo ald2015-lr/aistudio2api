@@ -122,18 +122,41 @@ func (e *EmptyModelCatalogError) Is(target error) bool {
 	return target == ErrEmptyModelCatalog
 }
 
-// CatalogRateLimited 判断目录同步失败是否应全局暂停：上游 429 或协议错误码 8（RESOURCE_EXHAUSTED），以及连不上代理
-// （拨号或代理握手失败）。这些失败与具体账户无关，继续按账户重试只会把出口打得更满
-func CatalogRateLimited(err error) bool {
+// CatalogPauseCause 为目录同步失败触发全局暂停的起因（见 CatalogPauseCauseOf）
+type CatalogPauseCause uint8
+
+const (
+	// CatalogPauseNone 不触发全局暂停
+	CatalogPauseNone CatalogPauseCause = iota
+	// CatalogPauseRateLimited 为上游 429 或协议错误码 8（RESOURCE_EXHAUSTED）
+	CatalogPauseRateLimited
+	// CatalogPauseUnreachable 为连不上出口：拨号或代理握手失败（错误链上第一个 *net.OpError 的 Op 为 dial 或 proxyconnect；
+	// 配了代理时是连不上代理，直连时是连不上上游）
+	CatalogPauseUnreachable
+)
+
+// CatalogPauseCauseOf 返回目录同步失败触发全局暂停的起因：先看错误链上第一个 *RPCError（HTTP 429 或协议错误码 8），再看第一个
+// *net.OpError（Op 为 dial 或 proxyconnect）；两者都有时按上游 429。只看第一个 *net.OpError：SOCKS5 代理连不上时外层是
+// “socks connect”，不在此列（按其他失败退避）
+func CatalogPauseCauseOf(err error) CatalogPauseCause {
 	if err == nil {
-		return false
+		return CatalogPauseNone
 	}
 	var rpcError *RPCError
 	if errors.As(err, &rpcError) && (rpcError.StatusCode == http.StatusTooManyRequests || rpcError.Code == 8) {
-		return true
+		return CatalogPauseRateLimited
 	}
 	var opError *net.OpError
-	return errors.As(err, &opError) && (opError.Op == "dial" || opError.Op == "proxyconnect")
+	if errors.As(err, &opError) && (opError.Op == "dial" || opError.Op == "proxyconnect") {
+		return CatalogPauseUnreachable
+	}
+	return CatalogPauseNone
+}
+
+// CatalogRateLimited 判断目录同步失败是否应全局暂停：上游 429 或协议错误码 8（RESOURCE_EXHAUSTED），以及连不上出口
+// （拨号或代理握手失败，起因见 CatalogPauseCauseOf）。这些失败与具体账户无关，继续按账户重试只会把出口打得更满
+func CatalogRateLimited(err error) bool {
+	return CatalogPauseCauseOf(err) != CatalogPauseNone
 }
 
 // CatalogRestore 为一个账户从写盘缓存恢复的目录

@@ -415,7 +415,8 @@ export interface AuthRecheckStatus {
 // expired 为超过有效期等待刷新的，auth_suspects 沿用原字段名，为停放的疑似账户数（重启前判定需要登录、冷启动与选号排最后；本次运行内
 // 仍是需要登录、重启后才停放的不算）；
 // queued、running 为排队与进行中的同步；
-// paused_until 与 pause_reason（上游 429 | 出口限流）为暂停；*_1h 为最近一小时的计数，skipped_busy_1h 为账户有进行中的请求、推后刷新的次数
+// paused_until 与 pause_reason（上游 429 | 出口连不通 | 出口限流）为暂停；*_1h 为最近一小时的计数，skipped_busy_1h 为账户有进行中的请求、推后刷新的次数；
+// rate_limited_1h 为上游 429、unreachable_1h 为出口连不通（旧版服务端没有，计在 rate_limited_1h）
 export interface CatalogSyncStatus {
   cached?: number
   from_disk?: number
@@ -429,6 +430,7 @@ export interface CatalogSyncStatus {
   synced_1h?: number
   failed_1h?: number
   rate_limited_1h?: number
+  unreachable_1h?: number
   skipped_busy_1h?: number
 }
 

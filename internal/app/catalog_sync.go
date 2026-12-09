@@ -18,7 +18,8 @@ import (
 // 暂停接新请求）。替换原来的启动全量 fan-out（32 并发，1.24 万账户约 3.5 万个请求、6–13 分钟，诊断 diag_busy_2141）
 // 与失败账户每 30 秒全量重试：
 //   - 速率：常规 2 并发、两次开始至少间隔 1 秒；没有缓存时（首次升级、缓存损坏）填充期 4 并发、间隔 500 毫秒；
-//   - 上游 429（及连不上代理）全局暂停 30 秒起指数增长到 30 分钟，连续 10 次成功后清零；出口限流时该出口上的账户推后；
+//   - 上游 429 与连不上出口（拨号或代理握手失败）全局暂停 30 秒起指数增长到 30 分钟（共用一个指数，暂停原因分别为“上游 429”
+//     “出口连不通”），连续 10 次成功后清零；出口限流时该出口上的账户推后；
 //   - 其他失败按账户退避 1 分钟起到 6 小时；需要登录的账户移出队列；
 //   - 所属组织停用了 AI Studio 的账户（见 org_disabled.go）不再按失败重试，只做长间隔复查（24 小时 ±10%），复查不再返回
 //     “AI Studio app is disabled” 即清除状态、恢复调度；复查遇到其他失败按退避顺延（1 分钟起到 24 小时，401 直接顺延一个间隔），
@@ -58,7 +59,7 @@ const (
 	catalogBusyRetry = 2 * time.Minute
 	// catalogEgressRetry 为账户所在出口限流时推后的时间
 	catalogEgressRetry = 30 * time.Second
-	// catalogPauseBase 与 catalogPauseMax 为上游 429 时的全局暂停（×2^k，±20%）；catalogPauseResetSuccesses 次连续成功后 k 归零
+	// catalogPauseBase 与 catalogPauseMax 为上游 429 或连不上出口时的全局暂停（×2^k，±20%）；catalogPauseResetSuccesses 次连续成功后 k 归零
 	catalogPauseBase           = 30 * time.Second
 	catalogPauseMax            = 30 * time.Minute
 	catalogPauseResetSuccesses = 10
@@ -77,10 +78,12 @@ const (
 	catalogEgressPauseShown = time.Minute
 )
 
-// 暂停原因（状态接口与日志）
+// 暂停原因（状态接口与日志）：上游 429 与出口连不通为全局暂停（rateLimitedLocked，原因为设下这次暂停的那次失败），
+// 出口限流为该出口上的账户推后
 const (
-	catalogPauseUpstream = "上游 429"
-	catalogPauseEgress   = "出口限流"
+	catalogPauseUpstream    = "上游 429"
+	catalogPauseUnreachable = "出口连不通"
+	catalogPauseEgress      = "出口限流"
 )
 
 // catalogTryRefresher 为只在账户空闲时同步的目录服务（*aistudio.PooledService 实现）；没有实现时退回 RefreshAccountModels
@@ -130,10 +133,11 @@ func (h *catalogTaskHeap) Pop() any {
 	return task
 }
 
-// catalogStatBucket 为一分钟（或一个汇总周期）内的同步计数
+// catalogStatBucket 为一分钟（或一个汇总周期）内的同步计数：rateLimited 为上游 429（含协议错误码 8）、unreachable 为出口连不通
+// （拨号或代理握手失败），两者都触发全局暂停
 type catalogStatBucket struct {
-	minute                                   int64
-	synced, failed, rateLimited, empty, busy int
+	minute                                                int64
+	synced, failed, rateLimited, unreachable, empty, busy int
 }
 
 // catalogSyncStats 为 1 小时滚动计数（按分钟分桶）与 5 分钟汇总
@@ -160,6 +164,7 @@ func (stats *catalogSyncStats) hour(now time.Time) catalogStatBucket {
 			total.synced += bucket.synced
 			total.failed += bucket.failed
 			total.rateLimited += bucket.rateLimited
+			total.unreachable += bucket.unreachable
 			total.empty += bucket.empty
 			total.busy += bucket.busy
 		}
@@ -183,8 +188,11 @@ type catalogSyncer struct {
 	// running 为正在执行的后台任务数，lastStart 为最近一次开始的时间
 	running   int
 	lastStart time.Time
-	// 上游 429 的全局暂停：pausedUntil 为暂停到，pauseStarted 为本次暂停开始（恢复时写日志后清零），pauseLevel 为指数 k
+	// 上游 429 与出口连不通共用的全局暂停：pausedUntil 为暂停到，pauseReason 为设下 pausedUntil 的那次失败的原因
+	// （catalogPauseUpstream 或 catalogPauseUnreachable，只在暂停中读，见 pauseReasonLocked），pauseStarted 为本次暂停开始
+	// （恢复时写日志后清零），pauseLevel 为指数 k（两种原因共用）
 	pausedUntil   time.Time
+	pauseReason   string
 	pauseStarted  time.Time
 	pauseLevel    int
 	successStreak int
@@ -736,20 +744,20 @@ func (syncer *catalogSyncer) summaryLocked(now time.Time, parked int) string {
 	window := syncer.stats.summary
 	syncer.stats.summary = catalogStatBucket{}
 	paused := now.Before(syncer.pausedUntil)
-	if window.synced+window.failed+window.rateLimited+window.empty+window.busy == 0 && !paused {
+	if window.synced+window.failed+window.rateLimited+window.unreachable+window.empty+window.busy == 0 && !paused {
 		return ""
 	}
 	syncer.statusCacheAt = time.Time{}
 	counts := syncer.countsLocked(now)
 	pausedUntil, reason := "-", "-"
 	if paused {
-		pausedUntil, reason = syncer.pausedUntil.UTC().Format(time.RFC3339), catalogPauseUpstream
+		pausedUntil, reason = syncer.pausedUntil.UTC().Format(time.RFC3339), syncer.pauseReasonLocked()
 	} else if !syncer.egressDeferredAt.IsZero() && now.Sub(syncer.egressDeferredAt) < catalogEgressPauseShown {
 		reason = catalogPauseEgress
 	}
 	return fmt.Sprintf(
-		"模型目录后台同步 | 成功=%d | 失败=%d | 限流429=%d | 空目录=%d | 账户忙推后=%d | 缺失=%d | 过期=%d | 疑似失效=%d | 队列=%d | 暂停到=%s | 原因=%s",
-		window.synced, window.failed, window.rateLimited, window.empty, window.busy,
+		"模型目录后台同步 | 成功=%d | 失败=%d | 限流429=%d | 出口连不通=%d | 空目录=%d | 账户忙推后=%d | 缺失=%d | 过期=%d | 疑似失效=%d | 队列=%d | 暂停到=%s | 原因=%s",
+		window.synced, window.failed, window.rateLimited, window.unreachable, window.empty, window.busy,
 		counts.missing, counts.expired, parked, counts.queued, pausedUntil, reason,
 	)
 }
@@ -1022,7 +1030,7 @@ func (syncer *catalogSyncer) afterRefresh(ctx context.Context, accountID string,
 		syncer.succeededLocked(accountID, models, snapshot, snapshotOK, now, background)
 	case orgDisabled && !aistudio.OrgDisabledFailure(err) && !aistudio.CatalogRateLimited(err):
 		// 组织停用的账户遇到其他失败（5xx、网络、空目录、401 等）：仍是组织停用，复查按退避顺延，不按缺失或失败每分钟重试；
-		// 上游 429 照常全局暂停（任务保持长间隔复查，暂停结束后再查）
+		// 上游 429 与连不上出口照常全局暂停（任务保持长间隔复查，暂停结束后再查）
 		syncer.orgRecheckFailedLocked(accountID, err, now)
 	case aistudio.DefinitiveAuthenticationFailure(err):
 		syncer.authRequiredLocked(accountID, err, now)
@@ -1164,10 +1172,11 @@ func (syncer *catalogSyncer) orgRecheckLocked(accountID string, now time.Time) {
 	syncer.scheduleLocked(task, catalogPriorityOrgRecheck, checkAt)
 }
 
-// orgRecheckFailedLocked 处理组织停用账户的目录同步遇到的其他结果（5xx、网络、代理不通、空目录、401 等，既不是 app is disabled
-// 也不是成功）：仍是组织停用，任务保持长间隔复查。已到期的复查按连续没有结论的次数指数退避（1m×2^(f-1)，±20%，上限 orgDisabledRecheck），
-// 登录失效（401）直接顺延一个完整的复查间隔（会话失效时组织重新开放也查不出来，要等认证文件更新）；顺延后的时间与次数写回登记表
-// （重启后照旧）。复查时间还没到的同步（管理操作、进入状态前开始的同步）不改复查时间。同账户只在 f=1、2、4、8… 时写一行
+// orgRecheckFailedLocked 处理组织停用账户的目录同步遇到的其他结果（5xx、网络、代理不通（拨号或代理握手失败除外：照常全局暂停，
+// 原因=出口连不通）、空目录、401 等，既不是 app is disabled 也不是成功）：仍是组织停用，任务保持长间隔复查。
+// 已到期的复查按连续没有结论的次数指数退避（1m×2^(f-1)，±20%，上限 orgDisabledRecheck），登录失效（401）直接顺延一个完整的
+// 复查间隔（会话失效时组织重新开放也查不出来，要等认证文件更新）；顺延后的时间与次数写回登记表（重启后照旧）。
+// 复查时间还没到的同步（管理操作、进入状态前开始的同步）不改复查时间。同账户只在 f=1、2、4、8… 时写一行
 // “组织停用账户复查未完成，顺延”（不写“模型目录同步失败”）。调用方持有 syncer.mu，返回前释放
 func (syncer *catalogSyncer) orgRecheckFailedLocked(accountID string, err error, now time.Time) {
 	empty := errors.Is(err, aistudio.ErrEmptyModelCatalog)
@@ -1253,10 +1262,35 @@ func orgRecheckable(status aistudio.AccountStatus) bool {
 	return status.Enabled && status.State == aistudio.AccountOrgDisabled
 }
 
-// rateLimitedLocked 处理上游 429：全局暂停 30s×2^k（±20%，上限 30 分钟），失败账户放回原优先级、不记个人失败。
-// 已在暂停中（并发的另一个任务刚触发）时不再升级。调用方持有 syncer.mu，返回前释放
+// catalogPauseReasonOf 返回触发全局暂停的失败的原因文字：连不上出口为 catalogPauseUnreachable，其余（上游 429、协议错误码 8）为
+// catalogPauseUpstream。只用于 aistudio.CatalogRateLimited 成立的错误
+func catalogPauseReasonOf(err error) string {
+	if aistudio.CatalogPauseCauseOf(err) == aistudio.CatalogPauseUnreachable {
+		return catalogPauseUnreachable
+	}
+	return catalogPauseUpstream
+}
+
+// pauseReasonLocked 返回当前全局暂停的原因（设下这次暂停的那次失败）；没有记下时（测试直接设 pausedUntil）为上游 429。调用方持有 syncer.mu
+func (syncer *catalogSyncer) pauseReasonLocked() string {
+	if syncer.pauseReason == "" {
+		return catalogPauseUpstream
+	}
+	return syncer.pauseReason
+}
+
+// rateLimitedLocked 处理触发全局暂停的失败（上游 429 或连不上出口，见 aistudio.CatalogPauseCauseOf）：全局暂停 30s×2^k（±20%，上限 30 分钟，
+// 两种原因共用 k），失败账户放回原优先级、不记个人失败，按原因分别计数。已在暂停中（并发的另一个任务刚触发）时不再升级，也不改暂停原因
+// （原因始终是设下这次暂停的那次失败）。调用方持有 syncer.mu，返回前释放
 func (syncer *catalogSyncer) rateLimitedLocked(accountID string, err error, now time.Time) {
-	syncer.stats.add(now, func(bucket *catalogStatBucket) { bucket.rateLimited++ })
+	reason := catalogPauseReasonOf(err)
+	syncer.stats.add(now, func(bucket *catalogStatBucket) {
+		if reason == catalogPauseUnreachable {
+			bucket.unreachable++
+		} else {
+			bucket.rateLimited++
+		}
+	})
 	syncer.successStreak = 0
 	task := syncer.taskLocked(accountID)
 	if now.Before(syncer.pausedUntil) {
@@ -1272,11 +1306,12 @@ func (syncer *catalogSyncer) rateLimitedLocked(accountID string, err error, now 
 		syncer.pauseStarted = now
 	}
 	syncer.pausedUntil = now.Add(pause)
+	syncer.pauseReason = reason
 	syncer.scheduleLocked(task, task.priority, syncer.pausedUntil)
 	syncer.mu.Unlock()
 	syncer.service.requests.logDurable("service", "WARN", fmt.Sprintf(
 		"模型目录同步暂停 | 原因=%s | 暂停=%s | 连续=%d | 错误=%s",
-		catalogPauseUpstream, pause.Round(time.Second), level, catalogErrorSummary(err),
+		reason, pause.Round(time.Second), level, catalogErrorSummary(err),
 	))
 }
 
@@ -1368,10 +1403,11 @@ func (syncer *catalogSyncer) status() *api.AdminCatalogSync {
 	status := &api.AdminCatalogSync{
 		Cached: syncer.cachedAccounts, FromDisk: syncer.fromDisk, Missing: counts.missing, Expired: counts.expired,
 		AuthSuspects: parked, Queued: counts.queued, Running: syncer.running,
-		Synced1h: hour.synced, Failed1h: hour.failed + hour.empty, RateLimited1h: hour.rateLimited, SkippedBusy1h: hour.busy,
+		Synced1h: hour.synced, Failed1h: hour.failed + hour.empty, RateLimited1h: hour.rateLimited, Unreachable1h: hour.unreachable,
+		SkippedBusy1h: hour.busy,
 	}
 	if now.Before(syncer.pausedUntil) {
-		status.PausedUntil, status.PauseReason = syncer.pausedUntil, catalogPauseUpstream
+		status.PausedUntil, status.PauseReason = syncer.pausedUntil, syncer.pauseReasonLocked()
 	} else if !syncer.egressDeferredAt.IsZero() && now.Sub(syncer.egressDeferredAt) < catalogEgressPauseShown {
 		status.PauseReason = catalogPauseEgress
 	}

@@ -338,10 +338,11 @@ type AdminCatalogSync struct {
 	Queued        int       `json:"queued"`
 	Running       int       `json:"running"`
 	PausedUntil   time.Time `json:"paused_until,omitempty"`
-	PauseReason   string    `json:"pause_reason,omitempty"` // 上游 429 | 出口限流
+	PauseReason   string    `json:"pause_reason,omitempty"` // 上游 429 | 出口连不通（全局暂停，原因为设下这次暂停的那次失败）| 出口限流
 	Synced1h      int       `json:"synced_1h"`
 	Failed1h      int       `json:"failed_1h"`
-	RateLimited1h int       `json:"rate_limited_1h"`
+	RateLimited1h int       `json:"rate_limited_1h"` // 上游 429（含协议错误码 8）触发全局暂停的次数
+	Unreachable1h int       `json:"unreachable_1h"`  // 连不上出口（拨号或代理握手失败）触发全局暂停的次数；旧版本计在 rate_limited_1h
 	SkippedBusy1h int       `json:"skipped_busy_1h"` // 账户有进行中的请求、推后刷新的次数
 }
 

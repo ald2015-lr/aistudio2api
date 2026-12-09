@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -502,5 +505,46 @@ func TestBackgroundRefreshKeepsGlobalCooldown(t *testing.T) {
 	}
 	if pool.AccountCoolingDown(accountID, "") {
 		t.Fatal("管理操作的目录刷新应照旧清全局冷却")
+	}
+}
+
+// TestCatalogPauseCauseOf 目录同步失败触发全局暂停的起因：上游 429 与协议错误码 8 为限流，错误链上第一个 *net.OpError 为 dial、
+// proxyconnect 时为连不上出口（两者都有时按限流）；CatalogRateLimited 对每个输入与拆分之前相同（两种起因之一）。
+// SOCKS5 代理连不上时外层是“socks connect”，与原来一样不触发全局暂停
+func TestCatalogPauseCauseOf(t *testing.T) {
+	dial := func() error {
+		return &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}
+	}
+	for _, test := range []struct {
+		name string
+		err  error
+		want CatalogPauseCause
+	}{
+		{"nil", nil, CatalogPauseNone},
+		{"HTTP 429", &RPCError{Method: "ListModels", StatusCode: http.StatusTooManyRequests}, CatalogPauseRateLimited},
+		{"协议错误码 8", &RPCError{StatusCode: http.StatusBadRequest, Code: 8}, CatalogPauseRateLimited},
+		{"包装的 429", fmt.Errorf("发送 AI Studio ListModels: %w", &RPCError{StatusCode: http.StatusTooManyRequests, Code: 8}), CatalogPauseRateLimited},
+		{"拨号失败", dial(), CatalogPauseUnreachable},
+		{"包装的拨号失败", fmt.Errorf("发送 AI Studio ListModels: %w", fmt.Errorf("执行 MakerSuite ListModels 请求: %w",
+			&url.Error{Op: "Post", URL: "https://example.com/", Err: dial()})), CatalogPauseUnreachable},
+		{"代理握手失败", &net.OpError{Op: "proxyconnect", Net: "tcp", Err: dial()}, CatalogPauseUnreachable},
+		{"拨号失败与释放错误合并", errors.Join(dial(), errors.New("release")), CatalogPauseUnreachable},
+		{"429 与拨号失败合并", errors.Join(&RPCError{StatusCode: http.StatusTooManyRequests}, dial()), CatalogPauseRateLimited},
+		{"503 与拨号失败合并", errors.Join(&RPCError{StatusCode: http.StatusServiceUnavailable}, dial()), CatalogPauseUnreachable},
+		{"SOCKS5 代理连不上", &net.OpError{Op: "socks connect", Net: "tcp", Err: dial()}, CatalogPauseNone},
+		{"读失败", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, CatalogPauseNone},
+		{"HTTP 503", &RPCError{StatusCode: http.StatusServiceUnavailable}, CatalogPauseNone},
+		{"HTTP 401", &RPCError{StatusCode: http.StatusUnauthorized, Code: 16}, CatalogPauseNone},
+		{"超时", context.DeadlineExceeded, CatalogPauseNone},
+		{"代理 CONNECT 非 200", errors.New("代理 CONNECT 返回 407 Proxy Authentication Required"), CatalogPauseNone},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := CatalogPauseCauseOf(test.err); got != test.want {
+				t.Fatalf("CatalogPauseCauseOf(%v) = %d，期望 %d", test.err, got, test.want)
+			}
+			if got := CatalogRateLimited(test.err); got != (test.want != CatalogPauseNone) {
+				t.Fatalf("CatalogRateLimited(%v) = %t，期望 %t", test.err, got, test.want != CatalogPauseNone)
+			}
+		})
 	}
 }

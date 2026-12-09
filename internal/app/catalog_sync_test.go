@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -426,9 +429,11 @@ func TestCatalogSyncRate(t *testing.T) {
 	})
 }
 
-// TestCatalogSync429GlobalPause 上游 429 全局暂停 30s 起指数增长（±20%），失败账户不记个人失败；暂停期间不发请求，
-// 暂停结束写“模型目录同步恢复”；连续 10 次成功后指数清零
-func TestCatalogSync429GlobalPause(t *testing.T) {
+// catalogGlobalPauseFlow 为上游 429 与出口连不通共用的全局暂停流程：11 个账户、并发 1、random 固定为 0.5，第 1–3 次与第 14 次同步
+// 返回 failure。依次暂停 30s、1m、2m，每次写一行 pauseLine（按暂停时长与连续次数格式化）；暂停期间不发请求，暂停结束写
+// “模型目录同步恢复”；连续 10 次成功后指数清零，第 14 次失败写 resetLine；失败账户不记个人失败。返回环境与假时钟
+func catalogGlobalPauseFlow(t *testing.T, failure error, pauseLine, resetLine string) (*syncTestEnv, *syncTestClock) {
+	t.Helper()
 	ids := make([]string, 11)
 	for index := range ids {
 		ids[index] = fmt.Sprintf("p%02d@example.com", index)
@@ -437,10 +442,9 @@ func TestCatalogSync429GlobalPause(t *testing.T) {
 	clock := newSyncTestClock()
 	env.syncer.now = clock.Now
 	env.syncer.concurrency, env.syncer.fillConcurrency = 1, 1
-	limited := &aistudio.RPCError{Method: "ListModels", StatusCode: http.StatusTooManyRequests, Message: "Too Many Requests"}
 	env.catalog.outcome = func(_ string, call int) error {
 		if call <= 3 || call == 14 {
-			return limited
+			return failure
 		}
 		return nil
 	}
@@ -452,15 +456,13 @@ func TestCatalogSync429GlobalPause(t *testing.T) {
 	}
 	expect := []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute}
 	for round, pause := range expect {
-		waitCatalog(t, fmt.Sprintf("第 %d 次 429", round+1), func() bool { return env.catalog.callCount() == round+1 })
+		waitCatalog(t, fmt.Sprintf("第 %d 次失败", round+1), func() bool { return env.catalog.callCount() == round+1 })
 		waitCatalog(t, "暂停生效", func() bool {
 			remaining := pausedFor()
 			return remaining > pause-time.Second && remaining < pause+time.Second
 		})
-		if !hasLogContaining(env.service.requests, fmt.Sprintf(
-			"模型目录同步暂停 | 原因=上游 429 | 暂停=%s | 连续=%d | 错误=AI Studio ListModels 返回 HTTP 429", pause, round+1,
-		)) {
-			t.Fatalf("缺少第 %d 次暂停日志", round+1)
+		if !hasLogContaining(env.service.requests, fmt.Sprintf(pauseLine, pause, round+1)) {
+			t.Fatalf("缺少第 %d 次暂停日志: %v", round+1, serviceLogMessages(env.service.requests))
 		}
 		clock.Advance(pause - 2*time.Second)
 		env.syncer.kick()
@@ -479,17 +481,28 @@ func TestCatalogSync429GlobalPause(t *testing.T) {
 		remaining := pausedFor()
 		return remaining > 29*time.Second && remaining < 31*time.Second
 	})
-	if !hasLogContaining(env.service.requests, "模型目录同步暂停 | 原因=上游 429 | 暂停=30s | 连续=1") {
+	if !hasLogContaining(env.service.requests, resetLine) {
 		t.Fatal("连续 10 次成功后暂停应从 30 秒重新开始")
 	}
-	// 429 不记个人失败
+	// 触发全局暂停的失败不记个人失败
 	for _, accountID := range ids {
 		if task, ok := env.task(accountID); ok && task.failures != 0 {
 			t.Fatalf("%s 记了个人失败 %d 次", accountID, task.failures)
 		}
 	}
+	return env, clock
+}
+
+// TestCatalogSync429GlobalPause 上游 429 全局暂停 30s 起指数增长（±20%），失败账户不记个人失败；暂停期间不发请求，
+// 暂停结束写“模型目录同步恢复”；连续 10 次成功后指数清零
+func TestCatalogSync429GlobalPause(t *testing.T) {
+	limited := &aistudio.RPCError{Method: "ListModels", StatusCode: http.StatusTooManyRequests, Message: "Too Many Requests"}
+	env, clock := catalogGlobalPauseFlow(t, limited,
+		"模型目录同步暂停 | 原因=上游 429 | 暂停=%s | 连续=%d | 错误=AI Studio ListModels 返回 HTTP 429",
+		"模型目录同步暂停 | 原因=上游 429 | 暂停=30s | 连续=1")
 	status := env.syncer.status()
-	if status.PauseReason != catalogPauseUpstream || status.PausedUntil.IsZero() || status.RateLimited1h != 4 || status.Synced1h != 10 {
+	if status.PauseReason != catalogPauseUpstream || status.PausedUntil.IsZero() || status.RateLimited1h != 4 || status.Synced1h != 10 ||
+		status.Unreachable1h != 0 {
 		t.Fatalf("状态 %+v", status)
 	}
 	// 暂停时长的抖动在 ±20% 内
@@ -507,6 +520,123 @@ func TestCatalogSync429GlobalPause(t *testing.T) {
 		if pause < 24*time.Second || pause > 36*time.Second {
 			t.Fatalf("第一次暂停 %s 超出 30s±20%%", pause)
 		}
+	}
+}
+
+// TestCatalogSyncUnreachableGlobalPause 连不上出口（拨号或代理握手失败）与上游 429 的全局暂停相同（30s 起指数增长、暂停期间不发请求、
+// 连续 10 次成功后清零、不记个人失败），只是暂停原因写“出口连不通”，计入 unreachable_1h 而不是 rate_limited_1h
+func TestCatalogSyncUnreachableGlobalPause(t *testing.T) {
+	unreachable := fmt.Errorf("发送 AI Studio ListModels: %w", &url.Error{
+		Op: "Post", URL: "https://example.com/", Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")},
+	})
+	env, _ := catalogGlobalPauseFlow(t, unreachable,
+		"模型目录同步暂停 | 原因=出口连不通 | 暂停=%s | 连续=%d | 错误=发送 AI Studio ListModels: Post \"https://example.com/\": dial tcp: connect: connection refused",
+		"模型目录同步暂停 | 原因=出口连不通 | 暂停=30s | 连续=1")
+	if hasLogContaining(env.service.requests, "模型目录同步失败") || hasLogContaining(env.service.requests, "原因=上游 429") {
+		t.Fatalf("连不上出口不应按账户失败，也不应写成上游 429: %v", serviceLogMessages(env.service.requests))
+	}
+	status := env.syncer.status()
+	if status.PauseReason != catalogPauseUnreachable || status.PausedUntil.IsZero() || status.Unreachable1h != 4 ||
+		status.RateLimited1h != 0 || status.Synced1h != 10 {
+		t.Fatalf("状态 %+v", status)
+	}
+}
+
+// TestCatalogSyncPauseReasonMixedCauses 两种原因交替时全局暂停的原因是设下这次暂停（开始或到期后再次暂停并升级）的那次失败：
+// 暂停中另一种原因的失败不改暂停到、指数与原因，只按自己的原因计数并推后到暂停结束；暂停到期后再遇到时按那次失败的原因写新的一行，
+// 指数两种原因共用。汇总行与状态接口分别计数，暂停结束后原因为空
+func TestCatalogSyncPauseReasonMixedCauses(t *testing.T) {
+	const first, second = "mixed-1@example.com", "mixed-2@example.com"
+	env := newSyncTestEnv(t, first, second)
+	clock := newSyncTestClock()
+	env.syncer.now = clock.Now
+	dial := &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}
+	limited := &aistudio.RPCError{Method: "ListModels", StatusCode: http.StatusTooManyRequests}
+	fail := func(accountID string, err error) time.Time {
+		t.Helper()
+		now := clock.Now()
+		env.syncer.mu.Lock()
+		env.syncer.rateLimitedLocked(accountID, err, now)
+		return now
+	}
+	pause := func() (time.Time, int) {
+		env.syncer.mu.Lock()
+		defer env.syncer.mu.Unlock()
+		return env.syncer.pausedUntil, env.syncer.pauseLevel
+	}
+	pauseLines := func() int { return logCount(env.service.requests, "模型目录同步暂停 |") }
+
+	// 1. 连不上出口开始暂停
+	started := fail(first, dial)
+	until, level := pause()
+	if !until.Equal(started.Add(30*time.Second)) || level != 1 || pauseLines() != 1 ||
+		!hasLogContaining(env.service.requests, "模型目录同步暂停 | 原因=出口连不通 | 暂停=30s | 连续=1 | 错误=dial tcp: connect: connection refused") {
+		t.Fatalf("暂停到 %s（开始 %s）指数 %d，日志 %v", until, started, level, serviceLogMessages(env.service.requests))
+	}
+	if reason := env.syncer.status().PauseReason; reason != "出口连不通" {
+		t.Fatalf("暂停原因 = %q", reason)
+	}
+	// 2. 暂停中另一个账户返回 429：不升级、不改原因、不另写一行，任务推后到暂停结束、不记个人失败
+	clock.Advance(time.Second)
+	fail(second, limited)
+	if again, againLevel := pause(); !again.Equal(until) || againLevel != 1 || pauseLines() != 1 {
+		t.Fatalf("暂停中的 429 改了暂停：暂停到 %s 指数 %d，日志 %v", again, againLevel, serviceLogMessages(env.service.requests))
+	}
+	if reason := env.syncer.status().PauseReason; reason != catalogPauseUnreachable {
+		t.Fatalf("暂停中的 429 改了暂停原因：%q", reason)
+	}
+	if task, ok := env.task(second); !ok || !task.due.Equal(until) || task.failures != 0 {
+		t.Fatalf("暂停中失败的任务 %+v，期望推后到 %s、不记个人失败", task, until)
+	}
+	// 3. 暂停到期后 429：按 429 写新的一行，指数升级
+	clock.Advance(30 * time.Second)
+	fail(second, limited)
+	if pauseLines() != 2 || !hasLogContaining(env.service.requests,
+		"模型目录同步暂停 | 原因=上游 429 | 暂停=1m0s | 连续=2 | 错误=AI Studio ListModels 返回 HTTP 429") {
+		t.Fatalf("日志 %v", serviceLogMessages(env.service.requests))
+	}
+	if reason := env.syncer.status().PauseReason; reason != catalogPauseUpstream {
+		t.Fatalf("暂停原因 = %q", reason)
+	}
+	// 4. 再到期后代理握手失败：按出口连不通写新的一行，共用的指数继续升级
+	clock.Advance(61 * time.Second)
+	fail(first, &net.OpError{Op: "proxyconnect", Net: "tcp", Err: dial})
+	if pauseLines() != 3 || !hasLogContaining(env.service.requests, "模型目录同步暂停 | 原因=出口连不通 | 暂停=2m0s | 连续=3") {
+		t.Fatalf("日志 %v", serviceLogMessages(env.service.requests))
+	}
+	// 5. 状态接口按原因分别计数
+	status := env.syncer.status()
+	if status.RateLimited1h != 2 || status.Unreachable1h != 2 || status.PauseReason != catalogPauseUnreachable {
+		t.Fatalf("状态 %+v", status)
+	}
+	// 6. 汇总行：两个计数挨着，原因为当前暂停的原因
+	env.syncer.mu.Lock()
+	line := env.syncer.summaryLocked(clock.Now(), 0)
+	env.syncer.mu.Unlock()
+	if !strings.Contains(line, "| 限流429=2 | 出口连不通=2 | 空目录=0 |") || !strings.HasSuffix(line, "| 原因=出口连不通") {
+		t.Fatalf("汇总行 %q", line)
+	}
+	// 7. 状态接口的 JSON：新原因与新计数
+	data, err := json.Marshal(env.syncer.status())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"pause_reason":"出口连不通"`) || !strings.Contains(string(data), `"unreachable_1h":2`) ||
+		!strings.Contains(string(data), `"rate_limited_1h":2`) {
+		t.Fatalf("状态 JSON %s", data)
+	}
+	// 8. 暂停结束：汇总行原因为 -，状态没有原因（这个窗口里只有一次账户忙推后，汇总行照常写）
+	clock.Advance(3 * time.Minute)
+	env.syncer.mu.Lock()
+	now := env.syncer.clock()
+	env.syncer.stats.add(now, func(bucket *catalogStatBucket) { bucket.busy++ })
+	line = env.syncer.summaryLocked(now, 0)
+	env.syncer.mu.Unlock()
+	if !strings.Contains(line, "| 限流429=0 | 出口连不通=0 | 空目录=0 | 账户忙推后=1 |") || !strings.HasSuffix(line, "| 暂停到=- | 原因=-") {
+		t.Fatalf("暂停结束后的汇总行 %q", line)
+	}
+	if status := env.syncer.status(); status.PauseReason != "" || !status.PausedUntil.IsZero() {
+		t.Fatalf("暂停结束后的状态 %+v", status)
 	}
 }
 

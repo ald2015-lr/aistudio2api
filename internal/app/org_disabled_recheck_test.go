@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ const (
 	orgUpstreamUnavailable               // HTTP 503
 	orgUpstreamUnauthorized              // HTTP 401
 	orgUpstreamRateLimited               // HTTP 429
+	orgUpstreamUnreachable               // 拨号失败（连不上出口）
 )
 
 // orgRecheckTransport 为目录测试的假上游：GetAiStudioBenefitTier 按 mode 返回，ListModels 等交给 base；tiers 为 GetAiStudioBenefitTier 的请求次数
@@ -53,6 +55,8 @@ func (transport *orgRecheckTransport) Do(ctx context.Context, rpc aistudio.RPCRe
 			return reply(http.StatusUnauthorized, `[16,"Request had invalid authentication credentials.",[]]`)
 		case orgUpstreamRateLimited:
 			return reply(http.StatusTooManyRequests, `[8,"Resource has been exhausted (e.g. check quota).",[]]`)
+		case orgUpstreamUnreachable:
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}
 		}
 	}
 	return transport.base.Do(ctx, rpc)
@@ -341,6 +345,50 @@ func TestOrgDisabledRecheckOtherFailureBackoff(t *testing.T) {
 			})
 			if _, listed := env.registry.entryOf(accountID); listed {
 				t.Fatal("复查通过后应清除登记")
+			}
+		})
+	}
+}
+
+// TestOrgDisabledRecheckGlobalPause 组织停用账户到期的复查遇到上游 429 或连不上出口：与其他账户一样全局暂停（原因分别为“上游 429”
+// “出口连不通”），不按复查没有结论顺延（不写“组织停用账户复查未完成，顺延”、登记的复查失败次数不变），账户保持组织停用、
+// 任务保持长间隔复查的优先级
+func TestOrgDisabledRecheckGlobalPause(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		mode   int32
+		reason string
+	}{
+		{"上游 429", orgUpstreamRateLimited, catalogPauseUpstream},
+		{"出口连不通", orgUpstreamUnreachable, catalogPauseUnreachable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const accountID = "org-recheck-pause@example.com"
+			root := t.TempDir()
+			catalogTestAccounts(t, root, accountID)
+			env := newOrgCatalogEnv(t, root, t.TempDir(), orgUpstreamDisabled)
+			env.enterViaCatalog(t, accountID)
+			entered, _ := env.registry.entryOf(accountID)
+			env.transport.mode.Store(test.mode)
+			env.clock.Advance(entered.CheckAt.Sub(env.clock.Now()) + time.Minute)
+			env.syncer.kick()
+			waitCatalog(t, "复查遇到"+test.name+"后全局暂停", func() bool {
+				return hasLogContaining(env.requests, "模型目录同步暂停 | 原因="+test.reason+" | 暂停=30s | 连续=1")
+			})
+			if hasLogContaining(env.requests, "组织停用账户复查未完成，顺延") {
+				t.Fatalf("全局暂停的失败不应按复查没有结论顺延: %v", serviceLogMessages(env.requests))
+			}
+			if entry, _ := env.registry.entryOf(accountID); entry.RecheckFailures != entered.RecheckFailures {
+				t.Fatalf("登记的复查失败次数 %d → %d，期望不变", entered.RecheckFailures, entry.RecheckFailures)
+			}
+			if !env.pool.OrgDisabled(accountID) {
+				t.Fatal("应保持组织停用")
+			}
+			if task := env.task(accountID); task.priority != catalogPriorityOrgRecheck {
+				t.Fatalf("任务应保持长间隔复查的优先级: %+v", task)
+			}
+			if status := env.syncer.status(); status.PauseReason != test.reason {
+				t.Fatalf("暂停原因 %q，期望 %q", status.PauseReason, test.reason)
 			}
 		})
 	}

@@ -58,7 +58,7 @@ func (service *trackedService) noteMissingModel(selection aistudio.AccountSelect
 }
 
 // probeMissingModel 按限频决定是否为 modelID 在后台读一轮目录，返回是否开始：同一模型名 10 分钟一次、全局 1 分钟一次、
-// 同时只有一轮；上游 429 全局暂停期间不读（不记下，暂停结束后的请求还能触发）。生成服务没有运行时不读
+// 同时只有一轮；目录同步全局暂停（上游 429 或出口连不通）期间不读（不记下，暂停结束后的请求还能触发）。生成服务没有运行时不读
 func (syncer *catalogSyncer) probeMissingModel(modelID string, scope aistudio.PoolScope) bool {
 	if syncer == nil || syncer.service == nil {
 		return false
@@ -115,7 +115,7 @@ func (syncer *catalogSyncer) probeMissingModel(modelID string, scope aistudio.Po
 }
 
 // runMissingProbe 按权益从高到低读最多 missingProbeAccounts 个空闲账户的目录，读到这个模型即停并立即合并应用目录；
-// 遇到上游 429（调度器随之全局暂停）即停。写一行日志：触发原因、读了哪些账户与结果
+// 遇到上游 429 或连不上出口（调度器随之全局暂停）即停，停止原因按读到的错误。写一行日志：触发原因、读了哪些账户与结果
 func (syncer *catalogSyncer) runMissingProbe(ctx context.Context, modelID string, scope aistudio.PoolScope) {
 	service := syncer.service
 	startedAt := syncer.clock()
@@ -129,9 +129,10 @@ func (syncer *catalogSyncer) runMissingProbe(ctx context.Context, modelID string
 		}
 		syncer.mu.Lock()
 		paused := syncer.clock().Before(syncer.pausedUntil)
+		reason := syncer.pauseReasonLocked()
 		syncer.mu.Unlock()
 		if paused {
-			stop = "上游 429 暂停"
+			stop = catalogPausedStop(reason)
 			break
 		}
 		if service.authRecheck.suspected(accountID) || syncer.catalogPausedFor(accountID) || !syncer.beginProbeTask(accountID) {
@@ -147,7 +148,7 @@ func (syncer *catalogSyncer) runMissingProbe(ctx context.Context, modelID string
 		if err != nil {
 			lastErr = err
 			if aistudio.CatalogRateLimited(err) {
-				stop = "上游 429"
+				stop = catalogPauseReasonOf(err)
 				break
 			}
 			continue
@@ -184,6 +185,14 @@ func (syncer *catalogSyncer) runMissingProbe(ctx context.Context, modelID string
 		line += " | 错误=" + catalogErrorSummary(lastErr)
 	}
 	service.requests.log("service", level, line)
+}
+
+// catalogPausedStop 为读的过程中调度器已在全局暂停时的停止原因（结果里的“，因…停止”）：上游 429 暂停、出口连不通暂停
+func catalogPausedStop(reason string) string {
+	if reason == catalogPauseUnreachable {
+		return catalogPauseUnreachable + "暂停"
+	}
+	return catalogPauseUpstream + " 暂停"
 }
 
 // beginProbeTask 把账户的目录任务标为执行中（与调度器取任务相同：移出堆、计入 running），同步结束由 afterRefresh 放回；

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -13,7 +15,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// probeTestCatalog 为缺少模型读目录测试的假目录服务：按账户给出权益与目录（newModel 列在 hasNew 的账户上），记下读过的账户
+// probeTestCatalog 为缺少模型读目录测试的假目录服务：按账户给出权益与目录（newModel 列在 hasNew 的账户上），记下读过的账户；
+// fail 里的账户读目录返回给定的错误（记为读过）
 type probeTestCatalog struct {
 	pool   *aistudio.AccountPool
 	pooled *aistudio.PooledService
@@ -22,6 +25,7 @@ type probeTestCatalog struct {
 	full   aistudio.ModelCatalogData
 	hasNew map[string]bool
 	busy   map[string]bool
+	fail   map[string]error
 	mu     sync.Mutex
 	reads  []string
 }
@@ -38,6 +42,10 @@ func (catalog *probeTestCatalog) TryRefreshAccountModels(_ context.Context, acco
 		return nil, true, nil
 	}
 	catalog.reads = append(catalog.reads, accountID)
+	if err := catalog.fail[accountID]; err != nil {
+		catalog.mu.Unlock()
+		return nil, false, err
+	}
 	data := catalog.base
 	if catalog.hasNew[accountID] {
 		data = catalog.full
@@ -82,7 +90,7 @@ func newProbeTestEnv(t *testing.T) (*syncTestEnv, *probeTestCatalog, *syncTestCl
 	catalog := &probeTestCatalog{
 		pool: env.gen.pool, pooled: env.gen.pooled, tiers: tiers,
 		base: catalogTestData(t, "alpha"), full: catalogTestData(t, "alpha", "beta"),
-		hasNew: map[string]bool{"ultra-2@example.com": true}, busy: map[string]bool{},
+		hasNew: map[string]bool{"ultra-2@example.com": true}, busy: map[string]bool{}, fail: map[string]error{},
 	}
 	for id, tier := range tiers {
 		if err := env.gen.pool.SetCatalog(id, tier, catalog.base.Models()); err != nil {
@@ -246,6 +254,67 @@ func TestMissingModelProbeRateLimits(t *testing.T) {
 	env.syncer.mu.Unlock()
 	if running != 0 {
 		t.Fatalf("调度器执行中计数 = %d，期望 0", running)
+	}
+}
+
+// TestMissingModelProbeStopReasons 读目录遇到上游 429 或连不上出口即停（调度器随之全局暂停），停止原因按读到的错误；
+// 读的过程中调度器已在全局暂停时停在下一个账户之前，停止原因按当前暂停的原因（上游 429 暂停沿用原来的文字）
+func TestMissingModelProbeStopReasons(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		err    error
+		reason string
+	}{
+		{"上游 429", &aistudio.RPCError{Method: "ListModels", StatusCode: http.StatusTooManyRequests}, catalogPauseUpstream},
+		{"出口连不通", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}, catalogPauseUnreachable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			env, catalog, _ := newProbeTestEnv(t)
+			// 同一档内的顺序是随机的：两个 Ultra 账户都返回这个错误
+			catalog.fail["ultra-1@example.com"] = test.err
+			catalog.fail["ultra-2@example.com"] = test.err
+			if !env.syncer.probeMissingModel("gamma", aistudio.PoolScopeAll) {
+				t.Fatal("应开始读目录")
+			}
+			env.syncer.waitProbe()
+			if reads := catalog.readAccounts(); len(reads) != 1 {
+				t.Fatalf("读到 %s 即停，实际读了 %v", test.name, reads)
+			}
+			lines := probeLogLines(env.service)
+			if len(lines) != 1 || lines[0].Level != "WARN" ||
+				!strings.Contains(lines[0].Message, "结果=仍没有这个模型，因"+test.reason+"停止") || !strings.Contains(lines[0].Message, "| 错误=") {
+				t.Fatalf("日志 = %+v", lines)
+			}
+			if status := env.syncer.status(); status.PauseReason != test.reason {
+				t.Fatalf("调度器应随之全局暂停，原因 %q，实际 %+v", test.reason, status)
+			}
+			if !hasLogContaining(env.service.requests, "模型目录同步暂停 | 原因="+test.reason+" | 暂停=30s | 连续=1") {
+				t.Fatalf("日志 = %v", serviceLogMessages(env.service.requests))
+			}
+		})
+	}
+	for _, test := range []struct {
+		name   string
+		reason string
+		stop   string
+	}{
+		{"上游 429 暂停", catalogPauseUpstream, "因上游 429 暂停停止"},
+		{"出口连不通暂停", catalogPauseUnreachable, "因出口连不通暂停停止"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			env, catalog, clock := newProbeTestEnv(t)
+			env.syncer.mu.Lock()
+			env.syncer.pausedUntil, env.syncer.pauseReason = clock.Now().Add(time.Minute), test.reason
+			env.syncer.mu.Unlock()
+			env.syncer.runMissingProbe(env.ctx, "gamma", aistudio.PoolScopeAll)
+			if reads := catalog.readAccounts(); len(reads) != 0 {
+				t.Fatalf("全局暂停中不应读目录，实际读了 %v", reads)
+			}
+			lines := probeLogLines(env.service)
+			if len(lines) != 1 || !strings.Contains(lines[0].Message, "结果=没有可读的空闲账户，"+test.stop) {
+				t.Fatalf("日志 = %+v", lines)
+			}
+		})
 	}
 }
 

@@ -2003,9 +2003,11 @@ for entry in catalog_starts:
 for entry in catalog_logs:
     if entry["msg"].startswith("模型目录缓存载入 |") or entry["msg"].startswith("模型目录缓存损坏 |"):
         print(f"  {local(entry['t'])} {entry['msg'].splitlines()[0]}")
-catalog_summary_keys = ("成功", "失败", "限流429", "空目录", "账户忙推后")
-catalog_summary_total = collections.Counter()
 catalog_summary_lines = [fields(e["msg"]) for e in catalog_logs if e["msg"].startswith("模型目录后台同步 |")]
+# 新版本把连不上出口（拨号或代理握手失败）从“限流429”里分出来写成“出口连不通”；旧版本的行没有这个键，不显示
+catalog_summary_keys = (("成功", "失败", "限流429") + (("出口连不通",) if any("出口连不通" in item for item in catalog_summary_lines) else ())
+                        + ("空目录", "账户忙推后"))
+catalog_summary_total = collections.Counter()
 for item in catalog_summary_lines:
     for key in catalog_summary_keys:
         value = item.get(key, "")
@@ -2016,6 +2018,9 @@ if catalog_summary_lines:
           f"队列 {catalog_summary_lines[-1].get('队列')}")
 catalog_pauses = [e for e in catalog_logs if e["msg"].startswith("模型目录同步暂停 |")]
 catalog_pause_seconds = sum(go_duration(fields(e["msg"]).get("暂停")) or 0 for e in catalog_pauses)
+# 旧版本把连不上出口也写成“原因=上游 429”；新版本分开写“原因=出口连不通”
+catalog_unreachable_seconds = sum(go_duration(fields(e["msg"]).get("暂停")) or 0 for e in catalog_pauses
+                                  if fields(e["msg"]).get("原因") == "出口连不通")
 if catalog_pauses:
     catalog_pause_reasons = collections.Counter(fields(e["msg"]).get("原因") or "?" for e in catalog_pauses)
     catalog_resumes = sum(1 for e in catalog_logs if e["msg"].startswith("模型目录同步恢复 |"))
@@ -2124,8 +2129,16 @@ if len(auth_required_lines) >= 30 and recheck_total["疑似排除"] * 2 < rechec
     VERDICTS.append(f"登录复核确认 {recheck_total['疑似确认']} 个账号仍是 401（排除 {recheck_total['疑似排除']}）：Cookie 多半已被 Google 作废，"
                     "需要重新登录；看第 9 段“账号需要登录”的来源分布")
 if catalog_pause_seconds > 600:
-    VERDICTS.append(f"模型目录同步因上游 429 暂停 {catalog_pause_seconds / 60:.0f} 分钟：出口在拒绝目录请求，"
-                    "缺失目录的账户要等暂停结束才能补上（已有目录的账户不受影响）")
+    if catalog_unreachable_seconds == 0:
+        VERDICTS.append(f"模型目录同步因上游 429 暂停 {catalog_pause_seconds / 60:.0f} 分钟：出口在拒绝目录请求，"
+                        "缺失目录的账户要等暂停结束才能补上（已有目录的账户不受影响）")
+    else:
+        upstream_seconds = catalog_pause_seconds - catalog_unreachable_seconds
+        VERDICTS.append(f"模型目录同步暂停 {catalog_pause_seconds / 60:.0f} 分钟，其中出口连不通 {catalog_unreachable_seconds / 60:.0f} 分钟"
+                        + (f"、上游 429 {upstream_seconds / 60:.0f} 分钟" if upstream_seconds > 0 else "")
+                        + "：出口连不通为连不上代理或上游（拨号或代理握手失败），先检查账号代理、IP 池与 PROXY 能否连通；"
+                        + ("上游 429 为出口在拒绝目录请求；" if upstream_seconds > 0 else "")
+                        + "缺失目录的账户要等暂停结束才能补上（已有目录的账户不受影响）")
 
 # ================= 8. 结论 =================
 section("8. 结论（自动推断，请结合上面的数字核对）")

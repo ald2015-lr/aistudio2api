@@ -1015,6 +1015,7 @@ const zhCN = {
     '上游 401 先记疑似登录失效、冷却 5 分钟，用磁盘 Cookie 复核仍是 401 才标需要登录；按接口判定需要登录的账户每 15 分钟低速复核一轮，通过即恢复；浏览器判定未登录的（管理验证判定未登录、Worker 启动时跳到登录页）不走这里的接口复核，由后台浏览器复核低速确认（见账户页“需要重新登录记录”），也可以重新登录或更新认证文件。最近一小时：排除 {cleared}、确认 {confirmed}、恢复 {recovered}、仍失效 {invalid}。坏号为连续裸限流的账号，2 小时内不参与预热与替补',
   'app.catalogSyncPaused': '目录同步暂停到 {time}（{reason}）',
   'app.catalogPauseUpstream': '上游 429',
+  'app.catalogPauseUnreachable': '出口连不通',
   'app.catalogPauseEgress': '出口限流',
   'app.catalogSyncPending': '目录待同步 {count}',
   'app.authRecordsLine': '需要重新登录记录 · 重启前 {restored} · 停放 {parked} · 待复核 {due}',
@@ -1022,7 +1023,7 @@ const zhCN = {
     '最近 1 小时后台复核：恢复 {recovered} · 仍停在登录页 {login} · 确认身份页 {challenge} · 接口仍 401 {api} · 组织停用 {org} · 出错 {failed} · 跳过 {skipped}',
   'app.authRecordsPaused': '后台复核暂停：{reason}',
   'app.catalogSyncDetail':
-    '模型目录保存在 runtime/model-catalogs，重启直接载入；缺失或超过 24 小时的账户在后台低速刷新（只刷空闲账户），遇到上游 429 或出口限流时暂停',
+    '模型目录保存在 runtime/model-catalogs，重启直接载入；缺失或超过 24 小时的账户在后台低速刷新（只刷空闲账户），遇到上游 429、出口连不通（连不上代理或上游）或出口限流时暂停',
   'app.egressLimited':
     '出口限速 {label} · 上游拒绝 {ratio}% · 本地限速拒绝 {local}/分钟 · 排队 {queued} · 限速 {limit}',
   'app.egressLimitRPM': '{limit}/分钟',
@@ -3157,6 +3158,7 @@ const en: Record<TranslationKey, string> = {
     'An upstream 401 first marks the login as suspected (5-minute cooldown); it is rechecked with the saved cookies and only marked as login-required if it is still 401. Accounts marked login-required by the API are rechecked every 15 minutes and restored when the recheck passes; accounts the browser found logged out (an admin verification found no login, or a worker start landed on the sign-in page) are not rechecked through the API; the slow background browser review confirms them (see Login-required records on the Accounts page), or sign in again or update the auth file. Last hour: {cleared} cleared, {confirmed} confirmed, {recovered} recovered, {invalid} still invalid. Bad accounts kept getting bare rate limits and are left out of prewarm and replacements for 2 hours',
   'app.catalogSyncPaused': 'Catalog sync paused until {time} ({reason})',
   'app.catalogPauseUpstream': 'upstream 429',
+  'app.catalogPauseUnreachable': 'egress unreachable',
   'app.catalogPauseEgress': 'egress rate limited',
   'app.catalogSyncPending': '{count} catalogs pending',
   'app.authRecordsLine':
@@ -3165,7 +3167,7 @@ const en: Record<TranslationKey, string> = {
     'Background review in the last hour: {recovered} recovered · {login} still on the sign-in page · {challenge} confirm-identity page · {api} API still 401 · {org} organization disabled · {failed} errors · {skipped} skipped',
   'app.authRecordsPaused': 'background review paused: {reason}',
   'app.catalogSyncDetail':
-    'Model catalogs are saved in runtime/model-catalogs and loaded directly on restart; accounts whose catalog is missing or older than 24 hours are refreshed slowly in the background (idle accounts only), pausing on upstream 429 or while the egress is rate limited',
+    'Model catalogs are saved in runtime/model-catalogs and loaded directly on restart; accounts whose catalog is missing or older than 24 hours are refreshed slowly in the background (idle accounts only), pausing on upstream 429, when the egress is unreachable (the proxy or upstream cannot be reached) or while the egress is rate limited',
   'app.egressLimited':
     'Egress limited {label} · upstream rejected {ratio}% · local 429 {local}/min · queued {queued} · {limit}',
   'app.egressLimitRPM': '{limit}/min',

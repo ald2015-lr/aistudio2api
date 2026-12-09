@@ -291,10 +291,11 @@ const workerSets = computed(() => ({
   extra: new Set(status.value?.workers?.extra_ids ?? []),
 }))
 
-// catalogSyncLine 为侧栏的模型目录同步行：暂停中（上游 429 或出口限流）或有缺失时才显示
-// catalogPauseReason 为目录同步暂停原因的显示：服务端给的是固定的中文枚举（上游 429、出口限流），按界面语言显示
+// catalogSyncLine 为侧栏的模型目录同步行：暂停中（上游 429、出口连不通或出口限流）或有缺失时才显示
+// catalogPauseReason 为目录同步暂停原因的显示：服务端给的是固定的中文枚举（上游 429、出口连不通、出口限流），按界面语言显示
 function catalogPauseReason(reason: string): string {
   if (reason === '上游 429') return t('app.catalogPauseUpstream')
+  if (reason === '出口连不通') return t('app.catalogPauseUnreachable')
   if (reason === '出口限流') return t('app.catalogPauseEgress')
   return reason
 }
