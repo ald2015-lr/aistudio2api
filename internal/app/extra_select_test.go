@@ -413,7 +413,11 @@ func TestExtraShareRotation(t *testing.T) {
 	})
 }
 
-// TestExtraOverflowTriggers 只在主号池不够时补充（overflow）的触发矩阵（§4.5）
+// TestExtraOverflowTriggers 只在主号池不够时补充（overflow）的触发矩阵（§4.5）。
+// 每个子测试在自己的 synctest 气泡里按假时钟走：“都在忙”“全部冷却”“额度 429 后只能用已启动的 Worker：立即借”的立即借用不经过任何等待，
+// 选号期间假时钟不前进，用时断言由“不超过 900ms”收紧为正好 0；其余子测试共用同一个函数体，一起放进气泡，“不扩容”的 1.5s 期限、
+// “排队满门槛后借到”的 1 秒期限、3 秒排队门槛与 50ms 门槛照常按假时钟计。原先按墙钟计，记下 startedAt 到取得租约之间一次超过约 900ms 的
+// 调度或 GC 停顿就让立即借用的用时检查失败，CI 上会偶发失败
 func TestExtraOverflowTriggers(t *testing.T) {
 	normal, lent, cold := "overflow-normal@example.com", "overflow-pro-a@example.com", "overflow-pro-b@example.com"
 	standby := "overflow-normal-b@example.com"
@@ -422,15 +426,15 @@ func TestExtraOverflowTriggers(t *testing.T) {
 	normalCtx := func(env *borrowEnv) context.Context {
 		return aistudio.ContextWithPoolScope(env.ctx, aistudio.PoolScopeNormal)
 	}
-	expectLent := func(t *testing.T, env *borrowEnv, ctx context.Context, within time.Duration) {
+	expectLent := func(t *testing.T, env *borrowEnv, ctx context.Context) {
 		t.Helper()
 		startedAt := time.Now()
 		account, err := env.acquire(t, ctx, testRuntimeModel, 10*time.Second)
 		if err != nil || account != lent {
 			t.Fatalf("选号得到 %q、错误 %v，期望借补充池的 %s", account, err, lent)
 		}
-		if elapsed := time.Since(startedAt); elapsed > within {
-			t.Fatalf("借用用了 %s，期望在 %s 内（立即借）", elapsed, within)
+		if elapsed := time.Since(startedAt); elapsed != 0 {
+			t.Fatalf("借用用了 %s，期望立即借（假时钟下用时为 0）", elapsed)
 		}
 	}
 	for _, test := range []struct {
@@ -452,18 +456,18 @@ func TestExtraOverflowTriggers(t *testing.T) {
 			release := occupy(t, env.pool, normal)
 			defer release()
 			launches := len(env.launches())
-			expectLent(t, env, normalCtx(env), 900*time.Millisecond)
+			expectLent(t, env, normalCtx(env))
 			if got := env.launches()[launches:]; slices.Contains(got, standby) {
 				t.Fatalf("主号池都在忙时应立即借补充池，不应先扩容主号池：%v", got)
 			}
 		}},
 		{name: "全部冷却", promoteNormal: true, run: func(t *testing.T, env *borrowEnv) {
 			coolModelFor(t, env.pool, normal, testRuntimeModel, 2*time.Hour)
-			expectLent(t, env, normalCtx(env), 900*time.Millisecond)
+			expectLent(t, env, normalCtx(env))
 		}},
 		{name: "额度 429 后只能用已启动的 Worker：立即借", run: func(t *testing.T, env *borrowEnv) {
 			launches := len(env.launches())
-			expectLent(t, env, withoutColdStart(normalCtx(env)), 900*time.Millisecond)
+			expectLent(t, env, withoutColdStart(normalCtx(env)))
 			if got := env.launches()[launches:]; len(got) != 0 {
 				t.Fatalf("只用已启动的 Worker 不应冷启动：%v", got)
 			}
@@ -528,18 +532,20 @@ func TestExtraOverflowTriggers(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			normalIDs := []string{normal}
-			if test.standby {
-				normalIDs = append(normalIDs, standby)
-			}
-			env := newBorrowEnv(t, normalIDs, nil, []string{lent, cold, home}, 1, 2)
-			env.configure(config.ExtraPoolModeOverflow, true, false, 1, 2)
-			env.cool(t, lent)
-			if test.promoteNormal {
-				env.promote(t, normal)
-			}
-			env.lend(t, lent)
-			test.run(t, env)
+			synctest.Test(t, func(t *testing.T) {
+				normalIDs := []string{normal}
+				if test.standby {
+					normalIDs = append(normalIDs, standby)
+				}
+				env := newBorrowEnv(t, normalIDs, nil, []string{lent, cold, home}, 1, 2)
+				env.configure(config.ExtraPoolModeOverflow, true, false, 1, 2)
+				env.cool(t, lent)
+				if test.promoteNormal {
+					env.promote(t, normal)
+				}
+				env.lend(t, lent)
+				test.run(t, env)
+			})
 		})
 	}
 }

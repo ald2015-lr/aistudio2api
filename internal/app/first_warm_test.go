@@ -615,28 +615,33 @@ func TestStatusDedupeIgnoresTime(t *testing.T) {
 }
 
 // TestFirstWarmWarmOnlyReturnsWithoutExpanding 只用已启动 Worker 的选号（额度 429 之后那次）在首轮预热出结果前不等、也不另发起后台扩容：
-// 按额度 429 后没有已启动的 Worker 立即返回，首轮预热就是那次扩容
+// 按额度 429 后没有已启动的 Worker 立即返回，首轮预热就是那次扩容。
+// 在 synctest 气泡里按假时钟走：立即返回不经过任何等待，选号期间假时钟不前进，用时断言由“不超过 1 秒”收紧为正好 0；之后 100ms 的 sleep
+// 要等气泡里的其他协程都阻塞才结束，检查“不另发起扩容”时后台协程不会还没跑到。原先按墙钟计，记下 startedAt 到选号返回之间一次超过约 1 秒的
+// 调度或 GC 停顿就让用时检查失败，CI 上会偶发失败
 func TestFirstWarmWarmOnlyReturnsWithoutExpanding(t *testing.T) {
-	env := newFirstWarmEnv(t, []string{partitionNormalA, partitionNormalB}, nil, 1, 2, 0, 1)
-	release := env.gate(partitionNormalA, partitionNormalB)
-	defer release()
-	env.start(t)
-	env.waitLaunched(t, 1)
-	ctx, cancel := context.WithTimeout(withoutColdStart(env.ctx), 3*time.Second)
-	defer cancel()
-	startedAt := time.Now()
-	lease, err := env.service.acquireWarmLease(ctx, normalSelection())
-	if err == nil {
-		_ = lease.Release()
-		t.Fatal("没有已启动的 Worker 时不应取得租约")
-	}
-	if !noWarmWorker(err) || time.Since(startedAt) > time.Second {
-		t.Fatalf("err = %v（%s），期望立即按额度 429 后没有已启动的 Worker 返回", err, time.Since(startedAt))
-	}
-	time.Sleep(100 * time.Millisecond)
-	if launched := env.launches(); len(launched) != 1 {
-		t.Fatalf("冷启动 = %v，期望不另发起后台扩容", launched)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		env := newFirstWarmEnv(t, []string{partitionNormalA, partitionNormalB}, nil, 1, 2, 0, 1)
+		release := env.gate(partitionNormalA, partitionNormalB)
+		defer release()
+		env.start(t)
+		env.waitLaunched(t, 1)
+		ctx, cancel := context.WithTimeout(withoutColdStart(env.ctx), 3*time.Second)
+		defer cancel()
+		startedAt := time.Now()
+		lease, err := env.service.acquireWarmLease(ctx, normalSelection())
+		if err == nil {
+			_ = lease.Release()
+			t.Fatal("没有已启动的 Worker 时不应取得租约")
+		}
+		if elapsed := time.Since(startedAt); !noWarmWorker(err) || elapsed != 0 {
+			t.Fatalf("err = %v（%s），期望立即（假时钟下用时为 0）按额度 429 后没有已启动的 Worker 返回", err, elapsed)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if launched := env.launches(); len(launched) != 1 {
+			t.Fatalf("冷启动 = %v，期望不另发起后台扩容", launched)
+		}
+	})
 }
 
 // TestFirstWarmOnlyForInitialPrewarm 只有生成服务启动时的首轮置位：keepWarm、热更新与淘汰后的补齐（StartPrewarm）不让请求等；
