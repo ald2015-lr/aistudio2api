@@ -112,47 +112,52 @@ func TestOverloadFallbackTargetBraking(t *testing.T) {
 	}
 }
 
-// TestOverloadProbeBusyReleases 试探在选号排队里以号池繁忙（本地排队超限 429）结束：没有过载证据，解除刹车、不翻倍，请求照旧按 429 返回
+// TestOverloadProbeBusyReleases 试探在选号排队里以号池繁忙（本地排队超限 429）结束：没有过载证据，解除刹车、不翻倍，请求照旧按 429 返回。
+// 在 synctest 气泡里按假时钟走：试探认领后 1s 内没有结论即解除（overloadIntegrationParams 的 probeHardCap），假时钟只在气泡里的协程都阻塞时
+// 前进，200ms 的主用模型排队上限一定先到、以号池繁忙结束。原先按墙钟计，认领之后到排队超限之间只有 1s - 200ms 的余量，一次 850ms 以上的
+// 调度、GC 或写盘停顿就让刹车先按“试探超时放开”解除，不再写“试探没有过载证据（号池繁忙）”的结论行
 func TestOverloadProbeBusyReleases(t *testing.T) {
-	accounts := []string{"fallback-a@example.com"}
-	upstream := &fallbackUpstream{}
-	service, pool, guard := overloadFallbackService(t, upstream, 200*time.Millisecond, accounts...)
-	setUltraPrimaryModels(service, []string{fallbackSource}, 200*time.Millisecond)
-	pool.SetPerAccountConcurrency(1)
-	release := holdLease(t, pool, accounts[0])
-	defer release()
-	key := gateKey{partition: aistudio.PoolScopeUltra, model: fallbackSource}
-	guard.gate.Trip(key, 0)
-	waitGateState(t, guard, key, gateExpired)
-	ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), 20*time.Second)
-	defer cancel()
-	events, err := service.Generate(ctx, aistudio.GenerateRequest{ID: "req-overload-busy", Model: fallbackSource,
-		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var final error
-	for event := range events {
-		if event.Kind == aistudio.EventError {
-			final = event.Err
+	synctest.Test(t, func(t *testing.T) {
+		accounts := []string{"fallback-a@example.com"}
+		upstream := &fallbackUpstream{}
+		service, pool, guard := overloadFallbackService(t, upstream, 200*time.Millisecond, accounts...)
+		setUltraPrimaryModels(service, []string{fallbackSource}, 200*time.Millisecond)
+		pool.SetPerAccountConcurrency(1)
+		release := holdLease(t, pool, accounts[0])
+		defer release()
+		key := gateKey{partition: aistudio.PoolScopeUltra, model: fallbackSource}
+		guard.gate.Trip(key, 0)
+		waitGateState(t, guard, key, gateExpired)
+		ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), 20*time.Second)
+		defer cancel()
+		events, err := service.Generate(ctx, aistudio.GenerateRequest{ID: "req-overload-busy", Model: fallbackSource,
+			Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}}})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	var busy *aistudio.CapacityBusyError
-	if !errors.As(final, &busy) {
-		t.Fatalf("应以号池繁忙结束：%v", final)
-	}
-	if state := guard.gate.State(key); state != gateNormal {
-		t.Fatalf("号池繁忙没有过载证据，应解除：%d", state)
-	}
-	if level, _, ok := guard.gate.LastRelease(key); !ok || level != 0 {
-		t.Fatalf("不翻倍：级别 %d", level)
-	}
-	if overloadLogged(service, "原因=试探没有过载证据（号池繁忙）") != 1 {
-		t.Fatal("应写解除结论行")
-	}
-	if strings.Contains(final.Error(), "模型过载") {
-		t.Fatalf("号池繁忙不应包装成过载：%v", final)
-	}
+		var final error
+		for event := range events {
+			if event.Kind == aistudio.EventError {
+				final = event.Err
+			}
+		}
+		var busy *aistudio.CapacityBusyError
+		if !errors.As(final, &busy) {
+			t.Fatalf("应以号池繁忙结束：%v", final)
+		}
+		if state := guard.gate.State(key); state != gateNormal {
+			t.Fatalf("号池繁忙没有过载证据，应解除：%d", state)
+		}
+		if level, _, ok := guard.gate.LastRelease(key); !ok || level != 0 {
+			t.Fatalf("不翻倍：级别 %d", level)
+		}
+		if overloadLogged(service, "原因=试探没有过载证据（号池繁忙）") != 1 {
+			t.Fatal("应写解除结论行")
+		}
+		if strings.Contains(final.Error(), "模型过载") {
+			t.Fatalf("号池繁忙不应包装成过载：%v", final)
+		}
+	})
 }
 
 // TestOverloadProbeNoBorrow 试探只在请求号池自己的分区里试，不借补充池（试探票按分区）：普通地址的账号忙时，普通请求借补充池里的 Pro 账号；
@@ -313,28 +318,34 @@ func TestOverloadFallbackTargetRetryAfter(t *testing.T) {
 
 // TestOverloadFallbackTargetFastFail 目标模型刹车到期、改用过来的请求领到目标模型的试探票，过载后再换 1 个账号仍过载（过载快速失败）：
 // 目标记为“不可用”，时间线写“目标模型过载快速失败，记为不可用”而不写“返回 503”；最近一小时的快速失败不计它；刹车给出的恢复时刻（试探失败后
-// 翻倍的暂停到期）参与 Retry-After（规格 5.5），远早于源模型的 3 小时
+// 翻倍的暂停到期）参与 Retry-After（规格 5.5），远早于源模型的 3 小时。
+// 在 synctest 气泡里按假时钟走（公开 API 经内存管道，见 newOverloadFallbackBubbleEnv）：试探认领后 1s 内没有结论即解除
+// （overloadIntegrationParams 的 probeHardCap），假时钟只在气泡里的协程都阻塞时前进，认领之后的 CPU、GC 或写盘停顿不会让这个上限到期；
+// 试探在 0 时过载、200ms 退避后再换 1 个账号仍过载，翻倍后 400ms 的暂停到期离请求结束不到 1s，Retry-After 由 1～5 秒收紧为正好 1 秒。
+// 原先按墙钟计，认领之后（第一次发往上游时）停顿 1s，试探已按“试探超时放开”解除，快速失败不再给出恢复时刻，Retry-After 取了源模型的 3 小时
 func TestOverloadFallbackTargetFastFail(t *testing.T) {
-	transport := &overloadTransport{reply: replyForModel(overloadReplyHeader)}
-	env := newOverloadFallbackEnv(t, transport, overloadIntegrationParams(), 1, 200*time.Millisecond, switchTestIDs(3)...)
-	key := gateKey{partition: aistudio.PoolScopeNormal, model: overloadFallbackDst}
-	env.guard.gate.Trip(key, 0)
-	waitGateState(t, env.guard, key, gateExpired)
-	response := env.postFallbackChat(t)
-	if response.status != http.StatusTooManyRequests || response.reason() != api.LimitReasonLocalCooling || response.retryAfter() < 1 || response.retryAfter() > 5 {
-		t.Fatalf("status=%d reason=%q Retry-After=%q，期望源模型的 429、Retry-After 取目标模型暂停到期的几秒", response.status, response.reason(),
-			response.header.Get("Retry-After"))
-	}
-	if transport.count() != 2 {
-		t.Fatalf("试探与再换的 1 个账号共 2 次：%d", transport.count())
-	}
-	if progressCountAll(env.service, "目标模型过载快速失败，记为不可用 | 原因=已再换 1 个账号") != 1 ||
-		progressCountAll(env.service, "不再换号，返回 503") != 0 {
-		t.Fatal("目标模型快速失败时时间线应写记为不可用，不写返回 503")
-	}
-	if status, _ := env.guard.snapshot(); status.hour.fastFailed != 0 || status.hour.exhausted != 0 || status.hour.rejected != 0 {
-		t.Fatalf("请求按源模型的 429 结束，最近一小时不应计入快速失败：%+v", status.hour)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		transport := &overloadTransport{reply: replyForModel(overloadReplyHeader)}
+		env := newOverloadFallbackBubbleEnv(t, transport, overloadIntegrationParams(), 1, 200*time.Millisecond, switchTestIDs(3)...)
+		key := gateKey{partition: aistudio.PoolScopeNormal, model: overloadFallbackDst}
+		env.guard.gate.Trip(key, 0)
+		waitGateState(t, env.guard, key, gateExpired)
+		response := env.postFallbackChat(t)
+		if response.status != http.StatusTooManyRequests || response.reason() != api.LimitReasonLocalCooling || response.retryAfter() != 1 {
+			t.Fatalf("status=%d reason=%q Retry-After=%q，期望源模型的 429、Retry-After 取目标模型暂停到期的 1 秒", response.status, response.reason(),
+				response.header.Get("Retry-After"))
+		}
+		if transport.count() != 2 {
+			t.Fatalf("试探与再换的 1 个账号共 2 次：%d", transport.count())
+		}
+		if progressCountAll(env.service, "目标模型过载快速失败，记为不可用 | 原因=已再换 1 个账号") != 1 ||
+			progressCountAll(env.service, "不再换号，返回 503") != 0 {
+			t.Fatal("目标模型快速失败时时间线应写记为不可用，不写返回 503")
+		}
+		if status, _ := env.guard.snapshot(); status.hour.fastFailed != 0 || status.hour.exhausted != 0 || status.hour.rejected != 0 {
+			t.Fatalf("请求按源模型的 429 结束，最近一小时不应计入快速失败：%+v", status.hour)
+		}
+	})
 }
 
 // TestOverloadFallbackTargetProbeSettle 目标模型刹车到期、改用过来的请求领到试探票，目标模型以裸 429 结束（没有过载证据）：刹车解除，结论行的

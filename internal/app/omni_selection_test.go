@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -213,7 +214,10 @@ func (state *omniProductionState) get(t *testing.T, path string) string {
 // 或 Omni 的权益限制（AccessModes）与账号权益不符。这两种状态下 GET /v1/models 与 /v1beta/models 都不列出 Omni，文字与图片请求同样立即失败
 // （选号与内容无关，所以它们不是线上“文字成功、图片失败”的复现）。原先对外是官方措辞的 404 model_not_found，请求日志只有“没有符合条件的
 // AI Studio 账户”；第一版改成 503 “is listed … try again later”，与模型列表不符、还会让中转反复重试。现在按 404 NOT_FOUND 返回写明原因类别的
-// 英文说明（权益、启用的上游通道），不说稍后重试、不带 Retry-After；请求进度写一行核对摘要。不调用 Generate，不冷却
+// 英文说明（权益、启用的上游通道），不说稍后重试、不带 Retry-After；请求进度写一行核对摘要。不调用 Generate，不冷却。
+// 各子测试在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：“立即 404”的用时由不超过 1s 收紧为正好 0（选号没有候选、核对与
+// 写出 404 都不等任何定时器）。原先按墙钟计，post 记下开始时刻到读完 404 之间（选号、核对、写请求进度与响应）一次约 1s 的调度、GC 或写盘
+// 停顿就让用时超过 1s 而失败
 func TestOmniUnlistedNoCandidateExplained(t *testing.T) {
 	proOnly := omniProductionModel()
 	proOnly.AccessModes = []int64{3}
@@ -232,67 +236,69 @@ func TestOmniUnlistedNoCandidateExplained(t *testing.T) {
 			summary: []string{"可用通道=playground", "目录列出=6", "权益不符=6", "可接=0", "模型列表=不列出", "Build=启用、全局暂停"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			state := newOmniProductionState(t, 6, test.channels, test.omni)
-			for _, path := range []string{"/v1/models", "/v1beta/models"} {
-				if body := state.get(t, path); strings.Contains(body, omniDriveModel) || !strings.Contains(body, testRuntimeModel) {
-					t.Fatalf("%s 不应列出 %s: %.400s", path, omniDriveModel, body)
-				}
-			}
-			want := "models/" + omniDriveModel + " is not available to the accounts in this pool: " + test.reason + ". Call ListModels to see the list of available models."
-			var bodies []string
-			for _, entry := range omniLiveRequests(t)[:3] {
-				recorder, elapsed := state.post(t, entry.path, entry.body)
-				body := recorder.Body.String()
-				if recorder.Code != http.StatusNotFound || elapsed > time.Second || !strings.Contains(body, want) ||
-					strings.Contains(body, "is listed") || strings.Contains(body, "try again later") || recorder.Header().Get("Retry-After") != "" {
-					t.Fatalf("%s: 状态 %d（用时 %s）Retry-After=%q: %s，期望立即 404 与写明原因的说明", entry.name, recorder.Code, elapsed,
-						recorder.Header().Get("Retry-After"), body)
-				}
-				if entry.path == "/v1/chat/completions" {
-					if !strings.Contains(body, `"code":"model_not_found"`) {
-						t.Fatalf("%s: OpenAI code 应为 model_not_found: %s", entry.name, body)
-					}
-					bodies = append(bodies, body)
-				} else if !strings.Contains(body, `"status":"NOT_FOUND"`) {
-					t.Fatalf("%s: Gemini status 应为 NOT_FOUND: %s", entry.name, body)
-				}
-			}
-			if len(bodies) != 2 || bodies[0] != bodies[1] {
-				t.Fatalf("文字与图片请求的对外结果应相同: %q", bodies)
-			}
-			logged := state.progress("选号没有候选：模型不在这个号池的模型列表里，按 404 返回")
-			if len(logged) != 3 {
-				t.Fatalf("三次请求都应写核对摘要: %q", logged)
-			}
-			for _, line := range logged {
-				for _, fragment := range test.summary {
-					if !strings.Contains(line, fragment) {
-						t.Fatalf("核对摘要 %q 缺少 %q", line, fragment)
+			synctest.Test(t, func(t *testing.T) {
+				state := newOmniProductionState(t, 6, test.channels, test.omni)
+				for _, path := range []string{"/v1/models", "/v1beta/models"} {
+					if body := state.get(t, path); strings.Contains(body, omniDriveModel) || !strings.Contains(body, testRuntimeModel) {
+						t.Fatalf("%s 不应列出 %s: %.400s", path, omniDriveModel, body)
 					}
 				}
-			}
-			if got := state.progress("候选索引与账户状态不一致"); len(got) != 0 {
-				t.Fatalf("长期状态不应重试选号: %q", got)
-			}
-			// 指定账户的选号不核对、不包装：照原来的无账户错误返回（不说模型在列，也不说稍后重试）
-			events, err := state.service.Generate(context.Background(), aistudio.GenerateRequest{
-				ID: "pinned-" + test.name, Model: omniDriveModel, AccountID: state.accounts[0], Stream: true,
-				Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "随机生成一个视频"}}}},
+				want := "models/" + omniDriveModel + " is not available to the accounts in this pool: " + test.reason + ". Call ListModels to see the list of available models."
+				var bodies []string
+				for _, entry := range omniLiveRequests(t)[:3] {
+					recorder, elapsed := state.post(t, entry.path, entry.body)
+					body := recorder.Body.String()
+					if recorder.Code != http.StatusNotFound || elapsed != 0 || !strings.Contains(body, want) ||
+						strings.Contains(body, "is listed") || strings.Contains(body, "try again later") || recorder.Header().Get("Retry-After") != "" {
+						t.Fatalf("%s: 状态 %d（用时 %s）Retry-After=%q: %s，期望立即 404 与写明原因的说明", entry.name, recorder.Code, elapsed,
+							recorder.Header().Get("Retry-After"), body)
+					}
+					if entry.path == "/v1/chat/completions" {
+						if !strings.Contains(body, `"code":"model_not_found"`) {
+							t.Fatalf("%s: OpenAI code 应为 model_not_found: %s", entry.name, body)
+						}
+						bodies = append(bodies, body)
+					} else if !strings.Contains(body, `"status":"NOT_FOUND"`) {
+						t.Fatalf("%s: Gemini status 应为 NOT_FOUND: %s", entry.name, body)
+					}
+				}
+				if len(bodies) != 2 || bodies[0] != bodies[1] {
+					t.Fatalf("文字与图片请求的对外结果应相同: %q", bodies)
+				}
+				logged := state.progress("选号没有候选：模型不在这个号池的模型列表里，按 404 返回")
+				if len(logged) != 3 {
+					t.Fatalf("三次请求都应写核对摘要: %q", logged)
+				}
+				for _, line := range logged {
+					for _, fragment := range test.summary {
+						if !strings.Contains(line, fragment) {
+							t.Fatalf("核对摘要 %q 缺少 %q", line, fragment)
+						}
+					}
+				}
+				if got := state.progress("候选索引与账户状态不一致"); len(got) != 0 {
+					t.Fatalf("长期状态不应重试选号: %q", got)
+				}
+				// 指定账户的选号不核对、不包装：照原来的无账户错误返回（不说模型在列，也不说稍后重试）
+				events, err := state.service.Generate(context.Background(), aistudio.GenerateRequest{
+					ID: "pinned-" + test.name, Model: omniDriveModel, AccountID: state.accounts[0], Stream: true,
+					Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "随机生成一个视频"}}}},
+				})
+				final := err
+				for event := range events {
+					if event.Kind == aistudio.EventError {
+						final = event.Err
+					}
+				}
+				var noServing *aistudio.NoServingAccountError
+				if !aistudio.NoCandidateFailure(final) || errors.As(final, &noServing) || len(state.progress("选号没有候选")) != 3 {
+					t.Fatalf("指定账户的选号应照原来的无账户错误返回: %v", final)
+				}
+				if calls, uploads, _ := state.upstream.snapshot(); len(calls)+len(uploads) != 0 {
+					t.Fatalf("Generate=%v 上传=%v，没有候选时不应发送", calls, uploads)
+				}
+				assertNoAccountCooldown(t, state.pool)
 			})
-			final := err
-			for event := range events {
-				if event.Kind == aistudio.EventError {
-					final = event.Err
-				}
-			}
-			var noServing *aistudio.NoServingAccountError
-			if !aistudio.NoCandidateFailure(final) || errors.As(final, &noServing) || len(state.progress("选号没有候选")) != 3 {
-				t.Fatalf("指定账户的选号应照原来的无账户错误返回: %v", final)
-			}
-			if calls, uploads, _ := state.upstream.snapshot(); len(calls)+len(uploads) != 0 {
-				t.Fatalf("Generate=%v 上传=%v，没有候选时不应发送", calls, uploads)
-			}
-			assertNoAccountCooldown(t, state.pool)
 		})
 	}
 }

@@ -484,22 +484,26 @@ func TestImmediateAcquireLogsNoQueueLine(t *testing.T) {
 }
 
 // TestWaitQueuedKeepsWakeChannel waitQueued 只加日志，等待本身不变：用调用方给的通道唤醒（"Worker 容量已满"用 Worker 状态变化的通道，
-// 不是调度队列的唤醒），写明原因
+// 不是调度队列的唤醒），写明原因。
+// 在 synctest 气泡里按假时钟走：100ms 后的通道唤醒一定正好在 100ms 时到，用时由不到 1s 收紧为正好 100ms（与 5s 的兜底重查区分开）。
+// 原先按墙钟计，记下开始时刻之后、等待返回之后或唤醒的发送之前一次约 900ms 以上的调度、GC 或写盘停顿就让用时达到 1s 而失败
 func TestWaitQueuedKeepsWakeChannel(t *testing.T) {
-	service, _ := primaryBusyService(t, nil, primaryTestA)
-	ctx, progress := queueProgressContext(service.lifecycle, "req-capacity", 0, time.Hour)
-	changed := make(chan struct{}, 1)
-	time.AfterFunc(100*time.Millisecond, func() { changed <- struct{}{} })
-	startedAt := time.Now()
-	if err := service.waitQueued(ctx, progress, nil, changed, 5*time.Second, "Worker 容量已满", nil); err != nil {
-		t.Fatal(err)
-	}
-	if elapsed := time.Since(startedAt); elapsed >= time.Second {
-		t.Fatalf("等待 %s 才返回，期望被通道唤醒", elapsed)
-	}
-	if lines := queueProgressLines(service, "req-capacity", "排队等待 | 原因=Worker 容量已满"); len(lines) != 1 {
-		t.Fatalf("应写明容量已满：%v", lines)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		service, _ := primaryBusyService(t, nil, primaryTestA)
+		ctx, progress := queueProgressContext(service.lifecycle, "req-capacity", 0, time.Hour)
+		changed := make(chan struct{}, 1)
+		time.AfterFunc(100*time.Millisecond, func() { changed <- struct{}{} })
+		startedAt := time.Now()
+		if err := service.waitQueued(ctx, progress, nil, changed, 5*time.Second, "Worker 容量已满", nil); err != nil {
+			t.Fatal(err)
+		}
+		if elapsed := time.Since(startedAt); elapsed != 100*time.Millisecond {
+			t.Fatalf("等待 %s（假时钟）才返回，期望正好 100ms 时被通道唤醒", elapsed)
+		}
+		if lines := queueProgressLines(service, "req-capacity", "排队等待 | 原因=Worker 容量已满"); len(lines) != 1 {
+			t.Fatalf("应写明容量已满：%v", lines)
+		}
+	})
 }
 
 // TestQueueWaitRepeatsAsWarn 仍在排队的请求按间隔重复写 WARN，带当前的已等待时间

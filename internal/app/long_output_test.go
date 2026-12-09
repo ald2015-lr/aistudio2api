@@ -148,73 +148,79 @@ func progressCount(service *trackedService, text string) int {
 
 // TestLongOutputRuntimeRounds 模拟续写跑完两轮：同一账号、每轮计入每分钟上限（第二轮等窗口释放）；两轮之间等窗口（比首事件后空闲期限长）
 // 不触发空闲期限，下一轮准备与等响应头（比首事件超时长）不触发首事件超时；开始新一轮时总时长上限重新计算（整段比总时长上限长仍完整结束）；
-// 客户端收到一条连续的流，用量与结束事件各一次，每轮一行进度，请求只登记一次完成
+// 客户端收到一条连续的流，用量与结束事件各一次，每轮一行进度，请求只登记一次完成。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：300ms 的首事件前期限与 800ms 的总时长上限从建好 gc 起算，第一轮在 0 时
+// 发出并收到首个事件，第二轮等 700ms 的每分钟窗口释放、再等上游的 200ms，整段正好 900ms。原先按墙钟计，建好 gc 之后、第一轮收到首个事件
+// 之前一次 350ms 的调度、GC 或写盘停顿就让 300ms 的首事件前期限先到期（本服务首事件前期限 300ms 到期，state=failed）；
+// 用时由不少于 850ms 收紧为正好 900ms
 func TestLongOutputRuntimeRounds(t *testing.T) {
-	upstream := &longRuntimeUpstream{
-		streams: []string{
-			longFrames("第一轮的正文。", 2, [3]int64{20, 100, 120}),
-			longFrames("第二轮接着写完。", 1, [3]int64{150, 30, 180}),
-		},
-		delays: map[int]time.Duration{1: 200 * time.Millisecond},
-	}
-	service, pool := longRuntimeService(t, upstream, 150*time.Millisecond)
-	upstream.pool = pool
-	const window = 700 * time.Millisecond
-	pool.SetRateWindowForTest(window)
-	pool.SetAccountRateLimit(1)
-	states := watchRequestStates(t, service)
-	// 首事件前期限与首事件后空闲期限 300ms，总时长上限 800ms：整段约 1 秒
-	gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 800*time.Millisecond)
-	request := deadlineRequest("req-long-runtime")
-	request.LongOutput, request.LongOutputDefaultTokens = true, 300
-	result := runDeadlineRequest(t, service, states, request, gc)
-	if result.err != nil || result.state != "completed" {
-		t.Fatalf("err=%v state=%s，期望两轮完整结束", result.err, result.state)
-	}
-	if elapsed := result.endedAt.Sub(result.startedAt); elapsed < 850*time.Millisecond {
-		t.Fatalf("用时 %s，测试要求整段长于总时长上限 800ms", elapsed)
-	}
-	text, usages, finishes := "", 0, 0
-	var usage *aistudio.Usage
-	for _, event := range result.events {
-		switch event.Kind {
-		case aistudio.EventText:
-			text += event.Text
-		case aistudio.EventUsage:
-			usages++
-			usage = event.Usage
-		case aistudio.EventFinish:
-			finishes++
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &longRuntimeUpstream{
+			streams: []string{
+				longFrames("第一轮的正文。", 2, [3]int64{20, 100, 120}),
+				longFrames("第二轮接着写完。", 1, [3]int64{150, 30, 180}),
+			},
+			delays: map[int]time.Duration{1: 200 * time.Millisecond},
 		}
-	}
-	if text != "第一轮的正文。第二轮接着写完。" || usages != 1 || finishes != 1 || usage.InputTokens != 20 || usage.OutputTokens != 130 {
-		t.Fatalf("正文=%q 用量=%d 次 %+v 结束=%d 次，期望一条连续的流、合并用量各一次", text, usages, usage, finishes)
-	}
-	accounts := upstream.accounts()
-	if len(accounts) != 2 || accounts[0] != accounts[1] {
-		t.Fatalf("各轮账号 = %v，期望同一账号", accounts)
-	}
-	if !progressLogged(service, "自动续写第 2 轮等待账号每分钟窗口") {
-		t.Fatalf("第二轮应等账号每分钟窗口: %v", serviceLogMessages(service.requests))
-	}
-	// 后续轮次的准备 WAA proof、等响应头只算上游有进展，不再逐阶段写（第一轮照常各写一行）
-	for _, line := range []string{
-		"自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=max_tokens | 本轮输入=20 | 本轮输出=100 | 累计输出=100 | 总上限=300 | 下一步=第 2 轮（补用户消息）",
-		"自动续写 | 第 2 轮结束 | 方式=模拟续写 | 本轮结束原因=stop | 本轮输入=150 | 本轮输出=30 | 累计输出=130 | 总上限=300 | 下一步=结束（上游结束）",
-		"收到上游首个事件", "WAA proof 完成", "上游已返回响应头",
-	} {
-		if count := progressCount(service, line); count != 1 {
-			t.Fatalf("进度 %q 写了 %d 次，期望 1 次: %v", line, count, serviceLogMessages(service.requests))
+		service, pool := longRuntimeService(t, upstream, 150*time.Millisecond)
+		upstream.pool = pool
+		const window = 700 * time.Millisecond
+		pool.SetRateWindowForTest(window)
+		pool.SetAccountRateLimit(1)
+		states := watchRequestStates(t, service)
+		// 首事件前期限与首事件后空闲期限 300ms，总时长上限 800ms：整段正好 900ms（第二轮等窗口 700ms、上游 200ms）
+		gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 800*time.Millisecond)
+		request := deadlineRequest("req-long-runtime")
+		request.LongOutput, request.LongOutputDefaultTokens = true, 300
+		result := runDeadlineRequest(t, service, states, request, gc)
+		if result.err != nil || result.state != "completed" {
+			t.Fatalf("err=%v state=%s，期望两轮完整结束", result.err, result.state)
 		}
-	}
-	if progressLogged(service, "本服务期限截断") || progressLogged(service, "上游首事件超时") || progressLogged(service, "被本服务结束") {
-		t.Fatalf("两轮之间不应触发期限: %v", serviceLogMessages(service.requests))
-	}
-	// 租约在整段输出期间标记为服务 long- 请求（排空超时与后台关闭按续写的绝对总时长上限），释放后清除
-	if active := upstream.longOutputActive(); len(active) != 2 || !active[0] || !active[1] || pool.LongOutputActive(accounts[0]) {
-		t.Fatalf("各轮发送时的续写租约标记 = %v，结束后 = %v，期望进行中为真、结束后为假", active, pool.LongOutputActive(accounts[0]))
-	}
-	assertLeasesReleased(t, pool)
+		if elapsed := result.endedAt.Sub(result.startedAt); elapsed != window+200*time.Millisecond {
+			t.Fatalf("用时 %s（假时钟），期望正好 %s：第二轮等窗口释放、再等上游，整段长于总时长上限 800ms", elapsed, window+200*time.Millisecond)
+		}
+		text, usages, finishes := "", 0, 0
+		var usage *aistudio.Usage
+		for _, event := range result.events {
+			switch event.Kind {
+			case aistudio.EventText:
+				text += event.Text
+			case aistudio.EventUsage:
+				usages++
+				usage = event.Usage
+			case aistudio.EventFinish:
+				finishes++
+			}
+		}
+		if text != "第一轮的正文。第二轮接着写完。" || usages != 1 || finishes != 1 || usage.InputTokens != 20 || usage.OutputTokens != 130 {
+			t.Fatalf("正文=%q 用量=%d 次 %+v 结束=%d 次，期望一条连续的流、合并用量各一次", text, usages, usage, finishes)
+		}
+		accounts := upstream.accounts()
+		if len(accounts) != 2 || accounts[0] != accounts[1] {
+			t.Fatalf("各轮账号 = %v，期望同一账号", accounts)
+		}
+		if !progressLogged(service, "自动续写第 2 轮等待账号每分钟窗口") {
+			t.Fatalf("第二轮应等账号每分钟窗口: %v", serviceLogMessages(service.requests))
+		}
+		// 后续轮次的准备 WAA proof、等响应头只算上游有进展，不再逐阶段写（第一轮照常各写一行）
+		for _, line := range []string{
+			"自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=max_tokens | 本轮输入=20 | 本轮输出=100 | 累计输出=100 | 总上限=300 | 下一步=第 2 轮（补用户消息）",
+			"自动续写 | 第 2 轮结束 | 方式=模拟续写 | 本轮结束原因=stop | 本轮输入=150 | 本轮输出=30 | 累计输出=130 | 总上限=300 | 下一步=结束（上游结束）",
+			"收到上游首个事件", "WAA proof 完成", "上游已返回响应头",
+		} {
+			if count := progressCount(service, line); count != 1 {
+				t.Fatalf("进度 %q 写了 %d 次，期望 1 次: %v", line, count, serviceLogMessages(service.requests))
+			}
+		}
+		if progressLogged(service, "本服务期限截断") || progressLogged(service, "上游首事件超时") || progressLogged(service, "被本服务结束") {
+			t.Fatalf("两轮之间不应触发期限: %v", serviceLogMessages(service.requests))
+		}
+		// 租约在整段输出期间标记为服务 long- 请求（排空超时与后台关闭按续写的绝对总时长上限），释放后清除
+		if active := upstream.longOutputActive(); len(active) != 2 || !active[0] || !active[1] || pool.LongOutputActive(accounts[0]) {
+			t.Fatalf("各轮发送时的续写租约标记 = %v，结束后 = %v，期望进行中为真、结束后为假", active, pool.LongOutputActive(accounts[0]))
+		}
+		assertLeasesReleased(t, pool)
+	})
 }
 
 // TestPrepareLongOutput 开关关闭时清除续写标记并写一行说明（long- 前缀照常解析、按普通请求处理）；Interaction 模型同样不续写；

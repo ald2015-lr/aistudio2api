@@ -182,7 +182,10 @@ func TestOverloadLegacyPublic(t *testing.T) {
 
 // TestOverloadLegacyStream 现状追踪 B4–B7（两项都为 0，流式，每次约 2s 才回 503）：没有排队预算（B4、B7）与主用模型排队上限 1s（B6）时
 // 10s 先回 200 推流，之后的过载在流内返回，与旧版同样的错误事件（没有重试提示）；OTHER_QUEUE_WAIT=30s（B5）时尝试进行中一直扣住响应头，
-// 最后按 HTTP 503 返回旧版正文。访问日志都按 503 记。B8（每次 11s，50s 总上限先回 200）与 B5 同一机制，只是更慢，不另跑
+// 最后按 HTTP 503 返回旧版正文。访问日志都按 503 记。B8（每次 11s，50s 总上限先回 200）与 B5 同一机制，只是更慢，不另跑。
+// 每一行在 synctest 气泡里按假时钟走（t.Parallel 留在气泡外；公开 API 经内存管道，见 newOverloadBubbleEnv）：B4、B6、B7 的响应头正好在
+// 10s 时写出，用时断言由 9.5s～11s 收紧为正好 10s。原先按墙钟计，10s 的写出定时器到期之后、或客户端收到响应头之后记下用时之前，一次 1s 的
+// 调度、GC 或写盘停顿就让用时超过 11s 而失败。B5 与它们共用同一段代码，一起放进气泡（上游每次 2s 的假耗时在假时钟下走完）
 func TestOverloadLegacyStream(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
@@ -201,31 +204,33 @@ func TestOverloadLegacyStream(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			transport := &overloadTransport{latency: test.latency}
-			env := newOverloadEnv(t, transport, defaultOverloadParams(), 0, 0, switchTestIDs(6)...)
-			env.service.setOtherQueueWait(test.other)
-			if test.primary > 0 {
-				env.service.setPrimaryModels([]string{testRuntimeModel}, test.primary)
-			}
-			path, body := overloadRequestFor(test.protocol, true)
-			response := env.post(t, path, body)
-			if !test.stream {
-				if response.status != http.StatusServiceUnavailable || isEventStream(response) || strings.TrimSpace(response.body) != test.want {
-					t.Fatalf("status=%d body=%s，期望一直扣住、最后按 HTTP 503 返回旧版正文", response.status, response.body)
+			synctest.Test(t, func(t *testing.T) {
+				transport := &overloadTransport{latency: test.latency}
+				env := newOverloadBubbleEnv(t, transport, defaultOverloadParams(), 0, 0, switchTestIDs(6)...)
+				env.service.setOtherQueueWait(test.other)
+				if test.primary > 0 {
+					env.service.setPrimaryModels([]string{testRuntimeModel}, test.primary)
 				}
-			} else if response.status != http.StatusOK || !isEventStream(response) || response.headerAt < 9500*time.Millisecond || response.headerAt > 11*time.Second {
-				t.Fatalf("status=%d 响应头 %s，期望 10s 时先回 200", response.status, response.headerAt)
-			}
-			if !strings.Contains(response.body, test.want) || strings.Contains(response.body, "Please try again in") {
-				t.Fatalf("错误应与旧版相同：%s", response.body)
-			}
-			if transport.count() != 5 || response.header.Get("Retry-After") != "" || response.reason() != "" {
-				t.Fatalf("上游 %d 次 Retry-After=%q reason=%q", transport.count(), response.header.Get("Retry-After"), response.reason())
-			}
-			if entry := env.last(t, 1); entry.Status != http.StatusServiceUnavailable {
-				t.Fatalf("访问日志 status=%d，期望 503", entry.Status)
-			}
-			expectLegacyOff(t, env.guard)
+				path, body := overloadRequestFor(test.protocol, true)
+				response := env.post(t, path, body)
+				if !test.stream {
+					if response.status != http.StatusServiceUnavailable || isEventStream(response) || strings.TrimSpace(response.body) != test.want {
+						t.Fatalf("status=%d body=%s，期望一直扣住、最后按 HTTP 503 返回旧版正文", response.status, response.body)
+					}
+				} else if response.status != http.StatusOK || !isEventStream(response) || response.headerAt != 10*time.Second {
+					t.Fatalf("status=%d 响应头 %s（假时钟），期望正好 10s 时先回 200", response.status, response.headerAt)
+				}
+				if !strings.Contains(response.body, test.want) || strings.Contains(response.body, "Please try again in") {
+					t.Fatalf("错误应与旧版相同：%s", response.body)
+				}
+				if transport.count() != 5 || response.header.Get("Retry-After") != "" || response.reason() != "" {
+					t.Fatalf("上游 %d 次 Retry-After=%q reason=%q", transport.count(), response.header.Get("Retry-After"), response.reason())
+				}
+				if entry := env.last(t, 1); entry.Status != http.StatusServiceUnavailable {
+					t.Fatalf("访问日志 status=%d，期望 503", entry.Status)
+				}
+				expectLegacyOff(t, env.guard)
+			})
 		})
 	}
 }
@@ -332,20 +337,26 @@ func TestOverloadSameAccountResend(t *testing.T) {
 	})
 }
 
-// TestOverloadPrimaryBudgetRejected 刹车拒绝的请求不排队、不建租约（访问日志的排队约为 0、attempts 为空），也不占主用模型的排队预算
+// TestOverloadPrimaryBudgetRejected 刹车拒绝的请求不排队、不建租约（访问日志的排队为 0、attempts 为空），也不占主用模型的排队预算。
+// 在 synctest 气泡里按假时钟走（公开 API 经内存管道，见 newOverloadBubbleEnv）：入口拒绝不等任何定时器，用时与排队在假时钟下都正好为 0，
+// Retry-After 为 1 分钟暂停的剩余（建立暂停与拒绝之间假时钟不动，正好 60 秒，另加 0～3 秒抖动）。原先按墙钟计，用时要求不超过 1s：
+// 发出请求到读完 503 之间（如 admit 判定拒绝之后）一次 1s 的调度、GC 或写盘停顿就超限失败。用时与排队由不超过 1s、50ms 收紧为正好 0，
+// Retry-After 由 55～63 秒收紧为 60～63 秒
 func TestOverloadPrimaryBudgetRejected(t *testing.T) {
-	transport := &overloadTransport{reply: replyAlways(overloadReplySuccess)}
-	env := newOverloadEnv(t, transport, overloadIntegrationParams(), 1, time.Minute, switchTestIDs(2)...)
-	env.service.setPrimaryModels([]string{testRuntimeModel}, time.Second)
-	env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0)
-	response := env.chat(t, false)
-	expectOverloadResponse(t, response, api.LimitReasonOverloadPause, 55, 63)
-	entry := env.last(t, 1)
-	if entry.QueueWait > 50*time.Millisecond || len(entry.Attempts) != 0 || entry.Account != "" || transport.count() != 0 || response.elapsed > time.Second {
-		t.Fatalf("刹车拒绝不应排队、取得租约或发送：排队 %s、尝试 %d、账号 %q、上游 %d 次、用时 %s", entry.QueueWait, len(entry.Attempts),
-			entry.Account, transport.count(), response.elapsed)
-	}
-	if entry.Model != testRuntimeModel {
-		t.Fatalf("访问日志的模型 %q", entry.Model)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		transport := &overloadTransport{reply: replyAlways(overloadReplySuccess)}
+		env := newOverloadBubbleEnv(t, transport, overloadIntegrationParams(), 1, time.Minute, switchTestIDs(2)...)
+		env.service.setPrimaryModels([]string{testRuntimeModel}, time.Second)
+		env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0)
+		response := env.chat(t, false)
+		expectOverloadResponse(t, response, api.LimitReasonOverloadPause, 60, 63)
+		entry := env.last(t, 1)
+		if entry.QueueWait != 0 || len(entry.Attempts) != 0 || entry.Account != "" || transport.count() != 0 || response.elapsed != 0 {
+			t.Fatalf("刹车拒绝不应排队、取得租约或发送：排队 %s、尝试 %d、账号 %q、上游 %d 次、用时 %s（假时钟下排队与用时应正好为 0）", entry.QueueWait,
+				len(entry.Attempts), entry.Account, transport.count(), response.elapsed)
+		}
+		if entry.Model != testRuntimeModel {
+			t.Fatalf("访问日志的模型 %q", entry.Model)
+		}
+	})
 }

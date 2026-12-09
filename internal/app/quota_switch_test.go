@@ -357,33 +357,38 @@ func warmOnlyColdStartService(t *testing.T, upstream aistudio.Service, warm stri
 }
 
 // TestNormalQuotaWarmOnlyAfterRateLimit 热账号 A 裸限流、备用账号 B 健康：限流类失败后的选号只用已启动的 Worker，
-// 不现场冷启动 B（只为它发起一次后台扩容），以“额度 429 后没有已启动的 Worker”结束，Retry-After 约 5s
+// 不现场冷启动 B（只为它发起一次后台扩容），以“额度 429 后没有已启动的 Worker”结束，Retry-After 为 5s。
+// 在 synctest 气泡里按假时钟走（假上游每次调用耗时 switchLatency），同 TestNormalQuotaRateLimitSwitchLimit：用时正好是 1 次上游调用的耗时，
+// Retry-After 正好 5s。原先按墙钟只要求用时不超过 1s、Retry-After 在 [4s, 6s]，请求途中（上游调用、写冷却、选号）或请求返回之后、
+// 检查 Retry-After 之前一次 1s 的调度、GC 或写盘停顿就会失败
 func TestNormalQuotaWarmOnlyAfterRateLimit(t *testing.T) {
-	const warm, standby = "warm-a@example.com", "standby-b@example.com"
-	upstream := newSwitchUpstream().failAll(bareRateFailure, warm)
-	service, launches := warmOnlyColdStartService(t, upstream, warm, standby)
-	_, err, elapsed := runModelRequest(t, service, "req-normal-warm-only", "", testRuntimeModel)
-	quota := expectQuotaError(t, err)
-	if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonNoWarm || quota.RateHits != 1 {
-		t.Fatalf("额度不足错误 = %+v", quota)
-	}
-	expectRetryAfter(t, quota, 4*time.Second, 6*time.Second)
-	if accounts := upstream.accounts(); !slices.Equal(accounts, []string{warm}) {
-		t.Fatalf("上游调用 = %v，期望只有热账号", accounts)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("用时 %s，期望不等冷启动、立即返回", elapsed)
-	}
-	// 后台扩容不等它：请求结束后只有它这一次冷启动
-	deadline := time.Now().Add(3 * time.Second)
-	for launches.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	time.Sleep(100 * time.Millisecond)
-	if got := launches.Load(); got != 1 {
-		t.Fatalf("冷启动 %d 次，期望只有一次后台扩容", got)
-	}
-	expectProgress(t, service, "换号上限，立即返回 429 | 原因="+primaryQuotaReasonNoWarm)
+	synctest.Test(t, func(t *testing.T) {
+		const warm, standby = "warm-a@example.com", "standby-b@example.com"
+		upstream := newSwitchUpstream().failAll(bareRateFailure, warm).withLatency(switchLatency)
+		service, launches := warmOnlyColdStartService(t, upstream, warm, standby)
+		_, err, elapsed := runModelRequest(t, service, "req-normal-warm-only", "", testRuntimeModel)
+		quota := expectQuotaError(t, err)
+		if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonNoWarm || quota.RateHits != 1 {
+			t.Fatalf("额度不足错误 = %+v", quota)
+		}
+		expectRetryAfter(t, quota, primaryRetryFallback, primaryRetryFallback)
+		if accounts := upstream.accounts(); !slices.Equal(accounts, []string{warm}) {
+			t.Fatalf("上游调用 = %v，期望只有热账号", accounts)
+		}
+		if elapsed != switchLatency {
+			t.Fatalf("用时 %s（假时钟），期望 %s：不等冷启动、立即返回", elapsed, switchLatency)
+		}
+		// 后台扩容不等它：请求结束后只有它这一次冷启动
+		deadline := time.Now().Add(3 * time.Second)
+		for launches.Load() == 0 && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if got := launches.Load(); got != 1 {
+			t.Fatalf("冷启动 %d 次，期望只有一次后台扩容", got)
+		}
+		expectProgress(t, service, "换号上限，立即返回 429 | 原因="+primaryQuotaReasonNoWarm)
+	})
 }
 
 // TestNormalQuotaDailyAllowsColdStart 热账号 A 每日限额、备用账号 B 健康：每日类失败后照常可以现场冷启动 B 完成请求
@@ -453,31 +458,39 @@ func TestGenerateSwitchCeiling(t *testing.T) {
 	assertNoBusyAccounts(t, pool)
 }
 
-// TestGenerateSwitchCeilingQuotaFailure 最后一次是额度失败时，硬上限按“换号次数已达上限”返回额度不足（Retry-After 约 5s）
+// TestGenerateSwitchCeilingQuotaFailure 最后一次是额度失败时，硬上限按“换号次数已达上限”返回额度不足（Retry-After 为 5s）。
+// 在 synctest 气泡里按假时钟走（假上游每次调用耗时 switchLatency），同 TestNormalQuotaWarmOnlyAfterRateLimit：Retry-After 正好 5s，
+// 用时正好是 generateSwitchCeiling 次上游调用的耗时（不退避、立即返回）。原先按墙钟要求 Retry-After 在 [4s, 6s]，请求返回之后、
+// 检查 Retry-After 之前一次 1s 的调度、GC 或写盘停顿就会失败
 func TestGenerateSwitchCeilingQuotaFailure(t *testing.T) {
-	accounts := switchTestIDs(12)
-	upstream := newSwitchUpstream().failAll(coolingDownFailure, accounts...)
-	service, _ := primaryBusyService(t, upstream, accounts...)
-	// 发出前已冷却的账号试过 7 个后，第 8 个返回每日限额
-	var cooled atomic.Int32
-	upstream.mu.Lock()
-	for _, accountID := range accounts {
-		upstream.fail[accountID] = func() error {
-			if cooled.Add(1) >= generateSwitchCeiling {
-				return dailyQuotaFailure()
+	synctest.Test(t, func(t *testing.T) {
+		accounts := switchTestIDs(12)
+		upstream := newSwitchUpstream().failAll(coolingDownFailure, accounts...).withLatency(switchLatency)
+		service, _ := primaryBusyService(t, upstream, accounts...)
+		// 发出前已冷却的账号试过 7 个后，第 8 个返回每日限额
+		var cooled atomic.Int32
+		upstream.mu.Lock()
+		for _, accountID := range accounts {
+			upstream.fail[accountID] = func() error {
+				if cooled.Add(1) >= generateSwitchCeiling {
+					return dailyQuotaFailure()
+				}
+				return coolingDownFailure()
 			}
-			return coolingDownFailure()
 		}
-	}
-	upstream.mu.Unlock()
-	_, err, _ := runModelRequest(t, service, "req-switch-ceiling-quota", "", testRuntimeModel)
-	quota := expectQuotaError(t, err)
-	if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonCeiling || quota.Accounts != generateSwitchCeiling ||
-		quota.QuotaHits != 1 {
-		t.Fatalf("额度不足错误 = %+v", quota)
-	}
-	expectRetryAfter(t, quota, 4*time.Second, 6*time.Second)
-	expectProgress(t, service, "换号上限，立即返回 429 | 原因="+primaryQuotaReasonCeiling)
+		upstream.mu.Unlock()
+		_, err, elapsed := runModelRequest(t, service, "req-switch-ceiling-quota", "", testRuntimeModel)
+		quota := expectQuotaError(t, err)
+		if quota.Kind != aistudio.QuotaFailSwitchLimit || quota.Reason != primaryQuotaReasonCeiling || quota.Accounts != generateSwitchCeiling ||
+			quota.QuotaHits != 1 {
+			t.Fatalf("额度不足错误 = %+v", quota)
+		}
+		expectRetryAfter(t, quota, primaryRetryFallback, primaryRetryFallback)
+		if noWait := time.Duration(generateSwitchCeiling) * switchLatency; elapsed != noWait {
+			t.Fatalf("用时 %s（假时钟），期望 %s：不退避、立即返回", elapsed, noWait)
+		}
+		expectProgress(t, service, "换号上限，立即返回 429 | 原因="+primaryQuotaReasonCeiling)
+	})
 }
 
 // independentChannelService 返回 Playground 与 Build 都启用、两个通道判定为独立额度的生成服务（裸限流只冷却本通道，

@@ -146,31 +146,42 @@ func injectOverloadEstimate(env *overloadEnv, count int, duration time.Duration)
 	}
 }
 
-// TestOverloadStreamHoldCap 扣住上限（原则 4）：流式试探遇到过载时距 API 层扣住上限（调用生成服务起 50s）只剩约 50s，而估计的下一次尝试要 46s，
-// 加退避与 5s 余量不够，不再试一次，以 HTTP 503 返回；非流式不套用这个上限，照常再换 1 个账号
+// TestOverloadStreamHoldCap 扣住上限（原则 4）：流式试探遇到过载时距 API 层扣住上限（调用生成服务起 50s）只剩 50s，而估计的下一次尝试要 46s，
+// 加退避与 5s 余量不够，不再试一次，以 HTTP 503 返回；非流式不套用这个上限，照常再换 1 个账号。
+// 流式与非流式各是一个子测试，各在 synctest 气泡里按假时钟走（公开 API 经内存管道，见 newOverloadBubbleEnv）：假上游不耗时，流式第一次过载时
+// 距扣住上限正好剩 50s；试探认领后 1s 内没有结论即解除（overloadIntegrationParams 的 probeHardCap），假时钟只在气泡里的协程都阻塞时前进，
+// 认领之后的停顿不会让这个上限到期。原先按墙钟计，调用生成服务到第一次过载后的决定之间一次 500ms 以上的调度、GC 或写盘停顿就让剩余舍入为
+// 49s（“只剩 49s”）；停顿 1s 时试探按“试探超时放开”解除，Retry-After 由 1～3 秒变成 5 秒。Retry-After 收紧为假时钟下的正好 1 秒
 func TestOverloadStreamHoldCap(t *testing.T) {
-	for _, stream := range []bool{true, false} {
-		transport := &overloadTransport{}
-		env := newOverloadEnv(t, transport, overloadIntegrationParams(), 1, 200*time.Millisecond, switchTestIDs(4)...)
-		injectOverloadEstimate(env, 3, 46*time.Second)
-		key := overloadKeyOf(aistudio.PoolScopeNormal)
-		if state := env.guard.gate.State(key); state != gateNormal {
-			t.Fatalf("注入的样本不应让判定成立：%d", state)
-		}
-		env.guard.gate.Trip(key, 0)
-		waitGateState(t, env.guard, key, gateExpired)
-		response := env.chat(t, stream)
-		expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 1, 3)
-		entry := env.last(t, 1)
-		if stream {
-			if transport.count() != 1 || !strings.Contains(entry.Error, "原因=距写出响应头只剩 50s、不够再试一次") {
-				t.Fatalf("流式：上游 %d 次 error=%q，期望剩余不够时不再试", transport.count(), entry.Error)
-			}
-			continue
-		}
-		if transport.count() != 2 || !strings.Contains(entry.Error, "原因=已再换 1 个账号") {
-			t.Fatalf("非流式：上游 %d 次 error=%q，期望不套用扣住上限、再换 1 个账号", transport.count(), entry.Error)
-		}
+	for _, test := range []struct {
+		name   string
+		stream bool
+	}{{name: "流式", stream: true}, {name: "非流式", stream: false}} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &overloadTransport{}
+				env := newOverloadBubbleEnv(t, transport, overloadIntegrationParams(), 1, 200*time.Millisecond, switchTestIDs(4)...)
+				injectOverloadEstimate(env, 3, 46*time.Second)
+				key := overloadKeyOf(aistudio.PoolScopeNormal)
+				if state := env.guard.gate.State(key); state != gateNormal {
+					t.Fatalf("注入的样本不应让判定成立：%d", state)
+				}
+				env.guard.gate.Trip(key, 0)
+				waitGateState(t, env.guard, key, gateExpired)
+				response := env.chat(t, test.stream)
+				expectOverloadResponse(t, response, api.LimitReasonModelOverloaded, 1, 1)
+				entry := env.last(t, 1)
+				if test.stream {
+					if transport.count() != 1 || !strings.Contains(entry.Error, "原因=距写出响应头只剩 50s、不够再试一次") {
+						t.Fatalf("流式：上游 %d 次 error=%q，期望剩余不够时不再试", transport.count(), entry.Error)
+					}
+					return
+				}
+				if transport.count() != 2 || !strings.Contains(entry.Error, "原因=已再换 1 个账号") {
+					t.Fatalf("非流式：上游 %d 次 error=%q，期望不套用扣住上限、再换 1 个账号", transport.count(), entry.Error)
+				}
+			})
+		})
 	}
 }
 
@@ -233,49 +244,54 @@ func TestOverloadRetryZero(t *testing.T) {
 }
 
 // TestOverloadFallbackUnpin 试探请求（从放行起扣住响应头）在源模型额度用完、改用其他模型之前撤销扣住，目标模型按自己的等待写出响应头；
-// 源模型那边没有过载证据就结束：解除刹车、不翻倍
+// 源模型那边没有过载证据就结束：解除刹车、不翻倍。
+// 在 synctest 气泡里按假时钟走：试探认领后 1s 内没有结论即解除（overloadIntegrationParams 的 probeHardCap），假时钟只在气泡里的协程都阻塞时
+// 前进，认领之后的 CPU、GC 或写盘停顿不会让这个上限到期。原先按墙钟计，认领之后（入口领到试探票之后）一次 1s 的停顿就让刹车先按
+// “试探超时放开”解除，不再写“试探没有过载证据（候选全部冷却，改用其他模型）”的结论行
 func TestOverloadFallbackUnpin(t *testing.T) {
-	accounts := []string{"fallback-a@example.com", "fallback-b@example.com"}
-	upstream := &fallbackUpstream{}
-	service, pool := fallbackService(t, upstream, aistudio.BenefitTierUltra, config.ModelFallbackScopeUltra, accounts...)
-	guard := service.overloadGuard()
-	guard.params = overloadIntegrationParams()
-	service.setOverloadSettings(1, 200*time.Millisecond)
-	key := gateKey{partition: aistudio.PoolScopeUltra, model: fallbackSource}
-	guard.gate.Trip(key, 0)
-	waitGateState(t, guard, key, gateExpired)
-	coolAll(t, pool, fallbackSource, 3*time.Hour, accounts...)
-	hold := aistudio.NewStreamStartHold()
-	startedAt := time.Now()
-	ctx, cancel := context.WithTimeout(aistudio.WithStreamStartHold(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), hold), 20*time.Second)
-	defer cancel()
-	events, err := service.Generate(ctx, aistudio.GenerateRequest{ID: "req-overload-fallback", Model: fallbackSource,
-		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := ""
-	for event := range events {
-		if event.Kind == aistudio.EventText {
-			text += event.Text
+	synctest.Test(t, func(t *testing.T) {
+		accounts := []string{"fallback-a@example.com", "fallback-b@example.com"}
+		upstream := &fallbackUpstream{}
+		service, pool := fallbackService(t, upstream, aistudio.BenefitTierUltra, config.ModelFallbackScopeUltra, accounts...)
+		guard := service.overloadGuard()
+		guard.params = overloadIntegrationParams()
+		service.setOverloadSettings(1, 200*time.Millisecond)
+		key := gateKey{partition: aistudio.PoolScopeUltra, model: fallbackSource}
+		guard.gate.Trip(key, 0)
+		waitGateState(t, guard, key, gateExpired)
+		coolAll(t, pool, fallbackSource, 3*time.Hour, accounts...)
+		hold := aistudio.NewStreamStartHold()
+		startedAt := time.Now()
+		ctx, cancel := context.WithTimeout(aistudio.WithStreamStartHold(aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopeUltra), hold), 20*time.Second)
+		defer cancel()
+		events, err := service.Generate(ctx, aistudio.GenerateRequest{ID: "req-overload-fallback", Model: fallbackSource,
+			Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}}})
+		if err != nil {
+			t.Fatal(err)
 		}
-		if event.Kind == aistudio.EventError {
-			t.Fatalf("改用应成功：%v", event.Err)
+		text := ""
+		for event := range events {
+			if event.Kind == aistudio.EventText {
+				text += event.Text
+			}
+			if event.Kind == aistudio.EventError {
+				t.Fatalf("改用应成功：%v", event.Err)
+			}
 		}
-	}
-	if text != "reply from "+fallbackTarget {
-		t.Fatalf("应改用 %s：%q", fallbackTarget, text)
-	}
-	if limit := hold.Limit(startedAt, time.Second); limit >= time.Hour {
-		t.Fatalf("改用之后响应头仍被扣住：等待上限 %s", limit)
-	}
-	if state := guard.gate.State(key); state != gateNormal {
-		t.Fatalf("试探没有过载证据应解除：%d", state)
-	}
-	if level, _, ok := guard.gate.LastRelease(key); !ok || level != 0 {
-		t.Fatalf("没有证据不翻倍：级别 %d", level)
-	}
-	if overloadLogged(service, "原因=试探没有过载证据（候选全部冷却，改用其他模型）") != 1 {
-		t.Fatal("应写解除结论行")
-	}
+		if text != "reply from "+fallbackTarget {
+			t.Fatalf("应改用 %s：%q", fallbackTarget, text)
+		}
+		if limit := hold.Limit(startedAt, time.Second); limit >= time.Hour {
+			t.Fatalf("改用之后响应头仍被扣住：等待上限 %s", limit)
+		}
+		if state := guard.gate.State(key); state != gateNormal {
+			t.Fatalf("试探没有过载证据应解除：%d", state)
+		}
+		if level, _, ok := guard.gate.LastRelease(key); !ok || level != 0 {
+			t.Fatalf("没有证据不翻倍：级别 %d", level)
+		}
+		if overloadLogged(service, "原因=试探没有过载证据（候选全部冷却，改用其他模型）") != 1 {
+			t.Fatal("应写解除结论行")
+		}
+	})
 }
