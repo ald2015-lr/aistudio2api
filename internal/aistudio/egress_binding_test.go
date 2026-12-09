@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -120,59 +121,63 @@ func TestEgressTagSeparatesPasswordSessions(t *testing.T) {
 }
 
 // TestEgressPruneIdleRecords 没有账户、没有预占、窗口内没有发送且不限速的出口记录在快照时删除，编号对给新出口复用；
-// 有发送记录或限速的出口保留到窗口过去
+// 有发送记录或限速的出口保留到窗口过去。在 synctest 气泡里按假时钟走：给 10001 记下的发送到换绑定（push(port2)）与快照删除空闲记录时
+// 一定还在 50ms 窗口里，“窗口过去”正好在 time.Sleep(80ms) 之后。原先按墙钟计，记下发送到换绑定之间停顿超过 50ms 时
+// 这条发送已出窗口，10001 的记录被当作空闲删除，CI 上会偶发失败
 func TestEgressPruneIdleRecords(t *testing.T) {
-	pool := newEgressTestPool(2, "a@example.com")
-	pool.mu.Lock()
-	pool.egressWindow = 50 * time.Millisecond
-	pool.mu.Unlock()
-	const port1, port2, port3 = "http://pool.example:10001", "http://pool.example:10002", "http://pool.example:10003"
-	push := func(url string) {
-		pool.SetProxyBindings([]ProxyBindingUpdate{{AccountID: "a@example.com", Binding: &ProxyBinding{URL: url}}})
-	}
-	push(port1)
-	rate := egressLane(pool, EgressKey(port1), EgressLaneNormal)
-	pool.mu.Lock()
-	now := time.Now().UnixNano()
-	rate.sent.add(now, true, now-int64(pool.egressWindow))
-	pool.mu.Unlock()
-	push(port2)
-	// 直连与 10001 都没有账户了：直连马上删除，10001 窗口内还有发送，保留
-	if _, listed := egressLaneSnapshot(pool, EgressKey(port1), EgressLaneNormal); !listed {
-		t.Fatal("窗口内还有发送的出口应保留")
-	}
-	if egressLane(pool, "", EgressLaneNormal) != nil {
-		t.Fatal("没有账户与活动的直连出口记录应删除")
-	}
-	verifyIndex(t, pool, "删除直连")
-	time.Sleep(80 * time.Millisecond)
-	pool.EgressSnapshot()
-	if egressLane(pool, EgressKey(port1), EgressLaneNormal) != nil {
-		t.Fatal("窗口过去后空闲的出口记录应删除")
-	}
-	pool.SetEgressRateLimit(EgressKey(port1), EgressLaneNormal, 6)
-	pool.EgressSnapshot()
-	if egressLane(pool, EgressKey(port1), EgressLaneNormal) == nil {
-		t.Fatal("限速中的出口即使没有账户也应保留")
-	}
-	pool.SetEgressRateLimit(EgressKey(port1), EgressLaneNormal, 0)
-	pool.EgressSnapshot()
-	push(port3)
-	pool.EgressSnapshot()
-	pool.mu.Lock()
-	lanes, records, free := len(pool.egressLanes), len(pool.egresses), len(pool.egressFree)
-	pool.mu.Unlock()
-	// 出现过直连、10001、10002、10003 四个出口，同时最多两个：编号对被复用，通道数组不随出口增减一直增长
-	if records != 1 || lanes > 6 || free*2+records*2 != lanes {
-		t.Fatalf("出口记录 %d 个、通道 %d 条、空闲编号对 %d 个，期望复用编号", records, lanes, free)
-	}
-	if got := egressLane(pool, EgressKey(port3), EgressLaneNormal); got == nil || got.id%2 != 0 || got.id >= uint32(lanes) {
-		t.Fatalf("10003 的普通通道编号应为复用的编号对起点：%+v", got)
-	}
-	verifyIndex(t, pool, "复用编号后")
-	if err := pool.VerifyEgressForTest(); err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		pool := newEgressTestPool(2, "a@example.com")
+		pool.mu.Lock()
+		pool.egressWindow = 50 * time.Millisecond
+		pool.mu.Unlock()
+		const port1, port2, port3 = "http://pool.example:10001", "http://pool.example:10002", "http://pool.example:10003"
+		push := func(url string) {
+			pool.SetProxyBindings([]ProxyBindingUpdate{{AccountID: "a@example.com", Binding: &ProxyBinding{URL: url}}})
+		}
+		push(port1)
+		rate := egressLane(pool, EgressKey(port1), EgressLaneNormal)
+		pool.mu.Lock()
+		now := time.Now().UnixNano()
+		rate.sent.add(now, true, now-int64(pool.egressWindow))
+		pool.mu.Unlock()
+		push(port2)
+		// 直连与 10001 都没有账户了：直连马上删除，10001 窗口内还有发送，保留
+		if _, listed := egressLaneSnapshot(pool, EgressKey(port1), EgressLaneNormal); !listed {
+			t.Fatal("窗口内还有发送的出口应保留")
+		}
+		if egressLane(pool, "", EgressLaneNormal) != nil {
+			t.Fatal("没有账户与活动的直连出口记录应删除")
+		}
+		verifyIndex(t, pool, "删除直连")
+		time.Sleep(80 * time.Millisecond)
+		pool.EgressSnapshot()
+		if egressLane(pool, EgressKey(port1), EgressLaneNormal) != nil {
+			t.Fatal("窗口过去后空闲的出口记录应删除")
+		}
+		pool.SetEgressRateLimit(EgressKey(port1), EgressLaneNormal, 6)
+		pool.EgressSnapshot()
+		if egressLane(pool, EgressKey(port1), EgressLaneNormal) == nil {
+			t.Fatal("限速中的出口即使没有账户也应保留")
+		}
+		pool.SetEgressRateLimit(EgressKey(port1), EgressLaneNormal, 0)
+		pool.EgressSnapshot()
+		push(port3)
+		pool.EgressSnapshot()
+		pool.mu.Lock()
+		lanes, records, free := len(pool.egressLanes), len(pool.egresses), len(pool.egressFree)
+		pool.mu.Unlock()
+		// 出现过直连、10001、10002、10003 四个出口，同时最多两个：编号对被复用，通道数组不随出口增减一直增长
+		if records != 1 || lanes > 6 || free*2+records*2 != lanes {
+			t.Fatalf("出口记录 %d 个、通道 %d 条、空闲编号对 %d 个，期望复用编号", records, lanes, free)
+		}
+		if got := egressLane(pool, EgressKey(port3), EgressLaneNormal); got == nil || got.id%2 != 0 || got.id >= uint32(lanes) {
+			t.Fatalf("10003 的普通通道编号应为复用的编号对起点：%+v", got)
+		}
+		verifyIndex(t, pool, "复用编号后")
+		if err := pool.VerifyEgressForTest(); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // TestEgressLabelSessionTag 出口键带 #会话号时标签按用户名与会话号一起哈希：同一用户名不同会话的标签不同，不带会话号时与原来相同
@@ -216,65 +221,74 @@ func sessionEgressTestPool(count int) (*AccountPool, []string) {
 }
 
 // TestEgressSnapshotForKeys 按键取快照（复查 2-1）：只构造请求的出口，没有记录的键不返回；总数与全量快照的条数相同（换绑定后、
-// 只设了限速的空出口、窗口内还有发送的空出口都一致）；待删记录只含没有账户的出口。出口上万时按一个键取快照的分配不随出口数增长
+// 只设了限速的空出口、窗口内还有发送的空出口都一致）；待删记录只含没有账户的出口。出口上万时按一个键取快照的分配不随出口数增长。
+// 在 synctest 气泡里按假时钟走：旧会话记下的发送在“换会话、旧会话窗口内还有发送”与“只设了限速的空出口”两个阶段的两次快照里
+// 一定还在 50ms 窗口里，“窗口过去”正好在 time.Sleep(80ms) 之后。原先按墙钟计，EgressSnapshot 与 EgressSnapshotFor 各自按当前时间
+// 删除空闲记录，两次之间停顿超过 50ms 时后一次已删掉旧会话（总数 64，全量快照 65 条），CI 上会偶发失败；停顿落在记下发送之后、
+// 两次快照之前时两次都看不到旧会话，“窗口内还有发送”这一阶段悄悄没有测到，所以每个阶段另核对总数（旧会话在窗口内时多 1 条）
 func TestEgressSnapshotForKeys(t *testing.T) {
-	pool, ids := sessionEgressTestPool(64)
-	pool.mu.Lock()
-	pool.egressWindow = 50 * time.Millisecond
-	pool.mu.Unlock()
-	first, _ := pool.EgressKeyOf(ids[0])
-	check := func(stage string) {
-		t.Helper()
-		all := pool.EgressSnapshot()
-		statuses, total := pool.EgressSnapshotFor([]string{first, "http://missing.example:1"})
-		if total != len(all) {
-			t.Fatalf("%s：总数 %d，全量快照 %d 条", stage, total, len(all))
-		}
-		for _, status := range all {
-			if status.Key == first && (len(statuses) != 1 || statuses[0] != status) {
-				t.Fatalf("%s：按键取到 %+v，全量里是 %+v", stage, statuses, status)
+	synctest.Test(t, func(t *testing.T) {
+		pool, ids := sessionEgressTestPool(64)
+		pool.mu.Lock()
+		pool.egressWindow = 50 * time.Millisecond
+		pool.mu.Unlock()
+		first, _ := pool.EgressKeyOf(ids[0])
+		check := func(stage string, want int) {
+			t.Helper()
+			all := pool.EgressSnapshot()
+			statuses, total := pool.EgressSnapshotFor([]string{first, "http://missing.example:1"})
+			if total != len(all) {
+				t.Fatalf("%s：总数 %d，全量快照 %d 条", stage, total, len(all))
+			}
+			if total != want {
+				t.Fatalf("%s：总数 %d，期望 %d", stage, total, want)
+			}
+			for _, status := range all {
+				if status.Key == first && (len(statuses) != 1 || statuses[0] != status) {
+					t.Fatalf("%s：按键取到 %+v，全量里是 %+v", stage, statuses, status)
+				}
+			}
+			if err := pool.VerifyEgressForTest(); err != nil {
+				t.Fatalf("%s：%v", stage, err)
 			}
 		}
-		if err := pool.VerifyEgressForTest(); err != nil {
-			t.Fatalf("%s：%v", stage, err)
+		check("每个账户一个出口", len(ids))
+		if statuses, total := pool.EgressSnapshotFor(nil); len(statuses) != 0 || total != len(ids) {
+			t.Fatalf("不给键时只返回总数：%d 条，总数 %d", len(statuses), total)
 		}
-	}
-	check("每个账户一个出口")
-	if statuses, total := pool.EgressSnapshotFor(nil); len(statuses) != 0 || total != len(ids) {
-		t.Fatalf("不给键时只返回总数：%d 条，总数 %d", len(statuses), total)
-	}
-	// 账户 0 换到新会话：旧会话窗口内还有发送，保留到窗口过去
-	pool.mu.Lock()
-	rate := pool.egresses[first].lanes[EgressLaneNormal]
-	now := time.Now().UnixNano()
-	rate.sent.add(now, true, now-int64(pool.egressWindow))
-	pool.mu.Unlock()
-	pool.SetProxyBindings([]ProxyBindingUpdate{{AccountID: ids[0], Binding: &ProxyBinding{
-		URL: "http://customer-a1:pw-next@gate.example.com:58688", Slot: "next", EgressTag: "next",
-	}}})
-	check("换会话、旧会话窗口内还有发送")
-	pool.SetEgressRateLimit("http://idle.example:3128", EgressLaneNormal, 6)
-	check("只设了限速的空出口")
-	time.Sleep(80 * time.Millisecond)
-	check("窗口过去")
-	pool.mu.Lock()
-	_, kept := pool.egresses[first]
-	idle := len(pool.egressIdle)
-	pool.mu.Unlock()
-	if kept || idle != 1 {
-		t.Fatalf("旧会话应删除（%v），待删记录只剩限速中的空出口（%d）", kept, idle)
-	}
+		// 账户 0 换到新会话：旧会话窗口内还有发送，保留到窗口过去
+		pool.mu.Lock()
+		rate := pool.egresses[first].lanes[EgressLaneNormal]
+		now := time.Now().UnixNano()
+		rate.sent.add(now, true, now-int64(pool.egressWindow))
+		pool.mu.Unlock()
+		pool.SetProxyBindings([]ProxyBindingUpdate{{AccountID: ids[0], Binding: &ProxyBinding{
+			URL: "http://customer-a1:pw-next@gate.example.com:58688", Slot: "next", EgressTag: "next",
+		}}})
+		check("换会话、旧会话窗口内还有发送", len(ids)+1)
+		pool.SetEgressRateLimit("http://idle.example:3128", EgressLaneNormal, 6)
+		check("只设了限速的空出口", len(ids)+2)
+		time.Sleep(80 * time.Millisecond)
+		check("窗口过去", len(ids)+1)
+		pool.mu.Lock()
+		_, kept := pool.egresses[first]
+		idle := len(pool.egressIdle)
+		pool.mu.Unlock()
+		if kept || idle != 1 {
+			t.Fatalf("旧会话应删除（%v），待删记录只剩限速中的空出口（%d）", kept, idle)
+		}
 
-	large, largeIDs := sessionEgressTestPool(10000)
-	key, _ := large.EgressKeyOf(largeIDs[5000])
-	large.EgressSnapshotFor([]string{key})
-	if allocs := testing.AllocsPerRun(20, func() {
-		if statuses, total := large.EgressSnapshotFor([]string{key}); len(statuses) != 1 || total != len(largeIDs) {
-			t.Fatalf("按键取快照 %d 条，总数 %d", len(statuses), total)
+		large, largeIDs := sessionEgressTestPool(10000)
+		key, _ := large.EgressKeyOf(largeIDs[5000])
+		large.EgressSnapshotFor([]string{key})
+		if allocs := testing.AllocsPerRun(20, func() {
+			if statuses, total := large.EgressSnapshotFor([]string{key}); len(statuses) != 1 || total != len(largeIDs) {
+				t.Fatalf("按键取快照 %d 条，总数 %d", len(statuses), total)
+			}
+		}); allocs > 4 {
+			t.Fatalf("1 万个出口时按一个键取快照分配 %.0f 次，应与出口数无关", allocs)
 		}
-	}); allocs > 4 {
-		t.Fatalf("1 万个出口时按一个键取快照分配 %.0f 次，应与出口数无关", allocs)
-	}
+	})
 }
 
 // BenchmarkEgressSnapshot1e4 1 万个出口（动态 IP 每个账户一个会话）时全量快照与按键快照的耗时对比（复查 2-1）

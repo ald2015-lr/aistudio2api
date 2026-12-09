@@ -146,43 +146,48 @@ func TestAccountRateReservationRefundedWhenNotSent(t *testing.T) {
 	}
 }
 
-// TestAccountRateConcurrentLeasesCannotOversubscribe 并发取租约、发送、释放时，任何时刻窗口内已发出数加预占数不超过上限
+// TestAccountRateConcurrentLeasesCannotOversubscribe 并发取租约、发送、释放时，任何时刻窗口内已发出数加预占数不超过上限。
+// 在 synctest 气泡里按假时钟走：建 500ms 的 ctx 到工作协程开始之间假时钟不前进，150ms 的窗口正好在 150、300、450ms 各释放一次，
+// 发送数正好是四个窗口的上限。原先按墙钟计，建 ctx 到工作协程开始之间停顿超过约 350ms 时期限内连第一次窗口释放（停顿后 150ms）都等不到，
+// 只发出第一个窗口的 5 次，不到两个窗口的上限，CI 上会偶发失败
 func TestAccountRateConcurrentLeasesCannotOversubscribe(t *testing.T) {
-	const limit = 5
-	pool := newRateTestPool(t, 150*time.Millisecond, limit, 16, indexTestAccount("a@example.com", BenefitTierFree, indexTestCatalog()))
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
-	var sends atomic.Int64
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				lease, err := pool.AcquireFor(ctx, rateTestSelection)
-				if err != nil {
-					return
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 5
+		pool := newRateTestPool(t, 150*time.Millisecond, limit, 16, indexTestAccount("a@example.com", BenefitTierFree, indexTestCatalog()))
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		var sends atomic.Int64
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					lease, err := pool.AcquireFor(ctx, rateTestSelection)
+					if err != nil {
+						return
+					}
+					if live, _, pending, _ := rateSnapshot(pool, "a@example.com"); live+pending > limit {
+						t.Errorf("窗口内已发出 %d + 预占 %d 超过上限 %d", live, pending, limit)
+					}
+					lease.RecordGenerationSent()
+					sends.Add(1)
+					if err := lease.Release(); err != nil {
+						t.Error(err)
+						return
+					}
 				}
-				if live, _, pending, _ := rateSnapshot(pool, "a@example.com"); live+pending > limit {
-					t.Errorf("窗口内已发出 %d + 预占 %d 超过上限 %d", live, pending, limit)
-				}
-				lease.RecordGenerationSent()
-				sends.Add(1)
-				if err := lease.Release(); err != nil {
-					t.Error(err)
-					return
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	// 500ms 内窗口至少释放两次：发送数不少于两个窗口的上限，也不超过四个窗口的上限
-	if got := sends.Load(); got < 2*limit || got > 4*limit {
-		t.Fatalf("500ms 内发送 %d 次，期望在 %d 到 %d 之间", got, 2*limit, 4*limit)
-	}
-	if _, _, pending, _ := rateSnapshot(pool, "a@example.com"); pending != 0 {
-		t.Fatalf("全部释放后 pending=%d", pending)
-	}
+			}()
+		}
+		wg.Wait()
+		// 500ms 内窗口在 0 之后的 150、300、450ms 各释放一次：发送数正好是四个窗口的上限
+		if got := sends.Load(); got != 4*limit {
+			t.Fatalf("500ms 内发送 %d 次，期望正好 %d 次", got, 4*limit)
+		}
+		if _, _, pending, _ := rateSnapshot(pool, "a@example.com"); pending != 0 {
+			t.Fatalf("全部释放后 pending=%d", pending)
+		}
+	})
 }
 
 // TestAccountRateMultipleSendsPerLease 同一租约发送两次（如 401 续签后的重放）记两条，预占只抵一次
@@ -474,71 +479,72 @@ func TestComputeRateUntil(t *testing.T) {
 }
 
 // TestAccountRatePendingToFiniteWakesWaiter 上限 1、并发 2：A 的预占占满窗口（只因预占而满），B 用 AcquireFor 等待调度信号；
-// A 发出后截止时刻转为有限值，这一刻唤醒等待方（普通发送不唤醒），B 在窗口释放后取得租约，不必等 A 释放
+// A 发出后截止时刻转为有限值，这一刻唤醒等待方（普通发送不唤醒），B 在窗口释放后取得租约，不必等 A 释放。
+// 在 synctest 气泡里按假时钟走：用 synctest.Wait 确定 B 已进入等待（原先睡 100ms 估计），B 的租约时刻正好是窗口释放时刻。
+// 原先按墙钟计，“窗口释放后一个窗口（300ms）内取得”是用时上限，B 从 AcquireFor 返回到记下时刻之间停顿超过 300ms 时失败，CI 上会偶发失败
 func TestAccountRatePendingToFiniteWakesWaiter(t *testing.T) {
-	const window = 300 * time.Millisecond
-	const id = "a@example.com"
-	// 普通发送（窗口没满、也不是从只因预占而满转出）不唤醒
-	roomy := newRateTestPool(t, 10*time.Second, 3, 2, indexTestAccount(id, BenefitTierFree, indexTestCatalog()))
-	lease := mustTryAcquire(t, roomy, rateTestSelection)
-	changed := roomy.Changed()
-	lease.RecordGenerationSent()
-	select {
-	case <-changed:
-		t.Fatal("普通发送不应唤醒等待方")
-	default:
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatal(err)
-	}
-
-	pool := newRateTestPool(t, window, 1, 2, indexTestAccount(id, BenefitTierFree, indexTestCatalog()))
-	held := mustTryAcquire(t, pool, rateTestSelection)
-	defer held.Release()
-	if _, _, pending, until := rateSnapshot(pool, id); pending != 1 || until != rateUntilPending {
-		t.Fatalf("pending=%d until=%d，期望只因预占而满", pending, until)
-	}
-	type result struct {
-		lease *AccountLease
-		at    time.Time
-		err   error
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	done := make(chan result, 1)
-	go func() {
-		lease, err := pool.AcquireFor(ctx, rateTestSelection)
-		done <- result{lease, time.Now(), err}
-	}()
-	// 等 B 进入等待（只因预占而满时没有定时，只等调度信号）
-	time.Sleep(100 * time.Millisecond)
-	changed = pool.Changed()
-	held.RecordGenerationSent()
-	select {
-	case <-changed:
-	default:
-		t.Fatal("最后一个预占发出、截止时刻转为有限值时应唤醒等待方")
-	}
-	pool.mu.Lock()
-	releaseAt := time.Unix(0, pool.byID[id].rate.until)
-	pool.mu.Unlock()
-	select {
-	case got := <-done:
-		if got.err != nil {
-			t.Fatalf("B 应取得租约: %v", got.err)
+	synctest.Test(t, func(t *testing.T) {
+		const window = 300 * time.Millisecond
+		const id = "a@example.com"
+		// 普通发送（窗口没满、也不是从只因预占而满转出）不唤醒
+		roomy := newRateTestPool(t, 10*time.Second, 3, 2, indexTestAccount(id, BenefitTierFree, indexTestCatalog()))
+		lease := mustTryAcquire(t, roomy, rateTestSelection)
+		changed := roomy.Changed()
+		lease.RecordGenerationSent()
+		select {
+		case <-changed:
+			t.Fatal("普通发送不应唤醒等待方")
+		default:
 		}
-		if got.at.Before(releaseAt) {
-			t.Fatalf("B 在窗口释放（%s）之前就取得了租约（%s）", releaseAt, got.at)
-		}
-		if late := got.at.Sub(releaseAt); late > window {
-			t.Fatalf("B 在窗口释放后 %s 才取得租约，期望约一个窗口内", late)
-		}
-		if err := got.lease.Release(); err != nil {
+		if err := lease.Release(); err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Until(releaseAt) + 2*time.Second):
-		t.Fatal("A 没有释放时 B 一直没有取得租约")
-	}
+
+		pool := newRateTestPool(t, window, 1, 2, indexTestAccount(id, BenefitTierFree, indexTestCatalog()))
+		held := mustTryAcquire(t, pool, rateTestSelection)
+		defer held.Release()
+		if _, _, pending, until := rateSnapshot(pool, id); pending != 1 || until != rateUntilPending {
+			t.Fatalf("pending=%d until=%d，期望只因预占而满", pending, until)
+		}
+		type result struct {
+			lease *AccountLease
+			at    time.Time
+			err   error
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		done := make(chan result, 1)
+		go func() {
+			lease, err := pool.AcquireFor(ctx, rateTestSelection)
+			done <- result{lease, time.Now(), err}
+		}()
+		// 等 B 进入等待（只因预占而满时没有定时，只等调度信号）：气泡里的其他协程都阻塞时 synctest.Wait 才返回
+		synctest.Wait()
+		changed = pool.Changed()
+		held.RecordGenerationSent()
+		select {
+		case <-changed:
+		default:
+			t.Fatal("最后一个预占发出、截止时刻转为有限值时应唤醒等待方")
+		}
+		pool.mu.Lock()
+		releaseAt := time.Unix(0, pool.byID[id].rate.until)
+		pool.mu.Unlock()
+		select {
+		case got := <-done:
+			if got.err != nil {
+				t.Fatalf("B 应取得租约: %v", got.err)
+			}
+			if !got.at.Equal(releaseAt) {
+				t.Fatalf("B 在 %s 取得租约，期望正好在窗口释放时（%s）", got.at, releaseAt)
+			}
+			if err := got.lease.Release(); err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(time.Until(releaseAt) + 2*time.Second):
+			t.Fatal("A 没有释放时 B 一直没有取得租约")
+		}
+	})
 }
 
 // TestAccountRateWindowReleaseNotifies 窗口按时间释放时由号池的计时器发调度信号（app 层经 forwardPoolChanges 唤醒各队首，

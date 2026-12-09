@@ -81,63 +81,67 @@ func TestSuccessClearsLongGlobalCooldown(t *testing.T) {
 }
 
 // TestClearCooldownKeepsShortGlobal ClearCooldownIfGeneration 对短的全局冷却只推进 CheckedAt，模型自己的冷却照常清除；
-// 长的全局冷却两种调用都清除；已过期的条目被清除
+// 长的全局冷却两种调用都清除；已过期的条目被清除。在 synctest 气泡里按假时钟走：30ms 的冷却从算出恢复时刻到写入时检查
+// “冷却期限必须在未来”之间假时钟不前进，之后 time.Sleep(60ms) 让假时钟前进 60ms，它确定已过期。原先按墙钟计，算出 time.Now()+30ms 到
+// TryMarkCooldownIfGeneration 检查之间停顿超过 30ms 时写入被拒（冷却期限必须在未来），CI 上会偶发失败
 func TestClearCooldownKeepsShortGlobal(t *testing.T) {
-	const id = "alice@example.com"
-	pool := testPoolWithAccount(t, id)
-	generation := pool.ModelAccessGeneration(id)
-	t1 := time.Now().Add(-time.Minute)
-	markTestCooldown(t, pool, id, "", t1, time.Now().Add(50*time.Second))
-	markTestCooldown(t, pool, id, "flash", t1, time.Now().Add(2*time.Hour))
+	synctest.Test(t, func(t *testing.T) {
+		const id = "alice@example.com"
+		pool := testPoolWithAccount(t, id)
+		generation := pool.ModelAccessGeneration(id)
+		t1 := time.Now().Add(-time.Minute)
+		markTestCooldown(t, pool, id, "", t1, time.Now().Add(50*time.Second))
+		markTestCooldown(t, pool, id, "flash", t1, time.Now().Add(2*time.Hour))
 
-	t2 := t1.Add(time.Second)
-	if err := pool.ClearCooldownIfGeneration(id, "", generation, t2); err != nil {
-		t.Fatal(err)
-	}
-	cooldowns, access := runtimeSnapshot(t, pool, id)
-	if _, kept := cooldowns[globalCooldownKey]; !kept || !access[globalCooldownKey].CheckedAt.Equal(t2.UTC()) {
-		t.Fatalf("Clear(\"\") 后全局冷却=%v CheckedAt=%s，期望保留并推进到 %s", cooldowns, access[globalCooldownKey].CheckedAt, t2.UTC())
-	}
-	t3 := t2.Add(time.Second)
-	if err := pool.ClearCooldownIfGeneration(id, "flash", generation, t3); err != nil {
-		t.Fatal(err)
-	}
-	cooldowns, access = runtimeSnapshot(t, pool, id)
-	if _, cooling := cooldowns["flash"]; cooling {
-		t.Fatalf("模型冷却应被清除：%v", cooldowns)
-	}
-	if _, kept := cooldowns[globalCooldownKey]; !kept || !access[globalCooldownKey].CheckedAt.Equal(t3.UTC()) ||
-		!access["flash"].CheckedAt.Equal(t3.UTC()) {
-		t.Fatalf("Clear(flash) 后冷却=%v 资格=%v，期望全局保留、两个 CheckedAt 推进到 %s", cooldowns, access, t3.UTC())
-	}
-	// 同一时刻再清一次：没有可改的内容
-	if err := pool.ClearCooldownIfGeneration(id, "flash", generation, t3); err != nil {
-		t.Fatal(err)
-	}
-	if !pool.AccountCoolingDown(id, "") {
-		t.Fatal("短的全局冷却被清除")
-	}
-
-	for _, scope := range []string{"", "flash"} {
-		long := testPoolWithAccount(t, id)
-		markTestCooldown(t, long, id, "", t1, time.Now().Add(2*time.Hour))
-		if err := long.ClearCooldownIfGeneration(id, scope, long.ModelAccessGeneration(id), t2); err != nil {
+		t2 := t1.Add(time.Second)
+		if err := pool.ClearCooldownIfGeneration(id, "", generation, t2); err != nil {
 			t.Fatal(err)
 		}
-		if long.AccountCoolingDown(id, "") {
-			t.Fatalf("Clear(%q) 应清除长的全局冷却", scope)
+		cooldowns, access := runtimeSnapshot(t, pool, id)
+		if _, kept := cooldowns[globalCooldownKey]; !kept || !access[globalCooldownKey].CheckedAt.Equal(t2.UTC()) {
+			t.Fatalf("Clear(\"\") 后全局冷却=%v CheckedAt=%s，期望保留并推进到 %s", cooldowns, access[globalCooldownKey].CheckedAt, t2.UTC())
 		}
-	}
+		t3 := t2.Add(time.Second)
+		if err := pool.ClearCooldownIfGeneration(id, "flash", generation, t3); err != nil {
+			t.Fatal(err)
+		}
+		cooldowns, access = runtimeSnapshot(t, pool, id)
+		if _, cooling := cooldowns["flash"]; cooling {
+			t.Fatalf("模型冷却应被清除：%v", cooldowns)
+		}
+		if _, kept := cooldowns[globalCooldownKey]; !kept || !access[globalCooldownKey].CheckedAt.Equal(t3.UTC()) ||
+			!access["flash"].CheckedAt.Equal(t3.UTC()) {
+			t.Fatalf("Clear(flash) 后冷却=%v 资格=%v，期望全局保留、两个 CheckedAt 推进到 %s", cooldowns, access, t3.UTC())
+		}
+		// 同一时刻再清一次：没有可改的内容
+		if err := pool.ClearCooldownIfGeneration(id, "flash", generation, t3); err != nil {
+			t.Fatal(err)
+		}
+		if !pool.AccountCoolingDown(id, "") {
+			t.Fatal("短的全局冷却被清除")
+		}
 
-	expired := testPoolWithAccount(t, id)
-	markTestCooldown(t, expired, id, "", t1, time.Now().Add(30*time.Millisecond))
-	time.Sleep(60 * time.Millisecond)
-	if err := expired.ClearCooldownIfGeneration(id, "", expired.ModelAccessGeneration(id), t2); err != nil {
-		t.Fatal(err)
-	}
-	if cooldowns, _ := runtimeSnapshot(t, expired, id); len(cooldowns) != 0 {
-		t.Fatalf("已过期的冷却条目应被清除：%v", cooldowns)
-	}
+		for _, scope := range []string{"", "flash"} {
+			long := testPoolWithAccount(t, id)
+			markTestCooldown(t, long, id, "", t1, time.Now().Add(2*time.Hour))
+			if err := long.ClearCooldownIfGeneration(id, scope, long.ModelAccessGeneration(id), t2); err != nil {
+				t.Fatal(err)
+			}
+			if long.AccountCoolingDown(id, "") {
+				t.Fatalf("Clear(%q) 应清除长的全局冷却", scope)
+			}
+		}
+
+		expired := testPoolWithAccount(t, id)
+		markTestCooldown(t, expired, id, "", t1, time.Now().Add(30*time.Millisecond))
+		time.Sleep(60 * time.Millisecond)
+		if err := expired.ClearCooldownIfGeneration(id, "", expired.ModelAccessGeneration(id), t2); err != nil {
+			t.Fatal(err)
+		}
+		if cooldowns, _ := runtimeSnapshot(t, expired, id); len(cooldowns) != 0 {
+			t.Fatalf("已过期的冷却条目应被清除：%v", cooldowns)
+		}
+	})
 }
 
 // TestShortCooldownBoundary 剩余不到 ShortCooldownMax 的全局冷却保留，超过的被清除（成功写回与清除冷却两条路径）。

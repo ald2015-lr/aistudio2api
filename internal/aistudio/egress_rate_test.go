@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -526,26 +527,32 @@ func TestEgressFullClassifiedBusy(t *testing.T) {
 	}
 }
 
-// TestEgressWindowReleaseNotifies 令牌桶已满时，下一个令牌到时由窗口释放计时器唤醒等待方，不需要别的事件
+// TestEgressWindowReleaseNotifies 令牌桶已满时，下一个令牌到时由窗口释放计时器唤醒等待方，不需要别的事件。
+// 在 synctest 气泡里按假时钟走：drainEgress 设下的 150ms 唤醒到订阅 Changed() 与开始计时时一定还没到，唤醒正好在 150ms。
+// 原先按墙钟计，drainEgress 到订阅 Changed() 之间停顿超过 150ms 时唤醒已经发生在旧通道上，新订阅的通道等满 2s 也不关闭；
+// 订阅之后、开始计时之前停顿超过 50ms 时“不早于 100ms 唤醒”的用时断言失败，CI 上会偶发失败
 func TestEgressWindowReleaseNotifies(t *testing.T) {
-	pool := newEgressTestPool(4, "a@example.com")
-	pool.mu.Lock()
-	pool.egressWindow = 600 * time.Millisecond
-	pool.mu.Unlock()
-	pool.SetEgressRateLimit("", EgressLaneNormal, 6)
-	rate := egressLane(pool, "", EgressLaneNormal)
-	drainEgress(pool, rate, 150*time.Millisecond)
-	changed := pool.Changed()
-	started := time.Now()
-	select {
-	case <-changed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("下一个令牌到时应唤醒等待方")
-	}
-	if elapsed := time.Since(started); elapsed < 100*time.Millisecond {
-		t.Fatalf("令牌到时之前（%s）就唤醒了", elapsed)
-	}
-	mustTryAcquire(t, pool, egressPrimarySelection).Release()
+	synctest.Test(t, func(t *testing.T) {
+		const hold = 150 * time.Millisecond
+		pool := newEgressTestPool(4, "a@example.com")
+		pool.mu.Lock()
+		pool.egressWindow = 600 * time.Millisecond
+		pool.mu.Unlock()
+		pool.SetEgressRateLimit("", EgressLaneNormal, 6)
+		rate := egressLane(pool, "", EgressLaneNormal)
+		drainEgress(pool, rate, hold)
+		changed := pool.Changed()
+		started := time.Now()
+		select {
+		case <-changed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("下一个令牌到时应唤醒等待方")
+		}
+		if elapsed := time.Since(started); elapsed != hold {
+			t.Fatalf("唤醒用时 %s，期望正好在下一个令牌到时（%s）", elapsed, hold)
+		}
+		mustTryAcquire(t, pool, egressPrimarySelection).Release()
+	})
 }
 
 // TestSetEgressRateLimitRaiseWakes 调大或关闭限速时立即唤醒等待方并放行；调小不唤醒
@@ -587,47 +594,48 @@ func TestSetEgressRateLimitRaiseWakes(t *testing.T) {
 	}
 }
 
-// TestSetEgressRateLimitRescale 0→L 从空桶开始；L→L′ 剩余欠量按 L/L′ 缩放；同值不变
+// TestSetEgressRateLimitRescale 0→L 从空桶开始；L→L′ 剩余欠量按 L/L′ 缩放；同值不变。在 synctest 气泡里按假时钟走：
+// 测试取的 now 与 SetEgressRateLimit 自己取的 time.Now() 是同一时刻，0→30 后 tat 正好是 now+τ，30→60 后欠量正好是 5s。
+// 原先按墙钟计，欠量按两次各取的 time.Now() 算出，两次之间停顿 s 会让欠量多出 s/2（350ms 的停顿就超出 ±100ms），CI 上会偶发失败
 func TestSetEgressRateLimitRescale(t *testing.T) {
-	pool := newEgressTestPool(1, "a@example.com")
-	before := time.Now().UnixNano()
-	pool.SetEgressRateLimit("", EgressLaneNormal, 30)
-	after := time.Now().UnixNano()
-	rate := egressLane(pool, "", EgressLaneNormal)
-	tat, interval, burst, _ := laneState(pool, rate)
-	tau := int64(burst-1) * interval
-	if tat < before+tau || tat > after+tau {
-		t.Fatalf("0→30 后 tat 偏离 now+τ：%d 不在 [%d, %d]", tat, before+tau, after+tau)
-	}
-	pool.mu.Lock()
-	now := time.Now().UnixNano()
-	rate.tat = now + int64(10*time.Second)
-	pool.mu.Unlock()
-	pool.SetEgressRateLimit("", EgressLaneNormal, 60)
-	tat, interval, burst, _ = laneState(pool, rate)
-	if deficit := time.Duration(tat - now); deficit < 4900*time.Millisecond || deficit > 5100*time.Millisecond {
-		t.Fatalf("30→60 后剩余欠量 %s，期望约 5s", deficit)
-	}
-	if interval != int64(time.Second) || burst != 6 {
-		t.Fatalf("限速 60 的间隔 %s、桶容量 %d，期望 1s 与 6", time.Duration(interval), burst)
-	}
-	pool.SetEgressRateLimit("", EgressLaneNormal, 60)
-	if again, _, _, _ := laneState(pool, rate); again != tat {
-		t.Fatal("同值设置不应改变令牌桶")
-	}
-	// 没有账户的出口先建立记录，账户挂上后即受限；关闭不存在的出口不建立记录
-	pool.SetEgressRateLimit("http://proxy.example:8080", EgressLaneUltra, 0)
-	if egressLane(pool, "http://proxy.example:8080", EgressLaneNormal) != nil {
-		t.Fatal("关闭不存在的出口不应建立记录")
-	}
-	pool.SetEgressRateLimit("http://proxy.example:8080", EgressLaneUltra, 12)
-	lane := egressLane(pool, "http://proxy.example:8080", EgressLaneUltra)
-	if lane == nil {
-		t.Fatal("设置没有账户的出口应建立记录")
-	}
-	if _, _, _, limit := laneState(pool, lane); limit != 12 {
-		t.Fatalf("没有账户的出口限速 %d，期望 12", limit)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		pool := newEgressTestPool(1, "a@example.com")
+		now := time.Now().UnixNano()
+		pool.SetEgressRateLimit("", EgressLaneNormal, 30)
+		rate := egressLane(pool, "", EgressLaneNormal)
+		tat, interval, burst, _ := laneState(pool, rate)
+		if tau := int64(burst-1) * interval; tat != now+tau {
+			t.Fatalf("0→30 后 tat = %d，期望 now+τ = %d", tat, now+tau)
+		}
+		pool.mu.Lock()
+		rate.tat = now + int64(10*time.Second)
+		pool.mu.Unlock()
+		pool.SetEgressRateLimit("", EgressLaneNormal, 60)
+		tat, interval, burst, _ = laneState(pool, rate)
+		if deficit := time.Duration(tat - now); deficit != 5*time.Second {
+			t.Fatalf("30→60 后剩余欠量 %s，期望 5s", deficit)
+		}
+		if interval != int64(time.Second) || burst != 6 {
+			t.Fatalf("限速 60 的间隔 %s、桶容量 %d，期望 1s 与 6", time.Duration(interval), burst)
+		}
+		pool.SetEgressRateLimit("", EgressLaneNormal, 60)
+		if again, _, _, _ := laneState(pool, rate); again != tat {
+			t.Fatal("同值设置不应改变令牌桶")
+		}
+		// 没有账户的出口先建立记录，账户挂上后即受限；关闭不存在的出口不建立记录
+		pool.SetEgressRateLimit("http://proxy.example:8080", EgressLaneUltra, 0)
+		if egressLane(pool, "http://proxy.example:8080", EgressLaneNormal) != nil {
+			t.Fatal("关闭不存在的出口不应建立记录")
+		}
+		pool.SetEgressRateLimit("http://proxy.example:8080", EgressLaneUltra, 12)
+		lane := egressLane(pool, "http://proxy.example:8080", EgressLaneUltra)
+		if lane == nil {
+			t.Fatal("设置没有账户的出口应建立记录")
+		}
+		if _, _, _, limit := laneState(pool, lane); limit != 12 {
+			t.Fatalf("没有账户的出口限速 %d，期望 12", limit)
+		}
+	})
 }
 
 // TestEgressLaneUltraUngated 普通通道限速满桶、Ultra 通道不限速：Ultra 账户照常取得租约，普通账户按出口限速等待

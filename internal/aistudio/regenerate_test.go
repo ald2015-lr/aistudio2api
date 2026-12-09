@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -600,44 +601,49 @@ func TestGenerateRegenerationResetsUsage(t *testing.T) {
 }
 
 // TestGenerateRegenerationRespectsDeadline 三次生成共用首事件前期限：剩余期限不到本次耗时的 1.2 倍时不重新生成，按这次的结果结束；
-// 期限充裕时照常重新生成
+// 期限充裕时照常重新生成。在 synctest 气泡里按假时钟走：1s 的期限只被假上游的 600ms 假耗时消耗，判断时剩余正好 400ms、本次耗时正好 600ms，
+// 说明里的两个值断言为确切值。原先按墙钟计，建 ctx 到第一次结果解码之间除了 600ms 还有停顿超过约 400ms 时期限先到，流被截断，
+// 得不到结束事件与“剩余期限不足”的说明（事件为空时还会越界 panic），CI 上会偶发失败
 func TestGenerateRegenerationRespectsDeadline(t *testing.T) {
-	slowMalformed := func(delay time.Duration) func() (*RPCResponse, error) {
-		return func() (*RPCResponse, error) {
-			time.Sleep(delay)
-			return streamResponse(regenStream("", regenMalformedFrame))()
+	synctest.Test(t, func(t *testing.T) {
+		slowMalformed := func(delay time.Duration) func() (*RPCResponse, error) {
+			return func() (*RPCResponse, error) {
+				time.Sleep(delay)
+				return streamResponse(regenStream("", regenMalformedFrame))()
+			}
 		}
-	}
-	upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
-		slowMalformed(600 * time.Millisecond), streamResponse(regenStream("", regenTextFrame, regenStopFrame)),
-	}}
-	notes := &noteRecorder{}
-	ctx, cancel := context.WithTimeout(variantContext(notes.context(context.Background())), time.Second)
-	defer cancel()
-	events, err := regenClient(t, "test", upstream).Generate(ctx, regenRequest("test"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	got := collectEvents(t, events)
-	if last := got[len(got)-1]; last.Kind != EventFinish || last.FinishReason != "malformed_function_call" {
-		t.Fatalf("剩余期限不足时应按这次的结果结束，得到 %v", eventKinds(got))
-	}
-	if upstream.calls() != 1 || notes.count("剩余期限不足（不到本次耗时的 1.2 倍），不重新生成 | 剩余=") != 1 || notes.count("| 本次耗时=") != 1 {
-		t.Fatalf("剩余期限不足时只应发送 1 次：%d 次，请求说明 = %v", upstream.calls(), notes.notes)
-	}
-	// 期限充裕：照常重新生成
-	roomy := &regenUpstream{responses: []func() (*RPCResponse, error){
-		slowMalformed(100 * time.Millisecond), streamResponse(regenStream("", regenTextFrame, regenStopFrame)),
-	}}
-	ctx, cancel = context.WithTimeout(variantContext(context.Background()), 20*time.Second)
-	defer cancel()
-	events, err = regenClient(t, "test", roomy).Generate(ctx, regenRequest("test"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := collectEvents(t, events); roomy.calls() != 2 || got[len(got)-1].FinishReason != "stop" {
-		t.Fatalf("期限充裕时应重新生成：%d 次，事件 %v", roomy.calls(), eventKinds(got))
-	}
+		upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
+			slowMalformed(600 * time.Millisecond), streamResponse(regenStream("", regenTextFrame, regenStopFrame)),
+		}}
+		notes := &noteRecorder{}
+		ctx, cancel := context.WithTimeout(variantContext(notes.context(context.Background())), time.Second)
+		defer cancel()
+		events, err := regenClient(t, "test", upstream).Generate(ctx, regenRequest("test"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := collectEvents(t, events)
+		if len(got) == 0 || got[len(got)-1].Kind != EventFinish || got[len(got)-1].FinishReason != "malformed_function_call" {
+			t.Fatalf("剩余期限不足时应按这次的结果结束，得到 %v", eventKinds(got))
+		}
+		if upstream.calls() != 1 || notes.count("剩余期限不足（不到本次耗时的 1.2 倍），不重新生成 | 剩余=400ms | ") != 1 ||
+			notes.count("| 本次耗时=600ms | ") != 1 {
+			t.Fatalf("剩余期限不足时只应发送 1 次：%d 次，请求说明 = %v", upstream.calls(), notes.notes)
+		}
+		// 期限充裕：照常重新生成
+		roomy := &regenUpstream{responses: []func() (*RPCResponse, error){
+			slowMalformed(100 * time.Millisecond), streamResponse(regenStream("", regenTextFrame, regenStopFrame)),
+		}}
+		ctx, cancel = context.WithTimeout(variantContext(context.Background()), 20*time.Second)
+		defer cancel()
+		events, err = regenClient(t, "test", roomy).Generate(ctx, regenRequest("test"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := collectEvents(t, events); roomy.calls() != 2 || got[len(got)-1].FinishReason != "stop" {
+			t.Fatalf("期限充裕时应重新生成：%d 次，事件 %v", roomy.calls(), eventKinds(got))
+		}
+	})
 }
 
 // TestNativePrefillFallbackFromTrailer 原生续写在流里被拒（流尾 [3,"Requests ending with a model turn are not supported"]）：

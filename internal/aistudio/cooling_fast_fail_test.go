@@ -203,38 +203,48 @@ func TestAcquireForCoolingCumulative(t *testing.T) {
 	})
 }
 
-// TestUploadFileSkipsCoolingAccounts 文件上传的候选里全局冷却的账户排在最后；候选都在冷却（等不到）时立即返回 AllCoolingError，不发上传请求
+// TestUploadFileSkipsCoolingAccounts 文件上传的候选里全局冷却的账户排在最后；候选都在冷却（等不到）时立即返回 AllCoolingError，不发上传请求。
+// 在 synctest 气泡里按假时钟走：候选都在冷却时“立即返回”的用时正好为 0，最早恢复正好还剩 2 小时。原先按墙钟计，第二次上传计时期间
+// （选号、逐个候选取租约）停顿超过 300ms 时“立即返回”的用时断言失败，CI 上会偶发失败。气泡里假时钟不走时第一次上传成功后清除冷却
+// 记下的检查时间（租约的 CheckedAt）与随后给 B 写冷却的检查时间相同，写入按“已有不早于本次的记录”跳过（markCooldownIfGeneration
+// 要求严格更晚）：上传后 time.Sleep(time.Millisecond) 让假时钟前进 1ms（确定的假时间，不是余量），并确认 B 已在冷却
 func TestUploadFileSkipsCoolingAccounts(t *testing.T) {
-	const coolA, freeB = "a-cooling@example.com", "b-free@example.com"
-	service, transport := driveTestService(t, coolA, freeB)
-	coolGlobally(t, service.pool, coolA, 3*time.Hour)
-	if ids := service.pool.fileUploadAccountIDs(PoolScopeAll); !slices.Equal(ids, []string{freeB, coolA}) {
-		t.Fatalf("候选顺序 = %v，期望冷却中的账户排在最后", ids)
-	}
-	upload := func() (FileRef, error, time.Duration) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		startedAt := time.Now()
-		file, err := service.UploadFile(ctx, UploadRequest{
-			Name: "notes.txt", MIME: "text/plain", Purpose: "assistants", Size: 5, Reader: strings.NewReader("hello"),
-		})
-		return file, err, time.Since(startedAt)
-	}
-	if file, err, _ := upload(); err != nil || file.ID == "" || transport.tokenCalls(freeB) != 1 || transport.tokenCalls(coolA) != 0 {
-		t.Fatalf("应由没冷却的账户上传：file=%+v err=%v", file, err)
-	}
-	coolGlobally(t, service.pool, freeB, 2*time.Hour)
-	_, err, elapsed := upload()
-	var cooling *AllCoolingError
-	if !errors.As(err, &cooling) || elapsed >= 300*time.Millisecond {
-		t.Fatalf("候选都在冷却时 err = %v（%s），期望立即按全部冷却返回", err, elapsed)
-	}
-	if transport.tokenCalls(freeB) != 1 || transport.tokenCalls(coolA) != 0 {
-		t.Fatal("候选都在冷却时不应发出请求")
-	}
-	if remaining := time.Until(cooling.Until); remaining > 2*time.Hour || remaining < 110*time.Minute {
-		t.Fatalf("恢复时间应取最早恢复的候选，还剩 %s", remaining)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const coolA, freeB = "a-cooling@example.com", "b-free@example.com"
+		service, transport := driveTestService(t, coolA, freeB)
+		coolGlobally(t, service.pool, coolA, 3*time.Hour)
+		if ids := service.pool.fileUploadAccountIDs(PoolScopeAll); !slices.Equal(ids, []string{freeB, coolA}) {
+			t.Fatalf("候选顺序 = %v，期望冷却中的账户排在最后", ids)
+		}
+		upload := func() (FileRef, error, time.Duration) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			startedAt := time.Now()
+			file, err := service.UploadFile(ctx, UploadRequest{
+				Name: "notes.txt", MIME: "text/plain", Purpose: "assistants", Size: 5, Reader: strings.NewReader("hello"),
+			})
+			return file, err, time.Since(startedAt)
+		}
+		if file, err, _ := upload(); err != nil || file.ID == "" || transport.tokenCalls(freeB) != 1 || transport.tokenCalls(coolA) != 0 {
+			t.Fatalf("应由没冷却的账户上传：file=%+v err=%v", file, err)
+		}
+		time.Sleep(time.Millisecond)
+		coolGlobally(t, service.pool, freeB, 2*time.Hour)
+		if !service.pool.AccountCoolingDown(freeB, "") {
+			t.Fatalf("%s 的冷却没有写入", freeB)
+		}
+		_, err, elapsed := upload()
+		var cooling *AllCoolingError
+		if !errors.As(err, &cooling) || elapsed != 0 {
+			t.Fatalf("候选都在冷却时 err = %v（%s），期望立即按全部冷却返回（假时钟不前进）", err, elapsed)
+		}
+		if transport.tokenCalls(freeB) != 1 || transport.tokenCalls(coolA) != 0 {
+			t.Fatal("候选都在冷却时不应发出请求")
+		}
+		if remaining := time.Until(cooling.Until); remaining != 2*time.Hour {
+			t.Fatalf("恢复时间应取最早恢复的候选（正好还剩 2h），还剩 %s", remaining)
+		}
+	})
 }
 
 // TestCoolingQueueExceeded 按固定时刻判断：距恢复超过 CooldownQueueLimit 减去已等的冷却、或恢复晚于 ctx 期限时不再排队

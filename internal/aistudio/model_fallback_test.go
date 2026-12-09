@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -118,41 +119,45 @@ func TestPlaceholderThoughtSignature(t *testing.T) {
 }
 
 // TestStreamStartHoldRestartWait 改用其他模型时写出响应头前的等待从改用时刻起重新计：至少再等目标模型的等待与原来的等待中较长的一个，
-// 改用之前的现场冷启动延长不重复计入；没有改用时与原来相同；nil 安全
+// 改用之前的现场冷启动延长不重复计入；没有改用时与原来相同；nil 安全。在 synctest 气泡里按假时钟走：改用（RestartWait 记下当前时间）
+// 正好在开始后 4s，三个等待正好是 14s、19s、7s。原先按墙钟计，算出的等待还多出 startedAt 之后真实经过的时间，断言只留 1s 余量，
+// 这之间停顿超过 1s 时超出上界，CI 上会偶发失败
 func TestStreamStartHoldRestartWait(t *testing.T) {
-	var none *StreamStartHold
-	none.RestartWait(time.Second)
-	if none.Limit(time.Now(), 3*time.Second) != 3*time.Second {
-		t.Fatal("nil 上应原样返回等待")
-	}
-	startedAt := time.Now().Add(-4 * time.Second)
-	hold := NewStreamStartHold()
-	hold.BeginColdStart(2 * time.Second)
-	hold.EndColdStart(2 * time.Second)
-	if limit := hold.Limit(startedAt, 3*time.Second); limit != 5*time.Second {
-		t.Fatalf("没有改用时 = %s，期望等待加冷启动延长 5s", limit)
-	}
-	hold.RestartWait(10 * time.Second)
-	select {
-	case <-hold.Changed():
-	default:
-		t.Fatal("改用应唤醒等待方")
-	}
-	// 改用在开始后约 4s：之后再等 max(3s, 10s)，改用前的 2s 冷启动延长已经用掉，不再计入
-	if limit := hold.Limit(startedAt, 3*time.Second); limit < 14*time.Second || limit > 14*time.Second+time.Second {
-		t.Fatalf("改用后 = %s，期望约 14s", limit)
-	}
-	hold.BeginColdStart(5 * time.Second)
-	if limit := hold.Limit(startedAt, 3*time.Second); limit < 19*time.Second || limit > 19*time.Second+time.Second {
-		t.Fatalf("改用后的冷启动进行中 = %s，期望约 19s", limit)
-	}
-	hold.EndColdStart(time.Second)
-	// 目标模型的等待更短时按原来的等待
-	short := NewStreamStartHold()
-	short.RestartWait(0)
-	if limit := short.Limit(startedAt, 3*time.Second); limit < 7*time.Second || limit > 7*time.Second+time.Second {
-		t.Fatalf("目标等待为 0 时 = %s，期望改用时刻起再等原来的 3s（约 7s）", limit)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var none *StreamStartHold
+		none.RestartWait(time.Second)
+		if none.Limit(time.Now(), 3*time.Second) != 3*time.Second {
+			t.Fatal("nil 上应原样返回等待")
+		}
+		startedAt := time.Now().Add(-4 * time.Second)
+		hold := NewStreamStartHold()
+		hold.BeginColdStart(2 * time.Second)
+		hold.EndColdStart(2 * time.Second)
+		if limit := hold.Limit(startedAt, 3*time.Second); limit != 5*time.Second {
+			t.Fatalf("没有改用时 = %s，期望等待加冷启动延长 5s", limit)
+		}
+		hold.RestartWait(10 * time.Second)
+		select {
+		case <-hold.Changed():
+		default:
+			t.Fatal("改用应唤醒等待方")
+		}
+		// 改用在开始后 4s：之后再等 max(3s, 10s)，改用前的 2s 冷启动延长已经用掉，不再计入
+		if limit := hold.Limit(startedAt, 3*time.Second); limit != 14*time.Second {
+			t.Fatalf("改用后 = %s，期望 14s", limit)
+		}
+		hold.BeginColdStart(5 * time.Second)
+		if limit := hold.Limit(startedAt, 3*time.Second); limit != 19*time.Second {
+			t.Fatalf("改用后的冷启动进行中 = %s，期望 19s", limit)
+		}
+		hold.EndColdStart(time.Second)
+		// 目标模型的等待更短时按原来的等待
+		short := NewStreamStartHold()
+		short.RestartWait(0)
+		if limit := short.Limit(startedAt, 3*time.Second); limit != 7*time.Second {
+			t.Fatalf("目标等待为 0 时 = %s，期望改用时刻起再等原来的 3s（7s）", limit)
+		}
+	})
 }
 
 // TestFallbackTargetUnsupported 目标模型接不了请求时返回原因：不支持 generateContent、Interaction（Omni）或非文本对话模型、不支持请求的工具
