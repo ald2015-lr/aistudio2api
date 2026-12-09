@@ -1622,6 +1622,11 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 			return api.RuntimeConfig{}, invalidConfigError(fmt.Errorf("OVERLOAD_PAUSE 无效: %w", err))
 		}
 	}
+	// 额度试探（QUOTA_PROBE_LIMIT）：旧版页面保存时不带该字段，沿用现值（0 是有效值：关闭）；超出 0 到 4 由下面的 Validate 拒绝，返回 400
+	quotaProbeLimit := saved.QuotaProbeLimit
+	if value.QuotaProbeLimit != nil {
+		quotaProbeLimit = *value.QuotaProbeLimit
+	}
 	// 额度用完改用其他模型：旧版页面保存时不带这些字段，沿用现值；规则按规范写法保存，写法无效时由下面的 Validate 拒绝
 	modelFallbacks, modelFallbackScope := saved.ModelFallbacks, saved.ModelFallbackScope
 	if value.ModelFallbacks != nil {
@@ -1682,6 +1687,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		OtherQueueWait:         otherQueueWait,
 		OverloadRetry:          overloadRetry,
 		OverloadPause:          overloadPause,
+		QuotaProbeLimit:        quotaProbeLimit,
 		ModelFallbacks:         modelFallbacks,
 		ModelFallbackScope:     modelFallbackScope,
 		TemporaryChat:          value.TemporaryChat,
@@ -2332,6 +2338,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 	proxyPoolFixed := cfg.ProxyPool.Fixed
 	proxyPoolFixedAutoReplace := cfg.ProxyPoolFixedAutoReplace
 	overloadRetry := cfg.OverloadRetry
+	quotaProbeLimit := cfg.QuotaProbeLimit
 	streamPlaygroundModels := append([]string{}, cfg.StreamPlaygroundModels...)
 	primaryModels := append([]string{}, cfg.PrimaryModels...)
 	ultraPrimaryModels := append([]string{}, cfg.UltraPrimaryModels...)
@@ -2385,6 +2392,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		OtherQueueWait:         cfg.OtherQueueWait.String(),
 		OverloadRetry:          &overloadRetry,
 		OverloadPause:          cfg.OverloadPause.String(),
+		QuotaProbeLimit:        &quotaProbeLimit,
 		ModelFallbacks:         &modelFallbacks,
 		ModelFallbackScope:     cfg.ModelFallbackScope,
 		ProxyPool:              proxyPoolToAPI(cfg.ProxyPool),

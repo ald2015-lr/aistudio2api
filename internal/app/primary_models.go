@@ -95,6 +95,10 @@ const (
 	// 这次选号发起的补充池扩容还没结束时的等待原因（见 extra_select.go）。两者都按容量原因计入主用模型的排队预算，与主号池的等待共用一份
 	waitReasonExtraBusy      = "补充池 Worker 全部忙碌"
 	waitReasonExtraExpanding = "补充池 Worker 正在扩容"
+	// waitReasonQuotaProbe 为该号池该模型在额度学习期、冷启动试探的名额被占着（或暂停到期后的试探进行中）时，需要冷启动的请求等试探结果的
+	// 原因（见 quota_probe.go）：按容量原因计入排队上限（主用模型与其他模型相同）；超限的 CapacityBusyError 是唯一交给 MODEL_FALLBACKS 的
+	// 号池繁忙（见 model_fallback.go 的 modelQuotaEnd）
+	waitReasonQuotaProbe = "等待额度试探结果"
 )
 
 // 额度不足时 PrimaryQuotaError 的原因（Ultra 主用模型与普通号池共用，见 quota_switch.go）
@@ -281,6 +285,22 @@ func queueExceededMessage(busy *aistudio.CapacityBusyError, primary bool) string
 	}
 	return fmt.Sprintf("%s排队超过 %s，立即返回 429 | 原因=%s | 已排队=%s | 总耗时=%s | 尝试=%d%s",
 		subject, busy.Limit, busy.Reason, busy.Waited.Round(time.Millisecond), busy.Elapsed.Round(time.Millisecond), busy.Attempt, busy.Detail)
+}
+
+// queueExceededMessageWith 与 queueExceededMessage 的写法相同，结尾（“立即返回 429”）由调用方给出：只给等额度试探结果超限时用
+// （之后还会交给 MODEL_FALLBACKS 时写 modelFallbackEnding，见 quotaProbeQueueMessage）。queueExceededMessage 保持原来的写法、不经这里：
+// 其他排队超限不多一个格式化参数。两处的格式要一起改（TestQuotaProbeRunErrors 逐字比较两者）
+func queueExceededMessageWith(busy *aistudio.CapacityBusyError, primary bool, ending string) string {
+	subject := "主用模型"
+	if !primary {
+		subject = "其他模型"
+	}
+	if busy.Limit <= 0 {
+		return fmt.Sprintf("%s不排队，%s | 原因=%s | 总耗时=%s | 尝试=%d%s",
+			subject, ending, busy.Reason, busy.Elapsed.Round(time.Millisecond), busy.Attempt, busy.Detail)
+	}
+	return fmt.Sprintf("%s排队超过 %s，%s | 原因=%s | 已排队=%s | 总耗时=%s | 尝试=%d%s",
+		subject, busy.Limit, ending, busy.Reason, busy.Waited.Round(time.Millisecond), busy.Elapsed.Round(time.Millisecond), busy.Attempt, busy.Detail)
 }
 
 // leaseWaitBudget 为一个主用模型请求的排队预算：截止时间 = 创建时间 + 排队上限 + 现场冷启动抵扣 + 冷却等待，按墙钟计。
@@ -761,6 +781,9 @@ func primaryQuotaMessage(quota *aistudio.PrimaryQuotaError, fallback bool) strin
 		return fmt.Sprintf("上游出口限流，换号已达上限，立即返回 429 | 出口=%s | 限速=%s | 限流失败=%d | 尝试账号=%d | 总耗时=%s | 建议重试=%s",
 			quota.Egress, egressLimitText(quota.EgressLimit), quota.RateHits, quota.Accounts, quota.Elapsed.Round(time.Millisecond),
 			retryAfterText(quota.Until))
+	case aistudio.QuotaFailProbePause:
+		// 额度试探暂停中照常由 quotaProbePausedMessage 写（带恢复时刻与级别）；这里只是兜底，不带这两项
+		return quotaProbePausedMessage(quota, quotaProbeDecision{}, fallback)
 	}
 	hits := fmt.Sprintf("额度失败=%d", quota.QuotaHits)
 	if quota.RateHits > 0 {

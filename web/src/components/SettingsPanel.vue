@@ -34,6 +34,7 @@ import UiSelect from './UiSelect.vue'
 import { readStorage, writeStorage } from '@/storage'
 import { serverTime, useSecondClock } from '@/serverClock'
 import { overloadPauseAwaiting } from '@/overloadStatus'
+import { quotaProbeLimitMax, quotaProbeLimitValid } from '@/quotaProbe'
 
 const props = defineProps<{
   config: ServiceConfig | null
@@ -98,6 +99,7 @@ type EditableKey =
   | 'other_queue_wait'
   | 'overload_retry'
   | 'overload_pause'
+  | 'quota_probe_limit'
   | 'model_fallbacks'
   | 'model_fallback_scope'
   | 'waa_backend'
@@ -159,6 +161,7 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'other_queue_wait',
   'overload_retry',
   'overload_pause',
+  'quota_probe_limit',
   'model_fallbacks',
   'model_fallback_scope',
   'waa_backend',
@@ -322,6 +325,7 @@ const form = reactive<ServiceConfig>({
   other_queue_wait: '30s',
   overload_retry: 1,
   overload_pause: '15s',
+  quota_probe_limit: 1,
   model_fallbacks: DEFAULT_MODEL_FALLBACKS,
   model_fallback_scope: 'ultra',
   waa_backend: 'camoufox',
@@ -756,7 +760,7 @@ function validate(value: ServiceConfig): string {
   if (Number.isNaN(ultraPrimaryWait) || ultraPrimaryWait > durationMillis(value.request_timeout)) {
     return t('settings.invalidUltraPrimaryQueueWait')
   }
-  // 其他模型的排队上限可以为 0（关闭，一直排到请求超时），同样不能超过请求超时
+  // 其他模型的排队上限可以为 0（关闭，一直排到请求超时；额度试探进行中、需要冷启动的请求除外），同样不能超过请求超时
   const otherWait = durationMillis(value.other_queue_wait ?? '0s')
   if (Number.isNaN(otherWait) || otherWait > durationMillis(value.request_timeout)) {
     return t('settings.invalidOtherQueueWait')
@@ -778,6 +782,8 @@ function validate(value: ServiceConfig): string {
       return t('settings.invalidOverloadPause')
     }
   }
+  // 额度试探并发数为 0（关闭）到 4 的整数（旧版服务端不返回时没有这一项）
+  if (!quotaProbeLimitValid(value.quota_probe_limit)) return t('settings.invalidQuotaProbeLimit')
   if (!modelFallbacksValid(value.model_fallbacks)) return t('settings.invalidModelFallbacks')
   // 权益规则不能写 long- 开头的名称（续写前缀在到达账户池之前就去掉了），与服务端校验一致
   for (const [models, key] of [
@@ -1279,6 +1285,8 @@ watch(
       // 模型过载快速失败的两项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这两个字段）
       form.overload_retry = config.overload_retry ?? 1
       form.overload_pause = config.overload_pause ?? '15s'
+      // 额度试探并发数：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这个字段）
+      form.quota_probe_limit = config.quota_probe_limit ?? 1
       // 权益规则：新版服务端总是返回（没有规则时为空数组），旧版不返回时按默认值显示
       form.ultra_only_models = [...(config.ultra_only_models ?? DEFAULT_ULTRA_ONLY_MODELS)]
       ultraOnlyModelsText.value = form.ultra_only_models.join(', ')
@@ -2383,6 +2391,26 @@ onBeforeUnmount(() => {
             data-testid="settings-overload-status"
             >{{ modelOverloadText }}</span
           >
+        </div>
+        <div class="mt-4 border-t border-[#30363d] pt-4">
+          <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
+            <label class="block">
+              <span class="mb-1 block text-sm font-medium text-gray-400">{{
+                t('settings.quotaProbeLimit')
+              }}</span>
+              <input
+                v-model.number="form.quota_probe_limit"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                type="number"
+                min="0"
+                :max="quotaProbeLimitMax"
+                step="1"
+                required
+                data-testid="settings-quota-probe-limit"
+              />
+            </label>
+          </div>
+          <HelpText class="mt-2 block text-xs text-gray-500" :text="t('settings.quotaProbeHelp')" />
         </div>
       </div>
 

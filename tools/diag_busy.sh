@@ -420,6 +420,10 @@ def row_class(row):
     # 文案是号池繁忙，但原因是出口限流、没有排队（响应头 egress_limited）
     if "号池繁忙" in error and "最后等待原因：出口限流中，冷启动按配额进行" in error:
         return "出口冷启动暂停 429"
+    # 额度试探（app/quota_probe.go）的学习期里等试探结果超过排队上限：仍是号池繁忙（以“号池繁忙”开头，计入号池繁忙一栏，第 2 节按等待原因列出），
+    # 与普通的排队超限分开计
+    if "号池繁忙" in error and "最后等待原因：等待额度试探结果" in error:
+        return "号池繁忙 429（等额度试探结果）"
     if "号池繁忙" in error:
         return "号池繁忙 429（排队超上限）"
     # 普通号池的换号上限（aistudio/accounts.go PrimaryQuotaError 的 Kind）：两条新文案都不含“主用模型”，先于 Ultra 的判断
@@ -428,6 +432,10 @@ def row_class(row):
     # Ultra 主用模型在出口限流时达到换号上限：文案仍是 Ultra 主用模型额度不足，按原因认出口限流（响应头 egress_limited）
     if "额度不足：" in error and "主用模型" in error and "原因：上游出口限流" in error:
         return "出口限流 429（换号已达上限）"
+    # 额度试探暂停中（aistudio/accounts.go PrimaryQuotaError 的 QuotaFailProbePause）：按上游每日额度证据在本地拒绝，没有为该请求冷启动；
+    # 与其他额度不足一样计入上游 429 一栏（额度证据），文案不含“换号重试已达上限”与“主用模型”
+    if "额度不足：" in error and "额度试探暂停中" in error:
+        return "额度试探暂停 429"
     if "额度不足：" in error and "换号重试已达上限" in error:
         return "换号上限 429（普通号池）"
     if "额度不足：" in error and "主用模型" in error:
@@ -472,7 +480,7 @@ def row_class(row):
 
 
 # 出口限速排队超限、驻留额度用完排队超限、出口冷启动暂停与号池繁忙同属本地返回的 429（文案见 aistudio/accounts.go CapacityBusyError，
-# 最后等待原因分别为“出口限速”“驻留账号该模型额度已用完”“出口限流中，冷启动按配额进行”）
+# 最后等待原因分别为“出口限速”“驻留账号该模型额度已用完”“出口限流中，冷启动按配额进行”）；等额度试探结果的排队超限以“号池繁忙”开头，同样在这一栏
 BUSY_PREFIXES = ("号池繁忙", "出口限速排队超限", "驻留额度用完排队超限", "出口冷启动暂停")
 
 
@@ -1041,7 +1049,8 @@ else:
             if row["success"]:
                 cell[1] += 1
             elif row["class"].startswith(BUSY_PREFIXES):
-                # 出口限速、驻留额度用完的排队超限、出口冷启动暂停与号池繁忙同属本地返回的 429（没有发往上游）
+                # 出口限速、驻留额度用完的排队超限、出口冷启动暂停与号池繁忙（含等额度试探结果）同属本地返回的 429（没有发往上游）；
+                # 额度试探暂停 429 虽然也没有发往上游，但依据是上游的每日额度证据，与其他额度不足一样落在下面的上游 429 一栏
                 cell[2] += 1
             elif "429" in row["class"]:
                 cell[3] += 1

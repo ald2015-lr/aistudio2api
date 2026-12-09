@@ -1536,3 +1536,27 @@ func TestModelFallbackThinkingSummariesBothWays(t *testing.T) {
 		})
 	}
 }
+
+// TestModelQuotaEndQuotaProbe 额度试探（quota_probe.go）的两种结束都交给 MODEL_FALLBACKS：暂停中为“额度不足：额度试探暂停中”，
+// 等额度试探结果超限（号池繁忙里唯一的例外）为“额度试探进行中”，恢复时间按错误的 Until；其他号池繁忙照旧不改用
+func TestModelQuotaEndQuotaProbe(t *testing.T) {
+	now := time.Date(2026, 12, 9, 8, 0, 0, 0, time.UTC)
+	until := now.Add(90 * time.Second)
+	paused := &aistudio.PrimaryQuotaError{ModelID: fallbackSource, Kind: aistudio.QuotaFailProbePause, Reason: aistudio.QuotaReasonProbePaused, Until: until}
+	if reason, at, ok := modelQuotaEnd(paused, now); !ok || reason != "额度不足：额度试探暂停中" || !at.Equal(until) {
+		t.Fatalf("暂停中：%q %s %t", reason, at, ok)
+	}
+	waiting := &aistudio.CapacityBusyError{ModelID: fallbackSource, Reason: waitReasonQuotaProbe, Limit: 10 * time.Second, Until: until}
+	if reason, at, ok := modelQuotaEnd(waiting, now); !ok || reason != "额度试探进行中" || !at.Equal(until) {
+		t.Fatalf("等额度试探结果超限：%q %s %t", reason, at, ok)
+	}
+	if reason, at, ok := modelQuotaEnd(fmt.Errorf("包装: %w", waiting), now); !ok || reason != "额度试探进行中" || !at.Equal(until) {
+		t.Fatalf("包装后的等额度试探结果超限：%q %s %t", reason, at, ok)
+	}
+	for _, reason := range []string{"账号全部忙碌", waitReasonNoSlot, waitReasonExpanding, aistudio.EgressBusyReason} {
+		busy := &aistudio.CapacityBusyError{ModelID: fallbackSource, Reason: reason, Limit: 10 * time.Second, Until: until}
+		if got, at, ok := modelQuotaEnd(busy, now); ok || got != "" || !at.IsZero() {
+			t.Fatalf("%s：号池繁忙不改用，实际 %q %s %t", reason, got, at, ok)
+		}
+	}
+}

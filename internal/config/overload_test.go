@@ -140,7 +140,8 @@ func TestOverloadRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		lines := "\nOTHER_QUEUE_WAIT=30s\nOVERLOAD_RETRY=" + strconv.Itoa(test.retry) + "\nOVERLOAD_PAUSE=" + test.pause.String() + "\nMODEL_FALLBACKS="
+		// 之后是额度试探（QUOTA_PROBE_LIMIT，默认 1）
+		lines := "\nOTHER_QUEUE_WAIT=30s\nOVERLOAD_RETRY=" + strconv.Itoa(test.retry) + "\nOVERLOAD_PAUSE=" + test.pause.String() + "\nQUOTA_PROBE_LIMIT=1\nMODEL_FALLBACKS="
 		if !strings.Contains(string(content), lines) {
 			t.Fatalf("保存的 .env 应在 OTHER_QUEUE_WAIT 之后写明两行（%d、%s）：\n%s", test.retry, test.pause, content)
 		}

@@ -15,7 +15,9 @@ import (
 //   - 计入的容量原因：账号全部忙碌、没有空闲的 Worker 槽位、Worker 正在启动或扩容、Worker 容量已满（含等待冷启动名额）、
 //     补充池 Worker 全部忙碌或正在扩容、等待首个 Worker 预热；累计超过上限按 CapacityBusyError 结束（对外 429，Retry-After 为上限，
 //     限定在 1 到 30 秒，API 层另加抖动；响应头 X-AIStudio2API-Reason: local_queue；英文文案与号池繁忙相同），不换号、不冷却、
-//     不退避，也不交给 MODEL_FALLBACKS（model_fallback.go 的 modelQuotaEnd 不认号池繁忙；额度失败后的换号同样如此）；
+//     不退避，也不交给 MODEL_FALLBACKS（model_fallback.go 的 modelQuotaEnd 不认号池繁忙；额度失败后的换号同样如此）。唯一的例外是
+//     等额度试探结果（waitReasonQuotaProbe，见 quota_probe.go）：同样计入上限、超限同样是 local_queue 的 429，但交给 MODEL_FALLBACKS；
+//     上限为 0（关闭）时这一种等待不排队，立即返回 429；
 //   - 不计入：候选全部冷却的等待（整个请求另有 1 分钟的累计上限，见 cooling_wait.go）；请求自己现场冷启动的浏览器启动时长、
 //     等这次选号发起的后台扩容与首轮预热的第一个 Worker（合计不超过 INIT_TIMEOUT，与主用模型相同）；出口限速与驻留账号该模型额度
 //     已用完这两种出口排队（另有整个请求 egressQueueWaitMax 的上限，逻辑不变，见 acquireLease）；不在选号里的时间（与主用模型不同，
@@ -31,8 +33,9 @@ import (
 //     来得慢的请求要到首个事件或总上限才写出响应头（原先默认最晚 35 秒）。API 层把扣住响应头的总时长限制在 50 秒，所以上限不宜超过 45 秒，
 //     出口排队、尝试（含失败处理）与容量排队合计超过约 45 秒时 429 同样会在流内返回；请求自己现场冷启动或候选冷却延后了截止时间时
 //     也可能是流内错误（与普通号池的主用模型相同）。
-// 0 表示关闭：不创建预算，与原先一样排到 REQUEST_TIMEOUT（与 PRIMARY_QUEUE_WAIT 的 0 不同，那里是不排队）。上限不能超过 REQUEST_TIMEOUT，
-// 保存后立即生效：新请求按新值，进行中的请求沿用开始时取的那一份。计数、视频、转写与 Live 等非生成请求不经这里，不受影响
+// 0 表示关闭：不创建预算，与原先一样排到 REQUEST_TIMEOUT（例外是上面的等额度试探结果：立即返回 429；与 PRIMARY_QUEUE_WAIT 的 0 不同，
+// 那里是不排队）。上限不能超过 REQUEST_TIMEOUT，保存后立即生效：新请求按新值，进行中的请求沿用开始时取的那一份。计数、视频、转写与 Live
+// 等非生成请求不经这里，不受影响
 
 // setOtherQueueWait 应用其他模型的排队上限（启动时与服务配置页保存后，立即生效）；负数按 0（关闭）
 func (service *trackedService) setOtherQueueWait(wait time.Duration) {

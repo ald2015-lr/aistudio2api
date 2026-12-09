@@ -274,11 +274,18 @@ const (
 	QuotaFailSwitchLimit
 	// QuotaFailEgress 为上游出口限流：限流类换号已达出口限流时的上限
 	QuotaFailEgress
+	// QuotaFailProbePause 为额度试探暂停中（app/quota_probe.go）：该号池该模型冷启动的账号接连每日额度用完，暂停期间需要冷启动的请求
+	// 不再冷启动、立即返回（没有发往上游）
+	QuotaFailProbePause
 )
 
 // QuotaReasonEgress 为 PrimaryQuotaError.Reason 里“账户所在出口判定为限流时限流类换号已达上限”的原因。Ultra 主用模型同样可能以它结束
 // （Kind 仍是 QuotaFailUltraPrimary，文案不变），对外区分 429 原因时按 Kind 或 Reason 认出口限流
 const QuotaReasonEgress = "上游出口限流"
+
+// QuotaReasonProbePaused 为 PrimaryQuotaError.Reason 里“额度试探暂停中”的原因（Kind 为 QuotaFailProbePause）：按上游每日额度证据在本地拒绝，
+// 没有为该请求冷启动
+const QuotaReasonProbePaused = "额度试探暂停中"
 
 // PrimaryQuotaError 表示生成请求因额度不足立即结束（场景见 Kind）：额度 429 的换号次数已达上限
 // （每日类与限流类各有上限，见 QuotaHits、RateHits）、其余候选全部冷却、额度 429 后号池里没有已启动的 Worker（只剩要现场冷启动的备用账号），
@@ -315,6 +322,8 @@ func (e *PrimaryQuotaError) Error() string {
 		return e.switchLimitError()
 	case QuotaFailEgress:
 		return e.egressError()
+	case QuotaFailProbePause:
+		return e.probePauseError()
 	}
 	pool := e.Pool.Label()
 	if pool == "" {
@@ -357,7 +366,15 @@ func (e *PrimaryQuotaError) egressError() string {
 	return message + e.quotaErrorTail()
 }
 
-// quotaErrorTail 为两条新文案共用的结尾：尝试账号数、总耗时、建议重试时间（为 0 的项不写）与最后一次上游错误
+// probePauseError 为额度试探暂停中的文案：首段“额度不足：”与其他额度文案相同，不含“换号重试已达上限”与“主用模型”（诊断脚本按
+// “额度试探暂停中”另归一类）；上游原文只在冒号之后的 Cause 里，对外文案另由 API 层给出
+func (e *PrimaryQuotaError) probePauseError() string {
+	message := fmt.Sprintf("额度不足：%s模型 %s 额度试探暂停中（冷启动的账号接连每日额度用完），不再冷启动、立即返回（额度失败 %d 次，限流失败 %d 次",
+		quotaPoolPrefix(e.Pool), e.ModelID, e.QuotaHits, e.RateHits)
+	return message + e.quotaErrorTail()
+}
+
+// quotaErrorTail 为几条新文案共用的结尾：尝试账号数、总耗时、建议重试时间（为 0 的项不写）与最后一次上游错误
 func (e *PrimaryQuotaError) quotaErrorTail() string {
 	message := ""
 	if e.Accounts > 0 {

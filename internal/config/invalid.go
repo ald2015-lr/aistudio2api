@@ -200,6 +200,8 @@ func (c *Config) resetKey(key string) {
 		c.OverloadRetry = defaults.OverloadRetry
 	case "OVERLOAD_PAUSE":
 		c.OverloadPause = defaults.OverloadPause
+	case "QUOTA_PROBE_LIMIT":
+		c.QuotaProbeLimit = defaults.QuotaProbeLimit
 	case "MODEL_FALLBACKS":
 		c.ModelFallbacks = defaults.ModelFallbacks
 	case "MODEL_FALLBACK_SCOPE":
@@ -434,7 +436,7 @@ var configChecks = []configCheck{
 		}
 		return nil
 	}},
-	// 其他模型的排队上限：0 为关闭（一直排到 REQUEST_TIMEOUT），不能超过请求超时
+	// 其他模型的排队上限：0 为关闭（一直排到 REQUEST_TIMEOUT，额度试探进行中、需要冷启动的请求除外），不能超过请求超时
 	{keys: []string{"OTHER_QUEUE_WAIT"}, check: func(c Config) error {
 		if c.OtherQueueWait < 0 {
 			return fmt.Errorf("OTHER_QUEUE_WAIT 必须是 0 或正数时长")
@@ -447,6 +449,8 @@ var configChecks = []configCheck{
 	// 模型过载快速失败（app/overload_guard.go）：OVERLOAD_RETRY 为 0 到 4 的整数，OVERLOAD_PAUSE 为 0（不刹车）或 5s 到 5m
 	{keys: []string{"OVERLOAD_RETRY"}, check: func(c Config) error { return validateOverloadRetry(c.OverloadRetry) }},
 	{keys: []string{"OVERLOAD_PAUSE"}, check: func(c Config) error { return validateOverloadPause(c.OverloadPause) }},
+	// 额度试探（app/quota_probe.go）：QUOTA_PROBE_LIMIT 为 0 到 4 的整数
+	{keys: []string{"QUOTA_PROBE_LIMIT"}, check: func(c Config) error { return validateQuotaProbeLimit(c.QuotaProbeLimit) }},
 	{keys: []string{"MODEL_FALLBACKS"}, check: func(c Config) error { return validateModelFallbacks(c.ModelFallbacks) }},
 	{keys: []string{"MODEL_FALLBACK_SCOPE"}, check: func(c Config) error { return validateModelFallbackScope(c.ModelFallbackScope) }},
 	// 写错时不按默认值（Camoufox）启动：纯 Go 部署不能悄悄改成浏览器发送，TLS、HTTP/2 指纹与发送路径都会改变

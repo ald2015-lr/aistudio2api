@@ -221,6 +221,7 @@ func liveFieldsEqual(saved config.Config, active config.Config) bool {
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
 		saved.OtherQueueWait == active.OtherQueueWait &&
 		saved.OverloadRetry == active.OverloadRetry && saved.OverloadPause == active.OverloadPause &&
+		saved.QuotaProbeLimit == active.QuotaProbeLimit &&
 		slices.Equal(saved.UltraOnlyModels, active.UltraOnlyModels) && slices.Equal(saved.PaidOnlyModels, active.PaidOnlyModels) &&
 		saved.ModelFallbacks == active.ModelFallbacks && saved.ModelFallbackScope == active.ModelFallbackScope &&
 		saved.StudioKeyDelaySeconds == active.StudioKeyDelaySeconds &&
@@ -349,8 +350,16 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	admin.service.setOtherQueueWait(saved.OtherQueueWait)
 	// MODEL_FALLBACKS、MODEL_FALLBACK_SCOPE：下一个以额度用完结束的请求立即按新规则（见 model_fallback.go）
 	fallbackChanged := admin.service.setModelFallbacks(saved.ModelFallbacks, saved.ModelFallbackScope)
+	// QUOTA_PROBE_LIMIT：与生效配置不同时另写一行（见下）
+	quotaProbeChanged := saved.QuotaProbeLimit != generation.config.QuotaProbeLimit
 	generation.config = saved
 	manager.mu.Unlock()
+	// QUOTA_PROBE_LIMIT：下一次冷启动立即按新值（见 quota_probe.go），改为 0 时立即解除全部学习期与暂停（唤醒等试探结果的请求）。
+	// 与其他模型的排队上限一样每次保存都应用（生成服务里的值与生效配置不一致时随之恢复），只在生效配置变化时写一行（logDurable）；
+	// 在 manager.mu 之外应用：解除会唤醒排队的请求
+	if _, released := admin.service.setQuotaProbeLimit(saved.QuotaProbeLimit); quotaProbeChanged {
+		manager.requests.logDurable("service", "INFO", quotaProbeSettingsLine(saved.QuotaProbeLimit, released))
+	}
 	// OVERLOAD_RETRY、OVERLOAD_PAUSE：下一次决定立即按新值（见 overload_guard.go），OVERLOAD_PAUSE 改为 0 时立即解除全部暂停（各写一行解除结论），
 	// 两项都改为 0 时另清空判定窗口。与其他模型的排队上限一样每次保存都应用（生成服务里的值与生效配置不一致时随之恢复），设置变化时另写一行；
 	// 在 manager.mu 之外应用：解除会写运行日志、标记管理页状态（仍在 liveConfigMu 内，与其他保存逐次进行）。设置行与守卫的状态变化行一样走

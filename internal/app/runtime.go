@@ -199,6 +199,8 @@ func newRuntime(
 	service.setOtherQueueWait(cfg.OtherQueueWait)
 	// 模型过载快速失败（OVERLOAD_RETRY、OVERLOAD_PAUSE，见 overload_guard.go）：热更新只在保存设置时应用，启动后生效的就是这里设置的值
 	service.setOverloadSettings(cfg.OverloadRetry, cfg.OverloadPause)
+	// 额度试探（QUOTA_PROBE_LIMIT，见 quota_probe.go）：启动时静默应用，保存设置时另写一行
+	service.setQuotaProbeLimit(cfg.QuotaProbeLimit)
 	service.setModelFallbacks(cfg.ModelFallbacks, cfg.ModelFallbackScope)
 	// 模型目录写盘缓存：一次加锁恢复账户池与 Client 的目录与权益（含 Pro/Ultra 的权益头），启动时不发目录请求即可预热，
 	// 后台只低速刷新缺失与过期的账户（见 catalog_cache.go、catalog_sync.go）。要在账户目录扫描与新账户处理开始之前
@@ -440,6 +442,8 @@ type accountWorkerManager struct {
 	refresher *authRuntimeRefresher
 	// launch 启动单个账户的 WAA Worker，为空时使用 newWAAWorker（测试替换为不启动浏览器的实现）
 	launch func(context.Context, string, camoufoxnative.Options) (*aistudio.NativeWorker, error)
+	// ensureHook 只给测试：每次 ensureWorker 开始时（第一步之前）以账户 ID 调用，测试据此数冷启动的尝试或在那一刻改变状态；生产为 nil
+	ensureHook func(accountID string)
 	// coldStartGate 为冷启动闸门（出口限流期间按路径放行，见 egress_guard.go）；nil 时不限
 	coldStartGate atomic.Pointer[coldStartGateFunc]
 	// parked 为停放的疑似账户与各自的原判定（需要登录记录里种类为停放的疑似的，见 auth_required.go）：冷启动与选号路径排在最后
@@ -650,11 +654,21 @@ func newAccountWorkerManager(
 // 它由正在排队的请求发起，冷启动名额按按需启动计（不加 withBackgroundStartup）
 // 返回的通道在这次扩容结束（就绪、失败或被取消）时关闭，发起扩容的选号据此只等自己这一个，不再连着扩容别的账户
 func (manager *accountWorkerManager) expandInBackground(accountID string, modelID string) <-chan struct{} {
+	return manager.expandInBackgroundThen(accountID, modelID, nil)
+}
+
+// expandInBackgroundThen 与 expandInBackground 相同，另在这次扩容结束、关闭返回的通道之前调用 then(err)（就绪为 nil；其余为 ensureWorker 的错误，
+// 包括不写日志的那几种）；then 为 nil 时与 expandInBackground 完全相同。额度试探（见 quota_probe.go）据此给后台扩容占着的名额记下 Worker
+// 就绪的时刻，或在扩容没有启动 Worker 时放开名额
+func (manager *accountWorkerManager) expandInBackgroundThen(accountID string, modelID string, then func(error)) <-chan struct{} {
 	ctx := withWorkerStartSource(manager.backgroundContext(), workerStartExpand)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		_, err := manager.ensureWorker(ctx, accountID, modelID, false)
+		if then != nil {
+			then(err)
+		}
 		// 固定分配下固定端口暂停使用是预期中的拒绝（不换端口、等恢复），与预热、替补同样按跳过处理：暂停已写在端口那一行，
 		// 名额到手后才被拒的另写过“WAA Worker 不启动”
 		if err == nil || ctx.Err() != nil || errors.Is(err, errAccountWorkerOpening) ||
@@ -1903,6 +1917,9 @@ func (manager *accountWorkerManager) ensureWorker(
 	modelID string,
 	waitForOpening bool,
 ) (aistudio.ProtectedPreparer, error) {
+	if manager.ensureHook != nil {
+		manager.ensureHook(accountID)
+	}
 	bootstrapModel, err := manager.pool.BootstrapModel(accountID)
 	if err != nil {
 		return nil, err
@@ -3199,6 +3216,10 @@ type trackedService struct {
 	// （测试直接构造的实例在第一次使用时建立）。零值设置即关闭（OVERLOAD_RETRY 与 OVERLOAD_PAUSE 都为 0），与旧版相同
 	overload     *overloadGuard
 	overloadOnce sync.Once
+	// quotaProbe 为额度试探（冷启动学习期，QUOTA_PROBE_LIMIT，见 quota_probe.go），进程内、不持久化；经 quotaProbeGuard 读取
+	// （测试直接构造的实例在第一次使用时建立）。上限为 0 即关闭，与旧版相同
+	quotaProbe     *quotaProbeGuard
+	quotaProbeOnce sync.Once
 	// quota 学习各模型 Build 与 Playground 是否共用每日额度，结论跨重启保存
 	quota *quotaSharing
 	// tierRuleNotes 记下已写进运行日志的权益规则提示（见 tier_rules.go），同样的内容不重复写
@@ -3314,6 +3335,7 @@ func newTrackedService(
 	tracked.catalogSync = newCatalogSyncer(tracked)
 	tracked.buildPause = newBuildPauseTracker(pool, requests)
 	tracked.overload = newOverloadGuard(lifecycle, pool, requests)
+	tracked.quotaProbe = newQuotaProbeGuard(workers.notifySchedulingIfAny)
 	// 冷却淘汰成功后立即补齐预热，不等 keepWarm 的下一个周期；是否在运行由 prewarmIfRunning 判断。
 	// 替补只在生成服务运行时启动，排空超时按请求超时与总时长上限计算（见 worker_drain.go）
 	if workers != nil {
@@ -4365,6 +4387,8 @@ func (service *trackedService) acquireLease(
 	warmOnly := coldStartBlocked(ctx)
 	// 生成请求的选号带排队进度（见 queue_progress.go）：排队满宽限后写明原因，请求在排队中结束时错误带上最后的原因；没有时不写
 	progress := leaseWaitProgressFromContext(ctx)
+	// probe 为这次生成运行的额度试探状态（见下面的 gated），wait 里登记被拒的一轮的等待
+	probe := quotaProbeRunFrom(ctx)
 	var waiter *dispatchWaiter
 	// 选号结束时把这次排队的时间计入已等待：之后上游处理与退避的时间不算排队（见 queue_progress.go）
 	defer func() {
@@ -4390,11 +4414,17 @@ func (service *trackedService) acquireLease(
 		}
 		if waiter == nil {
 			waiter = service.workers.dispatch.joinAt(dispatchKey(selection), dispatchOrderFromContext(ctx))
-		} else if len(selection.ExcludedAccountIDs) > 0 {
+		} else if len(selection.ExcludedAccountIDs) > 0 && probe.forwards(waiter) {
 			// 排除列表不进队列键，换号重试的请求与同模型的请求同队：复查后仍要等待时把唤醒交给下一个请求，
-			// 不让排除了刚空出槽位的账户的队首挡住后面能用它的请求
+			// 不让排除了刚空出槽位的账户的队首挡住后面能用它的请求。
+			// 额度试探：本轮键在学习期或刹车中时只交调度系统的唤醒（账号、Worker 或排队的变化，见 quotaProbeRun.forwards），不论本轮是否被拒：
+			// 空出的账号照常传到第一个用得上的请求；额度试探唤醒登记的等待者（空出名额的接力、状态变化时唤醒登记的）与每秒复查不沿队列传，
+			// 否则每次空出名额都会唤醒一串同一个键、多半同样被拒的请求，其中刚放开名额的选号再领、再放开
 			service.workers.dispatch.passOn(waiter)
 		}
+		// 额度试探：交来、本轮没有用上的空出名额交给下一个登记的；本轮被拒（试探进行中、暂停中，或后台扩容的名额被占着）时登记这次等待，
+		// 这个键空出名额时按到达先后唤醒、状态变化时唤醒（见 quotaProbeRun.park）
+		probe.park(waiter)
 		// 只有因出口令牌桶已满的排队算“出口限速”排队（判定器据此判断限速是否起作用、状态里的排队数）
 		if reason == waitReasonEgress && egressBucketWait {
 			if egressLeave == nil {
@@ -4457,10 +4487,19 @@ func (service *trackedService) acquireLease(
 	// 补充池（EXTRA_POOL，见 extra_select.go）：这次选号的借用状态；不借用的选号（不等待、固定账户或资源、限定集合、Build 试探等）
 	// 与补充池关闭时为 nil 或这一轮不生效，下面的插入点（I1–I6）都是空操作
 	ext := service.extraRunFor(ctx, selection, immediate, fixedAccount, failedWorkers)
+	// 额度试探（QUOTA_PROBE_LIMIT，见 quota_probe.go）：probe 为这次生成运行的额度试探状态（功能关闭、数据路径与不经 generateForModel 的选号为 nil，
+	// 下面的调用都不做任何事）；gated 为这次选号受限（排查、指定账号、固定账号的重放、补充池的重放与输入超限的重试不受限）。
+	// 键在学习期或暂停中时，为该模型冷启动（现场冷启动、选号发起的后台扩容）之前先过闸门；这次选号领到、还没用上的名额在选号结束时放开。
+	// 被拒的一轮的等待登记在额度试探上（wait 里的 probe.park），名额空出时只唤醒这些登记的选号，每轮开始时撤掉；
+	// 键在学习期或刹车中的一轮，wait 只把调度系统的唤醒转交给同队的下一个（probe.forwards），以拒绝结束时同样交下去（拒绝块 D 的 refuse）
+	gated := probe.gates(ctx, selection, fixedAccount)
+	probe.beginSelection()
+	defer probe.endSelection("选号结束")
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, progress.queueEnded(err)
 		}
+		probe.beginRound()
 		// 首轮预热状态在已就绪 Worker 的快照之前读（见 firstWarmSnapshotNow），下面判断要不要等首轮预热时用它
 		firstWarmPending := service.workers.firstWarmSnapshotNow()
 		warm := service.workers.ReadyWarmAccountIDs()
@@ -4568,6 +4607,10 @@ func (service *trackedService) acquireLease(
 		}
 		ext.annotate(&snapshot)
 		warmCandidates := len(warmAvailable) + len(groups.WarmBusy)
+		// 额度试探：coldGuarded 为这次选号受限且键在学习期或刹车中（之后的冷启动先过闸门）；coldDeny 为本轮不让现场冷启动的判断
+		// （试探进行中或暂停中，零值为不拒绝），在下面主号池用尽之后（借用补充池之后）按它等结果或返回 429
+		coldGuarded := gated && probe.engaged()
+		var coldDeny quotaProbeDecision
 		// 补覆盖：驻留里没有能服务该模型的热 Worker（诊断里 pro 的热空闲为 0，或驻留账号对该模型额度都已用完），不是判定期间 10 秒短冷却
 		// 造成的，又没有未受限出口的备用账户时，把剔除的备用账户里按偏好排第一的放回去，按补覆盖启动（冷启动闸门另有每分钟配额，
 		// 同模型同时只启动一个）。只用已启动 Worker 与不等待的选号不放回；能服务该模型的账户正在启动时先等它
@@ -4614,9 +4657,24 @@ func (service *trackedService) acquireLease(
 				default:
 				}
 			}
+			// 额度试探暂停中：不为该模型后台扩容，按暂停返回 429（Retry-After 为剩余暂停时间，不是 5s）；有 Worker 正在启动时照常返回
+			// 没有已启动的 Worker（客户端稍后重试时它多半已就绪）。本轮读热 Worker 快照之后备用账号的 Worker 刚好启动完成（不再在启动中，
+			// 也还不在快照里）时重新选号，它按热 Worker 服务（同下面不让冷启动时的暂停）
+			if coldGuarded && len(groups.StandbyReady) > 0 && !opening {
+				if decision := probe.peek(); decision.verdict == quotaProbePaused {
+					if len(intersectAccountIDs(groups.StandbyReady, service.workers.ReadyWarmAccountIDs())) > 0 {
+						continue
+					}
+					probe.noteDenied(decision)
+					return nil, probe.pausedError(selection, groups.EarliestCooldown)
+				}
+			}
 			if len(groups.StandbyReady) > 0 && !fixedAccount && expanding == nil {
 				if accountID := capacity.expandable(groups.StandbyReady); accountID != "" {
-					service.workers.expandInBackground(accountID, selection.ModelID)
+					// 学习期内后台扩容同样是冷启动：领到名额才扩容（扩容出来的账号第一次被这个键用上时就是试探）
+					if ok, done := probe.expansion(coldGuarded, accountID); ok {
+						service.workers.expandInBackgroundThen(accountID, selection.ModelID, done)
+					}
 				}
 			}
 			return nil, &noImmediateLeaseError{reason: primaryQuotaReasonNoWarm}
@@ -4634,10 +4692,18 @@ func (service *trackedService) acquireLease(
 			}
 			continue
 		}
+		// 额度试探：没有热候选、只能现场冷启动备用账号，键又在试探进行中或暂停中：本轮不冷启动（下面不回收、不提升），
+		// 借用补充池之后按 coldDeny 等结果或返回 429
+		if coldGuarded && !immediate && !warmOnly && warmCandidates == 0 && len(groups.StandbyReady) > 0 {
+			if decision := probe.peek(); decision.denied() {
+				coldDeny = decision
+			}
+		}
 		// 没有热 Worker 能服务该模型、备用账户所在的分区又已满，而分区里有对该模型是死槽位的空闲 Worker
 		// （账号长时间冷却，见 worker_retire.go）时，先现场回收一个再重新选号：不等冷却轮换，也不先冷启动替代 Worker
-		// 再等旧 Worker 让位；每轮最多回收一个。还有热 Worker 在忙时不在请求路径上关闭浏览器，交给后台扩容与冷却登记处理
-		if len(groups.StandbyReady) > 0 && warmCandidates == 0 && !fixedAccount && !immediate && !warmOnly {
+		// 再等旧 Worker 让位；每轮最多回收一个。还有热 Worker 在忙时不在请求路径上关闭浏览器，交给后台扩容与冷却登记处理。
+		// 额度试探不让这次冷启动时不回收
+		if len(groups.StandbyReady) > 0 && warmCandidates == 0 && !fixedAccount && !immediate && !warmOnly && !coldDeny.denied() {
 			if victim, partition := capacity.reclaimDead(ctx, groups.StandbyReady); victim != "" {
 				// 请求 ID 先取排队进度里的（主路由也有），否则取 /trace/ 排查记录的
 				if requestID := leaseRequestID(ctx); requestID != "" {
@@ -4663,11 +4729,14 @@ func (service *trackedService) acquireLease(
 				}
 			}
 			if accountID := capacity.expandable(groups.StandbyReady); accountID != "" {
-				expanding = service.workers.expandInBackground(accountID, selection.ModelID)
-				if err := wait(schedulingRecheck, waitReasonExpanding); err != nil {
-					return nil, err
+				// 额度试探：学习期内领到名额才扩容；名额被占着或暂停中不扩容，照常等忙碌的热 Worker 空出（下面的账号全部忙碌）
+				if ok, done := probe.expansion(coldGuarded, accountID); ok {
+					expanding = service.workers.expandInBackgroundThen(accountID, selection.ModelID, done)
+					if err := wait(schedulingRecheck, waitReasonExpanding); err != nil {
+						return nil, err
+					}
+					continue
 				}
-				continue
 			}
 		}
 		// 只用已启动 Worker 的选号：热 Worker 都忙、其中有每分钟请求已满的（最长要等一分钟才释放，不像并发忙碌很快空出），
@@ -4677,7 +4746,9 @@ func (service *trackedService) acquireLease(
 		if warmOnly && !fixedAccount && !immediate && expanding == nil && len(warmAvailable) == 0 && len(groups.WarmBusy) > 0 &&
 			groups.WarmRateLimited > 0 && len(groups.StandbyReady) > 0 {
 			if accountID := capacity.expandable(groups.StandbyReady); accountID != "" {
-				expanding = service.workers.expandInBackground(accountID, selection.ModelID)
+				if ok, done := probe.expansion(coldGuarded, accountID); ok {
+					expanding = service.workers.expandInBackgroundThen(accountID, selection.ModelID, done)
+				}
 			}
 		}
 		// 替换空闲 Worker 要等旧 Worker 让出，不等待的选号只在分区有空槽时现场启动；只用已启动 Worker 的选号从不现场启动
@@ -4685,17 +4756,38 @@ func (service *trackedService) acquireLease(
 		if !warmOnly {
 			promoteID = capacity.promotable(groups.StandbyReady, warmCandidates == 0 && !immediate)
 		}
+		// 额度试探：本轮已判定不冷启动时不提升；键在学习期或暂停到期时现场冷启动先领名额或试探票（领到的记为这次选号的 pending，
+		// 冷启动成功后绑定到账号）。热 Worker 都在忙的选号不现场冷启动（它的后台扩容已按名额处理），照常等热 Worker；
+		// 不等待的选号被拒时立即返回，其余的在上面判定之后名额恰好被抢走时同样按 coldDeny 处理
+		if coldDeny.denied() {
+			promoteID = ""
+		} else if coldGuarded && promoteID != "" {
+			if !immediate && warmCandidates > 0 {
+				promoteID = ""
+			} else if decision := probe.claim(); decision.denied() {
+				promoteID = ""
+				if immediate {
+					probe.noteDenied(decision)
+					return nil, &noImmediateLeaseError{reason: decision.reasonText()}
+				}
+				coldDeny = decision
+			}
+		}
 		if accountID := promoteID; accountID != "" {
 			candidate := selection
 			candidate.AccountID = accountID
 			lease, _, acquireErr := service.pool.TryAcquireFor(ctx, candidate)
 			if acquireErr != nil {
 				if errors.Is(acquireErr, aistudio.ErrAccountNotFound) && !fixedAccount {
+					probe.dropPending("账号已移除")
 					continue
 				}
 				return nil, acquireErr
 			}
 			if lease == nil {
+				// 放开名额不广播，只按到达先后唤醒一个被额度试探挡下、登记了等待的选号；这次选号本轮领到了名额、没有登记，不会被自己唤醒，
+				// 照常等调度唤醒或每秒复查
+				probe.dropPending("账号忙碌")
 				if err := wait(schedulingRecheck, "账号忙碌"); err != nil {
 					return nil, err
 				}
@@ -4716,7 +4808,16 @@ func (service *trackedService) acquireLease(
 				// 租约在 Worker 启动之前取得，出口是账户当时的默认出口；IP 池静态 IP 下 Worker 另分端口，绑定随之重挂：
 				// 租约跟到实际出口（预占一起搬过去），这次尝试的结果、预占与发送都记在请求实际发出的端口上
 				lease.RebindEgress()
+				// 额度试探：记下冷启动的账号（不论有没有领名额，它的第一次尝试都计入连续失败），领到的名额绑定到它
+				probe.promoted(accountID)
 				return lease, nil
+			}
+			// 冷启动没有成功（不论什么错误、有没有启动浏览器）：这次领到的名额没有额度证据，先放开（下面各分支可能等待、重试或返回）。
+			// 放开不广播（不关闭调度信号），只按到达先后唤醒一个被额度试探挡下、登记了等待的选号：下面等 workersChanged 或调度唤醒的
+			// 这次选号只在 Worker 状态真的变了（ensureWorker 登记过启动、结束时 finishOpening 发的信号，与 P2 之前相同）或每秒复查时醒来
+			if probe.holdsSlot() {
+				// 原因只在真有名额要放开时拼（功能关闭或没有领名额时不做字符串运算）
+				probe.dropPending("冷启动失败：" + quotaProbeReasonText(promoteErr))
 			}
 			if releaseErr := lease.Release(); releaseErr != nil {
 				return nil, errors.Join(promoteErr, releaseErr)
@@ -4766,6 +4867,56 @@ func (service *trackedService) acquireLease(
 			return extLease, nil
 		}
 		ext.annotate(&snapshot)
+		// 额度试探不让这次冷启动（补充池已在上面照常借用与扩容）：
+		//   - Playground 优先的选号（降级判定、long-）立即返回，调用方去掉 Playground 优先、不限通道再选（Build 上空闲的热 Worker 照常服务）
+		//   - 补充池有忙碌的可借 Worker 或这次的扩容还没结束：照常等补充池
+		//   - 暂停中：有 Worker 正在启动时等它；期间已解除（成功、设置关闭）时重新选号；否则立即以暂停返回 429
+		//     （Retry-After 为剩余暂停时间，号池里有更早结束冷却的候选时取那个时刻）
+		//   - 试探进行中：等结果（计入排队上限，超限时按号池繁忙返回）；没有排队上限（其他模型 OTHER_QUEUE_WAIT=0）时立即返回 429
+		// 三个返回都经 refuse：P2 之前这一轮是现场冷启动，带排除列表的请求冷启动之前让出队列、把这次唤醒交给下一个（yieldQueue）。
+		// 以拒绝结束时同样把还没转交的调度系统唤醒交下去（只交调度系统的，与 wait 里的 forwards 相同）：不交时它不在队首就离开队列
+		// （leave 只在队首离开时唤醒下一个），这次唤醒就丢了，后面能用刚空出的账号的请求要等各自每秒一次的复查
+		if coldDeny.denied() {
+			probe.noteDenied(coldDeny)
+			refuse := func(err error) (*aistudio.AccountLease, error) {
+				if len(selection.ExcludedAccountIDs) > 0 {
+					service.workers.dispatch.passOnDispatched(waiter)
+				}
+				return nil, err
+			}
+			if selection.PlaygroundFirst {
+				return refuse(&noImmediateLeaseError{reason: coldDeny.reasonText()})
+			}
+			if extPending {
+				if err := wait(schedulingRecheck, extReason); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if coldDeny.verdict == quotaProbePaused {
+				if opening {
+					if err := wait(schedulingRecheck, "Worker 正在启动"); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				// 本轮读热 Worker 快照之后备用账号的 Worker 刚好启动完成（不再在启动中，也还不在快照里）：重新选号，它按热 Worker 服务
+				if len(intersectAccountIDs(groups.StandbyReady, service.workers.ReadyWarmAccountIDs())) > 0 {
+					continue
+				}
+				if decision := probe.peek(); !decision.denied() {
+					continue
+				}
+				return refuse(probe.pausedError(selection, groups.EarliestCooldown))
+			}
+			if budget == nil {
+				return refuse(probe.waitBusyError(selection))
+			}
+			if err := wait(schedulingRecheck, waitReasonQuotaProbe); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		// 热候选取租约时被其他请求抢先（分类时还有空位，TryAcquireFor 返回空）同样按账号全部忙碌等待，不落到下面的冷却判断。
 		// 没有空闲的热候选、其中有因出口令牌桶已满按忙碌分组的：按“出口限速”排队
 		busyReason := "账号全部忙碌"
@@ -5368,6 +5519,8 @@ func (service *trackedService) generateForModel(
 	forwarding := false
 	// overload 为这次运行的模型过载状态（见 overload_run.go，入口判断时建立）；功能关闭时为 nil，下面的调用都不做任何事
 	var overload *overloadRun
+	// probe 为这次运行的额度试探状态（见 quota_probe_run.go，选号之前建立）；功能关闭时为 nil，下面的调用都不做任何事
+	var probe *quotaProbeRun
 	defer func() {
 		value := recover()
 		if value == nil {
@@ -5382,6 +5535,8 @@ func (service *trackedService) generateForModel(
 		// 清理临时文件副本，按失败结束本请求，不让进程退出
 		err := service.recoveredPanic(request.ID, "service", "生成重试", value)
 		overload.settle("生成重试 panic")
+		// 额度试探：这次运行占着的名额立即放开（没有额度证据），不等兜底上限
+		probe.settle("生成重试 panic")
 		api.SetAccessLogError(requestCtx, err)
 		select {
 		case destination <- aistudio.Event{Kind: aistudio.EventError, Err: err}:
@@ -5627,6 +5782,17 @@ func (service *trackedService) generateForModel(
 	// 租约账号在发出前只是短暂冷却时不算额度失败（见 coolingDownLong），候选全部冷却时立即返回（failFast）。指定账号的请求不计数
 	policy := service.quotaPolicyFor(budget, unbound || fileBound || budget.failFastOnQuota())
 	failFast := policy.ultra
+	// 额度试探（QUOTA_PROBE_LIMIT，见 quota_probe.go）：按（请求号池，模型）记每日类额度失败与成功；学习期内为该模型冷启动的选号先过闸门
+	// （见 acquireLease）。排查请求与指定账号的请求不受限、观测照常；时间线写进请求进度与排查记录。功能关闭或模型为空时为 nil
+	// 功能关闭时不建运行，也不建写时间线的闭包（闭包会逃逸到堆上）
+	if guard := service.quotaProbeGuard(); guard.limitValue() > 0 {
+		probeRequestID := request.ID
+		probe = guard.begin(scope, modelID, request.ID, trace != nil || requestedAccountID != "",
+			func(level string, message string) {
+				trace.Note(message)
+				service.requests.logRequestProgress(probeRequestID, "service", level, message)
+			})
+	}
 	// meta 为构造额度不足错误的请求信息；accounts 在结束时按 tried 填
 	meta := quotaFailureMeta{modelID: modelID, pool: scope, startedAt: generationStartedAt}
 	// 流式请求：自己现场冷启动时推迟写出响应头，启动结束后才遇到的额度不足仍以 429 返回（见 holdStreamStart）
@@ -5647,10 +5813,11 @@ func (service *trackedService) generateForModel(
 		// 带其他模型的排队预算时同样如此，出口排队不计入那份预算
 		baseCtx = withEgressWaitBudget(baseCtx)
 	}
-	acquireCtx := withExtraPlan(withLeaseWaitProgress(withDispatchOrder(baseCtx), progress), borrowPlan)
+	acquireCtx := withQuotaProbeRun(withExtraPlan(withLeaseWaitProgress(withDispatchOrder(baseCtx), progress), borrowPlan), probe)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		budget.beginAttempt()
 		progress.beginAttempt()
+		probe.beginAttempt()
 		request.Contents = originalContents
 		selectionAccountID := requestedAccountID
 		recoveringAccount := recoveryAccountID != ""
@@ -5788,6 +5955,11 @@ func (service *trackedService) generateForModel(
 		if options, ok := replay.replayStart(); ok {
 			selectCtx = withExtraStart(selectCtx, options)
 		}
+		if inputLimitErr != nil {
+			// 输入超限后的再试（改走 Build、改用更高权益的账号）不受额度试探限制：一次性、只取立即可用的账号，目标账号的额度与这个键无关，
+			// 被拒时会按输入超限的 400 结束
+			selectCtx = withQuotaProbeBypass(selectCtx)
+		}
 		var nextLease *aistudio.AccountLease
 		var acquireErr error
 		// retrySelection 为不带试探的选择条件：同账号换通道等判断按它进行（试探只是这一次选号临时改走 Build）
@@ -5900,10 +6072,12 @@ func (service *trackedService) generateForModel(
 			maxAttempts++
 			continue
 		}
-		if acquireErr != nil && selection.PlaygroundFirst && requestCtx.Err() == nil && (playgroundUnavailable(acquireErr) || noWarmWorker(acquireErr)) {
+		if acquireErr != nil && selection.PlaygroundFirst && requestCtx.Err() == nil &&
+			(playgroundUnavailable(acquireErr) || noWarmWorker(acquireErr) || (probe != nil && quotaProbeDenied(acquireErr))) {
 			// 没有可用的 Playground 账号（不支持该模型或全部冷却）：退回其他通道（降级判定在 Build 通道按估算 + CountTokens 判定，
 			// long- 请求在 Build 上按普通请求处理、不续写）。只用已启动 Worker 的选号在 Playground 上没有热 Worker 时同样退回：
-			// 已启动的账号可能还能走 Build
+			// 已启动的账号可能还能走 Build。额度试探不让 Playground 上的冷启动（试探进行中或暂停中）时同样退回：Build 上空闲的热 Worker
+			// 照常服务，不受影响
 			trace.Note("Playground 优先（降级判定或 long- 自动续写）：Playground 通道没有可用账号（" + acquireErr.Error() + "），改为不限通道选号")
 			selection.PlaygroundFirst = false
 			nextLease, acquireErr = service.acquireWarmLease(selectCtx, selection)
@@ -5983,8 +6157,40 @@ func (service *trackedService) generateForModel(
 					break
 				}
 				// 排队超过上限（主用模型的排队上限、其他模型的 OTHER_QUEUE_WAIT 或出口排队上限）：立即按 429 结束，不换号、不复制文件、
-				// 不冷却、不退避，也不交给 MODEL_FALLBACKS
-				service.requests.logRequestProgress(request.ID, "service", "WARN", queueExceededMessage(capacityBusy, budget.primaryModel()))
+				// 不冷却、不退避，也不交给 MODEL_FALLBACKS。等额度试探结果超限（或没有排队上限时立即返回）除外：之后照常交给 MODEL_FALLBACKS
+				// （见 modelQuotaEnd），日志结尾随之不写“立即返回 429”
+				var message string
+				if capacityBusy.Reason == waitReasonQuotaProbe {
+					if budget == nil && capacityBusy.Elapsed <= 0 {
+						// 没有排队上限时立即返回的错误不经排队预算，总耗时在这里补上
+						capacityBusy.Elapsed = time.Since(generationStartedAt)
+					}
+					message = quotaProbeQueueMessage(capacityBusy, budget, quota.fallback)
+				} else {
+					message = queueExceededMessage(capacityBusy, budget.primaryModel())
+				}
+				service.requests.logRequestProgress(request.ID, "service", "WARN", message)
+				err = acquireErr
+				break
+			}
+			// 额度试探暂停中、需要冷启动（不为该模型冷启动，立即返回 429，Retry-After 为剩余暂停时间）：没等到关闭失败 Worker 就换走的原账号
+			// 先回去等它恢复后重放（固定账号的重放不受额度试探限制）；否则补上本请求的额度失败次数、尝试账号与总耗时结束，之后照常交给 MODEL_FALLBACKS
+			// 只有额度试探的运行存在时才可能是这个错误（功能关闭时不做这次 errors.As）
+			var probePaused *aistudio.PrimaryQuotaError
+			if probe != nil && errors.As(acquireErr, &probePaused) && probePaused.Kind == aistudio.QuotaFailProbePause {
+				if keepImageDenied {
+					keepImageDeniedEnd(progressReason(acquireErr))
+					break
+				}
+				if replay, ended := returnToDeferred("换号需要冷启动，额度试探暂停中", acquireErr); replay {
+					continue
+				} else if ended {
+					break
+				}
+				probePaused.QuotaHits, probePaused.RateHits, probePaused.Accounts = quota.daily, quota.rate, len(tried)
+				probePaused.Elapsed, probePaused.Cause = time.Since(generationStartedAt), quota.lastErr
+				service.requests.logRequestProgress(request.ID, "service", "WARN",
+					quotaProbePausedMessage(probePaused, probe.lastDecision, quota.fallback))
 				err = acquireErr
 				break
 			}
@@ -6132,6 +6338,9 @@ func (service *trackedService) generateForModel(
 		// PoolScopeExtra 下，不污染路由号池。发送时 Worker 不在了要重开：按留存口径计入补充池，已不是成员时本路由的账户按家分区重开，
 		// 跨号池的返回 errExtraMemberGone（可重试，换号）
 		borrowed := borrowPlan.borrowed(lease)
+		// 额度试探：这次尝试是不是冷启动（这次选号现场冷启动的账号，或后台扩容为这个键占着名额的账号第一次被用上），占着名额时就是试探；
+		// 借自补充池的租约不算，观测也不记
+		probe.bind(lease, borrowed)
 		cross := borrowPlan.noteAttempt(request.AccountID, borrowed)
 		api.SetAccessLogExtra(requestCtx, borrowed)
 		service.requests.markExtra(request.ID, borrowed)
@@ -6469,6 +6678,8 @@ func (service *trackedService) generateForModel(
 			}
 			// 模型过载：计入成功，该分区在刹车中即解除（试探成功、进行中的请求成功或排查请求成功）
 			overload.succeeded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt))
+			// 额度试探：该键任何一次成功（借自补充池的除外）立即退出学习期、解除暂停，占着的名额以成功出结论
+			probe.succeeded()
 		}
 		// 首事件前期限在这次尝试中到期：记下停在哪一步，写进最终错误（见 startDeadlineError）
 		if err != nil && startCutWhere == "" && phase.startExpired() &&
@@ -6745,6 +6956,10 @@ func (service *trackedService) generateForModel(
 			if policy.counted {
 				class := policy.classOf(cooldown, now)
 				quota.record(class, request.AccountID, err, cooldown.Until)
+				if class == primaryQuotaDaily {
+					// 额度试探：每日类额度失败（冷启动的尝试计入连续失败，可能进入或延长暂停；其余进入或刷新学习期）
+					probe.daily()
+				}
 				if class == primaryQuotaRate {
 					quota.egress, quota.egressKey = verdict, egressKey
 				}
@@ -6794,6 +7009,9 @@ func (service *trackedService) generateForModel(
 			warmOnlyNext = true
 		}
 		sameAccountQuotaNext = quotaFailure && quotaSameAccount
+		// 额度试探：这次尝试结束，没有出结论的名额放开（限流类 429、码 14、5xx、超时、发出前已冷却等都没有每日额度证据）；
+		// 模型过载的观测照常在下面记
+		probe.endAttempt(attemptErr)
 		// 同一账号在短时间内对多个模型连续返回 403 无权限：自动暂停一段时间，不再参与调度。与单模型 403 一样只按本次尝试本身的错误判断：
 		// 删除临时 Drive 副本时 DriveDelete 返回的 403 与模型权限无关，不计入（原先按并入清理错误后的 err，几次清理 403 就可能暂停正常账号）；
 		// 带图 Interaction 请求的 403 与账户无关，不计入
@@ -7273,6 +7491,10 @@ func (service *trackedService) generateForModel(
 			// 试探请求改用其他模型：源模型这边没有过载证据就结束（额度不足等），解除刹车、不翻倍；撤销本运行对响应头的扣住，目标模型按自己的等待
 			overload.settle(overloadSettleWhy(err) + "，改用其他模型")
 			overload.unpin()
+			// 额度试探：源模型这次运行没有出结论的名额放开（目标模型另有自己的键）；原因只在真有名额要放开时求
+			if probe.holdsSlot() {
+				probe.settle(quotaProbeSettleWhy(err) + "，改用其他模型")
+			}
 			service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, *next, resourceID, destination, diag, run)
 			return
 		}
@@ -7291,6 +7513,9 @@ func (service *trackedService) generateForModel(
 		// 试探请求以没有过载证据的错误结束（额度不足、全部冷却、号池繁忙、取消等）：解除刹车、不翻倍；以错误结束时不撤销扣住。原因按这次运行
 		// 自己的结束错误（改用其他模型的目标领了试探票时，不写成源模型的错误）
 		overload.settle(overloadSettleWhy(runErr))
+		if probe.holdsSlot() {
+			probe.settle(quotaProbeSettleWhy(runErr))
+		}
 		if activity != nil {
 			api.SetAccessLogUpstreamBytes(requestCtx, activity.bytes.Load())
 		}
@@ -7306,6 +7531,7 @@ func (service *trackedService) generateForModel(
 	}
 	// 试探票在票所属分区以外成功（多分区号池）时同样没有过载证据：解除，不翻倍
 	overload.settle(overloadSettleWhy(nil))
+	probe.settle("请求成功")
 	forwarding = true
 	if diag != nil {
 		diag.regenerations, diag.regenerationsBefore = regenerations, regenerationsBefore

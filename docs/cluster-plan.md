@@ -133,10 +133,10 @@
 
 | 文件 | P1/P2/P3 的改动 | 集群改动 | 处理 |
 |---|---|---|---|
-| internal/app/runtime.go | P1：:4190、:4256、:5438、:5460；可能还有 :167 `setPrimaryModelSettings`。P2：:4482-4560、:6256、:6542 | **不改**。入口守卫放在 lifecycle.go 的装配前预处理（N9） | 不会冲突 |
+| internal/app/runtime.go | P1：:4190、:4256、:5438、:5460；可能还有 :167 `setPrimaryModelSettings`。P2（已合入）：`acquireLease` 的冷启动选号（G0～G2、三处后台扩容 W1～W3、拒绝块 D）、`generateForModel` 的 H0～H8（`begin`、`bind`、`succeeded`、`daily`、`endAttempt`、`settle`）、`expandInBackgroundThen`、`trackedService.quotaProbe` 字段与 `newTrackedService`、`newRuntime` 各一行 | **不改**。入口守卫放在 lifecycle.go 的装配前预处理（N9） | 不会冲突 |
 | internal/app/primary_models.go | P1 核心 | **不改** | 不会冲突 |
 | internal/app/quota_probe.go（新） | P2 | 只读。C4 在集群自己的文件里读它的暂停状态（同包可访问） | C4 排在 P2 之后 |
-| internal/app/extra_select.go | P2 :658-663 | 不改 | 不会冲突 |
+| internal/app/extra_select.go | P2 不改（补充池的借用与扩容不受额度试探限制，拒绝块在 I5 之后） | 不改 | 不会冲突 |
 | internal/app/primary_supply.go | P3 可能在状态里加试探信息 | C4 只调用 `computePrimarySupply`，不改它 | C4 排在 P3 之后，以防函数签名变了 |
 | internal/config/config.go | P1、P2 各加一个键（configKeys、结构体、Load、save、校验、JSON） | C2/C3/C4 各加 `CLUSTER_*` 键 | 集群的解析放进新文件 internal/config/cluster.go；config.go 里只加最少的挂接行，键追加在 `configKeys` 末尾。**C2 起在 P1～P3 合入后再做** |
 | internal/app/admin.go `UpdateRuntimeConfig` | P1、P2 加字段，很可能也加“没写过就不写”的 unset 逻辑 | C2 加 keep/unset（N4），以及节点模式下拒绝改节点专属键 | **高冲突**：在 P1～P3 合入后再做 |
@@ -1032,7 +1032,7 @@ func ScaleWorkerLimits(controller config.Config, capacity int, override int) map
    - 近期模型在 lifecycle.go 的 `RecordAccessLog` 里顺手记下；
    - `servable = warm + standby > 0`；冷却状态未知的账户算能服务；
    - `next_ready_at` 取冷却候选里最早到期的时间；
-   - **P2 合入后**：试探暂停期内、而且没有已启动且不冷却的 Worker 时，算 `servable=false`，reason 为 `probe_paused`，`next_ready_at` 为暂停结束时刻（与节点自己“立即 429”的判断同源）。
+   - **P2 合入后**：试探暂停期内、而且没有已启动且不冷却的 Worker 时，算 `servable=false`，reason 为 `probe_paused`，`next_ready_at` 为暂停结束时刻（与节点自己“立即 429”的判断同源）。P2 的键是（请求号池，模型），不是账号的家分区：节点按自己的号池（默认地址、`/pro`、`/ultra`）换算成 P2 的键，读 `service.quotaProbe.gate.Snapshot()`（只读，同包可访问；状态 `paused` 的 `until` 为暂停结束）。
 6. **亲和**（批 1a 还没有 trailer 回填）：
    - 资源类 ID（response、文件、视频、operation、媒体名）先查主控的 LRU 缓存（10 万条，按类型设 TTL）；
    - 没命中时并行问各节点 `POST /internal/cluster/v1/owner`，写进缓存；

@@ -646,7 +646,8 @@ const (
 	LimitReasonLocalQueue = "local_queue"
 	// LimitReasonLocalCooling 为本地冷却：候选账户全部冷却，或租约账户在发出前进入冷却
 	LimitReasonLocalCooling = "local_cooling"
-	// LimitReasonUpstreamQuota 为上游额度或限流 429（含换号重试已达上限）
+	// LimitReasonUpstreamQuota 为上游额度或限流 429（含换号重试已达上限；含额度试探暂停中：按上游每日额度证据在本地拒绝、
+	// 没有为该请求冷启动，见 app/quota_probe.go）
 	LimitReasonUpstreamQuota = "upstream_quota"
 	// LimitReasonEgressLimited 为出口限流：出口限速排队超限，所在出口正在限流、换号已达上限，或要冷启动的 Worker 被出口闸门暂停
 	LimitReasonEgressLimited = "egress_limited"

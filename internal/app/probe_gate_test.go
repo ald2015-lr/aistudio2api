@@ -638,3 +638,37 @@ func TestProbeGateIdleReleaseClearsLevel(t *testing.T) {
 		t.Fatalf("试探超时放开应保留级别 2：%d %v", level, ok)
 	}
 }
+
+// TestProbeGateMaxPause 暂停上限（maxPause，额度试探用）：base 2m、最高第 4 级、上限 30m 时依次为 2、4、8、16、30、30 分钟；
+// maxPause 为 0（过载刹车）时不设上限，第 3 级仍为 15s·2^3
+func TestProbeGateMaxPause(t *testing.T) {
+	harness := newGateHarness(t)
+	harness.setParams(func(params *gateParams) {
+		params.base, params.maxLevel, params.maxPause, params.levelHold = 2*time.Minute, 4, 30*time.Minute, 0
+	})
+	key := gateKey{partition: aistudio.PoolScopeNormal, model: "m"}
+	event, ok := harness.gate.Trip(key, 0)
+	if !ok || event.until.Sub(event.at) != 2*time.Minute {
+		t.Fatalf("第 0 级应暂停 2 分钟：%+v", event)
+	}
+	for _, want := range []time.Duration{4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 30 * time.Minute, 30 * time.Minute} {
+		ticket := harness.claim(key)
+		until, ok := harness.gate.ProbeFailed(ticket)
+		if !ok || until.Sub(harness.clock.Now()) != want {
+			t.Fatalf("试探失败应暂停 %s，实际 %s", want, until.Sub(harness.clock.Now()))
+		}
+	}
+	if level := harness.gate.Snapshot()[0].level; level != 4 {
+		t.Fatalf("级别不超过 maxLevel：%d", level)
+	}
+	if got := gatePauseFor(gateParams{base: 2 * time.Minute, maxPause: 30 * time.Minute}, 10); got != 30*time.Minute {
+		t.Fatalf("级别再高也不超过 maxPause：%s", got)
+	}
+	overload := defaultGateTestParams()
+	if overload.maxPause != 0 || gatePauseFor(overload, 3) != 120*time.Second {
+		t.Fatalf("过载刹车不设上限：第 3 级 = %s", gatePauseFor(overload, 3))
+	}
+	if gatePauseFor(gateParams{base: 15 * time.Second, maxPause: -time.Second}, 3) != 120*time.Second {
+		t.Fatal("maxPause 不大于 0 时不设上限")
+	}
+}

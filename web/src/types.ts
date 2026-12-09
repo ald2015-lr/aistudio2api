@@ -1228,13 +1228,18 @@ export interface ServiceConfig {
   ultra_primary_models?: string[]
   ultra_primary_queue_wait?: string
   // other_queue_wait 为不在上面两份列表里的模型（其他模型）因容量原因排队的上限（OTHER_QUEUE_WAIT，默认 30s），超过即返回 429；
-  // 0s 表示关闭（一直排到请求超时，与 primary_queue_wait 的 0s“不排队”不同），不能超过请求超时，保存后立即生效。旧版服务端不返回这个字段
+  // 0s 表示关闭（一直排到请求超时，额度试探进行中、需要冷启动的请求除外：立即返回 429；与 primary_queue_wait 的 0s“不排队”不同），
+  // 不能超过请求超时，保存后立即生效。旧版服务端不返回这个字段
   other_queue_wait?: string
   // overload_retry 为模型过载（上游 503、协议错误码 14）后最多再换的账号数（OVERLOAD_RETRY，0 到 4，默认 1；0 表示不收紧、照旧换号），
   // overload_pause 为模型过载刹车的起始暂停（OVERLOAD_PAUSE，默认 15s；0s 表示不刹车，否则 5s 到 5m，试探失败翻倍、最长 8 倍）；
   // 都保存后立即生效，两项都为 0 时与没有这项功能时相同。旧版服务端不返回这两个字段
   overload_retry?: number
   overload_pause?: string
+  // quota_probe_limit 为额度试探（冷启动学习期）每个号池每个模型同时最多几个冷启动试探（QUOTA_PROBE_LIMIT，0 到 4，默认 1；0 表示关闭，
+  // 与没有这项功能时相同）：某个模型最近 10 分钟内每日额度用完、之后没有成功时，为它冷启动的账号先作为试探，接连每日额度用完时暂停冷启动。
+  // 保存后立即生效。旧版服务端不返回这个字段
+  quota_probe_limit?: number
   // model_fallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规则 源模型=目标1|目标2，逗号分隔，空字符串表示没有规则），
   // model_fallback_scope 为生效范围（MODEL_FALLBACK_SCOPE：ultra 只对 /ultra 请求、all 普通路径、/pro 与 /ultra、off 关闭）；都保存后立即生效。
   // 服务端总是返回这两个字段，因此这里不是可选字段

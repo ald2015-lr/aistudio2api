@@ -13,10 +13,10 @@ import (
 
 // 通用试探闸门：按键暂停新请求，暂停到期后只放一个请求试探，按试探结果解除或翻倍延长。
 //
-// 模型过载刹车（见 overload_guard.go）用一个实例，以后的额度 P2 冷启动闸门另用一个实例，两个实例的状态互不影响；多服务器（C4）以后只读
-// Snapshot。键的含义、什么时候 Trip、谁领试探票、什么算失败与成功都由使用方决定，闸门只管状态机：
-//   - Trip：进入暂停（已在刹车中时不变），暂停时长为 base·2^级别（级别不超过 maxLevel），级别由调用方给出（解除后 levelHold 内再次成立时
-//     沿用上一段的级别，见 LastRelease）
+// 模型过载刹车（见 overload_guard.go）用一个实例，额度试探（P2，见 quota_probe.go：冷启动学习期，键为（请求号池，模型））另用一个实例，
+// 两个实例的状态与锁互不影响；多服务器（C4）以后只读 Snapshot。键的含义、什么时候 Trip、谁领试探票、什么算失败与成功都由使用方决定，闸门只管状态机：
+//   - Trip：进入暂停（已在刹车中时不变），暂停时长为 base·2^级别（级别不超过 maxLevel，maxPause 大于 0 时另不超过它），级别由调用方给出
+//     （解除后 levelHold 内再次成立时沿用上一段的级别，见 LastRelease）
 //   - 暂停未到期时新请求被拒绝；到期后第一个请求领到试探票（AdmitAny），试探进行中其余请求被拒绝（建议 probeRetry 后重试）
 //   - 试探在第一个证据处出结论：失败（ProbeFailed）级别 +1、重新暂停；该键任何一次成功（Succeeded，不限试探）立即解除；试探请求结束时
 //     没有任何证据（ProbeInconclusive）同样解除、不翻倍：没有失败的证据就不该继续拒绝，交回原路径处理（额度不足、全部冷却、号池繁忙、
@@ -34,7 +34,7 @@ import (
 // 按新值）：关闭闸门的一方先把 base 改为 0 再 ClearAll，之后取到锁的 Trip 一定读到 0，不会在 ClearAll 之后又建立一段暂停。params 回调因此
 // 不得调用闸门的方法，也不得取会与闸门相互等待的锁
 
-// gateKey 为闸门的键：过载刹车为（租约账号的家分区，模型）
+// gateKey 为闸门的键：过载刹车为（租约账号的家分区，模型）；额度试探为（请求号池，模型）
 type gateKey struct {
 	partition aistudio.PoolScope
 	model     string
@@ -46,6 +46,8 @@ type gateParams struct {
 	base time.Duration
 	// maxLevel 为最高级别（最长暂停 base·2^maxLevel）
 	maxLevel int
+	// maxPause 为暂停时长的上限（base·2^级别超过它时按它）；不大于 0 时不设上限
+	maxPause time.Duration
 	// hardCap 为试探的兜底上限：自 max(暂停到期, 认领) 起这么久没有结论即解除；不大于 0 时不设上限
 	hardCap time.Duration
 	// levelHold 为解除后保留级别的时长（LastRelease 在这段时间内返回上一段的级别）
@@ -174,9 +176,13 @@ func newProbeGate(name string, params func() gateParams, now func() time.Time, n
 	return &probeGate{name: name, params: params, now: now, notify: notify, entries: make(map[gateKey]*gateEntry)}
 }
 
-// gatePauseFor 返回第 level 级的暂停时长 base·2^level
+// gatePauseFor 返回第 level 级的暂停时长 base·2^level（maxPause 大于 0 时不超过它）
 func gatePauseFor(params gateParams, level int) time.Duration {
-	return params.base << max(level, 0)
+	pause := params.base << max(level, 0)
+	if params.maxPause > 0 && pause > params.maxPause {
+		return params.maxPause
+	}
+	return pause
 }
 
 // gateLevelCap 返回级别上限（不小于 0）

@@ -17,11 +17,15 @@ type dispatchQueue struct {
 	queues map[string][]*dispatchWaiter
 }
 
-// dispatchWaiter 表示一个等待账户槽位的请求；order 为请求的到达序号，队列按它从小到大排列
+// dispatchWaiter 表示一个等待账户槽位的请求；order 为请求的到达序号，队列按它从小到大排列。
+// dispatched 为调度系统（账户池或 Worker 状态变化的 wakeHeads、排队变化的 joinAt 与 leave、转交的 passOn）唤醒过它、还没被取走
+// （见 notify、takeDispatched）；额度试探（quota_probe.go）唤醒登记的等待者（空出名额的接力、状态变化）只经 signal，不置位。
+// 额度试探的状态变化另经 wakeHeads 广播（notifySchedulingIfAny），那一次与账户池的变化一样置位
 type dispatchWaiter struct {
-	key   string
-	order uint64
-	wake  chan struct{}
+	key        string
+	order      uint64
+	wake       chan struct{}
+	dispatched atomic.Bool
 }
 
 // dispatchOrders 为请求的到达序号：generateWithRetry 在第一次选号前取一个，换号重试共用，重新排队时按它插回原来的位置
@@ -79,7 +83,7 @@ func (queue *dispatchQueue) joinAt(key string, order uint64) *dispatchWaiter {
 	}
 	waiters = slices.Insert(waiters, index, waiter)
 	queue.queues[key] = waiters
-	waiters[0].signal()
+	waiters[0].notify()
 	return waiter
 }
 
@@ -102,7 +106,7 @@ func (queue *dispatchQueue) leave(waiter *dispatchWaiter) {
 	}
 	queue.queues[waiter.key] = waiters
 	if index == 0 {
-		waiters[0].signal()
+		waiters[0].notify()
 	}
 }
 
@@ -116,7 +120,15 @@ func (queue *dispatchQueue) passOn(waiter *dispatchWaiter) {
 	defer queue.mu.Unlock()
 	waiters := queue.queues[waiter.key]
 	if index := slices.Index(waiters, waiter); index >= 0 && index+1 < len(waiters) {
-		waiters[index+1].signal()
+		waiters[index+1].notify()
+	}
+}
+
+// passOnDispatched 在 waiter 上次取走记录之后被调度系统唤醒过时（takeDispatched，记录随之取走）把唤醒交给同队的下一个（passOn）。
+// 额度试探受限的选号以额度试探的拒绝结束、离开队列之前调用（见 runtime.go 的拒绝块 D）
+func (queue *dispatchQueue) passOnDispatched(waiter *dispatchWaiter) {
+	if waiter != nil && waiter.takeDispatched() {
+		queue.passOn(waiter)
 	}
 }
 
@@ -137,10 +149,23 @@ func (queue *dispatchQueue) wakeHeads() {
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 	for _, waiters := range queue.queues {
-		waiters[0].signal()
+		waiters[0].notify()
 	}
 }
 
+// notify 为调度系统的唤醒：先记下来源（dispatched）再唤醒，等待者醒来时一定看得到这次的来源
+func (waiter *dispatchWaiter) notify() {
+	waiter.dispatched.Store(true)
+	waiter.signal()
+}
+
+// takeDispatched 返回上次取走之后调度系统是否唤醒过这个等待者，并清掉记录。额度试探受限的选号在等待时与以额度试探的拒绝结束时
+// 据此只把调度系统的唤醒交给同队的下一个（见 runtime.go 的 wait、quotaProbeRun.forwards 与 passOnDispatched）；不读时记录没有任何作用
+func (waiter *dispatchWaiter) takeDispatched() bool {
+	return waiter.dispatched.Swap(false)
+}
+
+// signal 只唤醒、不记来源（额度试探唤醒登记的等待者时直接调用，见 quota_probe.go 的 signalAll）
 func (waiter *dispatchWaiter) signal() {
 	select {
 	case waiter.wake <- struct{}{}:

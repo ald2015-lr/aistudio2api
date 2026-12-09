@@ -39,6 +39,10 @@ const (
 	defaultOverloadPause = 15 * time.Second
 	minOverloadPause     = 5 * time.Second
 	maxOverloadPause     = 5 * time.Minute
+	// defaultQuotaProbeLimit 为额度试探（冷启动学习期，QUOTA_PROBE_LIMIT，见 app/quota_probe.go）每个号池每个模型同时最多几个冷启动试探的默认值，
+	// maxQuotaProbeLimit 为它的上限（与 OVERLOAD_RETRY 相同）；0 表示关闭
+	defaultQuotaProbeLimit = 1
+	maxQuotaProbeLimit     = 4
 	// defaultUltraWarmWorkerLimit 与 defaultUltraMaxActiveWorkers 为 Ultra 分区的常驻与峰值 Worker 数
 	defaultUltraWarmWorkerLimit  = 2
 	defaultUltraMaxActiveWorkers = 5
@@ -124,6 +128,7 @@ var configKeys = [...]string{
 	"OTHER_QUEUE_WAIT",
 	"OVERLOAD_RETRY",
 	"OVERLOAD_PAUSE",
+	"QUOTA_PROBE_LIMIT",
 	"MODEL_FALLBACKS",
 	"MODEL_FALLBACK_SCOPE",
 	"TEMPORARY_CHAT",
@@ -222,9 +227,9 @@ type Config struct {
 	UltraPrimaryQueueWait time.Duration `json:"-"`
 	// OtherQueueWait 为不在请求号池对应主用列表里的模型（其他模型）的排队上限（OTHER_QUEUE_WAIT，默认 30s，未配置时不超过 REQUEST_TIMEOUT，
 	// 保存后立即生效）：这些模型的生成请求因容量原因（账号全部忙碌、没有空闲的 Worker 槽位、Worker 启动或扩容中、补充池忙碌或扩容、
-	// 等首个 Worker 预热）累计排队超过它即按 429 返回并带 Retry-After，规则与 PrimaryQueueWait 相同（冷却等待不计、现场冷启动抵扣），
-	// 出口限速排队另有自己的上限。0 表示关闭（与原先相同，一直排到 REQUEST_TIMEOUT），与 PrimaryQueueWait 的 0（不排队）含义不同；
-	// 不能超过 RequestTimeout
+	// 等首个 Worker 预热、等额度试探结果）累计排队超过它即按 429 返回并带 Retry-After，规则与 PrimaryQueueWait 相同（冷却等待不计、
+	// 现场冷启动抵扣），出口限速排队另有自己的上限。0 表示关闭（与原先相同，一直排到 REQUEST_TIMEOUT；例外是额度试探进行中、需要冷启动的
+	// 请求，0 时不排队、立即返回 429，见 app/quota_probe.go），与 PrimaryQueueWait 的 0（不排队）含义不同；不能超过 RequestTimeout
 	OtherQueueWait time.Duration `json:"-"`
 	// OverloadRetry 为模型过载（上游 503、协议错误码 14）后最多再换的账号数（OVERLOAD_RETRY，默认 1，0 到 4，保存后立即生效）：
 	// 某个模型在一个分区里过载比例高（只收紧时）或刹车试探的请求遇到过载后，最多再换这么多个账号，之后以 503 结束；刹车中进行中的请求
@@ -234,6 +239,9 @@ type Config struct {
 	// 暂停这么久不往上游发新请求（直接返回 503 与 Retry-After），到期后放一个请求试探，试探失败暂停翻倍（最长 8 倍），任何成功立即解除。
 	// 0 表示不刹车（只按 OverloadRetry 收紧）；两项都为 0 时与没有这项功能时完全相同（见 app/overload_guard.go）
 	OverloadPause time.Duration `json:"-"`
+	// QuotaProbeLimit 为额度试探（冷启动学习期）每个号池每个模型同时最多几个冷启动试探（QUOTA_PROBE_LIMIT，默认 1，0 到 4，0 关闭，
+	// 保存后立即生效，见 app/quota_probe.go）
+	QuotaProbeLimit int `json:"quota_probe_limit"`
 	// ModelFallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规范写法 源模型=目标1|目标2，逗号分隔，默认 gemini-4-argon=gemini-4-carbon,gemini-4-carbon=gemini-4-argon，
 	// 保存后立即生效，见 model_fallback.go 与 app/model_fallback.go）：请求的模型在号池里没有可用额度、还没有交出任何事件时按顺序改用目标模型。
 	// 写空值表示没有规则；进程环境变量的空值不生效（与其他配置项相同），清空只能在 .env 里写空值或在管理页清空
@@ -389,6 +397,7 @@ func Default() Config {
 		OtherQueueWait:         defaultOtherQueueWait,
 		OverloadRetry:          defaultOverloadRetry,
 		OverloadPause:          defaultOverloadPause,
+		QuotaProbeLimit:        defaultQuotaProbeLimit,
 		UltraOnlyModels:        slices.Clone(defaultUltraOnlyModels),
 		PaidOnlyModels:         slices.Clone(defaultPaidOnlyModels),
 		ModelFallbacks:         DefaultModelFallbacks,
@@ -549,6 +558,8 @@ func Load(path string) (Config, error) {
 	// 模型过载快速失败：空值沿用默认（1、15s），0 表示关闭对应的一项；写法无效或超出范围时按默认值并记入无效项（范围由联动校验检查）
 	integer("OVERLOAD_RETRY", true, parseNonNegativeInt, &cfg.OverloadRetry)
 	duration("OVERLOAD_PAUSE", true, parseOptionalDuration, &cfg.OverloadPause)
+	// 额度试探：空值沿用默认 1，0 表示关闭；写法无效或超出 0 到 4 时按默认值并记入无效项（范围由联动校验检查）
+	integer("QUOTA_PROBE_LIMIT", true, parseNonNegativeInt, &cfg.QuotaProbeLimit)
 	// 额度用完改用其他模型：MODEL_FALLBACKS 键存在时按写的值（空值表示没有规则），写法无效时按默认值并记入无效项；
 	// MODEL_FALLBACK_SCOPE 空值沿用默认 ultra
 	_ = loader.field("MODEL_FALLBACKS", false, func(value string) error {
@@ -698,6 +709,7 @@ func (c Config) save(path string, kept map[string]string, omitted map[string]str
 		"OTHER_QUEUE_WAIT":         c.OtherQueueWait.String(),
 		"OVERLOAD_RETRY":           strconv.Itoa(c.OverloadRetry),
 		"OVERLOAD_PAUSE":           c.OverloadPause.String(),
+		"QUOTA_PROBE_LIMIT":        strconv.Itoa(c.QuotaProbeLimit),
 		"MODEL_FALLBACKS":          c.ModelFallbacks,
 		"MODEL_FALLBACK_SCOPE":     c.ModelFallbackScope,
 		"TEMPORARY_CHAT":           strconv.FormatBool(c.TemporaryChat),
@@ -781,6 +793,14 @@ func validateOverloadRetry(retry int) error {
 func validateOverloadPause(pause time.Duration) error {
 	if pause != 0 && (pause < minOverloadPause || pause > maxOverloadPause) {
 		return fmt.Errorf("OVERLOAD_PAUSE 必须是 0（不刹车）或 5s 到 5m 的时长")
+	}
+	return nil
+}
+
+// validateQuotaProbeLimit 校验额度试探每个号池每个模型同时最多几个冷启动试探（QUOTA_PROBE_LIMIT）：0 到 maxQuotaProbeLimit 的整数
+func validateQuotaProbeLimit(limit int) error {
+	if limit < 0 || limit > maxQuotaProbeLimit {
+		return fmt.Errorf("QUOTA_PROBE_LIMIT 必须是 0 到 %d 的整数（0 表示关闭额度试探）", maxQuotaProbeLimit)
 	}
 	return nil
 }
@@ -874,6 +894,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		OtherQueueWait         string            `json:"other_queue_wait"`
 		OverloadRetry          int               `json:"overload_retry"`
 		OverloadPause          string            `json:"overload_pause"`
+		QuotaProbeLimit        int               `json:"quota_probe_limit"`
 		ModelFallbacks         string            `json:"model_fallbacks"`
 		ModelFallbackScope     string            `json:"model_fallback_scope"`
 		TemporaryChat          bool              `json:"temporary_chat"`
@@ -932,6 +953,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		OtherQueueWait:         c.OtherQueueWait.String(),
 		OverloadRetry:          c.OverloadRetry,
 		OverloadPause:          c.OverloadPause.String(),
+		QuotaProbeLimit:        c.QuotaProbeLimit,
 		ModelFallbacks:         c.ModelFallbacks,
 		ModelFallbackScope:     c.ModelFallbackScope,
 		TemporaryChat:          c.TemporaryChat,
@@ -994,6 +1016,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		OtherQueueWait         string             `json:"other_queue_wait"`
 		OverloadRetry          *int               `json:"overload_retry"`
 		OverloadPause          string             `json:"overload_pause"`
+		QuotaProbeLimit        *int               `json:"quota_probe_limit"`
 		ModelFallbacks         *string            `json:"model_fallbacks"`
 		ModelFallbackScope     string             `json:"model_fallback_scope"`
 		TemporaryChat          bool               `json:"temporary_chat"`
@@ -1131,6 +1154,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		OtherQueueWait:         otherQueueWait,
 		OverloadRetry:          intOrDefault(value.OverloadRetry, defaultOverloadRetry),
 		OverloadPause:          overloadPause,
+		QuotaProbeLimit:        intOrDefault(value.QuotaProbeLimit, defaultQuotaProbeLimit),
 		ModelFallbacks:         modelFallbacks,
 		ModelFallbackScope:     modelFallbackScope,
 		TemporaryChat:          value.TemporaryChat,

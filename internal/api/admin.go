@@ -860,6 +860,9 @@ type RuntimeConfig struct {
 	// 读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值（0 是有效值，OverloadRetry 用指针区分缺省）
 	OverloadRetry *int   `json:"overload_retry,omitempty"`
 	OverloadPause string `json:"overload_pause,omitempty"`
+	// QuotaProbeLimit 为额度试探（冷启动学习期）每个号池每个模型同时最多几个冷启动试探（QUOTA_PROBE_LIMIT，0 到 4，0 表示关闭），
+	// 保存后立即生效；读取时总是返回，保存时没有该字段（旧版页面）则沿用现值（0 是有效值，用指针区分缺省）
+	QuotaProbeLimit *int `json:"quota_probe_limit,omitempty"`
 	// ModelFallbacks 为额度用完时改用的模型（MODEL_FALLBACKS，规则 源模型=目标1|目标2，逗号分隔，空字符串表示没有规则），ModelFallbackScope 为
 	// 生效范围（MODEL_FALLBACK_SCOPE：ultra、all、off）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
 	ModelFallbacks     *string `json:"model_fallbacks,omitempty"`

@@ -796,7 +796,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		UltraOnlyModels: active.UltraOnlyModels, PaidOnlyModels: active.PaidOnlyModels,
 		PrimaryModels: active.PrimaryModels, PrimaryQueueWait: primaryQueueWait, StreamDataHeartbeat: active.StreamDataHeartbeat,
 		UltraPrimaryModels: active.UltraPrimaryModels, UltraPrimaryQueueWait: ultraPrimaryQueueWait, OtherQueueWait: otherQueueWait,
-		OverloadRetry: active.OverloadRetry, OverloadPause: active.OverloadPause,
+		OverloadRetry: active.OverloadRetry, OverloadPause: active.OverloadPause, QuotaProbeLimit: active.QuotaProbeLimit,
 		ProxyPool: active.ProxyPool, OmniIgnoreSystemPrompt: active.OmniIgnoreSystemPrompt, OmniImageBinding: active.OmniImageBinding,
 		ModelFallbacks: active.ModelFallbacks, ModelFallbackScope: active.ModelFallbackScope,
 		StudioKeyDelaySeconds: active.StudioKeyDelaySeconds, AbnormalFinishError: active.AbnormalFinishError,
@@ -816,6 +816,10 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 			return false
 		}
 		saved.OverloadPause = parsed
+	}
+	// 额度试探（QUOTA_PROBE_LIMIT）：提交时省略（旧版页面）按生效值比较
+	if value.QuotaProbeLimit != nil {
+		saved.QuotaProbeLimit = *value.QuotaProbeLimit
 	}
 	// 获取 API Key 的间隔：提交时省略（旧版页面）按生效值比较
 	if value.StudioKeyDelay != nil {
@@ -947,6 +951,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
 		saved.OtherQueueWait == active.OtherQueueWait &&
 		saved.OverloadRetry == active.OverloadRetry && saved.OverloadPause == active.OverloadPause &&
+		saved.QuotaProbeLimit == active.QuotaProbeLimit &&
 		slices.Equal(saved.UltraOnlyModels, active.UltraOnlyModels) && slices.Equal(saved.PaidOnlyModels, active.PaidOnlyModels) &&
 		saved.ModelFallbacks == active.ModelFallbacks && saved.ModelFallbackScope == active.ModelFallbackScope &&
 		saved.StudioKeyDelaySeconds == active.StudioKeyDelaySeconds &&

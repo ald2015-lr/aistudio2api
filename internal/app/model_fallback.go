@@ -33,7 +33,8 @@ import (
 //     是文本对话生成（图片、语音、转录、Interaction 即 Omni 等不触发）
 //
 // 不触发：参数错误、内容拦截、上游 5xx、超时、取消、模型不在目录（404/503 没有候选）、带图 403 等非额度原因；号池繁忙排队超限
-// （CapacityBusyError：账号有额度只是都在忙，改用其他模型落在同一批账号与 Worker 上，只会多排一轮）；出口限流（同一出口上换模型照样被限）；
+// （CapacityBusyError：账号有额度只是都在忙，改用其他模型落在同一批账号与 Worker 上，只会多排一轮；唯一的例外是等额度试探结果超限，
+// 原因为 waitReasonQuotaProbe：那是在等这个模型的每日额度有没有用完，见 quota_probe.go）；出口限流（同一出口上换模型照样被限）；
 // 整个账号的全局额度（换模型也落在同一批账号上）。Live、Veo 视频、图片与语音生成不经这条路径（各自的入口或非文本请求），countTokens、
 // 单模型查询与 /v1/models 不受影响。
 //
@@ -241,6 +242,11 @@ func modelQuotaEnd(err error, now time.Time) (string, time.Time, bool) {
 	}
 	var busy *aistudio.CapacityBusyError
 	if errors.As(err, &busy) {
+		// 等额度试探结果超限（或其他模型排队上限为 0 时立即返回）：这个模型在号池里很可能每日额度已用完，照常改用其他模型
+		// （默认配置下 Ultra 主用模型 10 秒的排队上限短于试探账号的冷启动，不改用就只剩 local_queue 的 429）；其他号池繁忙不改用
+		if busy.Reason == waitReasonQuotaProbe {
+			return quotaProbeReasonWaiting, busy.Until, true
+		}
 		return "", time.Time{}, false
 	}
 	var quota *aistudio.PrimaryQuotaError

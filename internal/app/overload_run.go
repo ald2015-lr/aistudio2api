@@ -248,10 +248,17 @@ func overloadSettleWhy(err error) string {
 	case errors.Is(err, context.DeadlineExceeded):
 		return "请求超时"
 	case errors.As(err, &quota):
+		if quota.Kind == aistudio.QuotaFailProbePause {
+			// 被额度试探（见 quota_probe.go）挡下：没有发往上游，也就没有过载证据
+			return aistudio.QuotaReasonProbePaused
+		}
 		return "额度不足"
 	case errors.As(err, &cooling) || errors.Is(err, aistudio.ErrAccountCoolingDown):
 		return "候选全部冷却"
 	case errors.As(err, &busy):
+		if busy.Reason == waitReasonQuotaProbe {
+			return waitReasonQuotaProbe
+		}
 		return "号池繁忙"
 	case errors.As(err, &overloaded):
 		return "过载不在票所属分区"
