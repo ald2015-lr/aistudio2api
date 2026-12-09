@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -370,35 +371,41 @@ func TestChromeReimportRejectsMismatchedEmail(t *testing.T) {
 }
 
 // TestChromeReimportContinuesAfterFailure 就地重新导入逐个处理：排在前面的已有账户正忙（等不到独占租约）时记为失败项（account_busy），
-// 后面的已有账户照常重新导入，结果里两者分别列出；接口不整批报错
+// 后面的已有账户照常重新导入，结果里两者分别列出；接口不整批报错。
+// 在 synctest 气泡里按假时钟走（只在气泡里的协程都阻塞时前进）：a 等满 200ms 的 operationWait 记为 account_busy；空闲的 b 取租约
+// 不用等，假时钟不前进，它自己的 200ms 取租约期限不会先到。原先按墙钟计，b 的 acquireCtx 从 WithTimeout 起算，到取得独占租约
+// （加租约文件锁、锁定并读入 runtime-state.json）之间的调度、GC 或写盘停顿超过 200ms 时期限先到，空闲的 b 也被记为 account_busy，
+// CI 上会偶发失败
 func TestChromeReimportContinuesAfterFailure(t *testing.T) {
-	isolateDisableNotes(t)
-	admin, _, accounts := keepCatalogAdmin(t, "a@example.com", "b@example.com")
-	admin.operationWait = 200 * time.Millisecond
-	chromeReimportStubs(t, func(id string) string {
-		return map[string]string{"Default/a": "a@example.com", "Profile 1/b": "b@example.com"}[id]
+	synctest.Test(t, func(t *testing.T) {
+		isolateDisableNotes(t)
+		admin, _, accounts := keepCatalogAdmin(t, "a@example.com", "b@example.com")
+		admin.operationWait = 200 * time.Millisecond
+		chromeReimportStubs(t, func(id string) string {
+			return map[string]string{"Default/a": "a@example.com", "Profile 1/b": "b@example.com"}[id]
+		})
+		release := holdLease(t, admin.pool, "a@example.com")
+		defer release()
+		beforeA, _ := diskAuth(t, accounts[0])
+		result, err := admin.ImportChromeAccounts(context.Background(), api.ChromeImportInput{AccountIDs: []string{"Default/a", "Profile 1/b"}})
+		if err != nil {
+			t.Fatalf("单个账户失败不应让整批返回错误：%v", err)
+		}
+		if len(result.Failed) != 1 || result.Failed[0].Email != "a@example.com" || result.Failed[0].ID != "Default/a" ||
+			result.Failed[0].Code != "account_busy" {
+			t.Fatalf("正忙的账户应记为 account_busy 失败项：%+v", result.Failed)
+		}
+		if len(result.Accounts) != 1 || result.Accounts[0].ID != "b@example.com" {
+			t.Fatalf("后面的已有账户应照常重新导入：%+v", result.Accounts)
+		}
+		if after, _ := diskAuth(t, accounts[0]); after != beforeA {
+			t.Fatal("没有重新导入的账户认证文件不应改动")
+		}
+		if value, _ := diskAuth(t, accounts[1]); value != "NEW" {
+			t.Fatalf("重新导入的账户应换上新 Cookie：%q", value)
+		}
+		if !hasLogContaining(admin.requests, "Chrome 就地重新导入失败") {
+			t.Fatal("失败的账户应写一行日志")
+		}
 	})
-	release := holdLease(t, admin.pool, "a@example.com")
-	defer release()
-	beforeA, _ := diskAuth(t, accounts[0])
-	result, err := admin.ImportChromeAccounts(context.Background(), api.ChromeImportInput{AccountIDs: []string{"Default/a", "Profile 1/b"}})
-	if err != nil {
-		t.Fatalf("单个账户失败不应让整批返回错误：%v", err)
-	}
-	if len(result.Failed) != 1 || result.Failed[0].Email != "a@example.com" || result.Failed[0].ID != "Default/a" ||
-		result.Failed[0].Code != "account_busy" {
-		t.Fatalf("正忙的账户应记为 account_busy 失败项：%+v", result.Failed)
-	}
-	if len(result.Accounts) != 1 || result.Accounts[0].ID != "b@example.com" {
-		t.Fatalf("后面的已有账户应照常重新导入：%+v", result.Accounts)
-	}
-	if after, _ := diskAuth(t, accounts[0]); after != beforeA {
-		t.Fatal("没有重新导入的账户认证文件不应改动")
-	}
-	if value, _ := diskAuth(t, accounts[1]); value != "NEW" {
-		t.Fatalf("重新导入的账户应换上新 Cookie：%q", value)
-	}
-	if !hasLogContaining(admin.requests, "Chrome 就地重新导入失败") {
-		t.Fatal("失败的账户应写一行日志")
-	}
 }
