@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -145,22 +146,29 @@ func chatDelta(chunk map[string]any) map[string]any {
 }
 
 // TestToolHoldKeepsDataHeartbeat 强制调用指定函数的流式请求：上游先出正文、过一会儿才出调用，扣住期间客户端只收到数据型心跳
-// （空 delta 块），调用出现后扣住的正文紧跟着调用交出；第一次只回复文字时客户端只收到第二次的结果
+// （空 delta 块），调用出现后扣住的正文紧跟着调用交出；第一次只回复文字时客户端只收到第二次的结果。
+// 每个子测试在 synctest 气泡里按假时钟走（号池、TempDir 里的账户存储与 Client 都在气泡里建，WaitBackground 的清理在气泡里执行；
+// 缩短心跳间隔与扣住上限的两个设置只写原子变量，留在气泡外）：上游 400ms、300ms 的停顿（pausedBody 的 time.Sleep）、40ms 的心跳间隔
+// 与 60ms 的扣住上限都按假时钟计，扣住期间写出的心跳块数是确定的，下限由 3 块收紧为假时钟下的块数：60ms 提交响应头时 1 块，
+// 之后 100ms 起每 40ms 1 块，“扣住到调用出现”到 400ms 前共 9 块；“第一次只回复文字”到 300ms 前共 6 块（300ms 的那一块与上游
+// 停顿结束在同一个假时刻，先后不定，不计入下限）。原先按墙钟计，写心跳的循环写出一块之后、重设计时器之前停顿 350ms 以上时，
+// 上游的停顿已在这期间过去，扣住期间只写出 2 块，CI 上会偶发失败
 func TestToolHoldKeepsDataHeartbeat(t *testing.T) {
 	withHeartbeatInterval(t, 40*time.Millisecond)
 	withStreamStartHold(t, 60*time.Millisecond)
 	for _, test := range []struct {
-		name    string
-		respond func(call int) io.ReadCloser
-		text    bool
+		name       string
+		respond    func(call int) io.ReadCloser
+		text       bool
+		heartbeats int
 	}{
-		{name: "扣住到调用出现", text: true, respond: func(int) io.ReadCloser {
+		{name: "扣住到调用出现", text: true, heartbeats: 9, respond: func(int) io.ReadCloser {
 			return &pausedBody{
 				head: strings.NewReader("[[" + toolHoldText + ","), tail: strings.NewReader(toolHoldCall + "," + toolHoldStop + "]]"),
 				pause: 400 * time.Millisecond,
 			}
 		}},
-		{name: "第一次只回复文字", respond: func(call int) io.ReadCloser {
+		{name: "第一次只回复文字", heartbeats: 6, respond: func(call int) io.ReadCloser {
 			if call == 1 {
 				return &pausedBody{
 					head: strings.NewReader("[[" + toolHoldText + ","), tail: strings.NewReader(toolHoldStop + "]]"), pause: 300 * time.Millisecond,
@@ -170,45 +178,47 @@ func TestToolHoldKeepsDataHeartbeat(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			handler := NewHandler(toolHoldService(t, test.respond), Config{APIKey: "sk-test"})
-			request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(toolHoldChat))
-			request.Header.Set("Authorization", "Bearer sk-test")
-			request.Header.Set("Content-Type", "application/json")
-			recorder := httptest.NewRecorder()
-			handler.ServeHTTP(recorder, request)
-			if recorder.Code != http.StatusOK {
-				t.Fatalf("状态 %d：%s", recorder.Code, recorder.Body.String())
-			}
-			chunks := sseChunks(t, recorder.Body.String())
-			heartbeats, contentAt, callAt := 0, -1, -1
-			for index, chunk := range chunks {
-				delta := chatDelta(chunk)
-				switch {
-				case delta == nil:
-				case delta["tool_calls"] != nil:
-					if callAt < 0 {
-						callAt = index
-					}
-				case delta["content"] != nil && delta["content"] != "":
-					if contentAt < 0 {
-						contentAt = index
-					}
-				case len(delta) == 0 && callAt < 0 && contentAt < 0:
-					heartbeats++
+			synctest.Test(t, func(t *testing.T) {
+				handler := NewHandler(toolHoldService(t, test.respond), Config{APIKey: "sk-test"})
+				request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(toolHoldChat))
+				request.Header.Set("Authorization", "Bearer sk-test")
+				request.Header.Set("Content-Type", "application/json")
+				recorder := httptest.NewRecorder()
+				handler.ServeHTTP(recorder, request)
+				if recorder.Code != http.StatusOK {
+					t.Fatalf("状态 %d：%s", recorder.Code, recorder.Body.String())
 				}
-			}
-			if callAt < 0 {
-				t.Fatalf("没有收到函数调用：%s", recorder.Body.String())
-			}
-			if heartbeats < 3 {
-				t.Fatalf("扣住期间只写了 %d 个心跳块，期望照常每个间隔一块：%s", heartbeats, recorder.Body.String())
-			}
-			if test.text && contentAt != callAt-1 {
-				t.Fatalf("扣住的正文应紧跟着调用交出（正文在第 %d 块，调用在第 %d 块）", contentAt, callAt)
-			}
-			if !test.text && strings.Contains(recorder.Body.String(), "plain answer") {
-				t.Fatal("被放弃那次的正文不应交出")
-			}
+				chunks := sseChunks(t, recorder.Body.String())
+				heartbeats, contentAt, callAt := 0, -1, -1
+				for index, chunk := range chunks {
+					delta := chatDelta(chunk)
+					switch {
+					case delta == nil:
+					case delta["tool_calls"] != nil:
+						if callAt < 0 {
+							callAt = index
+						}
+					case delta["content"] != nil && delta["content"] != "":
+						if contentAt < 0 {
+							contentAt = index
+						}
+					case len(delta) == 0 && callAt < 0 && contentAt < 0:
+						heartbeats++
+					}
+				}
+				if callAt < 0 {
+					t.Fatalf("没有收到函数调用：%s", recorder.Body.String())
+				}
+				if heartbeats < test.heartbeats {
+					t.Fatalf("扣住期间只写了 %d 个心跳块，期望照常每个间隔一块（不少于 %d 块）：%s", heartbeats, test.heartbeats, recorder.Body.String())
+				}
+				if test.text && contentAt != callAt-1 {
+					t.Fatalf("扣住的正文应紧跟着调用交出（正文在第 %d 块，调用在第 %d 块）", contentAt, callAt)
+				}
+				if !test.text && strings.Contains(recorder.Body.String(), "plain answer") {
+					t.Fatal("被放弃那次的正文不应交出")
+				}
+			})
 		})
 	}
 }
