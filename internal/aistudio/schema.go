@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"sort"
@@ -39,30 +40,69 @@ func isSchemaLimitError(err error) bool {
 	return errors.As(err, &limit)
 }
 
-// encodeJSONSchema 把 JSON Schema 转换为 AI Studio 的 Schema 数组
+// schemaNotes 为一次 Schema 编码的选项与记录。
+//
+// legacy 为真时按改前（v0.3.18/v0.3.19 评估的第 4 项之前）的接受字段编码：unwiredSchemaKeywords 照旧当作不接受的字段报错，
+// 调用方据此降级，结果与改前逐字节相同。为假时这些字段不写进线格式（与 exclusiveMinimum 相同），并记下 unwired，
+// 调用方据此把完整 Schema 附在说明里：记下的位置正是改前报错的位置（编码器实际走到的节点，含 false 等任何取值），
+// 改前降级（附完整 Schema）的函数现在照样附上，说明不变。
+//
+// degradedBefore 表示改前整个降级的 Schema（调用方内联过，或编码中记下了 unwired）：改前发出去的只有层级与类型、没有 not，
+// 现在精确编码，not 之内被省略的约束（schemaDroppedConstraints、值为 false、删去不发的属性与 normalizeNot 报告的放宽）算放宽
+// （见 encodeSchemaNodeIn 的 widened），不把它取反成一律禁止（not:{"type":"integer","multipleOf":2} 省略 multipleOf 后发出去成了
+// “不能是整数”）。改前就精确编码的 Schema 不受影响，not 里的 exclusiveMinimum 等照旧省略、not 照旧发出，线格式与改前相同
+type schemaNotes struct {
+	legacy         bool
+	unwired        bool
+	degradedBefore bool
+}
+
+// unwiredSchemaKeywords 为 Playground 线格式没有对应字段、编码时省略的关键字。改前不接受，整个 Schema 降级为层级与类型
+var unwiredSchemaKeywords = map[string]bool{
+	"exclusiveMaximum": true, "uniqueItems": true, "multipleOf": true, "examples": true,
+	"deprecated": true, "readOnly": true, "writeOnly": true,
+}
+
+// schemaDroppedConstraints 为接受但不写进线格式、会限制取值的字段（unwiredSchemaKeywords 里的三个校验字段与原先就省略的约束；
+// prefixItems 最多变成 items 的 anyOf）。出现即算（与 unwired 相同，不看取值）
+var schemaDroppedConstraints = []string{
+	"exclusiveMaximum", "uniqueItems", "multipleOf", "exclusiveMinimum", "additionalProperties", "propertyNames", "prefixItems",
+}
+
+// encodeJSONSchema 把 JSON Schema 转换为 AI Studio 的 Schema 数组（unwiredSchemaKeywords 不写进线格式，不记录）
 func encodeJSONSchema(raw json.RawMessage) ([]any, error) {
+	return encodeJSONSchemaNotes(raw, &schemaNotes{})
+}
+
+// encodeJSONSchemaNotes 同 encodeJSONSchema，按 notes.legacy 选择接受的字段，并在 notes 里记下省略了 unwiredSchemaKeywords。
+// 记下 unwired 时这个 Schema 改前整个降级：置 notes.degradedBefore 再编码一次（not 之内省略的约束算放宽，见 schemaNotes）
+func encodeJSONSchemaNotes(raw json.RawMessage, notes *schemaNotes) ([]any, error) {
 	if len(raw) > maxSchemaBytes {
 		return nil, &schemaLimitError{message: fmt.Sprintf("schema 超过 %d 字节上限", maxSchemaBytes)}
 	}
 	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		raw = json.RawMessage(emptyFunctionParameters)
 	}
-	return encodeSchemaNode(raw, 0)
-}
-
-// encodeSchemaNode 转换一个 schema 节点；depth 为当前嵌套层数
-func encodeSchemaNode(raw json.RawMessage, depth int) ([]any, error) {
-	wire, _, err := encodeSchemaNodeIn(raw, depth, false)
+	wire, _, err := encodeSchemaNodeIn(raw, 0, false, notes)
+	if err == nil && notes.unwired && !notes.degradedBefore {
+		notes.degradedBefore = true
+		wire, _, err = encodeSchemaNodeIn(raw, 0, false, notes)
+	}
 	return wire, err
 }
 
 // encodeSchemaNodeIn 转换一个 schema 节点。negated 表示该节点处在 not 之内（奇数层 not）：这里的约束被取反，放宽它等于收紧外层。
 //
-// widened 表示编码结果比原 Schema 放宽了（某个 enum 只有空串，去掉后整个 enum 不写，变成该类型的任意值），沿 items、properties、
-// allOf 向上传：
-//   - not 之内的 anyOf、oneOf 分支放宽时去掉这个分支（并集变小，取反后只会少排除）；分支全部去掉时整个节点算放宽
+// widened 表示编码结果比原 Schema 放宽了（某个 enum 只有空串，去掉后整个 enum 不写，变成该类型的任意值；notes.degradedBefore 时
+// 另有省略的约束 schemaDroppedConstraints、值为 false、删去不发的属性与 normalizeNot 报告的放宽），沿 items、properties、allOf 向上传：
+//   - not 之内的 anyOf 分支放宽时去掉这个分支（并集变小，取反后只会少排除）；分支全部去掉时整个节点算放宽。
+//     oneOf 要求恰好一个分支成立，去掉分支后同时满足两个分支的值反而被 not 排除，并集变小的道理只对 anyOf 成立：
+//     notes.degradedBefore 时 oneOf 的分支放宽即整个节点放宽（删除外层的 not）；否则照改前去掉这个分支（改前就这样处理
+//     空串 enum 的分支，没有触发条件的 Schema 线格式与改前相同）
 //   - not 的子 Schema 放宽时删除这个 not（宁可放宽，不能把“不能为空串”反转成“一律禁止”），节点算放宽；本节点已在 not 之内时保留
-func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool) (_ []any, widened bool, _ error) {
+//
+// notes 见 schemaNotes，原样传给子节点
+func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool, notes *schemaNotes) (_ []any, widened bool, _ error) {
 	if depth > maxSchemaDepth {
 		return nil, false, &schemaLimitError{message: fmt.Sprintf("schema 嵌套超过 %d 层", maxSchemaDepth)}
 	}
@@ -72,8 +112,14 @@ func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool) (_ []any, 
 	}
 	cleanNullFields(schema)
 	canonicalSchemaIntegers(schema)
-	if err := normalizeNot(schema); err != nil {
+	notNormalizedWider, err := normalizeNot(schema)
+	if err != nil {
 		return nil, false, err
+	}
+	if notNormalizedWider && notes.degradedBefore {
+		// 删去或少排除了 not（not:true、not:{} 本应禁止所有值；排除的空串没能改写为 minLength）：改前整个降级的 Schema 里算放宽，
+		// 本节点在 not 之内时删除外层的 not。改前就精确编码的 Schema 照旧
+		widened = true
 	}
 	if err := normalizeBooleanItems(schema); err != nil {
 		return nil, false, err
@@ -98,8 +144,20 @@ func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool) (_ []any, 
 		"propertyNames": true, "prefixItems": true,
 	}
 	for name := range schema {
-		if !allowed[name] {
-			return nil, false, &UnverifiedProtocolError{Feature: "JSON schema 字段 " + name}
+		if allowed[name] {
+			continue
+		}
+		if unwiredSchemaKeywords[name] && !notes.legacy {
+			notes.unwired = true
+			continue
+		}
+		return nil, false, &UnverifiedProtocolError{Feature: "JSON schema 字段 " + name}
+	}
+	if notes.degradedBefore {
+		for _, name := range schemaDroppedConstraints {
+			if _, ok := schema[name]; ok {
+				widened = true
+			}
 		}
 	}
 	typeName, err := schemaType(schema)
@@ -147,7 +205,7 @@ func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool) (_ []any, 
 		}
 	}
 	if value, ok := schema["items"]; ok {
-		items, itemsWidened, err := encodeSchemaNodeIn(value, depth+1, negated)
+		items, itemsWidened, err := encodeSchemaNodeIn(value, depth+1, negated, notes)
 		if err != nil {
 			return nil, false, fmt.Errorf("schema.items: %w", err)
 		}
@@ -180,6 +238,11 @@ func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool) (_ []any, 
 			return nil, false, fmt.Errorf("schema.properties 必须是 JSON object")
 		}
 		if removed := normalizeBooleanProperties(properties); len(removed) > 0 {
+			// 值为 false 的属性（不能出现）删去不发，同样是省略的约束：改前整个降级的 Schema 里算放宽（not:{"properties":{"a":false}}
+			// 删去后发出去成了“不能是 object”）。改前就精确编码的 Schema 照旧
+			if notes.degradedBefore {
+				widened = true
+			}
 			if err := dropRequired(schema, removed); err != nil {
 				return nil, false, err
 			}
@@ -191,7 +254,7 @@ func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool) (_ []any, 
 		sort.Strings(names)
 		entries := make([]any, 0, len(names))
 		for _, name := range names {
-			property, propertyWidened, err := encodeSchemaNodeIn(properties[name], depth+1, negated)
+			property, propertyWidened, err := encodeSchemaNodeIn(properties[name], depth+1, negated, notes)
 			if err != nil {
 				return nil, false, fmt.Errorf("schema.properties.%s: %w", name, err)
 			}
@@ -247,9 +310,9 @@ func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool) (_ []any, 
 		{name: "allOf", index: 18},
 	} {
 		if value, ok := schema[field.name]; ok {
-			// not 之内的 anyOf、oneOf 去掉放宽的分支；allOf 的分支放宽时整个节点放宽
-			dropWidened := negated && field.name != "allOf"
-			variants, variantsWidened, err := encodeSchemaVariants(value, field.name, depth+1, negated, dropWidened)
+			// not 之内的 anyOf 去掉放宽的分支；oneOf 只在改前没有整个降级时去掉（见上）；allOf 的分支放宽时整个节点放宽
+			dropWidened := negated && (field.name == "anyOf" || field.name == "oneOf" && !notes.degradedBefore)
+			variants, variantsWidened, err := encodeSchemaVariants(value, field.name, depth+1, negated, dropWidened, notes)
 			if err != nil {
 				return nil, false, err
 			}
@@ -260,7 +323,7 @@ func encodeSchemaNodeIn(raw json.RawMessage, depth int, negated bool) (_ []any, 
 		}
 	}
 	if value, ok := schema["not"]; ok {
-		notSchema, notWidened, err := encodeSchemaNodeIn(value, depth+1, !negated)
+		notSchema, notWidened, err := encodeSchemaNodeIn(value, depth+1, !negated, notes)
 		if err != nil {
 			return nil, false, fmt.Errorf("schema.not: %w", err)
 		}
@@ -592,7 +655,7 @@ func schemaNumber(raw json.RawMessage, name string) (float64, error) {
 
 // encodeSchemaVariants 转换 anyOf、oneOf、allOf 的各分支。dropWidened 时去掉放宽了的分支，分支全部去掉才算放宽；
 // 否则任一分支放宽即算放宽
-func encodeSchemaVariants(raw json.RawMessage, name string, depth int, negated bool, dropWidened bool) ([]any, bool, error) {
+func encodeSchemaVariants(raw json.RawMessage, name string, depth int, negated bool, dropWidened bool, notes *schemaNotes) ([]any, bool, error) {
 	var variants []json.RawMessage
 	if err := json.Unmarshal(raw, &variants); err != nil {
 		return nil, false, fmt.Errorf("schema.%s 必须是 JSON object 数组", name)
@@ -600,7 +663,7 @@ func encodeSchemaVariants(raw json.RawMessage, name string, depth int, negated b
 	encoded := make([]any, 0, len(variants))
 	widened := false
 	for index, variant := range variants {
-		wire, variantWidened, err := encodeSchemaNodeIn(variant, depth, negated)
+		wire, variantWidened, err := encodeSchemaNodeIn(variant, depth, negated, notes)
 		if err != nil {
 			return nil, false, fmt.Errorf("schema.%s[%d]: %w", name, index, err)
 		}
@@ -689,6 +752,23 @@ func defineRequiredProperties(raw json.RawMessage) json.RawMessage {
 	return encoded
 }
 
+// schemaRequiresUndefined 判断 Schema 里是否有 required 列出而 properties 没有定义的属性（位置同 defineRequiredNode，
+// 连它不补的最深一层一起查）；无法解析时为假。内联与省略字段后的 Schema 发出去之前用它检查，见 tools.go
+func schemaRequiresUndefined(raw json.RawMessage) bool {
+	if !bytes.Contains(raw, []byte(`"required"`)) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var schema any
+	if decoder.Decode(&schema) != nil {
+		return false
+	}
+	// defineRequiredNode 不补位于最大层数的节点（补上的定义会超过上限）；这里只看是否要补（改的是解码出的副本），从 -1 层算起，
+	// 位于最大层数的节点一并查到
+	return defineRequiredNode(schema, -1)
+}
+
 // defineRequiredNode 补齐一个节点及其子节点 required 中未定义的属性，返回是否修改；depth 为当前嵌套层数。
 // 补上的定义比当前节点深一层，位于最大层数的节点不补，补齐不会让原本合规的 Schema 超过嵌套上限
 func defineRequiredNode(value any, depth int) bool {
@@ -739,6 +819,221 @@ func defineRequiredNode(value any, depth int) bool {
 	return changed
 }
 
+// maxSchemaRefExpansions 为一个 Schema 中展开本地 $ref 的总次数上限
+const maxSchemaRefExpansions = 500
+
+// schemaMapKeywords、schemaNodeKeywords 与 schemaArrayKeywords 是值为子 Schema（映射、单节点或数组）的 JSON Schema 关键字，
+// 展开 $ref 时只在这些位置递归（与原项目 v0.3.18/v0.3.19 相同）：default、examples、enum、const 等取值里的 $ref 与名为 $ref 的属性不动
+var (
+	schemaMapKeywords   = []string{"properties", "patternProperties", "$defs", "definitions", "dependentSchemas"}
+	schemaNodeKeywords  = []string{"items", "not", "additionalProperties", "contains", "if", "then", "else", "propertyNames", "unevaluatedProperties", "unevaluatedItems"}
+	schemaArrayKeywords = []string{"anyOf", "oneOf", "allOf", "prefixItems"}
+)
+
+// schemaRefAnnotations 为可以与展开的 $ref 并列的注解关键字：展开时覆盖被引用定义的同名字段。
+// $ref 旁有其他关键字（properties、type、required、nullable、items 等）时不展开：draft-07 忽略这些并列字段，2020-12 与 $ref 同时生效，
+// 照原项目用并列字段覆盖定义会出现 properties 只剩并列的属性、required 却是定义的，上游以 property is not defined 拒绝整个请求
+var schemaRefAnnotations = map[string]bool{
+	"$schema": true, "$id": true, "$comment": true, "title": true, "description": true, "default": true,
+	"example": true, "examples": true, "deprecated": true, "readOnly": true, "writeOnly": true,
+}
+
+// errSchemaRefBudget 表示展开超过次数、字节或层数上限：整个 Schema 不内联
+var errSchemaRefBudget = errors.New("schema 的 $ref 展开超过上限")
+
+// inlineSchemaRefs 把指向根 $defs 或 definitions 的本地 $ref（#/$defs/名称、#/definitions/名称，支持 ~1 与 ~0 转义）替换为被引用的定义，
+// 返回替换后的 Schema 与是否内联（照原项目 v0.2.13 起的 inlineSchemaRefs，v0.3.18/v0.3.19 评估的第 4 项）。
+//
+// 与原项目不同：
+//   - 只展开并列字段都是注解（schemaRefAnnotations）的 $ref，被引用的定义必须是 JSON object（true、false 不展开）；
+//   - 展开次数（maxSchemaRefExpansions）、展开的定义累计字节（每个定义按编码后的大小计一次，合计不超过 maxSchemaBytes）与层数
+//     （各关键字位置逐层计数，含展开进来的定义，任何节点不超过 maxSchemaDepth）任一超限时整个 Schema 不内联，返回原值
+//     （原项目保留余下的 $ref）。结果因此与映射的遍历顺序无关。
+//
+// 循环引用只展开第一层，里层的 $ref 保留（与原项目相同）。外部引用、深层指针（#/$defs/A/properties/b）、# 与根以下的 $defs 不处理。
+// 没有根 $defs、definitions（或不是 object，如 "$defs":null）、无法解析、后面还有数据、超过 maxSchemaBytes 时返回原值与 false
+func inlineSchemaRefs(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) > maxSchemaBytes || !bytes.Contains(raw, []byte(`"$defs"`)) && !bytes.Contains(raw, []byte(`"definitions"`)) {
+		return raw, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	// 保留数值原文，重新编码时不改变 minimum、maximum 等取值的写法
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return raw, false
+	}
+	// 后面还有数据时原样返回，编码时照常报错。More 对多余的 } 与 ] 为假，要读到结尾才算
+	if _, err := decoder.Token(); err != io.EOF {
+		return raw, false
+	}
+	root, ok := value.(map[string]any)
+	if !ok {
+		return raw, false
+	}
+	resolver := schemaRefResolver{definitions: map[string]any{}, sizes: map[string]int{}}
+	found := false
+	for _, key := range []string{"$defs", "definitions"} {
+		if entries, ok := root[key].(map[string]any); ok {
+			found = true
+			for name, definition := range entries {
+				resolver.definitions["#/"+key+"/"+name] = definition
+			}
+		}
+	}
+	if !found {
+		return raw, false
+	}
+	delete(root, "$defs")
+	delete(root, "definitions")
+	resolved, err := resolver.resolve(root, 0, nil)
+	if err != nil {
+		return raw, false
+	}
+	encoded, err := json.Marshal(resolved)
+	if err != nil || len(encoded) > maxSchemaBytes {
+		return raw, false
+	}
+	return encoded, true
+}
+
+// lookupSchemaRef 在本地定义表中查找 $ref，支持 JSON Pointer 的 ~1 与 ~0 转义
+func lookupSchemaRef(ref string, definitions map[string]any) (any, bool) {
+	if definition, ok := definitions[ref]; ok {
+		return definition, true
+	}
+	if strings.Contains(ref, "~") {
+		for _, prefix := range []string{"#/$defs/", "#/definitions/"} {
+			if name, ok := strings.CutPrefix(ref, prefix); ok {
+				unescaped := strings.NewReplacer("~1", "/", "~0", "~").Replace(name)
+				if definition, ok := definitions[prefix+unescaped]; ok {
+					return definition, true
+				}
+			}
+		}
+	}
+	return nil, false
+}
+
+// schemaRefResolver 展开一个 Schema 的本地 $ref：definitions 为根定义表（键为 #/$defs/名称 等），sizes 为各定义编码后的字节数（每个只算一次），
+// expansions、bytes 为已展开的次数与累计字节
+type schemaRefResolver struct {
+	definitions map[string]any
+	sizes       map[string]int
+	expansions  int
+	bytes       int
+}
+
+// resolve 返回展开后的节点副本；depth 为节点的层数，active 为这条路径上正在展开的引用（循环引用到此为止）。
+// 超过任一上限时返回 errSchemaRefBudget
+func (r *schemaRefResolver) resolve(value any, depth int, active []string) (any, error) {
+	if depth > maxSchemaDepth {
+		return nil, errSchemaRefBudget
+	}
+	node, ok := value.(map[string]any)
+	if !ok {
+		return value, nil
+	}
+	if ref, ok := node["$ref"].(string); ok && schemaRefAnnotationsOnly(node) && !slices.Contains(active, ref) {
+		if definition, ok := lookupSchemaRef(ref, r.definitions); ok {
+			if target, ok := definition.(map[string]any); ok {
+				if err := r.charge(ref, target); err != nil {
+					return nil, err
+				}
+				expanded, err := r.resolve(target, depth, append(slices.Clip(active), ref))
+				if err != nil {
+					return nil, err
+				}
+				// 展开的结果是新建的 object：并列的注解覆盖定义的同名字段
+				merged := expanded.(map[string]any)
+				for key, item := range node {
+					if key != "$ref" {
+						merged[key] = item
+					}
+				}
+				return merged, nil
+			}
+		}
+	}
+	return r.children(node, depth, active)
+}
+
+// schemaRefAnnotationsOnly 判断 $ref 节点的其余字段是否都是注解
+func schemaRefAnnotationsOnly(node map[string]any) bool {
+	for key := range node {
+		if key != "$ref" && !schemaRefAnnotations[key] {
+			return false
+		}
+	}
+	return true
+}
+
+// charge 记一次展开：次数加一，字节加上定义编码后的大小，超过上限时返回 errSchemaRefBudget
+func (r *schemaRefResolver) charge(ref string, definition map[string]any) error {
+	r.expansions++
+	if r.expansions > maxSchemaRefExpansions {
+		return errSchemaRefBudget
+	}
+	size, ok := r.sizes[ref]
+	if !ok {
+		encoded, err := json.Marshal(definition)
+		if err != nil {
+			return err
+		}
+		size = len(encoded)
+		r.sizes[ref] = size
+	}
+	r.bytes += size
+	if r.bytes > maxSchemaBytes {
+		return errSchemaRefBudget
+	}
+	return nil
+}
+
+// children 复制节点，只在子 Schema 位置（schemaMapKeywords 等）递归展开，子节点的层数加一
+func (r *schemaRefResolver) children(node map[string]any, depth int, active []string) (map[string]any, error) {
+	result := make(map[string]any, len(node))
+	for key, item := range node {
+		switch {
+		case slices.Contains(schemaMapKeywords, key):
+			if entries, ok := item.(map[string]any); ok {
+				copied := make(map[string]any, len(entries))
+				for name, child := range entries {
+					resolved, err := r.resolve(child, depth+1, active)
+					if err != nil {
+						return nil, err
+					}
+					copied[name] = resolved
+				}
+				result[key] = copied
+				continue
+			}
+		case slices.Contains(schemaNodeKeywords, key):
+			resolved, err := r.resolve(item, depth+1, active)
+			if err != nil {
+				return nil, err
+			}
+			result[key] = resolved
+			continue
+		case slices.Contains(schemaArrayKeywords, key):
+			if entries, ok := item.([]any); ok {
+				copied := make([]any, len(entries))
+				for index, child := range entries {
+					resolved, err := r.resolve(child, depth+1, active)
+					if err != nil {
+						return nil, err
+					}
+					copied[index] = resolved
+				}
+				result[key] = copied
+				continue
+			}
+		}
+		result[key] = item
+	}
+	return result, nil
+}
+
 // cleanNullFields 删除值为显式 null 的字段（const 除外）。SDK 生成的 schema 常把未设置的可选字段写成 null，
 // 例如 "description": null、"items": null、"minItems": null，按缺省处理
 func cleanNullFields(schema map[string]json.RawMessage) {
@@ -751,37 +1046,43 @@ func cleanNullFields(schema map[string]json.RawMessage) {
 
 // normalizeNot 把 not 约束规范为可编码的形式。只处理当前节点，子 schema 在各自编码时再规范化。
 //
-// not 为 null、false 或清理后为空的对象时不限制任何值，直接删除；not 为 true 时本应禁止所有值，
+// not 为 null、false 时不限制任何值，直接删除；not 为 true 或清理后为空的对象时本应禁止所有值，
 // 这样的 schema 无法满足，按宽松处理删除，避免整个请求失败；not:{"type":"null"} 等价于不可为 null；
 // 字符串、数字等标量或数组写法按排除这些值处理，转换为 not+enum。
-// 排除值里的空串官网拒收（见 excludeEmptyString）：只排除空串时字符串节点改写为 minLength 1，其余排除值照旧，不收紧其余取值
-func normalizeNot(schema map[string]json.RawMessage) error {
+// 排除值里的空串官网拒收（见 excludeEmptyString）：只排除空串时字符串节点改写为 minLength 1，其余排除值照旧，不收紧其余取值。
+//
+// 返回值 widened 表示规范后的节点比原 Schema 宽（删去了本应禁止所有值的 not，或排除的空串没能改写为 minLength），
+// 调用方只在改前整个降级的 Schema 里用它（见 schemaNotes.degradedBefore）
+func normalizeNot(schema map[string]json.RawMessage) (widened bool, _ error) {
 	raw, ok := schema["not"]
 	if !ok {
-		return nil
+		return false, nil
 	}
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || isJSONLiteral(trimmed, "null") || isJSONLiteral(trimmed, "false") ||
-		isJSONLiteral(trimmed, "true") {
+	if len(trimmed) == 0 || isJSONLiteral(trimmed, "null") || isJSONLiteral(trimmed, "false") {
 		delete(schema, "not")
-		return nil
+		return false, nil
+	}
+	if isJSONLiteral(trimmed, "true") {
+		delete(schema, "not")
+		return true, nil
 	}
 	switch trimmed[0] {
 	case '{':
 		var sub map[string]json.RawMessage
 		if err := json.Unmarshal(trimmed, &sub); err != nil || sub == nil {
-			return fmt.Errorf("schema.not 必须是 JSON object")
+			return false, fmt.Errorf("schema.not 必须是 JSON object")
 		}
 		cleanNullFields(sub)
 		if len(sub) == 0 {
 			delete(schema, "not")
-			return nil
+			return true, nil
 		}
 		if len(sub) == 1 {
 			if typeName, err := schemaString(sub["type"], "type"); err == nil && strings.EqualFold(typeName, "null") {
 				delete(schema, "not")
 				schema["nullable"] = json.RawMessage("false")
-				return nil
+				return false, nil
 			}
 		}
 		var values []any
@@ -792,10 +1093,10 @@ func normalizeNot(schema map[string]json.RawMessage) error {
 			// 原先只看 enum，const 到子 Schema 编码时才变成 enum:[""]，去掉空串后只剩 string，发出去成了“不能是字符串”
 			values, enumKey = []any{constant}, "const"
 		} else if json.Unmarshal(sub["enum"], &values) != nil {
-			return nil
+			return false, nil
 		}
 		if !slices.Contains(values, any("")) {
-			return nil
+			return false, nil
 		}
 		// 纯枚举排除：not 里除 enum（或 const）外只有与节点一致的 type:"string" 与说明字段；带其他约束（pattern 等）时排除的是
 		// 同时满足各约束的值，去掉空串只会少排除，不能再改写为 minLength
@@ -810,50 +1111,56 @@ func normalizeNot(schema map[string]json.RawMessage) error {
 				pure = false
 			}
 		}
-		if values = excludeEmptyString(schema, values, pure); len(values) == 0 {
+		values, widened = excludeEmptyString(schema, values, pure)
+		if len(values) == 0 {
 			delete(schema, "not")
-			return nil
+			return widened, nil
 		}
 		encoded, err := json.Marshal(values)
 		if err != nil {
-			return err
+			return false, err
 		}
 		sub["enum"] = encoded
 		encoded, err = json.Marshal(sub)
 		if err != nil {
-			return err
+			return false, err
 		}
 		schema["not"] = encoded
-		return nil
+		return widened, nil
 	case '[':
 		var values []any
 		if err := json.Unmarshal(trimmed, &values); err != nil {
-			return fmt.Errorf("schema.not 必须是 JSON object")
+			return false, fmt.Errorf("schema.not 必须是 JSON object")
 		}
-		return setNotEnum(schema, excludeEmptyString(schema, values, true))
+		values, widened = excludeEmptyString(schema, values, true)
+		return widened, setNotEnum(schema, values)
 	default:
 		var value any
 		if err := json.Unmarshal(trimmed, &value); err != nil {
-			return fmt.Errorf("schema.not 必须是 JSON object")
+			return false, fmt.Errorf("schema.not 必须是 JSON object")
 		}
-		return setNotEnum(schema, excludeEmptyString(schema, []any{value}, true))
+		var values []any
+		values, widened = excludeEmptyString(schema, []any{value}, true)
+		return widened, setNotEnum(schema, values)
 	}
 }
 
 // excludeEmptyString 去掉排除值里官网拒收的空串，返回其余排除值。pure 表示 not 只是纯枚举排除：这时节点类型为 string（不是联合类型）
 // 就改写为 minLength 1（已有不小于 1 的 minLength 时不动），表达“不能为空串”；联合类型与其他节点类型不加 minLength，
-// 只是不再排除空串（不收紧其余类型的取值）
-func excludeEmptyString(schema map[string]json.RawMessage, values []any, pure bool) []any {
+// 只是不再排除空串（不收紧其余类型的取值）。widened 表示排除了空串却没有改写为 minLength（节点因此可以为空串）
+func excludeEmptyString(schema map[string]json.RawMessage, values []any, pure bool) (_ []any, widened bool) {
 	if !slices.Contains(values, any("")) {
-		return values
+		return values, false
 	}
+	widened = true
 	if typeName, err := schemaString(schema["type"], "type"); pure && err == nil && strings.EqualFold(typeName, "string") {
+		widened = false
 		var minLength int64
 		if json.Unmarshal(schema["minLength"], &minLength) != nil || minLength < 1 {
 			schema["minLength"] = json.RawMessage("1")
 		}
 	}
-	return slices.DeleteFunc(slices.Clone(values), func(value any) bool { return value == any("") })
+	return slices.DeleteFunc(slices.Clone(values), func(value any) bool { return value == any("") }), widened
 }
 
 // setNotEnum 把排除值写成 not+enum；没有排除值时删除 not

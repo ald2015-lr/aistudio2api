@@ -24,19 +24,30 @@ func TestPlaygroundSchemaHintChars(t *testing.T) {
 		t.Fatalf("strict 函数附上的 Schema 字数 = %d，期望 %d", chars, want)
 	}
 	degraded := GenerateRequest{Tools: Tools{Functions: []FunctionDeclaration{{
-		Name: "lookup", Parameters: json.RawMessage(`{"type":"object","properties":{"ids":{"type":"array","uniqueItems":true,"items":{"type":"string"}}}}`),
+		Name: "lookup", Parameters: json.RawMessage(`{"type":"object","properties":{"version":{"const":2}}}`),
 	}}}}
 	if chars := playgroundSchemaHintChars(degraded); chars <= 0 {
 		t.Fatalf("降级编码的函数应计入附上的 Schema，得到 %d", chars)
+	}
+	// uniqueItems 现在不编码、精确编码其余部分，完整 Schema 照旧附上：字数与改前（整个降级时）相同
+	unique := `{"type":"object","properties":{"ids":{"type":"array","uniqueItems":true,"items":{"type":"string"}}}}`
+	uniqueRequest := GenerateRequest{Tools: Tools{Functions: []FunctionDeclaration{{Name: "lookup", Parameters: json.RawMessage(unique)}}}}
+	if chars, want := playgroundSchemaHintChars(uniqueRequest), int64(utf8.RuneCountInString(strictSchemaHintPrefix+unique)); chars != want {
+		t.Fatalf("uniqueItems 的函数附上的 Schema 字数 = %d，期望与改前相同的 %d", chars, want)
 	}
 	none := strict
 	none.Tools.ToolConfig.Mode = "none"
 	if chars := playgroundSchemaHintChars(none); chars != 0 {
 		t.Fatalf("tool choice none 不发送函数，字数应为 0，得到 %d", chars)
 	}
-	response := GenerateRequest{Config: GenerationConfig{ResponseSchema: json.RawMessage(`{"type":"object","properties":{"tags":{"type":"array","uniqueItems":true,"items":{"type":"string"}}}}`)}}
+	response := GenerateRequest{Config: GenerationConfig{ResponseSchema: json.RawMessage(`{"type":"object","properties":{"version":{"const":2}}}`)}}
 	if chars := playgroundSchemaHintChars(response); chars <= 0 {
 		t.Fatalf("降级的结构化输出 Schema 应计入附上的 Schema，得到 %d", chars)
+	}
+	uniqueResponse := `{"type":"object","properties":{"tags":{"type":"array","uniqueItems":true,"items":{"type":"string"}}}}`
+	response = GenerateRequest{Config: GenerationConfig{ResponseSchema: json.RawMessage(uniqueResponse)}}
+	if chars, want := playgroundSchemaHintChars(response), int64(utf8.RuneCountInString(schemaResponseHintPrefix+uniqueResponse)); chars != want {
+		t.Fatalf("uniqueItems 的结构化输出附上的 Schema 字数 = %d，期望与改前相同的 %d", chars, want)
 	}
 	encodable := GenerateRequest{Config: GenerationConfig{ResponseSchema: parameters}}
 	if chars := playgroundSchemaHintChars(encodable); chars != 0 {

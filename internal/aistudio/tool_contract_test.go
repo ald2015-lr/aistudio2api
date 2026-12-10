@@ -204,6 +204,21 @@ func TestFunctionDeclarationSchemaFallback(t *testing.T) {
 	if _, err := encodeFunctionDeclaration(FunctionDeclaration{Name: "deep", Parameters: json.RawMessage(deep)}); err == nil {
 		t.Fatal("超过嵌套上限应返回错误")
 	}
+
+	// 只有本地 $ref（与 uniqueItems）时内联后精确编码，完整 Schema 照旧附在说明里
+	refOnly := `{"type":"object","$defs":{"id":{"type":"string","pattern":"^[a-z]+$"}},"properties":{"id":{"$ref":"#/$defs/id"},"tags":{"type":"array","uniqueItems":true,"items":{"type":"string"}}},"required":["id"]}`
+	wire, err = encodeFunctionDeclaration(FunctionDeclaration{Name: "lookup", Description: "Find a record", Parameters: json.RawMessage(refOnly)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ = json.Marshal(wire[2])
+	const exact = `[6,null,null,null,null,null,[["id",[1,null,null,null,null,null,null,null,null,null,null,null,null,null,"^[a-z]+$"]],["tags",[5,null,null,null,null,[1]]]],["id"]]`
+	if string(encoded) != exact {
+		t.Fatalf("内联后的参数线格式 %s，期望 %s", encoded, exact)
+	}
+	if description, _ := wire[1].(string); description != "Find a record\n"+strictSchemaHintPrefix+refOnly {
+		t.Fatalf("说明没有照旧附上完整 Schema: %q", description)
+	}
 }
 
 // TestBuildFunctionCallingConfig Build 通道按原生 functionCallingConfig 执行必须调用、指定函数与 strict
@@ -297,5 +312,23 @@ func TestResponseSchemaFallback(t *testing.T) {
 	deep := strings.Repeat(`{"type":"array","items":`, maxSchemaDepth+2) + `{"type":"string"}` + strings.Repeat(`}`, maxSchemaDepth+2)
 	if _, err := encodeResponseSchema(json.RawMessage(deep)); err == nil {
 		t.Fatal("超过嵌套上限应返回错误")
+	}
+
+	// 上面的 Schema 现在内联 $ref、省略 uniqueItems 与 exclusiveMaximum 后精确编码（完整 Schema 照旧附上）；数值常量仍降级
+	encoded, _ = json.Marshal(wire)
+	if !strings.HasPrefix(string(encoded), `[6,null,"The response must follow this JSON Schema: `) ||
+		!strings.HasSuffix(string(encoded), `,null,null,null,[["score",[2]],["tags",[5,null,null,null,null,[1]]]]]`) {
+		t.Fatalf("内联后应精确编码: %s", encoded)
+	}
+	degraded := json.RawMessage(`{"type":"object","properties":{"version":{"const":2},"name":{"type":"string"}}}`)
+	wire, err = encodeResponseSchema(degraded)
+	if err != nil {
+		t.Fatalf("降级编码失败: %v", err)
+	}
+	description, _ := wireDescription(wire)
+	encoded, _ = json.Marshal(wire[6])
+	if description != "The response must follow this JSON Schema: "+string(degraded) ||
+		string(encoded) != `[["name",[1]],["version",[3,null,"The value must be: 2",null,null,null,null,null,null,null,2,2]]]` {
+		t.Fatalf("数值常量应降级: %q %s", description, encoded)
 	}
 }

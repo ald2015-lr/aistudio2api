@@ -217,9 +217,14 @@ func restoreFunctionNames(functions []FunctionDeclaration, emit func(Event) erro
 
 // encodeFunctionDeclaration 编码 Playground 函数声明。
 //
-// 参数 Schema 含 Playground 无法编码的写法（$ref/$defs、uniqueItems、examples、数值或 null 常量、非字符串 enum 等）时，
-// 不让整个请求失败：改为只编码层级与类型（toolSchemaShape），并把完整 Schema 附在函数说明里交给模型遵守。
-// strict 函数同样附上完整 Schema。超过大小或嵌套上限的 Schema 仍直接报错
+// 参数 Schema 里指向根 $defs/definitions 的本地 $ref 先内联（inlineSchemaRefs）；线格式没有对应字段的 exclusiveMaximum、uniqueItems、
+// multipleOf、examples、deprecated、readOnly、writeOnly 不编码（unwiredSchemaKeywords）。内联过或省略了这些字段时，完整 Schema
+// 附在函数说明里交给模型遵守（改前这些 Schema 整个降级，同样附上，说明不变）。
+//
+// 仍含 Playground 无法编码的写法（保留下来的 $ref、数值或 null 常量、非字符串 enum 等）时，不让整个请求失败：改为只编码层级与类型
+// （toolSchemaShape），并把完整 Schema 附在函数说明里。strict 函数同样附上完整 Schema。超过大小或嵌套上限的 Schema 仍直接报错。
+//
+// 新的编码出任何错误时（如内联或省略字段后编码走到了改前降级时走不到的超深节点），按改前的方式编码，结果与改前逐字节相同
 func encodeFunctionDeclaration(declaration FunctionDeclaration) ([]any, error) {
 	wire, _, err := encodeFunctionDeclarationHint(declaration)
 	return wire, err
@@ -230,31 +235,55 @@ func encodeFunctionDeclarationHint(declaration FunctionDeclaration) ([]any, int6
 	if declaration.Name == "" {
 		return nil, 0, fmt.Errorf("function declaration 缺少名称")
 	}
-	// required 列出的未定义属性补上 {}（超过大小或嵌套上限的 Schema 不补，由 encodeJSONSchema 照常拒绝）
+	// required 列出的未定义属性补上 {}（超过大小或嵌套上限的 Schema 不补，由 encodeJSONSchema 照常拒绝）。
+	// 补齐在内联之前，$defs、definitions 里的定义一并补齐，内联只复制定义。补齐不处理位于最大层数（64 层）的节点：定义里这一层的节点
+	// 在根 $ref 展开后上移到 63 层，被 properties 里的 $ref 引用时仍在 64 层，都会发出去，其中 required 列出的未定义属性
+	// 会被上游以 property is not defined 拒绝。内联后仍有未定义的属性时不内联（改前整个降级，这一层发不出去）；
+	// 省略了七个字段时同样检查（见 encodeFunctionDeclarationWith）
 	raw := defineRequiredProperties(normalizeFunctionParameters(declaration.Parameters))
-	parameters, err := encodeJSONSchema(raw)
+	source, inlined := inlineSchemaRefs(raw)
+	if inlined && schemaRequiresUndefined(source) {
+		source, inlined = raw, false
+	}
+	if wire, hint, err := encodeFunctionDeclarationWith(declaration, raw, source, inlined, false); err == nil {
+		return wire, hint, nil
+	}
+	return encodeFunctionDeclarationWith(declaration, raw, raw, false, true)
+}
+
+// encodeFunctionDeclarationWith 编码函数声明：source 为要编码的 Schema（内联后的或原 Schema），raw 为附在说明里的原 Schema，
+// inlined 表示 source 由内联得到（改前整个降级，见 schemaNotes.degradedBefore）；legacy 为真时按改前的接受字段编码（见 schemaNotes），
+// 与改前的结果逐字节相同
+func encodeFunctionDeclarationWith(declaration FunctionDeclaration, raw json.RawMessage, source json.RawMessage, inlined bool, legacy bool) ([]any, int64, error) {
+	notes := schemaNotes{legacy: legacy, degradedBefore: inlined}
+	parameters, err := encodeJSONSchemaNotes(source, &notes)
+	if err == nil && notes.unwired && schemaRequiresUndefined(source) {
+		// 省略了七个字段：改前整个降级，降级形状没有 not、prefixItems。参数补齐过 required，只剩补齐不处理的 64 层节点
+		// （如 63 层节点的 not 的子 Schema）里列出的未定义属性，精确编码会发出去、被上游拒绝。返回错误，由调用方按改前的方式编码
+		return nil, 0, errSchemaRequiresUndefined
+	}
 	degraded := false
 	if err != nil {
 		if isSchemaLimitError(err) {
 			return nil, 0, fmt.Errorf("parameters: %w", err)
 		}
 		var schema any
-		if json.Unmarshal(raw, &schema) != nil {
+		if json.Unmarshal(source, &schema) != nil {
 			return nil, 0, fmt.Errorf("parameters: %w", err)
 		}
 		shape, marshalErr := json.Marshal(toolSchemaShape(schema, 0))
 		if marshalErr != nil {
 			return nil, 0, marshalErr
 		}
-		parameters, err = encodeJSONSchema(shape)
+		parameters, err = encodeJSONSchemaNotes(shape, &schemaNotes{legacy: legacy})
 		if err != nil {
 			return nil, 0, fmt.Errorf("parameters: %w", err)
 		}
 		degraded = true
 	}
 	description := declaration.Description
-	// enum 里有空串时编码去掉了空串（官网拒收），同样附上完整 Schema
-	if degraded || declaration.Strict || schemaHasEmptyEnum(raw) {
+	// enum 里有空串时编码去掉了空串（官网拒收），同样附上完整 Schema；内联过或省略了字段时附上（改前整个降级，同样附上）
+	if degraded || declaration.Strict || schemaHasEmptyEnum(raw) || inlined || notes.unwired {
 		description = appendSchemaHint(description, "Arguments must follow this JSON Schema: ", raw)
 	}
 	var wireDescription any
@@ -281,19 +310,40 @@ func appendSchemaHint(description string, prefix string, raw json.RawMessage) st
 	return strings.TrimSpace(description + "\n" + prefix + compact.String())
 }
 
-// encodeResponseSchema 编码 Playground 结构化输出 Schema。含 Playground 无法编码的写法时与函数参数一样降级：
+// encodeResponseSchema 编码 Playground 结构化输出 Schema。与函数参数一样先内联本地 $ref、省略线格式没有的字段，
+// 内联过或省略了字段时把完整 Schema 附在根节点说明里（改前这些 Schema 整个降级，同样附上）。仍含 Playground 无法编码的写法时降级：
 // 只编码层级与类型，把完整 Schema 附在根节点说明里交给模型遵守（原先整个请求返回 400）。
-// 超过大小或嵌套上限的 Schema 仍直接报错；Build 通道原样发送 responseJsonSchema，不经过这里
+// 超过大小或嵌套上限的 Schema 仍直接报错；新的编码出任何错误时按改前的方式编码。Build 通道原样发送 responseJsonSchema，不经过这里
 func encodeResponseSchema(raw json.RawMessage) ([]any, error) {
 	wire, _, err := encodeResponseSchemaHint(raw)
 	return wire, err
 }
 
-// encodeResponseSchemaHint 同 encodeResponseSchema，另返回降级时附在根说明里的完整 Schema 提示字数（没有附时为 0）
+// encodeResponseSchemaHint 同 encodeResponseSchema，另返回附在根说明里的完整 Schema 提示字数（没有附时为 0）
 func encodeResponseSchemaHint(raw json.RawMessage) ([]any, int64, error) {
-	wire, err := encodeJSONSchema(raw)
-	if err == nil && schemaHasEmptyEnum(raw) {
-		// enum 里的空串编码时去掉了（官网拒收）：完整 Schema 附在根节点说明里
+	source, inlined := inlineSchemaRefs(raw)
+	// 结构化输出不做 required 补齐：内联后定义里的 required 会发出去，列出定义里没有的属性时上游以 property is not defined 拒绝
+	// （改前整个降级，看不到这一层）。这样的 Schema 不内联，按原 Schema 编码；省略了七个字段的同样处理，见 encodeResponseSchemaWith
+	if inlined && schemaRequiresUndefined(source) {
+		source, inlined = raw, false
+	}
+	if wire, hint, err := encodeResponseSchemaWith(raw, source, inlined, false); err == nil {
+		return wire, hint, nil
+	}
+	return encodeResponseSchemaWith(raw, raw, false, true)
+}
+
+// encodeResponseSchemaWith 编码结构化输出 Schema，参数同 encodeFunctionDeclarationWith
+func encodeResponseSchemaWith(raw json.RawMessage, source json.RawMessage, inlined bool, legacy bool) ([]any, int64, error) {
+	notes := schemaNotes{legacy: legacy, degradedBefore: inlined}
+	wire, err := encodeJSONSchemaNotes(source, &notes)
+	if err == nil && notes.unwired && schemaRequiresUndefined(source) {
+		// 省略了七个字段：改前整个降级，降级形状没有 not、prefixItems，那里 required 列出的未定义属性发不出去；精确编码会发出去、
+		// 被上游拒绝（结构化输出不补齐 required）。返回错误，由调用方按改前的方式编码
+		return nil, 0, errSchemaRequiresUndefined
+	}
+	if err == nil && (schemaHasEmptyEnum(raw) || inlined || notes.unwired) {
+		// enum 里的空串编码时去掉了（官网拒收）、内联过或省略了字段：完整 Schema 附在根节点说明里
 		description, _ := wireDescription(wire)
 		hinted := appendSchemaHint(description, "The response must follow this JSON Schema: ", raw)
 		if hinted == description {
@@ -305,7 +355,7 @@ func encodeResponseSchemaHint(raw json.RawMessage) ([]any, int64, error) {
 		return wire, 0, err
 	}
 	var schema any
-	if json.Unmarshal(raw, &schema) != nil {
+	if json.Unmarshal(source, &schema) != nil {
 		return nil, 0, err
 	}
 	shape := toolSchemaShape(schema, 0)
@@ -316,12 +366,15 @@ func encodeResponseSchemaHint(raw json.RawMessage) ([]any, int64, error) {
 	if marshalErr != nil {
 		return nil, 0, marshalErr
 	}
-	wire, shapeErr := encodeJSONSchema(encoded)
+	wire, shapeErr := encodeJSONSchemaNotes(encoded, &schemaNotes{legacy: legacy})
 	if shapeErr != nil {
 		return nil, 0, err
 	}
 	return wire, schemaHintChars(description, hinted), nil
 }
+
+// errSchemaRequiresUndefined 表示新编码会发出 required 列出的未定义属性，改用改前的方式编码（不会返回给调用方）
+var errSchemaRequiresUndefined = errors.New("Schema 的 required 列出未定义的属性")
 
 // wireDescription 返回已编码 Schema 数组的说明（第 3 位）
 func wireDescription(wire []any) (string, bool) {
