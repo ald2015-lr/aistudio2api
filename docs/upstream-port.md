@@ -4,6 +4,8 @@
 
 > **v0.3.18 / v0.3.19 评估的 T1（2026-12-10）**：用户 12-10 批了这次评估（文档在仓库外）的特批项 T1，已做：GenerateContent 根数组与 generation config 末尾的 null 不再发送（照原项目 v0.3.18），根数组至少保留到 field 5（WAA proof）；字段、取值与顺序都不变。3.3 ② 之后不带能力码 18、不思考的请求在 generation config 末尾多出的一串 null，和 `long-` 官网续写第一轮根数组末尾的一串 null，都随之去掉。规则见 [protocol.md](protocol.md#generatecontent)。这次评估的其余各项另行决定。
 
+> **v0.3.18 / v0.3.19 评估的批 5（2026-12-10）**：用户 12-10 回复“按推荐”：批 5 做、排在多服务器 C2 之前，第 2 项的 Cookie 修正按不碰禁区处理。已做 1a、2 ②③④、4、5、6，各一个提交，都不加配置键：1a 本地分词缓存（≥1 KB 的文本按内容缓存 token 数，最多 65,536 条、约 4 MiB，计数与不缓存时相同，`/api/debug/perf` 加命中统计）；2 ②③④（Set-Cookie 的 `Domain` 不带前导点时补上、替换原条目而不是另存一条，`Max-Age` 优先于已过的 `Expires`，一批先全部解析再合并，照原项目 v0.3.18；`WAA_BACKEND=go` 下 Go 运行时改存为 `.google.com` 的 Cookie 写回认证文件时丢掉没有导出的不带点旧条目，运行时先轮换时只留一条新值，浏览器后端不受影响；Go 通道先轮换或旧导出晚写回时两条都留，见 protocol.md）；4（工具参数与结构化输出 Schema 里指向根 `$defs`/`definitions` 的本地 `$ref` 先内联，`uniqueItems`、`exclusiveMaximum` 等七个字段从线格式省略、不再让整个 Schema 降级；新编码失败时按原先的方式编码，原先能接受的函数说明不变）；5（OpenAI Chat 与 Responses 数组形式的系统提示以换行拼接）；6（转录清理时 DriveDelete 的 404 按已删除处理）。与原项目不同的地方都往保守的方向（第 2 项先找规范的 `.google.com` 条目；第 4 项只展开旁边只有注解、目标为 object 的 `$ref`，超过上限时整个不内联，结构化输出照旧附完整 Schema），见各提交说明。规则见 [protocol.md](protocol.md)，设计见 [development.md](development.md)。旧合并留下的不带点 Cookie 重复条目没有清理，等 L6 的结果再定，见 docs/handoff.md 第 5 节第 6 项。不在这一批：第 2 项 ①（看 L6 的“带分区 Cookie”，是 0 就不做）、1a′、1a″（条件项）；不做：1b、zstd、原第 3 项、第 9 项、multipleOf 改走 Build。
+
 - 对照的代码：分叉 main ccd91c6；原项目（Mag1cFall/AIStudio2API）v0.3.15 ddb1af5、v0.3.16 3a85bde、v0.3.17 5deae85。
 - 文中“分叉”指本仓库，“原项目”指 Mag1cFall/AIStudio2API。把握分大、中、小；依据标【读码】【探针】。
 - 评估时在仓库外的临时副本里做过试做补丁和探针，可能已随临时目录丢失；实施时按第七节的位置重新实现。

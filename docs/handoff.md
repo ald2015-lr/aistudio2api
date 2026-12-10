@@ -9,7 +9,10 @@
 - **“上游 429”标签（`24eddf9`）与对应的本文档更新 12-09 已快进进 main（`6c78900`，CI 绿，run 48302584737）。**
 - **额度 P2（`f60b437` 功能、`5bbd61c` 金样）与对应的本文档更新 12-10 已快进进 main（`3e001ac`，CI 绿，run 48459178004）。**
 - **额度 P3＋号池额度一览（`691b4b5`、`02904ee`、`b00317f`）与对应的本文档更新 12-10 已快进进 main（`3f296ff`，CI 绿，run 48506412916）。**
-- **开发分支 `claude/affectionate-hawking-7bf2l3` = main + 模型目录按内容只存一份（`dea6802` 账户池的 Playground 与 Build 目录按内容共用一份、`b66b383` `CachedModels` 按切片身份跳过重复目录）+ 本文档更新。** 各账户的目录、`/v1/models`、调度、写盘缓存格式与日志逐字节不变，没有新配置键，金样不变。第 3.2～3.4 节的门禁与金样按 `b66b383` 的提交说明已通过，按 3.6 快进进 main，看 CI。
+- **模型目录按内容只存一份（`dea6802`、`b66b383`）、对应的本文档更新与测试修复 `37975fb` 12-10 已快进进 main（`37975fb`，CI 绿，run 48555536048）。**
+- **跨太平洋零点的测试（`cd98f1a`，只改测试）、原项目 v0.3.18/v0.3.19 评估的 T1（`5b561f1`）与测试修复 `a3adaae` 12-10 已快进进 main（`a3adaae`，CI 绿，run 48605131087）。**
+- **同一评估的 T3（`46bdb69`，Camoufox 少开辅助进程，用户选的方案 B）与测试修复 `06d14e1` 12-10 已快进进 main（`06d14e1`，CI 绿，run 48614793429）。**
+- **开发分支 `claude/affectionate-hawking-7bf2l3` = main + 同一评估的批 5（1a 本地分词缓存、2 的 ②③④ Set-Cookie 合并与 go 模式的写回、4 Schema 本地 `$ref` 内联与七个字段、5 系统提示数组换行拼接、6 转录 404，各一个提交）+ 本文档更新。** 没有新配置键，`/api/status` 与 AdminStatus 不变；第 3.4 节的金样测试通过，`internal/app/testdata` 不变；不碰 waa、chromeauth、proxydial*、proxyrelay、camoufoxnative、`runtime_go.go`、`runtime_native.go` 与 bindingPrompt，`upload.go` 只改一处日志条件。第 3.2～3.4 节的全部门禁（3.3 的离线运行含 aistudio、api、cluster、app）与金样通过后按 3.6 快进进 main，看 CI。要点、留待以后的事与 L6 见第 5 节第 6 项。
 - CI（`.github/workflows/build.yml`）只在推送 main、打 `v*` 标签、PR 和手动触发时运行，**推送开发分支不会跑 CI**。
 - 用户 12-08 决定：服务器等这一轮工作全部做完后统一更新（更新命令与批 4 之后第一次更新的说明见第 7 节）。
 - 运维脚本 `tools/split-migrate.sh` 只在分支 `claude/split-migrate`（`17fdc70`），不进 main，见第 9 节。
@@ -69,8 +72,12 @@
 | “上游 429”标签 | 完成，在 main（`24eddf9`，CI 绿）：模型目录同步的全局暂停原因拆成“上游 429”与“出口连不通”（拨号或代理握手失败），状态接口加 `unreachable_1h`、汇总行加 `出口连不通=`，暂停与调度行为不变 |
 | 额度 P2（学习期试探闸门 `QUOTA_PROBE_LIMIT`） | 完成，在 main（`f60b437`、`5bbd61c`，CI 绿）。默认 1、更新后即开启；7 个细节按用户 12-09 的答复（全部按推荐）。设计、唤醒规则与测试见 docs/development.md“额度学习期试探闸门（P2）”与提交说明 |
 | 额度 P3（可观测性）＋号池额度一览 | 完成，在 main（`691b4b5`、`02904ee`、`b00317f`，CI 绿）：额度试探的学习期与暂停写进运行日志的状态行、`/api/status` 的 `quota_probe` 与管理页侧栏；号池额度一览为 `GET /api/quota/overview` 与用量页卡片。没有新配置键；规格的两个待定按用户 12-10 的答复（按推荐），见第 5 节第 4 项。设计与测试见 docs/development.md“额度可观测性与号池额度一览（P3）”与提交说明 |
-| 模型目录按内容只存一份 | 完成（`dea6802`、`b66b383`），全部门禁通过后随本文档并进 main：账户池的 Playground 与 Build 目录按完整内容共用一份只读切片（共用表按标记清除），`CachedModels` 按切片身份跳过重复的目录；各账户的目录、`/v1/models`、调度、写盘缓存格式与日志逐字节不变，没有新配置键。要点与内存数字见第 5 节第 5 项；设计、测量与服务器上核对内存的办法见 docs/development.md“模型目录按内容只存一份”与提交说明 |
-| 原项目 v0.3.18 评估 | 没开始 |
+| 模型目录按内容只存一份 | 完成，在 main（`dea6802`、`b66b383`，CI 绿）：账户池的 Playground 与 Build 目录按完整内容共用一份只读切片（共用表按标记清除），`CachedModels` 按切片身份跳过重复的目录；各账户的目录、`/v1/models`、调度、写盘缓存格式与日志逐字节不变，没有新配置键。要点与内存数字见第 5 节第 5 项；设计、测量与服务器上核对内存的办法见 docs/development.md“模型目录按内容只存一份”与提交说明 |
+| 跨太平洋零点的测试 | 完成，在 main（`cd98f1a`，CI 绿）；见第 4 节第 15 条 |
+| 原项目 v0.3.18/v0.3.19 评估 | 完成（评估稿在仓库外）。用户 12-10 回复“按推荐”，各项的决定与去向见第 5 节第 6 项 |
+| 评估的 T1（请求正文与生成配置末尾不发 null） | 完成，在 main（`5b561f1`，CI 绿）；规则见 docs/protocol.md 的 GenerateContent 一节 |
+| 评估的 T3（Camoufox 少开辅助进程） | 完成，在 main（`46bdb69`，CI 绿）：用户选方案 B，只加 6 项启动首选项（见 `docs/upstream-port.md` 3.7）；上线前后的检查见第 7 节 |
+| 评估的批 5（1a、2 ②③④、4、5、6） | 完成（5 个提交），全部门禁通过后随本文档并进 main：本地分词缓存、Set-Cookie 合并修正（含 go 模式写回认证文件时丢掉运行时改存后留下的不带点旧条目）、Schema 本地 `$ref` 内联与七个字段、OpenAI 系统提示数组换行拼接、转录清理 404 按已删除处理。没有新配置键；第 3.4 节的金样测试通过，`internal/app/testdata` 不变。要点、留待以后的事与 L6 见第 5 节第 6 项；规则见 docs/protocol.md，设计见 docs/development.md“本地分词缓存”与 Schema 一段 |
 | 多服务器 C2～C5 | 没开始。计划见 `docs/cluster-plan.md` §6～§9 |
 | 多服务器 1b、2、3 | 没开始 |
 
@@ -179,7 +186,7 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 
 ## 5. 下一步
 
-1. 本批（模型目录按内容只存一份＋本文档）快进进 main，看 CI。
+1. 本批（原项目 v0.3.18/v0.3.19 评估的批 5＋本文档）全部门禁通过后快进进 main，看 CI。
 2. ~~“上游 429”标签~~：已完成（`24eddf9`）。原写的新原因是“代理连不通”，实现时改为“出口连不通”：直连（没有代理）时同样的拨号失败说明连不上上游，“出口”两种情况都对，也与已有的“出口限流”、IP 池日志的“出口连不通”同一套用词。SOCKS5 代理连不上（外层 `socks connect`）与 HTTP CONNECT 非 200 原本就不算全局暂停，这次照旧。
 3. ~~额度 P2~~：已完成（`f60b437`、`5bbd61c`）。实现比原计划多了唤醒规则（释放的名额按到达顺序交给等待最久的一个请求；成功、暂停、改设置等状态变化唤醒被冷启动拒绝的等待者；调度系统来的唤醒照旧沿队伍转交，P2 自己的唤醒不沿队伍转交），这是为了同时避免同一时刻的空转重试与对有热 Worker 可用的请求的不公平，细节与对照测试见 docs/development.md。
 4. ~~额度 P3＋号池额度一览~~：已完成（`691b4b5`、`02904ee`、`b00317f`）。
@@ -196,10 +203,22 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
    - CPU（4 核沙箱，1.24 万个账户、Build 启用）：`CachedModels` 锁内约 18～21ms → 0.49～0.59ms，锁外合并 0.55～0.59s → 0.24～0.25ms；合成号池 1.5 万个账户共用一份 Build 目录时 `buildOnlyModelsLocked` 8.0～11.9ms → 0.43～0.48ms。共用表一次清理约 0.33ms（在账户池锁内），一次命中约 0.25ms（在锁外）。
    - 真实目录的大小与种数还没在服务器上核对，节省的内存与它成正比、不会增加。规格里可选的服务器测量不挡实施，见第 6 节；核对办法写在 docs/development.md 该条末尾。
    - `service.go` 只改 `CachedModels` 的一处注释，没动 bindingPrompt；金样不变。
-6. **评估原项目 v0.3.18** 有没有要移植的改动（约半天）。
+6. ~~评估原项目 v0.3.18~~：已完成，v0.3.19 一起评（评估稿在仓库外，对照分叉 `37975fb` 与原项目 v0.3.17～v0.3.19）。用户 12-10 回复“按推荐”。
+   - T1：已完成，在 main（`5b561f1`）。T3：用户选方案 B（去掉页面看得到的 JS 校验一项，只加其余 6 项），已完成，在 main（`46bdb69`），见 `docs/upstream-port.md` 3.7 与第 7 节的 B1、B2。
+   - 批 5（本批；用户定了排在多服务器 C2 之前，第 2 项的 Cookie 修正按不碰禁区处理），各一个提交：
+     - 1a 本地分词缓存（`tokenizer_cache.go`）：≥1 KB 的文本以 maphash 为键缓存 token 数（字节数也相同才算命中），最近最少使用、最多 65,536 条，只存哈希不存文本，不含指针的布局满时约 4.25 MiB；计数与不缓存时逐一相同。4 核沙箱基准：20 万 token 的 Anthropic 上下文估算 385～398 ms → 33～35 ms（剩下的几乎都是不足 1 KB、不缓存的短文本）。`GET /api/debug/perf` 加 `token_cache`，`./start.sh diag` 第 4b 段多一行命中率；没有状态字段、周期日志与配置键。
+     - 2 Set-Cookie 合并的 ②③④（`auth.go` 照原项目 v0.3.18，另在 `accounts.go` 的写回 `mergeStateCookies` 加一条规则）：带 `Domain` 的去首尾空白、转小写、补前导点；找要替换的条目时先找域完全相同的，没有再找去点后相同的第一条（跳过来源主机自己的 host-only 条目），替换的条目保留位置、域改存为带点的写法（如 `.google.com`）；带 `Domain` 的删除把规范条目与不带点的重复条目一起删；`Max-Age>0` 优先于已过的 `Expires`；一批先全部解析，有一个解析不了就整批不写。Go 通道的 Cookie 头与签名值只在出现这类头或重复条目时变化，变化后与浏览器发的一致（下面的反方向除外）。`chromeauth/verify.go`（只在 Windows 上的 Chrome OAuth 导入验证）经同一个函数同样按 ②③④ 合并，代码不改，效果同样与浏览器一致；用户的 Linux 服务器不运行它。`Domain=google.com` 的 SIDCC 轮换现在是原地轮换，照常按 30 秒暂存写盘。`WAA_BACKEND=go` 下 Go 运行时（自己保留一份 Cookie）把只存了不带点条目的 Cookie 原地改存为 `.google.com` 后，写回认证文件时丢掉没有导出、而导出里有同名同路径带点条目的不带点旧条目（只这一个方向，带分区键的不动），运行时先轮换时认证文件里只留一条新值，签名与 Cookie 头取到新值；只改合并时这里会留下 `google.com` 旧条目在前、签名取到旧值（复查时发现的退步），在用户“按推荐”批的 Cookie 修正范围内改为在写回时处理。浏览器后端导出时带着 `installCookies` 装进去的 host-only 条目，按原来的规则替换，不丢、不多写盘，写回规则不改变 Cookie 头与签名。反方向（带点的旧条目没有导出、导出了不带点的）照旧两条都留、不带点的旧值在后：签名取到新值，Cookie 头里旧值排在第二。浏览器后端下 Go 通道改存只有不带点条目的 Cookie 之后一直这样（浏览器照样导出 host-only 条目）；go 模式下 Go 通道先于运行时轮换这个 Cookie、或同一 Worker 并发请求里改存之前取的导出晚于之后的导出写回时也这样，下次 Worker 或进程重启前运行时那一份带着带点的条目写回时收敛为一条，先重启就像下面 L6 的规范条目在前的重复条目一样留着。头里写 `Domain=google.com` 时这几种情形改前都只有一条（新值被之后的写回盖回旧值、签名取到旧值），写 `Domain=.google.com` 时改前旧值在前、签名取到旧值。规则见 docs/protocol.md 认证文件一节。
+     - 4 JSON Schema（`schema.go`、`tools.go`）：工具参数与结构化输出里指向根 `$defs`/`definitions` 的本地 `$ref` 先内联（旁边只有注解、目标为 object 才展开；500 次、1 MiB、64 层任一超过就整个不内联），`exclusiveMaximum`、`uniqueItems`、`multipleOf`、`examples`、`deprecated`、`readOnly`、`writeOnly` 从线格式省略、不再让整个 Schema 降级为层级与类型。新编码出任何错误时按原先的方式再编码一次，与改前逐字节相同；原先能接受的函数说明与附加字数不变，完整 Schema 照旧附上。改前（`a3adaae`）143 个输入的结果存为 `testdata/schema_encode_before.json` 逐条对照，新增语料情形的做法见 docs/development.md。CPU：约 11 KB 的 pydantic 风格参数内联后约 32 KB，编码一次 6.5～6.7 ms（改前只编码形状 0.63～0.70 ms，直接发同样大小、没有 `$defs` 的 Schema 5.7～6.1 ms）；没有 `$defs` 的 Schema 只多两次子串查找。
+     - 5 OpenAI Chat 与 Responses 的 system、developer 消息为数组时各段以换行拼接（照原项目 v0.3.18，原先首尾相连）；Gemini 多 part、字符串形式、Anthropic 的 system 块与 `instructions` 不变。发数组的客户端（LiteLLM 等转换器）更新后上游前缀缓存与降级判定记忆各重置一次。
+     - 6 转录清理临时 Drive 文件时 DriveDelete 的 404 按已删除处理：转录照常返回，认证与模型可用照常记下；上传后回滚删除的 404 不再写 WARN（只改日志条件，上传并发与请求形态不变）。
+     - 与原项目不同的地方都往保守的方向：第 2 项先找规范条目；第 4 项只让注解覆盖定义、只展开 object 目标、超限时整个不内联、结构化输出照旧附完整 Schema、新编码失败时退回原先的编码、内联后检查 `required`；1a 用不含指针的最近最少使用表。细节见各提交说明。
+   - 留待以后，不挡上线：
+     - **旧的不带点 Cookie 重复条目与 L6（第 2 项）**：旧合并另存的 `google.com` 条目（与 `.google.com` 同名同路径）不清理：清理后 `installCookies` 装进浏览器的 host-only 条目会在每个受保护请求的 `ReplaceCookies` 导出时又追加回来，反复写盘。规范条目在前时（旧合并把不带点的追加在后，通常如此；上面的反方向先重启时也是这样）更新落在规范条目上，签名取到新值、Cookie 头里旧值排在第二；不带点的条目在前、`.google.com` 在后时（之后浏览器导出才追加了 `.google.com`），签名与 Cookie 头一直取到旧值，直到服务器删除这个 Cookie 或旧条目自己过期。要不要一次性清理，等用户在服务器上跑 L6（命令见第 6 节）再定：“SID系同名重复”是有这种重复的认证文件数，“带分区Cookie”决定第 2 项 ①（分区 Cookie 不进第一方 Cookie 头、不参与签名取值）做不做，是 0 就不做。
+     - **结构化输出的完整 Schema（第 4 项）**：内联后精确编码的结构化输出照旧在根说明附完整 Schema（说明与改前相同；原项目不附）。去掉它每个带 `$defs` 的结构化输出请求可少发最多 16 KB，代价是上游前缀缓存失效一次；用户问到 token 成本时再提。
+   - 其余各项：第 7、8 项与 T7、T8 按用户 12-10 在主服务器的只读检查（L1、L4、L5 为 0，L3 为空）不做；T2 看评估稿附录的 C1（还没跑）；T4～T6 看 B2 等数据再定，统一更新之后单独上线；1a′、1a″ 是条件项，不在这一批；1b、zstd、原第 3 项、第 9 项与 multipleOf 改走 Build 不做。“这一轮”包不包括多服务器 C2～C5 还没定（默认批 5 之后接 C2）。
 7. **多服务器 C2**：模式、节点身份与认领闸门（`docs/cluster-plan.md` §6），连同上面第 4 节第 6 条；**C3**：SSH 通道、分发器、装机、状态与设置同步（§7），**需要用户准备一台 Ubuntu 22.04 新服务器实测**，root 密码只在装机时用一次、不保存；**C4**：请求转发、快速失败、分配与计划内迁移（§8），读过载刹车状态；**C5**：运维闭环（§9）。之后是多服务器 1b（合并账本与诊断）、2（自动故障迁移与滚动更新）、3（体验与自动化）。
 
-12-09 告诉用户的顺序就是 2～7；模型目录按内容只存一份做完后按顺序做第 6 项（评估原项目 v0.3.18）。
+12-09 告诉用户的顺序就是 2～7；第 6 项的批 5 并进 main 之后接第 7 项（用户 12-10 定了批 5 排在多服务器 C2 之前）。
 
 每一批的做法：独立规格 → 实现 → 两轮独立复查 → 第 3 节的全部门禁 → 快进推 main → 看 CI。
 
@@ -209,6 +228,36 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 - 额度上限表与估算剩余次数（用户 12-10 给了按权益 Free/Pro/Ultra 的每账号各模型额度表，表本身不进仓库）：建议在管理页做可修改的“额度上限表”，号池额度一览按账户权益估算今天剩余次数与总容量。待用户回复 3 个问题：这些数是否为每账户每天的请求数、按太平洋时间零点重置；同一账户的 Playground 与 Build 是各一份还是共用；要不要做、排在第 5 节哪一项之前（原问的是排在“模型目录按内容只存一份”之前，用户回复之前那一项已按顺序做完）。用户 12-10 说晚点回复，在那之前按第 5 节的顺序做。另建议用户在两台服务器把 `PAID_ONLY_MODELS` 补上表里 Free 不能用的文本模型（画图模型等用户给模型 ID）。
 - （可选）管理页“需要重新登录”与 403 的账号数，用来核对重启修复的效果。
 - （可选，不挡实施）模型目录按内容只存一份在服务器上的核对：部署前不用重启，发启动日志 `模型目录缓存载入` 那一行的 `目录=` 与最大几个 blob 的大小，用来核对“10～30 种目录、每种 100～230 KB”的假设（1.0～1.65 GB 的估算按它算）；要准确的存活堆，需要带 `GODEBUG=gctrace=1` 重启一台约 25 小时（每次 GC 多一行日志），否则只在重启后 1 小时与 25 小时各读一次 RSS（可能差到两倍）。推荐只发前两个数、看 RSS。做法见 docs/development.md“模型目录按内容只存一份”末尾。
+- （不挡上线）批 5 第 2 项留下的一件事，见第 5 节第 6 项：请用户在服务器上跑下面的 L6、把输出发回，再定要不要一次性清理旧合并留下的不带点 Cookie 重复条目、第 2 项 ① 做不做。
+
+L6：认证文件里带分区 Cookie 的、SID 系 Cookie 同名重复的各有几个（在程序目录里跑，只输出个数，不含邮箱与 Cookie 值；认证目录不是默认的 `auth` 时换成实际的）：
+
+```bash
+find auth -name storage-state.json -print0 | python3 -I -c '
+import json, sys
+total = part = dup = bad = 0
+for p in sys.stdin.buffer.read().split(b"\0"):
+    if not p:
+        continue
+    total += 1
+    try:
+        with open(p, "rb") as f:
+            cookies = json.load(f).get("cookies") or []
+    except Exception:
+        bad += 1
+        continue
+    if any(c.get("partitionKey") for c in cookies):
+        part += 1
+    seen = {}
+    for c in cookies:
+        if "SID" in c.get("name", ""):
+            k = (c.get("name"), c.get("domain", "").lstrip(".").lower(), c.get("path"), c.get("partitionKey") or "")
+            seen[k] = seen.get(k, 0) + 1
+    if any(v > 1 for v in seen.values()):
+        dup += 1
+print("认证文件=%d 读不了=%d 带分区Cookie=%d SID系同名重复=%d" % (total, bad, part, dup))
+'
+```
 
 Drive 授权的账户比例、移植计划附二第 3 条的输出与 Plus 账户数、服务器的 `go version` 用户 12-08 已答复或已决定，见 `docs/upstream-port.md` 第六节第 4～6 项。
 
