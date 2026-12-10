@@ -7,6 +7,7 @@ import UiIcon from './UiIcon.vue'
 import UiSelect from './UiSelect.vue'
 import FilterMenu from './usage/FilterMenu.vue'
 import KpiCard from './usage/KpiCard.vue'
+import QuotaOverviewCard from './usage/QuotaOverviewCard.vue'
 import RangePicker from './usage/RangePicker.vue'
 import RankingTable from './usage/RankingTable.vue'
 import RecordsTable from './usage/RecordsTable.vue'
@@ -43,6 +44,8 @@ const updatedAt = ref(0)
 const attemptedAt = ref(0)
 const now = ref(Date.now())
 const recordsRefresh = ref(0)
+// quotaRefresh 让号池额度一览随刷新按钮重新读取；页面的自动刷新不动它（一览另按 max(自动刷新间隔, 30) 秒自己定时，不依赖用量账本是否读到）
+const quotaRefresh = ref(0)
 const refreshChoices = [0, 15, 30, 60] as const
 const autoRefresh = ref<number>(
   readPreference('aistudio2api_usage_refresh', 30, (value) =>
@@ -138,10 +141,16 @@ async function loadPairs(
   }
 }
 
-// refresh 立即刷新报告与请求记录
+// refresh 立即刷新报告与请求记录（自动刷新也走这里）
 function refresh(): void {
   void load()
   recordsRefresh.value++
+}
+
+// refreshNow 为刷新按钮：另让号池额度一览立即重新读取
+function refreshNow(): void {
+  refresh()
+  quotaRefresh.value++
 }
 
 watch(
@@ -479,7 +488,7 @@ const statusOptions = computed(() =>
               {{ t(`usage.autoRefresh.${choice}`) }}
             </option>
           </UiSelect>
-          <button class="btn btn-sm btn-primary" type="button" @click="refresh">
+          <button class="btn btn-sm btn-primary" type="button" @click="refreshNow">
             <UiIcon name="refresh" :size="13" :class="{ 'animate-spin': loading }" />
             {{ t('app.refresh') }}
           </button>
@@ -553,6 +562,9 @@ const statusOptions = computed(() =>
           {{ t('usage.retry') }}
         </button>
       </div>
+
+      <!-- 号池额度一览按账户所在号池统计，不随上面的号池筛选变化；用量账本没有打开时照样显示 -->
+      <QuotaOverviewCard :refresh-key="quotaRefresh" :auto-refresh="autoRefresh" />
 
       <template v-if="status === 'loading'">
         <div

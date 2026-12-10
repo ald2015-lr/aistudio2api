@@ -688,6 +688,40 @@ export interface ModelOverloadHour {
   exhausted: number
 }
 
+// QuotaOverview 为号池额度一览（GET /api/quota/overview）：按账户所在号池与模型统计候选账号此刻的额度状态，keepWarm 约每 30 秒统计一次、
+// 接口只读缓存。running 为生成服务是否在运行（没有运行时 pools 为空）；generated_at 为统计时刻，daily_reset 为下一次每日限额恢复
+// （太平洋时间零点），还没有统计结果时没有。时间都是 UTC
+export interface QuotaOverview {
+  running: boolean
+  generated_at?: string
+  daily_reset?: string
+  pools: QuotaOverviewPool[]
+}
+
+// QuotaOverviewPool 为一个号池的各模型：pool 为账户所在号池（分区），不是请求入口（与用量账本按请求入口统计的 pool 不同）
+export interface QuotaOverviewPool {
+  pool: WorkerPartition
+  models: QuotaOverviewModel[]
+}
+
+// QuotaOverviewModel 为一个（号池，模型）的候选账号：total 为其余五项之和；available 为没有冷却的（含正在忙的）；cooling 为分钟限额
+// 与限流；exhausted 为当天的每日限额用完；forbidden 为 403 无权限或需要验证账号的暂停；other 为其他短暂冷却。recover_at 为冷却中的
+// 候选最早的恢复时间，cooling_until、exhausted_until 为两类各自最早的恢复时间；as_of 只在沿用上一次统计的行上（候选索引重建后
+// 还没有再被请求、也还没有再预热分类的模型，最多 10 分钟），为这一行数字的统计时刻
+export interface QuotaOverviewModel {
+  model: string
+  total: number
+  available: number
+  cooling: number
+  exhausted: number
+  forbidden: number
+  other: number
+  recover_at?: string
+  cooling_until?: string
+  exhausted_until?: string
+  as_of?: string
+}
+
 // ProxyPoolMode 为 IP 池模式：off 关闭（没有自己代理的账户用默认代理），static 静态 IP（端口段里每个浏览器独占一个端口），
 // dynamic 动态 IP（地址里的 {session} 按账户换成固定会话号）
 export type ProxyPoolMode = 'off' | 'static' | 'dynamic'

@@ -429,6 +429,13 @@ type accountWorkerManager struct {
 	primaryModels  atomic.Pointer[workerPrimaryModels]
 	requestTimeout atomic.Int64
 	serviceActive  atomic.Pointer[func() bool]
+
+	// quotaOverview 为 keepWarm 与主用模型供给同一周期统计的号池额度一览（见 quota_overview.go），接口只读缓存；
+	// quotaOverviewRetry 为上一次统计时候选索引不可用、下一个周期再试；quotaOverviewCompute 只给包内测试（数统计次数），生产为空，用账户池
+	quotaOverview        atomic.Pointer[quotaOverviewSnapshot]
+	quotaOverviewRetry   atomic.Bool
+	quotaOverviewCompute func(time.Time) (aistudio.QuotaOverview, error)
+
 	// primarySupply 为 keepWarm 定期统计的主用模型供给（见 primary_supply.go），状态接口只读缓存
 	primarySupply  atomic.Pointer[primarySupplySnapshot]
 	backgroundMu   sync.Mutex
@@ -1130,6 +1137,8 @@ func (manager *accountWorkerManager) ResetAll() error {
 	// 关闭失败的 Worker 不再排空：生成服务停止后不会有淘汰来清除它们的标记；主用模型供给按 Worker 统计，一并清空
 	manager.clearAllDrains()
 	manager.clearPrimarySupply()
+	// 号池额度一览的缓存同样清空：接口在服务停止时只返回 running=false
+	manager.clearQuotaOverview()
 	// 补充池的成员缓存同样清空（停服期间不对账，见 clearExtraView）；没有补充池时什么也不做
 	manager.clearExtraView()
 	var resetErrors []error

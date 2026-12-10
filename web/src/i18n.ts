@@ -1394,6 +1394,33 @@ const zhCN = {
   'usage.protocol.videos': '视频',
   'usage.protocol.files': '文件',
   'usage.protocol.other': '其他',
+  'usage.quota.title': '号池额度一览',
+  'usage.quota.help':
+    '按账号所在号池（普通、Pro、Ultra）与模型统计候选账号此刻的额度状态，约每 30 秒统计一次，不随上面的号池筛选变化：上面的用量按请求入口统计，ULTRA_EXCLUSIVE=false 时默认地址的请求也会用到 Ultra 号池的账号。可用为没有冷却的账号（含正在忙的），冷却为分钟限额与限流，用尽为当天的每日限额（太平洋时间零点恢复），403/验证为无权限或需要验证账号的暂停，不计入可用与用尽；需要登录、停用与组织停用的账号不是候选、不计入。只列出候选索引里已有的模型：主用模型、最近被请求过的模型，以及预热分类过的模型（服务启动与补齐驻留 Worker 时，预热把账号目录里的每个对话模型分类一次，没被请求过的也列出）；某个号池里没有候选账号的模型不在该号池下列出。候选索引重建后，主用模型约 30 秒内回来，其他模型在再被请求或下一次预热之前最多 10 分钟内沿用上一次的统计并标出统计时刻。上游不给剩余次数，只能看出用尽与否和恢复时间',
+  'usage.quota.pool.normal': '普通号池',
+  'usage.quota.pool.pro': 'Pro 号池',
+  'usage.quota.pool.ultra': 'Ultra 号池',
+  'usage.quota.asOf': '统计于 {time}',
+  'usage.quota.carried': '统计于 {time}（候选索引已重建，等这个模型再被请求或下一次预热）',
+  'usage.quota.dailyReset': '每日限额 {time} 恢复',
+  'usage.quota.col.model': '模型',
+  'usage.quota.col.available': '可用',
+  'usage.quota.col.cooling': '冷却',
+  'usage.quota.col.exhausted': '用尽',
+  'usage.quota.col.forbidden': '403/验证',
+  'usage.quota.col.other': '其他',
+  'usage.quota.col.total': '总数',
+  'usage.quota.col.recover': '最早恢复',
+  'usage.quota.recoverIn': '{span}后 · {time}',
+  'usage.quota.recovering': '即将恢复',
+  'usage.quota.notRunning': '生成服务未运行，没有额度统计',
+  'usage.quota.pending': '还没有统计结果，服务启动后约 30 秒内出现',
+  'usage.quota.empty':
+    '没有可统计的候选账号：候选索引里还没有模型（没有主用模型、还没有请求，预热也还没有分类过），或这些模型在各号池都没有候选账号（需要登录、停用、组织停用，或模型不在账号的目录里）',
+  'usage.quota.coolingDetail': '{count} 个账号在分钟限额或限流冷却中，最早 {time} 恢复',
+  'usage.quota.exhaustedDetail': '{count} 个账号当天额度用完，最早 {time} 恢复',
+  'usage.quota.forbiddenDetail': '{count} 个账号因 403 无权限或需要验证账号暂停，在账户页处理',
+  'usage.quota.otherDetail': '{count} 个账号因其他原因短暂冷却（疑似登录失效等待复核、暂时故障）',
   // ---------- IP 池 ----------
   'proxy.warnDuplicateIP':
     '有出口的 IP 相同：这些端口或会话可能对应同一个 IP，账号会共用 IP。请检查代理商的分配。',
@@ -3550,6 +3577,38 @@ const en: Record<TranslationKey, string> = {
   'usage.protocol.videos': 'Videos',
   'usage.protocol.files': 'Files',
   'usage.protocol.other': 'Other',
+  'usage.quota.title': 'Pool quota overview',
+  'usage.quota.help':
+    "Quota state of the candidate accounts by account pool (Normal, Pro, Ultra) and model, refreshed about every 30 seconds and not affected by the pool filter above: usage above is counted by request entry, and with ULTRA_EXCLUSIVE=false requests to the default address also use accounts in the Ultra pool. Available means not cooling down (busy accounts included), cooling means minute limits and rate limits, exhausted means the day's daily limit (resets at midnight Pacific time), 403/verify means paused for permission denied or account verification and counts as neither available nor exhausted; accounts needing login, disabled or with AI Studio disabled by their organization are not candidates. Listed are the models already in the candidate index: primary models, recently requested models, and the models prewarm classified (at service start and when resident workers are topped up, prewarm classifies every chat model in the accounts' catalogs once, so models never requested are listed too); a model with no candidate account in a pool is not listed under that pool. After the candidate index is rebuilt, primary models come back within about 30 seconds, and other models keep their previous figures for up to 10 minutes, marked with their time, until they are requested again or prewarm runs again. Upstream does not report remaining requests, only whether quota is used up and when it recovers",
+  'usage.quota.pool.normal': 'Normal pool',
+  'usage.quota.pool.pro': 'Pro pool',
+  'usage.quota.pool.ultra': 'Ultra pool',
+  'usage.quota.asOf': 'As of {time}',
+  'usage.quota.carried':
+    'As of {time} (candidate index rebuilt; waiting for the next request for this model or the next prewarm)',
+  'usage.quota.dailyReset': 'Daily limits reset at {time}',
+  'usage.quota.col.model': 'Model',
+  'usage.quota.col.available': 'Available',
+  'usage.quota.col.cooling': 'Cooling',
+  'usage.quota.col.exhausted': 'Exhausted',
+  'usage.quota.col.forbidden': '403/verify',
+  'usage.quota.col.other': 'Other',
+  'usage.quota.col.total': 'Total',
+  'usage.quota.col.recover': 'Next recovery',
+  'usage.quota.recoverIn': 'in {span} · {time}',
+  'usage.quota.recovering': 'recovering',
+  'usage.quota.notRunning': 'The generation service is not running',
+  'usage.quota.pending':
+    'No figures yet; they appear within about 30 seconds after the service starts',
+  'usage.quota.empty':
+    'No candidate accounts to show: the candidate index has no models yet (no primary models, no requests yet, and prewarm has not classified any), or the models have no candidate account in any pool (accounts needing login, disabled or disabled by their organization, or the model is not in their catalog)',
+  'usage.quota.coolingDetail':
+    '{count} account(s) cooling down for minute or rate limits, first back at {time}',
+  'usage.quota.exhaustedDetail': "{count} account(s) out of today's quota, first back at {time}",
+  'usage.quota.forbiddenDetail':
+    '{count} account(s) paused for 403 or account verification; handle them on the Accounts page',
+  'usage.quota.otherDetail':
+    '{count} account(s) briefly cooling down for other reasons (suspected sign-out under review, transient failures)',
   // ---------- IP pool ----------
   'proxy.warnDuplicateIP':
     'Some exits share the same IP: these ports or sessions may map to one IP, so accounts would share it. Check the allocation at your provider.',

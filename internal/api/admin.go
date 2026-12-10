@@ -1128,6 +1128,7 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/requests/{id}/cancel", s.handleCancelRequest)
 	mux.HandleFunc("GET /api/events", s.handleAdminEvents)
 	s.registerEgress(mux)
+	s.registerQuotaOverview(mux)
 }
 
 func (s *server) handleHealth(w http.ResponseWriter, _ *http.Request) {

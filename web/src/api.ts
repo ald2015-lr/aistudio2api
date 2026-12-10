@@ -29,6 +29,7 @@ import type {
   ProxyPoolFixedAutoResumeResult,
   ProxyPoolFixedRotateResult,
   ProxyTestResult,
+  QuotaOverview,
   RequestBody,
   RequestSummary,
   ServiceConfig,
@@ -564,6 +565,9 @@ export const api = {
     }),
   usage: (query: URLSearchParams, signal?: AbortSignal) =>
     requestJSON<UsageReport>(`/api/usage?${query.toString()}`, { signal: signal ?? null }),
+  // quotaOverview 读号池额度一览（服务端缓存，约每 30 秒统计一次）；管理端不支持时 404
+  quotaOverview: (signal?: AbortSignal) =>
+    requestJSON<QuotaOverview>('/api/quota/overview', { signal: signal ?? null }),
   usageRecords: (query: URLSearchParams, signal?: AbortSignal) =>
     requestJSON<UsageRecordPage>(`/api/usage/records?${query.toString()}`, {
       signal: signal ?? null,
