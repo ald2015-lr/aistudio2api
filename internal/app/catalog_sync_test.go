@@ -461,9 +461,10 @@ func catalogGlobalPauseFlow(t *testing.T, failure error, pauseLine, resetLine st
 			remaining := pausedFor()
 			return remaining > pause-time.Second && remaining < pause+time.Second
 		})
-		if !hasLogContaining(env.service.requests, fmt.Sprintf(pauseLine, pause, round+1)) {
-			t.Fatalf("缺少第 %d 次暂停日志: %v", round+1, serviceLogMessages(env.service.requests))
-		}
+		// 暂停期限在锁内设下，日志在解锁之后才写：等日志出现，不在期限生效的那一刻就查
+		waitCatalog(t, fmt.Sprintf("第 %d 次暂停日志", round+1), func() bool {
+			return hasLogContaining(env.service.requests, fmt.Sprintf(pauseLine, pause, round+1))
+		})
 		clock.Advance(pause - 2*time.Second)
 		env.syncer.kick()
 		time.Sleep(30 * time.Millisecond)
@@ -474,16 +475,16 @@ func catalogGlobalPauseFlow(t *testing.T, failure error, pauseLine, resetLine st
 		env.syncer.kick()
 	}
 	waitCatalog(t, "10 次成功", func() bool { return env.catalog.callCount() == 14 })
-	if !hasLogContaining(env.service.requests, "模型目录同步恢复 | 暂停=30s") {
-		t.Fatal("缺少“模型目录同步恢复”日志")
-	}
+	waitCatalog(t, "“模型目录同步恢复”日志", func() bool {
+		return hasLogContaining(env.service.requests, "模型目录同步恢复 | 暂停=30s")
+	})
 	waitCatalog(t, "指数清零后的暂停", func() bool {
 		remaining := pausedFor()
 		return remaining > 29*time.Second && remaining < 31*time.Second
 	})
-	if !hasLogContaining(env.service.requests, resetLine) {
-		t.Fatal("连续 10 次成功后暂停应从 30 秒重新开始")
-	}
+	waitCatalog(t, "连续 10 次成功后暂停从 30 秒重新开始的日志", func() bool {
+		return hasLogContaining(env.service.requests, resetLine)
+	})
 	// 触发全局暂停的失败不记个人失败
 	for _, accountID := range ids {
 		if task, ok := env.task(accountID); ok && task.failures != 0 {
