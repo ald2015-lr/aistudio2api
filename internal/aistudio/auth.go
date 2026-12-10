@@ -324,36 +324,48 @@ func (s StorageState) CookieValue(name string, targetURL string, now time.Time) 
 
 // MergeSetCookieHeaders 将响应轮换的 Cookie 合并到 storage state。替换已有 Cookie 时写回原下标：RFC 6265 5.3
 // 要求替换时保留旧 Cookie 的创建时间，浏览器的 Cookie 请求头顺序因此不变（CookieHeader 同路径长度按下标排序）；
-// 新 Cookie 追加到末尾，过期或 Max-Age<0 时删除
+// 新 Cookie 追加到末尾，过期或 Max-Age<=0 时删除。
+//
+// 照原项目 v0.3.18（RFC 6265）：
+//   - 先解析整批，任何一个头解析不出恰好一个 Cookie 就返回错误、状态不变（不半写）；之后按顺序合并，同一批里后写的生效；
+//   - 带 Domain 属性的 Cookie 去掉首尾空白、转小写并补前导点（google.com 存为 .google.com），没有 Domain 的按来源主机名存（host-only）；
+//   - Max-Age>0 时按它算过期时间、忽略已过的 Expires，只有没有 Max-Age 时已过的 Expires 才删除。
+//
+// 找要替换的条目（matchSetCookie）时先找域完全相同（不分大小写）的，没有时带 Domain 的 Cookie 再找去掉前导点后相同的第一条
+// （旧合并追加的 google.com 条目）；原项目直接取第一条去点相同的，这里先找规范的 .google.com 条目，让浏览器那一条拿到更新。
+// 删除时把找得到的条目都删掉：规范条目与旧合并留下的 google.com 重复条目一起删，只删一条时剩下的那条照样发给子域，
+// 签名与 Cookie 头取到服务器刚删掉的值（浏览器里这个 Cookie 已经没有了）
 func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string, now time.Time) error {
 	source, err := url.Parse(sourceURL)
 	if err != nil || source.Scheme == "" || source.Hostname() == "" {
 		return fmt.Errorf("来源 URL 无效")
 	}
+	parsed := make([]*http.Cookie, 0, len(headers))
 	for _, header := range headers {
 		response := http.Response{Header: http.Header{"Set-Cookie": []string{header}}}
 		cookies := response.Cookies()
 		if len(cookies) != 1 {
 			return fmt.Errorf("Set-Cookie 格式无效")
 		}
-		incoming := cookies[0]
-		domain := strings.ToLower(incoming.Domain)
-		if domain == "" {
-			domain = strings.ToLower(source.Hostname())
+		parsed = append(parsed, cookies[0])
+	}
+	host := strings.ToLower(source.Hostname())
+	for _, incoming := range parsed {
+		domain := strings.ToLower(strings.TrimSpace(incoming.Domain))
+		domainCookie := domain != ""
+		if !domainCookie {
+			domain = host
+		} else if !strings.HasPrefix(domain, ".") {
+			domain = "." + domain
 		}
 		cookiePath := incoming.Path
 		if cookiePath == "" {
 			cookiePath = defaultCookiePath(source.EscapedPath())
 		}
-		index := -1
-		for existingIndex, existing := range s.Cookies {
-			if existing.Name == incoming.Name && strings.EqualFold(existing.Domain, domain) && existing.Path == cookiePath && existing.PartitionKey == "" {
-				index = existingIndex
-				break
-			}
-		}
-		if incoming.MaxAge < 0 || !incoming.Expires.IsZero() && !incoming.Expires.After(now) {
-			if index >= 0 {
+		index := matchSetCookie(s.Cookies, incoming.Name, domain, cookiePath, domainCookie, host)
+		expired := incoming.MaxAge < 0 || incoming.MaxAge == 0 && !incoming.Expires.IsZero() && !incoming.Expires.After(now)
+		if expired {
+			for ; index >= 0; index = matchSetCookie(s.Cookies, incoming.Name, domain, cookiePath, domainCookie, host) {
 				s.Cookies = append(s.Cookies[:index], s.Cookies[index+1:]...)
 			}
 			continue
@@ -381,6 +393,32 @@ func (s *StorageState) MergeSetCookieHeaders(headers []string, sourceURL string,
 		}
 	}
 	return nil
+}
+
+// matchSetCookie 返回 Set-Cookie 要替换的条目下标，没有时为 -1。候选为同名、同路径、不带分区键的条目：
+// 先找域与 domain（已规范化）完全相同（不分大小写）的；没有且 domainCookie（带 Domain 属性）时，再找去掉前导点后相同的第一条
+// （原项目 sameCookieDomain）。分叉的 cookieDomainMatches 把不带点的 google.com 条目同样发给子域，它与 .google.com 同名同路径时是重复条目。
+// 第二遍跳过域等于来源主机名 host 的条目：那是来源主机自己的 host-only Cookie（如 aistudio.google.com 响应不带 Domain 的），
+// 与 Domain=.aistudio.google.com 的是两个 Cookie，浏览器两个都留、都发（原项目会把它改写成域 Cookie）
+func matchSetCookie(cookies []StateCookie, name, domain, cookiePath string, domainCookie bool, host string) int {
+	candidate := func(cookie StateCookie) bool {
+		return cookie.Name == name && cookie.Path == cookiePath && cookie.PartitionKey == ""
+	}
+	for index, cookie := range cookies {
+		if candidate(cookie) && strings.EqualFold(cookie.Domain, domain) {
+			return index
+		}
+	}
+	if !domainCookie {
+		return -1
+	}
+	bare := strings.TrimPrefix(domain, ".")
+	for index, cookie := range cookies {
+		if candidate(cookie) && !strings.EqualFold(cookie.Domain, host) && strings.EqualFold(strings.TrimPrefix(cookie.Domain, "."), bare) {
+			return index
+		}
+	}
+	return -1
 }
 
 // MarshalJSON 保留 storage state 的扩展根字段

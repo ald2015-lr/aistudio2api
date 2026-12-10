@@ -3158,7 +3158,17 @@ func replaceStorageOrigin(origins []StorageOrigin, fresh StorageOrigin) []Storag
 type stateCookieKey struct{ name, domain, path string }
 
 // mergeStateCookies 按 (name, domain, path) 合并：浏览器的新值覆盖旧值、新增的追加；浏览器没有导出的旧 Cookie 保留，
-// 但已过期的（Expires>0 且早于 now）丢掉。结果先按旧顺序、再按新 Cookie 的顺序排列
+// 但已过期的（Expires>0 且早于 now）丢掉。结果先按旧顺序、再按新 Cookie 的顺序排列。
+//
+// 没有导出的旧 Cookie 另有一种丢掉：域不带前导点（如 google.com）、不带分区键，而导出里有同名同路径、域为点加这个域（.google.com）
+// 的条目。这是 WAA_BACKEND=go 的情形：Go 运行时自己保留一份 Cookie，只有不带点条目的 Cookie 轮换时，Set-Cookie 合并的第二遍
+// （matchSetCookie）把它原地改存为 .google.com，导出里只剩带点的新值。照原来的规则保留不带点的旧条目、把带点的追加在后，
+// 认证文件里旧值排在前面，Go 通道的签名（CookieValue 同路径取下标最小的一条）从此取到旧值，Cookie 头里两个值都发、旧值在前。
+// 浏览器后端：installCookies 把不带点的条目装成浏览器里的 host-only Cookie，导出时照样带着它，按上面的规则替换、不丢，
+// 只有浏览器里已经没有它（如被服务器删掉）时才丢，与浏览器一致。只有这一个方向：带点的旧条目没有导出、导出了不带点的同名条目时
+// 照旧保留。go 模式下 Go 通道先于运行时轮换、或运行时改存之前的导出晚于之后的导出写回，也是这个方向：两条都留、不带点的旧值追加在后，
+// 签名取到新值，Cookie 头里旧值排在第二；之后运行时那一份带着带点的条目写回时按上面的规则丢掉，先重启（运行时载入两条）就一直留着。
+// 带分区键的条目 Set-Cookie 合并从不匹配（Go 运行时不会改写它），照旧保留
 func mergeStateCookies(previous []StateCookie, fresh []StateCookie, now time.Time) []StateCookie {
 	latest := make(map[stateCookieKey]StateCookie, len(fresh))
 	order := make([]stateCookieKey, 0, len(fresh))
@@ -3183,6 +3193,11 @@ func mergeStateCookies(previous []StateCookie, fresh []StateCookie, now time.Tim
 		}
 		if cookie.Expires > 0 && cookie.Expires < expiry {
 			continue
+		}
+		if cookie.PartitionKey == "" && !strings.HasPrefix(key.domain, ".") {
+			if _, dotted := latest[stateCookieKey{key.name, "." + key.domain, key.path}]; dotted {
+				continue
+			}
 		}
 		merged = append(merged, cookie)
 	}
