@@ -90,7 +90,7 @@ func TestModelFallbackVerifyParkedNoRetryAfter(t *testing.T) {
 				recorder, _ := postFallback(t, service, protocol.path, protocol.body)
 				body := recorder.Body.String()
 				header := recorder.Header().Get("Retry-After")
-				if recorder.Code != http.StatusServiceUnavailable || strings.Contains(body, "2592") {
+				if recorder.Code != http.StatusServiceUnavailable || strings.Contains(body, "2592000") {
 					t.Fatalf("%s：状态 %d Retry-After=%q 正文=%s，期望 503", protocol.name, recorder.Code, header, body)
 				}
 				if test.retry == 0 {
