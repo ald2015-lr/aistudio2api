@@ -35,6 +35,7 @@ import type {
   EgressStatus,
   Model,
   ModelOverloadKey,
+  QuotaProbeKey,
   Cooldown,
   CooldownsDelta,
   RequestSummary,
@@ -61,6 +62,13 @@ import {
 } from '@/proxyPool'
 import { elapsedSecondsSince, serverTime, syncServerClock, useSecondClock } from '@/serverClock'
 import { overloadLabelKey, overloadPauseAwaiting, overloadPauseRemaining } from '@/overloadStatus'
+import {
+  quotaProbeAwaiting,
+  quotaProbeLabelKey,
+  quotaProbePoolLabel,
+  quotaProbeRemaining,
+  quotaProbeSection,
+} from '@/quotaProbe'
 import { readStorage, writeStorage } from '@/storage'
 import { profileEditor, setVaultNoticeHandler, vaultDraftDirty, vaultNav } from '@/vault'
 
@@ -913,6 +921,82 @@ const overloadLines = computed(() => {
   return lines
 })
 
+// quotaProbeKeys 为额度试探在学习期或暂停中的“请求号池 × 模型”，只在生成服务运行时显示（旧版服务端不返回）
+const quotaProbeKeys = computed<QuotaProbeKey[]>(() =>
+  serviceState.value === 'running' ? (status.value?.quota_probe?.keys ?? []) : [],
+)
+// quotaProbeClockNow 为有暂停中的键时每秒刷新的本机时刻：剩余时间按服务端给的恢复时刻与服务端时钟换算
+const quotaProbeClockNow = useSecondClock(() =>
+  quotaProbeKeys.value.some((key) => key.state === 'paused' && key.until !== undefined),
+)
+
+// quotaProbeLine 为侧栏一个额度试探键的一行：学习期写在途、连续失败与本段已拦下，暂停中写剩余秒数（过了恢复时刻写等下一个请求试探），
+// 试探中写明；detail 为悬停说明
+function quotaProbeLine(key: QuotaProbeKey) {
+  const limit = status.value?.quota_probe?.limit ?? 0
+  const values = { blocked: key.blocked }
+  let text: string
+  if (key.state === 'learning') {
+    text = tf('app.quotaProbeLearning', {
+      ...values,
+      inflight: key.inflight,
+      limit,
+      streak: key.streak,
+    })
+  } else if (key.state === 'probing') {
+    text = tf('app.quotaProbeProbing', values)
+  } else {
+    text = quotaProbeAwaiting(key, quotaProbeClockNow.value, serverTime)
+      ? tf('app.quotaProbeAwaiting', values)
+      : tf('app.quotaProbePaused', {
+          ...values,
+          seconds: quotaProbeRemaining(key, quotaProbeClockNow.value, serverTime) ?? 0,
+        })
+  }
+  const pool = quotaProbePoolLabel(key, t)
+  const detail =
+    key.state === 'learning'
+      ? tf('app.quotaProbeLearningDetail', {
+          pool,
+          model: key.model,
+          limit,
+          streak: key.streak,
+          blocked: key.blocked,
+          since: overloadTime(key.since),
+          until: overloadTime(key.until),
+        })
+      : tf('app.quotaProbePausedDetail', {
+          pool,
+          model: key.model,
+          level: key.level,
+          blocked: key.blocked,
+          since: overloadTime(key.since),
+          until: overloadTime(key.until),
+        })
+  return {
+    // 同一入口热更新 ULTRA_EXCLUSIVE、PRO_POOL 后新旧请求范围的键可能同时在，按范围区分
+    key: `quota:${key.scope}:${key.model}`,
+    label: tf(quotaProbeLabelKey(key), { model: key.model }),
+    text,
+    detail,
+    // 暂停与试探中标黄，学习期用默认颜色
+    warn: key.state !== 'learning',
+  }
+}
+
+// quotaProbeLines 为各入口的额度试探行（默认地址、/ultra、/pro 分别显示在普通、Ultra、Pro 的 Worker 行下面，模型过载行之后）
+const quotaProbeLines = computed(() => {
+  const lines: Record<WorkerPartition, ReturnType<typeof quotaProbeLine>[]> = {
+    normal: [],
+    ultra: [],
+    pro: [],
+  }
+  for (const key of quotaProbeKeys.value) {
+    lines[quotaProbeSection(key)].push(quotaProbeLine(key))
+  }
+  return lines
+})
+
 // limitedEgress 为侧栏的出口限流行：只显示判定成立（limited，黄色）或已撤销（rejected，灰色）的出口，正常的不显示
 // （服务端已只返回非正常的出口，这里仍过滤一次以兼容旧版服务端）。IP 池的端口占用、冷却与裸 429 最多的端口在 Worker 区下方的 IP 池行里，
 // 两处不重复：出口行按限流判定，IP 池行按端口与会话
@@ -1626,6 +1710,17 @@ onUnmounted(() => {
             <span class="whitespace-nowrap">{{ line.text }}</span>
           </div>
           <div
+            v-for="line in quotaProbeLines.normal"
+            :key="line.key"
+            v-tooltip="line.detail"
+            class="flex flex-wrap items-baseline gap-x-1"
+            :class="line.warn ? 'text-yellow-400' : ''"
+            data-testid="sidebar-quota-probe"
+          >
+            <span class="max-w-full min-w-0 truncate">{{ line.label }}</span>
+            <span class="whitespace-nowrap">{{ line.text }}</span>
+          </div>
+          <div
             v-for="egress in limitedEgress"
             :key="`egress:${egress.id}`"
             v-tooltip="egressDetail(egress)"
@@ -1690,6 +1785,17 @@ onUnmounted(() => {
             <span class="whitespace-nowrap">{{ line.text }}</span>
           </div>
           <div
+            v-for="line in quotaProbeLines.ultra"
+            :key="line.key"
+            v-tooltip="line.detail"
+            class="flex flex-wrap items-baseline gap-x-1"
+            :class="line.warn ? 'text-yellow-400' : ''"
+            data-testid="sidebar-quota-probe"
+          >
+            <span class="max-w-full min-w-0 truncate">{{ line.label }}</span>
+            <span class="whitespace-nowrap">{{ line.text }}</span>
+          </div>
+          <div
             v-if="proWorkers"
             v-tooltip="
               tf('app.proWorkersDetail', {
@@ -1733,6 +1839,17 @@ onUnmounted(() => {
             v-tooltip="line.detail"
             class="flex flex-wrap items-baseline gap-x-1 text-yellow-400"
             data-testid="sidebar-overload"
+          >
+            <span class="max-w-full min-w-0 truncate">{{ line.label }}</span>
+            <span class="whitespace-nowrap">{{ line.text }}</span>
+          </div>
+          <div
+            v-for="line in quotaProbeLines.pro"
+            :key="line.key"
+            v-tooltip="line.detail"
+            class="flex flex-wrap items-baseline gap-x-1"
+            :class="line.warn ? 'text-yellow-400' : ''"
+            data-testid="sidebar-quota-probe"
           >
             <span class="max-w-full min-w-0 truncate">{{ line.label }}</span>
             <span class="whitespace-nowrap">{{ line.text }}</span>

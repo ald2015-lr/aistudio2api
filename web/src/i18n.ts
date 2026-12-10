@@ -943,6 +943,21 @@ const zhCN = {
     '{pool} · {model} 持续过载（上游 503、协议错误码 14）：新请求直接返回 503 与 Retry-After，不发往上游；到期后放一个请求试探，成功即解除，失败暂停翻倍。第 {level} 级（最高 3 级），本段试探 {probes} 次、已拒绝 {rejected} 个请求，自 {since} 起，恢复 {until}',
   'app.overloadHotDetail':
     '{pool} · {model} 过载比例高（刹车暂停为 0，只收紧）：请求遇到过载后最多再换 {retry} 个账号，之后返回 503；自 {since} 起',
+  'app.quotaProbeLearningModel': '额度学习 {model}：',
+  'app.ultraQuotaProbeLearningModel': 'Ultra 额度学习 {model}：',
+  'app.proQuotaProbeLearningModel': 'Pro 额度学习 {model}：',
+  'app.quotaProbePausedModel': '额度暂停 {model}：',
+  'app.ultraQuotaProbePausedModel': 'Ultra 额度暂停 {model}：',
+  'app.proQuotaProbePausedModel': 'Pro 额度暂停 {model}：',
+  'app.quotaProbeLearning': '在途 {inflight}/{limit} · 连续失败 {streak} · 已拦下 {blocked}',
+  'app.quotaProbePaused': '剩 {seconds} 秒 · 已拦下 {blocked}',
+  'app.quotaProbeAwaiting': '等下一个请求试探 · 已拦下 {blocked}',
+  'app.quotaProbeProbing': '试探中 · 已拦下 {blocked}',
+  'app.quotaProbePoolNormal': '默认地址',
+  'app.quotaProbeLearningDetail':
+    '{pool} · {model} 在额度学习期：这个号池里该模型最近出现过每日额度用完。需要冷启动的请求同时最多 {limit} 个去试探，其余的等试探结果；有空闲 Worker 的请求不受影响。冷启动的账号连续 3 次每日额度用完即暂停为该模型冷启动。连续失败 {streak} 次，本段已拦下 {blocked} 个请求，自 {since} 起，没有新的每日额度失败时 {until} 结束',
+  'app.quotaProbePausedDetail':
+    '{pool} · {model} 暂停为该模型冷启动：冷启动的账号接连每日额度用完，需要冷启动的请求立即返回 429（有空闲 Worker 的请求不受影响）；到期后放一个请求试探，成功即退出学习期，每日额度用完则暂停翻倍（最长 30 分钟）。第 {level} 级，本段已拦下 {blocked} 个请求，学习期自 {since} 起，恢复 {until}',
   'app.proPrimarySupplyDetail':
     'Ultra/Pro 主用模型 {model} 在 Pro 分区的供给：热为 Pro 分区能服务它的常驻 Worker，冷却为 Pro 分区对它冷却中的常驻 Worker（含 2 分钟内到期的短冷却），备用为 Pro 号池里还能服务它的空闲账号（最多统计 1000 个），约每 30 秒更新。备用为 0 表示 Pro 号池里没有还能服务该模型的空闲账号（当天额度可能已用完，太平洋时间零点重置）；额度不足时 /pro 上该模型的请求立即返回 429，不借用 Ultra 号池',
   'app.prewarmActive': '预热中 · 进行 {inflight} · 本轮 {launched}',
@@ -3110,6 +3125,22 @@ const en: Record<TranslationKey, string> = {
     '{model} keeps being overloaded in the {pool} partition (upstream 503, RPC code 14): new requests get a 503 with Retry-After and are not sent upstream; when the pause ends one request goes through as a probe, a success lifts the brake and a failure doubles the pause. Level {level} (at most 3), {probes} probe(s) and {rejected} rejected request(s) in this pause, since {since}, until {until}',
   'app.overloadHotDetail':
     '{model} has a high overload ratio in the {pool} partition (pause is 0, tighten only): after an overload a request tries at most {retry} more account(s), then gets a 503; since {since}',
+  'app.quotaProbeLearningModel': 'Quota learning {model}:',
+  'app.ultraQuotaProbeLearningModel': 'Ultra quota learning {model}:',
+  'app.proQuotaProbeLearningModel': 'Pro quota learning {model}:',
+  'app.quotaProbePausedModel': 'Quota pause {model}:',
+  'app.ultraQuotaProbePausedModel': 'Ultra quota pause {model}:',
+  'app.proQuotaProbePausedModel': 'Pro quota pause {model}:',
+  'app.quotaProbeLearning':
+    '{inflight}/{limit} probing · {streak} failed in a row · {blocked} held back',
+  'app.quotaProbePaused': '{seconds}s left · {blocked} held back',
+  'app.quotaProbeAwaiting': 'awaiting a probe · {blocked} held back',
+  'app.quotaProbeProbing': 'probing · {blocked} held back',
+  'app.quotaProbePoolNormal': 'Default address',
+  'app.quotaProbeLearningDetail':
+    '{model} on {pool} is in the quota learning phase: its daily quota recently ran out in this pool. At most {limit} request(s) that need a cold start go ahead as probes, the others wait for the result; requests with an idle worker are not affected. After 3 cold-started accounts in a row are out of daily quota, cold starts for the model pause. {streak} failed in a row, {blocked} request(s) held back, since {since}; ends at {until} unless another daily quota failure occurs',
+  'app.quotaProbePausedDetail':
+    'Cold starts for {model} on {pool} are paused: cold-started accounts kept running out of daily quota, so requests that need a cold start get a 429 at once (requests with an idle worker are not affected). When the pause ends one request goes ahead as a probe: a success ends the learning phase, another daily quota failure doubles the pause (up to 30 minutes). Level {level}, {blocked} request(s) held back, learning since {since}, until {until}',
   'app.proPrimarySupplyDetail':
     "Supply of the Ultra/Pro primary model {model} in the Pro partition: warm is the number of resident workers in the Pro partition that can serve it, cooling the number of resident workers in the Pro partition cooling down for it (including short cooldowns ending within 2 minutes), standby the number of idle Pro-pool accounts that still can (counted up to 1000), refreshed about every 30 seconds. Standby 0 means no idle Pro-pool account can serve this model any more (the day's quota is probably used up; it resets at midnight Pacific time). When quota runs out, /pro requests for this model get a 429 right away and never borrow the Ultra pool",
   'app.prewarmActive': 'Prewarming · {inflight} running · {launched} this round',

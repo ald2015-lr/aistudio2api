@@ -542,6 +542,8 @@ export interface ServiceStatus {
   build_channel?: BuildChannelStatus
   // model_overload 为模型过载快速失败与刹车的状态：OVERLOAD_RETRY 与 OVERLOAD_PAUSE 都为 0 或服务未运行时没有；旧版服务端不返回
   model_overload?: ModelOverloadStatus
+  // quota_probe 为额度试探在学习期或暂停中的键（见 QuotaProbeStatus）：功能关闭、服务未运行或没有这样的键时没有
+  quota_probe?: QuotaProbeStatus
   // drive 为启用账户的 Google Drive 授权状态计数（gemini-omni 的视频输入及不能内联的图片只交给可用或未知的账户，PNG、JPEG、WebP 等能内联的图片不需要 Drive）；旧版服务端不返回
   drive?: DriveCounters
   // balanced 为平均调用（ROUTING_STRATEGY=balanced）的概况：开启且服务运行时才有；旧版服务端不返回
@@ -676,6 +678,31 @@ export interface ModelOverloadKey {
   level: number
   rejected: number
   probes: number
+}
+
+// QuotaProbeStatus 为额度试探（QUOTA_PROBE_LIMIT）在学习期或暂停中的“请求号池 × 模型”：limit 为生效的上限；keys 按进入学习期的时刻、
+// 请求范围与模型排，最多 20 个。功能关闭、服务未运行或没有这样的键时状态接口不返回。只放状态变化时才改变的字段，剩余时间由页面按
+// until 与服务端时钟换算
+export interface QuotaProbeStatus {
+  limit: number
+  keys: QuotaProbeKey[]
+}
+
+// QuotaProbeKey 为一个“请求号池 × 模型”：pool 为请求入口（normal 为默认地址，与用量账本同口径）；scope 为请求范围（normal、
+// normal_ultra、all、pro、ultra），热更新 ULTRA_EXCLUSIVE、PRO_POOL 后新旧范围的键可能同时列出；state 为 learning（学习期）、paused
+// （暂停中，过了 until 为已到期、等下一个请求试探）或 probing（试探中）；since 为进入学习期的时刻，until 为学习期结束或暂停到期；
+// level 为暂停级别，streak 为冷启动的账号连续每日额度用完的次数，inflight 为在途的试探，blocked 为本段被挡下冷启动的选号数
+export interface QuotaProbeKey {
+  pool: WorkerPartition
+  scope: string
+  model: string
+  state: 'learning' | 'paused' | 'probing'
+  since: string
+  until?: string
+  level: number
+  streak: number
+  inflight: number
+  blocked: number
 }
 
 // ModelOverloadHour 为最近一小时的计数：trips 为成立次数（进入暂停或收紧），rejected 为以刹车拒绝结束的请求数（与用量页的过载刹车拒绝

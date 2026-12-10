@@ -88,6 +88,9 @@ type AdminStatus struct {
 	ExtraPool *AdminExtraPool `json:"extra_pool,omitempty"`
 	// ModelOverload 为模型过载快速失败与刹车的状态（见 AdminModelOverload）：OVERLOAD_RETRY 与 OVERLOAD_PAUSE 都为 0（功能关闭）或服务未运行时省略
 	ModelOverload *AdminModelOverload `json:"model_overload,omitempty"`
+	// QuotaProbe 为额度试探（QUOTA_PROBE_LIMIT）在学习期或暂停中的“请求号池 × 模型”（见 AdminQuotaProbe）：功能关闭、服务未运行或
+	// 没有这样的键时省略
+	QuotaProbe *AdminQuotaProbe `json:"quota_probe,omitempty"`
 	// Transition 为生成服务正在进行的启动或停止步骤，没有时省略。
 	// 启动：prepare_catalog 准备模型目录，wait_catalog 等待首个账户读取模型目录（没有目录缓存时），start_prewarm 开始后台预热 WAA Worker
 	// （首轮预热不等结果，服务随即进入运行，预热进度见 Workers.Prewarm）；
@@ -245,6 +248,32 @@ type AdminModelOverloadHour struct {
 	Rejected   int `json:"rejected"`
 	FastFailed int `json:"fast_failed"`
 	Exhausted  int `json:"exhausted"`
+}
+
+// AdminQuotaProbe 为额度试探（QUOTA_PROBE_LIMIT）在学习期或暂停中的“请求号池 × 模型”：Limit 为生效的上限；Keys 按进入学习期的时刻、
+// 请求范围、模型排，最多 20 个。功能关闭、服务未运行或没有这样的键时整个省略。只放状态变化时才改变的字段（剩余时间由页面按 Until 与
+// 服务端时钟换算），集中推送按内容去重
+type AdminQuotaProbe struct {
+	Limit int                  `json:"limit"`
+	Keys  []AdminQuotaProbeKey `json:"keys"`
+}
+
+// AdminQuotaProbeKey 为一个“请求号池 × 模型”：Pool 为 normal（默认地址）、pro 或 ultra，按请求入口，与用量账本的 pool 同口径；
+// Scope 为请求范围：normal、normal_ultra、all（默认地址按 ULTRA_EXCLUSIVE、PRO_POOL）、pro、ultra。热更新这两项后旧范围的键在退出前
+// （最长学习期 10 分钟，或暂停加 10 分钟空闲）与新范围的键可能同时列出，pool 相同、scope 不同。State 为 learning（学习期）、paused
+// （暂停中，含已到期、等下一个请求试探）或 probing（试探中）；Since 为进入学习期的时刻，Until 为学习期结束或暂停到期；Level 为暂停级别，
+// Streak 为冷启动的账号连续每日额度用完的次数，Inflight 为在途的试探；Blocked 为本段（进入学习期以来）被挡下冷启动的选号数，每次选号最多一次
+type AdminQuotaProbeKey struct {
+	Pool     string    `json:"pool"`
+	Scope    string    `json:"scope"`
+	Model    string    `json:"model"`
+	State    string    `json:"state"`
+	Since    time.Time `json:"since"`
+	Until    time.Time `json:"until,omitzero"`
+	Level    int       `json:"level"`
+	Streak   int       `json:"streak"`
+	Inflight int       `json:"inflight"`
+	Blocked  int       `json:"blocked"`
 }
 
 // AdminAuthRecheck 表示登录复核：上游 401 先记疑似登录失效、写短冷却并用磁盘 Cookie 复核，仍是 401 才标需要登录；

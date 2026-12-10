@@ -3229,6 +3229,9 @@ type trackedService struct {
 	// （测试直接构造的实例在第一次使用时建立）。上限为 0 即关闭，与旧版相同
 	quotaProbe     *quotaProbeGuard
 	quotaProbeOnce sync.Once
+	// quotaWatch 为额度试探 P3 的运行日志、拦下计数与管理页推送（见 quota_probe_watch.go），接在 quotaProbe.onChange 上；
+	// 测试直接构造的实例没有（经 quotaProbeGuard 建立的守卫不接观察方）
+	quotaWatch *quotaProbeWatch
 	// quota 学习各模型 Build 与 Playground 是否共用每日额度，结论跨重启保存
 	quota *quotaSharing
 	// tierRuleNotes 记下已写进运行日志的权益规则提示（见 tier_rules.go），同样的内容不重复写
@@ -3345,6 +3348,8 @@ func newTrackedService(
 	tracked.buildPause = newBuildPauseTracker(pool, requests)
 	tracked.overload = newOverloadGuard(lifecycle, pool, requests)
 	tracked.quotaProbe = newQuotaProbeGuard(workers.notifySchedulingIfAny)
+	tracked.quotaWatch = newQuotaProbeWatch(requests, tracked.quotaProbe.clock, tracked.quotaProbe.params.learnWindow)
+	tracked.quotaProbe.onChange = tracked.quotaWatch.observe
 	// 冷却淘汰成功后立即补齐预热，不等 keepWarm 的下一个周期；是否在运行由 prewarmIfRunning 判断。
 	// 替补只在生成服务运行时启动，排空超时按请求超时与总时长上限计算（见 worker_drain.go）
 	if workers != nil {
@@ -3800,6 +3805,8 @@ func (service *trackedService) finishStop(transitionDone chan struct{}, modelRef
 	service.authRequired.flush()
 	service.permissionDenied.flush()
 	service.orgDisabled.flush()
+	// 额度试探限频期间积压的状态行立即写出（停止期间没有 keepWarm 补写；与模型过载相同，见 quota_probe_watch.go）
+	service.quotaWatch.flushAll()
 	// 坏号记忆平时最多每 30 秒写一次：停止服务时立即写出。重建运行时（进程内重启、重建服务的配置保存）先停旧服务、再建新一代
 	// （新一代此时读文件）、最后才关闭旧一代，原先旧一代在关闭时才写，新一代读到的是旧数据，随后又被新一代的第一次写盘整份覆盖
 	if err := service.workers.badAccountMemory().save(); err != nil && service.requests != nil {

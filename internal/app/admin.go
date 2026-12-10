@@ -267,6 +267,8 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 		ExtraPool: admin.workers.extraStatus(members, warm, starting, occupied, unschedulable),
 		// 模型过载快速失败与刹车（见 overload_admin.go）：功能关闭或服务未运行时为空
 		ModelOverload: admin.service.overloadAdminStatus(running),
+		// 额度试探在学习期或暂停中的键（见 quota_probe_admin.go）：功能关闭、服务未运行或没有这样的键时为空
+		QuotaProbe: admin.service.quotaProbeAdminStatus(running),
 		// 服务端时刻与启动、停止步骤（见 service_step.go）：管理页按服务端时钟换算步骤的已用时间
 		Time: time.Now(),
 	}

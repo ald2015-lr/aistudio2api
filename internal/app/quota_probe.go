@@ -54,7 +54,8 @@ import (
 //
 // 锁顺序：持有 mu 时不调用闸门的方法、wake 与 onChange（闸门的通知 onGateEvents 会取 mu），也不唤醒登记的等待者；
 // 唯一的嵌套是 settingsMu → 闸门 → mu。
-// 没有定时器：到时的收回与记录清理在 decide 里按 sweepEvery 顺带做（P3 可以另加定时器）。进程内状态，不持久化
+// 没有定时器：到时的收回与记录清理在 decide 里按 sweepEvery 顺带做；P3 另由 keepWarm 每 5 秒的 quotaProbeTick 按同一个 sweepEvery
+// 顺带清理（没有冷启动判断时，学习期结束、暂停到期后长时间没有请求的退出照样发生、照样写运行日志）。进程内状态，不持久化
 
 // quotaProbeParams 为额度试探的常量（见 defaultQuotaProbeParams）；生产不做配置，测试可以整份替换为小值
 type quotaProbeParams struct {
@@ -139,7 +140,8 @@ func (d quotaProbeDecision) reasonText() string {
 	return ""
 }
 
-// quotaProbeEventKind 为状态变化的种类（P3 的运行日志、状态与计数经 onChange 接收；P2 里 onChange 为 nil，不构造事件）
+// quotaProbeEventKind 为状态变化的种类（P3 的运行日志、状态与计数经 onChange 接收：onChange 接到 quotaProbeWatch.observe
+// （newTrackedService）；onChange 为 nil 时不构造事件）
 type quotaProbeEventKind uint8
 
 const (
@@ -171,6 +173,20 @@ type quotaProbeEvent struct {
 	streak   int
 	inflight int
 	verdict  quotaProbeVerdict
+	// seq 为状态变化在守卫里的序号（持有 mu 时由 event 分配，单调递增；blocked 为 0）：事件在放锁之后交出，
+	// 不同协程交出的顺序可能与发生顺序不同，观察方按它丢弃过时的状态变化
+	seq uint64
+	// pause 为闸门的暂停解除（onGateEvents 的 gateReleased）；为假的 released 是名额没有证据放开，键的状态不变
+	pause bool
+	// exits 只在 cleared 里有：设置关闭时清掉的各条记录的连续失败与退出原因（观察方写退出行用，见 quotaProbeExit）
+	exits map[gateKey]quotaProbeExit
+}
+
+// quotaProbeExit 为设置关闭时清掉的一条记录：streak 为清掉时的连续失败（不是每次连续失败加一都有事件）；why 为退出原因，
+// 与 setLimit 返回的解除数一致：仍在学习期的（计入解除数）为设置关闭，学习期已结束、还没等到清理的（不计入）与清理（sweep）的原因相同
+type quotaProbeExit struct {
+	streak int
+	why    string
 }
 
 // quotaProbeKeyStatus 为一个键的快照（测试使用，P3 与 C4 以后读取）：state 为 learning、paused、expired 或 probing
@@ -189,7 +205,7 @@ type quotaProbeKeyStatus struct {
 type quotaProbeGuard struct {
 	params quotaProbeParams
 	// now 为时钟（nil 为 time.Now，测试替换）；wake 唤醒排队的请求（service.workers.notifySchedulingIfAny，可以为 nil）；
-	// onChange 接收状态变化（P3，P2 为 nil：为 nil 时不构造事件），在全部锁之外调用
+	// onChange 接收状态变化（P3：onChange 接到 quotaProbeWatch.observe（newTrackedService）；为 nil 时不构造事件），在全部锁之外调用
 	now      func() time.Time
 	wake     func()
 	onChange func([]quotaProbeEvent)
@@ -216,6 +232,8 @@ type quotaProbeGuard struct {
 	wakeSeq uint64
 	wokeAt  map[gateKey]uint64
 	wokeAll uint64
+	// eventSeq 为最近一次分配的状态变化序号（quotaProbeEvent.seq，见 event）
+	eventSeq uint64
 	// tripHook 与 stepHook 只给测试：在 Trip 的决定与 gate.Trip 之间、decide 的闸门一步与学习期一步之间调用（不持有任何锁）
 	tripHook func(gateKey)
 	stepHook func(gateKey)
@@ -482,11 +500,13 @@ func (guard *quotaProbeGuard) passBaton(key gateKey) {
 	signalAll(waiters)
 }
 
-// event 在 onChange 不为 nil 时追加一个事件（P2 里不构造）
+// event 在 onChange 不为 nil 时追加一个事件并分配序号（为 nil 时不构造）。调用方持有 mu
 func (guard *quotaProbeGuard) event(events []quotaProbeEvent, event quotaProbeEvent) []quotaProbeEvent {
 	if guard.onChange == nil {
 		return events
 	}
+	guard.eventSeq++
+	event.seq = guard.eventSeq
 	return append(events, event)
 }
 
@@ -805,11 +825,16 @@ func (guard *quotaProbeGuard) sweep() {
 	for key, rec := range guard.keys {
 		releases, waiters, events = guard.reclaimLocked(key, rec, now, releases, waiters, events)
 		if !rec.braking && !rec.tripping && !rec.learning(now, guard.params.learnWindow) {
-			events, waiters = guard.deleteRecordLocked(key, rec, quotaProbeSpan(guard.params.learnWindow)+"内没有每日额度失败", now, events, waiters)
+			events, waiters = guard.deleteRecordLocked(key, rec, guard.learningEndedReason(), now, events, waiters)
 		}
 	}
 	guard.mu.Unlock()
 	guard.finish(releases, waiters, events)
+}
+
+// learningEndedReason 为学习期结束、没有新的每日额度失败时退出的原因（清理与设置关闭时还没清理的记录共用）
+func (guard *quotaProbeGuard) learningEndedReason() string {
+	return quotaProbeSpan(guard.params.learnWindow) + "内没有每日额度失败"
 }
 
 // onGateEvents 接收闸门的状态变化（在闸门放锁之后、调用方的协程里）：记录的 braking 与级别随之同步；试探失败记为每日额度失败的时刻；
@@ -847,7 +872,7 @@ func (guard *quotaProbeGuard) onGateEvents(events []gateEvent) {
 			guard.concludeTicketsLocked(rec)
 			wake = true
 			out = guard.event(out, quotaProbeEvent{kind: quotaProbeReleased, key: event.key, at: event.at, until: event.until,
-				why: event.why, level: event.level, streak: rec.streak, inflight: rec.inflight()})
+				why: event.why, level: event.level, streak: rec.streak, inflight: rec.inflight(), pause: true})
 			if event.levelKept {
 				rec.braking, rec.resumedAt = false, event.at
 				waiters = guard.freeLocked(event.key, limit-rec.probes, waiters)
@@ -934,6 +959,10 @@ func (guard *quotaProbeGuard) coldFailure(slot *quotaProbeSlot, key gateKey) quo
 	}
 	rec.lastDaily = now
 	rec.streak++
+	// P3：这次失败新建的记录，进入学习期的事件带上加一之后的连续失败（onChange 为 nil 时 events 为空）
+	if n := len(events); n > 0 && events[n-1].kind == quotaProbeLearningStarted {
+		events[n-1].streak = rec.streak
+	}
 	out.streak = rec.streak
 	var ticket *gateTicket
 	var waiters []*dispatchWaiter
@@ -1184,6 +1213,18 @@ func (guard *quotaProbeGuard) setLimit(limit int) (changed bool, released int) {
 			}
 		}
 		cleared := len(guard.keys) > 0
+		var exits map[gateKey]quotaProbeExit
+		if guard.onChange != nil {
+			// 退出原因与上面的解除数一致：仍在学习期的计入解除数、为设置关闭；学习期已结束、还没等到清理的不计入，按清理的原因退出
+			exits = make(map[gateKey]quotaProbeExit, len(guard.keys))
+			for key, rec := range guard.keys {
+				why := quotaProbeSettingsOff
+				if !rec.learning(now, guard.params.learnWindow) {
+					why = guard.learningEndedReason()
+				}
+				exits[key] = quotaProbeExit{streak: rec.streak, why: why}
+			}
+		}
 		clear(guard.keys)
 		clear(guard.marks)
 		guard.gen++
@@ -1191,7 +1232,7 @@ func (guard *quotaProbeGuard) setLimit(limit int) (changed bool, released int) {
 		guard.markCount.Store(0)
 		var events []quotaProbeEvent
 		if cleared || released > 0 {
-			events = guard.event(events, quotaProbeEvent{kind: quotaProbeCleared, at: now, why: "设置关闭", inflight: released})
+			events = guard.event(events, quotaProbeEvent{kind: quotaProbeCleared, at: now, why: "设置关闭", inflight: released, exits: exits})
 		}
 		guard.mu.Unlock()
 		guard.emit(events)

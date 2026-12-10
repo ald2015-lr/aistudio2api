@@ -74,6 +74,8 @@ func (service *trackedService) keepWarmPass(dataContext context.Context, lastRot
 	now := time.Now()
 	refreshed := workers.refreshPrimarySupply(now)
 	workers.refreshQuotaOverview(now, refreshed)
+	// 额度试探的顺带清理与限频状态行的补写（见 quota_probe_watch.go）：没有冷启动判断时学习期照样到时退出、积压的行照样写出
+	service.quotaProbeTick()
 	// 权益规则与账户目录的对照：目录、权益或规则变化后才重算（账户池按版本缓存）。有新的内容时写日志：目录明确标注可用的写一行 WARN，
 	// 只是没有标注的按配置项与模型合并写一行 INFO，不在任何目录里的名称写一行 WARN（见 checkTierRules）
 	service.checkTierRules()
