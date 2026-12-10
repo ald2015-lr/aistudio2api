@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -481,217 +482,229 @@ func logLevelContaining(requests *requestRegistry, level string, fragments ...st
 // 不计入状态页的排空数但计入让出额度；接替就绪后改为普通排空，不固定账户的租约取不到、指定账户的照常能取；W 持有租约期间不关，释放后关闭；
 // 驻留数回到 8、不重复补；整个过程浏览器数不超过 峰值 + drainLimit；关闭后计入轮换数、W 进入 30 分钟冷却期
 func TestBalancedRotationSoftPath(t *testing.T) {
-	env := newRotationEnv(t, 8, 2, 8, 8)
-	limit := env.manager.drainLimit(aistudio.PoolScopeNormal)
-	if limit != 2 {
-		t.Fatalf("峰值 8 时 drainLimit 应为 2，实际 %d", limit)
-	}
-	w := env.residents[0]
-	env.seedResidents(t, 120)
-	release := holdLease(t, env.pool, w)
-	defer release()
-	env.gate.hold.Store(true)
-	stopPeak := env.watchBrowsers()
-	env.service.balancedRotate(env.ctx, time.Now())
-	if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "今日发送=120", "接替今日=0", "差=120（门槛 50）", "路径=先启后停", "就绪=10m") {
-		t.Fatalf("应登记先启后停的轮换，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if !waitUntil(5*time.Second, func() bool { return env.gate.waiting.Load() == 1 }) {
-		t.Fatalf("接替的号应开始冷启动，日志 = %v", serviceLogMessages(env.requests))
-	}
-	drain := env.manager.drainOf(w)
-	if drain == nil || !drain.soft.Load() {
-		t.Fatal("W 应处于软排空")
-	}
-	if env.pool.Draining(w) || !env.unpinnedLease(t, w) {
-		t.Fatal("软阶段 W 应照常接不固定账户的请求")
-	}
-	if normal := env.manager.drainCounts()[aistudio.PoolScopeNormal]; normal != 0 || len(env.manager.drainingAccounts()) != 0 {
-		t.Fatalf("软排空不计入状态页的排空数与主用供给：%d、%v", normal, env.manager.drainingAccounts())
-	}
-	if credit := env.manager.drainCredit(aistudio.PoolScopeNormal, nil); credit != 1 || env.manager.drainSlotCount(aistudio.PoolScopeNormal) != 1 {
-		t.Fatalf("软排空应计入让出额度与排空名额：让出 %d，名额 %d", credit, env.manager.drainSlotCount(aistudio.PoolScopeNormal))
-	}
-	if stats := env.manager.balancedRotationStats(time.Now()); stats.rotating[aistudio.PoolScopeNormal] != 1 {
-		t.Fatalf("进行中的轮换应为 1，实际 %v", stats.rotating)
-	}
-	if !hasLogContaining(env.requests, "替补启动", "原因=平均调用轮换") {
-		t.Fatalf("应记录接替的号的替补启动，日志 = %v", serviceLogMessages(env.requests))
-	}
-	// 软阶段同一分区不再开始第二个轮换
-	env.service.balancedRotate(env.ctx, time.Now().Add(2*time.Minute))
-	if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), "平均调用轮换登记"); count != 1 {
-		t.Fatalf("软阶段不应再登记轮换，登记 %d 次", count)
-	}
-	close(env.gate.release)
-	if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
-		t.Fatalf("接替就绪后 W 应改为普通排空，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if !waitUntil(time.Second, func() bool {
-		return hasLogContaining(env.requests, "WAA Worker 平均调用 | 接替已就绪，不再接新请求，进行中的请求结束后关闭 | 进行中=1")
-	}) {
-		t.Fatalf("应记录接替就绪，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if env.unpinnedLease(t, w) {
-		t.Fatal("普通排空后 W 不应再接不固定账户的请求")
-	}
-	pinned, err := env.pool.AcquireFor(env.ctx, aistudio.AccountSelection{AccountID: w, ModelID: testRuntimeModel})
-	if err != nil {
-		t.Fatalf("指定账户的请求应能用排空中的 W：%v", err)
-	}
-	_ = pinned.Release()
-	env.manager.wakeRetire()
-	time.Sleep(600 * time.Millisecond)
-	if !slices.Contains(env.manager.WarmAccountIDs(), w) {
-		t.Fatal("W 持有租约期间不应关闭")
-	}
-	release()
-	if !waitUntil(5*time.Second, func() bool { return !slices.Contains(env.manager.WarmAccountIDs(), w) }) {
-		t.Fatalf("W 的租约释放后应关闭，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if !waitUntil(time.Second, func() bool {
-		return hasLogContaining(env.requests, "WAA Worker 平均调用轮换 | 今日发送=120 | 登记后=", "Worker=8/8")
-	}) {
-		t.Fatalf("应记录轮换关闭，日志 = %v", serviceLogMessages(env.requests))
-	}
-	time.Sleep(500 * time.Millisecond)
-	if got := sortedWarm(env.manager); len(got) != 8 || slices.Contains(got, w) {
-		t.Fatalf("驻留数应回到 8、不重复补，实际 %v", got)
-	}
-	if peak := stopPeak(); peak > 8+limit {
-		t.Fatalf("浏览器总数最多为 峰值 + drainLimit = %d，实际 %d", 8+limit, peak)
-	}
-	if env.pool.Draining(w) || env.manager.drainOf(w) != nil || env.manager.retirementCount() != 0 {
-		t.Fatal("关闭后不应留下排空或登记")
-	}
-	stats := env.manager.balancedRotationStats(time.Now())
-	if stats.lastHour != 1 || stats.today != 1 || stats.rotating[aistudio.PoolScopeNormal] != 0 {
-		t.Fatalf("轮换计数不对：%+v", stats)
-	}
-	if until, ok := env.manager.balancedState.rotation.snapshot(time.Now()).cooloff[w]; !ok || time.Until(until) < 29*time.Minute {
-		t.Fatalf("被换下的号应进入 30 分钟冷却期：%v %v", ok, until)
-	}
-	if normal := env.manager.retirementCounts(env.pool.PartitionMembers())[aistudio.PoolScopeNormal]; normal != 0 {
-		t.Fatalf("轮换登记不计入状态页的待淘汰数，实际 %d", normal)
-	}
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 2, 8, 8)
+		limit := env.manager.drainLimit(aistudio.PoolScopeNormal)
+		if limit != 2 {
+			t.Fatalf("峰值 8 时 drainLimit 应为 2，实际 %d", limit)
+		}
+		w := env.residents[0]
+		env.seedResidents(t, 120)
+		release := holdLease(t, env.pool, w)
+		defer release()
+		env.gate.hold.Store(true)
+		stopPeak := env.watchBrowsers()
+		env.service.balancedRotate(env.ctx, time.Now())
+		if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "今日发送=120", "接替今日=0", "差=120（门槛 50）", "路径=先启后停", "就绪=10m") {
+			t.Fatalf("应登记先启后停的轮换，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if !waitUntil(5*time.Second, func() bool { return env.gate.waiting.Load() == 1 }) {
+			t.Fatalf("接替的号应开始冷启动，日志 = %v", serviceLogMessages(env.requests))
+		}
+		drain := env.manager.drainOf(w)
+		if drain == nil || !drain.soft.Load() {
+			t.Fatal("W 应处于软排空")
+		}
+		if env.pool.Draining(w) || !env.unpinnedLease(t, w) {
+			t.Fatal("软阶段 W 应照常接不固定账户的请求")
+		}
+		if normal := env.manager.drainCounts()[aistudio.PoolScopeNormal]; normal != 0 || len(env.manager.drainingAccounts()) != 0 {
+			t.Fatalf("软排空不计入状态页的排空数与主用供给：%d、%v", normal, env.manager.drainingAccounts())
+		}
+		if credit := env.manager.drainCredit(aistudio.PoolScopeNormal, nil); credit != 1 || env.manager.drainSlotCount(aistudio.PoolScopeNormal) != 1 {
+			t.Fatalf("软排空应计入让出额度与排空名额：让出 %d，名额 %d", credit, env.manager.drainSlotCount(aistudio.PoolScopeNormal))
+		}
+		if stats := env.manager.balancedRotationStats(time.Now()); stats.rotating[aistudio.PoolScopeNormal] != 1 {
+			t.Fatalf("进行中的轮换应为 1，实际 %v", stats.rotating)
+		}
+		if !hasLogContaining(env.requests, "替补启动", "原因=平均调用轮换") {
+			t.Fatalf("应记录接替的号的替补启动，日志 = %v", serviceLogMessages(env.requests))
+		}
+		// 软阶段同一分区不再开始第二个轮换
+		env.service.balancedRotate(env.ctx, time.Now().Add(2*time.Minute))
+		if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), "平均调用轮换登记"); count != 1 {
+			t.Fatalf("软阶段不应再登记轮换，登记 %d 次", count)
+		}
+		close(env.gate.release)
+		if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
+			t.Fatalf("接替就绪后 W 应改为普通排空，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if !waitUntil(time.Second, func() bool {
+			return hasLogContaining(env.requests, "WAA Worker 平均调用 | 接替已就绪，不再接新请求，进行中的请求结束后关闭 | 进行中=1")
+		}) {
+			t.Fatalf("应记录接替就绪，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if env.unpinnedLease(t, w) {
+			t.Fatal("普通排空后 W 不应再接不固定账户的请求")
+		}
+		pinned, err := env.pool.AcquireFor(env.ctx, aistudio.AccountSelection{AccountID: w, ModelID: testRuntimeModel})
+		if err != nil {
+			t.Fatalf("指定账户的请求应能用排空中的 W：%v", err)
+		}
+		_ = pinned.Release()
+		env.manager.wakeRetire()
+		time.Sleep(600 * time.Millisecond)
+		if !slices.Contains(env.manager.WarmAccountIDs(), w) {
+			t.Fatal("W 持有租约期间不应关闭")
+		}
+		release()
+		if !waitUntil(5*time.Second, func() bool { return !slices.Contains(env.manager.WarmAccountIDs(), w) }) {
+			t.Fatalf("W 的租约释放后应关闭，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if !waitUntil(time.Second, func() bool {
+			return hasLogContaining(env.requests, "WAA Worker 平均调用轮换 | 今日发送=120 | 登记后=", "Worker=8/8")
+		}) {
+			t.Fatalf("应记录轮换关闭，日志 = %v", serviceLogMessages(env.requests))
+		}
+		time.Sleep(500 * time.Millisecond)
+		if got := sortedWarm(env.manager); len(got) != 8 || slices.Contains(got, w) {
+			t.Fatalf("驻留数应回到 8、不重复补，实际 %v", got)
+		}
+		if peak := stopPeak(); peak > 8+limit {
+			t.Fatalf("浏览器总数最多为 峰值 + drainLimit = %d，实际 %d", 8+limit, peak)
+		}
+		if env.pool.Draining(w) || env.manager.drainOf(w) != nil || env.manager.retirementCount() != 0 {
+			t.Fatal("关闭后不应留下排空或登记")
+		}
+		stats := env.manager.balancedRotationStats(time.Now())
+		if stats.lastHour != 1 || stats.today != 1 || stats.rotating[aistudio.PoolScopeNormal] != 0 {
+			t.Fatalf("轮换计数不对：%+v", stats)
+		}
+		if until, ok := env.manager.balancedState.rotation.snapshot(time.Now()).cooloff[w]; !ok || time.Until(until) < 29*time.Minute {
+			t.Fatalf("被换下的号应进入 30 分钟冷却期：%v %v", ok, until)
+		}
+		if normal := env.manager.retirementCounts(env.pool.PartitionMembers())[aistudio.PoolScopeNormal]; normal != 0 {
+			t.Fatalf("轮换登记不计入状态页的待淘汰数，实际 %d", normal)
+		}
+	})
 }
 
 // TestBalancedRotationReplacementFails 接替的号启动失败（非容量原因）：取消轮换，W 从头到尾没有被排空、照常接单；单个接替的号起不来时
 // 分区不暂停、下一次判断换下一个备用号，连续 3 个接替的号都起不来（系统性故障）时分区暂停 5 分钟（状态页与日志写暂停原因，
 // 同一原因 5 分钟最多一条），暂停结束后换一个没失败过的备用号再登记
 func TestBalancedRotationReplacementFails(t *testing.T) {
-	env := newRotationEnv(t, 8, 4, 8, 8)
-	w := env.residents[0]
-	env.seedResidents(t, 120)
-	failure := errors.New("测试：浏览器启动失败")
-	env.gate.fail.Store(&failure)
-	var hardened atomic.Bool
-	stop := make(chan struct{})
-	watched := make(chan struct{})
-	go func() {
-		defer close(watched)
-		for {
-			if env.pool.Draining(w) {
-				hardened.Store(true)
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 4, 8, 8)
+		w := env.residents[0]
+		env.seedResidents(t, 120)
+		failure := errors.New("测试：浏览器启动失败")
+		env.gate.fail.Store(&failure)
+		var hardened atomic.Bool
+		stop := make(chan struct{})
+		watched := make(chan struct{})
+		go func() {
+			defer close(watched)
+			for {
+				if env.pool.Draining(w) {
+					hardened.Store(true)
+				}
+				select {
+				case <-stop:
+					return
+				case <-env.ctx.Done():
+					// 测试中途失败时随环境结束（气泡里留着它会让气泡以死锁 panic 收场）
+					return
+				case <-time.After(time.Millisecond):
+				}
 			}
-			select {
-			case <-stop:
-				return
-			case <-time.After(time.Millisecond):
+		}()
+		now := time.Now()
+		for round := 0; round < balancedSpareFailStreak; round++ {
+			env.service.balancedRotate(env.ctx, now.Add(time.Duration(round)*time.Minute))
+			if _, registered := env.entry(w); !registered {
+				t.Fatalf("第 %d 次判断应登记（前面的失败不让分区暂停），日志 = %v", round+1, serviceLogMessages(env.requests))
+			}
+			reason := rotationCancelSpareFailed
+			if round == balancedSpareFailStreak-1 {
+				reason = rotationCancelFailed
+			}
+			if !waitUntil(5*time.Second, func() bool {
+				_, registered := env.entry(w)
+				return !registered && logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因="+reason)
+			}) {
+				t.Fatalf("第 %d 个接替的号启动失败后应以 %q 取消轮换，日志 = %v", round+1, reason, serviceLogMessages(env.requests))
+			}
+			if stats := env.manager.balancedRotationStats(now); round < balancedSpareFailStreak-1 && stats.paused[aistudio.PoolScopeNormal] != "" {
+				t.Fatalf("单个接替的号起不来时分区不应暂停：%v", stats.paused)
 			}
 		}
-	}()
-	now := time.Now()
-	for round := 0; round < balancedSpareFailStreak; round++ {
-		env.service.balancedRotate(env.ctx, now.Add(time.Duration(round)*time.Minute))
+		if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), "替补启动失败 | 原因=平均调用轮换"); count != balancedSpareFailStreak {
+			t.Fatalf("应依次换 %d 个不同的接替号，替补启动失败 %d 次", balancedSpareFailStreak, count)
+		}
+		for _, spare := range env.spares[:balancedSpareFailStreak] {
+			if !logSourceContaining(env.requests, spare, "替补启动失败 | 原因=平均调用轮换") {
+				t.Fatalf("接替的号 %s 应各试过一次，日志 = %v", spare, serviceLogMessages(env.requests))
+			}
+		}
+		close(stop)
+		<-watched
+		if hardened.Load() || env.pool.Draining(w) || env.manager.drainOf(w) != nil {
+			t.Fatal("替补没有启动时 W 不应被排空")
+		}
+		if !env.unpinnedLease(t, w) || !slices.Contains(env.manager.WarmAccountIDs(), w) {
+			t.Fatal("W 应照常接单")
+		}
+		env.service.balancedRotate(env.ctx, now.Add(3*time.Minute))
+		if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != rotationPauseBackoff {
+			t.Fatalf("分区应暂停：%v", stats.paused)
+		}
+		env.service.balancedRotate(env.ctx, now.Add(4*time.Minute))
+		if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), "平均调用暂停 | 分区=普通 | 原因="+rotationPauseBackoff); count != 1 {
+			t.Fatalf("同一原因 5 分钟内只写一条暂停日志，实际 %d", count)
+		}
+		if _, registered := env.entry(w); registered {
+			t.Fatal("退避期间不应再登记")
+		}
+		env.gate.fail.Store(nil)
+		env.service.balancedRotate(env.ctx, now.Add(8*time.Minute))
 		if _, registered := env.entry(w); !registered {
-			t.Fatalf("第 %d 次判断应登记（前面的失败不让分区暂停），日志 = %v", round+1, serviceLogMessages(env.requests))
-		}
-		reason := rotationCancelSpareFailed
-		if round == balancedSpareFailStreak-1 {
-			reason = rotationCancelFailed
+			t.Fatalf("退避结束后应再次登记，日志 = %v", serviceLogMessages(env.requests))
 		}
 		if !waitUntil(5*time.Second, func() bool {
-			_, registered := env.entry(w)
-			return !registered && logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因="+reason)
+			return logSourceContaining(env.requests, env.spares[balancedSpareFailStreak], "替补启动")
 		}) {
-			t.Fatalf("第 %d 个接替的号启动失败后应以 %q 取消轮换，日志 = %v", round+1, reason, serviceLogMessages(env.requests))
+			t.Fatalf("暂停结束后应换没失败过的备用号接替，日志 = %v", serviceLogMessages(env.requests))
 		}
-		if stats := env.manager.balancedRotationStats(now); round < balancedSpareFailStreak-1 && stats.paused[aistudio.PoolScopeNormal] != "" {
-			t.Fatalf("单个接替的号起不来时分区不应暂停：%v", stats.paused)
+		if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != "" {
+			t.Fatalf("不再暂停时应清掉暂停原因：%v", stats.paused)
 		}
-	}
-	if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), "替补启动失败 | 原因=平均调用轮换"); count != balancedSpareFailStreak {
-		t.Fatalf("应依次换 %d 个不同的接替号，替补启动失败 %d 次", balancedSpareFailStreak, count)
-	}
-	for _, spare := range env.spares[:balancedSpareFailStreak] {
-		if !logSourceContaining(env.requests, spare, "替补启动失败 | 原因=平均调用轮换") {
-			t.Fatalf("接替的号 %s 应各试过一次，日志 = %v", spare, serviceLogMessages(env.requests))
-		}
-	}
-	close(stop)
-	<-watched
-	if hardened.Load() || env.pool.Draining(w) || env.manager.drainOf(w) != nil {
-		t.Fatal("替补没有启动时 W 不应被排空")
-	}
-	if !env.unpinnedLease(t, w) || !slices.Contains(env.manager.WarmAccountIDs(), w) {
-		t.Fatal("W 应照常接单")
-	}
-	env.service.balancedRotate(env.ctx, now.Add(3*time.Minute))
-	if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != rotationPauseBackoff {
-		t.Fatalf("分区应暂停：%v", stats.paused)
-	}
-	env.service.balancedRotate(env.ctx, now.Add(4*time.Minute))
-	if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), "平均调用暂停 | 分区=普通 | 原因="+rotationPauseBackoff); count != 1 {
-		t.Fatalf("同一原因 5 分钟内只写一条暂停日志，实际 %d", count)
-	}
-	if _, registered := env.entry(w); registered {
-		t.Fatal("退避期间不应再登记")
-	}
-	env.gate.fail.Store(nil)
-	env.service.balancedRotate(env.ctx, now.Add(8*time.Minute))
-	if _, registered := env.entry(w); !registered {
-		t.Fatalf("退避结束后应再次登记，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if !waitUntil(5*time.Second, func() bool {
-		return logSourceContaining(env.requests, env.spares[balancedSpareFailStreak], "替补启动")
-	}) {
-		t.Fatalf("暂停结束后应换没失败过的备用号接替，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != "" {
-		t.Fatalf("不再暂停时应清掉暂停原因：%v", stats.paused)
-	}
+	})
 }
 
 // TestBalancedRotationRuntimeBusyNotHardened 接替的号的 WAA runtime 被其他进程占用（errAccountRuntimeBusy）：只说明这个号用不了，
 // 槽位并没有被别人占去，按接替的号没有启动起来取消（分区不暂停），W 不改为普通排空（改了的话 W 关闭后分区少一个 Worker 却没人补）
 func TestBalancedRotationRuntimeBusyNotHardened(t *testing.T) {
-	env := newRotationEnv(t, 8, 2, 8, 8)
-	w := env.residents[0]
-	env.seedResidents(t, 120)
-	for _, spare := range env.spares {
-		lease, err := aistudio.AcquireAccountRuntimeLease(spare)
-		if err != nil {
-			t.Fatal(err)
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 2, 8, 8)
+		w := env.residents[0]
+		env.seedResidents(t, 120)
+		for _, spare := range env.spares {
+			lease, err := aistudio.AcquireAccountRuntimeLease(spare)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release()
 		}
-		defer lease.Release()
-	}
-	env.service.balancedRotate(env.ctx, time.Now())
-	if !waitUntil(5*time.Second, func() bool {
-		_, registered := env.entry(w)
-		return !registered && logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因="+rotationCancelSpareFailed)
-	}) {
-		t.Fatalf("runtime 被占用时应按接替的号没有启动起来取消（这个号自己的原因，分区不暂停），日志 = %v", serviceLogMessages(env.requests))
-	}
-	if !hasLogContaining(env.requests, "替补未启动", "原因=平均调用轮换", errAccountRuntimeBusy.Error()) {
-		t.Fatalf("应记录替补因 runtime 被占用没有启动，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if hasLogContaining(env.requests, "接替已就绪") || hasLogContaining(env.requests, "让出的槽位已被请求扩容占用") || env.pool.Draining(w) {
-		t.Fatal("runtime 被占用时不应把 W 改为普通排空")
-	}
-	if !slices.Contains(env.manager.WarmAccountIDs(), w) {
-		t.Fatal("W 应保留")
-	}
+		env.service.balancedRotate(env.ctx, time.Now())
+		if !waitUntil(5*time.Second, func() bool {
+			_, registered := env.entry(w)
+			return !registered && logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因="+rotationCancelSpareFailed)
+		}) {
+			t.Fatalf("runtime 被占用时应按接替的号没有启动起来取消（这个号自己的原因，分区不暂停），日志 = %v", serviceLogMessages(env.requests))
+		}
+		if !hasLogContaining(env.requests, "替补未启动", "原因=平均调用轮换", errAccountRuntimeBusy.Error()) {
+			t.Fatalf("应记录替补因 runtime 被占用没有启动，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if hasLogContaining(env.requests, "接替已就绪") || hasLogContaining(env.requests, "让出的槽位已被请求扩容占用") || env.pool.Draining(w) {
+			t.Fatal("runtime 被占用时不应把 W 改为普通排空")
+		}
+		if !slices.Contains(env.manager.WarmAccountIDs(), w) {
+			t.Fatal("W 应保留")
+		}
+	})
 }
 
 // TestBalancedRotationNoRoomHardens 软排空让出的槽位被请求路径的扩容占去（替补按容量已满没有启动，replacementNoRoom）：
@@ -743,74 +756,80 @@ func TestBalancedRotationNoRoomHardens(t *testing.T) {
 // TestBalancedRotationDrainTimeout 普通排空后 W 一直有指定账户的请求：排空超过排空超时时放弃，不重试，W 恢复接单并进入 30 分钟冷却期，
 // 之后的判断不再选它
 func TestBalancedRotationDrainTimeout(t *testing.T) {
-	env := newRotationEnv(t, 8, 2, 8, 8)
-	w := env.residents[0]
-	env.seedResidents(t, 120)
-	release := holdLease(t, env.pool, w)
-	defer release()
-	now := time.Now()
-	env.service.balancedRotate(env.ctx, now)
-	if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
-		t.Fatalf("接替就绪后应改为普通排空，日志 = %v", serviceLogMessages(env.requests))
-	}
-	drain := env.manager.drainOf(w)
-	drain.startedAt.Store(time.Now().Add(-env.manager.drainTimeoutFor(w) - time.Second).UnixNano())
-	env.manager.wakeRetire()
-	if !waitUntil(5*time.Second, func() bool {
-		_, registered := env.entry(w)
-		return !registered && !env.pool.Draining(w)
-	}) {
-		t.Fatal("排空超时后应放弃轮换并恢复接单")
-	}
-	if !waitUntil(time.Second, func() bool {
-		return logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因=排空超时，30 分钟内不再换下本号")
-	}) {
-		t.Fatalf("应记录排空超时取消，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if _, ok := env.manager.balancedState.rotation.snapshot(time.Now()).cooloff[w]; !ok {
-		t.Fatal("W 应进入冷却期")
-	}
-	env.service.balancedRotate(env.ctx, now.Add(5*time.Minute))
-	time.Sleep(300 * time.Millisecond)
-	if _, registered := env.entry(w); registered || env.pool.Draining(w) {
-		t.Fatal("冷却期内不应再换下 W")
-	}
-	if !slices.Contains(env.manager.WarmAccountIDs(), w) {
-		t.Fatal("W 应保留")
-	}
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 2, 8, 8)
+		w := env.residents[0]
+		env.seedResidents(t, 120)
+		release := holdLease(t, env.pool, w)
+		defer release()
+		now := time.Now()
+		env.service.balancedRotate(env.ctx, now)
+		if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
+			t.Fatalf("接替就绪后应改为普通排空，日志 = %v", serviceLogMessages(env.requests))
+		}
+		drain := env.manager.drainOf(w)
+		drain.startedAt.Store(time.Now().Add(-env.manager.drainTimeoutFor(w) - time.Second).UnixNano())
+		env.manager.wakeRetire()
+		if !waitUntil(5*time.Second, func() bool {
+			_, registered := env.entry(w)
+			return !registered && !env.pool.Draining(w)
+		}) {
+			t.Fatal("排空超时后应放弃轮换并恢复接单")
+		}
+		if !waitUntil(time.Second, func() bool {
+			return logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因=排空超时，30 分钟内不再换下本号")
+		}) {
+			t.Fatalf("应记录排空超时取消，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if _, ok := env.manager.balancedState.rotation.snapshot(time.Now()).cooloff[w]; !ok {
+			t.Fatal("W 应进入冷却期")
+		}
+		env.service.balancedRotate(env.ctx, now.Add(5*time.Minute))
+		time.Sleep(300 * time.Millisecond)
+		if _, registered := env.entry(w); registered || env.pool.Draining(w) {
+			t.Fatal("冷却期内不应再换下 W")
+		}
+		if !slices.Contains(env.manager.WarmAccountIDs(), w) {
+			t.Fatal("W 应保留")
+		}
+	})
 }
 
 // TestBalancedRotationHotOff 运行中关闭平均调用：还没开始的（空闲直接换的登记、软排空中替补还在启动的）撤销，W 恢复如初；
 // 接替已就绪、已在普通排空的照常完成（否则分区多出一个 Worker）
 func TestBalancedRotationHotOff(t *testing.T) {
 	t.Run("软排空替补还在启动", func(t *testing.T) {
-		env := newRotationEnv(t, 8, 2, 8, 8)
-		w := env.residents[0]
-		env.seedResidents(t, 120)
-		env.gate.hold.Store(true)
-		env.service.balancedRotate(env.ctx, time.Now())
-		if !waitUntil(5*time.Second, func() bool { return env.gate.waiting.Load() == 1 }) {
-			t.Fatal("接替的号应开始冷启动")
-		}
-		env.manager.setBalanced(false)
-		env.manager.wakeRetire()
-		if !waitUntil(5*time.Second, func() bool {
-			_, registered := env.entry(w)
-			return !registered && env.manager.drainOf(w) == nil
-		}) {
-			t.Fatal("关闭后还在软阶段的轮换应撤销")
-		}
-		// 日志在撤销之后写
-		if !waitUntil(time.Second, func() bool {
-			return logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因=已关闭平均调用")
-		}) || env.pool.Draining(w) {
-			t.Fatalf("应记录取消且 W 没有被排空，日志 = %v", serviceLogMessages(env.requests))
-		}
-		close(env.gate.release)
-		time.Sleep(300 * time.Millisecond)
-		if !slices.Contains(env.manager.WarmAccountIDs(), w) {
-			t.Fatal("撤销后 W 应保留")
-		}
+		// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+		synctest.Test(t, func(t *testing.T) {
+			env := newRotationEnv(t, 8, 2, 8, 8)
+			w := env.residents[0]
+			env.seedResidents(t, 120)
+			env.gate.hold.Store(true)
+			env.service.balancedRotate(env.ctx, time.Now())
+			if !waitUntil(5*time.Second, func() bool { return env.gate.waiting.Load() == 1 }) {
+				t.Fatal("接替的号应开始冷启动")
+			}
+			env.manager.setBalanced(false)
+			env.manager.wakeRetire()
+			if !waitUntil(5*time.Second, func() bool {
+				_, registered := env.entry(w)
+				return !registered && env.manager.drainOf(w) == nil
+			}) {
+				t.Fatal("关闭后还在软阶段的轮换应撤销")
+			}
+			// 日志在撤销之后写
+			if !waitUntil(time.Second, func() bool {
+				return logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因=已关闭平均调用")
+			}) || env.pool.Draining(w) {
+				t.Fatalf("应记录取消且 W 没有被排空，日志 = %v", serviceLogMessages(env.requests))
+			}
+			close(env.gate.release)
+			time.Sleep(300 * time.Millisecond)
+			if !slices.Contains(env.manager.WarmAccountIDs(), w) {
+				t.Fatal("撤销后 W 应保留")
+			}
+		})
 	})
 	t.Run("空闲直接换还没开始", func(t *testing.T) {
 		env := newRotationEnv(t, 4, 2, 4, 4)
@@ -836,29 +855,32 @@ func TestBalancedRotationHotOff(t *testing.T) {
 		}
 	})
 	t.Run("已在普通排空", func(t *testing.T) {
-		env := newRotationEnv(t, 8, 2, 8, 8)
-		w := env.residents[0]
-		env.seedResidents(t, 120)
-		release := holdLease(t, env.pool, w)
-		defer release()
-		env.service.balancedRotate(env.ctx, time.Now())
-		if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
-			t.Fatal("接替就绪后应改为普通排空")
-		}
-		env.manager.setBalanced(false)
-		env.manager.wakeRetire()
-		time.Sleep(600 * time.Millisecond)
-		if _, registered := env.entry(w); !registered || !env.pool.Draining(w) {
-			t.Fatal("已在普通排空的轮换关闭平均调用后应照常完成")
-		}
-		release()
-		if !waitUntil(5*time.Second, func() bool { return !slices.Contains(env.manager.WarmAccountIDs(), w) }) {
-			t.Fatal("W 的请求结束后应关闭")
-		}
-		time.Sleep(300 * time.Millisecond)
-		if got := len(env.manager.WarmAccountIDs()); got != 8 {
-			t.Fatalf("驻留数应为 8，实际 %d", got)
-		}
+		// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+		synctest.Test(t, func(t *testing.T) {
+			env := newRotationEnv(t, 8, 2, 8, 8)
+			w := env.residents[0]
+			env.seedResidents(t, 120)
+			release := holdLease(t, env.pool, w)
+			defer release()
+			env.service.balancedRotate(env.ctx, time.Now())
+			if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
+				t.Fatal("接替就绪后应改为普通排空")
+			}
+			env.manager.setBalanced(false)
+			env.manager.wakeRetire()
+			time.Sleep(600 * time.Millisecond)
+			if _, registered := env.entry(w); !registered || !env.pool.Draining(w) {
+				t.Fatal("已在普通排空的轮换关闭平均调用后应照常完成")
+			}
+			release()
+			if !waitUntil(5*time.Second, func() bool { return !slices.Contains(env.manager.WarmAccountIDs(), w) }) {
+				t.Fatal("W 的请求结束后应关闭")
+			}
+			time.Sleep(300 * time.Millisecond)
+			if got := len(env.manager.WarmAccountIDs()); got != 8 {
+				t.Fatalf("驻留数应为 8，实际 %d", got)
+			}
+		})
 	})
 }
 
@@ -866,38 +888,41 @@ func TestBalancedRotationHotOff(t *testing.T) {
 // 之后按冷却淘汰），registerUnschedulable 转成不可调度登记（恢复可调度后不会再继续一次过时的轮换），都写“冷却登记接管”
 func TestBalancedRotationTakenOver(t *testing.T) {
 	t.Run("冷却登记", func(t *testing.T) {
-		env := newRotationEnv(t, 8, 2, 8, 8)
-		w := env.residents[0]
-		env.seedResidents(t, 120)
-		release := holdLease(t, env.pool, w)
-		defer release()
-		env.gate.hold.Store(true)
-		env.service.balancedRotate(env.ctx, time.Now())
-		if !waitUntil(5*time.Second, func() bool { return env.gate.waiting.Load() == 1 }) {
-			t.Fatal("接替的号应开始冷启动")
-		}
-		env.retirePro(t, w)
-		entry, ok := env.entry(w)
-		if !ok || entry.rotation || entry.rotationSoft || !slices.Equal(entry.models, []string{drainProModel}) {
-			t.Fatalf("应转成主用模型的冷却登记：%+v", entry)
-		}
-		if !logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因=冷却登记接管") {
-			t.Fatalf("应记录接管，日志 = %v", serviceLogMessages(env.requests))
-		}
-		if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
-			t.Fatal("冷却登记接管后软排空应立即改为普通排空")
-		}
-		if normal := env.manager.retirementCounts(env.pool.PartitionMembers())[aistudio.PoolScopeNormal]; normal != 1 {
-			t.Fatalf("接管后计入状态页的待淘汰数，实际 %d", normal)
-		}
-		close(env.gate.release)
-		release()
-		if !waitUntil(5*time.Second, func() bool { return !slices.Contains(env.manager.WarmAccountIDs(), w) }) {
-			t.Fatal("W 应按冷却淘汰关闭")
-		}
-		if !waitUntil(time.Second, func() bool { return hasLogContaining(env.requests, "冷却淘汰", "范围="+drainProModel) }) {
-			t.Fatalf("应按冷却淘汰记录，日志 = %v", serviceLogMessages(env.requests))
-		}
+		// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+		synctest.Test(t, func(t *testing.T) {
+			env := newRotationEnv(t, 8, 2, 8, 8)
+			w := env.residents[0]
+			env.seedResidents(t, 120)
+			release := holdLease(t, env.pool, w)
+			defer release()
+			env.gate.hold.Store(true)
+			env.service.balancedRotate(env.ctx, time.Now())
+			if !waitUntil(5*time.Second, func() bool { return env.gate.waiting.Load() == 1 }) {
+				t.Fatal("接替的号应开始冷启动")
+			}
+			env.retirePro(t, w)
+			entry, ok := env.entry(w)
+			if !ok || entry.rotation || entry.rotationSoft || !slices.Equal(entry.models, []string{drainProModel}) {
+				t.Fatalf("应转成主用模型的冷却登记：%+v", entry)
+			}
+			if !logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因=冷却登记接管") {
+				t.Fatalf("应记录接管，日志 = %v", serviceLogMessages(env.requests))
+			}
+			if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
+				t.Fatal("冷却登记接管后软排空应立即改为普通排空")
+			}
+			if normal := env.manager.retirementCounts(env.pool.PartitionMembers())[aistudio.PoolScopeNormal]; normal != 1 {
+				t.Fatalf("接管后计入状态页的待淘汰数，实际 %d", normal)
+			}
+			close(env.gate.release)
+			release()
+			if !waitUntil(5*time.Second, func() bool { return !slices.Contains(env.manager.WarmAccountIDs(), w) }) {
+				t.Fatal("W 应按冷却淘汰关闭")
+			}
+			if !waitUntil(time.Second, func() bool { return hasLogContaining(env.requests, "冷却淘汰", "范围="+drainProModel) }) {
+				t.Fatalf("应按冷却淘汰记录，日志 = %v", serviceLogMessages(env.requests))
+			}
+		})
 	})
 	t.Run("不可调度登记", func(t *testing.T) {
 		env := newRotationEnv(t, 4, 2, 4, 4)
@@ -999,32 +1024,35 @@ func TestBalancedRotationStale(t *testing.T) {
 		}
 	})
 	t.Run("软阶段超时", func(t *testing.T) {
-		env := newRotationEnv(t, 8, 2, 8, 8)
-		w := env.residents[0]
-		env.seedResidents(t, 120)
-		env.gate.hold.Store(true)
-		defer close(env.gate.release)
-		env.service.balancedRotate(env.ctx, time.Now())
-		if !waitUntil(5*time.Second, func() bool { return env.gate.waiting.Load() == 1 }) {
-			t.Fatal("接替的号应开始冷启动")
-		}
-		env.manager.drainOf(w).startedAt.Store(time.Now().Add(-env.manager.balancedSoftTTL() - time.Second).UnixNano())
-		env.manager.wakeRetire()
-		if !waitUntil(5*time.Second, func() bool { _, registered := env.entry(w); return !registered }) {
-			t.Fatal("软阶段超时应按替补没有启动处理")
-		}
-		if !waitUntil(time.Second, func() bool {
-			return logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因=替补没有启动")
-		}) || env.pool.Draining(w) {
-			t.Fatalf("应取消且 W 没有被排空，日志 = %v", serviceLogMessages(env.requests))
-		}
-		if stats := env.manager.balancedRotationStats(time.Now()); len(stats.paused) != 0 {
-			t.Fatalf("暂停原因只在判断时写：%v", stats.paused)
-		}
-		env.service.balancedRotate(env.ctx, time.Now().Add(2*time.Minute))
-		if stats := env.manager.balancedRotationStats(time.Now()); stats.paused[aistudio.PoolScopeNormal] != rotationPauseBackoff {
-			t.Fatalf("软阶段超时后分区应退避：%v", stats.paused)
-		}
+		// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+		synctest.Test(t, func(t *testing.T) {
+			env := newRotationEnv(t, 8, 2, 8, 8)
+			w := env.residents[0]
+			env.seedResidents(t, 120)
+			env.gate.hold.Store(true)
+			defer close(env.gate.release)
+			env.service.balancedRotate(env.ctx, time.Now())
+			if !waitUntil(5*time.Second, func() bool { return env.gate.waiting.Load() == 1 }) {
+				t.Fatal("接替的号应开始冷启动")
+			}
+			env.manager.drainOf(w).startedAt.Store(time.Now().Add(-env.manager.balancedSoftTTL() - time.Second).UnixNano())
+			env.manager.wakeRetire()
+			if !waitUntil(5*time.Second, func() bool { _, registered := env.entry(w); return !registered }) {
+				t.Fatal("软阶段超时应按替补没有启动处理")
+			}
+			if !waitUntil(time.Second, func() bool {
+				return logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因=替补没有启动")
+			}) || env.pool.Draining(w) {
+				t.Fatalf("应取消且 W 没有被排空，日志 = %v", serviceLogMessages(env.requests))
+			}
+			if stats := env.manager.balancedRotationStats(time.Now()); len(stats.paused) != 0 {
+				t.Fatalf("暂停原因只在判断时写：%v", stats.paused)
+			}
+			env.service.balancedRotate(env.ctx, time.Now().Add(2*time.Minute))
+			if stats := env.manager.balancedRotationStats(time.Now()); stats.paused[aistudio.PoolScopeNormal] != rotationPauseBackoff {
+				t.Fatalf("软阶段超时后分区应退避：%v", stats.paused)
+			}
+		})
 	})
 }
 
@@ -1040,47 +1068,50 @@ func TestBalancedRotationDirectPath(t *testing.T) {
 		{name: "预热补位", warmTarget: 4, reason: "预热"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env := newRotationEnv(t, 4, 2, test.warmTarget, 4)
-			w := env.residents[0]
-			if env.manager.drainLimit(aistudio.PoolScopeNormal) != 1 {
-				t.Fatal("峰值 4 时 drainLimit 应为 1")
-			}
-			env.seedResidents(t, 120)
-			seedBalancedUsage(t, env.manager, map[string]uint32{env.spares[0]: 20})
-			stopPeak := env.watchBrowsers()
-			release := holdLease(t, env.pool, w)
-			now := time.Now()
-			env.service.balancedRotate(env.ctx, now)
-			if _, registered := env.entry(w); registered {
-				t.Fatal("排空名额不够时忙碌的 W 不应登记")
-			}
-			release()
-			env.service.balancedRotate(env.ctx, now.Add(time.Minute))
-			if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "路径=空闲直接换", "接替今日=0") {
-				t.Fatalf("空闲的 W 应登记空闲直接换，日志 = %v", serviceLogMessages(env.requests))
-			}
-			if !waitUntil(5*time.Second, func() bool {
-				warm := env.manager.WarmAccountIDs()
-				return !slices.Contains(warm, w) && len(warm) == 4
-			}) {
-				t.Fatalf("W 关闭后应补齐到 4，驻留 Worker = %v，日志 = %v", sortedWarm(env.manager), serviceLogMessages(env.requests))
-			}
-			if !slices.Contains(env.manager.WarmAccountIDs(), env.spares[1]) {
-				t.Fatalf("应补今天用得最少的 %s，驻留 Worker = %v", env.spares[1], sortedWarm(env.manager))
-			}
-			if test.reason == "替补启动" && !hasLogContaining(env.requests, "替补启动", "原因=平均调用轮换") {
-				t.Fatalf("应由替补补位，日志 = %v", serviceLogMessages(env.requests))
-			}
-			if test.reason == "预热" && hasLogContaining(env.requests, "替补启动", "原因=平均调用轮换") {
-				t.Fatalf("低于常驻数时应由预热补位、不启替补，日志 = %v", serviceLogMessages(env.requests))
-			}
-			time.Sleep(300 * time.Millisecond)
-			if got := len(env.manager.WarmAccountIDs()); got != 4 {
-				t.Fatalf("驻留数应为 4，实际 %d", got)
-			}
-			if peak := stopPeak(); peak > 4+1 {
-				t.Fatalf("浏览器数 %d 超过 峰值 + drainLimit", peak)
-			}
+			// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+			synctest.Test(t, func(t *testing.T) {
+				env := newRotationEnv(t, 4, 2, test.warmTarget, 4)
+				w := env.residents[0]
+				if env.manager.drainLimit(aistudio.PoolScopeNormal) != 1 {
+					t.Fatal("峰值 4 时 drainLimit 应为 1")
+				}
+				env.seedResidents(t, 120)
+				seedBalancedUsage(t, env.manager, map[string]uint32{env.spares[0]: 20})
+				stopPeak := env.watchBrowsers()
+				release := holdLease(t, env.pool, w)
+				now := time.Now()
+				env.service.balancedRotate(env.ctx, now)
+				if _, registered := env.entry(w); registered {
+					t.Fatal("排空名额不够时忙碌的 W 不应登记")
+				}
+				release()
+				env.service.balancedRotate(env.ctx, now.Add(time.Minute))
+				if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "路径=空闲直接换", "接替今日=0") {
+					t.Fatalf("空闲的 W 应登记空闲直接换，日志 = %v", serviceLogMessages(env.requests))
+				}
+				if !waitUntil(5*time.Second, func() bool {
+					warm := env.manager.WarmAccountIDs()
+					return !slices.Contains(warm, w) && len(warm) == 4
+				}) {
+					t.Fatalf("W 关闭后应补齐到 4，驻留 Worker = %v，日志 = %v", sortedWarm(env.manager), serviceLogMessages(env.requests))
+				}
+				if !slices.Contains(env.manager.WarmAccountIDs(), env.spares[1]) {
+					t.Fatalf("应补今天用得最少的 %s，驻留 Worker = %v", env.spares[1], sortedWarm(env.manager))
+				}
+				if test.reason == "替补启动" && !hasLogContaining(env.requests, "替补启动", "原因=平均调用轮换") {
+					t.Fatalf("应由替补补位，日志 = %v", serviceLogMessages(env.requests))
+				}
+				if test.reason == "预热" && hasLogContaining(env.requests, "替补启动", "原因=平均调用轮换") {
+					t.Fatalf("低于常驻数时应由预热补位、不启替补，日志 = %v", serviceLogMessages(env.requests))
+				}
+				time.Sleep(300 * time.Millisecond)
+				if got := len(env.manager.WarmAccountIDs()); got != 4 {
+					t.Fatalf("驻留数应为 4，实际 %d", got)
+				}
+				if peak := stopPeak(); peak > 4+1 {
+					t.Fatalf("浏览器数 %d 超过 峰值 + drainLimit", peak)
+				}
+			})
 		})
 	}
 }
@@ -1089,54 +1120,57 @@ func TestBalancedRotationDirectPath(t *testing.T) {
 // 驻留号都能服务一个热门模型、备用号都不能时不轮换（暂停原因写明），否则用得最多的号关掉后，补位的替补按“能服务的模型多的优先”又把它拉回来，
 // 白关一次、白冷启动一次；有一个驻留号同样不能服务热门模型时换它，补位的是今天用得少的备用号，用得最多的号留着
 func TestBalancedRotationSkipsStrongerResident(t *testing.T) {
-	env := newRotationEnv(t, 4, 2, 2, 4)
-	// 驻留号都刚用过：驻留数超出常驻数，空闲超过 5 分钟的号交给空闲回收、不作为候选
-	for _, accountID := range env.residents {
-		holdLease(t, env.pool, accountID)()
-	}
-	const hot = "rot-hot-model"
-	withHot := []aistudio.Model{
-		{ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
-		{ID: drainProModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
-		{ID: hot, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
-	}
-	for _, accountID := range env.residents {
-		if err := env.pool.SetCatalog(accountID, aistudio.BenefitTierFree, withHot); err != nil {
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 4, 2, 2, 4)
+		// 驻留号都刚用过：驻留数超出常驻数，空闲超过 5 分钟的号交给空闲回收、不作为候选
+		for _, accountID := range env.residents {
+			holdLease(t, env.pool, accountID)()
+		}
+		const hot = "rot-hot-model"
+		withHot := []aistudio.Model{
+			{ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
+			{ID: drainProModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
+			{ID: hot, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}},
+		}
+		for _, accountID := range env.residents {
+			if err := env.pool.SetCatalog(accountID, aistudio.BenefitTierFree, withHot); err != nil {
+				t.Fatal(err)
+			}
+		}
+		env.manager.setHotModels([]string{hot})
+		w := env.residents[0]
+		env.seedResidents(t, 120)
+		now := time.Now()
+		env.service.balancedRotate(env.ctx, now)
+		if _, registered := env.entry(w); registered {
+			t.Fatalf("备用号都服务不了热门模型时不应换下 %s，日志 = %v", w, serviceLogMessages(env.requests))
+		}
+		if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != rotationPauseWeakerSpare {
+			t.Fatalf("暂停原因应为 %q，实际 %v", rotationPauseWeakerSpare, stats.paused)
+		}
+		// 第二个驻留号的目录里没有热门模型（与备用号同档），今日发送 100：换它
+		second := env.residents[1]
+		if err := env.pool.SetCatalog(second, aistudio.BenefitTierFree, withHot[:2]); err != nil {
 			t.Fatal(err)
 		}
-	}
-	env.manager.setHotModels([]string{hot})
-	w := env.residents[0]
-	env.seedResidents(t, 120)
-	now := time.Now()
-	env.service.balancedRotate(env.ctx, now)
-	if _, registered := env.entry(w); registered {
-		t.Fatalf("备用号都服务不了热门模型时不应换下 %s，日志 = %v", w, serviceLogMessages(env.requests))
-	}
-	if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != rotationPauseWeakerSpare {
-		t.Fatalf("暂停原因应为 %q，实际 %v", rotationPauseWeakerSpare, stats.paused)
-	}
-	// 第二个驻留号的目录里没有热门模型（与备用号同档），今日发送 100：换它
-	second := env.residents[1]
-	if err := env.pool.SetCatalog(second, aistudio.BenefitTierFree, withHot[:2]); err != nil {
-		t.Fatal(err)
-	}
-	seedBalancedUsage(t, env.manager, map[string]uint32{second: 100})
-	env.service.balancedRotate(env.ctx, now.Add(time.Minute))
-	if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "今日发送=100", "路径=空闲直接换") {
-		t.Fatalf("应换下与备用号同档的 %s，日志 = %v", second, serviceLogMessages(env.requests))
-	}
-	if !waitUntil(5*time.Second, func() bool {
+		seedBalancedUsage(t, env.manager, map[string]uint32{second: 100})
+		env.service.balancedRotate(env.ctx, now.Add(time.Minute))
+		if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "今日发送=100", "路径=空闲直接换") {
+			t.Fatalf("应换下与备用号同档的 %s，日志 = %v", second, serviceLogMessages(env.requests))
+		}
+		if !waitUntil(5*time.Second, func() bool {
+			warm := env.manager.WarmAccountIDs()
+			return !slices.Contains(warm, second) && len(warm) == 4
+		}) {
+			t.Fatalf("%s 关闭后应补齐到 4，驻留 Worker = %v，日志 = %v", second, sortedWarm(env.manager), serviceLogMessages(env.requests))
+		}
+		time.Sleep(200 * time.Millisecond)
 		warm := env.manager.WarmAccountIDs()
-		return !slices.Contains(warm, second) && len(warm) == 4
-	}) {
-		t.Fatalf("%s 关闭后应补齐到 4，驻留 Worker = %v，日志 = %v", second, sortedWarm(env.manager), serviceLogMessages(env.requests))
-	}
-	time.Sleep(200 * time.Millisecond)
-	warm := env.manager.WarmAccountIDs()
-	if slices.Contains(warm, second) || !slices.Contains(warm, w) || !slices.ContainsFunc(env.spares, func(spare string) bool { return slices.Contains(warm, spare) }) {
-		t.Fatalf("补位的应是备用号、被换下的号不应被拉回来、用得最多的号留着，驻留 Worker = %v", sortedWarm(env.manager))
-	}
+		if slices.Contains(warm, second) || !slices.Contains(warm, w) || !slices.ContainsFunc(env.spares, func(spare string) bool { return slices.Contains(warm, spare) }) {
+			t.Fatalf("补位的应是备用号、被换下的号不应被拉回来、用得最多的号留着，驻留 Worker = %v", sortedWarm(env.manager))
+		}
+	})
 }
 
 // TestBalancedRotationLeavesDrainTotalForDeadSlots 轮换的旧号转为普通排空后一直有指定账户或文件绑定的请求：超过 drainSlotTimeout 不再占名额，
@@ -1144,92 +1178,95 @@ func TestBalancedRotationSkipsStrongerResident(t *testing.T) {
 // 不再先启后停（都忙时暂停），随后在主用模型上冷却的忙碌驻留号照样能排空。原先轮换的排空能占满总数，死槽位排空不了、替补也启动不了，
 // 最长约 1 小时；之后又只看名额与总数，让出额度封顶时照样先启后停，接替的号必然因槽位已满起不来，旧号却被改为普通排空
 func TestBalancedRotationLeavesDrainTotalForDeadSlots(t *testing.T) {
-	env := newRotationEnv(t, 8, 8, 8, 8)
-	total := env.manager.drainTotalLimit(aistudio.PoolScopeNormal)
-	if env.manager.drainLimit(aistudio.PoolScopeNormal) != 2 || total != 4 {
-		t.Fatal("峰值 8 时 drainLimit 应为 2、排空总数上限为 4")
-	}
-	var releases []func()
-	defer func() {
-		for _, release := range releases {
-			release()
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 8, 8, 8)
+		total := env.manager.drainTotalLimit(aistudio.PoolScopeNormal)
+		if env.manager.drainLimit(aistudio.PoolScopeNormal) != 2 || total != 4 {
+			t.Fatal("峰值 8 时 drainLimit 应为 2、排空总数上限为 4")
 		}
-	}()
-	held := map[string]bool{}
-	fake := time.Now().Add(time.Hour)
-	for round := 0; round < total+1; round++ {
-		counts := map[string]uint32{}
-		for index, accountID := range sortedWarm(env.manager) {
-			counts[accountID] = uint32(500 + 100*round - index)
+		var releases []func()
+		defer func() {
+			for _, release := range releases {
+				release()
+			}
+		}()
+		held := map[string]bool{}
+		fake := time.Now().Add(time.Hour)
+		for round := 0; round < total+1; round++ {
+			counts := map[string]uint32{}
+			for index, accountID := range sortedWarm(env.manager) {
+				counts[accountID] = uint32(500 + 100*round - index)
+			}
+			seedBalancedUsage(t, env.manager, counts)
+			before := env.manager.drainSnapshot()
+			// 每个驻留号都持有一个指定账户的租约（文件绑定的对话一直落在它上面），就绪时间挪到判断时刻的 10 分钟前
+			for _, accountID := range env.manager.ReadyWarmAccountIDs() {
+				if _, draining := before[accountID]; !draining && !held[accountID] {
+					held[accountID] = true
+					releases = append(releases, holdLease(t, env.pool, accountID))
+				}
+			}
+			fake = fake.Add(10 * time.Minute)
+			for _, accountID := range env.manager.WarmAccountIDs() {
+				env.manager.mu.RLock()
+				env.manager.accounts[accountID].readyAt.Store(fake.Add(-10 * time.Minute).UnixNano())
+				env.manager.mu.RUnlock()
+			}
+			env.service.balancedRotate(env.ctx, fake)
+			// 这一轮新登记的轮换（之前几轮的旧号仍在普通排空、登记还在）
+			rotating := ""
+			for _, accountID := range env.manager.WarmAccountIDs() {
+				if _, draining := before[accountID]; draining {
+					continue
+				}
+				if entry, ok := env.entry(accountID); ok && entry.rotation {
+					rotating = accountID
+				}
+			}
+			if rotating == "" {
+				break
+			}
+			// 等它转为普通排空（接替就绪或让出的槽位被占去），再把所有排空的开始时间挪到 drainSlotTimeout 之前：不再占名额，仍在排空
+			if !waitUntil(5*time.Second, func() bool {
+				env.manager.wakeRetire()
+				drain := env.manager.drainOf(rotating)
+				return drain != nil && !drain.soft.Load()
+			}) {
+				t.Fatalf("第 %d 轮：%s 应转为普通排空，日志 = %v", round, rotating, serviceLogMessages(env.requests))
+			}
+			for _, drain := range env.manager.drainSnapshot() {
+				drain.startedAt.Store(time.Now().Add(-env.manager.drainSlotTimeout() - time.Second).UnixNano())
+			}
 		}
-		seedBalancedUsage(t, env.manager, counts)
-		before := env.manager.drainSnapshot()
-		// 每个驻留号都持有一个指定账户的租约（文件绑定的对话一直落在它上面），就绪时间挪到判断时刻的 10 分钟前
+		drains, limit := env.manager.drainCount(aistudio.PoolScopeNormal), env.manager.drainLimit(aistudio.PoolScopeNormal)
+		if drains != limit || env.manager.drainSlotCount(aistudio.PoolScopeNormal) != 0 {
+			t.Fatalf("轮换的排空应停在 drainLimit = %d 个（让出额度封顶，再软排空不会多让出槽位），实际 %d", limit, drains)
+		}
+		if hasLogContaining(env.requests, "让出的槽位已被请求扩容占用") || hasLogContaining(env.requests, "替补未启动") {
+			t.Fatalf("让出额度封顶时不应再先启后停（接替的号必然因槽位已满起不来），日志 = %v", serviceLogMessages(env.requests))
+		}
+		if stats := env.manager.balancedRotationStats(fake); stats.paused[aistudio.PoolScopeNormal] != rotationPauseNoRoom {
+			t.Fatalf("驻留号都在忙、让出额度封顶时应暂停 %q，实际 %v", rotationPauseNoRoom, stats.paused)
+		}
+		// 一个忙碌的驻留号在主用模型上冷却：照样排空
+		var dead string
+		current := env.manager.drainSnapshot()
 		for _, accountID := range env.manager.ReadyWarmAccountIDs() {
-			if _, draining := before[accountID]; !draining && !held[accountID] {
-				held[accountID] = true
-				releases = append(releases, holdLease(t, env.pool, accountID))
+			if _, draining := current[accountID]; !draining && held[accountID] {
+				dead = accountID
+				break
 			}
 		}
-		fake = fake.Add(10 * time.Minute)
-		for _, accountID := range env.manager.WarmAccountIDs() {
-			env.manager.mu.RLock()
-			env.manager.accounts[accountID].readyAt.Store(fake.Add(-10 * time.Minute).UnixNano())
-			env.manager.mu.RUnlock()
+		if dead == "" {
+			t.Fatal("应还有忙碌、没在排空的驻留号")
 		}
-		env.service.balancedRotate(env.ctx, fake)
-		// 这一轮新登记的轮换（之前几轮的旧号仍在普通排空、登记还在）
-		rotating := ""
-		for _, accountID := range env.manager.WarmAccountIDs() {
-			if _, draining := before[accountID]; draining {
-				continue
-			}
-			if entry, ok := env.entry(accountID); ok && entry.rotation {
-				rotating = accountID
-			}
+		env.retirePro(t, dead)
+		if !waitUntil(5*time.Second, func() bool { return env.manager.drainOf(dead) != nil }) {
+			t.Fatalf("死槽位 %s 应能排空（排空 %d/%d），日志 = %v", dead, env.manager.drainCount(aistudio.PoolScopeNormal), total,
+				serviceLogMessages(env.requests))
 		}
-		if rotating == "" {
-			break
-		}
-		// 等它转为普通排空（接替就绪或让出的槽位被占去），再把所有排空的开始时间挪到 drainSlotTimeout 之前：不再占名额，仍在排空
-		if !waitUntil(5*time.Second, func() bool {
-			env.manager.wakeRetire()
-			drain := env.manager.drainOf(rotating)
-			return drain != nil && !drain.soft.Load()
-		}) {
-			t.Fatalf("第 %d 轮：%s 应转为普通排空，日志 = %v", round, rotating, serviceLogMessages(env.requests))
-		}
-		for _, drain := range env.manager.drainSnapshot() {
-			drain.startedAt.Store(time.Now().Add(-env.manager.drainSlotTimeout() - time.Second).UnixNano())
-		}
-	}
-	drains, limit := env.manager.drainCount(aistudio.PoolScopeNormal), env.manager.drainLimit(aistudio.PoolScopeNormal)
-	if drains != limit || env.manager.drainSlotCount(aistudio.PoolScopeNormal) != 0 {
-		t.Fatalf("轮换的排空应停在 drainLimit = %d 个（让出额度封顶，再软排空不会多让出槽位），实际 %d", limit, drains)
-	}
-	if hasLogContaining(env.requests, "让出的槽位已被请求扩容占用") || hasLogContaining(env.requests, "替补未启动") {
-		t.Fatalf("让出额度封顶时不应再先启后停（接替的号必然因槽位已满起不来），日志 = %v", serviceLogMessages(env.requests))
-	}
-	if stats := env.manager.balancedRotationStats(fake); stats.paused[aistudio.PoolScopeNormal] != rotationPauseNoRoom {
-		t.Fatalf("驻留号都在忙、让出额度封顶时应暂停 %q，实际 %v", rotationPauseNoRoom, stats.paused)
-	}
-	// 一个忙碌的驻留号在主用模型上冷却：照样排空
-	var dead string
-	current := env.manager.drainSnapshot()
-	for _, accountID := range env.manager.ReadyWarmAccountIDs() {
-		if _, draining := current[accountID]; !draining && held[accountID] {
-			dead = accountID
-			break
-		}
-	}
-	if dead == "" {
-		t.Fatal("应还有忙碌、没在排空的驻留号")
-	}
-	env.retirePro(t, dead)
-	if !waitUntil(5*time.Second, func() bool { return env.manager.drainOf(dead) != nil }) {
-		t.Fatalf("死槽位 %s 应能排空（排空 %d/%d），日志 = %v", dead, env.manager.drainCount(aistudio.PoolScopeNormal), total,
-			serviceLogMessages(env.requests))
-	}
+	})
 }
 
 // TestRetirementBlocksRotation 非轮换登记只有马上要用排空名额或冷启动名额时才让分区暂停轮换：没到重试时间的不让；空闲的让（这一轮就关闭、
@@ -1275,91 +1312,97 @@ func TestRetirementBlocksRotation(t *testing.T) {
 // 只能等它空闲）不挡轮换：模拟 30 分钟、每 30 秒一次判断、淘汰循环照常跑，用得最多的驻留号照样登记轮换，不写“等着淘汰”的暂停。
 // 原先任何非轮换登记都让整个分区暂停，直到那个号碰巧空闲或冷却到期（每日限额要等到太平洋时间零点）
 func TestBalancedRotateNotStalledByParkedRetirement(t *testing.T) {
-	env := newRotationEnv(t, 8, 2, 8, 8)
-	env.seedResidents(t, 400)
-	parked := env.residents[1]
-	release := holdLease(t, env.pool, parked)
-	defer release()
-	until := time.Now().Add(6 * time.Hour)
-	if err := env.pool.MarkCooldownIfGeneration(parked, testRuntimeModel, env.pool.ModelAccessGeneration(parked), time.Now(), until, "每日限额"); err != nil {
-		t.Fatal(err)
-	}
-	env.service.retireCooledWorker(parked, testRuntimeModel, aistudio.QuotaCooldown{Until: until, Kind: aistudio.DailyQuotaKind})
-	if _, registered := env.entry(parked); !registered {
-		t.Fatal("应写下冷却登记")
-	}
-	now := time.Now()
-	registered := false
-	for step := 0; step < 60 && !registered; step++ {
-		env.manager.retirePass()
-		env.service.balancedRotate(env.ctx, now.Add(time.Duration(step)*30*time.Second))
-		_, registered = env.entry(env.residents[0])
-	}
-	if !registered {
-		t.Fatalf("处理不动的冷却登记不应挡住轮换，暂停原因 = %v", env.manager.balancedRotationStats(now).paused)
-	}
-	if entry, ok := env.entry(parked); !ok || entry.rotation {
-		t.Fatal("那条冷却登记应原样保留")
-	}
-	if hasLogContaining(env.requests, "平均调用暂停", rotationPauseRetiring) {
-		t.Fatalf("不应写“等着淘汰”的暂停，日志 = %v", serviceLogMessages(env.requests))
-	}
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 2, 8, 8)
+		env.seedResidents(t, 400)
+		parked := env.residents[1]
+		release := holdLease(t, env.pool, parked)
+		defer release()
+		until := time.Now().Add(6 * time.Hour)
+		if err := env.pool.MarkCooldownIfGeneration(parked, testRuntimeModel, env.pool.ModelAccessGeneration(parked), time.Now(), until, "每日限额"); err != nil {
+			t.Fatal(err)
+		}
+		env.service.retireCooledWorker(parked, testRuntimeModel, aistudio.QuotaCooldown{Until: until, Kind: aistudio.DailyQuotaKind})
+		if _, registered := env.entry(parked); !registered {
+			t.Fatal("应写下冷却登记")
+		}
+		now := time.Now()
+		registered := false
+		for step := 0; step < 60 && !registered; step++ {
+			env.manager.retirePass()
+			env.service.balancedRotate(env.ctx, now.Add(time.Duration(step)*30*time.Second))
+			_, registered = env.entry(env.residents[0])
+		}
+		if !registered {
+			t.Fatalf("处理不动的冷却登记不应挡住轮换，暂停原因 = %v", env.manager.balancedRotationStats(now).paused)
+		}
+		if entry, ok := env.entry(parked); !ok || entry.rotation {
+			t.Fatal("那条冷却登记应原样保留")
+		}
+		if hasLogContaining(env.requests, "平均调用暂停", rotationPauseRetiring) {
+			t.Fatalf("不应写“等着淘汰”的暂停，日志 = %v", serviceLogMessages(env.requests))
+		}
+	})
 }
 
 // TestBalancedRotatePausesForRetirements 分区内有马上要处理的冷却登记时轮换让行：死槽位已在排空、替补还在启动时写暂停原因（状态页）与
 // 暂停日志（同一原因 5 分钟最多一条），另一个分区不受影响；替补启动之后不再让行（死槽位只等手上的请求结束），空闲的号照常空闲直接换
 func TestBalancedRotatePausesForRetirements(t *testing.T) {
-	env := newRotationEnv(t, 8, 2, 8, 8)
-	env.seedResidents(t, 120)
-	env.gate.hold.Store(true)
-	dead := env.residents[1]
-	release := holdLease(t, env.pool, dead)
-	defer release()
-	// 在主用模型上冷却、忙碌：淘汰循环马上排空并启动替补，替补的启动被挡住，一直在启动
-	env.retirePro(t, dead)
-	if !waitUntil(5*time.Second, func() bool {
-		drain := env.manager.drainOf(dead)
-		return drain != nil && drain.replacement.Load() == replacementPending && env.gate.waiting.Load() == 1
-	}) {
-		t.Fatalf("死槽位应在排空、替补在启动，日志 = %v", serviceLogMessages(env.requests))
-	}
-	now := time.Now()
-	env.service.balancedRotate(env.ctx, now)
-	env.service.balancedRotate(env.ctx, now.Add(time.Minute))
-	if _, registered := env.entry(env.residents[0]); registered {
-		t.Fatal("死槽位的替补还在启动时不应轮换")
-	}
-	if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != rotationPauseRetiring {
-		t.Fatalf("暂停原因应为 %q，实际 %v", rotationPauseRetiring, stats.paused)
-	}
-	message := "平均调用暂停 | 分区=普通 | 原因=" + rotationPauseRetiring
-	if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), message); count != 1 {
-		t.Fatalf("5 分钟内只写一条暂停日志，实际 %d", count)
-	}
-	env.service.balancedRotate(env.ctx, now.Add(5*time.Minute))
-	if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), message); count != 2 {
-		t.Fatalf("5 分钟后再写一条暂停日志，实际 %d", count)
-	}
-	if hasLogContaining(env.requests, "分区=Ultra") {
-		t.Fatal("没有 Ultra Worker 时不写 Ultra 分区的暂停")
-	}
-	status := env.service.balancedOverview(env.pool.QuotaDayUsage(), env.manager.balancedRotationStats(now))
-	if status.Normal.PausedReason != rotationPauseRetiring {
-		t.Fatalf("状态页应带暂停原因：%+v", status.Normal)
-	}
-	// 替补启动之后：死槽位只等手上的请求结束，不再让行；排空名额已被它占去一个，只换空闲的号
-	env.gate.hold.Store(false)
-	close(env.gate.release)
-	if !waitUntil(5*time.Second, func() bool { return env.manager.drainOf(dead).replacement.Load() == replacementStarted }) {
-		t.Fatal("死槽位的替补应启动")
-	}
-	// 死槽位的替补启动后分区超出常驻数，空闲超过 5 分钟的号交给空闲回收、不作为候选：W 刚用过（取一个租约再释放），判断用真实时间
-	holdLease(t, env.pool, env.residents[0])()
-	env.service.balancedRotate(env.ctx, time.Now())
-	if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "路径=空闲直接换") {
-		t.Fatalf("替补启动后应照常轮换（空闲直接换），暂停原因 = %v，日志 = %v",
-			env.manager.balancedRotationStats(now).paused, serviceLogMessages(env.requests))
-	}
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 2, 8, 8)
+		env.seedResidents(t, 120)
+		env.gate.hold.Store(true)
+		dead := env.residents[1]
+		release := holdLease(t, env.pool, dead)
+		defer release()
+		// 在主用模型上冷却、忙碌：淘汰循环马上排空并启动替补，替补的启动被挡住，一直在启动
+		env.retirePro(t, dead)
+		if !waitUntil(5*time.Second, func() bool {
+			drain := env.manager.drainOf(dead)
+			return drain != nil && drain.replacement.Load() == replacementPending && env.gate.waiting.Load() == 1
+		}) {
+			t.Fatalf("死槽位应在排空、替补在启动，日志 = %v", serviceLogMessages(env.requests))
+		}
+		now := time.Now()
+		env.service.balancedRotate(env.ctx, now)
+		env.service.balancedRotate(env.ctx, now.Add(time.Minute))
+		if _, registered := env.entry(env.residents[0]); registered {
+			t.Fatal("死槽位的替补还在启动时不应轮换")
+		}
+		if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != rotationPauseRetiring {
+			t.Fatalf("暂停原因应为 %q，实际 %v", rotationPauseRetiring, stats.paused)
+		}
+		message := "平均调用暂停 | 分区=普通 | 原因=" + rotationPauseRetiring
+		if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), message); count != 1 {
+			t.Fatalf("5 分钟内只写一条暂停日志，实际 %d", count)
+		}
+		env.service.balancedRotate(env.ctx, now.Add(5*time.Minute))
+		if count := strings.Count(strings.Join(serviceLogMessages(env.requests), "\n"), message); count != 2 {
+			t.Fatalf("5 分钟后再写一条暂停日志，实际 %d", count)
+		}
+		if hasLogContaining(env.requests, "分区=Ultra") {
+			t.Fatal("没有 Ultra Worker 时不写 Ultra 分区的暂停")
+		}
+		status := env.service.balancedOverview(env.pool.QuotaDayUsage(), env.manager.balancedRotationStats(now))
+		if status.Normal.PausedReason != rotationPauseRetiring {
+			t.Fatalf("状态页应带暂停原因：%+v", status.Normal)
+		}
+		// 替补启动之后：死槽位只等手上的请求结束，不再让行；排空名额已被它占去一个，只换空闲的号
+		env.gate.hold.Store(false)
+		close(env.gate.release)
+		if !waitUntil(5*time.Second, func() bool { return env.manager.drainOf(dead).replacement.Load() == replacementStarted }) {
+			t.Fatal("死槽位的替补应启动")
+		}
+		// 死槽位的替补启动后分区超出常驻数，空闲超过 5 分钟的号交给空闲回收、不作为候选：W 刚用过（取一个租约再释放），判断用真实时间
+		holdLease(t, env.pool, env.residents[0])()
+		env.service.balancedRotate(env.ctx, time.Now())
+		if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "路径=空闲直接换") {
+			t.Fatalf("替补启动后应照常轮换（空闲直接换），暂停原因 = %v，日志 = %v",
+				env.manager.balancedRotationStats(now).paused, serviceLogMessages(env.requests))
+		}
+	})
 }
 
 // TestBalancedSoftDrainFollowsIncludePro 软阶段切换 ULTRA_INCLUDE_PRO：软排空跟着改记到新分区（让出额度、排空名额随之移动，账号仍不标记排空），
@@ -1471,128 +1514,134 @@ func TestSoftDrainLeavesSlotForDeadSlots(t *testing.T) {
 // 接替的号必然因槽位已满起不来，W 却被改为普通排空、日志写“让出的槽位已被请求扩容占用”，分区白白少一个接单的 Worker）；
 // W 空闲后按空闲直接换登记
 func TestBalancedRotationNoSoftPathWhenCreditCapped(t *testing.T) {
-	env := newRotationEnv(t, 8, 3, 8, 8)
-	w := env.residents[0]
-	env.seedResidents(t, 120)
-	for _, accountID := range env.residents[1:3] {
-		release := holdLease(t, env.pool, accountID)
-		defer release()
-		drain := env.manager.startDrain(accountID, aistudio.PoolScopeNormal, false)
-		if drain == nil {
-			t.Fatal("应能排空")
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 3, 8, 8)
+		w := env.residents[0]
+		env.seedResidents(t, 120)
+		for _, accountID := range env.residents[1:3] {
+			release := holdLease(t, env.pool, accountID)
+			defer release()
+			drain := env.manager.startDrain(accountID, aistudio.PoolScopeNormal, false)
+			if drain == nil {
+				t.Fatal("应能排空")
+			}
+			drain.startedAt.Store(time.Now().Add(-env.manager.drainSlotTimeout() - time.Minute).UnixNano())
+			drain.finishReplacement(replacementStarted)
 		}
-		drain.startedAt.Store(time.Now().Add(-env.manager.drainSlotTimeout() - time.Minute).UnixNano())
-		drain.finishReplacement(replacementStarted)
-	}
-	env.promote(t, env.spares[:2]...)
-	if got, credit := len(env.manager.WarmAccountIDs()), env.manager.drainCredit(aistudio.PoolScopeNormal, nil); got != 10 || credit != 2 ||
-		env.manager.drainSlotCount(aistudio.PoolScopeNormal) != 0 {
-		t.Fatalf("驻留应为 10、让出额度 2、排空名额 0，实际 %d、%d、%d", got, credit, env.manager.drainSlotCount(aistudio.PoolScopeNormal))
-	}
-	release := holdLease(t, env.pool, w)
-	now := time.Now()
-	env.service.balancedRotate(env.ctx, now)
-	time.Sleep(300 * time.Millisecond)
-	if _, registered := env.entry(w); registered || hasLogContaining(env.requests, "路径=先启后停") {
-		t.Fatalf("让出额度封顶时忙碌的 W 不应先启后停，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if env.pool.Draining(w) || env.manager.drainOf(w) != nil || !env.unpinnedLease(t, w) {
-		t.Fatal("W 应照常接不固定账户的请求")
-	}
-	if hasLogContaining(env.requests, "替补未启动") || hasLogContaining(env.requests, "让出的槽位已被请求扩容占用") {
-		t.Fatalf("不应启动注定起不来的接替号，日志 = %v", serviceLogMessages(env.requests))
-	}
-	release()
-	env.service.balancedRotate(env.ctx, now.Add(time.Minute))
-	if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "今日发送=120", "路径=空闲直接换") {
-		t.Fatalf("W 空闲后应按空闲直接换登记，日志 = %v", serviceLogMessages(env.requests))
-	}
+		env.promote(t, env.spares[:2]...)
+		if got, credit := len(env.manager.WarmAccountIDs()), env.manager.drainCredit(aistudio.PoolScopeNormal, nil); got != 10 || credit != 2 ||
+			env.manager.drainSlotCount(aistudio.PoolScopeNormal) != 0 {
+			t.Fatalf("驻留应为 10、让出额度 2、排空名额 0，实际 %d、%d、%d", got, credit, env.manager.drainSlotCount(aistudio.PoolScopeNormal))
+		}
+		release := holdLease(t, env.pool, w)
+		now := time.Now()
+		env.service.balancedRotate(env.ctx, now)
+		time.Sleep(300 * time.Millisecond)
+		if _, registered := env.entry(w); registered || hasLogContaining(env.requests, "路径=先启后停") {
+			t.Fatalf("让出额度封顶时忙碌的 W 不应先启后停，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if env.pool.Draining(w) || env.manager.drainOf(w) != nil || !env.unpinnedLease(t, w) {
+			t.Fatal("W 应照常接不固定账户的请求")
+		}
+		if hasLogContaining(env.requests, "替补未启动") || hasLogContaining(env.requests, "让出的槽位已被请求扩容占用") {
+			t.Fatalf("不应启动注定起不来的接替号，日志 = %v", serviceLogMessages(env.requests))
+		}
+		release()
+		env.service.balancedRotate(env.ctx, now.Add(time.Minute))
+		if !hasLogContaining(env.requests, "WAA Worker 平均调用轮换登记", "今日发送=120", "路径=空闲直接换") {
+			t.Fatalf("W 空闲后应按空闲直接换登记，日志 = %v", serviceLogMessages(env.requests))
+		}
+	})
 }
 
 // TestBalancedSoftDrainNotReplacedOnDemand 软排空期间（峰值 8 已满，W 的槽位让给了正在冷启动的接替号 S），一个请求要在备用号 x 上启动
 // 驻留号都服务不了的主用模型、走按需替换：不选软排空中的 W（原先平均调用下同档时今日发送多的先关，正好选中 W，W 的槽位被用了两次：
 // S 就绪后驻留 9 个、没有排空可以收回，轮换登记被静默删掉）。S 就绪后 W 照常由轮换关闭，驻留数回到峰值 8，浏览器数不超过 峰值 + drainLimit
 func TestBalancedSoftDrainNotReplacedOnDemand(t *testing.T) {
-	env := newRotationEnv(t, 8, 2, 8, 8)
-	w := env.residents[0]
-	// 驻留号的目录只有 testRuntimeModel：请求主用模型时驻留号都服务不了、同档，平均调用下按今日发送数挑淘汰对象
-	catalog := []aistudio.Model{{ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}}
-	for _, accountID := range env.residents {
-		if err := env.pool.SetCatalog(accountID, aistudio.BenefitTierFree, catalog); err != nil {
-			t.Fatal(err)
-		}
-	}
-	env.seedResidents(t, 120)
-	// 只扣住 S 的冷启动，x 的冷启动照常完成
-	free := map[string]bool{}
-	var freeMu sync.Mutex
-	release := make(chan struct{})
-	var waiting atomic.Int32
-	env.manager.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
-		freeMu.Lock()
-		skip := free[accountID]
-		freeMu.Unlock()
-		if !skip {
-			waiting.Add(1)
-			select {
-			case <-release:
-			case <-ctx.Done():
-				return nil, ctx.Err()
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 2, 8, 8)
+		w := env.residents[0]
+		// 驻留号的目录只有 testRuntimeModel：请求主用模型时驻留号都服务不了、同档，平均调用下按今日发送数挑淘汰对象
+		catalog := []aistudio.Model{{ID: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}}
+		for _, accountID := range env.residents {
+			if err := env.pool.SetCatalog(accountID, aistudio.BenefitTierFree, catalog); err != nil {
+				t.Fatal(err)
 			}
 		}
-		worker, _ := aistudio.NewStubWorker(accountID, 0)
-		return worker, nil
-	}
-	stopPeak := env.watchBrowsers()
-	if !env.manager.registerRotation(rotationDecision{accountID: w, soft: true, usage: 120}) {
-		t.Fatal("应能登记")
-	}
-	if !waitUntil(5*time.Second, func() bool { return waiting.Load() == 1 }) {
-		t.Fatalf("S 应开始冷启动，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if drain := env.manager.drainOf(w); drain == nil || !drain.soft.Load() {
-		t.Fatal("W 应在软排空")
-	}
-	opening := env.manager.OpeningAccountIDs()
-	if len(opening) != 1 {
-		t.Fatalf("应只有 S 在启动，实际 %v", opening)
-	}
-	x := env.spares[0]
-	if x == opening[0] {
-		x = env.spares[1]
-	}
-	freeMu.Lock()
-	free[x] = true
-	freeMu.Unlock()
-	if _, err := env.manager.ensureWorker(env.ctx, x, drainProModel, false); err != nil {
-		t.Fatalf("x 应能按需替换一个服务不了主用模型的空闲 Worker：%v", err)
-	}
-	if !slices.Contains(env.manager.WarmAccountIDs(), w) {
-		t.Fatal("按需替换不应关掉软排空中的 W")
-	}
-	if drain := env.manager.drainOf(w); drain == nil || !drain.soft.Load() {
-		t.Fatal("W 应仍在软排空")
-	}
-	close(release)
-	if !waitUntil(5*time.Second, func() bool {
-		env.manager.wakeRetire()
-		return !slices.Contains(env.manager.WarmAccountIDs(), w)
-	}) {
-		t.Fatalf("S 就绪后 W 应由轮换关闭，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if !waitUntil(time.Second, func() bool { return hasLogContaining(env.requests, "WAA Worker 平均调用轮换 | 今日发送=120") }) {
-		t.Fatalf("应记录轮换关闭，日志 = %v", serviceLogMessages(env.requests))
-	}
-	time.Sleep(300 * time.Millisecond)
-	if got := sortedWarm(env.manager); len(got) != 8 || slices.Contains(got, w) || !slices.Contains(got, x) {
-		t.Fatalf("驻留数应回到峰值 8（含 x、不含 W），实际 %v", got)
-	}
-	if peak := stopPeak(); peak > 8+env.manager.drainLimit(aistudio.PoolScopeNormal) {
-		t.Fatalf("浏览器数 %d 超过 峰值 + drainLimit", peak)
-	}
-	if env.manager.retirementCount() != 0 || env.manager.drainCount(aistudio.PoolScopeNormal) != 0 {
-		t.Fatal("关闭后不应留下排空或登记")
-	}
+		env.seedResidents(t, 120)
+		// 只扣住 S 的冷启动，x 的冷启动照常完成
+		free := map[string]bool{}
+		var freeMu sync.Mutex
+		release := make(chan struct{})
+		var waiting atomic.Int32
+		env.manager.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
+			freeMu.Lock()
+			skip := free[accountID]
+			freeMu.Unlock()
+			if !skip {
+				waiting.Add(1)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			worker, _ := aistudio.NewStubWorker(accountID, 0)
+			return worker, nil
+		}
+		stopPeak := env.watchBrowsers()
+		if !env.manager.registerRotation(rotationDecision{accountID: w, soft: true, usage: 120}) {
+			t.Fatal("应能登记")
+		}
+		if !waitUntil(5*time.Second, func() bool { return waiting.Load() == 1 }) {
+			t.Fatalf("S 应开始冷启动，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if drain := env.manager.drainOf(w); drain == nil || !drain.soft.Load() {
+			t.Fatal("W 应在软排空")
+		}
+		opening := env.manager.OpeningAccountIDs()
+		if len(opening) != 1 {
+			t.Fatalf("应只有 S 在启动，实际 %v", opening)
+		}
+		x := env.spares[0]
+		if x == opening[0] {
+			x = env.spares[1]
+		}
+		freeMu.Lock()
+		free[x] = true
+		freeMu.Unlock()
+		if _, err := env.manager.ensureWorker(env.ctx, x, drainProModel, false); err != nil {
+			t.Fatalf("x 应能按需替换一个服务不了主用模型的空闲 Worker：%v", err)
+		}
+		if !slices.Contains(env.manager.WarmAccountIDs(), w) {
+			t.Fatal("按需替换不应关掉软排空中的 W")
+		}
+		if drain := env.manager.drainOf(w); drain == nil || !drain.soft.Load() {
+			t.Fatal("W 应仍在软排空")
+		}
+		close(release)
+		if !waitUntil(5*time.Second, func() bool {
+			env.manager.wakeRetire()
+			return !slices.Contains(env.manager.WarmAccountIDs(), w)
+		}) {
+			t.Fatalf("S 就绪后 W 应由轮换关闭，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if !waitUntil(time.Second, func() bool { return hasLogContaining(env.requests, "WAA Worker 平均调用轮换 | 今日发送=120") }) {
+			t.Fatalf("应记录轮换关闭，日志 = %v", serviceLogMessages(env.requests))
+		}
+		time.Sleep(300 * time.Millisecond)
+		if got := sortedWarm(env.manager); len(got) != 8 || slices.Contains(got, w) || !slices.Contains(got, x) {
+			t.Fatalf("驻留数应回到峰值 8（含 x、不含 W），实际 %v", got)
+		}
+		if peak := stopPeak(); peak > 8+env.manager.drainLimit(aistudio.PoolScopeNormal) {
+			t.Fatalf("浏览器数 %d 超过 峰值 + drainLimit", peak)
+		}
+		if env.manager.retirementCount() != 0 || env.manager.drainCount(aistudio.PoolScopeNormal) != 0 {
+			t.Fatal("关闭后不应留下排空或登记")
+		}
+	})
 }
 
 // logSourceContaining 判断是否有来源为 source、包含 fragment 的运行日志
@@ -1611,71 +1660,74 @@ func logSourceContaining(requests *requestRegistry, source string, fragment stri
 // 起不来，轮换取消但分区不暂停；第二次判断时即使预热失败记录的 5 分钟已过，坏号也排在冷启动候选最后，由健康的号完成接替。
 // 原先坏号今日发送最少、一直排第一，替补失败后分区退避 5 分钟、与预热失败记录同时到期，每次都选中它，当天整个分区不再轮换
 func TestBalancedRotationBrokenSpareSkipped(t *testing.T) {
-	env := newRotationEnv(t, 8, 2, 8, 8)
-	w := env.residents[0]
-	broken, healthy := env.spares[0], env.spares[1]
-	var launchMu sync.Mutex
-	launches := map[string]int{}
-	env.manager.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
-		launchMu.Lock()
-		launches[accountID]++
-		launchMu.Unlock()
-		if accountID == broken {
-			return nil, errors.New("测试：这个号的浏览器每次都起不来")
+	// 今日发送数与当日轮换数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		env := newRotationEnv(t, 8, 2, 8, 8)
+		w := env.residents[0]
+		broken, healthy := env.spares[0], env.spares[1]
+		var launchMu sync.Mutex
+		launches := map[string]int{}
+		env.manager.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
+			launchMu.Lock()
+			launches[accountID]++
+			launchMu.Unlock()
+			if accountID == broken {
+				return nil, errors.New("测试：这个号的浏览器每次都起不来")
+			}
+			worker, _ := aistudio.NewStubWorker(accountID, 0)
+			return worker, nil
 		}
-		worker, _ := aistudio.NewStubWorker(accountID, 0)
-		return worker, nil
-	}
-	launched := func(accountID string) int {
-		launchMu.Lock()
-		defer launchMu.Unlock()
-		return launches[accountID]
-	}
-	counts := map[string]uint32{w: 200, healthy: 10}
-	for _, accountID := range env.residents[1:] {
-		counts[accountID] = 150
-	}
-	seedBalancedUsage(t, env.manager, counts)
-	release := holdLease(t, env.pool, w)
-	defer release()
-	now := time.Now()
-	env.service.balancedRotate(env.ctx, now)
-	if !waitUntil(5*time.Second, func() bool {
-		_, registered := env.entry(w)
-		return !registered && logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因="+rotationCancelSpareFailed)
-	}) {
-		t.Fatalf("坏号起不来时应取消这次轮换，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if launched(broken) != 1 || launched(healthy) != 0 {
-		t.Fatalf("第一次应试坏号：坏号 %d 次，健康号 %d 次", launched(broken), launched(healthy))
-	}
-	if until := env.manager.balancedState.rotation.snapshot(now).backoff[aistudio.PoolScopeNormal]; until.After(now) {
-		t.Fatalf("单个接替的号起不来时分区不应暂停，暂停到 %s", until)
-	}
-	// 预热失败记录的 5 分钟过去：坏号不再被排除，只靠排序排到最后
-	env.manager.warmFailMu.Lock()
-	for accountID, at := range env.manager.warmFailures {
-		env.manager.warmFailures[accountID] = at.Add(-warmFailureBackoff - 30*time.Second)
-	}
-	env.manager.warmFailMu.Unlock()
-	if len(env.manager.recentWarmFailures(time.Now())) != 0 {
-		t.Fatal("预热失败记录应已不再排除坏号")
-	}
-	env.service.balancedRotate(env.ctx, now.Add(time.Minute))
-	if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
-		t.Fatalf("第二次判断应由健康的号接替、W 改为普通排空，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if launched(broken) != 1 || launched(healthy) != 1 || !slices.Contains(env.manager.WarmAccountIDs(), healthy) {
-		t.Fatalf("第二次应启动健康的号：坏号 %d 次，健康号 %d 次", launched(broken), launched(healthy))
-	}
-	if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != "" {
-		t.Fatalf("分区不应暂停：%v", stats.paused)
-	}
-	release()
-	if !waitUntil(5*time.Second, func() bool { return !slices.Contains(env.manager.WarmAccountIDs(), w) }) {
-		t.Fatalf("W 的租约释放后应关闭，日志 = %v", serviceLogMessages(env.requests))
-	}
-	if stats := env.manager.balancedRotationStats(time.Now()); stats.today != 1 {
-		t.Fatalf("应完成一次轮换：%+v", stats)
-	}
+		launched := func(accountID string) int {
+			launchMu.Lock()
+			defer launchMu.Unlock()
+			return launches[accountID]
+		}
+		counts := map[string]uint32{w: 200, healthy: 10}
+		for _, accountID := range env.residents[1:] {
+			counts[accountID] = 150
+		}
+		seedBalancedUsage(t, env.manager, counts)
+		release := holdLease(t, env.pool, w)
+		defer release()
+		now := time.Now()
+		env.service.balancedRotate(env.ctx, now)
+		if !waitUntil(5*time.Second, func() bool {
+			_, registered := env.entry(w)
+			return !registered && logLevelContaining(env.requests, "WARN", "平均调用轮换取消 | 原因="+rotationCancelSpareFailed)
+		}) {
+			t.Fatalf("坏号起不来时应取消这次轮换，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if launched(broken) != 1 || launched(healthy) != 0 {
+			t.Fatalf("第一次应试坏号：坏号 %d 次，健康号 %d 次", launched(broken), launched(healthy))
+		}
+		if until := env.manager.balancedState.rotation.snapshot(now).backoff[aistudio.PoolScopeNormal]; until.After(now) {
+			t.Fatalf("单个接替的号起不来时分区不应暂停，暂停到 %s", until)
+		}
+		// 预热失败记录的 5 分钟过去：坏号不再被排除，只靠排序排到最后
+		env.manager.warmFailMu.Lock()
+		for accountID, at := range env.manager.warmFailures {
+			env.manager.warmFailures[accountID] = at.Add(-warmFailureBackoff - 30*time.Second)
+		}
+		env.manager.warmFailMu.Unlock()
+		if len(env.manager.recentWarmFailures(time.Now())) != 0 {
+			t.Fatal("预热失败记录应已不再排除坏号")
+		}
+		env.service.balancedRotate(env.ctx, now.Add(time.Minute))
+		if !waitUntil(5*time.Second, func() bool { return env.pool.Draining(w) }) {
+			t.Fatalf("第二次判断应由健康的号接替、W 改为普通排空，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if launched(broken) != 1 || launched(healthy) != 1 || !slices.Contains(env.manager.WarmAccountIDs(), healthy) {
+			t.Fatalf("第二次应启动健康的号：坏号 %d 次，健康号 %d 次", launched(broken), launched(healthy))
+		}
+		if stats := env.manager.balancedRotationStats(now); stats.paused[aistudio.PoolScopeNormal] != "" {
+			t.Fatalf("分区不应暂停：%v", stats.paused)
+		}
+		release()
+		if !waitUntil(5*time.Second, func() bool { return !slices.Contains(env.manager.WarmAccountIDs(), w) }) {
+			t.Fatalf("W 的租约释放后应关闭，日志 = %v", serviceLogMessages(env.requests))
+		}
+		if stats := env.manager.balancedRotationStats(time.Now()); stats.today != 1 {
+			t.Fatalf("应完成一次轮换：%+v", stats)
+		}
+	})
 }

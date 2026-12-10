@@ -175,6 +175,7 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 13. **容器会被重启**：本次开发中云端容器重启过多次，进行中的测试与改动会中断；重新开始前先看 `git status`，核对未提交的修改。
 14. **两台服务器分一个 IP 池**：静态固定分配下账户的出口 IP 只由代理地址与端口决定；端口锁只认本机，看不到另一台服务器，两台的端口段必须靠配置保证不重叠。只拷账户目录、不搬端口也不缩小原服务器的端口段，账户会换出口 IP，两台还可能共用 IP。在多服务器 C2～C5 做好之前，按第 9 节的脚本拆。
 15. **跨太平洋零点的测试**：`TestBalancedRotationDirectPath`（预热补位）的辅助函数在零点前写当天用量、零点后读取时当天用量清零，12-10 的一次全包测试恰好跨过太平洋时间零点失败一次（单独跑 200 次全过）。以后把这类测试改成固定时钟。
+    - **已修复**：用 overlay 让真实墙钟在每一次额度日计算之后跨过零点，逐个找出会失败的 48 个测试（internal/app 35 个、internal/aistudio 13 个；今日发送数、轮换的当日计数、连续限流档位、截到零点的每日限额与限流冷却），都改在 `testing/synctest` 气泡里跑（假时钟从 2000-01-01 00:00 UTC 起，离零点 8 小时；需要单调时钟读数的 `TestQuotaDayUsageClockCorrectionMonotonic` 改为把墙钟钉在太平洋时间中午），`seedBalancedUsage` 在气泡外调用直接失败（`requireBubbleQuotaDay`）；离零点不到各自所需余量（3 分钟～1 小时）就跳过的 9 个测试（`skipNearQuotaDay`）不会失败，没改。生产代码不变。
 
 ## 5. 下一步
 

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -82,23 +83,26 @@ func TestExtraBorrowedGuardKey(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			env := newBorrowEnv(t, []string{normal}, nil, []string{lent}, 1, 1)
-			env.cool(t, lent)
-			env.promote(t, normal)
-			env.lend(t, lent)
-			release := occupy(t, env.pool, normal)
-			defer release()
-			if test.err != nil {
-				env.upstream.failAccount(lent, test.err)
-				// 借来的账户失败后只剩忙碌的主号池：请求排到期限结束
-				_, _ = env.generate(t, aistudio.PoolScopeNormal, testRuntimeModel, 1500*time.Millisecond)
-			} else if account, err := env.generate(t, aistudio.PoolScopeNormal, testRuntimeModel, 10*time.Second); err != nil || account != lent {
-				t.Fatalf("服务账户 %q、错误 %v", account, err)
-			}
-			if calls := env.upstream.accounts(0); len(calls) == 0 || calls[0] != lent {
-				t.Fatalf("上游调用 %v，期望先借 %s", calls, lent)
-			}
-			test.check(t, env)
+			// 裸限流的冷却截到太平洋时间次日零点：在气泡里跑，冷却不会因墙钟恰好跨过零点而在断言前到期（见 requireBubbleQuotaDay）
+			synctest.Test(t, func(t *testing.T) {
+				env := newBorrowEnv(t, []string{normal}, nil, []string{lent}, 1, 1)
+				env.cool(t, lent)
+				env.promote(t, normal)
+				env.lend(t, lent)
+				release := occupy(t, env.pool, normal)
+				defer release()
+				if test.err != nil {
+					env.upstream.failAccount(lent, test.err)
+					// 借来的账户失败后只剩忙碌的主号池：请求排到期限结束
+					_, _ = env.generate(t, aistudio.PoolScopeNormal, testRuntimeModel, 1500*time.Millisecond)
+				} else if account, err := env.generate(t, aistudio.PoolScopeNormal, testRuntimeModel, 10*time.Second); err != nil || account != lent {
+					t.Fatalf("服务账户 %q、错误 %v", account, err)
+				}
+				if calls := env.upstream.accounts(0); len(calls) == 0 || calls[0] != lent {
+					t.Fatalf("上游调用 %v，期望先借 %s", calls, lent)
+				}
+				test.check(t, env)
+			})
 		})
 	}
 }

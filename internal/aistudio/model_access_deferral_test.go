@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -179,34 +180,37 @@ func TestDeferredModelAccessMergedBeforeWrites(t *testing.T) {
 
 // TestDeferredModelAccessRateStrike 有可清零的连续限流档位时成功不推迟：立即写盘并清零档位（clearableRateStrikeLocked 照旧）
 func TestDeferredModelAccessRateStrike(t *testing.T) {
-	pool, path := deferralPool(t)
-	verifyAt(t, pool, strikeModel, time.Now().Add(-time.Hour))
-	_ = pool.SetModelAccessDeferral(true)
-	first, _, _ := markStrike(t, pool, strikeMark(pool, ChannelPlayground, time.Now().Add(-time.Second), true, true))
-	successAt := first.Until.Add(time.Millisecond)
-	if _, cleared := verifyAt(t, pool, strikeModel, successAt); cleared != 1 {
-		t.Fatalf("成功应清零第 1 档，cleared=%d", cleared)
-	}
-	if _, exists := strikeRecord(t, pool, ""); exists {
-		t.Fatal("档位应已清零")
-	}
-	if access, _, cooling := diskAccess(t, path, strikeModel); cooling || !access.CheckedAt.Equal(successAt.UTC()) || pendingAccessCount(pool) != 0 {
-		t.Fatalf("清档位的成功应立即写盘: %+v cooling=%t pending=%d", access, cooling, pendingAccessCount(pool))
-	}
+	// 连续限流的档位按太平洋时间额度日作废、各档冷却截到次日零点：在气泡里跑，额度日不随墙钟跨零点（假时钟从 2000-01-01 00:00 UTC 起，离零点 8 小时）
+	synctest.Test(t, func(t *testing.T) {
+		pool, path := deferralPool(t)
+		verifyAt(t, pool, strikeModel, time.Now().Add(-time.Hour))
+		_ = pool.SetModelAccessDeferral(true)
+		first, _, _ := markStrike(t, pool, strikeMark(pool, ChannelPlayground, time.Now().Add(-time.Second), true, true))
+		successAt := first.Until.Add(time.Millisecond)
+		if _, cleared := verifyAt(t, pool, strikeModel, successAt); cleared != 1 {
+			t.Fatalf("成功应清零第 1 档，cleared=%d", cleared)
+		}
+		if _, exists := strikeRecord(t, pool, ""); exists {
+			t.Fatal("档位应已清零")
+		}
+		if access, _, cooling := diskAccess(t, path, strikeModel); cooling || !access.CheckedAt.Equal(successAt.UTC()) || pendingAccessCount(pool) != 0 {
+			t.Fatalf("清档位的成功应立即写盘: %+v cooling=%t pending=%d", access, cooling, pendingAccessCount(pool))
+		}
 
-	// 另一通道的成功清共用的档位：这个作用域没有冷却、只差 CheckedAt，但有可清零的档位，同样不推迟
-	fast, fastPath := deferralPool(t)
-	future := time.Now().Add(time.Hour)
-	verifyAt(t, fast, strikeBuildKey, future)
-	_ = fast.SetModelAccessDeferral(true)
-	markStrike(t, fast, strikeMark(fast, ChannelPlayground, time.Now(), true, true))
-	fastAt := future.Add(time.Millisecond)
-	if _, cleared := verifyAt(t, fast, strikeBuildKey, fastAt); cleared != 1 || pendingAccessCount(fast) != 0 {
-		t.Fatalf("另一通道的成功应立即清零档位：cleared=%d pending=%d", cleared, pendingAccessCount(fast))
-	}
-	if access, _, _ := diskAccess(t, fastPath, strikeBuildKey); !access.CheckedAt.Equal(fastAt.UTC()) {
-		t.Fatalf("应立即写盘: %+v", access)
-	}
+		// 另一通道的成功清共用的档位：这个作用域没有冷却、只差 CheckedAt，但有可清零的档位，同样不推迟
+		fast, fastPath := deferralPool(t)
+		future := time.Now().Add(time.Hour)
+		verifyAt(t, fast, strikeBuildKey, future)
+		_ = fast.SetModelAccessDeferral(true)
+		markStrike(t, fast, strikeMark(fast, ChannelPlayground, time.Now(), true, true))
+		fastAt := future.Add(time.Millisecond)
+		if _, cleared := verifyAt(t, fast, strikeBuildKey, fastAt); cleared != 1 || pendingAccessCount(fast) != 0 {
+			t.Fatalf("另一通道的成功应立即清零档位：cleared=%d pending=%d", cleared, pendingAccessCount(fast))
+		}
+		if access, _, _ := diskAccess(t, fastPath, strikeBuildKey); !access.CheckedAt.Equal(fastAt.UTC()) {
+			t.Fatalf("应立即写盘: %+v", access)
+		}
+	})
 }
 
 // TestDeferredModelAccessGlobalCooldown 账号全局 * 上短的分钟限额冷却：成功只推进 CheckedAt，可以推迟，冷却保留到自行到期；

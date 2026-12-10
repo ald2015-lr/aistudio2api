@@ -161,6 +161,9 @@ func (env *drainEnv) watchBrowsers() func() int {
 			select {
 			case <-done:
 				return
+			case <-env.ctx.Done():
+				// 测试中途失败、没有调用停止函数时随环境结束（synctest 气泡里留着它会让气泡以死锁 panic 收场）
+				return
 			case <-time.After(2 * time.Millisecond):
 			}
 		}

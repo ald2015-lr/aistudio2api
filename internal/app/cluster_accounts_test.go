@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -270,192 +271,195 @@ func acquireModel(pool *aistudio.AccountPool, accountID string, timeout time.Dur
 // y（需要重新登录）、z（服务受限），整组端口迁出；目标端迁入后立即在账户池（不等目录扫描），403 档位种回、需要登录挂保持、受限按种类恢复、
 // 手动停用保持停用、固定条目来源为 cluster；源端的账户、目录、登记与固定条目都清理干净；日志与 epoch 表正确；重放与 epoch 校验
 func TestClusterMigrationRoundTrip(t *testing.T) {
-	notesA := isolateDisableNotes(t)
-	const x, y, z = "cluster-x@example.com", "cluster-y@example.com", "cluster-z@example.com"
-	a := newClusterTestNode(t, "n-a", []int{20001, 20002}, x, y, z, "cluster-keep@example.com")
-	table := a.fixedTable()
-	ports := []int{table[x], table[y], table[z]}
-	slices.Sort(ports)
-	ports = slices.Compact(ports)
-	for _, accountID := range []string{x, y, z} {
-		if port := table[accountID]; port != 20001 && port != 20002 {
-			t.Fatalf("%s 的固定端口 %d", accountID, port)
+	// 今日发送数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		notesA := isolateDisableNotes(t)
+		const x, y, z = "cluster-x@example.com", "cluster-y@example.com", "cluster-z@example.com"
+		a := newClusterTestNode(t, "n-a", []int{20001, 20002}, x, y, z, "cluster-keep@example.com")
+		table := a.fixedTable()
+		ports := []int{table[x], table[y], table[z]}
+		slices.Sort(ports)
+		ports = slices.Compact(ports)
+		for _, accountID := range []string{x, y, z} {
+			if port := table[accountID]; port != 20001 && port != 20002 {
+				t.Fatalf("%s 的固定端口 %d", accountID, port)
+			}
 		}
-	}
-	now := time.Now()
-	identity := a.identity(x)
-	a.admin.service.permissionDenied.record(x, testRuntimeModel, clusterTestChannel, "The caller does not have permission", identity, now)
-	a.admin.service.permissionDenied.setLevel(x, testRuntimeModel, clusterTestChannel, 2, now, now.Add(time.Hour))
-	disableClusterTestAccount(t, a.admin.pool, x)
-	notesA.notes[x] = disableNote{Reason: "通过管理页或管理接口停用", At: now.Add(-time.Hour)}
-	a.admin.onboard.records[x] = onboardRecord{Result: onboardVerified, At: now.Add(-time.Hour)}
-	a.admin.catalogCache().put(x, aistudio.CatalogSnapshot{Playground: catalogTestData(t, "alpha")}, now)
-	a.admin.catalogCache().put(y, aistudio.CatalogSnapshot{Playground: catalogTestData(t, "alpha")}, now)
-	a.admin.catalogCache().put(z, aistudio.CatalogSnapshot{Playground: catalogTestData(t, "alpha")}, now)
-	day := a.admin.pool.QuotaDayUsage().DayKey
-	a.admin.pool.SeedQuotaDayUsage(day, map[string]uint32{x: 4})
-	a.admin.service.authRequired.accounts[y] = &authRequiredEntry{
-		Kind: authKindLogin, Basis: authBasisLoginPage, Evidence: authEvidenceBrowserName, Source: "启动", Identity: identity,
-		FirstAt: now, At: now, Count: 1, ReviewAt: now.Add(time.Hour),
-	}
-	a.admin.service.orgDisabled.record(z, "启动", "servicerestricted", identity, aistudio.RestrictionService, now)
+		now := time.Now()
+		identity := a.identity(x)
+		a.admin.service.permissionDenied.record(x, testRuntimeModel, clusterTestChannel, "The caller does not have permission", identity, now)
+		a.admin.service.permissionDenied.setLevel(x, testRuntimeModel, clusterTestChannel, 2, now, now.Add(time.Hour))
+		disableClusterTestAccount(t, a.admin.pool, x)
+		notesA.notes[x] = disableNote{Reason: "通过管理页或管理接口停用", At: now.Add(-time.Hour)}
+		a.admin.onboard.records[x] = onboardRecord{Result: onboardVerified, At: now.Add(-time.Hour)}
+		a.admin.catalogCache().put(x, aistudio.CatalogSnapshot{Playground: catalogTestData(t, "alpha")}, now)
+		a.admin.catalogCache().put(y, aistudio.CatalogSnapshot{Playground: catalogTestData(t, "alpha")}, now)
+		a.admin.catalogCache().put(z, aistudio.CatalogSnapshot{Playground: catalogTestData(t, "alpha")}, now)
+		day := a.admin.pool.QuotaDayUsage().DayKey
+		a.admin.pool.SeedQuotaDayUsage(day, map[string]uint32{x: 4})
+		a.admin.service.authRequired.accounts[y] = &authRequiredEntry{
+			Kind: authKindLogin, Basis: authBasisLoginPage, Evidence: authEvidenceBrowserName, Source: "启动", Identity: identity,
+			FirstAt: now, At: now, Count: 1, ReviewAt: now.Add(time.Hour),
+		}
+		a.admin.service.orgDisabled.record(z, "启动", "servicerestricted", identity, aistudio.RestrictionService, now)
 
-	outcome, err := a.admin.detachAccounts(context.Background(), a.kernel, detachSpec{
-		MoveID: "m-1", Epoch: 2, IDs: []string{x, y, z, x}, ReleasePorts: ports, DrainTimeout: 5 * time.Second, Target: "n-b",
+		outcome, err := a.admin.detachAccounts(context.Background(), a.kernel, detachSpec{
+			MoveID: "m-1", Epoch: 2, IDs: []string{x, y, z, x}, ReleasePorts: ports, DrainTimeout: 5 * time.Second, Target: "n-b",
+		})
+		if err != nil || len(outcome.Detached) != 3 || len(outcome.Busy)+len(outcome.Missing)+len(outcome.Failed) != 0 {
+			t.Fatalf("迁出 %+v %v", outcome, err)
+		}
+		for _, detached := range outcome.Detached {
+			if detached.Epoch != 2 || !strings.HasSuffix(detached.Bundle, filepath.Join("detached", detached.ID+".2", clusterBundleFile)) {
+				t.Fatalf("迁出结果 %+v", detached)
+			}
+			if a.inPool(detached.ID) || pathExists(t, filepath.Join(a.root, detached.ID)) {
+				t.Fatalf("%s 应移出账户池、目录移走", detached.ID)
+			}
+			if !clusterAccountComplete(filepath.Join(filepath.Dir(detached.Bundle), clusterMovedDir)) {
+				t.Fatalf("%s 的原目录应移进迁出目录", detached.ID)
+			}
+			entry, ok := a.kernel.epochs.Get(detached.ID)
+			if !ok || entry.State != cluster.EpochDetached || entry.Epoch != 2 || entry.Target != "n-b" || entry.SHA256 != detached.SHA256 ||
+				entry.Bundle != "detached/"+detached.ID+".2/"+clusterBundleFile {
+				t.Fatalf("epoch 表 %+v", entry)
+			}
+			if logCount(a.admin.requests, "账户已迁出 | 账户="+detached.ID+" | 目标=n-b") != 1 {
+				t.Fatalf("应写“账户已迁出”：%v", serviceLogMessages(a.admin.requests))
+			}
+		}
+		if countSourceLogs(a.proxyLogs, x, "IP 池固定分配已释放", "原因=账户已迁出") != 1 || hasLogContaining(a.admin.requests, "账户已删除") {
+			t.Fatalf("释放固定位置的原因应为“账户已迁出”：%v", serviceLogMessages(a.proxyLogs))
+		}
+		if _, listed := a.admin.service.permissionDenied.identityOf(x); listed || a.admin.service.authRequired.has(y) || notesA.manual(x) {
+			t.Fatal("源端的 403、需要登录记录与停用原因应清除")
+		}
+		if _, listed := a.admin.service.orgDisabled.entryOf(z); listed {
+			t.Fatal("源端的组织停用应清除")
+		}
+		if _, has := a.admin.catalogCache().entryOf(x); has || onboardRecorded(a.admin.onboard, x) {
+			t.Fatal("源端的模型目录与处理记录应删掉（随包走了）")
+		}
+		if table := a.fixedTable(); table[x]+table[y]+table[z] != 0 || table["cluster-keep@example.com"] == 0 {
+			t.Fatalf("源端的固定条目 %v", table)
+		}
+		if report := a.proxy.takeClusterPortReport(); !slices.Equal(report.Releasing, ports) {
+			t.Fatalf("迁出的端口应转为迁出中：%+v", report)
+		}
+		// 包里有登记表、出口状态，没有 Cookie 原文
+		_, registries := bundleFile(t, outcome.Detached[0], "account.json")
+		if registries.PermissionDenied == nil || !strings.Contains(string(registries.PermissionDenied), `"levels"`) || registries.DisableNote == nil ||
+			registries.Egress == nil || registries.Egress.Mode != bundleEgressFixed || registries.QuotaUsage == nil {
+			t.Fatalf("x 的登记表 %+v", registries)
+		}
+
+		// 同一 epoch 重放：返回同一个包；更小的 epoch：冲突；号池里没有、也没有这个 epoch 的包：不存在
+		replay, err := a.admin.detachAccounts(context.Background(), a.kernel, detachSpec{Epoch: 2, IDs: []string{x}, Target: "n-b"})
+		if err != nil || len(replay.Detached) != 1 || replay.Detached[0].SHA256 != outcome.Detached[0].SHA256 {
+			t.Fatalf("重放 %+v %v", replay, err)
+		}
+		if conflict, _ := a.admin.detachAccounts(context.Background(), a.kernel, detachSpec{Epoch: 1, IDs: []string{x}}); len(conflict.Failed) != 1 ||
+			conflict.Failed[0].Reason != detachFailEpoch {
+			t.Fatalf("更小的 epoch %+v", conflict)
+		}
+		if missing, _ := a.admin.detachAccounts(context.Background(), a.kernel, detachSpec{Epoch: 3, IDs: []string{x, "ghost@example.com"}}); len(missing.Missing) != 2 {
+			t.Fatalf("不存在 %+v", missing)
+		}
+
+		// 目标端：换一份停用原因；先在认证文件状态记录里放一条 x 的旧条目（迁入前要删掉）
+		notesB := isolateDisableNotes(t)
+		b := newClusterTestNode(t, "n-b", []int{})
+		// 目标端一小时前启动，y 的需要登录记录是之后在源端判定的：不按“重启前已判定”显示（与管理页的标记同一个判断）
+		b.admin.service.authRestoreAt = now.Add(-time.Hour)
+		stamps := authFileStampsFile{Version: authFileStampsVersion, Accounts: map[string]authFileStamp{x: {ModTime: 1, Size: 1}, "other@example.com": {ModTime: 1}}}
+		data, _ := json.Marshal(stamps)
+		if err := writeFileAtomic(authFileStampsPath(), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Remove(authFileStampsPath()) })
+		bundles := make(map[string]attachBundle)
+		for _, detached := range outcome.Detached {
+			bundles[detached.ID] = attachBundle{Path: detached.Bundle, SHA256: detached.SHA256}
+		}
+		attached, err := b.admin.attachAccounts(context.Background(), b.kernel, attachSpec{
+			MoveID: "m-1", Epoch: 2, AcquirePorts: ports, Source: "n-a", Bundles: bundles,
+		})
+		if err != nil || !slices.Equal(attached.Attached, []string{x, y, z}) || len(attached.Rejected)+len(attached.Pending)+len(attached.Already) != 0 {
+			t.Fatalf("迁入 %+v %v", attached, err)
+		}
+		if left := loadAuthFileStamps(authFileStampsPath(), nil); left == nil || len(left) != 1 {
+			t.Fatalf("认证文件状态记录里只应删掉迁入的账户：%v", left)
+		}
+		for _, accountID := range []string{x, y, z} {
+			if !b.inPool(accountID) || !clusterAccountComplete(filepath.Join(b.root, accountID)) {
+				t.Fatalf("%s 应立即载入账户池", accountID)
+			}
+			if entry, ok := b.kernel.epochs.Get(accountID); !ok || entry.State != cluster.EpochActive || entry.Epoch != 2 {
+				t.Fatalf("目标端 epoch 表 %+v", entry)
+			}
+			if b.fixedTable()[accountID] != table[accountID] || b.fixedSource(accountID) != fixedSourceCluster {
+				t.Fatalf("%s 的固定条目 %v %q", accountID, b.fixedTable(), b.fixedSource(accountID))
+			}
+		}
+		if entries, err := os.ReadDir(filepath.Join(b.root, clusterIncomingDir)); err != nil || len(entries) != 0 {
+			t.Fatalf("迁入目录应清空：%v %v", entries, err)
+		}
+		if report := b.proxy.takeClusterPortReport(); !slices.Equal(report.Owned, ports) {
+			t.Fatalf("目标端应拥有迁入的端口：%+v", report)
+		}
+		// x：手动停用保持停用、403 与档位、处理记录、今日发送数
+		if status := testStatus(t, b.admin.pool, x); status.Enabled || !notesB.manual(x) {
+			t.Fatalf("手动停用的应保持停用：%+v", status)
+		}
+		if _, listed := b.admin.service.permissionDenied.identityOf(x); !listed {
+			t.Fatal("403 登记应随包迁入")
+		}
+		key := forbiddenModelKey{accountID: x, scope: aistudio.ChannelCooldownScope(clusterTestChannel, testRuntimeModel)}
+		b.admin.service.forbidden.mu.Lock()
+		level := b.admin.service.forbidden.models[key].level
+		b.admin.service.forbidden.mu.Unlock()
+		if level != 2 {
+			t.Fatalf("403 档位应种回：%d", level)
+		}
+		if b.admin.onboard.records[x].Result != onboardVerified || len(b.admin.onboard.pending) != 0 {
+			t.Fatal("处理记录应迁入、迁入不排队验证")
+		}
+		if count := b.admin.pool.QuotaDayUsage().Counts[x]; count != 4 {
+			t.Fatalf("今日发送数应并回：%d", count)
+		}
+		if logCount(b.admin.requests, "账户已迁入 | 账户="+x+" | 来源=n-a | epoch=2 | 403 档位=1 | 账户是手动停用的，保持停用") != 1 {
+			t.Fatalf("应写“账户已迁入”：%v", serviceLogMessages(b.admin.requests))
+		}
+		// y：需要重新登录挂保持（源端在目标端启动之后才判定：不写“重启前已判定”，管理页也不标为重启前已判定）；z：服务受限
+		if status := testStatus(t, b.admin.pool, y); status.State != aistudio.AccountAuthRequired || strings.Contains(status.Message, "重启前已判定") ||
+			!strings.Contains(status.Message, "需要重新登录（来源=启动") {
+			t.Fatalf("需要重新登录应挂保持：%+v", status)
+		}
+		if entry, _ := b.admin.service.authRequired.entryOf(y); authRecordRestored(entry, b.admin.service.authRestoreAt) {
+			t.Fatal("管理页的标记应与保持的原因一致")
+		}
+		if status := testStatus(t, b.admin.pool, z); status.State != aistudio.AccountOrgDisabled || status.Restriction != aistudio.RestrictionService {
+			t.Fatalf("服务受限应按种类恢复：%+v", status)
+		}
+		if hasLogContaining(b.admin.requests, "重新导入") || hasLogContaining(b.admin.requests, "自动导入账户") {
+			t.Fatalf("迁入不应走目录扫描的通用导入：%v", serviceLogMessages(b.admin.requests))
+		}
+
+		// 同一 epoch 重放：已在账户池的算成功；更旧的 epoch：拒绝；源端迁入自己迁出过的 epoch：冲突
+		again, _ := b.admin.attachAccounts(context.Background(), b.kernel, attachSpec{Epoch: 2, Source: "n-a", Bundles: bundles})
+		if !slices.Equal(again.Already, []string{x, y, z}) {
+			t.Fatalf("重放 %+v", again)
+		}
+		older, _ := b.admin.attachAccounts(context.Background(), b.kernel, attachSpec{Epoch: 1, Bundles: map[string]attachBundle{x: bundles[x]}})
+		if len(older.Rejected) != 1 || older.Rejected[0].Reason != attachEpochOlder {
+			t.Fatalf("更旧的 epoch %+v", older)
+		}
+		isolateDisableNotes(t)
+		conflict, _ := a.admin.attachAccounts(context.Background(), a.kernel, attachSpec{Epoch: 2, Bundles: map[string]attachBundle{x: bundles[x]}})
+		if len(conflict.Rejected) != 1 || conflict.Rejected[0].Reason != attachEpochConflict {
+			t.Fatalf("迁出过的 epoch %+v", conflict)
+		}
 	})
-	if err != nil || len(outcome.Detached) != 3 || len(outcome.Busy)+len(outcome.Missing)+len(outcome.Failed) != 0 {
-		t.Fatalf("迁出 %+v %v", outcome, err)
-	}
-	for _, detached := range outcome.Detached {
-		if detached.Epoch != 2 || !strings.HasSuffix(detached.Bundle, filepath.Join("detached", detached.ID+".2", clusterBundleFile)) {
-			t.Fatalf("迁出结果 %+v", detached)
-		}
-		if a.inPool(detached.ID) || pathExists(t, filepath.Join(a.root, detached.ID)) {
-			t.Fatalf("%s 应移出账户池、目录移走", detached.ID)
-		}
-		if !clusterAccountComplete(filepath.Join(filepath.Dir(detached.Bundle), clusterMovedDir)) {
-			t.Fatalf("%s 的原目录应移进迁出目录", detached.ID)
-		}
-		entry, ok := a.kernel.epochs.Get(detached.ID)
-		if !ok || entry.State != cluster.EpochDetached || entry.Epoch != 2 || entry.Target != "n-b" || entry.SHA256 != detached.SHA256 ||
-			entry.Bundle != "detached/"+detached.ID+".2/"+clusterBundleFile {
-			t.Fatalf("epoch 表 %+v", entry)
-		}
-		if logCount(a.admin.requests, "账户已迁出 | 账户="+detached.ID+" | 目标=n-b") != 1 {
-			t.Fatalf("应写“账户已迁出”：%v", serviceLogMessages(a.admin.requests))
-		}
-	}
-	if countSourceLogs(a.proxyLogs, x, "IP 池固定分配已释放", "原因=账户已迁出") != 1 || hasLogContaining(a.admin.requests, "账户已删除") {
-		t.Fatalf("释放固定位置的原因应为“账户已迁出”：%v", serviceLogMessages(a.proxyLogs))
-	}
-	if _, listed := a.admin.service.permissionDenied.identityOf(x); listed || a.admin.service.authRequired.has(y) || notesA.manual(x) {
-		t.Fatal("源端的 403、需要登录记录与停用原因应清除")
-	}
-	if _, listed := a.admin.service.orgDisabled.entryOf(z); listed {
-		t.Fatal("源端的组织停用应清除")
-	}
-	if _, has := a.admin.catalogCache().entryOf(x); has || onboardRecorded(a.admin.onboard, x) {
-		t.Fatal("源端的模型目录与处理记录应删掉（随包走了）")
-	}
-	if table := a.fixedTable(); table[x]+table[y]+table[z] != 0 || table["cluster-keep@example.com"] == 0 {
-		t.Fatalf("源端的固定条目 %v", table)
-	}
-	if report := a.proxy.takeClusterPortReport(); !slices.Equal(report.Releasing, ports) {
-		t.Fatalf("迁出的端口应转为迁出中：%+v", report)
-	}
-	// 包里有登记表、出口状态，没有 Cookie 原文
-	_, registries := bundleFile(t, outcome.Detached[0], "account.json")
-	if registries.PermissionDenied == nil || !strings.Contains(string(registries.PermissionDenied), `"levels"`) || registries.DisableNote == nil ||
-		registries.Egress == nil || registries.Egress.Mode != bundleEgressFixed || registries.QuotaUsage == nil {
-		t.Fatalf("x 的登记表 %+v", registries)
-	}
-
-	// 同一 epoch 重放：返回同一个包；更小的 epoch：冲突；号池里没有、也没有这个 epoch 的包：不存在
-	replay, err := a.admin.detachAccounts(context.Background(), a.kernel, detachSpec{Epoch: 2, IDs: []string{x}, Target: "n-b"})
-	if err != nil || len(replay.Detached) != 1 || replay.Detached[0].SHA256 != outcome.Detached[0].SHA256 {
-		t.Fatalf("重放 %+v %v", replay, err)
-	}
-	if conflict, _ := a.admin.detachAccounts(context.Background(), a.kernel, detachSpec{Epoch: 1, IDs: []string{x}}); len(conflict.Failed) != 1 ||
-		conflict.Failed[0].Reason != detachFailEpoch {
-		t.Fatalf("更小的 epoch %+v", conflict)
-	}
-	if missing, _ := a.admin.detachAccounts(context.Background(), a.kernel, detachSpec{Epoch: 3, IDs: []string{x, "ghost@example.com"}}); len(missing.Missing) != 2 {
-		t.Fatalf("不存在 %+v", missing)
-	}
-
-	// 目标端：换一份停用原因；先在认证文件状态记录里放一条 x 的旧条目（迁入前要删掉）
-	notesB := isolateDisableNotes(t)
-	b := newClusterTestNode(t, "n-b", []int{})
-	// 目标端一小时前启动，y 的需要登录记录是之后在源端判定的：不按“重启前已判定”显示（与管理页的标记同一个判断）
-	b.admin.service.authRestoreAt = now.Add(-time.Hour)
-	stamps := authFileStampsFile{Version: authFileStampsVersion, Accounts: map[string]authFileStamp{x: {ModTime: 1, Size: 1}, "other@example.com": {ModTime: 1}}}
-	data, _ := json.Marshal(stamps)
-	if err := writeFileAtomic(authFileStampsPath(), data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.Remove(authFileStampsPath()) })
-	bundles := make(map[string]attachBundle)
-	for _, detached := range outcome.Detached {
-		bundles[detached.ID] = attachBundle{Path: detached.Bundle, SHA256: detached.SHA256}
-	}
-	attached, err := b.admin.attachAccounts(context.Background(), b.kernel, attachSpec{
-		MoveID: "m-1", Epoch: 2, AcquirePorts: ports, Source: "n-a", Bundles: bundles,
-	})
-	if err != nil || !slices.Equal(attached.Attached, []string{x, y, z}) || len(attached.Rejected)+len(attached.Pending)+len(attached.Already) != 0 {
-		t.Fatalf("迁入 %+v %v", attached, err)
-	}
-	if left := loadAuthFileStamps(authFileStampsPath(), nil); left == nil || len(left) != 1 {
-		t.Fatalf("认证文件状态记录里只应删掉迁入的账户：%v", left)
-	}
-	for _, accountID := range []string{x, y, z} {
-		if !b.inPool(accountID) || !clusterAccountComplete(filepath.Join(b.root, accountID)) {
-			t.Fatalf("%s 应立即载入账户池", accountID)
-		}
-		if entry, ok := b.kernel.epochs.Get(accountID); !ok || entry.State != cluster.EpochActive || entry.Epoch != 2 {
-			t.Fatalf("目标端 epoch 表 %+v", entry)
-		}
-		if b.fixedTable()[accountID] != table[accountID] || b.fixedSource(accountID) != fixedSourceCluster {
-			t.Fatalf("%s 的固定条目 %v %q", accountID, b.fixedTable(), b.fixedSource(accountID))
-		}
-	}
-	if entries, err := os.ReadDir(filepath.Join(b.root, clusterIncomingDir)); err != nil || len(entries) != 0 {
-		t.Fatalf("迁入目录应清空：%v %v", entries, err)
-	}
-	if report := b.proxy.takeClusterPortReport(); !slices.Equal(report.Owned, ports) {
-		t.Fatalf("目标端应拥有迁入的端口：%+v", report)
-	}
-	// x：手动停用保持停用、403 与档位、处理记录、今日发送数
-	if status := testStatus(t, b.admin.pool, x); status.Enabled || !notesB.manual(x) {
-		t.Fatalf("手动停用的应保持停用：%+v", status)
-	}
-	if _, listed := b.admin.service.permissionDenied.identityOf(x); !listed {
-		t.Fatal("403 登记应随包迁入")
-	}
-	key := forbiddenModelKey{accountID: x, scope: aistudio.ChannelCooldownScope(clusterTestChannel, testRuntimeModel)}
-	b.admin.service.forbidden.mu.Lock()
-	level := b.admin.service.forbidden.models[key].level
-	b.admin.service.forbidden.mu.Unlock()
-	if level != 2 {
-		t.Fatalf("403 档位应种回：%d", level)
-	}
-	if b.admin.onboard.records[x].Result != onboardVerified || len(b.admin.onboard.pending) != 0 {
-		t.Fatal("处理记录应迁入、迁入不排队验证")
-	}
-	if count := b.admin.pool.QuotaDayUsage().Counts[x]; count != 4 {
-		t.Fatalf("今日发送数应并回：%d", count)
-	}
-	if logCount(b.admin.requests, "账户已迁入 | 账户="+x+" | 来源=n-a | epoch=2 | 403 档位=1 | 账户是手动停用的，保持停用") != 1 {
-		t.Fatalf("应写“账户已迁入”：%v", serviceLogMessages(b.admin.requests))
-	}
-	// y：需要重新登录挂保持（源端在目标端启动之后才判定：不写“重启前已判定”，管理页也不标为重启前已判定）；z：服务受限
-	if status := testStatus(t, b.admin.pool, y); status.State != aistudio.AccountAuthRequired || strings.Contains(status.Message, "重启前已判定") ||
-		!strings.Contains(status.Message, "需要重新登录（来源=启动") {
-		t.Fatalf("需要重新登录应挂保持：%+v", status)
-	}
-	if entry, _ := b.admin.service.authRequired.entryOf(y); authRecordRestored(entry, b.admin.service.authRestoreAt) {
-		t.Fatal("管理页的标记应与保持的原因一致")
-	}
-	if status := testStatus(t, b.admin.pool, z); status.State != aistudio.AccountOrgDisabled || status.Restriction != aistudio.RestrictionService {
-		t.Fatalf("服务受限应按种类恢复：%+v", status)
-	}
-	if hasLogContaining(b.admin.requests, "重新导入") || hasLogContaining(b.admin.requests, "自动导入账户") {
-		t.Fatalf("迁入不应走目录扫描的通用导入：%v", serviceLogMessages(b.admin.requests))
-	}
-
-	// 同一 epoch 重放：已在账户池的算成功；更旧的 epoch：拒绝；源端迁入自己迁出过的 epoch：冲突
-	again, _ := b.admin.attachAccounts(context.Background(), b.kernel, attachSpec{Epoch: 2, Source: "n-a", Bundles: bundles})
-	if !slices.Equal(again.Already, []string{x, y, z}) {
-		t.Fatalf("重放 %+v", again)
-	}
-	older, _ := b.admin.attachAccounts(context.Background(), b.kernel, attachSpec{Epoch: 1, Bundles: map[string]attachBundle{x: bundles[x]}})
-	if len(older.Rejected) != 1 || older.Rejected[0].Reason != attachEpochOlder {
-		t.Fatalf("更旧的 epoch %+v", older)
-	}
-	isolateDisableNotes(t)
-	conflict, _ := a.admin.attachAccounts(context.Background(), a.kernel, attachSpec{Epoch: 2, Bundles: map[string]attachBundle{x: bundles[x]}})
-	if len(conflict.Rejected) != 1 || conflict.Rejected[0].Reason != attachEpochConflict {
-		t.Fatalf("迁出过的 epoch %+v", conflict)
-	}
 }
 
 // detachForTest 从 node 迁出 ids（epoch、目标 n-b），返回给迁入用的账户包
@@ -1848,72 +1852,76 @@ func TestClusterAttachSyncsBeforeCommit(t *testing.T) {
 // 文件（重启后按它恢复进队列），今日发送数在导入时就并回账户池；之后号池外迁出的包里照样带着这两项（原先只在内存里等载入成功时才施加，
 // 号池外迁出与重启都会丢）
 func TestClusterPendingKeepsQueueState(t *testing.T) {
-	isolateDisableNotes(t)
-	const x = "pending-queue-x@example.com"
-	a := newClusterTestNode(t, "n-a", []int{20001}, x)
-	reauthAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
-	a.admin.onboard.pending[x] = &onboardPending{queuedAt: time.Now(), reauthAt: reauthAt}
-	day := a.admin.pool.QuotaDayUsage().DayKey
-	a.admin.pool.SeedQuotaDayUsage(day, map[string]uint32{x: 7})
-	bundles := detachForTest(t, a, 1, []int{20001}, x)
-	isolateDisableNotes(t)
-	b := newClusterTestNode(t, "n-b", []int{})
-	setClusterTestHook(t, func(step string) error {
-		if step == "attach-load" {
-			return errors.New("注入的载入失败")
+	// 今日发送数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		isolateDisableNotes(t)
+		const x = "pending-queue-x@example.com"
+		a := newClusterTestNode(t, "n-a", []int{20001}, x)
+		reauthAt := time.Now().Add(-time.Minute).UTC().Truncate(time.Second)
+		a.admin.onboard.pending[x] = &onboardPending{queuedAt: time.Now(), reauthAt: reauthAt}
+		day := a.admin.pool.QuotaDayUsage().DayKey
+		a.admin.pool.SeedQuotaDayUsage(day, map[string]uint32{x: 7})
+		bundles := detachForTest(t, a, 1, []int{20001}, x)
+		isolateDisableNotes(t)
+		b := newClusterTestNode(t, "n-b", []int{})
+		setClusterTestHook(t, func(step string) error {
+			if step == "attach-load" {
+				return errors.New("注入的载入失败")
+			}
+			return nil
+		})
+		// 气泡结束前取消：重启后的处理记录器建的运行日志协程随之退出
+		ctx := t.Context()
+		outcome, err := b.admin.attachAccounts(ctx, b.kernel, attachSpec{Epoch: 1, AcquirePorts: []int{20001}, Source: "n-a", Bundles: bundles})
+		clusterTestHook.Store(nil)
+		if err != nil || !slices.Equal(outcome.Pending, []string{x}) {
+			t.Fatalf("迁入应进入 pending：%+v %v", outcome, err)
 		}
-		return nil
+		var saved onboardFile
+		data, err := os.ReadFile(filepath.Join(b.root, onboardingFileName))
+		if err == nil {
+			err = json.Unmarshal(data, &saved)
+		}
+		if err != nil || !saved.Reauth[x].Equal(reauthAt) {
+			t.Fatalf("排队状态应写进处理记录文件：%+v %v", saved.Reauth, err)
+		}
+		if len(b.admin.onboard.pending) != 0 {
+			t.Fatal("还没进账户池，不放进队列")
+		}
+		if count := b.admin.pool.QuotaDayUsage().Counts[x]; count != 7 {
+			t.Fatalf("今日发送数应在导入时并回：%d", count)
+		}
+
+		// 重启：账户这次载入成功，按文件里的排队状态恢复进队列（与源端一样是换了认证文件后待验证）
+		accounts, failures := aistudio.NewAccountStore(b.root).LoadTolerant()
+		if len(failures) != 0 || len(accounts) != 1 {
+			t.Fatalf("重新载入 %v %v", accounts, failures)
+		}
+		restartedPool := aistudio.NewAccountPool(accounts, 2)
+		t.Cleanup(restartedPool.WaitBackground)
+		restarted := newAccountOnboarder(&runtimeAdmin{pool: restartedPool, requests: newRequestRegistry(ctx)}, b.root)
+		if item := restarted.pending[x]; item == nil || !item.reauthAt.Equal(reauthAt) {
+			t.Fatalf("重启后应按文件恢复进队列：%+v", item)
+		}
+
+		// 号池外迁出：包里带着排队状态与今日发送数
+		detached, err := b.admin.detachAccounts(ctx, b.kernel, detachSpec{Epoch: 2, IDs: []string{x}, Target: "n-c"})
+		if err != nil || len(detached.Detached) != 1 {
+			t.Fatalf("号池外迁出 %+v %v", detached, err)
+		}
+		_, registries := bundleFile(t, detached.Detached[0], "account.json")
+		var queued onboardBundleEntry
+		if err := json.Unmarshal(registries.Onboarding, &queued); err != nil || !queued.Pending || !queued.ReauthAt.Equal(reauthAt) {
+			t.Fatalf("包里应带着排队状态：%s %v", registries.Onboarding, err)
+		}
+		var quota quotaUsageBundleEntry
+		if err := json.Unmarshal(registries.QuotaUsage, &quota); err != nil || quota.Count != 7 {
+			t.Fatalf("包里应带着今日发送数：%s %v", registries.QuotaUsage, err)
+		}
+		if _, held := b.admin.onboard.imported[x]; held {
+			t.Fatal("迁出之后排队状态应清掉")
+		}
 	})
-	ctx := context.Background()
-	outcome, err := b.admin.attachAccounts(ctx, b.kernel, attachSpec{Epoch: 1, AcquirePorts: []int{20001}, Source: "n-a", Bundles: bundles})
-	clusterTestHook.Store(nil)
-	if err != nil || !slices.Equal(outcome.Pending, []string{x}) {
-		t.Fatalf("迁入应进入 pending：%+v %v", outcome, err)
-	}
-	var saved onboardFile
-	data, err := os.ReadFile(filepath.Join(b.root, onboardingFileName))
-	if err == nil {
-		err = json.Unmarshal(data, &saved)
-	}
-	if err != nil || !saved.Reauth[x].Equal(reauthAt) {
-		t.Fatalf("排队状态应写进处理记录文件：%+v %v", saved.Reauth, err)
-	}
-	if len(b.admin.onboard.pending) != 0 {
-		t.Fatal("还没进账户池，不放进队列")
-	}
-	if count := b.admin.pool.QuotaDayUsage().Counts[x]; count != 7 {
-		t.Fatalf("今日发送数应在导入时并回：%d", count)
-	}
-
-	// 重启：账户这次载入成功，按文件里的排队状态恢复进队列（与源端一样是换了认证文件后待验证）
-	accounts, failures := aistudio.NewAccountStore(b.root).LoadTolerant()
-	if len(failures) != 0 || len(accounts) != 1 {
-		t.Fatalf("重新载入 %v %v", accounts, failures)
-	}
-	restartedPool := aistudio.NewAccountPool(accounts, 2)
-	t.Cleanup(restartedPool.WaitBackground)
-	restarted := newAccountOnboarder(&runtimeAdmin{pool: restartedPool, requests: newRequestRegistry(ctx)}, b.root)
-	if item := restarted.pending[x]; item == nil || !item.reauthAt.Equal(reauthAt) {
-		t.Fatalf("重启后应按文件恢复进队列：%+v", item)
-	}
-
-	// 号池外迁出：包里带着排队状态与今日发送数
-	detached, err := b.admin.detachAccounts(ctx, b.kernel, detachSpec{Epoch: 2, IDs: []string{x}, Target: "n-c"})
-	if err != nil || len(detached.Detached) != 1 {
-		t.Fatalf("号池外迁出 %+v %v", detached, err)
-	}
-	_, registries := bundleFile(t, detached.Detached[0], "account.json")
-	var queued onboardBundleEntry
-	if err := json.Unmarshal(registries.Onboarding, &queued); err != nil || !queued.Pending || !queued.ReauthAt.Equal(reauthAt) {
-		t.Fatalf("包里应带着排队状态：%s %v", registries.Onboarding, err)
-	}
-	var quota quotaUsageBundleEntry
-	if err := json.Unmarshal(registries.QuotaUsage, &quota); err != nil || quota.Count != 7 {
-		t.Fatalf("包里应带着今日发送数：%s %v", registries.QuotaUsage, err)
-	}
-	if _, held := b.admin.onboard.imported[x]; held {
-		t.Fatal("迁出之后排队状态应清掉")
-	}
 }
 
 // TestClusterAttachRequiredWriteFailure 迁入时必须落盘的登记（这里是 403 记录）写不进去：撤销已导入的、在写 epoch 表与改名之前按本机写入

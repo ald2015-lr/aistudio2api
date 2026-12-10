@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -67,7 +68,8 @@ func takeEgressSnapshot(service *trackedService) egressSnapshot {
 	}
 }
 
-// runEgressScript 按脚本依次发请求（直接调用生成服务），返回每个请求之后的出口状态与上游实际发送的结果
+// runEgressScript 按脚本依次发请求（直接调用生成服务），返回每个请求之后的出口状态与上游实际发送的结果。
+// 调用方在 synctest 气泡里，环境用内存管道（见 newOverloadBubbleEnv）
 func runEgressScript(t *testing.T, retry int, pause time.Duration, params overloadParams, setup func(env *overloadEnv)) ([]egressSnapshot, []overloadReply) {
 	t.Helper()
 	ids := make(map[string]int)
@@ -76,7 +78,7 @@ func runEgressScript(t *testing.T, retry int, pause time.Duration, params overlo
 	}
 	reply, sent := scriptedReplies(overloadEgressScript, func(request string) int { return ids[request] })
 	transport := &overloadTransport{reply: reply}
-	env := newOverloadEnv(t, transport, params, retry, pause, switchTestIDs(12)...)
+	env := newOverloadBubbleEnv(t, transport, params, retry, pause, switchTestIDs(12)...)
 	t.Cleanup(env.service.egress.relaxWG.Wait)
 	countJitter(env.service)
 	// 主用模型（排队上限很短）：出口判定成立后的“出口限速”排队计入排队上限，最后一个请求立即以 429 结束，不按 6 次/分钟的限速等下去；
@@ -96,51 +98,54 @@ func runEgressScript(t *testing.T, retry int, pause time.Duration, params overlo
 // TestOverloadEgressUnchanged 同样的成功、裸 429 与过载序列：功能开（生产常量，判定不成立、尝试序列不变）与关时出口判定器逐个请求的状态
 // 完全相同，进入判定的是同一个请求；过载计入其他失败。功能开且刹车改变了尝试数时，每次实际发出的尝试给出口的观测与关闭时同类，总数等于实际发送数
 func TestOverloadEgressUnchanged(t *testing.T) {
-	off, offSent := runEgressScript(t, 0, 0, defaultOverloadParams(), nil)
-	on, onSent := runEgressScript(t, 1, 15*time.Second, defaultOverloadParams(), nil)
-	if !slices.Equal(offSent, onSent) {
-		t.Fatalf("判定不成立时尝试序列应相同：关 %v 开 %v", offSent, onSent)
-	}
-	for index := range off {
-		if off[index] != on[index] {
-			t.Fatalf("第 %d 个请求之后出口状态不同：关 {%s} 开 {%s}", index+1, off[index], on[index])
+	// 冷号首发按太平洋时间额度日计：在气泡里跑，开与关两次运行在同一额度日内（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		off, offSent := runEgressScript(t, 0, 0, defaultOverloadParams(), nil)
+		on, onSent := runEgressScript(t, 1, 15*time.Second, defaultOverloadParams(), nil)
+		if !slices.Equal(offSent, onSent) {
+			t.Fatalf("判定不成立时尝试序列应相同：关 %v 开 %v", offSent, onSent)
 		}
-	}
-	last := off[len(off)-1]
-	if !last.limited || last.other != 7 || last.success != 2 || last.bare != 10 {
-		t.Fatalf("脚本应让出口判定在最后成立、过载计入其他失败：%s", last)
-	}
-	if off[len(off)-2].limited {
-		t.Fatal("出口判定应在最后一个请求才成立")
-	}
-
-	// 刹车改变尝试数：第 2 个请求的第 2 次尝试进行中刹车成立，它在这次过载处停下，之后的请求都被拒绝；每次实际发出的尝试仍按原口径各计一次
-	braked, brakedSent := runEgressScript(t, 1, time.Minute, defaultOverloadParams(), func(env *overloadEnv) {
-		original := env.transport.reply
-		var sends atomic.Int32
-		env.transport.setReply(func(send overloadSend, index int) overloadReply {
-			if send.request == "req-egress-1" && sends.Add(1) == 2 {
-				env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0)
+		for index := range off {
+			if off[index] != on[index] {
+				t.Fatalf("第 %d 个请求之后出口状态不同：关 {%s} 开 {%s}", index+1, off[index], on[index])
 			}
-			return original(send, index)
-		})
-	})
-	if len(brakedSent) != 3 || len(offSent) != 19 {
-		t.Fatalf("刹车应减少发送：开 %d 次（期望 3），关 %d 次（期望 19）", len(brakedSent), len(offSent))
-	}
-	want := egressSnapshot{}
-	for _, kind := range brakedSent {
-		switch kind {
-		case overloadReplySuccess:
-			want.success++
-		case overloadReplyBare:
-			want.bare++
-		default:
-			want.other++
 		}
-	}
-	got := braked[len(braked)-1]
-	if got.success != want.success || got.bare != want.bare || got.other != want.other {
-		t.Fatalf("出口观测 {%s}，期望与实际发送同类同数 {%s}", got, want)
-	}
+		last := off[len(off)-1]
+		if !last.limited || last.other != 7 || last.success != 2 || last.bare != 10 {
+			t.Fatalf("脚本应让出口判定在最后成立、过载计入其他失败：%s", last)
+		}
+		if off[len(off)-2].limited {
+			t.Fatal("出口判定应在最后一个请求才成立")
+		}
+
+		// 刹车改变尝试数：第 2 个请求的第 2 次尝试进行中刹车成立，它在这次过载处停下，之后的请求都被拒绝；每次实际发出的尝试仍按原口径各计一次
+		braked, brakedSent := runEgressScript(t, 1, time.Minute, defaultOverloadParams(), func(env *overloadEnv) {
+			original := env.transport.reply
+			var sends atomic.Int32
+			env.transport.setReply(func(send overloadSend, index int) overloadReply {
+				if send.request == "req-egress-1" && sends.Add(1) == 2 {
+					env.guard.gate.Trip(overloadKeyOf(aistudio.PoolScopeNormal), 0)
+				}
+				return original(send, index)
+			})
+		})
+		if len(brakedSent) != 3 || len(offSent) != 19 {
+			t.Fatalf("刹车应减少发送：开 %d 次（期望 3），关 %d 次（期望 19）", len(brakedSent), len(offSent))
+		}
+		want := egressSnapshot{}
+		for _, kind := range brakedSent {
+			switch kind {
+			case overloadReplySuccess:
+				want.success++
+			case overloadReplyBare:
+				want.bare++
+			default:
+				want.other++
+			}
+		}
+		got := braked[len(braked)-1]
+		if got.success != want.success || got.bare != want.bare || got.other != want.other {
+			t.Fatalf("出口观测 {%s}，期望与实际发送同类同数 {%s}", got, want)
+		}
+	})
 }

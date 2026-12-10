@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -376,74 +377,77 @@ func TestCatalogRestoreAccount(t *testing.T) {
 
 // TestCacheRegistriesRoundTrip 坏号、Drive 与今日发送数：往返相同、过期的不带、包里没有时删除；今日发送数同一额度日取较大的，不是同一天的丢弃
 func TestCacheRegistriesRoundTrip(t *testing.T) {
-	now := time.Now()
-	source := openBadAccountMemory("", nil)
-	source.entries["x@example.com"] = badAccountEntry{Until: now.Add(time.Hour).Unix(), Success: now.Add(-time.Hour).Unix()}
-	source.entries["old@example.com"] = badAccountEntry{Until: now.Add(-time.Hour).Unix()}
-	raw, err := source.exportAccount("x@example.com", now)
-	if err != nil || raw == nil {
-		t.Fatal(err)
-	}
-	if expired, _ := source.exportAccount("old@example.com", now); expired != nil {
-		t.Fatal("过期的坏号不应导出")
-	}
-	target := openBadAccountMemory("", nil)
-	target.streaks["x@example.com"] = 1
-	target.entries["y@example.com"] = badAccountEntry{Until: now.Add(time.Hour).Unix()}
-	if err := target.importAccount("x@example.com", raw, now); err != nil {
-		t.Fatal(err)
-	}
-	if target.entries["x@example.com"] != source.entries["x@example.com"] || target.streaks["x@example.com"] != 0 || !target.bad("y@example.com") {
-		t.Fatalf("坏号往返 %+v", target.entries)
-	}
-	if err := target.importAccount("x@example.com", nil, now); err != nil || target.bad("x@example.com") {
-		t.Fatalf("包里没有时应删除：%v", err)
-	}
+	// 今日发送数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		now := time.Now()
+		source := openBadAccountMemory("", nil)
+		source.entries["x@example.com"] = badAccountEntry{Until: now.Add(time.Hour).Unix(), Success: now.Add(-time.Hour).Unix()}
+		source.entries["old@example.com"] = badAccountEntry{Until: now.Add(-time.Hour).Unix()}
+		raw, err := source.exportAccount("x@example.com", now)
+		if err != nil || raw == nil {
+			t.Fatal(err)
+		}
+		if expired, _ := source.exportAccount("old@example.com", now); expired != nil {
+			t.Fatal("过期的坏号不应导出")
+		}
+		target := openBadAccountMemory("", nil)
+		target.streaks["x@example.com"] = 1
+		target.entries["y@example.com"] = badAccountEntry{Until: now.Add(time.Hour).Unix()}
+		if err := target.importAccount("x@example.com", raw, now); err != nil {
+			t.Fatal(err)
+		}
+		if target.entries["x@example.com"] != source.entries["x@example.com"] || target.streaks["x@example.com"] != 0 || !target.bad("y@example.com") {
+			t.Fatalf("坏号往返 %+v", target.entries)
+		}
+		if err := target.importAccount("x@example.com", nil, now); err != nil || target.bad("x@example.com") {
+			t.Fatalf("包里没有时应删除：%v", err)
+		}
 
-	driveSource := openDriveStateMemory("", nil)
-	driveSource.entries["x@example.com"] = driveStateEntry{State: "a", At: now.Add(-time.Minute).Unix(), Identity: "id-x"}
-	raw, err = driveSource.exportAccount("x@example.com", now)
-	if err != nil || raw == nil {
-		t.Fatal(err)
-	}
-	driveTarget := openDriveStateMemory("", nil)
-	if imported, err := driveTarget.importAccount("x@example.com", raw, now); err != nil || !imported ||
-		driveTarget.entries["x@example.com"] != driveSource.entries["x@example.com"] {
-		t.Fatalf("Drive 往返 %v %v %+v", imported, err, driveTarget.entries)
-	}
-	if imported, err := driveTarget.importAccount("x@example.com", json.RawMessage(`{"s":"a","at":1,"id":"id-x"}`), now); err != nil || imported {
-		t.Fatalf("过期的记录按没有处理：%v %v", imported, err)
-	}
-	if _, has := driveTarget.entries["x@example.com"]; has {
-		t.Fatal("包里的记录过期时应删除本地的")
-	}
+		driveSource := openDriveStateMemory("", nil)
+		driveSource.entries["x@example.com"] = driveStateEntry{State: "a", At: now.Add(-time.Minute).Unix(), Identity: "id-x"}
+		raw, err = driveSource.exportAccount("x@example.com", now)
+		if err != nil || raw == nil {
+			t.Fatal(err)
+		}
+		driveTarget := openDriveStateMemory("", nil)
+		if imported, err := driveTarget.importAccount("x@example.com", raw, now); err != nil || !imported ||
+			driveTarget.entries["x@example.com"] != driveSource.entries["x@example.com"] {
+			t.Fatalf("Drive 往返 %v %v %+v", imported, err, driveTarget.entries)
+		}
+		if imported, err := driveTarget.importAccount("x@example.com", json.RawMessage(`{"s":"a","at":1,"id":"id-x"}`), now); err != nil || imported {
+			t.Fatalf("过期的记录按没有处理：%v %v", imported, err)
+		}
+		if _, has := driveTarget.entries["x@example.com"]; has {
+			t.Fatal("包里的记录过期时应删除本地的")
+		}
 
-	pool, _ := testAccountPool(t, "x@example.com")
-	snapshot := pool.QuotaDayUsage()
-	pool.SeedQuotaDayUsage(snapshot.DayKey, map[string]uint32{"x@example.com": 7})
-	raw, err = exportQuotaUsage(pool, "x@example.com")
-	if err != nil || raw == nil {
-		t.Fatal(err)
-	}
-	if none, _ := exportQuotaUsage(pool, "y@example.com"); none != nil {
-		t.Fatal("今天没有发送过的不应导出")
-	}
-	entry, err := decodeQuotaUsage(raw)
-	if err != nil || entry.Count != 7 || entry.DayKey != snapshot.DayKey {
-		t.Fatalf("今日发送数 %+v %v", entry, err)
-	}
-	peer, _ := testAccountPool(t, "x@example.com")
-	peer.SeedQuotaDayUsage(snapshot.DayKey, map[string]uint32{"x@example.com": 9})
-	seedImportedQuotaUsage(peer, "x@example.com", entry)
-	if count := peer.QuotaDayUsage().Counts["x@example.com"]; count != 9 {
-		t.Fatalf("同一额度日应取较大的：%d", count)
-	}
-	other, _ := testAccountPool(t, "x@example.com")
-	stale := *entry
-	stale.DayKey--
-	if seedImportedQuotaUsage(other, "x@example.com", &stale) || other.QuotaDayUsage().Counts["x@example.com"] != 0 {
-		t.Fatal("不是同一个额度日时应丢弃")
-	}
+		pool, _ := testAccountPool(t, "x@example.com")
+		snapshot := pool.QuotaDayUsage()
+		pool.SeedQuotaDayUsage(snapshot.DayKey, map[string]uint32{"x@example.com": 7})
+		raw, err = exportQuotaUsage(pool, "x@example.com")
+		if err != nil || raw == nil {
+			t.Fatal(err)
+		}
+		if none, _ := exportQuotaUsage(pool, "y@example.com"); none != nil {
+			t.Fatal("今天没有发送过的不应导出")
+		}
+		entry, err := decodeQuotaUsage(raw)
+		if err != nil || entry.Count != 7 || entry.DayKey != snapshot.DayKey {
+			t.Fatalf("今日发送数 %+v %v", entry, err)
+		}
+		peer, _ := testAccountPool(t, "x@example.com")
+		peer.SeedQuotaDayUsage(snapshot.DayKey, map[string]uint32{"x@example.com": 9})
+		seedImportedQuotaUsage(peer, "x@example.com", entry)
+		if count := peer.QuotaDayUsage().Counts["x@example.com"]; count != 9 {
+			t.Fatalf("同一额度日应取较大的：%d", count)
+		}
+		other, _ := testAccountPool(t, "x@example.com")
+		stale := *entry
+		stale.DayKey--
+		if seedImportedQuotaUsage(other, "x@example.com", &stale) || other.QuotaDayUsage().Counts["x@example.com"] != 0 {
+			t.Fatal("不是同一个额度日时应丢弃")
+		}
+	})
 }
 
 // bundleTestAdmin 为导出导入测试的管理器：账户池（ids，登录签名都相同）、各登记表在 dir 下、模型目录缓存在 dir/model-catalogs、
@@ -485,171 +489,174 @@ func bundleTestAdmin(t *testing.T, ids ...string) (*runtimeAdmin, string) {
 // 按种类标记受限、需要登录挂保持、停放的排复核、今日发送数并回、在源端队列里的放进队列；签名对不上的按认证文件更新清除并排队验证；
 // 必须项出错时撤销已写的；迁入失败回滚删掉各登记表里的条目
 func TestAccountRegistriesExportImportApply(t *testing.T) {
-	notes := isolateDisableNotes(t)
-	ids := []string{"x@example.com", "y@example.com", "w@example.com"}
-	source, _ := bundleTestAdmin(t, ids...)
-	identity, ok := source.pool.LoginIdentity("x@example.com")
-	if !ok || identity == "" {
-		t.Fatal("测试账户没有登录签名")
-	}
-	now := time.Now()
-	sourceService := source.service
-	sourceService.permissionDenied.record("x@example.com", bundleTestModel, bundleTestChannel, "The caller does not have permission", identity, now)
-	sourceService.permissionDenied.setLevel("x@example.com", bundleTestModel, bundleTestChannel, 2, now, now.Add(time.Hour))
-	sourceService.orgDisabled.record("x@example.com", "启动", "servicerestricted", identity, aistudio.RestrictionService, now)
-	sourceService.authRequired.accounts["x@example.com"] = &authRequiredEntry{
-		Kind: authKindLogin, Basis: authBasisLoginPage, Evidence: authEvidenceBrowserName, Source: "启动", Identity: identity,
-		FirstAt: now, At: now, Count: 1, ReviewAt: now.Add(time.Hour),
-	}
-	sourceService.authRequired.accounts["y@example.com"] = &authRequiredEntry{
-		Kind: authKindSuspect, Basis: authBasisAPI, Evidence: authEvidenceAPIName, Source: "请求", Identity: identity, FirstAt: now, At: now, Count: 1,
-	}
-	// w：登记时的登录签名与迁入方载入的不同（兜底的签名对账）
-	sourceService.permissionDenied.record("w@example.com", bundleTestModel, bundleTestChannel, "denied", "id-other", now)
-	sourceService.authRequired.accounts["w@example.com"] = &authRequiredEntry{
-		Kind: authKindLogin, Basis: authBasisLoginPage, Evidence: authEvidenceBrowserName, Source: "启动", Identity: "id-other", FirstAt: now, At: now, Count: 1,
-	}
-	notes.notes["x@example.com"] = disableNote{Reason: "管理页停用", At: now.Add(-time.Hour)}
-	source.onboard.records["x@example.com"] = onboardRecord{Result: onboardVerified, At: now.Add(-time.Hour)}
-	source.onboard.pending["y@example.com"] = &onboardPending{queuedAt: now, explicitAt: now.Add(-time.Minute)}
-	source.catalogCache().put("x@example.com", aistudio.CatalogSnapshot{Playground: catalogTestData(t, "alpha")}, now)
-	source.workers.badAccountMemory().entries["x@example.com"] = badAccountEntry{Until: now.Add(time.Hour).Unix()}
-	sourceService.driveStates.entries["x@example.com"] = driveStateEntry{State: "a", At: now.Add(-time.Minute).Unix(), Identity: identity}
-	day := source.pool.QuotaDayUsage().DayKey
-	source.pool.SeedQuotaDayUsage(day, map[string]uint32{"x@example.com": 5})
-
-	packages := make(map[string][]byte)
-	for _, accountID := range ids {
-		entries, err := source.exportAccountRegistries(accountID, now)
-		if err != nil {
-			t.Fatal(err)
+	// 今日发送数按太平洋时间额度日计：在气泡里跑，额度日不随墙钟跨零点（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		notes := isolateDisableNotes(t)
+		ids := []string{"x@example.com", "y@example.com", "w@example.com"}
+		source, _ := bundleTestAdmin(t, ids...)
+		identity, ok := source.pool.LoginIdentity("x@example.com")
+		if !ok || identity == "" {
+			t.Fatal("测试账户没有登录签名")
 		}
-		data, err := encodeAccountRegistries(entries)
-		if err != nil {
-			t.Fatal(err)
+		now := time.Now()
+		sourceService := source.service
+		sourceService.permissionDenied.record("x@example.com", bundleTestModel, bundleTestChannel, "The caller does not have permission", identity, now)
+		sourceService.permissionDenied.setLevel("x@example.com", bundleTestModel, bundleTestChannel, 2, now, now.Add(time.Hour))
+		sourceService.orgDisabled.record("x@example.com", "启动", "servicerestricted", identity, aistudio.RestrictionService, now)
+		sourceService.authRequired.accounts["x@example.com"] = &authRequiredEntry{
+			Kind: authKindLogin, Basis: authBasisLoginPage, Evidence: authEvidenceBrowserName, Source: "启动", Identity: identity,
+			FirstAt: now, At: now, Count: 1, ReviewAt: now.Add(time.Hour),
 		}
-		packages[accountID] = data
-	}
-	if text := string(packages["x@example.com"]); strings.Contains(text, "SAPISID") || strings.Contains(text, `"test"`) {
-		t.Fatalf("登记表里不应出现 Cookie：%s", text)
-	}
-
-	// 迁入方：换一份停用原因；有一个不相干的账户 other 的登记
-	targetNotes := isolateDisableNotes(t)
-	target, _ := bundleTestAdmin(t, append(ids, "other@example.com")...)
-	target.service.permissionDenied.record("other@example.com", bundleTestModel, bundleTestChannel, "other", identity, now)
-	imports := make(map[string]registryImport)
-	for _, accountID := range ids {
-		entries, err := decodeAccountRegistries(packages[accountID])
-		if err != nil {
-			t.Fatal(err)
+		sourceService.authRequired.accounts["y@example.com"] = &authRequiredEntry{
+			Kind: authKindSuspect, Basis: authBasisAPI, Evidence: authEvidenceAPIName, Source: "请求", Identity: identity, FirstAt: now, At: now, Count: 1,
 		}
-		imported, err := target.importAccountRegistries(accountID, entries, now)
-		if err != nil || len(imported.warnings) != 0 {
-			t.Fatalf("%s 导入 %v %v", accountID, err, imported.warnings)
+		// w：登记时的登录签名与迁入方载入的不同（兜底的签名对账）
+		sourceService.permissionDenied.record("w@example.com", bundleTestModel, bundleTestChannel, "denied", "id-other", now)
+		sourceService.authRequired.accounts["w@example.com"] = &authRequiredEntry{
+			Kind: authKindLogin, Basis: authBasisLoginPage, Evidence: authEvidenceBrowserName, Source: "启动", Identity: "id-other", FirstAt: now, At: now, Count: 1,
 		}
-		imports[accountID] = imported
-	}
-	if _, listed := target.service.permissionDenied.identityOf("other@example.com"); !listed {
-		t.Fatal("导入不应动别的账户")
-	}
-	if !targetNotes.manual("x@example.com") || len(target.onboard.pending) != 0 {
-		t.Fatalf("停用原因应在载入之前导入，队列应在进号池之后才放：%v %v", targetNotes.notes, target.onboard.pending)
-	}
+		notes.notes["x@example.com"] = disableNote{Reason: "管理页停用", At: now.Add(-time.Hour)}
+		source.onboard.records["x@example.com"] = onboardRecord{Result: onboardVerified, At: now.Add(-time.Hour)}
+		source.onboard.pending["y@example.com"] = &onboardPending{queuedAt: now, explicitAt: now.Add(-time.Minute)}
+		source.catalogCache().put("x@example.com", aistudio.CatalogSnapshot{Playground: catalogTestData(t, "alpha")}, now)
+		source.workers.badAccountMemory().entries["x@example.com"] = badAccountEntry{Until: now.Add(time.Hour).Unix()}
+		sourceService.driveStates.entries["x@example.com"] = driveStateEntry{State: "a", At: now.Add(-time.Minute).Unix(), Identity: identity}
+		day := source.pool.QuotaDayUsage().DayKey
+		source.pool.SeedQuotaDayUsage(day, map[string]uint32{"x@example.com": 5})
 
-	if !imports["x@example.com"].catalog || !imports["x@example.com"].drive {
-		t.Fatalf("x 的缓存项应导入：%+v", imports["x@example.com"])
-	}
-	// 今日发送数在导入时就并回账户池（进号池之前：载入失败、号池外再迁出时照样随包导出）
-	if count := target.pool.QuotaDayUsage().Counts["x@example.com"]; count != 5 {
-		t.Fatalf("今日发送数应在导入时并回：%d", count)
-	}
-	// 测试账户池里的账户已经同步过目录（启动恢复同样不覆盖），按账户恢复目录见 TestCatalogRestoreAccount。迁入方在源端判定之后才启动：
-	// 需要登录的原因按“重启前已判定”显示（与管理页的标记、一键解除的范围同一个判断，相反的情形见 TestClusterMigrationRoundTrip）
-	target.service.authRestoreAt = now.Add(time.Second)
-	applied := target.applyImportedAccount("x@example.com", imports["x@example.com"], now)
-	if applied.Levels != 1 || applied.Relogin {
-		t.Fatalf("x 施加的结果 %+v", applied)
-	}
-	key := forbiddenModelKey{accountID: "x@example.com", scope: aistudio.ChannelCooldownScope(bundleTestChannel, bundleTestModel)}
-	target.service.forbidden.mu.Lock()
-	strike := target.service.forbidden.models[key]
-	target.service.forbidden.mu.Unlock()
-	if strike.level != 2 {
-		t.Fatalf("403 档位应种回：%+v", strike)
-	}
-	status := testStatus(t, target.pool, "x@example.com")
-	if status.State != aistudio.AccountOrgDisabled || status.Restriction != aistudio.RestrictionService {
-		t.Fatalf("应按种类恢复受限：%+v", status)
-	}
-	if count := target.pool.QuotaDayUsage().Counts["x@example.com"]; count != 5 {
-		t.Fatalf("今日发送数应并回：%d", count)
-	}
-	if target.onboard.records["x@example.com"].Result != onboardVerified {
-		t.Fatal("处理记录应迁入")
-	}
+		packages := make(map[string][]byte)
+		for _, accountID := range ids {
+			entries, err := source.exportAccountRegistries(accountID, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := encodeAccountRegistries(entries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			packages[accountID] = data
+		}
+		if text := string(packages["x@example.com"]); strings.Contains(text, "SAPISID") || strings.Contains(text, `"test"`) {
+			t.Fatalf("登记表里不应出现 Cookie：%s", text)
+		}
 
-	if applied := target.applyImportedAccount("y@example.com", imports["y@example.com"], now); applied.Relogin {
-		t.Fatalf("y 不应按换了登录处理：%+v", applied)
-	}
-	if entry, _ := target.service.authRequired.entryOf("y@example.com"); !entry.ReviewAt.After(now) {
-		t.Fatalf("停放的疑似应排复核：%+v", entry)
-	}
-	if parked := target.service.workers.parked.Load(); parked == nil || (*parked)["y@example.com"].basis != authBasisAPI {
-		t.Fatal("停放集合应包含 y")
-	}
-	if item := target.onboard.pending["y@example.com"]; item == nil || item.explicitAt.IsZero() {
-		t.Fatalf("在源端队列里的应放进队列：%+v", item)
-	}
+		// 迁入方：换一份停用原因；有一个不相干的账户 other 的登记
+		targetNotes := isolateDisableNotes(t)
+		target, _ := bundleTestAdmin(t, append(ids, "other@example.com")...)
+		target.service.permissionDenied.record("other@example.com", bundleTestModel, bundleTestChannel, "other", identity, now)
+		imports := make(map[string]registryImport)
+		for _, accountID := range ids {
+			entries, err := decodeAccountRegistries(packages[accountID])
+			if err != nil {
+				t.Fatal(err)
+			}
+			imported, err := target.importAccountRegistries(accountID, entries, now)
+			if err != nil || len(imported.warnings) != 0 {
+				t.Fatalf("%s 导入 %v %v", accountID, err, imported.warnings)
+			}
+			imports[accountID] = imported
+		}
+		if _, listed := target.service.permissionDenied.identityOf("other@example.com"); !listed {
+			t.Fatal("导入不应动别的账户")
+		}
+		if !targetNotes.manual("x@example.com") || len(target.onboard.pending) != 0 {
+			t.Fatalf("停用原因应在载入之前导入，队列应在进号池之后才放：%v %v", targetNotes.notes, target.onboard.pending)
+		}
 
-	appliedW := target.applyImportedAccount("w@example.com", imports["w@example.com"], now)
-	if !appliedW.Relogin {
-		t.Fatal("w 的登记签名对不上，应按认证文件更新处理")
-	}
-	if _, listed := target.service.permissionDenied.identityOf("w@example.com"); listed || target.service.authRequired.has("w@example.com") {
-		t.Fatal("签名对不上的登记应清除")
-	}
-	if status := testStatus(t, target.pool, "w@example.com"); status.State == aistudio.AccountAuthRequired {
-		t.Fatalf("签名对不上的需要登录记录不应挂保持：%+v", status)
-	}
+		if !imports["x@example.com"].catalog || !imports["x@example.com"].drive {
+			t.Fatalf("x 的缓存项应导入：%+v", imports["x@example.com"])
+		}
+		// 今日发送数在导入时就并回账户池（进号池之前：载入失败、号池外再迁出时照样随包导出）
+		if count := target.pool.QuotaDayUsage().Counts["x@example.com"]; count != 5 {
+			t.Fatalf("今日发送数应在导入时并回：%d", count)
+		}
+		// 测试账户池里的账户已经同步过目录（启动恢复同样不覆盖），按账户恢复目录见 TestCatalogRestoreAccount。迁入方在源端判定之后才启动：
+		// 需要登录的原因按“重启前已判定”显示（与管理页的标记、一键解除的范围同一个判断，相反的情形见 TestClusterMigrationRoundTrip）
+		target.service.authRestoreAt = now.Add(time.Second)
+		applied := target.applyImportedAccount("x@example.com", imports["x@example.com"], now)
+		if applied.Levels != 1 || applied.Relogin {
+			t.Fatalf("x 施加的结果 %+v", applied)
+		}
+		key := forbiddenModelKey{accountID: "x@example.com", scope: aistudio.ChannelCooldownScope(bundleTestChannel, bundleTestModel)}
+		target.service.forbidden.mu.Lock()
+		strike := target.service.forbidden.models[key]
+		target.service.forbidden.mu.Unlock()
+		if strike.level != 2 {
+			t.Fatalf("403 档位应种回：%+v", strike)
+		}
+		status := testStatus(t, target.pool, "x@example.com")
+		if status.State != aistudio.AccountOrgDisabled || status.Restriction != aistudio.RestrictionService {
+			t.Fatalf("应按种类恢复受限：%+v", status)
+		}
+		if count := target.pool.QuotaDayUsage().Counts["x@example.com"]; count != 5 {
+			t.Fatalf("今日发送数应并回：%d", count)
+		}
+		if target.onboard.records["x@example.com"].Result != onboardVerified {
+			t.Fatal("处理记录应迁入")
+		}
 
-	// x 的需要重新登录：账户受限时保持记下，不改受限状态；把受限清掉后推导为需要登录（原因写“重启前已判定”）
-	target.service.forgetOrgDisabled("x@example.com", "测试")
-	if status := testStatus(t, target.pool, "x@example.com"); status.State != aistudio.AccountAuthRequired || !strings.Contains(status.Message, "重启前已判定") {
-		t.Fatalf("需要重新登录应挂保持：%+v", status)
-	}
+		if applied := target.applyImportedAccount("y@example.com", imports["y@example.com"], now); applied.Relogin {
+			t.Fatalf("y 不应按换了登录处理：%+v", applied)
+		}
+		if entry, _ := target.service.authRequired.entryOf("y@example.com"); !entry.ReviewAt.After(now) {
+			t.Fatalf("停放的疑似应排复核：%+v", entry)
+		}
+		if parked := target.service.workers.parked.Load(); parked == nil || (*parked)["y@example.com"].basis != authBasisAPI {
+			t.Fatal("停放集合应包含 y")
+		}
+		if item := target.onboard.pending["y@example.com"]; item == nil || item.explicitAt.IsZero() {
+			t.Fatalf("在源端队列里的应放进队列：%+v", item)
+		}
 
-	// 回滚：各登记表里 x 的条目都删掉
-	target.dropAccountRegistries("x@example.com")
-	if target.service.authRequired.has("x@example.com") || targetNotes.manual("x@example.com") {
-		t.Fatal("回滚应删除需要登录记录与停用原因")
-	}
-	if _, has := target.onboard.records["x@example.com"]; has {
-		t.Fatal("回滚应删除处理记录")
-	}
-	if _, has := target.catalogCache().entryOf("x@example.com"); has {
-		t.Fatal("回滚应删除模型目录条目")
-	}
-	if target.workers.badAccountMemory().bad("x@example.com") {
-		t.Fatal("回滚应删除坏号记忆")
-	}
+		appliedW := target.applyImportedAccount("w@example.com", imports["w@example.com"], now)
+		if !appliedW.Relogin {
+			t.Fatal("w 的登记签名对不上，应按认证文件更新处理")
+		}
+		if _, listed := target.service.permissionDenied.identityOf("w@example.com"); listed || target.service.authRequired.has("w@example.com") {
+			t.Fatal("签名对不上的登记应清除")
+		}
+		if status := testStatus(t, target.pool, "w@example.com"); status.State == aistudio.AccountAuthRequired {
+			t.Fatalf("签名对不上的需要登录记录不应挂保持：%+v", status)
+		}
 
-	// 必须项出错：撤销这次已写进去的（403 已写、组织停用解析失败）
-	broken := accountRegistries{
-		Version: accountRegistriesVersion, PermissionDenied: json.RawMessage(packagesField(t, packages["x@example.com"], "permission_denied")),
-		OrgDisabled: json.RawMessage(`[`),
-	}
-	var importErr *registryImportError
-	if _, err := target.importAccountRegistries("x@example.com", broken, now); !errors.As(err, &importErr) || importErr.Registry != "org_disabled" {
-		t.Fatalf("必须项出错 %v", err)
-	}
-	if _, listed := target.service.permissionDenied.identityOf("x@example.com"); listed {
-		t.Fatal("出错时应撤销已写的 403 登记")
-	}
-	if _, err := target.importAccountRegistries("x@example.com", accountRegistries{Version: 9}, now); !errors.As(err, &importErr) ||
-		!errors.Is(err, errRegistriesVersion) {
-		t.Fatalf("版本不符 %v", err)
-	}
+		// x 的需要重新登录：账户受限时保持记下，不改受限状态；把受限清掉后推导为需要登录（原因写“重启前已判定”）
+		target.service.forgetOrgDisabled("x@example.com", "测试")
+		if status := testStatus(t, target.pool, "x@example.com"); status.State != aistudio.AccountAuthRequired || !strings.Contains(status.Message, "重启前已判定") {
+			t.Fatalf("需要重新登录应挂保持：%+v", status)
+		}
+
+		// 回滚：各登记表里 x 的条目都删掉
+		target.dropAccountRegistries("x@example.com")
+		if target.service.authRequired.has("x@example.com") || targetNotes.manual("x@example.com") {
+			t.Fatal("回滚应删除需要登录记录与停用原因")
+		}
+		if _, has := target.onboard.records["x@example.com"]; has {
+			t.Fatal("回滚应删除处理记录")
+		}
+		if _, has := target.catalogCache().entryOf("x@example.com"); has {
+			t.Fatal("回滚应删除模型目录条目")
+		}
+		if target.workers.badAccountMemory().bad("x@example.com") {
+			t.Fatal("回滚应删除坏号记忆")
+		}
+
+		// 必须项出错：撤销这次已写进去的（403 已写、组织停用解析失败）
+		broken := accountRegistries{
+			Version: accountRegistriesVersion, PermissionDenied: json.RawMessage(packagesField(t, packages["x@example.com"], "permission_denied")),
+			OrgDisabled: json.RawMessage(`[`),
+		}
+		var importErr *registryImportError
+		if _, err := target.importAccountRegistries("x@example.com", broken, now); !errors.As(err, &importErr) || importErr.Registry != "org_disabled" {
+			t.Fatalf("必须项出错 %v", err)
+		}
+		if _, listed := target.service.permissionDenied.identityOf("x@example.com"); listed {
+			t.Fatal("出错时应撤销已写的 403 登记")
+		}
+		if _, err := target.importAccountRegistries("x@example.com", accountRegistries{Version: 9}, now); !errors.As(err, &importErr) ||
+			!errors.Is(err, errRegistriesVersion) {
+			t.Fatalf("版本不符 %v", err)
+		}
+	})
 }
 
 // packagesField 取 registries.json 里某一项的原文

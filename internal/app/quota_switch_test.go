@@ -282,7 +282,8 @@ func TestNormalQuotaPrimaryModelSameLimits(t *testing.T) {
 // 出口限速生效（令牌桶已错开重试）时不等待。
 // “默认等待”子测试在 synctest 气泡里按假时钟走：截到排队预算剩余的等待正好是 50ms。原先按墙钟只要求不超过 500ms，记下 startedAt
 // 之后一次超过 500ms 的调度或 GC 停顿就会失败（预算剩余已不到 0，不再等待，用时就是停顿本身）。其余 3 个子测试的换号前等待
-// 不实际等待（countJitter），只断言次数，没有时间窗口，留在气泡外
+// 不实际等待（countJitter），只断言次数，同样在气泡里：裸限流的冷却截到太平洋时间次日零点，按墙钟跑时恰好跨过零点，
+// 冷却截到刚过去的零点，换号前等待的次数随之改变（见 requireBubbleQuotaDay）
 func TestNormalQuotaJitterBeforeSecondRateSwitch(t *testing.T) {
 	accounts := switchTestIDs(6)
 	for _, test := range []struct {
@@ -301,20 +302,22 @@ func TestNormalQuotaJitterBeforeSecondRateSwitch(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			upstream := newSwitchUpstream().failAll(bareRateFailure, accounts...)
-			service, _ := primaryBusyService(t, upstream, accounts...)
-			jitter := countJitter(service)
-			if test.prepare != nil {
-				test.prepare(service)
-			}
-			_, err, _ := runScopedPrimaryRequest(t, service, aistudio.PoolScopeNormal, "req-normal-jitter", "")
-			expectQuotaError(t, err)
-			if calls := upstream.called(); len(calls) != normalRateLimitSwitchLimit+1 {
-				t.Fatalf("上游调用 = %v，期望 %d 次", calls, normalRateLimitSwitchLimit+1)
-			}
-			if got := jitter.Load(); got != test.want {
-				t.Fatalf("换号前等待 %d 次，期望 %d 次", got, test.want)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				upstream := newSwitchUpstream().failAll(bareRateFailure, accounts...)
+				service, _ := primaryBusyService(t, upstream, accounts...)
+				jitter := countJitter(service)
+				if test.prepare != nil {
+					test.prepare(service)
+				}
+				_, err, _ := runScopedPrimaryRequest(t, service, aistudio.PoolScopeNormal, "req-normal-jitter", "")
+				expectQuotaError(t, err)
+				if calls := upstream.called(); len(calls) != normalRateLimitSwitchLimit+1 {
+					t.Fatalf("上游调用 = %v，期望 %d 次", calls, normalRateLimitSwitchLimit+1)
+				}
+				if got := jitter.Load(); got != test.want {
+					t.Fatalf("换号前等待 %d 次，期望 %d 次", got, test.want)
+				}
+			})
 		})
 	}
 	t.Run("默认等待 300–800ms", func(t *testing.T) {
@@ -688,23 +691,26 @@ func TestEgressOtherFailureExclusions(t *testing.T) {
 
 // TestNormalQuotaPinnedKeepsRPCError 指定账号的请求只能用这个账号：额度 429 不计数，按上游原错误结束
 func TestNormalQuotaPinnedKeepsRPCError(t *testing.T) {
-	accounts := switchTestIDs(3)
-	for _, failure := range []func() error{bareRateFailure, dailyQuotaFailure} {
-		upstream := newSwitchUpstream().failAll(failure, accounts...)
-		service, _ := primaryBusyService(t, upstream, accounts...)
-		_, err, _ := runModelRequest(t, service, "req-pinned-quota", accounts[0], testRuntimeModel)
-		var quota *aistudio.PrimaryQuotaError
-		var rpcError *aistudio.RPCError
-		if errors.As(err, &quota) || !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
-			t.Fatalf("err=%v，期望按上游 429 原错误结束", err)
+	// 每日限额与连续限流的冷却都截到太平洋时间次日零点：在气泡里跑，冷却不会因墙钟恰好跨过零点而立即到期（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		accounts := switchTestIDs(3)
+		for _, failure := range []func() error{bareRateFailure, dailyQuotaFailure} {
+			upstream := newSwitchUpstream().failAll(failure, accounts...)
+			service, _ := primaryBusyService(t, upstream, accounts...)
+			_, err, _ := runModelRequest(t, service, "req-pinned-quota", accounts[0], testRuntimeModel)
+			var quota *aistudio.PrimaryQuotaError
+			var rpcError *aistudio.RPCError
+			if errors.As(err, &quota) || !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
+				t.Fatalf("err=%v，期望按上游 429 原错误结束", err)
+			}
+			if calls := upstream.accounts(); !slices.Equal(calls, []string{accounts[0]}) {
+				t.Fatalf("上游调用 = %v，期望只用指定账号", calls)
+			}
 		}
-		if calls := upstream.accounts(); !slices.Equal(calls, []string{accounts[0]}) {
-			t.Fatalf("上游调用 = %v，期望只用指定账号", calls)
+		if policy := (&trackedService{}).quotaPolicyFor(nil, false); policy.counted || policy.ultra {
+			t.Fatalf("指定账号的请求不应计数：%+v", policy)
 		}
-	}
-	if policy := (&trackedService{}).quotaPolicyFor(nil, false); policy.counted || policy.ultra {
-		t.Fatalf("指定账号的请求不应计数：%+v", policy)
-	}
+	})
 }
 
 // TestNormalQuotaClassOf 普通策略的额度失败分类：裸限流不论写入后的冷却多长都是限流类；每日限额、剩余很长的 RetryInfo 为每日类；

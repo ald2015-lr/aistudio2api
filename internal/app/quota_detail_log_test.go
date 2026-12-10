@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -31,88 +32,91 @@ func unparsedDetailLine(message string) string {
 // 同一种详情（类型 + 文案）不论哪个账号 10 分钟只写一条；不同文案各写一条，冷却写入或未写入、已输出内容后与附件上传阶段都写；
 // 不写包装错误里的密钥；解析出指标的样本不写，只解析出 quota_id、没有指标（冷却日志带“详情类型=”）的照样写
 func TestUnparsedQuotaDetailLogged(t *testing.T) {
-	manager, pool, requests := partitionTestManager(t, []string{partitionNormalA, partitionNormalB}, nil, 2, 2, 0, 1)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	service := retireTestService(ctx, manager, pool, requests)
-	acquire := func(accountID string) *aistudio.AccountLease {
-		t.Helper()
-		lease, err := pool.AcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID, ModelID: testRuntimeModel})
-		if err != nil {
-			t.Fatal(err)
+	// 每日限额冷却到太平洋时间次日零点：在气泡里跑，算出的冷却期限不会因墙钟恰好跨过零点而在写入时已过去（见 requireBubbleQuotaDay）
+	synctest.Test(t, func(t *testing.T) {
+		manager, pool, requests := partitionTestManager(t, []string{partitionNormalA, partitionNormalB}, nil, 2, 2, 0, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		service := retireTestService(ctx, manager, pool, requests)
+		acquire := func(accountID string) *aistudio.AccountLease {
+			t.Helper()
+			lease, err := pool.AcquireFor(ctx, aistudio.AccountSelection{AccountID: accountID, ModelID: testRuntimeModel})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = lease.Release() })
+			return lease
 		}
-		t.Cleanup(func() { _ = lease.Release() })
-		return lease
-	}
-	leaseA, leaseB := acquire(partitionNormalA), acquire(partitionNormalB)
-	apply := func(lease *aistudio.AccountLease, accountID string, err error, note string, escalate bool, fromGeneration bool) aistudio.QuotaCooldown {
-		t.Helper()
-		cooldown, ok, stateErr := service.applyQuotaCooldown(lease, accountID, testRuntimeModel, err, note, aistudio.PoolScopeNormal, escalate, fromGeneration)
-		if !ok || stateErr != nil {
-			t.Fatalf("应识别为额度错误：ok=%t err=%v", ok, stateErr)
+		leaseA, leaseB := acquire(partitionNormalA), acquire(partitionNormalB)
+		apply := func(lease *aistudio.AccountLease, accountID string, err error, note string, escalate bool, fromGeneration bool) aistudio.QuotaCooldown {
+			t.Helper()
+			cooldown, ok, stateErr := service.applyQuotaCooldown(lease, accountID, testRuntimeModel, err, note, aistudio.PoolScopeNormal, escalate, fromGeneration)
+			if !ok || stateErr != nil {
+				t.Fatalf("应识别为额度错误：ok=%t err=%v", ok, stateErr)
+			}
+			return cooldown
 		}
-		return cooldown
-	}
 
-	// 裸 “Quota exceeded”：逐级冷却第 1 档，冷却日志之后紧跟一行未识别详情
-	if cooldown := apply(leaseA, partitionNormalA, unparsedQuotaError("Quota exceeded"), "", true, true); cooldown.Kind != aistudio.RateLimitKind {
-		t.Fatalf("分类不应受影响：%+v", cooldown)
-	}
-	messages := serviceLogMessages(requests)
-	cooled := slices.IndexFunc(messages, func(message string) bool { return strings.HasPrefix(message, "账号冷却 | 类型=限流") })
-	unparsed := slices.Index(messages, unparsedDetailLine("Quota exceeded"))
-	if cooled < 0 || unparsed != cooled+1 || countSourceLogs(requests, partitionNormalA, unparsedDetailLine("Quota exceeded")) != 1 {
-		t.Fatalf("冷却日志之后应在账号名下紧跟一行未识别详情，日志 = %v", messages)
-	}
-	// 不同文案各写一条：B 已输出内容后的每日限额（冷却写入），A 附件上传阶段的 429（租约早于已写回的结果，冷却未写入）
-	daily := "You exceeded your current quota, please check your plan and billing details."
-	if cooldown := apply(leaseB, partitionNormalB, unparsedQuotaError(daily), "已输出内容后", false, true); cooldown.Kind != aistudio.DailyQuotaKind {
-		t.Fatalf("应按每日限额冷却：%+v", cooldown)
-	}
-	apply(leaseA, partitionNormalA, unparsedQuotaError("Quota exceeded for upload"), "", true, false)
-	if !hasLogContaining(requests, "账号冷却 | 类型=每日限额", "已输出内容后") ||
-		!hasLogContaining(requests, "账号冷却未写入 | 类型=限流", "原因=同账号取得租约更晚的请求已写回结果") {
-		t.Fatalf("应有一行写入的每日限额与一行未写入的附件上传 429，日志 = %v", serviceLogMessages(requests))
-	}
-	for source, message := range map[string]string{partitionNormalB: daily, partitionNormalA: "Quota exceeded for upload"} {
-		if got := countSourceLogs(requests, source, unparsedDetailLine(message)); got != 1 {
-			t.Fatalf("%s 的文案 %q 应写一条，实际 %d 条，日志 = %v", source, message, got, serviceLogMessages(requests))
+		// 裸 “Quota exceeded”：逐级冷却第 1 档，冷却日志之后紧跟一行未识别详情
+		if cooldown := apply(leaseA, partitionNormalA, unparsedQuotaError("Quota exceeded"), "", true, true); cooldown.Kind != aistudio.RateLimitKind {
+			t.Fatalf("分类不应受影响：%+v", cooldown)
 		}
-	}
-	// 同一种详情换个账号再来一次（冷却未写入）：10 分钟内不再写
-	apply(leaseB, partitionNormalB, unparsedQuotaError("Quota exceeded"), "", true, true)
-	if got := countSourceLogs(requests, "", unparsedDetailLine("Quota exceeded")); got != 1 {
-		t.Fatalf("同一种详情 10 分钟只应写一条，实际 %d 条，日志 = %v", got, serviceLogMessages(requests))
-	}
-	if got := countSourceLogs(requests, "", "额度 429 详情未识别"); got != 3 {
-		t.Fatalf("共应写 3 条，实际 %d 条", got)
-	}
-	if countSourceLogs(requests, "", "sk-unparsed-secret") != 0 {
-		t.Fatalf("日志不应写出包装错误里的密钥，日志 = %v", serviceLogMessages(requests))
-	}
+		messages := serviceLogMessages(requests)
+		cooled := slices.IndexFunc(messages, func(message string) bool { return strings.HasPrefix(message, "账号冷却 | 类型=限流") })
+		unparsed := slices.Index(messages, unparsedDetailLine("Quota exceeded"))
+		if cooled < 0 || unparsed != cooled+1 || countSourceLogs(requests, partitionNormalA, unparsedDetailLine("Quota exceeded")) != 1 {
+			t.Fatalf("冷却日志之后应在账号名下紧跟一行未识别详情，日志 = %v", messages)
+		}
+		// 不同文案各写一条：B 已输出内容后的每日限额（冷却写入），A 附件上传阶段的 429（租约早于已写回的结果，冷却未写入）
+		daily := "You exceeded your current quota, please check your plan and billing details."
+		if cooldown := apply(leaseB, partitionNormalB, unparsedQuotaError(daily), "已输出内容后", false, true); cooldown.Kind != aistudio.DailyQuotaKind {
+			t.Fatalf("应按每日限额冷却：%+v", cooldown)
+		}
+		apply(leaseA, partitionNormalA, unparsedQuotaError("Quota exceeded for upload"), "", true, false)
+		if !hasLogContaining(requests, "账号冷却 | 类型=每日限额", "已输出内容后") ||
+			!hasLogContaining(requests, "账号冷却未写入 | 类型=限流", "原因=同账号取得租约更晚的请求已写回结果") {
+			t.Fatalf("应有一行写入的每日限额与一行未写入的附件上传 429，日志 = %v", serviceLogMessages(requests))
+		}
+		for source, message := range map[string]string{partitionNormalB: daily, partitionNormalA: "Quota exceeded for upload"} {
+			if got := countSourceLogs(requests, source, unparsedDetailLine(message)); got != 1 {
+				t.Fatalf("%s 的文案 %q 应写一条，实际 %d 条，日志 = %v", source, message, got, serviceLogMessages(requests))
+			}
+		}
+		// 同一种详情换个账号再来一次（冷却未写入）：10 分钟内不再写
+		apply(leaseB, partitionNormalB, unparsedQuotaError("Quota exceeded"), "", true, true)
+		if got := countSourceLogs(requests, "", unparsedDetailLine("Quota exceeded")); got != 1 {
+			t.Fatalf("同一种详情 10 分钟只应写一条，实际 %d 条，日志 = %v", got, serviceLogMessages(requests))
+		}
+		if got := countSourceLogs(requests, "", "额度 429 详情未识别"); got != 3 {
+			t.Fatalf("共应写 3 条，实际 %d 条", got)
+		}
+		if countSourceLogs(requests, "", "sk-unparsed-secret") != 0 {
+			t.Fatalf("日志不应写出包装错误里的密钥，日志 = %v", serviceLogMessages(requests))
+		}
 
-	// 解析出指标的样本（C）没有原文，不写
-	apply(leaseB, partitionNormalB, paidUsageLimitError("GenerateContent"), "", true, true)
-	if got := countSourceLogs(requests, "", "额度 429 详情未识别"); got != 3 {
-		t.Fatalf("解析出指标时不应写，实际 %d 条", got)
-	}
-	// 违规项只有 quota_id：分类与线上那一行一样（限流、没有指标，冷却日志带“详情类型=”），同样写原文
-	quotaIDValue := "[" + strings.Repeat("null,", 28) + `[[[null,null,null,null,"GenerateRequestsPerProjectPerUserPerModel"]]]]`
-	quotaIDOnly := aistudio.DecodeRPCError("GenerateContent", http.StatusTooManyRequests, []byte(
-		`[8,"Quota exceeded for quota id",[["type.googleapis.com/`+unparsedDetailTypeName+`",`+quotaIDValue+`]]]`))
-	if cooldown := apply(leaseB, partitionNormalB, quotaIDOnly, "", true, true); cooldown.Kind != aistudio.RateLimitKind || cooldown.Metric != "" {
-		t.Fatalf("应按没有指标的限流冷却：%+v", cooldown)
-	}
-	quotaIDLine := "额度 429 详情未识别 | 类型=" + unparsedDetailTypeName + " | 文案=Quota exceeded for quota id | 原文=" + quotaIDValue + " | 请把这一行发给开发者"
-	if !hasLogContaining(requests, "类型=限流", "详情类型="+unparsedDetailTypeName) || countSourceLogs(requests, partitionNormalB, quotaIDLine) != 1 {
-		t.Fatalf("只有 quota_id 时冷却日志应带详情类型、并写一行原文，日志 = %v", serviceLogMessages(requests))
-	}
-	// 不是额度错误、没有 RPCError 时不写，也不 panic
-	service.logUnparsedQuotaDetail(partitionNormalA, nil)
-	service.logUnparsedQuotaDetail(partitionNormalA, fmt.Errorf("其他错误"))
-	if got := countSourceLogs(requests, "", "额度 429 详情未识别"); got != 4 {
-		t.Fatalf("没有原文时不应写，实际 %d 条", got)
-	}
+		// 解析出指标的样本（C）没有原文，不写
+		apply(leaseB, partitionNormalB, paidUsageLimitError("GenerateContent"), "", true, true)
+		if got := countSourceLogs(requests, "", "额度 429 详情未识别"); got != 3 {
+			t.Fatalf("解析出指标时不应写，实际 %d 条", got)
+		}
+		// 违规项只有 quota_id：分类与线上那一行一样（限流、没有指标，冷却日志带“详情类型=”），同样写原文
+		quotaIDValue := "[" + strings.Repeat("null,", 28) + `[[[null,null,null,null,"GenerateRequestsPerProjectPerUserPerModel"]]]]`
+		quotaIDOnly := aistudio.DecodeRPCError("GenerateContent", http.StatusTooManyRequests, []byte(
+			`[8,"Quota exceeded for quota id",[["type.googleapis.com/`+unparsedDetailTypeName+`",`+quotaIDValue+`]]]`))
+		if cooldown := apply(leaseB, partitionNormalB, quotaIDOnly, "", true, true); cooldown.Kind != aistudio.RateLimitKind || cooldown.Metric != "" {
+			t.Fatalf("应按没有指标的限流冷却：%+v", cooldown)
+		}
+		quotaIDLine := "额度 429 详情未识别 | 类型=" + unparsedDetailTypeName + " | 文案=Quota exceeded for quota id | 原文=" + quotaIDValue + " | 请把这一行发给开发者"
+		if !hasLogContaining(requests, "类型=限流", "详情类型="+unparsedDetailTypeName) || countSourceLogs(requests, partitionNormalB, quotaIDLine) != 1 {
+			t.Fatalf("只有 quota_id 时冷却日志应带详情类型、并写一行原文，日志 = %v", serviceLogMessages(requests))
+		}
+		// 不是额度错误、没有 RPCError 时不写，也不 panic
+		service.logUnparsedQuotaDetail(partitionNormalA, nil)
+		service.logUnparsedQuotaDetail(partitionNormalA, fmt.Errorf("其他错误"))
+		if got := countSourceLogs(requests, "", "额度 429 详情未识别"); got != 4 {
+			t.Fatalf("没有原文时不应写，实际 %d 条", got)
+		}
+	})
 }
 
 // TestUnparsedQuotaDetailDigitsIgnored 去重的键不计文案里的连续数字：只差 project_number、retry in 时长的文案算同一种，
