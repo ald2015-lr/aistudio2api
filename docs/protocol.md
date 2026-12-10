@@ -449,6 +449,8 @@ system instruction：
 | 14 | 15 | 用户 Cloud API key，免费网页链保持 `null` |
 | 16 | 17 | 官网自动续写的续写 token（只在续写轮，根数组共 17 项） |
 
+根数组末尾没有值的项不发送（与官网的 JSPB 序列化一致，原项目 Mag1cFall/AIStudio2API v0.3.18），至少保留到 field 5：Worker 把 fresh WAA proof 写进这一项（`ProofField` 5，根数组不到 5 项时 Worker 拒绝准备）。普通请求以 field 11 的 `1` 结尾（共 11 项），同时使用内置工具与函数调用时以 field 14 结尾，官网自动续写的续写轮以 field 17 结尾，这些都不受影响；官网自动续写的第一轮省略 field 11，原先后面跟着一串 `null`、仍是 11 项，现在截到最后一项有值的字段：带工具（函数声明或内置工具，field 7）时到 field 7，只有系统提示时到 field 6，都没有时到 field 5。中间没有值的项照旧写 `null`，字段、取值与顺序都不变。`tool_choice` 为 `none`（tools 为空）时 field 7 同样留空。CountTokens 与 Build 通道有自己的编码，不受影响。
+
 safety settings：
 
 ```json
@@ -483,6 +485,8 @@ generation config 字段：
 | 31 | 32 | transcription config |
 | 45 | 46 | 官网自动续写开启为 `1`（只在按官网自动续写编码时，generation config 补到 46 项） |
 
+generation config 末尾没有值的项同样不发送（原项目 v0.3.18）：数组以最后一项有值的字段结尾。按上表各字段的位置，只有第 14 项留空（见下文）、后面又没有思考、输出模态、语音、媒体分辨率、seed、画图与转写配置时末尾才有空项，这时数组到前面最后一项有值的字段为止（通常是 field 4 的 max output，如 `[null,null,null,8192]`）；其余请求原本就以有值的一项结尾，不受影响。只去掉 `null`：客户端有意发送的 0、空串与空数组照常发送，例如不带能力码 18 的模型收到 temperature 0（没有 top_p、top_k）时为 `[null,null,null,8192,0]`，seed 0 照旧是第 19 项。按官网自动续写编码时照旧补到 46 项、以 field 46 结尾。Build 通道从同一份 generation config 按下标取值，下标超出数组时按没有值处理，请求体不变。
+
 生成参数校验：
 
 | 参数 | 默认来源 | 有效值 |
@@ -509,7 +513,7 @@ response modalities：
 | image + text | `[2,1]` | 显式组合请求 |
 | audio | `[3]` | speech / music route |
 
-generation config 第 14 项按原项目 Mag1cFall/AIStudio2API v0.3.17 照官网对齐（原先一律写 `1`）：目录明确不带能力码 18 的模型、以及请求音频输出（TTS 等）时留空，数组长度不变；图片、图片加文本输出照常写 `1`。Playground 生成总是先取到账户目录里的模型条目（目录没载入时先载入，目录里没有这个模型时报模型不存在、不发请求），所以实际发送时都按目录的能力码判断；不带目录信息的默认值（只在测试与 Build 的参数校验里出现）按带能力码 18 处理，与原先一样写 `1`（音频输出时同样留空）。这一判断只在生成时由能力码推出，不写进目录写盘缓存的内容键。
+generation config 第 14 项按原项目 Mag1cFall/AIStudio2API v0.3.17 照官网对齐（原先一律写 `1`）：目录明确不带能力码 18 的模型、以及请求音频输出（TTS 等）时留空；图片、图片加文本输出照常写 `1`。留空后它就是末尾的空项时连同前面的空项不发送（见上文 generation config 末尾一段，v0.3.19 评估的 T1，12-10 起；原先留空但数组长度不变，末尾多出一串 `null`）。Playground 生成总是先取到账户目录里的模型条目（目录没载入时先载入，目录里没有这个模型时报模型不存在、不发请求），所以实际发送时都按目录的能力码判断；不带目录信息的默认值（只在测试与 Build 的参数校验里出现）按带能力码 18 处理，与原先一样写 `1`（音频输出时同样留空）。这一判断只在生成时由能力码推出，不写进目录写盘缓存的内容键。
 
 AUDIO 采用独立输出模态。JSON Schema type code 为 string=`1`、number=`2`、integer=`3`、boolean=`4`、array=`5`、object=`6`；schema 支持 format、description、nullable、enum、items、properties、required 和 field 23 `propertyOrdering`。
 

@@ -47,7 +47,7 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	}
 	serverSideTools := explicitTools && len(request.Tools.Functions) > 0 && (len(request.Tools.Google) > 0 || request.Tools.GoogleSearch != nil)
 	// 与网页版一致：普通对话请求共 11 项、不带时区；只有同时使用内置工具与函数调用时才需要第 14 项工具配置；
-	// 官网自动续写的续写轮带第 17 项续写 token
+	// 官网自动续写的续写轮带第 17 项续写 token。末尾没有值的项最后统一去掉（见 trimWireNil）
 	length := 11
 	if serverSideTools {
 		length = 14
@@ -68,7 +68,10 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	}
 	switch {
 	case explicitTools:
-		wire[6] = tools
+		// tool_choice 为 none 时 tools 为空：这一项留空（与原先写入空切片一样编码为 null），末尾的 null 才去得掉（原项目 v0.3.18 同样只在有工具时写入）
+		if len(tools) > 0 {
+			wire[6] = tools
+		}
 	case defaults.OutputResolution:
 		// 可设置分辨率模型的默认扩展工具字段
 		wire[6] = []any{[]any{nil, nil, nil, []any{nil, []any{}}}}
@@ -84,7 +87,21 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	if official != nil && official.token != "" {
 		wire[16] = official.token
 	}
-	return json.Marshal(wire)
+	// 与官网一致，末尾没有值的项不发送（原项目 v0.3.18）：普通请求以 field 11 结尾，不受影响；官网自动续写的第一轮省略 field 11，
+	// 原先末尾跟着一串 null。至少保留到 field 5：Worker 把 fresh WAA proof 写进这一项（ProofField 5，要求根数组至少有 5 项）
+	return json.Marshal(trimWireNil(wire, generateContentProofFields))
+}
+
+// generateContentProofFields 为 GenerateContent 根数组去掉末尾 null 后至少保留的项数：fresh WAA proof 写在 field 5（JSON 索引 4）
+const generateContentProofFields = 5
+
+// trimWireNil 去掉数组末尾为 nil 的项、至少保留 keep 项，与官网 JSPB 序列化一致（原项目 v0.3.18 的 GenerateContent 根数组与 generation config）。
+// 只认 nil：有意发送的空数组、0 与空串不是 null，照常发送
+func trimWireNil(values []any, keep int) []any {
+	for len(values) > keep && values[len(values)-1] == nil {
+		values = values[:len(values)-1]
+	}
+	return values
 }
 
 func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults) ([]any, error) {
@@ -247,7 +264,7 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 		wire[8] = responseSchema
 	}
 	// 第 14 项（EnhancedCivicAnswers）：官网只在模型目录的主能力码含 18、且输出模态不含音频（3）时写 1（原项目 v0.3.17 照官网对齐，
-	// 原先一律发送）。目录明确不带能力码 18 或请求音频输出时留空，数组长度不变；不带目录信息的默认值照旧发送（见 NoEnhancedCivicAnswers）
+	// 原先一律发送）。目录明确不带能力码 18 或请求音频输出时留空（后面没有有值的项时连同之前的空项一起不发，见函数末尾）；不带目录信息的默认值照旧发送（见 NoEnhancedCivicAnswers）
 	if !defaults.NoEnhancedCivicAnswers && !slices.Contains(responseModalities, int64(3)) {
 		wire[13] = int64(1)
 	}
@@ -282,7 +299,9 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if transcriptionConfig != nil {
 		wire[31] = transcriptionConfig
 	}
-	return wire, nil
+	// 末尾没有值的项不发送（原项目 v0.3.18）：上面的长度规则让数组以有值的一项结尾，只有第 14 项留空（不带能力码 18、
+	// 不思考、没有更靠后的项）时末尾是一串 null。官网自动续写之后再补到 46 项（continueGenerationConfig），Build 按下标取值前先判断长度
+	return trimWireNil(wire, 0), nil
 }
 
 // extraHighThinkingLevel 为官网 Thinking level 的 Extra High 在 ListModels（field 72 的默认等级与等级列表）中的编号；

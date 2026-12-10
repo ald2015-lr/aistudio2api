@@ -244,7 +244,8 @@ func civicCatalog(t *testing.T) ModelCatalogData {
 	return data
 }
 
-// generationConfigWire 编码一次只有一句文本的 GenerateContent，返回 generation config（根数组第 4 项）的各项原始字节
+// generationConfigWire 编码一次只有一句文本的 GenerateContent，返回 generation config（根数组第 4 项）的各项原始字节。
+// 末尾的 null 不发送（见 trimWireNil），不带能力码 18 的文本请求只到第 4 项（输出上限）
 func generationConfigWire(t *testing.T, defaults GenerationDefaults, modalities []ResponseModality) []json.RawMessage {
 	t.Helper()
 	request := GenerateRequest{
@@ -259,14 +260,23 @@ func generationConfigWire(t *testing.T, defaults GenerationDefaults, modalities 
 	if err := json.Unmarshal(body, &root); err != nil || len(root) < 4 {
 		t.Fatalf("GenerateContent 请求体无法解析：%v（%s）", err, body)
 	}
-	if err := json.Unmarshal(root[3], &config); err != nil || len(config) < 14 {
-		t.Fatalf("generation config = %s（%v），至少应有 14 项", root[3], err)
+	if err := json.Unmarshal(root[3], &config); err != nil || len(config) < 4 || string(config[len(config)-1]) == "null" {
+		t.Fatalf("generation config = %s（%v），应至少到第 4 项（输出上限）、末尾不是 null", root[3], err)
 	}
 	return config
 }
 
+// configField 返回 generation config 第 index 项的原始字节，数组没有这一项（末尾的 null 不发送）时为 null
+func configField(config []json.RawMessage, index int) string {
+	if index < len(config) {
+		return string(config[index])
+	}
+	return "null"
+}
+
 // TestEnhancedCivicAnswersConfig config[13] 的四种情形（有无能力码 18 × 是否音频输出）只在“有 18、不是音频”时为 1；
-// 另核对图片与文本组合输出、不带目录信息的默认值（照旧发送，音频输出时同样不发）。其余各项与数组长度都不受影响
+// 另核对图片与文本组合输出、不带目录信息的默认值（照旧发送，音频输出时同样不发）。其余各项都不受影响；第 14 项留空、后面又没有
+// 有值的项时（没有 18 的文本输出）连同前面的空项不发送，数组到第 4 项为止，其余情形长度不变
 func TestEnhancedCivicAnswersConfig(t *testing.T) {
 	data := civicCatalog(t)
 	civic, plain := data.catalog.entries["civic-model"].defaults, data.catalog.entries["plain-model"].defaults
@@ -291,19 +301,24 @@ func TestEnhancedCivicAnswersConfig(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config := generationConfigWire(t, test.defaults, test.modalities)
-			if got := string(config[13]); got != test.want {
+			if got := configField(config, 13); got != test.want {
 				t.Fatalf("config[13] = %s，期望 %s（config = %s）", got, test.want, config)
 			}
-			// 同一请求按“带能力码 18”编码：除第 14 项外逐项相同、长度相同
+			// 同一请求按“带能力码 18”编码：除第 14 项外逐项相同（数组没有的项按 null 比较）
 			sending := test.defaults
 			sending.NoEnhancedCivicAnswers = false
 			reference := generationConfigWire(t, sending, test.modalities)
-			if len(reference) != len(config) {
-				t.Fatalf("config 长度 %d，带能力码 18 时为 %d", len(config), len(reference))
+			// 带能力码 18 时以第 14 项结尾的，第 14 项留空后连同前面的空项不发送，到第 4 项（输出上限）为止；其余情形长度相同
+			want := len(reference)
+			if test.want == "null" && len(reference) == 14 {
+				want = 4
 			}
-			for index := range config {
-				if index != 13 && !bytes.Equal(config[index], reference[index]) {
-					t.Fatalf("config[%d] = %s，带能力码 18 时为 %s：只应影响第 14 项", index, config[index], reference[index])
+			if len(config) != want {
+				t.Fatalf("config 长度 %d，期望 %d（带能力码 18 时为 %d）：%s", len(config), want, len(reference), config)
+			}
+			for index := range max(len(config), len(reference)) {
+				if index != 13 && configField(config, index) != configField(reference, index) {
+					t.Fatalf("config[%d] = %s，带能力码 18 时为 %s：只应影响第 14 项", index, configField(config, index), configField(reference, index))
 				}
 			}
 		})

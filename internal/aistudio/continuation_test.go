@@ -253,7 +253,8 @@ func wireConfig(t *testing.T, body []any) []any {
 }
 
 // TestOfficialContinuationEncoding 官网续写的编码：generation config field 46 为 1、根 field 11 省略，第 N 轮的输出上限为
-// min(总上限, (N+1)×32768)，续写轮带根 field 17 的续写 token；不续写的请求仍是 11 项、field 11 为 1、没有 field 46
+// min(总上限, (N+1)×32768)，续写轮带根 field 17 的续写 token；第一轮末尾的 null 不发，没有系统提示与工具时根数组到 field 5（WAA proof）为止；
+// 不续写的请求仍是 11 项、field 11 为 1、没有 field 46
 func TestOfficialContinuationEncoding(t *testing.T) {
 	_, defaults := longArgonModel()
 	request := longRequest("argon-test", false)
@@ -275,7 +276,7 @@ func TestOfficialContinuationEncoding(t *testing.T) {
 		length int
 		limit  float64
 	}{
-		{round: 0, total: 1048576, length: 11, limit: 32768},
+		{round: 0, total: 1048576, length: 5, limit: 32768},
 		{round: 2, token: "tok-2", total: 1048576, length: 17, limit: 98304},
 		{round: 1, token: "tok-1", total: 40000, length: 17, limit: 40000},
 	} {
@@ -289,7 +290,7 @@ func TestOfficialContinuationEncoding(t *testing.T) {
 			t.Fatal(err)
 		}
 		config := wireConfig(t, body)
-		if len(body) != test.length || body[10] != nil || len(config) != 46 || config[45] != float64(1) || config[3] != test.limit {
+		if len(body) != test.length || len(body) > 10 && body[10] != nil || len(config) != 46 || config[45] != float64(1) || config[3] != test.limit {
 			t.Fatalf("第 %d 轮编码不对: %s", test.round, raw)
 		}
 		if test.token != "" && body[16] != test.token {
@@ -355,10 +356,10 @@ func TestOfficialContinuationRounds(t *testing.T) {
 	}{{"", 32768}, {"tok-1", 65536}, {"tok-2", 98304}} {
 		body := calls[index].body
 		config := wireConfig(t, body)
-		if body[10] != nil || config[45] != float64(1) || config[3] != want.limit || calls[index].account != longTestAccount {
+		if len(body) > 10 && body[10] != nil || config[45] != float64(1) || config[3] != want.limit || calls[index].account != longTestAccount {
 			t.Fatalf("第 %d 轮请求不对: %v", index+1, body)
 		}
-		if want.token == "" && len(body) != 11 || want.token != "" && (len(body) != 17 || body[16] != want.token) {
+		if want.token == "" && len(body) != 5 || want.token != "" && (len(body) != 17 || body[16] != want.token) {
 			t.Fatalf("第 %d 轮续写 token 不对: %v", index+1, body)
 		}
 	}

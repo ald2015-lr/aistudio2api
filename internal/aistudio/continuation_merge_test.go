@@ -171,7 +171,7 @@ func regenerationTestBudget(ctx context.Context) (context.Context, *Regeneration
 }
 
 // TestLongOutputRegenerationKeepsOfficialPlan 官网续写的第一轮还没交出任何事件就以函数调用格式错误结束时照常重新生成（换随机后缀）：
-// 重发的第一轮仍按续写计划编码（generation config field 46 为 1、省略根 field 11），之后照常续写；合并用量只含交出的这几轮
+// 重发的第一轮仍按续写计划编码（generation config field 46 为 1、省略根 field 11，末尾的 null 不发、根数组到 field 5 为止），之后照常续写；合并用量只含交出的这几轮
 // （被放弃那次的 777 不并进来），重新生成只占一次次数，续写轮数不占重新生成次数；被放弃那次不报告“第 1 轮结束”，
 // 进度只有交出的三轮（从重新生成的那次算起第 1 轮）
 func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
@@ -191,7 +191,7 @@ func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
 	}
 	for index, call := range calls[:2] {
 		config := wireConfig(t, call.body)
-		if len(config) != 46 || config[45] != float64(1) || len(call.body) != 11 || call.body[10] != nil {
+		if len(config) != 46 || config[45] != float64(1) || len(call.body) != 5 {
 			t.Fatalf("第 %d 次发送（重新生成前后的第一轮）应按官网续写编码: config=%v body=%v", index+1, config, call.body)
 		}
 	}
