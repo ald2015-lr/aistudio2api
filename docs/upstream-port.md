@@ -55,6 +55,7 @@
   - 建议放进批 3 一起改：降低推送频率，或者只推有变化的账户。约 1～2 天。
 - **模型目录每个账户各存一份。** 每次同步目录后，每个账户都单独复制一份。按估算，1.24 万个账户全部刷新一遍后约占 1.2 GB 内存。重启后起初是共用的，24 小时内会慢慢变成每个账户一份。把握：中，真实目录多大没核实。
   - 建议在额度 P2/P3 之后做，让内容相同的目录只存一份。约 1～2 天。
+  - 【已完成：`dea6802`、`b66b383`，在额度 P3 之后做。账户池里内容相同的 Playground 与 Build 目录只存一份；合成测量 1.24 万个账户时每个账户 121 KB → 约 60 B。真实目录多大仍没在服务器上核对。见第七节 7.1“目录共用”】
 - 和整台机器比，这两项都不大。卡死的主因是浏览器：重启后约占 80 GB，主程序约 1.4 GB。
 
 ## 三、需要用户特批的改动
@@ -143,7 +144,7 @@
 | 3 | 批 3：性能和体验，第二节第 7～10 项，加管理页推送（已完成） | 约 3.5～5 天 |
 | 4 | 批 4：特批项 3.1、3.2、3.3 ①②（已在 `wip-batch4` 提交、待门禁）；3.3 ③ 与 3.4 按用户 12-08 的决定不做 | 约 1～1.5 天（含 3.3 的约 0.5 天） |
 | 5 | 额度 P2/P3，加号池额度一览（第 11 项） | 原计划再加 1～1.5 天 |
-| 6 | 模型目录只存一份 | 约 1～2 天 |
+| 6 | 模型目录只存一份（已完成） | 约 1～2 天 |
 | 7 | 多服务器 1a，然后 1b、2、3 | 原计划 |
 
 说明：
@@ -162,7 +163,7 @@
 5. 3.3 请求对齐：先把附二第 3 条的输出和 Plus 账户数发我，我再给建议。【用户 12-08 已决定：①② 做、③ 不做。③ 不做是因为用户没有 Plus 账户（号池只有普通、Pro、Ultra）；能力码 18 主力模型都带，② 之后主力模型的文字与图片请求与原先相同，只有音频输出（TTS 等）与不带能力码 18 的模型不再发 config[13]。①② 在批 4 照做：用户轮内联附件带显示名 inline-media-序号（CountTokens 同样带，binding 原文不变）；config[13] 只在目录带能力码 18、且不是音频输出时发送，不带目录信息的默认值照旧发送】
 6. 3.4 Drive token 缓存：等数据再定。【用户 12-08 已决定：不做。Drive 授权账户的比例不清楚，缓存的收益没法估】
 7. 3.5 迁移账户的任务接口：暂不做。【已同意；用户数据显示只有 1 个账户被迁移，确定不做】
-8. 顺带发现的两项：管理页推送放进批 3，模型目录只存一份放在 P2/P3 之后。【已同意】
+8. 顺带发现的两项：管理页推送放进批 3，模型目录只存一份放在 P2/P3 之后。【已同意；模型目录只存一份已在 P3 之后做完（`dea6802`、`b66b383`）】
 9. 可选：跑附一，把结果发我。如果 Build 已经全局暂停，要不要把上游通道改成只走 playground，由你决定。【批 1 已把脚本放进仓库；用户 12-07 的结果：`UPSTREAM_CHANNELS=playground`，本来就没开 Build，不用改】
 
 ## 七、实施细节（技术附录）
@@ -342,10 +343,15 @@
 - **账户列表推送**：
   - 相关位置：app/admin.go:94 的 adminRequestRefreshLatency=50ms；:1792-1846 的 scheduleRequestRefresh；:1869-1895 的 adminRequestStateUpdates 每次都拉全量 Accounts；api/errors.go:67 的 writeSSE 对每个连接各 Marshal 一次。
   - 方向：拉长刷新间隔，或只推送有变化的账户。原项目 v0.3.15 有 sent 去重和 seen 过滤（admin.go:1978、2013），分叉没有。
-- **目录共用**：
-  - 相关位置：accounts.go:3112 的 SetCatalog 每次都复制；Build 目录在 channel.go:60；CachedModels 在 service.go:389-400；catalogApplyInterval 在 runtime.go:2704；另见 catalog_sync.go:686-699、1085-1095。
+- **目录共用**（已完成）：
+  - 完成情况：`dea6802` 账户池的 Playground 与 Build 目录按内容共用一份，`b66b383` `CachedModels` 按切片身份跳过重复的目录。与下面原计划不同的地方以代码、提交说明与 docs/development.md“模型目录按内容只存一份”为准：
+    - 不按目录指纹判断相同：指纹按 ID 排序、不含 `ExtraHighThinking`、含权益，顺序或 Extra High 标记不同的目录指纹也相同（别名取第一个匹配的模型、预热顺序与 `-xhigh` 列表都受影响）。改为账户池里一张按完整内容（`reflect.DeepEqual`）共用的表（`catalog_intern.go`，标记清除），`SetCatalog`、`SetBuildCatalog` 与 `RestoreCatalogs` 都经它。
+    - `CachedModels` 除锁外的 `mergeModelSets` 去重（有负数 token 上限时退回逐份合并）之外，还去掉了锁内的重复：Build 默认启用时 `buildOnlyModelsLocked` 每次在账户池锁内扫一遍所有账户的 Build 目录（1.5 万个账户 8.0～11.9ms → 0.43～0.48ms）。`catalogApplyInterval` 不变。
+    - Client 侧已核实：`loadModels`、`PrimeAccountCatalog`、`ReplaceAccountCatalog` 本来就经 `shareCatalogLocked` 按内容键共用，未改。
+    - 合成测量：1.24 万个账户时每个账户 121 KB → 约 60 B；真实目录的大小与种数仍待在服务器上核对（docs/handoff.md 第 6 节）。
+  - 原计划的相关位置（行号是当时的）：accounts.go:3112 的 SetCatalog 每次都复制；Build 目录在 channel.go:60；CachedModels 在 service.go:389-400；catalogApplyInterval 在 runtime.go:2704；另见 catalog_sync.go:686-699、1085-1095。
   - 方向：目录指纹相同时复用已有切片；CachedModels 先按切片是否同一份去重。
-  - Client 侧的 loadModels、PrimeAccountCatalog 是否也有同样的复制，未核实。
+  - Client 侧的 loadModels、PrimeAccountCatalog 是否也有同样的复制，未核实。【已核实：按内容键共用，未改】
 - **另议**：prepareProtectedRequest（service.go:192、203）对请求体整体复制了两次，每个 4 MiB 的请求多 12 MB。要去掉，先得确认各个 preparer 都不改写、也不持有请求体。
 
 ### 7.2 冲突热点
