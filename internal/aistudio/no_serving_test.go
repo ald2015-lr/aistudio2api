@@ -143,6 +143,7 @@ func desyncCandidateIndex(p *AccountPool, modelID string) int {
 			continue
 		}
 		clear(set.until)
+		clear(set.class)
 		set.available, set.cooling, set.members, set.builtAt = set.available[:0], set.cooling[:0], 0, now
 		cleared++
 	}

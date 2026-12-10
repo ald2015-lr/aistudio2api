@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -498,5 +499,26 @@ func TestVerifyPauseCountsInStatus(t *testing.T) {
 	}
 	if status.Workers.Unschedulable != 1 || status.Workers.Dead != 1 || status.Workers.Warm != 2 {
 		t.Fatalf("暂停中的驻留 Worker 应计入不可调度与死槽位: %+v", status.Workers)
+	}
+}
+
+// TestForbiddenReasonsShareOverviewClass 403 冷却原因的固定部分与账户池的常量是同一串（号池额度一览按账户池的常量归类），
+// app 写入的各种冷却原因归到对应类别：单模型 403、多模型连续 403 自动暂停、整户与单模型需要验证为 403/验证，共用额度同步为用尽，
+// 疑似登录失效为其他
+func TestForbiddenReasonsShareOverviewClass(t *testing.T) {
+	if forbiddenModelReasonPrefix != aistudio.ForbiddenModelReasonPrefix || forbiddenPauseReasonSuffix != aistudio.ForbiddenPauseReasonSuffix {
+		t.Fatal("app 的 403 冷却原因固定部分与账户池的常量不同")
+	}
+	for reason, want := range map[string]aistudio.CooldownClass{
+		forbiddenModelReasonPrefix + "AI Studio GenerateContent 返回 HTTP 403: The caller does not have permission": aistudio.CooldownClassForbidden,
+		fmt.Sprintf("%d 分钟内 %d 个模型连续 %d "+forbiddenPauseReasonSuffix, int(forbiddenWindow/time.Minute), 2, 3):     aistudio.CooldownClassForbidden,
+		verifyRequiredPauseReason: aistudio.CooldownClassForbidden,
+		modelVerifyRequiredReason: aistudio.CooldownClassForbidden,
+		"每日限额（与另一通道共用额度，同步冷却）: x":       aistudio.CooldownClassDaily,
+		authSuspectReasonPrefix + "401": aistudio.CooldownClassOther,
+	} {
+		if got := aistudio.CooldownClassOf(reason); got != want {
+			t.Errorf("CooldownClassOf(%q) = %d，期望 %d", reason, got, want)
+		}
 	}
 }

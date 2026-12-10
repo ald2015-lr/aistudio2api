@@ -127,9 +127,11 @@ type candidateSet struct {
 	key       selectionKey
 	selection AccountSelection
 	// scope 为冷却键的资格范围（selectionAccessScope），channels 为建立时的可用通道顺序（上游通道变化时整个索引作废）
-	scope     string
-	channels  []Channel
-	until     []int64
+	scope    string
+	channels []Channel
+	until    []int64
+	// class 与 until 平行：until>0 时为冷却原因类别（按决定 until 的那一条冷却），其余为 None；只供 QuotaOverview 读，不参与调度
+	class     []CooldownClass
 	available []int
 	cooling   coolingHeap
 	members   int
@@ -344,16 +346,23 @@ func (p *AccountPool) rebuildCandidateSetLocked(set *candidateSet, now time.Time
 	} else {
 		set.until = make([]int64, len(p.accounts))
 	}
+	if cap(set.class) >= len(p.accounts) {
+		set.class = set.class[:len(p.accounts)]
+		clear(set.class)
+	} else {
+		set.class = make([]CooldownClass, len(p.accounts))
+	}
 	set.available = set.available[:0]
 	set.cooling = set.cooling[:0]
 	set.members = 0
 	// 按账户 ID 顺序登记，available 天然有序
 	for _, position := range p.sortedAccountIndicesLocked() {
-		state := p.candidateStateLocked(set, p.accounts[position])
+		state, class := p.candidateStateLocked(set, p.accounts[position])
 		if state == 0 {
 			continue
 		}
 		set.until[position] = state
+		set.class[position] = class
 		set.members++
 		if state < 0 {
 			set.available = append(set.available, position)
@@ -368,10 +377,12 @@ func (p *AccountPool) rebuildCandidateSetLocked(set *candidateSet, now time.Time
 // candidateStateLocked 计算账户在候选集中的成员状态：0 非候选，-1 候选且没有冷却，正数为候选且冷却到该时刻。
 // 与 classifyCandidatesBruteLocked 的判断一致：启用、就绪、属于号池、至少一个通道支持选择；
 // 冷却按每个支持通道取全局与通道作用域中较晚的期限，账户的恢复时间为各通道中最早的（见 accountChannelsCooldown），
-// 期限只在冷却表变化时改变，是否已到期由调度时的时刻决定
-func (p *AccountPool) candidateStateLocked(set *candidateSet, account *Account) int64 {
+// 期限只在冷却表变化时改变，是否已到期由调度时的时刻决定。
+// 另返回决定这个期限的那一条冷却的原因类别（只供 QuotaOverview 读）：每个通道先取全局冷却，作用域冷却严格更晚时换成它（相同时算全局）；
+// 通道之间取期限严格更早的（相同时算 set.channels 里靠前的通道）；期限不为正时为 None
+func (p *AccountPool) candidateStateLocked(set *candidateSet, account *Account) (int64, CooldownClass) {
 	if account == nil || !account.Config.Enabled || account.schedulingState() != AccountReady || !p.inPoolLocked(set.key.pool, account) {
-		return 0
+		return 0, CooldownClassNone
 	}
 	var supportedBuffer [4]Channel
 	supported := supportedBuffer[:0]
@@ -381,23 +392,31 @@ func (p *AccountPool) candidateStateLocked(set *candidateSet, account *Account) 
 		}
 	}
 	if set.key.modelID != "" && len(supported) == 0 {
-		return 0
+		return 0, CooldownClassNone
 	}
 	until := int64(-1)
-	global := cooldownNanos(account.runtime.Cooldowns[globalCooldownKey])
+	reason := ""
+	globalCooldown := account.runtime.Cooldowns[globalCooldownKey]
+	global := cooldownNanos(globalCooldown)
 	for _, channel := range supported {
-		channelUntil := global
+		channelUntil, channelReason := global, globalCooldown.Reason
 		if scopeKey := ChannelCooldownScope(channel, set.scope); scopeKey != "" {
-			channelUntil = max(channelUntil, cooldownNanos(account.runtime.Cooldowns[scopeKey]))
+			scoped := account.runtime.Cooldowns[scopeKey]
+			if scopedUntil := cooldownNanos(scoped); scopedUntil > channelUntil {
+				channelUntil, channelReason = scopedUntil, scoped.Reason
+			}
 		}
 		if channelUntil <= 0 {
-			return -1
+			return -1, CooldownClassNone
 		}
 		if until < 0 || channelUntil < until {
-			until = channelUntil
+			until, reason = channelUntil, channelReason
 		}
 	}
-	return until
+	if until <= 0 {
+		return until, CooldownClassNone
+	}
+	return until, CooldownClassOf(reason)
 }
 
 // cooldownNanos 返回冷却期限的 UnixNano；没有期限为 0。超出 UnixNano 表示范围的期限按最大值处理
@@ -431,6 +450,7 @@ func (p *AccountPool) indexAccountAddedLocked(account *Account) {
 		index.lastWarm = nil
 		for _, set := range index.sets {
 			set.until = append(set.until, 0)
+			set.class = append(set.class, CooldownClassNone)
 		}
 		index.accountsVersion = p.accountsVersion
 	}
@@ -496,7 +516,9 @@ func (p *AccountPool) updateCandidateLocked(set *candidateSet, account *Account)
 		set.builtAt = time.Time{}
 		return
 	}
-	next := p.candidateStateLocked(set, account)
+	next, class := p.candidateStateLocked(set, account)
+	// 类别总是写：期限不变、原因变了（例如太平洋时间零点到期的每日限额换成同一时刻到期的 403）时只有它变化
+	set.class[position] = class
 	current := set.until[position]
 	if next == current {
 		return
@@ -547,6 +569,7 @@ func (set *candidateSet) expireLocked(p *AccountPool, nowNanos int64) {
 		entry := set.cooling.pop()
 		if set.until[entry.position] == entry.until {
 			set.until[entry.position] = -1
+			set.class[entry.position] = CooldownClassNone
 			set.insertAvailableLocked(p, entry.position)
 		}
 	}
@@ -889,15 +912,22 @@ func (p *AccountPool) verifySchedulingIndexLocked() error {
 		if len(set.until) != len(p.accounts) {
 			return fmt.Errorf("候选集 %+v 的下标数 %d 与账户数 %d 不符", key, len(set.until), len(p.accounts))
 		}
+		if len(set.class) != len(set.until) {
+			return fmt.Errorf("候选集 %+v 的类别数 %d 与下标数 %d 不符", key, len(set.class), len(set.until))
+		}
 		members := 0
 		var available []int
 		coolingUntil := make(map[int]int64)
 		for position, account := range p.accounts {
-			expected := p.candidateStateLocked(set, account)
+			expected, expectedClass := p.candidateStateLocked(set, account)
 			actual := set.until[position]
 			// 已到期的冷却在下次调度时才移回可用列表：到期前后两种表示都算一致
 			if expected != actual && !(expected > 0 && expected <= nowNanos && actual == -1) {
 				return fmt.Errorf("候选集 %+v 中账户 %s 的状态 %d，期望 %d", key, account.ID, actual, expected)
+			}
+			// 冷却原因类别：期限一致且为正时与现算的类别相同，不在冷却（含已到期移回可用）时为 None
+			if class := set.class[position]; actual > 0 && class != expectedClass || actual <= 0 && class != CooldownClassNone {
+				return fmt.Errorf("候选集 %+v 中账户 %s 的冷却类别 %d，期望 %d（状态 %d）", key, account.ID, class, expectedClass, actual)
 			}
 			if actual != 0 {
 				members++

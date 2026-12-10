@@ -31,9 +31,10 @@ const (
 	// 不升档、不登记淘汰，按一般失败处理（计入连续失败、退避），免得修复上线后号池仍按递增档位冷却到数小时后（冷却会持久化）
 	forbiddenSystemicAccounts = 5
 	// forbiddenModelReasonPrefix 与 forbiddenPauseReasonSuffix 为单模型 403 冷却与多模型连续 403 自动暂停写入的冷却原因的固定部分：
-	// 认证文件更新后按它们找出 403 无权限的冷却并清除（见 forbiddenCooldown）
-	forbiddenModelReasonPrefix = "无权限（模型）: "
-	forbiddenPauseReasonSuffix = "次返回 403 无权限，自动暂停"
+	// 认证文件更新后按它们找出 403 无权限的冷却并清除（见 forbiddenCooldown）。定义在账户池（号池额度一览按它们把冷却归为 403/验证，
+	// 见 aistudio.CooldownClassOf），这里是别名
+	forbiddenModelReasonPrefix = aistudio.ForbiddenModelReasonPrefix
+	forbiddenPauseReasonSuffix = aistudio.ForbiddenPauseReasonSuffix
 	// verifyRequiredPause 为需要验证账号（403 Your account must be verified … verify-account）时整个账户暂停调度的上限：
 	// 实际在管理页验证通过、认证文件更新时与其他 403 冷却一起立即解除（原因以 forbiddenPauseReasonSuffix 结尾，按 forbiddenCooldown 清除），
 	// 管理页清除 403 记录时只解除这一种暂停（按 verifyRequiredPauseCooldown，见 liftVerifyRequiredPauses）

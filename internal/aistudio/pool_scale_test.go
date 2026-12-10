@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"reflect"
+	"runtime"
 	"sort"
 	"strconv"
 	"sync"
@@ -324,5 +326,272 @@ func TestPoolAdminCallsScale(t *testing.T) {
 			}
 			_ = lease.Release()
 		})
+	}
+}
+
+// 号池额度一览的压测（docs/upstream-port.md 第七节的目标：1.5 万个账户时一次持锁不超过 2 毫秒）。
+// 号池与 scalePool 同规模：14,856 Free + 77 Ultra，140 个热账户；12,000 个账户冷却，其中三分之一是全局冷却，其余在每个模型上
+// 各有作用域冷却（额度用完的账号通常每个模型都用完）；原因按 96% 每日限额、2.5% 分钟限额或限流、1% 403 或需要验证、其余为其他
+const (
+	scaleQuotaModels       = 20
+	scaleQuotaHeavyModels  = 64
+	scaleQuotaHoldBudget   = 2 * time.Millisecond
+	scaleQuotaOverviewRuns = 200
+)
+
+// scaleQuotaReason 返回第 cooling 个冷却账户的冷却原因（按千分比分配类别）与是否为每日限额。按写入处的原文，不用加类别时新增的常量：
+// BenchmarkCandidateSetRebuild 要能放回加类别之前的版本对比
+func scaleQuotaReason(cooling int) (string, bool) {
+	switch slot := cooling % 1000; {
+	case slot < 960:
+		return DailyQuotaKind + ": 合成", true
+	case slot < 985 && slot%2 == 0:
+		return MinuteQuotaKind + ": 合成", false
+	case slot < 985:
+		return RateLimitKind + ": 连续限流第 2 档，合成", false
+	case slot < 995 && slot%2 == 0:
+		return "无权限（模型）: 合成", false
+	case slot < 995:
+		return ModelVerifyRequiredReason, false
+	default:
+		return "疑似登录失效，等待复核：合成", false
+	}
+}
+
+// scaleQuotaPool 构造额度一览的合成号池，返回号池、热账户与模型列表（models 个只支持 generateContent 的模型）
+func scaleQuotaPool(t testing.TB, models int) (*AccountPool, []string, []string) {
+	t.Helper()
+	var catalog []Model
+	var modelIDs []string
+	for index := range models {
+		id := fmt.Sprintf("quota-model-%02d", index)
+		modelIDs = append(modelIDs, id)
+		catalog = append(catalog, Model{ID: id, Methods: []string{"generateContent", "countTokens"}, Capabilities: map[string]bool{"chat_model": true}})
+	}
+	now := time.Now()
+	accounts := make([]*Account, 0, scaleFreeAccounts+scaleUltraAccounts)
+	warm := make([]string, 0, scaleWarmAccounts)
+	cooling := 0
+	for index := range scaleFreeAccounts {
+		id := fmt.Sprintf("free-%05d@example.com", index)
+		account := scaleAccount(id, BenefitTierFree, catalog, time.Time{})
+		if index >= scaleWarmAccounts && index%6 != 0 && cooling < scaleCoolingAccounts {
+			reason, daily := scaleQuotaReason(cooling)
+			until := now.Add(20*time.Hour + time.Duration(cooling)*time.Millisecond)
+			if !daily {
+				until = now.Add(30*time.Minute + time.Duration(cooling)*time.Millisecond)
+			}
+			if cooling%3 == 0 {
+				account.runtime.Cooldowns[globalCooldownKey] = CooldownState{Until: until.UTC(), Reason: reason}
+			} else {
+				for _, modelID := range modelIDs {
+					account.runtime.Cooldowns[modelID] = CooldownState{Until: until.UTC(), Reason: reason}
+				}
+			}
+			cooling++
+		} else if len(warm) < scaleWarmAccounts {
+			warm = append(warm, id)
+		}
+		accounts = append(accounts, account)
+	}
+	for index := range scaleUltraAccounts {
+		accounts = append(accounts, scaleAccount(fmt.Sprintf("ultra-%03d@example.com", index), BenefitTierUltra, catalog, time.Time{}))
+	}
+	pool := NewAccountPool(accounts, 4)
+	pool.SetUpstreamChannels([]Channel{ChannelPlayground})
+	return pool, warm, modelIDs
+}
+
+// scaleQuotaSets 建立候选集：每个模型按 scopes 各一个规范生成集，noise 为真时另加每个模型的 countTokens 集（不统计的陪衬）
+func scaleQuotaSets(pool *AccountPool, modelIDs []string, scopes []PoolScope, noise bool) {
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	now := time.Now()
+	for _, modelID := range modelIDs {
+		for _, scope := range scopes {
+			pool.candidateSetLocked(AccountSelection{ModelID: modelID, Method: "generateContent", Pool: scope}, now)
+		}
+		if noise {
+			pool.candidateSetLocked(AccountSelection{ModelID: modelID, Method: "countTokens", Pool: PoolScopeNormal}, now)
+		}
+	}
+}
+
+// measureQuotaOverview 调用 runs 次一览，检查每次结果的不变量，返回持锁时长的分位统计。先做一次完整的垃圾回收并预热几次：
+// 合成号池刚建好时后台回收还在进行，量的是扫描本身的持锁，不是建号池留下的回收
+func measureQuotaOverview(t testing.TB, pool *AccountPool, runs int, check func(QuotaOverview) error) latencySummary {
+	t.Helper()
+	runtime.GC()
+	for range 5 {
+		if _, err := pool.QuotaOverview(time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	holds := make([]time.Duration, 0, runs)
+	started := time.Now()
+	for range runs {
+		overview, err := pool.QuotaOverview(time.Now())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := check(overview); err != nil {
+			t.Fatal(err)
+		}
+		holds = append(holds, overview.Hold)
+	}
+	return summarizeLatencies(holds, time.Since(started))
+}
+
+// scaleQuotaRowCheck 检查一览的每一行：不变量成立，普通号池的行 14,856 个候选、12,000 个冷却按原因分配，Ultra 号池的行 77 个都可用
+func scaleQuotaRowCheck(models int) func(QuotaOverview) error {
+	return func(overview QuotaOverview) error {
+		normal := 0
+		for _, row := range overview.Rows {
+			if err := overviewInvariants(row); err != nil {
+				return err
+			}
+			switch row.Pool {
+			case PoolScopeNormal:
+				normal++
+				if row.Total != scaleFreeAccounts || row.Available != scaleFreeAccounts-scaleCoolingAccounts || row.Exhausted != 11520 ||
+					row.Cooling != 300 || row.Forbidden != 120 || row.Other != 60 {
+					return fmt.Errorf("普通号池行 %+v 与合成号池不符", row)
+				}
+			case PoolScopeUltra:
+				if row.Total != scaleUltraAccounts || row.Available != scaleUltraAccounts {
+					return fmt.Errorf("Ultra 号池行 %+v 与合成号池不符", row)
+				}
+			default:
+				return fmt.Errorf("意外的行 %+v", row)
+			}
+		}
+		if normal != models {
+			return fmt.Errorf("普通号池 %d 行，期望 %d", normal, models)
+		}
+		return nil
+	}
+}
+
+// scaleQuotaAssert 为真时按 2 毫秒断言持锁：需要 POOL_SCALE_ASSERT=1，竞争检测下不断言（检测让扫描慢一个数量级）
+func scaleQuotaAssert() bool {
+	return os.Getenv("POOL_SCALE_ASSERT") == "1" && !raceEnabled
+}
+
+// TestQuotaOverviewScale 在合成号池上连调 200 次一览：20 个模型 × 普通、Ultra 号池的规范集，另有 20 个不统计的陪衬集。
+// 总是检查只读（候选索引与各集前后不变）与每行的计数；POOL_SCALE_ASSERT=1 且不在竞争检测下时断言 p99 与最长持锁都不超过 2 毫秒
+// （最长持锁是单次取样，一次系统调度或 GC 的抖动就能让它超过，失败时先复跑再当真）。
+// 64 个重集（64 个模型的普通号池集，都有冷却成员：每个都要扫一遍长度为账户总数的数组）的变体只记录数据（规格 Q2 接受这个尾部时
+// 的前提不对，正在重新确认，见 docs/development.md），另设 QUOTA_OVERVIEW_HEAVY_ASSERT=1 时才断言。并发变体在 64 个 goroutine 分类的同时每 10 毫秒取一次一览，
+// POOL_SCALE_ASSERT=1 且不在竞争检测下时断言账户池最长持锁 < 20ms（含一览的持锁）；分类 p99 < 5ms 是分类压测原有的目标，
+// 由 TestClassifyCandidatesScale 断言，4 核机器上 64 个 goroutine 排队，没有一览时也达不到，这里只记录，
+// 另设 QUOTA_OVERVIEW_CLASSIFY_ASSERT=1 时才断言，免得 POOL_SCALE_ASSERT=1 的失败指不到一览
+func TestQuotaOverviewScale(t *testing.T) {
+	if testing.Short() {
+		t.Skip("合成号池压测在 -short 下跳过")
+	}
+	pool, warm, modelIDs := scaleQuotaPool(t, scaleQuotaModels)
+	scaleQuotaSets(pool, modelIDs, []PoolScope{PoolScopeNormal, PoolScopeUltra}, true)
+	before := snapshotOverviewPool(pool)
+	summary := measureQuotaOverview(t, pool, scaleQuotaOverviewRuns, scaleQuotaRowCheck(scaleQuotaModels))
+	if after := snapshotOverviewPool(pool); before.sched != after.sched || !reflect.DeepEqual(before, after) {
+		t.Fatal("一览改动了候选索引或账户池状态")
+	}
+	overview, err := pool.QuotaOverview(time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("额度一览 | 候选集=%d（扫描 %d） 调用=%d | 持锁 p50=%s p99=%s max=%s",
+		len(before.sets), overview.Sets, summary.count, summary.p50, summary.p99, summary.max)
+	if scaleQuotaAssert() && (summary.p99 > scaleQuotaHoldBudget || summary.max > scaleQuotaHoldBudget) {
+		t.Fatalf("额度一览持锁 p99=%s max=%s，期望都不超过 %s", summary.p99, summary.max, scaleQuotaHoldBudget)
+	}
+
+	t.Run("heavy", func(t *testing.T) {
+		heavy, _, heavyModels := scaleQuotaPool(t, scaleQuotaHeavyModels)
+		scaleQuotaSets(heavy, heavyModels, []PoolScope{PoolScopeNormal}, false)
+		summary := measureQuotaOverview(t, heavy, scaleQuotaOverviewRuns, scaleQuotaRowCheck(scaleQuotaHeavyModels))
+		t.Logf("额度一览（64 个重集） | 调用=%d | 持锁 p50=%s p99=%s max=%s", summary.count, summary.p50, summary.p99, summary.max)
+		if scaleQuotaAssert() && os.Getenv("QUOTA_OVERVIEW_HEAVY_ASSERT") == "1" &&
+			(summary.p99 > scaleQuotaHoldBudget || summary.max > scaleQuotaHoldBudget) {
+			t.Fatalf("64 个重集时额度一览持锁 p99=%s max=%s，期望都不超过 %s", summary.p99, summary.max, scaleQuotaHoldBudget)
+		}
+	})
+
+	t.Run("concurrent", func(t *testing.T) {
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		var overviewHolds []time.Duration
+		var overviewErr error
+		wg.Go(func() {
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+				}
+				overview, err := pool.QuotaOverview(time.Now())
+				if err == nil {
+					err = scaleQuotaRowCheck(scaleQuotaModels)(overview)
+				}
+				if err != nil {
+					overviewErr = err
+					return
+				}
+				overviewHolds = append(overviewHolds, overview.Hold)
+			}
+		})
+		selection := AccountSelection{ModelID: modelIDs[0], Method: "generateContent", Pool: PoolScopeNormal}
+		classify, _, maxHold := measureClassify(t, pool, selection, warm, scaleHarnessGoroutines(), scaleHarnessDuration())
+		close(stop)
+		wg.Wait()
+		if overviewErr != nil {
+			t.Fatal(overviewErr)
+		}
+		holds := summarizeLatencies(overviewHolds, time.Second)
+		t.Logf("分类压测期间的额度一览 | 调用=%d | 持锁 p50=%s p99=%s max=%s", holds.count, holds.p50, holds.p99, holds.max)
+		t.Logf("一览并发时的分类 | p50=%s p99=%s max=%s | 账户池最长持锁=%s", classify.p50, classify.p99, classify.max, maxHold)
+		if scaleQuotaAssert() {
+			if os.Getenv("QUOTA_OVERVIEW_CLASSIFY_ASSERT") == "1" && classify.p99 >= 5*time.Millisecond {
+				t.Fatalf("一览并发时 ClassifyCandidates p99 = %s，期望 < 5ms", classify.p99)
+			}
+			if maxHold >= 20*time.Millisecond {
+				t.Fatalf("一览并发时账户池锁最长持锁 = %s，期望 < 20ms", maxHold)
+			}
+		}
+	})
+}
+
+// BenchmarkQuotaOverview 为 TestQuotaOverviewScale 的号池（20 个模型 × 普通、Ultra 号池，另有 20 个陪衬集）上一次一览的耗时，
+// 另报平均持锁（hold-µs/op）
+func BenchmarkQuotaOverview(b *testing.B) {
+	pool, _, modelIDs := scaleQuotaPool(b, scaleQuotaModels)
+	scaleQuotaSets(pool, modelIDs, []PoolScope{PoolScopeNormal, PoolScopeUltra}, true)
+	var hold time.Duration
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		overview, err := pool.QuotaOverview(time.Now())
+		if err != nil {
+			b.Fatal(err)
+		}
+		hold += overview.Hold
+	}
+	b.ReportMetric(float64(hold.Microseconds())/float64(b.N), "hold-µs/op")
+}
+
+// BenchmarkCandidateSetRebuild 为合成号池（scaleQuotaPool，1.5 万个账户、1.2 万个冷却）上一个重集（普通号池、覆盖全部 Free 账户）
+// 全量重建一次的耗时：候选集另存冷却类别后，重建要多读决定期限的那一条冷却的原因。只用重建前后都有的函数，可以与加类别之前的版本对比
+func BenchmarkCandidateSetRebuild(b *testing.B) {
+	pool, _, modelIDs := scaleQuotaPool(b, scaleQuotaModels)
+	selection := AccountSelection{ModelID: modelIDs[0], Method: "generateContent", Pool: PoolScopeNormal}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	set := pool.candidateSetLocked(selection, time.Now())
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		pool.rebuildCandidateSetLocked(set, time.Now())
 	}
 }

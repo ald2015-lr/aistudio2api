@@ -277,6 +277,15 @@ func (fuzzer *indexFuzzer) randomScope() string {
 	}[fuzzer.random.Intn(6)]
 }
 
+// randomReason 随机取一个冷却原因，覆盖号池额度一览的每个类别（需要验证账号的两种原因另有暂停语义，不在随机变更里写）
+func (fuzzer *indexFuzzer) randomReason() string {
+	return []string{
+		"测试冷却", DailyQuotaKind + ": 测试", "每日限额（与另一通道共用额度，同步冷却）: 测试", MinuteQuotaKind + ": 测试",
+		RateLimitKind + ": 连续限流第 2 档，测试", ForbiddenModelReasonPrefix + "测试", "10 分钟内 2 个模型连续 3 " + ForbiddenPauseReasonSuffix,
+		"疑似登录失效，等待复核：测试",
+	}[fuzzer.random.Intn(8)]
+}
+
 // syncDerivedLocked 跳过节流，把目录变化对其他账户 Build 通道的影响同步到候选索引：状态口径的冷却期限重算、含 Build 通道的候选集重建。
 // 生产路径按 schedulingBuildRebuildInterval 节流（最多晚一秒），核对前先同步再与逐个账户现算的参考实现比较
 func (p *AccountPool) syncDerivedLocked(now time.Time) {
@@ -297,12 +306,41 @@ func (fuzzer *indexFuzzer) mutate() {
 	switch random.Intn(25) {
 	case 0, 1, 2:
 		accountID := fuzzer.randomID()
+		scope := fuzzer.randomScope()
 		until := now.Add(time.Duration(5+random.Intn(60)) * time.Millisecond)
 		if random.Intn(5) == 0 {
 			until = now.Add(time.Hour)
 		}
-		err := pool.MarkCooldownIfGeneration(accountID, fuzzer.randomScope(), pool.ModelAccessGeneration(accountID), now, until, "测试冷却")
-		if err != nil && !strings.Contains(err.Error(), "账户不存在") {
+		// 两成改写一个仍生效的冷却：期限不变、换一个原因，只有冷却类别变化（见 updateCandidateLocked），核对时检查类别
+		if random.Intn(5) == 0 {
+			type activeCooldown struct {
+				accountID, scope string
+				until            time.Time
+			}
+			var active []activeCooldown
+			pool.mu.Lock()
+			for _, id := range fuzzer.ids {
+				account := pool.byID[id]
+				if account == nil {
+					continue
+				}
+				for _, key := range slices.Sorted(maps.Keys(account.runtime.Cooldowns)) {
+					if cooldown := account.runtime.Cooldowns[key]; cooldown.Active(now) {
+						if key == globalCooldownKey {
+							key = ""
+						}
+						active = append(active, activeCooldown{accountID: id, scope: key, until: cooldown.Until})
+					}
+				}
+			}
+			pool.mu.Unlock()
+			if len(active) > 0 {
+				pick := active[random.Intn(len(active))]
+				accountID, scope, until = pick.accountID, pick.scope, pick.until
+			}
+		}
+		err := pool.MarkCooldownIfGeneration(accountID, scope, pool.ModelAccessGeneration(accountID), now, until, fuzzer.randomReason())
+		if err != nil && !strings.Contains(err.Error(), "账户不存在") && !strings.Contains(err.Error(), "冷却期限必须在未来") {
 			fuzzer.t.Fatalf("MarkCooldownIfGeneration: %v", err)
 		}
 	case 3:
