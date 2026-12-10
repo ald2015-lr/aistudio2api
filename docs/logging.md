@@ -787,7 +787,7 @@ WARN  account@example.com  函数调用之后上游结束生成，客户端已�
 WARN  account@example.com  函数调用之后上游结束生成，客户端已收到完整的函数调用，按正常完成结束 | 原因=上游以内容策略类原因结束生成: safety
 ```
 
-系统提示里有 Claude Code 的计费行（行首为 `x-anthropic-billing-header:`，Claude Code 写在开头的计费归属行，内容随客户端版本变化）时，删去后再发送，所有生成入口都在选号前写一条进度 `已删除系统提示里 Claude Code 的计费行（x-anthropic-billing-header，<N> 处）：随客户端版本变化、对 Gemini 没有意义，删去后系统提示前缀可复用上游缓存`（INFO，来源 `service`，进入排查记录的 `timeline`，不写提示原文）；删除后系统提示为空时另写 `；删除后系统提示为空，不再发送系统提示`。只删前缀与其后的 `key=value;` 字段：这一行没有别的内容时整行删除，多段系统提示首尾相连、计费块和下一段粘成一行时保留同一行其后的文本（规则见 [protocol.md](protocol.md)）。Claude Code 的每个请求都带这一行，这是常规整理，按 INFO 写，不按 WARN 淹没告警。计数接口同样删除、不记这一行。
+系统提示里有 Claude Code 的计费行（行首为 `x-anthropic-billing-header:`，Claude Code 写在开头的计费归属行，内容随客户端版本变化）时，删去后再发送，所有生成入口都在选号前写一条进度 `已删除系统提示里 Claude Code 的计费行（x-anthropic-billing-header，<N> 处）：随客户端版本变化、对 Gemini 没有意义，删去后系统提示前缀可复用上游缓存`（INFO，来源 `service`，进入排查记录的 `timeline`，不写提示原文）；删除后系统提示为空时另写 `；删除后系统提示为空，不再发送系统提示`。只删前缀与其后的 `key=value;` 字段：这一行没有别的内容时整行删除；Gemini `systemInstruction` 的多个 part 首尾相连（或字符串里已经粘在一起）、计费块和下一段粘成一行时保留同一行其后的文本（OpenAI Chat 与 Responses 的 content 数组各段以换行拼接，计费块自成一行；规则见 [protocol.md](protocol.md)）。Claude Code 的每个请求都带这一行，这是常规整理，按 INFO 写，不按 WARN 淹没告警。计数接口同样删除、不记这一行。
 
 ```text
 INFO  service  已删除系统提示里 Claude Code 的计费行（x-anthropic-billing-header，1 处）：随客户端版本变化、对 Gemini 没有意义，删去后系统提示前缀可复用上游缓存

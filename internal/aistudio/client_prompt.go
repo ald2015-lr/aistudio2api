@@ -16,9 +16,10 @@ var billingHeader = regexp.MustCompile(`(?m)^x-anthropic-billing-header:(?:[ \t]
 // DropClientBillingHeader 删除系统提示里 Claude Code 的计费行，返回删除后的系统提示与删除的处数。
 // 这一行随客户端版本（可能也随会话）变化，对 Gemini 没有意义，又在系统提示最前面：每次不同就让整段系统提示前缀无法复用上游缓存，
 // 还把客户端信息带给上游。只按行首前缀匹配（与上游 Mag1cFall/AIStudio2API 相同，行首有空白的不算），只删前缀与其后的 key=value 字段：
-// 这一行没有别的内容时整行删除（与按行切分、去掉这一行再以换行拼接相同）；同一行在字段之后还有文本时保留这些文本——OpenAI Chat、
-// Responses 与 Gemini 把系统提示的多段首尾相连，经 claude-code-router、LiteLLM 等转换器转来的计费块（不以换行结尾）会和下一段
-// （身份句或正文）粘成一行，整行删除会连带删掉它们（上游逐段处理，不会这样）。其余内容逐字节不变；删除后只剩空白时返回空串
+// 这一行没有别的内容时整行删除（与按行切分、去掉这一行再以换行拼接相同）；同一行在字段之后还有文本时保留这些文本——Gemini 把
+// systemInstruction 的多个 part 首尾相连，经 claude-code-router、LiteLLM 等转换器转来的计费块（不以换行结尾）会和下一段（身份句或正文）
+// 粘成一行，字符串形式的系统提示里也可能已经这样粘在一起，整行删除会连带删掉它们（上游逐段处理，不会这样）。OpenAI Chat 与 Responses
+// 数组形式的各段以换行拼接，自成一段的计费块自成一行、整行删除。其余内容逐字节不变；删除后只剩空白时返回空串
 // （这段系统提示不再发送）。没有计费行时原样返回、删除处数为 0
 func DropClientBillingHeader(system string) (string, int) {
 	if !strings.Contains(system, BillingHeaderPrefix) {

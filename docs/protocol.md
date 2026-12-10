@@ -429,7 +429,7 @@ system instruction：
 [[[null, "<SYSTEM_TEXT>"]], "user"]
 ```
 
-客户端的系统提示在协议转换之后、按工具设置追加要求之前统一整理一次（协议层 `prepareClientSystem`，各生成入口与 Gemini `countTokens`、Anthropic `count_tokens` 相同，计数与实际发送的内容一致）：删除 Claude Code 写在系统提示开头的计费归属行（`x-anthropic-billing-header: cc_version=…; cc_entrypoint=…;`，随客户端版本变化、对 Gemini 没有意义，一变就让整段系统提示前缀无法复用上游缓存）。只按行首前缀匹配，只删前缀与其后以分号结尾的 `key=value` 字段（值里没有空白；最后一个字段没有分号时只在它一直到行尾时才删）：这一行没有别的内容时整行删除；同一行在字段之后还有文本时保留这些文本——OpenAI Chat、Responses 与 Gemini 把多段系统提示首尾相连，经 claude-code-router、LiteLLM 等转换器转来的计费块（不以换行结尾）会和下一段（身份句或正文）粘成一行，整行删除会连带删掉它们。其余内容逐字节不变，删除后只剩空白时不发送系统提示；删除时在该请求的管理日志按 INFO 记一行（不写原文，见 [logging.md](logging.md)）。之后再按 `OMNI_IGNORE_SYSTEM_PROMPT` 处理 Omni 视频模型。不带这一行的请求不变。本服务的 Live 不接受系统提示，不涉及。系统提示不参与 WAA binding。
+客户端的系统提示在协议转换之后、按工具设置追加要求之前统一整理一次（协议层 `prepareClientSystem`，各生成入口与 Gemini `countTokens`、Anthropic `count_tokens` 相同，计数与实际发送的内容一致）：删除 Claude Code 写在系统提示开头的计费归属行（`x-anthropic-billing-header: cc_version=…; cc_entrypoint=…;`，随客户端版本变化、对 Gemini 没有意义，一变就让整段系统提示前缀无法复用上游缓存）。只按行首前缀匹配，只删前缀与其后以分号结尾的 `key=value` 字段（值里没有空白；最后一个字段没有分号时只在它一直到行尾时才删）：这一行没有别的内容时整行删除；同一行在字段之后还有文本时保留这些文本——Gemini 把 `systemInstruction` 的多个 part 首尾相连，经 claude-code-router、LiteLLM 等转换器转来的计费块（不以换行结尾）会和下一段（身份句或正文）粘成一行，字符串形式的系统提示里也可能已经这样粘在一起，整行删除会连带删掉它们（这种同一行的处理对 Gemini 与字符串形式照旧适用）。OpenAI Chat 与 Responses 的 system、developer 消息为 content 数组时各段文本以换行拼接（照原项目 v0.3.18；空文本占位不算，各段不去首尾空白，段末已有换行时多一行空行；原先首尾相连），自成一段的计费块因此自成一行、整行删除；多条 system 消息之间照旧以换行拼接，`instructions` 与 Anthropic 的 system 块不变。其余内容逐字节不变，删除后只剩空白时不发送系统提示；删除时在该请求的管理日志按 INFO 记一行（不写原文，见 [logging.md](logging.md)）。之后再按 `OMNI_IGNORE_SYSTEM_PROMPT` 处理 Omni 视频模型。不带这一行的请求不变。本服务的 Live 不接受系统提示，不涉及。系统提示不参与 WAA binding。
 
 ### GenerateContent
 

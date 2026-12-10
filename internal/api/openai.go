@@ -663,19 +663,24 @@ func openAIRole(role string) (aistudio.Role, error) {
 	}
 }
 
+// openAITextContent 返回 OpenAI Chat、Responses 的 system、developer 消息文本：字符串原样返回；数组的各段文本以换行拼接
+// （空文本占位不算，各段不去首尾空白，照原项目 v0.3.18；原先首尾相连，经转换器转来的多块系统提示会把上一段结尾与下一段开头粘成一行），
+// 含媒体时返回错误。Gemini systemInstruction 的多个 part 仍首尾相连，不经过这里
 func openAITextContent(raw json.RawMessage) (string, error) {
 	parts, err := openAIContentParts(raw)
 	if err != nil {
 		return "", err
 	}
-	var text strings.Builder
+	texts := make([]string, 0, len(parts))
 	for _, part := range parts {
 		if part.Text == "" && (part.InlineData != nil || part.File != nil) {
 			return "", fmt.Errorf("system content must be text")
 		}
-		text.WriteString(part.Text)
+		if part.Text != "" {
+			texts = append(texts, part.Text)
+		}
 	}
-	return text.String(), nil
+	return strings.Join(texts, "\n"), nil
 }
 
 // openAIContentParts 转换文本与媒体并省略空文本占位

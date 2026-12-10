@@ -35,7 +35,7 @@ func billingNotes(notes []string) []string {
 }
 
 // TestDropClientBillingHeader 只删行首为 x-anthropic-billing-header: 的计费字段：这一行没有别的内容时整行删除（与按行切分后去掉这一行
-// 再拼接相同），其余行逐字节不变；计费块与下一段粘成一行时（多段系统提示首尾相连）只删字段，身份句与正文保留；删空时为空串；
+// 再拼接相同），其余行逐字节不变；计费块与下一段粘成一行时（Gemini 多个 part 首尾相连，或字符串里已经粘在一起）只删字段，身份句与正文保留；删空时为空串；
 // 没有这一行时原样返回
 func TestDropClientBillingHeader(t *testing.T) {
 	for _, test := range []struct {
@@ -94,19 +94,19 @@ func TestBillingHeaderDroppedAcrossEntries(t *testing.T) {
 		{name: "Anthropic 没有计费行", path: "/v1/messages", header: anthropic,
 			body: `{"model":"gemini-2.5-flash","max_tokens":16,"system":"Keep  spacing\n\nexact.","messages":[{"role":"user","content":"hi"}]}`,
 			want: "Keep  spacing\n\nexact.", notes: 0},
-		{name: "OpenAI Chat content 数组（转换器把各块首尾相连）", path: "/v1/chat/completions",
+		{name: "OpenAI Chat content 数组（各块以换行拼接，计费块自成一行）", path: "/v1/chat/completions",
 			body: `{"model":"gemini-2.5-flash","messages":[{"role":"system","content":[{"type":"text","text":"` + billingLine + `"},` +
 				`{"type":"text","text":"You are Claude Code, Anthropic's official CLI for Claude."},{"type":"text","text":"\nYou are an interactive CLI tool.\nRule 2"}]},` +
 				`{"role":"user","content":"hi"}]}`,
-			want: "You are Claude Code, Anthropic's official CLI for Claude.\nYou are an interactive CLI tool.\nRule 2", notes: 1},
+			want: "You are Claude Code, Anthropic's official CLI for Claude.\n\nYou are an interactive CLI tool.\nRule 2", notes: 1},
 		{name: "OpenAI Chat 已粘成一行的字符串", path: "/v1/chat/completions",
 			body: `{"model":"gemini-2.5-flash","messages":[{"role":"system","content":"` + billingLine + `You are Claude Code.\nRule 1"},{"role":"user","content":"hi"}]}`,
 			want: "You are Claude Code.\nRule 1", notes: 1},
-		{name: "Responses developer content 数组", path: "/v1/responses",
+		{name: "Responses developer content 数组（各块以换行拼接）", path: "/v1/responses",
 			body: `{"model":"gemini-2.5-flash","input":[{"role":"developer","content":[{"type":"input_text","text":"` + billingLine + `"},` +
 				`{"type":"input_text","text":"You are Claude Code."},{"type":"input_text","text":"Rule 1"}]},{"role":"user","content":"hi"}]}`,
-			want: "You are Claude Code.Rule 1", notes: 1},
-		{name: "Gemini 多个 part", path: "/v1beta/models/gemini-2.5-flash:generateContent",
+			want: "You are Claude Code.\nRule 1", notes: 1},
+		{name: "Gemini 多个 part（首尾相连，计费块与下一段粘成一行）", path: "/v1beta/models/gemini-2.5-flash:generateContent",
 			body: `{"systemInstruction":{"parts":[{"text":"` + billingLine + `"},{"text":"You are Claude Code."},{"text":"\nRule 1"}]},` +
 				`"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`,
 			want: "You are Claude Code.\nRule 1", notes: 1},
