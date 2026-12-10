@@ -595,3 +595,170 @@ func BenchmarkCandidateSetRebuild(b *testing.B) {
 		pool.rebuildCandidateSetLocked(set, time.Now())
 	}
 }
+
+// cachedModelsBenchPool 返回 1.24 万个账户的内存账户池，Build 启用：Playground 目录为形状接近解析结果的 internTestCatalog(60, 15)，
+// Build 目录 35 个模型（20 个与 Playground 同 ID）。shared 为假时每个账户各一份拷贝（按内容共用之前），为真时全部共用一份
+func cachedModelsBenchPool(b *testing.B, shared bool) *AccountPool {
+	b.Helper()
+	const accounts = 12400
+	playground := internTestCatalog(60, 15)
+	buildRaw := internTestBuildRaw(35, 20)
+	build, _, err := ParseBuildModels(buildRaw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	var interns catalogInterns
+	sharedPlayground, _ := interns.intern(playground)
+	sharedBuild, _ := interns.intern(build)
+	list := make([]*Account, 0, accounts)
+	for index := 0; index < accounts; index++ {
+		account := indexTestAccount(fmt.Sprintf("bench-%05d@example.com", index), BenefitTierFree, nil)
+		account.Models, account.buildModels = sharedPlayground, sharedBuild
+		if !shared {
+			fresh, _, err := ParseBuildModels(buildRaw)
+			if err != nil {
+				b.Fatal(err)
+			}
+			account.Models, account.buildModels = cloneAccountModels(playground), cloneAccountModels(fresh)
+		}
+		list = append(list, account)
+	}
+	pool := NewAccountPool(list, 2)
+	pool.SetUpstreamChannels([]Channel{ChannelPlayground, ChannelBuild})
+	return pool
+}
+
+// BenchmarkCachedModels 为 CachedModels 在 1.24 万个账户上的开销，分开报告账户池锁内（收集各账户目录与 buildOnlyModelsLocked）与
+// 锁外合并（mergeModelSets）的时间：distinct 为每个账户各一份目录（按内容共用之前），shared 为全部共用一份；reference 为改前逐份处理
+func BenchmarkCachedModels(b *testing.B) {
+	for _, shared := range []bool{false, true} {
+		name := "distinct"
+		if shared {
+			name = "shared"
+		}
+		b.Run(name, func(b *testing.B) {
+			pool := cachedModelsBenchPool(b, shared)
+			for _, variant := range []string{"reference", "dedupe"} {
+				buildOnly, merge := (*AccountPool).buildOnlyModelsLocked, mergeModelSets
+				if variant == "reference" {
+					buildOnly, merge = referenceBuildOnlyModelsLocked, referenceMergeModelSets
+				}
+				b.Run(variant, func(b *testing.B) {
+					var locked, merging time.Duration
+					for b.Loop() {
+						// 与 CachedModels 相同，只是分开计时
+						start := time.Now()
+						pool.mu.Lock()
+						sets := make([][]Model, 0, len(pool.accounts)+1)
+						for _, account := range pool.accounts {
+							if account != nil && account.Config.Enabled && len(account.Models) > 0 {
+								sets = append(sets, account.Models)
+							}
+						}
+						sets = append(sets, buildOnly(pool))
+						pool.mu.Unlock()
+						middle := time.Now()
+						merge(sets)
+						locked += middle.Sub(start)
+						merging += time.Since(middle)
+					}
+					b.ReportMetric(float64(locked.Nanoseconds())/float64(b.N), "lock-ns/op")
+					b.ReportMetric(float64(merging.Nanoseconds())/float64(b.N), "merge-ns/op")
+				})
+			}
+		})
+	}
+}
+
+// BenchmarkBuildOnlyModels 为合成号池（scalePool，14,933 个账户）启用 Build、全部账户共用一份 Build 目录（35 或 50 个模型，其中 20 个与
+// Playground 同 ID）时 buildOnlyModelsLocked 在账户池锁内的时间；reference 为改前逐个账户处理
+func BenchmarkBuildOnlyModels(b *testing.B) {
+	pool, _ := scalePool(b)
+	pool.SetUpstreamChannels([]Channel{ChannelPlayground, ChannelBuild})
+	catalog := scaleCatalog()
+	for _, size := range []int{35, 50} {
+		build := make([]Model, 0, size)
+		for index := 0; index < size; index++ {
+			id := fmt.Sprintf("bench-build-only-%02d", index)
+			if index < 20 {
+				id = catalog[index].ID
+			}
+			build = append(build, Model{ID: id, Methods: []string{"generateContent", "countTokens"}, Capabilities: map[string]bool{"chat_model": true}})
+		}
+		var interns catalogInterns
+		shared, _ := interns.intern(build)
+		pool.mu.Lock()
+		for _, account := range pool.accounts {
+			account.buildModels = shared
+		}
+		pool.eligibilityVersion++
+		pool.mu.Unlock()
+		for _, variant := range []string{"reference", "dedupe"} {
+			buildOnly := (*AccountPool).buildOnlyModelsLocked
+			if variant == "reference" {
+				buildOnly = referenceBuildOnlyModelsLocked
+			}
+			b.Run(fmt.Sprintf("%d/%s", size, variant), func(b *testing.B) {
+				for b.Loop() {
+					pool.mu.Lock()
+					buildOnly(pool)
+					pool.mu.Unlock()
+				}
+			})
+		}
+	}
+}
+
+// BenchmarkInternCatalogHit 为目录同步时取得共用切片、内容已在共用表里（多数同步）的开销：拷贝、散列与 reflect.DeepEqual，在账户池锁外
+func BenchmarkInternCatalogHit(b *testing.B) {
+	pool := NewAccountPool(nil, 1)
+	catalog := internTestCatalog(60, 15)
+	pool.internCatalog(catalog)
+	input := cloneModels(catalog)
+	b.ReportAllocs()
+	for b.Loop() {
+		pool.internCatalog(input)
+	}
+}
+
+// BenchmarkMergeModelSets12k 为锁外合并的开销：parse 为 1.24 万份 internTestCatalog(60, 15)，scale 为 scalePool 的 14,933 份
+// 24 个模型的小目录（两种目录形状的数字不能混比）；shared 为全部是同一份切片，distinct 为各自一份；reference 为改前逐份合并
+func BenchmarkMergeModelSets12k(b *testing.B) {
+	sets := func(count int, catalog []Model, shared bool) [][]Model {
+		result := make([][]Model, count)
+		for index := range result {
+			result[index] = catalog
+			if !shared {
+				result[index] = cloneAccountModels(catalog)
+			}
+		}
+		return result
+	}
+	for _, shape := range []struct {
+		name    string
+		count   int
+		catalog func() []Model
+	}{
+		{name: "parse", count: 12400, catalog: func() []Model { return internTestCatalog(60, 15) }},
+		{name: "scale", count: scaleFreeAccounts + scaleUltraAccounts, catalog: scaleCatalog},
+	} {
+		for _, shared := range []bool{false, true} {
+			name := shape.name + "/distinct"
+			if shared {
+				name = shape.name + "/shared"
+			}
+			input := sets(shape.count, cloneAccountModels(shape.catalog()), shared)
+			for _, variant := range []string{"reference", "dedupe"} {
+				merge := mergeModelSets
+				if variant == "reference" {
+					merge = referenceMergeModelSets
+				}
+				b.Run(name+"/"+variant, func(b *testing.B) {
+					for b.Loop() {
+						merge(input)
+					}
+				})
+			}
+		}
+	}
+}

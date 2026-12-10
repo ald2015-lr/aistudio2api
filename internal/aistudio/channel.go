@@ -325,17 +325,40 @@ func buildRequiresSpecialTool(modelID string) bool {
 
 // buildOnlyModelsLocked 返回启用账户 Build 目录中 Playground 目录没有的可生成模型。
 // 对 Playground 没有的模型，buildSupportsModelLocked 的结论只取决于"该账户 Build 目录里这个模型可生成"
-// 与"不是只能配合专用工具的模型"，这里直接按此判断，每个账户只遍历一次自己的 Build 目录
+// 与"不是只能配合专用工具的模型"，这里直接按此判断，每个账户只遍历一次自己的 Build 目录。
+//
+// CachedModels 在账户池锁内调用它（目录同步期间最多每秒一次）。账户的 Build 目录按内容共用切片（见 catalog_intern.go），
+// 上万个账户多半是同几份：这次调用里处理过的切片（按身份与长度）再遇到时跳过，结果与逐个账户处理完全相同。
+//   - 跳过的切片 S 加不进任何模型：S 处理完时它的每个模型或已加入、或因已在 seen 里、Playground 索引里有、不可生成或只能配合专用工具
+//     而不加入。seen 只增不减，可生成与否只取决于切片（accountBuildGeneratesLocked 是 Build 目录的纯函数），索引里有没有取决于索引，
+//     所以只在索引与处理 S 时是同一个版本、且此刻查索引不会重建时跳过（见 buildSliceRepeatLocked）；处理途中索引重建过的 S 不记，
+//     再遇到照常处理。不记只是防御：途中重建会把版本改成 catalogVersion、与处理前的版本不同，版本条件本来就不会跳过它
+//     （索引从无到有而版本号不变时照样记下：S 的查询都在建好索引之后）。
+//   - 索引在查询时按目录版本与节流（账户超过 200 个时每秒最多重建一次）重建，一次调用里可能在节流到期后重建一次。跳过的切片里
+//     原来会做的查询都在不重建时才省掉，所以重建发生在与原来相同的那次查询上；唯一的差别是节流期限在跳过的切片上只读一次时钟、
+//     不再逐个查询读（相差几微秒），结果等于原来的代码在期限晚几微秒时的结果。
+//   - 跳过时没有做的只有重复账户的 accountBuildGeneratesLocked（账户上的缓存，其他调用方用到时照常重建）
 func (p *AccountPool) buildOnlyModelsLocked() []Model {
 	if !p.channelEnabledLocked(ChannelBuild) {
 		return nil
 	}
+	type sliceKey struct {
+		first  *Model
+		length int
+	}
 	var models []Model
 	seen := make(map[string]struct{})
+	// processed 记下本次已处理过的 Build 目录切片与处理时 Playground 索引的版本
+	processed := make(map[sliceKey]uint64)
 	for _, account := range p.accounts {
 		if account == nil || !account.Config.Enabled || len(account.buildModels) == 0 {
 			continue
 		}
+		key := sliceKey{first: catalogIdentity(account.buildModels), length: len(account.buildModels)}
+		if version, done := processed[key]; done && p.buildSliceRepeatLocked(version) {
+			continue
+		}
+		before := p.playgroundIndexVersion
 		generates := accountBuildGeneratesLocked(account)
 		for _, model := range account.buildModels {
 			if _, exists := seen[model.ID]; exists {
@@ -350,8 +373,19 @@ func (p *AccountPool) buildOnlyModelsLocked() []Model {
 			seen[model.ID] = struct{}{}
 			models = append(models, cloneAccountModels([]Model{model})[0])
 		}
+		if p.playgroundIndexVersion == before {
+			processed[key] = before
+		}
 	}
 	return models
+}
+
+// buildSliceRepeatLocked 判断 buildOnlyModelsLocked 这次已处理过、处理时 Playground 索引版本为 version 的 Build 目录切片能否跳过：
+// 索引存在、版本与处理时相同，且此刻查索引不会重建（已是最新，或节流未到；与 ensurePlaygroundIndexLocked 提前返回的条件相同）。
+// 调用方持有 p.mu
+func (p *AccountPool) buildSliceRepeatLocked(version uint64) bool {
+	return p.playgroundIndex != nil && version == p.playgroundIndexVersion &&
+		(p.playgroundIndexVersion == p.catalogVersion || !p.playgroundIndexRebuildDue())
 }
 
 func (p *AccountPool) hasPlaygroundModelLocked(modelID string) bool {
