@@ -49,15 +49,16 @@ func (p *AccountPool) SetUpstreamChannels(channels []Channel) {
 	p.notifyLocked()
 }
 
-// SetBuildCatalog 保存账户 Build 代理返回的 Gemini API 模型目录
+// SetBuildCatalog 保存账户 Build 代理返回的 Gemini API 模型目录：按内容共用一份（见 catalog_intern.go），空目录同样存为非 nil 的空切片
 func (p *AccountPool) SetBuildCatalog(accountID string, models []Model) error {
+	shared := p.internCatalog(models)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	account := p.byID[strings.TrimSpace(accountID)]
 	if account == nil {
 		return ErrAccountNotFound
 	}
-	account.buildModels = cloneAccountModels(models)
+	account.buildModels = shared
 	p.eligibilityVersion++
 	p.accountChangedLocked(account)
 	p.notifyLocked()

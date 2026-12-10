@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -715,6 +716,10 @@ func cloneModels(models []Model) []Model {
 		result[index] = model
 		result[index].Methods = append([]string(nil), model.Methods...)
 		result[index].AccessModes = append([]int64(nil), model.AccessModes...)
+		if model.Channels != nil {
+			// 保持 nil 与空切片的区别（JSON 与 reflect.DeepEqual 不变），不与原切片共用底层数组
+			result[index].Channels = slices.Clone(model.Channels)
+		}
 		if model.Capabilities != nil {
 			result[index].Capabilities = make(map[string]bool, len(model.Capabilities))
 			for key, value := range model.Capabilities {

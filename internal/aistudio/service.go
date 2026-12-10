@@ -425,7 +425,7 @@ func (s *PooledService) CatalogSnapshot(accountID string) (CatalogSnapshot, bool
 }
 
 // CachedModels 返回启用账户最近同步目录的并集。
-// 锁内只收集各账户目录的引用（账户目录更新时整体替换为新拷贝、从不原地修改，引用在锁外只读是安全的），
+// 锁内只收集各账户目录的引用（账户目录更新时整体替换为按内容共用的只读切片、从不原地修改，引用在锁外只读是安全的），
 // 合并在锁外进行：账户多时合并开销可观，放在全局账户池锁内会让所有请求在这段时间里拿不到锁
 func (s *PooledService) CachedModels() []Model {
 	s.pool.mu.Lock()

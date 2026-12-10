@@ -75,8 +75,8 @@ func accountCatalogKeyLocked(account *Account) uint64 {
 	return account.catalogKey
 }
 
-// accountBuildKeyLocked 返回账户 Build 目录的内容键（模型 ID 的散列），Build 目录切片被替换时才重算。目录同步每次都换一份切片，
-// 内容多半不变；只用于按内容去重（见 tierRuleReportLocked）；调用方持有 p.mu
+// accountBuildKeyLocked 返回账户 Build 目录的内容键（模型 ID 的散列），Build 目录切片被替换时才重算（内容不变的同步拿到同一份
+// 共用切片，见 catalog_intern.go，不重算）；只用于按内容去重（见 tierRuleReportLocked）；调用方持有 p.mu
 func accountBuildKeyLocked(account *Account) uint64 {
 	if account.buildKeySource != nil && sameModelSlice(account.buildKeySource, account.buildModels) {
 		return account.buildKey

@@ -201,9 +201,9 @@ func (rules modelTierRules) catalogMasks(models []Model) map[string]tierMask {
 }
 
 // accountTierMasksLocked 返回账户 Playground 目录里受规则限制的模型允许的权益（见 catalogMasks）。候选判断对每个账户、每个模型都要
-// 查一次，逐次按别名与小写匹配（maskFor）要读每个目录项的别名，账户的目录各自独立、几乎都不在缓存里，在账户池锁内的开销约为
-// 候选判断本身的一倍；所以按目录切片与规则版本缓存在账户上，同一份目录内容（accountCatalogKeyLocked）在账户之间共享，
-// 规则变化后每种目录只算一次。调用方持有 p.mu
+// 查一次，逐次按别名与小写匹配（maskFor）要读每个目录项的别名；当初账户的目录各自一份、几乎都不在 CPU 缓存里，在账户池锁内的开销
+// 约为候选判断本身的一倍。所以按目录切片与规则版本缓存在账户上，同一份目录内容（accountCatalogKeyLocked）在账户之间共享，
+// 规则变化后每种目录只算一次；现在目录按内容共用切片（见 catalog_intern.go），按账户的缓存仍省掉逐次按别名匹配。调用方持有 p.mu
 func (p *AccountPool) accountTierMasksLocked(account *Account) map[string]tierMask {
 	if account.tierMasksSource != nil && account.tierMasksRules == p.tierRulesVersion && sameModelSlice(account.tierMasksSource, account.Models) {
 		return account.tierMasks
@@ -413,8 +413,9 @@ func (p *AccountPool) tierRuleReportLocked() TierRuleReport {
 	if !report.Checked {
 		return TierRuleReport{}
 	}
-	// Build 目录只用来判断规则名称在不在某个目录里：Playground 目录里都已找到时不再看；同一份内容只扫描一次（目录同步每次都换
-	// 一份切片、内容多半不变，原先每次重算都逐个账户、逐个模型扫描，几千个账户时在账户池锁内要约 10ms）
+	// Build 目录只用来判断规则名称在不在某个目录里：Playground 目录里都已找到时不再看；同一份内容（按内容键）只扫描一次（当初目录
+	// 同步每次都换一份切片、内容多半不变，每次重算都逐个账户、逐个模型扫描，几千个账户时在账户池锁内要约 10ms；现在内容相同的目录
+	// 按内容共用切片，见 catalog_intern.go，按内容键去重仍省掉重复扫描）
 	buildSeen := make(map[uint64]struct{})
 	for _, account := range p.accounts {
 		if len(present) == len(byName) {

@@ -164,7 +164,7 @@ type CatalogRestore struct {
 	AccountID string
 	// Tier 为缓存时的权益，与账户运行态记录的权益不一致时不恢复（权益决定号池与权益头）
 	Tier BenefitTier
-	// Playground 为 Playground 目录；同一份缓存目录的账户应传同一个切片（指纹按切片只算一次），恢复时各自拷贝
+	// Playground 为 Playground 目录；同一份缓存目录的账户应传同一个切片（指纹按切片只算一次），恢复时按内容共用（见 catalog_intern.go）
 	Playground []Model
 	// Build 与 BuildSynced 为 Build 目录及其是否同步过（Build 未启用时为假，不恢复 Build 目录）
 	Build       []Model
@@ -190,8 +190,9 @@ type CatalogRestoreResult struct {
 // RestoreCatalogs 用写盘缓存恢复账户的目录与权益：一次加锁处理全部账户，不走 updateRuntime（逐个走是上万次 flock 加读文件），
 // 不写 runtime-state。恢复后账户与刚同步过一样：initializedAt 为恢复时刻，之后的同步按“更新”处理（SetCatalog 的 firstCatalog 为假，
 // 目录是否变化与恢复的目录比较）。已经同步过目录的账户（initializedAt 非零）不覆盖。停用账户也恢复：启用时就不必再同步。
-// 目录指纹与拷贝在锁外按目录切片各做一次，同一份缓存目录的账户共用一份只读拷贝：账户目录从不原地修改（更新时整体替换，
-// 见 SetCatalog 与 CachedModels），共用是安全的；逐个账户拷贝 1.2 万次要在锁内花半秒以上
+// 目录指纹与共用切片在锁外按目录切片各取一次（共用切片经 catalogInterns，与之后目录同步存的是同一份），内容相同的账户共用一份只读切片：
+// 账户目录从不原地修改（更新时整体替换，见 SetCatalog 与 CachedModels），共用是安全的；逐个账户拷贝 1.2 万次要在锁内花半秒以上。
+// 共用表整批存到账户上、解锁之后才清理
 func (p *AccountPool) RestoreCatalogs(items []CatalogRestore) CatalogRestoreResult {
 	var result CatalogRestoreResult
 	if p == nil || len(items) == 0 {
@@ -214,11 +215,14 @@ func (p *AccountPool) RestoreCatalogs(items []CatalogRestore) CatalogRestoreResu
 	}
 	fingerprintMemo := make(map[fingerprintKey]string)
 	copies := make(map[sliceKey][]Model)
+	sweepDue := false
 	copyOf := func(models []Model) []Model {
 		key := keyOf(models)
 		copied, exists := copies[key]
 		if !exists {
-			copied = cloneAccountModels(models)
+			var due bool
+			copied, due = p.catalogInterns.intern(models)
+			sweepDue = sweepDue || due
 			copies[key] = copied
 		}
 		return copied
@@ -239,6 +243,13 @@ func (p *AccountPool) RestoreCatalogs(items []CatalogRestore) CatalogRestoreResu
 			builds[index] = copyOf(item.Build)
 		}
 	}
+	// 整批存到账户上之后再清理：批内条目在存好之前不算“有账户引用”，中途清理两轮会把它们丢掉。
+	// 注册在 defer p.mu.Unlock() 之前，于解锁之后执行（清理要取 p.mu）
+	defer func() {
+		if sweepDue {
+			p.sweepCatalogInterns()
+		}
+	}()
 	now := time.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -570,7 +570,7 @@ type Account struct {
 	RuntimePath       string        `json:"-"`
 	Config            AccountConfig `json:"config"`
 	StorageState      StorageState  `json:"-"`
-	Models            []Model       `json:"models,omitempty"`
+	Models            []Model       `json:"models,omitempty"` // Playground 目录：按内容共用的只读切片（见 catalog_intern.go），只整体替换，不得原地修改
 	BenefitTier       BenefitTier   `json:"benefit_tier"`
 	State             AccountState  `json:"state"`
 	LastUsed          time.Time     `json:"last_used,omitempty"`
@@ -601,7 +601,9 @@ type Account struct {
 	modelAccessGeneration uint64
 	stateMessage          string
 	initializedAt         time.Time
-	buildModels           []Model
+	// buildModels 为 Build 目录，nil 表示还没有同步过：按内容共用的只读切片（见 catalog_intern.go），只整体替换，不得原地修改；
+	// 受账户池 mu 保护
+	buildModels []Model
 	// buildPaused 为该账户的 Build 生成暂停（官网对它返回 PROXY_GENERATION_DISABLED，见 build_pause.go），受账户池 mu 保护
 	buildPaused bool
 	// deviceBound 缓存认证扩展里有没有 Chrome 续签材料的判断（见 deviceBoundLocked），受账户池 mu 保护
@@ -856,6 +858,8 @@ type AccountPool struct {
 	// tierMasksByCatalogRules 为计算时的规则版本；均受 mu 保护
 	tierMasksByCatalog      map[uint64]map[string]tierMask
 	tierMasksByCatalogRules uint64
+	// catalogInterns 为按内容共用的目录切片（见 catalog_intern.go），受它自己的 mu 保护
+	catalogInterns catalogInterns
 	// poolRuleVersion 在号池划分规则（PRO_POOL、ULTRA_INCLUDE_PRO、权益规则）每次实际切换时加一，无锁读取，供 app 层按版本作废派生缓存
 	poolRuleVersion atomic.Uint64
 	statusCache     []AccountStatus
@@ -3387,6 +3391,8 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 	if err != nil {
 		return err
 	}
+	// 目录按内容共用一份（见 catalog_intern.go）：锁外取得；内容与上次相同时就是账户现在的切片。下面是否变化仍拿原始入参比较
+	shared := p.internCatalog(models)
 	_, err = p.updateRuntime(accountID, func(account *Account, runtimeState *accountRuntimeState) (bool, func(*Account), error) {
 		previousGeneration := account.modelAccessGeneration
 		firstCatalog := account.initializedAt.IsZero()
@@ -3413,7 +3419,7 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 				account.modelAccessGeneration++
 			}
 			account.BenefitTier = tier
-			account.Models = cloneAccountModels(models)
+			account.Models = shared
 			setCatalogKeyLocked(account, fingerprint)
 			p.catalogVersion++
 			if firstCatalog || tierChanged || catalogChanged {
@@ -5711,6 +5717,10 @@ func cloneAccountModels(models []Model) []Model {
 		result[index] = model
 		result[index].Methods = append([]string(nil), model.Methods...)
 		result[index].AccessModes = append([]int64(nil), model.AccessModes...)
+		if model.Channels != nil {
+			// 保持 nil 与空切片的区别（JSON 与 reflect.DeepEqual 不变），不与原切片共用底层数组
+			result[index].Channels = slices.Clone(model.Channels)
+		}
 		if model.Capabilities != nil {
 			result[index].Capabilities = make(map[string]bool, len(model.Capabilities))
 			for key, value := range model.Capabilities {
