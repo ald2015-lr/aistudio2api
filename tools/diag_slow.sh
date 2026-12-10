@@ -821,6 +821,18 @@ served = second.get("models") or {}
 if served:
     print(f"  上游实际服务的模型与请求不同（只能核对 Build 通道）：启动以来 {served.get('mismatches', 0)} 次，应为 0"
           + (f"；最近一次 {served.get('last')}" if served.get("last") else ""))
+cache, cache_before = second.get("token_cache"), first.get("token_cache") or {}
+if cache:
+    lookups = cache["hits"] + cache["misses"]
+    looked_bytes = cache["hit_bytes"] + cache["miss_bytes"]
+    byte_rate = cache["hit_bytes"] * 100 / max(looked_bytes, 1)
+    recent_hits = cache["hits"] - cache_before.get("hits", 0)
+    recent = lookups - cache_before.get("hits", 0) - cache_before.get("misses", 0)
+    print(f"  本地分词缓存（启动以来）：≥1 KB 文本命中 {cache['hits'] * 100 / max(lookups, 1):.0f}%（按字节 {byte_rate:.0f}%），"
+          f"这 5 秒 {recent_hits}/{recent} 次；条目 {cache['entries']}/{cache['limit']}，淘汰 {cache['evictions']}；"
+          f"不足 1 KB、不缓存的文本占 {cache['small_bytes'] * 100 / max(cache['small_bytes'] + looked_bytes, 1):.0f}% 字节")
+    if cache["evictions"] > 0 and byte_rate < 50:
+        print("  ⚠ 条目已满在淘汰且按字节命中率低于 50%：上限可能偏小")
 if busy >= 50:
     print("  ⚠ 账户池锁占用率超过 50%：调度会在锁上排队，这是\"排队分配账号\"随并发变慢的直接原因，看上面耗时最多的持锁位置")
 PY

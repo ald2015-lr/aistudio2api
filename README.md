@@ -1708,7 +1708,7 @@ Gemini 的思考也算在最大输出里，客户端把最大输出设得很小�
 
 排查记录证实，上游对相同、甚至只差几百个字的请求会返回完全相同的回复：换 seed、换账号、温度调到 1.5 都没有用，回复正文、输出 token 数和思考 token 数都完全一致（上游不理会 seed，采样结果由输入决定）。本服务没有任何回复缓存，每次都是上游重新生成。因此默认开启「给请求加不可见随机后缀」（服务配置页，或 .env 中 `REPEAT_PROMPT_NONCE=true`）：在最后一条用户消息末尾加入不可见的零宽字符，让每次发给上游的输入都不同。客户端指定了 seed 或温度设为 0（需要可复现）时不加，带工具结果的轮次不改动。效果可在 `/api/debug/duplicates` 中查看。
 
-管理接口（仅本机或管理密码）：`GET /api/debug/traces`、`GET /api/debug/traces/{name}`、`DELETE /api/debug/traces`、`GET /api/debug/duplicates`、`GET /api/debug/perf`（账户池锁与浏览器命令统计，`./start.sh diag` 第 4b 段会按 5 秒采样换算成每秒数据）。
+管理接口（仅本机或管理密码）：`GET /api/debug/traces`、`GET /api/debug/traces/{name}`、`DELETE /api/debug/traces`、`GET /api/debug/duplicates`、`GET /api/debug/perf`（账户池锁与浏览器命令统计、本地分词缓存命中统计，`./start.sh diag` 第 4b 段会按 5 秒采样换算成每秒数据）。
 
 ## 贡献
 
