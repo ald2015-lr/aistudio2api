@@ -418,7 +418,8 @@ func (s *PooledService) UploadFile(ctx context.Context, request UploadRequest) (
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(attemptCtx), driveCleanupTimeout)
 			cleanupErr := s.client.deleteDriveFile(cleanupCtx, request.AccountID, token, file.ID)
 			cancel()
-			if cleanupErr != nil {
+			// DriveDelete 返回 404 时文件已经不在，不记回收失败
+			if cleanupErr != nil && !driveFileNotFound(cleanupErr, "DriveDelete") {
 				slog.Warn("Drive 文件回收失败", "account", request.AccountID, "file", file.ID, "error", cleanupErr)
 			}
 		}

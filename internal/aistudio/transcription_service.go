@@ -215,6 +215,11 @@ func (s *PooledService) transcribeWithLease(
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(attemptCtx), driveCleanupTimeout)
 		cleanupErr := s.client.deleteDriveFile(cleanupCtx, accountID, token, file.ID)
 		cancel()
+		// DriveDelete 返回 404：文件已经不在（照原项目 v0.3.18），按已删除处理。原先当作清理失败，生成成功时整次转录返回错误，
+		// 这个错误不换号、不重试，认证有效与模型可用也不记
+		if driveFileNotFound(cleanupErr, "DriveDelete") {
+			cleanupErr = nil
+		}
 		if cleanupErr == nil {
 			return
 		}

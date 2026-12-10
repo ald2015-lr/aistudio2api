@@ -1040,7 +1040,7 @@ OpenAI 文件入口接收 `multipart/form-data` 的 `file` 与 `purpose`，单�
 
 转录元数据位于响应 Part field 23，子字段 1 为文本、2 为 speaker label、3 为 repeated timestamp span。每个 span 的 field 2 与 field 3 分别是开始和结束时间，时间消息使用 seconds 与 nanos。
 
-`POST /v1/audio/transcriptions` 接受最大 512 MiB 的音频、MP4 或 WebM 文件，公开格式为 `json`、`text`、`verbose_json` 与 `diarized_json`。每次账户尝试创建一个临时 Drive file；生成结束后在同一账户删除该文件。`smart_transcription` 与显式 word timestamps 或 speaker labels 的组合返回 `400 invalid_request`。
+`POST /v1/audio/transcriptions` 接受最大 512 MiB 的音频、MP4 或 WebM 文件，公开格式为 `json`、`text`、`verbose_json` 与 `diarized_json`。每次账户尝试创建一个临时 Drive file；生成结束后在同一账户删除该文件。删除时 `DriveDelete` 返回 404 表示文件已经不在，按已删除处理，不算转录失败，也不写回收失败（照原项目 v0.3.18；原先生成成功时整次转录也以清理失败返回错误，不换号，认证有效与模型可用都不记）。其他删除失败照旧：生成成功时以清理失败返回错误，生成失败时写一条 WARN `转录临时文件回收失败`。文件上传后绑定资源失败、回滚删除时，404 同样不写 `Drive 文件回收失败`。`smart_transcription` 与显式 word timestamps 或 speaker labels 的组合返回 `400 invalid_request`。
 
 ### Nano、TTS 与 Lyria
 
