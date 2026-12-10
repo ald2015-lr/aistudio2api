@@ -269,6 +269,35 @@ func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 		"devtools.chrome.enabled":           true,
 		"devtools.debugger.remote-enabled":  true,
 		"browser.shell.checkDefaultBrowser": false,
+
+		// 下面 6 项让每个 Camoufox 少开辅助进程、少占内存（T3，用户 12-10 选 B 特批，只批这 6 项）。每项都在原项目用同一个
+		// Camoufox 152.0.4-beta.29 时（v0.2.15～v0.3.6）的启动首选项里：网络、扩展、媒体 utility、nursery、共享渲染目标 5 项自
+		// v0.2.17 起，图形自检自 v0.3.4 起，到 v0.3.19 仍保留。原项目在 152 上同时设了 media.rdd-process.enabled=false，这里不加；
+		// RDD 开着、媒体 utility 关掉的组合原项目到 v0.3.19（Camoufox 159）才这样跑，沙箱在 152 上核对过音视频解码改前改后相同（见文档）。
+		// 据我们所知 6 项页面都看不到：只改辅助进程的归属与内存上限，不碰 CAMOU_CONFIG_*、启动参数、TLS/HTTP2 与代理处理（网络并入
+		// 主进程用的是同一个 NSS 与同一套代理首选项）。效果是不再单独开 socket 进程与扩展进程；utility 进程照旧（ORB 的 JS 校验开着时
+		// 浏览器启动后几秒就起，音频解码也用它），rdd、forkserver 照旧。
+		// 不要加：browser.opaqueResponseBlocking.javascriptValidator=false（原项目 v0.3.4 起设了，用户 12-10 选 B 明确去掉：页面看得到，
+		// 不透明响应拦截（ORB）不再做 JS 校验后，跨源 no-cors 载入的非 JS 内容（如 <script src> 指向 text/plain 的 JSON）由挡下、触发
+		// error 变成放行、触发 load 与 window.onerror，与原版 Firefox 不同）；media.rdd-process.enabled=false（会坏视频解码，原项目
+		// v0.3.19 已撤回）；remote.prefs.recommended=false（疑与原项目升级后成批登录失效有关）；browser.cache.memory.enable=false、
+		// 字节码缓存压缩、media.gmp-manager.updateEnabled（都没在 152 上跑过，或省磁盘多花 CPU）；磁盘缓存保持 256 MB（见 cache.go）。
+		// 说明、测试与实测见 docs/development.md“Camoufox 启动首选项”，launcher_prefs_test.go 按改前的金样核对其余首选项、启动参数
+		// 与指纹环境变量逐字节不变，并核对不加的几项一项都没有。
+
+		// network.process.enabled 为 false 时网络在主进程运行，不单独启动 socket 进程
+		"network.process.enabled": false,
+		// extensions.webextensions.remote 为 false 时内置扩展在主进程运行，不单独启动扩展进程
+		"extensions.webextensions.remote": false,
+		// media.utility-process.enabled 设为 false 原意是音频改在 RDD 进程解码；在这个 152 上实测不起作用：
+		// 音频仍在 utility 进程解码（RDD 不接音频），视频仍在 RDD。原项目一直设着、无害，照原项目保留
+		"media.utility-process.enabled": false,
+		// javascript.options.mem.nursery.max_kb 为 SpiderMonkey 新生代的上限（KB）：更小省内存，代价是小 GC 更频繁、多花一点 CPU
+		"javascript.options.mem.nursery.max_kb": 4096,
+		// gfx.webrender.max-shared-surface-size 为 WebRender 共享渲染目标的边长上限
+		"gfx.webrender.max-shared-surface-size": 512,
+		// media.sanity-test.disabled 为 true 时全新 profile 启动跳过图形自检（这里每次启动都是全新的临时 profile）
+		"media.sanity-test.disabled": true,
 	}
 	proxyValue = strings.TrimSpace(proxyValue)
 	if proxyValue == "" {

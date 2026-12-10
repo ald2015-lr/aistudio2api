@@ -143,7 +143,7 @@ HTTP route
 
 WebSocket 入口沿用相同分层：`internal/api` 解码公开协议，`internal/app` 绑定账户和运行状态，`internal/aistudio` 执行 WebChannel 与规范事件转换。公开适配器只消费规范请求与事件；账户文件、WAA 对象、原始数组和资源粘性由 `internal/aistudio` 与 `internal/app` 管理。
 
-Camoufox 由 Go 通过 WebDriver BiDi 直接管理。启动数据面时，服务按 `WARM_WORKER_LIMIT` 与 `WARM_STARTUP_CONCURRENCY` 准备隔离、无头、长驻的账户 runtime，并在需要其他账户能力时替换最久未用的空闲 runtime。同时冷启动的 Camoufox 数受 `WARM_STARTUP_CONCURRENCY` 限制：预热与冷却轮换后的补齐最多占用该数，有请求在等的冷启动（请求现场启动与排队时的后台扩容）另有 1 个保留名额，排队时也先于预热放行；名额只覆盖浏览器启动本身，容量热更新后排队中的启动立即按新值放行。WAA proof 在账户调度锁外生成，执行前后各核对一次 Worker 未被替换或关闭，同账户的状态读取与取 Worker 不再排在 proof 之后。无头 runtime 的页面刷新帧率为每秒 1 帧。每个 runtime 使用关闭时删除的临时 profile，HTTP 磁盘缓存写入账户目录的 `camoufox-cache/`，同一账户重启时复用官网静态资源；同一账户同时存在的第二个 runtime 使用临时 profile 内的缓存；缓存超过 3 天或页面状态类启动失败后清空，见[账户浏览器缓存](#账户浏览器缓存)。保存的 localStorage 只补页面里缺少的键，Worker 就绪后把 AI Studio 页面的 localStorage 写回 `storage-state.json`（详见[协议文档](protocol.md)第 2 节的 storage state 说明）。创建临时 profile 的进程在 profile 内持有锁文件，运行时装配时删除锁已释放的遗留 profile。Windows 上每个 Camoufox 进程树加入服务进程持有的 Job，服务进程退出时由系统一并结束。每个 runtime 在官网触发 GenerateContent 并于网络发送前拦截请求，以取得官方 WAA service 与动态请求头；后续业务正文由 Go 编码，在同步官网 prompt 状态并生成 fresh proof 后，通过同一固定指纹页面的原生 `fetch` 发送，响应流由 WebDriver BiDi 分块交回 Go。其他 MakerSuite、Drive 与媒体控制面请求继续使用账户固定出口的 Go HTTP transport。
+Camoufox 由 Go 通过 WebDriver BiDi 直接管理。启动数据面时，服务按 `WARM_WORKER_LIMIT` 与 `WARM_STARTUP_CONCURRENCY` 准备隔离、无头、长驻的账户 runtime，并在需要其他账户能力时替换最久未用的空闲 runtime。同时冷启动的 Camoufox 数受 `WARM_STARTUP_CONCURRENCY` 限制：预热与冷却轮换后的补齐最多占用该数，有请求在等的冷启动（请求现场启动与排队时的后台扩容）另有 1 个保留名额，排队时也先于预热放行；名额只覆盖浏览器启动本身，容量热更新后排队中的启动立即按新值放行。WAA proof 在账户调度锁外生成，执行前后各核对一次 Worker 未被替换或关闭，同账户的状态读取与取 Worker 不再排在 proof 之后。无头 runtime 的页面刷新帧率为每秒 1 帧；网络与内置扩展在 Camoufox 主进程里运行，不单独开 socket 与扩展进程，见 [Camoufox 启动首选项](#camoufox-启动首选项)。每个 runtime 使用关闭时删除的临时 profile，HTTP 磁盘缓存写入账户目录的 `camoufox-cache/`，同一账户重启时复用官网静态资源；同一账户同时存在的第二个 runtime 使用临时 profile 内的缓存；缓存超过 3 天或页面状态类启动失败后清空，见[账户浏览器缓存](#账户浏览器缓存)。保存的 localStorage 只补页面里缺少的键，Worker 就绪后把 AI Studio 页面的 localStorage 写回 `storage-state.json`（详见[协议文档](protocol.md)第 2 节的 storage state 说明）。创建临时 profile 的进程在 profile 内持有锁文件，运行时装配时删除锁已释放的遗留 profile。Windows 上每个 Camoufox 进程树加入服务进程持有的 Job，服务进程退出时由系统一并结束。每个 runtime 在官网触发 GenerateContent 并于网络发送前拦截请求，以取得官方 WAA service 与动态请求头；后续业务正文由 Go 编码，在同步官网 prompt 状态并生成 fresh proof 后，通过同一固定指纹页面的原生 `fetch` 发送，响应流由 WebDriver BiDi 分块交回 Go。其他 MakerSuite、Drive 与媒体控制面请求继续使用账户固定出口的 Go HTTP transport。
 
 `WAA_BACKEND=go` 时不定位、不下载也不启动 Camoufox。每个账户 runtime 在服务进程内请求官网页面与 `GetLoggingContext` 得到公开请求头，调用 `Waa/Create` 取得 challenge，按 hash 下载并缓存解释器到 `auth/.waa-interpreters/`，在 `internal/waa` 的 goja 分叉与 Firefox 形状宿主中执行 program。受保护请求携带 Firefox 请求头与账户 Cookie，由账户固定出口的 Go HTTP transport 发送，响应 Cookie 写回账户状态。账户页的浏览器登录在首次使用时准备 Camoufox。完整链路、宿主、生命周期、数据文件与上游变化的定位方法见 [WAA 实现](waa.md)。
 
@@ -486,6 +486,39 @@ Google Workspace 账号所属组织（或 Google）关闭了 AI Studio 时，载
 - app：`enterOrgDisabled` 按 `RestrictionOf(cause)` 取种类后交给 `enterRestricted`（管理验证按浏览器给出的 `LoginVerification.Restriction` 或接口复核的错误）；登记表条目另记 `kind`（组织停用为空，旧文件照旧），重启后 `reconcileOrgDisabled` 按 `kind` 恢复；种类变了时再写一行日志。账户已在这个状态时不启动、不发布 Worker 的哨兵 `errWorkerOrgDisabled`、`errWorkerOrgDisabledDuringStart` 不带种类、也不是新证据，`enterOrgDisabled` 遇到它们直接返回（`alreadyRestrictedSentinel`；请求尝试与 aistudio 的 `markRetryableFailure` 经账户池回调都会把它们交回来），否则会按认不出种类改记成组织停用。清除条件（认证文件更新、管理员清除、验证通过、复查读取成功）不变。`AdminAccount.restriction` 与 `AdminOrgDisabled.restriction`、`reason` 给管理页显示；`org_disabled` 状态与计数照旧合在一起。
 - 出口地区：页面跳到 `aistudio.google.com/docs/available-regions`、RPC 403/7 `Region not supported.` 满足 `errors.Is(err, aistudio.ErrRegionNotSupported)`（`camoufoxnative.RegionNotSupportedError`），不满足 `ErrOrgDisabled`：不标记账号，`isPermissionDenied` 不算 403 无权限，`PageStateFailure` 不算页面状态类；生成请求按一般失败换号并写一行进度。
 - 没有覆盖：纯 Go WAA runtime 的页面载入（`aistudio/runtime_go.go`，禁止改动）遇到跳到 accounts.google.com 的任何地址仍按登录失效（`ErrAuthenticationRequired`）处理，包括 servicerestricted。
+
+### Camoufox 启动首选项
+
+`internal/camoufoxnative/launcher.go` 的 `firefoxPreferences` 与 `launchBrowser` 把首选项写进临时 profile 的 `user.js`。Worker、登录验证与可见登录都经 `launchBrowser`，写的首选项相同，只有下面注明的几项按情况加：
+
+- 基本 4 项：`remote.active-protocols=1`、`devtools.chrome.enabled=true`、`devtools.debugger.remote-enabled=true`、`browser.shell.checkDefaultBrowser=false`。
+- 无头时 `layout.frame_rate=1`。
+- Worker 用上账户磁盘缓存时：`browser.cache.disk.parent_directory`、`browser.cache.disk.smart_size.enabled=false`、`browser.cache.disk.capacity=262144`（256 MB，见[账户浏览器缓存](#账户浏览器缓存)）。
+- 有代理时：`network.proxy.*`（见[代理写法与规范化](#代理写法与规范化)与[本机代理中转](#本机代理中转)）。
+- 少开辅助进程、少占内存的 6 项（T3，用户 12-10 特批，是 camoufoxnative 只做页面适配这条规定的例外；用户 12-10 回复“按推荐”选 B：只批这 6 项，原项目同时设的 JS 校验一项不加，见下面“为什么不加 JS 校验一项”）。原项目 v0.2.15～v0.3.6 用的正是分叉现在的 Camoufox 152.0.4-beta.29，这 6 项每项都在那时的启动首选项里（自下表的版本起），到 v0.3.19 仍保留。原项目在 152 上还同时设了 `media.rdd-process.enabled=false` 与 `browser.opaqueResponseBlocking.javascriptValidator=false`，这里都不加；RDD 开着、媒体 utility 关掉的组合，原项目到 v0.3.19（Camoufox 159）才这样跑，分叉在 152 上的音视频解码见下面的沙箱实测：
+
+| 首选项 | 值 | 作用 | 原项目从哪版起 |
+|---|---|---|---|
+| `network.process.enabled` | `false` | 网络在主进程运行，不开 socket 进程 | v0.2.17 |
+| `extensions.webextensions.remote` | `false` | 内置扩展在主进程运行，不开扩展进程（B1 里算在 tab 里） | v0.2.17 |
+| `media.utility-process.enabled` | `false` | 原意是音频改在 RDD 进程解码。在这个 152 上实测不起作用：音频仍在 utility 进程解码（RDD 不接音频），视频仍在 RDD。原项目一直设着、无害，照原项目保留 | v0.2.17 |
+| `javascript.options.mem.nursery.max_kb` | `4096` | SpiderMonkey 新生代上限（KB）：省内存，代价是小 GC 更频繁、多花一点 CPU | v0.2.17 |
+| `gfx.webrender.max-shared-surface-size` | `512` | WebRender 共享渲染目标的边长上限，省内存 | v0.2.17 |
+| `media.sanity-test.disabled` | `true` | 全新 profile 启动时跳过图形自检（这里每次启动都是全新的临时 profile）。Linux 版 152 的 omni.ja 里没有这个自检模块（SanityTest），在 Linux 上不起作用 | v0.3.4 |
+
+- 为什么：用户 12-10 在主服务器（135 个浏览器）跑的检查里，主进程之外每个浏览器还有 socket、rdd、forkserver、utility 各一个辅助进程（各 134、134、134、133 个）。这 6 项去掉其中的 socket 进程，另外去掉扩展进程（B1 里算在 tab 里）；utility、rdd、forkserver 照旧。utility 是 JS 校验与音频解码共用的那一个通用 utility 进程（`-sandboxingKind 0`）：JS 校验开着时浏览器启动后 2～4 秒就起它，只打开 `about:blank` 也有（沙箱实测），所以每个浏览器都常驻一个；去掉的 JS 校验一项原本能让它只在放音频时才启动，选 B 后不再省这个进程。
+- 不变的：指纹配置（`CAMOU_CONFIG_*`）、启动参数、TLS/HTTP2（网络并入主进程用的是同一个 NSS）、代理首选项与代理连不上时的表现、不透明响应拦截（ORB）、WAA、磁盘缓存 256 MB（原项目 v0.3.0 起缩到 32 MB，缩了会多拉静态资源）、Camoufox 版本。
+- 页面看得到的变化：据我们所知，这 6 项一项都没有。网络与内置扩展并入主进程、nursery 与共享渲染目标的上限只改进程归属与内存，页面能用的 API、发出的请求与渲染结果不变（nursery 只让小 GC 更频繁，最多从耗时上间接感到）；`media.utility-process.enabled` 在 152 上不起作用；图形自检只在浏览器启动时跑，Linux 版没有。沙箱核对过 ClientHello、代理连不上时的错误页、音视频解码结果与 ORB 的表现改前改后相同（见下面的沙箱实测），没有核对 HTTP/2 与 H.264、AAC。
+- 为什么不加 JS 校验一项（`browser.opaqueResponseBlocking.javascriptValidator=false`，原项目 v0.3.4 起设了，用户 12-10 选 B 明确去掉）：页面看得到。Firefox 的不透明响应拦截（ORB）把需要嗅探的跨源 no-cors 响应送去 JS 校验，不是 JS 的就挡下；关掉校验后这类响应一律放行。例如 `<script src>` 指向别的源、`Content-Type: text/plain` 的 JSON 或文字：原版 Firefox 触发 `error`，关掉后触发 `load`，再因解析失败触发 `window.onerror`（“Script error.”），页面能据此认出不是原版 Firefox。沙箱用真 Camoufox 152.0.4-beta.29 核对过（JSON、文字、JS 三种 text/plain 响应：只设这 6 项时与改前相同，都是 error、error、load；再设 JS 校验一项变成 load、load、load）。代价是每个浏览器仍常驻一个 utility 进程（见上面“为什么”）。
+- 不加的（以后搬启动首选项同样不带）：`browser.opaqueResponseBlocking.javascriptValidator=false`（页面看得到，见上一条；ORB 的其他首选项也不动）；`media.rdd-process.enabled=false`（会坏视频解码，原项目 v0.3.19 已撤回）；`remote.prefs.recommended=false`（原项目 v0.3.18 加的，疑与其升级后成批登录失效有关）；`browser.cache.memory.enable=false`（原项目 v0.3.18 才加，没在 152 上跑过）；字节码缓存压缩 `jsbc_compression_level`（省磁盘、多花 CPU）；`media.gmp-manager.updateEnabled=false`（原项目 v0.3.17 才加，那时已是 158，没在 152 上跑过）。
+- 测试（`launcher_prefs_test.go`）：假 Camoufox 记下 5 种启动（Worker 不带代理、带 http 代理、带 socks4 代理，验证带 https 代理，可见登录带 socks5 代理）实际写进 profile 的 `user.js`、启动参数与 `CAMOU_CONFIG_*`，与加这 6 项之前（main `37975fb`）生成的金样 `testdata/launch_before_t3.json` 比较：每项恰好一行、值逐字相同，去掉这 6 行后 `user.js` 逐字节相同，启动参数与指纹环境变量逐字节相同，不加的几项一项都没有（JS 校验一项按 `browser.opaqueResponseBlocking` 查，ORB 的首选项一项都不许有），账户磁盘缓存仍是 262144 KB。金样不要重新生成，以后改启动首选项时连同这份测试一起改。
+- 沙箱实测（4 核容器，同一个 Camoufox 152.0.4-beta.29 无头，前后各跑两次，只作参考）：
+  - 进程（经 `launchBrowser` 启动，分别打开只有同源内容、带跨源 no-cors 脚本与 fetch、再加音频的三种本机页面，三种结果相同）：改前主进程之外有 forkserver、Socket Process、WebExtensions、RDD Process、Web Content、Utility Process 6 个（B1：forkserver、socket、rdd、utility 各 1，tab 2）；改后是 forkserver、Web Content、RDD Process、Utility Process 4 个（B1：forkserver、rdd、utility 各 1，tab 1）。utility 改前改后都是启动后 2～4 秒出现的通用 utility，只打开 `about:blank` 也有；只有再设 JS 校验一项时，`about:blank` 上才没有它（放音频时才启动）。
+  - 内存：全部进程的 PSS 合计 367～398 MB → 349～359 MB，其中主进程 236～253 MB → 261～271 MB（网络与扩展并进主进程，多约 25 MB）。沙箱里只有一个浏览器、开的不是 AI Studio，服务器上的效果以 B1、B2 为准（命令见 docs/handoff.md 第 7 节）。
+  - 网络：经本机假代理（http CONNECT 与 socks5）连 `https://example.com/` 时，ClientHello 的版本、密码套件、扩展的顺序与内容（随机数、会话 ID、密钥份额、ECH GREASE、padding 只比长度）改前改后相同；socks5、http 代理连不上时都是 `NS_ERROR_PROXY_CONNECTION_REFUSED`、错误页 `about:neterror?e=proxyConnectFailure`，约 0.1 秒，改前改后相同。HTTP/2 的帧没有核对（要让浏览器信任一张假证书），上线前后各抓一次包对照（见 docs/handoff.md 第 7 节）。
+  - ORB：本机两个源，`<script src>` 跨源载入 text/plain 的 JSON、文字、JS，改前改后都是 error、error、load（各两次），与原版 Firefox 相同。
+  - 音视频：本机页面用 `<audio>`、`<video>` 与 WebAudio `decodeAudioData` 解码、播放 WAV、Opus、Vorbis、MP3、FLAC 音频与 VP8、VP9、AV1、VP9+Opus 视频，改前改后结果相同（时长、播放进度、解码出的采样数与峰值、画面像素与帧数；改后按这 6 项跑过一次，按多设 JS 校验一项的 7 项前后各跑过三次）；解码位置也相同（媒体解码日志）：音频在 utility 进程（RDD 不接音频），视频在 RDD 进程。沙箱没有系统的 FFmpeg 库，H.264、AAC 改前改后都解不了，没有核对；上线后在可见登录浏览器里留意音视频。
+- 观察：nursery 上限可能让 CPU 略升。B2 改后明显高于改前时，单独去掉 `javascript.options.mem.nursery.max_kb` 这一项。
 
 ### Camoufox 退出时的诊断
 

@@ -215,6 +215,7 @@ Drive 授权的账户比例、移植计划附二第 3 条的输出与 Plus 账�
 ## 7. 必须遵守的约束（摘要）
 
 - 不改 `internal/waa`、`internal/chromeauth`、`internal/proxydial*`、`internal/proxyrelay`，不动浏览器指纹、TLS/HTTP2、网络形态与 WAA 模拟；`internal/camoufoxnative` 只做用户批准过的页面诊断与适配类改动。
+- `internal/camoufoxnative` 的启动首选项例外（用户 12-10 特批 T3，见 docs/development.md“Camoufox 启动首选项”与 `docs/upstream-port.md` 3.7）：用户 12-10 选 B，只批了这 6 项，`network.process.enabled=false`、`extensions.webextensions.remote=false`、`media.utility-process.enabled=false`、`javascript.options.mem.nursery.max_kb=4096`、`gfx.webrender.max-shared-surface-size=512`、`media.sanity-test.disabled=true`，据我们所知页面都看不到。`browser.opaqueResponseBlocking.javascriptValidator=false` 明确不批：原项目在 152 上设了，但页面看得到（跨源 no-cors 载入的非 JS 内容由 `error` 变成 `load`，与原版 Firefox 不同），以后也不得加，ORB 的其他首选项也不动。`media.utility-process.enabled=false` 在 152 上实测不起作用，照原项目保留。详见 development.md 同一节。不得顺带加 `media.rdd-process.enabled=false`、`remote.prefs.recommended=false`、`browser.cache.memory.enable=false`、字节码缓存压缩或 `media.gmp-manager.updateEnabled`，磁盘缓存保持 256 MB；其他启动首选项仍要另行特批。
 - 尽量不改 `internal/aistudio/runtime_go.go`、`runtime_native.go`；`upload.go` 不改并发与请求形态；`service.go` 的 bindingPrompt 只做用户批准的 3.1。
 - 新配置项必须能热更新，并同步 README.md、README_en.md、.env.example 与管理页。
 - 对外错误文案用 `official_errors.go` 的英文写法，不引入 new-api 自动禁用渠道的关键词。
@@ -231,6 +232,24 @@ Drive 授权的账户比例、移植计划附二第 3 条的输出与 Plus 账�
   批 4 并进 main 后的第一次更新：服务器的 Go 是 go1.25.0，低于 go.mod 的 `toolchain go1.26.11`，`./start.sh build` 会先经 GOPROXY（默认 proxy.golang.org）下载 go1.26.11 工具链一次，存进 Go 模块缓存，以后复用（原先模块缓存是热的，Go 部分不用联网）。下载失败时构建在前端构建与 Go 编译之前就报错退出，`&&` 不会执行 restart，运行中的服务不受影响；proxy.golang.org 不通时把命令里的 `./start.sh build` 换成 `USE_CN_MIRROR=1 ./start.sh build`（工具链与依赖都走 goproxy.cn）。
 
   更新挑北京时间凌晨 5～7 点的低峰；更新后看哪些日志与管理页，见 `f8115eb` 与 `6d7c082` 的提交信息和 docs/logging.md。
+
+  T3（Camoufox 少开辅助进程）上线前后的检查：在服务器的程序目录里，更新前跑一次下面的 B1、B2，更新后 1～2 天再跑一次，两次的输出一起发回。B1 按进程类型数 Camoufox 进程，同一次更新里的其他改动不改这个数。
+
+  ```bash
+  # B1 每类 Camoufox 进程的个数和常驻内存（最后一列是进程类型，parent 是主进程）
+  ps -eo rss=,args= | awk '/[c]amoufox/{t=($0~/-contentproc/)?$NF:"parent"; n[t]++; r[t]+=$1} END{for(k in n) printf "%-8s n=%d rss=%.1fGB\n",k,n[k],r[k]/1048576}'
+  # B2 近 60 秒所有 Camoufox 进程合计用了几个核（平时的负载下跑一次，最好空闲时段再跑一次）
+  pids=$(pgrep -f '[c]amoufox')
+  ticks(){ for p in $pids; do sed 's/.*) //' /proc/$p/stat 2>/dev/null; done | awk '{s+=$12+$13} END{print s+0}'; }
+  a=$(ticks); sleep 60; b=$(ticks)
+  awk -v d=$((b-a)) -v hz=$(getconf CLK_TCK) -v n=$(echo $pids | wc -w) 'BEGIN{printf "camoufox 进程 %d 个，近 60 秒合计约 %.1f 核\n", n, d/hz/60}'
+  ```
+
+  - 更新前：用户 12-10 在主服务器（135 个浏览器）跑的 B1，主进程之外 socket 134、rdd 134、forkserver 134、utility 133，没有单独的 tab 进程。
+  - 预期：更新后 socket 行没有了；utility、rdd、forkserver 行照旧（每个浏览器各 1 个；JS 校验开着时 utility 进程在浏览器启动后几秒就起，这一项没批，T3 不再省这个进程）；tab 行（扩展进程算在里面）不会比更新前多。RSS 会把共享页面重复计入，装了 smem 的话看 PSS 更准。
+  - 更新后在可见登录浏览器里留意音视频是否正常（沙箱核对过 WAV、Opus、Vorbis、MP3、FLAC、VP8、VP9、AV1，没核对 H.264、AAC）。据我们所知 T3 的 6 项页面都看不到（见 docs/development.md“Camoufox 启动首选项”的“页面看得到的变化”）；检测方面有变化时，先按最后一条抓包对照 TLS 与 HTTP/2。
+  - B2 比更新前明显高时，单独去掉 `javascript.options.mem.nursery.max_kb` 这一项（T3 里唯一用 CPU 换内存的一项）。
+  - 上线前后各抓一次包，核对 TLS 与 HTTP/2 的字节不变；沙箱里只核对过 ClientHello 与代理连不上时的错误页（见 docs/development.md“Camoufox 启动首选项”），没有核对 HTTP/2。
 
 ## 8. 墙钟测试加固（`a9d8c75`～`278e5c1`）
 

@@ -114,6 +114,13 @@
 ### 3.6 Drive 授权按钮（第二节第 6 项）
 要改 camoufoxnative/drive.go 里找按钮的写法，点击方式不变。我认为属于你允许的“页面适配”，请确认。
 
+### 3.7 Camoufox 少开辅助进程（原项目 v0.3.18 / v0.3.19 评估的 T3，用户 12-10 按方案 B 特批，已提交）
+- 来源：原项目 v0.3.18 / v0.3.19 的移植评估（评估稿不在仓库里）中的 T3。用户 12-10 回复“按推荐”，批准 T3、随这一轮统一更新上线；就其中页面看得到的 JS 校验一项，用户 12-10 回复“按推荐”选 B：去掉这一项，只批其余 6 项。这是 camoufoxnative 只做页面适配这条规定的例外，只限下面 6 项启动首选项。
+- 加的 6 项（每项都在原项目用同一个 Camoufox 152.0.4-beta.29 时的启动首选项里）：`network.process.enabled=false`、`extensions.webextensions.remote=false`、`media.utility-process.enabled=false`、`javascript.options.mem.nursery.max_kb=4096`、`gfx.webrender.max-shared-surface-size=512`、`media.sanity-test.disabled=true`。
+- 不加的：`browser.opaqueResponseBlocking.javascriptValidator=false`（原项目 v0.3.4 起设了；页面看得到，跨源 no-cors 载入的非 JS 内容由 `error` 变成 `load`，用户选 B 去掉）、`media.rdd-process.enabled=false`（坏视频解码）、`remote.prefs.recommended=false`（疑与原项目升级后成批登录失效有关）、`browser.cache.memory.enable=false`、字节码缓存压缩、`media.gmp-manager.updateEnabled`（没在 152 上跑过）；磁盘缓存保持 256 MB；指纹、Camoufox 版本、TLS/HTTP2、WAA、代理处理都不改。
+- 效果：每个浏览器不再单独开 socket 进程与扩展进程；utility 进程照旧（JS 校验开着时浏览器启动后几秒就起，音频解码也用它），rdd、forkserver 照旧。据我们所知 6 项页面都看不到，`media.utility-process.enabled=false` 在 152 上不起作用，照原项目保留。
+- 实现、测试与沙箱实测见 docs/development.md“Camoufox 启动首选项”；上线前后的检查（B1、B2）见 docs/handoff.md 第 7 节。
+
 ### 推荐不批的禁区改动（知情即可）
 - 附件上传提速的主体部分：12 路并发、换上传地址、预先建连接等。会改上传的并发和请求形态，你规定不动。
 - 页面伴随请求和行为模拟：统计上报、问卷等，属于 WAA 模拟和网络特征。
