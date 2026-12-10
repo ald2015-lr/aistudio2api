@@ -307,6 +307,7 @@ func TestGenerateLongStreamOutlivesRequestTimeout(t *testing.T) {
 			kinds[30] != aistudio.EventText || kinds[31] != aistudio.EventFinish {
 			t.Fatalf("事件 = %v，期望 30 条推理、正文与 finish", kinds)
 		}
+		synctest.Wait() // 让被取消的上游 goroutine 先跑完退出再看快照（它在取消后可运行，不一定先于本协程执行）
 		calls, _, early, running := upstream.snapshot()
 		if calls != 1 || early || running != 0 {
 			t.Fatalf("上游调用=%d 提前取消=%v 未退出=%d，期望只调用一次且结束前没有被取消", calls, early, running)
@@ -338,6 +339,7 @@ func TestGenerateStartDeadlineIsServiceDeadline(t *testing.T) {
 			if !progressLogged(service, "本服务期限截断 | 阶段=首事件前 | 期限=200ms") || !progressLogged(service, "停在=等待上游首事件") {
 				t.Fatal("应写一条本服务首事件前期限截断的进度日志")
 			}
+			synctest.Wait() // 让被取消的上游 goroutine 先跑完退出再看快照（它在取消后可运行，不一定先于本协程执行）
 			calls, causes, _, running := upstream.snapshot()
 			if calls != 1 || running != 0 || len(causes) != 1 || !errors.Is(causes[0], context.DeadlineExceeded) {
 				t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望到期即结束、只调用一次", calls, running, causes)
@@ -399,6 +401,7 @@ func TestGenerateIdleDeadlineAfterFirstEvent(t *testing.T) {
 		if idle := result.endedAt.Sub(result.firstAt); idle != limit {
 			t.Fatalf("首事件后 %s 结束，期望正好 %s（假时钟）", idle, limit)
 		}
+		synctest.Wait() // 让被取消的上游 goroutine 先跑完退出再看快照（它在取消后可运行，不一定先于本协程执行）
 		calls, causes, _, running := upstream.snapshot()
 		if calls != 1 || running != 0 || len(causes) != 1 || !errors.Is(causes[0], context.DeadlineExceeded) {
 			t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望上游以期限取消并在返回前退出", calls, running, causes)
@@ -588,6 +591,7 @@ func TestGenerateTerminalThenUpstreamHangs(t *testing.T) {
 		if elapsed := result.endedAt.Sub(result.firstAt); elapsed != idle {
 			t.Fatalf("首事件后 %s 结束转发，期望正好是空闲期限 %s（假时钟）", elapsed, idle)
 		}
+		synctest.Wait() // 让被取消的上游 goroutine 先跑完退出再看快照（它在取消后可运行，不一定先于本协程执行）
 		calls, causes, _, running := upstream.snapshot()
 		if calls != 1 || running != 0 || len(causes) != 1 {
 			t.Fatalf("上游调用=%d 未退出=%d 取消原因=%v，期望上游被取消并退出", calls, running, causes)
