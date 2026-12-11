@@ -160,6 +160,7 @@ var configKeys = [...]string{
 	"AUTO_START",
 	"REQUEST_BODY_LOG",
 	"ADMIN_PASSWORD",
+	"CLUSTER_MODE",
 }
 
 // 补充池的使用方式（EXTRA_POOL_MODE）：share 为与主号池一起分担，overflow 为只在主号池不够时补充
@@ -342,6 +343,8 @@ type Config struct {
 	// RequestBodyLog 为真时用量账本同时保存公开 API POST 请求与响应的截断正文（明文保存在本机，默认关闭）
 	RequestBodyLog bool   `json:"request_body_log"`
 	AdminPassword  string `json:"-"`
+	// Cluster 为多服务器设置（CLUSTER_*，见 ClusterSettings）：管理页不编辑，保存设置时沿用 .env 里的原行
+	Cluster ClusterSettings `json:"cluster"`
 	// Invalid 为加载时取值无效、已改用默认值的配置项（见 invalid.go），只由 Load 填写；启动日志与管理页逐项提示
 	Invalid []InvalidValue `json:"-"`
 }
@@ -619,6 +622,7 @@ func Load(path string) (Config, error) {
 	}
 	boolean("REQUEST_BODY_LOG", true, &cfg.RequestBodyLog)
 	text("ADMIN_PASSWORD", &cfg.AdminPassword)
+	loadClusterSettings(loader, &cfg.Cluster)
 	// 联动校验：不成立时把涉及的键改回默认值（代理、WAA_BACKEND、UPSTREAM_CHANNELS 的校验不成立时报错）
 	if err := loader.settle(&cfg); err != nil {
 		return Config{}, err
@@ -664,11 +668,27 @@ func (c Config) SaveKeepingUnset(path string, keep []string, unset []string) err
 	return c.save(path, kept, omitted)
 }
 
-// save 校验后按 configKeys 的顺序整体重写 env 文件；kept 里的键写它的值，omitted 里的键不写
+// save 校验后按 configKeys 的顺序整体重写 env 文件；kept 里的键写它的值，omitted 里的键不写。
+// 多服务器的键（ClusterConfigKeys）为空值时不写这一行，除非沿用文件里的原行（kept）：集群模式关闭（没有设置）时 .env 与加入多服务器之前
+// 逐字节相同
 func (c Config) save(path string, kept map[string]string, omitted map[string]struct{}) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
+	values := c.saveValues(kept)
+	for _, key := range ClusterConfigKeys {
+		if _, isKept := kept[key]; !isKept && values[key] == "" {
+			if omitted == nil {
+				omitted = make(map[string]struct{})
+			}
+			omitted[key] = struct{}{}
+		}
+	}
+	return atomicWrite(path, renderEnv(configKeys[:], values, omitted), 0o600)
+}
+
+// saveValues 返回保存时每个配置键要写的值（kept 里的键为它的值）
+func (c Config) saveValues(kept map[string]string) map[string]string {
 	values := map[string]string{
 		"AISTUDIO_AUTH_STATES":     c.AuthStates,
 		"LISTEN_ADDR":              c.ListenAddr,
@@ -733,15 +753,22 @@ func (c Config) save(path string, kept map[string]string, omitted map[string]str
 	for key, value := range c.Media.envValues() {
 		values[key] = value
 	}
+	for key, value := range c.Cluster.envValues() {
+		values[key] = value
+	}
 	values["PROXY_POOL_FIXED_AUTO_REPLACE"] = strconv.Itoa(c.ProxyPoolFixedAutoReplace)
 	values["OMNI_IGNORE_SYSTEM_PROMPT"] = strconv.FormatBool(c.OmniIgnoreSystemPrompt)
 	values["OMNI_IMAGE_BINDING"] = strconv.FormatBool(c.OmniImageBinding)
 	for key, value := range kept {
 		values[key] = value
 	}
+	return values
+}
 
+// renderEnv 按 keys 的顺序生成 env 文件的内容：每个键一行 KEY=值（值按 formatEnvValue 写），omitted 里的键不写
+func renderEnv(keys []string, values map[string]string, omitted map[string]struct{}) []byte {
 	var output strings.Builder
-	for _, key := range configKeys {
+	for _, key := range keys {
 		if _, skip := omitted[key]; skip {
 			continue
 		}
@@ -750,7 +777,7 @@ func (c Config) save(path string, kept map[string]string, omitted map[string]str
 		output.WriteString(formatEnvValue(values[key]))
 		output.WriteByte('\n')
 	}
-	return atomicWrite(path, []byte(output.String()), 0o600)
+	return []byte(output.String())
 }
 
 // Validate 校验配置值是否能用于服务启动（逐项校验见 configChecks）
@@ -911,6 +938,8 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Media                  mediaSettingsJSON `json:"media"`
 		// 固定分配下坏 IP 自动换的上限
 		ProxyPoolFixedAutoReplace int `json:"proxy_pool_fixed_auto_replace"`
+		// 多服务器模式：没有设置时不写这一项
+		ClusterMode string `json:"cluster_mode,omitempty"`
 	}
 	return json.Marshal(payload{
 		AuthStates:             c.AuthStates,
@@ -970,6 +999,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Media:                  c.Media.toJSON(),
 		// 固定分配下坏 IP 自动换的上限
 		ProxyPoolFixedAutoReplace: c.ProxyPoolFixedAutoReplace,
+		ClusterMode:               c.Cluster.Mode,
 	})
 }
 
@@ -1033,6 +1063,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		Media                  *mediaSettingsJSON `json:"media"`
 		// 固定分配下坏 IP 自动换的上限：旧数据没有这一项时为默认 10
 		ProxyPoolFixedAutoReplace *int `json:"proxy_pool_fixed_auto_replace"`
+		// 多服务器模式：旧数据没有这一项时为没有设置（按 off）
+		ClusterMode string `json:"cluster_mode"`
 	}
 	var value payload
 	if err := json.Unmarshal(data, &value); err != nil {
@@ -1171,6 +1203,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		Media:                  media,
 		// 旧数据没有这一项时为默认 10
 		ProxyPoolFixedAutoReplace: intOrDefault(value.ProxyPoolFixedAutoReplace, DefaultProxyPoolFixedAutoReplace),
+		Cluster:                   ClusterSettings{Mode: strings.ToLower(strings.TrimSpace(value.ClusterMode))},
 	}
 	if err := parsed.Validate(); err != nil {
 		return err

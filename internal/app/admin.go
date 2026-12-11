@@ -1475,7 +1475,9 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	}
 	// 管理页面不编辑 AUTO_START、REQUEST_BODY_LOG 与 ADMIN_PASSWORD（adminUneditedConfigKeys），保存时沿用 .env 中的现值，避免被整体重写抹掉；
 	// 其中取值无效、按默认值生效的（AUTO_START 写错时读不出 .env，到不了这里）沿用 .env 里的原行，不把默认值写回（见 Config.SaveKeeping）。
-	// 现有 .env 读不出来时不保存：原先按默认值继续，会用空的 ADMIN_PASSWORD 与默认降级判定设置覆盖写盘
+	// 现有 .env 读不出来时不保存：原先按默认值继续，会用空的 ADMIN_PASSWORD 与默认降级判定设置覆盖写盘。
+	// 多服务器的键（CLUSTER_*，config.ClusterConfigKeys）管理页也不编辑：沿用 .env 里的原行（取值无效也照旧），文件里没有就不写
+	// （不写进程环境变量里的值，所以不从 saved 复制）
 	saved, loadErr := config.Load(admin.configPath)
 	if loadErr != nil {
 		return api.RuntimeConfig{}, &adminOperationError{
@@ -1729,7 +1731,8 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	if autoReplace == config.DefaultProxyPoolFixedAutoReplace && !config.KeyConfigured(admin.configPath, "PROXY_POOL_FIXED_AUTO_REPLACE") {
 		unset = append(unset, "PROXY_POOL_FIXED_AUTO_REPLACE")
 	}
-	if err := cfg.SaveKeepingUnset(admin.configPath, uneditedInvalidConfigKeys(saved.Invalid), unset); err != nil {
+	keep := append(uneditedInvalidConfigKeys(saved.Invalid), config.ClusterConfigKeys...)
+	if err := cfg.SaveKeepingUnset(admin.configPath, keep, unset); err != nil {
 		return api.RuntimeConfig{}, err
 	}
 	admin.requests.log("service", "INFO", "服务配置已保存")

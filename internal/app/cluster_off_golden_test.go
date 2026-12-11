@@ -52,7 +52,8 @@ var clusterOffAccounts = []string{
 // clusterOffFileTime 为测试写入的账户文件与停用记录的固定时刻：早于扫描的“写完”判定，管理接口里由它得出的内容也不随运行变化
 var clusterOffFileTime = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 
-// clusterOffConfigKeys 为加入多服务器之前的全部配置键：进程环境变量优先于 .env，场景开始前全部清掉，结果与运行环境无关
+// clusterOffConfigKeys 为加入多服务器之前的全部配置键与 CLUSTER_MODE（多服务器自己的键也要清掉：进程环境变量里设了 CLUSTER_MODE 时，
+// 保存设置后的热切换会开启主控模式）：进程环境变量优先于 .env，场景开始前全部清掉，结果与运行环境无关
 var clusterOffConfigKeys = []string{
 	"AISTUDIO_AUTH_STATES", "LISTEN_ADDR", "PROXY_API_KEY", "PROXY", "PROXY_POOL_MODE", "PROXY_POOL_URL", "PROXY_POOL_PORT_START",
 	"PROXY_POOL_PORT_END", "PROXY_POOL_FIXED", "PROXY_POOL_FIXED_AUTO_REPLACE", "INIT_TIMEOUT", "REQUEST_TIMEOUT", "FIRST_EVENT_TIMEOUT",
@@ -67,7 +68,7 @@ var clusterOffConfigKeys = []string{
 	"DOWNGRADE_MIN_TOKENS", "DOWNGRADE_MIN_WINDOW_MS", "DOWNGRADE_FUZZY_LOW", "DOWNGRADE_FUZZY_HIGH", "DOWNGRADE_COUNT_TIMEOUT_MS",
 	"DOWNGRADE_FAST_MODE", "DOWNGRADE_MAX_HOLD_MS", "DOWNGRADE_MEMORY_MINUTES", "DOWNGRADE_REJECT_STATUS", "WAA_BACKEND",
 	"MEDIA_OUTPUT", "MEDIA_BASE_URL", "MEDIA_RETENTION", "MEDIA_MAX_SIZE", "OMNI_IGNORE_SYSTEM_PROMPT", "OMNI_IMAGE_BINDING",
-	"AUTO_START", "REQUEST_BODY_LOG", "ADMIN_PASSWORD",
+	"AUTO_START", "REQUEST_BODY_LOG", "ADMIN_PASSWORD", "CLUSTER_MODE",
 }
 
 // clusterOffExchange 为一次 HTTP 请求与它的响应

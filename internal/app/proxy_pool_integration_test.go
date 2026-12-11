@@ -496,9 +496,12 @@ func TestProxyPoolObservationHooks(t *testing.T) {
 }
 
 // C9：config.Config 的每个字段都在“热更新 / 需要重建 / 管理进程”之一：改动它要么让 liveFieldsEqual 为假（热更新），
-// 要么让 requiresRebuild 为真（重建），要么在管理进程字段清单里；热更新与重建字段同时要进 sameDataConfig（否则“需要重启”提示不准）
+// 要么让 requiresRebuild 为真（重建），要么在管理进程字段清单里；热更新与重建字段同时要进 sameDataConfig（否则“需要重启”提示不准）。
+// 多服务器设置（Cluster，CLUSTER_*）属于管理进程：不进生成服务，管理页也不编辑
 func TestConfigFieldsCovered(t *testing.T) {
-	management := map[string]bool{"ListenAddr": true, "ProxyAPIKey": true, "AutoStart": true, "RequestBodyLog": true, "AdminPassword": true}
+	management := map[string]bool{
+		"ListenAddr": true, "ProxyAPIKey": true, "AutoStart": true, "RequestBodyLog": true, "AdminPassword": true, "Cluster": true,
+	}
 	base := config.Default()
 	value := reflectValueOf(&base)
 	for index := 0; index < value.NumField(); index++ {

@@ -238,6 +238,8 @@ func (c *Config) resetKey(key string) {
 		c.Media.Retention = media.Retention
 	case "MEDIA_MAX_SIZE":
 		c.Media.MaxBytes = media.MaxBytes
+	case "CLUSTER_MODE":
+		c.Cluster = DefaultClusterSettings()
 	}
 }
 
@@ -481,4 +483,6 @@ var configChecks = []configCheck{
 	{keys: []string{"MEDIA_BASE_URL"}, check: func(c Config) error { return c.Media.validateBaseURL() }},
 	{keys: []string{"MEDIA_RETENTION"}, check: func(c Config) error { return c.Media.validateRetention() }},
 	{keys: []string{"MEDIA_MAX_SIZE"}, check: func(c Config) error { return c.Media.validateMaxSize() }},
+	// 多服务器模式：写错时按没有设置（off）启动、记入无效项，不阻止启动
+	{keys: []string{"CLUSTER_MODE"}, check: func(c Config) error { return c.Cluster.validate() }},
 }
