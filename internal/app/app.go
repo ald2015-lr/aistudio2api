@@ -64,12 +64,17 @@ func runCommand(args []string) error {
 	if err != nil {
 		return err
 	}
+	// 多服务器：按 runtime/cluster 下的身份文件与 CLUSTER_MODE 判定模式（集群模式关闭时只尝试读两个身份文件，见 cluster_mode.go）
+	startup, err := prepareClusterStartup(".env", cfg, time.Now)
+	if err != nil {
+		return err
+	}
 	// 运行时（生成服务、浏览器 Worker）的生命周期不直接跟随退出信号：原先一收到停止信号，
 	// 所有正在生成的回复立即被取消，每次重启都会把进行中的回复全部截断。
 	// 现在收到信号后先停止接收新请求、等进行中的请求完成（见 runServer），再结束运行时
 	lifecycle, cancelLifecycle := context.WithCancel(context.Background())
 	defer cancelLifecycle()
-	manager, err := newRuntimeManager(ctx, lifecycle, ".env", cfg, options.overrides)
+	manager, err := newRuntimeManagerWith(ctx, lifecycle, ".env", cfg, options.overrides, startup)
 	if err != nil {
 		if ctx.Err() != nil {
 			// 装配初始生成服务（如首次下载 Camoufox）期间收到退出信号：正常退出
@@ -81,6 +86,8 @@ func runCommand(args []string) error {
 	for _, item := range cfg.Invalid {
 		manager.requests.logDurable("service", "WARN", item.Summary())
 	}
+	// 启动判定留下的多服务器提示（集群模式关闭时最多一行）
+	manager.startCluster(lifecycle)
 	ledger := openRequestLedger(manager, filepath.Join("runtime", "requests.db"), cfg.RequestBodyLog)
 	// 媒体目录按保存期限与总量上限定期清理，随运行时生命周期结束
 	go manager.mediaCleaner.Run(lifecycle)
@@ -195,7 +202,20 @@ func publicAPIConfig(manager *runtimeManager, cfg config.Config, adminToken stri
 		Ledger: manager.requestLedger(), ResponseStates: manager.responseStatePersister(), UltraExclusive: manager.activeUltraExclusive,
 		ProPool: manager.activeProPool, StreamDataHeartbeat: manager.activeStreamDataHeartbeat, OmniIgnoreSystemPrompt: manager.activeOmniIgnoreSystemPrompt,
 		MediaDir: mediaDir, MediaLinks: manager.mediaLinks,
+		// 多服务器：集群模式关闭时管理接口的包装器纯透传，公开 API 的惰性节点判定为 nil（处理链不多一层）
+		Cluster: manager.clusterAdmin(), ClusterUnavailable: manager.clusterPublicUnavailable(),
 	}
+}
+
+// serverHandler 返回管理监听的处理器（runServer 与金样共用，金样经过的就是生产的处理器）：公开 API 与管理接口，节点模式另挂节点内部接口
+func serverHandler(manager *runtimeManager, cfg config.Config, adminToken string, stopping <-chan struct{}) http.Handler {
+	return rootHandlerWith(api.NewHandler(manager, publicAPIConfig(manager, cfg, adminToken, stopping)), cfg.AdminPassword,
+		adminToken, manager.clusterInternalHandler())
+}
+
+// autoStartAtBoot 判断进程启动时是否按 AUTO_START 自动启动生成服务：节点等主控认领之后才启动
+func autoStartAtBoot(cfg config.Config, manager *runtimeManager) bool {
+	return cfg.AutoStart && manager.cluster.autoStartAtBoot()
 }
 
 // runServer 管理 HTTP 监听与优雅退出
@@ -217,7 +237,7 @@ func runServer(ctx context.Context, cfg config.Config, options commandOptions, m
 	}
 	// stopping 在开始优雅退出时关闭，让管理页的实时事件流主动结束，不拖住退出等待
 	stopping := make(chan struct{})
-	apiHandler := api.NewHandler(manager, publicAPIConfig(manager, cfg, adminToken, stopping))
+	handler := serverHandler(manager, cfg, adminToken, stopping)
 	if cfg.AdminPassword != "" {
 		manager.requests.log("service", "INFO", "远程管理已开启 | HTTP Basic 认证 | 未配置 HTTPS 时密码为明文传输")
 	}
@@ -230,7 +250,7 @@ func runServer(ctx context.Context, cfg config.Config, options commandOptions, m
 			" | 默认密钥随源码公开，对外监听时请在服务配置中改为自定义密钥")
 	}
 	server := &http.Server{
-		Handler:           rootHandler(apiHandler, cfg.AdminPassword, adminToken),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
@@ -245,7 +265,7 @@ func runServer(ctx context.Context, cfg config.Config, options commandOptions, m
 	autoStartDone := make(chan struct{})
 	go func() {
 		defer close(autoStartDone)
-		if cfg.AutoStart {
+		if autoStartAtBoot(cfg, manager) {
 			runAutoStart(autoStartCtx, manager)
 		}
 	}()
@@ -300,6 +320,12 @@ func runServer(ctx context.Context, cfg config.Config, options commandOptions, m
 // rootHandler 将公开 API 与内嵌管理端挂载到同一服务；/trace/、/ultra/ 与 /pro/ 和 /v1 一样交给公开 API（只校验 API key），
 // 不经过管理页面的令牌校验（PRO_POOL=false 时 /pro 由公开 API 按协议返回 404）；/media/ 为生成媒体的链接（不校验 API key，见 api.handleMedia）
 func rootHandler(apiHandler http.Handler, adminPassword string, adminToken string) http.Handler {
+	return rootHandlerWith(apiHandler, adminPassword, adminToken, nil)
+}
+
+// rootHandlerWith 与 rootHandler 相同，internal 不为 nil 时（节点模式）另把 /internal/cluster/v1/ 交给节点内部接口（按节点令牌认证，
+// 不经过管理页面的令牌校验）；为 nil 时不注册这个前缀，请求照旧落到管理页
+func rootHandlerWith(apiHandler http.Handler, adminPassword string, adminToken string, internal http.Handler) http.Handler {
 	root := http.NewServeMux()
 	root.Handle("/health", apiHandler)
 	root.Handle("/api/", apiHandler)
@@ -309,6 +335,9 @@ func rootHandler(apiHandler http.Handler, adminPassword string, adminToken strin
 	root.Handle("/ultra/", apiHandler)
 	root.Handle("/pro/", apiHandler)
 	root.Handle("/media/", apiHandler)
+	if internal != nil {
+		root.Handle("/internal/cluster/v1/", internal)
+	}
 	root.Handle("/", api.AdminPageMiddleware(adminPassword, adminToken, webui.Handler()))
 	return securityHeaders(root)
 }

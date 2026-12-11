@@ -44,6 +44,11 @@ type Config struct {
 	// MediaLinks 每次请求读取媒体输出设置：是否以本服务链接输出生成的媒体，与链接使用的服务地址（MEDIA_BASE_URL，为空时按请求地址）；
 	// 为 nil 时按 inline
 	MediaLinks func() (enabled bool, base string)
+	// Cluster 为多服务器管理接口（/api/cluster/*，见 cluster_admin.go）：为 nil 时不装包装器；模式为 off 时包装器纯透传，未注册路由照旧 404
+	Cluster ClusterAdmin
+	// ClusterUnavailable 只在节点模式非 nil：返回非空（X-Cluster-Retryable 的取值 unclaimed 或 inert）时公开 API 一律回 503
+	// （惰性节点，见 cluster_public.go）
+	ClusterUnavailable func() string
 }
 
 type server struct {
@@ -124,8 +129,8 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	// 正文记录放在密钥校验与排查记录之后：未通过校验的请求不保存正文。PRO_POOL=false 时 /pro 的 404 紧跟在密钥校验之后：
 	// 没有密钥照常 401，CORS 头与请求日志照常写，不读请求体、不写排查记录
 	publicHandler := bodyLimitMiddleware(browserOriginMiddleware(config.currentAPIKey,
-		authMiddleware(config.currentAPIKey, proPoolGate(config.proPool,
-			traceCaptureMiddleware(requestBodyMiddleware(config.Ledger, s.withThoughtSignatureRestore(public)))))))
+		authMiddleware(config.currentAPIKey, clusterNodeGate(config.ClusterUnavailable, proPoolGate(config.proPool,
+			traceCaptureMiddleware(requestBodyMiddleware(config.Ledger, s.withThoughtSignatureRestore(public))))))))
 	// 号池标记在最外层：/ultra、/pro 入口已标记号池时保留，其余请求按 ULTRA_EXCLUSIVE 与 PRO_POOL 标记为普通号池、
 	// 普通号池与 Ultra 号池或不限号池
 	publicChain := poolScopeMiddleware(config.ultraExclusive, config.proPool, requestLoggingMiddleware(config.Admin, corsMiddleware(publicHandler)))
@@ -136,8 +141,13 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	// Ultra 路由与 Pro 路由：与主路由完全相同的处理链，请求只使用 Ultra 号池或 Pro 号池的账户（见 ultra.go）
 	root.Handle(ultraPrefix+"/", ultraEntry(publicChain))
 	root.Handle(proPrefix+"/", proEntry(publicChain))
+	// 多服务器的管理接口包在原路由外面（集群模式关闭时纯透传）；没有接入时（Cluster 为 nil）不装
+	controlHandler := http.Handler(control)
+	if config.Cluster != nil {
+		controlHandler = clusterControl(config.Cluster, control)
+	}
 	// 先拒绝跨站请求，再校验令牌或密码：浏览器对跨站请求也会自动附带缓存的 Basic 凭据，不能让它们计入密码失败次数
-	root.Handle("/api/", sameOriginMiddleware(adminAccessMiddleware(config.AdminPassword, config.AdminToken, controlPlaneMiddleware(control))))
+	root.Handle("/api/", sameOriginMiddleware(adminAccessMiddleware(config.AdminPassword, config.AdminToken, controlPlaneMiddleware(controlHandler))))
 	return root
 }
 

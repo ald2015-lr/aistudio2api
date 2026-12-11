@@ -23,8 +23,9 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
-// 多服务器（主控 + 节点）关闭时与加入多服务器之前逐字节一致的金样：经真实的 newRuntimeManager（Go 后端、不启动生成服务、IP 池静态固定分配
-// 3 个端口、4 个账户，全部手动停用：整个场景不发任何上游请求）与真实的 rootHandler + api.NewHandler 跑一遍固定场景——
+// 多服务器（主控 + 节点）关闭时与加入多服务器之前逐字节一致的金样：经与 runCommand 相同的接线（prepareClusterStartup → newRuntimeManagerWith
+// → startCluster；Go 后端、不启动生成服务、IP 池静态固定分配 3 个端口、4 个账户，全部手动停用：整个场景不发任何上游请求）与生产的处理器
+// serverHandler（runServer 用的同一个）跑一遍固定场景——
 //   - 公开与管理接口：/health；多服务器的管理接口 /api/cluster/*（关闭时与没有注册的路由相同）；节点内部接口 /internal/cluster/v1/*
 //     （带与不带 X-Cluster-Token，关闭时落到管理页的登录页）；/v1/models 带与不带 X-Cluster-Hop、X-Cluster-Token，/api/accounts 带与不带
 //     X-Cluster-Node（关闭时两边逐字节相同）；/api/events?cluster_node=n1 的第一条事件
@@ -168,8 +169,14 @@ func writeClusterOffAccount(t *testing.T, id string) {
 	}
 }
 
-// newClusterOffEnv 切换到临时目录，写 .env、账户与手动停用记录，经 newRuntimeManager 装配（与 runCommand 相同的配置路径）
+// newClusterOffEnv 切换到临时目录，写 .env、账户与手动停用记录，经与 runCommand 相同的接线装配（相同的配置路径），处理器为 serverHandler
 func newClusterOffEnv(t *testing.T) *clusterOffEnv {
+	t.Helper()
+	return startClusterOffEnv(t, clusterOffFixture(t, false), false)
+}
+
+// clusterOffFixture 切换到临时目录，写金样场景的 .env（autoStart 为其中的 AUTO_START）、账户与手动停用记录，返回读回的配置
+func clusterOffFixture(t *testing.T, autoStart bool) config.Config {
 	t.Helper()
 	for _, key := range clusterOffConfigKeys {
 		t.Setenv(key, "")
@@ -204,7 +211,7 @@ func newClusterOffEnv(t *testing.T) *clusterOffEnv {
 	cfg.AuthStates = "auth"
 	cfg.ProxyAPIKey = clusterOffAPIKey
 	cfg.WAABackend = config.WAABackendGo
-	cfg.AutoStart = false
+	cfg.AutoStart = autoStart
 	cfg.ProxyPool = config.ProxyPool{Mode: config.ProxyPoolStatic, URL: "http://127.0.0.1:20001", PortStart: 20001, PortEnd: 20003, Fixed: true}
 	if err := cfg.Save(".env"); err != nil {
 		t.Fatal(err)
@@ -213,17 +220,40 @@ func newClusterOffEnv(t *testing.T) *clusterOffEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return loaded
+}
+
+// startClusterOffEnv 在当前工作目录按 loaded 装配管理器与处理器。legacy 为假时与 runCommand、runServer 相同：prepareClusterStartup 判定
+// 集群模式 → newRuntimeManagerWith → startCluster（写判定留下的提示），处理器为 serverHandler；为真时为不经 prepareClusterStartup、
+// startCluster 的旧入口（newRuntimeManager 与 rootHandler + api.NewHandler；newRuntimeManager 同样经 newRuntimeManagerWith 与 gateFor，
+// 处理器同样带多服务器的钩子，不是加入多服务器之前的接线），只给对照测试用
+func startClusterOffEnv(t *testing.T, loaded config.Config, legacy bool) *clusterOffEnv {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	lifecycle, stop := context.WithCancel(ctx)
-	manager, err := newRuntimeManager(ctx, lifecycle, ".env", loaded, dataConfigOverrides{})
+	var manager *runtimeManager
+	var err error
+	if legacy {
+		manager, err = newRuntimeManager(ctx, lifecycle, ".env", loaded, dataConfigOverrides{})
+	} else {
+		var startup clusterStartup
+		if startup, err = prepareClusterStartup(".env", loaded, time.Now); err == nil {
+			manager, err = newRuntimeManagerWith(ctx, lifecycle, ".env", loaded, dataConfigOverrides{}, startup)
+		}
+	}
 	if err != nil {
 		stop()
 		cancel()
 		t.Fatal(err)
 	}
 	env := &clusterOffEnv{t: t, manager: manager, stopping: make(chan struct{}), stop: stop}
-	env.handler = rootHandler(api.NewHandler(manager, publicAPIConfig(manager, loaded, clusterOffToken, env.stopping)),
-		loaded.AdminPassword, clusterOffToken)
+	if legacy {
+		env.handler = rootHandler(api.NewHandler(manager, publicAPIConfig(manager, loaded, clusterOffToken, env.stopping)),
+			loaded.AdminPassword, clusterOffToken)
+	} else {
+		manager.startCluster(lifecycle)
+		env.handler = serverHandler(manager, loaded, clusterOffToken, env.stopping)
+	}
 	t.Cleanup(func() {
 		env.close()
 		cancel()
@@ -254,7 +284,7 @@ func (env *clusterOffEnv) admin() *runtimeAdmin {
 	return env.manager.generation().admin.(*runtimeAdmin)
 }
 
-// request 经 rootHandler 发一次请求；admin 为真时带管理令牌，key 为真时带 API Key
+// request 经管理监听的处理器发一次请求；admin 为真时带管理令牌，key 为真时带 API Key
 func (env *clusterOffEnv) request(method, target string, admin, key bool, header map[string]string, body string) clusterOffExchange {
 	env.t.Helper()
 	request := httptest.NewRequest(method, target, strings.NewReader(body))

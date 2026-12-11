@@ -2,7 +2,10 @@
 // 主控的归属表与迁移日志、原子写与跨设备移动。
 //
 // 只依赖标准库，不依赖 app 与 aistudio：主控与节点两边共用同一份格式与校验。目录一律 0700、文件一律 0600（见 files.go），
-// 写入一律“同目录临时文件 → fsync → 改名 → fsync 目录”。集群模式关闭时这个包的任何代码都不会运行（C1 只有测试调用，C2 起接入）
+// 写入一律“同目录临时文件 → fsync → 改名 → fsync 目录”。进程启动判定模式时先用 ReadNodeIdentity 读 runtime/cluster/node.json：
+// 没有这个文件时只是一次 Lstat；有时不论 CLUSTER_MODE 是什么都按节点（不会是关闭），权限宽于 0600 的先改为 0600。集群模式关闭
+// （没有 node.json）时另外最多用 ReadControllerState 只读地读一次 state.json（不改权限，不存在时只是一次 Lstat），不建目录、
+// 不改权限、不写任何文件，其余代码都不会运行
 package cluster
 
 import (

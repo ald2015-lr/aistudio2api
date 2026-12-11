@@ -279,7 +279,7 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	if err != nil {
 		return nil, saved, false
 	}
-	manager.overrides.Apply(&saved)
+	manager.effectiveOverrides().Apply(&saved)
 	// 独占设置、数据型心跳、视频模型忽略系统提示与媒体设置按读取到的配置立即生效（进程环境变量覆盖 .env 时与读取配置显示的值一致），
 	// 需要重建生成服务的配置变化也不例外
 	manager.applyUltraExclusive(saved.UltraExclusive)

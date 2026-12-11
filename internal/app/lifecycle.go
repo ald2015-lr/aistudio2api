@@ -63,6 +63,17 @@ func (overrides dataConfigOverrides) Apply(cfg *config.Config) {
 	}
 }
 
+// effectiveOverrides 返回命令行覆盖加上节点惰性实例的账户目录覆盖（clusterAuth：原子读取；manager.overrides 构造后不再改写，无锁读取安全）。
+// 集群模式关闭时 clusterAuth 一直为 nil，与命令行覆盖相同
+func (manager *runtimeManager) effectiveOverrides() dataConfigOverrides {
+	overrides := manager.overrides
+	if auth := manager.clusterAuth.Load(); auth != nil {
+		value := *auth
+		overrides.authStates = &value
+	}
+	return overrides
+}
+
 // runtimeManager 在固定管理监听器内切换完整生成服务
 type runtimeManager struct {
 	lifecycle        context.Context
@@ -118,13 +129,18 @@ type runtimeManager struct {
 	// installed 为 installGeneration 换上的当前实例（与 current 同时写），管理页集中推送按它构建、不取 mu（见 feedBuilder）；
 	// 测试直接构造、没有经过 installGeneration 的管理器为 nil
 	installed atomic.Pointer[runtimeGeneration]
-	// boot 为 newRuntimeManager 装配并换上的初始实例与装配它的配置（只在 AUTO_START=true 时记下；由 mu 保护，见 boot_start.go）：
+	// boot 为 newRuntimeManagerWith 装配并换上的初始实例与装配它的配置（只在 AUTO_START=true 时记下；由 mu 保护，见 boot_start.go）：
 	// AUTO_START 的那一次自动启动（autoStartService）在可证明等价时直接启动它，不再停止、重新装配、换实例。任何一次启动尝试
-	// （含放弃与失败）、StopService、installGeneration 都清除它；测试直接构造的管理器为 nil，启动照旧重建。C2 起只在集群模式关闭时记下
+	// （含放弃与失败）、StopService、installGeneration 都清除它；测试直接构造的管理器为 nil，启动照旧重建。集群模式关闭与主控时记下；节点不记
 	boot *bootGeneration
+	// cluster 为多服务器的运行状态（见 cluster_mode.go）：newRuntimeManagerWith 总会设置；测试直接构造的管理器为 nil（各钩子对 nil 安全）
+	cluster *clusterRuntime
+	// clusterAuth 为节点惰性实例的账户目录覆盖（runtime/cluster/empty-auth）：原子读取，effectiveOverrides 叠加在命令行覆盖之上；
+	// 集群模式关闭时一直为 nil
+	clusterAuth atomic.Pointer[string]
 }
 
-// newRuntimeManager 创建进程级管理器与初始生成服务。
+// newRuntimeManager 创建进程级管理器与初始生成服务，集群模式关闭（测试与没有经过 prepareClusterStartup 的调用方）。
 // launchCtx 只用于装配初始生成服务（首次运行会下载 Camoufox），收到退出信号时可以中断；ctx 为运行时生命周期
 func newRuntimeManager(
 	launchCtx context.Context,
@@ -133,6 +149,19 @@ func newRuntimeManager(
 	cfg config.Config,
 	overrides dataConfigOverrides,
 ) (*runtimeManager, error) {
+	return newRuntimeManagerWith(launchCtx, ctx, configPath, cfg, overrides, clusterStartup{mode: clusterOff, dir: clusterDirFor(configPath)})
+}
+
+// newRuntimeManagerWith 为 newRuntimeManager 的实现，按启动时判定的集群模式（setup，见 prepareClusterStartup）创建管理器：
+// 每次装配生成服务实例都按当时的模式选入口守卫（集群模式关闭时恒为 nil，与加入多服务器之前相同）
+func newRuntimeManagerWith(
+	launchCtx context.Context,
+	ctx context.Context,
+	configPath string,
+	cfg config.Config,
+	overrides dataConfigOverrides,
+	setup clusterStartup,
+) (*runtimeManager, error) {
 	requests := newRequestRegistry(ctx)
 	// 本机代理中转（只服务 Camoufox）的日志写进管理页与控制台；注册表是进程级的，多次构造 manager 时原子替换
 	proxyrelay.SetLogger(func(level, message string) { requests.log("service", level, message) })
@@ -140,14 +169,17 @@ func newRuntimeManager(
 		lifecycle: ctx, configPath: configPath, activeManagement: cfg,
 		overrides: overrides, requests: requests, proxyPool: newProcessProxyPool(configPath, requests),
 		apiKey: newAPIKeyHolder(cfg.ProxyAPIKey),
-		intent: &serviceIntent{},
+		intent: &serviceIntent{}, cluster: setup.runtime(),
 	}
 	// 每个生成服务实例都用同一个进程级 IP 池；runtimeFactory 的签名不变（测试替换 factory 时不涉及 IP 池）
 	manager.factory = func(
 		launchCtx context.Context, parentLifecycle context.Context, cfg config.Config, requests *requestRegistry,
 	) (*runtimeGeneration, error) {
-		// 多服务器的入口守卫：还没有接入集群模式（C2 起按模式传入），恒为 nil
-		return buildRuntimeGeneration(launchCtx, parentLifecycle, cfg, requests, manager.proxyPool, nil)
+		gate, err := manager.cluster.gateFor(cfg) // 每次装配按模式与这次的账户目录选入口守卫（off 恒为 nil）
+		if err != nil {
+			return nil, err
+		}
+		return buildRuntimeGeneration(launchCtx, parentLifecycle, cfg, requests, manager.proxyPool, gate)
 	}
 	manager.ultraExclusive.Store(cfg.UltraExclusive)
 	manager.streamDataHeartbeat.Store(cfg.StreamDataHeartbeat)
@@ -160,7 +192,8 @@ func newRuntimeManager(
 		return nil, err
 	}
 	manager.installGeneration(generation)
-	if cfg.AutoStart {
+	// 节点的初始实例是惰性的，不能由 AUTO_START 直接启动（认领之后另装配真实实例）
+	if cfg.AutoStart && setup.mode != clusterNode {
 		manager.mu.Lock()
 		manager.boot = &bootGeneration{generation: generation, config: cfg}
 		manager.mu.Unlock()
@@ -298,14 +331,14 @@ func (manager *runtimeManager) startServiceWith(ctx context.Context, user, adopt
 	return status, startErr
 }
 
-// loadServiceConfig 按启动规则读取生成服务配置：.env 与进程环境 → 命令行 --auth/--proxy 覆盖 → 校验
-// （C2 起覆盖改为 effectiveOverrides，N11：只改这一处）
+// loadServiceConfig 按启动规则读取生成服务配置：.env 与进程环境 → 命令行 --auth/--proxy 覆盖与节点惰性实例的账户目录覆盖
+// （effectiveOverrides；读覆盖的另两处是 hot_config.go 的 applyLiveFields 与 decorateRuntimeConfig，三处一起改）→ 校验
 func (manager *runtimeManager) loadServiceConfig() (config.Config, error) {
 	cfg, err := config.Load(manager.configPath)
 	if err != nil {
 		return config.Config{}, err
 	}
-	manager.overrides.Apply(&cfg)
+	manager.effectiveOverrides().Apply(&cfg)
 	if err := cfg.Validate(); err != nil {
 		return config.Config{}, err
 	}
@@ -739,7 +772,7 @@ func (manager *runtimeManager) decorateRuntimeConfig(value api.RuntimeConfig, ac
 	value.ActiveListenAddr = manager.activeManagement.ListenAddr
 	value.ActiveAPIKey = manager.activeManagement.ProxyAPIKey
 	value.ManagementRestartRequired = value.ListenAddr != value.ActiveListenAddr || value.APIKey != value.ActiveAPIKey
-	value.ServiceRestartRequired = !sameDataConfig(value, active, manager.overrides)
+	value.ServiceRestartRequired = !sameDataConfig(value, active, manager.effectiveOverrides())
 	return value
 }
 
