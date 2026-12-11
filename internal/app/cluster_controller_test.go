@@ -1342,7 +1342,7 @@ func TestControllerInvalidModeResumes(t *testing.T) {
 }
 
 // TestControllerSummary 主控的服务器页摘要逐字为 {"mode":"controller","controller_id":"c-…","nodes":0,"local_accounts":4,"warnings":[]}；
-// 多服务器设置为 controller，在线修改在这一步回 409 cluster_settings_pending
+// 多服务器设置为 controller（修改见 cluster_switch_test.go）
 func TestControllerSummary(t *testing.T) {
 	env := newControllerTestEnv(t, controllerTestOptions{})
 	env.controller.mu.Lock()
@@ -1356,14 +1356,6 @@ func TestControllerSummary(t *testing.T) {
 	if recorder := env.do(http.MethodGet, "/api/cluster/settings", ""); recorder.Code != http.StatusOK ||
 		recorder.Body.String() != `{"mode":"controller"}`+"\n" {
 		t.Fatalf("设置 = %d %q", recorder.Code, recorder.Body.String())
-	}
-	recorder = env.do(http.MethodPut, "/api/cluster/settings", `{"mode":"off"}`)
-	if recorder.Code != http.StatusConflict || !strings.Contains(recorder.Body.String(), `"code":"cluster_settings_pending"`) ||
-		!strings.Contains(recorder.Body.String(), "集群：多服务器设置暂不能在线修改，改 .env 后重启") {
-		t.Fatalf("在线修改 = %d %s", recorder.Code, recorder.Body.String())
-	}
-	if after, err := os.ReadFile(".env"); err != nil || !strings.Contains(string(after), "CLUSTER_MODE=controller\n") {
-		t.Fatalf(".env 不应改动：%v", err)
 	}
 }
 

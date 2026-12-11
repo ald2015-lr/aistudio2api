@@ -131,13 +131,34 @@ type runtimeManager struct {
 	installed atomic.Pointer[runtimeGeneration]
 	// boot 为 newRuntimeManagerWith 装配并换上的初始实例与装配它的配置（只在 AUTO_START=true 时记下；由 mu 保护，见 boot_start.go）：
 	// AUTO_START 的那一次自动启动（autoStartService）在可证明等价时直接启动它，不再停止、重新装配、换实例。任何一次启动尝试
-	// （含放弃与失败）、StopService、installGeneration 都清除它；测试直接构造的管理器为 nil，启动照旧重建。集群模式关闭与主控时记下；节点不记
+	// （含放弃与失败）、StopService、installGeneration 以及单机与主控之间的热切换（cluster_switch.go：模式变了，入口守卫要按新模式重新
+	// 装配）都清除它；测试直接构造的管理器为 nil，启动照旧重建。集群模式关闭与主控时记下；节点不记
 	boot *bootGeneration
 	// cluster 为多服务器的运行状态（见 cluster_mode.go）：newRuntimeManagerWith 总会设置；测试直接构造的管理器为 nil（各钩子对 nil 安全）
 	cluster *clusterRuntime
 	// clusterAuth 为节点惰性实例的账户目录覆盖（runtime/cluster/empty-auth）：原子读取，effectiveOverrides 叠加在命令行覆盖之上；
 	// 集群模式关闭时一直为 nil
 	clusterAuth atomic.Pointer[string]
+	// envSaveMu 让写 .env 逐次进行：管理页保存设置与多服务器设置接口（两处都经 withEnvSave）。原先两次保存并发时，先读到旧文件的一次
+	// 可能最后写入，把另一次的改动（如关闭主控模式写的 CLUSTER_MODE=off）按读到的旧值写回去。锁序 clusterSwitchMu → envSaveMu（管理页
+	// 保存设置在 clusterSwitchMu 内写 .env，见 saveRuntimeConfig）；持有 envSaveMu 时不再取 clusterSwitchMu 与 startMu（只短暂读 mu）
+	envSaveMu sync.Mutex
+	// envSaveHook 只给测试：withEnvSave 持锁之后、写文件之前调用（生产为 nil）
+	envSaveHook func()
+	// clusterSwitchMu 让多服务器模式的热切换逐次进行（applyClusterConfig 全程持有，见 cluster_switch.go）：两次保存并发时只会开启一个主控。
+	// 管理页保存设置的主控检查（clusterCheckRuntimeConfig）与写 .env 也在它内做完（saveRuntimeConfig）：检查之后、写入之前不会热开启主控模式。
+	// 锁序 clusterSwitchMu → mu，clusterSwitchMu → envSaveMu
+	clusterSwitchMu sync.Mutex
+}
+
+// withEnvSave 在 envSaveMu 内写 .env（fn 读、改、写整个文件）：管理页保存设置与多服务器设置接口逐次进行
+func (manager *runtimeManager) withEnvSave(fn func() error) error {
+	manager.envSaveMu.Lock()
+	defer manager.envSaveMu.Unlock()
+	if hook := manager.envSaveHook; hook != nil {
+		hook()
+	}
+	return fn()
 }
 
 // newRuntimeManager 创建进程级管理器与初始生成服务，集群模式关闭（测试与没有经过 prepareClusterStartup 的调用方）。
@@ -637,12 +658,12 @@ func (manager *runtimeManager) RuntimeConfig(ctx context.Context) (api.RuntimeCo
 	return manager.decorateCurrent(value), nil
 }
 
-// UpdateRuntimeConfig 保存下一次启动生成服务时使用的配置（主控先检查账户目录是单个目录，见 clusterCheckRuntimeConfig）
+// UpdateRuntimeConfig 保存下一次启动生成服务时使用的配置（主控先检查账户目录是单个目录，见 clusterCheckRuntimeConfig）。写 .env 与多服务器
+// 设置接口逐次进行（withEnvSave）；热更新之后按 .env 里的 CLUSTER_MODE 热切换多服务器模式（applyClusterConfig，集群模式关闭、没有改它时
+// 只多读一次 .env）。检查与写 .env 在 clusterSwitchMu 内一起做完（saveRuntimeConfig）、放开之后再热切换：另一次保存的热开启不会落在两者
+// 之间（单机时检查放行了多个账户目录，主控随后开启，这里再把多个账户目录写进 .env：下一次装配与重启都会因账户目录失败）
 func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value api.RuntimeConfig) (api.RuntimeConfig, error) {
-	if err := manager.clusterCheckRuntimeConfig(value); err != nil {
-		return api.RuntimeConfig{}, err
-	}
-	updated, err := manager.generation().admin.UpdateRuntimeConfig(ctx, value)
+	updated, err := manager.saveRuntimeConfig(ctx, value)
 	if err != nil {
 		return updated, err
 	}
@@ -650,11 +671,29 @@ func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value ap
 	// Worker 数、并发、策略、超时等直接热更新；监听地址仍需重启管理进程
 	manager.applyAPIKey(updated.APIKey)
 	manager.applyLiveConfig()
+	manager.applyClusterConfig()
 	// 规则提示按热更新后生效的规则对照（保存前算的是旧规则）
 	if admin, ok := manager.generation().admin.(*runtimeAdmin); ok {
 		updated.TierRuleHints = tierRuleHintsDTO(admin.pool.TierRuleReport())
 	}
 	return manager.decorateCurrent(updated), nil
+}
+
+// saveRuntimeConfig 在 clusterSwitchMu 内做管理页保存设置的检查与写 .env：主控先检查账户目录（400 invalid_config，.env 不改），再在
+// envSaveMu 内写。clusterSwitchMu 用 defer 放开：其中 panic 时（管理接口没有 api 层的恢复，由 net/http 恢复、进程照常运行）锁不会一直
+// 被持有，之后的保存设置与热切换（applyClusterConfig）照常，与 withEnvSave 放开 envSaveMu 相同
+func (manager *runtimeManager) saveRuntimeConfig(ctx context.Context, value api.RuntimeConfig) (api.RuntimeConfig, error) {
+	manager.clusterSwitchMu.Lock()
+	defer manager.clusterSwitchMu.Unlock()
+	if err := manager.clusterCheckRuntimeConfig(value); err != nil {
+		return api.RuntimeConfig{}, err
+	}
+	var updated api.RuntimeConfig
+	err := manager.withEnvSave(func() (err error) {
+		updated, err = manager.generation().admin.UpdateRuntimeConfig(ctx, value)
+		return err
+	})
+	return updated, err
 }
 
 // decorateCurrent 在锁内读取进程级配置与当前实例配置后标记生效时机；不回调任何实例方法

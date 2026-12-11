@@ -48,7 +48,6 @@ func generationProPool(generation *runtimeGeneration) bool {
 func (manager *runtimeManager) installGeneration(next *runtimeGeneration) *runtimeGeneration {
 	configured := config.KeyConfigured(manager.configPath, "PRO_POOL")
 	manager.mu.Lock()
-	defer manager.mu.Unlock()
 	previous := manager.current
 	manager.current = next
 	// 换上的不再是进程启动时装配的那个实例（或就是它、但已经经过一次启动）：之后的启动照旧重建（见 boot_start.go）
@@ -56,6 +55,12 @@ func (manager *runtimeManager) installGeneration(next *runtimeGeneration) *runti
 	// 集中推送按它构建（见 feedBuilder）：推送协程不取 manager.mu
 	manager.installed.Store(next)
 	manager.syncGenerationPoolRules(next, configured)
+	// 多服务器：装配期间热切换过模式时，入口守卫按换上这一刻的模式重新接（见 cluster_switch.go；集群模式关闭、守卫为空时什么也不做）
+	warning := manager.cluster.refreshGateLocked(next)
+	manager.mu.Unlock()
+	if warning != "" {
+		manager.requests.logDurable("service", "WARN", warning)
+	}
 	return previous
 }
 

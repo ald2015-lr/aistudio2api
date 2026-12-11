@@ -71,6 +71,13 @@ func (admin *runtimeAdmin) setClusterGate(gate clusterEntryGate) {
 	admin.entryGate.Store(&clusterGateSlot{gate: gate})
 }
 
+// clearClusterGate 去掉入口守卫（关闭主控模式时与换上实例时按当前模式重新判定，见 cluster_switch.go）：之后的扫描与删除照单机处理
+func (admin *runtimeAdmin) clearClusterGate() {
+	if admin != nil {
+		admin.entryGate.Store(nil)
+	}
+}
+
 // admitClusterDirectory 为目录扫描的入口守卫（gate 不为 nil 时，载入新出现、已经写完的账户目录之前调用）：admitted 为真时照常载入
 // （entryAllow）；其余在这里处理完返回假——entryStage 移进暂存并写一行 WARN，entrySkip 本轮跳过，entryAttach 按迁入补完载入（attached 为真时
 // 载入了，扫描结束时合并刷新模型快照）。暂存或补完失败时与导入失败一样按目录只记一次 WARN，下一轮再试

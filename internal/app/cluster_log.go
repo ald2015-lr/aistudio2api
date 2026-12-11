@@ -84,3 +84,42 @@ func clusterLogStaticUnfixed() string {
 func clusterLogInvalidAccountID(reason string) string {
 	return "集群主控：账户目录名不能登记进归属表，已跳过 | 原因=" + reason
 }
+
+// clusterLogControllerDisabled 为 L20：主控模式已关闭（多服务器设置接口或手动改 .env 后保存设置），按单机运行；归属表与 state.json 留着，
+// state.json 记下关闭的时刻
+func clusterLogControllerDisabled(controllerID string) string {
+	return "集群主控：已关闭主控模式，按单机运行 | 主控=" + controllerID
+}
+
+// clusterLogNodesHoldAccounts 为 L21：手动把 .env 改为关闭、保存设置时还有节点持有账户，主控模式保持开着（C2 还没有节点，走不到）
+func clusterLogNodesHoldAccounts() string {
+	return "集群主控：还有节点持有账户，不能改回 off，已保持主控模式"
+}
+
+// clusterLogNodeModeRequested 为 L23：单机或主控在保存设置时发现 .env 里写了 CLUSTER_MODE=node（mode 为保持的当前模式）：不切换；
+// 下次重启时会按节点判定（没有节点身份时为永久惰性的节点）
+func clusterLogNodeModeRequested(mode clusterMode) string {
+	return "集群：CLUSTER_MODE=node 只能由主控装机写入，本机保持" + mode.label() +
+		"模式 | CLUSTER_MODE=node | 重启后会以惰性节点启动、不提供服务，请改回原来的值"
+}
+
+// clusterLogEnableRefused 为 L24：保存设置时要开启主控模式，但不能开启（reason 不带“|”与绝对路径），保持单机
+func clusterLogEnableRefused(reason string) string {
+	return "集群：不能开启主控模式 | 原因=" + reason
+}
+
+// clusterLogSettingsSaved 为 L27：多服务器设置接口（PUT /api/cluster/settings）写好了 .env
+func clusterLogSettingsSaved(value string) string {
+	return "多服务器设置已保存 | CLUSTER_MODE=" + value
+}
+
+// clusterLogStateWriteFailed 为 L28：主控身份文件（state.json）写入失败（reason 不带绝对路径），比如关闭主控模式时记不下关闭的时刻
+func clusterLogStateWriteFailed(reason string) string {
+	return "集群主控：主控身份文件写入失败 | 错误=" + reason
+}
+
+// clusterLogGateMissing 为 L30：生成服务实例在另一个模式下装配、换上时已是主控，却建不出主控的入口守卫（reason 为账户目录的问题，
+// 不带“|”与绝对路径）：这个实例没有入口守卫
+func clusterLogGateMissing(reason string) string {
+	return "集群主控：新装配的生成服务没有接上入口守卫 | 原因=" + reason
+}

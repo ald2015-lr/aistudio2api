@@ -3,12 +3,12 @@ package app
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
@@ -16,7 +16,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
-// 多服务器的主控（CLUSTER_MODE=controller，见 docs/cluster.md §5.3）。C2 还没有节点：主控做的是
+// 多服务器的主控（CLUSTER_MODE=controller，见 docs/cluster.md §5.3；以主控启动，或单机运行时保存设置热开启，见 cluster_switch.go）。
+// C2 还没有节点：主控做的是
 //   - 收编：第一次开启（没有 state.json）或关闭之后重新开启时，本机全部账户登记为 owner=local、epoch 1、active，固定分配的端口段照抄进
 //     ports.json（owner=local、已分配，停用时刻取自固定表）；之后每次启动按账户池补登记缺的记录（自愈）；
 //   - 入口守卫：装配与目录扫描只载入归属表里没有记录或属于本机的账户目录，属于节点的移进暂存（C2 不会产生这种记录，C4 依赖这条规则）；
@@ -69,10 +70,12 @@ type clusterControllerRuntime struct {
 	// kick 唤醒登记协程（容量 1，非阻塞发送）
 	kick chan struct{}
 
-	// flushMu 让 flush 逐次进行；lastErr（L18 去重）与 badIDWarned（L31 每个进程一次）只在 flushMu 内读写
-	flushMu     sync.Mutex
-	lastErr     string
-	badIDWarned bool
+	// flushMu 让 flush 逐次进行；lastErr（L18 去重）只在 flushMu 内读写
+	flushMu sync.Mutex
+	lastErr string
+	// badIDWarned 为已经写过 L31（每个进程一次）：管理器里的主控共用 clusterRuntime 的这一个（关闭之后再热开启的新主控不再写），
+	// 测试直接构造的为自己的。在 flush 之前设置
+	badIDWarned *atomic.Bool
 
 	// runMu 保护登记协程的取消句柄与结束信号
 	runMu  sync.Mutex
@@ -89,13 +92,14 @@ func newClusterControllerRuntime(
 		debounce: clusterRegistrarDebounce, tick: clusterRegistrarTick,
 		state: state, adopt: adopt, warnings: slices.Clone(warnings),
 		added: make(map[string]struct{}), removed: make(map[string]struct{}), kick: make(chan struct{}, 1),
+		badIDWarned: new(atomic.Bool),
 	}
 	controller.accountIDs = controller.poolAccountIDs
 	controller.segment = controller.poolSegment
 	return controller
 }
 
-// openClusterController 打开主控的文件（prepareClusterStartup 在装配初始生成服务之前调用）：
+// openClusterController 打开主控的文件（prepareClusterStartup 在装配初始生成服务之前调用，热开启主控模式时 enableController 调用）：
 //   - state.json 权限宽于 0600 时先改为 0600（提示进 notes），再读；读不出来或无效时拒绝启动（D11：换一个主控 ID 会让节点失联，
 //     按单机运行会悄悄丢掉归属）；
 //   - 没有 state.json 时新建主控身份，关闭过（disabled_at 有值）的重新开启：两者都是收编；
@@ -177,17 +181,39 @@ func repairTableModes(dir string) ([]string, error) {
 
 // clusterTablesUnreadableError 为归属表读不出来（或 runtime/cluster 建不好、权限改不了）时拒绝启动的错误
 func clusterTablesUnreadableError(err error, roots ...string) error {
-	return fmt.Errorf("集群：归属表读不出来（runtime/cluster），请修复或移走后重启 | 错误=%s", clusterErrorText(err, roots...))
+	return &clusterFileError{what: "归属表读不出来（runtime/cluster）", hint: clusterFileRepairHint, cause: clusterErrorText(err, roots...)}
+}
+
+// clusterFileError 为主控的文件读不出来或写不进去：Error() 为拒绝启动的错误（“集群：<what><hint> | 错误=<cause>”），reason() 为保存设置
+// 时热开启主控模式失败的 L24 原因（不带“|”：日志的取值不跨“|”）。cause 已经去掉了绝对路径
+type clusterFileError struct {
+	what  string
+	hint  string
+	cause string
+}
+
+// clusterFileRepairHint 为文件读不出来时拒绝启动的提示
+const clusterFileRepairHint = "，请修复或移走后重启"
+
+func (err *clusterFileError) Error() string {
+	return "集群：" + err.what + err.hint + " | 错误=" + err.cause
+}
+
+// reason 返回热开启主控模式失败时 L24 的原因
+func (err *clusterFileError) reason() string {
+	return err.what + "：" + err.cause
 }
 
 // clusterStateUnreadableError 为 state.json 读不出来或无效时拒绝启动的错误
 func clusterStateUnreadableError(err error, roots ...string) error {
-	return fmt.Errorf("集群：主控身份文件读不出来（runtime/cluster/state.json），请修复或移走后重启 | 错误=%s", clusterErrorText(err, roots...))
+	return &clusterFileError{
+		what: "主控身份文件读不出来（runtime/cluster/state.json）", hint: clusterFileRepairHint, cause: clusterErrorText(err, roots...),
+	}
 }
 
 // clusterStateUnwritableError 为 state.json 写不进去时拒绝启动的错误
 func clusterStateUnwritableError(err error, roots ...string) error {
-	return fmt.Errorf("集群：主控身份文件写不进去（runtime/cluster/state.json） | 错误=%s", clusterErrorText(err, roots...))
+	return &clusterFileError{what: "主控身份文件写不进去（runtime/cluster/state.json）", cause: clusterErrorText(err, roots...)}
 }
 
 // clusterErrorText 返回写进多服务器日志与错误的错误文案：不带服务器上的绝对路径（roots 下的写成目录名开头，见 cluster.Pathless）
@@ -195,7 +221,8 @@ func clusterErrorText(err error, roots ...string) string {
 	return strings.TrimSpace(cluster.Pathless(err, roots...).Error())
 }
 
-// attach 接上管理器：flush 读它的账户池与 IP 池，日志写进它的运行日志（newRuntimeManagerWith 在装配初始生成服务之前调用）
+// attach 接上管理器：flush 读它的账户池与 IP 池，日志写进它的运行日志（newRuntimeManagerWith 在装配初始生成服务之前调用，热开启时
+// enableController 在换上快照之前调用）
 func (controller *clusterControllerRuntime) attach(manager *runtimeManager) {
 	controller.manager = manager
 	if controller.log == nil {
@@ -347,8 +374,7 @@ func (controller *clusterControllerRuntime) flush() (added, removed int, err err
 			added++
 		}
 	}
-	if invalidReason != "" && !controller.badIDWarned {
-		controller.badIDWarned = true
+	if invalidReason != "" && controller.badIDWarned.CompareAndSwap(false, true) {
 		controller.logLine("WARN", clusterLogInvalidAccountID(invalidReason))
 	}
 	change := cluster.TablesChange{Accounts: accounts}
@@ -454,8 +480,9 @@ func (controller *clusterControllerRuntime) addWarning(warning string) {
 	}
 }
 
-// startup 为主控启动（startCluster 在装配初始生成服务之后、开始监听之前调用）：同步 flush 一次（收编写 L15；不是收编时补登记了账户写
-// L17，再写 L16），IP 池为静态、没有开启固定分配时写 L22 并进摘要的提示，最后启动登记协程（随 ctx 结束）
+// startup 为主控启动（startCluster 在装配初始生成服务之后、开始监听之前调用；热开启主控模式时 enableController 在换上快照之后调用）：
+// 同步 flush 一次（收编写 L15；不是收编时补登记了账户写 L17，再写 L16），IP 池为静态、没有开启固定分配时写 L22 并进摘要的提示，
+// 最后启动登记协程（随 ctx 结束）
 func (controller *clusterControllerRuntime) startup(ctx context.Context, cfg config.Config) {
 	controller.mu.Lock()
 	adopting := controller.adopt
@@ -493,8 +520,12 @@ func (controller *clusterControllerRuntime) start(ctx context.Context) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	controller.cancel, controller.done = cancel, make(chan struct{})
+	clusterRegistrarStarts.Add(1)
 	go controller.run(ctx, controller.done)
 }
+
+// clusterRegistrarStarts 为进程里启动过的登记协程数（只给测试读：保存设置并发热开启时只能有一个主控、一个登记协程）
+var clusterRegistrarStarts atomic.Int64
 
 // run 为登记协程
 func (controller *clusterControllerRuntime) run(ctx context.Context, done chan struct{}) {
@@ -537,6 +568,37 @@ func (controller *clusterControllerRuntime) stop() {
 	}
 	cancel()
 	<-done
+}
+
+// controllerID 返回主控 ID
+func (controller *clusterControllerRuntime) controllerID() string {
+	controller.mu.Lock()
+	defer controller.mu.Unlock()
+	return controller.state.ControllerID
+}
+
+// nodesHoldAccounts 判断归属表里有没有属于节点的账户记录（有时不能关闭主控模式；C2 不会产生这种记录）
+func (controller *clusterControllerRuntime) nodesHoldAccounts() bool {
+	for _, record := range controller.tables.Accounts() {
+		if record.Owner != cluster.OwnerLocal {
+			return true
+		}
+	}
+	return false
+}
+
+// markDisabled 在 state.json 里记下关闭主控模式的时刻（disabled_at；关闭主控模式时，登记协程停止之后调用）。之后以主控启动或热开启时
+// 重新收编，集群模式关闭时启动不再写 L25。错误不带绝对路径
+func (controller *clusterControllerRuntime) markDisabled() error {
+	controller.mu.Lock()
+	at := controller.now()
+	controller.state.DisabledAt = &at
+	state := controller.state
+	controller.mu.Unlock()
+	if err := cluster.WriteControllerState(filepath.Join(controller.dir, cluster.ControllerStateFile), state); err != nil {
+		return errors.New(clusterErrorText(err, controller.dir))
+	}
+	return nil
 }
 
 // summary 返回服务器页的摘要：主控 ID、节点数、归属表里属于本机的账户数与提示

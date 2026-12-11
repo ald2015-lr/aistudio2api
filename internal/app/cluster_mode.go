@@ -21,8 +21,8 @@ import (
 // 见 resolveClusterMode），装配每一个生成服务实例时按模式选入口守卫（gateFor）。判定为集群模式关闭（没有 node.json，CLUSTER_MODE
 // 没有设置、为 off，或取值无效而 state.json 不按主控）时启动只尝试读 node.json 与 state.json（只读：不建目录、不改权限），入口守卫
 // 恒为 nil，管理接口与公开 API 的钩子都是字面的 nil 或纯透传，其余与加入多服务器之前逐字节相同。有 node.json 时不论 CLUSTER_MODE
-// 是什么都按节点（不是关闭），读它的 ReadNodeIdentity 会把宽于 0600 的权限改为 0600。主控见 cluster_controller.go；节点还没有接入：
-// 判定为节点时拒绝启动（见 prepareClusterStartup）
+// 是什么都按节点（不是关闭），读它的 ReadNodeIdentity 会把宽于 0600 的权限改为 0600。主控见 cluster_controller.go，保存设置时单机与主控
+// 之间的热切换与多服务器设置接口见 cluster_switch.go；节点还没有接入：判定为节点时拒绝启动（见 prepareClusterStartup）
 
 // clusterMode 为多服务器的运行模式
 type clusterMode int32
@@ -233,12 +233,15 @@ func clusterNotWiredError(decision clusterDecision) error {
 // runtime 返回管理器的多服务器运行状态
 func (setup clusterStartup) runtime() *clusterRuntime {
 	state := &clusterRuntime{dir: setup.dir, startupWarnings: setup.warnings}
+	if setup.controller != nil {
+		setup.controller.badIDWarned = &state.invalidIDWarned
+	}
 	state.state.Store(&clusterModeState{mode: setup.mode, controller: setup.controller})
 	return state
 }
 
-// clusterModeState 为某一刻的多服务器模式：不可变的快照，整体原子替换（读取方只读一次指针，不会看到半新半旧的组合）。
-// controller 只在主控模式非 nil
+// clusterModeState 为某一刻的多服务器模式：不可变的快照，整体原子替换（读取方只读一次指针，不会看到半新半旧的组合；热切换在 manager.mu
+// 内替换，见 cluster_switch.go）。controller 只在主控模式非 nil
 type clusterModeState struct {
 	mode       clusterMode
 	controller *clusterControllerRuntime
@@ -253,6 +256,12 @@ type clusterRuntime struct {
 	dir string
 	// startupWarnings 为启动判定留下的提示（startCluster 写出）
 	startupWarnings []string
+	// nodeRequests 为已经写过 L23 的当前模式（.env 里写了 node，每个进程按模式只提示一次）：由 manager.clusterSwitchMu 保护
+	nodeRequests map[clusterMode]struct{}
+	// enableHook 只给测试：热开启主控模式时打开了主控的文件之后、换上快照之前调用，参数为新的主控（生产为 nil）
+	enableHook func(controller *clusterControllerRuntime)
+	// invalidIDWarned 为这个进程已经写过 L31（账户目录名不能登记进归属表）：以主控启动的主控与之后每次热开启的主控共用，每个进程只写一次
+	invalidIDWarned atomic.Bool
 }
 
 // snapshot 返回当前模式的快照；nil 接收者与没有设置时为关闭
@@ -374,11 +383,6 @@ type clusterAdminService struct {
 // errClusterOff 为集群模式关闭时调用多服务器管理接口的错误：路由的包装器在关闭时纯透传，走不到这里（节点接入时另行实现）
 var errClusterOff = &adminOperationError{status: http.StatusNotFound, code: "cluster_off", message: "集群模式没有开启"}
 
-// errClusterSettingsPending 为主控修改多服务器设置：在线修改还没有接入，改 .env 后重启
-var errClusterSettingsPending = &adminOperationError{
-	status: http.StatusConflict, code: "cluster_settings_pending", message: "集群：多服务器设置暂不能在线修改，改 .env 后重启",
-}
-
 // ClusterMode 返回当前模式：off、controller 或 node
 func (service clusterAdminService) ClusterMode() string {
 	return service.manager.cluster.currentMode().String()
@@ -397,10 +401,7 @@ func (service clusterAdminService) ClusterSettings(context.Context) (api.Cluster
 	return api.ClusterSettingsDTO{Mode: service.ClusterMode()}, nil
 }
 
-// UpdateClusterSettings 修改多服务器设置：主控暂不能在线修改（409 cluster_settings_pending）
-func (service clusterAdminService) UpdateClusterSettings(context.Context, api.ClusterSettingsDTO) (api.ClusterSettingsDTO, error) {
-	if service.manager.cluster.currentMode() == clusterController {
-		return api.ClusterSettingsDTO{}, errClusterSettingsPending
-	}
-	return api.ClusterSettingsDTO{}, errClusterOff
+// UpdateClusterSettings 修改多服务器设置：主控可以关闭主控模式（见 cluster_switch.go 的 updateClusterSettings）
+func (service clusterAdminService) UpdateClusterSettings(_ context.Context, value api.ClusterSettingsDTO) (api.ClusterSettingsDTO, error) {
+	return service.manager.updateClusterSettings(value)
 }
