@@ -171,6 +171,8 @@ func newRuntimeManagerWith(
 		apiKey: newAPIKeyHolder(cfg.ProxyAPIKey),
 		intent: &serviceIntent{}, cluster: setup.runtime(),
 	}
+	// 主控：归属表的登记读这个管理器的账户池与 IP 池（集群模式关闭时什么也不做）
+	manager.cluster.attachManager(manager)
 	// 每个生成服务实例都用同一个进程级 IP 池；runtimeFactory 的签名不变（测试替换 factory 时不涉及 IP 池）
 	manager.factory = func(
 		launchCtx context.Context, parentLifecycle context.Context, cfg config.Config, requests *requestRegistry,
@@ -393,8 +395,10 @@ func (manager *runtimeManager) stopCurrent(ctx context.Context) (api.AdminStatus
 	return current.admin.StopService(ctx)
 }
 
-// Close 释放当前生成服务；在锁外关闭，关闭期间仍在收尾的请求可以照常记录访问日志。最后写出 IP 池记录
+// Close 释放当前生成服务；在锁外关闭，关闭期间仍在收尾的请求可以照常记录访问日志。最后写出 IP 池记录。
+// 主控先停止登记协程、等最后一次登记写完（还要读当前生成服务的账户池），再关闭生成服务
 func (manager *runtimeManager) Close() error {
+	manager.cluster.stopController()
 	err := manager.generation().Close()
 	manager.proxyPool.flush()
 	return err
@@ -561,9 +565,11 @@ func (manager *runtimeManager) CooldownsVersioned(ctx context.Context) ([]api.Ad
 	return adminCooldownsVersioned(ctx, manager.requests, manager.Cooldowns)
 }
 
-// CreateAccount 在当前生成服务创建账户
+// CreateAccount 在当前生成服务创建账户；主控随后唤醒登记协程（不论成败：登记按账户池对照，载入了的就登记）
 func (manager *runtimeManager) CreateAccount(ctx context.Context, input api.AccountCreateInput) (api.AdminAccount, error) {
-	return manager.generation().admin.CreateAccount(ctx, input)
+	account, err := manager.generation().admin.CreateAccount(ctx, input)
+	manager.cluster.kickController()
+	return account, err
 }
 
 // ChromeImportProfiles 返回当前生成服务可导入的 Chrome 账号
@@ -571,9 +577,11 @@ func (manager *runtimeManager) ChromeImportProfiles(ctx context.Context) ([]api.
 	return manager.generation().admin.ChromeImportProfiles(ctx)
 }
 
-// ImportChromeAccounts 在当前生成服务批量导入 Chrome 账号
+// ImportChromeAccounts 在当前生成服务批量导入 Chrome 账号；主控随后唤醒登记协程（同 CreateAccount）
 func (manager *runtimeManager) ImportChromeAccounts(ctx context.Context, input api.ChromeImportInput) (api.ChromeImportResult, error) {
-	return manager.generation().admin.ImportChromeAccounts(ctx, input)
+	result, err := manager.generation().admin.ImportChromeAccounts(ctx, input)
+	manager.cluster.kickController()
+	return result, err
 }
 
 // UpdateAccount 在当前生成服务更新账户
@@ -629,8 +637,11 @@ func (manager *runtimeManager) RuntimeConfig(ctx context.Context) (api.RuntimeCo
 	return manager.decorateCurrent(value), nil
 }
 
-// UpdateRuntimeConfig 保存下一次启动生成服务时使用的配置
+// UpdateRuntimeConfig 保存下一次启动生成服务时使用的配置（主控先检查账户目录是单个目录，见 clusterCheckRuntimeConfig）
 func (manager *runtimeManager) UpdateRuntimeConfig(ctx context.Context, value api.RuntimeConfig) (api.RuntimeConfig, error) {
+	if err := manager.clusterCheckRuntimeConfig(value); err != nil {
+		return api.RuntimeConfig{}, err
+	}
 	updated, err := manager.generation().admin.UpdateRuntimeConfig(ctx, value)
 	if err != nil {
 		return updated, err

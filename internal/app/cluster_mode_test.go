@@ -486,9 +486,9 @@ func TestPrepareClusterStartupOffNoSideEffects(t *testing.T) {
 			t.Fatalf("%s：启动判定不应建任何文件或目录，实际有 %v", mode, entries)
 		}
 	}
-	// 主控与节点还没有接入：判定为两者之一时拒绝启动，同样不建任何目录（错误的文案见 TestPrepareClusterStartupRefusalNamesDecision）
+	// 节点还没有接入：判定为节点时拒绝启动，同样不建任何目录（错误的文案见 TestPrepareClusterStartupRefusalNamesDecision；主控打开
+	// runtime/cluster 下的文件，见 cluster_controller_test.go）
 	for mode, want := range map[string]string{
-		"controller": "集群模式还没有接入，不能以主控启动（CLUSTER_MODE=controller）",
 		"node": "集群模式还没有接入，不能以节点启动（CLUSTER_MODE=node）；判定提示：" +
 			"集群节点：缺少节点身份，已保持惰性 | 请在主控重新装机或完成脱离集群",
 	} {
@@ -502,20 +502,20 @@ func TestPrepareClusterStartupOffNoSideEffects(t *testing.T) {
 	}
 }
 
-// TestPrepareClusterStartupRefusalNamesDecision 判定为主控或节点时拒绝启动的错误写判定出的模式与 CLUSTER_MODE 的原值（没有设置时
+// TestPrepareClusterStartupRefusalNamesDecision 判定为节点时拒绝启动的错误写判定出的模式与 CLUSTER_MODE 的原值（没有设置时
 // 为 <空>，不把判定出的模式当成 CLUSTER_MODE 的值），node.json 读过且有效时写“有”，identity_invalid（含 runtime/cluster 是普通文件、
-// 并没有 node.json）时写“读不出来或无效”，判定留下的提示（L2、L3、L4、L26 与权限修正提示）接在后面，不带绝对路径与令牌。
-// 有 node.json 时不论 CLUSTER_MODE 是什么都按节点：宽于 0600 的 node.json 已改为 0600（提示同样写进错误）
+// 并没有 node.json）时写“读不出来或无效”，判定留下的提示（L2、L3、L4 与权限修正提示）接在后面，不带绝对路径与令牌。
+// 有 node.json 时不论 CLUSTER_MODE 是什么都按节点：宽于 0600 的 node.json 已改为 0600（提示同样写进错误）。
+// 判定为主控时照常启动（含取值无效而主控开着、带 L26 的，见 TestControllerInvalidModeResumes）
 func TestPrepareClusterStartupRefusalNamesDecision(t *testing.T) {
 	useClusterGOOS(t, "linux")
 	const (
-		prefixNode       = "集群模式还没有接入，不能以节点启动（"
-		prefixController = "集群模式还没有接入，不能以主控启动（"
-		withNode         = "，有 runtime/cluster/node.json）"
-		withInvalid      = "，runtime/cluster/node.json 读不出来或无效）"
-		invalidIdentity  = "集群节点：节点身份文件无效，已保持惰性 | 原因="
-		mismatch         = "集群节点：节点身份存在但模式不是 node，已保持惰性 | CLUSTER_MODE="
-		permission       = "集群文件权限过宽，已改为 0600 | 文件=node.json"
+		prefixNode      = "集群模式还没有接入，不能以节点启动（"
+		withNode        = "，有 runtime/cluster/node.json）"
+		withInvalid     = "，runtime/cluster/node.json 读不出来或无效）"
+		invalidIdentity = "集群节点：节点身份文件无效，已保持惰性 | 原因="
+		mismatch        = "集群节点：节点身份存在但模式不是 node，已保持惰性 | CLUSTER_MODE="
+		permission      = "集群文件权限过宽，已改为 0600 | 文件=node.json"
 	)
 	rows := []struct {
 		name, node, mode, state string
@@ -539,9 +539,6 @@ func TestPrepareClusterStartupRefusalNamesDecision(t *testing.T) {
 				"检查 node.json: lstat cluster/node.json: not a directory"},
 		{"没有身份/node", "absent", "node", "absent", false,
 			prefixNode + "CLUSTER_MODE=node）；判定提示：集群节点：缺少节点身份，已保持惰性 | 请在主控重新装机或完成脱离集群"},
-		{"没有身份/controller", "absent", "controller", "null", false, prefixController + "CLUSTER_MODE=controller）"},
-		{"取值无效/主控开着", "absent", "bogus", "null", false,
-			prefixController + "CLUSTER_MODE=bogus）；判定提示：集群：CLUSTER_MODE 取值无效，按主控身份文件以主控模式启动 | 原值=bogus"},
 	}
 	token := clusterModeTestIdentity().NodeToken
 	for _, row := range rows {

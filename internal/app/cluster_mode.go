@@ -21,8 +21,8 @@ import (
 // 见 resolveClusterMode），装配每一个生成服务实例时按模式选入口守卫（gateFor）。判定为集群模式关闭（没有 node.json，CLUSTER_MODE
 // 没有设置、为 off，或取值无效而 state.json 不按主控）时启动只尝试读 node.json 与 state.json（只读：不建目录、不改权限），入口守卫
 // 恒为 nil，管理接口与公开 API 的钩子都是字面的 nil 或纯透传，其余与加入多服务器之前逐字节相同。有 node.json 时不论 CLUSTER_MODE
-// 是什么都按节点（不是关闭），读它的 ReadNodeIdentity 会把宽于 0600 的权限改为 0600。主控与节点还没有接入：判定为主控或节点时
-// 拒绝启动（见 prepareClusterStartup）
+// 是什么都按节点（不是关闭），读它的 ReadNodeIdentity 会把宽于 0600 的权限改为 0600。主控见 cluster_controller.go；节点还没有接入：
+// 判定为节点时拒绝启动（见 prepareClusterStartup）
 
 // clusterMode 为多服务器的运行模式
 type clusterMode int32
@@ -170,29 +170,50 @@ type clusterStartup struct {
 	mode clusterMode
 	// dir 为 runtime/cluster（集群模式关闭时不存在也不创建）
 	dir string
-	// warnings 为判定留下的提示，startCluster 写出
+	// warnings 为判定留下的提示，startCluster 写出（主控另有 state.json 与归属表的权限修正提示）
 	warnings []string
+	// controller 只用于主控：打开好的主控文件与登记协程（还没有启动，见 startCluster）
+	controller *clusterControllerRuntime
 }
 
 // prepareClusterStartup 在装配初始生成服务之前判定集群模式（runCommand 在 parseFlags 之后调用，cfg 带命令行覆盖）。集群模式关闭时
-// 除了 resolveClusterMode 尝试读两个身份文件之外不碰磁盘。now 留给主控收编本机账户记时刻（还没有接入）。
-// 主控与节点还没有接入：判定为两者之一时返回 clusterNotWiredError，进程不启动
+// 除了 resolveClusterMode 尝试读两个身份文件之外不碰磁盘。主控打开 state.json 与归属表（openClusterController，now 为收编时刻与
+// 归属表记录的时刻），读不出来或写不进去时拒绝启动（判定与权限修正的提示接在错误后面，见 clusterRefusalWithHints）。节点还没有接入：
+// 判定为节点时返回 clusterNotWiredError，进程不启动
 func prepareClusterStartup(configPath string, cfg config.Config, now func() time.Time) (clusterStartup, error) {
 	dir := clusterDirFor(configPath)
 	decision, err := resolveClusterMode(cfg, dir)
 	if err != nil {
 		return clusterStartup{}, err
 	}
-	if decision.mode != clusterOff {
+	switch decision.mode {
+	case clusterOff:
+		return clusterStartup{mode: clusterOff, dir: dir, warnings: decision.warnings}, nil
+	case clusterController:
+		controller, notes, err := openClusterController(dir, decision.authRoot, now)
+		warnings := append(slices.Clone(decision.warnings), notes...)
+		if err != nil {
+			return clusterStartup{}, clusterRefusalWithHints(err, warnings)
+		}
+		return clusterStartup{mode: clusterController, dir: dir, warnings: warnings, controller: controller}, nil
+	default:
 		return clusterStartup{}, clusterNotWiredError(decision)
 	}
-	return clusterStartup{mode: clusterOff, dir: dir, warnings: decision.warnings}, nil
 }
 
-// clusterNotWiredError 为判定为主控或节点时拒绝启动的错误（主控与节点接入之前的过渡文案）：写判定出的模式、CLUSTER_MODE 的原值
+// clusterRefusalWithHints 为以主控启动被拒绝的错误：判定留下的提示（L26）与权限修正提示（state.json 或归属表读不出来之前，过宽的权限
+// 可能已经改掉了）接在“；判定提示：”之后（与 clusterNotWiredError 相同），进程不启动时这些提示没有别处可写；没有提示时原样返回
+func clusterRefusalWithHints(err error, hints []string) error {
+	if len(hints) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w；判定提示：%s", err, strings.Join(hints, "；"))
+}
+
+// clusterNotWiredError 为判定为节点时拒绝启动的错误（节点接入之前的过渡文案）：写判定出的模式、CLUSTER_MODE 的原值
 // （没有设置时为 <空>，不是判定出的模式）与 node.json 的情况——读过且校验通过（unclaimed、mode_mismatch）时写“有”，identity_invalid
 // 时写“读不出来或无效”（Lstat 的错误不是“不存在”时同样归为这一类，比如 runtime/cluster 是普通文件，这时并没有 node.json），没有时
-// 不写；判定留下的提示（L2、L3、L4、L26 与权限修正提示，L4 写明具体原因）接在“判定提示：”之后，进程不启动时这些提示没有别处可写。
+// 不写；判定留下的提示（L2、L3、L4 与权限修正提示，L4 写明具体原因）接在“判定提示：”之后，进程不启动时这些提示没有别处可写。
 // 提示本身不带绝对路径与令牌
 func clusterNotWiredError(decision clusterDecision) error {
 	basis := "CLUSTER_MODE=" + decision.raw
@@ -212,13 +233,15 @@ func clusterNotWiredError(decision clusterDecision) error {
 // runtime 返回管理器的多服务器运行状态
 func (setup clusterStartup) runtime() *clusterRuntime {
 	state := &clusterRuntime{dir: setup.dir, startupWarnings: setup.warnings}
-	state.state.Store(&clusterModeState{mode: setup.mode})
+	state.state.Store(&clusterModeState{mode: setup.mode, controller: setup.controller})
 	return state
 }
 
-// clusterModeState 为某一刻的多服务器模式：不可变的快照，整体原子替换（读取方只读一次指针，不会看到半新半旧的组合）
+// clusterModeState 为某一刻的多服务器模式：不可变的快照，整体原子替换（读取方只读一次指针，不会看到半新半旧的组合）。
+// controller 只在主控模式非 nil
 type clusterModeState struct {
-	mode clusterMode
+	mode       clusterMode
+	controller *clusterControllerRuntime
 }
 
 // clusterRuntime 为管理器的多服务器运行状态（runtimeManager.cluster）：newRuntimeManagerWith 总会设置，测试直接构造的管理器为 nil。
@@ -254,18 +277,50 @@ func (state *clusterRuntime) autoStartAtBoot() bool {
 }
 
 // gateFor 返回按 cfg 装配的生成服务实例的入口守卫（每次装配读一次模式快照）。集群模式关闭时返回字面的 nil 接口值：
-// 不能是包着 nil 指针的接口，prepareAuthRoot 按 gate == nil 判断关闭，非 nil 时会扫描并暂存账户目录。主控与节点还没有接入
+// 不能是包着 nil 指针的接口，prepareAuthRoot 按 gate == nil 判断关闭，非 nil 时会扫描并暂存账户目录。主控为这次的账户目录
+// （clusterAuthRoot(cfg.AuthStates)）建一个 controllerEntryGate，账户目录不是单个目录时返回错误、不装配。节点还没有接入
 func (state *clusterRuntime) gateFor(cfg config.Config) (clusterEntryGate, error) {
-	switch mode := state.snapshot().mode; mode {
+	snapshot := state.snapshot()
+	switch snapshot.mode {
 	case clusterOff:
 		return nil, nil
+	case clusterController:
+		if snapshot.controller == nil {
+			return nil, errors.New("集群主控：主控状态缺失，不能装配生成服务")
+		}
+		root, err := clusterAuthRoot(cfg.AuthStates)
+		if err != nil {
+			return nil, err
+		}
+		return controllerEntryGate{controller: snapshot.controller, root: root}, nil
 	default:
-		return nil, fmt.Errorf("集群模式还没有接入，不能以%s装配生成服务", mode.label())
+		return nil, fmt.Errorf("集群模式还没有接入，不能以%s装配生成服务", snapshot.mode.label())
 	}
 }
 
-// startCluster 写出启动判定留下的提示（runCommand 在逐项写完无效配置项之后调用；集群模式关闭时最多一行 L25）。
-// lifecycle 为运行时生命周期，留给主控与节点的后台任务（还没有接入）
+// attachManager 让主控接上管理器（newRuntimeManagerWith 在装配初始生成服务之前调用）；不是主控时什么也不做
+func (state *clusterRuntime) attachManager(manager *runtimeManager) {
+	if controller := state.snapshot().controller; controller != nil {
+		controller.attach(manager)
+	}
+}
+
+// kickController 唤醒主控的登记协程（添加与导入账户之后：flush 对照账户池登记新账户）；不是主控时什么也不做、不读任何文件
+func (state *clusterRuntime) kickController() {
+	if controller := state.snapshot().controller; controller != nil {
+		controller.kickRegistrar()
+	}
+}
+
+// stopController 停止主控的登记协程并等最后一次 flush 写完（runtimeManager.Close 在关闭生成服务之前调用）；不是主控时什么也不做
+func (state *clusterRuntime) stopController() {
+	if controller := state.snapshot().controller; controller != nil {
+		controller.stop()
+	}
+}
+
+// startCluster 写出启动判定留下的提示（runCommand 在逐项写完无效配置项之后调用；集群模式关闭时最多一行 L25）。主控接着同步登记一次
+// 归属表、写主控的启动日志，再随 lifecycle（运行时生命周期）启动登记协程（见 clusterControllerRuntime.startup）
 func (manager *runtimeManager) startCluster(lifecycle context.Context) {
 	if manager.cluster == nil {
 		return
@@ -273,6 +328,21 @@ func (manager *runtimeManager) startCluster(lifecycle context.Context) {
 	for _, warning := range manager.cluster.startupWarnings {
 		manager.requests.logDurable("service", "WARN", warning)
 	}
+	if controller := manager.cluster.snapshot().controller; controller != nil {
+		controller.startup(lifecycle, manager.generation().config)
+	}
+}
+
+// clusterCheckRuntimeConfig 为管理页保存设置之前的多服务器检查：主控要求账户目录是单个目录（400 invalid_config，文件不改）；
+// 集群模式关闭与测试直接构造的管理器什么也不做、不读任何文件
+func (manager *runtimeManager) clusterCheckRuntimeConfig(value api.RuntimeConfig) error {
+	if manager.cluster.currentMode() != clusterController {
+		return nil
+	}
+	if _, err := clusterAuthRoot(value.AuthStates); err != nil {
+		return invalidConfigError(err)
+	}
+	return nil
 }
 
 // clusterAdmin 返回交给 API 路由的多服务器管理接口：测试直接构造的管理器（cluster 为 nil）返回字面的 nil 接口值，路由不装包装器；
@@ -301,16 +371,24 @@ type clusterAdminService struct {
 	manager *runtimeManager
 }
 
-// errClusterOff 为集群模式关闭时调用多服务器管理接口的错误：路由的包装器在关闭时纯透传，走不到这里（主控与节点接入时各自实现）
+// errClusterOff 为集群模式关闭时调用多服务器管理接口的错误：路由的包装器在关闭时纯透传，走不到这里（节点接入时另行实现）
 var errClusterOff = &adminOperationError{status: http.StatusNotFound, code: "cluster_off", message: "集群模式没有开启"}
+
+// errClusterSettingsPending 为主控修改多服务器设置：在线修改还没有接入，改 .env 后重启
+var errClusterSettingsPending = &adminOperationError{
+	status: http.StatusConflict, code: "cluster_settings_pending", message: "集群：多服务器设置暂不能在线修改，改 .env 后重启",
+}
 
 // ClusterMode 返回当前模式：off、controller 或 node
 func (service clusterAdminService) ClusterMode() string {
 	return service.manager.cluster.currentMode().String()
 }
 
-// ClusterSummary 返回服务器页的摘要
+// ClusterSummary 返回服务器页的摘要：主控为 api.ClusterControllerSummary
 func (service clusterAdminService) ClusterSummary(context.Context) (any, error) {
+	if controller := service.manager.cluster.snapshot().controller; controller != nil {
+		return controller.summary(), nil
+	}
 	return nil, errClusterOff
 }
 
@@ -319,7 +397,10 @@ func (service clusterAdminService) ClusterSettings(context.Context) (api.Cluster
 	return api.ClusterSettingsDTO{Mode: service.ClusterMode()}, nil
 }
 
-// UpdateClusterSettings 修改多服务器设置
+// UpdateClusterSettings 修改多服务器设置：主控暂不能在线修改（409 cluster_settings_pending）
 func (service clusterAdminService) UpdateClusterSettings(context.Context, api.ClusterSettingsDTO) (api.ClusterSettingsDTO, error) {
+	if service.manager.cluster.currentMode() == clusterController {
+		return api.ClusterSettingsDTO{}, errClusterSettingsPending
+	}
 	return api.ClusterSettingsDTO{}, errClusterOff
 }

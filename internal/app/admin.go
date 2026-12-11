@@ -807,9 +807,16 @@ func (admin *runtimeAdmin) deleteRemoval() accountRemoval {
 }
 
 // removeAccount 删除账户，单个删除（DeleteAccount）与批量删除（DeleteAccounts）共用：按删除的方式调用 removeAccountWith，
-// 关闭账户的 Worker 并删除认证目录，写“账户已删除”日志
+// 关闭账户的 Worker 并删除认证目录，写“账户已删除”日志。账户移出了账户池（之后的清理失败时也算）就告诉需要知道的入口守卫
+// （主控从归属表删掉记录，见 clusterDeleteObserver；集群模式关闭时守卫为 nil）
 func (admin *runtimeAdmin) removeAccount(remove accountRemover) (*aistudio.Account, error) {
-	return admin.removeAccountWith(remove, admin.deleteRemoval())
+	removed, err := admin.removeAccountWith(remove, admin.deleteRemoval())
+	if removed != nil {
+		if observer, ok := admin.clusterGate().(clusterDeleteObserver); ok {
+			observer.AccountDeleted(removed.ID)
+		}
+	}
+	return removed, err
 }
 
 // removeAccountWith 把账户移出号池（how 为删除或迁出）：remove 移出号池时关闭账户的 Worker（停止起因按 how）并处理认证目录

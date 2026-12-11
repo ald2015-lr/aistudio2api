@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -360,6 +361,17 @@ func (pool *proxyPool) takeClusterPortReport() clusterPortReport {
 	report.ExcludedNew, report.AutoMoves = cluster.excludedNew, cluster.autoMoves
 	cluster.excludedNew, cluster.autoMoves = nil, nil
 	return report
+}
+
+// fixedSegmentSnapshot 返回主控归属表照抄的端口段（见 cluster_controller.go）：静态端口段、是否为静态固定分配（fixedStaticLocked）与固定表里
+// 停用的端口 → 停用时刻（副本）。只读，不改任何状态、不写日志。方法对 nil 安全（返回零值）
+func (pool *proxyPool) fixedSegmentSnapshot() (start, end int, fixedStatic bool, excluded map[int]time.Time) {
+	if pool == nil {
+		return 0, 0, false, nil
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return pool.settings.portStart, pool.settings.portEnd, pool.fixedStaticLocked(), maps.Clone(pool.fixed.excluded)
 }
 
 // ---- 出口状态随账户包迁移 ----
