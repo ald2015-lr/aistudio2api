@@ -1,6 +1,6 @@
 # 多服务器（主控 + 节点）
 
-> **状态（2026-12-07）**：设计已定，正在分批实施（实施计划见 [cluster-plan.md](cluster-plan.md)）。本文描述的 `CLUSTER_MODE` 等配置、管理页“服务器”页签与相关接口要等对应批次发布后才可用，以 README 与 `.env.example` 为准；在此之前程序只有单机模式，行为不受本文影响。
+> **状态（2026-12-11）**：设计已定，正在分批实施（实施计划见 [cluster-plan.md](cluster-plan.md)）。C1（归属内核）与 C2（模式、身份与认领闸门）已完成：`CLUSTER_MODE` 可用（预览），主控只做第一步（收编本机账户与端口段、入口守卫、单机与主控之间的热切换，服务与单机相同），节点有惰性启动与节点内部接口的 `status`、`claim`，节点只在测试里出现（还没有装机）。管理页“服务器”页签、SSH 与装机（C3）、转发、分配与迁移（C4）、运维闭环（C5）还没有做，以 README 与 `.env.example` 为准。C2 与本文不同的地方见下文 §2.2、§7.3 与 [cluster-plan.md](cluster-plan.md) 开头的进度说明；没有设置 `CLUSTER_MODE` 时程序只有单机模式，行为不受本文影响。
 
 本文面向维护者，说明多服务器部署的架构、数据流、文件格式、安全边界、失败模式与分批计划。使用说明见 README 的“多服务器”小节；配置项见 `.env.example`。
 
@@ -57,8 +57,8 @@ new-api ──HTTPS（nginx）──► 主控（CLUSTER_MODE=controller）
 
 | 文件 | 所在 | 内容 |
 |---|---|---|
-| `runtime/cluster/state.json` | 主控 | 主控 ID、节点登记（不含秘密）、分配版本 |
-| `runtime/cluster/node.json` | 节点 | 节点 ID、节点令牌、绑定的主控 ID；由主控经分发器从标准输入写入 |
+| `runtime/cluster/state.json` | 主控 | 主控 ID、第一次开启与最近一次收编的时刻、关闭主控模式的时刻（`disabled_at`，开着时为 null）、节点登记（不含秘密，C3 起）；不含分配版本（分配版本在 `accounts.json` 与 `ports.json` 里） |
+| `runtime/cluster/node.json` | 节点 | 节点 ID、节点令牌、绑定的主控 ID、写入时刻；由主控经分发器从标准输入写入（C3 起，C2 只有测试写它） |
 
 节点身份不是可调配置，不放在 `.env` 里。
 
@@ -67,13 +67,16 @@ new-api ──HTTPS（nginx）──► 主控（CLUSTER_MODE=controller）
 | node.json | CLUSTER_MODE | 结果 |
 |---|---|---|
 | 存在 | node | 节点 |
-| 存在 | off、controller 或无效值 | 节点，**永久惰性**；页面与日志告警“节点身份存在但模式不是 node” |
+| 存在 | off、controller、没有设置或无效值 | 节点，**永久惰性**；页面与日志告警“节点身份存在但模式不是 node” |
+| 存在但读不出来或校验不过 | 任意 | 节点，**永久惰性**；日志告警“节点身份文件无效”（只有文件不存在才算“不存在”） |
 | 不存在 | node | 惰性且永不认领，告警缺少身份（不退出进程，免得守护反复拉起） |
 | 不存在 | controller | 主控 |
-| 不存在 | 无效值 | 有 state.json 时按主控，否则按 off；都记入无效项 |
-| 不存在 | off | 单机 |
+| 不存在 | 无效值 | `state.json` 读得出来、没有关闭主控模式（`disabled_at` 为 null）时按主控；关闭过的、没有 `state.json` 的按 off；读不出来时按 off 并告警“这台曾以主控模式运行”；都记入无效项 |
+| 不存在 | off 或没有设置 | 单机（`state.json` 在而没有记下关闭或读不出来时告警“这台曾以主控模式运行”） |
 
-主控和节点都要求 `AISTUDIO_AUTH_STATES` 是单个账户根目录。
+主控和节点都要求 Linux 与单个账户根目录的 `AISTUDIO_AUTH_STATES`，否则拒绝启动；主控的 `state.json` 或归属表读不出来时拒绝启动，节点不论哪种情形都不退出（永久惰性）。
+
+**C2 的偏离**：无效值那一行原来是“有 state.json 时按主控”。C2 改为只在 `state.json` 读得出来、`disabled_at` 为 null 时按主控（用户 12-11 确认）：`disabled_at` 正是有意改回单机的标记，关闭之后写错一个字不应悄悄重新开启主控；`state.json` 坏了时按主控会拒绝启动、守护每分钟重启一次。
 
 ### 2.3 切换
 
@@ -88,11 +91,11 @@ new-api ──HTTPS（nginx）──► 主控（CLUSTER_MODE=controller）
 
 ### 2.4 `CLUSTER_*` 与 `.env` 写入
 
-`config.save` 按 `configKeys` 整体重写 `.env`。`CLUSTER_*` 必须在 `configKeys` 里，并且保存时同时列入：
-- **keep**：文件里有这一行就沿用原值；
-- **unset**：文件里没有就不写这一行。
+`config.save` 按 `configKeys` 整体重写 `.env`。`CLUSTER_*` 必须在 `configKeys` 里（C2：`CLUSTER_MODE` 在末尾），并且：
+- **keep**：管理页保存设置时把 `config.ClusterConfigKeys` 列入 keep，文件里有这一行就沿用原值（取值无效也照旧）；
+- **空值不写**：值为空、又不是沿用的原行时 `save` 不写这一行（C2 没有为它另列 unset）。
 
-这样单机用户保存设置后 `.env` 不多一行，主控和节点的模式也不会被页面保存改掉。
+这样单机用户保存设置后 `.env` 不多一行，主控和节点的模式也不会被页面保存改掉。多服务器设置接口（`PUT /api/cluster/settings`）只改 `CLUSTER_MODE` 这一行，其余配置键按文件里原有的值写回（`config.SaveClusterSettings`）。
 
 ---
 
@@ -343,7 +346,7 @@ tar.gz 格式：
 
 - 一律先以惰性实例启动（账户目录覆盖为 `runtime/cluster/empty-auth/`）。
 - 日志写“集群节点：等待主控分配”。
-- 公开 API 返回 503 `The service is currently unavailable.`，并带可重试标记。
+- 公开 API 返回 503 `The service is currently unavailable.`，并带可重试标记 `X-Cluster-Retryable: unclaimed`（永久惰性的节点为 `inert`）。
 - `AUTO_START` 不在这时执行，启动按钮返回 409。
 
 ### 7.2 认领
@@ -360,8 +363,8 @@ tar.gz 格式：
 
 ### 7.3 对账
 
-- 每次状态查询都带分配版本和摘要，不一致时主控重发认领（认领可以重放）。
-- 运行中收到“某账户不再属于你”时，按迁出处理，导出的包作为备份。
+- 每次状态查询都带分配版本和摘要，不一致时主控重发认领（认领可以重放）。节点的摘要按它持有的账户（epoch 表里 active、账户目录里也在）与本机拥有的端口算：分配了却没有持有（含 epoch 记录还在、目录被手动删掉的）或本机 epoch 更新时与主控的不同。
+- 运行中收到“某账户不再属于你”时（C2，用户 12-11 选的方案）：不移动、不停止，账户照常运行，在认领回答的 `unowned` 里报告，等主控迁出（C4 加主控发起的迁出）；只有节点重启之后（惰性）的认领才按 §7.2 移进 stale。网络分区加强制迁移（C5）时这期间两边都会跑。重新认领去掉的端口上的固定账户按端口归属暂停（不换端口），仍分配给本机的账户也一样。
 
 ### 7.4 作用
 
@@ -499,7 +502,7 @@ tar.gz 格式：
 
 | 文件 | 内容 |
 |---|---|
-| `state.json` | 主控 ID、节点登记（不含秘密）、分配版本 |
+| `state.json` | 主控 ID、开启与收编的时刻、`disabled_at`、节点登记（不含秘密）；分配版本在 `accounts.json`、`ports.json` 里 |
 | `accounts.json`、`ports.json`、`journal.jsonl` | 归属与迁移日志（§5、§6） |
 | `known_hosts` | 节点主机密钥（OpenSSH 格式） |
 | `secrets/controller_ed25519`、`secrets/nodes/<id>.json` | 主控私钥、节点凭据 |
@@ -515,8 +518,9 @@ tar.gz 格式：
 |---|---|
 | `runtime/cluster/node.json` | 节点身份 |
 | `runtime/cluster/epochs.json` | 各账户的 epoch |
-| `runtime/cluster/empty-auth/` | 惰性实例用的空账户目录 |
-| `runtime/cluster/detached/`、`stale/` | 迁出与认领移走的目录 |
+| `runtime/cluster/empty-auth/` | 惰性实例用的空账户目录（启动时里面的账户目录移进 `stale/<名字>.0`） |
+| `runtime/cluster/detached/`、`stale/` | 迁出与认领移走的目录（可认领的节点启动时与每天一次清理 7 天以前的，永久惰性的节点不清理） |
+| `runtime/model-catalogs/auth-files.json.cluster-hold` | 惰性期间暂存的认证文件状态记录（惰性实例装配之前改名暂存，认领装配真实实例之前改回） |
 | `auth/.incoming/`、`auth/.staging/` | 迁入中的目录、暂存目录 |
 | 安装目录 | 0750，属主 aistudio |
 | `.env`、`.admin-token` | 0600 |

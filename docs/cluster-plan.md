@@ -2,19 +2,32 @@
 
 > **状态（2026-12-07）**：这是多服务器批 1a（C1～C5）的实施计划，随实施推进更新；设计见 [cluster.md](cluster.md)。文中的接口、类型与文件名是计划草案，以最终代码为准。
 
-> **进度（2026-12-08）**：**C1 归属内核已完成**（休眠代码：没有配置项、没有接网络、没有管理接口；集群模式关闭时 `proxyPool.cluster` 与入口守卫都为 nil，程序行为与加入多服务器之前逐字节一致，见 [development.md](development.md) 的“多服务器归属内核”）。C2～C5 未开始。C1 与本计划 §5 的差异（以代码为准）：
+> **进度（2026-12-08）**：**C1 归属内核已完成**（当时是休眠代码：没有配置项、没有接网络、没有管理接口；集群模式关闭时 `proxyPool.cluster` 与入口守卫都为 nil，程序行为与加入多服务器之前逐字节一致，见 [development.md](development.md) 的“多服务器归属内核”；C2 的进度见下一条）。C1 与本计划 §5 的差异（以代码为准）：
 >
 > - **登记表**：按账户导出与导入的是 9 张登记表加出口状态，比 §5.1 多了需要登录记录（auth_required）；403 冷却档位随 403 登记的 `models[].levels` 一起走。导出改在独占登记的回调里（账户已独占、Worker 已关、Cookie 已写盘），不在登记之前：排空期间才结束的请求写下的 403、档位、组织停用与需要登录记录不会丢。模型目录缓存条目里的 `ar`/`am` 导出时清零，导入需要登录记录时把 horizon 推到迁入时刻，节点下次启动不会把旧标记迁入为停放。
 > - **N1 守卫的范围**：除了 §1.2 列的四处，还补了绑定（端口为 0 时不取段内地址，原先会 panic）、首次迁移、跟随过渡 Worker、重新平均分配与坏 IP 自动换对迁出中端口的处理；端口不归本机时按新的暂停原因 `not_owned` 暂停使用。
 > - **迁入不走目录扫描的通用导入**：通用导入会按“重新导入”清掉 403 与组织停用、排队验证并联网同步目录。迁入改为直接载入，载入后按启动对账的规则施加保持、停放、受限标记、403 档位、目录、Drive 与今日发送数（迁入等于一次原地重启）。顺序改为：解包校验（坏包不留副作用）→ 端口加进 owned（一个账户都没迁入成功时撤回本次新加的）→ 写登记表（必须项落盘）→ epoch 表记 active → 改名到位 → 载入。迁入目录名为 `auth/.incoming/<id>.<epoch>`（不是 `<id>`），崩溃后按 epoch 表判断提交没有。改名用新增的 `AccountStore.MoveIn`，与同名账户并发新建同一套规则（持有账户文件锁、不覆盖已有目录、残留报出）。
 > - **入口守卫**：接口为 `AdmitStartup`、`AdmitScan`、`AuthRoot`、`CompleteAttach`，判定 `entryDecision` 有四种（`entryAllow` 照常载入、`entryStage` 暂存、`entrySkip` 本轮跳过、`entryAttach` 按迁入补完；§5.3 草案里的 `gateDecision` 与模型过载刹车（`probe_gate.go`）的类型同名，改用此名）；`buildRuntimeGeneration` 多一个 `gate` 参数，C1 恒传 nil。C2 起工厂按每次装配的账户目录选 gate：惰性实例（`runtime/cluster/empty-auth`）传 nil（`prepareAuthRoot` 要求账户目录与守卫管辖的一致，cluster_entry_guard.go:178-180），真实实例传节点内核，主控传主控守卫。节点侧的判定（按本机 epoch 表）由 `clusterKernel` 实现，主控侧留给 C2。
 > - **`removeAccountWith`**：移出方式为 `accountRemoval`（停止起因、目录处理、释放原因、成功日志）；`removeAccount` 保留为“删除”方式的薄封装，单个删除与批量删除的调用点不变。迁出成功后另外删掉随包走了的缓存类登记（会话记录、模型目录、坏号、Drive、新账户处理记录）。
-> - **认证文件状态记录**（auth-files.json，N12）：迁入改名之前删掉其中同 ID 的条目（运行中这份文件本来不存在，只是防御）。惰性实例装配时会读掉并删除这份记录（K9），C2 必须在 `runCommand` 调用 `newRuntimeManager` 之前（惰性实例就是它装配的初始实例）暂存，在 `switchGeneration` 装配真实实例之前放回；惰性实例要在真实实例装配之后才关闭（先关会因实例编号仍是最新而把放回的记录改写成空记录，见 auth_file_stamps.go 的 `authFileStampsOwner`）。
+> - **认证文件状态记录**（auth-files.json，N12）：迁入改名之前删掉其中同 ID 的条目（运行中这份文件本来不存在，只是防御）。惰性实例装配时会读掉并删除这份记录（K9），C2 必须在 `runCommand` 调用 `newRuntimeManager` 之前（惰性实例就是它装配的初始实例）暂存，在 `switchGeneration` 装配真实实例之前放回；惰性实例要在真实实例装配之后才关闭（先关会因实例编号仍是最新而把放回的记录改写成空记录，见 auth_file_stamps.go 的 `authFileStampsOwner`；C2 在惰性实例装配之后把编号加一（D7），惰性实例关闭时改为删掉已有的记录，先关会删掉放回的记录，所以同样要后关）。
 > - **测试**：同一进程里不起两个实例，迁出迁入测试直接装配两台机器的管理端，切换时换一份停用原因（导出 → 包 → 清空 → 导入的往返）；崩溃按磁盘状态构造，测试钩子 `clusterTestHook` 为 `func(step string) error`（注入某一步失败）。
 > - **集群关闭金样**（C2 起变基时以此为准）：金样除了集群会碰到的表面，还记录了 GET/PUT `/api/config` 的 `RuntimeConfig` 正文、保存设置后 `.env` 的全部字节，以及停止服务的响应与第一条事件里的 `AdminStatus`；§2.2 第 3 条原先说额度修复不会让它失效，不对，已改正。基准改到这些（例如 P2 加配置键、P3 给状态加字段）时，变基后在新基准、不含任何集群代码的干净副本里只放金样测试、用 `-update` 重新生成，再放回集群代码验证逐字节一致，不得在带集群代码的树上直接 `-update`（§4.2 第 2 条）。C1 变基到 67b4f3c 时就是这样做的：金样只多了 6d7c082 的 `overload_retry`、`overload_pause` 两个字段与 `.env` 里 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE` 两行，带 C1 代码逐字节通过。
 > - **复查第 1 轮的修正**（C2 接入时以此为准）：跨设备移动在删除原目录之前先把它改成账户目录里点开头的隐藏名（`.moved-*`），强杀不会留下缺文件、照常载入的账户目录；同一 epoch 的迁出重放先清掉上次中断留下的 `detached/<id>.<epoch>/dir`。号池里没有、本机 epoch 表却仍是 active 且目录还在的账户（迁入后载入失败、启动时载入失败）按号池外迁出，不报 missing；missing 只在本机磁盘上也没有时报，同时删掉本机的 active 记录。迁入从写第一份登记表之前到改名到位一直持有账户文件锁；必须落盘的登记写不进去时按 `disk_full`/`internal` 拒绝；改名已经完成、只是之后同步目录失败的按完成处理（`cluster.MovedError`）。迁出、迁入、认领的错误文案不带服务器上的绝对路径；账户包里的路径每段不超过 255 字节、整条不超过 1024 字节、不超过 32 级。迁入的 403 档位以包为准，迁出后源端内存里的档位一并清掉。
 > - **复查第 2 轮的修正**（C2 接入时以此为准）：迁入按批（每批至多 64 个，`attachBatch`）：各登记表只改内存，提交之前整批写一次，再同步迁入目录、账户目录与 IP 池记录所在的目录（账户目录可以在单独的卷上，`runtime/cluster` 卷上的 fsync 约束不了它），epoch 表整批一次记 active；迁出的清理不逐个写盘，整批结束后各表写一次（原先逐个账户整表重写，账户上千时以分钟计、全程持有内核的锁）。认领对账改为 `reconcileAssignment(kernel, pool, assigned, now, log)`：传进程级 IP 池，丢弃的没提交迁入（提交之前固定表已写）与认领时移走的账户的固定条目在里面释放（K17 不再由调用方另调），结果多一个 `Discarded`；`handleClaim` 在这之后才 `setClusterPorts`。补记迁出只校验、不解开写盘（`cluster.VerifyBundle`），读包出错报 `internal`、写 epoch 表失败报 `epochs`，不再一律报 `bundle`。迁入的账户的模型目录同步按启动的规则排进后台（`catalogSyncer.queueAccounts`），不立即联网同步：需要重新登录的不排、记录与保持原样，组织停用的只排长间隔复查。迁入后载入失败的账户，在源端队列里的排队状态写进 `.onboarding.json`，今日发送数导入时就并回账户池，号池外迁出与重启都不丢。迁移日志追加失败且截不回时停用，要重新打开（打开时截掉结尾的半行）。
 > - **待用户确认**：账户包必然带登录 Cookie（storage-state.json）、账户自带代理（account.json，含代理账号密码）与 AI Studio API Key（studio-key.json，有才带）；manifest、registries.json、日志与错误文案里没有这些原文，包内文件要做到不出现原文只能另加加密层。
+
+> **进度（2026-12-11）**：**C2 已完成**（提交 1 `CLUSTER_MODE` 配置键、2 身份与协议类型、3 模式接线、4a 主控启动、4b 单机与主控之间的热切换与设置接口、5 节点惰性启动、6 认领，8 为文档；规格的提交 7 推迟到 C4）。集群模式关闭时与 `6893ec9` 逐字节相同（§4.2 的四层，另有子进程测试 `TestOffModeChildProcess`）。设计、锁序与已知限制见 [development.md](development.md) 的“多服务器模式与认领闸门（C2）”，接口见 [protocol.md](protocol.md) 的“多服务器：管理接口与节点内部接口”，日志见 [logging.md](logging.md) 的“多服务器”。C3～C5 未开始。C2 的规格（仓库外）在本计划 §6 之上做的决定（D1～D24，需要用户的 Q1～Q6 都按推荐）与实现时的偏离（以代码为准）：
+>
+> - **提交 7 推迟到 C4**（D6、Q1）：节点内部接口的迁出、取包、迁入连同它们的协议类型（`DetachRequest` 等）与“迁移期间启动回 409 `cluster_migrating`”，与主控的迁移调用方（§8.3）一起在 C4 写；C1 内核的迁出、迁入仍只在进程内测试。附录 A 的状态因此为：C2 有 `status`（GET 与 POST 都接受，POST 的正文可选）与 `claim`；`accounts/detach`、`accounts/bundle`、`accounts/attach`、`accounts/staged/commit`、`accounts/staged/discard`、`accounts/auth-update`、`owner` 都在 C4（C2 的节点回 404；D6 原定迁出、取包、迁入在 C2 的提交 7，只有暂存、认证更新与 `owner` 到 C4 才注册）。
+> - **配置与保存**（D1、D15、D20）：`CLUSTER_MODE` 默认空（按 off）；`save` 在值为空、又不是沿用文件原行时不写这一行（不另列 unset：§6.2 的 admin.go 一行与 cluster.md §2.4 原写的 keep + unset 会让已有的 `TestFixedHotToggle` 失败）；管理页没有控件、不改前端（Q3），取值无效时提示的原因写明要在 `.env` 里改；`PUT /api/cluster/settings` 只改 `.env` 的这一行（`config.SaveClusterSettings`，不并入进程环境变量、不补默认值），与管理页保存都经 `envSaveMu` 逐次写。
+> - **模式判定**（D10、D11、D21）：主控与节点只支持 Linux；主控的文件读不出来时拒绝启动，节点不退出、永久惰性；无效值只在 `state.json` 读得出来且没有关闭过时按主控（偏离 cluster.md §2.2 原规则，Q6）。`node.json` 读不出来（不只是不存在）按身份无效。
+> - **启动只装配一遍**（D3，Q5）：主控与单机一样记下 `manager.boot`（§6.1 第 3、5 条与交接文档原第 4 节第 6 条写的是“只在集群模式关闭时记下、主控启动照旧装配两遍”），单机与主控之间每次热切换都清掉；节点不记。
+> - **主控**（D2、D4、D16、D17、D18）：IP 池保持 `pool.cluster == nil`（`ports.json` 只照抄本机的端口段，C4 在第一个节点分到端口时 `setClusterPorts`）；没有主控侧的内核、epoch 表与迁移日志，写到一半的归属表由启动时的那次提交重新写好；删除登记只挂在“删除”方式，账户移出账户池就算（之后的清理失败也算），目录扫描发现目录没了不删记录；归属表的写入合并在一个登记协程里（1 秒合并、每分钟兜底、停止时最后一次）；`Group`、`Direct` 留零。`state.json` 只有主控 ID、时刻、`disabled_at` 与 `nodes`，在归属表打开之后才写。§6.2 的 `cluster_controller.go` 以外，热切换与设置接口在 `cluster_switch.go`，节点在 `cluster_node.go`，认领在 `cluster_claim.go`。
+> - **热切换**（D23）：模式与主控放在一个不可变的快照里整体替换，热切换在 `clusterSwitchMu` 内进行，换上实例时按当时的模式重新接守卫（`refreshGateLocked`）。实现时另外让管理页保存设置的主控检查与写 `.env` 也在 `clusterSwitchMu` 内（锁序 `clusterSwitchMu → envSaveMu → mu`；规格原写 `envSaveMu` 单独持有），开启主控同时检查当前实例与这次保存的配置的账户目录（规格只查当前实例）。
+> - **错误格式**（D12）：节点内部接口与多服务器管理接口的错误为 `{"error":{"code","message"}}`（snake_case 代码、中文文案、不带服务器上的绝对路径，令牌从不回显），只有公开 API 用官方英文措辞（惰性节点的 503 为 `The service is currently unavailable.`）。
+> - **节点**（D5、D7、D8、D9、D13、D14、D19、D22、D24）：节点上添加、导入、删除账户都回 409（§6.1 只写了添加与导入；`aistudio2api setup` 子命令不拦）；认证文件状态记录在惰性期间改名为 `auth-files.json.cluster-hold`，启动时有 `auth-files.json` 就替换暂存（它一定更新）；惰性实例 `setClusterPorts([]int{})`，固定分配的暂停全量扫描推迟到分到端口之后（否则每次启动每个端口一行暂停、认领时一行恢复）；公开 API 的 503 带 `X-Cluster-Retryable: unclaimed` 或 `inert`；认领之后 `applyLiveConfig` 补上装配期间保存的热更新；认领期间按停止不撤销认领、只是不按 `AUTO_START` 启动，装配只由进程退出取消（规格在 `switchGeneration` 里读停止计数，实现改为认领一开始、对账之前读：对账期间按的停止也算）；并发的认领回 409 `node_busy`；运行中的重新认领只报告不再分配的账户（`unowned`），不停止、不移动（Q2）。节点“持有”的账户为 epoch 表里 active、账户目录也在的（规格只看 epoch 表），分配摘要按它算；已认领时扫描不了账户目录的认领回 500、什么都不改。
+> - **与 §6.3 草案不同的实现细节**：运行状态的类型叫 `clusterControllerRuntime`、`clusterNodeRuntime`（`clusterController`、`clusterNode` 是模式常量）；`switchGeneration(stops, claimed)` 不带 ctx（装配跟 `manager.lifecycle`），“已认领”那一行在换上真实实例的那一刻写；`resolveClusterMode` 只判定，`prepareClusterStartup` 打开主控的文件或准备节点；`internal/api` 的 `ClusterNodeService` 只有 `ClusterStatus`、`ClusterClaim`；`proxy_pool_store.go` 在节点账户池为空时不按账户池修剪 IP 池记录；节点目录建不出来、惰性账户目录里的账户目录移不走各多一行 WARN（没有编号）。没改的 C1 行为：有段外条目时 `fixedReconcileLocked` 总标记改动，节点每次惰性启动重写一次固定表（`saved_at` 变，条目不变）。
+> - **留给 C3、C4、C5 的**：见交接文档第 4 节第 6 条。
 
 - 读码基线：origin/main b19c2bc（只读副本 /home/user/aistudio2api）。本任务没有改动任何已跟踪文件；为验证 SSH 前提写过一个未跟踪探针 `internal/mediastore/zz_probe_plan-cluster_ssh_test.go`，已删除，`git status` 干净。
 - 依据：最终设计 final_design.md、复核 verify.md、额度方案（P1/P2/P3）。
@@ -1443,16 +1456,18 @@ sshd 的 fd 上限（ssh.service 默认软限制 1024）不改 sshd 配置，靠
 
 ## 附录 A　节点内部接口（`/internal/cluster/v1/`；只在 node 模式注册；`X-Cluster-Token`；来源须为回环）
 
+> C2 实际有的只是 `status`（GET 与 POST）与 `claim`，下表“子批次”一列按 C2 的结果改过（迁出、取包、迁入与暂存、认证更新、`owner` 都在 C4）；字段以 [protocol.md](protocol.md) 的“多服务器：管理接口与节点内部接口”为准（例如认领的回答另有 `assign_digest`、`ahead`、`recovered`、`discarded`、`unowned`，C2 的 NodeStatus 只有 `node_id`、`cluster_proto`、`version`、`state`、`inert_reason`、`service`、`assign_version`、`assign_digest`、`ports`（`owned`、`releasing`、`counts`）、`staged`、`time`、`boot_ms`）。
+
 | 方法 | 路径 | 子批次 | 请求 | 响应 |
 |---|---|---|---|---|
-| POST | `/status` | C2 | `{"controller_id":"c-…","cluster_proto":"1.0"}` | NodeStatus（见下） |
+| GET、POST | `/status` | C2 | POST 可带 `{"controller_id":"c-…","cluster_proto":"1.0"}`（可选） | NodeStatus（见下） |
 | POST | `/claim` | C2 | `{"controller_id","cluster_proto":"1.0","assign_version":42,"accounts":[{"id":"a@example.com","epoch":8}],"owned_ports":[10023],"spare_ports":[10500],"browser_nice":5,"settings_digest":"sha256:…"}` | `{"node_id","state":"claimed","kept":[…],"staled":[{"id","local_epoch":7}],"missing":[…],"staged":[{"id","at"}],"assign_version":42}` |
-| POST | `/accounts/detach` | C2（内核 C1） | `{"move_id","epoch":9,"ids":[…],"release_ports":[10023],"drain_timeout_ms":600000,"target":"n-2","with_cache":false}` | `{"epoch":9,"detached":[{"id","sha256","size"}],"busy":[],"missing":[]}` |
-| GET | `/accounts/bundle?id=&epoch=` | C2 | — | `application/gzip` 流（包已落盘，可重放） |
-| POST | `/accounts/attach` | C2 | `application/x-tar` 流：先 `attach.json` `{"move_id","epoch":9,"acquire_ports":[10023],"accounts":[…],"source":"local"}`，再逐个 `bundles/<id>.tar.gz` | `{"attached":[…],"already":[…],"rejected":[{"id","reason":"epoch_older|bad_bundle|disk_full"}]}` |
-| POST | `/accounts/staged/commit`、`/accounts/staged/discard` | C2 | `{"ids":[…],"epoch":1}` | `{"done":[…]}` |
-| POST | `/accounts/auth-update?id=` | C2 | `application/x-tar`（只含 storage-state.json） | `{"queued":true}` |
-| POST | `/owner` | C2 | `{"kind":"response|file|video|operation|media","ids":[…]}` | `{"owned":[…]}` |
+| POST | `/accounts/detach` | C4（内核 C1；原计划 C2） | `{"move_id","epoch":9,"ids":[…],"release_ports":[10023],"drain_timeout_ms":600000,"target":"n-2","with_cache":false}` | `{"epoch":9,"detached":[{"id","sha256","size"}],"busy":[],"missing":[]}` |
+| GET | `/accounts/bundle?id=&epoch=` | C4（原计划 C2） | — | `application/gzip` 流（包已落盘，可重放） |
+| POST | `/accounts/attach` | C4（原计划 C2） | `application/x-tar` 流：先 `attach.json` `{"move_id","epoch":9,"acquire_ports":[10023],"accounts":[…],"source":"local"}`，再逐个 `bundles/<id>.tar.gz` | `{"attached":[…],"already":[…],"rejected":[{"id","reason":"epoch_older|bad_bundle|disk_full"}]}` |
+| POST | `/accounts/staged/commit`、`/accounts/staged/discard` | C4（原计划 C2） | `{"ids":[…],"epoch":1}` | `{"done":[…]}` |
+| POST | `/accounts/auth-update?id=` | C4（原计划 C2） | `application/x-tar`（只含 storage-state.json） | `{"queued":true}` |
+| POST | `/owner` | C4（原计划 C2） | `{"kind":"response|file|video|operation|media","ids":[…]}` | `{"owned":[…]}` |
 | POST | `/node-settings` | C3 | `{"browser_nice":5,"capacity":{…}}` | `{"applied":true}` |
 | GET | `/models?pool=` | C4 | — | 该号池的模型目录加 `digest` |
 

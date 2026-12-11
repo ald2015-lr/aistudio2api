@@ -1339,6 +1339,7 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | IP 池固定分配 | `POST /api/proxy/pool/fixed/rebalance`、`POST /api/proxy/pool/fixed/ports/{port}/reassign`、`POST /api/proxy/pool/fixed/ports/{port}/restore`、`POST /api/proxy/pool/fixed/auto/resume`、`POST /api/proxy/pool/fixed/accounts/{id}/rotate` |
 | 冷却与请求 | `GET /api/cooldowns`、`GET /api/requests`、`POST /api/requests/{id}/cancel` |
 | 号池额度一览 | `GET /api/quota/overview`（管理服务没有实现时 404） |
+| 多服务器 | `GET /api/cluster/summary`、`GET /api/cluster/settings`、`PUT /api/cluster/settings`（主控有这三个，节点只有 `summary`；集群模式关闭时与其他没有注册的路径一样 404，见下文“多服务器：管理接口与节点内部接口”） |
 | 403 无权限账户与组织停用账户 | `GET /api/accounts/permission-denied`、`POST /api/accounts/permission-denied/clear`、`POST /api/accounts/org-disabled/clear` |
 | 需要登录记录 | `GET /api/accounts/auth-records`、`POST /api/accounts/auth-records/clear`（管理服务没有实现时 404） |
 | 出口限流判定 | `POST /api/egress/{id}/withdraw`、`POST /api/egress/{id}/resume` |
@@ -1373,6 +1374,8 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | `POST /api/proxy/pool/fixed/accounts/{id}/rotate` | 200 | `{"account_id":"…","from":"…","to":"…","restarted":N}`（无请求体），见下文“IP 池固定分配” |
 | `GET /api/cooldowns` | 200 | `{"cooldowns":[AdminCooldown,...],"seq"?:N}`，`seq` 同 `GET /api/accounts` |
 | `GET /api/quota/overview` | 200 | `AdminQuotaOverview`；读 keepWarm 约每 30 秒统计一次的缓存（与 `primary_supply` 同一周期），不在请求里扫描账户；生成服务没有运行时为 `{"running":false,"pools":[]}`，运行中还没有统计结果时 `pools` 为空数组 |
+| `GET /api/cluster/summary` | 200 | 主控为 `{"mode":"controller","controller_id":"c-…","nodes":N,"local_accounts":N,"warnings":[…]}`，节点为 `{"mode":"node","node_id":"n-…","controller_id":"c-…","claimed":bool,"inert_reason":"…"}`，见下文“多服务器：管理接口与节点内部接口” |
+| `GET /api/cluster/settings`、`PUT /api/cluster/settings` | 200 | `{"mode":"controller"}`（只有主控）；`PUT` 的请求为 `{"mode":"off"}`，返回热切换之后的设置，见下文“多服务器：管理接口与节点内部接口” |
 | `GET /api/accounts/permission-denied` | 200 | `{"accounts":[AdminPermissionDenied,...],"org_disabled":[AdminOrgDisabled,...]}`，`accounts` 按最近一次 403 从新到旧；`org_disabled` 为组织停用 AI Studio 的账户（见下文“组织停用 AI Studio 的账户”） |
 | `POST /api/egress/{id}/withdraw`、`resume` | 200 | `AdminStatus`（动作后的最新状态）；`{id}` 为 `AdminEgress.id`。`withdraw` 撤销该出口的判定，30 分钟内不再判定（交回逐级冷却），`resume` 取消撤销、回到 `normal`；只改内存，不落盘、不是配置项。没有这个出口或管理端不支持时 404 |
 | `POST /api/accounts/org-disabled/clear` | 200 | 请求体同下一行；清除组织停用状态、立即恢复调度，返回 `{"cleared":<清除的账户数>}` |
@@ -1636,6 +1639,8 @@ Chrome 导入列表按 `Preferences.account_info` 中的 Gaia ID 与邮箱逐个
 | 409 | `account_busy`、`account_exists`、`account_directory_leftover` |
 | 上游状态或 502 | `upstream_error` |
 
+多服务器的管理错误码（`cluster_unclaimed`、`cluster_node_inert`、`cluster_node_managed`、`cluster_node_key_managed`、`cluster_node_mode_managed`、`cluster_nodes_hold_accounts`、`cluster_mode_from_environment`，以及这些接口用到的 `invalid_config`、`config_unreadable`）见下文“多服务器：管理接口与节点内部接口”。
+
 运行状态机如下。目录缓存为 `runtime/model-catalogs/` 下的写盘缓存，后台同步只低速刷新缺失、不一致、失败待重试与过期的账户：
 
 ```text
@@ -1879,6 +1884,89 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 | Anthropic thinking capability | 模型既不支持 thinking budget 也不支持 thinking level 时形成 `invalid_request_error`；非流式返回 HTTP 400，流式返回 Anthropic error event |
 | Anthropic thinking type | `disabled` 按最低思考强度（minimal）生成，不返回思考正文（保留思考签名），优先于 `output_config.effort`；未知 type 返回 `400 invalid_request_error` |
 | Anthropic 结构化输出 | `output_config.format` 与 beta 写法 `output_format` 为 `{type:"json_schema",schema}`，两者同时出现时以 `output_config.format` 为准；映射为与 OpenAI `response_format` 相同的 JSON 模式与 response schema（Playground 无法编码的 Schema 同样降级，仍按 JSON 输出）；`schema` 为 `null` 或省略时只保留 JSON 模式；其他 `type` 返回 `400 invalid_request_error` |
+
+### 多服务器：管理接口与节点内部接口
+
+多服务器（`CLUSTER_MODE`，见 README“多服务器（预览）”、[cluster.md](cluster.md)、[development.md](development.md#多服务器模式与认领闸门c2)）在 C2 有两组接口：管理接口 `/api/cluster/*`（与其他管理接口同一条处理链：同源检查 → 管理令牌或密码 → 控制面中间件（`no-store`、正文上限），`clusterControl` 包在原路由外面）与节点内部接口 `/internal/cluster/v1/*`（只在节点上注册，主控经本机隧道调用；主控的这一侧与装机在 C3、C4）。集群模式关闭时 `clusterControl` 原样交给原路由（`/api/cluster/*` 与其他没有注册的路径一样 404），不注册 `/internal/cluster/v1/`（请求照旧落到管理页），公开 API 的处理链也没有惰性节点那一层：与加入多服务器之前逐字节相同。
+
+管理接口：
+
+| 方法与路径 | 模式 | 成功时 |
+| --- | --- | --- |
+| `GET /api/cluster/summary` | 主控、节点 | 主控：`{"mode":"controller","controller_id":"c-…","nodes":0,"local_accounts":N,"warnings":[]}`。`nodes` 为 `state.json` 里登记的节点数（C3 起才有），`local_accounts` 为归属表里属于本机的账户数（含目录已被手动删掉、记录还在的），`warnings` 为以主控启动或热开启时的权限修正提示、归属表上次没写完（已重新写好）与 IP 池为静态不固定的提示（相同的只列一次，没有时为 `[]`）。节点：`{"mode":"node","node_id":"n-…","controller_id":"c-…","claimed":false,"inert_reason":"unclaimed"}`。`inert_reason` 为 `unclaimed`（等主控认领）或永久惰性的原因 `mode_mismatch`、`identity_missing`、`identity_invalid`、`epochs_invalid`，认领之后为空串；身份缺失或无效时两个 ID 为空串 |
+| `GET /api/cluster/settings` | 主控 | `{"mode":"controller"}` |
+| `PUT /api/cluster/settings` | 主控 | 请求 `{"mode":"off"}`：在写 `.env` 的锁内只把 `CLUSTER_MODE` 改为 `off`（`config.SaveClusterSettings`：其余配置键按文件里原有的值写回，不并入进程环境变量、不补写文件里没有的键；与管理页保存一样按配置键的顺序整体重写，注释与程序不认识的键去掉），写一行 `多服务器设置已保存`，放开锁之后热切换（关闭主控模式），返回热切换之后的设置 `{"mode":"off"}`。`{"mode":"controller"}` 不写文件，返回当前设置。请求里不认识的字段忽略 |
+
+节点上的 `/api/cluster/settings`、两个接口方法不对与其他 `/api/cluster/` 路径都交给原路由（404）。错误为管理接口的 `{"error":{"code","message"}}`（中文文案，不带服务器上的绝对路径）：
+
+| HTTP | code | message | 出现在 |
+| ---: | --- | --- | --- |
+| 400 | `invalid_request` | 解析错误 | `PUT /api/cluster/settings` 的请求体不是合法 JSON |
+| 400 | `invalid_config` | `CLUSTER_MODE 必须是 off、controller 或 node` | `PUT /api/cluster/settings` 的 `mode` 为空或不认识 |
+| 400 | `invalid_config` | 账户目录的要求，如 `集群模式要求账户目录（AISTUDIO_AUTH_STATES）是单个目录，不能是逗号分隔的多个路径` | 主控的 `PUT /api/config` 把 `auth_states` 改成多个路径、单个认证文件或某个账户目录本身（`.env` 不改） |
+| 409 | `cluster_node_mode_managed` | `节点模式只能由主控装机写入` | `PUT /api/cluster/settings {"mode":"node"}` |
+| 409 | `cluster_mode_from_environment` | `CLUSTER_MODE 由进程环境变量设置，要在启动环境里修改` | `{"mode":"off"}`，而进程环境变量的 `CLUSTER_MODE` 去掉首尾空白后不为空 |
+| 409 | `cluster_nodes_hold_accounts` | `还有节点持有账户，不能关闭主控模式` | `{"mode":"off"}`，而归属表里有属于节点的账户（C2 还没有节点，不会出现） |
+| 409 | `config_unreadable` | `现有配置文件读取失败，未保存（请先修正 .env）: <错误>` | `{"mode":"off"}`，而现有 `.env` 读不出来 |
+| 409 | `cluster_unclaimed` | `集群节点：等待主控分配，认领之后按 AUTO_START 启动` | 认领之前的节点上 `POST /api/control/start`（在设置“期望运行”之前拒绝；进程启动时节点不自动启动） |
+| 409 | `cluster_node_inert` | `集群节点：节点保持惰性，不会启动生成服务 \| 原因=<中文原因>` | 永久惰性的节点上启动生成服务 |
+| 409 | `cluster_node_managed` | `集群节点：账户由主控管理，不能在节点上添加、导入或删除` | 节点上 `POST /api/accounts`、`POST /api/accounts/import/chrome`、`DELETE /api/accounts/{id}`、`POST /api/accounts/bulk-delete` |
+| 409 | `cluster_node_key_managed` | `集群节点：监听地址、公开 API 密钥与账户目录由主控管理，不能在节点上修改` | 节点上 `PUT /api/config` 改了 `listen_addr`、`proxy_api_key` 或 `auth_states`（按 `.env` 读出的值比较，不按 `--auth` 等命令行覆盖；`.env` 读不出来时放行，由保存本身回 `config_unreadable`） |
+
+公开 API：认领之前与永久惰性的节点对 `/v1`、`/v1beta`、`/pro`、`/ultra`、`/trace` 一律回 503（官方措辞 `The service is currently unavailable.`，按请求协议的错误体），带 `X-Cluster-Retryable: unclaimed`（等主控认领）或 `inert`（永久惰性），不带 `Retry-After` 与 `X-AIStudio2API-Reason`；这一层在 API key 校验之后（没有密钥照常 401，请求日志照常写），`/health` 不受影响。主控转发（C4）据此判断能不能换一台重试，C4 另加其他取值。认领之后照常服务。
+
+节点内部接口（`api.ClusterInternalHandler`）直接挂在根路由上（不经过公开 API 与管理页的处理链，不写访问日志），只在节点身份有效的节点上注册：可认领的，以及永久惰性里的 `mode_mismatch`、`epochs_invalid`；身份缺失或无效的节点没有令牌，与单机一样不注册。每个请求依次：
+
+1. 来源（`RemoteAddr`）必须是回环地址，否则 403 `cluster_loopback_only`（`集群：节点内部接口只接受本机回环地址的连接`），不看令牌：主控经本机隧道访问节点，这是纵深防御，真正的防线是令牌；
+2. 请求头 `X-Cluster-Token` 与 `node.json` 的节点令牌按常数时间比较（`crypto/subtle`），没有或不符时 401 `cluster_token_invalid`（`集群：节点令牌不符`），节点写一行 `集群节点：内部接口令牌不符，已拒绝 | 来源=<IP>`（每分钟至多一行，不写令牌）；
+3. 路由：
+
+| 方法与路径 | 请求 | 成功时 |
+| --- | --- | --- |
+| `GET /internal/cluster/v1/status` | — | 200 `NodeStatus` |
+| `POST /internal/cluster/v1/status` | 正文可选（64 KiB 以内）：`{"controller_id":"c-…","cluster_proto":"1.0"}`，写了的字段由节点校验（不对时与认领相同的 409） | 200 `NodeStatus` |
+| `POST /internal/cluster/v1/claim` | `Claim`（16 MiB 以内） | 200 `ClaimResult` |
+
+其余路径与方法回 404 `not_found`（`集群：没有这个节点内部接口`），包括计划附录 A 里的 `accounts/detach`、`accounts/bundle`、`accounts/attach`、`accounts/staged/commit`、`accounts/staged/discard`、`accounts/auth-update` 与 `owner`（C4）。正文超过上限 413 `request_too_large`，读不出来或不是 JSON 400 `invalid_request`，不认识的字段忽略。每个响应带 `Cache-Control: no-store`；错误为 `{"error":{"code","message"}}`（中文文案，不带服务器上的绝对路径，令牌从不回显），状态码与代码取错误本身，没有时 500 `internal`。回答里的列表一律写成 `[]`、端口计数写成 `{}`，不写 `null`。协议版本 `cluster_proto` 为 `主版本.次版本`（本机 `1.0`）：主版本不同的两端不对接，次版本只增加对端可以忽略的字段。
+
+认领（`cluster.Claim`）：
+
+```json
+{"controller_id":"c-…","cluster_proto":"1.0","assign_version":1,
+ "accounts":[{"id":"a@example.com","epoch":1}],"owned_ports":[10001],"spare_ports":[10002],
+ "browser_nice":5,"settings_digest":"sha256:<sha256>"}
+```
+
+- 校验（400 `invalid_request`，文案只回显账户 ID 与端口）：`assign_version` 至少为 1；账户不超过 100000 个，ID 合规、epoch 至少为 1、不重复；`owned_ports`、`spare_ports` 都在 1～65535、各自不重复（同一个端口可以同时出现在两边，本机拥有的端口为两者的并集）；`browser_nice` 可选，-20～19（C3 起应用，C2 只校验）；`settings_digest` 可选，C2 忽略。
+- 之后依次：永久惰性的节点 409 `node_inert`（`集群节点：节点保持惰性（<中文原因>），不接受认领`）；`controller_id` 与 `node.json` 里的不同 409 `controller_mismatch`（`集群：认领来自另一个主控`）；`cluster_proto` 写法不对或主版本不同 409 `proto_mismatch`（`集群：协议主版本不同（本机 1.0）`）；另一个认领正在进行时 409 `node_busy`（`集群节点：正在认领或迁移，稍后重试`，不排队）。
+- 第一次认领（节点还是惰性实例）：对账（不归本机或本机 epoch 比认领的小的账户目录移进 `runtime/cluster/stale/`，不联系上游）→ 按认领设好本机拥有的端口 → 装配真实账户目录的实例并换上 → 按 `AUTO_START` 启动。对账或装配失败时 500 `claim_failed`（`集群节点：认领失败：<原因>`），节点保持惰性，可以再发。认领不随请求取消（主控断开、超时时节点照样做完，之后查询状态或重发），只有进程退出打断装配；认领期间在节点的管理页按了停止的，认领照常完成、不按 `AUTO_START` 启动。回答在这些步骤都做完之后才返回：`AUTO_START=true` 时包括生成服务启动（准备模型目录，没有目录缓存时等第一个账户读取目录），启动失败只写日志、认领照常成功。
+- 已认领的节点再收到认领：`assign_version` 比已认领的小时 409 `assign_version_older`（`集群：分配版本比本机已认领的旧`）；扫描不了账户目录时 500 `claim_failed`、什么都不改；否则只重设本机端口、按 epoch 表与账户目录对照差异，不移动文件、不重新装配（不再分配给本机的账户照常运行，在 `unowned` 里报告）。
+
+认领的回答（`cluster.ClaimResult`）：
+
+```json
+{"node_id":"n-0a1b","state":"claimed","assign_version":1,"assign_digest":"sha256:<sha256>",
+ "kept":["a@example.com"],"staled":[{"id":"x@example.com","local_epoch":0}],"ahead":[],"missing":[],
+ "recovered":[],"discarded":[],"unowned":[],"staged":[{"id":"y@example.com","at":"2026-12-01T08:00:00Z"}]}
+```
+
+`kept` 为分配给本机、epoch 对上的账户；`ahead` 为本机 epoch 比认领的大的（保留，带本机 epoch）；`missing` 为分配给本机却没有持有的（第一次认领为账户目录里没有，含刚移进 stale 的；重新认领为 epoch 表里没有 active 记录或账户目录不在的）；`staled` 为第一次认领时移进 stale 的账户，`local_epoch` 为对账之前的 epoch（之前不是 active 时为 0）；`recovered`、`discarded` 为第一次认领时补完与丢弃的上次没做完的迁入；`unowned` 只在重新认领时有：本机持有、却不再分配给本机（或主控的 epoch 比本机新）、仍在运行的账户，与 `ahead` 一样带本机 epoch（元素为 `{"id","local_epoch"}`）；`staged` 为账户目录 `.staging/` 里等主控决定的账户（目录名 `<账户>.<UTC 时刻>[-N]`，解析不了的跳过）。
+
+节点状态（`cluster.NodeStatus`）：
+
+```json
+{"node_id":"n-0a1b","cluster_proto":"1.0",
+ "version":{"sha256":"<sha256>","revision":"<提交>","modified":false},
+ "state":"claimed","service":"RUNNING","assign_version":1,"assign_digest":"sha256:<sha256>",
+ "ports":{"owned":[10001,10002],"releasing":[],"counts":{"10001":4,"10002":0}},
+ "staged":[],"time":"2026-12-11T08:00:00Z","boot_ms":123456}
+```
+
+- `state` 为 `inert`（另带 `inert_reason`）或 `claimed`（不写 `inert_reason`）；`service` 为生成服务的状态（与管理接口的相同）；`assign_version`、`assign_digest` 只在已认领时有值（惰性时为 0 与空串）。
+- `assign_digest` 为 `sha256:` 加 sha256（按 ID 排序的 `a <账户> <epoch>\n`，再接按端口排序、去重的 `p <端口>\n`）的十六进制（`cluster.AssignmentDigest`）。节点按它持有的账户（epoch 表里 active、账户目录里也在）与本机拥有的端口计算，主控按归属表里这个节点 active 的账户与没有停用的已分配、备用端口计算（`Tables.Digest`）：两者相同当且仅当节点按认领持有账户与端口，有 `missing`、`ahead` 的账户时不同，主控据此重发认领。扫描不了账户目录时为空串（与主控的一定不同）。
+- `ports` 为本机拥有与正在交出的端口（升序）与各端口上的固定账户数（键为十进制端口号）；只读，不取走待上报的端口变化（新停用的端口与自动换的搬动要主控确认收到之后才能清空，C3 加）。
+- `version` 为可执行文件的 sha256（读不出来时为空串）、构建信息里的提交与是否有未提交的改动（进程里只算一次）；`time` 为节点的当前时刻（UTC），`boot_ms` 为进程启动以来的毫秒数。
+- 状态查询不取认领的锁，认领装配期间照常回答；已认领时每次查询为分配摘要列一次账户目录。主机指标、账户与 Worker 计数、模型表等字段 C3、C4 起追加。
 
 ### Omni 视频设置与模型名后缀
 
@@ -2756,12 +2844,15 @@ OpenAI Responses 的 `previous_response_id` 与 Gemini Interactions 的 `previou
 | 出口限流期间要冷启动的 Worker 被冷启动闸门暂停（`CapacityBusyError` 的 `Reason` 为 `出口限流中，冷启动按配额进行`：转写、Live、Veo 选中没有 Worker 的账号，或指定账户的生成请求），带 `Retry-After`（5 秒） | 429 | `rate_limit_exceeded` | `rate_limit_error` | `RESOURCE_EXHAUSTED` |
 | 租约账号在请求发出前进入冷却、又不能再换号（`AccountCoolingDownError`，`errors.Is(err, ErrAccountCoolingDown)` 成立；请求没有发到上游），带类型时附 `Retry-After`（拦下它的冷却的恢复时间），消息固定为 `Resource has been exhausted (e.g. check quota).`；原先落到兜底的 502/500 | 429 | `rate_limit_exceeded` | `rate_limit_error` | `RESOURCE_EXHAUSTED` |
 | 上游过载（协议错误码 14）：正常换号用尽仍过载、模型过载快速失败、模型过载刹车中（没有发往上游，见 README“模型过载快速失败与刹车”）；开启时（默认）附 `Retry-After`（刹车中为暂停的恢复时刻，试探进行中约 5 秒；快速失败与换号用尽仍过载在重试也会被刹车拒绝时（请求号池能用到的分区都在刹车中）同样按刹车的恢复时刻，快速失败只收紧时 15 秒，其余 5 秒（排查路由 `/trace/` 与指定账号的请求重试不受刹车拦截，同样 5 秒）；上游给了重试间隔时不早于它、最多按 60 秒）与消息末尾的重试提示，`OVERLOAD_RETRY`、`OVERLOAD_PAUSE` 都为 0 时没有 | 503 | `null`（type `server_error`） | `overloaded_error` | `UNAVAILABLE` |
+| 多服务器的节点还没有被主控认领，或永久保持惰性（API key 校验之后、`/health` 照常；带 `X-Cluster-Retryable`，见表后讲这个头的一段） | 503 | code 为 null（type `server_error`） | `api_error` | `UNAVAILABLE` |
 | 当前客户端请求被管理端取消 | 503 | `request_canceled` | `api_error` | `UNAVAILABLE` |
 | 生成服务未运行（`STOPPED`、`LAUNCHING` 或停止步骤中），以及停止或重启时被结束的进行中请求 | 503 | `service_stopped` | `api_error` | `UNAVAILABLE` |
 | 请求期限到期（本服务的首事件前期限、首事件后空闲期限或总时长上限，见 [长生成与中转重试](development.md#长生成与中转重试)；上游的协议错误码 4 同样映射到这里） | 504 | `upstream_error` | `api_error` | `DEADLINE_EXCEEDED` |
 | 传输、Content-Type、解码或缺失终态 | 502 | `upstream_error` | `api_error` | `INTERNAL` |
 
 429 响应另带 `X-AIStudio2API-Reason` 区分本地与上游原因（文案与状态码不变）：`local_queue`（号池繁忙，本地排队超限）、`local_cooling`（候选全部冷却或租约账号在发出前进入冷却）、`upstream_quota`（上游额度或限流 429，含换号上限；含额度试探暂停中按上游每日额度证据在本地拒绝、未为该请求冷启动）、`egress_limited`（出口限速排队超限，出口限流时换号已达上限，或出口限流期间要冷启动的 Worker 被闸门暂停）。模型过载的 503 同样带这个头：`model_overloaded`（请求到过上游、因上游过载结束，含过载快速失败与换号用尽仍过载）与 `model_overload_pause`（模型过载刹车中，请求被本地拒绝、没有发往上游）；上游原样的 503（`OVERLOAD_RETRY`、`OVERLOAD_PAUSE` 都为 0 时的过载、其他 5xx）与其他 503 不带。判断顺序上过载的包装最先认：它能展开到上游的 RPC 错误，放在后面会被当成 `upstream_quota`。
+
+多服务器的惰性节点（还没有被主控认领，或永久保持惰性）对公开 API 一律回 503（官方措辞 `The service is currently unavailable.`），另带 `X-Cluster-Retryable`：`unclaimed` 为等主控认领，`inert` 为永久惰性（节点身份缺失或无效、模式不是 `node`、epoch 表读不出来）；不带 `X-AIStudio2API-Reason` 与 `Retry-After`。集群模式关闭与主控时没有这个头，见上文“多服务器：管理接口与节点内部接口”。
 
 带 `Retry-After` 的 429（`AllCoolingError`、`CapacityBusyError`、`PrimaryQuotaError`、`AccountCoolingDownError`）在 HTTP 边界写入整秒数：建议间隔向上取整、至少 1 秒，再随机往后加 0 到 min(建议间隔 ÷ 5 秒, 3) 秒（建议间隔不到 5 秒或已过时不加），只往后加、不早于真实恢复时间，免得冷却一到期所有客户端同时重试；管理日志与请求进度里的恢复时间不含这部分。带 `Retry-After` 的 429、503（另有 `NoServingAccountError`、模型过载的 `ModelOverloadedError` 等给出恢复时间的 503）在消息末尾另起一句 `Please try again in <N>s.`（原消息不以句号结尾时先补句号），N 与同一响应的 `Retry-After` 是同一次计算的值；写出响应头之后的流内错误事件（OpenAI 与 Responses 的 error、Anthropic 的 error 事件、Gemini 与 Interactions 的 error、Live 的 error 消息）没有响应头，同样带这句（按上游 Mag1cFall/AIStudio2API cd3d4ab 移植）。这句不含 new-api 的自动禁用关键词；没有恢复时间的错误（上游限流原文等）不带。
 
