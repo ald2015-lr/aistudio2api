@@ -129,6 +129,29 @@ func clusterLogNodeWaiting(nodeID string) string {
 	return "集群节点：等待主控分配 | 节点=" + nodeID
 }
 
+// clusterLogNodeClaimed 为 L6：节点第一次被认领（对账、设好本机端口、换上真实账户目录的实例）。accounts 为保留的账户数（epoch 对上的与
+// 本机 epoch 更新的），ports 为认领里已分配与备用端口的并集的个数，version 为认领的分配版本
+func clusterLogNodeClaimed(accounts, ports int, version uint64) string {
+	return fmt.Sprintf("集群节点：已认领 | 账户=%d | 端口=%d | 分配版本=%d", accounts, ports, version)
+}
+
+// clusterLogNodeReclaimed 为 L7：已认领的节点（运行中）收到分配版本变了的认领：只重设本机端口、对照差异（不移动文件、不重新装配）；
+// 取值同 L6
+func clusterLogNodeReclaimed(accounts, ports int, version uint64) string {
+	return fmt.Sprintf("集群节点：已重新认领 | 账户=%d | 端口=%d | 分配版本=%d", accounts, ports, version)
+}
+
+// clusterLogNodeUnowned 为 L8：运行中重新认领时本机有不再分配给本机（或主控的 epoch 更新）的账户，照常运行、留待主控迁出（D5）；
+// accounts 为这些账户的个数。分配版本与这些账户都和上一次这一行相同时不再写
+func clusterLogNodeUnowned(accounts int, version uint64) string {
+	return fmt.Sprintf("集群节点：运行中有不再分配给本机的账户，留待主控迁出 | 账户=%d | 分配版本=%d", accounts, version)
+}
+
+// clusterLogNodeClaimFailed 为 L9：第一次认领失败（对账或装配真实实例失败，reason 不带绝对路径），节点保持惰性，主控可以再发认领
+func clusterLogNodeClaimFailed(reason string) string {
+	return "集群节点：认领失败，保持惰性 | 错误=" + reason
+}
+
 // clusterLogNodeEpochsInvalid 为 L5：节点的 epoch 表（runtime/cluster/epochs.json）读不出来（reason 不带绝对路径），节点永久保持惰性
 func clusterLogNodeEpochsInvalid(reason string) string {
 	return "集群节点：epoch 表读不出来，已保持惰性 | 错误=" + reason

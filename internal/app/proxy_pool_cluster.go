@@ -346,6 +346,30 @@ func (pool *proxyPool) takeClusterPortReport() clusterPortReport {
 	if cluster == nil {
 		return clusterPortReport{}
 	}
+	report := pool.clusterPortCountsLocked()
+	report.ExcludedNew, report.AutoMoves = cluster.excludedNew, cluster.autoMoves
+	cluster.excludedNew, cluster.autoMoves = nil, nil
+	return report
+}
+
+// clusterPortCounts 返回本机拥有与迁出中的端口（升序）与其中各端口的固定账户数（节点状态查询，C2 起）：与 takeClusterPortReport 相同，
+// 但不取走、不带新停用的端口与自动换的搬动（那两项要主控确认收到之后才能清空，C3）。没有启用集群时为零值。只读。方法对 nil 安全
+func (pool *proxyPool) clusterPortCounts() clusterPortReport {
+	if pool == nil {
+		return clusterPortReport{}
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	if pool.cluster == nil {
+		return clusterPortReport{}
+	}
+	return pool.clusterPortCountsLocked()
+}
+
+// clusterPortCountsLocked 为 takeClusterPortReport 与 clusterPortCounts 共用的部分：Owned、Releasing（升序）与 Counts；调用方持有 pool.mu，
+// pool.cluster 不为 nil
+func (pool *proxyPool) clusterPortCountsLocked() clusterPortReport {
+	cluster := pool.cluster
 	report := clusterPortReport{Counts: make(map[int]int, len(cluster.owned)+len(cluster.releasing))}
 	for port := range cluster.owned {
 		report.Owned = append(report.Owned, port)
@@ -358,8 +382,6 @@ func (pool *proxyPool) takeClusterPortReport() clusterPortReport {
 	for _, port := range append(slices.Clone(report.Owned), report.Releasing...) {
 		report.Counts[port] = pool.fixedCountLocked(port)
 	}
-	report.ExcludedNew, report.AutoMoves = cluster.excludedNew, cluster.autoMoves
-	cluster.excludedNew, cluster.autoMoves = nil, nil
 	return report
 }
 

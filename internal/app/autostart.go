@@ -13,6 +13,12 @@ func runAutoStart(ctx context.Context, manager *runtimeManager) {
 	if err == nil || ctx.Err() != nil {
 		return
 	}
+	logAutoStartFailure(manager, err)
+}
+
+// logAutoStartFailure 写自动启动没有成功的那一行（进程启动时的自动启动与节点认领之后按 AUTO_START 的启动共用）：没有可用账户时为
+// start.sh 识别的固定文案，其余带错误
+func logAutoStartFailure(manager *runtimeManager, err error) {
 	var operationErr *adminOperationError
 	if errors.As(err, &operationErr) && operationErr.code == "account_required" {
 		// start.sh 通过"没有可用账户"识别这种情况并给出排查信息

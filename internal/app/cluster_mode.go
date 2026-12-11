@@ -408,10 +408,20 @@ func (manager *runtimeManager) clusterPublicUnavailable() func() string {
 	return manager.cluster.node.publicUnavailable
 }
 
-// clusterInternalHandler 返回节点内部接口（/internal/cluster/v1/）的处理器：只有节点模式非 nil（内部接口还没有接入，节点同样返回
-// nil），其余返回字面的 nil 接口值，不注册这个前缀（请求照旧落到管理页）
+// clusterInternalHandler 返回节点内部接口（/internal/cluster/v1/：状态与认领，见 cluster_claim.go 与 api.ClusterInternalHandler）的
+// 处理器：只有节点身份有效的节点（可认领、模式不是 node、epoch 表读不出来）非 nil，按节点令牌认证；身份缺失或无效的节点没有令牌、集群
+// 模式关闭、主控与测试直接构造的管理器返回字面的 nil 接口值，不注册这个前缀（请求照旧落到管理页）
 func (manager *runtimeManager) clusterInternalHandler() http.Handler {
-	return nil
+	if manager.cluster == nil || manager.cluster.node == nil {
+		return nil
+	}
+	node := manager.cluster.node
+	switch node.inert {
+	case clusterInertIdentityMissing, clusterInertIdentityInvalid:
+		return nil
+	}
+	token := node.identity.NodeToken
+	return api.ClusterInternalHandler(clusterNodeService{manager: manager}, func() string { return token }, node.warnTokenRejected)
 }
 
 // clusterAdminService 为多服务器管理接口的实现（api.ClusterAdmin）

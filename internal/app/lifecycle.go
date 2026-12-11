@@ -105,6 +105,9 @@ type runtimeManager struct {
 	liveConfigMu sync.Mutex
 	// shuttingDown 在进程退出时置为 true（由 mu 保护），之后不再启动生成服务
 	shuttingDown bool
+	// switchCancel 为节点认领正在装配真实实例时的取消句柄（由 mu 保护，见 switchGeneration）：只由 beginShutdown（进程退出）取消，
+	// StopService 不取消它（认领是主控的操作，停止按钮只让认领之后不按 AUTO_START 启动，D22）；集群模式关闭与主控时一直为 nil
+	switchCancel context.CancelFunc
 	// ledger 为用量账本，在开始接收请求之前设置、之后不再改变；打开失败时为 nil（方法对 nil 安全）
 	ledger *requestdb.Store
 	// proxyTestMu 让“测试代理”逐次进行（见 proxy_probe.go）
@@ -385,15 +388,19 @@ func (manager *runtimeManager) loadServiceConfig() (config.Config, error) {
 	return cfg, nil
 }
 
-// beginShutdown 在进程开始退出时调用：取消正在进行的生成服务启动，之后不再启动（监督器的自动重启也不会），
+// beginShutdown 在进程开始退出时调用：取消正在进行的生成服务启动与节点认领的装配，之后不再启动（监督器的自动重启也不会），
 // 不改变用户期望的运行状态
 func (manager *runtimeManager) beginShutdown() {
 	manager.mu.Lock()
 	manager.shuttingDown = true
 	cancel := manager.startCancel
+	switchCancel := manager.switchCancel
 	manager.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if switchCancel != nil {
+		switchCancel()
 	}
 }
 

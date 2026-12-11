@@ -20,8 +20,8 @@ import (
 )
 
 // 多服务器的节点（有 runtime/cluster/node.json，或 CLUSTER_MODE=node，见 docs/cluster.md §5.3）。节点的账户由主控分配：启动时先以
-// 空账户目录（runtime/cluster/empty-auth）装配一个惰性实例，等主控认领（C2 第 6 步接入）之后才换上真实账户目录的实例、按 AUTO_START 启动。
-// 认领之前：
+// 空账户目录（runtime/cluster/empty-auth）装配一个惰性实例，等主控经节点内部接口认领（见 cluster_claim.go）之后才换上真实账户目录的实例、
+// 按 AUTO_START 启动。认领之前：
 //   - 生成服务不启动：启动按钮与 AUTO_START 的自动启动都回 409（cluster_unclaimed；永久惰性为 cluster_node_inert），进程启动时不自动启动；
 //   - 公开 API 回 503（官方措辞）并带 X-Cluster-Retryable（unclaimed 或 inert），/health 照常；
 //   - IP 池开着集群约束、本机一个端口都没有（setClusterPorts([]int{})）：惰性实例的 prepareFixed 不会把段外的固定条目挪进段内，暂停
@@ -89,8 +89,19 @@ type clusterNodeRuntime struct {
 	kernel *clusterKernel
 	// dir 为 runtime/cluster，emptyAuth 为惰性实例的账户目录（dir/empty-auth），realAuth 为真实的账户目录（clusterAuthRoot）；都是绝对路径
 	dir, emptyAuth, realAuth string
-	// claimed 为已认领（C2 第 6 步的认领接口置位）
+	// claimed 为已认领：认领换上真实实例之后置位（见 switchGeneration），之后不再清除
 	claimed atomic.Bool
+	// mu 让认领逐次进行：认领进行中再来的认领回 409 node_busy（TryLock，不排队，D24）。锁序 node.mu → manager.startMu → manager.mu，
+	// 持有 startMu 时不取 node.mu；状态查询不取它（认领装配期间照常回答）
+	mu sync.Mutex
+	// assign 为最近一次认领（换上真实实例之前存好：读到 claimed 为真时它一定非 nil）
+	assign atomic.Pointer[cluster.Claim]
+	// lastUnowned 为上一次写 L8 的去重键（分配版本加排序后的账户 ID）；由 mu 保护
+	lastUnowned string
+	// started 为节点启动准备的时刻（进程启动时）：状态查询的 boot_ms 从它算
+	started time.Time
+	// claimHook 只给测试：第一次认领读了停止计数之后、对账之前调用（持有 mu；生产为 nil）
+	claimHook func()
 	// now 为时钟（L14 的限频与清理的时刻）；测试注入
 	now func() time.Time
 	// prune 为一次清理（pruneClusterDirs，保留期按默认的 7 天）；测试替换以计数
@@ -120,7 +131,7 @@ func prepareClusterNode(dir string, decision clusterDecision, now func() time.Ti
 	}
 	node := &clusterNodeRuntime{
 		identity: decision.identity, inert: decision.inert,
-		dir: absolute, emptyAuth: filepath.Join(absolute, clusterEmptyAuthDir), realAuth: decision.authRoot, now: now,
+		dir: absolute, emptyAuth: filepath.Join(absolute, clusterEmptyAuthDir), realAuth: decision.authRoot, now: now, started: now(),
 	}
 	warnings := slices.Clone(decision.warnings)
 	ready := true
@@ -195,6 +206,23 @@ func holdAuthFileStamps() string {
 		return clusterLogAuthFileHoldFailed(clusterErrorText(err))
 	}
 	if err := os.Rename(live, authFileStampsHoldPath()); err != nil {
+		return clusterLogAuthFileHoldFailed(clusterErrorText(err))
+	}
+	return ""
+}
+
+// restoreAuthFileStamps 在认领装配真实实例之前把暂存的认证文件状态记录改回 auth-files.json（真实实例的 newRuntime 读它对照停服期间
+// 重新上传的认证文件，D7）：暂存在时改名（有 auth-files.json 时替换它），不在时什么也不做。出错时返回 L29（不带绝对路径），认领照常进行
+// （这次不对照）。没有要写的提示时返回空。认领失败退回惰性时按启动时的规则再暂存一次（holdAuthFileStamps）
+func restoreAuthFileStamps() string {
+	hold := authFileStampsHoldPath()
+	if _, err := os.Lstat(hold); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return ""
+		}
+		return clusterLogAuthFileHoldFailed(clusterErrorText(err))
+	}
+	if err := os.Rename(hold, authFileStampsPath()); err != nil {
 		return clusterLogAuthFileHoldFailed(clusterErrorText(err))
 	}
 	return ""

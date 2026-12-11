@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +40,8 @@ func assertClusterLogPathless(t *testing.T, line string, roots ...string) {
 // TestClusterLogLinesDocumented 多服务器的日志与 docs/logging.md 里写的文案逐字一致（cluster_log.go 的每个文案函数都对照文档的模板），
 // 且不带绝对路径。只列已经会写出来的日志：集群模式关闭时启动的 L25；主控的 L15～L19、L22、L26、L31 与 C1 的权限修正提示；单机与主控之间
 // 热切换与多服务器设置接口的 L20、L21、L23、L24、L27、L28、L30；节点的 L1～L5、L10～L14（含 L12 移不走的那一行）、L29 与节点目录建不出来
-// 的那一行（认领接入时追加）
+// 的那一行；认领的 L6～L9 与认领时写的 C1 日志（对账、补完与丢弃迁入、暂存、端口归属变化与不归本机的暂停：C1 的文案没有提成函数，取自
+// 真实的场景；几种失败的收尾在测试里造不出来，按源文件里的格式串填值对照，见 c1SourceLine）
 func TestClusterLogLinesDocumented(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "logging.md"))
 	if err != nil {
@@ -88,6 +91,12 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 		{"集群节点：内部接口令牌不符", []string{clusterLogNodeTokenRejected("127.0.0.1")}},
 		{"集群节点：认证文件状态记录暂存失败", []string{clusterLogAuthFileHoldFailed(
 			"rename model-catalogs/auth-files.json model-catalogs/auth-files.json.cluster-hold: file exists")}},
+		{"集群节点：已认领", []string{clusterLogNodeClaimed(2, 0, 1), clusterLogNodeClaimed(1500, 24, 7)}},
+		{"集群节点：已重新认领", []string{clusterLogNodeReclaimed(3, 3, 2)}},
+		{"集群节点：运行中有不再分配给本机的账户", []string{clusterLogNodeUnowned(1, 2)}},
+		{"集群节点：认领失败", []string{
+			clusterLogNodeClaimFailed("集群：账户目录与入口守卫管辖的目录不一致"), clusterLogNodeClaimFailed(errClusterShuttingDown.Error()),
+		}},
 	} {
 		pattern := docLogPattern(docLogTemplate(t, doc, test.prefix))
 		for _, line := range test.lines {
@@ -299,6 +308,123 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 			assertClusterLinesDocumented(t, doc, startup.warnings, []string{row.template}, root)
 		}
 	})
+
+	// 端到端：可认领的节点（静态固定分配，固定表 a、b、c 在 20001/20002/20004，x 没有 epoch 记录）。.env 的账户目录手动改成别的目录时
+	// 认领对账移走 x、装配失败（L9）；改回之后认领（L6）；再认领去掉 20004 与 c（L7、L8、端口归属变化与 20004 的暂停）。写出的每一行多服务器
+	// 日志都与文档里的某个模板一致、不带绝对路径，预期的几种都写了
+	t.Run("认领", func(t *testing.T) {
+		env := newNodeTestEnv(t, nodeTestOptions{
+			mode: config.ClusterModeNode, identity: true, pool: claimFixedPool(20004),
+			accounts: []string{"a@example.com", "b@example.com", "c@example.com", "x@example.com"},
+			before: func(t *testing.T, dir, _ string) {
+				seedNodeEpochs(t, dir, map[string]uint64{"a@example.com": 1, "b@example.com": 1, "c@example.com": 1})
+				writeNodeFixedTable(t, claimFixedTable(20004, map[string]int{"a@example.com": 20001, "b@example.com": 20002, "c@example.com": 20004}))
+			},
+		})
+		if err := os.Mkdir("other", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		replaceEnvLine(t, "AISTUDIO_AUTH_STATES", "other")
+		all := map[string]uint64{"a@example.com": 1, "b@example.com": 1, "c@example.com": 1}
+		if recorder := nodeInternalRequest(t, env.handler, http.MethodPost, "/internal/cluster/v1/claim",
+			testClaim(1, all, []int{20001, 20002, 20004}, nil)); recorder.Code != http.StatusInternalServerError {
+			t.Fatalf("账户目录改成别的目录时认领应失败：%d %s", recorder.Code, recorder.Body.String())
+		}
+		replaceEnvLine(t, "AISTUDIO_AUTH_STATES", "auth")
+		claimHTTP(t, env.handler, testClaim(1, all, []int{20001, 20002, 20004}, nil))
+		claimHTTP(t, env.handler, testClaim(2, map[string]uint64{"a@example.com": 1, "b@example.com": 1}, []int{20001, 20002}, nil))
+		drainPoolLogs(env.manager.proxyPool)
+		messages := serviceLogMessages(env.manager.requests)
+		templates := []string{
+			"集群节点：等待主控分配", "集群：认领时移走不属于本机的账户", "集群节点：认领失败", "集群节点：已认领", "集群节点：已重新认领",
+			"集群节点：运行中有不再分配给本机的账户", "集群端口归属变化",
+		}
+		assertClusterLinesDocumented(t, doc, messages, templates, env.root, env.cacheDir)
+		pause := docLogPattern(docLogTemplate(t, doc, `IP 池固定端口暂停使用 \| 端口=<端口> \| 原因=端口不归本机`))
+		paused := slices.IndexFunc(messages, func(message string) bool { return strings.Contains(message, "原因=端口不归本机（集群）") })
+		if paused < 0 || !pause.MatchString(messages[paused]) {
+			t.Fatalf("应写一行与文档一致的不归本机的暂停：%q", messages)
+		}
+	})
+
+	// C1：认领对账（移走、补完与改名失败、丢弃、不认识的条目）、装配前的暂存与本机没有端口时拒绝申请，取自真实的场景；几种失败的收尾
+	// 按源文件里的格式串填值对照
+	t.Run("认领时的 C1 日志", func(t *testing.T) {
+		kernel := newTestKernel(t)
+		root := kernel.authRoot
+		writeEnableTestAccount(t, root, "foreign@example.com", false)
+		writeEnableTestAccount(t, root, "blocked@example.com", false)
+		setEpochs(t, kernel, map[string]cluster.EpochEntry{
+			"committed@example.com": {Epoch: 2, State: cluster.EpochActive}, "blocked@example.com": {Epoch: 1, State: cluster.EpochActive},
+		})
+		writeEnableTestAccount(t, kernel.incomingRoot(), clusterSlotName("committed@example.com", 2), false)
+		writeEnableTestAccount(t, kernel.incomingRoot(), clusterSlotName("blocked@example.com", 1), false)
+		writeEnableTestAccount(t, kernel.incomingRoot(), clusterSlotName("uncommitted@example.com", 5), false)
+		writeClusterModeRaw(t, filepath.Join(kernel.incomingRoot(), "notes.txt"), []byte("x"))
+		log, lines := collectLogs()
+		if _, err := reconcileAssignment(kernel, nil, map[string]uint64{"committed@example.com": 2, "blocked@example.com": 1}, time.Now(), log); err != nil {
+			t.Fatal(err)
+		}
+		writeEnableTestAccount(t, root, "late@example.com", false)
+		if err := prepareAuthRoot(root, kernel, log); err != nil {
+			t.Fatal(err)
+		}
+		messages := make([]string, 0, len(lines()))
+		for _, line := range lines() {
+			_, message, _ := strings.Cut(line, " ")
+			messages = append(messages, message)
+		}
+		assertClusterLinesDocumented(t, doc, messages, []string{
+			"集群：认领时移走不属于本机的账户", "集群：补完上次没做完的迁入 \\| 账户", "集群：补完上次没做完的迁入时改名失败",
+			"集群：丢弃上次没提交的迁入 \\| 账户", "集群：迁入目录里有不认识的条目", "集群：账户目录未分配给本机",
+		}, filepath.Dir(kernel.dir))
+
+		pool := newClusterFixedEnv(t, fixedStaticPool(10001, 10004), []int{}, 10, "a@example.com")
+		pool.worker("a@example.com")
+		refused := docLogPattern(docLogTemplate(t, doc, "IP 池固定分配没有本机可用的端口（集群），不分配"))
+		if !slices.ContainsFunc(serviceLogMessages(pool.registry), refused.MatchString) {
+			t.Fatalf("本机没有端口时拒绝申请的那一行应与文档一致：%q", serviceLogMessages(pool.registry))
+		}
+
+		for _, test := range []struct {
+			file, prefix string
+			values       []any
+		}{
+			{"cluster_accounts.go", "集群：认领时移走的账户目录收尾没有完成", []any{"x@example.com", "同步目录: input/output error"}},
+			{"cluster_accounts.go", "集群：补完上次没做完的迁入，收尾没有完成", []any{"x@example.com", 3, "同步目录: input/output error"}},
+			{"cluster_accounts.go", "集群：丢弃上次没提交的迁入失败", []any{"x@example.com", 3, "unlinkat auth/.incoming/x@example.com.3: read-only file system"}},
+			{"cluster_entry_guard.go", "集群：暂存不归本机的账户目录失败", []any{"x@example.com", ".staging 不是目录"}},
+			{"cluster_entry_guard.go", "集群：账户目录已暂存，收尾没有完成", []any{"x@example.com", "同步目录: input/output error"}},
+		} {
+			line := c1SourceLine(t, test.file, test.prefix, test.values...)
+			pattern := docLogPattern(docLogTemplate(t, doc, test.prefix))
+			if !pattern.MatchString(line) {
+				t.Fatalf("%s 的 %q 与文档的模板 %s 不一致", test.file, line, pattern)
+			}
+		}
+	})
+}
+
+// c1SourceLine 从 C1 的源文件（internal/app 下）取出以 prefix 开头的日志格式串（Go 字符串字面量，带 | 分隔的字段），按 values 填值
+func c1SourceLine(t *testing.T, file, prefix string, values ...any) string {
+	t.Helper()
+	data, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	literal := regexp.MustCompile(`"` + regexp.QuoteMeta(prefix) + ` \| [^"]*"`).Find(data)
+	if literal == nil {
+		t.Fatalf("%s 里没有以 %q 开头的日志格式串", file, prefix)
+	}
+	format, err := strconv.Unquote(string(literal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf(format, values...)
+	if strings.Contains(line, "%!") {
+		t.Fatalf("格式串 %q 与取值 %v 对不上：%q", format, values, line)
+	}
+	return line
 }
 
 // assertClusterLinesDocumented 断言 messages 里以“集群”或“多服务器”开头的每一行都与文档里 templates 之一的模板一致、不带 roots 里的目录与
