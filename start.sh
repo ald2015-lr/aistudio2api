@@ -187,6 +187,23 @@ service_state() {
 
 json_state() { sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([A-Z_]*\)".*/\1/p'; }
 
+# cluster_node_state：是集群节点时输出 "<claimed> <inert_reason>"（读 /api/cluster/summary）；不是节点（没有 node.json 且 CLUSTER_MODE
+# 不是 node）时什么也不查、返回 1，单机与主控的输出与原来相同。CLUSTER_MODE 按程序的取法：进程环境变量去掉首尾空白后非空时用它，
+# 否则用 .env 的；与程序一样去掉首尾空白（.env 里引号中的空白也去掉）、不区分大小写
+cluster_node_state() {
+    local body claimed reason mode
+    if [[ ! -f "$APP_DIR/runtime/cluster/node.json" ]]; then
+        mode="$(trim "${CLUSTER_MODE-}")"
+        [[ -n "$mode" ]] || mode="$(trim "$(dotenv_value CLUSTER_MODE)")"
+        [[ "$(printf '%s' "$mode" | tr '[:upper:]' '[:lower:]')" == "node" ]] || return 1
+    fi
+    body="$(http_get /api/cluster/summary)" || return 1
+    [[ "$body" == *'"mode":"node"'* ]] || return 1
+    claimed="$(printf '%s' "$body" | sed -n 's/.*"claimed"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p')"
+    reason="$(printf '%s' "$body" | sed -n 's/.*"inert_reason"[[:space:]]*:[[:space:]]*"\([a-z_]*\)".*/\1/p')"
+    printf '%s %s' "${claimed:-false}" "$reason"
+}
+
 # alive PID：进程存在且不是僵尸
 alive() {
     local st
@@ -414,7 +431,7 @@ build() {
 }
 
 wait_ready() {
-    local pid="$1" offset="$2" deadline=$((SECONDS + START_WAIT)) state="" last="" auto newpid
+    local pid="$1" offset="$2" deadline=$((SECONDS + START_WAIT)) state="" last="" auto newpid node
     auto="$(env_value AUTO_START true | tr '[:upper:]' '[:lower:]')"
     if ! have curl; then
         warn "未安装 curl，跳过就绪检查；用 ./start.sh log 查看启动过程"
@@ -452,6 +469,12 @@ wait_ready() {
                 # 缺的系统库，缺库时每个 Worker 都会启动失败，请求一直排队到超时；拉起前已经查过的不再重复提示
                 ((CAMOUFOX_DEPS_CHECKED)) || check_camoufox_deps
                 return 0
+            fi
+            if [[ "$state" == "STOPPED" ]] && node="$(cluster_node_state)"; then
+                case "$node" in
+                    "false unclaimed") info "集群节点：等待主控分配（认领之后按 AUTO_START 启动生成服务）"; return 0 ;;
+                    "false "*) warn "集群节点：节点保持惰性（${node#false }），不会启动生成服务；用 ./start.sh log 查看原因"; return 0 ;;
+                esac
             fi
             if [[ "$state" == "STOPPED" ]]; then
                 if [[ "$auto" == "false" || "$auto" == "0" ]]; then
@@ -645,7 +668,7 @@ status_detail() {
         info "LISTEN_ADDR 绑定在具体网卡 IP，本机无法查询生成服务状态"
         return 0
     fi
-    local body state accounts
+    local body state accounts node
     if ! body="$(http_get /api/status)"; then
         warn "管理接口暂无响应（可能仍在启动）"
         return 0
@@ -653,6 +676,13 @@ status_detail() {
     state="$(printf '%s' "$body" | json_state)"
     accounts="$(printf '%s' "$body" | sed -n 's/.*"accounts"[[:space:]]*:[[:space:]]*\({[^}]*}\).*/\1/p')"
     info "生成服务：${state:-未知}    账户：${accounts:-未知}"
+    if node="$(cluster_node_state)"; then
+        case "$node" in
+            "true "*) info "集群节点：已认领" ;;
+            "false unclaimed") info "集群节点：等待主控分配" ;;
+            *) info "集群节点：保持惰性（${node#false }）" ;;
+        esac
+    fi
     admin_hint
 }
 

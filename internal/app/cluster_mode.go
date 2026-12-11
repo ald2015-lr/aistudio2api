@@ -22,7 +22,7 @@ import (
 // 没有设置、为 off，或取值无效而 state.json 不按主控）时启动只尝试读 node.json 与 state.json（只读：不建目录、不改权限），入口守卫
 // 恒为 nil，管理接口与公开 API 的钩子都是字面的 nil 或纯透传，其余与加入多服务器之前逐字节相同。有 node.json 时不论 CLUSTER_MODE
 // 是什么都按节点（不是关闭），读它的 ReadNodeIdentity 会把宽于 0600 的权限改为 0600。主控见 cluster_controller.go，保存设置时单机与主控
-// 之间的热切换与多服务器设置接口见 cluster_switch.go；节点还没有接入：判定为节点时拒绝启动（见 prepareClusterStartup）
+// 之间的热切换与多服务器设置接口见 cluster_switch.go，节点（惰性启动、启动闸门与节点上的限制）见 cluster_node.go
 
 // clusterMode 为多服务器的运行模式
 type clusterMode int32
@@ -174,12 +174,17 @@ type clusterStartup struct {
 	warnings []string
 	// controller 只用于主控：打开好的主控文件与登记协程（还没有启动，见 startCluster）
 	controller *clusterControllerRuntime
+	// node 只用于节点：节点身份、惰性实例的账户目录与内核（见 prepareClusterNode）
+	node *clusterNodeRuntime
+	// nodeModeAtStart 只用于节点：进程启动时的 CLUSTER_MODE（规范后的写法，没有设置时为空串；取值无效时为 nil）。保存设置时 .env 里还是
+	// 这个值不算“修改”，不写 L11（启动时已有判定的提示，如 L2）
+	nodeModeAtStart *string
 }
 
 // prepareClusterStartup 在装配初始生成服务之前判定集群模式（runCommand 在 parseFlags 之后调用，cfg 带命令行覆盖）。集群模式关闭时
 // 除了 resolveClusterMode 尝试读两个身份文件之外不碰磁盘。主控打开 state.json 与归属表（openClusterController，now 为收编时刻与
-// 归属表记录的时刻），读不出来或写不进去时拒绝启动（判定与权限修正的提示接在错误后面，见 clusterRefusalWithHints）。节点还没有接入：
-// 判定为节点时返回 clusterNotWiredError，进程不启动
+// 归属表记录的时刻），读不出来或写不进去时拒绝启动（判定与权限修正的提示接在错误后面，见 clusterRefusalWithHints）。节点不论哪种状态
+// 都照常启动（prepareClusterNode：惰性实例的账户目录、暂存认证文件状态记录、可认领时打开内核），不因节点的问题拒绝启动
 func prepareClusterStartup(configPath string, cfg config.Config, now func() time.Time) (clusterStartup, error) {
 	dir := clusterDirFor(configPath)
 	decision, err := resolveClusterMode(cfg, dir)
@@ -197,12 +202,18 @@ func prepareClusterStartup(configPath string, cfg config.Config, now func() time
 		}
 		return clusterStartup{mode: clusterController, dir: dir, warnings: warnings, controller: controller}, nil
 	default:
-		return clusterStartup{}, clusterNotWiredError(decision)
+		node, warnings := prepareClusterNode(dir, decision, now)
+		startup := clusterStartup{mode: clusterNode, dir: dir, warnings: warnings, node: node}
+		if !slices.ContainsFunc(cfg.Invalid, func(item config.InvalidValue) bool { return item.Key == "CLUSTER_MODE" }) {
+			mode := cfg.Cluster.Mode
+			startup.nodeModeAtStart = &mode
+		}
+		return startup, nil
 	}
 }
 
 // clusterRefusalWithHints 为以主控启动被拒绝的错误：判定留下的提示（L26）与权限修正提示（state.json 或归属表读不出来之前，过宽的权限
-// 可能已经改掉了）接在“；判定提示：”之后（与 clusterNotWiredError 相同），进程不启动时这些提示没有别处可写；没有提示时原样返回
+// 可能已经改掉了）接在“；判定提示：”之后，进程不启动时这些提示没有别处可写；没有提示时原样返回
 func clusterRefusalWithHints(err error, hints []string) error {
 	if len(hints) == 0 {
 		return err
@@ -210,31 +221,15 @@ func clusterRefusalWithHints(err error, hints []string) error {
 	return fmt.Errorf("%w；判定提示：%s", err, strings.Join(hints, "；"))
 }
 
-// clusterNotWiredError 为判定为节点时拒绝启动的错误（节点接入之前的过渡文案）：写判定出的模式、CLUSTER_MODE 的原值
-// （没有设置时为 <空>，不是判定出的模式）与 node.json 的情况——读过且校验通过（unclaimed、mode_mismatch）时写“有”，identity_invalid
-// 时写“读不出来或无效”（Lstat 的错误不是“不存在”时同样归为这一类，比如 runtime/cluster 是普通文件，这时并没有 node.json），没有时
-// 不写；判定留下的提示（L2、L3、L4 与权限修正提示，L4 写明具体原因）接在“判定提示：”之后，进程不启动时这些提示没有别处可写。
-// 提示本身不带绝对路径与令牌
-func clusterNotWiredError(decision clusterDecision) error {
-	basis := "CLUSTER_MODE=" + decision.raw
-	switch decision.inert {
-	case clusterInertUnclaimed, clusterInertModeMismatch:
-		basis += "，有 runtime/cluster/node.json"
-	case clusterInertIdentityInvalid:
-		basis += "，runtime/cluster/node.json 读不出来或无效"
-	}
-	message := "集群模式还没有接入，不能以" + decision.mode.label() + "启动（" + basis + "）"
-	if len(decision.warnings) != 0 {
-		message += "；判定提示：" + strings.Join(decision.warnings, "；")
-	}
-	return errors.New(message)
-}
-
 // runtime 返回管理器的多服务器运行状态
 func (setup clusterStartup) runtime() *clusterRuntime {
-	state := &clusterRuntime{dir: setup.dir, startupWarnings: setup.warnings}
+	state := &clusterRuntime{dir: setup.dir, startupWarnings: setup.warnings, node: setup.node}
 	if setup.controller != nil {
 		setup.controller.badIDWarned = &state.invalidIDWarned
+	}
+	if setup.nodeModeAtStart != nil {
+		// 节点启动时的取值记为已提示：L11 只对与它不同的取值写
+		state.nodeModeNoted = map[string]struct{}{*setup.nodeModeAtStart: {}}
 	}
 	state.state.Store(&clusterModeState{mode: setup.mode, controller: setup.controller})
 	return state
@@ -262,6 +257,11 @@ type clusterRuntime struct {
 	enableHook func(controller *clusterControllerRuntime)
 	// invalidIDWarned 为这个进程已经写过 L31（账户目录名不能登记进归属表）：以主控启动的主控与之后每次热开启的主控共用，每个进程只写一次
 	invalidIDWarned atomic.Bool
+	// node 只在节点模式非 nil（节点的模式在进程里不变，不随快照切换）
+	node *clusterNodeRuntime
+	// nodeModeNoted 为节点上已经写过 L11 的 CLUSTER_MODE 取值（每个进程按取值只写一次；启动时的取值一开始就在里面）：由
+	// manager.clusterSwitchMu 保护
+	nodeModeNoted map[string]struct{}
 }
 
 // snapshot 返回当前模式的快照；nil 接收者与没有设置时为关闭
@@ -287,7 +287,7 @@ func (state *clusterRuntime) autoStartAtBoot() bool {
 
 // gateFor 返回按 cfg 装配的生成服务实例的入口守卫（每次装配读一次模式快照）。集群模式关闭时返回字面的 nil 接口值：
 // 不能是包着 nil 指针的接口，prepareAuthRoot 按 gate == nil 判断关闭，非 nil 时会扫描并暂存账户目录。主控为这次的账户目录
-// （clusterAuthRoot(cfg.AuthStates)）建一个 controllerEntryGate，账户目录不是单个目录时返回错误、不装配。节点还没有接入
+// （clusterAuthRoot(cfg.AuthStates)）建一个 controllerEntryGate，账户目录不是单个目录时返回错误、不装配。节点见 clusterNodeRuntime.gateFor
 func (state *clusterRuntime) gateFor(cfg config.Config) (clusterEntryGate, error) {
 	snapshot := state.snapshot()
 	switch snapshot.mode {
@@ -303,14 +303,37 @@ func (state *clusterRuntime) gateFor(cfg config.Config) (clusterEntryGate, error
 		}
 		return controllerEntryGate{controller: snapshot.controller, root: root}, nil
 	default:
-		return nil, fmt.Errorf("集群模式还没有接入，不能以%s装配生成服务", snapshot.mode.label())
+		if state.node == nil {
+			return nil, errors.New("集群节点：节点状态缺失，不能装配生成服务")
+		}
+		return state.node.gateFor(cfg)
 	}
 }
 
-// attachManager 让主控接上管理器（newRuntimeManagerWith 在装配初始生成服务之前调用）；不是主控时什么也不做
+// startGate 为启动生成服务的闸门（startServiceWith 的第一步）：只有节点可能拒绝（见 clusterNodeRuntime.startGate），集群模式关闭、主控与
+// 测试直接构造的管理器为 nil
+func (state *clusterRuntime) startGate() error {
+	if state == nil || state.node == nil {
+		return nil
+	}
+	return state.node.startGate()
+}
+
+// nodeManaged 为添加、导入、删除账户之前的检查：节点上回 409 cluster_node_managed（账户由主控分配），其余为 nil
+func (state *clusterRuntime) nodeManaged() error {
+	if state == nil || state.node == nil {
+		return nil
+	}
+	return errClusterNodeManaged
+}
+
+// attachManager 让主控与节点接上管理器（newRuntimeManagerWith 在装配初始生成服务之前调用）；集群模式关闭时什么也不做
 func (state *clusterRuntime) attachManager(manager *runtimeManager) {
 	if controller := state.snapshot().controller; controller != nil {
 		controller.attach(manager)
+	}
+	if state != nil && state.node != nil {
+		state.node.attach(manager)
 	}
 }
 
@@ -329,7 +352,8 @@ func (state *clusterRuntime) stopController() {
 }
 
 // startCluster 写出启动判定留下的提示（runCommand 在逐项写完无效配置项之后调用；集群模式关闭时最多一行 L25）。主控接着同步登记一次
-// 归属表、写主控的启动日志，再随 lifecycle（运行时生命周期）启动登记协程（见 clusterControllerRuntime.startup）
+// 归属表、写主控的启动日志，再随 lifecycle（运行时生命周期）启动登记协程（见 clusterControllerRuntime.startup）；节点写 L1、L10，
+// 清理一次过期目录并启动每天一次的清理（见 clusterNodeRuntime.startNode）
 func (manager *runtimeManager) startCluster(lifecycle context.Context) {
 	if manager.cluster == nil {
 		return
@@ -340,16 +364,28 @@ func (manager *runtimeManager) startCluster(lifecycle context.Context) {
 	if controller := manager.cluster.snapshot().controller; controller != nil {
 		controller.startup(lifecycle, manager.generation().config)
 	}
+	if node := manager.cluster.node; node != nil {
+		node.startNode(lifecycle, manager.activeManagement.ListenAddr)
+	}
 }
 
-// clusterCheckRuntimeConfig 为管理页保存设置之前的多服务器检查：主控要求账户目录是单个目录（400 invalid_config，文件不改）；
-// 集群模式关闭与测试直接构造的管理器什么也不做、不读任何文件
+// clusterCheckRuntimeConfig 为管理页保存设置之前的多服务器检查：主控要求账户目录是单个目录（400 invalid_config，文件不改）；节点不能改
+// 监听地址、公开 API 密钥与账户目录（409 cluster_node_key_managed，按 .env 读出的值比较；.env 读不出来时放行，由保存本身回
+// config_unreadable）。集群模式关闭与测试直接构造的管理器什么也不做、不读任何文件
 func (manager *runtimeManager) clusterCheckRuntimeConfig(value api.RuntimeConfig) error {
-	if manager.cluster.currentMode() != clusterController {
-		return nil
-	}
-	if _, err := clusterAuthRoot(value.AuthStates); err != nil {
-		return invalidConfigError(err)
+	switch manager.cluster.currentMode() {
+	case clusterController:
+		if _, err := clusterAuthRoot(value.AuthStates); err != nil {
+			return invalidConfigError(err)
+		}
+	case clusterNode:
+		saved, err := config.Load(manager.configPath)
+		if err != nil {
+			return nil
+		}
+		if nodeKeysChanged(value, saved) {
+			return errClusterNodeKeyManaged
+		}
 	}
 	return nil
 }
@@ -363,14 +399,17 @@ func (manager *runtimeManager) clusterAdmin() api.ClusterAdmin {
 	return clusterAdminService{manager: manager}
 }
 
-// clusterPublicUnavailable 返回公开 API 的惰性节点判定：只有节点模式非 nil（还没有接入），其余返回字面的 nil 函数值，
+// clusterPublicUnavailable 返回公开 API 的惰性节点判定：只有节点模式非 nil（clusterNodeRuntime.publicUnavailable），其余返回字面的 nil 函数值，
 // 公开 API 的处理链不多一层
 func (manager *runtimeManager) clusterPublicUnavailable() func() string {
-	return nil
+	if manager.cluster == nil || manager.cluster.node == nil {
+		return nil
+	}
+	return manager.cluster.node.publicUnavailable
 }
 
-// clusterInternalHandler 返回节点内部接口（/internal/cluster/v1/）的处理器：只有节点模式非 nil（还没有接入），其余返回字面的 nil 接口值，
-// 不注册这个前缀（请求照旧落到管理页）
+// clusterInternalHandler 返回节点内部接口（/internal/cluster/v1/）的处理器：只有节点模式非 nil（内部接口还没有接入，节点同样返回
+// nil），其余返回字面的 nil 接口值，不注册这个前缀（请求照旧落到管理页）
 func (manager *runtimeManager) clusterInternalHandler() http.Handler {
 	return nil
 }
@@ -380,7 +419,7 @@ type clusterAdminService struct {
 	manager *runtimeManager
 }
 
-// errClusterOff 为集群模式关闭时调用多服务器管理接口的错误：路由的包装器在关闭时纯透传，走不到这里（节点接入时另行实现）
+// errClusterOff 为集群模式关闭时调用多服务器管理接口的错误：路由的包装器在关闭时纯透传，走不到这里
 var errClusterOff = &adminOperationError{status: http.StatusNotFound, code: "cluster_off", message: "集群模式没有开启"}
 
 // ClusterMode 返回当前模式：off、controller 或 node
@@ -388,10 +427,13 @@ func (service clusterAdminService) ClusterMode() string {
 	return service.manager.cluster.currentMode().String()
 }
 
-// ClusterSummary 返回服务器页的摘要：主控为 api.ClusterControllerSummary
+// ClusterSummary 返回服务器页的摘要：主控为 api.ClusterControllerSummary，节点为 api.ClusterNodeSummary
 func (service clusterAdminService) ClusterSummary(context.Context) (any, error) {
 	if controller := service.manager.cluster.snapshot().controller; controller != nil {
 		return controller.summary(), nil
+	}
+	if node := service.manager.cluster.node; node != nil {
+		return node.summary(), nil
 	}
 	return nil, errClusterOff
 }

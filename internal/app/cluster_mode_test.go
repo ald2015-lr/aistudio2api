@@ -486,59 +486,39 @@ func TestPrepareClusterStartupOffNoSideEffects(t *testing.T) {
 			t.Fatalf("%s：启动判定不应建任何文件或目录，实际有 %v", mode, entries)
 		}
 	}
-	// 节点还没有接入：判定为节点时拒绝启动，同样不建任何目录（错误的文案见 TestPrepareClusterStartupRefusalNamesDecision；主控打开
-	// runtime/cluster 下的文件，见 cluster_controller_test.go）
-	for mode, want := range map[string]string{
-		"node": "集群模式还没有接入，不能以节点启动（CLUSTER_MODE=node）；判定提示：" +
-			"集群节点：缺少节点身份，已保持惰性 | 请在主控重新装机或完成脱离集群",
-	} {
-		_, err := prepareClusterStartup(filepath.Join(root, ".env"), clusterModeTestConfig(t, mode, filepath.Join(root, "auth")), time.Now)
-		if err == nil || err.Error() != want {
-			t.Fatalf("%s：错误 = %v，期望 %q", mode, err, want)
-		}
-		if entries, _ := os.ReadDir(root); len(entries) != 0 {
-			t.Fatalf("%s：拒绝启动时不应建任何文件或目录，实际有 %v", mode, entries)
-		}
-	}
 }
 
-// TestPrepareClusterStartupRefusalNamesDecision 判定为节点时拒绝启动的错误写判定出的模式与 CLUSTER_MODE 的原值（没有设置时
-// 为 <空>，不把判定出的模式当成 CLUSTER_MODE 的值），node.json 读过且有效时写“有”，identity_invalid（含 runtime/cluster 是普通文件、
-// 并没有 node.json）时写“读不出来或无效”，判定留下的提示（L2、L3、L4 与权限修正提示）接在后面，不带绝对路径与令牌。
-// 有 node.json 时不论 CLUSTER_MODE 是什么都按节点：宽于 0600 的 node.json 已改为 0600（提示同样写进错误）。
-// 判定为主控时照常启动（含取值无效而主控开着、带 L26 的，见 TestControllerInvalidModeResumes）
-func TestPrepareClusterStartupRefusalNamesDecision(t *testing.T) {
+// TestPrepareClusterStartupNodeDecision 判定为节点时不论哪种状态都照常启动（不拒绝、不退出）：startup 为节点，惰性的原因与判定的提示
+// 原样带过来（有 node.json 时不论 CLUSTER_MODE 是什么都按节点；宽于 0600 的 node.json 已改为 0600，提示同样带过来），提示不带绝对路径与
+// 令牌；runtime/cluster 与 empty-auth 建好（0700），只有可认领的节点打开内核（epoch 表）。runtime/cluster 是普通文件时同样启动：
+// 建不出目录（写一行“节点目录建不出来”）、不清扫，按 identity_invalid 保持惰性
+func TestPrepareClusterStartupNodeDecision(t *testing.T) {
 	useClusterGOOS(t, "linux")
+	useTempCatalogCacheDir(t)
 	const (
-		prefixNode      = "集群模式还没有接入，不能以节点启动（"
-		withNode        = "，有 runtime/cluster/node.json）"
-		withInvalid     = "，runtime/cluster/node.json 读不出来或无效）"
 		invalidIdentity = "集群节点：节点身份文件无效，已保持惰性 | 原因="
 		mismatch        = "集群节点：节点身份存在但模式不是 node，已保持惰性 | CLUSTER_MODE="
 		permission      = "集群文件权限过宽，已改为 0600 | 文件=node.json"
+		missing         = "集群节点：缺少节点身份，已保持惰性 | 请在主控重新装机或完成脱离集群"
 	)
 	rows := []struct {
 		name, node, mode, state string
 		loose                   bool // node.json 写好后改为 0644
-		want                    string
+		inert                   string
+		warnings                []string
 	}{
-		{"有效身份/没有设置", "valid", "unset", "absent", false,
-			prefixNode + "CLUSTER_MODE=<空>" + withNode + "；判定提示：" + mismatch + "<空>"},
-		{"有效身份/off", "valid", "off", "absent", false,
-			prefixNode + "CLUSTER_MODE=off" + withNode + "；判定提示：" + mismatch + "off"},
-		{"有效身份/controller", "valid", "controller", "null", false,
-			prefixNode + "CLUSTER_MODE=controller" + withNode + "；判定提示：" + mismatch + "controller"},
-		{"有效身份/node", "valid", "node", "absent", false, prefixNode + "CLUSTER_MODE=node" + withNode},
-		{"有效身份 0644/没有设置", "valid", "unset", "absent", true,
-			prefixNode + "CLUSTER_MODE=<空>" + withNode + "；判定提示：" + permission + "；" + mismatch + "<空>"},
-		{"写了一半/没有设置", "json", "unset", "absent", false,
-			prefixNode + "CLUSTER_MODE=<空>" + withInvalid + "；判定提示：" + invalidIdentity +
-				"解析 node.json: unexpected end of JSON input"},
-		{"runtime/cluster 是普通文件/没有设置", "notdir", "unset", "absent", false,
-			prefixNode + "CLUSTER_MODE=<空>" + withInvalid + "；判定提示：" + invalidIdentity +
-				"检查 node.json: lstat cluster/node.json: not a directory"},
-		{"没有身份/node", "absent", "node", "absent", false,
-			prefixNode + "CLUSTER_MODE=node）；判定提示：集群节点：缺少节点身份，已保持惰性 | 请在主控重新装机或完成脱离集群"},
+		{"有效身份/没有设置", "valid", "unset", "absent", false, clusterInertModeMismatch, []string{mismatch + "<空>"}},
+		{"有效身份/off", "valid", "off", "absent", false, clusterInertModeMismatch, []string{mismatch + "off"}},
+		{"有效身份/controller", "valid", "controller", "null", false, clusterInertModeMismatch, []string{mismatch + "controller"}},
+		{"有效身份/node", "valid", "node", "absent", false, clusterInertUnclaimed, nil},
+		{"有效身份 0644/没有设置", "valid", "unset", "absent", true, clusterInertModeMismatch, []string{permission, mismatch + "<空>"}},
+		{"写了一半/没有设置", "json", "unset", "absent", false, clusterInertIdentityInvalid,
+			[]string{invalidIdentity + "解析 node.json: unexpected end of JSON input"}},
+		{"runtime/cluster 是普通文件/没有设置", "notdir", "unset", "absent", false, clusterInertIdentityInvalid, []string{
+			invalidIdentity + "检查 node.json: lstat cluster/node.json: not a directory",
+			"集群节点：节点目录建不出来，这次启动不清扫惰性账户目录 | 目录=cluster | 错误=cluster 不是目录",
+		}},
+		{"没有身份/node", "absent", "node", "absent", false, clusterInertIdentityMissing, []string{missing}},
 	}
 	token := clusterModeTestIdentity().NodeToken
 	for _, row := range rows {
@@ -558,15 +538,30 @@ func TestPrepareClusterStartupRefusalNamesDecision(t *testing.T) {
 				}
 			}
 			startup, err := prepareClusterStartup(filepath.Join(root, ".env"), clusterModeTestConfig(t, row.mode, authRoot), time.Now)
-			if err == nil || err.Error() != row.want {
-				t.Fatalf("错误 = %v\n期望 %q", err, row.want)
+			if err != nil {
+				t.Fatalf("节点不应拒绝启动：%v", err)
 			}
-			if startup.mode != clusterOff || startup.dir != "" || startup.warnings != nil {
-				t.Fatalf("拒绝启动时 startup 应为零值：%+v", startup)
+			if startup.mode != clusterNode || startup.node == nil || startup.node.inert != row.inert {
+				t.Fatalf("startup = %+v", startup)
 			}
-			assertClusterLogPathless(t, err.Error(), root)
-			if strings.Contains(err.Error(), token) {
-				t.Fatal("错误带了节点令牌")
+			if !slices.Equal(startup.warnings, row.warnings) {
+				t.Fatalf("提示 = %q\n期望 %q", startup.warnings, row.warnings)
+			}
+			for _, warning := range startup.warnings {
+				assertClusterLogPathless(t, warning, root)
+				if strings.Contains(warning, token) {
+					t.Fatal("提示带了节点令牌")
+				}
+			}
+			if (startup.node.kernel != nil) != (row.inert == clusterInertUnclaimed) {
+				t.Fatalf("只有可认领的节点打开内核：kernel=%v", startup.node.kernel)
+			}
+			if row.node != "notdir" {
+				for _, path := range []string{dir, startup.node.emptyAuth} {
+					if info, err := os.Stat(path); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+						t.Fatalf("%s 应为 0700 的目录：%v %v", path, info, err)
+					}
+				}
 			}
 			if row.loose {
 				if info, err := os.Stat(nodePath); err != nil || info.Mode().Perm() != 0o600 {

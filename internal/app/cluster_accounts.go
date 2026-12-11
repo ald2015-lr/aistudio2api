@@ -1510,11 +1510,15 @@ func reconcileAssignment(
 // 隐藏名后删除），目录的修改时间改为 now（保留期从移走时算）。返回 nil 或 *cluster.MovedError（已经移走，只是之后同步目录或删除隐藏的
 // 原目录没有完成，见 cluster.Moved）时返回移到的路径；其余错误时没有移走、原目录原样
 func (kernel *clusterKernel) moveToStale(directory, accountID string, epoch uint64, now time.Time) (string, error) {
-	parent := filepath.Join(kernel.dir, clusterStaleDir)
+	return moveIntoStale(filepath.Join(kernel.dir, clusterStaleDir), directory, clusterSlotName(accountID, epoch), now)
+}
+
+// moveIntoStale 为 moveToStale 的实现（节点启动时清扫惰性账户目录同样用它，那时不打开内核）：parent 为 runtime/cluster/stale，
+// base 为 <id>.<epoch>，重名时加 -2、-3……；返回值同 moveToStale
+func moveIntoStale(parent, directory, base string, now time.Time) (string, error) {
 	if _, err := cluster.EnsureDir(parent); err != nil {
 		return "", err
 	}
-	base := clusterSlotName(accountID, epoch)
 	for attempt := 1; attempt <= 100; attempt++ {
 		name := base
 		if attempt > 1 {

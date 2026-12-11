@@ -136,7 +136,7 @@ func (pool *proxyPool) save() {
 	pool.saveMu.Lock()
 	defer pool.saveMu.Unlock()
 	pool.mu.Lock()
-	owner, dirty := pool.owner, pool.dirty
+	owner, dirty, clustered := pool.owner, pool.dirty, pool.cluster != nil
 	pool.mu.Unlock()
 	if !dirty {
 		return
@@ -148,6 +148,12 @@ func (pool *proxyPool) save() {
 		for _, id := range ids {
 			known[id] = struct{}{}
 		}
+	}
+	if clustered && len(known) == 0 {
+		// 集群节点的账户池是空的（惰性实例只装配空账户目录，或认领之后一个账户都没有）：真实的账户目录里的账户都不在这个账户池，
+		// 不按账户池修剪，否则 30 天没用过的账户的端口偏好与会话号会被删掉（内存里也删，认领之后的真实实例同样没有了）。集群模式关闭与主控
+		// 时 pool.cluster 为 nil，与原来相同
+		known = nil
 	}
 	pool.mu.Lock()
 	record := pool.snapshotLocked(known, pool.now())

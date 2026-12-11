@@ -570,7 +570,7 @@ func (pool *proxyPool) fixedRepushStaleHoldsLocked(port int) {
 }
 
 // fixedRefreshHoldsLocked 在 wake 时检查暂停的转换：到了 nextCheck 时重算已推送暂停的端口（冷却到期、重试时间到）；rescan 时全量扫描段内有
-// 固定账户的端口（登记启动时读回的冷却等）。静态固定之外什么也不做
+// 固定账户的端口（登记启动时读回的冷却等；集群约束开着而本机一个端口都没有时推迟到分到端口之后）。静态固定之外什么也不做
 func (pool *proxyPool) fixedRefreshHoldsLocked(now time.Time) {
 	fixed := &pool.fixed
 	if !pool.fixedStaticLocked() {
@@ -581,7 +581,13 @@ func (pool *proxyPool) fixedRefreshHoldsLocked(now time.Time) {
 		return
 	}
 	full := fixed.rescan
-	fixed.rescan = false
+	if full && pool.cluster != nil && len(pool.cluster.owned) == 0 && len(pool.cluster.releasing) == 0 {
+		// 集群：本机一个端口都没有（节点惰性实例，或还没分到端口）：表里的固定端口全部不归本机，不逐个登记暂停（几百个端口各写一行
+		// 暂停、认领时再各写一行恢复，都没有意义）。rescan 留着，分到端口之后的下一次 wake（真实实例的第一次 prime）再全量扫描
+		full = false
+	} else {
+		fixed.rescan = false
+	}
 	ports := make([]int, 0, len(fixed.held))
 	for port := range fixed.held {
 		ports = append(ports, port)

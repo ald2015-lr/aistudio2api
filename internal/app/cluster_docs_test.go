@@ -37,7 +37,8 @@ func assertClusterLogPathless(t *testing.T, line string, roots ...string) {
 
 // TestClusterLogLinesDocumented 多服务器的日志与 docs/logging.md 里写的文案逐字一致（cluster_log.go 的每个文案函数都对照文档的模板），
 // 且不带绝对路径。只列已经会写出来的日志：集群模式关闭时启动的 L25；主控的 L15～L19、L22、L26、L31 与 C1 的权限修正提示；单机与主控之间
-// 热切换与多服务器设置接口的 L20、L21、L23、L24、L27、L28、L30（节点接入时追加）
+// 热切换与多服务器设置接口的 L20、L21、L23、L24、L27、L28、L30；节点的 L1～L5、L10～L14（含 L12 移不走的那一行）、L29 与节点目录建不出来
+// 的那一行（认领接入时追加）
 func TestClusterLogLinesDocumented(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "logging.md"))
 	if err != nil {
@@ -71,6 +72,22 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 		{"集群主控：新装配的生成服务没有接上入口守卫", []string{
 			clusterLogGateMissing("集群模式要求账户目录（AISTUDIO_AUTH_STATES）是单个目录，不能是逗号分隔的多个路径"),
 		}},
+		{"集群节点：等待主控分配", []string{clusterLogNodeWaiting("n-0a1b")}},
+		{"集群节点：节点身份存在但模式不是 node", []string{clusterLogNodeModeMismatch("off"), clusterLogNodeModeMismatch(clusterEmptyValue)}},
+		{"集群节点：缺少节点身份", []string{clusterLogNodeIdentityMissing()}},
+		{"集群节点：节点身份文件无效", []string{clusterLogNodeIdentityInvalid("解析 node.json: unexpected end of JSON input")}},
+		{"集群节点：epoch 表读不出来", []string{clusterLogNodeEpochsInvalid("解析 epochs.json: unexpected end of JSON input")}},
+		{"集群节点：管理监听不在回环地址", []string{clusterLogNodeListenNotLoopback("0.0.0.0:2048")}},
+		{"集群节点：节点上修改 CLUSTER_MODE 不生效", []string{clusterLogNodeModeIgnored("off"), clusterLogNodeModeIgnored("")}},
+		{"集群节点：惰性账户目录里有账户目录", []string{clusterLogNodeSwept("x@example.com")}},
+		{"集群节点：惰性账户目录里的账户目录移不走", []string{clusterLogNodeSweepFailed("x@example.com", "移动目录: permission denied")}},
+		{"集群节点：节点目录建不出来", []string{
+			clusterLogNodeDirFailed("empty-auth", "empty-auth 不是目录"), clusterLogNodeDirFailed("cluster", "cluster 不是目录"),
+		}},
+		{"集群节点：清理过期的迁出与认领目录失败", []string{clusterLogNodePruneFailed("删除 runtime/cluster/stale/x@example.com.0: permission denied")}},
+		{"集群节点：内部接口令牌不符", []string{clusterLogNodeTokenRejected("127.0.0.1")}},
+		{"集群节点：认证文件状态记录暂存失败", []string{clusterLogAuthFileHoldFailed(
+			"rename model-catalogs/auth-files.json model-catalogs/auth-files.json.cluster-hold: file exists")}},
 	} {
 		pattern := docLogPattern(docLogTemplate(t, doc, test.prefix))
 		for _, line := range test.lines {
@@ -213,4 +230,100 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 			}
 		}
 	})
+
+	// 端到端：可认领的节点启动，runtime/cluster 的权限过宽、惰性账户目录里有账户目录、暂存认证文件状态记录的位置是目录、监听不在回环地址：
+	// 写出的每一行多服务器日志都与文档里的某个模板一致、不带绝对路径，预期的几种都写了；之后手动改 .env 的 CLUSTER_MODE 再保存（L11）
+	t.Run("节点启动", func(t *testing.T) {
+		env := newNodeTestEnv(t, nodeTestOptions{
+			mode: config.ClusterModeNode, identity: true, listen: "0.0.0.0:2048",
+			before: func(t *testing.T, dir, cacheDir string) {
+				if err := os.Chmod(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(dir, clusterEmptyAuthDir), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(filepath.Join("auth", "c@example.com"), filepath.Join(dir, clusterEmptyAuthDir, "x@example.com")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(cacheDir, authFileStampsName+authFileStampsHoldSuffix, "x"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				writeClusterModeRaw(t, filepath.Join(cacheDir, authFileStampsName), []byte("{}"))
+			},
+		})
+		writeEnvClusterMode(t, "off")
+		saveConfig(t, env.handler, nil)
+		templates := []string{
+			"集群目录权限过宽", "集群节点：惰性账户目录里有账户目录", "集群节点：认证文件状态记录暂存失败", "集群节点：等待主控分配",
+			"集群节点：管理监听不在回环地址", "集群节点：节点上修改 CLUSTER_MODE 不生效",
+		}
+		assertClusterLinesDocumented(t, doc, serviceLogMessages(env.manager.requests), templates, env.root, env.cacheDir)
+	})
+
+	// 端到端：可认领的节点启动，empty-auth 的位置是普通文件（建不出惰性账户目录）：那一行与 L1 都与文档的模板一致、不带绝对路径
+	t.Run("节点目录建不出来", func(t *testing.T) {
+		env := newNodeTestEnv(t, nodeTestOptions{mode: config.ClusterModeNode, identity: true, before: func(t *testing.T, dir, _ string) {
+			writeClusterModeRaw(t, filepath.Join(dir, clusterEmptyAuthDir), []byte("file"))
+		}})
+		templates := []string{"集群节点：节点目录建不出来", "集群节点：等待主控分配"}
+		assertClusterLinesDocumented(t, doc, serviceLogMessages(env.manager.requests), templates, env.root, env.cacheDir)
+	})
+
+	// 端到端：永久惰性的节点（身份存在而模式不是 node、缺少身份、身份文件无效、epoch 表读不出来）的判定提示与文档的模板一致
+	t.Run("永久惰性的节点", func(t *testing.T) {
+		useClusterGOOS(t, "linux")
+		useTempCatalogCacheDir(t)
+		for _, row := range []struct {
+			node, mode, template string
+			epochs               bool
+		}{
+			{"valid", "unset", "集群节点：节点身份存在但模式不是 node", false},
+			{"absent", "node", "集群节点：缺少节点身份", false},
+			{"json", "node", "集群节点：节点身份文件无效", false},
+			{"valid", "node", "集群节点：epoch 表读不出来", true},
+		} {
+			root := t.TempDir()
+			dir := filepath.Join(root, "runtime", "cluster")
+			if err := os.Mkdir(filepath.Join(root, "auth"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			writeClusterModeNodeFile(t, dir, row.node)
+			if row.epochs {
+				writeClusterModeRaw(t, filepath.Join(dir, clusterEpochsFile), []byte("{"))
+			}
+			startup, err := prepareClusterStartup(filepath.Join(root, ".env"), clusterModeTestConfig(t, row.mode, filepath.Join(root, "auth")), time.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertClusterLinesDocumented(t, doc, startup.warnings, []string{row.template}, root)
+		}
+	})
+}
+
+// assertClusterLinesDocumented 断言 messages 里以“集群”或“多服务器”开头的每一行都与文档里 templates 之一的模板一致、不带 roots 里的目录与
+// 绝对路径，templates 每一种都至少有一行
+func assertClusterLinesDocumented(t *testing.T, doc string, messages, templates []string, roots ...string) {
+	t.Helper()
+	patterns := make([]*regexp.Regexp, len(templates))
+	for index, prefix := range templates {
+		patterns[index] = docLogPattern(docLogTemplate(t, doc, prefix))
+	}
+	hit := make([]bool, len(templates))
+	for _, message := range messages {
+		if !strings.HasPrefix(message, "集群") && !strings.HasPrefix(message, "多服务器") {
+			continue
+		}
+		matched := slices.IndexFunc(patterns, func(pattern *regexp.Regexp) bool { return pattern.MatchString(message) })
+		if matched < 0 {
+			t.Fatalf("日志 %q 与文档里的模板都不一致", message)
+		}
+		hit[matched] = true
+		assertClusterLogPathless(t, message, roots...)
+	}
+	for index, prefix := range templates {
+		if !hit[index] {
+			t.Fatalf("应写出“%s”那一行：%q", prefix, messages)
+		}
+	}
 }

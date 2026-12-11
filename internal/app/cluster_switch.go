@@ -19,6 +19,7 @@ import (
 //   - 主控 → 单机：关闭主控模式（disableController：去掉入口守卫，登记协程最后写一次，state.json 记下关闭的时刻）；有属于节点的账户时不关；
 //   - 主控 → 主控：唤醒登记协程（端口段、固定分配改了时 ports.json 跟着改）；
 //   - 改成 node：不切换（节点只能由主控装机写入），每个进程按当前模式只提示一次；
+//   - 节点：不切换（节点的模式在进程里不变），.env 里改成别的值（不是 node、也不是启动时的值）时每个进程按取值只提示一次（L11）；
 //   - 单机 → 单机：除了读一次 .env 什么也不做（集群模式关闭时与加入多服务器之前逐字节相同）。
 //
 // 一致性（模式快照、两把锁与换上实例时的守卫）：
@@ -76,7 +77,10 @@ func (manager *runtimeManager) applyClusterConfigLocked() {
 	snapshot := manager.cluster.snapshot()
 	switch {
 	case snapshot.mode == clusterNode:
-		// 节点的模式不随 .env 改变（节点接入时提示）
+		// 节点的模式不随 .env 改变：改成别的值时每个进程按取值提示一次（L11；启动时的值不算修改，见 clusterStartup.nodeModeAtStart）
+		if want != config.ClusterModeNode {
+			manager.cluster.noteNodeModeChange(manager.requests, saved.Cluster.Mode)
+		}
 	case want == config.ClusterModeNode:
 		manager.cluster.noteNodeRequest(manager.requests, snapshot.mode)
 	case snapshot.mode == clusterOff && want == config.ClusterModeController:
@@ -105,6 +109,20 @@ func (state *clusterRuntime) noteNodeRequest(requests *requestRegistry, mode clu
 	}
 	state.nodeRequests[mode] = struct{}{}
 	requests.logDurable("service", "WARN", clusterLogNodeModeRequested(mode))
+}
+
+// noteNodeModeChange 写 L11：节点上保存设置时 .env 里的 CLUSTER_MODE 不是 node（value 为原值，没有设置时为空），模式不变；每个进程
+// 按取值只写一次，进程启动时的取值不写（nodeModeNoted 一开始就有它：模式不是 node 的永久惰性节点启动时已写 L2，保存设置没有改它）。
+// 调用方持有 manager.clusterSwitchMu
+func (state *clusterRuntime) noteNodeModeChange(requests *requestRegistry, value string) {
+	if state.nodeModeNoted == nil {
+		state.nodeModeNoted = make(map[string]struct{})
+	}
+	if _, logged := state.nodeModeNoted[value]; logged {
+		return
+	}
+	state.nodeModeNoted[value] = struct{}{}
+	requests.logDurable("service", "WARN", clusterLogNodeModeIgnored(value))
 }
 
 // enableController 开启主控模式（单机运行时保存设置，.env 里改成了 controller；调用方持有 clusterSwitchMu）。不是 Linux、当前实例或

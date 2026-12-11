@@ -123,3 +123,61 @@ func clusterLogStateWriteFailed(reason string) string {
 func clusterLogGateMissing(reason string) string {
 	return "集群主控：新装配的生成服务没有接上入口守卫 | 原因=" + reason
 }
+
+// clusterLogNodeWaiting 为 L1：可认领的节点装配好惰性实例（空账户目录），等主控认领；nodeID 为节点 ID
+func clusterLogNodeWaiting(nodeID string) string {
+	return "集群节点：等待主控分配 | 节点=" + nodeID
+}
+
+// clusterLogNodeEpochsInvalid 为 L5：节点的 epoch 表（runtime/cluster/epochs.json）读不出来（reason 不带绝对路径），节点永久保持惰性
+func clusterLogNodeEpochsInvalid(reason string) string {
+	return "集群节点：epoch 表读不出来，已保持惰性 | 错误=" + reason
+}
+
+// clusterLogNodeListenNotLoopback 为 L10：节点的管理监听（LISTEN_ADDR）不在回环地址（主控经 SSH 隧道访问节点，节点应只监听本机）
+func clusterLogNodeListenNotLoopback(address string) string {
+	return "集群节点：管理监听不在回环地址，节点应只监听 127.0.0.1 | 地址=" + address
+}
+
+// clusterLogNodeModeIgnored 为 L11：节点上保存设置时 .env 里的 CLUSTER_MODE 改成了别的值（不是 node、也不是进程启动时的值；value 为
+// 原值，没有设置时为 <空>）：节点的模式不随 .env 改变；每个进程按取值只写一次
+func clusterLogNodeModeIgnored(value string) string {
+	if value == "" {
+		value = clusterEmptyValue
+	}
+	return "集群节点：节点上修改 CLUSTER_MODE 不生效，保持节点模式 | CLUSTER_MODE=" + value
+}
+
+// clusterLogNodeSwept 为 L12：节点启动时惰性实例的账户目录（runtime/cluster/empty-auth）里有账户目录（name 为目录名），已移进
+// runtime/cluster/stale（惰性实例只装配空账户目录）
+func clusterLogNodeSwept(name string) string {
+	return "集群节点：惰性账户目录里有账户目录，已移到 stale | 目录=" + name
+}
+
+// clusterLogNodeSweepFailed 为 L12 移不走的情形：惰性账户目录里的账户目录（name）没能移进 stale（reason 不带绝对路径），惰性实例会载入它
+// （生成服务照样不启动）；下次启动再试
+func clusterLogNodeSweepFailed(name, reason string) string {
+	return "集群节点：惰性账户目录里的账户目录移不走 | 目录=" + name + " | 错误=" + reason
+}
+
+// clusterLogNodeDirFailed 为节点启动时建不出 runtime/cluster 或 empty-auth（name 为目录名：cluster 或 empty-auth；reason 不带绝对路径，
+// 比如同名的普通文件占着位置）：这次启动不清扫惰性账户目录；进程照常运行，生成服务照样不启动
+func clusterLogNodeDirFailed(name, reason string) string {
+	return "集群节点：节点目录建不出来，这次启动不清扫惰性账户目录 | 目录=" + name + " | 错误=" + reason
+}
+
+// clusterLogNodePruneFailed 为 L13：清理保留期已过的迁出与认领移走的目录失败（启动时与之后每天一次；reason 不带绝对路径）
+func clusterLogNodePruneFailed(reason string) string {
+	return "集群节点：清理过期的迁出与认领目录失败 | 错误=" + reason
+}
+
+// clusterLogNodeTokenRejected 为 L14：节点内部接口收到令牌不符的请求（remote 为来源 IP，不写令牌）；每分钟至多一行
+func clusterLogNodeTokenRejected(remote string) string {
+	return "集群节点：内部接口令牌不符，已拒绝 | 来源=" + remote
+}
+
+// clusterLogAuthFileHoldFailed 为 L29：节点暂存认证文件状态记录（auth-files.json 改名为 .cluster-hold）失败（reason 不带绝对路径）：
+// 惰性实例会读掉这份记录，这次启动不对照服务停止期间重新上传的认证文件
+func clusterLogAuthFileHoldFailed(reason string) string {
+	return "集群节点：认证文件状态记录暂存失败，这次启动不对照停服期间重新上传的认证文件 | 错误=" + reason
+}

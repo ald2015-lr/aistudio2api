@@ -210,13 +210,26 @@ func newRuntimeManagerWith(
 	media := cfg.Media.Normalized()
 	manager.media.Store(&media)
 	manager.mediaCleaner = newMediaCleaner(manager)
-	generation, err := manager.factory(launchCtx, ctx, cfg, requests)
+	if setup.mode == clusterNode {
+		// 惰性实例：本机拥有的端口先设为空（集群约束开着、一个端口都没有，D8），账户目录覆盖为 empty-auth
+		manager.proxyPool.setClusterPorts([]int{})
+		empty := setup.node.emptyAuth
+		manager.clusterAuth.Store(&empty)
+	}
+	initial := cfg
+	if setup.mode == clusterNode {
+		initial.AuthStates = setup.node.emptyAuth // 惰性实例只装配空账户目录
+	}
+	generation, err := manager.factory(launchCtx, ctx, initial, requests)
 	if err != nil {
 		return nil, err
 	}
 	manager.installGeneration(generation)
-	// 节点的初始实例是惰性的，不能由 AUTO_START 直接启动（认领之后另装配真实实例）
-	if cfg.AutoStart && setup.mode != clusterNode {
+	if setup.mode == clusterNode {
+		// 惰性实例关闭时不写认证文件状态记录（D7）：它的编号不再是最新的，关闭时只删除已有的记录（auth-files.json 已暂存为 .cluster-hold）
+		authFileStampsOwner.Add(1)
+	} else if cfg.AutoStart {
+		// 节点的初始实例是惰性的，不能由 AUTO_START 直接启动（认领之后另装配真实实例）；集群模式关闭与主控照常记下
 		manager.mu.Lock()
 		manager.boot = &bootGeneration{generation: generation, config: cfg}
 		manager.mu.Unlock()
@@ -278,8 +291,12 @@ func (manager *runtimeManager) startService(ctx context.Context, user bool) (api
 	return manager.startServiceWith(ctx, user, false)
 }
 
-// startServiceWith 为 startService 的实现；adoptBoot 只由 autoStartService 传真（见 boot_start.go）
+// startServiceWith 为 startService 的实现；adoptBoot 只由 autoStartService 传真（见 boot_start.go）。节点认领之前先由启动闸门拒绝
+// （409，在设置“期望运行”之前：监督器只看 intent.running，不会每隔几秒重试一次注定失败的启动）
 func (manager *runtimeManager) startServiceWith(ctx context.Context, user, adoptBoot bool) (api.AdminStatus, error) {
+	if err := manager.cluster.startGate(); err != nil {
+		return api.AdminStatus{}, err
+	}
 	if user {
 		manager.intent.running.Store(true)
 	}
@@ -586,8 +603,12 @@ func (manager *runtimeManager) CooldownsVersioned(ctx context.Context) ([]api.Ad
 	return adminCooldownsVersioned(ctx, manager.requests, manager.Cooldowns)
 }
 
-// CreateAccount 在当前生成服务创建账户；主控随后唤醒登记协程（不论成败：登记按账户池对照，载入了的就登记）
+// CreateAccount 在当前生成服务创建账户；主控随后唤醒登记协程（不论成败：登记按账户池对照，载入了的就登记）。节点上回 409
+// （账户由主控分配，见 clusterRuntime.nodeManaged），导入与删除同样
 func (manager *runtimeManager) CreateAccount(ctx context.Context, input api.AccountCreateInput) (api.AdminAccount, error) {
+	if err := manager.cluster.nodeManaged(); err != nil {
+		return api.AdminAccount{}, err
+	}
 	account, err := manager.generation().admin.CreateAccount(ctx, input)
 	manager.cluster.kickController()
 	return account, err
@@ -600,6 +621,9 @@ func (manager *runtimeManager) ChromeImportProfiles(ctx context.Context) ([]api.
 
 // ImportChromeAccounts 在当前生成服务批量导入 Chrome 账号；主控随后唤醒登记协程（同 CreateAccount）
 func (manager *runtimeManager) ImportChromeAccounts(ctx context.Context, input api.ChromeImportInput) (api.ChromeImportResult, error) {
+	if err := manager.cluster.nodeManaged(); err != nil {
+		return api.ChromeImportResult{}, err
+	}
 	result, err := manager.generation().admin.ImportChromeAccounts(ctx, input)
 	manager.cluster.kickController()
 	return result, err
@@ -621,6 +645,9 @@ func (manager *runtimeManager) EnableAccounts(ctx context.Context, input api.Bul
 
 // DeleteAccounts 在当前生成服务批量删除账户；生成服务停止时管理端照常删除（与单个删除、批量启用一致）
 func (manager *runtimeManager) DeleteAccounts(ctx context.Context, input api.BulkDeleteInput) (api.BulkDeleteResult, error) {
+	if err := manager.cluster.nodeManaged(); err != nil {
+		return api.BulkDeleteResult{}, err
+	}
 	admin, ok := manager.generation().admin.(bulkAccountDeleter)
 	if !ok {
 		return api.BulkDeleteResult{}, fmt.Errorf("批量删除尚未就绪")
@@ -628,8 +655,11 @@ func (manager *runtimeManager) DeleteAccounts(ctx context.Context, input api.Bul
 	return admin.DeleteAccounts(ctx, input)
 }
 
-// DeleteAccount 在当前生成服务删除账户
+// DeleteAccount 在当前生成服务删除账户（节点上回 409）
 func (manager *runtimeManager) DeleteAccount(ctx context.Context, id string) error {
+	if err := manager.cluster.nodeManaged(); err != nil {
+		return err
+	}
 	return manager.generation().admin.DeleteAccount(ctx, id)
 }
 
