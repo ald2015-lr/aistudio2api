@@ -113,6 +113,24 @@ type clusterNodeRuntime struct {
 		mu sync.Mutex
 		at time.Time
 	}
+
+	// 以下为 C3（见 cluster_node_settings.go 与 cluster_renice_linux.go）
+	// appDir 为程序目录（.env 所在目录，绝对路径）：状态里的磁盘可用空间按它所在的文件系统
+	appDir string
+	// camoufoxDirs 为认 Camoufox 进程的目录（clusterCamoufoxDirs）：状态里的进程数与调整优先级的对象
+	camoufoxDirs []string
+	// nice 为已应用的浏览器 nice 加 1：0 为还没收到 node-settings（状态里不写，不调整；零值即没收到）
+	nice atomic.Int32
+	// niceKick 容量 1：收到 node-settings 时让调整优先级的协程立即扫一遍（nil 时不唤醒，只等周期）
+	niceKick chan struct{}
+	// cpu 为状态里的机器指标与两次采样之间的 CPU 占用
+	cpu clusterCPUSampler
+	// procRoot 与 setpriority 只给测试替换：/proc 的位置（空为 /proc）与设置一个线程的 nice（nil 为 syscall.Setpriority）
+	procRoot    string
+	setpriority func(tid, nice int) error
+	// reniceWarned 为已经写过 L51 的错误文案（每种错误每个进程只写一次），由 reniceMu 保护
+	reniceMu     sync.Mutex
+	reniceWarned map[string]struct{}
 }
 
 // prepareClusterNode 为判定为节点时的启动准备（prepareClusterStartup 在装配初始生成服务之前调用，所有节点状态都走这里，进程不因节点的
@@ -129,9 +147,11 @@ func prepareClusterNode(dir string, decision clusterDecision, now func() time.Ti
 	if err != nil {
 		absolute = filepath.Clean(dir)
 	}
+	appDir := filepath.Dir(filepath.Dir(absolute))
 	node := &clusterNodeRuntime{
 		identity: decision.identity, inert: decision.inert,
 		dir: absolute, emptyAuth: filepath.Join(absolute, clusterEmptyAuthDir), realAuth: decision.authRoot, now: now, started: now(),
+		appDir: appDir, camoufoxDirs: clusterCamoufoxDirs(appDir), niceKick: make(chan struct{}, 1),
 	}
 	warnings := slices.Clone(decision.warnings)
 	ready := true
@@ -342,7 +362,8 @@ func (node *clusterNodeRuntime) warnTokenRejected(remote string) {
 }
 
 // startNode 为节点启动（startCluster 写完判定的提示之后调用）：可认领的写 L1；管理监听不在回环地址时写 L10；有内核时清理一次并启动每天
-// 一次的清理（随 lifecycle 结束）
+// 一次的清理（随 lifecycle 结束）；不论哪种状态都启动调整浏览器优先级的协程（随 lifecycle 结束；收到 node-settings 之前什么也不做，
+// 见 reniceLoop）
 func (node *clusterNodeRuntime) startNode(lifecycle context.Context, listenAddr string) {
 	if node.inert == clusterInertUnclaimed && node.kernel != nil {
 		node.logLine("INFO", clusterLogNodeWaiting(node.identity.NodeID))
@@ -351,6 +372,7 @@ func (node *clusterNodeRuntime) startNode(lifecycle context.Context, listenAddr 
 		node.logLine("WARN", clusterLogNodeListenNotLoopback(listenAddr))
 	}
 	node.startPruning(lifecycle)
+	go node.reniceLoop(lifecycle)
 }
 
 // nodeKeysChanged 判断节点上的管理页保存是否改了由主控管理的配置（监听地址、公开 API 密钥、账户目录）：按 .env 读出的值比较（GET

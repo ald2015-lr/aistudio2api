@@ -19,6 +19,9 @@ type Config struct {
 	AdminPassword string
 	// AdminToken 为管理令牌：控制面请求必须携带（或通过 ADMIN_PASSWORD 认证）
 	AdminToken string
+	// AdminCookieName 为管理页登录 Cookie 的名字：空为 AdminTokenCookie（集群模式关闭与主控，与加入多服务器之前相同）；多服务器的节点为
+	// aistudio2api_admin_<节点 ID>，与主控的登录 Cookie 分开（见 AdminPageMiddlewareNamed）
+	AdminCookieName string
 	// Stopping 在服务开始优雅退出时关闭；管理页实时事件流据此主动结束，不拖住退出等待
 	Stopping <-chan struct{}
 	// TraceDir 为 /trace/ 排查路由写记录的目录，空值为 logs/trace
@@ -147,7 +150,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 		controlHandler = clusterControl(config.Cluster, control)
 	}
 	// 先拒绝跨站请求，再校验令牌或密码：浏览器对跨站请求也会自动附带缓存的 Basic 凭据，不能让它们计入密码失败次数
-	root.Handle("/api/", sameOriginMiddleware(adminAccessMiddleware(config.AdminPassword, config.AdminToken, controlPlaneMiddleware(controlHandler))))
+	root.Handle("/api/", sameOriginMiddleware(adminAccessMiddleware(config.AdminPassword, config.AdminToken, config.AdminCookieName, controlPlaneMiddleware(controlHandler))))
 	return root
 }
 

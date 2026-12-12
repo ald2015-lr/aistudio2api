@@ -209,3 +209,20 @@ func clusterLogNodeTokenRejected(remote string) string {
 func clusterLogAuthFileHoldFailed(reason string) string {
 	return "集群节点：认证文件状态记录暂存失败，这次启动不对照停服期间重新上传的认证文件 | 错误=" + reason
 }
+
+// clusterLogNodeNiceUpdated 为 L50：节点内部接口 node-settings 改了浏览器的 nice（nice 为新值，0 到 19；与原来相同时不写）
+func clusterLogNodeNiceUpdated(nice int) string {
+	return fmt.Sprintf("集群节点：浏览器优先级已更新 | nice=%d", nice)
+}
+
+// clusterLogNodeReniceFailed 为 L51：一轮调整浏览器优先级有线程没调成。processes 为其中有线程没调成的 Camoufox 进程数（读不出进程列表时
+// 为 0），reason 为第一个错误（不带进程号、线程号与绝对路径）；同一个错误每个进程只写一次
+func clusterLogNodeReniceFailed(processes int, reason string) string {
+	return fmt.Sprintf("集群节点：调整浏览器优先级失败 | 进程=%d | 错误=%s", processes, reason)
+}
+
+// clusterLogNodeLoginHint 为 L54：节点模式下管理监听就绪时的登录提示，替代带令牌的登录地址那一行（令牌只在主控的服务器页显示，D60）；
+// tokenPath 为 .admin-token 的位置（与集群模式关闭时那一行写的相同）
+func clusterLogNodeLoginHint(tokenPath string) string {
+	return "管理页面登录地址：在主控的服务器页用“显示直连管理地址”获取（令牌保存在 " + tokenPath + "）"
+}

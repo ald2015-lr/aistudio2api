@@ -149,13 +149,22 @@ const (
 	adminTokenCookieMaxAge = 400 * 24 * 60 * 60
 )
 
-// hasAdminToken 判断请求是否携带正确的管理令牌（请求头或 Cookie）
-func hasAdminToken(r *http.Request, token string) bool {
+// adminCookieName 返回登录 Cookie 的名字：name 为空时为 AdminTokenCookie（集群模式关闭与主控），多服务器的节点为
+// aistudio2api_admin_<节点 ID>（见 Config.AdminCookieName）
+func adminCookieName(name string) string {
+	if name == "" {
+		return AdminTokenCookie
+	}
+	return name
+}
+
+// hasAdminToken 判断请求是否携带正确的管理令牌（请求头或名为 name 的 Cookie，name 为空时为 AdminTokenCookie）
+func hasAdminToken(r *http.Request, token, name string) bool {
 	if token == "" {
 		return false
 	}
 	candidates := []string{strings.TrimSpace(r.Header.Get(adminTokenHeader))}
-	if cookie, err := r.Cookie(AdminTokenCookie); err == nil {
+	if cookie, err := r.Cookie(adminCookieName(name)); err == nil {
 		candidates = append(candidates, cookie.Value)
 	}
 	for _, candidate := range candidates {
@@ -170,10 +179,10 @@ func hasAdminToken(r *http.Request, token string) bool {
 //
 // 携带管理令牌的请求放行；设置 ADMIN_PASSWORD 时也可以用 HTTP Basic 认证。
 // 回环来源不再无条件放行：反向代理（例如默认配置的 nginx proxy_pass）转发的外网请求来源同样是本机，
-// 且不一定带转发头，按来源判断会把这些请求当作本机请求
-func adminAccessMiddleware(password string, token string, next http.Handler) http.Handler {
+// 且不一定带转发头，按来源判断会把这些请求当作本机请求。name 为登录 Cookie 的名字（空为 AdminTokenCookie，见 Config.AdminCookieName）
+func adminAccessMiddleware(password string, token string, name string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if hasAdminToken(r, token) {
+		if hasAdminToken(r, token, name) {
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -191,13 +200,20 @@ func adminAccessMiddleware(password string, token string, next http.Handler) htt
 // AdminPageMiddleware 管理页面静态资源的访问控制
 //
 // 带正确 admin_token 参数的请求写入登录 Cookie 后跳转到去掉参数的地址；携带令牌的请求直接放行；
-// 设置 ADMIN_PASSWORD 时浏览器弹出登录框，认证后同源的 /api/ 请求与事件流自动携带凭据
+// 设置 ADMIN_PASSWORD 时浏览器弹出登录框，认证后同源的 /api/ 请求与事件流自动携带凭据。登录 Cookie 名为 AdminTokenCookie
 func AdminPageMiddleware(password string, token string, next http.Handler) http.Handler {
+	return AdminPageMiddlewareNamed("", password, token, next)
+}
+
+// AdminPageMiddlewareNamed 与 AdminPageMiddleware 相同，登录 Cookie 名为 name（空为 AdminTokenCookie）：多服务器的节点用
+// aistudio2api_admin_<节点 ID>，浏览器在同一主机名上也不会把主控的登录 Cookie 与节点的混在一起（Cookie 不按端口区分）
+func AdminPageMiddlewareNamed(name string, password string, token string, next http.Handler) http.Handler {
+	cookieName := adminCookieName(name)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if value := r.URL.Query().Get(adminTokenQuery); value != "" && token != "" &&
 			subtle.ConstantTimeCompare([]byte(strings.TrimSpace(value)), []byte(token)) == 1 {
 			http.SetCookie(w, &http.Cookie{
-				Name: AdminTokenCookie, Value: token, Path: "/", MaxAge: adminTokenCookieMaxAge,
+				Name: cookieName, Value: token, Path: "/", MaxAge: adminTokenCookieMaxAge,
 				HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil,
 			})
 			target := *r.URL
@@ -207,7 +223,7 @@ func AdminPageMiddleware(password string, token string, next http.Handler) http.
 			http.Redirect(w, r, target.RequestURI(), http.StatusSeeOther)
 			return
 		}
-		if hasAdminToken(r, token) {
+		if hasAdminToken(r, token, name) {
 			next.ServeHTTP(w, r)
 			return
 		}

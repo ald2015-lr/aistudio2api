@@ -21,7 +21,8 @@ import (
 //   - 静态固定分配下只有本机可以新分配的端口参与分配（fixedPortsLocked、新账户登录、导入与登录 adopt、对齐、重新平均分配、换 IP、
 //     坏 IP 自动换的目标与半数门槛）；固定端口不归本机（不在 owned ∪ releasing）的账户按 not_owned 暂停使用（不换端口、不走默认
 //     代理），本机一个可分配的端口都没有时不写端口 0、不 panic；
-//   - 坏 IP 自动换与手动换 IP 新停用的端口、自动换的搬动记下来，由 takeClusterPortReport 取走上报主控（C2 起）；
+//   - 坏 IP 自动换与手动换 IP 新停用的端口、自动换的搬动记下来（各带一个递增的序号，C3），节点状态查询经 clusterPortReportView 照读、
+//     主控确认收到之后由 ackClusterPortReport 删掉（D14；takeClusterPortReport 为取走并清空，C1 的测试用）；
 //   - 非固定的静态 IP 池按端口独占挑端口（pickFreeLocked、pickSharedLocked、defaultPortLocked），不经固定表，集群模式不支持
 //     （见 clusterEgressFormOf，N13）；动态 IP 的会话按账户、与端口无关，随账户包迁移（见 exportAccountEgress）。
 //
@@ -56,19 +57,23 @@ var (
 type proxyPoolCluster struct {
 	owned       map[int]struct{}      // 本机拥有、可以新分配的端口（含备用端口）
 	releasing   map[int]struct{}      // 正在迁出：已有条目照常使用，不再新分配
-	excludedNew []clusterExcludedPort // 上次上报之后新停用的端口
-	autoMoves   []clusterAutoMove     // 上次上报之后坏 IP 自动换的搬动
+	excludedNew []clusterExcludedPort // 主控还没有确认收到的新停用的端口（序号递增）
+	autoMoves   []clusterAutoMove     // 主控还没有确认收到的坏 IP 自动换的搬动（序号递增）
+	// reportSeq 为最近记下的一条端口变化的序号（新停用的端口与自动换的搬动共用，从 1 起递增；换端口归属时沿用，C3 的确认收到，D14）
+	reportSeq uint64
 }
 
-// clusterExcludedPort 为一个新停用的端口：Auto 为坏 IP 自动换停用的（否则为管理员手动换 IP）
+// clusterExcludedPort 为一个新停用的端口：Auto 为坏 IP 自动换停用的（否则为管理员手动换 IP），Seq 为它的序号（C3）
 type clusterExcludedPort struct {
+	Seq  uint64    `json:"seq"`
 	Port int       `json:"port"`
 	At   time.Time `json:"at"`
 	Auto bool      `json:"auto,omitempty"`
 }
 
-// clusterAutoMove 为坏 IP 自动换的一次搬动：账户从端口 From 挪到 To
+// clusterAutoMove 为坏 IP 自动换的一次搬动：账户从端口 From 挪到 To，Seq 为它的序号（C3）
 type clusterAutoMove struct {
+	Seq     uint64    `json:"seq"`
 	Account string    `json:"account"`
 	From    int       `json:"from"`
 	To      int       `json:"to"`
@@ -147,7 +152,7 @@ func (pool *proxyPool) setClusterPorts(owned []int) {
 			next.owned[port] = struct{}{}
 		}
 		if previous != nil {
-			next.excludedNew, next.autoMoves = previous.excludedNew, previous.autoMoves
+			next.excludedNew, next.autoMoves, next.reportSeq = previous.excludedNew, previous.autoMoves, previous.reportSeq
 			for port := range previous.releasing {
 				if _, regained := next.owned[port]; !regained && pool.fixedLoadLocked(port) > 0 {
 					next.releasing[port] = struct{}{}
@@ -254,7 +259,7 @@ func (cluster *proxyPoolCluster) clone() *proxyPoolCluster {
 	}
 	copied := &proxyPoolCluster{
 		owned: make(map[int]struct{}, len(cluster.owned)), releasing: make(map[int]struct{}, len(cluster.releasing)),
-		excludedNew: cluster.excludedNew, autoMoves: cluster.autoMoves,
+		excludedNew: cluster.excludedNew, autoMoves: cluster.autoMoves, reportSeq: cluster.reportSeq,
 	}
 	for port := range cluster.owned {
 		copied.owned[port] = struct{}{}
@@ -310,25 +315,28 @@ func (pool *proxyPool) clusterPortsChangedLocked(previous *proxyPoolCluster, now
 	return append(logs, pool.takeFixedLogsLocked()...)
 }
 
-// noteClusterExcludedLocked 记下一个新停用的端口（坏 IP 自动换或手动换 IP），下次上报时取走；没有启用集群时什么也不做
+// noteClusterExcludedLocked 记下一个新停用的端口（坏 IP 自动换或手动换 IP，带下一个序号），等主控确认收到之后删掉；没有启用集群时
+// 什么也不做
 func (pool *proxyPool) noteClusterExcludedLocked(port int, now time.Time, auto bool) {
 	cluster := pool.cluster
 	if cluster == nil {
 		return
 	}
-	cluster.excludedNew = append(cluster.excludedNew, clusterExcludedPort{Port: port, At: now.UTC(), Auto: auto})
+	cluster.reportSeq++
+	cluster.excludedNew = append(cluster.excludedNew, clusterExcludedPort{Seq: cluster.reportSeq, Port: port, At: now.UTC(), Auto: auto})
 	if extra := len(cluster.excludedNew) - clusterReportLimit; extra > 0 {
 		cluster.excludedNew = slices.Delete(cluster.excludedNew, 0, extra)
 	}
 }
 
-// noteClusterAutoMoveLocked 记下坏 IP 自动换的一次搬动，下次上报时取走；没有启用集群时什么也不做
+// noteClusterAutoMoveLocked 记下坏 IP 自动换的一次搬动（带下一个序号），等主控确认收到之后删掉；没有启用集群时什么也不做
 func (pool *proxyPool) noteClusterAutoMoveLocked(accountID string, from, to int, now time.Time) {
 	cluster := pool.cluster
 	if cluster == nil {
 		return
 	}
-	cluster.autoMoves = append(cluster.autoMoves, clusterAutoMove{Account: accountID, From: from, To: to, At: now.UTC()})
+	cluster.reportSeq++
+	cluster.autoMoves = append(cluster.autoMoves, clusterAutoMove{Seq: cluster.reportSeq, Account: accountID, From: from, To: to, At: now.UTC()})
 	if extra := len(cluster.autoMoves) - clusterReportLimit; extra > 0 {
 		cluster.autoMoves = slices.Delete(cluster.autoMoves, 0, extra)
 	}
@@ -352,8 +360,9 @@ func (pool *proxyPool) takeClusterPortReport() clusterPortReport {
 	return report
 }
 
-// clusterPortCounts 返回本机拥有与迁出中的端口（升序）与其中各端口的固定账户数（节点状态查询，C2 起）：与 takeClusterPortReport 相同，
-// 但不取走、不带新停用的端口与自动换的搬动（那两项要主控确认收到之后才能清空，C3）。没有启用集群时为零值。只读。方法对 nil 安全
+// clusterPortCounts 返回本机拥有与迁出中的端口（升序）与其中各端口的固定账户数（C2 的节点状态查询；C3 起状态查询用
+// clusterPortReportView）：与 takeClusterPortReport 相同，但不取走、不带新停用的端口与自动换的搬动。没有启用集群时为零值。只读。
+// 方法对 nil 安全
 func (pool *proxyPool) clusterPortCounts() clusterPortReport {
 	if pool == nil {
 		return clusterPortReport{}
@@ -366,8 +375,57 @@ func (pool *proxyPool) clusterPortCounts() clusterPortReport {
 	return pool.clusterPortCountsLocked()
 }
 
-// clusterPortCountsLocked 为 takeClusterPortReport 与 clusterPortCounts 共用的部分：Owned、Releasing（升序）与 Counts；调用方持有 pool.mu，
-// pool.cluster 不为 nil
+// clusterPortReportView 与 clusterPortCounts 相同，另带主控还没有确认收到的新停用的端口与自动换的搬动（各自带序号，副本）与其中最大的
+// 序号（没有时为 0）；不清空（C3 的节点状态查询，D14）。没有启用集群时为零值。只读。方法对 nil 安全
+func (pool *proxyPool) clusterPortReportView() (report clusterPortReport, seq uint64) {
+	if pool == nil {
+		return clusterPortReport{}, 0
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	cluster := pool.cluster
+	if cluster == nil {
+		return clusterPortReport{}, 0
+	}
+	report = pool.clusterPortCountsLocked()
+	report.ExcludedNew, report.AutoMoves = slices.Clone(cluster.excludedNew), slices.Clone(cluster.autoMoves)
+	if count := len(report.ExcludedNew); count > 0 {
+		seq = report.ExcludedNew[count-1].Seq
+	}
+	if count := len(report.AutoMoves); count > 0 {
+		seq = max(seq, report.AutoMoves[count-1].Seq)
+	}
+	return report, seq
+}
+
+// ackClusterPortReport 删掉序号不大于 seq 的新停用的端口与自动换的搬动（主控已经记下，见 cluster.StatusRequest.AckSeq）；seq 为 0 或没有
+// 启用集群时什么也不做。方法对 nil 安全
+func (pool *proxyPool) ackClusterPortReport(seq uint64) {
+	if pool == nil || seq == 0 {
+		return
+	}
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	cluster := pool.cluster
+	if cluster == nil {
+		return
+	}
+	cluster.excludedNew = clusterReportAfter(cluster.excludedNew, seq, func(entry clusterExcludedPort) uint64 { return entry.Seq })
+	cluster.autoMoves = clusterReportAfter(cluster.autoMoves, seq, func(entry clusterAutoMove) uint64 { return entry.Seq })
+}
+
+// clusterReportAfter 返回 entries（按序号升序）里序号大于 seq 的那些：新切片（与原来的不共用底层数组：端口归属变化时复制的集合仍共用
+// 旧的列表），一条都不剩时为 nil
+func clusterReportAfter[T any](entries []T, seq uint64, seqOf func(T) uint64) []T {
+	index := slices.IndexFunc(entries, func(entry T) bool { return seqOf(entry) > seq })
+	if index < 0 {
+		return nil
+	}
+	return slices.Clone(entries[index:])
+}
+
+// clusterPortCountsLocked 为 takeClusterPortReport、clusterPortCounts 与 clusterPortReportView 共用的部分：Owned、Releasing（升序）与
+// Counts；调用方持有 pool.mu，pool.cluster 不为 nil
 func (pool *proxyPool) clusterPortCountsLocked() clusterPortReport {
 	cluster := pool.cluster
 	report := clusterPortReport{Counts: make(map[int]int, len(cluster.owned)+len(cluster.releasing))}

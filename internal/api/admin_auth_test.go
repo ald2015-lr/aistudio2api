@@ -26,7 +26,7 @@ func localRequest(target string) *http.Request {
 
 // TestAdminAccessRequiresToken 控制面不再按回环来源放行，必须携带管理令牌
 func TestAdminAccessRequiresToken(t *testing.T) {
-	handler := adminAccessMiddleware("", testAdminToken, okHandler())
+	handler := adminAccessMiddleware("", testAdminToken, "", okHandler())
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, localRequest("/api/status"))
 	if recorder.Code != http.StatusUnauthorized {
@@ -60,7 +60,7 @@ func TestAdminAccessRequiresToken(t *testing.T) {
 
 // TestAdminAccessPasswordStillWorks 设置 ADMIN_PASSWORD 时仍可用 HTTP Basic 认证
 func TestAdminAccessPasswordStillWorks(t *testing.T) {
-	handler := adminAccessMiddleware("secret-password", testAdminToken, okHandler())
+	handler := adminAccessMiddleware("secret-password", testAdminToken, "", okHandler())
 	request := httptest.NewRequest(http.MethodGet, "/api/status", nil)
 	request.RemoteAddr = "203.0.113.9:40000"
 	request.SetBasicAuth("any", "secret-password")

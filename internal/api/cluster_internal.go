@@ -20,20 +20,28 @@ type ClusterNodeService interface {
 	ClusterClaim(ctx context.Context, claim cluster.Claim) (cluster.ClaimResult, error)
 }
 
+// ClusterNodeSettingsService 为节点内部接口 node-settings（C3）：ClusterNodeService 的实现另外实现它时才有这个路由
+type ClusterNodeSettingsService interface {
+	// ClusterNodeSettings 记下主控下发的节点设置（浏览器 nice），返回此刻生效的值；校验不过时返回 400 invalid_request 的错误
+	ClusterNodeSettings(ctx context.Context, settings cluster.NodeSettings) (cluster.NodeSettingsResult, error)
+}
+
 const (
 	// clusterInternalPrefix 为节点内部接口的路径前缀
 	clusterInternalPrefix = "/internal/cluster/v1/"
 	// ClusterTokenHeader 为节点内部接口带节点令牌的请求头
 	ClusterTokenHeader = "X-Cluster-Token"
-	// clusterStatusBodyLimit 与 clusterClaimBodyLimit 为 status、claim 请求正文的上限
-	clusterStatusBodyLimit = 64 << 10
-	clusterClaimBodyLimit  = 16 << 20
+	// clusterStatusBodyLimit、clusterClaimBodyLimit 与 clusterNodeSettingsBodyLimit 为 status、claim、node-settings 请求正文的上限
+	clusterStatusBodyLimit       = 64 << 10
+	clusterClaimBodyLimit        = 16 << 20
+	clusterNodeSettingsBodyLimit = 64 << 10
 )
 
 // ClusterInternalHandler 返回节点内部接口的处理器：每个请求先看来源必须是回环地址（RemoteAddr：节点只经本机隧道被主控访问，纵深防御；
 // 不是时 403 cluster_loopback_only，不看令牌），再按常数时间比较 X-Cluster-Token 与 token()（没有、不符或节点没有令牌时 401
 // cluster_token_invalid，并以来源 IP 调用 rejected：节点限频写日志），然后路由：GET 与 POST status（POST 正文可选，64 KiB 以内）、
-// POST claim（16 MiB 以内）；其余路径与方法 404 not_found，正文过大 413 request_too_large，不是 JSON 400 invalid_request。错误一律为
+// POST claim（16 MiB 以内）、POST node-settings（C3，64 KiB 以内，正文必填；service 实现 ClusterNodeSettingsService 时才有，否则与
+// 其余路径一样）；其余路径与方法 404 not_found，正文过大 413 request_too_large，不是 JSON 400 invalid_request。错误一律为
 // {"error":{"code","message"}}（管理接口的约定，中文文案），状态码与代码取错误的 HTTPStatus、ErrorCode（没有时 500 internal），
 // 文案为错误本身（节点的错误不带绝对路径与令牌），令牌从不回显。每个响应都带 Cache-Control: no-store。不写访问日志
 func ClusterInternalHandler(service ClusterNodeService, token func() string, rejected func(remote string)) http.Handler {
@@ -69,10 +77,28 @@ func ClusterInternalHandler(service ClusterNodeService, token func() string, rej
 			}
 			result, err := service.ClusterClaim(r.Context(), claim)
 			writeClusterInternalResult(w, result, err)
+		case r.URL.Path == clusterInternalPrefix+"node-settings" && r.Method == http.MethodPost:
+			serveClusterNodeSettings(w, r, service)
 		default:
 			writeAdminError(w, http.StatusNotFound, "not_found", "集群：没有这个节点内部接口")
 		}
 	})
+}
+
+// serveClusterNodeSettings 处理 POST node-settings（令牌已校验）：service 没有实现 ClusterNodeSettingsService 时 404 not_found（与没有
+// 这个路由相同）；正文必填，64 KiB 以内
+func serveClusterNodeSettings(w http.ResponseWriter, r *http.Request, service ClusterNodeService) {
+	settingsService, ok := service.(ClusterNodeSettingsService)
+	if !ok {
+		writeAdminError(w, http.StatusNotFound, "not_found", "集群：没有这个节点内部接口")
+		return
+	}
+	var settings cluster.NodeSettings
+	if !readClusterInternalBody(w, r, clusterNodeSettingsBodyLimit, "64 KiB", false, &settings) {
+		return
+	}
+	result, err := settingsService.ClusterNodeSettings(r.Context(), settings)
+	writeClusterInternalResult(w, result, err)
 }
 
 // readClusterInternalBody 读请求正文（不超过 limit 字节，shown 为错误里写的上限）并解析进 target（不认识的字段忽略）：超过上限 413
