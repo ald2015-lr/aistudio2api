@@ -244,7 +244,7 @@ func continuationWaitMessage(progress aistudio.ContinuationProgress) string {
 }
 
 // recoveryResultMessage 返回抗截断最终结果的日志级别与一行请求日志（docs/anti-truncation.md 3.17 第 6 条）：发过救援轮时写已救回、未救回或救援轮被拦截；
-// 没有发救援轮、因某个原因不续写时写“不续写：<原因>”；只有延长轮、没有特别原因时不写
+// 没有发救援轮、因某个原因不续写时，以及标记核对之后仍缺标记（按 stop 结束）时写“不续写：<原因>”；只有延长轮、没有特别原因时不写
 func recoveryResultMessage(progress aistudio.ContinuationProgress) (string, string) {
 	reasons := strings.Join(progress.Triggers, ",")
 	if reasons == "" {
@@ -265,6 +265,9 @@ func recoveryResultMessage(progress aistudio.ContinuationProgress) (string, stri
 		if progress.Stop == "" {
 			return "", ""
 		}
+		return "INFO", "抗截断 | 不续写：" + progress.Stop
+	case progress.Result == "recovered" && progress.Stop != "":
+		// 发过救援轮、按上游结束而另有不续写的原因（标记核对之后仍缺结束标记，按 stop 结束）
 		return "INFO", "抗截断 | 不续写：" + progress.Stop
 	case progress.Result == "recovered":
 		return "INFO", fmt.Sprintf("抗截断 | 已救回 | 轮数=%d | 原因=%s | 最终结束原因=%s", progress.Round, reasons, progress.Finish)

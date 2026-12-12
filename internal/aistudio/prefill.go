@@ -53,6 +53,14 @@ const ContinuationPrompt = "Your previous message was cut off before it was fini
 	"that whole word again; if it stops in the middle of a sentence, list, table, code block or markup tag, complete that first. " +
 	"Keep the same language, point of view, tone and formatting."
 
+// MarkerCheckPrompt 为抗截断的标记核对轮补在最后的用户消息（docs/anti-truncation.md 3.8.3，原文不改）：上一轮以 stop 结束却缺结束标记
+// （判定表第 2 行）时请模型确认：已经写完就只回 [[END]]，否则从断开处接着写、写完时单独一行写 [[END]]。核对轮一律补用户消息（原生预填充
+// 名单内的模型也补：原样以模型轮结尾时模型会直接往下写）
+const MarkerCheckPrompt = "Your previous message ended without the completion marker [[END]]. If that message was already complete, reply with " +
+	"only [[END]] and nothing else. Otherwise continue it from the exact point where it stops: output only the text that comes next, " +
+	"without repeating, summarizing or restarting anything, without any preamble, and in the same language and formatting; end with " +
+	"[[END]] on its own line when the whole reply is finished."
+
 // prefillRejectionTTL 为名单内模型被上游拒绝原生续写后，同模型同通道直接补用户消息的时长
 const prefillRejectionTTL = time.Hour
 

@@ -20,7 +20,11 @@ import (
 //  5. 补空格（只在补用户消息方式下）：规则 1–4 都没命中，已输出正文以 ASCII 字母结尾、新一轮以 ASCII 字母开头且开头没有空白、
 //     已输出正文不在未闭合的代码栅栏内时，在两者之间补一个空格
 //
-// 另做前言观测（只记，不删）：新一轮开头第一行不超过 40 个字、以冒号或换行结尾、以常见致意词开头。不用模糊匹配：宁可偶尔留下几个字的重复
+// 另做前言观测（只记，不删）：新一轮开头第一行不超过 40 个字、以冒号或换行结尾、以常见致意词开头。不用模糊匹配：宁可偶尔留下几个字的重复。
+//
+// 这一轮加了结束标记时，接缝处理在结束标记过滤之前（过滤器看到的正是客户端收到的正文）：比对时不看扣住部分结尾独占一行的标记（连同它前后的空白，
+// 见 splitEndMarker），处理后原样接回去交给过滤器。短的一轮整轮扣在接缝里，结尾的标记不能被当成开头的残句、重叠或前言的一部分（上一段停在
+// 写到一半的标记上、核对轮只回了标记，或续写轮只写一行就以标记结尾）
 
 const (
 	// seamRewriteBytes 为“从头重写”比对的回复开头字节数上限，seamRewriteMin 为最少字节数
@@ -53,9 +57,10 @@ type seamGuard struct {
 	whole bool
 	// head 为本条回复的开头（去掉开头空白，最多 seamRewriteBytes 字节）；不到 seamRewriteMin 字节时不判断从头重写
 	head string
-	// prompt 为补用户消息方式（规则 3、5 只在这种方式下）；fenced 为已输出正文停在未闭合的代码栅栏内（规则 5 不补）
-	prompt, fenced bool
-	pending        strings.Builder
+	// prompt 为补用户消息方式（规则 3、5 只在这种方式下）；fenced 为已输出正文停在未闭合的代码栅栏内（规则 5 不补）；marker 为这一轮加了
+	// 结束标记（比对时不看结尾的标记）
+	prompt, fenced, marker bool
+	pending                strings.Builder
 	// held 为最后一个被扣住的正文事件（放行时沿用它的模型名与累计正文数）
 	held   Event
 	active bool
@@ -66,9 +71,9 @@ type seamGuard struct {
 	rewrite, preamble bool
 }
 
-// newSeamGuard 以已输出正文 text 建立接缝处理：prompt 为补用户消息方式。text 为空时不扣住
-func newSeamGuard(text string, prompt bool) *seamGuard {
-	seam := &seamGuard{tail: text, whole: len(text) <= seamWindow, prompt: prompt, active: text != ""}
+// newSeamGuard 以已输出正文 text 建立接缝处理：prompt 为补用户消息方式，marker 为这一轮加了结束标记。text 为空时不扣住
+func newSeamGuard(text string, prompt, marker bool) *seamGuard {
+	seam := &seamGuard{tail: text, whole: len(text) <= seamWindow, prompt: prompt, marker: marker, active: text != ""}
 	if !seam.whole {
 		seam.tail = text[len(text)-seamWindow:]
 	}
@@ -106,8 +111,24 @@ func (seam *seamGuard) release() (Event, bool) {
 	return event, true
 }
 
-// apply 对新一轮开头扣住的正文按规则处理，返回放行的正文
+// apply 对新一轮开头扣住的正文按规则处理，返回放行的正文。这一轮加了结束标记时，结尾独占一行的标记不参与比对，处理后原样接在后面
 func (seam *seamGuard) apply(text string) string {
+	if !seam.marker {
+		return seam.rules(text)
+	}
+	body, trailer := splitEndMarker(text)
+	if body == "" {
+		return trailer
+	}
+	body = seam.rules(body)
+	if seam.rewrite {
+		return ""
+	}
+	return body + trailer
+}
+
+// rules 按规则 1→5 处理扣住的正文（不为空），返回放行的正文
+func (seam *seamGuard) rules(text string) string {
 	stripped := strings.TrimLeftFunc(text, unicode.IsSpace)
 	lead := len(text) - len(stripped)
 	seam.preamble = preambleLike(stripped)
@@ -204,29 +225,10 @@ func asciiLetter(value byte) bool {
 	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z'
 }
 
-// fenceOpen 判断 text 停在未闭合的代码栅栏内（``` 或 ~~~ 开头的行，前面最多 3 个空格；闭合栅栏与打开的同一种字符、不短于它）
+// fenceOpen 判断 text 停在未闭合的代码栅栏内（``` 或 ~~~ 开头的行，前面最多 3 个空格；闭合栅栏与打开的同一种字符、不短于它）：规则与结束标记
+// 过滤器共用（见 end_marker.go 的 openFence、nextFence）
 func fenceOpen(text string) bool {
-	open := ""
-	for line := range strings.SplitSeq(text, "\n") {
-		trimmed := strings.TrimLeft(line, " ")
-		if len(line)-len(trimmed) > 3 {
-			continue
-		}
-		marker := ""
-		for _, fence := range []string{"```", "~~~"} {
-			if strings.HasPrefix(trimmed, fence) {
-				marker = trimmed[:len(trimmed)-len(strings.TrimLeft(trimmed, fence[:1]))]
-			}
-		}
-		switch {
-		case marker == "":
-		case open == "":
-			open = marker
-		case marker[0] == open[0] && len(marker) >= len(open) && strings.TrimSpace(trimmed[len(marker):]) == "":
-			open = ""
-		}
-	}
-	return open != ""
+	return openFence(text) != ""
 }
 
 // preambleLike 判断新一轮开头疑似前言：第一行不超过 seamPreambleRunes 个字、以冒号或换行结尾、以常见致意词开头

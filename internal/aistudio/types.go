@@ -316,6 +316,10 @@ type GenerateRequest struct {
 	// 重新生成与救援轮由 Generate、续写循环逐次设置，第一轮与普通请求恒为空；Playground 编码时接在系统指令之后，不改 System 本身
 	// （请求标志、联网判断与之后各轮的请求都按客户端的系统指令）
 	toolHint string
+	// endMarker 为这次发送加了抗截断的结束标记（docs/anti-truncation.md 3.5，见 end_marker.go）：Playground 编码时在系统指令末尾追加标记规则
+	// （接在工具说明之前），续写提示后面接一句写完时单独一行写 [[END]]，续写循环按它给这一轮挂删标记的过滤器；历史补的标记已在 Contents 里。
+	// 只在范围内经 Playground 发送的请求由 Generate 设置，普通请求恒为假
+	endMarker bool
 	// toolContract 为 prepareToolRequest 得出、需要在事件流上核对的工具约束（不需要时为 nil），由 Client.Generate 核对（见 tool_guard.go）
 	toolContract *toolContract
 	// PrefillTail 为历史以模型文字消息结尾、按原生续写原样发送（模型在 NativePrefillModel 名单内，协议层没有补用户消息）：

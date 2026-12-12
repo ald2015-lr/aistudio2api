@@ -333,7 +333,7 @@ func TestPrefillRejectedResendWaitsWindow(t *testing.T) {
 		if summary.text != "再一段又一段" || len(calls) != 5 {
 			t.Fatalf("正文=%q 调用=%d，期望第二个请求只发两次", summary.text, len(calls))
 		}
-		if contents := calls[4].request.Contents; len(contents) != 3 || contents[2].Role != RoleUser || contents[2].Parts[0].Text != ContinuationPrompt {
+		if contents := calls[4].request.Contents; len(contents) != 3 || contents[2].Role != RoleUser || contents[2].Parts[0].Text != markedContinuationPrompt {
 			t.Fatalf("记住拒绝后应直接补用户消息: %+v", contents)
 		}
 		// 与客户端预填充共用 prefill.go 的记忆：按“模型 + 通道”（不分大小写、去掉 models/）保留 prefillRejectionTTL

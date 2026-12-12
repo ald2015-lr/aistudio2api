@@ -64,6 +64,10 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	}
 	wire[3] = config
 	system := request.System
+	if request.endMarker {
+		// 抗截断的结束标记规则（只在范围内经 Playground 发送的请求有，见 end_marker.go）：系统指令末尾另起一段，在工具说明之前
+		system = joinEndMarker(system)
+	}
 	if request.toolHint != "" {
 		// 抗截断的工具说明（只在范围内的重新生成与救援轮有，见 tool_unavailable_hint.go）：系统指令末尾另起一段
 		system = joinToolHints(system, request.toolHint)
@@ -720,6 +724,22 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	interaction := entry.defaults.InteractionStream && !build
 	// 以模型轮原样发送（原生续写）：Interaction 模型与近期在该通道拒绝过的模型改回补用户消息
 	request = applyPrefillMemory(ctx, request, channel, entry.model.ID, interaction)
+	// sameCause 为请求的同因护栏状态（换号的各次尝试与改用其他模型共用，见 same_cause.go）：交出前的工具说明、交出前是否已因
+	// MALFORMED_RESPONSE 重新生成过（判定表第 7a 行）、续写循环的同因计数、核对轮次数与每请求一行的日志都记在它上面
+	sameCause := sameCauseGuardFrom(ctx)
+	// plan 为 long- 请求的续写计划（只在经 Playground 发送时建，按第一次发送的线格式请求算一次，重新生成与改回补用户消息的重发复用，见
+	// newContinuationPlan）：建出计划即在抗截断范围内；建不出时与普通请求完全相同，并报告一次原因。在结束标记注入之前算：只有建出允许续写的
+	// 模拟续写计划（续写循环里才有删标记的过滤器）时才加标记（docs/anti-truncation.md 3.5.1）
+	var plan *longOutputPlan
+	planSkip := ""
+	if !build && !interaction && request.LongOutput {
+		_, planInput := playgroundWireRequest(request, entry)
+		if plan, planSkip = newContinuationPlan(planInput, entry.defaults, entry.model.ID); plan == nil && request.LongOutput {
+			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: planSkip})
+		}
+	}
+	// 结束标记（第二层，见 end_marker.go）：在这里加，重新生成、改回补用户消息与续写各轮都带着同样的注入，reportSentInput 按注入后的内容校准
+	request = applyEndMarker(ctx, request, plan, planSkip, build, interaction, sameCause)
 	reportSentInput(ctx, channel, request)
 	// contract 为需要在事件流上核对的工具约束（见 prepareToolRequest）：Interaction 与 Build 通道照旧经 forward 核对；
 	// Playground 通道在下面的解码循环里核对，必须调用时扣住事件，违约且还没交出事件时同账号重新生成（见 tool_guard.go）
@@ -758,23 +778,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		next.toolHint = toolHint
 		request, wireRequest = playgroundWireRequest(next, entry)
 	}
-	// plan 为 long- 请求的续写计划（只在经 Playground 发送时建，按第一次发送的请求算一次，重新生成与改回补用户消息的重发复用，见
-	// newContinuationPlan）：建出计划即在抗截断范围内；建不出时与普通请求完全相同，并报告一次原因
-	var plan *longOutputPlan
-	if !build {
-		var skip string
-		if plan, skip = newContinuationPlan(wireRequest, entry.defaults, entry.model.ID); plan == nil && request.LongOutput {
-			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: skip})
-		}
-	}
 	// rounds 记录 long- 请求的续写是否已决定发第二轮（见 continuation.go）：之后不再重新生成、不再按原生续写被拒改回补用户消息。
 	// 续写的后续轮次在原始上下文 ctx 上发送：重发的上下文（resendCtx）每次开始发送都重新起算首事件计时，续写各轮不能这样。
 	// 必须调用工具时第一轮的事件先扣住，还没调用就结束的第一轮可能被重新生成放弃（见 longOutputRounds.mayRegenerate）
 	// regenerations 为本请求的重新生成次数（换号重试的各次尝试共用，见 regenerate.go）
 	regenerations := regenerationBudgetFrom(ctx)
-	// sameCause 为请求的同因护栏状态（换号的各次尝试与改用其他模型共用，见 same_cause.go）：交出前的工具说明、交出前是否已因
-	// MALFORMED_RESPONSE 重新生成过（判定表第 7a 行）与续写循环的同因计数都记在它上面
-	sameCause := sameCauseGuardFrom(ctx)
 	rounds := &longOutputRounds{holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause}
 	if plan != nil {
 		// 没开任何工具、提示里却要求联网搜索：写一行说明（每请求最多一行，只记类别；3.14.3）
@@ -837,7 +845,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		results := make(chan tokenCountResult, 1)
 		stopTokenCount = results
 		countRequest := TokenCountRequest{
-			Model: request.Model, System: request.System, Contents: request.Contents, Tools: request.Tools,
+			Model: request.Model, System: systemWithEndMarker(request), Contents: request.Contents, Tools: request.Tools,
 		}
 		// 账户 ID 先取出来：解码 goroutine 改回补用户消息时会整体改写 request
 		accountID := request.AccountID

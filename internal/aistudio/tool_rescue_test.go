@@ -49,10 +49,13 @@ func wireSystem(call longCall) string {
 	return "<absent>"
 }
 
-// hintedSystem 返回系统指令只有工具说明时的线格式写法
+// hintedSystem 返回客户端没有系统指令、加了结束标记的 long- 请求线格式里的系统指令写法：标记规则之后接工具说明（hint 为空时只有标记规则）
 func hintedSystem(hint string) string {
-	return fmt.Sprint(encodeSystemInstruction(hint))
+	return fmt.Sprint(encodeSystemInstruction(joinToolHints(endMarkerInstruction, hint)))
 }
+
+// markerSystem 为客户端没有系统指令、加了结束标记、没有工具说明的 long- 请求线格式里的系统指令写法
+var markerSystem = hintedSystem("")
 
 // TestToolHintFor 工具说明加不加（docs/anti-truncation.md 3.14.1 第 3、4 条）：没开工具时前两段（重新生成另接第二段），带了工具时只在调用了
 // 没声明的工具时加第三段；明确拦截、读不出、MALFORMED_RESPONSE、策略提示帧、输入被拦截与第 16a 行之后一律不加，内容只有原文
@@ -179,20 +182,20 @@ func TestToolHintRescueRounds(t *testing.T) {
 			info: "抗截断 | 已加工具说明 | 原因=上一次 结束说明里的调用 default_api.google_search | 类型=无可用工具"},
 		{name: "代码执行之后断流", first: longStream(written, codeFrame()), calls: 2,
 			system: hintedSystem(toolUnavailableHint), recovery: "recovered:interrupted;hint", info: "原因=上一次 代码执行片段"},
-		{name: "普通断流", first: longStream(written), calls: 2, system: "<absent>", recovery: "recovered:interrupted"},
-		{name: "other 没有迹象", first: longStream(written, longFinishFrame(5, "", 10, 5, 15)), calls: 2, system: "<absent>", recovery: "recovered:other"},
+		{name: "普通断流", first: longStream(written), calls: 2, system: markerSystem, recovery: "recovered:interrupted"},
+		{name: "other 没有迹象", first: longStream(written, longFinishFrame(5, "", 10, 5, 15)), calls: 2, system: markerSystem, recovery: "recovered:other"},
 		// 没开工具又要求联网、只交出了思考就断流（没有完成帧）：按断流原样重发（不降思考），不算想调工具，不加说明
 		{name: "要求联网只交出思考后断流", first: longStream(longTextFrame("想一想", true)), prepare: askSearch, calls: 2,
-			system: "<absent>", recovery: "recovered:interrupted"},
+			system: markerSystem, recovery: "recovered:interrupted"},
 		// MALFORMED_RESPONSE 之后：这一轮有代码执行片段，续写轮仍不加任何说明
 		{name: "代码执行之后 malformed_response", first: longStream(written, codeFrame(), longFinishFrame(19, "", 10, 5, 15)), calls: 2,
-			system: "<absent>", recovery: "recovered:malformed_response"},
+			system: markerSystem, recovery: "recovered:malformed_response"},
 		// 明确拦截：不发下一轮（也就谈不上说明）
 		{name: "代码执行之后 safety", first: longStream(written, codeFrame(), longFinishFrame(3, "", 10, 5, 15)), calls: 1},
 		{name: "代码执行之后 language", first: longStream(written, codeFrame(), namedFinishFrame("LANGUAGE")), calls: 1},
 		// 带了工具：调用声明过的函数却格式坏了不加；调用没声明的函数加第三段
 		{name: "声明过的函数格式坏了", first: longStream(written, finishWithMessage(10, "print(default_api.lookup(id=))")), prepare: withTools(lookup),
-			calls: 2, system: "<absent>", recovery: "recovered:malformed"},
+			calls: 2, system: markerSystem, recovery: "recovered:malformed"},
 		{name: "调用没声明的函数", first: longStream(written, finishWithMessage(10, "print(default_api.google_search(q=1))")), prepare: withTools(lookup),
 			calls: 2, system: hintedSystem(toolUndeclaredHint), recovery: "recovered:malformed;hint", info: "类型=只能用声明的工具"},
 		{name: "tool_choice=none 按没开工具", first: longStream(written, longFinishFrame(12, "", 10, 5, 15)),
@@ -201,7 +204,7 @@ func TestToolHintRescueRounds(t *testing.T) {
 		{name: "-online 调用代码执行", first: longStream(written, codeFrame()), prepare: withTools(Tools{Google: []string{"google_search"}}),
 			calls: 2, system: hintedSystem(toolUndeclaredHint), recovery: "recovered:interrupted;hint"},
 		{name: "开了代码执行", first: longStream(written, codeFrame()), prepare: withTools(Tools{Google: []string{"code_execution"}}),
-			calls: 2, system: "<absent>", recovery: "recovered:interrupted"},
+			calls: 2, system: markerSystem, recovery: "recovered:interrupted"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &longUpstream{streams: []string{test.first, stop}}
@@ -214,8 +217,8 @@ func TestToolHintRescueRounds(t *testing.T) {
 			if len(calls) != test.calls {
 				t.Fatalf("调用 %d 次，期望 %d", len(calls), test.calls)
 			}
-			if system := wireSystem(calls[0]); system != "<absent>" {
-				t.Fatalf("第一轮永远不加工具说明: %s", system)
+			if system := wireSystem(calls[0]); system != markerSystem {
+				t.Fatalf("第一轮永远不加工具说明（只有结束标记规则）: %s", system)
 			}
 			if test.calls < 2 {
 				return
@@ -229,7 +232,7 @@ func TestToolHintRescueRounds(t *testing.T) {
 			// 每次加说明写一行（不加时没有）
 			lines := infos.matching("已加工具说明")
 			want := 0
-			if test.system != "<absent>" {
+			if test.system != markerSystem {
 				want = 1
 			}
 			if len(lines) != want || want > 0 && !strings.Contains(lines[0], test.info) {
@@ -253,7 +256,7 @@ func TestToolHintMalformedRoundUnchanged(t *testing.T) {
 		t.Fatalf("调用 %d / %d 次", len(malformedCalls), len(breakCalls))
 	}
 	// 断点续写轮有代码执行迹象（没开工具）会加说明；MALFORMED_RESPONSE 的续写轮不加，除系统指令外两者逐字节相同
-	if wireSystem(malformedCalls[1]) != "<absent>" || wireSystem(breakCalls[1]) != hintedSystem(toolUnavailableHint) {
+	if wireSystem(malformedCalls[1]) != markerSystem || wireSystem(breakCalls[1]) != hintedSystem(toolUnavailableHint) {
 		t.Fatalf("系统指令：malformed=%s 断流=%s", wireSystem(malformedCalls[1]), wireSystem(breakCalls[1]))
 	}
 	withoutSystem := func(call longCall) string {
@@ -281,9 +284,9 @@ func TestToolHintThoughtResend(t *testing.T) {
 		// record 为中断记录（第 2 段：r 为续写循环的重发，g 为 Generate 的重新生成）
 		record string
 	}{
-		{prompt: "请联网搜索一下今天的新闻", system: answer, record: "1.f=stop,d,v0,t9;2.r=stop,d,v6,t0,hint"},
-		{prompt: "请联网搜索一下今天的新闻", hidden: true, system: answer, record: "1.f=stop,v0,t9;2.g=stop,d,v6,t0,hint"},
-		{prompt: "写一篇文章", system: "<absent>", record: "1.f=stop,d,v0,t9;2.r=stop,d,v6,t0"},
+		{prompt: "请联网搜索一下今天的新闻", system: answer, record: "1.f=stop,d,v0,t9;2.r=stop,d,v14,t0,hint"},
+		{prompt: "请联网搜索一下今天的新闻", hidden: true, system: answer, record: "1.f=stop,v0,t9;2.g=stop,d,v14,t0,hint"},
+		{prompt: "写一篇文章", system: markerSystem, record: "1.f=stop,d,v0,t9;2.r=stop,d,v14,t0"},
 	} {
 		upstream := &longUpstream{streams: []string{
 			longStream(longTextFrame("想一想", true), longFinishFrame(1, "", 10, 0, 410, 400)),
@@ -337,37 +340,37 @@ func TestToolHintRegeneration(t *testing.T) {
 		notes   []string
 	}{
 		{name: "没有随机后缀也加说明重新生成", streams: []string{unexpected, stop}, long: true,
-			systems: []string{"<absent>", answer}, finish: "stop",
+			systems: []string{markerSystem, answer}, finish: "stop",
 			notes: []string{"同账号重新生成 | 第 1/2 次 | 结束原因=unexpected_tool_call | 本次耗时=", "输入=已加工具说明"}},
 		{name: "加了说明仍是工具类不发第 2 次", streams: []string{malformedCall, unexpected, stop}, long: true, variant: true,
-			systems: []string{"<absent>", answer}, finish: "unexpected_tool_call",
+			systems: []string{markerSystem, answer}, finish: "unexpected_tool_call",
 			notes: []string{"输入=已换随机后缀，已加工具说明", "已加工具说明重新生成后仍是 unexpected_tool_call，同因重复，不再重新生成"}},
 		{name: "范围外照旧", streams: []string{unexpected, unexpected, stop}, long: false, variant: true,
 			systems: []string{"<absent>", "<absent>", "<absent>"}, finish: "stop", notes: []string{"输入=已换随机后缀"}},
 		{name: "malformed_response 不加", streams: []string{malformedResponse, stop}, long: true, variant: true,
-			systems: []string{"<absent>", "<absent>"}, finish: "stop", notes: []string{"结束原因=malformed_response"}},
+			systems: []string{markerSystem, markerSystem}, finish: "stop", notes: []string{"结束原因=malformed_response"}},
 		{name: "加过说明之后因 malformed_response 重新生成时去掉", streams: []string{unexpected, malformedResponse, stop}, long: true, variant: true,
-			systems: []string{"<absent>", answer, "<absent>"}, finish: "stop"},
+			systems: []string{markerSystem, answer, markerSystem}, finish: "stop"},
 		{name: "流中断原样重发保留说明", streams: []string{unexpected, longStream(), stop}, long: true, variant: true,
-			systems: []string{"<absent>", answer, answer}, finish: "stop", notes: []string{"结束原因=unexpected_tool_call", "流中断"}},
+			systems: []string{markerSystem, answer, answer}, finish: "stop", notes: []string{"结束原因=unexpected_tool_call", "流中断"}},
 		{name: "要求联网的空回复", streams: []string{longStream(longFinishFrame(1, "", 10, 0, 10)), stop}, long: true,
 			prepare: func(request *GenerateRequest) {
 				request.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: "帮我上网查一下"}}}}
 			},
-			systems: []string{"<absent>", answer}, finish: "stop", notes: []string{"结束原因=空回复（stop 且没有任何输出）", "输入=已加工具说明"}},
+			systems: []string{markerSystem, answer}, finish: "stop", notes: []string{"结束原因=空回复（stop 且没有任何输出）", "输入=已加工具说明"}},
 		{name: "要求联网的只有思考（隐藏思维链）", streams: []string{longStream(longTextFrame("想一想", true), longFinishFrame(2, "", 10, 0, 410, 400)), stop}, long: true,
 			prepare: func(request *GenerateRequest) {
 				request.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: "search the web for it"}}}}
 				request.Config.HideThinking = true
 				request.Config.ReasoningEffort = "high"
 			},
-			systems: []string{"<absent>", answer}, finish: "stop", notes: []string{"输入=思考降到最低，已加工具说明"}},
+			systems: []string{markerSystem, answer}, finish: "stop", notes: []string{"输入=思考降到最低，已加工具说明"}},
 		{name: "声明过的函数格式坏了没有随机后缀不重新生成", streams: []string{longStream(finishWithMessage(10, "print(default_api.lookup(id=))")), stop}, long: true,
-			prepare: withLookup, systems: []string{"<absent>"}, finish: "malformed_function_call", notes: []string{regenerationNoVariantNote}},
+			prepare: withLookup, systems: []string{markerSystem}, finish: "malformed_function_call", notes: []string{regenerationNoVariantNote}},
 		// 带了工具：第 1 次以 unexpected_tool_call 结束（结束说明里没有名字）加第三段说明；加了说明的这次以调用声明过的函数却格式坏了结束，
 		// 不再有加说明的迹象，但结束原因仍是工具类：不发第 2 次（判定表第 6 行按结束原因判断）
 		{name: "带工具时加了说明仍是工具类原因不发第 2 次", streams: []string{unexpected, longStream(finishWithMessage(10, "Malformed function call: print(default_api.lookup(id=))")), stop},
-			long: true, variant: true, prepare: withLookup, systems: []string{"<absent>", hintedSystem(toolUndeclaredHint)}, finish: "malformed_function_call",
+			long: true, variant: true, prepare: withLookup, systems: []string{markerSystem, hintedSystem(toolUndeclaredHint)}, finish: "malformed_function_call",
 			notes: []string{"输入=已换随机后缀，已加工具说明", "已加工具说明重新生成后仍是 malformed_function_call，同因重复，不再重新生成"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -401,7 +404,7 @@ func TestToolHintRegeneration(t *testing.T) {
 			}
 			hinted := 0
 			for _, system := range test.systems {
-				if system != "<absent>" {
+				if system != markerSystem && system != "<absent>" {
 					hinted++
 				}
 			}
@@ -431,7 +434,7 @@ func TestToolHintAfterRegeneration(t *testing.T) {
 		t.Fatalf("调用=%d 汇总=%+v", len(calls), summary)
 	}
 	answer := hintedSystem(toolUnavailableHint + "\n" + toolUnavailableAnswerHint)
-	if systems := []string{wireSystem(calls[0]), wireSystem(calls[1]), wireSystem(calls[2])}; !slices.Equal(systems, []string{"<absent>", answer, "<absent>"}) {
+	if systems := []string{wireSystem(calls[0]), wireSystem(calls[1]), wireSystem(calls[2])}; !slices.Equal(systems, []string{markerSystem, answer, markerSystem}) {
 		t.Fatalf("各次系统指令 = %q，期望只有重新生成那次带说明", systems)
 	}
 	// 被放弃的第一次发送另报告一个空结果，取最后一个
@@ -495,7 +498,7 @@ func TestToolHintInterruptRecord(t *testing.T) {
 		{name: "中间夹着延长轮从头计", long: true, extend: true, streams: []string{
 			longStream(longTextFrame("前半段正文", false)), longStream(longTextFrame("救援轮写的正文", false), longFinishFrame(2, "", 10, 3000, 3010)),
 			longStream(longTextFrame("延长轮写的正文", false)), stop,
-		}, record: "1.f=no_finish_frame,d,v15,t0;2.r=max_tokens,d,v21,t0;3.e=no_finish_frame,d,v21,t0;4.r=stop,d,v12,t0",
+		}, record: "1.f=no_finish_frame,d,v15,t0;2.r=max_tokens,d,v21,t0;3.e=no_finish_frame,d,v21,t0;4.r=stop,d,v20,t0",
 			lines: []string{"下一步=断点续写第 2 轮", "下一步=断点续写第 4 轮"}, absent: []string{"同因连续="}},
 		// 结束原因不是工具类、但有想调工具的迹象而加了说明的，按工具类计：没开工具又要求联网的空回复（交出前）、代码执行片段之后断流（交出后）
 		{name: "要求联网的空回复按工具类计", long: true, prompt: "请联网搜索一下今天的新闻", streams: []string{
@@ -504,7 +507,7 @@ func TestToolHintInterruptRecord(t *testing.T) {
 			lines: []string{"| 原因=stop(1) |\x00下一步=同账号重新生成（输入=已加工具说明）", "| 说明=无可用工具 | 同因连续=2 |\x00下一步=停止（同因重复，已加工具说明）"}},
 		{name: "代码执行片段之后断流按工具类计", long: true, streams: []string{
 			longStream(longTextFrame("前半段正文", false), codeFrame()), longStream(longTextFrame("救援轮写的正文", false), longFinishFrame(12, "", 10, 5, 15)), stop,
-		}, record: "1.f=no_finish_frame,d,v15,t0,code;2.r=unexpected_tool_call,d,v21,t0,hint;3.r=stop,d,v12,t0,hint",
+		}, record: "1.f=no_finish_frame,d,v15,t0,code;2.r=unexpected_tool_call,d,v21,t0,hint;3.r=stop,d,v20,t0,hint",
 			lines: []string{"下一步=断点续写第 2 轮", "| 说明=无可用工具 | 同因连续=2 |\x00下一步=异常结束续写第 3 轮"}},
 		// 思考已交出、要求联网的只有思考连续两次：第 2 段之后思考耗尽重发已用过（同因护栏拦下），不再发带说明的一次，类别照样按这一段本身的
 		// 迹象算工具类（与没交出思考时交出前的重新生成一致）
@@ -836,7 +839,7 @@ func TestGoogleToolsContinue(t *testing.T) {
 		contents := calls[1].request.Contents
 		parts := contents[len(contents)-2].Parts
 		if contents[len(contents)-2].Role != RoleAssistant || len(parts) != 3 || parts[0].Text != "先算一下" || parts[1].ExecutableCode == nil ||
-			parts[2].CodeExecutionResult == nil || contents[len(contents)-1].Parts[0].Text != ContinuationPrompt {
+			parts[2].CodeExecutionResult == nil || contents[len(contents)-1].Parts[0].Text != markedContinuationPrompt {
 			t.Fatalf("救援轮的模型轮应按片段构造: %+v", contents)
 		}
 		if bodyField(calls[0], 6) != bodyField(calls[1], 6) {

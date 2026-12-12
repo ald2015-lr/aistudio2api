@@ -12,7 +12,7 @@ import (
 
 // seamResult 把 next 按 cut 切成两块交给接缝处理（cut 为 0 时整块），返回放行的正文与处理结果
 func seamResult(tail string, prompt bool, next string, cut int) (string, *seamGuard) {
-	seam := newSeamGuard(tail, prompt)
+	seam := newSeamGuard(tail, prompt, false)
 	chunks := []string{next}
 	if cut > 0 && cut < len(next) {
 		chunks = []string{next[:cut], next[cut:]}
@@ -100,7 +100,7 @@ func TestSeamRules(t *testing.T) {
 		})
 	}
 	// 已输出正文超过比对窗口：末尾窗口里找不到句子的开头时不认残句
-	if fragment := newSeamGuard(strings.Repeat("字", seamWindow), true).fragment(); fragment != "" {
+	if fragment := newSeamGuard(strings.Repeat("字", seamWindow), true, false).fragment(); fragment != "" {
 		t.Fatalf("末尾窗口没有句末符号时不应认残句，得到 %q", fragment)
 	}
 }

@@ -152,7 +152,7 @@ func TestRescueBreakContinues(t *testing.T) {
 	}
 	contents := calls[1].request.Contents
 	if len(contents) != 3 || contents[1].Role != RoleAssistant || len(contents[1].Parts) != 1 || contents[1].Parts[0].Text != "第一段正文，" ||
-		contents[2].Role != RoleUser || contents[2].Parts[0].Text != ContinuationPrompt {
+		contents[2].Role != RoleUser || contents[2].Parts[0].Text != markedContinuationPrompt {
 		t.Fatalf("第 2 轮历史 = %+v", contents)
 	}
 	ends := roundEnds(progress)
@@ -332,10 +332,10 @@ func TestRescueAbnormalFinish(t *testing.T) {
 				t.Fatalf("结果 = %+v，期望 %s（%s）", result, test.recovery, test.stop)
 			}
 			for index, call := range calls {
-				// 工具类原因的续写轮系统指令末尾带工具说明原文（只在线格式里，不改请求的 System）；其余各轮的系统指令不变
-				want := "<nil>"
+				// 工具类原因的续写轮系统指令末尾带工具说明原文（只在线格式里，不改请求的 System，接在结束标记规则之后）；其余各轮只有结束标记规则
+				want := markerSystem
 				if slices.Contains(test.hinted, index) {
-					want = fmt.Sprint(encodeSystemInstruction(toolUnavailableHint))
+					want = hintedSystem(toolUnavailableHint)
 				}
 				system := "<nil>"
 				if len(call.body) > 5 {
@@ -671,6 +671,7 @@ func TestRescueLimitThenTrailer(t *testing.T) {
 // TestRescuePolicyFrameSafety 安全必测第 3 条：策略提示帧嫌疑之后跟完成帧 stop、other、流尾 429、断流，都不续写、不重来、不换号，按
 // max_tokens + policy_frame 结束（不受非流式失败开关影响）；还没交出内容（必须调用工具时事件被扣住，D=否）时同样按它结束，不重新生成
 func TestRescuePolicyFrameSafety(t *testing.T) {
+	// 假上游照原样返回（不补结束标记）：策略提示帧之后跟缺标记的 stop 也不发核对轮（安全必测第 3 条）
 	model, defaults := rescueModel()
 	frames := []string{shapeFrame("甲", true, true, false), shapeFrame("乙", true, true, false), shapeFrame("丙", true, false, false)}
 	stop := longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15))
@@ -684,7 +685,7 @@ func TestRescuePolicyFrameSafety(t *testing.T) {
 		{name: "断流", first: longStream(frames...)},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			upstream := &longUpstream{streams: []string{test.first, stop}}
+			upstream := &longUpstream{streams: []string{test.first, stop}, literal: true}
 			request := rescueRequest(model.ID)
 			request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 5, FailureError: true}
 			events, calls, _ := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), request)
@@ -697,7 +698,7 @@ func TestRescuePolicyFrameSafety(t *testing.T) {
 	}
 	// 必须调用工具：事件扣住到调用出现（D=否），策略提示帧嫌疑之后上游正常结束也不按工具约束重来
 	model.Capabilities["function_declarations"] = true
-	upstream := &longUpstream{streams: []string{longStream(append(frames, longFinishFrame(1, "", 10, 5, 15))...), stop}}
+	upstream := &longUpstream{streams: []string{longStream(append(frames, longFinishFrame(1, "", 10, 5, 15))...), stop}, literal: true}
 	request := rescueRequest(model.ID)
 	request.Tools = guardTools("required", "", false)
 	request, contract, err := prepareToolRequest(request)
@@ -717,7 +718,7 @@ func TestRescuePolicyFrameSafety(t *testing.T) {
 		"流尾 500": regenStream(`[13,"internal error"]`, frames...),
 		"断流":     longStream(frames...),
 	} {
-		upstream := &longUpstream{streams: []string{first, stop}}
+		upstream := &longUpstream{streams: []string{first, stop}, literal: true}
 		ctx, budget := regenerationTestBudget(variantContext(context.Background()))
 		events, calls, _ := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, ctx, request)
 		summary, finish := summarizeLong(events), rescueFinish(events)
@@ -844,8 +845,10 @@ func TestRescueFirstRoundRequestUnchanged(t *testing.T) {
 			}
 			bodies[index] = calls[0].body
 		}
-		if left, right := fmt.Sprint(bodies[0]), fmt.Sprint(bodies[1]); left != right {
-			t.Fatalf("%s: 第一轮请求体应与普通请求逐字节相同:\n%s\n%s", name, left, right)
+		// 结束标记注入另测（end_marker_test.go）：除系统指令里的标记规则外逐字节相同；结构化输出不加标记
+		stripped, marked := stripMarkerSystem(bodies[1])
+		if left, right := fmt.Sprint(bodies[0]), fmt.Sprint(stripped); left != right || marked != (name != "结构化输出") {
+			t.Fatalf("%s: 第一轮请求体应与普通请求逐字节相同（标记规则=%v）:\n%s\n%s", name, marked, left, right)
 		}
 	}
 }
@@ -1150,7 +1153,7 @@ func TestCompletedTrailer(t *testing.T) {
 	// 策略提示帧嫌疑压住第 15 行改按 max_tokens + policy_frame 结束：流尾 429 仍挂在结束事件上（生成服务写冷却，不算资格验证成功）
 	policy := regenStream(quota, shapeFrame("甲", true, true, false), shapeFrame("乙", true, true, false), shapeFrame("丙", true, false, false),
 		longFinishFrame(1, "", 10, 5, 15))
-	upstream = &longUpstream{streams: []string{policy, ok}}
+	upstream = &longUpstream{streams: []string{policy, ok}, literal: true}
 	events, calls, _ = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), rescueRequest(model.ID))
 	if finish := rescueFinish(events); len(calls) != 1 || finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonPolicyFrame ||
 		!errors.As(finish.CompletedTrailer, &completed) || !errors.As(finish.CompletedTrailer, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
@@ -1160,7 +1163,7 @@ func TestCompletedTrailer(t *testing.T) {
 	notes := &noteRecorder{}
 	upstream = &longUpstream{
 		streams: []string{"", ok},
-		bodies: map[int]io.ReadCloser{0: &interruptedBody{data: strings.NewReader("[[" + longTextFrame("完整的回答。", false) + "," +
+		bodies: map[int]io.ReadCloser{0: &interruptedBody{data: strings.NewReader("[[" + longTextFrame("完整的回答。", false) + "," + markerFrame + "," +
 			longFinishFrame(1, "", 10, 5, 15) + "],[13")}},
 	}
 	events, calls, _ = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, notes.context(context.Background()), rescueRequest(model.ID))
@@ -1179,7 +1182,7 @@ func TestRescueRoundEndedAfterFinish(t *testing.T) {
 	model, defaults := rescueModel()
 	for _, stage := range []RoundDeadlineStage{RoundDeadlineIdle, RoundDeadlineTotal} {
 		t.Run(string(stage), func(t *testing.T) {
-			gate := newGateBody("[[" + longTextFrame("完整的回答。", false) + "," + longFinishFrame(1, "", 10, 5, 15))
+			gate := newGateBody("[[" + longTextFrame("完整的回答。", false) + "," + markerFrame + "," + longFinishFrame(1, "", 10, 5, 15))
 			upstream := &longUpstream{
 				streams: []string{"", longStream(longTextFrame("多出来的续写", false), longFinishFrame(1, "", 10, 5, 15))},
 				bodies:  map[int]io.ReadCloser{0: gate},
@@ -1781,7 +1784,7 @@ func TestRescueCancelDuringRound(t *testing.T) {
 // TestRescueInterruptRecordStages 中断记录接上新的阶段与原因码：救援轮记 r，空闲期限记 idle，策略提示帧嫌疑记 policy_frame
 func TestRescueInterruptRecordStages(t *testing.T) {
 	model, defaults := rescueModel()
-	upstream := &longUpstream{streams: []string{
+	upstream := &longUpstream{literal: true, streams: []string{
 		longStream(longTextFrame("第一段", false)),
 		longStream(shapeFrame("甲", true, true, false), shapeFrame("乙", true, true, false), shapeFrame("丙", true, false, false),
 			longFinishFrame(1, "", 10, 5, 15)),

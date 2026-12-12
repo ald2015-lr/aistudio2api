@@ -42,10 +42,14 @@ type longRuntimeUpstream struct {
 	mu      sync.Mutex
 	calls   []string
 	active  []bool
+	// literal 为照 streams 原样返回；否则模拟听话的模型：请求带结束标记规则时在有正文的 stop 完成帧之前补 "\n[[END]]"（见 obeyEndMarker）
+	literal bool
+	// requests 为各次发送的请求体
+	requests []string
 }
 
 func (upstream *longRuntimeUpstream) protected() aistudio.ProtectedTransport {
-	return aistudio.ProtectedTransportFunc(func(ctx context.Context, request aistudio.GenerateRequest, _ aistudio.RPCRequest) (*aistudio.RPCResponse, error) {
+	return aistudio.ProtectedTransportFunc(func(ctx context.Context, request aistudio.GenerateRequest, rpc aistudio.RPCRequest) (*aistudio.RPCResponse, error) {
 		lease, ok := aistudio.AccountLeaseFromContext(ctx)
 		if !ok {
 			return nil, io.ErrUnexpectedEOF
@@ -56,6 +60,7 @@ func (upstream *longRuntimeUpstream) protected() aistudio.ProtectedTransport {
 		upstream.mu.Lock()
 		index := len(upstream.calls)
 		upstream.calls = append(upstream.calls, lease.Account().ID)
+		upstream.requests = append(upstream.requests, string(rpc.Body))
 		if upstream.pool != nil {
 			upstream.active = append(upstream.active, upstream.pool.LongOutputActive(lease.Account().ID))
 		}
@@ -75,7 +80,11 @@ func (upstream *longRuntimeUpstream) protected() aistudio.ProtectedTransport {
 		case upstream.bodies[index] != nil:
 			body = upstream.bodies[index]()
 		case index < len(upstream.streams):
-			body = io.NopCloser(strings.NewReader(upstream.streams[index]))
+			stream := upstream.streams[index]
+			if !upstream.literal && strings.Contains(string(rpc.Body), endMarkerRule) {
+				stream = obeyEndMarker(stream)
+			}
+			body = io.NopCloser(strings.NewReader(stream))
 		default:
 			return nil, io.ErrUnexpectedEOF
 		}

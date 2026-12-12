@@ -20,7 +20,8 @@ import (
 //
 // 带函数声明与 Google 内置工具（联网搜索、URL Context、代码执行、-online）的请求同样续写：本轮有客户端函数调用或媒体输出照旧停（第 18 行），
 // 代码执行与搜索来源不再停止续写（方案 3.10）。模型已经表现出想调工具之后，重新生成与救援轮在系统指令末尾加工具说明（tool_unavailable_hint.go）；
-// 同样的原因反复出现就停（同因护栏，same_cause.go）。结束标记与核对轮、full- 与救援换号见方案第 2–7 步
+// 同样的原因反复出现就停（同因护栏，same_cause.go）。加了结束标记的请求（end_marker.go）以 stop 结束却缺标记时发一轮标记核对（第 2 行，
+// 每请求 1 次）。full- 与救援换号见方案第 3–7 步
 
 const (
 	// AntiTruncationDefaultRounds 为每请求最多的救援轮数（第 8 步之前的常量，docs/anti-truncation.md 1.1 第 15 条）
@@ -46,6 +47,7 @@ const (
 	ContinuationRescueBreak    = "断点续写"
 	ContinuationRescueAbnormal = "异常结束续写"
 	ContinuationRescueThought  = "思考耗尽重发"
+	ContinuationRescueMarker   = "标记核对"
 )
 
 // ContinuationPrefillPlain 为救援轮不带模型轮、不加提示的重发（只交出了思考、还没有正文时，docs/anti-truncation.md 3.4 表前）
@@ -173,6 +175,7 @@ const (
 	rescueAbnormal                        // 异常结束续写（第 7 行，other/unspecified 与工具类各 1 轮）
 	rescueMalformed                       // MALFORMED_RESPONSE 续写（第 7a 行，每请求 1 轮）
 	rescueThought                         // 思考耗尽重发（第 3 行，每请求 1 次）
+	rescueMarker                          // 标记核对轮（第 2 行，每请求 1 次，与第 3 步的包裹核对共用）
 )
 
 // mode 返回救援轮写进日志的方式
@@ -182,6 +185,8 @@ func (kind rescueKind) mode() string {
 		return ContinuationRescueBreak
 	case rescueThought:
 		return ContinuationRescueThought
+	case rescueMarker:
+		return ContinuationRescueMarker
 	default:
 		return ContinuationRescueAbnormal
 	}
@@ -210,6 +215,8 @@ type roundOutcome struct {
 	unreadable bool
 	// extendStop 为这一轮写到单轮上限时不发延长轮的原因（达到输出总上限、没有续写 token、本轮没有新的正文等，见 decodeRounds），空为可以延长
 	extendStop string
+	// marker 为这一轮的请求加了结束标记（end_marker.go），markerAtEnd 为本轮结束时标记在结尾（已删掉）；checkRound 为这一轮是标记核对轮
+	marker, markerAtEnd, checkRound bool
 }
 
 // roundVerdict 为一轮的判定结果
@@ -233,6 +240,9 @@ type roundVerdict struct {
 	recordCause string
 	// flags 为写进账本 recovery 的标志（official_break 等）
 	flags []string
+	// checkPassed 为标记核对轮只回了标记（去掉后没有正文）：核对通过，按 stop 结束（之后的断流、异常结束原因不再算，这一轮的错误挂在结束事件上
+	// 交给生成服务，见 decodeRounds），不追加任何内容
+	checkPassed bool
 }
 
 // rescueRun 为一次 Generate 里抗截断的计数与记录（救援轮数、触发码；每请求 1 次的各类续写与同一类断流记在请求的同因护栏上）。
@@ -390,7 +400,7 @@ func (run *rescueRun) judge(plan *longOutputPlan, outcome roundOutcome) roundVer
 		if thoughtOnly {
 			return run.thoughtVerdict(plan, reason)
 		}
-		return roundVerdict{action: actionEnd}
+		return run.markerVerdict(plan, outcome)
 	case "max_tokens":
 		return run.thoughtVerdict(plan, reason)
 	case "other", "unspecified":
@@ -547,6 +557,28 @@ func (run *rescueRun) policyVerdict(reason string) roundVerdict {
 	}
 }
 
+// markerVerdict 为以完成帧 stop 结束、有正文的一轮（判定表第 1、2 行）：加了结束标记而结尾缺标记（本轮没有函数调用与媒体输出，调用方已排除）时
+// 发标记核对轮（每请求最多 1 次，计数在请求的同因护栏上，换号与改用其他模型共享，第 3 步的包裹核对共用），占救援轮数；本请求已核对过时按 stop
+// 结束并写明“核对后仍缺标记”。不加标记、标记在结尾、还没有正文（第 3、5 行另有处理）时照上游结束。完成帧之后流尾又报错（第 15 行，按正常完成）
+// 时不核对：不在刚报错的账号上再发一轮；本请求出现过 MALFORMED_RESPONSE（交出后续写过，或交出前因它重新生成过）时不核对，按 stop 结束（安全边界：
+// 交出后续写每请求最多 1 轮）
+func (run *rescueRun) markerVerdict(plan *longOutputPlan, outcome roundOutcome) roundVerdict {
+	finish := outcome.finish
+	if !outcome.marker || outcome.markerAtEnd || outcome.visible == 0 || finish == nil || finish.CompletedTrailer != nil {
+		return roundVerdict{action: actionEnd}
+	}
+	if run.same.usedClass(sameCauseCheck) {
+		return roundVerdict{action: actionEnd, stop: markerStillMissingStop}
+	}
+	if run.same.usedClass(sameCauseMalformed) || run.malformedRegenerated {
+		// 安全边界：MALFORMED_RESPONSE 交出后每请求最多续写 1 轮（交出前已因它重新生成过的同样算出现过），之后不再为缺标记多发一轮
+		return roundVerdict{action: actionEnd, stop: markerAfterMalformedStop}
+	}
+	return run.rescueVerdict(plan, roundVerdict{
+		action: actionRescue, kind: rescueMarker, trigger: "marker", label: "缺结束标记", reason: ProviderReasonInterrupted,
+	})
+}
+
 // thoughtVerdict 为只交出了思考、没有正文就结束（判定表第 3 行）：思考耗尽重发，每请求 1 次。救不回时的真实原因：other、unspecified 为原结束原因，
 // stop、max_tokens 按断流类写 interrupted（provider_finish_reason 只用 docs/anti-truncation.md 3.15 列出的取值）
 func (run *rescueRun) thoughtVerdict(plan *longOutputPlan, reason string) roundVerdict {
@@ -585,8 +617,12 @@ func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) 
 
 // guard 检查发救援轮之前的护栏（docs/anti-truncation.md 3.4，按方案的先后）：救援轮数用完、无进展、同因重复（3.14.2，见 sameCause）、
 // 同一位置反复断、剩余输出额度不足、过载收紧。任何一条触发都改为体面结束并写明原因（同因重复另记 recovery 标志 same_cause）。
-// remaining 为本请求剩余的输出额度（总上限减去已输出）
+// 例外：标记核对轮只回了标记时核对通过，按 stop 结束，不算无进展。remaining 为本请求剩余的输出额度（总上限减去已输出）
 func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome roundOutcome, remaining int64) roundVerdict {
+	if outcome.checkRound && outcome.markerAtEnd && !outcome.progress && !outcome.tools {
+		// 无进展的例外：标记核对轮只回了标记（去掉后没有正文）是核对通过，按 stop 结束，不算无进展，也不再发下一轮（docs/anti-truncation.md 3.4、3.5.3）
+		return roundVerdict{action: actionEnd, stop: "标记核对通过", checkPassed: true}
+	}
 	if run.rescues >= run.maxRounds {
 		return stopVerdict(verdict, fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds))
 	}
@@ -682,6 +718,8 @@ func (run *rescueRun) take(verdict roundVerdict) {
 		if verdict.stall {
 			run.same.take(sameCauseStall)
 		}
+	case rescueMarker:
+		run.same.take(sameCauseCheck)
 	}
 }
 

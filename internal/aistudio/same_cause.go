@@ -29,6 +29,8 @@ const (
 	sameCauseMalformed = "malformed_response"
 	sameCauseStall     = "stall"
 	sameCauseThought   = "thought"
+	// sameCauseCheck 为核对轮（标记核对，判定表第 2 行；第 3 步的包裹核对共用，所有者第 13 条）：每请求最多 1 次
+	sameCauseCheck = "check"
 )
 
 // SameCauseGuard 为一个请求的同因护栏状态。方法都 nil 安全（为 nil 时不记、不拦；续写循环在没有挂状态时另建一份，不靠这一点放行，
@@ -49,6 +51,8 @@ type SameCauseGuard struct {
 	// lastClass 为上一次生成的同因类别（见 sameCauseClass，空为不算同因），streak 为它连续出现的次数
 	lastClass string
 	streak    int
+	// noted 为每请求最多写一行的日志（结束标记加了没加、正文中间出现结束标记等，按整句去重）
+	noted map[string]bool
 }
 
 // NewSameCauseGuard 返回一个请求的同因护栏状态
@@ -159,6 +163,23 @@ func (guard *SameCauseGuard) noteAskSearch() bool {
 		return false
 	}
 	guard.askSearchNoted = true
+	return true
+}
+
+// noteOnce 在这一句第一次出现时返回真（每请求最多写一行的日志按整句去重；为 nil 时恒为真）
+func (guard *SameCauseGuard) noteOnce(line string) bool {
+	if guard == nil {
+		return true
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	if guard.noted[line] {
+		return false
+	}
+	if guard.noted == nil {
+		guard.noted = make(map[string]bool)
+	}
+	guard.noted[line] = true
 	return true
 }
 

@@ -14,11 +14,11 @@ import (
 
 // long- 自动续写与批次 B（原生续写、重新生成、同租约重发的准入、首事件计时、流尾错误）合并后的共用规则测试
 
-// longEndsWithUser 判断请求以补上的那条“接着写”用户消息结尾（续写轮用 ContinuationPrompt）
+// longEndsWithUser 判断请求以补上的那条“接着写”用户消息结尾（续写轮用 ContinuationPrompt，加了结束标记时后面接一句）
 func longEndsWithUser(request GenerateRequest) bool {
 	count := len(request.Contents)
 	return count > 0 && request.Contents[count-1].Role == RoleUser && len(request.Contents[count-1].Parts) > 0 &&
-		request.Contents[count-1].Parts[0].Text == ContinuationPrompt
+		request.Contents[count-1].Parts[0].Text == markedContinuationPrompt
 }
 
 // clientPrefillEndsWithUser 判断请求以客户端预填充补上的那条用户消息结尾（PrefillContinuationPrompt，普通请求的字节不变）

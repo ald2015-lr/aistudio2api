@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -86,6 +87,37 @@ type longUpstream struct {
 	send    func(ctx context.Context)
 	gate    func(ctx context.Context) error
 	calls   []longCall
+	// literal 为照 streams 原样返回；否则模拟听话的模型：请求带结束标记规则时，在 stop 完成帧之前补一段 "\n[[END]]"（见 obeyEndMarker）
+	literal bool
+}
+
+// visibleTextPart 匹配流里只有正文的 part（[null,"正文"]；思考 part 后面还有字段）
+var visibleTextPart = regexp.MustCompile(`\[null,"(?:[^"\\]|\\.)*"\]`)
+
+// obeyEndMarker 模拟听话的模型（抗截断的结束标记，见 end_marker.go）：流里 stop 完成帧（不带内容、终止原因为 1 或 "STOP"）之前已经有正文时，
+// 在它之前补一个正文帧 "\n[[END]]"。原先写好的流按“回复写完、以 stop 结束”构造，加了标记规则的请求里这样的回复结尾带着标记；空回复与只有
+// 思考的回复不补
+func obeyEndMarker(stream string) string {
+	marker := longTextFrame("\n"+endMarkerText, false) + ","
+	var out strings.Builder
+	for {
+		index := -1
+		for _, pattern := range []string{`[[[null,1]`, `[[[null,1,`, `[[[null,"STOP"`} {
+			if found := strings.Index(stream, pattern); found >= 0 && (index < 0 || found < index) {
+				index = found
+			}
+		}
+		if index < 0 {
+			out.WriteString(stream)
+			return out.String()
+		}
+		out.WriteString(stream[:index])
+		if visibleTextPart.MatchString(stream[:index]) {
+			out.WriteString(marker)
+		}
+		out.WriteString(stream[index : index+3])
+		stream = stream[index+3:]
+	}
 }
 
 func (upstream *longUpstream) DoProtected(ctx context.Context, request GenerateRequest, rpc RPCRequest) (*RPCResponse, error) {
@@ -118,9 +150,13 @@ func (upstream *longUpstream) DoProtected(ctx context.Context, request GenerateR
 	if index >= len(upstream.streams) {
 		return nil, errors.New("测试上游没有更多的流")
 	}
+	stream := upstream.streams[index]
+	if !upstream.literal && strings.Contains(string(rpc.Body), "Completion marker:") {
+		stream = obeyEndMarker(stream)
+	}
 	return &RPCResponse{
 		StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}},
-		Body: io.NopCloser(strings.NewReader(upstream.streams[index])),
+		Body: io.NopCloser(strings.NewReader(stream)),
 	}, nil
 }
 
@@ -447,7 +483,7 @@ func TestSimulatedContinuationSeam(t *testing.T) {
 	second := calls[1].request
 	contents := second.Contents
 	if len(contents) != 3 || contents[1].Role != RoleAssistant || contents[1].Parts[0].Text != first ||
-		contents[2].Role != RoleUser || contents[2].Parts[0].Text != ContinuationPrompt {
+		contents[2].Role != RoleUser || contents[2].Parts[0].Text != markedContinuationPrompt {
 		t.Fatalf("第二轮历史 = %+v", contents)
 	}
 	if second.Config.MaxOutputTokens == nil || *second.Config.MaxOutputTokens != 100 || second.Config.ReasoningEffort != "minimal" || calls[1].account != longTestAccount {
@@ -486,7 +522,7 @@ func TestSimulatedContinuationNativePrefill(t *testing.T) {
 	if contents := calls[1].request.Contents; len(contents) != 2 || contents[1].Role != RoleAssistant {
 		t.Fatalf("原生预填充应以模型轮结尾: %+v", contents)
 	}
-	if contents := calls[2].request.Contents; len(contents) != 3 || contents[2].Role != RoleUser || contents[2].Parts[0].Text != ContinuationPrompt {
+	if contents := calls[2].request.Contents; len(contents) != 3 || contents[2].Role != RoleUser || contents[2].Parts[0].Text != markedContinuationPrompt {
 		t.Fatalf("被拒绝后应补用户消息重发: %+v", contents)
 	}
 	sending := 0
@@ -563,8 +599,10 @@ func TestSimulatedContinuationStopRules(t *testing.T) {
 		}
 		bodies[index] = calls[0].body
 	}
-	if left, right := fmt.Sprint(bodies[0]), fmt.Sprint(bodies[1]); left != right {
-		t.Fatalf("不续写的 long- 请求应与普通请求逐字节相同:\n%s\n%s", left, right)
+	// 结束标记注入另测（end_marker_test.go）：除系统指令里的标记规则外逐字节相同
+	stripped, marked := stripMarkerSystem(bodies[1])
+	if left, right := fmt.Sprint(bodies[0]), fmt.Sprint(stripped); left != right || !marked {
+		t.Fatalf("不续写的 long- 请求应与普通请求逐字节相同（标记规则=%v）:\n%s\n%s", marked, left, right)
 	}
 }
 
@@ -1082,7 +1120,7 @@ func TestSimulatedContinuationCodeExecution(t *testing.T) {
 		t.Fatalf("调用=%d 结束=%v，期望有代码执行的一轮之后照常续写", len(calls), summary.finishes)
 	}
 	contents := calls[1].request.Contents
-	if len(contents) != 3 || contents[1].Role != RoleAssistant || contents[2].Parts[0].Text != ContinuationPrompt {
+	if len(contents) != 3 || contents[1].Role != RoleAssistant || contents[2].Parts[0].Text != markedContinuationPrompt {
 		t.Fatalf("第二轮的对话 = %+v", contents)
 	}
 	parts := contents[1].Parts
@@ -1243,7 +1281,7 @@ func TestLongOutputClosesPreviousRound(t *testing.T) {
 		// 第二轮以模型轮原样发送：流尾 400 拒绝，在这一轮内改补用户消息重发
 		`[[],[3,"Requests ending with a model turn are not supported"]]`,
 		longStream(longTextFrame("第二段", false), longFinishFrame(2, "", 10, 100, 110)),
-		longStream(longTextFrame("第三段", false), longFinishFrame(1, "", 10, 5, 15)),
+		longStream(longTextFrame("第三段", false), markerFrame, longFinishFrame(1, "", 10, 5, 15)),
 	}
 	tracked := make([]*trackedBody, len(streams))
 	bodies := make(map[int]io.ReadCloser, len(streams))
