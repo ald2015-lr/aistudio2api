@@ -1,0 +1,1168 @@
+#!/usr/bin/env bash
+# =====================================================================================================
+# split-migrate.sh —— 按 IP 池端口段把一部分账户从 SOURCE（本机）原样迁到 TARGET，每个账户的端口（= 出口 IP）不变
+#
+# 在 SOURCE 上以 root 运行：
+#   bash /root/split-migrate.sh plan       只读：检查两边、给出拆分方案、从两边经代理测试出口 IP
+#   bash /root/split-migrate.sh apply      执行迁移；任何一步出错立即停止；再次运行从停下的那一步继续
+#   bash /root/split-migrate.sh rollback   恢复到 apply 之前（账户回到 SOURCE、端口段恢复、TARGET 恢复并保持停止）
+#   bash /root/split-migrate.sh status     查看两边状态与检查项
+#
+# 只支持“静态 IP 池 + 固定分配”（PROXY_POOL_MODE=static、PROXY_POOL_FIXED=true）：出口 IP 只由“代理地址 + 端口”决定，
+# 把端口段一分为二，后一段端口上的账户连同端口一起搬到 TARGET，两台服务器永远不会用到同一个端口。
+#
+# 可选环境变量（一般不用设）：
+#   TARGET=root@<新服务器IP>（第一次运行时必须指定，之后记在 /root/split-migrate/target）  TARGET_SSH_PORT=22  SRC_APP=/www/wwwroot/Chat2API/build  TGT_APP=（同 SRC_APP）
+#   CUT=端口         指定拆分点（SOURCE 保留 起始..CUT，TARGET 得到 CUT+1..结束）；REPLAN=1 不沿用上次 plan 的拆分点
+#   PORTCHECK=1      plan 先在 SOURCE 上运行一次“检查全部端口”（约 5 分钟，用来确认拆分点两边没有出口 IP 相同的端口）
+#   TARGET_ENV=keep  TARGET 的 .env 只改 IP 池几项（默认 copy：复制 SOURCE 的 .env，保留 TARGET 本机相关的项）
+#   TARGET_OWN=keep  TARGET 账户目录里已有其他账户时仍然继续（它们会被分到 TARGET 段的端口上）
+#   YES=1            不再询问确认
+#   以下几项会放宽安全检查，只在看懂提示、确认后才用：
+#   ALLOW_FAILED_PORTS=1          “检查全部端口”里有端口测不到 IP 时仍继续（这些端口无法确认与另一边不共用 IP）
+#   ALLOW_TRANSITIONAL=1          迁走的账户此刻不在自己的固定端口上（过渡中的 Worker）时仍继续
+#   ALLOW_NEW_ON_TARGET_PORTS=1   apply 期间新加入的账户被分到了 TARGET 段端口时仍继续（缩小端口段时它们换到 SOURCE 段）
+#   TARGET_GONE=1                 rollback 时 TARGET 已关机/永久连不上：跳过 TARGET 上的步骤（需要输入 TARGET 地址确认）
+# =====================================================================================================
+# 中文提示里的“”是全角引号；A && B || die 是有意的写法（任何一步失败都停下）
+# shellcheck disable=SC1111,SC2015,SC2016
+set -o pipefail
+umask 077
+
+SRC_APP="${SRC_APP:-/www/wwwroot/Chat2API/build}"
+TGT_APP="${TGT_APP:-/www/wwwroot/Chat2API/build}"
+TARGET="${TARGET:-}"
+TARGET_SSH_PORT="${TARGET_SSH_PORT:-22}"
+STATE_ROOT="${STATE_ROOT:-/root/split-migrate}"
+IP_URL="${IP_URL:-https://api.ipify.org}"
+BUSY_WAIT="${BUSY_WAIT:-1800}"
+HOLDER_WAIT="${HOLDER_WAIT:-900}"
+START_WAIT="${START_WAIT:-900}"
+SM_SSH="${SM_SSH:-ssh}"
+LIB="$STATE_ROOT/lib/sm.py"
+RUN=""
+TS=""
+export CHECK_MAX_AGE_H="${CHECK_MAX_AGE_H:-24}"
+
+PHASES=(new backed_up autoreplace_off snapshotted moved deleted shrunk transferred target_prepared target_started target_verified "done")
+
+if [[ -t 1 ]]; then
+    C_B=$'\033[1;36m' C_G=$'\033[32m' C_Y=$'\033[33m' C_R=$'\033[31m' C_0=$'\033[0m'
+else
+    C_B="" C_G="" C_Y="" C_R="" C_0=""
+fi
+STEP_NO=0
+step() { STEP_NO=$((STEP_NO + 1)); printf '\n%s[步骤 %d] %s%s\n' "$C_B" "$STEP_NO" "$*" "$C_0"; }
+info() { printf '[INFO] %s\n' "$*"; }
+ok() { printf '%s[ OK ]%s %s\n' "$C_G" "$C_0" "$*"; }
+warn() { printf '%s[WARN]%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die() {
+    printf '%s[FAIL]%s %s\n' "$C_R" "$C_0" "$*" >&2
+    [[ -n "${DIE_HINT:-}" ]] && printf '%s[提示]%s %s\n' "$C_Y" "$C_0" "$DIE_HINT" >&2
+    exit 1
+}
+# 输出里去掉管理令牌与代理地址里的账号密码（start.sh 与日志会打印带令牌的管理地址）
+redact() { sed -r 's/(admin_token=)[0-9A-Fa-f]+/\1<已隐藏>/g; s#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g'; }
+
+confirm() {
+    [[ "${YES:-}" == 1 ]] && return 0
+    local answer=""
+    printf '%s%s%s 输入 yes 继续，其他任意输入取消：' "$C_Y" "$1" "$C_0"
+    read -r answer </dev/tty || answer=""
+    [[ "$answer" == yes ]]
+}
+# confirm_word 提示 词：必须原样输入“词”（YES=1 也不跳过）
+confirm_word() {
+    local answer=""
+    printf '%s%s%s\n请输入 %s 确认，其他任意输入取消：' "$C_Y" "$1" "$C_0" "$2"
+    read -r answer </dev/tty || answer=""
+    [[ "$answer" == "$2" ]]
+}
+
+py() { SM_SRC_APP="$SRC_APP" SM_TGT_APP="$TGT_APP" SM_RUN="$RUN" SM_STATE_ROOT="$STATE_ROOT" python3 -I "$LIB" "$@"; }
+
+# ------------------------------------------------------------------------------------------- SSH（只输一次密码）
+SSH_OPTS=(-p "$TARGET_SSH_PORT" -o "ControlPath=/root/.ssh/sm-%r@%h-%p" -o ControlMaster=auto -o ControlPersist=14400
+    -o ServerAliveInterval=20 -o ServerAliveCountMax=6 -o ConnectTimeout=20)
+
+# 文件描述符 9 是本脚本的运行锁：后台常驻的进程（ssh 复用连接、start.sh 拉起的程序）不能继承它，否则锁一直不释放
+ssh_open() {
+    local soft="${1:-}"
+    mkdir -p /root/.ssh && chmod 700 /root/.ssh
+    if "$SM_SSH" "${SSH_OPTS[@]}" -O check "$TARGET" >/dev/null 2>&1 9>&-; then
+        return 0
+    fi
+    info "连接 TARGET $TARGET（只在这里输入一次 root 密码；连接保持 4 小时，之后的操作都复用这条连接）"
+    if ! "$SM_SSH" "${SSH_OPTS[@]}" -o ControlMaster=yes -fN "$TARGET" 9>&- ||
+        ! "$SM_SSH" "${SSH_OPTS[@]}" -O check "$TARGET" >/dev/null 2>&1 9>&-; then
+        [[ "$soft" == soft ]] && { warn "SSH 连接 TARGET 失败"; return 1; }
+        die "SSH 连接 TARGET 失败"
+    fi
+}
+
+# TARGET 上的函数库（只用 bash/sed/grep/curl/tar；不打印任何机密）
+read -r -d '' RLIB <<'RLIB_EOF'
+set -o pipefail
+umask 077
+cd "$T_APP" 2>/dev/null || { echo "TARGET 上没有程序目录 $T_APP" >&2; exit 90; }
+T_APP_P="$(pwd -P)"
+trim() { local s="$1"; s="${s#"${s%%[![:space:]]*}"}"; s="${s%"${s##*[![:space:]]}"}"; printf '%s' "$s"; }
+# dv KEY：.env 里的值（与 start.sh dotenv_value 相同：最后一处为准，允许 export、BOM、引号、行内注释）
+dv() {
+    local key="$1" file="${2:-$T_APP/.env}" value="" line quote rest
+    [[ -f "$file" ]] || return 0
+    line="$(sed '1s/^\xEF\xBB\xBF//' "$file" 2>/dev/null | grep -E "^[[:space:]]*(export[[:space:]]+)?${key}[[:space:]]*=" | tail -n 1 | tr -d '\r')"
+    if [[ -n "$line" ]]; then
+        value="$(trim "${line#*=}")"
+        quote="${value:0:1}"
+        if [[ "$quote" == '"' || "$quote" == "'" ]]; then
+            rest="${value:1}"
+            value="${rest%%"$quote"*}"
+        else
+            value="$(trim "${value%% #*}")"
+        fi
+    fi
+    printf '%s' "$value"
+}
+listen() { local a; a="$(dv LISTEN_ADDR)"; [[ -n "$a" ]] || a="127.0.0.1:2048"; printf '%s' "$a"; }
+base() {
+    local a h p
+    a="$(listen)"; p="${a##*:}"; h="${a%:*}"; h="${h#[}"; h="${h%]}"
+    case "$h" in
+        "" | 0.0.0.0 | :: | localhost | 127.*) h=127.0.0.1 ;;
+        ::1) h='[::1]' ;;
+        *:*) h="[$h]" ;;
+    esac
+    printf 'http://%s:%s' "$h" "$p"
+}
+tok() { [[ -f "$T_APP/.admin-token" ]] && tr -cd '0-9a-fA-F' <"$T_APP/.admin-token"; }
+# api METHOD PATH [BODY]：响应体写到标准输出，2xx 时返回 0；令牌经 curl -K - 从标准输入传入，不出现在命令行
+api() {
+    local m="$1" p="$2" body="${3:-}" t code
+    t="$(mktemp)" || return 1
+    if [[ -n "$body" ]]; then
+        code="$(printf 'header = "X-Admin-Token: %s"\n' "$(tok)" | curl -sS --noproxy '*' -m "${API_TIMEOUT:-180}" -K - -X "$m" \
+            -H 'Content-Type: application/json' --data-binary "$body" -o "$t" -w '%{http_code}' "$(base)$p" 2>/dev/null)"
+    else
+        code="$(printf 'header = "X-Admin-Token: %s"\n' "$(tok)" | curl -sS --noproxy '*' -m "${API_TIMEOUT:-180}" -K - -X "$m" \
+            -o "$t" -w '%{http_code}' "$(base)$p" 2>/dev/null)"
+    fi
+    cat "$t"
+    rm -f "$t"
+    [[ "$code" == 2?? ]]
+}
+tpid() {
+    local pid c cwd
+    if [[ -f run/aistudio2api.pid ]]; then pid="$(tr -cd '0-9' <run/aistudio2api.pid)"; fi
+    for c in $pid $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+        [[ "$(cat "/proc/$c/comm" 2>/dev/null)" == aistudio2api ]] || continue
+        cwd="$(readlink "/proc/$c/cwd" 2>/dev/null)"
+        if [[ "$cwd" == "$T_APP_P" || "$cwd" == "$T_APP" ]]; then printf '%s' "$c"; return 0; fi
+    done
+    return 1
+}
+roots() {
+    local v r
+    v="$(dv AISTUDIO_AUTH_STATES)"
+    [[ -n "$v" ]] || v=auth
+    IFS=',' read -r -a _rs <<<"$v"
+    for r in "${_rs[@]}"; do
+        r="$(trim "$r")"
+        [[ -n "$r" ]] || continue
+        [[ "$r" == /* ]] || r="$T_APP/$r"
+        while [[ "$r" == */ && "$r" != / ]]; do r="${r%/}"; done
+        r="${r//\/.\//\/}"
+        printf '%s\n' "$r"
+    done
+}
+primary() { roots | head -n 1; }
+redact() { sed -r 's/(admin_token=)[0-9A-Fa-f]+/\1<已隐藏>/g; s#([A-Za-z][A-Za-z0-9+.-]*://)[^/@[:space:]]+@#\1***@#g'; }
+RLIB_EOF
+
+# curl_ip PORT：代理设置（proxy = "..."）从标准输入读，只输出 端口|退出码|HTTP 码|出口 IP（两边共用）
+read -r -d '' R_CURLIP <<'RLIB_EOF'
+curl_ip() {
+    local t code rc ip
+    t="$(mktemp)" || return 1
+    code="$(curl -sS -m 25 -K - -o "$t" -w '%{http_code}' "$IP_URL" 2>/dev/null)"
+    rc=$?
+    ip="$(head -c 64 "$t" | tr -cd '0-9a-fA-F:.')"
+    rm -f "$t"
+    printf '%s|%s|%s|%s\n' "$1" "$rc" "$code" "$ip"
+}
+RLIB_EOF
+eval "$R_CURLIP"
+
+# rx SNIPPET [参数...]：在 TARGET 上运行（标准输入不传）；rxi：标准输入传给 TARGET
+rx() { rxi "$@" </dev/null; }
+rxi() {
+    local snippet="$1" payload args="" a head
+    shift
+    head="T_APP=$(printf '%q' "$TGT_APP"); IP_URL=$(printf '%q' "$IP_URL"); TS=$(printf '%q' "$TS")"
+    payload="$(printf '%s\n%s\n%s\n%s\n' "$head" "$RLIB" "$R_CURLIP" "$snippet" | base64 | tr -d '\n')"
+    for a in "$@"; do args+=" $(printf '%q' "$a")"; done
+    "$SM_SSH" "${SSH_OPTS[@]}" "$TARGET" \
+        "f=\$(mktemp /tmp/sm.XXXXXX) || exit 97; printf %s '$payload' | base64 -d >\"\$f\" || exit 97; bash \"\$f\"$args; r=\$?; rm -f \"\$f\"; exit \$r" 9>&-
+}
+
+# ------------------------------------------------------------------------------------------- 状态文件
+phase_index() {
+    local i
+    for i in "${!PHASES[@]}"; do
+        [[ "${PHASES[$i]}" == "$1" ]] && { printf '%s' "$i"; return 0; }
+    done
+    printf '%s' -1
+}
+phase() { cat "$RUN/state" 2>/dev/null; }
+at_least() { (($(phase_index "$(phase)") >= $(phase_index "$1"))); }
+set_phase() { printf '%s\n' "$1" >"$RUN/state.tmp" && mv -f "$RUN/state.tmp" "$RUN/state" || die "写状态文件失败"; }
+
+write_lib() {
+    mkdir -p "$STATE_ROOT/lib" "$STATE_ROOT/runs" || die "无法创建 $STATE_ROOT"
+    chmod 700 "$STATE_ROOT"
+    cat >"$LIB.tmp" <<'SM_PY_EOF'
+@@SM_PY@@
+SM_PY_EOF
+    mv -f "$LIB.tmp" "$LIB" && chmod 600 "$LIB"
+}
+
+need_tools() {
+    local t missing=""
+    for t in python3 curl tar sha256sum base64 sed grep flock "$SM_SSH"; do
+        command -v "$t" >/dev/null 2>&1 || missing+=" $t"
+    done
+    [[ -z "$missing" ]] || die "SOURCE 上缺少命令：$missing"
+    python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)' || die "SOURCE 的 python3 版本低于 3.6"
+    [[ -d "$SRC_APP" && -f "$SRC_APP/.env" ]] || die "SOURCE 程序目录 $SRC_APP 或其中的 .env 不存在"
+    [[ $EUID -eq 0 ]] || die "请用 root 运行"
+}
+
+src_primary() { py srcroots | head -n 1; }
+src_running() {
+    local c cwd real
+    real="$(cd "$SRC_APP" && pwd -P)"
+    for c in /proc/[0-9]*; do
+        c="${c#/proc/}"
+        [[ "$(cat "/proc/$c/comm" 2>/dev/null)" == aistudio2api ]] || continue
+        cwd="$(readlink "/proc/$c/cwd" 2>/dev/null)"
+        [[ "$cwd" == "$real" || "$cwd" == "$SRC_APP" ]] && return 0
+    done
+    return 1
+}
+
+# ------------------------------------------------------------------------------------------- TARGET 探测（只读）
+read -r -d '' R_PROBE <<'EOF_R'
+echo "APP_OK=1"
+if p="$(tpid)"; then echo "RUNNING=1"; else echo "RUNNING=0"; fi
+[[ -f .env ]] && echo "ENV=1" || echo "ENV=0"
+[[ -x aistudio2api ]] && echo "HAVE_aistudio2api=1" && echo "BINSHA=$(sha256sum aistudio2api | cut -c1-16)"
+for t in curl tar gzip sha256sum base64 sed grep; do command -v "$t" >/dev/null 2>&1 && echo "HAVE_$t=1" || echo "HAVE_$t=0"; done
+echo "PRIMARY=$(primary)"
+d="$(primary)"; while [[ ! -d "$d" && "$d" != / ]]; do d="$(dirname "$d")"; done
+echo "FREE_KB=$(df -Pk "$d" 2>/dev/null | awk 'NR==2{print $4}')"
+while read -r r; do
+    echo "ROOT=$r"
+    case "$(basename "$r")" in auth-returned* | auth-incoming* | split-migrate*) echo "BADROOT=$r" ;; esac
+    if [[ "$r" == "$T_APP" || "$r" == "$T_APP_P" || "$r" == / ]]; then echo "BADROOT=$r"; fi
+    [[ -d "$r" ]] || continue
+    if [[ -f "$r/storage-state.json" || -f "$r/account.json" ]]; then echo "ROOTACCOUNT=$r"; continue; fi
+    for d in "$r"/*/; do
+        d="${d%/}"; n="${d##*/}"
+        [[ -d "$d" && "$n" != .* ]] || continue
+        [[ -f "$d/storage-state.json" || -f "$d/account.json" ]] || continue
+        printf 'ACC\t%s\t%s\n' "$r" "$n"
+        if [[ -f "$d/account.json" ]] && grep -q '"proxy"[[:space:]]*:[[:space:]]*"[^"]' "$d/account.json"; then
+            printf 'PROXYJSON\t%s\t%s\n' "$n" "$(base64 <"$d/account.json" | tr -d '\n')"
+        fi
+    done
+    for d in "$r"/.split-migrate-*; do [[ -e "$d" ]] && echo "STAGING=$d"; done
+done < <(roots)
+printf 'PROXYVAL\t%s\n' "$(dv PROXY)"
+EOF_R
+
+# target_probe OUT：探测 TARGET，解析结果（账户代理只在内存里解析）
+target_probe() {
+    local out="$1" raw
+    raw="$(rx "$R_PROBE")" || die "探测 TARGET 失败（程序目录 $TGT_APP 是否存在？）"
+    printf '%s\n' "$raw" | py tprobe "$out" "$(py srcfield endpoint)" || die "解析 TARGET 探测结果失败"
+    grep -q '"APP_OK": "1"' "$out" || die "TARGET 上没有程序目录 $TGT_APP"
+}
+tkv() { python3 -I -c 'import json,sys; print((json.load(open(sys.argv[1])).get("kv") or {}).get(sys.argv[2], ""))' "$RUN/tprobe.json" "$1"; }
+
+# ------------------------------------------------------------------------------------------- 出口 IP 测试
+read -r -d '' R_IPTEST <<'EOF_R'
+curl_ip "$1"
+EOF_R
+
+ip_test() {
+    local port ports
+    ports="$(py planfield sample_ports)"
+    [[ -n "$ports" ]] || { warn "没有可测试的端口"; return 1; }
+    : >"$RUN/ip-src.txt"
+    : >"$RUN/ip-tgt.txt"
+    for port in $ports; do
+        # 代理地址（含账号密码）只经管道传给 curl，不落盘、不进命令行
+        py proxyconf "$port" | curl_ip "$port" >>"$RUN/ip-src.txt"
+        py proxyconf "$port" | rxi "$R_IPTEST" "$port" >>"$RUN/ip-tgt.txt"
+    done
+    py ipcmp "$RUN/ip-src.txt" "$RUN/ip-tgt.txt" "$RUN/ip-result.json"
+}
+
+# ------------------------------------------------------------------------------------------- 检查与方案（plan 与 apply 共用）
+# plan_env_check：取 TARGET 现在的 .env（含机密，只放在 0600 文件里、用完即删），按 apply 的方法生成新 .env 并核对
+plan_env_check() {
+    local tenv="$RUN/tenv.plan" out="$RUN/tenv.plan.out" r=0
+    rx 'if [[ -f .env ]]; then cat .env; fi' >"$tenv" || { rm -f "$tenv"; warn "读取 TARGET 的 .env 失败"; return 1; }
+    py buildenv "$SRC_APP/.env" "$tenv" "$out" "$RUN/autostart.plan" && py envcheck "$out" plan || r=1
+    rm -f "$tenv" "$out" "$RUN/autostart.plan"
+    return "$r"
+}
+
+# survey：采集 SOURCE、探测 TARGET、计算拆分方案；返回 0=可以迁移，3=有拒绝原因
+survey() {
+    local rc
+    step "检查 SOURCE（$SRC_APP）"
+    py srcscan
+    rc=$?
+    if ((rc != 0)); then
+        ((rc == 3)) || die "SOURCE 检查出错"
+        [[ "$(py srcfield mode)" == static && "$(py srcfield fixed)" == 1 ]] || return 3
+    fi
+    if [[ "${PORTCHECK:-}" == 1 && "$(py srcfield mode)" == static ]]; then
+        step "在 SOURCE 上检查全部端口（每个端口经代理访问一次出口 IP 服务）"
+        py pportcheck 900 || die "检查全部端口失败"
+        py srcscan quiet
+    fi
+    step "连接 TARGET（$TARGET:$TGT_APP，只读）"
+    ssh_open
+    target_probe "$RUN/tprobe.json"
+    ok "TARGET 已连接"
+    step "计算拆分方案"
+    py select "$RUN/tprobe.json"
+    rc=$?
+    ((rc == 0 || rc == 3)) || die "计算拆分方案出错"
+    [[ -n "$(py planfield cut)" ]] || return 3
+    step "预演 TARGET 的 .env（在本机生成并核对 IP 池设置，不写到 TARGET）"
+    if plan_env_check; then
+        ok "TARGET .env 预演通过"
+    else
+        warn "TARGET .env 预演没通过（见上面）：apply 会在动手之前拒绝"
+        rc=3
+    fi
+    step "从 SOURCE 与 TARGET 分别经代理测试出口 IP（$IP_URL，只显示状态码与 IP）"
+    if ! ip_test; then
+        if [[ "${SKIP_IPTEST:-}" == 1 ]]; then
+            warn "出口 IP 测试没通过，按 SKIP_IPTEST=1 继续"
+        else
+            warn "出口 IP 测试没通过：TARGET 经同一端口拿到的 IP 必须与 SOURCE 相同（检查代理商的 IP 白名单是否包含 TARGET 的公网 IP）"
+            rc=3
+        fi
+    else
+        ok "抽样端口从两台服务器出去的 IP 相同"
+    fi
+    return "$rc"
+}
+
+cmd_plan() {
+    RUN="$STATE_ROOT/plan"
+    rm -rf "$RUN" && mkdir -p "$RUN" || die "无法创建 $RUN"
+    local rc
+    survey
+    rc=$?
+    echo
+    if ((rc == 0)); then
+        py saveplan
+        ok "plan 检查全部通过。拆分点已记下，apply 会按同一个拆分点执行：bash $0 apply"
+    else
+        warn "plan 有未通过的项目（见上面的 [拒绝] / [WARN]），apply 会拒绝执行。处理后重新运行 plan"
+        return 1
+    fi
+}
+
+# ------------------------------------------------------------------------------------------- apply 各步骤
+read -r -d '' R_BACKUP <<'EOF_R'
+# 备份 TARGET 上会被改动的文件到 split-migrate-backup-TS/，index.tsv 记录每个文件原来是否存在；打包输出到标准输出
+b="$T_APP/split-migrate-backup-$TS"
+if [[ ! -f "$b/index.tsv" ]]; then
+    mkdir -p "$b/files" || exit 1
+    p="$(primary)"
+    i=0
+    : >"$b/index.tsv.tmp"
+    for f in "$T_APP/.env" "$T_APP/runtime/proxy-pool-fixed.json" "$T_APP/runtime/proxy-pool.json" \
+        "$T_APP/runtime/model-catalogs/index.json" "$p/.disable-reasons.json" "$p/.auth-required.json" \
+        "$p/.permission-denied.json" "$p/.org-disabled.json" "$p/.onboarding.json"; do
+        i=$((i + 1))
+        if [[ -f "$f" ]]; then
+            cp -p "$f" "$b/files/$i" || exit 1
+            printf '%s\tpresent\t%s\n' "$f" "$i" >>"$b/index.tsv.tmp"
+        else
+            printf '%s\tabsent\t%s\n' "$f" "$i" >>"$b/index.tsv.tmp"
+        fi
+    done
+    mv "$b/index.tsv.tmp" "$b/index.tsv" || exit 1
+    chmod -R go-rwx "$b"
+fi
+tar -C "$b" -cf - index.tsv files
+EOF_R
+
+read -r -d '' R_RESTORE <<'EOF_R'
+# 按备份恢复 TARGET 文件（原来没有的删掉）
+b="$T_APP/split-migrate-backup-$TS"
+[[ -f "$b/index.tsv" ]] || { echo "TARGET 上没有备份 $b" >&2; exit 1; }
+while IFS=$'\t' read -r f state n; do
+    if [[ "$state" == present ]]; then
+        mkdir -p "$(dirname "$f")" && cp -p "$b/files/$n" "$f.sm-tmp" && mv -f "$f.sm-tmp" "$f" || exit 1
+    else
+        rm -f "$f"
+    fi
+done <"$b/index.tsv"
+echo "TARGET 文件已按备份恢复（.env、固定分配表、登记表、模型目录缓存索引）"
+EOF_R
+
+do_backup() {
+    step "备份 SOURCE 与 TARGET 上会被改动的文件"
+    mkdir -p "$RUN/backup/source/registries" "$RUN/backup/target" || die "无法创建备份目录"
+    local primary f
+    if [[ ! -f "$RUN/backup/source/env" ]]; then
+        cp -p "$SRC_APP/.env" "$RUN/backup/source/env" || die "备份 SOURCE .env 失败"
+        cp -p "$SRC_APP/runtime/proxy-pool-fixed.json" "$RUN/backup/source/proxy-pool-fixed.json" || die "备份固定分配表失败"
+        primary="$(src_primary)"
+        for f in .disable-reasons.json .auth-required.json .permission-denied.json .org-disabled.json .onboarding.json; do
+            [[ -f "$primary/$f" ]] && { cp -p "$primary/$f" "$RUN/backup/source/registries/$f" || die "备份 $f 失败"; }
+        done
+    fi
+    chmod -R go-rwx "$RUN"
+    info "SOURCE 备份：$RUN/backup/source/（.env、固定分配表、登记表）"
+    rx "$R_BACKUP" >"$RUN/backup/target.tar" || die "备份 TARGET 文件失败"
+    rm -rf "$RUN/backup/target" && mkdir -p "$RUN/backup/target" && tar -C "$RUN/backup/target" -xf "$RUN/backup/target.tar" ||
+        die "解开 TARGET 备份失败"
+    info "TARGET 备份：TARGET 上 $TGT_APP/split-migrate-backup-$TS/，并拷了一份到本机 $RUN/backup/target/"
+    set_phase backed_up
+    ok "备份完成"
+}
+
+# tgt_backup_file 原路径：TARGET 备份里这个文件在本机的拷贝（原来不存在时输出空）
+tgt_backup_file() {
+    awk -F '\t' -v f="$1" '$1 == f && $2 == "present" { print $3 }' "$RUN/backup/target/index.tsv" |
+        while read -r n; do printf '%s' "$RUN/backup/target/files/$n"; done
+}
+
+do_autoreplace_off() {
+    step "暂停 SOURCE 的“坏 IP 自动换端口”（迁移期间端口不能变；缩小端口段时恢复）"
+    local auto
+    auto="$(py srcfield auto_replace)"
+    if ((auto > 0)); then
+        py putconfig --auto-replace 0 --backup "$RUN/backup/source/env" || die "暂停自动换端口失败"
+        cp -p "$SRC_APP/.env" "$RUN/backup/source/env.after"
+    else
+        info "自动换端口本来就是关闭的"
+    fi
+    set_phase autoreplace_off
+    ok "SOURCE 不会再自动改动任何账户的端口"
+}
+
+do_snapshot() {
+    step "确定迁走名单并做快照（固定分配表、登记表、模型目录缓存）"
+    mkdir -p "$RUN/snap/registries" "$RUN/snap/catalog" || die "无法创建快照目录"
+    py snapcheck "$SRC_APP/runtime/proxy-pool-fixed.json" "$RUN/snap/proxy-pool-fixed.json" || die "核对固定分配表失败"
+    local primary f tprimary
+    primary="$(src_primary)"
+    for f in .disable-reasons.json .auth-required.json .permission-denied.json .org-disabled.json .onboarding.json; do
+        rm -f "$RUN/snap/registries/$f"
+        [[ -f "$primary/$f" ]] && { cp -p "$primary/$f" "$RUN/snap/registries/$f" || die "快照 $f 失败"; }
+    done
+    rm -f "$RUN/snap/catalog/index.json"
+    [[ -f "$SRC_APP/runtime/model-catalogs/index.json" ]] && cp -p "$SRC_APP/runtime/model-catalogs/index.json" "$RUN/snap/catalog/index.json"
+    py locate "$(py srcfield auth_states)" || die "找账户目录失败"
+    # TARGET 上要用的登记表与模型目录缓存（合并进 TARGET 原有的）
+    tprimary="$(tkv PRIMARY)"
+    mkdir -p "$RUN/tgt/reg" "$RUN/tgt/regbase" "$RUN/tgt/catalog"
+    for f in .disable-reasons.json .auth-required.json .permission-denied.json .org-disabled.json .onboarding.json; do
+        rm -f "$RUN/tgt/regbase/$f" "$RUN/tgt/reg/$f"
+        local b
+        b="$(tgt_backup_file "$tprimary/$f")"
+        [[ -n "$b" ]] && cp -p "$b" "$RUN/tgt/regbase/$f"
+    done
+    py mergereg "$RUN/snap/registries" "$RUN/tgt/regbase" "$RUN/tgt/reg" || die "合并登记表失败"
+    rm -rf "$RUN/tgt/catalog" && mkdir -p "$RUN/tgt/catalog"
+    if [[ -f "$RUN/snap/catalog/index.json" ]]; then
+        py mergecat "$RUN/snap/catalog/index.json" "$(tgt_backup_file "$TGT_APP/runtime/model-catalogs/index.json")" \
+            "$RUN/tgt/catalog" "$SRC_APP/runtime/model-catalogs/blobs" || die "合并模型目录缓存失败"
+    fi
+    set_phase snapshotted
+    ok "迁走名单：$(wc -l <"$RUN/moved.tsv") 个账户（$RUN/moved.tsv，账户 ID 与端口）"
+}
+
+do_move_dirs() {
+    step "把迁走账户的目录移到 SOURCE 账户目录里的隐藏暂存目录（同一磁盘内改名，不复制）"
+    local id root n=0
+    # 先记下“开始移动”：移动中途停下时 rollback 据此（以及暂存目录里实际有的账户）走完整恢复，不会把账户落在暂存目录里
+    : >"$RUN/moving" || die "写状态文件失败"
+    while IFS=$'\t' read -r id root; do
+        mkdir -p "$root/.split-migrate-$TS" || die "无法创建暂存目录"
+        if [[ -d "$root/.split-migrate-$TS/$id" ]]; then
+            [[ -e "$root/$id" ]] && die "账户 $id 同时在原位置和暂存目录里"
+            continue
+        fi
+        [[ -d "$root/$id" ]] || die "账户目录不见了：$root/$id"
+        mv "$root/$id" "$root/.split-migrate-$TS/$id" || die "移动 $root/$id 失败"
+        n=$((n + 1))
+    done <"$RUN/moved-dirs.tsv"
+    set_phase moved
+    ok "已移走 $n 个账户目录（暂存在账户目录下的 .split-migrate-$TS/，程序不会扫描以点开头的目录）"
+}
+
+do_delete() {
+    step "从 SOURCE 号池删除这些账户（目录已移走，删除只是卸载；正在处理请求的账户会等请求结束）"
+    py bulkdelete "$BUSY_WAIT" || die "从 SOURCE 号池删除账户没有完成"
+    # 删除期间若有程序往原位置写文件重新建出了空目录，挪开（里面有凭据文件说明有异常，停下）
+    local id root d
+    while IFS=$'\t' read -r id root; do
+        d="$root/$id"
+        [[ -e "$d" ]] || continue
+        if [[ -f "$d/account.json" || -f "$d/storage-state.json" ]]; then
+            die "账户 $id 的原位置又出现了凭据文件（$d），请人工检查后再运行 apply"
+        fi
+        mkdir -p "$root/.split-migrate-$TS-skeleton" && mv "$d" "$root/.split-migrate-$TS-skeleton/$id" ||
+            die "挪开 $d 失败"
+        warn "账户 $id 原位置出现了不含凭据的空目录，已挪到 $root/.split-migrate-$TS-skeleton/"
+    done <"$RUN/moved-dirs.tsv"
+    set_phase deleted
+    ok "SOURCE 号池里已经没有迁走的账户"
+}
+
+do_shrink() {
+    local s c e auto
+    s="$(py planfield port_start)"
+    c="$(py planfield cut)"
+    e="$(py planfield port_end)"
+    auto="$(py srcfield auto_replace)"
+    step "缩小 SOURCE 端口段 $s-$e → $s-$c（热更新，不重启 SOURCE），恢复自动换端口上限 $auto"
+    py preshrink "$c" "$e" "$HOLDER_WAIT" || die "缩小端口段之前的检查没通过（还没有缩小）"
+    py putconfig --range "$s" "$c" --auto-replace "$auto" --backup "$RUN/backup/source/env" || die "缩小 SOURCE 端口段失败"
+    cp -p "$SRC_APP/.env" "$RUN/backup/source/env.after"
+    py srcgate "$c" "$e" "$HOLDER_WAIT" || die "SOURCE 仍在使用 TARGET 段的端口"
+    set_phase shrunk
+    ok "SOURCE 现在只用端口 $s-$c；$((c + 1))-$e 已空出来"
+}
+
+read -r -d '' R_STAGE_PREP <<'EOF_R'
+# 参数：暂存目录；清空后重建（重新传输时）
+[[ -z "$(tpid)" ]] || { echo "TARGET 上的程序正在运行，停止" >&2; exit 1; }
+case "$1" in */.split-migrate-*) ;; *) echo "暂存目录名不对" >&2; exit 1 ;; esac
+rm -rf "$1" && mkdir -p "$1"
+EOF_R
+
+read -r -d '' R_UNTAR <<'EOF_R'
+# 参数：目标目录 是否gzip；标准输入为 tar
+mkdir -p "$1" && cd "$1" || exit 1
+if [[ "$2" == 1 ]]; then gzip -dc | tar -xpf -; else tar -xpf -; fi
+EOF_R
+
+read -r -d '' R_SHACHECK <<'EOF_R'
+cd "$1" || exit 1
+sha256sum -c --quiet - || { echo "TARGET 上的文件校验不一致" >&2; exit 1; }
+EOF_R
+
+do_transfer() {
+    local tprimary tstage gz=0 root list n id f files=0
+    tprimary="$(tkv PRIMARY)"
+    tstage="$tprimary/.split-migrate-$TS"
+    step "把迁走账户的凭据文件传到 TARGET 的暂存目录（$tstage，程序不会扫描）"
+    [[ "$(tkv HAVE_gzip)" == 1 ]] && command -v gzip >/dev/null 2>&1 && gz=1
+    rx "$R_STAGE_PREP" "$tstage" || die "TARGET 暂存目录准备失败"
+    rm -f "$RUN/xfer-"*.list "$RUN/xfer.sha256"
+    # 按 SOURCE 的账户目录分组（一般只有一个）
+    while read -r root; do
+        list="$RUN/xfer-$(printf '%s' "$root" | sha256sum | cut -c1-8).list"
+        n=0
+        while IFS=$'\t' read -r id r2; do
+            [[ "$r2" == "$root" ]] || continue
+            for f in account.json storage-state.json camoufox-fingerprint.json runtime-state.json studio-key.json; do
+                [[ -f "$root/.split-migrate-$TS/$id/$f" ]] && printf '%s/%s\n' "$id" "$f" >>"$list"
+            done
+            n=$((n + 1))
+        done <"$RUN/moved-dirs.tsv"
+        ((n > 0)) || continue
+        (cd "$root/.split-migrate-$TS" && xargs -d '\n' sha256sum <"$list") >>"$RUN/xfer.sha256" || die "计算校验和失败"
+        if ((gz)); then
+            tar -C "$root/.split-migrate-$TS" -cf - -T "$list" | gzip -1 | rxi "$R_UNTAR" "$tstage" 1 || die "传输失败"
+        else
+            tar -C "$root/.split-migrate-$TS" -cf - -T "$list" | rxi "$R_UNTAR" "$tstage" 0 || die "传输失败"
+        fi
+        files=$((files + $(wc -l <"$list")))
+    done < <(cut -f2 "$RUN/moved-dirs.tsv" | sort -u)
+    rxi "$R_SHACHECK" "$tstage" <"$RUN/xfer.sha256" || die "TARGET 上的文件与 SOURCE 不一致"
+    # 模型目录缓存的 blob（按内容命名，只增不改）
+    if [[ -s "$RUN/tgt/catalog/blobs.list" ]]; then
+        tar -C "$SRC_APP/runtime/model-catalogs/blobs" -cf - -T "$RUN/tgt/catalog/blobs.list" |
+            rxi "$R_UNTAR" "$tstage/.catalog-blobs" 0 || die "传输模型目录缓存失败"
+    fi
+    set_phase transferred
+    ok "已传输 $files 个文件，TARGET 上逐个校验 sha256 一致"
+}
+
+read -r -d '' R_INSTALL <<'EOF_R'
+# 参数：暂存目录 新文件目录；装好 .env、固定分配表、登记表、模型目录缓存，最后把账户目录放进账户目录。
+# 可以重复运行：账户目录已经全部放好（标记文件 installed 存在、暂存目录已删）时只重装文件、不再动账户目录
+stage="$1"; new="$2"; p="$(primary)"; done_mark="$T_APP/split-migrate-backup-$TS/installed"; placed=0
+[[ -z "$(tpid)" ]] || { echo "TARGET 上的程序正在运行，停止" >&2; exit 1; }
+[[ ! -d "$stage" && -f "$done_mark" ]] && placed=1
+[[ -f "$new/env" && -f "$new/proxy-pool-fixed.json" ]] && { ((placed)) || [[ -d "$stage" ]]; } ||
+    { echo "TARGET 上缺少暂存文件" >&2; exit 1; }
+if ((placed == 0)); then
+    # 同名账户检查（所有账户目录）
+    while read -r r; do
+        for d in "$stage"/*/; do
+            d="${d%/}"; n="${d##*/}"
+            [[ -d "$d" ]] || continue
+            if [[ -e "$r/$n" ]]; then echo "TARGET 上已经有账户目录 $r/$n" >&2; exit 1; fi
+        done
+    done < <(roots)
+fi
+install_file() { mkdir -p "$(dirname "$2")" && cp "$1" "$2.sm-tmp" && chmod 600 "$2.sm-tmp" && mv -f "$2.sm-tmp" "$2"; }
+install_file "$new/env" "$T_APP/.env" || exit 1
+install_file "$new/proxy-pool-fixed.json" "$T_APP/runtime/proxy-pool-fixed.json" || exit 1
+for f in "$new"/reg/.[a-z]*.json; do
+    [[ -f "$f" ]] || continue
+    install_file "$f" "$p/$(basename "$f")" || exit 1
+done
+if [[ -f "$new/catalog/index.json" ]]; then
+    mkdir -p "$T_APP/runtime/model-catalogs/blobs" || exit 1
+    if [[ -d "$stage/.catalog-blobs" ]]; then
+        for f in "$stage"/.catalog-blobs/*.json; do
+            [[ -f "$f" ]] || continue
+            [[ -e "$T_APP/runtime/model-catalogs/blobs/$(basename "$f")" ]] || cp -p "$f" "$T_APP/runtime/model-catalogs/blobs/" || exit 1
+        done
+    fi
+    install_file "$new/catalog/index.json" "$T_APP/runtime/model-catalogs/index.json" || exit 1
+fi
+if ((placed)); then
+    echo "TARGET：账户目录上次已经放好；.env、固定分配表、登记表已重新装好"
+    exit 0
+fi
+mkdir -p "$p" || exit 1
+n=0
+for d in "$stage"/*/; do
+    d="${d%/}"
+    [[ -d "$d" ]] || continue
+    mv "$d" "$p/${d##*/}" || exit 1
+    n=$((n + 1))
+done
+: >"$done_mark" || exit 1
+rm -rf "$stage/.catalog-blobs"
+rmdir "$stage" 2>/dev/null
+echo "TARGET：已装好 .env、固定分配表、登记表；放入 $n 个账户目录到 $p"
+EOF_R
+
+do_prepare_target() {
+    step "准备 TARGET：生成 .env、预置固定分配表（每个账户沿用原端口）、合并登记表，最后放入账户目录"
+    local tprimary tstage newdir tenv
+    tprimary="$(tkv PRIMARY)"
+    tstage="$tprimary/.split-migrate-$TS"
+    newdir="$TGT_APP/split-migrate-backup-$TS/new"
+    tenv="$(tgt_backup_file "$TGT_APP/.env")"
+    [[ -n "$tenv" ]] || tenv="$RUN/backup/target/.no-env"
+    py buildenv "$RUN/backup/source/env" "$tenv" "$RUN/tgt/env" "$RUN/tgt/autostart.final" || die "生成 TARGET .env 失败"
+    py envcheck "$RUN/tgt/env" || die "TARGET .env 与 SOURCE 的 IP 池设置不一致，停止"
+    py seedfixed "$RUN/snap/proxy-pool-fixed.json" "$RUN/tgt/proxy-pool-fixed.json" || die "生成 TARGET 固定分配表失败"
+    py srcgate "$(py planfield cut)" "$(py planfield port_end)" 60 || die "SOURCE 检查没通过，不启动 TARGET"
+    rm -rf "$RUN/tgt/pack" && mkdir -p "$RUN/tgt/pack/reg" "$RUN/tgt/pack/catalog" || die "无法创建打包目录"
+    cp -p "$RUN/tgt/env" "$RUN/tgt/pack/env" && cp -p "$RUN/tgt/proxy-pool-fixed.json" "$RUN/tgt/pack/" || die "打包失败"
+    cp -p "$RUN/tgt/reg/".[a-z]*.json "$RUN/tgt/pack/reg/" 2>/dev/null
+    [[ -f "$RUN/tgt/catalog/index.json" ]] && cp -p "$RUN/tgt/catalog/index.json" "$RUN/tgt/pack/catalog/"
+    tar -C "$RUN/tgt/pack" -cf - . | rxi 'rm -rf "$1" && mkdir -p "$1" && tar -C "$1" -xpf - && chmod -R go-rwx "$1"' "$newdir" ||
+        die "传输 TARGET 配置文件失败"
+    rx "$R_INSTALL" "$tstage" "$newdir" || die "TARGET 安装失败"
+    set_phase target_prepared
+    ok "TARGET 已准备好（.env 中 AUTO_START 暂时为 false：先启动进程、核对端口，核对通过才启动生成服务）"
+}
+
+read -r -d '' R_START <<'EOF_R'
+[[ -f logs/aistudio2api.log ]] && stat -c %s logs/aistudio2api.log >"$T_APP/split-migrate-backup-$TS/log.offset" ||
+    echo 0 >"$T_APP/split-migrate-backup-$TS/log.offset"
+bash ./start.sh start 2>&1 | redact
+p="$(tpid)" || { echo "TARGET 进程没有起来" >&2; exit 1; }
+for ((i = 0; i < ${1:-600}; i += 2)); do
+    if api GET /api/status >/dev/null; then echo "TARGET 管理接口已就绪（进程 $p）"; exit 0; fi
+    tpid >/dev/null || { echo "TARGET 进程已退出" >&2; exit 1; }
+    sleep 2
+done
+echo "等待 TARGET 管理接口超时" >&2
+exit 1
+EOF_R
+
+read -r -d '' R_STOP <<'EOF_R'
+if tpid >/dev/null; then bash ./start.sh stop 2>&1 | redact; fi
+for ((i = 0; i < 60; i++)); do tpid >/dev/null || { echo "TARGET 已停止"; exit 0; }; sleep 1; done
+echo "TARGET 进程仍在运行" >&2
+exit 1
+EOF_R
+
+stop_target() { rx "$R_STOP" || die "停止 TARGET 失败，请手动在 TARGET 上执行 cd $TGT_APP && ./start.sh stop"; }
+
+# fetch_target：把 TARGET 的状态与账户（脱敏后）存到 RUN/t-status.json、RUN/t-accounts.json
+fetch_target() {
+    local endpoint
+    rx 'api GET /api/status' >"$RUN/t-status.json" || return 1
+    endpoint="$(python3 -I -c 'import json,sys; print((json.load(open(sys.argv[1])).get("proxy_pool") or {}).get("endpoint") or "")' "$RUN/t-status.json")"
+    rx 'api GET /api/accounts' | py sanitize "$RUN/t-accounts.json" "$endpoint" || return 1
+}
+
+# verify_target pre|post：核对 TARGET；软失败（还在载入）时重试
+verify_target() {
+    local stage="$1" deadline=$((SECONDS + START_WAIT)) rc final
+    while :; do
+        final=""
+        ((SECONDS >= deadline)) && final=1
+        if fetch_target; then
+            if [[ "$stage" == pre ]]; then
+                rx 'api GET /api/config' | SM_FINAL="$final" py verifytarget "$RUN/t-status.json" "$RUN/t-accounts.json" pre
+            else
+                SM_FINAL="$final" py verifytarget "$RUN/t-status.json" "$RUN/t-accounts.json" post </dev/null
+            fi
+            rc=$?
+            ((rc == 0)) && return 0
+            ((rc == 6)) || return 1
+        fi
+        ((SECONDS < deadline)) || return 1
+        sleep 5
+    done
+}
+
+target_fail() {
+    warn "$1"
+    warn "正在停止 TARGET（保证同一账户不会在两边同时运行、TARGET 不会用错端口）"
+    rx "$R_STOP" || warn "停止 TARGET 失败，请立即手动在 TARGET 上执行 cd $TGT_APP && ./start.sh stop"
+    DIE_HINT="运行 bash $0 rollback 恢复到迁移前（账户回到 SOURCE、端口段恢复）；或查明原因后再运行 bash $0 apply 继续"
+    die "TARGET 核对没有通过"
+}
+
+do_start_target() {
+    step "启动 TARGET 进程（生成服务保持停止），核对每个账户的端口"
+    rx "$R_START" "$START_WAIT" || target_fail "TARGET 启动失败"
+    set_phase target_started
+    verify_target pre || target_fail "TARGET 上的配置或端口与预期不一致"
+    log_check
+    set_phase target_verified
+    ok "TARGET 核对通过"
+}
+
+read -r -d '' R_LOG <<'EOF_R'
+o="$(cat "$T_APP/split-migrate-backup-$TS/log.offset" 2>/dev/null || echo 0)"
+[[ -f logs/aistudio2api.log ]] || exit 0
+tail -c +$((o + 1)) logs/aistudio2api.log | grep -E 'IP 池固定分配已开启|原因=端口段变化|固定分配记录读取失败' | redact | cut -c1-400 | head -n 20
+EOF_R
+
+log_check() {
+    local lines
+    lines="$(rx "$R_LOG")"
+    [[ -n "$lines" ]] && printf '%s\n' "$lines" | sed 's/^/  日志：/'
+    if printf '%s' "$lines" | grep -q '固定分配记录读取失败'; then
+        target_fail "TARGET 读不出预置的固定分配表（日志“IP 池固定分配记录读取失败”），账户会被重新分配端口"
+    fi
+    if printf '%s' "$lines" | grep -q '原因=端口段变化'; then
+        target_fail "TARGET 日志里有账户因端口段变化被换了端口"
+    fi
+    if printf '%s' "$lines" | grep 'IP 池固定分配已开启' | grep -vq '沿用分配表'; then
+        target_fail "TARGET 没有沿用预置的固定分配表（日志是首次分配“IP 池固定分配已开启 | 端口=…”）"
+    fi
+    if printf '%s' "$lines" | grep -q '沿用分配表' && ! printf '%s' "$lines" | grep -q '段外重分=0'; then
+        target_fail "TARGET 日志显示有账户被重新分配到别的端口（段外重分不为 0）"
+    fi
+    printf '%s' "$lines" | grep -q '沿用分配表' || warn "TARGET 日志里没有找到“IP 池固定分配已开启（沿用分配表）”（不影响：上面已逐个核对端口）"
+}
+
+read -r -d '' R_AUTOSTART <<'EOF_R'
+# 参数：AUTO_START 最终那一行（空 = 删掉这一行）；只改这一行，改完读回核对
+f="$T_APP/.env"
+grep -vE '^[[:space:]]*(export[[:space:]]+)?AUTO_START[[:space:]]*=' "$f" >"$f.sm-tmp"
+[[ -n "$1" ]] && printf '%s\n' "$1" >>"$f.sm-tmp"
+chmod 600 "$f.sm-tmp" && mv -f "$f.sm-tmp" "$f" || exit 1
+n="$(grep -cE '^[[:space:]]*(export[[:space:]]+)?AUTO_START[[:space:]]*=' "$f")"
+if [[ -n "$1" ]]; then
+    [[ "$n" == 1 ]] && grep -qxF -- "$1" "$f" || { echo "TARGET .env 的 AUTO_START 读回来不对" >&2; exit 1; }
+else
+    [[ "$n" == 0 ]] || { echo "TARGET .env 里还有 AUTO_START" >&2; exit 1; }
+fi
+echo "TARGET .env 的 AUTO_START 已改为：${1:-（删除这一行，按默认 true）}"
+EOF_R
+
+gen_fail() {
+    DIE_HINT="TARGET 进程仍在运行、生成服务停止，账户端口已核对无误（不会用错 IP）。查看 TARGET 上 $TGT_APP/logs/aistudio2api.log 找原因，修好后运行 bash $0 apply 继续；或运行 bash $0 rollback 恢复到迁移前"
+    die "$1"
+}
+
+do_run_target() {
+    step "启动 TARGET 生成服务，再核对一次"
+    local state="" deadline
+    if ! rx 'tpid >/dev/null'; then
+        info "TARGET 进程没有在运行，先启动进程（生成服务保持停止）并重新核对端口"
+        rx "$R_START" "$START_WAIT" || target_fail "TARGET 启动失败"
+        verify_target pre || target_fail "TARGET 上的配置或端口与预期不一致"
+    fi
+    state="$(rx 'api GET /api/status' | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("state",""))' 2>/dev/null)"
+    if [[ "$state" == RUNNING ]]; then
+        info "TARGET 生成服务已经是 RUNNING"
+    else
+        rx 'API_TIMEOUT="$1" api POST /api/control/start "{}"' "$START_WAIT" | head -c 300 | redact | sed 's/^/  TARGET 返回：/'
+        echo
+    fi
+    deadline=$((SECONDS + 180))
+    while ((SECONDS < deadline)); do
+        state="$(rx 'api GET /api/status' | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("state",""))' 2>/dev/null)"
+        [[ "$state" == RUNNING || "$state" == STOPPED || "$state" == FAILED ]] && break
+        sleep 3
+    done
+    [[ "$state" == RUNNING ]] || gen_fail "TARGET 生成服务没有进入 RUNNING（现在是 ${state:-未知}）"
+    verify_target post || target_fail "TARGET 生成服务启动后核对没有通过"
+    rx "$R_AUTOSTART" "$(cat "$RUN/tgt/autostart.final")" ||
+        die "恢复 TARGET .env 的 AUTO_START 失败（TARGET 生成服务在运行；不改回的话 TARGET 下次重启后生成服务不会自动启动）。再运行 bash $0 apply 会重试这一步"
+    set_phase "done"
+    ok "TARGET 生成服务已运行；.env 的 AUTO_START 已改回迁移后应有的值"
+}
+
+cmd_apply() {
+    local p
+    if [[ -L "$STATE_ROOT/current" ]]; then
+        RUN="$(readlink -f "$STATE_ROOT/current")"
+        TS="$(cat "$RUN/ts")"
+        p="$(phase)"
+        if [[ "$p" == "done" ]]; then
+            info "上一次迁移已经完成（$RUN）。"
+            info "要撤销它：bash $0 rollback；要在此基础上再拆一次：先把 $STATE_ROOT/current 改名或删除，再运行 plan"
+            return 1
+        fi
+        info "继续上一次没有完成的 apply（$RUN，已完成的阶段：$p）"
+        ssh_open
+        [[ -f "$RUN/tprobe.json" ]] || die "运行目录不完整"
+    else
+        [[ -f "$STATE_ROOT/plan.last.json" ]] || die "请先运行 bash $0 plan 并确认方案"
+        TS="$(date +%Y%m%d-%H%M%S)"
+        RUN="$STATE_ROOT/runs/$TS"
+        mkdir -p "$RUN" && printf '%s\n' "$TS" >"$RUN/ts" && printf 'new\n' >"$RUN/state" || die "无法创建 $RUN"
+        if ! survey; then
+            rm -rf "$RUN"
+            die "检查没有通过（见上面），没有做任何改动"
+        fi
+        if [[ "$(py planfield cut)" != "$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["cut"])' "$STATE_ROOT/plan.last.json")" ]]; then
+            rm -rf "$RUN"
+            die "拆分点与上次 plan 的不同（账户或端口有变化），请重新运行 plan 确认"
+        fi
+        if [[ "$(tkv RUNNING)" == 1 ]]; then
+            rm -rf "$RUN"
+            die "TARGET 上的程序正在运行；apply 要求 TARGET 是停止状态（在 TARGET 上 cd $TGT_APP && ./start.sh stop）"
+        fi
+        echo
+        if ! confirm "将把 TARGET 段端口上的 $(py planfield moved_count) 个账户迁到 $TARGET（端口不变）。"; then
+            rm -rf "$RUN"
+            info "已取消，没有做任何改动"
+            return 1
+        fi
+        ln -sfn "$RUN" "$STATE_ROOT/current" || die "无法写 $STATE_ROOT/current"
+    fi
+    DIE_HINT="修好原因后再运行 bash $0 apply 从停下的地方继续；或运行 bash $0 rollback 恢复到迁移前"
+    at_least backed_up || do_backup
+    at_least autoreplace_off || do_autoreplace_off
+    at_least snapshotted || do_snapshot
+    at_least moved || do_move_dirs
+    at_least deleted || do_delete
+    at_least shrunk || do_shrink
+    at_least transferred || do_transfer
+    at_least target_prepared || do_prepare_target
+    if ! at_least target_started; then
+        do_start_target
+    elif ! at_least target_verified; then
+        step "核对 TARGET（上次启动后没有完成核对）"
+        rx 'tpid >/dev/null' || rx "$R_START" "$START_WAIT" || target_fail "TARGET 启动失败"
+        verify_target pre || target_fail "TARGET 上的配置或端口与预期不一致"
+        log_check
+        set_phase target_verified
+    fi
+    at_least "done" || do_run_target
+    DIE_HINT=""
+    echo
+    cmd_status_inner
+    echo
+    ok "迁移完成。SOURCE 端口 $(py planfield port_start)-$(py planfield cut)，TARGET 端口 $(($(py planfield cut) + 1))-$(py planfield port_end)；$(py planfield moved_count) 个账户已在 TARGET 上按原端口运行"
+    info "要撤销：bash $0 rollback"
+}
+
+# ------------------------------------------------------------------------------------------- rollback
+read -r -d '' R_PULL <<'EOF_R'
+# 标准输入为账户 ID 列表；输出这些账户的凭据文件、TARGET 的固定分配表与登记表（tar）
+p="$(primary)"; out="$(mktemp -d)"
+mkdir -p "$out/accounts" "$out/reg"
+while read -r id; do
+    for d in "$p/$id" "$p/.split-migrate-$TS/$id"; do
+        [[ -d "$d" ]] || continue
+        mkdir -p "$out/accounts/$id"
+        for f in account.json storage-state.json camoufox-fingerprint.json runtime-state.json studio-key.json; do
+            [[ -f "$d/$f" ]] && cp -p "$d/$f" "$out/accounts/$id/"
+        done
+        break
+    done
+done
+[[ -f runtime/proxy-pool-fixed.json ]] && cp -p runtime/proxy-pool-fixed.json "$out/fixed.json"
+for f in .disable-reasons.json .auth-required.json .permission-denied.json .org-disabled.json .onboarding.json; do
+    [[ -f "$p/$f" ]] && cp -p "$p/$f" "$out/reg/"
+done
+tar -C "$out" -cf - . ; rc=$?
+rm -rf "$out"
+exit $rc
+EOF_R
+
+read -r -d '' R_CLEAN <<'EOF_R'
+# 标准输入为账户 ID 列表：把它们从 TARGET 账户目录与暂存目录挪到 split-migrate-returned-TS/（不删除），清掉暂存目录
+[[ -z "$(tpid)" ]] || { echo "TARGET 上的程序正在运行" >&2; exit 1; }
+p="$(primary)"; ret="$T_APP/split-migrate-returned-$TS"; n=0
+mkdir -p "$ret" || exit 1
+while read -r id; do
+    for d in "$p/$id" "$p/.split-migrate-$TS/$id"; do
+        [[ -d "$d" ]] || continue
+        rm -rf "$ret/$id" && mv "$d" "$ret/$id" || exit 1
+        n=$((n + 1))
+    done
+done
+rm -rf "$p/.split-migrate-$TS"
+echo "TARGET：$n 个账户目录已移出账户目录（保存在 $ret，确认无用后可删除）"
+EOF_R
+
+# stashed_any：暂存目录里是否有本次迁走的账户目录（移动中途停下时 phase 还不到 moved）
+stashed_any() {
+    local id root
+    [[ -f "$RUN/moved-dirs.tsv" ]] || return 1
+    while IFS=$'\t' read -r id root; do
+        [[ -d "$root/.split-migrate-$TS/$id" ]] && return 0
+    done <"$RUN/moved-dirs.tsv"
+    return 1
+}
+
+# restore_autostart_line：rollback 启动 SOURCE 时临时写进 .env 的 AUTO_START=false 改回去（没人动过 .env 时整份原样恢复）
+restore_autostart_line() {
+    local line=""
+    [[ -f "$RUN/rb/env.restored" ]] || return 0
+    if [[ -f "$RUN/rb/env.autostart-false" ]] && cmp -s "$SRC_APP/.env" "$RUN/rb/env.autostart-false"; then
+        cp -p "$RUN/rb/env.restored" "$SRC_APP/.env.sm-tmp" && chmod 600 "$SRC_APP/.env.sm-tmp" &&
+            mv -f "$SRC_APP/.env.sm-tmp" "$SRC_APP/.env" || die "改回 SOURCE .env 的 AUTO_START 失败"
+    else
+        line="$(py envline "$RUN/rb/env.restored" AUTO_START)"
+        py envset "$SRC_APP/.env" AUTO_START "${line:--}" || die "改回 SOURCE .env 的 AUTO_START 失败"
+    fi
+    rm -f "$RUN/rb/env.autostart-false"
+    info "SOURCE .env 的 AUTO_START 已改回回滚前的写法（${line:-原样恢复}）"
+}
+
+cmd_rollback() {
+    [[ -L "$STATE_ROOT/current" ]] || die "没有可回滚的 apply 记录（$STATE_ROOT/current 不存在）"
+    RUN="$(readlink -f "$STATE_ROOT/current")"
+    TS="$(cat "$RUN/ts")"
+    local p target_ran=0 id root s e auto partial=0 target_gone=0
+    p="$(phase)"
+    info "回滚 $RUN（apply 已完成的阶段：$p）"
+    if ! at_least moved && { [[ -f "$RUN/moving" ]] || stashed_any; }; then
+        partial=1
+        warn "apply 在移动账户目录的中途停下（已有账户目录在暂存目录里）：按完整流程恢复（需要重启 SOURCE）"
+    fi
+    confirm "回滚会把迁走的账户放回 SOURCE、恢复端口段（需要重启 SOURCE），并让 TARGET 恢复原样、保持停止。" ||
+        { info "已取消"; return 1; }
+    DIE_HINT="修好原因后可以再次运行 bash $0 rollback（每一步都可以重复执行）"
+    auto="$(py srcfield auto_replace)"
+    if ! at_least moved && ((partial == 0)); then
+        step "apply 还没有移动任何账户：只恢复 SOURCE 的自动换端口上限（不重启，也不需要连 TARGET）"
+        if [[ -f "$RUN/backup/source/env" ]]; then
+            local untouched=0
+            [[ -f "$RUN/backup/source/env.after" ]] && cmp -s "$SRC_APP/.env" "$RUN/backup/source/env.after" && untouched=1
+            py putconfig --auto-replace "$auto" --backup "$RUN/backup/source/env" || die "恢复自动换端口上限失败"
+            if ((untouched)); then
+                cp -p "$RUN/backup/source/env" "$SRC_APP/.env" && info "SOURCE .env 已原样恢复为 apply 之前的备份"
+            fi
+        fi
+        finish_rollback
+        return 0
+    fi
+    s="$(py planfield port_start)"
+    e="$(py planfield port_end)"
+    at_least target_started && target_ran=1
+    [[ -f "$RUN/rb/target_ran" ]] && target_ran=1
+    mkdir -p "$RUN/rb" && { ((target_ran)) && : >"$RUN/rb/target_ran"; }
+
+    if at_least shrunk; then
+        if [[ "${TARGET_GONE:-}" == 1 ]]; then
+            warn "按 TARGET_GONE=1 跳过 TARGET：不停止、不清理、不恢复 TARGET$( ((target_ran)) && [[ ! -f "$RUN/rb/pulled.done" ]] && printf '，也取不回 TARGET 上更新过的凭据（改用 SOURCE 暂存的迁移前副本）')"
+            warn "只能在 TARGET 已关机或永久连不上时这样做。TARGET 以后再上线前，必须先在 TARGET 上停止程序（./start.sh stop）并把这些账户目录移出账户目录，否则同一账户会在两台服务器同时运行"
+            confirm_word "确认 TARGET 已经关机/永久连不上、不会再自动启动这些账户。" "${TARGET#*@}" || { info "已取消"; return 1; }
+            target_gone=1
+        else
+            ssh_open
+            step "停止 TARGET"
+            stop_target
+            if ((target_ran)) && [[ ! -f "$RUN/rb/pulled.done" ]]; then
+                step "从 TARGET 取回迁过去账户的最新凭据文件、固定分配表与登记表"
+                rm -rf "$RUN/rb/pulled" && mkdir -p "$RUN/rb/pulled" || die "无法创建目录"
+                cut -f1 "$RUN/moved.tsv" | rxi "$R_PULL" | tar -C "$RUN/rb/pulled" -xpf - || die "从 TARGET 取回文件失败"
+                chmod -R go-rwx "$RUN/rb/pulled"
+                : >"$RUN/rb/pulled.done"
+                ok "已取回 $(find "$RUN/rb/pulled/accounts" -mindepth 1 -maxdepth 1 -type d | wc -l) 个账户的文件"
+            fi
+            step "把 TARGET 恢复到迁移前（账户目录移出、.env 等文件按备份恢复、保持停止）"
+            cut -f1 "$RUN/moved.tsv" | rxi "$R_CLEAN" || die "清理 TARGET 账户目录失败"
+            rx "$R_RESTORE" || die "恢复 TARGET 文件失败"
+            ok "TARGET 已恢复并保持停止"
+        fi
+    fi
+
+    if [[ -f "$RUN/rb/source_restored" ]]; then
+        info "SOURCE 的文件与账户目录上次已经恢复，直接启动并核对"
+    else
+    step "停止 SOURCE（账户放回、端口记录恢复需要重启才生效）"
+    (cd "$SRC_APP" && bash ./start.sh stop 9>&- 2>&1 | redact)
+    local i
+    for ((i = 0; i < 60; i++)); do
+        src_running || break
+        sleep 1
+    done
+    ((i < 60)) || die "SOURCE 进程没有停止"
+    ok "SOURCE 已停止"
+
+    step "恢复 SOURCE：.env 端口段 $s-$e、固定分配表、登记表、账户目录"
+    py envrestore "$RUN/backup/source/env" "$RUN/backup/source/env.after" || die "恢复 SOURCE .env 失败"
+    # 记下恢复后的 .env（下面启动时临时改 AUTO_START，核对完再改回这份的写法）；重复运行时保留第一次的
+    [[ -f "$RUN/rb/env.restored" ]] || cp -p "$SRC_APP/.env" "$RUN/rb/env.restored" || die "保存 SOURCE .env 副本失败"
+    cp -p "$SRC_APP/runtime/proxy-pool-fixed.json" "$RUN/rb/fixed.before-rollback.$(date +%s).json" 2>/dev/null
+    # 只有核对通过、生成服务运行过的 TARGET 才可能因“坏 IP 自动换”合法地改过端口；核对没通过时一律按快照恢复
+    local tfixed="-" use_t=0
+    if ((target_ran)) && at_least target_verified && [[ -f "$RUN/rb/pulled/fixed.json" ]]; then
+        tfixed="$RUN/rb/pulled/fixed.json"
+        use_t=1
+    fi
+    py rollbackfixed "$SRC_APP/runtime/proxy-pool-fixed.json" "$RUN/snap/proxy-pool-fixed.json" "$tfixed" "$RUN/rb/fixed.json" "$use_t" ||
+        die "生成 SOURCE 固定分配表失败"
+    cp "$RUN/rb/fixed.json" "$SRC_APP/runtime/proxy-pool-fixed.json.sm-tmp" && chmod 600 "$SRC_APP/runtime/proxy-pool-fixed.json.sm-tmp" &&
+        mv -f "$SRC_APP/runtime/proxy-pool-fixed.json.sm-tmp" "$SRC_APP/runtime/proxy-pool-fixed.json" || die "写 SOURCE 固定分配表失败"
+    local primary pulled_reg="-"
+    primary="$(src_primary)"
+    ((target_ran)) && [[ -d "$RUN/rb/pulled/reg" ]] && pulled_reg="$RUN/rb/pulled/reg"
+    rm -rf "$RUN/rb/reg" && mkdir -p "$RUN/rb/reg"
+    py mergeback "$RUN/snap/registries" "$pulled_reg" "$primary" "$RUN/rb/reg" || die "合并登记表失败"
+    for f in "$RUN/rb/reg/".[a-z]*.json; do
+        [[ -f "$f" ]] || continue
+        cp "$f" "$primary/$(basename "$f").sm-tmp" && chmod 600 "$primary/$(basename "$f").sm-tmp" &&
+            mv -f "$primary/$(basename "$f").sm-tmp" "$primary/$(basename "$f")" || die "写登记表失败"
+    done
+    local n=0 overlay=0
+    while IFS=$'\t' read -r id root; do
+        if [[ -d "$root/.split-migrate-$TS/$id" ]]; then
+            [[ -e "$root/$id" ]] && die "账户 $id 同时在原位置和暂存目录里，请人工处理"
+            mv "$root/.split-migrate-$TS/$id" "$root/$id" || die "放回 $id 失败"
+            n=$((n + 1))
+        fi
+        [[ -d "$root/$id" ]] || die "找不到账户 $id 的目录（暂存目录里也没有）"
+        if ((target_ran)) && [[ -d "$RUN/rb/pulled/accounts/$id" ]]; then
+            cp -p "$RUN/rb/pulled/accounts/$id/"* "$root/$id/" || die "用 TARGET 上的最新文件覆盖 $id 失败"
+            overlay=$((overlay + 1))
+        fi
+    done <"$RUN/moved-dirs.tsv"
+    while read -r root; do rmdir "$root/.split-migrate-$TS" 2>/dev/null; done < <(cut -f2 "$RUN/moved-dirs.tsv" | sort -u)
+    : >"$RUN/rb/source_restored"
+    ok "已放回 $n 个账户目录$( ((overlay)) && printf '（其中 %d 个用 TARGET 上更新过的凭据文件）' "$overlay")"
+    fi
+
+    step "启动 SOURCE 进程（生成服务先保持停止），核对每个账户回到原端口后再启动生成服务"
+    if src_running; then
+        info "SOURCE 进程已在运行"
+    else
+        # 不用进程环境变量传 AUTO_START（会一直留在进程里，之后在管理页保存配置就会写进 .env）：临时改 .env 这一行，核对完改回
+        [[ -f "$RUN/rb/env.restored" ]] || cp -p "$SRC_APP/.env" "$RUN/rb/env.restored" || die "保存 SOURCE .env 副本失败"
+        py envset "$SRC_APP/.env" AUTO_START "AUTO_START=false" && cp -p "$SRC_APP/.env" "$RUN/rb/env.autostart-false" ||
+            die "临时设置 SOURCE .env 的 AUTO_START=false 失败"
+        (cd "$SRC_APP" && bash ./start.sh start 9>&- 2>&1 | redact)
+    fi
+    src_running || die "SOURCE 进程没有起来，查看 $SRC_APP/logs/aistudio2api.log（.env 的 AUTO_START 暂时为 false，再次运行 rollback 通过后会改回）"
+    py verifyrestored "$START_WAIT" ||
+        die "SOURCE 恢复后核对没有通过（生成服务保持停止；.env 的 AUTO_START 暂时为 false）。查明原因后再次运行 bash $0 rollback，通过后会启动生成服务并改回 AUTO_START"
+    if [[ "$(py srcfield state)" != STOPPED ]]; then
+        py ensurerunning "$START_WAIT" ||
+            die "SOURCE 生成服务没有进入 RUNNING（进程在运行、账户与端口已恢复；.env 的 AUTO_START 暂时为 false）。请在管理页查看原因，之后再次运行 bash $0 rollback 会改回 AUTO_START"
+    else
+        warn "迁移前 SOURCE 生成服务是 STOPPED，保持停止"
+    fi
+    restore_autostart_line
+    finish_rollback "$target_gone"
+}
+
+finish_rollback() {
+    set_phase_rb
+    rm -f "$STATE_ROOT/current"
+    DIE_HINT=""
+    if [[ "${1:-0}" == 1 ]]; then
+        ok "回滚完成（记录保留在 $RUN）。SOURCE 端口段与账户已恢复；TARGET 没有处理（TARGET_GONE=1），它再上线前务必先停止程序并移走迁过去的账户目录"
+    else
+        ok "回滚完成（记录保留在 $RUN）。SOURCE 端口段与账户已恢复，TARGET 保持停止"
+    fi
+}
+set_phase_rb() { printf 'rolled_back\n' >"$RUN/state"; }
+
+# ------------------------------------------------------------------------------------------- status
+cmd_status_inner() {
+    local tst="-" tacc="-"
+    if rx 'tpid >/dev/null'; then
+        if fetch_target 2>/dev/null; then
+            tst="$RUN/t-status.json"
+            tacc="$RUN/t-accounts.json"
+        fi
+    fi
+    py status "$tst" "$tacc"
+}
+
+cmd_status() {
+    if [[ -L "$STATE_ROOT/current" ]]; then
+        RUN="$(readlink -f "$STATE_ROOT/current")"
+        TS="$(cat "$RUN/ts")"
+        info "当前迁移记录：$RUN（阶段：$(phase)）"
+    else
+        RUN="$STATE_ROOT/status"
+        rm -rf "$RUN" && mkdir -p "$RUN"
+        info "没有进行中或已完成的迁移记录"
+    fi
+    if ssh_open soft; then
+        cmd_status_inner
+    else
+        warn "连不上 TARGET，只显示 SOURCE"
+        py status - -
+    fi
+}
+
+# ------------------------------------------------------------------------------------------- main
+main() {
+    local cmd="${1:-}"
+    case "$cmd" in
+        plan | apply | rollback | status) ;;
+        *)
+            sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+            return 2
+            ;;
+    esac
+    need_tools
+    mkdir -p "$STATE_ROOT" && chmod 700 "$STATE_ROOT" || die "无法创建 $STATE_ROOT"
+    # 新服务器地址：第一次运行时用 TARGET=root@IP 指定并记下；之后不用再写。已记下的与这次指定的不同时拒绝（防止迁移中途换了目标）
+    local saved_target=""
+    [[ -f "$STATE_ROOT/target" ]] && saved_target="$(<"$STATE_ROOT/target")"
+    if [[ -z "$TARGET" ]]; then
+        TARGET="$saved_target"
+    elif [[ -n "$saved_target" && "$TARGET" != "$saved_target" ]]; then
+        die "已记下的新服务器是 $saved_target，这次指定的是 $TARGET。确实要换，先确认没有进行中的迁移（status），再删除 $STATE_ROOT/target 后重新运行 plan"
+    fi
+    [[ -n "$TARGET" ]] || die "第一次运行请指定新服务器，例如：TARGET=root@<新服务器IP> bash $0 plan（之后会记住，不用再写）"
+    [[ "$TARGET" =~ ^[A-Za-z0-9._-]+@[A-Za-z0-9.:_-]+$ ]] || die "TARGET 格式不对：$TARGET（应为 root@IP）"
+    [[ -n "$saved_target" ]] || { printf '%s\n' "$TARGET" >"$STATE_ROOT/target" && chmod 600 "$STATE_ROOT/target"; } || die "无法记下 TARGET"
+    if [[ "$cmd" != status ]]; then
+        # 同一时间只允许一个 plan/apply/rollback（文件描述符 9 持锁；后台常驻进程启动时都关掉它）
+        exec 9>>"$STATE_ROOT/.lock" || die "无法打开锁文件 $STATE_ROOT/.lock"
+        flock -n 9 || die "另一个 split-migrate（plan/apply/rollback）正在运行；等它结束后再运行（或确认没有在运行后删除 $STATE_ROOT/.lock）"
+    fi
+    write_lib
+    "cmd_$cmd"
+}
+
+main "$@"
