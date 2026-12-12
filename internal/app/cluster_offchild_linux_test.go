@@ -315,7 +315,8 @@ func startOffChild(t *testing.T, dir string, invalidBodyLog bool) (*appChild, in
 
 // TestOffModeChildProcess 集群模式关闭时真实的 Run → runCommand → runServer（子进程，AUTO_START=true、两个停用的账户）：
 // 第一次“自动启动未成功 | 没有可用账户”之前只装配一次（运行时装配 | 1/3），自动启动直接启动这个初始实例；整个输出没有“集群”、
-// 没有联系上游、没有数据竞争；没有 runtime/cluster；多服务器的管理接口与没有注册的 /api/ 路径、节点内部接口与没有注册的页面路径逐字节相同
+// 没有联系上游、没有数据竞争；没有 runtime/cluster；多服务器的管理接口与没有注册的 /api/ 路径、节点内部接口与没有注册的页面路径逐字节相同；
+// 登录地址那一行恰有一行、与 C2 相同（带 .admin-token 里的令牌，不是节点模式的 L54；C3 规格 §0.10 第 5 项）
 func TestOffModeChildProcess(t *testing.T) {
 	if testing.Short() {
 		t.Skip("-short：跳过子进程测试")
@@ -363,6 +364,11 @@ func TestOffModeChildProcess(t *testing.T) {
 
 	child.stop()
 	lines := child.output()
+	login := "管理页面登录地址（打开一次后浏览器记住登录；令牌保存在 .admin-token）| " + base + "/?admin_token=" + adminToken
+	if logins := slices.DeleteFunc(slices.Clone(lines), func(line string) bool { return !strings.Contains(line, "管理页面登录地址") }); len(logins) != 1 ||
+		!strings.Contains(logins[0], login) {
+		t.Fatalf("应恰有一行 C2 的登录地址（带令牌）：%q", logins)
+	}
 	failedAt := appChildLineIndex(lines, autoStartFailed)
 	before := lines[:failedAt]
 	assemblies := 0

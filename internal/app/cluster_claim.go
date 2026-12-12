@@ -328,8 +328,10 @@ func (manager *runtimeManager) switchGeneration(stops uint64, claimed func()) er
 }
 
 // nodeStatus 返回节点状态（不取 node.mu：认领装配期间照常回答；只读原子量、epoch 表的快照与 IP 池的端口计数，不取走待上报的端口变化；
-// 已认领时为分配摘要扫一遍账户目录，只列目录，与目录扫描的一轮相同）。写了主控 ID 或协议版本时校验（409，与认领相同）
-func (manager *runtimeManager) nodeStatus(_ context.Context, probe cluster.StatusRequest) (cluster.NodeStatus, error) {
+// 已认领时为分配摘要扫一遍账户目录，只列目录，与目录扫描的一轮相同）。写了主控 ID 或协议版本时校验（409，与认领相同）。C3 另报：
+// 写了 ack_seq 时先删掉主控已经记下的端口变化，再照读还没有确认收到的（nodeStatusPorts，D14）；机器指标（读不出来时没有）；号池的账户、
+// Worker 与进行中的请求数（读不出来时没有，D13）；已应用的浏览器 nice（还没收到 node-settings 时没有）；管理监听是否在回环地址
+func (manager *runtimeManager) nodeStatus(ctx context.Context, probe cluster.StatusRequest) (cluster.NodeStatus, error) {
 	node := manager.cluster.nodeRuntime()
 	if node == nil {
 		return cluster.NodeStatus{}, errClusterOff
@@ -343,11 +345,7 @@ func (manager *runtimeManager) nodeStatus(_ context.Context, probe cluster.Statu
 		State: cluster.NodeStateInert, InertReason: node.reason(), Service: manager.serviceState(),
 		Time: now.UTC(), BootMS: now.Sub(node.started).Milliseconds(),
 	}
-	report := manager.proxyPool.clusterPortCounts()
-	status.Ports = cluster.NodePorts{Owned: report.Owned, Releasing: report.Releasing, Counts: make(map[string]int, len(report.Counts))}
-	for port, count := range report.Counts {
-		status.Ports.Counts[strconv.Itoa(port)] = count
-	}
+	status.Ports = manager.nodeStatusPorts(probe.AckSeq)
 	if node.claimed.Load() {
 		status.State = cluster.NodeStateClaimed
 		if assign := node.assign.Load(); assign != nil {
@@ -356,6 +354,12 @@ func (manager *runtimeManager) nodeStatus(_ context.Context, probe cluster.Statu
 		status.AssignDigest = manager.nodeAssignDigest(node)
 	}
 	status.Staged = listStaged(node.realAuth)
+	status.Host = node.nodeHostStats()
+	status.Accounts, status.Workers, status.Inflight = manager.nodeServiceCounts(ctx)
+	if nice, ok := node.browserNice(); ok {
+		status.BrowserNice = &nice
+	}
+	status.ListenLoopback = manager.nodeListenLoopback()
 	return status, nil
 }
 

@@ -202,15 +202,17 @@ func publicAPIConfig(manager *runtimeManager, cfg config.Config, adminToken stri
 		Ledger: manager.requestLedger(), ResponseStates: manager.responseStatePersister(), UltraExclusive: manager.activeUltraExclusive,
 		ProPool: manager.activeProPool, StreamDataHeartbeat: manager.activeStreamDataHeartbeat, OmniIgnoreSystemPrompt: manager.activeOmniIgnoreSystemPrompt,
 		MediaDir: mediaDir, MediaLinks: manager.mediaLinks,
-		// 多服务器：集群模式关闭时管理接口的包装器纯透传，公开 API 的惰性节点判定为 nil（处理链不多一层）
-		Cluster: manager.clusterAdmin(), ClusterUnavailable: manager.clusterPublicUnavailable(),
+		// 多服务器：集群模式关闭时管理接口的包装器纯透传，公开 API 的惰性节点判定为 nil（处理链不多一层），登录 Cookie 的名字为空（沿用
+		// aistudio2api_admin）；节点另起登录 Cookie 的名字，与主控的分开
+		Cluster: manager.clusterAdmin(), ClusterUnavailable: manager.clusterPublicUnavailable(), AdminCookieName: manager.clusterAdminCookieName(),
 	}
 }
 
-// serverHandler 返回管理监听的处理器（runServer 与金样共用，金样经过的就是生产的处理器）：公开 API 与管理接口，节点模式另挂节点内部接口
+// serverHandler 返回管理监听的处理器（runServer 与金样共用，金样经过的就是生产的处理器）：公开 API 与管理接口，节点模式另挂节点内部接口、
+// 管理页登录 Cookie 另起名字（clusterAdminCookieName）
 func serverHandler(manager *runtimeManager, cfg config.Config, adminToken string, stopping <-chan struct{}) http.Handler {
 	return rootHandlerWith(api.NewHandler(manager, publicAPIConfig(manager, cfg, adminToken, stopping)), cfg.AdminPassword,
-		adminToken, manager.clusterInternalHandler())
+		adminToken, manager.clusterAdminCookieName(), manager.clusterInternalHandler())
 }
 
 // autoStartAtBoot 判断进程启动时是否按 AUTO_START 自动启动生成服务：节点等主控认领之后才启动
@@ -277,7 +279,12 @@ func runServer(ctx context.Context, cfg config.Config, options commandOptions, m
 	address := browserAddress(listener.Addr().String())
 	adminURL := "http://" + address + "/?admin_token=" + adminToken
 	manager.requests.log("service", "INFO", "管理服务就绪 | 地址=http://"+address)
-	manager.requests.log("service", "INFO", "管理页面登录地址（打开一次后浏览器记住登录；令牌保存在 "+tokenPath+"）| "+adminURL)
+	if manager.clusterHidesLoginToken() {
+		// 多服务器的节点：令牌只在主控的服务器页显示（经节点视图能看到节点的运行日志，D60）
+		manager.requests.log("service", "INFO", clusterLogNodeLoginHint(tokenPath))
+	} else {
+		manager.requests.log("service", "INFO", "管理页面登录地址（打开一次后浏览器记住登录；令牌保存在 "+tokenPath+"）| "+adminURL)
+	}
 	if options.openUI {
 		if err := openBrowser(adminURL); err != nil {
 			manager.requests.log("service", "WARN", "管理页面打开失败 | "+err.Error())
@@ -320,12 +327,13 @@ func runServer(ctx context.Context, cfg config.Config, options commandOptions, m
 // rootHandler 将公开 API 与内嵌管理端挂载到同一服务；/trace/、/ultra/ 与 /pro/ 和 /v1 一样交给公开 API（只校验 API key），
 // 不经过管理页面的令牌校验（PRO_POOL=false 时 /pro 由公开 API 按协议返回 404）；/media/ 为生成媒体的链接（不校验 API key，见 api.handleMedia）
 func rootHandler(apiHandler http.Handler, adminPassword string, adminToken string) http.Handler {
-	return rootHandlerWith(apiHandler, adminPassword, adminToken, nil)
+	return rootHandlerWith(apiHandler, adminPassword, adminToken, "", nil)
 }
 
 // rootHandlerWith 与 rootHandler 相同，internal 不为 nil 时（节点模式）另把 /internal/cluster/v1/ 交给节点内部接口（按节点令牌认证，
-// 不经过管理页面的令牌校验）；为 nil 时不注册这个前缀，请求照旧落到管理页
-func rootHandlerWith(apiHandler http.Handler, adminPassword string, adminToken string, internal http.Handler) http.Handler {
+// 不经过管理页面的令牌校验）；为 nil 时不注册这个前缀，请求照旧落到管理页。cookieName 为管理页登录 Cookie 的名字（空为
+// api.AdminTokenCookie，与 api.Config.AdminCookieName 相同）
+func rootHandlerWith(apiHandler http.Handler, adminPassword string, adminToken string, cookieName string, internal http.Handler) http.Handler {
 	root := http.NewServeMux()
 	root.Handle("/health", apiHandler)
 	root.Handle("/api/", apiHandler)
@@ -338,7 +346,7 @@ func rootHandlerWith(apiHandler http.Handler, adminPassword string, adminToken s
 	if internal != nil {
 		root.Handle("/internal/cluster/v1/", internal)
 	}
-	root.Handle("/", api.AdminPageMiddleware(adminPassword, adminToken, webui.Handler()))
+	root.Handle("/", api.AdminPageMiddlewareNamed(cookieName, adminPassword, adminToken, webui.Handler()))
 	return securityHeaders(root)
 }
 

@@ -624,7 +624,8 @@ func TestRunCommandOffNoClusterSideEffects(t *testing.T) {
 }
 
 // TestClusterHooksLiteralNil 交给 API 路由的多服务器钩子在不需要时是字面的 nil（与 nil 用 == 比较为真），不是包着 nil 的接口或函数：
-// 测试直接构造的管理器（cluster 为 nil）四个都为 nil；集群模式关闭时只有管理接口不为 nil（包装器纯透传，ClusterMode 为 off）
+// 测试直接构造的管理器（cluster 为 nil）四个都为 nil；集群模式关闭时只有管理接口不为 nil（包装器纯透传，ClusterMode 为 off）。两者的
+// 登录地址那一行照旧带令牌、登录 Cookie 的名字为空（与 C2 相同，D60 只改节点模式）
 func TestClusterHooksLiteralNil(t *testing.T) {
 	cfg := config.Default()
 	handBuilt := &runtimeManager{}
@@ -654,6 +655,10 @@ func TestClusterHooksLiteralNil(t *testing.T) {
 		if public.ClusterUnavailable != nil || (public.Cluster == nil) != (manager.cluster == nil) {
 			t.Fatalf("%s：publicAPIConfig 的多服务器钩子不对：Cluster=%v ClusterUnavailable 非 nil=%t", name, public.Cluster,
 				public.ClusterUnavailable != nil)
+		}
+		if manager.clusterHidesLoginToken() || manager.clusterAdminCookieName() != "" || public.AdminCookieName != "" {
+			t.Fatalf("%s：登录地址那一行与登录 Cookie 应与 C2 相同：%t %q %q", name, manager.clusterHidesLoginToken(),
+				manager.clusterAdminCookieName(), public.AdminCookieName)
 		}
 	}
 }

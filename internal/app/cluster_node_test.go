@@ -63,6 +63,8 @@ func newNodeTestEnv(t *testing.T, options nodeTestOptions) *nodeTestEnv {
 		t.Setenv(key, "")
 		os.Unsetenv(key)
 	}
+	// 开发者 shell 里的 CAMOUFOX_PATH 不进节点认 Camoufox 进程的目录（clusterCamoufoxDirs）：调整优先级的协程只扫临时目录下的 runtime/camoufox
+	t.Setenv("CAMOUFOX_PATH", "")
 	root := t.TempDir()
 	t.Chdir(root)
 	useClusterGOOS(t, "linux")

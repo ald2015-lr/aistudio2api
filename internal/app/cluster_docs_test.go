@@ -41,14 +41,18 @@ func assertClusterLogPathless(t *testing.T, line string, roots ...string) {
 // 且不带绝对路径。只列已经会写出来的日志：集群模式关闭时启动的 L25；主控的 L15～L19、L22、L26、L31 与 C1 的权限修正提示；单机与主控之间
 // 热切换与多服务器设置接口的 L20、L21、L23、L24、L27、L28、L30，与 C3 设置接口逐项修改的 L49（L27 是它的一种，文档里同一行模板）；节点的 L1～L5、L10～L14（含 L12 移不走的那一行）、L29 与节点目录建不出来
 // 的那一行；认领的 L6～L9 与认领时写的 C1 日志（对账、补完与丢弃迁入、暂存、端口归属变化与不归本机的暂停：C1 的文案没有提成函数，取自
-// 真实的场景；几种失败的收尾在测试里造不出来，按源文件里的格式串填值对照，见 c1SourceLine）
+// 真实的场景；几种失败的收尾在测试里造不出来，按源文件里的格式串填值对照，见 c1SourceLine）；C3 节点的 L50（node-settings 改了 nice）、
+// L51（调整浏览器优先级失败）与 L54（节点模式的登录提示，替代带令牌的登录地址）。
+//
+// 最后对照“## 多服务器”一节的模板行：这一节的每一行都要是这里对照过的模板（文案函数的与 clusterDocCapturedPrefixes 列的 C1 日志），
+// 行数与这些模板去重之后的个数相同：文档多出一行没有对照的模板、或留着已经不写的日志的模板时失败（handoff §4 第 6 项）
 func TestClusterLogLinesDocumented(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "logging.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	doc := string(data)
-	for _, test := range []struct {
+	formatters := []struct {
 		prefix string
 		lines  []string
 	}{
@@ -100,7 +104,15 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 		{"集群节点：认领失败", []string{
 			clusterLogNodeClaimFailed("集群：账户目录与入口守卫管辖的目录不一致"), clusterLogNodeClaimFailed(errClusterShuttingDown.Error()),
 		}},
-	} {
+		{"集群节点：浏览器优先级已更新", []string{clusterLogNodeNiceUpdated(0), clusterLogNodeNiceUpdated(19)}},
+		{"集群节点：调整浏览器优先级失败", []string{
+			clusterLogNodeReniceFailed(1, "设置线程的 nice：operation not permitted"), clusterLogNodeReniceFailed(0, "读不出进程列表：no such file or directory"),
+		}},
+		{"管理页面登录地址：", []string{clusterLogNodeLoginHint(adminTokenPath(".env"))}},
+	}
+	covered := make(map[string]bool)
+	for _, test := range formatters {
+		covered[docLogTemplate(t, doc, test.prefix)] = true
 		pattern := docLogPattern(docLogTemplate(t, doc, test.prefix))
 		for _, line := range test.lines {
 			if !pattern.MatchString(line) {
@@ -108,6 +120,20 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 			}
 			assertClusterLogPathless(t, line)
 		}
+	}
+	// 模板行的个数：文案函数的模板加上 C1 日志的模板（clusterDocCapturedPrefixes，由下面的端到端场景对照），去重之后与“## 多服务器”一节的
+	// 模板行一一对应
+	for _, prefix := range clusterDocCapturedPrefixes {
+		covered[docLogTemplate(t, doc, prefix)] = true
+	}
+	rows := docSectionLogTemplates(doc, "## 多服务器")
+	for _, row := range rows {
+		if !covered[row] {
+			t.Fatalf("“多服务器”一节的模板 %q 没有对照（测试里加上它，或删掉已经不写的日志的这一行）", row)
+		}
+	}
+	if len(rows) != len(covered) {
+		t.Fatalf("“多服务器”一节有 %d 行模板，测试对照了 %d 种（有重复的行，或对照的模板不在这一节）", len(rows), len(covered))
 	}
 
 	// 端到端：集群模式关闭、state.json 在而主控开着或读不出来时，启动判定留下的提示经 startCluster 写出，与文档的模板一致
@@ -414,6 +440,36 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 			}
 		}
 	})
+}
+
+// clusterDocCapturedPrefixes 为 docs/logging.md“多服务器”一节里没有文案函数的日志（C1 的认领对账、迁入、暂存与 IP 池端口归属的几行）：
+// TestClusterLogLinesDocumented 的端到端场景（“认领”与“认领时的 C1 日志”）取真实写出的行或源文件里的格式串对照它们的模板
+var clusterDocCapturedPrefixes = []string{
+	"集群：认领时移走不属于本机的账户", "集群：认领时移走的账户目录收尾没有完成", "集群：补完上次没做完的迁入 \\| 账户",
+	"集群：补完上次没做完的迁入时改名失败", "集群：补完上次没做完的迁入，收尾没有完成", "集群：丢弃上次没提交的迁入 \\| 账户",
+	"集群：丢弃上次没提交的迁入失败", "集群：迁入目录里有不认识的条目", "集群：账户目录未分配给本机", "集群：暂存不归本机的账户目录失败",
+	"集群：账户目录已暂存，收尾没有完成", "集群端口归属变化", `IP 池固定端口暂停使用 \| 端口=<端口> \| 原因=端口不归本机`,
+	"IP 池固定分配没有本机可用的端口（集群），不分配",
+}
+
+// docSectionLogTemplates 返回 doc 里标题为 heading 的一节（到下一个同级标题为止）每一行日志表格的模板（与 docLogTemplate 取法相同）
+func docSectionLogTemplates(doc, heading string) []string {
+	var templates []string
+	inside := false
+	for _, line := range strings.Split(doc, "\n") {
+		if strings.HasPrefix(line, "## ") {
+			inside = line == heading
+			continue
+		}
+		if !inside || !strings.HasPrefix(line, "| `") {
+			continue
+		}
+		rest := strings.TrimPrefix(line, "| `")
+		if end := strings.Index(rest, "`"); end >= 0 {
+			templates = append(templates, strings.ReplaceAll(rest[:end], `\|`, "|"))
+		}
+	}
+	return templates
 }
 
 // c1SourceLine 从 C1 的源文件（internal/app 下）取出以 prefix 开头的日志格式串（Go 字符串字面量，带 | 分隔的字段），按 values 填值

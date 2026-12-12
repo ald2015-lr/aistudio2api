@@ -34,7 +34,8 @@ const (
 type StatusRequest struct {
 	ControllerID string `json:"controller_id,omitempty"`
 	ClusterProto string `json:"cluster_proto,omitempty"`
-	// AckSeq 为主控已经记下的端口变化的最大序号（NodePorts.ReportSeq）：节点删掉序号不大于它的条目（C3）；0 为不确认（不写）
+	// AckSeq 为主控已经记下的端口变化的最大序号（NodePorts.ReportSeq）：节点删掉序号不大于它的条目（C3）；0 为不确认（不写）。序号只在
+	// 节点的内存里、重启后从 1 重新数：比节点记过的最大序号还大的确认节点不删，主控检测到节点重启（启动时刻前移）后丢掉记下的序号
 	AckSeq uint64 `json:"ack_seq,omitempty"`
 }
 

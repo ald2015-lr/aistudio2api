@@ -138,6 +138,8 @@ type claimTestEnv struct {
 func newClaimTestEnv(t *testing.T, options claimTestOptions) *claimTestEnv {
 	t.Helper()
 	clearBootConfigEnv(t)
+	// 开发者 shell 里的 CAMOUFOX_PATH 不进节点认 Camoufox 进程的目录（clusterCamoufoxDirs），只认临时目录下的 runtime/camoufox
+	t.Setenv("CAMOUFOX_PATH", "")
 	useTempCatalogCacheDir(t)
 	root := t.TempDir()
 	auth := filepath.Join(root, "auth")

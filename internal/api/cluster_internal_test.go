@@ -246,3 +246,61 @@ func TestClusterInternalRoutes(t *testing.T) {
 		assertClusterInternalError(t, do(request[0], request[1], ""), http.StatusNotFound, "not_found")
 	}
 }
+
+// clusterSettingsTestService 为另外实现 ClusterNodeSettingsService 的节点内部接口：记下收到的设置，err 不为 nil 时返回它
+type clusterSettingsTestService struct {
+	clusterInternalTestService
+	settingsCalls int
+	settings      cluster.NodeSettings
+	settingsErr   error
+}
+
+func (service *clusterSettingsTestService) ClusterNodeSettings(_ context.Context, settings cluster.NodeSettings) (cluster.NodeSettingsResult, error) {
+	service.settingsCalls++
+	service.settings = settings
+	if service.settingsErr != nil {
+		return cluster.NodeSettingsResult{}, service.settingsErr
+	}
+	return cluster.NodeSettingsResult{Applied: true, BrowserNice: settings.BrowserNice}, nil
+}
+
+// TestClusterInternalNodeSettings 节点内部接口 node-settings（C3）：实现了 ClusterNodeSettingsService 时 POST 正文交给它、回答原样写出；
+// 令牌不对时 401（先于读正文，不调用）；正文必填（空的 400）、不是 JSON 400、超过 64 KiB 413；节点的错误按它的状态码写出；GET 404；
+// 没有实现时 POST 也是 404 not_found（与没有这个路由相同）
+func TestClusterInternalNodeSettings(t *testing.T) {
+	const path = "/internal/cluster/v1/node-settings"
+	token := clusterInternalTestToken
+	service := &clusterSettingsTestService{}
+	handler := ClusterInternalHandler(service, func() string { return token }, nil)
+	do := func(method, header, body string) *httptest.ResponseRecorder {
+		return clusterInternalRequest(handler, method, path, "127.0.0.1:5000", header, body)
+	}
+
+	assertClusterInternalError(t, do(http.MethodPost, strings.Repeat("cd", 32), `{`), http.StatusUnauthorized, "cluster_token_invalid")
+	recorder := do(http.MethodPost, token, `{"browser_nice":7,"future":1}`)
+	if recorder.Code != http.StatusOK || strings.TrimSpace(recorder.Body.String()) != `{"applied":true,"browser_nice":7}` ||
+		service.settings.BrowserNice == nil || *service.settings.BrowserNice != 7 || recorder.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST node-settings：%d %s", recorder.Code, recorder.Body.String())
+	}
+	calls := service.settingsCalls
+	assertClusterInternalError(t, do(http.MethodPost, token, ""), http.StatusBadRequest, "invalid_request")
+	assertClusterInternalError(t, do(http.MethodPost, token, `{"browser_nice":`), http.StatusBadRequest, "invalid_request")
+	assertClusterInternalError(t, do(http.MethodPost, token, `{"browser_nice":"`+strings.Repeat("x", 64<<10)+`"}`),
+		http.StatusRequestEntityTooLarge, "request_too_large")
+	assertClusterInternalError(t, do(http.MethodGet, token, ""), http.StatusNotFound, "not_found")
+	if service.settingsCalls != calls {
+		t.Fatal("正文不对与 GET 时不应调用节点")
+	}
+	service.settingsErr = &clusterInternalTestError{status: http.StatusBadRequest, code: "invalid_request", message: "browser_nice 必须是 0 到 19 的整数"}
+	if message := assertClusterInternalError(t, do(http.MethodPost, token, `{"browser_nice":20}`), http.StatusBadRequest, "invalid_request"); message != "browser_nice 必须是 0 到 19 的整数" {
+		t.Fatalf("节点的错误应原样写出：%q", message)
+	}
+
+	plain := ClusterInternalHandler(&clusterInternalTestService{}, func() string { return token }, nil)
+	got := clusterInternalRequest(plain, http.MethodPost, path, "127.0.0.1:5000", token, `{"browser_nice":7}`)
+	unknown := clusterInternalRequest(plain, http.MethodPost, "/internal/cluster/v1/does-not-exist", "127.0.0.1:5000", token, `{"browser_nice":7}`)
+	assertClusterInternalError(t, got, http.StatusNotFound, "not_found")
+	if got.Body.String() != unknown.Body.String() {
+		t.Fatalf("没有实现时应与不存在的路径相同：%s / %s", got.Body.String(), unknown.Body.String())
+	}
+}
