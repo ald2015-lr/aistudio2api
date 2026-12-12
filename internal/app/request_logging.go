@@ -45,6 +45,15 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 			"thinking": strings.ToLower(entry.Thinking), "max_output_tokens": entry.MaxOutputTokens,
 			"seed": entry.Seed,
 		}
+		// 抗截断观测（见 docs/anti-truncation.md 3.17）：只在生成服务观测过的请求上投影（音频转写等不经过生成服务的不写），
+		// 零值一律不写（字段都是 omitempty），轮数只在大于 1 时写
+		if entry.TruncationObserved {
+			data.Recovery, data.Tail, data.Stream, data.Delivered = entry.Recovery, entry.Tail, entry.Stream, entry.Delivered
+			data.RequestFlags, data.Interrupts = entry.RequestFlags, entry.Interrupts
+			if entry.Rounds > 1 {
+				data.Rounds = entry.Rounds
+			}
+		}
 	}
 	if usage := entry.Usage; usage != nil {
 		output := usage.OutputTokens + usage.ReasoningTokens
@@ -132,6 +141,15 @@ func finishReasonAdvice(reason string) string {
 	case "too_many_tool_calls":
 		return "上游以工具调用过多结束（TOO_MANY_TOOL_CALLS） | 原因=模型在这一轮连续或并行调用工具的次数超过上游上限" +
 			" | 建议=减少一次回复内的工具调用（限制客户端的检索轮数、合并工具或缩小每次返回的结果），或在提示词里要求先根据已有结果作答"
+	case "other":
+		return "上游以其他原因结束（OTHER） | 原因=上游没有给出具体理由就停止了生成，可能是输出侧审核、上游内部异常或其他未公开的原因；" +
+			"已写出的内容可能没有写完，客户端经中转时多半当作正常结束或内容拦截" +
+			" | 建议=重试一次；反复出现时缩短输入或换一个模型"
+	case "unspecified":
+		// 结束原因读不出时解码器也补成 unspecified（见 aistudio/event.go 的 flushPendingFinish），可能是本服务没有识别的拦截原因：不下结论
+		return "上游以未指明的原因结束（FINISH_REASON_UNSPECIFIED） | 原因=上游给出结束原因 0（未指明），或本服务读不出上游的结束原因" +
+			"（可能是没有识别的拦截原因）；已写出的内容可能没有写完" +
+			" | 建议=重试一次；反复出现时换一个模型"
 	default:
 		return ""
 	}
@@ -230,6 +248,14 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 	}
 	if entry.Downgrade != nil {
 		row.Downgrade = entry.Downgrade.Verdict
+	}
+	// 抗截断观测（见 docs/anti-truncation.md 3.17）：stream、delivered 只在生成服务观测过的请求上写 0 或 1，其余请求（包括同样写了生成参数、
+	// 却不经过生成服务的音频转写）写 -1（未知）
+	row.FinishReason, row.Rounds, row.Recovery, row.Tail = entry.FinishReason, entry.Rounds, entry.Recovery, entry.Tail
+	row.OutBytes, row.ReqFlags, row.Interrupts = entry.OutBytes, entry.RequestFlags, entry.Interrupts
+	if entry.TruncationObserved {
+		stream, delivered := entry.Stream, entry.Delivered
+		row.Stream, row.Delivered = &stream, &delivered
 	}
 	if usage := data.Usage; usage != nil {
 		row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens =

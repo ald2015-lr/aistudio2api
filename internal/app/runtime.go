@@ -5377,6 +5377,11 @@ func (service *trackedService) startGenerate(
 			service.requests.logRequestProgress(request.ID, "service", "WARN", note)
 		}
 	}
+	// 抗截断观测（见 docs/anti-truncation.md 3.17）：客户端是否要求流式与请求形态标志（只有标志，不含命中的文字）写进访问日志；
+	// 请求标志同时写进中断记录的日志行（见 generateWithRetry）。在按开关清除 long- 标记之前取，long 标志记的是请求带的前缀
+	api.SetAccessLogStream(ctx, request.Stream)
+	diag.requestFlags = strings.Join(aistudio.RequestFlags(request, aistudio.RequestFlagOptions{}), ",")
+	api.SetAccessLogRequestFlags(ctx, diag.requestFlags)
 	// 模型名带 long- 前缀（协议层已解析并去掉前缀）：按开关与模型决定是否自动续写，不续写时写一行说明（见 long_output.go）
 	service.prepareLongOutput(&request)
 	// 选号前就能判断的参数错误直接返回 400，不占用账号：既没有系统提示也没有对话内容（例如消息全被过滤掉），
@@ -5485,6 +5490,16 @@ func (service *trackedService) generateWithRetry(
 	// 候选全部冷却时的排队整个请求累计不超过 cooldownQueueLimit（换号重试与 MODEL_FALLBACKS 改用的目标模型共用），最早恢复晚于请求期限时
 	// 不等（见 cooling_wait.go）
 	requestCtx = withRequestCoolingWait(requestCtx)
+	// 中断记录（见 aistudio/interrupt_record.go）每个请求一份，换号的各次尝试与 MODEL_FALLBACKS 改用的目标模型共用：每记一段就写进访问日志
+	// （账本 interrupts 列与 request.finished），在交出终态之前已经写好
+	flags := ""
+	if diag != nil {
+		flags = diag.requestFlags
+	}
+	accessCtx := requestCtx
+	requestCtx = aistudio.ContextWithInterruptRecord(requestCtx, aistudio.NewInterruptRecord(flags, func(text string) {
+		api.SetAccessLogInterrupts(accessCtx, text)
+	}))
 	// ABNORMAL_FINISH_ERROR 每个请求开始时读一次（保存后下一个请求立即按新值），Gemini 原生接口保留结束原因（见 abnormal_finish.go）
 	if diag != nil {
 		diag.abnormalFinish = service.abnormalFinishError.Load() && !request.KeepAbnormalFinish
@@ -6564,7 +6579,7 @@ func (service *trackedService) generateForModel(
 		if request.LongOutput {
 			attemptCtx = aistudio.ContextWithContinuationObserver(attemptCtx, service.continuationObserver(continuationAttempt{
 				requestID: request.ID, accountLabel: accountLabel, modelID: modelID, pool: aistudio.PoolScopeFromContext(requestCtx),
-				lease: lease, phase: phase, activity: activity, notes: longNotes, rounds: streamed,
+				lease: lease, phase: phase, activity: activity, notes: longNotes, rounds: streamed, ctx: requestCtx,
 			}))
 		}
 		// OMNI_IMAGE_BINDING 每次尝试读取一次（管理页保存后下一次尝试立即按新值），binding 与下面带图 403 的日志用同一个值；
@@ -8122,6 +8137,12 @@ func (service *trackedService) forwardEvents(
 			api.SetAccessLogFirstOutput(requestCtx, time.Time{})
 		}
 	}
+	// outcome 为交给下游的回复的抗截断观测（见 reply_tail.go）：是否交出过正文、思考或调用，可见正文字节数与结尾形态，失败的请求也写。
+	// 开了降级判定时下游是判定闸门：判定为降级时按闸门实际放给协议层的内容改写（见 downgradeGate.publishDelivery）
+	outcome := newReplyOutcome()
+	publishOutcome := func() {
+		guard.publishDelivery(requestCtx, outcome.delivered, outcome.bytes, outcome.tail())
+	}
 	// 清理与 panic 恢复最先注册：之后任何一步（含下面取账号、接上降级判定、核对服务模型等前置步骤）panic 都转成错误事件结束本请求，
 	// 照常释放租约、记录结果并关闭事件流，不让进程退出。原先注册在约百行前置步骤之后，前置步骤 panic 时 generateWithRetry 的恢复
 	// 看到已交给本函数就直接返回：租约永久占用、事件流不关闭，协议层一直等（开着数据型心跳时还会一直写心跳）
@@ -8138,6 +8159,7 @@ func (service *trackedService) forwardEvents(
 			}
 			api.SetAccessLogGenerationResult(requestCtx, usage, toolCalls)
 			publishFirstOutput()
+			publishOutcome()
 			if clientCtx.Err() == nil {
 				select {
 				case destination <- aistudio.Event{Kind: aistudio.EventError, Err: requestErr}:
@@ -8155,6 +8177,7 @@ func (service *trackedService) forwardEvents(
 		}
 		api.SetAccessLogGenerationResult(requestCtx, usage, toolCalls)
 		publishFirstOutput()
+		publishOutcome()
 		if temporaryCopies != nil {
 			if err := temporaryCopies.Cleanup(); err != nil {
 				service.requests.log(accountLabel, "WARN", "临时文件清理失败 | 错误="+err.Error())
@@ -8253,6 +8276,7 @@ func (service *trackedService) forwardEvents(
 		api.SetAccessLogUpstreamBytes(requestCtx, activity.bytes.Load())
 		api.SetAccessLogGenerationResult(requestCtx, usage, toolCalls)
 		publishFirstOutput()
+		publishOutcome()
 	}
 	finishFromContext := func() {
 		if terminalDelivered {
@@ -8399,6 +8423,7 @@ func (service *trackedService) forwardEvents(
 			contentEvents++
 			replyDigest.Write([]byte(event.Text))
 			replyBytes += len(event.Text)
+			outcome.write(event.Text)
 		case aistudio.EventUsage:
 			if event.Usage != nil {
 				usage = event.Usage
@@ -8489,6 +8514,7 @@ func (service *trackedService) forwardEvents(
 			}
 			select {
 			case destination <- held:
+				outcome.delivered = outcome.delivered || deliversContent(held)
 			case <-requestCtx.Done():
 				finishFromContext()
 				return
@@ -8498,6 +8524,7 @@ func (service *trackedService) forwardEvents(
 		case destination <- event:
 			lastProgress = time.Now()
 			terminalDelivered = terminal
+			outcome.delivered = outcome.delivered || deliversContent(event)
 		case <-requestCtx.Done():
 			finishFromContext()
 			return

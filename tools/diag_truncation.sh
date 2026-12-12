@@ -1,0 +1,238 @@
+#!/usr/bin/env bash
+# AIStudio2API 抗截断诊断（docs/anti-truncation.md 7.1 的只读命令）：按“模型 × 通道”统计文本生成请求里疑似没写完的回复
+# （首事件或交出内容后失败、异常结束、只有思考、结尾不完整等）、写到客户端上限的回复与按设计如实返回的拦截，抗截断第 1 步之后另有
+# 请求形态（req_flags）、救援结果（recovery）与“反复中断”（interrupts）的统计；第 1 步之前写入的旧记录（stream、delivered 为 -1）
+# 按旧口径统计，新旧记录混在统计窗口里不会错分。
+# 只读：账本以只读方式打开（服务运行时按只读读者打开，没有 -wal 时加 immutable=1；有 -wal 而没有 -shm 或只读打开失败时复制到系统临时
+# 目录再读，用后删除，程序目录不动），运行日志只读；不联网、不访问管理接口、不改任何配置或文件。只输出聚合数字，不输出正文、请求 ID、
+# 账号或错误原文；中断记录只取原因码，不取标志里的函数名。
+#
+# 用法（放在程序目录的 tools/ 下运行，或用 APP_DIR 指定程序目录）：
+#   bash tools/diag_truncation.sh                   最近 72 小时
+#   HOURS=24 bash tools/diag_truncation.sh          统计窗口（小时，默认 72）
+#   APP_DIR=/path/to/app bash tools/diag_truncation.sh   指定程序目录（含 runtime/requests.db 与 logs/ 的目录）
+set -u
+script_dir="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+if [ -z "${APP_DIR:-}" ]; then
+  for candidate in "$script_dir/.." "$script_dir" "$PWD" /www/wwwroot/Chat2API/build; do
+    if [ -f "$candidate/start.sh" ]; then APP_DIR="$(cd "$candidate" && pwd)"; break; fi
+  done
+fi
+APP_DIR="${APP_DIR:-/www/wwwroot/Chat2API/build}"
+command -v python3 >/dev/null || { echo "需要 python3：apt install -y python3"; exit 1; }
+python3 -I -c 'import sqlite3' 2>/dev/null || { echo "python3 没有 sqlite3 模块（自行编译时缺 sqlite 开发包），读不了用量账本"; exit 1; }
+HOURS="${HOURS:-72}"
+case "$HOURS" in "" | *[!0-9.]* | *.*.*) echo "HOURS 必须是正数"; exit 1 ;; esac
+# 下面的 Python 按程序目录的相对路径读 runtime/requests.db 与 logs/aistudio2api.log（与 7.1 节整段复制运行时相同）
+cd "$APP_DIR" 2>/dev/null || { echo "进不了程序目录 $APP_DIR：用 APP_DIR 指定（含 runtime/requests.db 与 logs/ 的目录）"; exit 1; }
+export HOURS
+exec python3 -I - <<'PY'
+import atexit, collections, json, os, re, shutil, sqlite3, sys, tempfile, time, urllib.parse
+DB, LOG = "runtime/requests.db", "logs/aistudio2api.log"
+HOURS = float(os.environ.get("HOURS", "72"))
+try:
+    open(DB, "rb").close()
+except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+    sys.exit("找不到 runtime/requests.db：请在服务器的程序目录（start.sh 所在目录）运行")
+except OSError as error:
+    sys.exit("账本读不到（%s）：请用 root 或运行服务的用户执行" % type(error).__name__)
+WORK = None
+def open_db():
+    # 服务运行时 -wal、-shm 都在：按只读读者打开；没有 -wal 时加 immutable=1（不在程序目录新建任何文件）；
+    # 有 -wal 而没有 -shm（服务崩溃后）或只读打开失败时，复制到临时目录再读，程序目录不动
+    global WORK
+    wal = os.path.exists(DB + "-wal")
+    why = "有 -wal 而没有 -shm"
+    if not wal or os.path.exists(DB + "-shm"):
+        try:
+            uri = "file:" + urllib.parse.quote(os.path.abspath(DB)) + "?mode=ro" + ("" if wal else "&immutable=1")
+            con = sqlite3.connect(uri, uri=True, timeout=15)
+            con.execute("PRAGMA query_only = ON")
+            con.execute("SELECT 1 FROM requests LIMIT 1").fetchall()
+            return con, ""
+        except sqlite3.Error as error:
+            why = "只读打开失败（%s）" % error
+    size = os.path.getsize(DB) + (os.path.getsize(DB + "-wal") if wal else 0)
+    WORK = tempfile.mkdtemp(prefix="diag_truncation_")
+    atexit.register(shutil.rmtree, WORK, True)       # 中途出错或按 Ctrl+C 中断时同样删除临时副本
+    if size >= 4 << 30 or shutil.disk_usage(WORK).free <= size * 2:
+        sys.exit("账本读不出：%s；账本 %d MB，临时目录空间不足，不复制" % (why, size >> 20))
+    copy = os.path.join(WORK, "requests.db")
+    shutil.copyfile(DB, copy)
+    if wal:
+        shutil.copyfile(DB + "-wal", copy + "-wal")
+    return sqlite3.connect(copy, timeout=15), why + "，改读临时副本"
+con, note = open_db()
+cols = {row[1] for row in con.execute("PRAGMA table_info(requests)")}
+# 抗截断第 1 步之后才有的列：没有时按旧口径统计
+EXTRA = [c for c in ("finish_reason", "rounds", "recovery", "tail", "stream", "delivered", "out_bytes", "req_flags", "interrupts") if c in cols]
+since = int((time.time() - HOURS * 3600) * 1000)
+rows = con.execute(
+    "SELECT id, model, channel, protocol, path, status, state, first_event_ms, reply_tokens, reasoning_tokens, tool_calls, error"
+    + "".join(", " + c for c in EXTRA) + " FROM requests WHERE time >= ? AND state <> 'overload_paused'"
+    " AND protocol IN ('openai-chat','openai-responses','anthropic','gemini','interactions')"
+    " AND (protocol <> 'gemini' OR path LIKE '%enerateContent%')", (since,)).fetchall()
+NON_TEXT = ("image", "banana", "imagen", "veo", "omni", "tts", "audio", "lyria", "live", "embedding")
+rows = [dict(zip(["id", "model", "channel", "protocol", "path", "status", "state", "first", "reply", "reasoning", "tools", "err"] + EXTRA, r))
+        for r in rows]
+rows = [r for r in rows if not any(k in (r["model"] or "").lower() for k in NON_TEXT)]
+want = {r["id"] for r in rows}
+# 流式与否：第 1 步之后读 stream 列（第 1 步之前写入的旧记录为 -1，按旧口径）；之前只有 Gemini 原生能从路径看出，
+# 其余协议在账本 bodies 表存了请求原文时只取其中的 "stream" 布尔值
+streamed = {}
+for r in rows:
+    if r.get("stream") in (0, 1):
+        streamed[r["id"]] = bool(r["stream"])
+    elif ":streamGenerateContent" in (r["path"] or ""):
+        streamed[r["id"]] = True
+    elif ":generateContent" in (r["path"] or ""):
+        streamed[r["id"]] = False
+lookup = [r["id"] for r in rows if r["id"] not in streamed and r["state"] == "failed" and (r["first"] or 0) > 0]
+if lookup and {row[1] for row in con.execute("PRAGMA table_info(bodies)")} >= {"id", "request"}:
+    for start in range(0, len(lookup), 500):
+        part = lookup[start:start + 500]
+        for rid, head in con.execute("SELECT id, substr(request, 1, 65536) FROM bodies WHERE id IN (%s)" % ",".join("?" * len(part)), part):
+            match = re.search(r'"stream"\s*:\s*(true|false)', head or "")
+            if match:
+                streamed[rid] = match.group(1) == "true"
+con.close()
+if WORK:
+    shutil.rmtree(WORK, ignore_errors=True)
+finish, maxout = {}, {}
+def limit_of(text):
+    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”（取提高后的值）；客户端没给时为“默认”（无法判断）
+    text = str(text or "")
+    match = re.search(r"已提高到\s*(\d+)", text) or re.match(r"\s*(\d+)", text)
+    return int(match.group(1)) if match else 0
+for path in (LOG + ".1", LOG):                     # 旧文件在前，同一请求以新文件为准
+    if not os.path.isfile(path):
+        continue
+    with open(path, "rb") as handle:
+        for line in handle:
+            if b'"request.finished"' not in line:
+                continue
+            try:
+                req = json.loads(line).get("request") or {}
+            except (ValueError, AttributeError):
+                continue
+            rid = req.get("id") if isinstance(req, dict) else None
+            if rid in want:
+                finish[rid] = str(req.get("finish_reason") or "").lower()
+                maxout[rid] = limit_of((req.get("parameters") or {}).get("max_output_tokens"))
+HARD = {"prohibited_content", "spii", "blocklist"}
+POLICY = {"safety", "recitation", "language"}
+SAVABLE = {"other", "unspecified", "malformed_function_call", "unexpected_tool_call"}
+TOOLISH = {"unexpected_tool_call", "malformed_function_call"}
+NOCONT = {"too_many_tool_calls", "missing_thought_signature"}   # 判定表第 16a 行：不是拦截理由，第一期不续写、只标“没写完”
+CUT = ("stream closed before finish", "协议位置", "首事件后空闲期限", "总时长上限", "等待回复超时")
+def classify(r):
+    fr = str(r.get("finish_reason") or finish.get(r["id"], "")).lower()
+    err, state, reply = r["err"] or "", r["state"], r["reply"] or 0
+    if state == "cancelled": return "取消"
+    if err.startswith("AI Studio 拒绝当前输入"): return "如实:输入被拦截"
+    if fr in HARD: return "如实:硬性拦截"
+    if fr in POLICY: return "如实:内容策略或语言(" + fr + ")"
+    if "policy_frame" in str(r.get("recovery") or ""): return "如实:策略提示帧嫌疑(不救)"
+    rec_codes = {t for t in str(r.get("recovery") or "").split(";")[0].partition(":")[2].split(",") if t}
+    for code in sorted(NOCONT):                     # 触发码全是第 16a 行那两种（没发过救援轮）才算；第 2 步之前的旧记录按结束原因认
+        if (fr == code and not rec_codes) or (code in rec_codes and rec_codes <= NOCONT):
+            return ("疑似:不续写的未完成(%s)" if reply > 0 else "失败:没有输出(%s)") % code
+    if str(r.get("recovery") or "").startswith("partial"): return "疑似:救援未救回(保留内容按length)"
+    if str(r.get("recovery") or "").startswith("failed"): return "疑似:救援未救回(按配置返回错误)"
+    if state == "limited": return "上限:写到客户端上限(有正文,按设计如实length)" if reply > 0 else "疑似:达到上限(只有思考)"
+    if state == "failed":
+        if err.startswith("AI Studio 异常结束生成且没有输出"): return "失败:异常结束且没有输出(ABNORMAL_FINISH_ERROR)"
+        # 第 1 步之后按 delivered 列（已向客户端交出正文、思考或调用）；之前的旧记录（-1）与没有这一列时只能按“收到过上游首个事件”近似
+        known = r.get("delivered") in (0, 1)
+        after = bool(r["delivered"]) if known else (r["first"] or 0) > 0
+        if after:
+            mode = {True: "流式", False: "非流式,内容丢弃"}.get(streamed.get(r["id"]), "流式与否未知")
+            return "疑似:%s后失败(%s)" % ("交出内容" if known else "首事件", mode)
+        return "失败:没有输出" + ("(断流/期限)" if any(m in err for m in CUT) else "")
+    if state == "blocked":
+        if fr in SAVABLE: return "疑似:异常结束(" + fr + ")"
+        if fr == "malformed_response": return "疑似:异常结束(malformed_response)" if reply > 0 else "失败:没有输出(malformed_response)"
+        return "如实:其他结束(" + fr + ")" if fr else "待查:上游中止(日志已轮转,原因不明)"
+    if reply == 0 and (r["tools"] or 0) == 0: return "疑似:只有思考没有正文" if (r["reasoning"] or 0) > 0 else "疑似:空回复"
+    if r.get("tail") in ("open", "fence", "tag"): return "疑似:正常结束但结尾不完整(tail=%s)" % r["tail"]
+    return "正常"
+groups = collections.defaultdict(collections.Counter)
+lengths = collections.defaultdict(list)
+capped, unknown_cap, flagged = collections.Counter(), collections.Counter(), collections.defaultdict(collections.Counter)
+outcomes, triggered = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+trial = collections.defaultdict(collections.Counter)
+inter, seqs = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+for r in rows:
+    key = (r["model"] or "?", r["channel"] or "-")
+    kind = classify(r)
+    groups[key][kind] += 1
+    if kind in ("正常", "上限:写到客户端上限(有正文,按设计如实length)"):
+        lengths[key].append(r["reply"] or 0)
+    m = maxout.get(r["id"], 0)
+    if m:
+        if (r["reply"] or 0) + (r["reasoning"] or 0) >= 0.95 * m:
+            capped[key] += 1
+    else:
+        unknown_cap[key] += 1
+    flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
+    for flag in flags:
+        flagged[key][flag] += 1
+        if kind.startswith("疑似"):
+            flagged[key][flag + "且疑似没写完"] += 1
+    if "long" in flags or "full" in flags:       # 试用期只有带 long-、full- 的请求会被救：单独计数，便于前后对比
+        trial[key]["n"] += 1
+        trial[key]["suspect"] += kind.startswith("疑似")
+    if r.get("recovery"):
+        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”
+        codes = [t for t in triggers.split(",") if t]
+        if "policy_frame" in codes:                 # 策略提示帧嫌疑按设计不救：单列，不算进 partial（未救回率）
+            outcome = "如实(policy_frame)"
+        elif codes and set(codes) <= NOCONT:        # 判定表第 16a 行：第一期按设计不续写，同样不算进 partial
+            outcome = "不续写(" + sorted(NOCONT & set(codes))[0] + ")"
+        outcomes[key]["结果=" + outcome] += 1
+        for trigger in codes:
+            triggered[key]["原因=" + trigger] += 1
+    if "interrupts" in r and r.get("delivered") in (0, 1):   # 第 1 步之后写入的记录才有中断记录，旧记录（-1）不算
+        items = [i for i in str(r["interrupts"] or "").split(";") if "=" in i]
+        causes = [i.split("=", 1)[1].split(",")[0] for i in items]   # 只取原因码，不取标志
+        inter[key]["n"] += 1
+        inter[key]["中断%d次" % min(len(causes), 3)] += 1
+        inter[key]["同因连续"] += any(a == b for a, b in zip(causes, causes[1:]))
+        if len(causes) >= 2:
+            seqs[key][">".join(causes[:4]) + (">…" if len(causes) > 4 else "")] += 1
+        if "no_tools" in flags and "ask_search" in flags:
+            inter[key]["联网"] += 1
+            inter[key]["联网且工具类"] += any(c in TOOLISH or ",ghost" in i for c, i in zip(causes, items))
+def pct(values, p):
+    values = sorted(values)
+    return values[min(len(values) - 1, int(round((len(values) - 1) * p)))] if values else "-"
+total = sum(sum(c.values()) for c in groups.values())
+print("统计窗口：最近 %g 小时；文本生成请求 %d 个（不含图片、语音、视频、Omni 模型与过载刹车拒绝）；运行日志里查到结束原因的 %d 个%s"
+      % (HOURS, total, len(finish), "" if finish or "finish_reason" in EXTRA else "（运行日志里没有这些请求，异常结束只能按状态粗分）"))
+if note:
+    print("账本：" + note)
+print("账本已有抗截断观测列：" + (", ".join(EXTRA) if EXTRA else "没有（第 1 步之前，按旧口径统计；流式与否只能从 Gemini 路径或已保存的请求原文判断）"))
+print("“疑似”= 可能没写完、属于抗截断能处理的类型（只有带 long-/full- 的请求会被救）；“如实”= 上游给了明确理由，按设计如实返回，不救；"
+      "“上限”= 写到客户端给的长度上限，按设计如实返回（需要更长时用 long- 或 full-），不算在“疑似没写完”里；“待查”= 原因不明，不计入“疑似”；“失败:没有输出”不算截断。")
+for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
+    n = sum(counter.values())
+    suspect = sum(v for k, v in counter.items() if k.startswith("疑似"))
+    print("\n%s [%s]  请求=%d  疑似没写完=%d（%.1f%%）" % (key[0], key[1], n, suspect, suspect * 100.0 / n))
+    print("  " + "，".join("%s %d" % kv for kv in counter.most_common()))
+    v = lengths[key]
+    print("  可见正文 token：P50=%s P90=%s P99=%s 最大=%s；输出(正文+思考)顶到客户端上限 95%% 以上=%d（上限无法判断的 %d 个）"
+          % (pct(v, .5), pct(v, .9), pct(v, .99), max(v) if v else "-", capped[key], unknown_cap[key]))
+    if trial[key]:
+        t = trial[key]
+        print("  其中带 long-/full- 的请求：请求=%d 疑似没写完=%d（%.1f%%）" % (t["n"], t["suspect"], t["suspect"] * 100.0 / t["n"]))
+    if flagged[key]:
+        print("  请求形态：" + "，".join("%s %d" % kv for kv in sorted(flagged[key].items())))
+    if outcomes[key]:
+        print("  抗截断处理（按请求）：" + "，".join("%s %d" % kv for kv in outcomes[key].most_common())
+              + ("；触发原因（按次数）：" + "，".join("%s %d" % kv for kv in triggered[key].most_common()) if triggered[key] else ""))
+    if inter[key]:
+        i = inter[key]
+        print("  反复中断（第 1 步之后的记录 %d 个）：中断 0 次 %d，1 次 %d，2 次 %d，3 次及以上 %d；同因连续 2 次以上 %d；要求联网但没开工具 %d（其中出现工具类中断 %d）"
+              % (i["n"], i["中断0次"], i["中断1次"], i["中断2次"], i["中断3次"], i["同因连续"], i["联网"], i["联网且工具类"])
+              + ("；最常见的中断序列：" + "，".join("%s %d" % kv for kv in seqs[key].most_common(3)) if seqs[key] else ""))
+PY

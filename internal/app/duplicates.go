@@ -52,6 +52,8 @@ type generationDiagnostics struct {
 	// 两者都用于请求日志的生成速度（见 forwardEvents 的 firstChunkAt）
 	hiddenThinking bool
 	firstHeldAt    time.Time
+	// requestFlags 为请求形态标志（逗号分隔，见 aistudio.RequestFlags），startGenerate 写入，generateWithRetry 建中断记录时带上
+	requestFlags string
 }
 
 // hiddenThinkingTokens 判断这次回复有没有返回给客户端、也没经过 forwardEvents 的思考 token：请求不返回思考正文，用量却带思考 token。

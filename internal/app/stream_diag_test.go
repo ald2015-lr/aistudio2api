@@ -314,7 +314,8 @@ func TestStartGeneratePanicFinishesRequest(t *testing.T) {
 }
 
 // TestDowngradeLoopPanicRecovered 降级判定 goroutine 里 panic（判定设置为空，缓存第一个事件时就 panic）：严格模式还没放行时 wait 返回 500 的
-// 恢复错误；快速模式已转发思考时往流里写错误事件。两种都取消上游、读完它的事件流并关闭输出流，进程不退出
+// 恢复错误；快速模式已转发思考时往流里写错误事件。两种都取消上游、读完它的事件流并关闭输出流，进程不退出；缓存被丢弃，交出观测按实际
+// 放出的内容改写（discarded，见 downgradeGate.publishDelivery）
 func TestDowngradeLoopPanicRecovered(t *testing.T) {
 	for _, mode := range []string{gateModeStrict, gateModeFast} {
 		t.Run(mode, func(t *testing.T) {
@@ -349,6 +350,12 @@ func TestDowngradeLoopPanicRecovered(t *testing.T) {
 			}
 			if mode == gateModeStrict && len(kinds) != 0 {
 				t.Fatalf("严格模式还没放行时不应往流里写事件: %v", kinds)
+			}
+			gate.mu.Lock()
+			discarded, passed := gate.discarded, gate.passedContent
+			gate.mu.Unlock()
+			if !discarded || passed != (mode == gateModeFast) {
+				t.Fatalf("discarded=%t passedContent=%t，期望丢弃缓存、只有快速模式放出过思考", discarded, passed)
 			}
 		})
 	}

@@ -1,0 +1,114 @@
+package aistudio
+
+import (
+	"regexp"
+	"strings"
+)
+
+// 请求形态标志（账本 req_flags 列、request.finished 的 req_flags，见 docs/anti-truncation.md 3.17 与 3.14.3）：只返回标志，
+// 不返回、也不记录命中的文字。用于排查“续写也不断中断”（没开工具却要求联网、历史里有工具的影子等）
+
+// RequestFlagOptions 为请求形态里请求本身看不出来的部分：Full 为模型名带 full- 前缀，Wrap 为用了工具包裹（第 3 步起由生成服务填写）
+type RequestFlagOptions struct {
+	Full bool
+	Wrap bool
+}
+
+// askSearchWords 为“要求联网、搜索”的中文词语（按原样包含匹配）
+var askSearchWords = []string{
+	"联网", "上网", "搜索一下", "搜一下", "查一下最新", "检索", "谷歌一下", "百度一下", "最新消息", "实时", "浏览网页",
+}
+
+// askSearchPattern 为“要求联网、搜索”的英文词语（不分大小写，按整词匹配：browser、browsed 不算 browse）
+var askSearchPattern = regexp.MustCompile(`(?i)\b(search the web|web search|google it|look it up online|browse|latest news|real-time)\b`)
+
+// askURLPattern 匹配 http(s) 链接
+var askURLPattern = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
+
+// RequestFlags 返回请求形态标志，按 functions、required、google、schema、long、full、wrap、no_tools、ask_search、ask_url、tool_history
+// 的顺序：
+//   - functions：实际发往上游的函数声明（tool_choice=none 时编码器一个工具都不发，不算）；required：tool_choice 为必须调用或指定函数
+//   - google：带 Google 内置工具（联网搜索、读网页、地图、代码执行；tool_choice=none 时同样不发，不算）；schema：结构化输出
+//   - long、full：模型名带的前缀（账本的模型列不带前缀，靠这两个标志区分）；wrap：用了工具包裹
+//   - no_tools：发往上游的请求没有任何函数与 Google 内置工具（含 tool_choice=none）
+//   - ask_search：最后一条用户消息或系统提示含联网、搜索类词语；ask_url：最后一条用户消息带 http(s) 链接、又没开读网页（url_context）
+//   - tool_history：对话历史里有函数调用或函数结果
+//
+// request 为协议转换后的请求（long- 前缀已去掉，由 request.LongOutput 或 Alias.Long 表示）
+func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string {
+	tools := request.Tools
+	none := tools.ToolConfig.Mode == "none"
+	functions := !none && len(tools.Functions) > 0
+	google := !none && (len(tools.Google) > 0 || tools.GoogleSearch != nil)
+	var flags []string
+	add := func(flag string, ok bool) {
+		if ok {
+			flags = append(flags, flag)
+		}
+	}
+	add("functions", functions)
+	add("required", tools.ToolConfig.Mode == "required")
+	add("google", google)
+	add("schema", structuredOutput(request.Config))
+	add("long", request.LongOutput || request.Alias != nil && request.Alias.Long)
+	add("full", options.Full)
+	add("wrap", options.Wrap)
+	add("no_tools", !functions && !google)
+	lastUser := lastUserText(request.Contents)
+	add("ask_search", askSearch(lastUser) || askSearch(request.System))
+	add("ask_url", askURLPattern.MatchString(lastUser) && !(google && hasGoogleTool(tools, "url_context")))
+	add("tool_history", toolHistory(request.Contents))
+	return flags
+}
+
+// askSearch 判断文字里有联网、搜索类词语
+func askSearch(text string) bool {
+	if text == "" {
+		return false
+	}
+	for _, word := range askSearchWords {
+		if strings.Contains(text, word) {
+			return true
+		}
+	}
+	return askSearchPattern.MatchString(text)
+}
+
+// lastUserText 返回最后一条用户消息里的文字（不含思考），各段以换行连接；没有用户消息时为空串
+func lastUserText(contents []Content) string {
+	for index := len(contents) - 1; index >= 0; index-- {
+		if contents[index].Role != RoleUser {
+			continue
+		}
+		var texts []string
+		for _, part := range contents[index].Parts {
+			if part.Text != "" && !part.Thought {
+				texts = append(texts, part.Text)
+			}
+		}
+		return strings.Join(texts, "\n")
+	}
+	return ""
+}
+
+// hasGoogleTool 判断请求带了名为 name 的 Google 内置工具
+func hasGoogleTool(tools Tools, name string) bool {
+	for _, tool := range tools.Google {
+		if tool == name {
+			return true
+		}
+	}
+	return false
+}
+
+// toolHistory 判断对话历史里有函数调用或函数结果
+func toolHistory(contents []Content) bool {
+	for _, content := range contents {
+		for _, part := range content.Parts {
+			if part.FunctionCall != nil || part.FunctionResult != nil {
+				return true
+			}
+		}
+	}
+	return false
+}

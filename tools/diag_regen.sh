@@ -447,7 +447,20 @@ def end_class(row):
     state, status, error = row["state"], row["status"], strip_reason(strip_page(row["error"]))
     low = error.lower()
     if state in SUCCESS:
-        return ("达到输出上限（limited）" if state == "limited" else "完成"), "ok"
+        if state != "limited":
+            return "完成", "ok"
+        # 抗截断（docs/anti-truncation.md 3.17）的 recovery 列：救不回、按 length 返回已写内容的记录以 partial 开头，与真正写到上限的区分；
+        # 策略提示帧嫌疑（policy_frame）与 TOO_MANY_TOOL_CALLS、MISSING_THOUGHT_SIGNATURE（触发码只有这两种，按设计不续写）另列。
+        # 没有这一列的旧账本、日志还原的记录与没有触发过救援的请求 recovery 为空，照旧按写到上限算
+        outcome, _, codes = (row.get("recovery") or "").split(";")[0].partition(":")
+        codes = {code for code in codes.split(",") if code}
+        if outcome == "partial" and "policy_frame" in codes:
+            return "策略提示帧嫌疑，按 length 返回已写内容（limited，不续写）", "ok"
+        if outcome == "partial" and codes and codes <= {"too_many_tool_calls", "missing_thought_signature"}:
+            return "上游以 " + ",".join(sorted(codes)) + " 结束，按 length 返回已写内容（limited，不续写）", "ok"
+        if outcome == "partial":
+            return "抗截断救不回，按 length 返回已写内容（limited）", "ok"
+        return "达到输出上限（limited）", "ok"
     if state == "blocked":
         return "上游终止生成（blocked，安全等原因）", "blocked"
     # app/request_logging.go requestOutcome：模型过载刹车拒绝（OVERLOAD_PAUSE，state=overload_paused，503，错误以“模型过载刹车中，未发往上游”
@@ -632,11 +645,12 @@ def load_rows(connection, earliest):
     # first_event_ms 为进入服务到收到上游首个事件（0 表示一直没收到），queue_ms 为取得最终执行账号前的等待；
     # attempts 为最终结果之前每次失败的上游尝试（JSON 数组，元素 account、channel、error、duration_ms，api/ledger.go RequestAttempt），
     # 只在首事件之前记录；model 为请求的模型名，收到首事件后改为上游标明的模型名（可能带版本后缀）；served_model 只在与请求的
-    # 模型系列不同时有值；旧账本没有的列按空读。账本没有输入指纹列（只有回复指纹 reply_hash），输入指纹改从运行日志取
+    # 模型系列不同时有值；recovery 为抗截断的结果与触发码（docs/anti-truncation.md 3.17）；旧账本没有的列按空读。账本没有输入指纹列
+    # （只有回复指纹 reply_hash），输入指纹改从运行日志取
     have = columns_of(connection, "requests")
     wanted = ["id", "time", "protocol", "path", "model", "account", "channel", "status", "state", "duration_ms",
               "first_event_ms", "queue_ms", "input_tokens", "reasoning_tokens", "reply_tokens", "tool_calls", "error",
-              "attempts", "served_model", "reply_hash", "duplicate", "pool"]
+              "attempts", "served_model", "reply_hash", "duplicate", "pool", "recovery"]
     select = ", ".join(column if column in have else f"NULL AS {column}" for column in wanted)
     bounds = (int(earliest.timestamp() * 1000), int(UNTIL.timestamp() * 1000))
     cursor = connection.execute(f"SELECT {select} FROM requests WHERE time >= ? AND time <= ? ORDER BY time", bounds)
@@ -658,7 +672,7 @@ def load_rows(connection, earliest):
             "reasoning": record["reasoning_tokens"] or 0, "reply": record["reply_tokens"] or 0, "tools": record["tool_calls"] or 0,
             "error": record["error"] or "", "attempts": [a for a in attempts if isinstance(a, dict)],
             "reply_hash": record["reply_hash"] or "", "duplicate": bool(record["duplicate"]), "pool": record["pool"] or "",
-            "source": "账本",
+            "recovery": record["recovery"] or "", "source": "账本",
         })
     latest = connection.execute("SELECT max(time) FROM requests WHERE time <= ?", (bounds[1],)).fetchone()[0]
     return rows, (ms_to_time(latest) if latest else None)
@@ -862,7 +876,7 @@ if connection is None:
             "input_tokens": usage.get("input_tokens") or 0, "reasoning": usage.get("reasoning_tokens") or 0,
             "reply": usage.get("reply_tokens") or 0, "tools": data.get("tool_calls") or 0, "error": data.get("error") or "",
             "attempts": [], "reply_hash": data.get("reply_hash") or "", "duplicate": False, "pool": data.get("pool") or "",
-            "source": "日志",
+            "recovery": data.get("recovery") or "", "source": "日志",
         })
     rows.sort(key=lambda row: row["end"])
 

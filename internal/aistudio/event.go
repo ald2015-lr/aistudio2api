@@ -31,6 +31,8 @@ type FrameDecoder struct {
 	// unspecified 结束；pendingFinishMessage 为那一帧的结束说明
 	pendingFinish        bool
 	pendingFinishMessage string
+	// finishPadded 表示本轮的结束是 flushPendingFinish 补出的 unspecified：finishCode 的 0 不是上游给的编号，中断记录不带编号（见 generationCause）
+	finishPadded bool
 	// producedContent 表示本解码器已产出过内容事件（正文、思考、工具调用、媒体等）：之后读不出的 promptFeedback 不再按输入拦截
 	// （正文已经出来，不可能是输入拦截；也不会再重新生成），按未拦截继续
 	producedContent bool
@@ -44,6 +46,11 @@ type FrameDecoder struct {
 	// streamBreak 为回答已经完整之后读流中断、按正常完成处理的那一次（见 stream_break.go）：DecodeGenerateStream 记下，
 	// 调用方在完成帧校验之后经 settleStreamBreak 写 WARN
 	streamBreak *streamBreak
+	// shape 为本轮带内容（有正文）的帧的形态（见 frame_shape.go，只观测）；contentRole、contentParts 为 decodeContent 刚读到的 content
+	// 是否带角色 "model" 与片段数
+	shape        frameShapeTracker
+	contentRole  bool
+	contentParts int
 }
 
 // gcMethod 为 Playground GenerateContent 写进协议证据与容错日志的方法名
@@ -153,6 +160,13 @@ func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
 		if len(contentEvents) > 0 {
 			d.producedContent = true
 		}
+		if textBytes := visibleTextBytes(contentEvents); textBytes > 0 {
+			// 带正文的帧记下形态（字段有无、片段数与正文字节数，不含内容），供“断流前最后一帧”的观测（见 frame_shape.go）
+			d.shape.observe(frameShape{
+				role: d.contentRole, usage: !isJSONNull(rawAt(frame, 2)), marker: marker != "", finish: !isJSONNull(finishRaw),
+				parts: d.contentParts, textBytes: textBytes,
+			})
+		}
 		events = append(events, contentEvents...)
 	}
 	if citationsRaw := rawAt(candidate, 6); !isJSONNull(citationsRaw) {
@@ -252,6 +266,7 @@ func (d *FrameDecoder) flushPendingFinish() []Event {
 	}
 	d.finished = true
 	d.finishCode = 0
+	d.finishPadded = true
 	events := make([]Event, 0, 2)
 	if d.usage != nil {
 		usage := *d.usage
@@ -461,6 +476,7 @@ func (d *FrameDecoder) End() error {
 }
 
 func (d *FrameDecoder) decodeContent(raw json.RawMessage, evidence json.RawMessage) ([]Event, error) {
+	d.contentRole, d.contentParts = false, 0
 	content, err := rawArray(raw, "$[0][][0][0][0]", evidence)
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
@@ -472,6 +488,8 @@ func (d *FrameDecoder) decodeContent(raw json.RawMessage, evidence json.RawMessa
 	var role string
 	if roleRaw := rawAt(content, 1); json.Unmarshal(roleRaw, &role) != nil || role != "model" {
 		d.tol().note(gcMethod, "$[0][][0][0][0][1]", "响应角色缺失或不是 model，按 model 处理", roleRaw)
+	} else {
+		d.contentRole = true
 	}
 	partsRaw := rawAt(content, 0)
 	if isJSONNull(partsRaw) {
@@ -481,6 +499,7 @@ func (d *FrameDecoder) decodeContent(raw json.RawMessage, evidence json.RawMessa
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
 	}
+	d.contentParts = len(parts)
 	events := make([]Event, 0, len(parts))
 	for index, partRaw := range parts {
 		partEvents, err := d.decodePart(partRaw, fmt.Sprintf("$[0][][0][0][0][0][%d]", index), evidence)

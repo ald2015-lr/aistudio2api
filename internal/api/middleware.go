@@ -84,6 +84,24 @@ type accessLogMetadata struct {
 	lastUpstreamEvent atomic.Int64
 	// disconnect 为客户端断开那一刻的现场（见 requestLoggingMiddleware），没有断开时为 nil
 	disconnect *accessDisconnect
+	// truncation 为抗截断观测（见 docs/anti-truncation.md 3.17），只在生成请求上由生成服务写入
+	truncation accessTruncation
+}
+
+// accessTruncation 为一次生成请求的抗截断观测：observed 为生成服务观测过这次请求（SetAccessLogStream 置真，只有生成服务的 startGenerate
+// 调它；音频转写等也写生成参数、却不经过它的请求为假）；stream 为客户端要求流式；delivered 为已向客户端交出过正文、思考或调用，outBytes 为
+// 已交给客户端的可见正文字节数（失败的请求也有值）；rounds 为合并进回复的上游生成轮数（0 与 1 都表示没有续写），recovery 为续写与救援的
+// 结果与触发码；tail 为最终可见正文的结尾形态；flags 为请求形态标志；interrupts 为中断记录（一次中断都没有时为空）。都不含正文
+type accessTruncation struct {
+	observed   bool
+	stream     bool
+	delivered  bool
+	outBytes   int64
+	rounds     int
+	recovery   string
+	tail       string
+	flags      string
+	interrupts string
 }
 
 // accessDisconnect 为请求被取消那一刻的现场，请求结束时转成 RequestDisconnect 写进请求日志
@@ -146,6 +164,7 @@ type accessLogSnapshot struct {
 	authorized      bool
 	warmup          bool
 	disconnect      *accessDisconnect
+	truncation      accessTruncation
 }
 
 type accessLogResponseWriter struct {
@@ -581,6 +600,7 @@ func (metadata *accessLogMetadata) snapshot() accessLogSnapshot {
 		thinking: metadata.thinking, maxOutputTokens: metadata.maxOutputTokens, seed: metadata.seed, requestID: metadata.requestID,
 		queueWait: metadata.queueWait, proof: metadata.proof,
 		attempts: slices.Clone(metadata.attempts), authorized: metadata.authorized, warmup: metadata.warmup, disconnect: metadata.disconnect,
+		truncation: metadata.truncation,
 	}
 	metadata.mu.Unlock()
 	return snapshot
@@ -813,6 +833,48 @@ func SetAccessLogFinishReason(ctx context.Context, reason string) {
 	}
 }
 
+// updateTruncation 在锁内改写抗截断观测；ctx 上没有访问日志时什么也不做
+func updateTruncation(ctx context.Context, update func(*accessTruncation)) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		update(&metadata.truncation)
+		metadata.mu.Unlock()
+	}
+}
+
+// SetAccessLogStream 写入客户端是否要求流式响应（账本 stream 列、request.finished 的 stream），同时记下生成服务观测过这次请求
+// （账本的 stream、delivered 据此写 0 或 1，没有观测过的写 -1）
+func SetAccessLogStream(ctx context.Context, stream bool) {
+	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.observed, truncation.stream = true, stream })
+}
+
+// SetAccessLogDelivery 写入是否已向客户端交出过正文、思考或调用，以及已交给客户端的可见正文字节数（失败的请求也写）
+func SetAccessLogDelivery(ctx context.Context, delivered bool, outBytes int64) {
+	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.delivered, truncation.outBytes = delivered, outBytes })
+}
+
+// SetAccessLogRecovery 写入合并进回复的上游生成轮数与续写、救援的结果（格式见 docs/anti-truncation.md 3.17 的 recovery 列）
+func SetAccessLogRecovery(ctx context.Context, rounds int, recovery string) {
+	updateTruncation(ctx, func(truncation *accessTruncation) {
+		truncation.rounds, truncation.recovery = rounds, strings.TrimSpace(recovery)
+	})
+}
+
+// SetAccessLogTail 写入最终可见正文的结尾形态（空串为没有正文，其余为 fence、tag、end、open，不含内容）
+func SetAccessLogTail(ctx context.Context, tail string) {
+	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.tail = tail })
+}
+
+// SetAccessLogRequestFlags 写入请求形态标志（逗号分隔，只有标志，不含命中的文字）
+func SetAccessLogRequestFlags(ctx context.Context, flags string) {
+	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.flags = flags })
+}
+
+// SetAccessLogInterrupts 写入本请求的中断记录（一次中断都没有时为空，见 aistudio.InterruptRecord）
+func SetAccessLogInterrupts(ctx context.Context, interrupts string) {
+	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.interrupts = interrupts })
+}
+
 // SetAccessLogGenerationResult 写入生成流的完成摘要
 func SetAccessLogGenerationResult(
 	ctx context.Context,
@@ -900,6 +962,10 @@ func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handle
 				ServedModel: snapshot.servedModel, Downgrade: snapshot.downgrade, FallbackFrom: snapshot.fallbackFrom, Extra: snapshot.extra,
 				Canceled: snapshot.canceled, Generation: snapshot.generation, Attempts: snapshot.attempts, OverloadPaused: snapshot.overloadPaused,
 				Authorized: snapshot.authorized, Warmup: snapshot.warmup, Disconnect: disconnect,
+				TruncationObserved: snapshot.truncation.observed, Stream: snapshot.truncation.stream,
+				Delivered: snapshot.truncation.delivered, OutBytes: snapshot.truncation.outBytes,
+				Rounds: snapshot.truncation.rounds, Recovery: snapshot.truncation.recovery, Tail: snapshot.truncation.tail,
+				RequestFlags: snapshot.truncation.flags, Interrupts: snapshot.truncation.interrupts,
 			})
 		}
 		if aborted {

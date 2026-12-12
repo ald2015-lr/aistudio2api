@@ -114,6 +114,9 @@ type ContinuationProgress struct {
 	// Sending 为 ContinuationFailed 发生在发送阶段（这一轮还没有任何输出）
 	Sending bool
 	Err     error
+	// FrameShape 为 ContinuationFailed 的这一轮读流中断时最后一个带内容的帧的形态摘要（字段有无与字节数，不含内容，见 frame_shape.go），
+	// 其他情况为空串：生成服务附在这一行日志末尾
+	FrameShape string
 	// Interrupt 只在 RoundEnd 且 Next 为真时给出：结束即将开始的这一轮（等号池准入、发送与输出都算），续写按这一轮失败处理
 	// （不报错、已输出的内容完整返回、按 max_tokens 结束，Err 为 *ContinuationInterruptedError）。生成服务在本服务的首事件后空闲期限、
 	// 总时长上限或绝对总时长上限到期时调用它，不结束整个请求；这一轮结束（下一次 RoundEnd 或 Failed）后调用不再有作用
@@ -499,8 +502,11 @@ func (rounds *longOutputRounds) mayRegenerate(finishReason string) bool {
 // 发送第二轮之前先关闭它（见 closePrevious）
 func (c *Client) decodeLongRounds(
 	ctx context.Context, plan *longOutputPlan, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext,
-	source io.Reader, first io.Closer, emit func(Event) error, rounds *longOutputRounds,
+	source io.Reader, first io.Closer, emit func(Event) error, rounds *longOutputRounds, firstSent time.Time,
 ) error {
+	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：每一轮解码结束时记一段；roundSent 为当前这一轮的发送时刻
+	trail := generationTrailFrom(ctx)
+	roundSent := firstSent
 	// attached 为第二轮起正在读的这一轮的响应体（关闭时一并注销取消时关闭的登记），请求结束时关闭
 	var attached io.Closer
 	defer func() {
@@ -568,6 +574,7 @@ func (c *Client) decodeLongRounds(
 			return nil, err
 		}
 		reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSending, Mode: plan.mode(), Round: round, Prefill: plan.prefillMode()})
+		roundSent = time.Now()
 		return c.sendLongRound(roundCtx, nextRequest, defaults, runtime)
 	}
 	// prefillRejected 处理模拟续写的这一轮原样以模型轮结尾被上游拒绝（发送时的 HTTP 400 或流尾 400，判断与客户端预填充相同，见 prefill.go）：
@@ -610,6 +617,8 @@ func (c *Client) decodeLongRounds(
 			seam = newSeamGuard(text.String())
 		}
 		state := &longRound{}
+		// tap 统计这一轮解码出的事件（中断记录，第二轮起的思考在丢弃之前统计）
+		tap := trail.begin(request, roundSent, round > 0)
 		// emitFailed 为 emit 本身返回了错误（客户端已断开、命中停止序列）：这时原样返回，不按续写失败处理
 		emitFailed := false
 		pass := func(event Event) error {
@@ -644,6 +653,7 @@ func (c *Client) decodeLongRounds(
 			return pass(event)
 		}
 		forward := func(event Event) error {
+			tap.observe(event)
 			switch event.Kind {
 			case EventUsage:
 				if event.Usage != nil {
@@ -698,6 +708,12 @@ func (c *Client) decodeLongRounds(
 			// 这一轮被生成服务结束或请求已结束时交回原错误，照下面这一轮失败的规则处理
 			err = settleStreamBreak(roundCtx, decoder.streamBreak, round+1)
 		}
+		// 中断记录：第二轮起被生成服务结束的这一轮按结束的原因记
+		if round > 0 {
+			trail.end(roundCtx, tap, decoder, roundError(err))
+		} else {
+			trail.end(roundCtx, tap, decoder, err)
+		}
 		if err != nil {
 			if round == 0 || emitFailed || ctx.Err() != nil {
 				// 第一轮失败与普通请求相同；客户端断开、命中停止序列或请求已结束时原样返回
@@ -705,12 +721,13 @@ func (c *Client) decodeLongRounds(
 			}
 			if !plan.official && plan.prefill && !state.received && roundCtx.Err() == nil && prefillRejectedError(err) {
 				// 流尾 400：上游不接受以模型轮结尾的请求（这一轮还没有任何输出），与发送时被拒一样在这一轮内改补用户消息重发
+				trail.settle(ctx, "改回补用户消息重发")
 				response, sendErr := prefillRejected(round+1, err)
 				if sendErr != nil {
 					if ctx.Err() != nil {
 						return sendErr
 					}
-					return finishFailedRound(ctx, plan, round+1, true, roundError(sendErr), merged, output, emit)
+					return finishFailedRound(ctx, plan, round+1, true, roundError(sendErr), merged, output, emit, "")
 				}
 				attach(response)
 				round--
@@ -724,7 +741,10 @@ func (c *Client) decodeLongRounds(
 				return releaseErr
 			}
 			mergeRound(state, decoder, false)
-			return finishFailedRound(ctx, plan, round+1, false, err, merged, output, emit)
+			// 读流中断时附上这一轮最后一个带内容的帧的形态（见 frame_shape.go）
+			shape := trail.breakShape()
+			trail.settle(ctx, "结束（按 max_tokens 返回已写内容）")
+			return finishFailedRound(ctx, plan, round+1, false, err, merged, output, emit, shape)
 		}
 		usage := mergeRound(state, decoder, round == 0)
 		roundOutput := usage.OutputTokens + usage.ReasoningTokens
@@ -780,6 +800,13 @@ func (c *Client) decodeLongRounds(
 		if next || round > 0 || !rounds.mayRegenerate(finishReason) {
 			reportContinuation(ctx, progress)
 		}
+		// 中断记录的下一步：第一轮就结束时由 Generate 写（还可能重新生成）
+		switch {
+		case next:
+			trail.settle(ctx, fmt.Sprintf("续写第 %d 轮", round+2))
+		case round > 0:
+			trail.settle(ctx, "结束（"+stop+"）")
+		}
 		if !next {
 			if merged != nil && (round > 0 || state.usage != nil) {
 				if err := emit(Event{Kind: EventUsage, Usage: merged}); err != nil {
@@ -812,19 +839,21 @@ func (c *Client) decodeLongRounds(
 				return err
 			}
 			// 等号池准入或发送时失败，或这一轮被生成服务结束（本服务的期限到期）
-			return finishFailedRound(ctx, plan, round+2, true, roundError(err), merged, output, emit)
+			return finishFailedRound(ctx, plan, round+2, true, roundError(err), merged, output, emit, "")
 		}
 		attach(response)
 	}
 }
 
-// finishFailedRound 在续写的第 round 轮（从 1 计，至少第 2 轮）发送失败（sending）或输出中途失败时结束整个请求：不报错，
+// finishFailedRound 在续写的第 round 轮（从 1 计，至少第 2 轮）发送失败（sending）或输出中途失败时结束整个请求（shape 为输出中途
+// 读流中断时这一轮最后一个带内容的帧的形态摘要，见 ContinuationProgress.FrameShape）：不报错，
 // 报告 ContinuationFailed（生成服务写日志、照常处理账号状态），再发合并后的用量与 max_tokens 结束。已输出的内容（含前面各轮）
 // 由此完整交给客户端：按错误结束时非流式会丢掉全部已生成的内容、流式没有用量，比不带 long- 的请求更差。前面的轮次已交出函数调用时，
 // Generate 再把这个结束改按 stop（见 trailing.go 的 finishAfterCall）。
 // 续写后的输入超过账号输入上限（模拟续写把已输出的正文发回上游，部分账号的输入上限为 131072）按停止续写处理
 func finishFailedRound(
 	ctx context.Context, plan *longOutputPlan, round int, sending bool, err error, merged *Usage, output int64, emit func(Event) error,
+	shape string,
 ) error {
 	stop := fmt.Sprintf("续写第 %d 轮输出中断，按 max_tokens 结束（已输出的内容完整返回）", round)
 	if sending {
@@ -839,6 +868,7 @@ func finishFailedRound(
 	}
 	reportContinuation(ctx, ContinuationProgress{
 		Stage: ContinuationFailed, Mode: plan.mode(), Round: round, Output: output, Total: plan.total, Stop: stop, Sending: sending, Err: err,
+		FrameShape: shape,
 	})
 	if merged != nil {
 		if err := emit(Event{Kind: EventUsage, Usage: merged}); err != nil {

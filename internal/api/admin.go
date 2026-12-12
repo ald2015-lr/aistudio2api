@@ -481,6 +481,16 @@ type RequestLog struct {
 	Channel       string  `json:"channel,omitempty"`
 	// Disconnect 为请求取消（499、cancelled）时的现场，其余请求没有
 	Disconnect *RequestDisconnect `json:"disconnect,omitempty"`
+	// 以下为抗截断观测（见 docs/anti-truncation.md 3.17），只在生成请求的 request.finished 里出现，零值一律不写：Rounds 为合并进回复的
+	// 上游生成轮数（只在大于 1 时写）；Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态（fence、tag、end、open）；
+	// Stream 为客户端要求流式；Delivered 为已向客户端交出过正文、思考或调用；RequestFlags 为请求形态标志；Interrupts 为中断记录。都不含正文
+	Rounds       int    `json:"rounds,omitempty"`
+	Recovery     string `json:"recovery,omitempty"`
+	Tail         string `json:"tail,omitempty"`
+	Stream       bool   `json:"stream,omitempty"`
+	Delivered    bool   `json:"delivered,omitempty"`
+	RequestFlags string `json:"req_flags,omitempty"`
+	Interrupts   string `json:"interrupts,omitempty"`
 }
 
 // RequestDisconnect 为请求取消时的现场：谁取消的、断开在哪个阶段、断开前已经写给客户端多少、多久没有写出、上游多久没有事件。
@@ -585,6 +595,19 @@ type AccessLog struct {
 	Pool string
 	// Disconnect 为请求取消（状态 499）时的现场，其余请求为 nil
 	Disconnect *RequestDisconnect
+	// 以下为抗截断观测（见 SetAccessLogStream 等），只在生成请求上由生成服务写入：TruncationObserved 为生成服务观测过这次请求
+	// （SetAccessLogStream 写入时置真；音频转写等不经过生成服务的请求为假，账本的 stream、delivered 写 -1）；Stream 为客户端要求流式；
+	// Delivered 为已向客户端交出过正文、思考或调用，OutBytes 为已交给客户端的可见正文字节数；Rounds 为合并进回复的上游生成轮数（0 与 1
+	// 都表示没有续写），Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态；RequestFlags 为请求形态标志；Interrupts 为中断记录
+	TruncationObserved bool
+	Stream             bool
+	Delivered          bool
+	OutBytes           int64
+	Rounds             int
+	Recovery           string
+	Tail               string
+	RequestFlags       string
+	Interrupts         string
 }
 
 // AdminAccountCounts 表示账户状态计数

@@ -1,12 +1,15 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
 // 模型名带 long- 前缀的自动续写（续写本身见 aistudio/continuation.go，前缀解析见 api/model_alias.go）。生成服务这一侧负责：
@@ -80,6 +83,21 @@ type continuationAttempt struct {
 	// rounds 为本次尝试进入了续写的后续轮次（与收到首个上游事件共用一个标记）：之后的请求阶段只来自续写的后续轮次，
 	// 阶段观察者只刷新空闲计时，不再逐阶段写日志，也不启动首事件计时（首事件计时只管第一轮，见 generateWithRetry）
 	rounds *atomic.Bool
+	// ctx 为请求上下文：合并进回复的轮数与 extended 写进它的访问日志（账本 rounds、recovery 列，见 longOutputRecovery）；为 nil 时不写
+	ctx context.Context
+}
+
+// longOutputRecovery 把 long- 合并进回复的上游生成轮数与结果写进访问日志：轮数大于 1（发过写到单轮上限之后的延长轮）时结果为
+// extended，触发码为每个延长轮一个 extend（如 3 轮为 extended:extend,extend）；只有一轮时结果为空
+func longOutputRecovery(ctx context.Context, rounds int) {
+	if ctx == nil {
+		return
+	}
+	recovery := ""
+	if rounds > 1 {
+		recovery = "extended:" + strings.TrimSuffix(strings.Repeat("extend,", rounds-1), ",")
+	}
+	api.SetAccessLogRecovery(ctx, rounds, recovery)
 }
 
 // continuationObserver 返回一次尝试的续写进度接收方（不续写的原因在发送前、其余在该尝试的解码 goroutine 里依次调用）：写每轮进度；
@@ -107,6 +125,7 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 			// 刚结束的这一轮不再登记结束函数：不续写时之后的期限到期按原规则结束（终态马上就发出）
 			attempt.phase.endLongRound()
 			service.requests.logRequestProgress(requestID, accountLabel, "INFO", continuationRoundMessage(progress))
+			longOutputRecovery(attempt.ctx, progress.Round)
 			if progress.Next {
 				if attempt.rounds != nil {
 					attempt.rounds.Store(true)
@@ -136,10 +155,20 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 			if aistudio.InputTokenLimitError(progress.Err) {
 				level = "INFO"
 			}
-			service.requests.logRequestProgress(requestID, accountLabel, level, fmt.Sprintf(
-				"自动续写 | %s | 方式=%s | 累计输出=%d | 总上限=%d | 原因=%s",
-				progress.Stop, progress.Mode, progress.Output, progress.Total, progressReason(progress.Err)))
+			message := fmt.Sprintf("自动续写 | %s | 方式=%s | 累计输出=%d | 总上限=%d | 原因=%s",
+				progress.Stop, progress.Mode, progress.Output, progress.Total, progressReason(progress.Err))
+			if progress.FrameShape != "" {
+				// 读流中断：附上这一轮最后一个带内容的帧的形态（字段有无与字节数，不含内容）
+				message += " | " + progress.FrameShape
+			}
+			service.requests.logRequestProgress(requestID, accountLabel, level, message)
 			service.continuationFailureState(attempt, progress.Round, progress.Err)
+			// 发送阶段失败的这一轮没有输出，输出中途失败的这一轮已输出的部分合并进了回复
+			if progress.Sending {
+				longOutputRecovery(attempt.ctx, progress.Round-1)
+			} else {
+				longOutputRecovery(attempt.ctx, progress.Round)
+			}
 		}
 	}
 }

@@ -4,11 +4,13 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // migrate 把旧版账本升级到当前结构，每次打开都执行，可以重复执行：
 // requests 缺少 pool 列时用 ALTER TABLE 追加（旧记录为空，即普通号池），并建立按号池与时间的索引；
-// 小时与本地日汇总的主键要加入 pool，SQLite 不能修改主键，缺少 pool 列时在一个事务内按新结构重建表并复制旧汇总
+// 小时与本地日汇总的主键要加入 pool，SQLite 不能修改主键，缺少 pool 列时在一个事务内按新结构重建表并复制旧汇总；
+// requests 缺少抗截断观测列时同样逐列追加
 func migrate(db *sql.DB, log Logger) error {
 	added, err := addColumn(db, "requests", "pool", `ALTER TABLE requests ADD COLUMN pool TEXT NOT NULL DEFAULT ''`)
 	if err != nil {
@@ -29,6 +31,20 @@ func migrate(db *sql.DB, log Logger) error {
 	}
 	if added || rebuilt > 0 {
 		log("INFO", fmt.Sprintf("请求账本已加入号池列 | 原始记录=%t | 重建汇总表=%d", added, rebuilt))
+	}
+	// 抗截断观测的 9 列（见 truncationColumns）：缺哪列补哪列，旧记录取默认值（stream、delivered 为 -1，即“未知”）
+	var columns []string
+	for _, column := range truncationColumns {
+		done, err := addColumn(db, "requests", column.name, `ALTER TABLE requests ADD COLUMN `+column.name+` `+column.definition)
+		if err != nil {
+			return fmt.Errorf("原始记录加入 %s 列: %w", column.name, err)
+		}
+		if done {
+			columns = append(columns, column.name)
+		}
+	}
+	if len(columns) > 0 {
+		log("INFO", "请求账本已加入抗截断观测列 | 列="+strings.Join(columns, ","))
 	}
 	return nil
 }

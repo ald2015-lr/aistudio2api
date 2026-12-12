@@ -752,6 +752,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 续写的后续轮次在原始上下文 ctx 上发送：重发的上下文（resendCtx）每次开始发送都重新起算首事件计时，续写各轮不能这样。
 	// 必须调用工具时第一轮的事件先扣住，还没调用就结束的第一轮可能被重新生成放弃（见 longOutputRounds.mayRegenerate）
 	rounds := &longOutputRounds{holdsTools: guard.holds()}
+	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：Playground 的每次发送与 long- 续写的每一轮在解码结束时记一段，
+	// 下面决定重发或结束之后写下一步。发送与续写各轮的上下文都从 ctx 派生
+	trail := newGenerationTrail(ctx, rounds)
+	ctx = contextWithGenerationTrail(ctx, trail)
 	sendRequest := func(sendCtx context.Context) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
 		if build {
 			return c.sendBuild(sendCtx, wireRequest, entry)
@@ -927,6 +931,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		for {
 			reader := &streamReadFailure{source: streamSource(ctx, response.Body)}
 			err = decodeStream(reader, emit)
+			// resend 为决定在同一账号重发时这次发送的下一步（写进中断记录日志行，见 generationTrail.settle）
+			resend := ""
 			if violation := guard.violation(err, finish); violation != nil {
 				// 工具约束未满足：还没交出事件时同账号重新生成（工具要求写得更明确），否则以 *ToolContractError 结束（扣住的事件不交出）
 				err = violation
@@ -955,6 +961,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				}
 				rebuild()
 				ReportRequestNote(ctx, toolRegenerationNote(violation, finish, elapsed, sequence, strings.Join(changed, "，")))
+				resend = "同账号重新生成（" + strings.Join(changed, "，") + "）"
 			} else if errors.Is(err, errStopSequenceMatched) || delivered || rounds.started() || ctx.Err() != nil {
 				// 已交出内容、续写已发过第二轮（第二轮起的失败按续写规则体面结束，不重新生成）时照旧结束
 				break
@@ -965,6 +972,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					err = &PrefillRetryError{Err: err, Denied: denied}
 					break
 				}
+				resend = "改回补用户消息重发"
 			} else {
 				reason := regenerationReason(err, reader.err, finish)
 				if reason == "" {
@@ -972,38 +980,46 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				}
 				elapsed := time.Since(attemptStarted)
 				reason += " | " + regenerationDetail(err, finish, elapsed)
+				// note 写这次的说明：读流中断时在行尾附上这次最后一个带内容的帧的形态（字段有无与字节数，不含内容，见 frame_shape.go）
+				shape := trail.breakShape()
+				note := func(line string) {
+					if shape != "" {
+						line += " | " + shape
+					}
+					ReportRequestNote(ctx, line)
+				}
 				// 流尾为模型过载（协议错误码 14）、app 层挂了过载策略（OVERLOAD_RETRY、OVERLOAD_PAUSE 不全为 0，见 overload.go）：过载收紧中、
 				// 刹车中或本请求是试探时不在同账号原样重发（不占重新生成次数），交出这次的错误按 app 层的换号规则处理；没挂策略时与原先相同
 				overloadPolicy := OverloadPolicyFromContext(ctx)
 				resendOverload := overloadPolicy != nil && ModelOverloadFailure(err)
 				if resendOverload && !overloadPolicy.AllowSameAccountResend() {
-					ReportRequestNote(ctx, "客户端还没收到内容，流尾为模型过载（协议错误码 14），过载收紧中不在同账号重发，交给换号规则 | "+reason)
+					note("客户端还没收到内容，流尾为模型过载（协议错误码 14），过载收紧中不在同账号重发，交给换号规则 | " + reason)
 					break
 				}
 				// 三次生成共用首事件前期限（REQUEST_TIMEOUT），首事件超时每次重发重新起算：剩余时间不够再来一次（按本次耗时的 1.2 倍估计）
 				// 就按这次的结果结束，免得长思考模型把本可以交出的结果拖成 504、白白多烧一次额度。必须调用时扣住过事件的这次，
 				// 首事件超时按到扣住第一个事件的耗时判断（见 toolGuard.firstEventElapsed）
 				if short := regenerationTimeShort(ctx, elapsed, guard.firstEventElapsed(elapsed)); short != "" {
-					ReportRequestNote(ctx, "客户端还没收到内容，"+short+" | "+reason)
+					note("客户端还没收到内容，" + short + " | " + reason)
 					break
 				}
 				// 因结束原因重新生成要换一个输入（重新加随机后缀）：原样重发多半还是同一个错误调用
 				varied, variedOK := source, false
 				if err == nil {
 					if varied, variedOK = regenerationVariant(ctx, source); !variedOK {
-						ReportRequestNote(ctx, regenerationNoVariantNote+" | "+reason)
+						note(regenerationNoVariantNote + " | " + reason)
 						break
 					}
 				}
 				sequence, ok := regenerations.take()
 				if !ok {
-					ReportRequestNote(ctx, fmt.Sprintf("客户端还没收到内容，重新生成次数已用完（%d 次），按上游结果结束 | %s", regenerationLimit, reason))
+					note(fmt.Sprintf("客户端还没收到内容，重新生成次数已用完（%d 次），按上游结果结束 | %s", regenerationLimit, reason))
 					break
 				}
 				if lease, leased := AccountLeaseFromContext(ctx); leased {
 					if denied := lease.ReserveRegeneration(entry.model.ID); denied != "" {
 						regenerations.giveBack()
-						ReportRequestNote(ctx, "客户端还没收到内容，但"+denied+"，不重新生成 | "+reason)
+						note("客户端还没收到内容，但" + denied + "，不重新生成 | " + reason)
 						break
 					}
 				}
@@ -1018,8 +1034,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					source, input = varied, "已换随机后缀"
 					rebuild()
 				}
-				ReportRequestNote(ctx, fmt.Sprintf("客户端还没收到内容，同账号重新生成 | 第 %d/%d 次 | %s | 输入=%s", sequence, regenerationLimit, reason, input))
+				note(fmt.Sprintf("客户端还没收到内容，同账号重新生成 | 第 %d/%d 次 | %s | 输入=%s", sequence, regenerationLimit, reason, input))
+				resend = "同账号重新生成（输入=" + input + "）"
 			}
+			trail.settle(ctx, resend)
 			stopClose()
 			_ = response.Body.Close()
 			// 只交出最后一次的用量与结束事件；输出与停止序列从头计（停止序列暂存的正文属于丢弃的这次，没有交出过），
@@ -1047,6 +1065,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			stopClose = closeOnCancel(response.Body)
 		}
 		if errors.Is(err, errStopSequenceMatched) {
+			trail.settle(ctx, "结束（命中停止序列）")
 			_ = response.Body.Close()
 			select {
 			case result := <-stopTokenCount:
@@ -1084,11 +1103,13 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 		}
 		if err != nil {
+			trail.settle(ctx, "交出错误")
 			if ctx.Err() == nil {
 				_ = send(Event{Kind: EventError, Err: err})
 			}
 			return
 		}
+		trail.settle(ctx, "结束")
 		// 请求按正常完成结束（交出的就是最后这次尝试）：写出这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go）
 		breaks.flush(ctx)
 		if calledFunction && finish != nil {
@@ -1136,6 +1157,8 @@ func playgroundWireRequest(source GenerateRequest, entry modelEntry) (GenerateRe
 func (c *Client) sendPlayground(
 	ctx context.Context, request GenerateRequest, entry modelEntry, longCtx context.Context, rounds *longOutputRounds,
 ) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
+	// sendStarted 为这次发送的开始时刻（中断记录的耗时从这里算，见 interrupt_record.go）
+	sendStarted := time.Now()
 	runtime := RequestContext{}
 	if c.contextProvider != nil {
 		var err error
@@ -1167,22 +1190,31 @@ func (c *Client) sendPlayground(
 		response.Body = newOnceCloseBody(response.Body)
 		first := response.Body
 		return response, func(source io.Reader, emit func(Event) error) error {
-			return c.decodeLongRounds(longCtx, plan, request, entry.defaults, runtime, source, first, restoreFunctionNames(functions, emit), rounds)
+			return c.decodeLongRounds(
+				longCtx, plan, request, entry.defaults, runtime, source, first, restoreFunctionNames(functions, emit), rounds, sendStarted,
+			)
 		}, nil
 	}
 	decoder := NewFrameDecoder()
 	decoder.tolerance = decodeToleranceFrom(ctx)
 	return response, func(source io.Reader, emit func(Event) error) error {
-		emit = restoreFunctionNames(functions, emit)
-		if err := DecodeGenerateStream(source, decoder, emit); err != nil {
-			return err
-		}
-		if err := decoder.End(); err != nil {
-			return err
-		}
-		// 回答已经完整之后读流中断、按正常完成处理的：记下一行 WARN，Generate 在请求按正常完成结束时写出（本服务自己结束了请求时
-		// 交回原错误，见 stream_break.go）
-		return settleStreamBreak(ctx, decoder.streamBreak, 0)
+		// 中断记录：这次发送的解码结束时记一段（见 interrupt_record.go）
+		trail := generationTrailFrom(ctx)
+		tap := trail.begin(request, sendStarted, false)
+		err := func() error {
+			emit := tap.wrap(restoreFunctionNames(functions, emit))
+			if err := DecodeGenerateStream(source, decoder, emit); err != nil {
+				return err
+			}
+			if err := decoder.End(); err != nil {
+				return err
+			}
+			// 回答已经完整之后读流中断、按正常完成处理的：记下一行 WARN，Generate 在请求按正常完成结束时写出（本服务自己结束了请求时
+			// 交回原错误，见 stream_break.go）
+			return settleStreamBreak(ctx, decoder.streamBreak, 0)
+		}()
+		trail.end(ctx, tap, decoder, err)
+		return err
 	}, nil
 }
 
