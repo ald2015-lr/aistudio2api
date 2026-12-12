@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
 // 生成请求的上下文（generateContext）把原来整条请求一个 REQUEST_TIMEOUT 拆成三段：
@@ -15,9 +17,10 @@ import (
 //     之前派生的上下文（本次尝试、上游连接、响应体）随之延长，不需要逐个通知；
 //   - 首事件后空闲期限 = REQUEST_TIMEOUT：由 forwardEvents 的看门狗判断，到期调用 expire；
 //   - 总时长上限 = max(generateMaxDuration, REQUEST_TIMEOUT)：从建立上下文算起；long- 自动续写每开始一轮从此刻重新计算，
-//     整段不超过总时长上限的 longOutputDurationFactor 倍（见 renewTotal）。long- 自动续写第二轮起登记了这一轮的结束函数
-//     （beginLongRound）时，首事件后空闲期限与总时长上限（含绝对总时长上限）到期只结束这一轮，续写按这一轮失败体面结束
-//     （已输出的内容完整返回、按 max_tokens 结束），longRoundGrace 后整个请求仍没有结束时才按期限到期结束。
+//     整段不超过总时长上限的 longOutputDurationFactor 倍（见 renewTotal）。long- 自动续写登记了这一轮的结束函数（第二轮起
+//     beginLongRound、第一轮 beginFirstRound）时，首事件后空闲期限与总时长上限（含绝对总时长上限）到期只结束这一轮（结束原因为
+//     aistudio.RoundDeadlineError：空闲期限断点续写，总时长上限保留已输出的内容按 max_tokens 体面结束），longRoundGrace 后整个请求
+//     仍没有结束时才按期限到期结束。
 //   - 扣住上游事件（holdUpstream）：工具约束要求必须调用时生成服务把上游已经返回的正文、思考扣住到调用出现（见 aistudio/tool_guard.go），
 //     app 层收不到首事件，但上游正在输出。这时仍在首事件前（换号、首事件判定不变），只是退出首事件前的固定期限：期限（Deadline）改为
 //     总时长上限，上游连续 REQUEST_TIMEOUT 既没有网络字节也没有新的发送（同一尝试内的重新生成，touchHold）时按扣住期间空闲到期；
@@ -207,10 +210,11 @@ type generateContext struct {
 	cause      *serviceDeadlineError
 	funcs      map[*generateAfterFunc]struct{} // 结束时置 nil
 	stopParent func() bool
-	// longRound 为 long- 自动续写第二轮起当前这一轮的结束函数（见 beginLongRound，没有时为 nil）；longRoundFired 为已经为这一轮
-	// 调用过（之后到期按原规则结束整个请求）
+	// longRound 为 long- 自动续写当前这一轮的结束函数（第二轮起见 beginLongRound，第一轮见 beginFirstRound，没有时为 nil）；
+	// longRoundFired 为已经为这一轮调用过（之后到期按原规则结束整个请求）；longRoundFirst 为登记的是第一轮
 	longRound      func(error)
 	longRoundFired bool
+	longRoundFirst bool
 	// held 为首事件前生成服务扣住了上游已经返回的事件（见 holdUpstream）：期限（deadline）为总时长上限，计时器按上游活动判空闲；
 	// heldSince 为这次扣住的开始时刻，heldProgress 为最近一次新的发送（扣住开始、同一尝试内重新生成，见 touchHold），
 	// heldQuiet 返回上游从 progress 起连续没有活动的时间（本次尝试的网络字节，long- 两轮之间暂停计时）；
@@ -430,16 +434,18 @@ func (c *generateContext) deadlineReached(gen uint64) {
 		} else {
 			cause.stage, cause.limit = serviceDeadlineTotal, c.totalLimit
 		}
-		if interrupt := c.longRound; interrupt != nil && !c.longRoundFired {
-			// long- 自动续写第二轮起：只结束当前这一轮（与首事件后相同），之后仍没有结束时再按原规则结束整个请求
+		if interrupt := c.longRound; interrupt != nil && !c.longRoundFired && !c.longRoundFirst {
+			// long- 自动续写第二轮起：只结束当前这一轮（与首事件后相同），之后仍没有结束时再按原规则结束整个请求。第一轮在扣住期间
+			// 还没交出任何事件，按原规则结束整个请求（与普通请求相同）
 			c.longRoundFired = true
 			if cause.stage == serviceDeadlineTotal {
 				c.deadline = now.Add(longRoundGrace)
 			}
 			c.heldProgress = now
 			c.armHeldLocked(now)
+			stage := c.roundDeadlineStageLocked(cause.stage)
 			c.mu.Unlock()
-			interrupt(errors.New(cause.head()))
+			interrupt(&aistudio.RoundDeadlineError{Stage: stage, Reason: cause.head()})
 			return
 		}
 		after := c.finishLocked(context.DeadlineExceeded, cause)
@@ -450,17 +456,30 @@ func (c *generateContext) deadlineReached(gen uint64) {
 	if c.stage == generateStreaming {
 		cause.stage, cause.limit = serviceDeadlineTotal, c.totalLimit
 		if interrupt := c.longRound; interrupt != nil && !c.longRoundFired {
-			// long- 自动续写第二轮起：只结束当前这一轮，续写体面结束；longRoundGrace 后仍没有结束时再按总时长上限结束整个请求
+			// long- 自动续写（第一轮起）：只结束当前这一轮，保留内容体面结束；longRoundGrace 后仍没有结束时再按总时长上限结束整个请求
 			c.longRoundFired = true
 			c.armLocked(time.Now().Add(longRoundGrace))
+			stage := c.roundDeadlineStageLocked(serviceDeadlineTotal)
 			c.mu.Unlock()
-			interrupt(fmt.Errorf("本服务总时长上限 %s 到期", cause.limit))
+			interrupt(&aistudio.RoundDeadlineError{Stage: stage, Reason: fmt.Sprintf("本服务总时长上限 %s 到期", cause.limit)})
 			return
 		}
 	}
 	after := c.finishLocked(context.DeadlineExceeded, cause)
 	c.mu.Unlock()
 	after()
+}
+
+// roundDeadlineStageLocked 把本服务的期限阶段换成结束续写这一轮的阶段（不比对文字）：空闲为 idle；总时长上限为 total，当前上限已截到
+// long- 的绝对总时长上限（renewTotal）时为 ceiling。调用方持有 mu
+func (c *generateContext) roundDeadlineStageLocked(stage serviceDeadlineStage) aistudio.RoundDeadlineStage {
+	switch {
+	case stage == serviceDeadlineIdle:
+		return aistudio.RoundDeadlineIdle
+	case c.totalLimit == c.longLimit && c.longLimit != c.maxDuration:
+		return aistudio.RoundDeadlineCeiling
+	}
+	return aistudio.RoundDeadlineTotal
 }
 
 // beginStreaming 在收到首个非错误上游事件、转发之前调用：切到首事件后，期限延长到总时长上限。与首事件前期限到期在同一把锁内互斥：
@@ -593,9 +612,25 @@ func (c *generateContext) beginLongRound(interrupt func(error)) (remaining time.
 		return 0, false
 	}
 	// 先登记再重设计时器（同一把锁内）：已过绝对总时长上限时计时器立即到时，到时的回调看得到这一轮的登记，只结束这一轮
-	c.longRound, c.longRoundFired = interrupt, false
+	c.longRound, c.longRoundFired, c.longRoundFirst = interrupt, false, false
 	c.renewTotalLocked()
 	return time.Until(c.startedAt.Add(c.longLimit)), true
+}
+
+// beginFirstRound 在 long- 请求的第一轮开始解码时调用（见 long_output.go）：登记这一轮的结束函数 interrupt，不重新计算总时长上限。
+// 之后首事件后空闲期限（interruptLongRound）与总时长上限到期只结束第一轮（生成服务按判定表断点续写或保留内容体面结束，
+// docs/anti-truncation.md 3.13）；首事件前扣住上游事件期间（工具约束要求必须调用、还没交出任何事件）到期时不调用它，按原规则结束
+// 整个请求（还没交出内容，与普通请求相同）。已结束、interrupt 为 nil 或为 nil 时不做任何事
+func (c *generateContext) beginFirstRound(interrupt func(error)) {
+	if c == nil || interrupt == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return
+	}
+	c.longRound, c.longRoundFired, c.longRoundFirst = interrupt, false, true
 }
 
 // endLongRound 在 long- 自动续写的一轮结束（或续写失败）时清除登记的结束函数：之后的期限到期按原规则结束整个请求。nil 安全
@@ -604,7 +639,7 @@ func (c *generateContext) endLongRound() {
 		return
 	}
 	c.mu.Lock()
-	c.longRound, c.longRoundFired = nil, false
+	c.longRound, c.longRoundFired, c.longRoundFirst = nil, false, false
 	c.mu.Unlock()
 }
 

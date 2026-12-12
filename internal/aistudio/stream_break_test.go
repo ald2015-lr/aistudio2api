@@ -116,7 +116,10 @@ func TestStreamSourceKeepsBetweenFrameError(t *testing.T) {
 			if kept == nil || kept.Error() != want || !errors.Is(kept, failure) || !errors.Is(keptRead, failure) {
 				t.Fatalf("%v @%s：应报原错误 %q，得到 %v / %v", failure, place.path, want, kept, keptRead)
 			}
-			if regenerationReason(masked, maskedRead, nil) != "流中断" || regenerationReason(kept, keptRead, nil) != "流中断" {
+			if reason, _ := regenerationReason(masked, maskedRead, nil, regenerationScope{}); reason != "流中断" {
+				t.Fatalf("%v @%s：不包时同账号重新生成的判定应是流中断", failure, place.path)
+			}
+			if reason, _ := regenerationReason(kept, keptRead, nil, regenerationScope{}); reason != "流中断" {
 				t.Fatalf("%v @%s：同账号重新生成的判定应都是流中断", failure, place.path)
 			}
 			if len(events) != strings.Count(strings.Join(place.chunks, ""), regenTextFrame) {

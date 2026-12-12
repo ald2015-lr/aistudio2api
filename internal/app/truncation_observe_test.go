@@ -195,6 +195,17 @@ func TestLongOutputObserverRecovery(t *testing.T) {
 			{Stage: aistudio.ContinuationFailed, Round: 2, Mode: aistudio.ContinuationSimulated, Output: 120, Total: 300, FrameShape: shape,
 				Stop: "续写第 2 轮输出中断，按 max_tokens 结束（已输出的内容完整返回）"},
 		}, rounds: 2, recovery: "extended:extend"},
+		// 抗截断的最终结果覆盖 RoundEnd 按延长轮写的 extended（救援轮救回时账本记 recovered，不是 extended:extend）
+		{name: "救援轮救回", progress: []aistudio.ContinuationProgress{
+			{Stage: aistudio.ContinuationRoundEnd, Round: 1, Next: true, Trigger: "idle"},
+			{Stage: aistudio.ContinuationRoundEnd, Round: 2},
+			{Stage: aistudio.ContinuationResult, Round: 2, Result: "recovered", Recovery: "recovered:idle", Rescues: 1, Finish: "stop"},
+		}, rounds: 2, recovery: "recovered:idle"},
+		// 空的最终结果（只用于清除登记的结束函数）不改访问日志
+		{name: "空的最终结果", progress: []aistudio.ContinuationProgress{
+			{Stage: aistudio.ContinuationRoundEnd, Round: 1, Next: true}, {Stage: aistudio.ContinuationRoundEnd, Round: 2},
+			{Stage: aistudio.ContinuationResult, Finish: "stop"},
+		}, rounds: 2, recovery: "extended:extend"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

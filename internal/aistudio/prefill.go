@@ -43,6 +43,16 @@ var nativePrefillModels = map[string]bool{
 const PrefillContinuationPrompt = "Continue exactly from where your previous message ended. " +
 	"Do not repeat any of it; output only the continuation."
 
+// ContinuationPrompt 为 long- 模拟续写的延长轮与抗截断救援轮（断点续写、异常结束续写、MALFORMED_RESPONSE 续写）补用户消息方式下
+// 补在最后的用户消息（docs/anti-truncation.md 3.8.2，原文不改）：请模型从断开处接着写，不重复、不加开场白；停在词中间时先把整个词
+// 重写一遍（接缝处理按它去掉重复的词头、决定是否补空格，见 seam.go）。客户端预填充的补用户消息仍用 PrefillContinuationPrompt，
+// 普通请求的字节不变
+const ContinuationPrompt = "Your previous message was cut off before it was finished. Continue it from the exact point where it stops: " +
+	"output only the text that comes next. Do not repeat, summarize, rewrite or restart anything already written, and do not add any " +
+	"preamble, acknowledgement, heading, label, speaker name or quotation marks. If it stops in the middle of a word, begin by writing " +
+	"that whole word again; if it stops in the middle of a sentence, list, table, code block or markup tag, complete that first. " +
+	"Keep the same language, point of view, tone and formatting."
+
 // prefillRejectionTTL 为名单内模型被上游拒绝原生续写后，同模型同通道直接补用户消息的时长
 const prefillRejectionTTL = time.Hour
 

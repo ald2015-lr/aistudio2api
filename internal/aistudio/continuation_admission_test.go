@@ -248,8 +248,8 @@ func TestContinuationReservationOrder(t *testing.T) {
 			t.Fatalf("窗口内还有 %d 次发送", live)
 		}
 		pool.SetAccountRateLimit(1)
-		leaseA.ReserveContinuation()
-		leaseB.ReserveContinuation()
+		leaseA.ReserveContinuation(true)
+		leaseB.ReserveContinuation(true)
 		if admission := leaseA.continuationAdmission(indexTestModel, time.Now()); admission.wait != 0 {
 			t.Fatalf("先登记的续写等了 %s，期望不等后登记的续写预占", admission.wait)
 		}
@@ -274,7 +274,7 @@ func TestContinuationReservationOrder(t *testing.T) {
 			t.Fatalf("释放后预占=%d 续写登记=%d，期望都为 0", pending, continuing)
 		}
 		// 已释放的租约不再预占
-		leaseA.ReserveContinuation()
+		leaseA.ReserveContinuation(true)
 		if _, _, pending, _ := rateSnapshot(pool, longTestAccount); pending != 0 {
 			t.Fatalf("已释放的租约预占了 %d 个名额", pending)
 		}
@@ -333,7 +333,7 @@ func TestPrefillRejectedResendWaitsWindow(t *testing.T) {
 		if summary.text != "再一段又一段" || len(calls) != 5 {
 			t.Fatalf("正文=%q 调用=%d，期望第二个请求只发两次", summary.text, len(calls))
 		}
-		if contents := calls[4].request.Contents; len(contents) != 3 || contents[2].Role != RoleUser || contents[2].Parts[0].Text != PrefillContinuationPrompt {
+		if contents := calls[4].request.Contents; len(contents) != 3 || contents[2].Role != RoleUser || contents[2].Parts[0].Text != ContinuationPrompt {
 			t.Fatalf("记住拒绝后应直接补用户消息: %+v", contents)
 		}
 		// 与客户端预填充共用 prefill.go 的记忆：按“模型 + 通道”（不分大小写、去掉 models/）保留 prefillRejectionTTL
@@ -399,7 +399,7 @@ func TestContinuationEgressToken(t *testing.T) {
 		}
 		// 关闭限速后续写不等出口
 		pool.SetEgressRateLimit("", EgressLaneNormal, 0)
-		lease.ReserveContinuation()
+		lease.ReserveContinuation(true)
 		if admission := lease.continuationAdmission(indexTestModel, time.Now()); admission.wait != 0 {
 			t.Fatalf("没有出口限速时等了 %s（%s）", admission.wait, admission.reason)
 		}
@@ -516,15 +516,26 @@ func TestLowerContinuationThinking(t *testing.T) {
 // TestLongOutputSkippedReason long- 请求不续写时报告一次原因（按普通请求发送）；续写的请求不报告
 func TestLongOutputSkippedReason(t *testing.T) {
 	model, defaults := longPlainModel("plain-test")
-	limit := int64(80)
-	upstream := &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 80, 90))}}
+	model.Capabilities["google_search"] = true
+	upstream := &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(1, "", 10, 80, 90))}}
 	request := longRequest(model.ID, true)
-	request.Config.MaxOutputTokens = &limit
+	request.Tools = Tools{GoogleSearch: &GoogleSearchOptions{WebSearch: true}}
 	request.LongOutputDefaultTokens = 300
 	_, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
-	if len(calls) != 1 || len(progress) != 1 || progress[0].Stage != ContinuationSkipped ||
-		!strings.Contains(progress[0].Stop, "总上限 80 不超过模型单轮上限 100") {
-		t.Fatalf("调用=%d 进度=%+v，期望报告一次不续写的原因", len(calls), progress)
+	if len(calls) != 1 || len(progress) != 1 || progress[0].Stage != ContinuationSkipped || !strings.Contains(progress[0].Stop, "Google 内置工具") {
+		t.Fatalf("调用=%d 进度=%+v，期望报告一次建不出计划的原因", len(calls), progress)
+	}
+	// 客户端上限不超过单轮上限：建只救援的计划（不报告不续写），第一轮正常结束时只有第一轮开始的进度与一个空的最终结果（生成服务据此清除
+	// 第一轮登记的结束函数，不写日志），不多一行“第 1 轮结束”
+	limit := int64(80)
+	upstream = &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 80, 90))}}
+	request = longRequest(model.ID, true)
+	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 300
+	_, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
+	if len(calls) != 1 || len(progress) != 2 || progress[0].Stage != ContinuationFirstRound || progress[0].Interrupt == nil ||
+		progress[1].Stage != ContinuationResult || progress[1].Result != "" || progress[1].Recovery != "" || progress[1].Stop != "" {
+		t.Fatalf("调用=%d 进度=%+v，期望只报告第一轮开始（带结束函数）与空的最终结果", len(calls), progress)
 	}
 	upstream = &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(1, "", 10, 5, 15))}}
 	request = longRequest(model.ID, false)
@@ -543,7 +554,7 @@ func TestMarkLongOutput(t *testing.T) {
 	}
 	first.MarkLongOutput()
 	first.MarkLongOutput()
-	second.ReserveContinuation()
+	second.ReserveContinuation(true)
 	if !pool.LongOutputActive(longTestAccount) {
 		t.Fatal("标记后应为真")
 	}

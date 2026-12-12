@@ -14,8 +14,15 @@ import (
 
 // long- 自动续写与批次 B（原生续写、重新生成、同租约重发的准入、首事件计时、流尾错误）合并后的共用规则测试
 
-// longEndsWithUser 判断请求以补上的那条“接着写”用户消息结尾
+// longEndsWithUser 判断请求以补上的那条“接着写”用户消息结尾（续写轮用 ContinuationPrompt）
 func longEndsWithUser(request GenerateRequest) bool {
+	count := len(request.Contents)
+	return count > 0 && request.Contents[count-1].Role == RoleUser && len(request.Contents[count-1].Parts) > 0 &&
+		request.Contents[count-1].Parts[0].Text == ContinuationPrompt
+}
+
+// clientPrefillEndsWithUser 判断请求以客户端预填充补上的那条用户消息结尾（PrefillContinuationPrompt，普通请求的字节不变）
+func clientPrefillEndsWithUser(request GenerateRequest) bool {
 	count := len(request.Contents)
 	return count > 0 && request.Contents[count-1].Role == RoleUser && len(request.Contents[count-1].Parts) > 0 &&
 		request.Contents[count-1].Parts[0].Text == PrefillContinuationPrompt
@@ -79,7 +86,7 @@ func TestContinuationPrefillSharedWithClientPrefill(t *testing.T) {
 	}
 	// 之后同模型的普通客户端预填充请求：直接补用户消息，只发一次
 	summary, calls, _ = runLong(t, client, upstream, context.Background(), clientPrefillRequest(model.ID))
-	if len(calls) != 4 || summary.text != "疑是地上霜。" || !longEndsWithUser(calls[3].request) {
+	if len(calls) != 4 || summary.text != "疑是地上霜。" || !clientPrefillEndsWithUser(calls[3].request) {
 		t.Fatalf("记住拒绝后客户端预填充应直接补用户消息: 调用=%d 正文=%q 内容=%+v", len(calls), summary.text, calls[len(calls)-1].request.Contents)
 	}
 
@@ -100,7 +107,7 @@ func TestContinuationPrefillSharedWithClientPrefill(t *testing.T) {
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 {
 		t.Fatalf("调用=%d 正文=%q 错误=%v", len(calls), summary.text, summary.errs)
 	}
-	if !longEndsWithModel(calls[0].request) || !longEndsWithUser(calls[1].request) || !longEndsWithUser(calls[2].request) {
+	if !longEndsWithModel(calls[0].request) || !clientPrefillEndsWithUser(calls[1].request) || !longEndsWithUser(calls[2].request) {
 		t.Fatalf("第一轮被拒改回补用户消息后，续写轮也应直接补用户消息: %+v", calls[2].request.Contents)
 	}
 	if ends := roundEnds(progress); len(ends) != 2 || ends[0].Prefill != ContinuationPrefillPrompt {
@@ -246,12 +253,18 @@ func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 			variant: true, hide: true, calls: 2, ends: []string{"stop"}, finish: "stop", note: "同账号重新生成",
 		},
 		{
+			// 官网续写计划第 6 步之前不改用模拟续写：已交出正文后的异常结束按 max_tokens 体面结束（判定表第 22 行），这一轮照常报告
 			name: "已交出正文照常报告", streams: []string{longStream(longTextFrame("前半段", false), malformed)}, variant: true,
-			calls: 1, ends: []string{"malformed_function_call"}, finish: "malformed_function_call",
+			calls: 1, ends: []string{"malformed_function_call"}, finish: "max_tokens",
 		},
 		{
-			name: "没有内容但不能重新生成照常报告", streams: []string{longStream(stop)}, variant: true,
-			calls: 1, ends: []string{"stop"}, finish: "stop",
+			// 抗截断范围内空回复也会重新生成（需要随机后缀）：没有可换的输入时不重新生成，与异常结束原因一样不报告
+			name: "空回复没有可换的输入不重新生成", streams: []string{longStream(stop)},
+			calls: 1, finish: "stop", note: "不因结束原因重新生成",
+		},
+		{
+			name: "空回复重新生成后按新结果报告", streams: []string{longStream(stop), longStream(longTextFrame("正文", false), stop)}, variant: true,
+			calls: 2, ends: []string{"stop"}, finish: "stop", note: "结束原因=空回复（stop 且没有任何输出）",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -301,7 +314,8 @@ func TestLongOutputNoRegenerationAfterSecondRound(t *testing.T) {
 	request.Config.HideThinking = true
 	ctx, budget := regenerationTestBudget(context.Background())
 	summary, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, ctx, request)
-	if len(calls) != 2 || len(summary.finishes) != 1 || summary.finishes[0] != "malformed_function_call" || budget.Used() != 0 {
+	// 第二轮起以工具类原因结束、还没有正文：不重新生成、不续写（判定表第 7 行），按 max_tokens 体面结束、附真实原因
+	if len(calls) != 2 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" || budget.Used() != 0 {
 		t.Fatalf("调用=%d 结束=%v 重新生成=%d，期望第二轮之后不再重新生成", len(calls), summary.finishes, budget.Used())
 	}
 }
@@ -352,12 +366,20 @@ func TestContinuationTrailerError(t *testing.T) {
 	}
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
 	var rpcError *RPCError
-	if len(calls) != 1 || summary.text != "第一轮" || len(summary.errs) != 1 || !errors.As(summary.errs[0], &rpcError) ||
-		rpcError.StatusCode != http.StatusTooManyRequests || len(summary.finishes) != 0 {
+	// 已交出正文之后的流尾 429（第 7 步之前不换号，判定表第 14a 行）：不报错，按 max_tokens 体面结束，账号状态照流内错误处理
+	if len(calls) != 1 || summary.text != "第一轮" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
 		t.Fatalf("第一轮流尾错误：调用=%d 正文=%q 错误=%v 结束=%v", len(calls), summary.text, summary.errs, summary.finishes)
 	}
 	if len(roundEnds(progress)) != 0 {
 		t.Fatalf("第一轮流尾错误不应报告续写进度: %+v", progress)
+	}
+	firstFailed := false
+	for _, item := range progress {
+		firstFailed = firstFailed || item.Stage == ContinuationFailed && item.Round == 1 && errors.As(item.Err, &rpcError) &&
+			rpcError.StatusCode == http.StatusTooManyRequests
+	}
+	if !firstFailed {
+		t.Fatalf("第一轮流尾 429 应报告失败（生成服务据此写冷却）: %+v", progress)
 	}
 	// 第二轮：22 + 续写 token，流尾 503
 	upstream = &longUpstream{
@@ -408,7 +430,7 @@ func TestResendAdmissionSharedByRegenerationAndContinuation(t *testing.T) {
 	leaseA.RecordGenerationSent()
 	leaseB.RecordGenerationSent()
 	// A 为续写的下一轮预占：自己的预占不挡自己
-	leaseA.ReserveContinuation()
+	leaseA.ReserveContinuation(true)
 	if admission := leaseA.continuationAdmission(indexTestModel, time.Now()); admission.wait != 0 {
 		t.Fatalf("续写自己的预占不应挡住自己: %+v", admission)
 	}
@@ -418,7 +440,7 @@ func TestResendAdmissionSharedByRegenerationAndContinuation(t *testing.T) {
 	}
 	// A 发出后再为下一轮预占：窗口已满，等待的说明与重新生成不准入的说明写法相同；同一租约再要重新生成时不重复预占
 	leaseA.RecordGenerationSent()
-	leaseA.ReserveContinuation()
+	leaseA.ReserveContinuation(true)
 	admission := leaseA.continuationAdmission(indexTestModel, time.Now())
 	if admission.wait <= 0 || admission.reason != ContinuationWaitRate || admission.detail != "每分钟名额 3/3（已发出 3、预占 0，ACCOUNT_RPM_LIMIT）" {
 		t.Fatalf("续写等待 = %+v", admission)
@@ -455,7 +477,7 @@ func TestResendAdmissionSharedEgress(t *testing.T) {
 	if denied != "出口 "+EgressLabel("")+"（普通通道）限速 6 次/分钟，令牌未到" || tat() != before {
 		t.Fatalf("重新生成不准入时不应消耗令牌：%q tat %d → %d", denied, before, tat())
 	}
-	lease.ReserveContinuation()
+	lease.ReserveContinuation(true)
 	charged := tat()
 	admission := lease.continuationAdmission(indexTestModel, time.Now())
 	if charged <= before || admission.wait <= 0 || admission.reason != ContinuationWaitEgress || admission.detail != denied {

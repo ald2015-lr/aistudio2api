@@ -5383,7 +5383,7 @@ func (service *trackedService) startGenerate(
 	diag.requestFlags = strings.Join(aistudio.RequestFlags(request, aistudio.RequestFlagOptions{}), ",")
 	api.SetAccessLogRequestFlags(ctx, diag.requestFlags)
 	// 模型名带 long- 前缀（协议层已解析并去掉前缀）：按开关与模型决定是否自动续写，不续写时写一行说明（见 long_output.go）
-	service.prepareLongOutput(&request)
+	service.prepareAntiTruncation(&request)
 	// 选号前就能判断的参数错误直接返回 400，不占用账号：既没有系统提示也没有对话内容（例如消息全被过滤掉），
 	// 工具选择本身不成立（指定了未声明的函数、要求调用却没有工具），停止序列超限，或媒体分辨率不是可用的枚举名
 	var invalid error
@@ -6735,8 +6735,10 @@ func (service *trackedService) generateForModel(
 			break
 		}
 		cancelAttempt(nil)
-		// 扣住过上游事件的尝试没有交出首事件就结束：退出扣住，之后的尝试照常受首事件前期限约束（扣住的时间不计入，见 endHold）
+		// 扣住过上游事件的尝试没有交出首事件就结束：退出扣住，之后的尝试照常受首事件前期限约束（扣住的时间不计入，见 endHold）；
+		// 这次尝试的第一轮登记的结束函数随之作废（long- 续写，见 long_output.go）
 		phase.endHold()
+		phase.endLongRound()
 		// attemptErr 为本次尝试本身的错误（文件复制、附件上传或生成），不含随后删除临时 Drive 副本的错误：是否换号、额度冷却与单模型 403
 		// 只按它判断。清理错误照旧并入 err 写日志与返回；Drive 删除返回的 429、403、404 与模型额度、模型权限无关，一次非额度的生成失败
 		// （连接重置、首事件超时、协议证据错误等）不能因为清理时的 DriveDelete 429 被当成生成本身的裸限流逐级冷却、同步冷却另一通道，
@@ -8352,9 +8354,11 @@ func (service *trackedService) forwardEvents(
 					idleTimer.Reset(remaining)
 					continue
 				}
-				if !terminal && phase.interruptLongRound(fmt.Errorf("本服务首事件后空闲期限 %s 到期", idleLimit)) {
-					// long- 自动续写第二轮起：只结束当前这一轮，续写按这一轮失败体面结束（已输出的内容完整返回、按 max_tokens 结束，
-					// 见 long_output.go）；从此刻再过一个空闲期限仍没有结束时按原规则结束整个请求
+				if !terminal && phase.interruptLongRound(&aistudio.RoundDeadlineError{
+					Stage: aistudio.RoundDeadlineIdle, Reason: fmt.Sprintf("本服务首事件后空闲期限 %s 到期", idleLimit),
+				}) {
+					// long- 自动续写（第一轮起）：只结束当前这一轮，生成服务按断点续写接着写（救不回时已输出的内容完整返回、按 max_tokens
+					// 结束，见 long_output.go）；从此刻再过一个空闲期限仍没有结束时按原规则结束整个请求
 					activity.touch()
 					idleTimer.Reset(idleLimit)
 					continue
@@ -8465,6 +8469,9 @@ func (service *trackedService) forwardEvents(
 			if event.TrailingError != nil {
 				service.settleTrailingError(requestCtx, requestID, accountLabel, lease, requestedModelID, event)
 			}
+			if event.CompletedTrailer != nil {
+				service.settleCompletedTrailer(requestCtx, requestID, accountLabel, lease, requestedModelID, event)
+			}
 			if event.FinishMessage != "" {
 				// 上游对结束原因的说明（如 MALFORMED_FUNCTION_CALL 出错的调用）写进这次请求的管理日志，排查时不用再抓原始响应
 				level, message := upstreamFinishLog(event.FinishReason, event.FinishMessage)
@@ -8484,9 +8491,11 @@ func (service *trackedService) forwardEvents(
 			state = "completed"
 			terminal = true
 		}
-		// finished 为正常交出的结束（换成错误的异常结束同样算：上游正常生成了回复，模型资格验证照旧）；long- 自动续写后续轮次失败后的结束、
-		// 函数调用之后上游以错误结束（按正常完成交给客户端）不算：验证会清掉刚为这次失败写回的冷却（见 long_output.go 与 settleTrailingError）
-		finished := event.Kind == aistudio.EventFinish && event.ContinuationErr == nil && !aistudio.TrailingAccountError(event.TrailingError)
+		// finished 为正常交出的结束（换成错误的异常结束同样算：上游正常生成了回复，模型资格验证照旧）；long- 自动续写失败后的体面结束、
+		// 函数调用之后或回答已完整之后上游以错误结束（按正常完成交给客户端）不算：验证会清掉刚为这次失败写回的冷却（见 long_output.go、
+		// settleTrailingError 与 settleCompletedTrailer）
+		finished := event.Kind == aistudio.EventFinish && event.ContinuationErr == nil && !aistudio.TrailingAccountError(event.TrailingError) &&
+			event.CompletedTrailer == nil
 		if abnormalErr != nil {
 			// 不算账户的问题：已在首事件之后，不冷却、不换号；用量已记下，结束原因照旧写进访问日志
 			requestErr, state = abnormalErr, "failed"
@@ -8588,6 +8597,40 @@ func (service *trackedService) settleTrailingError(
 	}
 	if stateErr := service.settleStreamError(requestCtx, requestID, accountLabel, lease, modelID, trailing, trailingCallNote); stateErr != nil {
 		service.requests.logRequestProgress(requestID, accountLabel, "WARN", "函数调用之后上游结束生成，写回账号状态失败 | 原因="+progressReason(stateErr))
+	}
+}
+
+// completedTrailerNote 为回答已完整之后上游流尾报错时写在证据与冷却日志末尾的阶段说明
+const completedTrailerNote = "回答已完整之后"
+
+// settleCompletedTrailer 处理完成帧之后上游流尾又报错（结束事件的 CompletedTrailer，抗截断判定表第 15 行等，见
+// aistudio/completed_trailer.go）：客户端照常收到这个结束事件，这里写一行 WARN（回答已完整的 stop 写“按正常完成”；完成帧是其他结束原因、
+// 或策略提示帧嫌疑改按 max_tokens 结束时写明完成帧与交给客户端的结束原因），原因写进访问日志与用量账本的错误详情（独立的前缀，不用
+// “函数调用之后”的写法），上游错误照流内错误的规则处理账号状态（settleStreamError：冷却、登录复核与 4xx 证据）
+func (service *trackedService) settleCompletedTrailer(
+	requestCtx context.Context, requestID string, accountLabel string, lease *aistudio.AccountLease, modelID string, event aistudio.Event,
+) {
+	cause := event.CompletedTrailer
+	finish := "stop"
+	var completed *aistudio.CompletedTrailerError
+	if errors.As(cause, &completed) {
+		if completed.Err != nil {
+			cause = completed.Err
+		}
+		finish = cmp.Or(completed.Finish, finish)
+	}
+	head := "回答已完整（完成帧 stop），之后流尾报错"
+	if finish != "stop" {
+		head = "上游已结束生成（完成帧 " + finish + "），之后流尾报错"
+	}
+	ending := "按正常完成"
+	if event.FinishReason != "stop" {
+		ending = "按 " + event.FinishReason + " 结束"
+	}
+	api.SetAccessLogCompletedTrailer(requestCtx, cause, finish)
+	service.requests.logRequestProgress(requestID, accountLabel, "WARN", head+"，"+ending+" | 错误="+progressReason(cause))
+	if stateErr := service.settleStreamError(requestCtx, requestID, accountLabel, lease, modelID, cause, completedTrailerNote); stateErr != nil {
+		service.requests.logRequestProgress(requestID, accountLabel, "WARN", "回答已完整之后上游流尾报错，写回账号状态失败 | 原因="+progressReason(stateErr))
 	}
 }
 

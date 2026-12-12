@@ -1,0 +1,249 @@
+package aistudio
+
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+// 续写各轮的接缝处理（docs/anti-truncation.md 3.9）
+//
+// 第一轮原样输出。模拟续写的第 2 轮起（延长轮与救援轮）扣住开头最多 seamWindow 字节，凑够或本轮结束时按 1→5 的顺序处理；比对前先剥掉
+// 新一轮开头的空白，某条规则命中时剥掉的空白与被去掉的部分一起丢弃，没有规则命中时新一轮按原样放行（开头的空白保留）：
+//  1. 末尾重叠：新一轮开头与已输出正文末尾相同、且至少 seamMinOverlap 字节，去掉重叠部分（新一轮一字不差地把全部已写正文重写一遍再接着写，
+//     已写正文不超过比对窗口时由这一条去掉重复，接着写的部分放行）
+//  2. 重写半句：已输出正文最后一个句末符号之后的残句（4–200 个字符），新一轮以它开头时去掉（中文残句常不到 20 字节，规则 1 认不出）
+//  3. 词中断开（只针对拉丁字母，只在补用户消息方式下）：已输出正文以 3 个及以上字母结尾，新一轮开头没有空白、以这串字母开头且后面紧跟
+//     字母时去掉这串字母（续写提示要求停在词中间时把整个词重写一遍）
+//  4. 从头重写：规则 1–3 都没命中，新一轮开头（去掉空白后）至少 min(64, 已输出长度) 字节、且不少于 20 字节与本条回复的开头相同（先重写开头、
+//     后面又写得不一样）：丢弃这一轮，停止续写，按 3.16 结束（只比对回复开头，表格分隔行、代码、状态栏模板、叠句等正常重复不会误判）
+//  5. 补空格（只在补用户消息方式下）：规则 1–4 都没命中，已输出正文以 ASCII 字母结尾、新一轮以 ASCII 字母开头且开头没有空白、
+//     已输出正文不在未闭合的代码栅栏内时，在两者之间补一个空格
+//
+// 另做前言观测（只记，不删）：新一轮开头第一行不超过 40 个字、以冒号或换行结尾、以常见致意词开头。不用模糊匹配：宁可偶尔留下几个字的重复
+
+const (
+	// seamRewriteBytes 为“从头重写”比对的回复开头字节数上限，seamRewriteMin 为最少字节数
+	seamRewriteBytes = 64
+	seamRewriteMin   = 20
+	// seamFragmentMin、seamFragmentMax 为“重写半句”的残句字符数范围
+	seamFragmentMin = 4
+	seamFragmentMax = 200
+	// seamWordMin 为“词中断开”结尾字母串的最少字母数
+	seamWordMin = 3
+	// seamPreambleRunes 为前言观测的第一行最多字符数
+	seamPreambleRunes = 40
+)
+
+// 接缝处理命中的规则（写进请求日志）
+const (
+	seamRuleOverlap  = "末尾重叠"
+	seamRuleFragment = "重写半句"
+	seamRuleWord     = "词中断开"
+	seamRuleSpace    = "补空格"
+)
+
+// seamPreambleWords 为前言观测认的常见致意词（新一轮第一行以它们开头，英文不分大小写）
+var seamPreambleWords = []string{"好的", "当然", "继续", "接着", "以下", "下面", "sure", "okay", "ok,", "ok.", "certainly", "continuing", "here is", "here's"}
+
+// seamGuard 为模拟续写新一轮开头的接缝处理：扣住开头最多 seamWindow 字节的正文，按上面的规则处理后放行
+type seamGuard struct {
+	// tail 为已输出正文的末尾（最多 seamWindow 字节），whole 为 tail 就是全部已输出正文
+	tail  string
+	whole bool
+	// head 为本条回复的开头（去掉开头空白，最多 seamRewriteBytes 字节）；不到 seamRewriteMin 字节时不判断从头重写
+	head string
+	// prompt 为补用户消息方式（规则 3、5 只在这种方式下）；fenced 为已输出正文停在未闭合的代码栅栏内（规则 5 不补）
+	prompt, fenced bool
+	pending        strings.Builder
+	// held 为最后一个被扣住的正文事件（放行时沿用它的模型名与累计正文数）
+	held   Event
+	active bool
+	// trimmed 为去掉的字节数（含剥掉的空白），added 为补上的字节数；rule 为命中的规则，没有命中时为空
+	trimmed, added int
+	rule           string
+	// rewrite 为判为从头重写（这一轮丢弃）；preamble 为开头疑似前言
+	rewrite, preamble bool
+}
+
+// newSeamGuard 以已输出正文 text 建立接缝处理：prompt 为补用户消息方式。text 为空时不扣住
+func newSeamGuard(text string, prompt bool) *seamGuard {
+	seam := &seamGuard{tail: text, whole: len(text) <= seamWindow, prompt: prompt, active: text != ""}
+	if !seam.whole {
+		seam.tail = text[len(text)-seamWindow:]
+	}
+	if head := strings.TrimLeftFunc(text, unicode.IsSpace); len(head) >= seamRewriteMin {
+		seam.head = head[:min(len(head), seamRewriteBytes)]
+	}
+	seam.fenced = fenceOpen(text)
+	return seam
+}
+
+// hold 扣住一个正文事件，返回是否已凑够比对窗口
+func (seam *seamGuard) hold(event Event) bool {
+	seam.pending.WriteString(event.Text)
+	seam.held = event
+	return seam.pending.Len() >= seamWindow
+}
+
+// release 按规则处理并返回放行的正文事件（没有可放行的正文、或判为从头重写时 ok 为假）；之后不再扣住
+func (seam *seamGuard) release() (Event, bool) {
+	if !seam.active {
+		return Event{}, false
+	}
+	seam.active = false
+	text := seam.pending.String()
+	seam.pending.Reset()
+	if text == "" {
+		return Event{}, false
+	}
+	text = seam.apply(text)
+	if seam.rewrite || text == "" {
+		return Event{}, false
+	}
+	event := seam.held
+	event.Text = text
+	return event, true
+}
+
+// apply 对新一轮开头扣住的正文按规则处理，返回放行的正文
+func (seam *seamGuard) apply(text string) string {
+	stripped := strings.TrimLeftFunc(text, unicode.IsSpace)
+	lead := len(text) - len(stripped)
+	seam.preamble = preambleLike(stripped)
+	if overlap := seamOverlap(seam.tail, stripped); overlap > 0 {
+		seam.trimmed, seam.rule = lead+overlap, seamRuleOverlap
+		return stripped[overlap:]
+	}
+	if fragment := seam.fragment(); fragment != "" && strings.HasPrefix(stripped, fragment) {
+		seam.trimmed, seam.rule = lead+len(fragment), seamRuleFragment
+		return stripped[len(fragment):]
+	}
+	// 规则 3、5 看的是剥空白之前的开头：只在补用户消息方式下、新一轮开头没有空白时
+	letters := seam.prompt && lead == 0
+	if word := trailingLetters(seam.tail); letters && len(word) >= seamWordMin && len(text) > len(word) &&
+		strings.HasPrefix(text, word) && asciiLetter(text[len(word)]) {
+		seam.trimmed, seam.rule = len(word), seamRuleWord
+		return text[len(word):]
+	}
+	if seam.head != "" && strings.HasPrefix(stripped, seam.head) {
+		seam.rewrite = true
+		return ""
+	}
+	if !letters {
+		return text
+	}
+	if !seam.fenced && seam.tail != "" && asciiLetter(seam.tail[len(seam.tail)-1]) && asciiLetter(text[0]) {
+		seam.added, seam.rule = 1, seamRuleSpace
+		return " " + text
+	}
+	return text
+}
+
+// fragment 返回已输出正文最后一个句末符号之后的残句（规则 2），不在 4–200 个字符之间、或末尾窗口里找不到句子的开头时为空
+func (seam *seamGuard) fragment() string {
+	start, found := 0, false
+	for index := 0; index < len(seam.tail); {
+		r, size := utf8.DecodeRuneInString(seam.tail[index:])
+		end := index + size
+		terminal := false
+		switch r {
+		case '。', '！', '？', '!', '?', '…', '\n':
+			terminal = true
+		case '.':
+			// ASCII 句点只在后面跟空白时算句末（小数点、缩写里的点不算）
+			if next, _ := utf8.DecodeRuneInString(seam.tail[end:]); end < len(seam.tail) && unicode.IsSpace(next) {
+				terminal = true
+			}
+		}
+		if terminal {
+			// 句末符号后面可以跟右引号或右括号（属于前一句）
+			for end < len(seam.tail) {
+				next, nextSize := utf8.DecodeRuneInString(seam.tail[end:])
+				if !strings.ContainsRune(`"'”’」』)）]】》`, next) {
+					break
+				}
+				end += nextSize
+			}
+			start, found = end, true
+		}
+		index += size
+	}
+	if !found && !seam.whole {
+		return ""
+	}
+	fragment := strings.TrimLeftFunc(seam.tail[start:], unicode.IsSpace)
+	if count := utf8.RuneCountInString(fragment); count < seamFragmentMin || count > seamFragmentMax {
+		return ""
+	}
+	return fragment
+}
+
+// seamOverlap 返回 next 开头与 tail 末尾重复的最长字节数（不少于 seamMinOverlap，否则为 0）。tail 与 next 都是合法 UTF-8：
+// 相同的字节序列在 next 中从字符边界开始、以完整字符结束，去掉后剩下的仍是合法 UTF-8
+func seamOverlap(tail string, next string) int {
+	for length := min(len(tail), len(next)); length >= seamMinOverlap; length-- {
+		if strings.HasSuffix(tail, next[:length]) {
+			return length
+		}
+	}
+	return 0
+}
+
+// trailingLetters 返回 text 末尾连续的 ASCII 字母
+func trailingLetters(text string) string {
+	index := len(text)
+	for index > 0 && asciiLetter(text[index-1]) {
+		index--
+	}
+	return text[index:]
+}
+
+// asciiLetter 判断字节是 ASCII 字母
+func asciiLetter(value byte) bool {
+	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z'
+}
+
+// fenceOpen 判断 text 停在未闭合的代码栅栏内（``` 或 ~~~ 开头的行，前面最多 3 个空格；闭合栅栏与打开的同一种字符、不短于它）
+func fenceOpen(text string) bool {
+	open := ""
+	for line := range strings.SplitSeq(text, "\n") {
+		trimmed := strings.TrimLeft(line, " ")
+		if len(line)-len(trimmed) > 3 {
+			continue
+		}
+		marker := ""
+		for _, fence := range []string{"```", "~~~"} {
+			if strings.HasPrefix(trimmed, fence) {
+				marker = trimmed[:len(trimmed)-len(strings.TrimLeft(trimmed, fence[:1]))]
+			}
+		}
+		switch {
+		case marker == "":
+		case open == "":
+			open = marker
+		case marker[0] == open[0] && len(marker) >= len(open) && strings.TrimSpace(trimmed[len(marker):]) == "":
+			open = ""
+		}
+	}
+	return open != ""
+}
+
+// preambleLike 判断新一轮开头疑似前言：第一行不超过 seamPreambleRunes 个字、以冒号或换行结尾、以常见致意词开头
+func preambleLike(text string) bool {
+	line, _, newline := strings.Cut(text, "\n")
+	line = strings.TrimSpace(line)
+	if line == "" || utf8.RuneCountInString(line) > seamPreambleRunes {
+		return false
+	}
+	if !newline && !strings.HasSuffix(line, ":") && !strings.HasSuffix(line, "：") {
+		return false
+	}
+	lower := strings.ToLower(line)
+	for _, word := range seamPreambleWords {
+		if strings.HasPrefix(lower, word) {
+			return true
+		}
+	}
+	return false
+}

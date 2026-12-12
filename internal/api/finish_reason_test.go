@@ -30,6 +30,11 @@ func TestFinishReasonMapping(t *testing.T) {
 		{reason: "malformed_response", openAI: "stop", anthropic: "end_turn", providerVisible: true},
 		{reason: "other", openAI: "stop", anthropic: "end_turn", providerVisible: true},
 		{reason: "provider_99", openAI: "stop", anthropic: "end_turn", providerVisible: true},
+		// long- 救援轮的请求被 promptFeedback 拦截（结束原因带“输入被拦截”标记）：任何拦截原因都按内容拦截，不能落到 stop
+		{reason: "prompt_safety", openAI: "content_filter", anthropic: "refusal", providerVisible: true},
+		{reason: "prompt_other", tools: true, openAI: "content_filter", anthropic: "refusal", providerVisible: true},
+		{reason: "prompt_unspecified", openAI: "content_filter", anthropic: "refusal", providerVisible: true},
+		{reason: "prompt_provider_9", openAI: "content_filter", anthropic: "refusal", providerVisible: true},
 	} {
 		if got := openAIFinishReason(test.reason, test.tools); got != test.openAI {
 			t.Fatalf("%s tools=%v: OpenAI %q，期望 %q", test.reason, test.tools, got, test.openAI)

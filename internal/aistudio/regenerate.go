@@ -21,6 +21,9 @@ import (
 //     同一个错误调用。app 层在加过随机后缀的请求上挂换后缀的函数（ContextWithRegenerationVariant），重发前换成新的后缀、按第一次发送
 //     的步骤重建线格式请求；没加随机后缀的请求（客户端指定了 seed、温度为 0、最后一轮是工具结果、REPEAT_PROMPT_NONCE 关闭）不因
 //     结束原因重新生成，写一行说明。流中断与流尾 5xx 不是确定性的，照旧原样重发
+//   - 抗截断范围内（long- 请求建出了续写计划，见 continuation.go）另按空回复（stop、other、unspecified 且没有任何输出，换随机后缀）与
+//     只有思考（正文为空，思考降到最低，不要求随机后缀）重新生成，共用下面的次数；结束原因读不出、抗截断已按 max_tokens 结束（策略提示帧
+//     嫌疑等）时不重新生成；第一轮被本服务结束（期限到期）时不按流中断重发
 //   - 每个请求最多 regenerationLimit 次，换号重试共用这个次数（app 层每个请求建一个 RegenerationBudget 挂到各次尝试上），
 //     不会因为换了账号再各来一轮
 //   - 每次重新生成先经 AccountLease.ReserveRegeneration：账号已冷却、每分钟名额（ACCOUNT_RPM_LIMIT）已满或出口令牌桶不准入时
@@ -53,6 +56,9 @@ const regenerationLimit = 2
 type RegenerationBudget struct {
 	remaining atomic.Int32
 	used      atomic.Int32
+	// malformed 为本请求交出前已因 MALFORMED_RESPONSE 重新生成过（换号重试的各次尝试共用）：交出后再出现视为“再次出现”，不续写
+	// （抗截断判定表第 7a 行，见 rescue.go）
+	malformed atomic.Bool
 }
 
 // NewRegenerationBudget 返回一个请求的重新生成次数（regenerationLimit）
@@ -87,6 +93,18 @@ func (budget *RegenerationBudget) Used() int {
 		return 0
 	}
 	return int(budget.used.Load())
+}
+
+// noteMalformedRegeneration 记下本请求交出前因 MALFORMED_RESPONSE 重新生成过
+func (budget *RegenerationBudget) noteMalformedRegeneration() {
+	if budget != nil {
+		budget.malformed.Store(true)
+	}
+}
+
+// malformedRegenerated 判断本请求（各次尝试合起来）交出前已因 MALFORMED_RESPONSE 重新生成过
+func (budget *RegenerationBudget) malformedRegenerated() bool {
+	return budget != nil && budget.malformed.Load()
 }
 
 type regenerationBudgetContextKey struct{}
@@ -210,26 +228,85 @@ func regenerableFinish(reason string) bool {
 	return reason == "malformed_function_call" || reason == "unexpected_tool_call" || reason == "malformed_response"
 }
 
-// regenerationReason 返回可以在同一账号重新生成的原因（写进请求说明），不能重新生成时为空。readErr 为读取上游响应时的非 EOF 错误
-func regenerationReason(err error, readErr error, finish *Event) string {
+// regenerationKind 为同账号重新生成的原因类别：决定重发时怎样换输入
+type regenerationKind int
+
+const (
+	regenerateNone regenerationKind = iota
+	// regenerateFinish 为可重新生成的异常结束原因（regenerableFinish）：换随机后缀，没有可换的就不重新生成
+	regenerateFinish
+	// regenerateStream 为流中断、流尾 5xx：原样重发
+	regenerateStream
+	// regenerateEmpty 为空回复（stop、other、unspecified 且没有任何输出，抗截断范围内，判定表第 5 行）：与异常结束原因一样换随机后缀
+	regenerateEmpty
+	// regenerateThought 为只有思考（max_tokens、stop、other、unspecified，正文为空，抗截断范围内，判定表第 4 行）：思考降到最低，
+	// 请求已改变，不要求随机后缀（客户端本来就是最低思考时同样要换随机后缀）
+	regenerateThought
+)
+
+// regenerationScope 为判断重新生成原因时这次发送的情况：antiTruncation 为抗截断范围内（建出了续写计划），output 为这次已解码的输出
+type regenerationScope struct {
+	antiTruncation bool
+	output         *generatedOutputParts
+}
+
+// regenerationReason 返回可以在同一账号重新生成的原因（写进请求说明）与类别，不能重新生成时为空。readErr 为读取上游响应时的非 EOF 错误。
+// 抗截断范围内另按空回复、只有思考重新生成（只看这次的输出，不改 regenerableFinish：ABNORMAL_FINISH_ERROR 仍只管异常结束原因）；
+// 第一轮被本服务结束（*ContinuationInterruptedError，本服务自己的期限）时不重新生成，按原期限规则结束（关闭响应体会留下一个读流错误，
+// 不能当成流中断在同账号重发、绕过期限，docs/anti-truncation.md 3.13）
+func regenerationReason(err error, readErr error, finish *Event, scope regenerationScope) (string, regenerationKind) {
 	if err == nil {
 		if finish != nil && regenerableFinish(finish.FinishReason) {
-			return "结束原因=" + finish.FinishReason
+			return "结束原因=" + finish.FinishReason, regenerateFinish
 		}
-		return ""
+		if !scope.antiTruncation {
+			return "", regenerateNone
+		}
+		switch outputRegeneration(finish, scope.output) {
+		case regenerateEmpty:
+			return fmt.Sprintf("结束原因=空回复（%s 且没有任何输出）", finish.FinishReason), regenerateEmpty
+		case regenerateThought:
+			return fmt.Sprintf("结束原因=只有思考（%s，正文为空）", finish.FinishReason), regenerateThought
+		}
+		return "", regenerateNone
+	}
+	var interrupted *ContinuationInterruptedError
+	if errors.As(err, &interrupted) {
+		return "", regenerateNone
 	}
 	var rpcError *RPCError
 	if errors.As(err, &rpcError) {
 		// 流尾 DEADLINE_EXCEEDED（504）是上游在这个账号上超时：同账号再来多半还是超时，交给 app 层按 5xx 换号
 		if rpcError.StatusCode >= http.StatusInternalServerError && rpcError.StatusCode != http.StatusGatewayTimeout {
-			return fmt.Sprintf("流尾错误=HTTP %d", rpcError.StatusCode)
+			return fmt.Sprintf("流尾错误=HTTP %d", rpcError.StatusCode), regenerateStream
 		}
-		return ""
+		return "", regenerateNone
 	}
 	if readErr != nil || StreamInterrupted(err) {
-		return "流中断"
+		return "流中断", regenerateStream
 	}
-	return ""
+	return "", regenerateNone
+}
+
+// outputRegeneration 返回抗截断范围内按这次输出重新生成的类别（判定表第 4、5 行）：没有正文、函数调用、代码执行与媒体，有思考时为只有思考
+// （max_tokens、stop、other、unspecified），什么都没有时为空回复（stop、other、unspecified）。结束原因读不出（可能是没读懂的拦截原因）、
+// 抗截断已按 3.16 结束（带 ProviderReason，例如策略提示帧嫌疑）时不重新生成
+func outputRegeneration(finish *Event, output *generatedOutputParts) regenerationKind {
+	if finish == nil || output == nil || finish.FinishUnreadable || finish.ProviderReason != "" || len(output.visible) > 0 {
+		return regenerateNone
+	}
+	switch finish.FinishReason {
+	case "stop", "other", "unspecified":
+		if len(output.reasoning) == 0 {
+			return regenerateEmpty
+		}
+		return regenerateThought
+	case "max_tokens":
+		if len(output.reasoning) > 0 {
+			return regenerateThought
+		}
+	}
+	return regenerateNone
 }
 
 // streamReadFailure 记录读取上游响应时的非 EOF 错误（连接重置、HTTP/2 流被重置等），供判断流是否在完成帧之前中断

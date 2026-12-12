@@ -158,6 +158,9 @@ const (
 	breakBetween
 	// breakAfterRoot 为根数组已经闭合（结尾括号已收到）之后才读流出错
 	breakAfterRoot
+	// breakTrailer 为流尾 google.rpc 状态是上游错误（帧都已收到）：完成帧 stop 之后的这种错误在抗截断范围内按回答已完整处理
+	// （见 completed_trailer.go），其余照旧返回
+	breakTrailer
 )
 
 // betweenValues 判断 JSON 解码器的错误是读流出错或提前结束、且落在两个值之间：不是 JSON 语法错误，缓冲里也没有读到一半的值
@@ -258,7 +261,7 @@ func decodeGenerateItems(source io.Reader, consume func(json.RawMessage) error) 
 		// 400 按请求错误）。原先跳过，最后都成了“流结束前没有完成帧”。完成帧之后的流尾错误同样返回，先于完成帧校验
 		if fieldIndex == 1 {
 			if err := playgroundTrailerError(raw); err != nil {
-				return breakInside, err
+				return breakTrailer, err
 			}
 		}
 		fieldIndex++

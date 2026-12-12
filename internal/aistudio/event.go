@@ -46,6 +46,10 @@ type FrameDecoder struct {
 	// streamBreak 为回答已经完整之后读流中断、按正常完成处理的那一次（见 stream_break.go）：DecodeGenerateStream 记下，
 	// 调用方在完成帧校验之后经 settleStreamBreak 写 WARN
 	streamBreak *streamBreak
+	// acceptCompletedTrailer 为抗截断范围内的请求（建出了续写计划）：完成帧 stop 之后的流尾错误按回答已完整处理，记在 trailerAfterStop，
+	// 由调用方挂到结束事件上（见 completed_trailer.go）；为假时与原来相同，流尾错误照旧返回
+	acceptCompletedTrailer bool
+	trailerAfterStop       *CompletedTrailerError
 	// shape 为本轮带内容（有正文）的帧的形态（见 frame_shape.go，只观测）；contentRole、contentParts 为 decodeContent 刚读到的 content
 	// 是否带角色 "model" 与片段数
 	shape        frameShapeTracker
@@ -272,7 +276,8 @@ func (d *FrameDecoder) flushPendingFinish() []Event {
 		usage := *d.usage
 		events = append(events, Event{Kind: EventUsage, Usage: &usage})
 	}
-	return append(events, Event{Kind: EventFinish, FinishReason: "unspecified", FinishMessage: d.pendingFinishMessage})
+	// 结束原因读不出：可能是本服务没读懂的拦截原因，抗截断按明确拦截处理（Event.FinishUnreadable，docs/anti-truncation.md 3.4）
+	return append(events, Event{Kind: EventFinish, FinishReason: "unspecified", FinishMessage: d.pendingFinishMessage, FinishUnreadable: true})
 }
 
 // decodeFrameUsage 读取帧 field 3 的用量：挂到本帧事件上供降级判定，完整时记为本轮用量；解码失败时丢掉已记的用量（走本地估算）

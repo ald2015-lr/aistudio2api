@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -19,6 +20,22 @@ var activeTraces sync.Map
 // trailingErrorPrefix 为函数调用之后上游结束生成的原因写进请求日志与用量账本错误详情时的前缀
 const trailingErrorPrefix = "函数调用之后上游结束生成（已按正常完成交给客户端）: "
 
+// completedTrailerPrefix 为回答已完整（完成帧 stop）之后上游流尾报错、按正常完成（stop）交给客户端时，原因写进请求日志与用量账本错误详情的
+// 前缀（抗截断判定表第 15 行）
+const completedTrailerPrefix = "回答已完整后上游流尾报错（已按正常完成交给客户端）: "
+
+// completedTrailerDetailPrefix 返回完成帧之后流尾报错写进错误详情的前缀：完成帧 stop、交给客户端的也是 stop 时为 completedTrailerPrefix；
+// 完成帧是其他结束原因（明确拦截、读不出、写满总上限等），或交给客户端的结束原因不同（策略提示帧嫌疑压住第 15 行改按 max_tokens 结束）时
+// 写明两者，不写“回答已完整”。frame 为完成帧的结束原因（空为 stop），delivered 为交给客户端的结束原因（空为与完成帧相同）
+func completedTrailerDetailPrefix(frame, delivered string) string {
+	frame = cmp.Or(frame, "stop")
+	delivered = cmp.Or(delivered, frame)
+	if frame == "stop" && delivered == "stop" {
+		return completedTrailerPrefix
+	}
+	return "上游已结束生成（完成帧 " + frame + "）后流尾报错（按 " + delivered + " 交给客户端）: "
+}
+
 // requestLogData 投影请求身份、参数与端到端用量
 func requestLogData(entry api.AccessLog) *api.RequestLog {
 	data := &api.RequestLog{
@@ -34,6 +51,10 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 	if data.Error == "" && entry.TrailingError != "" {
 		// 函数调用之后上游结束生成：请求按正常完成记录（状态照常为工具调用完成等），原因作为错误详情写进请求日志与用量账本
 		data.Error = trailingErrorPrefix + entry.TrailingError
+	}
+	if data.Error == "" && entry.CompletedTrailer != "" {
+		// 完成帧之后流尾报错：请求按交给客户端的结束事件记录，原因作为错误详情写进请求日志与用量账本
+		data.Error = completedTrailerDetailPrefix(entry.CompletedTrailerFinish, entry.FinishReason) + entry.CompletedTrailer
 	}
 	// 客户端请求的模型名与最终模型不同时（请求了目录别名、经 MODEL_FALLBACKS 改用等）另记 requested_model；只有请求结果日志带
 	if requested := entry.RequestedModel; requested != "" && requested != entry.Model {

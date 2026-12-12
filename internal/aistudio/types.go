@@ -321,8 +321,11 @@ type GenerateRequest struct {
 	// 经 Playground GenerateContent 发送时按自动续写生成（见 continuation.go）；Build 与 Interaction 通道按普通请求处理
 	LongOutput bool `json:"-"`
 	// LongOutputDefaultTokens 为 long- 请求没有给出输出上限时、模型目录没有官网续写能力（能力码 91）的模型的输出总上限
-	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不模拟续写
+	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
 	LongOutputDefaultTokens int64 `json:"-"`
+	// AntiTruncation 为抗截断参数（long- 请求由生成服务填写，见 app/long_output.go 的 prepareAntiTruncation）；为 nil 时按默认值
+	// （每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容），不参与编码
+	AntiTruncation *AntiTruncationOptions `json:"-"`
 	// Alias 为协议层按模型名整理之前的客户端设置与名称里的选项（只在文本对话模型上设置，见 RequestAlias）：额度用完改用其他模型时
 	// 按目标模型重新整理（MODEL_FALLBACKS，见 app/model_fallback.go），不参与编码
 	Alias *RequestAlias `json:"-"`
@@ -331,6 +334,36 @@ type GenerateRequest struct {
 	KeepAbnormalFinish bool `json:"-"`
 	// continuation 为官网自动续写本轮的编码设置（轮次、续写 token 与输出总上限），只在 Client 的续写循环内设置
 	continuation *officialContinuation
+}
+
+// AntiTruncationOptions 为一个请求的抗截断参数（docs/anti-truncation.md 3.2.3；第 8 步之前由生成服务按常量填写）
+type AntiTruncationOptions struct {
+	// MaxRounds 为每请求最多的救援轮数（0–8；延长轮不算）。0 为不发救援轮，交出前的重新生成、救不回时保留内容并标“没写完”、
+	// 完成帧后流尾报错按完成照做
+	MaxRounds int
+	// FailureError 为救不回时丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error）；只对客户端要求
+	// 非流式的请求生效（long- 的流式请求固定交出已写内容）。明确拦截、策略提示帧嫌疑与 MALFORMED_RESPONSE 不受它影响
+	FailureError bool
+}
+
+// AntiTruncationFailedError 为抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，见 docs/anti-truncation.md 3.7.4）：
+// 已写内容丢掉，Reason 为最后的原因（与 Event.ProviderReason 的取值相同），Cause 为最后一轮的错误（没有时为 nil）。
+// 本服务内不换号、不从头重来，是否换渠道交给中转
+type AntiTruncationFailedError struct {
+	Reason string
+	Cause  error
+}
+
+func (e *AntiTruncationFailedError) Error() string {
+	text := "抗截断未能补全回复，按配置返回错误（原因=" + e.Reason + "）"
+	if e.Cause != nil {
+		text += ": " + e.Cause.Error()
+	}
+	return text
+}
+
+func (e *AntiTruncationFailedError) Unwrap() error {
+	return e.Cause
 }
 
 // TokenCountRequest 表示计数请求
@@ -474,9 +507,20 @@ type Event struct {
 	// UpstreamPromptTokens 为上游在这一块报告的输入 token（0 表示这一块没有），只供降级判定校准"字数 → token"的比例
 	UpstreamPromptTokens int64 `json:"-"`
 	Err                  error `json:"-"`
-	// ContinuationErr 只出现在 long- 自动续写第二轮起失败后体面结束的结束事件上（见 continuation.go 的 finishFailedRound），为失败的原因：
+	// ContinuationErr 只出现在 long- 自动续写失败后体面结束的结束事件上（见 continuation.go 的 finishGraceful），为失败的原因：
 	// 生成服务不把这次结束当作模型资格验证成功（否则会清掉刚为这次失败写回的冷却）；协议层照常按结束原因处理
 	ContinuationErr error `json:"-"`
+	// ProviderReason 只出现在抗截断救不回、按 max_tokens 体面结束的结束事件上（见 docs/anti-truncation.md 3.15）：真实原因
+	// （interrupted、other、unspecified、malformed_function_call、unexpected_tool_call、malformed_response、too_many_tool_calls、
+	// missing_thought_signature、policy_frame），协议层写进 provider_finish_reason；其他结束事件为空
+	ProviderReason string `json:"-"`
+	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
+	// 抗截断按明确拦截处理，不续写、不重新生成（docs/anti-truncation.md 3.4）
+	FinishUnreadable bool `json:"-"`
+	// CompletedTrailer 只出现在抗截断范围内的结束事件上：完成帧 stop 已经收到、回答已经完整，之后流尾又报错（按正常完成），或完成帧为
+	// 明确拦截等原因、按它如实结束之后流尾又报错（见 completed_trailer.go），为那个流尾错误（*CompletedTrailerError，Finish 为完成帧的
+	// 结束原因）。协议层照常按结束原因处理；生成服务据此写 WARN 与错误详情，照流内错误处理账号状态，这次结束不算模型资格验证成功
+	CompletedTrailer error `json:"-"`
 	// TrailingError 只出现在结束事件上：上游在已交给客户端的函数调用之后结束生成（流尾错误、流中断、拦截请求、内容策略类结束原因、
 	// long- 续写后续轮次失败），这一轮按 stop 正常结束，原错误或原因留在这里（见 trailing.go）。协议层照常按结束原因处理；生成服务据此
 	// 写 WARN、写进访问日志与用量账本的错误详情，上游错误照流内错误的规则处理账号状态

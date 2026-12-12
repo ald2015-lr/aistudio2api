@@ -1,0 +1,625 @@
+package aistudio
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"unicode"
+)
+
+// 抗截断的判定（docs/anti-truncation.md 3.4 判定表与护栏；续写循环见 continuation.go 的 decodeRounds）
+//
+// 范围：模型名带 long- 前缀、经 Playground 发送、建出了续写计划的请求（newContinuationPlan）。普通请求与没有计划的请求不经过这里。
+// 每一轮结束时按这一轮的完成帧或错误给出动作：照上游结束、延长轮、救援轮、按 3.16 体面结束（按 max_tokens 交出已写内容并附真实原因
+// Event.ProviderReason）、明确拦截如实结束，或把错误原样交回 Generate（第一轮还没向下游交出内容时，由 Generate 按现有规则重新生成、
+// 换号或报错）。续写只认白名单里的原因；本服务不认识或读不出的结束原因一律按拦截处理。本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，
+// 第 21 行）压住一切续写、延长、重来与换号，只让位于明确拦截与第 16a、18、19、20 行。
+//
+// 本子步不含：带函数声明与 Google 内置工具的续写放开（计划仍排除内置工具，本轮有函数调用照旧停）、工具说明、同因护栏（3.14.2）、
+// 结束标记与核对轮、full- 与救援换号（见方案第 2–7 步）
+
+const (
+	// AntiTruncationDefaultRounds 为每请求最多的救援轮数（第 8 步之前的常量，docs/anti-truncation.md 1.1 第 15 条）
+	AntiTruncationDefaultRounds = 5
+	// rescueMinBudget 为发救援轮至少要剩下的输出额度（token，本请求总上限减去已输出）：思考耗尽重发不受它限制
+	rescueMinBudget = 1024
+	// rescueSamePlaceBytes 为“同一位置反复断”的新增正文字节数：救援轮新增不到这么多又以同一原因结束时立即停
+	rescueSamePlaceBytes = 64
+)
+
+// Event.ProviderReason 的取值（救不回、按 max_tokens 体面结束时的真实原因，docs/anti-truncation.md 3.15）
+const (
+	// ProviderReasonInterrupted 为断流类：断流、浏览器无回应、空闲期限、静默、504、4xx、期限、换号失败
+	ProviderReasonInterrupted = "interrupted"
+	// ProviderReasonPolicyFrame 为策略提示帧嫌疑（判定表第 21 行）
+	ProviderReasonPolicyFrame = "policy_frame"
+	// ProviderReasonMalformedResponse 为 MALFORMED_RESPONSE 第二次出现（或交出前已因它重新生成过）
+	ProviderReasonMalformedResponse = "malformed_response"
+)
+
+// 抗截断救援轮的方式（写进请求日志的“方式”，docs/anti-truncation.md 3.17 第 3 条）
+const (
+	ContinuationRescueBreak    = "断点续写"
+	ContinuationRescueAbnormal = "异常结束续写"
+	ContinuationRescueThought  = "思考耗尽重发"
+)
+
+// ContinuationPrefillPlain 为救援轮不带模型轮、不加提示的重发（只交出了思考、还没有正文时，docs/anti-truncation.md 3.4 表前）
+const ContinuationPrefillPlain = "不带模型轮"
+
+// RoundDeadlineStage 为本服务结束续写某一轮的期限阶段（生成服务经 ContinuationProgress.Interrupt 传入，不比对文字）
+type RoundDeadlineStage string
+
+const (
+	// RoundDeadlineIdle 为首事件后空闲期限：结束这一轮，断点续写
+	RoundDeadlineIdle RoundDeadlineStage = "idle"
+	// RoundDeadlineQuiet 为正文开始后上游静默（第 5 步）：结束这一轮，断点续写
+	RoundDeadlineQuiet RoundDeadlineStage = "quiet"
+	// RoundDeadlineTotal 为总时长上限：结束这一轮，保留内容体面结束
+	RoundDeadlineTotal RoundDeadlineStage = "total"
+	// RoundDeadlineCeiling 为 long- 的绝对总时长上限（含离它不到一个空闲期限时不再发下一轮）：保留内容体面结束
+	RoundDeadlineCeiling RoundDeadlineStage = "ceiling"
+)
+
+// RoundDeadlineError 为本服务的期限到期、结束了续写的某一轮（ContinuationInterruptedError 的 Cause）：Stage 区分能否接着写，
+// Reason 为写进日志的说明（例如“本服务首事件后空闲期限 5m0s 到期”）
+type RoundDeadlineError struct {
+	Stage  RoundDeadlineStage
+	Reason string
+}
+
+func (e *RoundDeadlineError) Error() string {
+	if e.Reason != "" {
+		return e.Reason
+	}
+	return "本服务的期限到期（" + string(e.Stage) + "）"
+}
+
+// roundErrorClass 为一轮以错误结束时的分类
+type roundErrorClass struct {
+	// cause 为中断记录的原因码（见 generationCause）
+	cause string
+	// continuable 为可续写（断点续写，见 continuableRoundError）；stall 为浏览器无回应（每请求最多 1 轮）
+	continuable, stall bool
+	// blocked 为输入被拦截（promptFeedback，判定表第 17 行）；passthrough 为本服务自己的结束原因（工具约束、停止序列等），原样交回
+	blocked, passthrough bool
+	// trigger 为账本 recovery 的触发码，label 为写进日志的中文原因
+	trigger, label string
+}
+
+// classifyRoundError 按错误的类型分类（不比对文字；本服务期限按 RoundDeadlineError 的阶段）。调用方已经排除了请求本身结束
+// （客户端断开、取消）的情形
+func classifyRoundError(err error) roundErrorClass {
+	cause, _ := generationCause(context.Background(), err, nil, nil)
+	class := roundErrorClass{cause: cause, trigger: "interrupted", label: roundCauseLabel(cause)}
+	var cooling *AccountCoolingDownError
+	var syntax *json.SyntaxError
+	switch {
+	case cause == "tool_contract", cause == "stop_sequence", cause == "canceled":
+		class.passthrough = true
+	case strings.HasPrefix(cause, "prompt_"):
+		class.blocked = true
+	case cause == "idle", cause == "quiet":
+		class.continuable, class.trigger = true, cause
+	case cause == "browser_stall":
+		class.continuable, class.stall, class.trigger = true, true, "stall"
+	case cause == "trailer_504":
+		class.trigger = "timeout"
+	case cause == "deadline":
+		class.trigger = "deadline"
+	case cause == "429", cause == "401", strings.HasPrefix(cause, "trailer_4xx:"):
+		// 第 7 步之前 429/401 不换号（判定表第 14a 行）：与其他 4xx 一样体面结束，账号状态照流内错误处理
+		class.trigger = "4xx"
+	case strings.HasPrefix(cause, "trailer_5xx:"):
+		class.continuable = true
+	case errors.As(err, &syntax):
+		// JSON 语法错误是确定性的格式不符（docs/anti-truncation.md 3.4 “不算”），不续写，按错误体面结束。中断记录的原因码照第 1 步的写法
+		// （协议证据错误带着 *json.SyntaxError 时落到 read_error），这里只改抗截断的分类与写进进度日志的原因
+		class.label = "协议解析错误（JSON 语法错误）"
+	case breakCauses[cause] != "":
+		class.continuable = true
+	case errors.As(err, &cooling), InputTokenLimitError(err):
+		// 发出前被冷却拦下、续写后的输入超过账号上限：体面结束
+		class.trigger = "4xx"
+	}
+	return class
+}
+
+// continuableRoundError 判断一轮的错误可以断点续写（docs/anti-truncation.md 3.4）：流在完成帧之前中断（没有完成帧、JSON 中途 EOF）、
+// 非 EOF 的读流错误、流尾 5xx（504 除外）、浏览器无回应（每请求最多 1 轮，由调用方计数）、本服务的首事件后空闲期限或上游静默
+// （RoundDeadlineError 的阶段为 idle、quiet）。不算：504、总时长与绝对总时长到期、确定性的格式不符、其他 4xx、输入被拦截、工具约束、
+// 原生续写被拒改换号、停止序列、请求已结束
+func continuableRoundError(err error) bool {
+	return err != nil && classifyRoundError(err).continuable
+}
+
+// roundCauseLabel 返回一轮结束原因写进进度日志的写法：断流写“流中断（…）”，其他按中断记录的写法
+func roundCauseLabel(cause string) string {
+	segment := interruptSegment{cause: cause, code: -1}
+	label := segment.causeLabel()
+	if _, ok := breakCauses[cause]; ok {
+		return "流中断（" + label + "）"
+	}
+	return label
+}
+
+// roundAction 为一轮结束后的动作
+type roundAction int
+
+const (
+	// actionEnd 为照上游结束：本轮的结束事件原样交出（第一轮还没交出内容时 Generate 可能据此重新生成）
+	actionEnd roundAction = iota
+	// actionExtend 为延长轮（写到单轮上限、总上限还没到；模拟续写或官网续写的下一轮）
+	actionExtend
+	// actionRescue 为抗截断的救援轮
+	actionRescue
+	// actionGraceful 为按 3.16 体面结束：交出已写内容，按 max_tokens 结束并附真实原因
+	actionGraceful
+	// actionBlocked 为明确拦截如实结束（判定表第 16、17 行）
+	actionBlocked
+	// actionReturn 为把错误原样交回 Generate（第一轮还没向下游交出内容、本服务自己的结束原因等）
+	actionReturn
+)
+
+// rescueKind 为救援轮的种类
+type rescueKind int
+
+const (
+	rescueBreak     rescueKind = iota + 1 // 断点续写（第 10、11、13 行）
+	rescueAbnormal                        // 异常结束续写（第 7 行，other/unspecified 与工具类各 1 轮）
+	rescueMalformed                       // MALFORMED_RESPONSE 续写（第 7a 行，每请求 1 轮）
+	rescueThought                         // 思考耗尽重发（第 3 行，每请求 1 次）
+)
+
+// mode 返回救援轮写进日志的方式
+func (kind rescueKind) mode() string {
+	switch kind {
+	case rescueBreak:
+		return ContinuationRescueBreak
+	case rescueThought:
+		return ContinuationRescueThought
+	default:
+		return ContinuationRescueAbnormal
+	}
+}
+
+// roundOutcome 为判定一轮所需的观察结果
+type roundOutcome struct {
+	round int
+	// err 为这一轮的错误（被生成服务结束的已换成 *ContinuationInterruptedError），sendFailed 为发送阶段就失败（没有任何输出）
+	err        error
+	sendFailed bool
+	// finish 为这一轮的结束事件；continuationRequired 为官网续写要求下一轮（终止原因 22 或带续写 token 的 max_tokens）
+	finish               *Event
+	continuationRequired bool
+	// delivered 为 D：Generate 已向下游交出过事件
+	delivered bool
+	// visible 为 S：各轮累计放行的正文字节数（含本轮）；roundText 为本轮放行的正文字节数；progress 为 V 去掉空白后不为空
+	visible, roundText int
+	progress           bool
+	// tools 为 T：本轮有客户端函数调用或媒体输出；reasoning 为 R：本轮有思考（交出或丢弃都算）
+	tools, reasoning bool
+	// policy 为本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，第 21 行）
+	policy bool
+	// unreadable 为本轮只出现过读不出的结束原因、因出错没有补成 unspecified（流正常结束时由 flushPendingFinish 补，见 FrameDecoder.pendingFinish）：
+	// 按明确拦截处理（第 16 行）
+	unreadable bool
+	// extendStop 为这一轮写到单轮上限时不发延长轮的原因（达到输出总上限、没有续写 token、本轮没有新的正文等，见 decodeRounds），空为可以延长
+	extendStop string
+}
+
+// roundVerdict 为一轮的判定结果
+type roundVerdict struct {
+	action roundAction
+	kind   rescueKind
+	// trigger 为账本 recovery 的触发码（不触发救援、延长与体面结束时为空），label 为写进日志的中文原因
+	trigger, label string
+	// reason 为体面结束的 ProviderReason，或明确拦截的结束原因（输入被拦截时为 prompt_<原因>）
+	reason string
+	// stop 为不续写或停止救援的原因（写进日志），空为没有特别的原因
+	stop string
+	// plain 为救援轮不带模型轮、不加提示（只交出了思考、还没有正文）；keepThinking 为保留原思考配置（断流类的这种重发）
+	plain, keepThinking bool
+	// exempt 为体面结束不受非流式失败开关影响（策略提示帧嫌疑、MALFORMED_RESPONSE）
+	exempt bool
+	// recordCause 为写进中断记录的原因（覆盖解码结果，策略提示帧嫌疑时为 policy_frame），空为不覆盖
+	recordCause string
+	// flags 为写进账本 recovery 的标志（official_break 等）
+	flags []string
+}
+
+// rescueRun 为一次 Generate 里抗截断的计数与记录（每请求 1 次的各类续写、救援轮数、触发码）。只在解码 goroutine 里读写
+type rescueRun struct {
+	maxRounds    int
+	failureError bool
+	// rescues 为已发出的救援轮数，extensions 为已发出的延长轮数
+	rescues, extensions int
+	// 每请求 1 次的计数：异常结束续写的 other/unspecified 与工具类、MALFORMED_RESPONSE 续写、浏览器无回应续写、思考耗尽重发
+	usedOther, usedTool, usedMalformed, usedStall, usedThought bool
+	// malformedRegenerated 为本请求交出前已因 MALFORMED_RESPONSE 重新生成过（换号之前的尝试也算；交出后再出现视为“再次出现”，不续写）
+	malformedRegenerated bool
+	// triggers、labels 为各次触发的触发码与中文原因（按发生顺序）；flags 为 recovery 的标志
+	triggers, labels, flags []string
+	// prevTrigger 为上一轮的触发码，prevRescue 为上一轮是救援轮（同一位置反复断、无进展只看救援轮）
+	prevTrigger string
+	prevRescue  bool
+	// reported 为已报告过最终结果（ContinuationResult，见 report）
+	reported bool
+}
+
+// newRescueRun 按请求的抗截断参数建立这一次 Generate 的计数
+func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun {
+	run := &rescueRun{maxRounds: AntiTruncationDefaultRounds}
+	if options := request.AntiTruncation; options != nil {
+		run.maxRounds = min(max(options.MaxRounds, 0), 8)
+		// 救不回时返回错误只对客户端要求非流式的请求生效（long- 的流式请求固定交出已写内容，docs/anti-truncation.md 1.1 第 4 条）
+		run.failureError = options.FailureError && !request.Stream
+	}
+	run.malformedRegenerated = rounds != nil && rounds.regenerations.malformedRegenerated()
+	return run
+}
+
+// addTrigger 记下一次触发
+func (run *rescueRun) addTrigger(trigger, label string) {
+	if trigger == "" {
+		return
+	}
+	run.triggers = append(run.triggers, trigger)
+	run.labels = append(run.labels, label)
+}
+
+// addFlag 记下一个 recovery 标志（去重）
+func (run *rescueRun) addFlag(flag string) {
+	if flag != "" && !containsString(run.flags, flag) {
+		run.flags = append(run.flags, flag)
+	}
+}
+
+// recovery 返回写进账本 recovery 列的整串：<结果>:<触发码,…>[;标志,…]；没有触发时为空
+func (run *rescueRun) recovery(result string) string {
+	if result == "" || len(run.triggers) == 0 {
+		return ""
+	}
+	text := result + ":" + strings.Join(run.triggers, ",")
+	if len(run.flags) > 0 {
+		text += ";" + strings.Join(run.flags, ",")
+	}
+	return text
+}
+
+// blockedFinish 判断结束原因不在可续写名单里、也不是正常结束与第 16a 行的两种：safety、recitation、language、blocklist、prohibited_content、
+// spii、image_*、provider_N 与解码器保留的未知名称（escalation、pup_limited_disabled 等），按明确拦截如实结束（判定表第 16 行）
+func blockedFinish(reason string) bool {
+	switch reason {
+	case "stop", "max_tokens", "continuation", "other", "unspecified", "malformed_function_call", "unexpected_tool_call",
+		"malformed_response", "too_many_tool_calls", "missing_thought_signature":
+		return false
+	}
+	return true
+}
+
+// unfinishedFinish 判断判定表第 16a 行：不是拦截理由、第一期不续写，交出后按“没写完”结束
+func unfinishedFinish(reason string) bool {
+	return reason == "too_many_tool_calls" || reason == "missing_thought_signature"
+}
+
+// providerReasonFor 返回体面结束时的 ProviderReason：断流类为 interrupted，异常结束类与第 16a 行为原结束原因，策略提示帧为 policy_frame
+func providerReasonFor(trigger, finishReason string) string {
+	switch trigger {
+	case "policy_frame":
+		return ProviderReasonPolicyFrame
+	case "other", "unspecified", "malformed", "malformed_response", "too_many_tool_calls", "missing_thought_signature":
+		if finishReason != "" {
+			return finishReason
+		}
+	}
+	return ProviderReasonInterrupted
+}
+
+// judge 按判定表给出一轮结束后的动作（护栏另由 guard 检查）
+func (run *rescueRun) judge(plan *longOutputPlan, outcome roundOutcome) roundVerdict {
+	if outcome.err != nil {
+		return run.judgeError(plan, outcome)
+	}
+	finish := outcome.finish
+	reason := ""
+	if finish != nil {
+		reason = finish.FinishReason
+	} else if outcome.continuationRequired {
+		reason = "continuation"
+	}
+	switch {
+	case reason == "":
+		return roundVerdict{action: actionEnd}
+	case plan.official && (reason == "max_tokens" || reason == "continuation"):
+		// 官网续写：由上游接着同一次生成往下写，本轮有函数调用也照官网续写（与原来相同）；策略提示帧嫌疑时不发延长轮（第 21 行）
+		if outcome.policy {
+			return run.policyVerdict(reason)
+		}
+		return run.extendVerdict(plan, outcome)
+	case outcome.tools:
+		// 第 18 行：本轮有函数调用或媒体输出，不再续写（调用交出后这一回合该由客户端去执行工具）
+		return roundVerdict{action: actionEnd, stop: "本轮有工具调用或媒体输出，不续写"}
+	case finish != nil && finish.FinishUnreadable:
+		// 结束原因读不出：可能是本服务没读懂的拦截原因，按第 16 行如实结束
+		return roundVerdict{action: actionBlocked, reason: reason, stop: "结束原因读不出"}
+	case blockedFinish(reason):
+		return roundVerdict{action: actionBlocked, reason: reason}
+	case unfinishedFinish(reason):
+		// 第 16a 行：交出后不续写、不重来、不换号，按“没写完”结束；交出前照现在结束
+		if !outcome.delivered && outcome.round == 0 {
+			return roundVerdict{action: actionEnd}
+		}
+		return roundVerdict{action: actionGraceful, trigger: reason, label: reason, reason: reason, stop: strings.ToUpper(reason)}
+	case outcome.policy:
+		return run.policyVerdict(reason)
+	}
+	thoughtOnly := outcome.visible == 0 && outcome.reasoning
+	switch {
+	case (reason == "max_tokens" || reason == "continuation") && (plan.official || !thoughtOnly):
+		// 写到单轮上限：是否延长与是否已交出无关（与原来相同）
+		return run.extendVerdict(plan, outcome)
+	case !outcome.delivered && outcome.round == 0:
+		// 第一轮还没向下游交出内容：照上游结束，由 Generate 按现有规则（加空回复、只有思考）决定是否同账号重新生成
+		return roundVerdict{action: actionEnd}
+	}
+	switch reason {
+	case "stop":
+		if thoughtOnly {
+			return run.thoughtVerdict(plan, reason)
+		}
+		return roundVerdict{action: actionEnd}
+	case "max_tokens":
+		return run.thoughtVerdict(plan, reason)
+	case "other", "unspecified":
+		switch {
+		case thoughtOnly:
+			return run.thoughtVerdict(plan, reason)
+		case outcome.visible == 0:
+			return roundVerdict{action: actionGraceful, trigger: reason, label: reason, reason: reason}
+		case run.usedOther:
+			return roundVerdict{action: actionGraceful, trigger: reason, label: reason, reason: reason, stop: "异常结束续写已用过一次"}
+		}
+		return run.rescueVerdict(plan, roundVerdict{action: actionRescue, kind: rescueAbnormal, trigger: reason, label: reason, reason: reason})
+	case "malformed_function_call", "unexpected_tool_call":
+		switch {
+		case outcome.visible == 0:
+			// 只交出了思考：工具类原因不发救援轮（判定表第 7 行）
+			return roundVerdict{action: actionGraceful, trigger: "malformed", label: reason, reason: reason}
+		case run.usedTool:
+			return roundVerdict{action: actionGraceful, trigger: "malformed", label: reason, reason: reason, stop: "异常结束续写已用过一次"}
+		}
+		return run.rescueVerdict(plan, roundVerdict{action: actionRescue, kind: rescueAbnormal, trigger: "malformed", label: reason, reason: reason})
+	case "malformed_response":
+		verdict := roundVerdict{
+			action: actionRescue, kind: rescueMalformed, trigger: reason, label: reason, reason: reason, exempt: true,
+			plain: outcome.visible == 0,
+		}
+		if run.usedMalformed || run.malformedRegenerated {
+			verdict.action, verdict.stop = actionGraceful, "malformed_response 已续写过一次"
+			return verdict
+		}
+		return run.rescueVerdict(plan, verdict)
+	}
+	return roundVerdict{action: actionEnd}
+}
+
+// judgeError 判定以错误结束的一轮
+func (run *rescueRun) judgeError(plan *longOutputPlan, outcome roundOutcome) roundVerdict {
+	class := classifyRoundError(outcome.err)
+	var feedback *PromptFeedbackError
+	switch {
+	case class.passthrough:
+		return roundVerdict{action: actionReturn}
+	case class.blocked && outcome.delivered && errors.As(outcome.err, &feedback):
+		// 第 17 行：救援轮的请求被拦截，保留已写内容，按内容拦截结束（结束原因带“输入被拦截”标记）
+		return roundVerdict{action: actionBlocked, reason: "prompt_" + recordName(feedback.Reason)}
+	case outcome.tools:
+		// 第 18 行：交出调用之后出错，第一轮原样交回（Generate 按 trailing.go 的 stop 结束），之后各轮体面结束（同样改按 stop）
+		if outcome.round == 0 {
+			return roundVerdict{action: actionReturn}
+		}
+		return roundVerdict{action: actionGraceful, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted, stop: "本轮有函数调用"}
+	}
+	if verdict, ok := run.judgeAfterFinish(plan, outcome); ok {
+		return verdict
+	}
+	switch {
+	case outcome.policy:
+		// 第 21 行：以错误收尾也不交给换号循环、不回 HTTP 错误、不重新生成
+		verdict := run.policyVerdict("")
+		verdict.label = class.label + "，" + verdict.label
+		return verdict
+	case !outcome.delivered && outcome.round == 0, class.blocked:
+		// 第一轮还没向下游交出内容：与现在完全相同，原样交回（重新生成、换号或报错）
+		return roundVerdict{action: actionReturn}
+	case !class.continuable:
+		stop := class.label
+		if InputTokenLimitError(outcome.err) {
+			stop = "续写后的输入超过账号输入上限"
+		}
+		return roundVerdict{action: actionGraceful, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted, stop: stop}
+	case class.stall && run.usedStall:
+		return roundVerdict{action: actionGraceful, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted, stop: "浏览器无回应已续写过一次"}
+	}
+	plain := outcome.visible == 0
+	return run.rescueVerdict(plan, roundVerdict{
+		action: actionRescue, kind: rescueBreak, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted,
+		plain: plain, keepThinking: plain,
+	})
+}
+
+// judgeAfterFinish 判定完成帧（或读不出的结束原因）已经收到、之后才出错的一轮（流尾报错、流尾读到一半断开、这一轮被本服务结束等）：
+// 结束原因本身不许续写或只许有限几轮时按结束原因走判定表，错误不能把它变成断点续写（最多 5 轮），只交给生成服务处理账号状态（体面结束时
+// 随 ContinuationFailed，如实结束时挂在结束事件上，见 decodeRounds）：
+//   - 明确拦截与读不出的结束原因任何时候都如实结束（第 16 行，优先于第 21 行）；
+//   - 第一轮还没向下游交出内容时其余照旧（策略提示帧嫌疑按第 21 行，其他原样交回 Generate）；
+//   - 第 16a 行体面结束；本轮有策略提示帧嫌疑时其余按第 21 行；
+//   - other、unspecified、工具类与 MALFORMED_RESPONSE 按各自的计数（各 1 轮），错误不可续写（流尾 4xx、504、本服务的总时长上限等）时
+//     不在同一账号上再发救援轮，按错误体面结束。
+//
+// 完成帧 stop 不在这里（ok 为假，按错误判定）：回答已完整之后的流尾错误在解码时已按第 15 行处理（空回复、只有思考与还没交出内容时按错误
+// 处理）。写到上限（max_tokens、22）之后才出错见 judgeAfterLimit
+func (run *rescueRun) judgeAfterFinish(plan *longOutputPlan, outcome roundOutcome) (roundVerdict, bool) {
+	reason := ""
+	switch {
+	case outcome.finish != nil:
+		reason = outcome.finish.FinishReason
+	case outcome.continuationRequired:
+		reason = "continuation"
+	case outcome.unreadable:
+		return roundVerdict{action: actionBlocked, reason: "unspecified", stop: "结束原因读不出"}, true
+	}
+	switch {
+	case reason == "", reason == "stop":
+		return roundVerdict{}, false
+	case reason == "max_tokens", reason == "continuation":
+		return run.judgeAfterLimit(plan, outcome)
+	case outcome.finish != nil && outcome.finish.FinishUnreadable:
+		return roundVerdict{action: actionBlocked, reason: reason, stop: "结束原因读不出"}, true
+	case blockedFinish(reason):
+		return roundVerdict{action: actionBlocked, reason: reason}, true
+	case !outcome.delivered && outcome.round == 0:
+		return roundVerdict{}, false
+	case outcome.policy && !unfinishedFinish(reason):
+		return roundVerdict{}, false
+	}
+	finished := outcome
+	finished.err = nil
+	verdict := run.judge(plan, finished)
+	if verdict.action == actionRescue && !classifyRoundError(outcome.err).continuable {
+		return roundVerdict{}, false
+	}
+	return verdict, true
+}
+
+// judgeAfterLimit 判定写到上限（完成帧 max_tokens，官网续写为 22）之后才出错的一轮：没有错误时本来也不再延长（达到输出总上限、没有续写
+// token、本轮没有新的正文等，或照上游结束）的，照上游结束（判定表第 9 行如实 length，不附 ProviderReason），错误挂在结束事件上交给生成服务
+// 处理账号状态（见 decodeRounds）；还要延长的照原来按错误判定（可续写的错误断点续写，流尾 4xx、504 等体面结束并处理账号状态：不在刚报
+// 额度用完的账号上再发延长轮）。第一轮还没向下游交出内容、还没有可见正文（只有思考或空回复，回答谈不上写满）时同样按错误判定；策略提示帧
+// 嫌疑时 judge 给出的是第 21 行的体面结束（不是照上游结束或延长），同样回到按错误判定，由 judgeError 按第 21 行结束（压住第 9 行）
+func (run *rescueRun) judgeAfterLimit(plan *longOutputPlan, outcome roundOutcome) (roundVerdict, bool) {
+	if !outcome.delivered && outcome.round == 0 || outcome.visible == 0 {
+		return roundVerdict{}, false
+	}
+	finished := outcome
+	finished.err = nil
+	verdict := run.judge(plan, finished)
+	switch {
+	case verdict.action == actionEnd:
+	case verdict.action == actionExtend && outcome.extendStop != "":
+		verdict = roundVerdict{action: actionEnd, stop: outcome.extendStop}
+	default:
+		return roundVerdict{}, false
+	}
+	return verdict, true
+}
+
+// policyVerdict 为策略提示帧嫌疑（判定表第 21 行）：不续写、不发延长轮、不核对、不重来、不换号，按 max_tokens + policy_frame 结束，
+// 不受非流式失败开关影响
+func (run *rescueRun) policyVerdict(reason string) roundVerdict {
+	label := "策略提示帧嫌疑"
+	if reason != "" {
+		label += "（本轮结束原因=" + reason + "）"
+	}
+	return roundVerdict{
+		action: actionGraceful, trigger: "policy_frame", label: label, reason: ProviderReasonPolicyFrame, exempt: true,
+		stop: "本轮最后一个带内容的帧形态异常（策略提示帧嫌疑）", recordCause: "policy_frame",
+	}
+}
+
+// thoughtVerdict 为只交出了思考、没有正文就结束（判定表第 3 行）：思考耗尽重发，每请求 1 次。救不回时的真实原因：other、unspecified 为原结束原因，
+// stop、max_tokens 按断流类写 interrupted（provider_finish_reason 只用 docs/anti-truncation.md 3.15 列出的取值）
+func (run *rescueRun) thoughtVerdict(plan *longOutputPlan, reason string) roundVerdict {
+	provider := ProviderReasonInterrupted
+	if reason == "other" || reason == "unspecified" {
+		provider = reason
+	}
+	verdict := roundVerdict{
+		action: actionRescue, kind: rescueThought, trigger: "thought_only", label: "只有思考（" + reason + "，正文为空）", reason: provider,
+		plain: true,
+	}
+	if run.usedThought {
+		verdict.action, verdict.stop = actionGraceful, "思考耗尽重发已用过一次"
+		return verdict
+	}
+	return run.rescueVerdict(plan, verdict)
+}
+
+// extendVerdict 为以 max_tokens（官网续写为 22）结束的一轮：写到单轮上限、总上限还没到时发延长轮（模拟续写的总上限、轮数、本轮有没有
+// 新的正文等条件由调用方核对，见 decodeRounds）
+func (run *rescueRun) extendVerdict(plan *longOutputPlan, outcome roundOutcome) roundVerdict {
+	if plan.official && !outcome.continuationRequired {
+		// 官网续写：上游没有要求下一轮（终止原因 22，或带续写 token 的 max_tokens）时照上游结束
+		return roundVerdict{action: actionEnd}
+	}
+	return roundVerdict{action: actionExtend, trigger: "extend", label: "写到单轮上限"}
+}
+
+// rescueVerdict 按计划修正救援的判定：结构化输出的“只体面结束”计划与官网续写计划（第 6 步之前，第 22 行）不发救援轮，按 3.16 体面结束
+func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) roundVerdict {
+	switch {
+	case plan.structured:
+		verdict.action, verdict.stop = actionGraceful, "结构化输出"
+	case plan.official:
+		verdict.action, verdict.stop = actionGraceful, "官网续写中途断开（第 6 步之前不改用模拟续写）"
+		verdict.flags = append(verdict.flags, "official_break")
+	}
+	return verdict
+}
+
+// guard 检查发救援轮之前的护栏（docs/anti-truncation.md 3.4，同因护栏除外）：任何一条触发都改为体面结束并写明原因。
+// remaining 为本请求剩余的输出额度（总上限减去已输出）
+func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome roundOutcome, remaining int64) roundVerdict {
+	stop := ""
+	switch {
+	case run.rescues >= run.maxRounds:
+		stop = fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds)
+	case verdict.kind != rescueThought && run.prevRescue && !outcome.progress && !outcome.tools:
+		stop = "无进展（救援轮没有新的正文）"
+	case verdict.kind != rescueThought && run.prevRescue && outcome.roundText < rescueSamePlaceBytes && run.prevTrigger == verdict.trigger:
+		stop = fmt.Sprintf("同一位置反复断（救援轮新增 %d 字节又以同一原因结束）", outcome.roundText)
+	case verdict.kind != rescueThought && remaining < rescueMinBudget:
+		stop = fmt.Sprintf("剩余输出额度不足 %d", rescueMinBudget)
+	case ModelOverloadFailure(outcome.err) && overloadDeniesResend(ctx):
+		stop = "过载收紧中不在同账号重发"
+	}
+	if stop != "" {
+		verdict.action, verdict.stop = actionGraceful, stop
+	}
+	return verdict
+}
+
+// overloadDeniesResend 判断挂了过载策略、而策略不允许同账号重发（收紧、刹车或试探中）
+func overloadDeniesResend(ctx context.Context) bool {
+	policy := OverloadPolicyFromContext(ctx)
+	return policy != nil && !policy.AllowSameAccountResend()
+}
+
+// take 在发出救援轮时记下计数
+func (run *rescueRun) take(verdict roundVerdict, class roundErrorClass) {
+	run.rescues++
+	switch verdict.kind {
+	case rescueThought:
+		run.usedThought = true
+	case rescueMalformed:
+		run.usedMalformed = true
+	case rescueAbnormal:
+		if verdict.trigger == "malformed" {
+			run.usedTool = true
+		} else {
+			run.usedOther = true
+		}
+	case rescueBreak:
+		if class.stall {
+			run.usedStall = true
+		}
+	}
+}
+
+// visibleProgress 判断正文去掉空白后不为空
+func visibleProgress(text string) bool {
+	return strings.IndexFunc(text, func(r rune) bool { return !unicode.IsSpace(r) }) >= 0
+}

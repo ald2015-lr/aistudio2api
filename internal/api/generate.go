@@ -435,17 +435,18 @@ func providerFinishReason(reason string) string {
 	}
 }
 
-// finishFiltered 判断结束原因是否为内容拦截（安全、版权背诵、屏蔽词、违禁内容、个人敏感信息、图片安全）。
-// 其他非标准原因（malformed_function_call、unexpected_tool_call、other、unspecified、provider_N 等）不是拒答：
-// 原先一律映射为 content_filter / refusal，Claude Code 会显示违反使用政策，Codex 会把回复当作不完整重试
+// finishFiltered 判断结束原因是否为内容拦截（安全、版权背诵、屏蔽词、违禁内容、个人敏感信息、图片安全；long- 救援轮的请求被
+// promptFeedback 拦截时的 prompt_<原因>）。其他非标准原因（malformed_function_call、unexpected_tool_call、other、unspecified、provider_N 等）
+// 不是拒答：原先一律映射为 content_filter / refusal，Claude Code 会显示违反使用政策，Codex 会把回复当作不完整重试
 func finishFiltered(reason string) bool {
-	switch strings.ToLower(strings.TrimSpace(reason)) {
+	normalized := strings.ToLower(strings.TrimSpace(reason))
+	switch normalized {
 	case "safety", "recitation", "blocklist", "prohibited_content", "spii",
 		"image_safety", "image_prohibited_content", "image_recitation":
 		return true
-	default:
-		return false
 	}
+	// 救援轮的请求被拦截（抗截断判定表第 17 行，结束原因带“输入被拦截”标记）：拦截原因为 other、unspecified 等也按内容拦截，不能落到 stop
+	return strings.HasPrefix(normalized, "prompt_")
 }
 
 // splitFunctionResultMedia 取出工具结果中以 base64 内嵌的图片，作为真正的图片发给上游。

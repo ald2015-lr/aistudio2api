@@ -229,6 +229,14 @@ func (segment *interruptSegment) causeLabel() string {
 		return "流尾 HTTP " + cause
 	case cause == "deadline":
 		return "本服务期限到期"
+	case cause == "idle":
+		return "本服务首事件后空闲期限到期"
+	case cause == "quiet":
+		return "正文开始后上游静默"
+	case cause == "policy_frame":
+		return "策略提示帧嫌疑"
+	case cause == "rewrite":
+		return "续写轮从头重写"
 	case cause == "canceled":
 		return "请求已取消"
 	case cause == "protocol":
@@ -341,12 +349,13 @@ func generationCause(ctx context.Context, err error, decoder *FrameDecoder, fini
 	case errors.Is(err, errStopSequenceMatched):
 		return "stop_sequence", -1
 	case errors.As(err, &interrupted):
-		return "deadline", -1
+		return roundDeadlineCause(interrupted), -1
 	case ctx.Err() != nil:
-		// 本服务的期限（首事件后空闲期限、总时长上限等，请求上下文以 DeadlineExceeded 结束）与续写某一轮被本服务结束算期限到期；
-		// 客户端断开、管理端取消算请求已取消（不算中断）
-		if cause := context.Cause(ctx); errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded) ||
-			errors.As(cause, &interrupted) {
+		// 本服务的期限（首事件后空闲期限、总时长上限等，请求上下文以 DeadlineExceeded 结束）与续写某一轮被本服务结束算期限到期
+		// （首事件后空闲期限与上游静默另记 idle、quiet）；客户端断开、管理端取消算请求已取消（不算中断）
+		if cause := context.Cause(ctx); errors.As(cause, &interrupted) {
+			return roundDeadlineCause(interrupted), -1
+		} else if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded) {
 			return "deadline", -1
 		}
 		return "canceled", -1
@@ -387,6 +396,21 @@ func generationCause(ctx context.Context, err error, decoder *FrameDecoder, fini
 		return "eof_mid_frame", -1
 	}
 	return "error", -1
+}
+
+// roundDeadlineCause 返回续写某一轮被本服务结束时的原因码：首事件后空闲期限为 idle、上游静默为 quiet（按 RoundDeadlineError 的阶段，
+// 不比对文字），总时长与绝对总时长上限等为 deadline
+func roundDeadlineCause(interrupted *ContinuationInterruptedError) string {
+	var deadline *RoundDeadlineError
+	if errors.As(interrupted.Cause, &deadline) {
+		switch deadline.Stage {
+		case RoundDeadlineIdle:
+			return "idle"
+		case RoundDeadlineQuiet:
+			return "quiet"
+		}
+	}
+	return "deadline"
 }
 
 // readErrorHead 匹配页面读流报错的开头（camoufoxnative 页面状态里的 JS 错误名：TypeError、AbortError 等）
@@ -522,14 +546,14 @@ func newGenerationTrail(ctx context.Context, rounds *longOutputRounds) *generati
 	return &generationTrail{record: interruptRecordFrom(ctx), rounds: rounds}
 }
 
-// begin 开始记一次上游生成：request 为发往上游的请求（判断函数是否声明），started 为这次发送的开始时刻；extension 为 long- 续写的后续轮次（e），
-// 否则按本次 Generate 的发送次数取首轮（f）或重发（g）
-func (trail *generationTrail) begin(request GenerateRequest, started time.Time, extension bool) *generationTap {
+// begin 开始记一次上游生成：request 为发往上游的请求（判断函数是否声明），started 为这次发送的开始时刻；stage 为 long- 续写后续轮次的阶段
+// （e 延长轮、r 救援轮），为 0 时按本次 Generate 的发送次数取首轮（f）或重发（g）
+func (trail *generationTrail) begin(request GenerateRequest, started time.Time, stage byte) *generationTap {
 	if trail == nil {
 		return nil
 	}
-	tap := &generationTap{started: started, stage: 'e'}
-	if !extension {
+	tap := &generationTap{started: started, stage: stage}
+	if stage == 0 {
 		tap.stage = 'f'
 		if trail.sends > 0 {
 			tap.stage = 'g'
@@ -546,13 +570,17 @@ func (trail *generationTrail) begin(request GenerateRequest, started time.Time, 
 }
 
 // end 在这次生成的解码结束后调用（err 为解码的结果，ctx 为这次生成的上下文）：记下一段，等 settle 写下一步；之前还有没写下一步的段时
-// 按“-”先写掉。这次不是读流中断、最后一个带内容的帧又形态异常时另写一行 INFO（“断流前最后一帧”的观测，见 frame_shape.go）
-func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decoder *FrameDecoder, err error) {
+// 按“-”先写掉。这次不是读流中断、最后一个带内容的帧又形态异常时另写一行 INFO（“断流前最后一帧”的观测，见 frame_shape.go）。
+// recordCause 不为空时取代按解码结果得出的原因（抗截断判为策略提示帧嫌疑时为 policy_frame、续写轮从头重写时为 rewrite）
+func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decoder *FrameDecoder, err error, recordCause string) {
 	if trail == nil || tap == nil {
 		return
 	}
 	trail.settle(ctx, "")
 	cause, code := generationCause(ctx, err, decoder, tap.finish)
+	if recordCause != "" {
+		cause, code = recordCause, -1
+	}
 	// 已交出按这次生成结束时取（判定表 3.4 的 D）：Generate 放行事件时调 rounds.markDelivered()，扣住与暂存的不算
 	delivered := trail.rounds != nil && trail.rounds.delivered.Load()
 	segment := interruptSegment{

@@ -1088,7 +1088,7 @@ func TestGenerateRegeneratesMalformedResponse(t *testing.T) {
 	if !regenerableFinish("malformed_response") || contentBlockedFinish("malformed_response") {
 		t.Fatal("malformed_response 应可重新生成、不算内容拦截")
 	}
-	if !(&longOutputRounds{}).mayRegenerate("malformed_response") {
+	if !(&longOutputRounds{}).mayRegenerate(&Event{Kind: EventFinish, FinishReason: "malformed_response"}, generatedOutputParts{}) {
 		t.Fatal("long- 第一轮以 malformed_response 结束、还没交出事件时可能被重新生成放弃")
 	}
 

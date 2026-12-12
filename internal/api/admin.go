@@ -583,6 +583,10 @@ type AccessLog struct {
 	TrailingError string
 	Canceled      bool
 	Generation    bool
+	// CompletedTrailer 为完成帧之后上游流尾又报错的原因（抗截断范围内照结束事件交给客户端）：请求按交给客户端的结束事件记录，原因写进
+	// 请求日志与用量账本的错误详情（前缀与 TrailingError 不同）；CompletedTrailerFinish 为那个完成帧的结束原因（空为 stop：回答已完整）
+	CompletedTrailer       string
+	CompletedTrailerFinish string
 	// RequestedModel 为写 request.started 时的模型名（客户端请求的名字，号池目录里的别名还没换成正式 ID）；只在请求结果日志里填写
 	RequestedModel string
 	// Attempts 为最终结果之前未成功的上游尝试

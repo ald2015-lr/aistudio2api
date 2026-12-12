@@ -61,6 +61,8 @@ type accessLogMetadata struct {
 	requestID       string
 	// fallbackFrom 为额度用完改用其他模型（MODEL_FALLBACKS）前的模型，model 为改用后实际使用的模型；没有改用时为空
 	fallbackFrom string
+	// stopTrailer 为完成帧之后的流尾错误（请求仍按结束事件记录，见 SetAccessLogCompletedTrailer），stopTrailerFinish 为那个完成帧的结束原因
+	stopTrailer, stopTrailerFinish string
 	// extra 为最后一次尝试的租约借自补充池（EXTRA_POOL，见 SetAccessLogExtra）
 	extra bool
 	// overloadPaused 为请求被模型过载刹车拒绝、没有发往上游（见 MarkAccessLogOverloadPaused）
@@ -139,6 +141,8 @@ type accessLogSnapshot struct {
 	downgrade       *aistudio.DowngradeDecision
 	requestErr      string
 	trailingError   string
+	stopTrailer     string
+	trailerFinish   string
 	canceled        bool
 	failureStatus   int
 	firstEvent      time.Duration
@@ -590,7 +594,7 @@ func (metadata *accessLogMetadata) snapshot() accessLogSnapshot {
 		generation: metadata.generation,
 		model:      metadata.model, startedModel: metadata.startedModel, account: metadata.account, channel: metadata.channel, finishReason: metadata.finishReason, replyHash: metadata.replyHash, servedModel: metadata.servedModel, downgrade: metadata.downgrade,
 		requestErr: metadata.err, trailingError: metadata.trailingError, canceled: metadata.canceled, fallbackFrom: metadata.fallbackFrom,
-		extra: metadata.extra, overloadPaused: metadata.overloadPaused,
+		stopTrailer: metadata.stopTrailer, trailerFinish: metadata.stopTrailerFinish, extra: metadata.extra, overloadPaused: metadata.overloadPaused,
 		failureStatus: metadata.failureStatus,
 		firstEvent:    metadata.firstEvent, firstOutput: metadata.firstOutput,
 		upstreamBytes: metadata.upstreamBytes, usage: metadata.usage, toolCalls: metadata.toolCalls,
@@ -826,6 +830,20 @@ func SetAccessLogTrailingError(ctx context.Context, err error) {
 	}
 }
 
+// SetAccessLogCompletedTrailer 写入完成帧之后的流尾错误（结束事件的 CompletedTrailer，见 aistudio/completed_trailer.go）与那个完成帧的
+// 结束原因 finish（空为 stop：回答已完整，抗截断判定表第 15 行）：请求仍按交给客户端的结束事件记录，原因只作为请求日志与用量账本的错误详情
+func SetAccessLogCompletedTrailer(ctx context.Context, err error, finish string) {
+	if err == nil {
+		return
+	}
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.stopTrailer = strings.TrimSpace(err.Error())
+		metadata.stopTrailerFinish = strings.TrimSpace(finish)
+		metadata.mu.Unlock()
+	}
+}
+
 // SetAccessLogFinishReason 写入生成请求的上游终止原因
 func SetAccessLogFinishReason(ctx context.Context, reason string) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
@@ -961,7 +979,7 @@ func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handle
 				FinishReason: snapshot.finishReason, ReplyHash: snapshot.replyHash, Error: snapshot.requestErr, TrailingError: snapshot.trailingError,
 				ServedModel: snapshot.servedModel, Downgrade: snapshot.downgrade, FallbackFrom: snapshot.fallbackFrom, Extra: snapshot.extra,
 				Canceled: snapshot.canceled, Generation: snapshot.generation, Attempts: snapshot.attempts, OverloadPaused: snapshot.overloadPaused,
-				Authorized: snapshot.authorized, Warmup: snapshot.warmup, Disconnect: disconnect,
+				CompletedTrailer: snapshot.stopTrailer, CompletedTrailerFinish: snapshot.trailerFinish, Authorized: snapshot.authorized, Warmup: snapshot.warmup, Disconnect: disconnect,
 				TruncationObserved: snapshot.truncation.observed, Stream: snapshot.truncation.stream,
 				Delivered: snapshot.truncation.delivered, OutBytes: snapshot.truncation.outBytes,
 				Rounds: snapshot.truncation.rounds, Recovery: snapshot.truncation.recovery, Tail: snapshot.truncation.tail,

@@ -119,6 +119,7 @@ func finishAfterCall(finish *Event, trailing error) {
 		finish.TrailingError = trailing
 		return
 	}
-	finish.FinishReason, finish.FinishMessage, finish.StopSequence = "stop", "", ""
+	// 抗截断救不回的真实原因属于原来的 max_tokens 结束，改按 stop 时一并去掉
+	finish.FinishReason, finish.FinishMessage, finish.StopSequence, finish.ProviderReason = "stop", "", "", ""
 	finish.TrailingError = trailing
 }
