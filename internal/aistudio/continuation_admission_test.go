@@ -513,16 +513,16 @@ func TestLowerContinuationThinking(t *testing.T) {
 	}
 }
 
-// TestLongOutputSkippedReason long- 请求不续写时报告一次原因（按普通请求发送）；续写的请求不报告
+// TestLongOutputSkippedReason long- 请求不续写时报告一次原因（按普通请求发送）；续写的请求不报告。带 Google 内置工具的请求照常建计划
+// （所有者第 6 条，见 TestLongOutputPlanStructuredAndTools），这里用要求非文本输出的请求
 func TestLongOutputSkippedReason(t *testing.T) {
 	model, defaults := longPlainModel("plain-test")
-	model.Capabilities["google_search"] = true
 	upstream := &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(1, "", 10, 80, 90))}}
 	request := longRequest(model.ID, true)
-	request.Tools = Tools{GoogleSearch: &GoogleSearchOptions{WebSearch: true}}
+	request.Config.ResponseModalities = []ResponseModality{ResponseModalityText, ResponseModalityImage}
 	request.LongOutputDefaultTokens = 300
 	_, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
-	if len(calls) != 1 || len(progress) != 1 || progress[0].Stage != ContinuationSkipped || !strings.Contains(progress[0].Stop, "Google 内置工具") {
+	if len(calls) != 1 || len(progress) != 1 || progress[0].Stage != ContinuationSkipped || !strings.Contains(progress[0].Stop, "非文本输出") {
 		t.Fatalf("调用=%d 进度=%+v，期望报告一次建不出计划的原因", len(calls), progress)
 	}
 	// 客户端上限不超过单轮上限：建只救援的计划（不报告不续写），第一轮正常结束时只有第一轮开始的进度与一个空的最终结果（生成服务据此清除

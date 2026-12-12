@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -17,8 +18,9 @@ import (
 // 换号或报错）。续写只认白名单里的原因；本服务不认识或读不出的结束原因一律按拦截处理。本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，
 // 第 21 行）压住一切续写、延长、重来与换号，只让位于明确拦截与第 16a、18、19、20 行。
 //
-// 本子步不含：带函数声明与 Google 内置工具的续写放开（计划仍排除内置工具，本轮有函数调用照旧停）、工具说明、同因护栏（3.14.2）、
-// 结束标记与核对轮、full- 与救援换号（见方案第 2–7 步）
+// 带函数声明与 Google 内置工具（联网搜索、URL Context、代码执行、-online）的请求同样续写：本轮有客户端函数调用或媒体输出照旧停（第 18 行），
+// 代码执行与搜索来源不再停止续写（方案 3.10）。模型已经表现出想调工具之后，重新生成与救援轮在系统指令末尾加工具说明（tool_unavailable_hint.go）；
+// 同样的原因反复出现就停（同因护栏，same_cause.go）。结束标记与核对轮、full- 与救援换号见方案第 2–7 步
 
 const (
 	// AntiTruncationDefaultRounds 为每请求最多的救援轮数（第 8 步之前的常量，docs/anti-truncation.md 1.1 第 15 条）
@@ -224,21 +226,27 @@ type roundVerdict struct {
 	plain, keepThinking bool
 	// exempt 为体面结束不受非流式失败开关影响（策略提示帧嫌疑、MALFORMED_RESPONSE）
 	exempt bool
+	// breakKind 为断点续写的断流类别（同一类断流连续 2 次就停，见 breakKind），stall 为浏览器无回应（每请求最多 1 轮）
+	breakKind string
+	stall     bool
 	// recordCause 为写进中断记录的原因（覆盖解码结果，策略提示帧嫌疑时为 policy_frame），空为不覆盖
 	recordCause string
 	// flags 为写进账本 recovery 的标志（official_break 等）
 	flags []string
 }
 
-// rescueRun 为一次 Generate 里抗截断的计数与记录（每请求 1 次的各类续写、救援轮数、触发码）。只在解码 goroutine 里读写
+// rescueRun 为一次 Generate 里抗截断的计数与记录（救援轮数、触发码；每请求 1 次的各类续写与同一类断流记在请求的同因护栏上）。
+// 只在解码 goroutine 里读写
 type rescueRun struct {
 	maxRounds    int
 	failureError bool
 	// rescues 为已发出的救援轮数，extensions 为已发出的延长轮数
 	rescues, extensions int
-	// 每请求 1 次的计数：异常结束续写的 other/unspecified 与工具类、MALFORMED_RESPONSE 续写、浏览器无回应续写、思考耗尽重发
-	usedOther, usedTool, usedMalformed, usedStall, usedThought bool
-	// malformedRegenerated 为本请求交出前已因 MALFORMED_RESPONSE 重新生成过（换号之前的尝试也算；交出后再出现视为“再次出现”，不续写）
+	// same 为请求的同因护栏状态（异常结束续写的 other/unspecified 与工具类、MALFORMED_RESPONSE 续写、浏览器无回应续写、思考耗尽重发各 1 次，
+	// 同一类断流连续 2 次就停，是否加过工具说明；换号的各次尝试与改用其他模型共用，见 same_cause.go）。不为 nil
+	same *SameCauseGuard
+	// malformedRegenerated 为本请求交出前已因 MALFORMED_RESPONSE 重新生成过（换号之前的尝试与改用其他模型之前的运行也算，记在同因护栏上；
+	// 交出后再出现视为“再次出现”，不续写）
 	malformedRegenerated bool
 	// triggers、labels 为各次触发的触发码与中文原因（按发生顺序）；flags 为 recovery 的标志
 	triggers, labels, flags []string
@@ -257,7 +265,19 @@ func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun 
 		// 救不回时返回错误只对客户端要求非流式的请求生效（long- 的流式请求固定交出已写内容，docs/anti-truncation.md 1.1 第 4 条）
 		run.failureError = options.FailureError && !request.Stream
 	}
-	run.malformedRegenerated = rounds != nil && rounds.regenerations.malformedRegenerated()
+	if rounds != nil {
+		run.same = rounds.same
+	}
+	if run.same == nil {
+		// 没有挂请求的同因护栏状态时这次 Generate 自己建一份：每请求 1 轮的各类上限（含 MALFORMED_RESPONSE 交出后续写最多 1 轮这条安全边界）
+		// 不能因为少传了状态就放行
+		run.same = NewSameCauseGuard()
+	}
+	run.malformedRegenerated = run.same.malformedRegeneratedBefore()
+	if run.same.hintedBefore() {
+		// 交出前的重新生成已加过工具说明（本次 Generate 或换号之前的尝试）：之后有救援记录时带上标志
+		run.addFlag("hint")
+	}
 	return run
 }
 
@@ -379,8 +399,6 @@ func (run *rescueRun) judge(plan *longOutputPlan, outcome roundOutcome) roundVer
 			return run.thoughtVerdict(plan, reason)
 		case outcome.visible == 0:
 			return roundVerdict{action: actionGraceful, trigger: reason, label: reason, reason: reason}
-		case run.usedOther:
-			return roundVerdict{action: actionGraceful, trigger: reason, label: reason, reason: reason, stop: "异常结束续写已用过一次"}
 		}
 		return run.rescueVerdict(plan, roundVerdict{action: actionRescue, kind: rescueAbnormal, trigger: reason, label: reason, reason: reason})
 	case "malformed_function_call", "unexpected_tool_call":
@@ -388,20 +406,14 @@ func (run *rescueRun) judge(plan *longOutputPlan, outcome roundOutcome) roundVer
 		case outcome.visible == 0:
 			// 只交出了思考：工具类原因不发救援轮（判定表第 7 行）
 			return roundVerdict{action: actionGraceful, trigger: "malformed", label: reason, reason: reason}
-		case run.usedTool:
-			return roundVerdict{action: actionGraceful, trigger: "malformed", label: reason, reason: reason, stop: "异常结束续写已用过一次"}
 		}
 		return run.rescueVerdict(plan, roundVerdict{action: actionRescue, kind: rescueAbnormal, trigger: "malformed", label: reason, reason: reason})
 	case "malformed_response":
-		verdict := roundVerdict{
+		// 每请求 1 轮（交出前已因它重新生成过的为 0 轮）由同因护栏检查（见 sameCause）
+		return run.rescueVerdict(plan, roundVerdict{
 			action: actionRescue, kind: rescueMalformed, trigger: reason, label: reason, reason: reason, exempt: true,
 			plain: outcome.visible == 0,
-		}
-		if run.usedMalformed || run.malformedRegenerated {
-			verdict.action, verdict.stop = actionGraceful, "malformed_response 已续写过一次"
-			return verdict
-		}
-		return run.rescueVerdict(plan, verdict)
+		})
 	}
 	return roundVerdict{action: actionEnd}
 }
@@ -441,13 +453,12 @@ func (run *rescueRun) judgeError(plan *longOutputPlan, outcome roundOutcome) rou
 			stop = "续写后的输入超过账号输入上限"
 		}
 		return roundVerdict{action: actionGraceful, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted, stop: stop}
-	case class.stall && run.usedStall:
-		return roundVerdict{action: actionGraceful, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted, stop: "浏览器无回应已续写过一次"}
 	}
+	// 浏览器无回应每请求最多 1 轮、同一类断流连续 2 次就停，由同因护栏检查（见 sameCause）
 	plain := outcome.visible == 0
 	return run.rescueVerdict(plan, roundVerdict{
 		action: actionRescue, kind: rescueBreak, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted,
-		plain: plain, keepThinking: plain,
+		plain: plain, keepThinking: plain, breakKind: breakKind(class.cause), stall: class.stall,
 	})
 }
 
@@ -489,8 +500,14 @@ func (run *rescueRun) judgeAfterFinish(plan *longOutputPlan, outcome roundOutcom
 	finished := outcome
 	finished.err = nil
 	verdict := run.judge(plan, finished)
-	if verdict.action == actionRescue && !classifyRoundError(outcome.err).continuable {
-		return roundVerdict{}, false
+	if verdict.action == actionRescue {
+		if stop := run.sameCause(verdict); stop != "" {
+			// 这一类每请求 1 轮已经用过：按结束原因体面结束（与没有错误时相同），错误随体面结束交给生成服务
+			return run.sameCauseVerdict(verdict, stop), true
+		}
+		if !classifyRoundError(outcome.err).continuable {
+			return roundVerdict{}, false
+		}
 	}
 	return verdict, true
 }
@@ -537,15 +554,11 @@ func (run *rescueRun) thoughtVerdict(plan *longOutputPlan, reason string) roundV
 	if reason == "other" || reason == "unspecified" {
 		provider = reason
 	}
-	verdict := roundVerdict{
+	// 每请求 1 次由同因护栏检查（见 sameCause）
+	return run.rescueVerdict(plan, roundVerdict{
 		action: actionRescue, kind: rescueThought, trigger: "thought_only", label: "只有思考（" + reason + "，正文为空）", reason: provider,
 		plain: true,
-	}
-	if run.usedThought {
-		verdict.action, verdict.stop = actionGraceful, "思考耗尽重发已用过一次"
-		return verdict
-	}
-	return run.rescueVerdict(plan, verdict)
+	})
 }
 
 // extendVerdict 为以 max_tokens（官网续写为 22）结束的一轮：写到单轮上限、总上限还没到时发延长轮（模拟续写的总上限、轮数、本轮有没有
@@ -570,25 +583,78 @@ func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) 
 	return verdict
 }
 
-// guard 检查发救援轮之前的护栏（docs/anti-truncation.md 3.4，同因护栏除外）：任何一条触发都改为体面结束并写明原因。
+// guard 检查发救援轮之前的护栏（docs/anti-truncation.md 3.4，按方案的先后）：救援轮数用完、无进展、同因重复（3.14.2，见 sameCause）、
+// 同一位置反复断、剩余输出额度不足、过载收紧。任何一条触发都改为体面结束并写明原因（同因重复另记 recovery 标志 same_cause）。
 // remaining 为本请求剩余的输出额度（总上限减去已输出）
 func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome roundOutcome, remaining int64) roundVerdict {
-	stop := ""
+	if run.rescues >= run.maxRounds {
+		return stopVerdict(verdict, fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds))
+	}
+	if verdict.kind != rescueThought && run.prevRescue && !outcome.progress && !outcome.tools {
+		return stopVerdict(verdict, "无进展（救援轮没有新的正文）")
+	}
+	if stop := run.sameCause(verdict); stop != "" {
+		return run.sameCauseVerdict(verdict, stop)
+	}
 	switch {
-	case run.rescues >= run.maxRounds:
-		stop = fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds)
-	case verdict.kind != rescueThought && run.prevRescue && !outcome.progress && !outcome.tools:
-		stop = "无进展（救援轮没有新的正文）"
 	case verdict.kind != rescueThought && run.prevRescue && outcome.roundText < rescueSamePlaceBytes && run.prevTrigger == verdict.trigger:
-		stop = fmt.Sprintf("同一位置反复断（救援轮新增 %d 字节又以同一原因结束）", outcome.roundText)
+		return stopVerdict(verdict, fmt.Sprintf("同一位置反复断（救援轮新增 %d 字节又以同一原因结束）", outcome.roundText))
 	case verdict.kind != rescueThought && remaining < rescueMinBudget:
-		stop = fmt.Sprintf("剩余输出额度不足 %d", rescueMinBudget)
+		return stopVerdict(verdict, fmt.Sprintf("剩余输出额度不足 %d", rescueMinBudget))
 	case ModelOverloadFailure(outcome.err) && overloadDeniesResend(ctx):
-		stop = "过载收紧中不在同账号重发"
+		return stopVerdict(verdict, "过载收紧中不在同账号重发")
 	}
-	if stop != "" {
-		verdict.action, verdict.stop = actionGraceful, stop
+	return verdict
+}
+
+// stopVerdict 把救援的判定改为体面结束，stop 为写进日志的原因
+func stopVerdict(verdict roundVerdict, stop string) roundVerdict {
+	verdict.action, verdict.stop = actionGraceful, stop
+	return verdict
+}
+
+// sameCause 返回同因护栏（docs/anti-truncation.md 3.14.2）不许发这一轮救援的原因，许发时为空串：异常结束续写的工具类与 other/unspecified、
+// MALFORMED_RESPONSE 续写（交出前已因它重新生成过的为 0 轮）、浏览器无回应续写、思考耗尽重发每请求各 1 轮，同一类断流连续 2 次就停
+func (run *rescueRun) sameCause(verdict roundVerdict) string {
+	same := run.same
+	switch verdict.kind {
+	case rescueAbnormal:
+		if verdict.trigger == "malformed" {
+			if !same.usedClass(sameCauseTool) {
+				return ""
+			}
+			stop := "同因重复：" + verdict.reason + " ×2"
+			if same.toolRescueHinted() {
+				stop += "，已加工具说明"
+			}
+			return stop
+		}
+		if same.usedClass(sameCauseOther) {
+			return "同因重复：" + verdict.reason + " ×2"
+		}
+	case rescueMalformed:
+		if same.usedClass(sameCauseMalformed) || run.malformedRegenerated {
+			return "malformed_response 已续写过一次"
+		}
+	case rescueThought:
+		if same.usedClass(sameCauseThought) {
+			return "思考耗尽重发已用过一次"
+		}
+	case rescueBreak:
+		switch {
+		case verdict.stall && same.usedClass(sameCauseStall):
+			return "浏览器无回应已续写过一次"
+		case same.repeatedBreak(verdict.breakKind):
+			return "同因重复：" + verdict.label + " 连续 2 次"
+		}
 	}
+	return ""
+}
+
+// sameCauseVerdict 把救援的判定改为同因重复的体面结束：记 recovery 标志 same_cause
+func (run *rescueRun) sameCauseVerdict(verdict roundVerdict, stop string) roundVerdict {
+	verdict = stopVerdict(verdict, stop)
+	verdict.flags = append(slices.Clone(verdict.flags), "same_cause")
 	return verdict
 }
 
@@ -598,23 +664,23 @@ func overloadDeniesResend(ctx context.Context) bool {
 	return policy != nil && !policy.AllowSameAccountResend()
 }
 
-// take 在发出救援轮时记下计数
-func (run *rescueRun) take(verdict roundVerdict, class roundErrorClass) {
+// take 在发出救援轮时记下计数（每请求 1 次的各类记在请求的同因护栏上）
+func (run *rescueRun) take(verdict roundVerdict) {
 	run.rescues++
 	switch verdict.kind {
 	case rescueThought:
-		run.usedThought = true
+		run.same.take(sameCauseThought)
 	case rescueMalformed:
-		run.usedMalformed = true
+		run.same.take(sameCauseMalformed)
 	case rescueAbnormal:
 		if verdict.trigger == "malformed" {
-			run.usedTool = true
+			run.same.take(sameCauseTool)
 		} else {
-			run.usedOther = true
+			run.same.take(sameCauseOther)
 		}
 	case rescueBreak:
-		if class.stall {
-			run.usedStall = true
+		if verdict.stall {
+			run.same.take(sameCauseStall)
 		}
 	}
 }

@@ -67,8 +67,11 @@ func (e *ToolContractError) PublicMessage() string {
 	case ToolContractMissingCall:
 		required := publicToolNames(e.Required)
 		if e.Blocked != "" {
-			// 内容拦截：重试同一内容多半同样被拦截，不写 Please retry
-			stopped := "The model stopped (" + e.Blocked + ") without calling "
+			// 内容拦截：重试同一内容多半同样被拦截，不写 Please retry。结束原因只在是已知名称、又不含中转禁用词时写进括号（见 publicFinishName）
+			stopped := "The model stopped without calling "
+			if name := publicFinishName(e.Blocked); name != "" {
+				stopped = "The model stopped (" + name + ") without calling "
+			}
 			switch {
 			case len(required) == 1 && e.SingleFunction:
 				return stopped + "the required function " + required[0] + tried + "."
@@ -127,6 +130,22 @@ func publicToolName(name string) string {
 		}
 	}
 	return name
+}
+
+// publicFinishName 返回可以写进对外说明的结束原因：只认结束原因表里的名称（safety、language、unspecified 等）与 provider_<N>，
+// 名字里又不含 relayDisableWords 中的单词；解码器保留的未知名称（上游给的、不在表里的枚举名转成的小写）可以是任意单词，返回空串，
+// 调用方改用不写原因的写法（日志照常写原名）。抗截断范围内必须调用时以续写名单以外的结束原因结束的，Blocked 可能是这样的名称
+func publicFinishName(name string) string {
+	known := false
+	if _, ok := finishReasonCodes[name]; ok {
+		known = true
+	} else if digits, ok := strings.CutPrefix(name, "provider_"); ok && digits != "" {
+		known = strings.IndexFunc(digits, func(r rune) bool { return r < '0' || r > '9' }) < 0
+	}
+	if !known {
+		return ""
+	}
+	return publicToolName(name)
 }
 
 // publicToolNames 返回 names 都能写进对外说明时的原名单；其中任何一个不能写时为 nil（只列一部分会让人误以为只要求这几个）

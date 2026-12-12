@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -65,6 +66,15 @@ type generationResult struct {
 	providerReason string
 	// promptBlocked 为结束事件带 aistudio.Event.PromptBlocked（long- 救援轮的请求被拦截，结束原因为 prompt_<原因>），见 promptBlockedReason
 	promptBlocked bool
+	// groundingBase 为之前各轮合并后的搜索来源，roundGrounding 为 groundingRound 这一轮最后一份来源：long- 续写的来源事件带轮次
+	// （aistudio.Event.Round），下标只指向这个事件自己的 Chunks，非流式按轮次合并成 grounding（见 mergeRoundGrounding）。普通请求与只有
+	// 一轮的请求只有第 0 轮，grounding 与原先一样是最后一份
+	groundingBase  *aistudio.GroundingMetadata
+	roundGrounding *aistudio.GroundingMetadata
+	groundingRound int
+	// multiRoundSources 为出现过第 1 轮起的来源或引用事件（long- 续写合并了多轮）：citations 去掉完全相同的重复项（普通请求与只有一轮的
+	// 请求照原先逐事件追加，不去重）
+	multiRoundSources bool
 }
 
 func (result *generationResult) apply(event aistudio.Event) error {
@@ -101,12 +111,12 @@ func (result *generationResult) apply(event aistudio.Event) error {
 	case aistudio.EventGrounding:
 		if event.Grounding != nil {
 			grounding := *event.Grounding
-			result.grounding = &grounding
-			result.citations = append(result.citations, groundingCitations(grounding)...)
+			result.addGrounding(event.Round, grounding)
+			result.addCitations(event.Round, groundingCitations(grounding))
 		}
 	case aistudio.EventCitation:
 		if event.Citation != nil {
-			result.citations = append(result.citations, *event.Citation)
+			result.addCitations(event.Round, []aistudio.Citation{*event.Citation})
 		}
 	case aistudio.EventMedia:
 		if event.Media != nil {
@@ -138,6 +148,81 @@ func (result *generationResult) apply(event aistudio.Event) error {
 	}
 	result.events = append(result.events, event)
 	return nil
+}
+
+// addGrounding 记下第 round 轮的一份搜索来源（docs/anti-truncation.md 3.10.3）：同一轮里取最后一份（与原先相同），换到新的一轮时先把上一轮
+// 的最后一份并入之前各轮的合并结果；grounding 为之前各轮与这一轮合并后的结果（只有一轮时就是这一份）
+func (result *generationResult) addGrounding(round int, grounding aistudio.GroundingMetadata) {
+	if result.roundGrounding != nil && round != result.groundingRound {
+		merged := mergeRoundGrounding(result.groundingBase, *result.roundGrounding)
+		result.groundingBase = &merged
+	}
+	current := grounding
+	result.roundGrounding, result.groundingRound = &current, round
+	merged := mergeRoundGrounding(result.groundingBase, grounding)
+	result.grounding = &merged
+}
+
+// addCitations 追加引用：出现第 1 轮起的来源或引用事件之后（合并了多轮）去掉完全相同的重复项，之前已追加的也一并去重；普通请求与只有一轮的
+// 请求逐事件追加（不去重：对所有请求去重会改变普通 -online 请求的输出）
+func (result *generationResult) addCitations(round int, citations []aistudio.Citation) {
+	if round > 0 && !result.multiRoundSources {
+		result.multiRoundSources = true
+		unique := result.citations[:0:0]
+		for _, citation := range result.citations {
+			if !slices.Contains(unique, citation) {
+				unique = append(unique, citation)
+			}
+		}
+		result.citations = unique
+	}
+	for _, citation := range citations {
+		if result.multiRoundSources && slices.Contains(result.citations, citation) {
+			continue
+		}
+		result.citations = append(result.citations, citation)
+	}
+}
+
+// mergeRoundGrounding 把后一轮的搜索来源并入之前各轮的合并结果（base 为 nil 时原样返回 next）：Chunks 依次追加，后一轮的 ChunkIndices
+// 加上之前各轮的 Chunks 数（片段位置在续写循环里已换算到合并后的正文），WebSearchQueries 去重，SearchEntryPoint、MapsWidgetContextToken 与
+// 动态检索分数取后一轮的（后一轮没有时保留之前的）
+func mergeRoundGrounding(base *aistudio.GroundingMetadata, next aistudio.GroundingMetadata) aistudio.GroundingMetadata {
+	if base == nil {
+		return next
+	}
+	merged := aistudio.GroundingMetadata{
+		SearchEntryPoint: base.SearchEntryPoint, DynamicRetrievalScore: base.DynamicRetrievalScore, MapsWidgetContextToken: base.MapsWidgetContextToken,
+	}
+	if next.SearchEntryPoint != nil {
+		merged.SearchEntryPoint = next.SearchEntryPoint
+	}
+	if next.DynamicRetrievalScore != nil {
+		merged.DynamicRetrievalScore = next.DynamicRetrievalScore
+	}
+	if next.MapsWidgetContextToken != "" {
+		merged.MapsWidgetContextToken = next.MapsWidgetContextToken
+	}
+	merged.Chunks = append(slices.Clone(base.Chunks), next.Chunks...)
+	offset := len(base.Chunks)
+	merged.Supports = slices.Clone(base.Supports)
+	for _, support := range next.Supports {
+		indices := make([]int, len(support.ChunkIndices))
+		for index, value := range support.ChunkIndices {
+			indices[index] = value + offset
+		}
+		if support.ChunkIndices == nil {
+			indices = nil
+		}
+		support.ChunkIndices = indices
+		merged.Supports = append(merged.Supports, support)
+	}
+	for _, query := range append(slices.Clone(base.WebSearchQueries), next.WebSearchQueries...) {
+		if !slices.Contains(merged.WebSearchQueries, query) {
+			merged.WebSearchQueries = append(merged.WebSearchQueries, query)
+		}
+	}
+	return merged
 }
 
 // StreamStartWaitProvider 由生成服务实现：返回模型在写出流式响应头前至少要等首个事件多久（主用模型为排队上限加余量），

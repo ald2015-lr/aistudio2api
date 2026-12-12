@@ -312,6 +312,10 @@ type GenerateRequest struct {
 	// clientSystem 与 toolHints 为 prepareToolRequest 追加工具要求时记下的客户端系统提示与追加的要求（以换行连接）；
 	// 没有追加时都为空，System 就是客户端的系统提示
 	clientSystem, toolHints string
+	// toolHint 为抗截断加在系统指令末尾的工具说明（docs/anti-truncation.md 3.14.1，见 tool_unavailable_hint.go）：只在抗截断范围内的
+	// 重新生成与救援轮由 Generate、续写循环逐次设置，第一轮与普通请求恒为空；Playground 编码时接在系统指令之后，不改 System 本身
+	// （请求标志、联网判断与之后各轮的请求都按客户端的系统指令）
+	toolHint string
 	// toolContract 为 prepareToolRequest 得出、需要在事件流上核对的工具约束（不需要时为 nil），由 Client.Generate 核对（见 tool_guard.go）
 	toolContract *toolContract
 	// PrefillTail 为历史以模型文字消息结尾、按原生续写原样发送（模型在 NativePrefillModel 名单内，协议层没有补用户消息）：
@@ -518,6 +522,9 @@ type Event struct {
 	// 这时结束原因为 prompt_<拦截原因>，协议层只在带这个标志时按内容拦截写出。上游把结束原因写成 PROMPT_<X> 这类表外名称时，解码器
 	// 保留的 prompt_<x> 与这个标记同形，但不带标志，照未知的非标准原因处理（普通请求的输出不变）
 	PromptBlocked bool `json:"-"`
+	// Round 为搜索来源与引用事件所在的上游生成轮次（long- 续写从 0 计，其他事件与普通请求恒为 0）：来源的下标（ChunkIndices）只指向
+	// 这个事件自己的 Chunks，协议层的非流式累积按轮次合并多轮来源（docs/anti-truncation.md 3.10.3）
+	Round int `json:"-"`
 	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
 	// 抗截断按明确拦截处理，不续写、不重新生成（docs/anti-truncation.md 3.4）
 	FinishUnreadable bool `json:"-"`

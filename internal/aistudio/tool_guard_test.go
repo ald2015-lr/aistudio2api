@@ -781,9 +781,33 @@ func TestToolContractPublicMessages(t *testing.T) {
 			"The model stopped (recitation) without calling any of the required tools (A, google_search) (tried 2 times)."},
 		{&ToolContractError{Kind: ToolContractMissingCall, Blocked: "prohibited_content"},
 			"The model stopped (prohibited_content) without calling a required tool."},
+		// 抗截断范围内另按明确拦截处理的结束原因：表里的名称与 provider_<N> 照写；解码器保留的未知名称（上游给的任意枚举名）不写原因
+		{&ToolContractError{Kind: ToolContractMissingCall, Required: []string{"A"}, SingleFunction: true, Blocked: "language"},
+			"The model stopped (language) without calling the required function A."},
+		{&ToolContractError{Kind: ToolContractMissingCall, Required: []string{"A"}, SingleFunction: true, Blocked: "provider_20"},
+			"The model stopped (provider_20) without calling the required function A."},
+		{&ToolContractError{Kind: ToolContractMissingCall, Required: []string{"A"}, SingleFunction: true, Blocked: "unspecified"},
+			"The model stopped (unspecified) without calling the required function A."},
+		{&ToolContractError{Kind: ToolContractMissingCall, Required: []string{"A"}, SingleFunction: true, Blocked: "escalation"},
+			"The model stopped without calling the required function A."},
+		{&ToolContractError{Kind: ToolContractMissingCall, Required: []string{"A", "B"}, Blocked: "billing_hold", Attempts: 2},
+			"The model stopped without calling any of the required tools (A, B) (tried 2 times)."},
+		{&ToolContractError{Kind: ToolContractMissingCall, Blocked: "quota_denied"},
+			"The model stopped without calling a required tool."},
+		{&ToolContractError{Kind: ToolContractMissingCall, Blocked: "provider_"},
+			"The model stopped without calling a required tool."},
+		{&ToolContractError{Kind: ToolContractMissingCall, Blocked: "provider_1x"},
+			"The model stopped without calling a required tool."},
 	} {
-		if got := test.err.PublicMessage(); got != test.want {
+		got := test.err.PublicMessage()
+		if got != test.want {
 			t.Fatalf("内容拦截的说明 = %q，期望 %q", got, test.want)
+		}
+		folded := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(got))
+		for _, word := range relayDisableWords {
+			if strings.Contains(folded, word) {
+				t.Fatalf("说明 %q 含中转禁用词 %q", got, word)
+			}
 		}
 	}
 	if got := (&ToolContractError{Kind: ToolContractMissingCall, Required: []string{"A", "google_search"}, Attempts: 2}).PublicMessage(); got !=

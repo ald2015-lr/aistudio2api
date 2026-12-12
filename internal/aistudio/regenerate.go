@@ -23,7 +23,10 @@ import (
 //     结束原因重新生成，写一行说明。流中断与流尾 5xx 不是确定性的，照旧原样重发
 //   - 抗截断范围内（long- 请求建出了续写计划，见 continuation.go）另按空回复（stop、other、unspecified 且没有任何输出，换随机后缀）与
 //     只有思考（正文为空，思考降到最低，不要求随机后缀）重新生成，共用下面的次数；结束原因读不出、抗截断已按 max_tokens 结束（策略提示帧
-//     嫌疑等）时不重新生成；第一轮被本服务结束（期限到期）时不按流中断重发
+//     嫌疑等）时不重新生成；第一轮被本服务结束（期限到期）时不按流中断重发。被放弃的这次表现出想调工具（工具类结束原因、结束说明里的
+//     被调名字、没开工具又要求联网时的只有思考或空回复等，见 tool_unavailable_hint.go）时，这次重新生成在系统指令末尾加工具说明（输入已经
+//     变了，不要求随机后缀，有就照样换）；加了说明的这次仍是工具类原因就不发第 2 次（同因重复，见 generate.go）。MALFORMED_RESPONSE、
+//     明确拦截之后的重新生成一定没有说明；流中断原样重发保留当次的说明
 //   - 每个请求最多 regenerationLimit 次，换号重试共用这个次数（app 层每个请求建一个 RegenerationBudget 挂到各次尝试上），
 //     不会因为换了账号再各来一轮
 //   - 每次重新生成先经 AccountLease.ReserveRegeneration：账号已冷却、每分钟名额（ACCOUNT_RPM_LIMIT）已满或出口令牌桶不准入时
@@ -56,9 +59,6 @@ const regenerationLimit = 2
 type RegenerationBudget struct {
 	remaining atomic.Int32
 	used      atomic.Int32
-	// malformed 为本请求交出前已因 MALFORMED_RESPONSE 重新生成过（换号重试的各次尝试共用）：交出后再出现视为“再次出现”，不续写
-	// （抗截断判定表第 7a 行，见 rescue.go）
-	malformed atomic.Bool
 }
 
 // NewRegenerationBudget 返回一个请求的重新生成次数（regenerationLimit）
@@ -93,18 +93,6 @@ func (budget *RegenerationBudget) Used() int {
 		return 0
 	}
 	return int(budget.used.Load())
-}
-
-// noteMalformedRegeneration 记下本请求交出前因 MALFORMED_RESPONSE 重新生成过
-func (budget *RegenerationBudget) noteMalformedRegeneration() {
-	if budget != nil {
-		budget.malformed.Store(true)
-	}
-}
-
-// malformedRegenerated 判断本请求（各次尝试合起来）交出前已因 MALFORMED_RESPONSE 重新生成过
-func (budget *RegenerationBudget) malformedRegenerated() bool {
-	return budget != nil && budget.malformed.Load()
 }
 
 type regenerationBudgetContextKey struct{}

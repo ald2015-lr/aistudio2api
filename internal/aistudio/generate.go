@@ -63,8 +63,13 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 		wire[2] = safety
 	}
 	wire[3] = config
-	if request.System != "" {
-		wire[5] = encodeSystemInstruction(request.System)
+	system := request.System
+	if request.toolHint != "" {
+		// 抗截断的工具说明（只在范围内的重新生成与救援轮有，见 tool_unavailable_hint.go）：系统指令末尾另起一段
+		system = joinToolHints(system, request.toolHint)
+	}
+	if system != "" {
+		wire[5] = encodeSystemInstruction(system)
 	}
 	switch {
 	case explicitTools:
@@ -744,9 +749,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	source := request
 	var wireRequest GenerateRequest
 	request, wireRequest = playgroundWireRequest(source, entry)
-	// rebuild 按 source 与工具要求的级别重建发往上游的请求（级别与第一次发送相同时与第一次发送的步骤相同）
+	// toolHint 为这次发送加在系统指令末尾的工具说明（抗截断范围内的重新生成才有，第一次发送恒为空，见 tool_unavailable_hint.go）：
+	// 每次因结束原因重新生成时按被放弃那次的结果重新决定（MALFORMED_RESPONSE 之后一定没有），流中断原样重发与改回补用户消息的重发保留当次的
+	toolHint := ""
+	// rebuild 按 source、工具要求的级别与工具说明重建发往上游的请求（级别与第一次发送相同、没有工具说明时与第一次发送的步骤相同）
 	rebuild := func() {
-		request, wireRequest = playgroundWireRequest(guard.apply(source), entry)
+		next := guard.apply(source)
+		next.toolHint = toolHint
+		request, wireRequest = playgroundWireRequest(next, entry)
 	}
 	// plan 为 long- 请求的续写计划（只在经 Playground 发送时建，按第一次发送的请求算一次，重新生成与改回补用户消息的重发复用，见
 	// newContinuationPlan）：建出计划即在抗截断范围内；建不出时与普通请求完全相同，并报告一次原因
@@ -760,10 +770,16 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// rounds 记录 long- 请求的续写是否已决定发第二轮（见 continuation.go）：之后不再重新生成、不再按原生续写被拒改回补用户消息。
 	// 续写的后续轮次在原始上下文 ctx 上发送：重发的上下文（resendCtx）每次开始发送都重新起算首事件计时，续写各轮不能这样。
 	// 必须调用工具时第一轮的事件先扣住，还没调用就结束的第一轮可能被重新生成放弃（见 longOutputRounds.mayRegenerate）
-	// regenerations 为本请求的重新生成次数（换号重试的各次尝试共用，见 regenerate.go）；续写循环从它读本请求交出前是否已因 MALFORMED_RESPONSE
-	// 重新生成过（判定表第 7a 行）
+	// regenerations 为本请求的重新生成次数（换号重试的各次尝试共用，见 regenerate.go）
 	regenerations := regenerationBudgetFrom(ctx)
-	rounds := &longOutputRounds{holdsTools: guard.holds(), antiTruncation: plan != nil, regenerations: regenerations}
+	// sameCause 为请求的同因护栏状态（换号的各次尝试与改用其他模型共用，见 same_cause.go）：交出前的工具说明、交出前是否已因
+	// MALFORMED_RESPONSE 重新生成过（判定表第 7a 行）与续写循环的同因计数都记在它上面
+	sameCause := sameCauseGuardFrom(ctx)
+	rounds := &longOutputRounds{holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause}
+	if plan != nil {
+		// 没开任何工具、提示里却要求联网搜索：写一行说明（每请求最多一行，只记类别；3.14.3）
+		noteAskSearchWithoutTools(ctx, source, sameCause)
+	}
 	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：Playground 的每次发送与 long- 续写的每一轮在解码结束时记一段，
 	// 下面决定重发或结束之后写下一步。发送与续写各轮的上下文都从 ctx 派生
 	trail := newGenerationTrail(ctx, rounds)
@@ -1013,6 +1029,28 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					}
 					ReportRequestNote(ctx, line)
 				}
+				// 抗截断范围内的工具说明（3.14.1、3.14.2）：被放弃的这次表现出想调工具（工具类结束原因、幽灵调用、没开工具又要求联网时的只有思考
+				// 或空回复等）时，这次重新生成在系统指令末尾加说明（输入已经变了，不要求随机后缀）；这次本身已经加了说明、仍是工具类原因就不发
+				// 第 2 次（同因重复）。工具类原因按结束原因判断（判定表第 6 行）：有想调工具的迹象，或结束原因为 unexpected_tool_call、
+				// malformed_function_call（带了工具时调用声明过的函数却格式坏了，不加说明，但同样算）。流中断原样重发，不重新决定。普通请求不变
+				hint, hintSign := "", ""
+				toolClass := false
+				if rounds.antiTruncation && err == nil && kind != regenerateStream {
+					hint, hintSign = toolHintFor(source, finish, &output, len(output.reasoning) > 0, true)
+					toolClass = hint != "" || finish != nil && toolFinishReason(finish.FinishReason)
+				}
+				if toolClass {
+					// 中断记录的“同因连续”按工具类计（结束原因不是工具类、但有想调工具的迹象时也算）
+					trail.markSameCauseTool()
+				}
+				if toolClass && toolHint != "" {
+					if hintSign == "" {
+						hintSign = finish.FinishReason
+					}
+					note("客户端还没收到内容，已加工具说明重新生成后仍是 " + hintSign + "，同因重复，不再重新生成 | " + reason)
+					trail.settle(ctx, "停止（同因重复，已加工具说明）")
+					break
+				}
 				// 流尾为模型过载（协议错误码 14）、app 层挂了过载策略（OVERLOAD_RETRY、OVERLOAD_PAUSE 不全为 0，见 overload.go）：过载收紧中、
 				// 刹车中或本请求是试探时不在同账号原样重发（不占重新生成次数），交出这次的错误按 app 层的换号规则处理；没挂策略时与原先相同
 				overloadPolicy := OverloadPolicyFromContext(ctx)
@@ -1038,7 +1076,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					thinking = thinkingLowered(source.Config, lowered)
 				}
 				if err == nil && !thinking {
-					if varied, variedOK = regenerationVariant(ctx, source); !variedOK {
+					// 加工具说明时输入已经变了：有随机后缀照样换一个，没有也重新生成
+					if varied, variedOK = regenerationVariant(ctx, source); !variedOK && hint == "" {
 						note(regenerationNoVariantNote + " | " + reason)
 						break
 					}
@@ -1061,22 +1100,38 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					errors.As(err, &overloadErr)
 					overloadPolicy.ObserveResend(overloadErr, elapsed)
 				}
-				input := "原样重发"
+				var changed []string
 				if variedOK {
-					source, input = varied, "已换随机后缀"
+					source, changed = varied, append(changed, "已换随机后缀")
 				}
 				if thinking {
-					source.Config, input = lowered, "思考降到最低"
+					source.Config, changed = lowered, append(changed, "思考降到最低")
 				}
-				if variedOK || thinking {
+				// 因结束原因重新生成时工具说明按这次重新决定（不加时去掉上一次的）；流中断原样重发保留
+				hintChanged := kind != regenerateStream && hint != toolHint
+				if kind != regenerateStream {
+					toolHint = hint
+				}
+				if hint != "" {
+					changed = append(changed, "已加工具说明")
+				}
+				input := "原样重发"
+				if len(changed) > 0 {
+					input = strings.Join(changed, "，")
+				}
+				if variedOK || thinking || hintChanged {
 					rebuild()
 				}
 				if err == nil && finish != nil && finish.FinishReason == "malformed_response" {
 					// 交出前已因 MALFORMED_RESPONSE 重新生成过：交出后再出现视为“再次出现”，不续写（判定表第 7a 行）。记在请求级的
-					// 重新生成次数上：换号之后的尝试同样算
-					regenerations.noteMalformedRegeneration()
+					// 同因护栏上：换号之后的尝试与额度用完改用其他模型同样算（重新生成次数每次 generateForModel 运行各建一份，不能记在那里）
+					sameCause.noteMalformedRegeneration()
 				}
 				note(fmt.Sprintf("客户端还没收到内容，同账号重新生成 | 第 %d/%d 次 | %s | 输入=%s", sequence, regenerationLimit, reason, input))
+				if hint != "" {
+					sameCause.markHinted(false)
+					ReportRequestInfo(ctx, toolHintInfo(hintSign, hint))
+				}
 				resend = "同账号重新生成（输入=" + input + "）"
 			}
 			trail.settle(ctx, resend)

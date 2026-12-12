@@ -213,7 +213,7 @@ func TestRescueStreamErrorKinds(t *testing.T) {
 				0: newOnceErrorBody(stall, "[["+longTextFrame("第一段", false)),
 				1: newOnceErrorBody(stall, "[["+longTextFrame(strings.Repeat("第二段", 30), false)),
 			},
-			calls: 2, finish: "max_tokens", reason: ProviderReasonInterrupted, recovery: "partial:stall,stall", stop: "浏览器无回应已续写过一次",
+			calls: 2, finish: "max_tokens", reason: ProviderReasonInterrupted, recovery: "partial:stall,stall;same_cause", stop: "浏览器无回应已续写过一次",
 		},
 		// 确定性的格式不符（方案 3.4 “不算”）：交出后 JSON 语法错误（帧之间出现非法字符、括号不配对）与字段类型变了都不续写，按 3.16 体面结束
 		{
@@ -290,25 +290,36 @@ func TestRescueAbnormalFinish(t *testing.T) {
 		finish   string
 		reason   string
 		recovery string
+		stop     string
+		// hinted 为系统指令末尾带工具说明（救援轮原文）的各次发送（从 0 计），其余发送的系统指令为空
+		hinted []int
 	}{
 		{name: "other", streams: []string{longStream(longTextFrame("第一段", false), longFinishFrame(5, "", 10, 5, 15)), stop},
 			calls: 2, finish: "stop", recovery: "recovered:other"},
 		{name: "unspecified", streams: []string{longStream(longTextFrame("第一段", false), longFinishFrame(0, "", 10, 5, 15)), stop},
 			calls: 2, finish: "stop", recovery: "recovered:unspecified"},
 		{name: "malformed_function_call", streams: []string{longStream(longTextFrame("第一段", false), longFinishFrame(10, "", 10, 5, 15)), stop},
-			calls: 2, finish: "stop", recovery: "recovered:malformed"},
+			calls: 2, finish: "stop", recovery: "recovered:malformed;hint", hinted: []int{1}},
 		{name: "unexpected_tool_call", streams: []string{longStream(longTextFrame("第一段", false), longFinishFrame(12, "", 10, 5, 15)), stop},
-			calls: 2, finish: "stop", recovery: "recovered:malformed"},
+			calls: 2, finish: "stop", recovery: "recovered:malformed;hint", hinted: []int{1}},
 		{name: "other 两次", streams: []string{
 			longStream(longTextFrame("第一段", false), longFinishFrame(5, "", 10, 5, 15)),
 			longStream(longTextFrame(more, false), longFinishFrame(5, "", 10, 5, 15)),
 			stop,
-		}, calls: 2, finish: "max_tokens", reason: "other", recovery: "partial:other,other"},
+		}, calls: 2, finish: "max_tokens", reason: "other", recovery: "partial:other,other;same_cause", stop: "同因重复：other ×2"},
+		// 工具类与 other/unspecified 分开计数：先以 other 续写过 1 轮、之后又以工具类原因结束时，工具类还能续写 1 轮（这一轮加工具说明）
 		{name: "other 之后工具类", streams: []string{
 			longStream(longTextFrame("第一段", false), longFinishFrame(5, "", 10, 5, 15)),
 			longStream(longTextFrame(more, false), longFinishFrame(10, "", 10, 5, 15)),
 			stop,
-		}, calls: 3, finish: "stop", recovery: "recovered:other,malformed"},
+		}, calls: 3, finish: "stop", recovery: "recovered:other,malformed;hint", hinted: []int{2}},
+		// 工具类原因加了工具说明后再出现一次就停（同因重复），交出已写内容、按“没写完”结束
+		{name: "工具类两次", streams: []string{
+			longStream(longTextFrame("第一段", false), longFinishFrame(12, "", 10, 5, 15)),
+			longStream(longTextFrame(more, false), longFinishFrame(10, "", 10, 5, 15)),
+			stop,
+		}, calls: 2, finish: "max_tokens", reason: "malformed_function_call", recovery: "partial:malformed,malformed;hint,same_cause",
+			stop: "同因重复：malformed_function_call ×2，已加工具说明", hinted: []int{1}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &longUpstream{streams: test.streams}
@@ -317,11 +328,22 @@ func TestRescueAbnormalFinish(t *testing.T) {
 			if len(calls) != test.calls || len(summary.finishes) != 1 || summary.finishes[0] != test.finish || finish.ProviderReason != test.reason {
 				t.Fatalf("调用=%d 汇总=%+v 原因=%q", len(calls), summary, finish.ProviderReason)
 			}
-			if result := rescueResult(progress); result.Recovery != test.recovery {
-				t.Fatalf("结果 = %+v，期望 %s", result, test.recovery)
+			if result := rescueResult(progress); result.Recovery != test.recovery || result.Stop != test.stop {
+				t.Fatalf("结果 = %+v，期望 %s（%s）", result, test.recovery, test.stop)
 			}
-			if test.calls >= 2 && calls[1].request.System != "" {
-				t.Fatalf("异常结束续写轮不应改动系统指令: %q", calls[1].request.System)
+			for index, call := range calls {
+				// 工具类原因的续写轮系统指令末尾带工具说明原文（只在线格式里，不改请求的 System）；其余各轮的系统指令不变
+				want := "<nil>"
+				if slices.Contains(test.hinted, index) {
+					want = fmt.Sprint(encodeSystemInstruction(toolUnavailableHint))
+				}
+				system := "<nil>"
+				if len(call.body) > 5 {
+					system = fmt.Sprint(call.body[5])
+				}
+				if system != want || call.request.System != "" {
+					t.Fatalf("第 %d 次发送的系统指令 = %s，期望 %s", index+1, system, want)
+				}
 			}
 		})
 	}
@@ -371,7 +393,7 @@ func TestRescueThoughtOnlyResend(t *testing.T) {
 	if finish := rescueFinish(events); len(calls) != 2 || finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonInterrupted {
 		t.Fatalf("重发后仍只有思考：调用=%d 结束=%+v", len(calls), finish)
 	}
-	if result := rescueResult(progress); result.Stop != "思考耗尽重发已用过一次" || result.Recovery != "partial:thought_only,thought_only" {
+	if result := rescueResult(progress); result.Stop != "思考耗尽重发已用过一次" || result.Recovery != "partial:thought_only,thought_only;same_cause" {
 		t.Fatalf("结果 = %+v", result)
 	}
 }
@@ -466,9 +488,9 @@ func TestRescueAfterThoughtsOnly(t *testing.T) {
 			}
 		})
 	}
-	// simulatedRound 收到空正文不追加模型轮（空正文的模型轮编码直接失败）
+	// simulatedRound 收到空的片段（只交出了思考）不追加模型轮（空正文的模型轮编码直接失败）
 	plan := &longOutputPlan{roundLimit: 100, total: 1000}
-	request := plan.simulatedRound(longRequest("rescue-test", true), "", 100)
+	request := plan.simulatedRound(longRequest("rescue-test", true), nil, 100)
 	if len(request.Contents) != 1 {
 		t.Fatalf("空正文不应追加模型轮: %+v", request.Contents)
 	}
@@ -750,7 +772,7 @@ func TestRescueTrailingCallAfterRescue(t *testing.T) {
 }
 
 // TestRescueMalformedAcrossAttempts 本请求交出前已因 MALFORMED_RESPONSE 重新生成过（换号之前的那次尝试）：换号后的尝试交出后再出现时
-// 视为“再次出现”，不续写（判定表第 7a 行按请求算，重新生成次数本来就是换号重试共用）
+// 视为“再次出现”，不续写（判定表第 7a 行按请求算，记在请求级的同因护栏上；生成服务照生产的接法同时挂重新生成次数与同因护栏）
 func TestRescueMalformedAcrossAttempts(t *testing.T) {
 	model, defaults := rescueModel()
 	malformed := longFinishFrame(19, "", 10, 5, 15)
@@ -762,7 +784,7 @@ func TestRescueMalformedAcrossAttempts(t *testing.T) {
 		longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	client := longClient(t, upstream, model, defaults)
-	ctx, budget := regenerationTestBudget(variantContext(context.Background()))
+	ctx, budget := regenerationTestBudget(ContextWithSameCauseGuard(variantContext(context.Background()), NewSameCauseGuard()))
 	events, calls, _ := rescueRunRequest(t, client, upstream, ctx, rescueRequest(model.ID))
 	if summary := summarizeLong(events); len(calls) != 2 || len(summary.errs) != 1 || budget.Used() != 1 {
 		t.Fatalf("第一次尝试：调用=%d 汇总=%+v 重新生成=%d", len(calls), summary, budget.Used())
@@ -869,8 +891,9 @@ func TestRescueGuards(t *testing.T) {
 			longStream(longTextFrame(segment(1), false)), longStream(longTextFrame("\n\n", false)),
 			longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 		}, calls: 2, text: segment(1) + "\n\n", stop: "无进展（救援轮没有新的正文）"},
+		// 两次断流的类别不同（同一类连续 2 次另按同因护栏停，见 TestRescueSameCause），触发码同为 interrupted
 		{name: "同一位置反复断", streams: []string{
-			longStream(longTextFrame(segment(1), false)), longStream(longTextFrame("短", false)),
+			longStream(longTextFrame(segment(1), false)), regenStream(`[13,"internal error"]`, longTextFrame("短", false)),
 			longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 		}, calls: 2, text: segment(1) + "短", stop: "同一位置反复断（救援轮新增 3 字节又以同一原因结束）"},
 		{name: "剩余额度不足", limit: 1500, streams: []string{
@@ -1433,19 +1456,20 @@ func TestRescueExplicitBlocks(t *testing.T) {
 
 // TestRescueRequiredToolBlocked 必须调用工具（事件扣住，D=否）时上游以续写名单以外的结束原因结束：范围内 language、escalation、provider_N、
 // 读不出的结束原因与 safety 一样按明确拦截处理（判定表第 16 行“任何时候”不重来），只调用 1 次，以带结束原因的 *ToolContractError 结束；
-// 普通请求照旧加强工具要求重新生成（行为不变）
+// 对外说明只在结束原因是已知名称时写出它，解码器保留的未知名称（可能含中转禁用词）不写；普通请求照旧加强工具要求重新生成（行为不变）
 func TestRescueRequiredToolBlocked(t *testing.T) {
 	model, defaults := rescueModel()
 	model.Capabilities["function_declarations"] = true
 	called := longStream(longToolFrame(guardFunction), longFinishFrame(1, "", 10, 5, 15))
 	for _, test := range []struct {
-		name, frame, blocked string
+		name, frame, blocked, public string
 	}{
-		{name: "safety", frame: longFinishFrame(3, "", 10, 5, 15), blocked: "safety"},
-		{name: "language", frame: longFinishFrame(6, "", 10, 5, 15), blocked: "language"},
-		{name: "escalation", frame: namedFinishFrame("ESCALATION"), blocked: "escalation"},
-		{name: "provider_20", frame: longFinishFrame(20, "", 10, 5, 15), blocked: "provider_20"},
-		{name: "读不出", frame: `[[[null,{"x":1}]],null,[10,5,15]]`, blocked: "unspecified"},
+		{name: "safety", frame: longFinishFrame(3, "", 10, 5, 15), blocked: "safety", public: "The model stopped (safety) without calling any of the required tools (Kei_Workflow, Kei_Search)."},
+		{name: "language", frame: longFinishFrame(6, "", 10, 5, 15), blocked: "language", public: "The model stopped (language) without calling any of the required tools (Kei_Workflow, Kei_Search)."},
+		{name: "escalation", frame: namedFinishFrame("ESCALATION"), blocked: "escalation", public: "The model stopped without calling any of the required tools (Kei_Workflow, Kei_Search)."},
+		{name: "billing_hold", frame: namedFinishFrame("BILLING_HOLD"), blocked: "billing_hold", public: "The model stopped without calling any of the required tools (Kei_Workflow, Kei_Search)."},
+		{name: "provider_20", frame: longFinishFrame(20, "", 10, 5, 15), blocked: "provider_20", public: "The model stopped (provider_20) without calling any of the required tools (Kei_Workflow, Kei_Search)."},
+		{name: "读不出", frame: `[[[null,{"x":1}]],null,[10,5,15]]`, blocked: "unspecified", public: "The model stopped (unspecified) without calling any of the required tools (Kei_Workflow, Kei_Search)."},
 	} {
 		for _, long := range []bool{true, false} {
 			t.Run(fmt.Sprintf("%s/long=%v", test.name, long), func(t *testing.T) {
@@ -1466,6 +1490,9 @@ func TestRescueRequiredToolBlocked(t *testing.T) {
 				case long || test.blocked == "safety":
 					if len(calls) != 1 || budget.Used() != 0 || summary.tools != 0 || !blocked {
 						t.Fatalf("应按明确拦截结束、不重来：调用=%d 重新生成=%d 汇总=%+v 违约=%+v", len(calls), budget.Used(), summary, violation)
+					}
+					if public := violation.PublicMessage(); public != test.public {
+						t.Fatalf("对外说明 = %q，期望 %q", public, test.public)
 					}
 				case len(calls) != 2 || budget.Used() != 1 || summary.tools != 1:
 					t.Fatalf("普通请求应照旧重新生成：调用=%d 重新生成=%d 汇总=%+v", len(calls), budget.Used(), summary)
@@ -1531,7 +1558,7 @@ func TestRescueMalformedResponse(t *testing.T) {
 	if finish := rescueFinish(events); len(calls) != 2 || finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonMalformedResponse {
 		t.Fatalf("完成帧之后流尾 500：调用=%d 结束=%+v", len(calls), finish)
 	}
-	if result := rescueResult(progress); result.Recovery != "partial:malformed_response,malformed_response" {
+	if result := rescueResult(progress); result.Recovery != "partial:malformed_response,malformed_response;same_cause" {
 		t.Fatalf("完成帧之后流尾 500：结果 = %+v", result)
 	}
 	// 交出前已因它重新生成过：交出后再出现视为再次出现
@@ -1541,6 +1568,96 @@ func TestRescueMalformedResponse(t *testing.T) {
 	events, calls, _ = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), request)
 	if finish := rescueFinish(events); len(calls) != 2 || finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonMalformedResponse {
 		t.Fatalf("交出前重新生成过：调用=%d 结束=%+v", len(calls), finish)
+	}
+}
+
+// TestRescueMalformedAcrossModelFallback 判定表第 7a 行与 3.14.2：“交出前已因 MALFORMED_RESPONSE 重新生成过”记在请求级的同因护栏上，
+// 额度用完改用其他模型（MODEL_FALLBACKS 按目标模型重新调用 generateForModel，重新生成次数每次运行各建一份）时不丢：源模型交出前因它
+// 重新生成、重新生成那次 429；改用的模型交出正文后又以它结束，视为再次出现，不续写（0 轮）
+func TestRescueMalformedAcrossModelFallback(t *testing.T) {
+	model, defaults := rescueModel()
+	malformed := longFinishFrame(19, "", 10, 5, 15)
+	ctx := ContextWithSameCauseGuard(variantContext(context.Background()), NewSameCauseGuard())
+	// 源模型那次运行：第一次 MALFORMED_RESPONSE（还没交出）→ 同账号重新生成 → 流尾 429（额度用完，交给 app 层换号或改用模型）
+	source := &longUpstream{streams: []string{longStream(malformed), regenStream(`[8,"Resource has been exhausted"]`)}}
+	events, calls, _ := rescueRunRequest(t, longClient(t, source, model, defaults), source, ContextWithRegenerationBudget(ctx, NewRegenerationBudget()), rescueRequest(model.ID))
+	if summary := summarizeLong(events); len(calls) != 2 || len(summary.errs) != 1 || summary.text != "" {
+		t.Fatalf("源模型：调用=%d 汇总=%+v", len(calls), summary)
+	}
+	// 改用的模型那次运行：新的重新生成次数、同一份同因护栏
+	target := &longUpstream{streams: []string{
+		longStream(usageTextFrame("第一段正文", 10, 5), malformed), longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
+	}}
+	events, calls, progress := rescueRunRequest(t, longClient(t, target, model, defaults), target, ContextWithRegenerationBudget(ctx, NewRegenerationBudget()), rescueRequest(model.ID))
+	if finish := rescueFinish(events); len(calls) != 1 || finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonMalformedResponse {
+		t.Fatalf("改用的模型：调用=%d 结束=%+v", len(calls), finish)
+	}
+	if result := rescueResult(progress); result.Stop != "malformed_response 已续写过一次" || result.Recovery != "partial:malformed_response;same_cause" {
+		t.Fatalf("改用的模型：结果 = %+v", result)
+	}
+}
+
+// TestRescueRunWithoutSameCauseGuard 续写循环没有拿到请求的同因护栏状态时自己建一份：每请求 1 轮的各类上限（含 MALFORMED_RESPONSE 交出后
+// 续写最多 1 轮这条安全边界）照常拦住，不因少传了状态放行
+func TestRescueRunWithoutSameCauseGuard(t *testing.T) {
+	for name, rounds := range map[string]*longOutputRounds{"没有 rounds": nil, "rounds 没带状态": {antiTruncation: true}} {
+		run := newRescueRun(rescueRequest("rescue-test"), rounds)
+		for _, verdict := range []roundVerdict{
+			{action: actionRescue, kind: rescueMalformed, trigger: "malformed_response"},
+			{action: actionRescue, kind: rescueAbnormal, trigger: "malformed", reason: "unexpected_tool_call"},
+			{action: actionRescue, kind: rescueAbnormal, trigger: "other", reason: "other"},
+			{action: actionRescue, kind: rescueThought, trigger: "thought_only"},
+		} {
+			if stop := run.sameCause(verdict); stop != "" {
+				t.Fatalf("%s：第一次 %v 应放行，得到 %q", name, verdict.kind, stop)
+			}
+			run.take(verdict)
+			if stop := run.sameCause(verdict); stop == "" {
+				t.Fatalf("%s：%v/%s 已发过一轮，第二次应拦住", name, verdict.kind, verdict.trigger)
+			}
+		}
+	}
+}
+
+// TestSameCauseClass 中断记录“同因连续”的类别与计数：工具类结束原因与幽灵调用为工具类，上游真实给出的 other/unspecified（读不出、补成的
+// unspecified 不算）、malformed_response、同一类断流（流尾 5xx 不分状态码）、浏览器无回应各为一类，其他结束为空；空类别把连续计数清零
+func TestSameCauseClass(t *testing.T) {
+	for _, test := range []struct {
+		segment interruptSegment
+		class   string
+	}{
+		{interruptSegment{cause: "unexpected_tool_call", code: 12}, sameCauseTool},
+		{interruptSegment{cause: "malformed_function_call", code: 10}, sameCauseTool},
+		{interruptSegment{cause: "stop", code: 1, ghost: "google_search", functionParts: 1}, sameCauseTool},
+		{interruptSegment{cause: "other", code: 5}, sameCauseOther},
+		{interruptSegment{cause: "unspecified", code: 0}, sameCauseOther},
+		{interruptSegment{cause: "unspecified", code: -1}, ""},
+		{interruptSegment{cause: "malformed_response", code: 19}, sameCauseMalformed},
+		{interruptSegment{cause: "browser_stall", code: -1}, sameCauseStall},
+		{interruptSegment{cause: "no_finish_frame", code: -1}, "break:no_finish_frame"},
+		{interruptSegment{cause: "trailer_5xx:500", code: -1}, "break:trailer_5xx"},
+		{interruptSegment{cause: "trailer_5xx:503", code: -1}, "break:trailer_5xx"},
+		{interruptSegment{cause: "trailer_504", code: -1}, ""},
+		{interruptSegment{cause: "safety", code: 3, ghost: "google_search"}, ""},
+		{interruptSegment{cause: "stop", code: 1, textBytes: 10}, ""},
+		{interruptSegment{cause: "max_tokens", code: 2, textBytes: 10}, ""},
+		{interruptSegment{cause: "idle", code: -1}, ""},
+		{interruptSegment{cause: "policy_frame", code: -1}, ""},
+	} {
+		if class := test.segment.sameCauseClass(); class != test.class {
+			t.Fatalf("%s(%d) ghost=%q：类别 = %q，期望 %q", test.segment.cause, test.segment.code, test.segment.ghost, class, test.class)
+		}
+	}
+	guard := NewSameCauseGuard()
+	var streaks []int
+	for _, class := range []string{sameCauseTool, sameCauseTool, sameCauseOther, "", sameCauseOther, sameCauseOther, sameCauseOther} {
+		streaks = append(streaks, guard.noteStreak(class))
+	}
+	if want := []int{1, 2, 1, 0, 1, 2, 3}; !slices.Equal(streaks, want) {
+		t.Fatalf("连续次数 = %v，期望 %v", streaks, want)
+	}
+	if (*SameCauseGuard)(nil).noteStreak(sameCauseTool) != 0 {
+		t.Fatal("没有状态时不计")
 	}
 }
 

@@ -178,7 +178,9 @@ func regenerationTestBudget(ctx context.Context) (context.Context, *Regeneration
 }
 
 // TestLongOutputRegenerationKeepsOfficialPlan 官网续写的第一轮还没交出任何事件就以函数调用格式错误结束时照常重新生成（换随机后缀）：
-// 重发的第一轮仍按续写计划编码（generation config field 46 为 1、省略根 field 11，末尾的 null 不发、根数组到 field 5 为止），之后照常续写；合并用量只含交出的这几轮
+// 重发的第一轮仍按续写计划编码（generation config field 46 为 1、省略根 field 11，末尾的 null 不发、根数组到 field 5 为止；没开工具的请求
+// 以工具类原因结束，抗截断范围内这次重新生成另在系统指令末尾加工具说明，根数组到 field 6），之后照常续写（官网续写的延长轮复制原请求，
+// 工具说明随之保留）；合并用量只含交出的这几轮
 // （被放弃那次的 777 不并进来），重新生成只占一次次数，续写轮数不占重新生成次数；被放弃那次不报告“第 1 轮结束”，
 // 进度只有交出的三轮（从重新生成的那次算起第 1 轮）
 func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
@@ -198,9 +200,16 @@ func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
 	}
 	for index, call := range calls[:2] {
 		config := wireConfig(t, call.body)
-		if len(config) != 46 || config[45] != float64(1) || len(call.body) != 5 {
+		if len(config) != 46 || config[45] != float64(1) || len(call.body) != 5+index {
 			t.Fatalf("第 %d 次发送（重新生成前后的第一轮）应按官网续写编码: config=%v body=%v", index+1, config, call.body)
 		}
+	}
+	hint := toolUnavailableHint + "\n" + toolUnavailableAnswerHint
+	if system := fmt.Sprint(calls[1].body[5]); !strings.Contains(system, hint) || calls[1].request.System != "" {
+		t.Fatalf("重新生成应在系统指令（只在线格式）末尾加工具说明: %s", system)
+	}
+	if fmt.Sprint(calls[2].body[5]) != fmt.Sprint(calls[1].body[5]) {
+		t.Fatalf("官网续写的延长轮应复制原请求（含工具说明）: %v", calls[2].body[5])
 	}
 	last := func(request GenerateRequest) string {
 		parts := request.Contents[len(request.Contents)-1].Parts
@@ -228,6 +237,7 @@ func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
 // 或没有内容但以其他原因结束时照常报告
 func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 	malformed := `[[[null,10,null,"Malformed function call"]],null,[5,0,5]]`
+	malformedResponse := `[[[null,19]],null,[5,0,5]]`
 	stop := longFinishFrame(1, "", 10, 5, 15)
 	for _, test := range []struct {
 		name    string
@@ -241,8 +251,13 @@ func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 		note   string
 	}{
 		{
-			name: "没有可换的输入不重新生成", streams: []string{longStream(malformed)},
-			calls: 1, finish: "malformed_function_call", note: "不因结束原因重新生成",
+			name: "没有可换的输入不重新生成", streams: []string{longStream(malformedResponse)},
+			calls: 1, finish: "malformed_response", note: "不因结束原因重新生成",
+		},
+		{
+			// 没开工具的请求以工具类原因结束：加工具说明后输入已经变了，没有随机后缀也重新生成 1 次；加了说明仍是工具类原因就不发第 2 次
+			name: "工具类原因加工具说明重新生成", streams: []string{longStream(malformed), longStream(malformed), longStream(longTextFrame("不应发出", false), stop)},
+			calls: 2, finish: "malformed_function_call", note: "已加工具说明重新生成后仍是 malformed_function_call，同因重复，不再重新生成",
 		},
 		{
 			name: "重新生成后按新结果报告", streams: []string{longStream(malformed), longStream(longTextFrame("正文", false), stop)}, variant: true,

@@ -87,7 +87,7 @@ func trailingNullCases() []trailingNullCase {
 			case plan.official:
 				request = plan.officialRound(request, round, fmt.Sprintf("tok-%d", round))
 			default:
-				request = plan.simulatedRound(first, "已经写出的正文", plan.roundLimit)
+				request = plan.simulatedRound(first, []Part{{Text: "已经写出的正文"}}, plan.roundLimit)
 				// 续写提示已由抗截断换成 ContinuationPrompt（见 prefill.go）：这里比较的是末尾 null 的处理，换回改前的提示再与改前的请求体比
 				if contents := request.Contents; len(contents) > 0 && contents[len(contents)-1].Parts[0].Text == ContinuationPrompt {
 					contents[len(contents)-1].Parts = []Part{{Text: PrefillContinuationPrompt}}

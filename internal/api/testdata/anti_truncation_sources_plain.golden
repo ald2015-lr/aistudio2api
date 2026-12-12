@@ -1,0 +1,279 @@
+=== 累积的来源 chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"annotations":[{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}},{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}},{"type":"url_citation","url_citation":{"end_index":12,"start_index":6,"title":"来源1","url":"https://example.com/b"}}],"content":"第一段，第二段。","role":"assistant"}}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":22,"completion_tokens_details":{"reasoning_tokens":0},"prompt_tokens":11,"total_tokens":33}}
+
+=== 累积的来源 chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"annotations":[{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}},{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}},{"type":"url_citation","url_citation":{"end_index":12,"start_index":6,"title":"来源1","url":"https://example.com/b"}}]},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":22,"completion_tokens_details":{"reasoning_tokens":0},"prompt_tokens":11,"total_tokens":33}}
+
+data: [DONE]
+
+
+=== 累积的来源 anthropic OK
+{"content":[{"type":"server_tool_use","id":"srvtoolu_<ID>","name":"web_search","input":{"query":"q1"}},{"type":"web_search_tool_result","tool_use_id":"srvtoolu_<ID>","content":[{"type":"web_search_result","url":"https://example.com/a","title":"来源0","encrypted_content":"<E>","page_age":null},{"type":"web_search_result","url":"https://example.com/b","title":"来源1","encrypted_content":"<E>","page_age":null}]},{"type":"server_tool_use","id":"srvtoolu_<ID>","name":"web_search","input":{"query":"q2"}},{"type":"web_search_tool_result","tool_use_id":"srvtoolu_<ID>","content":[{"type":"web_search_result","url":"https://example.com/a","title":"来源0","encrypted_content":"<E>","page_age":null},{"type":"web_search_result","url":"https://example.com/b","title":"来源1","encrypted_content":"<E>","page_age":null}]},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":22,"server_tool_use":{"web_fetch_requests":0,"web_search_requests":2}}}
+
+=== 累积的来源 anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"type":"server_tool_use","id":"srvtoolu_<ID>","name":"web_search","input":{"query":"q1"}},"index":1,"type":"content_block_start"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_<ID>","content":[{"type":"web_search_result","url":"https://example.com/a","title":"来源0","encrypted_content":"<E>","page_age":null},{"type":"web_search_result","url":"https://example.com/b","title":"来源1","encrypted_content":"<E>","page_age":null}]},"index":2,"type":"content_block_start"}
+
+event: content_block_stop
+data: {"index":2,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"type":"server_tool_use","id":"srvtoolu_<ID>","name":"web_search","input":{"query":"q2"}},"index":3,"type":"content_block_start"}
+
+event: content_block_stop
+data: {"index":3,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_<ID>","content":[{"type":"web_search_result","url":"https://example.com/a","title":"来源0","encrypted_content":"<E>","page_age":null},{"type":"web_search_result","url":"https://example.com/b","title":"来源1","encrypted_content":"<E>","page_age":null}]},"index":4,"type":"content_block_start"}
+
+event: content_block_stop
+data: {"index":4,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":22,"server_tool_use":{"web_fetch_requests":0,"web_search_requests":2}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== 累积的来源 responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"content":[{"annotations":[{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":12,"start_index":6,"title":"来源1","type":"url_citation","url":"https://example.com/b"}],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":22,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":33}}
+
+=== 累积的来源 responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":3,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":0,"sequence_number":4,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":0,"sequence_number":5,"type":"response.output_text.delta"}
+
+event: response.output_text.annotation.added
+data: {"annotation":{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},"annotation_index":0,"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"sequence_number":6,"type":"response.output_text.annotation.added"}
+
+event: response.output_text.annotation.added
+data: {"annotation":{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},"annotation_index":1,"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"sequence_number":7,"type":"response.output_text.annotation.added"}
+
+event: response.output_text.annotation.added
+data: {"annotation":{"end_index":12,"start_index":6,"title":"来源1","type":"url_citation","url":"https://example.com/b"},"annotation_index":2,"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"sequence_number":8,"type":"response.output_text.annotation.added"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":0,"sequence_number":9,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"part":{"annotations":[{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":12,"start_index":6,"title":"来源1","type":"url_citation","url":"https://example.com/b"}],"text":"第一段，第二段。","type":"output_text"},"sequence_number":10,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":12,"start_index":6,"title":"来源1","type":"url_citation","url":"https://example.com/b"}],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"content":[{"annotations":[{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":12,"start_index":6,"title":"来源1","type":"url_citation","url":"https://example.com/b"}],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":22,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":33}},"sequence_number":12,"type":"response.completed"}
+
+
+=== 累积的来源 gemini OK
+{"candidates":[{"content":{"parts":[{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"STOP","groundingMetadata":{"groundingChunks":[{"web":{"title":"来源0","uri":"https://example.com/a"}},{"web":{"title":"来源1","uri":"https://example.com/b"}}],"groundingSupports":[{"groundingChunkIndices":[0],"segment":{"endIndex":6,"partIndex":0,"startIndex":0,"text":""}},{"groundingChunkIndices":[1],"segment":{"endIndex":12,"partIndex":0,"startIndex":6,"text":""}}],"searchEntryPoint":{"renderedContent":"\u003cp\u003e入口\u003c/p\u003e"},"webSearchQueries":["q1","q2"]},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":0,"toolUsePromptTokenCount":0,"totalTokenCount":33}}
+
+=== 累积的来源 gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"title":"来源0","uri":"https://example.com/a"}}],"groundingSupports":[{"groundingChunkIndices":[0],"segment":{"endIndex":6,"partIndex":0,"startIndex":0,"text":""}}],"webSearchQueries":["q1"]},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"title":"来源0","uri":"https://example.com/a"}},{"web":{"title":"来源1","uri":"https://example.com/b"}}],"groundingSupports":[{"groundingChunkIndices":[0],"segment":{"endIndex":6,"partIndex":0,"startIndex":0,"text":""}},{"groundingChunkIndices":[1],"segment":{"endIndex":12,"partIndex":0,"startIndex":6,"text":""}}],"searchEntryPoint":{"renderedContent":"\u003cp\u003e入口\u003c/p\u003e"},"webSearchQueries":["q1","q2"]},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"STOP","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":0,"toolUsePromptTokenCount":0,"totalTokenCount":33}}
+
+
+=== 累积的来源 interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":0,"total_tokens":33,"total_tool_use_tokens":0}}
+
+=== 累积的来源 interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":0}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":0,"total_tokens":33,"total_tool_use_tokens":0}}}
+
+
+=== 来源与引用 chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"annotations":[{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}},{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}},{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}}],"content":"第一段。","role":"assistant"}}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":22,"completion_tokens_details":{"reasoning_tokens":0},"prompt_tokens":11,"total_tokens":33}}
+
+=== 来源与引用 chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"annotations":[{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}},{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}},{"type":"url_citation","url_citation":{"end_index":6,"start_index":0,"title":"来源0","url":"https://example.com/a"}}]},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":22,"completion_tokens_details":{"reasoning_tokens":0},"prompt_tokens":11,"total_tokens":33}}
+
+data: [DONE]
+
+
+=== 来源与引用 anthropic OK
+{"content":[{"type":"server_tool_use","id":"srvtoolu_<ID>","name":"web_search","input":{"query":"q1"}},{"type":"web_search_tool_result","tool_use_id":"srvtoolu_<ID>","content":[{"type":"web_search_result","url":"https://example.com/a","title":"来源0","encrypted_content":"<E>","page_age":null}]},{"type":"text","text":"第一段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":22,"server_tool_use":{"web_fetch_requests":0,"web_search_requests":1}}}
+
+=== 来源与引用 anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段。","type":"text_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"type":"server_tool_use","id":"srvtoolu_<ID>","name":"web_search","input":{"query":"q1"}},"index":1,"type":"content_block_start"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_<ID>","content":[{"type":"web_search_result","url":"https://example.com/a","title":"来源0","encrypted_content":"<E>","page_age":null}]},"index":2,"type":"content_block_start"}
+
+event: content_block_stop
+data: {"index":2,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":22,"server_tool_use":{"web_fetch_requests":0,"web_search_requests":1}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== 来源与引用 responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"content":[{"annotations":[{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"}],"text":"第一段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段。","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":22,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":33}}
+
+=== 来源与引用 responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":3,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":0,"sequence_number":4,"type":"response.output_text.delta"}
+
+event: response.output_text.annotation.added
+data: {"annotation":{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},"annotation_index":0,"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"sequence_number":5,"type":"response.output_text.annotation.added"}
+
+event: response.output_text.annotation.added
+data: {"annotation":{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},"annotation_index":1,"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"sequence_number":6,"type":"response.output_text.annotation.added"}
+
+event: response.output_text.annotation.added
+data: {"annotation":{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},"annotation_index":2,"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"sequence_number":7,"type":"response.output_text.annotation.added"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":0,"sequence_number":8,"text":"第一段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":0,"part":{"annotations":[{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"}],"text":"第一段。","type":"output_text"},"sequence_number":9,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"}],"text":"第一段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":0,"sequence_number":10,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"content":[{"annotations":[{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"},{"end_index":6,"start_index":0,"title":"来源0","type":"url_citation","url":"https://example.com/a"}],"text":"第一段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段。","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":22,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":33}},"sequence_number":11,"type":"response.completed"}
+
+
+=== 来源与引用 gemini OK
+{"candidates":[{"content":{"parts":[{"text":"第一段。"}],"role":"model"},"finishReason":"STOP","groundingMetadata":{"groundingChunks":[{"web":{"title":"来源0","uri":"https://example.com/a"}}],"groundingSupports":[{"groundingChunkIndices":[0],"segment":{"endIndex":6,"partIndex":0,"startIndex":0,"text":""}}],"webSearchQueries":["q1"]},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":0,"toolUsePromptTokenCount":0,"totalTokenCount":33}}
+
+=== 来源与引用 gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"第一段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"groundingMetadata":{"groundingChunks":[{"web":{"title":"来源0","uri":"https://example.com/a"}}],"groundingSupports":[{"groundingChunkIndices":[0],"segment":{"endIndex":6,"partIndex":0,"startIndex":0,"text":""}}],"webSearchQueries":["q1"]},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"citationMetadata":{"citationSources":[{"endIndex":6,"startIndex":0,"title":"来源0","uri":"https://example.com/a"}]},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"citationMetadata":{"citationSources":[{"endIndex":6,"startIndex":0,"title":"来源0","uri":"https://example.com/a"}]},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"STOP","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":0,"toolUsePromptTokenCount":0,"totalTokenCount":33}}
+
+
+=== 来源与引用 interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"content":[{"text":"第一段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":0,"total_tokens":33,"total_tool_use_tokens":0}}
+
+=== 来源与引用 interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段。","type":"text"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":0,"total_tokens":33,"total_tool_use_tokens":0}}}
+
+

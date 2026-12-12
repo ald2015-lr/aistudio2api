@@ -143,6 +143,12 @@ type interruptSegment struct {
 	ghost         string
 	// executed 为有代码执行片段，media 为有媒体输出
 	executed, media bool
+	// hint 为这次发送加了抗截断的工具说明（类型，见 toolHintKind），没有时为空
+	hint string
+	// sameClass 为抗截断范围内这次生成的同因类别（见 sameCauseClass；范围外恒为空），streak 为写下一步时这一类连续出现的次数
+	// （同因护栏按发生顺序计，交出前的各次发送与交出后的各轮都算），只写进“中断记录”日志行，不进序列化结果
+	sameClass string
+	streak    int
 	// shapeSeen 为这次生成有带内容（有正文）的帧，shapeAnomalous 为最后一个带内容的帧形态异常，shapeSummary 为它的形态摘要
 	shapeSeen, shapeAnomalous bool
 	shapeSummary              string
@@ -180,6 +186,9 @@ func (segment *interruptSegment) encode(sequence int) string {
 	}
 	if segment.executed {
 		fields = append(fields, "code")
+	}
+	if segment.hint != "" {
+		fields = append(fields, "hint")
 	}
 	if segment.shapeAnomalous {
 		fields = append(fields, "shape")
@@ -257,6 +266,7 @@ func (segment *interruptSegment) causeLabel() string {
 // logLine 返回“中断记录”日志行（WARN）。例：
 // "中断记录 | 第 1 次 | 阶段=首轮 | 原因=unexpected_tool_call(12) | 已交出=否 | 本次正文=0 字节 | 本次思考=812 字节 | 工具调用片段=无 |
 // 函数调用 Part=0 | 帧形态=正常 | 请求标志=no_tools,ask_search | 耗时=9.2s | 下一步=同账号重新生成（输入=已换随机后缀）"。
+// 抗截断范围内这次加了工具说明时带“说明=<类型>”，同一类原因连续出现 2 次起带“同因连续=N”（范围外两项都不写）。
 // 读流中断时末尾另附“断流前最后一帧”的形态摘要；不含正文、思考、提示词与错误原文
 func (segment *interruptSegment) logLine(sequence int, flags string, next string) string {
 	delivered := "否"
@@ -274,6 +284,12 @@ func (segment *interruptSegment) logLine(sequence int, flags string, next string
 	}
 	if segment.ghost != "" {
 		fields = append(fields, "未声明的函数调用="+segment.ghost)
+	}
+	if segment.hint != "" {
+		fields = append(fields, "说明="+segment.hint)
+	}
+	if segment.streak >= 2 {
+		fields = append(fields, fmt.Sprintf("同因连续=%d", segment.streak))
 	}
 	shape := "无"
 	switch {
@@ -458,7 +474,9 @@ type generationTap struct {
 	functionParts           int
 	ghost                   string
 	executed, media         bool
-	finish                  *Event
+	// hint 为这次发送加了抗截断的工具说明（类型），没有时为空
+	hint   string
+	finish *Event
 }
 
 // observe 记下一个事件
@@ -546,13 +564,13 @@ func newGenerationTrail(ctx context.Context, rounds *longOutputRounds) *generati
 	return &generationTrail{record: interruptRecordFrom(ctx), rounds: rounds}
 }
 
-// begin 开始记一次上游生成：request 为发往上游的请求（判断函数是否声明），started 为这次发送的开始时刻；stage 为 long- 续写后续轮次的阶段
+// begin 开始记一次上游生成：request 为发往上游的请求（判断函数是否声明、是否加了工具说明），started 为这次发送的开始时刻；stage 为 long- 续写后续轮次的阶段
 // （e 延长轮、r 救援轮），为 0 时按本次 Generate 的发送次数取首轮（f）或重发（g）
 func (trail *generationTrail) begin(request GenerateRequest, started time.Time, stage byte) *generationTap {
 	if trail == nil {
 		return nil
 	}
-	tap := &generationTap{started: started, stage: stage}
+	tap := &generationTap{started: started, stage: stage, hint: toolHintKind(request.toolHint)}
 	if stage == 0 {
 		tap.stage = 'f'
 		if trail.sends > 0 {
@@ -586,13 +604,16 @@ func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decod
 	segment := interruptSegment{
 		stage: tap.stage, cause: cause, code: code, delivered: delivered,
 		textBytes: tap.textBytes, thoughtBytes: tap.thoughtBytes, functions: tap.functions, functionParts: tap.functionParts,
-		ghost: tap.ghost, executed: tap.executed, media: tap.media, elapsed: time.Since(tap.started),
+		ghost: tap.ghost, executed: tap.executed, media: tap.media, hint: tap.hint, elapsed: time.Since(tap.started),
 	}
 	if tap.finish != nil {
 		segment.call = finishCallName(tap.finish.FinishMessage)
 	}
 	if decoder != nil && decoder.shape.seen() {
 		segment.shapeSeen, segment.shapeAnomalous, segment.shapeSummary = true, decoder.shape.anomalous(), decoder.shape.summary()
+	}
+	if trail.antiTruncation() {
+		segment.sameClass = segment.sameCauseClass()
 	}
 	if _, isBreak := breakCauses[cause]; !isBreak && segment.shapeAnomalous {
 		ReportRequestInfo(ctx, "帧形态异常 | 阶段="+segment.stageLabel()+" | 本轮结束="+segment.causeLabel()+" | "+segment.shapeSummary)
@@ -611,13 +632,51 @@ func (trail *generationTrail) breakShape() string {
 	return trail.pending.shapeSummary
 }
 
-// settle 写下还没写下一步的那一段的下一步：它算中断、又记进了中断记录时写一行“中断记录”（WARN）。没有待定的段时什么也不做
+// antiTruncation 判断本次 Generate 在抗截断范围内（建出了续写计划）
+func (trail *generationTrail) antiTruncation() bool {
+	return trail != nil && trail.rounds != nil && trail.rounds.antiTruncation
+}
+
+// markSameCauseTool 把还没写下一步的那一段的同因类别改为工具类：结束原因不是工具类、但这一段有想调工具的迹象时（续写循环在每段结束时、
+// 交出前的重新生成判为工具类原因时，只按这一段本身判断，见 toolHintFor）。范围外或没有待定的段时什么也不做
+func (trail *generationTrail) markSameCauseTool() {
+	if trail.antiTruncation() && trail.pending != nil {
+		trail.pending.sameClass = sameCauseTool
+	}
+}
+
+// sameCauseClass 返回这一段的同因类别（“中断记录”日志行的“同因连续”）：工具类结束原因与幽灵调用为工具类，上游真实给出的
+// other/unspecified、malformed_response 各为一类，断流按 breakKind 分类（流尾 5xx 不分状态码），浏览器无回应单独一类；其他结束
+// （正常结束、写到上限、明确拦截、读不出的结束原因、期限到期等）为空，连续计数从头算
+func (segment *interruptSegment) sameCauseClass() string {
+	switch cause := segment.cause; {
+	case toolFinishReason(cause):
+		return sameCauseTool
+	case (cause == "other" || cause == "unspecified") && segment.code >= 0:
+		return sameCauseOther
+	case cause == "malformed_response":
+		return sameCauseMalformed
+	case cause == "browser_stall":
+		return sameCauseStall
+	case breakKind(cause) != "":
+		return "break:" + breakKind(cause)
+	case segment.ghost != "" && normalEndings[cause]:
+		return sameCauseTool
+	}
+	return ""
+}
+
+// settle 写下还没写下一步的那一段的下一步：它算中断、又记进了中断记录时写一行“中断记录”（WARN）。抗截断范围内先按发生顺序把这一段的
+// 同因类别记进请求的同因护栏（日志行的“同因连续”）。没有待定的段时什么也不做
 func (trail *generationTrail) settle(ctx context.Context, next string) {
 	if trail == nil || trail.pending == nil {
 		return
 	}
 	segment, sequence := trail.pending, trail.sequence
 	trail.pending, trail.sequence = nil, 0
+	if trail.antiTruncation() {
+		segment.streak = trail.rounds.same.noteStreak(segment.sameClass)
+	}
 	if sequence > 0 && segment.interrupted() {
 		ReportRequestNote(ctx, segment.logLine(sequence, trail.record.requestFlags(), next))
 	}

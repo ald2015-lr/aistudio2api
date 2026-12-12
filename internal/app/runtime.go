@@ -5500,6 +5500,9 @@ func (service *trackedService) generateWithRetry(
 	requestCtx = aistudio.ContextWithInterruptRecord(requestCtx, aistudio.NewInterruptRecord(flags, func(text string) {
 		api.SetAccessLogInterrupts(accessCtx, text)
 	}))
+	// 抗截断的同因护栏（同样的原因反复出现就停、是否加过工具说明，见 aistudio/same_cause.go）每个请求一份，在这里建：generateForModel
+	// 每次运行（MODEL_FALLBACKS 改用的目标模型等）都会再进一次，放在那里会各自从头计。只有抗截断范围内的请求读写它，普通请求不受影响
+	requestCtx = aistudio.ContextWithSameCauseGuard(requestCtx, aistudio.NewSameCauseGuard())
 	// ABNORMAL_FINISH_ERROR 每个请求开始时读一次（保存后下一个请求立即按新值），Gemini 原生接口保留结束原因（见 abnormal_finish.go）
 	if diag != nil {
 		diag.abnormalFinish = service.abnormalFinishError.Load() && !request.KeepAbnormalFinish
