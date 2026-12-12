@@ -60,6 +60,11 @@ type generationResult struct {
 	stopSequence  string
 	providerModel string
 	finished      bool
+	// providerReason 为结束事件带的真实原因（aistudio.Event.ProviderReason）：只在抗截断救不回、按 max_tokens 体面结束时有，
+	// 各格式写进 provider_finish_reason（Gemini 写 finishMessage），见 docs/anti-truncation.md 3.15
+	providerReason string
+	// promptBlocked 为结束事件带 aistudio.Event.PromptBlocked（long- 救援轮的请求被拦截，结束原因为 prompt_<原因>），见 promptBlockedReason
+	promptBlocked bool
 }
 
 func (result *generationResult) apply(event aistudio.Event) error {
@@ -126,6 +131,8 @@ func (result *generationResult) apply(event aistudio.Event) error {
 		}
 	case aistudio.EventFinish:
 		result.finishReason = event.FinishReason
+		result.providerReason = event.ProviderReason
+		result.promptBlocked = event.PromptBlocked
 		result.stopSequence = event.StopSequence
 		result.finished = true
 	}
@@ -435,18 +442,39 @@ func providerFinishReason(reason string) string {
 	}
 }
 
+// finishProviderReason 返回写进 provider_finish_reason 的原因：抗截断救不回、按 max_tokens 体面结束时为结束事件带的真实原因
+// （interrupted、other、unspecified、malformed_function_call、unexpected_tool_call、malformed_response、too_many_tool_calls、
+// missing_thought_signature、policy_frame，docs/anti-truncation.md 3.15），让客户端与中转分得出“写到上限”与“没写完”；
+// 其他结束照旧按结束原因（标准原因为空），普通请求的输出不变
+func (result *generationResult) finishProviderReason() string {
+	if reason := strings.ToLower(strings.TrimSpace(result.providerReason)); reason != "" {
+		return reason
+	}
+	return providerFinishReason(result.finishReason)
+}
+
+// promptBlockedReason 返回 long- 救援轮的请求被 promptFeedback 拦截时的拦截原因（抗截断判定表第 17 行：结束原因为 prompt_<原因>，去掉标记）。
+// 只认结束事件带 PromptBlocked 的（promptBlocked）：上游把结束原因写成 PROMPT_<X> 这类表外名称时，解码器保留的 prompt_<x> 与这个标记
+// 同形，那是未知的非标准原因，照旧按 stop 加 provider_finish_reason 写出（Gemini 为 OTHER），普通请求的输出不变
+func promptBlockedReason(reason string, promptBlocked bool) (string, bool) {
+	if !promptBlocked {
+		return "", false
+	}
+	return strings.CutPrefix(strings.ToLower(strings.TrimSpace(reason)), "prompt_")
+}
+
 // finishFiltered 判断结束原因是否为内容拦截（安全、版权背诵、屏蔽词、违禁内容、个人敏感信息、图片安全；long- 救援轮的请求被
-// promptFeedback 拦截时的 prompt_<原因>）。其他非标准原因（malformed_function_call、unexpected_tool_call、other、unspecified、provider_N 等）
-// 不是拒答：原先一律映射为 content_filter / refusal，Claude Code 会显示违反使用政策，Codex 会把回复当作不完整重试
-func finishFiltered(reason string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(reason))
-	switch normalized {
+// promptFeedback 拦截时的 prompt_<原因>，见 promptBlockedReason）。其他非标准原因（malformed_function_call、unexpected_tool_call、other、
+// unspecified、provider_N 等）不是拒答：原先一律映射为 content_filter / refusal，Claude Code 会显示违反使用政策，Codex 会把回复当作不完整重试
+func finishFiltered(reason string, promptBlocked bool) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "safety", "recitation", "blocklist", "prohibited_content", "spii",
 		"image_safety", "image_prohibited_content", "image_recitation":
 		return true
 	}
-	// 救援轮的请求被拦截（抗截断判定表第 17 行，结束原因带“输入被拦截”标记）：拦截原因为 other、unspecified 等也按内容拦截，不能落到 stop
-	return strings.HasPrefix(normalized, "prompt_")
+	// 救援轮的请求被拦截：拦截原因为 other、unspecified 等也按内容拦截，不能落到 stop
+	_, blocked := promptBlockedReason(reason, promptBlocked)
+	return blocked
 }
 
 // splitFunctionResultMedia 取出工具结果中以 base64 内嵌的图片，作为真正的图片发给上游。

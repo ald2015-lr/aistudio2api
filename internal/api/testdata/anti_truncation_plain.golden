@@ -1,0 +1,1824 @@
+=== stop chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"}}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== stop chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== stop anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== stop anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== stop responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== stop responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== stop gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"STOP","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== stop gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"STOP","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== stop interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== stop interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== max_tokens chat OK
+{"choices":[{"finish_reason":"length","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"}}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== max_tokens chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"length","index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== max_tokens anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":"max_tokens","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== max_tokens anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"stop_reason":"max_tokens","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== max_tokens responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":{"reason":"max_output_tokens"},"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"incomplete","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== max_tokens responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.incomplete
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":{"reason":"max_output_tokens"},"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"incomplete","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.incomplete"}
+
+
+=== max_tokens gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"MAX_TOKENS","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== max_tokens gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"MAX_TOKENS","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== max_tokens interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"incomplete","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== max_tokens interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"incomplete","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== other chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"other"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== other chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"other"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== other anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"other","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== other anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"other","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== other responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"other","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== other responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"other","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== other gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishMessage":"Upstream note.","finishReason":"OTHER","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== other gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishMessage":"Upstream note.","finishReason":"OTHER","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== other interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== other interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== unspecified chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"unspecified"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== unspecified chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"unspecified"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== unspecified anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"unspecified","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== unspecified anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"unspecified","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== unspecified responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"unspecified","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== unspecified responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"unspecified","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== unspecified gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"FINISH_REASON_UNSPECIFIED","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== unspecified gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"FINISH_REASON_UNSPECIFIED","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== unspecified interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== unspecified interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== safety chat OK
+{"choices":[{"finish_reason":"content_filter","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"safety"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== safety chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"content_filter","index":0,"provider_finish_reason":"safety"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== safety anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"safety","role":"assistant","stop_reason":"refusal","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== safety anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"safety","stop_reason":"refusal","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== safety responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":{"reason":"content_filter"},"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"safety","reasoning":null,"status":"incomplete","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== safety responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.incomplete
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":{"reason":"content_filter"},"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"safety","reasoning":null,"status":"incomplete","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.incomplete"}
+
+
+=== safety gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"SAFETY","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== safety gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"SAFETY","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== safety interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"incomplete","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== safety interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"incomplete","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== language chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"language"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== language chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"language"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== language anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"language","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== language anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"language","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== language responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"language","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== language responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"language","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== language gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"LANGUAGE","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== language gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"LANGUAGE","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== language interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== language interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== too_many_tool_calls chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"too_many_tool_calls"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== too_many_tool_calls chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"too_many_tool_calls"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== too_many_tool_calls anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"too_many_tool_calls","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== too_many_tool_calls anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"too_many_tool_calls","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== too_many_tool_calls responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"too_many_tool_calls","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== too_many_tool_calls responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"too_many_tool_calls","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== too_many_tool_calls gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"TOO_MANY_TOOL_CALLS","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== too_many_tool_calls gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"TOO_MANY_TOOL_CALLS","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== too_many_tool_calls interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== too_many_tool_calls interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== missing_thought_signature chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"missing_thought_signature"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== missing_thought_signature chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"missing_thought_signature"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== missing_thought_signature anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"missing_thought_signature","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== missing_thought_signature anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"missing_thought_signature","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== missing_thought_signature responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"missing_thought_signature","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== missing_thought_signature responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"missing_thought_signature","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== missing_thought_signature gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishMessage":"Missing thought signature","finishReason":"MISSING_THOUGHT_SIGNATURE","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== missing_thought_signature gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishMessage":"Missing thought signature","finishReason":"MISSING_THOUGHT_SIGNATURE","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== missing_thought_signature interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== missing_thought_signature interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== malformed_response chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"malformed_response"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== malformed_response chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"malformed_response"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== malformed_response anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"malformed_response","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== malformed_response anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"malformed_response","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== malformed_response responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"malformed_response","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== malformed_response responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"malformed_response","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== malformed_response gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"MALFORMED_RESPONSE","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== malformed_response gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"MALFORMED_RESPONSE","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== malformed_response interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== malformed_response interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== provider_9 chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"provider_9"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== provider_9 chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"provider_9"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== provider_9 anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"provider_9","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== provider_9 anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"provider_9","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== provider_9 responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"provider_9","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== provider_9 responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"provider_9","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== provider_9 gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishMessage":"AI Studio finish reason 9","finishReason":"OTHER","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== provider_9 gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishMessage":"AI Studio finish reason 9","finishReason":"OTHER","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== provider_9 interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== provider_9 interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== prompt_blocked chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"prompt_blocked"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== prompt_blocked chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"prompt_blocked"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== prompt_blocked anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"prompt_blocked","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== prompt_blocked anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"prompt_blocked","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== prompt_blocked responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"prompt_blocked","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== prompt_blocked responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"prompt_blocked","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== prompt_blocked gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"OTHER","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== prompt_blocked gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"OTHER","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== prompt_blocked interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== prompt_blocked interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+
+=== prompt_safety chat OK
+{"choices":[{"finish_reason":"stop","index":0,"logprobs":null,"message":{"content":"第一段，第二段。","reasoning_content":"先想一想","role":"assistant"},"provider_finish_reason":"prompt_safety"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+=== prompt_safety chat-stream OK
+data: {"choices":[{"delta":{"content":"","role":"assistant"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"reasoning_content":"先想一想"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第一段，"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{"content":"第二段。"},"finish_reason":null,"index":0}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[{"delta":{},"finish_reason":"stop","index":0,"provider_finish_reason":"prompt_safety"}],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":null}
+
+data: {"choices":[],"created":0,"id":"chatcmpl_<ID>","model":"gemini-3.8-flash","object":"chat.completion.chunk","usage":{"completion_tokens":27,"completion_tokens_details":{"reasoning_tokens":5},"prompt_tokens":11,"total_tokens":38}}
+
+data: [DONE]
+
+
+=== prompt_safety anthropic OK
+{"content":[{"type":"thinking","thinking":"先想一想"},{"type":"text","text":"第一段，第二段。"}],"id":"msg_<ID>","model":"gemini-3.8-flash","provider_finish_reason":"prompt_safety","role":"assistant","stop_reason":"end_turn","stop_sequence":null,"type":"message","usage":{"input_tokens":11,"output_tokens":27}}
+
+=== prompt_safety anthropic-stream OK
+event: message_start
+data: {"message":{"content":[],"id":"msg_<ID>","model":"gemini-3.8-flash","role":"assistant","stop_reason":null,"stop_sequence":null,"type":"message","usage":{"input_tokens":2,"output_tokens":0}},"type":"message_start"}
+
+event: content_block_start
+data: {"content_block":{"thinking":"","type":"thinking"},"index":0,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"thinking":"先想一想","type":"thinking_delta"},"index":0,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":0,"type":"content_block_stop"}
+
+event: content_block_start
+data: {"content_block":{"text":"","type":"text"},"index":1,"type":"content_block_start"}
+
+event: content_block_delta
+data: {"delta":{"text":"第一段，","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_delta
+data: {"delta":{"text":"第二段。","type":"text_delta"},"index":1,"type":"content_block_delta"}
+
+event: content_block_stop
+data: {"index":1,"type":"content_block_stop"}
+
+event: message_delta
+data: {"delta":{"provider_finish_reason":"prompt_safety","stop_reason":"end_turn","stop_sequence":null},"type":"message_delta","usage":{"input_tokens":11,"output_tokens":27}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+
+=== prompt_safety responses OK
+{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"prompt_safety","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}}
+
+=== prompt_safety responses-stream OK
+event: response.created
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":0,"type":"response.created"}
+
+event: response.in_progress
+data: {"response":{"completed_at":null,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[],"output_text":"","parallel_tool_calls":true,"previous_response_id":null,"reasoning":null,"status":"in_progress","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":null},"sequence_number":1,"type":"response.in_progress"}
+
+event: response.output_item.added
+data: {"item":{"id":"rs_resp_<ID>","status":"in_progress","summary":[],"type":"reasoning"},"output_index":0,"sequence_number":2,"type":"response.output_item.added"}
+
+event: response.reasoning_summary_part.added
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"","type":"summary_text"},"sequence_number":3,"summary_index":0,"type":"response.reasoning_summary_part.added"}
+
+event: response.reasoning_summary_text.delta
+data: {"delta":"先想一想","item_id":"rs_resp_<ID>","output_index":0,"sequence_number":4,"summary_index":0,"type":"response.reasoning_summary_text.delta"}
+
+event: response.output_item.added
+data: {"item":{"content":[],"id":"msg_resp_<ID>","role":"assistant","status":"in_progress","type":"message"},"output_index":1,"sequence_number":5,"type":"response.output_item.added"}
+
+event: response.content_part.added
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"","type":"output_text"},"sequence_number":6,"type":"response.content_part.added"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第一段，","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":7,"type":"response.output_text.delta"}
+
+event: response.output_text.delta
+data: {"content_index":0,"delta":"第二段。","item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":8,"type":"response.output_text.delta"}
+
+event: response.reasoning_summary_text.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"sequence_number":9,"summary_index":0,"text":"先想一想","type":"response.reasoning_summary_text.done"}
+
+event: response.reasoning_summary_part.done
+data: {"item_id":"rs_resp_<ID>","output_index":0,"part":{"text":"先想一想","type":"summary_text"},"sequence_number":10,"summary_index":0,"type":"response.reasoning_summary_part.done"}
+
+event: response.output_item.done
+data: {"item":{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},"output_index":0,"sequence_number":11,"type":"response.output_item.done"}
+
+event: response.output_text.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","logprobs":[],"output_index":1,"sequence_number":12,"text":"第一段，第二段。","type":"response.output_text.done"}
+
+event: response.content_part.done
+data: {"content_index":0,"item_id":"msg_resp_<ID>","output_index":1,"part":{"annotations":[],"text":"第一段，第二段。","type":"output_text"},"sequence_number":13,"type":"response.content_part.done"}
+
+event: response.output_item.done
+data: {"item":{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"},"output_index":1,"sequence_number":14,"type":"response.output_item.done"}
+
+event: response.completed
+data: {"response":{"completed_at":0,"created_at":0,"error":null,"id":"resp_<ID>","incomplete_details":null,"instructions":null,"max_output_tokens":null,"metadata":null,"model":"gemini-3.8-flash","object":"response","output":[{"id":"rs_resp_<ID>","status":"completed","summary":[{"text":"先想一想","type":"summary_text"}],"type":"reasoning"},{"content":[{"annotations":[],"text":"第一段，第二段。","type":"output_text"}],"id":"msg_resp_<ID>","role":"assistant","status":"completed","type":"message"}],"output_text":"第一段，第二段。","parallel_tool_calls":true,"previous_response_id":null,"provider_finish_reason":"prompt_safety","reasoning":null,"status":"completed","temperature":null,"text":{"format":{"type":"text"}},"tool_choice":"auto","tools":[],"top_p":null,"truncation":"disabled","usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":0},"output_tokens":27,"output_tokens_details":{"reasoning_tokens":5},"total_tokens":38}},"sequence_number":15,"type":"response.completed"}
+
+
+=== prompt_safety gemini OK
+{"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true},{"text":"第一段，第二段。"}],"role":"model"},"finishReason":"OTHER","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+=== prompt_safety gemini-stream OK
+data: {"candidates":[{"content":{"parts":[{"text":"先想一想","thought":true}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第一段，"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"content":{"parts":[{"text":"第二段。"}],"role":"model"},"index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>"}
+
+data: {"candidates":[{"finishReason":"OTHER","index":0}],"modelVersion":"gemini-3.8-flash","responseId":"resp_<ID>","usageMetadata":{"candidatesTokenCount":22,"promptTokenCount":11,"thoughtsTokenCount":5,"toolUsePromptTokenCount":0,"totalTokenCount":38}}
+
+
+=== prompt_safety interactions OK
+{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","steps":[{"summary":[{"text":"先想一想","type":"text"}],"type":"thought"},{"content":[{"text":"第一段，第二段。","type":"text"}],"type":"model_output"}],"updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}
+
+=== prompt_safety interactions-stream OK
+event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"in_progress","updated":"<TIME>"}}
+
+event: step.start
+data: {"event_type":"step.start","index":0,"step":{"summary":[],"type":"thought"}}
+
+event: step.delta
+data: {"delta":{"content":{"text":"先想一想","type":"text"},"type":"thought_summary"},"event_type":"step.delta","index":0}
+
+event: step.stop
+data: {"event_type":"step.stop","index":0}
+
+event: step.start
+data: {"event_type":"step.start","index":1,"step":{"content":[],"type":"model_output"}}
+
+event: step.delta
+data: {"delta":{"text":"第一段，","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.delta
+data: {"delta":{"text":"第二段。","type":"text"},"event_type":"step.delta","index":1}
+
+event: step.stop
+data: {"event_type":"step.stop","index":1}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"created":"<TIME>","id":"int_<ID>","model":"gemini-3.8-flash","object":"interaction","status":"completed","updated":"<TIME>","usage":{"total_input_tokens":11,"total_output_tokens":22,"total_thought_tokens":5,"total_tokens":38,"total_tool_use_tokens":0}}}
+
+

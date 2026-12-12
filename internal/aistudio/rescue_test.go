@@ -1475,7 +1475,8 @@ func TestRescueRequiredToolBlocked(t *testing.T) {
 	}
 }
 
-// TestRescuePromptFeedback 安全必测第 4 条：救援轮被 promptFeedback 拦截：保留已写内容，按内容拦截结束（结束原因带输入被拦截标记 prompt_<原因>）
+// TestRescuePromptFeedback 安全必测第 4 条：救援轮被 promptFeedback 拦截：保留已写内容，按内容拦截结束（结束原因带输入被拦截标记 prompt_<原因>，
+// 结束事件带 PromptBlocked，协议层只认带标志的）
 func TestRescuePromptFeedback(t *testing.T) {
 	model, defaults := rescueModel()
 	for _, test := range []struct {
@@ -1487,7 +1488,7 @@ func TestRescuePromptFeedback(t *testing.T) {
 		}}
 		events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), rescueRequest(model.ID))
 		if summary, finish := summarizeLong(events), rescueFinish(events); len(calls) != 2 || len(summary.errs) != 0 || summary.text != "第一段" ||
-			finish.FinishReason != test.reason || finish.ProviderReason != "" || rescueResult(progress).Result != "blocked" {
+			finish.FinishReason != test.reason || !finish.PromptBlocked || finish.ProviderReason != "" || rescueResult(progress).Result != "blocked" {
 			t.Fatalf("%s：调用=%d 汇总=%+v 结束=%+v", test.reason, len(calls), summary, finish)
 		}
 	}

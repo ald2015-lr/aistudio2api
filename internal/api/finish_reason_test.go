@@ -14,6 +14,7 @@ import (
 func TestFinishReasonMapping(t *testing.T) {
 	for _, test := range []struct {
 		reason          string
+		promptBlocked   bool
 		tools           bool
 		openAI          string
 		anthropic       string
@@ -30,17 +31,22 @@ func TestFinishReasonMapping(t *testing.T) {
 		{reason: "malformed_response", openAI: "stop", anthropic: "end_turn", providerVisible: true},
 		{reason: "other", openAI: "stop", anthropic: "end_turn", providerVisible: true},
 		{reason: "provider_99", openAI: "stop", anthropic: "end_turn", providerVisible: true},
-		// long- 救援轮的请求被 promptFeedback 拦截（结束原因带“输入被拦截”标记）：任何拦截原因都按内容拦截，不能落到 stop
-		{reason: "prompt_safety", openAI: "content_filter", anthropic: "refusal", providerVisible: true},
-		{reason: "prompt_other", tools: true, openAI: "content_filter", anthropic: "refusal", providerVisible: true},
-		{reason: "prompt_unspecified", openAI: "content_filter", anthropic: "refusal", providerVisible: true},
-		{reason: "prompt_provider_9", openAI: "content_filter", anthropic: "refusal", providerVisible: true},
+		// long- 救援轮的请求被 promptFeedback 拦截（结束原因带“输入被拦截”标记，结束事件带 PromptBlocked）：任何拦截原因都按内容拦截，不能落到 stop
+		{reason: "prompt_safety", promptBlocked: true, openAI: "content_filter", anthropic: "refusal", providerVisible: true},
+		{reason: "prompt_other", promptBlocked: true, tools: true, openAI: "content_filter", anthropic: "refusal", providerVisible: true},
+		{reason: "prompt_unspecified", promptBlocked: true, openAI: "content_filter", anthropic: "refusal", providerVisible: true},
+		{reason: "prompt_provider_9", promptBlocked: true, openAI: "content_filter", anthropic: "refusal", providerVisible: true},
+		// 上游把结束原因写成 PROMPT_<X> 这类表外名称（解码器保留为 prompt_<x>）：不带 PromptBlocked，与 main 相同按未知的非标准原因
+		{reason: "prompt_safety", openAI: "stop", anthropic: "end_turn", providerVisible: true},
+		{reason: "prompt_blocked", tools: true, openAI: "tool_calls", anthropic: "tool_use", providerVisible: true},
+		// 标志只与 prompt_<原因> 一起生效：结束原因已改成别的（如函数调用之后改按 stop）时照结束原因
+		{reason: "stop", promptBlocked: true, openAI: "stop", anthropic: "end_turn"},
 	} {
-		if got := openAIFinishReason(test.reason, test.tools); got != test.openAI {
-			t.Fatalf("%s tools=%v: OpenAI %q，期望 %q", test.reason, test.tools, got, test.openAI)
+		if got := openAIFinishReason(test.reason, test.promptBlocked, test.tools); got != test.openAI {
+			t.Fatalf("%s blocked=%v tools=%v: OpenAI %q，期望 %q", test.reason, test.promptBlocked, test.tools, got, test.openAI)
 		}
-		if got, _ := anthropicStop(test.reason, test.tools, ""); got != test.anthropic {
-			t.Fatalf("%s tools=%v: Anthropic %q，期望 %q", test.reason, test.tools, got, test.anthropic)
+		if got, _ := anthropicStop(test.reason, test.promptBlocked, test.tools, ""); got != test.anthropic {
+			t.Fatalf("%s blocked=%v tools=%v: Anthropic %q，期望 %q", test.reason, test.promptBlocked, test.tools, got, test.anthropic)
 		}
 		if visible := providerFinishReason(test.reason) != ""; visible != test.providerVisible {
 			t.Fatalf("%s: provider_finish_reason 可见=%v", test.reason, visible)

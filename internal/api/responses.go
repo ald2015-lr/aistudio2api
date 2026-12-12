@@ -619,7 +619,7 @@ func buildResponsesObject(id string, created int64, request responsesRequest, re
 	}
 	status := "completed"
 	incompleteReason := ""
-	switch openAIFinishReason(result.finishReason, false) {
+	switch openAIFinishReason(result.finishReason, result.promptBlocked, false) {
 	case "length":
 		status = "incomplete"
 		incompleteReason = "max_output_tokens"
@@ -637,7 +637,7 @@ func buildResponsesObject(id string, created int64, request responsesRequest, re
 	if result.providerModel != "" {
 		response["provider_model"] = result.providerModel
 	}
-	if providerReason := providerFinishReason(result.finishReason); providerReason != "" {
+	if providerReason := result.finishProviderReason(); providerReason != "" {
 		response["provider_finish_reason"] = providerReason
 	}
 	if result.usage != nil {

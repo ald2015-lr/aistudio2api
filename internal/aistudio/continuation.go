@@ -1063,8 +1063,9 @@ func (c *Client) decodeRounds(
 		switch {
 		case err == nil:
 		case verdict.action == actionBlocked && state.finish == nil && !outcome.unreadable:
-			// 救援轮的请求被拦截：按内容拦截结束（结束原因带“输入被拦截”标记，判定表第 17 行），上游说明不对外
-			finish = Event{Kind: EventFinish, FinishReason: verdict.reason}
+			// 救援轮的请求被拦截：按内容拦截结束（结束原因带“输入被拦截”标记，判定表第 17 行），上游说明不对外。PromptBlocked 让协议层
+			// 分得出这个标记与上游写成 PROMPT_<X> 的表外结束原因
+			finish = Event{Kind: EventFinish, FinishReason: verdict.reason, PromptBlocked: true}
 		default:
 			// 完成帧（或读不出的结束原因）之后才出错、按完成帧如实结束或照上游结束（见 judgeAfterFinish，写满总上限之后才出错见
 			// judgeAfterLimit）：错误挂在结束事件上，生成服务照流内错误处理账号状态（冷却、登录复核），这次结束也不算模型资格验证成功

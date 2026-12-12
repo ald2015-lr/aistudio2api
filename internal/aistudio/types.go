@@ -514,6 +514,10 @@ type Event struct {
 	// （interrupted、other、unspecified、malformed_function_call、unexpected_tool_call、malformed_response、too_many_tool_calls、
 	// missing_thought_signature、policy_frame），协议层写进 provider_finish_reason；其他结束事件为空
 	ProviderReason string `json:"-"`
+	// PromptBlocked 只出现在 long- 救援轮的请求被 promptFeedback 拦截、按内容拦截结束的结束事件上（判定表第 17 行，见 continuation.go）：
+	// 这时结束原因为 prompt_<拦截原因>，协议层只在带这个标志时按内容拦截写出。上游把结束原因写成 PROMPT_<X> 这类表外名称时，解码器
+	// 保留的 prompt_<x> 与这个标记同形，但不带标志，照未知的非标准原因处理（普通请求的输出不变）
+	PromptBlocked bool `json:"-"`
 	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
 	// 抗截断按明确拦截处理，不续写、不重新生成（docs/anti-truncation.md 3.4）
 	FinishUnreadable bool `json:"-"`

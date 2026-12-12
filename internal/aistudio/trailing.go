@@ -119,7 +119,8 @@ func finishAfterCall(finish *Event, trailing error) {
 		finish.TrailingError = trailing
 		return
 	}
-	// 抗截断救不回的真实原因属于原来的 max_tokens 结束，改按 stop 时一并去掉
+	// 抗截断救不回的真实原因属于原来的 max_tokens 结束、输入被拦截的标志属于原来的 prompt_<原因> 结束，改按 stop 时一并去掉
 	finish.FinishReason, finish.FinishMessage, finish.StopSequence, finish.ProviderReason = "stop", "", "", ""
+	finish.PromptBlocked = false
 	finish.TrailingError = trailing
 }

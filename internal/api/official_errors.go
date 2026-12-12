@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"net/http"
@@ -36,7 +37,30 @@ const (
 	officialProUnavailableMessage = "The service is currently unavailable: no account in the Pro pool is ready."
 	// officialBuildDisabledMessage 用于官网停用了 Build 通道的生成（PROXY_GENERATION_DISABLED）、又没有其他通道接下请求的兜底（没有官方原文）
 	officialBuildDisabledMessage = "The service is currently unavailable: AI Studio has disabled generation through the Build channel. Please try again later."
+	// officialAntiTruncationFailedMessage 用于抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，aistudio.AntiTruncationFailedError，
+	// docs/anti-truncation.md 3.7.4）的断流类原因（interrupted：断流、浏览器无回应、期限、504、4xx 等）。没有官方原文，措辞与官方风格一致；
+	// 不含 new-api 的自动禁用关键词
+	officialAntiTruncationFailedMessage = "The response was interrupted upstream and could not be completed. Please retry."
+	// officialAntiTruncationEndedMessageFormat 用于抗截断救不回、按配置返回错误的上游异常结束类原因（other、unspecified、malformed_function_call 等），
+	// %s 为原因（与 provider_finish_reason 的取值相同）；不对它们也写 interrupted，免得说得不如实
+	officialAntiTruncationEndedMessageFormat = "The response ended early upstream (%s) and could not be completed. Please retry."
 )
+
+// antiTruncationEndedReasons 为写进 officialAntiTruncationEndedMessageFormat 的原因（aistudio 体面结束时 ProviderReason 的固定取值，
+// interrupted 之外）；不在这里的原因（含 interrupted）一律用 officialAntiTruncationFailedMessage，对外消息里不出现名单外的文字
+var antiTruncationEndedReasons = map[string]bool{
+	"other": true, "unspecified": true, "malformed_function_call": true, "unexpected_tool_call": true,
+	"too_many_tool_calls": true, "missing_thought_signature": true, "malformed_response": true, "policy_frame": true,
+}
+
+// antiTruncationFailedMessage 返回抗截断救不回、按配置返回错误时的对外消息
+func antiTruncationFailedMessage(reason string) string {
+	reason = strings.ToLower(strings.TrimSpace(reason))
+	if antiTruncationEndedReasons[reason] {
+		return fmt.Sprintf(officialAntiTruncationEndedMessageFormat, reason)
+	}
+	return officialAntiTruncationFailedMessage
+}
 
 // 错误类别：决定 OpenAI 的 code/param 与 Anthropic 的错误类型、措辞
 const (
@@ -80,6 +104,12 @@ var blockReasonDescriptions = map[string]string{
 func publicErrorFor(err error, model string) publicError {
 	if err == nil {
 		return publicError{Status: http.StatusInternalServerError, RPC: "INTERNAL", Message: officialInternalMessage}
+	}
+	// 抗截断救不回、按配置返回错误（已写内容丢掉，docs/anti-truncation.md 3.7.4、3.16）：一律按网关错误 502 与固定英文文案返回，不按里面
+	// 最后一轮的错误（上游 5xx、504、429、本服务期限等）映射，上游原文不对外；是否换渠道重试交给中转。最先认：它能 Unwrap 到那些错误
+	var antiTruncation *aistudio.AntiTruncationFailedError
+	if errors.As(err, &antiTruncation) {
+		return publicError{Status: http.StatusBadGateway, RPC: "INTERNAL", Message: antiTruncationFailedMessage(antiTruncation.Reason)}
 	}
 	// 因降级拒绝：与上游输入被拦截（PROHIBITED_CONTENT）返回同样的 400 与错误类别（OpenAI code 为 content_policy_violation），
 	// 措辞用 Google 内容策略拦截的官方说明

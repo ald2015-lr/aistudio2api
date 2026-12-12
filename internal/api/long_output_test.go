@@ -188,13 +188,13 @@ func TestLongOutputModelListing(t *testing.T) {
 
 // TestContinuationFinishReason 结束码 22（continuation）按长度截断映射，不当作上游特殊原因
 func TestContinuationFinishReason(t *testing.T) {
-	if got := openAIFinishReason("continuation", false); got != "length" {
+	if got := openAIFinishReason("continuation", false, false); got != "length" {
 		t.Fatalf("OpenAI = %q", got)
 	}
-	if got, _ := anthropicStop("continuation", false, ""); got != "max_tokens" {
+	if got, _ := anthropicStop("continuation", false, false, ""); got != "max_tokens" {
 		t.Fatalf("Anthropic = %q", got)
 	}
-	if got := geminiFinishReason("continuation"); got != "MAX_TOKENS" {
+	if got := geminiFinishReason("continuation", false); got != "MAX_TOKENS" {
 		t.Fatalf("Gemini = %q", got)
 	}
 	if got := providerFinishReason("continuation"); got != "" {

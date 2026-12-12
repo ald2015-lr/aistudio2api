@@ -571,7 +571,7 @@ func TestGeminiMissingThoughtSignatureFinishReason(t *testing.T) {
 	for reason, want := range map[string]string{
 		"missing_thought_signature": "MISSING_THOUGHT_SIGNATURE", "too_many_tool_calls": "TOO_MANY_TOOL_CALLS", "malformed_response": "MALFORMED_RESPONSE",
 	} {
-		if got := geminiFinishReason(reason); got != want {
+		if got := geminiFinishReason(reason, false); got != want {
 			t.Fatalf("%s → %s，期望 %s", reason, got, want)
 		}
 	}
