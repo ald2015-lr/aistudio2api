@@ -135,7 +135,7 @@ func TestUnavailableModelsLeavePublicAPI(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &openai); recorder.Code != http.StatusOK || err != nil {
 		t.Fatalf("/v1/models：%d %v %s", recorder.Code, err, recorder.Body.String())
 	}
-	// listed 返回列表里的目录模型（去掉 models/ 与 long- 前缀写法后去重，按出现顺序），并确认没有调用不了的模型与它们的后缀写法
+	// listed 返回列表里的目录模型（去掉 models/ 与 long-、full- 前缀写法后去重，按出现顺序），并确认没有调用不了的模型与它们的后缀写法
 	listed := func(format string, names []string) []string {
 		t.Helper()
 		var bases []string
@@ -143,7 +143,13 @@ func TestUnavailableModelsLeavePublicAPI(t *testing.T) {
 			if strings.Contains(name, unavailableNoMethods) || strings.Contains(name, unavailablePaidKey) {
 				t.Fatalf("%s 模型列表不应有 %s：%v", format, name, names)
 			}
-			base := strings.TrimPrefix(strings.TrimPrefix(name, "models/"), "long-")
+			base := strings.TrimPrefix(name, "models/")
+			for _, prefix := range []string{"long-", "full-"} {
+				if rest, ok := strings.CutPrefix(base, prefix); ok {
+					base = rest
+					break
+				}
+			}
 			if !slices.Contains(bases, base) {
 				bases = append(bases, base)
 			}
@@ -224,9 +230,9 @@ func TestUnavailableModelDirectRequestUnchanged(t *testing.T) {
 			}
 		}
 	}
-	// 带思考等级后缀或 long- 前缀的写法：没有方法的模型不在模型列表里，不再按列表换成正式模型名，仍返回同样的 404，说明里原样写请求的名称
+	// 带思考等级后缀或 long-、full- 前缀的写法：没有方法的模型不在模型列表里，不再按列表换成正式模型名，仍返回同样的 404，说明里原样写请求的名称
 	// （改动前写去掉后缀的正式模型名，见 docs/protocol.md）；只对付费 API key 开放的模型改动前就不在模型列表里，这类写法与改动前逐字节相同
-	for _, model := range []string{unavailableNoMethods + "-low", "long-" + unavailableNoMethods, unavailablePaidKey + "-low"} {
+	for _, model := range []string{unavailableNoMethods + "-low", "long-" + unavailableNoMethods, "full-" + unavailableNoMethods, unavailablePaidKey + "-low"} {
 		message := "models/" + model + " is not found for API version v1beta, or is not supported for generateContent. " +
 			"Call ListModels to see the list of available models and their supported methods."
 		recorder, _ := postFallbackTo(t, handler, admin, "/v1/chat/completions",

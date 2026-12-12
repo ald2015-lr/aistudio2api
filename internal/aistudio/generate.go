@@ -727,14 +727,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// sameCause 为请求的同因护栏状态（换号的各次尝试与改用其他模型共用，见 same_cause.go）：交出前的工具说明、交出前是否已因
 	// MALFORMED_RESPONSE 重新生成过（判定表第 7a 行）、续写循环的同因计数、核对轮次数与每请求一行的日志都记在它上面
 	sameCause := sameCauseGuardFrom(ctx)
-	// plan 为 long- 请求的续写计划（只在经 Playground 发送时建，按第一次发送的线格式请求算一次，重新生成与改回补用户消息的重发复用，见
+	// plan 为 long-、full- 请求的续写计划（只在经 Playground 发送时建，按第一次发送的线格式请求算一次，重新生成与改回补用户消息的重发复用，见
 	// newContinuationPlan）：建出计划即在抗截断范围内；建不出时与普通请求完全相同，并报告一次原因。在结束标记注入之前算：只有建出允许续写的
 	// 模拟续写计划（续写循环里才有删标记的过滤器）时才加标记（docs/anti-truncation.md 3.5.1）
 	var plan *longOutputPlan
 	planSkip := ""
-	if !build && !interaction && request.LongOutput {
+	if !build && !interaction && (request.LongOutput || request.FullOutput) {
 		_, planInput := playgroundWireRequest(request, entry)
-		if plan, planSkip = newContinuationPlan(planInput, entry.defaults, entry.model.ID); plan == nil && request.LongOutput {
+		if plan, planSkip = newContinuationPlan(planInput, entry.defaults, entry.model.ID); plan == nil {
 			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: planSkip})
 		}
 	}
@@ -760,6 +760,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if !build {
 		guard = newToolGuard(contract)
 	}
+	// hold 为 full- 请求的扣住缓冲（一次性交付，见 full_output.go）：经 Playground 发送时内容事件全部扣住，写完或救不回时连同用量与结束事件
+	// 一次放出；与工具约束的扣住叠加时都放行才放出（先过 guard.admit）。不是 full- 或经 Build 发送时为 nil
+	hold := newFullHold(request, build)
+	// failureError 为救不回时按失败方式 error 丢掉已写内容、返回 *AntiTruncationFailedError（第 8 步之前只作内部参数，默认 partial）
+	failureError := request.AntiTruncation != nil && request.AntiTruncation.FailureError
 	// breaks 暂存当前这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go 的 streamBreakNotes）：重新生成时清空，
 	// 请求按正常完成结束时写出，以错误结束时丢弃。发送与 long- 续写各轮的上下文都从 ctx 派生，settleStreamBreak 经它暂存
 	breaks := &streamBreakNotes{}
@@ -859,6 +864,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	go func() {
 		defer close(events)
 		defer cancelTokenCount()
+		// heldRound 为建不出续写计划的 full- 请求为第一轮登记的结束函数（见 full_output.go 的 fullHeldRound；建出计划时由 decodeRounds 登记）：
+		// 扣住期间本服务的期限到期只结束这一轮，每次发送的响应体都接到它上面；每个出口报告一次最终结果，清除登记
+		heldRound := newFullHeldRound(ctx, hold, plan)
+		defer heldRound.end(ctx, false)
+		response.Body = heldRound.attach(response.Body)
 		// 重新生成后换成新的响应：panic 恢复关闭的是当前持有的那一个
 		body := &currentBody{body: response.Body}
 		defer recoverDecodePanic(ctx, events, body)
@@ -888,13 +898,19 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		var finish *Event
 		var output generatedOutputParts
 		matchedStopSequence := ""
-		// delivered 为已经向客户端交出过内容（正文、思考、工具调用、媒体等任何事件）：之后不再重新生成
+		// delivered 为已经向客户端交出过内容（正文、思考、工具调用、媒体等任何事件）：之后不再重新生成。full- 扣住时正文或客户端函数调用
+		// 放进扣住缓冲即算（思考不算，判定表的 D，见 full_output.go）
 		delivered := false
-		// calledFunction 为已经向客户端交出过函数调用（工具约束扣住、没有放出的不算）：之后上游以错误或内容策略类原因结束时按 stop
-		// 正常结束（见 trailing.go）。与 delivered 一样不随重新生成清零：交出函数调用即已交出内容，之后不会再重新生成
+		// calledFunction 为已经向客户端交出过函数调用（工具约束扣住、没有放出的不算；full- 扣住时客户端函数调用事件放进扣住缓冲即算，
+		// 正文不算）：之后上游以错误或内容策略类原因结束时按 stop 正常结束（见 trailing.go）。与 delivered 一样不随重新生成清零：
+		// 交出函数调用即已交出内容，之后不会再重新生成
 		calledFunction := false
 		// attemptStarted 为本次发送的开始时刻：重新生成前按它估计再来一次要多久，剩余期限不够时不重新生成
 		attemptStarted := sendStarted
+		// firstEventElapsed 为判断首事件超时够不够再来一次时用的耗时：本次发送扣住过事件（工具约束或 full-）时为到扣住第一个事件的耗时
+		firstEventElapsed := func(elapsed time.Duration) time.Duration {
+			return min(guard.firstEventElapsed(elapsed), hold.firstEventElapsed(elapsed))
+		}
 		emitEvent := func(event Event) error {
 			switch event.Kind {
 			case EventUsage:
@@ -926,6 +942,18 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					guard.pauseOnHold(ctx, attemptStarted)
 				}
 				for _, next := range pass {
+					if hold != nil {
+						// full- 扣住（挂点甲）：放进缓冲即当作已交出，写完或救不回时再一次放出
+						hold.admit(ctx, next, attemptStarted)
+						if !delivered && fullHoldDelivers(next) {
+							delivered = true
+							rounds.markDelivered()
+						}
+						if next.Kind == EventToolCall && next.ToolCall != nil {
+							calledFunction = true
+						}
+						continue
+					}
 					if !delivered {
 						delivered = true
 						// long- 请求的第一轮据此判断这次结果还会不会被重新生成放弃（见 continuation.go 的 decodeRounds）
@@ -969,7 +997,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		var err error
 		for {
 			reader := &streamReadFailure{source: streamSource(ctx, response.Body)}
-			err = decodeStream(reader, emit)
+			err = heldRound.roundError(decodeStream(reader, emit))
 			// resend 为决定在同一账号重发时这次发送的下一步（写进中断记录日志行，见 generationTrail.settle）
 			resend := ""
 			if err == nil && finish != nil && finish.ProviderReason == ProviderReasonPolicyFrame {
@@ -996,7 +1024,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				sequence, ok := toolRegeneration(ctx, toolRegenerationInput{
 					violation: violation, finish: finish, delivered: delivered, continued: rounds.started(),
 					unchanged: !variedOK && !guard.canStrengthen(),
-					elapsed:   elapsed, firstEventElapsed: guard.firstEventElapsed(elapsed), budget: regenerations, model: entry.model.ID,
+					elapsed:   elapsed, firstEventElapsed: firstEventElapsed(elapsed), budget: regenerations, model: entry.model.ID,
 				})
 				if !ok {
 					break
@@ -1070,7 +1098,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// 三次生成共用首事件前期限（REQUEST_TIMEOUT），首事件超时每次重发重新起算：剩余时间不够再来一次（按本次耗时的 1.2 倍估计）
 				// 就按这次的结果结束，免得长思考模型把本可以交出的结果拖成 504、白白多烧一次额度。必须调用时扣住过事件的这次，
 				// 首事件超时按到扣住第一个事件的耗时判断（见 toolGuard.firstEventElapsed）
-				if short := regenerationTimeShort(ctx, elapsed, guard.firstEventElapsed(elapsed)); short != "" {
+				if short := regenerationTimeShort(ctx, elapsed, firstEventElapsed(elapsed)); short != "" {
 					note("客户端还没收到内容，" + short + " | " + reason)
 					break
 				}
@@ -1151,6 +1179,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			breaks.reset()
 			output = generatedOutputParts{}
 			guard.reset()
+			hold.reset()
 			matcher = newStopSequenceMatcher(request.Config.StopSequences)
 			matchedStopSequence = ""
 			attemptStarted = time.Now()
@@ -1166,12 +1195,18 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				break
 			}
 			response, decodeStream = next, nextDecode
+			response.Body = heldRound.attach(response.Body)
 			body.body = response.Body
 			stopClose = closeOnCancel(response.Body)
 		}
 		if errors.Is(err, errStopSequenceMatched) {
 			trail.settle(ctx, "结束（命中停止序列）")
 			_ = response.Body.Close()
+			// full- 扣住的内容（停止序列之前的正文）先放出，再发用量与结束事件
+			heldRound.end(ctx, false)
+			if err := hold.release(send); err != nil {
+				return
+			}
 			select {
 			case result := <-stopTokenCount:
 				if result.err == nil {
@@ -1207,6 +1242,28 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				finish = &Event{Kind: EventFinish}
 			}
 		}
+		if err != nil && hold != nil && ctx.Err() == nil {
+			// full- 扣住时的错误出口（见 full_output.go 的 fullHoldError）：已得到可见正文后的错误按失败方式收尾，其余（含工具约束违约）照旧交出原错误
+			exit, exitErr := fullHoldError(err, delivered, failureError)
+			var failed *AntiTruncationFailedError
+			switch {
+			case exit == fullExitPartial:
+				fullHoldFailure(ctx, plan, err, "partial", trail.breakShape())
+				heldRound.end(ctx, true)
+				trail.settle(ctx, "结束（按 max_tokens 返回已写内容）")
+				finish = &Event{Kind: EventFinish, FinishReason: "max_tokens", ProviderReason: ProviderReasonInterrupted, ContinuationErr: err}
+				err = nil
+			case errors.As(exitErr, &failed) && !errors.As(err, &failed):
+				// 按失败方式 error 结束（续写循环之外）：扣住的内容丢掉
+				fullHoldFailure(ctx, plan, err, "failed", trail.breakShape())
+				heldRound.end(ctx, true)
+				trail.settle(ctx, "结束（按配置返回错误）")
+				_ = send(Event{Kind: EventError, Err: exitErr})
+				return
+			}
+		}
+		// 建不出续写计划的 full- 请求：交出错误或放出扣住的内容之前清除第一轮登记的结束函数
+		heldRound.end(ctx, false)
 		if err != nil {
 			trail.settle(ctx, "交出错误")
 			if ctx.Err() == nil {
@@ -1230,6 +1287,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			usage.OutputTokens = outputTokens
 			usage.OutputTokensMissing = false
+		}
+		// full- 扣住的内容在用量与结束事件之前一次放出
+		if err := hold.release(send); err != nil {
+			return
 		}
 		if err := send(Event{Kind: EventUsage, Usage: usage, ProviderModel: usageModel}); err != nil {
 			return

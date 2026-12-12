@@ -240,6 +240,11 @@ func modelQuotaEnd(err error, now time.Time) (string, time.Time, bool) {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return "", time.Time{}, false
 	}
+	// 抗截断救不回、按失败方式 error 返回的错误（原因可能是续写前被额度冷却拦下）：已经写出过内容，不改用其他模型从头重来（docs/anti-truncation.md 3.7.4）
+	var failed *aistudio.AntiTruncationFailedError
+	if errors.As(err, &failed) {
+		return "", time.Time{}, false
+	}
 	var busy *aistudio.CapacityBusyError
 	if errors.As(err, &busy) {
 		// 等额度试探结果超限（或其他模型排队上限为 0 时立即返回）：这个模型在号池里很可能每日额度已用完，照常改用其他模型
@@ -363,7 +368,7 @@ func modelFallbackSwitchNote(source string, reason string, target string) string
 
 // continueWithModelFallback 在按一个模型的换号重试以错误 err 结束、还没有交出任何事件时（generateForModel 的结束分支）判断是否改用其他模型。
 // 要改用时返回目标模型的请求与改用进度，由调用方按目标模型重新走一遍；不改用时返回 nil 与最终错误：没有改用时就是 err，改用过、所有目标都
-// 不可用时为按源模型原来的错误、Retry-After 取最早恢复的包装（请求已超时或取消时为这次的 err）。entry 为这次运行入口时的请求，
+// 不可用时为按源模型原来的错误、Retry-After 取最早恢复的包装（请求已超时或取消、目标模型上抗截断救不回时为这次的 err）。entry 为这次运行入口时的请求，
 // startedAt 为生成请求开始的时刻，run 为改用进度（源模型的运行为 nil）
 func (service *trackedService) continueWithModelFallback(
 	requestCtx context.Context, entry aistudio.GenerateRequest, resourceID string, diag *generationDiagnostics,
@@ -402,6 +407,15 @@ func (service *trackedService) continueWithModelFallback(
 		// （见 fallbackRetryApplies）
 		target := run.current
 		run.current = ""
+		var antiFailed *aistudio.AntiTruncationFailedError
+		if errors.As(err, &antiFailed) {
+			// 目标模型上的 full- 请求已写出内容后救不回、按失败方式 error 结束：本服务内不换号、不从头重来（docs/anti-truncation.md 3.7.4），
+			// 不再改用后面的目标，也不换成源模型的错误，按这个错误交出（对外 502）
+			run.results = append(run.results, fmt.Sprintf("%s 抗截断救不回（%s）", target, progressReason(err)))
+			run.outcomes = append(run.outcomes, target+" 抗截断救不回")
+			service.endModelFallback(requestCtx, run, "目标模型抗截断救不回，按配置返回错误")
+			return nil, run, err
+		}
 		if reason, until, quota := modelQuotaEnd(err, now); quota {
 			run.results = append(run.results, fmt.Sprintf("%s 额度用完（%s）", target, quotaEndSummary(reason, until)))
 			run.outcomes = append(run.outcomes, target+" 额度用完")

@@ -328,10 +328,15 @@ type GenerateRequest struct {
 	// LongOutput 为模型名带 long- 前缀（见 api 包 model_alias.go）且生成服务没有关闭自动续写（LONG_OUTPUT_ENABLED）：
 	// 经 Playground GenerateContent 发送时按自动续写生成（见 continuation.go）；Build 与 Interaction 通道按普通请求处理
 	LongOutput bool `json:"-"`
+	// FullOutput 为模型名带 full- 前缀（非流抗截断，见 api 包 model_alias.go）且生成服务没有关闭抗截断（第 8 步之前跟随 LONG_OUTPUT_ENABLED）：
+	// 经 Playground 发送时扣住整篇回复，写完或救不回时连同用量与结束事件一次交出（见 full_output.go），续写与救援照 long-（续写计划、
+	// 结束标记与判定表相同）；总时长不随续写重新计算、租约不标记 long-（只带 full- 时）。与 LongOutput 可以同时为真（两个前缀叠加：
+	// 交付按 full-，总时长与账号排空按 long-）。Build 与 Interaction 通道按普通请求处理
+	FullOutput bool `json:"-"`
 	// LongOutputDefaultTokens 为 long- 请求没有给出输出上限时、模型目录没有官网续写能力（能力码 91）的模型的输出总上限
 	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
 	LongOutputDefaultTokens int64 `json:"-"`
-	// AntiTruncation 为抗截断参数（long- 请求由生成服务填写，见 app/long_output.go 的 prepareAntiTruncation）；为 nil 时按默认值
+	// AntiTruncation 为抗截断参数（long-、full- 请求由生成服务填写，见 app/long_output.go 的 prepareAntiTruncation）；为 nil 时按默认值
 	// （每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容），不参与编码
 	AntiTruncation *AntiTruncationOptions `json:"-"`
 	// Alias 为协议层按模型名整理之前的客户端设置与名称里的选项（只在文本对话模型上设置，见 RequestAlias）：额度用完改用其他模型时
@@ -349,8 +354,9 @@ type AntiTruncationOptions struct {
 	// MaxRounds 为每请求最多的救援轮数（0–8；延长轮不算）。0 为不发救援轮，交出前的重新生成、救不回时保留内容并标“没写完”、
 	// 完成帧后流尾报错按完成照做
 	MaxRounds int
-	// FailureError 为救不回时丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error）；只对客户端要求
-	// 非流式的请求生效（long- 的流式请求固定交出已写内容）。明确拦截、策略提示帧嫌疑与 MALFORMED_RESPONSE 不受它影响
+	// FailureError 为救不回时丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，第 8 步之前只作内部参数，
+	// 默认 partial）；对全部 full- 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出
+	// 已写内容）。明确拦截、策略提示帧嫌疑与 MALFORMED_RESPONSE 第二次出现不受它影响
 	FailureError bool
 }
 
@@ -529,6 +535,9 @@ type Event struct {
 	// Round 为搜索来源与引用事件所在的上游生成轮次（long- 续写从 0 计，其他事件与普通请求恒为 0）：来源的下标（ChunkIndices）只指向
 	// 这个事件自己的 Chunks，协议层的非流式累积按轮次合并多轮来源（docs/anti-truncation.md 3.10.3）
 	Round int `json:"-"`
+	// ReceivedAt 只出现在 full- 扣住后放出的内容事件上（见 full_output.go）：事件从上游到达、放进扣住缓冲的时刻。降级判定按它计算出字速度
+	// （整篇一次放出时按放出的时刻算，速度会失真，docs/anti-truncation.md 3.20）；其他事件为零值
+	ReceivedAt time.Time `json:"-"`
 	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
 	// 抗截断按明确拦截处理，不续写、不重新生成（docs/anti-truncation.md 3.4）
 	FinishUnreadable bool `json:"-"`

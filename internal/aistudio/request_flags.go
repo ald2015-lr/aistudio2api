@@ -34,7 +34,7 @@ var askURLPattern = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
 //   - ask_search：最后一条用户消息或系统提示含联网、搜索类词语；ask_url：最后一条用户消息带 http(s) 链接、又没开读网页（url_context）
 //   - tool_history：对话历史里有函数调用或函数结果
 //
-// request 为协议转换后的请求（long- 前缀已去掉，由 request.LongOutput 或 Alias.Long 表示）
+// request 为协议转换后的请求（long-、full- 前缀已去掉，由 request.LongOutput 或 Alias.Long 表示；full 由调用方经 options.Full 给出）
 func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string {
 	tools := request.Tools
 	none := tools.ToolConfig.Mode == "none"
@@ -50,7 +50,8 @@ func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string 
 	add("required", tools.ToolConfig.Mode == "required")
 	add("google", google)
 	add("schema", structuredOutput(request.Config))
-	add("long", request.LongOutput || request.Alias != nil && request.Alias.Long)
+	// Interactions 入口的 full- 流式请求退回边写边发、按 long- 生成（Alias.FullStreamed）：名称带的是 full-，不记 long
+	add("long", request.Alias != nil && request.Alias.Long || request.LongOutput && !(request.Alias != nil && request.Alias.FullStreamed))
 	add("full", options.Full)
 	add("wrap", options.Wrap)
 	add("no_tools", !functions && !google)

@@ -599,7 +599,15 @@ func (run *downgradeRun) send(event aistudio.Event) {
 
 func (run *downgradeRun) handle(event aistudio.Event) {
 	now := time.Now()
-	run.meter.observe(event, now, run.state == runPending)
+	// arrived 为事件的上游到达时刻：full- 扣住后一次放出的内容事件带 ReceivedAt（生成服务放进扣住缓冲的时刻，见 aistudio/full_output.go），
+	// 出字速度的计数（meter，结束时的 finalWindow 同样按它）与判定按它算，结论与不扣住时相同；不按放出的时刻（一次放出时 30ms 内到达的块
+	// 都并入起点、窗口凑不满，放出耗时长时又会把速度算得远超阈值，docs/anti-truncation.md 3.20）。缓存与最长延后时限仍按实际时刻
+	// （hold：按上游时刻算的话，整篇放出时最长延后时限立即到期、未判定就放行）
+	arrived := now
+	if !event.ReceivedAt.IsZero() {
+		arrived = event.ReceivedAt
+	}
+	run.meter.observe(event, arrived, run.state == runPending)
 	switch run.state {
 	case runStopped:
 		return
@@ -617,7 +625,7 @@ func (run *downgradeRun) handle(event aistudio.Event) {
 	}
 	run.hold(event, now)
 	if event.Kind == aistudio.EventText {
-		run.evaluate(now)
+		run.evaluate(arrived)
 	}
 }
 

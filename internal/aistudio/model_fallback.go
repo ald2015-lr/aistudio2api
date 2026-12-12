@@ -10,7 +10,7 @@ import (
 
 // 额度用完自动改用其他模型（MODEL_FALLBACKS，规则与触发条件见 app/model_fallback.go）用到的请求信息与工具函数
 
-// RequestAlias 为协议层按模型名（后缀与 long- 前缀，见 api 包 applyModelAlias）整理请求之前的客户端设置与名称里的选项：
+// RequestAlias 为协议层按模型名（后缀与 long-、full- 前缀，见 api 包 applyModelAlias）整理请求之前的客户端设置与名称里的选项：
 // 生成服务改用其他模型时按目标模型重新整理思考强度、联网搜索与自动续写（见 api.RetargetGenerateRequest），与客户端直接请求目标模型、
 // 带同样的后缀时相同。只在协议层解析出文本对话模型时设置，其他请求为 nil
 type RequestAlias struct {
@@ -22,8 +22,12 @@ type RequestAlias struct {
 	// Online 为名称带 -online；OnlineAppended 为 -online 让协议层在 Tools.Google 里追加了 google_search（客户端原来没有）
 	Online         bool
 	OnlineAppended bool
-	// Long 为名称带 long- 前缀
+	// Long 为名称带 long- 前缀，Full 为名称带 full- 前缀（两个可以同时为真）
 	Long bool
+	Full bool
+	// FullStreamed 为 Interactions 入口的 full- 流式请求退回边写边发（按 long- 抗截断，docs/anti-truncation.md 1.2 第 4 条）：
+	// 改用其他模型时同样按 long- 重新判断；Full 仍记名称带的前缀
+	FullStreamed bool
 }
 
 // ModelSwitch 记录生成服务把请求改用了哪个模型（额度用完改用其他模型）：协议层在每个公开 API 请求的 context 上挂一份

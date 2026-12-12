@@ -139,7 +139,9 @@ type ContinuationProgress struct {
 	Interrupt func(cause error)
 	// Trigger 为 RoundEnd 时这一轮的触发码（账本 recovery 的写法，如 interrupted、extend），没有触发时为空
 	Trigger string
-	// LogOnly 为 ContinuationFailed 只写日志、不处理账号状态（按配置返回错误时：错误另交给生成服务按流内错误处理一次）
+	// LogOnly 为 ContinuationFailed 只写日志、不处理账号状态（long- 请求按配置返回错误时：错误另作为流内错误交给生成服务处理一次）。
+	// full- 请求恒为假：按配置返回错误时错误作为首个事件交给生成服务，账号状态只在这里按流内错误的规则处理一次（生成服务对这个错误不再按
+	// 首事件错误处理，见 app 包 generateForModel）
 	LogOnly bool
 	// Result 为 ContinuationResult 的结果：recovered（救回）、partial（救不回，交出已写内容）、failed（救不回，按配置返回错误）、
 	// blocked（救援轮被明确拦截）、extended（只有延长轮）；没有结果、只有不续写的原因时为空。Recovery 为写进账本 recovery 列的整串
@@ -202,9 +204,12 @@ func continueGenerationConfig(config []any, round int, total int64) []any {
 	return config
 }
 
-// longOutputPlan 为一次 long- 请求的续写计划
+// longOutputPlan 为一次 long-、full- 请求的续写计划
 type longOutputPlan struct {
 	official bool
+	// full 为 full- 请求（一次性交付，Generate 扣住整篇回复，见 full_output.go）：只带 full- 时第一轮就结束不报告这一轮结束（时间线不多一行，
+	// 见 decodeRounds），延长轮不标记租约服务 long- 请求
+	full bool
 	// extend 为允许延长轮（总上限超过单轮上限；官网续写恒为真）；为假时是“只救援”的计划（或结构化输出的“只体面结束”计划），
 	// 第一轮请求不改（与普通请求逐字节相同）
 	extend bool
@@ -219,8 +224,9 @@ type longOutputPlan struct {
 	prefill bool
 }
 
-// newContinuationPlan 按请求与模型目录生成续写计划（modelID 为目录模型 ID）；建不出时返回 nil 与原因（按普通请求发送，与不带 long- 的请求
-// 逐字节相同）：不是 long- 请求（原因为空），模型经 Interaction 生成，图片、语音、转写请求或要求非文本输出，模型目录没有单轮上限。
+// newContinuationPlan 按请求与模型目录生成续写计划（modelID 为目录模型 ID）；建不出时返回 nil 与原因（按普通请求发送，与不带前缀的请求
+// 逐字节相同；full- 请求照样扣住、一次性交付，见 full_output.go）：不是 long-、full- 请求（原因为空），模型经 Interaction 生成，图片、
+// 语音、转写请求或要求非文本输出，模型目录没有单轮上限。
 // 带函数声明与 Google 内置工具（联网搜索、URL Context、地图、代码执行、-online）的请求照常建计划（所有者第 5、6 条，方案 3.10）：
 // 来源按轮次交出、在协议层合并，代码执行片段进入救援轮的模型轮。
 //
@@ -233,7 +239,7 @@ type longOutputPlan struct {
 // 建“只救援”的计划。不延长的计划第一轮请求不改，总上限取第一轮实际发送的上限（客户端上限套用 MIN_OUTPUT_TOKENS 下限、不超过单轮上限；
 // 客户端没给时为单轮上限）
 func newContinuationPlan(request GenerateRequest, defaults GenerationDefaults, modelID string) (*longOutputPlan, string) {
-	if !request.LongOutput {
+	if !request.LongOutput && !request.FullOutput {
 		return nil, ""
 	}
 	switch {
@@ -264,7 +270,8 @@ func newContinuationPlan(request GenerateRequest, defaults GenerationDefaults, m
 		}
 		if total > continuationRoundTokens {
 			return &longOutputPlan{
-				official: true, extend: true, structured: structured, model: modelID, total: total, roundLimit: continuationRoundTokens,
+				official: true, full: request.FullOutput, extend: true, structured: structured, model: modelID, total: total,
+				roundLimit: continuationRoundTokens,
 			}, ""
 		}
 		// 总上限一轮就够：不分轮，按下面的模拟续写计划（只救援，或结构化输出的只体面结束）
@@ -276,7 +283,7 @@ func newContinuationPlan(request GenerateRequest, defaults GenerationDefaults, m
 	}
 	// 原样以模型轮结尾与客户端预填充共用名单与拒绝记忆（prefill.go）：近期在 Playground 被拒过的模型直接补用户消息
 	prefill := NativePrefillModel(modelID) && !prefillRecentlyRejected(ChannelPlayground, modelID, time.Now())
-	plan := &longOutputPlan{model: modelID, total: first, roundLimit: defaults.MaxOutputTokens, prefill: prefill}
+	plan := &longOutputPlan{model: modelID, full: request.FullOutput, total: first, roundLimit: defaults.MaxOutputTokens, prefill: prefill}
 	if structured {
 		plan.structured = true
 		return plan, ""
@@ -670,6 +677,8 @@ func (c *Client) decodeRounds(
 	firstLimit := min(plan.roundLimit, plan.total)
 	roundLimit := firstLimit
 	run := newRescueRun(request, rounds)
+	// fullOnly 为只带 full- 的请求（不叠加 long-）：只在决定发下一轮或已经是第 2 轮起时报告“这一轮结束”
+	fullOnly := plan.full && !request.LongOutput
 	// 每个出口都报告一次最终结果（没报告过时补报一个空结果，见 report）：交回错误、命中停止序列以外的 emit 失败、请求已结束等出口原先不报告，
 	// 生成服务登记的第一轮结束函数不会清除，之后到期时仍调用这个已作废的函数（多给一段宽限、吞掉一次空闲到期）
 	defer func() {
@@ -1113,7 +1122,7 @@ func (c *Client) decodeRounds(
 		case actionGraceful:
 			current := gracefulRound{
 				round: round, sending: sendErr != nil, err: err, merged: merged, output: output, total: total,
-				shape: trail.breakShape(), progress: progress, report: round > 0 || plan.extend, rewrite: verdict.recordCause == "rewrite",
+				shape: trail.breakShape(), progress: progress, report: round > 0 || plan.extend && !fullOnly, rewrite: verdict.recordCause == "rewrite",
 			}
 			if err == nil && state.finish != nil {
 				// 完成帧 stop 之后流尾报错（第 15 行）被策略提示帧嫌疑等压住、改按体面结束：流尾错误照样挂在结束事件上，生成服务照常处理账号状态
@@ -1215,8 +1224,9 @@ func (c *Client) decodeRounds(
 		}
 		// 第一轮就结束、还可能被重新生成放弃时不报告这一轮结束：先写“下一步=结束”、重新生成后又从第 1 轮写起会让同一请求的时间线
 		// 前后矛盾；不重新生成时只有一轮，等同普通请求，最终结果与不重新生成的原因由 Generate 的请求说明与 app 层写清（与第一轮失败时
-		// 不报告相同）。不延长的计划（只救援、结构化输出）第一轮就结束时同样不报告（与普通请求相同，时间线里不多一行）
-		if round > 0 || plan.extend && !rounds.mayRegenerate(state.finish, state.parts) {
+		// 不报告相同）。不延长的计划（只救援、结构化输出）与只带 full- 的请求第一轮就结束时同样不报告（时间线里不多一行，docs/anti-truncation.md
+		// 3.4 的“轮末报告”）
+		if round > 0 || plan.extend && !fullOnly && !rounds.mayRegenerate(state.finish, state.parts) {
 			reportContinuation(ctx, progress)
 		}
 		// 中断记录的下一步：第一轮就结束时由 Generate 写（还可能重新生成）
@@ -1320,7 +1330,7 @@ func (run *rescueRun) finishGraceful(ctx context.Context, plan *longOutputPlan, 
 		}
 		reportContinuation(ctx, ContinuationProgress{
 			Stage: ContinuationFailed, Mode: current.progress.Mode, Round: round, Output: current.output, Total: current.total, Stop: stop,
-			Sending: current.sending, Err: current.err, FrameShape: current.shape, LogOnly: failure,
+			Sending: current.sending, Err: current.err, FrameShape: current.shape, LogOnly: failure && !run.held,
 		})
 	} else if current.report {
 		progress := current.progress

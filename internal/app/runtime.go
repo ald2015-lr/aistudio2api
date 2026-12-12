@@ -5380,9 +5380,11 @@ func (service *trackedService) startGenerate(
 	// 抗截断观测（见 docs/anti-truncation.md 3.17）：客户端是否要求流式与请求形态标志（只有标志，不含命中的文字）写进访问日志；
 	// 请求标志同时写进中断记录的日志行（见 generateWithRetry）。在按开关清除 long- 标记之前取，long 标志记的是请求带的前缀
 	api.SetAccessLogStream(ctx, request.Stream)
-	diag.requestFlags = strings.Join(aistudio.RequestFlags(request, aistudio.RequestFlagOptions{}), ",")
+	diag.requestFlags = strings.Join(aistudio.RequestFlags(request, aistudio.RequestFlagOptions{
+		Full: request.FullOutput || request.Alias != nil && request.Alias.Full,
+	}), ",")
 	api.SetAccessLogRequestFlags(ctx, diag.requestFlags)
-	// 模型名带 long- 前缀（协议层已解析并去掉前缀）：按开关与模型决定是否自动续写，不续写时写一行说明（见 long_output.go）
+	// 模型名带 long-、full- 前缀（协议层已解析并去掉前缀）：按开关与模型决定是否自动续写与一次性交付，不续写时写一行说明（见 long_output.go）
 	service.prepareAntiTruncation(&request)
 	// 选号前就能判断的参数错误直接返回 400，不占用账号：既没有系统提示也没有对话内容（例如消息全被过滤掉），
 	// 工具选择本身不成立（指定了未声明的函数、要求调用却没有工具），停止序列超限，或媒体分辨率不是可用的枚举名
@@ -5596,6 +5598,8 @@ func (service *trackedService) generateForModel(
 	scope := aistudio.PoolScopeFromContext(requestCtx)
 	// phase 为生成请求的上下文（见 generate_context.go）；测试直接传普通 context 时为 nil，各方法按原来的整段期限处理
 	phase := generateContextFrom(requestCtx)
+	// full- 请求（生成服务扣住整篇回复）：扣住期间到期时第一轮登记的结束函数同样调用（按目标模型重新判断后的标记，见 generateContext.setFullOutput）
+	phase.setFullOutput(request.FullOutput)
 	// startCutWhere 为首事件前期限在某次尝试中到期时那次尝试停在哪一步（写进最终错误，见 startDeadlineError）；
 	// startCutBetween 为期限在两次尝试之间的等待（换号退避、限流换号前等待）中到期，startCutWhere 为那段等待，
 	// 这时 err 是上一次尝试的错误（见 betweenAttemptsDeadlineError）
@@ -5896,10 +5900,10 @@ func (service *trackedService) generateForModel(
 		if preferPlaygroundAfterBuild && !selection.BuildOnly && !selection.PlaygroundOnly {
 			selection.PreferPlayground = true
 		}
-		// long- 自动续写只在 Playground 进行：先在所有账号的 Playground 里选号（PlaygroundFirst），某个账号的 Playground 冷却时
+		// long-、full- 自动续写与一次性交付只在 Playground 进行：先在所有账号的 Playground 里选号（PlaygroundFirst），某个账号的 Playground 冷却时
 		// 取其他账号的 Playground，不落到这个账号的 Build；没有可用的 Playground 账号时下面去掉 PlaygroundFirst 再选（Build 按普通请求处理），
 		// 那时每个账号仍先 Playground（PreferPlayground，只调整顺序）
-		if request.LongOutput && !selection.BuildOnly && !selection.PlaygroundOnly {
+		if (request.LongOutput || request.FullOutput) && !selection.BuildOnly && !selection.PlaygroundOnly {
 			selection.PlaygroundFirst, selection.PreferPlayground = true, true
 		}
 		// 换号重试排除已尝试过的账户（通常只有几个）：选号留在候选索引的快路径上，与同模型的请求同队排队；
@@ -6008,7 +6012,7 @@ func (service *trackedService) generateForModel(
 		// 可试时才拿来试探，否则以这类流量为主的服务在官网恢复 Build 后也一直不会解除暂停
 		probeAttempt := false
 		probeAllowed := unbound && !recoveringAccount && selection.AllowedAccountIDs == nil && !selection.PlaygroundOnly &&
-			!request.LongOutput && pauses.probeDue() && service.pool.BuildServesModel(modelID, scope)
+			!request.LongOutput && !request.FullOutput && pauses.probeDue() && service.pool.BuildServesModel(modelID, scope)
 		probePreferred := probeAllowed && !selection.PlaygroundFirst && !service.streamPrefersPlayground(request, selection)
 		if claimed, queued := pauses.claimProbe(probePreferred, probeAllowed); claimed {
 			probe := selection
@@ -6343,13 +6347,14 @@ func (service *trackedService) generateForModel(
 				"账号每分钟请求已满 | 上限=%d 次/60 秒 | 窗口释放前新请求换到其他账号，热 Worker 都满且分区有空槽时扩容",
 				service.pool.AccountRateLimit()))
 		}
-		if request.LongOutput && lease.Channel() == aistudio.ChannelBuild && !longBuildNoted {
+		if (request.LongOutput || request.FullOutput) && lease.Channel() == aistudio.ChannelBuild && !longBuildNoted {
 			longBuildNoted = true
-			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", longOutputBuildNote)
+			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", fmt.Sprintf(longOutputBuildNote, antiTruncationPrefix(request)))
 		}
 		if request.LongOutput && lease.Channel() != aistudio.ChannelBuild {
 			// 可能自动续写的租约：续写每轮重新计算总时长上限，可以远超普通请求的 1 小时，租约释放前该账号的排空超时与
-			// 后台关闭失败 Worker 的等待上限按续写的绝对总时长上限计算（见 drainTimeoutFor）
+			// 后台关闭失败 Worker 的等待上限按续写的绝对总时长上限计算（见 drainTimeoutFor）。只带 full- 的请求不标记（总时长不重新计算，
+			// 排空超时保持普通请求的上限）；叠加 long- 时按 long-
 			lease.MarkLongOutput()
 		}
 		trace.StartAttempt(accountLabel, string(lease.Channel()))
@@ -6579,10 +6584,11 @@ func (service *trackedService) generateForModel(
 		if gate := diag.guard(); gate != nil {
 			attemptCtx = aistudio.ContextWithSentInputObserver(attemptCtx, gate.observeSentInput)
 		}
-		if request.LongOutput {
+		if request.LongOutput || request.FullOutput {
 			attemptCtx = aistudio.ContextWithContinuationObserver(attemptCtx, service.continuationObserver(continuationAttempt{
 				requestID: request.ID, accountLabel: accountLabel, modelID: modelID, pool: aistudio.PoolScopeFromContext(requestCtx),
 				lease: lease, phase: phase, activity: activity, notes: longNotes, rounds: streamed, ctx: requestCtx,
+				prefix: antiTruncationPrefix(request), full: request.FullOutput, fullOnly: request.FullOutput && !request.LongOutput,
 			}))
 		}
 		// OMNI_IMAGE_BINDING 每次尝试读取一次（管理页保存后下一次尝试立即按新值），binding 与下面带图 403 的日志用同一个值；
@@ -6637,10 +6643,15 @@ func (service *trackedService) generateForModel(
 			first, err = firstGenerateEvent(attemptCtx, source, func() {
 				firstEventDelayed = true
 				if firstEvent.holding() {
-					// 上游早已返回事件，只是生成服务扣住到工具调用出现（见 aistudio/tool_guard.go），不是上游慢
+					// 上游早已返回事件，只是生成服务扣住到工具调用出现（见 aistudio/tool_guard.go）或 full- 写完（见 aistudio/full_output.go），
+					// 不是上游慢
+					head := "生成服务扣住上游事件等待工具调用"
+					if request.FullOutput {
+						head = fullOutputHoldNote
+					}
 					service.requests.logRequestProgress(request.ID, accountLabel, "INFO", fmt.Sprintf(
-						"生成服务扣住上游事件等待工具调用 | 已等待=%s | 模型=%s | %s",
-						streamStallThreshold, modelID, activity.logFields(time.Now()),
+						"%s | 已等待=%s | 模型=%s | %s",
+						head, streamStallThreshold, modelID, activity.logFields(time.Now()),
 					))
 					return
 				}
@@ -6662,6 +6673,15 @@ func (service *trackedService) generateForModel(
 					arrived, time.Since(upstreamStartedAt).Round(time.Millisecond), first.Kind, modelID,
 				))
 			}
+		}
+		// full- 请求的第一轮在扣住期间被本服务的期限结束、还没得到可见正文（生成服务把结束原样交回）：按原规则以那次期限到期结束整个请求
+		// （对外 504，不换号；见 generateContext.expireHeldRound）
+		// 只认生成服务原样交回的结束：已得到可见正文、按失败方式 error 包成的 *AntiTruncationFailedError 不算（错误链里同样有这个结束，
+		// 按 502 交出，见 aistudio/full_output.go；登记的期限原因随后由 endHold 清掉）
+		var heldInterrupted *aistudio.ContinuationInterruptedError
+		var heldFailed *aistudio.AntiTruncationFailedError
+		if err != nil && !errors.As(err, &heldFailed) && errors.As(err, &heldInterrupted) && phase.expireHeldRound() {
+			err = requestCtx.Err()
 		}
 		// 停止计时。计时已到时本次尝试的上下文已取消：即使恰好收到了首事件也按超时处理（还没有向客户端输出任何内容），
 		// 读完事件流确认上游 goroutine 退出后再释放租约；上游先返回的真实错误保留原样
@@ -6750,14 +6770,24 @@ func (service *trackedService) generateForModel(
 		if attemptCopies != nil {
 			err = errors.Join(err, attemptCopies.Cleanup())
 		}
+		// antiTruncationFailed：full- 扣住期间已得到可见正文（判定表的 D=是）之后救不回、按失败方式 error 结束（*AntiTruncationFailedError，
+		// 见 aistudio/full_output.go）。它作为这次尝试的首个事件到达，但上游这次正常返回过回复，账号状态也已由续写进度按流内错误的规则处理过
+		// 一次（见 long_output.go 的 continuationFailureState）：与失败方式 partial 时相同，照收到首事件记成功侧，不再按首事件错误处理
+		// （不写 4xx 证据、不冷却、不升档、不登记 403、不计入出口判定与过载），本服务内不换号、不换通道、不从头重来（错误文字里带着的
+		// 输入超限不改走 Build 或更高权益的账号，Worker 失败不在重建后重放，原生续写被拒不换号，docs/anti-truncation.md 3.7.4、3.16）
+		var antiFailed *aistudio.AntiTruncationFailedError
+		antiTruncationFailed := errors.As(attemptErr, &antiFailed)
 		// 工具约束违约（必须调用时扣住事件，违约多半作为这次尝试的首个事件到达，见 aistudio/tool_guard.go）：上游账号与出口这次都正常
 		// 返回了回复，照收到首事件记成功侧（与违约在首事件之后到达时相同），不计入出口的其他失败（见 egressCountsOther）
 		var contractErr *aistudio.ToolContractError
-		if generated && requestCtx.Err() == nil && errors.As(attemptErr, &contractErr) {
+		if generated && requestCtx.Err() == nil && (antiTruncationFailed || errors.As(attemptErr, &contractErr)) {
 			upstreamResponded()
 		}
-		// 上游返回的 4xx（不只 429）在请求日志记一行证据：方法、状态、文案、details 类型与原文（见 upstream_error_log.go）
-		service.logUpstreamClientError(request.ID, accountLabel, attemptErr, "")
+		// 上游返回的 4xx（不只 429）在请求日志记一行证据：方法、状态、文案、details 类型与原文（见 upstream_error_log.go）；
+		// 抗截断救不回的错误已在续写进度里记过（末尾写“自动续写第 N 轮”），不重复
+		if !antiTruncationFailed {
+			service.logUpstreamClientError(request.ID, accountLabel, attemptErr, "")
+		}
 		trace.FinishAttempt(err)
 		failedAttempt := api.RequestAttempt{
 			Account: accountLabel, Channel: string(lease.Channel()), Error: err.Error(),
@@ -6771,6 +6801,22 @@ func (service *trackedService) generateForModel(
 		workerFailed := service.workers.WorkerFailed(request.AccountID)
 		waaRuntimeFailed := aistudio.DefinitiveWAARuntimeFailure(err)
 		workerReplaced := errors.Is(err, errAccountWorkerReplaced)
+		if antiTruncationFailed {
+			// 抗截断救不回（见上文 antiTruncationFailed）：不可重试，跳过下面按首事件错误的全部处理。额度试探的名额已随成功侧出结论
+			// （借来的租约没有结论时在这里放开）；租约照常释放，Worker 失败或 WAA 运行态失效时只登记后台关闭、不等待（不在它上面重放）
+			probe.endAttempt(attemptErr)
+			inputLimitErr = nil
+			_, _, _, recoveryErr := service.recoverWorkerOnce(
+				requestCtx, lease, request.AccountID, workerGeneration, recoveredWorker,
+				needsWAARuntimeRecovery(err, false, workerFailed, workerReplaced),
+				workerFailed || waaRuntimeFailed, 0,
+			)
+			lease = nil
+			if recoveryErr != nil {
+				err = errors.Join(err, recoveryErr)
+			}
+			break
+		}
 		localWorkerFailure := (workerFailed || workerReplaced) && requestCtx.Err() == nil
 		retryable := retryableGenerateAccountError(requestCtx, attemptErr) || localWorkerFailure ||
 			driveMissing && (unbound || fileBound) && requestCtx.Err() == nil
@@ -8013,6 +8059,12 @@ func selectionErrorReplaces(err error, acquireErr error, replayUnavailable bool)
 }
 
 func retryableGenerateAccountError(ctx context.Context, err error) bool {
+	// 抗截断救不回、按失败方式 error 返回的错误（full- 扣住期间已写出内容后救不回，见 aistudio/full_output.go）：本服务内不换号、不从头重来
+	// （否则会在新账号上从第一轮整段重来、再救 5 轮），是否换渠道交给中转（docs/anti-truncation.md 3.7.4）
+	var failed *aistudio.AntiTruncationFailedError
+	if errors.As(err, &failed) {
+		return false
+	}
 	if errors.Is(err, errStreamClosedBeforeFirstEvent) || errors.Is(err, aistudio.ErrAccountCoolingDown) {
 		return true
 	}

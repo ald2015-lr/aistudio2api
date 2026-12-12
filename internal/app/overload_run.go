@@ -433,7 +433,9 @@ func (run *overloadRun) wrapEnd(ctx context.Context, err error, cut bool, tried 
 	}
 	var overloaded *aistudio.ModelOverloadedError
 	var quota *aistudio.PrimaryQuotaError
-	if errors.As(err, &overloaded) || errors.As(err, &quota) || !aistudio.ModelOverloadFailure(err) {
+	// 抗截断救不回、按失败方式 error 返回的错误（原因可能是过载收紧中不在同账号续写）：对外照 502 返回，不包装成过载的 503
+	var failed *aistudio.AntiTruncationFailedError
+	if errors.As(err, &overloaded) || errors.As(err, &quota) || errors.As(err, &failed) || !aistudio.ModelOverloadFailure(err) {
 		return err
 	}
 	var rpcError *aistudio.RPCError

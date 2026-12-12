@@ -12,15 +12,16 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 )
 
-// 模型名带 long- 前缀的自动续写与抗截断（续写与判定见 aistudio/continuation.go、rescue.go，前缀解析见 api/model_alias.go，
-// 方案见 docs/anti-truncation.md）。生成服务这一侧负责：
-//   - 开关与默认总上限（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS，可热更新）：关闭时 long- 前缀照常解析，按普通请求处理；
-//     打开时给请求填上抗截断参数（第 8 步之前为常量，见 prepareAntiTruncation）；
+// 模型名带 long-、full- 前缀的自动续写与抗截断（续写与判定见 aistudio/continuation.go、rescue.go，full- 的一次性交付见 aistudio/full_output.go，
+// 前缀解析见 api/model_alias.go，方案见 docs/anti-truncation.md）。生成服务这一侧负责：
+//   - 开关与默认总上限（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS，可热更新）：关闭时 long-、full- 前缀照常解析，按普通请求处理（第 8 步之前
+//     full- 跟随 LONG_OUTPUT_ENABLED）；打开时给请求填上抗截断参数（第 8 步之前为常量，见 prepareAntiTruncation）；
 //   - 只在 Playground GenerateContent 续写：选号先在所有账号的 Playground 里选（PlaygroundFirst，没有可用的 Playground 账号时
 //     去掉再选，见 generateWithRetry），不拿来做 Build 试探；Interaction 模型与经 Build 发送的尝试按普通请求处理，各写一行说明；
 //     按模型目录建不出续写计划时同样写一行原因；
-//   - 期限：首事件前期限与首事件超时只管第一轮（收到首事件后就停了）；决定发下一轮时总时长上限从此刻重新计算、开始发送时再算一次
-//     （照上游每轮重新计时），但不超过续写的绝对总时长上限（总时长上限的 longOutputDurationFactor 倍，见 generate_context.go）；
+//   - 期限：首事件前期限与首事件超时只管第一轮（收到首事件后就停了；full- 扣住期间首事件计时暂停，按上游活动判空闲）；long- 决定发下一轮时
+//     总时长上限从此刻重新计算、开始发送时再算一次（照上游每轮重新计时），但不超过续写的绝对总时长上限（总时长上限的 longOutputDurationFactor 倍，
+//     见 generate_context.go）；只带 full- 时不重新计算（整个请求以第一轮开始时算出的总时长上限为准，见 beginFullRound），两个前缀叠加时按 long-；
 //     轮与轮之间等号池准入时暂停首事件后空闲期限的计时，开始发送下一轮时从此刻重新计（准备 WAA proof、等响应头各刷新一次），
 //     不会把两轮之间的准备误判为上游空闲。每一轮（第一轮起）本服务的首事件后空闲期限、总时长上限或绝对总时长上限到期时只结束当前这一轮
 //     （第一轮 generateContext.beginFirstRound、第二轮起 beginLongRound 登记这一轮的结束函数，结束原因按阶段传入 aistudio.RoundDeadlineError）：
@@ -32,8 +33,30 @@ import (
 // 续写在同一个租约上进行：不换号、不重新排队（主用模型的排队预算只在第一轮选号时生效），租约在整段输出结束后才释放；
 // 用量账本、重复回复检测与降级判定只看合并后的一条事件流，各记一次
 
-// longOutputBuildNote 为 long- 请求的尝试经 Build 通道发送时写的说明
-const longOutputBuildNote = "模型名带 long- 前缀，但本次经 Build 通道发送：自动续写只在 Playground 通道进行，按普通请求处理"
+// longOutputBuildNote 为 long-、full- 请求的尝试经 Build 通道发送时写的说明（%s 为前缀写法，见 antiTruncationPrefix）
+const longOutputBuildNote = "模型名带 %s 前缀，但本次经 Build 通道发送：自动续写只在 Playground 通道进行，按普通请求处理"
+
+// fullOutputStackedNote 为模型名同时带 long- 与 full- 时写的说明（docs/anti-truncation.md 3.2.2）
+const fullOutputStackedNote = "同时带 long- 与 full-：一次性交付，总时长按 long-"
+
+// fullOutputHoldNote 为 full- 请求扣住输出、首事件等待时写的说明（代替“等待工具调用”，docs/anti-truncation.md 3.17 第 15 条）
+const fullOutputHoldNote = "full- 一次性交付：扣住输出直到写完"
+
+// antiTruncationPrefix 返回请求带的前缀写法（long-、full-，两个都带时为“long- 与 full-”）：Interactions 入口的 full- 流式请求退回边写边发、
+// 按 long- 生成（Alias.FullStreamed）时仍写 full-
+func antiTruncationPrefix(request aistudio.GenerateRequest) string {
+	long, full := request.LongOutput, request.FullOutput
+	if alias := request.Alias; alias != nil && alias.FullStreamed && !alias.Long {
+		long, full = false, true
+	}
+	switch {
+	case long && full:
+		return "long- 与 full-"
+	case full:
+		return "full-"
+	}
+	return "long-"
+}
 
 // setLongOutput 应用自动续写设置（启动时与服务配置页保存后，之后开始的请求立即生效）
 func (service *trackedService) setLongOutput(enabled bool, maxTokens int) {
@@ -41,32 +64,40 @@ func (service *trackedService) setLongOutput(enabled bool, maxTokens int) {
 	service.longOutputMaxTokens.Store(int64(maxTokens))
 }
 
-// prepareAntiTruncation 在选号前处理 long- 请求（自动续写与抗截断，见 docs/anti-truncation.md）：开关关闭或模型经 Interaction 生成时
-// 清除续写标记并写一行说明；否则填上默认总上限与抗截断参数（第 8 步之前为常量：每请求最多救援 aistudio.AntiTruncationDefaultRounds 轮、
-// 救不回时交出已写内容），写一行“已识别”（是否续写在发送时按该账号的模型目录决定，建不出计划时另写原因）。request.Model 已是规范模型 ID
+// prepareAntiTruncation 在选号前处理 long-、full- 请求（自动续写与抗截断，见 docs/anti-truncation.md）：开关关闭（第 8 步之前 full- 同样跟随
+// LONG_OUTPUT_ENABLED）或模型经 Interaction 生成时清除两个标记并写一行说明（措辞两种前缀相同）；否则填上默认总上限与抗截断参数（第 8 步之前
+// 为常量：每请求最多救援 aistudio.AntiTruncationDefaultRounds 轮、救不回时交出已写内容），写一行“已识别”（是否续写在发送时按该账号的模型
+// 目录决定，建不出计划时另写原因），两个前缀叠加时另写一行。request.Model 已是规范模型 ID
 func (service *trackedService) prepareAntiTruncation(request *aistudio.GenerateRequest) {
-	if !request.LongOutput {
+	if !request.LongOutput && !request.FullOutput {
 		return
 	}
+	prefix := antiTruncationPrefix(*request)
 	switch {
 	case !service.longOutputEnabled.Load():
-		request.LongOutput = false
+		request.LongOutput, request.FullOutput = false, false
 		service.requests.logRequestProgress(request.ID, "service", "INFO",
-			"模型名带 long- 前缀，但自动续写已关闭（LONG_OUTPUT_ENABLED=false），按普通请求处理")
+			"模型名带 "+prefix+" 前缀，但自动续写已关闭（LONG_OUTPUT_ENABLED=false），按普通请求处理")
 	case service.pool.InteractionModel(request.Model):
-		request.LongOutput = false
+		request.LongOutput, request.FullOutput = false, false
 		service.requests.logRequestProgress(request.ID, "service", "INFO",
-			"模型名带 long- 前缀，但该模型经 Interaction 通道生成：自动续写只在 Playground GenerateContent 进行，按普通请求处理")
+			"模型名带 "+prefix+" 前缀，但该模型经 Interaction 通道生成：自动续写只在 Playground GenerateContent 进行，按普通请求处理")
 	default:
 		request.LongOutputDefaultTokens = service.longOutputMaxTokens.Load()
-		request.AntiTruncation = &aistudio.AntiTruncationOptions{MaxRounds: aistudio.AntiTruncationDefaultRounds}
+		if request.AntiTruncation == nil {
+			// 第 8 步之前为常量（每请求最多救援 5 轮、失败方式 partial）；已经带着参数时保留（协议层不设，只有测试经内部参数把失败方式设为 error）
+			request.AntiTruncation = &aistudio.AntiTruncationOptions{MaxRounds: aistudio.AntiTruncationDefaultRounds}
+		}
 		limit := "未给出（能力码 91 的模型按官网续写总量，其他模型按 LONG_OUTPUT_MAX_TOKENS）"
 		if request.Config.MaxOutputTokens != nil {
 			limit = fmt.Sprintf("%d", *request.Config.MaxOutputTokens)
 		}
 		service.requests.logRequestProgress(request.ID, "service", "INFO", fmt.Sprintf(
-			"模型名带 long- 前缀已识别，发送时按模型目录决定是否自动续写 | 客户端输出上限=%s | LONG_OUTPUT_MAX_TOKENS=%d",
-			limit, request.LongOutputDefaultTokens))
+			"模型名带 %s 前缀已识别，发送时按模型目录决定是否自动续写 | 客户端输出上限=%s | LONG_OUTPUT_MAX_TOKENS=%d",
+			prefix, limit, request.LongOutputDefaultTokens))
+		if request.LongOutput && request.FullOutput {
+			service.requests.logRequestProgress(request.ID, "service", "INFO", fullOutputStackedNote)
+		}
 	}
 }
 
@@ -85,6 +116,10 @@ type continuationAttempt struct {
 	phase    *generateContext
 	activity *upstreamActivity
 	notes    *longOutputNotes
+	// prefix 为请求带的前缀写法（见 antiTruncationPrefix）；full 为 full- 请求（建不出续写计划时仍扣住输出、一次性交付）；fullOnly 为只带 full-
+	// 的请求（不叠加 long-）：续写的后续轮次不重新计算总时长上限
+	prefix         string
+	full, fullOnly bool
 	// rounds 为本次尝试进入了续写的后续轮次（与收到首个上游事件共用一个标记）：之后的请求阶段只来自续写的后续轮次，
 	// 阶段观察者只刷新空闲计时，不再逐阶段写日志，也不启动首事件计时（首事件计时只管第一轮，见 generateWithRetry）
 	rounds *atomic.Bool
@@ -120,8 +155,17 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 		if progress.Stage == aistudio.ContinuationSkipped {
 			// 发送前报告（还没有上游活动），一个请求最多写一次
 			if attempt.notes == nil || attempt.notes.skipped.CompareAndSwap(false, true) {
+				prefix := attempt.prefix
+				if prefix == "" {
+					prefix = "long-"
+				}
+				ending := "，按普通请求处理"
+				if attempt.full {
+					// full- 请求建不出续写计划时仍扣住输出、写完一次性交付（见 aistudio/full_output.go），只是不续写、不加结束标记
+					ending = "，仍扣住输出、写完一次性交付"
+				}
 				service.requests.logRequestProgress(requestID, accountLabel, "INFO",
-					"模型名带 long- 前缀，本次不自动续写："+progress.Stop+"，按普通请求处理")
+					"模型名带 "+prefix+" 前缀，本次不自动续写："+progress.Stop+ending)
 			}
 			return
 		}
@@ -148,16 +192,23 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 				if attempt.rounds != nil {
 					attempt.rounds.Store(true)
 				}
-				// 接着发下一轮：等号池准入的这段时间不算上游空闲，开始发送时恢复计时；总时长上限从此刻重新计算，
+				// 接着发下一轮：等号池准入的这段时间不算上游空闲，开始发送时恢复计时；总时长上限从此刻重新计算（只带 full- 时不重新计算），
 				// 并登记这一轮的结束函数：本服务的期限到期时只结束这一轮
 				activity.pause()
-				remaining, ok := attempt.phase.beginLongRound(progress.Interrupt)
+				begin, stage, limit := attempt.phase.beginLongRound, aistudio.RoundDeadlineCeiling, "续写的绝对总时长上限"
+				if attempt.fullOnly {
+					begin, stage, limit = attempt.phase.beginFullRound, aistudio.RoundDeadlineTotal, "总时长上限"
+				}
+				remaining, ok := begin(progress.Interrupt)
 				if idle := attempt.phase.idleTimeout(); ok && progress.Interrupt != nil && remaining < idle {
-					// 离绝对总时长上限不到一个首事件后空闲期限：下一轮多半来不及写出内容就被截断，白占一次请求额度（按阶段传入，
-					// 续写体面结束，不比对文字）
+					// 离绝对总时长上限（只带 full- 时为总时长上限）不到一个首事件后空闲期限：下一轮多半来不及写出内容就被截断，白占一次请求额度
+					// （按阶段传入，续写体面结束，不比对文字）
+					span := attempt.phase.longLimit
+					if attempt.fullOnly {
+						span = attempt.phase.maxDuration
+					}
 					progress.Interrupt(&aistudio.RoundDeadlineError{
-						Stage:  aistudio.RoundDeadlineCeiling,
-						Reason: fmt.Sprintf("离续写的绝对总时长上限 %s 不到 %s，不再续写", attempt.phase.longLimit, idle),
+						Stage: stage, Reason: fmt.Sprintf("离%s %s 不到 %s，不再续写", limit, span, idle),
 					})
 				}
 			}
@@ -167,9 +218,12 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 				service.requests.logRequestProgress(requestID, accountLabel, "INFO", continuationWaitMessage(progress))
 			}
 		case aistudio.ContinuationSending:
-			// 同一轮第二次发送（原生预填充被拒、改补用户消息重发）的说明由生成服务经请求说明写一行，与客户端预填充被拒时同一写法
+			// 同一轮第二次发送（原生预填充被拒、改补用户消息重发）的说明由生成服务经请求说明写一行，与客户端预填充被拒时同一写法。
+			// 只带 full- 时不重新计算总时长上限
 			activity.resume()
-			attempt.phase.renewTotal()
+			if !attempt.fullOnly {
+				attempt.phase.renewTotal()
+			}
 		case aistudio.ContinuationFailed:
 			attempt.phase.endLongRound()
 			activity.resume()
@@ -185,7 +239,8 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 			}
 			service.requests.logRequestProgress(requestID, accountLabel, level, message)
 			if !progress.LogOnly {
-				// 按配置返回错误时只写日志：错误另作为流内错误交给转发处理一次账号状态，不重复处理
+				// long- 请求按配置返回错误时只写日志：错误另作为流内错误交给转发处理一次账号状态，不重复处理。full- 请求两种失败方式都在这里
+				// 处理（按配置返回错误时错误作为首个事件到达，换号循环不再按首事件错误处理，见 generateForModel 的 antiTruncationFailed）
 				service.continuationFailureState(attempt, progress.Round, progress.Err)
 			}
 			// 发送阶段失败的这一轮没有输出，输出中途失败的这一轮已输出的部分合并进了回复

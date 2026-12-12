@@ -12,7 +12,7 @@ import (
 
 // 抗截断的判定（docs/anti-truncation.md 3.4 判定表与护栏；续写循环见 continuation.go 的 decodeRounds）
 //
-// 范围：模型名带 long- 前缀、经 Playground 发送、建出了续写计划的请求（newContinuationPlan）。普通请求与没有计划的请求不经过这里。
+// 范围：模型名带 long-、full- 前缀、经 Playground 发送、建出了续写计划的请求（newContinuationPlan）。普通请求与没有计划的请求不经过这里。
 // 每一轮结束时按这一轮的完成帧或错误给出动作：照上游结束、延长轮、救援轮、按 3.16 体面结束（按 max_tokens 交出已写内容并附真实原因
 // Event.ProviderReason）、明确拦截如实结束，或把错误原样交回 Generate（第一轮还没向下游交出内容时，由 Generate 按现有规则重新生成、
 // 换号或报错）。续写只认白名单里的原因；本服务不认识或读不出的结束原因一律按拦截处理。本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，
@@ -21,7 +21,7 @@ import (
 // 带函数声明与 Google 内置工具（联网搜索、URL Context、代码执行、-online）的请求同样续写：本轮有客户端函数调用或媒体输出照旧停（第 18 行），
 // 代码执行与搜索来源不再停止续写（方案 3.10）。模型已经表现出想调工具之后，重新生成与救援轮在系统指令末尾加工具说明（tool_unavailable_hint.go）；
 // 同样的原因反复出现就停（同因护栏，same_cause.go）。加了结束标记的请求（end_marker.go）以 stop 结束却缺标记时发一轮标记核对（第 2 行，
-// 每请求 1 次）。full- 与救援换号见方案第 3–7 步
+// 每请求 1 次）。full- 请求的判定与 long- 相同，交付由 Generate 扣住、一次放出（full_output.go）。工具包裹与救援换号见方案第 3、7 步
 
 const (
 	// AntiTruncationDefaultRounds 为每请求最多的救援轮数（第 8 步之前的常量，docs/anti-truncation.md 1.1 第 15 条）
@@ -250,6 +250,9 @@ type roundVerdict struct {
 type rescueRun struct {
 	maxRounds    int
 	failureError bool
+	// held 为 full- 请求（Generate 扣住整篇回复，见 full_output.go）：按失败方式 error 结束时错误作为首个事件交给生成服务、不经流内错误的处理，
+	// 续写失败进度照常处理账号状态（不只写日志，见 finishGraceful）
+	held bool
 	// rescues 为已发出的救援轮数，extensions 为已发出的延长轮数
 	rescues, extensions int
 	// same 为请求的同因护栏状态（异常结束续写的 other/unspecified 与工具类、MALFORMED_RESPONSE 续写、浏览器无回应续写、思考耗尽重发各 1 次，
@@ -269,11 +272,12 @@ type rescueRun struct {
 
 // newRescueRun 按请求的抗截断参数建立这一次 Generate 的计数
 func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun {
-	run := &rescueRun{maxRounds: AntiTruncationDefaultRounds}
+	run := &rescueRun{maxRounds: AntiTruncationDefaultRounds, held: request.FullOutput}
 	if options := request.AntiTruncation; options != nil {
 		run.maxRounds = min(max(options.MaxRounds, 0), 8)
-		// 救不回时返回错误只对客户端要求非流式的请求生效（long- 的流式请求固定交出已写内容，docs/anti-truncation.md 1.1 第 4 条）
-		run.failureError = options.FailureError && !request.Stream
+		// 救不回时返回错误对全部 full- 请求（一次性交付，客户端要求流式也管）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出
+		// 已写内容，docs/anti-truncation.md 1.1 第 4 条）
+		run.failureError = options.FailureError && (!request.Stream || request.FullOutput)
 	}
 	if rounds != nil {
 		run.same = rounds.same

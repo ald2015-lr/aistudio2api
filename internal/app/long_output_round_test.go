@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -291,12 +292,12 @@ func TestLongOutputSelectsPlaygroundAcrossAccounts(t *testing.T) {
 			t.Fatalf("第 %d 次尝试 = %v，期望取另一个账号的 Playground", index+1, calls)
 		}
 	}
-	if progressLogged(service, longOutputBuildNote) {
+	if progressLogged(service, fmt.Sprintf(longOutputBuildNote, "long-")) {
 		t.Fatal("取到 Playground 时不应写经 Build 发送的说明")
 	}
 	cool(accountB)
 	calls := runLongChannelRequest(t, service, recorder, "req-long-fallback")
-	if len(calls) != 1 || !strings.HasSuffix(calls[0], "/build") || !progressLogged(service, longOutputBuildNote) {
+	if len(calls) != 1 || !strings.HasSuffix(calls[0], "/build") || !progressLogged(service, fmt.Sprintf(longOutputBuildNote, "long-")) {
 		t.Fatalf("尝试 = %v，期望所有 Playground 都冷却时退回 Build 并写一行说明", calls)
 	}
 }

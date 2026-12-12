@@ -67,9 +67,10 @@ const (
 	markerAfterMalformedStop = "缺结束标记，malformed_response 之后不核对"
 )
 
-// endMarkerWanted 判断请求在加结束标记的范围内：第 2 步为 long- 请求；第 3 步起另含不能包裹、关了包裹的 full- 请求（包裹降级的从下一轮起加）
+// endMarkerWanted 判断请求在加结束标记的范围内：long- 请求与 full- 请求（工具包裹做好之前 full- 一律加标记；之后为不能包裹、关了包裹的
+// full- 请求，包裹降级的从下一轮起加）。跳过的形态照 endMarkerSkipReason
 func endMarkerWanted(request GenerateRequest) bool {
-	return request.LongOutput
+	return request.LongOutput || request.FullOutput
 }
 
 // endMarkerSkipReason 判断这次发送加不加结束标记（docs/anti-truncation.md 3.5.1）：wanted 为请求在范围内；reason 为范围内不加的原因（为空即加）。
