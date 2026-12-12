@@ -239,7 +239,16 @@ func (c *Config) resetKey(key string) {
 	case "MEDIA_MAX_SIZE":
 		c.Media.MaxBytes = media.MaxBytes
 	case "CLUSTER_MODE":
-		c.Cluster = DefaultClusterSettings()
+		// 只改模式：四个容量键各有自己的一项
+		c.Cluster.Mode = DefaultClusterSettings().Mode
+	case "CLUSTER_BROWSERS_PER_CORE":
+		c.Cluster.BrowsersPerCore = ""
+	case "CLUSTER_BROWSER_MEM_GB":
+		c.Cluster.BrowserMemGB = ""
+	case "CLUSTER_MEM_RESERVE_GB":
+		c.Cluster.MemReserveGB = ""
+	case "CLUSTER_BROWSER_NICE":
+		c.Cluster.BrowserNice = ""
 	}
 }
 
@@ -484,5 +493,18 @@ var configChecks = []configCheck{
 	{keys: []string{"MEDIA_RETENTION"}, check: func(c Config) error { return c.Media.validateRetention() }},
 	{keys: []string{"MEDIA_MAX_SIZE"}, check: func(c Config) error { return c.Media.validateMaxSize() }},
 	// 多服务器模式：写错时按没有设置（off）启动、记入无效项，不阻止启动
-	{keys: []string{"CLUSTER_MODE"}, check: func(c Config) error { return c.Cluster.validate() }},
+	{keys: []string{"CLUSTER_MODE"}, check: func(c Config) error { return c.Cluster.validateMode() }},
+	// 多服务器的容量参数与浏览器优先级：写错时按没有设置（默认值）启动、记入无效项，不阻止启动
+	{keys: []string{"CLUSTER_BROWSERS_PER_CORE"}, check: func(c Config) error {
+		return validateClusterSetting("CLUSTER_BROWSERS_PER_CORE", c.Cluster.BrowsersPerCore)
+	}},
+	{keys: []string{"CLUSTER_BROWSER_MEM_GB"}, check: func(c Config) error {
+		return validateClusterSetting("CLUSTER_BROWSER_MEM_GB", c.Cluster.BrowserMemGB)
+	}},
+	{keys: []string{"CLUSTER_MEM_RESERVE_GB"}, check: func(c Config) error {
+		return validateClusterSetting("CLUSTER_MEM_RESERVE_GB", c.Cluster.MemReserveGB)
+	}},
+	{keys: []string{"CLUSTER_BROWSER_NICE"}, check: func(c Config) error {
+		return validateClusterSetting("CLUSTER_BROWSER_NICE", c.Cluster.BrowserNice)
+	}},
 }

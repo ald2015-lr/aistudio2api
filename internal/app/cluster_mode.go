@@ -448,12 +448,37 @@ func (service clusterAdminService) ClusterSummary(context.Context) (any, error) 
 	return nil, errClusterOff
 }
 
-// ClusterSettings 返回多服务器设置
+// ClusterSettings 返回多服务器设置（C2 的 {"mode"}；路由用 ClusterSettingsFull，见 api.ClusterFleet）
 func (service clusterAdminService) ClusterSettings(context.Context) (api.ClusterSettingsDTO, error) {
 	return api.ClusterSettingsDTO{Mode: service.ClusterMode()}, nil
 }
 
-// UpdateClusterSettings 修改多服务器设置：主控可以关闭主控模式（见 cluster_switch.go 的 updateClusterSettings）
-func (service clusterAdminService) UpdateClusterSettings(_ context.Context, value api.ClusterSettingsDTO) (api.ClusterSettingsDTO, error) {
-	return service.manager.updateClusterSettings(value)
+// UpdateClusterSettings 修改多服务器设置（C2 的只改模式；路由用 UpdateClusterSettingsPartial），回答只有模式
+func (service clusterAdminService) UpdateClusterSettings(ctx context.Context, value api.ClusterSettingsDTO) (api.ClusterSettingsDTO, error) {
+	result, err := service.UpdateClusterSettingsPartial(ctx, api.ClusterSettingsUpdate{Mode: &value.Mode}, api.ClusterRequestMeta{})
+	if err != nil {
+		return api.ClusterSettingsDTO{}, err
+	}
+	switch value := result.(type) {
+	case api.ClusterSettingsDTO:
+		return value, nil
+	case api.ClusterSettingsFull:
+		return api.ClusterSettingsDTO{Mode: value.Mode}, nil
+	}
+	return api.ClusterSettingsDTO{Mode: service.ClusterMode()}, nil
+}
+
+// ClusterSettingsFull 返回主控的全部多服务器设置（api.ClusterFleet；见 cluster_switch.go 的 clusterSettingsFull）
+func (service clusterAdminService) ClusterSettingsFull(context.Context) (api.ClusterSettingsFull, error) {
+	if service.manager.cluster.snapshot().controller == nil {
+		return api.ClusterSettingsFull{}, errClusterOff
+	}
+	return service.manager.clusterSettingsFull()
+}
+
+// UpdateClusterSettingsPartial 逐项修改多服务器设置（api.ClusterFleet）：主控可以改四个容量键、关闭主控模式（见 cluster_switch.go 的
+// updateClusterSettings）
+func (service clusterAdminService) UpdateClusterSettingsPartial(_ context.Context, update api.ClusterSettingsUpdate,
+	meta api.ClusterRequestMeta) (any, error) {
+	return service.manager.updateClusterSettings(update, meta)
 }

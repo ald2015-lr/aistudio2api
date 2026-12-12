@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +44,12 @@ var (
 	}
 	errClusterModeFromEnvironment = &adminOperationError{
 		status: http.StatusConflict, code: "cluster_mode_from_environment", message: "CLUSTER_MODE 由进程环境变量设置，要在启动环境里修改",
+	}
+	// errClusterModeInvalidInFile 为 .env 里的 CLUSTER_MODE 写错了（主控按 state.json 照常运行）而请求没写 mode：只改容量键会把写错的
+	// 模式原样写回、写回时校验失败，所以不写，要求连同模式一起提交
+	errClusterModeInvalidInFile = &adminOperationError{
+		status: http.StatusConflict, code: "cluster_mode_invalid_in_file",
+		message: ".env 里的 CLUSTER_MODE 写错了：请同时选择模式一起保存，或先改正 .env",
 	}
 )
 
@@ -244,43 +251,187 @@ func (state *clusterRuntime) refreshGateLocked(next *runtimeGeneration) string {
 	return ""
 }
 
-// updateClusterSettings 为多服务器设置接口（PUT /api/cluster/settings，只有主控）：模式写错或为空时 400 invalid_config；node 回 409
-// （节点只能由主控装机写入）；controller 不写文件、返回当前设置；off 时 CLUSTER_MODE 来自进程环境变量、有属于节点的账户或现有 .env
-// 读不出来回 409，否则在 envSaveMu 内只改 .env 里的 CLUSTER_MODE（写 CLUSTER_MODE=off，其余行按文件原样：不并入进程环境变量、不补
-// 默认值，见 config.SaveClusterSettings），写 L27，放开 envSaveMu 之后热切换（关闭主控模式，L20）。返回热切换之后的设置
-func (manager *runtimeManager) updateClusterSettings(value api.ClusterSettingsDTO) (api.ClusterSettingsDTO, error) {
-	mode, err := config.NormalizeClusterMode(value.Mode)
-	if err != nil || mode == "" {
-		return api.ClusterSettingsDTO{}, invalidConfigError(errors.New(clusterModeInvalidMessage))
-	}
+// clusterSettingChange 为设置接口要改的一个容量键：value 为规范的原文（config.NormalizeClusterSetting）
+type clusterSettingChange struct {
+	key, value string
+}
+
+// updateClusterSettings 为多服务器设置接口（PUT /api/cluster/settings，只有主控；C3 起逐项修改，没写的字段不改）：
+//  1. 五个字段都没写，或 mode 写错、为空时 400 invalid_config（C2 的文案）；mode 为 node 时 409（节点只能由主控装机写入）；
+//  2. 容量键按 config.NormalizeClusterSetting 校验（400 invalid_config，文案写明键与范围），再查进程环境变量：设了的键 409
+//     cluster_setting_from_environment；
+//  3. mode 为 off 时按 C2 的顺序检查：CLUSTER_MODE 来自进程环境变量、有属于节点的账户 409；现有 .env 读不出来时 409 config_unreadable
+//     （不论改什么都不写）；
+//  4. 在 envSaveMu 内读 .env 里的多服务器设置（原文），只改要改的字段整体写回（config.SaveClusterSettings：其余行按文件原样，不并入进程
+//     环境变量、不补默认值）。文件里的 CLUSTER_MODE 写错了而请求没写 mode 时 409 cluster_mode_invalid_in_file、不写（写回会因模式无效
+//     失败）；请求写了 controller 时把它写进文件。取值与文件相同、模式不用改时不写文件；
+//  5. 写了文件时：每个改了的容量键一行 L49（按键的顺序），写了模式时再写 L27；放开 envSaveMu 之后热切换（关闭主控模式时 L20）。
+//
+// 返回热切换之后的设置：已关闭主控模式时为 C2 的 {"mode":"off"}，否则为全部设置（clusterSettingsFull）。meta 留给审计（之后的提交）
+func (manager *runtimeManager) updateClusterSettings(update api.ClusterSettingsUpdate, _ api.ClusterRequestMeta) (any, error) {
 	controller := manager.cluster.snapshot().controller
 	if controller == nil {
-		return api.ClusterSettingsDTO{}, errClusterOff
+		return nil, errClusterOff
 	}
-	switch mode {
-	case config.ClusterModeNode:
-		return api.ClusterSettingsDTO{}, errClusterNodeModeManaged
-	case config.ClusterModeController:
-		return api.ClusterSettingsDTO{Mode: manager.cluster.currentMode().String()}, nil
+	if update.Mode == nil && update.BrowsersPerCore == nil && update.BrowserMemGB == nil && update.MemReserveGB == nil &&
+		update.BrowserNice == nil {
+		return nil, invalidConfigError(errors.New(clusterModeInvalidMessage))
 	}
-	if value, ok := os.LookupEnv("CLUSTER_MODE"); ok && strings.TrimSpace(value) != "" {
-		return api.ClusterSettingsDTO{}, errClusterModeFromEnvironment
+	mode := ""
+	if update.Mode != nil {
+		normalized, err := config.NormalizeClusterMode(*update.Mode)
+		if err != nil || normalized == "" {
+			return nil, invalidConfigError(errors.New(clusterModeInvalidMessage))
+		}
+		if normalized == config.ClusterModeNode {
+			return nil, errClusterNodeModeManaged
+		}
+		mode = normalized
 	}
-	if controller.nodesHoldAccounts() {
-		return api.ClusterSettingsDTO{}, errClusterNodesHoldAccounts
+	changes, err := clusterSettingChanges(update)
+	if err != nil {
+		return nil, err
+	}
+	if mode == config.ClusterModeOff {
+		if value, ok := os.LookupEnv("CLUSTER_MODE"); ok && strings.TrimSpace(value) != "" {
+			return nil, errClusterModeFromEnvironment
+		}
+		if controller.nodesHoldAccounts() {
+			return nil, errClusterNodesHoldAccounts
+		}
 	}
 	if _, err := config.Load(manager.configPath); err != nil {
-		return api.ClusterSettingsDTO{}, &adminOperationError{
+		return nil, &adminOperationError{
 			status: http.StatusConflict, code: "config_unreadable",
 			message: "现有配置文件读取失败，未保存（请先修正 .env）: " + clusterErrorText(err),
 		}
 	}
-	if err := manager.withEnvSave(func() error {
-		return config.SaveClusterSettings(manager.configPath, config.ClusterSettings{Mode: mode})
-	}); err != nil {
-		return api.ClusterSettingsDTO{}, cluster.Pathless(err)
+	var changed []clusterSettingChange
+	modeWritten := ""
+	err = manager.withEnvSave(func() error {
+		current, err := config.ReadClusterSettingsFile(manager.configPath)
+		if err != nil {
+			return err
+		}
+		_, modeErr := config.NormalizeClusterMode(current.Mode)
+		switch {
+		case modeErr != nil && mode == "":
+			return errClusterModeInvalidInFile
+		case mode == config.ClusterModeOff, modeErr != nil:
+			current.Mode, modeWritten = mode, mode
+		}
+		for _, change := range changes {
+			if field := clusterSettingField(&current, change.key); *field != change.value {
+				*field = change.value
+				changed = append(changed, change)
+			}
+		}
+		if modeWritten == "" && len(changed) == 0 {
+			return nil
+		}
+		return config.SaveClusterSettings(manager.configPath, current)
+	})
+	if err != nil {
+		var operationErr *adminOperationError
+		if errors.As(err, &operationErr) {
+			return nil, err
+		}
+		return nil, cluster.Pathless(err)
 	}
-	manager.requests.logDurable("service", "INFO", clusterLogSettingsSaved(mode))
-	manager.applyClusterConfig()
-	return api.ClusterSettingsDTO{Mode: manager.cluster.currentMode().String()}, nil
+	if modeWritten != "" || len(changed) > 0 {
+		for _, change := range changed {
+			manager.requests.logDurable("service", "INFO", clusterLogSettingsKeySaved(change.key, change.value))
+		}
+		if modeWritten != "" {
+			manager.requests.logDurable("service", "INFO", clusterLogSettingsSaved(modeWritten))
+		}
+		manager.applyClusterConfig()
+	}
+	if manager.cluster.currentMode() == clusterOff {
+		return api.ClusterSettingsDTO{Mode: config.ClusterModeOff}, nil
+	}
+	return manager.clusterSettingsFull()
+}
+
+// clusterSettingChanges 校验请求里的容量键（按 ClusterConfigKeys 的顺序）：取值无效时 400 invalid_config（第一个无效的键，文案写明键与
+// 范围）；都有效时再查进程环境变量，设了的键 409 cluster_setting_from_environment（改 .env 不起作用）
+func clusterSettingChanges(update api.ClusterSettingsUpdate) ([]clusterSettingChange, error) {
+	var texts []clusterSettingChange
+	if update.BrowsersPerCore != nil {
+		texts = append(texts, clusterSettingChange{key: "CLUSTER_BROWSERS_PER_CORE", value: strconv.Itoa(*update.BrowsersPerCore)})
+	}
+	if update.BrowserMemGB != nil {
+		texts = append(texts, clusterSettingChange{key: "CLUSTER_BROWSER_MEM_GB", value: strconv.FormatFloat(*update.BrowserMemGB, 'f', -1, 64)})
+	}
+	if update.MemReserveGB != nil {
+		texts = append(texts, clusterSettingChange{key: "CLUSTER_MEM_RESERVE_GB", value: strconv.FormatFloat(*update.MemReserveGB, 'f', -1, 64)})
+	}
+	if update.BrowserNice != nil {
+		texts = append(texts, clusterSettingChange{key: "CLUSTER_BROWSER_NICE", value: strconv.Itoa(*update.BrowserNice)})
+	}
+	changes := make([]clusterSettingChange, 0, len(texts))
+	for _, text := range texts {
+		value, err := config.NormalizeClusterSetting(text.key, text.value)
+		if err != nil {
+			return nil, invalidConfigError(err)
+		}
+		changes = append(changes, clusterSettingChange{key: text.key, value: value})
+	}
+	for _, change := range changes {
+		if value, ok := os.LookupEnv(change.key); ok && strings.TrimSpace(value) != "" {
+			return nil, &adminOperationError{
+				status: http.StatusConflict, code: "cluster_setting_from_environment",
+				message: change.key + " 由进程环境变量设置，要在启动环境里修改",
+			}
+		}
+	}
+	return changes, nil
+}
+
+// clusterSettingField 返回 settings 里容量键 key 的字段
+func clusterSettingField(settings *config.ClusterSettings, key string) *string {
+	switch key {
+	case "CLUSTER_BROWSERS_PER_CORE":
+		return &settings.BrowsersPerCore
+	case "CLUSTER_BROWSER_MEM_GB":
+		return &settings.BrowserMemGB
+	case "CLUSTER_MEM_RESERVE_GB":
+		return &settings.MemReserveGB
+	}
+	return &settings.BrowserNice
+}
+
+// clusterSettingsFull 返回主控的全部多服务器设置（GET 与 PUT /api/cluster/settings 的回答）：模式为当前模式；四个容量键为生效值
+// （.env 与进程环境变量，没有设置或写错的按默认值）；from_environment 为进程环境变量里设了（去空白后非空）的多服务器键（按名字排序）；
+// mode_invalid_in_file 为 .env 里的 CLUSTER_MODE 写错了。主控公钥与指纹在添加节点之后才有（之后的提交填写）。现有 .env 读不出来时
+// 409 config_unreadable
+func (manager *runtimeManager) clusterSettingsFull() (api.ClusterSettingsFull, error) {
+	saved, err := config.Load(manager.configPath)
+	var file config.ClusterSettings
+	if err == nil {
+		file, err = config.ReadClusterSettingsFile(manager.configPath)
+	}
+	if err != nil {
+		return api.ClusterSettingsFull{}, &adminOperationError{
+			status: http.StatusConflict, code: "config_unreadable",
+			message: "现有配置文件读取失败（请先修正 .env）: " + clusterErrorText(err),
+		}
+	}
+	fromEnvironment := []string{}
+	for _, key := range config.ClusterConfigKeys {
+		if value, ok := os.LookupEnv(key); ok && strings.TrimSpace(value) != "" {
+			fromEnvironment = append(fromEnvironment, key)
+		}
+	}
+	slices.Sort(fromEnvironment)
+	_, modeErr := config.NormalizeClusterMode(file.Mode)
+	return api.ClusterSettingsFull{
+		Mode:              manager.cluster.currentMode().String(),
+		BrowsersPerCore:   saved.Cluster.BrowsersPerCoreValue(),
+		BrowserMemGB:      saved.Cluster.BrowserMemGBValue(),
+		MemReserveGB:      saved.Cluster.MemReserveGBValue(),
+		BrowserNice:       saved.Cluster.BrowserNiceValue(),
+		FromEnvironment:   fromEnvironment,
+		ModeInvalidInFile: modeErr != nil,
+	}, nil
 }

@@ -15,10 +15,12 @@ import (
 // 多服务器模式（CLUSTER_MODE）：off、controller、node，没有设置时按 off；写错时按没有设置启动并记入无效项；管理页不编辑，
 // 保存设置时沿用 .env 里的原行，文件里没有就不写（集群模式关闭时 .env 与加入多服务器之前逐字节相同）
 
-// TestClusterModeKeyPosition CLUSTER_MODE 是最后一个配置键，紧跟 ADMIN_PASSWORD（保存的 .env 里写在最后一行）
+// TestClusterModeKeyPosition CLUSTER_MODE 紧跟 ADMIN_PASSWORD，是多服务器的第一个键（C3 起其后是四个容量键，没有设置时都不写，
+// 只设了模式时 CLUSTER_MODE 仍在 .env 的最后一行；整段的位置见 TestClusterSettingsKeysPosition）
 func TestClusterModeKeyPosition(t *testing.T) {
-	if last := len(configKeys) - 1; configKeys[last] != "CLUSTER_MODE" || configKeys[last-1] != "ADMIN_PASSWORD" {
-		t.Fatalf("configKeys 的最后两项 = %q %q，期望 ADMIN_PASSWORD CLUSTER_MODE", configKeys[last-1], configKeys[last])
+	index := slices.Index(configKeys[:], "CLUSTER_MODE")
+	if index < 1 || configKeys[index-1] != "ADMIN_PASSWORD" || ClusterConfigKeys[0] != "CLUSTER_MODE" {
+		t.Fatalf("CLUSTER_MODE 应紧跟 ADMIN_PASSWORD、是多服务器的第一个键：configKeys 第 %d 项，ClusterConfigKeys %q", index, ClusterConfigKeys)
 	}
 	for _, key := range ClusterConfigKeys {
 		if !slices.Contains(configKeys[:], key) {
@@ -234,6 +236,44 @@ func TestClusterModeSaveIdenticalWithoutKey(t *testing.T) {
 		t.Fatalf("测试前提：键表应去掉 %d 个多服务器的键", len(ClusterConfigKeys))
 	}
 
+	for name, cfg := range clusterSaveSampleConfigs() {
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("%s：测试前提：配置应有效：%v", name, err)
+		}
+		want := renderEnv(keysWithout, cfg.saveValues(nil), nil)
+		if strings.Contains(string(want), "CLUSTER_") {
+			t.Fatalf("%s：不含多服务器键的渲染里有 CLUSTER_：\n%s", name, want)
+		}
+		path := filepath.Join(t.TempDir(), ".env")
+		if err := cfg.Save(path); err != nil {
+			t.Fatalf("%s：%v", name, err)
+		}
+		saved, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(saved) != string(want) {
+			t.Fatalf("%s：Save 写出的内容与不含多服务器键的渲染不同：\n%s\n---\n%s", name, saved, want)
+		}
+		// 文件里没有 CLUSTER_*（只有其他键）时沿用多服务器键：与 Save 相同
+		if err := os.WriteFile(path, []byte("ADMIN_PASSWORD=other\nINIT_TIMEOUT=1m\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.SaveKeepingUnset(path, ClusterConfigKeys, nil); err != nil {
+			t.Fatalf("%s：%v", name, err)
+		}
+		kept, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(kept) != string(want) {
+			t.Fatalf("%s：SaveKeepingUnset 写出的内容与不含多服务器键的渲染不同：\n%s\n---\n%s", name, kept, want)
+		}
+	}
+}
+
+// clusterSaveSampleConfigs 为比对保存内容用的三份配置：默认、静态固定分配、管理页的每个字段都改成非默认值（多服务器的键都没有设置）
+func clusterSaveSampleConfigs() map[string]Config {
 	fixed := Default()
 	fixed.AuthStates = "auth"
 	fixed.WAABackend = WAABackendGo
@@ -299,40 +339,7 @@ func TestClusterModeSaveIdenticalWithoutKey(t *testing.T) {
 	changed.AdminPassword = `p a s s '#'`
 	changed.ProxyPoolFixedAutoReplace = 0
 
-	for name, cfg := range map[string]Config{"默认": Default(), "固定分配": fixed, "页面字段都改过": changed} {
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("%s：测试前提：配置应有效：%v", name, err)
-		}
-		want := renderEnv(keysWithout, cfg.saveValues(nil), nil)
-		if strings.Contains(string(want), "CLUSTER_") {
-			t.Fatalf("%s：不含多服务器键的渲染里有 CLUSTER_：\n%s", name, want)
-		}
-		path := filepath.Join(t.TempDir(), ".env")
-		if err := cfg.Save(path); err != nil {
-			t.Fatalf("%s：%v", name, err)
-		}
-		saved, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(saved) != string(want) {
-			t.Fatalf("%s：Save 写出的内容与不含多服务器键的渲染不同：\n%s\n---\n%s", name, saved, want)
-		}
-		// 文件里没有 CLUSTER_*（只有其他键）时沿用多服务器键：与 Save 相同
-		if err := os.WriteFile(path, []byte("ADMIN_PASSWORD=other\nINIT_TIMEOUT=1m\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := cfg.SaveKeepingUnset(path, ClusterConfigKeys, nil); err != nil {
-			t.Fatalf("%s：%v", name, err)
-		}
-		kept, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if string(kept) != string(want) {
-			t.Fatalf("%s：SaveKeepingUnset 写出的内容与不含多服务器键的渲染不同：\n%s\n---\n%s", name, kept, want)
-		}
-	}
+	return map[string]Config{"默认": Default(), "固定分配": fixed, "页面字段都改过": changed}
 }
 
 // TestClusterModeJSONRoundTrip JSON 字段 cluster_mode 往返保留；没有设置时不写这一项，旧数据没有这一项时为没有设置

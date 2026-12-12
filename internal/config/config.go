@@ -161,6 +161,10 @@ var configKeys = [...]string{
 	"REQUEST_BODY_LOG",
 	"ADMIN_PASSWORD",
 	"CLUSTER_MODE",
+	"CLUSTER_BROWSERS_PER_CORE",
+	"CLUSTER_BROWSER_MEM_GB",
+	"CLUSTER_MEM_RESERVE_GB",
+	"CLUSTER_BROWSER_NICE",
 }
 
 // 补充池的使用方式（EXTRA_POOL_MODE）：share 为与主号池一起分担，overflow 为只在主号池不够时补充
@@ -780,6 +784,31 @@ func renderEnv(keys []string, values map[string]string, omitted map[string]struc
 	return []byte(output.String())
 }
 
+// RenderEnv 按 configKeys 的顺序生成整份 .env（与 Save 相同的取值与写法），但任何值含 \r、\n 或 \x00 时报错而不是去掉
+// （错误只写键名）；多服务器的键为空时不写。主控装机写节点的 .env 用它（经分发器的 write-env 从 stdin 写入）：
+// 页面保存照旧去掉换行（formatEnvValue），节点的 .env 不能悄悄改掉取值
+func (c Config) RenderEnv() ([]byte, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	values := c.saveValues(nil)
+	omitted := make(map[string]struct{})
+	for _, key := range ClusterConfigKeys {
+		if values[key] == "" {
+			omitted[key] = struct{}{}
+		}
+	}
+	for _, key := range configKeys {
+		if _, skip := omitted[key]; skip {
+			continue
+		}
+		if strings.ContainsAny(values[key], "\r\n\x00") {
+			return nil, fmt.Errorf("配置项 %s 的值含换行或控制字符，不能写进节点的 .env", key)
+		}
+	}
+	return renderEnv(configKeys[:], values, omitted), nil
+}
+
 // Validate 校验配置值是否能用于服务启动（逐项校验见 configChecks）
 func (c Config) Validate() error {
 	for _, item := range configChecks {
@@ -940,6 +969,11 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		ProxyPoolFixedAutoReplace int `json:"proxy_pool_fixed_auto_replace"`
 		// 多服务器模式：没有设置时不写这一项
 		ClusterMode string `json:"cluster_mode,omitempty"`
+		// 多服务器的容量参数与浏览器优先级（原文）：没有设置时不写
+		ClusterBrowsersPerCore string `json:"cluster_browsers_per_core,omitempty"`
+		ClusterBrowserMemGB    string `json:"cluster_browser_mem_gb,omitempty"`
+		ClusterMemReserveGB    string `json:"cluster_mem_reserve_gb,omitempty"`
+		ClusterBrowserNice     string `json:"cluster_browser_nice,omitempty"`
 	}
 	return json.Marshal(payload{
 		AuthStates:             c.AuthStates,
@@ -1000,6 +1034,10 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		// 固定分配下坏 IP 自动换的上限
 		ProxyPoolFixedAutoReplace: c.ProxyPoolFixedAutoReplace,
 		ClusterMode:               c.Cluster.Mode,
+		ClusterBrowsersPerCore:    c.Cluster.BrowsersPerCore,
+		ClusterBrowserMemGB:       c.Cluster.BrowserMemGB,
+		ClusterMemReserveGB:       c.Cluster.MemReserveGB,
+		ClusterBrowserNice:        c.Cluster.BrowserNice,
 	})
 }
 
@@ -1065,6 +1103,11 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		ProxyPoolFixedAutoReplace *int `json:"proxy_pool_fixed_auto_replace"`
 		// 多服务器模式：旧数据没有这一项时为没有设置（按 off）
 		ClusterMode string `json:"cluster_mode"`
+		// 多服务器的容量参数与浏览器优先级（原文）：没有这一项时为没有设置（按默认值）
+		ClusterBrowsersPerCore string `json:"cluster_browsers_per_core"`
+		ClusterBrowserMemGB    string `json:"cluster_browser_mem_gb"`
+		ClusterMemReserveGB    string `json:"cluster_mem_reserve_gb"`
+		ClusterBrowserNice     string `json:"cluster_browser_nice"`
 	}
 	var value payload
 	if err := json.Unmarshal(data, &value); err != nil {
@@ -1203,7 +1246,13 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		Media:                  media,
 		// 旧数据没有这一项时为默认 10
 		ProxyPoolFixedAutoReplace: intOrDefault(value.ProxyPoolFixedAutoReplace, DefaultProxyPoolFixedAutoReplace),
-		Cluster:                   ClusterSettings{Mode: strings.ToLower(strings.TrimSpace(value.ClusterMode))},
+		Cluster: ClusterSettings{
+			Mode:            strings.ToLower(strings.TrimSpace(value.ClusterMode)),
+			BrowsersPerCore: strings.TrimSpace(value.ClusterBrowsersPerCore),
+			BrowserMemGB:    strings.TrimSpace(value.ClusterBrowserMemGB),
+			MemReserveGB:    strings.TrimSpace(value.ClusterMemReserveGB),
+			BrowserNice:     strings.TrimSpace(value.ClusterBrowserNice),
+		},
 	}
 	if err := parsed.Validate(); err != nil {
 		return err

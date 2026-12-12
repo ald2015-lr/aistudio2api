@@ -1342,7 +1342,7 @@ func TestControllerInvalidModeResumes(t *testing.T) {
 }
 
 // TestControllerSummary 主控的服务器页摘要逐字为 {"mode":"controller","controller_id":"c-…","nodes":0,"local_accounts":4,"warnings":[]}；
-// 多服务器设置为 controller（修改见 cluster_switch_test.go）
+// 多服务器设置为 controller 与容量键的默认值（C3 起回答全部设置，见 cluster_settings_test.go；修改见 cluster_switch_test.go）
 func TestControllerSummary(t *testing.T) {
 	env := newControllerTestEnv(t, controllerTestOptions{})
 	env.controller.mu.Lock()
@@ -1354,7 +1354,7 @@ func TestControllerSummary(t *testing.T) {
 		t.Fatalf("摘要 = %d %q，期望 %q", recorder.Code, recorder.Body.String(), want)
 	}
 	if recorder := env.do(http.MethodGet, "/api/cluster/settings", ""); recorder.Code != http.StatusOK ||
-		recorder.Body.String() != `{"mode":"controller"}`+"\n" {
+		recorder.Body.String() != clusterSettingsFullBody(t, nil, nil, false) {
 		t.Fatalf("设置 = %d %q", recorder.Code, recorder.Body.String())
 	}
 }

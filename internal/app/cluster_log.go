@@ -108,9 +108,14 @@ func clusterLogEnableRefused(reason string) string {
 	return "集群：不能开启主控模式 | 原因=" + reason
 }
 
-// clusterLogSettingsSaved 为 L27：多服务器设置接口（PUT /api/cluster/settings）写好了 .env
+// clusterLogSettingsSaved 为 L27：多服务器设置接口（PUT /api/cluster/settings）写好了 .env 里的 CLUSTER_MODE（L49 的一种）
 func clusterLogSettingsSaved(value string) string {
-	return "多服务器设置已保存 | CLUSTER_MODE=" + value
+	return clusterLogSettingsKeySaved("CLUSTER_MODE", value)
+}
+
+// clusterLogSettingsKeySaved 为 L49：多服务器设置接口写好了 .env 里的一个多服务器键（value 为写进去的规范原文；每个改了的键一行）
+func clusterLogSettingsKeySaved(key, value string) string {
+	return "多服务器设置已保存 | " + key + "=" + value
 }
 
 // clusterLogStateWriteFailed 为 L28：主控身份文件（state.json）写入失败（reason 不带绝对路径），比如关闭主控模式时记不下关闭的时刻

@@ -91,11 +91,11 @@ new-api ──HTTPS（nginx）──► 主控（CLUSTER_MODE=controller）
 
 ### 2.4 `CLUSTER_*` 与 `.env` 写入
 
-`config.save` 按 `configKeys` 整体重写 `.env`。`CLUSTER_*` 必须在 `configKeys` 里（C2：`CLUSTER_MODE` 在末尾），并且：
+`config.save` 按 `configKeys` 整体重写 `.env`。`CLUSTER_*` 必须在 `configKeys` 里（`CLUSTER_MODE` 紧跟 `ADMIN_PASSWORD`，C3 的四个容量键 `CLUSTER_BROWSERS_PER_CORE`、`CLUSTER_BROWSER_MEM_GB`、`CLUSTER_MEM_RESERVE_GB`、`CLUSTER_BROWSER_NICE` 按这个顺序跟在它后面），并且：
 - **keep**：管理页保存设置时把 `config.ClusterConfigKeys` 列入 keep，文件里有这一行就沿用原值（取值无效也照旧）；
 - **空值不写**：值为空、又不是沿用的原行时 `save` 不写这一行（C2 没有为它另列 unset）。
 
-这样单机用户保存设置后 `.env` 不多一行，主控和节点的模式也不会被页面保存改掉。多服务器设置接口（`PUT /api/cluster/settings`）只改 `CLUSTER_MODE` 这一行，其余配置键按文件里原有的值写回（`config.SaveClusterSettings`）。
+这样单机用户保存设置后 `.env` 不多出 `CLUSTER_*` 行，主控和节点的多服务器设置也不会被页面保存改掉。多服务器设置接口（`PUT /api/cluster/settings`）只改请求里写了的多服务器键（`CLUSTER_MODE` 与这四个容量键，取值与文件里相同的不改），其余配置键按文件里原有的值写回（`config.SaveClusterSettings`）。
 
 ---
 

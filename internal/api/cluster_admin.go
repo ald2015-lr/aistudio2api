@@ -2,7 +2,9 @@ package api
 
 import (
 	"context"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -23,6 +25,66 @@ type ClusterAdmin interface {
 type ClusterSettingsDTO struct {
 	// Mode 为 CLUSTER_MODE：off、controller 或 node
 	Mode string `json:"mode"`
+}
+
+// ClusterSettingsUpdate 为 PUT /api/cluster/settings 的请求（C3 起逐项修改）：没写的字段不改
+type ClusterSettingsUpdate struct {
+	Mode            *string  `json:"mode,omitempty"`
+	BrowsersPerCore *int     `json:"browsers_per_core,omitempty"`
+	BrowserMemGB    *float64 `json:"browser_mem_gb,omitempty"`
+	MemReserveGB    *float64 `json:"mem_reserve_gb,omitempty"`
+	BrowserNice     *int     `json:"browser_nice,omitempty"`
+}
+
+// ClusterSettingsFull 为主控的多服务器设置（GET 与 PUT 的回答）：生效值（.env 与进程环境变量，写错的按默认值）
+type ClusterSettingsFull struct {
+	Mode            string   `json:"mode"`
+	BrowsersPerCore int      `json:"browsers_per_core"`
+	BrowserMemGB    float64  `json:"browser_mem_gb"`
+	MemReserveGB    float64  `json:"mem_reserve_gb"`
+	BrowserNice     int      `json:"browser_nice"`
+	FromEnvironment []string `json:"from_environment"` // 由进程环境变量设置、不能在线修改的键（没有时 []）
+	PublicKey       string   `json:"public_key"`       // 主控公钥行（还没生成时为空，提交 6 起填写）
+	Fingerprint     string   `json:"fingerprint"`      // SHA256:…（同上）
+	// ModeInvalidInFile 为 .env 里的 CLUSTER_MODE 写错了（主控因 state.json 照常运行）：页面保存时连同 mode 一起提交
+	ModeInvalidInFile bool `json:"mode_invalid_in_file"`
+}
+
+// ClusterFleet 为主控服务器页的接口（C3）：ClusterAdmin 的实现另外实现它时，GET/PUT /api/cluster/settings 用下面两个方法，
+// 并注册 /api/cluster/nodes* 等路由（之后的提交追加方法）。测试里只实现 ClusterAdmin 的替身照旧是 C2 的行为
+type ClusterFleet interface {
+	ClusterSettingsFull(ctx context.Context) (ClusterSettingsFull, error)
+	// UpdateClusterSettingsPartial 返回 ClusterSettingsFull，关闭主控模式之后返回 ClusterSettingsDTO{Mode:"off"}（与 C2 相同）
+	UpdateClusterSettingsPartial(ctx context.Context, update ClusterSettingsUpdate, meta ClusterRequestMeta) (any, error)
+}
+
+// ClusterRequestMeta 为写审计与判断明文用的请求信息
+type ClusterRequestMeta struct {
+	From   string // RemoteAddr 的 IP
+	Secure bool   // 按 Origin（没有时按 TLS 与回环来源）判断页面是 HTTPS 或本机打开
+}
+
+// clusterRequestMeta 返回请求的 ClusterRequestMeta。页面是否经 HTTPS 或本机打开按浏览器带的 Origin 判断：协议为 https，或主机为
+// 127.0.0.1、::1、localhost（宝塔的 nginx 在前面时 Go 收到的请求都来自 127.0.0.1、没有 TLS，只能看浏览器地址栏的来源）；没有 Origin
+// （不是浏览器）时按这一跳：有 TLS 或来自回环地址
+func clusterRequestMeta(r *http.Request) ClusterRequestMeta {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	meta := ClusterRequestMeta{From: host}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		parsed, err := url.Parse(origin)
+		if err != nil {
+			return meta
+		}
+		hostname := parsed.Hostname()
+		meta.Secure = parsed.Scheme == "https" || hostname == "127.0.0.1" || hostname == "::1" || strings.EqualFold(hostname, "localhost")
+		return meta
+	}
+	ip := net.ParseIP(host)
+	meta.Secure = r.TLS != nil || ip != nil && ip.IsLoopback()
+	return meta
 }
 
 // ClusterControllerSummary 为主控的服务器页摘要
@@ -95,8 +157,17 @@ func handleClusterSummary(admin ClusterAdmin, w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, summary)
 }
 
-// handleClusterSettings 返回多服务器设置
+// handleClusterSettings 返回多服务器设置：实现了 ClusterFleet 时为全部设置（ClusterSettingsFull），否则为 C2 的 {"mode"}
 func handleClusterSettings(admin ClusterAdmin, w http.ResponseWriter, r *http.Request) {
+	if fleet, ok := admin.(ClusterFleet); ok {
+		full, err := fleet.ClusterSettingsFull(r.Context())
+		if err != nil {
+			writeAdminUpstreamError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, normalizeClusterSettings(full))
+		return
+	}
 	settings, err := admin.ClusterSettings(r.Context())
 	if err != nil {
 		writeAdminUpstreamError(w, err)
@@ -105,8 +176,31 @@ func handleClusterSettings(admin ClusterAdmin, w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, settings)
 }
 
-// handleUpdateClusterSettings 修改多服务器设置
+// handleUpdateClusterSettings 修改多服务器设置：实现了 ClusterFleet 时逐项修改（ClusterSettingsUpdate，没写的字段不改），否则为 C2 的
+// 只改模式
 func handleUpdateClusterSettings(admin ClusterAdmin, w http.ResponseWriter, r *http.Request) {
+	if fleet, ok := admin.(ClusterFleet); ok {
+		var update ClusterSettingsUpdate
+		if err := decodeJSON(r, &update); err != nil {
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+		result, err := fleet.UpdateClusterSettingsPartial(r.Context(), update, clusterRequestMeta(r))
+		if err != nil {
+			writeAdminUpstreamError(w, err)
+			return
+		}
+		switch value := result.(type) {
+		case ClusterSettingsFull:
+			result = normalizeClusterSettings(value)
+		case *ClusterSettingsFull:
+			if value != nil {
+				result = normalizeClusterSettings(*value)
+			}
+		}
+		writeJSON(w, http.StatusOK, result)
+		return
+	}
 	var input ClusterSettingsDTO
 	if err := decodeJSON(r, &input); err != nil {
 		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -118,4 +212,12 @@ func handleUpdateClusterSettings(admin ClusterAdmin, w http.ResponseWriter, r *h
 		return
 	}
 	writeJSON(w, http.StatusOK, settings)
+}
+
+// normalizeClusterSettings 让没有由进程环境变量设置的键时写 []（不为 null）
+func normalizeClusterSettings(settings ClusterSettingsFull) ClusterSettingsFull {
+	if settings.FromEnvironment == nil {
+		settings.FromEnvironment = []string{}
+	}
+	return settings
 }

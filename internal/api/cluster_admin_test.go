@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -281,4 +282,136 @@ func TestClusterControlRoutesByMode(t *testing.T) {
 			t.Fatalf("节点只应调用摘要：%v", calls)
 		}
 	})
+}
+
+// fakeClusterFleet 为另外实现了 ClusterFleet 的多服务器管理接口替身（C3 起主控的实现）：记下逐项修改的请求与请求信息
+type fakeClusterFleet struct {
+	*fakeClusterAdmin
+	full    ClusterSettingsFull
+	result  any
+	partial []ClusterSettingsUpdate
+	metas   []ClusterRequestMeta
+}
+
+func (fleet *fakeClusterFleet) ClusterSettingsFull(context.Context) (ClusterSettingsFull, error) {
+	fleet.record("full")
+	return fleet.full, fleet.err
+}
+
+func (fleet *fakeClusterFleet) UpdateClusterSettingsPartial(_ context.Context, update ClusterSettingsUpdate, meta ClusterRequestMeta) (any, error) {
+	fleet.record("partial")
+	fleet.mu.Lock()
+	fleet.partial = append(fleet.partial, update)
+	fleet.metas = append(fleet.metas, meta)
+	fleet.mu.Unlock()
+	return fleet.result, fleet.err
+}
+
+// TestClusterRequestMetaSecure 页面是否经 HTTPS 或本机打开：有 Origin 时按它（https，或主机为 127.0.0.1、::1、localhost）；没有 Origin
+// 时按这一跳（TLS 或回环来源）。From 为 RemoteAddr 的主机部分
+func TestClusterRequestMetaSecure(t *testing.T) {
+	for _, test := range []struct {
+		origin, remote string
+		secure         bool
+	}{
+		{origin: "https://example.com", remote: "127.0.0.1:5", secure: true},
+		{origin: "https://example.com:8443", remote: "example.com:5", secure: true},
+		{origin: "http://127.0.0.1:2048", remote: "127.0.0.1:5", secure: true},
+		{origin: "http://[::1]:2048", remote: "127.0.0.1:5", secure: true},
+		{origin: "http://localhost:2048", remote: "127.0.0.1:5", secure: true},
+		{origin: "http://LOCALHOST", remote: "127.0.0.1:5", secure: true},
+		{origin: "http://example.com", remote: "127.0.0.1:5", secure: false},
+		{origin: "http://example.com:2048", remote: "127.0.0.1:5", secure: false},
+		{origin: "null", remote: "127.0.0.1:5", secure: false},
+		{origin: "http://127.0.0.1.example.com", remote: "127.0.0.1:5", secure: false},
+		{remote: "127.0.0.1:5", secure: true},
+		{remote: "[::1]:5", secure: true},
+		{remote: "example.com:5", secure: false},
+	} {
+		request := httptest.NewRequest(http.MethodPut, "/api/cluster/settings", nil)
+		request.RemoteAddr = test.remote
+		if test.origin != "" {
+			request.Header.Set("Origin", test.origin)
+		}
+		meta := clusterRequestMeta(request)
+		wantFrom := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSuffix(test.remote, ":5"), "["), "]")
+		if meta.Secure != test.secure || meta.From != wantFrom {
+			t.Fatalf("Origin %q RemoteAddr %q：%+v，期望 secure=%t from=%s", test.origin, test.remote, meta, test.secure, wantFrom)
+		}
+	}
+	request := httptest.NewRequest(http.MethodPut, "https://example.com/api/cluster/settings", nil)
+	request.RemoteAddr = "example.com:5"
+	if !request.TLS.HandshakeComplete || !clusterRequestMeta(request).Secure {
+		t.Fatal("没有 Origin、这一跳是 TLS 时应判为安全")
+	}
+}
+
+// TestClusterSettingsFleetOptional 多服务器管理接口没有另外实现 ClusterFleet（C2 的替身）时，GET/PUT /api/cluster/settings 与 C2 逐字节
+// 相同；实现了时 GET 回答全部设置（from_environment 没有时写 []），PUT 按逐项修改解码、带上请求信息，回答方法返回的值；集群模式关闭时
+// 两种实现都纯透传
+func TestClusterSettingsFleetOptional(t *testing.T) {
+	control := clusterTestControl()
+	c2 := &fakeClusterAdmin{mode: "controller", settings: ClusterSettingsDTO{Mode: "controller"}}
+	handler := clusterControl(c2, control)
+	if got := clusterServe(handler, http.MethodGet, "/api/cluster/settings", "", nil); got.status != http.StatusOK ||
+		string(got.body) != `{"mode":"controller"}`+"\n" {
+		t.Fatalf("C2 的读设置：%d %q", got.status, got.body)
+	}
+	if got := clusterServe(handler, http.MethodPut, "/api/cluster/settings", `{"mode":"off","browser_nice":7}`, nil); got.status != http.StatusOK ||
+		string(got.body) != `{"mode":"off"}`+"\n" || len(c2.updates) != 1 || c2.updates[0] != (ClusterSettingsDTO{Mode: "off"}) {
+		t.Fatalf("C2 的改设置：%d %q %v", got.status, got.body, c2.updates)
+	}
+
+	fleet := &fakeClusterFleet{
+		fakeClusterAdmin: &fakeClusterAdmin{mode: "controller"},
+		full:             ClusterSettingsFull{Mode: "controller", BrowsersPerCore: 3, BrowserMemGB: 0.9, MemReserveGB: 6, BrowserNice: 5},
+	}
+	handler = clusterControl(fleet, control)
+	want := `{"mode":"controller","browsers_per_core":3,"browser_mem_gb":0.9,"mem_reserve_gb":6,"browser_nice":5,"from_environment":[],` +
+		`"public_key":"","fingerprint":"","mode_invalid_in_file":false}` + "\n"
+	if got := clusterServe(handler, http.MethodGet, "/api/cluster/settings", "", nil); got.status != http.StatusOK || string(got.body) != want {
+		t.Fatalf("读全部设置：%d %q", got.status, got.body)
+	}
+	fleet.result = fleet.full
+	request := httptest.NewRequest(http.MethodPut, "/api/cluster/settings", strings.NewReader(`{"browser_nice":7,"browser_mem_gb":1.5}`))
+	request.RemoteAddr = "example.com:5"
+	request.Header.Set("Origin", "https://example.com")
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusOK || recorder.Body.String() != want || len(fleet.partial) != 1 {
+		t.Fatalf("逐项修改：%d %q", recorder.Code, recorder.Body.String())
+	}
+	update := fleet.partial[0]
+	if update.Mode != nil || update.BrowsersPerCore != nil || update.MemReserveGB != nil || update.BrowserNice == nil || *update.BrowserNice != 7 ||
+		update.BrowserMemGB == nil || *update.BrowserMemGB != 1.5 || !fleet.metas[0].Secure || fleet.metas[0].From != "example.com" {
+		t.Fatalf("逐项修改的请求 = %+v，请求信息 %+v", update, fleet.metas[0])
+	}
+	fleet.result = ClusterSettingsDTO{Mode: "off"}
+	if got := clusterServe(handler, http.MethodPut, "/api/cluster/settings", `{"mode":"off"}`, nil); got.status != http.StatusOK ||
+		string(got.body) != `{"mode":"off"}`+"\n" || *fleet.partial[1].Mode != "off" {
+		t.Fatalf("关闭主控模式：%d %q", got.status, got.body)
+	}
+	if got := clusterServe(handler, http.MethodPut, "/api/cluster/settings", `{"browser_nice":"7"}`, nil); got.status != http.StatusBadRequest ||
+		!strings.Contains(string(got.body), `"code":"invalid_request"`) || len(fleet.partial) != 2 {
+		t.Fatalf("类型不对时 400 invalid_request、不调用方法：%d %q", got.status, got.body)
+	}
+	fleet.err = clusterTestError{}
+	if got := clusterServe(handler, http.MethodGet, "/api/cluster/settings", "", nil); got.status != http.StatusConflict ||
+		!strings.Contains(string(got.body), `"code":"cluster_test"`) {
+		t.Fatalf("方法出错：%d %q", got.status, got.body)
+	}
+	if calls := fleet.called(); slices.Contains(calls, "settings") || slices.Contains(calls, "update") {
+		t.Fatalf("实现了 ClusterFleet 时不应再调用 C2 的方法：%v", calls)
+	}
+
+	fleet.mode, fleet.err = "off", nil
+	for _, request := range clusterTestRequests() {
+		got := clusterServe(clusterControl(fleet, control), request[0], request[1], request[2], nil)
+		if want := clusterServe(control, request[0], request[1], request[2], nil); !got.equal(want) {
+			t.Fatalf("集群模式关闭时 %s %s 应纯透传：%d %q", request[0], request[1], got.status, got.body)
+		}
+	}
+	if calls := fleet.called(); len(calls) != 4 {
+		t.Fatalf("集群模式关闭时不应再调用：%v", calls)
+	}
 }

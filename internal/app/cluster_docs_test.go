@@ -39,7 +39,7 @@ func assertClusterLogPathless(t *testing.T, line string, roots ...string) {
 
 // TestClusterLogLinesDocumented 多服务器的日志与 docs/logging.md 里写的文案逐字一致（cluster_log.go 的每个文案函数都对照文档的模板），
 // 且不带绝对路径。只列已经会写出来的日志：集群模式关闭时启动的 L25；主控的 L15～L19、L22、L26、L31 与 C1 的权限修正提示；单机与主控之间
-// 热切换与多服务器设置接口的 L20、L21、L23、L24、L27、L28、L30；节点的 L1～L5、L10～L14（含 L12 移不走的那一行）、L29 与节点目录建不出来
+// 热切换与多服务器设置接口的 L20、L21、L23、L24、L27、L28、L30，与 C3 设置接口逐项修改的 L49（L27 是它的一种，文档里同一行模板）；节点的 L1～L5、L10～L14（含 L12 移不走的那一行）、L29 与节点目录建不出来
 // 的那一行；认领的 L6～L9 与认领时写的 C1 日志（对账、补完与丢弃迁入、暂存、端口归属变化与不归本机的暂停：C1 的文案没有提成函数，取自
 // 真实的场景；几种失败的收尾在测试里造不出来，按源文件里的格式串填值对照，见 c1SourceLine）
 func TestClusterLogLinesDocumented(t *testing.T) {
@@ -70,7 +70,10 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 			clusterLogEnableRefused(clusterEnableUnsupported),
 			clusterLogEnableRefused("主控身份文件读不出来（runtime/cluster/state.json）：解析 state.json: invalid character 'o' in literal null (expecting 'u')"),
 		}},
-		{"多服务器设置已保存", []string{clusterLogSettingsSaved("off")}},
+		{"多服务器设置已保存", []string{
+			clusterLogSettingsSaved("off"), clusterLogSettingsSaved("controller"), clusterLogSettingsKeySaved("CLUSTER_BROWSER_NICE", "7"),
+			clusterLogSettingsKeySaved("CLUSTER_BROWSER_MEM_GB", "0.9"),
+		}},
 		{"集群主控：主控身份文件写入失败", []string{clusterLogStateWriteFailed("替换 state.json: rename runtime/cluster/.state.json.tmp-1 runtime/cluster/state.json: no space left on device")}},
 		{"集群主控：新装配的生成服务没有接上入口守卫", []string{
 			clusterLogGateMissing("集群模式要求账户目录（AISTUDIO_AUTH_STATES）是单个目录，不能是逗号分隔的多个路径"),
@@ -184,8 +187,8 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 	})
 
 	// 端到端：单机运行时 runtime/cluster 的权限过宽、state.json 读不出来，保存设置时要开启主控模式（L24）；移走 state.json 再保存（收编 L15、
-	// 权限修正提示）；.env 改为 node 再保存（L23）；改回 controller，用设置接口关闭（L27、L20）：写出的每一行多服务器日志都与文档里的
-	// 某个模板一致、不带绝对路径，预期的几种都写了
+	// 权限修正提示）；.env 改为 node 再保存（L23）；改回 controller，用设置接口改一个容量键（L49），再关闭（L27、L20）：写出的每一行多服务器
+	// 日志都与文档里的某个模板一致、不带绝对路径，预期的几种都写了
 	t.Run("热切换", func(t *testing.T) {
 		useClusterGOOS(t, "linux")
 		loaded := clusterOffFixture(t, false)
@@ -206,8 +209,16 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 		saveConfig(t, env.handler, nil)
 		writeEnvClusterMode(t, "controller")
 		saveConfig(t, env.handler, nil)
+		if recorder := putClusterSettings(t, env.handler, `{"browser_mem_gb":1.25}`); recorder.Code != http.StatusOK {
+			t.Fatalf("改容量键：%d %s", recorder.Code, recorder.Body.String())
+		}
 		if recorder := putClusterSettings(t, env.handler, `{"mode":"off"}`); recorder.Code != http.StatusOK {
 			t.Fatalf("关闭主控模式：%d %s", recorder.Code, recorder.Body.String())
+		}
+		if lines := logsWithPrefix(env.manager.requests, "多服务器设置已保存"); !slices.Equal(lines, []string{
+			clusterLogSettingsKeySaved("CLUSTER_BROWSER_MEM_GB", "1.25"), clusterLogSettingsSaved("off"),
+		}) {
+			t.Fatalf("设置接口应写 L49 与 L27：%q", lines)
 		}
 		root, err := os.Getwd()
 		if err != nil {

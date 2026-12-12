@@ -405,8 +405,8 @@ func TestControllerSettingsErrors(t *testing.T) {
 		unchanged(body)
 	}
 	if recorder := putClusterSettings(t, env.handler, `{"mode":" Controller "}`); recorder.Code != http.StatusOK ||
-		recorder.Body.String() != `{"mode":"controller"}`+"\n" {
-		t.Fatalf("controller 应原样返回：%d %q", recorder.Code, recorder.Body.String())
+		recorder.Body.String() != clusterSettingsFullBody(t, nil, nil, false) {
+		t.Fatalf("controller 应原样返回（C3 起为全部设置）：%d %q", recorder.Code, recorder.Body.String())
 	}
 	unchanged("controller")
 
