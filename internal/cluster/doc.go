@@ -1,11 +1,13 @@
 // Package cluster 为多服务器（主控 + 节点）的归属内核：账户包（tar.gz：manifest、账户文件与各登记表按账户的条目）、节点的 epoch 表、
-// 主控的归属表与迁移日志、原子写与跨设备移动。
+// 主控的归属表与迁移日志、原子写与跨设备移动；C2 起加身份文件与内部接口的格式，C3 起加节点状态的指标字段、主控的节点记录与输入校验、
+// 容量公式与 Worker 上限的缩放、节点派生状态、/proc 的机器指标与进程扫描、只在内存里的秘密（SecretBytes）与输出打码（Redactor）。
 //
-// 只依赖标准库，不依赖 app 与 aistudio：主控与节点两边共用同一份格式与校验。目录一律 0700、文件一律 0600（见 files.go），
-// 写入一律“同目录临时文件 → fsync → 改名 → fsync 目录”。进程启动判定模式时先用 ReadNodeIdentity 读 runtime/cluster/node.json：
-// 没有这个文件时只是一次 Lstat；有时不论 CLUSTER_MODE 是什么都按节点（不会是关闭），权限宽于 0600 的先改为 0600。集群模式关闭
-// （没有 node.json）时另外最多用 ReadControllerState 只读地读一次 state.json（不改权限，不存在时只是一次 Lstat），不建目录、
-// 不改权限、不写任何文件，其余代码都不会运行
+// 只依赖标准库（Linux 的 statfs 用 syscall），不依赖 app、api、config 与 aistudio：主控与节点两边共用同一份格式与校验。主控这边的
+// SSH 连接、分发器客户端、装机脚本、程序包、装机步骤与审计日志在 internal/cluster/fleet（可以用 golang.org/x/crypto/ssh），
+// 不在这里。目录一律 0700、文件一律 0600（见 files.go），写入一律“同目录临时文件 → fsync → 改名 → fsync 目录”。
+// 进程启动判定模式时先用 ReadNodeIdentity 读 runtime/cluster/node.json：没有这个文件时只是一次 Lstat；有时不论 CLUSTER_MODE
+// 是什么都按节点（不会是关闭），权限宽于 0600 的先改为 0600。集群模式关闭（没有 node.json）时另外最多用 ReadControllerState
+// 只读地读一次 state.json（不改权限，不存在时只是一次 Lstat），不建目录、不改权限、不写任何文件，其余代码都不会运行
 package cluster
 
 import (

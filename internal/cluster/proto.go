@@ -15,9 +15,13 @@ import (
 const (
 	// maxClaimAccounts 为一次认领最多的账户数
 	maxClaimAccounts = 100000
-	// minBrowserNice 与 maxBrowserNice 为浏览器进程 nice 值的范围（C3 起应用）
+	// minBrowserNice 与 maxBrowserNice 为认领里 browser_nice 的校验范围（C2 起只校验、不使用；C3 的 node-settings 与
+	// CLUSTER_BROWSER_NICE 只收 0 到 19，见 NodeSettings）
 	minBrowserNice = -20
 	maxBrowserNice = 19
+	// MinNodeBrowserNice 与 MaxNodeBrowserNice 为 node-settings 的 browser_nice 的范围（C3）：只把浏览器的优先级调低，不调高
+	MinNodeBrowserNice = 0
+	MaxNodeBrowserNice = 19
 )
 
 // 节点状态（NodeStatus.State 与 ClaimResult.State）
@@ -30,6 +34,8 @@ const (
 type StatusRequest struct {
 	ControllerID string `json:"controller_id,omitempty"`
 	ClusterProto string `json:"cluster_proto,omitempty"`
+	// AckSeq 为主控已经记下的端口变化的最大序号（NodePorts.ReportSeq）：节点删掉序号不大于它的条目（C3）；0 为不确认（不写）
+	AckSeq uint64 `json:"ack_seq,omitempty"`
 }
 
 // ClaimAccount 为认领里分配给节点的一个账户与它的 epoch
@@ -196,11 +202,65 @@ type NodeVersion struct {
 	Modified bool   `json:"modified"`
 }
 
-// NodePorts 为节点的固定分配端口：Owned 为归本机的、Releasing 为正在交出的；Counts 为各端口上的账户数（键为十进制端口号）
+// NodePorts 为节点的固定分配端口：Owned 为归本机的、Releasing 为正在交出的；Counts 为各端口上的账户数（键为十进制端口号）。
+// C3 追加还没有确认收到的端口变化：ExcludedNew 为新停用的端口、AutoMoves 为自动换端口的搬动（各自带序号），ReportSeq 为其中最大的
+// 序号；主控记下之后在下一次 status 请求里用 ack_seq 确认，节点再删掉。三项没有内容时都不写（与 C2 的编码相同）
 type NodePorts struct {
-	Owned     []int          `json:"owned"`
-	Releasing []int          `json:"releasing"`
-	Counts    map[string]int `json:"counts"`
+	Owned       []int          `json:"owned"`
+	Releasing   []int          `json:"releasing"`
+	Counts      map[string]int `json:"counts"`
+	ReportSeq   uint64         `json:"report_seq,omitempty"`
+	ExcludedNew []PortExcluded `json:"excluded_new,omitempty"`
+	AutoMoves   []PortAutoMove `json:"auto_moves,omitempty"`
+}
+
+// PortExcluded 为节点上新停用的一个端口（C3）：Auto 为由自动换端口停用
+type PortExcluded struct {
+	Seq  uint64    `json:"seq"`
+	Port int       `json:"port"`
+	At   time.Time `json:"at"`
+	Auto bool      `json:"auto,omitempty"`
+}
+
+// PortAutoMove 为节点上自动换端口时一个账户的搬动（C3）：From 为原端口，To 为新端口
+type PortAutoMove struct {
+	Seq     uint64    `json:"seq"`
+	Account string    `json:"account"`
+	From    int       `json:"from"`
+	To      int       `json:"to"`
+	At      time.Time `json:"at"`
+}
+
+// HostStats 为节点所在机器的指标（C3，读 /proc，见 ReadHostStats）
+type HostStats struct {
+	// CPUs 为可用的 CPU 数（runtime.NumCPU）
+	CPUs int `json:"cpus"`
+	// Load1 为 1 分钟平均负载
+	Load1 float64 `json:"load1"`
+	// CPUBusy 为两次采样之间 CPU 忙的比例（0–1）；第一次采样、或两次采样之间 CPU 时间没有变化时没有
+	CPUBusy *float64 `json:"cpu_busy,omitempty"`
+	// MemTotalMB 与 MemAvailMB 为内存总量与可用量（MiB，/proc/meminfo 的 MemTotal 与 MemAvailable）
+	MemTotalMB int64 `json:"mem_total_mb"`
+	MemAvailMB int64 `json:"mem_avail_mb"`
+	// DiskFreeMB 为程序目录所在文件系统的可用空间（MiB，非 root 用户可用的部分）
+	DiskFreeMB int64 `json:"disk_free_mb"`
+	// CamoufoxProcs 为 argv[0] 在 <程序目录>/runtime/camoufox/ 下的进程数
+	CamoufoxProcs int `json:"camoufox_procs"`
+}
+
+// AccountCounts 为节点号池里的账户数（C3，号池成员数，不是权益档位）：Total 与 Ready 为全部与可用的，Pro 与 Ultra 为 Pro 池与 Ultra 池
+type AccountCounts struct {
+	Total int `json:"total"`
+	Ready int `json:"ready"`
+	Pro   int `json:"pro"`
+	Ultra int `json:"ultra"`
+}
+
+// WorkerCounts 为节点的 Worker 数（C3）：Warm 为常驻的、Busy 为占用中的，Limit 为各分区峰值之和（按节点的配置）
+type WorkerCounts struct {
+	Warm  int `json:"warm"`
+	Busy  int `json:"busy"`
+	Limit int `json:"limit"`
 }
 
 // NodeStatus 为 status 的回答
@@ -221,7 +281,17 @@ type NodeStatus struct {
 	Time          time.Time   `json:"time"`
 	// BootMS 为进程启动以来的毫秒数
 	BootMS int64 `json:"boot_ms"`
-	// host（C3）、accounts/workers/models（C4）、excluded_new/auto_moves（C3，需要确认收到的机制）以后追加
+	// Host 为机器指标（C3）；读不出来时没有。主控收到没有 host 的状态时按节点程序太旧处理
+	Host *HostStats `json:"host,omitempty"`
+	// Accounts、Workers 与 Inflight 为号池的账户数、Worker 数与进行中的请求数（C3）；读不出来时没有
+	Accounts *AccountCounts `json:"accounts,omitempty"`
+	Workers  *WorkerCounts  `json:"workers,omitempty"`
+	Inflight *int           `json:"inflight,omitempty"`
+	// BrowserNice 为已应用的浏览器 nice（C3；还没收到 node-settings 时没有）
+	BrowserNice *int `json:"browser_nice,omitempty"`
+	// ListenLoopback 为管理监听是否在回环地址（C3）
+	ListenLoopback *bool `json:"listen_loopback,omitempty"`
+	// models（C4）以后追加；C3 的字段都在没有值时省略，与 C2 的编码相同
 }
 
 // normalize 把没有内容的列表与端口计数改成空值：编码为 [] 与 {}
@@ -239,6 +309,29 @@ func (status NodeStatus) MarshalJSON() ([]byte, error) {
 	status.normalize()
 	type plain NodeStatus
 	return json.Marshal(plain(status))
+}
+
+// NodeSettings 为节点内部接口 node-settings 的请求（C3）：主控下发、节点只记在内存里并在状态里回显（BrowserNice）。没写的项不改
+type NodeSettings struct {
+	// BrowserNice 为节点上 Camoufox 的 nice（0 到 19；只调高，见 CLUSTER_BROWSER_NICE）
+	BrowserNice *int `json:"browser_nice,omitempty"`
+}
+
+// Validate 校验 node-settings：至少写一项；browser_nice 为 0 到 19 的整数。错误文案不回显取值
+func (settings NodeSettings) Validate() error {
+	if settings.BrowserNice == nil {
+		return errors.New("node-settings 没有要改的设置（至少要写 browser_nice）")
+	}
+	if *settings.BrowserNice < MinNodeBrowserNice || *settings.BrowserNice > MaxNodeBrowserNice {
+		return fmt.Errorf("browser_nice 必须是 %d 到 %d 的整数", MinNodeBrowserNice, MaxNodeBrowserNice)
+	}
+	return nil
+}
+
+// NodeSettingsResult 为 node-settings 的回答（C3）：Applied 为已记下，BrowserNice 为此刻生效的值
+type NodeSettingsResult struct {
+	Applied     bool `json:"applied"`
+	BrowserNice *int `json:"browser_nice,omitempty"`
 }
 
 // emptyIfNil 把 nil 切片换成空切片（JSON 编码为 [] 而不是 null）

@@ -259,3 +259,141 @@ func TestNodeStatusJSON(t *testing.T) {
 		t.Fatalf("status 请求 = %s err=%v", request, err)
 	}
 }
+
+// c2StatusJSON 为 TestNodeStatusJSON 里惰性节点状态的 C2 编码（C3 的字段都没有值时与它逐字节相同）
+const c2StatusJSON = `{"node_id":"n-0a1b","cluster_proto":"1.0","version":{"sha256":"exe-digest","revision":"abc1234","modified":true},` +
+	`"state":"inert","inert_reason":"unclaimed","service":"STOPPED","assign_version":0,"assign_digest":"",` +
+	`"ports":{"owned":[],"releasing":[],"counts":{}},"staged":[],"time":"2026-03-04T05:06:07Z","boot_ms":1500}`
+
+// c2Status 返回 TestNodeStatusJSON 里的惰性节点状态
+func c2Status() NodeStatus {
+	return NodeStatus{
+		NodeID: "n-0a1b", ClusterProto: ProtoVersion(), Version: NodeVersion{SHA256: "exe-digest", Revision: "abc1234", Modified: true},
+		State: NodeStateInert, InertReason: "unclaimed", Service: "STOPPED", Time: time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC), BootMS: 1500,
+	}
+}
+
+// TestNodeStatusC3FieldsOmitted C3 的字段（host、accounts、workers、inflight、browser_nice、listen_loopback、端口变化与序号）没有值时
+// 都不写：编码与 C2 逐字节相同（空的端口变化列表也不写）
+func TestNodeStatusC3FieldsOmitted(t *testing.T) {
+	status := c2Status()
+	data, err := json.Marshal(status)
+	if err != nil || string(data) != c2StatusJSON {
+		t.Fatalf("C3 字段都没有值时 = %s err=%v\n期望 %s", data, err, c2StatusJSON)
+	}
+	status.Ports.ExcludedNew, status.Ports.AutoMoves = []PortExcluded{}, []PortAutoMove{}
+	data, err = json.Marshal(&status)
+	if err != nil || string(data) != c2StatusJSON {
+		t.Fatalf("空的端口变化列表也不写：%s err=%v", data, err)
+	}
+	for _, request := range []StatusRequest{{}, {AckSeq: 0}} {
+		if data, err := json.Marshal(request); err != nil || string(data) != `{}` {
+			t.Fatalf("ack_seq 为 0 时不写：%s err=%v", data, err)
+		}
+	}
+	if data, err := json.Marshal(NodeSettingsResult{Applied: true}); err != nil || string(data) != `{"applied":true}` {
+		t.Fatalf("没有 browser_nice 的 node-settings 回答 = %s err=%v", data, err)
+	}
+}
+
+// TestNodeStatusC3JSON C3 的每个字段都有值时的编码（字段名与 docs/cluster-plan.md 附录 A 一致）与读回
+func TestNodeStatusC3JSON(t *testing.T) {
+	at := time.Date(2026, 3, 4, 5, 6, 8, 0, time.UTC)
+	busy, inflight, nice, loopback := 0.25, 3, 7, true
+	status := c2Status()
+	status.Host = &HostStats{CPUs: 16, Load1: 3.5, CPUBusy: &busy, MemTotalMB: 64000, MemAvailMB: 20000, DiskFreeMB: 80000, CamoufoxProcs: 2}
+	status.Accounts = &AccountCounts{Total: 3, Ready: 2, Pro: 1, Ultra: 1}
+	status.Workers = &WorkerCounts{Warm: 4, Busy: 1, Limit: 44}
+	status.Inflight, status.BrowserNice, status.ListenLoopback = &inflight, &nice, &loopback
+	status.Ports.ReportSeq = 2
+	status.Ports.ExcludedNew = []PortExcluded{{Seq: 1, Port: 10031, At: at, Auto: true}}
+	status.Ports.AutoMoves = []PortAutoMove{{Seq: 2, Account: "a@example.com", From: 10031, To: 10040, At: at}}
+	data, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `{"node_id":"n-0a1b","cluster_proto":"1.0","version":{"sha256":"exe-digest","revision":"abc1234","modified":true},` +
+		`"state":"inert","inert_reason":"unclaimed","service":"STOPPED","assign_version":0,"assign_digest":"",` +
+		`"ports":{"owned":[],"releasing":[],"counts":{},"report_seq":2,` +
+		`"excluded_new":[{"seq":1,"port":10031,"at":"2026-03-04T05:06:08Z","auto":true}],` +
+		`"auto_moves":[{"seq":2,"account":"a@example.com","from":10031,"to":10040,"at":"2026-03-04T05:06:08Z"}]},` +
+		`"staged":[],"time":"2026-03-04T05:06:07Z","boot_ms":1500,` +
+		`"host":{"cpus":16,"load1":3.5,"cpu_busy":0.25,"mem_total_mb":64000,"mem_avail_mb":20000,"disk_free_mb":80000,"camoufox_procs":2},` +
+		`"accounts":{"total":3,"ready":2,"pro":1,"ultra":1},"workers":{"warm":4,"busy":1,"limit":44},"inflight":3,` +
+		`"browser_nice":7,"listen_loopback":true}`
+	if string(data) != want {
+		t.Fatalf("C3 节点状态 = %s\n期望 %s", data, want)
+	}
+	var decoded NodeStatus
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Host == nil || *decoded.Host.CPUBusy != busy || decoded.Host.CamoufoxProcs != 2 || *decoded.Accounts != *status.Accounts ||
+		*decoded.Workers != *status.Workers || *decoded.Inflight != 3 || *decoded.BrowserNice != 7 || !*decoded.ListenLoopback ||
+		decoded.Ports.ReportSeq != 2 || !slices.Equal(decoded.Ports.AutoMoves, status.Ports.AutoMoves) || len(decoded.Ports.ExcludedNew) != 1 ||
+		!decoded.Ports.ExcludedNew[0].Auto {
+		t.Fatalf("读回 = %+v", decoded)
+	}
+	// 0 与假也照写（指针字段有值时）；第一次采样没有 cpu_busy
+	zero, off := 0, false
+	status = c2Status()
+	status.Host = &HostStats{CPUs: 1}
+	status.Inflight, status.BrowserNice, status.ListenLoopback = &zero, &zero, &off
+	data, err = json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fragment := range []string{`"host":{"cpus":1,"load1":0,"mem_total_mb":0`, `"inflight":0`, `"browser_nice":0`, `"listen_loopback":false`} {
+		if !strings.Contains(string(data), fragment) {
+			t.Fatalf("应含 %s：%s", fragment, data)
+		}
+	}
+	if strings.Contains(string(data), "cpu_busy") {
+		t.Fatalf("没有上一次采样时不写 cpu_busy：%s", data)
+	}
+}
+
+// TestStatusRequestAckSeq status 请求的 ack_seq：大于 0 时写出、读回；0 时不写（与 C2 相同）
+func TestStatusRequestAckSeq(t *testing.T) {
+	request := StatusRequest{ControllerID: "c-0123456789abcdef", ClusterProto: "1.0", AckSeq: 7}
+	data, err := json.Marshal(request)
+	if err != nil || string(data) != `{"controller_id":"c-0123456789abcdef","cluster_proto":"1.0","ack_seq":7}` {
+		t.Fatalf("status 请求 = %s err=%v", data, err)
+	}
+	var decoded StatusRequest
+	if err := json.Unmarshal([]byte(`{"ack_seq":18446744073709551615}`), &decoded); err != nil || decoded.AckSeq != 1<<64-1 {
+		t.Fatalf("读回 = %+v err=%v", decoded, err)
+	}
+	if err := json.Unmarshal([]byte(`{"ack_seq":-1}`), &decoded); err == nil {
+		t.Fatal("负的 ack_seq 应解码失败")
+	}
+}
+
+// TestNodeSettingsValidate node-settings：至少写一项，browser_nice 为 0 到 19（两端有效）；错误不回显取值；回答的编码
+func TestNodeSettingsValidate(t *testing.T) {
+	if err := (NodeSettings{}).Validate(); err == nil || !strings.Contains(err.Error(), "browser_nice") {
+		t.Fatalf("没写任何一项应报错：%v", err)
+	}
+	for _, nice := range []int{0, 19, 5} {
+		if err := (NodeSettings{BrowserNice: &nice}).Validate(); err != nil {
+			t.Fatalf("browser_nice=%d 应有效：%v", nice, err)
+		}
+	}
+	for _, nice := range []int{-1, 20, -20} {
+		err := (NodeSettings{BrowserNice: &nice}).Validate()
+		if err == nil || err.Error() != "browser_nice 必须是 0 到 19 的整数" {
+			t.Fatalf("browser_nice=%d 应报错：%v", nice, err)
+		}
+	}
+	var settings NodeSettings
+	if err := json.Unmarshal([]byte(`{"browser_nice":7}`), &settings); err != nil || settings.BrowserNice == nil || *settings.BrowserNice != 7 {
+		t.Fatalf("解码 = %+v err=%v", settings, err)
+	}
+	if data, err := json.Marshal(settings); err != nil || string(data) != `{"browser_nice":7}` {
+		t.Fatalf("编码 = %s err=%v", data, err)
+	}
+	nice := 7
+	if data, err := json.Marshal(NodeSettingsResult{Applied: true, BrowserNice: &nice}); err != nil || string(data) != `{"applied":true,"browser_nice":7}` {
+		t.Fatalf("回答 = %s err=%v", data, err)
+	}
+}
