@@ -374,7 +374,7 @@ func TestAccessLogCompletedTrailerFinish(t *testing.T) {
 	}
 }
 
-// TestPrepareAntiTruncation 选号前给 long- 请求填上抗截断参数（第 8 步之前为常量：每请求最多救援 5 轮、救不回交出已写内容）；普通请求不填
+// TestPrepareAntiTruncation 选号前给 long- 请求填上抗截断参数（没有应用过配置时为默认值：每请求最多救援 5 轮、救不回交出已写内容）；普通请求不填
 func TestPrepareAntiTruncation(t *testing.T) {
 	service, _ := firstEventTestService(t, &pacedService{}, 0, "alice@example.com")
 	service.setLongOutput(true, 300)
@@ -394,7 +394,7 @@ func TestPrepareAntiTruncation(t *testing.T) {
 	disabled := deadlineRequest("req-disabled")
 	disabled.LongOutput = true
 	service.prepareAntiTruncation(&disabled)
-	if disabled.LongOutput || disabled.AntiTruncation != nil {
+	if disabled.LongOutput || disabled.AntiTruncation == nil || !progressLogged(service, longOutputDisabledNote) {
 		t.Fatalf("开关关闭时按普通请求处理: %+v", disabled)
 	}
 }

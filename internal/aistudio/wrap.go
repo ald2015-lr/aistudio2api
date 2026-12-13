@@ -17,7 +17,7 @@ import (
 // 解码回调里把 final 还原成正文，客户端只看到普通文字；more=true 而上游已正常结束就是“看似写完、其实没写完”，直接续写，不用核对（本轮只交出一段
 // 就停的“发一段就停”例外，见 judgeWrap）。包裹时不加结束标记 [[END]]，more 就是结束记号。
 //
-// 适用条件（wrapEligible，3.6.2 的 12 条）：带 full-、包裹开着（第 8 步之前恒开，内部参数 AntiTruncationOptions.WrapDisabled 可关）、本次经
+// 适用条件（wrapEligible，3.6.2 的 12 条）：带 full-、包裹开着（FULL_OUTPUT_WRAP，默认开，经 AntiTruncationOptions.WrapDisabled 传入）、本次经
 // Playground 或 Build 发送（第 4 步 at4b 起 Build 也包裹，3.6.9；模型经 Interaction 通道生成时不包裹）、模型目录有 function_declarations 能力且建得起
 // 续写计划、客户端没有函数声明且 tool_choice 不是 none、没有 Google 内置工具（Build 上同样不包裹，不会写出 ANY + googleSearch）、不是结构化输出、
 // 纯文本、历史里没有函数调用或函数结果、历史不以模型轮结尾、不是官网续写计划、本请求还没有降级、本模型（按通道）没有因连续 3 次“发一段就停”暂停
@@ -129,6 +129,8 @@ const (
 	// （按 stop 结束）
 	wrapTrailerStop      = "完成帧 stop 之后流尾报错，不在同一账号上续写"
 	wrapTrailerCheckStop = "完成帧 stop 之后流尾报错，不核对"
+	// wrapNoRoundsCheckStop 为救援轮数配成 0（ANTI_TRUNCATION_MAX_ROUNDS=0）时 W6、W7 不核对（核对轮占救援轮数，发不出），按 stop 结束
+	wrapNoRoundsCheckStop = "ANTI_TRUNCATION_MAX_ROUNDS=0，不核对"
 	// wrapLostAgainStop 为包裹轮写到单轮上限、被切断的那段整段丢失（有正文 token 却没有还原出正文）连续第 2 次：不再延长，按 3.16 体面结束（见 decodeRounds）
 	wrapLostAgainStop = "包裹轮写到单轮上限、被切断的那段连续整段丢失，不再延长"
 )
@@ -987,11 +989,15 @@ func (run *rescueRun) wrapToolVerdict(plan *longOutputPlan, outcome roundOutcome
 
 // wrapCheckVerdict 为 W6、W7 的核对轮（与标记核对共用每请求 1 次，所有者第 13 条）：已核对过时按 stop 结束、不降级、不再发送；本请求出现过
 // MALFORMED_RESPONSE 时不核对（安全边界：交出后续写每请求最多 1 轮，与标记核对相同）。trailer 为完成帧 stop 之后流尾报错（判定表第 15 行）：
-// 不在刚报错的账号上再发一轮，按 stop 结束（与标记核对相同，流尾错误挂在结束事件上交给生成服务）
+// 不在刚报错的账号上再发一轮，按 stop 结束（与标记核对相同，流尾错误挂在结束事件上交给生成服务）。救援轮数配成 0 时同样不核对、按 stop 结束
+// （与标记核对一致：轮数为 0 时不加结束标记，见 endMarkerSkipReason）
 func (run *rescueRun) wrapCheckVerdict(plan *longOutputPlan, trailer bool, label, checkedStop string, flags []string) roundVerdict {
 	switch {
 	case trailer:
 		return roundVerdict{action: actionEnd, stop: wrapTrailerCheckStop, flags: flags}
+	case run.maxRounds == 0:
+		// 救援轮数配成 0（ANTI_TRUNCATION_MAX_ROUNDS=0）：核对轮发不出，按核对过后的口径照上游 stop 结束（不按“救援轮数已用完”标成没写完）
+		return roundVerdict{action: actionEnd, stop: wrapNoRoundsCheckStop, noteStop: true, flags: flags}
 	case run.same.usedClass(sameCauseCheck):
 		return roundVerdict{action: actionEnd, stop: checkedStop, noteStop: true, flags: flags}
 	case run.same.usedClass(sameCauseMalformed) || run.malformedRegenerated:

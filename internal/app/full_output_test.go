@@ -31,7 +31,8 @@ func fullProtocolEndpoints() []struct{ name, path, body string } {
 	return endpoints
 }
 
-// failureErrorService 经内部参数把失败方式设为 error（第 8 步之前没有配置项；协议层不设抗截断参数，生成服务保留已带的参数）
+// failureErrorService 经抗截断参数把失败方式设为 error（与 ANTI_TRUNCATION_NONSTREAM_FAILURE=error 相同，按配置的写法见 anti_truncation_config_test.go；协议层不设
+// 抗截断参数，生成服务保留已带的参数）
 type failureErrorService struct {
 	*trackedService
 }
@@ -531,8 +532,8 @@ func TestFullOutputObserverDeadlines(t *testing.T) {
 	})
 }
 
-// TestPrepareAntiTruncationFull 选号前处理 full-：填上抗截断参数（已带的参数保留）；两个前缀叠加时另写一行；第 8 步之前 LONG_OUTPUT_ENABLED=false
-// 时 full- 同样按普通请求处理；Interaction 模型清掉标记（措辞与 long- 相同）
+// TestPrepareAntiTruncationFull 选号前处理 full-：填上抗截断参数（已带的参数保留）；两个前缀叠加时另写一行；LONG_OUTPUT_ENABLED=false
+// 时只关 long-（第 8 步之后），full- 照常；ANTI_TRUNCATION_ENABLED=false 时 full- 按普通请求处理并写一行说明；Interaction 模型清掉标记（措辞与 long- 相同）
 func TestPrepareAntiTruncationFull(t *testing.T) {
 	service, pool := firstEventTestService(t, &pacedService{}, 0, "alice@example.com")
 	if err := pool.SetCatalog("alice@example.com", aistudio.BenefitTierFree, []aistudio.Model{
@@ -563,18 +564,89 @@ func TestPrepareAntiTruncationFull(t *testing.T) {
 	if omni.FullOutput || omni.LongOutput || !progressLogged(service, "模型名带 full- 前缀，但该模型经 Interaction 通道生成") {
 		t.Fatalf("Interaction 模型：%+v", omni)
 	}
+	// 第 8 步之后 LONG_OUTPUT_ENABLED=false 只关 long-：full- 照常
 	service.setLongOutput(false, 300)
+	longOff := deadlineRequest("req-full-long-off")
+	longOff.FullOutput = true
+	service.prepareAntiTruncation(&longOff)
+	if !longOff.FullOutput || longOff.LongOutput || longOff.AntiTruncation == nil || longOff.AntiTruncation.Disabled ||
+		progressLogged(service, "模型名带 full- 前缀，但自动续写已关闭") {
+		t.Fatalf("LONG_OUTPUT_ENABLED=false 时 full- 应照常：%+v", longOff)
+	}
+	// ANTI_TRUNCATION_ENABLED=false：full- 去掉前缀按普通请求处理，写一行说明
+	service.setLongOutput(true, 300)
+	service.setAntiTruncation(antiTruncationSettings{enabled: false, maxRounds: 5, wrap: true})
 	disabled := deadlineRequest("req-full-disabled")
 	disabled.FullOutput = true
 	service.prepareAntiTruncation(&disabled)
-	if disabled.FullOutput || disabled.LongOutput || disabled.AntiTruncation != nil ||
-		!progressLogged(service, "模型名带 full- 前缀，但自动续写已关闭（LONG_OUTPUT_ENABLED=false），按普通请求处理") {
+	if disabled.FullOutput || disabled.LongOutput || disabled.AntiTruncation == nil || !disabled.AntiTruncation.Disabled ||
+		!progressLogged(service, "模型名带 full- 前缀，但抗截断已关闭（ANTI_TRUNCATION_ENABLED=false），按普通请求处理") {
 		t.Fatalf("开关关闭：%+v", disabled)
 	}
+	service.setAntiTruncation(defaultAntiTruncationSettings)
 	streamed := deadlineRequest("req-full-streamed")
 	streamed.LongOutput, streamed.Alias = true, &aistudio.RequestAlias{Full: true, FullStreamed: true}
 	if prefix := antiTruncationPrefix(streamed); prefix != "full-" {
 		t.Fatalf("Interactions 退回边写边发的前缀写法 = %q", prefix)
+	}
+	// 两个前缀叠加、只关一个开关时只去掉对应的前缀；Interactions 入口的 long-full- 流式请求（叠加后退回边写边发：LongOutput、Alias.Long、Alias.Full、
+	// Alias.FullStreamed）与其他入口的同名请求一致。只带 full- 的流式请求按 full- 的开关判断（LONG_OUTPUT_ENABLED 不管它）
+	stackedStreamedAlias := aistudio.RequestAlias{Long: true, Full: true, FullStreamed: true}
+	fullStreamedAlias := aistudio.RequestAlias{Full: true, FullStreamed: true}
+	for _, test := range []struct {
+		name               string
+		long, full         bool
+		alias              *aistudio.RequestAlias
+		longOn, antiOn     bool
+		wantLong, wantFull bool
+		legacy             bool
+		note, prefix       string
+		aliasLong          bool
+	}{
+		{name: "叠加、只关抗截断", long: true, full: true, longOn: true, wantLong: true, legacy: true,
+			note: stackedFullDisabledNote, prefix: "模型名带 long- 前缀已识别"},
+		{name: "叠加、只关 long-", long: true, full: true, antiOn: true, wantFull: true,
+			note: stackedLongDisabledNote, prefix: "模型名带 full- 前缀已识别"},
+		{name: "叠加、两个都关", long: true, full: true, note: stackedBothDisabledNote},
+		{name: "叠加流式、只关抗截断", long: true, alias: &stackedStreamedAlias, longOn: true, wantLong: true, legacy: true, aliasLong: true,
+			note: stackedFullDisabledNote, prefix: "模型名带 long- 前缀已识别"},
+		{name: "叠加流式、只关 long-", long: true, alias: &stackedStreamedAlias, antiOn: true, wantLong: true,
+			note: stackedLongDisabledStreamedNote, prefix: "模型名带 full- 前缀已识别"},
+		{name: "叠加流式、两个都关", long: true, alias: &stackedStreamedAlias, aliasLong: true, note: stackedBothDisabledNote},
+		{name: "full- 流式、关抗截断", long: true, alias: &fullStreamedAlias, longOn: true, note: fullOutputDisabledNote},
+		{name: "full- 流式、关 long-", long: true, alias: &fullStreamedAlias, antiOn: true, wantLong: true, prefix: "模型名带 full- 前缀已识别"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			probe, _ := firstEventTestService(t, &pacedService{}, 0, "alice@example.com")
+			probe.setLongOutput(test.longOn, 300)
+			probe.setAntiTruncation(antiTruncationSettings{enabled: test.antiOn, maxRounds: 5, wrap: true})
+			request := deadlineRequest("req-stacked")
+			request.LongOutput, request.FullOutput = test.long, test.full
+			request.Alias = test.alias
+			probe.prepareAntiTruncation(&request)
+			if request.LongOutput != test.wantLong || request.FullOutput != test.wantFull || legacyLongOutput(request) != test.legacy {
+				t.Fatalf("LongOutput=%v FullOutput=%v legacy=%v", request.LongOutput, request.FullOutput, legacyLongOutput(request))
+			}
+			if test.note != "" && progressCount(probe, test.note) != 1 {
+				t.Fatalf("说明（%s）: %v", test.note, serviceLogMessages(probe.requests))
+			}
+			for _, note := range []string{fullOutputDisabledNote, longOutputDisabledNote, stackedBothDisabledNote, stackedLongDisabledNote,
+				stackedFullDisabledNote, stackedLongDisabledStreamedNote} {
+				if note != test.note && progressLogged(probe, note) {
+					t.Fatalf("不应写的说明（%s）: %v", note, serviceLogMessages(probe.requests))
+				}
+			}
+			if test.prefix != "" && !progressLogged(probe, test.prefix) || test.prefix == "" && progressLogged(probe, "前缀已识别") {
+				t.Fatalf("已识别（%q）: %v", test.prefix, serviceLogMessages(probe.requests))
+			}
+			// 叠加流式只关 long- 时去掉名称里的 long-（Alias 换副本，不改调用方的那份）；其他情形 Alias.Long 照旧
+			if test.alias != nil && request.Alias.Long != test.aliasLong {
+				t.Fatalf("Alias = %+v", request.Alias)
+			}
+		})
+	}
+	if !stackedStreamedAlias.Long {
+		t.Fatal("prepareAntiTruncation 不应改调用方的 Alias")
 	}
 	// 建不出续写计划时：full- 请求写“仍扣住输出、写完一次性交付”（不写按普通请求处理），long- 照旧
 	for _, test := range []struct {

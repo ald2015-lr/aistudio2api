@@ -331,9 +331,11 @@ type GenerateRequest struct {
 	// 上游拒绝时 Generate 改回补用户消息重发一次（见 prefill.go）
 	PrefillTail bool `json:"-"`
 	// LongOutput 为模型名带 long- 前缀（见 api 包 model_alias.go）且生成服务没有关闭自动续写（LONG_OUTPUT_ENABLED）：
-	// 经 Playground GenerateContent 与 Build 发送时按自动续写生成（见 continuation.go；第 4 步起 Build 也续写）；Interaction 通道按普通请求处理
+	// 经 Playground GenerateContent 与 Build 发送时按自动续写生成（见 continuation.go；第 4 步起 Build 也续写）；Interaction 通道按普通请求处理。
+	// 抗截断关闭（AntiTruncation.Disabled，ANTI_TRUNCATION_ENABLED=false）时按抗截断之前的规则：只经 Playground、只在写到单轮上限时续写（见 legacy_long.go）
 	LongOutput bool `json:"-"`
-	// FullOutput 为模型名带 full- 前缀（非流抗截断，见 api 包 model_alias.go）且生成服务没有关闭抗截断（第 8 步之前跟随 LONG_OUTPUT_ENABLED）：
+	// FullOutput 为模型名带 full- 前缀（非流抗截断，见 api 包 model_alias.go）且生成服务没有关闭抗截断（ANTI_TRUNCATION_ENABLED；关闭时生成服务去掉
+	// 标记，按普通请求处理）：
 	// 经 Playground 与 Build 发送时扣住整篇回复，写完或救不回时连同用量与结束事件一次交出（见 full_output.go），续写与救援照 long-（续写计划、
 	// 结束标记与判定表相同）；总时长不随续写重新计算、租约不标记 long-（只带 full- 时）。与 LongOutput 可以同时为真（两个前缀叠加：
 	// 交付按 full-，总时长与账号排空按 long-）。Interaction 通道按普通请求处理
@@ -341,8 +343,8 @@ type GenerateRequest struct {
 	// LongOutputDefaultTokens 为 long- 请求没有给出输出上限时、模型目录没有官网续写能力（能力码 91）的模型的输出总上限
 	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
 	LongOutputDefaultTokens int64 `json:"-"`
-	// AntiTruncation 为抗截断参数（long-、full- 请求由生成服务填写，见 app/long_output.go 的 prepareAntiTruncation）；为 nil 时按默认值
-	// （每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容），不参与编码
+	// AntiTruncation 为抗截断参数（long-、full- 请求由生成服务按 ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP 在请求开始时填写，见 app/long_output.go 的
+	// prepareAntiTruncation）；为 nil 时按默认值（每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容、full- 用工具包裹），不参与编码
 	AntiTruncation *AntiTruncationOptions `json:"-"`
 	// Alias 为协议层按模型名整理之前的客户端设置与名称里的选项（只在文本对话模型上设置，见 RequestAlias）：额度用完改用其他模型时
 	// 按目标模型重新整理（MODEL_FALLBACKS，见 app/model_fallback.go），不参与编码
@@ -363,17 +365,23 @@ type GenerateRequest struct {
 	continuation *officialContinuation
 }
 
-// AntiTruncationOptions 为一个请求的抗截断参数（docs/anti-truncation.md 3.2.3；第 8 步之前由生成服务按常量填写）
+// AntiTruncationOptions 为一个请求的抗截断参数（docs/anti-truncation.md 3.2.3；生成服务在请求开始时按配置填写，进行中的请求不随保存改变）
 type AntiTruncationOptions struct {
-	// MaxRounds 为每请求最多的救援轮数（0–8；延长轮不算）。0 为不发救援轮，交出前的重新生成、救不回时保留内容并标“没写完”、
-	// 完成帧后流尾报错按完成照做
+	// MaxRounds 为每请求最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0–8；延长轮不算）。0 为不发救援轮，交出前的重新生成、救不回时保留内容并标
+	// “没写完”、完成帧后流尾报错按完成照做；核对轮发不出，不加结束标记、包裹轮不核对（以完成帧 stop 结束即照上游结束，见 endMarkerSkipReason、
+	// wrapCheckVerdict）
 	MaxRounds int
-	// FailureError 为救不回时丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，第 8 步之前只作内部参数，
-	// 默认 partial）；对全部 full- 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出
-	// 已写内容）。明确拦截、策略提示帧嫌疑与 MALFORMED_RESPONSE 第二次出现不受它影响
+	// FailureError 为救不回时丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，默认 partial）；对全部 full-
+	// 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出已写内容）。明确拦截、策略提示帧
+	// 嫌疑与 MALFORMED_RESPONSE 第二次出现不受它影响
 	FailureError bool
-	// WrapDisabled 为 full- 请求不用工具包裹、一律加结束标记（FULL_OUTPUT_WRAP=false，第 8 步之前只作内部参数，默认开，docs/anti-truncation.md 3.6.2 第 1 条）
+	// WrapDisabled 为 full- 请求不用工具包裹、一律改用结束标记加核对（FULL_OUTPUT_WRAP=false，默认开，docs/anti-truncation.md 3.6.2 第 1 条；
+	// MaxRounds 为 0 时不加标记，见 endMarkerSkipReason）
 	WrapDisabled bool
+	// Disabled 为抗截断关闭（ANTI_TRUNCATION_ENABLED=false）：只带 long- 的请求按抗截断之前的规则生成（只经 Playground、只在写到单轮上限时续写，
+	// 第二轮起失败按 max_tokens 交出已写内容，见 legacy_long.go），与抗截断之前逐字节相同；full- 请求由生成服务去掉标记、按普通请求处理，
+	// 带 full- 时不看它
+	Disabled bool
 }
 
 // AntiTruncationFailedError 为抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，见 docs/anti-truncation.md 3.7.4）：

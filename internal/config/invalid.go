@@ -176,6 +176,10 @@ func (c *Config) resetKey(key string) {
 		c.MinOutputTokens = defaults.MinOutputTokens
 	case "LONG_OUTPUT_MAX_TOKENS":
 		c.LongOutputMaxTokens = defaults.LongOutputMaxTokens
+	case "ANTI_TRUNCATION_MAX_ROUNDS":
+		c.AntiTruncationMaxRounds = defaults.AntiTruncationMaxRounds
+	case "ANTI_TRUNCATION_NONSTREAM_FAILURE":
+		c.AntiTruncationNonstreamFailure = defaults.AntiTruncationNonstreamFailure
 	case "ROUTING_STRATEGY":
 		c.RoutingStrategy = defaults.RoutingStrategy
 	case "UPSTREAM_CHANNELS":
@@ -398,6 +402,14 @@ var configChecks = []configCheck{
 			return fmt.Errorf("LONG_OUTPUT_MAX_TOKENS 必须是 0 到 %d 的整数", maxLongOutputMaxTokens)
 		}
 		return nil
+	}},
+	// 抗截断（docs/anti-truncation.md 3.2.3）：每请求最多救援轮数为 0 到 8 的整数，救不回时的写出方式为 partial 或 error；不成立时按默认值
+	// 启动、记入无效项，管理页保存时拒绝
+	{keys: []string{"ANTI_TRUNCATION_MAX_ROUNDS"}, check: func(c Config) error {
+		return validateAntiTruncationMaxRounds(c.AntiTruncationMaxRounds)
+	}},
+	{keys: []string{"ANTI_TRUNCATION_NONSTREAM_FAILURE"}, check: func(c Config) error {
+		return validateAntiTruncationFailure(AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure))
 	}},
 	{keys: []string{"ROUTING_STRATEGY"}, check: func(c Config) error {
 		if c.RoutingStrategy != "round-robin" && c.RoutingStrategy != "fill-first" && c.RoutingStrategy != "balanced" {

@@ -191,6 +191,9 @@ func newRuntime(
 	service.repeatNonce.Store(cfg.RepeatPromptNonce)
 	service.minOutputTokens.Store(int64(cfg.MinOutputTokens))
 	service.setLongOutput(cfg.LongOutputEnabled, cfg.LongOutputMaxTokens)
+	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：启动时静默应用，保存设置时另写一行（见 hot_config.go）；.env 里取值无效的项已按默认值
+	// 记入无效项（启动日志与管理页提示）
+	service.setAntiTruncation(antiTruncationSettingsOf(cfg))
 	service.setOmniImageBinding(cfg.OmniImageBinding)
 	service.setAbnormalFinishError(cfg.AbnormalFinishError)
 	service.setDowngradeGuard(cfg.DowngradeGuard)
@@ -3253,6 +3256,9 @@ type trackedService struct {
 	// 模型在客户端没有给出输出上限时的输出总上限（LONG_OUTPUT_MAX_TOKENS，可热更新），见 long_output.go
 	longOutputEnabled   atomic.Bool
 	longOutputMaxTokens atomic.Int64
+	// antiTruncation 为抗截断的 4 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、FULL_OUTPUT_WRAP，
+	// 可热更新），每个请求开始时取一份（见 long_output.go 的 prepareAntiTruncation）；没有应用过配置时为 nil，按默认值
+	antiTruncation atomic.Pointer[antiTruncationSettings]
 	// omniImageBindingOff 为真时 OMNI_IMAGE_BINDING 关闭（可热更新）：Interaction 带图请求的 binding 只含文本，与 a574e64 相同；
 	// 按“关闭”存，零值即默认开启，见 omni_image_binding.go
 	omniImageBindingOff atomic.Bool
@@ -6429,11 +6435,18 @@ func (service *trackedService) generateForModel(
 				"账号每分钟请求已满 | 上限=%d 次/60 秒 | 窗口释放前新请求换到其他账号，热 Worker 都满且分区有空槽时扩容",
 				service.pool.AccountRateLimit()))
 		}
+		// legacyLong 为抗截断关闭的 long- 请求（ANTI_TRUNCATION_ENABLED=false，见 long_output.go 的 legacyLongOutput）：照抗截断之前的做法，经 Build
+		// 按普通请求处理（写那时的说明），只在 Playground 上标记 long- 租约
+		legacyLong := legacyLongOutput(request)
 		if (request.LongOutput || request.FullOutput) && lease.Channel() == aistudio.ChannelBuild && !longBuildNoted {
 			longBuildNoted = true
-			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", fmt.Sprintf(longOutputBuildNote, antiTruncationPrefix(request)))
+			note := fmt.Sprintf(longOutputBuildNote, antiTruncationPrefix(request))
+			if legacyLong {
+				note = legacyLongBuildNote
+			}
+			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", note)
 		}
-		if request.LongOutput {
+		if request.LongOutput && !(legacyLong && lease.Channel() == aistudio.ChannelBuild) {
 			// 可能自动续写的租约（第 4 步起 Build 上同样续写）：续写每轮重新计算总时长上限，可以远超普通请求的 1 小时，租约释放前该账号的排空超时与
 			// 后台关闭失败 Worker 的等待上限按续写的绝对总时长上限计算（见 drainTimeoutFor）。只带 full- 的请求不标记（总时长不重新计算，
 			// 排空超时保持普通请求的上限）；叠加 long- 时按 long-
@@ -6685,7 +6698,7 @@ func (service *trackedService) generateForModel(
 				requestID: request.ID, accountLabel: accountLabel, modelID: modelID, pool: aistudio.PoolScopeFromContext(requestCtx),
 				lease: lease, phase: phase, activity: activity, notes: longNotes, rounds: streamed, ctx: requestCtx,
 				prefix: antiTruncationPrefix(request), full: request.FullOutput, fullOnly: request.FullOutput && !request.LongOutput,
-				scope: attemptScope, signals: signals,
+				scope: attemptScope, signals: signals, legacy: legacyLongOutput(request),
 				deniedRequest: func() *permissionDeniedRequest { return permissionDeniedRequestOf(requestCtx, entry, modelID) },
 			}))
 		}
@@ -8370,7 +8383,7 @@ func selectionErrorReplaces(err error, acquireErr error, replayUnavailable bool)
 
 func retryableGenerateAccountError(ctx context.Context, err error) bool {
 	// 抗截断救不回、按失败方式 error 返回的错误（full- 扣住期间已写出内容后救不回，见 aistudio/full_output.go）：本服务内不换号、不从头重来
-	// （否则会在新账号上从第一轮整段重来、再救 5 轮），是否换渠道交给中转（docs/anti-truncation.md 3.7.4）
+	// （否则会在新账号上从第一轮整段重来、再救最多 ANTI_TRUNCATION_MAX_ROUNDS 轮），是否换渠道交给中转（docs/anti-truncation.md 3.7.4）
 	var failed *aistudio.AntiTruncationFailedError
 	if errors.As(err, &failed) {
 		return false

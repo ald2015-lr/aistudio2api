@@ -10,12 +10,15 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
+	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
 // 模型名带 long-、full- 前缀的自动续写与抗截断（续写与判定见 aistudio/continuation.go、rescue.go，full- 的一次性交付见 aistudio/full_output.go，
 // 前缀解析见 api/model_alias.go，方案见 docs/anti-truncation.md）。生成服务这一侧负责：
-//   - 开关与默认总上限（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS，可热更新）：关闭时 long-、full- 前缀照常解析，按普通请求处理（第 8 步之前
-//     full- 跟随 LONG_OUTPUT_ENABLED）；打开时给请求填上抗截断参数（第 8 步之前为常量，见 prepareAntiTruncation）；
+//   - 开关、默认总上限与抗截断设置（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS 与 ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、
+//     ANTI_TRUNCATION_NONSTREAM_FAILURE、FULL_OUTPUT_WRAP，都可热更新、每个请求开始时取一份）：LONG_OUTPUT_ENABLED=false 时 long- 按普通请求处理，
+//     ANTI_TRUNCATION_ENABLED=false 时 full- 按普通请求处理、long- 回到抗截断之前的规则（见 aistudio/legacy_long.go）；其余照设置给请求填上抗截断参数
+//     （见 prepareAntiTruncation）；
 //   - 在 Playground GenerateContent 与 Build 通道续写（第 4 步起 Build 也挂续写计划，各轮按 Gemini API 格式发送，见 aistudio/build.go）：
 //     选号先在所有账号的 Playground 里选（PlaygroundFirst，没有可用的 Playground 账号时去掉再选，见 generateWithRetry），不拿来做 Build 试探；
 //     经 Build 发送的尝试写一行说明（照常续写与抗截断）；Interaction 模型按普通请求处理，写一行说明；按模型目录建不出续写计划时同样写一行原因；
@@ -40,6 +43,16 @@ import (
 // 抗截断，只说明这次走了哪个通道（选号先在所有账号的 Playground 里选，选不到才落到 Build）
 const longOutputBuildNote = "模型名带 %s 前缀，本次经 Build 通道发送：自动续写与抗截断照常进行（各轮按 Gemini API 格式发送）"
 
+// legacyLongBuildNote 为抗截断关闭（ANTI_TRUNCATION_ENABLED=false）的 long- 请求的尝试经 Build 通道发送时写的说明：按抗截断之前的规则只在 Playground
+// 续写，经 Build 按普通请求处理（措辞与那时相同）
+const legacyLongBuildNote = "模型名带 long- 前缀，但本次经 Build 通道发送：自动续写只在 Playground 通道进行，按普通请求处理"
+
+// legacyLongOutput 判断请求是抗截断关闭的 long- 请求（只带 long-，见 aistudio/legacy_long.go）：按抗截断之前的规则续写，生成服务这一侧同样照那时
+// 的做法（经 Build 写 legacyLongBuildNote、不标记 long- 租约；续写各轮登记结束函数时不开上游静默计时，结束原因按文字传入）
+func legacyLongOutput(request aistudio.GenerateRequest) bool {
+	return request.LongOutput && !request.FullOutput && request.AntiTruncation != nil && request.AntiTruncation.Disabled
+}
+
 // fullOutputStackedNote 为模型名同时带 long- 与 full- 时写的说明（docs/anti-truncation.md 3.2.2）
 const fullOutputStackedNote = "同时带 long- 与 full-：一次性交付，总时长按 long-"
 
@@ -47,7 +60,8 @@ const fullOutputStackedNote = "同时带 long- 与 full-：一次性交付，总
 const fullOutputHoldNote = "full- 一次性交付：扣住输出直到写完"
 
 // antiTruncationPrefix 返回请求带的前缀写法（long-、full-，两个都带时为“long- 与 full-”）：Interactions 入口的 full- 流式请求退回边写边发、
-// 按 long- 生成（Alias.FullStreamed）时仍写 full-
+// 按 long- 生成（Alias.FullStreamed）时仍写 full-；名称同时带 long- 时（Alias.Long）写 long-（按 long- 生成；只关了 long- 时 prepareAntiTruncation
+// 已把 Alias.Long 去掉，写 full-）
 func antiTruncationPrefix(request aistudio.GenerateRequest) string {
 	long, full := request.LongOutput, request.FullOutput
 	if alias := request.Alias; alias != nil && alias.FullStreamed && !alias.Long {
@@ -68,40 +82,158 @@ func (service *trackedService) setLongOutput(enabled bool, maxTokens int) {
 	service.longOutputMaxTokens.Store(int64(maxTokens))
 }
 
-// prepareAntiTruncation 在选号前处理 long-、full- 请求（自动续写与抗截断，见 docs/anti-truncation.md）：开关关闭（第 8 步之前 full- 同样跟随
-// LONG_OUTPUT_ENABLED）或模型经 Interaction 生成时清除两个标记并写一行说明（措辞两种前缀相同）；否则填上默认总上限与抗截断参数（第 8 步之前
-// 为常量：每请求最多救援 aistudio.AntiTruncationDefaultRounds 轮、救不回时交出已写内容），写一行“已识别”（是否续写在发送时按该账号的模型
-// 目录决定，建不出计划时另写原因），两个前缀叠加时另写一行。request.Model 已是规范模型 ID
+// antiTruncationSettings 为抗截断的 4 项设置（docs/anti-truncation.md 3.2.3）：enabled 为总开关（ANTI_TRUNCATION_ENABLED），maxRounds 为每个请求
+// 最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0 到 8），failureError 为救不回时返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error），wrap 为 full- 用
+// 工具包裹（FULL_OUTPUT_WRAP）。结束标记、上游静默 90 秒与换号 2 次是代码常量，不在这里
+type antiTruncationSettings struct {
+	enabled      bool
+	maxRounds    int
+	failureError bool
+	wrap         bool
+}
+
+// defaultAntiTruncationSettings 为没有应用过配置时的设置（与 config.Default 相同：开启、5 轮、partial、包裹）
+var defaultAntiTruncationSettings = antiTruncationSettings{enabled: true, maxRounds: aistudio.AntiTruncationDefaultRounds, wrap: true}
+
+// antiTruncationSettingsOf 返回配置里的抗截断设置
+func antiTruncationSettingsOf(cfg config.Config) antiTruncationSettings {
+	return antiTruncationSettings{
+		enabled:      cfg.AntiTruncationEnabled,
+		maxRounds:    cfg.AntiTruncationMaxRounds,
+		failureError: config.AntiTruncationFailureOrDefault(cfg.AntiTruncationNonstreamFailure) == config.AntiTruncationFailureError,
+		wrap:         cfg.FullOutputWrap,
+	}
+}
+
+// summary 为设置更新日志里的写法（键=值，与 .env 的写法相同）
+func (settings antiTruncationSettings) summary() string {
+	failure := config.AntiTruncationFailurePartial
+	if settings.failureError {
+		failure = config.AntiTruncationFailureError
+	}
+	return fmt.Sprintf("ANTI_TRUNCATION_ENABLED=%t | ANTI_TRUNCATION_MAX_ROUNDS=%d | ANTI_TRUNCATION_NONSTREAM_FAILURE=%s | FULL_OUTPUT_WRAP=%t",
+		settings.enabled, settings.maxRounds, failure, settings.wrap)
+}
+
+// options 返回按这份设置填写的请求抗截断参数
+func (settings antiTruncationSettings) options() aistudio.AntiTruncationOptions {
+	return aistudio.AntiTruncationOptions{
+		MaxRounds: settings.maxRounds, FailureError: settings.failureError, WrapDisabled: !settings.wrap, Disabled: !settings.enabled,
+	}
+}
+
+// setAntiTruncation 应用抗截断设置（启动时与服务配置页保存后，之后开始的请求立即生效，进行中的请求沿用开始时取的那一份），返回值是否有变化
+func (service *trackedService) setAntiTruncation(settings antiTruncationSettings) bool {
+	previous := service.antiTruncation.Swap(&settings)
+	if previous == nil {
+		return settings != defaultAntiTruncationSettings
+	}
+	return *previous != settings
+}
+
+// antiTruncationSettings 返回当前的抗截断设置（没有应用过配置时为默认值）
+func (service *trackedService) antiTruncationSettings() antiTruncationSettings {
+	if settings := service.antiTruncation.Load(); settings != nil {
+		return *settings
+	}
+	return defaultAntiTruncationSettings
+}
+
+// 开关关闭时写进请求日志的说明（docs/anti-truncation.md 3.2.3：LONG_OUTPUT_ENABLED 只决定认不认 long-，ANTI_TRUNCATION_ENABLED 决定 full- 与
+// long- 的抗截断；措辞照 long- 关闭时的原有写法）
+const (
+	longOutputDisabledNote     = "模型名带 long- 前缀，但自动续写已关闭（LONG_OUTPUT_ENABLED=false），按普通请求处理"
+	fullOutputDisabledNote     = "模型名带 full- 前缀，但抗截断已关闭（ANTI_TRUNCATION_ENABLED=false），按普通请求处理"
+	stackedBothDisabledNote    = "模型名带 long- 与 full- 前缀，但自动续写与抗截断都已关闭（LONG_OUTPUT_ENABLED=false、ANTI_TRUNCATION_ENABLED=false），按普通请求处理"
+	stackedLongDisabledNote    = "模型名带 long- 与 full- 前缀，但自动续写已关闭（LONG_OUTPUT_ENABLED=false）：去掉 long-，按 full- 处理（总时长不按 long- 重新计算）"
+	stackedFullDisabledNote    = "模型名带 long- 与 full- 前缀，但抗截断已关闭（ANTI_TRUNCATION_ENABLED=false）：去掉 full-，long- 只在写到单轮上限时续写"
+	interactionPrefixNoteHead  = "模型名带 "
+	interactionPrefixNoteTrail = " 前缀，但该模型经 Interaction 通道生成：自动续写只在 Playground GenerateContent 进行，按普通请求处理"
+	// stackedLongDisabledStreamedNote 为 Interactions 入口的 long-full- 流式请求（叠加后退回边写边发）只关了 long- 时的说明：full- 在这个入口本来就
+	// 边写边发、按 long- 抗截断（总时长同样按 long-），去掉 long- 不改变生成方式
+	stackedLongDisabledStreamedNote = "模型名带 long- 与 full- 前缀，但自动续写已关闭（LONG_OUTPUT_ENABLED=false）：去掉 long-，按 full- 处理" +
+		"（Interactions 入口的流式请求边写边发，按 long- 抗截断）"
+)
+
+// prepareAntiTruncation 在选号前处理 long-、full- 请求（自动续写与抗截断，见 docs/anti-truncation.md 3.2.3）：
+//   - 抗截断设置每个请求取一份（保存后对新请求立即生效，进行中的请求按开始时的值）：名称带过前缀（Alias.Long、Alias.Full）而源模型不适用、
+//     标记没设的请求也在开始时取，存进 request.AntiTruncation（已经带着时保留：改用其他模型按目标模型重新判断时沿用这一份；协议层不设，
+//     测试可以经它直接给出参数）；
+//   - LONG_OUTPUT_ENABLED=false 只关 long-（去掉标记、写一行说明），ANTI_TRUNCATION_ENABLED=false 时 full- 去掉标记按普通请求处理（写一行说明），
+//     long- 回到抗截断之前的规则（只在写到单轮上限时续写，AntiTruncationOptions.Disabled，见 aistudio/legacy_long.go），与之前逐字节相同、不另写说明；
+//     两个前缀叠加、只关一个开关时只去掉对应的前缀（写一行说明）；Interactions 入口的 full- 流式请求（按 long- 生成、Alias.FullStreamed）名称带的
+//     是 full-，按 full- 的开关判断，名称同时带 long- 时（Alias.Long）两个开关都看，与其他入口的同名请求一致；
+//   - 模型经 Interaction 生成时清除两个标记并写一行说明（措辞两种前缀相同）；
+//   - 否则填上默认总上限与抗截断参数，写一行“已识别”（是否续写在发送时按该账号的模型目录决定，建不出计划时另写原因），两个前缀叠加时另写一行。
+//
+// request.Model 已是规范模型 ID
 func (service *trackedService) prepareAntiTruncation(request *aistudio.GenerateRequest) {
+	// 名称带过 long-、full- 的请求（含源模型对前缀不适用、协议层没设标记的：额度用完改用能续写的目标模型时 Retarget 才设标记）都在开始时取一份，
+	// 去掉标记按普通请求处理的同样带着（改用其他模型按目标模型重新判断时沿用，不按保存后的新值）。aistudio 只在 LongOutput、FullOutput 为真时
+	// 读它，普通请求的发送不变
+	if request.AntiTruncation == nil &&
+		(request.LongOutput || request.FullOutput || request.Alias != nil && (request.Alias.Long || request.Alias.Full)) {
+		snapshot := service.antiTruncationSettings().options()
+		request.AntiTruncation = &snapshot
+	}
 	if !request.LongOutput && !request.FullOutput {
 		return
 	}
-	prefix := antiTruncationPrefix(*request)
+	options := request.AntiTruncation
+	// 请求名称带的前缀：Interactions 入口的 full- 流式请求退回边写边发、按 long- 生成时（Alias.FullStreamed）LongOutput 承载的是 full- 的生成，
+	// 按 full- 的开关判断；名称同时带 long- 时（Alias.Long，叠加后退回边写边发）LongOutput 同时承载 long-，两个开关都要看，与其他入口的同名请求
+	// 一致：只关一个时只去掉对应的前缀
+	fullStreamed := request.Alias != nil && request.Alias.FullStreamed
+	stackedStreamed := fullStreamed && request.Alias.Long
+	longPrefix := request.LongOutput && (!fullStreamed || stackedStreamed)
+	fullPrefix := request.FullOutput || request.LongOutput && fullStreamed
+	longOff := longPrefix && !service.longOutputEnabled.Load()
+	fullOff := fullPrefix && options.Disabled
 	switch {
-	case !service.longOutputEnabled.Load():
+	case longOff && fullOff:
 		request.LongOutput, request.FullOutput = false, false
-		service.requests.logRequestProgress(request.ID, "service", "INFO",
-			"模型名带 "+prefix+" 前缀，但自动续写已关闭（LONG_OUTPUT_ENABLED=false），按普通请求处理")
-	case service.pool.InteractionModel(request.Model):
+		service.requests.logRequestProgress(request.ID, "service", "INFO", stackedBothDisabledNote)
+		return
+	case longOff && !fullPrefix:
+		request.LongOutput = false
+		service.requests.logRequestProgress(request.ID, "service", "INFO", longOutputDisabledNote)
+		return
+	case fullOff && !longPrefix:
 		request.LongOutput, request.FullOutput = false, false
-		service.requests.logRequestProgress(request.ID, "service", "INFO",
-			"模型名带 "+prefix+" 前缀，但该模型经 Interaction 通道生成：自动续写只在 Playground GenerateContent 进行，按普通请求处理")
-	default:
-		request.LongOutputDefaultTokens = service.longOutputMaxTokens.Load()
-		if request.AntiTruncation == nil {
-			// 第 8 步之前为常量（每请求最多救援 5 轮、失败方式 partial）；已经带着参数时保留（协议层不设，只有测试经内部参数把失败方式设为 error）
-			request.AntiTruncation = &aistudio.AntiTruncationOptions{MaxRounds: aistudio.AntiTruncationDefaultRounds}
-		}
-		limit := "未给出（能力码 91 的模型按官网续写总量，其他模型按 LONG_OUTPUT_MAX_TOKENS）"
-		if request.Config.MaxOutputTokens != nil {
-			limit = fmt.Sprintf("%d", *request.Config.MaxOutputTokens)
-		}
-		service.requests.logRequestProgress(request.ID, "service", "INFO", fmt.Sprintf(
-			"模型名带 %s 前缀已识别，发送时按模型目录决定是否自动续写 | 客户端输出上限=%s | LONG_OUTPUT_MAX_TOKENS=%d",
-			prefix, limit, request.LongOutputDefaultTokens))
-		if request.LongOutput && request.FullOutput {
-			service.requests.logRequestProgress(request.ID, "service", "INFO", fullOutputStackedNote)
-		}
+		service.requests.logRequestProgress(request.ID, "service", "INFO", fullOutputDisabledNote)
+		return
+	case longOff && stackedStreamed:
+		// 叠加后退回边写边发、只关了 long-：LongOutput 承载的是 full- 的边写边发生成，不清；去掉的是名称里的 long-（Alias 换一份 Long 为假的副本，
+		// 之后的前缀写法与改用其他模型时都按只带 full- 的同类请求，请求形态标志已在此前取过、仍记名称带的 long-）
+		alias := *request.Alias
+		alias.Long = false
+		request.Alias = &alias
+		service.requests.logRequestProgress(request.ID, "service", "INFO", stackedLongDisabledStreamedNote)
+	case longOff:
+		// 两个前缀叠加、只关了 long-：按 full- 处理
+		request.LongOutput = false
+		service.requests.logRequestProgress(request.ID, "service", "INFO", stackedLongDisabledNote)
+	case fullOff:
+		// 两个前缀叠加、只关了抗截断：去掉 full-，long- 按抗截断之前的规则（叠加后退回边写边发的 FullOutput 本来就是 false，LongOutput 保留）
+		request.FullOutput = false
+		service.requests.logRequestProgress(request.ID, "service", "INFO", stackedFullDisabledNote)
+	}
+	prefix := antiTruncationPrefix(*request)
+	if service.pool.InteractionModel(request.Model) {
+		request.LongOutput, request.FullOutput = false, false
+		service.requests.logRequestProgress(request.ID, "service", "INFO", interactionPrefixNoteHead+prefix+interactionPrefixNoteTrail)
+		return
+	}
+	request.LongOutputDefaultTokens = service.longOutputMaxTokens.Load()
+	limit := "未给出（能力码 91 的模型按官网续写总量，其他模型按 LONG_OUTPUT_MAX_TOKENS）"
+	if request.Config.MaxOutputTokens != nil {
+		limit = fmt.Sprintf("%d", *request.Config.MaxOutputTokens)
+	}
+	service.requests.logRequestProgress(request.ID, "service", "INFO", fmt.Sprintf(
+		"模型名带 %s 前缀已识别，发送时按模型目录决定是否自动续写 | 客户端输出上限=%s | LONG_OUTPUT_MAX_TOKENS=%d",
+		prefix, limit, request.LongOutputDefaultTokens))
+	if request.LongOutput && request.FullOutput {
+		service.requests.logRequestProgress(request.ID, "service", "INFO", fullOutputStackedNote)
 	}
 }
 
@@ -135,6 +267,10 @@ type continuationAttempt struct {
 	deniedRequest func() *permissionDeniedRequest
 	// signals 为续写失败交给换号循环的标记（见 continuationSignals）；为 nil 时不记
 	signals *continuationSignals
+	// legacy 为抗截断关闭的 long- 请求（见 legacyLongOutput）：续写各轮按抗截断之前的做法登记结束函数（generateContext.beginLegacyLongRound：
+	// 不开正文开始后上游静默的计时），本服务的期限结束这一轮时把 aistudio.RoundDeadlineError 换成同样文字的普通错误再交给生成服务（中断记录按
+	// “本服务期限到期”记，与那时相同）
+	legacy bool
 }
 
 // continuationSignals 为一次尝试的续写失败交给换号循环的标记（解码 goroutine 写、换号循环在收到首个事件或这次尝试结束后读；full- 扣住的内容在续写
@@ -218,6 +354,14 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 				// 接着发下一轮：等号池准入的这段时间不算上游空闲，开始发送时恢复计时；总时长上限从此刻重新计算（只带 full- 时不重新计算），
 				// 并登记这一轮的结束函数：本服务的期限到期时只结束这一轮
 				activity.pause()
+				if attempt.legacy {
+					// 抗截断关闭的 long-：照抗截断之前的做法（第二轮起登记、不开上游静默计时，结束原因按文字）
+					remaining, ok := attempt.phase.beginLegacyLongRound(plainRoundInterrupt(progress.Interrupt))
+					if idle := attempt.phase.idleTimeout(); ok && progress.Interrupt != nil && remaining < idle {
+						progress.Interrupt(fmt.Errorf("离续写的绝对总时长上限 %s 不到 %s，不再续写", attempt.phase.longLimit, idle))
+					}
+					break
+				}
 				begin, stage, limit := attempt.phase.beginLongRound, aistudio.RoundDeadlineCeiling, "续写的绝对总时长上限"
 				if attempt.fullOnly {
 					begin, stage, limit = attempt.phase.beginFullRound, aistudio.RoundDeadlineTotal, "总时长上限"
@@ -281,6 +425,21 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 				longOutputRecovery(attempt.ctx, progress.Round)
 			}
 		}
+	}
+}
+
+// plainRoundInterrupt 包装抗截断关闭的 long- 续写这一轮的结束函数：本服务的期限结束这一轮时（aistudio.RoundDeadlineError）换成同样文字的普通错误
+// 再转交，生成服务按抗截断之前的规则体面结束、中断记录按“本服务期限到期”记；其他原因原样转交。interrupt 为 nil 时返回 nil（不登记）
+func plainRoundInterrupt(interrupt func(error)) func(error) {
+	if interrupt == nil {
+		return nil
+	}
+	return func(cause error) {
+		var deadline *aistudio.RoundDeadlineError
+		if errors.As(cause, &deadline) {
+			cause = errors.New(deadline.Error())
+		}
+		interrupt(cause)
 	}
 }
 

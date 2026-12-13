@@ -738,10 +738,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 注入之前算：只有建出允许续写的模拟续写计划（续写循环里才有删标记的过滤器）时才加标记（docs/anti-truncation.md 3.5.1）。Build 不建官网续写计划
 	var plan *longOutputPlan
 	planSkip := ""
+	// legacy 为抗截断关闭的 long- 请求（ANTI_TRUNCATION_ENABLED=false，见 legacy_long.go）：按抗截断之前的规则，不建续写计划、不包裹、不加结束标记，
+	// 与普通请求一样经过这里；只在 Playground 发送时由 sendPlayground 按那时的规则续写（Build 照普通请求）
+	legacy := resume == nil && legacyLongRequest(request)
 	switch {
 	case resume != nil:
 		// 换号接着写：续写计划按状态（官网续写一律改成模拟续写，能否原样以模型轮结尾按这次的通道现算，见 ResumeState.planFor）
 		plan = resume.planFor(channel, time.Now())
+	case legacy:
 	case !interaction && (request.LongOutput || request.FullOutput):
 		_, planInput := playgroundWireRequest(request, entry)
 		if plan, planSkip = newContinuationPlanFor(planInput, entry.defaults, entry.model.ID, channel); plan == nil {
@@ -755,7 +759,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if resume != nil {
 		// 换号接着写：包裹与结束标记照原请求的注入（与之前各轮逐字节相同，不按新账号重新判断，见 ResumeState.restoreInjection）
 		request = resume.restoreInjection(request)
-	} else {
+	} else if !legacy {
 		request = applyWrapDecision(ctx, request, entry, plan, planSkip, interaction, sameCause, c.wrapPausedUntil(request, entry.model.ID, channel))
 		// 结束标记（第二层，见 end_marker.go）：在这里加，重新生成、改回补用户消息与续写各轮都带着同样的注入，reportSentInput 按注入后的内容校准
 		request = applyEndMarker(ctx, request, plan, planSkip, interaction, sameCause)
@@ -791,7 +795,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			hold.markContent(ctx, plan)
 		}
 	}
-	// failureError 为救不回时按失败方式 error 丢掉已写内容、返回 *AntiTruncationFailedError（第 8 步之前只作内部参数，默认 partial）
+	// failureError 为救不回时按失败方式 error 丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，默认 partial）
 	failureError := request.AntiTruncation != nil && request.AntiTruncation.FailureError
 	// breaks 暂存当前这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go 的 streamBreakNotes）：重新生成时清空，
 	// 请求按正常完成结束时写出，以错误结束时丢弃。发送与 long- 续写各轮的上下文都从 ctx 派生，settleStreamBreak 经它暂存
@@ -1416,6 +1420,17 @@ func (c *Client) sendPlayground(
 	if plan != nil {
 		request = plan.firstRequest(request)
 	}
+	// 抗截断关闭的 long- 请求按抗截断之前的规则续写（见 legacy_long.go）：每次发送按这次的线格式请求生成计划，不续写时报告一次原因、与普通请求
+	// 完全相同
+	var legacy *legacyLongPlan
+	if plan == nil && legacyLongRequest(request) {
+		var skip string
+		if legacy, skip = newLegacyLongPlan(request, entry.defaults, entry.model.ID); legacy != nil {
+			request = legacy.firstRequest(request)
+		} else {
+			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: skip})
+		}
+	}
 	if plan != nil && request.Resume != nil {
 		// 救援换号接着写（第 7 步，见 resume.go）：第 0 轮就是续写轮，由续写循环像第二轮起那样预占（新租约取得时的预占不重复）、等号池准入并发送，
 		// 这里不发送；交给 Generate 的是一个空的响应体（续写循环发出第 0 轮时先关闭它）
@@ -1444,6 +1459,16 @@ func (c *Client) sendPlayground(
 		return response, func(source io.Reader, emit func(Event) error) error {
 			wire := &playgroundRoundWire{client: c, defaults: entry.defaults, runtime: runtime}
 			return c.decodeRounds(longCtx, plan, request, wire, source, first, restoreFunctionNames(functions, emit), rounds, sendStarted)
+		}, nil
+	}
+	if legacy != nil {
+		// 抗截断关闭的 long- 请求：第一轮的响应体同样换成只关一次的包装（decodeLegacyLongRounds 在发送第二轮之前关闭）
+		response.Body = newOnceCloseBody(response.Body)
+		first := response.Body
+		return response, func(source io.Reader, emit func(Event) error) error {
+			return c.decodeLegacyLongRounds(
+				longCtx, legacy, request, entry.defaults, runtime, source, first, restoreFunctionNames(functions, emit), rounds, sendStarted,
+			)
 		}, nil
 	}
 	decoder := NewFrameDecoder()

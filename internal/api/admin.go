@@ -897,6 +897,14 @@ type RuntimeConfig struct {
 	// 总上限（LONG_OUTPUT_MAX_TOKENS，0 表示不模拟续写）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
 	LongOutputEnabled   *bool `json:"long_output_enabled,omitempty"`
 	LongOutputMaxTokens *int  `json:"long_output_max_tokens,omitempty"`
+	// AntiTruncationEnabled 为 long-、full- 抗截断的总开关（ANTI_TRUNCATION_ENABLED），AntiTruncationMaxRounds 为每个请求最多的救援轮数
+	// （ANTI_TRUNCATION_MAX_ROUNDS，0 到 8，0 表示不发救援轮），AntiTruncationNonstreamFailure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE：
+	// partial 或 error），FullOutputWrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）；都保存后对新请求立即生效，读取时总是返回，保存时没有这些字段
+	// （旧版页面）则沿用现值（false 与 0 都是有效值，用指针区分缺省）
+	AntiTruncationEnabled          *bool   `json:"anti_truncation_enabled,omitempty"`
+	AntiTruncationMaxRounds        *int    `json:"anti_truncation_max_rounds,omitempty"`
+	AntiTruncationNonstreamFailure *string `json:"anti_truncation_nonstream_failure,omitempty"`
+	FullOutputWrap                 *bool   `json:"full_output_wrap,omitempty"`
 	// StreamPlaygroundModels 为流式请求优先走 Playground 的模型（STREAM_PLAYGROUND_MODELS），读取时总是返回（可以为空数组）；
 	// 保存时没有该字段（旧版页面）则沿用现值
 	StreamPlaygroundModels *[]string `json:"stream_playground_models,omitempty"`

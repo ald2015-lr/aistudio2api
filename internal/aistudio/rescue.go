@@ -27,7 +27,8 @@ import (
 // resume.go 的 switchVerdict）：full- 在扣住阶段回到换号循环，long- 已交出后由生成服务另开续写运行
 
 const (
-	// AntiTruncationDefaultRounds 为每请求最多的救援轮数（第 8 步之前的常量，docs/anti-truncation.md 1.1 第 15 条）
+	// AntiTruncationDefaultRounds 为每请求最多的救援轮数的默认值（ANTI_TRUNCATION_MAX_ROUNDS 的默认值，docs/anti-truncation.md 1.1 第 15 条）：
+	// 请求没有带抗截断参数（AntiTruncation 为 nil）时按它
 	AntiTruncationDefaultRounds = 5
 	// rescueMinBudget 为发救援轮至少要剩下的输出额度（token，本请求总上限减去已输出）：思考耗尽重发不受它限制
 	rescueMinBudget = 1024
@@ -339,9 +340,9 @@ func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun 
 }
 
 // resumeSwitchAllowed 判断请求允许救援换号（第 7 步）：生成服务按 docs/anti-truncation.md 3.12.4 允许（ResumeSwitch），并且是 long- 或 full- 请求
-// （full- 在扣住阶段回到换号循环接着写；long- 已交出，生成服务另开一次续写运行接着写，见 app 包 resume_switch.go）
+// （full- 在扣住阶段回到换号循环接着写；long- 已交出，生成服务另开一次续写运行接着写，见 app 包 resume_switch.go）；抗截断关闭的 long- 不换号
 func resumeSwitchAllowed(request GenerateRequest) bool {
-	return request.ResumeSwitch && (request.LongOutput || request.FullOutput)
+	return request.ResumeSwitch && (request.LongOutput || request.FullOutput) && !legacyLongRequest(request)
 }
 
 // countsSwitch 判断这次交出续写状态占每请求的换号次数（与触发码 switch）：这个账号出过字之后的账号失败都占；换号后第 0 轮一个字都没有就又失败时，
@@ -540,7 +541,7 @@ func (run *rescueRun) judgeError(plan *longOutputPlan, outcome roundOutcome) rou
 }
 
 // judgeAfterFinish 判定完成帧（或读不出的结束原因）已经收到、之后才出错的一轮（流尾报错、流尾读到一半断开、这一轮被本服务结束等）：
-// 结束原因本身不许续写或只许有限几轮时按结束原因走判定表，错误不能把它变成断点续写（最多 5 轮），只交给生成服务处理账号状态（体面结束时
+// 结束原因本身不许续写或只许有限几轮时按结束原因走判定表，错误不能把它变成断点续写（最多 ANTI_TRUNCATION_MAX_ROUNDS 轮），只交给生成服务处理账号状态（体面结束时
 // 随 ContinuationFailed，如实结束时挂在结束事件上，见 decodeRounds）：
 //   - 明确拦截与读不出的结束原因任何时候都如实结束（第 16 行，优先于第 21 行）；
 //   - 第一轮还没向下游交出内容时其余照旧（策略提示帧嫌疑按第 21 行，其他原样交回 Generate）；

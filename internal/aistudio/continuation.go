@@ -30,7 +30,7 @@ import (
 //   - 模拟续写：其他模型（或能力码 91 的模型总上限不超过 32768）。总上限超过单轮上限时，本轮以 max_tokens 结束（达到单轮上限、总输出还没到
 //     总上限）、有新的正文且没有客户端函数调用与媒体输出时发延长轮（代码执行与搜索来源不再停止续写）；总上限不超过单轮上限时为“只救援”
 //     的计划（不延长，第一轮请求与普通请求逐字节相同）。上游断流、空闲期限到期、以 other/unspecified/工具类原因或 MALFORMED_RESPONSE 半截
-//     结束、只交出了思考等情形按判定表发救援轮（每请求最多 AntiTruncationDefaultRounds 轮，见 rescue.go）。延长轮与救援轮都把已输出的正文
+//     结束、只交出了思考等情形按判定表发救援轮（每请求最多 ANTI_TRUNCATION_MAX_ROUNDS 轮，默认 5，0 到 8，见 rescue.go）。延长轮与救援轮都把已输出的正文
 //     （与代码执行片段，按片段，去掉签名）作为模型轮放在历史末尾（只交出了思考、还没有正文时不带模型轮），是否原样以模型轮结尾与客户端预填充
 //     共用 prefill.go 的同一套规则：名单与判断函数
 //     （NativePrefillModel）、拒绝的识别（prefillRejectedError）与按“模型 + 通道”记 prefillRejectionTTL 的记忆。能原生预填充、近期没被拒过的
@@ -270,7 +270,8 @@ func newContinuationPlanFor(request GenerateRequest, defaults GenerationDefaults
 	if channel == ChannelBuild {
 		defaults.ContinuedOutputTokens = 0
 	}
-	if !request.LongOutput && !request.FullOutput {
+	if !request.LongOutput && !request.FullOutput || legacyLongRequest(request) {
+		// 抗截断关闭的 long- 请求不建抗截断的续写计划（按抗截断之前的规则，见 legacy_long.go）
 		return nil, ""
 	}
 	switch {

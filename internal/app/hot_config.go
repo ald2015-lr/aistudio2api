@@ -216,6 +216,7 @@ func liveFieldsEqual(saved config.Config, active config.Config) bool {
 		saved.StreamDataHeartbeat == active.StreamDataHeartbeat && saved.OmniIgnoreSystemPrompt == active.OmniIgnoreSystemPrompt &&
 		saved.OmniImageBinding == active.OmniImageBinding &&
 		saved.LongOutputEnabled == active.LongOutputEnabled && saved.LongOutputMaxTokens == active.LongOutputMaxTokens &&
+		antiTruncationFieldsEqual(saved, active) &&
 		slices.Equal(saved.StreamPlaygroundModels, active.StreamPlaygroundModels) &&
 		slices.Equal(saved.PrimaryModels, active.PrimaryModels) && saved.PrimaryQueueWait == active.PrimaryQueueWait &&
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
@@ -251,6 +252,15 @@ func (manager *runtimeManager) applyLiveConfig() {
 	admin.service.checkProPoolNotice()
 	admin.service.prewarmIfRunning()
 	admin.syncModelCache()
+}
+
+// antiTruncationFieldsEqual 判断抗截断的 4 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
+// FULL_OUTPUT_WRAP）一致：写出方式按规范写法比较（空值按默认 partial）
+func antiTruncationFieldsEqual(saved config.Config, active config.Config) bool {
+	return saved.AntiTruncationEnabled == active.AntiTruncationEnabled && saved.AntiTruncationMaxRounds == active.AntiTruncationMaxRounds &&
+		config.AntiTruncationFailureOrDefault(saved.AntiTruncationNonstreamFailure) ==
+			config.AntiTruncationFailureOrDefault(active.AntiTruncationNonstreamFailure) &&
+		saved.FullOutputWrap == active.FullOutputWrap
 }
 
 // longOutputSummary 为热更新日志里的 long- 自动续写设置：关闭时写“关闭”，开启时带默认总上限
@@ -336,6 +346,8 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	admin.service.repeatNonce.Store(saved.RepeatPromptNonce)
 	admin.service.minOutputTokens.Store(int64(saved.MinOutputTokens))
 	admin.service.setLongOutput(saved.LongOutputEnabled, saved.LongOutputMaxTokens)
+	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：下一个请求立即按新值，进行中的请求沿用开始时取的那一份（见 long_output.go 的 prepareAntiTruncation）
+	antiTruncationChanged := admin.service.setAntiTruncation(antiTruncationSettingsOf(saved))
 	// OMNI_IMAGE_BINDING：下一次尝试立即按新值计算 Interaction 带图请求的 binding（见 omni_image_binding.go）
 	bindingChanged := admin.service.setOmniImageBinding(saved.OmniImageBinding)
 	// ABNORMAL_FINISH_ERROR：下一个请求立即按新值（见 abnormal_finish.go）
@@ -379,6 +391,9 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	}
 	if abnormalChanged {
 		manager.requests.log("service", "INFO", fmt.Sprintf("异常结束按错误返回设置已更新并立即生效 | 开启=%t（ABNORMAL_FINISH_ERROR）", saved.AbnormalFinishError))
+	}
+	if antiTruncationChanged {
+		manager.requests.log("service", "INFO", "抗截断设置已更新并立即生效 | "+antiTruncationSettingsOf(saved).summary())
 	}
 	if fallbackChanged {
 		manager.requests.log("service", "INFO", "额度用完改用其他模型的设置已更新并立即生效 | "+

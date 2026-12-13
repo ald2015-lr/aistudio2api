@@ -13,7 +13,7 @@ import (
 // 上游给出 stop 却缺标记时发一轮标记核对（判定表第 2 行，见 rescue.go），用来认出“看似写完、其实没写完”的回复。
 //
 // 哪些请求加（见 endMarkerSkipReason）：本次经 Playground 或 Build 发送（第 4 步起 Build 也挂续写循环与过滤器）、建出了允许续写的模拟续写计划
-// （不是官网续写计划，也不是结构化输出的“只体面结束”计划）、不是必须调用或指定函数的 long- 请求。删标记的过滤器只挂在续写循环里，所以模型经
+// （不是官网续写计划，也不是结构化输出的“只体面结束”计划）、不是必须调用或指定函数、救援轮数（ANTI_TRUNCATION_MAX_ROUNDS）不为 0 的 long- 请求。删标记的过滤器只挂在续写循环里，所以模型经
 // Interaction 通道生成、建不出计划（目录没有单轮上限、图片、语音、转写、非文本输出）时请求体里一律没有标记规则。第 3 步起不能包裹、关了包裹或
 // 包裹降级的 full- 也走同一注入与过滤：注入按 endMarkerWanted 判断范围，过滤器按每一轮实际发出的请求（GenerateRequest.endMarker）挂，包裹降级时
 // 从下一轮起加。Build 上的 full- 自第 4 步 at4b 起与 Playground 一样能包裹就包裹（见 wrap.go 的 wrapEligible），不能包裹的照常加标记。
@@ -66,17 +66,20 @@ const (
 	markerStillMissingStop = "核对后仍缺标记"
 	// markerAfterMalformedStop 为本请求出现过 MALFORMED_RESPONSE、缺标记也不核对时写进轮末进度的原因
 	markerAfterMalformedStop = "缺结束标记，malformed_response 之后不核对"
+	// endMarkerNoRoundsSkip 为救援轮数配成 0 时不加结束标记的原因（写在“抗截断 | 不加结束标记：”之后）
+	endMarkerNoRoundsSkip = "ANTI_TRUNCATION_MAX_ROUNDS=0（不发核对轮）"
 )
 
 // endMarkerWanted 判断请求在加结束标记的范围内：long- 请求与 full- 请求（能包裹的 full- 不加，见 endMarkerSkipReason；不能包裹、关了包裹的
-// full- 照常加，包裹降级的从下一轮起加）。跳过的形态照 endMarkerSkipReason
+// full- 照常加，包裹降级的从下一轮起加）；抗截断关闭的 long- 请求不加（见 legacy_long.go）。跳过的形态照 endMarkerSkipReason
 func endMarkerWanted(request GenerateRequest) bool {
-	return request.LongOutput || request.FullOutput
+	return (request.LongOutput || request.FullOutput) && !legacyLongRequest(request)
 }
 
 // endMarkerSkipReason 判断这次发送加不加结束标记（docs/anti-truncation.md 3.5.1）：wanted 为请求在范围内；reason 为范围内不加的原因（为空即加）。
 // plan 为这次发送建出的续写计划（建不出时为 nil，planSkip 为计划给出的原因）；interaction 为模型经 Interaction 通道生成。第 4 步起 Build 与
-// Playground 一样挂续写计划、删标记的过滤器与核对轮，注入条件从“不经 Build、不经 Interaction”放宽为“不经 Interaction”
+// Playground 一样挂续写计划、删标记的过滤器与核对轮，注入条件从“不经 Build、不经 Interaction”放宽为“不经 Interaction”。救援轮数配成 0
+// （ANTI_TRUNCATION_MAX_ROUNDS=0）时不加：缺标记时的核对轮发不出，与结构化输出的“只体面结束”计划一样不加（以完成帧 stop 结束即照上游结束）
 func endMarkerSkipReason(request GenerateRequest, plan *longOutputPlan, planSkip string, interaction bool) (reason string, wanted bool) {
 	if !endMarkerWanted(request) {
 		return "", false
@@ -95,8 +98,16 @@ func endMarkerSkipReason(request GenerateRequest, plan *longOutputPlan, planSkip
 		return "结构化输出", true
 	case plan.official:
 		return "官网续写计划", true
+	case noRescueRounds(request):
+		// 标记只用来在缺标记时发核对轮，核对轮占救援轮数：轮数为 0 时发不出，加了标记反而把漏写标记的完整回复按“救援轮数已用完”标成没写完
+		return endMarkerNoRoundsSkip, true
 	}
 	return "", true
+}
+
+// noRescueRounds 判断请求配成不发救援轮（ANTI_TRUNCATION_MAX_ROUNDS=0）。没有抗截断参数时按默认轮数（见 newRescueRun）
+func noRescueRounds(request GenerateRequest) bool {
+	return request.AntiTruncation != nil && request.AntiTruncation.MaxRounds <= 0
 }
 
 // applyEndMarker 按 endMarkerSkipReason 给这次发送加上结束标记（加了时写“已加结束标记”，范围内不加时写原因；同一句每请求最多一行，记在请求的

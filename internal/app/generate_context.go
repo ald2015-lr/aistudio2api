@@ -787,6 +787,23 @@ func (c *generateContext) beginLongRound(interrupt func(error)) (remaining time.
 	return time.Until(c.startedAt.Add(c.longLimit)), true
 }
 
+// beginLegacyLongRound 为抗截断关闭的 long- 请求（按抗截断之前的规则续写，见 aistudio/legacy_long.go）决定发下一轮（第二轮起）时调用，代替
+// beginLongRound：同样登记这一轮的结束函数并从此刻重新计算总时长上限，但不记“登记过续写各轮”（quietTimeout 为 0：不按正文开始后上游静默结束
+// 这一轮，与那时相同，只按首事件后空闲期限与总时长上限）。返回离绝对总时长上限的剩余时间；已结束或为 nil 时不做任何事，ok 为假
+func (c *generateContext) beginLegacyLongRound(interrupt func(error)) (remaining time.Duration, ok bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return 0, false
+	}
+	c.longRound, c.longRoundFired, c.longRoundFirst, c.heldRoundCause = interrupt, false, false, nil
+	c.renewTotalLocked()
+	return time.Until(c.startedAt.Add(c.longLimit)), true
+}
+
 // beginFullRound 在只带 full- 的请求决定发下一轮（第二轮起）时调用（见 long_output.go，代替 beginLongRound）：只登记这一轮的结束函数，
 // 不重新计算总时长上限（整个请求以第一轮开始时算出的总时长上限为准，docs/anti-truncation.md 3.7.5、3.13）。返回离总时长上限
 // （startedAt+maxDuration）的剩余时间；已结束或为 nil 时不做任何事，ok 为假
