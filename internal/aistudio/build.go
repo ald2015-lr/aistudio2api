@@ -1245,6 +1245,10 @@ func (wire *buildRoundWire) channel() Channel {
 	return ChannelBuild
 }
 
+func (wire *buildRoundWire) streamed() bool {
+	return !wire.unary
+}
+
 func (wire *buildRoundWire) send(ctx context.Context, request GenerateRequest) (*RPCResponse, error) {
 	return wire.client.sendBuildRequest(ctx, request, wire.entry)
 }

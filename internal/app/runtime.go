@@ -6530,6 +6530,8 @@ func (service *trackedService) generateForModel(
 			}
 		}
 		firstEvent.observeHold(func() { phase.holdUpstream(attemptActivity.quietFor) }, onRestart)
+		// full- 扣住缓冲里有了第一个可见正文：扣住期间另按正文开始后上游静默阈值判断（第 5 步，见 generateContext.markHeldContent）
+		firstEvent.observeHeldContent(phase.markHeldContent)
 		// streamed 为本次尝试已收到首个上游事件或 long- 自动续写已决定发第二轮：之后的阶段切换只来自续写的后续轮次（见 long_output.go），
 		// 不写阶段日志、不启动首事件计时（首事件计时只管第一轮，续写各轮不重新起算）
 		streamed := &atomic.Bool{}
@@ -7829,6 +7831,9 @@ type firstEventDeadline struct {
 	// onHold、onRestart 为扣住上游事件、同一尝试内重发时的回调（见 observeHold）：通知请求上下文退出首事件前的固定期限、
 	// 重新起算扣住期间的空闲计时。在 mu 内调用（锁顺序为 mu → 请求上下文的锁）
 	onHold, onRestart func()
+	// onContent 为 full- 扣住缓冲里有了第一个可见正文时的回调（见 MarkHeldContent、observeHeldContent）：通知请求上下文在扣住期间另按上游静默阈值
+	// 判断（第 5 步）。在 mu 内调用（锁顺序同上）
+	onContent func()
 }
 
 func newFirstEventDeadline(timeout time.Duration, cancel context.CancelCauseFunc) *firstEventDeadline {
@@ -7920,11 +7925,30 @@ func (deadline *firstEventDeadline) PauseFirstEvent() {
 	}
 }
 
+// MarkHeldContent 通知 full- 扣住缓冲里有了第一个可见正文（见 aistudio.FirstEventClock；包裹时为第一个有效 final 还原出的正文，带客户端函数时也包括
+// 函数调用，思考不算）：经 onContent 让请求上下文在扣住期间另按上游静默阈值判断，到期只结束这一轮、断点续写（见 generateContext.markHeldContent）。
+// 首事件计时本身不变（扣住时已暂停）。已触发、已停止或扣住没有生效（PauseFirstEvent 恰逢首事件计时到期、没有通知请求上下文）时不做任何事
+func (deadline *firstEventDeadline) MarkHeldContent() {
+	deadline.mu.Lock()
+	defer deadline.mu.Unlock()
+	if deadline.stopped || !deadline.held || deadline.onContent == nil {
+		return
+	}
+	deadline.onContent()
+}
+
 // observeHold 登记扣住上游事件与同一尝试内重发时的回调（发送之前调用）
 func (deadline *firstEventDeadline) observeHold(onHold, onRestart func()) {
 	deadline.mu.Lock()
 	defer deadline.mu.Unlock()
 	deadline.onHold, deadline.onRestart = onHold, onRestart
+}
+
+// observeHeldContent 登记 full- 扣住缓冲里有了第一个可见正文时的回调（发送之前调用，见 MarkHeldContent）
+func (deadline *firstEventDeadline) observeHeldContent(onContent func()) {
+	deadline.mu.Lock()
+	defer deadline.mu.Unlock()
+	deadline.onContent = onContent
 }
 
 // holding 判断本次尝试扣住过上游事件（见 PauseFirstEvent）
@@ -8331,6 +8355,20 @@ func (service *trackedService) forwardEvents(
 		defer idleTimer.Stop()
 		idle = idleTimer.C
 	}
+	// 正文开始后的上游静默（第 5 步，docs/anti-truncation.md 3.13）：long-、full- 请求（登记过续写各轮的结束函数，见 generateContext.quietTimeout）
+	// 从第一个正文事件（正文或客户端函数调用，思考不算）起，上游连续 quietLimit 没有活动（事件或网络字节，与空闲期限同一来源：有字节而没有正文
+	// 事件时不算静默）就只结束这一轮（RoundDeadlineError{Stage: quiet}），生成服务断点续写；本请求一旦有了正文，之后各轮都这样查。没有登记这一轮、
+	// 这一轮已结束过一次时不做任何事（首事件后空闲期限照旧）；不结束整个请求。普通请求与 Build 单次调用（生成期间没有任何上游字节）不计时（见 quietTimeout）。
+	// 与空闲期限一样只在到时复查实际静默时间
+	var quietLimit time.Duration
+	var quietTimer *time.Timer
+	var quiet <-chan time.Time
+	quietChecked := false
+	defer func() {
+		if quietTimer != nil {
+			quietTimer.Stop()
+		}
+	}()
 	// publishResult 把网络字节、用量与工具调用数写进访问日志，每次把错误事件交给下游之前调用：API 层收到错误事件就结束请求并记录
 	// 访问日志（requests.db、request.finished），不等事件流关闭；截断后还要读完事件流（最长 attemptDrainTimeout）时只在 defer 里写会丢失。
 	// defer 里的同样写入保留，作为正常结束与终态路径的兜底（重复写为覆盖）
@@ -8408,6 +8446,20 @@ func (service *trackedService) forwardEvents(
 					activity.logFields(time.Now()),
 				))
 				continue
+			case <-quiet:
+				now := time.Now()
+				if remaining := quietLimit - activity.quietFor(now, lastProgress); remaining > 0 {
+					quietTimer.Reset(remaining)
+					continue
+				}
+				if !terminal {
+					// 只结束登记的这一轮（续写进度接收方写一行“正文开始后上游静默”，见 long_output.go 的 quietLoggedInterrupt）；没有登记或已结束过一次时
+					// 返回假，照旧等空闲期限
+					phase.interruptLongRound(&aistudio.RoundDeadlineError{Stage: aistudio.RoundDeadlineQuiet, Reason: upstreamQuietReason(quietLimit)})
+				}
+				// 从此刻再过一个阈值复查（下一轮登记之后照样按它判断）
+				quietTimer.Reset(quietLimit)
+				continue
 			case <-idle:
 				now := time.Now()
 				if remaining := idleLimit - activity.quietFor(now, lastProgress); remaining > 0 {
@@ -8470,6 +8522,14 @@ func (service *trackedService) forwardEvents(
 		lastEventAt = now
 		lastProgress = now
 		lastEventKind = string(event.Kind)
+		if !quietChecked && !terminal && startsReplyBody(event) {
+			// 第一个正文事件：本请求登记过续写各轮的结束函数（long-、full-）时开始计上游静默
+			quietChecked = true
+			if quietLimit = phase.quietTimeout(); quietLimit > 0 {
+				quietTimer = time.NewTimer(quietLimit)
+				quiet = quietTimer.C
+			}
+		}
 		if firstChunkAt.IsZero() {
 			firstChunkAt = now
 			if diag != nil && !diag.firstHeldAt.IsZero() && diag.firstHeldAt.Before(now) {
@@ -8564,7 +8624,7 @@ func (service *trackedService) forwardEvents(
 			event = aistudio.Event{Kind: aistudio.EventError, Err: abnormalErr, ProviderModel: event.ProviderModel}
 		}
 		if terminal {
-			stall = nil
+			stall, quiet = nil, nil
 		} else {
 			resetStallTimer()
 		}
@@ -8606,6 +8666,17 @@ func (service *trackedService) forwardEvents(
 			)
 		}
 	}
+}
+
+// startsReplyBody 判断事件是不是本请求的可见正文（正文或客户端函数调用，思考不算）：正文开始后的上游静默从第一个这样的事件起计（第 5 步）
+func startsReplyBody(event aistudio.Event) bool {
+	switch event.Kind {
+	case aistudio.EventText:
+		return event.Text != ""
+	case aistudio.EventToolCall:
+		return event.ToolCall != nil
+	}
+	return false
 }
 
 // settleStreamError 照流内错误的规则处理账号状态（note 写在证据与冷却日志末尾，说明错误出现在哪个阶段）：上游 4xx 记一行证据；上游 401 先经

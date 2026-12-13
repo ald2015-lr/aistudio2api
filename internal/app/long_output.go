@@ -23,9 +23,11 @@ import (
 //     总时长上限从此刻重新计算、开始发送时再算一次（照上游每轮重新计时），但不超过续写的绝对总时长上限（总时长上限的 longOutputDurationFactor 倍，
 //     见 generate_context.go）；只带 full- 时不重新计算（整个请求以第一轮开始时算出的总时长上限为准，见 beginFullRound），两个前缀叠加时按 long-；
 //     轮与轮之间等号池准入时暂停首事件后空闲期限的计时，开始发送下一轮时从此刻重新计（准备 WAA proof、等响应头各刷新一次），
-//     不会把两轮之间的准备误判为上游空闲。每一轮（第一轮起）本服务的首事件后空闲期限、总时长上限或绝对总时长上限到期时只结束当前这一轮
-//     （第一轮 generateContext.beginFirstRound、第二轮起 beginLongRound 登记这一轮的结束函数，结束原因按阶段传入 aistudio.RoundDeadlineError）：
-//     空闲期限到期断点续写，总时长上限到期保留已输出的内容按 max_tokens 结束；离绝对总时长上限不到一个首事件后空闲期限时不再发下一轮；
+//     不会把两轮之间的准备误判为上游空闲。每一轮（第一轮起）本服务的首事件后空闲期限、正文开始后上游静默（90 秒，第 5 步；Build 单次调用的各轮
+//     生成期间没有任何上游字节，不查）、总时长上限或绝对
+//     总时长上限到期时只结束当前这一轮（第一轮 generateContext.beginFirstRound、第二轮起 beginLongRound 登记这一轮的结束函数，结束原因按阶段传入
+//     aistudio.RoundDeadlineError）：空闲期限与上游静默到期断点续写（静默另写一行 WARN，见 quietLoggedInterrupt），总时长上限到期保留已输出的
+//     内容按 max_tokens 结束；离绝对总时长上限不到一个首事件后空闲期限时不再发下一轮；
 //   - 每一轮结束写一行请求进度：续写第 N 轮、方式、本轮结束原因、本轮与累计输出 token、下一步；救不回体面结束时写一行原因，
 //     并照流内错误的规则写上游 4xx 证据行、处理账号状态（额度冷却、登录失效），请求按 max_tokens 正常结束；最后写一行抗截断的结果
 //     （已救回、未救回、救援轮被拦截或不续写的原因），recovery 写进访问日志。
@@ -174,8 +176,10 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 		switch progress.Stage {
 		case aistudio.ContinuationFirstRound:
 			// 第一轮也登记这一轮的结束函数（不重新计算总时长上限）：首事件后空闲期限到期只结束第一轮、断点续写，总时长上限到期保留内容
-			// 体面结束（docs/anti-truncation.md 3.13）
-			attempt.phase.beginFirstRound(progress.Interrupt)
+			// 体面结束（docs/anti-truncation.md 3.13）；正文开始后上游静默到期同样只结束第一轮（第 5 步，写一行 WARN）。各轮经单次调用时
+			// （Build 只限付费权益的模型，生成期间没有任何上游字节）不按静默判断，先于登记记下（本次尝试的各轮相同）
+			attempt.phase.setUnaryRounds(progress.Unary)
+			attempt.phase.beginFirstRound(service.quietLoggedInterrupt(attempt, 1, progress.Interrupt))
 		case aistudio.ContinuationResult:
 			attempt.phase.endLongRound()
 			if attempt.ctx != nil && progress.Recovery != "" {
@@ -200,7 +204,8 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 				if attempt.fullOnly {
 					begin, stage, limit = attempt.phase.beginFullRound, aistudio.RoundDeadlineTotal, "总时长上限"
 				}
-				remaining, ok := begin(progress.Interrupt)
+				attempt.phase.setUnaryRounds(progress.Unary)
+				remaining, ok := begin(service.quietLoggedInterrupt(attempt, progress.Round+1, progress.Interrupt))
 				if idle := attempt.phase.idleTimeout(); ok && progress.Interrupt != nil && remaining < idle {
 					// 离绝对总时长上限（只带 full- 时为总时长上限）不到一个首事件后空闲期限：下一轮多半来不及写出内容就被截断，白占一次请求额度
 					// （按阶段传入，续写体面结束，不比对文字）
@@ -251,6 +256,24 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 				longOutputRecovery(attempt.ctx, progress.Round)
 			}
 		}
+	}
+}
+
+// quietLoggedInterrupt 包装第 round 轮的结束函数（登记到请求上下文，见 generateContext.beginFirstRound、beginLongRound、beginFullRound）：本服务因
+// 正文开始后上游静默结束这一轮时（原因为 RoundDeadlineError{Stage: quiet}，forwardEvents 与扣住期间的计时器两处）先写一行
+// `自动续写 | 第 N 轮正文开始后上游静默 90s，结束这一轮改为断点续写`（WARN，docs/anti-truncation.md 3.17 第 10 条；秒数按实际阈值写），其他原因原样转交。
+// interrupt 为 nil 时返回 nil（不登记）
+func (service *trackedService) quietLoggedInterrupt(attempt continuationAttempt, round int, interrupt func(error)) func(error) {
+	if interrupt == nil {
+		return nil
+	}
+	return func(cause error) {
+		var deadline *aistudio.RoundDeadlineError
+		if errors.As(cause, &deadline) && deadline.Stage == aistudio.RoundDeadlineQuiet {
+			service.requests.logRequestProgress(attempt.requestID, attempt.accountLabel, "WARN", fmt.Sprintf(
+				"自动续写 | 第 %d 轮正文开始后上游静默 %s，结束这一轮改为断点续写", round, quietSeconds(attempt.phase.quietThreshold())))
+		}
+		interrupt(cause)
 	}
 }
 

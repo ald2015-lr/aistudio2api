@@ -14,7 +14,8 @@ import (
 // 一次放出。续写、救援、结束标记与判定表与 long- 相同（续写计划在 Generate 里按请求算，见 newContinuationPlan）。
 //
 //   - 扣住开始时暂停首事件计时（FirstEventClock.PauseFirstEvent）：app 层仍在首事件前（换号循环、首事件判定不变），请求上下文退出首事件前的
-//     固定期限，改按上游活动判空闲（generateContext.holdUpstream），续写各轮登记的这一轮结束函数在扣住期间同样生效。
+//     固定期限，改按上游活动判空闲（generateContext.holdUpstream），续写各轮登记的这一轮结束函数在扣住期间同样生效。第一个可见正文放进缓冲时
+//     另通知一次（FirstEventClock.MarkHeldContent，见 markContent）：之后扣住期间上游静默满 90 秒只结束这一轮、断点续写（第 5 步）。
 //   - 放进扣住缓冲的那一刻就当作已交出（判定表的 D）：正文或客户端函数调用放进缓冲时局部 delivered 置真并 rounds.markDelivered()（思考不算），
 //     之后的中断由续写接着写，不再“交出前重新生成”；calledFunction 只在客户端函数调用事件放进缓冲时置真（之后的明确拦截才会按 trailing.go
 //     改成 stop，正文不能触发这条改写）。只扣住了思考或什么都没有时仍按交出前处理（重新生成、换号、HTTP 错误）。
@@ -61,6 +62,19 @@ func (hold *fullHold) admit(ctx context.Context, event Event, attemptStarted tim
 	}
 	event.ReceivedAt = now
 	hold.events = append(hold.events, event)
+}
+
+// markContent 在本请求第一个可见正文放进扣住缓冲时调用（与局部 delivered 置真同一处：正文或客户端函数调用，包裹时为第一个有效 final 还原出的
+// 正文或绕过的普通正文；思考不算）：经首事件计时通知生成服务（FirstEventClock.MarkHeldContent），之后扣住期间上游静默满阈值（90 秒）只结束
+// 这一轮、断点续写（docs/anti-truncation.md 3.6.8、3.13，第 5 步）。建不出续写计划时不通知：不能断点续写，扣住期间仍只按 REQUEST_TIMEOUT
+// 判断空闲（提早结束这一轮只会少拿内容）
+func (hold *fullHold) markContent(ctx context.Context, plan *longOutputPlan) {
+	if hold == nil || plan == nil {
+		return
+	}
+	if clock := firstEventClockFrom(ctx); clock != nil {
+		clock.MarkHeldContent()
+	}
 }
 
 // release 按原顺序放出扣住的事件（停止序列出口、正常出口与按 max_tokens 交出已写内容时，在用量与结束事件之前）

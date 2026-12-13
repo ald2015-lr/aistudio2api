@@ -945,11 +945,15 @@ type fakeFirstEventClock struct {
 	restartOK bool
 	restarts  atomic.Int32
 	pauses    atomic.Int32
+	// contents 为 MarkHeldContent 的调用次数（full- 扣住缓冲里有了第一个可见正文，第 5 步的静默起点）
+	contents atomic.Int32
 }
 
 func (clock *fakeFirstEventClock) FirstEventWindow() time.Duration { return clock.window }
 
 func (clock *fakeFirstEventClock) PauseFirstEvent() { clock.pauses.Add(1) }
+
+func (clock *fakeFirstEventClock) MarkHeldContent() { clock.contents.Add(1) }
 
 func (clock *fakeFirstEventClock) RestartFirstEvent() bool {
 	clock.restarts.Add(1)

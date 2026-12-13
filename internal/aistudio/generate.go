@@ -953,6 +953,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 						if !delivered && fullHoldDelivers(next) {
 							delivered = true
 							rounds.markDelivered()
+							// 第一个可见正文放进扣住缓冲：之后扣住期间按上游静默阈值判断（第 5 步，见 fullHold.markContent）
+							hold.markContent(ctx, plan)
 						}
 						if next.Kind == EventToolCall && next.ToolCall != nil {
 							calledFunction = true

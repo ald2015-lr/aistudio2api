@@ -44,7 +44,8 @@ import (
 //
 // 判定增量（judgeWrap，3.6.5 的 W1–W11；包裹轮以 stop 结束、本轮恰好 1 个有效 final 且 more=true 的“发一段就停”不按 W5 发回执，本请求立即
 // 降级为不包裹）、回执续接（wrapRun.roundRequest，3.6.6）、拼接与去重（3.6.7）、降级（3.6.8）见各函数。
-// 第 7 步（429/401 换号）时包裹状态（wrapRun）随续写状态一起交出；第 5 步的上游静默另由生成服务计时，这里只留降级原因的入口（wrapDegradeQuiet）
+// 第 7 步（429/401 换号）时包裹状态（wrapRun）随续写状态一起交出；第 5 步的上游静默由生成服务计时（按上游网络字节，包裹轮里 final 参数生成期间
+// 没有正文事件），这里只判断：包裹轮因静默被判断流连续第 2 次降级为不包裹（wrapDegradeQuiet，见 judgeWrap）
 
 // final 的声明与系统指令（docs/anti-truncation.md 3.6.3 原文）
 const (
@@ -136,7 +137,7 @@ const (
 const (
 	// wrapDegradeOneChunk 为“发一段就停”：包裹轮以 stop 结束、本轮恰好 1 个有效 final 且 more=true（疑似在等回执，见 judgeWrap）
 	wrapDegradeOneChunk = "发一段就停（疑似在等回执）"
-	// wrapDegradeQuiet 为包裹轮因上游静默被判断流连续第 2 次（第 5 步接上）
+	// wrapDegradeQuiet 为包裹轮因上游静默被判断流连续第 2 次（第 5 步，见 judgeWrap）
 	wrapDegradeQuiet = "包裹轮因上游静默被判断流连续第 2 次"
 )
 
@@ -791,6 +792,8 @@ func (run *wrapRun) degradeRequest(plan *longOutputPlan, parts []Part, next next
 //   - W2：最后一个有效调用 more=false（stop 或其他非拦截原因，之后才出错的也算）：写完了，按 stop 结束（错误挂在结束事件上交给生成服务）；
 //   - W8：工具类结束原因、幽灵调用、参数不符：续写 1 轮（回执加“没有其他工具”）；第 2 次出现降级为不包裹再续写 1 轮（不受“无进展”“同一位置反复断”
 //     与同因护栏限制，只放行这一次）。完成帧之后才出错的工具类中断：错误可续写（流尾 5xx 等）时同样按 W8，不可续写时交 judgeError 体面结束；
+//   - 上游静默（第 5 步，W4 的一种）：第 1 次照 3.4 断点续写（回执续接、被切断的指令）；连续第 2 次降级为不包裹再续写 1 轮（与 W8 第 2 次一样只放行
+//     这一次，降级原因 wrapDegradeQuiet，不计入包裹暂停记忆），降级后再出现按“同一类断流连续 2 次就停”；
 //   - 发一段就停：stop、本轮恰好 1 个有效调用且 more=true（没有幽灵调用、参数不符，上面的 W1、W8 已优先判定；有效调用之外的普通正文是通道冲突、
 //     不是绕过）：疑似在等回执，不按 W5 发回执续接，本请求立即降级为不包裹再续写 1 轮（触发码仍为 more，占救援轮数，与 W8 第 2 次的降级轮一样
 //     只放行这一次：不受“无进展”“同一位置反复断”与同因护栏限制；recovery 标志 wrap_degraded、one_chunk），并计入进程内的包裹暂停记忆（见
@@ -850,6 +853,12 @@ func (run *rescueRun) judgeWrap(plan *longOutputPlan, outcome roundOutcome, wrap
 		if outcome.finish != nil && toolRound && classifyRoundError(outcome.err).continuable {
 			// 完成帧之后才出错（流尾 5xx 等可续写的错误）的工具类中断：照 W8，回执加“没有其他工具”，第 2 次降级
 			return run.wrapToolVerdict(plan, outcome, wrap, reason), true
+		}
+		if verdict := run.judge(plan, outcome); verdict.action == actionRescue && verdict.trigger == "quiet" && run.same.repeatedBreak(verdict.breakKind) {
+			// 包裹轮因上游静默被判断流连续第 2 次（第 5 步）：不按“同一类断流连续 2 次就停”停，降级为不包裹再续写 1 轮（断点续写、续写提示，只放行这一次，
+			// docs/anti-truncation.md 3.6.8）；降级后再因静默断流才按 3.14.2 停
+			verdict.degrade, verdict.quietDegrade = true, true
+			return verdict, true
 		}
 		return roundVerdict{}, false
 	}

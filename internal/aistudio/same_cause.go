@@ -243,12 +243,15 @@ func (guard *SameCauseGuard) noteStreak(class string) int {
 	return guard.streak
 }
 
-// breakKind 返回断流原因码的类别（同一类断流连续 2 次就停）：读流中断的各种分类与流尾 5xx（不分具体状态码）；浏览器无回应（每请求最多
-// 1 次，另外计）、本服务的期限与其他原因为空
+// breakKind 返回断流原因码的类别（同一类断流连续 2 次就停）：读流中断的各种分类、流尾 5xx（不分具体状态码）与正文开始后上游静默（quiet，
+// 第 5 步：本服务判断流，docs/anti-truncation.md 3.14.2 断流一行；包裹轮因静默连续第 2 次先降级再续写 1 轮，见 wrap.go 的 judgeWrap）；
+// 浏览器无回应（每请求最多 1 次，另外计）、本服务的其他期限（首事件后空闲期限、总时长上限）与其他原因为空
 func breakKind(cause string) string {
 	switch {
 	case cause == "browser_stall":
 		return ""
+	case cause == "quiet":
+		return "quiet"
 	case strings.HasPrefix(cause, "trailer_5xx:"):
 		return "trailer_5xx"
 	case breakCauses[cause] != "":

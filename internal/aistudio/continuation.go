@@ -141,6 +141,10 @@ type ContinuationProgress struct {
 	Interrupt func(cause error)
 	// Trigger 为 RoundEnd 时这一轮的触发码（账本 recovery 的写法，如 interrupted、extend），没有触发时为空
 	Trigger string
+	// Unary 在 FirstRound 与 RoundEnd 时给出：本次 Generate 的各轮都经单次调用（Build 只限付费权益的模型，见 BuildUsesUnary），每一轮整段生成完才
+	// 一次返回、生成期间没有任何上游字节。生成服务据此不按正文开始后上游静默判断（第 5 步，docs/anti-truncation.md 3.13），这些轮次仍按首事件后
+	// 空闲期限（REQUEST_TIMEOUT）
+	Unary bool
 	// LogOnly 为 ContinuationFailed 只写日志、不处理账号状态（long- 请求按配置返回错误时：错误另作为流内错误交给生成服务处理一次）。
 	// full- 请求恒为假：按配置返回错误时错误作为首个事件交给生成服务，账号状态只在这里按流内错误的规则处理一次（生成服务对这个错误不再按
 	// 首事件错误处理，见 app 包 generateForModel）
@@ -665,6 +669,9 @@ type roundWire interface {
 	send(ctx context.Context, request GenerateRequest) (*RPCResponse, error)
 	// newDecoder 返回一轮的解码器（各轮共用本请求的解码容错记录）
 	newDecoder(ctx context.Context, setup roundSetup) roundDecoder
+	// streamed 判断各轮的响应是否边生成边到达：Playground 与 Build 流式为真；Build 单次调用整段生成完才一次返回、生成期间没有任何上游字节，为假
+	// （生成服务据此不按正文开始后上游静默判断，见 ContinuationProgress.Unary）
+	streamed() bool
 }
 
 // roundSetup 为一轮解码的设置：official 为按官网续写编码（continueAtMaxTokens 为本轮的累计上限低于总上限），wrapCalls 为这一轮发出的请求用了
@@ -717,6 +724,10 @@ type playgroundRoundWire struct {
 
 func (wire *playgroundRoundWire) channel() Channel {
 	return ChannelPlayground
+}
+
+func (wire *playgroundRoundWire) streamed() bool {
+	return true
 }
 
 func (wire *playgroundRoundWire) send(ctx context.Context, request GenerateRequest) (*RPCResponse, error) {
@@ -828,7 +839,7 @@ func (c *Client) decodeRounds(
 	}
 	interruptFirst := cancelRound
 	reportContinuation(ctx, ContinuationProgress{
-		Stage: ContinuationFirstRound, Mode: plan.mode(), Round: 1, Total: total,
+		Stage: ContinuationFirstRound, Mode: plan.mode(), Round: 1, Total: total, Unary: !wire.streamed(),
 		Interrupt: func(cause error) { interruptFirst(&ContinuationInterruptedError{Cause: cause}) },
 	})
 	// roundError 在这一轮被生成服务结束时把错误换成结束的原因（*ContinuationInterruptedError），其他情形原样返回
@@ -1345,6 +1356,7 @@ func (c *Client) decodeRounds(
 		progress := ContinuationProgress{
 			Stage: ContinuationRoundEnd, Mode: plan.mode(), Round: round + 1, RoundFinish: finishReason,
 			RoundInput: usage.InputTokens, RoundOutput: roundOutput, Output: output, Total: total, Trigger: verdict.trigger,
+			Unary: !wire.streamed(),
 		}
 		if next != nil && (next.kind != 0 || next.wrap) {
 			progress.Mode = next.mode(plan)
@@ -1376,10 +1388,10 @@ func (c *Client) decodeRounds(
 				switch {
 				case verdict.kind == rescueMalformed:
 					// MALFORMED_RESPONSE 的续写轮不加任何说明
-				case verdict.oneChunk:
-					// 包裹降级（发一段就停，不是工具类中断引起）：之后不再包裹，按普通请求的规则判断（这一轮只有有效 final，通常不加）。迹象按去掉包裹的
-					// 客户端请求判断（wrap.plain 要到下面的 wrap.degrade 才设置，与它只差系统指令末尾的结束标记规则，不影响迹象）：这一段为空串或只重发
-					// 已送达的段、本轮没有可见正文时，要求联网等按请求判断的迹象照样认得出
+				case verdict.oneChunk, verdict.quietDegrade:
+					// 包裹降级（发一段就停或包裹轮静默断流连续第 2 次，不是工具类中断引起）：之后不再包裹，按普通请求的规则判断（这一轮只有有效 final，
+					// 通常不加）。迹象按去掉包裹的客户端请求判断（wrap.plain 要到下面的 wrap.degrade 才设置，与它只差系统指令末尾的结束标记规则，不影响
+					// 迹象）：这一段为空串或只重发已送达的段、本轮没有可见正文时，要求联网等按请求判断的迹象照样认得出
 					upcoming.hint, hintSign = toolHintFor(wrap.client, state.finish, &state.parts, state.reasoning, verdict.plain)
 				case verdict.degrade:
 					// 包裹降级（W8 第 2 次，工具类中断引起）：之后不再包裹，按普通请求的规则加前两段工具说明（docs/anti-truncation.md 3.14.1）
@@ -1419,11 +1431,14 @@ func (c *Client) decodeRounds(
 			upcoming.limit = roundLimit
 			if wrap != nil && !wrap.degraded {
 				if verdict.degrade {
-					// W8 第 2 次或发一段就停：降级为不包裹，再续写 1 轮（合并成纯文本模型轮、去掉 final 声明、加结束标记、补续写提示，
-					// docs/anti-truncation.md 3.6.8）
+					// W8 第 2 次、发一段就停或包裹轮静默断流连续第 2 次：降级为不包裹，再续写 1 轮（合并成纯文本模型轮、去掉 final 声明、加结束标记、
+					// 补续写提示，docs/anti-truncation.md 3.6.8）
 					reason := "工具类中断第 2 次（" + verdict.label + "）"
-					if verdict.oneChunk {
+					switch {
+					case verdict.oneChunk:
 						reason = wrapDegradeOneChunk
+					case verdict.quietDegrade:
+						reason = wrapDegradeQuiet
 					}
 					wrap.degrade(ctx, reason, run.same)
 					run.addFlag("wrap_degraded")

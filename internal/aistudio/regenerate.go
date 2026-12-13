@@ -147,6 +147,10 @@ type FirstEventClock interface {
 	// 上游已经有了响应；同一尝试内的重发照常经 RestartFirstEvent 重新起算。app 层同时让请求上下文退出首事件前的固定期限、
 	// 改按上游活动判空闲（不论是否开启首事件超时）。计时已到或已停止时不做任何事
 	PauseFirstEvent()
+	// MarkHeldContent 通知 full- 扣住缓冲里有了本请求第一个可见正文（包裹时为第一个有效 final 还原出的正文，带客户端函数时也包括函数调用；
+	// 思考不算，见 full_output.go）：app 层之后在扣住期间另按上游静默阈值（90 秒，docs/anti-truncation.md 3.13）判断，到期只结束这一轮、
+	// 断点续写；之前（只扣住了思考或还什么都没有）仍按 REQUEST_TIMEOUT。与 PauseFirstEvent 同一个对象；计时已到或已停止时不做任何事
+	MarkHeldContent()
 }
 
 type firstEventClockContextKey struct{}

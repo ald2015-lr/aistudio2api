@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"sync"
 	"time"
 
@@ -28,6 +29,12 @@ import (
 //     beginFullRound），登记的这一轮结束函数同样生效（full- 请求的第一轮也是：扣住期间到期只结束这一轮，按判定表体面结束或断点续写，
 //     不丢扣住的内容；还没得到可见正文时按原规则结束整个请求，见 expireHeldRound）。扣住的尝试没有交出首事件就结束（换号再试）时
 //     退出扣住（endHold），首事件前期限恢复，扣住的时间不计入（期限顺延扣住的时长，不超过总时长上限）。
+//   - 正文开始后的上游静默（upstreamQuietLimit = 90 秒，第 5 步，docs/anti-truncation.md 3.13）：long-、full- 请求在本请求第一个可见正文之后
+//     上游连续 90 秒没有活动（与空闲期限同一来源：网络字节、事件、新的发送）时只结束当前这一轮（aistudio.RoundDeadlineError{Stage: quiet}），
+//     生成服务断点续写；只有思考时不算，仍按 REQUEST_TIMEOUT。首事件后由 forwardEvents 从第一个正文事件起检查（见 quietTimeout）；full- 扣住期间
+//     从生成服务通知“扣住缓冲里有了第一个可见正文”（markHeldContent）起在扣住分支里检查。只结束登记了结束函数的这一轮，不结束整个请求
+//     （没有登记、这一轮已结束过一次时照旧按空闲期限）；阈值不短于空闲期限时不另查。普通请求不计时；Build 单次调用的各轮整段生成完才一次返回、
+//     生成期间没有任何上游字节，同样不计时（见 setUnaryRounds）
 //
 // 三种期限到期时 Err() 都是 context.DeadlineExceeded 本身（不包装），deadlineCause 给出是哪一段；
 // 父上下文取消、管理端取消、生成服务停止时为父上下文的错误或 context.Canceled。三段期限都在创建时取值，热更新只影响新请求。
@@ -56,6 +63,11 @@ func generateMaxDurationFor(requestTimeout time.Duration) time.Duration {
 // 但从建立请求上下文算起不超过总时长上限的这个倍数（默认 6 小时）。按官网续写约 100 万 token、每秒几十到一百多 token 估计，
 // 多数长输出在这之内写完；没有这个上限时一个请求最多 64 轮、每轮各 1 小时，可以持续几十小时，排空与后台关闭等不到它结束
 const longOutputDurationFactor = 6
+
+// upstreamQuietLimit 为正文开始后上游静默的阈值（docs/anti-truncation.md 3.13，所有者第 18 条：90 秒，代码常量，不做成配置）：long-、full- 请求
+// 有了第一个可见正文之后上游连续这么久没有任何活动（网络字节、事件）就只结束这一轮、断点续写（包裹轮里 final 参数生成期间没有正文事件，
+// 所以按上游活动计，不按正文事件计）。不短于首事件后空闲期限（REQUEST_TIMEOUT 调小时）时不另查，按空闲期限
+const upstreamQuietLimit = 90 * time.Second
 
 // longRoundGrace 为 long- 自动续写第二轮起总时长上限到期、只结束当前这一轮之后，等整个请求体面结束（交出扣住的正文、用量与
 // max_tokens 结束）的时间：过后仍没有结束时按总时长上限到期结束整个请求
@@ -240,6 +252,15 @@ type generateContext struct {
 	// serviceStopped 为结束这个请求的是生成服务停止或重启（见 stopService）：Err() 照旧是 context.Canceled，换号循环、取消诊断不变，
 	// 只在请求的最终出口经 endedRequestError 换成 serviceStoppedError
 	serviceStopped bool
+	// quietLimit 为正文开始后上游静默的阈值（创建时为 upstreamQuietLimit，包内测试经 setQuietLimit 调小）；roundsSeen 为本请求登记过续写各轮的
+	// 结束函数（long-、full- 请求，见 beginFirstRound：forwardEvents 据此决定是否计静默，普通请求不计）；heldContent 为本次尝试的 full- 扣住缓冲里
+	// 已有第一个可见正文（见 markHeldContent）：扣住期间另按 quietLimit 判断，只扣住了思考时仍按空闲期限；unaryRounds 为本次尝试的续写各轮都经单次调用
+	// （Build 只限付费权益的模型，见 aistudio.ContinuationProgress.Unary，每次尝试的第一轮开始解码时设置）：每一轮整段生成完才一次返回、生成期间没有
+	// 任何上游字节，不按静默判断（quietTimeout 为 0、heldQuietRoundLocked 为假），仍按空闲期限
+	quietLimit  time.Duration
+	roundsSeen  bool
+	heldContent bool
+	unaryRounds bool
 }
 
 var _ context.Context = (*generateContext)(nil)
@@ -252,7 +273,7 @@ func newGenerateContext(parent context.Context, startedAt time.Time, requestTime
 		parent: parent, done: make(chan struct{}), startedAt: startedAt,
 		startLimit: requestTimeout, idleLimit: requestTimeout, maxDuration: maxDuration,
 		longLimit: maxDuration * longOutputDurationFactor, totalLimit: maxDuration,
-		funcs: make(map[*generateAfterFunc]struct{}),
+		funcs: make(map[*generateAfterFunc]struct{}), quietLimit: upstreamQuietLimit,
 	}
 	c.mu.Lock()
 	c.armLocked(startedAt.Add(requestTimeout))
@@ -415,13 +436,29 @@ func (c *generateContext) heldQuietLocked(now time.Time) time.Duration {
 	return now.Sub(c.heldProgress)
 }
 
-// armHeldLocked 扣住期间重设计时器：到空闲期限（按上游实际活动算出的剩余）与总时长上限中较早的一个时检查
+// armHeldLocked 扣住期间重设计时器：到空闲期限（按上游实际活动算出的剩余；扣住缓冲里已有第一个可见正文、这一轮可以只结束时为上游静默阈值，
+// 见 heldQuietRoundLocked）与总时长上限中较早的一个时检查
 func (c *generateContext) armHeldLocked(now time.Time) {
+	limit := c.idleLimit
+	if _, ok := c.heldQuietRoundLocked(); ok {
+		limit = c.quietLimit
+	}
 	at := c.deadline
-	if idleAt := now.Add(max(c.idleLimit-c.heldQuietLocked(now), 0)); idleAt.Before(at) {
+	if idleAt := now.Add(max(limit-c.heldQuietLocked(now), 0)); idleAt.Before(at) {
 		at = idleAt
 	}
 	c.armTimerLocked(at)
+}
+
+// heldQuietRoundLocked 返回扣住期间按上游静默阈值只结束这一轮所用的结束函数（第 5 步）：full- 扣住缓冲里已有第一个可见正文（markHeldContent）、
+// 各轮不是单次调用（unaryRounds）、阈值短于空闲期限、登记了这一轮的结束函数且这一轮还没被结束过（第一轮只在 full- 请求时，与扣住期间的空闲期限
+// 相同）时 ok 为真。调用方持有 mu
+func (c *generateContext) heldQuietRoundLocked() (func(error), bool) {
+	if !c.heldContent || c.unaryRounds || c.quietLimit <= 0 || c.quietLimit >= c.idleLimit || c.longRound == nil || c.longRoundFired ||
+		c.longRoundFirst && !c.fullOutput {
+		return nil, false
+	}
+	return c.longRound, true
 }
 
 // deadlineReached 为第 gen 代计时器到时：首事件前为首事件前期限到期（扣住上游事件期间为空闲或总时长上限，见 holdUpstream），
@@ -438,7 +475,19 @@ func (c *generateContext) deadlineReached(gen uint64) {
 		// 扣住上游事件期间：上游仍有活动时只把检查推后；空闲或到总时长上限时到期
 		cause.held, cause.heldFor, cause.full = true, 0, c.fullOutput
 		if now.Before(c.deadline) {
-			if c.heldQuietLocked(now) < c.idleLimit {
+			quiet := c.heldQuietLocked(now)
+			if interrupt, ok := c.heldQuietRoundLocked(); ok && quiet >= c.quietLimit {
+				// 扣住缓冲里已有第一个可见正文之后上游静默满阈值（第 5 步）：只结束这一轮，生成服务断点续写（判定表第 13 行）；之后仍没有结束时照
+				// 空闲期限按原规则处理（这一轮已结束过一次）
+				c.longRoundFired = true
+				c.heldProgress = now
+				c.armHeldLocked(now)
+				limit := c.quietLimit
+				c.mu.Unlock()
+				interrupt(&aistudio.RoundDeadlineError{Stage: aistudio.RoundDeadlineQuiet, Reason: upstreamQuietReason(limit)})
+				return
+			}
+			if quiet < c.idleLimit {
 				c.armHeldLocked(now)
 				c.mu.Unlock()
 				return
@@ -513,7 +562,7 @@ func (c *generateContext) beginStreaming() bool {
 	}
 	if c.stage == generateStarting {
 		c.stage = generateStreaming
-		c.heldRoundCause = nil
+		c.heldRoundCause, c.heldContent = nil, false
 		if c.held {
 			// 扣住上游事件之后交出首事件：期限已是总时长上限（long- 续写的各轮可能已重新计算过），照用
 			c.held, c.heldQuiet = false, nil
@@ -540,7 +589,8 @@ func (c *generateContext) holdUpstream(quiet func(now, progress time.Time) time.
 	}
 	now := time.Now()
 	if !c.held {
-		c.held, c.heldSince = true, now
+		// 新的一次扣住：扣住缓冲里还没有可见正文（上一次尝试残留的标记不算，见 markHeldContent）
+		c.held, c.heldSince, c.heldContent = true, now, false
 		c.deadline, c.totalLimit = c.startedAt.Add(c.maxDuration), c.maxDuration
 	}
 	c.heldQuiet, c.heldProgress = quiet, now
@@ -574,7 +624,7 @@ func (c *generateContext) endHold() {
 		return
 	}
 	c.heldFor += time.Since(c.heldSince)
-	c.held, c.heldQuiet, c.heldRoundCause = false, nil, nil
+	c.held, c.heldQuiet, c.heldRoundCause, c.heldContent = false, nil, nil, false
 	c.totalLimit = c.maxDuration
 	deadline := c.startedAt.Add(c.startLimit + c.heldFor)
 	if ceiling := c.startedAt.Add(c.maxDuration); deadline.After(ceiling) {
@@ -632,6 +682,7 @@ func (c *generateContext) beginLongRound(interrupt func(error)) (remaining time.
 	}
 	// 先登记再重设计时器（同一把锁内）：已过绝对总时长上限时计时器立即到时，到时的回调看得到这一轮的登记，只结束这一轮
 	c.longRound, c.longRoundFired, c.longRoundFirst, c.heldRoundCause = interrupt, false, false, nil
+	c.roundsSeen = c.roundsSeen || interrupt != nil
 	c.renewTotalLocked()
 	return time.Until(c.startedAt.Add(c.longLimit)), true
 }
@@ -649,7 +700,17 @@ func (c *generateContext) beginFullRound(interrupt func(error)) (remaining time.
 		return 0, false
 	}
 	c.longRound, c.longRoundFired, c.longRoundFirst, c.heldRoundCause = interrupt, false, false, nil
+	c.roundsSeen = c.roundsSeen || interrupt != nil
+	c.rearmHeldLocked()
 	return time.Until(c.startedAt.Add(c.maxDuration)), true
+}
+
+// rearmHeldLocked 在扣住期间登记了新一轮的结束函数时重设计时器：扣住缓冲里已有可见正文时新一轮按上游静默阈值检查（上一轮被结束后计时器按空闲期限
+// 设的，见 heldQuietRoundLocked）。没有扣住时不做任何事。调用方持有 mu
+func (c *generateContext) rearmHeldLocked() {
+	if c.stage == generateStarting && c.held {
+		c.armHeldLocked(time.Now())
+	}
 }
 
 // setFullOutput 记下请求是不是 full- 请求（生成服务扣住整篇回复，每个模型的运行开始时设置：额度用完改用其他模型时按目标模型重新判断）。nil 安全
@@ -701,6 +762,81 @@ func (c *generateContext) beginFirstRound(interrupt func(error)) {
 		return
 	}
 	c.longRound, c.longRoundFired, c.longRoundFirst, c.heldRoundCause = interrupt, false, true, nil
+	c.roundsSeen = true
+	c.rearmHeldLocked()
+}
+
+// setQuietLimit 调整正文开始后上游静默的阈值（只给包内测试调小，在请求开始之前调用；0 为不查）。nil 安全
+func (c *generateContext) setQuietLimit(limit time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.quietLimit = limit
+	c.mu.Unlock()
+}
+
+// quietThreshold 返回正文开始后上游静默的阈值（写日志用）；nil 时为 upstreamQuietLimit
+func (c *generateContext) quietThreshold() time.Duration {
+	if c == nil {
+		return upstreamQuietLimit
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.quietLimit
+}
+
+// quietTimeout 返回首事件后按正文开始后上游静默判断的阈值（forwardEvents 在收到第一个正文事件时取一次，第 5 步）：本请求登记过续写各轮的结束函数
+// （long-、full- 请求，见 beginFirstRound）、各轮不是单次调用（见 setUnaryRounds）且阈值短于首事件后空闲期限时为阈值，否则为 0（不查：普通请求、
+// Build 单次调用，或 REQUEST_TIMEOUT 不长于阈值时按空闲期限）。nil 安全
+func (c *generateContext) quietTimeout() time.Duration {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.roundsSeen || c.unaryRounds || c.quietLimit <= 0 || c.quietLimit >= c.idleLimit {
+		return 0
+	}
+	return c.quietLimit
+}
+
+// setUnaryRounds 记下本次尝试的续写各轮是否都经单次调用（long_output.go 在第一轮开始解码与决定发下一轮时按 aistudio.ContinuationProgress.Unary 设置，
+// 同一次尝试的各轮相同；换号再试的新尝试在它的第一轮重新设置）：单次调用的轮次整段生成完才一次返回、生成期间没有任何上游字节，不按正文开始后上游静默
+// 判断，仍按空闲期限（第 5 步）。nil 安全
+func (c *generateContext) setUnaryRounds(unary bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unaryRounds = unary
+}
+
+// markHeldContent 在 full- 扣住缓冲里有了本次尝试第一个可见正文时调用（app 层经 firstEventDeadline.MarkHeldContent，见 aistudio/full_output.go）：
+// 之后扣住期间另按上游静默阈值判断（到期只结束登记的这一轮，见 heldQuietRoundLocked），从此刻按上游活动计。首事件后、没有在扣住（扣住没有生效：
+// 首事件计时恰好到期时 PauseFirstEvent 不通知 holdUpstream，这次尝试随后按首事件超时结束，标记不能留给下一次尝试）、已结束或为 nil 时不做任何事
+func (c *generateContext) markHeldContent() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil || c.stage != generateStarting || !c.held || c.heldContent {
+		return
+	}
+	c.heldContent = true
+	c.rearmHeldLocked()
+}
+
+// upstreamQuietReason 为正文开始后上游静默结束这一轮时的原因（RoundDeadlineError.Reason，写进续写进度与中断说明）
+func upstreamQuietReason(limit time.Duration) string {
+	return "本服务正文开始后上游静默 " + quietSeconds(limit) + " 到期"
+}
+
+// quietSeconds 把静默阈值写成秒数（90s；测试调小时照实际阈值写，如 0.2s），日志与原因用同一写法
+func quietSeconds(limit time.Duration) string {
+	return strconv.FormatFloat(limit.Seconds(), 'f', -1, 64) + "s"
 }
 
 // endLongRound 在 long- 自动续写的一轮结束（或续写失败）时清除登记的结束函数：之后的期限到期按原规则结束整个请求。nil 安全
