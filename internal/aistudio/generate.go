@@ -738,6 +738,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: planSkip})
 		}
 	}
+	// full- 的工具包裹（见 wrap.go）：通过适用条件后在这里加上 final 声明与交付规则（不进客户端工具契约、不经过 toolGuard），之后的 source 带着它，
+	// 重新生成与改回补用户消息经 rebuild 照原样重建、不重复叠加；不能包裹的 full- 照常加结束标记
+	request = applyWrapDecision(ctx, request, entry, plan, planSkip, build, interaction, sameCause)
 	// 结束标记（第二层，见 end_marker.go）：在这里加，重新生成、改回补用户消息与续写各轮都带着同样的注入，reportSentInput 按注入后的内容校准
 	request = applyEndMarker(ctx, request, plan, planSkip, build, interaction, sameCause)
 	reportSentInput(ctx, channel, request)
@@ -790,8 +793,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	regenerations := regenerationBudgetFrom(ctx)
 	rounds := &longOutputRounds{holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause}
 	if plan != nil {
-		// 没开任何工具、提示里却要求联网搜索：写一行说明（每请求最多一行，只记类别；3.14.3）
-		noteAskSearchWithoutTools(ctx, source, sameCause)
+		// 没开任何工具、提示里却要求联网搜索：写一行说明（每请求最多一行，只记类别；3.14.3）。包裹的 full- 按客户端请求判断（final 是本服务加的）
+		noteAskSearchWithoutTools(ctx, unwrapRequest(source), sameCause)
 	}
 	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：Playground 的每次发送与 long- 续写的每一轮在解码结束时记一段，
 	// 下面决定重发或结束之后写下一步。发送与续写各轮的上下文都从 ctx 派生
@@ -1072,7 +1075,13 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				hint, hintSign := "", ""
 				toolClass := false
 				if rounds.antiTruncation && err == nil && kind != regenerateStream {
-					hint, hintSign = toolHintFor(source, finish, &output, len(output.reasoning) > 0, true)
+					if source.wrap != nil {
+						// 包裹的 full-：只加包裹专用说明，不加“本次没有可用工具”那三段（docs/anti-truncation.md 3.14.1、3.6.5 的 W11）；幽灵调用与
+						// final 参数不符没有交给这里，按续写循环记下的本轮摘要判断
+						hint, hintSign = wrapRegenerationHint(source, finish, &output, len(output.reasoning) > 0, rounds.wrapLast)
+					} else {
+						hint, hintSign = toolHintFor(source, finish, &output, len(output.reasoning) > 0, true)
+					}
 					toolClass = hint != "" || finish != nil && toolFinishReason(finish.FinishReason)
 				}
 				if toolClass {

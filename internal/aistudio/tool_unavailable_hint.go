@@ -19,7 +19,7 @@ import (
 //     的续写轮与普通续写轮逐字节相同）。
 //
 // 每次决定都按上一次生成重新判断，不沿用前一次的说明：MALFORMED_RESPONSE、明确拦截之后的发送一定没有说明。
-// full- 的工具包裹（第 3 步）用包裹专用说明，不在这里
+// 用了工具包裹的 full- 一律不加这三段，改用包裹专用说明（wrapOnlyFinalHint，见 wrap.go 的 wrapRegenerationHint）；包裹降级之后按这里的规则加
 
 // 工具说明原文（中英双语：长篇中文预设容易把单独的英文规则淹没）
 const (
@@ -38,6 +38,7 @@ const (
 const (
 	toolHintKindUnavailable = "无可用工具"
 	toolHintKindUndeclared  = "只能用声明的工具"
+	toolHintKindWrap        = "只有 final 可用"
 )
 
 // toolHintKind 返回工具说明的类型，没有说明时为空串
@@ -47,8 +48,21 @@ func toolHintKind(hint string) string {
 		return ""
 	case strings.HasPrefix(hint, toolUndeclaredHint):
 		return toolHintKindUndeclared
+	case strings.HasPrefix(hint, wrapOnlyFinalHint):
+		return toolHintKindWrap
 	}
 	return toolHintKindUnavailable
+}
+
+// hintExcludedFinish 判断上一次的结束不加任何工具说明、也不算“想调工具”的迹象（docs/anti-truncation.md 3.14.1“什么时候加”第 4 条）：读不出的
+// 结束原因、输入被拦截、策略提示帧、malformed_response、明确拦截与判定表第 16a 行的两种。没有结束事件（断流等）时为假
+func hintExcludedFinish(finish *Event) bool {
+	if finish == nil {
+		return false
+	}
+	reason := finish.FinishReason
+	return finish.FinishUnreadable || finish.PromptBlocked || finish.ProviderReason == ProviderReasonPolicyFrame || reason == "malformed_response" ||
+		reason != "" && (blockedFinish(reason) || unfinishedFinish(reason))
 }
 
 // toolHintFor 按上一次生成的结果返回下一次发送要加的工具说明（docs/anti-truncation.md 3.14.1 第 3、4 条）与写进日志的迹象，
@@ -64,11 +78,10 @@ func toolHintKind(hint string) string {
 func toolHintFor(request GenerateRequest, finish *Event, output *generatedOutputParts, reasoning bool, unwritten bool) (string, string) {
 	reason, call := "", ""
 	if finish != nil {
-		reason = finish.FinishReason
-		if finish.FinishUnreadable || finish.PromptBlocked || finish.ProviderReason == ProviderReasonPolicyFrame || reason == "malformed_response" ||
-			reason != "" && (blockedFinish(reason) || unfinishedFinish(reason)) {
+		if hintExcludedFinish(finish) {
 			return "", ""
 		}
+		reason = finish.FinishReason
 		call = finishCallName(finish.FinishMessage)
 	}
 	var calls []string

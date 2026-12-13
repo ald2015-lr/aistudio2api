@@ -16,8 +16,9 @@ import (
 type frameShape struct {
 	// role 为 content 带角色 "model"；usage 为帧带用量（frame[2]）；marker 为帧带生成标记（frame[4]）；finish 为候选带结束原因
 	role, usage, marker, finish bool
-	// parts 为 content 的片段数，textBytes 为这一帧的正文字节数（不含思考）
-	parts, textBytes int
+	// parts 为 content 的片段数，textBytes 为这一帧的正文字节数（不含思考；工具包裹的这一轮另含 final 调用的参数字节数）；plain 为其中普通正文
+	// （正文事件）的字节数
+	parts, textBytes, plain int
 }
 
 // frameShapeTracker 记下本轮带内容的帧（有正文的帧）：最后一个的形态，以及它之前的带内容帧里各字段出现的次数
@@ -61,6 +62,15 @@ func (tracker *frameShapeTracker) anomalous() bool {
 		missing(tracker.priorMarker, tracker.last.marker)
 }
 
+// anomalousPlainBytes 返回形态异常的最后一个带内容帧里普通正文（不含思考与 final 调用的参数）的字节数，不异常时为 0：工具包裹的这一轮据此只把
+// 策略提示帧的正文从普通正文缓冲里去掉（docs/anti-truncation.md 3.6.4，见 wrapRound.end）
+func (tracker *frameShapeTracker) anomalousPlainBytes() int {
+	if !tracker.anomalous() {
+		return 0
+	}
+	return tracker.last.plain
+}
+
 // summary 返回最后一个带内容的帧的形态摘要（写在日志里，不含内容），没有带内容的帧时为空串。
 // 例："断流前最后一帧：角色=有 | 用量=无 | 生成标记=有 | 结束原因=无 | 片段=1 | 正文=312 字节"
 func (tracker *frameShapeTracker) summary() string {
@@ -86,6 +96,17 @@ func visibleTextBytes(events []Event) int {
 	for _, event := range events {
 		if event.Kind == EventText {
 			total += len(event.Text)
+		}
+	}
+	return total
+}
+
+// wrapCallBytes 返回事件里 final 调用（工具包裹）的参数字节数
+func wrapCallBytes(events []Event) int {
+	total := 0
+	for _, event := range events {
+		if event.Kind == EventToolCall && event.ToolCall != nil && wrapFinalName(event.ToolCall.Name) {
+			total += len(event.ToolCall.Arguments)
 		}
 	}
 	return total

@@ -21,7 +21,8 @@ import (
 // 带函数声明与 Google 内置工具（联网搜索、URL Context、代码执行、-online）的请求同样续写：本轮有客户端函数调用或媒体输出照旧停（第 18 行），
 // 代码执行与搜索来源不再停止续写（方案 3.10）。模型已经表现出想调工具之后，重新生成与救援轮在系统指令末尾加工具说明（tool_unavailable_hint.go）；
 // 同样的原因反复出现就停（同因护栏，same_cause.go）。加了结束标记的请求（end_marker.go）以 stop 结束却缺标记时发一轮标记核对（第 2 行，
-// 每请求 1 次）。full- 请求的判定与 long- 相同，交付由 Generate 扣住、一次放出（full_output.go）。工具包裹与救援换号见方案第 3、7 步
+// 每请求 1 次）。full- 请求的判定与 long- 相同，交付由 Generate 扣住、一次放出（full_output.go）；用了工具包裹的 full- 另按判定增量 W1–W11
+// （wrap.go 的 judgeWrap）判定。救援换号见方案第 7 步
 
 const (
 	// AntiTruncationDefaultRounds 为每请求最多的救援轮数（第 8 步之前的常量，docs/anti-truncation.md 1.1 第 15 条）
@@ -175,7 +176,9 @@ const (
 	rescueAbnormal                        // 异常结束续写（第 7 行，other/unspecified 与工具类各 1 轮）
 	rescueMalformed                       // MALFORMED_RESPONSE 续写（第 7a 行，每请求 1 轮）
 	rescueThought                         // 思考耗尽重发（第 3 行，每请求 1 次）
-	rescueMarker                          // 标记核对轮（第 2 行，每请求 1 次，与第 3 步的包裹核对共用）
+	rescueMarker                          // 标记核对轮（第 2 行，每请求 1 次，与包裹核对共用）
+	rescueWrapMore                        // 包裹的 stop 而 more=true：直接续写（3.6.5 的 W5，不占核对次数）
+	rescueWrapCheck                       // 包裹核对轮（3.6.5 的 W6 绕过、W7 未表态，与标记核对共用每请求 1 次）
 )
 
 // mode 返回救援轮写进日志的方式
@@ -187,6 +190,10 @@ func (kind rescueKind) mode() string {
 		return ContinuationRescueThought
 	case rescueMarker:
 		return ContinuationRescueMarker
+	case rescueWrapMore:
+		return ContinuationWrapContinue
+	case rescueWrapCheck:
+		return ContinuationWrapCheck
 	default:
 		return ContinuationRescueAbnormal
 	}
@@ -215,6 +222,9 @@ type roundOutcome struct {
 	unreadable bool
 	// extendStop 为这一轮写到单轮上限时不发延长轮的原因（达到输出总上限、没有续写 token、本轮没有新的正文等，见 decodeRounds），空为可以延长
 	extendStop string
+	// thoughtCapped 为这一轮只有思考就写到单轮上限（没有正文与正文 token）、模拟续写的输出总上限还没到：用了工具包裹的 full- 在已有正文之后
+	// 据此发思考耗尽重发（3.6.5 的 W11，见 wrap.go 的 judgeWrap）
+	thoughtCapped bool
 	// marker 为这一轮的请求加了结束标记（end_marker.go），markerAtEnd 为本轮结束时标记在结尾（已删掉）；checkRound 为这一轮是标记核对轮
 	marker, markerAtEnd, checkRound bool
 }
@@ -243,6 +253,14 @@ type roundVerdict struct {
 	// checkPassed 为标记核对轮只回了标记（去掉后没有正文）：核对通过，按 stop 结束（之后的断流、异常结束原因不再算，这一轮的错误挂在结束事件上
 	// 交给生成服务，见 decodeRounds），不追加任何内容
 	checkPassed bool
+	// complete 为按 stop 结束：包裹的最后一个有效调用 more=false（3.6.5 的 W2，写完了），或包裹核对轮什么都没回（核对过了，W6、W7 的“核对过后按 stop
+	// 结束”）。与 checkPassed 一样这一轮的错误挂在结束事件上
+	complete bool
+	// noteStop 为照上游结束而 stop 要写进最终结果（“抗截断 | 不续写：<原因>”，如包裹核对后仍未表态）
+	noteStop bool
+	// wrapTool 为包裹的工具类中断（W8 第 1 次）：回执的指令末尾加“没有其他工具”；degrade 为 W8 第 2 次：降级为不包裹再续写 1 轮
+	// （只放行这一次：不受“无进展”“同一位置反复断”与同因护栏限制，docs/anti-truncation.md 3.6.8）
+	wrapTool, degrade bool
 }
 
 // rescueRun 为一次 Generate 里抗截断的计数与记录（救援轮数、触发码；每请求 1 次的各类续写与同一类断流记在请求的同因护栏上）。
@@ -541,11 +559,20 @@ func (run *rescueRun) judgeAfterLimit(plan *longOutputPlan, outcome roundOutcome
 	switch {
 	case verdict.action == actionEnd:
 	case verdict.action == actionExtend && outcome.extendStop != "":
-		verdict = roundVerdict{action: actionEnd, stop: outcome.extendStop}
+		verdict = extendStopVerdict(outcome.extendStop)
 	default:
 		return roundVerdict{}, false
 	}
 	return verdict, true
+}
+
+// extendStopVerdict 为写到单轮上限而不发延长轮（stop 为 decodeRounds 给出的原因）：照上游结束（判定表第 9 行如实 length，不附 ProviderReason）；
+// 包裹轮连续整段丢失（wrapLostAgainStop，3.6.5 的 W3）时回复并没有写满预算，按 3.16 体面结束（max_tokens + interrupted）
+func extendStopVerdict(stop string) roundVerdict {
+	if stop == wrapLostAgainStop {
+		return roundVerdict{action: actionGraceful, reason: ProviderReasonInterrupted, stop: stop}
+	}
+	return roundVerdict{action: actionEnd, stop: stop}
 }
 
 // policyVerdict 为策略提示帧嫌疑（判定表第 21 行）：不续写、不发延长轮、不核对、不重来、不换号，按 max_tokens + policy_frame 结束，
@@ -630,16 +657,19 @@ func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome r
 	if run.rescues >= run.maxRounds {
 		return stopVerdict(verdict, fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds))
 	}
-	if verdict.kind != rescueThought && run.prevRescue && !outcome.progress && !outcome.tools {
+	// 包裹降级的那一轮（W8 第 2 次）只放行这一次：不受无进展、同因重复、同一位置反复断限制（第 2 次常常整段丢失，V 为空）；剩余额度与过载照常
+	exempt := verdict.degrade
+	if !exempt && verdict.kind != rescueThought && run.prevRescue && !outcome.progress && !outcome.tools {
 		return stopVerdict(verdict, "无进展（救援轮没有新的正文）")
 	}
-	if stop := run.sameCause(verdict); stop != "" {
+	if stop := run.sameCause(verdict); !exempt && stop != "" {
 		return run.sameCauseVerdict(verdict, stop)
 	}
 	switch {
-	case verdict.kind != rescueThought && run.prevRescue && outcome.roundText < rescueSamePlaceBytes && run.prevTrigger == verdict.trigger:
+	case !exempt && verdict.kind != rescueThought && run.prevRescue && outcome.roundText < rescueSamePlaceBytes && run.prevTrigger == verdict.trigger:
 		return stopVerdict(verdict, fmt.Sprintf("同一位置反复断（救援轮新增 %d 字节又以同一原因结束）", outcome.roundText))
-	case verdict.kind != rescueThought && remaining < rescueMinBudget:
+	case (verdict.kind != rescueThought || !verdict.plain) && remaining < rescueMinBudget:
+		// 思考耗尽重发（不带模型轮，作废第一轮的配额）不受这一条限制；包裹在已有正文之后的思考耗尽重发（回到上一批的回执）照常
 		return stopVerdict(verdict, fmt.Sprintf("剩余输出额度不足 %d", rescueMinBudget))
 	case ModelOverloadFailure(outcome.err) && overloadDeniesResend(ctx):
 		return stopVerdict(verdict, "过载收紧中不在同账号重发")
@@ -713,6 +743,10 @@ func (run *rescueRun) take(verdict roundVerdict) {
 	case rescueMalformed:
 		run.same.take(sameCauseMalformed)
 	case rescueAbnormal:
+		if verdict.degrade {
+			// 包裹降级的那一轮：工具类那 1 轮已经用过，不再重复记
+			break
+		}
 		if verdict.trigger == "malformed" {
 			run.same.take(sameCauseTool)
 		} else {
@@ -722,7 +756,7 @@ func (run *rescueRun) take(verdict roundVerdict) {
 		if verdict.stall {
 			run.same.take(sameCauseStall)
 		}
-	case rescueMarker:
+	case rescueMarker, rescueWrapCheck:
 		run.same.take(sameCauseCheck)
 	}
 }

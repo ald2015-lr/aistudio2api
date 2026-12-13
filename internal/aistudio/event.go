@@ -55,6 +55,8 @@ type FrameDecoder struct {
 	shape        frameShapeTracker
 	contentRole  bool
 	contentParts int
+	// wrapCalls 为这一轮发出的请求用了 full- 的工具包裹（见 wrap.go）：带 final 调用的帧也记形态
+	wrapCalls bool
 }
 
 // gcMethod 为 Playground GenerateContent 写进协议证据与容错日志的方法名
@@ -164,11 +166,17 @@ func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
 		if len(contentEvents) > 0 {
 			d.producedContent = true
 		}
-		if textBytes := visibleTextBytes(contentEvents); textBytes > 0 {
+		plain := visibleTextBytes(contentEvents)
+		textBytes := plain
+		if d.wrapCalls {
+			// 工具包裹的这一轮：带 final 调用的帧也算带内容（docs/anti-truncation.md 3.4 第 21 行），字节数按参数计
+			textBytes += wrapCallBytes(contentEvents)
+		}
+		if textBytes > 0 {
 			// 带正文的帧记下形态（字段有无、片段数与正文字节数，不含内容），供“断流前最后一帧”的观测（见 frame_shape.go）
 			d.shape.observe(frameShape{
 				role: d.contentRole, usage: !isJSONNull(rawAt(frame, 2)), marker: marker != "", finish: !isJSONNull(finishRaw),
-				parts: d.contentParts, textBytes: textBytes,
+				parts: d.contentParts, textBytes: textBytes, plain: plain,
 			})
 		}
 		events = append(events, contentEvents...)

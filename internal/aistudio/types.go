@@ -320,6 +320,9 @@ type GenerateRequest struct {
 	// （接在工具说明之前），续写提示后面接一句写完时单独一行写 [[END]]，续写循环按它给这一轮挂删标记的过滤器；历史补的标记已在 Contents 里。
 	// 只在范围内经 Playground 发送的请求由 Generate 设置，普通请求恒为假
 	endMarker bool
+	// wrap 为这次发送用了 full- 的工具包裹（docs/anti-truncation.md 3.6，见 wrap.go）：Tools.Functions 末尾多了内部函数 final，System 末尾接了
+	// 交付规则，这里记着包裹之前客户端的系统提示与工具（降级时恢复）。只在范围内经 Playground 发送的 full- 请求由 Generate 设置，其他请求恒为 nil
+	wrap *wrapInjection
 	// toolContract 为 prepareToolRequest 得出、需要在事件流上核对的工具约束（不需要时为 nil），由 Client.Generate 核对（见 tool_guard.go）
 	toolContract *toolContract
 	// PrefillTail 为历史以模型文字消息结尾、按原生续写原样发送（模型在 NativePrefillModel 名单内，协议层没有补用户消息）：
@@ -358,6 +361,8 @@ type AntiTruncationOptions struct {
 	// 默认 partial）；对全部 full- 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出
 	// 已写内容）。明确拦截、策略提示帧嫌疑与 MALFORMED_RESPONSE 第二次出现不受它影响
 	FailureError bool
+	// WrapDisabled 为 full- 请求不用工具包裹、一律加结束标记（FULL_OUTPUT_WRAP=false，第 8 步之前只作内部参数，默认开，docs/anti-truncation.md 3.6.2 第 1 条）
+	WrapDisabled bool
 }
 
 // AntiTruncationFailedError 为抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，见 docs/anti-truncation.md 3.7.4）：

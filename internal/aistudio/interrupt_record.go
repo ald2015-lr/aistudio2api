@@ -33,6 +33,8 @@ type InterruptRecord struct {
 	segments []interruptSegment
 	// publish 在每次追加一段之后以序列化结果调用（生成服务写进访问日志）；可以为 nil
 	publish func(string)
+	// publishFlags 在请求形态标志补上一项之后以新的标志调用（生成服务写进访问日志的 req_flags）；可以为 nil
+	publishFlags func(string)
 }
 
 // NewInterruptRecord 创建一个请求的中断记录：flags 为请求形态标志（逗号分隔），publish 在每次追加一段之后以序列化结果调用（可以为 nil）
@@ -71,6 +73,31 @@ func (record *InterruptRecord) add(segment interruptSegment) int {
 		publish(text)
 	}
 	return sequence
+}
+
+// OnFlags 登记请求形态标志补上一项（第 3 步起 Generate 决定用工具包裹时补 wrap，见 addFlag）之后的接收方（生成服务写进访问日志）
+func (record *InterruptRecord) OnFlags(publish func(string)) {
+	if record == nil {
+		return
+	}
+	record.mu.Lock()
+	record.publishFlags = publish
+	record.mu.Unlock()
+}
+
+// addFlag 给请求形态标志补上一项（已有时不变），按 RequestFlags 的顺序插入，再以新的标志调用 publishFlags
+func (record *InterruptRecord) addFlag(flag string) {
+	if record == nil || flag == "" {
+		return
+	}
+	record.mu.Lock()
+	flags, changed := insertRequestFlag(record.flags, flag)
+	record.flags = flags
+	publish := record.publishFlags
+	record.mu.Unlock()
+	if changed && publish != nil {
+		publish(flags)
+	}
 }
 
 // requestFlags 返回请求形态标志，没有时为“无”
@@ -135,8 +162,10 @@ type interruptSegment struct {
 	delivered bool
 	// textBytes、thoughtBytes 为这次生成的正文与思考字节数
 	textBytes, thoughtBytes int
-	// call 为结束说明里被调用的名字（只取标识符）
-	call string
+	// call 为结束说明里被调用的名字（只取标识符）；callLength 为包裹轮被改写的结束说明的原字数（包裹轮只记名字与长度，不截取原文：final 的参数
+	// 就是回复正文，docs/anti-truncation.md 3.17 第 13 条），其他情况为 0
+	call       string
+	callLength int
 	// functions 为这次生成的函数调用名（去重，最多 3 个），functionParts 为函数调用 Part 数；ghost 为第一个没有声明的函数名
 	functions     []string
 	functionParts int
@@ -276,6 +305,9 @@ func (segment *interruptSegment) logLine(sequence int, flags string, next string
 	call := "无"
 	if segment.call != "" {
 		call = "结束说明里的调用 " + segment.call
+		if segment.callLength > 0 {
+			call += fmt.Sprintf("（结束说明共 %d 字）", segment.callLength)
+		}
 	}
 	fields := []string{
 		"中断记录", fmt.Sprintf("第 %d 次", sequence), "阶段=" + segment.stageLabel(), "原因=" + segment.causeLabel(),
@@ -477,6 +509,25 @@ type generationTap struct {
 	// hint 为这次发送加了抗截断的工具说明（类型），没有时为空
 	hint   string
 	finish *Event
+	// wrapped 为这次发送用了工具包裹（final 与 default_api:final 都不算未声明）；wrapCall、wrapCallLength 为包裹轮改写前结束说明里被调用的名字与
+	// 原说明的字数（结束说明在交给这里之前已改写，见 wrap.go）
+	wrapped        bool
+	wrapCall       string
+	wrapCallLength int
+}
+
+// addRestoredText 记下包裹轮由 final 还原出的正文字节数（本次正文）
+func (tap *generationTap) addRestoredText(bytes int) {
+	if tap != nil {
+		tap.textBytes += bytes
+	}
+}
+
+// noteWrapCall 记下包裹轮改写前结束说明里被调用的名字与原说明的字数
+func (tap *generationTap) noteWrapCall(call string, length int) {
+	if tap != nil && length > 0 {
+		tap.wrapCall, tap.wrapCallLength = call, length
+	}
 }
 
 // observe 记下一个事件
@@ -498,7 +549,7 @@ func (tap *generationTap) observe(event Event) {
 		if len(tap.functions) < 3 && !containsString(tap.functions, name) {
 			tap.functions = append(tap.functions, name)
 		}
-		if tap.ghost == "" && !tap.declared[event.ToolCall.Name] {
+		if tap.ghost == "" && !tap.declared[event.ToolCall.Name] && !(tap.wrapped && wrapFinalName(event.ToolCall.Name)) {
 			tap.ghost = name
 		}
 	case EventExecutableCode, EventCodeExecutionResult:
@@ -570,7 +621,7 @@ func (trail *generationTrail) begin(request GenerateRequest, started time.Time, 
 	if trail == nil {
 		return nil
 	}
-	tap := &generationTap{started: started, stage: stage, hint: toolHintKind(request.toolHint)}
+	tap := &generationTap{started: started, stage: stage, hint: toolHintKind(request.toolHint), wrapped: request.wrap != nil}
 	if stage == 0 {
 		tap.stage = 'f'
 		if trail.sends > 0 {
@@ -608,6 +659,9 @@ func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decod
 	}
 	if tap.finish != nil {
 		segment.call = finishCallName(tap.finish.FinishMessage)
+	}
+	if tap.wrapCallLength > 0 {
+		segment.call, segment.callLength = recordName(tap.wrapCall), tap.wrapCallLength
 	}
 	if decoder != nil && decoder.shape.seen() {
 		segment.shapeSeen, segment.shapeAnomalous, segment.shapeSummary = true, decoder.shape.anomalous(), decoder.shape.summary()

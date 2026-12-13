@@ -67,8 +67,8 @@ const (
 	markerAfterMalformedStop = "缺结束标记，malformed_response 之后不核对"
 )
 
-// endMarkerWanted 判断请求在加结束标记的范围内：long- 请求与 full- 请求（工具包裹做好之前 full- 一律加标记；之后为不能包裹、关了包裹的
-// full- 请求，包裹降级的从下一轮起加）。跳过的形态照 endMarkerSkipReason
+// endMarkerWanted 判断请求在加结束标记的范围内：long- 请求与 full- 请求（能包裹的 full- 不加，见 endMarkerSkipReason；不能包裹、关了包裹的
+// full- 照常加，包裹降级的从下一轮起加）。跳过的形态照 endMarkerSkipReason
 func endMarkerWanted(request GenerateRequest) bool {
 	return request.LongOutput || request.FullOutput
 }
@@ -87,6 +87,9 @@ func endMarkerSkipReason(request GenerateRequest, plan *longOutputPlan, planSkip
 		return "模型经 Interaction 通道生成", true
 	case plan == nil:
 		return "建不出续写计划（" + planSkip + "）", true
+	case request.wrap != nil:
+		// 包裹时 more 就是结束记号（docs/anti-truncation.md 3.6.1）；降级之后从下一轮起另加（见 wrap.go 的 degrade）
+		return "本请求用工具包裹", true
 	case request.Tools.ToolConfig.Mode == "required":
 		return "必须调用或指定函数", true
 	case plan.structured:

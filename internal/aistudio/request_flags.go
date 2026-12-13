@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -60,6 +61,30 @@ func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string 
 	add("ask_url", askURLPattern.MatchString(lastUser) && !(google && hasGoogleTool(tools, "url_context")))
 	add("tool_history", toolHistory(request.Contents))
 	return flags
+}
+
+// requestFlagOrder 为请求形态标志的顺序（与 RequestFlags 相同）
+var requestFlagOrder = []string{"functions", "required", "google", "schema", "long", "full", "wrap", "no_tools", "ask_search", "ask_url", "tool_history"}
+
+// insertRequestFlag 按 requestFlagOrder 的顺序把 flag 插进逗号分隔的标志（已有时原样返回、changed 为假）
+func insertRequestFlag(flags string, flag string) (string, bool) {
+	var items []string
+	if flags != "" {
+		items = strings.Split(flags, ",")
+	}
+	if slices.Contains(items, flag) {
+		return flags, false
+	}
+	rank := slices.Index(requestFlagOrder, flag)
+	position := len(items)
+	for index, item := range items {
+		if order := slices.Index(requestFlagOrder, item); rank >= 0 && order > rank {
+			position = index
+			break
+		}
+	}
+	items = slices.Insert(items, position, flag)
+	return strings.Join(items, ","), true
 }
 
 // askSearch 判断文字里有联网、搜索类词语

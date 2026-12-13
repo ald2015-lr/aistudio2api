@@ -5499,9 +5499,14 @@ func (service *trackedService) generateWithRetry(
 		flags = diag.requestFlags
 	}
 	accessCtx := requestCtx
-	requestCtx = aistudio.ContextWithInterruptRecord(requestCtx, aistudio.NewInterruptRecord(flags, func(text string) {
+	record := aistudio.NewInterruptRecord(flags, func(text string) {
 		api.SetAccessLogInterrupts(accessCtx, text)
-	}))
+	})
+	// 生成服务决定用 full- 的工具包裹时请求形态标志补上 wrap（选号之后才知道），同样写进访问日志（账本 req_flags 列与 request.finished）
+	record.OnFlags(func(flags string) {
+		api.SetAccessLogRequestFlags(accessCtx, flags)
+	})
+	requestCtx = aistudio.ContextWithInterruptRecord(requestCtx, record)
 	// 抗截断的同因护栏（同样的原因反复出现就停、是否加过工具说明，见 aistudio/same_cause.go）每个请求一份，在这里建：generateForModel
 	// 每次运行（MODEL_FALLBACKS 改用的目标模型等）都会再进一次，放在那里会各自从头计。只有抗截断范围内的请求读写它，普通请求不受影响
 	requestCtx = aistudio.ContextWithSameCauseGuard(requestCtx, aistudio.NewSameCauseGuard())

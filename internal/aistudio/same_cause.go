@@ -29,7 +29,7 @@ const (
 	sameCauseMalformed = "malformed_response"
 	sameCauseStall     = "stall"
 	sameCauseThought   = "thought"
-	// sameCauseCheck 为核对轮（标记核对，判定表第 2 行；第 3 步的包裹核对共用，所有者第 13 条）：每请求最多 1 次
+	// sameCauseCheck 为核对轮（标记核对，判定表第 2 行；包裹核对 W6、W7 共用，所有者第 13 条）：每请求最多 1 次
 	sameCauseCheck = "check"
 )
 
@@ -51,6 +51,8 @@ type SameCauseGuard struct {
 	// lastClass 为上一次生成的同因类别（见 sameCauseClass，空为不算同因），streak 为它连续出现的次数
 	lastClass string
 	streak    int
+	// wrapDegraded 为本请求的 full- 工具包裹已降级为不包裹（之后的各次尝试不再包裹，docs/anti-truncation.md 3.6.2 第 11 条）
+	wrapDegraded bool
 	// noted 为每请求最多写一行的日志（结束标记加了没加、正文中间出现结束标记等，按整句去重）
 	noted map[string]bool
 }
@@ -201,6 +203,26 @@ func (guard *SameCauseGuard) malformedRegeneratedBefore() bool {
 	guard.mu.Lock()
 	defer guard.mu.Unlock()
 	return guard.malformedRegenerated
+}
+
+// markWrapDegraded 记下本请求的工具包裹已降级为不包裹
+func (guard *SameCauseGuard) markWrapDegraded() {
+	if guard == nil {
+		return
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	guard.wrapDegraded = true
+}
+
+// wrapDegradedBefore 判断本请求的工具包裹已降级为不包裹（换号的各次尝试与改用其他模型的各次运行合起来）
+func (guard *SameCauseGuard) wrapDegradedBefore() bool {
+	if guard == nil {
+		return false
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	return guard.wrapDegraded
 }
 
 // noteStreak 按发生顺序记下一次生成的同因类别，返回这一类连续出现的次数（含这一次）；class 为空（不算同因的结束）时清零并返回 0
