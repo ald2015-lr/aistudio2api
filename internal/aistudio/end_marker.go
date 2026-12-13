@@ -16,7 +16,7 @@ import (
 // （不是官网续写计划，也不是结构化输出的“只体面结束”计划）、不是必须调用或指定函数的 long- 请求。删标记的过滤器只挂在续写循环里，所以模型经
 // Interaction 通道生成、建不出计划（目录没有单轮上限、图片、语音、转写、非文本输出）时请求体里一律没有标记规则。第 3 步起不能包裹、关了包裹或
 // 包裹降级的 full- 也走同一注入与过滤：注入按 endMarkerWanted 判断范围，过滤器按每一轮实际发出的请求（GenerateRequest.endMarker）挂，包裹降级时
-// 从下一轮起加。Build 上的 full- 本步一律不包裹（见 wrap.go 的 wrapEligible），照常加标记。
+// 从下一轮起加。Build 上的 full- 自第 4 步 at4b 起与 Playground 一样能包裹就包裹（见 wrap.go 的 wrapEligible），不能包裹的照常加标记。
 //
 // 注入（withEndMarker）：
 //   - 系统指令：Playground 与 Build 编码时在系统指令末尾另起一段追加 endMarkerInstruction（没有系统指令时新建），接在 3.14.1 的工具说明之前。不改

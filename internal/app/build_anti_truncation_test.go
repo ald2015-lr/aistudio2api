@@ -21,13 +21,19 @@ import (
 // Build 上经单次代理调用，见 aistudio.BuildUsesUnary），否则不限权益、经流式代理调用
 func buildRuntimeService(t *testing.T, upstream *longRuntimeUpstream, unary bool) *trackedService {
 	t.Helper()
+	return buildRuntimeServiceWith(t, upstream, unary, []int{1})
+}
+
+// buildRuntimeServiceWith 与 buildRuntimeService 相同，capabilities 为目录 field 65 的能力码（[1, 10] 另有 function_declarations 能力，full- 能包裹）
+func buildRuntimeServiceWith(t *testing.T, upstream *longRuntimeUpstream, unary bool, capabilities []int) *trackedService {
+	t.Helper()
 	client, err := aistudio.NewClient(aistudio.ClientOptions{Transport: &catalogRPCTransport{}, Protected: upstream.protected()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	row := catalogTestRow(testRuntimeModel, 0.7)
 	row[6] = 8192
-	row[64] = []int{1}
+	row[64] = capabilities
 	if !unary {
 		// 不限权益（目录 field 83 为空）：Build 上经流式代理调用
 		row[82] = nil
@@ -49,14 +55,20 @@ func buildRuntimeService(t *testing.T, upstream *longRuntimeUpstream, unary bool
 // 先在所有账号的 Playground 里选号，选不到才落到 Build；上游的响应写成 Build 代理的响应（照原样返回，不模拟写结束标记）
 func buildProtocolService(t *testing.T, upstream *longRuntimeUpstream, unary bool) *trackedService {
 	t.Helper()
+	return buildProtocolServiceWith(t, upstream, unary, []int{1}, map[string]bool{"chat_model": true})
+}
+
+// buildProtocolServiceWith 与 buildProtocolService 相同，codes 为目录 field 65 的能力码，capabilities 为号池目录里的能力（见 buildRuntimeServiceWith）
+func buildProtocolServiceWith(t *testing.T, upstream *longRuntimeUpstream, unary bool, codes []int, capabilities map[string]bool) *trackedService {
+	t.Helper()
 	upstream.literal = true
-	service := buildRuntimeService(t, upstream, unary)
+	service := buildRuntimeServiceWith(t, upstream, unary, codes)
 	service.state.Store(serviceRunning)
 	service.dataContext = context.Background()
 	service.timeout.Store(int64(time.Minute))
 	pool := service.pool
 	pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
-	models := []aistudio.Model{{ID: testRuntimeModel, Name: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true}}}
+	models := []aistudio.Model{{ID: testRuntimeModel, Name: testRuntimeModel, Methods: []string{"generateContent"}, Capabilities: capabilities}}
 	for _, account := range []string{"alice@example.com", "bob@example.com"} {
 		if err := pool.SetCatalog(account, aistudio.BenefitTierFree, models); err != nil {
 			t.Fatal(err)

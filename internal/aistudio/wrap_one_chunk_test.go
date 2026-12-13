@@ -653,23 +653,23 @@ func TestWrapEligiblePaused(t *testing.T) {
 	request := wrapRequest(model.ID)
 	plan, _ := newContinuationPlan(request, defaults, model.ID)
 	until := wrapPauseBase.Add(wrapPauseDuration)
-	if reason, wanted := wrapEligible(request, model, defaults, plan, "", false, false, false, until); !wanted ||
+	if reason, wanted := wrapEligible(request, model, defaults, plan, "", false, false, until); !wanted ||
 		reason != "本模型近期连续 3 次发一段就停，暂停包裹至 10:30" {
 		t.Fatalf("原因 = %q", reason)
 	}
-	if reason, _ := wrapEligible(request, model, defaults, plan, "", false, false, false, time.Time{}); reason != "" {
+	if reason, _ := wrapEligible(request, model, defaults, plan, "", false, false, time.Time{}); reason != "" {
 		t.Fatalf("没有暂停时应包裹: %q", reason)
 	}
 	request.Tools.ToolConfig.Mode = "none"
-	if reason, _ := wrapEligible(request, model, defaults, plan, "", false, false, false, until); reason != "tool_choice=none（客户端明确不要工具）" {
+	if reason, _ := wrapEligible(request, model, defaults, plan, "", false, false, until); reason != "tool_choice=none（客户端明确不要工具）" {
 		t.Fatalf("别的条件不满足时写别的原因: %q", reason)
 	}
-	if reason, _ := wrapEligible(wrapRequest(model.ID), model, defaults, plan, "", false, false, true, until); reason != "本请求已降级为不包裹" {
+	if reason, _ := wrapEligible(wrapRequest(model.ID), model, defaults, plan, "", false, true, until); reason != "本请求已降级为不包裹" {
 		t.Fatalf("已降级优先: %q", reason)
 	}
 	plainRequest := wrapRequest(model.ID)
 	plainRequest.FullOutput = false
-	if _, wanted := wrapEligible(plainRequest, model, defaults, plan, "", false, false, false, until); wanted {
+	if _, wanted := wrapEligible(plainRequest, model, defaults, plan, "", false, false, until); wanted {
 		t.Fatal("不带 full- 的请求不在包裹范围内")
 	}
 }

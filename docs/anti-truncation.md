@@ -724,6 +724,15 @@ W4、W9、W12 在 S=0（只交出了思考、还没有有效 `final`）时按 3.
 
 Build（Gemini API 经代理）能真正强制：`EncodeBuildGenerateRequest` 遇到包裹请求时写 `toolConfig.functionCallingConfig = {mode: ANY, allowedFunctionNames: ["final"]}`（现有 `buildFunctionCallingConfig`，build.go:862-883；探针 2 证实会照写出）。模型只能输出函数调用，不存在绕过（官方 proto：“Model is constrained to always predicting a function call only”）。不要借 `ToolConfig.Mode = "required"` 实现（ValidateToolChoice、trailing 等也读这个字段），改在 `GenerateRequest` 上加不序列化的内部字段（例如 `wrap`），Build 编码时专门判断。函数参数同样整段到达（build.go:684-690）；单次调用模型（`BuildUsesUnary`，build.go:103-110）整段一次返回，同样可以拆包；回执续接用 Gemini API 的 `functionCall` 与 `functionResponse`。带内置工具时 Build 也不包裹（不会写出“ANY + googleSearch”这种没有证据的组合）。Build 的 WAA binding 取整个代理请求体（build.go:113-128），包裹只改变请求体内容，组成规则不变。
 
+**实现取舍（at4b）**：
+
+- 判断：`wrapEligible` 去掉“本次经 Build 通道发送”这条原因（连同 `build` 参数），第 2 条只剩“模型经 Interaction 通道生成”；其余 11 条两个通道相同。只在 Build 上可用的模型（Build 目录推导的条目）没有 `function_declarations` 能力，按第 3 条不包裹。暂停记忆的键用这次发送的通道（Generate 查、续写循环记都按 Build）。
+- 编码：包裹的标记就是已有的 `GenerateRequest.wrap`（不序列化），`EncodeBuildGenerateRequest` 把 `request.wrap != nil` 交给 `buildFunctionCallingConfig(tools, wrapped)`，包裹时一律返回 `{mode: ANY, allowedFunctionNames: ["final"]}`，客户端的 `ToolConfig` 不改（规范请求里 `Mode` 仍为空）。`final` 声明不另写编码，走 Build 现有的 `functionDeclarations` 写法（`parametersJsonSchema`，Schema 与 Playground 的声明逐字节同源）。
+- 回执续接：沿用 `wrapRun.roundRequest` 构造的规范历史（模型轮为 `final` 调用，工具结果轮为 `RoleTool` 的 `functionResponse`），由 Build 现有的 `encodeBuildContents` 写出：`RoleTool` 写成 `role=user`；缺签名的调用照 Build 现有规则补 `skip_thought_signature_validator`（Build 对每个缺签名的调用都补，与客户端回放工具对话相同，没有另写“只补并行调用里后几个”的规则）。safetySettings、tools、toolConfig（含 ANY + `["final"]`）由同一个基础请求（第一轮的包裹请求）编出，与第一轮逐字节相同；系统指令照第一轮，只有不带模型轮的重发与思考耗尽重发在有想调工具的迹象时，按 3.14.1 在末尾另接包裹专用说明（`wrapRegenerationHint`），这几轮的 systemInstruction 与第一轮不同。
+- 形态比较：`BuildStreamDecoder` 新增 `wrapCalls`（续写循环按 `roundSetup.wrapCalls` 设置，与 Playground 的 `FrameDecoder.wrapCalls` 相同），带 `final` 调用的 chunk 计入“带内容的 chunk”，字节数按参数计。单次调用整段一个 chunk，比较不了（与 at4a 相同）。
+- 降级：`unwrapRequest` 清掉 `wrap`，ANY + `["final"]` 随 `final` 声明一起去掉，tools 与 toolConfig 回到客户端原始请求的写法；没有为 Build 另写降级逻辑。
+- 测试：at3b、at3c 的关键用例用 at4a 的 parity 渲染（`parityChunk` 加函数调用 part 与结束说明）在 Playground、Build 流式与单次调用上按同一份期望核对（`wrap_build_test.go`）；`TestBuildFullOutputHolds`、`TestBuildCompletedBreakGenerate` 里经 Build 的 `full-` 原先断言“不包裹、加结束标记”，改为包裹（`final` 调用）。
+
 ### 3.7 `full-` 的交付：扣住、心跳、一次性写出
 
 #### 3.7.1 挂点：在 aistudio 的 `Client.Generate` 里扣住（推荐，下称挂点甲）

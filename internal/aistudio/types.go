@@ -321,8 +321,9 @@ type GenerateRequest struct {
 	// 只在范围内经 Playground 或 Build 发送的请求由 Generate 设置，普通请求恒为假
 	endMarker bool
 	// wrap 为这次发送用了 full- 的工具包裹（docs/anti-truncation.md 3.6，见 wrap.go）：Tools.Functions 末尾多了内部函数 final，System 末尾接了
-	// 交付规则，这里记着包裹之前客户端的系统提示与工具（降级时恢复）。只在范围内经 Playground 发送的 full- 请求由 Generate 设置（Build 上的包裹
-	// 第 4 步 at4b 再做），其他请求恒为 nil
+	// 交付规则，这里记着包裹之前客户端的系统提示与工具（降级时恢复）。只在范围内经 Playground 或 Build 发送的 full- 请求由 Generate 设置，其他请求
+	// 恒为 nil。不序列化：Build 编码见到它时另写 toolConfig.functionCallingConfig = {mode: ANY, allowedFunctionNames: ["final"]}（3.6.9，见
+	// build.go 的 buildFunctionCallingConfig），不借 Tools.ToolConfig.Mode（工具约束的核对、trailing 等都读那个字段）
 	wrap *wrapInjection
 	// toolContract 为 prepareToolRequest 得出、需要在事件流上核对的工具约束（不需要时为 nil），由 Client.Generate 核对（见 tool_guard.go）
 	toolContract *toolContract

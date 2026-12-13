@@ -27,6 +27,48 @@ type parityChunk struct {
 	finishRaw                   string
 	usage                       [3]int64
 	noRole                      bool
+	// finals 为这一段里另加的函数调用 part（带参数与思考签名，工具包裹的 final 与幽灵调用，第 4 步 at4b），排在上面那个 part 之后；message 为
+	// 结束说明（Playground 为候选 field 4，Build 为 finishMessage），只在带结束原因时写
+	finals  []parityFunc
+	message string
+}
+
+// parityFunc 为一个函数调用 part：name 为函数名，args 为参数 JSON 对象（Playground 按 google.protobuf.Struct 的线格式写），signature 为思考签名，
+// id 为上游给的调用 ID（空为不带）
+type parityFunc struct {
+	name, args, signature, id string
+}
+
+// playgroundPart 渲染成 Playground 的函数调用 part（签名在 part 的 field 15）
+func (call parityFunc) playgroundPart() string {
+	args, err := encodeWireStructJSON(json.RawMessage(call.args))
+	if err != nil {
+		panic(err)
+	}
+	fields := []any{call.name, args}
+	if call.id != "" {
+		fields = append(fields, call.id)
+	}
+	encoded, _ := json.Marshal(fields)
+	part := `[null,null,null,null,null,null,null,null,null,null,` + string(encoded)
+	if call.signature != "" {
+		quoted, _ := json.Marshal(call.signature)
+		part += `,null,null,null,` + string(quoted)
+	}
+	return part + `]`
+}
+
+// buildPart 渲染成 Gemini API 的函数调用 part
+func (call parityFunc) buildPart() map[string]any {
+	function := map[string]any{"name": call.name, "args": json.RawMessage(call.args)}
+	if call.id != "" {
+		function["id"] = call.id
+	}
+	part := map[string]any{"functionCall": function}
+	if call.signature != "" {
+		part["thoughtSignature"] = call.signature
+	}
+	return part
 }
 
 // parityRound 为一次发送的上游响应：end 为结束方式："" 正常收尾；"reset" 读到最后一段之后连接重置（单次调用为响应读到一半）；"drop" 读到最后一段
@@ -123,6 +165,9 @@ func (round parityRound) playground() io.ReadCloser {
 		case chunk.call != "":
 			parts = append(parts, `[null,null,null,null,null,null,null,null,null,null,["`+chunk.call+`"]]`)
 		}
+		for _, call := range chunk.finals {
+			parts = append(parts, call.playgroundPart())
+		}
 		content := "null"
 		if len(parts) > 0 {
 			content = `[[` + strings.Join(parts, ",") + `]`
@@ -140,6 +185,10 @@ func (round parityRound) playground() io.ReadCloser {
 			} else {
 				candidate += `,"` + chunk.finish + `"`
 			}
+		}
+		if chunk.message != "" && (chunk.finishRaw != "" || chunk.finish != "") {
+			quoted, _ := json.Marshal(chunk.message)
+			candidate += `,null,` + string(quoted)
 		}
 		// 帧为 [候选列表, promptFeedback, 用量]：候选列表只有这一个候选
 		frame := `[` + candidate + `]]`
@@ -174,6 +223,9 @@ func (chunk parityChunk) buildChunk() map[string]any {
 	case chunk.call != "":
 		parts = append(parts, map[string]any{"functionCall": map[string]any{"name": chunk.call, "args": map[string]any{}}})
 	}
+	for _, call := range chunk.finals {
+		parts = append(parts, call.buildPart())
+	}
 	if len(parts) > 0 {
 		content := map[string]any{"parts": parts}
 		if !chunk.noRole {
@@ -185,6 +237,9 @@ func (chunk parityChunk) buildChunk() map[string]any {
 		candidate["finishReason"] = json.RawMessage(chunk.finishRaw)
 	} else if chunk.finish != "" {
 		candidate["finishReason"] = chunk.finish
+	}
+	if chunk.message != "" && (chunk.finishRaw != "" || chunk.finish != "") {
+		candidate["finishMessage"] = chunk.message
 	}
 	response := map[string]any{"candidates": []any{candidate}}
 	if chunk.usage != [3]int64{} {
@@ -252,7 +307,7 @@ func (round parityRound) buildUnary() io.ReadCloser {
 			}
 		}
 		if chunk.finish != "" || chunk.finishRaw != "" {
-			merged.finish, merged.finishRaw = chunk.finish, chunk.finishRaw
+			merged.finish, merged.finishRaw, merged.message = chunk.finish, chunk.finishRaw, chunk.message
 		}
 		if chunk.usage != [3]int64{} {
 			merged.usage = chunk.usage
@@ -355,12 +410,14 @@ func parityModel(channel string, extend bool) (Model, GenerationDefaults) {
 	return model, GenerationDefaults{MaxOutputTokens: limit}
 }
 
-// parityRunResult 为一次运行的结果
+// parityRunResult 为一次运行的结果（notes 为 WARN 说明，infos 为 INFO 说明，client 为发送用的 Client：核对包裹暂停记忆）
 type parityRunResult struct {
 	events   []Event
 	calls    []parityCall
 	progress []ContinuationProgress
 	notes    *noteRecorder
+	infos    *infoRecorder
+	client   *Client
 }
 
 // parityRun 在 channel 上发送请求（modify 调整请求），返回事件、假上游收到的请求与续写进度
@@ -383,8 +440,8 @@ func parityRun(t *testing.T, channel string, rounds []parityRound, literal, exte
 	if modify != nil {
 		modify(&request)
 	}
-	notes := &noteRecorder{}
-	ctx := variantContext(ContextWithRegenerationBudget(notes.context(context.Background()), NewRegenerationBudget()))
+	notes, infos := &noteRecorder{}, &infoRecorder{}
+	ctx := variantContext(ContextWithRegenerationBudget(infos.context(notes.context(context.Background())), NewRegenerationBudget()))
 	if channel != "playground" {
 		ctx = ContextWithAccountLease(ctx, &AccountLease{channel: ChannelBuild, account: &Account{ID: longTestAccount}})
 	}
@@ -408,7 +465,7 @@ func parityRun(t *testing.T, channel string, rounds []parityRound, literal, exte
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	return parityRunResult{events: got, calls: calls, progress: slices.Clone(progress), notes: notes}
+	return parityRunResult{events: got, calls: calls, progress: slices.Clone(progress), notes: notes, infos: infos, client: client}
 }
 
 // parityExpect 为一个情形的期望（三个通道相同；build 不为 nil 时 Build 的两个通道按它，unary 不为 nil 时单次调用按它）：stop 不为空时核对最终结果的
@@ -1031,8 +1088,9 @@ func TestBuildRescueCompletedAfterStop(t *testing.T) {
 	})
 }
 
-// TestBuildFullOutputHolds Build 上的 full-（第 4 步 at4a，本步一律不包裹，改用结束标记）：扣住到写完再一次放出，写完之前不放出任何内容事件；
-// 请求的系统指令带结束标记规则、工具里没有 final 声明，写一行“工具包裹 | 不包裹：本次经 Build 通道发送”与“已加结束标记”
+// TestBuildFullOutputHolds Build 上的 full-（第 4 步 at4a 起扣住，at4b 起包裹）：扣住到写完再一次放出，写完之前不放出任何内容事件（第一段 final
+// 还原成正文进了扣住缓冲才暂停首事件计时）；请求声明 final、toolConfig 为 ANY + ["final"]、不加结束标记规则，写一行“工具包裹 | 已启用 | 声明=final”
+// 与“不加结束标记：本请求用工具包裹”
 func TestBuildFullOutputHolds(t *testing.T) {
 	reader, writer := io.Pipe()
 	upstream := &regenUpstream{responses: []func() (*RPCResponse, error){func() (*RPCResponse, error) {
@@ -1045,7 +1103,10 @@ func TestBuildFullOutputHolds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := io.WriteString(writer, "[["+buildPlainItems(buildTextChunk("第一段，"))+","); err != nil {
+	final := func(content string, more bool) string {
+		return buildPlainChunk(fmt.Sprintf(`{"functionCall":{"name":"final","args":{"content":%s,"more":%t}}}`, jsonQuote(content), more), "")
+	}
+	if _, err := io.WriteString(writer, "[["+buildPlainItems(final("第一段，", true))+","); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "扣住开始时暂停首事件计时", func() bool { return clock.pauses.Load() == 1 })
@@ -1054,21 +1115,23 @@ func TestBuildFullOutputHolds(t *testing.T) {
 		t.Fatalf("写完之前不应放出任何事件: %+v", event)
 	case <-time.After(150 * time.Millisecond):
 	}
-	if _, err := io.WriteString(writer, buildPlainItems(buildTextChunk("第二段。\n[[END]]"), buildStopChunk())+"]]"); err != nil {
+	if _, err := io.WriteString(writer, buildPlainItems(final("第二段。", false), buildStopChunk())+"]]"); err != nil {
 		t.Fatal(err)
 	}
 	_ = writer.Close()
 	got := longCollect(t, events)
-	if kinds := fmt.Sprint(rescueKinds(got)); kinds != "[text text usage finish]" || summarizeLong(got).text != "第一段，第二段。" || rescueFinish(got).FinishReason != "stop" {
+	if kinds := fmt.Sprint(rescueKinds(got)); kinds != "[text text usage finish]" || summarizeLong(got).text != "第一段，\n\n第二段。" || rescueFinish(got).FinishReason != "stop" {
 		t.Fatalf("事件 = %s，汇总 = %+v", kinds, summarizeLong(got))
 	}
 	upstream.mu.Lock()
 	body := upstream.bodies[0]
 	upstream.mu.Unlock()
-	if !strings.Contains(body, "Completion marker:") || strings.Contains(body, `\"final\"`) {
-		t.Fatalf("Build 上的 full- 应加结束标记、不包裹：%.600s", body)
+	if strings.Contains(body, "Completion marker:") || !strings.Contains(body, `\"name\":\"final\"`) ||
+		!strings.Contains(body, `\"functionCallingConfig\":{\"allowedFunctionNames\":[\"final\"],\"mode\":\"ANY\"}`) {
+		t.Fatalf("Build 上的 full- 应包裹（ANY + [\"final\"]）、不加结束标记：%.900s", body)
 	}
-	if got := infos.matching("工具包裹"); !slices.Equal(got, []string{wrapSkippedInfo + "本次经 Build 通道发送"}) || len(infos.matching("已加结束标记")) != 1 {
+	if got := infos.matching("工具包裹 | 已启用"); !slices.Equal(got, []string{wrapEnabledInfo}) || len(infos.matching(wrapSkippedInfo)) != 0 ||
+		len(infos.matching("抗截断 | 不加结束标记：本请求用工具包裹")) != 1 {
 		t.Fatalf("日志 = %q / %q", got, infos.matching("结束标记"))
 	}
 }

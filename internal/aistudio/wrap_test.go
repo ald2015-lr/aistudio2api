@@ -404,28 +404,21 @@ func TestWrapSkipReasons(t *testing.T) {
 			}
 		})
 	}
-	// 第 2 条：经 Build 通道发送、模型经 Interaction 通道生成时不包裹（第 4 步之前），同样写一次原因
-	for _, test := range []struct {
-		name               string
-		build, interaction bool
-		reason             string
-	}{
-		{name: "Build", build: true, reason: "本次经 Build 通道发送"},
-		{name: "Interaction", interaction: true, reason: "模型经 Interaction 通道生成"},
-	} {
+	// 第 2 条：模型经 Interaction 通道生成时不包裹，同样写一次原因（经 Build 发送自第 4 步 at4b 起照常包裹，见 wrap_build_test.go）
+	{
 		infos := &infoRecorder{}
 		ctx := infos.context(context.Background())
 		request := wrapRequest(model.ID)
 		plan, _ := newContinuationPlan(request, defaults, model.ID)
 		same := NewSameCauseGuard()
 		for range 2 {
-			got := applyWrapDecision(ctx, request, modelEntry{model: model, defaults: defaults}, plan, "", test.build, test.interaction, same, time.Time{})
+			got := applyWrapDecision(ctx, request, modelEntry{model: model, defaults: defaults}, plan, "", true, same, time.Time{})
 			if got.wrap != nil || hasFinal(got) {
-				t.Fatalf("%s：不应包裹", test.name)
+				t.Fatal("Interaction：不应包裹")
 			}
 		}
-		if got := infos.matching(wrapSkippedInfo); !reflect.DeepEqual(got, []string{wrapSkippedInfo + test.reason}) {
-			t.Fatalf("%s：原因 = %q", test.name, got)
+		if got := infos.matching(wrapSkippedInfo); !reflect.DeepEqual(got, []string{wrapSkippedInfo + "模型经 Interaction 通道生成"}) {
+			t.Fatalf("Interaction：原因 = %q", got)
 		}
 	}
 	// 满足全部条件：包裹，写“已启用”，请求标志补上 wrap（插在 full 之后）

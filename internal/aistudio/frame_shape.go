@@ -13,7 +13,8 @@ import (
 // 写日志与中断记录的 shape 标志，行为不变；记下的只有字段有无、片段数与正文字节数，不含内容。
 //
 // 第 4 步起 Build 通道（Gemini API 的 JSON chunk，见 build.go 的 BuildStreamDecoder）同样比较：本轮最后一个带内容的 chunk 与本轮前面带内容的 chunk
-// 比 content.role、usageMetadata 与 finishReason 的有无（chunk 没有生成标记，摘要里不写这一项）
+// 比 content.role、usageMetadata 与 finishReason 的有无（chunk 没有生成标记，摘要里不写这一项）。工具包裹的这一轮（两个通道相同，Build 自 at4b 起）
+// 带 final 调用的帧或 chunk 也算带内容
 
 // frameShape 为一个带内容的帧的形态
 type frameShape struct {

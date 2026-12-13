@@ -73,7 +73,7 @@ func EncodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefa
 	if serverSide {
 		toolConfig["includeServerSideToolInvocations"] = true
 	}
-	if calling := buildFunctionCallingConfig(request.Tools); calling != nil {
+	if calling := buildFunctionCallingConfig(request.Tools, request.wrap != nil); calling != nil {
 		toolConfig["functionCallingConfig"] = calling
 	}
 	if len(toolConfig) > 0 {
@@ -561,6 +561,9 @@ type BuildStreamDecoder struct {
 	betweenBreak *streamBreak
 	// lenientFinish 为续写循环里的解码（见 buildRoundWire.newDecoder）：finishReason 不是字符串时不按协议错误中止（见 lenientFinishResponse）
 	lenientFinish bool
+	// wrapCalls 为这一轮发出的请求用了 full- 的工具包裹（见 wrap.go，续写循环按 roundSetup 设置）：带 final 调用的 chunk 也算带内容、记形态
+	// （docs/anti-truncation.md 3.4 第 21 行，与 Playground 的 FrameDecoder.wrapCalls 相同），字节数按参数计
+	wrapCalls bool
 }
 
 // tol 返回本解码器的容错记录
@@ -643,12 +646,18 @@ func (d *BuildStreamDecoder) decodeChunk(raw []byte) ([]Event, error) {
 			events = append(events, partEvents...)
 		}
 	}
-	if textBytes := visibleTextBytes(events); textBytes > 0 {
+	plain := visibleTextBytes(events)
+	textBytes := plain
+	if d.wrapCalls {
+		// 工具包裹的这一轮：带 final 调用的 chunk 也算带内容（ANY 模式下模型只输出函数调用，本轮带内容的 chunk 通常全是 final 调用），字节数按参数计
+		textBytes += wrapCallBytes(events)
+	}
+	if textBytes > 0 {
 		// 带正文的 chunk 记下形态（content.role、usageMetadata、finishReason 的有无，片段数与正文字节数，不含内容），抗截断范围内据此判断本轮最后一个
 		// 带内容的 chunk 形态是否异常（判定表第 21 行，见 frame_shape.go）
 		d.shape.chunks = true
 		d.shape.observe(frameShape{
-			role: role, usage: response.UsageMetadata != nil, finish: hasFinish, parts: parts, textBytes: textBytes, plain: textBytes,
+			role: role, usage: response.UsageMetadata != nil, finish: hasFinish, parts: parts, textBytes: textBytes, plain: plain,
 		})
 	}
 	if metadata := response.UsageMetadata; metadata != nil && len(events) > 0 {
@@ -1113,11 +1122,16 @@ func buildProxyResponseBody(raw json.RawMessage, path string) ([]byte, error) {
 }
 
 // buildFunctionCallingConfig 把工具选择写成 Gemini API 原生的 functionCallingConfig：必须调用为 ANY，
-// 指定函数写入 allowedFunctionNames；validated 或任一函数要求 strict 时为 VALIDATED。默认 auto 时不发送
-func buildFunctionCallingConfig(tools Tools) map[string]any {
+// 指定函数写入 allowedFunctionNames；validated 或任一函数要求 strict 时为 VALIDATED。默认 auto 时不发送。
+// wrapped 为这次发送用了 full- 的工具包裹（GenerateRequest.wrap，docs/anti-truncation.md 3.6.9）：一律写 {mode: ANY, allowedFunctionNames: ["final"]}，
+// 模型只能输出 final 调用（适用条件保证这时客户端没有函数声明、tool_choice 不是 none、没有 Google 内置工具）；客户端的 ToolConfig 不改
+func buildFunctionCallingConfig(tools Tools, wrapped bool) map[string]any {
 	mode := tools.ToolConfig.Mode
 	if len(tools.Functions) == 0 || mode == "none" {
 		return nil
+	}
+	if wrapped {
+		return map[string]any{"mode": "ANY", "allowedFunctionNames": []string{wrapFunctionName}}
 	}
 	strict := slices.ContainsFunc(tools.Functions, func(declaration FunctionDeclaration) bool { return declaration.Strict })
 	calling := map[string]any{}
@@ -1218,7 +1232,9 @@ func (c *Client) sendBuildRequest(ctx context.Context, request GenerateRequest, 
 }
 
 // buildRoundWire 为 Build 通道续写各轮的编码、发送与解码（见 continuation.go 的 roundWire）：救援轮与延长轮按 Gemini API 格式编码（contents 末尾
-// 追加模型轮与续写提示，签名照 Build 现有规则；safetySettings、tools、toolConfig 由同一个请求编出，与第一轮逐字节相同），单次调用模型整段一次返回
+// 追加模型轮与续写提示，签名照 Build 现有规则；safetySettings、tools、toolConfig 由同一个请求编出，与第一轮逐字节相同），单次调用模型整段一次返回。
+// 工具包裹的回执续接（见 wrap.go 的 wrapRun.roundRequest）同样经 EncodeBuildGenerateRequest：批次写成 role=model 的 functionCall 与 role=user 的
+// functionResponse，toolConfig 照第一轮写 ANY + ["final"]；降级之后的各轮没有 wrap，tools 与 toolConfig 回到客户端原始请求的写法
 type buildRoundWire struct {
 	client *Client
 	entry  modelEntry
@@ -1233,9 +1249,11 @@ func (wire *buildRoundWire) send(ctx context.Context, request GenerateRequest) (
 	return wire.client.sendBuildRequest(ctx, request, wire.entry)
 }
 
-func (wire *buildRoundWire) newDecoder(ctx context.Context, _ roundSetup) roundDecoder {
-	// Build 没有官网续写（计划不建，见 newContinuationPlanFor）；完成 chunk stop 之后的流尾错误一律记下，由续写循环按判定表第 15 行处理
-	return &buildRoundDecoder{BuildStreamDecoder: &BuildStreamDecoder{tolerance: decodeToleranceFrom(ctx), lenientFinish: true}, unary: wire.unary}
+func (wire *buildRoundWire) newDecoder(ctx context.Context, setup roundSetup) roundDecoder {
+	// Build 没有官网续写（计划不建，见 newContinuationPlanFor）；完成 chunk stop 之后的流尾错误一律记下，由续写循环按判定表第 15 行处理。
+	// 这一轮发出的请求用了工具包裹时带 final 调用的 chunk 也记形态（第 4 步 at4b，与 Playground 相同）
+	decoder := &BuildStreamDecoder{tolerance: decodeToleranceFrom(ctx), lenientFinish: true, wrapCalls: setup.wrapCalls}
+	return &buildRoundDecoder{BuildStreamDecoder: decoder, unary: wire.unary}
 }
 
 // buildRoundDecoder 为 Build 通道续写循环里一轮的解码（见 continuation.go 的 roundDecoder）：unary 为单次代理调用

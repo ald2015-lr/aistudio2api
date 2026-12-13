@@ -222,7 +222,8 @@ func buildBreakRequest(prefix string) GenerateRequest {
 // TestBuildCompletedBreakGenerate 经 Client.Generate 走 Build 通道（流式与单次调用；普通请求与 long-、full- 各一）：完成 chunk stop 之后两块之间
 // 干净结束（EOF）、读流出错、流尾读到一半出错、单次调用读完响应后出错：只发送 1 次、不续写、不重发，交给下游的事件与正常结束逐事件相同（full-
 // 一次放出），写一行 WARN（续写循环里另带“续写轮次=1”）；流尾 5xx、429：结束事件照常是 stop，流尾错误挂在 CompletedTrailer 上（生成服务据此写 WARN、
-// 照流内错误处理账号状态，429 写冷却），没有错误事件。long-、full- 的回复照指令带结束标记（结尾的标记删掉，不发核对轮）
+// 照流内错误处理账号状态，429 写冷却），没有错误事件。long- 的回复照指令带结束标记（结尾的标记删掉，不发核对轮）；full- 自第 4 步 at4b 起在 Build
+// 上同样包裹（ANY + ["final"]），回复为一个 more=false 的 final 调用（还原成正文，按写完了结束）
 func TestBuildCompletedBreakGenerate(t *testing.T) {
 	for _, prefix := range []string{"", "long-", "full-"} {
 		text := "完整的回答。"
@@ -230,8 +231,13 @@ func TestBuildCompletedBreakGenerate(t *testing.T) {
 			// 加了结束标记规则的请求：听话的模型在结尾写 [[END]]
 			text += "\n[[END]]"
 		}
-		items := buildPlainItems(buildTextChunk(text), buildStopChunk())
-		unaryBody := buildPlainUnary(buildPlainChunk(`{"text":`+jsonQuote(text)+`}`, "STOP"))
+		part := `{"text":` + jsonQuote(text) + `}`
+		if prefix == "full-" {
+			// 包裹的 full-：模型只能输出 final 调用
+			part = `{"functionCall":{"name":"final","args":{"content":"完整的回答。","more":false}}}`
+		}
+		items := buildPlainItems(buildPlainChunk(part, ""), buildStopChunk())
+		unaryBody := buildPlainUnary(buildPlainChunk(part, "STOP"))
 		round := ""
 		if prefix != "" {
 			round = " | 续写轮次=1"

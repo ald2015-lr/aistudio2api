@@ -12,16 +12,24 @@ import (
 	"unicode/utf8"
 )
 
-// full- 的工具包裹（docs/anti-truncation.md 3.6）：full- 请求在 Playground 上额外声明一个内部函数 final(content, more)，并在系统指令末尾写明
-// 整篇回复在这一轮里按顺序拆成多次 final 调用连续发出（通常每次一个自然段，只在自然段之间分段），只有完成整篇的那一次 more=false。网关在每一轮的
+// full- 的工具包裹（docs/anti-truncation.md 3.6）：full- 请求在 Playground 与 Build 上额外声明一个内部函数 final(content, more)，并在系统指令末尾
+// 写明整篇回复在这一轮里按顺序拆成多次 final 调用连续发出（通常每次一个自然段，只在自然段之间分段），只有完成整篇的那一次 more=false。网关在每一轮的
 // 解码回调里把 final 还原成正文，客户端只看到普通文字；more=true 而上游已正常结束就是“看似写完、其实没写完”，直接续写，不用核对（本轮只交出一段
 // 就停的“发一段就停”例外，见 judgeWrap）。包裹时不加结束标记 [[END]]，more 就是结束记号。
 //
 // 适用条件（wrapEligible，3.6.2 的 12 条）：带 full-、包裹开着（第 8 步之前恒开，内部参数 AntiTruncationOptions.WrapDisabled 可关）、本次经
-// Playground 发送（经 Build 时不包裹，Build 上的包裹 ANY + ["final"] 在第 4 步 at4b 再做；at4a 起 Build 上的 full- 改用结束标记）、模型目录有 function_declarations 能力且建得起续写计划、客户端没有函数声明且 tool_choice 不是
-// none、没有 Google 内置工具、不是结构化输出、纯文本、历史里没有函数调用或函数结果、历史不以模型轮结尾、不是官网续写计划、本请求还没有降级、
-// 本模型（按通道）没有因连续 3 次“发一段就停”暂停包裹（进程内记忆，见 wrap_pause.go）。
+// Playground 或 Build 发送（第 4 步 at4b 起 Build 也包裹，3.6.9；模型经 Interaction 通道生成时不包裹）、模型目录有 function_declarations 能力且建得起
+// 续写计划、客户端没有函数声明且 tool_choice 不是 none、没有 Google 内置工具（Build 上同样不包裹，不会写出 ANY + googleSearch）、不是结构化输出、
+// 纯文本、历史里没有函数调用或函数结果、历史不以模型轮结尾、不是官网续写计划、本请求还没有降级、本模型（按通道）没有因连续 3 次“发一段就停”暂停
+// 包裹（进程内记忆，见 wrap_pause.go）。
 // 不满足时照常加结束标记（第一层）并写一次 `工具包裹 | 不包裹：<原因>`，满足时写 `工具包裹 | 已启用 | 声明=final`。
+//
+// Build 上的包裹（3.6.9）：注入、拆包、判定、回执续接、拼接去重与降级都与 Playground 相同（续写循环两个通道共用，见 continuation.go 的 roundWire）；
+// 不同的只有编码：Build 能真正强制，EncodeBuildGenerateRequest 见到 GenerateRequest.wrap 时写 toolConfig.functionCallingConfig =
+// {mode: ANY, allowedFunctionNames: ["final"]}（见 build.go 的 buildFunctionCallingConfig；不借 ToolConfig.Mode = "required"，那个字段工具约束的核对也读），
+// final 声明照 Build 现有规则写进 functionDeclarations（parametersJsonSchema），回执续接的批次按 Gemini API 的 functionCall 与 functionResponse 写出
+// （工具结果轮为 role=user，没有签名的调用照 Build 现有规则补跳过值）；降级之后 GenerateRequest.wrap 为空，ANY + ["final"] 随 final 声明一起去掉，
+// tools 与 toolConfig 回到客户端原始请求的写法。函数参数在 Build 的流式与单次调用里同样整段到达，拆包不变。
 //
 // 注入（applyWrap）：在通过适用条件后、本次 Generate 发送之前加在 source 上（重新生成与改回补用户消息经 rebuild 照原样重建，不重复叠加）：
 // final 声明追加到 Tools.Functions（ToolConfig.Mode 留空，即自动），交付规则接在客户端系统提示之后（换行连接，与 joinToolHints 的写法相同，
@@ -205,10 +213,11 @@ func wrapFinalName(name string) bool {
 }
 
 // wrapEligible 判断这次发送能不能包裹（docs/anti-truncation.md 3.6.2 的 12 条）：wanted 为请求带 full-（在包裹的范围内）；reason 为不包裹的原因
-// （wanted 为真而 reason 为空即包裹，按下表的先后取第一条不满足的）。plan、planSkip 为续写计划与建不出时的原因；build、interaction 为本次经 Build 通道发送、模型经 Interaction 通道生成；degraded 为
-// 本请求已经降级为不包裹；paused 为本模型（按通道）因连续 3 次“发一段就停”暂停包裹到的时刻（零值为没有暂停，见 wrap_pause.go）
+// （wanted 为真而 reason 为空即包裹，按下表的先后取第一条不满足的）。plan、planSkip 为续写计划与建不出时的原因；interaction 为模型经 Interaction
+// 通道生成（经 Playground 与 Build 发送都能包裹，第 4 步 at4b 起）；degraded 为本请求已经降级为不包裹；paused 为本模型（按通道）因连续 3 次“发一段
+// 就停”暂停包裹到的时刻（零值为没有暂停，见 wrap_pause.go；Generate 按这次发送的通道查记忆）
 func wrapEligible(
-	request GenerateRequest, model Model, defaults GenerationDefaults, plan *longOutputPlan, planSkip string, build, interaction, degraded bool,
+	request GenerateRequest, model Model, defaults GenerationDefaults, plan *longOutputPlan, planSkip string, interaction, degraded bool,
 	paused time.Time,
 ) (reason string, wanted bool) {
 	if !request.FullOutput {
@@ -225,9 +234,6 @@ func wrapEligible(
 		return "FULL_OUTPUT_WRAP 已关闭", true
 	case degraded:
 		return "本请求已降级为不包裹", true
-	case build:
-		// 第 4 步 at4b 给 Build 加包裹（ANY + ["final"]）之前，Build 上不包裹：at4a 起 Build 已挂续写计划，full- 改用结束标记
-		return "本次经 Build 通道发送", true
 	case interaction:
 		return "模型经 Interaction 通道生成", true
 	case nonText:
@@ -242,6 +248,7 @@ func wrapEligible(
 	case len(tools.Functions) > 0:
 		return "客户端带了函数声明", true
 	case len(tools.Google) > 0 || tools.GoogleSearch != nil:
+		// Build 上同样不包裹：ANY + googleSearch 这种组合没有证据（docs/anti-truncation.md 3.6.9）
 		return "带 Google 内置工具", true
 	case plan.structured:
 		return "结构化输出", true
@@ -258,13 +265,13 @@ func wrapEligible(
 }
 
 // applyWrapDecision 按 wrapEligible 决定这次发送包不包裹：包裹时加上 final 声明与交付规则、写“已启用”、请求标志补上 wrap；范围内不包裹时写原因。
-// 两种日志每请求各最多一行（记在请求的同因护栏上，换号与改用其他模型的各次尝试共用）。范围外的请求原样返回、不写日志。paused 为本模型（按通道）
-// 暂停包裹到的时刻（见 wrap_pause.go）
+// 两种日志每请求各最多一行（记在请求的同因护栏上，换号与改用其他模型的各次尝试共用）。范围外的请求原样返回、不写日志。paused 为本模型（按这次
+// 发送的通道）暂停包裹到的时刻（见 wrap_pause.go）
 func applyWrapDecision(
-	ctx context.Context, request GenerateRequest, entry modelEntry, plan *longOutputPlan, planSkip string, build, interaction bool, same *SameCauseGuard,
+	ctx context.Context, request GenerateRequest, entry modelEntry, plan *longOutputPlan, planSkip string, interaction bool, same *SameCauseGuard,
 	paused time.Time,
 ) GenerateRequest {
-	reason, wanted := wrapEligible(request, entry.model, entry.defaults, plan, planSkip, build, interaction, same.wrapDegradedBefore(), paused)
+	reason, wanted := wrapEligible(request, entry.model, entry.defaults, plan, planSkip, interaction, same.wrapDegradedBefore(), paused)
 	if !wanted {
 		return request
 	}

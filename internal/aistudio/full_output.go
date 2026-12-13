@@ -28,7 +28,7 @@ import (
 //     明确拦截、策略提示帧嫌疑与 MALFORMED_RESPONSE 第二次出现在续写循环里已以结束事件收尾，不经过这里。
 //   - 扣住期间本服务的期限到期只结束第一轮：建出续写计划时由 decodeRounds 登记这一轮的结束函数，建不出时由 Generate 登记（fullHeldRound），
 //     结束后照上面的错误出口收尾，不结束整个请求、不丢扣住的内容（docs/anti-truncation.md 3.7.5 第 2 条）。
-//   - 经 Playground 与 Build 发送时扣住（第 4 步起 Build 也挂续写计划；Build 上的 full- 本步一律不包裹、加结束标记），Interaction 通道不扣住。
+//   - 经 Playground 与 Build 发送时扣住（第 4 步起 Build 也挂续写计划，at4b 起 Build 上同样能包裹就包裹），Interaction 通道不扣住。
 //     客户端要求流式时 api 层照常先扣住响应头（最多 50 秒），之后按各格式发心跳，写出函数不用改（3.7.2）；Interactions 入口的 full- 流式请求
 //     已在协议层退回边写边发。
 
