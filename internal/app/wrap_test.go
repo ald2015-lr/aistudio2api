@@ -100,7 +100,8 @@ func TestWrapProtocolsEndToEnd(t *testing.T) {
 		}
 		t.Run(endpoint.name, func(t *testing.T) {
 			upstream := &longRuntimeUpstream{streams: []string{
-				wrapFinalStream(1, "", chunk("第一段，", true)),
+				// 第一轮跟一个空串的 final（more=true）：有效 final 2 个，按 W5 回执续接（恰好 1 个而 more=true 是“发一段就停”，at3c 起立即降级）
+				wrapFinalStream(1, "", chunk("第一段，", true), chunk("", true)),
 				wrapFinalStream(1, "", chunk("第二段写完。", false)),
 			}}
 			service := wrapProtocolService(t, upstream)

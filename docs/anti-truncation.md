@@ -230,7 +230,7 @@ v1 比较了三种做法：A 结束标记 + 自动续写；B 工具包裹 + 伪�
 - **B 的弱点都由“分段 + 续写”补上**：
   - 函数参数整段到达（Gemini API 不支持流式函数参数；trailing.go 注释；探针 3），没到达的那段整段丢 → 分段，每次最多丢一段，丢了就续写。
   - 写到上限时被切断的调用整段丢（ken050210 在上限 300 时实测只剩思考与 MAX_TOKENS）→ 同上。
-  - 长参数更容易 `MALFORMED_FUNCTION_CALL`（js-genai #1619）→ 每段 300–600 字；出现了续写 1 轮，同因再现就降级为不包裹。
+  - 长参数更容易 `MALFORMED_FUNCTION_CALL`（js-genai #1619）→ 分段交付（通常每次一个自然段，12-13 起不再给字数建议）；出现了续写 1 轮，同因再现就降级为不包裹。
   - 不能真流式 → 只用在本来就一次性交付的 `full-`；`long-` 不包裹。
 - **B 只用在能用的请求上**：客户端带函数、带 Google 内置工具、官网续写计划、结构化输出等情形不包裹，退回 C（3.6.2，1.2 第 2 条）。
 
@@ -551,7 +551,7 @@ Completion marker: when your entire reply is finished, end it with [[END]] on it
 
 #### 3.6.1 做法与目的
 
-`full-` 请求在 Playground 上额外声明一个内部函数 `final(content, more)`，并在系统指令末尾写明：整篇回复按顺序拆成多次 `final` 调用发出，每次约 1～2 段；除最后一次外 `more` 都是 true，只有整篇写完的那一次是 false。网关在每一轮的解码里把 `final` 还原成正文，客户端只看到普通文字。
+`full-` 请求在 Playground 上额外声明一个内部函数 `final(content, more)`，并在系统指令末尾写明：整篇回复在这一轮里按顺序拆成多次 `final` 调用连续发出、不用等回执，通常每次一个自然段（只在自然段之间分段，一个自然段不管多长都放在同一次里，很长的代码块可以在行与行之间分开）；除最后一次外 `more` 都是 true，只有整篇写完的那一次是 false。网关在每一轮的解码里把 `final` 还原成正文，客户端只看到普通文字。
 
 - `more=false`：写完了。
 - `more=true` 而上游已经正常结束：就是“看似写完、其实没写完”，直接续写，不用核对。
@@ -585,8 +585,9 @@ Completion marker: when your entire reply is finished, end it with [[END]] on it
 | 9 | 历史不以模型轮结尾（客户端“继续”、预填充） | 模型会直接往下写正文，与“走 `final`”冲突 |
 | 10 | 续写计划不是官网续写（能力码 91） | 一个调用跨 32768 token 分段边界会怎样没有证据（1.2 第 2 条） |
 | 11 | 本请求里还没有降级（3.6.8） | — |
+| 12 | 本模型（目录模型 ID + 通道）没有因连续 3 次“发一段就停”暂停包裹（进程内记忆，3.6.8） | 所有者 12-13 拍板 |
 
-不满足时，这个 `full-` 请求照常走第一层加结束标记 `[[END]]`，请求日志写一行 `工具包裹 | 不包裹：<原因>`，只写一次。
+不满足时，这个 `full-` 请求照常走第一层加结束标记 `[[END]]`，请求日志写一行 `工具包裹 | 不包裹：<原因>`，只写一次（第 12 条的原因为 `本模型近期连续 3 次发一段就停，暂停包裹至 HH:MM`，HH:MM 为恢复包裹的时刻）。第 12 条排在最后：其他条件不满足时写其他原因。
 
 #### 3.6.3 注入的内容（逐字）
 
@@ -601,7 +602,7 @@ Completion marker: when your entire reply is finished, end it with [[END]] on it
   "parameters": {
     "type": "object",
     "properties": {
-      "content": {"type": "string", "description": "The next chunk of the reply, exactly as the user should see it (keep Markdown, code and line breaks). About 1-2 paragraphs (roughly 300-600 characters). Do not split inside a sentence, table row or code line."},
+      "content": {"type": "string", "description": "The next chunk of the reply, exactly as the user should see it (keep Markdown, code and line breaks). Usually one paragraph. Split only at a paragraph break (blank line); never inside a paragraph, sentence, list or table. A very long code block may be split between lines. A long paragraph stays in one chunk whatever its length."},
       "more": {"type": "boolean", "description": "true if more chunks of this reply follow in further final calls; false only on the chunk that completes the entire reply."}
     },
     "required": ["content", "more"]
@@ -609,7 +610,7 @@ Completion marker: when your entire reply is finished, end it with [[END]] on it
 }
 ```
 
-中文意思：把回复的下一段交给用户；这是单向输出，不做任何操作，只返回一张回执；整篇回复在这一轮里按阅读顺序连续发出若干次 `final`，只有完成整篇的那一段 `more=false`。`content` 是回复的下一段，原样给用户看（保留 Markdown、代码、换行），约 1～2 段（300～600 字），不要在句子、表格行或代码行中间断开；`more` 在后面还有段落时为 true。
+中文意思：把回复的下一段交给用户；这是单向输出，不做任何操作，只返回一张回执；整篇回复在这一轮里按阅读顺序连续发出若干次 `final`，只有完成整篇的那一段 `more=false`。`content` 是回复的下一段，原样给用户看（保留 Markdown、代码、换行），通常一个自然段，只在自然段之间（空行处）分段，不要在自然段、句子、列表或表格中间分段，很长的代码块可以在行与行之间分开，一个自然段不管多长都放在同一段里；`more` 在后面还有段落时为 true。
 
 函数名固定为 `final`：与原项目一致；名字固定才能命中上游的隐式缓存；客户端带了函数声明时本来就不包裹，不会撞名。Playground 编码已由探针 1 验证（OBJECT=6、STRING=1、BOOLEAN=4，两项必填；只声明 `final` 时根数组 11 项，不出现根 field 14）。
 
@@ -619,11 +620,12 @@ Completion marker: when your entire reply is finished, end it with [[END]] on it
 [Reply delivery]
 Deliver 100% of your user-facing reply through the `final` function. Do not write reply text outside `final` calls.
 `final` only carries text to the user. It performs no action and returns only a delivery receipt.
-Split the reply into consecutive `final` calls in this same turn, in reading order, about 1-2 paragraphs (roughly 300-600 characters) per call. Do not split inside a sentence, table row or code line.
+Split the reply into consecutive `final` calls in this same turn, in reading order, usually one paragraph per call. Split only at a paragraph break (blank line); never inside a paragraph, sentence, list or table. A very long code block may be split between lines. A long paragraph stays in one call whatever its length.
+Emit all calls in this turn without waiting for the receipts.
 Set `more: true` on every call except the last. Set `more: false` only on the call that completes the entire reply.
 Write the reply exactly as you would without this rule: same content, language, formatting and length. This delivery format does not change the task.
 No other tools are available. Never call or invent any function other than `final`.
-【回复交付】全部回复正文都通过 `final` 函数按顺序分段发出（每次约 1～2 段、300～600 字），不要在 `final` 之外直接写正文；不要在句子、表格行或代码行中间分段。除最后一次外 `more` 都设为 true，只有整篇回复完全写完的那一次设为 false。这只是交付方式，回复的内容、语言、格式和长度与平时完全一样。除 `final` 外没有其他工具，不要调用或编造其他函数。
+【回复交付】全部回复正文都通过 `final` 函数在这一轮里按顺序连续分段发出，不用等回执；通常每次一个自然段，只在自然段之间（空行处）分段，不要在自然段、句子、列表或表格中间分段，很长的代码块可以在行与行之间分开，一个自然段不管多长都放在同一次里；不要在 `final` 之外直接写正文。除最后一次外 `more` 都设为 true，只有整篇回复完全写完的那一次设为 false。这只是交付方式，回复的内容、语言、格式和长度与平时完全一样。除 `final` 外没有其他工具，不要调用或编造其他函数。
 ```
 
 英文部分的意思与最后一段中文相同；中文部分防止长篇中文设定把英文规则淹没。最后一句“没有其他工具”可能也减少“没开工具却要求联网”时去调不存在的搜索工具（2.4），没有证据，要实测。
@@ -664,7 +666,7 @@ api 层五种格式都不用改：客户端看不到任何 `final`，不会出�
 | W2 | M=false（stop 或其他非拦截原因） | 写完了，按 `stop` 结束。最后一个调用之后又来一段 `more=true`：以最后一个为准。本轮有策略提示帧嫌疑时按 W1（`policy_frame`），不按 `stop` |
 | W3 | `max_tokens`（被切断的那段已整段丢失） | 写到单轮上限、总上限未到：延长轮（第 8 行）；写满总上限：如实 `length`。本轮有策略提示帧嫌疑时按 W1，不发延长轮 |
 | W4 | 流中断、没有完成帧、流尾 5xx（504 除外）、浏览器无回应、上游静默 90 秒 | 续写（第 10、11、13 行）。504 不续写（第 12 行） |
-| W5 | `stop`，M=true | **直接续写**，不发核对轮，占救援轮数，触发码 `more`。这就是包裹要抓的“看似写完其实没写完” |
+| W5 | `stop`，M=true | **直接续写**，不发核对轮，占救援轮数，触发码 `more`。这就是包裹要抓的“看似写完其实没写完”。**例外“发一段就停”**（所有者 12-13 拍板）：本轮有效 `final` 恰好 1 个（C=1）且 M=true、G=0（幽灵调用与参数不符照 W8）、不是 W1 时，不发回执续接，本请求立即**降级**为不包裹再续写 1 轮（3.6.8），见表下说明；C≥2 的 W5 照常回执续接 |
 | W6 | `stop`，C=0，B>0（绕过：模型直接写了文字） | 本请求还没核对过：发 1 次核对轮（第 13 条，与标记核对共用）。核对过的情形（包括核对轮仍是绕过）：按 `stop` 结束，不降级、不再发送（所有者第 13 条：每请求最多核对 1 次） |
 | W7 | `stop`，C≥1，M 未表态 | 同 W6 |
 | W8 | `malformed_function_call`、`unexpected_tool_call`、幽灵调用、参数不符 | 续写 1 轮，继续指令里加“没有其他工具”（3.6.6）；第 2 次出现：不按 3.14.2 停，**降级**为不包裹并再续写 1 轮（3.6.8；第 2 次整段丢失、V 为空也照样降级，不被“无进展”“同一位置反复断”护栏拦下）；降级后同因再现才按 3.14.2 停（共 2 轮，都占 5 轮，与第 7 行的例外一致） |
@@ -674,6 +676,8 @@ api 层五种格式都不用改：客户端看不到任何 `final`，不会出�
 | W12 | 429、401 | 换号接着写（第 14a 行）；包裹状态（已收到的调用、轮数、合并用量）放进“续写状态”一起交出；续接历史里的签名换号后一律改为不带，编码时补跳过值 |
 
 W4、W9、W12 在 S=0（只交出了思考、还没有有效 `final`）时按 3.4 表前的规则改为不带模型轮的重发。
+
+**“发一段就停”**（W5 的例外，所有者 12-13 拍板）：模型交出一段、`more=true` 就以 `stop` 结束，疑似在等回执（分段在同一轮里完成，正常不多花请求；这种停法每段都要多一轮回执续接，回执续接后会不会仍一段一停没有实测，第 6 节）。认定条件：包裹轮以 `stop` 结束、本轮有效 `final` 恰好 1 个且 `more=true`；本轮没有幽灵调用、参数不符（照 W8）、绕过正文（C=0 才算绕过，照 W6；有效 `final` 之外的开场白是通道冲突，不影响认定）、策略提示帧嫌疑与明确拦截（照 W1）；完成帧 `stop` 之后流尾报错（第 15 行）时照 W5 体面结束、不在刚报错的账号上再发，不算“发一段就停”。认定后不发回执，本请求立即降级为不包裹（走 3.6.8 的降级轮：合并成一条纯文本模型轮、去掉 `final` 声明与交付规则、tools 与客户端原始请求逐字节相同、加 `[[END]]` 指令、用户轮用 3.8.2 的续写提示），日志写 `工具包裹 | 降级：发一段就停（疑似在等回执）`（WARN），触发码仍为 `more`，recovery 加标志 `wrap_degraded`、`one_chunk`。这一轮占救援轮数，降级轮之后按不包裹的 `full-` 规则（结束标记、标记核对、续写）继续，最多因此多 1 次请求。同时计入进程内的包裹暂停记忆（3.6.8）。
 
 #### 3.6.6 续写请求（回执续接）
 
@@ -705,15 +709,16 @@ W4、W9、W12 在 S=0（只交出了思考、还没有有效 `final`）时按 3.
 
 - 段与段之间：上一段以换行结尾或下一段以换行开头时直接拼；否则在代码块栅栏外补 `\n\n`，在栅栏内（已累计正文里 ```` ``` ```` 出现奇数次）只补一个 `\n`。跨轮的第一段同样适用。
 - 接缝去重：救援轮的第一段与已累计正文的末尾，用现有接缝处理比对（`seamGuard`，窗口 1024 字节，至少重叠 20 字节才算重复，continuation.go:54-58、381 起）。新的一段与已送达的某一段完全相同时直接丢弃，记日志。
+- “发一段就停”的降级轮（3.6.8，at3c）：已累计正文都是包裹交出的整段（有效 `final` 或绕过的正文），结尾正是段的边界；降级轮是纯文本续写，开头先照 3.9 的规则 1–4 处理，都没命中、放行的正文开头没有空白时，照上面的段间分隔补 `\n\n`（栅栏内补 `\n`），不按 3.9 规则 5 补空格，与同样两段走 W5 回执续接时交出的正文相同（不会把两段粘成一段，英文也不会连空格都没有）。降级轮自己先写了换行、开头是空格（接着同一段写）时不另补。请求日志照 3.17 第 4 条写 `规则=段间分隔 | 补上=2 字节`（栅栏内为 1 字节）。W8 第 2 次的降级轮仍照 3.9 规则 1–5（at3b 行为不变，见第 6 节第 26 条）。
 - 没有进展：救援轮去重以后没有新段落就停（3.4 护栏）；例外是核对轮回了 `content=""`、`more=false`，算核对通过。
 
 #### 3.6.8 降级、轮数与静默
 
 - **轮数**：包裹的续写轮、核对轮、思考耗尽重发都占 5 轮救援，与第一层共用一个计数；写到单轮上限的延长轮不占（3.4 第 8 行）。
-- **降级**（本请求后面不再包裹），任一条触发：W8 第 2 次；包裹轮因静默被判断流连续第 2 次。第 2 次绕过（核对轮仍是绕过）不降级，按 W6 以 `stop` 结束（核对次数已用完，所有者第 13 条）。优先级：这两种“第 2 次”都不按 3.14.2 结束，而是降级并再发 1 轮（占救援轮数；用哪种提示见下）；降级后同样的原因再出现，才按 3.14.2 停。v1 写的“同因连续 2 次、都没有新段落才降级”“连续 2 轮绕过”永远走不到（第一次绕过就发核对轮，核对过了原本按 `stop` 结束；W8 第 2 次原本按 3.14.2 停），已按此改写。降级后的下一轮：把所有回执批次和文字轮合并成一条纯文本模型轮（内容是已累计的正文），去掉 `final` 声明（免得历史里有调用、声明里却没有这个函数），并加 `[[END]]` 指令（3.5.1 第 3 条）；用户轮的提示用 3.8.2 的续写提示（两种降级原因都是上游信号表明没写完）。日志写 `工具包裹 | 降级：<原因>`。
-- **降级与护栏的先后**：这两种“第 2 次”只放行这一次降级轮，优先于 3.4 护栏的“无进展”（W8 第 2 次常常整段丢失、只有坏调用或幽灵调用，V 为空）与“同一位置反复断”（新增不到 64 字节又同因）；救援轮数、剩余输出额度、剩余总时长、从头重写、换号次数、过载这几条护栏照常优先。放行的只是“第 2 次”那一轮之后的这一次发送；降级轮本身的结果与之后各轮，这两条护栏照常生效。
-- **进程级“包裹失败记忆”**（同一模型 10 分钟内降级 3 次以上就暂停包裹 30 分钟）：第二期再做，先看数据。
-- **静默 90 秒**（第 5 步）：包裹轮里函数参数生成期间上游不发正文事件。按分段要求，每段 300–600 字，正常几秒到十几秒就有一段。所以静默**按上游网络字节计**，不按正文事件计；日志记各段字数与段间最长间隔，上线后据此校准分段字数与阈值。模型不照做、写了一个超长调用被误判断流时，由上面的降级规则兜住。`full-` 扣住期间还在首事件之前，没有 forwardEvents，静默判断要放在 app/generate_context.go 的扣住分支里（`deadlineReached` 的扣住分支 :419-444 与 `armHeldLocked` :401-408，现在阈值是 `REQUEST_TIMEOUT`）。`full-` 从第一个内容事件就开始扣住，思考也在内，所以“开始扣住”不等于“正文已开始”：第一个可见正文（包裹时为第一个有效 `final`；带客户端函数时也包括函数调用；思考不算）放进扣住缓冲之后，才另按 90 秒检查；之前（只扣住了思考，或还什么都没有）仍按 `REQUEST_TIMEOUT`。这与所有者第 18 条“正文开始后”一致，也避免思考阶段触发时 D=否、按“第一轮交出前就失败”在新账号上从头重来、白耗额度。aistudio 在放进第一个可见正文时通知 app（例如在首事件计时上新加 `MarkHeldContent()`，与 `PauseFirstEvent()` 同一个对象）。到期调用登记的这一轮结束函数，原因 `RoundDeadlineError{Stage: quiet}`（4.2 第 5 步）。
+- **降级**（本请求后面不再包裹），任一条触发：W8 第 2 次；包裹轮因静默被判断流连续第 2 次；“发一段就停”（3.6.5 W5 的例外，第一次出现就降级）。第 2 次绕过（核对轮仍是绕过）不降级，按 W6 以 `stop` 结束（核对次数已用完，所有者第 13 条）。优先级：这两种“第 2 次”都不按 3.14.2 结束，而是降级并再发 1 轮（占救援轮数；用哪种提示见下）；降级后同样的原因再出现，才按 3.14.2 停。v1 写的“同因连续 2 次、都没有新段落才降级”“连续 2 轮绕过”永远走不到（第一次绕过就发核对轮，核对过了原本按 `stop` 结束；W8 第 2 次原本按 3.14.2 停），已按此改写。降级后的下一轮：把所有回执批次和文字轮合并成一条纯文本模型轮（内容是已累计的正文），去掉 `final` 声明（免得历史里有调用、声明里却没有这个函数），并加 `[[END]]` 指令（3.5.1 第 3 条）；用户轮的提示用 3.8.2 的续写提示（几种降级原因都是上游信号表明没写完）。系统指令末尾的工具说明按普通请求的规则：W8 引起的降级加前两段工具说明，“发一段就停”按普通规则判断（迹象按去掉包裹的客户端请求看）——这一轮通常没有想调工具的迹象、不加，这一段为空串或只重发了已送达的段（本轮没有可见正文）而提示要求联网时照规则加。请求日志里降级轮的方式：W8 第 2 次的记 `异常结束续写`，“发一段就停”的记 `模拟续写`（已去掉 `final` 声明、是纯文本续写，不记 `包裹续写`），接续方式都是 `补用户消息`。日志写 `工具包裹 | 降级：<原因>`（原因为 `工具类中断第 2 次（…）`、`发一段就停（疑似在等回执）`；第 5 步另有静默的原因）。
+- **降级与护栏的先后**：这两种“第 2 次”与“发一段就停”只放行这一次降级轮，优先于 3.4 护栏的“无进展”（W8 第 2 次常常整段丢失、只有坏调用或幽灵调用，V 为空）与“同一位置反复断”（新增不到 64 字节又同因）；救援轮数、剩余输出额度、剩余总时长、从头重写、换号次数、过载这几条护栏照常优先。放行的只是“第 2 次”那一轮之后的这一次发送；降级轮本身的结果与之后各轮，这两条护栏照常生效。
+- **进程级“包裹失败记忆”**：“发一段就停”的这一部分提前到第一期（所有者 12-13 拍板，at3c）：按“目录模型 ID + 通道（Playground/Build）”记在进程内（`aistudio.Client` 上，并发安全），同一键连续 3 次出现“发一段就停”就暂停包裹 30 分钟——这期间该键的 `full-` 不包裹（3.6.2 第 12 条），照常加 `[[END]]`，每请求写一行 `工具包裹 | 不包裹：本模型近期连续 3 次发一段就停，暂停包裹至 HH:MM`；30 分钟到期自动恢复，计数从零开始。该键的一次包裹轮里交出 ≥2 个有效 `final`，或第一轮就 `more=false` 写完时计数清零（只清计数，已开始的暂停照常到期）；W8 第 2 次与其他原因的降级不计入，不包裹的请求不影响计数；完成帧 `stop` 之后流尾报错那种不算“发一段就停”，也不计入。认出即计入（在发救援轮的护栏之前）：救援轮数用完（含救援轮数配成 0）、剩余输出额度不足、过载收紧、达到最多轮数时护栏不让发降级轮，本请求不降级、按 3.16 体面结束，账本没有 `wrap_degraded`、`one_chunk`，也不写 `工具包裹 | 降级：…`，但模型照样“发一段就停”了，仍计入记忆；这时最终结果行（3.17 第 6 条，`抗截断 | 未救回…`）的原因里有 `发一段就停（疑似在等回执）`。不新增配置项（第 8 步再考虑），重启后记忆清空。其余部分（同一模型 10 分钟内因 W8 等降级 3 次以上就暂停包裹 30 分钟）仍放第二期，先看数据。
+- **静默 90 秒**（第 5 步）：包裹轮里函数参数生成期间上游不发正文事件。按分段要求，通常每次一个自然段，正常几秒到十几秒就有一段。所以静默**按上游网络字节计**，不按正文事件计；日志记各段字数与段间最长间隔，上线后据此校准分段字数与阈值。模型不照做、写了一个超长调用被误判断流时，由上面的降级规则兜住。`full-` 扣住期间还在首事件之前，没有 forwardEvents，静默判断要放在 app/generate_context.go 的扣住分支里（`deadlineReached` 的扣住分支 :419-444 与 `armHeldLocked` :401-408，现在阈值是 `REQUEST_TIMEOUT`）。`full-` 从第一个内容事件就开始扣住，思考也在内，所以“开始扣住”不等于“正文已开始”：第一个可见正文（包裹时为第一个有效 `final`；带客户端函数时也包括函数调用；思考不算）放进扣住缓冲之后，才另按 90 秒检查；之前（只扣住了思考，或还什么都没有）仍按 `REQUEST_TIMEOUT`。这与所有者第 18 条“正文开始后”一致，也避免思考阶段触发时 D=否、按“第一轮交出前就失败”在新账号上从头重来、白耗额度。aistudio 在放进第一个可见正文时通知 app（例如在首事件计时上新加 `MarkHeldContent()`，与 `PauseFirstEvent()` 同一个对象）。到期调用登记的这一轮结束函数，原因 `RoundDeadlineError{Stage: quiet}`（4.2 第 5 步）。
 
 #### 3.6.9 Build 上的包裹（第 4 步）
 
@@ -846,7 +851,7 @@ generationConfig: 与原请求相同，除了思考强度降到最低；maxOutpu
 - 每次处理写一行请求日志：规则名与去掉或补上的字节数，不记内容（3.17）。
 - 前言检测（只观测，不删）：续写轮开头第一行不超过 40 个字、以冒号或换行结尾，并且匹配常见致意词（好的、当然、继续、接着、以下、Sure、Okay、Continuing 等）时，写一行“续写轮开头疑似前言”，账本 recovery 加标志 `preamble`。
 - 不用模糊匹配：模糊去重有误删正文的风险，宁可偶尔留下几个字的重复。
-- 包裹的 `full-` 另有段间分隔与整段去重（3.6.7）。
+- 包裹的 `full-` 另有段间分隔与整段去重（3.6.7）；“发一段就停”的降级轮在规则 1–4 都没命中、开头没有空白时按段间分隔补 `\n\n`（栅栏内 `\n`），代替规则 5（3.6.7）。
 
 ### 3.10 思考、函数声明与 Google 内置工具
 
@@ -1143,7 +1148,7 @@ Only the final function is available; do not call or invent any other function. 
 |---|---|---|
 | `finish_reason` | TEXT `''` | 最终的内部结束原因（stop、max_tokens、other、prohibited_content …）。现在只在运行日志里有，轮转后就查不到 |
 | `rounds` | INTEGER 1 | 合并进这条回复的上游生成轮数（1 表示没有续写；被放弃的重新生成不算） |
-| `recovery` | TEXT `''` | `<结果>:<触发码,…>[;标志,…]`。结果：`recovered`（救回）、`partial`（救不回，返回已写内容）、`failed`（救不回，按 `error` 返回错误）、`blocked`（救援轮被明确拦截）、`extended`（只有延长轮）。触发码：`interrupted`、`stall`、`idle`、`quiet`、`timeout`、`deadline`、`4xx`、`switch`、`other`、`unspecified`、`malformed`、`malformed_response`、`thought_only`、`marker`、`more`、`extend`、`policy_frame`、`too_many_tool_calls`、`missing_thought_signature`（后两个是判定表第 16a 行“第一期不续写、只标没写完”的记录，例 `partial:too_many_tool_calls`；第一轮就以它结束时没有发过救援轮，在救援轮里遇到时前面还有别的触发码，例 `partial:interrupted,too_many_tool_calls`）。标志：`preamble`、`seam_space`、`same_cause`、`hint`（加过工具说明）、`official_break`、`wrap_degraded`、`bypass`。例：`recovered:interrupted`、`partial:interrupted,interrupted;same_cause` |
+| `recovery` | TEXT `''` | `<结果>:<触发码,…>[;标志,…]`。结果：`recovered`（救回）、`partial`（救不回，返回已写内容）、`failed`（救不回，按 `error` 返回错误）、`blocked`（救援轮被明确拦截）、`extended`（只有延长轮）。触发码：`interrupted`、`stall`、`idle`、`quiet`、`timeout`、`deadline`、`4xx`、`switch`、`other`、`unspecified`、`malformed`、`malformed_response`、`thought_only`、`marker`、`more`、`extend`、`policy_frame`、`too_many_tool_calls`、`missing_thought_signature`（后两个是判定表第 16a 行“第一期不续写、只标没写完”的记录，例 `partial:too_many_tool_calls`；第一轮就以它结束时没有发过救援轮，在救援轮里遇到时前面还有别的触发码，例 `partial:interrupted,too_many_tool_calls`）。标志：`preamble`、`seam_space`、`same_cause`、`hint`（加过工具说明）、`official_break`、`wrap_degraded`、`one_chunk`（包裹因“发一段就停”降级，与 `wrap_degraded` 同时出现，例 `recovered:more;wrap_degraded,one_chunk`）、`bypass`。例：`recovered:interrupted`、`partial:interrupted,interrupted;same_cause` |
 | `tail` | TEXT `''` | 最终可见正文的结尾形态，不存内容（见下） |
 | `stream` | INTEGER `-1` | 客户端要求流式为 1，否则为 0；第 1 步之前的旧记录为 -1（未知）。现在账本与 request.finished 都没有这个字段：流式提交 200 之后出错，访问日志的状态码会被改成失败码（middleware.go:336-339、:876-877） |
 | `delivered` | INTEGER `-1` | 已向客户端交出过正文、思考或调用（forwardEvents 的 `deliversContent`）为 1，否则为 0；旧记录为 -1。失败请求没有用量事件，不能用 reply_tokens 判断“输出后失败” |
@@ -1168,8 +1173,8 @@ Only the final function is available; do not call or invent any other function. 
 2. `抗截断 | 不加结束标记：<原因>`（INFO，3.5.1 第 4 条）
 3. 轮末进度行，沿用现有格式（long_output.go:193 的 `continuationRoundMessage`），“方式”增加取值：
    `自动续写 | 第 1 轮结束 | 方式=断点续写 | 本轮结束原因=流中断（流结束前没有完成帧） | 本轮输入=18234 | 本轮输出=2310 | 累计输出=2310 | 总上限=65536 | 下一步=第 2 轮（补用户消息）`
-   方式取值：官网续写、模拟续写（现有）、断点续写、异常结束续写、思考耗尽重发、标记核对、包裹续写、包裹核对、换号续写、模拟续写（官网续写中断后）。
-4. `自动续写 | 第 2 轮接缝处理 | 规则=重写半句 | 去掉=18 字节`（INFO；规则取值：末尾重叠、重写半句、词中断开、补空格）
+   方式取值：官网续写、模拟续写（现有）、断点续写、异常结束续写、思考耗尽重发、标记核对、包裹续写、包裹核对、换号续写、模拟续写（官网续写中断后）。包裹续写、包裹核对只用于仍包裹的回执续接轮；包裹降级之后的第一轮（3.6.8）已不包裹：W8 第 2 次的记异常结束续写，“发一段就停”的记模拟续写，接续方式都是补用户消息。
+4. `自动续写 | 第 2 轮接缝处理 | 规则=重写半句 | 去掉=18 字节`（INFO；规则取值：末尾重叠、重写半句、词中断开、补空格、段间分隔；补空格与段间分隔写 `补上=N 字节`，段间分隔只出现在“发一段就停”的降级轮，3.6.7）
 5. `自动续写 | 第 2 轮开头疑似前言（未删除）`（INFO）
 6. 最终结果，每个触发过救援的请求写一行：
    - `抗截断 | 已救回 | 轮数=2 | 原因=流中断 | 最终结束原因=stop`（INFO）
@@ -1190,7 +1195,7 @@ Only the final function is available; do not call or invent any other function. 
     `WARN 中断记录 | 第 1 次 | 阶段=首轮 | 原因=unexpected_tool_call(12) | 已交出=否 | 本次正文=0 字节 | 本次思考=812 字节 | 工具调用片段=无 | 函数调用 Part=0 | 帧形态=正常 | 请求标志=no_tools,ask_search | 耗时=9.2s | 下一步=同账号重新生成（加工具说明）`
     `WARN 中断记录 | 第 2 次 | 阶段=重新生成 | 原因=malformed_function_call(10) | 已交出=否 | 本次正文=0 字节 | 本次思考=640 字节 | 工具调用片段=结束说明里的调用 default_api.google_search | 说明=无可用工具 | 同因连续=2 | 耗时=8.7s | 下一步=停止（同因重复，已加工具说明）`
     包裹轮的 malformed 结束说明只记被调函数名（只取标识符）与说明总长度，不截取原文（`final` 的参数就是回复正文，前 120 字节就是正文，违反上面“不含正文”的承诺）；非包裹轮照现有写法。同样的泄露还有四处，都由 3.6.4 的“结束说明”改写统一堵住（包裹轮的结束说明在拆包处就换成 `Upstream function call omitted: final (N characters)`）：现有的“上游结束说明”行（request_logging.go:104-117，最多 2000 字）、重新生成说明（regenerate.go:266-285，前 200 字）、Gemini 原生接口交给客户端的 finishMessage（api/gemini.go:1484-1495）、开启 `ABNORMAL_FINISH_ERROR` 时的异常结束错误（app/abnormal_finish.go:64、aistudio/abnormal_finish.go:33）。
-14. 工具包裹：`工具包裹 | 已启用 | 声明=final`（INFO）；`工具包裹 | 不包裹：<原因>`（INFO）；`工具包裹 | 第 N 轮 | 段数=… | 各段字数=… | 段间最长间隔=…s | 绕过=… 字节 | 通道冲突丢弃=… 字节 | 幽灵调用=<名字>`（INFO）；`工具包裹 | 降级：<原因>`（WARN）
+14. 工具包裹：`工具包裹 | 已启用 | 声明=final`（INFO）；`工具包裹 | 不包裹：<原因>`（INFO；暂停期间的原因为 `本模型近期连续 3 次发一段就停，暂停包裹至 HH:MM`，3.6.8）；`工具包裹 | 第 N 轮 | 段数=… | 各段字数=… | 段间最长间隔=…s | 绕过=… 字节 | 通道冲突丢弃=… 字节 | 幽灵调用=<名字>`（INFO）；`工具包裹 | 降级：<原因>`（WARN；原因为 `工具类中断第 2 次（<结束原因或幽灵调用、参数不符>）`、`发一段就停（疑似在等回执）`，第 5 步另有 `包裹轮因上游静默被判断流连续第 2 次`）
 15. `full-` 扣住：`full- 一次性交付：扣住输出直到写完`（INFO，替换首事件等待日志的“等待工具调用”措辞）；叠加前缀：`同时带 long- 与 full-：一次性交付，总时长按 long-`（INFO）
 16. 救援换号：3.12.5
 17. 官网续写中断后转模拟：`自动续写 | 官网续写第 N 轮中途断开，之后改用模拟续写 | 已写=… token`（WARN）
@@ -1342,6 +1347,7 @@ docs/logging.md 要登记这些新日志行。它在避让清单里，第 8 步�
 | internal/aistudio/continuation.go、generate.go | 计划条件放宽到“`LongOutput` 或 `FullOutput`”（continuation.go:196-198、generate.go:1148-1152），计划记下 `full`；:646 `forward` 接入拆包；判定加 W 行；续写请求按包裹状态分流 | 计划与包裹 |
 | internal/aistudio/generate.go | :867-897 扣住（挂点甲）、`PauseFirstEvent`、`rounds.markDelivered()`（:888）；局部 `delivered` 在正文或函数调用放进扣住缓冲时置真，`calledFunction` 只在函数调用事件时置真（3.4 的 D）；错误出口（:1086-1090）分三种处理（3.7.1 要注意第 1 条）；:744 在 `source` 上调用 `applyWrap` | 扣住与注入 |
 | internal/aistudio/wrap.go（新） | `final` 声明与系统指令常量；`wrapEligible`；`applyWrap`；每轮的包裹状态与拆包；包裹轮结束说明的改写（只留函数名与长度，3.6.4）；回执续接、核对与绕过轮的构造；降级（降级轮按原因选续写提示或核对提示） | 工具包裹 |
+| internal/aistudio/wrap_pause.go（新，at3c） | — | 进程内的包裹暂停记忆（按“目录模型 ID + 通道”，连续 3 次“发一段就停”暂停 30 分钟，mutex、时钟可注入），挂在 `Client` 上（client.go 加字段）；wrap.go 的 `judgeWrap` 认出“发一段就停”并降级、`wrapEligible` 加第 12 条，continuation.go 记数与清零（3.6.5、3.6.8） | 工具包裹 |
 | internal/app/long_output.go | `prepareAntiTruncation` 同时处理两种前缀（第 8 步之前 `LONG_OUTPUT_ENABLED=false` 同时关掉 `full-`）；Interaction 模型同样清掉 `full-`；只带 `full-` 时 :117 改用新入口（只登记、不重算，返回离 startedAt+maxDuration 的剩余时间），:131 不调用 `renewTotal`，:118-120 的剩余时间按 maxDuration 计算（3.7.5） | 接线 |
 | internal/app/downgrade_guard.go | `hold`、`evaluate`、`finalWindow` 在 `Event.ReceivedAt` 不为空时用它代替 `time.Now()`（3.20）；aistudio/types.go 的 `Event` 加 `ReceivedAt`（`json:"-"`），generate.go 放进扣住缓冲时记下 | 降级判定 |
 | internal/app/runtime.go | :5381 `prepareAntiTruncation` 处理 `full-`；:5884 `PlaygroundFirst` 条件加 `FullOutput`；:5993 Build 试探排除 `FullOutput`；:6328-6336 经 Build 的说明覆盖 `full-`，**只对 `long-` 调用 `MarkLongOutput`**；:6564 观察者条件；:6619-6631 等待日志的措辞 | 选号与日志 |
@@ -1540,6 +1546,9 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
    - 回执续接的请求：回执批次结构，最后一条回执带指令、前面的只有状态；首个调用带原签名、其余补跳过值；以用户轮结尾；思考降到最低；输出上限正确；绕过那一轮用文字模型轮加用户提示；
    - 去重：完全相同的段丢弃；重叠部分去掉；核对轮回 `content=""`、`more=false` 时按 `stop` 结束、不追加内容；
    - 降级：降级后去掉声明，历史合并成一条纯文本模型轮，并加 `[[END]]` 指令；W8 与静默引起的降级用 `ContinuationPrompt`；第 2 次绕过不降级、按 `stop` 结束；
+   - （at3c）分段规则的新原文：`TestWrapTextsVerbatim` 与注入线格式随新原文；新指令不含审核、拦截类词语；
+   - （at3c）“发一段就停”：C=1、`more=true`、`stop` → 第 2 轮即为降级轮（没有 `final` 声明、合并纯文本模型轮、带 `[[END]]` 指令、用 `ContinuationPrompt`，safetySettings、tools 与客户端原始请求逐字节相同），降级轮带标记写完时总共只发 2 次、按 `stop` 结束、recovery 为 `recovered:more;wrap_degraded,one_chunk`；降级轮缺标记时按不包裹的规则核对；C=2、`more=true`、`stop` 仍发回执续接并清零计数；同轮有幽灵调用、参数不符、绕过、策略提示帧、明确拦截时按原判定（拦截如实结束、不降级），完成帧 `stop` 之后流尾报错照 W5 体面结束；降级轮的接缝照段间分隔另起一段（中英文、以字母结尾的标题、栅栏内补 `\n`，与同样两段走 W5 时正文相同；自己先写换行、开头是空格、末尾重叠时不另补）；护栏不让发降级轮（救援轮数用完、配成 0）时不降级、没有 `one_chunk`，仍计入记忆；
+   - （at3c）暂停记忆：连续 3 次后第 4 个请求不包裹并写暂停原因、请求里没有 `final`（与关了包裹的 `full-` 逐字节相同）；假时钟过 30 分钟后恢复包裹；中途一次 ≥2 段或第一轮就 `more=false` 清零；W8 第 2 次的降级不计入；Playground 与 Build、不同模型互不影响（Build 键先只测记忆本身，Build 上的包裹在 at4b）；并发 `-race`；
    - 结束说明：包裹轮以 `malformed_function_call` 结束、上游结束说明里是 `final(content=…)`：管理日志（上游结束说明、重新生成说明、中断记录）与 Gemini 响应的 finishMessage 里都不出现包裹的正文和 `final(`，只有 `Upstream function call omitted: final (N characters)`，这句也不含 new-api 的自动禁用关键词（api/retry_hint_test.go:133-134）；交出前什么都没有、重新生成用完后按现有方式结束的那条 Gemini 路径也要测；`ABNORMAL_FINISH_ERROR` 打开时，错误日志与账本错误列里也只有改写后的文字；幽灵调用名含 billing 时只写 `undeclared function`；
    - 停止序列在还原后的正文上命中；用量各轮合并、输入取第一轮；
    - 不带 `full-` 的请求逐字节、逐事件不变。
@@ -1599,6 +1608,7 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 23. 一轮里调用太多（长文 2 万字约 40 段，没有找到官方上限；出现 `too_many_tool_calls` 时按判定表第 16a 行结束，标“没写完”）。
 24. 段与段拼接处多了空行或句子被断开；双重转义（正文里出现字面 `\n`，第一期只计数）。
 25. 模型在“分段交付”下提前给出 `more=false`、写得比平时短（包裹和标记都发现不了“模型自己决定写短”；按回复长度与不包裹的 `full-` 对比）。
+26. 模型“发一段就停”等回执（at3c：本请求立即降级为不包裹改用 `[[END]]`，同一模型按通道连续 3 次就暂停包裹 30 分钟；没有实测）。降级轮开头照段间分隔另起一段（3.6.7）：模型在降级轮里其实是接着同一个自然段写（上一段违反交付规则、断在自然段中间）时会多出一个段落分隔，与 W5 回执续接的风险相同（第 24 条）；W8 第 2 次的降级轮没有这条，仍照 3.9 接缝，相邻两段可能粘成一段（英文没有空格），上线后按 `wrap_degraded` 抽查再定；按自然段分段后，很长的一个自然段放在同一次调用里，单个调用变长，`MALFORMED_FUNCTION_CALL` 与写到上限时整段丢失的损失随之变大（W8、W3 兜底）。
 
 **待实测清单**（按优先级；第 1–5 项最好在第 3 步合并之前跑一轮）：
 
@@ -1615,6 +1625,7 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 11. 幽灵函数调用在 Playground 是否出现（观测期计数）。
 12. `ask_search` 关键词的误报率：人工抽查 50 条带标志的请求。
 13. 包裹请求里 W5（`stop` 但 `more=true`）的出现率：第 12 条要看的“看似写完其实没写完有多常见”的直接数据。
+14. “发一段就停”的出现率（账本 `recovery` 的标志 `one_chunk`、日志 `工具包裹 | 降级：发一段就停`；护栏不让发降级轮的那几次没有这两样、照样计入暂停记忆，另看最终结果行原因里的 `发一段就停（疑似在等回执）`）与暂停包裹的频率（`工具包裹 | 不包裹：本模型近期连续 3 次发一段就停`），按模型与通道看；降级轮的接缝抽查 `规则=段间分隔` 的请求。据此决定第二期的失败记忆与第 8 步是否加配置。
 
 ---
 
@@ -1792,7 +1803,7 @@ for r in rows:
         trial[key]["n"] += 1
         trial[key]["suspect"] += kind.startswith("疑似")
     if r.get("recovery"):
-        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”
+        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass，不计入统计）
         codes = [t for t in triggers.split(",") if t]
         if "policy_frame" in codes:                 # 策略提示帧嫌疑按设计不救：单列，不算进 partial（未救回率）
             outcome = "如实(policy_frame)"

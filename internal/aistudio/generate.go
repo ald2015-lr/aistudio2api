@@ -739,8 +739,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 	}
 	// full- 的工具包裹（见 wrap.go）：通过适用条件后在这里加上 final 声明与交付规则（不进客户端工具契约、不经过 toolGuard），之后的 source 带着它，
-	// 重新生成与改回补用户消息经 rebuild 照原样重建、不重复叠加；不能包裹的 full- 照常加结束标记
-	request = applyWrapDecision(ctx, request, entry, plan, planSkip, build, interaction, sameCause)
+	// 重新生成与改回补用户消息经 rebuild 照原样重建、不重复叠加；不能包裹的 full- 照常加结束标记。本模型（按通道）因连续 3 次“发一段就停”暂停包裹
+	// 期间同样不包裹（进程内记忆，见 wrap_pause.go）
+	request = applyWrapDecision(ctx, request, entry, plan, planSkip, build, interaction, sameCause, c.wrapPausedUntil(request, entry.model.ID, channel))
 	// 结束标记（第二层，见 end_marker.go）：在这里加，重新生成、改回补用户消息与续写各轮都带着同样的注入，reportSentInput 按注入后的内容校准
 	request = applyEndMarker(ctx, request, plan, planSkip, interaction, sameCause)
 	reportSentInput(ctx, channel, request)

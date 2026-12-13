@@ -264,9 +264,10 @@ type roundVerdict struct {
 	complete bool
 	// noteStop 为照上游结束而 stop 要写进最终结果（“抗截断 | 不续写：<原因>”，如包裹核对后仍未表态）
 	noteStop bool
-	// wrapTool 为包裹的工具类中断（W8 第 1 次）：回执的指令末尾加“没有其他工具”；degrade 为 W8 第 2 次：降级为不包裹再续写 1 轮
-	// （只放行这一次：不受“无进展”“同一位置反复断”与同因护栏限制，docs/anti-truncation.md 3.6.8）
-	wrapTool, degrade bool
+	// wrapTool 为包裹的工具类中断（W8 第 1 次）：回执的指令末尾加“没有其他工具”；degrade 为 W8 第 2 次或“发一段就停”：降级为不包裹再续写 1 轮
+	// （只放行这一次：不受“无进展”“同一位置反复断”与同因护栏限制，docs/anti-truncation.md 3.6.8）；oneChunk 为“发一段就停”（包裹轮以 stop 结束、
+	// 本轮恰好 1 个有效 final 且 more=true，见 wrap.go 的 judgeWrap）：降级原因与标志 one_chunk，计入进程内的包裹暂停记忆（wrap_pause.go）
+	wrapTool, degrade, oneChunk bool
 }
 
 // rescueRun 为一次 Generate 里抗截断的计数与记录（救援轮数、触发码；每请求 1 次的各类续写与同一类断流记在请求的同因护栏上）。
@@ -663,7 +664,8 @@ func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome r
 	if run.rescues >= run.maxRounds {
 		return stopVerdict(verdict, fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds))
 	}
-	// 包裹降级的那一轮（W8 第 2 次）只放行这一次：不受无进展、同因重复、同一位置反复断限制（第 2 次常常整段丢失，V 为空）；剩余额度与过载照常
+	// 包裹降级的那一轮（W8 第 2 次或发一段就停）只放行这一次：不受无进展、同因重复、同一位置反复断限制（W8 第 2 次常常整段丢失、V 为空；发一段就停的
+	// 一段常常不到 64 字节或只是重发已送达的段）；剩余额度与过载照常
 	exempt := verdict.degrade
 	if !exempt && verdict.kind != rescueThought && run.prevRescue && !outcome.progress && !outcome.tools {
 		return stopVerdict(verdict, "无进展（救援轮没有新的正文）")

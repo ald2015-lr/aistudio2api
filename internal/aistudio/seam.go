@@ -20,6 +20,10 @@ import (
 //  5. 补空格（只在补用户消息方式下）：规则 1–4 都没命中，已输出正文以 ASCII 字母结尾、新一轮以 ASCII 字母开头且开头没有空白、
 //     已输出正文不在未闭合的代码栅栏内时，在两者之间补一个空格
 //
+// 包裹的“发一段就停”降级轮（docs/anti-truncation.md 3.6.7、3.6.8）另有一条段间分隔：已输出正文正好结束在包裹交出的完整一段上（按交付规则就是
+// 自然段的边界），规则 1–4 都没命中、新一轮开头没有空白时，照包裹的段间分隔在两者之间补 "\n\n"（代码栅栏内补 "\n"），代替规则 5（不补空格），
+// 与回执续接时下一段前面补的分隔相同。W8 第 2 次的降级轮不补（照上面 1→5）
+//
 // 另做前言观测（只记，不删）：新一轮开头第一行不超过 40 个字、以冒号或换行结尾、以常见致意词开头。不用模糊匹配：宁可偶尔留下几个字的重复。
 //
 // 这一轮加了结束标记时，接缝处理在结束标记过滤之前（过滤器看到的正是客户端收到的正文）：比对时不看扣住部分结尾独占一行的标记（连同它前后的空白，
@@ -45,6 +49,8 @@ const (
 	seamRuleFragment = "重写半句"
 	seamRuleWord     = "词中断开"
 	seamRuleSpace    = "补空格"
+	// seamRuleSeparator 为“发一段就停”降级轮补的段间分隔（见文件开头）
+	seamRuleSeparator = "段间分隔"
 )
 
 // seamPreambleWords 为前言观测认的常见致意词（新一轮第一行以它们开头，英文不分大小写）
@@ -60,7 +66,10 @@ type seamGuard struct {
 	// prompt 为补用户消息方式（规则 3、5 只在这种方式下）；fenced 为已输出正文停在未闭合的代码栅栏内（规则 5 不补）；marker 为这一轮加了
 	// 结束标记（比对时不看结尾的标记）
 	prompt, fenced, marker bool
-	pending                strings.Builder
+	// separator 为“发一段就停”降级轮接在包裹交出的完整一段之后时的段间分隔（栅栏外 "\n\n"、栅栏内 "\n"，见 wrapRun.separator）：规则 1–4 都没命中、
+	// 新一轮开头没有空白时补上，代替规则 5；其他轮次为空
+	separator string
+	pending   strings.Builder
 	// held 为最后一个被扣住的正文事件（放行时沿用它的模型名与累计正文数）
 	held   Event
 	active bool
@@ -150,6 +159,11 @@ func (seam *seamGuard) rules(text string) string {
 	if seam.head != "" && strings.HasPrefix(stripped, seam.head) {
 		seam.rewrite = true
 		return ""
+	}
+	if seam.separator != "" && lead == 0 {
+		// “发一段就停”的降级轮：已输出正文结束在完整的一段上，照段间分隔另起一段（不按规则 5 补空格，也不把两段直接粘在一起）
+		seam.added, seam.rule = len(seam.separator), seamRuleSeparator
+		return seam.separator + text
 	}
 	if !letters {
 		return text

@@ -13,12 +13,14 @@ import (
 )
 
 // full- 的工具包裹（docs/anti-truncation.md 3.6）：full- 请求在 Playground 上额外声明一个内部函数 final(content, more)，并在系统指令末尾写明
-// 整篇回复按顺序拆成多次 final 调用发出（每次约 1～2 段），只有完成整篇的那一次 more=false。网关在每一轮的解码回调里把 final 还原成正文，客户端
-// 只看到普通文字；more=true 而上游已正常结束就是“看似写完、其实没写完”，直接续写，不用核对。包裹时不加结束标记 [[END]]，more 就是结束记号。
+// 整篇回复在这一轮里按顺序拆成多次 final 调用连续发出（通常每次一个自然段，只在自然段之间分段），只有完成整篇的那一次 more=false。网关在每一轮的
+// 解码回调里把 final 还原成正文，客户端只看到普通文字；more=true 而上游已正常结束就是“看似写完、其实没写完”，直接续写，不用核对（本轮只交出一段
+// 就停的“发一段就停”例外，见 judgeWrap）。包裹时不加结束标记 [[END]]，more 就是结束记号。
 //
-// 适用条件（wrapEligible，3.6.2 的 11 条）：带 full-、包裹开着（第 8 步之前恒开，内部参数 AntiTruncationOptions.WrapDisabled 可关）、本次经
+// 适用条件（wrapEligible，3.6.2 的 12 条）：带 full-、包裹开着（第 8 步之前恒开，内部参数 AntiTruncationOptions.WrapDisabled 可关）、本次经
 // Playground 发送（经 Build 时不包裹，Build 上的包裹 ANY + ["final"] 在第 4 步 at4b 再做；at4a 起 Build 上的 full- 改用结束标记）、模型目录有 function_declarations 能力且建得起续写计划、客户端没有函数声明且 tool_choice 不是
-// none、没有 Google 内置工具、不是结构化输出、纯文本、历史里没有函数调用或函数结果、历史不以模型轮结尾、不是官网续写计划、本请求还没有降级。
+// none、没有 Google 内置工具、不是结构化输出、纯文本、历史里没有函数调用或函数结果、历史不以模型轮结尾、不是官网续写计划、本请求还没有降级、
+// 本模型（按通道）没有因连续 3 次“发一段就停”暂停包裹（进程内记忆，见 wrap_pause.go）。
 // 不满足时照常加结束标记（第一层）并写一次 `工具包裹 | 不包裹：<原因>`，满足时写 `工具包裹 | 已启用 | 声明=final`。
 //
 // 注入（applyWrap）：在通过适用条件后、本次 Generate 发送之前加在 source 上（重新生成与改回补用户消息经 rebuild 照原样重建，不重复叠加）：
@@ -32,7 +34,8 @@ import (
 // 输出（绕过）；
 // 独立签名不交给客户端；结束事件里含函数调用的结束说明一律改写成只含函数名与长度的英文（见 wrapFinishMessage），在结束事件到达 Generate 之前。
 //
-// 判定增量（judgeWrap，3.6.5 的 W1–W11）、回执续接（wrapRun.roundRequest，3.6.6）、拼接与去重（3.6.7）、降级（3.6.8）见各函数。
+// 判定增量（judgeWrap，3.6.5 的 W1–W11；包裹轮以 stop 结束、本轮恰好 1 个有效 final 且 more=true 的“发一段就停”不按 W5 发回执，本请求立即
+// 降级为不包裹）、回执续接（wrapRun.roundRequest，3.6.6）、拼接与去重（3.6.7）、降级（3.6.8）见各函数。
 // 第 7 步（429/401 换号）时包裹状态（wrapRun）随续写状态一起交出；第 5 步的上游静默另由生成服务计时，这里只留降级原因的入口（wrapDegradeQuiet）
 
 // final 的声明与系统指令（docs/anti-truncation.md 3.6.3 原文）
@@ -41,20 +44,24 @@ const (
 	wrapFunctionDescription = "Deliver the next chunk of your reply to the user. One-way output: it performs no action and only returns a delivery receipt. " +
 		"Emit the whole reply as consecutive final calls in this turn, in reading order. Set more=false only on the chunk that completes the entire reply."
 	wrapContentDescription = "The next chunk of the reply, exactly as the user should see it (keep Markdown, code and line breaks). " +
-		"About 1-2 paragraphs (roughly 300-600 characters). Do not split inside a sentence, table row or code line."
+		"Usually one paragraph. Split only at a paragraph break (blank line); never inside a paragraph, sentence, list or table. " +
+		"A very long code block may be split between lines. A long paragraph stays in one chunk whatever its length."
 	wrapMoreDescription = "true if more chunks of this reply follow in further final calls; false only on the chunk that completes the entire reply."
 	// wrapSystemInstruction 为接在客户端系统提示之后的交付规则（中英双语：长篇中文设定容易把单独的英文规则淹没）
 	wrapSystemInstruction = "[Reply delivery]\n" +
 		"Deliver 100% of your user-facing reply through the `final` function. Do not write reply text outside `final` calls.\n" +
 		"`final` only carries text to the user. It performs no action and returns only a delivery receipt.\n" +
-		"Split the reply into consecutive `final` calls in this same turn, in reading order, about 1-2 paragraphs (roughly 300-600 characters) per call. " +
-		"Do not split inside a sentence, table row or code line.\n" +
+		"Split the reply into consecutive `final` calls in this same turn, in reading order, usually one paragraph per call. " +
+		"Split only at a paragraph break (blank line); never inside a paragraph, sentence, list or table. " +
+		"A very long code block may be split between lines. A long paragraph stays in one call whatever its length.\n" +
+		"Emit all calls in this turn without waiting for the receipts.\n" +
 		"Set `more: true` on every call except the last. Set `more: false` only on the call that completes the entire reply.\n" +
 		"Write the reply exactly as you would without this rule: same content, language, formatting and length. This delivery format does not change the task.\n" +
 		"No other tools are available. Never call or invent any function other than `final`.\n" +
-		"【回复交付】全部回复正文都通过 `final` 函数按顺序分段发出（每次约 1～2 段、300～600 字），不要在 `final` 之外直接写正文；不要在句子、表格行或" +
-		"代码行中间分段。除最后一次外 `more` 都设为 true，只有整篇回复完全写完的那一次设为 false。这只是交付方式，回复的内容、语言、格式和长度与平时" +
-		"完全一样。除 `final` 外没有其他工具，不要调用或编造其他函数。"
+		"【回复交付】全部回复正文都通过 `final` 函数在这一轮里按顺序连续分段发出，不用等回执；通常每次一个自然段，只在自然段之间（空行处）分段，" +
+		"不要在自然段、句子、列表或表格中间分段，很长的代码块可以在行与行之间分开，一个自然段不管多长都放在同一次里；不要在 `final` 之外直接写正文。" +
+		"除最后一次外 `more` 都设为 true，只有整篇回复完全写完的那一次设为 false。这只是交付方式，回复的内容、语言、格式和长度与平时完全一样。" +
+		"除 `final` 外没有其他工具，不要调用或编造其他函数。"
 	// wrapOnlyFinalHint 为包裹请求的交出前重新生成与思考耗尽重发加在系统指令末尾的包裹专用说明（docs/anti-truncation.md 3.14.1：包裹的请求一律
 	// 不加“本次没有可用工具”那三段，免得诱导模型绕过 final 直接写文字）
 	wrapOnlyFinalHint = "Only the final function is available; do not call or invent any other function. Deliver the reply through final.\n" +
@@ -119,6 +126,8 @@ const (
 
 // 降级原因（写进 `工具包裹 | 降级：<原因>`）
 const (
+	// wrapDegradeOneChunk 为“发一段就停”：包裹轮以 stop 结束、本轮恰好 1 个有效 final 且 more=true（疑似在等回执，见 judgeWrap）
+	wrapDegradeOneChunk = "发一段就停（疑似在等回执）"
 	// wrapDegradeQuiet 为包裹轮因上游静默被判断流连续第 2 次（第 5 步接上）
 	wrapDegradeQuiet = "包裹轮因上游静默被判断流连续第 2 次"
 )
@@ -195,11 +204,12 @@ func wrapFinalName(name string) bool {
 	return name == wrapFunctionName
 }
 
-// wrapEligible 判断这次发送能不能包裹（docs/anti-truncation.md 3.6.2 的 11 条）：wanted 为请求带 full-（在包裹的范围内）；reason 为不包裹的原因
+// wrapEligible 判断这次发送能不能包裹（docs/anti-truncation.md 3.6.2 的 12 条）：wanted 为请求带 full-（在包裹的范围内）；reason 为不包裹的原因
 // （wanted 为真而 reason 为空即包裹，按下表的先后取第一条不满足的）。plan、planSkip 为续写计划与建不出时的原因；build、interaction 为本次经 Build 通道发送、模型经 Interaction 通道生成；degraded 为
-// 本请求已经降级为不包裹
+// 本请求已经降级为不包裹；paused 为本模型（按通道）因连续 3 次“发一段就停”暂停包裹到的时刻（零值为没有暂停，见 wrap_pause.go）
 func wrapEligible(
 	request GenerateRequest, model Model, defaults GenerationDefaults, plan *longOutputPlan, planSkip string, build, interaction, degraded bool,
+	paused time.Time,
 ) (reason string, wanted bool) {
 	if !request.FullOutput {
 		return "", false
@@ -241,16 +251,20 @@ func wrapEligible(
 		return "历史以模型轮结尾（客户端预填充或“继续”）", true
 	case plan.official:
 		return "官网续写计划", true
+	case !paused.IsZero():
+		return wrapPausedReason(paused), true
 	}
 	return "", true
 }
 
 // applyWrapDecision 按 wrapEligible 决定这次发送包不包裹：包裹时加上 final 声明与交付规则、写“已启用”、请求标志补上 wrap；范围内不包裹时写原因。
-// 两种日志每请求各最多一行（记在请求的同因护栏上，换号与改用其他模型的各次尝试共用）。范围外的请求原样返回、不写日志
+// 两种日志每请求各最多一行（记在请求的同因护栏上，换号与改用其他模型的各次尝试共用）。范围外的请求原样返回、不写日志。paused 为本模型（按通道）
+// 暂停包裹到的时刻（见 wrap_pause.go）
 func applyWrapDecision(
 	ctx context.Context, request GenerateRequest, entry modelEntry, plan *longOutputPlan, planSkip string, build, interaction bool, same *SameCauseGuard,
+	paused time.Time,
 ) GenerateRequest {
-	reason, wanted := wrapEligible(request, entry.model, entry.defaults, plan, planSkip, build, interaction, same.wrapDegradedBefore())
+	reason, wanted := wrapEligible(request, entry.model, entry.defaults, plan, planSkip, build, interaction, same.wrapDegradedBefore(), paused)
 	if !wanted {
 		return request
 	}
@@ -770,7 +784,11 @@ func (run *wrapRun) degradeRequest(plan *longOutputPlan, parts []Part, next next
 //   - W2：最后一个有效调用 more=false（stop 或其他非拦截原因，之后才出错的也算）：写完了，按 stop 结束（错误挂在结束事件上交给生成服务）；
 //   - W8：工具类结束原因、幽灵调用、参数不符：续写 1 轮（回执加“没有其他工具”）；第 2 次出现降级为不包裹再续写 1 轮（不受“无进展”“同一位置反复断”
 //     与同因护栏限制，只放行这一次）。完成帧之后才出错的工具类中断：错误可续写（流尾 5xx 等）时同样按 W8，不可续写时交 judgeError 体面结束；
-//   - W5：stop 且 more=true：直接续写，不发核对轮，触发码 more；
+//   - 发一段就停：stop、本轮恰好 1 个有效调用且 more=true（没有幽灵调用、参数不符，上面的 W1、W8 已优先判定；有效调用之外的普通正文是通道冲突、
+//     不是绕过）：疑似在等回执，不按 W5 发回执续接，本请求立即降级为不包裹再续写 1 轮（触发码仍为 more，占救援轮数，与 W8 第 2 次的降级轮一样
+//     只放行这一次：不受“无进展”“同一位置反复断”与同因护栏限制；recovery 标志 wrap_degraded、one_chunk），并计入进程内的包裹暂停记忆（见
+//     wrap_pause.go）；
+//   - W5：stop 且 more=true（有效调用 ≥2 个）：直接续写，不发核对轮，触发码 more；
 //   - W7、W6：stop 而 more 未表态、或模型直接写了文字（绕过）：发 1 次核对轮（与标记核对共用每请求 1 次），核对过后按 stop 结束、不降级；
 //   - W11（已有正文之后）：续写轮一个有效调用、绕过的正文都没有、只有思考（stop、other、unspecified，或只有思考就写到单轮上限、总上限还没到）：
 //     思考耗尽重发，回到上一批的回执（见 wrapThoughtVerdict）；什么都没有就以 stop 结束：回复还没写完（最后一个有效调用不是 more=false），照 W5
@@ -866,6 +884,13 @@ func (run *rescueRun) judgeWrap(plan *longOutputPlan, outcome roundOutcome, wrap
 	}
 	var verdict roundVerdict
 	switch {
+	case wrap.calls == 1 && wrap.more == wrapMoreTrue && !trailer:
+		// 发一段就停（疑似在等回执）：本请求立即降级为不包裹再续写 1 轮（合并成纯文本模型轮、去掉 final 声明、加结束标记、补续写提示，见
+		// decodeRounds）。完成帧 stop 之后流尾报错时照下面的 W5 体面结束（不在刚报错的账号上再发一轮），不算“发一段就停”
+		return run.rescueVerdict(plan, roundVerdict{
+			action: actionRescue, kind: rescueWrapMore, trigger: "more", label: wrapDegradeOneChunk, reason: ProviderReasonInterrupted,
+			degrade: true, oneChunk: true, plain: outcome.visible == 0,
+		}), true
 	case wrap.calls > 0 && wrap.more == wrapMoreTrue:
 		verdict = roundVerdict{action: actionRescue, kind: rescueWrapMore, trigger: "more", label: "more=true 但上游已结束", reason: ProviderReasonInterrupted}
 	case wrap.calls > 0:

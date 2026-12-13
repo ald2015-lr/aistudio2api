@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -74,6 +75,13 @@ func wrapFrame(parts ...string) string {
 // wrapFinalFrame 为只带一个 final 调用的流帧
 func wrapFinalFrame(content string, more bool) string {
 	return wrapFrame(wrapFinalPart(content, more))
+}
+
+// wrapW5Frame 为按 W5 回执续接的一轮里 more=true 的一段：这一段之后再跟一个空串的 final（more=true），本轮有效 final 2 个、正文与只有这一段时
+// 相同。at3c 起本轮恰好 1 个有效 final 且 more=true、以 stop 结束是“发一段就停”，本请求立即降级为不包裹（见 wrap_one_chunk_test.go），
+// 要测 W5 之后各种情形的用例改用这一帧
+func wrapW5Frame(content string) string {
+	return wrapFrame(wrapFinalPart(content, true), wrapFinalPart("", true))
 }
 
 // wrapFinishWithMessage 为带结束说明（候选 field 4）的完成帧
@@ -411,7 +419,7 @@ func TestWrapSkipReasons(t *testing.T) {
 		plan, _ := newContinuationPlan(request, defaults, model.ID)
 		same := NewSameCauseGuard()
 		for range 2 {
-			got := applyWrapDecision(ctx, request, modelEntry{model: model, defaults: defaults}, plan, "", test.build, test.interaction, same)
+			got := applyWrapDecision(ctx, request, modelEntry{model: model, defaults: defaults}, plan, "", test.build, test.interaction, same, time.Time{})
 			if got.wrap != nil || hasFinal(got) {
 				t.Fatalf("%s：不应包裹", test.name)
 			}
@@ -494,7 +502,7 @@ func TestWrapUnpackSegments(t *testing.T) {
 func TestWrapThinkingFirstRoundOnly(t *testing.T) {
 	model, defaults := wrapModel()
 	upstream := &longUpstream{streams: []string{
-		longStream(longTextFrame("第一轮的思考", true), wrapFinalFrame("一。", true), wrapStop),
+		longStream(longTextFrame("第一轮的思考", true), wrapW5Frame("一。"), wrapStop),
 		longStream(longTextFrame("第二轮的思考", true), wrapFinalFrame("二。", false), wrapStop),
 	}}
 	observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
@@ -521,7 +529,7 @@ func TestWrapMoreValues(t *testing.T) {
 	}{
 		{name: "more=false", streams: []string{longStream(wrapFinalFrame("写完了。", false), wrapStop)}, calls: 1, text: "写完了。"},
 		{name: "more=true 后未表态再核对", streams: []string{
-			longStream(wrapFinalFrame("一。", true), wrapStop), longStream(undecided, wrapStop), longStream(passed, wrapStop),
+			longStream(wrapW5Frame("一。"), wrapStop), longStream(undecided, wrapStop), longStream(passed, wrapStop),
 		}, calls: 3, text: "一。\n\n没表态的一段。", recovery: "recovered:more,marker", last: receiptWith(wrapInstructionCheck)},
 		{name: "more 缺失", streams: []string{longStream(undecided, wrapStop), longStream(passed, wrapStop)}, calls: 2, text: "没表态的一段。",
 			recovery: "recovered:marker", last: receiptWith(wrapInstructionCheck)},
@@ -847,7 +855,7 @@ func TestWrapRoundsLimit(t *testing.T) {
 	model, defaults := wrapModel()
 	var streams []string
 	for index := range 7 {
-		streams = append(streams, longStream(wrapFinalFrame(fmt.Sprintf("第 %d 段：%s", index+1, strings.Repeat("足够长的正文", 6)), true), wrapStop))
+		streams = append(streams, longStream(wrapW5Frame(fmt.Sprintf("第 %d 段：%s", index+1, strings.Repeat("足够长的正文", 6))), wrapStop))
 	}
 	upstream := &longUpstream{streams: streams}
 	observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
@@ -872,7 +880,7 @@ func TestWrapReceiptRequest(t *testing.T) {
 			wrapCallPart("final", wrapArgs(wrapContentField(first), wrapMoreField(true)), "sig-a"),
 			wrapCallPart("final", wrapArgs(wrapContentField(second), wrapMoreField(true)), ""),
 		), wrapStop),
-		longStream(wrapFinalFrame(third, true), longFinishFrame(1, "", 300, 7, 307)),
+		longStream(wrapW5Frame(third), longFinishFrame(1, "", 300, 7, 307)),
 		longStream(wrapFinalFrame("完。", false), wrapStop),
 	}}
 	request := wrapRequest(model.ID)
@@ -913,7 +921,7 @@ func TestWrapReceiptRequest(t *testing.T) {
 	if receipts := wrapReceipts(t, round3[2]); !reflect.DeepEqual(receipts, []string{wrapReceiptDelivered, wrapReceiptDelivered}) {
 		t.Fatalf("前面一批的回执只写状态: %v", receipts)
 	}
-	if receipts := wrapReceipts(t, round3[4]); !reflect.DeepEqual(receipts, []string{receiptWith(wrapInstructionNormal)}) {
+	if receipts := wrapReceipts(t, round3[4]); !reflect.DeepEqual(receipts, []string{wrapReceiptDelivered, receiptWith(wrapInstructionNormal)}) {
 		t.Fatalf("最新一批最后一条回执带指令: %v", receipts)
 	}
 	if *observation.calls[2].request.Config.MaxOutputTokens != 8192-5-7 {
@@ -937,7 +945,7 @@ func TestWrapDedupe(t *testing.T) {
 	model, defaults := wrapModel()
 	repeated := "这一段足够长，超过二十个字节的内容。"
 	upstream := &longUpstream{streams: []string{
-		longStream(wrapFinalFrame(repeated, true), wrapStop),
+		longStream(wrapW5Frame(repeated), wrapStop),
 		longStream(wrapFinalFrame(repeated, true), wrapFinalFrame("新的一段内容，同样足够长。", false), wrapStop),
 	}}
 	observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
@@ -949,7 +957,7 @@ func TestWrapDedupe(t *testing.T) {
 	}
 	tail := "overlap-tail-overlap-tail-0123456789"
 	upstream = &longUpstream{streams: []string{
-		longStream(wrapFinalFrame("开头的一段。"+tail, true), wrapStop),
+		longStream(wrapW5Frame("开头的一段。"+tail), wrapStop),
 		longStream(wrapFinalFrame(tail+" 接着写完。", false), wrapStop),
 	}}
 	observation = observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
@@ -958,7 +966,7 @@ func TestWrapDedupe(t *testing.T) {
 	}
 	// 续写轮去重以后没有新段落：无进展，按“没写完”结束
 	upstream = &longUpstream{streams: []string{
-		longStream(wrapFinalFrame(repeated, true), wrapStop), longStream(wrapFinalFrame(repeated, true), wrapStop), "不应再发",
+		longStream(wrapW5Frame(repeated), wrapStop), longStream(wrapW5Frame(repeated), wrapStop), "不应再发",
 	}}
 	observation = observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
 	if finish := rescueFinish(observation.events); len(observation.calls) != 2 || finish.FinishReason != "max_tokens" ||
@@ -1095,7 +1103,8 @@ func TestWrapFinishMessageRewrite(t *testing.T) {
 	}
 }
 
-// TestWrapStopSequenceAndUsage 停止序列在还原后的正文上命中；各轮用量合并、输入取第一轮
+// TestWrapStopSequenceAndUsage 停止序列在还原后的正文上命中；各轮用量合并、输入取第一轮（W5 回执续接的两轮：第一轮 C=2、more=true 以 stop 结束，
+// 不是“发一段就停”的降级）
 func TestWrapStopSequenceAndUsage(t *testing.T) {
 	model, defaults := wrapModel()
 	upstream := &longUpstream{streams: []string{longStream(wrapFinalFrame("前面的内容终止词后面的内容", false), wrapStop)}}
@@ -1109,13 +1118,17 @@ func TestWrapStopSequenceAndUsage(t *testing.T) {
 		t.Fatalf("停止序列应在还原后的正文上命中: %+v", summary)
 	}
 	upstream = &longUpstream{streams: []string{
-		longStream(wrapFinalFrame("一。", true), longFinishFrame(1, "", 100, 20, 120)),
+		longStream(wrapW5Frame("一。"), longFinishFrame(1, "", 100, 20, 120)),
 		longStream(wrapFinalFrame("二。", false), longFinishFrame(1, "", 300, 30, 330)),
 	}}
 	observation = observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
 	summary = summarizeLong(observation.events)
 	if len(summary.usages) != 1 || summary.usages[0].InputTokens != 100 || summary.usages[0].OutputTokens != 50 || summary.usages[0].TotalTokens != 150 {
 		t.Fatalf("用量 = %+v", summary.usages)
+	}
+	if len(observation.calls) != 2 || !hasFinal(observation.calls[1].request) || summary.text != "一。\n\n二。" ||
+		rescueFinish(observation.events).FinishReason != "stop" || rescueResult(observation.progress).Recovery != "recovered:more" {
+		t.Fatalf("应是 W5 回执续接写完：调用 %d 次，汇总 = %+v，结果 = %+v", len(observation.calls), summary, rescueResult(observation.progress))
 	}
 }
 
@@ -1173,7 +1186,7 @@ func TestWrapBlockedKeepsReason(t *testing.T) {
 	}
 	// 同样的情形发生在续写轮：按明确拦截记结果 blocked（不是按 more=false 写完了的 recovered）
 	upstream = &longUpstream{streams: []string{
-		longStream(wrapFinalFrame("第一段。", true), wrapStop),
+		longStream(wrapW5Frame("第一段。"), wrapStop),
 		regenStream(`[13,"internal error"]`, wrapFinalFrame("第二段。", false), `[[[null,{"x":1}]]]`), "不应再发",
 	}}
 	observation = observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
@@ -1250,7 +1263,7 @@ func TestWrapPolicyFrame(t *testing.T) {
 			wrapShapeFrame(`[null,"丙"],[null,"丁"]`, true, false, true), wrapStop), text: "甲乙", bypass: "绕过=6 字节"},
 		{name: "策略提示帧带思考与正文", stream: longStream(plain("甲", true), plain("乙", true),
 			wrapShapeFrame(longPart("想", true)+","+longPart("丙", false), true, false, true), wrapStop), text: "甲乙", bypass: "绕过=6 字节"},
-		{name: "续写轮绕过", first: longStream(wrapFinalFrame("一。", true), wrapStop), stream: longStream(plain("甲：前面正常的一段正文。", true),
+		{name: "续写轮绕过", first: longStream(wrapW5Frame("一。"), wrapStop), stream: longStream(plain("甲：前面正常的一段正文。", true),
 			plain("乙", false), wrapStop), text: "一。\n\n甲：前面正常的一段正文。"},
 		{name: "写到单轮上限（W3）", limit: 20000, stream: longStream(good("一。"), wrapShapeFrame(wrapFinalPart("二。", true), true, false, true),
 			longFinishFrame(2, "", 10, 5, 15)), text: "一。\n\n二。"},
@@ -1357,7 +1370,7 @@ func TestWrapCompletedTrailer(t *testing.T) {
 	quota := `[8,"Resource has been exhausted (e.g. check quota)."]`
 	ghost := wrapFrame(wrapCallPart("lookup", wrapArgs(), ""))
 	undecided := wrapFrame(wrapCallPart("final", wrapArgs(wrapContentField("一。")), ""))
-	moreTrue := longStream(wrapFinalFrame("一。", true), wrapStop)
+	moreTrue := longStream(wrapW5Frame("一。"), wrapStop)
 	for _, test := range []struct {
 		name             string
 		streams          []string
@@ -1433,7 +1446,7 @@ func TestWrapToolFinishTrailer(t *testing.T) {
 func TestWrapThoughtOnlyAfterRescue(t *testing.T) {
 	model, defaults := wrapModel()
 	thought := longTextFrame("想一想", true)
-	moreTrue := longStream(wrapFinalFrame("一。", true), wrapStop)
+	moreTrue := longStream(wrapW5Frame("一。"), wrapStop)
 	done := longStream(wrapFinalFrame("二。", false), wrapStop)
 	normal, cut := receiptWith(wrapInstructionNormal), receiptWith(wrapInstructionCut)
 	for _, test := range []struct {
@@ -1575,7 +1588,7 @@ func TestWrapFailureErrorTrailer(t *testing.T) {
 	model, defaults := wrapModel()
 	quota := `[8,"Resource has been exhausted (e.g. check quota)."]`
 	ghost := wrapFrame(wrapCallPart("lookup", wrapArgs(), ""))
-	moreTrue := longStream(wrapFinalFrame("一。", true), wrapStop)
+	moreTrue := longStream(wrapW5Frame("一。"), wrapStop)
 	for _, test := range []struct {
 		name    string
 		streams []string

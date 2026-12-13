@@ -102,6 +102,8 @@ type Client struct {
 	// catalogShared 为按内容键共用的目录（见 shareCatalogLocked），catalogShareLimit 为下次重建前的容量；均受 catalogMu 保护
 	catalogShared     map[string]modelCatalog
 	catalogShareLimit int
+	// wrapPause 为 full- 工具包裹的进程内暂停记忆（按“目录模型 ID + 通道”，连续 3 次发一段就停暂停包裹 30 分钟，见 wrap_pause.go；零值可用）
+	wrapPause wrapPauseMemory
 }
 
 var _ Service = (*Client)(nil)

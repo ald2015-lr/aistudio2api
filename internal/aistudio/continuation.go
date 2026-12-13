@@ -464,14 +464,16 @@ type nextRound struct {
 	wrapPrefill   string
 }
 
-// mode 返回下一轮写进日志的方式（包裹的下一轮为包裹续写或包裹核对）
+// mode 返回下一轮写进日志的方式（仍包裹的回执续接轮为包裹续写或包裹核对，包裹降级之后的轮不算包裹）
 func (next nextRound) mode(plan *longOutputPlan) string {
 	switch {
 	case next.wrap && next.kind == rescueWrapCheck:
 		return ContinuationWrapCheck
 	case next.wrap && next.kind != rescueThought:
 		return ContinuationWrapContinue
-	case next.kind == 0:
+	case next.kind == 0, next.degrade && next.kind == rescueWrapMore:
+		// “发一段就停”的降级轮（docs/anti-truncation.md 3.6.8）已去掉 final 声明、是纯文本续写，记为模拟续写（接续方式补用户消息），不记包裹续写；
+		// W8 第 2 次的降级轮按它的触发记为异常结束续写
 		return plan.mode()
 	}
 	return next.kind.mode()
@@ -951,6 +953,12 @@ func (c *Client) decodeRounds(
 				prompt = true
 			}
 			seam = newSeamGuard(text.String(), prompt, sentRequest.endMarker)
+			if next.degrade && next.kind == rescueWrapMore {
+				// “发一段就停”的降级轮（docs/anti-truncation.md 3.6.7、3.6.8）：之前各轮的正文都是包裹交出的整段（有效 final 或绕过的正文），结尾正是
+				// 段的边界；接缝规则 1–4 都没命中、开头没有空白时照包裹的段间分隔另起一段（栅栏外 \n\n、栅栏内 \n），与回执续接时相同。W8 第 2 次的
+				// 降级轮照接缝规则 1–5
+				seam.separator = wrap.separator("")
+			}
 		}
 		// marker 为这一轮的结束标记处理（这一轮实际发出的请求加了标记时才有，见 end_marker.go）：在丢掉后续轮次的思考与接缝处理之后、放行之前，
 		// 看到的正是客户端收到的正文（接缝去掉的重写部分不再经过它，里面的代码栅栏不会被重复计入）。代码栅栏状态接上客户端预填充与之前各轮放行的
@@ -1281,6 +1289,20 @@ func (c *Client) decodeRounds(
 		} else {
 			verdict = run.judge(plan, outcome)
 		}
+		if wrapRound != nil && wrapRound.active {
+			// 进程内的包裹暂停记忆（按“目录模型 ID + 通道”，见 wrap_pause.go）：这一轮“发一段就停”记一次（连续第 3 次起暂停包裹 30 分钟）；交出 ≥2 个
+			// 有效 final、或第一轮就 more=false 写完时计数清零。其他情形（W8 等其他原因的降级、拦截等）不影响计数。认出即记、在下面的护栏之前：护栏
+			// （救援轮数用完、剩余输出额度不足、过载收紧、达到最多轮数）不让发降级轮时本请求不降级、账本不记 wrap_degraded 与 one_chunk、不写降级的
+			// WARN，按 3.16 体面结束，但模型照样“发一段就停”了，仍计入记忆（触发原因写在最终结果行里）
+			key := wrapPauseKey{model: plan.model, channel: wire.channel()}
+			judged := wrapRound.judgement()
+			switch {
+			case verdict.oneChunk:
+				c.wrapPause.noteOneChunk(key)
+			case judged.calls >= 2, round == 0 && judged.calls == 1 && judged.more == wrapMoreFalse:
+				c.wrapPause.reset(key)
+			}
+		}
 		class := roundErrorClass{}
 		if err != nil {
 			class = classifyRoundError(err)
@@ -1354,6 +1376,11 @@ func (c *Client) decodeRounds(
 				switch {
 				case verdict.kind == rescueMalformed:
 					// MALFORMED_RESPONSE 的续写轮不加任何说明
+				case verdict.oneChunk:
+					// 包裹降级（发一段就停，不是工具类中断引起）：之后不再包裹，按普通请求的规则判断（这一轮只有有效 final，通常不加）。迹象按去掉包裹的
+					// 客户端请求判断（wrap.plain 要到下面的 wrap.degrade 才设置，与它只差系统指令末尾的结束标记规则，不影响迹象）：这一段为空串或只重发
+					// 已送达的段、本轮没有可见正文时，要求联网等按请求判断的迹象照样认得出
+					upcoming.hint, hintSign = toolHintFor(wrap.client, state.finish, &state.parts, state.reasoning, verdict.plain)
 				case verdict.degrade:
 					// 包裹降级（W8 第 2 次，工具类中断引起）：之后不再包裹，按普通请求的规则加前两段工具说明（docs/anti-truncation.md 3.14.1）
 					upcoming.hint, hintSign = toolUnavailableHint, verdict.label
@@ -1392,9 +1419,17 @@ func (c *Client) decodeRounds(
 			upcoming.limit = roundLimit
 			if wrap != nil && !wrap.degraded {
 				if verdict.degrade {
-					// W8 第 2 次：降级为不包裹，再续写 1 轮（合并成纯文本模型轮、去掉 final 声明、加结束标记、补续写提示，docs/anti-truncation.md 3.6.8）
-					wrap.degrade(ctx, "工具类中断第 2 次（"+verdict.label+"）", run.same)
+					// W8 第 2 次或发一段就停：降级为不包裹，再续写 1 轮（合并成纯文本模型轮、去掉 final 声明、加结束标记、补续写提示，
+					// docs/anti-truncation.md 3.6.8）
+					reason := "工具类中断第 2 次（" + verdict.label + "）"
+					if verdict.oneChunk {
+						reason = wrapDegradeOneChunk
+					}
+					wrap.degrade(ctx, reason, run.same)
 					run.addFlag("wrap_degraded")
+					if verdict.oneChunk {
+						run.addFlag("one_chunk")
+					}
 					upcoming.degrade = true
 				} else {
 					// 仍包裹：回执续接，最新一批最后一条回执带指令（3.6.6）。已有正文之后的思考耗尽重发回到上一批的回执，指令与上一轮相同
@@ -1519,6 +1554,8 @@ func noteSeam(ctx context.Context, run *rescueRun, round int, seam *seamGuard) {
 	switch {
 	case seam.rule == seamRuleSpace:
 		run.addFlag("seam_space")
+		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 补上=%d 字节", round, seam.rule, seam.added))
+	case seam.rule == seamRuleSeparator:
 		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 补上=%d 字节", round, seam.rule, seam.added))
 	case seam.rule != "":
 		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 去掉=%d 字节", round, seam.rule, seam.trimmed))
