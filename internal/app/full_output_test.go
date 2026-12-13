@@ -132,7 +132,13 @@ func TestFullOutputFailureErrorNotRetried(t *testing.T) {
 				// 之前另一个模型的一次 403：上游这次正常返回过回复，与失败方式 partial 时一样记成功侧（连续 403 的计数清零）
 				service.forbidden.record("alice@example.com", "other-model", time.Now())
 				admin := &accessLogCapture{}
-				handler := api.NewHandler(failureErrorService{service}, api.Config{APIKey: "sk-test", Admin: admin})
+				var generate aistudio.Service = failureErrorService{service}
+				if trailer[:2] == "[8" {
+					// 第 7 步起允许换号的 full- 请求遇 429 换号接着写（不受失败方式影响，见 resume_switch_test.go）；这里固定到账号（不允许救援换号），
+					// 核对不换号时的 429 仍按失败方式 error 返回、账号状态只处理一次
+					generate = pinnedFailureErrorService{service, "alice@example.com"}
+				}
+				handler := api.NewHandler(generate, api.Config{APIKey: "sk-test", Admin: admin})
 				recorder, _ := postFallbackTo(t, handler, admin, endpoint.path, endpoint.body)
 				body := recorder.Body.String()
 				if recorder.Code != http.StatusBadGateway || !strings.Contains(body, "The response was interrupted upstream and could not be completed. Please retry.") ||

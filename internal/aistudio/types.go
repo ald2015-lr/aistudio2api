@@ -350,6 +350,15 @@ type GenerateRequest struct {
 	// KeepAbnormalFinish 为按官方形状输出的 Gemini 原生接口：异常结束且没有输出时仍以该结束原因结束，不按 ABNORMAL_FINISH_ERROR
 	// 改成错误（见 abnormal_finish.go），不参与编码
 	KeepAbnormalFinish bool `json:"-"`
+	// Resume 为救援换号交出的续写状态（第 7 步，docs/anti-truncation.md 3.12，见 resume.go）：full- 请求扣住期间某一轮因 429（额度类）、401
+	// （登录失效）或发出前被由 429 写入的额度类冷却拦下而交出 *ResumableError 后，生成服务把它挂在下一次尝试上，Generate 按它接着写
+	// （第 0 轮直接发续写轮，之前各轮的正文与来源先放进扣住缓冲）。只在 Playground 上读（本期 Build 不读，生成服务对带它的尝试限定 Playground），
+	// 不参与编码
+	Resume *ResumeState `json:"-"`
+	// ResumeSwitch 为这个请求允许救援换号（docs/anti-truncation.md 3.12.4，由生成服务每次尝试设置）：指定账号、带已上传文件、Interaction 带图绑定、
+	// 借自补充池的跨号池账号、只能经 Build 处理（Playground 已返回输入超过账号上限）的请求不允许（遇到 429/401 照旧体面结束），降级判定请求允许。本期只对 full- 请求生效（long- 已交出后的续写运行在后续子步），
+	// 不参与编码
+	ResumeSwitch bool `json:"-"`
 	// continuation 为官网自动续写本轮的编码设置（轮次、续写 token 与输出总上限），只在 Client 的续写循环内设置
 	continuation *officialContinuation
 }

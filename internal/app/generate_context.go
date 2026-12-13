@@ -633,6 +633,29 @@ func (c *generateContext) endHold() {
 	c.armLocked(deadline)
 }
 
+// resumeSwitchWait 在 full- 扣住期间某一轮因账号失败交出续写状态、回到换号循环时调用（救援换号，第 7 步，docs/anti-truncation.md 3.12；在 endHold
+// 之后）：换号等待（选号、排队、冷启动与新账号的第一次发送）期间不算之前的等待——到此为止的时间都不计入首事件前期限，从此刻起重新给一个完整的
+// 首事件前期限（REQUEST_TIMEOUT），不超过总时长上限。新账号的尝试一开始就扣住（续写状态里的已写内容先放进扣住缓冲），之后照扣住期间的规则按上游
+// 活动判空闲、登记续写这一轮的结束函数。首事件后、扣住中、已结束或为 nil 时不做任何事
+func (c *generateContext) resumeSwitchWait() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil || c.stage != generateStarting || c.held {
+		return
+	}
+	if elapsed := time.Since(c.startedAt); elapsed > c.heldFor {
+		c.heldFor = elapsed
+	}
+	deadline := c.startedAt.Add(c.startLimit + c.heldFor)
+	if ceiling := c.startedAt.Add(c.maxDuration); deadline.After(ceiling) {
+		deadline = ceiling
+	}
+	c.armLocked(deadline)
+}
+
 // renewTotal 在 long- 自动续写开始新一轮时调用（见 long_output.go）：首事件后的总时长上限从此刻重新计算（照上游每轮重新计时的做法），
 // 多轮续写的长输出不会被按整段计算的总时长上限截断；每一轮仍受总时长上限约束，整段从建立上下文算起不超过绝对总时长上限
 // （longLimit，到期按总时长上限截断，原因里的期限为它）。首事件前、已结束或为 nil 时不做任何事并返回 false

@@ -32,7 +32,8 @@ import (
 //     并照流内错误的规则写上游 4xx 证据行、处理账号状态（额度冷却、登录失效），请求按 max_tokens 正常结束；最后写一行抗截断的结果
 //     （已救回、未救回、救援轮被拦截或不续写的原因），recovery 写进访问日志。
 //
-// 续写在同一个租约上进行：不换号、不重新排队（主用模型的排队预算只在第一轮选号时生效），租约在整段输出结束后才释放；
+// 续写在同一个租约上进行：不换号、不重新排队（主用模型的排队预算只在第一轮选号时生效），租约在整段输出结束后才释放（full- 扣住期间因 429/401
+// 换号接着写见 resume_switch.go）；
 // 用量账本、重复回复检测与降级判定只看合并后的一条事件流，各记一次
 
 // longOutputBuildNote 为 long-、full- 请求的尝试经 Build 通道发送时写的说明（%s 为前缀写法，见 antiTruncationPrefix）：第 4 步起 Build 上同样续写与
@@ -128,6 +129,22 @@ type continuationAttempt struct {
 	rounds *atomic.Bool
 	// ctx 为请求上下文：合并进回复的轮数与 extended 写进它的访问日志（账本 rounds、recovery 列，见 longOutputRecovery）；为 nil 时不写
 	ctx context.Context
+	// scope 为这次尝试的号池范围（借自补充池的跨号池账号为补充池，与换号循环处理首事件错误时相同）；deniedRequest 返回 403 无权限登记的请求概况。
+	// 只在换号接着写的新账号没有任何上游输出就以续写失败结束时用（按首事件错误的规则处理这个账号，见 continuationFailureState）
+	scope         aistudio.PoolScope
+	deniedRequest func() *permissionDeniedRequest
+	// signals 为续写失败交给换号循环的标记（见 continuationSignals）；为 nil 时不记
+	signals *continuationSignals
+}
+
+// continuationSignals 为一次尝试的续写失败交给换号循环的标记（解码 goroutine 写、换号循环在收到首个事件或这次尝试结束后读；full- 扣住的内容在续写
+// 失败之后才放出，标记总在首事件之前写好）：
+//   - noOwnOutput：换号接着写的新账号一个字都没有就以续写失败结束（aistudio.ContinuationProgress.NoOwnOutput，第 7 步）：交出的是之前账号写的内容，
+//     这个账号已按首事件错误的规则处理过一次，换号循环收到首事件时不再记成功侧（不清连续 403 计数、需要登录记录、限流档位与坏号记忆）；
+//   - authFailed：续写失败是登录失效、已复核标记过（full- 扣住时的救援轮 401）：换号循环收到首事件时照常记成功侧，但不清登录复核的退避与
+//     需要登录记录（否则刚写下的记录被这次请求的“成功”清掉）
+type continuationSignals struct {
+	noOwnOutput, authFailed atomic.Bool
 }
 
 // longOutputRecovery 把 long- 合并进回复的上游生成轮数与结果写进访问日志：轮数大于 1（发过写到单轮上限之后的延长轮）时结果为
@@ -179,7 +196,8 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 			// 体面结束（docs/anti-truncation.md 3.13）；正文开始后上游静默到期同样只结束第一轮（第 5 步，写一行 WARN）。各轮经单次调用时
 			// （Build 只限付费权益的模型，生成期间没有任何上游字节）不按静默判断，先于登记记下（本次尝试的各轮相同）
 			attempt.phase.setUnaryRounds(progress.Unary)
-			attempt.phase.beginFirstRound(service.quietLoggedInterrupt(attempt, 1, progress.Interrupt))
+			// 救援换号接着写（第 7 步）时这次尝试的第一轮就是续写轮，轮次按续写状态（progress.Round）
+			attempt.phase.beginFirstRound(service.quietLoggedInterrupt(attempt, max(progress.Round, 1), progress.Interrupt))
 		case aistudio.ContinuationResult:
 			attempt.phase.endLongRound()
 			if attempt.ctx != nil && progress.Recovery != "" {
@@ -230,6 +248,13 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 			if !attempt.fullOnly {
 				attempt.phase.renewTotal()
 			}
+		case aistudio.ContinuationSwitching:
+			// 救援换号（第 7 步，docs/anti-truncation.md 3.12.2 共同部分第 2、3 条）：这一轮因账号失败准备换号接着写，只写日志，不处理账号状态
+			// （不调 continuationFailureState：full- 由换号循环处理一次，免得同一个 429/401 被处理两次——出过字的账号被升档、端口限流计数与坏号记忆多记、
+			// 4xx 证据写两遍）
+			attempt.phase.endLongRound()
+			activity.resume()
+			service.requests.logRequestProgress(requestID, accountLabel, "WARN", continuationSwitchingMessage(progress))
 		case aistudio.ContinuationFailed:
 			attempt.phase.endLongRound()
 			activity.resume()
@@ -247,7 +272,7 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 			if !progress.LogOnly {
 				// long- 请求按配置返回错误时只写日志：错误另作为流内错误交给转发处理一次账号状态，不重复处理。full- 请求两种失败方式都在这里
 				// 处理（按配置返回错误时错误作为首个事件到达，换号循环不再按首事件错误处理，见 generateForModel 的 antiTruncationFailed）
-				service.continuationFailureState(attempt, progress.Round, progress.Err)
+				service.continuationFailureState(attempt, progress.Round, progress.Err, progress.NoOwnOutput)
 			}
 			// 发送阶段失败的这一轮没有输出，输出中途失败的这一轮已输出的部分合并进了回复
 			if progress.Sending {
@@ -279,10 +304,16 @@ func (service *trackedService) quietLoggedInterrupt(attempt continuationAttempt,
 
 // continuationFailureState 对续写后续轮次（第 round 轮）的失败照流内错误的规则处理（见 forwardEvents）：上游 4xx（发送时或流内）同样
 // 记一行证据，末尾加“自动续写第 N 轮”（这一轮的失败不走 forwardEvents，见 upstream_error_log.go）；上游 401 经账户池的复核标记登录失效，
-// 额度 429 写回冷却（已输出内容后的失败，不升档）；发出前被冷却拦下、输入超过上限等其他错误不处理
-func (service *trackedService) continuationFailureState(attempt continuationAttempt, round int, err error) {
+// 额度 429 写回冷却（已输出内容后的失败，不升档）；发出前被冷却拦下、输入超过上限等其他错误不处理。
+// noOwnOutput 为换号接着写的新账号一个字都没有就以这个错误结束（第 7 步，docs/anti-truncation.md 3.12.4“账号照常冷却或复核”）：这个账号这次没有
+// 正常输出过，按首事件错误的规则处理一次——额度 429 可以升档（applyQuotaCooldown 的 escalate 为真），403 无权限照单模型 403 的规则（连续 403 计数与
+// 自动暂停、号池级 403、登记、阶梯冷却与需要验证账号，见 applyModelDenied）；换号循环收到首事件时不再记它的成功侧（见 continuationSignals）
+func (service *trackedService) continuationFailureState(attempt continuationAttempt, round int, err error, noOwnOutput bool) {
 	if err == nil {
 		return
+	}
+	if noOwnOutput && attempt.signals != nil {
+		attempt.signals.noOwnOutput.Store(true)
 	}
 	service.logUpstreamClientError(attempt.requestID, attempt.accountLabel, err, fmt.Sprintf("自动续写第 %d 轮", round))
 	lease := attempt.lease
@@ -294,6 +325,9 @@ func (service *trackedService) continuationFailureState(attempt continuationAtte
 		return
 	}
 	if aistudio.DefinitiveAuthenticationFailure(err) {
+		if attempt.signals != nil {
+			attempt.signals.authFailed.Store(true)
+		}
 		marked, stateErr := lease.MarkAuthenticationFailure(err)
 		switch {
 		case stateErr != nil:
@@ -304,11 +338,41 @@ func (service *trackedService) continuationFailureState(attempt continuationAtte
 		}
 		return
 	}
+	pool := attempt.pool
+	if noOwnOutput {
+		pool = attempt.scope
+		if isPermissionDenied(err) && !aistudio.DefinitiveWAARuntimeFailure(err) {
+			// 首事件错误的单模型 403（换号循环里同样的判断：这里没有文件绑定、不是带图 Interaction 请求）
+			accountID := lease.Account().ID
+			if !accountLevelPermissionDenied(err.Error()) {
+				service.recordForbiddenPause(lease, accountID, attempt.accountLabel, attempt.modelID)
+			}
+			if attempt.ctx != nil && attempt.ctx.Err() == nil && attempt.deniedRequest != nil {
+				denied := service.applyModelDenied(
+					attempt.ctx, lease, attempt.requestID, accountID, attempt.accountLabel, attempt.modelID, pool, err, err, attempt.deniedRequest, nil,
+				)
+				for _, stateErr := range denied.stateErrs {
+					service.requests.logRequestProgress(attempt.requestID, attempt.accountLabel, "WARN", "自动续写失败后写回账号状态失败 | 原因="+progressReason(stateErr))
+				}
+			}
+			return
+		}
+	}
 	if _, ok, stateErr := service.applyQuotaCooldown(
-		lease, attempt.accountLabel, attempt.modelID, err, "自动续写的后续轮次", attempt.pool, false, true,
+		lease, attempt.accountLabel, attempt.modelID, err, "自动续写的后续轮次", pool, noOwnOutput, true,
 	); ok && stateErr != nil {
 		service.requests.logRequestProgress(attempt.requestID, attempt.accountLabel, "WARN", "自动续写失败后写回账号冷却失败 | 原因="+progressReason(stateErr))
 	}
+}
+
+// continuationSwitchingMessage 为这一轮因账号失败准备换号接着写的进度行（WARN，只写日志，不含正文）
+func continuationSwitchingMessage(progress aistudio.ContinuationProgress) string {
+	finish := progress.RoundFinish
+	if finish == "" {
+		finish = "-"
+	}
+	return fmt.Sprintf("自动续写 | 第 %d 轮因账号失败准备换号接着写 | 方式=%s | 本轮结束原因=%s | 原因=%s | 已输出=%d 字节 | 累计输出=%d | 总上限=%d | 错误=%s",
+		progress.Round, progress.Mode, finish, progress.Stop, progress.VisibleBytes, progress.Output, progress.Total, progressReason(progress.Err))
 }
 
 // continuationWaitMessage 为下一轮等号池准入的进度行（同一轮同一原因最多一行）：原因的写法与重新生成、续写回退不准入时的请求说明相同

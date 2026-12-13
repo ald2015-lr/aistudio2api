@@ -23,7 +23,8 @@ import (
 // 代码执行与搜索来源不再停止续写（方案 3.10）。模型已经表现出想调工具之后，重新生成与救援轮在系统指令末尾加工具说明（tool_unavailable_hint.go）；
 // 同样的原因反复出现就停（同因护栏，same_cause.go）。加了结束标记的请求（end_marker.go）以 stop 结束却缺标记时发一轮标记核对（第 2 行，
 // 每请求 1 次）。full- 请求的判定与 long- 相同，交付由 Generate 扣住、一次放出（full_output.go）；用了工具包裹的 full- 另按判定增量 W1–W11
-// （wrap.go 的 judgeWrap）判定。救援换号见方案第 7 步
+// （wrap.go 的 judgeWrap）判定。full- 扣住期间的 429（额度类）、401 与由 429 写入的额度类冷却换号接着写（第 7 步，判定表第 14a 行，见 resume.go 的
+// switchVerdict）；long- 已交出后的换号在后续子步
 
 const (
 	// AntiTruncationDefaultRounds 为每请求最多的救援轮数（第 8 步之前的常量，docs/anti-truncation.md 1.1 第 15 条）
@@ -117,7 +118,8 @@ func classifyRoundError(err error) roundErrorClass {
 	case cause == "deadline":
 		class.trigger = "deadline"
 	case cause == "429", cause == "401", strings.HasPrefix(cause, "trailer_4xx:"):
-		// 第 7 步之前 429/401 不换号（判定表第 14a 行）：与其他 4xx 一样体面结束，账号状态照流内错误处理
+		// 429/401 不能断点续写：允许救援换号的 full- 请求由 judgeError 换号接着写（判定表第 14a 行，见 switchVerdict），其余与其他 4xx 一样体面结束，
+		// 账号状态照流内错误处理
 		class.trigger = "4xx"
 	case strings.HasPrefix(cause, "trailer_5xx:"):
 		class.continuable = true
@@ -233,6 +235,8 @@ type roundOutcome struct {
 	thoughtCapped bool
 	// marker 为这一轮的请求加了结束标记（end_marker.go），markerAtEnd 为本轮结束时标记在结尾（已删掉）；checkRound 为这一轮是标记核对轮
 	marker, markerAtEnd, checkRound bool
+	// received 为这一轮收到过用量与结束之外的事件（救援换号时没有任何输出的这一轮换号后原样重发，见 switchVerdict）
+	received bool
 }
 
 // roundVerdict 为一轮的判定结果
@@ -270,6 +274,10 @@ type roundVerdict struct {
 	// quietDegrade 为包裹轮因上游静默被判断流连续第 2 次（第 5 步，见 judgeWrap）：降级为不包裹再续写 1 轮（断点续写、续写提示），降级原因为
 	// wrapDegradeQuiet，不计入包裹暂停记忆，工具说明按普通请求的规则判断
 	wrapTool, degrade, oneChunk, quietDegrade bool
+	// switchAccount 为这一轮因账号失败（429、401、由 429 写入的额度类冷却，判定表第 14a 行）换号接着写（第 7 步，见 resume.go 的 switchVerdict）：
+	// 发救援轮之前交出 *ResumableError；resend 为这一轮没有任何输出（发送阶段就失败、或一个事件都没收到），换号后原样重发这一轮（救援轮不另占救援轮数，
+	// 延长轮这时占一轮救援，见 decodeRounds）
+	switchAccount, resend bool
 }
 
 // rescueRun 为一次 Generate 里抗截断的计数与记录（救援轮数、触发码；每请求 1 次的各类续写与同一类断流记在请求的同因护栏上）。
@@ -295,11 +303,19 @@ type rescueRun struct {
 	prevRescue  bool
 	// reported 为已报告过最终结果（ContinuationResult，见 report）
 	reported bool
+	// switchAllowed 为这个请求允许救援换号（第 7 步：本期只有 full- 请求，GenerateRequest.ResumeSwitch 由生成服务按 docs/anti-truncation.md 3.12.4
+	// 设置；换号后按接手那次尝试的请求重新设置）；switches 为已换号的次数（每请求最多 resumeMaxSwitches 次，随续写状态交出、接着算）
+	switchAllowed bool
+	switches      int
+	// ownOutput 为这次 Generate（这个账号）已收到过上游输出（用量与结束之外的事件）：不是换号接着写时恒为真；换号接着写时从假起，第 0 轮还没有任何
+	// 输出就又遇到账号失败时交出的 *ResumableError 不带“已有上游输出”标记、不占换号次数（见 decodeRounds 的 handoff），以别的错误体面结束时失败进度
+	// 带 NoOwnOutput（生成服务按首事件错误的规则处理这个账号一次，不记成功侧）
+	ownOutput bool
 }
 
 // newRescueRun 按请求的抗截断参数建立这一次 Generate 的计数
 func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun {
-	run := &rescueRun{maxRounds: AntiTruncationDefaultRounds, held: request.FullOutput}
+	run := &rescueRun{maxRounds: AntiTruncationDefaultRounds, held: request.FullOutput, switchAllowed: resumeSwitchAllowed(request), ownOutput: true}
 	if options := request.AntiTruncation; options != nil {
 		run.maxRounds = min(max(options.MaxRounds, 0), 8)
 		// 救不回时返回错误对全部 full- 请求（一次性交付，客户端要求流式也管）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出
@@ -320,6 +336,19 @@ func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun 
 		run.addFlag("hint")
 	}
 	return run
+}
+
+// resumeSwitchAllowed 判断请求允许救援换号（第 7 步）：生成服务按 docs/anti-truncation.md 3.12.4 允许（ResumeSwitch），并且是 full- 请求（扣住阶段，
+// 换号循环接着写）。long- 已交出后的续写运行在后续子步，long- 遇 429/401 仍按判定表第 14 行体面结束
+func resumeSwitchAllowed(request GenerateRequest) bool {
+	return request.ResumeSwitch && request.FullOutput
+}
+
+// clone 返回计数与记录的独立副本（同因护栏是请求级的同一个对象，不复制；救援换号接着写时从续写状态取，见 decodeRounds）
+func (run *rescueRun) clone() *rescueRun {
+	copied := *run
+	copied.triggers, copied.labels, copied.flags = slices.Clone(run.triggers), slices.Clone(run.labels), slices.Clone(run.flags)
+	return &copied
 }
 
 // addTrigger 记下一次触发
@@ -489,6 +518,10 @@ func (run *rescueRun) judgeError(plan *longOutputPlan, outcome roundOutcome) rou
 		// 第一轮还没向下游交出内容：与现在完全相同，原样交回（重新生成、换号或报错）
 		return roundVerdict{action: actionReturn}
 	case !class.continuable:
+		// 第 7 步：429（额度类）、401、发出前被由 429 写入的额度类冷却拦下，而请求允许换号、换号次数没用完时换号接着写（判定表第 14a 行）
+		if verdict, ok := run.switchVerdict(plan, outcome, outcome.sendFailed || !outcome.received); ok {
+			return verdict
+		}
 		return run.errorGraceful(plan, class, outcome)
 	}
 	// 浏览器无回应每请求最多 1 轮、同一类断流连续 2 次就停，由同因护栏检查（见 sameCause）
@@ -558,7 +591,7 @@ func (run *rescueRun) judgeAfterFinish(plan *longOutputPlan, outcome roundOutcom
 }
 
 // errorGraceful 为以不可续写的错误结束的一轮按 3.16 体面结束（判定表第 12、14、14a 行）：保留已写内容，触发码与原因按错误的分类，
-// provider_finish_reason 为 interrupted。官网续写计划上的流尾 429、401（第 14a 行；第 7 步之前不换号、体面结束）同样是官网续写中途断开，
+// provider_finish_reason 为 interrupted。官网续写计划上的流尾 429、401（第 14a 行；不换号的请求体面结束）同样是官网续写中途断开，
 // 附加标志 official_break（第 22 行）；续写后的输入超过账号输入上限属第 14 行，不加
 func (run *rescueRun) errorGraceful(plan *longOutputPlan, class roundErrorClass, outcome roundOutcome) roundVerdict {
 	inputLimit := InputTokenLimitError(outcome.err)
@@ -697,7 +730,9 @@ func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome r
 		return run.sameCauseVerdict(verdict, stop)
 	}
 	switch {
-	case !exempt && verdict.kind != rescueThought && run.prevRescue && outcome.roundText < rescueSamePlaceBytes && run.prevTrigger == verdict.trigger:
+	case !exempt && verdict.kind != rescueThought && run.prevRescue && outcome.roundText < rescueSamePlaceBytes && run.prevTrigger == verdict.trigger &&
+		!verdict.switchAccount:
+		// 救援换号（第 7 步）不算“同一位置反复断”：429/401 是账号的问题、与断在哪里无关，每次都换到新账号；次数由每请求 2 次的换号上限管
 		return stopVerdict(verdict, fmt.Sprintf("同一位置反复断（救援轮新增 %d 字节又以同一原因结束）", outcome.roundText))
 	case (verdict.kind != rescueThought || !verdict.plain) && remaining < rescueMinBudget:
 		// 思考耗尽重发（不带模型轮，作废第一轮的配额）不受这一条限制；包裹在已有正文之后的思考耗尽重发（回到上一批的回执）照常

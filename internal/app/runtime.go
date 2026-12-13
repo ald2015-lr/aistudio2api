@@ -5736,6 +5736,17 @@ func (service *trackedService) generateForModel(
 	// longNotes 为 long- 请求在各次尝试之间共用的日志去重（不续写的原因一个请求最多写一次，见 long_output.go）
 	longBuildNoted := false
 	longNotes := &longOutputNotes{}
+	// resume 为救援换号交出的续写状态（第 7 步，docs/anti-truncation.md 3.12.2 full- 部分，见 aistudio/resume.go）：full- 请求扣住期间已得到可见正文后
+	// 某一轮因 429（额度类）、401 或发出前被由 429 写入的额度类冷却拦下，生成服务交出 *aistudio.ResumableError，之后的尝试都带着它（挂在
+	// request.Resume 上，每次尝试开头恢复 request.Contents 不影响它）、一律限定 Playground；循环以错误结束而带着它时按失败方式交出已写内容（见
+	// finishResumeState）。每次尝试按 resumeSwitchAllowed 设置请求允许救援换号（3.12.4）；resumeSwitch 为交出续写状态、还没写“救援换号”那一行的
+	// 换号（新账号要等选到后才知道），resumeFrom 为它的原账号；resumeLabel 为最后一个出过字的账号（换不成时账本与访问日志的目标账号），resumeChannel 为
+	// 它的通道（回复指纹按它记）
+	var resume *aistudio.ResumeState
+	var resumeSwitch *aistudio.ResumableError
+	resumeFrom, resumeLabel, resumeChannel := "", "", ""
+	// resumeHeldAt 为第一次交出续写状态的那次尝试扣住第一个上游事件的时刻（换号接着写完时请求日志的生成速度从它起算，见 firstHeldAt）
+	var resumeHeldAt time.Time
 	pauses := service.buildPauses()
 	// authFailures：本请求遇到的登录失效（上游 401 / Code 16、登录页跳转）次数，超过 authFailureSwitchLimit 次换号后不再换号
 	authFailures := 0
@@ -5862,6 +5873,7 @@ func (service *trackedService) generateForModel(
 		progress.beginAttempt()
 		probe.beginAttempt()
 		request.Contents = originalContents
+		request.Resume = resume
 		selectionAccountID := requestedAccountID
 		recoveringAccount := recoveryAccountID != ""
 		if recoveryAccountID != "" {
@@ -5893,6 +5905,11 @@ func (service *trackedService) generateForModel(
 			selection.Pool = aistudio.PoolScopeExtra
 		}
 		if resourceID != "" || request.Config.SpeechConfig != nil && request.Config.SpeechConfig.Mode != "" {
+			selection.PlaygroundOnly = true
+		}
+		if resume != nil {
+			// 带续写状态的尝试一律限定 Playground（docs/anti-truncation.md 3.12.2 full- 第 2 条）：本期 Build 不读续写状态，落到 Build 等于从头重新生成；
+			// PlaygroundFirst 选不到 Playground 时不去掉条件、不落到 Build（选不到就按失败方式交出已写内容）
 			selection.PlaygroundOnly = true
 		}
 		if buildOnly && !selection.PlaygroundOnly {
@@ -6346,6 +6363,13 @@ func (service *trackedService) generateForModel(
 		// 租约所在的出口与分区通道（现场提升时已跟到新 Worker 的出口，见 acquireLease）：这次尝试的结果按它交给出口判定器（见 egress_guard.go）
 		egressKey, egressUltra := lease.EgressKey(), lease.EgressLane() == aistudio.EgressLaneUltra
 		accountLabel := lease.Account().Config.Label
+		if resumeSwitch != nil {
+			// 救援换号的那一行（docs/anti-truncation.md 3.12.5）：新账号选到后才知道，在这里补写（账号按管理页的显示名）
+			message := resumeSwitchMessage(resumeSwitch, resumeFrom, accountLabel)
+			trace.Note(message)
+			service.requests.logRequestProgress(request.ID, accountLabel, "WARN", message)
+			resumeSwitch = nil
+		}
 		if lease.ClaimRateWindowNote() {
 			// 这个租约刚好占满账号的每分钟窗口（同一账号 10 分钟最多一条，名额在这里写日志时才占用，转写等不写日志的路径不占用）
 			service.requests.log(accountLabel, "INFO", fmt.Sprintf(
@@ -6591,11 +6615,15 @@ func (service *trackedService) generateForModel(
 		if gate := diag.guard(); gate != nil {
 			attemptCtx = aistudio.ContextWithSentInputObserver(attemptCtx, gate.observeSentInput)
 		}
+		// signals 为这次尝试的续写失败交给下面的标记（换号接着写的新账号没有任何上游输出、续写失败是登录失效，见 continuationSignals）
+		signals := &continuationSignals{}
 		if request.LongOutput || request.FullOutput {
 			attemptCtx = aistudio.ContextWithContinuationObserver(attemptCtx, service.continuationObserver(continuationAttempt{
 				requestID: request.ID, accountLabel: accountLabel, modelID: modelID, pool: aistudio.PoolScopeFromContext(requestCtx),
 				lease: lease, phase: phase, activity: activity, notes: longNotes, rounds: streamed, ctx: requestCtx,
 				prefix: antiTruncationPrefix(request), full: request.FullOutput, fullOnly: request.FullOutput && !request.LongOutput,
+				scope: attemptScope, signals: signals,
+				deniedRequest: func() *permissionDeniedRequest { return permissionDeniedRequestOf(requestCtx, entry, modelID) },
 			}))
 		}
 		// OMNI_IMAGE_BINDING 每次尝试读取一次（管理页保存后下一次尝试立即按新值），binding 与下面带图 403 的日志用同一个值；
@@ -6610,6 +6638,11 @@ func (service *trackedService) generateForModel(
 		generated := false
 		if err == nil {
 			generated = true
+			if request.FullOutput {
+				// 救援换号只对 full- 请求（本期，long- 已交出后的续写运行在后续子步）。只能经 Build 处理的请求（buildOnly：Playground 已返回输入超过
+				// 账号上限）不换号：带续写状态的尝试只用 Playground（本期 Build 不读续写状态），换到的账号注定又是输入超限
+				request.ResumeSwitch = resumeSwitchAllowed(unbound, interactionModel, borrowed, cross) && !buildOnly
+			}
 			source, err = service.service.Generate(attemptCtx, request)
 			// 发送时 Worker 不在了、在这个租约内重新启动时可能换了端口：租约在发送前已跟到实际出口（见 RebindEgress），重读一次
 			egressKey, egressUltra = lease.EgressKey(), lease.EgressLane() == aistudio.EgressLaneUltra
@@ -6728,9 +6761,12 @@ func (service *trackedService) generateForModel(
 				Key: egressKey, AccountID: request.AccountID, Ultra: egressUltra, Outcome: egressSuccess, At: now,
 			})
 			// 真正成功过的账户：清掉登录复核的退避（见 auth_recheck.go）、需要登录记录（停放的疑似，见 auth_required.go；没有记录时只取读锁）
-			// 与坏号记录，记为近期成功（预热与替补优先，见 bad_accounts.go）
-			service.authRecheck.noteSuccess(request.AccountID)
-			service.forgetAuthRecord(request.AccountID, authClearRequestOK, false)
+			// 与坏号记录，记为近期成功（预热与替补优先，见 bad_accounts.go）。full- 扣住时救援轮的 401 已在续写失败时复核标记过（扣住的内容在那之后
+			// 才放出）：不清登录复核的退避与需要登录记录
+			if !signals.authFailed.Load() {
+				service.authRecheck.noteSuccess(request.AccountID)
+				service.forgetAuthRecord(request.AccountID, authClearRequestOK, false)
+			}
 			service.workers.badAccountMemory().observe(request.AccountID, accountLabel, egressSuccess)
 			service.permissionDeniedSucceeded(request.AccountID, modelID, lease.Channel(), lease.CheckedAt())
 			if lease.Channel() == aistudio.ChannelBuild {
@@ -6758,7 +6794,13 @@ func (service *trackedService) generateForModel(
 			api.SetAccessLogTarget(requestCtx, first.ProviderModel, accountLabel)
 			temporaryCopies = attemptCopies
 			firstHeldAt = firstEvent.heldSince()
-			upstreamResponded()
+			if !resumeHeldAt.IsZero() && (firstHeldAt.IsZero() || resumeHeldAt.Before(firstHeldAt)) {
+				// 救援换号接着写完（第 7 步）：交出的用量是各账号合并的，生成速度从第一个账号扣住第一个上游事件的时刻起算，不从新账号这次尝试起算
+				firstHeldAt = resumeHeldAt
+			}
+			if !resumeNoOutput(request, signals) {
+				upstreamResponded()
+			}
 			trace.FinishAttempt(nil)
 			// 成功尝试的上下文在事件流转发结束后才取消
 			finishAttempt = cancelAttempt
@@ -6787,13 +6829,38 @@ func (service *trackedService) generateForModel(
 		// 工具约束违约（必须调用时扣住事件，违约多半作为这次尝试的首个事件到达，见 aistudio/tool_guard.go）：上游账号与出口这次都正常
 		// 返回了回复，照收到首事件记成功侧（与违约在首事件之后到达时相同），不计入出口的其他失败（见 egressCountsOther）
 		var contractErr *aistudio.ToolContractError
-		if generated && requestCtx.Err() == nil && (antiTruncationFailed || errors.As(attemptErr, &contractErr)) {
+		// resumable：full- 扣住期间某一轮因账号失败交出续写状态（救援换号，第 7 步，见 aistudio/resume.go）。账号状态只在这里处理一次
+		// （docs/anti-truncation.md 3.12.2 共同部分第 3 条：生成服务的“准备换号”进度只写日志）：4xx 证据一行、401 照常复核标记、额度 429 写一次冷却；
+		// 这个账号已有上游输出（resumable.Output）时与流内错误一样不升档（applyQuotaCooldown 的 escalate 为假），上游这次正常输出过内容，照收到首事件
+		// 记成功侧（与 long- 收到首事件后才出错相同的先后）
+		var resumable *aistudio.ResumableError
+		resumed := errors.As(attemptErr, &resumable) && resumable.State != nil
+		resumeOutput := resumed && resumable.Output
+		if generated && requestCtx.Err() == nil && (antiTruncationFailed || resumeOutput || errors.As(attemptErr, &contractErr)) &&
+			!resumeNoOutput(request, signals) {
 			upstreamResponded()
 		}
 		// 上游返回的 4xx（不只 429）在请求日志记一行证据：方法、状态、文案、details 类型与原文（见 upstream_error_log.go）；
 		// 抗截断救不回的错误已在续写进度里记过（末尾写“自动续写第 N 轮”），不重复
-		if !antiTruncationFailed {
+		switch {
+		case resumed:
+			service.logUpstreamClientError(request.ID, accountLabel, attemptErr, fmt.Sprintf("自动续写第 %d 轮", resumable.Round))
+		case !antiTruncationFailed:
 			service.logUpstreamClientError(request.ID, accountLabel, attemptErr, "")
+		}
+		if resumed {
+			resume, resumeSwitch, resumeFrom = resumable.State, resumable, accountLabel
+			if resumeOutput {
+				resumeLabel, resumeChannel = accountLabel, string(lease.Channel())
+			}
+			if resumeHeldAt.IsZero() {
+				// 第一个账号扣住第一个上游事件的时刻（换号接着写完时的生成速度从它起算）
+				resumeHeldAt = firstEvent.heldSince()
+			}
+			// 换号等待不算之前的等待：从此刻起重新给一个完整的首事件前期限（见 generateContext.resumeSwitchWait）
+			phase.resumeSwitchWait()
+			// 带续写状态时循环以额度不足结束也不改用其他模型（见循环后的 finishResumeState），选号与额度失败的日志不写“交给 MODEL_FALLBACKS”
+			quota.fallback = false
 		}
 		trace.FinishAttempt(err)
 		failedAttempt := api.RequestAttempt{
@@ -7033,7 +7100,7 @@ func (service *trackedService) generateForModel(
 		// quotaSameAccount 为额度冷却后不换号、在同账号另一通道再试（进度写“同账号换通道重试”）；
 		// bare 为生成本身返回的裸限流（已由 applyQuotaCooldown 交给出口判定器，见 rate_limit_guard.go）
 		quotaFailure, quotaKind, quotaSameAccount, bare := false, "", false, false
-		if cooldown, ok, stateErr := service.applyQuotaCooldown(lease, accountLabel, modelID, attemptErr, "", attemptScope, true, generated); ok {
+		if cooldown, ok, stateErr := service.applyQuotaCooldown(lease, accountLabel, modelID, attemptErr, "", attemptScope, !resumeOutput, generated); ok {
 			cooled = true
 			now := time.Now()
 			bare = cooldown.Escalate && generated
@@ -7064,8 +7131,9 @@ func (service *trackedService) generateForModel(
 			if stateErr != nil {
 				err = errors.Join(err, stateErr)
 				retryable = false
-			} else if !cooldown.Global && !verdict.Limited &&
+			} else if !cooldown.Global && !verdict.Limited && !resumed &&
 				service.pool.AccountChannelAvailable(request.AccountID, channelFallback(retrySelection)) {
+				// 救援换号的账号不在同账号另一通道再试（带续写状态的尝试只用 Playground，被换下的账号显式留在排除名单里）
 				// 出口限流时同账号换通道同样经被限的出口，不再探测
 				delete(attempted, request.AccountID)
 				maxAttempts++
@@ -7087,7 +7155,8 @@ func (service *trackedService) generateForModel(
 		}
 		// 已发往上游、与出口有关的其他失败（5xx、首事件超时、带指标的限额、403 等）计入出口被拒比例的分母（见 egressOtherOutcome）；
 		// 带图 Interaction 请求的 403 与出口无关，不计
-		if !imageDenied && egressOtherOutcome(requestCtx, generated, coolingDown, bare, attemptErr) {
+		// 救援换号的账号已有上游输出时照收到首事件记过成功侧（上面的 upstreamResponded），之后的失败与 long- 已输出后的流内错误一样不计入出口判定
+		if !imageDenied && !resumeOutput && egressOtherOutcome(requestCtx, generated, coolingDown, bare, attemptErr) {
 			service.egress.observeOutcome(egressObservation{
 				Key: egressKey, AccountID: request.AccountID, Ultra: egressUltra, Outcome: egressOther, At: time.Now(),
 			})
@@ -7107,21 +7176,7 @@ func (service *trackedService) generateForModel(
 		// 需要验证账号的 403 不计入：单个模型的按模型长冷却、两个及以上模型的整户暂停都比这 30 分钟的自动暂停强；计入时同一次尝试里
 		// 先写的 30 分钟全局冷却会让随后的整户暂停按检查时间被当作陈旧跳过（日志却照写“账号暂停调度”）
 		if isPermissionDenied(attemptErr) && !imageDenied && !accountLevelPermissionDenied(attemptErr.Error()) {
-			now := time.Now()
-			if pause, count, models := service.forbidden.record(request.AccountID, modelID, now); pause {
-				until := now.Add(forbiddenPause)
-				reason := fmt.Sprintf("%d 分钟内 %d 个模型连续 %d "+forbiddenPauseReasonSuffix,
-					int(forbiddenWindow/time.Minute), models, count)
-				stateErr := service.pool.MarkCooldownIfGeneration(
-					request.AccountID, "", lease.ModelAccessGeneration(), lease.CheckedAt(), until, reason,
-				)
-				if stateErr == nil {
-					service.requests.log(accountLabel, "WARN", fmt.Sprintf(
-						"账号自动暂停 | 原因=%s | 暂停=%s | 恢复=%s",
-						reason, forbiddenPause, until.Format(time.RFC3339),
-					))
-				}
-			}
+			service.recordForbiddenPause(lease, request.AccountID, accountLabel, modelID)
 		}
 		// 单个模型返回 403 无权限（常见于免费账号调用付费模型）：对该账号该通道的这个模型写入冷却，时长按 24 小时内该通道的次数递增
 		// （30 分钟、6 小时、到太平洋时间次日零点），该通道上该模型成功一次即从头计（见 forbidden_guard.go）。原先不冷却，账号一直留在
@@ -7144,91 +7199,28 @@ func (service *trackedService) generateForModel(
 			service.requests.logRequestProgress(request.ID, accountLabel, "WARN",
 				"AI Studio 不支持当前出口地区（Region not supported），检查该账户或全局代理的出口，不标记账号")
 		}
-		// 号池级 403：号池内多个账号对该模型连续 403、这段时间又没有任何成功，多半是 proof、请求形态等号池一侧的问题，不是账号没有
-		// 权限：不写冷却、不升档、不登记淘汰，按一般失败计入连续失败并退避（见 forbiddenSystemicAccounts）
-		// verifyRequired：上游要求先验证账号（Your account must be verified … verify-account）。账户级的问题，与模型和号池一侧都无关：
-		// 不参与号池级 403 判定（大批账号同时要求验证时不能当成号池一侧的问题而不冷却），整个账户暂停调度直到验证通过（见下文）
-		verifyRequired := modelDenied && accountLevelPermissionDenied(attemptErr.Error())
-		if modelDenied && !verifyRequired && service.forbidden.observeModelDenied(attemptScope, request.AccountID, modelID, time.Now()) {
-			modelDenied = false
-			// 判定成立之前号池里的 403 已经登记为无权限账户：撤销号池里该模型自最近一次成功以来登记的全部条目（不只是判定记着的
-			// 几个账号），免得修复后列表里留下一批正常账户
-			service.dropSystemicPermissionDenied(attemptScope, modelID, time.Now())
-			service.requests.logRequestProgress(request.ID, accountLabel, "WARN", fmt.Sprintf(
-				"号池内 %d 分钟内至少 %d 个账号对模型 %s 返回 403 且没有成功，按号池级 403 处理，不冷却账号",
-				int(forbiddenWindow/time.Minute), forbiddenSystemicAccounts, modelID,
-			))
-		}
-		// verifyModelOnly：需要验证账号、登记里只有这一个模型要求验证（见 verifyAccountWideModels）：只暂停这个模型（两个通道，最长
-		// verifyRequiredPause），不写阶梯冷却、不暂停整个账户、不释放也不淘汰 Worker（它还在服务其他模型）；本请求按已冷却换号
-		// （与组织停用一样不计连续失败上限、不退避，只受每请求换号硬上限约束），不在同账号另一通道再试（两个通道都已暂停）
-		verifyModelOnly := false
+		// 号池级 403、需要验证账号与单模型 403 的阶梯冷却见 applyModelDenied（续写失败时换号接着写的新账号没有任何上游输出时同样按它处理一次，
+		// 见 long_output.go 的 continuationFailureState）
 		if modelDenied {
-			// 登记为 403 无权限账户，管理页单独列出（多半是没有同意 Google 的政策，重新获取认证文件上传后清除，见 permission_denied.go）
-			service.recordPermissionDenied(request.AccountID, modelID, lease.Channel(), err.Error(), time.Now(), permissionDeniedRequestOf(requestCtx, entry, modelID))
-			verifyModelOnly = verifyRequired && len(service.permissionDenied.verifyModels(request.AccountID)) < verifyAccountWideModels
-		}
-		if verifyModelOnly {
-			if stateErr := service.markModelVerifyRequired(lease, accountLabel, modelID); stateErr != nil {
+			denied := service.applyModelDenied(
+				requestCtx, lease, request.ID, request.AccountID, accountLabel, modelID, attemptScope, err, attemptErr,
+				func() *permissionDeniedRequest { return permissionDeniedRequestOf(requestCtx, entry, modelID) },
+				func() bool {
+					return service.pool.AccountChannelAvailable(request.AccountID, channelFallback(retrySelection))
+				},
+			)
+			for _, stateErr := range denied.stateErrs {
 				err = errors.Join(err, stateErr)
 				retryable = false
-			} else {
-				cooled = true
 			}
-			attempted[request.AccountID] = struct{}{}
-		} else if modelDenied {
-			cooldownScope := lease.CooldownScope(modelID)
-			deniedAt := time.Now()
-			until, level := service.forbidden.recordModel(request.AccountID, cooldownScope, deniedAt)
-			// 档位随上面的 403 登记写盘（见 permissionDeniedLevel）：重启后冷却到期再 403 时接着升档，不从第 1 档重新计
-			service.permissionDenied.setLevel(request.AccountID, modelID, lease.Channel(), level, deniedAt, until)
-			reason := forbiddenModelReasonPrefix + err.Error()
-			if stateErr := service.pool.MarkCooldownIfGeneration(
-				request.AccountID, cooldownScope, lease.ModelAccessGeneration(), lease.CheckedAt(), until, reason,
-			); stateErr != nil {
-				err = errors.Join(err, stateErr)
-				retryable = false
-			} else {
-				cooled, modelForbidden = true, true
-				service.requests.log(accountLabel, "WARN", fmt.Sprintf(
-					"账号冷却 | 类型=无权限 | 范围=%s | 恢复=%s | 档位=%d",
-					cooldownScope, until.Format(time.RFC3339), level,
-				))
-				if service.pool.AccountChannelAvailable(request.AccountID, channelFallback(retrySelection)) {
-					delete(attempted, request.AccountID)
-					maxAttempts++
-				}
-				service.retireCooledWorker(request.AccountID, modelID, aistudio.QuotaCooldown{Until: until, Kind: "无权限", Reason: reason})
+			cooled = cooled || denied.cooled
+			modelForbidden = modelForbidden || denied.modelForbidden
+			if denied.otherChannel {
+				delete(attempted, request.AccountID)
+				maxAttempts++
 			}
-			if verifyRequired {
-				// 需要验证账号、登记里两个及以上模型要求验证：整个账户暂停调度（全部模型与通道），直到在管理页验证通过、认证文件更新（这两处按
-				// forbiddenCooldown 与其他 403 冷却一起清除）或管理页清除 403 记录（只解除需要验证账号的暂停，按 verifyCooldown，见
-				// liftVerifyRequiredPauses）；verifyRequiredPause 只是兜底的上限，到期后再 403 会重新暂停。检查时间取现在（不取租约时间）：
-				// 403 之前就取得、之后才成功的请求清不掉它（原先它们按租约时间清掉暂停，账户又被调度、再 403、再释放 Worker）
-				now := time.Now()
-				pauseUntil := now.Add(verifyRequiredPause)
-				pauseReason := verifyRequiredPauseReason
-				write, stateErr := service.pool.TryMarkCooldownIfGeneration(
-					request.AccountID, "", lease.ModelAccessGeneration(), now, pauseUntil, pauseReason,
-				)
-				switch {
-				case stateErr != nil:
-					err = errors.Join(err, stateErr)
-					retryable = false
-				case write == aistudio.CooldownWritten || write == aistudio.CooldownKeptLater:
-					cooled, modelForbidden = true, true
-					// 同账号的其他通道同样被暂停：不在同账号上再试
-					attempted[request.AccountID] = struct{}{}
-					service.requests.log(accountLabel, "WARN", fmt.Sprintf(
-						"账号暂停调度 | 原因=%s | 恢复=验证通过、认证文件更新或清除 403 记录（最迟 %s） | 需要验证的模型=%s",
-						pauseReason, pauseUntil.Format(time.RFC3339), strings.Join(service.permissionDenied.verifyModels(request.AccountID), "、"),
-					))
-					// 暂停期间账号不是任何模型的候选：立即登记释放它的驻留 Worker（本请求还持有租约，请求结束后关闭），
-					// 不按冷却淘汰等分区内有可接替账户、不排空、不启替补，关闭后只补齐预热（见 worker_unschedulable.go）
-					service.workers.releaseUnschedulable(request.AccountID, unschedulableVerifyRequired)
-				default:
-					service.requests.log(accountLabel, "INFO", fmt.Sprintf("账号暂停未写入 | 类型=需要验证账号 | 原因=%s", write))
-				}
+			if denied.exclude {
+				attempted[request.AccountID] = struct{}{}
 			}
 		}
 		// 输入 token 超过上限（提示词过长）与账号无关：不冷却、不按一般失败换号，对外按 400 返回（上游有时按 429 返回这个错误，
@@ -7358,6 +7350,12 @@ func (service *trackedService) generateForModel(
 			// 换号排队中它关闭完成时也不让它重新参与选号）：403 与 Worker 无关，在原账号重放多半又是 403，日志却会写成“第 2/2 个账户”、
 			// 对外 tried on 2 accounts。它留在已尝试里，下一次尝试照常换号
 			recoverWorker, resetDeferred = false, nil
+		}
+		if resumed {
+			// 救援换号（第 7 步）：被换下的账号显式留在排除名单里，不在它上面重建后重放、也不记为没等到关闭的原账号（它已冷却或登录失效，
+			// docs/anti-truncation.md 3.12.3）
+			recoverWorker, resetDeferred = false, nil
+			attempted[request.AccountID] = struct{}{}
 		}
 		if recoverWorker {
 			recoveryAccountID = request.AccountID
@@ -7569,9 +7567,41 @@ func (service *trackedService) generateForModel(
 	if err != nil {
 		// runErr 为这次运行（这个模型）自己的结束错误：改用其他模型之后最终错误换成按源模型的包装，试探的解除原因仍按这次运行写
 		runErr := err
-		// 额度用完、还没有交出任何事件：按 MODEL_FALLBACKS 改用其他模型（见 model_fallback.go），按目标模型重新走一遍；
-		// 不改用时 err 不变，改用过而所有目标都不可用时换成按源模型原来的错误、Retry-After 取最早恢复的包装
-		next, run, finalErr := service.continueWithModelFallback(requestCtx, entry, resourceID, diag, generationStartedAt, fallback, err)
+		var next *aistudio.GenerateRequest
+		var run *modelFallbackRun
+		finalErr := err
+		if resume != nil && clientCtx.Err() == nil && !antiTruncationEnded(err) {
+			// 救援换号换不成（没有可换的账号、换号上限用完、过载刹车或额度不足等，docs/anti-truncation.md 3.12.2 full- 第 3 条）：不走写错误事件的出口
+			// （扣住的已写内容会随错误丢掉），失败方式 partial 时交出状态里的已写内容、合并用量与 max_tokens 结束；error 时按 *AntiTruncationFailedError
+			// 结束。带续写状态时不改用其他模型（MODEL_FALLBACKS 会在回答中途换成另一个模型接着写）
+			delivered, rejected, failed := service.finishResumeState(
+				clientCtx, requestCtx, request.ID, modelID, resume, resumeLabel, resumeChannel, err, destination, generationStartedAt, diag,
+			)
+			if delivered {
+				overload.settle(overloadSettleWhy(runErr))
+				if probe.holdsSlot() {
+					probe.settle(quotaProbeSettleWhy(runErr))
+				}
+				if activity != nil {
+					api.SetAccessLogUpstreamBytes(requestCtx, activity.bytes.Load())
+				}
+				state := "completed"
+				if rejected != nil {
+					// 降级判定拒绝了交出的内容（与 forwardEvents 相同）：记为失败并写明原因
+					state = "failed"
+				}
+				api.SetAccessLogError(requestCtx, rejected)
+				service.requests.finish(request.ID, state, rejected)
+				cancel()
+				close(destination)
+				return
+			}
+			finalErr = failed
+		} else {
+			// 额度用完、还没有交出任何事件：按 MODEL_FALLBACKS 改用其他模型（见 model_fallback.go），按目标模型重新走一遍；
+			// 不改用时 err 不变，改用过而所有目标都不可用时换成按源模型原来的错误、Retry-After 取最早恢复的包装
+			next, run, finalErr = service.continueWithModelFallback(requestCtx, entry, resourceID, diag, generationStartedAt, fallback, err)
+		}
 		if next != nil {
 			// 源模型的排队预算到此为止：结束最后一次尝试开始的不在排队的一段（其他模型，见 leaveQueue），流式请求写出响应头前的等待恢复
 			// 按到期判断（改用时已从改用时刻起按目标模型重新计，见 aistudio.StreamStartHold.RestartWait），目标模型另带自己的预算。
@@ -7633,6 +7663,128 @@ func (service *trackedService) generateForModel(
 	if finishAttempt != nil {
 		finishAttempt(nil)
 	}
+}
+
+// recordForbiddenPause 记下一次 403 无权限（需要验证账号的 403 与带图 Interaction 请求的 403 不计入，由调用方判断）：同一账号在短时间内对多个模型
+// 连续返回 403 无权限时自动暂停一段时间，不再参与调度（见 forbiddenTracker.record）
+func (service *trackedService) recordForbiddenPause(lease *aistudio.AccountLease, accountID string, accountLabel string, modelID string) {
+	now := time.Now()
+	if pause, count, models := service.forbidden.record(accountID, modelID, now); pause {
+		until := now.Add(forbiddenPause)
+		reason := fmt.Sprintf("%d 分钟内 %d 个模型连续 %d "+forbiddenPauseReasonSuffix,
+			int(forbiddenWindow/time.Minute), models, count)
+		stateErr := service.pool.MarkCooldownIfGeneration(
+			accountID, "", lease.ModelAccessGeneration(), lease.CheckedAt(), until, reason,
+		)
+		if stateErr == nil {
+			service.requests.log(accountLabel, "WARN", fmt.Sprintf(
+				"账号自动暂停 | 原因=%s | 暂停=%s | 恢复=%s",
+				reason, forbiddenPause, until.Format(time.RFC3339),
+			))
+		}
+	}
+}
+
+// modelDeniedOutcome 为单模型 403 的处理结果（见 applyModelDenied），由换号循环据此调整本次尝试的状态
+type modelDeniedOutcome struct {
+	// cooled 为已写入冷却或暂停（换号不退避）；modelForbidden 为写入了 403 冷却或整户暂停（仍计入连续失败上限）
+	cooled, modelForbidden bool
+	// otherChannel 为写入阶梯冷却后同账号另一通道可用（调用方放回候选、在那里再试一次）；exclude 为同账号的其他通道同样被暂停（只暂停这个模型的
+	// 需要验证账号，或整户暂停），调用方把账号留在排除名单里（在 otherChannel 之后处理）
+	otherChannel, exclude bool
+	// stateErrs 为写入账号状态失败的错误（按发生顺序；调用方并入错误、不再重试）
+	stateErrs []error
+}
+
+// applyModelDenied 处理生成本身返回的单模型 403 无权限（调用方已判断：没有文件绑定、不是登录失效、WAA 运行态失败或带图 Interaction 请求的 403）：
+//   - 号池级 403：号池内多个账号对该模型连续 403、这段时间又没有任何成功，多半是 proof、请求形态等号池一侧的问题，不是账号没有权限：不写冷却、
+//     不升档、不登记淘汰，按一般失败计入连续失败并退避（见 forbiddenSystemicAccounts）。需要验证账号（Your account must be verified …
+//     verify-account）是账户级的问题，与模型和号池一侧都无关：不参与号池级 403 判定（大批账号同时要求验证时不能当成号池一侧的问题而不冷却）；
+//   - 其余登记为 403 无权限账户（管理页单独列出）；需要验证账号、登记里只有这一个模型要求验证（见 verifyAccountWideModels）时只暂停这个模型
+//     （两个通道，最长 verifyRequiredPause），不写阶梯冷却、不暂停整个账户、不释放也不淘汰 Worker；否则写单模型 403 的阶梯冷却，需要验证账号的
+//     另外整户暂停调度。
+//
+// message 为写进登记与冷却原因的错误（含随后删除临时 Drive 副本的错误），err 为本次尝试本身的错误；deniedRequest 返回登记的请求概况，
+// otherChannel 判断同账号另一通道现在是否可用（为 nil 时不判断）
+func (service *trackedService) applyModelDenied(
+	requestCtx context.Context, lease *aistudio.AccountLease, requestID string, accountID string, accountLabel string, modelID string,
+	scope aistudio.PoolScope, message error, err error, deniedRequest func() *permissionDeniedRequest, otherChannel func() bool,
+) modelDeniedOutcome {
+	var outcome modelDeniedOutcome
+	verifyRequired := accountLevelPermissionDenied(err.Error())
+	if !verifyRequired && service.forbidden.observeModelDenied(scope, accountID, modelID, time.Now()) {
+		// 判定成立之前号池里的 403 已经登记为无权限账户：撤销号池里该模型自最近一次成功以来登记的全部条目（不只是判定记着的
+		// 几个账号），免得修复后列表里留下一批正常账户
+		service.dropSystemicPermissionDenied(scope, modelID, time.Now())
+		service.requests.logRequestProgress(requestID, accountLabel, "WARN", fmt.Sprintf(
+			"号池内 %d 分钟内至少 %d 个账号对模型 %s 返回 403 且没有成功，按号池级 403 处理，不冷却账号",
+			int(forbiddenWindow/time.Minute), forbiddenSystemicAccounts, modelID,
+		))
+		return outcome
+	}
+	// 登记为 403 无权限账户，管理页单独列出（多半是没有同意 Google 的政策，重新获取认证文件上传后清除，见 permission_denied.go）
+	service.recordPermissionDenied(accountID, modelID, lease.Channel(), message.Error(), time.Now(), deniedRequest())
+	// verifyModelOnly：本请求按已冷却换号（与组织停用一样不计连续失败上限、不退避，只受每请求换号硬上限约束），不在同账号另一通道再试（两个通道都已暂停）
+	if verifyRequired && len(service.permissionDenied.verifyModels(accountID)) < verifyAccountWideModels {
+		if stateErr := service.markModelVerifyRequired(lease, accountLabel, modelID); stateErr != nil {
+			outcome.stateErrs = append(outcome.stateErrs, stateErr)
+		} else {
+			outcome.cooled = true
+		}
+		outcome.exclude = true
+		return outcome
+	}
+	cooldownScope := lease.CooldownScope(modelID)
+	deniedAt := time.Now()
+	until, level := service.forbidden.recordModel(accountID, cooldownScope, deniedAt)
+	// 档位随上面的 403 登记写盘（见 permissionDeniedLevel）：重启后冷却到期再 403 时接着升档，不从第 1 档重新计
+	service.permissionDenied.setLevel(accountID, modelID, lease.Channel(), level, deniedAt, until)
+	reason := forbiddenModelReasonPrefix + message.Error()
+	if stateErr := service.pool.MarkCooldownIfGeneration(
+		accountID, cooldownScope, lease.ModelAccessGeneration(), lease.CheckedAt(), until, reason,
+	); stateErr != nil {
+		outcome.stateErrs = append(outcome.stateErrs, stateErr)
+	} else {
+		outcome.cooled, outcome.modelForbidden = true, true
+		service.requests.log(accountLabel, "WARN", fmt.Sprintf(
+			"账号冷却 | 类型=无权限 | 范围=%s | 恢复=%s | 档位=%d",
+			cooldownScope, until.Format(time.RFC3339), level,
+		))
+		if otherChannel != nil && otherChannel() {
+			outcome.otherChannel = true
+		}
+		service.retireCooledWorker(accountID, modelID, aistudio.QuotaCooldown{Until: until, Kind: "无权限", Reason: reason})
+	}
+	if verifyRequired {
+		// 需要验证账号、登记里两个及以上模型要求验证：整个账户暂停调度（全部模型与通道），直到在管理页验证通过、认证文件更新（这两处按
+		// forbiddenCooldown 与其他 403 冷却一起清除）或管理页清除 403 记录（只解除需要验证账号的暂停，按 verifyCooldown，见
+		// liftVerifyRequiredPauses）；verifyRequiredPause 只是兜底的上限，到期后再 403 会重新暂停。检查时间取现在（不取租约时间）：
+		// 403 之前就取得、之后才成功的请求清不掉它（原先它们按租约时间清掉暂停，账户又被调度、再 403、再释放 Worker）
+		now := time.Now()
+		pauseUntil := now.Add(verifyRequiredPause)
+		pauseReason := verifyRequiredPauseReason
+		write, stateErr := service.pool.TryMarkCooldownIfGeneration(
+			accountID, "", lease.ModelAccessGeneration(), now, pauseUntil, pauseReason,
+		)
+		switch {
+		case stateErr != nil:
+			outcome.stateErrs = append(outcome.stateErrs, stateErr)
+		case write == aistudio.CooldownWritten || write == aistudio.CooldownKeptLater:
+			outcome.cooled, outcome.modelForbidden = true, true
+			// 同账号的其他通道同样被暂停：不在同账号上再试
+			outcome.exclude = true
+			service.requests.log(accountLabel, "WARN", fmt.Sprintf(
+				"账号暂停调度 | 原因=%s | 恢复=验证通过、认证文件更新或清除 403 记录（最迟 %s） | 需要验证的模型=%s",
+				pauseReason, pauseUntil.Format(time.RFC3339), strings.Join(service.permissionDenied.verifyModels(accountID), "、"),
+			))
+			// 暂停期间账号不是任何模型的候选：立即登记释放它的驻留 Worker（本请求还持有租约，请求结束后关闭），
+			// 不按冷却淘汰等分区内有可接替账户、不排空、不启替补，关闭后只补齐预热（见 worker_unschedulable.go）
+			service.workers.releaseUnschedulable(accountID, unschedulableVerifyRequired)
+		default:
+			service.requests.log(accountLabel, "INFO", fmt.Sprintf("账号暂停未写入 | 类型=需要验证账号 | 原因=%s", write))
+		}
+	}
+	return outcome
 }
 
 // channelFallback 返回判断“同一账号能否换通道重试”用的选号条件：去掉 PlaygroundFirst（降级判定的通道偏好，

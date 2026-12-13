@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 )
@@ -22,7 +23,7 @@ import (
 //   - 放进缓冲时记下事件的上游到达时刻（Event.ReceivedAt）：降级判定按它计算出字速度，不按一次放出的时刻（docs/anti-truncation.md 3.20）。
 //   - 缓冲在同账号重新生成时清空（与用量、输出、工具约束的核对一起），在停止序列出口与正常出口（发用量之前）先放出。
 //   - 错误出口（fullHoldError）：*AntiTruncationFailedError（续写循环按失败方式返回错误）与工具约束违约 *ToolContractError（不算截断，与普通请求
-//     相同）原样交出、扣住的内容丢掉；第 7 步的 *ResumableError（救援中的 429/401 换号接着写）在这里原样交出、缓冲交给续写状态（本步还没有）；
+//     相同）原样交出、扣住的内容丢掉；第 7 步的 *ResumableError（救援中的 429/401 换号接着写，见 resume.go）在这里原样交出、缓冲交给续写状态；
 //     D=否 时交出原错误（现有规则）；D=是 的其他错误按失败方式：
 //     partial 转成 max_tokens 结束、连同已写内容交出并带 ProviderReason，error 丢掉扣住的内容、交出 *AntiTruncationFailedError（两种都经
 //     ContinuationFailed 交给生成服务按流内错误处理一次账号状态，error 的错误作为首个事件到达，生成服务不再按首事件错误处理、不换号）。
@@ -62,6 +63,40 @@ func (hold *fullHold) admit(ctx context.Context, event Event, attemptStarted tim
 	}
 	event.ReceivedAt = now
 	hold.events = append(hold.events, event)
+}
+
+// preload 把救援换号前各次 Generate 扣住的内容事件（续写状态里的，第 7 步）按原顺序放进缓冲（保留原来的上游到达时刻），扣住即暂停首事件计时；
+// 返回放进了可见正文（正文或客户端函数调用，见 fullHoldDelivers）
+func (hold *fullHold) preload(ctx context.Context, events []Event) bool {
+	if hold == nil || len(events) == 0 {
+		return false
+	}
+	if !hold.paused {
+		hold.paused = true
+		if clock := firstEventClockFrom(ctx); clock != nil {
+			clock.PauseFirstEvent()
+		}
+	}
+	hold.events = append(hold.events, events...)
+	return slices.ContainsFunc(events, fullHoldDelivers)
+}
+
+// take 交出扣住的事件（救援换号时交给续写状态，第 7 步），缓冲清空
+func (hold *fullHold) take() []Event {
+	if hold == nil {
+		return nil
+	}
+	events := hold.events
+	hold.events = nil
+	return events
+}
+
+// holdsToolCall 判断缓冲里有客户端函数调用（救援换号接着写时据此恢复 calledFunction，见 Generate）
+func (hold *fullHold) holdsToolCall() bool {
+	if hold == nil {
+		return false
+	}
+	return slices.ContainsFunc(hold.events, func(event Event) bool { return event.Kind == EventToolCall && event.ToolCall != nil })
 }
 
 // markContent 在本请求第一个可见正文放进扣住缓冲时调用（与局部 delivered 置真同一处：正文或客户端函数调用，包裹时为第一个有效 final 还原出的
@@ -206,13 +241,19 @@ const (
 	fullExitError fullHoldExit = iota
 	// fullExitPartial 为按 max_tokens 结束、连同已写内容交出（失败方式 partial）
 	fullExitPartial
+	// fullExitResume 为救援换号（第 7 步）：扣住的内容交给续写状态，原错误（*ResumableError）交给生成服务的换号循环接着写，不受失败方式影响
+	fullExitResume
 )
+
+// errResumeOnBuild 为带续写状态的尝试落到了 Build（本期 Build 不读续写状态，生成服务对这样的尝试限定 Playground，docs/anti-truncation.md 3.12.2）
+var errResumeOnBuild = errors.New("带救援换号续写状态的尝试只能经 Playground 发送")
 
 // fullHoldError 决定 full- 扣住时以错误结束的这次 Generate 怎样收尾（docs/anti-truncation.md 3.7.1 要注意第 1 条）：delivered 为已经得到过
 // 可见正文（判定表的 D），failureError 为失败方式是 error。返回处理方式与要交出的错误（fullExitPartial 时为空）
 func fullHoldError(err error, delivered bool, failureError bool) (fullHoldExit, error) {
 	var failed *AntiTruncationFailedError
 	var violation *ToolContractError
+	var resumable *ResumableError
 	switch {
 	case errors.As(err, &failed):
 		// 续写循环已按失败方式 error 结束（扣住的内容丢掉），原样交出
@@ -222,7 +263,9 @@ func fullHoldError(err error, delivered bool, failureError bool) (fullHoldExit, 
 		// passthrough）：不受失败方式影响，扣住的内容丢掉，与普通请求、long- 一样把违约交给生成服务（不换号，按原有映射返回错误），
 		// 不改写成“输出中断”的 max_tokens，扣住的是函数调用时也不按 trailing.go 改成 stop
 		return fullExitError, err
-	// 第 7 步：救援中的 429/401 以 *ResumableError 原样交出，扣住缓冲交给续写状态，由换号循环接着写，不受失败方式影响
+	case errors.As(err, &resumable):
+		// 第 7 步：救援中的 429/401（与由 429 写入的额度类冷却）以 *ResumableError 原样交出，扣住缓冲交给续写状态，由换号循环接着写，不受失败方式影响
+		return fullExitResume, err
 	case !delivered:
 		// 只扣住了思考或什么都没有：与现在完全相同（重新生成之后照旧换号、冷却或回 HTTP 错误），不转成 200 + length
 		return fullExitError, err

@@ -16,7 +16,7 @@ import (
 // 抗截断的判定见 rescue.go 与 docs/anti-truncation.md）。
 //
 // 在 Playground GenerateContent 与 Build（Gemini API 经代理，第 4 步起，各轮按 Gemini API 格式编码，见 build.go 的 buildRoundWire）通道进行
-// （Interaction 通道按普通请求处理），整个过程在同一个租约（同一账号、同一 Worker）上完成，不换号；每一轮都是一次新的生成请求，经 doProtected
+// （Interaction 通道按普通请求处理），整个过程在同一个租约（同一账号、同一 Worker）上完成，不换号（full- 扣住期间因 429/401 换号接着写见 resume.go）；每一轮都是一次新的生成请求，经 doProtected
 // （Build 为 DoProtected）照常取新的 WAA proof、计入每账号每分钟上限，发送前遵守号池的准入
 // （每分钟窗口含其他租约的预占、出口令牌桶、账号短冷却，与重新生成共用同一套准入，见 resend_admission.go）。续写计划按模型能力与请求三选一：
 //
@@ -111,6 +111,10 @@ const (
 	// ContinuationResult 为抗截断的最终结果（每次解码结束时报告一次；没有结果、也没有不续写的原因时 Result、Recovery 与 Stop 都为空，
 	// 生成服务只据此清除登记的结束函数）：Result、Recovery、Triggers、Rescues、Finish 与 Stop 见 ContinuationProgress
 	ContinuationResult
+	// ContinuationSwitching 为这一轮（Round）因账号失败（429 额度类、401 登录失效或发出前被由 429 写入的额度类冷却拦下，Stop 为中文原因，Err 为错误）
+	// 准备换号接着写（第 7 步，docs/anti-truncation.md 3.12.2 共同部分第 2 条）：之后交出 *ResumableError。只写日志，不处理账号状态（由接手的一方
+	// 处理一次：full- 在换号循环里，共同部分第 3 条）；RoundFinish 为这一轮的结束原因，VisibleBytes 为已写的可见正文字节数
+	ContinuationSwitching
 )
 
 // ContinuationProgress 为自动续写的进度
@@ -161,6 +165,11 @@ type ContinuationProgress struct {
 	Triggers         []string
 	Rescues          int
 	Finish           string
+	// VisibleBytes 为 ContinuationSwitching 时已写的可见正文字节数（各轮累计，判定表的 S）
+	VisibleBytes int
+	// NoOwnOutput 为 ContinuationFailed 时这次 Generate（这个账号）没有任何上游输出（第 7 步：换号接着写的新账号第 0 轮一个字都没有就以不换号的错误
+	// 结束，交出的是之前账号写的内容）：生成服务按首事件错误的规则处理这个账号一次（429 可以升档、403 照单模型 403 的规则），不记成功侧
+	NoOwnOutput bool
 }
 
 // ContinuationInterruptedError 为生成服务经 ContinuationProgress.Interrupt 结束了续写的某一轮（第二轮起），Cause 为原因
@@ -372,6 +381,16 @@ func (history *roundHistory) addPart(part Part) {
 	part.ThoughtSignature = ""
 	history.parts = append(history.parts, part)
 	history.text = nil
+}
+
+// clone 返回独立的副本（救援换号接着写时从续写状态取：这次尝试在交出新的状态之前失败时，换号循环把原状态挂到下一次尝试上，原状态不能被改）
+func (history roundHistory) clone() roundHistory {
+	copied := roundHistory{parts: slices.Clone(history.parts)}
+	if history.text != nil {
+		copied.text = &strings.Builder{}
+		copied.text.WriteString(history.text.String())
+	}
+	return copied
 }
 
 // snapshot 返回当前的片段（副本）
@@ -819,6 +838,10 @@ func (c *Client) decodeRounds(
 	ctx context.Context, plan *longOutputPlan, request GenerateRequest, wire roundWire,
 	source io.Reader, first io.Closer, emit func(Event) error, rounds *longOutputRounds, firstSent time.Time,
 ) error {
+	// resume 为救援换号交出的续写状态（第 7 步，见 resume.go）：这次 Generate 在新账号上接着写，第 0 轮直接发状态里的续写轮（first 为 nil，由下面的
+	// sendRound 预占、等准入并发送），计数、用量与已写内容从状态接着算
+	resume := request.Resume
+	request.Resume = nil
 	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：每一轮解码结束时记一段；roundSent 为当前这一轮的发送时刻
 	trail := generationTrailFrom(ctx)
 	roundSent := firstSent
@@ -866,6 +889,45 @@ func (c *Client) decodeRounds(
 	wrap := newWrapRun(ctx, request)
 	// fullOnly 为只带 full- 的请求（不叠加 long-）：只在决定发下一轮或已经是第 2 轮起时报告“这一轮结束”
 	fullOnly := plan.full && !request.LongOutput
+	// next 为决定发的下一轮（第一轮为 nil）；startRound 为这次解码的第一轮的轮次（从 0 计；换号接着写时为状态里的续写轮）
+	var next *nextRound
+	startRound := 0
+	if resume != nil {
+		// 换号接着写（docs/anti-truncation.md 3.12.2 共同部分第 4 条）：计数、同因护栏、包裹状态、合并用量、已写内容与总上限从状态接着算；
+		// 这次 Generate 的续写记录按内容已交出、续写已发过第二轮处理（不再交出前重新生成）。这个账号还没有任何上游输出（rescueRun.ownOutput）
+		run = resume.run.clone()
+		run.reported, run.ownOutput = false, false
+		run.switchAllowed = resumeSwitchAllowed(request)
+		if run.same == nil {
+			run.same = rounds.same
+		}
+		wrap = resume.rebaseWrap(ctx, request)
+		merged = resume.merged
+		text.WriteString(resume.text)
+		history = resume.history.clone()
+		visible, called = resume.visible, resume.called
+		output, total, firstLimit = resume.output, resume.total, resume.firstLimit
+		upcoming := resume.next
+		if resume.plan.official {
+			// 交出时还是官网续写（官网续写的延长轮在发送阶段就因账号失败结束）：换号后没有续写凭证，从这一轮起改用模拟续写（与官网续写中途断开
+			// 同一条路径，3.11；计划已由 Generate 按 planFor 换成模拟续写）
+			upcoming.official, upcoming.token, upcoming.switched = 0, "", true
+			upcoming.limit = min(plan.roundLimit, max(total-output, 0))
+			run.addFlag("official_break")
+			// 与这一轮输出中途断开时相同，写一行改用模拟续写的说明（docs/anti-truncation.md 3.17 第 17 条；已有输出之后换号的在交出前写过，交出时计划已改成
+			// 模拟续写，不到这里）。写在真正接着写的这次：换不成号时不写
+			written := int64(0)
+			if merged != nil {
+				written = merged.OutputTokens
+			}
+			ReportRequestNote(ctx, fmt.Sprintf("自动续写 | 官网续写第 %d 轮中途断开，之后改用模拟续写 | 已写=%d token", resume.round+1, written))
+		}
+		roundLimit = upcoming.limit
+		next = &upcoming
+		startRound = resume.round
+		rounds.markDelivered()
+		rounds.continued.Store(true)
+	}
 	// 每个出口都报告一次最终结果（没报告过时补报一个空结果，见 report）：交回错误、命中停止序列以外的 emit 失败、请求已结束等出口原先不报告，
 	// 生成服务登记的第一轮结束函数不会清除，之后到期时仍调用这个已作废的函数（多给一段宽限、吞掉一次空闲到期）
 	defer func() {
@@ -882,8 +944,12 @@ func (c *Client) decodeRounds(
 		defer stopFirst()
 	}
 	interruptFirst := cancelRound
+	firstMode := plan.mode()
+	if next != nil {
+		firstMode = next.mode(plan)
+	}
 	reportContinuation(ctx, ContinuationProgress{
-		Stage: ContinuationFirstRound, Mode: plan.mode(), Round: 1, Total: total, Unary: !wire.streamed(),
+		Stage: ContinuationFirstRound, Mode: firstMode, Round: startRound + 1, Total: total, Unary: !wire.streamed(),
 		Interrupt: func(cause error) { interruptFirst(&ContinuationInterruptedError{Cause: cause}) },
 	})
 	// roundError 在这一轮被生成服务结束时把错误换成结束的原因（*ContinuationInterruptedError），其他情形原样返回
@@ -970,10 +1036,31 @@ func (c *Client) decodeRounds(
 		})
 		source = streamSource(roundCtx, body)
 	}
-	// next 为决定发的下一轮（第一轮为 nil）；resent 为这一轮已在流尾被拒后补用户消息重发过（响应已接上，不再发送）
-	var next *nextRound
+	// handoff 交出续写状态、请生成服务换号接着写（第 7 步，docs/anti-truncation.md 3.12.2 共同部分第 2 条，见 resume.go）：先报告一次“准备换号”的进度
+	// （只写日志、不处理账号状态：由接手的一方处理一次），关闭这一轮的响应体，交出 *ResumableError；这一轮及以前的用量、结束事件都不发出，留在状态里。
+	// upcoming 为换号后的第 0 轮、nextIndex 为它的轮次（从 0 计）；failed 为出错的这一轮（从 0 计），progress 为它的轮末进度（方式、结束原因与输出）
+	handoff := func(upcoming nextRound, nextIndex int, failed int, err error, cause string, progress ContinuationProgress) error {
+		reportContinuation(ctx, ContinuationProgress{
+			Stage: ContinuationSwitching, Mode: progress.Mode, Round: failed + 1, RoundFinish: progress.RoundFinish,
+			RoundInput: progress.RoundInput, RoundOutput: progress.RoundOutput, Output: output, Total: total, Stop: cause, Err: err,
+			VisibleBytes: visible, Unary: progress.Unary,
+		})
+		trail.settle(ctx, "换号接着写（"+cause+"）")
+		closePrevious()
+		if run.ownOutput {
+			// 这个账号出过字之后的账号失败才占换号次数；换号后第 0 轮一个字都没有就又失败时由换号循环按自己的规则再换（不占这 2 次）
+			run.switches++
+		}
+		snapshot := *plan
+		state := &ResumeState{
+			plan: &snapshot, run: run, wrap: wrap, merged: merged, text: text.String(), history: history, visible: visible, called: called,
+			output: output, total: total, firstLimit: firstLimit, next: upcoming, round: nextIndex, endMarker: request.endMarker,
+		}
+		return &ResumableError{State: state, Cause: err, Reason: cause, Round: failed + 1, Bytes: visible, Output: run.ownOutput}
+	}
+	// resent 为这一轮已在流尾被拒后补用户消息重发过（响应已接上，不再发送）
 	resent := false
-	for round := 0; ; round++ {
+	for round := startRound; ; round++ {
 		var sendErr error
 		if next != nil && !resent {
 			response, err := sendRound(round+1, *next)
@@ -1258,6 +1345,7 @@ func (c *Client) decodeRounds(
 		if sendErr == nil {
 			err = roundError(decodeErr)
 		}
+		run.ownOutput = run.ownOutput || state.received
 		if err != nil && (emitFailed || ctx.Err() != nil) {
 			// 客户端断开、命中停止序列或请求已结束：原样返回
 			trail.end(roundCtx, tap, decoder, err, "")
@@ -1325,6 +1413,7 @@ func (c *Client) decodeRounds(
 			unreadable: finished.unreadable, extendStop: extendStop, thoughtCapped: thoughtCapped,
 			marker: marker != nil, markerAtEnd: marker != nil && marker.text.atEnd,
 			checkRound: next != nil && (next.kind == rescueMarker || next.kind == rescueWrapCheck),
+			received:   state.received,
 		}
 		if marker != nil && marker.text.middle() {
 			// 放行的正文里出现过结束标记（正文中间、不独占一行或在代码栅栏内）：原样保留，每请求最多写一行
@@ -1386,14 +1475,58 @@ func (c *Client) decodeRounds(
 			// 官网续写在交出函数调用或媒体输出的一轮之后照样接着写（同一次生成），之后中途断开：改用模拟续写的模型轮放不进已交出的调用，按模拟续写的
 			// 规则这时也早已不再续写（判定表第 18 行），按 3.16 体面结束（前面已交出调用、这一轮以错误中断时 Generate 再改按 stop，见 trailing.go；
 			// 以 other、malformed_response 等完成帧结束、没有错误时照实际原因按 max_tokens 结束）
-			verdict = stopVerdict(verdict, officialBreakAfterCallStop)
+			if verdict.switchAccount {
+				// 换号接着写同样要改用模拟续写（换号后没有续写凭证），一样放不进已交出的调用：这时不能换号，与不允许换号时相同按账号失败体面结束
+				// （判定表第 14 行，官网续写的 429/401 照样记 official_break），不记 switch
+				verdict = run.errorGraceful(plan, classifyRoundError(err), outcome)
+			} else {
+				verdict = stopVerdict(verdict, officialBreakAfterCallStop)
+			}
 		}
 		called = called || state.tools || state.media
-		if verdict.action == actionRescue {
-			verdict = run.guard(ctx, verdict, outcome, total-output)
-			if verdict.action == actionRescue && round+1 >= longOutputMaxRounds {
-				verdict.action, verdict.stop = actionGraceful, "达到最多轮数"
+		// resendExtension 为换号后要原样重发的是这个账号上决定的延长轮（模拟续写或官网续写的延长轮、包裹的 W3 延长轮，决定时只计入了延长轮数）：
+		// 换号接着写占一轮救援（判定表第 14a 行）。换号后第 0 轮一个字都没有就又失败的（这个账号没有出过字）是交出前已计过的那一轮，不重复计
+		resendExtension := verdict.action == actionRescue && verdict.switchAccount && verdict.resend && next != nil && next.kind == 0 && run.ownOutput
+		if resendExtension && run.rescues >= run.maxRounds {
+			// 救援轮数已用完：不换号，按账号失败体面结束（判定表第 14 行），不记 switch
+			verdict = run.errorGraceful(plan, classifyRoundError(err), outcome)
+			verdict.stop = fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds)
+		}
+		if verdict.action == actionRescue && verdict.switchAccount && verdict.resend && next != nil {
+			// 救援换号（第 7 步）：这一轮没有任何输出就因账号失败结束（发送失败、发出前被由 429 写入的额度类冷却拦下，或一个事件都没收到）：
+			// 换号后原样重发这一轮，不再过护栏。救援轮在决定时已计入救援轮数与每请求 1 次的计数，不另占；延长轮这时占一轮救援（resendExtension）
+			trail.end(roundCtx, tap, decoder, err, "")
+			if resendExtension {
+				run.rescues++
+				run.prevTrigger, run.prevRescue = verdict.trigger, true
 			}
+			if run.ownOutput {
+				// 触发码 switch 只记占换号次数的换号（这个账号出过字之后的账号失败）；换号后第 0 轮一个字都没有就又失败、由换号循环按自己的规则再换的不记
+				run.addTrigger(verdict.trigger, verdict.label)
+			}
+			for _, flag := range verdict.flags {
+				run.addFlag(flag)
+			}
+			mode := plan.mode()
+			if next.kind != 0 || next.wrap {
+				mode = next.mode(plan)
+			}
+			return handoff(*next, round, round, err, verdict.label, ContinuationProgress{
+				Mode: mode, RoundFinish: finishReason, Unary: !wire.streamed(),
+			})
+		}
+		if verdict.action == actionRescue {
+			guarded := run.guard(ctx, verdict, outcome, total-output)
+			if guarded.action == actionRescue && round+1 >= longOutputMaxRounds {
+				guarded.action, guarded.stop = actionGraceful, "达到最多轮数"
+			}
+			if verdict.switchAccount && guarded.action == actionGraceful {
+				// 换号接着写被护栏拦下（救援轮数用完、无进展、剩余输出额度不足等）：按账号失败体面结束（判定表第 14 行），不记 switch
+				stop := guarded.stop
+				guarded = run.errorGraceful(plan, classifyRoundError(err), outcome)
+				guarded.stop = stop
+			}
+			verdict = guarded
 		}
 		trail.end(roundCtx, tap, decoder, err, verdict.recordCause)
 		if verdict.recordCause == "" && verdict.action != actionBlocked {
@@ -1533,6 +1666,17 @@ func (c *Client) decodeRounds(
 				run.addFlag(flag)
 			}
 			run.prevTrigger, run.prevRescue = verdict.trigger, verdict.action == actionRescue
+			if verdict.switchAccount {
+				// 救援换号（第 7 步）：这一轮已有输出之后因账号失败结束，换号后的第 0 轮就是这一轮之后的续写轮（断点续写的写法，已计入救援轮数），
+				// 交出续写状态，不在这个账号上再发
+				if switchNote != "" {
+					ReportRequestNote(ctx, switchNote)
+				}
+				if upcoming.hint != "" {
+					ReportRequestInfo(ctx, toolHintInfo(hintSign, upcoming.hint))
+				}
+				return handoff(upcoming, round+1, round, err, verdict.label, progress)
+			}
 			progress.Next, progress.Prefill, progress.Total = true, upcoming.prefill(plan), total
 			progress.Mode = upcoming.mode(plan)
 			// 下一轮的上下文：上一轮已经读完，结束它的上下文（关闭它的响应体）
@@ -1724,7 +1868,7 @@ func (run *rescueRun) finishGraceful(ctx context.Context, plan *longOutputPlan, 
 		}
 		reportContinuation(ctx, ContinuationProgress{
 			Stage: ContinuationFailed, Mode: current.progress.Mode, Round: round, Output: current.output, Total: current.total, Stop: stop,
-			Sending: current.sending, Err: cause, FrameShape: current.shape, LogOnly: failure && !run.held,
+			Sending: current.sending, Err: cause, FrameShape: current.shape, LogOnly: failure && !run.held, NoOwnOutput: !run.ownOutput,
 		})
 	} else if current.report {
 		progress := current.progress

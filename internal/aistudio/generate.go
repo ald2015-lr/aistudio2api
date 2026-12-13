@@ -684,6 +684,12 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	ctx = ContextWithDecodeTolerance(ctx, request.ID)
 	lease, leased := AccountLeaseFromContext(ctx)
 	build := leased && lease.Channel() == ChannelBuild
+	// resume 为救援换号交出的续写状态（第 7 步，见 resume.go）：这次在新账号上接着写。本期 Build 不读它（生成服务对带它的尝试限定 Playground，
+	// docs/anti-truncation.md 3.12.2 full- 第 2 条）：落到 Build 等于从头重新生成，按错误交回
+	resume := request.Resume
+	if build && resume != nil {
+		return nil, errResumeOnBuild
+	}
 	var entry modelEntry
 	var err error
 	if build {
@@ -732,7 +738,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 注入之前算：只有建出允许续写的模拟续写计划（续写循环里才有删标记的过滤器）时才加标记（docs/anti-truncation.md 3.5.1）。Build 不建官网续写计划
 	var plan *longOutputPlan
 	planSkip := ""
-	if !interaction && (request.LongOutput || request.FullOutput) {
+	switch {
+	case resume != nil:
+		// 换号接着写：续写计划按状态（官网续写一律改成模拟续写，能否原样以模型轮结尾按这次的通道现算，见 ResumeState.planFor）
+		plan = resume.planFor(channel, time.Now())
+	case !interaction && (request.LongOutput || request.FullOutput):
 		_, planInput := playgroundWireRequest(request, entry)
 		if plan, planSkip = newContinuationPlanFor(planInput, entry.defaults, entry.model.ID, channel); plan == nil {
 			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: planSkip})
@@ -742,9 +752,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 重新生成与改回补用户消息经 rebuild 照原样重建、不重复叠加；不能包裹的 full- 照常加结束标记。经 Playground 与 Build 发送都能包裹（第 4 步 at4b
 	// 起；Build 编码另写 ANY + ["final"]，见 build.go）。本模型（按这次发送的通道）因连续 3 次“发一段就停”暂停包裹期间同样不包裹（进程内记忆，见
 	// wrap_pause.go）
-	request = applyWrapDecision(ctx, request, entry, plan, planSkip, interaction, sameCause, c.wrapPausedUntil(request, entry.model.ID, channel))
-	// 结束标记（第二层，见 end_marker.go）：在这里加，重新生成、改回补用户消息与续写各轮都带着同样的注入，reportSentInput 按注入后的内容校准
-	request = applyEndMarker(ctx, request, plan, planSkip, interaction, sameCause)
+	if resume != nil {
+		// 换号接着写：包裹与结束标记照原请求的注入（与之前各轮逐字节相同，不按新账号重新判断，见 ResumeState.restoreInjection）
+		request = resume.restoreInjection(request)
+	} else {
+		request = applyWrapDecision(ctx, request, entry, plan, planSkip, interaction, sameCause, c.wrapPausedUntil(request, entry.model.ID, channel))
+		// 结束标记（第二层，见 end_marker.go）：在这里加，重新生成、改回补用户消息与续写各轮都带着同样的注入，reportSentInput 按注入后的内容校准
+		request = applyEndMarker(ctx, request, plan, planSkip, interaction, sameCause)
+	}
 	reportSentInput(ctx, channel, request)
 	// contract 为需要在事件流上核对的工具约束（见 prepareToolRequest）：Interaction 与 Build 通道照旧经 forward 核对；
 	// Playground 通道在下面的解码循环里核对，必须调用时扣住事件，违约且还没交出事件时同账号重新生成（见 tool_guard.go）
@@ -768,6 +783,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// hold 为 full- 请求的扣住缓冲（一次性交付，见 full_output.go）：经 Playground 与 Build 发送时内容事件全部扣住，写完或救不回时连同用量与结束
 	// 事件一次放出；与工具约束的扣住叠加时都放行才放出（先过 guard.admit，Build 没有 guard）。不是 full- 时为 nil
 	hold := newFullHold(request)
+	if resume != nil {
+		// 换号接着写（full-）：之前各次 Generate 扣住、还没交给 app 的正文与来源先放进这次的扣住缓冲（扣住即暂停首事件计时），已有可见正文，扣住期间
+		// 按上游静默阈值判断（第 5 步）
+		// （状态本身不改：这次尝试在续写循环之前就失败时，换号循环把同一个状态挂到下一次尝试上）
+		if hold.preload(ctx, resume.held) {
+			hold.markContent(ctx, plan)
+		}
+	}
 	// failureError 为救不回时按失败方式 error 丢掉已写内容、返回 *AntiTruncationFailedError（第 8 步之前只作内部参数，默认 partial）
 	failureError := request.AntiTruncation != nil && request.AntiTruncation.FailureError
 	// breaks 暂存当前这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go 的 streamBreakNotes）：重新生成时清空，
@@ -847,6 +870,15 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		return nil, err
 	}
 	matcher := newStopSequenceMatcher(request.Config.StopSequences)
+	if resume != nil && resume.stopPending != "" {
+		// 换号接着写：交出时停止序列匹配器暂存的正文（可能是跨在接缝上的停止序列的开头）接着匹配，与同账号续写时匹配器跨轮持续相同（判定表 3.4
+		// 停止序列一行：在合并后的流上匹配）。状态本身不改（这次尝试在续写循环之前就失败时，换号循环把同一个状态挂到下一次尝试上）
+		if matcher != nil {
+			matcher.pending = resume.stopPending
+		} else {
+			hold.preload(ctx, []Event{{Kind: EventText, Text: resume.stopPending, ReceivedAt: time.Now()}})
+		}
+	}
 	var stopTokenCount <-chan tokenCountResult
 	cancelTokenCount := func() {}
 	if matcher != nil {
@@ -902,14 +934,18 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		usageModel := ""
 		var finish *Event
 		var output generatedOutputParts
+		if resume != nil {
+			// 换号接着写：之前各次 Generate 的输出接着记（命中停止序列时按合并后的输出补全用量，见 ResumeState.observed）
+			output = resume.cloneObserved()
+		}
 		matchedStopSequence := ""
 		// delivered 为已经向客户端交出过内容（正文、思考、工具调用、媒体等任何事件）：之后不再重新生成。full- 扣住时正文或客户端函数调用
 		// 放进扣住缓冲即算（思考不算，判定表的 D，见 full_output.go）
-		delivered := false
+		delivered := resume != nil
 		// calledFunction 为已经向客户端交出过函数调用（工具约束扣住、没有放出的不算；full- 扣住时客户端函数调用事件放进扣住缓冲即算，
 		// 正文不算）：之后上游以错误或内容策略类原因结束时按 stop 正常结束（见 trailing.go）。与 delivered 一样不随重新生成清零：
 		// 交出函数调用即已交出内容，之后不会再重新生成
-		calledFunction := false
+		calledFunction := hold.holdsToolCall()
 		// attemptStarted 为本次发送的开始时刻：重新生成前按它估计再来一次要多久，剩余期限不够时不重新生成
 		attemptStarted := sendStarted
 		// firstEventElapsed 为判断首事件超时够不够再来一次时用的耗时：本次发送扣住过事件（工具约束或 full-）时为到扣住第一个事件的耗时
@@ -1247,8 +1283,17 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		if closeErr := response.Body.Close(); err == nil {
 			err = closeErr
 		}
+		// handed 为 full- 扣住时以救援换号交出的续写状态（第 7 步，见下面 fullExitResume 的出口）
+		var handed *ResumableError
+		if hold == nil || calledFunction || !errors.As(err, &handed) || handed.State == nil {
+			handed = nil
+		}
 		if ctx.Err() == nil && matcher != nil {
-			if pending := matcher.flush(); pending != "" {
+			if handed != nil {
+				// 救援换号：停止序列匹配器暂存的正文（可能是跨在接缝上的停止序列的开头）不当作正文放进扣住缓冲，随续写状态交给接手的 Generate
+				// 接着匹配（判定表 3.4 停止序列一行：在合并后的流上匹配，见 ResumeState.stopPending）
+				handed.State.stopPending = matcher.flush()
+			} else if pending := matcher.flush(); pending != "" {
 				if flushErr := emitEvent(Event{Kind: EventText, Text: pending}); err == nil {
 					err = flushErr
 				}
@@ -1267,7 +1312,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			// full- 扣住时的错误出口（见 full_output.go 的 fullHoldError）：已得到可见正文后的错误按失败方式收尾，其余（含工具约束违约）照旧交出原错误
 			exit, exitErr := fullHoldError(err, delivered, failureError)
 			var failed *AntiTruncationFailedError
+			var resumable *ResumableError
 			switch {
+			case exit == fullExitResume && errors.As(err, &resumable) && resumable.State != nil:
+				// 救援换号（第 7 步）：扣住的内容交给续写状态（不受失败方式影响），原错误作为首个事件交给生成服务的换号循环接着写
+				resumable.State.held, resumable.State.observed = hold.take(), output
+				heldRound.end(ctx, false)
+				_ = send(Event{Kind: EventError, Err: err})
+				return
 			case exit == fullExitPartial:
 				fullHoldFailure(ctx, plan, err, "partial", trail.breakShape())
 				heldRound.end(ctx, true)
@@ -1358,6 +1410,16 @@ func (c *Client) sendPlayground(
 	// 模型名带 long- 前缀的请求按自动续写与抗截断生成（见 continuation.go）；建不出计划时 plan 为 nil，与普通请求完全相同
 	if plan != nil {
 		request = plan.firstRequest(request)
+	}
+	if plan != nil && request.Resume != nil {
+		// 救援换号接着写（第 7 步，见 resume.go）：第 0 轮就是续写轮，由续写循环像第二轮起那样预占（新租约取得时的预占不重复）、等号池准入并发送，
+		// 这里不发送；交给 Generate 的是一个空的响应体（续写循环发出第 0 轮时先关闭它）
+		placeholder := newOnceCloseBody(io.NopCloser(strings.NewReader("")))
+		functions := request.Tools.Functions
+		return &RPCResponse{Body: placeholder}, func(source io.Reader, emit func(Event) error) error {
+			wire := &playgroundRoundWire{client: c, defaults: entry.defaults, runtime: runtime}
+			return c.decodeRounds(longCtx, plan, request, wire, source, placeholder, restoreFunctionNames(functions, emit), rounds, sendStarted)
+		}, nil
 	}
 	body, err := EncodeGenerateContentRequest(request, entry.defaults, runtime)
 	if err != nil {
