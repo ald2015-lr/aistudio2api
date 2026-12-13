@@ -14,6 +14,7 @@ import {
   proxyPoolProblemKey,
 } from '@/proxyPool'
 import type {
+  AntiTruncationFailure,
   BuildChannelStatus,
   DowngradeGuardConfig,
   Model,
@@ -35,6 +36,11 @@ import { readStorage, writeStorage } from '@/storage'
 import { serverTime, useSecondClock } from '@/serverClock'
 import { overloadPauseAwaiting } from '@/overloadStatus'
 import { quotaProbeLimitMax, quotaProbeLimitValid } from '@/quotaProbe'
+import {
+  antiTruncationFormFields,
+  antiTruncationRoundsMax,
+  antiTruncationRoundsValid,
+} from '@/antiTruncation'
 
 const props = defineProps<{
   config: ServiceConfig | null
@@ -110,6 +116,10 @@ type EditableKey =
   | 'min_output_tokens'
   | 'long_output_enabled'
   | 'long_output_max_tokens'
+  | 'anti_truncation_enabled'
+  | 'anti_truncation_max_rounds'
+  | 'anti_truncation_nonstream_failure'
+  | 'full_output_wrap'
   | 'downgrade_guard'
   | 'proxy_pool'
   | 'proxy_pool_fixed'
@@ -172,6 +182,10 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'min_output_tokens',
   'long_output_enabled',
   'long_output_max_tokens',
+  'anti_truncation_enabled',
+  'anti_truncation_max_rounds',
+  'anti_truncation_nonstream_failure',
+  'full_output_wrap',
   'downgrade_guard',
   'proxy_pool',
   'proxy_pool_fixed',
@@ -336,6 +350,7 @@ const form = reactive<ServiceConfig>({
   min_output_tokens: 60000,
   long_output_enabled: true,
   long_output_max_tokens: 262144,
+  ...antiTruncationFormFields({}),
   downgrade_guard: defaultDowngradeGuard(),
   media_output: 'inline',
   media_base_url: '',
@@ -785,12 +800,17 @@ function validate(value: ServiceConfig): string {
   // 额度试探并发数为 0（关闭）到 4 的整数（旧版服务端不返回时没有这一项）
   if (!quotaProbeLimitValid(value.quota_probe_limit)) return t('settings.invalidQuotaProbeLimit')
   if (!modelFallbacksValid(value.model_fallbacks)) return t('settings.invalidModelFallbacks')
-  // 权益规则不能写 long- 开头的名称（续写前缀在到达账户池之前就去掉了），与服务端校验一致
+  // 权益规则不能写 long-、full- 开头的名称（这两个前缀在到达账户池之前就去掉了），与服务端校验一致
   for (const [models, key] of [
     [value.ultra_only_models, 'settings.ultraOnlyModels'],
     [value.paid_only_models, 'settings.paidOnlyModels'],
   ] as const) {
-    if ((models ?? []).some((model) => model.toLowerCase().startsWith('long-'))) {
+    if (
+      (models ?? []).some((model) => {
+        const name = model.toLowerCase()
+        return name.startsWith('long-') || name.startsWith('full-')
+      })
+    ) {
       return tf('settings.invalidTierRuleModels', { field: label(key) })
     }
   }
@@ -833,6 +853,10 @@ function validate(value: ServiceConfig): string {
     longTotal > 1048576
   ) {
     return t('settings.invalidLongOutputMaxTokens')
+  }
+  // 每个请求最多救援轮数为 0（不发救援轮）到 8 的整数（旧版服务端不返回时没有这一项），与服务端 ANTI_TRUNCATION_MAX_ROUNDS 的校验一致
+  if (!antiTruncationRoundsValid(value.anti_truncation_max_rounds)) {
+    return t('settings.invalidAntiTruncationMaxRounds')
   }
   const guard = value.downgrade_guard
   if (guard !== undefined && guard.enabled) {
@@ -959,6 +983,15 @@ const proxyPoolForm = computed<ProxyPoolConfig>({
     },
   set: (value) => {
     form.proxy_pool = value
+  },
+})
+
+// antiTruncationFailure 为“非流式救不回时”下拉框的 v-model：表单里这一项在旧版服务端时可能没有（按默认 partial 显示）
+const antiTruncationFailure = computed<string>({
+  get: () => form.anti_truncation_nonstream_failure ?? 'partial',
+  set: (value) => {
+    const mode: AntiTruncationFailure = value === 'error' ? 'error' : 'partial'
+    form.anti_truncation_nonstream_failure = mode
   },
 })
 
@@ -1287,6 +1320,8 @@ watch(
       form.overload_pause = config.overload_pause ?? '15s'
       // 额度试探并发数：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这个字段）
       form.quota_probe_limit = config.quota_probe_limit ?? 1
+      // 抗截断的 4 项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这几个字段；新版服务端总是返回）
+      Object.assign(form, antiTruncationFormFields(config))
       // 权益规则：新版服务端总是返回（没有规则时为空数组），旧版不返回时按默认值显示
       form.ultra_only_models = [...(config.ultra_only_models ?? DEFAULT_ULTRA_ONLY_MODELS)]
       ultraOnlyModelsText.value = form.ultra_only_models.join(', ')
@@ -2575,6 +2610,95 @@ onBeforeUnmount(() => {
           </label>
         </HelpField>
       </div>
+
+      <fieldset
+        class="block rounded-lg border border-[#30363d] bg-[#161b22] p-4"
+        data-testid="settings-anti-truncation"
+      >
+        <legend class="sr-only">{{ t('settings.antiTruncation') }}</legend>
+        <span class="block text-sm font-medium text-gray-300">{{ t('settings.antiTruncation') }}</span>
+        <HelpText class="mt-1 block text-xs text-gray-500" :text="t('settings.antiTruncationHelp')" />
+        <div class="mt-4 space-y-4 border-t border-[#30363d] pt-4">
+          <HelpField>
+            <label class="flex items-start gap-3">
+              <input
+                v-model="form.anti_truncation_enabled"
+                class="mt-0.5 h-4 w-4 accent-blue-500"
+                type="checkbox"
+                data-testid="settings-anti-truncation-enabled"
+              />
+              <span>
+                <span class="block text-sm font-medium text-gray-300">{{
+                  t('settings.antiTruncationEnabled')
+                }}</span>
+                <HelpText
+                  class="mt-1 block text-xs text-gray-500"
+                  :text="t('settings.antiTruncationEnabledHelp')"
+                />
+              </span>
+            </label>
+          </HelpField>
+          <HelpField>
+            <label class="block">
+              <span class="mb-2 block text-sm font-medium text-gray-300">{{
+                t('settings.antiTruncationMaxRounds')
+              }}</span>
+              <input
+                v-model.number="form.anti_truncation_max_rounds"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                type="number"
+                min="0"
+                :max="antiTruncationRoundsMax"
+                step="1"
+                required
+                data-testid="settings-anti-truncation-max-rounds"
+              />
+              <HelpText
+                class="mt-2 block text-xs text-gray-500"
+                :text="t('settings.antiTruncationMaxRoundsHelp')"
+              />
+            </label>
+          </HelpField>
+          <HelpField>
+            <label class="block">
+              <span class="mb-2 block text-sm font-medium text-gray-300">{{
+                t('settings.antiTruncationNonstreamFailure')
+              }}</span>
+              <UiSelect
+                v-model="antiTruncationFailure"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                data-testid="settings-anti-truncation-failure"
+              >
+                <option value="partial">{{ t('settings.antiTruncationFailurePartial') }}</option>
+                <option value="error">{{ t('settings.antiTruncationFailureError') }}</option>
+              </UiSelect>
+              <HelpText
+                class="mt-2 block text-xs text-gray-500"
+                :text="t('settings.antiTruncationNonstreamFailureHelp')"
+              />
+            </label>
+          </HelpField>
+          <HelpField>
+            <label class="flex items-start gap-3">
+              <input
+                v-model="form.full_output_wrap"
+                class="mt-0.5 h-4 w-4 accent-blue-500"
+                type="checkbox"
+                data-testid="settings-full-output-wrap"
+              />
+              <span>
+                <span class="block text-sm font-medium text-gray-300">{{
+                  t('settings.fullOutputWrap')
+                }}</span>
+                <HelpText
+                  class="mt-1 block text-xs text-gray-500"
+                  :text="t('settings.fullOutputWrapHelp')"
+                />
+              </span>
+            </label>
+          </HelpField>
+        </div>
+      </fieldset>
 
       <div class="rounded-lg border border-[#30363d] bg-[#161b22] p-4">
         <HelpField>

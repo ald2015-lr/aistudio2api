@@ -1046,7 +1046,23 @@ export interface RequestLog {
   fallback_from?: string
   // extra 为请求由补充池服务（最后一次尝试的租约借自补充池）；与 pool（入口）相互独立，其余请求不出现
   extra?: boolean
+  // 以下为抗截断观测（docs/anti-truncation.md 3.17），只在生成请求的 request.finished 里出现、零值不写，旧版服务端与旧记录没有，都不含正文：
+  // rounds 为合并进回复的上游生成轮数（只在大于 1 时写）；recovery 为续写与救援的结果、触发码与标志（<结果>:<触发码,…>[;标志,…]，
+  // 结果为 recovered、partial、failed、blocked、extended）；tail 为最终可见正文的结尾形态（fence 代码块没闭合、tag 标签没闭合、
+  // end 以句末符号等结尾、open 停在句中；没有正文时不写）；stream 为客户端要求流式；delivered 为已向客户端交出过正文、思考或调用；
+  // req_flags 为请求形态标志（逗号分隔：functions、required、google、schema、long、full、wrap、no_tools、ask_search、ask_url、tool_history）；
+  // interrupts 为中断记录（每次上游生成一段 <序号>.<阶段>=<原因>[,标志…]，用 ; 连接，最长 1 KB，一次中断都没有时不写）
+  rounds?: number
+  recovery?: string
+  tail?: RequestTail
+  stream?: boolean
+  delivered?: boolean
+  req_flags?: string
+  interrupts?: string
 }
+
+// RequestTail 为请求日志里最终可见正文的结尾形态（不含内容）
+export type RequestTail = 'fence' | 'tag' | 'end' | 'open'
 
 // RequestDisconnect 对应请求日志里取消请求的断开现场
 export interface RequestDisconnect {
@@ -1315,10 +1331,20 @@ export interface ServiceConfig {
   abnormal_finish_error: boolean
   min_output_tokens: number
   // long_output_enabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），long_output_max_tokens 为没有官网续写能力的模型
-  // 在客户端没有给出输出上限时的输出总上限（LONG_OUTPUT_MAX_TOKENS，0 表示不模拟续写）；都保存后立即生效。
+  // 在客户端没有给出输出上限时的输出总上限（LONG_OUTPUT_MAX_TOKENS，0 表示不延长，被掐断时照样救援）；都保存后立即生效。
   // 服务端总是返回这两个字段，因此这里不是可选字段
   long_output_enabled: boolean
   long_output_max_tokens: number
+  // 抗截断（long- 流式、full- 一次性完整输出，docs/anti-truncation.md 3.2.3），都保存后对新请求立即生效、不用重启：
+  // anti_truncation_enabled 为总开关（ANTI_TRUNCATION_ENABLED，默认开启；关闭时 long- 回到只在写到单轮上限时续写、full- 按普通请求处理）；
+  // anti_truncation_max_rounds 为每个请求最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0 到 8，默认 5，延长轮不算）；
+  // anti_truncation_nonstream_failure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE，partial 交出已写内容、error 返回错误，默认 partial；
+  // 只管全部 full- 与 long- 的非流式请求）；full_output_wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP，默认开启，关闭时改用结束标记）。
+  // 旧版服务端不返回这几个字段（按默认值显示，保存时旧版服务端忽略它们；新版服务端没收到时沿用现值）
+  anti_truncation_enabled?: boolean
+  anti_truncation_max_rounds?: number
+  anti_truncation_nonstream_failure?: AntiTruncationFailure
+  full_output_wrap?: boolean
   downgrade_guard: DowngradeGuardConfig
   // proxy_pool 为 IP 池设置；旧版服务端不返回，此时设置页不显示 IP 池分组，保存时也不提交（服务端沿用现值）
   proxy_pool?: ProxyPoolConfig
@@ -1346,6 +1372,9 @@ export interface ServiceConfig {
   // invalid_config 为 .env 或进程环境变量里取值无效、已按默认值生效的配置项，只读；没有时服务端不返回
   invalid_config?: InvalidConfigValue[]
 }
+
+// AntiTruncationFailure 为抗截断救不回时的写出方式：partial 交出已写内容、标“没写完”（默认）；error 丢掉已写内容、返回错误
+export type AntiTruncationFailure = 'partial' | 'error'
 
 // InvalidConfigValue 为一项取值无效、已按默认值生效的配置：value 为原值（凭据类配置不返回），reason 为服务端的说明，
 // environment 为取值来自进程环境变量（在设置页保存改不了它）
