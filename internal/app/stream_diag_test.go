@@ -180,7 +180,7 @@ func TestForwardEventsPanicRecovered(t *testing.T) {
 		defer close(done)
 		service.forwardEvents(service.lifecycle, gc, gc.cancel, request.ID,
 			aistudio.Event{Kind: aistudio.EventText, Text: "部分正文", ProviderModel: testRuntimeModel},
-			source, destination, lease, nil, &upstreamActivity{}, testRuntimeModel, newGenerationDiagnostics(request, "未发送"))
+			source, destination, lease, nil, &upstreamActivity{}, testRuntimeModel, newGenerationDiagnostics(request, "未发送"), nil)
 	}()
 	events, err := collectEvents(t, destination, 5*time.Second)
 	<-done

@@ -32,8 +32,8 @@ import (
 //     并照流内错误的规则写上游 4xx 证据行、处理账号状态（额度冷却、登录失效），请求按 max_tokens 正常结束；最后写一行抗截断的结果
 //     （已救回、未救回、救援轮被拦截或不续写的原因），recovery 写进访问日志。
 //
-// 续写在同一个租约上进行：不换号、不重新排队（主用模型的排队预算只在第一轮选号时生效），租约在整段输出结束后才释放（full- 扣住期间因 429/401
-// 换号接着写见 resume_switch.go）；
+// 续写在同一个租约上进行：不换号、不重新排队（主用模型的排队预算只在第一轮选号时生效），租约在整段输出结束后才释放（因 429/401 换号接着写——
+// full- 扣住期间回到换号循环、long- 已交出后另开续写运行——见 resume_switch.go）；
 // 用量账本、重复回复检测与降级判定只看合并后的一条事件流，各记一次
 
 // longOutputBuildNote 为 long-、full- 请求的尝试经 Build 通道发送时写的说明（%s 为前缀写法，见 antiTruncationPrefix）：第 4 步起 Build 上同样续写与
@@ -250,8 +250,8 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 			}
 		case aistudio.ContinuationSwitching:
 			// 救援换号（第 7 步，docs/anti-truncation.md 3.12.2 共同部分第 2、3 条）：这一轮因账号失败准备换号接着写，只写日志，不处理账号状态
-			// （不调 continuationFailureState：full- 由换号循环处理一次，免得同一个 429/401 被处理两次——出过字的账号被升档、端口限流计数与坏号记忆多记、
-			// 4xx 证据写两遍）
+			// （不调 continuationFailureState：full- 由换号循环处理一次，long- 由转发按 settleStreamError 处理一次，免得同一个 429/401 被处理两次——
+			// 出过字的账号被升档、端口限流计数与坏号记忆多记、4xx 证据写两遍）
 			attempt.phase.endLongRound()
 			activity.resume()
 			service.requests.logRequestProgress(requestID, accountLabel, "WARN", continuationSwitchingMessage(progress))

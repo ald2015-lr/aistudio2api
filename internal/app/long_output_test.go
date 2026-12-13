@@ -272,7 +272,8 @@ func TestPrepareLongOutput(t *testing.T) {
 
 // TestLongOutputRuntimeRoundFailure 续写的第二轮发送遇到额度 429（该模型 2 小时的额度冷却）：请求按 max_tokens 正常结束，
 // 第一轮的正文与用量完整交给客户端（不是错误）；账号照流内错误的规则写回冷却，这次结束不算模型资格验证成功（否则冷却被清掉）；
-// 请求日志写一行原因，用量账本与请求结果各一次
+// 请求日志写一行原因，用量账本与请求结果各一次。请求指定账号（不允许救援换号，第 7 步 at7b 起允许换号的 long- 遇 429 换号接着写，见
+// long_resume_switch_test.go）
 func TestLongOutputRuntimeRoundFailure(t *testing.T) {
 	upstream := &longRuntimeUpstream{
 		streams: []string{longFrames("第一轮的正文。", 2, [3]int64{20, 100, 120})},
@@ -285,6 +286,7 @@ func TestLongOutputRuntimeRoundFailure(t *testing.T) {
 	gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request := deadlineRequest("req-long-failure")
 	request.LongOutput, request.LongOutputDefaultTokens = true, 300
+	request.AccountID = "alice@example.com"
 	result := runDeadlineRequest(t, service, states, request, gc)
 	if result.err != nil || result.errEvents != 0 || result.state != "completed" {
 		t.Fatalf("err=%v 错误事件=%d state=%s，期望按 max_tokens 正常结束", result.err, result.errEvents, result.state)

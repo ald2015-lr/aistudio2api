@@ -273,6 +273,10 @@ func TestResumeSwitchEndsWithoutAccount(t *testing.T) {
 			if !progressLogged(service, "救援换号 | 未换成：") || progressLogged(service, "救援换号 | 第 2 轮") {
 				t.Fatalf("应写未换成: %v", serviceLogMessages(service.requests))
 			}
+			// 带着续写状态以额度不足结束选号：那一行不写“立即返回 429”（请求不按它返回），结尾为 resumeSwitchEnding
+			if progressLogged(service, "立即返回 429") || !progressLogged(service, "换号上限，"+resumeSwitchEnding+" | 原因=没有其他可换的账号") {
+				t.Fatalf("额度不足结束选号的那一行不应写立即返回 429: %v", serviceLogMessages(service.requests))
+			}
 			if progressCount(service, "上游返回 4xx") != 1 || runtimeLogCount(service, "账号冷却 |") != 1 {
 				t.Fatalf("账号状态只处理一次: %v", serviceLogMessages(service.requests))
 			}

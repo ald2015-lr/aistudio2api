@@ -23,8 +23,8 @@ import (
 // 代码执行与搜索来源不再停止续写（方案 3.10）。模型已经表现出想调工具之后，重新生成与救援轮在系统指令末尾加工具说明（tool_unavailable_hint.go）；
 // 同样的原因反复出现就停（同因护栏，same_cause.go）。加了结束标记的请求（end_marker.go）以 stop 结束却缺标记时发一轮标记核对（第 2 行，
 // 每请求 1 次）。full- 请求的判定与 long- 相同，交付由 Generate 扣住、一次放出（full_output.go）；用了工具包裹的 full- 另按判定增量 W1–W11
-// （wrap.go 的 judgeWrap）判定。full- 扣住期间的 429（额度类）、401 与由 429 写入的额度类冷却换号接着写（第 7 步，判定表第 14a 行，见 resume.go 的
-// switchVerdict）；long- 已交出后的换号在后续子步
+// （wrap.go 的 judgeWrap）判定。long-、full- 已得到可见正文后的 429（额度类）、401 与由 429 写入的额度类冷却换号接着写（第 7 步，判定表第 14a 行，见
+// resume.go 的 switchVerdict）：full- 在扣住阶段回到换号循环，long- 已交出后由生成服务另开续写运行
 
 const (
 	// AntiTruncationDefaultRounds 为每请求最多的救援轮数（第 8 步之前的常量，docs/anti-truncation.md 1.1 第 15 条）
@@ -303,8 +303,8 @@ type rescueRun struct {
 	prevRescue  bool
 	// reported 为已报告过最终结果（ContinuationResult，见 report）
 	reported bool
-	// switchAllowed 为这个请求允许救援换号（第 7 步：本期只有 full- 请求，GenerateRequest.ResumeSwitch 由生成服务按 docs/anti-truncation.md 3.12.4
-	// 设置；换号后按接手那次尝试的请求重新设置）；switches 为已换号的次数（每请求最多 resumeMaxSwitches 次，随续写状态交出、接着算）
+	// switchAllowed 为这个请求允许救援换号（第 7 步：long-、full- 请求，GenerateRequest.ResumeSwitch 由生成服务按 docs/anti-truncation.md 3.12.4
+	// 设置；换号后按接手那次尝试的请求重新设置）；switches 为已换号的次数（每请求最多 resumeMaxSwitches 次，随续写状态交出、接着算，见 countsSwitch）
 	switchAllowed bool
 	switches      int
 	// ownOutput 为这次 Generate（这个账号）已收到过上游输出（用量与结束之外的事件）：不是换号接着写时恒为真；换号接着写时从假起，第 0 轮还没有任何
@@ -338,10 +338,17 @@ func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun 
 	return run
 }
 
-// resumeSwitchAllowed 判断请求允许救援换号（第 7 步）：生成服务按 docs/anti-truncation.md 3.12.4 允许（ResumeSwitch），并且是 full- 请求（扣住阶段，
-// 换号循环接着写）。long- 已交出后的续写运行在后续子步，long- 遇 429/401 仍按判定表第 14 行体面结束
+// resumeSwitchAllowed 判断请求允许救援换号（第 7 步）：生成服务按 docs/anti-truncation.md 3.12.4 允许（ResumeSwitch），并且是 long- 或 full- 请求
+// （full- 在扣住阶段回到换号循环接着写；long- 已交出，生成服务另开一次续写运行接着写，见 app 包 resume_switch.go）
 func resumeSwitchAllowed(request GenerateRequest) bool {
-	return request.ResumeSwitch && request.FullOutput
+	return request.ResumeSwitch && (request.LongOutput || request.FullOutput)
+}
+
+// countsSwitch 判断这次交出续写状态占每请求的换号次数（与触发码 switch）：这个账号出过字之后的账号失败都占；换号后第 0 轮一个字都没有就又失败时，
+// full-（扣住，held）回到换号循环、由循环按自己的额度换号上限与登录失效换号上限再换，不占；long-（已交出）的一次续写运行只试一个新账号（429 可能是
+// 出口限流，换到同出口还会 429），失败就计一次换号（docs/anti-truncation.md 3.12.3）
+func (run *rescueRun) countsSwitch() bool {
+	return run.ownOutput || !run.held
 }
 
 // clone 返回计数与记录的独立副本（同因护栏是请求级的同一个对象，不复制；救援换号接着写时从续写状态取，见 decodeRounds）

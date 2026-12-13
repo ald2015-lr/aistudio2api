@@ -255,7 +255,7 @@ func TestForwardErrorEventAfterServiceStop(t *testing.T) {
 		close(source)
 		first := aistudio.Event{Kind: aistudio.EventError, Err: context.Canceled}
 		service.forwardEvents(service.lifecycle, gc, gc.cancel, request.ID, first, source, destination, lease, nil,
-			&upstreamActivity{}, testRuntimeModel, newGenerationDiagnostics(request, "未发送"))
+			&upstreamActivity{}, testRuntimeModel, newGenerationDiagnostics(request, "未发送"), nil)
 		for event := range destination {
 			if event.Kind == aistudio.EventError && (!errors.As(event.Err, &stopped) || errors.Is(event.Err, context.Canceled)) {
 				t.Fatalf("第 %d 次：交给客户端的错误 = %v，期望 serviceStoppedError", iteration+1, event.Err)
@@ -386,7 +386,7 @@ func TestTerminalUndeliveredThenServiceStop(t *testing.T) {
 	go func() {
 		defer close(done)
 		service.forwardEvents(service.lifecycle, gc, gc.cancel, request.ID, aistudio.Event{Kind: aistudio.EventText, Text: "hi"}, source, destination, lease, nil,
-			&upstreamActivity{}, testRuntimeModel, newGenerationDiagnostics(request, "未发送"))
+			&upstreamActivity{}, testRuntimeModel, newGenerationDiagnostics(request, "未发送"), nil)
 	}()
 	if event := <-destination; event.Kind != aistudio.EventText {
 		t.Fatalf("首个事件 = %+v，期望正文", event)

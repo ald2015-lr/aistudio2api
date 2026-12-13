@@ -656,6 +656,83 @@ func (c *generateContext) resumeSwitchWait() {
 	c.armLocked(deadline)
 }
 
+// relayIdleWatch 为 long- 救援换号的续写运行在新账号交出首个事件之前的空闲看守（见 watchRelayIdle）
+type relayIdleWatch struct {
+	mu      sync.Mutex
+	timer   *time.Timer
+	stopped bool
+	// expired 为第二次到期（这一轮已结束过一次、或没有登记这一轮）时结束这次尝试的错误
+	expired error
+}
+
+// watchRelayIdle 在 long- 救援换号的续写运行取得新租约后调用（第 7 步，docs/anti-truncation.md 3.12.2 long- 部分）：续写运行在首事件之后，没有首事件前
+// 期限，转发的空闲与静默计时也要等新账号的首个事件交出才开始，这一段由它按同样的规则看守。quiet 为这次尝试的上游活动（upstreamActivity.quietFor）：
+// 调用方先暂停计时（activity.pause()，换号等待——等号池准入——不算空闲），新账号这一轮开始发送时恢复（续写进度 ContinuationSending）。本请求早已有
+// 正文，按正文开始后的上游静默阈值查（quietTimeout，第 5 步；不查静默时按首事件后空闲期限），到期只结束登记的这一轮（新账号的第 0 轮照常登记结束函数，
+// beginFirstRound；原因 RoundDeadlineError，续写循环按判定表断点续写），从此刻再过一个阈值仍没有首个事件（或没有登记这一轮）时以本服务的期限错误结束
+// 这次尝试（cancel），stop 返回这个错误。新账号交出首个事件或这次尝试结束时调用 stop。为 nil 或没有空闲期限时返回 nil（nil 的方法都是空操作）
+func (c *generateContext) watchRelayIdle(quiet func(now, progress time.Time) time.Duration, cancel context.CancelCauseFunc) *relayIdleWatch {
+	if c == nil || c.idleLimit <= 0 || quiet == nil {
+		return nil
+	}
+	watch := &relayIdleWatch{}
+	progress := time.Now()
+	limitNow := func() (time.Duration, aistudio.RoundDeadlineStage) {
+		if limit := c.quietTimeout(); limit > 0 {
+			return limit, aistudio.RoundDeadlineQuiet
+		}
+		return c.idleLimit, aistudio.RoundDeadlineIdle
+	}
+	var check func()
+	check = func() {
+		watch.mu.Lock()
+		if watch.stopped {
+			watch.mu.Unlock()
+			return
+		}
+		now := time.Now()
+		limit, stage := limitNow()
+		if remaining := limit - quiet(now, progress); remaining > 0 {
+			watch.timer.Reset(remaining)
+			watch.mu.Unlock()
+			return
+		}
+		reason := fmt.Sprintf("本服务首事件后空闲期限 %s 到期", limit)
+		if stage == aistudio.RoundDeadlineQuiet {
+			reason = upstreamQuietReason(limit)
+		}
+		if c.interruptLongRound(&aistudio.RoundDeadlineError{Stage: stage, Reason: reason}) {
+			// 只结束了这一轮（续写循环接着发下一轮）：从此刻再过一个阈值复查
+			progress = now
+			watch.timer.Reset(limit)
+			watch.mu.Unlock()
+			return
+		}
+		watch.stopped = true
+		watch.expired = fmt.Errorf("%s（救援换号的新账号还没交出首个事件）: %w", reason, context.DeadlineExceeded)
+		err := watch.expired
+		watch.mu.Unlock()
+		cancel(err)
+	}
+	watch.mu.Lock()
+	limit, _ := limitNow()
+	watch.timer = time.AfterFunc(limit, check)
+	watch.mu.Unlock()
+	return watch
+}
+
+// stop 停止看守（新账号交出首个事件或这次尝试结束），返回到期时结束这次尝试的错误（没有到期时为 nil）。nil 安全
+func (watch *relayIdleWatch) stop() error {
+	if watch == nil {
+		return nil
+	}
+	watch.mu.Lock()
+	defer watch.mu.Unlock()
+	watch.stopped = true
+	watch.timer.Stop()
+	return watch.expired
+}
+
 // renewTotal 在 long- 自动续写开始新一轮时调用（见 long_output.go）：首事件后的总时长上限从此刻重新计算（照上游每轮重新计时的做法），
 // 多轮续写的长输出不会被按整段计算的总时长上限截断；每一轮仍受总时长上限约束，整段从建立上下文算起不超过绝对总时长上限
 // （longLimit，到期按总时长上限截断，原因里的期限为它）。首事件前、已结束或为 nil 时不做任何事并返回 false

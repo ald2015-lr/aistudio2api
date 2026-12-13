@@ -1047,8 +1047,9 @@ func (c *Client) decodeRounds(
 		})
 		trail.settle(ctx, "换号接着写（"+cause+"）")
 		closePrevious()
-		if run.ownOutput {
-			// 这个账号出过字之后的账号失败才占换号次数；换号后第 0 轮一个字都没有就又失败时由换号循环按自己的规则再换（不占这 2 次）
+		if run.countsSwitch() {
+			// 这个账号出过字之后的账号失败占换号次数；换号后第 0 轮一个字都没有就又失败时 full- 由换号循环按自己的规则再换（不占这 2 次），long- 的
+			// 续写运行只试一个新账号、照样计一次（见 countsSwitch）
 			run.switches++
 		}
 		snapshot := *plan
@@ -1500,8 +1501,9 @@ func (c *Client) decodeRounds(
 				run.rescues++
 				run.prevTrigger, run.prevRescue = verdict.trigger, true
 			}
-			if run.ownOutput {
-				// 触发码 switch 只记占换号次数的换号（这个账号出过字之后的账号失败）；换号后第 0 轮一个字都没有就又失败、由换号循环按自己的规则再换的不记
+			if run.countsSwitch() {
+				// 触发码 switch 只记占换号次数的换号（这个账号出过字之后的账号失败，与 long- 续写运行的每次换号）；full- 换号后第 0 轮一个字都没有就又失败、
+				// 由换号循环按自己的规则再换的不记
 				run.addTrigger(verdict.trigger, verdict.label)
 			}
 			for _, flag := range verdict.flags {

@@ -44,6 +44,8 @@ type overloadRun struct {
 	// fallbackTarget 为按 MODEL_FALLBACKS 改用过来的目标模型的运行：被刹车挡下、过载快速失败或换号用尽仍过载时记为目标“不可用”，之后试下一个
 	// 目标或按源模型的错误结束（不是这个模型的 503），请求时间线照此写；最近一小时的计数不算它（见 overloadGuard.noteEnd）
 	fallbackTarget bool
+	// resumeRun 为 long- 已交出后救援换号的续写运行（docs/anti-truncation.md 3.12.2）：被刹车拒绝时交出已写内容、标“没写完”，不返回 503
+	resumeRun bool
 	// rejected 为刹车拒绝的错误（没有发往上游）
 	rejected *aistudio.ModelOverloadedError
 	// tightened 为本请求在收紧中（入口时各分区都在过载中，或遇到过载后按收紧规则继续换号）；after 为收紧后已再换的账号数
@@ -132,8 +134,11 @@ func (run *overloadRun) attach(hold *aistudio.StreamStartHold, progress func(sou
 		}
 		// 改用其他模型的目标被挡下：不是这个请求的结果（记为目标“不可用”，之后按 MODEL_FALLBACKS 的结果或源模型的错误结束）
 		head := "模型过载刹车中，未发往上游，返回 503"
-		if run.fallbackTarget {
+		switch {
+		case run.fallbackTarget:
 			head = "目标模型过载刹车中，未发往上游，记为不可用"
+		case run.resumeRun:
+			head = "模型过载刹车中，救援换号不发往上游，交出已写内容"
 		}
 		run.note("service", "WARN", fmt.Sprintf("%s | 分区=%s | %s| 级别=%d",
 			head, overloadPartitionLabel(decision.key.partition), state, decision.level))

@@ -288,8 +288,8 @@ func queueExceededMessage(busy *aistudio.CapacityBusyError, primary bool) string
 }
 
 // queueExceededMessageWith 与 queueExceededMessage 的写法相同，结尾（“立即返回 429”）由调用方给出：只给等额度试探结果超限时用
-// （之后还会交给 MODEL_FALLBACKS 时写 modelFallbackEnding，见 quotaProbeQueueMessage）。queueExceededMessage 保持原来的写法、不经这里：
-// 其他排队超限不多一个格式化参数。两处的格式要一起改（TestQuotaProbeRunErrors 逐字比较两者）
+// （之后还会交给 MODEL_FALLBACKS 时写 modelFallbackEnding，见 quotaProbeQueueMessage）与带着续写状态的排队超限（写 resumeSwitchEnding）。
+// queueExceededMessage 保持原来的写法、不经这里：其他排队超限不多一个格式化参数。两处的格式要一起改（TestQuotaProbeRunErrors 逐字比较两者）
 func queueExceededMessageWith(busy *aistudio.CapacityBusyError, primary bool, ending string) string {
 	subject := "主用模型"
 	if !primary {
@@ -621,6 +621,20 @@ type primaryQuotaTracker struct {
 	egressKey        string
 	// fallback 为以额度用完结束后还会交给 MODEL_FALLBACKS（见 model_fallback.go modelFallbackPending）：结束日志不写“立即返回 429”
 	fallback bool
+	// resume 为这次运行带着续写状态（救援换号：full- 交出续写状态之后、long- 的续写运行，docs/anti-truncation.md 3.12.2）：以额度不足等结束时
+	// 不对外返回这个错误，按失败方式结束（见 finishResumeState），结束日志不写“立即返回 429”，优先于 fallback
+	resume bool
+}
+
+// ending 返回这次运行以额度不足（及候选全部冷却、额度试探暂停、排队超限）结束选号时日志结尾的口径
+func (tracker *primaryQuotaTracker) ending() quotaEnding {
+	switch {
+	case tracker.resume:
+		return quotaEndResume
+	case tracker.fallback:
+		return quotaEndFallback
+	}
+	return quotaEndReturn
 }
 
 // hits 返回两类额度失败的总次数
@@ -766,36 +780,61 @@ func earlierTime(left time.Time, right time.Time) time.Time {
 }
 
 // primaryQuotaMessage 为额度不足立即返回时写进请求进度的一句话。Ultra 主用模型：额度失败为遇到每日类额度失败的账号数，
-// 有限流类失败时另写限流失败；普通号池的换号上限与上游出口限流各有一句（首段固定，诊断脚本按首段匹配）
-func primaryQuotaMessage(quota *aistudio.PrimaryQuotaError, fallback bool) string {
-	// 额度用完后还会交给 MODEL_FALLBACKS（出口限流不改用，照写 429）：结果看之后的改用日志
-	ending := "立即返回 429"
-	if fallback && quota.Reason != aistudio.QuotaReasonEgress {
-		ending = modelFallbackEnding
-	}
+// 有限流类失败时另写限流失败；普通号池的换号上限与上游出口限流各有一句（首段固定，诊断脚本按首段匹配）。ending 为结尾的口径（见 quotaEnding）
+func primaryQuotaMessage(quota *aistudio.PrimaryQuotaError, ending quotaEnding) string {
+	// 额度用完后还会交给 MODEL_FALLBACKS（出口限流不改用，照写 429）：结果看之后的改用日志；带着续写状态时结果看“救援换号 | 未换成”一行
+	endingText := ending.text("立即返回 429", quota.Reason != aistudio.QuotaReasonEgress)
 	switch quota.Kind {
 	case aistudio.QuotaFailSwitchLimit:
 		return fmt.Sprintf("换号上限，%s | 原因=%s | 额度失败=%d | 限流失败=%d | 尝试账号=%d | 总耗时=%s | 建议重试=%s",
-			ending, quota.Reason, quota.QuotaHits, quota.RateHits, quota.Accounts, quota.Elapsed.Round(time.Millisecond), retryAfterText(quota.Until))
+			endingText, quota.Reason, quota.QuotaHits, quota.RateHits, quota.Accounts, quota.Elapsed.Round(time.Millisecond), retryAfterText(quota.Until))
 	case aistudio.QuotaFailEgress:
-		return fmt.Sprintf("上游出口限流，换号已达上限，立即返回 429 | 出口=%s | 限速=%s | 限流失败=%d | 尝试账号=%d | 总耗时=%s | 建议重试=%s",
-			quota.Egress, egressLimitText(quota.EgressLimit), quota.RateHits, quota.Accounts, quota.Elapsed.Round(time.Millisecond),
-			retryAfterText(quota.Until))
+		return fmt.Sprintf("上游出口限流，换号已达上限，%s | 出口=%s | 限速=%s | 限流失败=%d | 尝试账号=%d | 总耗时=%s | 建议重试=%s",
+			ending.text("立即返回 429", false), quota.Egress, egressLimitText(quota.EgressLimit), quota.RateHits, quota.Accounts,
+			quota.Elapsed.Round(time.Millisecond), retryAfterText(quota.Until))
 	case aistudio.QuotaFailProbePause:
 		// 额度试探暂停中照常由 quotaProbePausedMessage 写（带恢复时刻与级别）；这里只是兜底，不带这两项
-		return quotaProbePausedMessage(quota, quotaProbeDecision{}, fallback)
+		return quotaProbePausedMessage(quota, quotaProbeDecision{}, ending)
 	}
 	hits := fmt.Sprintf("额度失败=%d", quota.QuotaHits)
 	if quota.RateHits > 0 {
 		hits += fmt.Sprintf(" | 限流失败=%d", quota.RateHits)
 	}
 	return fmt.Sprintf("Ultra 主用模型额度不足，%s | 原因=%s | %s | 总耗时=%s | 建议重试=%s",
-		ending, quota.Reason, hits, quota.Elapsed.Round(time.Millisecond), retryAfterText(quota.Until))
+		endingText, quota.Reason, hits, quota.Elapsed.Round(time.Millisecond), retryAfterText(quota.Until))
 }
 
 // modelFallbackEnding 为以额度用完结束、之后还会交给 MODEL_FALLBACKS 时选号日志的结尾（代替“立即返回 429”）：改用成功时请求不返回 429，
 // 结果看紧接着的 `模型 … 额度用完（…），按 MODEL_FALLBACKS 改用 …` 或 `…改用其他模型也没有成功，按源模型的错误返回` 一行
 const modelFallbackEnding = "结束这个模型的选号，交给 MODEL_FALLBACKS 改用其他模型"
+
+// resumeSwitchEnding 为带着续写状态（救援换号，docs/anti-truncation.md 3.12.2）以额度不足、候选全部冷却、额度试探暂停或排队超限结束选号时日志的
+// 结尾（代替“立即返回 429/503”）：请求不按这个错误返回，结果看紧接着的 `救援换号 | 未换成：<原因>，交出已写内容`（失败方式 error 时为按配置返回错误）一行
+const resumeSwitchEnding = "救援换号换不成，按失败方式结束"
+
+// quotaEnding 为以额度不足（及候选全部冷却、额度试探暂停、排队超限）结束选号时日志结尾的口径
+type quotaEnding uint8
+
+const (
+	// quotaEndReturn 为对外直接返回（429；候选只被需要验证账号的冷却挡住时 503）
+	quotaEndReturn quotaEnding = iota
+	// quotaEndFallback 为之后还会交给 MODEL_FALLBACKS（modelFallbackEnding）
+	quotaEndFallback
+	// quotaEndResume 为带着续写状态，按失败方式结束（resumeSwitchEnding）
+	quotaEndResume
+)
+
+// text 返回结尾：direct 为对外直接返回时的写法；fallbackApplies 为假时（出口限流、排队超限等不交给 MODEL_FALLBACKS 的结束）交给 MODEL_FALLBACKS
+// 的口径也写 direct
+func (ending quotaEnding) text(direct string, fallbackApplies bool) string {
+	switch {
+	case ending == quotaEndResume:
+		return resumeSwitchEnding
+	case ending == quotaEndFallback && fallbackApplies:
+		return modelFallbackEnding
+	}
+	return direct
+}
 
 // primaryQuotaSwitchMessage 为额度失败后换号时写进请求进度的一句话：按最近一次额度失败的类别写，两类各按 计数/换号上限
 // （每日类为账号数：同账号换通道的探测与紧接着的换号同为 N），第 N 次某类失败后是这一类的第 N 次换号，超过该类换号上限的那次失败
@@ -850,20 +889,13 @@ func normalQuotaSwitchMessage(tracker *primaryQuotaTracker, kind string, sameAcc
 
 // primaryAllCoolingMessage 为 Ultra 主用模型还没遇到额度 429 时选号就遇到候选全部冷却、立即返回时写进请求进度的一句话：
 // 最早恢复写还剩多久（与 Retry-After 一致）。候选全部只被需要验证账号的冷却挡住（Parked）时对外为 503、不带 Retry-After，
-// 写“候选都在等人工验证账号……立即返回 503”，不写 30 天兜底上限的最早恢复（原先写“立即返回 429 | 最早恢复=720h0m0s”，实际返回 503）
-func primaryAllCoolingMessage(cooling *aistudio.AllCoolingError, fallback bool) string {
+// 写“候选都在等人工验证账号……立即返回 503”，不写 30 天兜底上限的最早恢复（原先写“立即返回 429 | 最早恢复=720h0m0s”，实际返回 503）。
+// ending 为结尾的口径（见 quotaEnding）
+func primaryAllCoolingMessage(cooling *aistudio.AllCoolingError, ending quotaEnding) string {
 	if cooling.Parked {
-		ending := "立即返回 503"
-		if fallback {
-			ending = modelFallbackEnding
-		}
-		return "Ultra 主用模型候选都在等人工验证账号（需要验证账号的暂停，不会自行恢复），" + ending
+		return "Ultra 主用模型候选都在等人工验证账号（需要验证账号的暂停，不会自行恢复），" + ending.text("立即返回 503", true)
 	}
-	ending := "立即返回 429"
-	if fallback {
-		ending = modelFallbackEnding
-	}
-	return "Ultra 主用模型候选全部冷却，" + ending + " | 最早恢复=" + retryAfterText(cooling.Until)
+	return "Ultra 主用模型候选全部冷却，" + ending.text("立即返回 429", true) + " | 最早恢复=" + retryAfterText(cooling.Until)
 }
 
 // retryAfterText 返回建议重试时间距现在多久（按秒取整，至少 1 秒），与对外的 Retry-After 一致

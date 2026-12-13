@@ -442,7 +442,7 @@ func startForwardTest(t *testing.T, idle time.Duration, destination chan aistudi
 	go func() {
 		defer close(env.done)
 		service.forwardEvents(service.lifecycle, gc, gc.cancel, request.ID, first, env.source, destination, lease, nil,
-			env.activity, testRuntimeModel, newGenerationDiagnostics(request, "未发送"))
+			env.activity, testRuntimeModel, newGenerationDiagnostics(request, "未发送"), nil)
 	}()
 	return env
 }

@@ -16,8 +16,10 @@ import (
 // 拦截类原因、策略提示帧嫌疑、504、过载（码 14 或 503 high demand）、403、由 403 写入的冷却（需要验证账号、单模型 403 阶梯冷却、连续 403 自动暂停）
 // 与其他冷却、MALFORMED_RESPONSE 一律不走这条路（判定表的白名单只认上面三种）。
 //
-// 本期（at7a）只对 full- 请求生效（扣住阶段：*ResumableError 就是 Generate 交给 app 的“首个事件”错误，app 的换号循环把状态挂到下一次尝试的
-// GenerateRequest.Resume 上，限定 Playground）；long- 已交出后的续写运行在后续子步，long- 遇 429/401 仍按判定表第 14 行体面结束。
+// full- 请求在扣住阶段：*ResumableError 就是 Generate 交给 app 的“首个事件”错误，app 的换号循环把状态挂到下一次尝试的 GenerateRequest.Resume 上，
+// 限定 Playground。long- 请求已交出（at7b）：*ResumableError 作为流内错误交给 app 的转发，转发不交给客户端，按流内错误处理旧账号一次、释放旧租约，
+// 生成服务另开一次“续写运行”（同样限定 Playground、只用已启动的 Worker、只试一个新账号），新账号的事件接着交给同一个下游，客户端只看到一条回复；
+// 交出时停止序列匹配器暂存的正文与观察到的输出片段同样随状态交出（之前各轮已交给客户端，不放进 held）。
 //
 // 接着写（Generate 见到 Resume）：续写计划按状态（官网续写一律改成模拟续写：换号后没有续写凭证，与 3.11 同一条路径，新账号有没有能力码 91 都一样），
 // 第 0 轮直接发续写轮（由续写循环自己预占、等准入并发送，与第二轮起相同；模拟续写，开头带接缝处理，思考降到最低；只交出了思考时不带模型轮），
@@ -59,7 +61,8 @@ type ResumeState struct {
 	round int
 	// endMarker 为原请求加了结束标记（接手的 Generate 照样加，系统指令与历史补的标记与之前各轮相同）
 	endMarker bool
-	// held 为 full- 之前各次 Generate 扣住、还没交给 app 的内容事件（正文、来源、代码执行等，按原顺序；交出 *ResumableError 时由 Generate 填上）
+	// held 为 full- 之前各次 Generate 扣住、还没交给 app 的内容事件（正文、来源、代码执行等，按原顺序；交出 *ResumableError 时由 Generate 填上）；
+	// long- 之前各轮已交给客户端，恒为空
 	held []Event
 	// stopPending 为交出时停止序列匹配器暂存、还没放行的正文（可能是跨在换号接缝上的停止序列的开头，交出 *ResumableError 时由 Generate 填上）：
 	// 不当作正文放进 held，接手的 Generate 接着匹配（判定表 3.4 停止序列一行：在合并后的流上匹配）；换不成号时作为正文补在 held 之后（GiveUp）

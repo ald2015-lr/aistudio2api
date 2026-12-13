@@ -262,53 +262,55 @@ func TestResumeSwitchBeforeSend(t *testing.T) {
 
 // TestResumeNoSwitch 不换号的情形（判定表第 14a 行、安全必测第 6 条、第 5 节第 7 步第 3 条）：403、504、过载、明确拦截、MALFORMED_RESPONSE、策略
 // 提示帧嫌疑之后的 429 照原来结束（体面结束、如实结束或同账号续写），不交出续写状态；请求不允许换号（指定账号、带已上传文件、借自补充池的跨号池
-// 账号，ResumeSwitch 为假）与 long- 请求（本期只有 full-）遇 429 照第 14 行体面结束
+// 账号，ResumeSwitch 为假）遇 429 照第 14 行体面结束。full- 与 long-（at7b 起 long- 同样换号）各跑一遍
 func TestResumeNoSwitch(t *testing.T) {
 	model, defaults := rescueModel()
 	text := usageTextFrame("第一段，", 100, 4)
 	finishOK := longStream(longTextFrame("接着写完。", false), longFinishFrame(1, "", 300, 5, 305))
 	policy := regenStream(resumeQuotaTrailer, shapeFrame("甲", true, true, false), shapeFrame("乙", true, true, false), shapeFrame("丙", true, false, false))
-	notAllowed := fullRequest(model.ID)
-	long := rescueRequest(model.ID)
-	long.ResumeSwitch = true
-	for _, test := range []struct {
-		name    string
-		stream  string
-		request GenerateRequest
-		literal bool
-		finish  string
-	}{
-		{name: "403", stream: regenStream(`[7,"The caller does not have permission"]`, text), finish: "max_tokens"},
-		{name: "504", stream: regenStream(`[4,"Deadline expired before operation could complete."]`, text), finish: "max_tokens"},
-		{name: "过载", stream: regenStream(`[14,"The model is overloaded."]`, text), finish: "stop"},
-		{name: "明确拦截后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("SAFETY")), finish: "safety"},
-		{name: "MALFORMED_RESPONSE 后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("MALFORMED_RESPONSE")), finish: "max_tokens"},
-		{name: "策略提示帧嫌疑后的 429", stream: policy, literal: true, finish: "max_tokens"},
-		{name: "不允许换号", stream: regenStream(resumeQuotaTrailer, text), request: notAllowed, finish: "max_tokens"},
-		{name: "long- 请求", stream: regenStream(resumeQuotaTrailer, text), request: long, finish: "max_tokens"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			upstream := &longUpstream{streams: []string{test.stream, finishOK}, literal: test.literal}
-			request := test.request
-			if request.Model == "" {
-				request = resumeRequest(model.ID)
-			}
-			events, calls, progress := rescueRunRequest(t, resumeClient(t, upstream, model, defaults), upstream, context.Background(), request)
-			var resumable *ResumableError
-			for _, event := range events {
-				if event.Kind == EventError && errors.As(event.Err, &resumable) {
-					t.Fatalf("不应交出续写状态: %+v", events)
+	for _, kind := range []string{"full-", "long-"} {
+		allowed, notAllowed := resumeRequest(model.ID), fullRequest(model.ID)
+		if kind == "long-" {
+			allowed, notAllowed = resumeLongRequest(model.ID), rescueRequest(model.ID)
+		}
+		for _, test := range []struct {
+			name    string
+			stream  string
+			request GenerateRequest
+			literal bool
+			finish  string
+		}{
+			{name: "403", stream: regenStream(`[7,"The caller does not have permission"]`, text), finish: "max_tokens"},
+			{name: "504", stream: regenStream(`[4,"Deadline expired before operation could complete."]`, text), finish: "max_tokens"},
+			{name: "过载", stream: regenStream(`[14,"The model is overloaded."]`, text), finish: "stop"},
+			{name: "明确拦截后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("SAFETY")), finish: "safety"},
+			{name: "MALFORMED_RESPONSE 后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("MALFORMED_RESPONSE")), finish: "max_tokens"},
+			{name: "策略提示帧嫌疑后的 429", stream: policy, literal: true, finish: "max_tokens"},
+			{name: "不允许换号", stream: regenStream(resumeQuotaTrailer, text), request: notAllowed, finish: "max_tokens"},
+		} {
+			t.Run(kind+test.name, func(t *testing.T) {
+				upstream := &longUpstream{streams: []string{test.stream, finishOK}, literal: test.literal}
+				request := test.request
+				if request.Model == "" {
+					request = allowed
 				}
-			}
-			for _, call := range calls {
-				if call.account != longTestAccount {
-					t.Fatalf("不应换号: %+v", calls)
+				events, calls, progress := rescueRunRequest(t, resumeClient(t, upstream, model, defaults), upstream, context.Background(), request)
+				var resumable *ResumableError
+				for _, event := range events {
+					if event.Kind == EventError && errors.As(event.Err, &resumable) {
+						t.Fatalf("不应交出续写状态: %+v", events)
+					}
 				}
-			}
-			if finish := rescueFinish(events); finish.FinishReason != test.finish || len(progressStages(progress, ContinuationSwitching)) != 0 {
-				t.Fatalf("结束 = %+v（期望 %s），进度 %+v", finish, test.finish, progress)
-			}
-		})
+				for _, call := range calls {
+					if call.account != longTestAccount {
+						t.Fatalf("不应换号: %+v", calls)
+					}
+				}
+				if finish := rescueFinish(events); finish.FinishReason != test.finish || len(progressStages(progress, ContinuationSwitching)) != 0 {
+					t.Fatalf("结束 = %+v（期望 %s），进度 %+v", finish, test.finish, progress)
+				}
+			})
+		}
 	}
 }
 

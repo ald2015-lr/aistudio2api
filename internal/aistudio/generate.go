@@ -1283,10 +1283,15 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		if closeErr := response.Body.Close(); err == nil {
 			err = closeErr
 		}
-		// handed 为 full- 扣住时以救援换号交出的续写状态（第 7 步，见下面 fullExitResume 的出口）
+		// handed 为以救援换号交出的续写状态（第 7 步）：full- 扣住时见下面 fullExitResume 的出口；long- 已交出，原错误照常作为流内错误交给生成服务
+		// （生成服务不转发它，另开一次续写运行接着写）
 		var handed *ResumableError
-		if hold == nil || calledFunction || !errors.As(err, &handed) || handed.State == nil {
+		if calledFunction || !errors.As(err, &handed) || handed.State == nil {
 			handed = nil
+		}
+		if handed != nil && hold == nil {
+			// long-：之前各次 Generate 观察到的输出片段随状态交出（接手的 Generate 命中停止序列时按合并后的输出本地补全用量，与 full- 相同）
+			handed.State.observed = output
 		}
 		if ctx.Err() == nil && matcher != nil {
 			if handed != nil {
