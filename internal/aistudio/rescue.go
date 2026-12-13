@@ -489,11 +489,7 @@ func (run *rescueRun) judgeError(plan *longOutputPlan, outcome roundOutcome) rou
 		// 第一轮还没向下游交出内容：与现在完全相同，原样交回（重新生成、换号或报错）
 		return roundVerdict{action: actionReturn}
 	case !class.continuable:
-		stop := class.label
-		if InputTokenLimitError(outcome.err) {
-			stop = "续写后的输入超过账号输入上限"
-		}
-		return roundVerdict{action: actionGraceful, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted, stop: stop}
+		return run.errorGraceful(plan, class, outcome)
 	}
 	// 浏览器无回应每请求最多 1 轮、同一类断流连续 2 次就停，由同因护栏检查（见 sameCause）
 	plain := outcome.visible == 0
@@ -546,11 +542,35 @@ func (run *rescueRun) judgeAfterFinish(plan *longOutputPlan, outcome roundOutcom
 			// 这一类每请求 1 轮已经用过：按结束原因体面结束（与没有错误时相同），错误随体面结束交给生成服务
 			return run.sameCauseVerdict(verdict, stop), true
 		}
-		if !classifyRoundError(outcome.err).continuable {
-			return roundVerdict{}, false
+		if class := classifyRoundError(outcome.err); !class.continuable {
+			// 错误不可续写（流尾 4xx、504、本服务的总时长上限等）：不在刚报错的账号上再发救援轮，按错误体面结束（与 judgeError 相同）；结束原因
+			// 本身是官网续写中途断开（判定表第 7 行等，第 22 行）时照样记下 official_break
+			graceful := run.errorGraceful(plan, class, outcome)
+			for _, flag := range verdict.flags {
+				if !slices.Contains(graceful.flags, flag) {
+					graceful.flags = append(graceful.flags, flag)
+				}
+			}
+			return graceful, true
 		}
 	}
 	return verdict, true
+}
+
+// errorGraceful 为以不可续写的错误结束的一轮按 3.16 体面结束（判定表第 12、14、14a 行）：保留已写内容，触发码与原因按错误的分类，
+// provider_finish_reason 为 interrupted。官网续写计划上的流尾 429、401（第 14a 行；第 7 步之前不换号、体面结束）同样是官网续写中途断开，
+// 附加标志 official_break（第 22 行）；续写后的输入超过账号输入上限属第 14 行，不加
+func (run *rescueRun) errorGraceful(plan *longOutputPlan, class roundErrorClass, outcome roundOutcome) roundVerdict {
+	inputLimit := InputTokenLimitError(outcome.err)
+	stop := class.label
+	if inputLimit {
+		stop = "续写后的输入超过账号输入上限"
+	}
+	verdict := roundVerdict{action: actionGraceful, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted, stop: stop}
+	if plan.official && (class.cause == "429" || class.cause == "401") && !inputLimit {
+		verdict.flags = []string{"official_break"}
+	}
+	return verdict
 }
 
 // judgeAfterLimit 判定写到上限（完成帧 max_tokens，官网续写为 22）之后才出错的一轮：没有错误时本来也不再延长（达到输出总上限、没有续写
@@ -643,14 +663,15 @@ func (run *rescueRun) extendVerdict(plan *longOutputPlan, outcome roundOutcome) 
 	return roundVerdict{action: actionExtend, trigger: "extend", label: "写到单轮上限"}
 }
 
-// rescueVerdict 按计划修正救援的判定：结构化输出的“只体面结束”计划与官网续写计划（第 6 步之前，第 22 行）不发救援轮，按 3.16 体面结束
+// rescueVerdict 按计划修正救援的判定：官网续写计划要发救援轮（中途断开，判定表第 22 行）时记 recovery 标志 official_break，救援轮由续写循环
+// 改用模拟续写发送（第 6 步，见 continuation.go 的 afterOfficialBreak 与 docs/anti-truncation.md 3.11）；结构化输出的“只体面结束”计划不发救援轮，
+// 按 3.16 体面结束（官网续写计划原本允许结构化输出，中途断开后改成模拟续写同样救不了：第二轮会从头再出一个 JSON）
 func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) roundVerdict {
-	switch {
-	case plan.structured:
+	if plan.official {
+		verdict.flags = append(slices.Clone(verdict.flags), "official_break")
+	}
+	if plan.structured {
 		verdict.action, verdict.stop = actionGraceful, "结构化输出"
-	case plan.official:
-		verdict.action, verdict.stop = actionGraceful, "官网续写中途断开（第 6 步之前不改用模拟续写）"
-		verdict.flags = append(verdict.flags, "official_break")
 	}
 	return verdict
 }

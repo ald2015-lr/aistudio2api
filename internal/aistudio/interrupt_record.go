@@ -183,6 +183,10 @@ type interruptSegment struct {
 	shapeSeen, shapeAnomalous bool
 	shapeSummary              string
 	elapsed                   time.Duration
+	// credential 为这次生成按官网续写编码时中间帧（没有结束原因的帧）有没有带过续写凭证（“无”，或“有（第 N 帧）”，只记有无与帧序号、不记内容；
+	// 官网续写中途断开时据此研究以后能否带最近的凭证重发，docs/anti-truncation.md 3.11.2）。不是官网续写编码时为空：只写进“中断记录”日志行，
+	// 不进序列化结果
+	credential string
 }
 
 // normalEndings 为不算中断的结束：正常结束、写到上限、官网续写要求下一轮、命中停止序列、请求被取消（客户端断开或管理端取消）
@@ -296,7 +300,8 @@ func (segment *interruptSegment) causeLabel() string {
 // logLine 返回“中断记录”日志行（WARN）。例：
 // "中断记录 | 第 1 次 | 阶段=首轮 | 原因=unexpected_tool_call(12) | 已交出=否 | 本次正文=0 字节 | 本次思考=812 字节 | 工具调用片段=无 |
 // 函数调用 Part=0 | 帧形态=正常 | 请求标志=no_tools,ask_search | 耗时=9.2s | 下一步=同账号重新生成（输入=已换随机后缀）"。
-// 抗截断范围内这次加了工具说明时带“说明=<类型>”，同一类原因连续出现 2 次起带“同因连续=N”（范围外两项都不写）。
+// 抗截断范围内这次加了工具说明时带“说明=<类型>”，同一类原因连续出现 2 次起带“同因连续=N”（范围外两项都不写）；这次按官网续写编码时带
+// “中间帧续写凭证=无”或“中间帧续写凭证=有（第 N 帧）”（只记有无与帧序号）。
 // 读流中断时末尾另附“断流前最后一帧”的形态摘要；不含正文、思考、提示词与错误原文
 func (segment *interruptSegment) logLine(sequence int, flags string, next string) string {
 	delivered := "否"
@@ -323,6 +328,9 @@ func (segment *interruptSegment) logLine(sequence int, flags string, next string
 	}
 	if segment.streak >= 2 {
 		fields = append(fields, fmt.Sprintf("同因连续=%d", segment.streak))
+	}
+	if segment.credential != "" {
+		fields = append(fields, "中间帧续写凭证="+segment.credential)
 	}
 	shape := "无"
 	switch {
@@ -675,6 +683,15 @@ func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decod
 	if decoder != nil && decoder.shapes().seen() {
 		shape := decoder.shapes()
 		segment.shapeSeen, segment.shapeAnomalous, segment.shapeSummary = true, shape.anomalous(), shape.summary()
+	}
+	if decoder != nil {
+		if state := decoder.finishState(); state.official {
+			// 官网续写编码的这一轮：中间帧有没有带过续写凭证（只记有无与帧序号）
+			segment.credential = "无"
+			if state.midToken > 0 {
+				segment.credential = fmt.Sprintf("有（第 %d 帧）", state.midToken)
+			}
+		}
 	}
 	if trail.antiTruncation() {
 		segment.sameClass = segment.sameCauseClass()

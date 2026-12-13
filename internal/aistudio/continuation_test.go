@@ -374,7 +374,9 @@ func TestFrameDecoderContinuation(t *testing.T) {
 }
 
 // TestOfficialContinuationRounds 官网续写在同一账号上连发三轮：第二、三轮带上一轮最近的续写 token、累计上限递增、省略根 field 11；
-// 各轮正文接成一条流，用量与结束事件只在最后发一次（输入取最后一轮，正文累加，总量为最后一轮总量加之前各轮的输出）
+// 各轮正文接成一条流，用量与结束事件只在最后发一次（输入取最后一轮，正文累加，总量为最后一轮总量加之前各轮的输出）。
+// 第二轮（官网续写的延长轮）中途断流（第 6 步，判定表第 10、22 行）：第三轮起改用模拟续写（不带续写 token、恢复根 field 11、不写 field 46），
+// 模型轮为前两轮的全部正文；第三轮再断一次（流尾 500）第四轮仍是模拟续写（不再切回）；用量前两轮按官网方式、之后按模拟方式合并
 func TestOfficialContinuationRounds(t *testing.T) {
 	model, defaults := longArgonModel()
 	upstream := &longUpstream{streams: []string{
@@ -411,10 +413,49 @@ func TestOfficialContinuationRounds(t *testing.T) {
 		ends[0].RoundFinish != "continuation" || ends[1].RoundFinish != "max_tokens" || ends[2].Output != 32000+32768+100 {
 		t.Fatalf("每轮进度 = %+v", ends)
 	}
+
+	// 第二轮中途断流：之后改用模拟续写，再断一次仍是模拟续写
+	third := strings.Repeat("第三段", 8)
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 100, 32000, 32100)),
+		longStream(officialMidFrame("第二段", "", 100, 500)),
+		regenStream(`[13,"internal error"]`, usageTextFrame(third, 40000, 300)),
+		longStream(longTextFrame("第四段。", false), longFinishFrame(1, "", 41000, 10, 41010)),
+	}}
+	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
+	if len(calls) != 4 || summary.text != "第一段第二段"+third+"第四段。" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
+		t.Fatalf("中途断流：调用=%d 正文=%q 错误=%v 结束=%v", len(calls), summary.text, summary.errs, summary.finishes)
+	}
+	assertOfficialWire(t, calls[1], "第 2 轮")
+	if len(calls[1].body) != 17 || calls[1].body[16] != "tok-1" {
+		t.Fatalf("第 2 轮仍是官网续写的延长轮: %v", calls[1].body)
+	}
+	for index, written := range map[int]string{2: "第一段第二段", 3: "第一段第二段" + third} {
+		assertSimulatedWire(t, calls[index], fmt.Sprintf("第 %d 轮", index+1))
+		assertContinuationContents(t, calls[index], written, fmt.Sprintf("第 %d 轮", index+1))
+		if limit := wireConfig(t, calls[index].body)[3]; limit != float64(65536) {
+			t.Fatalf("第 %d 轮的输出上限 = %v，期望目录单轮上限 65536", index+1, limit)
+		}
+	}
+	// 用量：前两轮按官网方式（输入取第 2 轮、总量为第 2 轮总量加第 1 轮输出），之后按模拟方式（输入取之前的基准、总量逐轮加输出）
+	if usage := summary.usages[0]; len(summary.usages) != 1 || usage.InputTokens != 100 || usage.OutputTokens != 32000+500+300+10 ||
+		usage.TotalTokens != 600+32000+300+10 {
+		t.Fatalf("合并用量 = %+v", summary.usages)
+	}
+	ends = roundEnds(progress)
+	if len(ends) != 4 || ends[0].Mode != ContinuationOfficial || ends[1].Mode != ContinuationSimulatedAfterOfficial || ends[1].Prefill != ContinuationPrefillPrompt ||
+		ends[2].Mode != ContinuationRescueBreak || ends[3].Next {
+		t.Fatalf("中途断流的每轮进度 = %+v", ends)
+	}
+	if result := rescueResult(progress); result.Result != "recovered" || result.Recovery != "recovered:extend,interrupted,interrupted;official_break" {
+		t.Fatalf("结果 = %+v", result)
+	}
 }
 
 // TestOfficialContinuationStops 官网续写到客户端给出的总上限（40000）时第二轮按 max_tokens 照常结束；终止原因 22 没有续写 token 时
-// 不报错，按 max_tokens 结束；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）
+// 不报错，按 max_tokens 结束；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）。
+// 中途断流后切模拟（第 6 步）：救援轮的输出上限仍受“总上限 − 已输出”约束（不超过目录单轮上限）；剩余输出额度不足 1024 时不发救援轮，体面结束
+// （recovery 带 official_break）；结构化输出时不改用模拟续写，保留已写内容按 max_tokens 结束
 func TestOfficialContinuationStops(t *testing.T) {
 	model, defaults := longArgonModel()
 	limit := int64(40000)
@@ -446,6 +487,52 @@ func TestOfficialContinuationStops(t *testing.T) {
 	if len(calls) != 1 || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" ||
 		len(roundEnds(progress)) != 1 || !strings.Contains(roundEnds(progress)[0].Stop, "没有续写 token") {
 		t.Fatalf("22 没有 token: 调用=%d %+v %+v", len(calls), summary, progress)
+	}
+
+	// 第二轮（官网续写）中途断流：第三轮改用模拟续写，输出上限 = 40000 − 已输出（32768 + 1000）
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
+		longStream(officialMidFrame("中", "", 10, 1000)),
+		longStream(longTextFrame("后", false), longFinishFrame(1, "", 10, 5, 15)),
+	}}
+	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
+	if len(calls) != 3 || summary.text != "前中后" || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
+		t.Fatalf("中途断流：调用=%d %+v", len(calls), summary)
+	}
+	assertSimulatedWire(t, calls[2], "第 3 轮")
+	if limit := wireConfig(t, calls[2].body)[3]; limit != float64(40000-32768-1000) {
+		t.Fatalf("第 3 轮的输出上限 = %v，期望总上限减已输出 %d", limit, 40000-32768-1000)
+	}
+	if ends := roundEnds(progress); len(ends) != 3 || ends[1].Mode != ContinuationSimulatedAfterOfficial || !ends[1].Next {
+		t.Fatalf("中途断流的每轮进度 = %+v", ends)
+	}
+
+	// 剩余输出额度不足 1024（33500 − 32768 − 300）：不发救援轮，保留已写内容按 max_tokens 结束
+	tight := int64(33500)
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
+		longStream(officialMidFrame("中", "", 10, 300)),
+		longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
+	}}
+	tightRequest := longRequest(model.ID, true)
+	tightRequest.Config.MaxOutputTokens = &tight
+	events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), tightRequest)
+	if finish := rescueFinish(events); len(calls) != 2 || summarizeLong(events).text != "前中" || finish.FinishReason != "max_tokens" ||
+		finish.ProviderReason != ProviderReasonInterrupted {
+		t.Fatalf("额度不足：调用=%d 结束=%+v", len(calls), finish)
+	}
+	if result := rescueResult(progress); result.Recovery != "partial:extend,interrupted;official_break" || !strings.Contains(result.Stop, "剩余输出额度不足 1024") {
+		t.Fatalf("额度不足：结果 = %+v", result)
+	}
+
+	// 结构化输出：第一轮中途断流不改用模拟续写（第二轮会从头再出一个 JSON），保留已写内容按 max_tokens 结束
+	upstream = &longUpstream{streams: []string{longStream(longTextFrame(`{"a":`, false)), longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15))}}
+	structured := longRequest(model.ID, true)
+	structured.Config.ResponseMIMEType = "application/json"
+	events, calls, progress = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), structured)
+	if finish := rescueFinish(events); len(calls) != 1 || summarizeLong(events).text != `{"a":` || finish.FinishReason != "max_tokens" ||
+		finish.ProviderReason != ProviderReasonInterrupted || rescueResult(progress).Recovery != "partial:interrupted;official_break" {
+		t.Fatalf("结构化输出：调用=%d 结束=%+v 结果=%+v", len(calls), finish, rescueResult(progress))
 	}
 
 	small := int64(20000)

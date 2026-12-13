@@ -19,6 +19,10 @@ type FrameDecoder struct {
 	continueAtMaxTokens bool
 	// latestToken 为本轮已出现的最近一个续写 token
 	latestToken string
+	// frames 为本解码器已读到的帧数；midTokenFrame 为本轮第一个带续写 token 的中间帧（没有结束原因的帧）的序号（从 1 计，没有时为 0）。
+	// 只作观测（官网续写中途断开的这一轮写进中断记录，见 interrupt_record.go）：上游会不会在中间帧也给续写凭证没有实测，供以后研究
+	// “带最近凭证重发”的官网断点续写，第一期不依赖它
+	frames, midTokenFrame int
 	// continuation 为本轮结束后下一轮使用的续写 token；continuationRequired 表示上游以终止原因 22 或带 token 的 max_tokens
 	// 要求续写（本轮不形成终态，不发出用量与结束事件）
 	continuation         string
@@ -78,6 +82,7 @@ func NewFrameDecoder() *FrameDecoder {
 // Decode 解码一条 repeated 流帧。结构性问题（field 1 里的 null 或稀疏元素、空帧、候选为空数组）跳过这一帧或这一项，多个候选取第一个；
 // 引用、grounding 与用量解码失败只丢掉这一项（用量走本地估算）；帧、候选、content 或正文不是能读的形状时仍按协议证据错误返回
 func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
+	d.frames++
 	d.lastFrame = append(json.RawMessage(nil), raw...)
 	if isJSONNull(raw) {
 		// field 1 里的 null（[[,<帧>]] 经稀疏补全后同样是 null）：没有内容，跳过
@@ -155,6 +160,9 @@ func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
 		_ = json.Unmarshal(rawAt(candidate, 8), &frameToken)
 		if frameToken != "" {
 			d.latestToken = frameToken
+			if d.midTokenFrame == 0 && isJSONNull(finishRaw) {
+				d.midTokenFrame = d.frames
+			}
 		}
 	}
 	events := make([]Event, 0, 4)

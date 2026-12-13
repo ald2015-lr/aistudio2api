@@ -268,9 +268,9 @@ func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 			variant: true, hide: true, calls: 2, ends: []string{"stop"}, finish: "stop", note: "同账号重新生成",
 		},
 		{
-			// 官网续写计划第 6 步之前不改用模拟续写：已交出正文后的异常结束按 max_tokens 体面结束（判定表第 22 行），这一轮照常报告
-			name: "已交出正文照常报告", streams: []string{longStream(longTextFrame("前半段", false), malformed)}, variant: true,
-			calls: 1, ends: []string{"malformed_function_call"}, finish: "max_tokens",
+			// 已交出正文后的异常结束（官网续写计划，第 6 步起中途断开改用模拟续写接着写，判定表第 22 行）：第一轮照常报告，之后是模拟续写的救援轮
+			name: "已交出正文照常报告", streams: []string{longStream(longTextFrame("前半段", false), malformed), longStream(longTextFrame("后半段", false), stop)},
+			variant: true, calls: 2, ends: []string{"malformed_function_call", "stop"}, finish: "stop",
 		},
 		{
 			// 抗截断范围内空回复也会重新生成（需要随机后缀）：没有可换的输入时不重新生成，与异常结束原因一样不报告
@@ -298,9 +298,9 @@ func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 			}
 			ends := roundEnds(progress)
 			var finishes []string
-			for _, end := range ends {
-				if end.Next || end.Round != 1 {
-					t.Fatalf("只有一轮时不应续写: %+v", end)
+			for index, end := range ends {
+				if end.Next != (index < len(ends)-1) || end.Round != index+1 {
+					t.Fatalf("第 %d 条轮末进度不对（只有最后一轮不再续写）: %+v", index+1, end)
 				}
 				finishes = append(finishes, end.RoundFinish)
 			}
@@ -367,9 +367,9 @@ func TestLongOutputRoundsKeepFirstEventClock(t *testing.T) {
 	}
 }
 
-// TestContinuationTrailerError 同一个响应里既以终止原因 22 要求续写、流尾又是 google.rpc 错误时按错误处理、不再续写：第一轮与普通请求相同，
-// 已交出的正文之后以流尾错误（429）结束；第二轮起按这一轮失败体面结束（已输出内容完整返回、按 max_tokens 结束、带合并用量，
-// 失败原因为流尾错误，账号状态照常处理）；流尾状态码为 0 时照常续写
+// TestContinuationTrailerError 同一个响应里既以终止原因 22 要求续写、流尾又是 google.rpc 错误时按错误处理、不再官网续写：第一轮与普通请求相同，
+// 已交出的正文之后以流尾错误（429）结束；第二轮起流尾 429 按这一轮失败体面结束（已输出内容完整返回、按 max_tokens 结束、带合并用量，
+// 失败原因为流尾错误，账号状态照常处理），流尾 503（可续写）时下一轮改用模拟续写接着写（第 6 步）；流尾状态码为 0 时照常续写
 func TestContinuationTrailerError(t *testing.T) {
 	model, defaults := longArgonModel()
 	// 第一轮：22 + 续写 token，流尾 429
@@ -396,11 +396,12 @@ func TestContinuationTrailerError(t *testing.T) {
 	if !firstFailed {
 		t.Fatalf("第一轮流尾 429 应报告失败（生成服务据此写冷却）: %+v", progress)
 	}
-	// 第二轮：22 + 续写 token，流尾 503
+	// 第二轮：22 + 续写 token，流尾 429（第 7 步之前不换号，判定表第 14a 行）：按这一轮失败体面结束（已输出内容完整返回、按 max_tokens 结束、带合并用量，
+	// 失败原因为流尾错误，账号状态照常处理），不改用模拟续写；同样是官网续写中途断开，recovery 带 official_break（第 22 行）
 	upstream = &longUpstream{
 		streams: []string{
 			longStream(longTextFrame("第一轮", false), longFinishFrame(22, "tok-1", 10, 100, 110)),
-			regenStream(`[14,"The service is currently unavailable."]`, longTextFrame("第二轮", false), longFinishFrame(22, "tok-2", 20, 30, 50)),
+			regenStream(`[8,"Resource has been exhausted (e.g. check quota)."]`, longTextFrame("第二轮", false), longFinishFrame(22, "tok-2", 20, 30, 50)),
 			longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 		},
 	}
@@ -413,13 +414,34 @@ func TestContinuationTrailerError(t *testing.T) {
 	for _, item := range progress {
 		if item.Stage == ContinuationFailed {
 			failed++
-			if item.Round != 2 || item.Sending || !errors.As(item.Err, &rpcError) || rpcError.StatusCode != http.StatusServiceUnavailable {
+			if item.Round != 2 || item.Sending || !errors.As(item.Err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
 				t.Fatalf("第二轮失败进度 = %+v", item)
 			}
 		}
 	}
 	if failed != 1 {
 		t.Fatalf("应报告一次第二轮失败: %+v", progress)
+	}
+	if result := rescueResult(progress); result.Recovery != "partial:extend,4xx;official_break" {
+		t.Fatalf("第二轮流尾 429 的结果 = %+v", result)
+	}
+	// 第二轮：22 + 续写 token，流尾 503（可续写的中断，判定表第 10、22 行）：第三轮改用模拟续写接着写（不带续写 token、恢复根 field 11），不报告失败
+	upstream = &longUpstream{
+		streams: []string{
+			longStream(longTextFrame("第一轮", false), longFinishFrame(22, "tok-1", 10, 100, 110)),
+			regenStream(`[14,"The service is currently unavailable."]`, longTextFrame("第二轮", false), longFinishFrame(22, "tok-2", 20, 30, 50)),
+			longStream(longTextFrame("第三轮", false), longFinishFrame(1, "", 10, 5, 15)),
+		},
+	}
+	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
+	if len(calls) != 3 || summary.text != "第一轮第二轮第三轮" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" ||
+		len(calls[2].body) != 11 || calls[2].body[10] != float64(1) || len(wireConfig(t, calls[2].body)) >= 46 {
+		t.Fatalf("第二轮流尾 503 后改用模拟续写：调用=%d 正文=%q 结束=%v 第三轮=%v", len(calls), summary.text, summary.finishes, calls[len(calls)-1].body)
+	}
+	for _, item := range progress {
+		if item.Stage == ContinuationFailed {
+			t.Fatalf("改用模拟续写救回时不应报告失败: %+v", item)
+		}
 	}
 	// 流尾状态码为 0：照常续写
 	upstream = &longUpstream{

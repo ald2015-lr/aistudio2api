@@ -1286,18 +1286,22 @@ func TestRescueUnfinishedFinish(t *testing.T) {
 	}
 }
 
-// TestRescueOfficialBreak 官网续写计划（第 6 步之前）：第一轮中途断流 → 不续写，保留内容按 max_tokens 结束（不再报错），recovery 带 official_break
+// TestRescueOfficialBreak 官网续写计划（第 6 步起，判定表第 22 行）：第一轮中途断流 → 第 2 轮改用模拟续写接着写（不带续写 token、恢复根 field 11），
+// recovery 带 official_break（详细的情形见 official_break_test.go）
 func TestRescueOfficialBreak(t *testing.T) {
 	model, defaults := longArgonModel()
 	upstream := &longUpstream{streams: []string{
-		longStream(longTextFrame("第一段", false)), longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
+		longStream(longTextFrame("第一段", false)), longStream(longTextFrame("第二段", false), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
 	summary, finish := summarizeLong(events), rescueFinish(events)
-	if len(calls) != 1 || len(summary.errs) != 0 || summary.text != "第一段" || finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonInterrupted {
+	if len(calls) != 2 || len(summary.errs) != 0 || summary.text != "第一段第二段" || finish.FinishReason != "stop" || finish.ProviderReason != "" {
 		t.Fatalf("调用=%d 汇总=%+v 结束=%+v", len(calls), summary, finish)
 	}
-	if result := rescueResult(progress); result.Recovery != "partial:interrupted;official_break" {
+	if calls[1].request.continuation != nil || len(calls[1].body) != 11 || calls[1].body[10] != float64(1) {
+		t.Fatalf("第 2 轮应按模拟续写编码: %v", calls[1].body)
+	}
+	if result := rescueResult(progress); result.Recovery != "recovered:interrupted;official_break" {
 		t.Fatalf("结果 = %+v", result)
 	}
 }
