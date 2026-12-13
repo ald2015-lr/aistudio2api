@@ -57,7 +57,7 @@ func TestQuotaDayUsageCounts(t *testing.T) {
 		}
 		// long- 续写：每一轮重新预占名额再发送，每轮都算
 		for round := 0; round < 3; round++ {
-			lease.ReserveContinuation()
+			lease.ReserveContinuation(true)
 			if err := lease.beginGenerationSend(indexTestModel); err != nil {
 				t.Fatal(err)
 			}

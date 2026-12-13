@@ -19,6 +19,10 @@ type FrameDecoder struct {
 	continueAtMaxTokens bool
 	// latestToken 为本轮已出现的最近一个续写 token
 	latestToken string
+	// frames 为本解码器已读到的帧数；midTokenFrame 为本轮第一个带续写 token 的中间帧（没有结束原因的帧）的序号（从 1 计，没有时为 0）。
+	// 只作观测（官网续写中途断开的这一轮写进中断记录，见 interrupt_record.go）：上游会不会在中间帧也给续写凭证没有实测，供以后研究
+	// “带最近凭证重发”的官网断点续写，第一期不依赖它
+	frames, midTokenFrame int
 	// continuation 为本轮结束后下一轮使用的续写 token；continuationRequired 表示上游以终止原因 22 或带 token 的 max_tokens
 	// 要求续写（本轮不形成终态，不发出用量与结束事件）
 	continuation         string
@@ -31,6 +35,8 @@ type FrameDecoder struct {
 	// unspecified 结束；pendingFinishMessage 为那一帧的结束说明
 	pendingFinish        bool
 	pendingFinishMessage string
+	// finishPadded 表示本轮的结束是 flushPendingFinish 补出的 unspecified：finishCode 的 0 不是上游给的编号，中断记录不带编号（见 generationCause）
+	finishPadded bool
 	// producedContent 表示本解码器已产出过内容事件（正文、思考、工具调用、媒体等）：之后读不出的 promptFeedback 不再按输入拦截
 	// （正文已经出来，不可能是输入拦截；也不会再重新生成），按未拦截继续
 	producedContent bool
@@ -44,6 +50,17 @@ type FrameDecoder struct {
 	// streamBreak 为回答已经完整之后读流中断、按正常完成处理的那一次（见 stream_break.go）：DecodeGenerateStream 记下，
 	// 调用方在完成帧校验之后经 settleStreamBreak 写 WARN
 	streamBreak *streamBreak
+	// acceptCompletedTrailer 为抗截断范围内的请求（建出了续写计划）：完成帧 stop 之后的流尾错误按回答已完整处理，记在 trailerAfterStop，
+	// 由调用方挂到结束事件上（见 completed_trailer.go）；为假时与原来相同，流尾错误照旧返回
+	acceptCompletedTrailer bool
+	trailerAfterStop       *CompletedTrailerError
+	// shape 为本轮带内容（有正文）的帧的形态（见 frame_shape.go，只观测）；contentRole、contentParts 为 decodeContent 刚读到的 content
+	// 是否带角色 "model" 与片段数
+	shape        frameShapeTracker
+	contentRole  bool
+	contentParts int
+	// wrapCalls 为这一轮发出的请求用了 full- 的工具包裹（见 wrap.go）：带 final 调用的帧也记形态
+	wrapCalls bool
 }
 
 // gcMethod 为 Playground GenerateContent 写进协议证据与容错日志的方法名
@@ -65,6 +82,7 @@ func NewFrameDecoder() *FrameDecoder {
 // Decode 解码一条 repeated 流帧。结构性问题（field 1 里的 null 或稀疏元素、空帧、候选为空数组）跳过这一帧或这一项，多个候选取第一个；
 // 引用、grounding 与用量解码失败只丢掉这一项（用量走本地估算）；帧、候选、content 或正文不是能读的形状时仍按协议证据错误返回
 func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
+	d.frames++
 	d.lastFrame = append(json.RawMessage(nil), raw...)
 	if isJSONNull(raw) {
 		// field 1 里的 null（[[,<帧>]] 经稀疏补全后同样是 null）：没有内容，跳过
@@ -142,6 +160,9 @@ func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
 		_ = json.Unmarshal(rawAt(candidate, 8), &frameToken)
 		if frameToken != "" {
 			d.latestToken = frameToken
+			if d.midTokenFrame == 0 && isJSONNull(finishRaw) {
+				d.midTokenFrame = d.frames
+			}
 		}
 	}
 	events := make([]Event, 0, 4)
@@ -152,6 +173,19 @@ func (d *FrameDecoder) Decode(raw json.RawMessage) ([]Event, error) {
 		}
 		if len(contentEvents) > 0 {
 			d.producedContent = true
+		}
+		plain := visibleTextBytes(contentEvents)
+		textBytes := plain
+		if d.wrapCalls {
+			// 工具包裹的这一轮：带 final 调用的帧也算带内容（docs/anti-truncation.md 3.4 第 21 行），字节数按参数计
+			textBytes += wrapCallBytes(contentEvents)
+		}
+		if textBytes > 0 {
+			// 带正文的帧记下形态（字段有无、片段数与正文字节数，不含内容），供“断流前最后一帧”的观测（见 frame_shape.go）
+			d.shape.observe(frameShape{
+				role: d.contentRole, usage: !isJSONNull(rawAt(frame, 2)), marker: marker != "", finish: !isJSONNull(finishRaw),
+				parts: d.contentParts, textBytes: textBytes, plain: plain,
+			})
 		}
 		events = append(events, contentEvents...)
 	}
@@ -252,12 +286,14 @@ func (d *FrameDecoder) flushPendingFinish() []Event {
 	}
 	d.finished = true
 	d.finishCode = 0
+	d.finishPadded = true
 	events := make([]Event, 0, 2)
 	if d.usage != nil {
 		usage := *d.usage
 		events = append(events, Event{Kind: EventUsage, Usage: &usage})
 	}
-	return append(events, Event{Kind: EventFinish, FinishReason: "unspecified", FinishMessage: d.pendingFinishMessage})
+	// 结束原因读不出：可能是本服务没读懂的拦截原因，抗截断按明确拦截处理（Event.FinishUnreadable，docs/anti-truncation.md 3.4）
+	return append(events, Event{Kind: EventFinish, FinishReason: "unspecified", FinishMessage: d.pendingFinishMessage, FinishUnreadable: true})
 }
 
 // decodeFrameUsage 读取帧 field 3 的用量：挂到本帧事件上供降级判定，完整时记为本轮用量；解码失败时丢掉已记的用量（走本地估算）
@@ -450,6 +486,20 @@ func decodeFinishReason(code int64) string {
 	}
 }
 
+// finishReasonCode 返回规范结束原因名对应的编号（decodeFinishReason 的反查；Build 通道的结束原因是 Gemini API 枚举名，与 Playground 的编号是同一个
+// 枚举），不认识的名称（解码器保留的未知名称等）为 -1
+func finishReasonCode(reason string) int64 {
+	if reason == "" {
+		return -1
+	}
+	for code := int64(0); code <= 22; code++ {
+		if name := decodeFinishReason(code); name == reason && !strings.HasPrefix(name, "provider_") {
+			return code
+		}
+	}
+	return -1
+}
+
 // End 校验流已经出现正常完成帧
 func (d *FrameDecoder) End() error {
 	if d.finished {
@@ -461,6 +511,7 @@ func (d *FrameDecoder) End() error {
 }
 
 func (d *FrameDecoder) decodeContent(raw json.RawMessage, evidence json.RawMessage) ([]Event, error) {
+	d.contentRole, d.contentParts = false, 0
 	content, err := rawArray(raw, "$[0][][0][0][0]", evidence)
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
@@ -472,6 +523,8 @@ func (d *FrameDecoder) decodeContent(raw json.RawMessage, evidence json.RawMessa
 	var role string
 	if roleRaw := rawAt(content, 1); json.Unmarshal(roleRaw, &role) != nil || role != "model" {
 		d.tol().note(gcMethod, "$[0][][0][0][0][1]", "响应角色缺失或不是 model，按 model 处理", roleRaw)
+	} else {
+		d.contentRole = true
 	}
 	partsRaw := rawAt(content, 0)
 	if isJSONNull(partsRaw) {
@@ -481,6 +534,7 @@ func (d *FrameDecoder) decodeContent(raw json.RawMessage, evidence json.RawMessa
 	if err != nil {
 		return nil, withMethod(err, "GenerateContent")
 	}
+	d.contentParts = len(parts)
 	events := make([]Event, 0, len(parts))
 	for index, partRaw := range parts {
 		partEvents, err := d.decodePart(partRaw, fmt.Sprintf("$[0][][0][0][0][0][%d]", index), evidence)

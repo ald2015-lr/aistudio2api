@@ -43,6 +43,10 @@ const (
 	// maxQuotaProbeLimit 为它的上限（与 OVERLOAD_RETRY 相同）；0 表示关闭
 	defaultQuotaProbeLimit = 1
 	maxQuotaProbeLimit     = 4
+	// defaultAntiTruncationMaxRounds 为 long-、full- 抗截断每个请求最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，docs/anti-truncation.md 3.2.3）
+	// 的默认值，maxAntiTruncationMaxRounds 为它的上限；0 表示不发救援轮（交出前的重新生成、救不回时保留内容并标“没写完”照做）
+	defaultAntiTruncationMaxRounds = 5
+	maxAntiTruncationMaxRounds     = 8
 	// defaultUltraWarmWorkerLimit 与 defaultUltraMaxActiveWorkers 为 Ultra 分区的常驻与峰值 Worker 数
 	defaultUltraWarmWorkerLimit  = 2
 	defaultUltraMaxActiveWorkers = 5
@@ -138,6 +142,10 @@ var configKeys = [...]string{
 	"MIN_OUTPUT_TOKENS",
 	"LONG_OUTPUT_ENABLED",
 	"LONG_OUTPUT_MAX_TOKENS",
+	"ANTI_TRUNCATION_ENABLED",
+	"ANTI_TRUNCATION_MAX_ROUNDS",
+	"ANTI_TRUNCATION_NONSTREAM_FAILURE",
+	"FULL_OUTPUT_WRAP",
 	"DOWNGRADE_GUARD",
 	"DOWNGRADE_GUARD_MODELS",
 	"DOWNGRADE_SPEED_THRESHOLD",
@@ -172,6 +180,26 @@ const (
 	ExtraPoolModeShare    = "share"
 	ExtraPoolModeOverflow = "overflow"
 )
+
+// 抗截断救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE，docs/anti-truncation.md 3.2.3、3.7.4）：partial 为交出已写内容、标“没写完”，
+// error 为丢掉已写内容、返回错误
+const (
+	AntiTruncationFailurePartial = "partial"
+	AntiTruncationFailureError   = "error"
+)
+
+// NormalizeAntiTruncationFailure 规范救不回时写出方式的写法：去掉首尾空白、改为小写（不认识的值原样返回，由校验报错）
+func NormalizeAntiTruncationFailure(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
+// AntiTruncationFailureOrDefault 返回救不回时写出方式的规范写法，空值按默认 partial（没有写这一项的 Config{} 字面量与默认值相同）
+func AntiTruncationFailureOrDefault(value string) string {
+	if mode := NormalizeAntiTruncationFailure(value); mode != "" {
+		return mode
+	}
+	return AntiTruncationFailurePartial
+}
 
 // NormalizeExtraPoolMode 规范补充池使用方式的写法：去掉首尾空白、改为小写（不认识的值原样返回，由校验报错）
 func NormalizeExtraPoolMode(value string) string {
@@ -267,13 +295,28 @@ type Config struct {
 	// MinOutputTokens 为最大输出 token 的下限：客户端设置的更小值会提高到它（不超过模型上限）；0 表示不调整
 	MinOutputTokens int `json:"min_output_tokens"`
 	// LongOutputEnabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED，默认开启，保存后立即生效）：关闭时 long- 前缀照常解析，
-	// 按普通请求处理（不续写）
+	// 按普通请求处理（不续写、不抗截断）；full- 不看这一项（由 AntiTruncationEnabled 决定）
 	LongOutputEnabled bool `json:"long_output_enabled"`
 	// LongOutputMaxTokens 为 long- 请求没有给出输出上限时、没有官网续写能力（能力码 91）的模型模拟续写的输出总上限
 	// （LONG_OUTPUT_MAX_TOKENS，默认 262144，即常见单轮上限 65536 的 4 倍；轮数约为它除以模型单轮上限，单轮更小的模型轮数更多，
 	// 一个请求最多 64 轮；0 表示不模拟续写，保存后立即生效）。
 	// 能力码 91 的模型按官网续写总量（模型目录的 inputTokenLimit），客户端给出输出上限时以客户端为准
 	LongOutputMaxTokens int `json:"long_output_max_tokens"`
+	// AntiTruncationEnabled 为 long-、full- 抗截断的总开关（ANTI_TRUNCATION_ENABLED，默认开启，保存后对新请求立即生效，docs/anti-truncation.md 3.2.3）：
+	// 关闭时 long- 回到只在写到单轮上限时续写（抗截断之前的规则），full- 去掉前缀按普通请求处理；普通请求不受影响。
+	// LONG_OUTPUT_ENABLED 只决定认不认 long-（关闭时 long- 按普通请求处理），full- 只由这一项决定
+	AntiTruncationEnabled bool `json:"anti_truncation_enabled"`
+	// AntiTruncationMaxRounds 为每个请求最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，默认 5，0 到 8，保存后对新请求立即生效）：延长轮不算；
+	// 0 表示不发救援轮，交出前的“空回复”“只有思考”重新生成、救不回时保留内容并标“没写完”、完成帧后流尾报错按完成照做（核对轮发不出，
+	// 不加结束标记、full- 包裹轮不核对）
+	AntiTruncationMaxRounds int `json:"anti_truncation_max_rounds"`
+	// AntiTruncationNonstreamFailure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE，partial 默认或 error，保存后对新请求立即生效）：
+	// 管全部 full- 请求与 long- 的非流式请求，long- 的流式请求固定 partial；明确拦截、策略提示帧嫌疑、MALFORMED_RESPONSE 第二次出现
+	// 不受它影响，始终交出已写内容（docs/anti-truncation.md 3.7.4、3.16）
+	AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
+	// FullOutputWrap 为 full- 请求是否用工具包裹（FULL_OUTPUT_WRAP，默认开启，保存后对新请求立即生效）：关闭时 full- 一律改用结束标记
+	// [[END]] 加核对（docs/anti-truncation.md 3.6.2 第 1 条；ANTI_TRUNCATION_MAX_ROUNDS=0 时不加标记，见 docs/protocol.md 的结束标记一节）
+	FullOutputWrap bool `json:"full_output_wrap"`
 	// FirstEventTimeout 为每次尝试等待首个上游事件的上限：超时只取消这一次尝试并按超时换号重试；0 表示关闭（默认），
 	// 思考很长的模型可能很久才有第一个事件
 	FirstEventTimeout time.Duration `json:"-"`
@@ -305,7 +348,7 @@ type Config struct {
 	// UltraOnlyModels 为只有 Ultra 权益的账户能用的模型（ULTRA_ONLY_MODELS，逗号分隔，默认 gemini-4-carbon），PaidOnlyModels 为只有付费权益
 	// （Pro 与 Ultra，不含 Plus）的账户能用的模型（PAID_ONLY_MODELS，默认 gemini-3.1-pro-preview）。只收窄、不放宽：账户还要目录按权益允许；
 	// 按账户真实权益判断（ULTRA_INCLUDE_PRO 并入的 Pro 仍是 Pro），权益尚未读取的账户按 Free 处理；名称与目录模型的 ID 或别名比较，不区分大小写，
-	// 带后缀的名称（-high、-nothinking 等）要写成基础模型 ID，不能写 long- 开头的名称。
+	// 带后缀的名称（-high、-nothinking 等）要写成基础模型 ID，不能写 long-、full- 开头的名称。
 	// 写空值表示没有规则；进程环境变量的空值不生效（与其他配置项相同），清空只能在 .env 里写空值或在管理页清空。保存后立即生效
 	UltraOnlyModels []string `json:"ultra_only_models"`
 	PaidOnlyModels  []string `json:"paid_only_models"`
@@ -419,6 +462,11 @@ func Default() Config {
 		AutoStart:              true,
 		// 坏 IP 自动换的上限（config.Config{} 字面量为 0，即不自动换）
 		ProxyPoolFixedAutoReplace: DefaultProxyPoolFixedAutoReplace,
+		// 抗截断（docs/anti-truncation.md 3.2.3）：总开关开启、每请求最多救援 5 轮、救不回时交出已写内容、full- 用工具包裹
+		AntiTruncationEnabled:          true,
+		AntiTruncationMaxRounds:        defaultAntiTruncationMaxRounds,
+		AntiTruncationNonstreamFailure: AntiTruncationFailurePartial,
+		FullOutputWrap:                 true,
 	}
 }
 
@@ -522,7 +570,7 @@ func Load(path string) (Config, error) {
 	// PRO_POOL：空值与写法无效时保持默认开启（无效值记入无效项、不阻止启动，与 ULTRA_EXCLUSIVE 相同）
 	boolean("PRO_POOL", true, &cfg.ProPool)
 	// 权益规则：键存在时按写的值（空值表示没有规则），键不存在时保持默认列表；进程环境变量的空值在上面已被忽略。
-	// 写法无效（long- 开头等，见 validateTierRuleModels）时由联动校验改回默认列表并记入无效项
+	// 写法无效（long-、full- 开头等，见 validateTierRuleModels）时由联动校验改回默认列表并记入无效项
 	models("ULTRA_ONLY_MODELS", &cfg.UltraOnlyModels)
 	models("PAID_ONLY_MODELS", &cfg.PaidOnlyModels)
 	integer("ULTRA_WARM_WORKER_LIMIT", true, parseNonNegativeInt, &cfg.UltraWarmWorkerLimit)
@@ -613,6 +661,19 @@ func Load(path string) (Config, error) {
 		cfg.LongOutputMaxTokens = parsed
 		return nil
 	})
+	// 抗截断：空值沿用默认（开启、5 轮、partial、包裹）；写法无效时按默认值启动并记入无效项（管理页顶部列出），轮数超出 0 到 8 由联动校验
+	// 改回默认值并记入无效项
+	boolean("ANTI_TRUNCATION_ENABLED", true, &cfg.AntiTruncationEnabled)
+	integer("ANTI_TRUNCATION_MAX_ROUNDS", true, parseNonNegativeInt, &cfg.AntiTruncationMaxRounds)
+	_ = loader.field("ANTI_TRUNCATION_NONSTREAM_FAILURE", true, func(value string) error {
+		mode := NormalizeAntiTruncationFailure(value)
+		if err := validateAntiTruncationFailure(mode); err != nil {
+			return err
+		}
+		cfg.AntiTruncationNonstreamFailure = mode
+		return nil
+	})
+	boolean("FULL_OUTPUT_WRAP", true, &cfg.FullOutputWrap)
 	loadDowngradeGuard(loader, &cfg.DowngradeGuard)
 	_ = loader.field("WAA_BACKEND", false, func(value string) error {
 		cfg.WAABackend = strings.ToLower(strings.TrimSpace(value))
@@ -763,6 +824,11 @@ func (c Config) saveValues(kept map[string]string) map[string]string {
 	values["PROXY_POOL_FIXED_AUTO_REPLACE"] = strconv.Itoa(c.ProxyPoolFixedAutoReplace)
 	values["OMNI_IGNORE_SYSTEM_PROMPT"] = strconv.FormatBool(c.OmniIgnoreSystemPrompt)
 	values["OMNI_IMAGE_BINDING"] = strconv.FormatBool(c.OmniImageBinding)
+	// 抗截断（写出方式按规范写法，小写）
+	values["ANTI_TRUNCATION_ENABLED"] = strconv.FormatBool(c.AntiTruncationEnabled)
+	values["ANTI_TRUNCATION_MAX_ROUNDS"] = strconv.Itoa(c.AntiTruncationMaxRounds)
+	values["ANTI_TRUNCATION_NONSTREAM_FAILURE"] = AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure)
+	values["FULL_OUTPUT_WRAP"] = strconv.FormatBool(c.FullOutputWrap)
 	for key, value := range kept {
 		values[key] = value
 	}
@@ -857,6 +923,23 @@ func validateOverloadPause(pause time.Duration) error {
 func validateQuotaProbeLimit(limit int) error {
 	if limit < 0 || limit > maxQuotaProbeLimit {
 		return fmt.Errorf("QUOTA_PROBE_LIMIT 必须是 0 到 %d 的整数（0 表示关闭额度试探）", maxQuotaProbeLimit)
+	}
+	return nil
+}
+
+// validateAntiTruncationMaxRounds 校验每个请求最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS）：0 到 maxAntiTruncationMaxRounds 的整数
+func validateAntiTruncationMaxRounds(rounds int) error {
+	if rounds < 0 || rounds > maxAntiTruncationMaxRounds {
+		return fmt.Errorf("ANTI_TRUNCATION_MAX_ROUNDS 必须是 0 到 %d 的整数（0 表示不发救援轮）", maxAntiTruncationMaxRounds)
+	}
+	return nil
+}
+
+// validateAntiTruncationFailure 校验救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE，已规范写法；空值按默认 partial 的由调用方先换掉）：
+// partial 或 error
+func validateAntiTruncationFailure(mode string) error {
+	if mode != AntiTruncationFailurePartial && mode != AntiTruncationFailureError {
+		return fmt.Errorf("ANTI_TRUNCATION_NONSTREAM_FAILURE 必须是 partial 或 error")
 	}
 	return nil
 }
@@ -967,6 +1050,11 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Media                  mediaSettingsJSON `json:"media"`
 		// 固定分配下坏 IP 自动换的上限
 		ProxyPoolFixedAutoReplace int `json:"proxy_pool_fixed_auto_replace"`
+		// 抗截断（docs/anti-truncation.md 3.2.3）
+		AntiTruncationEnabled          bool   `json:"anti_truncation_enabled"`
+		AntiTruncationMaxRounds        int    `json:"anti_truncation_max_rounds"`
+		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
+		FullOutputWrap                 bool   `json:"full_output_wrap"`
 		// 多服务器模式：没有设置时不写这一项
 		ClusterMode string `json:"cluster_mode,omitempty"`
 		// 多服务器的容量参数与浏览器优先级（原文）：没有设置时不写
@@ -1033,11 +1121,17 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Media:                  c.Media.toJSON(),
 		// 固定分配下坏 IP 自动换的上限
 		ProxyPoolFixedAutoReplace: c.ProxyPoolFixedAutoReplace,
-		ClusterMode:               c.Cluster.Mode,
-		ClusterBrowsersPerCore:    c.Cluster.BrowsersPerCore,
-		ClusterBrowserMemGB:       c.Cluster.BrowserMemGB,
-		ClusterMemReserveGB:       c.Cluster.MemReserveGB,
-		ClusterBrowserNice:        c.Cluster.BrowserNice,
+		// 抗截断
+		AntiTruncationEnabled:          c.AntiTruncationEnabled,
+		AntiTruncationMaxRounds:        c.AntiTruncationMaxRounds,
+		AntiTruncationNonstreamFailure: AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure),
+		FullOutputWrap:                 c.FullOutputWrap,
+		// 多服务器模式
+		ClusterMode:            c.Cluster.Mode,
+		ClusterBrowsersPerCore: c.Cluster.BrowsersPerCore,
+		ClusterBrowserMemGB:    c.Cluster.BrowserMemGB,
+		ClusterMemReserveGB:    c.Cluster.MemReserveGB,
+		ClusterBrowserNice:     c.Cluster.BrowserNice,
 	})
 }
 
@@ -1101,6 +1195,11 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		Media                  *mediaSettingsJSON `json:"media"`
 		// 固定分配下坏 IP 自动换的上限：旧数据没有这一项时为默认 10
 		ProxyPoolFixedAutoReplace *int `json:"proxy_pool_fixed_auto_replace"`
+		// 抗截断：旧数据没有这些字段时为默认值（开启、5 轮、partial、包裹）
+		AntiTruncationEnabled          *bool  `json:"anti_truncation_enabled"`
+		AntiTruncationMaxRounds        *int   `json:"anti_truncation_max_rounds"`
+		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
+		FullOutputWrap                 *bool  `json:"full_output_wrap"`
 		// 多服务器模式：旧数据没有这一项时为没有设置（按 off）
 		ClusterMode string `json:"cluster_mode"`
 		// 多服务器的容量参数与浏览器优先级（原文）：没有这一项时为没有设置（按默认值）
@@ -1183,6 +1282,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	if extraPoolMode == "" {
 		extraPoolMode = defaultExtraPoolMode
 	}
+	// 抗截断救不回时的写出方式：旧版数据没有该字段时按默认 partial
+	antiTruncationFailure := AntiTruncationFailureOrDefault(value.AntiTruncationNonstreamFailure)
 	// 媒体设置：旧版数据没有该字段时按默认值处理
 	media, err := mediaSettingsOrDefault(value.Media)
 	if err != nil {
@@ -1253,6 +1354,11 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 			MemReserveGB:    strings.TrimSpace(value.ClusterMemReserveGB),
 			BrowserNice:     strings.TrimSpace(value.ClusterBrowserNice),
 		},
+		// 抗截断：旧数据没有这些字段时为默认值
+		AntiTruncationEnabled:          value.AntiTruncationEnabled == nil || *value.AntiTruncationEnabled,
+		AntiTruncationMaxRounds:        intOrDefault(value.AntiTruncationMaxRounds, defaultAntiTruncationMaxRounds),
+		AntiTruncationNonstreamFailure: antiTruncationFailure,
+		FullOutputWrap:                 value.FullOutputWrap == nil || *value.FullOutputWrap,
 	}
 	if err := parsed.Validate(); err != nil {
 		return err
@@ -2069,16 +2175,20 @@ func NormalizeModelList(models []string) []string {
 	return ParseModelList(strings.Join(models, ","))
 }
 
-// validateTierRuleModels 校验权益规则的模型列表（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS）：与其他模型列表相同，另外不能写 long- 开头的名称
-// （long- 是自动续写的前缀，协议层在到达账户池之前就去掉了，规则要写基础模型 ID）。带后缀的名称（-high 等）在这里认不出来，
+// validateTierRuleModels 校验权益规则的模型列表（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS）：与其他模型列表相同，另外不能写 long-、full- 开头的名称
+// （long-、full- 是抗截断的前缀，协议层在到达账户池之前就去掉了，规则要写基础模型 ID）。带后缀的名称（-high 等）在这里认不出来，
 // 运行时对照账户目录时提示（见 aistudio.TierRuleReport）
 func validateTierRuleModels(key string, models []string) error {
 	if err := validateModelList(key, models); err != nil {
 		return err
 	}
 	for _, model := range models {
-		if strings.HasPrefix(strings.ToLower(model), "long-") {
+		lower := strings.ToLower(model)
+		if strings.HasPrefix(lower, "long-") {
 			return fmt.Errorf("%s 的模型 %s 无效：不能写 long- 开头的名称，请写基础模型 ID", key, model)
+		}
+		if strings.HasPrefix(lower, "full-") {
+			return fmt.Errorf("%s 的模型 %s 无效：不能写 full- 开头的名称，请写基础模型 ID", key, model)
 		}
 	}
 	return nil

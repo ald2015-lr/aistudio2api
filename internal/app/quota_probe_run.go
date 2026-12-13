@@ -578,12 +578,9 @@ func quotaProbeSettleWhy(err error) string {
 }
 
 // quotaProbePausedMessage 为暂停中、需要冷启动的请求以 429 结束时写进请求进度的一句话（decision 为最近一次判断：暂停到期与级别，
-// 零值时不写这两项）；之后还会交给 MODEL_FALLBACKS 时结尾为 modelFallbackEnding
-func quotaProbePausedMessage(quota *aistudio.PrimaryQuotaError, decision quotaProbeDecision, fallback bool) string {
-	ending := "立即返回 429"
-	if fallback {
-		ending = modelFallbackEnding
-	}
+// 零值时不写这两项）；ending 为结尾的口径（之后还会交给 MODEL_FALLBACKS 时为 modelFallbackEnding，带着续写状态时为 resumeSwitchEnding）
+func quotaProbePausedMessage(quota *aistudio.PrimaryQuotaError, decision quotaProbeDecision, endingKind quotaEnding) string {
+	ending := endingKind.text("立即返回 429", true)
 	model, pool := decision.key.model, overloadPoolLabel(decision.key.partition)
 	if model == "" {
 		model, pool = overloadModelKey(quota.ModelID), overloadPoolLabel(quota.Pool)
@@ -597,12 +594,10 @@ func quotaProbePausedMessage(quota *aistudio.PrimaryQuotaError, decision quotaPr
 }
 
 // quotaProbeQueueMessage 为等额度试探结果以 429 结束时写进请求进度的一句话：有排队预算时与排队超限相同（queueExceededMessageWith），
-// 没有预算（其他模型排队上限为 0）时写明上限已关闭、不排队；之后还会交给 MODEL_FALLBACKS 时结尾为 modelFallbackEnding
-func quotaProbeQueueMessage(busy *aistudio.CapacityBusyError, budget *leaseWaitBudget, fallback bool) string {
-	ending := "立即返回 429"
-	if fallback {
-		ending = modelFallbackEnding
-	}
+// 没有预算（其他模型排队上限为 0）时写明上限已关闭、不排队；ending 为结尾的口径（之后还会交给 MODEL_FALLBACKS 时为 modelFallbackEnding，带着
+// 续写状态时为 resumeSwitchEnding）
+func quotaProbeQueueMessage(busy *aistudio.CapacityBusyError, budget *leaseWaitBudget, endingKind quotaEnding) string {
+	ending := endingKind.text("立即返回 429", true)
 	if budget == nil {
 		return fmt.Sprintf("其他模型排队上限已关闭（OTHER_QUEUE_WAIT=0），额度试探进行中不排队，%s | 原因=%s | 总耗时=%s",
 			ending, busy.Reason, busy.Elapsed.Round(time.Millisecond))

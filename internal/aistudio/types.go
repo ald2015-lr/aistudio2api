@@ -312,25 +312,96 @@ type GenerateRequest struct {
 	// clientSystem 与 toolHints 为 prepareToolRequest 追加工具要求时记下的客户端系统提示与追加的要求（以换行连接）；
 	// 没有追加时都为空，System 就是客户端的系统提示
 	clientSystem, toolHints string
+	// toolHint 为抗截断加在系统指令末尾的工具说明（docs/anti-truncation.md 3.14.1，见 tool_unavailable_hint.go）：只在抗截断范围内的
+	// 重新生成与救援轮由 Generate、续写循环逐次设置，第一轮与普通请求恒为空；Playground 与 Build 编码时接在系统指令之后，不改 System 本身
+	// （请求标志、联网判断与之后各轮的请求都按客户端的系统指令）
+	toolHint string
+	// endMarker 为这次发送加了抗截断的结束标记（docs/anti-truncation.md 3.5，见 end_marker.go）：Playground 与 Build 编码时在系统指令末尾追加
+	// 标记规则（接在工具说明之前），续写提示后面接一句写完时单独一行写 [[END]]，续写循环按它给这一轮挂删标记的过滤器；历史补的标记已在 Contents 里。
+	// 只在范围内经 Playground 或 Build 发送的请求由 Generate 设置，普通请求恒为假
+	endMarker bool
+	// wrap 为这次发送用了 full- 的工具包裹（docs/anti-truncation.md 3.6，见 wrap.go）：Tools.Functions 末尾多了内部函数 final，System 末尾接了
+	// 交付规则，这里记着包裹之前客户端的系统提示与工具（降级时恢复）。只在范围内经 Playground 或 Build 发送的 full- 请求由 Generate 设置，其他请求
+	// 恒为 nil。不序列化：Build 编码见到它时另写 toolConfig.functionCallingConfig = {mode: ANY, allowedFunctionNames: ["final"]}（3.6.9，见
+	// build.go 的 buildFunctionCallingConfig），不借 Tools.ToolConfig.Mode（工具约束的核对、trailing 等都读那个字段）
+	wrap *wrapInjection
 	// toolContract 为 prepareToolRequest 得出、需要在事件流上核对的工具约束（不需要时为 nil），由 Client.Generate 核对（见 tool_guard.go）
 	toolContract *toolContract
 	// PrefillTail 为历史以模型文字消息结尾、按原生续写原样发送（模型在 NativePrefillModel 名单内，协议层没有补用户消息）：
 	// 上游拒绝时 Generate 改回补用户消息重发一次（见 prefill.go）
 	PrefillTail bool `json:"-"`
 	// LongOutput 为模型名带 long- 前缀（见 api 包 model_alias.go）且生成服务没有关闭自动续写（LONG_OUTPUT_ENABLED）：
-	// 经 Playground GenerateContent 发送时按自动续写生成（见 continuation.go）；Build 与 Interaction 通道按普通请求处理
+	// 经 Playground GenerateContent 与 Build 发送时按自动续写生成（见 continuation.go；第 4 步起 Build 也续写）；Interaction 通道按普通请求处理。
+	// 抗截断关闭（AntiTruncation.Disabled，ANTI_TRUNCATION_ENABLED=false）时按抗截断之前的规则：只经 Playground、只在写到单轮上限时续写（见 legacy_long.go）
 	LongOutput bool `json:"-"`
+	// FullOutput 为模型名带 full- 前缀（非流抗截断，见 api 包 model_alias.go）且生成服务没有关闭抗截断（ANTI_TRUNCATION_ENABLED；关闭时生成服务去掉
+	// 标记，按普通请求处理）：
+	// 经 Playground 与 Build 发送时扣住整篇回复，写完或救不回时连同用量与结束事件一次交出（见 full_output.go），续写与救援照 long-（续写计划、
+	// 结束标记与判定表相同）；总时长不随续写重新计算、租约不标记 long-（只带 full- 时）。与 LongOutput 可以同时为真（两个前缀叠加：
+	// 交付按 full-，总时长与账号排空按 long-）。Interaction 通道按普通请求处理
+	FullOutput bool `json:"-"`
 	// LongOutputDefaultTokens 为 long- 请求没有给出输出上限时、模型目录没有官网续写能力（能力码 91）的模型的输出总上限
-	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不模拟续写
+	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
 	LongOutputDefaultTokens int64 `json:"-"`
+	// AntiTruncation 为抗截断参数（long-、full- 请求由生成服务按 ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP 在请求开始时填写，见 app/long_output.go 的
+	// prepareAntiTruncation）；为 nil 时按默认值（每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容、full- 用工具包裹），不参与编码
+	AntiTruncation *AntiTruncationOptions `json:"-"`
 	// Alias 为协议层按模型名整理之前的客户端设置与名称里的选项（只在文本对话模型上设置，见 RequestAlias）：额度用完改用其他模型时
 	// 按目标模型重新整理（MODEL_FALLBACKS，见 app/model_fallback.go），不参与编码
 	Alias *RequestAlias `json:"-"`
 	// KeepAbnormalFinish 为按官方形状输出的 Gemini 原生接口：异常结束且没有输出时仍以该结束原因结束，不按 ABNORMAL_FINISH_ERROR
 	// 改成错误（见 abnormal_finish.go），不参与编码
 	KeepAbnormalFinish bool `json:"-"`
+	// Resume 为救援换号交出的续写状态（第 7 步，docs/anti-truncation.md 3.12，见 resume.go）：long-、full- 请求已得到可见正文后某一轮因 429（额度类）、
+	// 401（登录失效）或发出前被由 429 写入的额度类冷却拦下而交出 *ResumableError 后，生成服务把它挂在下一次尝试上（full- 回到换号循环；long- 已交出，
+	// 另开一次续写运行），Generate 按它接着写（第 0 轮直接发续写轮；full- 之前各轮的正文与来源先放进扣住缓冲，long- 之前的内容已交给客户端、不重发）。
+	// 只在 Playground 上读（本期 Build 不读，生成服务对带它的尝试限定 Playground），不参与编码
+	Resume *ResumeState `json:"-"`
+	// ResumeSwitch 为这个请求允许救援换号（docs/anti-truncation.md 3.12.4，由生成服务每次尝试设置）：指定账号、带已上传文件、Interaction 带图绑定、
+	// 借自补充池的跨号池账号、只能经 Build 处理（Playground 已返回输入超过账号上限）的请求不允许（遇到 429/401 照旧体面结束），降级判定请求允许。
+	// 对 long-、full- 请求生效，不参与编码
+	ResumeSwitch bool `json:"-"`
 	// continuation 为官网自动续写本轮的编码设置（轮次、续写 token 与输出总上限），只在 Client 的续写循环内设置
 	continuation *officialContinuation
+}
+
+// AntiTruncationOptions 为一个请求的抗截断参数（docs/anti-truncation.md 3.2.3；生成服务在请求开始时按配置填写，进行中的请求不随保存改变）
+type AntiTruncationOptions struct {
+	// MaxRounds 为每请求最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0–8；延长轮不算）。0 为不发救援轮，交出前的重新生成、救不回时保留内容并标
+	// “没写完”、完成帧后流尾报错按完成照做；核对轮发不出，不加结束标记、包裹轮不核对（以完成帧 stop 结束即照上游结束，见 endMarkerSkipReason、
+	// wrapCheckVerdict）
+	MaxRounds int
+	// FailureError 为救不回时丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，默认 partial）；对全部 full-
+	// 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出已写内容）。明确拦截、策略提示帧
+	// 嫌疑与 MALFORMED_RESPONSE 第二次出现不受它影响
+	FailureError bool
+	// WrapDisabled 为 full- 请求不用工具包裹、一律改用结束标记加核对（FULL_OUTPUT_WRAP=false，默认开，docs/anti-truncation.md 3.6.2 第 1 条；
+	// MaxRounds 为 0 时不加标记，见 endMarkerSkipReason）
+	WrapDisabled bool
+	// Disabled 为抗截断关闭（ANTI_TRUNCATION_ENABLED=false）：只带 long- 的请求按抗截断之前的规则生成（只经 Playground、只在写到单轮上限时续写，
+	// 第二轮起失败按 max_tokens 交出已写内容，见 legacy_long.go），与抗截断之前逐字节相同；full- 请求由生成服务去掉标记、按普通请求处理，
+	// 带 full- 时不看它
+	Disabled bool
+}
+
+// AntiTruncationFailedError 为抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，见 docs/anti-truncation.md 3.7.4）：
+// 已写内容丢掉，Reason 为最后的原因（与 Event.ProviderReason 的取值相同），Cause 为最后一轮的错误（没有时为 nil）。
+// 本服务内不换号、不从头重来，是否换渠道交给中转
+type AntiTruncationFailedError struct {
+	Reason string
+	Cause  error
+}
+
+func (e *AntiTruncationFailedError) Error() string {
+	text := "抗截断未能补全回复，按配置返回错误（原因=" + e.Reason + "）"
+	if e.Cause != nil {
+		text += ": " + e.Cause.Error()
+	}
+	return text
+}
+
+func (e *AntiTruncationFailedError) Unwrap() error {
+	return e.Cause
 }
 
 // TokenCountRequest 表示计数请求
@@ -474,9 +545,30 @@ type Event struct {
 	// UpstreamPromptTokens 为上游在这一块报告的输入 token（0 表示这一块没有），只供降级判定校准"字数 → token"的比例
 	UpstreamPromptTokens int64 `json:"-"`
 	Err                  error `json:"-"`
-	// ContinuationErr 只出现在 long- 自动续写第二轮起失败后体面结束的结束事件上（见 continuation.go 的 finishFailedRound），为失败的原因：
+	// ContinuationErr 只出现在 long- 自动续写失败后体面结束的结束事件上（见 continuation.go 的 finishGraceful），为失败的原因：
 	// 生成服务不把这次结束当作模型资格验证成功（否则会清掉刚为这次失败写回的冷却）；协议层照常按结束原因处理
 	ContinuationErr error `json:"-"`
+	// ProviderReason 只出现在抗截断救不回、按 max_tokens 体面结束的结束事件上（见 docs/anti-truncation.md 3.15）：真实原因
+	// （interrupted、other、unspecified、malformed_function_call、unexpected_tool_call、malformed_response、too_many_tool_calls、
+	// missing_thought_signature、policy_frame），协议层写进 provider_finish_reason；其他结束事件为空
+	ProviderReason string `json:"-"`
+	// PromptBlocked 只出现在 long- 救援轮的请求被 promptFeedback 拦截、按内容拦截结束的结束事件上（判定表第 17 行，见 continuation.go）：
+	// 这时结束原因为 prompt_<拦截原因>，协议层只在带这个标志时按内容拦截写出。上游把结束原因写成 PROMPT_<X> 这类表外名称时，解码器
+	// 保留的 prompt_<x> 与这个标记同形，但不带标志，照未知的非标准原因处理（普通请求的输出不变）
+	PromptBlocked bool `json:"-"`
+	// Round 为搜索来源与引用事件所在的上游生成轮次（long- 续写从 0 计，其他事件与普通请求恒为 0）：来源的下标（ChunkIndices）只指向
+	// 这个事件自己的 Chunks，协议层的非流式累积按轮次合并多轮来源（docs/anti-truncation.md 3.10.3）
+	Round int `json:"-"`
+	// ReceivedAt 只出现在 full- 扣住后放出的内容事件上（见 full_output.go）：事件从上游到达、放进扣住缓冲的时刻。降级判定按它计算出字速度
+	// （整篇一次放出时按放出的时刻算，速度会失真，docs/anti-truncation.md 3.20）；其他事件为零值
+	ReceivedAt time.Time `json:"-"`
+	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
+	// 抗截断按明确拦截处理，不续写、不重新生成（docs/anti-truncation.md 3.4）
+	FinishUnreadable bool `json:"-"`
+	// CompletedTrailer 只出现在抗截断范围内的结束事件与经 Build 通道的结束事件上（Build 第 4 步起对所有请求，见 stream_break.go 的
+	// settleBuildStreamBreak）：完成帧 stop 已经收到、回答已经完整，之后流尾又报错（按正常完成），或完成帧为明确拦截等原因、按它如实结束之后
+	// 流尾又报错（见 completed_trailer.go），为那个流尾错误（*CompletedTrailerError，Finish 为完成帧的结束原因）。协议层照常按结束原因处理；生成服务据此写 WARN 与错误详情，照流内错误处理账号状态，这次结束不算模型资格验证成功
+	CompletedTrailer error `json:"-"`
 	// TrailingError 只出现在结束事件上：上游在已交给客户端的函数调用之后结束生成（流尾错误、流中断、拦截请求、内容策略类结束原因、
 	// long- 续写后续轮次失败），这一轮按 stop 正常结束，原错误或原因留在这里（见 trailing.go）。协议层照常按结束原因处理；生成服务据此
 	// 写 WARN、写进访问日志与用量账本的错误详情，上游错误照流内错误的规则处理账号状态

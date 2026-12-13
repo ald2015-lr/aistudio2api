@@ -555,7 +555,15 @@ func TestToleranceTrailers(t *testing.T) {
 		}
 	}
 	var rpcError *RPCError
-	if err := DecodeBuildStream(strings.NewReader("["+chunk+`,[14,"unavailable"]]`), &BuildStreamDecoder{tolerance: tolerance}, func(Event) error { return nil }); !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusServiceUnavailable {
+	// 完成 chunk stop 之后的错误流尾（判定表第 15 行，第 4 步起）：解码按正常结束，错误记在 trailerAfterStop，由调用方按请求处理（见 settleBuildStreamBreak）
+	completed := &BuildStreamDecoder{tolerance: tolerance}
+	if err := DecodeBuildStream(strings.NewReader("["+chunk+`,[14,"unavailable"]]`), completed, func(Event) error { return nil }); err != nil ||
+		completed.trailerAfterStop == nil || !errors.As(completed.trailerAfterStop.Err, &rpcError) || rpcError.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("Build 完成 chunk 之后的错误流尾 = %v，记下 %+v", err, completed.trailerAfterStop)
+	}
+	// 没有完成 chunk 时错误流尾照常交出
+	unfinished := `[["{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"first\"}]}}]}"]]`
+	if err := DecodeBuildStream(strings.NewReader("["+unfinished+`,[14,"unavailable"]]`), &BuildStreamDecoder{tolerance: tolerance}, func(Event) error { return nil }); !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("Build 错误流尾 = %v", err)
 	}
 	if err := DecodeBuildStream(strings.NewReader("["+chunk+`,"weird"]`), &BuildStreamDecoder{tolerance: tolerance}, func(Event) error { return nil }); err == nil {

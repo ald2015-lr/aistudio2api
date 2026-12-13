@@ -481,6 +481,16 @@ type RequestLog struct {
 	Channel       string  `json:"channel,omitempty"`
 	// Disconnect 为请求取消（499、cancelled）时的现场，其余请求没有
 	Disconnect *RequestDisconnect `json:"disconnect,omitempty"`
+	// 以下为抗截断观测（见 docs/anti-truncation.md 3.17），只在生成请求的 request.finished 里出现，零值一律不写：Rounds 为合并进回复的
+	// 上游生成轮数（只在大于 1 时写）；Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态（fence、tag、end、open）；
+	// Stream 为客户端要求流式；Delivered 为已向客户端交出过正文、思考或调用；RequestFlags 为请求形态标志；Interrupts 为中断记录。都不含正文
+	Rounds       int    `json:"rounds,omitempty"`
+	Recovery     string `json:"recovery,omitempty"`
+	Tail         string `json:"tail,omitempty"`
+	Stream       bool   `json:"stream,omitempty"`
+	Delivered    bool   `json:"delivered,omitempty"`
+	RequestFlags string `json:"req_flags,omitempty"`
+	Interrupts   string `json:"interrupts,omitempty"`
 }
 
 // RequestDisconnect 为请求取消时的现场：谁取消的、断开在哪个阶段、断开前已经写给客户端多少、多久没有写出、上游多久没有事件。
@@ -573,6 +583,10 @@ type AccessLog struct {
 	TrailingError string
 	Canceled      bool
 	Generation    bool
+	// CompletedTrailer 为完成帧之后上游流尾又报错的原因（抗截断范围内照结束事件交给客户端）：请求按交给客户端的结束事件记录，原因写进
+	// 请求日志与用量账本的错误详情（前缀与 TrailingError 不同）；CompletedTrailerFinish 为那个完成帧的结束原因（空为 stop：回答已完整）
+	CompletedTrailer       string
+	CompletedTrailerFinish string
 	// RequestedModel 为写 request.started 时的模型名（客户端请求的名字，号池目录里的别名还没换成正式 ID）；只在请求结果日志里填写
 	RequestedModel string
 	// Attempts 为最终结果之前未成功的上游尝试
@@ -585,6 +599,19 @@ type AccessLog struct {
 	Pool string
 	// Disconnect 为请求取消（状态 499）时的现场，其余请求为 nil
 	Disconnect *RequestDisconnect
+	// 以下为抗截断观测（见 SetAccessLogStream 等），只在生成请求上由生成服务写入：TruncationObserved 为生成服务观测过这次请求
+	// （SetAccessLogStream 写入时置真；音频转写等不经过生成服务的请求为假，账本的 stream、delivered 写 -1）；Stream 为客户端要求流式；
+	// Delivered 为已向客户端交出过正文、思考或调用，OutBytes 为已交给客户端的可见正文字节数；Rounds 为合并进回复的上游生成轮数（0 与 1
+	// 都表示没有续写），Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态；RequestFlags 为请求形态标志；Interrupts 为中断记录
+	TruncationObserved bool
+	Stream             bool
+	Delivered          bool
+	OutBytes           int64
+	Rounds             int
+	Recovery           string
+	Tail               string
+	RequestFlags       string
+	Interrupts         string
 }
 
 // AdminAccountCounts 表示账户状态计数
@@ -870,6 +897,14 @@ type RuntimeConfig struct {
 	// 总上限（LONG_OUTPUT_MAX_TOKENS，0 表示不模拟续写）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
 	LongOutputEnabled   *bool `json:"long_output_enabled,omitempty"`
 	LongOutputMaxTokens *int  `json:"long_output_max_tokens,omitempty"`
+	// AntiTruncationEnabled 为 long-、full- 抗截断的总开关（ANTI_TRUNCATION_ENABLED），AntiTruncationMaxRounds 为每个请求最多的救援轮数
+	// （ANTI_TRUNCATION_MAX_ROUNDS，0 到 8，0 表示不发救援轮），AntiTruncationNonstreamFailure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE：
+	// partial 或 error），FullOutputWrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）；都保存后对新请求立即生效，读取时总是返回，保存时没有这些字段
+	// （旧版页面）则沿用现值（false 与 0 都是有效值，用指针区分缺省）
+	AntiTruncationEnabled          *bool   `json:"anti_truncation_enabled,omitempty"`
+	AntiTruncationMaxRounds        *int    `json:"anti_truncation_max_rounds,omitempty"`
+	AntiTruncationNonstreamFailure *string `json:"anti_truncation_nonstream_failure,omitempty"`
+	FullOutputWrap                 *bool   `json:"full_output_wrap,omitempty"`
 	// StreamPlaygroundModels 为流式请求优先走 Playground 的模型（STREAM_PLAYGROUND_MODELS），读取时总是返回（可以为空数组）；
 	// 保存时没有该字段（旧版页面）则沿用现值
 	StreamPlaygroundModels *[]string `json:"stream_playground_models,omitempty"`

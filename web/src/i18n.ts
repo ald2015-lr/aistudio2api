@@ -94,8 +94,7 @@ const zhCN = {
   'accounts.verifyResultOrgDisabled':
     '验证完成：有效 {ok}，失效 {invalid}，组织停用或受限 {org}，出错 {failed}',
   'accounts.verifyResultSkippedPaused': '；跳过 {count} 个 IP 暂停的账户（固定端口恢复后再验证）',
-  'accounts.verifyRestricted':
-    '验证未通过：{reason}（不是登录失效，重新登录也没用；已停止调度）',
+  'accounts.verifyRestricted': '验证未通过：{reason}（不是登录失效，重新登录也没用；已停止调度）',
   'accounts.verifyRestrictedReason': '{reason}（不是登录失效，重新登录也没用）',
   'accounts.saved': '账户已保存',
   'accounts.deleted': '账户已删除',
@@ -155,6 +154,72 @@ const zhCN = {
   'logs.inputMessages': '输入消息',
   'logs.finishReason': '终止原因',
   'logs.downgrade': '降级判定',
+  'logs.truncContinued': '已续写 {count} 轮（{causes}）',
+  'logs.truncContinuedHelp':
+    '抗截断：合并了 {rounds} 轮上游生成，客户端收到的是一条连续的回复 | 记录={value}',
+  'logs.truncRecovered': '已救回（{causes}）',
+  'logs.truncRecoveryHelp': '抗截断记录：{value}',
+  'logs.truncPartial': '未救回，按 length 返回（{causes}）',
+  'logs.truncPartialHelp':
+    '抗截断没能写完：已写内容完整交给客户端，结束原因为 length（内部为 max_tokens），provider_finish_reason 写明真实原因 | 记录={value}',
+  'logs.truncPartialAfterCall': '未救回（已交出函数调用，按 stop 结束）（{causes}）',
+  'logs.truncPartialAfterCallHelp':
+    '抗截断没能写完，但前面的轮次已交出函数调用：客户端已收到完整的函数调用，所以按 stop 结束、不附 provider_finish_reason，已写内容完整交给客户端 | 记录={value}',
+  'logs.truncFailed': '未救回，按配置返回错误（{causes}）',
+  'logs.truncFailedHelp':
+    '抗截断没能写完：按 ANTI_TRUNCATION_NONSTREAM_FAILURE=error 丢掉已写内容、返回错误（本服务内不换号重来） | 记录={value}',
+  'logs.truncBlocked': '救援轮被拦截（{causes}）',
+  'logs.truncBlockedHelp':
+    '续写的那一轮被上游明确拦截：如实返回拦截原因，已写内容保留，不再续写、不重来、不换号 | 记录={value}',
+  'logs.truncRecoveryRaw': '抗截断：{value}',
+  'logs.truncSwitches': '换号 {count} 次',
+  'logs.truncSwitchesHelp':
+    '续写中遇到额度用完（429）或登录失效（401），换到另一个账号接着写（每个请求最多换 2 次，只认 429 与 401）',
+  'logs.truncSwitchFailed': '换号未成功',
+  'logs.truncSwitchFailedHelp':
+    '最后一次因额度用完（429）或登录失效（401）要换号接着写时没有换成（没有可换的账号、登录失效或额度的换号上限或每请求账号上限用完、过载刹车等），按救不回处理：交出已写内容，或按配置返回错误',
+  'logs.truncWrap': '工具包裹',
+  'logs.truncWrapHelp':
+    'full- 请求让模型通过内部函数 final 分段交付，网关还原成普通文字，并据此判断有没有写完；客户端看不到函数调用',
+  'logs.truncWrapDegraded': '工具包裹（降级）',
+  'logs.truncWrapDegradedHelp':
+    '模型不配合包裹（工具类中断第 2 次，或包裹轮因上游静默连续第 2 次被判断流），本请求改为不包裹、用结束标记 [[END]] 接着写',
+  'logs.truncWrapDegradedOneChunkHelp':
+    '模型发一段就停（疑似在等回执），本请求改为不包裹、用结束标记 [[END]] 接着写',
+  'logs.truncOfficialBreak': '官网续写中断后改用模拟续写',
+  'logs.truncOfficialBreakHelp':
+    '官网续写模型（能力码 91，如 gemini-4-argon）写到一半断开，之后各轮把已写正文发回上游接着写',
+  'logs.truncOfficialBreakOnly': '官网续写中途断开',
+  'logs.truncOfficialBreakOnlyHelp':
+    '官网续写模型（能力码 91，如 gemini-4-argon）写到一半断开，但这次没有改用模拟续写（结构化输出、之前已交出函数调用或媒体输出、救援轮数为 0 或已用完、不能换号的 429/401 等），按救不回处理',
+  'logs.truncHint': '已加工具说明',
+  'logs.truncHintHelp':
+    '模型想调用工具（没开工具却要求联网等）而中断，重新生成或续写时告诉它本次没有可用工具',
+  'logs.truncAskSearch': '要求联网但没开工具',
+  'logs.truncAskSearchHelp':
+    '提示里有联网、搜索类词语，但请求没有开启搜索工具（模型名加 -online 可开启）；模型想去搜索时容易反复中断',
+  'logs.truncInterrupts': '中断 {count} 次：{causes}',
+  'logs.truncInterruptsSameCause': '中断 {count} 次：{causes}（同因，已停止）',
+  'logs.truncInterruptsHelp':
+    '中断记录（每次上游生成一段，不含正文）：{value}。记录里看不到媒体输出，以 stop 结束而没有正文的最后一段可能只是输出了图片，前面另有中断时不计入次数',
+  'logs.truncTailOpen': '句中断开',
+  'logs.truncTailFence': '代码块没闭合',
+  'logs.truncTailTag': '标签没闭合',
+  'logs.truncTailHelp':
+    '最终正文的结尾形态，只按末尾的字符判断（以普通词结尾的诗句、列表项也会算句中断开），仅供参考',
+  'logs.truncCauseInterrupted': '断流',
+  'logs.truncCauseStall': '浏览器无回应',
+  'logs.truncCauseIdle': '空闲期限到期',
+  'logs.truncCauseQuiet': '上游静默',
+  'logs.truncCauseTimeout': '流尾 504',
+  'logs.truncCauseDeadline': '总时长到期',
+  'logs.truncCauseSwitch': '换号',
+  'logs.truncCauseMalformed': '工具类异常结束',
+  'logs.truncCauseThoughtOnly': '只有思考',
+  'logs.truncCauseMarker': '核对',
+  'logs.truncCauseMore': '包裹没写完',
+  'logs.truncCauseExtend': '写到单轮上限',
+  'logs.truncCausePolicyFrame': '策略提示帧嫌疑',
   'logs.all': '全部',
   'logs.info': '信息',
   'logs.warn': '警告',
@@ -300,7 +365,7 @@ const zhCN = {
   'settings.paidOnlyModelsHelp':
     '列表中的模型只分给权益为 Pro 或 Ultra 的账户，Free 与 Plus 账户不会被选去服务它们。逗号分隔的模型 ID，默认 gemini-3.1-pro-preview；清空即没有规则。',
   'settings.tierRulesHelp':
-    '账户的模型目录不一定标注哪些模型只限付费或只限 Ultra，这两份列表补上这一层：只收窄、不放宽（目录本身限制的模型仍按目录），按账户的真实权益判断，权益尚未读取的账户按 Free 处理，读到后自动恢复。写基础模型 ID（如 gemini-4-carbon，不要带 -high、-nothinking 等后缀，也不要带 long- 前缀），覆盖它的全部后缀写法与目录别名，大小写不限。号池里没有账户能用的模型会从模型列表消失，请求按模型不可用返回 404。Google 以后放开时请从这里移除：目录标注了被排除的权益可用时，对应输入框下方会醒目提示；目录没有标注权益限制时，那里只用不醒目的说明列出靠规则挡住的账号，不必因此移除。修改后立即生效，进行中的请求不受影响。',
+    '账户的模型目录不一定标注哪些模型只限付费或只限 Ultra，这两份列表补上这一层：只收窄、不放宽（目录本身限制的模型仍按目录），按账户的真实权益判断，权益尚未读取的账户按 Free 处理，读到后自动恢复。写基础模型 ID（如 gemini-4-carbon，不要带 -high、-nothinking 等后缀，也不要带 long-、full- 前缀），覆盖它的全部后缀写法与目录别名，大小写不限。号池里没有账户能用的模型会从模型列表消失，请求按模型不可用返回 404。Google 以后放开时请从这里移除：目录标注了被排除的权益可用时，对应输入框下方会醒目提示；目录没有标注权益限制时，那里只用不醒目的说明列出靠规则挡住的账号，不必因此移除。修改后立即生效，进行中的请求不受影响。',
   'settings.tierRuleHintMarked':
     '{tier} 账号（{count} 个）的目录已标注 {model} 可用，确认 {tier} 能用后可从这里移除',
   'settings.tierRuleHintUnmarked':
@@ -381,7 +446,7 @@ const zhCN = {
   'settings.modelFallbackScopeAll': '默认地址、/pro 与 /ultra',
   'settings.modelFallbackScopeOff': '关闭',
   'settings.modelFallbackHelp':
-    '请求的模型在这个号池里没有可用额度（候选账户全部冷却、额度不足立即返回、换号到最后仍是每日或分钟额度 429、账户发出前已冷却），而且还没有向客户端交出任何内容时，按规则改用另一个模型，响应里的模型名写实际使用的模型。每日限额按模型分开计，gemini-4-argon 用完时 gemini-4-carbon 往往还能用。每条规则写成 源模型=目标1|目标2，规则之间用逗号分隔，目标按顺序尝试，不再套用目标自己的规则；模型名写目录 ID（也可以写目录别名），请求的模型名带的后缀与 long- 前缀照常生效。目标要在这个号池的模型目录里、支持请求带的工具，不支持或在降级判定里就跳过。改用后思考等级、输出上限、自动续写与排队规则都按目标模型，历史里别的模型签发的思考签名换成跳过校验的占位值或去掉（目标模型在改用期间自己签发的保留）。号池繁忙排队超限（等待额度试探结果的除外）、参数错误、内容拦截、上游 5xx、超时等不改用；指定账户与带文件的请求不改用。所有目标也都不可用时按原模型的 429 返回，Retry-After 取原模型与各目标建议重试中最早的时刻。生效范围：只对 /ultra 请求（默认，不含 /pro）、默认地址、/pro 与 /ultra（要让 /pro 也改用请选这一项）、关闭。默认 gemini-4-argon=gemini-4-carbon；清空规则或选关闭即停用。修改后立即生效。',
+    '请求的模型在这个号池里没有可用额度（候选账户全部冷却、额度不足立即返回、换号到最后仍是每日或分钟额度 429、账户发出前已冷却），而且还没有向客户端交出任何内容时，按规则改用另一个模型，响应里的模型名写实际使用的模型。每日限额按模型分开计，gemini-4-argon 用完时 gemini-4-carbon 往往还能用。每条规则写成 源模型=目标1|目标2，规则之间用逗号分隔，目标按顺序尝试，不再套用目标自己的规则；模型名写目录 ID（也可以写目录别名），请求的模型名带的后缀与 long-、full- 前缀照常生效。目标要在这个号池的模型目录里、支持请求带的工具，不支持或在降级判定里就跳过。改用后思考等级、输出上限、自动续写与排队规则都按目标模型，历史里别的模型签发的思考签名换成跳过校验的占位值或去掉（目标模型在改用期间自己签发的保留）。号池繁忙排队超限（等待额度试探结果的除外）、参数错误、内容拦截、上游 5xx、超时等不改用；指定账户与带文件的请求不改用。所有目标也都不可用时按原模型的 429 返回，Retry-After 取原模型与各目标建议重试中最早的时刻。生效范围：只对 /ultra 请求（默认，不含 /pro）、默认地址、/pro 与 /ultra（要让 /pro 也改用请选这一项）、关闭。默认 gemini-4-argon=gemini-4-carbon；清空规则或选关闭即停用。修改后立即生效。',
   'settings.invalidModelFallbacks':
     '改用规则无效：每条写成 源模型=目标模型（多个目标用 | 分隔，规则之间用逗号分隔），源与目标不能相同，同一个源模型只能写一条，同一条里的目标不能重复，模型名不能为空或包含空白',
   'pool.ultra': 'Ultra',
@@ -432,21 +497,41 @@ const zhCN = {
     '客户端设置的最大输出低于这个值时提高到它（不超过模型上限），避免思考把输出额度用完、回复被截断或为空；客户端没设置时沿用模型上限。图片、语音等模型不调整，0 表示不调整。',
   'settings.longOutputEnabled': '模型名带 long- 时自动续写',
   'settings.longOutputEnabledHelp':
-    '模型名前加 long-（如 long-gemini-4-argon、long-gemini-4-argon-low）时，输出达到单轮上限后在同一账号上自动续写下一轮，客户端收到的是一条连续的回复。官网支持自动续写的模型照官网分轮续写，其他模型把已输出的正文作为模型消息再发一轮接着写。每轮占一次请求额度，会更慢。只在 Playground 通道进行；关闭后 long- 前缀照常识别，但按普通请求处理。保存后立即生效。',
+    '模型名前加 long-（如 long-gemini-4-argon、long-gemini-4-argon-low）时：输出达到单轮上限后在同一账号上接着写下一轮（延长轮），回复被上游掐断时从断开处接着写（抗截断，见下方“抗截断”分组），客户端收到的是一条连续的回复（流式边写边发）。官网支持自动续写的模型照官网分轮续写，其他模型把已输出的正文作为模型消息再发一轮接着写。每轮占一次请求额度，会更慢。抗截断开启时经 Playground 与 Build 通道都会续写（关闭时只在 Playground 续写），Interaction（Omni）、图片、语音等按普通请求处理。关闭后 long- 前缀照常识别，但按普通请求处理；这一项只管 long-，full- 由“抗截断”分组的总开关管。保存后立即生效。',
   'settings.longOutputMaxTokens': '自动续写默认总上限（token）',
   'settings.longOutputMaxTokensHelp':
-    '带 long- 的请求没有给出最大输出时，不支持官网续写的模型最多输出这么多 token（正文与思考合计，默认 262144，约为常见单轮上限的 4 倍）；支持官网续写的模型按官网总量（约 100 万）。客户端给出最大输出时以客户端为准。0 表示不模拟续写。轮数约为总上限除以模型单轮上限：单轮 65536 的模型最多约 4 轮，单轮更小的模型轮数更多（一个请求最多 64 轮），每轮占一次请求额度并计入每账号每分钟上限。模拟续写把已输出的正文发回上游，输入上限为 131072 的账号到不了更大的值，超过时按 max_tokens 结束。',
+    '带 long- 或 full- 的请求没有给出最大输出时，不支持官网续写的模型最多输出这么多 token（正文与思考合计，默认 262144，约为常见单轮上限的 4 倍）；支持官网续写的模型按官网总量（约 100 万）。客户端给出最大输出时以客户端为准。0 表示不延长：写到单轮上限就结束，回复被掐断时仍照常救援。轮数约为总上限除以模型单轮上限：单轮 65536 的模型最多约 4 轮，单轮更小的模型轮数更多（一个请求最多 64 轮），每轮占一次请求额度并计入每账号每分钟上限。模拟续写把已输出的正文发回上游，输入上限为 131072 的账号到不了更大的值，超过时按 max_tokens 结束。',
   'settings.invalidLongOutputMaxTokens': '自动续写默认总上限必须是 0 到 1048576 的整数',
+  'settings.antiTruncation': '抗截断（long- / full-）',
+  'settings.antiTruncationHelp':
+    '只对模型名带 long- 或 full- 的请求生效，普通请求不受影响。long- 是流式抗截断：边写边发，不用等太久；full- 是非流抗截断：扣住整篇回复，写完才一次性交出（等待较长，客户端要求流式时期间只发心跳）；两个前缀可以叠加（long-full-）。只救没写完的输出（断流、上游静默、异常结束、看似写完其实没写完等），救不回时把已写内容交给客户端、标“没写完”（结束原因 length，附 provider_finish_reason）；上游给出明确拦截理由（安全、版权、违禁内容等）时如实返回，不续写、不重来、不换号。救援轮与换号都要再发请求，消耗账号额度。酒馆（SillyTavern）等客户端不显示结束原因，看不到“没写完”，可以在请求日志的卡片里看。保存后立即生效、无需重启，只影响新请求。',
+  'settings.antiTruncationEnabled': '启用抗截断',
+  'settings.antiTruncationEnabledHelp':
+    '关闭后 long- 回到原来的自动续写：只在写到单轮上限时接着写，断流、异常结束不救，不加结束标记、不换号；full- 去掉前缀按普通请求处理。与“救援轮数设为 0”不同：0 时仍做交出前的重新生成（空回复、只有思考）、救不回时保留已写内容并标“没写完”、完成帧之后的流尾报错按正常完成，只是不发救援轮、不加结束标记。对应 ANTI_TRUNCATION_ENABLED。',
+  'settings.antiTruncationMaxRounds': '每个请求最多救援轮数',
+  'settings.antiTruncationMaxRoundsHelp':
+    '0 到 8，默认 5。回复被掐断后从断开处接着写的轮数上限：断点续写、异常结束续写、结束标记核对、换号后的续写等都算；写到单轮上限后的延长轮不算。每轮是一次新的生成请求，占一次请求额度并计入每账号每分钟上限。0：不发救援轮，也不加结束标记（核对轮发不出），但仍做交出前的重新生成、救不回时保留已写内容并标“没写完”、完成帧之后的误报按正常完成。对应 ANTI_TRUNCATION_MAX_ROUNDS。',
+  'settings.antiTruncationNonstreamFailure': '非流式救不回时',
+  'settings.antiTruncationFailurePartial': '交出已写内容（标没写完）',
+  'settings.antiTruncationFailureError': '返回错误',
+  'settings.antiTruncationNonstreamFailureHelp':
+    '救援轮数用完或不能再续写时怎么结束。交出已写内容（默认）：已写的内容完整返回，结束原因为 length（OpenAI）/ max_tokens，附 provider_finish_reason 写明真实原因。返回错误：丢掉已写内容，响应头还没发出时返回 HTTP 502（new-api 等中转会换渠道重试），本服务内不换号重来。只管全部 full- 请求与 long- 的非流式请求；long- 的流式请求已经边写边发，始终交出已写内容。明确拦截与策略提示帧嫌疑（以及第二次 MALFORMED_RESPONSE）不受这一项影响，始终如实交出已写内容。对应 ANTI_TRUNCATION_NONSTREAM_FAILURE。',
+  'settings.fullOutputWrap': 'full- 用工具包裹',
+  'settings.fullOutputWrapHelp':
+    '开启（默认）时，能包裹的 full- 请求让模型通过内部函数 final 分段交付、写完的那一段标明写完，网关据此判断有没有写完并还原成普通文字，客户端看不到函数调用。只包模型输出：客户端写的用户消息、系统提示与历史原文一字不改，只在系统指令末尾追加一段交付格式说明；降级后的续写轮去掉 final。带函数声明、Google 内置工具（含 -online）、结构化输出、tool_choice=none、历史里有函数调用或以模型轮结尾、官网续写模型的请求不包裹（能加结束标记的改用结束标记）；模型不配合（发一段就停等）时本请求自动降级为结束标记，同一模型连续 3 次发一段就停时暂停包裹 30 分钟。关闭后 full- 一律改用结束标记 [[END]]，缺标记时发一轮核对。对应 FULL_OUTPUT_WRAP。',
+  'settings.invalidAntiTruncationMaxRounds': '每个请求最多救援轮数应为 0 到 8 的整数',
   'settings.activeValue': '当前生效',
   'settings.pendingService': '已保存值将在下次生成服务启动时生效',
-  'settings.pendingManagement': '监听地址需重启管理进程生效（./start.sh restart 或重新运行 start.bat）',
+  'settings.pendingManagement':
+    '监听地址需重启管理进程生效（./start.sh restart 或重新运行 start.bat）',
   'settings.invalidConfigTitle': '以下配置项取值无效，已按默认值生效',
   'settings.invalidConfigEnvironment': '来自进程环境变量，要在启动环境里修改',
   'settings.invalidConfigHint':
     '在本页修改后保存即写入有效值；REQUEST_BODY_LOG 不在本页编辑，保存其他设置时保留 .env 里的原行，要在 .env 里改正；代理（PROXY、PROXY_POOL_*）、WAA_BACKEND、UPSTREAM_CHANNELS、TEMPORARY_CHAT 与 AUTO_START 无效时服务不会启动，不会出现在这里；凭据类配置不显示原值。',
   'settings.saved': '配置已保存',
   'settings.savedService': '配置已保存，在左下角停止并重新启动生成服务后生效',
-  'settings.savedManagement': '配置已保存，请重启管理进程（./start.sh restart 或重新运行 start.bat）',
+  'settings.savedManagement':
+    '配置已保存，请重启管理进程（./start.sh restart 或重新运行 start.bat）',
   'settings.savedBoth': '配置已保存；重启生成服务后生效；监听地址或 API 密钥需重启管理进程',
   'settings.reveal': '显示密钥',
   'settings.hide': '隐藏密钥',
@@ -1006,15 +1091,18 @@ const zhCN = {
   'app.extraYes': '是',
   'app.extraNo': '否',
   'app.proPoolNoticeTitle': 'Pro 独立号池已默认开启',
-  'app.proPoolNotice': '{count} 个 Pro 账户只服务 /pro。建议 Worker：Pro {proWarm}/{proMax}，普通 {warm}/{max}。',
-  'app.proPoolNoticeUltra': '{count} 个 Pro 账户只服务 /pro。建议 Worker：Pro {proWarm}/{proMax}，Ultra {warm}/{max}。',
+  'app.proPoolNotice':
+    '{count} 个 Pro 账户只服务 /pro。建议 Worker：Pro {proWarm}/{proMax}，普通 {warm}/{max}。',
+  'app.proPoolNoticeUltra':
+    '{count} 个 Pro 账户只服务 /pro。建议 Worker：Pro {proWarm}/{proMax}，Ultra {warm}/{max}。',
   'app.proPoolNoticeDetail':
     '.env 与环境变量都没有写 PRO_POOL，开关按默认开启：{count} 个 Pro 账户只服务 /pro 前缀（Pro 可用账户 {proAvailable}，普通可用账户 {normalAvailable}）。当前 PRO_WARM_WORKER_LIMIT/PRO_MAX_ACTIVE_WORKERS={currentProWarm}/{currentProMax}，建议按 Pro 可用账户的占比分出 {proWarm}/{proMax}（不少于默认值）；WARM_WORKER_LIMIT/MAX_ACTIVE_WORKERS={currentWarm}/{currentMax} 可减去分走的份额，为 {warm}/{max}（不少于默认值与启动预热并发）。客户端要用 Pro 账户请改用 /pro 前缀；要保持升级前的行为请关闭“Pro 独立号池”。在设置页改动 Pro 号池的设置（开关或两个 Worker 数）并保存后 .env 写明 PRO_POOL，不再提示；只保存其他设置不影响',
   'app.proPoolNoticeDetailUltra':
     '.env 与环境变量都没有写 PRO_POOL，开关按默认开启：{count} 个 Pro 账户只服务 /pro 前缀，ULTRA_INCLUDE_PRO=true 不再生效（升级前它们在 Ultra 分区，用 ULTRA_* 的容量；Pro 可用账户 {proAvailable}，Ultra 可用账户 {ultraAvailable}）。当前 PRO_WARM_WORKER_LIMIT/PRO_MAX_ACTIVE_WORKERS={currentProWarm}/{currentProMax}，建议按 Pro 可用账户的占比分出 {proWarm}/{proMax}（不少于默认值）；ULTRA_WARM_WORKER_LIMIT/ULTRA_MAX_ACTIVE_WORKERS={currentWarm}/{currentMax} 可减去分走的份额，为 {warm}/{max}（不少于默认值），普通分区不变。客户端要用 Pro 账户请改用 /pro 前缀；要保持升级前的行为请关闭“Pro 独立号池”。在设置页改动 Pro 号池的设置（开关或两个 Worker 数）并保存后 .env 写明 PRO_POOL，不再提示；只保存其他设置不影响',
   'app.proPoolNoticeDismiss': '关闭提示',
   'app.proPoolNoticeOpen': '去设置',
-  'app.authRecheckLine': '登录复核 · 疑似失效 {suspects} · 10分钟新增需要登录 {recent} · 坏号 {bad}',
+  'app.authRecheckLine':
+    '登录复核 · 疑似失效 {suspects} · 10分钟新增需要登录 {recent} · 坏号 {bad}',
   'app.balancedTitle': '平均调用',
   'app.balancedUltraTitle': 'Ultra 平均调用',
   'app.balancedProTitle': 'Pro 平均调用',
@@ -1048,7 +1136,8 @@ const zhCN = {
   'app.egressLimitUltra': 'Ultra {limit}/分钟',
   'app.egressLimitLanes': '普通 {normal}/分钟 · Ultra {ultra}/分钟',
   'app.egressLimitOff': '未启用',
-  'app.egressSuspended': '出口限流 {label} · 限速无效已停止 · 上游拒绝 {ratio}% · 本地拒绝 {local}/分钟',
+  'app.egressSuspended':
+    '出口限流 {label} · 限速无效已停止 · 上游拒绝 {ratio}% · 本地拒绝 {local}/分钟',
   'app.egressLimitedDetail':
     '经同一出口的多个账号同时被上游限流（新换上的账号第一次请求就被拒）：已停止逐级冷却与按需冷启动，按出口限速发送，主用模型优先。“上游拒绝”是发往上游的请求被拒的比例；“本地限速拒绝”是排队超过上限、在本地直接返回的 429。限流解除后自动恢复。给账号设置不同代理或开启 IP 池（增加出口）才能提高上限',
   'app.egressRejected': '出口 {label} 判定已撤销（{by}）',
@@ -1168,7 +1257,7 @@ const zhCN = {
   'settings.helpExpand': '展开说明',
   'settings.helpCollapse': '收起说明',
   'settings.liveHint':
-    'Worker 数、并发、单账号每分钟请求上限、账户选择策略、超时、上游通道、临时对话、IP 池、API 密钥等保存后立即生效；账户目录、默认代理、WAA 后端需要重启生成服务；监听地址需要重启管理进程。',
+    'Worker 数、并发、单账号每分钟请求上限、账户选择策略、超时、上游通道、临时对话、IP 池、自动续写与抗截断、API 密钥等保存后立即生效；账户目录、默认代理、WAA 后端需要重启生成服务；监听地址需要重启管理进程。',
   'logs.categoryAll': '全部',
   'logs.categoryRequest': '请求',
   'logs.categoryAccount': '账户',
@@ -1182,7 +1271,8 @@ const zhCN = {
   'settings.stateSavedPending': '已保存，待应用',
   'settings.stateDirty': '有未保存的修改（输入框失去焦点后保存）',
   'settings.stateError': '未保存：{message}',
-  'settings.applyPending': '新配置需要重启生成服务才能生效；重启前会等待进行中的请求结束（最多 30 秒）。',
+  'settings.applyPending':
+    '新配置需要重启生成服务才能生效；重启前会等待进行中的请求结束（最多 30 秒）。',
   'settings.applyCountdown': '{seconds} 秒后自动应用',
   'settings.applyNow': '立即应用',
   'settings.applying': '正在应用新配置…',
@@ -1198,20 +1288,22 @@ const zhCN = {
   'settings.invalidDuration': '{field}格式应为 30s、2m、1h30m 这类时长',
   'settings.invalidFirstEventTimeout':
     '首事件超时应为 0 或 off（关闭），或小于请求超时的整数秒或时长，例如 60 或 90s',
-  'settings.invalidPrimaryQueueWait': '主用模型排队上限应为 0（不排队）或不超过请求超时的时长，例如 10s',
+  'settings.invalidPrimaryQueueWait':
+    '主用模型排队上限应为 0（不排队）或不超过请求超时的时长，例如 10s',
   'settings.invalidOtherQueueWait':
     '其他模型排队上限应为 0（关闭）或不超过请求超时的时长，例如 30s',
   'settings.invalidOverloadRetry': '模型过载后最多再换账号数应为 0（不收紧，照旧换号）到 4 的整数',
   'settings.invalidOverloadPause': '模型过载刹车暂停应为 0（不刹车）或 5s 到 5m 的时长，例如 15s',
   'settings.invalidQuotaProbeLimit': '额度试探并发数应为 0（关闭）到 4 的整数',
-  'settings.invalidTierRuleModels': '{field}不能写 long- 开头的名称，请写基础模型 ID',
+  'settings.invalidTierRuleModels': '{field}不能写 long- 或 full- 开头的名称，请写基础模型 ID',
   'settings.invalidUltraPrimaryQueueWait':
     'Ultra 主用模型排队上限应为 0（不排队）或不超过请求超时的时长，例如 10s',
   'settings.invalidListen': '监听地址格式应为 主机:端口',
   'settings.invalidMaxWorkers': '峰值 Worker 上限不能小于常驻 Worker 数',
   'settings.invalidWarmConcurrency': '启动预热并发应在 1 到常驻 Worker 数之间',
   'settings.invalidUltraWarmWorkers': 'Ultra 常驻 Worker 数必须是 0 或正整数',
-  'settings.invalidUltraMaxWorkers': 'Ultra 峰值 Worker 上限必须是正整数，且不能小于 Ultra 常驻 Worker 数',
+  'settings.invalidUltraMaxWorkers':
+    'Ultra 峰值 Worker 上限必须是正整数，且不能小于 Ultra 常驻 Worker 数',
   'settings.invalidProWarmWorkers': 'Pro 常驻 Worker 数必须是 0 或正整数',
   'settings.invalidProMaxWorkers':
     'Pro 峰值 Worker 上限必须是正整数，且不能小于 Pro 常驻 Worker 数',
@@ -1219,7 +1311,8 @@ const zhCN = {
   'settings.downgradeGuardHelp':
     '请求下面列出的模型时，在把正文交给客户端之前按出字速度与上游标明的模型判断这次是否被换成了其他模型（例如 3.1 Pro 被换成 3.1 Flash-Lite），判定为降级就按各协议官方格式返回 HTTP 400，不把降级的内容发给用户。其他模型不受影响。',
   'settings.downgradeModels': '拦截的模型',
-  'settings.downgradeModelsHelp': '逗号分隔的模型 ID；-nothinking、-128 等别名会自动对应到这里的模型。',
+  'settings.downgradeModelsHelp':
+    '逗号分隔的模型 ID；-nothinking、-128 等别名会自动对应到这里的模型。',
   'settings.downgradeSpeed': '降级速度阈值（tok/s）',
   'settings.downgradeMinTokens': '判定所需正文 token',
   'settings.downgradeMinWindow': '最短判定窗口（毫秒）',
@@ -1249,7 +1342,8 @@ const zhCN = {
   'accounts.autoImportHint':
     '账户目录放进 auth/ 后约 10 秒自动导入；删除目录会自动移出；需要登录的账户替换认证文件后会自动重新载入。',
   'usage.title': '用量',
-  'usage.description': '通过 API key 校验的公开 API 请求的数量、结果、Token 与耗时，token 计数请求不计入，记录保留 90 天',
+  'usage.description':
+    '通过 API key 校验的公开 API 请求的数量、结果、Token 与耗时，token 计数请求不计入，记录保留 90 天',
   'usage.unavailable': '用量账本未启用：本次启动时账本打开失败，原因见服务日志',
   'usage.panelLoading': '正在加载用量页面',
   'usage.panelFailed': '用量页面加载失败，请刷新浏览器重试',
@@ -1312,9 +1406,11 @@ const zhCN = {
   'usage.otherErrors': '其他错误',
   'usage.overloadPaused': '过载刹车拒绝',
   'usage.successRate': '成功率',
-  'usage.successRateHelp': '成功 ÷（请求 − 客户端取消）。工具调用、达到输出上限与上游终止都计为成功',
+  'usage.successRateHelp':
+    '成功 ÷（请求 − 客户端取消）。工具调用、达到输出上限与上游终止都计为成功',
   'usage.quality': '降级拦截率',
-  'usage.qualityHelp': '因降级被拒绝的请求 ÷ 经过降级判定的请求；重复回复率为回复与 2 小时内某次回复完全相同的请求 ÷ 回复不少于 50 token 的请求',
+  'usage.qualityHelp':
+    '因降级被拒绝的请求 ÷ 经过降级判定的请求；重复回复率为回复与 2 小时内某次回复完全相同的请求 ÷ 回复不少于 50 token 的请求',
   'usage.downgradeRejected': '拦截 / 判定',
   'usage.duplicateReplies': '重复回复',
   'usage.tokens': 'Token',
@@ -1322,7 +1418,8 @@ const zhCN = {
   'usage.reasoning': '推理',
   'usage.reply': '回复',
   'usage.throughput': '吞吐',
-  'usage.throughputHelp': '平均值为范围内的请求数或 Token 除以范围分钟数；当前值取最近 {minutes} 分钟',
+  'usage.throughputHelp':
+    '平均值为范围内的请求数或 Token 除以范围分钟数；当前值取最近 {minutes} 分钟',
   'usage.current': '当前',
   'usage.duration': '耗时',
   'usage.durationHelp': '成功请求从进入服务到响应结束的耗时',
@@ -1513,7 +1610,8 @@ const zhCN = {
   'settings.proxyPoolCheckFailed': '失败的端口（{count} 个）：',
   'settings.proxyPoolStatusStatic':
     '当前：使用中 {inUse} / {total} · 租约 {leases} · 冷却 {cooling} · 共用 {shared}',
-  'settings.proxyPoolStatusDynamic': '当前：使用中的会话 {inUse} · 租约 {leases} · 换会话 {rotations}',
+  'settings.proxyPoolStatusDynamic':
+    '当前：使用中的会话 {inUse} · 租约 {leases} · 换会话 {rotations}',
   'settings.proxyPoolAffinity': '本次运行回到上次端口 {hits} 次，未能回到 {misses} 次',
   'settings.proxyPoolUnpooled':
     '{count} 个运行中的 Worker 仍走默认代理（例如开启 IP 池或改为跟随默认代理之前就在运行），Worker 重启后切换到 IP 池；要立即切换，停止服务后再启动。',
@@ -1540,12 +1638,14 @@ const zhCN = {
   'app.proxyPoolOrphaned': '已删账户占用 {count}',
   'app.proxyPoolDetailStatic':
     '{endpoint} 端口 {start}-{end}：租约 {leases}（Worker 与登录、验证）· 最多同时 {capacity} 个浏览器 · 回到上次端口 {hits} 次 / 未回到 {misses} 次',
-  'app.proxyPoolDetailDynamic': '{endpoint}：租约 {leases}（Worker 与登录、验证）· 换会话 {rotations} 次',
+  'app.proxyPoolDetailDynamic':
+    '{endpoint}：租约 {leases}（Worker 与登录、验证）· 换会话 {rotations} 次',
   'app.proxyPoolDetailCooling': '冷却：{ports}',
   'app.proxyPoolDetailCoolingPort': '{port}（至 {until}，第 {level} 档）',
   'app.proxyPoolDetailHot': '最近 10 分钟裸 429 最多：{ports}',
   'app.proxyPoolDetailHotPort': '{port}（{count} 次 / {accounts} 个账号）',
-  'app.proxyPoolDetailShortage': '端口少于可能同时运行的 {capacity} 个浏览器，超出的与其他账号共用端口',
+  'app.proxyPoolDetailShortage':
+    '端口少于可能同时运行的 {capacity} 个浏览器，超出的与其他账号共用端口',
   'app.proxyPoolDetailEgress':
     '出口限流判定按端口或会话分别统计：共 {total} 个出口，判定成立 {limited} 个、已撤销 {rejected} 个（判定成立或撤销的出口在上方单独列出）',
   'accounts.proxyPoolSlot': 'IP 池 · {slot}',
@@ -1587,12 +1687,14 @@ const zhCN = {
     '共 {ports} 个端口、{accounts} 个账户，每端口 {perPort} 个（同一端口的账户共用这个 IP，可以同时开浏览器；固定分配下不要求浏览器数不超过端口数）。',
   'settings.proxyPoolFixedDefaultProxyHint':
     '开启后，没有自己代理的账户不再使用默认代理；固定分配下也不会退回默认代理或直连：端口暂停使用时，这个端口上的账户暂停、等它恢复。',
-  'settings.proxyPoolFixedStatus': '固定分配：{ports} 个端口 · {accounts} 个账户 · 每端口 {perPort} 个',
+  'settings.proxyPoolFixedStatus':
+    '固定分配：{ports} 个端口 · {accounts} 个账户 · 每端口 {perPort} 个',
   'settings.proxyPoolFixedEmpty': '没有账户的端口 {count} 个',
   'settings.proxyPoolFixedReserved': '登录、导入中预留 {count} 个',
   'settings.proxyPoolFixedStray':
     '{count} 个记录的账户已不在账户池（例如目录暂时移走或载入失败）：位置保留，账户回来时回到原端口；“重新平均分配”会清理它们。',
-  'settings.proxyPoolFixedUnassigned': '{count} 个走 IP 池的账户还没有分到端口（下次用到时分到账户最少的端口）。',
+  'settings.proxyPoolFixedUnassigned':
+    '{count} 个走 IP 池的账户还没有分到端口（下次用到时分到账户最少的端口）。',
   'settings.proxyPoolFixedTransitional':
     '{count} 个运行中的 Worker 还不在固定端口上（开启固定分配或挪动之前就在运行），关闭后改用固定端口；要立即切换，停止服务后再启动。',
   'settings.proxyPoolFixedExternal':
@@ -1603,17 +1705,20 @@ const zhCN = {
   'settings.proxyPoolFixedPausedRecheck': '下次检查 {time}',
   'settings.proxyPoolFixedPausedAccounts': '{count} 个账户',
   'settings.proxyPoolFixedListMore': '另有 {count} 个未列出',
-  'settings.proxyPoolFixedExcluded': '已停用的端口 {count} 个（换 IP 后不再分配；恢复后新增账户与重新平均分配会用到它）：',
+  'settings.proxyPoolFixedExcluded':
+    '已停用的端口 {count} 个（换 IP 后不再分配；恢复后新增账户与重新平均分配会用到它）：',
   'settings.proxyPoolFixedRestore': '恢复',
   'settings.proxyPoolFixedRestoreDone': '端口 {port} 已恢复分配（不挪动任何账户）',
   'settings.proxyPoolFixedRestoreNoop': '端口 {port} 本来就没有停用',
   'settings.proxyPoolFixedReassign': '换 IP',
-  'settings.proxyPoolFixedReassignHelp': '把这个端口上的固定账户挪到其他账户最少的端口，这个端口停用（可以恢复）',
+  'settings.proxyPoolFixedReassignHelp':
+    '把这个端口上的固定账户挪到其他账户最少的端口，这个端口停用（可以恢复）',
   'settings.proxyPoolFixedReassignConfirm':
     '给端口 {port} 换 IP：这个端口上的 {moved} 个账户挪到其他账户最少的端口（{targets}），端口 {port} 停用、之后不再分配（可以恢复）。',
   'settings.proxyPoolFixedReassignClosing':
     '此刻用这个端口的 {closing} 个浏览器在进行中的请求结束后关闭，下次启动用各自的固定端口。',
-  'settings.proxyPoolFixedReassignEmpty': '端口 {port} 上没有固定账户：停用这个端口，之后不再分配（可以恢复）。',
+  'settings.proxyPoolFixedReassignEmpty':
+    '端口 {port} 上没有固定账户：停用这个端口，之后不再分配（可以恢复）。',
   'settings.proxyPoolFixedReassignDone':
     '已给端口 {port} 换 IP：挪动 {moved} 个账户，后台关闭 {restarted} 个 Worker，端口 {port} 已停用',
   'settings.proxyPoolFixedRebalance': '重新平均分配',
@@ -1622,7 +1727,8 @@ const zhCN = {
   'settings.proxyPoolFixedRebalanceConfirm':
     '重新平均分配：将挪动 {moved} 个账户（其中 {running} 个有运行中的浏览器，关闭后改用新端口），清理 {pruned} 个已不在账户池的记录；之后 {accounts} 个账户分到 {ports} 个端口，每端口 {perPort} 个。被挪的账户会换 IP。',
   'settings.proxyPoolFixedRebalanceNone': '已经是平均分配，不需要挪动（每端口 {perPort} 个）',
-  'settings.proxyPoolFixedRebalanceDone': '已重新平均分配：挪动 {moved} 个账户，清理 {pruned} 个记录，每端口 {perPort} 个',
+  'settings.proxyPoolFixedRebalanceDone':
+    '已重新平均分配：挪动 {moved} 个账户，清理 {pruned} 个记录，每端口 {perPort} 个',
   'settings.proxyPoolFixedDynamicStatus': '固定会话：{accounts} 个账户一直用各自的会话号',
   'settings.proxyPoolFixedNotFixed': '固定分配没有开启（需要静态 IP 且开启固定分配）',
   'settings.proxyPoolFixedNoTarget': '没有其他可分配的端口',
@@ -1634,8 +1740,10 @@ const zhCN = {
   'settings.proxyPoolAutoReplaceHelpDynamic':
     '账户的会话连续出口连不通时自动换这个账户的会话号；30 分钟内连不通的会话超过这个数、换出的新会话又连不通、或会话连不通的账户超过一半时停止自动换（像是代理商整体出了问题），之后的账户一直用原会话、等你在下面手动换会话，处理后点“恢复自动换会话”。0 为不自动换。0 到 5000，保存后立即生效（PROXY_POOL_FIXED_AUTO_REPLACE）。',
   'settings.invalidProxyPoolAutoReplace': '坏 IP 自动换的上限必须是 0 到 5000 的整数',
-  'settings.proxyPoolAutoStatus': '自动换坏 IP：30 分钟内最多 {limit} 个 · 最近 30 分钟坏了 {recent} 个',
-  'settings.proxyPoolAutoStatusDynamic': '自动换坏会话：30 分钟内最多 {limit} 个 · 最近 30 分钟连不通 {recent} 个',
+  'settings.proxyPoolAutoStatus':
+    '自动换坏 IP：30 分钟内最多 {limit} 个 · 最近 30 分钟坏了 {recent} 个',
+  'settings.proxyPoolAutoStatusDynamic':
+    '自动换坏会话：30 分钟内最多 {limit} 个 · 最近 30 分钟连不通 {recent} 个',
   'settings.proxyPoolAutoHaltedTitle': '坏 IP 过多，已停止自动换 IP，请手动处理',
   'settings.proxyPoolAutoHaltedTitleDynamic': '坏会话过多，已停止自动换会话，请手动处理',
   'settings.proxyPoolAutoHaltedDetail':
@@ -1660,11 +1768,13 @@ const zhCN = {
     '恢复自动换 IP：30 分钟计数从 0 开始，之后新坏的端口会自动换；此刻暂停的端口不补做自动换（冷却到期后恢复使用，再坏时按新的计数自动换），需要时手动换 IP。停用与冷却中的端口仍占端口段一半以上时，下一个坏的端口会再次停止自动换，先在“自动换过的端口”里恢复一些。',
   'settings.proxyPoolAutoResumeConfirmDynamic':
     '恢复自动换会话：30 分钟计数从 0 开始，之后连不通的会话会自动换；此刻连不通的账户不立刻换，它的浏览器再启动失败时按新的计数自动换（超过上限会再次停止），也可以先手动换会话。',
-  'settings.proxyPoolAutoResumeDone': '已恢复自动换，30 分钟计数从 0 开始（停止期间没有自动换的仍按原样，需要时手动处理）',
+  'settings.proxyPoolAutoResumeDone':
+    '已恢复自动换，30 分钟计数从 0 开始（停止期间没有自动换的仍按原样，需要时手动处理）',
   'settings.proxyPoolAutoResumeNoop': '自动换本来就没有停止',
   'settings.proxyPoolAutoTagHalted': '已停止自动换',
   'settings.proxyPoolAutoTagNoTarget': '没有可挪的端口',
-  'settings.proxyPoolAutoReplaced': '自动换过的端口 {count} 个（已停用、账户已挪走；恢复后账户不回原端口）：',
+  'settings.proxyPoolAutoReplaced':
+    '自动换过的端口 {count} 个（已停用、账户已挪走；恢复后账户不回原端口）：',
   'settings.proxyPoolAutoReplacedItem': '{time} · {rule} · 挪走 {moved} 个账户',
   'settings.proxyPoolAutoRuleUpstream': '连续出口连不通',
   'settings.proxyPoolAutoRuleRateLimited': '不同账号返回限流',
@@ -1679,17 +1789,24 @@ const zhCN = {
   'app.proxyPoolAutoHalted': '坏 IP 过多，已停止自动换 IP，请手动处理',
   'app.proxyPoolAutoHaltedDynamic': '坏会话过多，已停止自动换会话，请手动处理',
   'app.proxyPoolAutoHaltedDetail': '{time} 停止：30 分钟内坏了 {count} 个（上限 {limit}）',
-  'app.proxyPoolAutoHaltedDetailHalf': '{time} 停止：30 分钟内坏了 {count} 个，再自动换的话能用的端口会不到一半',
-  'app.proxyPoolAutoHaltedDetailChain': '{time} 停止：换过去的新 IP 30 分钟内又坏了（共坏了 {count} 个），像是代理商整体出了问题',
-  'app.proxyPoolAutoHaltedDetailChainDynamic': '{time} 停止：换出的新会话 30 分钟内又连不通（共 {count} 个），像是代理商整体出了问题',
-  'app.proxyPoolAutoHaltedDetailAccounts': '{time} 停止：30 分钟内 IP 坏掉的账户超过一半（共坏了 {count} 个），像是代理商整体出了问题',
-  'app.proxyPoolAutoHaltedDetailAccountsDynamic': '{time} 停止：30 分钟内会话连不通的账户超过一半（共 {count} 个），像是代理商整体出了问题',
+  'app.proxyPoolAutoHaltedDetailHalf':
+    '{time} 停止：30 分钟内坏了 {count} 个，再自动换的话能用的端口会不到一半',
+  'app.proxyPoolAutoHaltedDetailChain':
+    '{time} 停止：换过去的新 IP 30 分钟内又坏了（共坏了 {count} 个），像是代理商整体出了问题',
+  'app.proxyPoolAutoHaltedDetailChainDynamic':
+    '{time} 停止：换出的新会话 30 分钟内又连不通（共 {count} 个），像是代理商整体出了问题',
+  'app.proxyPoolAutoHaltedDetailAccounts':
+    '{time} 停止：30 分钟内 IP 坏掉的账户超过一半（共坏了 {count} 个），像是代理商整体出了问题',
+  'app.proxyPoolAutoHaltedDetailAccountsDynamic':
+    '{time} 停止：30 分钟内会话连不通的账户超过一半（共 {count} 个），像是代理商整体出了问题',
   'app.proxyPoolAutoHaltedSkipped': '，停止之后又坏了 {skipped} 个',
   'app.proxyPoolAutoHaltedOpen': '去处理',
   'app.proxyPoolAutoStopped': '已停止自动换 IP',
   'app.proxyPoolAutoStoppedDynamic': '已停止自动换会话',
-  'app.proxyPoolDetailAuto': '自动换坏 IP：30 分钟内最多 {limit} 个，最近坏了 {recent} 个，自动换过的端口 {replaced} 个',
-  'app.proxyPoolDetailAutoDynamic': '自动换坏会话：30 分钟内最多 {limit} 个，最近连不通 {recent} 个',
+  'app.proxyPoolDetailAuto':
+    '自动换坏 IP：30 分钟内最多 {limit} 个，最近坏了 {recent} 个，自动换过的端口 {replaced} 个',
+  'app.proxyPoolDetailAutoDynamic':
+    '自动换坏会话：30 分钟内最多 {limit} 个，最近连不通 {recent} 个',
   'proxyPoolPause.cooling_upstream': '冷却中（连续出口连不通）',
   'proxyPoolPause.cooling_rate_limited': '冷却中（不同账号返回限流）',
   'proxyPoolPause.cooling': '冷却中',
@@ -1700,14 +1817,19 @@ const zhCN = {
     '固定分配：{ports} 个端口 · {accounts} 个账户 · 每端口 {perPort} 个（同一端口的账户共用这个 IP）· 有浏览器的端口 {inUse}/{total}',
   'app.proxyPoolDetailFixedPaused': '暂停使用：{ports}',
   'app.proxyPoolDetailFixedPausedPort': '{port}（{reason}，{accounts} 个账户）',
-  'app.proxyPoolDetailFixedTransitional': '还不在固定端口上的 Worker {count} 个（关闭后改用固定端口）',
+  'app.proxyPoolDetailFixedTransitional':
+    '还不在固定端口上的 Worker {count} 个（关闭后改用固定端口）',
   'app.proxyPoolDetailFixedDynamic': '固定会话：{accounts} 个账户各用固定会话号',
   'accounts.proxyPoolFixedSlot': 'IP 池 · 端口 {port}（固定）',
-  'accounts.proxyPoolFixedHelp': '固定分配：这个账户的 Worker、登录、验证与后台请求一直用这个端口（同一端口的几个账户共用这个 IP），重启、更新都不变',
+  'accounts.proxyPoolFixedHelp':
+    '固定分配：这个账户的 Worker、登录、验证与后台请求一直用这个端口（同一端口的几个账户共用这个 IP），重启、更新都不变',
   'accounts.proxyPoolFixedPaused': '暂停使用',
-  'accounts.proxyPoolFixedTransitionalHelp': '这个浏览器在开启固定分配或挪动之前就在这个出口上运行，关闭后改用固定端口 {port}',
-  'proxy.testAccountClearedFixedSlot': '清空账户代理后分到的固定端口，例如：{slot}（账户最少的端口；之后一直用它）',
-  'proxy.testPoolFixedSlot': '固定分配下新账户登录此刻会分到：{slot}（账户最少、没有暂停的端口；登录用的端口就是之后的固定端口）',
+  'accounts.proxyPoolFixedTransitionalHelp':
+    '这个浏览器在开启固定分配或挪动之前就在这个出口上运行，关闭后改用固定端口 {port}',
+  'proxy.testAccountClearedFixedSlot':
+    '清空账户代理后分到的固定端口，例如：{slot}（账户最少的端口；之后一直用它）',
+  'proxy.testPoolFixedSlot':
+    '固定分配下新账户登录此刻会分到：{slot}（账户最少、没有暂停的端口；登录用的端口就是之后的固定端口）',
   'logs.midWarn': '中途有警告',
   'logs.midError': '中途有错误',
   'logs.midHelp': '这个请求中途写过{level}（如换号、冷却），左侧是最终级别；点开看事件时间线',
@@ -1721,12 +1843,11 @@ const zhCN = {
   'accounts.deviceBoundHelp':
     '设备绑定会话（带 __Secure-1PSIDRTS）：复制出来的认证文件约 2 小时后失效、变成需要登录。改用本服务的浏览器登录重新登录；Windows 上也可以用 Chrome 导入（带续签材料，失效时原地续签）',
 
-
-
   // ---------- 账号资料与家庭组（资料与家庭组页、账户页的家庭组下拉与徽标、复制菜单、编辑框） ----------
   'nav.vault': '资料与家庭组',
   'section.vault.title': '账号资料与家庭组',
-  'section.vault.description': '记录账号密码、辅助邮箱、2FA 与家庭组，只用于查看与复制，不参与登录和调度',
+  'section.vault.description':
+    '记录账号密码、辅助邮箱、2FA 与家庭组，只用于查看与复制，不参与登录和调度',
   'vault.panelLoading': '正在载入资料与家庭组…',
   'vault.panelFailed': '资料与家庭组页面载入失败，请刷新页面',
   'vault.statProfiles': '资料 {count}',
@@ -1736,7 +1857,8 @@ const zhCN = {
   'vault.storedAt': '保存在 {dir}（文件权限 0600），删除账户、重新导入等任何清理都不会删除这些资料',
   'vault.memoryOnly': '当前只保存在内存里（没有配置文件目录），重启后会丢失',
   'vault.backups': '{file}：备份 {bak} · 快照 {count} 份（最新 {time}）',
-  'vault.privacyNote': '密码、2FA 与备注只在点“复制”或“显示”时向服务端单独取出，不写进日志与浏览器存储；远程管理请走 HTTPS 或 SSH 隧道',
+  'vault.privacyNote':
+    '密码、2FA 与备注只在点“复制”或“显示”时向服务端单独取出，不写进日志与浏览器存储；远程管理请走 HTTPS 或 SSH 隧道',
   'vault.loadFailed': '读取资料失败：{message}',
   'vault.reload': '重新读取',
   'vault.fileProfiles': '账号资料文件',
@@ -1748,7 +1870,8 @@ const zhCN = {
     '主文件不见了，但还有备份：为免覆盖备份，已停止写入。把备份复制回主文件后点“重新读取”；确定不要这些数据时点“从空开始”（备份会移到 snapshots/ 保留）。',
   'vault.fileErrorBackup': '备份：{path}（{time}）',
   'vault.startEmpty': '从空开始',
-  'vault.startEmptyConfirm': '{file}将从空开始：现有备份会移到 snapshots/ 保留（不删除），之后新写入的内容不再包含旧数据。确定？',
+  'vault.startEmptyConfirm':
+    '{file}将从空开始：现有备份会移到 snapshots/ 保留（不删除），之后新写入的内容不再包含旧数据。确定？',
   'vault.startEmptyDone': '{file}已从空开始，原备份移到 {path}',
   'vault.startEmptyDoneNoBackup': '{file}已从空开始',
   'vault.tabProfiles': '资料',
@@ -1799,8 +1922,10 @@ const zhCN = {
   'vault.exportReport': '{tab} 行用 Tab 分隔，{lossy} 行重新导入后不能完全还原',
   'vault.copiedLines': '已复制 {count} 条账号资料（整行）',
   'vault.copiedLinesTitle': '{count} 条账号资料（整行）',
-  'vault.deleteConfirm': '删除 {email} 的账号资料？只删除本服务保存的密码、辅助邮箱、2FA 与备注，不影响账户与家庭组。删除前会自动存一份快照，旧值仍留在 .bak 与快照里（见 README）。',
-  'vault.bulkDeleteConfirm': '删除选中的 {count} 条账号资料？只删除本服务保存的密码、辅助邮箱、2FA 与备注，不影响账户与家庭组。删除前会自动存一份快照，旧值仍留在 .bak 与快照里（见 README）。',
+  'vault.deleteConfirm':
+    '删除 {email} 的账号资料？只删除本服务保存的密码、辅助邮箱、2FA 与备注，不影响账户与家庭组。删除前会自动存一份快照，旧值仍留在 .bak 与快照里（见 README）。',
+  'vault.bulkDeleteConfirm':
+    '删除选中的 {count} 条账号资料？只删除本服务保存的密码、辅助邮箱、2FA 与备注，不影响账户与家庭组。删除前会自动存一份快照，旧值仍留在 .bak 与快照里（见 README）。',
   'vault.deleted': '已删除 {count} 条账号资料',
   'vault.copyMenu': '复制',
   'vault.copyEmail': '复制邮箱',
@@ -1825,7 +1950,8 @@ const zhCN = {
   'vault.hideIn': '隐藏（{seconds} 秒）',
   'vault.lineTab': '这一行用 Tab 分隔（含 ---- 或首尾 -）',
   'vault.lineLossy.edge_whitespace': '密码首尾有空格，重新导入时会被去掉',
-  'vault.lineLossy.note_ambiguous': '备注像邮箱或 2FA 密钥（或含多余空白），重新导入时可能被归到别的字段',
+  'vault.lineLossy.note_ambiguous':
+    '备注像邮箱或 2FA 密钥（或含多余空白），重新导入时可能被归到别的字段',
   'vault.lineLossy.empty_record': '只有邮箱、没有其他字段，重新导入时这一行会被跳过',
   'vault.lineLossy.other': '重新导入后可能不能完全还原',
   'vault.manualCopyTitle': '复制失败，请手动复制',
@@ -1847,13 +1973,15 @@ const zhCN = {
   'vault.passwordEdgeSpace': '首尾有空格：复制整行或导出后再导入时空格会被去掉',
   'vault.fieldControlChar': '不能含 Tab、换行或其他控制字符',
   'vault.totpLettersHint': '没有数字 2–7，可能不是 2FA 密钥（照常保存）',
-  'vault.editorPrivacy': '这里不用浏览器的密码框，浏览器与密码管理器扩展不会提示保存这些第三方密码；内容只在弹窗打开期间留在页面里。',
+  'vault.editorPrivacy':
+    '这里不用浏览器的密码框，浏览器与密码管理器扩展不会提示保存这些第三方密码；内容只在弹窗打开期间留在页面里。',
   'vault.noChanges': '没有改动',
   'vault.clearSummary': '保存时将清空：{fields}',
   'vault.savedNotice': '已保存账号资料',
   'vault.addedNotice': '已新增账号资料',
   'vault.importPaste': '粘贴账号资料（每行一个账号）',
-  'vault.importPlaceholder': '邮箱----密码----辅助邮箱----2FA\n邮箱----密码----2FA----辅助邮箱\n邮箱----密码',
+  'vault.importPlaceholder':
+    '邮箱----密码----辅助邮箱----2FA\n邮箱----密码----2FA----辅助邮箱\n邮箱----密码',
   'vault.importFiles': '选择 .txt 文件',
   'vault.importSize': '共 {lines} 行 · {size}（上限 {maxLines} 行 / {maxSize}）',
   'vault.importTooLarge': '超过单次上限，请分批导入',
@@ -1871,29 +1999,35 @@ const zhCN = {
   'vault.preview': '解析预览',
   'vault.previewStale': '内容或选项已改动，请重新预览',
   'vault.formatTitle': '格式说明',
-  'vault.help.line': '每行一个账号：`邮箱----密码----其他`。第 1 段必须是邮箱，第 2 段按位置是密码。',
+  'vault.help.line':
+    '每行一个账号：`邮箱----密码----其他`。第 1 段必须是邮箱，第 2 段按位置是密码。',
   'vault.help.fields':
     '第 3 段起按内容判别、顺序随意：是邮箱 → 辅助邮箱；16 位以上的 Base32（A–Z、2–7，可小写、可每 4 位空格）或 `otpauth://` 链接 → 2FA；其余 → 备注（多段用 `----` 连接）。同类出现两次时第一个归位、其余进备注。',
   'vault.help.separator':
     '分隔：4 个以上的 `-`、中文破折号 `——` 或全角 `－－－－`，不论多长都只算一个分隔；不足 4 个的 `-` 是内容（`p@ss--word` 照原样）。',
-  'vault.help.tab': '一行里有 Tab 就只按 Tab 分隔（可从表格直接复制），`-` 都当作内容；密码首尾有 `-` 或含 `----` 时请用 Tab。',
+  'vault.help.tab':
+    '一行里有 Tab 就只按 Tab 分隔（可从表格直接复制），`-` 都当作内容；密码首尾有 `-` 或含 `----` 时请用 Tab。',
   'vault.help.noPassword':
     '没写密码用 Tab 空单元格或 `邮箱----  ----辅助邮箱`。空行与 `#` 开头的行忽略；BOM、Windows 换行、首尾空白自动去掉。',
   'vault.help.totp':
     '没有数字 2–7 的会标“可能不是 2FA 密钥”；`abcd efgh ijkl mnop` 这样 16 个小写字母的是 Google 应用专用密码，记为备注。',
-  'vault.help.merge': '已有资料只更新这一行写了的字段，不会清空没写的字段；同一邮箱出现多次按顺序合并；不在账户里的邮箱照样记录（显示“未存在”）。',
+  'vault.help.merge':
+    '已有资料只更新这一行写了的字段，不会清空没写的字段；同一邮箱出现多次按顺序合并；不在账户里的邮箱照样记录（显示“未存在”）。',
   'vault.help.examples': '例子：',
   'vault.help.commentExample': '这一行是注释',
   'vault.help.noteExample': '备注',
   'vault.confirmImport': '确认导入（新增 {new}、更新 {updated}）',
-  'vault.confirmImportOverwrite': '确认导入（新增 {new}、更新 {updated}，其中覆盖已有密码 {password} 条）',
+  'vault.confirmImportOverwrite':
+    '确认导入（新增 {new}、更新 {updated}，其中覆盖已有密码 {password} 条）',
   'vault.confirmImportIdle': '确认导入',
   'vault.importDone': '已导入：新增 {new}、更新 {updated}、未变化 {unchanged}、无法识别 {invalid}',
   'vault.doneInvalid': '无法识别的 {count} 行（没有导入）：',
-  'vault.invalidKept': '粘贴内容里无法识别的 {count} 行已按原顺序留在上面的输入框里（已导入的行已清掉），改正后重新预览即可；不需要时点“清空”。',
+  'vault.invalidKept':
+    '粘贴内容里无法识别的 {count} 行已按原顺序留在上面的输入框里（已导入的行已清掉），改正后重新预览即可；不需要时点“清空”。',
   'vault.viewMissing': '查看不在账户里的 {count} 个',
   'vault.viewProfiles': '查看资料列表',
-  'vault.snapshotSaved': '导入前的资料已存为快照（runtime/account-vault/snapshots/），需要时可按 README 恢复',
+  'vault.snapshotSaved':
+    '导入前的资料已存为快照（runtime/account-vault/snapshots/），需要时可按 README 恢复',
   'vault.conflictRefreshed': '资料在预览之后被修改过，覆盖条数有变化，请重新核对',
   'vault.optionsMismatch': '确认的选项与预览不一致，已换成新的预览，请重新核对',
   'vault.locate': '定位',
@@ -1932,14 +2066,17 @@ const zhCN = {
   'vault.hint.unsupported_separator': '只支持 ----、—— 或 Tab 分隔',
   'vault.hint.mixed_separators': '这一行有 Tab，只按 Tab 分隔',
   'vault.hint.looks_like_family_list': '这些行只有邮箱，像家庭组名单：录入家庭组请到“录入家庭组”',
-  'vault.warn.dash_run': '分隔符比 4 个长，只算一个分隔；如果相邻字段本身以 - 开头或结尾，请改用 Tab 分隔',
+  'vault.warn.dash_run':
+    '分隔符比 4 个长，只算一个分隔；如果相邻字段本身以 - 开头或结尾，请改用 Tab 分隔',
   'vault.warn.mixed_separators': '这一行有 Tab，只按 Tab 分隔，---- 当作内容',
-  'vault.warn.empty_password': '第 2 段（密码）是空的：这一行不改密码，后面的内容按辅助邮箱 / 2FA / 备注判别',
+  'vault.warn.empty_password':
+    '第 2 段（密码）是空的：这一行不改密码，后面的内容按辅助邮箱 / 2FA / 备注判别',
   'vault.warn.password_looks_email': '第 2 段像邮箱，但按位置记为密码',
   'vault.warn.password_looks_totp': '第 2 段像 2FA 密钥，但按位置记为密码',
   'vault.warn.extra_email': '有多个邮箱：第一个记为辅助邮箱，其余进备注',
   'vault.warn.extra_totp': '有多个像 2FA 的段：只取一个，其余进备注',
-  'vault.warn.looks_app_password': '像 Google 应用专用密码，已记为备注；确实是 2FA 密钥请在编辑框里填',
+  'vault.warn.looks_app_password':
+    '像 Google 应用专用密码，已记为备注；确实是 2FA 密钥请在编辑框里填',
   'vault.warn.totp_letters_only': '没有数字 2–7，可能不是 2FA 密钥',
   'vault.warn.otpauth_params': 'otpauth 链接的参数不是 6 位 / 30 秒 / SHA1，验证码可能不准',
   'vault.warn.otpauth_invalid': 'otpauth 链接取不出有效密钥，已记为备注',
@@ -2017,7 +2154,8 @@ const zhCN = {
   'family.edit': '编辑家庭组',
   'family.viewInAccounts': '在账户页查看本组',
   'family.dissolve': '解散',
-  'family.dissolveConfirm': '解散家庭组 {group}（{count} 人）？邮箱都变成非家庭组，账户与账号资料不受影响。解散前会自动存一份快照。',
+  'family.dissolveConfirm':
+    '解散家庭组 {group}（{count} 人）？邮箱都变成非家庭组，账户与账号资料不受影响。解散前会自动存一份快照。',
   'family.dissolvedNotice': '已解散家庭组',
   'family.setPrimary': '设为主邮箱',
   'family.primarySet': '已把 {email} 设为主邮箱',
@@ -2049,12 +2187,15 @@ const zhCN = {
     'main@example.com\nm1@example.com\nm2@example.com\n\nx@example.com, y@example.com',
   'family.modeLines': '每行是一个家庭组',
   'family.preview': '预览',
-  'family.help.blocks': '每块第一个邮箱是主邮箱，其余是成员；块与块之间空一行，或用 # 开头的行隔开。',
+  'family.help.blocks':
+    '每块第一个邮箱是主邮箱，其余是成员；块与块之间空一行，或用 # 开头的行隔开。',
   'family.help.inline':
     '块里可以每行一个邮箱，也可以把一组写在同一行，用 `----`、逗号、顿号或空格隔开；但每行写一个家庭组时，行与行之间要空一行，或打开“每行是一个家庭组”。',
   'family.help.name': '紧挨在块上面的“# 名称”会作为新建家庭组的名称（已有组的名称在卡片里改）。',
-  'family.help.conflict': '主邮箱已有家庭组时按新块替换成员；成员在别的组里会移过来（别的组被移空就自动解散）；不能把别的组的主邮箱写成成员。',
-  'family.help.limits': '一块最多 20 个邮箱，超过 6 人会提示（Google 家庭组最多 6 人）；邮箱可以不在账户里（显示“未存在”）。',
+  'family.help.conflict':
+    '主邮箱已有家庭组时按新块替换成员；成员在别的组里会移过来（别的组被移空就自动解散）；不能把别的组的主邮箱写成成员。',
+  'family.help.limits':
+    '一块最多 20 个邮箱，超过 6 人会提示（Google 家庭组最多 6 人）；邮箱可以不在账户里（显示“未存在”）。',
   'family.help.nameExample': '张家',
   'family.confirmImport': '确认录入（{detail}）',
   'family.importDone': '已录入：{detail}',
@@ -2095,7 +2236,8 @@ const zhCN = {
   'family.reason.limit_groups': '家庭组个数已到上限',
   'family.reason.ambiguous_block':
     '这一块有两行以上各写了多个邮箱：每行写一个家庭组时请在行与行之间空一行，或打开“每行是一个家庭组”；一个家庭组写成多行时每行只写一个邮箱',
-  'family.rejectHint.member_is_primary': '处理办法：先在家庭组卡片里解散那个组，或给它换主，再录入这一块。',
+  'family.rejectHint.member_is_primary':
+    '处理办法：先在家庭组卡片里解散那个组，或给它换主，再录入这一块。',
   'family.rejectHint.primary_is_other_primary': '处理办法：先解散那个组或给它换主。',
   'family.hint.looks_like_name': '第一行像组名：组名请写成“# 名称”，放在这一块的上一行',
   'family.warn.over_five': '成员超过 5 个（Google 家庭组最多 6 人），照常收下',
@@ -2103,8 +2245,10 @@ const zhCN = {
   'family.warn.primary_in_members': '主邮箱又写在成员里，已去掉',
   'family.warn.maybe_missing_blank': '{count} 人正好是 {groups} 个完整家庭组的人数，可能少了空行',
   'family.warn.name_ignored': '已有家庭组的名称不按 # 行修改，请在卡片里改',
-  'family.warn.comment_split': '第 {line} 行被 # 注释掉的内容把这里分成了两块；要临时去掉一个成员请删掉这一行',
-  'family.batch.primary_repeated': '主邮箱 {email} 在第 {blocks} 块都出现了：后一块会改写前一块的结果',
+  'family.warn.comment_split':
+    '第 {line} 行被 # 注释掉的内容把这里分成了两块；要临时去掉一个成员请删掉这一行',
+  'family.batch.primary_repeated':
+    '主邮箱 {email} 在第 {blocks} 块都出现了：后一块会改写前一块的结果',
   'family.batch.email_in_blocks': '{email} 同时出现在第 {blocks} 块：后一块会把它移过去',
   'family.moved': '{email} 从 {group} 移入',
   'family.dissolved': '{group} 的成员都被移走了，将解散',
@@ -2133,9 +2277,11 @@ const zhCN = {
   'accounts.vaultFilterTotp': '有 2FA',
   'accounts.vaultFilterUnavailable': '资料文件出错，暂时无法按资料筛选',
   'accounts.vaultMissing': '资料中未存在的邮箱 {count}',
-  'accounts.vaultMissingHelp': '账号资料里有、账户列表里没有的邮箱（删掉了账户或还没添加），点击到“资料与家庭组”查看',
+  'accounts.vaultMissingHelp':
+    '账号资料里有、账户列表里没有的邮箱（删掉了账户或还没添加），点击到“资料与家庭组”查看',
   'accounts.vaultFileError': '资料文件出错',
-  'accounts.vaultFileErrorHelp': '{message}。徽标、钥匙与资料筛选暂时不显示，点击查看原因与修复办法',
+  'accounts.vaultFileErrorHelp':
+    '{message}。徽标、钥匙与资料筛选暂时不显示，点击查看原因与修复办法',
   'accounts.resetFilters': '重置筛选',
   'accounts.secretMenu': '账号资料',
   'accounts.addProfile': '新增账号资料',
@@ -2160,7 +2306,8 @@ const en: Record<TranslationKey, string> = {
   'app.start': 'Start service',
   'app.stop': 'Stop service',
   'app.eventsReconnecting': 'Live connection lost, reconnecting…',
-  'app.eventsClosed': 'Live connection closed (the admin token may have expired). Please reload the page.',
+  'app.eventsClosed':
+    'Live connection closed (the admin token may have expired). Please reload the page.',
   'app.statusUnreachable': 'Cannot reach the service; showing the last known status',
   'app.noticeClose': 'Dismiss notification',
   'app.noticeExpand': 'Show full message',
@@ -2239,7 +2386,8 @@ const en: Record<TranslationKey, string> = {
     '; skipped {count} accounts whose IP is paused (verify them once their fixed port recovers)',
   'accounts.verifyRestricted':
     'Verification failed: {reason} (not an expired login, signing in again does not help; scheduling has stopped)',
-  'accounts.verifyRestrictedReason': '{reason} (not an expired login, signing in again does not help)',
+  'accounts.verifyRestrictedReason':
+    '{reason} (not an expired login, signing in again does not help)',
   'accounts.saved': 'Account saved',
   'accounts.deleted': 'Account deleted',
   'accounts.importComplete': 'Imported {count} accounts',
@@ -2300,6 +2448,73 @@ const en: Record<TranslationKey, string> = {
   'logs.inputMessages': 'Input messages',
   'logs.finishReason': 'Finish reason',
   'logs.downgrade': 'Downgrade check',
+  'logs.truncContinued': 'Continued {count} round(s) ({causes})',
+  'logs.truncContinuedHelp':
+    'Anti-truncation: {rounds} upstream generations were merged and the client received one continuous reply | record={value}',
+  'logs.truncRecovered': 'Recovered ({causes})',
+  'logs.truncRecoveryHelp': 'Anti-truncation record: {value}',
+  'logs.truncPartial': 'Not recovered, returned as length ({causes})',
+  'logs.truncPartialHelp':
+    'Anti-truncation could not finish the reply: the text written so far was returned in full with finish reason length (max_tokens internally), and provider_finish_reason gives the real cause | record={value}',
+  'logs.truncPartialAfterCall':
+    'Not recovered (function call delivered, ended with stop) ({causes})',
+  'logs.truncPartialAfterCallHelp':
+    'Anti-truncation could not finish the reply, but an earlier round had already delivered a function call: the client received the complete function call, so the reply ended with stop and no provider_finish_reason; the text written so far was returned in full | record={value}',
+  'logs.truncFailed': 'Not recovered, returned an error ({causes})',
+  'logs.truncFailedHelp':
+    'Anti-truncation could not finish the reply: ANTI_TRUNCATION_NONSTREAM_FAILURE=error discarded the text written so far and returned an error (no account switch or retry inside the service) | record={value}',
+  'logs.truncBlocked': 'Rescue round blocked ({causes})',
+  'logs.truncBlockedHelp':
+    'The continuation round was explicitly blocked upstream: the block reason was returned as is and the text written so far kept, with no further continuation, regeneration or account switch | record={value}',
+  'logs.truncRecoveryRaw': 'Anti-truncation: {value}',
+  'logs.truncSwitches': 'Switched account {count} time(s)',
+  'logs.truncSwitchesHelp':
+    'Quota ran out (429) or the sign-in expired (401) while continuing, and another account continued the reply (at most 2 switches per request, only for 429 and 401)',
+  'logs.truncSwitchFailed': 'Account switch failed',
+  'logs.truncSwitchFailedHelp':
+    'The last switch to another account after quota ran out (429) or the sign-in expired (401) did not happen (no account to switch to, the sign-in or quota switch limit or the per-request account limit was used up, the overload brake, and so on), so the reply was treated as not recovered: the text written so far was returned, or an error as configured',
+  'logs.truncWrap': 'Tool wrapping',
+  'logs.truncWrapHelp':
+    'The full- request had the model deliver the reply in chunks through the internal function final; the gateway turned them back into plain text and used them to tell whether the reply was finished. The client never sees the function call',
+  'logs.truncWrapDegraded': 'Tool wrapping (fell back)',
+  'logs.truncWrapDegradedHelp':
+    'The model did not cooperate with wrapping (a second tool-type interruption, or a wrapped round cut by upstream silence twice in a row), so this request continued without wrapping, using the end marker [[END]]',
+  'logs.truncWrapDegradedOneChunkHelp':
+    'The model stopped after one chunk (apparently waiting for a receipt), so this request continued without wrapping, using the end marker [[END]]',
+  'logs.truncOfficialBreak': 'Simulated continuation after official continuation broke',
+  'logs.truncOfficialBreakHelp':
+    'A model with official continuation (capability 91, such as gemini-4-argon) broke off mid-reply; later rounds sent the text written so far back upstream to continue',
+  'logs.truncOfficialBreakOnly': 'Official continuation broke off',
+  'logs.truncOfficialBreakOnlyHelp':
+    'A model with official continuation (capability 91, such as gemini-4-argon) broke off mid-reply, but this time it did not switch to simulated continuation (structured output, a function call or media output already delivered, rescue rounds set to 0 or used up, a 429/401 without an account switch, and so on), so the reply was treated as not recovered',
+  'logs.truncHint': 'Tool notice added',
+  'logs.truncHintHelp':
+    'The model broke off while trying to call a tool (for example asked to go online without tools), so regeneration or continuation told it that no tools are available this time',
+  'logs.truncAskSearch': 'Asked to search without tools',
+  'logs.truncAskSearchHelp':
+    'The prompt asks to go online or search, but the request has no search tool (add -online to the model name to enable it); the model tends to break off repeatedly when it tries to search',
+  'logs.truncInterrupts': 'Interrupted {count} time(s): {causes}',
+  'logs.truncInterruptsSameCause': 'Interrupted {count} time(s): {causes} (same cause, stopped)',
+  'logs.truncInterruptsHelp':
+    'Interruption record (one segment per upstream generation, no content): {value}. Media output does not show in the record: a last segment that ends with stop and no text may have output only an image, and is not counted when another segment was interrupted',
+  'logs.truncTailOpen': 'Ends mid-sentence',
+  'logs.truncTailFence': 'Unclosed code block',
+  'logs.truncTailTag': 'Unclosed tag',
+  'logs.truncTailHelp':
+    'How the final text ends, judged only by its last characters (verse lines or list items ending in a plain word also count as mid-sentence); for reference only',
+  'logs.truncCauseInterrupted': 'stream break',
+  'logs.truncCauseStall': 'browser stall',
+  'logs.truncCauseIdle': 'idle timeout',
+  'logs.truncCauseQuiet': 'upstream silence',
+  'logs.truncCauseTimeout': 'trailing 504',
+  'logs.truncCauseDeadline': 'time limit',
+  'logs.truncCauseSwitch': 'account switch',
+  'logs.truncCauseMalformed': 'tool-call error',
+  'logs.truncCauseThoughtOnly': 'thinking only',
+  'logs.truncCauseMarker': 'marker check',
+  'logs.truncCauseMore': 'wrap unfinished',
+  'logs.truncCauseExtend': 'per-round limit',
+  'logs.truncCausePolicyFrame': 'suspected policy frame',
   'logs.all': 'ALL',
   'logs.info': 'INFO',
   'logs.warn': 'WARN',
@@ -2326,7 +2541,8 @@ const en: Record<TranslationKey, string> = {
   'cooldowns.until': 'Available at',
   'cooldowns.empty': 'No accounts are cooling down',
   'accounts.cooldownTitle': 'Model cooldowns',
-  'accounts.cooldownSummary': '{accounts} accounts cooling down, {entries} model cooldowns in total',
+  'accounts.cooldownSummary':
+    '{accounts} accounts cooling down, {entries} model cooldowns in total',
   'accounts.cooldownEarliestAll': 'first recovery in {time} ({clock})',
   'accounts.cooldownLatestAll': 'all recovered in {time} ({clock})',
   'accounts.cooldownModel': 'Model · channel',
@@ -2449,7 +2665,7 @@ const en: Record<TranslationKey, string> = {
   'settings.paidOnlyModelsHelp':
     'Models in this list are only given to accounts with the Pro or Ultra tier; Free and Plus accounts are never picked for them. Comma-separated model IDs, default gemini-3.1-pro-preview; clear the list to remove the rule.',
   'settings.tierRulesHelp':
-    'Account model catalogs do not always mark which models are paid-only or Ultra-only, so these two lists add that layer. They only narrow, never widen (a model the catalog itself restricts stays restricted), use the account\'s real tier, and treat accounts whose tier has not been read yet as Free until it is read. Write the base model ID (for example gemini-4-carbon, without suffixes such as -high or -nothinking and without the long- prefix); it covers every suffixed name and catalog alias, case-insensitively. A model no account in the pool can use disappears from the model list and requests for it return 404 model not available. Remove a model here once Google opens it up: a highlighted hint appears under the matching list when the catalogs mark an excluded tier as allowed; when the catalogs merely do not restrict it, a plain note there lists the accounts the rule keeps off it, which is no reason to remove it. Changes apply immediately and do not affect requests in progress.',
+    "Account model catalogs do not always mark which models are paid-only or Ultra-only, so these two lists add that layer. They only narrow, never widen (a model the catalog itself restricts stays restricted), use the account's real tier, and treat accounts whose tier has not been read yet as Free until it is read. Write the base model ID (for example gemini-4-carbon, without suffixes such as -high or -nothinking and without the long- or full- prefix); it covers every suffixed name and catalog alias, case-insensitively. A model no account in the pool can use disappears from the model list and requests for it return 404 model not available. Remove a model here once Google opens it up: a highlighted hint appears under the matching list when the catalogs mark an excluded tier as allowed; when the catalogs merely do not restrict it, a plain note there lists the accounts the rule keeps off it, which is no reason to remove it. Changes apply immediately and do not affect requests in progress.",
   'settings.tierRuleHintMarked':
     '{tier} account catalogs ({count}) mark {model} as available. Once you confirm {tier} accounts can use it, remove it here.',
   'settings.tierRuleHintUnmarked':
@@ -2534,7 +2750,7 @@ const en: Record<TranslationKey, string> = {
   'settings.modelFallbackScopeAll': 'Default URL, /pro and /ultra',
   'settings.modelFallbackScopeOff': 'Off',
   'settings.modelFallbackHelp':
-    'When the requested model has no quota left in this pool (every candidate account is cooling down, the quota fail-fast returns, the last account switch still gets a daily or per-minute quota 429, or the account cooled down before sending) and nothing has been sent to the client yet, the request switches to another model by these rules, and the response reports the model actually used. Daily limits are counted per model, so gemini-4-carbon often still works when gemini-4-argon is used up. Write each rule as source=target1|target2 and separate rules with commas; targets are tried in order, and the rule of a target is not applied again. Use catalog model IDs (catalog aliases also work); suffixes and the long- prefix in the requested name still apply. A target must be in the model catalog of this pool and support the tools the request uses, and is skipped otherwise or when it is under the downgrade guard. After switching, the thinking level, output limits, automatic continuation and queuing follow the target model, and thought signatures in the history issued by other models are replaced with the skip-validation placeholder or dropped (signatures the target issued while switched are kept). A full pool queue (except waiting past the limit for a quota probe result), invalid arguments, blocked content, upstream 5xx errors and timeouts do not switch; requests pinned to an account or carrying files do not switch either. When every target is unavailable too, the 429 of the original model is returned with Retry-After set to the earliest suggested retry among the original model and the targets. Scope: only /ultra requests (default; /pro is not included), the default URL, /pro and /ultra (choose this to cover /pro), or off. Defaults to gemini-4-argon=gemini-4-carbon; clear the rules or choose off to turn this off. Changes apply immediately.',
+    'When the requested model has no quota left in this pool (every candidate account is cooling down, the quota fail-fast returns, the last account switch still gets a daily or per-minute quota 429, or the account cooled down before sending) and nothing has been sent to the client yet, the request switches to another model by these rules, and the response reports the model actually used. Daily limits are counted per model, so gemini-4-carbon often still works when gemini-4-argon is used up. Write each rule as source=target1|target2 and separate rules with commas; targets are tried in order, and the rule of a target is not applied again. Use catalog model IDs (catalog aliases also work); suffixes and the long- and full- prefixes in the requested name still apply. A target must be in the model catalog of this pool and support the tools the request uses, and is skipped otherwise or when it is under the downgrade guard. After switching, the thinking level, output limits, automatic continuation and queuing follow the target model, and thought signatures in the history issued by other models are replaced with the skip-validation placeholder or dropped (signatures the target issued while switched are kept). A full pool queue (except waiting past the limit for a quota probe result), invalid arguments, blocked content, upstream 5xx errors and timeouts do not switch; requests pinned to an account or carrying files do not switch either. When every target is unavailable too, the 429 of the original model is returned with Retry-After set to the earliest suggested retry among the original model and the targets. Scope: only /ultra requests (default; /pro is not included), the default URL, /pro and /ultra (choose this to cover /pro), or off. Defaults to gemini-4-argon=gemini-4-carbon; clear the rules or choose off to turn this off. Changes apply immediately.',
   'settings.invalidModelFallbacks':
     'Invalid fallback rules: write each rule as source=target (separate several targets with | and rules with commas); the source and a target cannot be the same, each source model can have only one rule, targets in a rule cannot repeat, and model names cannot be empty or contain spaces',
   'pool.ultra': 'Ultra',
@@ -2588,12 +2804,31 @@ const en: Record<TranslationKey, string> = {
     'When a client sets max output tokens below this value it is raised to it (capped at the model limit), so thinking does not use up the budget and truncate or empty the reply. Requests without a value use the model limit. Image and speech models are not changed; 0 disables.',
   'settings.longOutputEnabled': 'Continue automatically for long- model names',
   'settings.longOutputEnabledHelp':
-    'When the model name starts with long- (such as long-gemini-4-argon or long-gemini-4-argon-low), output that reaches the per-round limit continues automatically in further rounds on the same account, and the client receives one continuous reply. Models with official automatic continuation continue in rounds as AI Studio does; other models get the text written so far sent back as a model message and continue from there. Every round uses one request of quota and takes longer. Playground channel only; when disabled the long- prefix is still recognized but the request is handled normally. Applies immediately after saving.',
+    'When the model name starts with long- (such as long-gemini-4-argon or long-gemini-4-argon-low), output that reaches the per-round limit continues in further rounds on the same account (extension rounds), and a reply cut off upstream continues from where it stopped (anti-truncation, see the Anti-truncation group below); the client receives one continuous reply (streamed as it is written). Models with official automatic continuation continue in rounds as AI Studio does; other models get the text written so far sent back as a model message and continue from there. Every round uses one request of quota and takes longer. With anti-truncation on, continuation happens on both the Playground and Build channels (Playground only when it is off); Interaction (Omni), image and speech models are handled normally. When disabled the long- prefix is still recognized but the request is handled normally; this setting only covers long-, while full- follows the anti-truncation switch. Applies immediately after saving.',
   'settings.longOutputMaxTokens': 'Default total limit for continuation (tokens)',
   'settings.longOutputMaxTokensHelp':
-    'When a long- request does not set max output tokens, models without official continuation output at most this many tokens (text and thinking combined; default 262144, about 4 times a common per-round limit); models with official continuation use the official total (about 1 million). A max output set by the client takes precedence. 0 disables simulated continuation. The number of rounds is about the total divided by the per-round limit of the model: at most about 4 rounds at 65536 per round, more for models with smaller per-round limits (at most 64 rounds per request); every round uses one request of quota and counts toward the per-account per-minute limit. Simulated continuation sends the text written so far back upstream, so accounts with a 131072-token input limit cannot reach larger values and end with max_tokens once it is exceeded.',
+    'When a long- or full- request does not set max output tokens, models without official continuation output at most this many tokens (text and thinking combined; default 262144, about 4 times a common per-round limit); models with official continuation use the official total (about 1 million). A max output set by the client takes precedence. 0 means no extension: the reply ends at the per-round limit, while cut-off replies are still rescued. The number of rounds is about the total divided by the per-round limit of the model: at most about 4 rounds at 65536 per round, more for models with smaller per-round limits (at most 64 rounds per request); every round uses one request of quota and counts toward the per-account per-minute limit. Simulated continuation sends the text written so far back upstream, so accounts with a 131072-token input limit cannot reach larger values and end with max_tokens once it is exceeded.',
   'settings.invalidLongOutputMaxTokens':
     'Default total limit for continuation must be an integer from 0 to 1048576',
+  'settings.antiTruncation': 'Anti-truncation (long- / full-)',
+  'settings.antiTruncationHelp':
+    'Only affects requests whose model name starts with long- or full-; other requests are unchanged. long- is streaming anti-truncation: text is sent as it is written, so there is no long wait. full- is non-streaming anti-truncation: the whole reply is held back and delivered at once when finished (longer wait; streaming clients only get heartbeats meanwhile). The prefixes can be combined (long-full-). Only unfinished output is rescued (stream breaks, upstream silence, abnormal endings, replies that look finished but are not); when it cannot be rescued, the text written so far is returned and marked unfinished (finish reason length, with provider_finish_reason). When the upstream gives an explicit block reason (safety, recitation, prohibited content and so on) the block is returned as is, with no continuation, regeneration or account switch. Rescue rounds and account switches send further requests and use account quota. Clients such as SillyTavern do not show the finish reason, so the unfinished mark is only visible on the request card in the logs. Applies immediately after saving, without a restart, to new requests only.',
+  'settings.antiTruncationEnabled': 'Enable anti-truncation',
+  'settings.antiTruncationEnabledHelp':
+    'When off, long- goes back to the original automatic continuation: it only continues when the per-round limit is reached, stream breaks and abnormal endings are not rescued, and no end marker or account switch is used; full- has its prefix removed and is handled as a normal request. This differs from setting the rescue rounds to 0: with 0 the regeneration before delivery (empty reply, thinking only) still happens, unrescued replies still keep the text written so far and are marked unfinished, and a trailing error after the finish frame is still treated as a normal finish; only rescue rounds and the end marker are dropped. Same as ANTI_TRUNCATION_ENABLED.',
+  'settings.antiTruncationMaxRounds': 'Rescue rounds per request',
+  'settings.antiTruncationMaxRoundsHelp':
+    '0 to 8, default 5. The most rounds used to continue a cut-off reply from where it stopped: resuming after a break, continuing after an abnormal ending, end-marker checks and continuing after an account switch all count; extension rounds after reaching the per-round limit do not. Each round is a new generation request that uses one request of quota and counts toward the per-account per-minute limit. 0: no rescue rounds and no end marker (the check round could not be sent), but regeneration before delivery, keeping the text written so far and marking it unfinished, and treating a trailing error after the finish frame as a normal finish still apply. Same as ANTI_TRUNCATION_MAX_ROUNDS.',
+  'settings.antiTruncationNonstreamFailure': 'When a non-streaming reply cannot be rescued',
+  'settings.antiTruncationFailurePartial': 'Return what was written (marked unfinished)',
+  'settings.antiTruncationFailureError': 'Return an error',
+  'settings.antiTruncationNonstreamFailureHelp':
+    'How to end when the rescue rounds are used up or the reply cannot be continued. Return what was written (default): the text written so far is returned in full with finish reason length (OpenAI) / max_tokens and provider_finish_reason giving the real cause. Return an error: the text written so far is discarded and HTTP 502 is returned while the headers have not been sent (relays such as new-api retry on another channel); the service itself does not switch accounts or start over. Applies to all full- requests and non-streaming long- requests; streaming long- requests have already sent their text and always return what was written. Explicit blocks and suspected policy frames (and a second MALFORMED_RESPONSE) are not affected and always return what was written. Same as ANTI_TRUNCATION_NONSTREAM_FAILURE.',
+  'settings.fullOutputWrap': 'Tool wrapping for full-',
+  'settings.fullOutputWrapHelp':
+    "When on (default), full- requests that can be wrapped have the model deliver the reply in chunks through the internal function final and mark the chunk that finishes the reply; the gateway uses this to tell whether the reply is finished and turns it back into plain text, so the client never sees the function call. Only the model output is wrapped: the client's user messages, system prompt and history are left as written, and only a delivery-format note is appended to the system instruction; after a fallback, continuation rounds drop final. Requests with function declarations, Google built-in tools (including -online), structured output, tool_choice=none, function calls in the history or a trailing model turn, and models with official continuation are not wrapped (they use the end marker where it applies). When the model does not cooperate (for example stops after one chunk) the request falls back to the end marker, and a model that stops after one chunk 3 times in a row is not wrapped for 30 minutes. When off, full- always uses the end marker [[END]] with one check round when it is missing. Same as FULL_OUTPUT_WRAP.",
+  'settings.invalidAntiTruncationMaxRounds':
+    'Rescue rounds per request must be an integer from 0 to 8',
   'settings.activeValue': 'Active',
   'settings.pendingService': 'Saved values apply the next time the generation service starts',
   'settings.pendingManagement':
@@ -2623,7 +2858,8 @@ const en: Record<TranslationKey, string> = {
   'playground.system': 'System instruction',
   'playground.prompt': 'User message',
   'playground.stream': 'Stream response',
-  'playground.ultraHelp': 'Requests go through the /ultra prefix and are served only by Ultra-pool accounts',
+  'playground.ultraHelp':
+    'Requests go through the /ultra prefix and are served only by Ultra-pool accounts',
   'playground.ultraNoModels': 'No models known for Ultra-pool accounts yet; showing all models',
   'playground.pool': 'Pool',
   'playground.poolNormal': 'Default',
@@ -2670,7 +2906,8 @@ const en: Record<TranslationKey, string> = {
   'playground.retryAfter': 'Retry in about {seconds}s',
   'playground.retry': 'Retry',
   'playground.streamIncomplete': 'The response stream ended before the protocol completion event',
-  'playground.streamInterrupted': 'The connection was interrupted before the response finished: {reason}',
+  'playground.streamInterrupted':
+    'The connection was interrupted before the response finished: {reason}',
   'playground.emptyThinkingOnly': 'Reasoning only, no reply text (finish reason {reason})',
   'playground.emptyReply': 'The model returned no reply text (finish reason {reason})',
   'playground.finishUnknown': 'unknown',
@@ -2787,7 +3024,8 @@ const en: Record<TranslationKey, string> = {
   'studioKey.collapse': 'Collapse',
   'studioKey.help':
     'Opens the AI Studio API Keys page in the background with the account\'s saved sign-in and reads the key from the responses of the page\'s own requests, accepting only a key that matches a row of the page\'s key list (the page\'s own public key is never accepted; when the list only shows masked keys, that row\'s details are opened to read the full key); when the page has no key, it clicks the page\'s own "Create API key" to create one (if the account has no Google Cloud project yet, it first creates one through the page; at most one project and one key per run). Accounts are processed one at a time with {delay}s between them (STUDIO_KEY_DELAY in Settings); the account takes no new requests while it is processed. Signed-out, disabled and organization-disabled accounts are skipped; accounts paused for account verification (403) are processed as usual and stay paused afterwards. Only the last 4 characters are listed; the full key is read only when you click Copy. A key shared with other accounts, the public key of the page recognized by the browser, and a key saved by an older version without being checked are invalid: they are listed under "Failed", cannot be copied or exported, and "Get all" fetches them again. Keys without a project number can be completed with "Fill project info" (read-only: never creates a key or project); failed and skipped records can be deleted (they only disappear from the list; the account\'s key is not deleted, but an invalid key is not taken as the account\'s and goes with its record).',
-  'studioKey.empty': 'No records yet. Click "Get key" on an account row, or select accounts and get keys in bulk.',
+  'studioKey.empty':
+    'No records yet. Click "Get key" on an account row, or select accounts and get keys in bulk.',
   'studioKey.account': 'Account',
   'studioKey.key': 'Key',
   'studioKey.projectName': 'Project name',
@@ -2806,7 +3044,8 @@ const en: Record<TranslationKey, string> = {
   'studioKey.fetchAll': 'Get all',
   'studioKey.fetchAllConfirm':
     'Queue every account that has no key yet (including invalid keys)? They are processed one by one, {delay} seconds apart; an account without a key gets one created (and a project first if it has none). You can click "Stop" at any time; clicking "Get all" again only fills in the missing ones.',
-  'studioKey.queuedAll': 'Started: every account without a key is fetched one by one; see the queue above',
+  'studioKey.queuedAll':
+    'Started: every account without a key is fetched one by one; see the queue above',
   'studioKey.allDone': 'Every account already has a key; nothing to fetch',
   'studioKey.stop': 'Stop',
   'studioKey.stopped': 'Stopped: queued accounts were cleared; the one in progress will finish',
@@ -2864,7 +3103,8 @@ const en: Record<TranslationKey, string> = {
   'studioKey.fillProjectsAction': 'Fill project info',
   'studioKey.fillProjectsConfirm':
     'Fill in the project name and number for {count} key(s) without a project number? The AI Studio API Keys page is opened read-only, the saved key is found and its project is read (opening that key\'s details and closing them again if needed); nothing is ever created, neither keys nor projects. If the saved key is not on the page, the record is marked failed and the key is kept. Accounts are processed one by one, {delay} seconds apart; you can click "Stop" at any time.',
-  'studioKey.fillQueued': 'Started filling project info: {count} account(s), one by one; see the queue above',
+  'studioKey.fillQueued':
+    'Started filling project info: {count} account(s), one by one; see the queue above',
   'studioKey.fillNone': 'No key is missing a project number',
   'settings.studioKeyDelay': 'API key fetch interval (seconds)',
   'settings.studioKeyDelayHelp':
@@ -2972,7 +3212,8 @@ const en: Record<TranslationKey, string> = {
   'accounts.verifyModelClearRowHelp':
     'Clear the 403 record of this account and lift the pause on the model; if it is still unverified on the official site, the next request for the model returns 403 and pauses it again',
   'accounts.verifyModelRowCleared': 'Cleared the 403 record of {label}',
-  'accounts.orgDisabledTitle': 'Accounts that cannot use AI Studio (disabled by organization or restricted)',
+  'accounts.orgDisabledTitle':
+    'Accounts that cannot use AI Studio (disabled by organization or restricted)',
   'accounts.orgDisabledHint':
     '(the organization has turned AI Studio off, or Google restricted the account, it does not meet the age or eligibility requirements, or its Workspace has not enabled AI Studio; signing in again does not help. Scheduling has stopped: replace the account or wait until it is enabled again)',
   'accounts.orgDisabledHelp':
@@ -3075,7 +3316,8 @@ const en: Record<TranslationKey, string> = {
   'models.noMethodsHelp':
     'The upstream provides no callable methods for this model. It is not listed in the public API model list',
   'logs.compact': 'Compact',
-  'logs.compactHint': 'Hide worker startup steps and merge repeated messages within a minute into one row',
+  'logs.compactHint':
+    'Hide worker startup steps and merge repeated messages within a minute into one row',
   'logs.extraFilter': 'Extra pool only',
   'logs.extraFilterHelp':
     'Show only requests served by the extra pool and extra-pool runtime logs (membership, prewarming, takeovers, hand-backs, releases)',
@@ -3203,7 +3445,8 @@ const en: Record<TranslationKey, string> = {
     'PRO_POOL is set in neither .env nor the environment, so it is on by default: {count} Pro accounts only serve the /pro prefix and ULTRA_INCLUDE_PRO=true has no effect (before the upgrade they were in the Ultra partition and used the ULTRA_* capacity; {proAvailable} Pro accounts and {ultraAvailable} Ultra accounts available). PRO_WARM_WORKER_LIMIT/PRO_MAX_ACTIVE_WORKERS are {currentProWarm}/{currentProMax}; the suggestion is {proWarm}/{proMax}, the share of available Pro accounts (never below the defaults); ULTRA_WARM_WORKER_LIMIT/ULTRA_MAX_ACTIVE_WORKERS {currentWarm}/{currentMax} can drop by that share to {warm}/{max} (never below the defaults), and the normal partition stays as it is. Point clients that need Pro accounts at the /pro prefix; turn "Separate Pro pool" off to keep the behaviour from before the upgrade. Changing a Pro pool setting (the switch or either worker count) on the settings page and saving writes PRO_POOL to .env and this notice stops; saving other settings does not',
   'app.proPoolNoticeDismiss': 'Dismiss',
   'app.proPoolNoticeOpen': 'Open settings',
-  'app.authRecheckLine': 'Login recheck · {suspects} suspected · {recent} new login-required in 10 min · {bad} bad accounts',
+  'app.authRecheckLine':
+    'Login recheck · {suspects} suspected · {recent} new login-required in 10 min · {bad} bad accounts',
   'app.balancedTitle': 'Balanced',
   'app.balancedUltraTitle': 'Ultra balanced',
   'app.balancedProTitle': 'Pro balanced',
@@ -3269,14 +3512,16 @@ const en: Record<TranslationKey, string> = {
   'onboard.hint':
     'New folders in auth/ are imported within ~10s and queued; processing starts when the batch size is reached or the oldest account has waited 2 minutes. Verification launches a browser, ~10-30s per account. Existing accounts are left untouched on first use; accounts added from this page are not processed; re-uploaded accounts are processed again. When an existing account\'s auth file is re-uploaded (storage-state.json overwritten, or re-imported from Chrome), the account\'s old needs-login, 403, account-verification, single-model verification, organization disabled or restricted and suspected-logout states are cleared, its old browser is closed, it is re-authenticated (scheduled again as soon as it is loaded) and queued for one verification right away, and the result shows below as "After re-upload: …". Accounts in any of these states are processed even if the uploaded file is identical (e.g. re-uploaded as-is after clearing a 403 on the website); only healthy accounts with an unchanged file just get an "auth file unchanged" note. Manually disabled accounts only get the new auth and stay disabled; with verification off the file is only reloaded. Files re-uploaded while the service was stopped normally are handled the same way at startup. A bulk upload is loaded at most 40 accounts per scan; the rest count as "waiting to load". When re-uploading an identical file, do not preserve its original modification time (WinSCP "preserve timestamp", rsync -a, scp -p), or the rewrite cannot be seen; a re-export that only changes Google\'s rotating cookies is treated as another process\'s write-back. Both count as "not treated as re-uploads" (the log says so); in both cases click Verify on the account.',
   'onboard.reauth': 'incl. {count} re-uploaded',
-  'onboard.reauthTip': 'Existing accounts re-verified after their auth file was re-uploaded (included in pending and processing)',
-  'onboard.sourceReauthTip': 'Result of processing an existing account after its auth file was re-uploaded',
+  'onboard.reauthTip':
+    'Existing accounts re-verified after their auth file was re-uploaded (included in pending and processing)',
+  'onboard.sourceReauthTip':
+    'Result of processing an existing account after its auth file was re-uploaded',
   'onboard.loading': '{count} waiting to load',
   'onboard.loadingTip':
     'The directory scan has seen updated auth files for these accounts but has not loaded them yet: at most 40 are loaded per scan (about every 10 seconds) and accounts busy with requests are retried next scan; until then the account list still shows the old state, and they join the verification queue once loaded',
   'onboard.notReuploaded': 'Not treated as re-uploads: {count}',
   'onboard.notReuploadedTip':
-    'Accounts needing login, hitting 403 or in other failed states got an auth file that was taken for this service\'s own copy (the upload kept the original modification time) or for a write-back by another process sharing the account folder (only Google\'s rotating cookies or the AI Studio localStorage differ), so the old states were not cleared and nothing was re-authenticated (number of times in this run; the log lists each account). If it was your re-upload, click Verify on the account (passing clears the 403 records and cooldowns), or upload again without preserving timestamps, or touch the file after uploading',
+    "Accounts needing login, hitting 403 or in other failed states got an auth file that was taken for this service's own copy (the upload kept the original modification time) or for a write-back by another process sharing the account folder (only Google's rotating cookies or the AI Studio localStorage differ), so the old states were not cleared and nothing was re-authenticated (number of times in this run; the log lists each account). If it was your re-upload, click Verify on the account (passing clears the 403 records and cooldowns), or upload again without preserving timestamps, or touch the file after uploading",
   'onboard.unchanged': 'Auth file unchanged: {count}',
   'onboard.unchangedTip':
     'Healthy (or merely manually disabled) accounts got an auth file identical to their current login, so nothing was re-authenticated (number of times in this run; the log lists each account). Accounts needing login, hitting 403 or in other failed states are not counted here and are processed as re-uploads',
@@ -3286,7 +3531,7 @@ const en: Record<TranslationKey, string> = {
   'onboard.sourceReauth': 'Re-upload',
   'onboard.reauthAfter': 'After re-upload: {outcome}',
   'onboard.reauthOutcomesTip':
-    'Result of each account\'s latest auth file re-upload: Restored means verified and scheduled again; accounts that hit a 403 within 24 hours after verifying are changed to Still needs verification (account verification) or Still 403',
+    "Result of each account's latest auth file re-upload: Restored means verified and scheduled again; accounts that hit a 403 within 24 hours after verifying are changed to Still needs verification (account verification) or Still 403",
   'onboard.reauthOutcome.restored': 'Restored',
   'onboard.reauthOutcome.auth_required': 'Still needs login',
   'onboard.reauthOutcome.verify_required': 'Still needs verification',
@@ -3357,11 +3602,12 @@ const en: Record<TranslationKey, string> = {
   'accounts.tierFilterFree': 'Tier: Free',
   'accounts.tierFilterUnknown': 'Tier: not read yet',
   'accounts.tierUnknown': 'Not read',
-  'accounts.tierUnknownHelp': 'The tier has not been read from AI Studio yet; the account counts as Free in the normal pool for now',
+  'accounts.tierUnknownHelp':
+    'The tier has not been read from AI Studio yet; the account counts as Free in the normal pool for now',
   'settings.helpExpand': 'Show more',
   'settings.helpCollapse': 'Show less',
   'settings.liveHint':
-    'Worker counts, concurrency, requests per minute per account, routing strategy, timeouts, upstream channels, temporary chat, the IP pool, the API key and the like apply immediately; the account directory, default proxy and WAA backend need a generation service restart; the listen address needs a restart of the management process.',
+    'Worker counts, concurrency, requests per minute per account, routing strategy, timeouts, upstream channels, temporary chat, the IP pool, automatic continuation and anti-truncation, the API key and the like apply immediately; the account directory, default proxy and WAA backend need a generation service restart; the listen address needs a restart of the management process.',
   'logs.categoryAll': 'All',
   'logs.categoryRequest': 'Requests',
   'logs.categoryAccount': 'Accounts',
@@ -3402,12 +3648,14 @@ const en: Record<TranslationKey, string> = {
   'settings.invalidOverloadPause':
     'Model overload pause must be 0 (never brake) or a duration from 5s to 5m, such as 15s',
   'settings.invalidQuotaProbeLimit': 'Quota probes at a time must be an integer from 0 (off) to 4',
-  'settings.invalidTierRuleModels': '{field} cannot contain names starting with long-; write the base model ID',
+  'settings.invalidTierRuleModels':
+    '{field} cannot contain names starting with long- or full-; write the base model ID',
   'settings.invalidUltraPrimaryQueueWait':
     'Ultra primary model queue limit must be 0 (never queue) or a duration not longer than the request timeout, such as 10s',
   'settings.invalidListen': 'Listen address must be host:port',
   'settings.invalidMaxWorkers': 'Peak worker limit cannot be lower than the resident worker count',
-  'settings.invalidWarmConcurrency': 'Warm-up concurrency must be between 1 and the resident worker count',
+  'settings.invalidWarmConcurrency':
+    'Warm-up concurrency must be between 1 and the resident worker count',
   'settings.invalidUltraWarmWorkers': 'Ultra resident workers must be 0 or a positive integer',
   'settings.invalidUltraMaxWorkers':
     'Ultra active worker limit must be a positive integer and cannot be lower than the Ultra resident worker count',
@@ -3418,7 +3666,8 @@ const en: Record<TranslationKey, string> = {
   'settings.downgradeGuardHelp':
     'For the models listed below, check before any reply text reaches the client whether the upstream switched the request to another model (for example 3.1 Pro to 3.1 Flash-Lite), using output speed and the model the upstream reports. Downgraded requests get an HTTP 400 in the official format of each protocol, and the downgraded text is never sent. Other models are unaffected.',
   'settings.downgradeModels': 'Guarded models',
-  'settings.downgradeModelsHelp': 'Comma-separated model IDs; aliases such as -nothinking and -128 map to these models automatically.',
+  'settings.downgradeModelsHelp':
+    'Comma-separated model IDs; aliases such as -nothinking and -128 map to these models automatically.',
   'settings.downgradeSpeed': 'Downgrade speed threshold (tok/s)',
   'settings.downgradeMinTokens': 'Reply tokens needed',
   'settings.downgradeMinWindow': 'Minimum window (ms)',
@@ -3443,13 +3692,16 @@ const en: Record<TranslationKey, string> = {
   'settings.downgradeMaxHold': 'Maximum delay (ms)',
   'settings.downgradeMaxHoldHelp':
     'The default 0 holds until the verdict or for 50 seconds: thinking is held, a downgrade judged within 50 seconds gets an HTTP 400, and the first token arrives only after the whole thinking phase; without a verdict after 50 seconds the 200 response starts with heartbeats, and a later downgrade verdict is reported as an error event in the stream. With a positive value (for example 3000), content is held at most this long: if there is no verdict in time, the 200 response starts and the held thinking is sent while the reply text stays held, and a later downgrade verdict can only be reported as an error event in the stream. Reply text held this long without a verdict is released, then rechecked at the end and counted as a miss if it was downgraded.',
-  'settings.invalidDowngradeModels': 'Enter at least one guarded model when the downgrade check is on',
+  'settings.invalidDowngradeModels':
+    'Enter at least one guarded model when the downgrade check is on',
   'settings.invalidDowngradeFuzzy': 'The uncertain range low value cannot exceed the high value',
   'accounts.autoImportHint':
     'Account folders placed in auth/ are imported within about 10 seconds; deleted folders are removed; accounts needing login reload automatically when their credential file is replaced.',
   'usage.title': 'Usage',
-  'usage.description': 'Counts, outcomes, tokens and latency of public API requests that passed the API key check; token counting requests are not recorded, records are kept for 90 days',
-  'usage.unavailable': 'The usage ledger is not available: it failed to open at startup, see the service log for the reason',
+  'usage.description':
+    'Counts, outcomes, tokens and latency of public API requests that passed the API key check; token counting requests are not recorded, records are kept for 90 days',
+  'usage.unavailable':
+    'The usage ledger is not available: it failed to open at startup, see the service log for the reason',
   'usage.panelLoading': 'Loading the usage page',
   'usage.panelFailed': 'The usage page failed to load. Reload the browser and try again',
   'usage.range': 'Time range',
@@ -3496,14 +3748,16 @@ const en: Record<TranslationKey, string> = {
   'usage.fixedRange': 'Fixed range; no auto refresh',
   'usage.latest': 'Latest request: {time}',
   'usage.latestNone': 'No requests recorded yet',
-  'usage.latestHelp': 'Completion time of the newest request in the ledger, regardless of range and filters',
+  'usage.latestHelp':
+    'Completion time of the newest request in the ledger, regardless of range and filters',
   'usage.justNow': 'just now',
   'usage.secondsAgo': '{n}s ago',
   'usage.minutesAgo': '{n} min ago',
   'usage.hoursAgo': '{n} h ago',
   'usage.daysAgo': '{n} d ago',
   'usage.requests': 'Requests',
-  'usage.requestsHelp': 'Public API requests finished in the range; succeeded includes tool calls, output limits and upstream stops',
+  'usage.requestsHelp':
+    'Public API requests finished in the range; succeeded includes tool calls, output limits and upstream stops',
   'usage.succeeded': 'Succeeded',
   'usage.failed': 'Failed',
   'usage.canceled': 'Canceled',
@@ -3511,9 +3765,11 @@ const en: Record<TranslationKey, string> = {
   'usage.otherErrors': 'Other errors',
   'usage.overloadPaused': 'Overload brake',
   'usage.successRate': 'Success rate',
-  'usage.successRateHelp': 'Succeeded ÷ (requests − client cancellations). Tool calls, output limits and upstream stops count as succeeded',
+  'usage.successRateHelp':
+    'Succeeded ÷ (requests − client cancellations). Tool calls, output limits and upstream stops count as succeeded',
   'usage.quality': 'Downgrade rejections',
-  'usage.qualityHelp': 'Requests rejected as downgraded ÷ requests checked by the downgrade guard; the duplicate rate is replies identical to another reply within 2 hours ÷ replies of at least 50 tokens',
+  'usage.qualityHelp':
+    'Requests rejected as downgraded ÷ requests checked by the downgrade guard; the duplicate rate is replies identical to another reply within 2 hours ÷ replies of at least 50 tokens',
   'usage.downgradeRejected': 'Rejected / checked',
   'usage.duplicateReplies': 'Duplicate replies',
   'usage.tokens': 'Tokens',
@@ -3521,12 +3777,14 @@ const en: Record<TranslationKey, string> = {
   'usage.reasoning': 'Reasoning',
   'usage.reply': 'Reply',
   'usage.throughput': 'Throughput',
-  'usage.throughputHelp': 'Averages divide requests or tokens in the range by its minutes; current values use the last {minutes} minutes',
+  'usage.throughputHelp':
+    'Averages divide requests or tokens in the range by its minutes; current values use the last {minutes} minutes',
   'usage.current': 'Current',
   'usage.duration': 'Latency',
   'usage.durationHelp': 'Time from arrival to the end of the response for succeeded requests',
   'usage.firstEvent': 'First event',
-  'usage.firstEventHelp': 'Time from arrival to the first upstream semantic event for succeeded requests',
+  'usage.firstEventHelp':
+    'Time from arrival to the first upstream semantic event for succeeded requests',
   'usage.average': 'Avg',
   'usage.queue': 'Queue',
   'usage.vsPrevious': 'Compared with the previous period {range}',
@@ -3663,7 +3921,8 @@ const en: Record<TranslationKey, string> = {
   'settings.proxyPoolModeStaticFixed': 'Static IPs (port range, one fixed port per account)',
   'settings.proxyPoolModeDynamic': 'Rotating IPs (session IDs, one fixed session per account)',
   'settings.proxyPoolURL': 'Proxy address',
-  'settings.proxyPoolURLHelpOff': 'The address is kept while off so the pool can be turned on again.',
+  'settings.proxyPoolURLHelpOff':
+    'The address is kept while off so the pool can be turned on again.',
   'settings.proxyPoolURLHelpStatic':
     'Enter the address of any port from your provider, for example http://user:pass@isp.decodo.com:10000; the port is replaced with each port of the range below (one IP per port). Same formats as the default proxy; saved in URL form.',
   'settings.proxyPoolURLHelpDynamic':
@@ -3721,13 +3980,16 @@ const en: Record<TranslationKey, string> = {
     'Now: {inUse} / {total} in use · {leases} leases · {cooling} cooling · {shared} shared',
   'settings.proxyPoolStatusDynamic':
     'Now: {inUse} sessions in use · {leases} leases · {rotations} session changes',
-  'settings.proxyPoolAffinity': 'This run: returned to the last port {hits} times, could not {misses} times',
+  'settings.proxyPoolAffinity':
+    'This run: returned to the last port {hits} times, could not {misses} times',
   'settings.proxyPoolUnpooled':
     '{count} running workers still use the default proxy (for example, they were running before the IP pool was turned on or before following the default proxy) and switch to the pool after they restart; to switch now, stop the service and start it again.',
-  'settings.proxyPoolStale': '{count} browsers still use exits from before the change and return them when they close.',
+  'settings.proxyPoolStale':
+    '{count} browsers still use exits from before the change and return them when they close.',
   'settings.proxyPoolExternal':
     '{count} ports are taken by account proxies, the default proxy, or another process, and are not assigned.',
-  'settings.proxyPoolOrphaned': '{count} browsers of deleted accounts failed to close and still hold exits.',
+  'settings.proxyPoolOrphaned':
+    '{count} browsers of deleted accounts failed to close and still hold exits.',
   'settings.proxyPoolRelayLimit':
     'The local proxy relay allows only {limit} connections, which many browsers can exhaust ("connection limit reached"): raise ulimit -n to 65536 or more and restart the program.',
   'settings.proxyPoolPinned':
@@ -3763,7 +4025,8 @@ const en: Record<TranslationKey, string> = {
   'accounts.proxyPoolBackground': 'background',
   'accounts.proxyPoolActiveHelp':
     'A browser of this account holds this exit (with static IPs the port is its own); background requests use the same exit',
-  'accounts.proxyPoolLoginHelp': 'This account is logging in or being verified; the browser uses this exit',
+  'accounts.proxyPoolLoginHelp':
+    'This account is logging in or being verified; the browser uses this exit',
   'accounts.proxyPoolBackgroundHelp':
     'No browser is running: background requests (catalog sync, rechecks, renewal) use this exit for now, and a new one is assigned when a worker starts (the last port when possible)',
   'accounts.proxyPoolUnpooled': 'Default proxy (switches to the IP pool after the worker restarts)',
@@ -3872,14 +4135,16 @@ const en: Record<TranslationKey, string> = {
     'Stopped at {time} (a new IP that accounts were moved to went bad again within 30 minutes, which looks like a provider-wide problem; {count} went bad within 30 minutes, limit {limit}). Wait for the provider to recover or change the IP of paused ports one by one; ports already replaced are not moved back. When done, click "Resume automatic IP replacement".',
   'settings.proxyPoolAutoHaltedDetailAccounts':
     'Stopped at {time} (the IPs of more than half of the accounts went bad within 30 minutes, which looks like a provider-wide problem; {count} went bad within 30 minutes, limit {limit}). Wait for the provider to recover or change the IP of paused ports one by one; ports already replaced are not moved back. When done, click "Resume automatic IP replacement".',
-  'settings.proxyPoolAutoHaltedSkipped': '{skipped} more went bad since then and are paused as well.',
+  'settings.proxyPoolAutoHaltedSkipped':
+    '{skipped} more went bad since then and are paused as well.',
   'settings.proxyPoolAutoHaltedDetailDynamic':
     'Stopped at {time} ({count} sessions failed within 30 minutes, limit {limit}). Change sessions below one by one; sessions already changed are not reverted. When done, click "Resume automatic session changes".',
   'settings.proxyPoolAutoHaltedDetailDynamicChain':
     'Stopped at {time} (a new session failed again within 30 minutes, which looks like a provider-wide problem; {count} sessions failed within 30 minutes, limit {limit}). Wait for the provider to recover or change sessions below one by one; sessions already changed are not reverted. When done, click "Resume automatic session changes".',
   'settings.proxyPoolAutoHaltedDetailDynamicAccounts':
     'Stopped at {time} (the sessions of more than half of the accounts failed within 30 minutes, which looks like a provider-wide problem; {count} sessions failed within 30 minutes, limit {limit}). Wait for the provider to recover or change sessions below one by one; sessions already changed are not reverted. When done, click "Resume automatic session changes".',
-  'settings.proxyPoolAutoHaltedSkippedDynamic': '{skipped} more sessions failed since then and were not changed.',
+  'settings.proxyPoolAutoHaltedSkippedDynamic':
+    '{skipped} more sessions failed since then and were not changed.',
   'settings.proxyPoolAutoResume': 'Resume automatic IP replacement',
   'settings.proxyPoolAutoResumeDynamic': 'Resume automatic session changes',
   'settings.proxyPoolAutoResumeConfirm':
@@ -3910,7 +4175,8 @@ const en: Record<TranslationKey, string> = {
     'Too many bad IPs: automatic IP replacement stopped, please handle them',
   'app.proxyPoolAutoHaltedDynamic':
     'Too many bad sessions: automatic session changes stopped, please handle them',
-  'app.proxyPoolAutoHaltedDetail': 'Stopped at {time}: {count} went bad within 30 minutes (limit {limit})',
+  'app.proxyPoolAutoHaltedDetail':
+    'Stopped at {time}: {count} went bad within 30 minutes (limit {limit})',
   'app.proxyPoolAutoHaltedDetailHalf':
     'Stopped at {time}: {count} went bad within 30 minutes, replacing more would leave fewer than half of the ports usable',
   'app.proxyPoolAutoHaltedDetailChain':
@@ -4278,7 +4544,7 @@ const en: Record<TranslationKey, string> = {
   'family.color': 'Color',
   'family.colorAuto': 'Back to auto',
   'family.colorAutoHint':
-    'Leave unselected to pick automatically (unused colors first, never the previous group\'s)',
+    "Leave unselected to pick automatically (unused colors first, never the previous group's)",
   'family.colorUsed': 'Used by {count} group(s)',
   'family.colorPrev': 'Same as the previous group',
   'family.colorNext': 'Same as the next group',
@@ -4342,7 +4608,7 @@ const en: Record<TranslationKey, string> = {
   'family.help.name':
     'A "# name" line right above a block names a newly created family (rename existing ones on their card).',
   'family.help.conflict':
-    'If the main email already has a family, its members are replaced; members of other families move over (an emptied family is dissolved); another family\'s main email cannot be a member.',
+    "If the main email already has a family, its members are replaced; members of other families move over (an emptied family is dissolved); another family's main email cannot be a member.",
   'family.help.limits':
     'Up to 20 emails per block; over 6 people is flagged (Google families allow 6); emails need not be in the account list (shown as Not in accounts).',
   'family.help.nameExample': 'Smith family',

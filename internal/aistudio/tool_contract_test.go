@@ -223,21 +223,21 @@ func TestFunctionDeclarationSchemaFallback(t *testing.T) {
 
 // TestBuildFunctionCallingConfig Build 通道按原生 functionCallingConfig 执行必须调用、指定函数与 strict
 func TestBuildFunctionCallingConfig(t *testing.T) {
-	if calling := buildFunctionCallingConfig(weatherTools("auto")); calling != nil {
+	if calling := buildFunctionCallingConfig(weatherTools("auto"), false); calling != nil {
 		t.Fatalf("auto 不应发送: %v", calling)
 	}
 	named := weatherTools("required")
 	named.ToolConfig.AllowedFunctionNames = []string{"get_weather"}
-	calling := buildFunctionCallingConfig(named)
+	calling := buildFunctionCallingConfig(named, false)
 	if calling["mode"] != "ANY" || len(calling["allowedFunctionNames"].([]string)) != 1 {
 		t.Fatalf("required: %v", calling)
 	}
 	strict := weatherTools("auto")
 	strict.Functions[1].Strict = true
-	if calling := buildFunctionCallingConfig(strict); calling["mode"] != "VALIDATED" {
+	if calling := buildFunctionCallingConfig(strict, false); calling["mode"] != "VALIDATED" {
 		t.Fatalf("strict: %v", calling)
 	}
-	if calling := buildFunctionCallingConfig(weatherTools("none")); calling != nil {
+	if calling := buildFunctionCallingConfig(weatherTools("none"), false); calling != nil {
 		t.Fatalf("none 不应发送: %v", calling)
 	}
 }

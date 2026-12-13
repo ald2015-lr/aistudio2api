@@ -113,15 +113,22 @@ func TestModelFallbackVerifyParkedNoRetryAfter(t *testing.T) {
 // 不写“立即返回 429 | 最早恢复=720h”（对外是 503）；交给 MODEL_FALLBACKS 时结尾照常；普通的全部冷却不变
 func TestPrimaryAllCoolingParkedMessage(t *testing.T) {
 	parked := &aistudio.AllCoolingError{ModelID: fallbackSource, Until: time.Now().Add(verifyRequiredPause), Parked: true}
-	if got := primaryAllCoolingMessage(parked, false); got != "Ultra 主用模型候选都在等人工验证账号（需要验证账号的暂停，不会自行恢复），立即返回 503" {
+	if got := primaryAllCoolingMessage(parked, quotaEndReturn); got != "Ultra 主用模型候选都在等人工验证账号（需要验证账号的暂停，不会自行恢复），立即返回 503" {
 		t.Fatalf("Parked 的日志 = %q", got)
 	}
-	if got := primaryAllCoolingMessage(parked, true); !strings.HasSuffix(got, "，"+modelFallbackEnding) || strings.Contains(got, "最早恢复") {
+	if got := primaryAllCoolingMessage(parked, quotaEndFallback); !strings.HasSuffix(got, "，"+modelFallbackEnding) || strings.Contains(got, "最早恢复") {
 		t.Fatalf("交给 MODEL_FALLBACKS 时 = %q", got)
 	}
 	cooling := &aistudio.AllCoolingError{ModelID: fallbackSource, Until: time.Now().Add(42 * time.Second)}
-	if got := primaryAllCoolingMessage(cooling, false); !strings.HasPrefix(got, "Ultra 主用模型候选全部冷却，立即返回 429 | 最早恢复=") {
+	if got := primaryAllCoolingMessage(cooling, quotaEndReturn); !strings.HasPrefix(got, "Ultra 主用模型候选全部冷却，立即返回 429 | 最早恢复=") {
 		t.Fatalf("普通的全部冷却 = %q", got)
+	}
+	// 带着续写状态（救援换号换不成）：请求不按这个错误返回，两种都写 resumeSwitchEnding
+	if got := primaryAllCoolingMessage(parked, quotaEndResume); got != "Ultra 主用模型候选都在等人工验证账号（需要验证账号的暂停，不会自行恢复），"+resumeSwitchEnding {
+		t.Fatalf("带着续写状态的 Parked = %q", got)
+	}
+	if got := primaryAllCoolingMessage(cooling, quotaEndResume); !strings.HasPrefix(got, "Ultra 主用模型候选全部冷却，"+resumeSwitchEnding+" | 最早恢复=") {
+		t.Fatalf("带着续写状态的全部冷却 = %q", got)
 	}
 }
 

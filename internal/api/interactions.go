@@ -65,6 +65,11 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	// 交互资源的 model 报告去掉后缀的目录模型名（见 responseModel）
 	model := responseModel(generate)
 	generate.Stream = request.Stream
+	if request.Stream {
+		// full- 流式请求退回边写边发（按 long- 抗截断）：这种格式等待期间只有 ": ping" 注释，中转会丢掉，整篇扣住时中转后面的连接一直
+		// 没有数据，容易被代理按读超时断开（docs/anti-truncation.md 1.2 第 4 条）。非流式照样一次性返回
+		streamFullOutputAsLong(&generate)
+	}
 	events, err := s.generate(r.Context(), generate)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -203,7 +208,7 @@ func interactionObject(id string, previousID string, model string, created strin
 // interactionStatus 将生成终态转换为交互资源状态：只有输出上限与内容拦截算提前终止，
 // 停止序列、malformed_function_call 等其他原因与其他协议一样按正常结束
 func interactionStatus(result generationResult) string {
-	switch openAIFinishReason(result.finishReason, false) {
+	switch openAIFinishReason(result.finishReason, result.promptBlocked, false) {
 	case "length", "content_filter":
 		return "incomplete"
 	}

@@ -9,6 +9,7 @@ import {
   useI18n,
 } from '@/i18n'
 import type { LogRow } from '@/logs'
+import { requestTruncationTags, truncationTagText, type TruncationTag } from '@/antiTruncation'
 import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{ row: LogRow }>()
@@ -23,6 +24,17 @@ const speed = computed(() => {
     return { value: usage.generation_tokens_per_second, help: t('logs.averageSpeedHelp') }
   }
   return { value: usage.average_tokens_per_second, help: t('logs.averageSpeedTotalHelp') }
+})
+
+// truncationTags 为“结束原因”旁的抗截断标签（续写、救不回、换号、工具包裹、中断、结尾形态等）：只按 request.finished 已有的字段显示，
+// 旧记录与旧版服务端没有这些字段时为空
+const truncationTags = computed(() => {
+  const separator = locale.value === 'zh-CN' ? '、' : ', '
+  return requestTruncationTags(request.value).map((tag: TruncationTag) => ({
+    text: truncationTagText(tag, tf, separator),
+    help: tag.help === undefined ? '' : tf(tag.help, tag.values),
+    tone: tag.tone,
+  }))
 })
 
 // number 按当前语言格式化统计数值
@@ -79,6 +91,20 @@ function number(value: number, digits = 0): string {
     <p v-else-if="request.state === 'blocked' || request.state === 'limited'" class="request-error">
       {{ request.finish_reason }}
     </p>
+    <div
+      v-if="truncationTags.length > 0"
+      class="truncation-tags"
+      data-testid="request-truncation-tags"
+    >
+      <span
+        v-for="(tag, index) in truncationTags"
+        :key="index"
+        v-tooltip="tag.help"
+        class="truncation-tag"
+        :class="`truncation-${tag.tone}`"
+        >{{ tag.text }}</span
+      >
+    </div>
     <details class="request-details">
       <summary>
         <UiIcon class="request-disclosure-icon" name="chevronRight" :size="12" />
@@ -207,6 +233,33 @@ function number(value: number, digits = 0): string {
 .request-metrics b {
   color: #d2dae3;
   font-weight: 500;
+}
+.truncation-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 6px;
+}
+/* 抗截断标签：续写或救回为绿色，没写完、中断与结尾形态为黄色，返回错误为红色，只是说明的为灰蓝色 */
+.truncation-tag {
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 18px;
+  overflow-wrap: anywhere;
+}
+.truncation-ok {
+  color: #56d4a0;
+}
+.truncation-warn {
+  color: #e3b341;
+}
+.truncation-bad {
+  color: #ff7b72;
+}
+.truncation-info {
+  color: #8fb8de;
 }
 .request-error {
   margin: 6px 0 0;

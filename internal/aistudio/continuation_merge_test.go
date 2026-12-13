@@ -14,8 +14,15 @@ import (
 
 // long- 自动续写与批次 B（原生续写、重新生成、同租约重发的准入、首事件计时、流尾错误）合并后的共用规则测试
 
-// longEndsWithUser 判断请求以补上的那条“接着写”用户消息结尾
+// longEndsWithUser 判断请求以补上的那条“接着写”用户消息结尾（续写轮用 ContinuationPrompt，加了结束标记时后面接一句）
 func longEndsWithUser(request GenerateRequest) bool {
+	count := len(request.Contents)
+	return count > 0 && request.Contents[count-1].Role == RoleUser && len(request.Contents[count-1].Parts) > 0 &&
+		request.Contents[count-1].Parts[0].Text == markedContinuationPrompt
+}
+
+// clientPrefillEndsWithUser 判断请求以客户端预填充补上的那条用户消息结尾（PrefillContinuationPrompt，普通请求的字节不变）
+func clientPrefillEndsWithUser(request GenerateRequest) bool {
 	count := len(request.Contents)
 	return count > 0 && request.Contents[count-1].Role == RoleUser && len(request.Contents[count-1].Parts) > 0 &&
 		request.Contents[count-1].Parts[0].Text == PrefillContinuationPrompt
@@ -79,7 +86,7 @@ func TestContinuationPrefillSharedWithClientPrefill(t *testing.T) {
 	}
 	// 之后同模型的普通客户端预填充请求：直接补用户消息，只发一次
 	summary, calls, _ = runLong(t, client, upstream, context.Background(), clientPrefillRequest(model.ID))
-	if len(calls) != 4 || summary.text != "疑是地上霜。" || !longEndsWithUser(calls[3].request) {
+	if len(calls) != 4 || summary.text != "疑是地上霜。" || !clientPrefillEndsWithUser(calls[3].request) {
 		t.Fatalf("记住拒绝后客户端预填充应直接补用户消息: 调用=%d 正文=%q 内容=%+v", len(calls), summary.text, calls[len(calls)-1].request.Contents)
 	}
 
@@ -100,7 +107,7 @@ func TestContinuationPrefillSharedWithClientPrefill(t *testing.T) {
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 {
 		t.Fatalf("调用=%d 正文=%q 错误=%v", len(calls), summary.text, summary.errs)
 	}
-	if !longEndsWithModel(calls[0].request) || !longEndsWithUser(calls[1].request) || !longEndsWithUser(calls[2].request) {
+	if !longEndsWithModel(calls[0].request) || !clientPrefillEndsWithUser(calls[1].request) || !longEndsWithUser(calls[2].request) {
 		t.Fatalf("第一轮被拒改回补用户消息后，续写轮也应直接补用户消息: %+v", calls[2].request.Contents)
 	}
 	if ends := roundEnds(progress); len(ends) != 2 || ends[0].Prefill != ContinuationPrefillPrompt {
@@ -171,7 +178,9 @@ func regenerationTestBudget(ctx context.Context) (context.Context, *Regeneration
 }
 
 // TestLongOutputRegenerationKeepsOfficialPlan 官网续写的第一轮还没交出任何事件就以函数调用格式错误结束时照常重新生成（换随机后缀）：
-// 重发的第一轮仍按续写计划编码（generation config field 46 为 1、省略根 field 11，末尾的 null 不发、根数组到 field 5 为止），之后照常续写；合并用量只含交出的这几轮
+// 重发的第一轮仍按续写计划编码（generation config field 46 为 1、省略根 field 11，末尾的 null 不发、根数组到 field 5 为止；没开工具的请求
+// 以工具类原因结束，抗截断范围内这次重新生成另在系统指令末尾加工具说明，根数组到 field 6），之后照常续写（官网续写的延长轮复制原请求，
+// 工具说明随之保留）；合并用量只含交出的这几轮
 // （被放弃那次的 777 不并进来），重新生成只占一次次数，续写轮数不占重新生成次数；被放弃那次不报告“第 1 轮结束”，
 // 进度只有交出的三轮（从重新生成的那次算起第 1 轮）
 func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
@@ -191,9 +200,16 @@ func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
 	}
 	for index, call := range calls[:2] {
 		config := wireConfig(t, call.body)
-		if len(config) != 46 || config[45] != float64(1) || len(call.body) != 5 {
+		if len(config) != 46 || config[45] != float64(1) || len(call.body) != 5+index {
 			t.Fatalf("第 %d 次发送（重新生成前后的第一轮）应按官网续写编码: config=%v body=%v", index+1, config, call.body)
 		}
+	}
+	hint := toolUnavailableHint + "\n" + toolUnavailableAnswerHint
+	if system := fmt.Sprint(calls[1].body[5]); !strings.Contains(system, hint) || calls[1].request.System != "" {
+		t.Fatalf("重新生成应在系统指令（只在线格式）末尾加工具说明: %s", system)
+	}
+	if fmt.Sprint(calls[2].body[5]) != fmt.Sprint(calls[1].body[5]) {
+		t.Fatalf("官网续写的延长轮应复制原请求（含工具说明）: %v", calls[2].body[5])
 	}
 	last := func(request GenerateRequest) string {
 		parts := request.Contents[len(request.Contents)-1].Parts
@@ -221,6 +237,7 @@ func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
 // 或没有内容但以其他原因结束时照常报告
 func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 	malformed := `[[[null,10,null,"Malformed function call"]],null,[5,0,5]]`
+	malformedResponse := `[[[null,19]],null,[5,0,5]]`
 	stop := longFinishFrame(1, "", 10, 5, 15)
 	for _, test := range []struct {
 		name    string
@@ -234,8 +251,13 @@ func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 		note   string
 	}{
 		{
-			name: "没有可换的输入不重新生成", streams: []string{longStream(malformed)},
-			calls: 1, finish: "malformed_function_call", note: "不因结束原因重新生成",
+			name: "没有可换的输入不重新生成", streams: []string{longStream(malformedResponse)},
+			calls: 1, finish: "malformed_response", note: "不因结束原因重新生成",
+		},
+		{
+			// 没开工具的请求以工具类原因结束：加工具说明后输入已经变了，没有随机后缀也重新生成 1 次；加了说明仍是工具类原因就不发第 2 次
+			name: "工具类原因加工具说明重新生成", streams: []string{longStream(malformed), longStream(malformed), longStream(longTextFrame("不应发出", false), stop)},
+			calls: 2, finish: "malformed_function_call", note: "已加工具说明重新生成后仍是 malformed_function_call，同因重复，不再重新生成",
 		},
 		{
 			name: "重新生成后按新结果报告", streams: []string{longStream(malformed), longStream(longTextFrame("正文", false), stop)}, variant: true,
@@ -246,12 +268,18 @@ func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 			variant: true, hide: true, calls: 2, ends: []string{"stop"}, finish: "stop", note: "同账号重新生成",
 		},
 		{
-			name: "已交出正文照常报告", streams: []string{longStream(longTextFrame("前半段", false), malformed)}, variant: true,
-			calls: 1, ends: []string{"malformed_function_call"}, finish: "malformed_function_call",
+			// 已交出正文后的异常结束（官网续写计划，第 6 步起中途断开改用模拟续写接着写，判定表第 22 行）：第一轮照常报告，之后是模拟续写的救援轮
+			name: "已交出正文照常报告", streams: []string{longStream(longTextFrame("前半段", false), malformed), longStream(longTextFrame("后半段", false), stop)},
+			variant: true, calls: 2, ends: []string{"malformed_function_call", "stop"}, finish: "stop",
 		},
 		{
-			name: "没有内容但不能重新生成照常报告", streams: []string{longStream(stop)}, variant: true,
-			calls: 1, ends: []string{"stop"}, finish: "stop",
+			// 抗截断范围内空回复也会重新生成（需要随机后缀）：没有可换的输入时不重新生成，与异常结束原因一样不报告
+			name: "空回复没有可换的输入不重新生成", streams: []string{longStream(stop)},
+			calls: 1, finish: "stop", note: "不因结束原因重新生成",
+		},
+		{
+			name: "空回复重新生成后按新结果报告", streams: []string{longStream(stop), longStream(longTextFrame("正文", false), stop)}, variant: true,
+			calls: 2, ends: []string{"stop"}, finish: "stop", note: "结束原因=空回复（stop 且没有任何输出）",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -270,9 +298,9 @@ func TestLongOutputFirstRoundRegenerableEnd(t *testing.T) {
 			}
 			ends := roundEnds(progress)
 			var finishes []string
-			for _, end := range ends {
-				if end.Next || end.Round != 1 {
-					t.Fatalf("只有一轮时不应续写: %+v", end)
+			for index, end := range ends {
+				if end.Next != (index < len(ends)-1) || end.Round != index+1 {
+					t.Fatalf("第 %d 条轮末进度不对（只有最后一轮不再续写）: %+v", index+1, end)
 				}
 				finishes = append(finishes, end.RoundFinish)
 			}
@@ -301,7 +329,8 @@ func TestLongOutputNoRegenerationAfterSecondRound(t *testing.T) {
 	request.Config.HideThinking = true
 	ctx, budget := regenerationTestBudget(context.Background())
 	summary, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, ctx, request)
-	if len(calls) != 2 || len(summary.finishes) != 1 || summary.finishes[0] != "malformed_function_call" || budget.Used() != 0 {
+	// 第二轮起以工具类原因结束、还没有正文：不重新生成、不续写（判定表第 7 行），按 max_tokens 体面结束、附真实原因
+	if len(calls) != 2 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" || budget.Used() != 0 {
 		t.Fatalf("调用=%d 结束=%v 重新生成=%d，期望第二轮之后不再重新生成", len(calls), summary.finishes, budget.Used())
 	}
 }
@@ -338,9 +367,9 @@ func TestLongOutputRoundsKeepFirstEventClock(t *testing.T) {
 	}
 }
 
-// TestContinuationTrailerError 同一个响应里既以终止原因 22 要求续写、流尾又是 google.rpc 错误时按错误处理、不再续写：第一轮与普通请求相同，
-// 已交出的正文之后以流尾错误（429）结束；第二轮起按这一轮失败体面结束（已输出内容完整返回、按 max_tokens 结束、带合并用量，
-// 失败原因为流尾错误，账号状态照常处理）；流尾状态码为 0 时照常续写
+// TestContinuationTrailerError 同一个响应里既以终止原因 22 要求续写、流尾又是 google.rpc 错误时按错误处理、不再官网续写：第一轮与普通请求相同，
+// 已交出的正文之后以流尾错误（429）结束；第二轮起流尾 429 按这一轮失败体面结束（已输出内容完整返回、按 max_tokens 结束、带合并用量，
+// 失败原因为流尾错误，账号状态照常处理），流尾 503（可续写）时下一轮改用模拟续写接着写（第 6 步）；流尾状态码为 0 时照常续写
 func TestContinuationTrailerError(t *testing.T) {
 	model, defaults := longArgonModel()
 	// 第一轮：22 + 续写 token，流尾 429
@@ -352,18 +381,27 @@ func TestContinuationTrailerError(t *testing.T) {
 	}
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
 	var rpcError *RPCError
-	if len(calls) != 1 || summary.text != "第一轮" || len(summary.errs) != 1 || !errors.As(summary.errs[0], &rpcError) ||
-		rpcError.StatusCode != http.StatusTooManyRequests || len(summary.finishes) != 0 {
+	// 已交出正文之后的流尾 429（第 7 步之前不换号，判定表第 14a 行）：不报错，按 max_tokens 体面结束，账号状态照流内错误处理
+	if len(calls) != 1 || summary.text != "第一轮" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
 		t.Fatalf("第一轮流尾错误：调用=%d 正文=%q 错误=%v 结束=%v", len(calls), summary.text, summary.errs, summary.finishes)
 	}
 	if len(roundEnds(progress)) != 0 {
 		t.Fatalf("第一轮流尾错误不应报告续写进度: %+v", progress)
 	}
-	// 第二轮：22 + 续写 token，流尾 503
+	firstFailed := false
+	for _, item := range progress {
+		firstFailed = firstFailed || item.Stage == ContinuationFailed && item.Round == 1 && errors.As(item.Err, &rpcError) &&
+			rpcError.StatusCode == http.StatusTooManyRequests
+	}
+	if !firstFailed {
+		t.Fatalf("第一轮流尾 429 应报告失败（生成服务据此写冷却）: %+v", progress)
+	}
+	// 第二轮：22 + 续写 token，流尾 429（第 7 步之前不换号，判定表第 14a 行）：按这一轮失败体面结束（已输出内容完整返回、按 max_tokens 结束、带合并用量，
+	// 失败原因为流尾错误，账号状态照常处理），不改用模拟续写；同样是官网续写中途断开，recovery 带 official_break（第 22 行）
 	upstream = &longUpstream{
 		streams: []string{
 			longStream(longTextFrame("第一轮", false), longFinishFrame(22, "tok-1", 10, 100, 110)),
-			regenStream(`[14,"The service is currently unavailable."]`, longTextFrame("第二轮", false), longFinishFrame(22, "tok-2", 20, 30, 50)),
+			regenStream(`[8,"Resource has been exhausted (e.g. check quota)."]`, longTextFrame("第二轮", false), longFinishFrame(22, "tok-2", 20, 30, 50)),
 			longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 		},
 	}
@@ -376,13 +414,34 @@ func TestContinuationTrailerError(t *testing.T) {
 	for _, item := range progress {
 		if item.Stage == ContinuationFailed {
 			failed++
-			if item.Round != 2 || item.Sending || !errors.As(item.Err, &rpcError) || rpcError.StatusCode != http.StatusServiceUnavailable {
+			if item.Round != 2 || item.Sending || !errors.As(item.Err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests {
 				t.Fatalf("第二轮失败进度 = %+v", item)
 			}
 		}
 	}
 	if failed != 1 {
 		t.Fatalf("应报告一次第二轮失败: %+v", progress)
+	}
+	if result := rescueResult(progress); result.Recovery != "partial:extend,4xx;official_break" {
+		t.Fatalf("第二轮流尾 429 的结果 = %+v", result)
+	}
+	// 第二轮：22 + 续写 token，流尾 503（可续写的中断，判定表第 10、22 行）：第三轮改用模拟续写接着写（不带续写 token、恢复根 field 11），不报告失败
+	upstream = &longUpstream{
+		streams: []string{
+			longStream(longTextFrame("第一轮", false), longFinishFrame(22, "tok-1", 10, 100, 110)),
+			regenStream(`[14,"The service is currently unavailable."]`, longTextFrame("第二轮", false), longFinishFrame(22, "tok-2", 20, 30, 50)),
+			longStream(longTextFrame("第三轮", false), longFinishFrame(1, "", 10, 5, 15)),
+		},
+	}
+	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
+	if len(calls) != 3 || summary.text != "第一轮第二轮第三轮" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" ||
+		len(calls[2].body) != 11 || calls[2].body[10] != float64(1) || len(wireConfig(t, calls[2].body)) >= 46 {
+		t.Fatalf("第二轮流尾 503 后改用模拟续写：调用=%d 正文=%q 结束=%v 第三轮=%v", len(calls), summary.text, summary.finishes, calls[len(calls)-1].body)
+	}
+	for _, item := range progress {
+		if item.Stage == ContinuationFailed {
+			t.Fatalf("改用模拟续写救回时不应报告失败: %+v", item)
+		}
 	}
 	// 流尾状态码为 0：照常续写
 	upstream = &longUpstream{
@@ -408,7 +467,7 @@ func TestResendAdmissionSharedByRegenerationAndContinuation(t *testing.T) {
 	leaseA.RecordGenerationSent()
 	leaseB.RecordGenerationSent()
 	// A 为续写的下一轮预占：自己的预占不挡自己
-	leaseA.ReserveContinuation()
+	leaseA.ReserveContinuation(true)
 	if admission := leaseA.continuationAdmission(indexTestModel, time.Now()); admission.wait != 0 {
 		t.Fatalf("续写自己的预占不应挡住自己: %+v", admission)
 	}
@@ -418,7 +477,7 @@ func TestResendAdmissionSharedByRegenerationAndContinuation(t *testing.T) {
 	}
 	// A 发出后再为下一轮预占：窗口已满，等待的说明与重新生成不准入的说明写法相同；同一租约再要重新生成时不重复预占
 	leaseA.RecordGenerationSent()
-	leaseA.ReserveContinuation()
+	leaseA.ReserveContinuation(true)
 	admission := leaseA.continuationAdmission(indexTestModel, time.Now())
 	if admission.wait <= 0 || admission.reason != ContinuationWaitRate || admission.detail != "每分钟名额 3/3（已发出 3、预占 0，ACCOUNT_RPM_LIMIT）" {
 		t.Fatalf("续写等待 = %+v", admission)
@@ -455,7 +514,7 @@ func TestResendAdmissionSharedEgress(t *testing.T) {
 	if denied != "出口 "+EgressLabel("")+"（普通通道）限速 6 次/分钟，令牌未到" || tat() != before {
 		t.Fatalf("重新生成不准入时不应消耗令牌：%q tat %d → %d", denied, before, tat())
 	}
-	lease.ReserveContinuation()
+	lease.ReserveContinuation(true)
 	charged := tat()
 	admission := lease.continuationAdmission(indexTestModel, time.Now())
 	if charged <= before || admission.wait <= 0 || admission.reason != ContinuationWaitEgress || admission.detail != denied {

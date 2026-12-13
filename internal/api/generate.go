@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -60,6 +61,20 @@ type generationResult struct {
 	stopSequence  string
 	providerModel string
 	finished      bool
+	// providerReason 为结束事件带的真实原因（aistudio.Event.ProviderReason）：只在抗截断救不回、按 max_tokens 体面结束时有，
+	// 各格式写进 provider_finish_reason（Gemini 写 finishMessage），见 docs/anti-truncation.md 3.15
+	providerReason string
+	// promptBlocked 为结束事件带 aistudio.Event.PromptBlocked（long- 救援轮的请求被拦截，结束原因为 prompt_<原因>），见 promptBlockedReason
+	promptBlocked bool
+	// groundingBase 为之前各轮合并后的搜索来源，roundGrounding 为 groundingRound 这一轮最后一份来源：long- 续写的来源事件带轮次
+	// （aistudio.Event.Round），下标只指向这个事件自己的 Chunks，非流式按轮次合并成 grounding（见 mergeRoundGrounding）。普通请求与只有
+	// 一轮的请求只有第 0 轮，grounding 与原先一样是最后一份
+	groundingBase  *aistudio.GroundingMetadata
+	roundGrounding *aistudio.GroundingMetadata
+	groundingRound int
+	// multiRoundSources 为出现过第 1 轮起的来源或引用事件（long- 续写合并了多轮）：citations 去掉完全相同的重复项（普通请求与只有一轮的
+	// 请求照原先逐事件追加，不去重）
+	multiRoundSources bool
 }
 
 func (result *generationResult) apply(event aistudio.Event) error {
@@ -96,12 +111,12 @@ func (result *generationResult) apply(event aistudio.Event) error {
 	case aistudio.EventGrounding:
 		if event.Grounding != nil {
 			grounding := *event.Grounding
-			result.grounding = &grounding
-			result.citations = append(result.citations, groundingCitations(grounding)...)
+			result.addGrounding(event.Round, grounding)
+			result.addCitations(event.Round, groundingCitations(grounding))
 		}
 	case aistudio.EventCitation:
 		if event.Citation != nil {
-			result.citations = append(result.citations, *event.Citation)
+			result.addCitations(event.Round, []aistudio.Citation{*event.Citation})
 		}
 	case aistudio.EventMedia:
 		if event.Media != nil {
@@ -126,11 +141,88 @@ func (result *generationResult) apply(event aistudio.Event) error {
 		}
 	case aistudio.EventFinish:
 		result.finishReason = event.FinishReason
+		result.providerReason = event.ProviderReason
+		result.promptBlocked = event.PromptBlocked
 		result.stopSequence = event.StopSequence
 		result.finished = true
 	}
 	result.events = append(result.events, event)
 	return nil
+}
+
+// addGrounding 记下第 round 轮的一份搜索来源（docs/anti-truncation.md 3.10.3）：同一轮里取最后一份（与原先相同），换到新的一轮时先把上一轮
+// 的最后一份并入之前各轮的合并结果；grounding 为之前各轮与这一轮合并后的结果（只有一轮时就是这一份）
+func (result *generationResult) addGrounding(round int, grounding aistudio.GroundingMetadata) {
+	if result.roundGrounding != nil && round != result.groundingRound {
+		merged := mergeRoundGrounding(result.groundingBase, *result.roundGrounding)
+		result.groundingBase = &merged
+	}
+	current := grounding
+	result.roundGrounding, result.groundingRound = &current, round
+	merged := mergeRoundGrounding(result.groundingBase, grounding)
+	result.grounding = &merged
+}
+
+// addCitations 追加引用：出现第 1 轮起的来源或引用事件之后（合并了多轮）去掉完全相同的重复项，之前已追加的也一并去重；普通请求与只有一轮的
+// 请求逐事件追加（不去重：对所有请求去重会改变普通 -online 请求的输出）
+func (result *generationResult) addCitations(round int, citations []aistudio.Citation) {
+	if round > 0 && !result.multiRoundSources {
+		result.multiRoundSources = true
+		unique := result.citations[:0:0]
+		for _, citation := range result.citations {
+			if !slices.Contains(unique, citation) {
+				unique = append(unique, citation)
+			}
+		}
+		result.citations = unique
+	}
+	for _, citation := range citations {
+		if result.multiRoundSources && slices.Contains(result.citations, citation) {
+			continue
+		}
+		result.citations = append(result.citations, citation)
+	}
+}
+
+// mergeRoundGrounding 把后一轮的搜索来源并入之前各轮的合并结果（base 为 nil 时原样返回 next）：Chunks 依次追加，后一轮的 ChunkIndices
+// 加上之前各轮的 Chunks 数（片段位置在续写循环里已换算到合并后的正文），WebSearchQueries 去重，SearchEntryPoint、MapsWidgetContextToken 与
+// 动态检索分数取后一轮的（后一轮没有时保留之前的）
+func mergeRoundGrounding(base *aistudio.GroundingMetadata, next aistudio.GroundingMetadata) aistudio.GroundingMetadata {
+	if base == nil {
+		return next
+	}
+	merged := aistudio.GroundingMetadata{
+		SearchEntryPoint: base.SearchEntryPoint, DynamicRetrievalScore: base.DynamicRetrievalScore, MapsWidgetContextToken: base.MapsWidgetContextToken,
+	}
+	if next.SearchEntryPoint != nil {
+		merged.SearchEntryPoint = next.SearchEntryPoint
+	}
+	if next.DynamicRetrievalScore != nil {
+		merged.DynamicRetrievalScore = next.DynamicRetrievalScore
+	}
+	if next.MapsWidgetContextToken != "" {
+		merged.MapsWidgetContextToken = next.MapsWidgetContextToken
+	}
+	merged.Chunks = append(slices.Clone(base.Chunks), next.Chunks...)
+	offset := len(base.Chunks)
+	merged.Supports = slices.Clone(base.Supports)
+	for _, support := range next.Supports {
+		indices := make([]int, len(support.ChunkIndices))
+		for index, value := range support.ChunkIndices {
+			indices[index] = value + offset
+		}
+		if support.ChunkIndices == nil {
+			indices = nil
+		}
+		support.ChunkIndices = indices
+		merged.Supports = append(merged.Supports, support)
+	}
+	for _, query := range append(slices.Clone(base.WebSearchQueries), next.WebSearchQueries...) {
+		if !slices.Contains(merged.WebSearchQueries, query) {
+			merged.WebSearchQueries = append(merged.WebSearchQueries, query)
+		}
+	}
+	return merged
 }
 
 // StreamStartWaitProvider 由生成服务实现：返回模型在写出流式响应头前至少要等首个事件多久（主用模型为排队上限加余量），
@@ -435,17 +527,39 @@ func providerFinishReason(reason string) string {
 	}
 }
 
-// finishFiltered 判断结束原因是否为内容拦截（安全、版权背诵、屏蔽词、违禁内容、个人敏感信息、图片安全）。
-// 其他非标准原因（malformed_function_call、unexpected_tool_call、other、unspecified、provider_N 等）不是拒答：
-// 原先一律映射为 content_filter / refusal，Claude Code 会显示违反使用政策，Codex 会把回复当作不完整重试
-func finishFiltered(reason string) bool {
+// finishProviderReason 返回写进 provider_finish_reason 的原因：抗截断救不回、按 max_tokens 体面结束时为结束事件带的真实原因
+// （interrupted、other、unspecified、malformed_function_call、unexpected_tool_call、malformed_response、too_many_tool_calls、
+// missing_thought_signature、policy_frame，docs/anti-truncation.md 3.15），让客户端与中转分得出“写到上限”与“没写完”；
+// 其他结束照旧按结束原因（标准原因为空），普通请求的输出不变
+func (result *generationResult) finishProviderReason() string {
+	if reason := strings.ToLower(strings.TrimSpace(result.providerReason)); reason != "" {
+		return reason
+	}
+	return providerFinishReason(result.finishReason)
+}
+
+// promptBlockedReason 返回 long- 救援轮的请求被 promptFeedback 拦截时的拦截原因（抗截断判定表第 17 行：结束原因为 prompt_<原因>，去掉标记）。
+// 只认结束事件带 PromptBlocked 的（promptBlocked）：上游把结束原因写成 PROMPT_<X> 这类表外名称时，解码器保留的 prompt_<x> 与这个标记
+// 同形，那是未知的非标准原因，照旧按 stop 加 provider_finish_reason 写出（Gemini 为 OTHER），普通请求的输出不变
+func promptBlockedReason(reason string, promptBlocked bool) (string, bool) {
+	if !promptBlocked {
+		return "", false
+	}
+	return strings.CutPrefix(strings.ToLower(strings.TrimSpace(reason)), "prompt_")
+}
+
+// finishFiltered 判断结束原因是否为内容拦截（安全、版权背诵、屏蔽词、违禁内容、个人敏感信息、图片安全；long- 救援轮的请求被
+// promptFeedback 拦截时的 prompt_<原因>，见 promptBlockedReason）。其他非标准原因（malformed_function_call、unexpected_tool_call、other、
+// unspecified、provider_N 等）不是拒答：原先一律映射为 content_filter / refusal，Claude Code 会显示违反使用政策，Codex 会把回复当作不完整重试
+func finishFiltered(reason string, promptBlocked bool) bool {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "safety", "recitation", "blocklist", "prohibited_content", "spii",
 		"image_safety", "image_prohibited_content", "image_recitation":
 		return true
-	default:
-		return false
 	}
+	// 救援轮的请求被拦截：拦截原因为 other、unspecified 等也按内容拦截，不能落到 stop
+	_, blocked := promptBlockedReason(reason, promptBlocked)
+	return blocked
 }
 
 // splitFunctionResultMedia 取出工具结果中以 base64 内嵌的图片，作为真正的图片发给上游。

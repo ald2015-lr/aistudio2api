@@ -1571,6 +1571,25 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	if value.LongOutputMaxTokens != nil {
 		longOutputMaxTokens = *value.LongOutputMaxTokens
 	}
+	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：旧版页面保存时不带这些字段，沿用现值（关闭与 0 轮都是有效值，不能用零值判断是否缺省）；
+	// 轮数超出 0 到 8、写出方式不是 partial 或 error 时由下面的 Validate 拒绝保存
+	antiTruncationEnabled, antiTruncationMaxRounds := saved.AntiTruncationEnabled, saved.AntiTruncationMaxRounds
+	antiTruncationFailure, fullOutputWrap := saved.AntiTruncationNonstreamFailure, saved.FullOutputWrap
+	if value.AntiTruncationEnabled != nil {
+		antiTruncationEnabled = *value.AntiTruncationEnabled
+	}
+	if value.AntiTruncationMaxRounds != nil {
+		antiTruncationMaxRounds = *value.AntiTruncationMaxRounds
+	}
+	if value.AntiTruncationNonstreamFailure != nil {
+		antiTruncationFailure = config.NormalizeAntiTruncationFailure(*value.AntiTruncationNonstreamFailure)
+		if antiTruncationFailure == "" {
+			return api.RuntimeConfig{}, invalidConfigError(errors.New("ANTI_TRUNCATION_NONSTREAM_FAILURE 必须是 partial 或 error"))
+		}
+	}
+	if value.FullOutputWrap != nil {
+		fullOutputWrap = *value.FullOutputWrap
+	}
 	// 单账户每分钟上限：旧版页面保存时不带该字段，沿用现值（0 表示关闭，不能用零值判断是否缺省）
 	accountRPMLimit := saved.AccountRPMLimit
 	if value.AccountRPMLimit != nil {
@@ -1718,6 +1737,11 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		Media:                  media,
 		// 漏写会被存成 0（静默关闭自动换）
 		ProxyPoolFixedAutoReplace: autoReplace,
+		// 抗截断
+		AntiTruncationEnabled:          antiTruncationEnabled,
+		AntiTruncationMaxRounds:        antiTruncationMaxRounds,
+		AntiTruncationNonstreamFailure: antiTruncationFailure,
+		FullOutputWrap:                 fullOutputWrap,
 	}
 	if err := cfg.Validate(); err != nil {
 		return api.RuntimeConfig{}, invalidConfigError(err)
@@ -2351,6 +2375,8 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 	proxyPoolFixedAutoReplace := cfg.ProxyPoolFixedAutoReplace
 	overloadRetry := cfg.OverloadRetry
 	quotaProbeLimit := cfg.QuotaProbeLimit
+	antiTruncationMaxRounds := cfg.AntiTruncationMaxRounds
+	antiTruncationFailure := config.AntiTruncationFailureOrDefault(cfg.AntiTruncationNonstreamFailure)
 	streamPlaygroundModels := append([]string{}, cfg.StreamPlaygroundModels...)
 	primaryModels := append([]string{}, cfg.PrimaryModels...)
 	ultraPrimaryModels := append([]string{}, cfg.UltraPrimaryModels...)
@@ -2416,6 +2442,11 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		InvalidConfig:          invalidConfigDTO(cfg.Invalid),
 		// 坏 IP 自动换的上限（读取时总是返回）
 		ProxyPoolFixedAutoReplace: &proxyPoolFixedAutoReplace,
+		// 抗截断（读取时总是返回）
+		AntiTruncationEnabled:          &cfg.AntiTruncationEnabled,
+		AntiTruncationMaxRounds:        &antiTruncationMaxRounds,
+		AntiTruncationNonstreamFailure: &antiTruncationFailure,
+		FullOutputWrap:                 &cfg.FullOutputWrap,
 	}
 }
 

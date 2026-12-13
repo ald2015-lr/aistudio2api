@@ -202,10 +202,11 @@ func (l *AccountLease) ReserveRegeneration(modelID string) string {
 	return ""
 }
 
-// ReserveContinuation 在决定发送续写的下一轮时为本租约重新预占（reserveResendLocked，名额登记序号，见文件开头说明），并标记租约服务
-// long- 请求；之后由 continuationAdmission 判断还要等多久（waitNextRound 照它等待）。租约已释放、账户已不在池中时不做任何事；
-// 已有预占时不重复预占
-func (l *AccountLease) ReserveContinuation() {
+// ReserveContinuation 在决定发送续写的下一轮时为本租约重新预占（reserveResendLocked，名额登记序号，见文件开头说明）；markLongOutput 为真时
+// （long- 的延长轮）另标记租约服务 long- 请求（排空超时按续写的绝对总时长上限，见 MarkLongOutput），抗截断的救援轮不标记
+// （docs/anti-truncation.md 3.7.5：只有救援的请求排空超时不变）。之后由 continuationAdmission 判断还要等多久（waitNextRound 照它等待）。
+// 租约已释放、账户已不在池中时不做任何事；已有预占时不重复预占
+func (l *AccountLease) ReserveContinuation(markLongOutput bool) {
 	if l == nil || l.pool == nil || l.account == nil {
 		return
 	}
@@ -220,7 +221,9 @@ func (l *AccountLease) ReserveContinuation() {
 	if p.byID[l.account.ID] != l.account {
 		return
 	}
-	p.markLongOutputLocked(l)
+	if markLongOutput {
+		p.markLongOutputLocked(l)
+	}
 	p.reserveResendLocked(l, time.Now(), true)
 }
 

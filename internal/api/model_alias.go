@@ -29,16 +29,21 @@ import (
 // 能输出视频的 Omni 模型另有视频后缀（-16x9、-720p、-8s、-i2v 等，见 omni_video.go），可与思考等级、-nothinking 组合，
 // 例如 gemini-omni-1.1-flash-9x16-720p-8s-low；Omni 不带等级后缀时沿用模型默认等级，不强制 high。
 //
-// 模型名前缀 long-（不分大小写）表示自动续写（见 aistudio/continuation.go）：与上面的全部后缀照常组合，例如 long-gemini-4-argon、
-// long-gemini-4-argon-low、long-gemini-3.8-flash-nothinking。整个名称本身能解析（目录 ID 以 long- 开头）时按目录 ID，不当作前缀；
-// 去掉前缀后的名称按不带 long- 的请求原样处理，只对文本对话模型续写，其他模型（图片、语音、Omni 等）按普通请求处理并记一行说明
+// 模型名前缀 long-（不分大小写）表示自动续写与流式抗截断（见 aistudio/continuation.go）：与上面的全部后缀照常组合，例如 long-gemini-4-argon、
+// long-gemini-4-argon-low、long-gemini-3.8-flash-nothinking。前缀 full-（不分大小写）表示非流抗截断：生成服务扣住整篇回复，写完（或确实救不回）
+// 才一次性交出（见 aistudio/full_output.go），同样与全部后缀组合。两个前缀可以叠加（long-full-x 与 full-long-x 都接受）：交付按 full-，
+// 总时长与账号排空按 long-；叠加写法不列进模型列表。整个名称本身能解析（目录 ID 以 long-、full- 开头）时按目录 ID，不当作前缀；解析不到时
+// 去掉开头的一个前缀再试，剩下的名称能解析就停，还不行再去掉另一种前缀（每种前缀最多去一次，见 resolveRequestPrefixes）。
+// 去掉前缀后的名称按不带前缀的请求原样处理，只对能经 Playground 调用的文本对话模型生效，其他模型（图片、语音、Omni 等）按普通请求处理并记一行说明
 const (
 	suffixMinThinking = "-128"
 	suffixHideThought = "-nothinking"
 	suffixOnline      = "-online"
 	minThinkingBudget = 128
-	// longOutputPrefix 为自动续写的模型名前缀
+	// longOutputPrefix 为自动续写（流式抗截断）的模型名前缀
 	longOutputPrefix = "long-"
+	// fullOutputPrefix 为非流抗截断（一次性完整输出）的模型名前缀
+	fullOutputPrefix = "full-"
 )
 
 // oneMillionContextSuffix 为 Claude Code 1M 上下文模式加在模型名末尾的标记（如 gemini-4-argon[1m]、gemini-4-argon-xhigh[1m]）。
@@ -55,34 +60,66 @@ func trimOneMillionContext(name string) string {
 	return name
 }
 
-// cutLongPrefix 去掉名称开头的 long-（不分大小写，先去掉首尾空白与 models/），返回去掉后的名称与是否带前缀；只有前缀时不算
-func cutLongPrefix(name string) (string, bool) {
+// prefixedName 为模型名按前缀规则去掉前缀后的一个候选：name 为去掉后的名称，long、full 为已去掉的前缀
+type prefixedName struct {
+	name       string
+	long, full bool
+}
+
+// cutRequestPrefix 去掉名称开头的一个 long- 或 full-（不分大小写，先去掉首尾空白与 models/），返回去掉后的名称与去掉的是哪一种；
+// 只有前缀时不算
+func cutRequestPrefix(name string) (string, bool, bool) {
 	name = strings.TrimPrefix(strings.TrimSpace(name), "models/")
-	if len(name) > len(longOutputPrefix) && strings.EqualFold(name[:len(longOutputPrefix)], longOutputPrefix) {
-		return name[len(longOutputPrefix):], true
+	for _, prefix := range []string{longOutputPrefix, fullOutputPrefix} {
+		if len(name) > len(prefix) && strings.EqualFold(name[:len(prefix)], prefix) {
+			return name[len(prefix):], prefix == longOutputPrefix, prefix == fullOutputPrefix
+		}
 	}
-	return name, false
+	return name, false, false
 }
 
-// resolveLongRequestModel 与 resolveRequestModel 相同，另识别 long- 前缀：整个名称能解析时按原样（long 为假，目录 ID 以 long- 开头时
-// 按目录 ID）；不能解析而去掉 long- 后能解析时 long 为真，rest 为去掉前缀后的名称。都不能解析时 ok 为假
-func resolveLongRequestModel(models []aistudio.Model, name string) (model aistudio.Model, alias modelAlias, rest string, long bool, ok bool) {
+// cutRequestPrefixes 返回名称按前缀规则依次去掉前缀后的候选（不含原名，按尝试的先后）：先去掉开头的一个 long- 或 full-，再去掉剩下名称
+// 开头的另一种前缀。每种前缀最多去一次：long-long-x、full-full-x 只去一次（剩下的 long-x、full-x 按目录 ID 解析），只有前缀时不算
+func cutRequestPrefixes(name string) []prefixedName {
+	var candidates []prefixedName
+	current := prefixedName{name: name}
+	for range 2 {
+		rest, long, full := cutRequestPrefix(current.name)
+		if !long && !full || long && current.long || full && current.full {
+			break
+		}
+		current = prefixedName{name: rest, long: current.long || long, full: current.full || full}
+		candidates = append(candidates, current)
+	}
+	return candidates
+}
+
+// resolveRequestPrefixes 与 resolveRequestModel 相同，另识别 long-、full- 前缀：整个名称能解析时按原样（目录 ID 以前缀开头时按目录 ID，
+// 两个标记都为假）；不能解析时按 cutRequestPrefixes 的先后去掉前缀再试，第一个能解析的候选为结果（例如目录里有 long-context-model 时
+// full-long-context-model 解析为 long-context-model、只带 full），rest 为去掉前缀后的名称，long、full 为去掉的前缀。都不能解析时 ok 为假
+func resolveRequestPrefixes(models []aistudio.Model, name string) (model aistudio.Model, alias modelAlias, rest string, long, full, ok bool) {
 	if model, alias, ok = resolveRequestModel(models, name); ok {
-		return model, alias, name, false, true
+		return model, alias, name, false, false, true
 	}
-	rest, prefixed := cutLongPrefix(name)
-	if !prefixed {
-		return aistudio.Model{}, alias, name, false, false
+	for _, candidate := range cutRequestPrefixes(name) {
+		var candidateAlias modelAlias
+		if model, candidateAlias, ok = resolveRequestModel(models, candidate.name); ok {
+			return model, candidateAlias, candidate.name, candidate.long, candidate.full, true
+		}
 	}
-	if model, alias, ok = resolveRequestModel(models, rest); !ok {
-		return aistudio.Model{}, alias, name, false, false
-	}
-	return model, alias, rest, true, true
+	return aistudio.Model{}, alias, name, false, false, false
 }
 
-// RequestModelBases 返回请求模型名按 resolveLongRequestModel 的后缀规则可能对应的目录 ID：去掉首尾空白与 models/ 的原名在前，
-// 其后依次为逐个剥离思考等级、-nothinking、-online、-128 后缀的名称，带 long- 前缀时再对去掉前缀的名称做同样的剥离；去重、保持顺序。
-// 不剥 Omni 视频后缀（那套写法只对能输出视频的 Omni 模型生效，不看目录分不出来）。
+// resolveLongRequestModel 与 resolveRequestPrefixes 相同，只返回 long 标记（只要知道名称能否解析、解析为哪个模型的调用方用它；
+// full- 前缀同样识别）
+func resolveLongRequestModel(models []aistudio.Model, name string) (model aistudio.Model, alias modelAlias, rest string, long bool, ok bool) {
+	model, alias, rest, long, _, ok = resolveRequestPrefixes(models, name)
+	return model, alias, rest, long, ok
+}
+
+// RequestModelBases 返回请求模型名按 resolveRequestPrefixes 的后缀规则可能对应的目录 ID：去掉首尾空白与 models/ 的原名在前，
+// 其后依次为逐个剥离思考等级、-nothinking、-online、-128 后缀的名称，带 long-、full- 前缀时再按 cutRequestPrefixes 的先后对去掉前缀的名称
+// 做同样的剥离；去重、保持顺序。不剥 Omni 视频后缀（那套写法只对能输出视频的 Omni 模型生效，不看目录分不出来）。
 // 供请求号池的目录里没有这个名称时，在其他号池里按同一套写法找模型（见 app 的 otherPoolHint），只在错误路径上调用
 func RequestModelBases(name string) []string {
 	name = trimOneMillionContext(strings.TrimPrefix(strings.TrimSpace(name), "models/"))
@@ -99,15 +136,51 @@ func RequestModelBases(name string) []string {
 		}
 	}
 	collect(name)
-	if rest, prefixed := cutLongPrefix(name); prefixed {
-		collect(rest)
+	for _, candidate := range cutRequestPrefixes(name) {
+		collect(candidate.name)
 	}
 	return bases
 }
 
-// longOutputModel 判断 long- 前缀对模型生效（自动续写）：文本对话模型且能经 Playground 调用（续写只在 Playground GenerateContent 进行）
+// longOutputModel 判断 long-、full- 前缀对模型生效（自动续写与抗截断）：文本对话模型且能经 Playground 调用（续写只在 Playground GenerateContent 进行）
 func longOutputModel(model aistudio.Model) bool {
 	return isTextChatModel(model) && (len(model.Channels) == 0 || slices.Contains(model.Channels, string(aistudio.ChannelPlayground)))
+}
+
+// requestPrefixLabel 返回写进说明的前缀写法：long-、full-，两个都带时为“long- 与 full-”
+func requestPrefixLabel(long, full bool) string {
+	switch {
+	case long && full:
+		return longOutputPrefix + " 与 " + fullOutputPrefix
+	case full:
+		return fullOutputPrefix
+	}
+	return longOutputPrefix
+}
+
+// prefixNotApplicableNote 为模型名带 long-、full- 前缀而模型不是能经 Playground 调用的文本对话模型时的说明（两种前缀措辞相同）
+func prefixNotApplicableNote(long, full bool, model string) string {
+	return fmt.Sprintf("模型名带 %s 前缀，但 %s 不是能经 Playground 调用的文本对话模型，不自动续写，按普通请求处理", requestPrefixLabel(long, full), model)
+}
+
+// interactionFullStreamNote 为 Interactions 入口的 full- 流式请求退回边写边发时的说明（docs/anti-truncation.md 1.2 第 4 条）
+const interactionFullStreamNote = "模型名带 full- 前缀，但 Interactions 入口的流式请求改为边写边发（按 long- 抗截断）：" +
+	"这种格式等待期间的保活信号会被中转丢掉，整篇扣住容易被前面的代理按读超时断开"
+
+// streamFullOutputAsLong 让 Interactions 入口的 full- 流式请求退回边写边发（docs/anti-truncation.md 1.2 第 4 条）：不扣住整篇回复，
+// 按 long- 抗截断，写一行说明。名称带 full- 时一律记下 Alias.FullStreamed（源模型对 full- 不适用、标记已清掉时也记）：额度用完改用其他模型时
+// 同样按 long-，不在目标模型上变回扣住整篇。非流式与其他四种入口照常一次性交付
+func streamFullOutputAsLong(request *aistudio.GenerateRequest) {
+	if request.Alias != nil && request.Alias.Full {
+		alias := *request.Alias
+		alias.FullStreamed = true
+		request.Alias = &alias
+	}
+	if !request.FullOutput {
+		return
+	}
+	request.FullOutput, request.LongOutput = false, true
+	request.InfoNotes = append(request.InfoNotes, interactionFullStreamNote)
 }
 
 // thinkingLevelSuffixes 为按名称指定思考等级的后缀与对应的等级（reasoning_effort 写法）。按顺序匹配名称末尾：
@@ -548,18 +621,17 @@ func (s *server) applyModelAlias(ctx context.Context, request *aistudio.Generate
 	if err != nil {
 		return false, nil
 	}
-	model, alias, rest, long, ok := resolveLongRequestModel(models, request.Model)
+	model, alias, rest, long, full, ok := resolveRequestPrefixes(models, request.Model)
 	if !ok {
 		return false, nil
 	}
-	if long {
-		// 去掉 long- 前缀后按不带前缀的请求原样处理（下面的逻辑与原先完全相同），只多一个续写标记
+	if long || full {
+		// 去掉 long-、full- 前缀后按不带前缀的请求原样处理（下面的逻辑与原先完全相同），只多续写与一次性交付的标记
 		request.Model = rest
 		if longOutputModel(model) {
-			request.LongOutput = true
+			request.LongOutput, request.FullOutput = long, full
 		} else {
-			request.Notes = append(request.Notes, fmt.Sprintf(
-				"模型名带 long- 前缀，但 %s 不是能经 Playground 调用的文本对话模型，不自动续写，按普通请求处理", model.ID))
+			request.Notes = append(request.Notes, prefixNotApplicableNote(long, full, model.ID))
 		}
 	}
 	if aistudio.OmniVideoModel(model) {
@@ -572,7 +644,7 @@ func (s *server) applyModelAlias(ctx context.Context, request *aistudio.Generate
 	// 记下按名称改写之前的客户端思考参数与名称里的选项：生成服务额度用完改用其他模型时按目标模型重新整理（见 RetargetGenerateRequest）
 	plan := &aistudio.RequestAlias{
 		ReasoningEffort: request.Config.ReasoningEffort, ThinkingBudget: cloneInt64(request.Config.ThinkingBudget),
-		Level: alias.level, Online: alias.online, Long: long,
+		Level: alias.level, Online: alias.online, Long: long, Full: full,
 	}
 	applyThinkingAlias(&request.Config, model, alias.level)
 	if alias.online && model.Capabilities["google_search"] && request.Tools.ToolConfig.Mode != "none" {
@@ -594,8 +666,8 @@ func cloneInt64(value *int64) *int64 {
 
 // RetargetGenerateRequest 按目标模型重新整理协议层按模型名做过的设置（生成服务额度用完改用其他模型时调用，见 app/model_fallback.go），
 // 结果与客户端带同样的后缀直接请求目标模型时相同：思考强度按名称后缀与客户端原来的思考参数重新映射（思考等级或预算按目标模型的能力，
-// 见 applyThinkingAlias）；-online 的联网搜索按目标模型是否支持重新决定（协议层追加的 google_search 先去掉）；long- 前缀按目标模型
-// 是否能经 Playground 续写重新决定；按原生续写原样发送的预填充（PrefillTail）在目标模型不在原生续写名单里时改为补用户消息。
+// 见 applyThinkingAlias）；-online 的联网搜索按目标模型是否支持重新决定（协议层追加的 google_search 先去掉）；long-、full- 前缀按目标模型
+// 是否能经 Playground 续写重新决定（换到不适用的模型时清掉标记并写说明）；按原生续写原样发送的预填充（PrefillTail）在目标模型不在原生续写名单里时改为补用户消息。
 // 没有经协议层按模型名整理的请求（Alias 为 nil）只处理预填充。返回要写进请求日志的说明。target 为目标模型在请求号池目录里的条目
 func RetargetGenerateRequest(request *aistudio.GenerateRequest, target aistudio.Model) []string {
 	var notes []string
@@ -618,13 +690,14 @@ func RetargetGenerateRequest(request *aistudio.GenerateRequest, target aistudio.
 			next.OnlineAppended = true
 		}
 		request.Alias = &next
-		request.LongOutput, request.LongOutputDefaultTokens = false, 0
-		if plan.Long {
+		request.LongOutput, request.FullOutput, request.LongOutputDefaultTokens = false, false, 0
+		// Interactions 入口的 full- 流式请求已退回边写边发（Alias.FullStreamed）：目标模型同样按 long-
+		long, full := plan.Long || plan.FullStreamed, plan.Full && !plan.FullStreamed
+		if long || full {
 			if longOutputModel(target) {
-				request.LongOutput = true
+				request.LongOutput, request.FullOutput = long, full
 			} else {
-				notes = append(notes, fmt.Sprintf(
-					"模型名带 long- 前缀，但 %s 不是能经 Playground 调用的文本对话模型，不自动续写，按普通请求处理", target.ID))
+				notes = append(notes, prefixNotApplicableNote(long, full, target.ID))
 			}
 		}
 	}
@@ -660,7 +733,7 @@ func (s *server) resolveModelName(ctx context.Context, name string) string {
 	if err != nil {
 		return name
 	}
-	// long- 前缀同样换成目录模型名（计数、思考签名缓存与生成请求按同一个模型）
+	// long-、full- 前缀同样换成目录模型名（计数、思考签名缓存与生成请求按同一个模型）
 	if model, _, _, _, ok := resolveLongRequestModel(models, name); ok {
 		return model.ID
 	}
@@ -701,9 +774,16 @@ func aliasVariants(model aistudio.Model) []aliasVariant {
 }
 
 // expandModelAliases 在公开模型列表中为文本对话模型追加后缀别名，客户端可直接选择。能经 Playground 调用的文本对话模型另列一个
-// long-<模型> 的自动续写别名；long- 与各后缀的组合（如 long-gemini-4-argon-low）同样可用，但不逐个列出，免得列表成倍膨胀
+// long-<模型> 的自动续写别名与一个 full-<模型> 的一次性完整输出别名；前缀与各后缀的组合（如 long-gemini-4-argon-low）、两个前缀叠加的写法
+// （long-full-x、full-long-x）同样可用，但不逐个列出，免得列表成倍膨胀
 func expandModelAliases(models []aistudio.Model) []aistudio.Model {
-	expanded := make([]aistudio.Model, 0, len(models)*3)
+	return expandAliases(models, true)
+}
+
+// expandAliases 为 expandModelAliases 的实现：prefixed 为假时不列 long-<模型>、full-<模型>（单模型查询去掉前缀之后按它查，
+// 每种前缀最多去一次，见 lookupLongPublicModel）
+func expandAliases(models []aistudio.Model, prefixed bool) []aistudio.Model {
+	expanded := make([]aistudio.Model, 0, len(models)*4)
 	for _, model := range models {
 		expanded = append(expanded, model)
 		for _, variant := range aliasVariants(model) {
@@ -712,11 +792,15 @@ func expandModelAliases(models []aistudio.Model) []aistudio.Model {
 			alias.Name = model.Name + " · " + variant.label
 			expanded = append(expanded, alias)
 		}
-		if longOutputModel(model) {
+		if prefixed && longOutputModel(model) {
 			alias := model
 			alias.ID = longOutputPrefix + model.ID
 			alias.Name = model.Name + " · 自动续写"
 			expanded = append(expanded, alias)
+			full := model
+			full.ID = fullOutputPrefix + model.ID
+			full.Name = model.Name + " · 一次性完整输出"
+			expanded = append(expanded, full)
 		}
 	}
 	return expanded
@@ -725,7 +809,12 @@ func expandModelAliases(models []aistudio.Model) []aistudio.Model {
 // lookupPublicModel 按单模型查询的名称查找模型：先匹配列表中的正式 ID 与后缀别名，再匹配目录别名，
 // 最后解析列表里没有展开的后缀组合（如 -nothinking-online）。目录别名返回对应的正式模型，后缀组合返回请求的名称
 func lookupPublicModel(models []aistudio.Model, name string) (aistudio.Model, bool) {
-	for _, model := range expandModelAliases(models) {
+	return lookupPublicModelIn(models, name, true)
+}
+
+// lookupPublicModelIn 为 lookupPublicModel 的实现：prefixed 为假时列表里的 long-<模型>、full-<模型> 不算（见 expandAliases）
+func lookupPublicModelIn(models []aistudio.Model, name string, prefixed bool) (aistudio.Model, bool) {
+	for _, model := range expandAliases(models, prefixed) {
 		if model.ID == name {
 			return model, true
 		}
@@ -744,14 +833,15 @@ func lookupPublicModel(models []aistudio.Model, name string) (aistudio.Model, bo
 	return aistudio.Model{}, false
 }
 
-// lookupLongPublicModel 与 lookupPublicModel 相同，另识别 long- 前缀（与生成请求的解析一致）：整个名称查不到时去掉一次前缀再查，
-// 查到的模型以请求的名称返回（列表只列出 long-<模型>，long- 与后缀的组合在这里查到）
+// lookupLongPublicModel 与 lookupPublicModel 相同，另识别 long-、full- 前缀（与生成请求的解析一致，见 cutRequestPrefixes）：整个名称查不到时
+// 按先后去掉前缀再查（去掉前缀之后不再按列表里的 long-<模型>、full-<模型> 查：每种前缀最多去一次，long-long-x、full-full-x 与生成请求一样
+// 查不到），查到的模型以请求的名称返回（列表只列出 long-<模型>、full-<模型>，前缀与后缀的组合、两个前缀叠加的写法在这里查到）
 func lookupLongPublicModel(models []aistudio.Model, name string) (aistudio.Model, bool) {
 	if model, ok := lookupPublicModel(models, name); ok {
 		return model, true
 	}
-	if rest, prefixed := cutLongPrefix(name); prefixed {
-		if model, ok := lookupPublicModel(models, rest); ok {
+	for _, candidate := range cutRequestPrefixes(name) {
+		if model, ok := lookupPublicModelIn(models, candidate.name, false); ok {
 			model.ID = name
 			return model, true
 		}

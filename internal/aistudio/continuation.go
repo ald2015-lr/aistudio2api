@@ -12,40 +12,55 @@ import (
 	"time"
 )
 
-// 模型名带 long- 前缀的请求的自动续写（long- 前缀的解析见 api 包 model_alias.go，开关与默认总上限见 LONG_OUTPUT_*）。
+// 模型名带 long- 前缀的请求的自动续写与抗截断（long- 前缀的解析见 api 包 model_alias.go，开关与默认总上限见 LONG_OUTPUT_*；
+// 抗截断的判定见 rescue.go 与 docs/anti-truncation.md）。
 //
-// 只在 Playground GenerateContent 通道进行（Build 与 Interaction 通道按普通请求处理），整个过程在同一个租约（同一账号、同一 Worker）上完成，
-// 不换号；每一轮都是一次新的 GenerateContent，经 doProtected 照常取新的 WAA proof、计入每账号每分钟上限，发送前遵守号池的准入
-// （每分钟窗口含其他租约的预占、出口令牌桶、账号短冷却，与重新生成共用同一套准入，见 resend_admission.go）。按模型能力二选一：
+// 在 Playground GenerateContent 与 Build（Gemini API 经代理，第 4 步起，各轮按 Gemini API 格式编码，见 build.go 的 buildRoundWire）通道进行
+// （Interaction 通道按普通请求处理），整个过程在同一个租约（同一账号、同一 Worker）上完成，不换号（full- 扣住期间因 429/401 换号接着写见 resume.go）；每一轮都是一次新的生成请求，经 doProtected
+// （Build 为 DoProtected）照常取新的 WAA proof、计入每账号每分钟上限，发送前遵守号池的准入
+// （每分钟窗口含其他租约的预占、出口令牌桶、账号短冷却，与重新生成共用同一套准入，见 resend_admission.go）。续写计划按模型能力与请求三选一：
 //
-//   - 官网续写：模型目录有能力码 91（output_continuation，如 gemini-4-argon）时照官网发送：generation config field 46 为 1、根 field 11 省略，
-//     第 N 轮（从 0 计）的输出上限为 min(总上限, (N+1)×32768)；上游以终止原因 22 结束，或以 max_tokens 结束且同一帧带续写 token
-//     （候选 field 9）而本轮上限低于总上限时，下一轮复制原请求、根 field 17 写入最近的续写 token；
-//   - 模拟续写：其他模型本轮以 max_tokens 结束（达到单轮上限、总输出还没到总上限）、有新的正文且没有工具调用、代码执行、媒体与搜索来源时，
-//     把已输出的正文作为模型轮放在历史末尾再发一轮。是否原样以模型轮结尾与客户端预填充共用 prefill.go 的同一套规则：名单与判断函数
+//   - 官网续写（只在 Playground：Build 的编码没有这两个字段，经 Build 发送时按模拟续写，见 newContinuationPlanFor）：模型目录有能力码 91
+//     （output_continuation，如 gemini-4-argon）且总上限超过 32768 时照官网发送：generation config field 46 为 1、
+//     根 field 11 省略，第 N 轮（从 0 计）的输出上限为 min(总上限, (N+1)×32768)；上游以终止原因 22 结束，或以 max_tokens 结束且同一帧带续写
+//     token（候选 field 9）而本轮上限低于总上限时，下一轮复制原请求、根 field 17 写入最近的续写 token。某一轮中途断开（断流、异常结束等需要
+//     救援的情形，判定表第 22 行）、又允许救援时，本请求从下一轮起永久改用模拟续写的编码与规则（中途断开时没有续写凭证，官网续写接不下去，
+//     不再切回；见 afterOfficialBreak 与 docs/anti-truncation.md 3.11）：救援轮不写 field 46、恢复根 field 11，已写正文作为模型轮发回，
+//     单轮上限按模型目录的单轮上限，用量、接缝、停止规则与预填充都按模拟续写，结束标记与工具包裹照官网计划的原样（都不加）；
+//   - 模拟续写：其他模型（或能力码 91 的模型总上限不超过 32768）。总上限超过单轮上限时，本轮以 max_tokens 结束（达到单轮上限、总输出还没到
+//     总上限）、有新的正文且没有客户端函数调用与媒体输出时发延长轮（代码执行与搜索来源不再停止续写）；总上限不超过单轮上限时为“只救援”
+//     的计划（不延长，第一轮请求与普通请求逐字节相同）。上游断流、空闲期限到期、以 other/unspecified/工具类原因或 MALFORMED_RESPONSE 半截
+//     结束、只交出了思考等情形按判定表发救援轮（每请求最多 ANTI_TRUNCATION_MAX_ROUNDS 轮，默认 5，0 到 8，见 rescue.go）。延长轮与救援轮都把已输出的正文
+//     （与代码执行片段，按片段，去掉签名）作为模型轮放在历史末尾（只交出了思考、还没有正文时不带模型轮），是否原样以模型轮结尾与客户端预填充
+//     共用 prefill.go 的同一套规则：名单与判断函数
 //     （NativePrefillModel）、拒绝的识别（prefillRejectedError）与按“模型 + 通道”记 prefillRejectionTTL 的记忆。能原生预填充、近期没被拒过的
 //     模型原样以模型轮结尾；上游以 400 拒绝时（发送时或流尾）记住这个模型，在这一轮内改为补用户消息重发（不换号，重发前同样预占、
 //     等号池准入，不经 PrefillRetryError 换号：那只用于普通请求与 long- 请求的第一轮），之后各轮与之后的请求直接补用户消息；
-//     其余模型在末尾补一条请模型从上一条消息结尾处接着写的用户消息（PrefillContinuationPrompt，与协议层处理客户端预填充的做法相同）。新一轮开头与已输出正文末尾重复的部分去掉（至少 seamMinOverlap 字节才认定为重复），
-//     后续轮次的思考与思考签名不输出（工具调用的签名保留），思考强度降到最低（只降不升，见 lowerContinuationThinking），
-//     搜索来源里正文片段的位置换算到合并后的正文（见 shiftGrounding）。结构化输出与带 Google 内置工具的请求不模拟续写（见 newLongOutputPlan）。
+//     其余模型在末尾补一条请模型从断开处接着写的用户消息（ContinuationPrompt）。新一轮开头按接缝规则处理（末尾重叠、重写半句、词中断开、
+//     补空格、从头重写检测，见 seam.go），后续轮次的思考与思考签名不输出（工具调用的签名保留），思考强度降到最低（只降不升，见
+//     lowerContinuationThinking；只交出了思考后断流的重发保留原思考配置），搜索来源里正文片段的位置换算到合并后的正文（见 shiftGrounding；
+//     来源与引用事件带轮次 Event.Round，下标不偏移，多轮来源的合并在协议层的非流式累积处）。带函数声明与 Google 内置工具（联网搜索、URL Context、
+//     代码执行、-online）的请求同样续写，救援轮保留原工具与工具配置；救援轮与交出前的重新生成在模型表现出想调工具之后加工具说明
+//     （见 tool_unavailable_hint.go）；
+//   - 结构化输出（JSON 模式或 response schema）：“只体面结束”的计划，不延长、不发救援轮（第二轮会从头再出一个 JSON），需要救援时交出已写内容、
+//     按 max_tokens 结束；写到单轮上限照现在如实 max_tokens。
 //
-// 与客户端还没收到内容时的重新生成（regenerate.go）的嵌套：重新生成只在还没向下游交出任何事件时发生，只可能落在第一轮；每次重发都经
-// sendPlayground 按同一份请求重新生成续写计划，官网续写的编码（config[45]、省略根 field 11）照旧，各轮的合并用量在每次发送的解码里
-// 从头计，被放弃那次的用量不会并进来；第一轮还没交出事件就以可重新生成的原因结束（regenerableFinish）时不报告这一轮结束（这次结果
-// 可能被放弃，见 longOutputRounds.mayRegenerate）。续写决定发第二轮之后（longOutputRounds）不再重新生成，失败按下面的续写规则结束；
-// 重新生成次数与续写轮数各算各的。续写的后续轮次在 Generate 的原始上下文上发送（不用重发的上下文）：首事件计时不因续写的各轮重新起算。
+// 与客户端还没收到内容时的重新生成（regenerate.go）的嵌套：重新生成只在还没向下游交出任何事件时发生，只可能落在第一轮；续写计划在 Generate 里
+// 按请求算一次（每次重发复用），官网续写的编码（config[45]、省略根 field 11）照旧，各轮的合并用量在每次发送的解码里从头计，被放弃那次的
+// 用量不会并进来；第一轮还没交出事件就以可重新生成的原因结束（regenerableFinish、空回复、只有思考）时不报告这一轮结束（这次结果可能被放弃，
+// 见 longOutputRounds.mayRegenerate）。续写决定发第二轮之后（longOutputRounds）不再重新生成，失败按判定表结束；重新生成次数与续写轮数各算各的。
+// 续写的后续轮次在 Generate 的原始上下文上发送（不用重发的上下文）：首事件计时不因续写的各轮重新起算。
 //
-// 流尾：每一轮的流尾 google.rpc 状态（见 decoder.go 的 playgroundTrailerError）在这一轮的帧之后、续写判断之前处理：
-// 同一个响应里既以终止原因 22 要求续写、流尾又是错误时按错误处理，不再续写——第一轮与普通请求相同（错误照常交出），第二轮起按
-// 这一轮失败体面结束（Err 为流尾错误，账号状态照常处理）；流尾状态码为 0 时照常续写。
+// 流尾：每一轮的流尾 google.rpc 状态（见 decoder.go 的 playgroundTrailerError）在这一轮的帧之后、续写判断之前处理：完成帧 stop 之后的流尾错误
+// 按回答已完整处理（判定表第 15 行，见 completed_trailer.go）；完成帧为明确拦截、读不出、第 16a 行或只许有限几轮的结束原因时按结束原因判定，
+// 错误只交给生成服务处理账号状态（见 rescue.go 的 judgeAfterFinish）；其他流尾错误按判定表（5xx 断点续写、504 与 4xx 体面结束）。
 //
 // 对客户端无感：各轮的正文、思考与工具事件按顺序接成一条流，用量与结束事件只在最后发一次（各轮用量合并，见 mergeContinuedUsage），
-// 不再续写时上游的 22 按 max_tokens 结束。第一轮失败与普通请求相同（以该错误结束）；第二轮起发送失败或输出中途失败时不报错，
-// 先交出已收到的正文，再按 max_tokens 结束、带合并后的用量（流式与非流式都完整返回已输出的内容，见 finishFailedRound），
-// 续写后的输入超过账号输入上限（模拟续写把已输出的正文发回上游）同样按 max_tokens 结束；第二轮起本服务的期限到期时生成服务经
-// ContinuationProgress.Interrupt 只结束这一轮，同样按 max_tokens 体面结束。每一轮经 ContextWithContinuationObserver
-// 报告进度：生成服务写一行请求日志，并在开始下一轮时重新计算总时长上限、刷新空闲期限的计时；不续写的 long- 请求报告一次原因
+// 不再续写时上游的 22 按 max_tokens 结束。第一轮还没向下游交出内容就失败时与普通请求相同（以该错误结束，由 Generate 重新生成、app 层换号）；
+// 已交出内容之后救不回时不报错，先交出已收到的正文，再按 max_tokens 结束、带合并后的用量与真实原因（Event.ProviderReason，流式与非流式都完整
+// 返回已输出的内容，见 finishGraceful；客户端要求非流式、抗截断参数要求返回错误时交出 *AntiTruncationFailedError）。每一轮（含第一轮）
+// 经 ContextWithContinuationObserver 报告进度：生成服务写请求日志，并在开始下一轮时重新计算总时长上限、刷新空闲期限的计时；本服务的
+// 期限到期时生成服务经 ContinuationProgress.Interrupt 只结束这一轮（首事件后空闲期限到期按断点续写，总时长上限到期体面结束）。
 
 const (
 	// continuationRoundTokens 为官网自动续写每轮增加的输出上限
@@ -64,6 +79,9 @@ const (
 const (
 	ContinuationOfficial  = "官网续写"
 	ContinuationSimulated = "模拟续写"
+	// ContinuationSimulatedAfterOfficial 为官网续写某一轮中途断开之后改用的模拟续写（docs/anti-truncation.md 3.11、3.17 第 3 条）：
+	// 切换后的第一轮与之后的延长轮写这个方式，之后的救援轮照各自的种类写
+	ContinuationSimulatedAfterOfficial = "模拟续写（官网续写中断后）"
 )
 
 // 模拟续写下一轮的接续方式（写进请求日志）
@@ -86,14 +104,23 @@ const (
 	// ContinuationFailed 为第二轮起发送失败（Sending 为真）或输出中途失败：不报错，已输出的内容完整返回，按 max_tokens 结束；
 	// Err 为原因（生成服务据此照常处理账号状态：额度冷却、登录失效），Stop 为写进日志的说明
 	ContinuationFailed
-	// ContinuationSkipped 为 long- 请求这次不续写（Stop 为原因，例如总上限不超过单轮上限），按普通请求发送
+	// ContinuationSkipped 为 long- 请求这次建不出续写计划（Stop 为原因，例如模型经 Interaction 生成），按普通请求发送
 	ContinuationSkipped
+	// ContinuationFirstRound 为第一轮开始解码：Interrupt 为结束第一轮的函数（生成服务登记，期限到期时只结束这一轮，不重新计算总时长上限）
+	ContinuationFirstRound
+	// ContinuationResult 为抗截断的最终结果（每次解码结束时报告一次；没有结果、也没有不续写的原因时 Result、Recovery 与 Stop 都为空，
+	// 生成服务只据此清除登记的结束函数）：Result、Recovery、Triggers、Rescues、Finish 与 Stop 见 ContinuationProgress
+	ContinuationResult
+	// ContinuationSwitching 为这一轮（Round）因账号失败（429 额度类、401 登录失效或发出前被由 429 写入的额度类冷却拦下，Stop 为中文原因，Err 为错误）
+	// 准备换号接着写（第 7 步，docs/anti-truncation.md 3.12.2 共同部分第 2 条）：之后交出 *ResumableError。只写日志，不处理账号状态（由接手的一方
+	// 处理一次：full- 在换号循环里，共同部分第 3 条）；RoundFinish 为这一轮的结束原因，VisibleBytes 为已写的可见正文字节数
+	ContinuationSwitching
 )
 
 // ContinuationProgress 为自动续写的进度
 type ContinuationProgress struct {
 	Stage ContinuationStage
-	// Mode 为续写方式（ContinuationOfficial、ContinuationSimulated）
+	// Mode 为续写方式（ContinuationOfficial、ContinuationSimulated、官网续写中途断开之后的 ContinuationSimulatedAfterOfficial，救援轮另有各自的方式）
 	Mode string
 	// Round 为刚结束（RoundEnd）或即将发送（Waiting、Sending、Failed）的轮次，从 1 计
 	Round int
@@ -114,10 +141,35 @@ type ContinuationProgress struct {
 	// Sending 为 ContinuationFailed 发生在发送阶段（这一轮还没有任何输出）
 	Sending bool
 	Err     error
-	// Interrupt 只在 RoundEnd 且 Next 为真时给出：结束即将开始的这一轮（等号池准入、发送与输出都算），续写按这一轮失败处理
-	// （不报错、已输出的内容完整返回、按 max_tokens 结束，Err 为 *ContinuationInterruptedError）。生成服务在本服务的首事件后空闲期限、
-	// 总时长上限或绝对总时长上限到期时调用它，不结束整个请求；这一轮结束（下一次 RoundEnd 或 Failed）后调用不再有作用
+	// FrameShape 为 ContinuationFailed 的这一轮读流中断时最后一个带内容的帧的形态摘要（字段有无与字节数，不含内容，见 frame_shape.go），
+	// 其他情况为空串：生成服务附在这一行日志末尾
+	FrameShape string
+	// Interrupt 在 FirstRound、以及 RoundEnd 且 Next 为真时给出：结束正在进行（或即将开始）的这一轮（等号池准入、发送与输出都算），按判定表
+	// 处理（Err 为 *ContinuationInterruptedError，cause 为 *RoundDeadlineError：首事件后空闲期限、上游静默断点续写，总时长上限、绝对总时长上限
+	// 体面结束）。生成服务在本服务的期限到期时调用它，不结束整个请求；这一轮结束后调用不再有作用
 	Interrupt func(cause error)
+	// Trigger 为 RoundEnd 时这一轮的触发码（账本 recovery 的写法，如 interrupted、extend），没有触发时为空
+	Trigger string
+	// Unary 在 FirstRound 与 RoundEnd 时给出：本次 Generate 的各轮都经单次调用（Build 只限付费权益的模型，见 BuildUsesUnary），每一轮整段生成完才
+	// 一次返回、生成期间没有任何上游字节。生成服务据此不按正文开始后上游静默判断（第 5 步，docs/anti-truncation.md 3.13），这些轮次仍按首事件后
+	// 空闲期限（REQUEST_TIMEOUT）
+	Unary bool
+	// LogOnly 为 ContinuationFailed 只写日志、不处理账号状态（long- 请求按配置返回错误时：错误另作为流内错误交给生成服务处理一次）。
+	// full- 请求恒为假：按配置返回错误时错误作为首个事件交给生成服务，账号状态只在这里按流内错误的规则处理一次（生成服务对这个错误不再按
+	// 首事件错误处理，见 app 包 generateForModel）
+	LogOnly bool
+	// Result 为 ContinuationResult 的结果：recovered（救回）、partial（救不回，交出已写内容）、failed（救不回，按配置返回错误）、
+	// blocked（救援轮被明确拦截）、extended（只有延长轮）；没有结果、只有不续写的原因时为空。Recovery 为写进账本 recovery 列的整串
+	// （如 recovered:interrupted）；Triggers 为各次触发的中文原因；Rescues 为发过的救援轮数；Finish 为最终的结束原因
+	Result, Recovery string
+	Triggers         []string
+	Rescues          int
+	Finish           string
+	// VisibleBytes 为 ContinuationSwitching 时已写的可见正文字节数（各轮累计，判定表的 S）
+	VisibleBytes int
+	// NoOwnOutput 为 ContinuationFailed 时这次 Generate（这个账号）没有任何上游输出（第 7 步：换号接着写的新账号第 0 轮一个字都没有就以不换号的错误
+	// 结束，交出的是之前账号写的内容）：生成服务按首事件错误的规则处理这个账号一次（429 可以升档、403 照单模型 403 的规则），不记成功侧
+	NoOwnOutput bool
 }
 
 // ContinuationInterruptedError 为生成服务经 ContinuationProgress.Interrupt 结束了续写的某一轮（第二轮起），Cause 为原因
@@ -172,29 +224,54 @@ func continueGenerationConfig(config []any, round int, total int64) []any {
 	return config
 }
 
-// longOutputPlan 为一次 long- 请求的续写计划
+// longOutputPlan 为一次 long-、full- 请求的续写计划
 type longOutputPlan struct {
 	official bool
+	// full 为 full- 请求（一次性交付，Generate 扣住整篇回复，见 full_output.go）：只带 full- 时第一轮就结束不报告这一轮结束（时间线不多一行，
+	// 见 decodeRounds），延长轮不标记租约服务 long- 请求
+	full bool
+	// extend 为允许延长轮（总上限超过单轮上限；官网续写恒为真）；为假时是“只救援”的计划（或结构化输出的“只体面结束”计划），
+	// 第一轮请求不改（与普通请求逐字节相同）
+	extend bool
+	// structured 为结构化输出的“只体面结束”计划：不延长、不发救援轮，需要救援时按 3.16 体面结束
+	structured bool
 	// model 为目录模型 ID（原生续写的名单、拒绝记忆与准入的冷却范围都按它）
 	model string
-	// total 为输出总上限（正文与思考合计）；roundLimit 为单轮上限（官网续写为 32768，模拟续写为模型目录的输出上限）
-	total, roundLimit int64
+	// total 为输出总上限（正文与思考合计；不延长的计划为第一轮实际发送的上限）；roundLimit 为单轮上限（官网续写为 32768，模拟续写为
+	// 模型目录的输出上限）；catalogLimit 为模型目录的单轮输出上限（官网续写计划记下，中途断开改用模拟续写之后按它，见 afterOfficialBreak）
+	total, roundLimit, catalogLimit int64
 	// prefill 为模拟续写下一轮原样以模型轮结尾（能原生预填充的模型；上游拒绝后改为假）
 	prefill bool
+	// broken 为官网续写中途断开之后改用的模拟续写计划（official 为假，见 afterOfficialBreak）：方式写“模拟续写（官网续写中断后）”
+	broken bool
 }
 
-// newLongOutputPlan 按请求与模型目录生成续写计划（modelID 为目录模型 ID）；不续写时返回 nil 与原因（按普通请求发送，与不带 long- 的请求逐字节相同）：
-// 不是 long- 请求（原因为空），模型经 Interaction 生成，图片、语音、转写请求或要求非文本输出，以及总上限不超过单轮上限
-// （客户端给出的输出上限本来一轮就够，或模拟续写没有可用的默认总上限）。模拟续写另外不用于结构化输出（JSON 模式或 response schema：
-// 上游按约束解码要求回复从头就是一个完整的 JSON，第二轮不会接着写半截的 JSON，拼起来是“半个 JSON + 一个新的 JSON”）与
-// 带 Google 内置工具的请求（联网搜索、URL Context、地图、代码执行：来源列表、引用位置与工具结果按单轮给出，拼接后的位置与来源都不对）；
-// 官网续写由上游接着同一次生成往下写，不受这两条影响。
+// newContinuationPlan 按请求与模型目录生成续写计划（modelID 为目录模型 ID）；建不出时返回 nil 与原因（按普通请求发送，与不带前缀的请求
+// 逐字节相同；full- 请求照样扣住、一次性交付，见 full_output.go）：不是 long-、full- 请求（原因为空），模型经 Interaction 生成，图片、
+// 语音、转写请求或要求非文本输出，模型目录没有单轮上限。
+// 带函数声明与 Google 内置工具（联网搜索、URL Context、地图、代码执行、-online）的请求照常建计划（所有者第 5、6 条，方案 3.10）：
+// 来源按轮次交出、在协议层合并，代码执行片段进入救援轮的模型轮。
 //
 // 官网续写按官网的分段方式：总上限超过 32768 就分轮（官网 Output length 超过 32768 时同样分多段续写），不按目录的单轮上限
 // （如 65536）先发一个普通请求：普通请求一轮能否写到 32768 以上没有证实，客户端给出的上限被 MIN_OUTPUT_TOKENS 提高到 60000 时
-// 改发普通请求，单轮实际写不到 32768 以上的话续写就失去作用；代价只在输出确实超过 32768 时多一轮
-func newLongOutputPlan(request GenerateRequest, defaults GenerationDefaults, modelID string) (*longOutputPlan, string) {
-	if !request.LongOutput {
+// 改发普通请求，单轮实际写不到 32768 以上的话续写就失去作用；代价只在输出确实超过 32768 时多一轮。
+//
+// 其余按模拟续写：结构化输出（JSON 模式或 response schema：上游按约束解码要求回复从头就是一个完整的 JSON，第二轮不会接着写半截的 JSON）建
+// “只体面结束”的计划；总上限超过单轮上限时建可延长的计划；否则（客户端给出的上限一轮就够、LONG_OUTPUT_MAX_TOKENS 为 0 或不超过单轮上限）
+// 建“只救援”的计划。不延长的计划第一轮请求不改，总上限取第一轮实际发送的上限（客户端上限套用 MIN_OUTPUT_TOKENS 下限、不超过单轮上限；
+// 客户端没给时为单轮上限）
+func newContinuationPlan(request GenerateRequest, defaults GenerationDefaults, modelID string) (*longOutputPlan, string) {
+	return newContinuationPlanFor(request, defaults, modelID, ChannelPlayground)
+}
+
+// newContinuationPlanFor 按发送通道生成续写计划（见 newContinuationPlan）：经 Build 发送时不建官网续写计划（Build 的 Gemini API 编码没有官网续写的
+// field 46 与续写 token，能力码 91 的模型按模拟续写），原生预填充的拒绝记忆按“模型 + 通道”
+func newContinuationPlanFor(request GenerateRequest, defaults GenerationDefaults, modelID string, channel Channel) (*longOutputPlan, string) {
+	if channel == ChannelBuild {
+		defaults.ContinuedOutputTokens = 0
+	}
+	if !request.LongOutput && !request.FullOutput || legacyLongRequest(request) {
+		// 抗截断关闭的 long- 请求不建抗截断的续写计划（按抗截断之前的规则，见 legacy_long.go）
 		return nil, ""
 	}
 	switch {
@@ -217,34 +294,40 @@ func newLongOutputPlan(request GenerateRequest, defaults GenerationDefaults, mod
 	// 客户端给出的输出上限按普通请求的规则先套用最大输出下限（MIN_OUTPUT_TOKENS，不超过模型单轮上限），再作为总上限
 	config = applyOutputFloor(config, request.MinOutputTokens, defaults.MaxOutputTokens)
 	clientLimit := config.MaxOutputTokens != nil && *config.MaxOutputTokens > 0
+	structured := structuredOutput(config)
 	if defaults.ContinuedOutputTokens > 0 {
 		total := defaults.ContinuedOutputTokens
 		if clientLimit {
 			total = min(*config.MaxOutputTokens, max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens))
 		}
-		if total <= continuationRoundTokens {
-			return nil, fmt.Sprintf("总上限 %d 不超过官网续写的单轮上限 %d", total, continuationRoundTokens)
+		if total > continuationRoundTokens {
+			return &longOutputPlan{
+				official: true, full: request.FullOutput, extend: true, structured: structured, model: modelID, total: total,
+				roundLimit: continuationRoundTokens, catalogLimit: defaults.MaxOutputTokens,
+			}, ""
 		}
-		return &longOutputPlan{official: true, model: modelID, total: total, roundLimit: continuationRoundTokens}, ""
+		// 总上限一轮就够：不分轮，按下面的模拟续写计划（只救援，或结构化输出的只体面结束）
 	}
-	if structuredOutput(config) {
-		return nil, "结构化输出（JSON Schema 或 JSON 模式）不能模拟续写"
+	// first 为第一轮按普通请求编码时实际发送的输出上限（编码时客户端上限超过单轮上限按单轮上限，没给时按单轮上限）
+	first := defaults.MaxOutputTokens
+	if clientLimit {
+		first = min(*config.MaxOutputTokens, defaults.MaxOutputTokens)
 	}
-	if len(request.Tools.Google) > 0 || request.Tools.GoogleSearch != nil {
-		return nil, "请求带 Google 内置工具（联网搜索、URL Context、地图、代码执行），来源与引用位置按单轮给出，不能模拟续写"
+	// 原样以模型轮结尾与客户端预填充共用名单与拒绝记忆（prefill.go）：近期在这个通道被拒过的模型直接补用户消息
+	prefill := NativePrefillModel(modelID) && !prefillRecentlyRejected(channel, modelID, time.Now())
+	plan := &longOutputPlan{model: modelID, full: request.FullOutput, total: first, roundLimit: defaults.MaxOutputTokens, prefill: prefill}
+	if structured {
+		plan.structured = true
+		return plan, ""
 	}
 	total := request.LongOutputDefaultTokens
 	if clientLimit {
 		total = *config.MaxOutputTokens
-	} else if total <= 0 {
-		return nil, "客户端没有给出最大输出且 LONG_OUTPUT_MAX_TOKENS=0（不模拟续写）"
 	}
-	if total <= defaults.MaxOutputTokens {
-		return nil, fmt.Sprintf("总上限 %d 不超过模型单轮上限 %d", total, defaults.MaxOutputTokens)
+	if total > defaults.MaxOutputTokens {
+		plan.total, plan.extend = total, true
 	}
-	// 原样以模型轮结尾与客户端预填充共用名单与拒绝记忆（prefill.go）：近期在 Playground 被拒过的模型直接补用户消息
-	prefill := NativePrefillModel(modelID) && !prefillRecentlyRejected(ChannelPlayground, modelID, time.Now())
-	return &longOutputPlan{model: modelID, total: total, roundLimit: defaults.MaxOutputTokens, prefill: prefill}, ""
+	return plan, ""
 }
 
 // structuredOutput 判断请求要求结构化输出：带 response schema，或输出 MIME 类型不是普通文本（application/json、text/x.enum 等）
@@ -257,8 +340,8 @@ func structuredOutput(config GenerationConfig) bool {
 }
 
 // shiftGrounding 把模拟续写后续轮次的搜索来源（groundingMetadata）里正文片段的位置换算到合并后的正文：上游按本轮的正文给出位置
-// （字节），offset 为本轮正文第 0 字节在合并正文中的位置（之前各轮放行的正文字节数减去接缝去掉的重复字节数）。没有位置（EndIndex 为 0）
-// 的片段原样保留。Playground 的引用（citationMetadata）只有地址与标题、不带位置，不需要换算
+// （字节），offset 为本轮正文第 0 字节在合并正文中的位置（之前各轮放行的正文字节数减去接缝去掉的、加上补上的字节数）。没有位置
+// （EndIndex 为 0）的片段原样保留。Playground 的引用（citationMetadata）只有地址与标题、不带位置，不需要换算
 func shiftGrounding(grounding GroundingMetadata, offset int) *GroundingMetadata {
 	if offset != 0 && len(grounding.Supports) > 0 {
 		supports := slices.Clone(grounding.Supports)
@@ -273,12 +356,72 @@ func shiftGrounding(grounding GroundingMetadata, offset int) *GroundingMetadata 
 	return &grounding
 }
 
+// roundHistory 为模拟续写各轮放行的片段（下一轮的模型轮按它构造，docs/anti-truncation.md 3.10.3 第 4 条）：相邻的正文并成一个文字 part，
+// 代码执行与执行结果按出现的顺序各一个 part，都不带签名（与已在生产运行的模拟续写相同，模型轮是纯内容）。没有代码执行时只有一个文字 part，
+// 与原先按合并正文构造的模型轮相同；函数调用与媒体输出所在的一轮之后不再续写，不进模型轮
+type roundHistory struct {
+	parts []Part
+	text  *strings.Builder
+}
+
+// addText 并入一段正文
+func (history *roundHistory) addText(text string) {
+	if text == "" {
+		return
+	}
+	if history.text == nil {
+		history.text = &strings.Builder{}
+		history.parts = append(history.parts, Part{})
+	}
+	history.text.WriteString(text)
+	history.parts[len(history.parts)-1].Text = history.text.String()
+}
+
+// addPart 追加一个代码执行或执行结果片段（去掉签名），之后的正文另起一个文字 part
+func (history *roundHistory) addPart(part Part) {
+	part.ThoughtSignature = ""
+	history.parts = append(history.parts, part)
+	history.text = nil
+}
+
+// clone 返回独立的副本（救援换号接着写时从续写状态取：这次尝试在交出新的状态之前失败时，换号循环把原状态挂到下一次尝试上，原状态不能被改）
+func (history roundHistory) clone() roundHistory {
+	copied := roundHistory{parts: slices.Clone(history.parts)}
+	if history.text != nil {
+		copied.text = &strings.Builder{}
+		copied.text.WriteString(history.text.String())
+	}
+	return copied
+}
+
+// snapshot 返回当前的片段（副本）
+func (history *roundHistory) snapshot() []Part {
+	return slices.Clone(history.parts)
+}
+
 // mode 返回续写方式
 func (plan *longOutputPlan) mode() string {
-	if plan.official {
+	switch {
+	case plan.official:
 		return ContinuationOfficial
+	case plan.broken:
+		return ContinuationSimulatedAfterOfficial
 	}
 	return ContinuationSimulated
+}
+
+// afterOfficialBreak 返回官网续写某一轮中途断开（判定表第 22 行）之后改用的模拟续写计划（docs/anti-truncation.md 3.11.2）：本请求从下一轮起
+// 永久按模拟续写的编码与规则（中途断开时没有续写凭证，不再切回官网续写）。单轮上限按模型目录的单轮上限（不再用官网的 32768），总上限与
+// 能否延长不变；能否原样以模型轮结尾按 prefill.go 的名单与拒绝记忆（按“模型 + 通道”）现算，不在名单里的模型（如 gemini-4-argon）补用户消息
+// 加续写提示。结构化输出照样只体面结束（第二轮会从头再出一个 JSON）；结束标记与工具包裹照官网计划的原样都不加（不在中途改系统指令）
+func (plan *longOutputPlan) afterOfficialBreak(channel Channel, now time.Time) *longOutputPlan {
+	switched := *plan
+	switched.official, switched.broken = false, true
+	if plan.catalogLimit > 0 {
+		switched.roundLimit = plan.catalogLimit
+	}
+	switched.prefill = NativePrefillModel(plan.model) && !prefillRecentlyRejected(channel, plan.model, now)
+	return &switched
 }
 
 // prefillMode 返回模拟续写下一轮的接续方式
@@ -292,10 +435,14 @@ func (plan *longOutputPlan) prefillMode() string {
 	return ContinuationPrefillPrompt
 }
 
-// firstRequest 返回第一轮的请求：官网续写按第 0 轮编码；模拟续写第一轮的输出上限为 min(单轮上限, 总上限)（与普通请求按模型上限发送相同）
+// firstRequest 返回第一轮的请求：官网续写按第 0 轮编码；可延长的模拟续写第一轮的输出上限为 min(单轮上限, 总上限)（与普通请求按模型上限
+// 发送相同）；不延长的计划不改（与普通请求逐字节相同）
 func (plan *longOutputPlan) firstRequest(request GenerateRequest) GenerateRequest {
 	if plan.official {
 		request.continuation = &officialContinuation{total: plan.total}
+		return request
+	}
+	if !plan.extend {
 		return request
 	}
 	limit := min(plan.roundLimit, plan.total)
@@ -310,25 +457,122 @@ func (plan *longOutputPlan) officialRound(request GenerateRequest, round int, to
 	return request
 }
 
-// simulatedRound 返回模拟续写下一轮的请求：已输出的正文作为模型轮接在历史末尾（历史本来以模型轮结尾时并进那一轮），
-// 不能原生预填充时再补一条请模型接着写的用户消息；输出上限为 limit，思考强度降到最低（续写只需要接着写，思考只保留在第一轮）
-func (plan *longOutputPlan) simulatedRound(request GenerateRequest, text string, limit int64) GenerateRequest {
-	contents := slices.Clone(request.Contents)
-	if count := len(contents); count > 0 && contents[count-1].Role == RoleAssistant {
-		last := contents[count-1]
-		last.Parts = append(slices.Clone(last.Parts), Part{Text: text})
-		contents[count-1] = last
-	} else {
-		contents = append(contents, Content{Role: RoleAssistant, Parts: []Part{{Text: text}}})
-	}
+// simulatedRound 返回模拟续写下一轮（延长轮与救援轮）的请求：已输出的片段（正文与代码执行，见 roundHistory）作为模型轮接在历史末尾
+// （历史本来以模型轮结尾时并进那一轮），不能原生预填充时再补一条请模型接着写的用户消息（ContinuationPrompt，加了结束标记时后面接一句，
+// 见 continuationPrompt）；parts 为空（只交出了思考、还没有正文）时不带模型轮、不加提示（空正文的模型轮编码直接失败，见 encodeContents）。
+// 输出上限为 limit，思考强度降到最低（续写只需要接着写，思考只保留在第一轮）。工具、工具配置、安全设置与系统指令照原请求（工具说明由调用方
+// 按轮设置；结束标记规则与历史补的标记随请求带着）
+func (plan *longOutputPlan) simulatedRound(request GenerateRequest, parts []Part, limit int64) GenerateRequest {
+	prompt := ""
 	if !plan.prefill {
-		contents = append(contents, Content{Role: RoleUser, Parts: []Part{{Text: PrefillContinuationPrompt}}})
+		prompt = continuationPrompt(request)
 	}
-	request.Contents = contents
+	return plan.roundWithPrompt(request, parts, limit, prompt)
+}
+
+// roundWithPrompt 为 simulatedRound 的构造：prompt 为补在最后的用户消息，为空时原样以模型轮结尾（原生预填充）。标记核对轮一律补
+// MarkerCheckPrompt（docs/anti-truncation.md 3.8.1）。官网续写中途断开之后的救援轮（afterOfficialBreak）收到的是按官网续写编码的第一轮请求：
+// 一律去掉官网续写的设置（不写 generation config field 46、恢复根 field 11、不带续写 token），按模拟续写编码
+func (plan *longOutputPlan) roundWithPrompt(request GenerateRequest, parts []Part, limit int64, prompt string) GenerateRequest {
+	request.continuation = nil
+	if len(parts) > 0 {
+		contents := slices.Clone(request.Contents)
+		if count := len(contents); count > 0 && contents[count-1].Role == RoleAssistant {
+			last := contents[count-1]
+			last.Parts = append(slices.Clone(last.Parts), parts...)
+			contents[count-1] = last
+		} else {
+			contents = append(contents, Content{Role: RoleAssistant, Parts: parts})
+		}
+		if prompt != "" {
+			contents = append(contents, Content{Role: RoleUser, Parts: []Part{{Text: prompt}}})
+		}
+		request.Contents = contents
+	}
 	request.Config.MaxOutputTokens = &limit
 	request.MinOutputTokens = 0
 	request.Config = lowerContinuationThinking(request.Config)
 	return request
+}
+
+// nextRound 为续写循环决定发的下一轮
+type nextRound struct {
+	// kind 为救援轮的种类，0 为延长轮
+	kind rescueKind
+	// plain 为不带模型轮、不加提示（只交出了思考、还没有正文）；keepThinking 为保留原思考配置（断流类的这种重发）
+	plain, keepThinking bool
+	// limit 为这一轮的输出上限（模拟续写）；official、token 为官网续写的轮次（从 0 计）与续写 token
+	limit    int64
+	official int
+	token    string
+	// hint 为救援轮加在系统指令末尾的工具说明（见 tool_unavailable_hint.go），不加时为空；延长轮恒为空
+	hint string
+	// wrap 为下一轮仍用工具包裹（回执续接，见 wrap.go），instruction 为最新一批最后一条回执带的指令；degrade 为下一轮是包裹降级之后的第一轮
+	// （合并成纯文本模型轮、补用户消息，docs/anti-truncation.md 3.6.8）；wrapPrefill 为包裹的下一轮写进日志的接续方式
+	wrap, degrade bool
+	instruction   string
+	wrapPrefill   string
+	// switched 为官网续写中途断开之后改用模拟续写的第一轮（docs/anti-truncation.md 3.11）：方式写“模拟续写（官网续写中断后）”
+	switched bool
+}
+
+// mode 返回下一轮写进日志的方式（仍包裹的回执续接轮为包裹续写或包裹核对，包裹降级之后的轮不算包裹）
+func (next nextRound) mode(plan *longOutputPlan) string {
+	switch {
+	case next.switched:
+		return ContinuationSimulatedAfterOfficial
+	case next.wrap && next.kind == rescueWrapCheck:
+		return ContinuationWrapCheck
+	case next.wrap && next.kind != rescueThought:
+		return ContinuationWrapContinue
+	case next.kind == 0, next.degrade && next.kind == rescueWrapMore:
+		// “发一段就停”的降级轮（docs/anti-truncation.md 3.6.8）已去掉 final 声明、是纯文本续写，记为模拟续写（接续方式补用户消息），不记包裹续写；
+		// W8 第 2 次的降级轮按它的触发记为异常结束续写
+		return plan.mode()
+	}
+	return next.kind.mode()
+}
+
+// prefill 返回下一轮写进日志的接续方式（标记核对轮一律补用户消息）
+func (next nextRound) prefill(plan *longOutputPlan) string {
+	switch {
+	case next.plain:
+		return ContinuationPrefillPlain
+	case next.wrap:
+		return next.wrapPrefill
+	case next.kind == rescueMarker, next.degrade:
+		return ContinuationPrefillPrompt
+	}
+	return plan.prefillMode()
+}
+
+// native 判断下一轮原样以模型轮结尾（模拟续写、能原生预填充、带模型轮，不是标记核对轮，也不是包裹的回执续接与降级轮）：上游以 400 拒绝时
+// 在这一轮内改补用户消息重发
+func (next nextRound) native(plan *longOutputPlan) bool {
+	return !plan.official && plan.prefill && !next.plain && next.kind != rescueMarker && !next.wrap && !next.degrade
+}
+
+// roundRequest 返回下一轮的请求（parts 为之前各轮放行的片段）。官网续写的延长轮复制原请求（含第一轮的工具说明：同一次生成由上游接着写）；
+// 模拟续写的各轮按这一轮的决定设置工具说明（救援轮按上一轮的迹象，延长轮不加），不沿用第一轮的
+func (plan *longOutputPlan) roundRequest(request GenerateRequest, parts []Part, next nextRound) GenerateRequest {
+	if plan.official && next.kind == 0 {
+		return plan.officialRound(request, next.official, next.token)
+	}
+	if next.plain {
+		parts = nil
+	}
+	var round GenerateRequest
+	if next.kind == rescueMarker {
+		round = plan.roundWithPrompt(request, parts, next.limit, MarkerCheckPrompt)
+	} else {
+		round = plan.simulatedRound(request, parts, next.limit)
+	}
+	round.toolHint = next.hint
+	if next.keepThinking {
+		// 断流类的不带模型轮重发：断流不是预算问题，按原思考配置（docs/anti-truncation.md 3.4 第 10 行）
+		round.Config.ReasoningEffort, round.Config.ThinkingBudget = request.Config.ReasoningEffort, request.Config.ThinkingBudget
+	}
+	return round
 }
 
 // lowerContinuationThinking 把模拟续写后续轮次的思考强度降到最低，只降不升：客户端已经要求不思考或最低思考（思考强度 none、minimal，
@@ -347,6 +591,20 @@ func lowerContinuationThinking(config GenerationConfig) GenerationConfig {
 	return config
 }
 
+// thinkingLowered 判断 lowerContinuationThinking 改变了思考设置（客户端本来就是最低或关闭思考时为假）
+func thinkingLowered(before, after GenerationConfig) bool {
+	if before.ReasoningEffort != after.ReasoningEffort {
+		return true
+	}
+	switch {
+	case before.ThinkingBudget == nil && after.ThinkingBudget == nil:
+		return false
+	case before.ThinkingBudget == nil || after.ThinkingBudget == nil:
+		return true
+	}
+	return *before.ThinkingBudget != *after.ThinkingBudget
+}
+
 // completeOutputTokens 在上游没有给出正文 token 时按总量减去输入、工具与思考补上
 func completeOutputTokens(usage Usage) Usage {
 	if usage.OutputTokensMissing {
@@ -358,7 +616,9 @@ func completeOutputTokens(usage Usage) Usage {
 
 // mergeContinuedUsage 合并续写前后两轮的用量：正文、思考与工具用量逐轮累加。官网续写以新一轮为基础（与上游一致：输入取新一轮，
 // 总量为新一轮总量加之前各轮的这三项）；模拟续写以第一轮为基础：后续轮次的输入含已输出的正文（作为模型轮发回上游），
-// 不是客户端的输入，输入取第一轮，总量为之前的总量加新一轮的这三项（各轮实际的输入写在请求日志的每轮进度里）
+// 不是客户端的输入，输入取第一轮，总量为之前的总量加新一轮的这三项（各轮实际的输入写在请求日志的每轮进度里）。official 按新一轮的编码：
+// 官网续写中途断开之后改用模拟续写的各轮按模拟方式，输入取之前（官网续写各轮合并后）的基准；官网续写编码而中途出错、上游没有给出用量的
+// 一轮同样按模拟方式（见 decodeRounds 的 mergeRound）
 func mergeContinuedUsage(previous Usage, next Usage, official bool) Usage {
 	previous = completeOutputTokens(previous)
 	next = completeOutputTokens(next)
@@ -377,75 +637,16 @@ func mergeContinuedUsage(previous Usage, next Usage, official bool) Usage {
 	return merged
 }
 
-// seamGuard 为模拟续写新一轮开头的接缝处理：扣住开头最多 seamWindow 字节的正文，与已输出正文的末尾比对，去掉重复的部分后放行
-type seamGuard struct {
-	tail    string
-	pending strings.Builder
-	// held 为最后一个被扣住的正文事件（放行时沿用它的模型名与累计正文数）
-	held   Event
-	active bool
-	// trimmed 为比对后去掉的重复字节数（本轮正文开头与已输出正文末尾相同的部分）
-	trimmed int
-}
-
-// newSeamGuard 以已输出正文的末尾（最多 seamWindow 字节）建立接缝处理
-func newSeamGuard(text string) *seamGuard {
-	if len(text) > seamWindow {
-		text = text[len(text)-seamWindow:]
-	}
-	return &seamGuard{tail: text, active: text != ""}
-}
-
-// hold 扣住一个正文事件，返回是否已凑够比对窗口
-func (seam *seamGuard) hold(event Event) bool {
-	seam.pending.WriteString(event.Text)
-	seam.held = event
-	return seam.pending.Len() >= seamWindow
-}
-
-// release 比对并返回放行的正文事件（没有可放行的正文时 ok 为假）；之后不再扣住
-func (seam *seamGuard) release() (Event, bool) {
-	if !seam.active {
-		return Event{}, false
-	}
-	seam.active = false
-	text := seam.pending.String()
-	seam.pending.Reset()
-	if text == "" {
-		return Event{}, false
-	}
-	seam.trimmed = seamOverlap(seam.tail, text)
-	text = text[seam.trimmed:]
-	if text == "" {
-		return Event{}, false
-	}
-	event := seam.held
-	event.Text = text
-	return event, true
-}
-
-// seamOverlap 返回 next 开头与 tail 末尾重复的最长字节数（不少于 seamMinOverlap，否则为 0）。tail 与 next 都是合法 UTF-8：
-// 相同的字节序列在 next 中从字符边界开始、以完整字符结束，去掉后剩下的仍是合法 UTF-8
-func seamOverlap(tail string, next string) int {
-	for length := min(len(tail), len(next)); length >= seamMinOverlap; length-- {
-		if strings.HasSuffix(tail, next[:length]) {
-			return length
-		}
-	}
-	return 0
-}
-
 // longRound 为续写循环中一轮的观察结果
 type longRound struct {
 	usage  *Usage
 	finish *Event
 	parts  generatedOutputParts
-	// textBytes 为这一轮放行的正文字节数；tools 为有工具调用；otherOutput 为有代码执行或媒体输出；grounding 为有搜索来源
-	// （groundingMetadata：来源列表与片段位置按单轮给出，合并不了）
-	textBytes   int
-	tools       bool
-	otherOutput bool
-	grounding   bool
+	// textBytes 为这一轮放行的正文字节数，progress 为放行的正文去掉空白后不为空；tools 为有工具调用，media 为有媒体输出
+	// （代码执行与搜索来源不再停止续写，不另记）；reasoning 为有思考（后续轮次在丢弃之前统计）
+	textBytes              int
+	progress, tools, media bool
+	reasoning              bool
 	// received 为这一轮收到过用量与结束之外的事件（流尾拒绝原生续写时据此判断这一轮还没有任何输出）
 	received bool
 }
@@ -464,7 +665,7 @@ func (round *longRound) usageOrEstimate(request GenerateRequest, first bool) Usa
 }
 
 // longOutputRounds 记录一次 Generate 里 long- 请求的续写是否已决定发第二轮：之后 Generate 不再重新生成（重新生成只在第一轮、
-// 还没向下游交出任何事件时发生），也不再按原生续写被拒改回补用户消息（续写轮内自己处理，见 decodeLongRounds）。
+// 还没向下游交出任何事件时发生），也不再按原生续写被拒改回补用户消息（续写轮内自己处理，见 decodeRounds）。
 // delivered 为 Generate 已经向下游交出过事件（与它判断能否重新生成的标记相同：隐藏的思考、停止序列暂存的正文不算）。
 // 每次 Generate 一个，重新生成的各次发送共用
 type longOutputRounds struct {
@@ -473,6 +674,14 @@ type longOutputRounds struct {
 	// holdsTools 为工具约束要求必须调用（Generate 扣住事件到第一个通过核对的调用，见 tool_guard.go）：还没调用就结束的第一轮
 	// 是违约，可能被重新生成放弃
 	holdsTools bool
+	// antiTruncation 为这次 Generate 建出了续写计划（抗截断范围内，见 newContinuationPlan）：交出前另按空回复、只有思考重新生成
+	antiTruncation bool
+	// same 为请求的同因护栏状态（换号的各次尝试与改用其他模型共用，见 same_cause.go）：本请求交出前已因 MALFORMED_RESPONSE 重新生成过时，
+	// 交出后再出现视为“再次出现”，不续写（判定表第 7a 行）
+	same *SameCauseGuard
+	// wrapLast 为用了工具包裹的这次发送最近一轮的摘要（幽灵调用、参数不符、结束说明里被调用的名字，见 wrap.go）：Generate 交出前重新生成时据此
+	// 决定加不加包裹专用说明。只在解码 goroutine 里读写
+	wrapLast wrapRoundInfo
 }
 
 // started 判断续写已决定发第二轮
@@ -488,19 +697,155 @@ func (rounds *longOutputRounds) markDelivered() {
 }
 
 // mayRegenerate 判断只有一轮就结束的第一轮可能被 Generate 重新生成放弃：还没向下游交出任何事件，结束原因又是 Generate 因之重新生成的
-// （regenerableFinish：函数调用格式错误、意外的工具调用、响应格式异常），或工具约束要求必须调用（扣住事件时还没交出事件就是还没有调用）
-func (rounds *longOutputRounds) mayRegenerate(finishReason string) bool {
-	return rounds != nil && !rounds.delivered.Load() && (regenerableFinish(finishReason) || rounds.holdsTools)
+// （regenerableFinish：函数调用格式错误、意外的工具调用、响应格式异常；抗截断范围内另有空回复、只有思考），或工具约束要求必须调用
+// （扣住事件时还没交出事件就是还没有调用）
+func (rounds *longOutputRounds) mayRegenerate(finish *Event, parts generatedOutputParts) bool {
+	if rounds == nil || rounds.delivered.Load() {
+		return false
+	}
+	if rounds.holdsTools {
+		return true
+	}
+	if finish == nil {
+		return false
+	}
+	return regenerableFinish(finish.FinishReason) || rounds.antiTruncation && outputRegeneration(finish, &parts) != regenerateNone
 }
 
-// decodeLongRounds 解码 long- 请求的第一轮并按计划续写（见文件开头说明），各轮输出依次交给 emit；用量与结束事件只在最后发出一次。
-// ctx 为 Generate 的原始上下文（续写的后续轮次在它上面发送，不用重发的上下文，见文件开头说明），rounds 为本次 Generate 的续写记录；
-// first 为第一轮的响应体（source 读的就是它，Generate 持有，可以为 nil；sendPlayground 已换成只关一次的包装，见 onceCloseBody）：
-// 发送第二轮之前先关闭它（见 closePrevious）
-func (c *Client) decodeLongRounds(
-	ctx context.Context, plan *longOutputPlan, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext,
-	source io.Reader, first io.Closer, emit func(Event) error, rounds *longOutputRounds,
+// roundWire 为续写循环各轮的编码、发送与解码方式：Playground 为 GenerateContent 帧（playgroundRoundWire），Build 为 Gemini API 经代理
+// （buildRoundWire，见 build.go）。判定表、护栏、接缝、结束标记与工具说明都在续写循环里，两个通道共用
+type roundWire interface {
+	// channel 返回发送通道（原生预填充的拒绝记忆按“模型 + 通道”）
+	channel() Channel
+	// send 编码并发送续写的下一轮（同一租约）
+	send(ctx context.Context, request GenerateRequest) (*RPCResponse, error)
+	// newDecoder 返回一轮的解码器（各轮共用本请求的解码容错记录）
+	newDecoder(ctx context.Context, setup roundSetup) roundDecoder
+	// streamed 判断各轮的响应是否边生成边到达：Playground 与 Build 流式为真；Build 单次调用整段生成完才一次返回、生成期间没有任何上游字节，为假
+	// （生成服务据此不按正文开始后上游静默判断，见 ContinuationProgress.Unary）
+	streamed() bool
+}
+
+// roundSetup 为一轮解码的设置：official 为按官网续写编码（continueAtMaxTokens 为本轮的累计上限低于总上限），wrapCalls 为这一轮发出的请求用了
+// 工具包裹（带 final 调用的帧也记形态）。Build 没有官网续写
+type roundSetup struct {
+	official, continueAtMaxTokens, wrapCalls bool
+}
+
+// roundFinishState 为一轮完成帧的结束状态
+type roundFinishState struct {
+	// code 为完成帧的结束原因编号（中断记录写编号，见 generationCause；没有编号时为 -1），padded 为由 flushPendingFinish 补出的 unspecified
+	code   int64
+	padded bool
+	// continuationRequired 为官网续写要求下一轮（终止原因 22 或带续写 token 的 max_tokens），token 为下一轮的续写 token
+	continuationRequired bool
+	token                string
+	// unreadable 为这一轮只出现过读不出的结束原因、因出错没有补成 unspecified（按明确拦截处理，判定表第 16 行），unreadableMessage 为那一帧的结束说明
+	unreadable        bool
+	unreadableMessage string
+	// official 为这一轮按官网续写编码解码（读续写 token）；midToken 为这一轮第一个带续写 token 的中间帧的序号（从 1 计，没有时为 0），只作观测
+	// （官网续写中途断开时上游有没有在中间帧给过续写凭证，写进中断记录，见 interrupt_record.go）。Build 没有官网续写，恒为零值
+	official bool
+	midToken int
+}
+
+// roundDecoder 为续写循环里一轮的解码（Playground 为 FrameDecoder，Build 为 BuildStreamDecoder）：续写循环与中断记录只经它读这一轮的状态
+type roundDecoder interface {
+	// decodeRound 解码这一轮的响应（含流尾状态），事件依次交给 emit。回答已经完整之后的读流中断与完成帧 stop 之后的流尾错误记在解码器上
+	// （pendingBreak、stopTrailer），返回 nil
+	decodeRound(source io.Reader, emit func(Event) error) error
+	// End 校验这一轮出现了完成帧
+	End() error
+	// stopCompleted 判断这一轮已经以 stop 完成、之后没有再交出内容
+	stopCompleted() bool
+	// noteCompletedBreak 记下完成帧 stop 之后读流出错（读到一半的值，不是上游的流尾状态）按正常完成
+	noteCompletedBreak(err error)
+	// pendingBreak 返回按正常完成处理的读流中断（没有时为 nil）；stopTrailer 返回完成帧 stop 之后的流尾错误（没有时为 nil）
+	pendingBreak() *streamBreak
+	stopTrailer() *CompletedTrailerError
+	// shapes 返回这一轮带内容的帧的形态（判定表第 21 行，见 frame_shape.go）
+	shapes() *frameShapeTracker
+	// retainedUsage 返回解码器里留着的用量（官网续写转入下一轮的这一轮不发用量事件；断流的这一轮为最近一帧的用量）
+	retainedUsage() *Usage
+	// finishState 返回这一轮完成帧的结束状态
+	finishState() roundFinishState
+}
+
+// playgroundRoundWire 为 Playground 通道续写各轮的编码、发送与解码（GenerateContent 帧）
+type playgroundRoundWire struct {
+	client   *Client
+	defaults GenerationDefaults
+	runtime  RequestContext
+}
+
+func (wire *playgroundRoundWire) channel() Channel {
+	return ChannelPlayground
+}
+
+func (wire *playgroundRoundWire) streamed() bool {
+	return true
+}
+
+func (wire *playgroundRoundWire) send(ctx context.Context, request GenerateRequest) (*RPCResponse, error) {
+	return wire.client.sendLongRound(ctx, request, wire.defaults, wire.runtime)
+}
+
+func (wire *playgroundRoundWire) newDecoder(ctx context.Context, setup roundSetup) roundDecoder {
+	decoder := NewFrameDecoder()
+	// 各轮共用本请求的解码容错记录：同一种容错整个请求只写一行
+	decoder.tolerance = decodeToleranceFrom(ctx)
+	// 抗截断范围内：完成帧 stop 之后的流尾错误按回答已完整处理（判定表第 15 行，见 completed_trailer.go）
+	decoder.acceptCompletedTrailer = true
+	decoder.continuable, decoder.continueAtMaxTokens = setup.official, setup.official && setup.continueAtMaxTokens
+	decoder.wrapCalls = setup.wrapCalls
+	return decoder
+}
+
+func (d *FrameDecoder) decodeRound(source io.Reader, emit func(Event) error) error {
+	return DecodeGenerateStream(source, d, emit)
+}
+
+func (d *FrameDecoder) noteCompletedBreak(err error) {
+	d.streamBreak = newStreamBreak(gcMethod, "完成帧之后", err)
+}
+
+func (d *FrameDecoder) pendingBreak() *streamBreak { return d.streamBreak }
+
+func (d *FrameDecoder) stopTrailer() *CompletedTrailerError { return d.trailerAfterStop }
+
+func (d *FrameDecoder) shapes() *frameShapeTracker { return &d.shape }
+
+func (d *FrameDecoder) retainedUsage() *Usage { return d.usage }
+
+func (d *FrameDecoder) finishState() roundFinishState {
+	return roundFinishState{
+		code: d.finishCode, padded: d.finishPadded, continuationRequired: d.continuationRequired, token: d.continuation,
+		unreadable: d.pendingFinish && !d.finished, unreadableMessage: d.pendingFinishMessage,
+		official: d.continuable, midToken: d.midTokenFrame,
+	}
+}
+
+// errSeamRewrite 为续写轮开头与本条回复的开头相同（从头重写，见 seam.go 的规则 4）：丢弃这一轮，停止续写
+var errSeamRewrite = errors.New("续写轮从头重写")
+
+// officialBreakAfterCallStop 为官网续写在之前的轮次已交出客户端函数调用或媒体输出之后中途断开、不改用模拟续写的原因（写进日志）
+const officialBreakAfterCallStop = "官网续写中途断开，之前的轮次已交出函数调用或媒体输出，不改用模拟续写"
+
+// decodeRounds 解码 long- 请求的第一轮并按计划续写与救援（见文件开头说明与 rescue.go），各轮输出依次交给 emit；用量与结束事件只在最后发出一次。
+// ctx 为 Generate 的原始上下文（续写的后续轮次在它上面发送，不用重发的上下文，见文件开头说明），rounds 为本次 Generate 的续写记录；wire 为发送
+// 通道的编码、发送与解码方式（Playground 或 Build，见 roundWire）；first 为第一轮的响应体（source 读的就是它，Generate 持有，可以为 nil；
+// sendPlayground、sendBuild 已换成只关一次的包装，见 onceCloseBody）：发送第二轮之前先关闭它（见 closePrevious），第一轮被生成服务结束时也关闭它
+func (c *Client) decodeRounds(
+	ctx context.Context, plan *longOutputPlan, request GenerateRequest, wire roundWire,
+	source io.Reader, first io.Closer, emit func(Event) error, rounds *longOutputRounds, firstSent time.Time,
 ) error {
+	// resume 为救援换号交出的续写状态（第 7 步，见 resume.go）：这次 Generate 在新账号上接着写，第 0 轮直接发状态里的续写轮（first 为 nil，由下面的
+	// sendRound 预占、等准入并发送），计数、用量与已写内容从状态接着算
+	resume := request.Resume
+	request.Resume = nil
+	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：每一轮解码结束时记一段；roundSent 为当前这一轮的发送时刻
+	trail := generationTrailFrom(ctx)
+	roundSent := firstSent
 	// attached 为第二轮起正在读的这一轮的响应体（关闭时一并注销取消时关闭的登记），请求结束时关闭
 	var attached io.Closer
 	defer func() {
@@ -524,34 +869,114 @@ func (c *Client) decodeLongRounds(
 		}
 	}
 	var merged *Usage
+	// text 为之前各轮放行的正文（合并后，接缝比对与搜索来源的位置换算用）；history 为之前各轮放行的片段（正文与代码执行，下一轮的
+	// 模型轮按它构造）；visible 为各轮累计放行的正文字节数（判定表的 S）。官网续写的各轮同样累计：中途断开改用模拟续写时（afterOfficialBreak）
+	// 已写的片段作为救援轮的模型轮发回，接缝按已写的正文比对（docs/anti-truncation.md 3.11.2）
 	var text strings.Builder
-	// output 为之前各轮的输出 token（正文与思考），计入总上限
+	var history roundHistory
+	visible := 0
+	// called 为之前各轮交出过客户端函数调用或媒体输出（官网续写的延长轮在有函数调用的一轮之后照样接着写）：模拟续写的模型轮放不进函数调用，
+	// 官网续写之后中途断开时不改用模拟续写（见 officialBreakAfterCallStop）
+	called := false
+	// replyStart 为第一轮之前本条回复已有的正文（客户端预填充或“继续”的那条模型消息）：结束标记过滤器据此与之前各轮放行的正文接上代码栅栏状态
+	replyStart := prefillText(request.Contents)
+	// output 为之前各轮的输出 token（正文与思考），计入总上限；total 为本请求的输出总上限（思考耗尽重发后改为“已输出 + 第一轮上限”）
 	var output int64
-	roundLimit := min(plan.roundLimit, plan.total)
-	// roundCtx 为第二轮起当前这一轮的上下文（等号池准入、发送与关闭响应体都用它）：生成服务经 ContinuationProgress.Interrupt
-	// 结束这一轮时取消它，续写按这一轮失败体面结束；ctx 本身结束（客户端断开、取消）时随之结束
-	roundCtx, cancelRound := ctx, context.CancelCauseFunc(func(error) {})
+	total := plan.total
+	firstLimit := min(plan.roundLimit, plan.total)
+	roundLimit := firstLimit
+	run := newRescueRun(request, rounds)
+	// wrap 为工具包裹的跨轮状态（第一轮发出的请求用了包裹时才有，见 wrap.go）：拆包、回执续接、拼接与去重、降级
+	wrap := newWrapRun(ctx, request)
+	// fullOnly 为只带 full- 的请求（不叠加 long-）：只在决定发下一轮或已经是第 2 轮起时报告“这一轮结束”
+	fullOnly := plan.full && !request.LongOutput
+	// next 为决定发的下一轮（第一轮为 nil）；startRound 为这次解码的第一轮的轮次（从 0 计；换号接着写时为状态里的续写轮）
+	var next *nextRound
+	startRound := 0
+	if resume != nil {
+		// 换号接着写（docs/anti-truncation.md 3.12.2 共同部分第 4 条）：计数、同因护栏、包裹状态、合并用量、已写内容与总上限从状态接着算；
+		// 这次 Generate 的续写记录按内容已交出、续写已发过第二轮处理（不再交出前重新生成）。这个账号还没有任何上游输出（rescueRun.ownOutput）
+		run = resume.run.clone()
+		run.reported, run.ownOutput = false, false
+		run.switchAllowed = resumeSwitchAllowed(request)
+		if run.same == nil {
+			run.same = rounds.same
+		}
+		wrap = resume.rebaseWrap(ctx, request)
+		merged = resume.merged
+		text.WriteString(resume.text)
+		history = resume.history.clone()
+		visible, called = resume.visible, resume.called
+		output, total, firstLimit = resume.output, resume.total, resume.firstLimit
+		upcoming := resume.next
+		if resume.plan.official {
+			// 交出时还是官网续写（官网续写的延长轮在发送阶段就因账号失败结束）：换号后没有续写凭证，从这一轮起改用模拟续写（与官网续写中途断开
+			// 同一条路径，3.11；计划已由 Generate 按 planFor 换成模拟续写）
+			upcoming.official, upcoming.token, upcoming.switched = 0, "", true
+			upcoming.limit = min(plan.roundLimit, max(total-output, 0))
+			run.addFlag("official_break")
+			// 与这一轮输出中途断开时相同，写一行改用模拟续写的说明（docs/anti-truncation.md 3.17 第 17 条；已有输出之后换号的在交出前写过，交出时计划已改成
+			// 模拟续写，不到这里）。写在真正接着写的这次：换不成号时不写
+			written := int64(0)
+			if merged != nil {
+				written = merged.OutputTokens
+			}
+			ReportRequestNote(ctx, fmt.Sprintf("自动续写 | 官网续写第 %d 轮中途断开，之后改用模拟续写 | 已写=%d token", resume.round+1, written))
+		}
+		roundLimit = upcoming.limit
+		next = &upcoming
+		startRound = resume.round
+		rounds.markDelivered()
+		rounds.continued.Store(true)
+	}
+	// 每个出口都报告一次最终结果（没报告过时补报一个空结果，见 report）：交回错误、命中停止序列以外的 emit 失败、请求已结束等出口原先不报告，
+	// 生成服务登记的第一轮结束函数不会清除，之后到期时仍调用这个已作废的函数（多给一段宽限、吞掉一次空闲到期）
+	defer func() {
+		if !run.reported {
+			run.report(ctx, plan, "", 0, "", "", nil)
+		}
+	}()
+	// roundCtx 为当前这一轮的上下文（第二轮起等号池准入、发送与关闭响应体都用它）：生成服务经 ContinuationProgress.Interrupt
+	// 结束这一轮时取消它，按判定表处理；ctx 本身结束（客户端断开、取消）时随之结束。第一轮读的是 Generate 发出的响应，取消时关闭它
+	roundCtx, cancelRound := context.WithCancelCause(ctx)
 	defer func() { cancelRound(nil) }()
+	if firstBody := first; firstBody != nil {
+		stopFirst := context.AfterFunc(roundCtx, func() { _ = firstBody.Close() })
+		defer stopFirst()
+	}
+	interruptFirst := cancelRound
+	firstMode := plan.mode()
+	if next != nil {
+		firstMode = next.mode(plan)
+	}
+	reportContinuation(ctx, ContinuationProgress{
+		Stage: ContinuationFirstRound, Mode: firstMode, Round: startRound + 1, Total: total, Unary: !wire.streamed(),
+		Interrupt: func(cause error) { interruptFirst(&ContinuationInterruptedError{Cause: cause}) },
+	})
 	// roundError 在这一轮被生成服务结束时把错误换成结束的原因（*ContinuationInterruptedError），其他情形原样返回
 	roundError := func(err error) error {
 		var interrupted *ContinuationInterruptedError
-		if roundCtx.Err() != nil && errors.As(context.Cause(roundCtx), &interrupted) {
+		if err != nil && roundCtx.Err() != nil && errors.As(context.Cause(roundCtx), &interrupted) {
 			return interrupted
 		}
 		return err
 	}
-	// mergeRound 把一轮的用量并入合并用量与累计输出，返回这一轮的用量
-	mergeRound := func(state *longRound, decoder *FrameDecoder, first bool) Usage {
-		if state.usage == nil && decoder.usage != nil {
+	// mergeRound 把一轮的用量并入合并用量与累计输出，返回这一轮的用量。official 为这一轮按官网续写编码（roundOfficial）：官网续写中途断开之后
+	// 改用模拟续写的各轮按模拟方式合并（输入取之前的基准，docs/anti-truncation.md 3.11.2）。broke 为这一轮以错误结束：官网续写编码的这一轮
+	// 中途出错、上游没有给出任何用量（如一发出就流尾报错、第一帧之前断开）时，本地估算只有输出、没有输入，同样按模拟方式并入，保留之前的输入与
+	// 总量基准（不然合并后的输入变成 0，切换后各轮又以它为基准，一路带到交给客户端与账本的用量里）；没有出错的官网续写各轮照原来合并
+	mergeRound := func(state *longRound, decoder roundDecoder, first, official, broke bool) Usage {
+		if retained := decoder.retainedUsage(); state.usage == nil && retained != nil {
 			// 官网续写转入下一轮的这一轮不发用量事件，用量留在解码器里
-			usage := *decoder.usage
+			usage := *retained
 			state.usage = &usage
 		}
+		estimated := state.usage == nil
 		usage := state.usageOrEstimate(request, first)
 		output += usage.OutputTokens + usage.ReasoningTokens
 		switch {
 		case merged != nil:
-			value := mergeContinuedUsage(*merged, usage, plan.official)
+			value := mergeContinuedUsage(*merged, usage, official && !(broke && estimated))
 			merged = &value
 		case state.usage != nil:
 			value := *state.usage
@@ -561,23 +986,41 @@ func (c *Client) decodeLongRounds(
 		}
 		return usage
 	}
-	// sendRound 发送续写的第 round 轮（从 1 计，至少第 2 轮）：先为租约预占、等号池准入，再发送
-	sendRound := func(round int, nextRequest GenerateRequest) (*RPCResponse, error) {
+	// sendRound 发送续写的第 round 轮（从 1 计，至少第 2 轮）：先为租约预占、等号池准入，再发送。延长轮的预占标记租约服务 long- 请求，
+	// 救援轮不标记（只有救援的请求排空超时不变）
+	// sentRequest 为这一轮实际发出的请求（中断记录据此判断函数是否声明、是否加了工具说明）：第一轮为 Generate 发出的请求，之后为 sendRound
+	// 构造的
+	sentRequest := request
+	sendRound := func(round int, next nextRound) (*RPCResponse, error) {
 		closePrevious()
-		if err := waitNextRound(roundCtx, plan, round); err != nil {
+		if err := waitNextRound(roundCtx, plan, round, next.kind == 0 && request.LongOutput); err != nil {
 			return nil, err
 		}
-		reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSending, Mode: plan.mode(), Round: round, Prefill: plan.prefillMode()})
-		return c.sendLongRound(roundCtx, nextRequest, defaults, runtime)
+		reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSending, Mode: next.mode(plan), Round: round, Prefill: next.prefill(plan)})
+		roundSent = time.Now()
+		switch {
+		case next.wrap:
+			// 包裹的下一轮：回执续接（docs/anti-truncation.md 3.6.6）
+			sentRequest = wrap.roundRequest(next)
+		case next.degrade:
+			// 包裹降级之后的第一轮：合并成纯文本模型轮、补用户消息（3.6.8）
+			sentRequest = wrap.degradeRequest(plan, history.snapshot(), next)
+		case wrap != nil && wrap.degraded:
+			// 降级之后的各轮按去掉包裹、加了结束标记的请求续写
+			sentRequest = plan.roundRequest(wrap.plain, history.snapshot(), next)
+		default:
+			sentRequest = plan.roundRequest(request, history.snapshot(), next)
+		}
+		return wire.send(roundCtx, sentRequest)
 	}
 	// prefillRejected 处理模拟续写的这一轮原样以模型轮结尾被上游拒绝（发送时的 HTTP 400 或流尾 400，判断与客户端预填充相同，见 prefill.go）：
 	// 记住这个模型与通道，之后各轮与之后的请求直接补用户消息；在这一轮内改为补用户消息重发（不换号，重发前照样重新预占、等号池准入，
 	// 被拒的那次已经计入账号每分钟窗口）。返回重发的响应
-	prefillRejected := func(round int, cause error) (*RPCResponse, error) {
+	prefillRejected := func(round int, cause error, next nextRound) (*RPCResponse, error) {
 		plan.prefill = false
-		rememberPrefillRejected(ChannelPlayground, plan.model, time.Now())
-		ReportRequestNote(ctx, fmt.Sprintf("自动续写第 %d 轮：", round)+prefillFallbackNote(plan.model, ChannelPlayground, cause))
-		return sendRound(round, plan.simulatedRound(request, text.String(), roundLimit))
+		rememberPrefillRejected(wire.channel(), plan.model, time.Now())
+		ReportRequestNote(ctx, fmt.Sprintf("自动续写第 %d 轮：", round)+prefillFallbackNote(plan.model, wire.channel(), cause))
+		return sendRound(round, next)
 	}
 	// attach 把续写一轮的响应接上（上一轮的响应体已在发送这一轮之前关闭，见 closePrevious）：取消这一轮时关闭它的响应体，
 	// 发送下一轮之前或整个请求结束时关闭。两处关的是同一个只关一次的包装：转入下一轮时先取消这一轮的上下文（回调在另一个 goroutine 里关），
@@ -594,177 +1037,651 @@ func (c *Client) decodeLongRounds(
 		})
 		source = streamSource(roundCtx, body)
 	}
-	for round := 0; ; round++ {
-		decoder := NewFrameDecoder()
-		// 各轮共用本请求的解码容错记录：同一种容错整个请求只写一行
-		decoder.tolerance = decodeToleranceFrom(ctx)
-		if plan.official {
-			decoder.continuable = true
-			decoder.continueAtMaxTokens = int64(round+1)*continuationRoundTokens < plan.total
+	// handoff 交出续写状态、请生成服务换号接着写（第 7 步，docs/anti-truncation.md 3.12.2 共同部分第 2 条，见 resume.go）：先报告一次“准备换号”的进度
+	// （只写日志、不处理账号状态：由接手的一方处理一次），关闭这一轮的响应体，交出 *ResumableError；这一轮及以前的用量、结束事件都不发出，留在状态里。
+	// upcoming 为换号后的第 0 轮、nextIndex 为它的轮次（从 0 计）；failed 为出错的这一轮（从 0 计），progress 为它的轮末进度（方式、结束原因与输出）
+	handoff := func(upcoming nextRound, nextIndex int, failed int, err error, cause string, progress ContinuationProgress) error {
+		reportContinuation(ctx, ContinuationProgress{
+			Stage: ContinuationSwitching, Mode: progress.Mode, Round: failed + 1, RoundFinish: progress.RoundFinish,
+			RoundInput: progress.RoundInput, RoundOutput: progress.RoundOutput, Output: output, Total: total, Stop: cause, Err: err,
+			VisibleBytes: visible, Unary: progress.Unary,
+		})
+		trail.settle(ctx, "换号接着写（"+cause+"）")
+		closePrevious()
+		if run.countsSwitch() {
+			// 这个账号出过字之后的账号失败占换号次数；换号后第 0 轮一个字都没有就又失败时 full- 由换号循环按自己的规则再换（不占这 2 次），long- 的
+			// 续写运行只试一个新账号、照样计一次（见 countsSwitch）
+			run.switches++
 		}
-		simulatedFollowUp := !plan.official && round > 0
+		snapshot := *plan
+		state := &ResumeState{
+			plan: &snapshot, run: run, wrap: wrap, merged: merged, text: text.String(), history: history, visible: visible, called: called,
+			output: output, total: total, firstLimit: firstLimit, next: upcoming, round: nextIndex, endMarker: request.endMarker,
+		}
+		return &ResumableError{State: state, Cause: err, Reason: cause, Round: failed + 1, Bytes: visible, Output: run.ownOutput}
+	}
+	// resent 为这一轮已在流尾被拒后补用户消息重发过（响应已接上，不再发送）
+	resent := false
+	for round := startRound; ; round++ {
+		var sendErr error
+		if next != nil && !resent {
+			response, err := sendRound(round+1, *next)
+			if err != nil && next.native(plan) && roundCtx.Err() == nil && prefillRejectedError(err) {
+				// 发送时上游不接受以模型轮结尾的请求：在这一轮内改为补用户消息重发
+				response, err = prefillRejected(round+1, err, *next)
+			}
+			if err != nil {
+				sendErr = err
+			} else {
+				attach(response)
+			}
+		}
+		resent = false
+		// 解码器各轮共用本请求的解码容错记录（同一种容错整个请求只写一行）；Playground 的完成帧 stop 之后的流尾错误按回答已完整处理（判定表
+		// 第 15 行，见 completed_trailer.go），Build 的解码器一律记下。这一轮按官网续写编码（roundOfficial：官网续写计划、还没有中途断开改用
+		// 模拟续写）时才读续写 token、按 22 与带 token 的 max_tokens 转入下一轮
+		roundOfficial := plan.official
+		setup := roundSetup{
+			official: roundOfficial, continueAtMaxTokens: roundOfficial && int64(round+1)*continuationRoundTokens < plan.total,
+			wrapCalls: sentRequest.wrap != nil,
+		}
+		decoder := wire.newDecoder(ctx, setup)
+		followUp := !roundOfficial && round > 0
+		// wrapRound 为这一轮的包裹状态（这一轮发出的请求用了包裹时拆包；降级之后的各轮只把函数调用按幽灵调用拦下，见 wrap.go），没有包裹时为 nil
+		wrapRound := wrap.begin(round, sentRequest.wrap != nil)
 		var seam *seamGuard
 		// roundBase 为之前各轮放行的正文字节数（模拟续写的后续轮次据此换算搜索来源里正文片段的位置）
 		roundBase := text.Len()
-		if simulatedFollowUp {
-			seam = newSeamGuard(text.String())
+		if followUp {
+			// 补用户消息方式（规则 3、5 只在这种方式下）：不能原生预填充，或这一轮是标记核对轮（一律补用户消息）；这一轮加了结束标记时比对不看
+			// 结尾的标记
+			// 包裹的回执续接轮按原生续写处理（段间另有分隔，规则 3、5 不适用），降级之后的第一轮补用户消息
+			prompt := !plan.prefill || next.kind == rescueMarker
+			switch {
+			case next.wrap:
+				prompt = false
+			case next.degrade:
+				prompt = true
+			}
+			seam = newSeamGuard(text.String(), prompt, sentRequest.endMarker)
+			if next.degrade && next.kind == rescueWrapMore {
+				// “发一段就停”的降级轮（docs/anti-truncation.md 3.6.7、3.6.8）：之前各轮的正文都是包裹交出的整段（有效 final 或绕过的正文），结尾正是
+				// 段的边界；接缝规则 1–4 都没命中、开头没有空白时照包裹的段间分隔另起一段（栅栏外 \n\n、栅栏内 \n），与回执续接时相同。W8 第 2 次的
+				// 降级轮照接缝规则 1–5
+				seam.separator = wrap.separator("")
+			}
+		}
+		// marker 为这一轮的结束标记处理（这一轮实际发出的请求加了标记时才有，见 end_marker.go）：在丢掉后续轮次的思考与接缝处理之后、放行之前，
+		// 看到的正是客户端收到的正文（接缝去掉的重写部分不再经过它，里面的代码栅栏不会被重复计入）。代码栅栏状态接上客户端预填充与之前各轮放行的
+		// 正文（上一段停在没闭合的代码块里时，这一轮的闭合栅栏不会被当成打开）
+		var marker *roundMarker
+		if sentRequest.endMarker {
+			marker = newRoundMarker(openFence(replyStart + text.String()))
 		}
 		state := &longRound{}
+		var tap *generationTap
 		// emitFailed 为 emit 本身返回了错误（客户端已断开、命中停止序列）：这时原样返回，不按续写失败处理
 		emitFailed := false
-		pass := func(event Event) error {
-			state.parts.observe(event)
-			switch event.Kind {
-			case EventText:
-				state.textBytes += len(event.Text)
-				if !plan.official {
-					text.WriteString(event.Text)
+		// rewriteCause 为这一轮在接缝扣住窗口内被判为从头重写（接缝规则 4）时、这一轮原有的错误（流尾 429、401、5xx，完成帧 stop 之后的
+		// 流尾错误等）：重写丢弃这一轮，错误仍随体面结束交给生成服务处理账号状态（冷却、登录复核与 4xx 证据）
+		var rewriteCause error
+		var decodeErr error
+		if sendErr == nil {
+			// tap 统计这一轮解码出的事件（中断记录，第二轮起的思考在丢弃之前统计）：延长轮记 e、救援轮记 r
+			stage := byte(0)
+			if next != nil {
+				stage = 'e'
+				if next.kind != 0 {
+					stage = 'r'
 				}
-			case EventToolCall:
-				state.tools = true
-			case EventMedia, EventExecutableCode, EventCodeExecutionResult:
-				state.otherOutput = true
-			case EventGrounding:
-				state.grounding = true
 			}
-			if err := emit(event); err != nil {
-				emitFailed = true
-				return err
-			}
-			return nil
-		}
-		releaseSeam := func() error {
-			if seam == nil {
-				return nil
-			}
-			event, ok := seam.release()
-			if !ok {
-				return nil
-			}
-			return pass(event)
-		}
-		forward := func(event Event) error {
-			switch event.Kind {
-			case EventUsage:
-				if event.Usage != nil {
-					usage := *event.Usage
-					state.usage = &usage
-				}
-				return nil
-			case EventFinish:
-				finish := event
-				state.finish = &finish
-				return nil
-			}
-			state.received = true
-			// 各轮上游报告的累计正文数（UpstreamOutputTokens）原样交给降级判定：判定窗口在第一轮内就结束，上游结束时的复核取合并后的用量
-			if simulatedFollowUp {
+			tap = trail.begin(sentRequest, roundSent, stage)
+			pass := func(event Event) error {
+				state.parts.observe(event)
 				switch event.Kind {
-				case EventReasoning, EventThoughtSignature:
-					// 后续轮次的思考与独立签名不输出：思考只保留在第一轮
-					return nil
+				case EventText:
+					state.textBytes += len(event.Text)
+					visible += len(event.Text)
+					state.progress = state.progress || visibleProgress(event.Text)
+					text.WriteString(event.Text)
+					history.addText(event.Text)
 				case EventToolCall:
-					// 工具调用的签名保留（下一轮对话发回上游时需要）
-				default:
-					event.ThoughtSignature = ""
-				}
-				if event.Kind == EventText && seam.active {
-					if seam.hold(event) {
-						return releaseSeam()
+					state.tools = true
+				case EventMedia:
+					state.media = true
+				case EventExecutableCode:
+					if event.ExecutableCode != nil {
+						code := *event.ExecutableCode
+						history.addPart(Part{ExecutableCode: &code})
 					}
-					return nil
+				case EventCodeExecutionResult:
+					if event.CodeExecutionResult != nil {
+						result := *event.CodeExecutionResult
+						history.addPart(Part{CodeExecutionResult: &result})
+					}
 				}
-				if err := releaseSeam(); err != nil {
+				if err := emit(event); err != nil {
+					emitFailed = true
 					return err
 				}
-				if event.Kind == EventGrounding && event.Grounding != nil {
-					// 正文片段的位置按本轮正文给出：换算到合并后的正文（接缝去掉的重复部分在比对放行后才知道，非正文事件之前已经放行）。
-					// 有搜索来源的一轮之后不再续写，合并后的回复里最多只有一轮的来源
-					event.Grounding = shiftGrounding(*event.Grounding, roundBase-seam.trimmed)
+				return nil
+			}
+			// filtered 为接缝处理之后的一步：过滤结束标记（正文扣住结尾可能是标记的几个字节，思考只删字面量，见 end_marker.go），再放行
+			filtered := func(event Event) error {
+				if marker != nil {
+					return marker.forward(event, pass)
 				}
+				return pass(event)
 			}
-			return pass(event)
-		}
-		// 流尾 google.rpc 状态在这一轮的帧之后、续写判断之前（DecodeGenerateStream 内）处理：流尾是错误时不论帧里是否要求续写都按错误处理
-		err := DecodeGenerateStream(source, decoder, forward)
-		if err == nil {
-			err = releaseSeam()
-		}
-		if err == nil {
-			err = decoder.End()
-		}
-		if err == nil {
-			// 这一轮的回答已经完整之后才读流中断（见 stream_break.go）：与普通请求一样按这一轮正常结束，写一行 WARN；
-			// 这一轮被生成服务结束或请求已结束时交回原错误，照下面这一轮失败的规则处理
-			err = settleStreamBreak(roundCtx, decoder.streamBreak, round+1)
-		}
-		if err != nil {
-			if round == 0 || emitFailed || ctx.Err() != nil {
-				// 第一轮失败与普通请求相同；客户端断开、命中停止序列或请求已结束时原样返回
-				return err
+			releaseSeam := func() error {
+				if seam == nil {
+					return nil
+				}
+				wasActive := seam.active
+				event, ok := seam.release()
+				if wasActive {
+					noteSeam(ctx, run, round+1, seam)
+				}
+				if seam.rewrite {
+					return errSeamRewrite
+				}
+				if !ok {
+					return nil
+				}
+				return filtered(event)
 			}
-			if !plan.official && plan.prefill && !state.received && roundCtx.Err() == nil && prefillRejectedError(err) {
-				// 流尾 400：上游不接受以模型轮结尾的请求（这一轮还没有任何输出），与发送时被拒一样在这一轮内改补用户消息重发
-				response, sendErr := prefillRejected(round+1, err)
-				if sendErr != nil {
-					if ctx.Err() != nil {
-						return sendErr
+			// deliver 为拆包之后的一步（包裹时交给它的是还原后的事件，见 wrap.go）：后续轮次丢掉思考与独立签名、正文去签名，接缝处理与来源位置换算，
+			// 再过滤结束标记、放行
+			var deliver func(Event) error
+			forward := func(event Event) error {
+				if event.Kind == EventFinish && wrapRound != nil {
+					// 包裹轮：含函数调用的结束说明在结束事件到达 Generate 之前改写，只留函数名与长度（docs/anti-truncation.md 3.6.4），被调用的
+					// 名字与原说明的字数交给中断记录
+					event = wrapRound.rewriteFinish(event)
+					tap.noteWrapCall(wrapRound.call, wrapRound.callLength)
+				}
+				tap.observe(event)
+				if event.Kind == EventGrounding || event.Kind == EventCitation {
+					// 来源与引用带轮次：下标只指向这个事件自己的 Chunks，协议层的非流式累积按轮次合并（docs/anti-truncation.md 3.10.3）
+					event.Round = round
+				}
+				switch event.Kind {
+				case EventUsage:
+					if event.Usage != nil {
+						usage := *event.Usage
+						state.usage = &usage
 					}
-					return finishFailedRound(ctx, plan, round+1, true, roundError(sendErr), merged, output, emit)
+					return nil
+				case EventFinish:
+					finish := event
+					state.finish = &finish
+					return nil
+				case EventReasoning:
+					state.reasoning = true
 				}
+				state.received = true
+				if wrapRound != nil {
+					// 工具包裹的拆包（位置是硬要求：在 pass 设置 state.tools 之前，final 绝不以函数调用事件到达 Generate，见 wrap.go）
+					fromCall := event.Kind == EventToolCall
+					return wrapRound.unpack(event, func(restored Event) error {
+						if fromCall {
+							tap.addRestoredText(len(restored.Text))
+						}
+						return deliver(restored)
+					})
+				}
+				return deliver(event)
+			}
+			deliver = func(event Event) error {
+				// 各轮上游报告的累计正文数（UpstreamOutputTokens）原样交给降级判定：判定窗口在第一轮内就结束，上游结束时的复核取合并后的用量
+				if followUp {
+					switch event.Kind {
+					case EventReasoning, EventThoughtSignature:
+						// 后续轮次的思考与独立签名不输出：思考只保留在第一轮
+						return nil
+					case EventToolCall:
+						// 工具调用的签名保留（下一轮对话发回上游时需要）
+					default:
+						event.ThoughtSignature = ""
+					}
+					// 接缝处理与来源位置换算，之后过滤结束标记、放行
+					if event.Kind == EventText && seam.active {
+						if seam.hold(event) {
+							return releaseSeam()
+						}
+						return nil
+					}
+					if err := releaseSeam(); err != nil {
+						return err
+					}
+					if event.Kind == EventGrounding && event.Grounding != nil {
+						// 正文片段的位置按本轮正文给出：换算到合并后的正文（接缝去掉或补上的部分在比对放行后才知道，非正文事件之前已经放行）。
+						// 来源的下标（ChunkIndices）不偏移，指向这个事件自己的 Chunks
+						event.Grounding = shiftGrounding(*event.Grounding, roundBase-seam.trimmed+seam.added)
+					}
+				}
+				return filtered(event)
+			}
+			// 流尾 google.rpc 状态在这一轮的帧之后、续写判断之前（DecodeGenerateStream、DecodeBuildStream 内）处理
+			decodeErr = decoder.decodeRound(source, forward)
+			var rpcErr *RPCError
+			if decodeErr != nil && !emitFailed && !errors.Is(decodeErr, errSeamRewrite) && !errors.As(decodeErr, &rpcErr) &&
+				decoder.stopCompleted() && state.finish != nil {
+				// 完成帧 stop 已经收到、之后没有再输出，之后读流出错落在一个值的中间（流尾读到一半等，不是上游的流尾状态）：回答已经完整，
+				// 与两个值之间读流中断一样按这一轮正常结束（见 stream_break.go，下面经 settleStreamBreak 写 WARN），不当成断流续写
+				decoder.noteCompletedBreak(decodeErr)
+				decodeErr = nil
+			}
+			// finishRound 在这一轮结束时先处理接缝扣住的开头（短的一轮到这里才比对），再放行结束标记扣住的正文与思考（结尾的标记删掉，
+			// 见 end_marker.go）。这一轮不是以完成帧 stop 结束（断流、出错、写到单轮上限等）时，结尾写到一半的标记丢掉，不交出也不写进
+			// 下一轮的模型轮
+			finishRound := func() error {
+				// 包裹轮的普通正文缓冲：策略提示帧嫌疑那一帧的正文不算正文，其余有有效 final 就丢掉，没有就是本轮输出（绕过），见 wrap.go
+				if err := wrapRound.end(decoder.shapes().anomalousPlainBytes(), deliver); err != nil {
+					return err
+				}
+				if err := releaseSeam(); err != nil || marker == nil {
+					return err
+				}
+				return marker.finish(pass, state.finish == nil || state.finish.FinishReason != "stop")
+			}
+			if decodeErr == nil {
+				decodeErr = finishRound()
+				if trailer := decoder.stopTrailer(); errors.Is(decodeErr, errSeamRewrite) && trailer != nil {
+					rewriteCause = trailer.Err
+				}
+			} else if !emitFailed && !errors.Is(decodeErr, errSeamRewrite) {
+				// 输出中途失败：先交出扣住待比对接缝的正文（属于已写内容，体面结束或断点续写都接在它后面）
+				releaseErr := finishRound()
+				if releaseErr != nil {
+					if errors.Is(releaseErr, errSeamRewrite) {
+						rewriteCause = decodeErr
+					}
+					decodeErr = releaseErr
+				}
+			}
+			if decodeErr == nil {
+				decodeErr = decoder.End()
+			}
+			if decodeErr == nil {
+				// 这一轮的回答已经完整之后才读流中断（见 stream_break.go）：与普通请求一样按这一轮正常结束，写一行 WARN。按请求本身的上下文
+				// 判断：只有请求已结束（客户端断开、取消）时交回原错误；这一轮被生成服务按期限结束（读出的多半就是关闭响应体的错误）而完成帧
+				// 早已收到时，照完成帧走判定表（stop 照上游结束、max_tokens 照常判断延长），不当成断流续写，也不把完整的回答标成没写完
+				decodeErr = settleStreamBreak(ctx, decoder.pendingBreak(), round+1)
+			}
+			if trailer := decoder.stopTrailer(); decodeErr == nil && trailer != nil && state.finish != nil {
+				if (rounds.delivered.Load() || round > 0) && (visible > 0 || state.tools || state.media) {
+					// 完成帧 stop 之后流尾报错：按正常完成，流尾错误挂在结束事件上（判定表第 15 行）
+					state.finish.CompletedTrailer = trailer
+				} else {
+					// 空回复、只有思考（还没有可见正文、工具调用与媒体），或第一轮还没向下游交出内容：回答谈不上完整，流尾错误照原来的错误
+					// 处理（交出前原样交回，由 Generate 与 app 层换号、写冷却；已交出思考时按判定表），不在同一账号上按空回复重新生成或重发
+					decodeErr = trailer.Err
+				}
+			}
+			if wrapRound != nil && wrapRound.active {
+				// 每轮一行包裹日志（段数、各段字数、段间最长间隔、绕过与通道冲突的字节数、幽灵调用名，不含正文）
+				ReportRequestInfo(ctx, wrapRound.logLine())
+			}
+			if rounds != nil {
+				rounds.wrapLast = wrapRound.info()
+			}
+		}
+		if decodeErr != nil && next != nil && next.native(plan) && !state.received && !emitFailed &&
+			roundCtx.Err() == nil && ctx.Err() == nil && prefillRejectedError(decodeErr) {
+			// 流尾 400：上游不接受以模型轮结尾的请求（这一轮还没有任何输出），与发送时被拒一样在这一轮内改补用户消息重发
+			trail.end(roundCtx, tap, decoder, decodeErr, "")
+			trail.settle(ctx, "改回补用户消息重发")
+			response, err := prefillRejected(round+1, decodeErr, *next)
+			if err == nil {
 				attach(response)
+				resent = true
 				round--
 				continue
 			}
-			// 生成服务结束了这一轮（本服务的期限到期）时按结束的原因报告
-			err = roundError(err)
-			// 续写的后续轮次输出中途失败（连接重置、帧解析错误、流内错误帧或流尾错误、没有完成帧）：先交出扣住待比对接缝的正文，
-			// 再按 max_tokens 结束，这一轮的用量按已收到的输出估算
-			if releaseErr := releaseSeam(); releaseErr != nil {
-				return releaseErr
+			// 重发失败：按这一轮发送失败处理
+			sendErr, decodeErr, tap = err, nil, nil
+			decoder, state = wire.newDecoder(ctx, setup), &longRound{}
+		}
+		err := roundError(sendErr)
+		if sendErr == nil {
+			err = roundError(decodeErr)
+		}
+		run.ownOutput = run.ownOutput || state.received
+		if err != nil && (emitFailed || ctx.Err() != nil) {
+			// 客户端断开、命中停止序列或请求已结束：原样返回
+			trail.end(roundCtx, tap, decoder, err, "")
+			if emitFailed && errors.Is(decodeErr, errStopSequenceMatched) {
+				// 命中停止序列（判定表第 19 行）是正常完成：报告最终结果（发过救援轮为已救回、只有延长轮为 extended），合并进回复的轮数含这一轮
+				result := ""
+				switch {
+				case run.rescues > 0:
+					result = "recovered"
+				case run.extensions > 0:
+					result = "extended"
+				}
+				run.report(ctx, plan, result, round+1, "stop_sequence", "", nil)
 			}
-			mergeRound(state, decoder, false)
-			return finishFailedRound(ctx, plan, round+1, false, err, merged, output, emit)
+			return err
 		}
-		usage := mergeRound(state, decoder, round == 0)
+		// 第一轮的用量估算输入，之后各轮只估算输出；发送阶段就失败的这一轮没有输出
+		var usage Usage
+		if sendErr == nil {
+			usage = mergeRound(state, decoder, round == 0, roundOfficial, err != nil)
+		}
 		roundOutput := usage.OutputTokens + usage.ReasoningTokens
-		finishReason := ""
-		if state.finish != nil {
-			finishReason = state.finish.FinishReason
-		} else if decoder.continuationRequired {
-			finishReason = decodeFinishReason(decoder.finishCode)
-		}
-		next, stop := false, ""
+		// wrapLost 为包裹轮写到单轮上限、被切断的那段调用整段丢失（有正文 token 却没有还原出正文，docs/anti-truncation.md 3.6.5 的 W3）：照常延长，
+		// 但只放行连续 1 次——上一次还原出正文以来已经整段丢失过一次时不再延长，按 3.16 体面结束（wrapLostAgainStop）。延长轮不受“无进展”护栏约束、
+		// 不占救援轮数，不然模型每轮都写一个超过单轮上限的调用时会一轮接一轮地延长到输出总上限，最后按 length 交出空回复
+		wrapLost := wrapRound != nil && wrapRound.active && state.textBytes == 0 && usage.OutputTokens > 0 &&
+			state.finish != nil && state.finish.FinishReason == "max_tokens"
+		// extendStop 为写到单轮上限（max_tokens，官网续写为 22）时不发延长轮的原因：模拟续写要有新的正文、总上限还没到（本轮有函数调用或
+		// 媒体输出时判定表第 18 行先不续写；代码执行与搜索来源不再停止续写，方案 3.10.3）；官网续写要有续写 token、累计输出（正文与思考）
+		// 还没到总上限（上游在累计输出已达总上限时仍可能给出 22 与续写 token）；都不超过最多轮数。空为可以延长
+		finished := decoder.finishState()
+		extendStop := ""
 		switch {
-		case plan.official && !decoder.continuationRequired:
-			stop = "上游结束"
-		case plan.official && decoder.continuation == "":
-			stop = "上游要求续写但没有续写 token，按 max_tokens 结束"
-		case !plan.official && finishReason != "max_tokens":
-			stop = "上游结束"
-		case !plan.official && state.tools:
-			stop = "本轮有工具调用，不续写"
-		case !plan.official && state.otherOutput:
-			stop = "本轮有代码执行或媒体输出，不续写"
-		case !plan.official && state.grounding:
-			stop = "本轮有搜索来源（groundingMetadata），不续写"
-		case !plan.official && state.textBytes == 0:
-			stop = "本轮没有新的正文（思考占满单轮上限），不续写"
-		case !plan.official && roundLimit < plan.roundLimit, output >= plan.total:
-			stop = "达到输出总上限"
-		case round+1 >= longOutputMaxRounds:
-			stop = "达到最多轮数"
-		default:
-			next = true
+		case plan.official && finished.token == "":
+			extendStop = "上游要求续写但没有续写 token，按 max_tokens 结束"
+		case plan.official && output >= total:
+			extendStop = "达到输出总上限"
+		case plan.official:
+		case wrapLost && wrap.lost > 0 && plan.extend && roundLimit >= plan.roundLimit && output < total:
+			extendStop = wrapLostAgainStop
+		case state.textBytes == 0 && !wrapLost:
+			extendStop = "本轮没有新的正文（思考占满单轮上限），不续写"
+		case !plan.extend, roundLimit < plan.roundLimit, output >= total:
+			extendStop = "达到输出总上限"
+		}
+		if extendStop == "" && round+1 >= longOutputMaxRounds {
+			extendStop = "达到最多轮数"
+		}
+		if wrapRound != nil && wrapRound.active {
+			// 连续整段丢失的计数：还原出正文（含绕过的普通正文）就清零
+			switch {
+			case state.textBytes > 0:
+				wrap.lost = 0
+			case wrapLost:
+				wrap.lost++
+			}
+		}
+		// thoughtCapped 为这一轮只有思考就写到单轮上限、输出总上限还没到（包裹的 W11 在已有正文之后据此发思考耗尽重发，见 wrap.go）
+		thoughtCapped := !plan.official && plan.extend && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 &&
+			roundLimit >= plan.roundLimit && output < total
+		outcome := roundOutcome{
+			round: round, err: err, sendFailed: sendErr != nil, finish: state.finish, continuationRequired: finished.continuationRequired,
+			delivered: rounds.delivered.Load(), visible: visible, roundText: state.textBytes, progress: state.progress,
+			tools: state.tools || state.media || wrapRound != nil && wrapRound.other, reasoning: state.reasoning, policy: decoder.shapes().anomalous(),
+			unreadable: finished.unreadable, extendStop: extendStop, thoughtCapped: thoughtCapped,
+			marker: marker != nil, markerAtEnd: marker != nil && marker.text.atEnd,
+			checkRound: next != nil && (next.kind == rescueMarker || next.kind == rescueWrapCheck),
+			received:   state.received,
+		}
+		if marker != nil && marker.text.middle() {
+			// 放行的正文里出现过结束标记（正文中间、不独占一行或在代码栅栏内）：原样保留，每请求最多写一行
+			noteEndMarker(ctx, run.same, endMarkerMiddleInfo)
+		}
+		var verdict roundVerdict
+		if errors.Is(err, errSeamRewrite) {
+			// 续写轮从头重写（接缝规则 4）：丢弃这一轮，停止续写，按 3.16 结束（原因取最后一次触发）
+			last := ""
+			if count := len(run.triggers); count > 0 {
+				last = run.triggers[count-1]
+			}
+			verdict = roundVerdict{action: actionGraceful, reason: providerReasonFor(last, ""), stop: "续写轮从头重写，已放弃", recordCause: "rewrite"}
+			if last == "" {
+				verdict.reason = ProviderReasonInterrupted
+			}
+			// 这一轮原有的错误（没有时为 nil）随体面结束报告（ContinuationFailed），生成服务照流内错误处理账号状态
+			outcome.err, err = nil, rewriteCause
+		} else if wrapVerdict, ok := run.judgeWrap(plan, outcome, wrapRound.judgement()); ok {
+			// 工具包裹的判定增量（docs/anti-truncation.md 3.6.5，见 wrap.go）
+			verdict = wrapVerdict
+		} else {
+			verdict = run.judge(plan, outcome)
+		}
+		if wrapRound != nil && wrapRound.active {
+			// 进程内的包裹暂停记忆（按“目录模型 ID + 通道”，见 wrap_pause.go）：这一轮“发一段就停”记一次（连续第 3 次起暂停包裹 30 分钟）；交出 ≥2 个
+			// 有效 final、或第一轮就 more=false 写完时计数清零。其他情形（W8 等其他原因的降级、拦截等）不影响计数。认出即记、在下面的护栏之前：护栏
+			// （救援轮数用完、剩余输出额度不足、过载收紧、达到最多轮数）不让发降级轮时本请求不降级、账本不记 wrap_degraded 与 one_chunk、不写降级的
+			// WARN，按 3.16 体面结束，但模型照样“发一段就停”了，仍计入记忆（触发原因写在最终结果行里）
+			key := wrapPauseKey{model: plan.model, channel: wire.channel()}
+			judged := wrapRound.judgement()
+			switch {
+			case verdict.oneChunk:
+				c.wrapPause.noteOneChunk(key)
+			case judged.calls >= 2, round == 0 && judged.calls == 1 && judged.more == wrapMoreFalse:
+				c.wrapPause.reset(key)
+			}
+		}
+		class := roundErrorClass{}
+		if err != nil {
+			class = classifyRoundError(err)
+		}
+		finishReason := ""
+		switch {
+		case state.finish != nil && err != nil:
+			// 完成帧之后才出错：两样都写（判定按完成帧，见 judgeAfterFinish）
+			finishReason = state.finish.FinishReason + "（之后" + class.label + "）"
+		case err != nil:
+			finishReason = class.label
+		case state.finish != nil:
+			finishReason = state.finish.FinishReason
+		case finished.continuationRequired:
+			finishReason = decodeFinishReason(finished.code)
+		}
+		if verdict.action == actionExtend && extendStop != "" {
+			verdict = extendStopVerdict(extendStop)
+		}
+		if verdict.action == actionRescue && plan.official && called {
+			// 官网续写在交出函数调用或媒体输出的一轮之后照样接着写（同一次生成），之后中途断开：改用模拟续写的模型轮放不进已交出的调用，按模拟续写的
+			// 规则这时也早已不再续写（判定表第 18 行），按 3.16 体面结束（前面已交出调用、这一轮以错误中断时 Generate 再改按 stop，见 trailing.go；
+			// 以 other、malformed_response 等完成帧结束、没有错误时照实际原因按 max_tokens 结束）
+			if verdict.switchAccount {
+				// 换号接着写同样要改用模拟续写（换号后没有续写凭证），一样放不进已交出的调用：这时不能换号，与不允许换号时相同按账号失败体面结束
+				// （判定表第 14 行，官网续写的 429/401 照样记 official_break），不记 switch
+				verdict = run.errorGraceful(plan, classifyRoundError(err), outcome)
+			} else {
+				verdict = stopVerdict(verdict, officialBreakAfterCallStop)
+			}
+		}
+		called = called || state.tools || state.media
+		// resendExtension 为换号后要原样重发的是这个账号上决定的延长轮（模拟续写或官网续写的延长轮、包裹的 W3 延长轮，决定时只计入了延长轮数）：
+		// 换号接着写占一轮救援（判定表第 14a 行）。换号后第 0 轮一个字都没有就又失败的（这个账号没有出过字）是交出前已计过的那一轮，不重复计
+		resendExtension := verdict.action == actionRescue && verdict.switchAccount && verdict.resend && next != nil && next.kind == 0 && run.ownOutput
+		if resendExtension && run.rescues >= run.maxRounds {
+			// 救援轮数已用完：不换号，按账号失败体面结束（判定表第 14 行），不记 switch
+			verdict = run.errorGraceful(plan, classifyRoundError(err), outcome)
+			verdict.stop = fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds)
+		}
+		if verdict.action == actionRescue && verdict.switchAccount && verdict.resend && next != nil {
+			// 救援换号（第 7 步）：这一轮没有任何输出就因账号失败结束（发送失败、发出前被由 429 写入的额度类冷却拦下，或一个事件都没收到）：
+			// 换号后原样重发这一轮，不再过护栏。救援轮在决定时已计入救援轮数与每请求 1 次的计数，不另占；延长轮这时占一轮救援（resendExtension）
+			trail.end(roundCtx, tap, decoder, err, "")
+			if resendExtension {
+				run.rescues++
+				run.prevTrigger, run.prevRescue = verdict.trigger, true
+			}
+			if run.countsSwitch() {
+				// 触发码 switch 只记占换号次数的换号（这个账号出过字之后的账号失败，与 long- 续写运行的每次换号）；full- 换号后第 0 轮一个字都没有就又失败、
+				// 由换号循环按自己的规则再换的不记
+				run.addTrigger(verdict.trigger, verdict.label)
+			}
+			for _, flag := range verdict.flags {
+				run.addFlag(flag)
+			}
+			mode := plan.mode()
+			if next.kind != 0 || next.wrap {
+				mode = next.mode(plan)
+			}
+			return handoff(*next, round, round, err, verdict.label, ContinuationProgress{
+				Mode: mode, RoundFinish: finishReason, Unary: !wire.streamed(),
+			})
+		}
+		if verdict.action == actionRescue {
+			guarded := run.guard(ctx, verdict, outcome, total-output)
+			if guarded.action == actionRescue && round+1 >= longOutputMaxRounds {
+				guarded.action, guarded.stop = actionGraceful, "达到最多轮数"
+			}
+			if verdict.switchAccount && guarded.action == actionGraceful {
+				// 换号接着写被护栏拦下（救援轮数用完、无进展、剩余输出额度不足等）：按账号失败体面结束（判定表第 14 行），不记 switch
+				stop := guarded.stop
+				guarded = run.errorGraceful(plan, classifyRoundError(err), outcome)
+				guarded.stop = stop
+			}
+			verdict = guarded
+		}
+		trail.end(roundCtx, tap, decoder, err, verdict.recordCause)
+		if verdict.recordCause == "" && verdict.action != actionBlocked {
+			// 中断记录的“同因连续”：这一段有想调工具的迹象（结束原因不是工具类时也算）就按工具类计，只看这一段本身，不看之后发不发
+			// 带说明的救援轮（与交出前的重新生成一致）。拦截、MALFORMED_RESPONSE 与策略提示帧没有迹象（见 hintExcludedFinish；包裹轮的幽灵调用
+			// 与参数不符同样不算）
+			hintBase := request
+			if wrap != nil {
+				hintBase = wrap.client
+			}
+			if _, sign := toolHintFor(hintBase, state.finish, &state.parts, state.reasoning, false); sign != "" ||
+				!hintExcludedFinish(state.finish) && wrapRound.info().toolSign() != "" {
+				trail.markSameCauseTool()
+			}
 		}
 		progress := ContinuationProgress{
 			Stage: ContinuationRoundEnd, Mode: plan.mode(), Round: round + 1, RoundFinish: finishReason,
-			RoundInput: usage.InputTokens, RoundOutput: roundOutput, Output: output, Total: plan.total, Next: next, Stop: stop,
+			RoundInput: usage.InputTokens, RoundOutput: roundOutput, Output: output, Total: total, Trigger: verdict.trigger,
+			Unary: !wire.streamed(),
 		}
-		if next {
+		if next != nil && (next.kind != 0 || next.wrap) {
+			progress.Mode = next.mode(plan)
+		}
+		switch verdict.action {
+		case actionReturn:
+			// 第一轮还没向下游交出内容（或本服务自己的结束原因）：原样交回，由 Generate 按现有规则处理；中断记录的下一步由 Generate 写
+			return err
+		case actionGraceful:
+			current := gracefulRound{
+				round: round, sending: sendErr != nil, err: err, merged: merged, output: output, total: total,
+				shape: trail.breakShape(), progress: progress, report: round > 0 || plan.extend && !fullOnly, rewrite: verdict.recordCause == "rewrite",
+			}
+			if err == nil && state.finish != nil {
+				// 完成帧 stop 之后流尾报错（第 15 行）被策略提示帧嫌疑、包裹的 W5、W8、W11 等改按体面结束：流尾错误照样挂在结束事件上（按配置返回错误时
+				// 作为这一轮的错误随失败进度与返回的错误交出），生成服务照常处理账号状态
+				current.trailer = state.finish.CompletedTrailer
+			}
+			return run.finishGraceful(ctx, plan, verdict, current, emit)
+		case actionExtend, actionRescue:
 			// 决定发第二轮起：本次 Generate 不再重新生成（见 longOutputRounds）
 			rounds.continued.Store(true)
-			progress.Prefill = plan.prefillMode()
+			upcoming := nextRound{kind: verdict.kind, plain: verdict.plain, keepThinking: verdict.keepThinking}
+			// 同一类断流连续 2 次就停：记下这一轮发断点续写的断流类别（其他情形清掉，见 same_cause.go）
+			run.same.setLastBreak(verdict.breakKind)
+			hintSign := ""
+			// switchNote 为官网续写这一轮中途断开、之后改用模拟续写时写的一行说明（docs/anti-truncation.md 3.17 第 17 条），不切换时为空
+			switchNote := ""
+			if verdict.action == actionRescue {
+				if plan.official {
+					// 判定表第 22 行：官网续写中途断开（没有续写凭证，官网续写接不下去）而允许救援：从下一轮起本请求永久改用模拟续写的编码与规则
+					// （每轮方式 roundOfficial 随之为假；不再切回）。这一轮的用量已按官网方式并入，之后各轮按模拟方式合并（输入取之前的基准）
+					plan = plan.afterOfficialBreak(wire.channel(), time.Now())
+					upcoming.switched = true
+					written := int64(0)
+					if merged != nil {
+						written = merged.OutputTokens
+					}
+					switchNote = fmt.Sprintf("自动续写 | 官网续写第 %d 轮中途断开，之后改用模拟续写 | 已写=%d token", round+1, written)
+				}
+				run.take(verdict)
+				switch {
+				case verdict.kind == rescueMalformed:
+					// MALFORMED_RESPONSE 的续写轮不加任何说明
+				case verdict.oneChunk, verdict.quietDegrade:
+					// 包裹降级（发一段就停或包裹轮静默断流连续第 2 次，不是工具类中断引起）：之后不再包裹，按普通请求的规则判断（这一轮只有有效 final，
+					// 通常不加）。迹象按去掉包裹的客户端请求判断（wrap.plain 要到下面的 wrap.degrade 才设置，与它只差系统指令末尾的结束标记规则，不影响
+					// 迹象）：这一段为空串或只重发已送达的段、本轮没有可见正文时，要求联网等按请求判断的迹象照样认得出
+					upcoming.hint, hintSign = toolHintFor(wrap.client, state.finish, &state.parts, state.reasoning, verdict.plain)
+				case verdict.degrade:
+					// 包裹降级（W8 第 2 次，工具类中断引起）：之后不再包裹，按普通请求的规则加前两段工具说明（docs/anti-truncation.md 3.14.1）
+					upcoming.hint, hintSign = toolUnavailableHint, verdict.label
+					if verdict.plain {
+						upcoming.hint += "\n" + toolUnavailableAnswerHint
+					}
+				case wrap != nil && !wrap.degraded:
+					// 仍包裹：续写轮靠回执里的“没有其他工具”，一律不加“本次没有可用工具”那三段；不带模型轮的重发与思考耗尽重发只加包裹专用说明（3.14.1）
+					if verdict.plain || verdict.kind == rescueThought {
+						upcoming.hint, hintSign = wrapRegenerationHint(request, state.finish, &state.parts, state.reasoning, wrapRound.info())
+					}
+				case wrap != nil:
+					upcoming.hint, hintSign = toolHintFor(wrap.plain, state.finish, &state.parts, state.reasoning, verdict.plain)
+				default:
+					// 工具说明（3.14.1）：这一轮表现出想调工具时，救援轮的系统指令末尾加说明。不带模型轮与提示的重发（只交出了思考，还没写出正文）与
+					// 交出前的重新生成同样另接第二段
+					upcoming.hint, hintSign = toolHintFor(request, state.finish, &state.parts, state.reasoning, verdict.plain)
+				}
+				if upcoming.hint != "" {
+					run.addFlag("hint")
+					run.same.markHinted(verdict.kind == rescueAbnormal && verdict.trigger == "malformed")
+				}
+				if verdict.kind == rescueThought && verdict.plain {
+					// 思考耗尽重发：这一轮的输出上限等于第一轮实际发送的上限，总上限改为“已输出 + 第一轮上限”（相当于作废第一轮的配额）。包裹在已有
+					// 正文之后的思考耗尽重发（回到上一批的回执）与其他救援轮相同
+					total = output + firstLimit
+					roundLimit = firstLimit
+				} else {
+					roundLimit = min(plan.roundLimit, total-output)
+				}
+			} else {
+				run.extensions++
+				roundLimit = min(plan.roundLimit, total-output)
+				upcoming.official, upcoming.token = round+1, finished.token
+			}
+			upcoming.limit = roundLimit
+			if wrap != nil && !wrap.degraded {
+				if verdict.degrade {
+					// W8 第 2 次、发一段就停或包裹轮静默断流连续第 2 次：降级为不包裹，再续写 1 轮（合并成纯文本模型轮、去掉 final 声明、加结束标记、
+					// 补续写提示，docs/anti-truncation.md 3.6.8）
+					reason := "工具类中断第 2 次（" + verdict.label + "）"
+					switch {
+					case verdict.oneChunk:
+						reason = wrapDegradeOneChunk
+					case verdict.quietDegrade:
+						reason = wrapDegradeQuiet
+					}
+					wrap.degrade(ctx, reason, run.same)
+					run.addFlag("wrap_degraded")
+					if verdict.oneChunk {
+						run.addFlag("one_chunk")
+					}
+					upcoming.degrade = true
+				} else {
+					// 仍包裹：回执续接，最新一批最后一条回执带指令（3.6.6）。已有正文之后的思考耗尽重发回到上一批的回执，指令与上一轮相同
+					upcoming.wrap = true
+					upcoming.instruction = wrapInstructionFor(verdict)
+					if verdict.kind == rescueThought && wrap.instruction != "" {
+						upcoming.instruction = wrap.instruction
+					}
+					if !upcoming.plain {
+						wrap.instruction = upcoming.instruction
+					}
+					upcoming.wrapPrefill = wrap.prefillMode(upcoming.plain)
+				}
+			}
+			run.addTrigger(verdict.trigger, verdict.label)
+			for _, flag := range verdict.flags {
+				run.addFlag(flag)
+			}
+			run.prevTrigger, run.prevRescue = verdict.trigger, verdict.action == actionRescue
+			if verdict.switchAccount {
+				// 救援换号（第 7 步）：这一轮已有输出之后因账号失败结束，换号后的第 0 轮就是这一轮之后的续写轮（断点续写的写法，已计入救援轮数），
+				// 交出续写状态，不在这个账号上再发
+				if switchNote != "" {
+					ReportRequestNote(ctx, switchNote)
+				}
+				if upcoming.hint != "" {
+					ReportRequestInfo(ctx, toolHintInfo(hintSign, upcoming.hint))
+				}
+				return handoff(upcoming, round+1, round, err, verdict.label, progress)
+			}
+			progress.Next, progress.Prefill, progress.Total = true, upcoming.prefill(plan), total
+			progress.Mode = upcoming.mode(plan)
 			// 下一轮的上下文：上一轮已经读完，结束它的上下文（关闭它的响应体）
 			cancelRound(nil)
 			var cancel context.CancelCauseFunc
@@ -773,79 +1690,233 @@ func (c *Client) decodeLongRounds(
 			progress.Interrupt = func(cause error) {
 				cancel(&ContinuationInterruptedError{Cause: cause})
 			}
+			reportContinuation(ctx, progress)
+			if switchNote != "" {
+				ReportRequestNote(ctx, switchNote)
+			}
+			if upcoming.hint != "" {
+				ReportRequestInfo(ctx, toolHintInfo(hintSign, upcoming.hint))
+			}
+			if upcoming.kind == 0 && !upcoming.wrap {
+				trail.settle(ctx, fmt.Sprintf("续写第 %d 轮", round+2))
+			} else {
+				trail.settle(ctx, fmt.Sprintf("%s第 %d 轮", upcoming.mode(plan), round+2))
+			}
+			next = &upcoming
+			continue
+		}
+		// 照上游结束，或明确拦截如实结束
+		stop := verdict.stop
+		if stop == "" {
+			stop = "上游结束"
+		}
+		progress.Stop = stop
+		finish := Event{Kind: EventFinish, FinishReason: "max_tokens"}
+		if state.finish != nil {
+			finish = *state.finish
+		}
+		if finish.FinishReason == "continuation" {
+			finish.FinishReason = "max_tokens"
+		}
+		if verdict.complete && finish.FinishReason != "stop" {
+			// 包裹的最后一个有效调用 more=false（W2）：写完了，按 stop 结束；之后才出错的，错误与核对通过时一样挂在结束事件上（下面的 default）
+			finish = Event{Kind: EventFinish, FinishReason: "stop"}
+		}
+		if verdict.checkPassed {
+			// 标记核对轮只回了标记：核对通过，按 stop 结束，不追加任何内容（这一轮之后的断流或异常结束原因不再算，docs/anti-truncation.md 3.5.3）。
+			// 这一轮的错误（断流、流尾 5xx、503 等）不丢：与回答已完整之后流尾报错（第 15 行）一样挂在结束事件上（下面的 default），客户端照样
+			// 看到 stop，生成服务写 WARN、照流内错误处理账号状态，这次结束也不算模型资格验证成功
+			finish = Event{Kind: EventFinish, FinishReason: "stop"}
+		}
+		switch {
+		case err == nil:
+		case verdict.action == actionBlocked && state.finish == nil && !outcome.unreadable:
+			// 救援轮的请求被拦截：按内容拦截结束（结束原因带“输入被拦截”标记，判定表第 17 行），上游说明不对外。PromptBlocked 让协议层
+			// 分得出这个标记与上游写成 PROMPT_<X> 的表外结束原因
+			finish = Event{Kind: EventFinish, FinishReason: verdict.reason, PromptBlocked: true}
+		default:
+			// 完成帧（或读不出的结束原因）之后才出错、按完成帧如实结束或照上游结束（见 judgeAfterFinish，写满总上限之后才出错见
+			// judgeAfterLimit）：错误挂在结束事件上，生成服务照流内错误处理账号状态（冷却、登录复核），这次结束也不算模型资格验证成功
+			if state.finish == nil && outcome.unreadable {
+				finish = wrapRound.rewriteFinish(Event{
+					Kind: EventFinish, FinishReason: "unspecified", FinishMessage: finished.unreadableMessage, FinishUnreadable: true,
+				})
+			}
+			finish.CompletedTrailer = &CompletedTrailerError{Err: err, Finish: finish.FinishReason}
 		}
 		// 第一轮就结束、还可能被重新生成放弃时不报告这一轮结束：先写“下一步=结束”、重新生成后又从第 1 轮写起会让同一请求的时间线
 		// 前后矛盾；不重新生成时只有一轮，等同普通请求，最终结果与不重新生成的原因由 Generate 的请求说明与 app 层写清（与第一轮失败时
-		// 不报告相同）
-		if next || round > 0 || !rounds.mayRegenerate(finishReason) {
+		// 不报告相同）。不延长的计划（只救援、结构化输出）与只带 full- 的请求第一轮就结束时同样不报告（时间线里不多一行，docs/anti-truncation.md
+		// 3.4 的“轮末报告”）
+		if round > 0 || plan.extend && !fullOnly && !rounds.mayRegenerate(state.finish, state.parts) {
 			reportContinuation(ctx, progress)
 		}
-		if !next {
-			if merged != nil && (round > 0 || state.usage != nil) {
-				if err := emit(Event{Kind: EventUsage, Usage: merged}); err != nil {
-					return err
-				}
-			}
-			finish := Event{Kind: EventFinish, FinishReason: "max_tokens"}
-			if state.finish != nil {
-				finish = *state.finish
-			}
-			if finish.FinishReason == "continuation" {
-				finish.FinishReason = "max_tokens"
-			}
-			return emit(finish)
+		// 中断记录的下一步：第一轮就结束时由 Generate 写（还可能重新生成）
+		if round > 0 {
+			trail.settle(ctx, "结束（"+stop+"）")
 		}
-		var nextRequest GenerateRequest
-		if plan.official {
-			nextRequest = plan.officialRound(request, round+1, decoder.continuation)
-		} else {
-			roundLimit = min(plan.roundLimit, plan.total-output)
-			nextRequest = plan.simulatedRound(request, text.String(), roundLimit)
+		result := ""
+		switch {
+		case verdict.action == actionBlocked && round > 0:
+			result = "blocked"
+		case run.rescues > 0:
+			result = "recovered"
+		case run.extensions > 0:
+			result = "extended"
 		}
-		response, err := sendRound(round+2, nextRequest)
-		if err != nil && !plan.official && plan.prefill && roundCtx.Err() == nil && prefillRejectedError(err) {
-			// 发送时上游不接受以模型轮结尾的请求：在这一轮内改为补用户消息重发
-			response, err = prefillRejected(round+2, err)
+		resultStop := ""
+		if verdict.action == actionBlocked && verdict.stop != "" || verdict.stop == markerStillMissingStop || verdict.noteStop {
+			// 救援轮被拦截的原因；核对后仍缺标记、包裹核对后仍未表态或仍是绕过（按 stop 结束）写“不续写：<原因>”
+			resultStop = verdict.stop
 		}
-		if err != nil {
-			if ctx.Err() != nil {
+		for _, flag := range verdict.flags {
+			// 照上游结束而带标志（包裹核对过后仍是绕过的 bypass）
+			run.addFlag(flag)
+		}
+		run.report(ctx, plan, result, round+1, finish.FinishReason, resultStop, nil)
+		if merged != nil && (round > 0 || state.usage != nil) {
+			if err := emit(Event{Kind: EventUsage, Usage: merged}); err != nil {
 				return err
 			}
-			// 等号池准入或发送时失败，或这一轮被生成服务结束（本服务的期限到期）
-			return finishFailedRound(ctx, plan, round+2, true, roundError(err), merged, output, emit)
 		}
-		attach(response)
+		return emit(finish)
 	}
 }
 
-// finishFailedRound 在续写的第 round 轮（从 1 计，至少第 2 轮）发送失败（sending）或输出中途失败时结束整个请求：不报错，
-// 报告 ContinuationFailed（生成服务写日志、照常处理账号状态），再发合并后的用量与 max_tokens 结束。已输出的内容（含前面各轮）
-// 由此完整交给客户端：按错误结束时非流式会丢掉全部已生成的内容、流式没有用量，比不带 long- 的请求更差。前面的轮次已交出函数调用时，
-// Generate 再把这个结束改按 stop（见 trailing.go 的 finishAfterCall）。
-// 续写后的输入超过账号输入上限（模拟续写把已输出的正文发回上游，部分账号的输入上限为 131072）按停止续写处理
-func finishFailedRound(
-	ctx context.Context, plan *longOutputPlan, round int, sending bool, err error, merged *Usage, output int64, emit func(Event) error,
-) error {
-	stop := fmt.Sprintf("续写第 %d 轮输出中断，按 max_tokens 结束（已输出的内容完整返回）", round)
-	if sending {
-		stop = fmt.Sprintf("续写第 %d 轮发送失败，按 max_tokens 结束（已输出的内容完整返回）", round)
-	}
-	var interrupted *ContinuationInterruptedError
+// noteSeam 写这一轮接缝处理的请求日志（规则名与去掉或补上的字节数，不记内容）与前言观测，记下 recovery 的标志
+func noteSeam(ctx context.Context, run *rescueRun, round int, seam *seamGuard) {
 	switch {
-	case errors.As(err, &interrupted):
-		stop = fmt.Sprintf("续写第 %d 轮被本服务结束（%s），按 max_tokens 结束（已输出的内容完整返回）", round, interrupted.Error())
-	case InputTokenLimitError(err):
-		stop = "续写后的输入超过账号输入上限，不再续写，按 max_tokens 结束"
+	case seam.rule == seamRuleSpace:
+		run.addFlag("seam_space")
+		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 补上=%d 字节", round, seam.rule, seam.added))
+	case seam.rule == seamRuleSeparator:
+		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 补上=%d 字节", round, seam.rule, seam.added))
+	case seam.rule != "":
+		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 去掉=%d 字节", round, seam.rule, seam.trimmed))
 	}
-	reportContinuation(ctx, ContinuationProgress{
-		Stage: ContinuationFailed, Mode: plan.mode(), Round: round, Output: output, Total: plan.total, Stop: stop, Sending: sending, Err: err,
-	})
-	if merged != nil {
-		if err := emit(Event{Kind: EventUsage, Usage: merged}); err != nil {
+	if seam.preamble && !seam.rewrite {
+		run.addFlag("preamble")
+		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮开头疑似前言（未删除）", round))
+	}
+}
+
+// gracefulRound 为体面结束时这一轮的情况
+type gracefulRound struct {
+	// round 为这一轮（从 0 计）；sending 为发送阶段就失败；err 为这一轮的错误（没有时为 nil）
+	round   int
+	sending bool
+	err     error
+	merged  *Usage
+	// output 为累计输出，total 为输出总上限；shape 为读流中断时这一轮最后一个带内容的帧的形态摘要
+	output, total int64
+	shape         string
+	// progress 为这一轮结束的进度（没有错误时报告），report 为这一轮结束要报告（第二轮起或可延长的计划）
+	progress ContinuationProgress
+	report   bool
+	// trailer 为完成帧 stop 之后的流尾错误（CompletedTrailerError，没有时为 nil）：挂在体面结束的结束事件上；按配置返回错误时它就是这一轮的错误
+	// （见 finishGraceful）
+	trailer error
+	// rewrite 为这一轮从头重写（接缝规则 4）被丢弃：err 为这一轮原有的错误
+	rewrite bool
+}
+
+// finishGraceful 按 3.16 体面结束整个请求（判定表里救不回、不续写的情形）：不报错，先报告进度（有错误时报告 ContinuationFailed，生成服务写日志、
+// 照常处理账号状态），再发合并后的用量与 max_tokens 结束、附真实原因（ProviderReason）。已输出的内容（含前面各轮）由此完整交给客户端：
+// 按错误结束时非流式会丢掉全部已生成的内容、流式没有用量。前面的轮次已交出函数调用时，Generate 再把这个结束改按 stop（见 trailing.go 的
+// finishAfterCall）。客户端要求非流式、抗截断参数要求返回错误（策略提示帧嫌疑与 MALFORMED_RESPONSE 除外）时丢掉已写内容，
+// 交出 *AntiTruncationFailedError
+func (run *rescueRun) finishGraceful(ctx context.Context, plan *longOutputPlan, verdict roundVerdict, current gracefulRound, emit func(Event) error) error {
+	run.addTrigger(verdict.trigger, verdict.label)
+	for _, flag := range verdict.flags {
+		run.addFlag(flag)
+	}
+	failure := run.failureError && !verdict.exempt
+	result := "partial"
+	if failure {
+		result = "failed"
+	}
+	round := current.round + 1
+	// cause 为这一轮的错误。按配置返回错误时结束事件不再交出，完成帧 stop 之后的流尾错误（trailer）就是这一轮的错误：随失败进度与返回的错误交给
+	// 生成服务（429 写冷却、401 复核），不能丢；交出已写内容时照旧只挂在结束事件上（免得账号状态处理两次）
+	cause, trailing := current.err, false
+	if failure && cause == nil && current.trailer != nil {
+		cause, trailing = current.trailer, true
+		var trailer *CompletedTrailerError
+		if errors.As(current.trailer, &trailer) && trailer.Err != nil {
+			cause = trailer.Err
+		}
+	}
+	if cause != nil {
+		name := fmt.Sprintf("续写第 %d 轮", round)
+		if round == 1 {
+			name = "第 1 轮"
+		}
+		ending := "按 max_tokens 结束（已输出的内容完整返回）"
+		if failure {
+			ending = "按配置返回错误"
+		}
+		stop := name + "输出中断，" + ending
+		var interrupted *ContinuationInterruptedError
+		switch {
+		case current.rewrite:
+			stop = name + "从头重写，已放弃，" + ending
+		case trailing:
+			stop = name + "完成帧 stop 之后流尾报错，" + ending
+		case errors.As(cause, &interrupted):
+			stop = fmt.Sprintf("%s被本服务结束（%s），%s", name, interrupted.Error(), ending)
+		case InputTokenLimitError(cause):
+			stop = "续写后的输入超过账号输入上限，不再续写，" + ending
+		case current.sending:
+			stop = name + "发送失败，" + ending
+		}
+		reportContinuation(ctx, ContinuationProgress{
+			Stage: ContinuationFailed, Mode: current.progress.Mode, Round: round, Output: current.output, Total: current.total, Stop: stop,
+			Sending: current.sending, Err: cause, FrameShape: current.shape, LogOnly: failure && !run.held, NoOwnOutput: !run.ownOutput,
+		})
+	} else if current.report {
+		progress := current.progress
+		progress.Stop = verdict.stop
+		if progress.Stop == "" {
+			progress.Stop = "未救回，按 max_tokens 返回已写内容"
+		}
+		reportContinuation(ctx, progress)
+	}
+	if trail := generationTrailFrom(ctx); failure {
+		trail.settle(ctx, "结束（按配置返回错误）")
+	} else {
+		trail.settle(ctx, "结束（按 max_tokens 返回已写内容）")
+	}
+	stop := verdict.stop
+	if stop == "" && cause == nil {
+		stop = verdict.label
+	}
+	// 合并进回复的轮数：发送阶段就失败的这一轮没有输出
+	rounds := round
+	if current.sending {
+		rounds--
+	}
+	run.report(ctx, plan, result, rounds, "max_tokens", stop, cause)
+	if failure {
+		return &AntiTruncationFailedError{Reason: verdict.reason, Cause: cause}
+	}
+	if current.merged != nil {
+		if err := emit(Event{Kind: EventUsage, Usage: current.merged}); err != nil {
 			return err
 		}
 	}
-	return emit(Event{Kind: EventFinish, FinishReason: "max_tokens", ContinuationErr: err})
+	return emit(Event{
+		Kind: EventFinish, FinishReason: "max_tokens", ProviderReason: verdict.reason, ContinuationErr: current.err, CompletedTrailer: current.trailer,
+	})
+}
+
+// report 报告抗截断的最终结果（ContinuationResult）。没有结果、也没有不续写的原因时同样报告（Result、Recovery、Stop 都为空）：生成服务据此
+// 清除第一轮起登记的结束函数（之后的期限按原规则结束整个请求），不写日志、不改访问日志（与普通请求相同）。rounds 为合并进回复的上游生成轮数
+func (run *rescueRun) report(ctx context.Context, plan *longOutputPlan, result string, rounds int, finish string, stop string, err error) {
+	run.reported = true
+	reportContinuation(ctx, ContinuationProgress{
+		Stage: ContinuationResult, Mode: plan.mode(), Round: rounds, Result: result, Recovery: run.recovery(result),
+		Triggers: slices.Clone(run.labels), Rescues: run.rescues, Finish: finish, Stop: stop, Err: err,
+	})
 }
 
 // sendLongRound 编码并发送续写的下一轮（同一租约，经 doProtected 照常取新的 WAA proof、计入每账号每分钟上限）
@@ -859,14 +1930,15 @@ func (c *Client) sendLongRound(ctx context.Context, request GenerateRequest, def
 
 // waitNextRound 在发送续写的第 round 轮之前为租约重新预占并等号池准入（与重新生成共用的准入，见 resend_admission.go）：这一轮同样计入
 // 账号每分钟上限与出口令牌桶，不等就发多半换来 429；等待中每 continuationWaitStep 报告一次进度（含与重新生成不准入时写法相同的原因）。
+// markLongOutput 为预占时标记租约服务 long- 请求（延长轮；救援轮不标记，见 ReserveContinuation）。
 // 没有租约（测试替身）时不等。ctx（这一轮的上下文）已经结束时返回它的错误，不再发送：生成服务在决定续写时就结束了这一轮
 // （离绝对总时长上限不到一个空闲期限）
-func waitNextRound(ctx context.Context, plan *longOutputPlan, round int) error {
+func waitNextRound(ctx context.Context, plan *longOutputPlan, round int, markLongOutput bool) error {
 	lease, ok := AccountLeaseFromContext(ctx)
 	if !ok {
 		return ctx.Err()
 	}
-	lease.ReserveContinuation()
+	lease.ReserveContinuation(markLongOutput)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err

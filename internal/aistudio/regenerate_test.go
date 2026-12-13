@@ -945,11 +945,15 @@ type fakeFirstEventClock struct {
 	restartOK bool
 	restarts  atomic.Int32
 	pauses    atomic.Int32
+	// contents 为 MarkHeldContent 的调用次数（full- 扣住缓冲里有了第一个可见正文，第 5 步的静默起点）
+	contents atomic.Int32
 }
 
 func (clock *fakeFirstEventClock) FirstEventWindow() time.Duration { return clock.window }
 
 func (clock *fakeFirstEventClock) PauseFirstEvent() { clock.pauses.Add(1) }
+
+func (clock *fakeFirstEventClock) MarkHeldContent() { clock.contents.Add(1) }
 
 func (clock *fakeFirstEventClock) RestartFirstEvent() bool {
 	clock.restarts.Add(1)
@@ -1088,7 +1092,7 @@ func TestGenerateRegeneratesMalformedResponse(t *testing.T) {
 	if !regenerableFinish("malformed_response") || contentBlockedFinish("malformed_response") {
 		t.Fatal("malformed_response 应可重新生成、不算内容拦截")
 	}
-	if !(&longOutputRounds{}).mayRegenerate("malformed_response") {
+	if !(&longOutputRounds{}).mayRegenerate(&Event{Kind: EventFinish, FinishReason: "malformed_response"}, generatedOutputParts{}) {
 		t.Fatal("long- 第一轮以 malformed_response 结束、还没交出事件时可能被重新生成放弃")
 	}
 

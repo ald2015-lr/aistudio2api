@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -269,7 +270,8 @@ func runLongChannelRequest(t *testing.T, service *trackedService, recorder *chan
 }
 
 // TestLongOutputSelectsPlaygroundAcrossAccounts long- 请求先在所有账号的 Playground 里选号：某个账号的 Playground 冷却、它的 Build 可用时
-// 取另一个账号的 Playground（轮询多次都不落到冷却账号的 Build）；所有账号的 Playground 都不可用时才退回 Build（按普通请求处理，写一行说明）
+// 取另一个账号的 Playground（轮询多次都不落到冷却账号的 Build）；所有账号的 Playground 都不可用时才退回 Build（第 4 步起 Build 上同样续写与
+// 抗截断，写一行经 Build 发送的说明）
 func TestLongOutputSelectsPlaygroundAcrossAccounts(t *testing.T) {
 	const accountA, accountB = "long-a@example.com", "long-b@example.com"
 	service, pool, recorder := longChannelService(t, accountA, accountB)
@@ -291,12 +293,12 @@ func TestLongOutputSelectsPlaygroundAcrossAccounts(t *testing.T) {
 			t.Fatalf("第 %d 次尝试 = %v，期望取另一个账号的 Playground", index+1, calls)
 		}
 	}
-	if progressLogged(service, longOutputBuildNote) {
+	if progressLogged(service, fmt.Sprintf(longOutputBuildNote, "long-")) {
 		t.Fatal("取到 Playground 时不应写经 Build 发送的说明")
 	}
 	cool(accountB)
 	calls := runLongChannelRequest(t, service, recorder, "req-long-fallback")
-	if len(calls) != 1 || !strings.HasSuffix(calls[0], "/build") || !progressLogged(service, longOutputBuildNote) {
+	if len(calls) != 1 || !strings.HasSuffix(calls[0], "/build") || !progressLogged(service, fmt.Sprintf(longOutputBuildNote, "long-")) {
 		t.Fatalf("尝试 = %v，期望所有 Playground 都冷却时退回 Build 并写一行说明", calls)
 	}
 }

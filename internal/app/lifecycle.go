@@ -1001,6 +1001,21 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	if value.LongOutputMaxTokens != nil {
 		saved.LongOutputMaxTokens = *value.LongOutputMaxTokens
 	}
+	// 抗截断：提交时省略（旧版页面）按生效值比较，写出方式按规范写法比较
+	saved.AntiTruncationEnabled, saved.AntiTruncationMaxRounds = active.AntiTruncationEnabled, active.AntiTruncationMaxRounds
+	saved.AntiTruncationNonstreamFailure, saved.FullOutputWrap = active.AntiTruncationNonstreamFailure, active.FullOutputWrap
+	if value.AntiTruncationEnabled != nil {
+		saved.AntiTruncationEnabled = *value.AntiTruncationEnabled
+	}
+	if value.AntiTruncationMaxRounds != nil {
+		saved.AntiTruncationMaxRounds = *value.AntiTruncationMaxRounds
+	}
+	if value.AntiTruncationNonstreamFailure != nil {
+		saved.AntiTruncationNonstreamFailure = *value.AntiTruncationNonstreamFailure
+	}
+	if value.FullOutputWrap != nil {
+		saved.FullOutputWrap = *value.FullOutputWrap
+	}
 	if value.UltraIncludePro != nil {
 		saved.UltraIncludePro = *value.UltraIncludePro
 	}
@@ -1063,6 +1078,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		saved.MinOutputTokens == active.MinOutputTokens && saved.StreamDataHeartbeat == active.StreamDataHeartbeat &&
 		saved.OmniIgnoreSystemPrompt == active.OmniIgnoreSystemPrompt && saved.OmniImageBinding == active.OmniImageBinding &&
 		saved.LongOutputEnabled == active.LongOutputEnabled && saved.LongOutputMaxTokens == active.LongOutputMaxTokens &&
+		antiTruncationFieldsEqual(saved, active) &&
 		saved.RoutingStrategy == active.RoutingStrategy &&
 		slices.Equal(saved.UpstreamChannels, active.UpstreamChannels) && saved.WAABackend == active.WAABackend &&
 		saved.DowngradeGuard.Equal(active.DowngradeGuard) &&

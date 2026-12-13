@@ -50,8 +50,17 @@ func EncodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefa
 		return "", nil, fmt.Errorf("%w: GenerateContent contents 不能为空", ErrInvalidArgument)
 	}
 	body := map[string]any{"contents": contents}
-	if system := strings.TrimSpace(request.System); system != "" {
-		body["systemInstruction"] = map[string]any{"parts": []any{map[string]any{"text": request.System}}}
+	system := request.System
+	if request.endMarker {
+		// 抗截断的结束标记规则（只在范围内的请求有，见 end_marker.go）：与 Playground 相同，系统指令末尾另起一段，在工具说明之前
+		system = joinEndMarker(system)
+	}
+	if request.toolHint != "" {
+		// 抗截断的工具说明（只在范围内的重新生成与救援轮有，见 tool_unavailable_hint.go）：系统指令末尾另起一段
+		system = joinToolHints(system, request.toolHint)
+	}
+	if strings.TrimSpace(system) != "" {
+		body["systemInstruction"] = map[string]any{"parts": []any{map[string]any{"text": system}}}
 	}
 	tools, serverSide, err := encodeBuildTools(request.Tools)
 	if err != nil {
@@ -64,7 +73,7 @@ func EncodeBuildGenerateRequest(request GenerateRequest, defaults GenerationDefa
 	if serverSide {
 		toolConfig["includeServerSideToolInvocations"] = true
 	}
-	if calling := buildFunctionCallingConfig(request.Tools); calling != nil {
+	if calling := buildFunctionCallingConfig(request.Tools, request.wrap != nil); calling != nil {
 		toolConfig["functionCallingConfig"] = calling
 	}
 	if len(toolConfig) > 0 {
@@ -441,6 +450,8 @@ func encodeBuildGenerationConfig(config GenerationConfig, defaults GenerationDef
 type buildResponse struct {
 	Candidates []struct {
 		Content *struct {
+			// Role 为 content 的角色（只用于“本轮最后一个带内容的 chunk”的形态比较，见 frame_shape.go）
+			Role  string              `json:"role"`
 			Parts []buildResponsePart `json:"parts"`
 		} `json:"content"`
 		FinishReason     string `json:"finishReason"`
@@ -523,6 +534,36 @@ type BuildStreamDecoder struct {
 	modelVersion string
 	// tolerance 为本请求的解码容错记录（见 decode_tolerance.go）；没有设置时第一次容错时新建
 	tolerance *decodeTolerance
+	// finishReason 为完成 chunk 的结束原因（规范小写名，见 buildEnumName）；finishUnreadable 为续写循环里 finishReason 读不出、按 unspecified 结束
+	// （见 nonStringFinish）；finishCode 为续写循环里 finishReason 写成整数时的原编号（finishCoded 为真时有效，中断记录照写，见 finishState）
+	finishReason     string
+	finishUnreadable bool
+	finishCode       int64
+	finishCoded      bool
+	// outputAfterFinish 为完成 chunk 之后的 chunk 又交出了事件（正文、工具调用、来源等）：回答在完成 chunk 时还没有完整，之后的断开不按完成处理
+	outputAfterFinish bool
+	// streamBreak 为完成 chunk stop 之后读流中断、按正常完成处理的那一次（续写循环里另有完成 chunk 不是 stop、之后在两个值之间断开的，见
+	// buildRoundDecoder.decodeRound；处理见 stream_break.go 的 settleBuildStreamBreak 与续写循环）；trailerAfterStop 为
+	// 完成 chunk stop 之后的流尾错误（判定表第 15 行，见 completed_trailer.go）。两者都由调用方按请求处理
+	streamBreak      *streamBreak
+	trailerAfterStop *CompletedTrailerError
+	// shape 为本轮带内容（有正文）的 chunk 的形态（见 frame_shape.go；抗截断判定表第 21 行的策略提示帧嫌疑）
+	shape frameShapeTracker
+	// listEOF 为响应列表没有闭合、上游就干净结束了（没有读错，只是读到 EOF）：普通请求照旧报“响应列表没有正常结束”，续写循环据此按两块之间的
+	// EOF 断点续写（见 buildRoundDecoder.decodeRound）
+	listEOF bool
+	// startBreak 为响应开头（根数组、响应列表的左括号）读流出错或提前结束（JSON 语法错误除外）时带原错误的协议证据错误：普通请求照旧报不带原错误的
+	// “根值不是数组”“响应列表不是数组”，续写循环换成它（与 Playground 读根括号出错相同，按原错误分类，见 buildRoundDecoder.decodeRound）
+	startBreak *ProtocolEvidenceError
+	// betweenBreak 为读流出错或提前结束落在两个值之间（两块之间、响应列表结尾之前、流尾两个值之间）、完成 chunk 不是 stop 没有按完成处理时记下的
+	// 那一次（返回的就是它的 err）：普通请求照旧报错，续写循环里完成 chunk 不论结束原因都按正常完成（与 Playground 两帧之间读流中断相同，见
+	// buildRoundDecoder.decodeRound）
+	betweenBreak *streamBreak
+	// lenientFinish 为续写循环里的解码（见 buildRoundWire.newDecoder）：finishReason 不是字符串时不按协议错误中止（见 lenientFinishResponse）
+	lenientFinish bool
+	// wrapCalls 为这一轮发出的请求用了 full- 的工具包裹（见 wrap.go，续写循环按 roundSetup 设置）：带 final 调用的 chunk 也算带内容、记形态
+	// （docs/anti-truncation.md 3.4 第 21 行，与 Playground 的 FrameDecoder.wrapCalls 相同），字节数按参数计
+	wrapCalls bool
 }
 
 // tol 返回本解码器的容错记录
@@ -550,8 +591,17 @@ func (d *BuildStreamDecoder) Decode(raw []byte) ([]Event, error) {
 
 func (d *BuildStreamDecoder) decodeChunk(raw []byte) ([]Event, error) {
 	var response buildResponse
+	// finishRaw 为续写循环里第一个候选不是字符串的 finishReason 原文（见 lenientFinishResponse），没有时为 nil
+	var finishRaw json.RawMessage
 	if err := json.Unmarshal(raw, &response); err != nil {
-		return nil, &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$chunk", Detail: err.Error(), Err: err, Raw: cloneRaw(raw)}
+		lenient, value, ok := buildResponse{}, json.RawMessage(nil), false
+		if d.lenientFinish {
+			lenient, value, ok = lenientFinishResponse(raw, err)
+		}
+		if !ok {
+			return nil, &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$chunk", Detail: err.Error(), Err: err, Raw: cloneRaw(raw)}
+		}
+		response, finishRaw = lenient, value
 	}
 	if version := strings.TrimPrefix(strings.TrimSpace(response.ModelVersion), "models/"); version != "" {
 		d.modelVersion = version
@@ -583,8 +633,11 @@ func (d *BuildStreamDecoder) decodeChunk(raw []byte) ([]Event, error) {
 		d.tol().note(buildProxyStreamedMethod, "$chunk.candidates", "多个候选，只取第一个", toleranceText("候选数=%d", len(response.Candidates)))
 	}
 	candidate := response.Candidates[0]
+	hasFinish := candidate.FinishReason != "" || finishRaw != nil
 	var events []Event
+	role, parts := false, 0
 	if candidate.Content != nil {
+		role, parts = candidate.Content.Role == "model", len(candidate.Content.Parts)
 		for index, part := range candidate.Content.Parts {
 			partEvents, err := decodeBuildPart(part, index, raw, d.tol())
 			if err != nil {
@@ -592,6 +645,20 @@ func (d *BuildStreamDecoder) decodeChunk(raw []byte) ([]Event, error) {
 			}
 			events = append(events, partEvents...)
 		}
+	}
+	plain := visibleTextBytes(events)
+	textBytes := plain
+	if d.wrapCalls {
+		// 工具包裹的这一轮：带 final 调用的 chunk 也算带内容（ANY 模式下模型只输出函数调用，本轮带内容的 chunk 通常全是 final 调用），字节数按参数计
+		textBytes += wrapCallBytes(events)
+	}
+	if textBytes > 0 {
+		// 带正文的 chunk 记下形态（content.role、usageMetadata、finishReason 的有无，片段数与正文字节数，不含内容），抗截断范围内据此判断本轮最后一个
+		// 带内容的 chunk 形态是否异常（判定表第 21 行，见 frame_shape.go）
+		d.shape.chunks = true
+		d.shape.observe(frameShape{
+			role: role, usage: response.UsageMetadata != nil, finish: hasFinish, parts: parts, textBytes: textBytes, plain: plain,
+		})
 	}
 	if metadata := response.UsageMetadata; metadata != nil && len(events) > 0 {
 		// 本块报告的输入数（第一块即有）与累计正文数挂到本块事件上，供降级判定校准比例、计算出字速度
@@ -614,18 +681,130 @@ func (d *BuildStreamDecoder) decodeChunk(raw []byte) ([]Event, error) {
 	if grounding := candidate.GroundingMetadata; grounding != nil {
 		events = append(events, Event{Kind: EventGrounding, Grounding: decodeBuildGrounding(*grounding, d.tol())})
 	}
-	if candidate.FinishReason != "" && !d.finished {
+	if hasFinish && !d.finished {
 		if d.usage != nil {
 			usage := *d.usage
 			events = append(events, Event{Kind: EventUsage, Usage: &usage})
 		}
+		if finishRaw != nil {
+			d.finishReason, d.finishUnreadable = d.nonStringFinish(finishRaw)
+		} else {
+			d.finishReason = buildEnumName(candidate.FinishReason, "FINISH_REASON_")
+		}
 		events = append(events, Event{
-			Kind: EventFinish, FinishReason: buildEnumName(candidate.FinishReason, "FINISH_REASON_"),
-			FinishMessage: strings.TrimSpace(candidate.FinishMessage),
+			Kind: EventFinish, FinishReason: d.finishReason, FinishMessage: strings.TrimSpace(candidate.FinishMessage), FinishUnreadable: d.finishUnreadable,
 		})
 		d.finished = true
 	}
 	return events, nil
+}
+
+// lenientFinishResponse 为续写循环里的解码（见 BuildStreamDecoder.lenientFinish）：json.Unmarshal 只因候选的 finishReason 不是字符串而失败时
+// （proto3 JSON 对未知的枚举值写成整数，也可能是对象、数组），去掉这些 finishReason 重新解码，返回解码出的响应与第一个候选的 finishReason 原文
+// （第一个候选的 finishReason 是字符串或缺位时为 nil）；还有别的解码错误时 ok 为假，照原来按协议错误中止。普通请求不经这里：照旧按协议错误中止。
+// 原先续写循环里这种 chunk 整个解码失败、按读流出错断点续写，读不出的结束原因可能是本服务没读懂的拦截原因（判定表第 16 行）
+func lenientFinishResponse(raw []byte, err error) (buildResponse, json.RawMessage, bool) {
+	var typeErr *json.UnmarshalTypeError
+	if !errors.As(err, &typeErr) || typeErr.Field != "candidates.finishReason" {
+		return buildResponse{}, nil, false
+	}
+	var root map[string]json.RawMessage
+	var candidates []map[string]json.RawMessage
+	if json.Unmarshal(raw, &root) != nil || json.Unmarshal(root["candidates"], &candidates) != nil {
+		return buildResponse{}, nil, false
+	}
+	var first json.RawMessage
+	for index, candidate := range candidates {
+		value, ok := candidate["finishReason"]
+		var name string
+		if !ok || json.Unmarshal(value, &name) == nil {
+			continue
+		}
+		if index == 0 {
+			first = value
+		}
+		delete(candidate, "finishReason")
+	}
+	cleaned, marshalErr := json.Marshal(candidates)
+	if marshalErr != nil {
+		return buildResponse{}, nil, false
+	}
+	root["candidates"] = cleaned
+	if cleaned, marshalErr = json.Marshal(root); marshalErr != nil {
+		return buildResponse{}, nil, false
+	}
+	var response buildResponse
+	if json.Unmarshal(cleaned, &response) != nil {
+		return buildResponse{}, nil, false
+	}
+	return response, first, true
+}
+
+// nonStringFinish 换算续写循环里不是字符串的 finishReason（见 lenientFinishResponse）：数字按编号换算（Gemini API 与 Playground 是同一个枚举，未知
+// 编号为 provider_<n>，按明确拦截如实结束）；对象、数组、布尔等读不出时为 unspecified、unreadable 为真（可能是本服务没读懂的拦截原因，判定表第 16 行
+// 按明确拦截如实结束，与 Playground 的 FinishUnreadable 相同）。每种写法写一次解码容错
+func (d *BuildStreamDecoder) nonStringFinish(raw json.RawMessage) (string, bool) {
+	const path = "$chunk.candidates[0].finishReason"
+	if jsonKind(raw) == "number" {
+		if code, ok := lenientInt64(raw); ok {
+			d.tol().note(buildProxyStreamedMethod, path, "结束原因不是字符串，按编号换算", raw)
+			// 原编号记下：未知编号换算成 provider_<n>，按名称反查不出编号，中断记录照 Playground 写 provider_<n>(<n>)
+			d.finishCode, d.finishCoded = code, true
+			return decodeFinishReason(code), false
+		}
+	}
+	d.tol().note(buildProxyStreamedMethod, path, "结束原因无法识别，按 unspecified 结束", raw)
+	return "unspecified", true
+}
+
+// stopCompleted 判断已经以 stop 完成：完成 chunk 的结束原因为 stop，之后的 chunk 没有再交出内容
+func (d *BuildStreamDecoder) stopCompleted() bool {
+	return d.finished && d.finishReason == "stop" && !d.outputAfterFinish
+}
+
+// breakAfterStop 处理解码 ProxyStreamedCall 时读流出错或提前结束（cause 为读出的原错误，evidence 为原本要返回的协议证据错误，between 为出错落在两个
+// 值之间，见 betweenValues）：完成 chunk stop 已经收到、之后没有再交出内容时回答已经完整，记下这次读流中断（两块之间、响应列表结尾之前、流尾读到一半
+// 都算），按正常完成返回 nil，由调用方经 settleBuildStreamBreak 或续写循环写 WARN；没有完成 chunk stop、JSON 语法错误、不是读流出错（cause 为 nil）
+// 时照旧返回 evidence。落在两个值之间而完成 chunk 不是 stop 的，这次读流中断另记在 betweenBreak（续写循环里不论结束原因都按正常完成，见
+// buildRoundDecoder.decodeRound；普通请求只认 stop，不读它）
+func (d *BuildStreamDecoder) breakAfterStop(evidence *ProtocolEvidenceError, cause error, between bool) error {
+	var syntax *json.SyntaxError
+	if cause == nil || errors.As(cause, &syntax) {
+		return evidence
+	}
+	brk := &streamBreak{method: buildProxyStreamedMethod, after: "完成帧之后", path: evidence.Path, cause: cause, err: evidence}
+	if !d.stopCompleted() {
+		if between {
+			d.betweenBreak = brk
+		}
+		return evidence
+	}
+	d.streamBreak = brk
+	return nil
+}
+
+// noteStartBreak 记下响应开头（path 为根数组 $、响应列表 $[0]）的左括号读流出错或提前结束（err 为 Token 的原错误；为 nil、JSON 语法错误时不记，
+// 那是读到了别的值或格式不符）：见 startBreak
+func (d *BuildStreamDecoder) noteStartBreak(path string, err error) {
+	var syntax *json.SyntaxError
+	if err == nil || errors.As(err, &syntax) {
+		return
+	}
+	d.startBreak = &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: path, Detail: err.Error(), Err: err}
+}
+
+// buildUnaryReadError 为读 ProxyUnaryCall 响应体出错（写法与原来的“读取 AI Studio ProxyUnaryCall: <原错误>”相同）：错误链上是原错误，
+// 中断记录与抗截断按原错误分类读流中断（见 generationCause）
+type buildUnaryReadError struct {
+	Err error
+}
+
+func (e *buildUnaryReadError) Error() string {
+	return fmt.Sprintf("读取 AI Studio %s: %v", buildProxyUnaryMethod, e.Err)
+}
+
+func (e *buildUnaryReadError) Unwrap() error {
+	return e.Err
 }
 
 // End 校验流已经出现 finishReason
@@ -762,27 +941,38 @@ func decodeBuildGrounding(value buildGrounding, tolerance *decodeTolerance) *Gro
 func DecodeBuildStream(source io.Reader, decoder *BuildStreamDecoder, emit func(Event) error) error {
 	stream := json.NewDecoder(newSparseJSONReader(source))
 	stream.UseNumber()
+	// 开头的左括号读流出错或提前结束（零字节就连接重置、浏览器无回应、干净结束）：照旧报不带原错误的协议错误，原错误另记在 startBreak（续写循环据此
+	// 按原错误分类，见 buildRoundDecoder.decodeRound）
 	if token, err := stream.Token(); err != nil || token != json.Delim('[') {
+		decoder.noteStartBreak("$", err)
 		return &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$", Detail: "根值不是数组"}
 	}
 	if !stream.More() {
 		return &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$", Detail: "根数组缺少响应列表"}
 	}
 	if token, err := stream.Token(); err != nil || token != json.Delim('[') {
+		decoder.noteStartBreak("$[0]", err)
 		return &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$[0]", Detail: "响应列表不是数组"}
 	}
 	for index := 0; stream.More(); index++ {
 		var raw json.RawMessage
 		if err := stream.Decode(&raw); err != nil {
-			return &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: fmt.Sprintf("$[0][%d]", index), Detail: err.Error(), Err: err}
+			// 完成 chunk stop 之后读流出错（两块之间或下一块读到一半）：回答已经完整，按正常完成（见 breakAfterStop）
+			return decoder.breakAfterStop(&ProtocolEvidenceError{
+				Method: buildProxyStreamedMethod, Path: fmt.Sprintf("$[0][%d]", index), Detail: err.Error(), Err: err,
+			}, err, betweenValues(stream, err))
 		}
 		chunk, err := buildProxyResponseBody(raw, fmt.Sprintf("$[0][%d]", index))
 		if err != nil {
 			return err
 		}
+		finished := decoder.finished
 		events, err := decoder.Decode(chunk)
 		if err != nil {
 			return err
+		}
+		if finished && len(events) > 0 {
+			decoder.outputAfterFinish = true
 		}
 		for _, event := range events {
 			if err := emit(event); err != nil {
@@ -791,26 +981,49 @@ func DecodeBuildStream(source io.Reader, decoder *BuildStreamDecoder, emit func(
 		}
 	}
 	if token, err := stream.Token(); err != nil || token != json.Delim(']') {
-		// 两块之间读流出错时写原错误（见 unterminatedListError），干净结束照旧只写“响应列表没有正常结束”
-		return unterminatedListError(buildProxyStreamedMethod, stream, err, "响应列表没有正常结束")
+		// 两块之间读流出错时写原错误（见 unterminatedListError），干净结束照旧只写“响应列表没有正常结束”（记下 listEOF，续写循环据此按帧间 EOF
+		// 断点续写）；完成 chunk stop 之后读流出错或提前结束按正常完成（见 breakAfterStop）
+		listErr := unterminatedListError(buildProxyStreamedMethod, stream, err, "响应列表没有正常结束")
+		if err != nil {
+			decoder.listEOF = err == io.EOF
+			return decoder.breakAfterStop(listErr, err, betweenValues(stream, err))
+		}
+		return listErr
 	}
 	for stream.More() {
 		var raw json.RawMessage
 		if err := stream.Decode(&raw); err != nil {
-			return &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$", Detail: err.Error(), Err: err}
+			// 流尾读到一半出错：完成 chunk stop 之后按正常完成（见 breakAfterStop）
+			return decoder.breakAfterStop(
+				&ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$", Detail: err.Error(), Err: err}, err, betweenValues(stream, err),
+			)
 		}
 		if err := trailerError(buildProxyStreamedMethod, raw, decoder.tol()); err != nil {
+			var rpcError *RPCError
+			if errors.As(err, &rpcError) && decoder.stopCompleted() {
+				// 完成 chunk stop 之后流尾报错（判定表第 15 行）：回答已经完整，流尾错误记在 trailerAfterStop，由调用方按请求决定按正常完成还是
+				// 照原来的错误处理（见 settleBuildStreamBreak 与续写循环）
+				decoder.trailerAfterStop = &CompletedTrailerError{Err: err}
+				return nil
+			}
 			return err
 		}
 	}
 	return decoder.End()
 }
 
-// DecodeBuildUnary 解码 ProxyUnaryCall 响应：field 1 为一个 Gemini API GenerateContentResponse JSON
+// DecodeBuildUnary 解码 ProxyUnaryCall 响应：field 1 为一个 Gemini API GenerateContentResponse JSON。读响应体出错时，已经读到的部分是一个完整的
+// 响应、带完成 chunk stop（回答已经完整之后才断开）时按正常完成：照常交出事件，读流中断记在 decoder.streamBreak，由调用方写 WARN（见 unaryReadFailure）
 func DecodeBuildUnary(source io.Reader, decoder *BuildStreamDecoder, emit func(Event) error) error {
+	return decodeBuildUnary(source, decoder, emit, false)
+}
+
+// decodeBuildUnary 为 DecodeBuildUnary 的实现；round 为续写循环里的一轮（见 buildRoundDecoder）：读响应体出错而已读到完整的响应时，不论结束原因都与
+// 流式一样先交出解码出的事件，带完成 chunk 的按正常完成（见 unaryReadFailure）
+func decodeBuildUnary(source io.Reader, decoder *BuildStreamDecoder, emit func(Event) error, round bool) error {
 	raw, err := io.ReadAll(source)
 	if err != nil {
-		return fmt.Errorf("读取 AI Studio %s: %w", buildProxyUnaryMethod, err)
+		return decoder.unaryReadFailure(raw, err, emit, round)
 	}
 	decoded, err := decodeJSONValue(raw)
 	if err != nil {
@@ -830,6 +1043,55 @@ func DecodeBuildUnary(source io.Reader, decoder *BuildStreamDecoder, emit func(E
 		}
 	}
 	return decoder.End()
+}
+
+// unaryReadFailure 处理读 ProxyUnaryCall 响应体出错（readErr 为原错误，raw 为出错前已经读到的部分）：
+//   - raw 不完整（读到一半）或为空：交回 *buildUnaryReadError，解码器状态不变；
+//   - raw 是一个完整的响应、带完成 chunk stop（回答已经完整之后才断开）：照常交出事件，读流中断记在 streamBreak（由调用方写 WARN），返回 nil；
+//   - 续写循环里（round）raw 是一个完整的响应、带完成 chunk（不论结束原因）：与流式“完成 chunk 之后两个值之间断开”、Playground 两帧之间读流中断一样
+//     按这一轮正常完成：照常交出事件，读流中断记在 streamBreak（续写循环写 WARN），返回 nil，续写循环再按完成 chunk 走判定表（明确拦截如实结束、
+//     max_tokens 照常发延长轮、只有思考的发思考耗尽重发、异常结束计入同因）。原先只认 stop，其余情形把整段响应连同结束原因丢掉、按读流中断处理：
+//     明确拦截之后被当成断流同账号重发或断点续写，写到单轮上限的不发延长轮、按断流续写；
+//   - 续写循环里 raw 是一个完整的响应、没有完成 chunk 或结束原因读不出（判定表第 16 行，与 Playground 一样不算完成）：先交出解码出的事件，再交回读流
+//     错误；解码出错时交回解码错误（promptFeedback 拦截按判定表第 17 行按内容拦截结束）；
+//   - 普通请求（没有续写计划）结束原因不是 stop、没有完成 chunk 或解码出错时照旧交回读流错误、不交出事件，解码器状态不变（在副本上解码）
+func (d *BuildStreamDecoder) unaryReadFailure(raw []byte, readErr error, emit func(Event) error, round bool) error {
+	failure := &buildUnaryReadError{Err: readErr}
+	if len(raw) == 0 {
+		return failure
+	}
+	decoded, err := decodeJSONValue(raw)
+	if err != nil {
+		return failure
+	}
+	content, err := buildProxyResponseBody(decoded, "$")
+	if err != nil {
+		if round {
+			return err
+		}
+		return failure
+	}
+	next := *d
+	events, err := next.Decode(content)
+	switch {
+	case err != nil && round:
+		// 与没有读错时相同：解码到出错为止的状态（用量等）留在解码器上
+		*d = next
+		return err
+	case err != nil, !round && !next.stopCompleted():
+		return failure
+	}
+	*d = next
+	for _, event := range events {
+		if err := emit(event); err != nil {
+			return err
+		}
+	}
+	if !d.stopCompleted() && (!round || !d.finished || d.finishUnreadable) {
+		return failure
+	}
+	d.streamBreak = &streamBreak{method: buildProxyUnaryMethod, after: "完成帧之后", path: "$", cause: readErr, err: failure}
+	return nil
 }
 
 // buildProxyResponseBody 读取 ProxyResponse oneof：field 1 为 JSON 字符串，field 3 为 Base64 字节
@@ -860,11 +1122,16 @@ func buildProxyResponseBody(raw json.RawMessage, path string) ([]byte, error) {
 }
 
 // buildFunctionCallingConfig 把工具选择写成 Gemini API 原生的 functionCallingConfig：必须调用为 ANY，
-// 指定函数写入 allowedFunctionNames；validated 或任一函数要求 strict 时为 VALIDATED。默认 auto 时不发送
-func buildFunctionCallingConfig(tools Tools) map[string]any {
+// 指定函数写入 allowedFunctionNames；validated 或任一函数要求 strict 时为 VALIDATED。默认 auto 时不发送。
+// wrapped 为这次发送用了 full- 的工具包裹（GenerateRequest.wrap，docs/anti-truncation.md 3.6.9）：一律写 {mode: ANY, allowedFunctionNames: ["final"]}，
+// 模型只能输出 final 调用（适用条件保证这时客户端没有函数声明、tool_choice 不是 none、没有 Google 内置工具）；客户端的 ToolConfig 不改
+func buildFunctionCallingConfig(tools Tools, wrapped bool) map[string]any {
 	mode := tools.ToolConfig.Mode
 	if len(tools.Functions) == 0 || mode == "none" {
 		return nil
+	}
+	if wrapped {
+		return map[string]any{"mode": "ANY", "allowedFunctionNames": []string{wrapFunctionName}}
 	}
 	strict := slices.ContainsFunc(tools.Functions, func(declaration FunctionDeclaration) bool { return declaration.Strict })
 	calling := map[string]any{}
@@ -882,16 +1149,67 @@ func buildFunctionCallingConfig(tools Tools) map[string]any {
 	return calling
 }
 
-// sendBuild 编码并发送 Build 代理请求，返回响应与含 finishReason 校验的解码
-func (c *Client) sendBuild(ctx context.Context, request GenerateRequest, entry modelEntry) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
+// sendBuild 编码并发送 Build 代理请求，返回响应与含 finishReason 校验的解码。建出了续写计划（plan，Generate 按请求算一次、每次发送复用，见
+// newContinuationPlanFor）的 long-、full- 请求与 Playground 一样按续写循环解码（见 continuation.go 的 decodeRounds）：longCtx 为续写的后续轮次发送
+// 用的上下文（Generate 的原始上下文），rounds 为本次 Generate 的续写记录；各轮用 Gemini API 格式编码（buildRoundWire）。没有计划时与原来相同，
+// 只是回答已经完整之后的断开按正常完成（见 settleBuildStreamBreak，对所有经 Build 的请求生效）
+func (c *Client) sendBuild(
+	ctx context.Context, request GenerateRequest, entry modelEntry, longCtx context.Context, rounds *longOutputRounds, plan *longOutputPlan,
+) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
+	// sendStarted 为这次发送的开始时刻（中断记录的耗时从这里算，见 interrupt_record.go）
+	sendStarted := time.Now()
+	if plan != nil {
+		request = plan.firstRequest(request)
+	}
+	response, err := c.sendBuildRequest(ctx, request, entry)
+	if err != nil {
+		return nil, nil, err
+	}
+	unary := buildUsesUnary(entry.model)
+	// 超过 63 字节的函数名按截短名发送：上游返回的调用先换回原名再交给 Generate（见 restoreFunctionNames；续写各轮同样）
+	functions := request.Tools.Functions
+	if plan != nil {
+		// 第一轮的响应体由 decodeRounds 在发送第二轮之前关闭，Generate 结束（或取消）时还会再关：换成只关一次的包装（见 onceCloseBody）
+		response.Body = newOnceCloseBody(response.Body)
+		first := response.Body
+		wire := &buildRoundWire{client: c, entry: entry, unary: unary}
+		return response, func(source io.Reader, emit func(Event) error) error {
+			return c.decodeRounds(longCtx, plan, request, wire, source, first, restoreFunctionNames(functions, emit), rounds, sendStarted)
+		}, nil
+	}
+	decoder := &BuildStreamDecoder{tolerance: decodeToleranceFrom(ctx)}
+	return response, func(source io.Reader, emit func(Event) error) error {
+		// content 为这次发送交出过可见正文、函数调用或媒体（完成 chunk stop 之后流尾报错时据此判断回答是否已经交出，见 settleBuildStreamBreak）
+		content := false
+		restored := restoreFunctionNames(functions, emit)
+		observed := func(event Event) error {
+			content = content || event.Kind == EventText && event.Text != "" || event.Kind == EventToolCall || event.Kind == EventMedia
+			return restored(event)
+		}
+		var err error
+		if unary {
+			err = DecodeBuildUnary(source, decoder, observed)
+		} else {
+			err = DecodeBuildStream(source, decoder, observed)
+		}
+		if err != nil {
+			return err
+		}
+		return settleBuildStreamBreak(ctx, decoder, rounds != nil && rounds.delivered.Load() && content)
+	}, nil
+}
+
+// sendBuildRequest 编码并发送一次 Build 代理请求（第一轮与续写的各轮，同一租约，经 DoProtected 照常取新的 WAA proof、计入每账号每分钟上限）：
+// 只限付费权益的模型经单次代理调用（见 buildUsesUnary）
+func (c *Client) sendBuildRequest(ctx context.Context, request GenerateRequest, entry modelEntry) (*RPCResponse, error) {
 	unary := buildUsesUnary(entry.model)
 	path, body, err := EncodeBuildGenerateRequest(request, entry.defaults, request.ImageRoute, unary)
 	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
 	proxy, err := EncodeBuildProxyRequest(path, body, unary)
 	if err != nil {
-		return nil, nil, fmt.Errorf("编码 Build 代理请求: %w", err)
+		return nil, fmt.Errorf("编码 Build 代理请求: %w", err)
 	}
 	method := buildProxyStreamedMethod
 	if unary {
@@ -903,24 +1221,105 @@ func (c *Client) sendBuild(ctx context.Context, request GenerateRequest, entry m
 	trace.RecordRequest(method, rpc.URL, proxy)
 	response, err := c.protected.DoProtected(ctx, request, rpc)
 	if err != nil {
-		return nil, nil, fmt.Errorf("发送 AI Studio %s: %w", method, err)
+		return nil, fmt.Errorf("发送 AI Studio %s: %w", method, err)
 	}
 	response, err = validateRPCResponse(method, response)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	response.Body = trace.TeeUpstream(response.Body)
-	decoder := &BuildStreamDecoder{tolerance: decodeToleranceFrom(ctx)}
-	// 超过 63 字节的函数名按截短名发送：上游返回的调用先换回原名再交给 Generate（见 restoreFunctionNames）
-	functions := request.Tools.Functions
-	if unary {
-		return response, func(source io.Reader, emit func(Event) error) error {
-			return DecodeBuildUnary(source, decoder, restoreFunctionNames(functions, emit))
-		}, nil
+	return response, nil
+}
+
+// buildRoundWire 为 Build 通道续写各轮的编码、发送与解码（见 continuation.go 的 roundWire）：救援轮与延长轮按 Gemini API 格式编码（contents 末尾
+// 追加模型轮与续写提示，签名照 Build 现有规则；safetySettings、tools、toolConfig 由同一个请求编出，与第一轮逐字节相同），单次调用模型整段一次返回。
+// 工具包裹的回执续接（见 wrap.go 的 wrapRun.roundRequest）同样经 EncodeBuildGenerateRequest：批次写成 role=model 的 functionCall 与 role=user 的
+// functionResponse，toolConfig 照第一轮写 ANY + ["final"]；降级之后的各轮没有 wrap，tools 与 toolConfig 回到客户端原始请求的写法
+type buildRoundWire struct {
+	client *Client
+	entry  modelEntry
+	unary  bool
+}
+
+func (wire *buildRoundWire) channel() Channel {
+	return ChannelBuild
+}
+
+func (wire *buildRoundWire) streamed() bool {
+	return !wire.unary
+}
+
+func (wire *buildRoundWire) send(ctx context.Context, request GenerateRequest) (*RPCResponse, error) {
+	return wire.client.sendBuildRequest(ctx, request, wire.entry)
+}
+
+func (wire *buildRoundWire) newDecoder(ctx context.Context, setup roundSetup) roundDecoder {
+	// Build 没有官网续写（计划不建，见 newContinuationPlanFor）；完成 chunk stop 之后的流尾错误一律记下，由续写循环按判定表第 15 行处理。
+	// 这一轮发出的请求用了工具包裹时带 final 调用的 chunk 也记形态（第 4 步 at4b，与 Playground 相同）
+	decoder := &BuildStreamDecoder{tolerance: decodeToleranceFrom(ctx), lenientFinish: true, wrapCalls: setup.wrapCalls}
+	return &buildRoundDecoder{BuildStreamDecoder: decoder, unary: wire.unary}
+}
+
+// buildRoundDecoder 为 Build 通道续写循环里一轮的解码（见 continuation.go 的 roundDecoder）：unary 为单次代理调用
+type buildRoundDecoder struct {
+	*BuildStreamDecoder
+	unary bool
+}
+
+func (d *buildRoundDecoder) decodeRound(source io.Reader, emit func(Event) error) error {
+	if d.unary {
+		return decodeBuildUnary(source, d.BuildStreamDecoder, emit, true)
 	}
-	return response, func(source io.Reader, emit func(Event) error) error {
-		return DecodeBuildStream(source, decoder, restoreFunctionNames(functions, emit))
-	}, nil
+	err := DecodeBuildStream(source, d.BuildStreamDecoder, emit)
+	switch {
+	case err == nil:
+		return nil
+	case d.startBreak != nil:
+		// 响应开头的左括号就读流出错或提前结束（延长轮、救援轮发出后零字节就连接重置、浏览器无回应、干净结束）：普通请求照旧报不带原错误的协议错误，
+		// 续写循环里与 Playground 读根括号出错一样带原错误（按原错误分类为连接重置、浏览器无回应、帧中 EOF 等，可断点续写，浏览器无回应每请求最多
+		// 1 轮）。原先落到“协议解析错误”、不续写：延长轮不受“无进展”护栏约束，零字节断开就按 max_tokens + interrupted 交出半截
+		return d.startBreak
+	case d.betweenBreak != nil && d.finished && !d.finishUnreadable && !d.outputAfterFinish:
+		// 完成 chunk 已经收到（不论结束原因）、之后没有再交出内容，读流出错或提前结束落在两个值之间：与 Playground 两帧之间读流中断一样按这一轮正常
+		// 完成（续写循环写“回答已完整，之后读流中断”的 WARN，再按完成 chunk 走判定表：max_tokens 照常发延长轮、只有思考的发思考耗尽重发、拦截如实结束）。
+		// 普通请求照旧只认 stop（见 breakAfterStop）。读不出的结束原因与 Playground 一样不算（判定表第 16 行，读流错误挂在结束事件上）
+		d.streamBreak = d.betweenBreak
+		return nil
+	case d.listEOF:
+		// 响应列表没有闭合、上游就干净结束了（流结束前没有完成帧最典型的断流形状；回答已经完整时上面已按正常完成返回 nil）：普通请求照旧只写“响应列表
+		// 没有正常结束”（协议证据错误不带原错误），续写循环里与 Playground 两帧之间的 EOF 同一口径（帧间 EOF，可断点续写，见 generationCause）。原先
+		// 落到协议错误、不续写，按 max_tokens + interrupted 体面结束
+		return &ProtocolEvidenceError{Method: buildProxyStreamedMethod, Path: "$[0]", Detail: "响应列表没有正常结束", Err: io.EOF, betweenFrames: true}
+	}
+	return err
+}
+
+func (d *buildRoundDecoder) noteCompletedBreak(err error) {
+	method := buildProxyStreamedMethod
+	if d.unary {
+		method = buildProxyUnaryMethod
+	}
+	d.streamBreak = newStreamBreak(method, "完成帧之后", err)
+}
+
+func (d *BuildStreamDecoder) pendingBreak() *streamBreak { return d.streamBreak }
+
+func (d *BuildStreamDecoder) stopTrailer() *CompletedTrailerError { return d.trailerAfterStop }
+
+func (d *BuildStreamDecoder) shapes() *frameShapeTracker { return &d.shape }
+
+func (d *BuildStreamDecoder) retainedUsage() *Usage { return d.usage }
+
+// finishState 返回完成 chunk 的结束状态：Gemini API 的结束原因与 Playground 是同一个枚举，编号按规范名换回（未知名称没有编号）；finishReason 写成
+// 整数的用原编号（未知编号 99 换算成 provider_99，按名称反查不出编号，原先中断记录写成 provider_99、Playground 写 provider_99(99)）；Build 没有官网续写。
+// 读不出的结束原因（见 nonStringFinish）当场按 unspecified 交出（结束事件带 FinishUnreadable），与 Playground 补出的 unspecified 一样记为 padded
+// （中断记录不写编号）
+func (d *BuildStreamDecoder) finishState() roundFinishState {
+	code := finishReasonCode(d.finishReason)
+	if d.finishCoded {
+		code = d.finishCode
+	}
+	return roundFinishState{code: code, padded: d.finishUnreadable}
 }
 
 // buildModelEntry 返回 Build 请求使用的目录条目：Playground 目录模型复用官网默认值，Build 独有模型按 Build 目录推导

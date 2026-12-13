@@ -179,7 +179,7 @@ Build 请求与 Playground 共用同一预处理：工具可用性校验、模�
 | `contents` | 规范 contents |
 | `systemInstruction` | system 非空时为 `{"parts":[{"text":"<SYSTEM>"}]}` |
 | `tools` | 工具声明 |
-| `toolConfig` | 同时声明函数与 Google 工具时为 `{"includeServerSideToolInvocations":true}` |
+| `toolConfig` | 同时声明函数与 Google 工具时为 `{"includeServerSideToolInvocations":true}`；工具选择写 `functionCallingConfig`（见 [protocol.md](protocol.md) 的“工具选择”）；`full-` 工具包裹时为 `{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["final"]}}`（见下文“tools”） |
 | `generationConfig` | 生成参数 |
 | `safetySettings` | 骚扰、仇恨、色情、危险四类 `OFF`，请求中的类别按名称覆盖或追加；图片路由只发送请求中的类别，没有时不发送 |
 
@@ -233,6 +233,8 @@ user 与 tool 角色写为 `user`，assistant 写为 `model`，没有 part 的 c
 | Google Maps | `{"googleMaps":{}}` |
 
 工具选择为默认或 `auto` 时发送工具声明，`none` 时省略 `tools`，其他取值返回参数错误。
+
+`full-` 的工具包裹（抗截断第 4 步起，见 [protocol.md](protocol.md) 的“工具包裹（full-）”）：能包裹的 `full-` 请求落到 Build 时，`tools` 只多一个内部函数 `final`（照上表的函数声明写法，`parametersJsonSchema` 为 `content` 字符串、`more` 布尔值、两项必填），`toolConfig` 写 `{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["final"]}}`（由请求上不序列化的内部标记决定，不改客户端的工具选择），系统指令末尾换行追加交付规则；回执续接的各轮在 `contents` 末尾按批追加 `role=model` 的 `functionCall`（参数与 `thoughtSignature` 原样，缺签名补 `skip_thought_signature_validator`）与 `role=user` 的 `functionResponse`（`name=final`，`response` 为 `{"status":"delivered"}`，最新一批最后一条另带 `instruction`），`safetySettings`、`tools`、`toolConfig` 与第一轮逐字节相同；降级之后去掉 `final` 与 ANY + `["final"]`，`tools`、`toolConfig` 回到客户端原始请求的写法。带 Google 内置工具或 `tool_choice=none` 时不包裹。
 
 ### generationConfig
 
@@ -315,7 +317,8 @@ HTTP 非 200 响应解码为协议错误，保留 HTTP 状态、google.rpc code�
 | 其他 | 502 |
 
 - HTTP 429 按 `quota_unit`、`quota_limit`、`quota_metric`、错误文案的顺序取第一个有周期证据的字段，识别分钟限额与每日限额（同一指标名同时有分钟和每日两种限额，不能按指标名猜周期；没有任何周期证据、只有通用文案 “You exceeded your current quota” 时按每日限额处理，文案带 “reached your usage limit” 也是每日证据；QuotaFailure 与 GeminiApiErrorDetails 违规项的 `quota_id`、`quota_metric` 同样参与，见 [development.md](development.md) 的“额度 429 的识别”）：分钟限额冷却到窗口重置（`window_start_time` 异常时最多一分钟），每日限额冷却到下一个额度日，没有周期证据的 429 冷却 30 秒；其中生成请求本身返回的、非全局、上游也没给恢复时间的（裸 `Quota exceeded` 等）在冷却到期后再次出现时逐级加长（5 分钟、30 分钟、2 小时、到次日零点，该通道成功一次即清零；没有判定为独立额度时两个通道共用一份档位，任一通道成功都清零，冷却也同步到另一启用通道，见 [development.md](development.md) 的“连续裸限流逐级冷却”），文件复制、附件上传返回的 429 只冷却本通道 30 秒。上游给出恢复时间（依次取 `google.rpc.RetryInfo`、错误文案里的 `retry in <时长>`、`Retry-After`）时，分钟限额与无证据 429 以它为准，每日限额取它与下一个额度日中较晚的时间。只有元数据明确为全局（`_global`、`PerProjectPerUser`）且没有按模型标记时写入账户 `*`，其余写入 `build:<模型>`。流尾错误与已经输出内容后才出现的 429 同样写回冷却
-- 流尾错误按换算后的 HTTP 状态处理；首个上游语义事件之前的 401、403、404、429 与 5xx 进入换号、换通道与冷却流程，之后的错误以流内 error 结束
+- 流尾错误按换算后的 HTTP 状态处理；首个上游语义事件之前的 401、403、404、429 与 5xx 进入换号、换通道与冷却流程，之后的错误以流内 error 结束。例外（抗截断第 4 步，对所有经 Build 的请求）：`finishReason` 为 `STOP` 的完成 chunk 之后、没有再交出内容时的流尾错误、读流出错、断开与 EOF 异常按正常完成（流尾错误挂在结束事件上、照流内错误处理账号状态，429 照常冷却），见 [protocol.md](protocol.md) 的“Build 代理”
+- 模型名带 `long-`、`full-` 的请求落到 Build 时同样自动续写与抗截断（第 4 步起，各轮按 Gemini API 格式发送；能包裹的 `full-` 同样用工具包裹，`toolConfig` 写 ANY + `["final"]`，见上文“tools”），见 [protocol.md](protocol.md) 的“自动续写与抗截断”
 - HTTP 403 与 Code 7 保留账户与模型资格，请求切换到其他账户；生成请求对该账号 Build 通道的这个模型（`build:<模型>`）写入递增冷却，同一账号 Playground 仍可用时先在那里再试一次
 - 模型不存在返回 404 Code 5；只能配合 Computer Use 的模型在纯文本请求时返回 400 Code 3，这类模型不进入 Build 通道
 

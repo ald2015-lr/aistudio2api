@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -78,7 +79,31 @@ const rollupColumns = `
 // requestFields 是原始记录表的列，写入按这个顺序
 const requestFields = `id, time, protocol, path, model, account, channel, status, state,
  duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls,
- error, attempts, served_model, downgrade, reply_hash, duplicate, pool`
+ error, attempts, served_model, downgrade, reply_hash, duplicate, pool,
+ finish_reason, rounds, recovery, tail, stream, delivered, out_bytes, req_flags, interrupts`
+
+// truncationColumns 是抗截断观测的 9 列（见 docs/anti-truncation.md 3.17）：建表语句与旧账本迁移（见 migrate）都按这个顺序追加在 pool 之后。
+// stream、delivered 默认 -1（加列之前写入的旧记录为“未知”），rounds 默认 1（没有续写），其余默认空串或 0
+var truncationColumns = []struct{ name, definition string }{
+	{"finish_reason", "TEXT NOT NULL DEFAULT ''"},
+	{"rounds", "INTEGER NOT NULL DEFAULT 1"},
+	{"recovery", "TEXT NOT NULL DEFAULT ''"},
+	{"tail", "TEXT NOT NULL DEFAULT ''"},
+	{"stream", "INTEGER NOT NULL DEFAULT -1"},
+	{"delivered", "INTEGER NOT NULL DEFAULT -1"},
+	{"out_bytes", "INTEGER NOT NULL DEFAULT 0"},
+	{"req_flags", "TEXT NOT NULL DEFAULT ''"},
+	{"interrupts", "TEXT NOT NULL DEFAULT ''"},
+}
+
+// truncationColumnsDDL 是建表语句里这 9 列的定义（逗号开头）
+func truncationColumnsDDL() string {
+	var ddl strings.Builder
+	for _, column := range truncationColumns {
+		ddl.WriteString(", " + column.name + " " + column.definition)
+	}
+	return ddl.String()
+}
 
 // responseStateQueueBytes 是排队等待写入的续接状态的总字节上限：超过时丢弃新的写入（见 SaveResponseStates），不让写入落后时
 // 大节点在内存里越积越多
@@ -99,8 +124,9 @@ CREATE INDEX IF NOT EXISTS extra_served_time ON extra_served(time);`
 
 // 本地相对上游新增 served_model（上游标明的实际模型）、downgrade（降级判定结论）、reply_hash（回复正文指纹）
 // 与 duplicate（窗口内出现过相同回复），用于统计降级拦截率与重复回复率；指纹只用于比对，不保存回复内容。
-// pool 为请求的号池（经 /ultra 进入的请求为 ultra，经 /pro 进入的为 pro，其余为空），旧账本打开时由 migrate 补上（见 migrate）
-const schema = `
+// pool 为请求的号池（经 /ultra 进入的请求为 ultra，经 /pro 进入的为 pro，其余为空），旧账本打开时由 migrate 补上（见 migrate）；
+// 之后是抗截断观测的 9 列（见 truncationColumns），同样由 migrate 给旧账本补上
+var schema = `
 CREATE TABLE IF NOT EXISTS requests (
  id TEXT PRIMARY KEY, time INTEGER NOT NULL, protocol TEXT NOT NULL, path TEXT NOT NULL,
  model TEXT NOT NULL, account TEXT NOT NULL, channel TEXT NOT NULL, status INTEGER NOT NULL, state TEXT NOT NULL,
@@ -108,7 +134,7 @@ CREATE TABLE IF NOT EXISTS requests (
  input_tokens INTEGER NOT NULL, reasoning_tokens INTEGER NOT NULL, reply_tokens INTEGER NOT NULL,
  total_tokens INTEGER NOT NULL, tool_calls INTEGER NOT NULL, error TEXT NOT NULL, attempts TEXT NOT NULL,
  served_model TEXT NOT NULL, downgrade TEXT NOT NULL, reply_hash TEXT NOT NULL, duplicate INTEGER NOT NULL,
- pool TEXT NOT NULL DEFAULT '');
+ pool TEXT NOT NULL DEFAULT ''` + truncationColumnsDDL() + `);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 CREATE INDEX IF NOT EXISTS requests_model_time ON requests(model, time);
 CREATE INDEX IF NOT EXISTS requests_account_time ON requests(account, time);
@@ -151,6 +177,30 @@ type Row struct {
 	Pool string
 	// Extra 为最后一次尝试的租约借自补充池（由补充池服务）：为真时另写一行附表 extra_served，requests 表的列不变
 	Extra bool
+	// 以下为抗截断观测（见 docs/anti-truncation.md 3.17）：FinishReason 为最终的内部结束原因；Rounds 为合并进这条回复的上游生成轮数
+	// （小于 1 时按 1 写）；Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态（不存内容）；Stream 为客户端要求流式、
+	// Delivered 为已向客户端交出过正文、思考或调用（nil 为未知，写 -1：不是生成请求）；OutBytes 为已交给客户端的可见正文字节数；
+	// ReqFlags 为请求形态标志；Interrupts 为中断记录
+	FinishReason string
+	Rounds       int
+	Recovery     string
+	Tail         string
+	Stream       *bool
+	Delivered    *bool
+	OutBytes     int64
+	ReqFlags     string
+	Interrupts   string
+}
+
+// knownFlag 把可能未知的布尔值换成账本里的整数：nil 为 -1（未知），否则为 1 或 0
+func knownFlag(value *bool) int {
+	switch {
+	case value == nil:
+		return -1
+	case *value:
+		return 1
+	}
+	return 0
 }
 
 // countedReply 判断记录是否参与重复回复统计
@@ -273,6 +323,8 @@ func (store *Store) Record(row Row) {
 	}
 	row.Error, row.Path = truncateText(row.Error, textLimit), truncateText(row.Path, textLimit)
 	row.Model, row.ServedModel = truncateText(row.Model, modelLimit), truncateText(row.ServedModel, modelLimit)
+	row.FinishReason, row.Recovery = truncateText(row.FinishReason, modelLimit), truncateText(row.Recovery, textLimit)
+	row.ReqFlags, row.Interrupts = truncateText(row.ReqFlags, textLimit), truncateText(row.Interrupts, textLimit)
 	if len(row.Attempts) > 0 {
 		attempts := make([]api.RequestAttempt, len(row.Attempts))
 		for index, attempt := range row.Attempts {
@@ -481,11 +533,13 @@ func (store *Store) write(batch []write) (err error) {
 					return err
 				}
 			}
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (`+requestFields+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (`+requestFields+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				row.ID, row.Time.UnixMilli(), row.Protocol, row.Path, row.Model, row.Account, row.Channel, row.Status, row.State,
 				row.Duration.Milliseconds(), row.FirstEvent.Milliseconds(), row.Queue.Milliseconds(),
 				row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens, row.ToolCalls, row.Error, string(encoded),
-				row.ServedModel, row.Downgrade, row.ReplyHash, duplicate, row.Pool)
+				row.ServedModel, row.Downgrade, row.ReplyHash, duplicate, row.Pool,
+				row.FinishReason, max(row.Rounds, 1), row.Recovery, row.Tail, knownFlag(row.Stream), knownFlag(row.Delivered),
+				row.OutBytes, row.ReqFlags, row.Interrupts)
 			if err != nil {
 				return err
 			}

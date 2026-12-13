@@ -115,6 +115,11 @@ func statusFromError(err error) int {
 	if errors.Is(err, context.Canceled) {
 		return http.StatusServiceUnavailable
 	}
+	// 抗截断救不回、按配置返回错误：与 publicErrorFor 一致按 502，不按里面最后一轮的错误（可能是期限到期或上游 5xx、429）
+	var antiTruncation *aistudio.AntiTruncationFailedError
+	if errors.As(err, &antiTruncation) {
+		return http.StatusBadGateway
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return http.StatusGatewayTimeout
 	}

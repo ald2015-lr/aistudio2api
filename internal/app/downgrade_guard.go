@@ -175,6 +175,12 @@ type downgradeGate struct {
 	// inputChars、hasMedia 为输入字数与是否含附件：准备判定时按客户端请求计算，每次尝试编码前按实际发送的输入更新
 	inputChars int64
 	hasMedia   bool
+	// passedContent、passedText 为判定 goroutine 已经放给协议层正文、思考或调用（见 deliversContent）与可见正文：判定为降级时缓存的内容
+	// 整段丢弃，访问日志的交出观测（delivered、out_bytes、tail，forwardEvents 按交给本判定的事件统计）据此改写，见 publishDelivery
+	passedContent bool
+	passedText    bool
+	// discarded 为没有判定为降级、缓存的内容却被丢弃（判定前上游出错，或判定 goroutine panic）：交出观测与判定为降级时同样改写
+	discarded bool
 }
 
 // prepareDowngradeGate 为被拦截的模型准备判定；不拦截时返回 nil。同一段对话近期被判定为降级、且当时的消息原样都在时
@@ -251,10 +257,57 @@ func (gate *downgradeGate) rejection() error {
 	return gate.rejected
 }
 
+// setRejected 记下拒绝错误，并按实际放给协议层的内容改写访问日志的交出观测（forwardEvents 可能已经按交给本判定的事件写过，
+// 非流式在上游结束后才判定时就是这样）；与 publishDelivery 在同一把锁里，二者谁先谁后结果都一样
 func (gate *downgradeGate) setRejected(err *aistudio.ModelDowngradedError) {
 	gate.mu.Lock()
+	defer gate.mu.Unlock()
 	gate.rejected = err
+	gate.rewriteDelivery()
+}
+
+// setDiscarded 记下缓存的内容被丢弃（判定前上游出错、判定 goroutine panic），与 setRejected 一样当场改写交出观测：forwardEvents
+// 把错误事件交给本判定之前已经按交给本判定的事件写过，严格模式随后直接按 HTTP 错误返回、客户端一个字也没收到。要在通知 Generate
+// 或发出错误事件之前调用（协议层收到错误就记录访问日志）
+func (gate *downgradeGate) setDiscarded() {
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	gate.discarded = true
+	gate.rewriteDelivery()
+}
+
+// rewriteDelivery 在缓存被丢弃（判定为降级或 discarded）、又没有放出过正文时，按实际放给协议层的内容改写交出观测；调用方持有 gate.mu
+func (gate *downgradeGate) rewriteDelivery() {
+	if !gate.passedText {
+		api.SetAccessLogDelivery(gate.clientCtx, gate.passedContent, 0)
+		api.SetAccessLogTail(gate.clientCtx, "")
+	}
+}
+
+// markPassed 记下判定 goroutine 把 event 放给了协议层（只在判定 goroutine 里调用：两个标记只有这里写，这里不加锁读是安全的）
+func (gate *downgradeGate) markPassed(event aistudio.Event) {
+	if gate.passedText || !deliversContent(event) {
+		return
+	}
+	gate.mu.Lock()
+	gate.passedContent = true
+	gate.passedText = gate.passedText || event.Kind == aistudio.EventText
 	gate.mu.Unlock()
+}
+
+// publishDelivery 把 forwardEvents 统计的交出观测写进访问日志（gate 为 nil 时原样写）：判定为降级或缓存被丢弃（见 setDiscarded）、又没有
+// 放出过正文时（缓存的正文整段丢弃），已交出按是否放出过思考或调用写（快速模式、严格模式到了最长延后时限会先放出思考），正文字节数与结尾形态按没有正文写。
+// 非流式放行后结束时复核为降级的，正文已经放给协议层（与不开降级判定的非流式失败请求同一口径），照 forwardEvents 的统计写
+func (gate *downgradeGate) publishDelivery(ctx context.Context, delivered bool, outBytes int64, tail string) {
+	if gate != nil {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		if (gate.rejected != nil || gate.discarded) && !gate.passedText {
+			delivered, outBytes, tail = gate.passedContent, 0, ""
+		}
+	}
+	api.SetAccessLogDelivery(ctx, delivered, outBytes)
+	api.SetAccessLogTail(ctx, tail)
 }
 
 func (gate *downgradeGate) countTarget() (*aistudio.AccountLease, context.Context) {
@@ -538,6 +591,7 @@ func (run *downgradeRun) send(event aistudio.Event) {
 	}
 	select {
 	case run.out <- event:
+		run.gate.markPassed(event)
 	case <-run.ctx.Done():
 		run.gone = true
 	}
@@ -545,7 +599,15 @@ func (run *downgradeRun) send(event aistudio.Event) {
 
 func (run *downgradeRun) handle(event aistudio.Event) {
 	now := time.Now()
-	run.meter.observe(event, now, run.state == runPending)
+	// arrived 为事件的上游到达时刻：full- 扣住后一次放出的内容事件带 ReceivedAt（生成服务放进扣住缓冲的时刻，见 aistudio/full_output.go），
+	// 出字速度的计数（meter，结束时的 finalWindow 同样按它）与判定按它算，结论与不扣住时相同；不按放出的时刻（一次放出时 30ms 内到达的块
+	// 都并入起点、窗口凑不满，放出耗时长时又会把速度算得远超阈值，docs/anti-truncation.md 3.20）。缓存与最长延后时限仍按实际时刻
+	// （hold：按上游时刻算的话，整篇放出时最长延后时限立即到期、未判定就放行）
+	arrived := now
+	if !event.ReceivedAt.IsZero() {
+		arrived = event.ReceivedAt
+	}
+	run.meter.observe(event, arrived, run.state == runPending)
 	switch run.state {
 	case runStopped:
 		return
@@ -563,7 +625,7 @@ func (run *downgradeRun) handle(event aistudio.Event) {
 	}
 	run.hold(event, now)
 	if event.Kind == aistudio.EventText {
-		run.evaluate(now)
+		run.evaluate(arrived)
 	}
 }
 
@@ -590,6 +652,8 @@ func (run *downgradeRun) recoverPanic(upstream <-chan aistudio.Event) {
 	}
 	gate := run.gate
 	err := gate.service.recoveredPanic(gate.requestID, gate.label(), "降级判定", value)
+	// 缓存与扣住的事件都不再发出：交出观测按实际放出的内容写（放出过正文时照 forwardEvents 的统计）
+	gate.setDiscarded()
 	if gate.cancel != nil {
 		gate.cancel()
 	}
@@ -914,11 +978,12 @@ func (run *downgradeRun) reject(decision aistudio.DowngradeDecision) {
 	run.send(aistudio.Event{Kind: aistudio.EventError, Err: err})
 }
 
-// upstreamFailed 判定前上游出错：丢弃尚未判定的缓存（可能是降级内容），只转发错误
+// upstreamFailed 判定前上游出错：丢弃尚未判定的缓存（可能是降级内容），只转发错误；交出观测按实际放出的内容改写（见 setDiscarded）
 func (run *downgradeRun) upstreamFailed(event aistudio.Event) {
 	run.state = runStopped
 	run.stopHold()
 	run.buffer, run.bufferAt = nil, nil
+	run.gate.setDiscarded()
 	if event.Err == nil {
 		event.Err = errors.New("AI Studio stream returned an empty error event")
 	}

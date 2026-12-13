@@ -107,7 +107,7 @@ func TestResponseSchemaNullMeansUnset(t *testing.T) {
 
 // TestGeminiModelObjectMethods Gemini 模型对象带 baseModelId（不带 models/ 前缀的模型 ID），supportedGenerationMethods 只列本服务提供的
 // 方法（generateContent、streamGenerateContent、countTokens、bidiGenerateContent、predictLongRunning），按目录顺序，去掉
-// createCachedContent、embedContent、batchGenerateContent 等本服务没有的方法；列表（含 long- 自动续写条目）与单个模型一致；
+// createCachedContent、embedContent、batchGenerateContent 等本服务没有的方法；列表（含 long- 自动续写、full- 一次性完整输出条目）与单个模型一致；
 // bidiGenerateContent 只对应自定义协议的 /v1/live，官方 Live WebSocket 端点返回 404
 func TestGeminiModelObjectMethods(t *testing.T) {
 	handler := NewHandler(modelListService{models: []aistudio.Model{
@@ -119,6 +119,7 @@ func TestGeminiModelObjectMethods(t *testing.T) {
 	want := map[string][]any{
 		"gemini-2.5-flash":         {"generateContent", "countTokens", "streamGenerateContent"},
 		"long-gemini-2.5-flash":    {"generateContent", "countTokens", "streamGenerateContent"},
+		"full-gemini-2.5-flash":    {"generateContent", "countTokens", "streamGenerateContent"},
 		"gemini-live-2.5-flash":    {"bidiGenerateContent"},
 		"veo-3.1-generate-preview": {"predictLongRunning"},
 	}
@@ -135,7 +136,7 @@ func TestGeminiModelObjectMethods(t *testing.T) {
 	}
 	status, body := getModel(t, handler, "/v1beta/models", false)
 	models, _ := body["models"].([]any)
-	if status != http.StatusOK || len(models) != 4 {
+	if status != http.StatusOK || len(models) != 5 {
 		t.Fatalf("status=%d body=%v", status, body)
 	}
 	for _, item := range models {

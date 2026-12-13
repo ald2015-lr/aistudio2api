@@ -42,10 +42,14 @@ type longRuntimeUpstream struct {
 	mu      sync.Mutex
 	calls   []string
 	active  []bool
+	// literal 为照 streams 原样返回；否则模拟听话的模型：请求带结束标记规则时在有正文的 stop 完成帧之前补 "\n[[END]]"（见 obeyEndMarker）
+	literal bool
+	// requests 为各次发送的请求体
+	requests []string
 }
 
 func (upstream *longRuntimeUpstream) protected() aistudio.ProtectedTransport {
-	return aistudio.ProtectedTransportFunc(func(ctx context.Context, request aistudio.GenerateRequest, _ aistudio.RPCRequest) (*aistudio.RPCResponse, error) {
+	return aistudio.ProtectedTransportFunc(func(ctx context.Context, request aistudio.GenerateRequest, rpc aistudio.RPCRequest) (*aistudio.RPCResponse, error) {
 		lease, ok := aistudio.AccountLeaseFromContext(ctx)
 		if !ok {
 			return nil, io.ErrUnexpectedEOF
@@ -56,6 +60,7 @@ func (upstream *longRuntimeUpstream) protected() aistudio.ProtectedTransport {
 		upstream.mu.Lock()
 		index := len(upstream.calls)
 		upstream.calls = append(upstream.calls, lease.Account().ID)
+		upstream.requests = append(upstream.requests, string(rpc.Body))
 		if upstream.pool != nil {
 			upstream.active = append(upstream.active, upstream.pool.LongOutputActive(lease.Account().ID))
 		}
@@ -75,7 +80,11 @@ func (upstream *longRuntimeUpstream) protected() aistudio.ProtectedTransport {
 		case upstream.bodies[index] != nil:
 			body = upstream.bodies[index]()
 		case index < len(upstream.streams):
-			body = io.NopCloser(strings.NewReader(upstream.streams[index]))
+			stream := upstream.streams[index]
+			if !upstream.literal && strings.Contains(string(rpc.Body), endMarkerRule) {
+				stream = obeyEndMarker(stream)
+			}
+			body = io.NopCloser(strings.NewReader(stream))
 		default:
 			return nil, io.ErrUnexpectedEOF
 		}
@@ -236,26 +245,26 @@ func TestPrepareLongOutput(t *testing.T) {
 	request := deadlineRequest("req-long-off")
 	request.LongOutput = true
 	service.setLongOutput(false, 300)
-	service.prepareLongOutput(&request)
+	service.prepareAntiTruncation(&request)
 	if request.LongOutput || !progressLogged(service, "自动续写已关闭（LONG_OUTPUT_ENABLED=false），按普通请求处理") {
 		t.Fatalf("关闭时应按普通请求处理: %+v", request)
 	}
 	service.setLongOutput(true, 4096)
 	request = deadlineRequest("req-long-omni")
 	request.Model, request.LongOutput = "omni-test", true
-	service.prepareLongOutput(&request)
+	service.prepareAntiTruncation(&request)
 	if request.LongOutput || !progressLogged(service, "经 Interaction 通道生成") {
 		t.Fatalf("Interaction 模型不应续写: %+v", request)
 	}
 	request = deadlineRequest("req-long-on")
 	request.LongOutput = true
-	service.prepareLongOutput(&request)
+	service.prepareAntiTruncation(&request)
 	if !request.LongOutput || request.LongOutputDefaultTokens != 4096 || !progressLogged(service, "模型名带 long- 前缀已识别，发送时按模型目录决定是否自动续写") ||
 		progressLogged(service, "开启自动续写") {
 		t.Fatalf("开启时应填上默认总上限: %+v", request)
 	}
 	plain := deadlineRequest("req-plain")
-	service.prepareLongOutput(&plain)
+	service.prepareAntiTruncation(&plain)
 	if plain.LongOutput || plain.LongOutputDefaultTokens != 0 || progressLogged(service, "req-plain") {
 		t.Fatalf("不带 long- 的请求不应改动: %+v", plain)
 	}
@@ -263,7 +272,8 @@ func TestPrepareLongOutput(t *testing.T) {
 
 // TestLongOutputRuntimeRoundFailure 续写的第二轮发送遇到额度 429（该模型 2 小时的额度冷却）：请求按 max_tokens 正常结束，
 // 第一轮的正文与用量完整交给客户端（不是错误）；账号照流内错误的规则写回冷却，这次结束不算模型资格验证成功（否则冷却被清掉）；
-// 请求日志写一行原因，用量账本与请求结果各一次
+// 请求日志写一行原因，用量账本与请求结果各一次。请求指定账号（不允许救援换号，第 7 步 at7b 起允许换号的 long- 遇 429 换号接着写，见
+// long_resume_switch_test.go）
 func TestLongOutputRuntimeRoundFailure(t *testing.T) {
 	upstream := &longRuntimeUpstream{
 		streams: []string{longFrames("第一轮的正文。", 2, [3]int64{20, 100, 120})},
@@ -276,6 +286,7 @@ func TestLongOutputRuntimeRoundFailure(t *testing.T) {
 	gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request := deadlineRequest("req-long-failure")
 	request.LongOutput, request.LongOutputDefaultTokens = true, 300
+	request.AccountID = "alice@example.com"
 	result := runDeadlineRequest(t, service, states, request, gc)
 	if result.err != nil || result.errEvents != 0 || result.state != "completed" {
 		t.Fatalf("err=%v 错误事件=%d state=%s，期望按 max_tokens 正常结束", result.err, result.errEvents, result.state)
@@ -376,7 +387,8 @@ func TestLongOutputRuntimeRoundClientError(t *testing.T) {
 	}
 }
 
-// TestLongOutputRuntimeSkipped long- 请求按模型目录不续写时（客户端给出的上限不超过单轮上限）写一行原因，一个请求最多一次
+// TestLongOutputRuntimeSkipped long- 请求的客户端上限不超过单轮上限：建“只救援”的计划（抗截断照常工作），不写不续写的原因；
+// 第一轮正常结束时与普通请求一样，时间线里不多一行“第 1 轮结束”
 func TestLongOutputRuntimeSkipped(t *testing.T) {
 	upstream := &longRuntimeUpstream{streams: []string{longFrames("一轮就够。", 2, [3]int64{20, 80, 100})}}
 	service, _ := longRuntimeService(t, upstream, 0)
@@ -390,8 +402,11 @@ func TestLongOutputRuntimeSkipped(t *testing.T) {
 	if result.err != nil || result.state != "completed" || len(upstream.accounts()) != 1 {
 		t.Fatalf("err=%v state=%s 调用=%v", result.err, result.state, upstream.accounts())
 	}
-	if count := progressCount(service, "模型名带 long- 前缀，本次不自动续写：总上限 80 不超过模型单轮上限 100，按普通请求处理"); count != 1 {
-		t.Fatalf("不续写的原因写了 %d 次，期望 1 次: %v", count, serviceLogMessages(service.requests))
+	if count := progressCount(service, "本次不自动续写"); count != 0 {
+		t.Fatalf("只救援的计划不应写不续写的原因: %v", serviceLogMessages(service.requests))
+	}
+	if count := progressCount(service, "自动续写 | 第 1 轮结束"); count != 0 {
+		t.Fatalf("只救援的计划第一轮正常结束不应多写一行: %v", serviceLogMessages(service.requests))
 	}
 }
 

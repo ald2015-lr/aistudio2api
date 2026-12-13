@@ -1,0 +1,299 @@
+package requestdb
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+)
+
+// 抗截断观测的 9 列（docs/anti-truncation.md 3.17）：迁移、写入与 tools/diag_truncation.sh 在旧库、新库、混合库上的统计
+
+// preTruncationSchema 是加入抗截断观测列之前（有号池列）的账本结构
+func preTruncationSchema() string {
+	return strings.Replace(schema, truncationColumnsDDL(), "", 1)
+}
+
+// writePreTruncationLedger 按加列之前的结构写一个账本，rows 为 (id, 状态, 首事件毫秒, 错误) 的旧记录，时间都在 at
+func writePreTruncationLedger(t *testing.T, path string, at time.Time, rows [][4]any) {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(preTruncationSchema()); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if _, err := db.Exec(`INSERT INTO requests (id, time, protocol, path, model, account, channel, status, state, duration_ms,
+ first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls, error, attempts, served_model,
+ downgrade, reply_hash, duplicate, pool) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			row[0], at.UnixMilli(), "openai-chat", "/v1/chat/completions", "chat-test-model", "legacy-owner@example.com", "playground",
+			500, row[1], 1000, row[2], 0, 10, 0, 0, 10, 0, row[3], "[]", "", "", "", false, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// truncationValues 读一条记录的 9 列
+func truncationValues(t *testing.T, db *sql.DB, id string) []any {
+	t.Helper()
+	values := make([]any, len(truncationColumns))
+	pointers := make([]any, len(values))
+	names := make([]string, len(truncationColumns))
+	for index, column := range truncationColumns {
+		pointers[index], names[index] = &values[index], column.name
+	}
+	if err := db.QueryRow(`SELECT `+strings.Join(names, ", ")+` FROM requests WHERE id = ?`, id).Scan(pointers...); err != nil {
+		t.Fatal(err)
+	}
+	for index, value := range values {
+		if raw, ok := value.([]byte); ok {
+			values[index] = string(raw)
+		}
+	}
+	return values
+}
+
+// TestLedgerTruncationColumns 旧账本打开后自动追加 9 列（旧记录 stream、delivered 为 -1，rounds 为 1，其余为空或 0），再次打开不再迁移；
+// 新记录按 Row 写入，Stream、Delivered 为 nil 时写 -1，Rounds 小于 1 时写 1；新建的账本与迁移后的账本默认值相同
+func TestLedgerTruncationColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.db")
+	at := time.Now().Add(-2 * time.Hour)
+	writePreTruncationLedger(t, path, at, [][4]any{{"legacy", "completed", 100, ""}})
+	logs := &loggedStore{}
+	store := logs.open(t, path)
+	if !logs.contains("请求账本已加入抗截断观测列 | 列=finish_reason,rounds,recovery,tail,stream,delivered,out_bytes,req_flags,interrupts") {
+		t.Fatalf("旧账本打开时应加列并记录日志：%v", logs.messages)
+	}
+	yes, no := true, false
+	store.Record(Row{ID: "full", Time: at.Add(time.Minute), Protocol: "openai-chat", Model: "chat-test-model", State: "limited",
+		FinishReason: "max_tokens", Rounds: 3, Recovery: "extended:extend,extend", Tail: "open", Stream: &yes, Delivered: &no,
+		OutBytes: 2310, ReqFlags: "long,no_tools", Interrupts: "1.f=max_tokens,d,v12,t0;2.e=conn_reset,d,v9,t0"})
+	store.Record(Row{ID: "plain", Time: at.Add(2 * time.Minute), Protocol: "images", Model: "image-model", State: "completed"})
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	logs = &loggedStore{}
+	store = logs.open(t, path)
+	if logs.contains("抗截断观测列") {
+		t.Fatal("再次打开不应再迁移")
+	}
+	for id, want := range map[string][]any{
+		"legacy": {"", int64(1), "", "", int64(-1), int64(-1), int64(0), "", ""},
+		"full": {"max_tokens", int64(3), "extended:extend,extend", "open", int64(1), int64(0), int64(2310), "long,no_tools",
+			"1.f=max_tokens,d,v12,t0;2.e=conn_reset,d,v9,t0"},
+		"plain": {"", int64(1), "", "", int64(-1), int64(-1), int64(0), "", ""},
+	} {
+		if got := truncationValues(t, store.db, id); !equalValues(got, want) {
+			t.Errorf("%s：9 列 = %#v，期望 %#v", id, got, want)
+		}
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 新建账本的列定义与迁移追加的相同（默认值一致）
+	fresh := openTestStore(t, filepath.Join(t.TempDir(), "fresh.db"))
+	defer fresh.Close()
+	migrated := openTestStore(t, path)
+	defer migrated.Close()
+	if got, want := columnDefaults(t, fresh.db), columnDefaults(t, migrated.db); got != want {
+		t.Fatalf("新建账本的列 %s，迁移后的列 %s，期望相同", got, want)
+	}
+}
+
+func equalValues(got []any, want []any) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for index := range got {
+		if got[index] != want[index] {
+			return false
+		}
+	}
+	return true
+}
+
+// columnDefaults 返回 9 列的类型、非空与默认值
+func columnDefaults(t *testing.T, db *sql.DB) string {
+	t.Helper()
+	rows, err := db.Query(`SELECT name, type, "notnull", dflt_value FROM pragma_table_info('requests')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	wanted := map[string]bool{}
+	for _, column := range truncationColumns {
+		wanted[column.name] = true
+	}
+	var parts []string
+	for rows.Next() {
+		var name, kind string
+		var notNull int
+		var value sql.NullString
+		if err := rows.Scan(&name, &kind, &notNull, &value); err != nil {
+			t.Fatal(err)
+		}
+		if wanted[name] {
+			parts = append(parts, name+" "+kind+" "+value.String)
+		}
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "; ")
+}
+
+// diagScript 返回 tools/diag_truncation.sh 的路径；没有 bash 或 python3（含 sqlite3 模块）时跳过
+func diagScript(t *testing.T) string {
+	t.Helper()
+	for _, name := range []string{"bash", "python3"} {
+		if _, err := exec.LookPath(name); err != nil {
+			t.Skipf("没有 %s，跳过诊断脚本的测试", name)
+		}
+	}
+	if err := exec.Command("python3", "-I", "-c", "import sqlite3").Run(); err != nil {
+		t.Skip("python3 没有 sqlite3 模块，跳过诊断脚本的测试")
+	}
+	script, err := filepath.Abs(filepath.Join("..", "..", "tools", "diag_truncation.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+// runDiag 在程序目录 dir 上运行诊断脚本，返回输出；运行前后程序目录的文件清单与校验和必须相同（-shm 除外）
+func runDiag(t *testing.T, script string, dir string) string {
+	t.Helper()
+	before := treeDigest(t, dir)
+	command := exec.Command("bash", script)
+	command.Env = append(os.Environ(), "APP_DIR="+dir, "HOURS=72")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("诊断脚本失败：%v\n%s", err, output)
+	}
+	if after := treeDigest(t, dir); after != before {
+		t.Fatalf("诊断脚本改动了程序目录：\n运行前 %s\n运行后 %s", before, after)
+	}
+	return string(output)
+}
+
+// treeDigest 返回目录下文件（-shm 除外）的路径与校验和
+func treeDigest(t *testing.T, dir string) string {
+	t.Helper()
+	var lines []string
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() || strings.HasSuffix(path, "-shm") {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		lines = append(lines, strings.TrimPrefix(path, dir)+" "+hex.EncodeToString(sum[:8]))
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, ", ")
+}
+
+// TestDiagTruncationScript 诊断脚本在没有新列的旧库、加列前后记录混在窗口里的库、只有新记录的库上各跑一次：不报错；旧库按旧口径统计；
+// 混合库里旧记录（stream、delivered 为 -1）仍按旧口径、不算进“反复中断”；recovery 带 policy_frame 的与第 16a 行的各归自己的类别、
+// 不算进“救援未救回”与结果=partial；输出里没有请求 ID、账号与错误原文
+func TestDiagTruncationScript(t *testing.T) {
+	script := diagScript(t)
+	at := time.Now().Add(-time.Hour)
+	legacyRows := [][4]any{
+		{"req-legacy-ok", "completed", 100, ""},
+		{"req-legacy-cut", "failed", 300, "AI Studio GenerateContent 协议位置 $[0]: secret-error-text"},
+	}
+	secrets := []string{"req-legacy-ok", "req-legacy-cut", "req-new-", "legacy-owner@example.com", "new-owner@example.com",
+		"secret-error-text", "lookup_secret"}
+	checkPrivate := func(output string) {
+		t.Helper()
+		for _, secret := range secrets {
+			if strings.Contains(output, secret) {
+				t.Fatalf("诊断输出里不应出现 %q：\n%s", secret, output)
+			}
+		}
+	}
+
+	// 旧库：没有新列，按旧口径
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "runtime"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "runtime", "requests.db")
+	writePreTruncationLedger(t, path, at, legacyRows)
+	output := runDiag(t, script, dir)
+	checkPrivate(output)
+	if !strings.Contains(output, "账本已有抗截断观测列：没有") || !strings.Contains(output, "疑似:首事件后失败(流式与否未知)") ||
+		strings.Contains(output, "反复中断") {
+		t.Fatalf("旧库应按旧口径统计：\n%s", output)
+	}
+
+	// 混合库：打开时加列（旧记录为 -1），再写几条新记录
+	store := openTestStore(t, path)
+	yes, no := true, false
+	newRow := func(id string, state string, delivered bool, extra func(*Row)) {
+		row := Row{ID: "req-new-" + id, Time: at.Add(time.Minute), Protocol: "openai-chat", Path: "/v1/chat/completions",
+			Model: "chat-test-model", Account: "new-owner@example.com", Channel: "playground", Status: 200, State: state,
+			Duration: time.Second, FirstEvent: 300 * time.Millisecond, ReplyTokens: 50, Stream: &yes, Delivered: &no}
+		if delivered {
+			row.Delivered = &yes
+		}
+		if extra != nil {
+			extra(&row)
+		}
+		store.Record(row)
+	}
+	newRow("cut", "failed", true, func(row *Row) {
+		row.Status, row.Error, row.ReplyTokens = 500, "secret-error-text", 0
+		row.Interrupts, row.ReqFlags = "1.f=unexpected_tool_call,v0,t812;2.g=malformed_function_call,call:lookup_secret,v0,t640", "no_tools,ask_search"
+	})
+	newRow("policy", "limited", true, func(row *Row) { row.FinishReason, row.Recovery = "max_tokens", "partial:policy_frame" })
+	newRow("tmtc", "limited", true, func(row *Row) { row.FinishReason, row.Recovery = "max_tokens", "partial:too_many_tool_calls" })
+	newRow("open", "completed", true, func(row *Row) { row.FinishReason, row.Tail, row.ReqFlags = "stop", "open", "long,no_tools" })
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output = runDiag(t, script, dir)
+	checkPrivate(output)
+	for _, want := range []string{
+		"账本已有抗截断观测列：finish_reason, rounds, recovery, tail, stream, delivered, out_bytes, req_flags, interrupts",
+		"疑似:首事件后失败(流式与否未知) 1", "疑似:交出内容后失败(流式) 1", "如实:策略提示帧嫌疑(不救) 1",
+		"疑似:不续写的未完成(too_many_tool_calls) 1", "疑似:正常结束但结尾不完整(tail=open) 1",
+		"结果=如实(policy_frame) 1", "结果=不续写(too_many_tool_calls) 1",
+		"反复中断（第 1 步之后的记录 4 个）", "要求联网但没开工具 1（其中出现工具类中断 1）",
+		"最常见的中断序列：unexpected_tool_call>malformed_function_call 1", "其中带 long-/full- 的请求：请求=1",
+	} {
+		if !strings.Contains(output, want) {
+			t.Fatalf("混合库的统计缺少 %q：\n%s", want, output)
+		}
+	}
+	if strings.Contains(output, "救援未救回") || strings.Contains(output, "结果=partial") {
+		t.Fatalf("policy_frame 与第 16a 行不应算进救援未救回：\n%s", output)
+	}
+
+	// 只有新记录的库
+	dir = t.TempDir()
+	store = openTestStore(t, filepath.Join(dir, "runtime", "requests.db"))
+	newRow("only", "completed", true, func(row *Row) { row.FinishReason, row.Tail = "stop", "end" })
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output = runDiag(t, script, dir)
+	checkPrivate(output)
+	if !strings.Contains(output, "正常 1") || !strings.Contains(output, "反复中断（第 1 步之后的记录 1 个）：中断 0 次 1") {
+		t.Fatalf("新库应按新口径统计：\n%s", output)
+	}
+}

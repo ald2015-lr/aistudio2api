@@ -1148,7 +1148,7 @@ func buildGeminiResponse(request aistudio.GenerateRequest, result generationResu
 		"content": map[string]any{"role": "model", "parts": geminiOutputParts(result, media)},
 		"index":   0,
 	}
-	setGeminiFinish(candidate, result.finishReason, result.events)
+	setGeminiFinish(candidate, &result)
 	if result.grounding != nil {
 		candidate["groundingMetadata"] = geminiGroundingMetadata(*result.grounding)
 	} else if len(result.citations) > 0 {
@@ -1431,7 +1431,15 @@ func geminiGroundingMetadata(metadata aistudio.GroundingMetadata) map[string]any
 	return output
 }
 
-func geminiFinishReason(reason string) string {
+func geminiFinishReason(reason string, promptBlocked bool) string {
+	if blocked, ok := promptBlockedReason(reason, promptBlocked); ok {
+		// long- 救援轮的请求被 promptFeedback 拦截（抗截断判定表第 17 行，结束原因带“输入被拦截”标记，见 promptBlockedReason）：拦截原因
+		// 按对应的枚举（SAFETY、BLOCKLIST、PROHIBITED_CONTENT、IMAGE_SAFETY 等），other、unspecified 与不认识的编号为 OTHER，不报成 STOP
+		if finishFiltered(blocked, false) {
+			return geminiFinishReason(blocked, false)
+		}
+		return "OTHER"
+	}
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "", "stop", "stop_sequence":
 		return "STOP"
@@ -1481,13 +1489,47 @@ func geminiFinishReason(reason string) string {
 	}
 }
 
-// setGeminiFinish 写入终止原因；上游给出 finishMessage 时原样作为 finishMessage，
-// 没有时只为 missing_thought_signature 与无法映射的 provider_* 原因补一段说明
-func setGeminiFinish(candidate map[string]any, reason string, events []aistudio.Event) {
-	candidate["finishReason"] = geminiFinishReason(reason)
+// 抗截断救不回、按 max_tokens 体面结束时写进 finishMessage 的说明（docs/anti-truncation.md 3.15）：按 provider_finish_reason 的原因各用一句，
+// 优先于上游的 finishMessage。不对 malformed_response 也写 interrupted（免得说得不如实）；都不含 new-api 的自动禁用关键词
+const (
+	// geminiInterruptedFinishMessage 为断流类（断流、浏览器无回应、空闲期限、504、4xx、期限等，interrupted）
+	geminiInterruptedFinishMessage = "Response was interrupted upstream; partial output returned."
+	// geminiMalformedResponseFinishMessage 为 MALFORMED_RESPONSE 第二次出现（malformed_response）
+	geminiMalformedResponseFinishMessage = "Response ended with a malformed upstream response; partial output returned."
+	// geminiPolicyFrameFinishMessage 为策略提示帧嫌疑（policy_frame）
+	geminiPolicyFrameFinishMessage = "Response stopped after a suspected upstream notice frame; partial output returned."
+	// geminiEarlyFinishMessageFormat 为其余原因（other、unspecified、malformed_function_call、unexpected_tool_call、too_many_tool_calls、
+	// missing_thought_signature），%s 为原因
+	geminiEarlyFinishMessageFormat = "Response ended early upstream (%s); partial output returned."
+)
+
+// geminiProviderFinishMessage 返回抗截断救不回时按原因写进 finishMessage 的说明
+func geminiProviderFinishMessage(reason string) string {
+	switch reason {
+	case aistudio.ProviderReasonInterrupted:
+		return geminiInterruptedFinishMessage
+	case aistudio.ProviderReasonMalformedResponse:
+		return geminiMalformedResponseFinishMessage
+	case aistudio.ProviderReasonPolicyFrame:
+		return geminiPolicyFrameFinishMessage
+	}
+	return fmt.Sprintf(geminiEarlyFinishMessageFormat, reason)
+}
+
+// setGeminiFinish 写入终止原因；抗截断救不回时 finishMessage 按真实原因写一句说明（见 geminiProviderFinishMessage），否则上游给出
+// finishMessage 时原样作为 finishMessage，没有时只为 long- 救援轮的请求被拦截（prompt_*，写拦截原因的官方说明，与第一轮就被拦截时
+// 400 的错误消息同一套文案）、missing_thought_signature 与无法映射的 provider_* 原因补一段说明
+func setGeminiFinish(candidate map[string]any, result *generationResult) {
+	reason := result.finishReason
+	candidate["finishReason"] = geminiFinishReason(reason, result.promptBlocked)
 	normalized := strings.ToLower(strings.TrimSpace(reason))
-	if message := upstreamFinishMessage(events); message != "" {
+	blocked, promptBlocked := promptBlockedReason(reason, result.promptBlocked)
+	if provider := strings.ToLower(strings.TrimSpace(result.providerReason)); provider != "" {
+		candidate["finishMessage"] = geminiProviderFinishMessage(provider)
+	} else if message := upstreamFinishMessage(result.events); message != "" {
 		candidate["finishMessage"] = message
+	} else if promptBlocked {
+		candidate["finishMessage"] = blockedPromptMessage(blocked)
 	} else if normalized == "missing_thought_signature" {
 		candidate["finishMessage"] = "Missing thought signature"
 	} else if strings.HasPrefix(normalized, "provider_") {
@@ -1743,7 +1785,7 @@ func (s *server) streamGemini(w http.ResponseWriter, r *http.Request, request ai
 	// 最后一块同样报告请求的模型名（见 responseModel），不换成上游报告的实际服务模型版本
 	model := responseModel(request)
 	candidate := map[string]any{"index": 0}
-	setGeminiFinish(candidate, result.finishReason, result.events)
+	setGeminiFinish(candidate, &result)
 	final := map[string]any{
 		"responseId": request.ID, "modelVersion": model,
 		"candidates": []any{candidate},

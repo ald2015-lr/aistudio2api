@@ -27,14 +27,18 @@ func longTestModels() []aistudio.Model {
 	)
 }
 
-// TestResolveLongRequestModel long- 前缀与各后缀组合、不分大小写；整个名称本身能解析（目录 ID 以 long- 开头）时按目录 ID；
-// 只去掉一次前缀；未知模型与只有前缀的名称不解析
+// TestResolveLongRequestModel long-、full- 前缀与各后缀组合、不分大小写；整个名称本身能解析（目录 ID 以 long- 开头）时按目录 ID；
+// 先按整个名称解析，再按先后去掉前缀，剩下的名称能解析就停（full-long-context-model 为目录 ID long-context-model、只带 full）；
+// 两个前缀叠加都接受、谁在前都行；每种前缀最多去一次（long-long-x、full-full-x 只去一次）；未知模型与只有前缀的名称不解析。
+// resolveLongRequestModel 与 resolveRequestPrefixes 的结果一致（只少 full 标记）
 func TestResolveLongRequestModel(t *testing.T) {
 	models := longTestModels()
 	for _, test := range []struct {
 		name   string
 		id     string
+		rest   string
 		long   bool
+		full   bool
 		level  string
 		hide   bool
 		online bool
@@ -53,19 +57,44 @@ func TestResolveLongRequestModel(t *testing.T) {
 		{name: "long-unknown-model", ok: false},
 		{name: "long-", ok: false},
 		{name: "gemini-4-argon-long", ok: false},
+		// full- 前缀与叠加写法
+		{name: "full-gemini-4-argon", id: "gemini-4-argon", rest: "gemini-4-argon", full: true, ok: true},
+		{name: "FULL-gemini-4-argon-low", id: "gemini-4-argon", rest: "gemini-4-argon-low", full: true, level: "low", ok: true},
+		{name: " models/Full-gemini-3.8-flash-nothinking-online ", id: "gemini-3.8-flash", full: true, hide: true, online: true, ok: true},
+		{name: "long-full-gemini-4-argon", id: "gemini-4-argon", rest: "gemini-4-argon", long: true, full: true, ok: true},
+		{name: "full-long-gemini-4-argon-medium", id: "gemini-4-argon", rest: "gemini-4-argon-medium", long: true, full: true, level: "medium", ok: true},
+		{name: "FULL-LONG-gemini-3.8-flash", id: "gemini-3.8-flash", long: true, full: true, ok: true},
+		{name: "full-long-context-model", id: "long-context-model", rest: "long-context-model", full: true, ok: true},
+		{name: "full-long-long-context-model", id: "long-context-model", rest: "long-context-model", long: true, full: true, ok: true},
+		{name: "full-full-gemini-4-argon", ok: false},
+		{name: "long-long-gemini-4-argon", ok: false},
+		{name: "full-long-full-gemini-4-argon", ok: false},
+		{name: "full-unknown-model", ok: false},
+		{name: "full-", ok: false},
+		{name: "full-long-", ok: false},
 	} {
-		model, alias, rest, long, ok := resolveLongRequestModel(models, test.name)
+		model, alias, rest, long, full, ok := resolveRequestPrefixes(models, test.name)
+		longModel, longAlias, longRest, longOnly, longOK := resolveLongRequestModel(models, test.name)
+		if longOK != ok || longModel.ID != model.ID || longAlias != alias || longRest != rest || longOnly != long {
+			t.Fatalf("%q: resolveLongRequestModel 与 resolveRequestPrefixes 不一致", test.name)
+		}
 		if ok != test.ok || !ok {
 			if ok != test.ok {
 				t.Fatalf("%q: ok=%v，期望 %v", test.name, ok, test.ok)
 			}
 			continue
 		}
-		if model.ID != test.id || long != test.long || alias.level != test.level || alias.hideThought != test.hide || alias.online != test.online {
-			t.Fatalf("%q 解析为 model=%s long=%v alias=%+v，期望 model=%s long=%v level=%q hide=%v online=%v",
-				test.name, model.ID, long, alias, test.id, test.long, test.level, test.hide, test.online)
+		if model.ID != test.id || long != test.long || full != test.full || alias.level != test.level || alias.hideThought != test.hide || alias.online != test.online {
+			t.Fatalf("%q 解析为 model=%s long=%v full=%v alias=%+v，期望 model=%s long=%v full=%v level=%q hide=%v online=%v",
+				test.name, model.ID, long, full, alias, test.id, test.long, test.full, test.level, test.hide, test.online)
+		}
+		if test.rest != "" && rest != test.rest {
+			t.Fatalf("%q: 去掉前缀后的名称 = %q，期望 %q", test.name, rest, test.rest)
 		}
 		if long && strings.HasPrefix(strings.ToLower(rest), "long-") && test.id != "long-context-model" {
+			t.Fatalf("%q: 去掉前缀后的名称 = %q", test.name, rest)
+		}
+		if full && strings.HasPrefix(strings.ToLower(rest), "full-") {
 			t.Fatalf("%q: 去掉前缀后的名称 = %q", test.name, rest)
 		}
 	}
@@ -135,8 +164,9 @@ func TestApplyModelAliasLongOutput(t *testing.T) {
 	}
 }
 
-// TestLongOutputModelListing 模型列表只为能经 Playground 调用的文本对话模型多列一个 long-<模型>（不列 long- 与后缀的组合），
-// 单模型查询能查到 long- 与后缀的组合（返回请求的名称），查不到的仍返回 404
+// TestLongOutputModelListing 模型列表只为能经 Playground 调用的文本对话模型多列一个 long-<模型> 与一个 full-<模型>（显示名后加
+// “ · 一次性完整输出”；不列前缀与后缀的组合，也不列两个前缀叠加的写法），单模型查询能查到 long-、full- 与后缀的组合、两个前缀叠加的写法
+// （返回请求的名称），查不到的仍返回 404
 func TestLongOutputModelListing(t *testing.T) {
 	models := longTestModels()
 	expanded := expandModelAliases(models)
@@ -149,7 +179,16 @@ func TestLongOutputModelListing(t *testing.T) {
 			t.Fatalf("列表应包含 %s: %+v", id, model)
 		}
 	}
-	for _, id := range []string{"long-image-model", "long-build-only-chat", "long-gemini-omni-1.1-flash", "long-gemini-4-argon-low"} {
+	for _, id := range []string{"full-gemini-4-argon", "full-gemini-3.8-flash", "full-plain-chat", "full-long-context-model"} {
+		if model, ok := listed[id]; !ok || !strings.HasSuffix(model.Name, " · 一次性完整输出") {
+			t.Fatalf("列表应包含 %s: %+v", id, model)
+		}
+	}
+	for _, id := range []string{
+		"long-image-model", "long-build-only-chat", "long-gemini-omni-1.1-flash", "long-gemini-4-argon-low",
+		"full-image-model", "full-build-only-chat", "full-gemini-omni-1.1-flash", "full-gemini-4-argon-low",
+		"long-full-gemini-4-argon", "full-long-gemini-4-argon",
+	} {
 		if _, ok := listed[id]; ok {
 			t.Fatalf("列表不应包含 %s", id)
 		}
@@ -164,22 +203,32 @@ func TestLongOutputModelListing(t *testing.T) {
 	for _, model := range models {
 		withoutLong += 1 + len(aliasVariants(model))
 	}
-	if len(expanded) != withoutLong+textModels {
-		t.Fatalf("列表 %d 项，期望原有 %d 项加每个可续写模型一项（%d）", len(expanded), withoutLong, textModels)
+	if len(expanded) != withoutLong+2*textModels {
+		t.Fatalf("列表 %d 项，期望原有 %d 项加每个可续写模型两项（long- 与 full-，%d 个模型）", len(expanded), withoutLong, textModels)
 	}
 	handler := NewHandler(modelListService{models: models}, Config{APIKey: "sk-test"})
 	for path, wantID := range map[string]string{
 		"/v1/models/long-gemini-4-argon":                     "long-gemini-4-argon",
 		"/v1/models/long-gemini-4-argon-low":                 "long-gemini-4-argon-low",
 		"/v1/models/LONG-gemini-3.8-flash-nothinking-online": "LONG-gemini-3.8-flash-nothinking-online",
+		"/v1/models/full-gemini-4-argon":                     "full-gemini-4-argon",
+		"/v1/models/FULL-gemini-4-argon-low":                 "FULL-gemini-4-argon-low",
+		"/v1/models/long-full-gemini-3.8-flash":              "long-full-gemini-3.8-flash",
+		"/v1/models/full-long-gemini-3.8-flash-nothinking":   "full-long-gemini-3.8-flash-nothinking",
+		"/v1/models/full-long-context-model":                 "full-long-context-model",
 	} {
 		status, body := getModel(t, handler, path, false)
 		if status != http.StatusOK || body["id"] != wantID {
 			t.Fatalf("%s: status=%d body=%v", path, status, body)
 		}
 	}
-	if status, _ := getModel(t, handler, "/v1/models/long-gpt-4o", false); status != http.StatusNotFound {
-		t.Fatalf("未知模型带 long- 应返回 404，得到 %d", status)
+	for _, name := range []string{"long-unknown-chat", "full-unknown-chat", "full-full-gemini-4-argon", "long-long-gemini-4-argon"} {
+		if status, _ := getModel(t, handler, "/v1/models/"+name, false); status != http.StatusNotFound {
+			t.Fatalf("%s 应返回 404（未知模型；每种前缀最多去一次），得到 %d", name, status)
+		}
+	}
+	if status, body := getModel(t, handler, "/v1beta/models/full-gemini-4-argon-low", false); status != http.StatusOK || body["name"] != "models/full-gemini-4-argon-low" {
+		t.Fatalf("Gemini 单模型查询 full-: status=%d body=%v", status, body)
 	}
 	if status, body := getModel(t, handler, "/v1beta/models/long-gemini-4-argon-low", false); status != http.StatusOK || body["name"] != "models/long-gemini-4-argon-low" {
 		t.Fatalf("Gemini 单模型查询: status=%d body=%v", status, body)
@@ -188,13 +237,13 @@ func TestLongOutputModelListing(t *testing.T) {
 
 // TestContinuationFinishReason 结束码 22（continuation）按长度截断映射，不当作上游特殊原因
 func TestContinuationFinishReason(t *testing.T) {
-	if got := openAIFinishReason("continuation", false); got != "length" {
+	if got := openAIFinishReason("continuation", false, false); got != "length" {
 		t.Fatalf("OpenAI = %q", got)
 	}
-	if got, _ := anthropicStop("continuation", false, ""); got != "max_tokens" {
+	if got, _ := anthropicStop("continuation", false, false, ""); got != "max_tokens" {
 		t.Fatalf("Anthropic = %q", got)
 	}
-	if got := geminiFinishReason("continuation"); got != "MAX_TOKENS" {
+	if got := geminiFinishReason("continuation", false); got != "MAX_TOKENS" {
 		t.Fatalf("Gemini = %q", got)
 	}
 	if got := providerFinishReason("continuation"); got != "" {

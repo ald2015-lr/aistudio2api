@@ -1524,15 +1524,18 @@ func TestQuotaProbeRunErrors(t *testing.T) {
 	}
 	quota := run.pausedError(selection, time.Time{}).(*aistudio.PrimaryQuotaError)
 	quota.QuotaHits, quota.Accounts, quota.Elapsed = 2, 3, 1500*time.Millisecond
-	message := quotaProbePausedMessage(quota, run.lastDecision, false)
+	message := quotaProbePausedMessage(quota, run.lastDecision, quotaEndReturn)
 	if !strings.HasPrefix(message, "额度试探暂停中，不为该模型冷启动，立即返回 429 | 模型="+testRuntimeModel+" | 号池=默认 | 恢复="+
 		overloadClockText(until)+" | 级别=0 | 额度失败=2 | 尝试账号=3 | 总耗时=1.5s | 建议重试=") {
 		t.Fatalf("暂停中的日志 = %q", message)
 	}
-	if fallback := quotaProbePausedMessage(quota, run.lastDecision, true); !strings.Contains(fallback, "，"+modelFallbackEnding+" | ") {
+	if fallback := quotaProbePausedMessage(quota, run.lastDecision, quotaEndFallback); !strings.Contains(fallback, "，"+modelFallbackEnding+" | ") {
 		t.Fatalf("交给 MODEL_FALLBACKS 时的结尾 = %q", fallback)
 	}
-	if defensive := primaryQuotaMessage(quota, false); strings.Contains(defensive, "恢复=") || strings.Contains(defensive, "级别=") ||
+	if resumed := quotaProbePausedMessage(quota, run.lastDecision, quotaEndResume); !strings.Contains(resumed, "，"+resumeSwitchEnding+" | ") {
+		t.Fatalf("带着续写状态时的结尾 = %q", resumed)
+	}
+	if defensive := primaryQuotaMessage(quota, quotaEndReturn); strings.Contains(defensive, "恢复=") || strings.Contains(defensive, "级别=") ||
 		!strings.HasPrefix(defensive, "额度试探暂停中，不为该模型冷启动，立即返回 429 | 模型="+testRuntimeModel+" | 号池=默认 | 额度失败=2") {
 		t.Fatalf("primaryQuotaMessage 的兜底 = %q", defensive)
 	}
@@ -1542,13 +1545,24 @@ func TestQuotaProbeRunErrors(t *testing.T) {
 		t.Fatalf("试探进行中立即返回的错误 = %+v", busy)
 	}
 	busy.Elapsed = 1200 * time.Millisecond
-	if got := quotaProbeQueueMessage(busy, nil, false); got != "其他模型排队上限已关闭（OTHER_QUEUE_WAIT=0），额度试探进行中不排队，立即返回 429 | 原因=等待额度试探结果 | 总耗时=1.2s" {
+	if got := quotaProbeQueueMessage(busy, nil, quotaEndReturn); got != "其他模型排队上限已关闭（OTHER_QUEUE_WAIT=0），额度试探进行中不排队，立即返回 429 | 原因=等待额度试探结果 | 总耗时=1.2s" {
 		t.Fatalf("没有排队上限时的日志 = %q", got)
 	}
 	budget := &leaseWaitBudget{limit: 10 * time.Second}
 	exceeded := &aistudio.CapacityBusyError{Reason: waitReasonQuotaProbe, Limit: 10 * time.Second, Waited: 10 * time.Second, Elapsed: 12 * time.Second, Attempt: 1}
-	if got := quotaProbeQueueMessage(exceeded, budget, true); got != "主用模型排队超过 10s，"+modelFallbackEnding+" | 原因=等待额度试探结果 | 已排队=10s | 总耗时=12s | 尝试=1" {
+	if got := quotaProbeQueueMessage(exceeded, budget, quotaEndFallback); got != "主用模型排队超过 10s，"+modelFallbackEnding+" | 原因=等待额度试探结果 | 已排队=10s | 总耗时=12s | 尝试=1" {
 		t.Fatalf("排队超限的日志 = %q", got)
+	}
+	if got := quotaProbeQueueMessage(exceeded, budget, quotaEndResume); got != "主用模型排队超过 10s，"+resumeSwitchEnding+" | 原因=等待额度试探结果 | 已排队=10s | 总耗时=12s | 尝试=1" {
+		t.Fatalf("带着续写状态时排队超限的日志 = %q", got)
+	}
+	// 出口限流不交给 MODEL_FALLBACKS（照写立即返回 429），带着续写状态时同样不写
+	egress := &aistudio.PrimaryQuotaError{Kind: aistudio.QuotaFailEgress, Reason: aistudio.QuotaReasonEgress, Egress: "direct", Until: now.Add(5 * time.Second)}
+	if got := primaryQuotaMessage(egress, quotaEndFallback); !strings.HasPrefix(got, "上游出口限流，换号已达上限，立即返回 429 | ") {
+		t.Fatalf("出口限流交给 MODEL_FALLBACKS 的口径 = %q", got)
+	}
+	if got := primaryQuotaMessage(egress, quotaEndResume); !strings.HasPrefix(got, "上游出口限流，换号已达上限，"+resumeSwitchEnding+" | ") {
+		t.Fatalf("出口限流带着续写状态 = %q", got)
 	}
 	// 原有的排队超限文案逐字不变
 	if got := queueExceededMessage(exceeded, false); got != "其他模型排队超过 10s，立即返回 429 | 原因=等待额度试探结果 | 已排队=10s | 总耗时=12s | 尝试=1" {

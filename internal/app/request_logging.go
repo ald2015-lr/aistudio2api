@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -19,6 +20,22 @@ var activeTraces sync.Map
 // trailingErrorPrefix 为函数调用之后上游结束生成的原因写进请求日志与用量账本错误详情时的前缀
 const trailingErrorPrefix = "函数调用之后上游结束生成（已按正常完成交给客户端）: "
 
+// completedTrailerPrefix 为回答已完整（完成帧 stop）之后上游流尾报错、按正常完成（stop）交给客户端时，原因写进请求日志与用量账本错误详情的
+// 前缀（抗截断判定表第 15 行）
+const completedTrailerPrefix = "回答已完整后上游流尾报错（已按正常完成交给客户端）: "
+
+// completedTrailerDetailPrefix 返回完成帧之后流尾报错写进错误详情的前缀：完成帧 stop、交给客户端的也是 stop 时为 completedTrailerPrefix；
+// 完成帧是其他结束原因（明确拦截、读不出、写满总上限等），或交给客户端的结束原因不同（策略提示帧嫌疑压住第 15 行改按 max_tokens 结束）时
+// 写明两者，不写“回答已完整”。frame 为完成帧的结束原因（空为 stop），delivered 为交给客户端的结束原因（空为与完成帧相同）
+func completedTrailerDetailPrefix(frame, delivered string) string {
+	frame = cmp.Or(frame, "stop")
+	delivered = cmp.Or(delivered, frame)
+	if frame == "stop" && delivered == "stop" {
+		return completedTrailerPrefix
+	}
+	return "上游已结束生成（完成帧 " + frame + "）后流尾报错（按 " + delivered + " 交给客户端）: "
+}
+
 // requestLogData 投影请求身份、参数与端到端用量
 func requestLogData(entry api.AccessLog) *api.RequestLog {
 	data := &api.RequestLog{
@@ -35,6 +52,10 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 		// 函数调用之后上游结束生成：请求按正常完成记录（状态照常为工具调用完成等），原因作为错误详情写进请求日志与用量账本
 		data.Error = trailingErrorPrefix + entry.TrailingError
 	}
+	if data.Error == "" && entry.CompletedTrailer != "" {
+		// 完成帧之后流尾报错：请求按交给客户端的结束事件记录，原因作为错误详情写进请求日志与用量账本
+		data.Error = completedTrailerDetailPrefix(entry.CompletedTrailerFinish, entry.FinishReason) + entry.CompletedTrailer
+	}
 	// 客户端请求的模型名与最终模型不同时（请求了目录别名、经 MODEL_FALLBACKS 改用等）另记 requested_model；只有请求结果日志带
 	if requested := entry.RequestedModel; requested != "" && requested != entry.Model {
 		data.RequestedModel = requested
@@ -44,6 +65,15 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 			"temperature": entry.Temperature, "top_p": entry.TopP, "top_k": entry.TopK,
 			"thinking": strings.ToLower(entry.Thinking), "max_output_tokens": entry.MaxOutputTokens,
 			"seed": entry.Seed,
+		}
+		// 抗截断观测（见 docs/anti-truncation.md 3.17）：只在生成服务观测过的请求上投影（音频转写等不经过生成服务的不写），
+		// 零值一律不写（字段都是 omitempty），轮数只在大于 1 时写
+		if entry.TruncationObserved {
+			data.Recovery, data.Tail, data.Stream, data.Delivered = entry.Recovery, entry.Tail, entry.Stream, entry.Delivered
+			data.RequestFlags, data.Interrupts = entry.RequestFlags, entry.Interrupts
+			if entry.Rounds > 1 {
+				data.Rounds = entry.Rounds
+			}
 		}
 	}
 	if usage := entry.Usage; usage != nil {
@@ -132,6 +162,15 @@ func finishReasonAdvice(reason string) string {
 	case "too_many_tool_calls":
 		return "上游以工具调用过多结束（TOO_MANY_TOOL_CALLS） | 原因=模型在这一轮连续或并行调用工具的次数超过上游上限" +
 			" | 建议=减少一次回复内的工具调用（限制客户端的检索轮数、合并工具或缩小每次返回的结果），或在提示词里要求先根据已有结果作答"
+	case "other":
+		return "上游以其他原因结束（OTHER） | 原因=上游没有给出具体理由就停止了生成，可能是输出侧审核、上游内部异常或其他未公开的原因；" +
+			"已写出的内容可能没有写完，客户端经中转时多半当作正常结束或内容拦截" +
+			" | 建议=重试一次；反复出现时缩短输入或换一个模型"
+	case "unspecified":
+		// 结束原因读不出时解码器也补成 unspecified（见 aistudio/event.go 的 flushPendingFinish），可能是本服务没有识别的拦截原因：不下结论
+		return "上游以未指明的原因结束（FINISH_REASON_UNSPECIFIED） | 原因=上游给出结束原因 0（未指明），或本服务读不出上游的结束原因" +
+			"（可能是没有识别的拦截原因）；已写出的内容可能没有写完" +
+			" | 建议=重试一次；反复出现时换一个模型"
 	default:
 		return ""
 	}
@@ -230,6 +269,14 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 	}
 	if entry.Downgrade != nil {
 		row.Downgrade = entry.Downgrade.Verdict
+	}
+	// 抗截断观测（见 docs/anti-truncation.md 3.17）：stream、delivered 只在生成服务观测过的请求上写 0 或 1，其余请求（包括同样写了生成参数、
+	// 却不经过生成服务的音频转写）写 -1（未知）
+	row.FinishReason, row.Rounds, row.Recovery, row.Tail = entry.FinishReason, entry.Rounds, entry.Recovery, entry.Tail
+	row.OutBytes, row.ReqFlags, row.Interrupts = entry.OutBytes, entry.RequestFlags, entry.Interrupts
+	if entry.TruncationObserved {
+		stream, delivered := entry.Stream, entry.Delivered
+		row.Stream, row.Delivered = &stream, &delivered
 	}
 	if usage := data.Usage; usage != nil {
 		row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens =

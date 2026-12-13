@@ -124,6 +124,57 @@ type quotaFailureMeta struct {
 	accounts  int
 }
 
+// adopt 接过之前各次运行的额度失败计数（long- 救援换号的续写运行，docs/anti-truncation.md 3.12.3）：两类次数、每日类计过的账号、恢复时间、最近一次的
+// 类别、错误与出口判定照搬（每日类的账号集合另复制一份），这次运行自己的规则（policy）、是否交给 MODEL_FALLBACKS（续写运行不改用）与是否带着
+// 续写状态（续写运行自己设置）不变
+func (tracker *primaryQuotaTracker) adopt(previous primaryQuotaTracker) {
+	tracker.daily, tracker.rate, tracker.until, tracker.rateUntil = previous.daily, previous.rate, previous.until, previous.rateUntil
+	tracker.last, tracker.lastErr, tracker.egress, tracker.egressKey = previous.last, previous.lastErr, previous.egress, previous.egressKey
+	tracker.dailyAccounts = nil
+	if len(previous.dailyAccounts) > 0 {
+		tracker.dailyAccounts = make(map[string]struct{}, len(previous.dailyAccounts))
+		for accountID := range previous.dailyAccounts {
+			tracker.dailyAccounts[accountID] = struct{}{}
+		}
+	}
+}
+
+// countRelayedSwitch 把 long- 已交出后交出续写状态的这一轮错误（转发收到的流内错误，换号循环没有经手）计入续写运行的换号计数，与换号循环处理
+// 首事件错误时相同：登录失效（auth 为真，调用方计入登录失效次数）；额度 429 按这次运行的规则归类后记进 quota（accountID 为出错的账号，
+// 指定账号的请求不计数）。发出前被由 429 写入的额度类冷却拦下的不计（没有发到上游，与换号循环相同）
+func countRelayedSwitch(cause error, accountID string, policy quotaSwitchPolicy, quota *primaryQuotaTracker) (auth bool, quotaFailure bool) {
+	if aistudio.DefinitiveAuthenticationFailure(cause) {
+		return true, false
+	}
+	now := time.Now()
+	cooldown, ok := aistudio.QuotaCooldownForError(cause, now)
+	if !ok || !policy.counted {
+		return false, false
+	}
+	quota.record(policy.classOf(cooldown, now), accountID, cause, cooldown.Until)
+	return false, true
+}
+
+// relaySwitchStop 在 long- 续写运行选号之前判断本请求的换号上限是否已经用完（续写运行计入每请求换号上限，docs/anti-truncation.md 3.12.3、4.2 第 7 步）：
+// 与换号循环共用每请求最多 generateSwitchCeiling 个不同账号（tried 为之前各次运行取得过租约的账号数）、登录失效换号 authFailureSwitchLimit 次与额度
+// 换号的按类上限；auth、quotaFailure 为交出续写状态的这一轮在这里补计的登录失效与额度失败（换号循环已经计过、查过上限的为假）。用完时返回结束原因
+// （换不成时写进 `救援换号 | 未换成：<原因>，交出已写内容`），cause 为这一轮的错误。每请求 2 次的救援换号次数由生成服务按续写状态判断（用完时不交出
+// 续写状态，按判定表第 14 行体面结束）
+func relaySwitchStop(tried int, authFailures int, auth bool, quotaFailure bool, quota *primaryQuotaTracker, cause error) error {
+	if tried >= generateSwitchCeiling {
+		return fmt.Errorf("已在 %d 个不同账号上尝试过，到每请求换号上限: %w", tried, cause)
+	}
+	if auth && authFailures > authFailureSwitchLimit {
+		return fmt.Errorf("登录失效换号已达上限（登录失效=%d/%d）: %w", authFailures, authFailureSwitchLimit+1, cause)
+	}
+	if quotaFailure {
+		if reason, exhausted := quota.exhaustedReason(); exhausted {
+			return fmt.Errorf("额度换号已达上限（%s）: %w", reason, cause)
+		}
+	}
+	return nil
+}
+
 // finishQuotaFailure 构造额度不足的 429 并写进请求进度：出口限流换号已达上限时另记一次本地返回的出口限速 429
 // （侧栏的“本地限速拒绝”，见 egress_guard.go）
 func (service *trackedService) finishQuotaFailure(
@@ -134,7 +185,7 @@ func (service *trackedService) finishQuotaFailure(
 	if failure.Reason == primaryQuotaReasonEgress {
 		service.egress.noteLocalReject(tracker.egressKey, time.Now())
 	}
-	service.requests.logRequestProgress(requestID, label, "WARN", primaryQuotaMessage(failure, tracker.fallback))
+	service.requests.logRequestProgress(requestID, label, "WARN", primaryQuotaMessage(failure, tracker.ending()))
 	return failure
 }
 

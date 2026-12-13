@@ -29,7 +29,8 @@ func reportSentInput(ctx context.Context, channel Channel, request GenerateReque
 	if observer == nil {
 		return
 	}
-	input := SentInput{Channel: channel, System: request.System, Contents: request.Contents, Tools: request.Tools}
+	// 加了结束标记时系统指令按实际发送的（末尾带标记规则，历史补的标记已在 Contents 里，见 end_marker.go）
+	input := SentInput{Channel: channel, System: systemWithEndMarker(request), Contents: request.Contents, Tools: request.Tools}
 	if channel != ChannelBuild {
 		input.SchemaHintChars = playgroundSchemaHintChars(request)
 	}

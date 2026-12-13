@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -85,6 +87,37 @@ type longUpstream struct {
 	send    func(ctx context.Context)
 	gate    func(ctx context.Context) error
 	calls   []longCall
+	// literal 为照 streams 原样返回；否则模拟听话的模型：请求带结束标记规则时，在 stop 完成帧之前补一段 "\n[[END]]"（见 obeyEndMarker）
+	literal bool
+}
+
+// visibleTextPart 匹配流里只有正文的 part（[null,"正文"]；思考 part 后面还有字段）
+var visibleTextPart = regexp.MustCompile(`\[null,"(?:[^"\\]|\\.)*"\]`)
+
+// obeyEndMarker 模拟听话的模型（抗截断的结束标记，见 end_marker.go）：流里 stop 完成帧（不带内容、终止原因为 1 或 "STOP"）之前已经有正文时，
+// 在它之前补一个正文帧 "\n[[END]]"。原先写好的流按“回复写完、以 stop 结束”构造，加了标记规则的请求里这样的回复结尾带着标记；空回复与只有
+// 思考的回复不补
+func obeyEndMarker(stream string) string {
+	marker := longTextFrame("\n"+endMarkerText, false) + ","
+	var out strings.Builder
+	for {
+		index := -1
+		for _, pattern := range []string{`[[[null,1]`, `[[[null,1,`, `[[[null,"STOP"`} {
+			if found := strings.Index(stream, pattern); found >= 0 && (index < 0 || found < index) {
+				index = found
+			}
+		}
+		if index < 0 {
+			out.WriteString(stream)
+			return out.String()
+		}
+		out.WriteString(stream[:index])
+		if visibleTextPart.MatchString(stream[:index]) {
+			out.WriteString(marker)
+		}
+		out.WriteString(stream[index : index+3])
+		stream = stream[index+3:]
+	}
 }
 
 func (upstream *longUpstream) DoProtected(ctx context.Context, request GenerateRequest, rpc RPCRequest) (*RPCResponse, error) {
@@ -117,9 +150,13 @@ func (upstream *longUpstream) DoProtected(ctx context.Context, request GenerateR
 	if index >= len(upstream.streams) {
 		return nil, errors.New("测试上游没有更多的流")
 	}
+	stream := upstream.streams[index]
+	if !upstream.literal && strings.Contains(string(rpc.Body), "Completion marker:") {
+		stream = obeyEndMarker(stream)
+	}
 	return &RPCResponse{
 		StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}},
-		Body: io.NopCloser(strings.NewReader(upstream.streams[index])),
+		Body: io.NopCloser(strings.NewReader(stream)),
 	}, nil
 }
 
@@ -337,7 +374,9 @@ func TestFrameDecoderContinuation(t *testing.T) {
 }
 
 // TestOfficialContinuationRounds 官网续写在同一账号上连发三轮：第二、三轮带上一轮最近的续写 token、累计上限递增、省略根 field 11；
-// 各轮正文接成一条流，用量与结束事件只在最后发一次（输入取最后一轮，正文累加，总量为最后一轮总量加之前各轮的输出）
+// 各轮正文接成一条流，用量与结束事件只在最后发一次（输入取最后一轮，正文累加，总量为最后一轮总量加之前各轮的输出）。
+// 第二轮（官网续写的延长轮）中途断流（第 6 步，判定表第 10、22 行）：第三轮起改用模拟续写（不带续写 token、恢复根 field 11、不写 field 46），
+// 模型轮为前两轮的全部正文；第三轮再断一次（流尾 500）第四轮仍是模拟续写（不再切回）；用量前两轮按官网方式、之后按模拟方式合并
 func TestOfficialContinuationRounds(t *testing.T) {
 	model, defaults := longArgonModel()
 	upstream := &longUpstream{streams: []string{
@@ -374,10 +413,49 @@ func TestOfficialContinuationRounds(t *testing.T) {
 		ends[0].RoundFinish != "continuation" || ends[1].RoundFinish != "max_tokens" || ends[2].Output != 32000+32768+100 {
 		t.Fatalf("每轮进度 = %+v", ends)
 	}
+
+	// 第二轮中途断流：之后改用模拟续写，再断一次仍是模拟续写
+	third := strings.Repeat("第三段", 8)
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 100, 32000, 32100)),
+		longStream(officialMidFrame("第二段", "", 100, 500)),
+		regenStream(`[13,"internal error"]`, usageTextFrame(third, 40000, 300)),
+		longStream(longTextFrame("第四段。", false), longFinishFrame(1, "", 41000, 10, 41010)),
+	}}
+	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
+	if len(calls) != 4 || summary.text != "第一段第二段"+third+"第四段。" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
+		t.Fatalf("中途断流：调用=%d 正文=%q 错误=%v 结束=%v", len(calls), summary.text, summary.errs, summary.finishes)
+	}
+	assertOfficialWire(t, calls[1], "第 2 轮")
+	if len(calls[1].body) != 17 || calls[1].body[16] != "tok-1" {
+		t.Fatalf("第 2 轮仍是官网续写的延长轮: %v", calls[1].body)
+	}
+	for index, written := range map[int]string{2: "第一段第二段", 3: "第一段第二段" + third} {
+		assertSimulatedWire(t, calls[index], fmt.Sprintf("第 %d 轮", index+1))
+		assertContinuationContents(t, calls[index], written, fmt.Sprintf("第 %d 轮", index+1))
+		if limit := wireConfig(t, calls[index].body)[3]; limit != float64(65536) {
+			t.Fatalf("第 %d 轮的输出上限 = %v，期望目录单轮上限 65536", index+1, limit)
+		}
+	}
+	// 用量：前两轮按官网方式（输入取第 2 轮、总量为第 2 轮总量加第 1 轮输出），之后按模拟方式（输入取之前的基准、总量逐轮加输出）
+	if usage := summary.usages[0]; len(summary.usages) != 1 || usage.InputTokens != 100 || usage.OutputTokens != 32000+500+300+10 ||
+		usage.TotalTokens != 600+32000+300+10 {
+		t.Fatalf("合并用量 = %+v", summary.usages)
+	}
+	ends = roundEnds(progress)
+	if len(ends) != 4 || ends[0].Mode != ContinuationOfficial || ends[1].Mode != ContinuationSimulatedAfterOfficial || ends[1].Prefill != ContinuationPrefillPrompt ||
+		ends[2].Mode != ContinuationRescueBreak || ends[3].Next {
+		t.Fatalf("中途断流的每轮进度 = %+v", ends)
+	}
+	if result := rescueResult(progress); result.Result != "recovered" || result.Recovery != "recovered:extend,interrupted,interrupted;official_break" {
+		t.Fatalf("结果 = %+v", result)
+	}
 }
 
 // TestOfficialContinuationStops 官网续写到客户端给出的总上限（40000）时第二轮按 max_tokens 照常结束；终止原因 22 没有续写 token 时
-// 不报错，按 max_tokens 结束；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）
+// 不报错，按 max_tokens 结束；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）。
+// 中途断流后切模拟（第 6 步）：救援轮的输出上限仍受“总上限 − 已输出”约束（不超过目录单轮上限）；剩余输出额度不足 1024 时不发救援轮，体面结束
+// （recovery 带 official_break）；结构化输出时不改用模拟续写，保留已写内容按 max_tokens 结束
 func TestOfficialContinuationStops(t *testing.T) {
 	model, defaults := longArgonModel()
 	limit := int64(40000)
@@ -393,11 +471,68 @@ func TestOfficialContinuationStops(t *testing.T) {
 		t.Fatalf("调用=%d 正文=%q 结束=%v，期望第二轮按总上限 40000 结束", len(calls), summary.text, summary.finishes)
 	}
 
+	// 累计输出（正文 32768 + 思考 8000）已达总上限 40000，上游仍以 22 加续写 token 结束：按“达到输出总上限”停，不再发一轮
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("前", false), longFinishFrame(22, "tok-1", 10, 32768, 40778, 8000)),
+		longStream(longTextFrame("后", false), longFinishFrame(1, "", 10, 5, 15)),
+	}}
+	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
+	if ends := roundEnds(progress); len(calls) != 1 || summary.text != "前" || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" ||
+		len(ends) != 1 || ends[0].Next || ends[0].Stop != "达到输出总上限" {
+		t.Fatalf("累计输出已达总上限：调用=%d %+v 进度=%+v", len(calls), summary, ends)
+	}
+
 	upstream = &longUpstream{streams: []string{longStream(longTextFrame("只有一轮", false), longFinishFrame(22, "", 10, 5, 15))}}
-	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
+	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
 	if len(calls) != 1 || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" ||
 		len(roundEnds(progress)) != 1 || !strings.Contains(roundEnds(progress)[0].Stop, "没有续写 token") {
 		t.Fatalf("22 没有 token: 调用=%d %+v %+v", len(calls), summary, progress)
+	}
+
+	// 第二轮（官网续写）中途断流：第三轮改用模拟续写，输出上限 = 40000 − 已输出（32768 + 1000）
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
+		longStream(officialMidFrame("中", "", 10, 1000)),
+		longStream(longTextFrame("后", false), longFinishFrame(1, "", 10, 5, 15)),
+	}}
+	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
+	if len(calls) != 3 || summary.text != "前中后" || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
+		t.Fatalf("中途断流：调用=%d %+v", len(calls), summary)
+	}
+	assertSimulatedWire(t, calls[2], "第 3 轮")
+	if limit := wireConfig(t, calls[2].body)[3]; limit != float64(40000-32768-1000) {
+		t.Fatalf("第 3 轮的输出上限 = %v，期望总上限减已输出 %d", limit, 40000-32768-1000)
+	}
+	if ends := roundEnds(progress); len(ends) != 3 || ends[1].Mode != ContinuationSimulatedAfterOfficial || !ends[1].Next {
+		t.Fatalf("中途断流的每轮进度 = %+v", ends)
+	}
+
+	// 剩余输出额度不足 1024（33500 − 32768 − 300）：不发救援轮，保留已写内容按 max_tokens 结束
+	tight := int64(33500)
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
+		longStream(officialMidFrame("中", "", 10, 300)),
+		longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
+	}}
+	tightRequest := longRequest(model.ID, true)
+	tightRequest.Config.MaxOutputTokens = &tight
+	events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), tightRequest)
+	if finish := rescueFinish(events); len(calls) != 2 || summarizeLong(events).text != "前中" || finish.FinishReason != "max_tokens" ||
+		finish.ProviderReason != ProviderReasonInterrupted {
+		t.Fatalf("额度不足：调用=%d 结束=%+v", len(calls), finish)
+	}
+	if result := rescueResult(progress); result.Recovery != "partial:extend,interrupted;official_break" || !strings.Contains(result.Stop, "剩余输出额度不足 1024") {
+		t.Fatalf("额度不足：结果 = %+v", result)
+	}
+
+	// 结构化输出：第一轮中途断流不改用模拟续写（第二轮会从头再出一个 JSON），保留已写内容按 max_tokens 结束
+	upstream = &longUpstream{streams: []string{longStream(longTextFrame(`{"a":`, false)), longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15))}}
+	structured := longRequest(model.ID, true)
+	structured.Config.ResponseMIMEType = "application/json"
+	events, calls, progress = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), structured)
+	if finish := rescueFinish(events); len(calls) != 1 || summarizeLong(events).text != `{"a":` || finish.FinishReason != "max_tokens" ||
+		finish.ProviderReason != ProviderReasonInterrupted || rescueResult(progress).Recovery != "partial:interrupted;official_break" {
+		t.Fatalf("结构化输出：调用=%d 结束=%+v 结果=%+v", len(calls), finish, rescueResult(progress))
 	}
 
 	small := int64(20000)
@@ -435,7 +570,7 @@ func TestSimulatedContinuationSeam(t *testing.T) {
 	second := calls[1].request
 	contents := second.Contents
 	if len(contents) != 3 || contents[1].Role != RoleAssistant || contents[1].Parts[0].Text != first ||
-		contents[2].Role != RoleUser || contents[2].Parts[0].Text != PrefillContinuationPrompt {
+		contents[2].Role != RoleUser || contents[2].Parts[0].Text != markedContinuationPrompt {
 		t.Fatalf("第二轮历史 = %+v", contents)
 	}
 	if second.Config.MaxOutputTokens == nil || *second.Config.MaxOutputTokens != 100 || second.Config.ReasoningEffort != "minimal" || calls[1].account != longTestAccount {
@@ -474,7 +609,7 @@ func TestSimulatedContinuationNativePrefill(t *testing.T) {
 	if contents := calls[1].request.Contents; len(contents) != 2 || contents[1].Role != RoleAssistant {
 		t.Fatalf("原生预填充应以模型轮结尾: %+v", contents)
 	}
-	if contents := calls[2].request.Contents; len(contents) != 3 || contents[2].Role != RoleUser || contents[2].Parts[0].Text != PrefillContinuationPrompt {
+	if contents := calls[2].request.Contents; len(contents) != 3 || contents[2].Role != RoleUser || contents[2].Parts[0].Text != markedContinuationPrompt {
 		t.Fatalf("被拒绝后应补用户消息重发: %+v", contents)
 	}
 	sending := 0
@@ -509,8 +644,11 @@ func TestSimulatedContinuationStopRules(t *testing.T) {
 			want: outcome{1, "stop"}, stop: "上游结束"},
 		{name: "工具调用", long: true, total: 300, streams: []string{longStream(longTextFrame("查一下", false), longToolFrame("lookup"), longFinishFrame(2, "", 10, 100, 110))},
 			want: outcome{1, "max_tokens"}, stop: "工具调用"},
-		{name: "只有思考", long: true, total: 300, streams: []string{longStream(longTextFrame("一直在想", true), longFinishFrame(2, "", 10, 0, 110, 100))},
-			want: outcome{1, "max_tokens"}, stop: "没有新的正文"},
+		// 只交出了思考就写到单轮上限：思考耗尽重发一次（判定表第 3 行），重发的结果按上游结束
+		{name: "只有思考", long: true, total: 300, streams: []string{
+			longStream(longTextFrame("一直在想", true), longFinishFrame(2, "", 10, 0, 110, 100)),
+			longStream(longTextFrame("正文", false), longFinishFrame(1, "", 10, 5, 15)),
+		}, want: outcome{2, "stop"}, stop: "上游结束"},
 		{name: "到总上限", long: true, total: 150, streams: []string{
 			longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 100, 110)),
 			// 第二轮的上限已由总上限决定（50）：以 max_tokens 结束就不再续写，即使上游报告的输出（40）还没到总上限
@@ -548,13 +686,15 @@ func TestSimulatedContinuationStopRules(t *testing.T) {
 		}
 		bodies[index] = calls[0].body
 	}
-	if left, right := fmt.Sprint(bodies[0]), fmt.Sprint(bodies[1]); left != right {
-		t.Fatalf("不续写的 long- 请求应与普通请求逐字节相同:\n%s\n%s", left, right)
+	// 结束标记注入另测（end_marker_test.go）：除系统指令里的标记规则外逐字节相同
+	stripped, marked := stripMarkerSystem(bodies[1])
+	if left, right := fmt.Sprint(bodies[0]), fmt.Sprint(stripped); left != right || !marked {
+		t.Fatalf("不续写的 long- 请求应与普通请求逐字节相同（标记规则=%v）:\n%s\n%s", marked, left, right)
 	}
 }
 
 // TestLongOutputRoundFailure 第二轮起发送失败：不报错，已输出的正文完整保留，按 max_tokens 结束并带第一轮的用量（非流式由此
-// 拿到全部已输出的内容，流式有用量）；第一轮失败与普通请求相同，以该错误结束
+// 拿到全部已输出的内容，流式有用量）；第一轮发送失败与普通请求相同，以该错误结束；第一轮已交出正文后中断同样体面结束
 func TestLongOutputRoundFailure(t *testing.T) {
 	model, defaults := longPlainModel("plain-test")
 	unavailable := &RPCError{Method: "GenerateContent", StatusCode: http.StatusServiceUnavailable, Code: 14, Message: "unavailable"}
@@ -586,10 +726,13 @@ func TestLongOutputRoundFailure(t *testing.T) {
 	if _, err := client.Generate(context.Background(), request); !errors.Is(err, unavailable) {
 		t.Fatalf("第一轮发送失败应原样返回错误，得到 %v", err)
 	}
+	// 第一轮已交出正文后中断：抗截断按断点续写（这里剩余输出额度不足 1024，不发救援轮），不报错，保留已写内容按 max_tokens 结束
 	upstream = &longUpstream{streams: []string{`[[` + longTextFrame("第一轮", false)}}
-	summary, _, _ = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
-	if summary.text != "第一轮" || len(summary.errs) != 1 || len(summary.finishes) != 0 {
-		t.Fatalf("第一轮输出中断应以错误结束: %+v", summary)
+	events := runLongEvents(t, longClient(t, upstream, model, defaults), context.Background(), request, nil)
+	summary = summarizeLong(events)
+	if summary.text != "第一轮" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" ||
+		events[len(events)-1].ProviderReason != ProviderReasonInterrupted {
+		t.Fatalf("第一轮输出中断应保留已写内容、按 max_tokens 结束: %+v", summary)
 	}
 }
 
@@ -724,7 +867,8 @@ func TestLongOutputSameLeaseAndRateWindow(t *testing.T) {
 }
 
 // TestNewLongOutputPlan 续写计划：官网续写的总上限取客户端上限或目录的续写总量，模拟续写取客户端上限或 LONG_OUTPUT_MAX_TOKENS；
-// 客户端上限先套用最大输出下限；总上限不超过单轮上限、Interaction 模型、图片与语音请求、非文本输出不续写
+// 客户端上限先套用最大输出下限；总上限不超过单轮上限（含 LONG_OUTPUT_MAX_TOKENS=0 且客户端没给上限、能力码 91 的模型总量一轮就够）时
+// 建“只救援”的计划（不延长，总上限为第一轮实际发送的上限）；Interaction 模型、图片与语音请求、非文本输出建不出计划
 func TestNewLongOutputPlan(t *testing.T) {
 	_, argon := longArgonModel()
 	_, plain := longPlainModel("plain-test")
@@ -743,7 +887,7 @@ func TestNewLongOutputPlan(t *testing.T) {
 		{name: "模拟续写默认总量", request: GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144}, defaults: plain, total: 262144},
 		{name: "模拟续写客户端上限", request: GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144, Config: GenerationConfig{MaxOutputTokens: value(250)}}, defaults: plain, total: 250},
 	} {
-		plan, reason := newLongOutputPlan(test.request, test.defaults, "plan-test")
+		plan, reason := newContinuationPlan(test.request, test.defaults, "plan-test")
 		if plan == nil || plan.official != test.official || plan.total != test.total || reason != "" {
 			t.Fatalf("%s: 计划 = %+v（%s），期望 official=%v total=%d", test.name, plan, reason, test.official, test.total)
 		}
@@ -758,30 +902,46 @@ func TestNewLongOutputPlan(t *testing.T) {
 		reason   string
 	}{
 		"不带 long-":       {GenerateRequest{LongOutputDefaultTokens: 262144}, plain, ""},
-		"默认总上限为 0":       {GenerateRequest{LongOutput: true}, plain, "LONG_OUTPUT_MAX_TOKENS=0"},
-		"客户端上限不超过单轮":     {GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144, Config: GenerationConfig{MaxOutputTokens: value(100)}}, plain, "总上限 100 不超过模型单轮上限 100"},
-		"官网续写总量不超过一轮":    {GenerateRequest{LongOutput: true, Config: GenerationConfig{MaxOutputTokens: value(32768)}}, argon, "总上限 32768 不超过官网续写的单轮上限 32768"},
 		"Interaction 模型": {GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144}, interaction, "Interaction"},
 		"图片模型":           {GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144}, image, "图片模型"},
 		"语音请求":           {GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144, Config: GenerationConfig{SpeechConfig: &SpeechConfig{VoiceName: "Zephyr"}}}, plain, "语音"},
 		"非文本输出":          {GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144, Config: GenerationConfig{ResponseModalities: []ResponseModality{ResponseModalityImage}}}, plain, "非文本输出"},
 	} {
-		plan, reason := newLongOutputPlan(test.request, test.defaults, "plan-test")
+		plan, reason := newContinuationPlan(test.request, test.defaults, "plan-test")
 		if plan != nil || test.reason == "" && reason != "" || test.reason != "" && !strings.Contains(reason, test.reason) {
 			t.Fatalf("%s: 不应续写，得到 %+v，原因 %q（期望含 %q）", name, plan, reason, test.reason)
+		}
+	}
+	// 只救援的计划：不延长，总上限为第一轮实际发送的上限，第一轮请求不改（与普通请求逐字节相同）
+	for name, test := range map[string]struct {
+		request  GenerateRequest
+		defaults GenerationDefaults
+		total    int64
+	}{
+		"默认总上限为 0":    {GenerateRequest{LongOutput: true}, plain, 100},
+		"客户端上限不超过单轮":  {GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144, Config: GenerationConfig{MaxOutputTokens: value(100)}}, plain, 100},
+		"客户端上限低于单轮":   {GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144, Config: GenerationConfig{MaxOutputTokens: value(60)}}, plain, 60},
+		"官网续写总量不超过一轮": {GenerateRequest{LongOutput: true, Config: GenerationConfig{MaxOutputTokens: value(32768)}}, argon, 32768},
+	} {
+		plan, reason := newContinuationPlan(test.request, test.defaults, "plan-test")
+		if plan == nil || plan.official || plan.extend || plan.structured || plan.total != test.total || reason != "" {
+			t.Fatalf("%s: 应建只救援的计划（total=%d），得到 %+v（%s）", name, test.total, plan, reason)
+		}
+		if first := plan.firstRequest(test.request); !reflect.DeepEqual(first, test.request) {
+			t.Fatalf("%s: 只救援的计划第一轮请求不应改动", name)
 		}
 	}
 	// 原样以模型轮结尾与客户端预填充共用 prefill.go 的名单与拒绝记忆：名单内、近期没被拒过的模型原生预填充，被拒过的直接补用户消息
 	forgetPrefillRejection(t, "gemini-3.1-pro-preview")
 	native := GenerateRequest{LongOutput: true, LongOutputDefaultTokens: 262144}
-	if plan, _ := newLongOutputPlan(native, plain, "gemini-3.1-pro-preview"); plan == nil || !plan.prefill || plan.model != "gemini-3.1-pro-preview" {
+	if plan, _ := newContinuationPlan(native, plain, "gemini-3.1-pro-preview"); plan == nil || !plan.prefill || plan.model != "gemini-3.1-pro-preview" {
 		t.Fatalf("名单内的模型应原生预填充: %+v", plan)
 	}
-	if plan, _ := newLongOutputPlan(native, plain, "gemini-2.5-pro"); plan == nil || plan.prefill {
+	if plan, _ := newContinuationPlan(native, plain, "gemini-2.5-pro"); plan == nil || plan.prefill {
 		t.Fatalf("名单外的模型应补用户消息: %+v", plan)
 	}
 	rememberPrefillRejected(ChannelPlayground, "gemini-3.1-pro-preview", time.Now())
-	if plan, _ := newLongOutputPlan(native, plain, "gemini-3.1-pro-preview"); plan == nil || plan.prefill {
+	if plan, _ := newContinuationPlan(native, plain, "gemini-3.1-pro-preview"); plan == nil || plan.prefill {
 		t.Fatalf("近期被拒过的模型应直接补用户消息（与客户端预填充共用记忆）: %+v", plan)
 	}
 }
@@ -840,9 +1000,10 @@ func runLongEvents(t *testing.T, client *Client, ctx context.Context, request Ge
 	return longCollect(t, events)
 }
 
-// TestLongOutputPlanStructuredAndTools 模拟续写不用于结构化输出（response schema，或 application/json、text/x.enum 这类不是普通文本的
-// 输出类型）与带 Google 内置工具（联网搜索、URL Context 等）的请求：按普通请求发送并给出原因。官网续写由上游接着同一次生成往下写，
-// 不受影响；text/plain 与只有函数工具的请求照常模拟续写（有函数调用的一轮另按停止规则不续写）
+// TestLongOutputPlanStructuredAndTools 结构化输出（response schema，或 application/json、text/x.enum 这类不是普通文本的输出类型）建
+// “只体面结束”的计划（不延长、不救援）；带 Google 内置工具（联网搜索、URL Context、代码执行，-online 自动加的 google_search 同样）的请求
+// 照常建计划（所有者第 6 条）。官网续写由上游接着同一次生成往下写，不受影响（结构化输出另记标志，救援时体面结束）；text/plain 与只有
+// 函数工具的请求照常模拟续写（有函数调用的一轮另按停止规则不续写）
 func TestLongOutputPlanStructuredAndTools(t *testing.T) {
 	_, argon := longArgonModel()
 	_, plain := longPlainModel("plain-test")
@@ -857,35 +1018,44 @@ func TestLongOutputPlanStructuredAndTools(t *testing.T) {
 		request.Tools = tools
 		return request
 	}
-	for name, test := range map[string]struct {
-		request GenerateRequest
-		reason  string
-	}{
-		"response schema": {withConfig(GenerationConfig{ResponseSchema: json.RawMessage(`{"type":"object"}`)}), "结构化输出（JSON Schema 或 JSON 模式）不能模拟续写"},
-		"JSON 模式":         {withConfig(GenerationConfig{ResponseMIMEType: "application/json"}), "结构化输出"},
-		"枚举":              {withConfig(GenerationConfig{ResponseMIMEType: " Text/X.Enum "}), "结构化输出"},
-		"联网搜索":            {withTools(Tools{GoogleSearch: &GoogleSearchOptions{WebSearch: true}}), "Google 内置工具"},
-		"URL Context":     {withTools(Tools{Google: []string{"url_context"}}), "Google 内置工具"},
+	for name, request := range map[string]GenerateRequest{
+		"联网搜索":        withTools(Tools{GoogleSearch: &GoogleSearchOptions{WebSearch: true}}),
+		"-online":     withTools(Tools{Google: []string{"google_search"}}),
+		"URL Context": withTools(Tools{Google: []string{"url_context"}}),
+		"代码执行":        withTools(Tools{Google: []string{"code_execution"}}),
+		"函数与内置工具":     withTools(Tools{Functions: []FunctionDeclaration{{Name: "lookup"}}, Google: []string{"google_search"}}),
 	} {
-		if plan, reason := newLongOutputPlan(test.request, plain, "plain-test"); plan != nil || !strings.Contains(reason, test.reason) {
-			t.Fatalf("%s: 模拟续写不应续写，得到 %+v，原因 %q（期望含 %q）", name, plan, reason, test.reason)
+		if plan, reason := newContinuationPlan(request, plain, "plain-test"); plan == nil || plan.official || !plan.extend || reason != "" {
+			t.Fatalf("%s: 带 Google 内置工具应照常模拟续写，得到 %+v（%s）", name, plan, reason)
 		}
-		if plan, reason := newLongOutputPlan(test.request, argon, "argon-test"); plan == nil || !plan.official || reason != "" {
+		if plan, reason := newContinuationPlan(request, argon, "argon-test"); plan == nil || !plan.official || reason != "" {
 			t.Fatalf("%s: 官网续写不受影响，得到 %+v（%s）", name, plan, reason)
+		}
+	}
+	for name, request := range map[string]GenerateRequest{
+		"response schema": withConfig(GenerationConfig{ResponseSchema: json.RawMessage(`{"type":"object"}`)}),
+		"JSON 模式":         withConfig(GenerationConfig{ResponseMIMEType: "application/json"}),
+		"枚举":              withConfig(GenerationConfig{ResponseMIMEType: " Text/X.Enum "}),
+	} {
+		if plan, reason := newContinuationPlan(request, plain, "plain-test"); plan == nil || !plan.structured || plan.extend || plan.official || reason != "" {
+			t.Fatalf("%s: 结构化输出应建只体面结束的计划，得到 %+v（%s）", name, plan, reason)
+		}
+		if plan, reason := newContinuationPlan(request, argon, "argon-test"); plan == nil || !plan.official || !plan.structured || reason != "" {
+			t.Fatalf("%s: 官网续写不受影响（另记结构化输出），得到 %+v（%s）", name, plan, reason)
 		}
 	}
 	for name, request := range map[string]GenerateRequest{
 		"text/plain": withConfig(GenerationConfig{ResponseMIMEType: "text/plain"}),
 		"只有函数工具":     withTools(Tools{Functions: []FunctionDeclaration{{Name: "lookup"}}}),
 	} {
-		if plan, reason := newLongOutputPlan(request, plain, "plain-test"); plan == nil || plan.official || reason != "" {
+		if plan, reason := newContinuationPlan(request, plain, "plain-test"); plan == nil || plan.official || reason != "" {
 			t.Fatalf("%s: 应照常模拟续写，得到 %+v（%s）", name, plan, reason)
 		}
 	}
 }
 
 // TestSimulatedContinuationStructuredOutput 带 response schema 的 long- 请求在没有官网续写能力的模型上只发一轮：第一轮以 max_tokens
-// 截在 JSON 中间也不续写（第二轮带着同一个 schema 会从头输出一个新的 JSON，拼起来不合法），报告一次不续写的原因、按 max_tokens 结束；
+// 截在 JSON 中间也不续写（第二轮带着同一个 schema 会从头输出一个新的 JSON，拼起来不合法），如实按 max_tokens 结束；
 // 有官网续写能力的模型照常官网续写，合并后是一个合法的 JSON
 func TestSimulatedContinuationStructuredOutput(t *testing.T) {
 	schema := json.RawMessage(`{"type":"object","properties":{"items":{"type":"array","items":{"type":"string"}}}}`)
@@ -897,18 +1067,20 @@ func TestSimulatedContinuationStructuredOutput(t *testing.T) {
 	request := longRequest(model.ID, true)
 	request.LongOutputDefaultTokens = 300
 	request.Config.ResponseMIMEType, request.Config.ResponseSchema = "application/json", schema
-	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
-	if len(calls) != 1 || summary.text != `{"items":["a","b",` || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
-		t.Fatalf("调用=%d %+v，期望只发一轮、按 max_tokens 结束", len(calls), summary)
+	var progress []ContinuationProgress
+	events := runLongEvents(t, longClient(t, upstream, model, defaults), context.Background(), request, func(item ContinuationProgress) {
+		progress = append(progress, item)
+	})
+	summary, calls := summarizeLong(events), upstream.snapshot()
+	if len(calls) != 1 || summary.text != `{"items":["a","b",` || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" ||
+		events[len(events)-1].ProviderReason != "" {
+		t.Fatalf("调用=%d %+v，期望只发一轮、如实按 max_tokens 结束（不附真实原因）", len(calls), summary)
 	}
-	skipped := 0
-	for _, item := range progress {
-		if item.Stage == ContinuationSkipped && strings.Contains(item.Stop, "结构化输出") {
-			skipped++
-		}
-	}
-	if skipped != 1 || len(roundEnds(progress)) != 0 {
-		t.Fatalf("进度 = %+v，期望报告一次不续写的原因", progress)
+	// 结构化输出建“只体面结束”的计划：写到单轮上限照现在如实 max_tokens，不延长，时间线里不多一行（最后只报告一个空的最终结果，
+	// 生成服务据此清除第一轮登记的结束函数）
+	if len(progress) != 2 || progress[0].Stage != ContinuationFirstRound || progress[1].Stage != ContinuationResult ||
+		progress[1].Result != "" || progress[1].Stop != "" {
+		t.Fatalf("进度 = %+v，期望只有第一轮开始与空的最终结果", progress)
 	}
 
 	argon, argonDefaults := longArgonModel()
@@ -924,19 +1096,35 @@ func TestSimulatedContinuationStructuredOutput(t *testing.T) {
 	}
 }
 
-// TestSimulatedContinuationGrounding 模拟续写：有搜索来源（groundingMetadata）的一轮之后不再续写；只在后续轮次出现的搜索来源，
-// 正文片段的位置换算到合并后的正文（加上之前各轮放行的正文字节数、减去接缝去掉的重复字节数）
+// TestSimulatedContinuationGrounding 模拟续写：有搜索来源（groundingMetadata）的一轮之后照常续写（方案 3.10.3）：各轮的来源事件带轮次
+// （Event.Round），下标（ChunkIndices）不偏移、只指向这个事件自己的 Chunks；后续轮次的搜索来源里正文片段的位置换算到合并后的正文
+// （加上之前各轮放行的正文字节数、减去接缝去掉的重复字节数）
 func TestSimulatedContinuationGrounding(t *testing.T) {
 	model, defaults := longPlainModel("plain-test")
 	upstream := &longUpstream{streams: []string{
-		longStream(longTextFrame("第一轮", false), longGroundingFrame(0, 9), longFinishFrame(2, "", 10, 100, 110)),
-		longStream(longTextFrame("不应发送", false), longFinishFrame(1, "", 10, 5, 15)),
+		longStream(longTextFrame("第一轮", false), richGroundingFrame("https://example.com/a", 0, 9, "q1"), longFinishFrame(2, "", 10, 100, 110)),
+		longStream(longTextFrame("第二轮", false), richGroundingFrame("https://example.com/b", 0, 9, "q2"), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	request := longRequest(model.ID, true)
 	request.LongOutputDefaultTokens = 300
-	_, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
-	if ends := roundEnds(progress); len(calls) != 1 || len(ends) != 1 || !strings.Contains(ends[0].Stop, "本轮有搜索来源") {
-		t.Fatalf("调用=%d 进度=%+v，期望有搜索来源的一轮之后不续写", len(calls), ends)
+	events := runLongEvents(t, longClient(t, upstream, model, defaults), context.Background(), request, nil)
+	var groundings []Event
+	for _, event := range events {
+		if event.Kind == EventGrounding {
+			groundings = append(groundings, event)
+		}
+	}
+	if calls := upstream.snapshot(); len(calls) != 2 || len(groundings) != 2 {
+		t.Fatalf("调用=%d 来源事件=%d，期望有搜索来源的一轮之后照常续写", len(calls), len(groundings))
+	}
+	for index, event := range groundings {
+		supports := event.Grounding.Supports
+		if event.Round != index || len(event.Grounding.Chunks) != 1 || len(supports) != 1 || !slices.Equal(supports[0].ChunkIndices, []int{0}) {
+			t.Fatalf("第 %d 个来源事件 = %+v（轮次 %d），期望带本轮轮次、下标不偏移", index+1, event.Grounding, event.Round)
+		}
+	}
+	if segment := groundings[1].Grounding.Supports[0].Segment; segment.StartIndex != 9 || segment.EndIndex != 18 {
+		t.Fatalf("第二轮的片段位置 = [%d, %d)，期望换算到合并正文的 [9, 18)", segment.StartIndex, segment.EndIndex)
 	}
 
 	first := "开头的一段。the quick brown fox jumps over"
@@ -946,7 +1134,7 @@ func TestSimulatedContinuationGrounding(t *testing.T) {
 		longStream(longTextFrame(first, false), longFinishFrame(2, "", 10, 100, 110)),
 		longStream(longTextFrame(repeated+tail, false), longGroundingFrame(len(repeated), len(repeated)+len(tail)), longFinishFrame(1, "", 10, 5, 15)),
 	}}
-	events := runLongEvents(t, longClient(t, upstream, model, defaults), context.Background(), request, nil)
+	events = runLongEvents(t, longClient(t, upstream, model, defaults), context.Background(), request, nil)
 	text := ""
 	var grounding *GroundingMetadata
 	for _, event := range events {
@@ -964,6 +1152,11 @@ func TestSimulatedContinuationGrounding(t *testing.T) {
 	if segment.StartIndex != len(first) || segment.EndIndex != len(first)+len(tail) || text[segment.StartIndex:segment.EndIndex] != tail {
 		t.Fatalf("片段位置 = [%d, %d)，期望换算到合并正文的 [%d, %d)", segment.StartIndex, segment.EndIndex, len(first), len(first)+len(tail))
 	}
+}
+
+// richGroundingFrame 为带一个网页来源、一个指向它的正文片段 [start, end) 与一个搜索词的搜索来源帧
+func richGroundingFrame(uri string, start, end int, query string) string {
+	return fmt.Sprintf(`[[[null,null,null,null,null,null,null,[null,[[[%q,"title"]]],[[[0,%d,%d],[0]]],null,[%q]]]]]`, uri, start, end, query)
 }
 
 // TestSimulatedContinuationFollowUpSignatures 模拟续写后续轮次的正文不带思考签名（思考只保留在第一轮），函数调用的签名保留；
@@ -997,21 +1190,38 @@ func TestSimulatedContinuationFollowUpSignatures(t *testing.T) {
 	}
 }
 
-// TestSimulatedContinuationOtherOutputStops 模拟续写：以 max_tokens 结束的一轮有代码执行（或媒体输出）时不续写
-func TestSimulatedContinuationOtherOutputStops(t *testing.T) {
+// TestSimulatedContinuationCodeExecution 模拟续写：以 max_tokens 结束的一轮有代码执行时照常续写（代码执行不再停止续写，方案 3.10.3 第 1 条）；
+// 下一轮的模型轮按片段构造：正文、代码与执行结果按出现的顺序各一个 part，不带签名（第 4 条）
+func TestSimulatedContinuationCodeExecution(t *testing.T) {
 	model, defaults := longPlainModel("plain-test")
-	codePart := `[null,null,null,null,null,null,null,[1,"print(1)"]]`
+	codePart := `[null,null,null,null,null,null,null,[1,"print(1)"],null,null,null,null,null,null,"sig-code"]`
+	resultPart := `[null,null,null,null,null,null,null,null,[1,"1"]]`
 	upstream := &longUpstream{streams: []string{
-		longStream(longTextFrame("先算一下", false), `[[[[[`+codePart+`],"model"]]]]`, longFinishFrame(2, "", 10, 100, 110)),
-		longStream(longTextFrame("不应发送", false), longFinishFrame(1, "", 10, 5, 15)),
+		longStream(longTextFrame("先算一下", false), `[[[[[`+codePart+`,`+resultPart+`],"model"]]]]`, longTextFrame("结果是", false), longFinishFrame(2, "", 10, 100, 110)),
+		longStream(longTextFrame(" 1。", false), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	request := longRequest(model.ID, true)
 	request.LongOutputDefaultTokens = 300
-	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
-	ends := roundEnds(progress)
-	if len(calls) != 1 || len(ends) != 1 || ends[0].Next || ends[0].Stop != "本轮有代码执行或媒体输出，不续写" ||
-		len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
-		t.Fatalf("调用=%d 进度=%+v 结束=%v，期望有代码执行的一轮之后不续写", len(calls), ends, summary.finishes)
+	summary, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
+	if len(calls) != 2 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
+		t.Fatalf("调用=%d 结束=%v，期望有代码执行的一轮之后照常续写", len(calls), summary.finishes)
+	}
+	contents := calls[1].request.Contents
+	if len(contents) != 3 || contents[1].Role != RoleAssistant || contents[2].Parts[0].Text != markedContinuationPrompt {
+		t.Fatalf("第二轮的对话 = %+v", contents)
+	}
+	parts := contents[1].Parts
+	if len(parts) != 4 || parts[0].Text != "先算一下" || parts[1].ExecutableCode == nil || parts[1].ExecutableCode.Code != "print(1)" ||
+		parts[2].CodeExecutionResult == nil || parts[2].CodeExecutionResult.Output != "1" || parts[3].Text != "结果是" {
+		t.Fatalf("模型轮应按片段构造（正文、代码、结果、正文）: %+v", parts)
+	}
+	for index, part := range parts {
+		if part.ThoughtSignature != "" {
+			t.Fatalf("模型轮第 %d 个片段不应带签名: %+v", index, part)
+		}
+	}
+	if _, err := EncodeGenerateContentRequest(calls[1].request, defaults, RequestContext{}); err != nil {
+		t.Fatalf("按片段构造的模型轮应能编码: %v", err)
 	}
 }
 
@@ -1158,7 +1368,7 @@ func TestLongOutputClosesPreviousRound(t *testing.T) {
 		// 第二轮以模型轮原样发送：流尾 400 拒绝，在这一轮内改补用户消息重发
 		`[[],[3,"Requests ending with a model turn are not supported"]]`,
 		longStream(longTextFrame("第二段", false), longFinishFrame(2, "", 10, 100, 110)),
-		longStream(longTextFrame("第三段", false), longFinishFrame(1, "", 10, 5, 15)),
+		longStream(longTextFrame("第三段", false), markerFrame, longFinishFrame(1, "", 10, 5, 15)),
 	}
 	tracked := make([]*trackedBody, len(streams))
 	bodies := make(map[int]io.ReadCloser, len(streams))
