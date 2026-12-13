@@ -223,7 +223,7 @@ func TestGenerateContentAndBuildBindingUnchanged(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := buildClient.sendBuild(ctx, request, entry); err == nil {
+		if _, _, err := buildClient.sendBuild(ctx, request, entry, ctx, nil, nil); err == nil {
 			t.Fatal("测试上游应返回错误")
 		}
 		build = append(build, buildCapture)

@@ -14,7 +14,9 @@ import "strings"
 // （见 stream_break.go）。
 // 续写循环里按完成帧的其他结束原因如实结束、或照上游结束时（明确拦截、读不出的结束原因、写到上限不再续写，判定表第 16 行等），之后的
 // 流尾错误同样挂在结束事件上（Finish 为那个结束原因），生成服务照流内错误处理账号状态；策略提示帧嫌疑压住第 15 行改按 max_tokens 体面结束时
-// 结束事件也带着它（第 21 行只改客户端看到的结束方式）。范围外的请求与原来完全相同
+// 结束事件也带着它（第 21 行只改客户端看到的结束方式）。范围外的请求与原来完全相同。
+// Build 通道（第 4 步起）对所有请求都按这里处理完成 chunk stop 之后的流尾错误（解码器记在 BuildStreamDecoder.trailerAfterStop）：普通请求经
+// settleBuildStreamBreak 在回答确实已经交出时交回 *CompletedTrailerError、由 Generate 挂到结束事件上，long-、full- 请求与 Playground 一样在续写循环里判断
 
 // CompletedTrailerError 为完成帧之后的流尾错误：Err 为流尾解码出的上游错误（*RPCError，或流尾之后的其他错误）；Finish 为完成帧的
 // 结束原因（空为 stop：回答已完整，判定表第 15 行）

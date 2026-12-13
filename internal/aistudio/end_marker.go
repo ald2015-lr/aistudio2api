@@ -12,13 +12,14 @@ import (
 // 抗截断的结束标记（第二层，docs/anti-truncation.md 3.5）：请模型在整条回复写完后单独一行写 [[END]]，网关在每一轮的输出里把结尾的标记删掉。
 // 上游给出 stop 却缺标记时发一轮标记核对（判定表第 2 行，见 rescue.go），用来认出“看似写完、其实没写完”的回复。
 //
-// 哪些请求加（见 endMarkerSkipReason）：本次经 Playground 发送、建出了允许续写的模拟续写计划（不是官网续写计划，也不是结构化输出的“只体面结束”
-// 计划）、不是必须调用或指定函数的 long- 请求。删标记的过滤器只挂在 Playground 的续写循环里，所以经 Build 或 Interaction 发送（第 4 步之前）、
-// 建不出计划（目录没有单轮上限、图片、语音、转写、非文本输出）时请求体里一律没有标记规则。第 3 步起不能包裹、关了包裹或包裹降级的 full- 也走同一
-// 注入与过滤：注入按 endMarkerWanted 判断范围，过滤器按每一轮实际发出的请求（GenerateRequest.endMarker）挂，包裹降级时从下一轮起加。
+// 哪些请求加（见 endMarkerSkipReason）：本次经 Playground 或 Build 发送（第 4 步起 Build 也挂续写循环与过滤器）、建出了允许续写的模拟续写计划
+// （不是官网续写计划，也不是结构化输出的“只体面结束”计划）、不是必须调用或指定函数的 long- 请求。删标记的过滤器只挂在续写循环里，所以模型经
+// Interaction 通道生成、建不出计划（目录没有单轮上限、图片、语音、转写、非文本输出）时请求体里一律没有标记规则。第 3 步起不能包裹、关了包裹或
+// 包裹降级的 full- 也走同一注入与过滤：注入按 endMarkerWanted 判断范围，过滤器按每一轮实际发出的请求（GenerateRequest.endMarker）挂，包裹降级时
+// 从下一轮起加。Build 上的 full- 本步一律不包裹（见 wrap.go 的 wrapEligible），照常加标记。
 //
 // 注入（withEndMarker）：
-//   - 系统指令：Playground 编码时在系统指令末尾另起一段追加 endMarkerInstruction（没有系统指令时新建），接在 3.14.1 的工具说明之前。不改
+//   - 系统指令：Playground 与 Build 编码时在系统指令末尾另起一段追加 endMarkerInstruction（没有系统指令时新建），接在 3.14.1 的工具说明之前。不改
 //     GenerateRequest.System 本身：工具约束加强一级的重新生成按客户端的系统指令重写工具要求（toolGuard.apply），直接改 System 会把规则丢掉；
 //     请求标志、联网判断照旧按客户端的系统指令。reportSentInput 与停止序列的计数按加了规则的系统指令
 //   - 历史补标记：历史里每一条以正文结尾的模型消息末尾追加一个新的正文 part "\n[[END]]"，不改原来的 part、不动思考签名（末尾只带签名的 part
@@ -74,15 +75,13 @@ func endMarkerWanted(request GenerateRequest) bool {
 }
 
 // endMarkerSkipReason 判断这次发送加不加结束标记（docs/anti-truncation.md 3.5.1）：wanted 为请求在范围内；reason 为范围内不加的原因（为空即加）。
-// plan 为这次发送建出的续写计划（建不出时为 nil，planSkip 为计划给出的原因）；build、interaction 为本次经 Build 通道发送、模型经 Interaction 通道生成
-func endMarkerSkipReason(request GenerateRequest, plan *longOutputPlan, planSkip string, build, interaction bool) (reason string, wanted bool) {
+// plan 为这次发送建出的续写计划（建不出时为 nil，planSkip 为计划给出的原因）；interaction 为模型经 Interaction 通道生成。第 4 步起 Build 与
+// Playground 一样挂续写计划、删标记的过滤器与核对轮，注入条件从“不经 Build、不经 Interaction”放宽为“不经 Interaction”
+func endMarkerSkipReason(request GenerateRequest, plan *longOutputPlan, planSkip string, interaction bool) (reason string, wanted bool) {
 	if !endMarkerWanted(request) {
 		return "", false
 	}
 	switch {
-	case build:
-		// 第 4 步给 Build 挂续写计划与过滤器之前，Build 上不加：模型会照指令输出 [[END]]，网关又不删
-		return "本次经 Build 通道发送", true
 	case interaction:
 		return "模型经 Interaction 通道生成", true
 	case plan == nil:
@@ -103,9 +102,9 @@ func endMarkerSkipReason(request GenerateRequest, plan *longOutputPlan, planSkip
 // applyEndMarker 按 endMarkerSkipReason 给这次发送加上结束标记（加了时写“已加结束标记”，范围内不加时写原因；同一句每请求最多一行，记在请求的
 // 同因护栏上，换号与改用其他模型的各次尝试共用）。范围外的请求原样返回、不写日志
 func applyEndMarker(
-	ctx context.Context, request GenerateRequest, plan *longOutputPlan, planSkip string, build, interaction bool, same *SameCauseGuard,
+	ctx context.Context, request GenerateRequest, plan *longOutputPlan, planSkip string, interaction bool, same *SameCauseGuard,
 ) GenerateRequest {
-	reason, wanted := endMarkerSkipReason(request, plan, planSkip, build, interaction)
+	reason, wanted := endMarkerSkipReason(request, plan, planSkip, interaction)
 	if !wanted {
 		return request
 	}

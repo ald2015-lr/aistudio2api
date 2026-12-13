@@ -653,12 +653,12 @@ func TestEndMarkerPlanlessShapes(t *testing.T) {
 	} {
 		request := GenerateRequest{LongOutput: true, Config: test.config}
 		plan, planSkip := newContinuationPlan(request, test.defaults, "m")
-		if reason, wanted := endMarkerSkipReason(request, plan, planSkip, false, false); plan != nil || !wanted || reason != test.reason {
+		if reason, wanted := endMarkerSkipReason(request, plan, planSkip, false); plan != nil || !wanted || reason != test.reason {
 			t.Fatalf("%s：计划=%v 原因=%q（范围内=%v），期望 %q", test.name, plan != nil, reason, wanted, test.reason)
 		}
 	}
 	// 范围外的请求：不加、不写
-	if reason, wanted := endMarkerSkipReason(GenerateRequest{}, nil, "", true, false); wanted || reason != "" {
+	if reason, wanted := endMarkerSkipReason(GenerateRequest{}, nil, "", false); wanted || reason != "" {
 		t.Fatalf("普通请求：原因=%q 范围内=%v", reason, wanted)
 	}
 }
@@ -678,7 +678,8 @@ func (upstream *markerChannelUpstream) DoProtected(_ context.Context, _ Generate
 	return &RPCResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
-// TestEndMarkerChannels 经 Build 通道发送（第 4 步之前）或模型经 Interaction 通道生成时请求体不含标记规则，客户端收不到 [[END]]，写一行原因
+// TestEndMarkerChannels 模型经 Interaction 通道生成时请求体不含标记规则，客户端收不到 [[END]]，写一行原因；第 4 步起经 Build 通道发送时与
+// Playground 一样加标记规则（系统指令与历史补标记），续写循环删掉回复结尾的标记，客户端同样收不到 [[END]]
 func TestEndMarkerChannels(t *testing.T) {
 	t.Run("Build", func(t *testing.T) {
 		upstream := &markerChannelUpstream{reply: func(marked bool) string {
@@ -704,9 +705,10 @@ func TestEndMarkerChannels(t *testing.T) {
 			t.Fatal(err)
 		}
 		text := summarizeLong(collectEvents(t, events)).text
-		if len(upstream.bodies) != 1 || strings.Contains(upstream.bodies[0], "Completion marker") || strings.Contains(upstream.bodies[0], "[[END]]") ||
-			text != "hi" || !slices.Equal(infos.matching("结束标记"), []string{"抗截断 | 不加结束标记：本次经 Build 通道发送"}) {
-			t.Fatalf("Build：正文=%q 日志=%q 请求体=%v", text, infos.matching("结束标记"), upstream.bodies)
+		lines := infos.matching("结束标记")
+		if len(upstream.bodies) != 1 || !strings.Contains(upstream.bodies[0], "Completion marker") || !strings.Contains(upstream.bodies[0], `\\n[[END]]`) ||
+			text != "hi" || len(lines) != 1 || !strings.HasPrefix(lines[0], "抗截断 | 已加结束标记 [[END]] | 历史补标记=") {
+			t.Fatalf("Build：正文=%q 日志=%q 请求体=%v", text, lines, upstream.bodies)
 		}
 	})
 	t.Run("Interaction", func(t *testing.T) {

@@ -17,7 +17,8 @@ import (
 // long- 续写的后续轮次（e：第 1 步只有写到单轮上限后的延长轮；r 救援轮第 2 步起才有）。一个请求一份（生成服务在 generateWithRetry 里建、
 // 挂在请求上下文上，换号的各次尝试与额度用完改用其他模型共用），请求里一次中断都没有时整列为空，避免刷屏。
 // 每段写法 `<序号>.<阶段>=<原因>[,标志…]`，用 `;` 连接、最长 1 KB；只记原因码、字节数与被调用的名字（只取标识符，不取参数），
-// 不记正文、思考、提示词与错误原文。Build 与 Interaction 通道不记（第 4 步）
+// 不记正文、思考、提示词与错误原文。Build 通道第 4 步起只在抗截断范围内（建出了续写计划、经续写循环解码，见 build.go 的 sendBuild）记，
+// 没有计划的 Build 请求与 Interaction 通道不记
 
 // interruptRecordLimit 为中断记录序列化后的最大字节数
 const interruptRecordLimit = 1024
@@ -376,19 +377,23 @@ func recordName(name string) string {
 // generationCause 返回一次生成的原因与结束原因编号（没有编号时为 -1）：解码没有出错时为结束原因；否则按错误分类（断流的几种、流尾错误、
 // 本服务期限、请求取消、输入被拦截等）。ctx 为这次生成的上下文：它已经结束时按本服务结束（期限到期）或请求取消算，不看读出的错误。
 // 结束原因读不出、由 flushPendingFinish 补成的 unspecified 不带编号：那个 0 不是上游给的（可能是没有识别的拦截原因，方案 3.4）
-func generationCause(ctx context.Context, err error, decoder *FrameDecoder, finish *Event) (string, int64) {
+func generationCause(ctx context.Context, err error, decoder roundDecoder, finish *Event) (string, int64) {
 	if err == nil {
+		var state roundFinishState
+		if decoder != nil {
+			state = decoder.finishState()
+		}
 		reason := ""
 		switch {
 		case finish != nil:
 			reason = finish.FinishReason
-		case decoder != nil && decoder.continuationRequired:
-			reason = decodeFinishReason(decoder.finishCode)
+		case decoder != nil && state.continuationRequired:
+			reason = decodeFinishReason(state.code)
 		default:
 			return "stop", -1
 		}
-		if decoder != nil && !decoder.finishPadded && decoder.finishCode >= 0 && decodeFinishReason(decoder.finishCode) == reason {
-			return reason, decoder.finishCode
+		if decoder != nil && !state.padded && state.code >= 0 && decodeFinishReason(state.code) == reason {
+			return reason, state.code
 		}
 		return reason, -1
 	}
@@ -412,6 +417,7 @@ func generationCause(ctx context.Context, err error, decoder *FrameDecoder, fini
 	var feedback *PromptFeedbackError
 	var rpcError *RPCError
 	var evidence *ProtocolEvidenceError
+	var unaryRead *buildUnaryReadError
 	switch {
 	case errors.As(err, &violation):
 		return "tool_contract", -1
@@ -430,6 +436,9 @@ func generationCause(ctx context.Context, err error, decoder *FrameDecoder, fini
 		}
 	case errors.Is(err, errMissingFinishFrame):
 		return "no_finish_frame", -1
+	case errors.As(err, &unaryRead):
+		// Build 单次代理调用读响应体出错：按原错误分类（与流式的读流出错同一口径）
+		return readFailureCause(unaryRead.Err), -1
 	case errors.As(err, &evidence) && evidence.Err != nil:
 		if evidence.Err == io.EOF {
 			if evidence.betweenFrames {
@@ -583,8 +592,8 @@ func containsString(values []string, value string) bool {
 	return false
 }
 
-// generationTrail 为一次 Generate 的中断记录登记（只在 Playground 的解码处用）：每次发送与 long- 续写的每一轮在解码结束时记下一段
-// （begin、end），决定下一步之后写“中断记录”日志行（settle）。record 为请求的中断记录，没有挂时为 nil：这时不记段、不写“中断记录”，
+// generationTrail 为一次 Generate 的中断记录登记（在 Playground 的解码处与续写循环里用，Build 只在续写循环里）：每次发送与 long- 续写的每一轮
+// 在解码结束时记下一段（begin、end），决定下一步之后写“中断记录”日志行（settle）。record 为请求的中断记录，没有挂时为 nil：这时不记段、不写“中断记录”，
 // 帧形态的观测照常。只在 Generate 的解码 goroutine 里调用，方法都 nil 安全
 type generationTrail struct {
 	record *InterruptRecord
@@ -641,7 +650,7 @@ func (trail *generationTrail) begin(request GenerateRequest, started time.Time, 
 // end 在这次生成的解码结束后调用（err 为解码的结果，ctx 为这次生成的上下文）：记下一段，等 settle 写下一步；之前还有没写下一步的段时
 // 按“-”先写掉。这次不是读流中断、最后一个带内容的帧又形态异常时另写一行 INFO（“断流前最后一帧”的观测，见 frame_shape.go）。
 // recordCause 不为空时取代按解码结果得出的原因（抗截断判为策略提示帧嫌疑时为 policy_frame、续写轮从头重写时为 rewrite）
-func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decoder *FrameDecoder, err error, recordCause string) {
+func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decoder roundDecoder, err error, recordCause string) {
 	if trail == nil || tap == nil {
 		return
 	}
@@ -663,8 +672,9 @@ func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decod
 	if tap.wrapCallLength > 0 {
 		segment.call, segment.callLength = recordName(tap.wrapCall), tap.wrapCallLength
 	}
-	if decoder != nil && decoder.shape.seen() {
-		segment.shapeSeen, segment.shapeAnomalous, segment.shapeSummary = true, decoder.shape.anomalous(), decoder.shape.summary()
+	if decoder != nil && decoder.shapes().seen() {
+		shape := decoder.shapes()
+		segment.shapeSeen, segment.shapeAnomalous, segment.shapeSummary = true, shape.anomalous(), shape.summary()
 	}
 	if trail.antiTruncation() {
 		segment.sameClass = segment.sameCauseClass()

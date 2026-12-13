@@ -478,6 +478,20 @@ func decodeFinishReason(code int64) string {
 	}
 }
 
+// finishReasonCode 返回规范结束原因名对应的编号（decodeFinishReason 的反查；Build 通道的结束原因是 Gemini API 枚举名，与 Playground 的编号是同一个
+// 枚举），不认识的名称（解码器保留的未知名称等）为 -1
+func finishReasonCode(reason string) int64 {
+	if reason == "" {
+		return -1
+	}
+	for code := int64(0); code <= 22; code++ {
+		if name := decodeFinishReason(code); name == reason && !strings.HasPrefix(name, "provider_") {
+			return code
+		}
+	}
+	return -1
+}
+
 // End 校验流已经出现正常完成帧
 func (d *FrameDecoder) End() error {
 	if d.finished {

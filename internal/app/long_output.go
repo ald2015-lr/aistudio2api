@@ -16,9 +16,9 @@ import (
 // 前缀解析见 api/model_alias.go，方案见 docs/anti-truncation.md）。生成服务这一侧负责：
 //   - 开关与默认总上限（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS，可热更新）：关闭时 long-、full- 前缀照常解析，按普通请求处理（第 8 步之前
 //     full- 跟随 LONG_OUTPUT_ENABLED）；打开时给请求填上抗截断参数（第 8 步之前为常量，见 prepareAntiTruncation）；
-//   - 只在 Playground GenerateContent 续写：选号先在所有账号的 Playground 里选（PlaygroundFirst，没有可用的 Playground 账号时
-//     去掉再选，见 generateWithRetry），不拿来做 Build 试探；Interaction 模型与经 Build 发送的尝试按普通请求处理，各写一行说明；
-//     按模型目录建不出续写计划时同样写一行原因；
+//   - 在 Playground GenerateContent 与 Build 通道续写（第 4 步起 Build 也挂续写计划，各轮按 Gemini API 格式发送，见 aistudio/build.go）：
+//     选号先在所有账号的 Playground 里选（PlaygroundFirst，没有可用的 Playground 账号时去掉再选，见 generateWithRetry），不拿来做 Build 试探；
+//     经 Build 发送的尝试写一行说明（照常续写与抗截断）；Interaction 模型按普通请求处理，写一行说明；按模型目录建不出续写计划时同样写一行原因；
 //   - 期限：首事件前期限与首事件超时只管第一轮（收到首事件后就停了；full- 扣住期间首事件计时暂停，按上游活动判空闲）；long- 决定发下一轮时
 //     总时长上限从此刻重新计算、开始发送时再算一次（照上游每轮重新计时），但不超过续写的绝对总时长上限（总时长上限的 longOutputDurationFactor 倍，
 //     见 generate_context.go）；只带 full- 时不重新计算（整个请求以第一轮开始时算出的总时长上限为准，见 beginFullRound），两个前缀叠加时按 long-；
@@ -33,8 +33,9 @@ import (
 // 续写在同一个租约上进行：不换号、不重新排队（主用模型的排队预算只在第一轮选号时生效），租约在整段输出结束后才释放；
 // 用量账本、重复回复检测与降级判定只看合并后的一条事件流，各记一次
 
-// longOutputBuildNote 为 long-、full- 请求的尝试经 Build 通道发送时写的说明（%s 为前缀写法，见 antiTruncationPrefix）
-const longOutputBuildNote = "模型名带 %s 前缀，但本次经 Build 通道发送：自动续写只在 Playground 通道进行，按普通请求处理"
+// longOutputBuildNote 为 long-、full- 请求的尝试经 Build 通道发送时写的说明（%s 为前缀写法，见 antiTruncationPrefix）：第 4 步起 Build 上同样续写与
+// 抗截断，只说明这次走了哪个通道（选号先在所有账号的 Playground 里选，选不到才落到 Build）
+const longOutputBuildNote = "模型名带 %s 前缀，本次经 Build 通道发送：自动续写与抗截断照常进行（各轮按 Gemini API 格式发送）"
 
 // fullOutputStackedNote 为模型名同时带 long- 与 full- 时写的说明（docs/anti-truncation.md 3.2.2）
 const fullOutputStackedNote = "同时带 long- 与 full-：一次性交付，总时长按 long-"

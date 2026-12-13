@@ -313,15 +313,16 @@ type GenerateRequest struct {
 	// 没有追加时都为空，System 就是客户端的系统提示
 	clientSystem, toolHints string
 	// toolHint 为抗截断加在系统指令末尾的工具说明（docs/anti-truncation.md 3.14.1，见 tool_unavailable_hint.go）：只在抗截断范围内的
-	// 重新生成与救援轮由 Generate、续写循环逐次设置，第一轮与普通请求恒为空；Playground 编码时接在系统指令之后，不改 System 本身
+	// 重新生成与救援轮由 Generate、续写循环逐次设置，第一轮与普通请求恒为空；Playground 与 Build 编码时接在系统指令之后，不改 System 本身
 	// （请求标志、联网判断与之后各轮的请求都按客户端的系统指令）
 	toolHint string
-	// endMarker 为这次发送加了抗截断的结束标记（docs/anti-truncation.md 3.5，见 end_marker.go）：Playground 编码时在系统指令末尾追加标记规则
-	// （接在工具说明之前），续写提示后面接一句写完时单独一行写 [[END]]，续写循环按它给这一轮挂删标记的过滤器；历史补的标记已在 Contents 里。
-	// 只在范围内经 Playground 发送的请求由 Generate 设置，普通请求恒为假
+	// endMarker 为这次发送加了抗截断的结束标记（docs/anti-truncation.md 3.5，见 end_marker.go）：Playground 与 Build 编码时在系统指令末尾追加
+	// 标记规则（接在工具说明之前），续写提示后面接一句写完时单独一行写 [[END]]，续写循环按它给这一轮挂删标记的过滤器；历史补的标记已在 Contents 里。
+	// 只在范围内经 Playground 或 Build 发送的请求由 Generate 设置，普通请求恒为假
 	endMarker bool
 	// wrap 为这次发送用了 full- 的工具包裹（docs/anti-truncation.md 3.6，见 wrap.go）：Tools.Functions 末尾多了内部函数 final，System 末尾接了
-	// 交付规则，这里记着包裹之前客户端的系统提示与工具（降级时恢复）。只在范围内经 Playground 发送的 full- 请求由 Generate 设置，其他请求恒为 nil
+	// 交付规则，这里记着包裹之前客户端的系统提示与工具（降级时恢复）。只在范围内经 Playground 发送的 full- 请求由 Generate 设置（Build 上的包裹
+	// 第 4 步 at4b 再做），其他请求恒为 nil
 	wrap *wrapInjection
 	// toolContract 为 prepareToolRequest 得出、需要在事件流上核对的工具约束（不需要时为 nil），由 Client.Generate 核对（见 tool_guard.go）
 	toolContract *toolContract
@@ -329,12 +330,12 @@ type GenerateRequest struct {
 	// 上游拒绝时 Generate 改回补用户消息重发一次（见 prefill.go）
 	PrefillTail bool `json:"-"`
 	// LongOutput 为模型名带 long- 前缀（见 api 包 model_alias.go）且生成服务没有关闭自动续写（LONG_OUTPUT_ENABLED）：
-	// 经 Playground GenerateContent 发送时按自动续写生成（见 continuation.go）；Build 与 Interaction 通道按普通请求处理
+	// 经 Playground GenerateContent 与 Build 发送时按自动续写生成（见 continuation.go；第 4 步起 Build 也续写）；Interaction 通道按普通请求处理
 	LongOutput bool `json:"-"`
 	// FullOutput 为模型名带 full- 前缀（非流抗截断，见 api 包 model_alias.go）且生成服务没有关闭抗截断（第 8 步之前跟随 LONG_OUTPUT_ENABLED）：
-	// 经 Playground 发送时扣住整篇回复，写完或救不回时连同用量与结束事件一次交出（见 full_output.go），续写与救援照 long-（续写计划、
+	// 经 Playground 与 Build 发送时扣住整篇回复，写完或救不回时连同用量与结束事件一次交出（见 full_output.go），续写与救援照 long-（续写计划、
 	// 结束标记与判定表相同）；总时长不随续写重新计算、租约不标记 long-（只带 full- 时）。与 LongOutput 可以同时为真（两个前缀叠加：
-	// 交付按 full-，总时长与账号排空按 long-）。Build 与 Interaction 通道按普通请求处理
+	// 交付按 full-，总时长与账号排空按 long-）。Interaction 通道按普通请求处理
 	FullOutput bool `json:"-"`
 	// LongOutputDefaultTokens 为 long- 请求没有给出输出上限时、模型目录没有官网续写能力（能力码 91）的模型的输出总上限
 	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
@@ -546,9 +547,9 @@ type Event struct {
 	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
 	// 抗截断按明确拦截处理，不续写、不重新生成（docs/anti-truncation.md 3.4）
 	FinishUnreadable bool `json:"-"`
-	// CompletedTrailer 只出现在抗截断范围内的结束事件上：完成帧 stop 已经收到、回答已经完整，之后流尾又报错（按正常完成），或完成帧为
-	// 明确拦截等原因、按它如实结束之后流尾又报错（见 completed_trailer.go），为那个流尾错误（*CompletedTrailerError，Finish 为完成帧的
-	// 结束原因）。协议层照常按结束原因处理；生成服务据此写 WARN 与错误详情，照流内错误处理账号状态，这次结束不算模型资格验证成功
+	// CompletedTrailer 只出现在抗截断范围内的结束事件与经 Build 通道的结束事件上（Build 第 4 步起对所有请求，见 stream_break.go 的
+	// settleBuildStreamBreak）：完成帧 stop 已经收到、回答已经完整，之后流尾又报错（按正常完成），或完成帧为明确拦截等原因、按它如实结束之后
+	// 流尾又报错（见 completed_trailer.go），为那个流尾错误（*CompletedTrailerError，Finish 为完成帧的结束原因）。协议层照常按结束原因处理；生成服务据此写 WARN 与错误详情，照流内错误处理账号状态，这次结束不算模型资格验证成功
 	CompletedTrailer error `json:"-"`
 	// TrailingError 只出现在结束事件上：上游在已交给客户端的函数调用之后结束生成（流尾错误、流中断、拦截请求、内容策略类结束原因、
 	// long- 续写后续轮次失败），这一轮按 stop 正常结束，原错误或原因留在这里（见 trailing.go）。协议层照常按结束原因处理；生成服务据此

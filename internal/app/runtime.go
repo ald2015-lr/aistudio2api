@@ -5732,7 +5732,7 @@ func (service *trackedService) generateForModel(
 	noCandidateRechecked := false
 	// omniDiagnostic：Interaction 模型（gemini-omni）的请求，取得租约时写一行临时诊断（见 omniSelectionNote），文字与带图请求都写
 	omniDiagnostic := interactionModel || inlineCount == 0 && service.pool.InteractionModel(modelID)
-	// longBuildNoted：long- 请求的某次尝试经 Build 通道发送（不续写）的说明已写过，换号后再经 Build 时不重复写；
+	// longBuildNoted：long-、full- 请求的某次尝试经 Build 通道发送的说明已写过，换号后再经 Build 时不重复写；
 	// longNotes 为 long- 请求在各次尝试之间共用的日志去重（不续写的原因一个请求最多写一次，见 long_output.go）
 	longBuildNoted := false
 	longNotes := &longOutputNotes{}
@@ -5905,9 +5905,9 @@ func (service *trackedService) generateForModel(
 		if preferPlaygroundAfterBuild && !selection.BuildOnly && !selection.PlaygroundOnly {
 			selection.PreferPlayground = true
 		}
-		// long-、full- 自动续写与一次性交付只在 Playground 进行：先在所有账号的 Playground 里选号（PlaygroundFirst），某个账号的 Playground 冷却时
-		// 取其他账号的 Playground，不落到这个账号的 Build；没有可用的 Playground 账号时下面去掉 PlaygroundFirst 再选（Build 按普通请求处理），
-		// 那时每个账号仍先 Playground（PreferPlayground，只调整顺序）
+		// long-、full- 自动续写与一次性交付先在所有账号的 Playground 里选号（PlaygroundFirst），某个账号的 Playground 冷却时取其他账号的 Playground，
+		// 不落到这个账号的 Build；没有可用的 Playground 账号时下面去掉 PlaygroundFirst 再选（第 4 步起 Build 上同样续写与抗截断，各轮按 Gemini API
+		// 格式发送），那时每个账号仍先 Playground（PreferPlayground，只调整顺序）
 		if (request.LongOutput || request.FullOutput) && !selection.BuildOnly && !selection.PlaygroundOnly {
 			selection.PlaygroundFirst, selection.PreferPlayground = true, true
 		}
@@ -6118,7 +6118,7 @@ func (service *trackedService) generateForModel(
 		if acquireErr != nil && selection.PlaygroundFirst && requestCtx.Err() == nil &&
 			(playgroundUnavailable(acquireErr) || noWarmWorker(acquireErr) || (probe != nil && quotaProbeDenied(acquireErr))) {
 			// 没有可用的 Playground 账号（不支持该模型或全部冷却）：退回其他通道（降级判定在 Build 通道按估算 + CountTokens 判定，
-			// long- 请求在 Build 上按普通请求处理、不续写）。只用已启动 Worker 的选号在 Playground 上没有热 Worker 时同样退回：
+			// long-、full- 请求在 Build 上同样续写与抗截断）。只用已启动 Worker 的选号在 Playground 上没有热 Worker 时同样退回：
 			// 已启动的账号可能还能走 Build。额度试探不让 Playground 上的冷启动（试探进行中或暂停中）时同样退回：Build 上空闲的热 Worker
 			// 照常服务，不受影响
 			trace.Note("Playground 优先（降级判定或 long- 自动续写）：Playground 通道没有可用账号（" + acquireErr.Error() + "），改为不限通道选号")
@@ -6356,8 +6356,8 @@ func (service *trackedService) generateForModel(
 			longBuildNoted = true
 			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", fmt.Sprintf(longOutputBuildNote, antiTruncationPrefix(request)))
 		}
-		if request.LongOutput && lease.Channel() != aistudio.ChannelBuild {
-			// 可能自动续写的租约：续写每轮重新计算总时长上限，可以远超普通请求的 1 小时，租约释放前该账号的排空超时与
+		if request.LongOutput {
+			// 可能自动续写的租约（第 4 步起 Build 上同样续写）：续写每轮重新计算总时长上限，可以远超普通请求的 1 小时，租约释放前该账号的排空超时与
 			// 后台关闭失败 Worker 的等待上限按续写的绝对总时长上限计算（见 drainTimeoutFor）。只带 full- 的请求不标记（总时长不重新计算，
 			// 排空超时保持普通请求的上限）；叠加 long- 时按 long-
 			lease.MarkLongOutput()

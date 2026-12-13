@@ -17,7 +17,7 @@ import (
 // 只看到普通文字；more=true 而上游已正常结束就是“看似写完、其实没写完”，直接续写，不用核对。包裹时不加结束标记 [[END]]，more 就是结束记号。
 //
 // 适用条件（wrapEligible，3.6.2 的 11 条）：带 full-、包裹开着（第 8 步之前恒开，内部参数 AntiTruncationOptions.WrapDisabled 可关）、本次经
-// Playground 发送（经 Build 时第 4 步之前不包裹）、模型目录有 function_declarations 能力且建得起续写计划、客户端没有函数声明且 tool_choice 不是
+// Playground 发送（经 Build 时不包裹，Build 上的包裹 ANY + ["final"] 在第 4 步 at4b 再做；at4a 起 Build 上的 full- 改用结束标记）、模型目录有 function_declarations 能力且建得起续写计划、客户端没有函数声明且 tool_choice 不是
 // none、没有 Google 内置工具、不是结构化输出、纯文本、历史里没有函数调用或函数结果、历史不以模型轮结尾、不是官网续写计划、本请求还没有降级。
 // 不满足时照常加结束标记（第一层）并写一次 `工具包裹 | 不包裹：<原因>`，满足时写 `工具包裹 | 已启用 | 声明=final`。
 //
@@ -216,7 +216,7 @@ func wrapEligible(
 	case degraded:
 		return "本请求已降级为不包裹", true
 	case build:
-		// 第 4 步给 Build 加包裹（ANY + ["final"]）之前，Build 上不包裹
+		// 第 4 步 at4b 给 Build 加包裹（ANY + ["final"]）之前，Build 上不包裹：at4a 起 Build 已挂续写计划，full- 改用结束标记
 		return "本次经 Build 通道发送", true
 	case interaction:
 		return "模型经 Interaction 通道生成", true

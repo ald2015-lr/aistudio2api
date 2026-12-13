@@ -692,7 +692,7 @@ func runFullChannelRequest(t *testing.T, service *trackedService, recorder *chan
 }
 
 // TestFullOutputChannelSelection full- 请求与 long- 一样先在所有账号的 Playground 里选号（PlaygroundFirst），所有 Playground 都不可用时才退回
-// Build（第 4 步之前按普通请求处理，写一行写明 full- 的说明）；Build 生成暂停期间也不拿来做 Build 试探
+// Build（第 4 步起 Build 上同样扣住、续写与抗截断，写一行写明 full- 的说明）；Build 生成暂停期间也不拿来做 Build 试探
 func TestFullOutputChannelSelection(t *testing.T) {
 	const accountA, accountB = "full-a@example.com", "full-b@example.com"
 	service, pool, recorder := longChannelService(t, accountA, accountB)
@@ -712,7 +712,7 @@ func TestFullOutputChannelSelection(t *testing.T) {
 	}
 	cool(accountB)
 	calls := runFullChannelRequest(t, service, recorder, "req-full-fallback")
-	note := "模型名带 full- 前缀，但本次经 Build 通道发送：自动续写只在 Playground 通道进行，按普通请求处理"
+	note := fmt.Sprintf(longOutputBuildNote, "full-")
 	if len(calls) != 1 || !strings.HasSuffix(calls[0], "/build") || !progressLogged(service, note) {
 		t.Fatalf("尝试 = %v，期望所有 Playground 都冷却时退回 Build 并写一行说明: %v", calls, serviceLogMessages(service.requests))
 	}

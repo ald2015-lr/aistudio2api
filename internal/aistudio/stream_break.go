@@ -27,6 +27,12 @@ import (
 // “函数调用之后上游结束生成”、用量账本的 error 为空、按模型资格验证成功计），内容拦截类完成帧之后断流的 ContentPolicyFinishError
 // 不带 Cause；交给客户端的内容与原先相同。trailingAfterCall 只管还没有完成帧时的断流与流尾错误。
 //
+// Build 通道（ProxyStreamedCall、ProxyUnaryCall，第 4 步起）对所有请求同样按正常完成，但只认完成 chunk 的结束原因为 stop、之后没有再交出内容：
+// 两块之间、响应列表结尾之前、下一块或流尾读到一半读流出错或提前结束，单次调用读响应体出错而已读到完整响应，见 BuildStreamDecoder.breakAfterStop
+// 与 settleBuildStreamBreak（WARN 照这里的写法，方法为 ProxyStreamedCall 或 ProxyUnaryCall，情形为“完成帧之后”）。long-、full- 的续写循环里与
+// Playground 相同：完成 chunk 已经收到（不论结束原因，读不出的除外）、之后在两个值之间读流出错或提前结束，单次调用读完完整的响应之后读响应体出错，
+// 都按这一轮正常完成（见 buildRoundDecoder.decodeRound 与 unaryReadFailure）。
+//
 // 不放宽：没有完成帧时照旧报错；流尾状态里明确的上游错误照旧返回；JSON 语法错误、形状不符照旧报错；读到一半的值（帧或流尾只收到一部分）
 // 照旧报错；完成帧之后又交出了内容（帧里有正文、工具调用、来源等事件）的不按完成处理（那时回答还没有完整）。本服务自己结束了请求
 // （ctx 已取消或到期）时交回原错误，按请求结束的原因记录，不写这一行
@@ -107,6 +113,30 @@ func settleStreamBreak(ctx context.Context, brk *streamBreak, round int) error {
 		return nil
 	}
 	ReportRequestNote(ctx, brk.note(round))
+	return nil
+}
+
+// settleBuildStreamBreak 为 Build 版的 settleStreamBreak：没有续写计划的 Build 请求（ProxyStreamedCall、ProxyUnaryCall）解码按正常结束返回之后调用
+// （续写循环里的各轮另由 decodeRounds 处理，与 Playground 相同）。Build 原先在完成 chunk 之后读流出错、断开或流尾报错时整个回答作废（已交出内容的
+// 请求对外是流内错误，还没交出的按“流中断”同账号重发），对所有经 Build 的请求改为（只认完成 chunk 的结束原因为 stop、之后没有再交出内容，见
+// BuildStreamDecoder.stopCompleted）：
+//   - 读流中断（两块之间、响应列表结尾之前、流尾读到一半，单次调用读响应体出错而已读到完整响应）：照 settleStreamBreak 按正常完成，WARN 暂存在
+//     Generate 的 streamBreakNotes 上、请求按正常完成结束时写出；本服务自己结束了请求时交回原错误；
+//   - 流尾报错（判定表第 15 行）：complete 为回答确实已经交出（这次发送已向下游交出过事件，并且有可见正文、函数调用或媒体）时交回
+//     *CompletedTrailerError，由 Generate 挂到结束事件上按正常完成（生成服务写 WARN、照流内错误处理账号状态，429 照常写冷却，不续写）；否则
+//     （空回复、只有思考、还没向下游交出内容）交回流尾的原错误，照原来的规则重新生成、换号或冷却。
+//
+// 两种情形都没有时返回 nil，与原来逐字节、逐事件相同
+func settleBuildStreamBreak(ctx context.Context, decoder *BuildStreamDecoder, complete bool) error {
+	if err := settleStreamBreak(ctx, decoder.streamBreak, 0); err != nil {
+		return err
+	}
+	if trailer := decoder.trailerAfterStop; trailer != nil {
+		if complete {
+			return trailer
+		}
+		return trailer.Err
+	}
 	return nil
 }
 

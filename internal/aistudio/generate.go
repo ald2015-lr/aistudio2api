@@ -65,7 +65,7 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	wire[3] = config
 	system := request.System
 	if request.endMarker {
-		// 抗截断的结束标记规则（只在范围内经 Playground 发送的请求有，见 end_marker.go）：系统指令末尾另起一段，在工具说明之前
+		// 抗截断的结束标记规则（只在范围内的请求有，见 end_marker.go；Build 编码同样拼接）：系统指令末尾另起一段，在工具说明之前
 		system = joinEndMarker(system)
 	}
 	if request.toolHint != "" {
@@ -727,14 +727,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// sameCause 为请求的同因护栏状态（换号的各次尝试与改用其他模型共用，见 same_cause.go）：交出前的工具说明、交出前是否已因
 	// MALFORMED_RESPONSE 重新生成过（判定表第 7a 行）、续写循环的同因计数、核对轮次数与每请求一行的日志都记在它上面
 	sameCause := sameCauseGuardFrom(ctx)
-	// plan 为 long-、full- 请求的续写计划（只在经 Playground 发送时建，按第一次发送的线格式请求算一次，重新生成与改回补用户消息的重发复用，见
-	// newContinuationPlan）：建出计划即在抗截断范围内；建不出时与普通请求完全相同，并报告一次原因。在结束标记注入之前算：只有建出允许续写的
-	// 模拟续写计划（续写循环里才有删标记的过滤器）时才加标记（docs/anti-truncation.md 3.5.1）
+	// plan 为 long-、full- 请求的续写计划（经 Playground 与 Build 发送时建，第 4 步起 Build 也建；按第一次发送的线格式请求算一次，重新生成与
+	// 改回补用户消息的重发复用，见 newContinuationPlanFor）：建出计划即在抗截断范围内；建不出时与普通请求完全相同，并报告一次原因。在结束标记
+	// 注入之前算：只有建出允许续写的模拟续写计划（续写循环里才有删标记的过滤器）时才加标记（docs/anti-truncation.md 3.5.1）。Build 不建官网续写计划
 	var plan *longOutputPlan
 	planSkip := ""
-	if !build && !interaction && (request.LongOutput || request.FullOutput) {
+	if !interaction && (request.LongOutput || request.FullOutput) {
 		_, planInput := playgroundWireRequest(request, entry)
-		if plan, planSkip = newContinuationPlan(planInput, entry.defaults, entry.model.ID); plan == nil {
+		if plan, planSkip = newContinuationPlanFor(planInput, entry.defaults, entry.model.ID, channel); plan == nil {
 			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: planSkip})
 		}
 	}
@@ -742,7 +742,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 重新生成与改回补用户消息经 rebuild 照原样重建、不重复叠加；不能包裹的 full- 照常加结束标记
 	request = applyWrapDecision(ctx, request, entry, plan, planSkip, build, interaction, sameCause)
 	// 结束标记（第二层，见 end_marker.go）：在这里加，重新生成、改回补用户消息与续写各轮都带着同样的注入，reportSentInput 按注入后的内容校准
-	request = applyEndMarker(ctx, request, plan, planSkip, build, interaction, sameCause)
+	request = applyEndMarker(ctx, request, plan, planSkip, interaction, sameCause)
 	reportSentInput(ctx, channel, request)
 	// contract 为需要在事件流上核对的工具约束（见 prepareToolRequest）：Interaction 与 Build 通道照旧经 forward 核对；
 	// Playground 通道在下面的解码循环里核对，必须调用时扣住事件，违约且还没交出事件时同账号重新生成（见 tool_guard.go）
@@ -763,9 +763,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if !build {
 		guard = newToolGuard(contract)
 	}
-	// hold 为 full- 请求的扣住缓冲（一次性交付，见 full_output.go）：经 Playground 发送时内容事件全部扣住，写完或救不回时连同用量与结束事件
-	// 一次放出；与工具约束的扣住叠加时都放行才放出（先过 guard.admit）。不是 full- 或经 Build 发送时为 nil
-	hold := newFullHold(request, build)
+	// hold 为 full- 请求的扣住缓冲（一次性交付，见 full_output.go）：经 Playground 与 Build 发送时内容事件全部扣住，写完或救不回时连同用量与结束
+	// 事件一次放出；与工具约束的扣住叠加时都放行才放出（先过 guard.admit，Build 没有 guard）。不是 full- 时为 nil
+	hold := newFullHold(request)
 	// failureError 为救不回时按失败方式 error 丢掉已写内容、返回 *AntiTruncationFailedError（第 8 步之前只作内部参数，默认 partial）
 	failureError := request.AntiTruncation != nil && request.AntiTruncation.FailureError
 	// breaks 暂存当前这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go 的 streamBreakNotes）：重新生成时清空，
@@ -802,7 +802,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	ctx = contextWithGenerationTrail(ctx, trail)
 	sendRequest := func(sendCtx context.Context) (*RPCResponse, func(io.Reader, func(Event) error) error, error) {
 		if build {
-			return c.sendBuild(sendCtx, wireRequest, entry)
+			return c.sendBuild(sendCtx, wireRequest, entry, ctx, rounds, plan)
 		}
 		return c.sendPlayground(sendCtx, wireRequest, entry, ctx, rounds, plan)
 	}
@@ -1232,6 +1232,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			_ = send(Event{Kind: EventFinish, FinishReason: "stop_sequence", StopSequence: matchedStopSequence})
 			return
 		}
+		if build && plan == nil {
+			// Build 通道没有续写计划的请求：完成 chunk stop 之后流尾报错、回答已经交出（判定表第 15 行，见 settleBuildStreamBreak）时按正常完成，
+			// 流尾错误挂在结束事件上（生成服务写 WARN、照流内错误处理账号状态）
+			var completed *CompletedTrailerError
+			if errors.As(err, &completed) && finish != nil {
+				finish.CompletedTrailer, err = completed, nil
+			}
+		}
 		if closeErr := response.Body.Close(); err == nil {
 			err = closeErr
 		}
@@ -1363,9 +1371,8 @@ func (c *Client) sendPlayground(
 		response.Body = newOnceCloseBody(response.Body)
 		first := response.Body
 		return response, func(source io.Reader, emit func(Event) error) error {
-			return c.decodeRounds(
-				longCtx, plan, request, entry.defaults, runtime, source, first, restoreFunctionNames(functions, emit), rounds, sendStarted,
-			)
+			wire := &playgroundRoundWire{client: c, defaults: entry.defaults, runtime: runtime}
+			return c.decodeRounds(longCtx, plan, request, wire, source, first, restoreFunctionNames(functions, emit), rounds, sendStarted)
 		}, nil
 	}
 	decoder := NewFrameDecoder()

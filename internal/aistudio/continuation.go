@@ -15,11 +15,13 @@ import (
 // 模型名带 long- 前缀的请求的自动续写与抗截断（long- 前缀的解析见 api 包 model_alias.go，开关与默认总上限见 LONG_OUTPUT_*；
 // 抗截断的判定见 rescue.go 与 docs/anti-truncation.md）。
 //
-// 只在 Playground GenerateContent 通道进行（Build 与 Interaction 通道按普通请求处理），整个过程在同一个租约（同一账号、同一 Worker）上完成，
-// 不换号；每一轮都是一次新的 GenerateContent，经 doProtected 照常取新的 WAA proof、计入每账号每分钟上限，发送前遵守号池的准入
+// 在 Playground GenerateContent 与 Build（Gemini API 经代理，第 4 步起，各轮按 Gemini API 格式编码，见 build.go 的 buildRoundWire）通道进行
+// （Interaction 通道按普通请求处理），整个过程在同一个租约（同一账号、同一 Worker）上完成，不换号；每一轮都是一次新的生成请求，经 doProtected
+// （Build 为 DoProtected）照常取新的 WAA proof、计入每账号每分钟上限，发送前遵守号池的准入
 // （每分钟窗口含其他租约的预占、出口令牌桶、账号短冷却，与重新生成共用同一套准入，见 resend_admission.go）。续写计划按模型能力与请求三选一：
 //
-//   - 官网续写：模型目录有能力码 91（output_continuation，如 gemini-4-argon）且总上限超过 32768 时照官网发送：generation config field 46 为 1、
+//   - 官网续写（只在 Playground：Build 的编码没有这两个字段，经 Build 发送时按模拟续写，见 newContinuationPlanFor）：模型目录有能力码 91
+//     （output_continuation，如 gemini-4-argon）且总上限超过 32768 时照官网发送：generation config field 46 为 1、
 //     根 field 11 省略，第 N 轮（从 0 计）的输出上限为 min(总上限, (N+1)×32768)；上游以终止原因 22 结束，或以 max_tokens 结束且同一帧带续写
 //     token（候选 field 9）而本轮上限低于总上限时，下一轮复制原请求、根 field 17 写入最近的续写 token。中途断开等需要救援的情形第 6 步之前
 //     不改用模拟续写，交出已写内容、按 max_tokens 结束（判定表第 22 行）；
@@ -239,6 +241,15 @@ type longOutputPlan struct {
 // 建“只救援”的计划。不延长的计划第一轮请求不改，总上限取第一轮实际发送的上限（客户端上限套用 MIN_OUTPUT_TOKENS 下限、不超过单轮上限；
 // 客户端没给时为单轮上限）
 func newContinuationPlan(request GenerateRequest, defaults GenerationDefaults, modelID string) (*longOutputPlan, string) {
+	return newContinuationPlanFor(request, defaults, modelID, ChannelPlayground)
+}
+
+// newContinuationPlanFor 按发送通道生成续写计划（见 newContinuationPlan）：经 Build 发送时不建官网续写计划（Build 的 Gemini API 编码没有官网续写的
+// field 46 与续写 token，能力码 91 的模型按模拟续写），原生预填充的拒绝记忆按“模型 + 通道”
+func newContinuationPlanFor(request GenerateRequest, defaults GenerationDefaults, modelID string, channel Channel) (*longOutputPlan, string) {
+	if channel == ChannelBuild {
+		defaults.ContinuedOutputTokens = 0
+	}
 	if !request.LongOutput && !request.FullOutput {
 		return nil, ""
 	}
@@ -281,8 +292,8 @@ func newContinuationPlan(request GenerateRequest, defaults GenerationDefaults, m
 	if clientLimit {
 		first = min(*config.MaxOutputTokens, defaults.MaxOutputTokens)
 	}
-	// 原样以模型轮结尾与客户端预填充共用名单与拒绝记忆（prefill.go）：近期在 Playground 被拒过的模型直接补用户消息
-	prefill := NativePrefillModel(modelID) && !prefillRecentlyRejected(ChannelPlayground, modelID, time.Now())
+	// 原样以模型轮结尾与客户端预填充共用名单与拒绝记忆（prefill.go）：近期在这个通道被拒过的模型直接补用户消息
+	prefill := NativePrefillModel(modelID) && !prefillRecentlyRejected(channel, modelID, time.Now())
 	plan := &longOutputPlan{model: modelID, full: request.FullOutput, total: first, roundLimit: defaults.MaxOutputTokens, prefill: prefill}
 	if structured {
 		plan.structured = true
@@ -643,15 +654,116 @@ func (rounds *longOutputRounds) mayRegenerate(finish *Event, parts generatedOutp
 	return regenerableFinish(finish.FinishReason) || rounds.antiTruncation && outputRegeneration(finish, &parts) != regenerateNone
 }
 
+// roundWire 为续写循环各轮的编码、发送与解码方式：Playground 为 GenerateContent 帧（playgroundRoundWire），Build 为 Gemini API 经代理
+// （buildRoundWire，见 build.go）。判定表、护栏、接缝、结束标记与工具说明都在续写循环里，两个通道共用
+type roundWire interface {
+	// channel 返回发送通道（原生预填充的拒绝记忆按“模型 + 通道”）
+	channel() Channel
+	// send 编码并发送续写的下一轮（同一租约）
+	send(ctx context.Context, request GenerateRequest) (*RPCResponse, error)
+	// newDecoder 返回一轮的解码器（各轮共用本请求的解码容错记录）
+	newDecoder(ctx context.Context, setup roundSetup) roundDecoder
+}
+
+// roundSetup 为一轮解码的设置：official 为按官网续写编码（continueAtMaxTokens 为本轮的累计上限低于总上限），wrapCalls 为这一轮发出的请求用了
+// 工具包裹（带 final 调用的帧也记形态）。Build 没有官网续写
+type roundSetup struct {
+	official, continueAtMaxTokens, wrapCalls bool
+}
+
+// roundFinishState 为一轮完成帧的结束状态
+type roundFinishState struct {
+	// code 为完成帧的结束原因编号（中断记录写编号，见 generationCause；没有编号时为 -1），padded 为由 flushPendingFinish 补出的 unspecified
+	code   int64
+	padded bool
+	// continuationRequired 为官网续写要求下一轮（终止原因 22 或带续写 token 的 max_tokens），token 为下一轮的续写 token
+	continuationRequired bool
+	token                string
+	// unreadable 为这一轮只出现过读不出的结束原因、因出错没有补成 unspecified（按明确拦截处理，判定表第 16 行），unreadableMessage 为那一帧的结束说明
+	unreadable        bool
+	unreadableMessage string
+}
+
+// roundDecoder 为续写循环里一轮的解码（Playground 为 FrameDecoder，Build 为 BuildStreamDecoder）：续写循环与中断记录只经它读这一轮的状态
+type roundDecoder interface {
+	// decodeRound 解码这一轮的响应（含流尾状态），事件依次交给 emit。回答已经完整之后的读流中断与完成帧 stop 之后的流尾错误记在解码器上
+	// （pendingBreak、stopTrailer），返回 nil
+	decodeRound(source io.Reader, emit func(Event) error) error
+	// End 校验这一轮出现了完成帧
+	End() error
+	// stopCompleted 判断这一轮已经以 stop 完成、之后没有再交出内容
+	stopCompleted() bool
+	// noteCompletedBreak 记下完成帧 stop 之后读流出错（读到一半的值，不是上游的流尾状态）按正常完成
+	noteCompletedBreak(err error)
+	// pendingBreak 返回按正常完成处理的读流中断（没有时为 nil）；stopTrailer 返回完成帧 stop 之后的流尾错误（没有时为 nil）
+	pendingBreak() *streamBreak
+	stopTrailer() *CompletedTrailerError
+	// shapes 返回这一轮带内容的帧的形态（判定表第 21 行，见 frame_shape.go）
+	shapes() *frameShapeTracker
+	// retainedUsage 返回解码器里留着的用量（官网续写转入下一轮的这一轮不发用量事件；断流的这一轮为最近一帧的用量）
+	retainedUsage() *Usage
+	// finishState 返回这一轮完成帧的结束状态
+	finishState() roundFinishState
+}
+
+// playgroundRoundWire 为 Playground 通道续写各轮的编码、发送与解码（GenerateContent 帧）
+type playgroundRoundWire struct {
+	client   *Client
+	defaults GenerationDefaults
+	runtime  RequestContext
+}
+
+func (wire *playgroundRoundWire) channel() Channel {
+	return ChannelPlayground
+}
+
+func (wire *playgroundRoundWire) send(ctx context.Context, request GenerateRequest) (*RPCResponse, error) {
+	return wire.client.sendLongRound(ctx, request, wire.defaults, wire.runtime)
+}
+
+func (wire *playgroundRoundWire) newDecoder(ctx context.Context, setup roundSetup) roundDecoder {
+	decoder := NewFrameDecoder()
+	// 各轮共用本请求的解码容错记录：同一种容错整个请求只写一行
+	decoder.tolerance = decodeToleranceFrom(ctx)
+	// 抗截断范围内：完成帧 stop 之后的流尾错误按回答已完整处理（判定表第 15 行，见 completed_trailer.go）
+	decoder.acceptCompletedTrailer = true
+	decoder.continuable, decoder.continueAtMaxTokens = setup.official, setup.official && setup.continueAtMaxTokens
+	decoder.wrapCalls = setup.wrapCalls
+	return decoder
+}
+
+func (d *FrameDecoder) decodeRound(source io.Reader, emit func(Event) error) error {
+	return DecodeGenerateStream(source, d, emit)
+}
+
+func (d *FrameDecoder) noteCompletedBreak(err error) {
+	d.streamBreak = newStreamBreak(gcMethod, "完成帧之后", err)
+}
+
+func (d *FrameDecoder) pendingBreak() *streamBreak { return d.streamBreak }
+
+func (d *FrameDecoder) stopTrailer() *CompletedTrailerError { return d.trailerAfterStop }
+
+func (d *FrameDecoder) shapes() *frameShapeTracker { return &d.shape }
+
+func (d *FrameDecoder) retainedUsage() *Usage { return d.usage }
+
+func (d *FrameDecoder) finishState() roundFinishState {
+	return roundFinishState{
+		code: d.finishCode, padded: d.finishPadded, continuationRequired: d.continuationRequired, token: d.continuation,
+		unreadable: d.pendingFinish && !d.finished, unreadableMessage: d.pendingFinishMessage,
+	}
+}
+
 // errSeamRewrite 为续写轮开头与本条回复的开头相同（从头重写，见 seam.go 的规则 4）：丢弃这一轮，停止续写
 var errSeamRewrite = errors.New("续写轮从头重写")
 
 // decodeRounds 解码 long- 请求的第一轮并按计划续写与救援（见文件开头说明与 rescue.go），各轮输出依次交给 emit；用量与结束事件只在最后发出一次。
-// ctx 为 Generate 的原始上下文（续写的后续轮次在它上面发送，不用重发的上下文，见文件开头说明），rounds 为本次 Generate 的续写记录；
-// first 为第一轮的响应体（source 读的就是它，Generate 持有，可以为 nil；sendPlayground 已换成只关一次的包装，见 onceCloseBody）：
-// 发送第二轮之前先关闭它（见 closePrevious），第一轮被生成服务结束时也关闭它
+// ctx 为 Generate 的原始上下文（续写的后续轮次在它上面发送，不用重发的上下文，见文件开头说明），rounds 为本次 Generate 的续写记录；wire 为发送
+// 通道的编码、发送与解码方式（Playground 或 Build，见 roundWire）；first 为第一轮的响应体（source 读的就是它，Generate 持有，可以为 nil；
+// sendPlayground、sendBuild 已换成只关一次的包装，见 onceCloseBody）：发送第二轮之前先关闭它（见 closePrevious），第一轮被生成服务结束时也关闭它
 func (c *Client) decodeRounds(
-	ctx context.Context, plan *longOutputPlan, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext,
+	ctx context.Context, plan *longOutputPlan, request GenerateRequest, wire roundWire,
 	source io.Reader, first io.Closer, emit func(Event) error, rounds *longOutputRounds, firstSent time.Time,
 ) error {
 	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：每一轮解码结束时记一段；roundSent 为当前这一轮的发送时刻
@@ -726,10 +838,10 @@ func (c *Client) decodeRounds(
 		return err
 	}
 	// mergeRound 把一轮的用量并入合并用量与累计输出，返回这一轮的用量
-	mergeRound := func(state *longRound, decoder *FrameDecoder, first bool) Usage {
-		if state.usage == nil && decoder.usage != nil {
+	mergeRound := func(state *longRound, decoder roundDecoder, first bool) Usage {
+		if retained := decoder.retainedUsage(); state.usage == nil && retained != nil {
 			// 官网续写转入下一轮的这一轮不发用量事件，用量留在解码器里
-			usage := *decoder.usage
+			usage := *retained
 			state.usage = &usage
 		}
 		usage := state.usageOrEstimate(request, first)
@@ -771,15 +883,15 @@ func (c *Client) decodeRounds(
 		default:
 			sentRequest = plan.roundRequest(request, history.snapshot(), next)
 		}
-		return c.sendLongRound(roundCtx, sentRequest, defaults, runtime)
+		return wire.send(roundCtx, sentRequest)
 	}
 	// prefillRejected 处理模拟续写的这一轮原样以模型轮结尾被上游拒绝（发送时的 HTTP 400 或流尾 400，判断与客户端预填充相同，见 prefill.go）：
 	// 记住这个模型与通道，之后各轮与之后的请求直接补用户消息；在这一轮内改为补用户消息重发（不换号，重发前照样重新预占、等号池准入，
 	// 被拒的那次已经计入账号每分钟窗口）。返回重发的响应
 	prefillRejected := func(round int, cause error, next nextRound) (*RPCResponse, error) {
 		plan.prefill = false
-		rememberPrefillRejected(ChannelPlayground, plan.model, time.Now())
-		ReportRequestNote(ctx, fmt.Sprintf("自动续写第 %d 轮：", round)+prefillFallbackNote(plan.model, ChannelPlayground, cause))
+		rememberPrefillRejected(wire.channel(), plan.model, time.Now())
+		ReportRequestNote(ctx, fmt.Sprintf("自动续写第 %d 轮：", round)+prefillFallbackNote(plan.model, wire.channel(), cause))
 		return sendRound(round, next)
 	}
 	// attach 把续写一轮的响应接上（上一轮的响应体已在发送这一轮之前关闭，见 closePrevious）：取消这一轮时关闭它的响应体，
@@ -815,19 +927,15 @@ func (c *Client) decodeRounds(
 			}
 		}
 		resent = false
-		decoder := NewFrameDecoder()
-		// 各轮共用本请求的解码容错记录：同一种容错整个请求只写一行
-		decoder.tolerance = decodeToleranceFrom(ctx)
-		// 抗截断范围内：完成帧 stop 之后的流尾错误按回答已完整处理（判定表第 15 行，见 completed_trailer.go）
-		decoder.acceptCompletedTrailer = true
-		if plan.official {
-			decoder.continuable = true
-			decoder.continueAtMaxTokens = int64(round+1)*continuationRoundTokens < plan.total
+		// 解码器各轮共用本请求的解码容错记录（同一种容错整个请求只写一行）；Playground 的完成帧 stop 之后的流尾错误按回答已完整处理（判定表
+		// 第 15 行，见 completed_trailer.go），Build 的解码器一律记下
+		setup := roundSetup{
+			official: plan.official, continueAtMaxTokens: int64(round+1)*continuationRoundTokens < plan.total, wrapCalls: sentRequest.wrap != nil,
 		}
+		decoder := wire.newDecoder(ctx, setup)
 		followUp := !plan.official && round > 0
 		// wrapRound 为这一轮的包裹状态（这一轮发出的请求用了包裹时拆包；降级之后的各轮只把函数调用按幽灵调用拦下，见 wrap.go），没有包裹时为 nil
 		wrapRound := wrap.begin(round, sentRequest.wrap != nil)
-		decoder.wrapCalls = sentRequest.wrap != nil
 		var seam *seamGuard
 		// roundBase 为之前各轮放行的正文字节数（模拟续写的后续轮次据此换算搜索来源里正文片段的位置）
 		roundBase := text.Len()
@@ -997,14 +1105,14 @@ func (c *Client) decodeRounds(
 				}
 				return filtered(event)
 			}
-			// 流尾 google.rpc 状态在这一轮的帧之后、续写判断之前（DecodeGenerateStream 内）处理
-			decodeErr = DecodeGenerateStream(source, decoder, forward)
+			// 流尾 google.rpc 状态在这一轮的帧之后、续写判断之前（DecodeGenerateStream、DecodeBuildStream 内）处理
+			decodeErr = decoder.decodeRound(source, forward)
 			var rpcErr *RPCError
 			if decodeErr != nil && !emitFailed && !errors.Is(decodeErr, errSeamRewrite) && !errors.As(decodeErr, &rpcErr) &&
 				decoder.stopCompleted() && state.finish != nil {
 				// 完成帧 stop 已经收到、之后没有再输出，之后读流出错落在一个值的中间（流尾读到一半等，不是上游的流尾状态）：回答已经完整，
 				// 与两个值之间读流中断一样按这一轮正常结束（见 stream_break.go，下面经 settleStreamBreak 写 WARN），不当成断流续写
-				decoder.streamBreak = newStreamBreak(gcMethod, "完成帧之后", decodeErr)
+				decoder.noteCompletedBreak(decodeErr)
 				decodeErr = nil
 			}
 			// finishRound 在这一轮结束时先处理接缝扣住的开头（短的一轮到这里才比对），再放行结束标记扣住的正文与思考（结尾的标记删掉，
@@ -1012,7 +1120,7 @@ func (c *Client) decodeRounds(
 			// 下一轮的模型轮
 			finishRound := func() error {
 				// 包裹轮的普通正文缓冲：策略提示帧嫌疑那一帧的正文不算正文，其余有有效 final 就丢掉，没有就是本轮输出（绕过），见 wrap.go
-				if err := wrapRound.end(decoder.shape.anomalousPlainBytes(), deliver); err != nil {
+				if err := wrapRound.end(decoder.shapes().anomalousPlainBytes(), deliver); err != nil {
 					return err
 				}
 				if err := releaseSeam(); err != nil || marker == nil {
@@ -1022,8 +1130,8 @@ func (c *Client) decodeRounds(
 			}
 			if decodeErr == nil {
 				decodeErr = finishRound()
-				if errors.Is(decodeErr, errSeamRewrite) && decoder.trailerAfterStop != nil {
-					rewriteCause = decoder.trailerAfterStop.Err
+				if trailer := decoder.stopTrailer(); errors.Is(decodeErr, errSeamRewrite) && trailer != nil {
+					rewriteCause = trailer.Err
 				}
 			} else if !emitFailed && !errors.Is(decodeErr, errSeamRewrite) {
 				// 输出中途失败：先交出扣住待比对接缝的正文（属于已写内容，体面结束或断点续写都接在它后面）
@@ -1042,16 +1150,16 @@ func (c *Client) decodeRounds(
 				// 这一轮的回答已经完整之后才读流中断（见 stream_break.go）：与普通请求一样按这一轮正常结束，写一行 WARN。按请求本身的上下文
 				// 判断：只有请求已结束（客户端断开、取消）时交回原错误；这一轮被生成服务按期限结束（读出的多半就是关闭响应体的错误）而完成帧
 				// 早已收到时，照完成帧走判定表（stop 照上游结束、max_tokens 照常判断延长），不当成断流续写，也不把完整的回答标成没写完
-				decodeErr = settleStreamBreak(ctx, decoder.streamBreak, round+1)
+				decodeErr = settleStreamBreak(ctx, decoder.pendingBreak(), round+1)
 			}
-			if decodeErr == nil && decoder.trailerAfterStop != nil && state.finish != nil {
+			if trailer := decoder.stopTrailer(); decodeErr == nil && trailer != nil && state.finish != nil {
 				if (rounds.delivered.Load() || round > 0) && (visible > 0 || state.tools || state.media) {
 					// 完成帧 stop 之后流尾报错：按正常完成，流尾错误挂在结束事件上（判定表第 15 行）
-					state.finish.CompletedTrailer = decoder.trailerAfterStop
+					state.finish.CompletedTrailer = trailer
 				} else {
 					// 空回复、只有思考（还没有可见正文、工具调用与媒体），或第一轮还没向下游交出内容：回答谈不上完整，流尾错误照原来的错误
 					// 处理（交出前原样交回，由 Generate 与 app 层换号、写冷却；已交出思考时按判定表），不在同一账号上按空回复重新生成或重发
-					decodeErr = decoder.trailerAfterStop.Err
+					decodeErr = trailer.Err
 				}
 			}
 			if wrapRound != nil && wrapRound.active {
@@ -1076,7 +1184,7 @@ func (c *Client) decodeRounds(
 			}
 			// 重发失败：按这一轮发送失败处理
 			sendErr, decodeErr, tap = err, nil, nil
-			decoder, state = NewFrameDecoder(), &longRound{}
+			decoder, state = wire.newDecoder(ctx, setup), &longRound{}
 		}
 		err := roundError(sendErr)
 		if sendErr == nil {
@@ -1112,9 +1220,10 @@ func (c *Client) decodeRounds(
 		// extendStop 为写到单轮上限（max_tokens，官网续写为 22）时不发延长轮的原因：模拟续写要有新的正文、总上限还没到（本轮有函数调用或
 		// 媒体输出时判定表第 18 行先不续写；代码执行与搜索来源不再停止续写，方案 3.10.3）；官网续写要有续写 token、累计输出（正文与思考）
 		// 还没到总上限（上游在累计输出已达总上限时仍可能给出 22 与续写 token）；都不超过最多轮数。空为可以延长
+		finished := decoder.finishState()
 		extendStop := ""
 		switch {
-		case plan.official && decoder.continuation == "":
+		case plan.official && finished.token == "":
 			extendStop = "上游要求续写但没有续写 token，按 max_tokens 结束"
 		case plan.official && output >= total:
 			extendStop = "达到输出总上限"
@@ -1142,10 +1251,10 @@ func (c *Client) decodeRounds(
 		thoughtCapped := !plan.official && plan.extend && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 &&
 			roundLimit >= plan.roundLimit && output < total
 		outcome := roundOutcome{
-			round: round, err: err, sendFailed: sendErr != nil, finish: state.finish, continuationRequired: decoder.continuationRequired,
+			round: round, err: err, sendFailed: sendErr != nil, finish: state.finish, continuationRequired: finished.continuationRequired,
 			delivered: rounds.delivered.Load(), visible: visible, roundText: state.textBytes, progress: state.progress,
-			tools: state.tools || state.media || wrapRound != nil && wrapRound.other, reasoning: state.reasoning, policy: decoder.shape.anomalous(),
-			unreadable: decoder.pendingFinish && !decoder.finished, extendStop: extendStop, thoughtCapped: thoughtCapped,
+			tools: state.tools || state.media || wrapRound != nil && wrapRound.other, reasoning: state.reasoning, policy: decoder.shapes().anomalous(),
+			unreadable: finished.unreadable, extendStop: extendStop, thoughtCapped: thoughtCapped,
 			marker: marker != nil, markerAtEnd: marker != nil && marker.text.atEnd,
 			checkRound: next != nil && (next.kind == rescueMarker || next.kind == rescueWrapCheck),
 		}
@@ -1185,8 +1294,8 @@ func (c *Client) decodeRounds(
 			finishReason = class.label
 		case state.finish != nil:
 			finishReason = state.finish.FinishReason
-		case decoder.continuationRequired:
-			finishReason = decodeFinishReason(decoder.finishCode)
+		case finished.continuationRequired:
+			finishReason = decodeFinishReason(finished.code)
 		}
 		if verdict.action == actionExtend && extendStop != "" {
 			verdict = extendStopVerdict(extendStop)
@@ -1278,7 +1387,7 @@ func (c *Client) decodeRounds(
 			} else {
 				run.extensions++
 				roundLimit = min(plan.roundLimit, total-output)
-				upcoming.official, upcoming.token = round+1, decoder.continuation
+				upcoming.official, upcoming.token = round+1, finished.token
 			}
 			upcoming.limit = roundLimit
 			if wrap != nil && !wrap.degraded {
@@ -1361,7 +1470,7 @@ func (c *Client) decodeRounds(
 			// judgeAfterLimit）：错误挂在结束事件上，生成服务照流内错误处理账号状态（冷却、登录复核），这次结束也不算模型资格验证成功
 			if state.finish == nil && outcome.unreadable {
 				finish = wrapRound.rewriteFinish(Event{
-					Kind: EventFinish, FinishReason: "unspecified", FinishMessage: decoder.pendingFinishMessage, FinishUnreadable: true,
+					Kind: EventFinish, FinishReason: "unspecified", FinishMessage: finished.unreadableMessage, FinishUnreadable: true,
 				})
 			}
 			finish.CompletedTrailer = &CompletedTrailerError{Err: err, Finish: finish.FinishReason}

@@ -648,9 +648,8 @@ func TestFullHoldError(t *testing.T) {
 		t.Fatal("nil 扣住缓冲应按不扣住处理")
 	}
 	hold.reset()
-	if newFullHold(GenerateRequest{FullOutput: true}, true) != nil || newFullHold(GenerateRequest{}, false) != nil ||
-		newFullHold(GenerateRequest{FullOutput: true}, false) == nil {
-		t.Fatal("只在 full- 请求经 Playground 发送时扣住")
+	if newFullHold(GenerateRequest{}) != nil || newFullHold(GenerateRequest{FullOutput: true}) == nil {
+		t.Fatal("只在 full- 请求时扣住（第 4 步起经 Playground 与 Build 发送都扣住）")
 	}
 	for _, event := range []Event{{Kind: EventReasoning, Text: "想"}, {Kind: EventThoughtSignature}, {Kind: EventText}, {Kind: EventToolCall}} {
 		if fullHoldDelivers(event) {

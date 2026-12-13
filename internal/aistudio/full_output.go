@@ -28,8 +28,9 @@ import (
 //     明确拦截、策略提示帧嫌疑与 MALFORMED_RESPONSE 第二次出现在续写循环里已以结束事件收尾，不经过这里。
 //   - 扣住期间本服务的期限到期只结束第一轮：建出续写计划时由 decodeRounds 登记这一轮的结束函数，建不出时由 Generate 登记（fullHeldRound），
 //     结束后照上面的错误出口收尾，不结束整个请求、不丢扣住的内容（docs/anti-truncation.md 3.7.5 第 2 条）。
-//   - 只在经 Playground 发送时扣住：Build 通道第 4 步之前按普通请求处理（与 long- 相同），Interaction 通道不扣住。客户端要求流式时 api 层照常
-//     先扣住响应头（最多 50 秒），之后按各格式发心跳，写出函数不用改（3.7.2）；Interactions 入口的 full- 流式请求已在协议层退回边写边发。
+//   - 经 Playground 与 Build 发送时扣住（第 4 步起 Build 也挂续写计划；Build 上的 full- 本步一律不包裹、加结束标记），Interaction 通道不扣住。
+//     客户端要求流式时 api 层照常先扣住响应头（最多 50 秒），之后按各格式发心跳，写出函数不用改（3.7.2）；Interactions 入口的 full- 流式请求
+//     已在协议层退回边写边发。
 
 // fullHold 为一次 Generate 里 full- 请求扣住的内容事件，只在解码 goroutine 里读写；为 nil 时不扣住（各方法 nil 安全）
 type fullHold struct {
@@ -40,9 +41,9 @@ type fullHold struct {
 	heldAfter time.Duration
 }
 
-// newFullHold 为 full- 请求建立扣住缓冲：经 Build 通道发送时不扣住（第 4 步之前按普通请求处理），返回 nil
-func newFullHold(request GenerateRequest, build bool) *fullHold {
-	if !request.FullOutput || build {
+// newFullHold 为 full- 请求建立扣住缓冲（经 Playground 与 Build 发送都扣住；Interaction 通道不经过 Generate 的解码循环）；不是 full- 时返回 nil
+func newFullHold(request GenerateRequest) *fullHold {
+	if !request.FullOutput {
 		return nil
 	}
 	return &fullHold{}

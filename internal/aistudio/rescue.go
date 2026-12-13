@@ -12,7 +12,8 @@ import (
 
 // 抗截断的判定（docs/anti-truncation.md 3.4 判定表与护栏；续写循环见 continuation.go 的 decodeRounds）
 //
-// 范围：模型名带 long-、full- 前缀、经 Playground 发送、建出了续写计划的请求（newContinuationPlan）。普通请求与没有计划的请求不经过这里。
+// 范围：模型名带 long-、full- 前缀、经 Playground 或 Build 发送（第 4 步起）、建出了续写计划的请求（newContinuationPlanFor）。普通请求与没有计划的
+// 请求不经过这里。
 // 每一轮结束时按这一轮的完成帧或错误给出动作：照上游结束、延长轮、救援轮、按 3.16 体面结束（按 max_tokens 交出已写内容并附真实原因
 // Event.ProviderReason）、明确拦截如实结束，或把错误原样交回 Generate（第一轮还没向下游交出内容时，由 Generate 按现有规则重新生成、
 // 换号或报错）。续写只认白名单里的原因；本服务不认识或读不出的结束原因一律按拦截处理。本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，
@@ -101,6 +102,7 @@ func classifyRoundError(err error) roundErrorClass {
 	class := roundErrorClass{cause: cause, trigger: "interrupted", label: roundCauseLabel(cause)}
 	var cooling *AccountCoolingDownError
 	var syntax *json.SyntaxError
+	var mismatch *json.UnmarshalTypeError
 	switch {
 	case cause == "tool_contract", cause == "stop_sequence", cause == "canceled":
 		class.passthrough = true
@@ -123,6 +125,10 @@ func classifyRoundError(err error) roundErrorClass {
 		// JSON 语法错误是确定性的格式不符（docs/anti-truncation.md 3.4 “不算”），不续写，按错误体面结束。中断记录的原因码照第 1 步的写法
 		// （协议证据错误带着 *json.SyntaxError 时落到 read_error），这里只改抗截断的分类与写进进度日志的原因
 		class.label = "协议解析错误（JSON 语法错误）"
+	case errors.As(err, &mismatch):
+		// JSON 值的类型不符（Build 的 chunk 某个字段不是期望的类型，如用量写成字符串）同样是确定性的格式不符：重发得到的还是同样的写法，不续写。
+		// 结束原因不是字符串的情形另由解码器按读不出的结束原因交出（见 build.go 的 lenientFinishResponse），不到这里
+		class.label = "协议解析错误（JSON 类型不符）"
 	case breakCauses[cause] != "":
 		class.continuable = true
 	case errors.As(err, &cooling), InputTokenLimitError(err):
