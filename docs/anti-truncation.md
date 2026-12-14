@@ -1126,14 +1126,15 @@ Only the final function is available; do not call or invent any other function. 
 
 - 请求标志（账本 `req_flags`）：`no_tools`（发往上游的函数里除本服务加的 `final` 外没有其他函数，也没有 Google 内置工具，或 `tool_choice=none`；包裹的 `full-` 也算 `no_tools`，但工具说明按 3.14.1 改用包裹专用说明）；`ask_search`（只看最后一条用户消息和系统提示，含联网、搜索类词语：中文如“联网”“上网”“搜索一下”“搜一下”“查一下最新”“检索”“谷歌一下”“百度一下”“最新消息”“实时”“浏览网页”，英文如 “search the web”“web search”“google it”“look it up online”“browse”“latest news”“real-time”）；`ask_url`（最后一条用户消息带 http(s) 链接、又没开读网页）；`tool_history`（历史里有函数调用或函数结果）。
 - **只记标志，不记原文**：日志只写命中了哪一类，例如“联网/搜索类词语”，不写命中的那段文字。
-- 日志（每请求最多一行，INFO，只在 `no_tools` 时写）：`抗截断 | 提示里要求联网搜索，但请求没有开启搜索工具（模型名加 -online 可开启）| 依据=联网/搜索类词语 | 本请求在抗截断范围内：截断后的重试会加工具说明`。
+- 日志（每请求最多一行，INFO，只在 `no_tools` 时写）：`抗截断 | 提示里要求联网搜索，但请求没有开启搜索工具（模型名加 -online 可开启）| 依据=联网/搜索类词语 | 本请求在抗截断范围内：截断后的重试会加工具说明`。`AUTO_BUILTIN_TOOLS` 不是 `off`、本请求真的自动打开了搜索（请求标志有 `auto_search` 或 `regen_search`）时不写；管理页标签与 7.1 的诊断按任意 `auto_*`/`regen_*` 排除，只自动打开了读网页、代码执行或只有 `auto_off` 的请求与日志有出入（[auto-tools.md](auto-tools.md) 4.6）。
 - “第一轮就对 `no_tools+ask_search` 的请求加工具说明”第一期不做：它会改变第一轮的请求，先看 `ask_search` 的误报率与工具类中断率（7.1 的“反复中断”一行）再定。
-- 不自动给这类请求打开 Google 搜索：那会改变计费、额度与回复形态，超出抗截断的范围；需要联网时由用户用 `-online`。
+- 自动给这类请求打开内置工具（谷歌搜索、读网页、代码执行）不属于抗截断，另见 [auto-tools.md](auto-tools.md)：第一期原定不做，所有者 12-14 改为要做，由 `AUTO_BUILTIN_TOOLS` 配置（默认 `early`：最后一条用户消息明确要求联网、读链接或运行代码时第一次就打开，客户端还没收到内容、模型去调没开的内置工具时同账号打开它重新生成；`off` 时与原先逐字节相同）。它对普通请求、`long-` 与 `full-` 都生效，只对客户端没声明任何函数与内置工具的请求动手；请求标志另记 `auto_*`、`regen_*`、`want_*`、`auto_used`、`auto_off`，`no_tools`、`ask_search` 仍描述客户端的请求。打开后工具说明按“请求带工具”的规则判断（auto-tools.md 4.6）。
 
 #### 3.14.4 幽灵函数调用
 
 - 第一期只观测：请求没有声明这个函数名（包括根本没有工具）时，写一行 `中断记录 | … | 未声明的函数调用=google_search`（WARN），计入中断记录的 `ghost` 标志，行为不变（包裹的 `full-` 除外，3.6.4）。
 - 观测到确实存在后再定：例如没有声明任何工具的请求里，把它当作“想调工具”，交出前按 3.14.1 重新生成，交出后按 3.14.2 处理。
+- 内置工具名的幽灵调用由自动打开内置工具处理，见 [auto-tools.md](auto-tools.md) 5.1–5.4：`AUTO_BUILTIN_TOOLS` 不是 `off` 时，没有声明任何工具的请求里名字映射到 `google_search`、`url_context`、`code_execution` 的幽灵调用（以及没开代码执行时的代码执行片段）在交出前截住，客户端还没收到内容时同账号打开对应工具重新生成，不交给客户端；开不了（模型不支持、次数用完等）时照原样放出、行为与第一期相同，另记 `want_*`。交出之后出现的只记不动（5.6）。其他名字的幽灵调用与 `off` 时仍按第一期只观测。
 
 #### 3.14.5 明确不做的事
 
@@ -1530,7 +1531,7 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 4. 救援轮被 promptFeedback 拦截：按内容拦截结束，拦截原因为 `other`、`unspecified` 时对外同样是 `content_filter` / `refusal`，不是 `stop`。
 5. `MALFORMED_RESPONSE`：交出后续写恰好 1 轮，续写轮请求与普通续写轮逐字节相同（不加工具说明）；第二次出现按 `length` + `provider_finish_reason=malformed_response` 结束，不再续写、不重来、不换号。交出前已因它重新生成过的请求，交出后再出现时不续写、直接如实结束；开关为 `error` 时同样不返回错误。
 6. 换号只在 429（额度类）、401（登录失效）、由 429 写入的额度类冷却时发生（需要验证账号、单模型 403 阶梯冷却等 403 类冷却不换号）；403、504、过载、拦截、`MALFORMED_RESPONSE` 一律不换号。
-7. 救援轮、核对轮、思考耗尽重发、换号后的续写轮：safetySettings 与第一轮逐字节相同；tools、toolConfig 也相同，唯一例外是包裹降级后去掉本服务加的 `final` 声明（Build 上同时去掉 ANY + `["final"]`），断言降级后与客户端原始请求的工具逐字节相同。
+7. 救援轮、核对轮、思考耗尽重发、换号后的续写轮：safetySettings 与第一轮逐字节相同；tools、toolConfig 也相同，唯一例外是包裹降级后去掉本服务加的 `final` 声明（Build 上同时去掉 ANY + `["final"]`），断言降级后与客户端原始请求的工具逐字节相同。自动打开内置工具（[auto-tools.md](auto-tools.md)）：提前开或交出前兜底打开的内置工具在救援、核对、延长、思考耗尽重发、换号续写各轮保持不变（与交出的第一轮逐字节相同；换号续写由 `ResumeState` 原样恢复，不按新账号的目录重新判断），交出之后模型再去调没开的内置工具只记不动、不中途打开（auto-tools.md 5.6、10.F1、10.F6）；这一条在 `AUTO_BUILTIN_TOOLS=early` 与 `off` 下各跑一遍。
 8. 工具说明：拦截类原因、`malformed_response`、策略提示帧之后都不加；第一轮永远不加；内容只有 3.14.1 的原文。
 9. 包裹的系统指令与声明逐字等于 3.6.3 的原文，用户消息、系统提示、历史逐字节不变。
 10. 开关为 `error` 时，策略提示帧嫌疑与第二次 `MALFORMED_RESPONSE` 仍是 200 + 已写内容（`provider_finish_reason` 分别为 `policy_frame`、`malformed_response`），不换号、不重来；明确拦截同样不返回错误。
@@ -1685,6 +1686,7 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 - 第 1 步之前：账本没有结束原因列，从运行日志 logs/aistudio2api.log 与轮转出的 .1 里的 `request.finished` 补查；日志已轮转掉的请求只能按状态粗分。“输出后失败”只能按“收到过上游首个事件”近似，流式与否只能从 Gemini 原生路径或已保存的请求原文判断，其余记为“流式与否未知”。`ABNORMAL_FINISH_ERROR` 换成的 502 单独列出，不算“输出后失败”。
 - 第 1 步上线后，同一条命令自动改用新列：按 `delivered` 判断交出后失败、按 `stream` 区分流式，并多出“结尾不完整”、请求形态、救援结果与“反复中断”的统计。第 1 步之前写入的旧记录（新列为 -1）仍按旧口径统计，也不算进“反复中断”，新旧记录混在统计窗口里不会错分。
 - 只有带 `long-`、`full-` 的请求会被救，账本的模型列又不带前缀：每组下面另打一行“其中带 long-/full- 的请求”（第 1 步之后才有）。
+- 自动打开内置工具（`AUTO_BUILTIN_TOOLS`，[auto-tools.md](auto-tools.md) 7.3）上线后，有 `auto_*`、`regen_*`、`want_*`、`auto_off` 标志的组另打一行“自动打开内置工具：提前打开 N（其中用上 M），兜底打开 K（即兜底额外发送 K 次），想调没打开 J，因上游报错停用 E”；“反复中断”一行的“要求联网但没开工具”不计带 `auto_*`、`regen_*` 的记录（网关已替请求打开过内置工具）。tools/diag_truncation.sh 里的 Python 与下面这段逐字相同（internal/config 的文档测试核对）。
 - “写到客户端上限（有正文）”单列为“上限”，按设计如实返回 `length`，不算在“疑似没写完”里；交出后（有正文）以 `malformed_response` 结束的，v2 按所有者选择也续写，所以计入“疑似:异常结束(malformed_response)”；没有正文的归入“失败:没有输出”。
 - `max_output_tokens` 被 `MIN_OUTPUT_TOKENS` 提高时（“300，已提高到 60000”）按提高后的值算“顶到上限”；客户端没给上限时记为“无法判断”。
 
@@ -1786,6 +1788,8 @@ HARD = {"prohibited_content", "spii", "blocklist"}
 POLICY = {"safety", "recitation", "language"}
 SAVABLE = {"other", "unspecified", "malformed_function_call", "unexpected_tool_call"}
 TOOLISH = {"unexpected_tool_call", "malformed_function_call"}
+AUTO_TOOLS = ("search", "url", "code")              # 自动打开内置工具的标志后缀：auto_*（提前打开）、regen_*（兜底打开）、want_*（想调没打开）
+AUTO_FLAGS = {p + t for p in ("auto_", "regen_", "want_") for t in AUTO_TOOLS} | {"auto_off"}
 NOCONT = {"too_many_tool_calls", "missing_thought_signature"}   # 判定表第 16a 行：不是拦截理由，第一期不续写、只标“没写完”
 CUT = ("stream closed before finish", "协议位置", "首事件后空闲期限", "总时长上限", "等待回复超时")
 def classify(r):
@@ -1825,6 +1829,7 @@ capped, unknown_cap, flagged = collections.Counter(), collections.Counter(), col
 outcomes, triggered = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
 trial = collections.defaultdict(collections.Counter)
 inter, seqs = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+auto = collections.defaultdict(collections.Counter)
 for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
     kind = classify(r)
@@ -1838,6 +1843,16 @@ for r in rows:
     else:
         unknown_cap[key] += 1
     flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
+    # 网关替请求自动打开过内置工具（auto_*、regen_*）：“要求联网但没开工具”一项不计这样的记录（no_tools、ask_search 描述的是客户端的请求）
+    auto_handled = any(f.startswith(("auto_", "regen_")) for f in flags)
+    if AUTO_FLAGS & set(flags):
+        a = auto[key]
+        early = any("auto_" + t in flags for t in AUTO_TOOLS)
+        a["early"] += early
+        a["early_used"] += early and "auto_used" in flags
+        a["regen"] += sum("regen_" + t in flags for t in AUTO_TOOLS)   # 每个兜底打开的工具恰好对应一次额外发送
+        a["want"] += any("want_" + t in flags for t in AUTO_TOOLS)
+        a["off"] += "auto_off" in flags
     for flag in flags:
         flagged[key][flag] += 1
         if kind.startswith("疑似"):
@@ -1863,7 +1878,7 @@ for r in rows:
         inter[key]["同因连续"] += any(a == b for a, b in zip(causes, causes[1:]))
         if len(causes) >= 2:
             seqs[key][">".join(causes[:4]) + (">…" if len(causes) > 4 else "")] += 1
-        if "no_tools" in flags and "ask_search" in flags:
+        if "no_tools" in flags and "ask_search" in flags and not auto_handled:
             inter[key]["联网"] += 1
             inter[key]["联网且工具类"] += any(c in TOOLISH or ",ghost" in i for c, i in zip(causes, items))
 def pct(values, p):
@@ -1893,6 +1908,10 @@ for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
     if outcomes[key]:
         print("  抗截断处理（按请求）：" + "，".join("%s %d" % kv for kv in outcomes[key].most_common())
               + ("；触发原因（按次数）：" + "，".join("%s %d" % kv for kv in triggered[key].most_common()) if triggered[key] else ""))
+    if auto[key]:
+        a = auto[key]
+        print("  自动打开内置工具：提前打开 %d（其中用上 %d），兜底打开 %d（即兜底额外发送 %d 次），想调没打开 %d，因上游报错停用 %d"
+              % (a["early"], a["early_used"], a["regen"], a["regen"], a["want"], a["off"]))
     if inter[key]:
         i = inter[key]
         print("  反复中断（第 1 步之后的记录 %d 个）：中断 0 次 %d，1 次 %d，2 次 %d，3 次及以上 %d；同因连续 2 次以上 %d；要求联网但没开工具 %d（其中出现工具类中断 %d）"
@@ -1901,7 +1920,7 @@ for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
 PY
 ```
 
-这条命令（v2 版）已用按 requests 表真实结构（取自 internal/requestdb/requestdb.go 的建表语句）建的夹具账本与夹具运行日志跑通：第 1 步新列（含 `interrupts`）不存在与存在两种情况；加列前后的记录混在统计窗口里（旧记录的 `stream`、`delivered` 为 -1，不算进“反复中断”）；服务运行中（写者持有连接，`-wal`、`-shm` 都在）；有 `-wal` 而没有 `-shm`（改读临时副本、临时目录用后删除）；找不到账本（退出码 1，提示在程序目录运行）；`max_output_tokens` 为“300，已提高到 4000”与“默认”；`recovery` 带 `;标志`；`req_flags` 带 long、full、wrap、no_tools、ask_search；`interrupts` 带工具类原因、`ghost` 标志与同因连续；交出后的 `malformed_response`；`recovery` 带 `policy_frame`；第 16a 行的两种（第 2 步之后的 `partial:too_many_tool_calls` 与第 2 步之前以 `too_many_tool_calls`、`missing_thought_signature` 结束的旧记录，有正文与没有正文各一）。每种情形运行前后，程序目录的文件清单与校验和一致（`-shm` 除外），临时目录不留文件；输出里没有夹具的请求 ID、账号、错误原文与函数名。与 v1 版相比改了七处：①读 `interrupts` 列并多打一行“反复中断”；②交出后的 `malformed_response` 从“待查”改为“疑似”；③说明文字里“疑似”的定义；④“上限”的建议改为“用 long- 或 full-”；⑤ `recovery` 带 `policy_frame` 的单列为“如实:策略提示帧嫌疑(不救)”，不算“救援未救回”；⑥第 16a 行的两种单列为“疑似:不续写的未完成(…)”（没有正文时为“失败:没有输出(…)”），不算“救援未救回”，也不再算“如实:其他结束”；⑦“抗截断处理”一行里这两种的结果单列为 `结果=如实(policy_frame)`、`结果=不续写(…)`，不算进 `结果=partial`。
+这条命令（v2 版）已用按 requests 表真实结构（取自 internal/requestdb/requestdb.go 的建表语句）建的夹具账本与夹具运行日志跑通：第 1 步新列（含 `interrupts`）不存在与存在两种情况；加列前后的记录混在统计窗口里（旧记录的 `stream`、`delivered` 为 -1，不算进“反复中断”）；服务运行中（写者持有连接，`-wal`、`-shm` 都在）；有 `-wal` 而没有 `-shm`（改读临时副本、临时目录用后删除）；找不到账本（退出码 1，提示在程序目录运行）；`max_output_tokens` 为“300，已提高到 4000”与“默认”；`recovery` 带 `;标志`；`req_flags` 带 long、full、wrap、no_tools、ask_search；`interrupts` 带工具类原因、`ghost` 标志与同因连续；交出后的 `malformed_response`；`recovery` 带 `policy_frame`；第 16a 行的两种（第 2 步之后的 `partial:too_many_tool_calls` 与第 2 步之前以 `too_many_tool_calls`、`missing_thought_signature` 结束的旧记录，有正文与没有正文各一）。每种情形运行前后，程序目录的文件清单与校验和一致（`-shm` 除外），临时目录不留文件；输出里没有夹具的请求 ID、账号、错误原文与函数名。与 v1 版相比改了七处：①读 `interrupts` 列并多打一行“反复中断”；②交出后的 `malformed_response` 从“待查”改为“疑似”；③说明文字里“疑似”的定义；④“上限”的建议改为“用 long- 或 full-”；⑤ `recovery` 带 `policy_frame` 的单列为“如实:策略提示帧嫌疑(不救)”，不算“救援未救回”；⑥第 16a 行的两种单列为“疑似:不续写的未完成(…)”（没有正文时为“失败:没有输出(…)”），不算“救援未救回”，也不再算“如实:其他结束”；⑦“抗截断处理”一行里这两种的结果单列为 `结果=如实(policy_frame)`、`结果=不续写(…)`，不算进 `结果=partial`。自动打开内置工具（auto-tools.md 7.3）另加了“自动打开内置工具”一行与“要求联网但没开工具”的排除条件，夹具见 internal/requestdb/auto_tools_diag_test.go（提前打开用上与没用上、兜底打开、只有 `regen_*` 的兜底、想调没打开、停用、没有这些标志的旧库）。
 
 **怎么读**：
 
@@ -1913,10 +1932,11 @@ PY
 - “疑似:不续写的未完成(too_many_tool_calls / missing_thought_signature)”：判定表第 16a 行，不是拦截理由，第一期按设计不接着写、只标“没写完”（第 2 步之前对外显示正常结束）。`too_many_tool_calls` 多，就考虑 1.2 第 5 条的备选（接着写 1 轮）。
 - “失败:异常结束且没有输出(ABNORMAL_FINISH_ERROR)”：交出前重新生成用完仍异常结束，不属于交出后救援。
 - “可见正文 token”的分位数若在 8192、32768、65536 附近扎堆，说明碰到了上游的单轮上限。
-- “请求形态”（第 1 步之后）：`functions`、`google` 各自的“且疑似没写完”看带工具请求的截断情况；`no_tools`、`ask_search` 同时多，说明“要求联网但没开工具”的请求不少，可以提醒用户用 `-online`。
+- “请求形态”（第 1 步之后）：`functions`、`google` 各自的“且疑似没写完”看带工具请求的截断情况；`no_tools`、`ask_search` 同时多，说明“要求联网但没开工具”的请求不少，可以提醒用户用 `-online`（`AUTO_BUILTIN_TOOLS` 开着时，先看下面“自动打开内置工具”一行）。
 - “其中带 long-/full- 的请求”（第 1 步之后）：只有这些请求会被救，看这一行的前后变化，整体比例基本不会变。
 - “抗截断处理”（第 2 步之后）：前半段按请求计，`结果=partial`（加上按配置报错的 `结果=failed`）的占比是“未救回率”；`结果=如实(policy_frame)`（策略提示帧嫌疑）与 `结果=不续写(…)`（第 16a 行，只在触发码全是第 16a 行那两种时才这样记）按设计不救，已单列，不算在未救回率里；救援轮里才遇到第 16a 行的（前面还有别的触发码）仍按 `partial` 计入未救回率；后半段“触发原因”按次数计，`原因=marker`、`原因=more` 的占比就是“看似写完其实没写完”的数据（第 12 条）。
-- “反复中断”（第 1 步之后）：“中断 2 次”“3 次及以上”与“同因连续 2 次以上”多，说明续写也不断中断；“最常见的中断序列”看是哪类原因在重复；“要求联网但没开工具 n（其中出现工具类中断 m）”的 m/n 高，就是所有者说的“没开工具却要联网搜索、一直中断”。
+- “反复中断”（第 1 步之后）：“中断 2 次”“3 次及以上”与“同因连续 2 次以上”多，说明续写也不断中断；“最常见的中断序列”看是哪类原因在重复；“要求联网但没开工具 n（其中出现工具类中断 m）”的 m/n 高，就是所有者说的“没开工具却要联网搜索、一直中断”。这一项不计带 `auto_*`、`regen_*` 的记录（`no_tools`、`ask_search` 描述客户端的请求，网关已替这些请求打开过内置工具）；`AUTO_BUILTIN_TOOLS` 开着时它还多，多半是模型不支持、流式请求没扣思考或已交出内容，看同组的“想调没打开”。
+- “自动打开内置工具”（`AUTO_BUILTIN_TOOLS` 不是 `off`，按请求计）：N 为提前打开过工具的请求（`auto_*`），M 为其中打开的工具确实用上的（`auto_used`；M/N 低说明提前打开了却没用上的多，词表可能误开，可以考虑 `fallback`）；K 为 `regen_*` 标志个数之和，每个即兜底额外发送了一次（与请求日志的 L3 行数相同）；J 为模型想调没打开的请求（`want_*`，原因见请求日志的 L2、L4）；E 为因上游报错停用了自动工具的请求（`auto_off`，E 多时在请求日志搜 `自动打开内置工具 | 上游拒绝了` 与 `分不清是否由自动工具引起`，看是 400 还是 429）。
 
 ### 7.2 现在就能跑的反复中断统计（只读运行日志）
 

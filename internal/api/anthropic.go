@@ -34,6 +34,9 @@ type anthropicRequest struct {
 	OutputFormat *anthropicOutputFormat `json:"output_format"`
 	// VideoConfig 为 Omni 视频设置扩展字段，与 OpenAI Chat 的顶层 video_config 相同，见 omni_video.go
 	VideoConfig *videoConfigRequest `json:"video_config"`
+	// MCPServers 为顶层的 MCP 服务器（由 Anthropic 连接远端 MCP 服务器，上游没有对应能力）：协议层不映射，非空数组只用来把映射结果标成“客户端声明过
+	// 工具”（Tools.Dropped，自动打开内置工具据此不动手，docs/auto-tools.md 3.1）
+	MCPServers json.RawMessage `json:"mcp_servers,omitempty"`
 }
 
 // anthropicOutputFormat 为 output_config.format 与 output_format 的结构化输出格式
@@ -302,6 +305,9 @@ func (request anthropicRequest) toGenerateRequest(id string) (aistudio.GenerateR
 	tools, err := mapAnthropicTools(request.Tools, request.ToolChoice)
 	if err != nil {
 		return aistudio.GenerateRequest{}, err
+	}
+	if rawToolsDeclared(request.MCPServers) {
+		tools.Dropped = true
 	}
 	config := aistudio.GenerationConfig{
 		Temperature:     request.Temperature,
@@ -738,7 +744,9 @@ func mapAnthropicTools(tools []anthropicTool, choice json.RawMessage) (aistudio.
 			server(tool, "code_execution")
 		case strings.HasPrefix(typeName, "tool_search_tool_"), strings.Contains(typeName, "toolset"):
 			// 工具搜索（tool_search_tool_regex_* / _bm25_*）只决定 Anthropic 侧按需加载哪些工具，MCP toolset 由 Anthropic 连接
-			// 远端 MCP 服务器，上游都没有对应能力，忽略；被延迟加载的函数照常全部声明
+			// 远端 MCP 服务器，上游都没有对应能力，忽略；被延迟加载的函数照常全部声明。只记下“客户端声明过工具”（Tools.Dropped，
+			// 自动打开内置工具据此不动手，docs/auto-tools.md 3.1）
+			mapped.Dropped = true
 		case typeName == "url_context":
 			if err := validateAnthropicServerTool(tool, "url_context"); err != nil {
 				return aistudio.Tools{}, err

@@ -27,7 +27,8 @@ import (
 //     判定不变），只是退出首事件前的固定期限：期限（Deadline）改为总时长上限，上游连续 REQUEST_TIMEOUT 既没有网络字节也没有新的发送
 //     （同一尝试内的重新生成，touchHold）时按扣住期间空闲到期；long- 续写的各轮照常重新计算总时长上限（只带 full- 时不重新计算，见
 //     beginFullRound），登记的这一轮结束函数同样生效（full- 请求的第一轮也是：扣住期间到期只结束这一轮，按判定表体面结束或断点续写，
-//     不丢扣住的内容；还没得到可见正文时按原规则结束整个请求，见 expireHeldRound）。扣住的尝试没有交出首事件就结束（换号再试）时
+//     不丢扣住的内容；还没得到可见正文时按原规则结束整个请求，见 expireHeldRound；自动打开内置工具的观察器扣住思考的 long- 第一轮同样只结束
+//     这一轮，扣住的思考先放出、按判定表断点续写，与 off 时思考已交出的结果相同）。扣住的尝试没有交出首事件就结束（换号再试）时
 //     退出扣住（endHold），首事件前期限恢复，扣住的时间不计入（期限顺延扣住的时长，不超过总时长上限）。
 //   - 正文开始后的上游静默（upstreamQuietLimit = 90 秒，第 5 步，docs/anti-truncation.md 3.13）：long-、full- 请求在本请求第一个可见正文之后
 //     上游连续 90 秒没有活动（与空闲期限同一来源：网络字节、事件、新的发送）时只结束当前这一轮（aistudio.RoundDeadlineError{Stage: quiet}），
@@ -122,9 +123,10 @@ type serviceDeadlineError struct {
 	// 与原来 startDeadlineError 的处理一致，请求状态不会记成 cancelled
 	prior error
 	// held 为期限在生成服务扣住上游事件期间到期（还没有交出首事件，见 holdUpstream）：stage 为空闲或总时长上限；full 为扣住的是 full- 请求的
-	// 一次性交付（不是等工具调用），只改写进文本的说法
+	// 一次性交付（不是等工具调用），auto 为扣住的是自动打开内置工具的观察器扣住的思考（同样不是等工具调用），都只改写进文本的说法
 	held bool
 	full bool
+	auto bool
 	// heldFor 为首事件前期限到期时此前扣住上游事件的累计时长（不计入首事件前期限，见 endHold）
 	heldFor time.Duration
 }
@@ -144,6 +146,10 @@ func (e *serviceDeadlineError) head() string {
 		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（full- 一次性交付扣住输出，上游没有动静）", e.limit)
 	case e.held && e.full:
 		head = fmt.Sprintf("本服务总时长上限 %s 到期（full- 一次性交付扣住输出）", e.limit)
+	case e.held && e.auto && e.stage == serviceDeadlineIdle:
+		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（自动打开内置工具扣住思考，上游没有动静）", e.limit)
+	case e.held && e.auto:
+		head = fmt.Sprintf("本服务总时长上限 %s 到期（自动打开内置工具扣住思考）", e.limit)
 	case e.held && e.stage == serviceDeadlineIdle:
 		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（生成服务扣住上游事件等待工具调用，上游没有动静）", e.limit)
 	case e.held:
@@ -236,10 +242,14 @@ type generateContext struct {
 	longRoundFired bool
 	longRoundFirst bool
 	// fullOutput 为 full- 请求（生成服务扣住整篇回复，见 setFullOutput）：扣住期间到期时第一轮登记的结束函数同样调用（只结束这一轮，按判定表
-	// 体面结束或断点续写，不丢扣住的内容）；heldRoundCause 为第一轮在扣住期间被这样结束时的期限原因：这一轮还没得到可见正文、生成服务把结束
-	// 原样交回时按它结束整个请求（与原规则相同，见 expireHeldRound），开始新的一轮或交出首事件时清掉
+	// 体面结束或断点续写，不丢扣住的内容；autoTools 同样）；heldRoundCause 为第一轮在扣住期间被这样结束时的期限原因：这一轮还没得到可见正文
+	// （自动打开内置工具时为什么都没交出）、生成服务把结束原样交回时按它结束整个请求（与原规则相同，见 expireHeldRound），开始新的一轮或交出首事件
+	// 时清掉
 	fullOutput     bool
 	heldRoundCause *serviceDeadlineError
+	// autoTools 为这次运行里生成服务扣住上游事件只可能来自自动打开内置工具的观察器（见 setAutoToolsHold、autoToolsHolding）：扣住期间到期时错误
+	// 文本据此换掉“等待工具调用”的说法；long- 第一轮扣住期间到期时与 full- 一样只结束这一轮（扣住的思考先放出、断点续写，与 off 相同）
+	autoTools bool
 	// held 为首事件前生成服务扣住了上游已经返回的事件（见 holdUpstream）：期限（deadline）为总时长上限，计时器按上游活动判空闲；
 	// heldSince 为这次扣住的开始时刻，heldProgress 为最近一次新的发送（扣住开始、同一尝试内重新生成，见 touchHold），
 	// heldQuiet 返回上游从 progress 起连续没有活动的时间（本次尝试的网络字节，long- 两轮之间暂停计时）；
@@ -473,7 +483,7 @@ func (c *generateContext) deadlineReached(gen uint64) {
 	cause := &serviceDeadlineError{stage: serviceDeadlineStart, limit: c.startLimit, elapsed: now.Sub(c.startedAt), heldFor: c.heldFor}
 	if c.stage == generateStarting && c.held {
 		// 扣住上游事件期间：上游仍有活动时只把检查推后；空闲或到总时长上限时到期
-		cause.held, cause.heldFor, cause.full = true, 0, c.fullOutput
+		cause.held, cause.heldFor, cause.full, cause.auto = true, 0, c.fullOutput, c.autoTools
 		if now.Before(c.deadline) {
 			quiet := c.heldQuietLocked(now)
 			if interrupt, ok := c.heldQuietRoundLocked(); ok && quiet >= c.quietLimit {
@@ -496,10 +506,14 @@ func (c *generateContext) deadlineReached(gen uint64) {
 		} else {
 			cause.stage, cause.limit = serviceDeadlineTotal, c.totalLimit
 		}
-		if interrupt := c.longRound; interrupt != nil && !c.longRoundFired && (!c.longRoundFirst || c.fullOutput) {
+		if interrupt := c.longRound; interrupt != nil && !c.longRoundFired && (!c.longRoundFirst || c.fullOutput || c.autoTools) {
 			// long- 自动续写第二轮起、full- 请求的第一轮起：只结束当前这一轮（与首事件后相同），之后仍没有结束时再按原规则结束整个请求。
-			// full- 第一轮还没得到可见正文时生成服务把结束原样交回，由 expireHeldRound 按原规则结束整个请求。其他请求的第一轮在扣住期间
-			// （工具约束要求必须调用）还没交出任何事件，按原规则结束整个请求（与普通请求相同）
+			// full- 第一轮还没得到可见正文时生成服务把结束原样交回，由 expireHeldRound 按原规则结束整个请求。自动打开内置工具的观察器扣住思考的
+			// long- 第一轮（autoTools）同样只结束这一轮：off 时思考已经交出、同样的停顿只结束第一轮并断点续写，这里续写循环的钩子以错误结束、没有
+			// 兜底信号，先把扣住的思考按原顺序放出（交出首事件时 beginStreaming 清掉 heldRoundCause），之后的判定与 off 相同（docs/auto-tools.md 5.3
+			// “不兜底时与原来的差别只有交给 app 层的时刻”）；什么都没扣住（兜底重新生成之后的那次发送在任何事件之前停住）时生成服务把结束原样交回，
+			// 同样由 expireHeldRound 按原规则结束整个请求（对外 504，与改动前相同）。其他请求的第一轮在扣住期间（工具约束要求必须调用）还没交出任何
+			// 事件，按原规则结束整个请求（与普通请求相同）
 			if c.longRoundFirst {
 				held := *cause
 				c.heldRoundCause = &held
@@ -840,9 +854,20 @@ func (c *generateContext) setFullOutput(full bool) {
 	c.mu.Unlock()
 }
 
+// setAutoToolsHold 记下这次运行里生成服务扣住上游事件只可能来自自动打开内置工具的观察器（见 autoToolsHolding；每个模型的运行开始时与 setFullOutput
+// 一同设置）。nil 安全
+func (c *generateContext) setAutoToolsHold(auto bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.autoTools = auto
+	c.mu.Unlock()
+}
+
 // expireHeldRound 在 full- 请求的第一轮于扣住期间被本服务的期限结束、生成服务把结束原样交回（这一轮还没得到可见正文，只扣住了思考或什么都
-// 没有，判定表的 D=否）时调用：按原规则以那次期限到期结束整个请求（对外 504，首事件前期限的处理照旧），返回 true。第一轮没有这样被结束过、
-// 或请求已因别的原因结束时返回 false（期限本身已到期结束时为 true）。nil 安全
+// 没有，判定表的 D=否；自动打开内置工具扣住思考的 long- 第一轮为什么都没交出）时调用：按原规则以那次期限到期结束整个请求（对外 504，
+// 首事件前期限的处理照旧），返回 true。第一轮没有这样被结束过、或请求已因别的原因结束时返回 false（期限本身已到期结束时为 true）。nil 安全
 func (c *generateContext) expireHeldRound() bool {
 	if c == nil {
 		return false
@@ -867,8 +892,9 @@ func (c *generateContext) expireHeldRound() bool {
 
 // beginFirstRound 在 long-、full- 请求的第一轮开始解码时调用（见 long_output.go）：登记这一轮的结束函数 interrupt，不重新计算总时长上限。
 // 之后首事件后空闲期限（interruptLongRound）与总时长上限到期只结束第一轮（生成服务按判定表断点续写或保留内容体面结束，
-// docs/anti-truncation.md 3.13）；首事件前扣住上游事件期间到期时，full- 请求（扣住整篇回复）同样只结束第一轮，其他请求（工具约束要求
-// 必须调用、还没交出任何事件）不调用它，按原规则结束整个请求（还没交出内容，与普通请求相同）。已结束、interrupt 为 nil 或为 nil 时不做任何事
+// docs/anti-truncation.md 3.13）；首事件前扣住上游事件期间到期时，full- 请求（扣住整篇回复）与自动打开内置工具的观察器扣住思考的请求
+// （setAutoToolsHold，扣住的思考先放出、判定与 off 相同）同样只结束第一轮，其他请求（工具约束要求必须调用、还没交出任何事件）不调用它，
+// 按原规则结束整个请求（还没交出内容，与普通请求相同）。已结束、interrupt 为 nil 或为 nil 时不做任何事
 func (c *generateContext) beginFirstRound(interrupt func(error)) {
 	if c == nil || interrupt == nil {
 		return

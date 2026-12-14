@@ -61,6 +61,12 @@ type ResumeState struct {
 	round int
 	// endMarker 为原请求加了结束标记（接手的 Generate 照样加，系统指令与历史补的标记与之前各轮相同）
 	endMarker bool
+	// autoTools 为原请求自动打开的内置工具（AUTO_BUILTIN_TOOLS，按加入顺序，见 auto_tools.go）：接手的 Generate 在 restoreInjection 之前按原顺序原样加回，
+	// 不按新账号重新判断（续写各轮的工具与之前各轮逐字节相同，docs/auto-tools.md 3.4）；没有自动工具时为空
+	autoTools []string
+	// autoSearchHandled 为原请求的搜索由自动打开内置工具负责（GenerateRequest.autoSearchHandled）：接手的 Generate 照它决定写不写“要求联网但没开工具”，
+	// 不按新账号重新判断（第一次 Generate 没写的那一行续写时不补写）
+	autoSearchHandled bool
 	// held 为 full- 之前各次 Generate 扣住、还没交给 app 的内容事件（正文、来源、代码执行等，按原顺序；交出 *ResumableError 时由 Generate 填上）；
 	// long- 之前各轮已交给客户端，恒为空
 	held []Event
@@ -234,8 +240,9 @@ func (state *ResumeState) Round() int {
 // GiveUp 在生成服务换不成号（没有可换的账号、换号上限用完等，docs/anti-truncation.md 3.12.2 full- 第 3 条）时按续写状态结束：失败方式 partial 时返回
 // 要交给下游的事件（之前各轮扣住的内容、合并用量与 max_tokens 结束，ProviderReason=interrupted）；失败方式 error 时返回 *AntiTruncationFailedError
 // （已写内容丢掉）。progress 为抗截断的最终结果（ContinuationResult：生成服务写结果行与账本 recovery；结果为 partial 或 failed，触发码含 switch）。
-// reason 为换不成的原因（写进结果行），cause 为最后的错误
-func (state *ResumeState) GiveUp(reason string, cause error) ([]Event, ContinuationProgress, error) {
+// reason 为换不成的原因（写进结果行），cause 为最后的错误。ctx 为请求的上下文：partial 交出的扣住内容用上了原请求自动打开的工具时据此补 auto_used
+// （docs/auto-tools.md 7.3，见 heldAutoUsed）
+func (state *ResumeState) GiveUp(ctx context.Context, reason string, cause error) ([]Event, ContinuationProgress, error) {
 	run := state.run
 	failure := run.failureError
 	result := "partial"
@@ -249,6 +256,9 @@ func (state *ResumeState) GiveUp(reason string, cause error) ([]Event, Continuat
 	run.reported = true
 	if failure {
 		return nil, progress, &AntiTruncationFailedError{Reason: ProviderReasonInterrupted, Cause: cause}
+	}
+	if state.heldAutoUsed() {
+		interruptRecordFrom(ctx).addFlag(flagAutoUsed)
 	}
 	events := make([]Event, 0, len(state.held)+3)
 	events = append(events, state.held...)

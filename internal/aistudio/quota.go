@@ -108,6 +108,23 @@ func QuotaCooldownForError(err error, now time.Time) (QuotaCooldown, bool) {
 	}, true
 }
 
+// searchQuotaError 判断上游 429 是联网搜索（grounding）的额度（自动打开内置工具的退路，docs/auto-tools.md 5.8 情形二）：额度元数据 quota_metric、
+// quota_id、quota_limit（不分大小写）含 search 或 grounding，或错误文案含 grounding。只认这些字样：模型级、项目级的常规额度指标不含它们。文案不按
+// search 判断（英文文案里的 research 等词也含它）。输入超过上限按 429 返回的不是额度（见 InputTokenLimitError）
+func searchQuotaError(err error) bool {
+	var rpcError *RPCError
+	if !errors.As(err, &rpcError) || rpcError.StatusCode != http.StatusTooManyRequests || InputTokenLimitError(rpcError) {
+		return false
+	}
+	for _, key := range []string{"quota_metric", "quota_id", "quota_limit"} {
+		value := strings.ToLower(rpcError.Metadata[key])
+		if strings.Contains(value, "search") || strings.Contains(value, "grounding") {
+			return true
+		}
+	}
+	return strings.Contains(strings.ToLower(rpcError.Message), "grounding")
+}
+
 // quotaMetricName 去掉 quota_metric 的服务名前缀（alkalimakersuite-pa.googleapis.com/generate_requests_global → generate_requests_global）
 func quotaMetricName(metric string) string {
 	metric = strings.TrimSpace(metric)

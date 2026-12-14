@@ -104,6 +104,8 @@ type Client struct {
 	catalogShareLimit int
 	// wrapPause 为 full- 工具包裹的进程内暂停记忆（按“目录模型 ID + 通道”，连续 3 次发一段就停暂停包裹 30 分钟，见 wrap_pause.go；零值可用）
 	wrapPause wrapPauseMemory
+	// autoToolRejections 为“上游拒绝过自动工具”的进程内记忆（按“目录模型 ID + 通道”，记忆期内不自动打开内置工具，见 auto_tools.go；零值可用）
+	autoToolRejections autoToolRejectionMemory
 }
 
 var _ Service = (*Client)(nil)

@@ -146,6 +146,7 @@ var configKeys = [...]string{
 	"ANTI_TRUNCATION_MAX_ROUNDS",
 	"ANTI_TRUNCATION_NONSTREAM_FAILURE",
 	"FULL_OUTPUT_WRAP",
+	"AUTO_BUILTIN_TOOLS",
 	"DOWNGRADE_GUARD",
 	"DOWNGRADE_GUARD_MODELS",
 	"DOWNGRADE_SPEED_THRESHOLD",
@@ -199,6 +200,44 @@ func AntiTruncationFailureOrDefault(value string) string {
 		return mode
 	}
 	return AntiTruncationFailurePartial
+}
+
+// 自动打开内置工具的方式（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 2.1）：off 为关闭（请求、响应、日志与原先逐字节相同），fallback 为只在模型去调
+// 没开的内置工具而失败时打开它重新生成，early 为提前开 + 失败兜底（最后一条用户消息明确要求联网搜索、打开链接或运行代码时第一次就打开）
+const (
+	AutoBuiltinToolsOff      = "off"
+	AutoBuiltinToolsFallback = "fallback"
+	AutoBuiltinToolsEarly    = "early"
+)
+
+// autoBuiltinToolsAliases 为自动打开内置工具方式的开关式写法（同一组配置里的开关都写 true/false，升级时想保持原样很容易写成 false）：
+// false、0、no、off、disable、disabled、none 一律按 off（关闭开关写错不能反而打开），true、1、yes、on、enable、enabled 按 early（默认）
+var autoBuiltinToolsAliases = map[string]string{
+	"false": AutoBuiltinToolsOff, "0": AutoBuiltinToolsOff, "no": AutoBuiltinToolsOff, "off": AutoBuiltinToolsOff,
+	"disable": AutoBuiltinToolsOff, "disabled": AutoBuiltinToolsOff, "none": AutoBuiltinToolsOff,
+	"true": AutoBuiltinToolsEarly, "1": AutoBuiltinToolsEarly, "yes": AutoBuiltinToolsEarly, "on": AutoBuiltinToolsEarly,
+	"enable": AutoBuiltinToolsEarly, "enabled": AutoBuiltinToolsEarly,
+}
+
+// AutoBuiltinToolsInvalidMessage 为自动打开内置工具方式写法无效时的报错（.env 校验、启动时的无效项与管理页保存共用）
+const AutoBuiltinToolsInvalidMessage = "AUTO_BUILTIN_TOOLS 必须是 off、fallback 或 early（false、0、no、none、disable、disabled 按 off，true、1、yes、on、enable、enabled 按 early）"
+
+// NormalizeAutoBuiltinTools 规范自动打开内置工具方式的写法：去掉首尾空白、改为小写，开关式写法换成 off 或 early（见 autoBuiltinToolsAliases）；
+// 不认识的值原样返回，由校验报错（启动时按默认 early 并在管理页提示）
+func NormalizeAutoBuiltinTools(value string) string {
+	mode := strings.ToLower(strings.TrimSpace(value))
+	if alias, ok := autoBuiltinToolsAliases[mode]; ok {
+		return alias
+	}
+	return mode
+}
+
+// AutoBuiltinToolsOrDefault 返回自动打开内置工具方式的规范写法，空值按默认 early（没有写这一项的 Config{} 字面量与默认值相同）
+func AutoBuiltinToolsOrDefault(value string) string {
+	if mode := NormalizeAutoBuiltinTools(value); mode != "" {
+		return mode
+	}
+	return AutoBuiltinToolsEarly
 }
 
 // NormalizeExtraPoolMode 规范补充池使用方式的写法：去掉首尾空白、改为小写（不认识的值原样返回，由校验报错）
@@ -317,6 +356,9 @@ type Config struct {
 	// FullOutputWrap 为 full- 请求是否用工具包裹（FULL_OUTPUT_WRAP，默认开启，保存后对新请求立即生效）：关闭时 full- 一律改用结束标记
 	// [[END]] 加核对（docs/anti-truncation.md 3.6.2 第 1 条；ANTI_TRUNCATION_MAX_ROUNDS=0 时不加标记，见 docs/protocol.md 的结束标记一节）
 	FullOutputWrap bool `json:"full_output_wrap"`
+	// AutoBuiltinTools 为自动打开内置工具的方式（AUTO_BUILTIN_TOOLS：off、fallback 或 early，默认 early，保存后对新请求立即生效，docs/auto-tools.md）：
+	// 客户端没声明任何函数与内置工具时，由本服务替请求打开 google_search、url_context、code_execution（模型目录支持时）。按小写保存，空值按 early
+	AutoBuiltinTools string `json:"auto_builtin_tools"`
 	// FirstEventTimeout 为每次尝试等待首个上游事件的上限：超时只取消这一次尝试并按超时换号重试；0 表示关闭（默认），
 	// 思考很长的模型可能很久才有第一个事件
 	FirstEventTimeout time.Duration `json:"-"`
@@ -467,6 +509,8 @@ func Default() Config {
 		AntiTruncationMaxRounds:        defaultAntiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: AntiTruncationFailurePartial,
 		FullOutputWrap:                 true,
+		// 自动打开内置工具（docs/auto-tools.md 2.1）：提前开 + 失败兜底
+		AutoBuiltinTools: AutoBuiltinToolsEarly,
 	}
 }
 
@@ -674,6 +718,16 @@ func Load(path string) (Config, error) {
 		return nil
 	})
 	boolean("FULL_OUTPUT_WRAP", true, &cfg.FullOutputWrap)
+	// 自动打开内置工具：不分大小写、去首尾空白，空值沿用默认 early；false、0、no、none、disable、disabled 按 off，true、1、yes、on、enable、enabled
+	// 按 early；其他写法无效时按默认值启动并记入无效项（管理页顶部列出）
+	_ = loader.field("AUTO_BUILTIN_TOOLS", true, func(value string) error {
+		mode := NormalizeAutoBuiltinTools(value)
+		if err := validateAutoBuiltinTools(mode); err != nil {
+			return err
+		}
+		cfg.AutoBuiltinTools = mode
+		return nil
+	})
 	loadDowngradeGuard(loader, &cfg.DowngradeGuard)
 	_ = loader.field("WAA_BACKEND", false, func(value string) error {
 		cfg.WAABackend = strings.ToLower(strings.TrimSpace(value))
@@ -829,6 +883,8 @@ func (c Config) saveValues(kept map[string]string) map[string]string {
 	values["ANTI_TRUNCATION_MAX_ROUNDS"] = strconv.Itoa(c.AntiTruncationMaxRounds)
 	values["ANTI_TRUNCATION_NONSTREAM_FAILURE"] = AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure)
 	values["FULL_OUTPUT_WRAP"] = strconv.FormatBool(c.FullOutputWrap)
+	// 自动打开内置工具（按规范写法，小写；空值写默认 early）
+	values["AUTO_BUILTIN_TOOLS"] = AutoBuiltinToolsOrDefault(c.AutoBuiltinTools)
 	for key, value := range kept {
 		values[key] = value
 	}
@@ -944,6 +1000,15 @@ func validateAntiTruncationFailure(mode string) error {
 	return nil
 }
 
+// validateAutoBuiltinTools 校验自动打开内置工具的方式（AUTO_BUILTIN_TOOLS，已规范写法、开关式写法已换掉；空值按默认 early 的由调用方先换掉）：
+// off、fallback 或 early
+func validateAutoBuiltinTools(mode string) error {
+	if mode != AutoBuiltinToolsOff && mode != AutoBuiltinToolsFallback && mode != AutoBuiltinToolsEarly {
+		return errors.New(AutoBuiltinToolsInvalidMessage)
+	}
+	return nil
+}
+
 // ParseUpstreamChannels 把逗号分隔的通道列表拆成去空白的小写名称
 func ParseUpstreamChannels(value string) []string {
 	var channels []string
@@ -1055,6 +1120,8 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		AntiTruncationMaxRounds        int    `json:"anti_truncation_max_rounds"`
 		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
 		FullOutputWrap                 bool   `json:"full_output_wrap"`
+		// 自动打开内置工具（docs/auto-tools.md 2.1）
+		AutoBuiltinTools string `json:"auto_builtin_tools"`
 		// 多服务器模式：没有设置时不写这一项
 		ClusterMode string `json:"cluster_mode,omitempty"`
 		// 多服务器的容量参数与浏览器优先级（原文）：没有设置时不写
@@ -1126,6 +1193,8 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		AntiTruncationMaxRounds:        c.AntiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure),
 		FullOutputWrap:                 c.FullOutputWrap,
+		// 自动打开内置工具
+		AutoBuiltinTools: AutoBuiltinToolsOrDefault(c.AutoBuiltinTools),
 		// 多服务器模式
 		ClusterMode:            c.Cluster.Mode,
 		ClusterBrowsersPerCore: c.Cluster.BrowsersPerCore,
@@ -1200,6 +1269,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		AntiTruncationMaxRounds        *int   `json:"anti_truncation_max_rounds"`
 		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
 		FullOutputWrap                 *bool  `json:"full_output_wrap"`
+		// 自动打开内置工具：旧数据没有这一项时为默认 early
+		AutoBuiltinTools string `json:"auto_builtin_tools"`
 		// 多服务器模式：旧数据没有这一项时为没有设置（按 off）
 		ClusterMode string `json:"cluster_mode"`
 		// 多服务器的容量参数与浏览器优先级（原文）：没有这一项时为没有设置（按默认值）
@@ -1359,6 +1430,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		AntiTruncationMaxRounds:        intOrDefault(value.AntiTruncationMaxRounds, defaultAntiTruncationMaxRounds),
 		AntiTruncationNonstreamFailure: antiTruncationFailure,
 		FullOutputWrap:                 value.FullOutputWrap == nil || *value.FullOutputWrap,
+		// 自动打开内置工具：旧数据没有这一项时为默认 early
+		AutoBuiltinTools: AutoBuiltinToolsOrDefault(value.AutoBuiltinTools),
 	}
 	if err := parsed.Validate(); err != nil {
 		return err

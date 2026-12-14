@@ -9,7 +9,12 @@ import {
   useI18n,
 } from '@/i18n'
 import type { LogRow } from '@/logs'
-import { requestTruncationTags, truncationTagText, type TruncationTag } from '@/antiTruncation'
+import {
+  requestTruncationTags,
+  truncationTagHelp,
+  truncationTagText,
+  type TruncationTag,
+} from '@/antiTruncation'
 import UiIcon from './UiIcon.vue'
 
 const props = defineProps<{ row: LogRow }>()
@@ -26,13 +31,13 @@ const speed = computed(() => {
   return { value: usage.average_tokens_per_second, help: t('logs.averageSpeedTotalHelp') }
 })
 
-// truncationTags 为“结束原因”旁的抗截断标签（续写、救不回、换号、工具包裹、中断、结尾形态等）：只按 request.finished 已有的字段显示，
-// 旧记录与旧版服务端没有这些字段时为空
+// truncationTags 为“结束原因”旁的抗截断标签（续写、救不回、换号、工具包裹、自动打开内置工具、中断、结尾形态等）：只按 request.finished
+// 已有的字段显示，旧记录与旧版服务端没有这些字段时为空
 const truncationTags = computed(() => {
   const separator = locale.value === 'zh-CN' ? '、' : ', '
   return requestTruncationTags(request.value).map((tag: TruncationTag) => ({
     text: truncationTagText(tag, tf, separator),
-    help: tag.help === undefined ? '' : tf(tag.help, tag.values),
+    help: truncationTagHelp(tag, tf, separator),
     tone: tag.tone,
   }))
 })

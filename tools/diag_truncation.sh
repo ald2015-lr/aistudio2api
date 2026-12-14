@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # AIStudio2API 抗截断诊断（docs/anti-truncation.md 7.1 的只读命令）：按“模型 × 通道”统计文本生成请求里疑似没写完的回复
 # （首事件或交出内容后失败、异常结束、只有思考、结尾不完整等）、写到客户端上限的回复与按设计如实返回的拦截，抗截断第 1 步之后另有
-# 请求形态（req_flags）、救援结果（recovery）与“反复中断”（interrupts）的统计；第 1 步之前写入的旧记录（stream、delivered 为 -1）
-# 按旧口径统计，新旧记录混在统计窗口里不会错分。
+# 请求形态（req_flags）、救援结果（recovery）与“反复中断”（interrupts）的统计，以及自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 7.3）
+# 的提前打开、兜底打开（即兜底额外发送的次数）、想调没打开与停用的次数；第 1 步之前写入的旧记录（stream、delivered 为 -1）按旧口径统计，
+# 新旧记录混在统计窗口里不会错分。
 # 只读：账本以只读方式打开（服务运行时按只读读者打开，没有 -wal 时加 immutable=1；有 -wal 而没有 -shm 或只读打开失败时复制到系统临时
 # 目录再读，用后删除，程序目录不动），运行日志只读；不联网、不访问管理接口、不改任何配置或文件。只输出聚合数字，不输出正文、请求 ID、
 # 账号或错误原文；中断记录只取原因码，不取标志里的函数名。
@@ -123,6 +124,8 @@ HARD = {"prohibited_content", "spii", "blocklist"}
 POLICY = {"safety", "recitation", "language"}
 SAVABLE = {"other", "unspecified", "malformed_function_call", "unexpected_tool_call"}
 TOOLISH = {"unexpected_tool_call", "malformed_function_call"}
+AUTO_TOOLS = ("search", "url", "code")              # 自动打开内置工具的标志后缀：auto_*（提前打开）、regen_*（兜底打开）、want_*（想调没打开）
+AUTO_FLAGS = {p + t for p in ("auto_", "regen_", "want_") for t in AUTO_TOOLS} | {"auto_off"}
 NOCONT = {"too_many_tool_calls", "missing_thought_signature"}   # 判定表第 16a 行：不是拦截理由，第一期不续写、只标“没写完”
 CUT = ("stream closed before finish", "协议位置", "首事件后空闲期限", "总时长上限", "等待回复超时")
 def classify(r):
@@ -162,6 +165,7 @@ capped, unknown_cap, flagged = collections.Counter(), collections.Counter(), col
 outcomes, triggered = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
 trial = collections.defaultdict(collections.Counter)
 inter, seqs = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+auto = collections.defaultdict(collections.Counter)
 for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
     kind = classify(r)
@@ -175,6 +179,16 @@ for r in rows:
     else:
         unknown_cap[key] += 1
     flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
+    # 网关替请求自动打开过内置工具（auto_*、regen_*）：“要求联网但没开工具”一项不计这样的记录（no_tools、ask_search 描述的是客户端的请求）
+    auto_handled = any(f.startswith(("auto_", "regen_")) for f in flags)
+    if AUTO_FLAGS & set(flags):
+        a = auto[key]
+        early = any("auto_" + t in flags for t in AUTO_TOOLS)
+        a["early"] += early
+        a["early_used"] += early and "auto_used" in flags
+        a["regen"] += sum("regen_" + t in flags for t in AUTO_TOOLS)   # 每个兜底打开的工具恰好对应一次额外发送
+        a["want"] += any("want_" + t in flags for t in AUTO_TOOLS)
+        a["off"] += "auto_off" in flags
     for flag in flags:
         flagged[key][flag] += 1
         if kind.startswith("疑似"):
@@ -200,7 +214,7 @@ for r in rows:
         inter[key]["同因连续"] += any(a == b for a, b in zip(causes, causes[1:]))
         if len(causes) >= 2:
             seqs[key][">".join(causes[:4]) + (">…" if len(causes) > 4 else "")] += 1
-        if "no_tools" in flags and "ask_search" in flags:
+        if "no_tools" in flags and "ask_search" in flags and not auto_handled:
             inter[key]["联网"] += 1
             inter[key]["联网且工具类"] += any(c in TOOLISH or ",ghost" in i for c, i in zip(causes, items))
 def pct(values, p):
@@ -230,6 +244,10 @@ for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
     if outcomes[key]:
         print("  抗截断处理（按请求）：" + "，".join("%s %d" % kv for kv in outcomes[key].most_common())
               + ("；触发原因（按次数）：" + "，".join("%s %d" % kv for kv in triggered[key].most_common()) if triggered[key] else ""))
+    if auto[key]:
+        a = auto[key]
+        print("  自动打开内置工具：提前打开 %d（其中用上 %d），兜底打开 %d（即兜底额外发送 %d 次），想调没打开 %d，因上游报错停用 %d"
+              % (a["early"], a["early_used"], a["regen"], a["regen"], a["want"], a["off"]))
     if inter[key]:
         i = inter[key]
         print("  反复中断（第 1 步之后的记录 %d 个）：中断 0 次 %d，1 次 %d，2 次 %d，3 次及以上 %d；同因连续 2 次以上 %d；要求联网但没开工具 %d（其中出现工具类中断 %d）"

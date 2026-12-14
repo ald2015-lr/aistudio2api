@@ -1195,7 +1195,7 @@ func (c *Client) sendBuild(
 		if err != nil {
 			return err
 		}
-		return settleBuildStreamBreak(ctx, decoder, rounds != nil && rounds.delivered.Load() && content)
+		return settleBuildStreamBreak(ctx, decoder, rounds.deliveredOrHeld() && content)
 	}, nil
 }
 

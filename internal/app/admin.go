@@ -1590,6 +1590,15 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	if value.FullOutputWrap != nil {
 		fullOutputWrap = *value.FullOutputWrap
 	}
+	// 自动打开内置工具（AUTO_BUILTIN_TOOLS）：旧版页面保存时不带该字段，沿用现值；开关式写法换成 off 或 early（config.NormalizeAutoBuiltinTools），
+	// 其余不是 off、fallback 或 early 时由下面的 Validate 拒绝保存
+	autoBuiltinTools := saved.AutoBuiltinTools
+	if value.AutoBuiltinTools != nil {
+		autoBuiltinTools = config.NormalizeAutoBuiltinTools(*value.AutoBuiltinTools)
+		if autoBuiltinTools == "" {
+			return api.RuntimeConfig{}, invalidConfigError(errors.New(config.AutoBuiltinToolsInvalidMessage))
+		}
+	}
 	// 单账户每分钟上限：旧版页面保存时不带该字段，沿用现值（0 表示关闭，不能用零值判断是否缺省）
 	accountRPMLimit := saved.AccountRPMLimit
 	if value.AccountRPMLimit != nil {
@@ -1742,6 +1751,8 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		AntiTruncationMaxRounds:        antiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: antiTruncationFailure,
 		FullOutputWrap:                 fullOutputWrap,
+		// 自动打开内置工具
+		AutoBuiltinTools: autoBuiltinTools,
 	}
 	if err := cfg.Validate(); err != nil {
 		return api.RuntimeConfig{}, invalidConfigError(err)
@@ -2377,6 +2388,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 	quotaProbeLimit := cfg.QuotaProbeLimit
 	antiTruncationMaxRounds := cfg.AntiTruncationMaxRounds
 	antiTruncationFailure := config.AntiTruncationFailureOrDefault(cfg.AntiTruncationNonstreamFailure)
+	autoBuiltinTools := config.AutoBuiltinToolsOrDefault(cfg.AutoBuiltinTools)
 	streamPlaygroundModels := append([]string{}, cfg.StreamPlaygroundModels...)
 	primaryModels := append([]string{}, cfg.PrimaryModels...)
 	ultraPrimaryModels := append([]string{}, cfg.UltraPrimaryModels...)
@@ -2447,6 +2459,8 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		AntiTruncationMaxRounds:        &antiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: &antiTruncationFailure,
 		FullOutputWrap:                 &cfg.FullOutputWrap,
+		// 自动打开内置工具（读取时总是返回）
+		AutoBuiltinTools: &autoBuiltinTools,
 	}
 }
 

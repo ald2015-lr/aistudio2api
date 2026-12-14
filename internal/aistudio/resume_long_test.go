@@ -192,7 +192,7 @@ func TestResumeLongStopSequenceAcrossSeam(t *testing.T) {
 	if summarizeLong(delivered).text != "第一段，" || state.stopPending != "结束" || len(state.held) != 0 || len(state.observed.visible) == 0 {
 		t.Fatalf("交出：已交出 %q 暂存 %q 扣住 %d 观察 %d", summarizeLong(delivered).text, state.stopPending, len(state.held), len(state.observed.visible))
 	}
-	if given, _, _ := state.clone().GiveUp("没有可换的账号", errors.New("没有可换的账号")); summarizeLong(given).text != "结束" ||
+	if given, _, _ := state.clone().GiveUp(context.Background(), "没有可换的账号", errors.New("没有可换的账号")); summarizeLong(given).text != "结束" ||
 		rescueFinish(given).FinishReason != "max_tokens" {
 		t.Fatalf("换不成时暂存的正文应照已写内容交出: %+v", given)
 	}

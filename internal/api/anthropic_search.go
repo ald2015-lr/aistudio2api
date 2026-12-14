@@ -29,14 +29,15 @@ func anthropicSearchCipher(apiKey string) cipher.AEAD {
 	return aead
 }
 
-// anthropicSearchBlocks 将上游实际查询和来源投影为服务端工具块
+// anthropicSearchBlocks 将上游实际查询和来源投影为服务端工具块。本服务自动打开的搜索（Event.AutoSearch，AUTO_BUILTIN_TOOLS）跳过：不输出搜索块、
+// 不报搜索次数（不让下游按次计费），来源照“没有搜索查询”的写法以 Sources: 列表追加在正文末尾（docs/auto-tools.md 7.1）
 func anthropicSearchBlocks(events []aistudio.Event, apiKey string) ([]anthropicContentBlock, int) {
 	queries := make([]string, 0)
 	sources := make([]aistudio.GroundingChunk, 0)
 	seenQueries := make(map[string]bool)
 	seenSources := make(map[string]bool)
 	for _, event := range events {
-		if event.Grounding == nil {
+		if event.Grounding == nil || event.AutoSearch {
 			continue
 		}
 		for _, query := range event.Grounding.WebSearchQueries {

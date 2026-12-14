@@ -508,7 +508,7 @@ func TestResumeGiveUp(t *testing.T) {
 		events, _, _ := rescueRunRequest(t, resumeClient(t, upstream, model, defaults), upstream, context.Background(), request)
 		resumable := resumableFrom(t, events)
 		cause := errors.New("没有可换的账号")
-		given, progress, err := resumable.State.GiveUp("没有可换的账号", cause)
+		given, progress, err := resumable.State.GiveUp(context.Background(), "没有可换的账号", cause)
 		if failure {
 			var failed *AntiTruncationFailedError
 			if !errors.As(err, &failed) || len(given) != 0 || progress.Result != "failed" || progress.Recovery != "failed:switch" {
@@ -551,7 +551,7 @@ func TestResumeSwitchExtensionCounts(t *testing.T) {
 		!reflect.DeepEqual(state.run.triggers, []string{"extend", "switch"}) {
 		t.Fatalf("交出：调用=%d 救援=%d 延长=%d 触发=%v", len(calls), state.run.rescues, state.run.extensions, state.run.triggers)
 	}
-	if _, given, _ := state.clone().GiveUp("没有可换的账号", errors.New("没有可换的账号")); given.Result != "partial" || given.Rescues != 1 ||
+	if _, given, _ := state.clone().GiveUp(context.Background(), "没有可换的账号", errors.New("没有可换的账号")); given.Result != "partial" || given.Rescues != 1 ||
 		given.Recovery != "partial:extend,switch" {
 		t.Fatalf("换不成：%+v", given)
 	}
@@ -707,10 +707,10 @@ func TestResumeStopSequenceAcrossSeam(t *testing.T) {
 	if state.stopPending != "结束" || state.text != "第一段，结束" || summarizeLong(state.held).text != "第一段，" {
 		t.Fatalf("交出：暂存=%q 已写=%q 扣住=%q", state.stopPending, state.text, summarizeLong(state.held).text)
 	}
-	if _, given, _ := state.clone().GiveUp("没有可换的账号", errors.New("没有可换的账号")); given.Result != "partial" {
+	if _, given, _ := state.clone().GiveUp(context.Background(), "没有可换的账号", errors.New("没有可换的账号")); given.Result != "partial" {
 		t.Fatalf("换不成：%+v", given)
 	}
-	if given, _, _ := state.clone().GiveUp("没有可换的账号", errors.New("没有可换的账号")); summarizeLong(given).text != "第一段，结束" {
+	if given, _, _ := state.clone().GiveUp(context.Background(), "没有可换的账号", errors.New("没有可换的账号")); summarizeLong(given).text != "第一段，结束" {
 		t.Fatalf("换不成时暂存的正文应照已写内容交出: %q", summarizeLong(given).text)
 	}
 

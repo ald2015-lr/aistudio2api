@@ -35,6 +35,10 @@ type chatRequest struct {
 	WebSearchOptions    json.RawMessage   `json:"web_search_options"`
 	// VideoConfig 为 Omni 视频设置扩展字段（OpenAI SDK 的 extra_body 会合并到顶层），见 omni_video.go
 	VideoConfig *videoConfigRequest `json:"video_config"`
+	// Functions、FunctionCall 为旧版的函数声明与调用要求（functions、function_call）：协议层不映射，只用来把映射结果标成“客户端声明过工具”
+	// （Tools.Dropped，自动打开内置工具据此不动手，docs/auto-tools.md 3.1）：functions 为非空数组或 function_call 为非 null 的任何值（含 "none"）即算
+	Functions    json.RawMessage `json:"functions,omitempty"`
+	FunctionCall json.RawMessage `json:"function_call,omitempty"`
 }
 
 type chatStreamOptions struct {
@@ -243,6 +247,8 @@ func (request chatRequest) toGenerateRequest(id string) (aistudio.GenerateReques
 	if err != nil {
 		return aistudio.GenerateRequest{}, err
 	}
+	// 旧版 functions/function_call：只记下“客户端声明过工具”，映射照旧
+	tools.Dropped = rawToolsDeclared(request.Functions) || rawJSONConfigured(request.FunctionCall)
 	if rawJSONConfigured(request.WebSearchOptions) {
 		var options struct {
 			SearchContextSize string          `json:"search_context_size"`

@@ -63,8 +63,11 @@ func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string 
 	return flags
 }
 
-// requestFlagOrder 为请求形态标志的顺序（与 RequestFlags 相同）
-var requestFlagOrder = []string{"functions", "required", "google", "schema", "long", "full", "wrap", "no_tools", "ask_search", "ask_url", "tool_history"}
+// requestFlagOrder 为请求形态标志的顺序（与 RequestFlags 相同）；末尾是自动打开内置工具在 Generate 里补的 11 个（docs/auto-tools.md 7.3，经
+// InterruptRecord.addFlag 补上，RequestFlags 本身不返回它们）：auto_search、auto_url、auto_code 为提前打开，regen_* 为兜底打开，want_* 为模型想调但没打开，
+// auto_used 为自动工具确实用上了，auto_off 为本请求因上游报错停用了自动工具
+var requestFlagOrder = []string{"functions", "required", "google", "schema", "long", "full", "wrap", "no_tools", "ask_search", "ask_url", "tool_history",
+	"auto_search", "auto_url", "auto_code", "regen_search", "regen_url", "regen_code", "want_search", "want_url", "want_code", "auto_used", "auto_off"}
 
 // insertRequestFlag 按 requestFlagOrder 的顺序把 flag 插进逗号分隔的标志（已有时原样返回、changed 为假）
 func insertRequestFlag(flags string, flag string) (string, bool) {

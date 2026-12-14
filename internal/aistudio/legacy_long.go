@@ -240,10 +240,16 @@ func (round *legacyRound) usageOrEstimate(request GenerateRequest, first bool) U
 	return *estimate
 }
 
-// legacyMayRegenerate 判断只有一轮就结束的第一轮可能被 Generate 重新生成放弃：还没向下游交出任何事件，结束原因又是 Generate 因之重新生成的
-// （regenerableFinish），或工具约束要求必须调用（扣住事件时还没交出事件就是还没有调用）。不看抗截断的空回复、只有思考
-func legacyMayRegenerate(rounds *longOutputRounds, finishReason string) bool {
-	return rounds != nil && !rounds.delivered.Load() && (regenerableFinish(finishReason) || rounds.holdsTools)
+// legacyMayRegenerate 判断只有一轮就结束的第一轮可能被 Generate 重新生成放弃（finish 为这一轮的结束事件，没有时为 nil）：还没向下游交出任何事件
+// （自动打开内置工具的观察器扣着的事件按已交出算：不兜底时随后原样放出，与 off 相同），结束原因又是 Generate 因之重新生成的（regenerableFinish），或
+// 工具约束要求必须调用（扣住事件时还没交出事件就是还没有调用）；或者观察器扣着的事件在解码结束后还可能兜底放弃这一轮（mayFallback：legacy 不扣思考，
+// 扣着的是截住的幽灵调用或代码执行片段；兜底时不写这一轮的轮末报告，免得与随后的 L3 前后矛盾，docs/auto-tools.md 5.5 的口径。只有 commit 不通过——
+// 次数用完、准入被拒、期限不够——而没兜底时与“第一轮可能重新生成却没有重新生成”一样不报告）。不看抗截断的空回复、只有思考
+func legacyMayRegenerate(rounds *longOutputRounds, finishReason string, finish *Event) bool {
+	if rounds == nil {
+		return false
+	}
+	return (!rounds.deliveredOrHeld() && (regenerableFinish(finishReason) || rounds.holdsTools)) || (!rounds.delivered.Load() && rounds.auto.mayFallback(finish))
 }
 
 // legacyRoundDecoder 为中断记录读这一轮解码状态的视图：官网续写编码的这一轮不另记“中间帧续写凭证”（抗截断之后才有的观测），其余照 FrameDecoder
@@ -556,7 +562,7 @@ func (c *Client) decodeLegacyLongRounds(
 			}
 		}
 		// 第一轮就结束、还可能被重新生成放弃时不报告这一轮结束（不重新生成时只有一轮，等同普通请求）
-		if next || round > 0 || !legacyMayRegenerate(rounds, finishReason) {
+		if next || round > 0 || !legacyMayRegenerate(rounds, finishReason, state.finish) {
 			reportContinuation(ctx, progress)
 		}
 		// 中断记录的下一步：第一轮就结束时由 Generate 写（还可能重新生成）

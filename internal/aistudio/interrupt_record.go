@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -76,6 +77,25 @@ func (record *InterruptRecord) add(segment interruptSegment) int {
 	return sequence
 }
 
+// setDelivered 改第 sequence 段（从 1 计）的“已交出”，再以新的序列化结果调用 publish（见 generationTrail.undeliverPending）
+func (record *InterruptRecord) setDelivered(sequence int, delivered bool) {
+	if record == nil || sequence <= 0 {
+		return
+	}
+	record.mu.Lock()
+	if sequence > len(record.segments) {
+		record.mu.Unlock()
+		return
+	}
+	record.segments[sequence-1].delivered = delivered
+	text := record.encodeLocked()
+	publish := record.publish
+	record.mu.Unlock()
+	if publish != nil {
+		publish(text)
+	}
+}
+
 // OnFlags 登记请求形态标志补上一项（第 3 步起 Generate 决定用工具包裹时补 wrap，见 addFlag）之后的接收方（生成服务写进访问日志）
 func (record *InterruptRecord) OnFlags(publish func(string)) {
 	if record == nil {
@@ -99,6 +119,16 @@ func (record *InterruptRecord) addFlag(flag string) {
 	if changed && publish != nil {
 		publish(flags)
 	}
+}
+
+// hasFlag 判断请求形态标志里有 flag。nil 安全
+func (record *InterruptRecord) hasFlag(flag string) bool {
+	if record == nil || flag == "" {
+		return false
+	}
+	record.mu.Lock()
+	defer record.mu.Unlock()
+	return slices.Contains(strings.Split(record.flags, ","), flag)
 }
 
 // requestFlags 返回请求形态标志，没有时为“无”
@@ -667,8 +697,9 @@ func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decod
 	if recordCause != "" {
 		cause, code = recordCause, -1
 	}
-	// 已交出按这次生成结束时取（判定表 3.4 的 D）：Generate 放行事件时调 rounds.markDelivered()，扣住与暂存的不算
-	delivered := trail.rounds != nil && trail.rounds.delivered.Load()
+	// 已交出按这次生成结束时取（判定表 3.4 的 D）：Generate 放行事件时调 rounds.markDelivered()，扣住与暂存的不算；自动打开内置工具的观察器扣着、
+	// 不兜底时随后原样放出的事件算（兜底放弃这次时由 undeliverPending 改回）
+	delivered := trail.rounds.deliveredOrHeld()
 	segment := interruptSegment{
 		stage: tap.stage, cause: cause, code: code, delivered: delivered,
 		textBytes: tap.textBytes, thoughtBytes: tap.thoughtBytes, functions: tap.functions, functionParts: tap.functionParts,
@@ -716,6 +747,16 @@ func (trail *generationTrail) breakShape() string {
 // antiTruncation 判断本次 Generate 在抗截断范围内（建出了续写计划）
 func (trail *generationTrail) antiTruncation() bool {
 	return trail != nil && trail.rounds != nil && trail.rounds.antiTruncation
+}
+
+// undeliverPending 把还没写下一步的那一段改为未交出：自动打开内置工具的观察器扣着的事件在这次生成结束时按已交出记（不兜底时随后原样放出，与原来
+// 相同），兜底放弃这次发送时扣住的事件不交出（docs/auto-tools.md 5.3）。没有待定的段时什么也不做
+func (trail *generationTrail) undeliverPending() {
+	if trail == nil || trail.pending == nil || !trail.pending.delivered {
+		return
+	}
+	trail.pending.delivered = false
+	trail.record.setDelivered(trail.sequence, false)
 }
 
 // markSameCauseTool 把还没写下一步的那一段的同因类别改为工具类：结束原因不是工具类、但这一段有想调工具的迹象时（续写循环在每段结束时、
