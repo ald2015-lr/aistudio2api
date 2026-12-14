@@ -4,6 +4,8 @@
 *.so
 *.dylib
 /aistudio2api
+# 节点 glibc 较旧时用的静态编译程序（不忽略的话，之后再编译时 vcs.modified 为 true，主控就不用它）
+/aistudio2api-node
 /dist/
 
 # 本地配置与运行状态
