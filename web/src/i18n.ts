@@ -195,6 +195,23 @@ const zhCN = {
   'logs.truncHint': '已加工具说明',
   'logs.truncHintHelp':
     '模型想调用工具（没开工具却要求联网等）而中断，重新生成或续写时告诉它本次没有可用工具',
+  'logs.autoToolsEarly': '已自动打开：{tools}',
+  'logs.autoToolsEarlyHelp':
+    '请求没声明工具，最后一条用户消息里有联网搜索、读链接或运行代码的迹象，网关第一次就打开了对应的内置工具（AUTO_BUILTIN_TOOLS=early）{used}',
+  'logs.autoToolsUsed': '；工具已用上',
+  'logs.autoToolsUnused': '；这次没用上',
+  'logs.autoToolsRegen': '重新生成时打开：{tools}',
+  'logs.autoToolsRegenHelp':
+    '模型去调没开的内置工具而失败，客户端还没收到内容，网关在同一账号打开该工具重新生成（每打开一个工具即多发一次，占用交出前重新生成的每请求 2 次）',
+  'logs.autoToolsWanted': '模型想调：{tools}（没打开）',
+  'logs.autoToolsWantedHelp':
+    '模型去调了没开的内置工具，或最后一条消息要求读链接、但请求里有带凭据或一次性参数的链接，没有打开（模型不支持、已交出内容、重新生成次数用完、链接带凭据等），原因见请求日志',
+  'logs.autoToolsOff': '自动工具已停用',
+  'logs.autoToolsOffHelp':
+    '带自动工具的发送遇到上游错误（400、429、5xx），本请求之后不再自动打开内置工具，原因见请求日志',
+  'logs.autoToolSearch': '搜索',
+  'logs.autoToolURL': '读网页',
+  'logs.autoToolCode': '代码执行',
   'logs.truncAskSearch': '要求联网但没开工具',
   'logs.truncAskSearchHelp':
     '提示里有联网、搜索类词语，但请求没有开启搜索工具（模型名加 -online 可开启）；模型想去搜索时容易反复中断',
@@ -520,6 +537,13 @@ const zhCN = {
   'settings.fullOutputWrapHelp':
     '开启（默认）时，能包裹的 full- 请求让模型通过内部函数 final 分段交付、写完的那一段标明写完，网关据此判断有没有写完并还原成普通文字，客户端看不到函数调用。只包模型输出：客户端写的用户消息、系统提示与历史原文一字不改，只在系统指令末尾追加一段交付格式说明；降级后的续写轮去掉 final。带函数声明、Google 内置工具（含 -online）、结构化输出、tool_choice=none、历史里有函数调用或以模型轮结尾、官网续写模型的请求不包裹（能加结束标记的改用结束标记）；模型不配合（发一段就停等）时本请求自动降级为结束标记，同一模型连续 3 次发一段就停时暂停包裹 30 分钟。关闭后 full- 一律改用结束标记 [[END]]，缺标记时发一轮核对。对应 FULL_OUTPUT_WRAP。',
   'settings.invalidAntiTruncationMaxRounds': '每个请求最多救援轮数应为 0 到 8 的整数',
+  'settings.autoBuiltinTools': '自动打开内置工具（搜索 / 读网页 / 代码执行）',
+  'settings.autoBuiltinToolsEarly': '提前开 + 失败兜底（默认）',
+  'settings.autoBuiltinToolsFallback': '失败后才开',
+  'settings.autoBuiltinToolsOff': '关闭',
+  'settings.autoBuiltinToolsHelp':
+    '客户端没声明任何工具、模型又需要联网搜索、读网页或运行代码时，由网关替请求打开对应的 Google 内置工具（模型支持时才开）。升级后默认开启，想保持原先行为请选“关闭”。“失败后才开”：模型去调没开的工具而失败、客户端还没收到内容时，同账号打开它重新生成。每请求上限不变（1 次 + 交出前重新生成 2 次），但先思考再去调工具的请求原来发 1 次就以空回复结束，现在会多发 1–2 次换一个正常回答；为此最后一条消息带“搜、查一下、最新消息、新闻、天气、价格、代码、计算”这类字眼或 http(s)://、www. 网址的流式请求，思考通常最多晚约 15 秒显示；其他流式请求的思考照常实时显示（这类请求先思考再调工具时兜不了底）。“提前开 + 失败兜底”：最后一条用户消息明确要求联网搜索、打开链接或运行代码时第一次就打开，其余照“失败后才开”。角色扮演里直接问天气等也会打开搜索，以角色扮演为主时建议选“失败后才开”。读网页由 Google 服务器访问消息里的链接，带登录凭据、一次性验证或签名参数的链接不会自动打开。打开后回复会带搜索来源或代码执行结果，可能更慢、用量更多；搜索额度用完时上游可能返回 429，认不出是搜索额度时账号照原规则冷却。客户端自己声明了函数或工具、模型名带 -online、tool_choice=none、结构化输出的请求不受影响；已交出内容后不改工具。保存后对新请求立即生效。对应 AUTO_BUILTIN_TOOLS。',
+  'settings.invalidAutoBuiltinTools': '自动打开内置工具应为 off、fallback 或 early',
   'settings.activeValue': '当前生效',
   'settings.pendingService': '已保存值将在下次生成服务启动时生效',
   'settings.pendingManagement':
@@ -1257,7 +1281,7 @@ const zhCN = {
   'settings.helpExpand': '展开说明',
   'settings.helpCollapse': '收起说明',
   'settings.liveHint':
-    'Worker 数、并发、单账号每分钟请求上限、账户选择策略、超时、上游通道、临时对话、IP 池、自动续写与抗截断、API 密钥等保存后立即生效；账户目录、默认代理、WAA 后端需要重启生成服务；监听地址需要重启管理进程。',
+    'Worker 数、并发、单账号每分钟请求上限、账户选择策略、超时、上游通道、临时对话、IP 池、自动续写与抗截断、自动打开内置工具、API 密钥等保存后立即生效；账户目录、默认代理、WAA 后端需要重启生成服务；监听地址需要重启管理进程。',
   'logs.categoryAll': '全部',
   'logs.categoryRequest': '请求',
   'logs.categoryAccount': '账户',
@@ -2490,6 +2514,23 @@ const en: Record<TranslationKey, string> = {
   'logs.truncHint': 'Tool notice added',
   'logs.truncHintHelp':
     'The model broke off while trying to call a tool (for example asked to go online without tools), so regeneration or continuation told it that no tools are available this time',
+  'logs.autoToolsEarly': 'Auto-enabled: {tools}',
+  'logs.autoToolsEarlyHelp':
+    'The request declared no tools and the last user message asked to search the web, read a link or run code, so the gateway enabled the matching built-in tool from the first attempt (AUTO_BUILTIN_TOOLS=early){used}',
+  'logs.autoToolsUsed': '; the tool was used',
+  'logs.autoToolsUnused': '; not used this time',
+  'logs.autoToolsRegen': 'Enabled on regeneration: {tools}',
+  'logs.autoToolsRegenHelp':
+    'The model called a built-in tool that was not enabled and failed before anything reached the client, so the gateway regenerated on the same account with that tool enabled (one extra send per tool enabled, counted against the 2 regenerations per request before delivery)',
+  'logs.autoToolsWanted': 'Model wanted: {tools} (not enabled)',
+  'logs.autoToolsWantedHelp':
+    'The model called a built-in tool that was not enabled, or the last message asked to read a link while the request has a link carrying credentials or one-time parameters, and the tool stayed off (the model does not support it, content was already delivered, regenerations were used up, a link carries credentials and so on); see the request log for the reason',
+  'logs.autoToolsOff': 'Auto tools disabled',
+  'logs.autoToolsOffHelp':
+    'A send with auto-enabled tools hit an upstream error (400, 429, 5xx), so this request no longer enables built-in tools automatically; see the request log for the reason',
+  'logs.autoToolSearch': 'Search',
+  'logs.autoToolURL': 'URL context',
+  'logs.autoToolCode': 'Code execution',
   'logs.truncAskSearch': 'Asked to search without tools',
   'logs.truncAskSearchHelp':
     'The prompt asks to go online or search, but the request has no search tool (add -online to the model name to enable it); the model tends to break off repeatedly when it tries to search',
@@ -2829,6 +2870,13 @@ const en: Record<TranslationKey, string> = {
     "When on (default), full- requests that can be wrapped have the model deliver the reply in chunks through the internal function final and mark the chunk that finishes the reply; the gateway uses this to tell whether the reply is finished and turns it back into plain text, so the client never sees the function call. Only the model output is wrapped: the client's user messages, system prompt and history are left as written, and only a delivery-format note is appended to the system instruction; after a fallback, continuation rounds drop final. Requests with function declarations, Google built-in tools (including -online), structured output, tool_choice=none, function calls in the history or a trailing model turn, and models with official continuation are not wrapped (they use the end marker where it applies). When the model does not cooperate (for example stops after one chunk) the request falls back to the end marker, and a model that stops after one chunk 3 times in a row is not wrapped for 30 minutes. When off, full- always uses the end marker [[END]] with one check round when it is missing. Same as FULL_OUTPUT_WRAP.",
   'settings.invalidAntiTruncationMaxRounds':
     'Rescue rounds per request must be an integer from 0 to 8',
+  'settings.autoBuiltinTools': 'Auto-enable built-in tools (Search / URL context / Code execution)',
+  'settings.autoBuiltinToolsEarly': 'Early + fallback (default)',
+  'settings.autoBuiltinToolsFallback': 'Only after a failed call',
+  'settings.autoBuiltinToolsOff': 'Off',
+  'settings.autoBuiltinToolsHelp':
+    'When the client declares no tools and the model needs web search, a web page or code execution, the gateway enables the matching Google built-in tool for that request (only if the model supports it). Enabled by default after upgrading; choose "Off" to keep the previous behavior. "Only after a failed call": if the model calls a tool that is not enabled and the call fails before anything reached the client, the request is regenerated on the same account with that tool enabled. The per-request limit is unchanged (1 send + 2 regenerations), but a request where the model thinks first and then calls the tool used to end after 1 send with an empty reply and now takes 1–2 more sends to get a real answer; for streaming requests whose last message contains words such as search, look up, news, weather, price, code, calculate or compute, or an http(s):// or www. address, thinking usually shows up at most about 15 seconds later; other streaming requests show thinking in real time (if the model thinks first and then calls a tool, they cannot be retried). "Early + fallback": the tool is enabled from the first attempt when the last user message clearly asks to search the web, open a link or run code; otherwise as "Only after a failed call". Role-play questions such as asking about today\'s weather also enable search; prefer "Only after a failed call" for role-play deployments. URL context lets Google\'s servers fetch links found in the messages; links carrying credentials, one-time verification or signature parameters are never enabled automatically. Replies then carry search sources or code results, may be slower and use more tokens; when the search quota runs out the upstream may answer 429, and when it is not recognized as the search quota the account cools down as usual. Requests that declare their own functions or tools, use -online, set tool_choice=none or ask for structured output are not affected; tools never change after content was delivered. Takes effect for new requests after saving. Same as AUTO_BUILTIN_TOOLS.',
+  'settings.invalidAutoBuiltinTools': 'Auto-enable built-in tools must be off, fallback or early',
   'settings.activeValue': 'Active',
   'settings.pendingService': 'Saved values apply the next time the generation service starts',
   'settings.pendingManagement':
@@ -3607,7 +3655,7 @@ const en: Record<TranslationKey, string> = {
   'settings.helpExpand': 'Show more',
   'settings.helpCollapse': 'Show less',
   'settings.liveHint':
-    'Worker counts, concurrency, requests per minute per account, routing strategy, timeouts, upstream channels, temporary chat, the IP pool, automatic continuation and anti-truncation, the API key and the like apply immediately; the account directory, default proxy and WAA backend need a generation service restart; the listen address needs a restart of the management process.',
+    'Worker counts, concurrency, requests per minute per account, routing strategy, timeouts, upstream channels, temporary chat, the IP pool, automatic continuation and anti-truncation, auto-enabled built-in tools, the API key and the like apply immediately; the account directory, default proxy and WAA backend need a generation service restart; the listen address needs a restart of the management process.',
   'logs.categoryAll': 'All',
   'logs.categoryRequest': 'Requests',
   'logs.categoryAccount': 'Accounts',

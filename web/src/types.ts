@@ -1050,7 +1050,9 @@ export interface RequestLog {
   // rounds 为合并进回复的上游生成轮数（只在大于 1 时写）；recovery 为续写与救援的结果、触发码与标志（<结果>:<触发码,…>[;标志,…]，
   // 结果为 recovered、partial、failed、blocked、extended）；tail 为最终可见正文的结尾形态（fence 代码块没闭合、tag 标签没闭合、
   // end 以句末符号等结尾、open 停在句中；没有正文时不写）；stream 为客户端要求流式；delivered 为已向客户端交出过正文、思考或调用；
-  // req_flags 为请求形态标志（逗号分隔：functions、required、google、schema、long、full、wrap、no_tools、ask_search、ask_url、tool_history）；
+  // req_flags 为请求形态标志（逗号分隔：functions、required、google、schema、long、full、wrap、no_tools、ask_search、ask_url、tool_history；
+  // 其后是自动打开内置工具在生成时补的 auto_search、auto_url、auto_code、regen_*、want_*、auto_used、auto_off，见 docs/auto-tools.md 7.3，
+  // AUTO_BUILTIN_TOOLS=off 时与旧记录没有；no_tools、google、ask_search、ask_url 仍按客户端的请求算）；
   // interrupts 为中断记录（每次上游生成一段 <序号>.<阶段>=<原因>[,标志…]，用 ; 连接，最长 1 KB，一次中断都没有时不写）
   rounds?: number
   recovery?: string
@@ -1345,6 +1347,10 @@ export interface ServiceConfig {
   anti_truncation_max_rounds?: number
   anti_truncation_nonstream_failure?: AntiTruncationFailure
   full_output_wrap?: boolean
+  // auto_builtin_tools 为自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 2.1）：客户端没声明任何函数与内置工具、模型目录支持时，
+  // 由服务端替请求打开谷歌搜索、读网页或代码执行；early 提前开 + 失败兜底（默认），fallback 失败后才开，off 关闭。保存后对新请求立即生效。
+  // 旧版服务端不返回这个字段（按默认 early 显示，保存时旧版服务端忽略它；新版服务端总是返回，没收到时沿用现值）
+  auto_builtin_tools?: AutoBuiltinTools
   downgrade_guard: DowngradeGuardConfig
   // proxy_pool 为 IP 池设置；旧版服务端不返回，此时设置页不显示 IP 池分组，保存时也不提交（服务端沿用现值）
   proxy_pool?: ProxyPoolConfig
@@ -1375,6 +1381,9 @@ export interface ServiceConfig {
 
 // AntiTruncationFailure 为抗截断救不回时的写出方式：partial 交出已写内容、标“没写完”（默认）；error 丢掉已写内容、返回错误
 export type AntiTruncationFailure = 'partial' | 'error'
+
+// AutoBuiltinTools 为自动打开内置工具的方式：early 提前开 + 失败兜底（默认）、fallback 失败后才开、off 关闭（与原先逐字节相同）
+export type AutoBuiltinTools = 'off' | 'fallback' | 'early'
 
 // InvalidConfigValue 为一项取值无效、已按默认值生效的配置：value 为原值（凭据类配置不返回），reason 为服务端的说明，
 // environment 为取值来自进程环境变量（在设置页保存改不了它）

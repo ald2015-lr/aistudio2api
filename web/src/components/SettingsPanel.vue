@@ -41,6 +41,12 @@ import {
   antiTruncationRoundsMax,
   antiTruncationRoundsValid,
 } from '@/antiTruncation'
+import {
+  autoBuiltinToolsDefault,
+  autoBuiltinToolsFormField,
+  autoBuiltinToolsValid,
+  isAutoBuiltinTools,
+} from '@/autoTools'
 
 const props = defineProps<{
   config: ServiceConfig | null
@@ -120,6 +126,7 @@ type EditableKey =
   | 'anti_truncation_max_rounds'
   | 'anti_truncation_nonstream_failure'
   | 'full_output_wrap'
+  | 'auto_builtin_tools'
   | 'downgrade_guard'
   | 'proxy_pool'
   | 'proxy_pool_fixed'
@@ -186,6 +193,7 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'anti_truncation_max_rounds',
   'anti_truncation_nonstream_failure',
   'full_output_wrap',
+  'auto_builtin_tools',
   'downgrade_guard',
   'proxy_pool',
   'proxy_pool_fixed',
@@ -351,6 +359,7 @@ const form = reactive<ServiceConfig>({
   long_output_enabled: true,
   long_output_max_tokens: 262144,
   ...antiTruncationFormFields({}),
+  auto_builtin_tools: autoBuiltinToolsDefault,
   downgrade_guard: defaultDowngradeGuard(),
   media_output: 'inline',
   media_base_url: '',
@@ -858,6 +867,10 @@ function validate(value: ServiceConfig): string {
   if (!antiTruncationRoundsValid(value.anti_truncation_max_rounds)) {
     return t('settings.invalidAntiTruncationMaxRounds')
   }
+  // 自动打开内置工具为 off、fallback 或 early（旧版服务端不返回时没有这一项），与服务端 AUTO_BUILTIN_TOOLS 的校验一致
+  if (!autoBuiltinToolsValid(value.auto_builtin_tools)) {
+    return t('settings.invalidAutoBuiltinTools')
+  }
   const guard = value.downgrade_guard
   if (guard !== undefined && guard.enabled) {
     if (guard.models.length === 0) return t('settings.invalidDowngradeModels')
@@ -992,6 +1005,15 @@ const antiTruncationFailure = computed<string>({
   set: (value) => {
     const mode: AntiTruncationFailure = value === 'error' ? 'error' : 'partial'
     form.anti_truncation_nonstream_failure = mode
+  },
+})
+
+// autoBuiltinTools 为“自动打开内置工具”下拉框的 v-model：表单里这一项在旧版服务端时可能没有（按默认 early 显示）；
+// 下拉框只有三项，不认识的值不写进表单
+const autoBuiltinTools = computed<string>({
+  get: () => form.auto_builtin_tools ?? autoBuiltinToolsDefault,
+  set: (value) => {
+    if (isAutoBuiltinTools(value)) form.auto_builtin_tools = value
   },
 })
 
@@ -1322,6 +1344,8 @@ watch(
       form.quota_probe_limit = config.quota_probe_limit ?? 1
       // 抗截断的 4 项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这几个字段；新版服务端总是返回）
       Object.assign(form, antiTruncationFormFields(config))
+      // 自动打开内置工具：旧版服务端不返回时按默认 early 显示（保存时旧版服务端忽略这个字段；新版服务端总是返回）
+      form.auto_builtin_tools = autoBuiltinToolsFormField(config)
       // 权益规则：新版服务端总是返回（没有规则时为空数组），旧版不返回时按默认值显示
       form.ultra_only_models = [...(config.ultra_only_models ?? DEFAULT_ULTRA_ONLY_MODELS)]
       ultraOnlyModelsText.value = form.ultra_only_models.join(', ')
@@ -2699,6 +2723,27 @@ onBeforeUnmount(() => {
           </HelpField>
         </div>
       </fieldset>
+
+      <HelpField class="rounded-lg border border-[#30363d] bg-[#161b22] p-4">
+        <label class="block">
+          <span class="mb-2 block text-sm font-medium text-gray-300">{{
+            t('settings.autoBuiltinTools')
+          }}</span>
+          <UiSelect
+            v-model="autoBuiltinTools"
+            class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+            data-testid="settings-auto-builtin-tools"
+          >
+            <option value="early">{{ t('settings.autoBuiltinToolsEarly') }}</option>
+            <option value="fallback">{{ t('settings.autoBuiltinToolsFallback') }}</option>
+            <option value="off">{{ t('settings.autoBuiltinToolsOff') }}</option>
+          </UiSelect>
+          <HelpText
+            class="mt-2 block text-xs text-gray-500"
+            :text="t('settings.autoBuiltinToolsHelp')"
+          />
+        </label>
+      </HelpField>
 
       <div class="rounded-lg border border-[#30363d] bg-[#161b22] p-4">
         <HelpField>

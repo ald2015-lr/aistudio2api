@@ -5,7 +5,9 @@ import type { AntiTruncationFailure, RequestLog, ServiceConfig } from '@/types'
 //   - 设置页“每个请求最多救援轮数”的取值范围（与服务端 ANTI_TRUNCATION_MAX_ROUNDS 的校验一致：0 到 8 的整数）；
 //   - 请求卡片“结束原因”旁的标签：只按 request.finished 已有的抗截断字段（rounds、recovery、tail、req_flags、interrupts，
 //     未救回时另看 finish_reason）显示，
-//     这些字段只在生成请求上写、零值不写，旧版服务端与旧记录没有它们时不显示任何标签。标签文字在 i18n.ts（logs.trunc*，中英两份）
+//     这些字段只在生成请求上写、零值不写，旧版服务端与旧记录没有它们时不显示任何标签。标签文字在 i18n.ts（logs.trunc*，中英两份）；
+//   - 自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 7.4）的标签同样只按 req_flags 显示：auto_*（提前打开）、regen_*（兜底打开）、
+//     want_*（模型想调但没打开）、auto_used（打开的工具确实用上了）、auto_off（本请求因上游报错停用了自动工具），文字在 i18n.ts（logs.autoTool*）
 
 // antiTruncationRoundsMax、antiTruncationRoundsDefault 与服务端 ANTI_TRUNCATION_MAX_ROUNDS 的上限、默认值一致
 export const antiTruncationRoundsMax = 8
@@ -136,12 +138,14 @@ export interface TruncationCause {
 // TruncationTone 为标签的配色：ok 救回或续写成功，warn 没写完、中断与结尾形态，bad 返回了错误，info 只是说明
 export type TruncationTone = 'ok' | 'warn' | 'bad' | 'info'
 
-// TruncationTag 为请求卡片的一个标签：key 为标签文字的翻译键（占位符取自 values，{causes} 由 causes 拼出），help 为悬停说明的翻译键
+// TruncationTag 为请求卡片的一个标签：key 为标签文字的翻译键（占位符取自 values，{causes} 由 causes 拼出），help 为悬停说明的翻译键；
+// translated 为要按当前语言翻译的占位符（每项是一组翻译键，翻译后用分隔符连接，例如自动工具标签的 {tools} 与悬停说明的 {used}）
 export interface TruncationTag {
   key: TranslationKey
   tone: TruncationTone
   values: Record<string, string | number>
   causes?: TruncationCause[]
+  translated?: Record<string, TranslationKey[]>
   help?: TranslationKey
 }
 
@@ -261,8 +265,69 @@ type TruncationFields = Pick<
   'rounds' | 'recovery' | 'tail' | 'req_flags' | 'interrupts' | 'finish_reason'
 >
 
-// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、工具包裹、官网续写中断、工具说明、联网识别、中断、
-// 结尾形态的顺序）。
+// autoToolNames 为自动打开内置工具的请求标志后缀与工具显示名，按服务端打开工具的固定顺序（google_search、url_context、code_execution）
+const autoToolNames: readonly (readonly [string, TranslationKey])[] = [
+  ['search', 'logs.autoToolSearch'],
+  ['url', 'logs.autoToolURL'],
+  ['code', 'logs.autoToolCode'],
+]
+
+// autoToolList 返回带 <prefix>_<工具> 标志的工具显示名（按固定顺序）
+function autoToolList(flags: Set<string>, prefix: string): TranslationKey[] {
+  return autoToolNames.filter(([suffix]) => flags.has(`${prefix}_${suffix}`)).map(([, key]) => key)
+}
+
+// autoToolsHandled 判断请求带自动打开内置工具的 auto_*（提前打开、用上、停用）或 regen_*（兜底打开）标志：这时网关已替请求打开过内置工具，
+// 不再显示“要求联网但没开工具”（ask_search、no_tools 仍描述客户端的请求）
+function autoToolsHandled(flags: Set<string>): boolean {
+  return [...flags].some((flag) => flag.startsWith('auto_') || flag.startsWith('regen_'))
+}
+
+// autoToolTags 返回自动打开内置工具的标签（docs/auto-tools.md 7.4）：已自动打开（auto_*，悬停说明按 auto_used 写用没用上）、重新生成时打开
+// （regen_*，每个即多发了一次）、模型想调（want_*，没打开）、自动工具已停用（auto_off）；没有这些标志（旧记录、AUTO_BUILTIN_TOOLS=off）时为空
+function autoToolTags(flags: Set<string>): TruncationTag[] {
+  const tags: TruncationTag[] = []
+  const early = autoToolList(flags, 'auto')
+  if (early.length > 0) {
+    tags.push({
+      key: 'logs.autoToolsEarly',
+      tone: 'info',
+      values: {},
+      translated: {
+        tools: early,
+        used: [flags.has('auto_used') ? 'logs.autoToolsUsed' : 'logs.autoToolsUnused'],
+      },
+      help: 'logs.autoToolsEarlyHelp',
+    })
+  }
+  const regen = autoToolList(flags, 'regen')
+  if (regen.length > 0) {
+    tags.push({
+      key: 'logs.autoToolsRegen',
+      tone: 'info',
+      values: {},
+      translated: { tools: regen },
+      help: 'logs.autoToolsRegenHelp',
+    })
+  }
+  const wanted = autoToolList(flags, 'want')
+  if (wanted.length > 0) {
+    tags.push({
+      key: 'logs.autoToolsWanted',
+      tone: 'warn',
+      values: {},
+      translated: { tools: wanted },
+      help: 'logs.autoToolsWantedHelp',
+    })
+  }
+  if (flags.has('auto_off')) {
+    tags.push({ key: 'logs.autoToolsOff', tone: 'warn', values: {}, help: 'logs.autoToolsOffHelp' })
+  }
+  return tags
+}
+
+// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、工具包裹、官网续写中断、工具说明、自动打开内置工具、
+// 联网识别、中断、结尾形态的顺序）。
 // 没有任何抗截断字段（旧记录、旧版服务端、不是生成请求）时为空
 export function requestTruncationTags(request: TruncationFields): TruncationTag[] {
   const tags: TruncationTag[] = []
@@ -338,10 +403,13 @@ export function requestTruncationTags(request: TruncationFields): TruncationTag[
   ) {
     tags.push({ key: 'logs.truncHint', tone: 'info', values: {}, help: 'logs.truncHintHelp' })
   }
-  // 要求联网但没开工具：只在抗截断范围内（带 long-、full-）或请求有中断时显示，免得普通请求里“实时”“检索”之类的词都挂一个标签
+  tags.push(...autoToolTags(flags))
+  // 要求联网但没开工具：只在抗截断范围内（带 long-、full-）或请求有中断时显示，免得普通请求里“实时”“检索”之类的词都挂一个标签；
+  // 网关已替请求自动打开过内置工具（auto_*、regen_*）时不显示
   if (
     flags.has('no_tools') &&
     flags.has('ask_search') &&
+    !autoToolsHandled(flags) &&
     (flags.has('long') || flags.has('full') || segments.length > 0)
   ) {
     tags.push({
@@ -372,10 +440,27 @@ export function requestTruncationTags(request: TruncationFields): TruncationTag[
   return tags
 }
 
-// truncationTagText 返回标签文字：translate 为当前语言的 tf；causes 拼成“断流、核对 ×2”（英文用逗号），extend 不写次数（已续写 N 轮已经说明）
+type Translate = (key: TranslationKey, values: Record<string, string | number>) => string
+
+// translatedValues 返回标签里要按当前语言翻译的占位符（translated 的每一项翻译后用分隔符连接）
+function translatedValues(
+  tag: TruncationTag,
+  translate: Translate,
+  separator: string,
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(tag.translated ?? {}).map(([name, keys]) => [
+      name,
+      keys.map((key) => translate(key, {})).join(separator),
+    ]),
+  )
+}
+
+// truncationTagText 返回标签文字：translate 为当前语言的 tf；causes 拼成“断流、核对 ×2”（英文用逗号），extend 不写次数（已续写 N 轮已经说明）；
+// translated 的占位符（如自动工具的 {tools}）翻译后同样用分隔符连接
 export function truncationTagText(
   tag: TruncationTag,
-  translate: (key: TranslationKey, values: Record<string, string | number>) => string,
+  translate: Translate,
   separator: string,
 ): string {
   const causes = (tag.causes ?? [])
@@ -384,5 +469,19 @@ export function truncationTagText(
       return cause.count > 1 && cause.code !== 'extend' ? `${name} ×${cause.count}` : name
     })
     .join(separator)
-  return translate(tag.key, { ...tag.values, causes })
+  return translate(tag.key, {
+    ...tag.values,
+    ...translatedValues(tag, translate, separator),
+    causes,
+  })
+}
+
+// truncationTagHelp 返回标签的悬停说明（没有说明时为空串）：占位符取自 values 与按当前语言翻译的 translated（如自动工具的 {used}）
+export function truncationTagHelp(
+  tag: TruncationTag,
+  translate: Translate,
+  separator: string,
+): string {
+  if (tag.help === undefined) return ''
+  return translate(tag.help, { ...tag.values, ...translatedValues(tag, translate, separator) })
 }
