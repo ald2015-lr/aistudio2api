@@ -14,6 +14,11 @@ var DispatcherScript []byte
 //go:embed ctlscript/root-setup.sh.tmpl
 var rootSetupTemplateText string
 
+// preflightTemplateText 为预检脚本的模板（规格附录 C），由 RenderPreflight 渲染
+//
+//go:embed ctlscript/preflight.sh
+var preflightTemplateText string
+
 // parityScript 为主控本机的环境事实脚本（ParityScript）
 //
 //go:embed ctlscript/parity.sh

@@ -17,11 +17,12 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// 装机时在节点上以 root 执行的脚本（规格附录 B）与主控本机的环境事实脚本。脚本都嵌在程序里（ctlscript/），经 stdin 交给
-// bash -s，从不拼进远程命令行；模板的每个取值先按白名单校验，再经 shellQuote 写成单引号字符串（§0.9 第 5 项）
+// 装机时在节点上以 root 执行的脚本（root 装机脚本，规格附录 B；只读的预检脚本，附录 C）与主控本机的环境事实脚本。脚本都嵌在
+// 程序里（ctlscript/），经 stdin 交给 bash -s，从不拼进远程命令行；模板的每个取值先按白名单校验，再经 shellQuote 写成单引号
+// 字符串（§0.9 第 5 项）
 
-// 安装目录在预检时的状态（D50）：不存在、root 所有的空目录、已经是节点用户的（含 start.sh）。别人的非空目录在预检就拦下，
-// root 装机脚本只接受这三种
+// 安装目录在预检时的状态（D50）：不存在、root 所有的空目录、已经是节点用户的（含 start.sh，或者是 root 装机做到一半留下的：
+// 空的或只有密钥目录）。别人的非空目录在预检就拦下，root 装机脚本只接受这三种
 const (
 	InstallDirAbsent = "absent"
 	InstallDirEmpty  = "empty"
@@ -278,6 +279,73 @@ func flag(on bool) string {
 		return "1"
 	}
 	return "0"
+}
+
+// preflightTemplate 为解析好的预检脚本模板：与 root 装机脚本一样只有 q（shellQuote）一个函数
+var preflightTemplate = template.Must(template.New("preflight.sh").Option("missingkey=error").
+	Funcs(template.FuncMap{"q": shellQuote}).Parse(preflightTemplateText))
+
+// PreflightParams 为预检脚本的参数（RenderPreflight 逐项校验）
+type PreflightParams struct {
+	InstallDir, NodeUser string    // cluster.ValidateInstallDir（D50 白名单）；aistudio
+	WantPort             int       // 节点要用的端口（被占用时脚本另找 2049–2099 里空闲的）
+	ClientIP             string    // [rev] login 时以登录用户捕获的 SSH 客户端 IP（D58）：sshd -T 的 host、addr，并原样回显
+	SkipPortCheck        bool      // [rev] 重新授权时不查端口（沿用记录里的节点端口，D63）
+	Test                 TestHooks // 只给测试；生产恒为零值（规则同 RootSetupParams.Test）
+}
+
+// preflightView 为预检脚本模板看到的渲染视图：全是校验过的字符串，模板只用 {{q .X}}
+type preflightView struct {
+	TestRoot, TestPathPrefix string
+	InstallDir, NodeUser     string
+	WantPort, ClientIP       string
+	SkipPortCheck            string
+}
+
+// RenderPreflight 逐项校验后生成全是字符串的渲染视图（WantPort 用 strconv.Itoa，SkipPortCheck 为 "1"/"0"），渲染附录 C 的预检
+// 脚本（只读，D57 的 main </dev/null）。参数不对时返回的错误只写参数名与规则，不回显取值
+func RenderPreflight(p PreflightParams) ([]byte, error) {
+	if p.Test.Root != "" && !validScriptPath(p.Test.Root) {
+		return nil, preflightParamError("Test.Root", "必须为空或干净的绝对路径（字母、数字与 ._/-）")
+	}
+	if p.Test.PathPrefix != "" && !validScriptPath(p.Test.PathPrefix) {
+		return nil, preflightParamError("Test.PathPrefix", "必须为空或干净的绝对路径（字母、数字与 ._/-）")
+	}
+	if err := cluster.ValidateInstallDir(p.InstallDir); err != nil {
+		return nil, fmt.Errorf("预检脚本的参数 InstallDir 不对：%w", err)
+	}
+	// 与 root 装机脚本相同：含 .. 的安装目录在节点上的分发器不接受
+	if strings.Contains(p.InstallDir, "..") {
+		return nil, preflightParamError("InstallDir", "不能含 ..（节点上的分发器不接受）")
+	}
+	if !nodeUserPattern.MatchString(p.NodeUser) {
+		return nil, preflightParamError("NodeUser", "只能用小写字母、数字、_ 与 -（小写字母或 _ 开头，至多 32 个字符）")
+	}
+	if p.WantPort < 1 || p.WantPort > 65535 {
+		return nil, preflightParamError("WantPort", "必须是 1 到 65535")
+	}
+	if !ipLiteralPattern.MatchString(p.ClientIP) || net.ParseIP(p.ClientIP) == nil {
+		return nil, preflightParamError("ClientIP", "必须是 IP 地址")
+	}
+	view := preflightView{
+		TestRoot:       p.Test.Root,
+		TestPathPrefix: p.Test.PathPrefix,
+		InstallDir:     p.InstallDir,
+		NodeUser:       p.NodeUser,
+		WantPort:       strconv.Itoa(p.WantPort),
+		ClientIP:       p.ClientIP,
+		SkipPortCheck:  flag(p.SkipPortCheck),
+	}
+	var out bytes.Buffer
+	if err := preflightTemplate.Execute(&out, view); err != nil {
+		return nil, fmt.Errorf("渲染预检脚本: %w", err)
+	}
+	return out.Bytes(), nil
+}
+
+// preflightParamError 返回预检脚本参数不对的错误（只写参数名与规则）
+func preflightParamError(field, rule string) error {
+	return fmt.Errorf("预检脚本的参数 %s 不对：%s", field, rule)
 }
 
 // ParityScript 返回 ctlscript/parity.sh：主控本机用 bash -s 跑（第一个参数为程序目录），输出与 check-deps 的一致部分相同

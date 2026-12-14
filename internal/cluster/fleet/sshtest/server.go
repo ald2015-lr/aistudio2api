@@ -1,7 +1,8 @@
-// Package sshtest 为测试用的进程内 SSH 服务器（只给测试导入，生产代码不导入）：按用户认密码、键盘交互与公钥，统计各种认证回调与
-// pty 请求的次数，公钥会话一律交给 Forced（模拟 authorized_keys 的强制命令；与 OpenSSH 一样拒绝向它发信号），密码会话交给
-// Shell（默认是模拟 root 与 sudo 的外壳：root 直接跑 bash，非 root 经假的 sudo），direct-tcpip 只放行 ForwardTarget 一个地址
-// （模拟 permitopen），可以换主机密钥、断开全部连接、不回应保活。只依赖 golang.org/x/crypto/ssh 与标准库，fleet 自己的测试可以导入它而不成环。
+// Package sshtest 为测试用的进程内 SSH 服务器（只给测试导入，生产代码不导入）：按用户认密码、键盘交互与公钥（可以只提供其中几种，
+// 键盘交互可以设成问几轮、问什么，密码对了之后可以再要一种认证，可以设认证失败几次就断开），统计各种认证回调与 pty 请求的次数，
+// 公钥会话一律交给 Forced（模拟 authorized_keys 的强制命令；与 OpenSSH 一样拒绝向它发信号），密码会话交给 Shell（默认是模拟
+// root 与 sudo 的外壳：root 直接跑 bash，非 root 经假的 sudo），direct-tcpip 只放行 ForwardTarget 一个地址（模拟 permitopen），
+// 可以换主机密钥、断开全部连接、不回应保活。只依赖 golang.org/x/crypto/ssh 与标准库，fleet 自己的测试可以导入它而不成环。
 //
 // 在 synctest 气泡里用 New 建服务器、Pipe 建连接、ServeConn 服务（气泡里不能用回环套接字）；不在气泡里时用 Start 监听 127.0.0.1。
 // 不回应保活的开关 IgnoreKeepalive 在 Server 上（Options 按值传递，不能带原子量），ResumeKeepalive 回应攒着的保活请求。
@@ -23,6 +24,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +54,16 @@ type User struct {
 	AuthorizedKey ssh.PublicKey
 	// Sudo 为假 sudo 的模式（SudoNone、SudoNoPasswd、SudoPassword、SudoNoPasswdBashOnly）
 	Sudo string
+	// SudoPassword 为假 sudo 认的密码；空为与 Password 相同（不同时模拟“登录密码对、sudo 密码不对”）
+	SudoPassword string
+}
+
+// sudoPassword 返回假 sudo 认的密码
+func (user User) sudoPassword() string {
+	if user.SudoPassword != "" {
+		return user.SudoPassword
+	}
+	return user.Password
 }
 
 // Options 为服务器的设置
@@ -75,6 +87,22 @@ type Options struct {
 	KeepaliveOK bool
 	// ShellDir 为默认外壳跑 bash 的工作目录；空时用测试的临时目录。euid 为 0 时整个目录交给 65534（见 Bash）
 	ShellDir string
+	// AuthMethods 为服务器提供的认证方法（"password"、"keyboard-interactive"、"publickey" 的子集）；空为三种都提供
+	AuthMethods []string
+	// KeyboardRounds 为键盘交互依次问的各轮；空为一轮、一个不回显的 "Password: "。每个问题的回答都等于用户的密码才通过
+	KeyboardRounds []KeyboardRound
+	// AfterPassword 为密码对了之后还要的认证（模拟 AuthenticationMethods password,<方法>：密码认证只算部分成功）：
+	// "keyboard-interactive" 按 KeyboardRounds 问，"publickey" 只认用户的公钥；空为密码对了就通过
+	AfterPassword string
+	// MaxAuthTries 为认证失败多少次后断开（与 OpenSSH 的 MaxAuthTries 相同，断开时发 disconnect 消息）；0 为 x/crypto 的默认 6
+	MaxAuthTries int
+}
+
+// KeyboardRound 为键盘交互的一轮问题
+type KeyboardRound struct {
+	// Prompts 为问题，Echos 为对应的问题是否回显（缺的按不回显）
+	Prompts []string
+	Echos   []bool
 }
 
 // Counters 为服务器收到的认证尝试与请求的次数
@@ -292,39 +320,37 @@ func (s *Server) serverConfig() *ssh.ServerConfig {
 	config := &ssh.ServerConfig{
 		PasswordCallback: func(meta ssh.ConnMetadata, password []byte) (*ssh.Permissions, error) {
 			s.Counters.Password.Add(1)
-			if user, ok := s.user(meta.User()); ok && user.Password != "" && string(password) == user.Password {
-				return &ssh.Permissions{Extensions: map[string]string{"auth": "password"}}, nil
-			}
-			return nil, errors.New("密码不对")
-		},
-		KeyboardInteractiveCallback: func(meta ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
-			s.Counters.Keyboard.Add(1)
 			user, ok := s.user(meta.User())
-			if !ok || user.Password == "" {
-				return nil, errors.New("不允许键盘交互")
+			if !ok || user.Password == "" || string(password) != user.Password {
+				return nil, errors.New("密码不对")
 			}
-			answers, err := client(meta.User(), "", []string{"Password: "}, []bool{false})
-			if err != nil {
-				return nil, err
+			switch s.opts.AfterPassword {
+			case "keyboard-interactive":
+				return nil, &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{KeyboardInteractiveCallback: s.keyboard}}
+			case "publickey":
+				return nil, &ssh.PartialSuccessError{Next: ssh.ServerAuthCallbacks{PublicKeyCallback: s.publicKey}}
 			}
-			if len(answers) == 1 && answers[0] == user.Password {
-				return &ssh.Permissions{Extensions: map[string]string{"auth": "password"}}, nil
-			}
-			return nil, errors.New("密码不对")
+			return &ssh.Permissions{Extensions: map[string]string{"auth": "password"}}, nil
 		},
-		PublicKeyCallback: func(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			s.Counters.PublicKey.Add(1)
-			if user, ok := s.user(meta.User()); ok && user.AuthorizedKey != nil &&
-				bytes.Equal(user.AuthorizedKey.Marshal(), key.Marshal()) {
-				return &ssh.Permissions{Extensions: map[string]string{"auth": "publickey"}}, nil
-			}
-			return nil, errors.New("公钥不认")
-		},
+		KeyboardInteractiveCallback: s.keyboard,
+		PublicKeyCallback:           s.publicKey,
 		AuthLogCallback: func(_ ssh.ConnMetadata, method string, _ error) {
 			if method == "none" {
 				s.Counters.None.Add(1)
 			}
 		},
+		MaxAuthTries: s.opts.MaxAuthTries,
+	}
+	if methods := s.opts.AuthMethods; len(methods) > 0 {
+		if !slices.Contains(methods, "password") {
+			config.PasswordCallback = nil
+		}
+		if !slices.Contains(methods, "keyboard-interactive") {
+			config.KeyboardInteractiveCallback = nil
+		}
+		if !slices.Contains(methods, "publickey") {
+			config.PublicKeyCallback = nil
+		}
 	}
 	s.mu.Lock()
 	for _, signer := range s.hostKeys {
@@ -332,6 +358,45 @@ func (s *Server) serverConfig() *ssh.ServerConfig {
 	}
 	s.mu.Unlock()
 	return config
+}
+
+// keyboard 为键盘交互的认证：按 Options.KeyboardRounds 依次问，每个问题的回答都等于用户的密码才通过
+func (s *Server) keyboard(meta ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+	s.Counters.Keyboard.Add(1)
+	user, ok := s.user(meta.User())
+	if !ok || user.Password == "" {
+		return nil, errors.New("不允许键盘交互")
+	}
+	rounds := s.opts.KeyboardRounds
+	if len(rounds) == 0 {
+		rounds = []KeyboardRound{{Prompts: []string{"Password: "}}}
+	}
+	for _, round := range rounds {
+		echos := make([]bool, len(round.Prompts))
+		copy(echos, round.Echos)
+		answers, err := client(meta.User(), "", round.Prompts, echos)
+		if err != nil {
+			return nil, err
+		}
+		if len(answers) != len(round.Prompts) {
+			return nil, errors.New("回答的个数不对")
+		}
+		for _, answer := range answers {
+			if answer != user.Password {
+				return nil, errors.New("密码不对")
+			}
+		}
+	}
+	return &ssh.Permissions{Extensions: map[string]string{"auth": "password"}}, nil
+}
+
+// publicKey 为公钥认证：只认用户的 AuthorizedKey
+func (s *Server) publicKey(meta ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+	s.Counters.PublicKey.Add(1)
+	if user, ok := s.user(meta.User()); ok && user.AuthorizedKey != nil && bytes.Equal(user.AuthorizedKey.Marshal(), key.Marshal()) {
+		return &ssh.Permissions{Extensions: map[string]string{"auth": "publickey"}}, nil
+	}
+	return nil, errors.New("公钥不认")
 }
 
 // ServeConn 在 conn 上服务一个 SSH 连接，连接结束才返回（synctest 气泡里经 Pipe 时在气泡里的 goroutine 调用）

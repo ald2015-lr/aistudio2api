@@ -212,7 +212,7 @@ options:
 				fmt.Fprintln(session.Stderr, "sudo: no password was provided")
 				return 1
 			}
-			if user.Password != "" && strings.TrimSuffix(line, "\n") == user.Password {
+			if user.sudoPassword() != "" && strings.TrimSuffix(line, "\n") == user.sudoPassword() {
 				accepted = true
 				break
 			}
@@ -232,12 +232,12 @@ options:
 	return s.bash(session, user, argv[1:], stdin, sudoEnv(session.User, session.Env, argv))
 }
 
-// bash 跑真实的 bash args...（euid 为 0 时降权）。bash -s 读到的第一行等于该用户的密码时记一次 PasswordLineExecuted：密码行会被
-// bash 当成命令执行
+// bash 跑真实的 bash args...（euid 为 0 时降权）。bash -s 读到的第一行等于该用户的登录密码或 sudo 密码时记一次
+// PasswordLineExecuted：密码行会被 bash 当成命令执行
 func (s *Server) bash(session *Session, user User, args []string, stdin []byte, env []string) int {
 	if len(args) > 0 && args[0] == "-s" && user.Password != "" {
 		first, _, _ := bytes.Cut(stdin, []byte("\n"))
-		if string(first) == user.Password {
+		if string(first) == user.Password || string(first) == user.sudoPassword() {
 			s.Counters.PasswordLineExecuted.Add(1)
 		}
 	}

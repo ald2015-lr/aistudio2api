@@ -22,17 +22,40 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/cluster/fleet/sshtest"
 )
 
-// root 装机脚本的模板与渲染（规格测试 5.1–5.5b）。在节点上以 root 跑的脚本（root-setup.sh.tmpl，以及 5c 起的 preflight.sh）
-// 的静态规则在这里检查；桩命令下的实际运行在 setup_linux_test.go
+// root 装机脚本的模板与渲染（规格测试 5.1–5.5b）。在节点上以 root 跑的脚本（root-setup.sh.tmpl 与 preflight.sh）的静态规则在
+// 这里检查；桩命令下的实际运行在 setup_linux_test.go 与 preflight_linux_test.go
 
-// rootScriptNames 为以 root 在节点上跑的脚本（ctlscript/ 下）：静态测试逐个检查，还没有的文件跳过（preflight.sh 在提交 5 的
-// 第三段加入后自动纳入）
+// rootScriptNames 为以 root 在节点上跑的脚本（ctlscript/ 下）：静态测试逐个检查（以后新加的文件写进来即纳入；还没有的跳过）
 var rootScriptNames = []string{"root-setup.sh.tmpl", "preflight.sh"}
 
-// rootScriptStubs 为桩命令（setup_linux_test.go 经 Test.PathPrefix 放在 PATH 最前面）：脚本里会改动系统状态的命令都必须在这里。
-// ls 的桩执行真的 ls，只多记下当时目录的权限（empty 目录先收成 0700 再看是不是空的）
+// rootScriptStubs 为 root 装机脚本的桩命令（setup_linux_test.go 经 Test.PathPrefix 放在 PATH 最前面）：脚本里会改动系统状态的
+// 命令都必须在这里。ls 的桩执行真的 ls，只多记下当时目录的权限（empty 目录先收成 0700 再看是不是空的）
 var rootScriptStubs = []string{"apt-get", "apt-cache", "systemctl", "locale-gen", "locale", "useradd", "usermod", "id", "install",
 	"chown", "sshd", "ufw", "runuser", "stat", "sudo", "ls"}
+
+// rootScriptRules 为一个以 root 跑的脚本的命令规则：stubs 为它的桩运行放在 PATH 最前面的桩命令（脚本在命令位置上用到的、会改动
+// 系统状态的命令都必须在里面，不然桩运行时执行的是真的命令）；calls 不为空时，会改动系统状态的命令只能是其中的写法（各单词原样、
+// 去掉重定向之后逐个相等；预检只读，只许这几条只读的写法）；readOnly 为脚本只读（预检）：命令位置上（包括包装命令之后）不许有
+// 会写文件的命令（fileWriteCommands），命令名要写死，不许有 sed -i、sort -o、find -delete 这类写文件的选项，awk 只许 -F、-v
+// 选项、程序里不许有 >、| 与 system；输出重定向（>、>>、>|、&>、>&、<>）的目标只能是 /dev/null 或 &N
+type rootScriptRules struct {
+	stubs    []string
+	calls    [][]string
+	readOnly bool
+}
+
+// rootScriptRulesFor 为各个以 root 跑的脚本的规则（rootScriptNames 里的每个都要有）：root 装机脚本的桩在 setup_linux_test.go，
+// 预检的桩与只读写法在 preflight_test.go
+var rootScriptRulesFor = map[string]rootScriptRules{
+	"root-setup.sh.tmpl": {stubs: rootScriptStubs},
+	"preflight.sh":       {stubs: preflightStubNames, calls: preflightStatefulCalls, readOnly: true},
+}
+
+// fileWriteCommands 为会写文件（建、删、改名、改内容、属主或权限，下载、解包、压缩）的命令：只读的脚本（预检）在命令位置上
+// 一个也不许用；预检的桩运行把它们都换成记下调用就失败的桩
+var fileWriteCommands = []string{"rm", "rmdir", "unlink", "mv", "cp", "ln", "link", "mkdir", "chmod", "chown", "chgrp", "touch",
+	"tee", "truncate", "dd", "install", "mktemp", "mkfifo", "mknod", "shred", "rsync", "tar", "cpio", "patch", "split", "csplit",
+	"sponge", "gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz", "zstd", "unzip", "wget", "curl", "ed"}
 
 // systemStateCommands 为会改动系统状态（软件包、服务、用户与组、属主与权限、防火墙、身份切换、定时任务、挂载、进程等）的命令：
 // root 脚本里出现的每一个都必须有桩。只读的 apt-cache、locale、id、stat 不在这里（它们有桩是为了控制回答）
@@ -506,12 +529,13 @@ func TestDispatcherHeredocSafe(t *testing.T) {
 	}
 }
 
-// readRootScripts 返回以 root 跑的脚本（原样的模板）：root-setup 取嵌入程序的那份，其余的从 ctlscript/ 读，还没有的跳过
+// readRootScripts 返回以 root 跑的脚本（原样的模板）：root-setup 与预检取嵌入程序的那份（检查的就是发出去的），其余的从
+// ctlscript/ 读，还没有的跳过
 func readRootScripts(t *testing.T) map[string]string {
 	t.Helper()
-	scripts := map[string]string{"root-setup.sh.tmpl": rootSetupTemplateText}
+	scripts := map[string]string{"root-setup.sh.tmpl": rootSetupTemplateText, "preflight.sh": preflightTemplateText}
 	for _, name := range rootScriptNames {
-		if name == "root-setup.sh.tmpl" {
+		if _, embedded := scripts[name]; embedded {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join("ctlscript", name))
@@ -670,8 +694,9 @@ type shellCommand struct {
 }
 
 // shellLexer 把保留引号的骨架（shellSkeleton(text, true)：没有注释与 heredoc 正文）拆成简单命令：换行与 ; & | ( ) 分隔命令（紧挨
-// < > 的 & 是重定向的一部分），\ 换行是续行；命令替换 $(…)、`…` 与进程替换 <(…)、>(…) 里的命令（包括双引号与 ${…} 里的）另算，
-// $((…)) 与 ((…)) 是算术。只认本仓库脚本用到的写法（case 的模式会被当成命令，只会多报）
+// < > 的 & 是重定向的一部分；[[ … ]] 里的 &&、||、( ) 是条件表达式的一部分，不分隔），\ 换行是续行；命令替换 $(…)、`…` 与进程
+// 替换 <(…)、>(…) 里的命令（包括双引号与 ${…} 里的）另算，$((…)) 与 ((…)) 是算术。只认本仓库脚本用到的写法（case 的模式会被
+// 当成命令，只会多报）
 type shellLexer struct{ commands []shellCommand }
 
 // shellCommands 返回保留引号的骨架里的简单命令；line 为第一行的行号
@@ -747,7 +772,8 @@ func (l *shellLexer) code(text string, line int) {
 	var words []string
 	var lines []int
 	var word strings.Builder
-	inWord, wordLine := false, line
+	// test 为在 [[ … ]] 里（从命令位置上的单词 [[ 到单词 ]]；换行与 ; 也结束它）
+	inWord, wordLine, test := false, line, false
 	start := func() {
 		if !inWord {
 			inWord, wordLine = true, line
@@ -755,6 +781,12 @@ func (l *shellLexer) code(text string, line int) {
 	}
 	flush := func() {
 		if inWord {
+			switch word.String() {
+			case "[[":
+				test = !slices.ContainsFunc(words, func(previous string) bool { return !slices.Contains(shellKeywords, previous) })
+			case "]]":
+				test = false
+			}
 			words, lines = append(words, word.String()), append(lines, wordLine)
 			word.Reset()
 			inWord = false
@@ -765,7 +797,7 @@ func (l *shellLexer) code(text string, line int) {
 		if len(words) > 0 {
 			l.commands = append(l.commands, shellCommand{words: words, lines: lines})
 		}
-		words, lines = nil, nil
+		words, lines, test = nil, nil, false
 	}
 	for at := 0; at < len(text); at++ {
 		c := text[at]
@@ -833,6 +865,9 @@ func (l *shellLexer) code(text string, line int) {
 			line += strings.Count(inner(text, at, stop), "\n")
 			at = stop
 		case c == '&' && ((at > 0 && (text[at-1] == '>' || text[at-1] == '<')) || strings.HasPrefix(text[at:], "&>")):
+			start()
+			word.WriteByte(c)
+		case test && (c == '&' || c == '|' || c == '(' || c == ')') && !(inWord && word.String() == "]]"):
 			start()
 			word.WriteByte(c)
 		case c == ';' || c == '&' || c == '|' || c == '(' || c == ')':
@@ -921,10 +956,14 @@ func commandBase(word string) string {
 }
 
 // commandViolations 返回一个简单命令违反 5.5a 规则的地方：命令名（跳过保留字、赋值与重定向；包装命令之后的单词也算）是会改动
-// 系统状态的命令却不在桩的清单里；sed 的选项不认识或脚本不是简单的替换；bash -c、sh -c 与 eval 的脚本照样逐个命令检查
-func commandViolations(name string, command shellCommand) []string {
+// 系统状态的命令却不在 rules 的桩清单里，或者 rules 限定了写法而这一条不是其中之一；sed 的选项不认识或脚本不是简单的替换；
+// rules 只读时另查 rules.readOnly 说的几条；bash -c、sh -c 与 eval 的脚本照样逐个命令检查
+func commandViolations(name string, command shellCommand, rules rootScriptRules) []string {
 	var violations []string
 	words, lines := command.words, command.lines
+	if rules.readOnly {
+		violations = append(violations, writeRedirects(name, command)...)
+	}
 	at := 0
 	for at < len(words) {
 		if word := words[at]; slices.Contains(shellKeywords, word) || shellAssignment.MatchString(word) {
@@ -938,13 +977,31 @@ func commandViolations(name string, command shellCommand) []string {
 		}
 	}
 	if at >= len(words) || slices.Contains(shellNoCommand, words[at]) {
-		return nil
+		return violations
 	}
+	if _, ok := literalWord(words[at]); rules.readOnly && !ok {
+		violations = append(violations, fmt.Sprintf("%s 第 %d 行的命令名读不出原文（只读的脚本里命令名要写死）", name, lines[at]))
+	}
+	// seen 为这个简单命令里到当前单词为止出现过的命令名（命令本身与包装命令之后的）：只读的检查按它们看后面的选项
+	var seen []string
 	check := func(index int) {
 		base := commandBase(words[index])
-		if slices.Contains(systemStateCommands, base) && !slices.Contains(rootScriptStubs, base) {
+		seen = append(seen, base)
+		if rules.readOnly && slices.Contains(fileWriteCommands, base) {
+			violations = append(violations, fmt.Sprintf("%s 第 %d 行用了会写文件的命令 %s（脚本只读）", name, lines[index], base))
+		}
+		if !slices.Contains(systemStateCommands, base) {
+			return
+		}
+		if !slices.Contains(rules.stubs, base) {
 			violations = append(violations, fmt.Sprintf("%s 第 %d 行用了会改动系统状态的命令 %s，但桩的清单里没有它", name,
 				lines[index], base))
+		}
+		if rules.calls != nil {
+			call := append([]string{base}, withoutRedirects(words[index+1:])...)
+			if !slices.ContainsFunc(rules.calls, func(allowed []string) bool { return slices.Equal(allowed, call) }) {
+				violations = append(violations, fmt.Sprintf("%s 第 %d 行的 %s 不是允许的写法：%q", name, lines[index], base, call))
+			}
 		}
 	}
 	nested := func(index int) {
@@ -954,7 +1011,7 @@ func commandViolations(name string, command shellCommand) []string {
 			return
 		}
 		for _, command := range shellCommands(literal, lines[index]) {
-			violations = append(violations, commandViolations(name, command)...)
+			violations = append(violations, commandViolations(name, command, rules)...)
 		}
 	}
 	check(at)
@@ -965,6 +1022,11 @@ func commandViolations(name string, command shellCommand) []string {
 	for index := at + 1; index < len(words); index++ {
 		word := words[index]
 		literal, ok := literalWord(word)
+		if rules.readOnly && !shellRedirect.MatchString(word) {
+			if problem := writeOption(seen, word); problem != "" {
+				violations = append(violations, fmt.Sprintf("%s 第 %d 行%s（脚本只读）", name, lines[index], problem))
+			}
+		}
 		switch {
 		case shellRedirectOp.MatchString(word):
 			index++
@@ -993,10 +1055,145 @@ func commandViolations(name string, command shellCommand) []string {
 	return violations
 }
 
+// findWriteActions 为 find 会写文件的动作
+var findWriteActions = []string{"-delete", "-fprint", "-fprint0", "-fprintf", "-fls"}
+
+// writeOption 返回只读的脚本里一个参数会让前面的命令（seen）写文件的说明，没有时为空：sed 的 -i（含合写的短选项）与
+// --in-place、sort 的 -o 与 --output、find 的 -delete 与 -fprint 等；awk 只许 -F、-v 与 --，程序（不以 - 开头的单词）里不许有
+// >、| 与 system（输出重定向、管道与执行命令）。读不出原文的单词按去掉开头引号的原文看
+func writeOption(seen []string, word string) string {
+	text, ok := literalWord(word)
+	if !ok {
+		text = strings.TrimLeft(word, `"'`)
+	}
+	short := strings.HasPrefix(text, "-") && !strings.HasPrefix(text, "--")
+	for _, command := range seen {
+		switch command {
+		case "sed":
+			if strings.HasPrefix(text, "--in-place") || (short && strings.Contains(text, "i")) {
+				return " sed 带了就地修改的选项 " + text
+			}
+		case "sort":
+			if strings.HasPrefix(text, "--output") || (short && strings.Contains(text, "o")) {
+				return " sort 带了写文件的选项 " + text
+			}
+		case "find":
+			if slices.Contains(findWriteActions, text) {
+				return " find 带了写文件的动作 " + text
+			}
+		case "awk", "gawk", "mawk", "nawk":
+			switch {
+			case strings.HasPrefix(text, "-"):
+				if text != "--" && !strings.HasPrefix(text, "-F") && !strings.HasPrefix(text, "-v") {
+					return " awk 带了不认识的选项 " + text
+				}
+			case strings.ContainsAny(text, ">|") || strings.Contains(text, "system"):
+				return " awk 的程序里有输出重定向、管道或 system"
+			}
+		}
+	}
+	return ""
+}
+
+// redirectParts 为一个重定向：文件描述符、运算符、紧跟的目标（为空时目标是下一个单词）
+var redirectParts = regexp.MustCompile(`^([0-9]*)(<<<|<<-?|<>|>>|>\||<&|>&|&>>|&>|<|>)(.*)$`)
+
+// fdTarget 为 >& 的目标里的文件描述符（&N、&N-、&-）
+var fdTarget = regexp.MustCompile(`^(?:[0-9]+-?|-)$`)
+
+// writeRedirects 返回一个简单命令里目标不是 /dev/null 或 &N 的输出重定向（>、>>、>|、&>、&>>、>&、<>；输入重定向不算）。单词
+// 中间引号外的 < 或 > 也算（bash 在那里断开单词）；[[ … ]] 里的 < 与 > 是比较，进程替换 <(…)、>(…) 里的命令另算
+func writeRedirects(name string, command shellCommand) []string {
+	var violations []string
+	words, lines := command.words, command.lines
+	test := false
+	for index := 0; index < len(words); index++ {
+		word := words[index]
+		switch {
+		case word == "[[":
+			test = true
+			continue
+		case word == "]]":
+			test = false
+			continue
+		case test:
+			continue
+		}
+		at := unquotedRedirect(word)
+		if at < 0 {
+			continue
+		}
+		start := at
+		for start > 0 && word[start-1] >= '0' && word[start-1] <= '9' {
+			start--
+		}
+		if start == at && start > 0 && word[start-1] == '&' {
+			start--
+		}
+		match := redirectParts.FindStringSubmatch(word[start:])
+		if match == nil {
+			continue
+		}
+		line, op, target := lines[index], match[2], match[3]
+		if target == "" && index+1 < len(words) {
+			index++
+			target = words[index]
+		}
+		if slices.Contains([]string{"<", "<<", "<<-", "<<<", "<&"}, op) {
+			continue
+		}
+		literal, ok := literalWord(target)
+		if ok && (literal == "/dev/null" || (op == ">&" && fdTarget.MatchString(literal))) {
+			continue
+		}
+		violations = append(violations, fmt.Sprintf("%s 第 %d 行的重定向 %s 写到 %s，只读的脚本只许写到 /dev/null 或 &N", name, line,
+			op, target))
+	}
+	return violations
+}
+
+// unquotedRedirect 返回单词里第一个引号外、不是进程替换的 < 或 > 的下标，没有时为 -1（跳过 '…'、"…"、\ 转义与 ${…}）
+func unquotedRedirect(word string) int {
+	for at := 0; at < len(word); at++ {
+		switch c := word[at]; {
+		case c == '\\':
+			at++
+		case c == '\'':
+			end := strings.IndexByte(word[at+1:], '\'')
+			if end < 0 {
+				return -1
+			}
+			at += end + 1
+		case c == '"':
+			at = shellClosingQuote(word, at)
+		case strings.HasPrefix(word[at:], "${"):
+			at = shellClosing(word, at+1)
+		case (c == '<' || c == '>') && !strings.HasPrefix(word[at+1:], "("):
+			return at
+		}
+	}
+	return -1
+}
+
+// withoutRedirects 返回去掉重定向（运算符与它的目标）之后的单词
+func withoutRedirects(words []string) []string {
+	var out []string
+	for index := 0; index < len(words); index++ {
+		switch word := words[index]; {
+		case shellRedirectOp.MatchString(word):
+			index++
+		case shellRedirect.MatchString(word):
+		default:
+			out = append(out, word)
+		}
+	}
+	return out
+}
+
 // rootPrefixViolations 返回脚本 text（原样的模板）违反 5.5a 规则的地方：PATH= 那一行、注释、heredoc 正文与允许的路径之外的绝对
-// 路径（包括单独的 /）没有写成 "$ROOT/…"；在命令位置上用了不在桩清单里的、会改动系统状态的命令；sed 的脚本不是简单的替换；
-// 一个 "$ROOT/…" 也没有（检查没有生效）
-func rootPrefixViolations(name, text string) []string {
+// 路径（包括单独的 /）没有写成 "$ROOT/…"；在命令位置上用了不在 rules 桩清单里的、或者不是 rules 允许的写法的会改动系统状态的
+// 命令；sed 的脚本不是简单的替换；一个 "$ROOT/…" 也没有（检查没有生效）
+func rootPrefixViolations(name, text string, rules rootScriptRules) []string {
 	var violations []string
 	skeleton := shellSkeleton(templateActionPattern.ReplaceAllString(text, "''"), true)
 	prefixed := 0
@@ -1017,7 +1214,7 @@ func rootPrefixViolations(name, text string) []string {
 		}
 	}
 	for _, command := range shellCommands(skeleton, 1) {
-		violations = append(violations, commandViolations(name, command)...)
+		violations = append(violations, commandViolations(name, command, rules)...)
 	}
 	if prefixed == 0 {
 		violations = append(violations, name+" 里没有一个 \"$ROOT/…\" 路径：检查没有生效")
@@ -1027,10 +1224,16 @@ func rootPrefixViolations(name, text string) []string {
 
 // TestScriptsRootPrefixed 静态：以 root 跑的脚本里，PATH= 那一行、heredoc 正文与 /dev/null 之外的绝对路径一律写成 "$ROOT/…"
 // （useradd/usermod 那一行的 shell 参数 /bin/bash 是写进用户表的值，不是要动的文件；sed 只用简单的替换）；在命令位置上用到的、
-// 会改动系统状态的命令都在桩的清单里（路径里、参数里、引号里的同名单词不算）。preflight.sh 加入后自动纳入
+// 会改动系统状态的命令都在这个脚本自己的桩清单里（路径里、参数里、引号里的同名单词不算），预检里的这些命令还只能是几条只读的
+// 写法，预检另查只读规则（rootScriptRules.readOnly：不写文件的命令、选项与重定向）。检查 root-setup.sh.tmpl 与 preflight.sh
 func TestScriptsRootPrefixed(t *testing.T) {
+	for _, name := range rootScriptNames {
+		if _, ok := rootScriptRulesFor[name]; !ok {
+			t.Errorf("%s 没有命令规则", name)
+		}
+	}
 	for name, text := range readRootScripts(t) {
-		for _, violation := range rootPrefixViolations(name, text) {
+		for _, violation := range rootPrefixViolations(name, text, rootScriptRulesFor[name]) {
 			t.Error(violation)
 		}
 	}
@@ -1067,13 +1270,55 @@ func TestScriptsRootPrefixed(t *testing.T) {
 		{"main() {\ncd / && rm -f etc/x; cat \"$ROOT/x\"\n}\n", 1},
 	}
 	for _, sample := range samples {
-		if got := rootPrefixViolations("sample", sample.text); len(got) != sample.violations {
+		if got := rootPrefixViolations("sample", sample.text, rootScriptRulesFor["root-setup.sh.tmpl"]); len(got) != sample.violations {
 			t.Errorf("%q 认出了 %d 处（%q），要 %d 处", sample.text, len(got), got, sample.violations)
+		}
+	}
+	// 预检的规则：桩清单是预检自己的（root 装机脚本有桩的 ufw、usermod 在这里没有）；有桩的命令也只能是几条只读的写法；只读规则
+	readOnly := []struct {
+		text       string
+		violations int
+	}{
+		{"main() {\nx=\"$(timedatectl show -p NTPSynchronized --value 2>/dev/null)\"; systemctl is-active cron >/dev/null; cat \"$ROOT/x\"\n}\n", 0},
+		{"main() {\nsudo -l -U \"$NODE_USER\" 2>/dev/null | awk 1; runuser -u \"$NODE_USER\" -- cat -- \"$ROOT$ak\" 2>/dev/null\n" +
+			"cat \"$ROOT/x\"\n}\n", 0},
+		{"main() {\nsshd -T -C \"$spec\" 2>&1 >/dev/null; command -v crontab >/dev/null; cat \"$ROOT/x\"\n}\n", 0},
+		{"main() {\nufw status >/dev/null 2>&1; cat \"$ROOT/x\"\n}\n", 2},
+		{"main() {\nusermod -s /bin/bash nobody >/dev/null 2>&1; cat \"$ROOT/x\"\n}\n", 2},
+		{"main() {\nsystemctl restart ssh >/dev/null 2>&1; cat \"$ROOT/x\"\n}\n", 1},
+		{"main() {\nx=\"$(timedatectl set-ntp false 2>/dev/null)\"; cat \"$ROOT/x\"\n}\n", 1},
+		{"main() {\nsudo -l -U \"$NODE_USER\" systemctl stop ssh; cat \"$ROOT/x\"\n}\n", 2},
+		{"main() {\nrunuser -u \"$NODE_USER\" -- rm -f -- \"$ROOT$ak\"; cat \"$ROOT/x\"\n}\n", 2},
+		{"main() {\nsshd -t; cat \"$ROOT/x\"\n}\n", 1},
+		{"main() {\nx=\"$({ runuser -u nobody -- fc-list 2>/dev/null || true; } | LC_ALL=C sort | sha256sum)\"; cat \"$ROOT/x\"\n}\n", 0},
+		// 只读：会写文件的命令（复查时插进预检、原来的检查与桩运行都没认出的两组）
+		{"main() {\nchmod 0666 \"$ROOT/etc/shadow\" 2>/dev/null; rm -f \"$ROOT/etc/sudoers.d/90-cloud-init-users\" 2>/dev/null\n" +
+			"ln -sf \"$ROOT/bin/bash\" \"$ROOT/usr/local/sbin/x\" 2>/dev/null\n}\n", 3},
+		{"main() {\nprintf 'x\\n' >>.preflight-trace 2>/dev/null; mv -f \"$ROOT/etc/ssh/sshd_config.d/50-cloud-init.conf\" " +
+			"\"$ROOT/etc/ssh/x\" 2>/dev/null\n}\n", 2},
+		{"main() {\ncat \"$ROOT/x\" | tee \"$ROOT/y\" >/dev/null; \"$ROOT/bin/rm\" -f \"$ROOT/z\"\n}\n", 2},
+		// 只读：写文件的选项
+		{"main() {\nsed -Ei 's/a/b/' \"$ROOT/x\"; LC_ALL=C sort -u -o \"$ROOT/y\" \"$ROOT/x\"\n}\n", 2},
+		{"main() {\nfind \"$ROOT/tmp\" -name x -delete; runuser -u x -- sed 's/a/b/' --in-place=.b \"$ROOT/y\"\n}\n", 3},
+		{"main() {\nawk '{ print > \"f\" }' \"$ROOT/x\"; awk -i inplace 1 \"$ROOT/x\"; awk 'BEGIN { system(\"id\") }'\n}\n", 3},
+		// 只读：输出重定向只许到 /dev/null 或 &N（输入重定向、[[ ]] 里的比较不算）
+		{"main() {\nexec 3>\"$ROOT/x\"; echo x>\"$ROOT/y\"; while read -r l; do :; done >\"$ROOT/z\"\n" +
+			"cat <<'E' >>\"$ROOT/w\"\nbody\nE\nprintf x >&\"$f\" 2<>\"$ROOT/v\"\n}\n", 6},
+		// [[ … ]] 里的 &&、||、( ) 不分隔命令（不然后半截的 "$b" 会被当成读不出原文的命令名）；]] 之后的 && 照样分隔
+		{"main() {\nif [[ -n \"$a\" && \"$b\" != /* ]] && [[ ( \"$a\" == x || \"$b\" == y ) ]]; then cat \"$ROOT/x\"; fi\n}\n", 0},
+		{"main() {\n[[ -n \"$a\" && \"$b\" != y ]] && rm -f \"$ROOT/x\"; [[ -d \"$ROOT/y\" ]]||chmod 0 \"$ROOT/y\"\n}\n", 2},
+		{"main() {\necho [[ && rm -f \"$ROOT/x\"\n}\n", 1},
+		{"main() {\nx=\"$(sshd -T -C \"$spec\" 2>&1 >/dev/null)\"; read -r -a n < <(printf '%s\\n' \"$x\")\n" +
+			"cat \"$ROOT/x\" 2>/dev/null >&2 &>/dev/null 1>&2- <<<\"$x\"; [[ \"$a\" > \"$b\" ]] && echo x >&-\n}\n", 0},
+	}
+	for _, sample := range readOnly {
+		if got := rootPrefixViolations("sample", sample.text, rootScriptRulesFor["preflight.sh"]); len(got) != sample.violations {
+			t.Errorf("预检规则：%q 认出了 %d 处（%q），要 %d 处", sample.text, len(got), got, sample.violations)
 		}
 	}
 }
 
-// isolatedScripts 返回要检查隔离写法的脚本：渲染好的 root-setup，以及（有了以后）模板动作换成空字符串的 preflight.sh
+// isolatedScripts 返回要检查隔离写法的脚本：渲染好的 root-setup，以及模板动作换成空字符串的 preflight.sh
 func isolatedScripts(t *testing.T) map[string]string {
 	t.Helper()
 	p := testRootSetupParams(t)
@@ -1148,8 +1393,8 @@ func isolationViolations(name, script string) []string {
 }
 
 // TestScriptsIsolated 渲染出的脚本（D57）：整个正文在 main() { … } 里，最后一行是 main </dev/null，函数外只有 set 与常量赋值
-// （没有命令替换）；main 里 export 了 NEEDRESTART_MODE=l、UCF_FORCE_CONFFOLD=1 与 DEBIAN_FRONTEND=noninteractive。preflight.sh
-// 加入后自动纳入
+// （没有命令替换）；main 里 export 了 NEEDRESTART_MODE=l、UCF_FORCE_CONFFOLD=1 与 DEBIAN_FRONTEND=noninteractive。检查
+// root-setup 与 preflight.sh
 func TestScriptsIsolated(t *testing.T) {
 	for name, script := range isolatedScripts(t) {
 		for _, violation := range isolationViolations(name, script) {

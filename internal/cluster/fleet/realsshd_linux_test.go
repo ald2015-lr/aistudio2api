@@ -357,9 +357,24 @@ func TestRealSSHDIntegration(t *testing.T) {
 		t.Fatalf("from 不匹配时应为 ErrKeyRefused：%v", err)
 	}
 
-	// sshd -T 对这个用户与来源的有效设置（提交 5 起由 ParsePreflight 的 sshd 解析器解析）
-	effective, err := exec.Command(realSSHD, "-T", "-C", "user="+me.Username+",host=127.0.0.1,addr=127.0.0.1", "-f", config).CombinedOutput()
-	if err != nil || !strings.Contains(string(effective), "pubkeyauthentication yes") || !strings.Contains(string(effective), "allowtcpforwarding yes") {
+	// sshd -T 对这个用户与来源的有效设置：按预检脚本的写法取那十项，由 ParsePreflight 解析，预检的 sshd 检查都通过
+	effective, err := exec.Command(realSSHD, "-T", "-C", "user="+me.Username+",host=127.0.0.1,addr=127.0.0.1", "-f", config).Output()
+	if err != nil {
 		t.Fatalf("sshd -T：%v\n%s", err, effective)
+	}
+	values := testPreflightValues()
+	for _, line := range sshdPreflightLines(string(effective)) {
+		key, value, _ := strings.Cut(line, "=")
+		values[key] = value
+	}
+	parsed, err := ParsePreflight([]byte(renderPreflightOutput(values, testAncestors...)))
+	if err != nil || len(parsed.Unknown) != 0 {
+		t.Fatalf("解析 sshd -T：%v，读不出 %q\n%s", err, parsed.Unknown, effective)
+	}
+	sshd := parsed.SSHD
+	if sshd.PubkeyAuthentication != "yes" || sshd.AllowTCPForwarding != "yes" || sshd.DisableForwarding != "no" ||
+		!permitOpenAllows(sshd.PermitOpen, nodePort) || !sshdAllowsUser(sshd, me.Username, nil, "127.0.0.1") ||
+		sshd.AuthorizedKeysFile != authorized {
+		t.Fatalf("sshd -T 解析出的设置不对：%+v", sshd)
 	}
 }
