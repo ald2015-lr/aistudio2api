@@ -1,0 +1,743 @@
+package aistudio
+
+import (
+	"context"
+	"net"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+// 自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md）：客户端没声明任何函数与内置工具、模型目录支持时，由本服务替请求打开 google_search（谷歌搜索）、
+// url_context（读网页）、code_execution（代码执行）。app 层只在请求开始时取一份设置（GenerateRequest.AutoTools，off 时为 nil），判断与打开在 Generate 里
+// 按这次尝试的模型目录与通道做（3.3）：validateRequestedTools 之后、截断与续写计划之前调 applyInitial，截断计数、续写计划、包裹判断与 reportSentInput
+// 都看到带工具的请求。AutoTools 为 nil 时这里什么都不做，请求、响应、事件与日志与原先逐字节相同。
+//
+// 本文件是第一段（提前开）：配置快照之后的适用条件（3.1 的 12 条）、编码与安全网（3.2）、提前开的三类词表与敏感链接（4.1–4.4）、每请求状态与救援换号
+// 时的原样恢复（3.4）、日志 L1/L2 与请求标志 auto_*、auto_used。失败兜底（观察器、思考扣住、重新生成）与上游报错时的退路在之后的提交里接上，fallback
+// 模式在这一段只是“不提前开”。
+
+// AutoToolsOptions 为一个请求的自动打开内置工具参数（生成服务在请求开始时按配置填写，进行中的请求不随保存改变）
+type AutoToolsOptions struct {
+	// Early 为提前开 + 失败兜底（AUTO_BUILTIN_TOOLS=early）：最后一条用户消息命中提前开的词表时第一次发送就打开；为假时（fallback）只做失败兜底
+	Early bool
+}
+
+// 自动工具的名称（与 Tools.Google 的写法相同），按提前开的固定顺序（3.2）
+const (
+	autoToolSearch = "google_search"
+	autoToolURL    = "url_context"
+	autoToolCode   = "code_execution"
+)
+
+// autoToolOrder 为自动工具的固定顺序：提前开按它追加，兜底打开的追加在已有自动工具之后
+var autoToolOrder = []string{autoToolSearch, autoToolURL, autoToolCode}
+
+// autoToolCapability 返回自动工具在模型目录里的能力名（url_context 的能力名是 browse，tool_validation.go）
+func autoToolCapability(tool string) string {
+	if tool == autoToolURL {
+		return "browse"
+	}
+	return tool
+}
+
+// 请求形态标志（7.3，经 InterruptRecord.addFlag 补进访问日志、账本 req_flags 与 request.finished；顺序见 request_flags.go 的 requestFlagOrder）
+const (
+	flagAutoSearch = "auto_search"
+	flagAutoURL    = "auto_url"
+	flagAutoCode   = "auto_code"
+	flagAutoUsed   = "auto_used"
+)
+
+// autoFlagFor 返回提前打开某个工具时补的标志
+func autoFlagFor(tool string) string {
+	switch tool {
+	case autoToolSearch:
+		return flagAutoSearch
+	case autoToolURL:
+		return flagAutoURL
+	case autoToolCode:
+		return flagAutoCode
+	}
+	return ""
+}
+
+// 日志行（7.2）：只写类别名、工具名与判断原因，不写用户文字、链接与上游结束说明
+const (
+	autoToolsLogPrefix = "自动打开内置工具 | "
+	// autoToolsEarlyTrail 为 L1 的末尾一段
+	autoToolsEarlyTrail = "客户端没声明工具（AUTO_BUILTIN_TOOLS=early）"
+	// 3.1 条件表与 4.3 的“不打开原因”原文（只在词表命中或出现兜底信号时写）
+	autoReasonNonText     = "不是纯文本请求"
+	autoReasonStructured  = "结构化输出"
+	autoReasonToolHistory = "历史里有函数调用或函数结果"
+	autoReasonSensitive   = "请求里有带凭据或一次性参数的链接"
+	autoReasonLegacy      = "抗截断关闭的 long- 只做失败兜底"
+	autoReasonValidation  = "编码前校验不通过，已去掉自动工具"
+)
+
+// autoReasonCapability 为模型目录没有某个工具的能力时的原因（第 9 条，写能力名：url_context 写 browse）
+func autoReasonCapability(tool string) string {
+	return "模型目录没有 " + autoToolCapability(tool) + " 能力"
+}
+
+// autoReasonRejected 为本模型在这个通道上处于“上游拒绝过自动工具”的记忆期内时的原因（第 10 条）
+func autoReasonRejected(channel Channel, until time.Time) string {
+	return "本模型在 " + autoToolChannelName(channel) + " 上暂不自动打开（上游拒绝过，至 " + until.Format("15:04:05") + "）"
+}
+
+// autoReasonFallbackUnsupported 为之后的尝试（换号、改用其他模型）的模型不支持兜底打开过的工具时的原因（3.4）
+func autoReasonFallbackUnsupported(tool string) string {
+	return "这次的模型不支持兜底打开过的 " + tool
+}
+
+// autoToolChannelName 返回日志里的通道写法
+func autoToolChannelName(channel Channel) string {
+	if channel == ChannelBuild {
+		return "Build"
+	}
+	return "Playground"
+}
+
+// autoToolsEarlyInfo 为提前打开的日志行（L1，每请求一行；换号后的尝试决定相同不重复）：多个工具与依据用顿号连接
+func autoToolsEarlyInfo(tools, categories []string) string {
+	return autoToolsLogPrefix + "提前打开 " + strings.Join(tools, "、") + " | 依据=" + strings.Join(categories, "、") + " | " + autoToolsEarlyTrail
+}
+
+// autoToolsSkipInfo 为词表命中但不打开、兜底打开过的工具这次加不上、安全网去掉时的日志行（L2，每请求每工具一行）；categories 为空时不写依据
+func autoToolsSkipInfo(tools []string, reason string, categories []string) string {
+	line := autoToolsLogPrefix + "不提前打开 " + strings.Join(tools, "、") + "：" + reason
+	if len(categories) > 0 {
+		line += " | 依据=" + strings.Join(categories, "、")
+	}
+	return line
+}
+
+// AutoToolState 为一个请求的自动工具状态（3.4）：app 层在 generateWithRetry 里与同因护栏一起建、挂在上下文上，换号的各次尝试与改用其他模型共用；
+// 没有挂时每次 Generate 各建一份。记兜底打开过的工具（按顺序，之后的尝试一开始就带上）、已写过的每请求一行日志、本请求是否已用过去掉自动工具的
+// 那一次重发（fallbackUsed，400 与搜索额度 429 共用）与本请求是否停用了自动工具（disabled：上游因自动工具报错时先置真，之后的尝试不加任何自动工具）
+type AutoToolState struct {
+	mu sync.Mutex
+	// fallback 为兜底打开过的工具（按打开顺序）
+	fallback []string
+	// noted 为已写过的每请求一行日志（按键）
+	noted map[string]bool
+	// fallbackUsed 为本请求已用过去掉自动工具的那一次重发；disabled 为本请求停用了自动工具
+	fallbackUsed bool
+	disabled     bool
+}
+
+// NewAutoToolState 返回一个请求的自动工具状态
+func NewAutoToolState() *AutoToolState {
+	return &AutoToolState{noted: make(map[string]bool)}
+}
+
+type autoToolStateContextKey struct{}
+
+// ContextWithAutoToolState 把请求的自动工具状态挂到上下文上；没有挂时每次 Generate 各自建一份
+func ContextWithAutoToolState(ctx context.Context, state *AutoToolState) context.Context {
+	if state == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, autoToolStateContextKey{}, state)
+}
+
+// autoToolStateFrom 返回上下文上的自动工具状态，没有挂时新建一份
+func autoToolStateFrom(ctx context.Context) *AutoToolState {
+	if state, _ := ctx.Value(autoToolStateContextKey{}).(*AutoToolState); state != nil {
+		return state
+	}
+	return NewAutoToolState()
+}
+
+// noteOnce 记下一行每请求只写一次的日志，返回这一次是否应该写（之前没写过）
+func (state *AutoToolState) noteOnce(key string) bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.noted[key] {
+		return false
+	}
+	if state.noted == nil {
+		state.noted = make(map[string]bool)
+	}
+	state.noted[key] = true
+	return true
+}
+
+// noteFallback 记下兜底打开的工具（之后的尝试一开始就带上，同一工具只记一次）
+func (state *AutoToolState) noteFallback(tool string) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !slices.Contains(state.fallback, tool) {
+		state.fallback = append(state.fallback, tool)
+	}
+}
+
+// fallbackTools 返回兜底打开过的工具（按打开顺序，副本）
+func (state *AutoToolState) fallbackTools() []string {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return slices.Clone(state.fallback)
+}
+
+// disable 停用本请求的自动工具（上游因自动工具报错时先置真，再改请求与重发；docs/auto-tools.md 5.8）
+func (state *AutoToolState) disable() {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.disabled = true
+}
+
+// isDisabled 判断本请求已停用自动工具（条件表第 11 条）
+func (state *AutoToolState) isDisabled() bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.disabled
+}
+
+// autoToolRejectionKey 为“上游拒绝过自动工具”记忆的键：目录模型 ID 与发送通道
+type autoToolRejectionKey struct {
+	model   string
+	channel Channel
+}
+
+// autoToolRejectionMemory 为进程内的“本模型在这个通道上暂不自动打开内置工具”的记忆（条件表第 10 条；由上游报错时的退路在去掉自动工具重发成功后写入：
+// 400 记 30 分钟，搜索额度 429 按重试时间，docs/auto-tools.md 5.8）。挂在 Client 上，零值可用，并发安全，时钟可注入（now 为空时用 time.Now）
+type autoToolRejectionMemory struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	entries map[autoToolRejectionKey]time.Time
+}
+
+// clock 返回当前时刻（调用方持有锁）
+func (memory *autoToolRejectionMemory) clock() time.Time {
+	if memory.now != nil {
+		return memory.now()
+	}
+	return time.Now()
+}
+
+// rejectedUntil 返回这个模型在这个通道上暂不自动打开到什么时候；没有记忆或已到期时为零值（到期即清掉）
+func (memory *autoToolRejectionMemory) rejectedUntil(model string, channel Channel) time.Time {
+	memory.mu.Lock()
+	defer memory.mu.Unlock()
+	key := autoToolRejectionKey{model: model, channel: channel}
+	until, found := memory.entries[key]
+	if !found {
+		return time.Time{}
+	}
+	if !memory.clock().Before(until) {
+		delete(memory.entries, key)
+		return time.Time{}
+	}
+	return until
+}
+
+// remember 记下这个模型在这个通道上暂不自动打开到 until（已有更晚的记忆时保留更晚的）
+func (memory *autoToolRejectionMemory) remember(model string, channel Channel, until time.Time) {
+	memory.mu.Lock()
+	defer memory.mu.Unlock()
+	key := autoToolRejectionKey{model: model, channel: channel}
+	if previous, found := memory.entries[key]; found && previous.After(until) {
+		return
+	}
+	if memory.entries == nil {
+		memory.entries = make(map[autoToolRejectionKey]time.Time)
+	}
+	memory.entries[key] = until
+}
+
+// autoToolPlan 为这次尝试（一次 Generate）按客户端的请求算出的自动工具判断（3.1“判断时机”）：加任何自动工具之前、按客户端的请求每次尝试算一次，
+// 之后不再对已加了自动工具的请求重判第 5 条。失败兜底的观察器按它武装（之后的提交）
+type autoToolPlan struct {
+	// options 为请求开始时取的设置，state 为每请求状态
+	options *AutoToolsOptions
+	state   *AutoToolState
+	// eligible 为总条件（第 1–8、10、11 条）成立；reason 为第一条不满足的原因（静默的条件为空串：客户端自己决定了工具等，不写日志）
+	eligible bool
+	reason   string
+	// failedBefore9 为不满足的总条件在第 9 条之前（第 3–8 条）：这时任何工具都按它的原因；第 10、11 条在第 9 条之后，先报模型目录没有能力与敏感链接
+	failedBefore9 bool
+	// openable 为可开集合（第 9 条，按固定顺序）；sensitive 为请求里有带凭据或一次性参数的链接（url_context 不在可开集合）
+	openable  []string
+	sensitive bool
+	// added 为这次尝试一开始就加上的自动工具（兜底打开过的在前、提前开的在后，按加入顺序）
+	added []string
+}
+
+// opens 判断工具在可开集合里
+func (plan *autoToolPlan) opens(tool string) bool {
+	return plan != nil && slices.Contains(plan.openable, tool)
+}
+
+// toolReason 返回某个工具这次不能打开的原因（按条件表的先后取第一条不满足的；能打开时为空串，静默的条件也为空串、silent 为真）
+func (plan *autoToolPlan) toolReason(tool string, model Model) (reason string, silent bool) {
+	switch {
+	case !plan.eligible && plan.failedBefore9:
+		return plan.reason, plan.reason == ""
+	case !model.Capabilities[autoToolCapability(tool)]:
+		return autoReasonCapability(tool), false
+	case tool == autoToolURL && plan.sensitive:
+		return autoReasonSensitive, false
+	case !plan.eligible:
+		return plan.reason, plan.reason == ""
+	}
+	return "", false
+}
+
+// clientDeclaredTools 判断客户端的请求声明了任何工具（第 5 条）：函数、Google 内置工具、搜索选项、协议层映射时丢掉的工具写法（Tools.Dropped），
+// 或模型名带 -online（-online 而模型不支持搜索时静默不加，同样视为客户端已决定工具）。空声明（映射后什么都没有）视为没声明
+func clientDeclaredTools(request GenerateRequest) bool {
+	tools := request.Tools
+	return len(tools.Functions) > 0 || len(tools.Google) > 0 || tools.GoogleSearch != nil || tools.Dropped ||
+		request.Alias != nil && request.Alias.Online
+}
+
+// autoNonText 判断请求不是纯文本（第 4 条，与 wrapEligible 的 nonText 相同）：图片路由、语音、转写、图片设置，或要求非文本输出
+func autoNonText(request GenerateRequest, defaults GenerationDefaults) bool {
+	config := request.Config
+	nonText := request.ImageRoute || defaults.ImageRoute || config.SpeechConfig != nil || config.TranscriptionConfig != nil || config.ImageConfig != nil
+	for _, modality := range config.ResponseModalities {
+		nonText = nonText || modality != ResponseModalityText
+	}
+	return nonText
+}
+
+// applyInitial 在这次尝试里给请求加上自动工具（docs/auto-tools.md 4.6 的步骤①–⑥，在 validateRequestedTools 之后、截断与续写计划之前调用）：
+//
+//	① 救援换号接着写（request.Resume）时照续写状态原样加回原来自动打开的工具、恢复“搜索由自动工具负责”的判断并返回（不按新账号重新判断，续写各轮的
+//	  工具与之前逐字节相同）；
+//	② 按客户端的请求算总条件与可开集合（3.1），不满足总条件时返回（只在词表命中时写不打开的原因）；
+//	③ 加上兜底打开过、这次模型支持的工具（url_context 另查敏感链接；加不上时写 L2）；
+//	④ 模式为 early 且不是抗截断关闭的 long- 时跑提前开的词表（只看最后一条用户消息），命中且在可开集合里的工具按固定顺序追加；
+//	⑤ validateRequestedTools 安全网：万一不通过，去掉全部自动工具照原请求发送、写 L2（绝不因自动工具返回 400）；
+//	⑥ 写 L1/L2、补 auto_* 标志，记下这次的搜索是否由自动工具负责（GenerateRequest.autoSearchHandled，见 autoToolPlan.searchHandled）。
+//
+// request.AutoTools 为 nil（off）且不是救援换号时原样返回、计划为 nil。channel 为这次发送的通道，interaction 为模型经 Interaction 通道生成
+func (c *Client) applyInitial(ctx context.Context, request GenerateRequest, entry modelEntry, channel Channel, interaction bool) (GenerateRequest, *autoToolPlan) {
+	// ① 救援换号接着写：原样恢复（与之前各轮逐字节相同），不重新判断
+	if resume := request.Resume; resume != nil {
+		if len(resume.autoTools) > 0 {
+			request.Tools.Google = append(slices.Clone(request.Tools.Google), resume.autoTools...)
+			request.autoTools = slices.Clone(resume.autoTools)
+		}
+		request.autoSearchHandled = resume.autoSearchHandled
+		return request, nil
+	}
+	// 第 1 条：配置为 off 时不判断、不写
+	options := request.AutoTools
+	if options == nil {
+		return request, nil
+	}
+	state := autoToolStateFrom(ctx)
+	model := entry.model
+	// ② 总条件与可开集合（按客户端的请求，加任何自动工具之前）。静默的第 5、6 条先于带原因的第 4 条判断：客户端自己声明了工具的请求
+	// （含 Tools.Dropped、-online、tool_choice=none）无论配置如何都不写任何原因，与 off 逐字节相同
+	plan := &autoToolPlan{options: options, state: state, eligible: true, failedBefore9: true}
+	switch {
+	case interaction:
+		// 第 3 条：Omni 等经 Interaction 生成的模型没有工具能力码，生成服务已清空工具
+		plan.eligible = false
+	case clientDeclaredTools(request):
+		// 第 5 条：客户端自己决定工具，不写
+		plan.eligible = false
+	case request.Tools.ToolConfig.Mode != "" && request.Tools.ToolConfig.Mode != "auto":
+		// 第 6 条：tool_choice=none 等，不写
+		plan.eligible = false
+	case autoNonText(request, entry.defaults):
+		// 第 4 条（排在第 5、6 条之后，只对客户端没声明工具、tool_choice 为 auto 的请求写原因）
+		plan.eligible, plan.reason = false, autoReasonNonText
+	case structuredOutput(request.Config):
+		plan.eligible, plan.reason = false, autoReasonStructured
+	case toolHistory(request.Contents):
+		plan.eligible, plan.reason = false, autoReasonToolHistory
+	default:
+		plan.failedBefore9 = false
+		if until := c.autoToolRejections.rejectedUntil(model.ID, channel); !until.IsZero() {
+			// 第 10 条
+			plan.eligible, plan.reason = false, autoReasonRejected(channel, until)
+		} else if state.isDisabled() {
+			// 第 11 条：停用时已写过 L7 或 L10，不再写
+			plan.eligible = false
+		}
+	}
+	plan.sensitive = model.Capabilities[autoToolCapability(autoToolURL)] && requestHasSensitiveLink(request)
+	for _, tool := range autoToolOrder {
+		if model.Capabilities[autoToolCapability(tool)] && !(tool == autoToolURL && plan.sensitive) {
+			plan.openable = append(plan.openable, tool)
+		}
+	}
+	type skipped struct {
+		tool, reason string
+		categories   []string
+	}
+	var skips []skipped
+	var early []string
+	var earlyCategories []string
+	if plan.eligible {
+		// ③ 兜底打开过的工具（换号、改用其他模型之后的尝试一开始就带上；这次的模型不支持时跳过并写 L2）
+		for _, tool := range state.fallbackTools() {
+			if plan.opens(tool) {
+				plan.added = append(plan.added, tool)
+				continue
+			}
+			reason := autoReasonFallbackUnsupported(tool)
+			if tool == autoToolURL && plan.sensitive && model.Capabilities[autoToolCapability(tool)] {
+				reason = autoReasonSensitive
+			}
+			skips = append(skips, skipped{tool: tool, reason: reason})
+		}
+	}
+	// ④ 提前开：只在 early 模式下跑词表（fallback 模式在这一段只是不提前开）
+	if options.Early {
+		legacy := legacyLongRequest(request)
+		for _, hit := range autoTriggers(lastUserText(request.Contents)) {
+			reason, silent := plan.toolReason(hit.tool, model)
+			if reason == "" && !silent && legacy {
+				// 第 12 条：抗截断关闭的 long- 只做失败兜底（legacy 计划遇 Google 工具不续写）
+				reason = autoReasonLegacy
+			}
+			switch {
+			case silent:
+			case reason != "":
+				skips = append(skips, skipped{tool: hit.tool, reason: reason, categories: hit.categories})
+			case slices.Contains(plan.added, hit.tool):
+				// 兜底打开过、这次已经带上
+			default:
+				early = append(early, hit.tool)
+				for _, category := range hit.categories {
+					if !slices.Contains(earlyCategories, category) {
+						earlyCategories = append(earlyCategories, category)
+					}
+				}
+			}
+		}
+	}
+	// 兜底打开过的在前、提前开的按固定顺序追加在后（客户端没声明任何工具，Tools.Google 原本为空）
+	added := append(slices.Clone(plan.added), early...)
+	if len(added) > 0 {
+		next := request
+		next.Tools.Google = append(slices.Clone(request.Tools.Google), added...)
+		// ⑤ 安全网：按这次尝试的模型目录再校验一次；不通过时去掉全部自动工具，照原请求发送
+		if err := validateRequestedTools(next.Tools, model); err != nil {
+			skips = append(skips, skipped{tool: strings.Join(added, "、"), reason: autoReasonValidation})
+			early, plan.added = nil, nil
+		} else {
+			request = next
+			request.autoTools = slices.Clone(added)
+			plan.added = slices.Clone(added)
+		}
+	}
+	// ⑥ 日志与标志：L1 每请求一行（换号后的尝试决定相同不重复），L2 每请求每工具一行
+	for _, skip := range skips {
+		if state.noteOnce("L2:" + skip.tool) {
+			ReportRequestInfo(ctx, autoToolsSkipInfo([]string{skip.tool}, skip.reason, skip.categories))
+		}
+	}
+	if len(early) > 0 {
+		line := autoToolsEarlyInfo(early, earlyCategories)
+		if state.noteOnce("L1:" + line) {
+			ReportRequestInfo(ctx, line)
+		}
+		record := interruptRecordFrom(ctx)
+		for _, tool := range early {
+			record.addFlag(autoFlagFor(tool))
+		}
+	}
+	request.autoSearchHandled = plan.searchHandled()
+	return request, plan
+}
+
+// autoSearchSent 判断这次发送的 google_search 是本服务自动加的（交出来源事件时据此置 Event.AutoSearch）
+func autoSearchSent(request GenerateRequest) bool {
+	return slices.Contains(request.autoTools, autoToolSearch)
+}
+
+// autoToolUsed 判断交出的事件用上了这次发送自动加的工具（auto_used，7.3）：带查询或来源的来源事件（自动加了搜索或读网页），或代码执行片段（自动加了
+// 代码执行）
+func autoToolUsed(request GenerateRequest, event Event) bool {
+	return autoToolUsedBy(request.autoTools, event)
+}
+
+// autoToolUsedBy 判断事件用上了 tools（自动加的工具）里的某一个（见 autoToolUsed）
+func autoToolUsedBy(tools []string, event Event) bool {
+	if len(tools) == 0 {
+		return false
+	}
+	switch event.Kind {
+	case EventGrounding:
+		grounding := event.Grounding
+		return grounding != nil && (len(grounding.WebSearchQueries) > 0 || len(grounding.Chunks) > 0) &&
+			(slices.Contains(tools, autoToolSearch) || slices.Contains(tools, autoToolURL))
+	case EventExecutableCode, EventCodeExecutionResult:
+		return slices.Contains(tools, autoToolCode)
+	}
+	return false
+}
+
+// heldAutoUsed 判断续写状态里扣住、还没交出的内容（full- 之前各次 Generate 的正文与来源）用上了原请求自动打开的工具：接手的 Generate 从它起算
+// auto_used（这些事件经 preload 放进扣住缓冲、不经 emitEvent），换不成号按 partial 交出时（GiveUp）据此补标志
+func (state *ResumeState) heldAutoUsed() bool {
+	return state != nil && slices.ContainsFunc(state.held, func(event Event) bool { return autoToolUsedBy(state.autoTools, event) })
+}
+
+// searchHandled 判断这次尝试的搜索由自动打开内置工具负责：总条件成立、google_search 在可开集合里（不论这次是否已提前打开；fallback 模式同样算，
+// 失败兜底会接手）。这时抗截断范围内不写“要求联网但没开工具”（docs/auto-tools.md 4.6）；客户端声明过工具、结构化输出、历史有函数调用、拒绝记忆期内、
+// 已停用、模型不支持搜索等不会由自动工具接手搜索的请求照原样写
+func (plan *autoToolPlan) searchHandled() bool {
+	return plan != nil && plan.eligible && plan.opens(autoToolSearch)
+}
+
+// ---- 提前开的词表（docs/auto-tools.md 4.1–4.4，Go RE2 原文；附录 B 的探针逐条测过）----
+
+// 类别名（只返回类别，不返回命中的文字；日志、标志、中断记录都只写类别名）
+const (
+	autoCategorySearch = "联网/搜索类词语"
+	autoCategoryFresh  = "时效信息类词语"
+	autoCategoryURL    = "网页链接"
+	autoCategoryCode   = "运行代码/计算类词语"
+)
+
+// searchNounExclude 为排除后缀（S1、S1b、S3 共用，作为该式的第 3 组）：搜索引擎、搜索功能等名词，以及“查到/找了/搜过”等叙述
+const searchNounExclude = `(引擎|算法|功能|框|栏|结果|接口|服务|优化|排名|技术|系统|模块|组件|api|API|课|费|速|到|了|过|不到)?`
+
+var (
+	// S1 联网动作：联网/上网/网上/网络上/互联网上/谷歌/百度/必应 + 搜/查/找/检索
+	autoSearchAction = regexp.MustCompile(`(?i)(联网|上网|网上|网络上|互联网上?|谷歌|google|百度|必应|bing)\s*(搜索|搜一搜|搜一下|搜搜|搜下|搜|查一查|查一下|查查|查找|查询|查|检索|找一下|找找|找)` + searchNounExclude)
+	// S1b 网络/在线只配强动词
+	autoSearchOnline = regexp.MustCompile(`(网络|在线)\s*(搜索|搜一下|搜一搜|检索)` + searchNounExclude)
+	// S1c 点名搜索引擎 + 一下
+	autoSearchEngineOnce = regexp.MustCompile(`(?i)(谷歌|google|百度|必应|bing)\s*一下`)
+	// S3 请求式搜索：只认“帮我/请/麻烦/替我/给我 + 搜索/检索”（单字“搜”有搜身、搜查、搜刮等实义，不收；“去搜”不收）
+	autoSearchAsk = regexp.MustCompile(`(帮我|帮忙|请你?|麻烦你?|给我|替我)\s*(搜索|检索)` + searchNounExclude)
+	// S4 带疑问的时效问题：时间词 + 不超过 6 个非标点字符（第 2 组）+ 时效名词，且第 2 组里有“有什么/有哪些/有啥/什么/哪些”，
+	// 或名词后 6 个字符内有疑问词或问号（第 4 组）
+	autoSearchFresh    = regexp.MustCompile(`(最新|今天|今日|明天|昨天|本周|这周|最近|近期|当前|目前|现在|实时)([^\s，。！？、,.!?;；:：]{0,6}?)(新闻|资讯|头条|热点|热搜|大事|天气|气温|股价|汇率|油价|金价|币价|比分|赛果|票房)([^\n，。！,.!]{0,6}?(怎么样|如何|多少|几度|是什么|是多少|有哪些|有什么|是啥|吗|呢|？|\?))?`)
+	autoFreshAskBefore = regexp.MustCompile(`有什么|有哪些|有啥|什么|哪些`)
+	// S5 明确的查找动作 + 时效名词：查一下/搜一下/搜索… + 8 个字符内的时间词 + 时效名词
+	autoSearchLookupFresh = regexp.MustCompile(`(查一下|查查|查询|搜索|搜一下|搜搜|找一下)[^\s，。！？]{0,8}?(最新|今天|今日|最近|近期|当前|目前|现在|实时)[^\s，。！？]{0,6}?(新闻|资讯|头条|热点|热搜|大事|天气|气温|股价|汇率|油价|金价|币价|比分|赛果|票房)`)
+	// E1 英文（整词）：search/look up + web/internet/online 一律算；check/browse + web/internet/online 只在后面紧接 for/about 或句末时算
+	autoSearchEnglishAction = regexp.MustCompile(`(?i)\b(search|look\s+up)\s+(the\s+)?(web|internet|online)\b|\blook\s+(it|this|that)\s+up\s+online\b|\b(check|browse)\s+(the\s+)?(web|internet|online)\s*(for\b|about\b|[.!?]|$)`)
+	// E2、E3 英文（整词）：时效新闻只认提问或要求的形式；天气、股价、汇率只认 what's/how's + 名词 + 时间词
+	autoSearchEnglishFresh = regexp.MustCompile(`(?i)\b(what'?s|what\s+(is|are)|any|tell\s+me|give\s+me|show\s+me|find|get\s+me)\s+(the\s+)?(latest|today'?s|current|recent|breaking)\s+(news|headlines)\b|\b(what'?s|what\s+is|how'?s|how\s+is)\s+(the\s+)?(weather|forecast|temperature|stock\s+price|exchange\s+rate)\b[^.!?\n]{0,30}\b(today|now|tomorrow|this\s+week)\b`)
+)
+
+var (
+	// autoURLPattern 为链接（遇中文标点与括号截止，末尾的 .,;:!? 另行去掉）
+	autoURLPattern = regexp.MustCompile(`(?i)https?://[^\s<>"'()（）\[\]【】{}，。！？；、]+`)
+	// autoURLAction 为阅读意图：动词，或“这篇/这个 + 文章/网页… + 讲了/说了/内容…”
+	autoURLAction = regexp.MustCompile(`(?i)(打开|访问|看看|看一下|看下|读一下|读读|阅读|总结|概括|摘要|归纳|翻译|分析|解读|讲讲|说说|介绍一下)|(这篇|这个|该)(文章|网页|页面|帖子|博客|文档)?\s*(讲了|说了|写了|讲的|说的|主要|内容)|\b(open|visit|read|summari[sz]e|translate|analy[sz]e|explain|review|check\s+out|look\s+at|tl;?dr)\b`)
+	// autoURLTrouble 为排障迹象：在问链接打不开或报错，不是要读内容
+	autoURLTrouble = regexp.MustCompile(`(?i)(打不开|报错|错误|出错|失败|无法访问|访问不了|进不去|超时|挂了|\b[45]\d\d\b|\berror\b|\bbroken\b|\bdown\b|\btimeout\b|\bnot\s+working\b)`)
+	// autoURLMediaExt 为图片、音视频扩展名（PDF 保留，读网页能读）
+	autoURLMediaExt = regexp.MustCompile(`(?i)\.(png|jpe?g|gif|webp|bmp|svg|ico|avif|heic|mp3|wav|ogg|flac|m4a|mp4|mov|webm|mkv|avi)$`)
+	// autoURLSecretKey 为凭据类查询参数的键（不分大小写），autoURLOneTimePath 为一次性用途的路径（子串匹配，宁可错杀）
+	autoURLSecretKey   = regexp.MustCompile(`(?i)^(token|access_token|id_token|refresh_token|code|key|api_key|apikey|secret|sig|signature|auth|session|sid|password|passwd|pwd|otp|ticket|x-amz-.*|x-goog-.*|expires)$`)
+	autoURLOneTimePath = regexp.MustCompile(`(?i)(reset|verify|verification|confirm|activate|activation|unsubscribe|magic|login|signin|sign-in|callback|oauth|password)`)
+	// autoURLBlockedHosts 为读网页工具不读的主机（视频与 Workspace 文件，含子域）
+	autoURLBlockedHosts = []string{"youtube.com", "youtu.be", "drive.google.com", "docs.google.com"}
+)
+
+var (
+	// C1 运行代码（第 5 组为排除后缀：后面紧跟“时/报错/权限/会”等是在排障或提问，这一处不算）
+	autoCodeRun = regexp.MustCompile(`(?i)(运行|执行|跑一下|跑跑|跑下|跑一跑)\s*(一下)?\s*(这段|这个|下面的?|以下的?|上面的?|我的)?\s*(代码|脚本|程序|python)(时|的时候|报错|出错|失败|权限|会|后|出现|一直|总是|很慢|太慢)?`)
+	// C2 用代码算；C3 英文
+	autoCodeUse = regexp.MustCompile(`(?i)(用|写)\s*(python|代码|程序)\s*(来|帮我)?\s*(算|计算|求|统计|画|绘制|模拟|验证)|\b(run|execute)\s+(this|the|my|following|below|above)\s+(code|script|program|snippet|python)\b|\buse\s+(python|code)\s+to\b`)
+	// 计算请求（第 2 组为排除后缀：计算机、计算器、计算量、计算力不算）
+	autoCalcAsk = regexp.MustCompile(`(?i)(算一下|算算|计算一下|帮我算|帮我计算|精确计算|计算|求值|\bcalculate\b|\bcompute\b|\bevaluate\b)(机|器|量|力)?`)
+	// 算式：二元运算两侧都要有数字，“-”与“%”不单独算（“第1-2章”“95%”“3000-3500”“2024-12-14”都不是算式）
+	autoCalcExpr = regexp.MustCompile(`(?i)\d\s*(\*\*|[+*/×÷^])\s*\d|\d+(\.\d+)?\s*(次方|次幂|的阶乘|阶乘|开方|平方根|立方根)|\d+\s*(乘以|除以|加上|减去|\bmod\b)\s*\d|\d+\s*的\s*\d+\s*次(方|幂)|(sqrt|factorial|log)\s*\(?\s*\d`)
+)
+
+var (
+	// autoFencedCode 为围栏代码块（``` 到下一个 ``` 或结尾），autoInlineCode 为行内代码
+	autoFencedCode = regexp.MustCompile("(?s)```.*?(```|$)")
+	autoInlineCode = regexp.MustCompile("`[^`\n]*`")
+	// autoZeroWidth 去掉零宽字符（随机后缀就是零宽字符串，不能影响整词边界与链接识别）
+	autoZeroWidth = strings.NewReplacer("\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "")
+)
+
+// autoTriggerText 按 4.1 预处理提前开要看的文字：去掉零宽字符，去掉围栏代码块与行内代码（代码里的词与链接不算），超过 2000 个字符时只看开头 500 与
+// 结尾 500 个字符
+func autoTriggerText(text string) string {
+	text = autoZeroWidth.Replace(text)
+	text = autoFencedCode.ReplaceAllString(text, " ")
+	text = autoInlineCode.ReplaceAllString(text, " ")
+	return autoHeadTail(text)
+}
+
+// autoHeadTail 在文字超过 2000 个字符时只留开头 500 与结尾 500 个字符（贴进来的长文档、长角色卡里的词不算，指令通常在开头或结尾）
+func autoHeadTail(text string) string {
+	if utf8.RuneCountInString(text) <= 2000 {
+		return text
+	}
+	runes := []rune(text)
+	return string(runes[:500]) + "\n" + string(runes[len(runes)-500:])
+}
+
+// autoAnyMatch 判断 pattern 在 text 里有一处命中、且这一处的排除组（excluded，从 1 计；0 为没有）没有值
+func autoAnyMatch(pattern *regexp.Regexp, text string, excluded int) bool {
+	for _, match := range pattern.FindAllStringSubmatchIndex(text, -1) {
+		if excluded > 0 && match[2*excluded] >= 0 {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// autoFreshMatch 判断 S4 有一处命中：第 2 组里有“有什么/有哪些”等，或第 4 组（名词后的疑问）有值
+func autoFreshMatch(text string) bool {
+	for _, match := range autoSearchFresh.FindAllStringSubmatchIndex(text, -1) {
+		if match[8] >= 0 || autoFreshAskBefore.MatchString(text[match[4]:match[5]]) {
+			return true
+		}
+	}
+	return false
+}
+
+// autoSearchCategories 返回预处理后的文字命中的搜索类类别（4.2，按类别顺序）
+func autoSearchCategories(text string) []string {
+	var categories []string
+	if autoAnyMatch(autoSearchAction, text, 3) || autoAnyMatch(autoSearchOnline, text, 3) || autoSearchEngineOnce.MatchString(text) ||
+		autoAnyMatch(autoSearchAsk, text, 3) || autoSearchEnglishAction.MatchString(text) {
+		categories = append(categories, autoCategorySearch)
+	}
+	if autoFreshMatch(text) || autoSearchLookupFresh.MatchString(text) || autoSearchEnglishFresh.MatchString(text) {
+		categories = append(categories, autoCategoryFresh)
+	}
+	return categories
+}
+
+// autoSensitiveLink 判断链接带凭据或一次性参数（4.3 的敏感链接）：带 userinfo 或解析失败，查询参数的键是凭据类，或路径有一次性用途的字样
+func autoSensitiveLink(raw string) bool {
+	raw = strings.TrimRight(raw, ".,;:!?")
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.User != nil {
+		return true
+	}
+	for key := range parsed.Query() {
+		if autoURLSecretKey.MatchString(key) {
+			return true
+		}
+	}
+	return autoURLOneTimePath.MatchString(parsed.Path)
+}
+
+// autoAnySensitive 判断文字里出现了敏感链接（去掉零宽字符；代码块里的也算，模型同样看得到）
+func autoAnySensitive(text string) bool {
+	for _, raw := range autoURLPattern.FindAllString(autoZeroWidth.Replace(text), -1) {
+		if autoSensitiveLink(raw) {
+			return true
+		}
+	}
+	return false
+}
+
+// requestHasSensitiveLink 判断整个请求（系统提示与全部消息的文字 part）里有敏感链接：出现时既不提前开、也不兜底开 url_context（条件表第 9 条）
+func requestHasSensitiveLink(request GenerateRequest) bool {
+	if autoAnySensitive(request.System) {
+		return true
+	}
+	for _, content := range request.Contents {
+		for _, part := range content.Parts {
+			if part.Text != "" && autoAnySensitive(part.Text) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// autoUsableURL 判断 text 里从 start 起的链接 raw 是提前开读网页可用的链接：不是 Markdown 图片、不是敏感链接，主机不是本机、内网、不带点的主机名、
+// 视频与 Workspace 文件，路径不以图片、音视频扩展名结尾
+func autoUsableURL(raw string, text string, start int) bool {
+	if start >= 2 && strings.HasSuffix(text[:start], "](") {
+		open := strings.LastIndex(text[:start], "![")
+		closing := strings.LastIndex(text[:start], "]")
+		if open >= 0 && open < closing {
+			return false
+		}
+	}
+	raw = strings.TrimRight(raw, ".,;:!?")
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || autoSensitiveLink(raw) {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".lan") || !strings.Contains(host, ".") && net.ParseIP(host) == nil {
+		return false
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified() || ip.IsLinkLocalUnicast()) {
+		return false
+	}
+	for _, blocked := range autoURLBlockedHosts {
+		if host == blocked || strings.HasSuffix(host, "."+blocked) {
+			return false
+		}
+	}
+	return !autoURLMediaExt.MatchString(parsed.Path)
+}
+
+// autoURLHit 判断预处理后的文字要求读某个链接（4.3）：有可用链接（同一条消息里有敏感链接时整条不算）、去掉链接后没有排障迹象，且有阅读意图或只发了链接
+func autoURLHit(text string) bool {
+	if autoAnySensitive(text) {
+		return false
+	}
+	found := false
+	for _, match := range autoURLPattern.FindAllStringIndex(text, -1) {
+		if autoUsableURL(text[match[0]:match[1]], text, match[0]) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	rest := autoURLPattern.ReplaceAllString(text, " ")
+	if autoURLTrouble.MatchString(rest) {
+		return false
+	}
+	if autoURLAction.MatchString(rest) {
+		return true
+	}
+	bare := strings.TrimFunc(autoURLPattern.ReplaceAllString(text, ""), func(r rune) bool {
+		return strings.ContainsRune(" \t\r\n,，.。:：;；!！?？", r)
+	})
+	return bare == ""
+}
+
+// autoCodeHit 判断预处理后的文字要求运行代码或带算式的计算（4.4）
+func autoCodeHit(text string) bool {
+	return autoAnyMatch(autoCodeRun, text, 5) || autoCodeUse.MatchString(text) ||
+		autoAnyMatch(autoCalcAsk, text, 2) && autoCalcExpr.MatchString(text)
+}
+
+// autoTriggerHit 为提前开的词表在一个工具上的命中：tool 为工具名，categories 为依据的类别名（不含命中的文字）
+type autoTriggerHit struct {
+	tool       string
+	categories []string
+}
+
+// autoTriggers 返回最后一条用户消息（lastUserText，不含思考）命中的提前开词表（按工具的固定顺序），只有类别名
+func autoTriggers(text string) []autoTriggerHit {
+	text = autoTriggerText(text)
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	var hits []autoTriggerHit
+	if categories := autoSearchCategories(text); len(categories) > 0 {
+		hits = append(hits, autoTriggerHit{tool: autoToolSearch, categories: categories})
+	}
+	if autoURLHit(text) {
+		hits = append(hits, autoTriggerHit{tool: autoToolURL, categories: []string{autoCategoryURL}})
+	}
+	if autoCodeHit(text) {
+		hits = append(hits, autoTriggerHit{tool: autoToolCode, categories: []string{autoCategoryCode}})
+	}
+	return hits
+}

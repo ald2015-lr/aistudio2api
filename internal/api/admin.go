@@ -905,6 +905,9 @@ type RuntimeConfig struct {
 	AntiTruncationMaxRounds        *int    `json:"anti_truncation_max_rounds,omitempty"`
 	AntiTruncationNonstreamFailure *string `json:"anti_truncation_nonstream_failure,omitempty"`
 	FullOutputWrap                 *bool   `json:"full_output_wrap,omitempty"`
+	// AutoBuiltinTools 为自动打开内置工具的方式（AUTO_BUILTIN_TOOLS：off、fallback 或 early，docs/auto-tools.md）；保存后对新请求立即生效，读取时总是返回，
+	// 保存时没有该字段（旧版页面）则沿用现值
+	AutoBuiltinTools *string `json:"auto_builtin_tools,omitempty"`
 	// StreamPlaygroundModels 为流式请求优先走 Playground 的模型（STREAM_PLAYGROUND_MODELS），读取时总是返回（可以为空数组）；
 	// 保存时没有该字段（旧版页面）则沿用现值
 	StreamPlaygroundModels *[]string `json:"stream_playground_models,omitempty"`

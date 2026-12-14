@@ -712,6 +712,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if err := ValidateMediaResolution(request.Config.MediaResolution); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
+	channel := ChannelPlayground
+	if build {
+		channel = ChannelBuild
+	}
+	interaction := entry.defaults.InteractionStream && !build
+	// 自动打开内置工具（AUTO_BUILTIN_TOOLS，见 auto_tools.go；docs/auto-tools.md 3.3）：按这次尝试的模型目录与通道判断，在截断、续写计划、包裹判断与
+	// reportSentInput 之前加上，它们都看到带工具的请求；救援换号接着写时照续写状态原样加回。request.AutoTools 为 nil（off）时原样返回
+	request, _ = c.applyInitial(ctx, request, entry, channel, interaction)
 	// 协议层开启了视频模型忽略系统提示、但没有认出 Omni（启动期间别名目录取不到、别名目录缓存还没刷新等）：按所选账户的目录补做一次，
 	// 说明写进该请求的管理日志（换号重试时每个账户各记各的）；在截断与报告实际输入之前，计数与发送的内容一致
 	if note, ok := ignoreOmniSystemPromptBeforeSend(&request, entry.model); ok {
@@ -723,11 +731,6 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 	}
 	// 降级判定按实际发送的输入校准"字数 → token"比例：此时工具约束已写进系统指令、函数已按指定筛选、对话已截断
-	channel := ChannelPlayground
-	if build {
-		channel = ChannelBuild
-	}
-	interaction := entry.defaults.InteractionStream && !build
 	// 以模型轮原样发送（原生续写）：Interaction 模型与近期在该通道拒绝过的模型改回补用户消息
 	request = applyPrefillMemory(ctx, request, channel, entry.model.ID, interaction)
 	// sameCause 为请求的同因护栏状态（换号的各次尝试与改用其他模型共用，见 same_cause.go）：交出前的工具说明、交出前是否已因
@@ -823,7 +826,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	rounds := &longOutputRounds{holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause}
 	if plan != nil {
 		// 没开任何工具、提示里却要求联网搜索：写一行说明（每请求最多一行，只记类别；3.14.3）。包裹的 full- 按客户端请求判断（final 是本服务加的）
-		noteAskSearchWithoutTools(ctx, unwrapRequest(source), sameCause)
+		// 搜索由自动打开内置工具负责（applyInitial 判断的总条件成立、google_search 在可开集合里；救援换号接着写时照第一次 Generate 的判断）时不写
+		// （docs/auto-tools.md 4.6）；客户端声明过工具等自动工具不会接手搜索的请求照原样写
+		noteAskSearchWithoutTools(ctx, unwrapRequest(source), sameCause, source.autoSearchHandled)
 	}
 	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：Playground 的每次发送与 long- 续写的每一轮在解码结束时记一段，
 	// 下面决定重发或结束之后写下一步。发送与续写各轮的上下文都从 ctx 派生
@@ -943,6 +948,15 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			output = resume.cloneObserved()
 		}
 		matchedStopSequence := ""
+		// autoUsed 为这次发送交出的事件用上了自动加的工具（带查询或来源的来源事件、代码执行片段，见 auto_tools.go 的 autoToolUsed）：重新生成时清零
+		// （放弃的那次没有交出），结束前补 auto_used 标志（docs/auto-tools.md 7.3）。换号接着写（full-）时从续写状态里扣住的内容起算：之前各次
+		// Generate 扣住的来源经 preload 放进扣住缓冲、不经 emitEvent，交出时一并交给客户端（接手后 delivered 为真，不会重新生成清零）
+		autoUsed := resume.heldAutoUsed()
+		noteAutoUsed := func() {
+			if autoUsed {
+				interruptRecordFrom(ctx).addFlag(flagAutoUsed)
+			}
+		}
 		// delivered 为已经向客户端交出过内容（正文、思考、工具调用、媒体等任何事件）：之后不再重新生成。full- 扣住时正文或客户端函数调用
 		// 放进扣住缓冲即算（思考不算，判定表的 D，见 full_output.go）
 		delivered := resume != nil
@@ -971,6 +985,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				return nil
 			default:
 				event = assignLocalCallID(event)
+				if event.Kind == EventGrounding && autoSearchSent(request) {
+					// 这次发送的 google_search 是自动加的：Anthropic 入口据此不输出搜索块、不报搜索次数（docs/auto-tools.md 7.1）
+					event.AutoSearch = true
+				}
+				autoUsed = autoUsed || autoToolUsed(request, event)
 				output.observe(event)
 				if request.Config.HideThinking && event.Kind == EventReasoning {
 					if event.ThoughtSignature == "" {
@@ -1231,6 +1250,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			usage, usageModel, finish = nil, "", nil
 			breaks.reset()
 			output = generatedOutputParts{}
+			autoUsed = false
 			guard.reset()
 			hold.reset()
 			matcher = newStopSequenceMatcher(request.Config.StopSequences)
@@ -1253,6 +1273,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			stopClose = closeOnCancel(response.Body)
 		}
 		if errors.Is(err, errStopSequenceMatched) {
+			noteAutoUsed()
 			trail.settle(ctx, "结束（命中停止序列）")
 			_ = response.Body.Close()
 			// full- 扣住的内容（停止序列之前的正文）先放出，再发用量与结束事件
@@ -1347,12 +1368,17 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		// 建不出续写计划的 full- 请求：交出错误或放出扣住的内容之前清除第一轮登记的结束函数
 		heldRound.end(ctx, false)
 		if err != nil {
+			if hold == nil {
+				// 以错误结束：边写边发的请求已交出的输出里用上了自动工具时照样记（full- 扣住的内容这时不交出）
+				noteAutoUsed()
+			}
 			trail.settle(ctx, "交出错误")
 			if ctx.Err() == nil {
 				_ = send(Event{Kind: EventError, Err: err})
 			}
 			return
 		}
+		noteAutoUsed()
 		trail.settle(ctx, "结束")
 		// 请求按正常完成结束（交出的就是最后这次尝试）：写出这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go）
 		breaks.flush(ctx)

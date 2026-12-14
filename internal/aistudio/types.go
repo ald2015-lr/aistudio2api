@@ -196,6 +196,10 @@ type Tools struct {
 	Google       []string              `json:"google,omitempty"`
 	GoogleSearch *GoogleSearchOptions  `json:"google_search,omitempty"`
 	ToolConfig   ToolConfig            `json:"tool_config,omitempty"`
+	// Dropped 为客户端用某种写法声明了工具、协议层映射时却悄悄丢掉（Anthropic 的工具搜索、MCP toolset 与 mcp_servers，Gemini 的 snake_case 工具字段与
+	// 本服务不支持的工具，OpenAI 旧版 functions/function_call，见 docs/auto-tools.md 3.1）：只多记一个不输出的字段，不改原有映射。自动打开内置工具
+	// 据此把请求当作“客户端声明过工具”、不动手
+	Dropped bool `json:"-"`
 }
 
 // ResponseModality 表示模型输出模态
@@ -357,6 +361,16 @@ type GenerateRequest struct {
 	// 另开一次续写运行），Generate 按它接着写（第 0 轮直接发续写轮；full- 之前各轮的正文与来源先放进扣住缓冲，long- 之前的内容已交给客户端、不重发）。
 	// 只在 Playground 上读（本期 Build 不读，生成服务对带它的尝试限定 Playground），不参与编码
 	Resume *ResumeState `json:"-"`
+	// AutoTools 为自动打开内置工具的参数（AUTO_BUILTIN_TOOLS 不是 off 时由生成服务在请求开始时填写，见 app/auto_tools.go；docs/auto-tools.md 2.2）：
+	// 为 nil 时（off，含没有应用过设置）Generate 不做任何自动工具的判断，与原先逐字节相同。进行中的请求沿用开始时的这一份，不参与编码
+	AutoTools *AutoToolsOptions `json:"-"`
+	// autoTools 为这次 Generate 自动加进 Tools.Google 的内置工具（按加入顺序，见 auto_tools.go 的 applyInitial）：救援换号时随续写状态交出、原样恢复；
+	// 交出来源事件时据此给事件置 AutoSearch。客户端声明的工具不在这里
+	autoTools []string
+	// autoSearchHandled 为这次 Generate 的搜索由自动打开内置工具负责（总条件成立、google_search 在可开集合里，见 autoToolPlan.searchHandled；
+	// 不论这次是否已提前打开）：抗截断范围内据此不写“要求联网但没开工具”（docs/auto-tools.md 4.6）。救援换号时随续写状态交出、原样恢复（与第一次
+	// Generate 的决定一致）
+	autoSearchHandled bool
 	// ResumeSwitch 为这个请求允许救援换号（docs/anti-truncation.md 3.12.4，由生成服务每次尝试设置）：指定账号、带已上传文件、Interaction 带图绑定、
 	// 借自补充池的跨号池账号、只能经 Build 处理（Playground 已返回输入超过账号上限）的请求不允许（遇到 429/401 照旧体面结束），降级判定请求允许。
 	// 对 long-、full- 请求生效，不参与编码
@@ -573,6 +587,9 @@ type Event struct {
 	// long- 续写后续轮次失败），这一轮按 stop 正常结束，原错误或原因留在这里（见 trailing.go）。协议层照常按结束原因处理；生成服务据此
 	// 写 WARN、写进访问日志与用量账本的错误详情，上游错误照流内错误的规则处理账号状态
 	TrailingError error `json:"-"`
+	// AutoSearch 只出现在来源事件（EventGrounding）上：这次发送的 google_search 是本服务自动加的（AUTO_BUILTIN_TOOLS，不是客户端声明、也不是 -online，
+	// docs/auto-tools.md 7.1）。Anthropic 入口据此不输出搜索块、不报搜索次数，来源以 Sources: 列表追加在正文末尾；其他入口不看它
+	AutoSearch bool `json:"-"`
 }
 
 // Service 定义公开协议适配器依赖的最小能力

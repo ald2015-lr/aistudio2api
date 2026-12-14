@@ -1016,6 +1016,11 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	if value.FullOutputWrap != nil {
 		saved.FullOutputWrap = *value.FullOutputWrap
 	}
+	// 自动打开内置工具：提交时省略（旧版页面）按生效值比较，按规范写法比较（空值按默认 early）
+	saved.AutoBuiltinTools = active.AutoBuiltinTools
+	if value.AutoBuiltinTools != nil {
+		saved.AutoBuiltinTools = *value.AutoBuiltinTools
+	}
 	if value.UltraIncludePro != nil {
 		saved.UltraIncludePro = *value.UltraIncludePro
 	}
@@ -1078,7 +1083,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		saved.MinOutputTokens == active.MinOutputTokens && saved.StreamDataHeartbeat == active.StreamDataHeartbeat &&
 		saved.OmniIgnoreSystemPrompt == active.OmniIgnoreSystemPrompt && saved.OmniImageBinding == active.OmniImageBinding &&
 		saved.LongOutputEnabled == active.LongOutputEnabled && saved.LongOutputMaxTokens == active.LongOutputMaxTokens &&
-		antiTruncationFieldsEqual(saved, active) &&
+		antiTruncationFieldsEqual(saved, active) && autoBuiltinToolsEqual(saved, active) &&
 		saved.RoutingStrategy == active.RoutingStrategy &&
 		slices.Equal(saved.UpstreamChannels, active.UpstreamChannels) && saved.WAABackend == active.WAABackend &&
 		saved.DowngradeGuard.Equal(active.DowngradeGuard) &&

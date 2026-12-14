@@ -228,7 +228,7 @@ Requests that declare their own functions or tools, use -online, set tool_choice
 
 ### 3.1 条件表
 
-每次尝试（每次 `Client.Generate`）按下表顺序判断，第一条不满足即不打开。“不打开原因”只在**提前开的词表命中**或**出现兜底信号**时写进日志（L2、L4），其余情况静默。
+每次尝试（每次 `Client.Generate`）按下表顺序判断，第一条不满足即不打开；唯一的例外是静默的第 5、6 条先于带原因的第 4 条判断：客户端声明过工具（含 `Tools.Dropped`、`-online`、`tool_choice=none`）的非文本请求不写任何原因，任何配置下日志都与 `off` 相同。“不打开原因”只在**提前开的词表命中**或**出现兜底信号**时写进日志（L2、L4），其余情况静默。
 
 | # | 条件 | 依据 | 不打开原因（日志原文） |
 |---|---|---|---|
@@ -421,7 +421,7 @@ const searchNounExclude = `(引擎|算法|功能|框|栏|结果|接口|服务|�
 - **结束标记**：`long-` 与不包裹的 `full-` 照常加 `[[END]]` 规则；自动工具不改变是否加标记。
 - **工具说明**（3.14.1）：请求已有工具，`requestNoTools` 为假（tool_unavailable_hint.go:153-158），“本次没有可用工具”两段说明不会再加；模型调用了没开的其他工具时按现有规则加第三段“只能使用本次请求里声明的工具”（事实成立：发往上游的请求里只有这些工具）。带工具时的迹象只有：没声明的函数调用 Part、没开的代码执行片段、`finishCallName` 取得出且没声明的名字、`unexpected_tool_call` 而取不出名字（tool_unavailable_hint.go:110-125）。**新写法 `call:名字{…}` 因 `finishCallName` 未改（只认 `print(名字(`，interrupt_record.go:354，11.R10）取不出名字，配 `malformed_function_call` 时不算带工具时的迹象，不加第三段**；旧写法 `print(code_execution(…))` 或幽灵 `code_execution` 函数调用 Part 才加。
 - **legacy `long-`**：不提前开（条件 12）。
-- **“要求联网但没开工具”日志**（`noteAskSearchWithoutTools`，tool_unavailable_hint.go:194-199）：`request.AutoTools != nil` 且这次模型支持 `google_search` 时不写（搜索由自动工具处理，原句“截断后的重试会加工具说明”“模型名加 -online 可开启”不再准确）；`off` 时照原样写。实现上给它加一个参数，调用点 generate.go:824-827。
+- **“要求联网但没开工具”日志**（`noteAskSearchWithoutTools`，tool_unavailable_hint.go:194-199）：这次尝试的总条件成立（3.1）、`google_search` 在可开集合里时不写（搜索由自动工具处理，不论这次是否已提前打开，`fallback` 同样；原句“截断后的重试会加工具说明”“模型名加 -online 可开启”不再准确）；`off` 时，以及客户端声明过工具（含 `Tools.Dropped`、`tool_choice=none`、`-online`）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用、模型不支持搜索等自动工具不会接手搜索的请求，照原样写。救援换号接着写时照第一次 Generate 的判断（随续写状态交出），第一次没写的那一行续写时不补写。实现上给它加一个参数，调用点 generate.go:824-827。
 - **请求标志**：`no_tools`、`google`、`ask_search`、`ask_url` 仍描述**客户端的请求**（`RequestFlags` 在 runtime.go:5389 计算，那时还没有自动工具），另补 `auto_*`（7.3）。
 
 ### 4.7 为什么另写词表、不改 `ask_search`
@@ -724,7 +724,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 | `auto_search` / `auto_url` / `auto_code` | 本请求某次尝试提前打开了该工具 |
 | `regen_search` / `regen_url` / `regen_code` | 本请求兜底打开了该工具 |
 | `want_search` / `want_url` / `want_code` | 模型想调该工具但没打开（原因见 L4） |
-| `auto_used` | 自动工具确实用上了：交出的输出里有带查询或来源的 `EventGrounding`、或代码执行片段，且这次发送带自动工具（用于统计提前开的误报：`auto_search` 而没有 `auto_used` 即“开了没用上”） |
+| `auto_used` | 自动工具确实用上了：交出的输出里有带查询或来源的 `EventGrounding`、或代码执行片段，且这次发送带自动工具（用于统计提前开的误报：`auto_search` 而没有 `auto_used` 即“开了没用上”）。重新生成放弃的那次不算；`full-` 扣住、随错误丢掉的不算；`full-` 救援换号时之前扣住的来源随续写状态交出，接手的 Generate 交出时、或换不成号按 partial 交出时照样算 |
 | `auto_off` | 本请求因上游报错停用了自动工具（5.8 三种情形任一） |
 
 - 账本不加列；`recovery`、`interrupts` 不变。`no_tools`、`google`、`ask_search`、`ask_url` 仍描述客户端的请求（4.6），所以“`no_tools` + `auto_search`”表示“客户端没开、网关替它开了”。
@@ -847,7 +847,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 - **D3** `full-` + 提前开：不包裹（`工具包裹 | 不包裹：带 Google 内置工具`），系统指令带结束标记规则、没有 `final` 声明；`long-` 带标记；系统指令里没有任何工具说明。
 - **D4** legacy `long-`：不提前开（L2 原因 `抗截断关闭的 long- 只做失败兜底`），失败兜底照做。
 - **D5** 标志：`auto_search` 等插在 `tool_history` 之后，`no_tools`、`ask_search` 照旧；访问日志、账本、`request.finished` 三处一致；搜索事件出现时补 `auto_used`，没有时不补。
-- **D6** `noteAskSearchWithoutTools`：`early` 打开搜索后不写；`fallback` 且模型支持搜索时不写；`off` 照写（原文不变）。
+- **D6** `noteAskSearchWithoutTools`：`early` 打开搜索后不写；`fallback` 且模型支持搜索时不写；`off` 照写（原文不变）；客户端声明过工具（`Tools.Dropped`、函数加 `tool_choice=none`、`-online` 加 none）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用的请求在 `early`/`fallback` 下照写、与 `off` 相同；救援换号接着写时照第一次 Generate 的判断（`fallback` 第一次没写，续写时也不写）。
 - **D7** L1 每请求一行：第一个账号的发送遇到带 `quota_metric` 的模型额度 429（与工具无关，不停用，5.8）换号，第二个账号同样提前开，L1 不重复。
 
 ### E 失败兜底（aistudio）

@@ -314,6 +314,42 @@ type geminiToolGroup struct {
 	CodeExecution         json.RawMessage `json:"codeExecution"`
 	GoogleMaps            json.RawMessage `json:"googleMaps"`
 	ImageSearch           json.RawMessage `json:"imageSearch"`
+	// 以下字段只为接住协议层原先悄悄丢掉的工具写法（官方 REST 也接受的 snake_case 写法与本服务不支持的工具），有非 null 的值时把映射结果标成
+	// “客户端声明过工具”（Tools.Dropped，自动打开内置工具据此不动手，docs/auto-tools.md 3.1），不改原有映射。不用自定义 UnmarshalJSON：那样会改变
+	// 解码出错时的错误文字（经访问日志与账本记录），加字段的写法错误文字不变；拼错或不在这里的键仍认不出
+	FunctionDeclarationsSnake  json.RawMessage `json:"function_declarations,omitempty"`
+	GoogleSearchSnake          json.RawMessage `json:"google_search,omitempty"`
+	GoogleSearchRetrievalSnake json.RawMessage `json:"google_search_retrieval,omitempty"`
+	URLContextSnake            json.RawMessage `json:"url_context,omitempty"`
+	CodeExecutionSnake         json.RawMessage `json:"code_execution,omitempty"`
+	GoogleMapsSnake            json.RawMessage `json:"google_maps,omitempty"`
+	ImageSearchSnake           json.RawMessage `json:"image_search,omitempty"`
+	FileSearch                 json.RawMessage `json:"fileSearch,omitempty"`
+	FileSearchSnake            json.RawMessage `json:"file_search,omitempty"`
+	ComputerUse                json.RawMessage `json:"computerUse,omitempty"`
+	ComputerUseSnake           json.RawMessage `json:"computer_use,omitempty"`
+	MCPServers                 json.RawMessage `json:"mcpServers,omitempty"`
+	MCPServersSnake            json.RawMessage `json:"mcp_servers,omitempty"`
+	EnterpriseWebSearch        json.RawMessage `json:"enterpriseWebSearch,omitempty"`
+	EnterpriseWebSearchSnake   json.RawMessage `json:"enterprise_web_search,omitempty"`
+	Retrieval                  json.RawMessage `json:"retrieval,omitempty"`
+}
+
+// dropped 判断这个工具组里有协议层不映射的工具写法（docs/auto-tools.md 3.1）：上面这些字段有非 null 的值；function_declarations 为空数组的照“空声明”不算
+func (group geminiToolGroup) dropped() bool {
+	if rawToolsDeclared(group.FunctionDeclarationsSnake) {
+		return true
+	}
+	for _, raw := range []json.RawMessage{
+		group.GoogleSearchSnake, group.GoogleSearchRetrievalSnake, group.URLContextSnake, group.CodeExecutionSnake, group.GoogleMapsSnake,
+		group.ImageSearchSnake, group.FileSearch, group.FileSearchSnake, group.ComputerUse, group.ComputerUseSnake, group.MCPServers,
+		group.MCPServersSnake, group.EnterpriseWebSearch, group.EnterpriseWebSearchSnake, group.Retrieval,
+	} {
+		if geminiRawObjectPresent(raw) {
+			return true
+		}
+	}
+	return false
 }
 
 type geminiToolConfig struct {
@@ -996,9 +1032,23 @@ func geminiRawObjectPresent(raw json.RawMessage) bool {
 	return len(raw) > 0 && strings.TrimSpace(string(raw)) != "null"
 }
 
+// rawToolsDeclared 判断一个只用来接住工具声明的原始字段写了声明：有值、不是 null，也不是空数组（空数组照“空声明”不算，docs/auto-tools.md 3.1）
+func rawToolsDeclared(raw json.RawMessage) bool {
+	if !geminiRawObjectPresent(raw) {
+		return false
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) == nil && len(items) == 0 {
+		return false
+	}
+	return true
+}
+
 func mapGeminiTools(groups []geminiToolGroup, config geminiToolConfig) (aistudio.Tools, error) {
 	var mapped aistudio.Tools
 	for _, group := range groups {
+		// 协议层不映射的工具写法：只记下“客户端声明过工具”，映射照旧（见 geminiToolGroup.dropped）
+		mapped.Dropped = mapped.Dropped || group.dropped()
 		for _, declaration := range group.FunctionDeclarations {
 			if declaration.Name == "" {
 				return aistudio.Tools{}, fmt.Errorf("function declaration name is required")

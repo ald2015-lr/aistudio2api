@@ -1057,6 +1057,7 @@ func (c *Client) decodeRounds(
 		state := &ResumeState{
 			plan: &snapshot, run: run, wrap: wrap, merged: merged, text: text.String(), history: history, visible: visible, called: called,
 			output: output, total: total, firstLimit: firstLimit, next: upcoming, round: nextIndex, endMarker: request.endMarker,
+			autoTools: slices.Clone(request.autoTools), autoSearchHandled: request.autoSearchHandled,
 		}
 		return &ResumableError{State: state, Cause: err, Reason: cause, Round: failed + 1, Bytes: visible, Output: run.ownOutput}
 	}

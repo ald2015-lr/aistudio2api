@@ -139,7 +139,7 @@ func (service *trackedService) finishResumeState(
 	carry *relayCarry,
 ) (delivered bool, rejected error, failed error) {
 	reason := progressReason(err)
-	events, progress, failErr := resume.GiveUp(reason, err)
+	events, progress, failErr := resume.GiveUp(requestCtx, reason, err)
 	ending := "交出已写内容"
 	if failErr != nil {
 		ending = "按配置返回错误"

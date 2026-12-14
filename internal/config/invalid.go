@@ -180,6 +180,8 @@ func (c *Config) resetKey(key string) {
 		c.AntiTruncationMaxRounds = defaults.AntiTruncationMaxRounds
 	case "ANTI_TRUNCATION_NONSTREAM_FAILURE":
 		c.AntiTruncationNonstreamFailure = defaults.AntiTruncationNonstreamFailure
+	case "AUTO_BUILTIN_TOOLS":
+		c.AutoBuiltinTools = defaults.AutoBuiltinTools
 	case "ROUTING_STRATEGY":
 		c.RoutingStrategy = defaults.RoutingStrategy
 	case "UPSTREAM_CHANNELS":
@@ -410,6 +412,10 @@ var configChecks = []configCheck{
 	}},
 	{keys: []string{"ANTI_TRUNCATION_NONSTREAM_FAILURE"}, check: func(c Config) error {
 		return validateAntiTruncationFailure(AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure))
+	}},
+	// 自动打开内置工具（docs/auto-tools.md 2.1）：off、fallback 或 early，不成立时按默认值启动、记入无效项，管理页保存时拒绝
+	{keys: []string{"AUTO_BUILTIN_TOOLS"}, check: func(c Config) error {
+		return validateAutoBuiltinTools(AutoBuiltinToolsOrDefault(c.AutoBuiltinTools))
 	}},
 	{keys: []string{"ROUTING_STRATEGY"}, check: func(c Config) error {
 		if c.RoutingStrategy != "round-robin" && c.RoutingStrategy != "fill-first" && c.RoutingStrategy != "balanced" {

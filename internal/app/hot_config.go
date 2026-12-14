@@ -216,7 +216,7 @@ func liveFieldsEqual(saved config.Config, active config.Config) bool {
 		saved.StreamDataHeartbeat == active.StreamDataHeartbeat && saved.OmniIgnoreSystemPrompt == active.OmniIgnoreSystemPrompt &&
 		saved.OmniImageBinding == active.OmniImageBinding &&
 		saved.LongOutputEnabled == active.LongOutputEnabled && saved.LongOutputMaxTokens == active.LongOutputMaxTokens &&
-		antiTruncationFieldsEqual(saved, active) &&
+		antiTruncationFieldsEqual(saved, active) && autoBuiltinToolsEqual(saved, active) &&
 		slices.Equal(saved.StreamPlaygroundModels, active.StreamPlaygroundModels) &&
 		slices.Equal(saved.PrimaryModels, active.PrimaryModels) && saved.PrimaryQueueWait == active.PrimaryQueueWait &&
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
@@ -348,6 +348,10 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	admin.service.setLongOutput(saved.LongOutputEnabled, saved.LongOutputMaxTokens)
 	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：下一个请求立即按新值，进行中的请求沿用开始时取的那一份（见 long_output.go 的 prepareAntiTruncation）
 	antiTruncationChanged := admin.service.setAntiTruncation(antiTruncationSettingsOf(saved))
+	// AUTO_BUILTIN_TOOLS：下一个请求立即按新值，进行中的请求沿用开始时取的那一份（见 auto_tools.go 的 prepareAutoTools）。生效值有变化、且与生效配置
+	// 不同时写一行（L9）：生产路径启动时必定应用过配置，两者相同；直接构造的服务没有应用过设置（按 off），保存无关设置时不因此多写一行
+	autoToolsChanged := admin.service.setAutoBuiltinTools(config.AutoBuiltinToolsOrDefault(saved.AutoBuiltinTools)) &&
+		!autoBuiltinToolsEqual(saved, generation.config)
 	// OMNI_IMAGE_BINDING：下一次尝试立即按新值计算 Interaction 带图请求的 binding（见 omni_image_binding.go）
 	bindingChanged := admin.service.setOmniImageBinding(saved.OmniImageBinding)
 	// ABNORMAL_FINISH_ERROR：下一个请求立即按新值（见 abnormal_finish.go）
@@ -394,6 +398,9 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	}
 	if antiTruncationChanged {
 		manager.requests.log("service", "INFO", "抗截断设置已更新并立即生效 | "+antiTruncationSettingsOf(saved).summary())
+	}
+	if autoToolsChanged {
+		manager.requests.log("service", "INFO", autoBuiltinToolsSettingsLine(config.AutoBuiltinToolsOrDefault(saved.AutoBuiltinTools)))
 	}
 	if fallbackChanged {
 		manager.requests.log("service", "INFO", "额度用完改用其他模型的设置已更新并立即生效 | "+

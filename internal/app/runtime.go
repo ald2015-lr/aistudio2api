@@ -194,6 +194,8 @@ func newRuntime(
 	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：启动时静默应用，保存设置时另写一行（见 hot_config.go）；.env 里取值无效的项已按默认值
 	// 记入无效项（启动日志与管理页提示）
 	service.setAntiTruncation(antiTruncationSettingsOf(cfg))
+	// 自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 2.2）：启动时静默应用（默认 early），保存设置时另写一行（见 hot_config.go）
+	service.setAutoBuiltinTools(config.AutoBuiltinToolsOrDefault(cfg.AutoBuiltinTools))
 	service.setOmniImageBinding(cfg.OmniImageBinding)
 	service.setAbnormalFinishError(cfg.AbnormalFinishError)
 	service.setDowngradeGuard(cfg.DowngradeGuard)
@@ -3259,6 +3261,9 @@ type trackedService struct {
 	// antiTruncation 为抗截断的 4 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、FULL_OUTPUT_WRAP，
 	// 可热更新），每个请求开始时取一份（见 long_output.go 的 prepareAntiTruncation）；没有应用过配置时为 nil，按默认值
 	antiTruncation atomic.Pointer[antiTruncationSettings]
+	// autoBuiltinTools 为自动打开内置工具的方式（AUTO_BUILTIN_TOOLS：off、fallback、early，可热更新），每个请求开始时取一份（见 auto_tools.go 的
+	// prepareAutoTools）；没有应用过配置时为 nil，按 off（与 antiTruncation 不同，docs/auto-tools.md 2.2）
+	autoBuiltinTools atomic.Pointer[string]
 	// omniImageBindingOff 为真时 OMNI_IMAGE_BINDING 关闭（可热更新）：Interaction 带图请求的 binding 只含文本，与 a574e64 相同；
 	// 按“关闭”存，零值即默认开启，见 omni_image_binding.go
 	omniImageBindingOff atomic.Bool
@@ -5392,6 +5397,8 @@ func (service *trackedService) startGenerate(
 	api.SetAccessLogRequestFlags(ctx, diag.requestFlags)
 	// 模型名带 long-、full- 前缀（协议层已解析并去掉前缀）：按开关与模型决定是否自动续写与一次性交付，不续写时写一行说明（见 long_output.go）
 	service.prepareAntiTruncation(&request)
+	// 自动打开内置工具（docs/auto-tools.md 2.2）：设置每个请求取一份，off（含没有应用过设置）时 request.AutoTools 保持 nil
+	service.prepareAutoTools(&request)
 	// 选号前就能判断的参数错误直接返回 400，不占用账号：既没有系统提示也没有对话内容（例如消息全被过滤掉），
 	// 工具选择本身不成立（指定了未声明的函数、要求调用却没有工具），停止序列超限，或媒体分辨率不是可用的枚举名
 	var invalid error
@@ -5516,6 +5523,9 @@ func (service *trackedService) generateWithRetry(
 	// 抗截断的同因护栏（同样的原因反复出现就停、是否加过工具说明，见 aistudio/same_cause.go）每个请求一份，在这里建：generateForModel
 	// 每次运行（MODEL_FALLBACKS 改用的目标模型等）都会再进一次，放在那里会各自从头计。只有抗截断范围内的请求读写它，普通请求不受影响
 	requestCtx = aistudio.ContextWithSameCauseGuard(requestCtx, aistudio.NewSameCauseGuard())
+	// 自动打开内置工具的每请求状态（兜底打开过的工具、每请求一行的日志、停用，见 aistudio/auto_tools.go）同样每个请求一份，换号与改用其他模型共用；
+	// 只有 request.AutoTools 不为 nil（AUTO_BUILTIN_TOOLS 不是 off）的请求读写它
+	requestCtx = aistudio.ContextWithAutoToolState(requestCtx, aistudio.NewAutoToolState())
 	// ABNORMAL_FINISH_ERROR 每个请求开始时读一次（保存后下一个请求立即按新值），Gemini 原生接口保留结束原因（见 abnormal_finish.go）
 	if diag != nil {
 		diag.abnormalFinish = service.abnormalFinishError.Load() && !request.KeepAbnormalFinish
