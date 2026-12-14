@@ -682,11 +682,20 @@ type longOutputRounds struct {
 	// wrapLast 为用了工具包裹的这次发送最近一轮的摘要（幽灵调用、参数不符、结束说明里被调用的名字，见 wrap.go）：Generate 交出前重新生成时据此
 	// 决定加不加包裹专用说明。只在解码 goroutine 里读写
 	wrapLast wrapRoundInfo
+	// auto 为这次 Generate 的自动打开内置工具观察器（见 auto_tools_watch.go，没有时为 nil）：Generate 在解码 goroutine 里挂上，只在那里读
+	auto *autoToolWatch
 }
 
 // started 判断续写已决定发第二轮
 func (rounds *longOutputRounds) started() bool {
 	return rounds != nil && rounds.continued.Load()
+}
+
+// deliveredOrHeld 判断 Generate 已经向下游交出过事件，或自动打开内置工具的观察器还扣着事件（不兜底时随后原样放出，原来这时已经交出；兜底放弃这次时
+// Generate 把中断记录的这一段改回未交出，见 generationTrail.undeliverPending）：这次生成结束时读“已交出”的几处（中断记录、legacy 的轮末报告、Build 的
+// 流尾判断）按它判断，观察器不兜底时与原来相同。只在解码 goroutine 里调用
+func (rounds *longOutputRounds) deliveredOrHeld() bool {
+	return rounds != nil && (rounds.delivered.Load() || rounds.auto.holding())
 }
 
 // markDelivered 记下 Generate 已经向下游交出过事件

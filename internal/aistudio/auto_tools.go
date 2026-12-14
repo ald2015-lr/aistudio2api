@@ -2,6 +2,7 @@ package aistudio
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/url"
 	"regexp"
@@ -17,9 +18,10 @@ import (
 // 按这次尝试的模型目录与通道做（3.3）：validateRequestedTools 之后、截断与续写计划之前调 applyInitial，截断计数、续写计划、包裹判断与 reportSentInput
 // 都看到带工具的请求。AutoTools 为 nil 时这里什么都不做，请求、响应、事件与日志与原先逐字节相同。
 //
-// 本文件是第一段（提前开）：配置快照之后的适用条件（3.1 的 12 条）、编码与安全网（3.2）、提前开的三类词表与敏感链接（4.1–4.4）、每请求状态与救援换号
-// 时的原样恢复（3.4）、日志 L1/L2 与请求标志 auto_*、auto_used。失败兜底（观察器、思考扣住、重新生成）与上游报错时的退路在之后的提交里接上，fallback
-// 模式在这一段只是“不提前开”。
+// 本文件：配置快照之后的适用条件（3.1 的 12 条）、编码与安全网（3.2）、提前开的三类词表与敏感链接（4.1–4.4）、扣住思考的提示词表（4.8）、每请求状态与
+// 救援换号时的原样恢复（3.4）、失败兜底的信号与取名（5.1、5.2）、日志 L1–L6 与请求标志 auto_*、regen_*、want_*、auto_used。失败兜底的观察器（思考扣住、
+// 幽灵调用截住与提交重新生成）见 auto_tools_watch.go，打开工具重新生成在 generate.go 的重发循环里（5.4）。本段只在普通请求与抗截断关闭的 long-（legacy）上
+// 兜底；抗截断范围（建出续写计划的 long-/full-）的第一轮钩子与上游因自动工具报错时的退路与停用（5.5、5.8）在之后的提交里接上。
 
 // AutoToolsOptions 为一个请求的自动打开内置工具参数（生成服务在请求开始时按配置填写，进行中的请求不随保存改变）
 type AutoToolsOptions struct {
@@ -53,6 +55,35 @@ const (
 	flagAutoUsed   = "auto_used"
 )
 
+// autoToolFlagSuffix 返回工具在 regen_*、want_* 标志里的写法（search、url、code）
+func autoToolFlagSuffix(tool string) string {
+	switch tool {
+	case autoToolSearch:
+		return "search"
+	case autoToolURL:
+		return "url"
+	case autoToolCode:
+		return "code"
+	}
+	return ""
+}
+
+// autoRegenFlag 返回兜底打开某个工具时补的标志（regen_*：每个即多发了一次）
+func autoRegenFlag(tool string) string {
+	if suffix := autoToolFlagSuffix(tool); suffix != "" {
+		return "regen_" + suffix
+	}
+	return ""
+}
+
+// autoWantFlag 返回模型想调某个工具但没打开时补的标志（want_*，原因见 L4）
+func autoWantFlag(tool string) string {
+	if suffix := autoToolFlagSuffix(tool); suffix != "" {
+		return "want_" + suffix
+	}
+	return ""
+}
+
 // autoFlagFor 返回提前打开某个工具时补的标志
 func autoFlagFor(tool string) string {
 	switch tool {
@@ -79,6 +110,58 @@ const (
 	autoReasonLegacy      = "抗截断关闭的 long- 只做失败兜底"
 	autoReasonValidation  = "编码前校验不通过，已去掉自动工具"
 )
+
+// 失败兜底“有信号但没兜底”的原因原文（L4，docs/auto-tools.md 7.2；其余原因取 3.1 的原文、regenerationTimeShort 与 ReserveRegeneration 的原文）
+const (
+	autoReasonDelivered = "客户端已收到内容（不改工具，救援轮的工具与第一轮逐字节相同）"
+	autoReasonNoHint    = "流式请求没有查资料类字眼，思考未扣住"
+	autoReasonEnded     = "请求已结束"
+)
+
+// autoReasonOpened 为信号的工具已在这次发送的请求里时的原因（本请求已打开过，模型的调用格式坏了，照原有规则处理）
+func autoReasonOpened(tool string) string {
+	return "本请求已打开过 " + tool
+}
+
+// autoReasonHoldExpired 为流式请求扣住满上限之后才出现信号时的原因（默认“思考已扣住满 15 秒”）
+func autoReasonHoldExpired() string {
+	return "思考已扣住满 " + autoHoldLimitText()
+}
+
+// autoReasonBudget 为重新生成次数用完时的原因
+func autoReasonBudget() string {
+	return fmt.Sprintf("重新生成次数已用完（%d 次）", regenerationLimit)
+}
+
+// autoHoldLimitText 返回扣住上限的中文写法：整秒时写“15 秒”，否则照时长原样（测试把上限调小时）
+func autoHoldLimitText() string {
+	if limit := autoToolThoughtHoldLimit; limit > 0 && limit%time.Second == 0 {
+		return fmt.Sprintf("%d 秒", int64(limit/time.Second))
+	}
+	return autoToolThoughtHoldLimit.String()
+}
+
+// autoFallbackNote 为兜底重新生成的日志行（L3，WARN，每次一行）：不附上游结束说明原文
+func autoFallbackNote(signal autoSignal, sequence int, elapsed time.Duration, input string) string {
+	return fmt.Sprintf("%s客户端还没收到内容，模型去调没开的 %s：同账号打开它重新生成 | 第 %d/%d 次 | 迹象=%s | 本次耗时=%s | 输入=%s",
+		autoToolsLogPrefix, signal.tool, sequence, regenerationLimit, signal.sign, elapsed.Round(time.Millisecond), input)
+}
+
+// autoSkipFallbackInfo 为有信号但没兜底的日志行（L4，每请求每工具一行）
+func autoSkipFallbackInfo(signal autoSignal, reason string) string {
+	return autoToolsLogPrefix + "模型去调 " + signal.tool + "，但" + reason + "，按原有规则处理 | 迹象=" + signal.sign
+}
+
+// autoHoldInfo 为第一次扣住思考的日志行（L5，每请求最多一行）：after 为本次发送到第一个放进缓冲的事件的耗时
+func autoHoldInfo(after time.Duration) string {
+	return autoToolsLogPrefix + "思考先扣住，等正文开始或本次生成结束再交出（模型若去调没开的内置工具，可同账号打开它重新生成） | 首个上游事件=" +
+		after.Round(time.Millisecond).String()
+}
+
+// autoHoldExpiredInfo 为流式请求扣住满上限、先交出时的日志行（L6，每请求最多一行）
+func autoHoldExpiredInfo() string {
+	return autoToolsLogPrefix + "思考已扣住 " + autoToolThoughtHoldLimit.String() + "，先交出；这次生成之后不再因模型调内置工具而重新生成"
+}
 
 // autoReasonCapability 为模型目录没有某个工具的能力时的原因（第 9 条，写能力名：url_context 写 browse）
 func autoReasonCapability(tool string) string {
@@ -251,7 +334,7 @@ func (memory *autoToolRejectionMemory) remember(model string, channel Channel, u
 }
 
 // autoToolPlan 为这次尝试（一次 Generate）按客户端的请求算出的自动工具判断（3.1“判断时机”）：加任何自动工具之前、按客户端的请求每次尝试算一次，
-// 之后不再对已加了自动工具的请求重判第 5 条。失败兜底的观察器按它武装（之后的提交）
+// 之后不再对已加了自动工具的请求重判第 5 条。失败兜底的观察器（auto_tools_watch.go）按它武装
 type autoToolPlan struct {
 	// options 为请求开始时取的设置，state 为每请求状态
 	options *AutoToolsOptions
@@ -266,6 +349,10 @@ type autoToolPlan struct {
 	sensitive bool
 	// added 为这次尝试一开始就加上的自动工具（兜底打开过的在前、提前开的在后，按加入顺序）
 	added []string
+	// model 为这次尝试的目录模型（兜底信号的“开不了”原因按它判断）
+	model Model
+	// holdHint 为最后一条用户消息命中扣住思考的提示词表（4.8，只在总条件成立时算）：流式请求只在命中时扣住思考（12.Q4）
+	holdHint bool
 }
 
 // opens 判断工具在可开集合里
@@ -336,7 +423,7 @@ func (c *Client) applyInitial(ctx context.Context, request GenerateRequest, entr
 	model := entry.model
 	// ② 总条件与可开集合（按客户端的请求，加任何自动工具之前）。静默的第 5、6 条先于带原因的第 4 条判断：客户端自己声明了工具的请求
 	// （含 Tools.Dropped、-online、tool_choice=none）无论配置如何都不写任何原因，与 off 逐字节相同
-	plan := &autoToolPlan{options: options, state: state, eligible: true, failedBefore9: true}
+	plan := &autoToolPlan{options: options, state: state, eligible: true, failedBefore9: true, model: model}
 	switch {
 	case interaction:
 		// 第 3 条：Omni 等经 Interaction 生成的模型没有工具能力码，生成服务已清空工具
@@ -377,7 +464,11 @@ func (c *Client) applyInitial(ctx context.Context, request GenerateRequest, entr
 	var skips []skipped
 	var early []string
 	var earlyCategories []string
+	// wantURL 为提前开的词表要求读网页、请求里却有敏感链接（4.3：写 L2 并补 want_url）
+	wantURL := false
 	if plan.eligible {
+		// 扣住思考的提示词表（4.8）按客户端的请求在这里算一次，失败兜底的观察器据此决定流式请求扣不扣思考
+		plan.holdHint = len(autoHoldHints(lastUserText(request.Contents))) > 0
 		// ③ 兜底打开过的工具（换号、改用其他模型之后的尝试一开始就带上；这次的模型不支持时跳过并写 L2）
 		for _, tool := range state.fallbackTools() {
 			if plan.opens(tool) {
@@ -391,7 +482,7 @@ func (c *Client) applyInitial(ctx context.Context, request GenerateRequest, entr
 			skips = append(skips, skipped{tool: tool, reason: reason})
 		}
 	}
-	// ④ 提前开：只在 early 模式下跑词表（fallback 模式在这一段只是不提前开）
+	// ④ 提前开：只在 early 模式下跑词表（fallback 模式不提前开，只做失败兜底）
 	if options.Early {
 		legacy := legacyLongRequest(request)
 		for _, hit := range autoTriggers(lastUserText(request.Contents)) {
@@ -404,6 +495,7 @@ func (c *Client) applyInitial(ctx context.Context, request GenerateRequest, entr
 			case silent:
 			case reason != "":
 				skips = append(skips, skipped{tool: hit.tool, reason: reason, categories: hit.categories})
+				wantURL = wantURL || hit.tool == autoToolURL && reason == autoReasonSensitive
 			case slices.Contains(plan.added, hit.tool):
 				// 兜底打开过、这次已经带上
 			default:
@@ -436,6 +528,9 @@ func (c *Client) applyInitial(ctx context.Context, request GenerateRequest, entr
 		if state.noteOnce("L2:" + skip.tool) {
 			ReportRequestInfo(ctx, autoToolsSkipInfo([]string{skip.tool}, skip.reason, skip.categories))
 		}
+	}
+	if wantURL {
+		interruptRecordFrom(ctx).addFlag(autoWantFlag(autoToolURL))
 	}
 	if len(early) > 0 {
 		line := autoToolsEarlyInfo(early, earlyCategories)
@@ -740,4 +835,132 @@ func autoTriggers(text string) []autoTriggerHit {
 		hits = append(hits, autoTriggerHit{tool: autoToolCode, categories: []string{autoCategoryCode}})
 	}
 	return hits
+}
+
+// ---- 扣住思考的提示词表（docs/auto-tools.md 4.8，Go RE2 原文）----
+
+// autoCategoryHoldHint 为扣住思考的提示词表的类别名（只返回类别，不返回命中的文字）
+const autoCategoryHoldHint = "查资料类字眼"
+
+var (
+	// H1 搜索与联网动作（单字“查”有检查、调查、查看等实义，不收；单字“搜”收）
+	autoHoldSearch = regexp.MustCompile(`(?i)(搜|检索|帮我查|去查|联网|上网|网上|互联网|谷歌|百度|必应|google|bing|\bsearch\b|\blook\s+((it|this|that)\s+)?up\b|\bbrowse\b|\bonline\b|\binternet\b|\bweb\b)`)
+	// H1b “查一下”等前面不是检、调、审、排、核、盘、复、普、抽（“检查一下”“调查”不算）
+	autoHoldLookup = regexp.MustCompile(`(?:^|[^检调审排核盘复普抽])(查一下|查一查|查查|查询|查找|查到)`)
+	// H2 时效信息：信息名词单独出现即算
+	autoHoldFresh = regexp.MustCompile(`(?i)(新闻|资讯|头条|热搜|热点|快讯|天气|气温|预报|股价|股市|汇率|油价|金价|币价|行情|报价|价格|多少钱|比分|赛果|赛程|票房|\bnews\b|\bheadlines?\b|\bweather\b|\bforecast\b|\bstocks?\b|\bprices?\b|\bexchange\s+rate\b|\bscores?\b)`)
+	// H2b 时间词只在后面 8 个字符内跟这些名词时算
+	autoHoldFreshTopic = regexp.MustCompile(`(最新|最近|近期|今天|今日|昨天|明天|本周|这周|今年|现在|目前|当前|实时)[^。！？\n]{0,8}?(消息|动态|情况|进展|版本|发布|政策|数据|排名)`)
+	// H3 链接
+	autoHoldLink = regexp.MustCompile(`(?i)(https?://|\bwww\.)`)
+	// H4 代码与计算（另加 4.4 的算式式子）
+	autoHoldCode = regexp.MustCompile(`(?i)(代码|脚本|程序|python|运行|执行|计算|算一下|算算|求值|\x60{3}|\b(run|execute|code|script|calculate|compute)\b)`)
+)
+
+// autoHoldHints 返回最后一条用户消息（lastUserText，不含思考）命中的扣住思考提示词表（4.8，宁多勿漏），只有类别名：提前开的三类词表任一命中（H0，
+// 按 4.1 的预处理）即算；其余各式只做 4.1 预处理的第 1、3 步（去零宽字符；超过 2000 字只看首尾各 500 字），代码块与行内代码保留，围栏代码块本身就算
+// 命中。这个表不打开任何工具，只决定流式请求扣不扣思考（非流式不看它，一律扣）
+func autoHoldHints(text string) []string {
+	if len(autoTriggers(text)) > 0 {
+		return []string{autoCategoryHoldHint}
+	}
+	text = autoHeadTail(autoZeroWidth.Replace(text))
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	for _, pattern := range []*regexp.Regexp{autoHoldSearch, autoHoldLookup, autoHoldFresh, autoHoldFreshTopic, autoHoldLink, autoHoldCode, autoCalcExpr} {
+		if pattern.MatchString(text) {
+			return []string{autoCategoryHoldHint}
+		}
+	}
+	return nil
+}
+
+// ---- 失败兜底的信号与取名（docs/auto-tools.md 5.1、5.2）----
+
+// builtinCallPattern 匹配结束说明里第一处 `call:名字{`（call: 与名字之间不许有空白，免得把 "function call: call:x{" 里的第一个 call: 当成名字）
+// 或 `print(名字(`
+var builtinCallPattern = regexp.MustCompile(`(?:(?:^|[^A-Za-z0-9_])call:|print\(\s*)([A-Za-z_][A-Za-z0-9_]*(?:[.:][A-Za-z_][A-Za-z0-9_]*)*)\s*[({]`)
+
+// builtinCallName 返回结束说明里被调用的名字（新写法 call:名字{…} 与旧写法 print(名字(…)，只取标识符，不取参数），没有时为空串。不改 finishCallName：
+// 它只认旧写法，改了会让 off 时的中断记录与工具说明判断变样（docs/auto-tools.md 11.R10）
+func builtinCallName(message string) string {
+	match := builtinCallPattern.FindStringSubmatch(message)
+	if match == nil {
+		return ""
+	}
+	return match[1]
+}
+
+// builtinWholeNames 为按整名映射到内置工具的写法，builtinHeadNames 为按头名（第一个 . 或 : 之前的部分）映射的写法（5.2 的表；推测的写法按 regen_*、
+// want_* 与 L3/L4 日志里的名字补表）
+var (
+	builtinWholeNames = map[string]string{
+		"search": autoToolSearch, "web_search": autoToolSearch, "google:search": autoToolSearch, "google.search": autoToolSearch,
+	}
+	builtinHeadNames = map[string]string{
+		"google_search": autoToolSearch, "concise_search": autoToolSearch,
+		"url_context": autoToolURL, "browse": autoToolURL,
+		"code_execution": autoToolCode, "python": autoToolCode, "tool_code": autoToolCode, "code_interpreter": autoToolCode,
+	}
+)
+
+// builtinToolFor 返回被调用的名字对应的内置工具（google_search、url_context、code_execution）：转小写、去掉 default_api. 或 default_api: 前缀，先查整名表，
+// 再取第一个 . 或 : 之前的部分查头名表；查不到返回空串（不兜底，照原有规则）
+func builtinToolFor(name string) string {
+	name = strings.ToLower(strings.TrimSpace(name))
+	name = strings.TrimPrefix(strings.TrimPrefix(name, "default_api."), "default_api:")
+	if tool, ok := builtinWholeNames[name]; ok {
+		return tool
+	}
+	head := name
+	if index := strings.IndexAny(name, ".:"); index >= 0 {
+		head = name[:index]
+	}
+	return builtinHeadNames[head]
+}
+
+// autoSignal 为“模型想调某个内置工具”的信号（5.1）：tool 为工具，sign 为日志里的迹象写法（只有类别、工具名与标识符，不含参数与上游说明原文），
+// toolClass 为算作想调工具的迹象（中断记录的同因类别，抗截断范围内才生效）。已提交时 sequence 为占用的重新生成序号（从 1 计）
+type autoSignal struct {
+	tool      string
+	sign      string
+	toolClass bool
+	sequence  int
+}
+
+// autoSignalFor 按这次发送的结果求兜底信号（5.1）：先排除——结束事件属于 hintExcludedFinish（读不出的结束原因、输入被拦截、策略提示帧、malformed_response、
+// 明确拦截与判定表第 16a 行）、以错误结束（断流、流尾 5xx 等）、excluded 为真（抗截断范围第一轮钩子另有的三条，由续写循环传入；普通请求与 legacy 恒为假）
+// 时没有信号；其余按优先级取第一个：幽灵函数调用（名字映射到内置工具）、代码执行片段（这次发送没开代码执行）、包裹轮里的调用（之后的提交接上）、工具类
+// 结束原因且结束说明里取出的名字映射到内置工具。sent 为这次发送已带的自动工具：幽灵调用与结束说明的工具已在其中时照样返回（调用方按“本请求已打开过”
+// 处理），代码执行片段在已开代码执行时是工具正常用上，不算
+func autoSignalFor(finish *Event, output *generatedOutputParts, wrapLast wrapRoundInfo, err error, excluded bool, sent []string) autoSignal {
+	// 包裹轮里的调用（第 3 项，wrapLast）随抗截断范围的钩子在之后的提交里接上
+	if excluded || err != nil || hintExcludedFinish(finish) {
+		return autoSignal{}
+	}
+	if output != nil {
+		for _, part := range output.visible {
+			if part.FunctionCall == nil {
+				continue
+			}
+			if tool := builtinToolFor(part.FunctionCall.Name); tool != "" {
+				return autoSignal{tool: tool, sign: "幽灵函数调用 " + recordName(part.FunctionCall.Name), toolClass: true}
+			}
+		}
+		if !slices.Contains(sent, autoToolCode) && slices.ContainsFunc(output.visible, func(part Part) bool {
+			return part.ExecutableCode != nil || part.CodeExecutionResult != nil
+		}) {
+			return autoSignal{tool: autoToolCode, sign: "代码执行片段", toolClass: true}
+		}
+	}
+	if finish == nil || !toolFinishReason(finish.FinishReason) {
+		// 结束原因为 other、unspecified 等时不按结束说明取名（由原有规则处理）
+		return autoSignal{}
+	}
+	name := builtinCallName(finish.FinishMessage)
+	if tool := builtinToolFor(name); tool != "" {
+		return autoSignal{tool: tool, sign: "结束原因 " + finish.FinishReason + "，结束说明里的调用 " + recordName(name), toolClass: true}
+	}
+	return autoSignal{}
 }

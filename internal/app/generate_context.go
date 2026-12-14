@@ -122,9 +122,10 @@ type serviceDeadlineError struct {
 	// 与原来 startDeadlineError 的处理一致，请求状态不会记成 cancelled
 	prior error
 	// held 为期限在生成服务扣住上游事件期间到期（还没有交出首事件，见 holdUpstream）：stage 为空闲或总时长上限；full 为扣住的是 full- 请求的
-	// 一次性交付（不是等工具调用），只改写进文本的说法
+	// 一次性交付（不是等工具调用），auto 为扣住的是自动打开内置工具的观察器扣住的思考（同样不是等工具调用），都只改写进文本的说法
 	held bool
 	full bool
+	auto bool
 	// heldFor 为首事件前期限到期时此前扣住上游事件的累计时长（不计入首事件前期限，见 endHold）
 	heldFor time.Duration
 }
@@ -144,6 +145,10 @@ func (e *serviceDeadlineError) head() string {
 		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（full- 一次性交付扣住输出，上游没有动静）", e.limit)
 	case e.held && e.full:
 		head = fmt.Sprintf("本服务总时长上限 %s 到期（full- 一次性交付扣住输出）", e.limit)
+	case e.held && e.auto && e.stage == serviceDeadlineIdle:
+		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（自动打开内置工具扣住思考，上游没有动静）", e.limit)
+	case e.held && e.auto:
+		head = fmt.Sprintf("本服务总时长上限 %s 到期（自动打开内置工具扣住思考）", e.limit)
 	case e.held && e.stage == serviceDeadlineIdle:
 		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（生成服务扣住上游事件等待工具调用，上游没有动静）", e.limit)
 	case e.held:
@@ -240,6 +245,9 @@ type generateContext struct {
 	// 原样交回时按它结束整个请求（与原规则相同，见 expireHeldRound），开始新的一轮或交出首事件时清掉
 	fullOutput     bool
 	heldRoundCause *serviceDeadlineError
+	// autoTools 为这次运行里生成服务扣住上游事件只可能来自自动打开内置工具的观察器（见 setAutoToolsHold、autoToolsHolding）：扣住期间到期时错误
+	// 文本据此换掉“等待工具调用”的说法
+	autoTools bool
 	// held 为首事件前生成服务扣住了上游已经返回的事件（见 holdUpstream）：期限（deadline）为总时长上限，计时器按上游活动判空闲；
 	// heldSince 为这次扣住的开始时刻，heldProgress 为最近一次新的发送（扣住开始、同一尝试内重新生成，见 touchHold），
 	// heldQuiet 返回上游从 progress 起连续没有活动的时间（本次尝试的网络字节，long- 两轮之间暂停计时）；
@@ -473,7 +481,7 @@ func (c *generateContext) deadlineReached(gen uint64) {
 	cause := &serviceDeadlineError{stage: serviceDeadlineStart, limit: c.startLimit, elapsed: now.Sub(c.startedAt), heldFor: c.heldFor}
 	if c.stage == generateStarting && c.held {
 		// 扣住上游事件期间：上游仍有活动时只把检查推后；空闲或到总时长上限时到期
-		cause.held, cause.heldFor, cause.full = true, 0, c.fullOutput
+		cause.held, cause.heldFor, cause.full, cause.auto = true, 0, c.fullOutput, c.autoTools
 		if now.Before(c.deadline) {
 			quiet := c.heldQuietLocked(now)
 			if interrupt, ok := c.heldQuietRoundLocked(); ok && quiet >= c.quietLimit {
@@ -837,6 +845,17 @@ func (c *generateContext) setFullOutput(full bool) {
 	}
 	c.mu.Lock()
 	c.fullOutput = full
+	c.mu.Unlock()
+}
+
+// setAutoToolsHold 记下这次运行里生成服务扣住上游事件只可能来自自动打开内置工具的观察器（见 autoToolsHolding；每个模型的运行开始时与 setFullOutput
+// 一同设置）。nil 安全
+func (c *generateContext) setAutoToolsHold(auto bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.autoTools = auto
 	c.mu.Unlock()
 }
 

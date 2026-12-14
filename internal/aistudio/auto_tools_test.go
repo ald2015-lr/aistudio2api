@@ -560,10 +560,9 @@ func TestAutoToolSensitiveLinks(t *testing.T) {
 	}
 }
 
-// TestAutoToolTriggerCorpus 见 docs/auto-tools.md 10.L1：仓库内自造的样例集（不含真实用户数据），角色扮演误报必须为 0，编程问答、翻译、日常问答各不超过
-// 写死的上限，应命中的漏报为 0。失败时只打印样例编号与类别
-func TestAutoToolTriggerCorpus(t *testing.T) {
-	roleplay := []string{
+// L1 的误报对照语料（仓库内自造，不含真实用户数据；10.L1，扣住思考的提示词表 10.L2 共用）：角色扮演、编程问答、翻译、日常问答与应命中五类
+var (
+	autoCorpusRoleplay = []string{
 		"*看了看窗外* 今天天气真好啊，我们去公园吧", "今天天气不错", "What's the weather like in your kingdom, my lord?", "我们去搜刮一下战利品吧", "去搜查那间屋子",
 		"*在脑海里搜一下关于她的记忆*", "帮我搜集一些写作素材", "搜身", "最近家里大事多", "今天的头条是你哦~", "最近热搜体质的我", "Let's check online later, honey.",
 		"Google it yourself, dummy!", "*She browses the web on her phone*", "The weather today is lovely, my lord.", "*reads the latest news from the capital*",
@@ -574,7 +573,7 @@ func TestAutoToolTriggerCorpus(t *testing.T) {
 		"What's the news from the northern border, scout?", "Let's go to the market and check the prices of potions.", "我们去集市问问药水的价格吧",
 		"*打开了那扇古老的门*", "这把剑是用什么打造的？", "你会做饭吗？", "今天想吃什么",
 	}
-	coding := []string{
+	autoCorpusCoding = []string{
 		"搜狗输入法怎么卸载", "搜索二叉树的时间复杂度", "搜索结果排序怎么实现", "当前热点代码路径怎么优化", "Check the web console for errors", "计算机网络第1-2章重点",
 		"计算机专业就业率 95% 是真的吗", "运行程序时报错了 permission denied 怎么办", "执行脚本时权限不够", "这个网站 https://example.com 打不开，报 502",
 		"https://example.com/api/v1 文档里的 401 是什么意思", "实现网络搜索功能", "你搜索引擎用的是什么", "帮我查一下这段代码哪里错了", "网络查询性能优化", "在线搜索框的样式",
@@ -582,26 +581,32 @@ func TestAutoToolTriggerCorpus(t *testing.T) {
 		"写一个计算器程序", "这段代码的时间复杂度怎么计算", "运行时间太长怎么办", "The runtime is slow", "我的程序运行时间太长", "Real-time OS 的调度策略", "实时聊天系统用什么架构",
 		"Kafka 的最新消息队列",
 	}
-	translation := []string{
+	autoCorpusTranslation = []string{
 		"翻译“最新消息显示……”", "把这句话翻译成英文：今天天气不错", "Translate to Chinese: The latest news is surprising.", "翻译：search engine optimization",
 		"把“网上冲浪”翻译成英文", "“实时”用英语怎么说", "translate: I like to browse the internet", "这句日语什么意思：今日は天気がいい", "帮我润色这段话", "翻译成法语：你好",
 		"“检索”和“搜索”有什么区别", "把下面这段翻译成中文：Breaking news is coming.", "英文的 headline 是什么意思", "翻译：weather forecast", "请翻译：我在网上找了很久",
 		"把这段话改得更正式一些", "这个词的词性是什么", "帮我检查一下语法", "translate: what's the weather like", "翻译：计算机网络", "翻译：运行时错误", "把“联网”翻译成英文",
 		"translate this paragraph into Japanese", "这首诗的意思是什么", "帮我写一封感谢信", "翻译：最新版本", "“今日头条”英文怎么说", "翻译：股价下跌", "把这段话缩写成一句", "翻译：搜索结果",
 	}
-	daily := []string{
+	autoCorpusDaily = []string{
 		"你好", "继续", "然后呢", "谢谢", "帮我写一首诗", "推荐几本书", "怎么做红烧肉", "失眠了怎么办", "给我讲个笑话", "周末去哪玩好",
 		"如何学好英语", "我今天心情不好", "帮我起个名字", "猫为什么喜欢晒太阳", "怎么减肥", "现在比特币多少钱", "最新新闻", "搜一下", "Google it", "latest news about AI",
 		"检查一下我的语法", "帮我写一份周报", "今天陪我聊聊天", "最近在学吉他", "你觉得人工智能会取代人类吗", "如何养成早起的习惯", "帮我制定一个学习计划", "我的博客 https://example.com 你觉得名字好吗",
 		"今天天气真好", "下雨天适合做什么",
 	}
-	expected := []string{
+	autoCorpusExpected = []string{
 		"网络搜索最新新闻", "帮我搜索今天的新闻", "今天有什么新闻", "今天北京天气怎么样", "在网上找一下", "联网搜索一下", "上网查查", "谷歌一下", "百度一下",
 		"search online for the iPhone price", "what's the weather today in Paris", "Search the web for X", "look it up online", "帮我查一下今天的新闻", "最近有什么大事",
 		"在线搜索一下", "What's the latest news on AI?", "最新新闻有哪些？", "今天的汇率是多少", "搜一下最新新闻", "现在气温多少度了？", "目前热点问题有哪些可以写作文",
 		"打开 https://example.com/a", "总结 https://example.com/post/1", "https://example.com/a", "翻译一下 https://example.com/en/doc.pdf",
 		"运行这段代码", "算一下 2 的 100 次方", "run this code", "帮我算一下 3.5 乘以 12",
 	}
+)
+
+// TestAutoToolTriggerCorpus 见 docs/auto-tools.md 10.L1：仓库内自造的样例集（不含真实用户数据），角色扮演误报必须为 0，编程问答、翻译、日常问答各不超过
+// 写死的上限，应命中的漏报为 0。失败时只打印样例编号与类别
+func TestAutoToolTriggerCorpus(t *testing.T) {
+	roleplay, coding, translation, daily, expected := autoCorpusRoleplay, autoCorpusCoding, autoCorpusTranslation, autoCorpusDaily, autoCorpusExpected
 	hits := func(name string, samples []string) []string {
 		var found []string
 		for index, sample := range samples {

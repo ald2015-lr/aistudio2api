@@ -718,8 +718,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	interaction := entry.defaults.InteractionStream && !build
 	// 自动打开内置工具（AUTO_BUILTIN_TOOLS，见 auto_tools.go；docs/auto-tools.md 3.3）：按这次尝试的模型目录与通道判断，在截断、续写计划、包裹判断与
-	// reportSentInput 之前加上，它们都看到带工具的请求；救援换号接着写时照续写状态原样加回。request.AutoTools 为 nil（off）时原样返回
-	request, _ = c.applyInitial(ctx, request, entry, channel, interaction)
+	// reportSentInput 之前加上，它们都看到带工具的请求；救援换号接着写时照续写状态原样加回。request.AutoTools 为 nil（off）时原样返回、autoPlan 为 nil。
+	// autoPlan 为按客户端的请求算出的总条件、可开集合与 4.8 提示词表的结果，失败兜底的观察器（auto_tools_watch.go）按它武装
+	request, autoPlan := c.applyInitial(ctx, request, entry, channel, interaction)
 	// 协议层开启了视频模型忽略系统提示、但没有认出 Omni（启动期间别名目录取不到、别名目录缓存还没刷新等）：按所选账户的目录补做一次，
 	// 说明写进该请求的管理日志（换号重试时每个账户各记各的）；在截断与报告实际输入之前，计数与发送的内容一致
 	if note, ok := ignoreOmniSystemPromptBeforeSend(&request, entry.model); ok {
@@ -966,9 +967,59 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		calledFunction := hold.holdsToolCall()
 		// attemptStarted 为本次发送的开始时刻：重新生成前按它估计再来一次要多久，剩余期限不够时不重新生成
 		attemptStarted := sendStarted
-		// firstEventElapsed 为判断首事件超时够不够再来一次时用的耗时：本次发送扣住过事件（工具约束或 full-）时为到扣住第一个事件的耗时
+		// watch 为自动打开内置工具的失败兜底观察器（见 auto_tools_watch.go；docs/auto-tools.md 5.3）：可能兜底时扣住思考、截住幽灵调用与代码执行片段，
+		// 解码结束后求兜底信号、提交一次重新生成。AutoTools 为 nil（off）、救援换号接着写、客户端自己决定了工具等情形为 nil，emitEvent 走原路径。
+		// 本段只挂在普通请求与抗截断关闭的 long-（legacy）上（建出续写计划的 long-/full- 与 full- 的扣住缓冲在之后的提交里接上）
+		var watch *autoToolWatch
+		// firstEventElapsed 为判断首事件超时够不够再来一次时用的耗时：本次发送扣住过事件（工具约束、full- 或自动工具的观察器）时为到扣住第一个事件的耗时
 		firstEventElapsed := func(elapsed time.Duration) time.Duration {
-			return min(guard.firstEventElapsed(elapsed), hold.firstEventElapsed(elapsed))
+			return min(guard.firstEventElapsed(elapsed), hold.firstEventElapsed(elapsed), watch.firstEventElapsed(elapsed))
+		}
+		// deliverOne 交出一个通过工具约束核对的事件：full- 放进扣住缓冲（写完或救不回时再一次放出），其余交给 app 层；置 delivered、calledFunction。
+		// 观察器放出扣住与截住的事件也经它（与原来内容、顺序完全相同，只是更晚交出）
+		deliverOne := func(next Event) error {
+			if hold != nil {
+				// full- 扣住（挂点甲）：放进缓冲即当作已交出，写完或救不回时再一次放出
+				hold.admit(ctx, next, attemptStarted)
+				if !delivered && fullHoldDelivers(next) {
+					delivered = true
+					rounds.markDelivered()
+					// 第一个可见正文放进扣住缓冲：之后扣住期间按上游静默阈值判断（第 5 步，见 fullHold.markContent）
+					hold.markContent(ctx, plan)
+				}
+				if next.Kind == EventToolCall && next.ToolCall != nil {
+					calledFunction = true
+				}
+				return nil
+			}
+			if !delivered {
+				delivered = true
+				// long- 请求的第一轮据此判断这次结果还会不会被重新生成放弃（见 continuation.go 的 decodeRounds）
+				rounds.markDelivered()
+			}
+			if err := send(next); err != nil {
+				return err
+			}
+			if next.Kind == EventToolCall && next.ToolCall != nil {
+				calledFunction = true
+			}
+			return nil
+		}
+		// forward 放行一个内容事件：工具约束必须调用时扣住到第一个通过核对的调用，违约时结束这次解码（见 tool_guard.go），通过的经 deliverOne 交出
+		forward := func(event Event) error {
+			pass, held, violation := guard.admit(event)
+			if violation != nil {
+				return violation
+			}
+			if held {
+				guard.pauseOnHold(ctx, attemptStarted)
+			}
+			for _, next := range pass {
+				if err := deliverOne(next); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 		emitEvent := func(event Event) error {
 			switch event.Kind {
@@ -997,43 +1048,44 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					}
 					event = hiddenThought(event)
 				}
+				if watch != nil {
+					// 自动打开内置工具的观察器（docs/auto-tools.md 5.3）：可能兜底时扣住思考、截住幽灵调用与代码执行片段，其余经 forward 放行
+					return watch.admit(event)
+				}
 				// 工具约束：必须调用时扣住到第一个通过核对的调用，违约时结束这次解码（见 tool_guard.go）
-				pass, held, violation := guard.admit(event)
-				if violation != nil {
-					return violation
-				}
-				if held {
-					guard.pauseOnHold(ctx, attemptStarted)
-				}
-				for _, next := range pass {
-					if hold != nil {
-						// full- 扣住（挂点甲）：放进缓冲即当作已交出，写完或救不回时再一次放出
-						hold.admit(ctx, next, attemptStarted)
-						if !delivered && fullHoldDelivers(next) {
-							delivered = true
-							rounds.markDelivered()
-							// 第一个可见正文放进扣住缓冲：之后扣住期间按上游静默阈值判断（第 5 步，见 fullHold.markContent）
-							hold.markContent(ctx, plan)
-						}
-						if next.Kind == EventToolCall && next.ToolCall != nil {
-							calledFunction = true
-						}
-						continue
-					}
-					if !delivered {
-						delivered = true
-						// long- 请求的第一轮据此判断这次结果还会不会被重新生成放弃（见 continuation.go 的 decodeRounds）
-						rounds.markDelivered()
-					}
-					if err := send(next); err != nil {
-						return err
-					}
-					if next.Kind == EventToolCall && next.ToolCall != nil {
-						calledFunction = true
-					}
-				}
-				return nil
+				return forward(event)
 			}
+		}
+		if plan == nil && hold == nil {
+			// commit 提交一次兜底的重新生成（docs/auto-tools.md 5.3 的 resolve 第 4 项）：5.4 里所有会让兜底放弃的判断都提前到这里——请求已结束、剩余期限
+			// 与首事件超时（regenerationTimeShort 原文）、重新生成次数、账号准入（ReserveRegeneration 原文，拒绝时退还次数）。全部通过即已占用一次重新
+			// 生成与一次重发名额，返回占用的序号；不能时返回原因原文
+			commit := func() (int, string) {
+				if ctx.Err() != nil {
+					return 0, autoReasonEnded
+				}
+				elapsed := time.Since(attemptStarted)
+				if short := regenerationTimeShort(ctx, elapsed, firstEventElapsed(elapsed)); short != "" {
+					return 0, short
+				}
+				sequence, ok := regenerations.take()
+				if !ok {
+					return 0, autoReasonBudget()
+				}
+				if lease, leased := AccountLeaseFromContext(ctx); leased {
+					if denied := lease.ReserveRegeneration(entry.model.ID); denied != "" {
+						regenerations.giveBack()
+						return 0, denied
+					}
+				}
+				return sequence, ""
+			}
+			watch = newAutoToolWatch(ctx, autoPlan, autoToolWatchOptions{
+				stream: request.Stream, legacy: legacy, full: hold != nil, unguarded: guard == nil, rounds: rounds, budget: regenerations,
+				forward: forward, commit: commit, delivered: func() bool { return delivered },
+			})
+			// 中断记录、legacy 的轮末报告与 Build 的流尾判断在这次生成结束时读“已交出”：观察器还扣着、不兜底时随后原样放出的事件按已交出算
+			rounds.auto = watch
 		}
 		emit := func(event Event) error {
 			if matcher == nil {
@@ -1062,8 +1114,16 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 		var err error
 		for {
+			// 自动打开内置工具：每次发送开始解码之前重算这次能不能兜底、扣不扣思考（已带的工具、剩余次数随重发变化）
+			watch.arm(source, attemptStarted)
 			reader := &streamReadFailure{source: streamSource(ctx, response.Body)}
 			err = heldRound.roundError(decodeStream(reader, emit))
+			// 自动打开内置工具（docs/auto-tools.md 5.4 第 1 步）：解码结束后第一步按这次的结束求兜底信号（普通请求与 legacy 不判帧形态，excluded 恒为假）。
+			// 能兜底时保留扣住的事件与已提交的信号，由下面的兜底分支打开工具重新生成；否则把扣住的事件按原顺序放出，随后的分支照原样处理
+			if releaseErr := watch.resolve(finish, &output, rounds.wrapLast, err, false); releaseErr != nil && err == nil {
+				// 放出时客户端已断开
+				err = releaseErr
+			}
 			// resend 为决定在同一账号重发时这次发送的下一步（写进中断记录日志行，见 generationTrail.settle）
 			resend := ""
 			if err == nil && finish != nil && finish.ProviderReason == ProviderReasonPolicyFrame {
@@ -1105,6 +1165,38 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				rebuild()
 				ReportRequestNote(ctx, toolRegenerationNote(violation, finish, elapsed, sequence, strings.Join(changed, "，")))
 				resend = "同账号重新生成（" + strings.Join(changed, "，") + "）"
+			} else if signal := watch.committed(); signal.tool != "" {
+				// 自动打开内置工具的失败兜底（docs/auto-tools.md 5.4）：客户端还没收到内容、模型去调没开的内置工具，期限、次数、准入都已在 commit 里通过，
+				// 这里只改请求与重发：同账号打开该工具（追加在已有自动工具之后），有随机后缀照样换（打开工具已改变输入，没有也重新生成），不加“没有可用
+				// 工具”说明（与打开的工具矛盾）；之后的尝试（换号、改用其他模型）一开始就带上。兜底占用交出前重新生成的每请求 2 次，上限不变
+				if ctx.Err() != nil {
+					// 提交之后请求才被取消：放出扣住的事件、写 L4、补 want_*、退还次数
+					if releaseErr := watch.giveUp(ctx, signal, autoReasonEnded); releaseErr != nil && err == nil {
+						err = releaseErr
+					}
+					break
+				}
+				// 清除已提交的信号；扣住的事件留到下面收尾时的 watch.reset() 丢弃（属于被放弃的这次发送），中断记录的这一段改回未交出
+				watch.consume()
+				trail.undeliverPending()
+				sequence, elapsed := signal.sequence, time.Since(attemptStarted)
+				changed := []string{"已打开 " + signal.tool}
+				source.Tools.Google = append(slices.Clone(source.Tools.Google), signal.tool)
+				// 兜底打开的工具同样是自动加的：来源事件照样置 AutoSearch，交出的输出用上它时补 auto_used（docs/auto-tools.md 7.1、7.3）
+				source.autoTools = append(slices.Clone(source.autoTools), signal.tool)
+				if varied, ok := regenerationVariant(ctx, source); ok {
+					source, changed = varied, append(changed, "已换随机后缀")
+				}
+				toolHint = ""
+				rebuild()
+				autoPlan.state.noteFallback(signal.tool)
+				interruptRecordFrom(ctx).addFlag(autoRegenFlag(signal.tool))
+				if signal.toolClass {
+					trail.markSameCauseTool()
+				}
+				input := strings.Join(changed, "，")
+				ReportRequestNote(ctx, autoFallbackNote(signal, sequence, elapsed, input))
+				resend = "同账号重新生成（输入=" + input + "）"
 			} else if errors.Is(err, errStopSequenceMatched) || delivered || rounds.started() || ctx.Err() != nil {
 				// 已交出内容、续写已发过第二轮（第二轮起的失败按续写规则体面结束，不重新生成）时照旧结束
 				break
@@ -1253,6 +1345,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			autoUsed = false
 			guard.reset()
 			hold.reset()
+			watch.reset()
 			matcher = newStopSequenceMatcher(request.Config.StopSequences)
 			matchedStopSequence = ""
 			attemptStarted = time.Now()
@@ -1271,6 +1364,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			response.Body = heldRound.attach(response.Body)
 			body.body = response.Body
 			stopClose = closeOnCancel(response.Body)
+		}
+		// 自动打开内置工具：重发循环结束后统一放出观察器还扣着的事件、退还未消费的已提交信号（按构造这时已没有，保留的信号由兜底分支消费；
+		// docs/auto-tools.md 5.3 的 release 不变量），都在用量与结束事件之前
+		if releaseErr := watch.release(); releaseErr != nil && err == nil {
+			err = releaseErr
 		}
 		if errors.Is(err, errStopSequenceMatched) {
 			noteAutoUsed()
@@ -1379,6 +1477,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			return
 		}
 		noteAutoUsed()
+		if delivered {
+			// 自动打开内置工具：已交出之后模型仍去调没开的内置工具时只记不动（L4、want_*，docs/auto-tools.md 5.6）
+			watch.noteAfterDelivery(finish, output, false)
+		}
 		trail.settle(ctx, "结束")
 		// 请求按正常完成结束（交出的就是最后这次尝试）：写出这次尝试里回答已经完整之后的读流中断（WARN，见 stream_break.go）
 		breaks.flush(ctx)

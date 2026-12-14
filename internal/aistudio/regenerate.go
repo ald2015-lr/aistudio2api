@@ -87,6 +87,14 @@ func (budget *RegenerationBudget) giveBack() {
 	budget.remaining.Add(1)
 }
 
+// Remaining 返回还能重新生成的次数（只读：自动打开内置工具的观察器据此决定这次发送要不要武装，见 auto_tools_watch.go）
+func (budget *RegenerationBudget) Remaining() int {
+	if budget == nil {
+		return 0
+	}
+	return int(budget.remaining.Load())
+}
+
 // Used 返回已经重新生成的次数
 func (budget *RegenerationBudget) Used() int {
 	if budget == nil {

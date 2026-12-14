@@ -32,7 +32,7 @@ func TestAutoToolsOffGoldenExplicitOff(t *testing.T) {
 }
 
 // TestAutoToolsOffGoldenSensitivity 同一组场景在 setAutoBuiltinTools("early") 下运行：“提示‘网络搜索最新新闻’+ 正常”在每个入口上都与金样不同（上游请求体
-// 第 7 项带了搜索），证明金样确实能区分 off；客户端自己声明了工具的写法（Gemini snake_case 工具、OpenAI 旧版 functions）与解码出错在 early 下仍与金样
+// 第 7 项带了搜索），“思考 + 10 call:google_search”在 fallback 下每个入口上游都发 2 次（失败兜底），证明金样确实能区分 off；客户端自己声明了工具的写法（Gemini snake_case 工具、OpenAI 旧版 functions）与解码出错在 early 下仍与金样
 // 逐字节相同（无论配置如何都不动）
 func TestAutoToolsOffGoldenSensitivity(t *testing.T) {
 	want, err := os.ReadFile(filepath.Join("testdata", autoToolsOffGoldenFile))
@@ -65,6 +65,22 @@ func TestAutoToolsOffGoldenSensitivity(t *testing.T) {
 		after, _ := json.Marshal(gotRecords[key])
 		if string(before) != string(after) {
 			t.Fatalf("%s：客户端声明了工具（或解码出错）的请求在 early 下应与金样逐字节相同：\n金样 %s\nearly %s", key, before, after)
+		}
+	}
+	// 失败兜底（第 1b 段）：“思考 + 10 call:google_search{…}”在 fallback 下每个入口上游都发 2 次（金样 1 次）：流式入口的提示“搜一下最新新闻”命中 4.8 的
+	// 提示词表、扣住思考，非流式一律扣，第 2 次带搜索（第 2 次的上游仍是思考 + 10，搜索已开，照原规则结束）。early 下这个提示命中提前开词表（S5），第一次就
+	// 带搜索、思考照常交出，上游 1 次但请求体与金样不同
+	for _, test := range autoGoldenCases() {
+		if !strings.HasPrefix(test.key, "思考+10搜索调用/") {
+			continue
+		}
+		before := wantRecords[test.key]
+		fallback := autoGoldenRun(t, test, func(service *trackedService) { service.setAutoBuiltinTools("fallback") })
+		if len(before.Upstream) != 1 || len(fallback.Upstream) != 2 || strings.Contains(fallback.Upstream[0], search) || !strings.Contains(fallback.Upstream[1], search) {
+			t.Fatalf("%s：fallback 下应兜底（上游 2 次，第 2 次带搜索），金样 %d 次，fallback %d 次", test.key, len(before.Upstream), len(fallback.Upstream))
+		}
+		if after := gotRecords[test.key]; len(after.Upstream) != 1 || !strings.Contains(after.Upstream[0], search) {
+			t.Fatalf("%s：early 下应第一次就带搜索：%d 次", test.key, len(after.Upstream))
 		}
 	}
 }

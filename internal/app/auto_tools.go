@@ -49,6 +49,20 @@ func (service *trackedService) prepareAutoTools(request *aistudio.GenerateReques
 	request.AutoTools = service.autoBuiltinToolsSnapshot()
 }
 
+// autoToolsHoldNote 为自动打开内置工具的观察器扣住思考（截住的幽灵调用、代码执行片段在同一个缓冲里）超过首事件等待的提示时间时写的说明，
+// autoToolsHoldReleasedNote 为扣住的事件交出时写的说明（代替“等待工具调用”与“扣住的上游事件已交出”，docs/auto-tools.md 7.2）
+const (
+	autoToolsHoldNote         = "自动打开内置工具：思考先扣住，等正文开始或本次生成结束再交出"
+	autoToolsHoldReleasedNote = "自动打开内置工具：扣住的上游事件已交出"
+)
+
+// autoToolsHolding 判断这次运行里生成服务扣住上游事件只可能来自自动打开内置工具的观察器（aistudio/auto_tools_watch.go）：AUTO_BUILTIN_TOOLS 不是
+// off、不是 full-（一次性交付另有说法）、工具约束不要求必须调用（工具约束只在客户端要求必须调用时扣住，观察器只在客户端没声明工具时武装，两者互斥）。
+// off 时为假，日志与错误文本与原来逐字节相同
+func autoToolsHolding(request aistudio.GenerateRequest) bool {
+	return request.AutoTools != nil && !request.FullOutput && request.Tools.ToolConfig.Mode != "required"
+}
+
 // autoBuiltinToolsSummaries 为设置更新日志里每种方式的说明
 var autoBuiltinToolsSummaries = map[string]string{
 	config.AutoBuiltinToolsEarly:    "提前开 + 失败兜底",

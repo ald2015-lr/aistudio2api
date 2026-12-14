@@ -5623,6 +5623,8 @@ func (service *trackedService) generateForModel(
 	phase := generateContextFrom(requestCtx)
 	// full- 请求（生成服务扣住整篇回复）：扣住期间到期时第一轮登记的结束函数同样调用（按目标模型重新判断后的标记，见 generateContext.setFullOutput）
 	phase.setFullOutput(request.FullOutput)
+	// 自动打开内置工具的观察器扣住思考时（docs/auto-tools.md 5.3）扣住期间到期的错误文本换掉“等待工具调用”的说法（off 时不变）
+	phase.setAutoToolsHold(autoToolsHolding(request))
 	// startCutWhere 为首事件前期限在某次尝试中到期时那次尝试停在哪一步（写进最终错误，见 startDeadlineError）；
 	// startCutBetween 为期限在两次尝试之间的等待（换号退避、限流换号前等待）中到期，startCutWhere 为那段等待，
 	// 这时 err 是上一次尝试的错误（见 betweenAttemptsDeadlineError）
@@ -6773,11 +6775,14 @@ func (service *trackedService) generateForModel(
 			first, err = firstGenerateEvent(attemptCtx, source, func() {
 				firstEventDelayed = true
 				if firstEvent.holding() {
-					// 上游早已返回事件，只是生成服务扣住到工具调用出现（见 aistudio/tool_guard.go）或 full- 写完（见 aistudio/full_output.go），
-					// 不是上游慢
+					// 上游早已返回事件，只是生成服务扣住到工具调用出现（见 aistudio/tool_guard.go）、full- 写完（见 aistudio/full_output.go）或
+					// 自动打开内置工具的观察器等正文开始（见 aistudio/auto_tools_watch.go），不是上游慢
 					head := "生成服务扣住上游事件等待工具调用"
-					if request.FullOutput {
+					switch {
+					case request.FullOutput:
 						head = fullOutputHoldNote
+					case autoToolsHolding(request):
+						head = autoToolsHoldNote
 					}
 					service.requests.logRequestProgress(request.ID, accountLabel, "INFO", fmt.Sprintf(
 						"%s | 已等待=%s | 模型=%s | %s",
@@ -6795,7 +6800,10 @@ func (service *trackedService) generateForModel(
 			})
 			if firstEventDelayed && err == nil {
 				arrived := "上游首事件到达"
-				if firstEvent.holding() {
+				switch {
+				case firstEvent.holding() && autoToolsHolding(request):
+					arrived = autoToolsHoldReleasedNote
+				case firstEvent.holding():
 					arrived = "扣住的上游事件已交出"
 				}
 				service.requests.logRequestProgress(request.ID, accountLabel, "INFO", fmt.Sprintf(
