@@ -682,8 +682,28 @@ type longOutputRounds struct {
 	// wrapLast 为用了工具包裹的这次发送最近一轮的摘要（幽灵调用、参数不符、结束说明里被调用的名字，见 wrap.go）：Generate 交出前重新生成时据此
 	// 决定加不加包裹专用说明。只在解码 goroutine 里读写
 	wrapLast wrapRoundInfo
-	// auto 为这次 Generate 的自动打开内置工具观察器（见 auto_tools_watch.go，没有时为 nil）：Generate 在解码 goroutine 里挂上，只在那里读
+	// auto 为这次 Generate 的自动打开内置工具观察器（见 auto_tools_watch.go，没有时为 nil）：Generate 在解码 goroutine 里挂上，只在那里读（续写循环在
+	// 同一个 goroutine 里运行：第一轮的钩子 settleAuto、判定后核对与每轮末观测都经它）
 	auto *autoToolWatch
+}
+
+// autoVerdictHook 只在测试里赋值（默认 nil，生产路径只多一次判空）：续写循环判定之后以这一轮的轮次（从 0 计）与判定调用，返回值代替判定。测试借它让
+// 第一轮的钩子保留了兜底信号、判定却不是“照上游结束”（按构造不会发生），核对判定后的放出（docs/auto-tools.md 5.5、10.F10）
+var autoVerdictHook func(round int, verdict roundVerdict) roundVerdict
+
+// settleAuto 为抗截断范围第一轮的钩子（docs/auto-tools.md 5.5）：在判定之前按这一轮的结束求自动打开内置工具的兜底信号（即观察器的 resolve；excluded 为
+// 抗截断范围另有的三条排除条件）。保留信号时扣住的事件留在观察器里、delivered 仍为假，判定交回 Generate 打开工具重新生成；否则扣住的事件按到达顺序放出，
+// 判定与 AUTO_BUILTIN_TOOLS=off 时相同。返回放出时的错误（客户端已断开）
+func (rounds *longOutputRounds) settleAuto(finish *Event, parts *generatedOutputParts, wrapLast wrapRoundInfo, err error, excluded bool) error {
+	if rounds == nil {
+		return nil
+	}
+	return rounds.auto.resolve(finish, parts, wrapLast, err, excluded)
+}
+
+// autoPending 判断第一轮的钩子保留了已提交、还没消费的兜底信号
+func (rounds *longOutputRounds) autoPending() bool {
+	return rounds != nil && rounds.auto.pending()
 }
 
 // started 判断续写已决定发第二轮
@@ -707,12 +727,12 @@ func (rounds *longOutputRounds) markDelivered() {
 
 // mayRegenerate 判断只有一轮就结束的第一轮可能被 Generate 重新生成放弃：还没向下游交出任何事件，结束原因又是 Generate 因之重新生成的
 // （regenerableFinish：函数调用格式错误、意外的工具调用、响应格式异常；抗截断范围内另有空回复、只有思考），或工具约束要求必须调用
-// （扣住事件时还没交出事件就是还没有调用）
+// （扣住事件时还没交出事件就是还没有调用），或第一轮的钩子保留了自动打开内置工具的兜底信号（Generate 一定打开工具重新生成，docs/auto-tools.md 5.5）
 func (rounds *longOutputRounds) mayRegenerate(finish *Event, parts generatedOutputParts) bool {
 	if rounds == nil || rounds.delivered.Load() {
 		return false
 	}
-	if rounds.holdsTools {
+	if rounds.holdsTools || rounds.autoPending() {
 		return true
 	}
 	if finish == nil {
@@ -1320,7 +1340,8 @@ func (c *Client) decodeRounds(
 				decodeErr = settleStreamBreak(ctx, decoder.pendingBreak(), round+1)
 			}
 			if trailer := decoder.stopTrailer(); decodeErr == nil && trailer != nil && state.finish != nil {
-				if (rounds.delivered.Load() || round > 0) && (visible > 0 || state.tools || state.media) {
+				// 自动打开内置工具的观察器还扣着的事件（不兜底时随后原样放出）按已交出算，与 off 时相同；钩子把挂着流尾错误的结束当作以错误结束，不兜底
+				if (rounds.deliveredOrHeld() || round > 0) && (visible > 0 || state.tools || state.media) {
 					// 完成帧 stop 之后流尾报错：按正常完成，流尾错误挂在结束事件上（判定表第 15 行）
 					state.finish.CompletedTrailer = trailer
 				} else {
@@ -1418,6 +1439,29 @@ func (c *Client) decodeRounds(
 		// thoughtCapped 为这一轮只有思考就写到单轮上限、输出总上限还没到（包裹的 W11 在已有正文之后据此发思考耗尽重发，见 wrap.go）
 		thoughtCapped := !plan.official && plan.extend && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 &&
 			roundLimit >= plan.roundLimit && output < total
+		// autoExcluded 为自动打开内置工具在抗截断范围另有的三条排除条件（docs/auto-tools.md 5.1 第 3 条）：本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，
+		// 判定表第 21 行；钩子在判定之前，结束事件上还没有 policy_frame）、本轮只出现过读不出的结束原因（第 16 行）、写到单轮上限或上游要求续写（判定会走
+		// 延长，不交回 Generate）。第一轮的钩子与每轮末的观测共用
+		roundFinishReason := ""
+		if state.finish != nil {
+			roundFinishReason = state.finish.FinishReason
+		}
+		autoExcluded := decoder.shapes().anomalous() || finished.unreadable || roundFinishReason == "max_tokens" ||
+			roundFinishReason == "continuation" || finished.continuationRequired
+		if round == 0 && rounds != nil && rounds.auto != nil {
+			// 第一轮的钩子（5.5）：判定之前求兜底信号。挂着流尾错误的结束（完成帧 stop 之后流尾报错）按以错误结束处理，没有信号。保留信号时 delivered 仍为假：
+			// 工具类结束走“第一轮还没交出 → 照上游结束”，幽灵调用走第 18 行，代码执行片段以 stop 等结束时同样照上游结束，都交回 Generate 打开工具重新
+			// 生成（期限、次数、准入已在钩子里提交）；不保留时扣住的事件在判定之前按到达顺序放出，判定与 off 时相同
+			autoErr := err
+			if autoErr == nil && state.finish != nil && state.finish.CompletedTrailer != nil {
+				autoErr = state.finish.CompletedTrailer
+			}
+			if releaseErr := rounds.settleAuto(state.finish, &state.parts, wrapRound.info(), autoErr, autoExcluded); releaseErr != nil {
+				// 放出时客户端已断开：原样返回
+				trail.end(roundCtx, tap, decoder, releaseErr, "")
+				return releaseErr
+			}
+		}
 		outcome := roundOutcome{
 			round: round, err: err, sendFailed: sendErr != nil, finish: state.finish, continuationRequired: finished.continuationRequired,
 			delivered: rounds.delivered.Load(), visible: visible, roundText: state.textBytes, progress: state.progress,
@@ -1449,6 +1493,17 @@ func (c *Client) decodeRounds(
 			verdict = wrapVerdict
 		} else {
 			verdict = run.judge(plan, outcome)
+		}
+		if autoVerdictHook != nil {
+			verdict = autoVerdictHook(round, verdict)
+		}
+		if round == 0 && rounds.autoPending() && verdict.action != actionEnd {
+			// 判定后核对（docs/auto-tools.md 5.5，按构造不会发生：保留信号的第一轮一定照上游结束、交回 Generate）：先把扣住的事件按到达顺序放出、退还占用的
+			// 次数（写 L4、补 want_*），保证它们先于这一轮的结束事件交出，再照判定执行
+			if releaseErr := rounds.auto.giveUp(ctx, rounds.auto.committed(), autoReasonNoReturn); releaseErr != nil {
+				trail.end(roundCtx, tap, decoder, releaseErr, "")
+				return releaseErr
+			}
 		}
 		if wrapRound != nil && wrapRound.active {
 			// 进程内的包裹暂停记忆（按“目录模型 ID + 通道”，见 wrap_pause.go）：这一轮“发一段就停”记一次（连续第 3 次起暂停包裹 30 分钟）；交出 ≥2 个
@@ -1540,6 +1595,11 @@ func (c *Client) decodeRounds(
 				guarded.stop = stop
 			}
 			verdict = guarded
+		}
+		if outcome.delivered && err == nil && rounds != nil {
+			// 自动打开内置工具（docs/auto-tools.md 5.6）：客户端已收到内容之后模型仍去调没开的内置工具时只记不动（L4、want_*，每请求每工具最多一行），
+			// 救援轮、核对轮、延长轮的工具不变。工具包裹的 full- 按这一轮的包裹摘要认出包裹轮里的调用（5.1 第 3 项）
+			rounds.auto.noteAfterDelivery(state.finish, state.parts, wrapRound.info(), autoExcluded)
 		}
 		trail.end(roundCtx, tap, decoder, err, verdict.recordCause)
 		if verdict.recordCause == "" && verdict.action != actionBlocked {

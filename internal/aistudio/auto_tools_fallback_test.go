@@ -20,14 +20,18 @@ import (
 // 第一次发送就带搜索）。假上游，不联网
 
 // autoFallbackUpstream 为兜底测试的上游：按调用顺序把 rounds 渲染成对应通道的响应（Playground 为 GenerateContent 帧，Build 为代理响应），raw 中同一下标
-// 非空时照它原样返回 Playground 流，bodies 中同一下标非空时以它为响应体（模拟上游在帧之间停顿）；记下每次发送的请求与请求体
+// 非空时照它原样返回 Playground 流，bodies 中同一下标非空时以它为响应体（模拟上游在帧之间停顿），errs 中同一下标非空时这次发送以它失败（发送阶段的
+// 上游错误）；记下每次发送的请求与请求体。请求带结束标记规则（long-、full-）时模拟听话的模型，在 stop 之前补 "\n[[END]]"（rounds 按 parityRound.obeyed，
+// raw 按 obeyEndMarker），literal 为照原样返回
 type autoFallbackUpstream struct {
-	mu     sync.Mutex
-	rounds []parityRound
-	raw    map[int]string
-	bodies map[int]io.ReadCloser
-	send   func(ctx context.Context, index int)
-	calls  []autoFallbackCall
+	mu      sync.Mutex
+	rounds  []parityRound
+	raw     map[int]string
+	bodies  map[int]io.ReadCloser
+	errs    map[int]error
+	send    func(ctx context.Context, index int)
+	calls   []autoFallbackCall
+	literal bool
 }
 
 // autoFallbackCall 为上游收到的一次请求：body 为 Playground 请求体（JSON 数组），build 为 Build 代理请求里的 Gemini API 请求
@@ -62,20 +66,35 @@ func (upstream *autoFallbackUpstream) DoProtected(ctx context.Context, request G
 	if upstream.send != nil {
 		upstream.send(ctx, index)
 	}
+	if err := upstream.errs[index]; err != nil {
+		return nil, err
+	}
+	obey := !upstream.literal && strings.Contains(string(rpc.Body), "Completion marker:")
 	var body io.ReadCloser
 	switch {
 	case upstream.bodies[index] != nil:
 		body = upstream.bodies[index]
 	case upstream.raw[index] != "":
-		body = io.NopCloser(strings.NewReader(upstream.raw[index]))
+		raw := upstream.raw[index]
+		if obey {
+			raw = obeyEndMarker(raw)
+		}
+		body = io.NopCloser(strings.NewReader(raw))
 	case index >= len(upstream.rounds):
 		return nil, fmt.Errorf("测试上游没有第 %d 次的响应", index+1)
-	case rpc.Method == "GenerateContent":
-		body = upstream.rounds[index].playground()
-	case rpc.Method == buildProxyStreamedMethod:
-		body = upstream.rounds[index].buildStream()
 	default:
-		body = upstream.rounds[index].buildUnary()
+		round := upstream.rounds[index]
+		if obey {
+			round = round.obeyed()
+		}
+		switch rpc.Method {
+		case "GenerateContent":
+			body = round.playground()
+		case buildProxyStreamedMethod:
+			body = round.buildStream()
+		default:
+			body = round.buildUnary()
+		}
 	}
 	return &RPCResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: body}, nil
 }
@@ -86,8 +105,9 @@ func (upstream *autoFallbackUpstream) snapshot() []autoFallbackCall {
 	return slices.Clone(upstream.calls)
 }
 
-// autoFallbackResult 为一次运行的结果
+// autoFallbackResult 为一次运行的结果（err 为 Generate 在发送阶段返回的错误，没有时为 nil）
 type autoFallbackResult struct {
+	err    error
 	events []Event
 	calls  []autoFallbackCall
 	notes  *noteRecorder
@@ -109,8 +129,19 @@ type autoFallbackSetup struct {
 	prepare   func(*autoFallbackUpstream)
 }
 
-// autoFallbackRun 发一个请求，返回事件、上游收到的请求、WARN/INFO 说明、中断记录、首事件计时与重新生成次数
+// autoFallbackRun 发一个请求，返回事件、上游收到的请求、WARN/INFO 说明、中断记录、首事件计时与重新生成次数（Generate 返回错误时测试失败）
 func autoFallbackRun(t *testing.T, request GenerateRequest, setup autoFallbackSetup, rounds ...parityRound) autoFallbackResult {
+	t.Helper()
+	client, upstream := autoFallbackClient(t, setup, rounds...)
+	result := autoFallbackGenerate(t, client, upstream, request, setup)
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	return result
+}
+
+// autoFallbackClient 按环境建假上游与目录里只有测试模型的 Client（同一个 Client 可以连发几个请求，上游按发送顺序取 rounds）
+func autoFallbackClient(t *testing.T, setup autoFallbackSetup, rounds ...parityRound) (*Client, *autoFallbackUpstream) {
 	t.Helper()
 	model, defaults := autoToolModel("auto-test")
 	if setup.model != nil {
@@ -128,6 +159,13 @@ func autoFallbackRun(t *testing.T, request GenerateRequest, setup autoFallbackSe
 		t.Fatal(err)
 	}
 	client.catalogs[longTestAccount] = modelCatalog{models: []Model{model}, entries: map[string]modelEntry{model.ID: {model: model, defaults: defaults}}}
+	return client, upstream
+}
+
+// autoFallbackGenerate 在 client 上发一个请求（上游收到的请求只取这个请求发出的那几次），Generate 返回错误时记进结果的 err
+func autoFallbackGenerate(t *testing.T, client *Client, upstream *autoFallbackUpstream, request GenerateRequest, setup autoFallbackSetup) autoFallbackResult {
+	t.Helper()
+	before := len(upstream.snapshot())
 	result := autoFallbackResult{
 		notes: &noteRecorder{}, infos: &infoRecorder{}, record: NewInterruptRecord("no_tools", nil), clock: &fakeFirstEventClock{restartOK: true, window: setup.window},
 		budget: NewRegenerationBudget(),
@@ -147,10 +185,11 @@ func autoFallbackRun(t *testing.T, request GenerateRequest, setup autoFallbackSe
 	}
 	events, err := client.Generate(ctx, request)
 	if err != nil {
-		t.Fatal(err)
+		result.err = err
+	} else {
+		result.events = longCollect(t, events)
 	}
-	result.events = longCollect(t, events)
-	result.calls = upstream.snapshot()
+	result.calls = upstream.snapshot()[before:]
 	return result
 }
 

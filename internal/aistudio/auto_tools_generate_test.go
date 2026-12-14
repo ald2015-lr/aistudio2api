@@ -251,7 +251,8 @@ func TestAutoToolEarlyFlags(t *testing.T) {
 	if flags != "no_tools,auto_search,auto_used" || events[len(events)-1].Kind != EventError {
 		t.Fatalf("交出来源后流尾报错应补 auto_used：%s（%v）", flags, eventKinds(events))
 	}
-	// full- 扣住时以错误结束（只扣住了来源、还没有可见正文，交出原错误）：扣住的来源没有交出，不补 auto_used
+	// full- 扣住时以错误结束（只扣住了来源、还没有可见正文，交出原错误）：扣住的来源没有交出，不补 auto_used。流尾是裸限流 429（没有额度指标），客户端还没
+	// 收到内容：按 5.8 情形三停用本请求的自动工具、补 auto_off（第 1c 段）
 	full := fullRequest(model.ID)
 	full.AutoTools = &AutoToolsOptions{Early: true}
 	full.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: "网络搜索最新新闻"}}}}
@@ -262,7 +263,7 @@ func TestAutoToolEarlyFlags(t *testing.T) {
 		return record.requestFlags(), events, len(calls)
 	}
 	flags, events, _ = fullRun(regenStream(resumeQuotaTrailer, richGroundingFrame("https://example.com/a", 0, 0, "最新新闻")))
-	if flags != "full,no_tools,auto_search" || events[len(events)-1].Kind != EventError ||
+	if flags != "full,no_tools,auto_search,auto_off" || events[len(events)-1].Kind != EventError ||
 		slices.ContainsFunc(events, func(event Event) bool { return event.Kind == EventGrounding }) {
 		t.Fatalf("full- 扣住的来源没有交出时不应补 auto_used：%s（%v）", flags, eventKinds(events))
 	}

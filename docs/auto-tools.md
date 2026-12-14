@@ -524,7 +524,7 @@ var builtinCallPattern = regexp.MustCompile(`(?:(?:^|[^A-Za-z0-9_])call:|print\(
 - **`resolve(finish, output, wrapLast, err, excluded)`**（每次发送只算一次；**算完之后观察器对这次发送永久失效**，之后 `admit` 一律放行）：按 5.1 求信号（`excluded` 为真时没有信号）。信号存在时依次检查，第一项不过即“开不了”，原因写进 L4：
   1. 信号的工具在“可开集合 − 已带”里（`url_context` 另查敏感链接，4.3）；工具已在这次发送里时原因为 `本请求已打开过 <工具>`、不补 `want_*`（工具已开、调用格式坏了，照原有规则处理）；不在可开集合时原因取 3.1 的原文（静默的条件不写）；
   2. 没有 `holdExpired()`（原因 `思考已扣住满 15 秒`，并补写 L6）；
-  3. 本次还没交出过、`!rounds.started()`；
+  3. 本次还没交出过、`!rounds.started()`；停止序列匹配器暂存着的正文（可能是停止序列的开头，还没经过观察器；之后跟着任何非正文事件——含这一轮的结束事件——都会先被放出、交给客户端）也算交出过，抗截断范围的第一轮钩子在本轮结束事件发出之前，这时不能再重新生成。有暂存正文时原因为 `客户端已收到内容…`，不写 `流式请求没有查资料类字眼，思考未扣住`（交出的不只思考）；
   4. `commit()` 成功。`commit` 是 Generate 交来的闭包，把 5.4 里**所有会让兜底放弃的判断都提前到这里**：`ctx.Err()`（`请求已结束`）→ `regenerationTimeShort(ctx, elapsed, firstEventElapsed(elapsed))`（原文）→ `regenerations.take()`（`重新生成次数已用完（2 次）`）→ `lease.ReserveRegeneration(entry.model.ID)`（拒绝原文，拒绝时 `giveBack`）。全部通过即已占用一次重新生成与一次重发名额。
 
   全部通过时**保留缓冲、返回已提交的信号**；否则把缓冲按原顺序放出（经 `deliverOne`，`delivered` 照常置真），有信号而开不了时写 L4、补 `want_*`。这样钩子（5.5）保留信号之后，Generate 一定能重新生成，不会再出现“已按未交出返回、Generate 却放弃兜底”的结束形态差别（第一稿的 11.R11，复查意见第 8、20 条）。
@@ -552,7 +552,11 @@ sequence, elapsed := signal.sequence, time.Since(attemptStarted)
 changed := []string{"已打开 " + signal.tool}
 if source.wrap != nil { // 工具包裹的 full-：去掉包裹、改用结束标记（5.5）
 	source = applyEndMarker(ctx, unwrapRequest(source), plan, planSkip, false, sameCause)
-	changed = append(changed, "已去掉工具包裹（改用结束标记）")
+	if source.endMarker {
+		changed = append(changed, "已去掉工具包裹（改用结束标记）")
+	} else { // ANTI_TRUNCATION_MAX_ROUNDS=0：包裹照常启用，去掉后却不加标记（5.5 的例外）
+		changed = append(changed, "已去掉工具包裹")
+	}
 }
 source.Tools.Google = append(slices.Clone(source.Tools.Google), signal.tool)
 if varied, ok := regenerationVariant(ctx, source); ok { // 有随机后缀照样换（与加工具说明相同）
@@ -604,7 +608,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 **工具包裹的 `full-`**：包裹轮的幽灵调用由 `wrapRound.unpack` 吞掉（wrap.go:507-511），含函数调用的结束说明在到达 Generate 前被改写成 `Upstream function call omitted: undeclared function (N characters)`（wrap.go:488-498），Generate 看不到名字。所以：
 
 - `wrapRoundInfo`（wrap.go:649-652）新增 `builtin string`：`rewriteFinish` 在改写前用 `builtinCallName` 取原说明里的名字（只在工具类结束原因时）并映射；`unpack` 的幽灵分支对名字映射；取第一个非空的。`rounds.wrapLast` 照现在的方式在每轮末更新（continuation.go:1327）。只是多记一个字段，`off` 时不被读取，行为不变。
-- 兜底时：`unwrapRequest`（wrap.go:201-210，系统提示与工具恢复成客户端原始字节）→ `applyEndMarker` → 加工具（5.4 代码）。下一次发送的 `newWrapRun`（continuation.go:890）看到没有包裹，不再建包裹状态。`req_flags` 里已有的 `wrap` 保留（表示本请求用过包裹），日志输入写“已去掉工具包裹（改用结束标记）”。
+- 兜底时：`unwrapRequest`（wrap.go:201-210，系统提示与工具恢复成客户端原始字节）→ `applyEndMarker` → 加工具（5.4 代码）。下一次发送的 `newWrapRun`（continuation.go:890）看到没有包裹，不再建包裹状态。`req_flags` 里已有的 `wrap` 保留（表示本请求用过包裹），日志输入写“已去掉工具包裹（改用结束标记）”。例外（附录 A29）：`ANTI_TRUNCATION_MAX_ROUNDS=0` 时包裹照常启用（`wrapEligible` 不看轮数），`applyEndMarker` 却因核对轮发不出不加标记（`endMarkerSkipReason` 的 `noRescueRounds`，同一请求写 INFO“不加结束标记：ANTI_TRUNCATION_MAX_ROUNDS=0（不发核对轮）”），第 2 次请求既没有包裹也没有标记，日志输入只写“已去掉工具包裹”。
 - 换号后的尝试：`AutoToolState` 里有兜底打开的工具，`applyInitial` 一开始就加上，`wrapEligible` 第 5 条随之不包裹，前后一致。
 
 **不包裹的 `full-`**（`FULL_OUTPUT_WRAP=false`、建不出计划等）：幽灵调用在 `admit` 里先于 `hold.admit` 截住，放进观察器的缓冲、不进 `full-` 的扣住缓冲，`calledFunction` 不置真；不兜底时经 `deliverOne` 放出，照原路径进 `full-` 的扣住缓冲（与 `off` 相同）。思考不扣（`full-` 本来不算交出）。
@@ -616,9 +620,9 @@ resend = "同账号重新生成（输入=" + input + "）"
   1. 安全必测第 7 条要求救援轮、核对轮、思考耗尽重发、换号续写轮的 tools、toolConfig 与第一轮逐字节相同（唯一例外是包裹降级去掉 `final`）。
   2. 续写轮从已写正文接着写，中途开搜索会让来源的片段位置按轮换算（continuation.go:1260 的 `shiftGrounding`）、前后文风不一致，也可能在接缝处写出“我刚搜索了……”之类的旁白。
   3. 用户已看到部分正文，中途改变回答依据的风险大于收益；所有者要的是“没有正文时打开工具重来”。
-- **观测**（只记不动，`watch.noteAfterDelivery(finish, parts, excluded)`）：交出之后模型仍去调没开的内置工具时写 L4（原因 `客户端已收到内容（不改工具，救援轮的工具与第一轮逐字节相同）`）并补 `want_*`，每请求每工具最多一行。判断用 5.1 的信号（排除条件相同），工具已在这次发送的请求里时不记（那是工具已开、调用格式坏了）；观察器总条件不成立（客户端声明了工具等）时也不记。检查点两处：
-  1. **续写循环每轮末**（抗截断范围）：判定之后、`trail.end` 旁（continuation.go:1534 附近），这一轮 `outcome.delivered` 为真时以本轮的 `state.finish`、`state.parts` 与同样的 `excluded` 调用。这样 `long-` 交出正文后某一轮以 `10 + call:code_execution{…}` 结束（之后救援轮写完、最终结束为 `stop`）也能记到 `want_code`。
-  2. **Generate 出口**（普通请求与 legacy）：最终结束事件发出之前（generate.go:1280 起），已交出时以最终结束事件与已交出的输出调用。
+- **观测**（只记不动，`watch.noteAfterDelivery(finish, parts, wrapLast, excluded)`，`wrapLast` 见附录 A30）：交出之后模型仍去调没开的内置工具时写 L4（原因 `客户端已收到内容（不改工具，救援轮的工具与第一轮逐字节相同）`）并补 `want_*`，每请求每工具最多一行。判断用 5.1 的信号（排除条件相同），工具已在这次发送的请求里时不记（那是工具已开、调用格式坏了）；观察器总条件不成立（客户端声明了工具等）时也不记。检查点两处：
+  1. **续写循环每轮末**（抗截断范围）：判定之后、`trail.end` 旁（continuation.go:1534 附近），这一轮 `outcome.delivered` 为真时以本轮的 `state.finish`、`state.parts`、包裹摘要（`wrapRound.info()`，工具包裹的 `full-` 据此认出 5.1 第 3 项“包裹轮里的调用”）与同样的 `excluded` 调用。这样 `long-` 交出正文后某一轮以 `10 + call:code_execution{…}` 结束（之后救援轮写完、最终结束为 `stop`）也能记到 `want_code`。
+  2. **Generate 出口**（普通请求、legacy 与建不出续写计划的 `full-`）：最终结束事件发出之前（generate.go:1280 起），已交出时以最终结束事件与已交出的输出调用。
 
 ### 5.7 兜底后仍失败怎么结束
 
@@ -628,11 +632,11 @@ resend = "同账号重新生成（输入=" + input + "）"
 
 ### 5.8 上游因自动工具报错时的退路与停用
 
-客户端原来没有工具的请求，因为本服务加了工具而得到错误，对客户端是凭空多出来的失败；换号后的尝试如果又加上同样的工具，还会再失败一次，冷却与坏号还会波及这个账号上的其他请求。分三种情形处理，共同的前提是：**这次发送的请求带自动工具、本次还没交出任何内容**（已交出时照原规则，不改工具，5.6；以错误结束时 `resolve` 没有信号、会先放出扣住的思考，所以“思考之后流尾报错”算已交出，与 `off` 时思考先到的结果相同。工具不被接受的 400 通常在发送阶段就返回，不受影响）。
+客户端原来没有工具的请求，因为本服务加了工具而得到错误，对客户端是凭空多出来的失败；换号后的尝试如果又加上同样的工具，还会再失败一次，冷却与坏号还会波及这个账号上的其他请求。分三种情形处理，共同的前提是：**这次发送的请求带自动工具、本次还没交出任何内容**（已交出时照原规则，不改工具，5.6；以错误结束时 `resolve` 没有信号、会先放出扣住的思考，所以“思考之后流尾报错”算已交出，与 `off` 时思考先到的结果相同。工具不被接受的 400 通常在发送阶段就返回，不受影响）；续写还没发第二轮；上游没有先以 5.1 先排除的那类结束（明确拦截、输入被拦截、读不出的结束原因、`malformed_response`、判定表第 16a 行）收尾——明确拦截之后的流尾错误照 `off` 的原有分支处理，不走退路也不停用（第 8 节：明确拦截不重来；附录 A28）。
 
-**情形一：HTTP 400**（`*RPCError` 且 `StatusCode == 400`，发送阶段或解码出流尾 400），而且不是原生续写被拒（`prefillRejectedError`，prefill.go:116-128，那个照原规则改回补用户消息）。
+**情形一：HTTP 400**（`*RPCError` 且 `StatusCode == 400`，发送阶段或解码出流尾 400），而且不是原生续写被拒（`prefillRejectedError`，prefill.go:116-128，那个照原规则改回补用户消息），也不是输入超限或 Build 停用的 400（附录 A26、A27，见下面“与工具无关、不处理的错误”）。
 
-**情形二：能认出是搜索额度的 429**：`StatusCode == 429`，而且 `quota_metric`、`quota_id`、`quota_limit` 或错误文案（不分大小写）含 `search` 或 `grounding`（新函数 `searchQuotaError`，放在 aistudio/quota.go 旁；只认这些字样，模型级、项目级的常规额度指标不含它们）。这次发送带 `google_search` 时才算。
+**情形二：能认出是搜索额度的 429**：`StatusCode == 429`，而且 `quota_metric`、`quota_id`、`quota_limit`（不分大小写）含 `search` 或 `grounding`，或错误文案（不分大小写）含 `grounding`（新函数 `searchQuotaError`，放在 aistudio/quota.go 旁；只认这些字样，模型级、项目级的常规额度指标不含它们；文案不按 `search` 判断，英文文案里的 `research` 等词也含它，附录 A31）。这次发送带 `google_search` 时才算。
 
 情形一、二的做法相同：
 
@@ -644,7 +648,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 
 **情形三：分不清原因的 429 与 5xx**：裸限流 429（没有 `quota_metric`、`quota_id`，`QuotaCooldownForError` 归为 `RateLimitKind`，quota.go:75-77），只靠文案判出的额度 429（如“you exceeded your current quota”，quota.go:92），过载策略认不出的 5xx（500、502、504、流尾 5xx）。**不在同账号重发**（429 之后马上在同账号重发是现有设计刻意避免的，高并发下裸限流很常见，每个带自动工具的请求都重发一次会让被限流的账号多挨一倍请求），错误照原规则交给 app 层（冷却、逐级冷却、坏号、换号都不变）。但**先置 `AutoToolState.disabled = true`**，写 L10、补 `auto_off`：本请求之后的尝试（换号、改用其他模型）不再加自动工具；同一 Generate 里若还有发送（例如流尾 5xx 的原样重发），发送前去掉自动工具。这样即使真是搜索引起的，本请求在下一个账号上也能照 `off` 的样子拿到结果，不会每换一个号都失败一次；代价是与工具无关的限流也会让这个请求失去自动工具（结果与 `off` 相同，不会更差）。是否再加“进程内暂停该模型自动工具 10 分钟”见 12.Q3。
 
-**与工具无关、不处理的错误**（照原规则，不停用）：带额度指标（`quota_metric` 或 `quota_id` 非空）且不含 `search`/`grounding` 的 429——那是模型级或项目级额度，不带工具也会一样；过载策略认出的过载（协议错误码 14、503 high demand）——那是模型过载。这两类本请求换号后照常自动打开。
+**与工具无关、不处理的错误**（照原规则，不停用）：带额度指标（`quota_metric` 或 `quota_id` 非空）且不含 `search`/`grounding` 的 429——那是模型级或项目级额度，不带工具也会一样；过载策略认出的过载（协议错误码 14、503 high demand）——那是模型过载；输入超过上限（上游有时按 400 INVALID_ARGUMENT、有时按 429 返回，`InputTokenLimitError`）——去掉几个工具声明也放不下，按情形一重发只会多发一次（附录 A26）；官网停用 Build 生成（`PROXY_GENERATION_DISABLED` 的 400，build_pause.go）——生成服务随后按原规则改走 Playground，停用自动工具会让那次尝试既不提前开也不兜底（附录 A27）。这几类本请求换号（或改走 Playground）后照常自动打开。
 
 发送时的位置：第一次发送 generate.go:863-875 之间；重发 generate.go:1243-1248 的 `sendErr`；解码后的流尾错误在 5.4 新分支之后、`delivered` 判断之前单独一个分支。抗截断范围的第一轮还没交出时，流尾错误经续写循环 `judgeError` 判为原样交回（`actionReturn`，rescue.go:525-527）后同样落到这个分支；被判为策略提示帧嫌疑等体面结束的，照 `off` 结束，不走退路。
 
@@ -881,8 +885,8 @@ resend = "同账号重新生成（输入=" + input + "）"
   - 提前开过搜索，**新写法** 10 + `call:code_execution{…}`（`malformed_function_call`）：只续写 1 轮、**不加任何说明**（`finishCallName` 取不出名字，4.6、11.R10），写 `want_code` 与 L4；
   - 提前开过搜索，**旧写法** 10 + `print(code_execution(…))`：续写 1 轮，加第三段“只能使用本次请求里声明的工具”，`want_code`、L4；
   - 提前开过搜索，幽灵 `code_execution` 函数调用 Part（`stop`）：按 `outcome.tools` 不续写（第 18 行），下一次说明判断加第三段的前提成立，`want_code`、L4。
-- **F4** `full-` 包裹：第一轮 10 + `call:google_search`（说明被改写）与幽灵调用各一：去掉包裹、加结束标记、打开搜索；第 2 次请求没有 `final` 声明（Build 上没有 ANY + `["final"]`）；L3 输入“已打开 google_search，已去掉工具包裹（改用结束标记），已换随机后缀”；`req_flags` 含 `wrap` 与 `regen_search`。
-- **F5** 不包裹的 `full-`（`FULL_OUTPUT_WRAP=false`）幽灵调用：不进扣住缓冲，打开搜索重新生成；之后正文照扣住一次交出。
+- **F4** `full-` 包裹：第一轮 10 + `call:google_search`（说明被改写）与幽灵调用各一：去掉包裹、加结束标记、打开搜索；第 2 次请求没有 `final` 声明（Build 上没有 ANY + `["final"]`）；L3 输入“已打开 google_search，已去掉工具包裹（改用结束标记），已换随机后缀”；`req_flags` 含 `wrap` 与 `regen_search`。例外：`ANTI_TRUNCATION_MAX_ROUNDS=0` 时第 2 次请求没有包裹、也没有结束标记，L3 输入为“已打开 google_search，已去掉工具包裹，已换随机后缀”，不出现“改用结束标记”（5.5、附录 A29）。
+- **F5** 不包裹的 `full-`（`FULL_OUTPUT_WRAP=false`）幽灵调用：不进扣住缓冲，打开搜索重新生成；之后正文照扣住一次交出。另一组为建不出续写计划的 `full-`（模型目录没有单轮输出上限，也不包裹），流式与非流式：幽灵 `google_search`、思考 + 幽灵调用、思考 + 10 + `call:google_search` 都兜底（上游 2 次，第 2 次带搜索，客户端看不到第 1 次的思考与调用）；无信号对照（幽灵 `lookup` 调用、思考 + 正文 `stop`）与 `off` 相同；交出正文后以 10 + `call:code_execution` 结束时不兜底、与 `off` 相同，写 L4“客户端已收到内容…”、补 `want_code`；Build 通道交出正文 + 幽灵 `code_execution` 调用 + `STOP` 之后流尾 13（解码以错误结束、`resolve` 不求信号，流尾错误随后按完成照做）时由 Generate 出口观测（5.6 检查点 2）写同样的 L4、补 `want_code`。
 - **F6** 救援换号：提前开（或兜底）打开搜索后，救援中 429 换号接着写：新账号续写轮的 tools 与之前各轮逐字节相同（`ResumeState.autoTools`），即使新账号目录缓存里没有该能力也照原样。
 - **F7** 官网续写计划（能力码 91）+ 提前开：编码不报错，延长轮复制原请求（含工具）。
 - **F8** 策略提示帧嫌疑（复查意见第 1、11 条），`long-` 与不包裹的 `full-` 各两例，`early` 与 `fallback` 下各跑：①“幽灵 `google_search` 调用 + 最后一帧形态异常”；②“思考 + 10 + `call:google_search{…}` + 最后一帧形态异常”。另加包裹的 `full-` 一例：包裹轮两帧 `final`（参数不合法，记 mismatched、不交出，wrap.go:511-516）+ 形态异常的最后一帧 + 10 + `call:google_search{…}`。全部断言：上游只发 1 次；钩子 `excluded` 为真、不保留信号；客户端事件（含思考与调用的内容、顺序）与结束原因（`max_tokens` + `policy_frame`，或照 `off` 的写法）与 `off` 逐字节相同；不写 L3。
@@ -1044,6 +1048,17 @@ resend = "同账号重新生成（输入=" + input + "）"
 | A24 | 协议层悄悄丢掉的工具写法一律算“客户端声明过工具” | 所有者第②条；Gemini 用 `RawMessage` 字段而不是自定义 `UnmarshalJSON`，保证解码出错时的错误文字逐字节不变（3.1） |
 | A25 | 流式请求只在最后一条用户消息命中 4.8 的提示词表时扣住思考；提示词表宁多勿漏、不打开任何工具 | 所有者 12-14 拍板（12.Q4）：普通聊天、角色扮演的思考照常实时显示；漏报时兜不了底，与现状相同 |
 
+A26–A31 为第 1c 段实现时新定（不是所有者拍板的内容），**待所有者确认**；复查经过见第 13 节“第 1c 段实现复查”。
+
+| # | 决定 | 理由 |
+|---|---|---|
+| A26 | 输入超过上限的错误（`InputTokenLimitError`：上游有时按 400 INVALID_ARGUMENT、有时按 429 返回）不走 5.8 情形一、二，照原规则、不停用。原文情形一只写“HTTP 400，不是原生续写被拒” | 去掉几个工具声明也放不下，同账号重发只会多发一次；停用会让换号后的尝试也失去自动工具，而错误与工具无关 |
+| A27 | 官网停用 Build 生成的 400（`PROXY_GENERATION_DISABLED`，build_pause.go）不走 5.8 情形一，照原规则、不停用。同样改了情形一的字面规则 | 生成服务随后按原规则改走 Playground；按情形一会在已停用的 Build 上同账号再发一次，停用自动工具还会让改走 Playground 的那次既不提前开也不兜底 |
+| A28 | 上游先以 5.1 先排除的那类结束（明确拦截、输入被拦截、读不出的结束原因、`malformed_response`、判定表第 16a 行）收尾之后的流尾错误，不走 5.8 的退路、不停用（5.8 新增的共同前提） | 第 8 节：明确拦截如实返回、不重来；走情形一会去掉工具在同账号原样重发，等于对拦截重来一次 |
+| A29 | 工具包裹的 `full-` 在 `ANTI_TRUNCATION_MAX_ROUNDS=0` 时兜底只去掉包裹、不加结束标记，L3 输入写“已去掉工具包裹”（不写“改用结束标记”） | 轮数为 0 时核对轮发不出，`endMarkerSkipReason` 本来就不加标记（加了反而把漏写标记的完整回复按“救援轮数已用完”标成没写完）；包裹的判断（`wrapEligible`）不看轮数，所以只有兜底这一步碰到。日志照实写，免得与同一请求的“不加结束标记：ANTI_TRUNCATION_MAX_ROUNDS=0”INFO 矛盾（5.5、F4） |
+| A30 | 5.6 的观测签名另传包裹摘要：`noteAfterDelivery(finish, parts, wrapLast, excluded)`（续写循环每轮末传 `wrapRound.info()`，Generate 出口传零值）；`wrapRoundInfo` 除 5.5 写的 `builtin` 外另记调用名 `builtinName` | 工具包裹的 `full-` 里幽灵调用被 `unpack` 吞掉、结束说明被改写，不传摘要时交出之后的“包裹轮里的调用”补不到 `want_*`；调用名用于迹象“包裹轮里的调用 <名字>” |
+| A31 | 搜索额度 429 的错误文案只按 `grounding` 判断，不按 `search`（额度元数据 `quota_metric`、`quota_id`、`quota_limit` 仍认 `search` 与 `grounding`）。原文情形二为“错误文案含 search 或 grounding”；第 1c 段的任务说明写的是“文案含 grounding” | 英文错误文案里的 `research` 等词也含 `search`，按它判断会把无关的 429 当成搜索额度：不冷却账号、同账号重发，违背“429 之后不在同账号盲目重发” |
+
 ## 附录 B：探针结果（词表与取名）
 
 探针为独立 Go 包。第一稿的词表在 scratchpad 的 `autotools/triggers/`；复查后的词表（本文 4.2–4.4 的原文，含敏感链接判断）在 `autotools/triggers2/`（`triggers.go` 与 `triggers_test.go`），`go test` 全部通过；取名探针 `names.go` 不变。实现时把这些用例原样搬进 C1、C2、C4 与 L1。
@@ -1119,3 +1134,14 @@ resend = "同账号重新生成（输入=" + input + "）"
 
 - 12.Q1–Q3 按推荐：Anthropic 入口对自动打开的搜索不报次数、来源以 `Sources:` 追加在正文末尾；`call:名字{` 取名缺陷本期不修；分不清原因的 429/5xx 之后不加进程内暂停。
 - 新增 12.Q4：流式请求只在最后一条用户消息命中 4.8 提示词表时扣住思考，非流式一律扣。改动落在 0.6、2.4–2.6、4.8（新）、5.3、7.2 L4、8.8、10（C5、E14、L2 与 E 组说明、B1 敏感性场景）、11.R2、附录 A1、A25。
+
+### 第 1c 段实现复查
+
+实现第 1c 段（抗截断范围的落点、5.6 每轮末观测、5.8 退路与停用）时，复查发现几处实现相对已定稿设计的偏离与日志不一致。偏离都记进附录 A26–A31，**待所有者确认**；其余为照设计修正的实现问题。
+
+| # | 意见（摘要） | 处理 |
+|---|---|---|
+| 1 | 包裹的 `full-` 在 `ANTI_TRUNCATION_MAX_ROUNDS=0` 时兜底，L3 写“改用结束标记”，实际第 2 次请求没有标记，与同一请求的“不加结束标记”INFO 矛盾 | 按 `applyEndMarker` 之后有没有标记决定写法（附录 A29，5.5、F4 注明例外）；测试 `TestAutoToolContinuationWrappedNoRounds` |
+| 2 | 停止序列匹配器暂存的正文按已交出算之后，流式、没命中 4.8 时 L4 仍写“流式请求没有查资料类字眼，思考未扣住” | 观察器另接 `pendingText`：有暂存正文时按“客户端已收到内容…”写（5.3 `resolve` 第 3 项）；测试 `TestAutoToolContinuationStopPending` 末段 |
+| 3 | 建不出续写计划的 `full-` 从第 1c 段起才有观察器，没有测试 | 行为照 5.5“不包裹的 `full-`”，补测试 `TestAutoToolContinuationNoPlan`（10.F5 另一组，含经 Generate 出口观测的一例）；5.6 检查点 2 补写建不出计划的 `full-` |
+| 4 | 5.8 的几处改写与 5.6 观测签名没记进附录 A；5.8 情形二仍写“文案含 search 或 grounding” | 附录 A26–A31；情形二改为元数据认 `search`/`grounding`、文案只认 `grounding` |

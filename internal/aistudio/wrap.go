@@ -475,6 +475,9 @@ type wrapRound struct {
 	// call 为改写前结束说明里被调用的名字（只取标识符），callLength 为原说明的字数（交给中断记录）
 	call       string
 	callLength int
+	// builtin 为本轮第一个映射到内置工具的调用（幽灵调用的名字，或工具类结束原因下改写前结束说明里被调用的名字，见 builtinToolFor），builtinName 为那个名字
+	// （只取标识符）：自动打开内置工具的失败兜底据此认出“包裹轮里的调用”（docs/auto-tools.md 5.1 第 3 项、5.5）。只多记，AUTO_BUILTIN_TOOLS=off 时不被读取
+	builtin, builtinName string
 	// emptyCheck 为本轮最后一个有效调用 content 为空串（核对轮回了 content=""、more=false 即核对通过）
 	emptyCheck bool
 	// deduping 为续写轮（第 2 轮起）还在开头：续写轮开头可能把已送达的段重发一遍（docs/anti-truncation.md 3.6.7），与之前各轮已送达的某一段完全相同
@@ -484,10 +487,15 @@ type wrapRound struct {
 	fresh []string
 }
 
-// rewriteFinish 改写结束事件的结束说明（见 wrapFinishMessage），记下被调用的名字与原说明的字数
+// rewriteFinish 改写结束事件的结束说明（见 wrapFinishMessage），记下被调用的名字与原说明的字数；工具类结束原因时另在改写前取原说明里被调用的名字
+// （新写法 call:名字{…} 与旧写法 print(名字(…)），映射到内置工具时记下（builtin）
 func (round *wrapRound) rewriteFinish(event Event) Event {
 	if round == nil || event.Kind != EventFinish {
 		return event
+	}
+	if toolFinishReason(event.FinishReason) {
+		name := builtinCallName(event.FinishMessage)
+		round.noteBuiltin(name)
 	}
 	message, call, length, changed := wrapFinishMessage(event.FinishMessage, event.FinishReason)
 	if changed {
@@ -506,8 +514,9 @@ func (round *wrapRound) unpack(event Event, deliver func(Event) error) error {
 			return nil
 		}
 		if !round.active || !wrapFinalName(event.ToolCall.Name) {
-			// 幽灵调用（客户端没有函数，它一定不该交出；降级之后 final 也不再声明）：不交出，只记名字
+			// 幽灵调用（客户端没有函数，它一定不该交出；降级之后 final 也不再声明）：不交出，只记名字（映射到内置工具时另记下，见 builtin）
 			round.ghosts = append(round.ghosts, recordName(event.ToolCall.Name))
+			round.noteBuiltin(event.ToolCall.Name)
 			return nil
 		}
 		content, more, ok := parseWrapArguments(event.ToolCall.Arguments)
@@ -562,6 +571,16 @@ func (round *wrapRound) unpack(event Event, deliver func(Event) error) error {
 	return deliver(event)
 }
 
+// noteBuiltin 记下本轮第一个映射到内置工具的调用名（已有时不改）
+func (round *wrapRound) noteBuiltin(name string) {
+	if round.builtin != "" {
+		return
+	}
+	if tool := builtinToolFor(name); tool != "" {
+		round.builtin, round.builtinName = tool, recordName(name)
+	}
+}
+
 // end 在这一轮结束时处理普通正文缓冲（docs/anti-truncation.md 3.6.4）：先过策略提示帧识别——policyBytes 为本轮形态异常的最后一个带内容帧（策略
 // 提示帧嫌疑，3.4 第 21 行）里普通正文的字节数，它们在缓冲末尾，不算正文、不交出（之前形态正常的普通正文照常处理，判定仍先按 W1 结束）；之后有
 // 有效 final 就丢掉缓冲（通道冲突），没有就是本轮输出（绕过），经分隔规则交给 deliver。最后把本轮的有效调用或绕过的正文记进回执续接的历史
@@ -607,7 +626,7 @@ func (round *wrapRound) info() wrapRoundInfo {
 	if round == nil {
 		return wrapRoundInfo{}
 	}
-	return wrapRoundInfo{ghosts: len(round.ghosts), mismatched: round.mismatched, call: round.call}
+	return wrapRoundInfo{ghosts: len(round.ghosts), mismatched: round.mismatched, call: round.call, builtin: round.builtin, builtinName: round.builtinName}
 }
 
 // logLine 返回这一轮的包裹日志行（docs/anti-truncation.md 3.17 第 14 条，INFO，不含正文）
@@ -645,10 +664,12 @@ type wrapJudgement struct {
 	emptyCheck         bool
 }
 
-// wrapRoundInfo 为交给 Generate 的这一轮摘要：幽灵调用与参数不符的次数、结束说明里被调用的名字
+// wrapRoundInfo 为交给 Generate 的这一轮摘要：幽灵调用与参数不符的次数、结束说明里被调用的名字；builtin 与 builtinName 为本轮第一个映射到内置工具的
+// 调用（工具与名字，见 wrapRound.builtin；只有自动打开内置工具的失败兜底读它，docs/auto-tools.md 5.1 第 3 项）
 type wrapRoundInfo struct {
-	ghosts, mismatched int
-	call               string
+	ghosts, mismatched   int
+	call                 string
+	builtin, builtinName string
 }
 
 // toolSign 返回这一轮“想调工具”的迹象（写进日志），没有时为空串

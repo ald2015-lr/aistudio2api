@@ -19,8 +19,9 @@ import (
 //   - 不变量：保留的信号要么由 Generate 的兜底分支消费（consume，之后 reset 丢弃缓冲），要么在出口前经 release 放出并退还占用的次数
 //   - 不兜底时与原来的差别只有交给 app 层的时刻：正常回答时思考在正文第一个事件到来时一并放出；以拦截、other、断流等结束时在本次结束时放出，随后原有
 //     分支看到 delivered 为真、照原样结束。首事件计时已暂停（PauseFirstEvent），不会因扣住被首事件超时打断
-//
-// 本段只挂在普通请求与抗截断关闭的 long-（legacy）上；抗截断范围（建出续写计划的 long-/full-）的第一轮钩子在之后的提交里接上
+//   - 普通请求、抗截断关闭的 long-（legacy）与建不出续写计划的 full- 在 Generate 解码结束后 resolve；建出续写计划的 long-/full- 的第一轮在续写循环里、
+//     判定之前由钩子 resolve（longOutputRounds.settleAuto，另传抗截断范围的三条排除条件，docs/auto-tools.md 5.5），Generate 之后的 resolve 返回同一结果；
+//     续写发了第二轮之后观察器对之后的发送失效。full- 的思考不算交出，不扣思考，幽灵调用与代码执行片段先于 full- 的扣住缓冲截住
 
 // autoToolThoughtHoldLimit 为流式请求扣住的上限（默认 15 秒，测试可改小）：距第一次往缓冲里放事件满这么久，由之后的第一个事件或 resolve 发现，把缓冲按原
 // 顺序放出，这次发送不再兜底（写 L6）。没有定时器，客户端看到的延迟是“满上限后上游的下一个事件”到来的时刻；非流式不设上限
@@ -35,10 +36,12 @@ type autoToolWatchOptions struct {
 	rounds    *longOutputRounds
 	budget    *RegenerationBudget
 	// forward 放行一个事件（工具约束核对与 deliverOne：full- 放进扣住缓冲或交给 app 层、置 delivered 等），commit 提交一次重新生成（成功时返回占用的序号，
-	// 不能时返回原因原文），delivered 返回本次 Generate 已经向客户端交出过内容
-	forward   func(Event) error
-	commit    func() (int, string)
-	delivered func() bool
+	// 不能时返回原因原文），delivered 返回本次 Generate 已经向客户端交出过内容；pendingText 返回停止序列匹配器暂存着正文（可能是停止序列的开头，还没
+	// 经过观察器，之后跟着任何非正文事件——含结束事件——都会先被放出、交给客户端，所以同样按已交出算；没有停止序列时为 nil）
+	forward     func(Event) error
+	commit      func() (int, string)
+	delivered   func() bool
+	pendingText func() bool
 }
 
 // autoToolWatch 为失败兜底的观察器（见文件开头）
@@ -192,7 +195,17 @@ func (w *autoToolWatch) hold(event Event, captured bool) {
 
 // capturable 判断这次发送可以截住这个事件：属于第 2、3 步那一类（signalLike）、本次还没交出过、此刻续写还没发第二轮
 func (w *autoToolWatch) capturable(event Event) bool {
-	return w.signalLike(event) && !w.options.delivered() && !w.options.rounds.started()
+	return w.signalLike(event) && !w.delivered() && !w.options.rounds.started()
+}
+
+// delivered 判断本次 Generate 已经向客户端交出过内容，或停止序列匹配器暂存着随后一定交出的正文
+func (w *autoToolWatch) delivered() bool {
+	return w.options.delivered() || w.pendingText()
+}
+
+// pendingText 判断停止序列匹配器暂存着正文（暂存的正文没经过观察器，passedOther 不因它置真）
+func (w *autoToolWatch) pendingText() bool {
+	return w.options.pendingText != nil && w.options.pendingText()
 }
 
 // admit 处理一个内容事件（Generate 的 emitEvent 里，output.observe 与 HideThinking 换成签名事件之后、工具约束核对之前；用量与结束事件不经过这里）：
@@ -272,9 +285,9 @@ func (w *autoToolWatch) blocker(signal autoSignal, expired bool) (blocked bool, 
 		return true, "", false
 	case expired:
 		return true, autoReasonHoldExpired(), true
-	case w.options.delivered() || w.options.rounds.started():
-		if w.hintMissed && !w.passedOther {
-			// 流式、没命中 4.8、已交出的只有思考
+	case w.delivered() || w.options.rounds.started():
+		if w.hintMissed && !w.passedOther && !w.pendingText() {
+			// 流式、没命中 4.8、已交出的只有思考（暂存的正文随后也会交出，有它时按“客户端已收到内容”）
 			return true, autoReasonNoHint, true
 		}
 		return true, autoReasonDelivered, true
@@ -384,12 +397,15 @@ func (w *autoToolWatch) firstEventElapsed(elapsed time.Duration) time.Duration {
 }
 
 // noteAfterDelivery 在已交出之后观测（只记不动，5.6）：交出之后模型仍去调没开的内置工具时写 L4（原因“客户端已收到内容…”）并补 want_*，每请求每工具最多
-// 一行。判断用 5.1 的信号（排除条件相同）；工具已在这次发送的请求里时不记（工具已开、调用格式坏了），总条件不成立（客户端声明了工具等）时也不记
-func (w *autoToolWatch) noteAfterDelivery(finish *Event, parts generatedOutputParts, excluded bool) {
-	if w == nil || !w.plan.eligible {
+// 一行。判断用 5.1 的信号（排除条件相同，excluded 为抗截断范围的三条，调用方只在这一轮没有以错误结束时调用；wrapLast 为这一轮的包裹摘要，工具包裹的 full-
+// 里幽灵调用被 wrapRound.unpack 吞掉、结束说明已被改写，据它认出“包裹轮里的调用”，没有包裹时为零值）；工具已在这次发送的请求里时不记（工具已开、调用格式
+// 坏了），总条件不成立（客户端声明了工具等）或本请求已因上游报错停用自动工具（已写 L7 或 L10）时也不记。检查点两处：抗截断范围的续写循环每轮末
+// （continuation.go），普通请求、legacy 与建不出续写计划的 full- 在 Generate 的出口
+func (w *autoToolWatch) noteAfterDelivery(finish *Event, parts generatedOutputParts, wrapLast wrapRoundInfo, excluded bool) {
+	if w == nil || !w.plan.eligible || w.plan.state.isDisabled() {
 		return
 	}
-	signal := autoSignalFor(finish, &parts, wrapRoundInfo{}, nil, excluded, w.sent)
+	signal := autoSignalFor(finish, &parts, wrapLast, nil, excluded, w.sent)
 	if signal.tool == "" || slices.Contains(w.sent, signal.tool) {
 		return
 	}

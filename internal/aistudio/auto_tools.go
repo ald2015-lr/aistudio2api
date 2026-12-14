@@ -2,8 +2,10 @@ package aistudio
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"regexp"
 	"slices"
@@ -19,9 +21,9 @@ import (
 // 都看到带工具的请求。AutoTools 为 nil 时这里什么都不做，请求、响应、事件与日志与原先逐字节相同。
 //
 // 本文件：配置快照之后的适用条件（3.1 的 12 条）、编码与安全网（3.2）、提前开的三类词表与敏感链接（4.1–4.4）、扣住思考的提示词表（4.8）、每请求状态与
-// 救援换号时的原样恢复（3.4）、失败兜底的信号与取名（5.1、5.2）、日志 L1–L6 与请求标志 auto_*、regen_*、want_*、auto_used。失败兜底的观察器（思考扣住、
-// 幽灵调用截住与提交重新生成）见 auto_tools_watch.go，打开工具重新生成在 generate.go 的重发循环里（5.4）。本段只在普通请求与抗截断关闭的 long-（legacy）上
-// 兜底；抗截断范围（建出续写计划的 long-/full-）的第一轮钩子与上游因自动工具报错时的退路与停用（5.5、5.8）在之后的提交里接上。
+// 救援换号时的原样恢复（3.4）、失败兜底的信号与取名（5.1、5.2）、上游因自动工具报错时的分类、退路与拒绝记忆（5.8）、日志 L1–L8、L10 与请求标志 auto_*、
+// regen_*、want_*、auto_used、auto_off。失败兜底的观察器（思考扣住、幽灵调用截住与提交重新生成）见 auto_tools_watch.go，打开工具重新生成与 5.8 的退路、
+// 停用在 generate.go 的重发循环里（5.4、5.8），抗截断范围（建出续写计划的 long-/full-）的第一轮钩子与每轮末观测在 continuation.go 的续写循环里（5.5、5.6）。
 
 // AutoToolsOptions 为一个请求的自动打开内置工具参数（生成服务在请求开始时按配置填写，进行中的请求不随保存改变）
 type AutoToolsOptions struct {
@@ -53,6 +55,8 @@ const (
 	flagAutoURL    = "auto_url"
 	flagAutoCode   = "auto_code"
 	flagAutoUsed   = "auto_used"
+	// flagAutoOff 为本请求因上游报错停用了自动工具（5.8 三种情形任一）
+	flagAutoOff = "auto_off"
 )
 
 // autoToolFlagSuffix 返回工具在 regen_*、want_* 标志里的写法（search、url、code）
@@ -116,6 +120,10 @@ const (
 	autoReasonDelivered = "客户端已收到内容（不改工具，救援轮的工具与第一轮逐字节相同）"
 	autoReasonNoHint    = "流式请求没有查资料类字眼，思考未扣住"
 	autoReasonEnded     = "请求已结束"
+	// autoReasonNoReturn 为抗截断范围第一轮的钩子保留了信号、续写循环的判定却没有交回 Generate（5.5 判定后核对，按构造不出现）
+	autoReasonNoReturn = "续写循环没有交回第一轮"
+	// autoReasonResentOnce 为 5.8 的退路每请求只有一次、本请求已用过（L7 的不重发写法）
+	autoReasonResentOnce = "本请求已重发过一次"
 )
 
 // autoReasonOpened 为信号的工具已在这次发送的请求里时的原因（本请求已打开过，模型的调用格式坏了，照原有规则处理）
@@ -163,14 +171,37 @@ func autoHoldExpiredInfo() string {
 	return autoToolsLogPrefix + "思考已扣住 " + autoToolThoughtHoldLimit.String() + "，先交出；这次生成之后不再因模型调内置工具而重新生成"
 }
 
+// autoErrorFallbackNote 为上游拒绝了带自动工具的请求、去掉自动工具原样重发时的日志行（L7，WARN，每请求最多一行；5.8 情形一、二）：label 为
+// “HTTP 400”或“搜索额度 HTTP 429”，tools 为去掉的自动工具；denied 不为空时为不重发的原因（ReserveRegeneration 原文或“本请求已重发过一次”），按原规则
+// 返回错误。不附上游错误文案
+func autoErrorFallbackNote(label string, tools []string, denied string) string {
+	line := autoToolsLogPrefix + "上游拒绝了带自动工具的请求（" + label + "）"
+	if denied != "" {
+		return line + "，但" + denied + "，按原规则返回错误"
+	}
+	return line + "，去掉 " + strings.Join(tools, "、") + " 原样重发"
+}
+
+// autoRememberInfo 为退路重发成功、开始记忆时的日志行（L8，INFO）：本模型在这个通道上到 until 之前不自动打开内置工具。时刻按服务器本地时区写（搜索额度
+// 截到次日额度重置时 until 带太平洋时区，与账号冷却的写法一致先转本地）
+func autoRememberInfo(model string, channel Channel, until time.Time) string {
+	return autoToolsLogPrefix + "去掉自动工具后上游接受：" + model + "（" + autoToolChannelName(channel) + "）暂不自动打开内置工具（至 " +
+		until.Local().Format("15:04:05") + "）"
+}
+
+// autoUnclearErrorNote 为带自动工具的发送遇到分不清原因的 429 或 5xx 时的日志行（L10，WARN，每请求最多一行；5.8 情形三）：状态码照实写，不附错误文案
+func autoUnclearErrorNote(status int) string {
+	return fmt.Sprintf("%s带自动工具的发送遇到 HTTP %d（分不清是否由自动工具引起）：照原规则处理，本请求之后不再自动打开内置工具", autoToolsLogPrefix, status)
+}
+
 // autoReasonCapability 为模型目录没有某个工具的能力时的原因（第 9 条，写能力名：url_context 写 browse）
 func autoReasonCapability(tool string) string {
 	return "模型目录没有 " + autoToolCapability(tool) + " 能力"
 }
 
-// autoReasonRejected 为本模型在这个通道上处于“上游拒绝过自动工具”的记忆期内时的原因（第 10 条）
+// autoReasonRejected 为本模型在这个通道上处于“上游拒绝过自动工具”的记忆期内时的原因（第 10 条），时刻按服务器本地时区写
 func autoReasonRejected(channel Channel, until time.Time) string {
-	return "本模型在 " + autoToolChannelName(channel) + " 上暂不自动打开（上游拒绝过，至 " + until.Format("15:04:05") + "）"
+	return "本模型在 " + autoToolChannelName(channel) + " 上暂不自动打开（上游拒绝过，至 " + until.Local().Format("15:04:05") + "）"
 }
 
 // autoReasonFallbackUnsupported 为之后的尝试（换号、改用其他模型）的模型不支持兜底打开过的工具时的原因（3.4）
@@ -274,6 +305,17 @@ func (state *AutoToolState) disable() {
 	state.disabled = true
 }
 
+// takeFallback 占用本请求去掉自动工具的那一次重发（5.8 情形一、二共用，每请求最多一次）：已用过时返回假
+func (state *AutoToolState) takeFallback() bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.fallbackUsed {
+		return false
+	}
+	state.fallbackUsed = true
+	return true
+}
+
 // isDisabled 判断本请求已停用自动工具（条件表第 11 条）
 func (state *AutoToolState) isDisabled() bool {
 	state.mu.Lock()
@@ -319,18 +361,40 @@ func (memory *autoToolRejectionMemory) rejectedUntil(model string, channel Chann
 	return until
 }
 
-// remember 记下这个模型在这个通道上暂不自动打开到 until（已有更晚的记忆时保留更晚的）
-func (memory *autoToolRejectionMemory) remember(model string, channel Channel, until time.Time) {
+// autoToolRejectionTTL 为上游拒绝过自动工具之后的记忆时长（400；搜索额度 429 没有重试时间时同样用它，5.8）
+const autoToolRejectionTTL = 30 * time.Minute
+
+// rememberAfter 在退路重发成功后记下这个模型在这个通道上暂不自动打开内置工具（5.8 第 4 步），返回实际生效的到期时刻（已有更晚的记忆时为那个更晚的）：
+// 400 记 30 分钟；搜索额度 429（searchQuota）按上游给的重试时间（RetryDelay），没有时 30 分钟，最长到次日额度重置（太平洋时间零点）
+func (memory *autoToolRejectionMemory) rememberAfter(model string, channel Channel, searchQuota bool, retryDelay time.Duration) time.Time {
+	memory.mu.Lock()
+	now := memory.clock()
+	memory.mu.Unlock()
+	until := now.Add(autoToolRejectionTTL)
+	if searchQuota {
+		if retryDelay > 0 {
+			until = now.Add(retryDelay)
+		}
+		if reset := nextQuotaDay(now); until.After(reset) {
+			until = reset
+		}
+	}
+	return memory.remember(model, channel, until)
+}
+
+// remember 记下这个模型在这个通道上暂不自动打开到 until（已有更晚的记忆时保留更晚的），返回实际存下的到期时刻
+func (memory *autoToolRejectionMemory) remember(model string, channel Channel, until time.Time) time.Time {
 	memory.mu.Lock()
 	defer memory.mu.Unlock()
 	key := autoToolRejectionKey{model: model, channel: channel}
 	if previous, found := memory.entries[key]; found && previous.After(until) {
-		return
+		return previous
 	}
 	if memory.entries == nil {
 		memory.entries = make(map[autoToolRejectionKey]time.Time)
 	}
 	memory.entries[key] = until
+	return until
 }
 
 // autoToolPlan 为这次尝试（一次 Generate）按客户端的请求算出的自动工具判断（3.1“判断时机”）：加任何自动工具之前、按客户端的请求每次尝试算一次，
@@ -931,11 +995,10 @@ type autoSignal struct {
 
 // autoSignalFor 按这次发送的结果求兜底信号（5.1）：先排除——结束事件属于 hintExcludedFinish（读不出的结束原因、输入被拦截、策略提示帧、malformed_response、
 // 明确拦截与判定表第 16a 行）、以错误结束（断流、流尾 5xx 等）、excluded 为真（抗截断范围第一轮钩子另有的三条，由续写循环传入；普通请求与 legacy 恒为假）
-// 时没有信号；其余按优先级取第一个：幽灵函数调用（名字映射到内置工具）、代码执行片段（这次发送没开代码执行）、包裹轮里的调用（之后的提交接上）、工具类
-// 结束原因且结束说明里取出的名字映射到内置工具。sent 为这次发送已带的自动工具：幽灵调用与结束说明的工具已在其中时照样返回（调用方按“本请求已打开过”
-// 处理），代码执行片段在已开代码执行时是工具正常用上，不算
+// 时没有信号；其余按优先级取第一个：幽灵函数调用（名字映射到内置工具）、代码执行片段（这次发送没开代码执行）、包裹轮里的调用（工具包裹的 full-：幽灵调用
+// 由 wrapRound.unpack 吞掉、结束说明在到达 Generate 之前被改写，名字记在 wrapLast.builtin）、工具类结束原因且结束说明里取出的名字映射到内置工具。sent 为这次
+// 发送已带的自动工具：幽灵调用与结束说明的工具已在其中时照样返回（调用方按“本请求已打开过”处理），代码执行片段在已开代码执行时是工具正常用上，不算
 func autoSignalFor(finish *Event, output *generatedOutputParts, wrapLast wrapRoundInfo, err error, excluded bool, sent []string) autoSignal {
-	// 包裹轮里的调用（第 3 项，wrapLast）随抗截断范围的钩子在之后的提交里接上
 	if excluded || err != nil || hintExcludedFinish(finish) {
 		return autoSignal{}
 	}
@@ -954,6 +1017,10 @@ func autoSignalFor(finish *Event, output *generatedOutputParts, wrapLast wrapRou
 			return autoSignal{tool: autoToolCode, sign: "代码执行片段", toolClass: true}
 		}
 	}
+	if wrapLast.builtin != "" {
+		// 包裹轮里的调用（第 3 项）
+		return autoSignal{tool: wrapLast.builtin, sign: "包裹轮里的调用 " + wrapLast.builtinName, toolClass: true}
+	}
 	if finish == nil || !toolFinishReason(finish.FinishReason) {
 		// 结束原因为 other、unspecified 等时不按结束说明取名（由原有规则处理）
 		return autoSignal{}
@@ -963,4 +1030,89 @@ func autoSignalFor(finish *Event, output *generatedOutputParts, wrapLast wrapRou
 		return autoSignal{tool: tool, sign: "结束原因 " + finish.FinishReason + "，结束说明里的调用 " + recordName(name), toolClass: true}
 	}
 	return autoSignal{}
+}
+
+// ---- 上游因自动工具报错时的退路与停用（docs/auto-tools.md 5.8）----
+
+// autoErrorKind 为带自动工具、还没交出任何内容的发送遇到上游错误时的处理
+type autoErrorKind int
+
+const (
+	// autoErrorUnrelated 为与自动工具无关的错误（带额度指标、不含 search/grounding 的模型额度 429，过载策略认出的过载，401、403，原生续写被拒的 400，
+	// 输入超过上限（400 与 429 都算），官网停用 Build 生成（PROXY_GENERATION_DISABLED，400），不是上游 HTTP 错误等）：照原规则，不停用
+	autoErrorUnrelated autoErrorKind = iota
+	// autoErrorRejected 为情形一：HTTP 400（发送阶段或流尾），去掉自动工具同账号原样重发一次
+	autoErrorRejected
+	// autoErrorSearchQuota 为情形二：能认出是搜索额度的 429（这次发送带 google_search），不交给 app 层、不冷却账号，去掉自动工具同账号原样重发一次
+	autoErrorSearchQuota
+	// autoErrorUnclear 为情形三：分不清原因的 429（裸限流、只靠文案判出的额度 429、这次发送不带搜索时的搜索额度 429）与过载策略认不出的 5xx：照原规则冷却、
+	// 换号，但本请求停用自动工具
+	autoErrorUnclear
+)
+
+// autoUpstreamError 把带自动工具的发送遇到的错误分成 5.8 的三种情形，返回情形与上游状态码。sent 为这次发送的自动工具（搜索额度 429 只在带 google_search
+// 时算），prefillTail 为这次发送以模型轮结尾（原生续写被拒的 400 照原规则改回补用户消息，不当成工具被拒）。PrefillRetryError（原生续写被拒、本账号不能
+// 马上重发）照原规则交给 app 层换号。在按状态码分情形之前先排除两类与工具无关、各有规则的错误：输入超过上限（上游有时按 400 INVALID_ARGUMENT、有时按
+// 429 返回，见 input_limit.go；模型的输入上限不会因去掉几个工具声明而放得下，按情形一重发只会多发一次、误写 L7）与官网停用 Build 生成（400，见
+// build_pause.go；生成服务随后改走 Playground，停用自动工具会让那次尝试既不提前开也不兜底）
+func autoUpstreamError(err error, sent []string, prefillTail bool) (autoErrorKind, int) {
+	var retry *PrefillRetryError
+	var rpcError *RPCError
+	if err == nil || errors.As(err, &retry) || !errors.As(err, &rpcError) || InputTokenLimitError(rpcError) || rpcError.buildGenerationDisabled() {
+		return autoErrorUnrelated, 0
+	}
+	status := rpcError.StatusCode
+	switch {
+	case status == http.StatusBadRequest:
+		if prefillTail && prefillRejectedError(err) {
+			return autoErrorUnrelated, status
+		}
+		return autoErrorRejected, status
+	case status == http.StatusTooManyRequests:
+		if searchQuotaError(err) {
+			if slices.Contains(sent, autoToolSearch) {
+				return autoErrorSearchQuota, status
+			}
+			return autoErrorUnclear, status
+		}
+		if strings.TrimSpace(rpcError.Metadata["quota_metric"]) != "" || strings.TrimSpace(rpcError.Metadata["quota_id"]) != "" {
+			// 带额度指标的模型级、项目级额度：不带工具也会一样
+			return autoErrorUnrelated, status
+		}
+		return autoErrorUnclear, status
+	case status >= http.StatusInternalServerError && status <= 599:
+		if ModelOverloadFailure(err) {
+			// 模型过载（协议错误码 14）照过载的规则
+			return autoErrorUnrelated, status
+		}
+		return autoErrorUnclear, status
+	}
+	return autoErrorUnrelated, status
+}
+
+// autoErrorResendNext 为流尾错误走情形一、二的退路时中断记录日志行的“下一步”（与原生续写被拒的“改回补用户消息重发”同一写法）
+const autoErrorResendNext = "去掉自动工具重发"
+
+// autoErrorRetry 为情形一、二去掉自动工具、在同账号原样重发的那一次：kind 为情形，tools 为去掉的自动工具，retryDelay 为搜索额度 429 上游给的重试时间。
+// 那次发送解码结束、没有再报同类错误时记下拒绝记忆（L8）
+type autoErrorRetry struct {
+	kind       autoErrorKind
+	tools      []string
+	retryDelay time.Duration
+}
+
+// withoutAutoTools 去掉请求里本服务自动加的工具（5.8；客户端自己的工具不动——按条件表，带自动工具的请求客户端本来就没声明工具），没有自动工具时原样返回
+func withoutAutoTools(request GenerateRequest) GenerateRequest {
+	if len(request.autoTools) == 0 {
+		return request
+	}
+	var kept []string
+	for _, tool := range request.Tools.Google {
+		if !slices.Contains(request.autoTools, tool) {
+			kept = append(kept, tool)
+		}
+	}
+	request.Tools.Google = kept
+	request.autoTools = nil
+	return request
 }
