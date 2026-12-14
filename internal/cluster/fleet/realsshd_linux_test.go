@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,24 +34,6 @@ import (
 
 // realSSHD 为测试自己起的 sshd（只监听 127.0.0.1）
 const realSSHD = "/usr/sbin/sshd"
-
-// stubDispatcher 为这个测试的强制命令：认 status（输出一行 status 的 JSON）与 install-bundle（读 stdin 到结束），其余一律 64 与
-// 一行 stderr，与分发器的拒绝规则相同。提交 4 后一半带来真实的分发器 ctlscript/cluster-ctl.sh 后，这里换成它的副本（附录 A）
-const stubDispatcher = `#!/bin/bash
-set -euo pipefail
-case "${SSH_ORIGINAL_COMMAND-}" in
-status)
-	printf '%s\n' '{"ctl_version":1,"pid":null,"alive":false,"starting":false,"health":false,"node_json":false,"binary_sha256":"","camoufox_procs":0}'
-	;;
-install-bundle\ *)
-	cat >/dev/null
-	;;
-*)
-	echo "cluster-ctl: 不认识的命令" >&2
-	exit 64
-	;;
-esac
-`
 
 // lockedBuffer 为并发写入安全的缓冲（收 sshd 的日志）
 type lockedBuffer struct {
@@ -128,8 +112,25 @@ func TestRealSSHDIntegration(t *testing.T) {
 	}))
 	defer backend.Close()
 	nodePort := backend.Listener.Addr().(*net.TCPAddr).Port
-	stub := filepath.Join(dir, "cluster-ctl")
-	if err := os.WriteFile(stub, []byte(stubDispatcher), 0o755); err != nil {
+	// 强制命令为真实分发器的副本（附录 A），同目录的 cluster-ctl.conf 以当前用户为节点用户、临时的安装目录
+	if !regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`).MatchString(me.Username) {
+		t.Skip("当前用户名不合分发器 NODE_USER 的规则，跳过")
+	}
+	install := filepath.Join(dir, "install")
+	if err := os.Mkdir(install, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dispatcher := filepath.Join(dir, "lib", "cluster-ctl")
+	if err := os.Mkdir(filepath.Dir(dispatcher), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dispatcher, DispatcherScript, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	conf := strings.Join([]string{"CTL_VERSION=1", "INSTALL_DIR=" + install, "NODE_PORT=" + strconv.Itoa(nodePort),
+		"CONTROLLER_ID=" + testControllerID(t), "NODE_USER=" + me.Username,
+		"AUTHORIZED_KEYS=" + filepath.Join(install, ".ssh", "authorized_keys")}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(dispatcher), "cluster-ctl.conf"), []byte(conf), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	authorized := filepath.Join(dir, "ak")
@@ -138,7 +139,7 @@ func TestRealSSHDIntegration(t *testing.T) {
 		if line == "" {
 			t.Fatal("RestrictedKeyLine 返回空串")
 		}
-		line = strings.Replace(line, `command="`+DispatcherPath+`"`, `command="`+stub+`"`, 1)
+		line = strings.Replace(line, `command="`+DispatcherPath+`"`, `command="`+dispatcher+`"`, 1)
 		if err := os.WriteFile(authorized, []byte(line+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -155,6 +156,7 @@ func TestRealSSHDIntegration(t *testing.T) {
 		"KbdInteractiveAuthentication no",
 		"PermitRootLogin prohibit-password",
 		"AllowTcpForwarding yes",
+		"Subsystem sftp internal-sftp",
 		"UseDNS no",
 		"LogLevel VERBOSE",
 	}, "\n") + "\n"
@@ -217,10 +219,14 @@ func TestRealSSHDIntegration(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// status 经 Exec 走强制命令
+	// status 经 Exec 走强制命令（真实分发器：程序没在跑，/health 由 httptest 回应）
 	result, err := conn.ExecCapture(ctx, VerbStatus, nil, nil, 0)
-	if err != nil || result.Exit != 0 || !strings.HasPrefix(string(result.Stdout), `{"ctl_version":1,`) {
+	if err != nil || result.Exit != 0 {
 		t.Fatalf("status：%+v %v", result, err)
+	}
+	status, err := ParseCtlStatus(result.Stdout)
+	if err != nil || status.Alive || status.PID != nil || !status.Health || status.Starting || status.NodeJSON {
+		t.Fatalf("status：%+v %v（%q）", status, err, result.Stdout)
 	}
 
 	// 客户端要执行别的命令也只会跑强制命令：bash -c id → 64
@@ -238,6 +244,33 @@ func TestRealSSHDIntegration(t *testing.T) {
 	var exitErr *ssh.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitStatus() != 64 || strings.Count(stderr.String(), "\n") != 1 {
 		t.Fatalf("bash -c id：%v %q", err, stderr.String())
+	}
+
+	// sftp 子系统：强制命令照样是分发器，SSH_ORIGINAL_COMMAND 为 internal-sftp → 64（x/crypto 的 Session 在子系统请求后不能
+	// Wait，这里直接用会话通道收 exit-status；sshd 不转发子系统的 stderr，只核对退出码）
+	channel, channelRequests, err := client.OpenChannel("session", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err := channel.SendRequest("subsystem", true, ssh.Marshal(struct{ Name string }{"sftp"}))
+	if err != nil || !ok {
+		t.Fatalf("sftp 子系统请求：%v %v", ok, err)
+	}
+	channel.CloseWrite()
+	go io.Copy(io.Discard, channel)
+	go io.Copy(io.Discard, channel.Stderr())
+	exitStatus := -1
+	for request := range channelRequests {
+		if request.Type == "exit-status" && len(request.Payload) == 4 {
+			exitStatus = int(binary.BigEndian.Uint32(request.Payload))
+		}
+		if request.WantReply {
+			request.Reply(false, nil)
+		}
+	}
+	channel.Close()
+	if exitStatus != 64 {
+		t.Fatalf("sftp 子系统：退出码 %d（应为 64）", exitStatus)
 	}
 
 	// -L 到节点端口：经 Transport 访问 httptest

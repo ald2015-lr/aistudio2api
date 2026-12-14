@@ -58,7 +58,8 @@ var ErrConnClosed = errors.New("到节点的连接已关闭")
 var errNotConnected = errors.New("到节点的连接还没有建好")
 
 // ErrorCategory 返回 SSH 这一层的错误对应的装机错误类别（§0.8）：主机密钥变了为 host_key_changed、没有登记为 host_key_unknown、
-// 主控密钥被拒绝为 key_refused、节点返回的内容过长为 dispatcher；其余返回空串（由调用方按所在的步骤归类）
+// 主控密钥被拒绝为 key_refused、节点返回的内容过长与分发器的输出不合格式（ErrDispatcherOutput）为 dispatcher；其余返回空串
+// （由调用方按所在的步骤归类）
 func ErrorCategory(err error) string {
 	switch {
 	case err == nil:
@@ -69,7 +70,7 @@ func ErrorCategory(err error) string {
 		return "host_key_unknown"
 	case errors.Is(err, ErrKeyRefused):
 		return "key_refused"
-	case errors.Is(err, ErrOutputTooLong):
+	case errors.Is(err, ErrOutputTooLong), errors.Is(err, ErrDispatcherOutput):
 		return "dispatcher"
 	}
 	return ""
