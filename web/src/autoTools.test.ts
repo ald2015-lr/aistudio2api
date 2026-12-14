@@ -209,6 +209,9 @@ describe('设置页：自动打开内置工具（10.J1）', () => {
       '以角色扮演为主时建议选“失败后才开”',
       '读网页由 Google 服务器访问消息里的链接',
       '搜索额度用完时上游可能返回 429',
+      // 第 13 节合并后整体复查：开关式写法与收紧后的提示词表
+      '.env 里写 false、0、no、none、disable、disabled 按“关闭”',
+      '英文只认 search the web、look it up、latest news、run this code 这类短语',
       'AUTO_BUILTIN_TOOLS',
     ]) {
       assert.ok(zhHelp.includes(fragment), `中文帮助没有写明 ${fragment}`)
@@ -216,7 +219,8 @@ describe('设置页：自动打开内置工具（10.J1）', () => {
     for (const fragment of [
       'Enabled by default after upgrading; choose "Off" to keep the previous behavior',
       'The per-request limit is unchanged (1 send + 2 regenerations)',
-      'words such as search, look up, news, weather, price, code, calculate or compute, or an http(s):// or www. address',
+      'English phrases such as search the web, look it up, latest news, weather today, run this code, calculate or compute) or an http(s):// or www. address',
+      'false, 0, no, none, disable and disabled mean "Off"',
       'at most about 15 seconds later',
       "URL context lets Google's servers fetch links",
       'may answer 429',

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -118,6 +119,16 @@ func (record *InterruptRecord) addFlag(flag string) {
 	if changed && publish != nil {
 		publish(flags)
 	}
+}
+
+// hasFlag 判断请求形态标志里有 flag。nil 安全
+func (record *InterruptRecord) hasFlag(flag string) bool {
+	if record == nil || flag == "" {
+		return false
+	}
+	record.mu.Lock()
+	defer record.mu.Unlock()
+	return slices.Contains(strings.Split(record.flags, ","), flag)
 }
 
 // requestFlags 返回请求形态标志，没有时为“无”

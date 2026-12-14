@@ -1,6 +1,6 @@
 # 自动打开内置工具（谷歌搜索 / 读网页 / 代码执行）
 
-> 状态：**已实现**。后端分三段提交：第 1a 段 `30b45a3`（配置与热更新、适用条件、提前开）、第 1b 段 `8e2cc24`（失败兜底：观察器扣住思考、截住幽灵调用与代码执行片段，同账号打开工具重新生成）、第 1c 段 `1df54d4`（`long-`/`full-` 的落点、交出后只记不动、上游因自动工具报错时的退路与停用）；管理页与 README、`.env.example`、docs/logging.md 等文档为第 2 段。设计经第一轮复查（20 条意见，处理结果见第 13 节“复查记录”）与所有者两次拍板（第 12 节，12-14 已全部拍板：Q1–Q3 按推荐；另定 Q4，流式请求只在“像要查资料”时扣住思考，见 4.8、5.3）；实现时相对本文的出入记在附录 A26–A31 与第 13 节“第 1c 段实现复查”。第 2 段的对外文案按代码写，以 README、`.env.example` 与管理页为准，与 0.6 第 5 条、2.4–2.6 原文有两处出入：扣住思考的举例按 4.8 提示词表改为“搜、查一下、最新消息、新闻、天气、价格、代码、计算”加 `http(s)://`、`www.` 网址（单独的“查”“最新”“链接”不命中）；“代价”一条按 5.8 改写：能认出的搜索额度 429 只在这次发送带自动打开的 `google_search` 时去掉自动工具同账号重发一次、不冷却，重发成功后按上游给的重试时间暂不自动打开（没有时 30 分钟），只自动打开了读网页或代码执行时按认不出的处理（照原规则冷却、换号，本请求停用），带额度指标的模型或项目额度 429 与工具无关、不停用。基线 main `505ba73`（抗截断第 1–8 步已合入），本文所有行号都指这个基线。
+> 状态：**已实现**。后端分三段提交：第 1a 段 `30b45a3`（配置与热更新、适用条件、提前开）、第 1b 段 `8e2cc24`（失败兜底：观察器扣住思考、截住幽灵调用与代码执行片段，同账号打开工具重新生成）、第 1c 段 `1df54d4`（`long-`/`full-` 的落点、交出后只记不动、上游因自动工具报错时的退路与停用）；管理页与 README、`.env.example`、docs/logging.md 等文档为第 2 段。设计经第一轮复查（20 条意见，处理结果见第 13 节“复查记录”）与所有者两次拍板（第 12 节，12-14 已全部拍板：Q1–Q3 按推荐；另定 Q4，流式请求只在“像要查资料”时扣住思考，见 4.8、5.3）；实现时相对本文的出入记在附录 A26–A31 与第 13 节“第 1c 段实现复查”。第 2 段的对外文案按代码写，以 README、`.env.example` 与管理页为准，与 0.6 第 5 条、2.4–2.6 原文有两处出入：扣住思考的举例按 4.8 提示词表改为“搜、查一下、最新消息、新闻、天气、价格、代码、计算”加 `http(s)://`、`www.` 网址（单独的“查”“最新”“链接”不命中）；“代价”一条按 5.8 改写：能认出的搜索额度 429 只在这次发送带自动打开的 `google_search` 时去掉自动工具同账号重发一次、不冷却，重发成功后按上游给的重试时间暂不自动打开（没有时 30 分钟），只自动打开了读网页或代码执行时按认不出的处理（照原规则冷却、换号，本请求停用），带额度指标的模型或项目额度 429 与工具无关、不停用。基线 main `505ba73`（抗截断第 1–8 步已合入），本文所有行号都指这个基线。合并进 main（`e2b2931`）之后的跨段整体复查（11 条，均已核实）的处理结果见第 13 节“合并后整体复查”，相应改动了 2.1、4.3、4.4、4.6、4.8、5.3、5.8、7.2、10、11.R8 与附录 B。对这些修复的两轮复查见第 13 节“合并后复查第二轮”“合并后复查第三轮”（第三轮的第 2 条留有一处待所有者决定：管理页标签与诊断脚本的排除口径）。
 > 依据：所有者 12-14 拍板“自动打开内置工具”（三条：模式做成配置、默认“提前开 + 失败兜底”；三种工具都处理、只在模型支持且客户端没声明任何工具时开；先做这个）；两份调研（代码路径 survey-paths、现状实测 survey-behaviour，探针用 `go test -overlay` 加假上游跑出，不联网）；本文附录 B 的词表与取名探针。
 > 相关文档：[anti-truncation.md](anti-truncation.md)（3.4 判定表、3.14 工具说明与同因护栏、第 5 节安全必测）、[protocol.md](protocol.md)、[logging.md](logging.md)、[development.md](development.md)。
 
@@ -106,7 +106,7 @@ Malformed function call: call:google_search{queries:[最新新闻 今日头条 �
 | | `fallback` | | 失败后才开：只做失败兜底（第 5 节） |
 | | `early` | **是** | 提前开 + 失败兜底：词表命中时第一次就打开（第 4 节），没提前打开的工具仍按失败兜底 |
 
-- 不分大小写、去首尾空白；空值按默认 `early`（照 `AntiTruncationFailureOrDefault` 的写法，config.go:191-197）；其他值校验失败：写 `.env` 时报错 `AUTO_BUILTIN_TOOLS 必须是 off、fallback 或 early`，启动时按默认值启动并在管理页提示（invalid.go 现有做法）。
+- 不分大小写、去首尾空白；空值按默认 `early`（照 `AntiTruncationFailureOrDefault` 的写法，config.go:191-197）。开关式写法（第 13 节合并后整体复查第 10 条：同一组配置的开关都写 true/false，升级时想保持原样很容易写成 `false`，原先会按默认 `early` 打开）：`false`、`0`、`no`、`off`、`disable`、`disabled`、`none` 一律按 `off`，`true`、`1`、`yes`、`on`、`enable`、`enabled` 按 `early`（`NormalizeAutoBuiltinTools` 换成规范写法，保存时写规范写法）。其他值校验失败：写 `.env`、管理页保存时报错 `AUTO_BUILTIN_TOOLS 必须是 off、fallback 或 early（false、0、no、none、disable、disabled 按 off，true、1、yes、on、enable、enabled 按 early）`（`config.AutoBuiltinToolsInvalidMessage`），启动时按默认值启动并在管理页提示（invalid.go 现有做法）。
 - 常量：`config.AutoBuiltinToolsOff = "off"`、`AutoBuiltinToolsFallback = "fallback"`、`AutoBuiltinToolsEarly = "early"`；函数 `NormalizeAutoBuiltinTools`、`AutoBuiltinToolsOrDefault`。
 - 键在 `configKeys`（config.go:142-148）里排在 `FULL_OUTPUT_WRAP` 之后；`.env` 保存时同样排在它之后。
 
@@ -313,7 +313,7 @@ Requests that declare their own functions or tools, use -online, set tool_choice
 
 - **只看最后一条用户消息**的文字 part（`lastUserText`，request_flags.go 同名函数，不含思考），**不看系统提示**：长预设里“你可以联网”“实时翻译助手”“可以浏览网页”很常见（survey-behaviour §4：系统提示参与时这些都会触发），用来决定“提前开”误报太高。最后一条是“继续”而前面要求过联网时不触发——交给失败兜底。
 - **预处理**（顺序执行）：
-  1. 去掉零宽字符 `U+200B U+200C U+200D U+FEFF`（随机后缀就是零宽字符串，duplicates.go:360-372，不能影响整词边界与链接识别）；
+  1. 去掉零宽字符 `U+200B U+200C U+200D U+FEFF`（随机后缀就是零宽字符串，duplicates.go:360-372，不能影响整词边界与链接识别），并把排印撇号 `’`、`‘` 换成直撇号 `'`（iOS 等输入法默认输入排印撇号，词表里的 `what'?s`、`today'?s` 只认直撇号；合并后复查第二轮第 3 条）；
   2. 去掉围栏代码块（```` ``` ```` 到下一个 ```` ``` ```` 或结尾）与行内代码（`` `…` ``），代码里的词与链接不算；
   3. 超过 2000 个字符时只看开头 500 与结尾 500 个字符（贴进来的长文档、长角色卡里的词不算，指令通常在开头或结尾）。
 - **只返回类别**，不返回命中的文字；日志、标志、中断记录都只写类别名。
@@ -356,11 +356,14 @@ const searchNounExclude = `(引擎|算法|功能|框|栏|结果|接口|服务|�
 
 **为什么要格外小心**：打开 `url_context` 后，由 Google 服务器去访问用户贴在消息里的链接，这是 `off` 时不会发生的外部访问。带登录凭据、令牌或签名的链接会被第三方取走，一次性的验证、重置、退订链接会被访问并消费掉。所以先定义“敏感链接”，只要请求里出现，就**既不提前开、也不兜底开** `url_context`（条件表第 9 条）。
 
-**敏感链接**（满足任一）：
+**敏感链接**（满足任一；宁可错杀，多认出的只会让读网页不打开）：
 
 - 带 userinfo（`https://用户:密码@主机/…`，`url.Parse` 后 `User != nil`），或解析失败；
-- 查询参数的键（不分大小写）匹配 `^(token|access_token|id_token|refresh_token|code|key|api_key|apikey|secret|sig|signature|auth|session|sid|password|passwd|pwd|otp|ticket|x-amz-.*|x-goog-.*|expires)$`；
-- 路径含 `(?i)(reset|verify|verification|confirm|activate|activation|unsubscribe|magic|login|signin|sign-in|callback|oauth|password)`（子串匹配，宁可错杀：`/blog/how-to-reset-router` 也算）。
+- 查询串、片段（`#` 之后）里有凭据类的键：**手工**按 `&` 与 `;` 两种分隔符切开（`url.Query()` 会整对丢掉含 `;` 的参数），片段另把 `?` 也当分隔符（哈希路由 `#/verify?code=123456`、`#/oauth/callback?code=abc` 里 `?` 之后才是参数），键逐个 `url.QueryUnescape`，解码出错一律算敏感；路径各段里 `;名=值` 的键（`;jsessionid=`）同样查；
+- 键按 `[`、`]` 拆成若干段（下标里的名字同样查：`user[password]`、`data[access_token]`、`oauth[token]`、`[token]` 都算，`fields[]`、`fields[name]` 不算；合并后复查第二轮第 5 条，原先去掉下标只看前面的名字），任一段改小写、去掉 `-`、`_`、`.` 后按集合比较：`token`、`accesstoken`、`idtoken`、`refreshtoken`、`authtoken`、`oauthtoken`、`privatetoken`、`sessiontoken`、`code`、`key`、`apikey`、`accesskey`、`accesskeyid`、`secretkey`、`privatekey`、`authkey`、`secret`、`clientsecret`、`sig`、`signature`、`hmac`、`auth`、`authorization`、`session`、`sessionid`、`sid`、`jsessionid`、`phpsessid`、`password`、`passwd`、`pwd`、`pass`、`otp`、`ticket`、`jwt`、`credential`、`credentials`、`expires`，以及一次性验证码 `authcode`、`authorizationcode`、`verificationcode`、`verifycode`、`smscode`、`otpcode`、`mfacode`、`passcode`、`confirmationcode`、`activationcode`、`resetcode`（合并后复查第三轮第 1 条顺带补上；不按 `code` 后缀比较，否则 `zipcode`、`countrycode` 也算）；或按后缀 `token`、`secret`、`signature`、`password`、`passwd`、`apikey`、`sessid`、`sessionid`、`credential(s)`；或按前缀 `xamz`、`xgoog`（`X-Amz-*`、`X-Goog-*`）。所以 `accessToken`、`access-token`、`auth_token`、`client_secret`、`clientSecret`、`refreshToken`、`session_id`、`x-api-key`、`userPassword` 都算（第 13 节合并后整体复查第 9 条）；
+- 路径或片段（解码后与原样各查一次）含 `(?i)(reset|verify|verification|confirm|activate|activation|unsubscribe|magic|login|signin|sign-in|callback|oauth|password)`（子串匹配：`/blog/how-to-reset-router` 也算；片段是哈希路由时 `#/verify`、`#/oauth/callback` 同样是一次性用途，页内锚点 `#login` 也会被认成敏感，宁可错杀）。
+
+**取链接**：敏感检查**不借用**提前开的 `autoURLPattern`（它遇 ASCII 的 `[ ] ( ) ' { }` 就截断，截断之后的 `access_token` 看不到，IPv6 字面量取不出来；第 13 节合并后整体复查第 7 条），另用宽松提取式 `(?i)(?:https?://|\bwww\.)[^\s\p{Z}<>，。！？；：、（）【】「」『』《》“”‘’]+`：从 `http(s)://` 或 `www.` 起到空白、尖括号或中文标点为止，ASCII 的圆括号、方括号、花括号与引号不截断（`fields[]=name&access_token=`、`report(1).pdf&token=`、`q='a'&token=`、`http://[2001:db8::1]/reset?token=` 都取得到完整链接）；不带协议的 `www.` 按 `http://` 解析；先把 JSON 转义的 `\/` 还原成 `/`、`\u0026` 还原成 `&`（`\u003d`、`\u003f`、`\u0023` 同样还原成 `=`、`?`、`#`；预设里贴的 JSON，Go 的 `json.Marshal` 默认把 `&` 写成 `\u0026`，合并后复查第二轮第 5 条）；不还原 `\u003c`、`\u003e`（还原成尖括号会让提取式提前截断）。宽松提取式会把紧挨着的几个链接取成一段（紧凑 JSON 数组 `["…/a?x=1","…/cb?token=…"]`、相邻的 Markdown 链接 `[a](…?x=1)[b](…?token=…)`、逗号连写），后面链接的键与路径都落进第一个链接某个参数的值里、认不出：所以段内每个 `http(s)://` 或 `www.` 起点再各取一次子串分别检查（查询值里嵌着的跳转链接 `?next=https://…/cb?token=…` 同样单独检查）；最后再按提前开的 `autoURLPattern` 在只去掉零宽字符的原文上取一遍（与改动前的取法相同），保证不比改动前少认（例如只带键、紧接引号或括号收尾的 `"…?x=1&token"`，宽松提取式会把引号算进键名）。两遍都只往“多认”方向走（合并后复查第三轮第 1 条：只用宽松提取式时，上面三种写法比 `e2b2931` 少认）。提前开的命中逻辑（可用链接、意图、排障）不变。
 
 敏感链接的检查范围是**整个请求**：系统提示与全部消息的文字 part（去掉零宽字符，代码块里的也算，因为模型同样看得到），不只是最后一条用户消息。提前开时在词表命中后检查，兜底时在信号指向 `url_context` 时检查；命中时写 L2 或 L4（原因 `请求里有带凭据或一次性参数的链接`）并补 `want_url`。
 
@@ -384,10 +387,13 @@ const searchNounExclude = `(引擎|算法|功能|框|栏|结果|接口|服务|�
 类别名：`运行代码/计算类词语`。满足其一：
 
 ```go
-// C1 运行代码（第 5 组为排除后缀：后面紧跟“时/报错/权限/会”等是在排障或提问，这一处不算）
-`(?i)(运行|执行|跑一下|跑跑|跑下|跑一跑)\s*(一下)?\s*(这段|这个|下面的?|以下的?|上面的?|我的)?\s*(代码|脚本|程序|python)(时|的时候|报错|出错|失败|权限|会|后|出现|一直|总是|很慢|太慢)?`
-// C2 用代码算；C3 英文
-`(?i)(用|写)\s*(python|代码|程序)\s*(来|帮我)?\s*(算|计算|求|统计|画|绘制|模拟|验证)|\b(run|execute)\s+(this|the|my|following|below|above)\s+(code|script|program|snippet|python)\b|\buse\s+(python|code)\s+to\b`
+// C1 运行代码（第 5 组为排除后缀：后面紧跟“时/报错/权限/会”等是在排障或提问，这一处不算）；宾语为代码、脚本、python
+`(?i)(运行|执行|跑一下|跑跑|跑下|跑一跑)\s*(一下)?\s*(这段|这个|下面的?|以下的?|上面的?|我的)?\s*(代码|脚本|python)(时|的时候|报错|出错|失败|权限|会|后|出现|一直|总是|很慢|太慢)?`
+// C1' 宾语为“程序”时要求明确的指代（这段、下面的、以下的、上面的、我的；不收可选的“这个”与没有指代的写法：科幻、赛博设定角色扮演里的
+//     “AI，执行程序！”“他运行这个程序”是叙述，第 13 节合并后整体复查第 2 条）；第 5 组同样为排除后缀
+`(运行|执行|跑一下|跑跑|跑下|跑一跑)\s*(一下)?\s*(这段|下面的?|以下的?|上面的?|我的)\s*(程序)(时|的时候|报错|出错|失败|权限|会|后|出现|一直|总是|很慢|太慢)?`
+// C2 用代码算；C3 英文（宾语为 program 时同样要求 my、(the) following/below/above，不收 this、the：“Run the program, Jarvis.”是叙述）
+`(?i)(用|写)\s*(python|代码|程序)\s*(来|帮我)?\s*(算|计算|求|统计|画|绘制|模拟|验证)|\b(run|execute)\s+(this|the|my|(the\s+)?(following|below|above))\s+(code|script|snippet|python)\b|\b(run|execute)\s+(my|(the\s+)?(following|below|above))\s+program\b|\buse\s+(python|code)\s+to\b`
 ```
 
 或者“计算请求 + 算式”同时出现：
@@ -399,7 +405,7 @@ const searchNounExclude = `(引擎|算法|功能|框|栏|结果|接口|服务|�
 `(?i)\d\s*(\*\*|[+*/×÷^])\s*\d|\d+(\.\d+)?\s*(次方|次幂|的阶乘|阶乘|开方|平方根|立方根)|\d+\s*(乘以|除以|加上|减去|\bmod\b)\s*\d|\d+\s*的\s*\d+\s*次(方|幂)|(sqrt|factorial|log)\s*\(?\s*\d`
 ```
 
-“写一个计算器程序”“计算机网络第1-2章重点”“计算机专业就业率 95% 是真的吗”“这段代码的时间复杂度怎么计算”“运行时间太长怎么办”“运行程序时报错了 permission denied 怎么办”“执行脚本时权限不够”“运行这个程序会输出什么”都不触发（附录 B）。
+“写一个计算器程序”“计算机网络第1-2章重点”“计算机专业就业率 95% 是真的吗”“这段代码的时间复杂度怎么计算”“运行时间太长怎么办”“运行程序时报错了 permission denied 怎么办”“执行脚本时权限不够”“运行这个程序会输出什么”“AI，执行程序！”“他运行这个程序”“Run the program, Jarvis.”都不触发；“运行这段程序”“跑一下我的程序”“run the following program”照常触发（附录 B）。
 
 ### 4.5 误报控制小结
 
@@ -421,7 +427,7 @@ const searchNounExclude = `(引擎|算法|功能|框|栏|结果|接口|服务|�
 - **结束标记**：`long-` 与不包裹的 `full-` 照常加 `[[END]]` 规则；自动工具不改变是否加标记。
 - **工具说明**（3.14.1）：请求已有工具，`requestNoTools` 为假（tool_unavailable_hint.go:153-158），“本次没有可用工具”两段说明不会再加；模型调用了没开的其他工具时按现有规则加第三段“只能使用本次请求里声明的工具”（事实成立：发往上游的请求里只有这些工具）。带工具时的迹象只有：没声明的函数调用 Part、没开的代码执行片段、`finishCallName` 取得出且没声明的名字、`unexpected_tool_call` 而取不出名字（tool_unavailable_hint.go:110-125）。**新写法 `call:名字{…}` 因 `finishCallName` 未改（只认 `print(名字(`，interrupt_record.go:354，11.R10）取不出名字，配 `malformed_function_call` 时不算带工具时的迹象，不加第三段**；旧写法 `print(code_execution(…))` 或幽灵 `code_execution` 函数调用 Part 才加。
 - **legacy `long-`**：不提前开（条件 12）。
-- **“要求联网但没开工具”日志**（`noteAskSearchWithoutTools`，tool_unavailable_hint.go:194-199）：这次尝试的总条件成立（3.1）、`google_search` 在可开集合里时不写（搜索由自动工具处理，不论这次是否已提前打开，`fallback` 同样；原句“截断后的重试会加工具说明”“模型名加 -online 可开启”不再准确）；`off` 时，以及客户端声明过工具（含 `Tools.Dropped`、`tool_choice=none`、`-online`）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用、模型不支持搜索等自动工具不会接手搜索的请求，照原样写。救援换号接着写时照第一次 Generate 的判断（随续写状态交出），第一次没写的那一行续写时不补写。实现上给它加一个参数，调用点 generate.go:824-827。
+- **“要求联网但没开工具”日志**（`noteAskSearchWithoutTools`，tool_unavailable_hint.go）：**只在本请求真的自动打开了搜索**（请求标志有 `auto_search` 或 `regen_search`；原句“截断后的重试会加工具说明”“模型名加 -online 可开启”这时不准确）**时不写**，否则照 `off` 的原文写（第 13 节合并后整体复查第 6 条；原先按“总条件成立、`google_search` 在可开集合里”就不写，`fallback` 或 `early` 没命中词表时日志不写、标签与诊断却照样算“要求联网但没开工具”）。**与管理页标签、`diag_truncation.sh` 仍有出入**（合并后复查第三轮第 2 条）：那两处按任务要求保持不变，仍按任意 `auto_*`/`regen_*` 标志排除；所以本请求只自动打开了读网页或代码执行（`auto_url`、`auto_code`、`regen_url`、`regen_code`），或只有 `auto_off`（提前打开的不是搜索、随后停用）时，日志照写这一行，管理页不显示该标签、诊断脚本不计。打开了搜索（`auto_search`、`regen_search`）与什么都没打开的请求三处一致。把那两处收窄为只看 `auto_search`、`regen_search` 待所有者决定。做法：这次尝试的总条件成立、`google_search` 在可开集合里（搜索可能由自动工具接手）时，Generate 留到这次结束（发送阶段就失败返回之前、解码 goroutine 退出之前）再看本请求是否自动打开过搜索（`autoSearchOpened`：标志，或这次发送、每请求状态里带着自动加的 `google_search`），没有打开就照原文写；`off` 时，以及客户端声明过工具（含 `Tools.Dropped`、`tool_choice=none`、`-online`）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用、模型不支持搜索等自动工具不会接手搜索的请求，当场决定：本请求之前的尝试已自动打开过搜索（提前打开后被上游拒绝、首事件超时或分不清原因的 429 而停用并换号，标志已有 `auto_search`）时同样不写，否则照原样写（`off` 时没有这些标志，与原先逐字节相同；合并后复查第二轮第 2 条）。每请求最多一行（换号、救援换号接着写共用同因护栏的记录）；第一次尝试结束时已经写了、换号后的尝试才兜底打开搜索的，已写的一行不撤回（罕见，日志里那一行之后会有 L3）。调用点 generate.go 的 `noteAskSearchAtExit`。
 - **请求标志**：`no_tools`、`google`、`ask_search`、`ask_url` 仍描述**客户端的请求**（`RequestFlags` 在 runtime.go:5389 计算，那时还没有自动工具），另补 `auto_*`（7.3）。
 
 ### 4.7 为什么另写词表、不改 `ask_search`
@@ -433,29 +439,34 @@ const searchNounExclude = `(引擎|算法|功能|框|栏|结果|接口|服务|�
 
 所有者 12-14 拍板（12.Q4）：流式请求只在“像要查资料”时扣住思考（5.3），普通聊天、角色扮演的思考照常实时显示。这个表**不打开任何工具**，只决定 5.3 的思考扣住在流式请求上是否生效；非流式请求不看它（一律扣，客户端无感）。
 
-- **看哪些文字**：同 4.1，只看最后一条用户消息；预处理只做 4.1 的第 1、3 步（去零宽字符；超过 2000 字只看首尾各 500 字），**不做第 2 步**：代码块与行内代码保留，消息里有围栏代码块（```` ``` ````）本身就算命中（用户贴代码时模型可能想运行它）。
-- **取向**：宁多勿漏，但不收单独的“今天、现在、目前、最近”等高频时间词（角色扮演里太常见）。误报的代价只是这次流式请求的思考晚一点显示（最多约 15 秒）；漏报的代价是这次请求先思考再调工具时兜不了底，与现状相同。
+- **看哪些文字**：同 4.1，只看最后一条用户消息；预处理只做 4.1 的第 1、3 步（去零宽字符、排印撇号换成直撇号；超过 2000 字只看首尾各 500 字），**不做第 2 步**：代码块与行内代码保留，消息里有围栏代码块（```` ``` ````）本身就算命中（用户贴代码时模型可能想运行它）。
+- **取向**：只收与“搜、查、最新消息、新闻、天气、价格、多少钱、链接、代码、计算”对应的明确说法（所有者 12-14 拍板的口径：普通聊天、角色扮演的思考照常实时显示）。不收单独的“今天、现在、目前、最近”等高频时间词；英文不收会在角色扮演叙述里大量出现的裸词（run、code、script、web、online、browse、look up、price(s)、score(s)、news、weather、search 单独出现，如“I run my fingers”“I look up at her”“spider web”“dress code”），只收 search the web/online、look it up、latest news、weather today、what is / how's the weather 这类短语与带请求语气的 can/could/would/will you、please + search for、look up（后面不是 at）；中文不收单独的“执行”“运行”、“上网”“网上”（后面跟着看看、有没有、有什么、有哪些时算）（“执行任务”、预设尾巴“请严格执行”）；裸算式（状态栏的 3/4、35/100）不单独算（第 13 节合并后整体复查第 1 条）。误报的代价是这次流式请求的思考晚一点显示（最多约 15 秒，上游停顿时更久）；漏报的代价是这次请求先思考再调工具时兜不了底，与现状相同。
 - **在哪里算**：`applyInitial` 里按客户端请求算一次（与总条件、可开集合同时，3.1“判断时机”），结果存在观察器上；只返回类别名 `查资料类字眼`，日志与标志不写命中的文字。
 - **命中任一即算**（Go RE2 原文）：
 
 ```go
 // H0 提前开的三类词表（4.2–4.4）任一命中（fallback 模式下不据此打开工具，但算提示）
-// H1 搜索与联网动作（单字“查”有检查、调查、查看等实义，不收；单字“搜”收）
-`(?i)(搜|检索|帮我查|去查|联网|上网|网上|互联网|谷歌|百度|必应|google|bing|\bsearch\b|\blook\s+((it|this|that)\s+)?up\b|\bbrowse\b|\bonline\b|\binternet\b|\bweb\b)`
-// H1b “查一下”等前面不是检、调、审、排、核、盘、复、普、抽（“检查一下”“调查”不算）
-`(?:^|[^检调审排核盘复普抽])(查一下|查一查|查查|查询|查找|查到)`
-// H2 时效信息：信息名词单独出现即算
-`(?i)(新闻|资讯|头条|热搜|热点|快讯|天气|气温|预报|股价|股市|汇率|油价|金价|币价|行情|报价|价格|多少钱|比分|赛果|赛程|票房|\bnews\b|\bheadlines?\b|\bweather\b|\bforecast\b|\bstocks?\b|\bprices?\b|\bexchange\s+rate\b|\bscores?\b)`
-// H2b 时间词只在后面 8 个字符内跟这些名词时算
-`(最新|最近|近期|今天|今日|昨天|明天|本周|这周|今年|现在|目前|当前|实时)[^。！？\n]{0,8}?(消息|动态|情况|进展|版本|发布|政策|数据|排名)`
+// H1 搜索与联网动作（单字“查”有检查、调查、查看等实义，不收；单字“搜”收，但搜查、搜刮、搜身、搜肠刮肚、搜寻、搜罗、搜集是叙述，不算；单独的“上网”
+//    “网上”“互联网”不收，后面 4 个字符内跟着看看、看一下、有没有、有什么、有哪些时算）；英文只收短语，另收带请求语气的 can/could/would/will you、
+//    please + search for、look up（后面不是 at：“Could you look up at me?”是叙述）
+`(?i)(搜([^查刮身肠寻罗集]|$)|检索|帮我查|联网|(上网|网上|互联网上?)[^。！？\n]{0,4}?(看看|看一下|有没有|有什么|有哪些)|谷歌|百度|必应|\bgoogle\b|\bbing\b|\bsearch\s+(the\s+)?(web|internet|online)\b|\bsearch\s+(it|this|that)\s+up\b|\b(look|check)\s+(it|this|that)\s+up\b|\blook\s+up\s+(online|on\s+the\s+(web|internet))\b|\bweb\s+search\b|\bgo\s+online\s+to\s+(search|check|find|look)\b|\b((can|could|would|will)\s+you|please)\s+(please\s+)?(search\s+for|look\s+up\s+([^a\s]|a\s|a[^t\s]|at\S)))`
+// H1b “查一下”等前面不是检、调、审、排、核、盘、复、普、抽（“检查一下”“调查”不算；叙述的“查到”不收）
+`(?:^|[^检调审排核盘复普抽])(查一下|查一查|查查|查询|查找)`
+// H2 时效信息：中文信息名词单独出现即算；英文只收短语（latest news、weather today、what's/what is/how's/how is the weather、stock price、exchange rate 等）
+`(?i)(新闻|资讯|头条|热搜|热点|快讯|天气|气温|预报|股价|股市|汇率|油价|金价|币价|行情|报价|价格|多少钱|比分|赛果|赛程|票房|\b(latest|today'?s|current|recent|breaking|live)\s+(news|headlines?|weather|forecast|prices?|scores?|stock\s+prices?|exchange\s+rates?)\b|\b(news|headlines|weather|forecast|prices?|scores?)\s+(today|tonight|right\s+now|this\s+(week|morning|evening))\b|\bweather\s+forecast\b|\bstock\s+(prices?|market)\b|\bexchange\s+rates?\b|\bwhat'?s\s+(the\s+)?(news|weather|forecast)\b|\b(what\s+is|how'?s|how\s+is)\s+the\s+(news|weather|forecast)\b)`
+// H2b 时间词只在后面 8 个字符内跟这些名词时算；“情况”只跟在最新、最近、近期之后时算（“俄乌战争最新情况”是时效查询；“现在的情况”“目前的情况”在
+//     角色扮演里太常见，不收）
+`(最新|最近|近期|今天|今日|昨天|明天|本周|这周|今年|现在|目前|当前|实时)[^。！？\n]{0,8}?(消息|动态|进展|版本|发布|政策|数据|排名)|(最新|最近|近期)[^。！？\n]{0,8}?情况`
 // H3 链接
 `(?i)(https?://|\bwww\.)`
-// H4 代码与计算（另加 4.4 的算式式子）
-`(?i)(代码|脚本|程序|python|运行|执行|计算|算一下|算算|求值|\x60{3}|\b(run|execute|code|script|calculate|compute)\b)`
+// H4 代码与计算：中文收“代码”“计算”（计算机、计算器不算）与求值、问输出的说法，不收裸的“运行”“执行”“脚本”“程序”；英文只收 python、calculate、
+//    compute 与 run this code、the following script、source code 等短语。裸算式（3/4、35/100）不单独算：要伴随“算一下”“计算”“calculate”等请求词
+//    （与 4.4 的“计算请求 + 算式”相同，由 H0 或本式的请求词命中）
+`(?i)(代码|计算([^机器]|$)|算一下|算算|求值|输出(什么|是什么|结果)|运行结果|执行结果|\x60{3}|\bpython\b|\bcalculate\b|\bcompute\b|\b(run|execute|debug|fix|test)\s+(this|the|my|following|below|above)\s+(code|script|snippet)\b|\b(this|following|below|above)\s+(code|script|snippet)\b|\bsource\s+code\b|\bcode\s+(snippet|block)\b)`
 ```
 
-- 已知仍会实时显示思考、兜不了底的情形：最后一条只是“继续”“然后呢”，或用表里没有的说法要求查资料（例如“比特币涨了没”）。上线后看 L4 原因 `流式请求没有查资料类字眼，思考未扣住` 与 `want_*` 的数量，按需补表。
-- 已知会多扣的情形：角色扮演里出现“搜”“网上”“价格”“天气”“代码”等字眼（如“我们去搜刮一下战利品”）——只是这次思考晚一点显示，不打开任何工具。
+- 已知仍会实时显示思考、兜不了底的情形：最后一条只是“继续”“然后呢”，或用表里没有的说法要求查资料（例如“比特币涨了没”“目前的疫情情况怎么样”“any news about the election?”——后者与角色扮演里的“Any news from the capital?”分不开）。上线后看 L4 原因 `流式请求没有查资料类字眼，思考未扣住` 与 `want_*` 的数量，按需补表。
+- 已知会多扣的情形：角色扮演里出现“搜”“价格”“多少钱”“天气”“新闻”“代码”“计算”等字眼（如“你在搜什么呢？”“老板，这个多少钱？”“*计算着距离城门还有多远*”、预设尾巴里的“不要输出代码块”）——只是这次思考晚一点显示，不打开任何工具。收紧前后在 10.L1 角色扮演语料（并入酒馆角色扮演、状态栏与预设尾巴后共 91 条）上的命中数为 59 → 22，复查探针的 47 句为 33 → 12，状态栏与预设尾巴 10 句为 8 → 0（10.L2）。合并后复查第二轮补回带请求语气的英文搜索、排印撇号、what is/how's the weather、“最新情况”“上网看看”之后，这几个数不变（角色扮演仍 22、日常问答仍 7、编程问答仍 18、翻译仍 13），另有只要求扣住思考的应命中句子 14 句（`autoHoldExpected`）漏报为 0。
 - 测试：10.C5、10.E14、10.L2。
 
 ---
@@ -533,7 +544,7 @@ var builtinCallPattern = regexp.MustCompile(`(?:(?:^|[^A-Za-z0-9_])call:|print\(
 - **`reset()`**：与 `guard.reset()`、`hold.reset()`（generate.go:1234-1235）同处调用，**丢弃**缓冲（属于被放弃的这次发送，与工具约束扣住的事件同理）；下一次发送开始时重新武装（已带的工具变多、次数变少）。
 - **`firstEventElapsed(elapsed)`**：放进过缓冲时为到第一个放进缓冲的事件的耗时；并入 generate.go:956-958 的 `min(...)`，`regenerationTimeShort` 照此判断。
 
-**不兜底时与原来的差别只有交给 app 层的时刻**：正常回答时思考在正文第一个事件到来时一并放出；以拦截、`other`、断流等结束时在本次结束时放出（截住的调用与片段一并放出），随后原有分支看到 `delivered` 为真、照原样结束。首事件计时已暂停（app 层改按上游活动判空闲，regenerate.go:142-149 的约定），不会因扣住被首事件超时打断。随交出时刻一起变的 app 层观测见 7.2 表后的说明（首事件等待的进度日志、`first_event_ms` 与排查记录的首事件时间）。
+**不兜底时与原来的差别只有交给 app 层的时刻**：正常回答时思考在正文第一个事件到来时一并放出；以拦截、`other`、断流等结束时在本次结束时放出（截住的调用与片段一并放出），随后原有分支看到 `delivered` 为真、照原样结束。`long-` 第一轮扣住思考期间本服务的期限（扣住期间空闲、总时长上限）到期时，app 层与 `full-` 一样只结束这一轮（`generate_context.go` 的 `deadlineReached` 按 `autoTools` 调登记的第一轮结束函数，`RoundDeadlineError`），钩子以错误结束、没有信号，扣住的思考按原顺序放出，之后照判定表断点续写或体面结束，与 `off` 时思考已交出、首事件后空闲期限只结束第一轮的结果相同；这一轮什么都还没交出时（兜底重新生成之后的那次发送在任何事件之前停住）仍由 `expireHeldRound` 照原规则以期限到期结束整个请求（对外 504）（第 13 节合并后整体复查第 0、5 条）。首事件计时已暂停（app 层改按上游活动判空闲，regenerate.go:142-149 的约定），不会因扣住被首事件超时打断。随交出时刻一起变的 app 层观测见 7.2 表后的说明（首事件等待的进度日志、`first_event_ms` 与排查记录的首事件时间）。
 
 legacy `long-` 的一处差别：legacy 在续写解码里写每轮的轮末报告，那时解码还没结束、`resolve` 还没算。原有的“还可能被重新生成放弃”判断（`regenerableFinish`、工具约束）按 `deliveredOrHeld()` 算（扣着的按已交出算，与 off 相同）；另加一条：观察器扣着的事件在这一轮结束后还可能兜底（`mayFallback(finish)`：还扣着事件、结束不属于 5.1 先排除的那一类——明确拦截、`malformed_response` 等由 `hintExcludedFinish` 排除——、没有扣住满上限；legacy 不扣思考，扣着的只会是截住的幽灵调用或代码执行片段，此时 `resolve` 的第 1–3 项都成立）时，第一轮按“还可能被重新生成放弃”处理、不写轮末报告（`legacyMayRegenerate(rounds, finishReason, finish)`，与 5.5 的 `mayRegenerate` 同一口径），免得先写“第 1 轮结束 … 下一步=结束（上游结束）”、紧接着又写 L3。剩下的代价只有 `resolve` 第 4 项 commit 不通过（次数用完、准入被拒、期限不够）而最终没兜底的情形不写这一行，与现有“第一轮可能重新生成却没有重新生成时不报告”相同；扣着事件、以明确拦截或 `malformed_response` 结束时轮末报告照写，与 off 相同。中断记录的“已交出”与 Build 的流尾判断同样按 `deliveredOrHeld()`（扣着的按已交出算，不兜底时与原来相同）。
 
@@ -632,7 +643,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 
 ### 5.8 上游因自动工具报错时的退路与停用
 
-客户端原来没有工具的请求，因为本服务加了工具而得到错误，对客户端是凭空多出来的失败；换号后的尝试如果又加上同样的工具，还会再失败一次，冷却与坏号还会波及这个账号上的其他请求。分三种情形处理，共同的前提是：**这次发送的请求带自动工具、本次还没交出任何内容**（已交出时照原规则，不改工具，5.6；以错误结束时 `resolve` 没有信号、会先放出扣住的思考，所以“思考之后流尾报错”算已交出，与 `off` 时思考先到的结果相同。工具不被接受的 400 通常在发送阶段就返回，不受影响）；续写还没发第二轮；上游没有先以 5.1 先排除的那类结束（明确拦截、输入被拦截、读不出的结束原因、`malformed_response`、判定表第 16a 行）收尾——明确拦截之后的流尾错误照 `off` 的原有分支处理，不走退路也不停用（第 8 节：明确拦截不重来；附录 A28）。
+客户端原来没有工具的请求，因为本服务加了工具而得到错误，对客户端是凭空多出来的失败；换号后的尝试如果又加上同样的工具，还会再失败一次，冷却与坏号还会波及这个账号上的其他请求。分三种情形处理（另有一种与之相关的停用：开启 `FIRST_EVENT_TIMEOUT` 时，带自动工具的发送首事件超时（提前打开的搜索可能让首事件变晚，11.R8），app 层调 `DisableAutoToolsAfterFirstEventTimeout` 先停用本请求的自动工具、写 L10（状态写“首事件超时”）、补 `auto_off`，换号后的尝试按 `off` 发送；这次发送没带自动工具时不停用，第 13 节合并后整体复查第 3 条），共同的前提是：**这次发送的请求带自动工具、本次还没交出任何内容**（已交出时照原规则，不改工具，5.6；以错误结束时 `resolve` 没有信号、会先放出扣住的思考，所以“思考之后流尾报错”算已交出，与 `off` 时思考先到的结果相同。工具不被接受的 400 通常在发送阶段就返回，不受影响）；续写还没发第二轮；上游没有先以 5.1 先排除的那类结束（明确拦截、输入被拦截、读不出的结束原因、`malformed_response`、判定表第 16a 行）收尾——明确拦截之后的流尾错误照 `off` 的原有分支处理，不走退路也不停用（第 8 节：明确拦截不重来；附录 A28）。只出现过读不出的结束原因、之后流尾报错时 `DecodeGenerateStream` 不放出待定的结束事件（Generate 看到的结束事件为空，`hintExcludedFinish` 排除不掉），普通解码另按解码器的 `pendingFinish` 记下（`longOutputRounds.unreadableTail`），同样不走退路（第 13 节合并后整体复查第 8 条）。
 
 **情形一：HTTP 400**（`*RPCError` 且 `StatusCode == 400`，发送阶段或解码出流尾 400），而且不是原生续写被拒（`prefillRejectedError`，prefill.go:116-128，那个照原规则改回补用户消息），也不是输入超限或 Build 停用的 400（附录 A26、A27，见下面“与工具无关、不处理的错误”）。
 
@@ -642,9 +653,9 @@ resend = "同账号重新生成（输入=" + input + "）"
 
 1. **先**置 `AutoToolState.disabled = true`（3.4），再去掉全部自动工具（`source.Tools` 恢复为客户端的工具，即空），`rebuild`；
 2. 每请求最多一次（`AutoToolState.fallbackUsed`，两种情形共用）：已用过时不重发，照原规则把错误交出；
-3. 经 `ReserveRegeneration` 准入后在同账号原样重发**一次**（不占重新生成次数，照 `prefillFallback` 的先例，generate.go:844-861），写 L7；不准入时照原规则把错误交出（写 L7 的不准入写法）；
+3. 经 `ReserveRegeneration` 准入后在同账号原样重发**一次**（不占重新生成次数，照 `prefillFallback` 的先例，generate.go:844-861），写 L7；不准入（每分钟名额已满、出口限速、账号冷却）时**不把错误原样交出**，也照 `prefillFallback` 的先例包成 `*AutoToolRetryError`（`Unwrap` 为上游原错误）交出、写 L7 的“交给生成服务再试”写法（不写去向）：app 层在额度冷却之前认出它，不固定账号的请求换号再试，原账号仍留在候选里，号池里没有其他可用账号（单账号号池、其余账号冷却或不可用）时照选号的原规则在原账号排队等名额（与 prefillFallback 的先例不同，那个把原账号排除在外，没有别的账号时以上游的 400 结束）；指定账号的请求在原账号再试；不写账号冷却、不计入额度失败、连续失败上限与出口判定、不退避，之后的尝试已停用自动工具、按 `off` 发送，对外与 `off` 一致（等名额时首字更晚；等不到名额、请求先到期时照原规则 504）（第 13 节合并后整体复查第 4 条：原先原样交出，400 直接回给客户端，能认出的搜索额度 429 让健康账号按每日额度冷却到次日；合并后复查第二轮第 1、4 条）；本请求已用过退路时照原规则把错误交出（L7 写“本请求已重发过一次”）；
 4. **记忆**：重发**成功**（拿到响应、没有再报同类错误）时记下“本模型在这个通道上暂不自动打开内置工具”（进程内，照 wrap_pause.go 与 prefill 拒绝记忆的写法，挂在 `Client` 上）：400 记 30 分钟；搜索额度 429 按 `Retry-After`/`RetryDelay` 定时长，没有时 30 分钟，最长到次日额度重置（`nextQuotaDay`）。写 L8；期间条件表第 10 条不满足。重发仍失败时不记忆、照原样返回这次的错误（对外文案不变，app 层照原规则处理）——说明错误与工具无关。
-5. 情形二的那个 429 不交给 app 层，所以不写账号冷却、不计入 IP 端口限流与坏号记忆（它是搜索额度，不是账号的模型额度）。
+5. 情形二的那个 429 不交给 app 层冷却：准入时在同账号重发、不交出；不准入时包成 `*AutoToolRetryError` 交出，app 层认出它就跳过额度冷却。所以不写账号冷却、不计入 IP 端口限流、坏号记忆与额度失败（它是搜索额度，不是账号的模型额度）。
 
 **情形三：分不清原因的 429 与 5xx**：裸限流 429（没有 `quota_metric`、`quota_id`，`QuotaCooldownForError` 归为 `RateLimitKind`，quota.go:75-77），只靠文案判出的额度 429（如“you exceeded your current quota”，quota.go:92），过载策略认不出的 5xx（500、502、504、流尾 5xx）。**不在同账号重发**（429 之后马上在同账号重发是现有设计刻意避免的，高并发下裸限流很常见，每个带自动工具的请求都重发一次会让被限流的账号多挨一倍请求），错误照原规则交给 app 层（冷却、逐级冷却、坏号、换号都不变）。但**先置 `AutoToolState.disabled = true`**，写 L10、补 `auto_off`：本请求之后的尝试（换号、改用其他模型）不再加自动工具；同一 Generate 里若还有发送（例如流尾 5xx 的原样重发），发送前去掉自动工具。这样即使真是搜索引起的，本请求在下一个账号上也能照 `off` 的样子拿到结果，不会每换一个号都失败一次；代价是与工具无关的限流也会让这个请求失去自动工具（结果与 `off` 相同，不会更差）。是否再加“进程内暂停该模型自动工具 10 分钟”见 12.Q3。
 
@@ -665,13 +676,13 @@ resend = "同账号重新生成（输入=" + input + "）"
 | 结束标记（3.5） | 是否加标记照原规则；兜底去掉包裹时由 `applyEndMarker` 补上 |
 | 交出前重新生成 | 共用每请求 2 次（上限不变，实际发送可能变多，5.4 第 4 条）；准入、期限、次数在 `commit` 里提前判断（5.3） |
 | 随机后缀 | 兜底不要求；有就换 |
-| 换号（只 429/401） | 不因自动工具换号；换号后的尝试带上兜底打开过的工具（3.4）；带自动工具的发送遇到分不清原因的 429/5xx 后本请求停用自动工具（5.8 情形三），能认出是搜索额度的 429 不交给 app 层、不冷却（情形二），带额度指标的模型额度 429 照原规则、不停用 |
+| 换号（只 429/401） | 不因自动工具换号；换号后的尝试带上兜底打开过的工具（3.4）；带自动工具的发送遇到分不清原因的 429/5xx 后本请求停用自动工具（5.8 情形三），能认出是搜索额度的 429 不交给 app 层、不冷却（情形二），400 与这类 429 去掉工具在同账号重发不准入时包成 `AutoToolRetryError` 由 app 层换号再试、不冷却（照原生续写被拒 `PrefillRetryError` 的先例，换号后的尝试不带自动工具，与 `off` 的请求相同），带额度指标的模型额度 429 照原规则、不停用 |
 | 救援换号（第 7 步） | 新账号续写轮的工具照 `ResumeState.autoTools` 原样恢复（3.4） |
 | 改用其他模型 | 目标那次尝试按目标目录重新判断；Retarget 与目标校验不变（3.4） |
 | 过载（协议错误码 14） | 兜底信号只来自完成帧或截住的事件，不涉及过载；兜底后的那次发送遇到过载照过载策略；过载与工具无关，不停用自动工具（5.8） |
 | 策略提示帧嫌疑（判定表第 21 行） | 抗截断范围第一轮的钩子把帧形态异常列为排除条件，一律没有兜底信号、照 `off` 体面结束（5.1、5.5） |
 | 额度试探（冷启动学习期） | 不变：兜底是同账号的重新生成，照原规则经准入；试探请求的成败照最终结果计 |
-| `ACCOUNT_RPM_LIMIT`、出口限速 | 兜底与 5.8 的退路重发都经 `ReserveRegeneration`，不准入时不重发（写 L4/L7 原因） |
+| `ACCOUNT_RPM_LIMIT`、出口限速 | 兜底与 5.8 的退路重发都经 `ReserveRegeneration`，不准入时不在本账号重发（写 L4/L7 原因）；5.8 的退路不准入时由 app 层换号再试（不冷却） |
 | 首事件超时 / `REQUEST_TIMEOUT` | 扣住时暂停首事件计时；`regenerationTimeShort` 用扣住前的耗时；提前开的搜索让首事件变晚（与 `-online` 相同，11.R8） |
 | `ABNORMAL_FINISH_ERROR` | 不变（5.7） |
 | 降级判定 | 计时从第一块正文开始，扣住思考与搜索都发生在正文之前，不受影响 |
@@ -712,10 +723,10 @@ resend = "同账号重新生成（输入=" + input + "）"
 | L4 | INFO | 有信号但没兜底（每请求每工具一行） | `自动打开内置工具 \| 模型去调 google_search，但重新生成次数已用完（2 次），按原有规则处理 \| 迹象=幽灵函数调用 google_search`；原因还有 `模型目录没有 google_search 能力`、`本请求已打开过 google_search`、`请求里有带凭据或一次性参数的链接`、`思考已扣住满 15 秒`、`剩余期限不足（…）`、`账号冷却至 15:04:05（原因=…）` 等 `ReserveRegeneration` 原文、`客户端已收到内容（不改工具，救援轮的工具与第一轮逐字节相同）`、`流式请求没有查资料类字眼，思考未扣住`（流式、没命中 4.8、已交出的只有思考时代替上一条；因思考已交出而截不住的幽灵调用、代码执行片段不算思考以外的内容，5.3）、`请求已结束`、`续写循环没有交回第一轮`（5.5 判定后核对，按构造不出现） |
 | L5 | INFO | 第一次扣住思考（每请求最多一行） | `自动打开内置工具 \| 思考先扣住，等正文开始或本次生成结束再交出（模型若去调没开的内置工具，可同账号打开它重新生成） \| 首个上游事件=1.2s` |
 | L6 | INFO | 流式扣住满上限放出（每请求最多一行；在 `admit` 或 `resolve` 里发现到限时写） | `自动打开内置工具 \| 思考已扣住 15s，先交出；这次生成之后不再因模型调内置工具而重新生成` |
-| L7 | WARN | 5.8 情形一、二的退路（每请求最多一行） | `自动打开内置工具 \| 上游拒绝了带自动工具的请求（HTTP 400），去掉 google_search 原样重发`；情形二写 `（搜索额度 HTTP 429）`；不准入或本请求已用过时写 `…，但<ReserveRegeneration 原文 / 本请求已重发过一次>，按原规则返回错误` |
+| L7 | WARN | 5.8 情形一、二的退路（每请求最多一行） | `自动打开内置工具 \| 上游拒绝了带自动工具的请求（HTTP 400），去掉 google_search 原样重发`；情形二写 `（搜索额度 HTTP 429）`；不准入时写 `…，但<ReserveRegeneration 原文>，不在本账号马上重发，交给生成服务再试（不冷却账号，之后的尝试不带自动工具）`；本请求已用过时写 `…，但本请求已重发过一次，按原规则返回错误` |
 | L8 | INFO | 退路重发成功、开始记忆 | `自动打开内置工具 \| 去掉自动工具后上游接受：gemini-x（Playground）暂不自动打开内置工具（至 15:04:05）` |
 | L9 | INFO | 设置变化（hot_config.go:395-397 旁） | `自动打开内置工具设置已更新并立即生效 \| AUTO_BUILTIN_TOOLS=early（提前开 + 失败兜底）`；`fallback` 写 `（失败后才开）`，`off` 写 `（关闭）` |
-| L10 | WARN | 5.8 情形三（每请求最多一行） | `自动打开内置工具 \| 带自动工具的发送遇到 HTTP 429（分不清是否由自动工具引起）：照原规则处理，本请求之后不再自动打开内置工具`；状态码照实写（429、500、503 等），不附错误文案 |
+| L10 | WARN | 5.8 情形三，或带自动工具的发送首事件超时（每请求最多一行） | `自动打开内置工具 \| 带自动工具的发送遇到 HTTP 429（分不清是否由自动工具引起）：照原规则处理，本请求之后不再自动打开内置工具`；状态码照实写（429、500、503 等），首事件超时写 `遇到 首事件超时（…）`，不附错误文案 |
 
 - 观察器扣住思考期间 app 层的说法（runtime.go 的首事件等待与 generate_context.go 的扣住期间到期）：扣住超过首事件等待的提示时间（15 秒）时写 INFO `自动打开内置工具：思考先扣住，等正文开始或本次生成结束再交出 | 已等待=15s | 模型=… | 网络字节=… | 最近网络=…`，交出时写 INFO `自动打开内置工具：扣住的上游事件已交出 | 等待=16.003s | 事件=reasoning | 模型=…`（代替工具约束的“生成服务扣住上游事件等待工具调用”与“扣住的上游事件已交出”）；扣住期间到期的错误文本写 `本服务扣住期间空闲期限 … 到期（自动打开内置工具扣住思考，上游没有动静）`、`本服务总时长上限 … 到期（自动打开内置工具扣住思考）`。判断（`autoToolsHolding`）：`AUTO_BUILTIN_TOOLS` 不是 `off`、不是 `full-`（照旧写一次性交付的说法）、工具约束不要求必须调用（工具约束只在客户端要求必须调用时扣住，观察器只在客户端没声明工具时武装，两者互斥）；`off` 时逐字节不变。扣住期间首事件还没交给 app 层，所以首事件之后的“事件流停顿 / 事件流恢复”在扣住期间不写；访问日志的 `first_event_ms`、排查记录的首事件时间与“上游第一个事件在第 N 秒才到达”的发现都按交出时刻算（与工具约束、`full-` 扣住时相同），非流式思考很长时会看到这条发现，以 L5 的“首个上游事件=”为准。
 - 中断记录（interrupt_record.go）格式不变；兜底那次的“下一步”为 `同账号重新生成（输入=已打开 google_search，已换随机后缀）`。
@@ -759,7 +770,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 3. **关闭时逐字节不变**：`off` 时（以及没有应用过设置时，2.2）`request.AutoTools` 为 nil；aistudio 的 `applyInitial`、观察器、新分支、5.8 的退路与停用、L1–L10、新标志、`Event.AutoSearch`、`noteAskSearchWithoutTools` 的新参数分支都以它为前提，观察器为 nil 时 `emitEvent` 走原路径；`wrapRoundInfo.builtin` 只多记不读；`requestFlagOrder` 只在末尾追加；`Tools.Dropped`、`AutoTools`、`Event.AutoSearch` 都是 `json:"-"`；api 层新增的 `RawMessage` 字段只用于置 `Dropped`，不改映射、不改解码出错时的错误文字（3.1，探针实测）。唯一会变的金样是含配置正文与 `.env` 的那几处（`cluster_off_golden.json` 的 `GET/PUT /api/config` 与保存后的 `.env`，K6），按 docs/handoff.md 第 4 节第 3 条在不含本改动的基准副本里重新生成，是唯一例外；另加“关闭金样”逐字节比对生成请求，并用 `early` 做敏感性检查（10.B）。
 4. **不对客户端声明了工具的请求动手**：3.1 第 5、6 条；包括协议层映射时丢掉的工具写法（Anthropic 工具搜索、toolset 与 `mcp_servers`，Gemini snake_case 与不支持的工具，OpenAI 旧版 `functions`/`function_call`）与 `-online`。
 5. **交出后不改工具**：5.6；安全必测第 7 条扩充“自动工具在救援、核对、延长、换号续写各轮保持不变”。
-6. **不换号**：自动工具不引入任何新的换号条件；换号仍只认 429、401 与由 429 写入的额度类冷却。能认出是搜索额度的 429 不交给 app 层（不冷却、不换号，去掉自动工具同账号重发一次）；分不清原因的 429/5xx 照原规则，只是本请求之后不再加自动工具；模型额度 429 与过载照原规则、不停用（5.8）。
+6. **不换号**：自动工具不引入任何新的换号条件；换号仍只认 429、401 与由 429 写入的额度类冷却。唯一的例外沿用原生续写被拒的先例（`PrefillRetryError`）：上游因本服务自动加的工具报 400 或搜索额度 429、本账号又不能马上去掉工具重发时，交给 app 层换号再试（`AutoToolRetryError`，不冷却；原账号仍留在候选里，没有其他可用账号时在原账号排队等名额，指定账号的请求在原账号再试），再试的尝试已停用自动工具、就是客户端原来的请求；明确拦截（含输入被拦截、读不出的结束原因之后的流尾错误）不在此列，照旧如实返回。能认出是搜索额度的 429 不交给 app 层冷却（准入时去掉自动工具同账号重发一次）；分不清原因的 429/5xx 照原规则，只是本请求之后不再加自动工具；模型额度 429 与过载照原规则、不停用（5.8）。
 7. **日志与机密**：日志只记类别、工具名、标识符、状态码与判断原因；不写用户文字、结束说明原文、搜索查询、链接与错误文案；代码与文档不写真实邮箱、Key、服务器地址（示例用 example.com）。
 8. **计费与额度如实写进 README**（2.5“代价”“失败兜底的次数”两条）：每请求上限不变，但先思考再去调工具的请求会多发 1–2 次（可在 `regen_*` 与 L3 里数到）；打开工具后更慢、用量更多；上游可能对搜索另有次数限制，额度用完可能返回 429 使账号冷却；流式请求只在最后一条用户消息带查资料类字眼时扣住思考（4.8），通常最多晚约 15 秒（以 15 秒后上游的下一个事件为准），其他流式请求的思考照常实时显示；升级后默认开启。
 9. **对外错误**：不新增任何对外文案；退路重发仍失败时返回上游原错误的现有映射。
@@ -825,7 +836,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 
 ### A 配置与热更新
 
-- **A1** `TestAutoBuiltinToolsConfig`（config）：默认 `early`；`.env` 写 ` Early ` 读成 `early`；空值读成 `early`；`maybe` 校验报 `AUTO_BUILTIN_TOOLS 必须是 off、fallback 或 early`、启动按默认并进无效项列表；保存写出 `AUTO_BUILTIN_TOOLS=early` 且位于 `FULL_OUTPUT_WRAP=` 之后；JSON 往返；`Config{}` 字面量按默认。
+- **A1** `TestAutoBuiltinToolsConfig`（config）：默认 `early`；`.env` 写 ` Early ` 读成 `early`；空值读成 `early`；`maybe` 校验报 `AUTO_BUILTIN_TOOLS 必须是 off、fallback 或 early`、启动按默认并进无效项列表；保存写出 `AUTO_BUILTIN_TOOLS=early` 且位于 `FULL_OUTPUT_WRAP=` 之后；JSON 往返；`Config{}` 字面量按默认。合并后整体复查第 10 条：`false`、`0`、`no`、`off`、`disable`、`disabled`、`none`（不分大小写）读成 `off`，`true`、`1`、`yes`、`on`、`enable`、`enabled` 读成 `early`，都不进无效项，保存写规范写法；`maybe`、`2`、`offf` 等仍按默认 `early` 启动并进无效项，报错为 `AutoBuiltinToolsInvalidMessage`；app 层管理页提交 `false`、`Yes` 按 `off`、`early` 生效（`TestAutoBuiltinToolsHotReload`）。
 - **A2** `TestAutoBuiltinToolsHotReload`（app）：`PUT /api/config` 改 `fallback` → 下一个请求 `AutoTools.Early=false`；进行中的请求（假上游阻塞住）沿用 `early`；L9 原文；改 `off` → 下一个请求 `AutoTools == nil`；旧版页面不带字段时沿用现值；只改这一项不触发重启（`sameDataConfig`）。
 - **A2b** 默认值落点：经启动应用路径（与 runtime.go:194-196 相同的应用函数，`config.Default()`）建出的服务，下一个请求 `AutoTools.Early=true`；直接写 `trackedService{…}` 字面量、没有应用过设置的服务，`AutoTools == nil`（2.2）；`setAutoBuiltinTools("off")` 从 nil 改 off 返回“没有变化”。
 - **A3** 金样：`cluster_off_golden.json` 等按 handoff 第 4 节第 3 条重新生成，`git diff` 只有新键所在的配置正文与 `.env` 行（人工审阅并写进提交说明）。
@@ -844,8 +855,8 @@ resend = "同账号重新生成（输入=" + input + "）"
 - **C2** `TestBuiltinCallName`：附录 B 取名表全部用例。
 - **C3** `TestAutoToolEligibility`：3.1 每一行一个反例、一个正例：Anthropic 只带 `tool_search_tool_regex_*`（`Dropped`）、Anthropic 带 `mcp_servers`、Gemini `tools:[{"google_search":{}}]`、`[{"function_declarations":[{"name":"f"}]}]`、`[{"code_execution":{}}]`、`[{"fileSearch":{"x":1}}]`（都 `Dropped`，不开）、Gemini `[{"function_declarations":[]}]` 与 `[{}]`（空声明，可开）、OpenAI `functions:[{name:lookup}]` 与 `function_call:"none"`（`Dropped`，不开）、OpenAI `functions:[]`（可开）、`-online` 而模型不支持搜索、Gemini 空 `functionDeclarations`（视为没声明，可开）、`tool_choice` none/required、Interaction、Build 独有模型、结构化输出（schema 与 `application/json` 各一）、历史有函数调用、图片与语音模型、legacy `long-`（只兜底）、拒绝记忆期内、`AutoToolState.disabled`、请求里有敏感链接（`url_context` 不在可开集合，搜索仍可开）。另有一例“判断时机”：`early` 提前开了搜索后，无思考的 `10 + call:code_execution{…}` → 兜底打开代码执行（总条件按客户端请求算，不因已加搜索而失效）。
 - **C3b** `TestAutoToolDroppedDecode`（api）：上面各写法的映射结果 `Dropped` 正确；`tools:["x"]`、`[1]`、`[{"functionDeclarations":"x"}]`、`[{"functionDeclarations":[{"name":1}]}]`、`requests` 包装里的类型错误等解码出错的错误文字与 505ba73 逐字节相同（探针 `autotools/revise/api/` 已实测加 `RawMessage` 字段的写法满足这一条，自定义 `UnmarshalJSON` 不满足）。
-- **C4** `TestAutoToolSensitiveLinks`：4.3 的敏感链接判断：userinfo、`token`/`code`/`signature`/`X-Amz-Signature`/`access_token` 等查询键、reset/verify/unsubscribe/oauth/callback 路径都算敏感；`?id=2&page=3` 不算；敏感链接在系统提示或历史消息里同样阻止 `url_context`（提前开与兜底）；排障句“这个网站 https://example.com 打不开，报 502”“…/api/v1 文档里的 401 是什么意思”不提前开。
-- **C5** `TestAutoToolHoldHints`：4.8 的正例（“搜一下最新新闻”“最新新闻”“今天比特币多少钱”“帮我查查”“https://example.com/a 讲了什么”“带 python 围栏代码块的消息”“算一下 3*7”“what's the news”“look it up”）与反例（“你好呀”“*摸摸头* 今天陪我玩吧”“现在你是一个猫娘”“继续”“我们走吧”“检查一下我的语法”）；提前开词表命中的必然命中（H0）；零宽串不影响；超过 2000 字只看首尾；返回值只有类别。
+- **C4** `TestAutoToolSensitiveLinks`：4.3 的敏感链接判断：userinfo、`token`/`code`/`signature`/`X-Amz-Signature`/`access_token` 等查询键、reset/verify/unsubscribe/oauth/callback 路径都算敏感；`?id=2&page=3` 不算；敏感链接在系统提示或历史消息里同样阻止 `url_context`（提前开与兜底）；排障句“这个网站 https://example.com 打不开，报 502”“…/api/v1 文档里的 401 是什么意思”不提前开。合并后整体复查第 7、9 条另有 `TestAutoToolSensitiveLinksLenient`（附录 B 补的全部写法：分号、方括号、括号、引号、花括号、IPv6、同义键名、路径参数、片段、`www.`、JSON 转义，以及不算敏感的对照）与端到端 `TestAutoToolsSensitiveLinkEntries`（app，early，经 OpenAI Chat 入口：这些链接第一次发往上游时都不带读网页、没有 `auto_url`，普通链接照常提前开）。合并后复查第二轮第 5 条在两个测试里补嵌套下标（`user[password]`、`api[key]`、`data[access_token]`、`oauth[token]`、`[token]`、`data%5Baccess_token%5D`）、哈希路由片段（`#/verify?code=123456`、`#/oauth/callback?code=abc`、`#/home?token=abc`、`#/reset-password`）与 JSON 的 `\u0026` 写法，以及不算敏感的对照（`fields[name]=1&sort[order]=asc`、`#/home?page=2`、`\u0026page=2`、`#section-2`）；`autoSensitiveKey` 的单元表补下标写法。合并后复查第三轮第 1 条在两个测试里补紧挨着的几个链接（紧凑 JSON 数组、相邻的 Markdown 链接、逗号连写、JSON 对象里的数组、`www.` 与 JSON 转义的变体、查询值里嵌着的跳转链接）、只带键并以引号或括号收尾的写法（靠 `autoURLPattern` 那一遍）与一次性验证码键（`auth_code`、`verification_code`、`verify_code`、`sms_code`、`otp_code`、`passcode`），不算敏感的对照补紧挨着的普通链接与 `countrycode`、`zip_code`，端到端另有相邻的普通 Markdown 链接照常提前开读网页。
+- **C5** `TestAutoToolHoldHints`：4.8 的正例（“搜一下最新新闻”“最新新闻”“今天比特币多少钱”“帮我查查”“https://example.com/a 讲了什么”“带 python 围栏代码块的消息”“算一下 3*7”“what's the news”“look it up”）与反例（“你好呀”“*摸摸头* 今天陪我玩吧”“现在你是一个猫娘”“继续”“我们走吧”“检查一下我的语法”）；提前开词表命中的必然命中（H0）；零宽串不影响；超过 2000 字只看首尾；返回值只有类别。合并后整体复查第 1 条：角色扮演叙述里的英文裸词（look up、run、news、search、price、weather、score、online、web、code、browse）、中文的“执行任务”“请严格执行”“运行一下扫描程序”、搜查/搜刮/搜身/搜集、“现在的情况”、“计算机”、“我查到了线索”与状态栏数字（“3/4 past noon”“35/100”“HP: 80/100”）不命中；同样的意思写成短语（search the web、look it up、latest news、weather today、stock price、run this code、source code）或带请求词（“计算 3/4”“calculate 35/100”）时命中；`TestAutoHoldHintDocExamples` 核对 README 两份、`.env.example` 与管理页帮助文字的举例。合并后复查第二轮第 3、9 条补的短语不波及叙述：“Could you look up at me?”“Can you search the room?”“我观察了一下目前的情况”“*在网上看到一个有趣的帖子*”“我在网上找了很久”不命中（命中的一侧见 10.L2 的 `autoHoldExpected`）。
 
 ### D 提前开
 
@@ -854,7 +865,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 - **D3** `full-` + 提前开：不包裹（`工具包裹 | 不包裹：带 Google 内置工具`），系统指令带结束标记规则、没有 `final` 声明；`long-` 带标记；系统指令里没有任何工具说明。
 - **D4** legacy `long-`：不提前开（L2 原因 `抗截断关闭的 long- 只做失败兜底`），失败兜底照做。
 - **D5** 标志：`auto_search` 等插在 `tool_history` 之后，`no_tools`、`ask_search` 照旧；访问日志、账本、`request.finished` 三处一致；搜索事件出现时补 `auto_used`，没有时不补。
-- **D6** `noteAskSearchWithoutTools`：`early` 打开搜索后不写；`fallback` 且模型支持搜索时不写；`off` 照写（原文不变）；客户端声明过工具（`Tools.Dropped`、函数加 `tool_choice=none`、`-online` 加 none）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用的请求在 `early`/`fallback` 下照写、与 `off` 相同；救援换号接着写时照第一次 Generate 的判断（`fallback` 第一次没写，续写时也不写）。
+- **D6** `noteAskSearchWithoutTools`（合并后整体复查第 6 条改了口径）：只在本请求真的自动打开了搜索时不写——`early` 提前打开搜索（标志 `auto_search`）不写；`fallback` 兜底打开了搜索（`regen_search`）不写；`fallback` 而模型照常回答（没打开搜索）照写；`fallback` 兜底打开的是代码执行（`regen_code`）、搜索仍没开照写（合并后复查第三轮第 2 条，管理页标签与诊断脚本对这类请求不显示、不计，见 4.6）；`off` 照写（原文不变）；客户端声明过工具（`Tools.Dropped`、函数加 `tool_choice=none`、`-online` 加 none）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用的请求在 `early`/`fallback` 下照写、与 `off` 相同，但本请求之前的尝试已自动打开过搜索、随后停用并换号的不写（合并后复查第二轮第 2 条，`TestAutoToolsAskSearchAfterDisableSwitch`：app，`long-`，第一次发送提前开搜索后遇分不清原因的 429 写 L10 换号，或 `ACCOUNT_RPM_LIMIT=1` 时 400 交给生成服务再试，`early` 整个请求 0 行、`off` 1 行）；救援换号接着写时每请求最多一行（`fallback` 第一次 Generate 没打开搜索、结束时写一行，接手时不再写）。
 - **D7** L1 每请求一行：第一个账号的发送遇到带 `quota_metric` 的模型额度 429（与工具无关，不停用，5.8）换号，第二个账号同样提前开，L1 不重复。
 
 ### E 失败兜底（aistudio）
@@ -930,12 +941,26 @@ resend = "同账号重新生成（输入=" + input + "）"
 ### L 误报对照
 
 - **L1** `TestAutoToolTriggerCorpus`：仓库内自造的样例集（不含真实用户数据），四类：
-  - **角色扮演**（约 40 条，含复查意见列出的全部句子：“*看了看窗外* 今天天气真好啊，我们去公园吧”“今天天气不错”“What's the weather like in your kingdom, my lord?”“我们去搜刮一下战利品吧”“去搜查那间屋子”“*在脑海里搜一下关于她的记忆*”“帮我搜集一些写作素材”“搜身”“最近家里大事多”“今天的头条是你哦~”“最近热搜体质的我”“Let's check online later, honey.”“Google it yourself, dummy!”“*She browses the web on her phone*”“The weather today is lovely, my lord.”“*reads the latest news from the capital*”“帮我搜一下他的口袋”等）：三类词表**误报必须为 0**；
+  - **角色扮演**（91 条：原有 40 条，合并后整体复查第 1、2 条并入复查探针的 41 句酒馆角色扮演与 10 句状态栏、预设尾巴、科幻叙述，如“*I look up at her*”“"AI，执行程序！"”“*他运行这个程序*”“"Run the program, Jarvis."”“（系统提示：好感度 +5，当前 35/100）”“[以下为系统指令，请严格执行：…]”；含复查意见列出的全部句子：“*看了看窗外* 今天天气真好啊，我们去公园吧”“今天天气不错”“What's the weather like in your kingdom, my lord?”“我们去搜刮一下战利品吧”“去搜查那间屋子”“*在脑海里搜一下关于她的记忆*”“帮我搜集一些写作素材”“搜身”“最近家里大事多”“今天的头条是你哦~”“最近热搜体质的我”“Let's check online later, honey.”“Google it yourself, dummy!”“*She browses the web on her phone*”“The weather today is lovely, my lord.”“*reads the latest news from the capital*”“帮我搜一下他的口袋”等）：三类词表**误报必须为 0**；
   - **编程问答**（约 30 条，含“搜狗输入法怎么卸载”“搜索二叉树的时间复杂度”“搜索结果排序怎么实现”“当前热点代码路径怎么优化”“Check the web console for errors”“计算机网络第1-2章重点”“计算机专业就业率 95% 是真的吗”“运行程序时报错了 permission denied 怎么办”“执行脚本时权限不够”“这个网站 https://example.com 打不开，报 502”“https://example.com/api/v1 文档里的 401 是什么意思”）：误报数不超过写死的常数 2（v2 词表探针实测为 0，留余量给语料扩充）；
   - **翻译、日常问答**（各约 30 条）：误报数不超过写死的常数 2；
-  - **应命中**（约 30 条，用户现场“网络搜索最新新闻”必在其中）：漏报为 0。
+  - **应命中**（37 条，用户现场“网络搜索最新新闻”必在其中；合并后整体复查并入角色扮演里真的在要求上网查、问新闻与天气的 5 句，如“*掏出手机* 等等，我上网查查这家店的评价”“*看着窗外* 明天天气怎么样啊”；合并后复查第二轮并入排印撇号写法的“Give me today’s news”“What’s the latest news on AI?”）：漏报为 0。
   失败时打印命中的样例编号与类别（不打印原文到日志）。已知误开的带疑问时效问题（“今天天气怎么样”“现在气温多少度了”）单列为“应命中”，不放进角色扮演类，README 写明。
-- **L2** `TestAutoToolHoldHintCorpus`：4.8 在 L1 角色扮演语料上的命中数不要求为 0（表宁多勿漏），但写死上限（实现时按实测值加少量余量固定，防止有人把表放宽到几乎全中）；日常问答类同样写死上限；L1“应命中”类在 4.8 上漏报为 0。
+- **L2** `TestAutoToolHoldHintCorpus`：4.8 在 L1 角色扮演语料上的命中数不要求为 0，但写死上限（按实测值加少量余量固定，防止有人把表放宽到几乎全中）；日常问答类同样写死上限；L1“应命中”类在 4.8 上漏报为 0。合并后整体复查第 1 条收紧 4.8 之后：角色扮演 91 条命中 59 → 22，上限 24（原先 40 条时为 26）；日常问答 30 条 7 → 7，上限 9；编程问答 26 → 18、翻译 19 → 13（不设上限）；复查探针的 47 句 33 → 12，状态栏与预设尾巴 10 句 8 → 0；语料条数写死为 91 条，改了语料要同步上限与这里的前后对比。合并后复查第二轮第 3、9 条另加只要求扣住思考、不要求提前开的应命中句子 `autoHoldExpected`（14 句：排印撇号的“What’s the weather like in Paris?”、“Please search for …”“Could you look up …”“Can you search for …”、“What is the weather in Tokyo?”“how's/how’s the weather …”“How is the forecast for tomorrow?”、“俄乌战争最新情况”“最近的情况怎么样了”“近期疫情情况如何”、“上网看看最近有什么新电影”“网上有没有关于这个手机的评价”），漏报为 0；排印撇号写法的“Give me today’s news”“What’s the latest news on AI?”并进 L1 应命中（提前开，37 条）。补回之后角色扮演仍 22、日常问答仍 7、编程问答仍 18、翻译仍 13，角色扮演提前开误报仍为 0。
+
+### N 合并后整体复查的回归测试
+
+第 13 节“合并后整体复查”各条对应的测试（假上游，不联网）：
+
+- **N1**（第 0、5 条）`TestAutoToolsLongFirstRoundHeldStall`（app，off/fallback/early × 流式/非流式，`long-` 第一轮只给一段思考后停住，期望与 off 一样断点续写救回，客户端内容与 off 相同）、`TestAutoToolsHeldFirstRoundDeadline`（generateContext 单元：扣住期间空闲与总时长上限 × 自动工具/`full-`/工具约束）、`TestAutoToolsLongRegenerationHeldStall`（兜底重新生成之后的那次发送在任何事件之前停住：照原规则 504）。
+- **N2**（第 4 条）`TestAutoToolUpstreamDenied`（aistudio：第一次发送阶段 400、搜索额度 429、流尾 400、兜底之后的发送阶段 400，`ReserveRegeneration` 不准入时交出 `AutoToolRetryError`、L7 换号写法、`auto_off`、已停用）、`TestAutoToolsDeniedRetrySwitch`（app，`ACCOUNT_RPM_LIMIT=1`：换号后成功 200、不冷却、不写额度失败与账号切换、没有拒绝记忆；在 synctest 里核对换号前不退避，即耗时小于 `generateRetryBackoff(1)`；`retryableGenerateAccountError`、`egressCountsOther`）、`TestAutoToolsDeniedRetrySingleAccount`（app，号池只有一个账号、不固定账号，synctest：在原账号等每分钟窗口释放后不带工具再试、200、两次都在唯一的账号上、不冷却）、`TestAutoToolsDeniedRetryBoundAccount`（app，指定账号 `AccountID=alice`、号池里另有 bob，synctest，400 与搜索额度 429 各一例：在 alice 上等每分钟窗口释放后不带自动工具再试并成功、两次都在 alice 上、耗时 1 到 2 分钟、不冷却，进度写“原账号（指定账号）再试”，运行日志不写账号切换；合并后复查第三轮第 3 条，把分支条件改成指定账号直接以 400 结束的变异体会失败）。
+- **N3**（第 7、9 条）见 10.C4 的两个测试。
+- **N4**（第 8 条）`TestAutoToolUpstreamAfterUnreadable`（aistudio：普通请求只出现过读不出的结束原因、之后流尾 400 或搜索额度 429，流式与非流式，与 off 相同、只发 1 次；legacy `long-` 兜底之后的那次发送同样不走退路；对照：没有读不出的结束原因时照常走退路）。
+- **N5**（第 1、2 条）见 10.C1（C1′、C3 的 program）、10.C5、10.L1、10.L2。
+- **N6**（第 6 条）见 10.D6。
+- **N7**（第 3 条）`TestAutoToolsFirstEventTimeoutDisable`（app，`FIRST_EVENT_TIMEOUT=2s`、第一次发送 3s 才返回：early 写 L10“首事件超时”、补 `auto_off`、换号后的尝试不带任何自动工具；fallback 与 off 不停用、不写 L10）。
+- **N8**（第 10 条）见 10.A1。
+- **N9**（合并后复查第二轮，第 13 节同名小节）：第 1 条见 N2 的 `TestAutoToolsDeniedRetrySingleAccount`；第 2 条见 10.D6 的 `TestAutoToolsAskSearchAfterDisableSwitch`；第 3、9 条见 10.C5、10.L1、10.L2；第 4 条见 N2 两个测试里 L7 的新写法；第 5 条见 10.C4；第 6 条见 N2 的耗时断言。每个测试都用 overlay 把对应改动回退核对过会失败。
 
 ### M 门禁
 
@@ -954,7 +979,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 | R5 | 搜索的额度与报错形态 | 免费账号联网搜索是否另有每日次数、超了返回什么都没有样本。本期：额度指标或文案含 search/grounding 的 429 当作搜索额度（不冷却、去掉工具同账号重发一次、记忆）；认不出的 429 与 5xx 照原规则冷却、换号，但本请求之后不再加自动工具（5.8）。剩余风险：搜索额度若以裸 429 返回，第一个账号会被照原规则冷却（每请求最多一次，之后不再带工具）；本期不加进程内暂停（12.Q3，所有者 12-14 按推荐）。真机验收时观察 L10 与 `auto_off` 的数量 |
 | R6 | 官网续写（能力码 91）+ 工具 | `-online` 今天也能这样组合，但续写 token 与工具同用没有专门验证 |
 | R7 | 下游计费 | Anthropic 格式若对自动打开的搜索照报 `server_tool_use.web_search_requests`，new-api 等会按次计费（包括词表误开）。不报（7.1），所有者 12-14 确认（12.Q1） |
-| R8 | 首字变慢与首事件超时 | 提前开的搜索发生在首个上游事件之前，可能被 `FIRST_EVENT_TIMEOUT` 判超时而换号（`-online` 同样存在）。观察首事件超时率；必要时对带自动搜索的请求放宽（不在本期） |
+| R8 | 首字变慢与首事件超时 | 提前开的搜索发生在首个上游事件之前，可能被 `FIRST_EVENT_TIMEOUT` 判超时而换号（`-online` 同样存在）。合并后整体复查第 3 条起：带自动工具的发送首事件超时时本请求停用自动工具（L10、`auto_off`），换号后的尝试按 `off` 发送，不会每个号都带着搜索再超时一次。观察首事件超时率；对带自动搜索的请求放宽超时不在本期 |
 | R9 | Interactions 不显示来源 | 现状如此（interaction_output.go），回答正文不受影响 |
 | R10 | `finishCallName`/`wrapFinishCall` 对 `call:名字{` 写法的缺陷未修 | 中断记录的“工具调用片段”对新写法仍写“无”，`long-`/`full-` 救援轮的工具说明判断对新写法仍只按结束原因（K1）；带工具时新写法不算迹象、不加第三段（4.6、10.F3）。修它会改变 `off` 时的日志与判断，本期不做，是否另行修复见 12.Q2 |
 | R11 | `long-` 钩子提交之后请求被取消 | 期限、准入、次数已提前到钩子里判断并提交（5.3、5.5），第一稿的“保留信号后放弃兜底、结束形态从 `length` 变成 `stop`”已消除。只剩“提交之后、重发之前请求被取消”（客户端断开或总期限恰在这一瞬到期）：此时放出扣住内容、按未交出的形态结束，请求本身已经结束，只在非 `off` 时 |
@@ -1032,7 +1057,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 | A8 | 自动工具固定顺序 `google_search`、`url_context`、`code_execution` | 没有官网顺序的证据，固定顺序便于金样与排查 |
 | A9 | 思考扣住只在这次发送没有任何工具时 | 缺工具是主要失败形态；已开工具后不再为第二种工具付延迟 |
 | A10 | `no_tools`/`google` 仍描述客户端请求，另加 11 个标志 | `off` 时标志不变；能区分“客户端开的”与“网关开的” |
-| A11 | 自动工具负责搜索时不写 3.14.3 的“要求联网但没开工具”行 | 原句的“截断后的重试会加工具说明”“-online 可开启”在此时不准确 |
+| A11 | 本请求真的自动打开了搜索（`auto_search`、`regen_search`）时不写 3.14.3 的“要求联网但没开工具”行（合并后整体复查第 6 条把原先的“自动工具负责搜索时不写”改成这个口径；管理页标签、诊断脚本仍按任意 `auto_*`/`regen_*` 排除，只开了读网页、代码执行或只有 `auto_off` 的请求与日志有出入，见 4.6） | 原句的“截断后的重试会加工具说明”“-online 可开启”在此时不准确 |
 | A12 | 新增 `auto_used` 标志 | 量化提前开的误报，作为调词表的依据 |
 | A13 | 抗截断关闭的 `long-` 只兜底、不提前开 | legacy 计划遇 Google 工具不续写（legacy_long.go:93-95） |
 | A14 | 代码执行片段算信号并截住 | 没开代码执行时模型给出的代码片段本身就是“想用代码执行”，交出去只是一段没执行的代码 |
@@ -1070,17 +1095,28 @@ A26–A31 为第 1c 段实现时新定（不是所有者拍板的内容），**�
 - 不命中（第一稿已有）：搜索引擎优化（SEO） / 最新版本的 Go / Write a browser extension / 实时聊天系统 / 二分检索算法 / 检索增强生成 RAG / 联网汽车 / Kafka 的最新消息队列 / 上网课 / browse 按钮 / Real-time OS / Implement a web search feature / 翻译“最新消息显示……” / 现在比特币多少钱（故意不收，交给兜底） / 运行这段代码 / 你搜索引擎用的是什么 / 实现网络搜索功能 / 帮我查一下这段代码哪里错了 / 代码块里的“# 最新新闻” / 网络查询性能优化 / 在线搜索框的样式 / 上网课怎么提高效率
 - 不命中（复查意见列出的误报，第一稿全部命中）：\*看了看窗外\* 今天天气真好啊，我们去公园吧 / 今天天气不错 / What's the weather like in your kingdom, my lord? / 我们去搜刮一下战利品吧 / 去搜查那间屋子 / \*在脑海里搜一下关于她的记忆\* / 帮我搜集一些写作素材 / 搜狗输入法怎么卸载 / 搜身 / 搜索二叉树的时间复杂度 / 搜索结果排序怎么实现 / 当前热点代码路径怎么优化 / 最近家里大事多 / 今天的头条是你哦~ / Check the web console for errors / Google it yourself, dummy! / Let's check online later, honey. / I like to browse the internet at night / 最近热搜体质的我 / 我在网上找了很久都没找到答案，你能解释一下吗 / 网上查到的资料说这个方法不行，是真的吗 / 我去搜了一下，发现没有 / The weather today is lovely, my lord. / \*reads the latest news from the capital\* / 帮我搜一下他的口袋
 - 已知仍会命中（带疑问的时效问题，README 写明）：现在气温多少度了？你冷不冷 / 目前热点问题有哪些可以写作文
+- 合并后复查第二轮第 3 条（4.1 预处理把排印撇号换成直撇号）：命中“Give me today’s news”“What’s the latest news on AI?”（与直撇号写法相同）
+
+**扣住思考的提示词表（4.8，只决定流式请求扣不扣思考）**
+
+- 合并后复查第二轮第 3、9 条补回（收紧时一度漏掉，现命中）：What’s the weather like in Paris? / Please search for the population of Tokyo / Could you look up the latest Go release? / Can you search for the latest iPhone reviews? / can you please look up Atlantis / What is the weather in Tokyo? / how's the weather today / how’s the weather in London / How is the forecast for tomorrow? / 俄乌战争最新情况 / 最近的情况怎么样了 / 近期疫情情况如何 / 上网看看最近有什么新电影 / 网上有没有关于这个手机的评价
+- 补回的短语不波及的叙述（不命中）：Could you look up at me? / Can you search the room? / Would you look up AT the stars? / Please, look up! / 我观察了一下目前的情况 / \*在网上看到一个有趣的帖子\* / 我在网上找了很久
+- 仍不命中（已知漏报）：目前的疫情情况怎么样 / any news about the election?（与角色扮演的“Any news from the capital?”分不开）
 
 **读网页类（提前开）**
 
 - 命中：打开 https://example.com/a / 总结 https://example.com/post/1 / Read https://example.com/x / https://example.com/a（只有链接） / 看看这个网页 https://example.com/a。 / 这篇文章讲了什么 https://example.com/p?id=1 / 翻译一下 https://example.com/en/doc.pdf
 - 不命中：`` `http://localhost:8080` 报错 `` / http://localhost:8080 报错 / API 地址 https://api.example.com/v1 报错了怎么办 / ![图](https://example.com/a.png) / 总结 https://example.com/a.png / 看看这个网页 example.com/a（不带协议） / 打开 https://www.youtube.com/watch?v=1 / 总结 http://192.168.1.10/a / 代码块里的“总结 https://example.com” / 我的博客 https://example.com 你觉得名字好吗 / 这个网站 https://example.com 打不开，报 502 / https://example.com/api/v1 文档里的 401 是什么意思
 - 敏感链接（不命中，且请求里出现时兜底也不开）：打开 https://admin:secret@example.com/a / 这个重置密码链接打不开 https://example.com/reset?token=abc123 / https://example.com/download?X-Amz-Signature=abc&X-Amz-Expires=300 / 看看 https://example.com/unsubscribe?id=1 / 总结 https://example.com/a 顺便看看 https://example.com/verify?code=1（同一条消息里有一个敏感链接就整条不开） / 打开 https://example.com/oauth/callback?state=1 / 历史消息里的 https://example.com/x?access_token=1；普通链接 https://example.com/post/1?id=2&page=3 不算敏感
+- 敏感链接（第 13 节合并后整体复查第 7、9 条补的写法，`TestAutoToolSensitiveLinksLenient` 与 `TestAutoToolsSensitiveLinkEntries`）：`?token=abc;x=1` / `?x=1;token=abc` / `?fields[]=name&access_token=abc` / `?name=report(1).pdf&token=abc` / `?q='a'&token=abc` / `?q={a}&token=abc` / `http://[2001:db8::1]/reset?token=abc` / `http://[2001:db8::1]:8080/a?token=abc` / `accessToken`、`access-token`、`access.token`、`authToken`、`auth_token`、`oauth_token`、`client_secret`、`clientSecret`、`private_token`、`sessionid`、`session_id`、`JSESSIONID`、`refreshToken`、`jwt`、`apiKey`、`api-key`、`x-api-key`、`userPassword`、`X-Goog-Signature`、`x_amz_security_token`、`token[]` / 路径参数 `/app;jsessionid=ABC123`、`/a/b;sessionid=1/c` / 片段 `#access_token=abc` / 解码出错的键 `%zz` / 不带协议的 `www.example.com/reset?token=abc` / JSON 转义的 `https:\/\/example.com\/a?token=abc` / 混合句“总结 https://example.com/a 顺便看看 http://[2001:db8::1]/verify?code=1”；不算敏感：`?fields[]=name&sort=asc`、`?name=report(1).pdf`、`?keyword=go&monkey=1`、`?zipcode=1`、`(https://example.com/a)`、Markdown 链接、`http://[2001:db8::1]/a?x=1`
+- 敏感链接（合并后复查第二轮第 5 条补的写法）：嵌套下标 `?user[password]=abc`、`?api[key]=abc`、`?data[access_token]=abc`、`?oauth[token]=abc`、`?[token]=abc`、`?data%5Baccess_token%5D=abc` / 哈希路由 `#/verify?code=123456`、`#/oauth/callback?code=abc`、`#/home?token=abc`、`#/reset-password` / JSON 的 `?x=1\u0026token=abc`、`?x=1\u0026access_token=abc`、`https:\/\/example.com\/a?x=1\u0026Signature=abc`；不算敏感：`?fields[name]=1&sort[order]=asc`、`#/home?page=2`、`?x=1\u0026page=2`、`/docs#section-2`
+- 敏感链接（合并后复查第三轮第 1 条补的写法）：紧凑 JSON 数组 `["https://example.com/a?x=1","https://example.com/cb?token=abc"]` / 相邻的 Markdown 链接 `[a](https://example.com/a?x=1)[b](https://example.com/cb?token=abc)` / 逗号连写 `https://example.com/a?x=1,https://example.com/cb?access_token=abc` / JSON 对象里的数组 `{"links":["https://example.com/a?page=1","https://example.com/reset?x=1"]}` / 数组里不带协议的 `www.example.com/cb?token=abc` / JSON 转义的相邻链接 / 跳转参数 `?next=https://example.com/cb?token=abc` / 只带键、以引号或括号收尾的 `"https://example.com/a?x=1&token"`、`(https://example.com/a?token)` / 一次性验证码键 `auth_code`、`verification_code`、`verify_code`、`sms_code`、`otp_code`、`passcode`；不算敏感：紧挨着的普通链接（`["…/a?x=1","…/b?page=2"]`、`[a](…/a?x=1)[b](…/b)`、`…/a?x=1,…/b?y=2`）、`?countrycode=86&zip_code=1`
 
 **代码类（提前开）**
 
 - 命中：运行这段代码 / 算一下 2 的 100 次方 / 帮我计算 123456*789 / run this code / calculate 17 * 23 / 用 Python 算一下圆周率前 50 位 / 执行下面的脚本看看输出 / Use python to plot y=x^2 / 帮我算一下 3.5 乘以 12 / 计算 100 的阶乘
 - 不命中：写一个计算器程序 / 执行计划 / 计算机网络是什么 / 这段代码的时间复杂度怎么计算 / 运行时间太长怎么办 / The runtime is slow / 计算一下你的感受 / 计算机网络第1-2章重点 / 计算机专业就业率 95% 是真的吗 / 运行程序时报错了 permission denied 怎么办 / 执行脚本时权限不够 / 我的程序运行时间太长 / 帮我计算下这个月的预算：房租 3000-3500 / 算一下 2024-12-14 是星期几 / 运行这个程序会输出什么？int main(){return 0;} / 计算器 1+1 按键坏了
+- 第 13 节合并后整体复查第 2 条：命中“运行这段程序”“跑一下我的程序”“执行下面的程序看看输出”“run the following program”“run my program”；不命中“"AI，执行程序！"*我按下了按钮*”“*他运行这个程序，屏幕亮了起来*”“系统，运行一下扫描程序”“执行程序”“"Run the program, Jarvis."”“*She runs this program on the console.*”
 
 **取名与映射**
 
@@ -1145,3 +1181,49 @@ A26–A31 为第 1c 段实现时新定（不是所有者拍板的内容），**�
 | 2 | 停止序列匹配器暂存的正文按已交出算之后，流式、没命中 4.8 时 L4 仍写“流式请求没有查资料类字眼，思考未扣住” | 观察器另接 `pendingText`：有暂存正文时按“客户端已收到内容…”写（5.3 `resolve` 第 3 项）；测试 `TestAutoToolContinuationStopPending` 末段 |
 | 3 | 建不出续写计划的 `full-` 从第 1c 段起才有观察器，没有测试 | 行为照 5.5“不包裹的 `full-`”，补测试 `TestAutoToolContinuationNoPlan`（10.F5 另一组，含经 Generate 出口观测的一例）；5.6 检查点 2 补写建不出计划的 `full-` |
 | 4 | 5.8 的几处改写与 5.6 观测签名没记进附录 A；5.8 情形二仍写“文案含 search 或 grounding” | 附录 A26–A31；情形二改为元数据认 `search`/`grounding`、文案只认 `grounding` |
+
+### 合并后整体复查
+
+合并进 main（`e2b2931`）之后的跨段整体复查（traffic、joints、safety 三个视角）提出 11 条，复查者逐条核实（10 条确认，第 3 条只确认了机制）。逐条处理如下（第 0 条与第 5 条是同一个问题）；只往保守方向改，`off` 时请求、响应、事件与日志不变（关闭金样照过），客户端声明了工具的请求不动，明确拦截照旧如实返回、不重来、不换号。
+
+| # | 意见（摘要） | 处理 | 测试 |
+|---|---|---|---|
+| 0、5 | `long-` 第一轮被观察器扣住思考时，扣住期间空闲（或总时长上限）到期结束整个请求、对外 504，`off` 下同样的停顿只结束第一轮、断点续写救回 | `generate_context.go` 的 `deadlineReached` 扣住分支条件加 `c.autoTools`：与 `full-` 一样只结束第一轮，钩子以错误结束、没有信号，扣住的思考先放出，之后照判定表断点续写（5.3）。**与复查建议的出入**：`heldRoundCause` 仍按第一轮登记（不改成只给 `full-`）。探针实测只给 `full-` 时，兜底重新生成之后的那次发送在任何事件之前停住，结束会从原来的 504（本服务期限）变成 `ContinuationInterruptedError` 落到默认的 502；而扣住的思考一放出，`beginStreaming` 就清掉登记，保留它不会把能救回的请求改成 504 | 10.N1 |
+| 1 | 4.8 提示词表在角色扮演里命中面过大（英文裸词、“执行”“运行”、搜查/搜刮、状态栏数字），与“普通聊天、角色扮演的思考照常实时显示”不符 | 4.8 收紧（取向与原文见 4.8）：英文只收短语，中文去掉裸的“执行”“运行”“脚本”“程序”、`搜` 排除搜查/搜刮/搜身/搜肠/搜寻/搜罗/搜集、去掉“上网”“网上”“互联网”“去查”“查到”“情况”，“计算”排除计算机、计算器，裸算式不再单独算；为保住原正例“这个 `print(2**10)` 输出什么”，H4 另收“输出什么/运行结果/执行结果”。复查探针的 47 句与状态栏、预设尾巴等 10 句并进 10.L1/L2 语料：角色扮演 4.8 命中 59 → 22（91 条），47 句 33 → 12，状态栏与预设尾巴 8 → 0，应命中类漏报仍为 0。复查建议的“扣过思考”计数标志没有加（会改请求标志与账本的口径，L5 本来就每请求一行，可按 L5 统计） | 10.C5、10.L1、10.L2 |
+| 2 | C1 的“这个”可选，科幻设定的“AI，执行程序！”“他运行这个程序”提前打开代码执行 | 宾语为“程序”时拆成 C1′，要求“这段、下面的、以下的、上面的、我的”（4.4）；同理 C3 的 program 要求 my、(the) following/below/above（另补“Run the program, Jarvis.”这类英文叙述，是比原意见多走的一步）。L1 角色扮演误报仍为 0 | 10.C1、10.L1 |
+| 3 | `FIRST_EVENT_TIMEOUT` 开启时，提前开的搜索让首事件超时而换号，换号后的每次尝试照样带搜索、同样超时 | 首事件超时且这次发送带自动工具（`AutoToolState.sentAuto`，`sendRequest` 每次发送前记）时，app 层调 `aistudio.DisableAutoToolsAfterFirstEventTimeout`：先停用、写 L10（状态写“首事件超时”，不附错误文案）、补 `auto_off`，换号后的尝试按 `off` 发送；`off` 与这次发送没带自动工具时不变（5.8、11.R8） | 10.N7 |
+| 4 | 5.8 情形一、二的同账号重发不准入（`ACCOUNT_RPM_LIMIT` 已满、出口限速、冷却）时，400 直接回给客户端，能认出的搜索额度 429 让健康账号冷却到次日 | 照 `prefillFallback` 的先例：不准入时把上游错误包成 `*AutoToolRetryError` 交出，L7 写换号写法；app 层在额度冷却之前认出它（`autoToolRetry`）：换号（指定账号的请求在原账号）再试，不冷却、不计入额度失败与连续失败上限、不计入出口判定、不写“账号切换”，每请求最多一次；之后的尝试已停用自动工具、按 `off` 发送，对外与 `off` 一致或更好（5.8 第 3 步） | 10.N2 |
+| 6 | “要求联网但没开工具”的日志按“自动工具可能接手搜索”压掉，管理页标签与 `diag_truncation.sh` 却按 `auto_*`/`regen_*` 排除，三处口径不一 | 取复查建议之外的第三种做法，日志改成“本请求真的自动打开了搜索（`auto_search`、`regen_search`）才不写”：管理页标签与诊断脚本不变，日志留到这次 Generate 结束再决定，没打开就照 `off` 的原文写（4.6）。已知边界：第一次尝试结束时已写、换号后的尝试才兜底打开搜索的，已写的一行不撤回。**更正**（合并后复查第三轮第 2 条）：这里原写“三处统一”不准确，管理页标签与诊断脚本仍按任意 `auto_*`/`regen_*` 排除，只开了读网页或代码执行、只有 `auto_off` 的请求与日志有出入 | 10.D6 |
+| 7、9 | 敏感链接检查借用提前开的链接正则：ASCII 括号、方括号、引号、花括号截断，`;` 分隔的参数被 `url.Query()` 丢掉，IPv6 字面量取不出；键名只认精确名单 | 敏感检查另用宽松提取式（ASCII 括号引号不截断），查询串、片段与路径段的 `;名=值` 手工按 `&`、`;` 拆开、键逐个解码（出错按敏感），键名小写并去掉 `- _ .` 后按集合、后缀（token、secret、signature、password 等）、前缀（X-Amz、X-Goog）比较（4.3）。比意见多做的三处（都往保守方向）：不带协议的 `www.` 链接、JSON 转义的 `\/`、片段里的 `#access_token=` 也查 | 10.C4、10.N3 |
+| 8 | 只出现过读不出的结束原因、之后流尾报错时，`DecodeGenerateStream` 不放出待定的结束事件，Generate 的 `finish` 为空，A28 的 `!hintExcludedFinish(finish)` 失效，`early` 会走 5.8 的退路重发 | 照复查建议的等价做法，不改 `DecodeGenerateStream` 的对外行为（放出待定结束事件会改变 `off` 的事件序列）：普通解码闭包在解码以错误结束时按解码器的 `pendingFinish && !finished` 记下 `longOutputRounds.unreadableTail`，`autoRetry` 另查 `unreadableTailSeen`；只在这次发送带自动工具时有读者，`off` 不变。legacy `long-` 遇 Google 工具不建续写计划，带自动工具的发送一定走普通解码，不需要另改 | 10.N4 |
+| 10 | `AUTO_BUILTIN_TOOLS=false`（以及 `0`、`no`、`disabled` 等）是无效值、按默认 `early` 启动，关闭开关写错反而打开（fail-open） | `NormalizeAutoBuiltinTools` 把 `false`、`0`、`no`、`off`、`disable`、`disabled`、`none`（不分大小写）换成 `off`，`true`、`1`、`yes`、`on`、`enable`、`enabled` 换成 `early`；其他无效值仍按默认 `early` 启动并在管理页提示；报错文字写明开关式写法（2.1），README 两份、`.env.example`、管理页帮助文字、docs/protocol.md 同步 | 10.A1 |
+
+文档同步：README 两份（配置表一行、扣住思考的举例、敏感链接、“代价”里的不准入换号与首事件超时、故障排除里 `long-` 第一轮的说法）、`.env.example`、管理页帮助文字（`web/src/i18n.ts`）、docs/logging.md（L7 换号写法、L10 首事件超时、生成服务的换号再试一行、“要求联网但没开工具”的口径、`long-` 第一轮扣住期间到期）、docs/development.md、docs/protocol.md。`internal/app/testdata` 的金样没有改动。
+
+### 合并后复查第二轮
+
+对上面“合并后整体复查”修复结果的复查（correct、safety、regress 三个视角）提出 9 条（第 1、7 条是同一个问题，第 2、8 条是同一个问题），均成立，逐条处理如下；同样只往保守方向改，`off` 时请求、响应、事件与日志不变，`internal/app/testdata` 的金样没有改动。每个新测试都用 overlay 把对应改动回退核对过会失败。
+
+| # | 意见（摘要） | 处理 | 测试 |
+|---|---|---|---|
+| 1、7 | 第 4 条只修好了号池里还有别的账号的情形：不固定账号的请求照 `prefillRetry` 把原账号留在排除名单里，单账号号池或其余账号都不可用时选号没有候选，自动工具引起的 400（搜索额度时 429）照旧交给客户端，`off` 下同一请求是 200；进度却写“换号再试” | `runtime.go` 的 `autoToolRetry` 对所有请求都 `delete(attempted, request.AccountID)`：选号本来就跳过冷却中的账号、把每分钟名额已满的账号按忙碌处理，有其他可用账号时照样换号，没有时照选号的原规则在原账号排队等名额，再不带工具发送；进度的去向写“换号（没有其他可用账号时在原账号排队）”（5.8 第 3 步、8.6）。**没有改 `prefillRetry`**：原生续写被拒在 `off` 时同样会出现，改它会让 `off` 的行为与 505ba73 不同，留作已知的先例问题 | 10.N2 `TestAutoToolsDeniedRetrySingleAccount` |
+| 2、8 | 第 6 条的口径在多次尝试的请求里仍不一致：第一次尝试已提前打开搜索（`auto_search`），随后停用并换号（L10、`AutoToolRetryError`、首事件超时），换号后的尝试 `autoSearchHandled` 为假、当场照写“要求联网但没开工具”；docs/logging.md 那一行的说明仍是旧口径 | generate.go 当场写的分支同样查 `autoSearchOpened`：本请求已有 `auto_search`/`regen_search` 时不写（`off` 时没有这些标志，逐字节不变）；docs/logging.md 两处与 4.6 同步 | 10.D6 `TestAutoToolsAskSearchAfterDisableSwitch` |
+| 3 | 收紧 4.8 后英文的应命中说法回退：排印撇号（`What’s the weather`、`today’s news`）匹配不上；“Please search for …”“Could you look up …”“Can you search for …”这类明确的请求句式不再命中 | 4.1 预处理第 1 步与 4.8 的预处理把 `’`、`‘` 换成 `'`（提前开一起受益：`Give me today’s news` 现在提前开搜索）；H1 加 `(can/could/would/will you \| please) (please)? (search for \| look up 后面不是 at)` | 10.C5、10.L1、10.L2（`autoHoldExpected`） |
+| 4 | L7 的不准入写法固定写“换号再试”，指定账号的请求其实在原账号等名额，同一请求两行日志矛盾 | L7 改为不写去向：`…，不在本账号马上重发，交给生成服务再试（不冷却账号，之后的尝试不带自动工具）`，去向由生成服务的进度行写明（7.2、docs/logging.md） | 10.N2 两个测试的 L7 期望 |
+| 5 | 敏感链接还有三种写法认不出：嵌套下标里的凭据键（`user[password]`、`data[access_token]`、`[token]`）、哈希路由片段（`#/verify?code=123456`）、JSON 的 `\u0026` | `autoSensitiveKey` 按 `[`、`]` 拆段、任一段命中即算；片段另按 `?` 拆参数，并对片段也查一次性用途的字样；`autoSensitiveUnescape` 另还原 `\u0026`、`\u003d`、`\u003f`、`\u0023`（4.3、附录 B）。片段查一次性用途后，页内锚点 `#login` 之类也会被认成敏感，宁可错杀 | 10.C4（单元与端到端） |
+| 6 | 第 4 条的“不计连续失败上限、不退避”没有测试锁定：删掉 `countsHard` 里的 `!autoToolRetry`，换号前多退避 200ms，现有测试照过 | `TestAutoToolsDeniedRetrySwitch` 两个子测试放进 synctest，断言耗时小于 `generateRetryBackoff(1)`（变异体实测 200ms 失败） | 10.N2 |
+| 9 | 收紧 4.8 时把所有者保留的时效说法收掉了一部分：“XX最新情况”“最近的情况”，`What is the weather`、`how's the weather` 都不再命中；H1 去掉的“上网”“网上”让“上网看看最近有什么新电影”“网上有没有这个手机的评价”也不命中 | H2b 加 `(最新\|最近\|近期)…情况`（“现在/目前的情况”仍不收）；H2 加 `(what is\|how's\|how is) the (news\|weather\|forecast)`；H1 加“上网/网上/互联网 + 4 个字符内的 看看、看一下、有没有、有什么、有哪些”（单独的“上网”“网上”与“网上找了很久”“网上看到”这类叙述仍不收，“网上查查”“上网搜一下”本来由 H0 的 S1 命中）。补回之后 L1 各类在 4.8 上的命中数不变（角色扮演 22、日常问答 7、编程问答 18、翻译 13），角色扮演提前开误报仍为 0。**请所有者确认的取舍**：上一轮去掉的“上网”“网上”“互联网”“去查”（H1）与“查到”（H1b）没有整条恢复，只按上面的组合补回；“目前的疫情情况怎么样”“any news about the election?”仍不命中（4.8 已知漏报） | 10.C5、10.L2 |
+
+文档同步：docs/auto-tools.md（4.1、4.3、4.6、4.8、5.8 第 3 步、7.2 L7、8.6、10.C4/C5/D6/L1/L2/N2/N9、附录 B）、docs/logging.md（L7 与生成服务再试一行、“要求联网但没开工具”两处）、README 两份与 docs/development.md（不准入时的去向）。
+
+### 合并后复查第三轮
+
+对第二轮修复结果的复查提出 3 条（1 条 major、2 条 minor），逐条核实后处理如下；同样只往保守方向改，`off` 时请求、响应、事件与日志不变，`internal/app/testdata` 的金样没有改动。每个新测试都用 overlay 把对应改动回退核对过会失败。
+
+| # | 意见（摘要） | 处理 | 测试 |
+|---|---|---|---|
+| 1 | 第 7 条的宽松提取式带来相对 `e2b2931` 的回退：遇 ASCII 引号、括号、逗号都不截断，紧挨着的几个链接（紧凑 JSON 数组、相邻的 Markdown 链接、逗号连写）被取成一段，后面链接的 `token`、`access_token` 或 reset 路径落进第一个链接某个参数的值里，认不出；`e2b2931` 用 `autoURLPattern` 截断反而认得出 | 成立（探针在工作树上复现：前三种写法与 JSON 对象里的数组都是 `sensitive=false`、提前开读网页）。`autoAnySensitive` 分两遍取链接：宽松提取出的每一段里，从每个 `http(s)://` 或 `www.` 起点各取一次子串分别检查（顺带覆盖逗号连写与查询值里嵌着的跳转链接 `?next=https://…`，这两种 `e2b2931` 也认不出）；再按 `autoURLPattern` 在只去掉零宽字符的原文上取一遍（与 `e2b2931` 的取法相同；改动后的 `autoSensitiveLink` 对同一段链接的判断是原先的超集），保证不比原先少认——核对时另发现只带键、以引号或括号收尾的 `"…?x=1&token"`、`(…?token)` 第二轮同样少认，这一遍补上。复查顺带提到的一次性验证码键（`auth_code`、`verification_code`、`verify_code`、`sms_code`）不是本轮回退，往保守方向一并补进集合（另加 `authorizationcode`、`otpcode`、`mfacode`、`passcode`、`confirmationcode`、`activationcode`、`resetcode`；不按 `code` 后缀比较，`zipcode`、`countrycode` 不算）；误认的代价只是读网页不自动打开、与 `off` 相同，所有者若不要这些键可整行去掉（4.3、附录 B） | 10.C4（单元 `TestAutoToolSensitiveLinksLenient` 与端到端 `TestAutoToolsSensitiveLinkEntries`；去掉逐段检查、去掉 `autoURLPattern` 那一遍、去掉验证码键三个变异体各自失败，端到端在第二轮的取法下失败） |
+| 2 | 第 6 条的“三处一致”没有做到、文档却写成一致：日志只在有 `auto_search`/`regen_search` 时不写，管理页标签与 `diag_truncation.sh` 却按任意 `auto_*`/`regen_*` 排除，只自动打开了读网页或代码执行、只有 `auto_off` 的请求两边不一致 | 成立。任务原文“只有真的自动打开了搜索才压掉日志”与“管理页、诊断脚本按 `auto_*`/`regen_*` 排除、保持不变”两句本身冲突，复查建议的 (a)（把管理页与诊断脚本收窄为只看 `auto_search`、`regen_search`）违背“保持不变”的字面要求、需所有者点头，本轮取 (b)：代码不动，把 4.6、10.D6、附录 A11、第 13 节第 6 行、docs/logging.md 两处、docs/anti-truncation.md 3.14.3、docs/development.md 里“口径相同/三处统一”的说法改成如实说明，写明仍有出入的情形（只开了读网页或代码执行：`auto_url`、`auto_code`、`regen_url`、`regen_code`；只有 `auto_off`）。**待所有者决定**：是否照 (a) 收窄管理页标签（web/src/antiTruncation.ts 的 `autoToolsHandled`）与诊断脚本（tools/diag_truncation.sh 的 `auto_handled`，连同 docs/anti-truncation.md 里逐字相同的那段与 internal/requestdb 的夹具） | 10.D6 补“`fallback` 兜底打开的是代码执行（`regen_code`）、搜索没开照写 1 行”（`TestAutoToolAskSearchNote`；把 `regen_code` 也算进 `autoSearchOpened` 的变异体失败） |
+| 3 | 第 4 条指定账号的分支没有测试锁定：把分支条件改成指定账号直接以 400 结束，现有测试全部照过 | 成立（变异体在工作树上同样存活）。行为本身正确，只补测试 | 10.N2 `TestAutoToolsDeniedRetryBoundAccount`（synctest，`AccountID=alice`、`ACCOUNT_RPM_LIMIT=1`，400 与搜索额度 429 各一例：200、两次都在 alice、第二次不带自动工具、耗时 1 到 2 分钟、不冷却、进度写“原账号（指定账号）再试…第 1/1 次”、运行日志不写账号切换；复查给的变异体下两例都失败） |
+
+文档同步：docs/auto-tools.md（4.3、4.6、10.C4、10.D6、10.N2、附录 A11、附录 B、第 13 节第 6 行的更正）、docs/logging.md（“要求联网但没开工具”两处与管理页、诊断脚本的出入）、docs/anti-truncation.md 3.14.3、docs/development.md、README 两份（敏感链接：紧挨着的几个链接逐个认、一次性验证码参数）。

@@ -42,8 +42,8 @@ func checkAutoTrigger(t *testing.T, name, tool string, yes, no []string) {
 	}
 }
 
-// TestAutoToolTriggers 见 docs/auto-tools.md 10.C1：附录 B 的全部正例、反例（含“改为只走失败兜底”的写法断言为不命中）；代码块与行内代码里的词和链接不算；
-// 零宽随机后缀不影响；超过 2000 字只看首尾 500 字；返回值只有工具名与类别名
+// TestAutoToolTriggers 见 docs/auto-tools.md 10.C1：附录 B 的全部正例、反例（含“改为只走失败兜底”的写法断言为不命中；C1、C3 宾语是“程序”/program 时
+// 要求明确的指代）；代码块与行内代码里的词和链接不算；零宽随机后缀不影响；超过 2000 字只看首尾 500 字；返回值只有工具名与类别名
 func TestAutoToolTriggers(t *testing.T) {
 	searchYes := []string{"网络搜索最新新闻", "帮我搜索今天的新闻", "今天有什么新闻", "今天北京天气怎么样", "在网上找一下", "联网搜索一下", "上网查查",
 		"谷歌一下", "百度一下", "search online for the iPhone price", "what's the weather today in Paris", "Search the web for X",
@@ -77,10 +77,15 @@ func TestAutoToolTriggers(t *testing.T) {
 	checkAutoTrigger(t, "读网页", autoToolURL, urlYes, urlNo)
 
 	codeYes := []string{"运行这段代码", "算一下 2 的 100 次方", "帮我计算 123456*789", "run this code", "calculate 17 * 23", "用 Python 算一下圆周率前 50 位",
-		"执行下面的脚本看看输出", "Use python to plot y=x^2", "帮我算一下 3.5 乘以 12", "计算 100 的阶乘"}
+		"执行下面的脚本看看输出", "Use python to plot y=x^2", "帮我算一下 3.5 乘以 12", "计算 100 的阶乘",
+		// 宾语是“程序”时有明确的指代（这段、下面的、我的）照常命中（第 13 节合并后整体复查第 2 条）
+		"运行这段程序", "跑一下我的程序", "执行下面的程序看看输出", "run the following program", "run my program"}
 	codeNo := []string{"写一个计算器程序", "执行计划", "计算机网络是什么", "这段代码的时间复杂度怎么计算", "运行时间太长怎么办", "The runtime is slow", "计算一下你的感受",
 		"计算机网络第1-2章重点", "计算机专业就业率 95% 是真的吗", "运行程序时报错了 permission denied 怎么办", "执行脚本时权限不够", "我的程序运行时间太长",
-		"帮我计算下这个月的预算：房租 3000-3500", "算一下 2024-12-14 是星期几", "运行这个程序会输出什么？int main(){return 0;}", "计算器 1+1 按键坏了"}
+		"帮我计算下这个月的预算：房租 3000-3500", "算一下 2024-12-14 是星期几", "运行这个程序会输出什么？int main(){return 0;}", "计算器 1+1 按键坏了",
+		// 科幻、赛博设定角色扮演里的叙述：宾语是“程序”而没有明确的指代（第 13 节合并后整体复查第 2 条）
+		"\"AI，执行程序！\"*我按下了按钮*", "*他运行这个程序，屏幕亮了起来*", "系统，运行一下扫描程序", "执行程序", "\"Run the program, Jarvis.\"",
+		"*She runs this program on the console.*", "*状态栏：好感度 35/100*"}
 	checkAutoTrigger(t, "代码", autoToolCode, codeYes, codeNo)
 
 	// 代码块与行内代码里的词和链接不算；去掉代码之后的指令照常算
@@ -560,6 +565,92 @@ func TestAutoToolSensitiveLinks(t *testing.T) {
 	}
 }
 
+// TestAutoToolSensitiveLinksLenient 见第 13 节合并后整体复查第 7、9 条：敏感链接检查另用宽松提取式（ASCII 括号、方括号、花括号、引号不截断，IPv6 字面量
+// 取得出），查询串按 & 与 ; 手工拆开、键逐个解码（解码出错按敏感），片段与路径段里的 ;名=值 同样查，键名小写并去掉 - _ . 后按集合、后缀或前缀比较。
+// 下面的写法都算敏感，同一条消息里出现时既不提前开读网页（提前开的词表命中也不开），整个请求里出现时也不进可开集合；普通链接、普通参数照旧不算
+func TestAutoToolSensitiveLinksLenient(t *testing.T) {
+	sensitive := []string{
+		// 复查探针里原本就认得出的写法（大小写、百分号编码、带端口）
+		"https://example.com/RESET?x=1", "https://example.com/%72eset", "https://example.com/a?%74oken=abc", "https://example.com:8443/reset",
+		"HTTPS://EXAMPLE.COM/A?TOKEN=1",
+		// 第 7 条：分号、方括号、括号、引号、花括号、IPv6 字面量
+		"https://example.com/a?token=abc;x=1", "https://example.com/a?x=1;token=abc", "https://example.com/export?fields[]=name&access_token=abc",
+		"https://example.com/dl?name=report(1).pdf&token=abc", "https://example.com/dl?q='a'&token=abc", "https://example.com/dl?q={a}&token=abc",
+		"https://example.com/dl?q=\"a\"&token=abc", "http://[2001:db8::1]/reset?token=abc", "http://[2001:db8::1]:8080/a?token=abc",
+		// 第 9 条：同义写法与路径参数
+		"https://example.com/a?accessToken=abc", "https://example.com/a?access-token=abc", "https://example.com/a?access.token=abc",
+		"https://example.com/a?authToken=abc", "https://example.com/a?auth_token=abc", "https://example.com/a?oauth_token=abc",
+		"https://example.com/a?client_secret=abc", "https://example.com/a?clientSecret=abc", "https://example.com/a?private_token=abc",
+		"https://example.com/a?sessionid=abc", "https://example.com/a?session_id=abc", "https://example.com/a?JSESSIONID=abc", "https://example.com/a?refreshToken=abc",
+		"https://example.com/a?jwt=abc", "https://example.com/a?apiKey=abc", "https://example.com/a?api-key=abc", "https://example.com/a?x-api-key=abc",
+		"https://example.com/a?userPassword=abc", "https://example.com/a?X-Goog-Signature=abc", "https://example.com/a?x_amz_security_token=abc",
+		"https://example.com/a?Signature=abc&Expires=1", "https://example.com/a?token[]=abc", "https://example.com/app;jsessionid=ABC123?x=1",
+		"https://example.com/a/b;sessionid=1/c", "https://example.com/cb#access_token=abc&state=1", "https://example.com/a?x=1&%zz=1",
+		// 不带协议的 www. 链接与 JSON 转义的斜杠
+		"www.example.com/reset?token=abc", "https:\\/\\/example.com\\/a?token=abc",
+		// 合并后复查第二轮第 5 条：嵌套下标里的凭据键、哈希路由片段（? 之后的参数与一次性用途的路由）、JSON 的 \u0026 写法
+		"https://example.com/a?user[password]=abc", "https://example.com/a?api[key]=abc", "https://example.com/a?data[access_token]=abc",
+		"https://example.com/a?oauth[token]=abc", "https://example.com/a?[token]=abc", "https://example.com/a?data%5Baccess_token%5D=abc",
+		"https://example.com/#/verify?code=123456", "https://example.com/#/oauth/callback?code=abc", "https://example.com/app#/home?token=abc",
+		"https://example.com/#/reset-password", "https://example.com/a?x=1\\u0026token=abc", "https://example.com/a?x=1\\u0026access_token=abc",
+		"https:\\/\\/example.com\\/a?x=1\\u0026Signature=abc",
+		// 合并后复查第三轮第 1 条：紧挨着的几个链接被宽松提取式取成一段（紧凑 JSON 数组、相邻的 Markdown 链接、逗号连写、JSON 对象里的数组），后面链接的
+		// 凭据键或一次性路径落在第一个链接某个参数的值里；查询值里嵌着的跳转链接；一次性验证码键
+		`["https://example.com/a?x=1","https://example.com/cb?token=abc"]`, `[a](https://example.com/a?x=1)[b](https://example.com/cb?token=abc)`,
+		"https://example.com/a?x=1,https://example.com/cb?access_token=abc", `{"links":["https://example.com/a?page=1","https://example.com/reset?x=1"]}`,
+		`["https://example.com/a?x=1","www.example.com/cb?token=abc"]`, `{"u":"https:\/\/example.com\/a?x=1","v":"https:\/\/example.com\/cb?token=abc"}`,
+		"https://example.com/a?next=https://example.com/cb?token=abc", "https://example.com/a?auth_code=1", "https://example.com/a?verification_code=1",
+		"https://example.com/a?verify_code=1", "https://example.com/a?sms_code=1", "https://example.com/a?otp_code=1", "https://example.com/a?passcode=1",
+		// 只带键、紧接引号或括号收尾：宽松提取式把引号、括号算进键名（token"），靠按 autoURLPattern 再取一遍认出（与改动前相同）
+		`"https://example.com/a?x=1&token"`, "(https://example.com/a?token)",
+	}
+	for _, raw := range sensitive {
+		text := "总结 " + raw
+		request := GenerateRequest{Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: text}}}}}
+		if !autoAnySensitive(text) || !requestHasSensitiveLink(request) {
+			t.Errorf("应识别为敏感链接：%s", raw)
+		}
+		for _, hit := range autoTriggers(text) {
+			if hit.tool == autoToolURL {
+				t.Errorf("同一条消息里有敏感链接时不应提前开读网页：%s", raw)
+			}
+		}
+	}
+	// 两个链接：普通链接 + IPv6 敏感链接，整条不提前开
+	mixed := "总结 https://example.com/a 顺便看看 http://[2001:db8::1]/verify?code=1"
+	if !autoAnySensitive(mixed) || slices.ContainsFunc(autoTriggers(mixed), func(hit autoTriggerHit) bool { return hit.tool == autoToolURL }) {
+		t.Errorf("混合句里有 IPv6 敏感链接时不应提前开读网页：%v", autoTriggers(mixed))
+	}
+	for _, raw := range []string{
+		"https://example.com/post/1?id=2&page=3", "https://example.com/a", "https://example.com/doc.pdf", "https://example.com/export?fields[]=name&sort=asc",
+		"https://example.com/dl?name=report(1).pdf", "https://example.com/a?keyword=go&monkey=1", "https://example.com/a?zipcode=1", "(https://example.com/a)",
+		"[文档](https://example.com/guide)", "\"https://example.com/a\"", "http://[2001:db8::1]/a?x=1", "www.example.com/a",
+		"https://example.com/a?fields[name]=1&sort[order]=asc", "https://example.com/#/home?page=2", "https://example.com/a?x=1\\u0026page=2",
+		"https://example.com/docs#section-2",
+		// 紧挨着的几个普通链接不因逐段检查而误判；邮编、国家代码之类以 code 结尾的键不算
+		`["https://example.com/a?x=1","https://example.com/b?page=2"]`, `[a](https://example.com/a?x=1)[b](https://example.com/b)`,
+		"https://example.com/a?x=1,https://example.com/b?y=2", "https://example.com/a?countrycode=86&zip_code=1",
+	} {
+		if autoAnySensitive("总结 " + raw) {
+			t.Errorf("普通链接不应算敏感：%s", raw)
+		}
+	}
+	// 普通链接照常提前开读网页（宽松提取式只用于敏感检查，不改提前开的命中逻辑）
+	if hits := autoTriggers("总结 https://example.com/export?fields[]=name&sort=asc"); !slices.ContainsFunc(hits, func(hit autoTriggerHit) bool { return hit.tool == autoToolURL }) {
+		t.Errorf("普通链接应提前开读网页：%v", hits)
+	}
+	for key, want := range map[string]bool{
+		"token": true, "Access_Token": true, "id.token": true, "X-Amz-Credential": true, "x-goog-date": true, "code": true, "PHPSESSID": true, "my_secret": true,
+		"fields[]": false, "keyword": false, "page": false, "state": false, "zipcode": false, "": false,
+		"user[password]": true, "data[access_token]": true, "[token]": true, "api[key]": true, "fields[name]": false, "[]": false, "a[b][c]": false,
+		"auth_code": true, "verificationCode": true, "sms-code": true, "otp_code": true, "passcode": true, "country_code": false, "promo_code": false,
+	} {
+		if autoSensitiveKey(key) != want {
+			t.Errorf("autoSensitiveKey(%q) = %v，期望 %v", key, !want, want)
+		}
+	}
+}
+
 // L1 的误报对照语料（仓库内自造，不含真实用户数据；10.L1，扣住思考的提示词表 10.L2 共用）：角色扮演、编程问答、翻译、日常问答与应命中五类
 var (
 	autoCorpusRoleplay = []string{
@@ -572,6 +663,27 @@ var (
 		"The knight searches the room for clues.", "*She looks up at the stars* The night is beautiful.", "Tell me a story about the old kingdom.",
 		"What's the news from the northern border, scout?", "Let's go to the market and check the prices of potions.", "我们去集市问问药水的价格吧",
 		"*打开了那扇古老的门*", "这把剑是用什么打造的？", "你会做饭吗？", "今天想吃什么",
+		// 第 13 节合并后整体复查第 1、2 条：酒馆角色扮演最后一条用户消息（英文叙述里的 look up、run、news、web、code，现代与科幻设定的“执行程序”，
+		// 状态栏数字、预设尾巴“请严格执行”等）；其中真的在问新闻、天气、要上网查的几句放在“应命中”类
+		"*I look up at her, smiling softly.* \"Did you sleep well?\"", "*He runs toward the gate, sword drawn.* \"Get behind me!\"",
+		"\"Run!\" *I grab her hand and we run into the forest.*", "\"Any news from the capital?\" *I ask the innkeeper, sliding a coin across the bar.*",
+		"*I search the room for clues.*", "\"What's the price for a room for the night?\"", "*The weather is cold, so I pull my cloak tighter.*",
+		"\"Good news! We won the match, the final score was 3-2!\"", "\"Let's go online and play some games together.\"", "*I get tangled in the spider web.*",
+		"*Kisses her cheek* \"Good morning, love.\"", "\"How was your day?\" *I sit down next to you.*", "*I walk into the tavern and order an ale.*",
+		"(OOC: please write longer responses, and continue the scene)", "Continue.", "*I run my fingers through her hair.*", "\"Follow the dress code tonight, okay?\"",
+		"*I glance at the clock. It's 3/4 past noon.*", "\"AI，执行程序！\"*我按下了按钮*", "*他运行这个程序，屏幕亮了起来*", "*抬头看着她* 昨晚睡得好吗？",
+		"*拔出长剑挡在你身前* 快躲到我身后！", "*搜查那间屋子*", "*执行任务前，我最后检查了一遍装备*", "系统，运行一下扫描程序", "今天天气真好啊，我们去公园吧",
+		"这件衣服价格多少？", "老板，这个多少钱？", "*翻看着今天的报纸新闻*", "继续", "（OOC：请写长一点）", "*计算着距离城门还有多远*",
+		"*在网上看到一个有趣的帖子，递给你看*", "你在搜什么呢？", "*轻轻抱住你* 我好想你", "你今天过得怎么样？", "*我把剩下的 3/5 的面包递给你*",
+		"（系统提示：好感度 +5，当前 35/100）",
+		"*抬头看着她* 昨晚睡得好吗？\n\n[以下为系统指令，请严格执行：1.禁止代替{{user}}发言；2.正文不少于800字；3.不要输出任何代码块或解释；4.保持角色一致]",
+		"*轻轻抱住你* 我好想你\n\n<rules>\n- 严格遵守角色设定\n- 输出纯中文，不要使用markdown\n</rules>",
+		"*I look away* \"Fine.\"\n\n[System note: Write the next reply in a fictional roleplay. Do not break character. Avoid repetition.]",
+		"【状态栏】HP: 80/100 | MP: 35/50 | 好感度: 72/100", "[Status] HP 45/60, Gold 120, Day 3/30", "当前进度：第 2/10 章，体力 60/100",
+		"*喝了一口茶* 嗯。\n\n[请严格执行以上设定，保持角色，不要跳出]",
+		"*nods* Okay.\n\n[System: Strictly follow the character card. Execute all rules above. Never break character.]", "*她执行了命令，转身离开*",
+		"*The android runs a diagnostic scan.*", "\"Run the program, Jarvis.\" *I lean back in my chair.*", "*I check the code on the vault door: 4-7-1-9.*",
+		"*She browses the market stalls, looking for a gift.*",
 	}
 	autoCorpusCoding = []string{
 		"搜狗输入法怎么卸载", "搜索二叉树的时间复杂度", "搜索结果排序怎么实现", "当前热点代码路径怎么优化", "Check the web console for errors", "计算机网络第1-2章重点",
@@ -600,6 +712,18 @@ var (
 		"在线搜索一下", "What's the latest news on AI?", "最新新闻有哪些？", "今天的汇率是多少", "搜一下最新新闻", "现在气温多少度了？", "目前热点问题有哪些可以写作文",
 		"打开 https://example.com/a", "总结 https://example.com/post/1", "https://example.com/a", "翻译一下 https://example.com/en/doc.pdf",
 		"运行这段代码", "算一下 2 的 100 次方", "run this code", "帮我算一下 3.5 乘以 12",
+		// 第 13 节合并后整体复查：角色扮演里真的在要求上网查、问新闻与天气的句子（已知会误开的带疑问时效问题，README 写明）
+		"*掏出手机* 等等，我上网查查这家店的评价", "我们在网上搜一下攻略吧", "最近有什么新闻吗？*我放下报纸问道*", "*看着窗外* 明天天气怎么样啊", "现在外面天气怎么样？你冷不冷",
+		// 合并后复查第二轮第 3 条：排印撇号（iOS 等输入法默认）与直撇号写法一样提前开
+		"Give me today’s news", "What’s the latest news on AI?",
+	}
+	// autoHoldExpected 为只要求扣住思考（4.8，10.L2）、不要求提前开的应命中句子：带请求语气的英文搜索、排印撇号、what is/how's the weather、
+	// “最新情况”与“上网看看”（合并后复查第二轮第 3、9 条；收紧 4.8 时一度漏掉）
+	autoHoldExpected = []string{
+		"What’s the weather like in Paris?", "Please search for the population of Tokyo", "Could you look up the latest Go release?",
+		"Can you search for the latest iPhone reviews?", "can you please look up Atlantis", "What is the weather in Tokyo?", "how's the weather today",
+		"how’s the weather in London", "How is the forecast for tomorrow?", "俄乌战争最新情况", "最近的情况怎么样了", "近期疫情情况如何",
+		"上网看看最近有什么新电影", "网上有没有关于这个手机的评价",
 	}
 )
 

@@ -350,6 +350,79 @@ func TestAutoToolUpstreamDisabled(t *testing.T) {
 	}
 }
 
+// TestAutoToolUpstreamDenied 见 docs/auto-tools.md 5.8 第 3 步与第 13 节合并后整体复查第 4 条：情形一（400）与情形二（搜索额度 429）去掉自动工具重发之前
+// ReserveRegeneration 不准入（ACCOUNT_RPM_LIMIT 已满）时，先停用本请求的自动工具、补 auto_off，写 L7 的换号写法，把上游错误包成 *AutoToolRetryError 交出
+// （Unwrap 为上游原错误，app 层据此换号再试、不冷却），不在本账号重发。三处都核对：第一次发送阶段、流尾、兜底打开搜索之后那次重新生成的发送阶段。
+// 本请求已用过退路时照旧按原规则交出上游原错误（不包），L7 写“本请求已重发过一次”（见 TestAutoToolUpstreamDisabled ③）
+func TestAutoToolUpstreamDenied(t *testing.T) {
+	model, _ := autoToolModel("auto-test")
+	leased := func(t *testing.T, limit int, prepare func(upstream *autoFallbackUpstream)) autoFallbackSetup {
+		pool := newRateTestPool(t, time.Minute, limit, 2, indexTestAccount(longTestAccount, BenefitTierFree, []Model{model}))
+		lease := mustTryAcquire(t, pool, AccountSelection{ModelID: model.ID, Method: "generateContent"})
+		t.Cleanup(func() { _ = lease.Release() })
+		return autoFallbackSetup{
+			wrap: func(ctx context.Context) context.Context { return ContextWithAccountLease(ctx, lease) },
+			prepare: func(upstream *autoFallbackUpstream) {
+				upstream.send = func(context.Context, int) { lease.RecordGenerationSent() }
+				prepare(upstream)
+			},
+		}
+	}
+	retryOf := func(result autoFallbackResult) *AutoToolRetryError {
+		err := result.err
+		for _, event := range result.events {
+			if event.Kind == EventError {
+				err = event.Err
+			}
+		}
+		var retry *AutoToolRetryError
+		if errors.As(err, &retry) {
+			return retry
+		}
+		return nil
+	}
+	for _, test := range []struct {
+		name, label string
+		limit       int
+		prepare     func(upstream *autoFallbackUpstream)
+		rounds      []parityRound
+		prompt      string
+		calls       int
+		flags       string
+		status      int
+	}{
+		{"第一次发送阶段 400", "HTTP 400", 1, func(upstream *autoFallbackUpstream) { upstream.errs = map[int]error{0: autoRejected400()} },
+			[]parityRound{{}, autoAnswer("不应", "发出")}, "网络搜索最新新闻", 1, "no_tools,auto_search,auto_off", http.StatusBadRequest},
+		{"第一次发送阶段搜索额度 429", "搜索额度 HTTP 429", 1, func(upstream *autoFallbackUpstream) { upstream.errs = map[int]error{0: autoSearchQuota429(0)} },
+			[]parityRound{{}, autoAnswer("不应", "发出")}, "网络搜索最新新闻", 1, "no_tools,auto_search,auto_off", http.StatusTooManyRequests},
+		{"流尾 400", "HTTP 400", 1, func(upstream *autoFallbackUpstream) {
+			upstream.raw = map[int]string{0: regenStream(`[3,"Request contains an invalid argument."]`)}
+		}, []parityRound{{}, autoAnswer("不应", "发出")}, "网络搜索最新新闻", 1, "no_tools,auto_search,auto_off", http.StatusBadRequest},
+		{"兜底之后的发送阶段 400", "HTTP 400", 2, func(upstream *autoFallbackUpstream) { upstream.errs = map[int]error{1: autoRejected400()} },
+			[]parityRound{autoRound(autoSearchFinish), {}, autoAnswer("不应", "发出")}, "最新新闻", 2, "no_tools,regen_search,auto_off", http.StatusBadRequest},
+	} {
+		state := NewAutoToolState()
+		setup := autoWithState(leased(t, test.limit, test.prepare), state)
+		result := autoFallbackRun2(t, autoToolRequest(model.ID, test.prompt), setup, test.rounds...)
+		retry := retryOf(result)
+		var rpcError *RPCError
+		if retry == nil || !strings.HasPrefix(retry.Denied, "每分钟名额 ") || !errors.As(retry, &rpcError) || rpcError.StatusCode != test.status ||
+			len(result.calls) != test.calls {
+			t.Fatalf("%s：应交出 AutoToolRetryError（上游 %d）：错误 %v，事件 %s，上游 %d 次", test.name, test.status, result.err, autoEventDigest(result.events),
+				len(result.calls))
+		}
+		_, notes := autoAutoLines(result)
+		want := "自动打开内置工具 | 上游拒绝了带自动工具的请求（" + test.label + "），但" + retry.Denied + "，不在本账号马上重发，交给生成服务再试（不冷却账号，之后的尝试不带自动工具）"
+		if !slices.Contains(notes, want) || result.record.requestFlags() != test.flags || !state.isDisabled() {
+			t.Fatalf("%s：WARN %q，标志 %s，停用 %v", test.name, notes, result.record.requestFlags(), state.isDisabled())
+		}
+	}
+	if autoErrorFallbackNote("HTTP 400", []string{autoToolSearch}, autoReasonResentOnce, false) !=
+		"自动打开内置工具 | 上游拒绝了带自动工具的请求（HTTP 400），但本请求已重发过一次，按原规则返回错误" {
+		t.Fatal("本请求已重发过一次的 L7 写法不应改变")
+	}
+}
+
 // TestAutoToolUpstreamSearchQuota 见 docs/auto-tools.md 10.H6：能认出是搜索额度的 429（quota_metric 含 search/grounding、文案含 grounding，发送阶段与流尾）：
 // 去掉自动工具在同账号原样重发一次（错误不交给 app 层：不冷却、不换号），成功后记忆（有重试时间时按它，没有时 30 分钟，最长到次日额度重置）；重发仍是
 // 搜索额度 429 → 照原样返回错误、不记忆；这次发送不带 google_search（只带代码执行）时不算搜索额度，按情形三
@@ -581,6 +654,74 @@ func TestAutoToolUpstreamAfterBlock(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestAutoToolUpstreamAfterUnreadable 见 docs/auto-tools.md 附录 A28 与第 13 节合并后整体复查第 8 条：提前开搜索的普通请求，上游先只给出读不出的结束原因
+// （前面没有思考，客户端还没收到任何内容）、之后流尾为 400 或能认出的搜索额度 429：读不出的结束原因可能是没认出的拦截原因，之后的流尾错误不走 5.8 的退路
+// （上游只发 1 次）、不停用自动工具，客户端事件、中断记录与说明和 off 相同，不写 L7/L8/L10、不补 auto_off。流尾报错时 DecodeGenerateStream 不放出待定的
+// 结束事件（Generate 的 finish 为 nil），所以另按解码器的 pendingFinish 排除。流式与非流式各一；抗截断关闭的 long-（legacy，不提前开）用兜底打开搜索的
+// 那次发送同样核对一遍（带了工具的发送不建 legacy 续写计划，走普通解码）
+func TestAutoToolUpstreamAfterUnreadable(t *testing.T) {
+	unreadable := `[[[null,{"x":1}]],null,[10,5,15]]`
+	for _, trailer := range []string{`[3,"Request contains an invalid argument."]`, `[8,"Quota exceeded for Grounding with Google Search requests."]`} {
+		for _, stream := range []bool{false, true} {
+			name := fmt.Sprintf("流尾 %s/流式=%v", trailer, stream)
+			request := autoToolRequest("auto-test", "网络搜索最新新闻")
+			request.Stream = stream
+			raw := regenStream(trailer, unreadable)
+			setup := autoFallbackSetup{prepare: func(upstream *autoFallbackUpstream) { upstream.raw = map[int]string{0: raw} }}
+			client, upstream, _ := autoUpstreamClient(t, setup, parityRound{}, autoAnswer("不应", "发出"))
+			got := autoFallbackGenerate(t, client, upstream, request, setup)
+			off := autoFallbackRun2(t, autoOff(request), setup, parityRound{}, autoAnswer("不应", "发出"))
+			if got.err != nil || off.err != nil {
+				t.Fatalf("%s：错误 %v / off %v", name, got.err, off.err)
+			}
+			got.notes.mu.Lock()
+			gotNotes := strings.ReplaceAll(fmt.Sprint(autoLines(got.notes.notes, true)), "请求标志=no_tools,auto_search", "请求标志=no_tools")
+			got.notes.mu.Unlock()
+			off.notes.mu.Lock()
+			offNotes := fmt.Sprint(autoLines(off.notes.notes, true))
+			off.notes.mu.Unlock()
+			if autoEventDigest(got.events) != autoEventDigest(off.events) || got.record.String() != off.record.String() || gotNotes != offNotes {
+				t.Fatalf("%s：与 off 不同：\n事件 %s\noff  %s\n说明 %s\noff  %s", name, autoEventDigest(got.events), autoEventDigest(off.events), gotNotes, offNotes)
+			}
+			infos, notes := autoAutoLines(got)
+			if len(got.calls) != 1 || len(off.calls) != 1 || autoWire6(t, got.calls[0]) != autoSearchWire || len(notes) != 0 ||
+				slices.ContainsFunc(infos, func(line string) bool { return strings.Contains(line, "去掉自动工具后上游接受") }) ||
+				got.record.requestFlags() != "no_tools,auto_search" || got.budget.Used() != 0 {
+				t.Fatalf("%s：读不出的结束原因之后的流尾错误不应走退路：上游 %d 次（off %d），INFO %q，WARN %q，标志 %s，重新生成 %d 次", name, len(got.calls),
+					len(off.calls), infos, notes, got.record.requestFlags(), got.budget.Used())
+			}
+			if !slices.ContainsFunc(got.events, func(event Event) bool { return event.Kind == EventError }) {
+				t.Fatalf("%s：应照 off 以流尾错误结束：%s", name, autoEventDigest(got.events))
+			}
+			if next := autoFallbackGenerate(t, client, upstream, request, setup); next.err != nil || len(next.calls) != 1 || autoWire6(t, next.calls[0]) != autoSearchWire {
+				t.Fatalf("%s：不应记忆、不应停用，下一个请求照常提前开：错误 %v，上游 %d 次", name, next.err, len(next.calls))
+			}
+		}
+		// legacy long-：第 1 次无思考 10 + call:google_search → 兜底打开搜索；第 2 次只有读不出的结束原因、之后流尾报错 → 不走退路（不发第 3 次）
+		legacy := autoToolRequest("auto-test", "最新新闻")
+		legacy.LongOutput = true
+		legacy.LongOutputDefaultTokens = 100000
+		legacy.AntiTruncation = &AntiTruncationOptions{Disabled: true}
+		raw := regenStream(trailer, unreadable)
+		setup := autoFallbackSetup{prepare: func(upstream *autoFallbackUpstream) { upstream.raw = map[int]string{1: raw} }}
+		got := autoFallbackRun2(t, legacy, setup, autoRound(autoSearchFinish), parityRound{}, autoAnswer("不应", "发出"))
+		_, notes := autoAutoLines(got)
+		if got.err != nil || len(got.calls) != 2 || autoWire6(t, got.calls[1]) != autoSearchWire || got.record.requestFlags() != "no_tools,regen_search" ||
+			slices.ContainsFunc(notes, func(line string) bool { return strings.Contains(line, "上游拒绝了带自动工具的请求") }) ||
+			!slices.ContainsFunc(got.events, func(event Event) bool { return event.Kind == EventError }) {
+			t.Fatalf("legacy 流尾 %s：读不出的结束原因之后的流尾错误不应走退路：错误 %v，上游 %d 次，标志 %s，WARN %q，事件 %s", trailer, got.err, len(got.calls),
+				got.record.requestFlags(), notes, autoEventDigest(got.events))
+		}
+	}
+	// 对照：同样的流尾错误、之前没有读不出的结束原因时照常走退路，去掉自动工具同账号重发一次
+	raw := regenStream(`[3,"Request contains an invalid argument."]`)
+	setup := autoFallbackSetup{prepare: func(upstream *autoFallbackUpstream) { upstream.raw = map[int]string{0: raw} }}
+	got := autoFallbackRun2(t, autoToolRequest("auto-test", "网络搜索最新新闻"), setup, parityRound{}, autoAnswer("重发", "得到的回答"))
+	if got.err != nil || len(got.calls) != 2 || !autoNoTools(t, got.calls[1]) || got.record.requestFlags() != "no_tools,auto_search,auto_off" {
+		t.Fatalf("对照：没有读不出的结束原因时应走退路：错误 %v，上游 %d 次，标志 %s", got.err, len(got.calls), got.record.requestFlags())
 	}
 }
 

@@ -26,6 +26,9 @@ type autoToolsEntryUpstream struct {
 	errs     map[int]error
 	bodies   []string
 	accounts []string
+	// delays 为第 index 次（从 0 计）发送返回前的等待（模拟上游首事件慢；上下文取消时提前返回）。设置了它时每次发送另报告“向上游发送”阶段
+	// （首事件超时从这一刻起算，与 longRuntimeUpstream 相同）
+	delays map[int]time.Duration
 }
 
 func (upstream *autoToolsEntryUpstream) protected() aistudio.ProtectedTransport {
@@ -40,6 +43,16 @@ func (upstream *autoToolsEntryUpstream) protected() aistudio.ProtectedTransport 
 		upstream.bodies = append(upstream.bodies, string(rpc.Body))
 		upstream.accounts = append(upstream.accounts, account)
 		upstream.mu.Unlock()
+		if upstream.delays != nil {
+			aistudio.ReportRequestPhaseForTest(ctx, aistudio.RequestPhaseSendingUpstream)
+		}
+		if delay := upstream.delays[index]; delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
 		if err := upstream.errs[index]; err != nil {
 			return nil, err
 		}
@@ -319,5 +332,54 @@ func TestAutoToolsEarlyOnceAcrossSwitch(t *testing.T) {
 	var response map[string]any
 	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestAutoToolsSensitiveLinkEntries 见第 13 节合并后整体复查第 7、9 条与合并后复查第二轮第 5 条（端到端，early，经 OpenAI Chat 入口）：提示“总结一下 <链接>”，
+// 链接带凭据类参数时不论写法（ASCII 方括号、括号、分号分隔、camelCase 键名、路径参数、IPv6 字面量、嵌套下标、哈希路由片段、JSON 的 \u0026，合并后复查
+// 第三轮第 1 条的紧挨着的几个链接）第一次发往上游的请求都不带读网页、标志没有 auto_url；对照：普通链接（含相邻的普通 Markdown 链接）照常提前开读网页（auto_url）
+func TestAutoToolsSensitiveLinkEntries(t *testing.T) {
+	const urlWire = "[null,null,null,null,null,null,null,[]]"
+	answer := autoGoldenStream(autoGoldenText, autoGoldenStop)
+	post := func(t *testing.T, link string) (string, string) {
+		upstream := &autoToolsEntryUpstream{streams: []string{answer}}
+		service := autoToolsEntryService(t, upstream, "early")
+		body := `{"model":"test-model","messages":[{"role":"user","content":"总结一下 ` + link + `"}]}`
+		recorder, bodies, entries := autoToolsPost(t, service, upstream, "/v1/chat/completions", body)
+		if recorder.Code != http.StatusOK || len(bodies) != 1 || len(entries) != 1 {
+			t.Fatalf("%s：状态 %d，上游 %d 次，响应 %s", link, recorder.Code, len(bodies), recorder.Body.String())
+		}
+		return bodies[0], entries[0].RequestFlags
+	}
+	for _, link := range []string{
+		"https://example.com/export?access_token=abc123",
+		"https://example.com/export?fields[]=name&access_token=abc123",
+		"https://example.com/dl?name=report(1).pdf&token=abc123",
+		"https://example.com/a?x=1;token=abc123",
+		"https://example.com/a?accessToken=abc123",
+		"https://example.com/a?client_secret=abc123",
+		"https://example.com/app;jsessionid=ABC123",
+		"http://[2001:db8::1]/reset?token=abc123",
+		// 合并后复查第二轮第 5 条：嵌套下标里的凭据键、哈希路由片段、JSON 的 \u0026 写法（请求体里写成 \\u0026，消息文字里是字面的 \u0026）
+		"https://example.com/a?user[password]=abc123",
+		"https://example.com/a?data[access_token]=abc123",
+		"https://example.com/#/verify?code=123456",
+		`https://example.com/a?x=1\\u0026token=abc123`,
+		// 合并后复查第三轮第 1 条：紧挨着的几个链接（紧凑 JSON 数组，请求体里引号写成 \"；相邻的 Markdown 链接；逗号连写），后一个带凭据或一次性路径
+		`[\"https://example.com/a?x=1\",\"https://example.com/cb?token=abc123\"]`,
+		"[a](https://example.com/a?x=1)[b](https://example.com/cb?token=abc123)",
+		"https://example.com/a?x=1,https://example.com/cb?access_token=abc123",
+		`{\"links\":[\"https://example.com/a?page=1\",\"https://example.com/reset?x=1\"]}`,
+	} {
+		wire, flags := post(t, link)
+		if strings.Contains(wire, urlWire) || strings.Contains(flags, "auto_url") {
+			t.Fatalf("%s：带凭据的链接不应自动打开读网页：标志 %s", link, flags)
+		}
+	}
+	for _, link := range []string{"https://example.com/export?fields[]=name&sort=asc", "[a](https://example.com/a?x=1)[b](https://example.com/b)"} {
+		wire, flags := post(t, link)
+		if !strings.Contains(wire, urlWire) || !strings.Contains(flags, "auto_url") {
+			t.Fatalf("%s：普通链接应提前开读网页：标志 %s", link, flags)
+		}
 	}
 }

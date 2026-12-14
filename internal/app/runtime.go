@@ -5809,6 +5809,8 @@ func (service *trackedService) generateForModel(
 	}
 	// prefillRetries：本请求因原生续写被拒、本账号又不能马上重发（*aistudio.PrefillRetryError）而再试的次数，见 prefillRetryLimit
 	prefillRetries := 0
+	// autoToolRetries：本请求因上游拒绝了带自动工具的请求、本账号又不能马上去掉工具重发（*aistudio.AutoToolRetryError）而再试的次数，见 autoToolRetryLimit
+	autoToolRetries := 0
 	// hardFailures：既没有让账号进入冷却、也不是 Worker 重建或改走 Build 的失败次数（5xx、404、超时、带文件的 403 等；
 	// 单模型 403 写入冷却后同样计入，但不退避；没等到同账号关闭失败的 Worker 就换号时同样计入，已经等过，不再退避）。
 	// 这类失败往往与请求本身有关，换号次数不再随账号数增长，并在两次之间退避。租约账号在发出前已进入冷却（ErrAccountCoolingDown，
@@ -6839,6 +6841,11 @@ func (service *trackedService) generateForModel(
 			service.requests.logRequestProgress(request.ID, accountLabel, "WARN", fmt.Sprintf(
 				"上游首事件超时 | 超时=%s | 模型=%s | %s", firstEvent.timeout, modelID, activity.logFields(time.Now()),
 			))
+			// 自动打开内置工具（docs/auto-tools.md 11.R8）：这次发送带着自动工具（提前开的搜索可能让首事件变晚）时先停用本请求的自动工具，写 L10、补 auto_off，
+			// 换号后的尝试按 off 发送；off、这次发送没带自动工具时什么都不做
+			if request.AutoTools != nil {
+				aistudio.DisableAutoToolsAfterFirstEventTimeout(attemptCtx)
+			}
 		}
 		// 停止首事件超时计时之后、转发首事件之前切到首事件后（期限延长到总时长上限）。首事件与首事件前期限到期（或请求取消）
 		// 同时发生时期限已经结束了请求：这个事件不转发（还没有向客户端输出任何内容），按请求结束的错误处理（到期对外 504，取消 499/503），
@@ -7142,6 +7149,33 @@ func (service *trackedService) generateForModel(
 					prefillRetryErr.Denied, where, prefillRetries, prefillRetryLimit))
 			}
 		}
+		// autoToolRetry：带自动工具的发送被上游以 400 或能认出是搜索额度的 429 拒绝（docs/auto-tools.md 5.8 情形一、二），本请求已停用自动工具，本账号却
+		// 不能马上去掉工具重发（已冷却、每分钟名额已满或出口限速，见 aistudio.AutoToolRetryError）。错误由本服务加的工具引起，与账号、出口都无关：照
+		// prefillRetry 不冷却（下面的额度冷却跳过，搜索额度 429 不让健康账号冷却、不计入额度失败）、不计连续失败上限、不退避、不计入出口判定、不占换号次数
+		// （只受每请求换号硬上限约束）。原账号一律留在候选里（与 prefillRetry 不同，不固定账号的请求也不排除它；docs/auto-tools.md 第 13 节合并后复查第二轮第 1 条）：
+		// 选号本来就跳过冷却中的账号、把每分钟名额已满的账号按忙碌处理，号池里有其他可用账号时换号；单账号号池或其余账号都不可用时照选号的原规则在原账号
+		// 排队等名额，再不带工具发送，不把自动工具引起的 400/429 交给客户端。指定账号的请求在原账号再试；之后的尝试不带自动工具（与 off 相同）。每个请求最多
+		// autoToolRetryLimit 次（停用之后不会再出现）
+		var autoToolRetryErr *aistudio.AutoToolRetryError
+		autoToolRetry := generated && requestCtx.Err() == nil && errors.As(attemptErr, &autoToolRetryErr)
+		if autoToolRetry {
+			autoToolRetries++
+			if autoToolRetries > autoToolRetryLimit {
+				autoToolRetry, retryable = false, false
+			} else {
+				retryable = true
+				maxAttempts++
+				delete(attempted, request.AccountID)
+				where := "换号（没有其他可用账号时在原账号排队）"
+				if !(unbound || fileBound) {
+					where = "原账号（指定账号）"
+				}
+				trace.Note("自动打开内置工具：上游拒绝了带自动工具的请求，本账号不能马上去掉工具重发，" + where + "再试，之后的尝试不带自动工具")
+				service.requests.logRequestProgress(request.ID, accountLabel, "INFO", fmt.Sprintf(
+					"自动打开内置工具：上游拒绝了带自动工具的请求，本账号不能马上去掉工具重发（%s），%s再试，之后的尝试不带自动工具 | 第 %d/%d 次",
+					autoToolRetryErr.Denied, where, autoToolRetries, autoToolRetryLimit))
+			}
+		}
 		if !inputTokenLimitError(err) && !(buildDisabled && buildOnly) {
 			inputLimitErr = nil
 		}
@@ -7215,7 +7249,12 @@ func (service *trackedService) generateForModel(
 		// quotaSameAccount 为额度冷却后不换号、在同账号另一通道再试（进度写“同账号换通道重试”）；
 		// bare 为生成本身返回的裸限流（已由 applyQuotaCooldown 交给出口判定器，见 rate_limit_guard.go）
 		quotaFailure, quotaKind, quotaSameAccount, bare := false, "", false, false
-		if cooldown, ok, stateErr := service.applyQuotaCooldown(lease, accountLabel, modelID, attemptErr, "", attemptScope, !resumeOutput, generated); ok {
+		// 上游拒绝了带自动工具的请求、换号再试（autoToolRetry）：不按里面的 429 写额度冷却（与账号额度无关）
+		cooldownErr := attemptErr
+		if autoToolRetry {
+			cooldownErr = nil
+		}
+		if cooldown, ok, stateErr := service.applyQuotaCooldown(lease, accountLabel, modelID, cooldownErr, "", attemptScope, !resumeOutput, generated); ok {
 			cooled = true
 			now := time.Now()
 			bare = cooldown.Escalate && generated
@@ -7406,7 +7445,7 @@ func (service *trackedService) generateForModel(
 		// countsHard：这次失败换号时计入连续失败上限（hardFailures，见下文）。没等到关闭就换号时 recoverWorker 一定为 false，
 		// 是否计入只看这几项
 		countsHard := (!cooled || modelForbidden) && !switchedToBuild && !inputLimitRetry && !quotaFailure && !buildDisabled && !driveMissing &&
-			!prefillRetry && !imageDenied
+			!prefillRetry && !autoToolRetry && !imageDenied
 		// 最近一次额度失败所在类别超过它的换号上限：不再换号（租约照常由下面的 recoverWorkerOnce 释放），随后按额度不足结束
 		exhaustReason, exhausted := quota.exhaustedReason()
 		quotaExhausted := quotaFailure && exhausted
@@ -7596,6 +7635,10 @@ func (service *trackedService) generateForModel(
 		}
 		if prefillRetry {
 			// 续写被拒后再试的进度上面已写；与账号无关，运行日志不写账号切换
+			continue
+		}
+		if autoToolRetry {
+			// 上游拒绝了带自动工具的请求、换号再试的进度上面已写；与账号无关，运行日志不写账号切换
 			continue
 		}
 		if imageDenied {
@@ -8107,6 +8150,9 @@ func waitRetryBackoff(ctx context.Context, failures int) error {
 // prefillRetryLimit 为每个请求因原生续写被拒、本账号不能马上重发而再试的上限（Playground 与 Build 两个通道各一次）
 const prefillRetryLimit = 2
 
+// autoToolRetryLimit 为每个请求因上游拒绝了带自动工具的请求、本账号不能马上去掉工具重发而再试的上限（本请求随即停用自动工具，之后不会再出现）
+const autoToolRetryLimit = 1
+
 // attemptDrainTimeout 为首事件超时取消尝试后等待上游事件流结束的上限
 const attemptDrainTimeout = 5 * time.Second
 
@@ -8416,6 +8462,11 @@ func retryableGenerateAccountError(ctx context.Context, err error) bool {
 	// 原生续写被拒、本账号不能马上重发：换号（指定账号在原账号）再试，下一次补用户消息（不冷却等见 generateWithRetry 的 prefillRetry）
 	var prefillRetry *aistudio.PrefillRetryError
 	if errors.As(err, &prefillRetry) {
+		return ctx.Err() == nil
+	}
+	// 上游拒绝了带自动工具的请求、本账号不能马上去掉工具重发：换号（没有其他可用账号时在原账号排队，指定账号在原账号）再试，之后的尝试不带自动工具（见 generateWithRetry 的 autoToolRetry）
+	var autoToolRetry *aistudio.AutoToolRetryError
+	if errors.As(err, &autoToolRetry) {
 		return ctx.Err() == nil
 	}
 	// 输入 token 超过上限与账号无关：即使上游按 429 返回也不换号（Playground 超限改走 Build 的那一次重试另行处理）

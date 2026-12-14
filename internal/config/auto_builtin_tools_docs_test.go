@@ -379,12 +379,14 @@ var autoToolsLogLines = []struct {
 	{"搜索额度 HTTP 429", "aistudio/generate.go", false},
 	{" 原样重发", "aistudio/auto_tools.go", false},
 	{"，按原规则返回错误", "aistudio/auto_tools.go", false},
+	{"，不在本账号马上重发，交给生成服务再试（不冷却账号，之后的尝试不带自动工具）", "aistudio/auto_tools.go", false},
 	{"去掉自动工具后上游接受：", "aistudio/auto_tools.go", true},
 	{"暂不自动打开内置工具（至 ", "aistudio/auto_tools.go", false},
 	{"自动打开内置工具设置已更新并立即生效 | AUTO_BUILTIN_TOOLS=", "app/auto_tools.go", false},
 	{"提前开 + 失败兜底", "app/auto_tools.go", false},
 	{"失败后才开", "app/auto_tools.go", false},
-	{"带自动工具的发送遇到 HTTP ", "aistudio/auto_tools.go", true},
+	{"带自动工具的发送遇到 ", "aistudio/auto_tools.go", true},
+	{"首事件超时", "aistudio/auto_tools.go", false},
 	{"（分不清是否由自动工具引起）：照原规则处理，本请求之后不再自动打开内置工具", "aistudio/auto_tools.go", false},
 	// L2、L4 的原因、L1 的依据、L3 的迹象与输入
 	{"联网/搜索类词语", "aistudio/auto_tools.go", false},
@@ -420,6 +422,9 @@ var autoToolsLogLines = []struct {
 	{"自动打开内置工具：扣住的上游事件已交出", "app/auto_tools.go", false},
 	{"本服务扣住期间空闲期限 %s 到期（自动打开内置工具扣住思考，上游没有动静）", "app/generate_context.go", false},
 	{"本服务总时长上限 %s 到期（自动打开内置工具扣住思考）", "app/generate_context.go", false},
+	// 第 13 节合并后整体复查第 4 条：上游拒绝了带自动工具的请求、本账号不能马上去掉工具重发时生成服务写的换号再试
+	{"自动打开内置工具：上游拒绝了带自动工具的请求，本账号不能马上去掉工具重发（", "app/runtime.go", false},
+	{"再试，之后的尝试不带自动工具 | 第 ", "app/runtime.go", false},
 }
 
 // TestAutoBuiltinToolsLogLinesDocumented 核对 docs/logging.md 登记的自动打开内置工具日志行与代码逐字一致：L1–L10 的固定前缀是源码里的常量，每个片段在

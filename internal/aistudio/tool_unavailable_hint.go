@@ -190,11 +190,10 @@ func declaredToolCall(tools Tools, call string) bool {
 const askSearchWithoutToolsInfo = "抗截断 | 提示里要求联网搜索，但请求没有开启搜索工具（模型名加 -online 可开启）| 依据=联网/搜索类词语 | 本请求在抗截断范围内：截断后的重试会加工具说明"
 
 // noteAskSearchWithoutTools 在抗截断范围内的请求没开任何工具、提示里又要求联网搜索时写一行说明（每请求最多一行，换号与改用模型的各次
-// 尝试共用 guard 的记录）。只记日志，不改请求：第一轮就加工具说明第一期不做。autoSearch 为搜索由自动打开内置工具负责（AUTO_BUILTIN_TOOLS 不是 off、
-// 适用条件的总条件成立且 google_search 在可开集合里，见 autoToolPlan.searchHandled；docs/auto-tools.md 4.6）：这时原句“截断后的重试会加工具说明”
-// “模型名加 -online 可开启”不再准确，不写；off 时与自动工具不会接手搜索的请求（客户端声明过工具、结构化输出等）照原样写
-func noteAskSearchWithoutTools(ctx context.Context, request GenerateRequest, guard *SameCauseGuard, autoSearch bool) {
-	if autoSearch || !requestNoTools(request.Tools) || !requestAskSearch(request) || !guard.noteAskSearch() {
+// 尝试共用 guard 的记录）。只记日志，不改请求：第一轮就加工具说明第一期不做。搜索可能由自动打开内置工具接手时由 Generate 留到结束再调用，本请求
+// 真的自动打开了搜索就不调用（见 Generate 的 noteAskSearchAtExit、autoSearchOpened；docs/auto-tools.md 4.6）
+func noteAskSearchWithoutTools(ctx context.Context, request GenerateRequest, guard *SameCauseGuard) {
+	if !requestNoTools(request.Tools) || !requestAskSearch(request) || !guard.noteAskSearch() {
 		return
 	}
 	ReportRequestInfo(ctx, askSearchWithoutToolsInfo)

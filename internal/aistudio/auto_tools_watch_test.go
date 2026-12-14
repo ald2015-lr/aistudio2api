@@ -67,6 +67,30 @@ func TestAutoToolHoldHints(t *testing.T) {
 			t.Errorf("%q 不应命中：%v", text, got)
 		}
 	}
+	// 第 13 节合并后整体复查第 1 条：角色扮演叙述里的英文裸词、中文裸的“执行”“运行”、搜查/搜刮等、“现在的情况”、计算机，以及没有请求词的裸算式（状态栏
+	// 数字）都不命中；同样的意思写成短语或带请求词时命中
+	for _, text := range []string{
+		"*I look up at her.*", "I run my fingers through her hair.", "Any news from the capital?", "I search the room for clues.", "What's the price for a room?",
+		"The weather is cold.", "the final score was 3-2", "Let's go online and play.", "spider web", "Follow the dress code.", "*browses the market*",
+		"Run the diagnostics, Jarvis.", "*执行任务前检查装备*", "请严格执行以上设定", "系统，运行一下扫描程序", "*搜查那间屋子*", "我们去搜刮一下战利品吧", "搜身", "搜集素材",
+		"我观察了一下现在的情况", "*打开了计算机*", "It's 3/4 past noon.", "好感度 +5，当前 35/100", "HP: 80/100", "我查到了线索",
+		// 合并后复查第二轮第 3、9 条补的短语不波及叙述：look up at、search the room、目前的情况、网上看到、网上找了
+		"Could you look up at me?", "Can you search the room?", "Would you look up AT the stars?", "我观察了一下目前的情况", "*在网上看到一个有趣的帖子*",
+		"我在网上找了很久", "Please, look up!",
+	} {
+		if got := autoHoldHints(text); got != nil {
+			t.Errorf("%q 不应命中：%v", text, got)
+		}
+	}
+	for _, text := range []string{
+		"search the web for it", "search online", "look it up", "check that up", "latest news", "today's weather", "weather today", "what's the weather like",
+		"weather forecast", "stock price", "exchange rate", "run this code", "the following script", "source code", "calculate 35/100", "计算 3/4", "python",
+		"compute the sum", "这个 `print(2**10)` 输出什么", "你在搜什么", "价格", "多少钱", "最新版本", "google",
+	} {
+		if got := autoHoldHints(text); fmt.Sprint(got) != "[查资料类字眼]" {
+			t.Errorf("%q 应命中：%v", text, got)
+		}
+	}
 	// H0：提前开的三类词表命中的必然命中
 	for index, text := range autoCorpusExpected {
 		if len(autoTriggers(text)) > 0 && len(autoHoldHints(text)) == 0 {
@@ -87,8 +111,10 @@ func TestAutoToolHoldHints(t *testing.T) {
 	}
 }
 
-// TestAutoToolHoldHintCorpus 见 docs/auto-tools.md 10.L2：4.8 宁多勿漏，在 L1 角色扮演语料与日常问答上的命中数不要求为 0，但写死上限（按实测值 24、7 加
-// 2 条余量固定，防止有人把表放宽到几乎全中）；L1“应命中”类漏报为 0。失败时只打印样例编号
+// TestAutoToolHoldHintCorpus 见 docs/auto-tools.md 10.L2：4.8 在 L1 角色扮演语料与日常问答上的命中数不要求为 0，但写死上限，防止有人把表放宽到几乎全中；
+// L1“应命中”类与只要求扣住思考的 autoHoldExpected 漏报为 0。失败时只打印样例编号。第 13 节合并后整体复查第 1 条收紧了表（英文只收短语，中文去掉裸的
+// “执行”“运行”，裸算式不单独算），角色扮演语料并入酒馆角色扮演、状态栏与预设尾巴共 91 条：收紧前命中 59 条、收紧后 22 条，上限按 22 加 2 条余量；日常问答
+// 30 条收紧前后都是 7 条，上限仍为 9。合并后复查第二轮补回的请求语气短语、排印撇号、what is/how's the weather、“最新情况”“上网看看”不改变这两个数
 func TestAutoToolHoldHintCorpus(t *testing.T) {
 	count := func(samples []string) (int, []int) {
 		hits, misses := 0, []int(nil)
@@ -101,7 +127,7 @@ func TestAutoToolHoldHintCorpus(t *testing.T) {
 		}
 		return hits, misses
 	}
-	const roleplayLimit, dailyLimit = 26, 9
+	const roleplayLimit, dailyLimit = 24, 9
 	if hits, _ := count(autoCorpusRoleplay); hits > roleplayLimit {
 		t.Errorf("角色扮演命中 %d 条，超过上限 %d", hits, roleplayLimit)
 	}
@@ -110,6 +136,12 @@ func TestAutoToolHoldHintCorpus(t *testing.T) {
 	}
 	if _, misses := count(autoCorpusExpected); len(misses) != 0 {
 		t.Errorf("应命中类漏报：%v", misses)
+	}
+	if _, misses := count(autoHoldExpected); len(misses) != 0 {
+		t.Errorf("只要求扣住思考的应命中类漏报：%v", misses)
+	}
+	if len(autoCorpusRoleplay) != 91 {
+		t.Fatalf("角色扮演语料 %d 条（改了语料要同步上面的上限与 docs/auto-tools.md 10.L2 的前后对比）", len(autoCorpusRoleplay))
 	}
 }
 

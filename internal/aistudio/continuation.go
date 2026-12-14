@@ -685,6 +685,25 @@ type longOutputRounds struct {
 	// auto 为这次 Generate 的自动打开内置工具观察器（见 auto_tools_watch.go，没有时为 nil）：Generate 在解码 goroutine 里挂上，只在那里读（续写循环在
 	// 同一个 goroutine 里运行：第一轮的钩子 settleAuto、判定后核对与每轮末观测都经它）
 	auto *autoToolWatch
+	// unreadableTail 为普通请求这次发送的解码以错误结束、而之前只出现过读不出的结束原因（还没补成 unspecified，见 FrameDecoder.pendingFinish）：
+	// 流尾报错时 DecodeGenerateStream 不放出待定的结束事件，Generate 的 finish 为 nil，hintExcludedFinish 排除不掉，自动打开内置工具的 5.8 退路据此
+	// 不走（docs/auto-tools.md 附录 A28：读不出的结束原因可能是没认出的拦截原因，之后的流尾错误不重来）。只在解码 goroutine 里读写，每次发送的解码
+	// 结束时重写；off 时没有读者（autoErrorFallback 只在这次发送带自动工具时动作）。抗截断关闭的 long-（legacy）遇 Google 工具不建续写计划，带自动
+	// 工具的发送一定走普通解码；抗截断范围由续写循环按 outcome.unreadable 判定
+	unreadableTail bool
+}
+
+// noteUnreadableTail 在普通请求的解码结束时记下 unreadableTail（见该字段）。nil 安全
+func (rounds *longOutputRounds) noteUnreadableTail(err error, decoder *FrameDecoder) {
+	if rounds == nil {
+		return
+	}
+	rounds.unreadableTail = err != nil && decoder != nil && decoder.pendingFinish && !decoder.finished
+}
+
+// unreadableTailSeen 判断这次发送只出现过读不出的结束原因、之后以错误结束（见 unreadableTail）。nil 安全
+func (rounds *longOutputRounds) unreadableTailSeen() bool {
+	return rounds != nil && rounds.unreadableTail
 }
 
 // autoVerdictHook 只在测试里赋值（默认 nil，生产路径只多一次判空）：续写循环判定之后以这一轮的轮次（从 0 计）与判定调用，返回值代替判定。测试借它让

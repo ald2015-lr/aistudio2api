@@ -206,9 +206,26 @@ const (
 	AutoBuiltinToolsEarly    = "early"
 )
 
-// NormalizeAutoBuiltinTools 规范自动打开内置工具方式的写法：去掉首尾空白、改为小写（不认识的值原样返回，由校验报错）
+// autoBuiltinToolsAliases 为自动打开内置工具方式的开关式写法（同一组配置里的开关都写 true/false，升级时想保持原样很容易写成 false）：
+// false、0、no、off、disable、disabled、none 一律按 off（关闭开关写错不能反而打开），true、1、yes、on、enable、enabled 按 early（默认）
+var autoBuiltinToolsAliases = map[string]string{
+	"false": AutoBuiltinToolsOff, "0": AutoBuiltinToolsOff, "no": AutoBuiltinToolsOff, "off": AutoBuiltinToolsOff,
+	"disable": AutoBuiltinToolsOff, "disabled": AutoBuiltinToolsOff, "none": AutoBuiltinToolsOff,
+	"true": AutoBuiltinToolsEarly, "1": AutoBuiltinToolsEarly, "yes": AutoBuiltinToolsEarly, "on": AutoBuiltinToolsEarly,
+	"enable": AutoBuiltinToolsEarly, "enabled": AutoBuiltinToolsEarly,
+}
+
+// AutoBuiltinToolsInvalidMessage 为自动打开内置工具方式写法无效时的报错（.env 校验、启动时的无效项与管理页保存共用）
+const AutoBuiltinToolsInvalidMessage = "AUTO_BUILTIN_TOOLS 必须是 off、fallback 或 early（false、0、no、none、disable、disabled 按 off，true、1、yes、on、enable、enabled 按 early）"
+
+// NormalizeAutoBuiltinTools 规范自动打开内置工具方式的写法：去掉首尾空白、改为小写，开关式写法换成 off 或 early（见 autoBuiltinToolsAliases）；
+// 不认识的值原样返回，由校验报错（启动时按默认 early 并在管理页提示）
 func NormalizeAutoBuiltinTools(value string) string {
-	return strings.ToLower(strings.TrimSpace(value))
+	mode := strings.ToLower(strings.TrimSpace(value))
+	if alias, ok := autoBuiltinToolsAliases[mode]; ok {
+		return alias
+	}
+	return mode
 }
 
 // AutoBuiltinToolsOrDefault 返回自动打开内置工具方式的规范写法，空值按默认 early（没有写这一项的 Config{} 字面量与默认值相同）
@@ -697,7 +714,8 @@ func Load(path string) (Config, error) {
 		return nil
 	})
 	boolean("FULL_OUTPUT_WRAP", true, &cfg.FullOutputWrap)
-	// 自动打开内置工具：不分大小写、去首尾空白，空值沿用默认 early；写法无效时按默认值启动并记入无效项（管理页顶部列出）
+	// 自动打开内置工具：不分大小写、去首尾空白，空值沿用默认 early；false、0、no、none、disable、disabled 按 off，true、1、yes、on、enable、enabled
+	// 按 early；其他写法无效时按默认值启动并记入无效项（管理页顶部列出）
 	_ = loader.field("AUTO_BUILTIN_TOOLS", true, func(value string) error {
 		mode := NormalizeAutoBuiltinTools(value)
 		if err := validateAutoBuiltinTools(mode); err != nil {
@@ -953,10 +971,11 @@ func validateAntiTruncationFailure(mode string) error {
 	return nil
 }
 
-// validateAutoBuiltinTools 校验自动打开内置工具的方式（AUTO_BUILTIN_TOOLS，已规范写法；空值按默认 early 的由调用方先换掉）：off、fallback 或 early
+// validateAutoBuiltinTools 校验自动打开内置工具的方式（AUTO_BUILTIN_TOOLS，已规范写法、开关式写法已换掉；空值按默认 early 的由调用方先换掉）：
+// off、fallback 或 early
 func validateAutoBuiltinTools(mode string) error {
 	if mode != AutoBuiltinToolsOff && mode != AutoBuiltinToolsFallback && mode != AutoBuiltinToolsEarly {
-		return fmt.Errorf("AUTO_BUILTIN_TOOLS 必须是 off、fallback 或 early")
+		return errors.New(AutoBuiltinToolsInvalidMessage)
 	}
 	return nil
 }

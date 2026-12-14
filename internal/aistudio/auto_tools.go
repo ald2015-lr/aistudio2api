@@ -172,14 +172,42 @@ func autoHoldExpiredInfo() string {
 }
 
 // autoErrorFallbackNote 为上游拒绝了带自动工具的请求、去掉自动工具原样重发时的日志行（L7，WARN，每请求最多一行；5.8 情形一、二）：label 为
-// “HTTP 400”或“搜索额度 HTTP 429”，tools 为去掉的自动工具；denied 不为空时为不重发的原因（ReserveRegeneration 原文或“本请求已重发过一次”），按原规则
-// 返回错误。不附上游错误文案
-func autoErrorFallbackNote(label string, tools []string, denied string) string {
+// “HTTP 400”或“搜索额度 HTTP 429”，tools 为去掉的自动工具；denied 不为空时为不在本账号重发的原因：switching 为真时是 ReserveRegeneration 原文（每分钟
+// 名额已满、出口限速、账号冷却），交给 app 层再试、不冷却账号，之后的尝试不带自动工具（去向由 app 层的进度行写明：不固定账号的请求换号、没有其他可用账号时
+// 在原账号排队，指定账号的请求在原账号，所以这里不写“换号”）；为假时是“本请求已重发过一次”，按原规则返回错误。不附上游错误文案
+func autoErrorFallbackNote(label string, tools []string, denied string, switching bool) string {
 	line := autoToolsLogPrefix + "上游拒绝了带自动工具的请求（" + label + "）"
-	if denied != "" {
+	switch {
+	case denied != "" && switching:
+		return line + "，但" + denied + "，不在本账号马上重发，交给生成服务再试（不冷却账号，之后的尝试不带自动工具）"
+	case denied != "":
 		return line + "，但" + denied + "，按原规则返回错误"
 	}
 	return line + "，去掉 " + strings.Join(tools, "、") + " 原样重发"
+}
+
+// AutoToolRetryError 表示带自动工具的发送被上游以 HTTP 400 或能认出是搜索额度的 429 拒绝（docs/auto-tools.md 5.8 情形一、二），本请求已停用自动工具，
+// 但本账号不能马上去掉自动工具重发（Denied 为 ReserveRegeneration 给出的原因：每分钟名额已满、出口限速、账号冷却）。照 PrefillRetryError 的先例，app 层
+// 按可换号的错误处理：不写额度冷却、不计入额度失败、连续失败上限与出口判定，换号（没有其他可用账号时在原账号排队；指定账号的请求在原账号）再试；之后的尝试
+// 已停用自动工具，按 off 发送。
+// Unwrap 返回上游的错误，不能再试时照旧按它交给客户端
+type AutoToolRetryError struct {
+	Err    error
+	Denied string
+}
+
+func (e *AutoToolRetryError) Error() string {
+	if e == nil || e.Err == nil {
+		return "上游拒绝了带自动工具的请求"
+	}
+	return e.Err.Error()
+}
+
+func (e *AutoToolRetryError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
 }
 
 // autoRememberInfo 为退路重发成功、开始记忆时的日志行（L8，INFO）：本模型在这个通道上到 until 之前不自动打开内置工具。时刻按服务器本地时区写（搜索额度
@@ -191,7 +219,12 @@ func autoRememberInfo(model string, channel Channel, until time.Time) string {
 
 // autoUnclearErrorNote 为带自动工具的发送遇到分不清原因的 429 或 5xx 时的日志行（L10，WARN，每请求最多一行；5.8 情形三）：状态码照实写，不附错误文案
 func autoUnclearErrorNote(status int) string {
-	return fmt.Sprintf("%s带自动工具的发送遇到 HTTP %d（分不清是否由自动工具引起）：照原规则处理，本请求之后不再自动打开内置工具", autoToolsLogPrefix, status)
+	return autoUnclearNote(fmt.Sprintf("HTTP %d", status))
+}
+
+// autoUnclearNote 为 L10 原文：label 为状态（HTTP 状态码或“首事件超时”这类类别，不附错误文案）
+func autoUnclearNote(label string) string {
+	return autoToolsLogPrefix + "带自动工具的发送遇到 " + label + "（分不清是否由自动工具引起）：照原规则处理，本请求之后不再自动打开内置工具"
 }
 
 // autoReasonCapability 为模型目录没有某个工具的能力时的原因（第 9 条，写能力名：url_context 写 browse）
@@ -243,6 +276,9 @@ type AutoToolState struct {
 	// fallbackUsed 为本请求已用过去掉自动工具的那一次重发；disabled 为本请求停用了自动工具
 	fallbackUsed bool
 	disabled     bool
+	// sentAuto 为最近一次发送带着本服务自动加的工具（每次发送前由 Generate 记下，救援换号接着写不记）：app 层判首事件超时时据此决定要不要停用
+	// （见 DisableAutoToolsAfterFirstEventTimeout）
+	sentAuto bool
 }
 
 // NewAutoToolState 返回一个请求的自动工具状态
@@ -313,6 +349,36 @@ func (state *AutoToolState) takeFallback() bool {
 		return false
 	}
 	state.fallbackUsed = true
+	return true
+}
+
+// noteSent 记下这次发送带不带本服务自动加的工具（见 sentAuto）
+func (state *AutoToolState) noteSent(auto bool) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	state.sentAuto = auto
+}
+
+// DisableAutoToolsAfterFirstEventTimeout 在 app 层判这次尝试首事件超时（FIRST_EVENT_TIMEOUT）时调用（docs/auto-tools.md 11.R8，第 13 节合并后整体复查第 3 条）：
+// 这次尝试最近一次发送带着本服务自动加的工具、本请求还没停用时，先停用本请求的自动工具（之后换号的尝试不加自动工具、不扣思考，按 off 发送，不会比 off
+// 更差），写 L10（状态写“首事件超时”，不附错误文案，与 5.8 情形三共用每请求一行）、补 auto_off，返回真；off（上下文上没有状态）、这次发送没带自动工具、
+// 已停用时什么都不做。ctx 为这次尝试的上下文（带请求说明的观察者与中断记录）
+func DisableAutoToolsAfterFirstEventTimeout(ctx context.Context) bool {
+	state, _ := ctx.Value(autoToolStateContextKey{}).(*AutoToolState)
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	if !state.sentAuto || state.disabled {
+		state.mu.Unlock()
+		return false
+	}
+	state.disabled = true
+	state.mu.Unlock()
+	if state.noteOnce("L10") {
+		ReportRequestNote(ctx, autoUnclearNote("首事件超时"))
+	}
+	interruptRecordFrom(ctx).addFlag(flagAutoOff)
 	return true
 }
 
@@ -643,9 +709,19 @@ func (state *ResumeState) heldAutoUsed() bool {
 	return state != nil && slices.ContainsFunc(state.held, func(event Event) bool { return autoToolUsedBy(state.autoTools, event) })
 }
 
-// searchHandled 判断这次尝试的搜索由自动打开内置工具负责：总条件成立、google_search 在可开集合里（不论这次是否已提前打开；fallback 模式同样算，
-// 失败兜底会接手）。这时抗截断范围内不写“要求联网但没开工具”（docs/auto-tools.md 4.6）；客户端声明过工具、结构化输出、历史有函数调用、拒绝记忆期内、
-// 已停用、模型不支持搜索等不会由自动工具接手搜索的请求照原样写
+// autoSearchOpened 判断本请求自动打开过谷歌搜索（提前开或兜底打开）：中断记录的请求标志有 auto_search 或 regen_search（与管理页标签、diag_truncation.sh
+// 的口径相同），或这次发送、每请求状态里带着自动加的 google_search（没挂中断记录时）。“要求联网但没开工具”只在这时不写（docs/auto-tools.md 4.6）
+func autoSearchOpened(ctx context.Context, source GenerateRequest, plan *autoToolPlan) bool {
+	record := interruptRecordFrom(ctx)
+	if record.hasFlag(flagAutoSearch) || record.hasFlag(autoRegenFlag(autoToolSearch)) || slices.Contains(source.autoTools, autoToolSearch) {
+		return true
+	}
+	return plan != nil && slices.Contains(plan.state.fallbackTools(), autoToolSearch)
+}
+
+// searchHandled 判断这次尝试的搜索可能由自动打开内置工具接手：总条件成立、google_search 在可开集合里（不论这次是否已提前打开；fallback 模式同样算，
+// 失败兜底可能接手）。这时抗截断范围内的“要求联网但没开工具”留到这次 Generate 结束再看本请求是否真的自动打开了搜索（autoSearchOpened，docs/auto-tools.md
+// 4.6）；客户端声明过工具、结构化输出、历史有函数调用、拒绝记忆期内、已停用、模型不支持搜索等不会由自动工具接手搜索的请求照原样当场写
 func (plan *autoToolPlan) searchHandled() bool {
 	return plan != nil && plan.eligible && plan.opens(autoToolSearch)
 }
@@ -693,18 +769,96 @@ var (
 	autoURLTrouble = regexp.MustCompile(`(?i)(打不开|报错|错误|出错|失败|无法访问|访问不了|进不去|超时|挂了|\b[45]\d\d\b|\berror\b|\bbroken\b|\bdown\b|\btimeout\b|\bnot\s+working\b)`)
 	// autoURLMediaExt 为图片、音视频扩展名（PDF 保留，读网页能读）
 	autoURLMediaExt = regexp.MustCompile(`(?i)\.(png|jpe?g|gif|webp|bmp|svg|ico|avif|heic|mp3|wav|ogg|flac|m4a|mp4|mov|webm|mkv|avi)$`)
-	// autoURLSecretKey 为凭据类查询参数的键（不分大小写），autoURLOneTimePath 为一次性用途的路径（子串匹配，宁可错杀）
-	autoURLSecretKey   = regexp.MustCompile(`(?i)^(token|access_token|id_token|refresh_token|code|key|api_key|apikey|secret|sig|signature|auth|session|sid|password|passwd|pwd|otp|ticket|x-amz-.*|x-goog-.*|expires)$`)
+	// autoURLOneTimePath 为一次性用途的路径（子串匹配，宁可错杀）
 	autoURLOneTimePath = regexp.MustCompile(`(?i)(reset|verify|verification|confirm|activate|activation|unsubscribe|magic|login|signin|sign-in|callback|oauth|password)`)
+	// autoSensitiveScan 为敏感链接检查用的宽松提取式（4.3，第 13 节合并后整体复查第 7 条）：从 http(s):// 或 www. 起，到空白、尖括号或中文标点为止；ASCII 的
+	// 圆括号、方括号、花括号与引号不截断（带签名的下载链接文件名里常有 (1)、查询参数里有 fields[]、IPv6 字面量带方括号）。与提前开的 autoURLPattern 分开：
+	// 那个只决定“有没有可用的链接”，这里宁可多认，多认出的只会让读网页不打开
+	autoSensitiveScan = regexp.MustCompile(`(?i)(?:https?://|\bwww\.)[^\s\p{Z}<>，。！？；：、（）【】「」『』《》“”‘’]+`)
+	// autoSensitiveInnerStart 为宽松提取出的一段里另一个链接的起点（紧挨着的几个链接被取成一段时逐个检查）
+	autoSensitiveInnerStart = regexp.MustCompile(`(?i)https?://|www\.`)
+	// autoSensitiveUnescape 把 JSON 里转义的斜杠与参数分隔符还原（系统提示、预设里贴进来的 JSON 常写成 https:\/\/；Go 的 json.Marshal 默认把 & 写成 \u0026，
+	// 合并后复查第二轮第 5 条），免得认不出链接或拆不开参数。只还原链接内部的分隔符（& = ? #），不还原 < > 等会让宽松提取式提前截断的字符
+	autoSensitiveUnescape = strings.NewReplacer(`\/`, "/", `\u0026`, "&", `\U0026`, "&", `\u003d`, "=", `\u003D`, "=", `\u003f`, "?", `\u003F`, "?", `\u0023`, "#")
+	// autoSensitiveKeyClean 为敏感键名比较前去掉的分隔符（accessToken、access-token、access_token、access.token 都按 accesstoken 比较）
+	autoSensitiveKeyClean = strings.NewReplacer("-", "", "_", "", ".", "")
+)
+
+// autoSensitiveKeys 为凭据、令牌、签名与一次性用途的参数键（小写、去掉 - _ . 之后整键比较）；autoSensitiveKeySuffixes 为按后缀比较的写法（clientSecret、
+// refreshToken、X-Goog-Signature、userPassword 等），autoSensitiveKeyPrefixes 为按前缀比较的写法（X-Amz-*、X-Goog-*）。宁可错杀
+var (
+	autoSensitiveKeys = map[string]bool{
+		"token": true, "accesstoken": true, "idtoken": true, "refreshtoken": true, "authtoken": true, "oauthtoken": true, "privatetoken": true,
+		"sessiontoken": true, "code": true, "key": true, "apikey": true, "accesskey": true, "accesskeyid": true, "secretkey": true, "privatekey": true,
+		"authkey": true, "secret": true, "clientsecret": true, "sig": true, "signature": true, "hmac": true, "auth": true, "authorization": true,
+		"session": true, "sessionid": true, "sid": true, "jsessionid": true, "phpsessid": true, "password": true, "passwd": true, "pwd": true,
+		"pass": true, "otp": true, "ticket": true, "jwt": true, "credential": true, "credentials": true, "expires": true,
+		// 一次性验证码（合并后复查第三轮第 1 条顺带补上；不按 code 后缀比较，否则 zipcode、countrycode 也算）
+		"authcode": true, "authorizationcode": true, "verificationcode": true, "verifycode": true, "smscode": true, "otpcode": true,
+		"mfacode": true, "passcode": true, "confirmationcode": true, "activationcode": true, "resetcode": true,
+	}
+	autoSensitiveKeySuffixes = []string{"token", "secret", "signature", "password", "passwd", "apikey", "sessid", "sessionid", "credential", "credentials"}
+	autoSensitiveKeyPrefixes = []string{"xamz", "xgoog"}
+)
+
+// autoSensitiveKey 判断查询参数、片段参数或路径参数（;名=值）的键是凭据或一次性用途：键按 [ ] 拆成若干段（user[password]、data[access_token]、
+// [token] 的下标同样查，合并后复查第二轮第 5 条；fields[]、fields[name] 不算），任一段改小写、去掉 - _ . 后按集合、后缀或前缀比较命中即算
+func autoSensitiveKey(key string) bool {
+	for _, segment := range strings.FieldsFunc(key, func(r rune) bool { return r == '[' || r == ']' }) {
+		if autoSensitiveKeySegment(segment) {
+			return true
+		}
+	}
+	return false
+}
+
+// autoSensitiveKeySegment 判断键的一段（下标拆开之后）是凭据或一次性用途：改小写、去掉 - _ . 后按集合、后缀或前缀比较
+func autoSensitiveKeySegment(key string) bool {
+	key = autoSensitiveKeyClean.Replace(strings.ToLower(strings.TrimSpace(key)))
+	if key == "" {
+		return false
+	}
+	if autoSensitiveKeys[key] {
+		return true
+	}
+	for _, suffix := range autoSensitiveKeySuffixes {
+		if strings.HasSuffix(key, suffix) {
+			return true
+		}
+	}
+	for _, prefix := range autoSensitiveKeyPrefixes {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// autoSensitiveParams 判断一段 名=值 参数（查询串、片段，或路径段里 ; 之后的部分）里有敏感键：& 与 ; 都当分隔符（url.Query() 会整对丢掉含 ; 的参数），
+// 片段另把 ? 也当分隔符（fragment 为真：哈希路由 #/verify?code=123456 里 ? 之后才是参数）；键逐个解码（unescape 为对应的解码函数），解码出错一律按敏感处理
+func autoSensitiveParams(raw string, unescape func(string) (string, error), fragment bool) bool {
+	for _, pair := range strings.FieldsFunc(raw, func(r rune) bool { return r == '&' || r == ';' || fragment && r == '?' }) {
+		key, _, _ := strings.Cut(pair, "=")
+		decoded, err := unescape(key)
+		if err != nil || autoSensitiveKey(decoded) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
 	// autoURLBlockedHosts 为读网页工具不读的主机（视频与 Workspace 文件，含子域）
 	autoURLBlockedHosts = []string{"youtube.com", "youtu.be", "drive.google.com", "docs.google.com"}
 )
 
 var (
-	// C1 运行代码（第 5 组为排除后缀：后面紧跟“时/报错/权限/会”等是在排障或提问，这一处不算）
-	autoCodeRun = regexp.MustCompile(`(?i)(运行|执行|跑一下|跑跑|跑下|跑一跑)\s*(一下)?\s*(这段|这个|下面的?|以下的?|上面的?|我的)?\s*(代码|脚本|程序|python)(时|的时候|报错|出错|失败|权限|会|后|出现|一直|总是|很慢|太慢)?`)
-	// C2 用代码算；C3 英文
-	autoCodeUse = regexp.MustCompile(`(?i)(用|写)\s*(python|代码|程序)\s*(来|帮我)?\s*(算|计算|求|统计|画|绘制|模拟|验证)|\b(run|execute)\s+(this|the|my|following|below|above)\s+(code|script|program|snippet|python)\b|\buse\s+(python|code)\s+to\b`)
+	// C1 运行代码（第 5 组为排除后缀：后面紧跟“时/报错/权限/会”等是在排障或提问，这一处不算）。宾语是“程序”时要求有明确的指代（这段、下面的、以下的、
+	// 上面的、我的；不收可选的“这个”与没有指代的写法）：科幻、赛博设定的角色扮演里“AI，执行程序！”“他运行这个程序”是叙述（第 13 节合并后整体复查第 2 条）
+	autoCodeRun        = regexp.MustCompile(`(?i)(运行|执行|跑一下|跑跑|跑下|跑一跑)\s*(一下)?\s*(这段|这个|下面的?|以下的?|上面的?|我的)?\s*(代码|脚本|python)(时|的时候|报错|出错|失败|权限|会|后|出现|一直|总是|很慢|太慢)?`)
+	autoCodeRunProgram = regexp.MustCompile(`(运行|执行|跑一下|跑跑|跑下|跑一跑)\s*(一下)?\s*(这段|下面的?|以下的?|上面的?|我的)\s*(程序)(时|的时候|报错|出错|失败|权限|会|后|出现|一直|总是|很慢|太慢)?`)
+	// C2 用代码算；C3 英文（宾语是 program 时同样要求明确的指代：following、below、above、my，不收 this、the——“Run the program, Jarvis.”是叙述）
+	autoCodeUse = regexp.MustCompile(`(?i)(用|写)\s*(python|代码|程序)\s*(来|帮我)?\s*(算|计算|求|统计|画|绘制|模拟|验证)|\b(run|execute)\s+(this|the|my|(the\s+)?(following|below|above))\s+(code|script|snippet|python)\b|\b(run|execute)\s+(my|(the\s+)?(following|below|above))\s+program\b|\buse\s+(python|code)\s+to\b`)
 	// 计算请求（第 2 组为排除后缀：计算机、计算器、计算量、计算力不算）
 	autoCalcAsk = regexp.MustCompile(`(?i)(算一下|算算|计算一下|帮我算|帮我计算|精确计算|计算|求值|\bcalculate\b|\bcompute\b|\bevaluate\b)(机|器|量|力)?`)
 	// 算式：二元运算两侧都要有数字，“-”与“%”不单独算（“第1-2章”“95%”“3000-3500”“2024-12-14”都不是算式）
@@ -717,12 +871,14 @@ var (
 	autoInlineCode = regexp.MustCompile("`[^`\n]*`")
 	// autoZeroWidth 去掉零宽字符（随机后缀就是零宽字符串，不能影响整词边界与链接识别）
 	autoZeroWidth = strings.NewReplacer("\u200b", "", "\u200c", "", "\u200d", "", "\ufeff", "")
+	// autoApostrophe 把排印撇号 ’ ‘ 换成 '（iOS 等输入法默认输入排印撇号，词表里的 what'?s、today'?s 只认直撇号；合并后复查第二轮第 3 条）
+	autoApostrophe = strings.NewReplacer("\u2019", "'", "\u2018", "'")
 )
 
-// autoTriggerText 按 4.1 预处理提前开要看的文字：去掉零宽字符，去掉围栏代码块与行内代码（代码里的词与链接不算），超过 2000 个字符时只看开头 500 与
-// 结尾 500 个字符
+// autoTriggerText 按 4.1 预处理提前开要看的文字：去掉零宽字符、排印撇号换成直撇号，去掉围栏代码块与行内代码（代码里的词与链接不算），超过 2000 个字符时
+// 只看开头 500 与结尾 500 个字符
 func autoTriggerText(text string) string {
-	text = autoZeroWidth.Replace(text)
+	text = autoApostrophe.Replace(autoZeroWidth.Replace(text))
 	text = autoFencedCode.ReplaceAllString(text, " ")
 	text = autoInlineCode.ReplaceAllString(text, " ")
 	return autoHeadTail(text)
@@ -771,24 +927,55 @@ func autoSearchCategories(text string) []string {
 	return categories
 }
 
-// autoSensitiveLink 判断链接带凭据或一次性参数（4.3 的敏感链接）：带 userinfo 或解析失败，查询参数的键是凭据类，或路径有一次性用途的字样
+// autoSensitiveLink 判断链接带凭据或一次性参数（4.3 的敏感链接，宁可错杀）：带 userinfo 或解析失败；查询串、片段里有凭据类的键（& 与 ; 都当分隔符，
+// 片段另按 ? 拆开，键解码出错按敏感）；路径段里 ;名=值 的键是凭据类（;jsessionid=）；或路径、片段（解码后与原样各查一次；片段是哈希路由 #/verify、
+// #/oauth/callback 时同样是一次性用途）有一次性用途的字样。www. 开头、不带协议的按 http:// 解析
 func autoSensitiveLink(raw string) bool {
 	raw = strings.TrimRight(raw, ".,;:!?")
+	if !strings.Contains(strings.ToLower(raw[:min(len(raw), 8)]), "://") {
+		raw = "http://" + raw
+	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.User != nil {
 		return true
 	}
-	for key := range parsed.Query() {
-		if autoURLSecretKey.MatchString(key) {
+	if autoSensitiveParams(parsed.RawQuery, url.QueryUnescape, false) || autoSensitiveParams(parsed.EscapedFragment(), url.QueryUnescape, true) {
+		return true
+	}
+	for _, segment := range strings.Split(parsed.EscapedPath(), "/") {
+		if _, params, ok := strings.Cut(segment, ";"); ok && autoSensitiveParams(params, url.PathUnescape, false) {
 			return true
 		}
 	}
-	return autoURLOneTimePath.MatchString(parsed.Path)
+	for _, part := range []string{parsed.Path, parsed.EscapedPath(), parsed.Fragment, parsed.EscapedFragment()} {
+		if autoURLOneTimePath.MatchString(part) {
+			return true
+		}
+	}
+	return false
 }
 
-// autoAnySensitive 判断文字里出现了敏感链接（去掉零宽字符；代码块里的也算，模型同样看得到）
+// autoAnySensitive 判断文字里出现了敏感链接（代码块里的也算，模型同样看得到），宁可错杀，分两遍取链接：
+//   - 去掉零宽字符、还原 JSON 转义后按宽松提取式 autoSensitiveScan 取：不借用提前开的 autoURLPattern 的截断规则，它遇 ASCII 括号、方括号、引号就截断，截断
+//     之后的 access_token 等就看不到了。宽松提取式会把紧挨着的几个链接取成一段（紧凑 JSON 数组 ["…?x=1","…?token=…"]、相邻的 Markdown 链接 [a](…)[b](…)、
+//     逗号连写），后面链接的键、路径都落进第一个链接某个参数的值里：段内每个 http(s):// 或 www. 起点各取一次子串分别检查（第 13 节合并后复查第三轮第 1 条；
+//     查询值里嵌着的跳转链接 ?next=https://… 同样单独检查）
+//   - 再按提前开的 autoURLPattern 在只去掉零宽字符的原文上取一遍（与改动前的取法相同），保证不比原先少认
 func autoAnySensitive(text string) bool {
-	for _, raw := range autoURLPattern.FindAllString(autoZeroWidth.Replace(text), -1) {
+	text = autoZeroWidth.Replace(text)
+	for _, raw := range autoSensitiveScan.FindAllString(autoSensitiveUnescape.Replace(text), -1) {
+		for {
+			if autoSensitiveLink(raw) {
+				return true
+			}
+			next := autoSensitiveInnerStart.FindStringIndex(raw[1:])
+			if next == nil {
+				break
+			}
+			raw = raw[1+next[0]:]
+		}
+	}
+	for _, raw := range autoURLPattern.FindAllString(text, -1) {
 		if autoSensitiveLink(raw) {
 			return true
 		}
@@ -872,7 +1059,7 @@ func autoURLHit(text string) bool {
 
 // autoCodeHit 判断预处理后的文字要求运行代码或带算式的计算（4.4）
 func autoCodeHit(text string) bool {
-	return autoAnyMatch(autoCodeRun, text, 5) || autoCodeUse.MatchString(text) ||
+	return autoAnyMatch(autoCodeRun, text, 5) || autoAnyMatch(autoCodeRunProgram, text, 5) || autoCodeUse.MatchString(text) ||
 		autoAnyMatch(autoCalcAsk, text, 2) && autoCalcExpr.MatchString(text)
 }
 
@@ -907,32 +1094,41 @@ func autoTriggers(text string) []autoTriggerHit {
 const autoCategoryHoldHint = "查资料类字眼"
 
 var (
-	// H1 搜索与联网动作（单字“查”有检查、调查、查看等实义，不收；单字“搜”收）
-	autoHoldSearch = regexp.MustCompile(`(?i)(搜|检索|帮我查|去查|联网|上网|网上|互联网|谷歌|百度|必应|google|bing|\bsearch\b|\blook\s+((it|this|that)\s+)?up\b|\bbrowse\b|\bonline\b|\binternet\b|\bweb\b)`)
+	// H1 搜索与联网动作（单字“查”有检查、调查、查看等实义，不收；单字“搜”收，但搜查、搜刮、搜身、搜肠刮肚、搜寻、搜罗、搜集是角色扮演里的叙述，不算）。
+	// 英文只收短语：search the web/online/internet、look it up、web search 等（裸的 search、look up、browse、online、web、internet 在角色扮演叙述里
+	// 太常见：“I search the room”“I look up at her”“spider web”，第 13 节合并后整体复查第 1 条）。带请求语气的 can/could/would/will you、please + search for、
+	// look up（后面不是 at：“Could you look up at me?”是叙述）同样算（合并后复查第二轮第 3 条：“Please search for …”“Could you look up …”）。
+	// 单独的“上网”“网上”“互联网”不收（“*在网上看到一个帖子*”“我在网上找了很久”是叙述；“网上查查”“上网搜一下”由 H0 的 S1 命中），后面 4 个字符内
+	// 跟着看看、看一下、有没有、有什么、有哪些时算（“上网看看最近有什么新电影”“网上有没有这个手机的评价”，合并后复查第二轮第 9 条）
+	autoHoldSearch = regexp.MustCompile(`(?i)(搜([^查刮身肠寻罗集]|$)|检索|帮我查|联网|(上网|网上|互联网上?)[^。！？\n]{0,4}?(看看|看一下|有没有|有什么|有哪些)|谷歌|百度|必应|\bgoogle\b|\bbing\b|\bsearch\s+(the\s+)?(web|internet|online)\b|\bsearch\s+(it|this|that)\s+up\b|\b(look|check)\s+(it|this|that)\s+up\b|\blook\s+up\s+(online|on\s+the\s+(web|internet))\b|\bweb\s+search\b|\bgo\s+online\s+to\s+(search|check|find|look)\b|\b((can|could|would|will)\s+you|please)\s+(please\s+)?(search\s+for|look\s+up\s+([^a\s]|a\s|a[^t\s]|at\S)))`)
 	// H1b “查一下”等前面不是检、调、审、排、核、盘、复、普、抽（“检查一下”“调查”不算）
-	autoHoldLookup = regexp.MustCompile(`(?:^|[^检调审排核盘复普抽])(查一下|查一查|查查|查询|查找|查到)`)
-	// H2 时效信息：信息名词单独出现即算
-	autoHoldFresh = regexp.MustCompile(`(?i)(新闻|资讯|头条|热搜|热点|快讯|天气|气温|预报|股价|股市|汇率|油价|金价|币价|行情|报价|价格|多少钱|比分|赛果|赛程|票房|\bnews\b|\bheadlines?\b|\bweather\b|\bforecast\b|\bstocks?\b|\bprices?\b|\bexchange\s+rate\b|\bscores?\b)`)
-	// H2b 时间词只在后面 8 个字符内跟这些名词时算
-	autoHoldFreshTopic = regexp.MustCompile(`(最新|最近|近期|今天|今日|昨天|明天|本周|这周|今年|现在|目前|当前|实时)[^。！？\n]{0,8}?(消息|动态|情况|进展|版本|发布|政策|数据|排名)`)
+	autoHoldLookup = regexp.MustCompile(`(?:^|[^检调审排核盘复普抽])(查一下|查一查|查查|查询|查找)`)
+	// H2 时效信息：中文信息名词单独出现即算；英文只收短语（latest news、weather today、what's/what is/how's/how is the weather、stock price、exchange rate
+	// 等，裸的 news、weather、price(s)、score(s) 在角色扮演叙述里太常见）
+	autoHoldFresh = regexp.MustCompile(`(?i)(新闻|资讯|头条|热搜|热点|快讯|天气|气温|预报|股价|股市|汇率|油价|金价|币价|行情|报价|价格|多少钱|比分|赛果|赛程|票房|\b(latest|today'?s|current|recent|breaking|live)\s+(news|headlines?|weather|forecast|prices?|scores?|stock\s+prices?|exchange\s+rates?)\b|\b(news|headlines|weather|forecast|prices?|scores?)\s+(today|tonight|right\s+now|this\s+(week|morning|evening))\b|\bweather\s+forecast\b|\bstock\s+(prices?|market)\b|\bexchange\s+rates?\b|\bwhat'?s\s+(the\s+)?(news|weather|forecast)\b|\b(what\s+is|how'?s|how\s+is)\s+the\s+(news|weather|forecast)\b)`)
+	// H2b 时间词只在后面 8 个字符内跟这些名词时算；“情况”只跟在最新、最近、近期之后时算（“俄乌战争最新情况”是时效查询，“现在的情况”“目前的情况”在
+	// 角色扮演里太常见，不收）
+	autoHoldFreshTopic = regexp.MustCompile(`(最新|最近|近期|今天|今日|昨天|明天|本周|这周|今年|现在|目前|当前|实时)[^。！？\n]{0,8}?(消息|动态|进展|版本|发布|政策|数据|排名)|(最新|最近|近期)[^。！？\n]{0,8}?情况`)
 	// H3 链接
 	autoHoldLink = regexp.MustCompile(`(?i)(https?://|\bwww\.)`)
-	// H4 代码与计算（另加 4.4 的算式式子）
-	autoHoldCode = regexp.MustCompile(`(?i)(代码|脚本|程序|python|运行|执行|计算|算一下|算算|求值|\x60{3}|\b(run|execute|code|script|calculate|compute)\b)`)
+	// H4 代码与计算：中文收“代码”“计算”（计算机、计算器不算）与求值、问输出的说法，裸的“运行”“执行”“脚本”“程序”不收（“执行任务”“请严格执行”“运行这个
+	// 程序”多是叙述或预设）；英文只收 python、calculate、compute 与 run this code、the following script、source code 等短语（裸的 run、execute、code、
+	// script 太常见：“I run my fingers”“dress code”）。裸算式（3/4、35/100 这类状态栏数字）不单独算，须伴随“算一下”“计算”“calculate”等请求词（与 4.4 相同）
+	autoHoldCode = regexp.MustCompile(`(?i)(代码|计算([^机器]|$)|算一下|算算|求值|输出(什么|是什么|结果)|运行结果|执行结果|\x60{3}|\bpython\b|\bcalculate\b|\bcompute\b|\b(run|execute|debug|fix|test)\s+(this|the|my|following|below|above)\s+(code|script|snippet)\b|\b(this|following|below|above)\s+(code|script|snippet)\b|\bsource\s+code\b|\bcode\s+(snippet|block)\b)`)
 )
 
 // autoHoldHints 返回最后一条用户消息（lastUserText，不含思考）命中的扣住思考提示词表（4.8，宁多勿漏），只有类别名：提前开的三类词表任一命中（H0，
-// 按 4.1 的预处理）即算；其余各式只做 4.1 预处理的第 1、3 步（去零宽字符；超过 2000 字只看首尾各 500 字），代码块与行内代码保留，围栏代码块本身就算
+// 按 4.1 的预处理）即算；其余各式只做 4.1 预处理的第 1、3 步（去零宽字符、排印撇号换成直撇号；超过 2000 字只看首尾各 500 字），代码块与行内代码保留，围栏代码块本身就算
 // 命中。这个表不打开任何工具，只决定流式请求扣不扣思考（非流式不看它，一律扣）
 func autoHoldHints(text string) []string {
 	if len(autoTriggers(text)) > 0 {
 		return []string{autoCategoryHoldHint}
 	}
-	text = autoHeadTail(autoZeroWidth.Replace(text))
+	text = autoHeadTail(autoApostrophe.Replace(autoZeroWidth.Replace(text)))
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	for _, pattern := range []*regexp.Regexp{autoHoldSearch, autoHoldLookup, autoHoldFresh, autoHoldFreshTopic, autoHoldLink, autoHoldCode, autoCalcExpr} {
+	for _, pattern := range []*regexp.Regexp{autoHoldSearch, autoHoldLookup, autoHoldFresh, autoHoldFreshTopic, autoHoldLink, autoHoldCode} {
 		if pattern.MatchString(text) {
 			return []string{autoCategoryHoldHint}
 		}

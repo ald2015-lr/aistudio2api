@@ -275,9 +275,11 @@ func TestAutoToolEarlyFlags(t *testing.T) {
 	}
 }
 
-// TestAutoToolAskSearchNote 见 docs/auto-tools.md 10.D6：“要求联网但没开工具”（3.14.3）在 early 打开搜索后不写；fallback 且模型支持搜索时不写；off 照写（原文不变）；
-// 模型不支持搜索时 fallback 也照写。只在搜索真的由自动工具接手（总条件成立、google_search 在可开集合里）时才不写：客户端声明过工具（协议层丢掉的写法、
-// 函数加 tool_choice=none、-online 加 none）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用的请求，early 与 fallback 下照写、与 off 相同
+// TestAutoToolAskSearchNote 见 docs/auto-tools.md 10.D6（第 13 节合并后整体复查第 6 条改了口径）：“要求联网但没开工具”（3.14.3）只在本请求真的自动打开了搜索
+// （auto_search 或 regen_search）时不写：early 提前打开搜索后不写；fallback 兜底打开了搜索时不写；fallback 而模型照常回答（没有打开搜索）照写（留到这次
+// Generate 结束时写）；fallback 兜底打开的是代码执行（regen_code）、搜索仍没开时照写（合并后复查第三轮第 2 条：管理页标签与 diag_truncation.sh 按任意
+// auto_*/regen_* 排除，这类请求在那两处不显示、不计，与日志有出入，见 4.6）；off 照写（原文不变）；模型不支持搜索时 fallback 也照写。客户端声明过工具（协议层
+// 丢掉的写法、函数加 tool_choice=none、-online 加 none）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用的请求，early 与 fallback 下照写、与 off 相同
 func TestAutoToolAskSearchNote(t *testing.T) {
 	model, defaults := autoToolModel("auto-test")
 	plain, _ := autoToolModel("auto-test")
@@ -312,10 +314,18 @@ func TestAutoToolAskSearchNote(t *testing.T) {
 		mutate  func(*GenerateRequest)
 		prepare func(*Client, context.Context) context.Context
 		lines   int
+		// streams 为上游的响应（为空时照常回答）；flags 为期望的请求标志（为空时不查）
+		streams []string
+		flags   string
 	}
+	answer := longStream(longTextFrame("正文", false), longFinishFrame(1, "", 10, 5, 15))
+	searchCall := longStream(`[[[null,10,null,"Malformed function call: call:google_search{queries:[x]}"]],null,[10,5,15]]`)
+	codeCall := longStream(`[[[null,10,null,"Malformed function call: call:code_execution{code:print(2**10)}"]],null,[10,5,15]]`)
 	cases := []noteCase{
-		{name: "early", options: &AutoToolsOptions{Early: true}, model: model},
-		{name: "fallback", options: &AutoToolsOptions{}, model: model},
+		{name: "early", options: &AutoToolsOptions{Early: true}, model: model, flags: "no_tools,auto_search"},
+		{name: "fallback 而模型照常回答（没打开搜索）", options: &AutoToolsOptions{}, model: model, lines: 1, flags: "no_tools"},
+		{name: "fallback 兜底打开了搜索", options: &AutoToolsOptions{}, model: model, streams: []string{searchCall, answer}, flags: "no_tools,regen_search"},
+		{name: "fallback 兜底打开的是代码执行（搜索没开）", options: &AutoToolsOptions{}, model: model, streams: []string{codeCall, answer}, lines: 1, flags: "no_tools,regen_code"},
 		{name: "off", model: model, lines: 1},
 		{name: "fallback 而模型不支持搜索", options: &AutoToolsOptions{}, model: plain, lines: 1},
 		{name: "early 而拒绝记忆期内", options: &AutoToolsOptions{Early: true}, model: model, lines: 1,
@@ -346,16 +356,24 @@ func TestAutoToolAskSearchNote(t *testing.T) {
 			if test.mutate != nil {
 				test.mutate(&request)
 			}
-			upstream := &longUpstream{streams: []string{longStream(longTextFrame("正文", false), longFinishFrame(1, "", 10, 5, 15))}}
+			streams := test.streams
+			if streams == nil {
+				streams = []string{answer}
+			}
+			upstream := &longUpstream{streams: streams}
 			client := longClient(t, upstream, test.model, defaults)
 			infos := &infoRecorder{}
-			ctx := ContextWithSameCauseGuard(infos.context(context.Background()), NewSameCauseGuard())
+			record := NewInterruptRecord("no_tools", nil)
+			ctx := ContextWithInterruptRecord(ContextWithSameCauseGuard(infos.context(context.Background()), NewSameCauseGuard()), record)
 			if test.prepare != nil {
 				ctx = test.prepare(client, ctx)
 			}
 			_, calls, _ := rescueRunRequest(t, client, upstream, ctx, request)
-			if len(calls) == 0 {
-				t.Fatal("没有发往上游")
+			if len(calls) != len(streams) {
+				t.Fatalf("发往上游 %d 次，期望 %d 次", len(calls), len(streams))
+			}
+			if test.flags != "" && record.requestFlags() != test.flags {
+				t.Fatalf("请求标志 = %s，期望 %s", record.requestFlags(), test.flags)
 			}
 			if test.lines == 1 && autoField(t, calls[0], 6) != "null" {
 				t.Fatalf("自动工具不应接手的请求发往上游的工具 = %s", autoField(t, calls[0], 6))
@@ -368,8 +386,8 @@ func TestAutoToolAskSearchNote(t *testing.T) {
 	}
 }
 
-// TestAutoToolAskSearchNoteResume 救援换号接着写时“要求联网但没开工具”照第一次 Generate 的判断（docs/auto-tools.md 4.6）：fallback 下第一次 Generate 因搜索由
-// 自动工具负责没写，接手的 Generate（续写状态里没有自动打开的工具）同样不写，不在续写时补写；off 下第一次写过一行，接手时不再写
+// TestAutoToolAskSearchNoteResume 救援换号接着写时“要求联网但没开工具”每请求最多一行（docs/auto-tools.md 4.6）：fallback 下第一次 Generate 没有打开搜索，
+// 结束时（交出续写状态）照 off 写一行，接手的 Generate（续写状态里没有自动打开的工具）不再写；off 下第一次写过一行，接手时不再写
 func TestAutoToolAskSearchNoteResume(t *testing.T) {
 	model, defaults := autoToolModel("auto-test")
 	for _, test := range []struct {
@@ -377,7 +395,7 @@ func TestAutoToolAskSearchNoteResume(t *testing.T) {
 		options *AutoToolsOptions
 		lines   int
 	}{
-		{"fallback", &AutoToolsOptions{}, 0},
+		{"fallback", &AutoToolsOptions{}, 1},
 		{"off", nil, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {

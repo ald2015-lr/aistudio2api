@@ -1126,7 +1126,7 @@ Only the final function is available; do not call or invent any other function. 
 
 - 请求标志（账本 `req_flags`）：`no_tools`（发往上游的函数里除本服务加的 `final` 外没有其他函数，也没有 Google 内置工具，或 `tool_choice=none`；包裹的 `full-` 也算 `no_tools`，但工具说明按 3.14.1 改用包裹专用说明）；`ask_search`（只看最后一条用户消息和系统提示，含联网、搜索类词语：中文如“联网”“上网”“搜索一下”“搜一下”“查一下最新”“检索”“谷歌一下”“百度一下”“最新消息”“实时”“浏览网页”，英文如 “search the web”“web search”“google it”“look it up online”“browse”“latest news”“real-time”）；`ask_url`（最后一条用户消息带 http(s) 链接、又没开读网页）；`tool_history`（历史里有函数调用或函数结果）。
 - **只记标志，不记原文**：日志只写命中了哪一类，例如“联网/搜索类词语”，不写命中的那段文字。
-- 日志（每请求最多一行，INFO，只在 `no_tools` 时写）：`抗截断 | 提示里要求联网搜索，但请求没有开启搜索工具（模型名加 -online 可开启）| 依据=联网/搜索类词语 | 本请求在抗截断范围内：截断后的重试会加工具说明`。`AUTO_BUILTIN_TOOLS` 不是 `off`、搜索由自动工具负责时不写（[auto-tools.md](auto-tools.md) 4.6）。
+- 日志（每请求最多一行，INFO，只在 `no_tools` 时写）：`抗截断 | 提示里要求联网搜索，但请求没有开启搜索工具（模型名加 -online 可开启）| 依据=联网/搜索类词语 | 本请求在抗截断范围内：截断后的重试会加工具说明`。`AUTO_BUILTIN_TOOLS` 不是 `off`、本请求真的自动打开了搜索（请求标志有 `auto_search` 或 `regen_search`）时不写；管理页标签与 7.1 的诊断按任意 `auto_*`/`regen_*` 排除，只自动打开了读网页、代码执行或只有 `auto_off` 的请求与日志有出入（[auto-tools.md](auto-tools.md) 4.6）。
 - “第一轮就对 `no_tools+ask_search` 的请求加工具说明”第一期不做：它会改变第一轮的请求，先看 `ask_search` 的误报率与工具类中断率（7.1 的“反复中断”一行）再定。
 - 自动给这类请求打开内置工具（谷歌搜索、读网页、代码执行）不属于抗截断，另见 [auto-tools.md](auto-tools.md)：第一期原定不做，所有者 12-14 改为要做，由 `AUTO_BUILTIN_TOOLS` 配置（默认 `early`：最后一条用户消息明确要求联网、读链接或运行代码时第一次就打开，客户端还没收到内容、模型去调没开的内置工具时同账号打开它重新生成；`off` 时与原先逐字节相同）。它对普通请求、`long-` 与 `full-` 都生效，只对客户端没声明任何函数与内置工具的请求动手；请求标志另记 `auto_*`、`regen_*`、`want_*`、`auto_used`、`auto_off`，`no_tools`、`ask_search` 仍描述客户端的请求。打开后工具说明按“请求带工具”的规则判断（auto-tools.md 4.6）。
 

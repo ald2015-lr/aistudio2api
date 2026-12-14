@@ -200,11 +200,22 @@ func TestAutoBuiltinToolsHotReload(t *testing.T) {
 	if !slices.Contains(serviceLogMessages(manager.requests), "自动打开内置工具设置已更新并立即生效 | AUTO_BUILTIN_TOOLS=early（提前开 + 失败兜底）") {
 		t.Fatalf("缺少 early 的 L9：%q", serviceLogMessages(manager.requests))
 	}
+	// 开关式写法（第 13 节合并后整体复查第 10 条）：false 按 off、yes 按 early，.env 按规范写法写出
+	for _, alias := range []struct{ value, want string }{{"false", "off"}, {"Yes", "early"}} {
+		mode = alias.value
+		saveAutoBuiltinTools(t, manager, &mode)
+		if service.autoBuiltinToolsMode() != alias.want {
+			t.Fatalf("提交 %q 应按 %s 生效：%s", alias.value, alias.want, service.autoBuiltinToolsMode())
+		}
+		if saved, _ := os.ReadFile(path); !strings.Contains(string(saved), "\nAUTO_BUILTIN_TOOLS="+alias.want+"\n") {
+			t.Fatalf("提交 %q 后 .env 应写 %s：\n%s", alias.value, alias.want, saved)
+		}
+	}
 	// 管理页提交无效值：拒绝保存，生效值不变
 	value, _ := manager.RuntimeConfig(context.Background())
 	for _, bad := range []string{"", "sometimes"} {
 		value.AutoBuiltinTools = &bad
-		if _, err := manager.UpdateRuntimeConfig(context.Background(), value); err == nil || !strings.Contains(err.Error(), "AUTO_BUILTIN_TOOLS 必须是 off、fallback 或 early") {
+		if _, err := manager.UpdateRuntimeConfig(context.Background(), value); err == nil || !strings.Contains(err.Error(), config.AutoBuiltinToolsInvalidMessage) {
 			t.Fatalf("提交 %q 应拒绝保存：%v", bad, err)
 		}
 	}

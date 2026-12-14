@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -172,6 +173,179 @@ func TestAutoToolsHoldIdleDeadline(t *testing.T) {
 		for _, event := range result.events {
 			if event.Kind == aistudio.EventReasoning {
 				t.Fatalf("扣住期间到期不应交出思考：%+v", result.events)
+			}
+		}
+	})
+}
+
+// TestAutoToolsLongFirstRoundHeldStall long- 第一轮上游只给了一段思考就停住（再没有任何字节）：off 时思考已交出，首事件后空闲期限只结束第一轮、
+// 断点续写救回；fallback 与 early 下观察器扣住思考（非流式一律扣，流式提示“最新新闻”命中 4.8），扣住期间空闲期限到期时同样只结束第一轮（不再按
+// “扣住期间空闲”结束整个请求、对外 504），续写循环的钩子以错误结束、没有兜底信号，先把扣住的思考放出，之后断点续写，客户端收到的思考与正文、
+// 发送次数、最终状态都与 off 相同（docs/auto-tools.md 5.3“不兜底时与原来的差别只有交给 app 层的时刻”，第 13 节合并后整体复查第 0、5 条）
+func TestAutoToolsLongFirstRoundHeldStall(t *testing.T) {
+	run := func(t *testing.T, auto *aistudio.AutoToolsOptions, stream bool) (deadlineResult, *longRuntimeUpstream, *trackedService) {
+		upstream := &longRuntimeUpstream{
+			streams: []string{"", longFrames("接着写完。", 1, [3]int64{40, 20, 60})},
+			bodies:  map[int]func() io.ReadCloser{0: stallingBody(`[[` + autoGoldenThought + `,`)},
+		}
+		service := autoHoldRuntimeService(t, upstream)
+		service.setLongOutput(true, 300)
+		states := watchRequestStates(t, service)
+		gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 10*time.Second)
+		request := deadlineRequest("req-auto-long-held-stall")
+		limit := int64(8192)
+		request.Config.MaxOutputTokens = &limit
+		request.LongOutput = true
+		request.Stream = stream
+		request.AutoTools = auto
+		request.Contents = []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "最新新闻"}}}}
+		return runDeadlineRequest(t, service, states, request, gc), upstream, service
+	}
+	visible := func(result deadlineResult) string {
+		var got []string
+		for _, event := range result.events {
+			if event.Kind == aistudio.EventReasoning || event.Kind == aistudio.EventText {
+				got = append(got, string(event.Kind)+"="+event.Text)
+			}
+		}
+		return strings.Join(got, ";")
+	}
+	for _, stream := range []bool{false, true} {
+		var want string
+		for _, mode := range []string{"off", "fallback", "early"} {
+			name := mode + map[bool]string{false: " 非流式", true: " 流式"}[stream]
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var auto *aistudio.AutoToolsOptions
+					switch mode {
+					case "fallback":
+						auto = &aistudio.AutoToolsOptions{}
+					case "early":
+						auto = &aistudio.AutoToolsOptions{Early: true}
+					}
+					result, upstream, service := run(t, auto, stream)
+					if result.err != nil || result.state != "completed" {
+						t.Fatalf("err=%v state=%s，期望断点续写救回（%q）", result.err, result.state, serviceLogMessages(service.requests))
+					}
+					if sends := len(upstream.accounts()); sends != 2 {
+						t.Fatalf("上游发送 %d 次，期望 2 次（第一轮 + 断点续写）", sends)
+					}
+					if !progressLogged(service, "第 1 轮结束 | 方式=断点续写") {
+						t.Fatalf("应写第一轮断点续写：%q", serviceLogMessages(service.requests))
+					}
+					if progressLogged(service, "扣住期间空闲期限") && !progressLogged(service, "断点续写") {
+						t.Fatalf("不应按扣住期间空闲结束整个请求：%q", serviceLogMessages(service.requests))
+					}
+					got := visible(result)
+					if !strings.Contains(got, "reasoning=先想一想") || !strings.HasSuffix(got, "text=接着写完。") {
+						t.Fatalf("客户端内容 %q，期望先交出扣住的思考、再交出续写的正文", got)
+					}
+					if mode == "off" {
+						want = got
+					} else if got != want {
+						t.Fatalf("客户端内容 %q，期望与 off 相同（%q）", got, want)
+					}
+					if mode == "off" && progressLogged(service, "自动打开内置工具") {
+						t.Fatalf("off 不应写自动打开内置工具的说法：%q", serviceLogMessages(service.requests))
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestAutoToolsHeldFirstRoundDeadline generateContext 单元：首事件前扣住上游事件期间、登记了第一轮结束函数时，期限到期（空闲与总时长上限各一）的处理：
+// 自动打开内置工具的观察器扣住（setAutoToolsHold）与 full- 一样只结束第一轮（RoundDeadlineError，请求不结束），并登记 heldRoundCause（生成服务什么都
+// 没交出、把结束原样交回时 expireHeldRound 按原规则 504）；工具约束扣住（两者都不是）照原规则结束整个请求
+func TestAutoToolsHeldFirstRoundDeadline(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		auto, full bool
+		total      bool
+		wantRound  bool
+		wantCause  bool
+		wantStage  aistudio.RoundDeadlineStage
+	}{
+		{name: "自动工具 空闲", auto: true, wantRound: true, wantCause: true, wantStage: aistudio.RoundDeadlineIdle},
+		{name: "自动工具 总时长上限", auto: true, total: true, wantRound: true, wantCause: true, wantStage: aistudio.RoundDeadlineTotal},
+		{name: "full- 空闲", full: true, wantRound: true, wantCause: true, wantStage: aistudio.RoundDeadlineIdle},
+		{name: "工具约束 空闲", wantRound: false},
+		{name: "工具约束 总时长上限", total: true, wantRound: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const start, limit = 100 * time.Millisecond, time.Second
+				gc := newGenerateContext(context.Background(), time.Now(), start, limit)
+				defer gc.cancel()
+				gc.setAutoToolsHold(test.auto)
+				gc.setFullOutput(test.full)
+				rounds := make(chan error, 1)
+				gc.beginFirstRound(func(err error) { rounds <- err })
+				quiet := (&heldActivity{}).quiet
+				if test.total {
+					// 上游一直有活动（空闲期限不到），只有总时长上限
+					quiet = func(time.Time, time.Time) time.Duration { return 0 }
+				}
+				if !gc.holdUpstream(quiet) {
+					t.Fatal("首事件前应能扣住")
+				}
+				// 只等到第一次到期之后一点（只结束这一轮之后空闲计时重新起算，再过一个期限才按原规则结束整个请求）
+				wait := start + 10*time.Millisecond
+				if test.total {
+					wait = limit + 10*time.Millisecond
+				}
+				time.Sleep(wait)
+				synctest.Wait()
+				var got error
+				select {
+				case got = <-rounds:
+				default:
+				}
+				if !test.wantRound {
+					if gc.Err() == nil || got != nil {
+						t.Fatalf("工具约束扣住应按原规则结束整个请求：err=%v round=%v", gc.Err(), got)
+					}
+					return
+				}
+				var deadline *aistudio.RoundDeadlineError
+				if gc.Err() != nil || !errors.As(got, &deadline) || deadline.Stage != test.wantStage {
+					t.Fatalf("应只结束第一轮（阶段 %s）：err=%v round=%v", test.wantStage, gc.Err(), got)
+				}
+				if expired := gc.expireHeldRound(); expired != test.wantCause {
+					t.Fatalf("expireHeldRound = %v，期望 %v", expired, test.wantCause)
+				}
+			})
+		})
+	}
+}
+
+// TestAutoToolsLongRegenerationHeldStall long- 非流式，第一次发送思考 + 10 + call:google_search（兜底打开搜索重新生成），重新生成的那次发送在任何事件
+// 之前停住：扣住期间空闲期限到期只结束第一轮，但什么都没交出，生成服务把结束原样交回，app 层按原规则以本服务期限结束整个请求（对外 504，不是 502，
+// 与改动前相同；客户端收不到第一次发送的思考）
+func TestAutoToolsLongRegenerationHeldStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		upstream := &longRuntimeUpstream{
+			literal: true,
+			streams: []string{autoGoldenStream(autoGoldenThought, autoGoldenSearch10), ""},
+			bodies:  map[int]func() io.ReadCloser{1: stallingBody(``)},
+		}
+		service := autoHoldRuntimeService(t, upstream)
+		service.setLongOutput(true, 300)
+		states := watchRequestStates(t, service)
+		gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 10*time.Second)
+		request := deadlineRequest("req-auto-long-regen-stall")
+		limit := int64(8192)
+		request.Config.MaxOutputTokens = &limit
+		request.LongOutput = true
+		request.AutoTools = &aistudio.AutoToolsOptions{Early: true}
+		result := runDeadlineRequest(t, service, states, request, gc)
+		assertServiceDeadline(t, result.err, "本服务扣住期间空闲期限 300ms 到期（自动打开内置工具扣住思考，上游没有动静）")
+		if sends := len(upstream.accounts()); sends != 2 {
+			t.Fatalf("上游发送 %d 次，期望 2 次（第一次 + 兜底重新生成）", sends)
+		}
+		for _, event := range result.events {
+			if event.Kind == aistudio.EventReasoning {
+				t.Fatalf("不应交出被放弃的那次发送的思考：%+v", result.events)
 			}
 		}
 	})
