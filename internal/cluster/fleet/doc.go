@@ -3,7 +3,9 @@
 // 监听 127.0.0.1 的内部接口）与分发器 cluster-ctl（嵌入的 bash 脚本 ctlscript/cluster-ctl.sh，装到节点上作为主控密钥的强制命令；
 // 命令与参数在主控与分发器两边按同一套规则校验，经控制连接执行，status 与 check-deps 的输出由 ParseCtlStatus、ParseCheckDeps
 // 解析）；装机用的程序包（BuildBundle：确定的 tar.gz 与缓存，D24）、glibc 检查（RequiredGLIBC，D23）、装机进度（provision.json 与
-// 依次执行各步的 Runner）与审计日志（audit.jsonl）；之后的提交在这里加装机脚本与预检。
+// 依次执行各步的 Runner）与审计日志（audit.jsonl）；以 root 在节点上执行的装机脚本（RenderRootSetup：嵌入的模板，每个取值校验后
+// 写成单引号字符串，D57 的 main </dev/null；输出里的子步骤标记由 ParseRootSetupOutput 解析）与主控本机的环境事实脚本
+// （ParityScript）；之后的提交在这里加预检与 root 会话。
 //
 // 只在主控上用：节点一侧的代码路径从不导入这个包。只依赖 internal/cluster、golang.org/x/crypto/ssh（含 knownhosts）与标准库，
 // 不依赖 app、api、config 与 aistudio（应用把配置换算成这里的参数）。从不写服务日志（审计日志由应用经 Audit 追加）；错误里不带

@@ -8,3 +8,13 @@ import _ "embed"
 //
 //go:embed ctlscript/cluster-ctl.sh
 var DispatcherScript []byte
+
+// rootSetupTemplateText 为 root 装机脚本的模板（规格附录 B），由 RenderRootSetup 渲染
+//
+//go:embed ctlscript/root-setup.sh.tmpl
+var rootSetupTemplateText string
+
+// parityScript 为主控本机的环境事实脚本（ParityScript）
+//
+//go:embed ctlscript/parity.sh
+var parityScript []byte

@@ -1,0 +1,153 @@
+#!/bin/bash
+# root 装机脚本（规格附录 B）：主控经 SSH 以 root 在节点上 bash -s 执行（stdin）。由 RenderRootSetup 渲染：下面的取值都先按白名单
+# 校验，再写成单引号字符串；唯一的另一处模板动作是引号 heredoc 里的分发器（程序里的常量）。整个脚本是一个函数，最后一行
+# main </dev/null：bash 先读完整个脚本再执行，子进程（apt、needrestart、debconf、ucf）读不到脚本的剩余部分，也不会等 SSH 通道。
+# root 只写 root 所有的位置（分发器、earlyoom 与 sshd 的配置）；安装目录下面的一切（.ssh、authorized_keys）都以节点用户经
+# runuser 写，从不跟随节点用户放的符号链接。ROOT 与 TESTPATH 只给测试（生产恒为空）。输出里的 @@STEP <子步骤> 与 @@NOTE <说明>
+# 由主控解析：key-installed 表示主控密钥已经装好（之后的子步骤失败时删除节点仍要到节点上撤销密钥）
+set -euo pipefail
+main() {
+umask 022
+ROOT={{q .TestRoot}}
+TESTPATH={{q .TestPathPrefix}}
+PATH="${TESTPATH:+$TESTPATH:}/usr/sbin:/usr/bin:/sbin:/bin"; export PATH
+INSTALL_DIR={{q .InstallDir}}
+INSTALL_DIR_STATE={{q .InstallDirState}}
+NODE_USER={{q .NodeUser}}
+NODE_PORT={{q .NodePort}}
+SSH_PORT={{q .SSHPort}}
+CONTROLLER_ID={{q .ControllerID}}
+KEYLINE={{q .KeyLine}}
+AK={{q .AuthorizedKeysPath}}
+WANT_LOCALE={{q .WantLocale}}
+EXTRA_FONTS={{q .ExtraFonts}}
+DISABLE_ROOT_PASSWORD={{q .DisableRootPassword}}
+UFW_CONTROLLER_ONLY={{q .UFWControllerOnly}}
+CONTROLLER_IP={{q .ControllerIP}}
+# 语言环境固定为 C：下面按英文解析 apt-cache policy 与 ufw status 的输出，节点会话的 LANG 等（pam_env 从 /etc/default/locale
+# 读入）会让它们输出译文。ufw 用 Python 的 gettext，先看 LANGUAGE 再看 LC_ALL，所以 LANGUAGE 也要去掉
+unset -v LANGUAGE
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l UCF_FORCE_CONFFOLD=1 LC_ALL=C
+APT=(apt-get -y -q -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
+step() { printf '@@STEP %s\n' "$1"; }
+note() { printf '@@NOTE %s\n' "$1"; }
+
+step apt-update
+"${APT[@]}" update
+
+# earlyoom 在 universe 仓库：apt-get update 之后要有真正的候选版本（“Candidate: (none)”不算）
+step earlyoom-candidate
+cand="$(apt-cache policy earlyoom 2>/dev/null | sed -n 's/^ *Candidate: *//p')"
+if [[ -z "$cand" || "$cand" == "(none)" ]]; then echo 'earlyoom 没有可安装的版本：请启用 universe 仓库' >&2; exit 20; fi
+
+step apt-install
+read -r -a fonts <<<"$EXTRA_FONTS"
+"${APT[@]}" install --no-install-recommends \
+  ca-certificates curl tar gzip cron util-linux procps iproute2 locales fontconfig python3 sqlite3 earlyoom sysstat \
+  libgtk-3-0 libasound2 libnss3 libdbus-glib-1-2 libxtst6 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 \
+  libcairo2 libxcomposite1 libxdamage1 libxfixes3 fonts-liberation "${fonts[@]}"
+systemctl enable --now cron
+
+# 管道里的 grep 不用 -q：提前退出会让前面的命令收到 SIGPIPE，pipefail 下整条管道算失败
+step locale
+if [[ -n "$WANT_LOCALE" ]]; then
+  want="$(printf '%s' "$WANT_LOCALE" | tr 'A-Z' 'a-z' | sed 's/utf-8/utf8/')"
+  locale -a | tr 'A-Z' 'a-z' | grep -xF -- "$want" >/dev/null || locale-gen "$WANT_LOCALE"
+fi
+
+# 与 docs/cluster.md 里的写法逐字节相同：systemd 按空白切分、不去引号，正则两侧不能加引号
+step earlyoom
+install -d -m 0755 "$ROOT/etc/default"
+cat >"$ROOT/etc/default/earlyoom" <<'AISTUDIO2API_EARLYOOM_EOF'
+EARLYOOM_ARGS="-m 8 -s 50 -r 3600 --prefer ^(Web.Content|camoufox-bin|Isolated.Web.Co)$ --avoid ^(aistudio2api|sshd|systemd|systemd-journal|nginx)$"
+AISTUDIO2API_EARLYOOM_EOF
+systemctl enable earlyoom
+systemctl restart earlyoom
+
+step sysstat
+[[ -f "$ROOT/etc/default/sysstat" ]] && sed -i 's/^ENABLED=.*/ENABLED="true"/' "$ROOT/etc/default/sysstat"
+systemctl enable --now sysstat
+
+# 节点用户：shell 为 bash、密码字段为 *（不能用密码登录）。安装目录按预检的结果新建或接手（D50）：absent 时新建（缺的上级目录为
+# root 所有、0755），empty 时只接手 root 所有的空目录，ours 时属主必须已是节点用户（从不改属主）
+step user
+id -u "$NODE_USER" >/dev/null 2>&1 || \
+  useradd --system --user-group --home-dir "$INSTALL_DIR" --no-create-home --shell /bin/bash "$NODE_USER"
+usermod -p '*' -s /bin/bash "$NODE_USER"
+dir="$ROOT$INSTALL_DIR"
+case "$INSTALL_DIR_STATE" in
+  absent) [[ ! -e "$dir" && ! -L "$dir" ]] || { echo '安装目录在预检之后被别人建了，请重试' >&2; exit 22; }
+          install -d -o "$NODE_USER" -g "$NODE_USER" -m 0750 "$dir" ;;
+  empty)  [[ -d "$dir" && ! -L "$dir" && "$(stat -c %U "$dir")" == root && -z "$(ls -A -- "$dir")" ]] || \
+            { echo '安装目录在预检之后变了，请重试' >&2; exit 22; }
+          # 再收成 0700 复查一次是不是空的：之后除 root 外谁也不能往里放东西（上级目录只有 root 可写，换不掉这个目录）；
+          # 两次检查之间被放进了东西时改回原来的权限再退出（这个目录不是本程序的，失败时不改它）
+          mode=$(stat -c %a "$dir")
+          chmod 0700 "$dir"
+          [[ -z "$(ls -A -- "$dir")" ]] || \
+            { chmod "$mode" "$dir" || true; echo '安装目录在预检之后变了，请重试' >&2; exit 22; }
+          chown "$NODE_USER:$NODE_USER" "$dir"; chmod 0750 "$dir" ;;
+  ours)   [[ -d "$dir" && ! -L "$dir" && "$(stat -c %U "$dir")" == "$NODE_USER" ]] || \
+            { echo '安装目录的属主不对，请重试' >&2; exit 22; } ;;
+  *)      echo '安装目录状态不对' >&2; exit 22 ;;
+esac
+
+# 分发器与它的配置：root 所有，节点用户改不了
+step dispatcher
+install -d -o root -g root -m 0755 "$ROOT/usr/local/lib/aistudio2api"
+cat >"$ROOT/usr/local/lib/aistudio2api/cluster-ctl.new" <<'AISTUDIO2API_CTL_EOF'
+{{.Dispatcher}}
+AISTUDIO2API_CTL_EOF
+install -o root -g root -m 0755 "$ROOT/usr/local/lib/aistudio2api/cluster-ctl.new" "$ROOT/usr/local/lib/aistudio2api/cluster-ctl"
+rm -f "$ROOT/usr/local/lib/aistudio2api/cluster-ctl.new"
+conf="$ROOT/usr/local/lib/aistudio2api/cluster-ctl.conf"
+printf 'CTL_VERSION=1\nINSTALL_DIR=%s\nNODE_PORT=%s\nCONTROLLER_ID=%s\nNODE_USER=%s\nAUTHORIZED_KEYS=%s\n' \
+  "$INSTALL_DIR" "$NODE_PORT" "$CONTROLLER_ID" "$NODE_USER" "$AK" >"$conf.new"
+chown root:root "$conf.new"; chmod 0644 "$conf.new"; mv -f "$conf.new" "$conf"
+
+# 主控密钥：AK 在安装目录下（预检核对过）。只以节点用户写（D49）：.ssh 或密钥文件是符号链接、不是目录或普通文件时拒绝；
+# 删掉所有主控的旧行（一台节点只留一个主控，D51：最后一个字段为 aistudio2api-controller-c-<16 位十六进制> 的行；与前一个字段
+# 之间是空格还是制表符、行尾有没有空白或 CR 都算，sshd 照样接受这些行），再加上这一行；删掉的其他主控 ID 以 @@NOTE 报告
+step authorized-key
+printf '%s\n%s\n%s\n' "$CONTROLLER_ID" "${AK#"$INSTALL_DIR"/}" "$KEYLINE" | runuser -u "$NODE_USER" -- bash -c '
+  set -euo pipefail; umask 077; cd -- "$1"
+  IFS= read -r cid; IFS= read -r rel; IFS= read -r line
+  d=$(dirname -- "$rel")
+  [[ ! -L "$d" ]] || { echo "密钥目录是符号链接，拒绝写入" >&2; exit 23; }
+  mkdir -p -- "$d"; chmod 0700 -- "$d"
+  if [[ -L "$rel" ]] || { [[ -e "$rel" ]] && [[ ! -f "$rel" ]]; }; then echo "密钥文件不是普通文件，拒绝写入" >&2; exit 23; fi
+  touch -- "$rel"
+  tmp=$(mktemp -- "$d/.ak.XXXXXX")
+  pattern="[[:space:]]aistudio2api-controller-c-[0-9a-f]{16}[[:space:]]*\$"
+  others=$(LC_ALL=C grep -oE -- "$pattern" "$rel" | sed -E -e "s/^[[:space:]]*aistudio2api-controller-//" -e "s/[[:space:]]+\$//" | grep -vxF -- "$cid" | sort -u | tr "\n" " " || true)
+  { LC_ALL=C grep -vE -- "$pattern" "$rel" || true; printf "%s\n" "$line"; } >"$tmp"
+  chmod 0600 -- "$tmp"; mv -f -- "$tmp" "$rel"
+  [[ -z "$others" ]] || printf "@@NOTE 已删除其他主控的密钥 %s\n" "$others"
+' aistudio2api-ak "$dir"
+step key-installed
+
+# 可选：关闭 root 密码登录（D38）。sshd 只认第一次出现的取值，所以用 00- 开头的文件并以 sshd -T 核对，没生效就撤回。重载失败时
+# sshd 没有读入新配置，删掉文件就恢复原状（sshd 按连接经 ssh.socket 启动时新连接会直接读到它，不能留着）
+if [[ "$DISABLE_ROOT_PASSWORD" == 1 ]]; then
+  step disable-root-password
+  dropin="$ROOT/etc/ssh/sshd_config.d/00-aistudio2api.conf"
+  printf 'PermitRootLogin prohibit-password\n' >"$dropin"
+  if ! sshd -t; then rm -f "$dropin"; echo 'sshd 配置校验失败，已撤回' >&2; exit 21; fi
+  if ! systemctl reload ssh; then rm -f "$dropin"; echo '重载 sshd 失败，已撤回' >&2; exit 21; fi
+  if ! sshd -T -C user=root,host=localhost,addr=127.0.0.1 | grep -iE '^permitrootlogin (without-password|prohibit-password)$' >/dev/null; then
+    rm -f "$dropin"; systemctl reload ssh; note '关闭 root 密码登录没有生效（有更早的配置覆盖），已撤回'
+  fi
+fi
+# 可选：防火墙只给主控开 SSH 端口（来源为主控登录时节点看到的地址，D58）；从不启用 ufw
+if [[ "$UFW_CONTROLLER_ONLY" == 1 ]]; then
+  step ufw-controller-only
+  if command -v ufw >/dev/null 2>&1; then
+    ufw allow from "$CONTROLLER_IP" to any port "$SSH_PORT" proto tcp
+    ufw status | grep 'Status: active' >/dev/null || note 'ufw 没有启用：只添加了规则，没有启用防火墙'
+  else
+    note '没有 ufw：没有添加防火墙规则'
+  fi
+fi
+step done
+}
+main </dev/null
