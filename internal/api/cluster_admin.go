@@ -56,12 +56,17 @@ type ClusterFleet interface {
 	ClusterSettingsFull(ctx context.Context) (ClusterSettingsFull, error)
 	// UpdateClusterSettingsPartial 返回 ClusterSettingsFull，关闭主控模式之后返回 ClusterSettingsDTO{Mode:"off"}（与 C2 相同）
 	UpdateClusterSettingsPartial(ctx context.Context, update ClusterSettingsUpdate, meta ClusterRequestMeta) (any, error)
+	// 节点接口（cluster_nodes.go）
+	clusterFleetMethods
 }
 
 // ClusterRequestMeta 为写审计与判断明文用的请求信息
 type ClusterRequestMeta struct {
 	From   string // RemoteAddr 的 IP
 	Secure bool   // 按 Origin（没有时按 TLS 与回环来源）判断页面是 HTTPS 或本机打开
+	// Via 为 From 是回环地址（前面有宝塔的 nginx）时 X-Real-IP 里的 IP，没有时为 X-Forwarded-For 的第一个 IP（不是 IP 的不要）：客户端
+	// 自己带的头，不可信，只写进审计供参考（D39）
+	Via string
 }
 
 // clusterRequestMeta 返回请求的 ClusterRequestMeta。页面是否经 HTTPS 或本机打开按浏览器带的 Origin 判断：协议为 https，或主机为
@@ -73,6 +78,9 @@ func clusterRequestMeta(r *http.Request) ClusterRequestMeta {
 		host = r.RemoteAddr
 	}
 	meta := ClusterRequestMeta{From: host}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		meta.Via = clusterForwardedIP(r)
+	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		parsed, err := url.Parse(origin)
 		if err != nil {
@@ -85,6 +93,18 @@ func clusterRequestMeta(r *http.Request) ClusterRequestMeta {
 	ip := net.ParseIP(host)
 	meta.Secure = r.TLS != nil || ip != nil && ip.IsLoopback()
 	return meta
+}
+
+// clusterForwardedIP 返回 X-Real-IP 里的 IP，没有或不是 IP 时为 X-Forwarded-For 的第一个 IP（不是 IP 时为空）
+func clusterForwardedIP(r *http.Request) string {
+	if ip := net.ParseIP(strings.TrimSpace(r.Header.Get("X-Real-IP"))); ip != nil {
+		return ip.String()
+	}
+	first, _, _ := strings.Cut(r.Header.Get("X-Forwarded-For"), ",")
+	if ip := net.ParseIP(strings.TrimSpace(first)); ip != nil {
+		return ip.String()
+	}
+	return ""
 }
 
 // ClusterControllerSummary 为主控的服务器页摘要
@@ -112,12 +132,16 @@ type ClusterNodeSummary struct {
 const clusterPathPrefix = "/api/cluster/"
 
 // clusterControl 在管理接口的路由（control）外加多服务器的接口：集群模式关闭时一律原样交给 control（与没有这一层逐字节相同，
-// 未注册的 /api/cluster/* 照旧 404）；主控有摘要与设置，节点只有摘要。方法不对与没有的路径同样交给 control
+// 未注册的 /api/cluster/* 照旧 404）；主控有摘要与设置（实现了 ClusterFleet 时另有节点接口，见 cluster_nodes.go），节点只有摘要。
+// 方法不对与没有的路径同样交给 control
 func clusterControl(admin ClusterAdmin, control http.Handler) http.Handler {
 	routes := http.NewServeMux()
 	routes.HandleFunc("GET /api/cluster/summary", func(w http.ResponseWriter, r *http.Request) { handleClusterSummary(admin, w, r) })
 	routes.HandleFunc("GET /api/cluster/settings", func(w http.ResponseWriter, r *http.Request) { handleClusterSettings(admin, w, r) })
 	routes.HandleFunc("PUT /api/cluster/settings", func(w http.ResponseWriter, r *http.Request) { handleUpdateClusterSettings(admin, w, r) })
+	if fleet, ok := admin.(ClusterFleet); ok {
+		clusterNodeRoutes(routes, fleet)
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mode := admin.ClusterMode()
 		if mode == "off" || !strings.HasPrefix(r.URL.Path, clusterPathPrefix) ||
@@ -125,8 +149,9 @@ func clusterControl(admin ClusterAdmin, control http.Handler) http.Handler {
 			control.ServeHTTP(w, r)
 			return
 		}
-		if handler, pattern := routes.Handler(r); pattern != "" {
-			handler.ServeHTTP(w, r)
+		if _, pattern := routes.Handler(r); pattern != "" {
+			// 经 ServeHTTP 交给匹配的处理函数：路径里的 {id} 等只有这样才会填进 r.PathValue
+			routes.ServeHTTP(w, r)
 			return
 		}
 		// 方法不对与未注册的路径照旧交给原路由（404 page not found）

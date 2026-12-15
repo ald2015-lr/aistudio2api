@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -305,7 +306,8 @@ func assertPermForTest(t *testing.T, path string, want os.FileMode) {
 // TestFleetMarksInterruptedAtStart 主控启动时停在装机中的节点（D18）：provision.json 停在 running 的步骤标为失败、类别 interrupted，
 // 记录改成装机失败（内存与 state.json），写 L34；没有 provision.json 的按全新的进度标第一步；步骤都做完了、记录还没改成就绪的标最后一步；
 // 装好了的节点不动。只给 root 装机脚本跑完了、不是删除中、秘密读得出来的节点起轮询协程：秘密都在时，root 装机脚本没跑完的、删除中的
-// 也不连；没有秘密文件的不连并加一条摘要的提示（连接换成计数的假连接，不拨号）
+// 也不连；没有秘密文件的不连并加一条摘要的提示（连接换成计数的假连接，不拨号）。处理这些记录（写 state.json）期间添加与重试预约不到
+// （begin），不会有装机在跑时被标成中断
 func TestFleetMarksInterruptedAtStart(t *testing.T) {
 	const running, missing, ready, allDone, deleting, noSecrets = "n-0000000a", "n-0000000b", "n-0000000c", "n-0000000d", "n-0000000e",
 		"n-0000000f"
@@ -313,6 +315,7 @@ func TestFleetMarksInterruptedAtStart(t *testing.T) {
 	var readyProgress []byte
 	var connectMu sync.Mutex
 	connected := map[string]int{}
+	var startWrites, reservedDuringStart atomic.Int32
 	env := newControllerTestEnv(t, controllerTestOptions{
 		before: func(t *testing.T, dir string) {
 			state := fleetTestState(t, dir)
@@ -362,8 +365,18 @@ func TestFleetMarksInterruptedAtStart(t *testing.T) {
 				connectMu.Unlock()
 				return nil, errors.New("测试：不拨号")
 			}
+			f.controller.onStateWrite = func(cluster.ControllerState) {
+				startWrites.Add(1)
+				if _, done, ok := f.begin(context.Background()); ok {
+					done()
+					reservedDuringStart.Add(1)
+				}
+			}
 		},
 	})
+	if startWrites.Load() == 0 || reservedDuringStart.Load() != 0 {
+		t.Fatalf("启动时处理节点记录期间不应预约到：写 state.json %d 次，预约到 %d 次", startWrites.Load(), reservedDuringStart.Load())
+	}
 
 	cases := []struct {
 		id, name, step string
@@ -687,4 +700,56 @@ func TestFleetSettingsFromEnv(t *testing.T) {
 		settings.capacity.formula.ReserveGB != defaults.MemReserveGBValue() {
 		t.Fatalf(".env 没写的两项应为默认值：%+v", settings.capacity.formula)
 	}
+}
+
+// TestFleetReservation 添加与重试接口的生命周期预约（begin、goReserved）：处理完启动时的节点记录之前预约不到；持有预约时 stop 取消它的
+// ctx、等它放开（关闭主控模式的 markDisabled 在 stop 之后，不会与处理函数交错）；停止开始之后预约不到，但已经持有的预约里照样起得来
+// 协程（ctx 已经取消），stop 等它退出；没有预约时 goReserved 不起
+func TestFleetReservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &clusterFleet{nodes: make(map[string]*fleetNode)}
+		f.ctx, f.cancel = context.WithCancel(context.Background())
+		if _, _, ok := f.begin(context.Background()); ok {
+			t.Fatal("处理完启动时的节点记录之前不应预约到")
+		}
+		f.serving = true
+		ctx, done, ok := f.begin(context.Background())
+		if !ok {
+			t.Fatal("启动完之后应预约到")
+		}
+		var returned atomic.Bool
+		go func() {
+			f.stop()
+			returned.Store(true)
+		}()
+		<-ctx.Done()
+		synctest.Wait()
+		if returned.Load() {
+			t.Fatal("预约还在时 stop 不应返回")
+		}
+		if _, _, ok := f.begin(context.Background()); ok {
+			t.Fatal("停止开始之后不应再预约到")
+		}
+		release := make(chan struct{})
+		var interrupted atomic.Bool
+		if !f.goReserved(func(ctx context.Context) {
+			<-release
+			interrupted.Store(ctx.Err() != nil)
+		}) {
+			t.Fatal("持有预约时应起得来协程")
+		}
+		done()
+		synctest.Wait()
+		if returned.Load() {
+			t.Fatal("预约里起的协程还在时 stop 不应返回")
+		}
+		close(release)
+		synctest.Wait()
+		if !returned.Load() || !interrupted.Load() || f.running.Load() != 0 {
+			t.Fatalf("stop 应等协程退出：返回 %v，协程看到取消 %v，在跑 %d", returned.Load(), interrupted.Load(), f.running.Load())
+		}
+		if f.goReserved(func(context.Context) {}) {
+			t.Fatal("没有预约时不应起协程")
+		}
+	})
 }

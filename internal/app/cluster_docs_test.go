@@ -42,8 +42,9 @@ func assertClusterLogPathless(t *testing.T, line string, roots ...string) {
 // 热切换与多服务器设置接口的 L20、L21、L23、L24、L27、L28、L30，与 C3 设置接口逐项修改的 L49（L27 是它的一种，文档里同一行模板）；节点的 L1～L5、L10～L14（含 L12 移不走的那一行）、L29 与节点目录建不出来
 // 的那一行；认领的 L6～L9 与认领时写的 C1 日志（对账、补完与丢弃迁入、暂存、端口归属变化与不归本机的暂停：C1 的文案没有提成函数，取自
 // 真实的场景；几种失败的收尾在测试里造不出来，按源文件里的格式串填值对照，见 c1SourceLine）；C3 节点的 L50（node-settings 改了 nice）、
-// L51（调整浏览器优先级失败）与 L54（节点模式的登录提示，替代带令牌的登录地址）；C3 主控的节点管理与状态查询的 L34（启动时把停下的装机
-// 标为中断）、L36～L42、L52、L55。
+// L51（调整浏览器优先级失败）与 L54（节点模式的登录提示，替代带令牌的登录地址）；C3 主控的节点管理与状态查询的 L34（装机的一步失败，
+// 含启动时把停下的装机标为中断）、L36～L42、L52、L55；装机的 L32（生成主控密钥）、L33（开始装机）、L35（装机完成）、
+// L48（审计日志写入失败）与 L53（重新确认了主机密钥）。
 //
 // 最后对照“## 多服务器”一节的模板行：这一节的每一行都要是这里对照过的模板（文案函数的与 clusterDocCapturedPrefixes 列的 C1 日志），
 // 行数与这些模板去重之后的个数相同：文档多出一行没有对照的模板、或留着已经不写的日志的模板时失败（handoff §4 第 6 项）
@@ -83,8 +84,16 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 		{"集群主控：新装配的生成服务没有接上入口守卫", []string{
 			clusterLogGateMissing("集群模式要求账户目录（AISTUDIO_AUTH_STATES）是单个目录，不能是逗号分隔的多个路径"),
 		}},
+		{"集群主控：已生成主控密钥", []string{clusterLogControllerKeyCreated("SHA256:" + strings.Repeat("A", 43))}},
+		{"集群主控：开始装机", []string{clusterLogProvisionStarted("n1", "n-0a1b2c3d"), clusterLogProvisionStarted("香港-1", "n-0a1b2c3d")}},
 		{"集群主控：装机失败", []string{
 			clusterLogProvisionFailed("n1", "root-setup", clusterInterruptedReason), clusterLogProvisionFailed("香港-1", "probe", "认证失败"),
+			clusterLogProvisionFailed("n1", "root-setup", "root 装机脚本在“apt-update”失败（退出码 100）"),
+		}},
+		{"集群主控：装机完成", []string{clusterLogProvisionDone("n1", 412, 12), clusterLogProvisionDone("香港-1", 0, 1)}},
+		{"集群：审计日志写入失败", []string{clusterLogAuditFailed("打开审计日志: open cluster/audit.jsonl: permission denied")}},
+		{"集群：节点 <名称> 的主机密钥已重新确认", []string{
+			clusterLogNodeRepinned("n1", "SHA256:"+strings.Repeat("A", 43), "SHA256:"+strings.Repeat("B", 43)),
 		}},
 		{"集群：节点 <名称> 疑似失联", []string{
 			clusterLogNodeSuspect("n1", clusterSuspectKeepalive), clusterLogNodeSuspect("n1", clusterSuspectStatus),

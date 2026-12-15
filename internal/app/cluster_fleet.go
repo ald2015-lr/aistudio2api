@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/cluster"
 	"github.com/Mag1cFall/AIStudio2API/internal/cluster/fleet"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
@@ -72,9 +74,17 @@ type clusterFleet struct {
 	audit      *fleet.Audit
 	knownHosts *fleet.KnownHosts
 
-	// keyMu 保护 key（主控密钥：启动时读已有的；第一次添加节点时生成，见之后的提交）
+	// keyMu 保护 key（主控密钥：启动时读已有的；第一次添加节点时生成，L32）
 	keyMu sync.Mutex
 	key   *fleet.ControllerKey
+
+	// probes 为探测结果（600 秒、用一次、至多 32 条，§0.9 第 4 项）
+	probes clusterProbeStore
+	// addMu 让添加服务器的“查重 → 登记”逐次进行（同一 host:port 只登记一次）
+	addMu sync.Mutex
+	// auditMu 保护 auditErrors（写过 L48 的审计错误：同一个错误只写一次）
+	auditMu     sync.Mutex
+	auditErrors []string
 
 	// settings 为主控设置（启动时按 .env 读，之后由保存设置更新）
 	settings atomic.Pointer[clusterFleetSettings]
@@ -86,12 +96,15 @@ type clusterFleet struct {
 	// local 为“本机”一行的机器指标（每个采样周期一次）
 	local clusterLocalSampler
 
-	// runMu 保护 ctx、cancel 与 stopped：启动之后、停止之前才能起协程（wg.Add 不会晚于 wg.Wait）
-	runMu   sync.Mutex
-	ctx     context.Context
-	cancel  context.CancelFunc
-	stopped bool
-	wg      sync.WaitGroup
+	// runMu 保护 ctx、cancel、stopped、serving 与 reserved：启动之后、停止之前才能起协程（wg.Add 不会晚于 wg.Wait）。serving 在启动时
+	// 处理完已有的节点记录之后为真（添加与重试接口这之后才能预约，见 begin）；reserved 为此刻持有的预约数
+	runMu    sync.Mutex
+	ctx      context.Context
+	cancel   context.CancelFunc
+	stopped  bool
+	serving  bool
+	reserved int
+	wg       sync.WaitGroup
 	// running 为此刻在跑的节点管理协程数（只给测试：停止之后为 0）
 	running atomic.Int64
 
@@ -100,17 +113,28 @@ type clusterFleet struct {
 	dialer fleet.Dialer
 	// connect 代替 fleet.Dial 建到节点的连接（状态查询的测试换成假连接）
 	connect func(ctx context.Context, opts fleet.ConnOptions) (clusterNodeConn, error)
-	// bundleSource、bundleOptions 为装机下发的程序包的来源与压缩（nil 为 fleet.DefaultBundleSource；测试用 /bin/sleep 的副本、不压缩）
+	// bundleSource、bundleOptions 为装机下发的程序包的来源与压缩（nil 为 fleet.DefaultBundleSource 与默认压缩级别；测试用
+	// /bin/sleep 的副本、不压缩）
 	bundleSource  *fleet.BundleSource
-	bundleOptions fleet.BundleOptions
+	bundleOptions *fleet.BundleOptions
 	// testHooks 为 root 装机脚本的测试钩子（假的根目录与 PATH 前缀，fleet.TestHooks）
 	testHooks fleet.TestHooks
 	// allowLocalTargets 为真时探测与添加放行回环地址与本机地址（D62；测试的 sshtest 在 127.0.0.1）
 	allowLocalTargets bool
+	// interfaceAddrs 代替 net.InterfaceAddrs 读主控网卡的地址（D62；测试换成读不出来）
+	interfaceAddrs func() ([]net.Addr, error)
+	// hostKeyDir 为主控本机 sshd 主机公钥所在的目录（空为 /etc/ssh；测试换成临时目录）
+	hostKeyDir string
 	// parityLocal 代替在主控本机跑 parity.sh（环境一致性检查的主控一侧）
 	parityLocal func(ctx context.Context) ([]byte, error)
-	// pollInterval 为状态查询与本机采样的周期（0 为 clusterPollInterval）
+	// pollInterval 为状态查询、本机采样与装机等节点启动的查询周期（0 为 clusterPollInterval）
 	pollInterval time.Duration
+	// nodePort 为预检时节点要用的端口（0 为 fleet.DefaultNodePort；测试的假节点接口在随机端口上）
+	nodePort int
+	// provisionHook 在装机的每一步开始之前调用（可以在里面等：ctx 结束时这一步按被中断记）
+	provisionHook func(ctx context.Context, run *provisionRun, step string)
+	// retryHook 在重试接口返回之前调用（这时这一次不要的密码已经清零）
+	retryHook func(input *api.ClusterRetryInput)
 }
 
 // fleetNode 为一台登记的节点在主控内存里的运行状态（记录本身在 state.json，见 clusterControllerRuntime.nodeRecord）
@@ -191,7 +215,7 @@ func (f *clusterFleet) interval() time.Duration {
 //  3. 读已有的主控密钥（没有时不生成）；
 //  4. 每条节点记录：读 provision.json 并把停下的步骤标为中断（Progress.MarkInterrupted，改了就写回），记录为装机中的改成装机失败并写
 //     L34；root 装机脚本跑完了（root_setup_done）、秘密读得出来的启动连接与状态查询协程；
-//  5. 启动“本机”一行的采样协程。
+//  5. 启动“本机”一行的采样协程；之后添加与重试接口才能预约（begin：第 4 步处理记录时不会有装机在跑）。
 //
 // 协程都随 ctx 与 stop 结束
 func (f *clusterFleet) start(parent context.Context, cfg config.Config) {
@@ -229,6 +253,9 @@ func (f *clusterFleet) start(parent context.Context, cfg config.Config) {
 		f.startPolling(node)
 	}
 	f.startLocalSampler()
+	f.runMu.Lock()
+	f.serving = !f.stopped
+	f.runMu.Unlock()
 }
 
 // stop 停止节点管理：取消全部协程、关闭到节点的连接，等协程都退出（可以重复调用；没有启动时什么也不做）
@@ -265,6 +292,51 @@ func (f *clusterFleet) goFleet(parent context.Context, run func(ctx context.Cont
 		defer f.wg.Done()
 		defer f.running.Add(-1)
 		run(parent)
+	}()
+	return true
+}
+
+// begin 预约节点管理的生命周期（添加与重试接口在整个处理期间持有，D28）：节点管理已经启动、处理完启动时的节点记录、还没有停止时返回
+// ctx（parent 的子 ctx，节点管理停止时一并取消：解析主机名等不拖住停止）与 done（处理函数返回时调用一次），否则返回假。持有期间 stop
+// 的 wg.Wait 等处理函数返回，所以关闭主控模式时 markDisabled 之后不会再有处理函数写节点记录；处理函数起的装机协程一定起得来
+// （goReserved）
+func (f *clusterFleet) begin(parent context.Context) (context.Context, func(), bool) {
+	f.runMu.Lock()
+	defer f.runMu.Unlock()
+	if !f.serving || f.stopped {
+		return nil, nil, false
+	}
+	f.wg.Add(1)
+	f.reserved++
+	ctx, cancel := context.WithCancel(parent)
+	stopAfter := context.AfterFunc(f.ctx, cancel)
+	return ctx, func() {
+		stopAfter()
+		cancel()
+		f.runMu.Lock()
+		f.reserved--
+		f.runMu.Unlock()
+		f.wg.Done()
+	}, true
+}
+
+// goReserved 在调用方持有的预约（begin）里起一个协程：stop 已经开始时照样起（ctx 已经取消，协程在第一个检查点收尾），stop 的 wg.Wait
+// 等它。没有任何预约时不起，返回假（调用方的用法不对）
+func (f *clusterFleet) goReserved(run func(ctx context.Context)) bool {
+	f.runMu.Lock()
+	if f.reserved == 0 {
+		f.runMu.Unlock()
+		return false
+	}
+	// 预约在 wg 里占着一个计数，这时的 wg.Add 可以与 stop 的 wg.Wait 并发
+	ctx := f.ctx
+	f.wg.Add(1)
+	f.running.Add(1)
+	f.runMu.Unlock()
+	go func() {
+		defer f.wg.Done()
+		defer f.running.Add(-1)
+		run(ctx)
 	}()
 	return true
 }

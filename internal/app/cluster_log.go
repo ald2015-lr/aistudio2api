@@ -285,3 +285,28 @@ func clusterLogNodeInert(name, reason string) string {
 func clusterLogNodeKeyRefused(name string) string {
 	return "集群：节点 " + name + " 拒绝了主控密钥 | 主控的 IP 变了或密钥被删，请在服务器页重新授权"
 }
+
+// clusterLogControllerKeyCreated 为 L32：第一次添加节点时生成了主控密钥（fingerprint 为公钥的 SHA256 指纹，公开的）
+func clusterLogControllerKeyCreated(fingerprint string) string {
+	return "集群主控：已生成主控密钥 | 指纹=" + fingerprint
+}
+
+// clusterLogProvisionStarted 为 L33：添加服务器（或重试、重新授权）开始装机
+func clusterLogProvisionStarted(name, id string) string {
+	return "集群主控：开始装机 | 节点=" + name + "（" + id + "）"
+}
+
+// clusterLogProvisionDone 为 L35：装机的最后一步完成，节点就绪（seconds 为这一次装机的用时，capacity 为节点的容量）
+func clusterLogProvisionDone(name string, seconds, capacity int) string {
+	return fmt.Sprintf("集群主控：装机完成，节点就绪 | 节点=%s | 用时=%ds | 容量=%d", name, seconds, capacity)
+}
+
+// clusterLogAuditFailed 为 L48：审计日志（runtime/cluster/audit.jsonl）写不进去（reason 不带绝对路径；同一个错误只写一次），操作照常进行
+func clusterLogAuditFailed(reason string) string {
+	return "集群：审计日志写入失败 | 错误=" + reason
+}
+
+// clusterLogNodeRepinned 为 L53：重新确认了节点的主机密钥（D63；两个指纹都是公开的）
+func clusterLogNodeRepinned(name, oldFingerprint, newFingerprint string) string {
+	return "集群：节点 " + name + " 的主机密钥已重新确认 | 旧=" + oldFingerprint + " | 新=" + newFingerprint
+}

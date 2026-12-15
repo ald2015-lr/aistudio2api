@@ -65,6 +65,9 @@ type clusterControllerRuntime struct {
 	// 停止（关闭主控模式时 markDisabled 之后不再有节点记录写进 state.json）
 	fleet *clusterFleet
 
+	// onStateWrite 只给测试：每次写好 state.json 之后调用（写入的快照；看关闭主控模式之后还有没有写入）
+	onStateWrite func(cluster.ControllerState)
+
 	// stateWriteMu 让 state.json 的写入逐次进行：markDisabled 与节点记录的增删改各自“在 mu 内改内存、取快照 → 写文件”，两个写入方
 	// 交错时后写的会用旧快照盖掉先写的改动。锁的顺序：stateWriteMu → mu（收编时的那一次写在运行状态建好之前，不经这把锁）
 	stateWriteMu sync.Mutex
@@ -632,6 +635,9 @@ func (controller *clusterControllerRuntime) stateSnapshotLocked() cluster.Contro
 func (controller *clusterControllerRuntime) writeState(state cluster.ControllerState) error {
 	if err := cluster.WriteControllerState(filepath.Join(controller.dir, cluster.ControllerStateFile), state); err != nil {
 		return errors.New(clusterErrorText(err, controller.dir))
+	}
+	if hook := controller.onStateWrite; hook != nil {
+		hook(state)
 	}
 	return nil
 }

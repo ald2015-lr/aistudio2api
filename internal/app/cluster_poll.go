@@ -135,6 +135,10 @@ type clusterNodeLive struct {
 	// hostKeyChanged、keyRefused 为最近一次连接被 known_hosts 拒绝（主机密钥变了）、公钥认证被拒绝；重新授权之后清掉
 	hostKeyChanged bool
 	keyRefused     bool
+	// repinned 为主机密钥变了之后重试接口重新钉住的指纹（D63）。这时 hostKeyChanged 仍为真：轮询协程照旧等到这一次重新授权连上
+	// （connect）才重新连接，下一次重试也照旧按重新授权跑；重新授权在 connect 之前失败（多半是密码输错）时，主机密钥已经确认过，重试只要
+	// 密码。轮询协程重新连接或再被 known_hosts 拒绝时清掉
+	repinned string
 	// restarting 为上一次算状态时重启操作在跑（结束时失联的计时从结束的时刻重新起算）
 	restarting bool
 	// boot 为节点进程的启动时刻（最近一次状态的 time − boot_ms）
@@ -273,7 +277,7 @@ func (f *clusterFleet) poll(ctx context.Context, node *fleetNode) {
 			p.dropConn()
 			p.backoff = time.Second
 			node.live.mu.Lock()
-			node.live.hostKeyChanged, node.live.keyRefused = false, false
+			node.live.hostKeyChanged, node.live.keyRefused, node.live.repinned = false, false, ""
 			node.live.lastSuccess = f.now()
 			node.live.status, node.live.statusFailures, node.live.successes = nil, 0, 0
 			node.live.protoRefused, node.live.refusedProto = false, ""
@@ -323,7 +327,7 @@ func (p *clusterPoller) dial(ctx context.Context) bool {
 		live.mu.Lock()
 		switch {
 		case errors.Is(err, fleet.ErrHostKeyChanged):
-			live.hostKeyChanged = true
+			live.hostKeyChanged, live.repinned = true, ""
 		case errors.Is(err, fleet.ErrKeyRefused):
 			live.keyRefused = true
 		default:
@@ -406,7 +410,7 @@ func (p *clusterPoller) handleEvents() (dropped bool) {
 		case fleet.ConnReconnected:
 			live.connected, live.keepaliveSuspect = true, false
 		case fleet.ConnHostKeyChanged:
-			live.hostKeyChanged = true
+			live.hostKeyChanged, live.repinned = true, ""
 		case fleet.ConnKeyRefused:
 			live.keyRefused = true
 		}
