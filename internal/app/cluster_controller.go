@@ -2,8 +2,11 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
+	"maps"
+	"net/http"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -53,7 +56,18 @@ type clusterControllerRuntime struct {
 	// log 写一行多服务器的运行日志（service 来源）；默认为 manager 的运行日志
 	log func(level, message string)
 
+	// publish 发一条管理事件（/api/events 的 cluster 事件，D40）；默认为 manager 的事件流，没有接上时不发
+	publish func(api.AdminEvent)
+
 	manager *runtimeManager
+
+	// fleet 为节点管理（登记的节点、到节点的连接与状态查询，见 cluster_fleet.go）：startup 在登记协程之后启动，stop 在登记协程之前
+	// 停止（关闭主控模式时 markDisabled 之后不再有节点记录写进 state.json）
+	fleet *clusterFleet
+
+	// stateWriteMu 让 state.json 的写入逐次进行：markDisabled 与节点记录的增删改各自“在 mu 内改内存、取快照 → 写文件”，两个写入方
+	// 交错时后写的会用旧快照盖掉先写的改动。锁的顺序：stateWriteMu → mu（收编时的那一次写在运行状态建好之前，不经这把锁）
+	stateWriteMu sync.Mutex
 
 	// mu 保护 state、adopt 与 warnings
 	mu    sync.Mutex
@@ -96,6 +110,7 @@ func newClusterControllerRuntime(
 	}
 	controller.accountIDs = controller.poolAccountIDs
 	controller.segment = controller.poolSegment
+	controller.fleet = newClusterFleet(controller)
 	return controller
 }
 
@@ -227,6 +242,9 @@ func (controller *clusterControllerRuntime) attach(manager *runtimeManager) {
 	controller.manager = manager
 	if controller.log == nil {
 		controller.log = func(level, message string) { manager.requests.logDurable("service", level, message) }
+	}
+	if controller.publish == nil {
+		controller.publish = manager.requests.publish
 	}
 }
 
@@ -482,7 +500,7 @@ func (controller *clusterControllerRuntime) addWarning(warning string) {
 
 // startup 为主控启动（startCluster 在装配初始生成服务之后、开始监听之前调用；热开启主控模式时 enableController 在换上快照之后调用）：
 // 同步 flush 一次（收编写 L15；不是收编时补登记了账户写 L17，再写 L16），IP 池为静态、没有开启固定分配时写 L22 并进摘要的提示，
-// 最后启动登记协程（随 ctx 结束）
+// 再启动登记协程，最后启动节点管理（clusterFleet.start；cfg 只在读不出 .env 时代替它）。两者都随 ctx 结束
 func (controller *clusterControllerRuntime) startup(ctx context.Context, cfg config.Config) {
 	controller.mu.Lock()
 	adopting := controller.adopt
@@ -500,6 +518,7 @@ func (controller *clusterControllerRuntime) startup(ctx context.Context, cfg con
 	}
 	controller.checkEgress(cfg)
 	controller.start(ctx)
+	controller.fleet.start(ctx, cfg)
 }
 
 // checkEgress 检查 IP 池的出口形态：静态、没有开启固定分配（errClusterStaticUnfixed）时写 L22 并进摘要的提示
@@ -558,8 +577,10 @@ func (controller *clusterControllerRuntime) run(ctx context.Context, done chan s
 	}
 }
 
-// stop 停止登记协程并等它最后一次 flush 写完（可以重复调用；没有启动时什么也不做）
+// stop 先停止节点管理（取消装机与状态查询、关闭到节点的连接并等协程退出），再停止登记协程并等它最后一次 flush 写完（可以重复调用；
+// 没有启动时什么也不做）
 func (controller *clusterControllerRuntime) stop() {
+	controller.fleet.stop()
 	controller.runMu.Lock()
 	cancel, done := controller.cancel, controller.done
 	controller.runMu.Unlock()
@@ -590,15 +611,144 @@ func (controller *clusterControllerRuntime) nodesHoldAccounts() bool {
 // markDisabled 在 state.json 里记下关闭主控模式的时刻（disabled_at；关闭主控模式时，登记协程停止之后调用）。之后以主控启动或热开启时
 // 重新收编，集群模式关闭时启动不再写 L25。错误不带绝对路径
 func (controller *clusterControllerRuntime) markDisabled() error {
+	controller.stateWriteMu.Lock()
+	defer controller.stateWriteMu.Unlock()
 	controller.mu.Lock()
 	at := controller.now()
 	controller.state.DisabledAt = &at
-	state := controller.state
+	state := controller.stateSnapshotLocked()
 	controller.mu.Unlock()
+	return controller.writeState(state)
+}
+
+// stateSnapshotLocked 返回要写进 state.json 的快照（节点表另复制一份：写文件在 mu 之外）。调用方持有 mu
+func (controller *clusterControllerRuntime) stateSnapshotLocked() cluster.ControllerState {
+	state := controller.state
+	state.Nodes = maps.Clone(controller.state.Nodes)
+	return state
+}
+
+// writeState 把快照写进 state.json（调用方持有 stateWriteMu）。错误不带绝对路径
+func (controller *clusterControllerRuntime) writeState(state cluster.ControllerState) error {
 	if err := cluster.WriteControllerState(filepath.Join(controller.dir, cluster.ControllerStateFile), state); err != nil {
 		return errors.New(clusterErrorText(err, controller.dir))
 	}
 	return nil
+}
+
+// errClusterNodeUnknown 为没有这个节点（节点记录不在 state.json 里）
+var errClusterNodeUnknown = &adminOperationError{status: http.StatusNotFound, code: "cluster_node_unknown", message: "集群：没有这个节点"}
+
+// nodeRecord 返回一个节点的记录；没有或读不出来时第二个值为假
+func (controller *clusterControllerRuntime) nodeRecord(id string) (cluster.NodeRecord, bool) {
+	controller.mu.Lock()
+	raw, exists := controller.state.Nodes[id]
+	controller.mu.Unlock()
+	if !exists {
+		return cluster.NodeRecord{}, false
+	}
+	var record cluster.NodeRecord
+	if json.Unmarshal(raw, &record) != nil || record.Validate() != nil {
+		return cluster.NodeRecord{}, false
+	}
+	return record, true
+}
+
+// nodeRecords 返回全部读得出来的节点记录（节点 ID → 记录；读不出来的不返回，见 cluster.ControllerState.NodeRecords）
+func (controller *clusterControllerRuntime) nodeRecords() map[string]cluster.NodeRecord {
+	controller.mu.Lock()
+	state := controller.stateSnapshotLocked()
+	controller.mu.Unlock()
+	records, _ := state.NodeRecords()
+	return records
+}
+
+// updateNodeRecord 改一个节点的记录并写进 state.json：fn 在 mu 内拿到记录的副本，返回假时不改、不写。改过的记录要通过校验（不通过时
+// 不改）。没有这个节点时回 errClusterNodeUnknown。写不进去时写 L28（C2 的那一行）并返回错误，内存里的记录保留改动（下一次写入时一起
+// 写进文件；主控重启之后按文件里的记录，装机中的按中断处理）
+func (controller *clusterControllerRuntime) updateNodeRecord(id string, fn func(*cluster.NodeRecord) bool) error {
+	controller.stateWriteMu.Lock()
+	defer controller.stateWriteMu.Unlock()
+	controller.mu.Lock()
+	raw, exists := controller.state.Nodes[id]
+	if !exists {
+		controller.mu.Unlock()
+		return errClusterNodeUnknown
+	}
+	var record cluster.NodeRecord
+	if err := json.Unmarshal(raw, &record); err != nil {
+		controller.mu.Unlock()
+		return errors.New("集群：节点记录读不出来")
+	}
+	if !fn(&record) {
+		controller.mu.Unlock()
+		return nil
+	}
+	if err := controller.state.SetNodeRecord(id, record); err != nil {
+		controller.mu.Unlock()
+		return err
+	}
+	state := controller.stateSnapshotLocked()
+	controller.mu.Unlock()
+	return controller.writeStateLogged(state)
+}
+
+// addNodeRecord 登记一个新节点并写进 state.json（记录要通过校验）。写不进去时写 L28、内存里去掉这条记录，返回错误
+func (controller *clusterControllerRuntime) addNodeRecord(id string, record cluster.NodeRecord) error {
+	controller.stateWriteMu.Lock()
+	defer controller.stateWriteMu.Unlock()
+	controller.mu.Lock()
+	if _, exists := controller.state.Nodes[id]; exists {
+		controller.mu.Unlock()
+		return errors.New("集群：节点 ID 重复")
+	}
+	if err := controller.state.SetNodeRecord(id, record); err != nil {
+		controller.mu.Unlock()
+		return err
+	}
+	state := controller.stateSnapshotLocked()
+	controller.mu.Unlock()
+	if err := controller.writeStateLogged(state); err != nil {
+		controller.mu.Lock()
+		controller.state.DeleteNodeRecord(id)
+		controller.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// removeNodeRecord 从 state.json 删掉一个节点的记录（没有时什么也不做）。写不进去时写 L28、内存里放回这条记录，返回错误
+func (controller *clusterControllerRuntime) removeNodeRecord(id string) error {
+	controller.stateWriteMu.Lock()
+	defer controller.stateWriteMu.Unlock()
+	controller.mu.Lock()
+	raw, exists := controller.state.Nodes[id]
+	if !exists {
+		controller.mu.Unlock()
+		return nil
+	}
+	controller.state.DeleteNodeRecord(id)
+	state := controller.stateSnapshotLocked()
+	controller.mu.Unlock()
+	if err := controller.writeStateLogged(state); err != nil {
+		controller.mu.Lock()
+		if controller.state.Nodes == nil {
+			controller.state.Nodes = map[string]json.RawMessage{}
+		}
+		controller.state.Nodes[id] = raw
+		controller.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
+// writeStateLogged 写 state.json（调用方持有 stateWriteMu），写不进去时写 L28 并返回错误（不带绝对路径）
+func (controller *clusterControllerRuntime) writeStateLogged(state cluster.ControllerState) error {
+	err := controller.writeState(state)
+	if err != nil {
+		controller.logLine("WARN", clusterLogStateWriteFailed(err.Error()))
+	}
+	return err
 }
 
 // summary 返回服务器页的摘要：主控 ID、节点数、归属表里属于本机的账户数与提示

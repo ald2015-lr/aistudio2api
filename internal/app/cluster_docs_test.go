@@ -42,7 +42,8 @@ func assertClusterLogPathless(t *testing.T, line string, roots ...string) {
 // 热切换与多服务器设置接口的 L20、L21、L23、L24、L27、L28、L30，与 C3 设置接口逐项修改的 L49（L27 是它的一种，文档里同一行模板）；节点的 L1～L5、L10～L14（含 L12 移不走的那一行）、L29 与节点目录建不出来
 // 的那一行；认领的 L6～L9 与认领时写的 C1 日志（对账、补完与丢弃迁入、暂存、端口归属变化与不归本机的暂停：C1 的文案没有提成函数，取自
 // 真实的场景；几种失败的收尾在测试里造不出来，按源文件里的格式串填值对照，见 c1SourceLine）；C3 节点的 L50（node-settings 改了 nice）、
-// L51（调整浏览器优先级失败）与 L54（节点模式的登录提示，替代带令牌的登录地址）。
+// L51（调整浏览器优先级失败）与 L54（节点模式的登录提示，替代带令牌的登录地址）；C3 主控的节点管理与状态查询的 L34（启动时把停下的装机
+// 标为中断）、L36～L42、L52、L55。
 //
 // 最后对照“## 多服务器”一节的模板行：这一节的每一行都要是这里对照过的模板（文案函数的与 clusterDocCapturedPrefixes 列的 C1 日志），
 // 行数与这些模板去重之后的个数相同：文档多出一行没有对照的模板、或留着已经不写的日志的模板时失败（handoff §4 第 6 项）
@@ -82,6 +83,25 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 		{"集群主控：新装配的生成服务没有接上入口守卫", []string{
 			clusterLogGateMissing("集群模式要求账户目录（AISTUDIO_AUTH_STATES）是单个目录，不能是逗号分隔的多个路径"),
 		}},
+		{"集群主控：装机失败", []string{
+			clusterLogProvisionFailed("n1", "root-setup", clusterInterruptedReason), clusterLogProvisionFailed("香港-1", "probe", "认证失败"),
+		}},
+		{"集群：节点 <名称> 疑似失联", []string{
+			clusterLogNodeSuspect("n1", clusterSuspectKeepalive), clusterLogNodeSuspect("n1", clusterSuspectStatus),
+			clusterLogNodeSuspect("香港-1", clusterSuspectClosed),
+		}},
+		{"集群：节点 <名称> 失联", []string{clusterLogNodeLost("n1", 90)}},
+		{"集群：节点 <名称> 恢复连接", []string{clusterLogNodeRecovered("n1")}},
+		{"集群：节点 <名称> 的主机密钥与登记的不同", []string{clusterLogNodeHostKeyChanged("n1")}},
+		{"集群：节点 <名称> 协议主版本不同", []string{
+			clusterLogNodeIncompatible("n1", "2.0", cluster.ProtoVersion()), clusterLogNodeIncompatible("n1", clusterUnknownValue, "1.0"),
+		}},
+		{"集群：节点 <名称> 时钟偏差", []string{clusterLogNodeClockSkew("n1", 5), clusterLogNodeClockSkew("n1", -40)}},
+		{"集群：节点 <名称> 运行的程序与下发的不同", []string{clusterLogNodeVersionMismatch("n1", "0123456789ab", "ba9876543210")}},
+		{"集群：节点 <名称> 处于惰性", []string{
+			clusterLogNodeInert("n1", clusterInertLabels[clusterInertModeMismatch]), clusterLogNodeInert("n1", clusterUnknownValue),
+		}},
+		{"集群：节点 <名称> 拒绝了主控密钥", []string{clusterLogNodeKeyRefused("n1")}},
 		{"集群节点：等待主控分配", []string{clusterLogNodeWaiting("n-0a1b")}},
 		{"集群节点：节点身份存在但模式不是 node", []string{clusterLogNodeModeMismatch("off"), clusterLogNodeModeMismatch(clusterEmptyValue)}},
 		{"集群节点：缺少节点身份", []string{clusterLogNodeIdentityMissing()}},

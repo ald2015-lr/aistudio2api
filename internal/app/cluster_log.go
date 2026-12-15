@@ -226,3 +226,62 @@ func clusterLogNodeReniceFailed(processes int, reason string) string {
 func clusterLogNodeLoginHint(tokenPath string) string {
 	return "管理页面登录地址：在主控的服务器页用“显示直连管理地址”获取（令牌保存在 " + tokenPath + "）"
 }
+
+// clusterLogProvisionFailed 为 L34：装机的一步失败（含被中断：主控重启或关闭了主控模式时停在装机中的节点）。name 为节点名称，step 为
+// 步骤名（fleet.Step*），reason 为打过码、不带绝对路径与“|”的原因
+func clusterLogProvisionFailed(name, step, reason string) string {
+	return "集群主控：装机失败 | 节点=" + name + " | 步骤=" + step + " | 原因=" + reason
+}
+
+// 节点进入疑似失联的原因（L36）
+const (
+	clusterSuspectKeepalive = "保活连续 3 次失败"
+	clusterSuspectStatus    = "状态查询连续 3 次失败"
+	clusterSuspectClosed    = "连接断开"
+)
+
+// clusterLogNodeSuspect 为 L36：节点进入疑似失联（reason 为 clusterSuspect* 之一；重启节点进程期间不写）
+func clusterLogNodeSuspect(name, reason string) string {
+	return "集群：节点 " + name + " 疑似失联 | " + reason
+}
+
+// clusterLogNodeLost 为 L37：节点进入失联（seconds 为最近一次成功的状态查询以来的秒数）
+func clusterLogNodeLost(name string, seconds int) string {
+	return fmt.Sprintf("集群：节点 %s 失联 | 已 %d 秒没有回应", name, seconds)
+}
+
+// clusterLogNodeRecovered 为 L38：节点从疑似失联或失联恢复（连续 2 次状态查询成功）
+func clusterLogNodeRecovered(name string) string {
+	return "集群：节点 " + name + " 恢复连接"
+}
+
+// clusterLogNodeHostKeyChanged 为 L39：连接节点时主机密钥与登记的不同，已拒绝连接（每次进入这个状态写一次）
+func clusterLogNodeHostKeyChanged(name string) string {
+	return "集群：节点 " + name + " 的主机密钥与登记的不同，已拒绝连接 | 要在服务器页重新确认指纹"
+}
+
+// clusterLogNodeIncompatible 为 L40：节点的协议主版本与主控不同（nodeVersion 为节点报的版本，写法不对时为“未知”）
+func clusterLogNodeIncompatible(name, nodeVersion, controllerVersion string) string {
+	return "集群：节点 " + name + " 协议主版本不同，不再对接 | 节点=" + nodeVersion + " | 主控=" + controllerVersion
+}
+
+// clusterLogNodeClockSkew 为 L41：节点时钟与主控的偏差超过 2 秒（seconds 为偏差的整秒数，绝对值向上取整，节点快为正；每次越过 2 秒写
+// 一次，越过之后降到 1.5 秒及以内才算回来）
+func clusterLogNodeClockSkew(name string, seconds int) string {
+	return fmt.Sprintf("集群：节点 %s 时钟偏差 %d 秒", name, seconds)
+}
+
+// clusterLogNodeVersionMismatch 为 L42：节点运行的程序与装机时下发的不同（两个 sha256 各取前 12 位）
+func clusterLogNodeVersionMismatch(name, nodeSHA, shippedSHA string) string {
+	return "集群：节点 " + name + " 运行的程序与下发的不同 | 节点=" + nodeSHA + " | 下发=" + shippedSHA
+}
+
+// clusterLogNodeInert 为 L52：节点进入惰性、不能接管账户（reason 为中文原因，节点报了不认识的原因时为“未知”）
+func clusterLogNodeInert(name, reason string) string {
+	return "集群：节点 " + name + " 处于惰性，不能接管账户 | 原因=" + reason
+}
+
+// clusterLogNodeKeyRefused 为 L55：节点拒绝了主控密钥（每次进入这个状态写一次）
+func clusterLogNodeKeyRefused(name string) string {
+	return "集群：节点 " + name + " 拒绝了主控密钥 | 主控的 IP 变了或密钥被删，请在服务器页重新授权"
+}

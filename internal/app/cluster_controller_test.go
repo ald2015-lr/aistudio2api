@@ -37,6 +37,8 @@ type controllerTestOptions struct {
 	pool      *config.ProxyPool
 	// before 在写好 .env 与账户之后、启动判定之前调用（dir 为 runtime/cluster，相对工作目录）：预先写归属表、state.json 与固定分配表
 	before func(t *testing.T, dir string)
+	// fleet 在启动判定之后、startCluster 之前调用：设节点管理只给测试的字段（连接、周期等）
+	fleet func(f *clusterFleet)
 }
 
 // controllerTestEnv 为主控测试的运行环境
@@ -103,11 +105,17 @@ func newControllerTestEnv(t *testing.T, options controllerTestOptions) *controll
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join("runtime", "cluster")
 	if options.before != nil {
-		options.before(t, dir)
+		options.before(t, filepath.Join("runtime", "cluster"))
 	}
+	return startControllerTestEnv(t, loaded, options)
+}
 
+// startControllerTestEnv 在当前工作目录（newControllerTestEnv 写好的 .env 与账户）按 runCommand 的接线装配一个主控的管理器：重启进程
+// 的测试在关掉前一个之后用它再装配一次
+func startControllerTestEnv(t *testing.T, loaded config.Config, options controllerTestOptions) *controllerTestEnv {
+	t.Helper()
+	dir := filepath.Join("runtime", "cluster")
 	startup, err := prepareClusterStartup(".env", loaded, time.Now)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +124,9 @@ func newControllerTestEnv(t *testing.T, options controllerTestOptions) *controll
 		t.Fatalf("应判定为主控：%+v", startup)
 	}
 	startup.controller.debounce, startup.controller.tick = time.Hour, time.Hour
+	if options.fleet != nil {
+		options.fleet(startup.controller.fleet)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	lifecycle, stop := context.WithCancel(ctx)
 	manager, err := newRuntimeManagerWith(ctx, lifecycle, ".env", loaded, dataConfigOverrides{}, startup)

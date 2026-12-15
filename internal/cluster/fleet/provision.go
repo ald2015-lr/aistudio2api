@@ -450,17 +450,29 @@ func (r *Runner) runStep(ctx context.Context, p *Progress, index int) error {
 // save 原子写 provision.json（Updated 改为现在）并调用 OnChange
 func (r *Runner) save(p *Progress) error {
 	p.Updated = r.now()
-	data, err := json.MarshalIndent(p, "", "  ")
-	if err != nil {
-		return &StepError{Category: CategoryInternal, Text: "编码装机进度失败"}
-	}
-	if err := cluster.WriteFileAtomic(r.Path, append(data, '\n')); err != nil {
+	if err := WriteProgress(r.Path, *p); err != nil {
+		if errors.Is(err, errProgressEncode) {
+			return &StepError{Category: CategoryInternal, Text: "编码装机进度失败"}
+		}
 		return r.pathless(fmt.Errorf("保存装机进度: %w", err))
 	}
 	if r.OnChange != nil {
 		r.OnChange(p.clone())
 	}
 	return nil
+}
+
+// errProgressEncode 为装机进度编码失败
+var errProgressEncode = errors.New("编码装机进度失败")
+
+// WriteProgress 把进度原子写进 path（provision.json，0600；缩进两格、末尾换行，与 Runner 写的相同），所在目录由调用方建好。
+// 主控启动时把停下的装机标为中断之后用它写回（Progress.MarkInterrupted）
+func WriteProgress(path string, p Progress) error {
+	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return errProgressEncode
+	}
+	return cluster.WriteFileAtomic(path, append(data, '\n'))
 }
 
 // now 返回 Runner 的当前时间

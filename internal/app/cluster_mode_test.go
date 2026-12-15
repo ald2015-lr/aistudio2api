@@ -574,7 +574,8 @@ func TestPrepareClusterStartupNodeDecision(t *testing.T) {
 
 // TestRunCommandOffNoClusterSideEffects 集群模式关闭时 runCommand 的接线（prepareClusterStartup → newRuntimeManagerWith → startCluster）
 // 与不经 prepareClusterStartup、startCluster 的旧入口 newRuntimeManager 装配同一份金样场景（AUTO_START=true），两边规范化后的运行日志、
-// 固定分配表与关闭后的文件树逐项相同，都记下了初始实例，没有 runtime/cluster；autoStartAtBoot 照常为真。旧入口同样经 newRuntimeManagerWith
+// 固定分配表与关闭后的文件树逐项相同，都记下了初始实例，没有 runtime/cluster、没有启动节点管理（clusterFleetStarts 不变，§0.10）；
+// autoStartAtBoot 照常为真。旧入口同样经 newRuntimeManagerWith
 // 与 gateFor、处理器同样带多服务器的钩子，所以这里只隔离出启动判定与 startCluster 两步；与 6893ec9 的逐字节相同由金样的 testdata 保证
 func TestRunCommandOffNoClusterSideEffects(t *testing.T) {
 	type result struct {
@@ -585,6 +586,7 @@ func TestRunCommandOffNoClusterSideEffects(t *testing.T) {
 	}
 	run := func(t *testing.T, legacy bool) result {
 		loaded := clusterOffFixture(t, true)
+		fleetStarts := clusterFleetStarts.Load()
 		env := startClusterOffEnv(t, loaded, legacy)
 		var got result
 		got.phases = append(got.phases, env.phase("装配"))
@@ -597,6 +599,9 @@ func TestRunCommandOffNoClusterSideEffects(t *testing.T) {
 		got.files = clusterOffFiles(t)
 		if _, err := os.Lstat(filepath.Join("runtime", "cluster")); !os.IsNotExist(err) {
 			t.Fatalf("集群模式关闭时不应有 runtime/cluster：%v", err)
+		}
+		if started := clusterFleetStarts.Load() - fleetStarts; started != 0 {
+			t.Fatalf("集群模式关闭时不应启动节点管理：%d 次", started)
 		}
 		return got
 	}
