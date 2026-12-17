@@ -269,6 +269,7 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 | 77 | 78 | Paid 标记，值 `2` 时显示 Paid |
 | 78 | 79 | Interaction 配置：索引 2 为后台任务，索引 3 类型 `1` 为 agent、`2` 为模型 |
 | 82 | 83 | 模型访问方式 |
+| 90 | 91 | 图片默认分辨率码（官网没改分辨率时发送的那一档，码值同图片分辨率，另有 `5=8K`；只对 NB3 范围的行记下，见下文） |
 
 能力码映射：
 
@@ -316,7 +317,7 @@ field 1 是 `request_key`，field 2 是 `botguard_response`。正确 proof、损
 | 类型 | 码值映射 |
 | --- | --- |
 | 图片/视频宽高比 | `1=1:1`、`2=9:16`、`3=16:9`、`4=3:4`、`5=4:3`、`6=3:2`、`7=2:3`、`8=5:4`、`9=4:5`、`10=21:9`、`11=9:21`、`12=1:4`、`13=4:1`、`14=1:8`、`15=8:1` |
-| 图片分辨率 | `1=1K`、`2=2K`、`3=4K`、`4=512` |
+| 图片分辨率 | `1=1K`、`2=2K`、`3=4K`、`4=512`（field 77 里的 `5=8K` 不列进 `image_output_resolutions`，见下文 NB3 范围） |
 | 视频时长 | `1=5s`、`2=6s`、`3=7s`、`4=8s`、`5=4s` |
 | 视频分辨率 | `1=720p`、`2=1080p`、`3=4k`、`4=368p`、`5=360p` |
 
@@ -335,6 +336,15 @@ field 57 alias 可以是 `["models/<ALIAS>"]`，也可以是 repeated row；row 
 ```
 
 示例中的时长范围为示意，以实时目录为准。
+
+**NB3 范围（gemini-nano-banana-3 这一代图片模型）**：图片模型（能力码 21、没有视频码 20）满足以下任一条时算在 NB3 范围（`aistudio.ImageV3Model`）：field 91 的默认分辨率在 2K 及以上，或带能力码 102（能指定背景）。默认 1K 的图片模型带了 field 91 也不算（与原先的默认分辨率相同），例如带 field 91=1 的 nano-banana-2.1 照旧。编码层按所选账户自己的目录行判断，协议层按各账户合并后的目录判断（能力码取或、默认分辨率取较大的一档）。只对 NB3 范围的行记下的几项：
+
+- field 91（默认分辨率）：`1=1K`、`2=2K`、`3=4K`、`4=512`、`5=8K`；不是整数（字符串、对象、数组）或不在表里时当没有，不让整份目录失败；
+- field 77 的码 `5`（8K）：只记下，`image_output_resolutions` 照旧不列（8K 暂不对外）；
+- 能力码 102：能指定背景（本步只记下）；
+- 能力码 64：可以发送最大输出（GenerationConfig field 4）。NB3 范围的行没有码 64 时不发最大输出，与官网相同（见 [GenerateContent](#generatecontent)）。
+
+这几项不写进模型对象的 JSON（与 `ExtraHighThinking` 相同）：账户目录指纹不变，升级后不会整批重新同步目录（图片模型的目录行带 field 79 时例外，见 [Omni Interaction](#omni-interaction)）。默认分辨率与 8K 进目录内容键，只差这两项的两份含 NB3 的目录不共用一份；不在范围的行（含带 field 91=1、分辨率列表含码 5 的旧图片模型）这几项全为空，内容键、共用目录与合并结果与原先相同。
 
 ### CountTokens
 
@@ -1237,6 +1247,8 @@ OpenAI 文件入口接收 `multipart/form-data` 的 `file` 与 `purpose`，单�
 
 2026-11 起 Google 逐个账户给 `gemini-4-argon`、`gemini-4-neon` 等普通文本模型的目录加上 field 79 `[null,null,1,2]`（类型为模型、field 3 为 1）：按 field 3 算作后台任务，不经 CreateInteractionStream，照常经 GenerateContent 生成，也不算 Interaction 模型（不标 `interactions_api`，照常接模型名后缀、`long-` 续写、Build 通道与额度用完改用）。
 
+图片模型（能力码 21、没有视频码 20）的目录行带 field 79、且这项配置原本会让它算作 Interaction 模型（类型 `1` 的 agent，或与 Omni 相同的 `[null,null,false,2]`）时，本服务不让它生效：不标 `interactions_api`、不经 CreateInteractionStream，照常按 GenerateContent 图片模型发送（工具照常校验与发送、媒体照 GenerateContent 上传、可走 Build），请求日志写一行 `模型目录给这个图片模型标了 Interaction 配置（field 79），本服务按 GenerateContent 发送`。官网图片模型都经 GenerateContent 生成，按现有资料没有这种目录行；保护放在目录解析，免得 NB3 一类模型哪天带上这项配置后整个发不对。这种行少了 `interactions_api`，模型对象的 JSON 随之变化：目录里有这种行的账户，账户目录指纹与目录内容键都会变，升级后启动时算作指纹不一致、后台尽快重新同步一次目录（每个这样的账户一次 ListModels，见 [logging.md](logging.md#模型目录缓存与后台同步)），按现有资料不会发生。连带的行为变化：这类模型带函数声明的请求原先由服务替客户端去掉工具，现在按目录能力校验，目录没有函数声明能力（码 10）时返回 400 参数错误。Omni（能力码 1、25、52、59，没有 21）与 `[null,null,1,2]` 的文本模型不受影响。
+
 模型目录 field 79 类型为 `2` 且不是后台任务的模型（`gemini-omni-1.1-flash`、`gemini-omni-flash-preview`）不接受 `GenerateContent`，四套公开生成接口对这类模型改用 `CreateInteractionStream`，账户选择、Worker 与 WAA 与 GenerateContent 相同，WAA proof 位于 field 5，binding 为发送的全部文本以空格连接：
 
 ```json
@@ -2027,7 +2039,7 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 | --- | --- |
 | OpenAI max tokens | `max_completion_tokens` 优先于 `max_tokens` |
 | Anthropic max tokens | `max_tokens` 映射 generation config field 4 |
-| Gemini max tokens | `maxOutputTokens` 映射 generation config field 4 |
+| Gemini max tokens | `maxOutputTokens` 映射 generation config field 4；NB3 范围的模型目录不带能力码 64 时不发送（写一行请求说明）；不在范围的图片模型没有码 64、目录没有输出上限、客户端也没给时不发送（原先本地报错，写一行请求说明），客户端给了照旧发送 |
 | temperature / topP / topK / seed | 映射 generation config fields 5 / 6 / 7 / 19 |
 | stop sequence | 映射 generation config field 2 |
 | stop sequence 命中 | 协议核心在正文事件流中匹配并返回实际命中的序列；最多 32 个、单个最长 1024 字节，超过时返回 400 |
@@ -2576,7 +2588,7 @@ Content 字段为 `role` 与 `parts`。`role` 为 `user`（或省略）、`model
 | transcription | `transcriptionConfig:{languageCodes,customVocabulary,wordTimestamps,speakerLabels,smartTranscription}` |
 | speech | `speechConfig` |
 
-`responseModalities` 接受 `TEXT`、`IMAGE` 与 `AUDIO`，`AUDIO` 与其他模态互斥；枚举零值 `MODALITY_UNSPECIFIED`（SDK 序列化未赋值的枚举时会带上）忽略，只有它时与省略 `responseModalities` 相同，其他值返回 400。图像模型省略模态或仅请求 `IMAGE` 时发送 `[IMAGE,TEXT]`；`imageConfig` 保留显式宽高比与尺寸，支持输出分辨率的模型省略图片配置时使用 `1K`。
+`responseModalities` 接受 `TEXT`、`IMAGE` 与 `AUDIO`，`AUDIO` 与其他模态互斥；枚举零值 `MODALITY_UNSPECIFIED`（SDK 序列化未赋值的枚举时会带上）忽略，只有它时与省略 `responseModalities` 相同，其他值返回 400。图像模型省略模态或仅请求 `IMAGE` 时发送 `[IMAGE,TEXT]`；`imageConfig` 保留显式宽高比与尺寸，支持输出分辨率的模型省略图片配置时使用 `1K`。NB3 范围（见 [ListModels](#listmodels)）省略尺寸时（不写 `imageConfig`、或只写宽高比）用所选账户目录的默认分辨率（field 91，NB3 为 `2K`；目录没有给出时 `1K`），`imageSize` 为 `auto`（不分大小写）时不发尺寸、由模型决定（只写了 `auto` 时不发 image config）；其他尺寸（含 `8K`）原样发送。Build 通道相同。
 
 `speechConfig.voiceConfig` 与 `multiSpeakerVoiceConfig` 互斥；单声音必须提供 `prebuiltVoiceConfig.voiceName`，每个多说话人条目必须提供非空 `speaker` 与 `voiceConfig.prebuiltVoiceConfig.voiceName`；`multiSpeakerVoiceConfig.mode` 可选 `VERBATIM` 或 `CONVERSATIONAL`。文本 part 的 `speechMetadata`（或 `speech_metadata`）`{speaker,style}` 写入 Part field 41。能力码 85 的模型把未带 speaker 的文本按行拆分，以配置中说话人名加冒号开头的行开始新分段，续行并入上一分段，首个说话人行之前的文本不发送；没有匹配行的文本原样发送。旧 TTS 模型把 `speechMetadata` 写回 `speaker: 台词` 前缀与 `style\n\n` 说明段落。`transcriptionConfig.smartTranscription=true` 与显式 true 的 `wordTimestamps` 或 `speakerLabels` 互斥；language code `detect` 归一为空自动检测。
 

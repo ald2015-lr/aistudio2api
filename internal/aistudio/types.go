@@ -455,6 +455,13 @@ type Model struct {
 	// 不写进 JSON：账户目录指纹（accountCatalogFingerprint）按目录的 JSON 计算，写进去会让升级后全部账户的指纹变化、目录按过期重新同步；
 	// 写盘缓存保存 ListModels 原文、恢复时重新解析，这一项照样得到。多个账户的目录合并时取或（见 mergeModelInto）
 	ExtraHighThinking bool `json:"-"`
+	// ImageEightK 表示 Playground 目录的分辨率列表（field 77）含码 5（8K），且这一行属于 NB3 范围（见 ImageV3Model；不在范围的行总为假）：
+	// 只记下，暂不对外列出。ImageDefaultSize 为目录 field 91 换算后的默认分辨率（1K、2K、4K、512、8K），只在这一行属于 NB3 范围时有值。
+	// 两项都不写进 JSON，理由与 ExtraHighThinking 相同：账户目录指纹按目录的 JSON 计算，写进去会让升级后全部账户的指纹变化、目录按过期
+	// 重新同步；写盘缓存保存 ListModels 原文、恢复时重新解析，这两项照样得到。多个账户的目录合并时 8K 取或、默认分辨率取较大的一档
+	// （见 mergeModelInto）
+	ImageEightK      bool   `json:"-"`
+	ImageDefaultSize string `json:"-"`
 }
 
 // Usage 表示一次生成的 token 用量

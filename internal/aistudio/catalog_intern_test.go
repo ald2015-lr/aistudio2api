@@ -376,6 +376,8 @@ func TestInternCatalogDistinguishesEveryField(t *testing.T) {
 		"BuildUnary":        {func(model *Model) { model.BuildUnary = true }},
 		"Unavailable":       {func(model *Model) { model.Unavailable = ModelUnavailableNoMethods }},
 		"ExtraHighThinking": {func(model *Model) { model.ExtraHighThinking = true }},
+		"ImageEightK":       {func(model *Model) { model.ImageEightK = true }},
+		"ImageDefaultSize":  {func(model *Model) { model.ImageDefaultSize = "2K" }},
 	}
 	modelType := reflect.TypeOf(Model{})
 	if modelType.NumField() != len(mutators) {

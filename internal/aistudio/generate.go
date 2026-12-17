@@ -168,10 +168,16 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 		// 模型只支持思考等级时已换算为等级；两者都不支持时忽略客户端传来的预算
 		thinkingBudget = nil
 	}
-	includeMaxOutput := config.SpeechConfig == nil || config.MaxOutputTokens != nil
+	// NB3 范围的模型目录没有能力码 64 时不发最大输出（与官网相同，见 GenerationDefaults.NoMaxOutputTokens）；下面的报错与按上限截断都随之不做
+	includeMaxOutput := (config.SpeechConfig == nil || config.MaxOutputTokens != nil) && !defaults.NoMaxOutputTokens
 	maxOutput := defaults.MaxOutputTokens
 	if config.MaxOutputTokens != nil && *config.MaxOutputTokens > 0 {
 		maxOutput = *config.MaxOutputTokens
+	}
+	if imageMaxOutputFallback(config, defaults) {
+		// 图片模型目录既没有输出上限（field 6）也没有能力码 64、客户端也没给正数上限：原先在这里报错（对外 500），改为不发最大输出。
+		// 客户端给了上限时照旧发送客户端的值
+		includeMaxOutput = false
 	}
 	if includeMaxOutput && maxOutput <= 0 {
 		return nil, fmt.Errorf("模型目录缺少有效 output token limit")
@@ -206,10 +212,16 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if err != nil {
 		return nil, err
 	}
-	imageConfig := encodeImageConfig(config.ImageConfig)
-	if defaults.OutputResolution && imageConfig == nil {
-		// 可设置分辨率模型的默认输出尺寸
-		imageConfig = []any{nil, "1K"}
+	var imageConfig []any
+	if defaults.ImageV3 {
+		// NB3 范围：默认分辨率按目录（NB3 为 2K），auto 不发尺寸（见 encodeImageV3Config）
+		imageConfig = encodeImageV3Config(config.ImageConfig, defaults)
+	} else {
+		imageConfig = encodeImageConfig(config.ImageConfig)
+		if defaults.OutputResolution && imageConfig == nil {
+			// 可设置分辨率模型的默认输出尺寸
+			imageConfig = []any{nil, "1K"}
+		}
 	}
 	speechConfig, err := encodeSpeechConfig(config.SpeechConfig)
 	if err != nil {
@@ -461,6 +473,53 @@ func encodeImageConfig(config *ImageConfig) []any {
 		aspect = aspectRatio
 	}
 	return []any{aspect, imageSize}
+}
+
+// imageMaxOutputFallback 判断第 1 步的最大输出兜底生效：图片模型（能力码 21、没有视频码 20）目录既没有输出上限（field 6）也没有能力码 64，
+// 客户端也没给正数上限，这次本来要发最大输出——原先编码时在这里报“模型目录缺少有效 output token limit”（对外 500），现在不发。
+// 只改这一种本来会本地报错的请求：客户端给了上限时照旧发送客户端的值；NB3 范围本来就不发（NoMaxOutputTokens），不算兜底；
+// 文本模型目录没有输出上限时照旧报错。config 为已按最大输出下限调整过的 GenerationConfig（编码与写请求说明用同一判断，见 nb3Notes）
+func imageMaxOutputFallback(config GenerationConfig, defaults GenerationDefaults) bool {
+	if !defaults.ImageMaxOutputOptional || defaults.NoMaxOutputTokens || defaults.MaxOutputTokens > 0 {
+		return false
+	}
+	if config.SpeechConfig != nil && config.MaxOutputTokens == nil {
+		// 语音输出且客户端没给最大输出时本来就不发
+		return false
+	}
+	return config.MaxOutputTokens == nil || *config.MaxOutputTokens <= 0
+}
+
+// encodeImageV3Config 编码 NB3 范围模型的 GenerationConfig 第 27 项（ImageConfig）：客户端写 auto（不分大小写）时不发尺寸，由模型决定；
+// 没有写尺寸时（只给宽高比或整个没给）补目录的默认分辨率（NB3 为 2K，目录没有给出时 1K），与官网一致。两项都没有时不发这一项。
+// 背景与任务在第 3 步才接上，这里只处理宽高比与尺寸
+func encodeImageV3Config(config *ImageConfig, defaults GenerationDefaults) []any {
+	var aspect, size string
+	if config != nil {
+		aspect, size = strings.TrimSpace(config.AspectRatio), strings.TrimSpace(config.ImageSize)
+	}
+	switch {
+	case strings.EqualFold(size, "auto"):
+		size = ""
+	case size == "" && defaults.OutputResolution:
+		size = defaults.DefaultImageSize
+		if size == "" {
+			size = "1K"
+		}
+	}
+	wire := trimWireNil([]any{emptyAsNil(aspect), emptyAsNil(size)}, 0)
+	if len(wire) == 0 {
+		return nil
+	}
+	return wire
+}
+
+// emptyAsNil 把空串换成 nil（编码为 JSON null），其余原样返回
+func emptyAsNil(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 
 func encodeSpeechConfig(config *SpeechConfig) ([]any, error) {
@@ -715,6 +774,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	channel := ChannelPlayground
 	if build {
 		channel = ChannelBuild
+	}
+	// 按选中账户的目录行整理时偏离客户端要求的地方（NB3 范围不发最大输出、图片模型最大输出兜底、图片模型的 field 79 被忽略）写进
+	// 该请求的管理日志；换号重试时每个账户各记各的
+	for _, note := range nb3Notes(request, entry) {
+		ReportRequestNote(ctx, note)
 	}
 	interaction := entry.defaults.InteractionStream && !build
 	// 自动打开内置工具（AUTO_BUILTIN_TOOLS，见 auto_tools.go；docs/auto-tools.md 3.3）：按这次尝试的模型目录与通道判断，在截断、续写计划、包裹判断与

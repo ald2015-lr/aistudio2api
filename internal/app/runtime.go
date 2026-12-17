@@ -5324,8 +5324,11 @@ func (service *trackedService) startGenerate(
 	// 生成参数完全按客户端：客户端没传 seed 时不再自动加随机 seed（网页版也不发 seed），
 	// 避免相同请求得到相同回复靠的是随机后缀（见 maybeAddPromptNonce）
 	diag := newGenerationDiagnostics(request, seedNote)
+	// 模型目录别名换成正式 ID（只查内存索引；发送前同样用它，见下）：客户端用 Nano Banana 3 不含 nano-banana-3 的目录别名请求时，
+	// 最大输出下限与随机后缀同样按正式 ID 排除
+	canonical := service.canonicalModelFor(ctx, request.Model)
 	// 最大输出下限：客户端设得太小时提高（编码时生效，不超过模型上限）；图片、语音等模型不调整
-	if floor := service.minOutputTokens.Load(); floor > 0 && randomSeedApplicable(request.Model, request.Config) {
+	if floor := service.minOutputTokens.Load(); floor > 0 && randomSeedApplicable(request.Model, request.Config) && !nanoBananaV3Name(canonical) {
 		request.MinOutputTokens = floor
 		if request.Config.MaxOutputTokens != nil && *request.Config.MaxOutputTokens < floor {
 			api.MarkAccessLogMaxOutputRaised(ctx, floor)
@@ -5336,7 +5339,7 @@ func (service *trackedService) startGenerate(
 	api.SetAccessLogGenerationInput(ctx, request)
 	// 降级判定的对话指纹与输入字数按客户端原始内容计算（随机后缀加在最后一条用户消息的副本上，不改原切片）
 	guardContents := request.Contents
-	if service.maybeAddPromptNonce(&request, diag, honoredClientSeed) {
+	if !nanoBananaV3Name(canonical) && service.maybeAddPromptNonce(&request, diag, honoredClientSeed) {
 		api.MarkAccessLogSeedNote(ctx, "已加随机后缀")
 		trace.Note("已在最后一条用户消息末尾加入不可见的零宽字符随机后缀，避免上游对相同或相近的请求返回相同回复")
 	}
@@ -5366,7 +5369,8 @@ func (service *trackedService) startGenerate(
 	trace.AddParameters("发往上游（seed 与随机后缀处理后）", request)
 	trace.SetPrompt(diag.promptHash, request)
 	api.StartAccessLog(ctx)
-	request.Model = service.canonicalModelFor(ctx, request.Model)
+	// 与上面取的是同一个值（这之间不改 request.Model），不再查一次
+	request.Model = canonical
 	// Interaction 模型（gemini-omni）的 CreateInteractionStream 不带工具：中转与客户端附带的函数（new-api 的 save_memory、delete_memory 等）
 	// 与 Google 工具在这里去掉并记一行说明，与停止序列一样不发送。原先函数声明发送前按模型目录校验（Omni 没有 function_declarations），
 	// 中文原因被换成通用措辞，经 new-api 的多轮请求对外成了 400 “Request contains an invalid argument.”
@@ -9231,7 +9235,26 @@ func randomSeedApplicable(model string, config aistudio.GenerationConfig) bool {
 			return false
 		}
 	}
-	return true
+	return !nanoBananaV3Name(name)
+}
+
+// nanoBananaV3Name 判断模型名是 Nano Banana 3（gemini-nano-banana-3 及带后缀的写法）：小写名字里出现 nano-banana-3，且其后是结尾、- 或 .。
+// 只认这一代，nano-banana-2.1 等不受影响。按名字判断（不查目录）：调用处在查目录之前，目录还没载入时也要稳定
+func nanoBananaV3Name(model string) bool {
+	const marker = "nano-banana-3"
+	name := strings.ToLower(model)
+	for offset := 0; offset < len(name); {
+		index := strings.Index(name[offset:], marker)
+		if index < 0 {
+			return false
+		}
+		end := offset + index + len(marker)
+		if end == len(name) || name[end] == '-' || name[end] == '.' {
+			return true
+		}
+		offset += index + 1
+	}
+	return false
 }
 
 func finalRequestState(err error) string {

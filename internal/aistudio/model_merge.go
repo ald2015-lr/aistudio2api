@@ -15,7 +15,8 @@ import (
 //
 // 账户目录按内容共用一份切片（见 catalog_intern.go），上万个账户的 sets 里多半是同几份切片：同一份切片（按身份与长度）只合并第一次，
 // 结果仍与逐份合并完全相同。除 token 上限之外，每个字段都是与顺序、重复无关的合并：拷贝的基准与名称、说明取第一次出现
-// （某份切片的第一次出现总在它的重复之前），方法与能力选项取并集（最后统一去重排序），能力、Paid 与 ExtraHighThinking 取或
+// （某份切片的第一次出现总在它的重复之前），方法与能力选项取并集（最后统一去重排序），能力、Paid、ExtraHighThinking 与 ImageEightK 取或，
+// ImageDefaultSize 取较大的一档
 // （映射是否为 nil 只看基准与有没有合并进带条目的模型），Channels、BuildUnary 与 Unavailable 只看基准。两处例外：
 //   - minimumPositive 在两个值都不为正时取后一个，只有出现负数上限时结果才与顺序和重复有关，这时退回逐份合并全部 sets；
 //   - AccessModes 只在模型出现过不止一次时取并集（排序去重），重复的切片里的每个模型都按出现过不止一次标记
@@ -134,4 +135,8 @@ func mergeModelInto(current *Model, model Model) {
 	current.Paid = current.Paid || model.Paid
 	// 任一账户的目录列出 Extra High 就算支持（模型列表据此列出 -xhigh）；不支持的账户收到 xhigh 时按 HIGH 发送（见 closestSupportedThinkingLevel）
 	current.ExtraHighThinking = current.ExtraHighThinking || model.ExtraHighThinking
+	// NB3 范围的目录字段（只对范围内的行有值，见 decodeImageV3Fields）：任一账户列出 8K 就算有，默认分辨率取较大的一档。合并结果上
+	// ImageV3Model 的含义是“任一账户属于 NB3 范围”；请求落到不在范围的账户时编码层按该账户自己的目录行发送
+	current.ImageEightK = current.ImageEightK || model.ImageEightK
+	current.ImageDefaultSize = largerImageSize(current.ImageDefaultSize, model.ImageDefaultSize)
 }

@@ -477,10 +477,26 @@ func (service *trackedService) modelFallbackBlocked(
 		return "请求在降级判定里（DOWNGRADE_GUARD_MODELS），事件流已交给按源模型建立的判定"
 	case service.pool.InteractionModel(modelID):
 		return "源模型是 Interaction（Omni）模型"
+	case service.imageV3Model(modelID):
+		// Chat 请求不带图片参数时 TextGenerationRequest 看不出它是图片请求（ImageRoute 要到编码时才按目录设置），只拦 NB3 范围；
+		// 旧图片模型照旧（行为与原先相同）
+		return "源模型是图片模型（Nano Banana 3）"
 	case !aistudio.TextGenerationRequest(entry):
 		return "请求不是文本对话生成（图片、语音、转录等）"
 	}
 	return ""
+}
+
+// imageV3Model 判断模型在合并目录（modelSnapshot 的来源）里属于 NB3 范围（见 aistudio.ImageV3Model）；目录里没有时为假
+func (service *trackedService) imageV3Model(modelID string) bool {
+	service.modelsMu.RLock()
+	defer service.modelsMu.RUnlock()
+	for _, model := range service.models {
+		if model.ID == modelID {
+			return aistudio.ImageV3Model(model)
+		}
+	}
+	return false
 }
 
 // modelFallbackTarget 检查规则里的一个目标：返回目标在请求号池目录里的条目；不能改用时返回跳过的原因

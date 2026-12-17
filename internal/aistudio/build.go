@@ -400,7 +400,7 @@ func encodeBuildGenerationConfig(config GenerationConfig, defaults GenerationDef
 		encoded["responseModalities"] = modalities
 	}
 	if len(wire) > 26 && wire[26] != nil {
-		// 与 Playground 相同的图片配置，含可设置分辨率模型的默认 1K
+		// 与 Playground 相同的图片配置，含可设置分辨率模型的默认分辨率（NB3 范围为目录给出的默认值，其他为 1K）
 		image := wire[26].([]any)
 		imageConfig := map[string]any{}
 		if aspect, ok := image[0].(string); ok && aspect != "" {
