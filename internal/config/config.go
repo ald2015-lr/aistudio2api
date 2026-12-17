@@ -346,8 +346,8 @@ type Config struct {
 	// 不加结束标记、full- 包裹轮不核对）
 	AntiTruncationMaxRounds int `json:"anti_truncation_max_rounds"`
 	// AntiTruncationNonstreamFailure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE，partial 默认或 error，保存后对新请求立即生效）：
-	// 管全部 full- 请求与 long- 的非流式请求，long- 的流式请求固定 partial；明确拦截、策略提示帧嫌疑、MALFORMED_RESPONSE 第二次出现
-	// 不受它影响，始终交出已写内容（docs/anti-truncation.md 3.7.4、3.16）
+	// 管全部 full- 请求与 long- 的非流式请求，long- 的流式请求固定 partial；策略提示帧嫌疑、MALFORMED_RESPONSE 第二次出现不受它影响，
+	// 始终交出已写内容，上游拦截续写救不回时照它结束（docs/anti-truncation.md 3.7.4、3.16）
 	AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
 	// FullOutputWrap 为 full- 请求是否用工具包裹（FULL_OUTPUT_WRAP，默认开启，保存后对新请求立即生效）：关闭时 full- 一律改用结束标记
 	// [[END]] 加核对（docs/anti-truncation.md 3.6.2 第 1 条；ANTI_TRUNCATION_MAX_ROUNDS=0 时不加标记，见 docs/protocol.md 的结束标记一节）

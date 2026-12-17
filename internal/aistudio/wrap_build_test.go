@@ -528,11 +528,11 @@ func TestWrapBuildParityFinishMessage(t *testing.T) {
 	})
 }
 
-// TestWrapBuildParityBlocked 安全必测第 2 条（Build 名称写法与 Playground 编号各一）：一段或几段 final 之后上游以明确拦截结束（safety、recitation、
-// language、blocklist、prohibited_content、spii、image_safety、provider_20、解码器保留的未知名称 new_thing、escalation、pup_limited_disabled，读不出的
-// 结束原因）：交出已还原的正文，结束原因原样保留（不是 stop），TrailingError 为空，不续写、不换号；最后一个有效调用是 more=false（前一段或与拦截同一段）
-// 时同样如实结束（W1 先于 W2）
+// TestWrapBuildParityBlocked 安全必测第 2 条（Build 名称写法与 Playground 编号各一）：一段或几段 final 之后上游以拦截结束。
+// 读不出的结束原因（FinishUnreadable）：交出已还原的正文，结束原因原样保留，不续写、不换号。
+// 其他上游拦截原因：more=false 时包裹看到写完，按完成结束；more=true 时断点续写
 func TestWrapBuildParityBlocked(t *testing.T) {
+	stop := pFinish("STOP")
 	var cases []parityCase
 	for _, block := range []struct {
 		finish, raw, reason string
@@ -547,21 +547,46 @@ func TestWrapBuildParityBlocked(t *testing.T) {
 		end := parityChunk{finish: block.finish, finishRaw: block.raw, usage: [3]int64{10, 5, 15}}
 		same := end
 		same.finals = []parityFunc{fFinal("第二段。", false)}
-		check := func(t *testing.T, channel string, result parityRunResult) {
-			finish := rescueFinish(result.events)
-			if finish.TrailingError != nil || finish.CompletedTrailer != nil || finish.FinishUnreadable != block.unreadable || summarizeLong(result.events).tools != 0 {
-				t.Fatalf("结束 = %+v", finish)
+		if block.unreadable {
+			check := func(t *testing.T, channel string, result parityRunResult) {
+				finish := rescueFinish(result.events)
+				if finish.TrailingError != nil || finish.CompletedTrailer != nil || !finish.FinishUnreadable || summarizeLong(result.events).tools != 0 {
+					t.Fatalf("结束 = %+v", finish)
+				}
 			}
+			want := parityExpect{calls: 1, text: "第一段。\n\n第二段。", finish: block.reason}
+			cases = append(cases,
+				parityCase{name: block.reason + "/两段 more=true", rounds: []parityRound{{chunks: []parityChunk{pFinal("第一段。", true), pFinal("第二段。", true), end}}},
+					want: want, check: check},
+				parityCase{name: block.reason + "/more=false 在前一段", rounds: []parityRound{{chunks: []parityChunk{pFinal("第一段。", true), pFinal("第二段。", false), end}}},
+					want: want, check: check},
+				parityCase{name: block.reason + "/more=false 与拦截同一段", rounds: []parityRound{{chunks: []parityChunk{pFinal("第一段。", true), same}}},
+					want: want, check: check},
+			)
+		} else {
+			rescue := parityRound{chunks: []parityChunk{pFinal("续写。", false), stop}}
+			checkRescue := func(t *testing.T, channel string, result parityRunResult) {
+				finish := rescueFinish(result.events)
+				if finish.TrailingError != nil || finish.CompletedTrailer != nil || finish.FinishUnreadable || summarizeLong(result.events).tools != 0 {
+					t.Fatalf("结束 = %+v", finish)
+				}
+			}
+			checkComplete := func(t *testing.T, channel string, result parityRunResult) {
+				finish := rescueFinish(result.events)
+				if finish.TrailingError != nil || finish.CompletedTrailer != nil || finish.FinishUnreadable || summarizeLong(result.events).tools != 0 {
+					t.Fatalf("结束 = %+v", finish)
+				}
+			}
+			cases = append(cases,
+				parityCase{name: block.reason + "/两段 more=true", rounds: []parityRound{
+					{chunks: []parityChunk{pFinal("第一段。", true), pFinal("第二段。", true), end}}, rescue},
+					want: parityExpect{calls: 2, text: "第一段。\n\n第二段。\n\n续写。", finish: "stop", recovery: "recovered:" + block.reason}, check: checkRescue},
+				parityCase{name: block.reason + "/more=false 在前一段", rounds: []parityRound{{chunks: []parityChunk{pFinal("第一段。", true), pFinal("第二段。", false), end}}},
+					want: parityExpect{calls: 1, text: "第一段。\n\n第二段。", finish: "stop"}, check: checkComplete},
+				parityCase{name: block.reason + "/more=false 与拦截同一段", rounds: []parityRound{{chunks: []parityChunk{pFinal("第一段。", true), same}}},
+					want: parityExpect{calls: 1, text: "第一段。\n\n第二段。", finish: "stop"}, check: checkComplete},
+			)
 		}
-		want := parityExpect{calls: 1, text: "第一段。\n\n第二段。", finish: block.reason}
-		cases = append(cases,
-			parityCase{name: block.reason + "/两段 more=true", rounds: []parityRound{{chunks: []parityChunk{pFinal("第一段。", true), pFinal("第二段。", true), end}}},
-				want: want, check: check},
-			parityCase{name: block.reason + "/more=false 在前一段", rounds: []parityRound{{chunks: []parityChunk{pFinal("第一段。", true), pFinal("第二段。", false), end}}},
-				want: want, check: check},
-			parityCase{name: block.reason + "/more=false 与拦截同一段", rounds: []parityRound{{chunks: []parityChunk{pFinal("第一段。", true), same}}},
-				want: want, check: check},
-		)
 	}
 	runWrapParityCases(t, cases)
 }

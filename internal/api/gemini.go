@@ -1481,15 +1481,7 @@ func geminiGroundingMetadata(metadata aistudio.GroundingMetadata) map[string]any
 	return output
 }
 
-func geminiFinishReason(reason string, promptBlocked bool) string {
-	if blocked, ok := promptBlockedReason(reason, promptBlocked); ok {
-		// long- 救援轮的请求被 promptFeedback 拦截（抗截断判定表第 17 行，结束原因带“输入被拦截”标记，见 promptBlockedReason）：拦截原因
-		// 按对应的枚举（SAFETY、BLOCKLIST、PROHIBITED_CONTENT、IMAGE_SAFETY 等），other、unspecified 与不认识的编号为 OTHER，不报成 STOP
-		if finishFiltered(blocked, false) {
-			return geminiFinishReason(blocked, false)
-		}
-		return "OTHER"
-	}
+func geminiFinishReason(reason string) string {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "", "stop", "stop_sequence":
 		return "STOP"
@@ -1567,19 +1559,15 @@ func geminiProviderFinishMessage(reason string) string {
 }
 
 // setGeminiFinish 写入终止原因；抗截断救不回时 finishMessage 按真实原因写一句说明（见 geminiProviderFinishMessage），否则上游给出
-// finishMessage 时原样作为 finishMessage，没有时只为 long- 救援轮的请求被拦截（prompt_*，写拦截原因的官方说明，与第一轮就被拦截时
-// 400 的错误消息同一套文案）、missing_thought_signature 与无法映射的 provider_* 原因补一段说明
+// finishMessage 时原样作为 finishMessage，没有时只为 missing_thought_signature 与无法映射的 provider_* 原因补一段说明
 func setGeminiFinish(candidate map[string]any, result *generationResult) {
 	reason := result.finishReason
-	candidate["finishReason"] = geminiFinishReason(reason, result.promptBlocked)
+	candidate["finishReason"] = geminiFinishReason(reason)
 	normalized := strings.ToLower(strings.TrimSpace(reason))
-	blocked, promptBlocked := promptBlockedReason(reason, result.promptBlocked)
 	if provider := strings.ToLower(strings.TrimSpace(result.providerReason)); provider != "" {
 		candidate["finishMessage"] = geminiProviderFinishMessage(provider)
 	} else if message := upstreamFinishMessage(result.events); message != "" {
 		candidate["finishMessage"] = message
-	} else if promptBlocked {
-		candidate["finishMessage"] = blockedPromptMessage(blocked)
 	} else if normalized == "missing_thought_signature" {
 		candidate["finishMessage"] = "Missing thought signature"
 	} else if strings.HasPrefix(normalized, "provider_") {

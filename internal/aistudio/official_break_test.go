@@ -499,9 +499,9 @@ func TestOfficialBreakAfterMedia(t *testing.T) {
 	}
 }
 
-// TestOfficialBreakSafetyRules 明确拦截、策略提示帧与 MALFORMED_RESPONSE 在官网计划上与切换后都照判定表（long- 与 full- 各一组）：
-// 官网续写编码的这一轮被明确拦截如实结束、不改用模拟续写；策略提示帧嫌疑后断流按第 21 行结束、不改用模拟续写（不记 official_break）；切换后的救援轮被拦截
-// 如实结束、保留已写内容，出现策略提示帧按第 21 行结束；官网续写编码的这一轮以 MALFORMED_RESPONSE 结束时改用模拟续写续写恰好 1 轮（不加任何说明），再次
+// TestOfficialBreakSafetyRules 上游拦截、策略提示帧与 MALFORMED_RESPONSE 在官网计划上与切换后都照判定表（long- 与 full- 各一组）：
+// 官网续写编码的这一轮（含第一轮）被拦截时改用模拟续写断点续写（记 official_break）；策略提示帧嫌疑后断流按第 21 行结束、不改用模拟续写（不记
+// official_break）；切换后的救援轮被拦截同样断点续写，出现策略提示帧按第 21 行结束；官网续写编码的这一轮以 MALFORMED_RESPONSE 结束时改用模拟续写续写恰好 1 轮（不加任何说明），再次
 // 出现按 malformed_response 结束；切换后第一次出现 MALFORMED_RESPONSE 同样续写 1 轮
 func TestOfficialBreakSafetyRules(t *testing.T) {
 	policy := []string{shapeFrame("甲", true, true, false), shapeFrame("乙", true, true, false), shapeFrame("丙", true, false, false)}
@@ -509,34 +509,44 @@ func TestOfficialBreakSafetyRules(t *testing.T) {
 	malformed := longStream(longTextFrame("第一段", false), longFinishFrame(19, "", 10, 5, 15))
 	for _, prefix := range officialPrefixes {
 		for _, test := range []struct {
-			name     string
-			streams  []string
-			calls    int
-			text     string
-			finish   string
-			provider string
-			result   string
-			recovery string
-			switched bool
+			name           string
+			streams        []string
+			calls          int
+			text           string
+			finish         string
+			provider       string
+			result         string
+			recovery       string
+			switched       bool
+			officialRounds int // 使用官网续写编码的轮次数，0 表示默认 1 轮
 		}{
 			{
-				name: "官网续写的这一轮被拦截", streams: []string{
+				name: "官网续写的这一轮被拦截改为也救", streams: []string{
 					longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 10, 100, 110)),
 					longStream(longTextFrame("第二段", false), longFinishFrame(3, "", 10, 5, 15)),
+					longStream(longTextFrame("第三段。", false), longFinishFrame(1, "", 10, 5, 15)),
 				},
-				calls: 2, text: "第一段第二段", finish: "safety", result: "blocked", recovery: "blocked:extend",
+				calls: 3, text: "第一段第二段第三段。", finish: "stop", result: "recovered", recovery: "recovered:extend,safety;official_break",
+				switched: true, officialRounds: 2,
 			},
 			{
-				name: "官网续写第一轮被拦截", streams: []string{longStream(longTextFrame("第一段", false), longFinishFrame(8, "", 10, 5, 15))},
-				calls: 1, text: "第一段", finish: "prohibited_content",
+				name: "官网续写第一轮被拦截改为也救", streams: []string{
+					longStream(longTextFrame("第一段", false), longFinishFrame(8, "", 10, 5, 15)),
+					longStream(longTextFrame("第二段。", false), longFinishFrame(1, "", 10, 5, 15)),
+				},
+				calls: 2, text: "第一段第二段。", finish: "stop", result: "recovered", recovery: "recovered:prohibited_content;official_break",
+				switched: true,
 			},
 			{
 				name: "官网续写的这一轮策略提示帧后断流", streams: []string{longStream(policy...)},
 				calls: 1, text: "甲乙丙", finish: "max_tokens", provider: ProviderReasonPolicyFrame, result: "partial", recovery: "partial:policy_frame",
 			},
 			{
-				name: "切换后的救援轮被拦截", streams: []string{broken, longStream(longTextFrame("第二段", false), longFinishFrame(3, "", 10, 5, 15))},
-				calls: 2, text: "第一段第二段", finish: "safety", result: "blocked", recovery: "blocked:interrupted;official_break", switched: true,
+				name: "切换后的救援轮被拦截改为也救", streams: []string{broken,
+					longStream(longTextFrame("第二段", false), longFinishFrame(3, "", 10, 5, 15)),
+					longStream(longTextFrame("第三段。", false), longFinishFrame(1, "", 10, 5, 15)),
+				},
+				calls: 3, text: "第一段第二段第三段。", finish: "stop", result: "recovered", recovery: "recovered:interrupted,safety;official_break", switched: true,
 			},
 			{
 				name: "切换后的救援轮出现策略提示帧", streams: []string{broken, longStream(append(policy, longFinishFrame(1, "", 10, 5, 15))...)},
@@ -572,9 +582,14 @@ func TestOfficialBreakSafetyRules(t *testing.T) {
 				if switched := run.notes.count("之后改用模拟续写") == 1; switched != test.switched {
 					t.Fatalf("切换说明 = %v，期望切换=%v", run.notes.notes, test.switched)
 				}
+				officialRounds := 1
+				if test.officialRounds > 0 {
+					officialRounds = test.officialRounds
+				}
 				for index, call := range run.calls[1:] {
-					if test.switched {
-						assertSimulatedWire(t, call, fmt.Sprintf("第 %d 轮", index+2))
+					round := index + 2
+					if test.switched && round > officialRounds {
+						assertSimulatedWire(t, call, fmt.Sprintf("第 %d 轮", round))
 						if !sameWireField(t, run.calls[0], call, 5) {
 							t.Fatalf("切换后的救援轮不应加任何说明: %v", call.body)
 						}

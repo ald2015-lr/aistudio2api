@@ -150,7 +150,7 @@ export interface TruncationTag {
 }
 
 // triggerKeys 为 recovery 触发码的显示名；没有列出的（other、unspecified、malformed_response、4xx、too_many_tool_calls、
-// missing_thought_signature 与以后新增的）按原码显示
+// missing_thought_signature、上游拦截原因名 safety、prompt_safety 等与以后新增的）按原码显示
 const triggerKeys: Partial<Record<string, TranslationKey>> = {
   interrupted: 'logs.truncCauseInterrupted',
   stall: 'logs.truncCauseStall',
@@ -185,7 +185,7 @@ function countCauses(codes: string[], withKeys: boolean): TruncationCause[] {
 // lengthFinishReasons 为救不回时“按 length 返回”的结束原因写法：内部名 max_tokens、OpenAI 的 length、Responses 的 max_output_tokens
 const lengthFinishReasons = new Set(['max_tokens', 'length', 'max_output_tokens'])
 
-// resultTag 返回 recovery 结果的标签：已续写 N 轮（N 为合并进回复的轮数减 1）、未救回按 length 返回、未救回按配置返回错误、救援轮被拦截；
+// resultTag 返回 recovery 结果的标签：已续写 N 轮（N 为合并进回复的轮数减 1）、未救回按 length 返回、未救回按配置返回错误、救援轮结束原因读不出；
 // 换号另有标签，原因里不重复列出（只有换号这一个触发码时照列）。
 // 未救回（partial）而前面的轮次已交出函数调用时，生成服务把结束改为 stop、去掉 provider_finish_reason（aistudio/trailing.go 的
 // finishAfterCall），recovery 照样记 partial：finishReason 有值、又不是 length 一类时显示“未救回（已交出函数调用，按 stop 结束）”；

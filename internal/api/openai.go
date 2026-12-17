@@ -1084,7 +1084,7 @@ func buildChatCompletion(id string, created int64, model string, result generati
 		"index":         0,
 		"message":       message,
 		"logprobs":      nil,
-		"finish_reason": openAIFinishReason(result.finishReason, result.promptBlocked, len(result.toolCalls) > 0),
+		"finish_reason": openAIFinishReason(result.finishReason, len(result.toolCalls) > 0),
 	}
 	if providerReason := result.finishProviderReason(); providerReason != "" {
 		choice["provider_finish_reason"] = providerReason
@@ -1207,7 +1207,7 @@ func (s *server) streamChatCompletion(
 	if len(result.citations) > 0 {
 		_ = writeChatChunk(w, id, created, request.Model, map[string]any{"annotations": openAICitations(result.citations)}, nil, request.StreamOptions.IncludeUsage)
 	}
-	finish := openAIFinishReason(result.finishReason, result.promptBlocked, len(result.toolCalls) > 0)
+	finish := openAIFinishReason(result.finishReason, len(result.toolCalls) > 0)
 	finalDelta := map[string]any{}
 	if providerReason := result.finishProviderReason(); providerReason != "" {
 		finalDelta["provider_finish_reason"] = providerReason
@@ -1254,14 +1254,14 @@ func writeChatChunk(w http.ResponseWriter, id string, created int64, model strin
 	return writeSSE(w, "", chunk)
 }
 
-func openAIFinishReason(reason string, promptBlocked, hasTools bool) string {
+func openAIFinishReason(reason string, hasTools bool) string {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "max_tokens", "max_output_tokens", "length", "continuation":
 		return "length"
 	case "stop_sequence":
 		return "stop"
 	default:
-		if finishFiltered(reason, promptBlocked) {
+		if finishFiltered(reason) {
 			return "content_filter"
 		}
 		if hasTools {

@@ -202,7 +202,7 @@ func TestAutoToolContinuationStreamHint(t *testing.T) {
 	result := autoFallbackRun(t, autoStreaming(autoFullRequest("你好", false)), autoFallbackSetup{}, rounds...)
 	infos, notes := autoAutoLines(result)
 	if len(result.calls) != 2 || autoWire6(t, result.calls[1]) != autoSearchWire || len(infos) != 0 || len(notes) != 1 ||
-		autoEventDigest(result.events) != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false|false" {
+		autoEventDigest(result.events) != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false" {
 		t.Fatalf("①full-：上游 %d 次，INFO %q，WARN %q，事件 %s", len(result.calls), infos, notes, autoEventDigest(result.events))
 	}
 	// ④
@@ -428,7 +428,7 @@ func TestAutoToolContinuationWrapped(t *testing.T) {
 			if flags := result.record.requestFlags(); flags != "wrap,no_tools,regen_search" {
 				t.Fatalf("%s：标志 = %s", name, flags)
 			}
-			if got := autoEventDigest(result.events); got != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false|false" {
+			if got := autoEventDigest(result.events); got != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false" {
 				t.Fatalf("%s：事件 = %s", name, got)
 			}
 		}
@@ -471,7 +471,7 @@ func TestAutoToolContinuationWrappedNoRounds(t *testing.T) {
 			if flags := result.record.requestFlags(); flags != "wrap,no_tools,regen_search" {
 				t.Fatalf("%s：标志 = %s", name, flags)
 			}
-			if got := autoEventDigest(result.events); got != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false|false" {
+			if got := autoEventDigest(result.events); got != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false" {
 				t.Fatalf("%s：事件 = %s", name, got)
 			}
 		}
@@ -488,7 +488,7 @@ func TestAutoToolContinuationUnwrapped(t *testing.T) {
 		if len(result.calls) != 2 || autoWire6(t, result.calls[1]) != autoSearchWire || result.record.requestFlags() != "no_tools,regen_search" {
 			t.Fatalf("流式=%v：上游 %d 次，标志 %s", stream, len(result.calls), result.record.requestFlags())
 		}
-		if got := autoEventDigest(result.events); got != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false|false" {
+		if got := autoEventDigest(result.events); got != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false" {
 			t.Fatalf("流式=%v：事件 = %s", stream, got)
 		}
 		if _, notes := autoAutoLines(result); len(notes) != 1 || !strings.Contains(notes[0], "迹象=幽灵函数调用 google_search") {
@@ -534,7 +534,7 @@ func TestAutoToolContinuationNoPlan(t *testing.T) {
 				result.calls[0].request.wrap != nil || result.calls[1].request.wrap != nil {
 				t.Fatalf("%s：上游 %d 次，应在第 2 次打开搜索", label, len(result.calls))
 			}
-			if got := autoEventDigest(result.events); got != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false|false" {
+			if got := autoEventDigest(result.events); got != "reasoning=第二次| ; text=答| ; usage=10/5/15 ; finish=stop|||false" {
 				t.Fatalf("%s：客户端不应看到第 1 次的思考与调用：事件 = %s", label, got)
 			}
 			if flags := result.record.requestFlags(); flags != "no_tools,regen_search" {

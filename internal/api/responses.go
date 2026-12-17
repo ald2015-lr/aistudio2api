@@ -619,7 +619,7 @@ func buildResponsesObject(id string, created int64, request responsesRequest, re
 	}
 	status := "completed"
 	incompleteReason := ""
-	switch openAIFinishReason(result.finishReason, result.promptBlocked, false) {
+	switch openAIFinishReason(result.finishReason, false) {
 	case "length":
 		status = "incomplete"
 		incompleteReason = "max_output_tokens"

@@ -246,7 +246,7 @@ describe('requestTruncationTags', () => {
       en: ['Recovered (thinking only)'],
     })
   })
-  test('未救回按 length 返回、按配置返回错误、救援轮被拦截', () => {
+  test('未救回按 length 返回、按配置返回错误、救援轮结束原因读不出', () => {
     const partial = requestTruncationTags({
       rounds: 6,
       recovery: 'partial:interrupted,interrupted;same_cause',
@@ -272,9 +272,17 @@ describe('requestTruncationTags', () => {
     })
     assert.equal(failed[0]!.tone, 'bad')
     assert.deepEqual(texts(requestTruncationTags({ rounds: 2, recovery: 'blocked:interrupted' })), {
-      zh: ['救援轮被拦截（断流）'],
-      en: ['Rescue round blocked (stream break)'],
+      zh: ['救援轮结束原因读不出（断流）'],
+      en: ['Rescue round finish reason unreadable (stream break)'],
     })
+    // 上游拦截续写救不回：拦截原因名按原码显示
+    assert.deepEqual(
+      texts(requestTruncationTags({ rounds: 2, recovery: 'partial:safety,safety;same_cause' })),
+      {
+        zh: ['未救回，按 length 返回（safety ×2）'],
+        en: ['Not recovered, returned as length (safety ×2)'],
+      },
+    )
   })
   test('未救回而前面的轮次已交出函数调用、按 stop 结束：显示“已交出函数调用，按 stop 结束”', () => {
     // 服务端 finishAfterCall 把结束改为 stop、去掉 provider_finish_reason，recovery 照样记 partial
@@ -367,10 +375,10 @@ describe('requestTruncationTags', () => {
       '未救回，按配置返回错误（换号）',
       '换号未成功',
     ])
-    // 换成之后新账号的续写轮被拦截：换号成功
+    // 换成之后新账号的续写轮结束原因读不出：换号成功
     assert.deepEqual(
       texts(requestTruncationTags({ rounds: 2, recovery: 'blocked:interrupted,switch' })).zh,
-      ['救援轮被拦截（断流）', '换号 1 次'],
+      ['救援轮结束原因读不出（断流）', '换号 1 次'],
     )
   })
   test('工具包裹与降级', () => {
@@ -607,8 +615,14 @@ describe('中英两份文字', () => {
     )
     assert.match(help('settings.antiTruncationHelp', 'zh'), /酒馆/)
     assert.match(help('settings.antiTruncationHelp', 'zh'), /消耗账号额度/)
-    assert.match(help('settings.antiTruncationHelp', 'zh'), /明确拦截理由/)
+    assert.match(help('settings.antiTruncationHelp', 'zh'), /包括上游拦截在内的所有截断均尝试续写/)
+    assert.match(help('settings.antiTruncationHelp', 'zh'), /同一拦截原因连续 2 次就停/)
+    assert.match(help('settings.antiTruncationHelp', 'en'), /upstream blocks included/)
     assert.match(help('settings.antiTruncationHelp', 'en'), /SillyTavern/)
+    assert.match(
+      help('settings.antiTruncationNonstreamFailureHelp', 'zh'),
+      /上游拦截续写救不回时与其他原因一样按这一项结束/,
+    )
     assert.match(help('settings.antiTruncationEnabledHelp', 'zh'), /救援轮数设为 0/)
     assert.match(help('settings.antiTruncationMaxRoundsHelp', 'zh'), /^0 到 8，默认 5/)
     assert.match(help('settings.antiTruncationMaxRoundsHelp', 'en'), /^0 to 8, default 5/)

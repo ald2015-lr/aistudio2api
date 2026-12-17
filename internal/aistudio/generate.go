@@ -1323,11 +1323,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			// autoRetry 为这次带自动工具的发送以上游错误结束（流尾 400、搜索额度 429 等，抗截断范围的第一轮经续写循环原样交回）、客户端还没收到内容：去掉自动
 			// 工具后同账号原样重发一次（docs/auto-tools.md 5.8 情形一、二）；分不清原因的 429/5xx 只停用自动工具、照下面的原有分支处理（情形三）。上游先以
-			// 5.1 先排除的那类结束（明确拦截、输入被拦截、读不出的结束原因、malformed_response、判定表第 16a 行）收尾、之后流尾报错时不走退路也不停用，照
-			// off 的原有分支处理（安全边界：明确拦截不重来）。只出现过读不出的结束原因、之后流尾报错的，DecodeGenerateStream 不放出待定的结束事件（finish 为 nil），
+			// 5.1 先排除的那类结束（autoExcludedFinish：读不出的结束原因、策略提示帧、malformed_response、上游拦截类结束原因、判定表第 16a 行）收尾、
+			// 之后流尾报错时不走退路也不停用，照 off 的原有分支处理（安全边界：交出前的拦截不重来）。只出现过读不出的结束原因、之后流尾报错的，DecodeGenerateStream 不放出待定的结束事件（finish 为 nil），
 			// 另按 rounds.unreadableTailSeen 排除
 			autoRetry := false
-			if err != nil && !delivered && !rounds.started() && !errors.Is(err, errStopSequenceMatched) && !hintExcludedFinish(finish) &&
+			if err != nil && !delivered && !rounds.started() && !errors.Is(err, errStopSequenceMatched) && !autoExcludedFinish(finish) &&
 				!rounds.unreadableTailSeen() {
 				// 本账号不准入时 err 换成 *AutoToolRetryError（照下面的原有分支交出，app 层换号再试）
 				autoRetry, err = autoErrorFallback(err)
@@ -1336,9 +1336,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// 工具约束未满足：还没交出事件时同账号重新生成（工具要求写得更明确），否则以 *ToolContractError 结束（扣住的事件不交出）
 				err = violation
 				if rounds.antiTruncation && violation.Kind == ToolContractMissingCall && violation.Blocked == "" && finish != nil &&
-					(blockedFinish(finish.FinishReason) || finish.FinishUnreadable) {
-					// 抗截断范围内：上游以续写名单以外的结束原因结束（language、provider_N、解码器保留的未知名称、读不出的结束原因等，
-					// contentBlockedFinish 不认的那些）也按明确拦截处理，任何时候都不在同一账号上重来（判定表第 16 行）。普通请求照旧
+					finish.FinishUnreadable {
+					// 抗截断范围内：结束原因读不出时如实结束，不在同一账号上重来。上游拦截类原因与普通请求相同：内容拦截类（contentBlockedFinish）
+					// 由 guard.violation 记上、不重来，其余照常加强工具要求重新生成
 					violation.Blocked = finish.FinishReason
 				}
 				if ctx.Err() != nil {

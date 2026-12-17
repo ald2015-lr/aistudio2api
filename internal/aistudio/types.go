@@ -386,8 +386,8 @@ type AntiTruncationOptions struct {
 	// wrapCheckVerdict）
 	MaxRounds int
 	// FailureError 为救不回时丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，默认 partial）；对全部 full-
-	// 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出已写内容）。明确拦截、策略提示帧
-	// 嫌疑与 MALFORMED_RESPONSE 第二次出现不受它影响
+	// 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出已写内容）。策略提示帧嫌疑与
+	// MALFORMED_RESPONSE 第二次出现不受它影响（上游拦截续写救不回时照它结束）
 	FailureError bool
 	// WrapDisabled 为 full- 请求不用工具包裹、一律改用结束标记加核对（FULL_OUTPUT_WRAP=false，默认开，docs/anti-truncation.md 3.6.2 第 1 条；
 	// MaxRounds 为 0 时不加标记，见 endMarkerSkipReason）
@@ -571,12 +571,8 @@ type Event struct {
 	ContinuationErr error `json:"-"`
 	// ProviderReason 只出现在抗截断救不回、按 max_tokens 体面结束的结束事件上（见 docs/anti-truncation.md 3.15）：真实原因
 	// （interrupted、other、unspecified、malformed_function_call、unexpected_tool_call、malformed_response、too_many_tool_calls、
-	// missing_thought_signature、policy_frame），协议层写进 provider_finish_reason；其他结束事件为空
+	// missing_thought_signature、policy_frame；上游拦截续写救不回时为 interrupted），协议层写进 provider_finish_reason；其他结束事件为空
 	ProviderReason string `json:"-"`
-	// PromptBlocked 只出现在 long- 救援轮的请求被 promptFeedback 拦截、按内容拦截结束的结束事件上（判定表第 17 行，见 continuation.go）：
-	// 这时结束原因为 prompt_<拦截原因>，协议层只在带这个标志时按内容拦截写出。上游把结束原因写成 PROMPT_<X> 这类表外名称时，解码器
-	// 保留的 prompt_<x> 与这个标记同形，但不带标志，照未知的非标准原因处理（普通请求的输出不变）
-	PromptBlocked bool `json:"-"`
 	// Round 为搜索来源与引用事件所在的上游生成轮次（long- 续写从 0 计，其他事件与普通请求恒为 0）：来源的下标（ChunkIndices）只指向
 	// 这个事件自己的 Chunks，协议层的非流式累积按轮次合并多轮来源（docs/anti-truncation.md 3.10.3）
 	Round int `json:"-"`
@@ -584,10 +580,10 @@ type Event struct {
 	// （整篇一次放出时按放出的时刻算，速度会失真，docs/anti-truncation.md 3.20）；其他事件为零值
 	ReceivedAt time.Time `json:"-"`
 	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
-	// 抗截断按明确拦截处理，不续写、不重新生成（docs/anti-truncation.md 3.4）
+	// 抗截断照上游如实结束，不续写、不重新生成（docs/anti-truncation.md 3.4）
 	FinishUnreadable bool `json:"-"`
 	// CompletedTrailer 只出现在抗截断范围内的结束事件与经 Build 通道的结束事件上（Build 第 4 步起对所有请求，见 stream_break.go 的
-	// settleBuildStreamBreak）：完成帧 stop 已经收到、回答已经完整，之后流尾又报错（按正常完成），或完成帧为明确拦截等原因、按它如实结束之后
+	// settleBuildStreamBreak）：完成帧 stop 已经收到、回答已经完整，之后流尾又报错（按正常完成），或完成帧为读不出的结束原因等、按它如实结束之后
 	// 流尾又报错（见 completed_trailer.go），为那个流尾错误（*CompletedTrailerError，Finish 为完成帧的结束原因）。协议层照常按结束原因处理；生成服务据此写 WARN 与错误详情，照流内错误处理账号状态，这次结束不算模型资格验证成功
 	CompletedTrailer error `json:"-"`
 	// TrailingError 只出现在结束事件上：上游在已交给客户端的函数调用之后结束生成（流尾错误、流中断、拦截请求、内容策略类结束原因、
