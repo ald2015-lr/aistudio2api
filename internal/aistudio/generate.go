@@ -1272,9 +1272,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// 工具约束未满足：还没交出事件时同账号重新生成（工具要求写得更明确），否则以 *ToolContractError 结束（扣住的事件不交出）
 				err = violation
 				if rounds.antiTruncation && violation.Kind == ToolContractMissingCall && violation.Blocked == "" && finish != nil &&
-					(blockedFinish(finish.FinishReason) || finish.FinishUnreadable) {
-					// 抗截断范围内：上游以续写名单以外的结束原因结束（language、provider_N、解码器保留的未知名称、读不出的结束原因等，
-					// contentBlockedFinish 不认的那些）也按明确拦截处理，任何时候都不在同一账号上重来（判定表第 16 行）。普通请求照旧
+					finish.FinishUnreadable {
+					// 抗截断范围内：结束原因读不出时按明确拦截处理，不在同一账号上重来。
+					// 上游拦截类原因（blockedFinish）不再阻止重来，改为由续写逻辑处理。普通请求照旧
 					violation.Blocked = finish.FinishReason
 				}
 				if ctx.Err() != nil {

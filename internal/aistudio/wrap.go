@@ -968,17 +968,18 @@ func (run *rescueRun) wrapThoughtVerdict(plan *longOutputPlan, reason string) ro
 	return verdict
 }
 
-// wrapExplicitStop 判断这一轮是 W1（明确拦截、读不出的结束原因、输入被拦截、策略提示帧嫌疑）或本服务自己的结束原因：照 3.4 结束
+// wrapExplicitStop 判断这一轮是 W1（读不出的结束原因、策略提示帧嫌疑）或本服务自己的结束原因：照 3.4 结束。
+// 上游拦截类原因（blockedFinish）不再停止，改为续写
 func wrapExplicitStop(outcome roundOutcome) bool {
 	if outcome.policy || outcome.unreadable {
 		return true
 	}
-	if finish := outcome.finish; finish != nil && (finish.FinishUnreadable || blockedFinish(finish.FinishReason)) {
+	if finish := outcome.finish; finish != nil && finish.FinishUnreadable {
 		return true
 	}
 	if outcome.err != nil {
 		class := classifyRoundError(outcome.err)
-		return class.passthrough || class.blocked
+		return class.passthrough
 	}
 	return false
 }
