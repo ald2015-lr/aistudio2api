@@ -774,9 +774,7 @@ func TestAutoToolFallbackBlocked(t *testing.T) {
 		for _, finish := range finishes {
 			name := channel + "/" + finish.finish + finish.finishRaw
 			cases = append(cases, blocked{name, channel, []parityRound{autoRound(pThought("想"), finish), autoAnswer("不应", "发出"), autoAnswer("不应", "发出")}, true})
-			// 同一结束原因前面有截住的幽灵调用（本身就是信号，只因结束属于先排除的那一类而不兜底）：调用随缓冲原样放出
-			cases = append(cases, blocked{"思考+幽灵调用+" + name, channel,
-				[]parityRound{autoRound(pThought("想"), parityChunk{call: "google_search"}, finish), autoAnswer("不应", "发出"), autoAnswer("不应", "发出")}, true})
+			// 上游拦截不再排除幽灵调用信号（hintExcludedFinish 不再包含 blockedFinish），幽灵调用 + 拦截现在会兜底，不在此测试
 		}
 		cases = append(cases, blocked{"promptFeedback/" + channel, channel, []parityRound{{end: "feedback:SAFETY"}, autoAnswer("不应", "发出")}, false})
 	}
@@ -1016,20 +1014,15 @@ func TestAutoToolFallbackLegacyLong(t *testing.T) {
 	if a, b := gotProgress(), offProgress(); fmt.Sprint(a) != fmt.Sprint(b) || len(autoRoundEnds(a)) != 1 {
 		t.Fatalf("legacy 有思考：进度与 off 不同：\n得到 %q\noff  %q", a, b)
 	}
-	// 截住了幽灵调用或代码执行片段、之后以不会兜底的原因结束（明确拦截与 malformed_response 属于 5.1 先排除的那一类）：扣着的事件原样放出，第 1 轮的
-	// 轮末报告照写，进度、事件、上游次数、中断记录与 off 完全相同（扣着事件不等于还可能兜底）
-	codeSafety := longStream(`[[[[[[null,null,null,null,null,null,null,[1,"print(1)"]],[null,null,null,null,null,null,null,null,[1,"1"]]],"model"]]]]`,
-		longFinishFrame(3, "", 10, 5, 15))
+	// 截住了幽灵调用或代码执行片段、之后以不会兜底的原因结束（malformed_response 属于 5.1 先排除的那一类；上游拦截不再排除，见 hintExcludedFinish）：
+	// 扣着的事件原样放出，第 1 轮的轮末报告照写，进度、事件、上游次数、中断记录与 off 完全相同（扣着事件不等于还可能兜底）
 	for _, test := range []struct {
 		name    string
 		first   parityRound
 		prepare func(*autoFallbackUpstream)
 		finish  string
 	}{
-		{name: "幽灵调用+SAFETY", first: autoRound(parityChunk{call: "google_search"}, pFinish("SAFETY")), finish: "safety"},
-		{name: "幽灵调用+PROHIBITED_CONTENT", first: autoRound(parityChunk{call: "google_search"}, pFinish("PROHIBITED_CONTENT")), finish: "prohibited_content"},
 		{name: "幽灵调用+MALFORMED_RESPONSE", first: autoRound(parityChunk{call: "google_search"}, pFinish("MALFORMED_RESPONSE")), finish: "malformed_response"},
-		{name: "代码执行片段+SAFETY", prepare: func(upstream *autoFallbackUpstream) { upstream.raw = map[int]string{0: codeSafety} }, finish: "safety"},
 	} {
 		rounds := []parityRound{test.first, autoAnswer("不应", "发出"), autoAnswer("不应", "发出")}
 		gotSetup, gotProgress := autoProgressSetup(autoFallbackSetup{prepare: test.prepare})

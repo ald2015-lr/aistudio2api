@@ -1264,7 +1264,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			// 另按 rounds.unreadableTailSeen 排除
 			autoRetry := false
 			if err != nil && !delivered && !rounds.started() && !errors.Is(err, errStopSequenceMatched) && !hintExcludedFinish(finish) &&
-				!rounds.unreadableTailSeen() {
+				(finish == nil || !blockedFinish(finish.FinishReason)) && !rounds.unreadableTailSeen() {
 				// 本账号不准入时 err 换成 *AutoToolRetryError（照下面的原有分支交出，app 层换号再试）
 				autoRetry, err = autoErrorFallback(err)
 			}

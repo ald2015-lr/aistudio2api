@@ -1146,18 +1146,32 @@ func TestWrapBlockedKeepsReason(t *testing.T) {
 		{raw: `{"x":1}`, reason: "unspecified", unreadable: true},
 	} {
 		for _, variant := range []struct {
-			name   string
-			frames []string
+			name     string
+			frames   []string
+			moreTrue bool
 		}{
-			{name: "两段 more=true", frames: []string{wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", true), finishFrame(block.raw)}},
+			{name: "两段 more=true", frames: []string{wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", true), finishFrame(block.raw)}, moreTrue: true},
 			{name: "最后一段 more=false（前一帧）", frames: []string{wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", false), finishFrame(block.raw)}},
 			{name: "最后一段 more=false（同一帧）", frames: []string{wrapFinalFrame("第一段。", true), sameFrame("第二段。", false, block.raw)}},
 		} {
 			t.Run(block.reason+"/"+variant.name, func(t *testing.T) {
-				upstream := &longUpstream{streams: []string{longStream(variant.frames...), "不应再发"}}
+				expectCalls := 1
+				expectFinish := block.reason
+				expectText := "第一段。\n\n第二段。"
+				streams := []string{longStream(variant.frames...), "不应再发"}
+				if !block.unreadable && variant.moreTrue {
+					rescue := longStream(wrapFinalFrame("续写。", false), wrapStop)
+					streams = []string{longStream(variant.frames...), rescue, "不应再发"}
+					expectCalls = 2
+					expectFinish = "stop"
+					expectText = "第一段。\n\n第二段。\n\n续写。"
+				} else if !block.unreadable {
+					expectFinish = "stop"
+				}
+				upstream := &longUpstream{streams: streams}
 				observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
 				summary, finish := summarizeLong(observation.events), rescueFinish(observation.events)
-				if len(observation.calls) != 1 || summary.text != "第一段。\n\n第二段。" || finish.FinishReason != block.reason ||
+				if len(observation.calls) != expectCalls || summary.text != expectText || finish.FinishReason != expectFinish ||
 					finish.FinishUnreadable != block.unreadable || finish.TrailingError != nil || finish.CompletedTrailer != nil ||
 					finish.ProviderReason != "" || summary.tools != 0 {
 					t.Fatalf("调用 %d 次，汇总 = %+v，结束 = %+v", len(observation.calls), summary, finish)
@@ -1188,24 +1202,29 @@ func TestWrapBlockedKeepsReason(t *testing.T) {
 		finish.FinishReason != "unspecified" || !finish.FinishUnreadable || result.Result != "blocked" || result.Recovery != "blocked:more" {
 		t.Fatalf("续写轮读不出的结束原因之后流尾报错：调用 %d 次，结束 = %+v，结果 = %+v", len(observation.calls), finish, result)
 	}
-	upstream = &longUpstream{streams: []string{longStream(longTextFrame("正文。", false), longFinishFrame(8, "", 10, 5, 15)), "不应再发"}}
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("正文。", false), longFinishFrame(8, "", 10, 5, 15)),
+		longStream(longTextFrame("续写。", false), longFinishFrame(1, "", 10, 5, 15)),
+		"不应再发",
+	}}
 	request := wrapRequest(model.ID)
 	request.Tools.ToolConfig.Mode = "none"
 	observation = observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
-	if finish := rescueFinish(observation.events); len(observation.calls) != 1 || finish.FinishReason != "prohibited_content" || finish.TrailingError != nil {
-		t.Fatalf("不包裹的 full- 被拦截应原样保留: %+v", finish)
+	if finish := rescueFinish(observation.events); len(observation.calls) != 2 || finish.FinishReason != "stop" || finish.TrailingError != nil {
+		t.Fatalf("不包裹的 full- 被拦截也救: 调用 %d 次，结束 %+v", len(observation.calls), finish)
 	}
 	ghost := wrapFrame(wrapCallPart("lookup", wrapArgs(), ""))
 	upstream = &longUpstream{streams: []string{
 		longStream(wrapFinalFrame("一。", true), ghost, wrapStop),
 		longStream(ghost, wrapStop),
 		longStream(longTextFrame("二。", false), longFinishFrame(3, "", 10, 5, 15)),
+		longStream(longTextFrame("续写。", false), longFinishFrame(1, "", 10, 5, 15)),
 		"不应再发",
 	}}
 	observation = observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
-	if finish := rescueFinish(observation.events); len(observation.calls) != 3 || finish.FinishReason != "safety" || finish.TrailingError != nil ||
-		summarizeLong(observation.events).text != "一。二。" {
-		t.Fatalf("包裹降级之后被拦截应原样保留：调用 %d 次，结束 %+v", len(observation.calls), finish)
+	if finish := rescueFinish(observation.events); len(observation.calls) != 4 || finish.FinishReason != "stop" || finish.TrailingError != nil ||
+		summarizeLong(observation.events).text != "一。二。续写。" {
+		t.Fatalf("包裹降级之后被拦截也救：调用 %d 次，结束 %+v，正文 %s", len(observation.calls), finish, summarizeLong(observation.events).text)
 	}
 }
 

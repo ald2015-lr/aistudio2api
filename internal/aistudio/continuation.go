@@ -1687,8 +1687,8 @@ func (c *Client) decodeRounds(
 					// 通常不加）。迹象按去掉包裹的客户端请求判断（wrap.plain 要到下面的 wrap.degrade 才设置，与它只差系统指令末尾的结束标记规则，不影响
 					// 迹象）：这一段为空串或只重发已送达的段、本轮没有可见正文时，要求联网等按请求判断的迹象照样认得出
 					upcoming.hint, hintSign = toolHintFor(wrap.client, state.finish, &state.parts, state.reasoning, verdict.plain)
-				case verdict.degrade:
-					// 包裹降级（W8 第 2 次，工具类中断引起）：之后不再包裹，按普通请求的规则加前两段工具说明（docs/anti-truncation.md 3.14.1）
+				case verdict.degrade && wrap != nil:
+					// 包裹降级（W8 第 2 次或上游拦截，工具类中断引起）：之后不再包裹，按普通请求的规则加前两段工具说明（docs/anti-truncation.md 3.14.1）
 					upcoming.hint, hintSign = toolUnavailableHint, verdict.label
 					if verdict.plain {
 						upcoming.hint += "\n" + toolUnavailableAnswerHint

@@ -290,13 +290,10 @@ func TestAutoToolWatchBuffer(t *testing.T) {
 		len(harness.infos.matching("但账号冷却至 15:04:05（原因=测试），按原有规则处理")) != 1 {
 		t.Fatalf("提交被拒：%s，标志 %s，日志 %q", kinds(harness.passed), harness.record.requestFlags(), harness.infos.infos)
 	}
-	// 以错误结束、明确拦截、excluded：没有信号，缓冲原样放出，不写 L4
+	// 以错误结束、excluded：没有信号，缓冲原样放出，不写 L4（上游拦截不再排除，见 hintExcludedFinish）
 	for name, resolve := range map[string]func(*autoToolWatch) error{
 		"断流": func(w *autoToolWatch) error {
 			return w.resolve(nil, &output, wrapRoundInfo{}, errStreamInterruptedForTest, false)
-		},
-		"safety": func(w *autoToolWatch) error {
-			return w.resolve(&Event{Kind: EventFinish, FinishReason: "safety"}, &output, wrapRoundInfo{}, nil, false)
 		},
 		"excluded": func(w *autoToolWatch) error {
 			return w.resolve(&Event{Kind: EventFinish, FinishReason: "stop"}, &output, wrapRoundInfo{}, nil, true)
