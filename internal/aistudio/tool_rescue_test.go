@@ -123,11 +123,12 @@ func TestToolHintFor(t *testing.T) {
 		{name: "-online 调用代码执行", request: online, output: code, hint: toolUndeclaredHint, sign: "没开的代码执行"},
 		{name: "开了代码执行", request: coding, output: code},
 		{name: "-online 调用搜索", request: online, finish: finish("malformed_function_call", "Malformed function call: print(google_search.search(queries=[\"x\"]))"), output: text},
-		// 明确拦截、读不出、MALFORMED_RESPONSE、策略提示帧、输入被拦截与第 16a 行之后一律不加（即使有想调工具的迹象）
-		{name: "safety", request: plain, finish: finish("safety", "print(default_api.google_search(q=1))"), output: code},
-		{name: "language", request: plain, finish: finish("language", ""), output: code},
-		{name: "provider_20", request: plain, finish: finish("provider_20", ""), output: code},
-		{name: "escalation", request: plain, finish: finish("escalation", ""), output: code},
+		// 上游拦截之后也加说明（改为也救之后不再排除）；读不出、MALFORMED_RESPONSE、策略提示帧、输入被拦截与第 16a 行之后仍不加
+		{name: "safety", request: plain, finish: finish("safety", "print(default_api.google_search(q=1))"), output: code,
+			hint: unavailable, sign: "结束说明里的调用 default_api.google_search"},
+		{name: "language", request: plain, finish: finish("language", ""), output: code, hint: unavailable, sign: "代码执行片段"},
+		{name: "provider_20", request: plain, finish: finish("provider_20", ""), output: code, hint: unavailable, sign: "代码执行片段"},
+		{name: "escalation", request: plain, finish: finish("escalation", ""), output: code, hint: unavailable, sign: "代码执行片段"},
 		{name: "malformed_response", request: plain, finish: finish("malformed_response", ""), output: code},
 		{name: "too_many_tool_calls", request: plain, finish: finish("too_many_tool_calls", ""), output: code},
 		{name: "读不出", request: plain, finish: &Event{Kind: EventFinish, FinishReason: "unspecified", FinishUnreadable: true}, output: code},
@@ -190,9 +191,11 @@ func TestToolHintRescueRounds(t *testing.T) {
 		// MALFORMED_RESPONSE 之后：这一轮有代码执行片段，续写轮仍不加任何说明
 		{name: "代码执行之后 malformed_response", first: longStream(written, codeFrame(), longFinishFrame(19, "", 10, 5, 15)), calls: 2,
 			system: markerSystem, recovery: "recovered:malformed_response"},
-		// 明确拦截：不发下一轮（也就谈不上说明）
-		{name: "代码执行之后 safety", first: longStream(written, codeFrame(), longFinishFrame(3, "", 10, 5, 15)), calls: 1},
-		{name: "代码执行之后 language", first: longStream(written, codeFrame(), namedFinishFrame("LANGUAGE")), calls: 1},
+		// 上游拦截改为也救：发下一轮，有代码执行迹象时加工具说明
+		{name: "代码执行之后 safety", first: longStream(written, codeFrame(), longFinishFrame(3, "", 10, 5, 15)), calls: 2,
+			system: hintedSystem(toolUnavailableHint), recovery: "recovered:safety;hint", info: "原因=上一次 代码执行片段"},
+		{name: "代码执行之后 language", first: longStream(written, codeFrame(), namedFinishFrame("LANGUAGE")), calls: 2,
+			system: hintedSystem(toolUnavailableHint), recovery: "recovered:language;hint", info: "原因=上一次 代码执行片段"},
 		// 带了工具：调用声明过的函数却格式坏了不加；调用没声明的函数加第三段
 		{name: "声明过的函数格式坏了", first: longStream(written, finishWithMessage(10, "print(default_api.lookup(id=))")), prepare: withTools(lookup),
 			calls: 2, system: markerSystem, recovery: "recovered:malformed"},

@@ -62,7 +62,7 @@ func hintExcludedFinish(finish *Event) bool {
 	}
 	reason := finish.FinishReason
 	return finish.FinishUnreadable || finish.PromptBlocked || finish.ProviderReason == ProviderReasonPolicyFrame || reason == "malformed_response" ||
-		reason != "" && (blockedFinish(reason) || unfinishedFinish(reason))
+		reason != "" && unfinishedFinish(reason)
 }
 
 // toolHintFor 按上一次生成的结果返回下一次发送要加的工具说明（docs/anti-truncation.md 3.14.1 第 3、4 条）与写进日志的迹象，

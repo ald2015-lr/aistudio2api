@@ -283,7 +283,7 @@ func TestResumeNoSwitch(t *testing.T) {
 			{name: "403", stream: regenStream(`[7,"The caller does not have permission"]`, text), finish: "max_tokens"},
 			{name: "504", stream: regenStream(`[4,"Deadline expired before operation could complete."]`, text), finish: "max_tokens"},
 			{name: "过载", stream: regenStream(`[14,"The model is overloaded."]`, text), finish: "stop"},
-			{name: "明确拦截后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("SAFETY")), finish: "safety"},
+			{name: "明确拦截后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("SAFETY")), finish: "stop"},
 			{name: "MALFORMED_RESPONSE 后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("MALFORMED_RESPONSE")), finish: "max_tokens"},
 			{name: "策略提示帧嫌疑后的 429", stream: policy, literal: true, finish: "max_tokens"},
 			{name: "不允许换号", stream: regenStream(resumeQuotaTrailer, text), request: notAllowed, finish: "max_tokens"},
@@ -609,35 +609,48 @@ func TestResumeOfficialAfterCallNoSwitch(t *testing.T) {
 	}
 }
 
-// TestResumeSwitchPromptBlocked 换号后的续写轮被拦截（安全必测第 4 条、判定表第 17 行；新账号上第 0 轮就是救援轮）：保留已写正文，按内容拦截结束
-// （prompt_<原因>、PromptBlocked），结果为 blocked，不再交出续写状态；SAFETY 等明确拦截照实结束。都不改写成 max_tokens
+// TestResumeSwitchPromptBlocked 换号后的续写轮被拦截（安全必测第 4 条；新账号上第 0 轮就是救援轮）：
+// promptFeedback 无正文 → 无进展护栏挡住救援 → 体面结束 partial；SAFETY 有正文 → 救援续写
 func TestResumeSwitchPromptBlocked(t *testing.T) {
 	model, defaults := rescueModel()
-	for _, test := range []struct {
-		name, stream, finish string
-		prompt               bool
-	}{
-		{name: "promptFeedback", stream: longStream(`[null,[1]]`), finish: "prompt_safety", prompt: true},
-		{name: "SAFETY", stream: longStream(longTextFrame("第二", false), namedFinishFrame("SAFETY")), finish: "safety"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			upstream := &longUpstream{streams: []string{
-				regenStream(resumeQuotaTrailer, usageTextFrame("第一段，", 100, 4)),
-				test.stream,
-				longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
-			}, literal: !test.prompt}
-			client := resumeClient(t, upstream, model, defaults)
-			events, _, _ := rescueRunRequest(t, client, upstream, context.Background(), resumeRequest(model.ID))
-			resumable := resumableFrom(t, events)
-			events, calls, progress := resumeOn(t, client, upstream, resumeRequest(model.ID), resumeAccountB, resumable.State)
-			summary, finish := summarizeLong(events), rescueFinish(events)
-			if len(calls) != 2 || len(summary.errs) != 0 || !strings.HasPrefix(summary.text, "第一段，") || finish.FinishReason != test.finish ||
-				finish.PromptBlocked != test.prompt || finish.ProviderReason == ProviderReasonInterrupted || rescueResult(progress).Result != "blocked" ||
-				len(progressStages(progress, ContinuationSwitching)) != 0 {
-				t.Fatalf("调用=%d 汇总=%+v 结束=%+v 结果=%+v", len(calls), summary, finish, rescueResult(progress))
-			}
-		})
-	}
+
+	t.Run("promptFeedback", func(t *testing.T) {
+		upstream := &longUpstream{streams: []string{
+			regenStream(resumeQuotaTrailer, usageTextFrame("第一段，", 100, 4)),
+			longStream(`[null,[1]]`),
+			longStream(longTextFrame("补写。", false), longFinishFrame(1, "", 10, 5, 15)),
+		}}
+		client := resumeClient(t, upstream, model, defaults)
+		events, _, _ := rescueRunRequest(t, client, upstream, context.Background(), resumeRequest(model.ID))
+		resumable := resumableFrom(t, events)
+		events, calls, progress := resumeOn(t, client, upstream, resumeRequest(model.ID), resumeAccountB, resumable.State)
+		summary, finish := summarizeLong(events), rescueFinish(events)
+		if len(calls) != 2 || len(summary.errs) != 0 || !strings.HasPrefix(summary.text, "第一段，") || finish.FinishReason != "max_tokens" ||
+			rescueResult(progress).Result != "partial" || len(progressStages(progress, ContinuationSwitching)) != 0 {
+			t.Fatalf("调用=%d 汇总=%+v 结束=%+v 结果=%+v", len(calls), summary, finish, rescueResult(progress))
+		}
+	})
+
+	t.Run("SAFETY", func(t *testing.T) {
+		upstream := &longUpstream{streams: []string{
+			regenStream(resumeQuotaTrailer, usageTextFrame("第一段，", 100, 4)),
+			longStream(longTextFrame("第二段", false), namedFinishFrame("SAFETY")),
+			longStream(longTextFrame("第三段。", false), longFinishFrame(1, "", 10, 5, 15)),
+		}, literal: true}
+		client := resumeClient(t, upstream, model, defaults)
+		events, _, _ := rescueRunRequest(t, client, upstream, context.Background(), resumeRequest(model.ID))
+		resumable := resumableFrom(t, events)
+		events, calls, progress := resumeOn(t, client, upstream, resumeRequest(model.ID), resumeAccountB, resumable.State)
+		summary, finish := summarizeLong(events), rescueFinish(events)
+		if len(calls) < 2 || len(summary.errs) != 0 || !strings.HasPrefix(summary.text, "第一段，") || !strings.Contains(summary.text, "第二段") ||
+			len(progressStages(progress, ContinuationSwitching)) != 0 {
+			t.Fatalf("调用=%d 汇总=%+v 结束=%+v 结果=%+v", len(calls), summary, finish, rescueResult(progress))
+		}
+		result := rescueResult(progress)
+		if !strings.Contains(result.Recovery, "safety") {
+			t.Fatalf("恢复记录应包含 safety: %+v", result)
+		}
+	})
 }
 
 // TestResumeMalformedCarries 换号前已因 MALFORMED_RESPONSE 续写过 1 轮（同因护栏随续写状态交出，5b），换号后又出现 MALFORMED_RESPONSE：不再续写

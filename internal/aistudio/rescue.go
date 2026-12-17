@@ -171,7 +171,7 @@ const (
 	actionRescue
 	// actionGraceful 为按 3.16 体面结束：交出已写内容，按 max_tokens 结束并附真实原因
 	actionGraceful
-	// actionBlocked 为明确拦截如实结束（判定表第 16、17 行）
+	// actionBlocked 为读不出的结束原因如实结束（FinishUnreadable）。上游拦截类原因不再走此路径，改为 actionRescue
 	actionBlocked
 	// actionReturn 为把错误原样交回 Generate（第一轮还没向下游交出内容、本服务自己的结束原因等）
 	actionReturn
@@ -387,8 +387,8 @@ func (run *rescueRun) recovery(result string) string {
 	return text
 }
 
-// blockedFinish 判断结束原因不在可续写名单里、也不是正常结束与第 16a 行的两种：safety、recitation、language、blocklist、prohibited_content、
-// spii、image_*、provider_N 与解码器保留的未知名称（escalation、pup_limited_disabled 等），按明确拦截如实结束（判定表第 16 行）
+// blockedFinish 判断结束原因是否为上游拦截类（safety、recitation、language、blocklist、prohibited_content、
+// spii、image_*、provider_N 与解码器保留的未知名称等）。这些原因现在也续写（判定表第 16 行改为断点续写）
 func blockedFinish(reason string) bool {
 	switch reason {
 	case "stop", "max_tokens", "continuation", "other", "unspecified", "malformed_function_call", "unexpected_tool_call",
@@ -444,7 +444,11 @@ func (run *rescueRun) judge(plan *longOutputPlan, outcome roundOutcome) roundVer
 		// 结束原因读不出：可能是本服务没读懂的拦截原因，按第 16 行如实结束
 		return roundVerdict{action: actionBlocked, reason: reason, stop: "结束原因读不出"}
 	case blockedFinish(reason):
-		return roundVerdict{action: actionBlocked, reason: reason}
+		// 上游拦截类原因：断点续写（判定表第 16 行改为也救）
+		if !outcome.delivered && outcome.round == 0 {
+			return roundVerdict{action: actionEnd}
+		}
+		return run.rescueVerdict(plan, roundVerdict{action: actionRescue, kind: rescueBreak, trigger: reason, label: reason, reason: reason})
 	case unfinishedFinish(reason):
 		// 第 16a 行：交出后不续写、不重来、不换号，按“没写完”结束；交出前照现在结束
 		if !outcome.delivered && outcome.round == 0 {
@@ -504,8 +508,9 @@ func (run *rescueRun) judgeError(plan *longOutputPlan, outcome roundOutcome) rou
 	case class.passthrough:
 		return roundVerdict{action: actionReturn}
 	case class.blocked && outcome.delivered && errors.As(outcome.err, &feedback):
-		// 第 17 行：救援轮的请求被拦截，保留已写内容，按内容拦截结束（结束原因带“输入被拦截”标记）
-		return roundVerdict{action: actionBlocked, reason: "prompt_" + recordName(feedback.Reason)}
+		// 第 17 行：救援轮的请求被拦截，断点续写
+		name := "prompt_" + recordName(feedback.Reason)
+		return run.rescueVerdict(plan, roundVerdict{action: actionRescue, kind: rescueBreak, trigger: name, label: name, reason: name})
 	case outcome.tools:
 		// 第 18 行：交出调用之后出错，第一轮原样交回（Generate 按 trailing.go 的 stop 结束），之后各轮体面结束（同样改按 stop）
 		if outcome.round == 0 {
@@ -522,9 +527,12 @@ func (run *rescueRun) judgeError(plan *longOutputPlan, outcome roundOutcome) rou
 		verdict := run.policyVerdict("")
 		verdict.label = class.label + "，" + verdict.label
 		return verdict
-	case !outcome.delivered && outcome.round == 0, class.blocked:
+	case !outcome.delivered && outcome.round == 0:
 		// 第一轮还没向下游交出内容：与现在完全相同，原样交回（重新生成、换号或报错）
 		return roundVerdict{action: actionReturn}
+	case class.blocked:
+		// 上游拦截（promptFeedback 等）：已交出内容时断点续写
+		return run.rescueVerdict(plan, roundVerdict{action: actionRescue, kind: rescueBreak, trigger: class.trigger, label: class.label, reason: class.cause})
 	case !class.continuable:
 		// 第 7 步：429（额度类）、401、发出前被由 429 写入的额度类冷却拦下，而请求允许换号、换号次数没用完时换号接着写（判定表第 14a 行）
 		if verdict, ok := run.switchVerdict(plan, outcome, outcome.sendFailed || !outcome.received); ok {
@@ -569,7 +577,19 @@ func (run *rescueRun) judgeAfterFinish(plan *longOutputPlan, outcome roundOutcom
 	case outcome.finish != nil && outcome.finish.FinishUnreadable:
 		return roundVerdict{action: actionBlocked, reason: reason, stop: "结束原因读不出"}, true
 	case blockedFinish(reason):
-		return roundVerdict{action: actionBlocked, reason: reason}, true
+		// 上游拦截类原因：不再按 actionBlocked 如实结束，交给外层按正常续写处理
+		if !outcome.delivered && outcome.round == 0 {
+			return roundVerdict{}, false
+		}
+		finished := outcome
+		finished.err = nil
+		verdict := run.judge(plan, finished)
+		if verdict.action == actionRescue {
+			if stop := run.sameCause(verdict); stop != "" {
+				return run.sameCauseVerdict(verdict, stop), true
+			}
+		}
+		return verdict, verdict.action != actionEnd
 	case !outcome.delivered && outcome.round == 0:
 		return roundVerdict{}, false
 	case outcome.policy && !unfinishedFinish(reason):

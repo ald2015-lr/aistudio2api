@@ -284,37 +284,47 @@ func TestFullOutputFailureError(t *testing.T) {
 			}
 		})
 	}
-	// 策略提示帧嫌疑与明确拦截：不受失败方式影响（200 + 已写内容）
+	// 策略提示帧嫌疑：不受失败方式影响（200 + 已写内容）
 	frames := []string{shapeFrame("甲", true, true, false), shapeFrame("乙", true, true, false), shapeFrame("丙", true, false, false)}
-	for _, test := range []struct {
-		name, first, finish, provider string
-	}{
-		{name: "策略提示帧", first: longStream(append(frames, longFinishFrame(1, "", 10, 5, 15))...), finish: "max_tokens", provider: ProviderReasonPolicyFrame},
-		{name: "safety", first: longStream(longTextFrame("甲乙丙", false), longFinishFrame(3, "", 10, 5, 15)), finish: "safety"},
-	} {
-		upstream := &longUpstream{streams: []string{test.first, "不应再发"}, literal: true}
+	{
+		upstream := &longUpstream{streams: []string{longStream(append(frames, longFinishFrame(1, "", 10, 5, 15))...)}, literal: true}
 		request := fullRequest(model.ID)
 		request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 5, FailureError: true}
 		events, calls, _ := fullObserved(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), request)
 		summary, finish := summarizeLong(events), rescueFinish(events)
-		if len(calls) != 1 || len(summary.errs) != 0 || summary.text != "甲乙丙" || finish.FinishReason != test.finish || finish.ProviderReason != test.provider {
-			t.Fatalf("%s：调用=%d 汇总=%+v 结束=%+v", test.name, len(calls), summary, finish)
+		if len(calls) != 1 || len(summary.errs) != 0 || summary.text != "甲乙丙" || finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonPolicyFrame {
+			t.Fatalf("策略提示帧：调用=%d 汇总=%+v 结束=%+v", len(calls), summary, finish)
+		}
+	}
+	// 上游拦截（safety）：失败方式开启时照样断点续写（不按 FailureError 返回错误）
+	{
+		stop := longStream(longTextFrame("续写段", false), longFinishFrame(1, "", 10, 5, 15))
+		upstream := &longUpstream{streams: []string{longStream(longTextFrame("甲乙丙", false), longFinishFrame(3, "", 10, 5, 15)), stop}}
+		request := fullRequest(model.ID)
+		request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 5, FailureError: true}
+		events, calls, _ := fullObserved(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), request)
+		summary, finish := summarizeLong(events), rescueFinish(events)
+		if len(calls) != 2 || len(summary.errs) != 0 || summary.text != "甲乙丙续写段" || finish.FinishReason != "stop" {
+			t.Fatalf("safety：调用=%d 汇总=%+v 结束=%+v", len(calls), summary, finish)
 		}
 	}
 }
 
-// TestFullOutputBlockedFinish 不包裹的 full- 扣住正文后上游以明确拦截结束（安全必测第 2 条）：结束原因原样保留、不是 stop，TrailingError 为空
-// （calledFunction 只因客户端函数调用事件置真，正文不置）；扣住的是客户端函数调用时照现有规则（交出函数调用之后被拦截按 stop，原因挂在
-// TrailingError 上）
+// TestFullOutputBlockedFinish 不包裹的 full- 扣住正文后上游以拦截结束：断点续写（判定表第 16 行改为也救）；
+// 扣住的是客户端函数调用时照现有规则（交出函数调用之后被拦截按 stop，原因挂在 TrailingError 上）
 func TestFullOutputBlockedFinish(t *testing.T) {
 	model, defaults := rescueModel()
+	stop := longStream(longTextFrame("续写段", false), longFinishFrame(1, "", 10, 5, 15))
 	for _, code := range []int{3, 8} {
-		upstream := &longUpstream{streams: []string{longStream(longTextFrame("正文", false), longFinishFrame(code, "", 10, 5, 15)), "不应再发"}}
-		events, calls, _ := fullObserved(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), fullRequest(model.ID))
+		upstream := &longUpstream{streams: []string{longStream(longTextFrame("正文", false), longFinishFrame(code, "", 10, 5, 15)), stop}}
+		events, calls, progress := fullObserved(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), fullRequest(model.ID))
 		finish := rescueFinish(events)
-		if summary := summarizeLong(events); len(calls) != 1 || summary.text != "正文" || finish.FinishReason == "stop" || finish.FinishReason == "" ||
+		if summary := summarizeLong(events); len(calls) != 2 || summary.text != "正文续写段" || finish.FinishReason != "stop" ||
 			finish.TrailingError != nil || finish.ProviderReason != "" {
 			t.Fatalf("结束原因 %d：调用=%d 汇总=%+v 结束=%+v", code, len(calls), summary, finish)
+		}
+		if result := rescueResult(progress); result.Result != "recovered" {
+			t.Fatalf("结束原因 %d：结果 = %+v", code, result)
 		}
 	}
 	upstream := &longUpstream{streams: []string{longStream(longToolFrame("lookup"), longFinishFrame(3, "", 10, 5, 15))}}
