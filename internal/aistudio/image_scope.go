@@ -1,5 +1,7 @@
 package aistudio
 
+import "fmt"
+
 // ImageV3Model 判断模型属于“NB3 范围”（gemini-nano-banana-3 这一代图片模型）：图片模型（能力码 21，且不带视频码 20），并且目录给出的
 // 默认分辨率（field 91）在 2K 及以上，或能指定背景（能力码 102）。新的默认分辨率、auto 省略、背景、任务、本机格式转换、参考图角色、
 // 图片模型名后缀、“不带能力码 64 时不发最大输出”只对这类模型生效。
@@ -62,6 +64,59 @@ func nb3Notes(request GenerateRequest, entry modelEntry) []string {
 	}
 	if defaults.InteractionConfigIgnored {
 		notes = append(notes, imageInteractionConfigIgnoredNote)
+	}
+	return notes
+}
+
+// 图片背景与任务按所选账户的目录与通道没有发送时写进该请求管理日志的说明（docs/logging.md “API 请求”一节）
+const (
+	// imageOptionsBuildNote：Build 通道（Gemini API generateContent）不带图片背景与任务，与原项目相同
+	imageOptionsBuildNote = "Build 通道不带图片背景与任务（与原项目相同），background、task 未发送"
+	// imageBackgroundUnsupportedNote：所选账户的目录行没有能力码 102（不能指定背景）
+	imageBackgroundUnsupportedNote = "所选账户的模型目录没有背景选项（能力码 102），background 未发送"
+)
+
+// imageOptionOutOfScopeNote 为所选账户的目录行不在 NB3 范围时丢掉 field（task；不是图片模型却带码 102 时的 background）的说明
+func imageOptionOutOfScopeNote(field string) string {
+	return fmt.Sprintf("所选账户的模型目录不在 Nano Banana 3 范围，%s 未发送", field)
+}
+
+// prepareImageConfigForAccount 按所选账户的目录行与通道整理图片背景与任务（协议层按各账户合并后的目录收下，这里按这次选中的账户再定），返回丢掉时
+// 要写进管理日志的说明（Client.Generate 在选中账户、确定通道之后逐条报告，换号时各记各的）：
+//   - Build 通道两项都不带（Gemini API 的 imageConfig 只写宽高比与尺寸，与原项目相同）；
+//   - 背景只在账户目录行属于 NB3 范围且有能力码 102 时保留；
+//   - 任务只在账户目录行属于 NB3 范围时保留。
+//
+// 要改时先复制 ImageConfig 再改（指针在换号的各次尝试之间共用，下一个账户要看到客户端原来的要求）；清空后四项都为空时照旧保留非 nil 的
+// 空 ImageConfig（与 Gemini 写了空 imageConfig 时相同，编码结果只看宽高比与尺寸）。没有背景与任务时原样返回、没有说明
+func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, build bool) []string {
+	config := request.Config.ImageConfig
+	if config == nil || config.Background == "" && config.Task == "" {
+		return nil
+	}
+	defaults := entry.defaults
+	copied := *config
+	var notes []string
+	if build {
+		copied.Background, copied.Task = "", ""
+		notes = append(notes, imageOptionsBuildNote)
+	} else {
+		if copied.Background != "" && !(defaults.ImageV3 && defaults.ImageBackground) {
+			copied.Background = ""
+			if defaults.ImageBackground {
+				// 目录行带码 102 却不在 NB3 范围（不是图片模型，或带视频码 20）
+				notes = append(notes, imageOptionOutOfScopeNote("background"))
+			} else {
+				notes = append(notes, imageBackgroundUnsupportedNote)
+			}
+		}
+		if copied.Task != "" && !defaults.ImageV3 {
+			copied.Task = ""
+			notes = append(notes, imageOptionOutOfScopeNote("task"))
+		}
+	}
+	if len(notes) > 0 {
+		request.Config.ImageConfig = &copied
 	}
 	return notes
 }

@@ -400,7 +400,8 @@ func encodeBuildGenerationConfig(config GenerationConfig, defaults GenerationDef
 		encoded["responseModalities"] = modalities
 	}
 	if len(wire) > 26 && wire[26] != nil {
-		// 与 Playground 相同的图片配置，含可设置分辨率模型的默认分辨率（NB3 范围为目录给出的默认值，其他为 1K）
+		// 与 Playground 相同的图片配置，含可设置分辨率模型的默认分辨率（NB3 范围为目录给出的默认值，其他为 1K）；只取宽高比与尺寸，
+		// NB3 的背景与任务不带（与原项目相同，Client.Generate 已按 Build 通道清掉并写说明，见 prepareImageConfigForAccount）
 		image := wire[26].([]any)
 		imageConfig := map[string]any{}
 		if aspect, ok := image[0].(string); ok && aspect != "" {

@@ -341,7 +341,7 @@ field 57 alias 可以是 `["models/<ALIAS>"]`，也可以是 repeated row；row 
 
 - field 91（默认分辨率）：`1=1K`、`2=2K`、`3=4K`、`4=512`、`5=8K`；不是整数（字符串、对象、数组）或不在表里时当没有，不让整份目录失败；
 - field 77 的码 `5`（8K）：只记下，`image_output_resolutions` 照旧不列（8K 暂不对外）；
-- 能力码 102：能指定背景（本步只记下）；
+- 能力码 102：能指定背景。所选账户的目录行属于 NB3 范围且带码 102 时，才发送 GenerationConfig field 27 的背景，否则不发并写一行请求说明（见 [GenerateContent](#generatecontent) 的 field 27 与 [Gemini GenerateContent](#gemini-generatecontent) 的 NB3 背景与任务一段）；
 - 能力码 64：可以发送最大输出（GenerationConfig field 4）。NB3 范围的行没有码 64 时不发最大输出，与官网相同（见 [GenerateContent](#generatecontent)）。
 
 这几项不写进模型对象的 JSON（与 `ExtraHighThinking` 相同）：账户目录指纹不变，升级后不会整批重新同步目录（图片模型的目录行带 field 79 时例外，见 [Omni Interaction](#omni-interaction)）。默认分辨率与 8K 进目录内容键，只差这两项的两份含 NB3 的目录不共用一份；不在范围的行（含带 field 91=1、分辨率列表含码 5 的旧图片模型）这几项全为空，内容键、共用目录与合并结果与原先相同。
@@ -491,7 +491,7 @@ generation config 字段：
 | 16 | 17 | thinking config `[1, budget?, null, level]` |
 | 17 | 18 | media resolution：LOW=`1`、MEDIUM=`2`、HIGH=`3` |
 | 18 | 19 | seed |
-| 26 | 27 | image config `[aspectRatio?, imageSize?]` |
+| 26 | 27 | image config `[aspectRatio?, imageSize?, background?, task?]`：背景 auto=`1`、transparent=`2`、opaque=`3`，任务 upscale=`1`、svg_layering=`2`（原项目 v0.4.1）；背景与任务只发给 NB3 范围的目录行（见 [ListModels](#listmodels)），背景另要所选账户的目录行有能力码 102；末尾没有值的项不发 |
 | 31 | 32 | transcription config |
 | 45 | 46 | 官网自动续写开启为 `1`（只在按官网自动续写编码时，generation config 补到 46 项） |
 
@@ -1218,7 +1218,7 @@ OpenAI 文件入口接收 `multipart/form-data` 的 `file` 与 `purpose`，单�
 
 | 路由 | generation config | 响应 |
 | --- | --- | --- |
-| Nano image | modalities `[2]`，image config `[aspectRatio?, imageSize?]` | Part field 3 `[mime, base64]` |
+| Nano image | modalities `[2]`，image config `[aspectRatio?, imageSize?, background?, task?]`（背景与任务只对 NB3 范围） | Part field 3 `[mime, base64]` |
 | TTS | modalities `[3]`，speech config | Part field 3 音频 chunk |
 | Lyria | modalities `[3]` | Part field 3 音频 chunk |
 
@@ -2584,13 +2584,15 @@ Content 字段为 `role` 与 `parts`。`role` 为 `user`（或省略）、`model
 | log probabilities | `responseLogprobs`、`logprobs` 接受任意值并忽略 |
 | structured output | `responseMimeType`、`responseSchema`、`responseJsonSchema`；`responseFormat` 的 `text:{mimeType,schema}` 与之等价（`APPLICATION_JSON`、`TEXT_PLAIN` 换成 MIME） |
 | modalities | `responseModalities` |
-| image | `imageConfig:{aspectRatio,imageSize}`；`responseFormat` 的 `image:{aspectRatio,imageSize}` 与之等价（`ASPECT_RATIO_*`、`IMAGE_SIZE_*` 枚举名换成取值） |
+| image | `imageConfig:{aspectRatio,imageSize,background,task}`；`responseFormat` 的 `image:{aspectRatio,imageSize,background}` 与之等价（`ASPECT_RATIO_*`、`IMAGE_SIZE_*` 枚举名换成取值）；`background`、`task` 只对 NB3 范围生效，见下文 |
 | video | Omni：`responseFormat` 的 `video:{aspectRatio,duration,resolution,frameRate,fps}` 与扩展字段 `videoConfig:{task,aspectRatio,durationSeconds,resolution,frameRate,fps}`，见 [Omni 视频设置与模型名后缀](#omni-视频设置与模型名后缀)；`responseFormat` 可以是单个对象或数组，`null` 为未设置 |
 | thinking | `thinkingConfig:{thinkingBudget,thinkingLevel,includeThoughts}`；`thinkingBudget:-1`（动态思考）按未设置处理，使用模型默认强度；`includeThoughts:false` 照常思考但不返回思考正文（保留签名），未设置时返回思考 |
 | transcription | `transcriptionConfig:{languageCodes,customVocabulary,wordTimestamps,speakerLabels,smartTranscription}` |
 | speech | `speechConfig` |
 
 `responseModalities` 接受 `TEXT`、`IMAGE` 与 `AUDIO`，`AUDIO` 与其他模态互斥；枚举零值 `MODALITY_UNSPECIFIED`（SDK 序列化未赋值的枚举时会带上）忽略，只有它时与省略 `responseModalities` 相同，其他值返回 400。图像模型省略模态或仅请求 `IMAGE` 时发送 `[IMAGE,TEXT]`；`imageConfig` 保留显式宽高比与尺寸，支持输出分辨率的模型省略图片配置时使用 `1K`。NB3 范围（见 [ListModels](#listmodels)）省略尺寸时（不写 `imageConfig`、或只写宽高比）用所选账户目录的默认分辨率（field 91，NB3 为 `2K`；目录没有给出时 `1K`），`imageSize` 为 `auto`（不分大小写）时不发尺寸、由模型决定（只写了 `auto` 时不发 image config）；其他尺寸（含 `8K`）原样发送。Build 通道相同。
+
+NB3 范围的背景与任务（原项目 v0.4.1）：`imageConfig.background` 与 `responseFormat.image.background` 取 `auto`、`opaque`、`transparent`（不分大小写，可带 `BACKGROUND_` 前缀，`BACKGROUND_UNSPECIFIED` 按没写）；`imageConfig.task` 取 `upscale`（放大客户端带的图片）或 `svg_layering`（分层 SVG：响应为 `image/svg+xml` 与 PNG 预览两段 `inlineData`，原样返回）（不分大小写，`TASK_UNSPECIFIED` 按没写）；`null` 与省略为没写。背景按出现顺序合并，`responseFormat.image` 里写的优先，没写时保留 `imageConfig` 的；宽高比与尺寸照旧由 `responseFormat.image` 整个替换 `imageConfig` 的；`responseFormat.image` 不认 `task`。只对合并目录（各账户目录合并的结果）判为 NB3 范围的模型解析与校验（模型名先按目录 ID 及后缀、`long-`/`full-` 前缀的写法解析，解析不到时再按目录别名 `capability_options.aliases` 查：用不含原名的目录别名请求 NB3 时同样生效，与生成时把别名换成正式 ID 一致；别名后面再带后缀或前面带前缀时不认）：取值不对或不是字符串时返回 400，`generationConfig.imageConfig: background must be auto, opaque or transparent`（写在 `responseFormat.image` 里时前缀为 `generationConfig.responseFormat.image:`）、`generationConfig.imageConfig: task must be upscale or svg_layering`，文案不带客户端写的值；其他模型（含合并目录里查不到时）不解析、不报错，发出的请求与没写这些字段时相同，请求日志写一行说明。发送前按所选账户的目录行再定（GenerationConfig field 27 的第 3、4 项）：背景只在账户目录行属于 NB3 范围且有能力码 102 时发送，任务只在账户目录行属于 NB3 范围时发送；Build 通道两项都不发（Gemini API 的 `imageConfig` 只写宽高比与尺寸，与原项目相同）；没发的各写一行说明（见 [logging.md](logging.md) 的 API 请求一节）。例如 NB3（账户有码 102、默认 2K）收到 `imageConfig:{background:"TRANSPARENT"}` 时 field 27 为 `[null,"2K",2]`，`imageConfig:{task:"UPSCALE",imageSize:"4K"}` 为 `[null,"4K",null,1]`。流式与非流式相同，snake_case 写法（`generation_config.image_config.background` 等）同样生效；countTokens 不看这几项（与其他 generationConfig 字段一样），写错也照常计数。
 
 `speechConfig.voiceConfig` 与 `multiSpeakerVoiceConfig` 互斥；单声音必须提供 `prebuiltVoiceConfig.voiceName`，每个多说话人条目必须提供非空 `speaker` 与 `voiceConfig.prebuiltVoiceConfig.voiceName`；`multiSpeakerVoiceConfig.mode` 可选 `VERBATIM` 或 `CONVERSATIONAL`。文本 part 的 `speechMetadata`（或 `speech_metadata`）`{speaker,style}` 写入 Part field 41。能力码 85 的模型把未带 speaker 的文本按行拆分，以配置中说话人名加冒号开头的行开始新分段，续行并入上一分段，首个说话人行之前的文本不发送；没有匹配行的文本原样发送。旧 TTS 模型把 `speechMetadata` 写回 `speaker: 台词` 前缀与 `style\n\n` 说明段落。`transcriptionConfig.smartTranscription=true` 与显式 true 的 `wordTimestamps` 或 `speakerLabels` 互斥；language code `detect` 归一为空自动检测。
 

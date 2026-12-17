@@ -246,3 +246,241 @@ func TestGenerateReportsNB3Notes(t *testing.T) {
 		}
 	}
 }
+
+// nb3BuildImageConfig 按 Build 通道编码一次，返回 generationConfig.imageConfig 的 JSON（没有时为空串）
+func nb3BuildImageConfig(t *testing.T, entry modelEntry, config GenerationConfig) string {
+	t.Helper()
+	_, wire := playgroundWireRequest(GenerateRequest{Model: entry.model.ID, Config: config,
+		Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "画一只猫"}}}}}, entry)
+	_, body, err := EncodeBuildGenerateRequest(wire, entry.defaults, wire.ImageRoute, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var build struct {
+		GenerationConfig map[string]json.RawMessage `json:"generationConfig"`
+	}
+	if err := json.Unmarshal(body, &build); err != nil {
+		t.Fatal(err)
+	}
+	return string(build.GenerationConfig["imageConfig"])
+}
+
+// TestEncodeImageV3BackgroundTask NB3（选中账户有码 102、field 91=2）的 GenerationConfig 第 27 项为 [宽高比, 尺寸, 背景, 任务]：背景 auto、transparent、
+// opaque 依次为 1、2、3，任务 upscale、svg_layering 为 1、2，末尾没有值的项不发（只有宽高比与尺寸时仍是两项）；不认识的取值不发。账户没有码 102 时
+// 编码层同样不发背景（双保险），任务照发；不在 NB3 范围的旧图片模型不看背景与任务，与不带这两项时逐字节相同；Build 通道的 imageConfig 只有
+// 宽高比与尺寸
+func TestEncodeImageV3BackgroundTask(t *testing.T) {
+	catalog := nb3Catalog(t, nb3TestRow(),
+		nb3Row("nb3-no-background", []int{21, 47, 49}, func(row []any) { row[90] = 2 }),
+		nb3OldImageRow("golden-banana", nil),
+	)
+	nb3 := catalog.entries[nb3TestID]
+	if !nb3.defaults.ImageV3 || !nb3.defaults.ImageBackground {
+		t.Fatalf("NB3 的默认值 = %+v", nb3.defaults)
+	}
+	image := func(aspect, size, background, task string) *ImageConfig {
+		return &ImageConfig{AspectRatio: aspect, ImageSize: size, Background: background, Task: task}
+	}
+	for _, test := range []struct {
+		name   string
+		config *ImageConfig
+		wire   any
+	}{
+		{"透明背景", image("", "", "transparent", ""), []any{nil, "2K", float64(2)}},
+		{"不透明背景与宽高比", image("1:1", "", "opaque", ""), []any{"1:1", "2K", float64(3)}},
+		{"自动背景", image("", "", "auto", ""), []any{nil, "2K", float64(1)}},
+		{"放大与 4K", image("", "4K", "", "upscale"), []any{nil, "4K", nil, float64(1)}},
+		{"分层 SVG", image("", "", "", "svg_layering"), []any{nil, "2K", nil, float64(2)}},
+		{"背景与任务", image("16:9", "", "transparent", "svg_layering"), []any{"16:9", "2K", float64(2), float64(2)}},
+		{"auto 尺寸与任务", image("", "auto", "", "upscale"), []any{nil, nil, nil, float64(1)}},
+		{"末尾不补 null", image("1:1", "2K", "", ""), []any{"1:1", "2K"}},
+		{"不认识的背景与任务不发", image("", "", "paint", "draw"), []any{nil, "2K"}},
+	} {
+		config := nb3EncodeConfig(t, nb3, GenerationConfig{ImageConfig: test.config})
+		if got := nb3ConfigAt(config, 26); !reflect.DeepEqual(got, test.wire) {
+			t.Fatalf("%s：[26] = %#v，期望 %#v", test.name, got, test.wire)
+		}
+	}
+
+	// 账户没有码 102（靠 field 91=2 在 NB3 范围）：编码层不发背景，任务照发
+	noBackground := catalog.entries["nb3-no-background"]
+	if !noBackground.defaults.ImageV3 || noBackground.defaults.ImageBackground {
+		t.Fatalf("没有码 102 的 NB3 默认值 = %+v", noBackground.defaults)
+	}
+	if got := nb3ConfigAt(nb3EncodeConfig(t, noBackground, GenerationConfig{ImageConfig: image("", "", "transparent", "upscale")}), 26); !reflect.DeepEqual(got, []any{nil, "2K", nil, float64(1)}) {
+		t.Fatalf("没有码 102 时不发背景：[26] = %#v", got)
+	}
+
+	// 旧图片模型：背景与任务不发，请求体与不带这两项时逐字节相同
+	old := catalog.entries["golden-banana"]
+	for _, base := range []*ImageConfig{image("16:9", "", "", ""), image("", "4K", "", ""), image("", "", "", ""), image("1:1", "auto", "", "")} {
+		with := *base
+		with.Background, with.Task = "transparent", "upscale"
+		request := func(config *ImageConfig) []byte {
+			_, wire := playgroundWireRequest(GenerateRequest{Model: old.model.ID, Config: GenerationConfig{ImageConfig: config},
+				Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "画一只猫"}}}}}, old)
+			body, err := EncodeGenerateContentRequest(wire, old.defaults, RequestContext{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return body
+		}
+		if got, want := request(&with), request(base); string(got) != string(want) {
+			t.Fatalf("旧图片模型带背景与任务时请求体应不变\n得到 %s\n期望 %s", got, want)
+		}
+	}
+
+	// Build 通道：imageConfig 只有宽高比与尺寸（背景与任务即使没有被清掉也不带）
+	if got := nb3BuildImageConfig(t, nb3, GenerationConfig{ImageConfig: image("1:1", "", "transparent", "upscale")}); got != `{"aspectRatio":"1:1","imageSize":"2K"}` {
+		t.Fatalf("Build 的 imageConfig = %s", got)
+	}
+}
+
+// TestPrepareImageConfigForAccount 按所选账户的目录行与通道整理背景与任务：Build 两项都不带；账户没有码 102 不带背景；账户不在 NB3 范围不带任务
+// （旧图片模型两项都丢、各写一行）；带码 102 却不在范围的文本行不带背景。要改时换成新的 ImageConfig，原指针指向的内容不变（换号的各次尝试共用）；
+// 清空后照旧是非 nil 的 ImageConfig；没有背景与任务、没有 ImageConfig 时原样返回、没有说明
+func TestPrepareImageConfigForAccount(t *testing.T) {
+	catalog := nb3Catalog(t, nb3TestRow(),
+		nb3Row("nb3-no-background", []int{21, 47, 49}, func(row []any) { row[90] = 2 }),
+		nb3OldImageRow("golden-banana", nil),
+		nb3Row("text-background", []int{1, 9, 10, 102}, func(row []any) { row[6] = 8192 }),
+	)
+	both := func() *ImageConfig {
+		return &ImageConfig{AspectRatio: "16:9", Background: "transparent", Task: "upscale"}
+	}
+	outOfScope := func(field string) string { return imageOptionOutOfScopeNote(field) }
+	for _, test := range []struct {
+		name   string
+		model  string
+		build  bool
+		config *ImageConfig
+		want   *ImageConfig // 整理后的 ImageConfig；nil 表示保持原指针
+		notes  []string
+	}{
+		{"NB3 照发", nb3TestID, false, both(), nil, nil},
+		{"Build 两项都不带", nb3TestID, true, both(), &ImageConfig{AspectRatio: "16:9"}, []string{imageOptionsBuildNote}},
+		{"Build 只有背景", nb3TestID, true, &ImageConfig{Background: "opaque"}, &ImageConfig{}, []string{imageOptionsBuildNote}},
+		{"没有码 102", "nb3-no-background", false, both(), &ImageConfig{AspectRatio: "16:9", Task: "upscale"}, []string{imageBackgroundUnsupportedNote}},
+		{"没有码 102 只有任务", "nb3-no-background", false, &ImageConfig{Task: "svg_layering"}, nil, nil},
+		{"旧图片模型", "golden-banana", false, both(), &ImageConfig{AspectRatio: "16:9"}, []string{imageBackgroundUnsupportedNote, outOfScope("task")}},
+		{"旧图片模型只有任务", "golden-banana", false, &ImageConfig{Task: "upscale"}, &ImageConfig{}, []string{outOfScope("task")}},
+		{"带码 102 的文本行", "text-background", false, &ImageConfig{Background: "auto"}, &ImageConfig{}, []string{outOfScope("background")}},
+		{"没有背景与任务", "golden-banana", true, &ImageConfig{AspectRatio: "16:9", ImageSize: "auto"}, nil, nil},
+	} {
+		original := test.config
+		snapshot := *original
+		request := GenerateRequest{Model: test.model, Config: GenerationConfig{ImageConfig: original}}
+		notes := prepareImageConfigForAccount(&request, catalog.entries[test.model], test.build)
+		if !slices.Equal(notes, test.notes) {
+			t.Fatalf("%s：说明 %q，期望 %q", test.name, notes, test.notes)
+		}
+		if *original != snapshot {
+			t.Fatalf("%s：不应改动原来的 ImageConfig：%+v", test.name, *original)
+		}
+		switch {
+		case test.want == nil && request.Config.ImageConfig != original:
+			t.Fatalf("%s：没有要丢的项时应保持原指针", test.name)
+		case test.want != nil && (request.Config.ImageConfig == original || request.Config.ImageConfig == nil || *request.Config.ImageConfig != *test.want):
+			t.Fatalf("%s：整理后 = %+v，期望 %+v（新的非 nil 指针）", test.name, request.Config.ImageConfig, *test.want)
+		}
+	}
+	request := GenerateRequest{Model: nb3TestID}
+	if notes := prepareImageConfigForAccount(&request, catalog.entries[nb3TestID], true); notes != nil || request.Config.ImageConfig != nil {
+		t.Fatalf("没有 ImageConfig：说明 %q，ImageConfig %+v", notes, request.Config.ImageConfig)
+	}
+}
+
+// TestGenerateImageOptionsPerAccount 经 Client.Generate 发送带背景与任务的请求：NB3 账户（有码 102）照发 [null,"2K",2,1]、不写说明；没有码 102 的 NB3
+// 账户只发任务、写一行；旧图片模型账户的请求体与不带两项时逐字节相同、写两行；经 Build 通道发送时 imageConfig 只有尺寸、写一行。客户端请求里的
+// ImageConfig 发送后不变（换号的下一次尝试照样看到客户端原来的要求）
+func TestGenerateImageOptionsPerAccount(t *testing.T) {
+	stream := "[[" + `[[[[[[null,"好的"]],"model"]]]]` + "," + `[[[null,1]],null,[10,5,15]]` + "]]"
+	catalog := nb3Catalog(t, nb3TestRow(),
+		nb3Row("nb3-no-background", []int{21, 47, 49}, func(row []any) { row[90] = 2 }),
+		nb3OldImageRow("golden-banana", nil),
+	)
+	send := func(model string, config *ImageConfig) (string, []string) {
+		t.Helper()
+		upstream := &regenUpstream{responses: []func() (*RPCResponse, error){streamResponse(stream)}}
+		client := regenClient(t, "test", upstream)
+		client.catalogs["alice@example.com"] = catalog
+		notes := &noteRecorder{}
+		request := regenRequest(model)
+		request.Config.ImageConfig = config
+		events, err := client.Generate(notes.context(context.Background()), request)
+		if err != nil {
+			t.Fatalf("%s：%v", model, err)
+		}
+		if got := collectEvents(t, events); joinedText(got) != "好的" {
+			t.Fatalf("%s：事件 %+v", model, got)
+		}
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		return upstream.bodies[0], notes.notes
+	}
+	full := func() *ImageConfig { return &ImageConfig{Background: "transparent", Task: "upscale"} }
+
+	config := full()
+	body, notes := send(nb3TestID, config)
+	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", float64(2), float64(1)}) || len(notes) != 0 {
+		t.Fatalf("NB3：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), notes)
+	}
+	if *config != *full() {
+		t.Fatalf("客户端的 ImageConfig 被改动：%+v", *config)
+	}
+
+	config = full()
+	body, notes = send("nb3-no-background", config)
+	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", nil, float64(1)}) ||
+		!slices.Equal(notes, []string{imageBackgroundUnsupportedNote}) {
+		t.Fatalf("没有码 102：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), notes)
+	}
+	if *config != *full() {
+		t.Fatalf("客户端的 ImageConfig 被改动：%+v", *config)
+	}
+
+	plain, _ := send("golden-banana", &ImageConfig{})
+	body, notes = send("golden-banana", full())
+	if body != plain || !slices.Equal(notes, []string{imageBackgroundUnsupportedNote, imageOptionOutOfScopeNote("task")}) {
+		t.Fatalf("旧图片模型：请求体\n%s\n不带两项时\n%s\n说明 %q", body, plain, notes)
+	}
+
+	// Build 通道：账户的 Playground 目录里有 NB3，按 Playground 的目录行编码，imageConfig 只有尺寸
+	upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
+		streamResponse("[[" + buildPlainItems(buildTextChunk("好的"), buildStopChunk()) + "]]"),
+	}}
+	client := buildTestClient(t, upstream, false)
+	client.catalogs["alice@example.com"] = catalog
+	recorder := &noteRecorder{}
+	request := regenRequest(nb3TestID)
+	config = full()
+	request.Config.ImageConfig = config
+	events, err := client.Generate(buildTestContext(recorder.context(context.Background())), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := collectEvents(t, events); joinedText(got) != "好的" {
+		t.Fatalf("Build：事件 %+v", got)
+	}
+	upstream.mu.Lock()
+	sent := upstream.bodies[0]
+	upstream.mu.Unlock()
+	if !strings.Contains(sent, `\"imageConfig\":{\"imageSize\":\"2K\"}`) || strings.Contains(sent, "background") || strings.Contains(sent, "upscale") ||
+		!slices.Equal(recorder.notes, []string{imageOptionsBuildNote}) {
+		t.Fatalf("Build：请求体 %s，说明 %q", sent, recorder.notes)
+	}
+	if *config != *full() {
+		t.Fatalf("客户端的 ImageConfig 被改动：%+v", *config)
+	}
+}
+
+// nb3GenerateRoot 解出 GenerateContent 请求体的根数组与 GenerationConfig（根数组下标 3）
+func nb3GenerateRoot(t *testing.T, body string) ([]any, []any) {
+	t.Helper()
+	var root []any
+	if err := json.Unmarshal([]byte(body), &root); err != nil || len(root) < 4 {
+		t.Fatalf("不是 GenerateContent 请求体：%s", body)
+	}
+	generation, _ := root[3].([]any)
+	return root, generation
+}

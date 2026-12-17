@@ -912,6 +912,7 @@ INFO  service  模型历史里有 1 个 SVG 改为源码文字发送
 | --- | --- |
 | `图片 size <WxH> 按最接近的宽高比 <W:H> 发送（不缩放、不裁切）` | `/v1/images/generations` 的 `size` 不是原先接受的三种、宽高比又不精确对应模型可选的宽高比：按最接近的一种发送，返回的图片是模型这一档的实际尺寸 |
 | `图片 size <WxH> 按最接近的分辨率 <512/2K/4K> 发送` | 同上，按面积推断出的分辨率不是模型默认的 1K（客户端写了 `quality` 时以 `quality` 为准，不记这一行） |
+| `<字段> 只对 Nano Banana 3 这类图片模型生效（<模型> 不在范围内），已忽略` | Gemini 原生请求写了 NB3 范围才生效的图片背景或任务（`<字段>` 为写了值的 `generationConfig.imageConfig.background`、`generationConfig.imageConfig.task`、`generationConfig.responseFormat.image.background`，以“、”分隔），而模型不在 NB3 范围（合并目录里查不到或目录取不到时同样；`<模型>` 为解析到的目录 ID，用目录别名请求时也写正式 ID，查不到时为请求的名称）：不解析、不报错（写错的值也一样），发出的请求与没写这些字段时相同。规则见 [protocol.md](protocol.md) 的 Gemini GenerateContent 一节 |
 | `图片 output_format=<格式>：本服务不转码，按模型输出的格式原样返回（响应的 output_format 为实际格式）` | gpt-image 客户端要求 `jpeg`、`webp` 等格式：不转码，响应顶层 `output_format` 写实际格式（通常为 `png`） |
 | `模型历史里有 <N> 个上游不接受的内联媒体，已去掉、不发给上游（原样发送会被拒绝；带思考签名的留下签名，从本服务链接恢复的换回链接文本） \| 类型=<类型> <个数>、…` | assistant（model）消息里有上游不接受的内联媒体（`application/octet-stream` 的二进制、AVIF、7z、Matroska、`audio/x-m4a` 等，规则见 [protocol.md](protocol.md) 的“模型历史里上游不接受的内联媒体”）：去掉后发送，原样发出会被上游以 400 拒绝、客户端回传同一段历史时整段会话每轮都 400。类型为去掉参数、转小写的基础类型（没有声明为“未声明”，写法不合规为“无法解析”），按出现顺序最多分别列 6 种、其余合计，不写媒体内容与客户端原文。按文件头认得出、只是标错类型的图片改成标准 MIME 发送，不记这一行 |
 
@@ -958,6 +959,9 @@ WARN  service  回传历史里本服务的媒体链接没能恢复为媒体输�
 | `模型目录不设输出上限（没有能力码 64），客户端的最大输出未发送` | NB3 范围的模型目录没有能力码 64：与官网一样不发最大输出（GenerationConfig field 4）。客户端给了最大输出（OpenAI `max_tokens`、Gemini `maxOutputTokens` 等）时写这一行；请求日志的“最大输出”一列照旧记客户端的值；`MIN_OUTPUT_TOKENS` 不起作用（不发最大输出），Nano Banana 3（模型名含 `nano-banana-3` 或用它的目录别名请求）另不写“已提高到” |
 | `模型目录没有输出上限也没有能力码 64，客户端也没给最大输出，最大输出未发送（原先在本地报错）` | 不在 NB3 范围的图片模型（能力码 21、没有视频码 20）目录既没有输出上限也没有能力码 64，客户端也没给正数的最大输出：原先在本地报“模型目录缺少有效 output token limit”（对外 500），现在不发最大输出、照常生成。客户端给了最大输出时照旧发送，不写这一行 |
 | `模型目录给这个图片模型标了 Interaction 配置（field 79），本服务按 GenerateContent 发送` | 图片模型的目录行带 field 79（agent，或与 Omni 相同的 `[null,null,false,2]`）：不当成 Interaction 模型，照常按 GenerateContent 图片模型发送（见 [protocol.md](protocol.md) 的 Omni Interaction 一节） |
+| `Build 通道不带图片背景与任务（与原项目相同），background、task 未发送` | NB3 的请求带了背景或任务（Gemini 原生 `imageConfig.background`、`imageConfig.task`、`responseFormat.image.background`），这次经 Build 通道发送：Build 的 `imageConfig` 只写宽高比与尺寸，两项都不发 |
+| `所选账户的模型目录没有背景选项（能力码 102），background 未发送` | 协议层按各账户合并后的目录收下了背景，这次选中账户的目录行却没有能力码 102：不发背景，其余照发 |
+| `所选账户的模型目录不在 Nano Banana 3 范围，<字段> 未发送` | 这次选中账户的目录行不在 NB3 范围（例如这个账户的目录还没有 NB3 的新字段）：`task` 不发；`background` 只在目录行带能力码 102 却不是图片模型（或带视频码 20）时这样写，否则写上一行。不在范围的账户发出的请求与没写这些字段时相同 |
 
 ```text
 WARN  account@example.com  模型目录不设输出上限（没有能力码 64），客户端的最大输出未发送

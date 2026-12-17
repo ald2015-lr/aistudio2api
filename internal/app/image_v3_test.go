@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -293,5 +295,171 @@ func TestNB3SwitchCombinations(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// 图片背景与任务没有发送时的请求说明（与 aistudio 的原文相同）
+const (
+	nb3AppBuildImageNote      = "Build 通道不带图片背景与任务（与原项目相同），background、task 未发送"
+	nb3AppNoBackgroundNote    = "所选账户的模型目录没有背景选项（能力码 102），background 未发送"
+	nb3AppIgnoredImageOptions = "generationConfig.imageConfig.background、generationConfig.imageConfig.task 只对 Nano Banana 3 这类图片模型生效"
+)
+
+// nb3BuildService 返回经 API 层调用的生成服务：两个账号的 Playground 目录与 Build 目录都由 rows 的同一份原文解析，Playground 上的 NB3 都在冷却，
+// NB3 的请求落到 Build（账户的 Playground 目录里有 NB3，按 Playground 的目录行编码）；上游照 streams 原样返回
+func nb3BuildService(t *testing.T, upstream *longRuntimeUpstream, rows ...[]any) *trackedService {
+	t.Helper()
+	upstream.literal = true
+	client, err := aistudio.NewClient(aistudio.ClientOptions{Transport: &catalogRPCTransport{}, Protected: upstream.protected()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := catalogTestRaw(t, rows...)
+	data, err := aistudio.ParseModelCatalogRaw([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	accounts := []string{"alice@example.com", "bob@example.com"}
+	for _, account := range accounts {
+		client.PrimeAccountCatalog(account, aistudio.BenefitTierFree, data)
+	}
+	service, _ := firstEventTestService(t, client, 0, accounts...)
+	service.state.Store(serviceRunning)
+	service.dataContext = context.Background()
+	service.timeout.Store(int64(time.Minute))
+	models, err := aistudio.ParseModels(strings.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := service.pool
+	pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
+	for _, account := range accounts {
+		if err := pool.SetCatalog(account, aistudio.BenefitTierFree, models); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.SetBuildCatalog(account, models); err != nil {
+			t.Fatal(err)
+		}
+		// 只冷却 Playground（作用域为模型本身），Build 仍可用
+		checkedAt := time.Now().Add(90 * time.Minute)
+		write, err := pool.TryMarkCooldownIfGeneration(account, nb3AppID, pool.ModelAccessGeneration(account), checkedAt, checkedAt.Add(2*time.Hour), "测试冷却")
+		if err != nil || write != aistudio.CooldownWritten {
+			t.Fatalf("写入冷却: %v %v", write, err)
+		}
+	}
+	service.replaceModelSnapshot(models)
+	return service
+}
+
+// TestNB3ImageOptionsApp 经 Gemini 入口发给 NB3 的背景与任务：Playground 上所选账户有码 102 时 GenerationConfig 第 27 项为 [null,"2K",2,1]、不写说明
+// （用不含原名的目录别名请求时同样如此）；账户没有码 102（靠 field 91=2 在范围内）时只发任务、写一行；分层 SVG 为 [null,"2K",null,2]，上游的 SVG 与 PNG 预览两段 inlineData 原样返回；经 Build 通道发送时 imageConfig 只有尺寸、不带背景与任务，写一行说明；
+// 旧图片模型写同样的值时上游请求体与不带这些字段时逐字节相同，写一行协议层说明
+func TestNB3ImageOptionsApp(t *testing.T) {
+	stream := autoGoldenStream(autoGoldenText, autoGoldenStop)
+	path := "/v1beta/models/" + nb3AppID + ":generateContent"
+	body := `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],"generationConfig":{"imageConfig":{"background":"TRANSPARENT","task":"UPSCALE"}}}`
+
+	for _, test := range []struct {
+		name  string
+		codes []int
+		path  string
+		image []any
+		note  string
+	}{
+		{"有码 102", []int{21, 47, 49, 102}, path, []any{nil, "2K", float64(2), float64(1)}, ""},
+		{"没有码 102", []int{21, 47, 49}, path, []any{nil, "2K", nil, float64(1)}, nb3AppNoBackgroundNote},
+		// 用不含原名的目录别名请求：生成服务换成正式 ID 按 NB3 生成，协议层同样认出 NB3，背景与任务照发、没有“不在范围”的说明
+		{"目录别名", []int{21, 47, 49, 102}, "/v1beta/models/golden-painter-latest:generateContent", []any{nil, "2K", float64(2), float64(1)}, ""},
+	} {
+		service, upstream := nb3AppService(t, [][]any{nb3AppRow(test.codes, nb3AppAlias("golden-painter-latest"))}, stream)
+		recorder, _ := nb3AppPost(t, service, test.path, body)
+		sent := upstream.sent()
+		if recorder.Code != http.StatusOK || len(sent) != 1 {
+			t.Fatalf("%s：状态 %d，上游 %d 次：%s", test.name, recorder.Code, len(sent), recorder.Body.String())
+		}
+		if root, config := nb3AppConfig(t, sent[0]); root[0] != "models/"+nb3AppID || len(config) <= 26 || !reflect.DeepEqual(config[26], test.image) {
+			t.Fatalf("%s：上游模型 %v，GenerationConfig = %v，期望第 27 项 %v", test.name, root[0], config, test.image)
+		}
+		if test.note != "" && !progressLogged(service, test.note) || progressLogged(service, nb3AppBuildImageNote) ||
+			test.note == "" && progressLogged(service, nb3AppNoBackgroundNote) || progressLogged(service, nb3AppIgnoredImageOptions) {
+			t.Fatalf("%s：说明 %v", test.name, serviceLogMessages(service.requests))
+		}
+	}
+
+	// 分层 SVG：GenerationConfig 第 27 项为 [null,"2K",null,2]，上游的 SVG 与 PNG 预览两段 inlineData 原样返回
+	frames := imageV3GoldenFrames(t)
+	service, svgUpstream := nb3AppService(t, [][]any{nb3AppRow([]int{21, 47, 49, 102}, nil)}, frames["svg"])
+	svgRecorder, _ := nb3AppPost(t, service, path,
+		`{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],"generationConfig":{"imageConfig":{"task":"svg_layering"}}}`)
+	if sent := svgUpstream.sent(); svgRecorder.Code != http.StatusOK || len(sent) != 1 {
+		t.Fatalf("分层 SVG：状态 %d，上游 %d 次：%s", svgRecorder.Code, len(sent), svgRecorder.Body.String())
+	} else if _, config := nb3AppConfig(t, sent[0]); len(config) <= 26 || !reflect.DeepEqual(config[26], []any{nil, "2K", nil, float64(2)}) {
+		t.Fatalf("分层 SVG：GenerationConfig = %v", config)
+	}
+	var svgResponse struct {
+		Candidates []struct {
+			Content struct {
+				Parts []struct {
+					InlineData *struct {
+						MIMEType string `json:"mimeType"`
+						Data     string `json:"data"`
+					} `json:"inlineData"`
+				} `json:"parts"`
+			} `json:"content"`
+		} `json:"candidates"`
+	}
+	if err := json.Unmarshal(svgRecorder.Body.Bytes(), &svgResponse); err != nil || len(svgResponse.Candidates) != 1 {
+		t.Fatalf("分层 SVG 的响应：%v %s", err, svgRecorder.Body.String())
+	}
+	var mimes []string
+	for _, part := range svgResponse.Candidates[0].Content.Parts {
+		if part.InlineData != nil {
+			mimes = append(mimes, part.InlineData.MIMEType)
+			if part.InlineData.MIMEType == "image/svg+xml" && part.InlineData.Data != base64.StdEncoding.EncodeToString([]byte(imageV3GoldenSVG)) {
+				t.Fatalf("SVG 应原样返回：%s", part.InlineData.Data)
+			}
+		}
+	}
+	if !reflect.DeepEqual(mimes, []string{"image/svg+xml", "image/png"}) {
+		t.Fatalf("分层 SVG 的响应应有 SVG 与 PNG 预览两段 inlineData：%v %s", mimes, svgRecorder.Body.String())
+	}
+
+	// Build：imageConfig 只有尺寸，写一行说明
+	upstream := &longRuntimeUpstream{streams: []string{buildStreamOf([]string{"好的"}, "STOP", "", false)}}
+	service = nb3BuildService(t, upstream, nb3AppRow([]int{21, 47, 49, 102}, nil))
+	recorder, _ := nb3AppPost(t, service, path, body)
+	sent := upstream.sentBodies()
+	if recorder.Code != http.StatusOK || len(sent) != 1 || !strings.Contains(sent[0], ":generateContent") && !strings.Contains(sent[0], ":streamGenerateContent") {
+		t.Fatalf("Build：状态 %d，上游 %d 次：%s %v", recorder.Code, len(sent), recorder.Body.String(), sent)
+	}
+	if !strings.Contains(sent[0], `\"imageConfig\":{\"imageSize\":\"2K\"}`) || strings.Contains(sent[0], "background") || strings.Contains(sent[0], "upscale") ||
+		strings.Contains(sent[0], "maxOutputTokens") {
+		t.Fatalf("Build 的请求体应只带尺寸：%s", sent[0])
+	}
+	if !progressLogged(service, nb3AppBuildImageNote) {
+		t.Fatalf("Build：应写说明：%v", serviceLogMessages(service.requests))
+	}
+
+	// 旧图片模型：上游请求体与不带这些字段时相同，写一行协议层说明
+	oldBody := strings.Replace(body, `"background":"TRANSPARENT","task":"UPSCALE"`, `"aspectRatio":"16:9","background":"TRANSPARENT","task":"UPSCALE"`, 1)
+	plainBody := strings.Replace(body, `"background":"TRANSPARENT","task":"UPSCALE"`, `"aspectRatio":"16:9"`, 1)
+	oldPath := "/v1beta/models/" + imageV3GoldenImage + ":generateContent"
+	old := imageV3GoldenRow(imageV3GoldenImage, []int{21, 47, 49}, 32768)
+	old[75], old[76] = []int{1, 3}, []int{1, 2, 3, 4}
+	var bodies []string
+	for index, request := range []string{oldBody, plainBody} {
+		service, upstream := nb3AppService(t, [][]any{old}, stream)
+		recorder, _ := nb3AppPost(t, service, oldPath, request)
+		sent := upstream.sent()
+		if recorder.Code != http.StatusOK || len(sent) != 1 {
+			t.Fatalf("旧图片模型：状态 %d，上游 %d 次：%s", recorder.Code, len(sent), recorder.Body.String())
+		}
+		bodies = append(bodies, sent[0])
+		if ignored := progressLogged(service, nb3AppIgnoredImageOptions); ignored != (index == 0) {
+			t.Fatalf("旧图片模型：协议层说明 %v：%v", ignored, serviceLogMessages(service.requests))
+		}
+	}
+	if bodies[0] != bodies[1] {
+		t.Fatalf("旧图片模型带背景与任务时上游请求体应不变\n%s\n%s", bodies[0], bodies[1])
 	}
 }

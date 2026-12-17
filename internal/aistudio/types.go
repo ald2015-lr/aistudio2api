@@ -214,10 +214,14 @@ const (
 	ResponseModalityAudio ResponseModality = "AUDIO"
 )
 
-// ImageConfig 表示图片生成参数
+// ImageConfig 表示图片生成参数。Background、Task 为 NB3 范围（见 ImageV3Model）的背景与任务，取值已规范化（auto、transparent、opaque；
+// upscale、svg_layering）：协议层只在合并目录判为 NB3 范围时写入，编码层再按所选账户的目录决定是否发送（见 prepareImageConfigForAccount）。
+// omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
 type ImageConfig struct {
 	AspectRatio string `json:"aspect_ratio,omitempty"`
 	ImageSize   string `json:"image_size,omitempty"`
+	Background  string `json:"background,omitempty"`
+	Task        string `json:"task,omitempty"`
 }
 
 // VideoConfig 表示 Omni 视频输出设置，对应官网 Run settings 的 Aspect ratio、Video duration、Resolution、Frame rate 与 Video task；

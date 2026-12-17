@@ -456,6 +456,8 @@ func encodeResponseModalities(modalities []ResponseModality) ([]int64, error) {
 	}
 }
 
+// encodeImageConfig 编码不在 NB3 范围的模型的 GenerationConfig 第 27 项：只有宽高比与尺寸，不看 Background、Task（协议层只给 NB3 范围写入，
+// 落到不在范围的账户时 prepareImageConfigForAccount 已清掉，这里再保一层）
 func encodeImageConfig(config *ImageConfig) []any {
 	if config == nil {
 		return nil
@@ -490,13 +492,27 @@ func imageMaxOutputFallback(config GenerationConfig, defaults GenerationDefaults
 	return config.MaxOutputTokens == nil || *config.MaxOutputTokens <= 0
 }
 
-// encodeImageV3Config 编码 NB3 范围模型的 GenerationConfig 第 27 项（ImageConfig）：客户端写 auto（不分大小写）时不发尺寸，由模型决定；
-// 没有写尺寸时（只给宽高比或整个没给）补目录的默认分辨率（NB3 为 2K，目录没有给出时 1K），与官网一致。两项都没有时不发这一项。
-// 背景与任务在第 3 步才接上，这里只处理宽高比与尺寸
+// imageBackgrounds 为 ImageConfig 背景（GenerationConfig 第 27 项的第 3 个元素）的枚举值（原项目 v0.4.1）
+var imageBackgrounds = map[string]int64{"auto": 1, "transparent": 2, "opaque": 3}
+
+// imageTasks 为 ImageConfig 任务（GenerationConfig 第 27 项的第 4 个元素）的枚举值（原项目 v0.4.1）
+var imageTasks = map[string]int64{"upscale": 1, "svg_layering": 2}
+
+// encodeImageV3Config 编码 NB3 范围模型的 GenerationConfig 第 27 项（ImageConfig）`[aspect, size, background, task]`：客户端写 auto（不分大小写）
+// 时不发尺寸，由模型决定；没有写尺寸时（只给宽高比或整个没给）补目录的默认分辨率（NB3 为 2K，目录没有给出时 1K），与官网一致。
+// 背景只在所选账户的目录有能力码 102 时发送（协议层与 prepareImageConfigForAccount 已按账户整理过，这里再看一次）；末尾没有值的项不发，
+// 四项都没有时不发这一项
 func encodeImageV3Config(config *ImageConfig, defaults GenerationDefaults) []any {
 	var aspect, size string
+	var background, task any
 	if config != nil {
 		aspect, size = strings.TrimSpace(config.AspectRatio), strings.TrimSpace(config.ImageSize)
+		if value, ok := imageBackgrounds[config.Background]; ok && defaults.ImageBackground {
+			background = value
+		}
+		if value, ok := imageTasks[config.Task]; ok {
+			task = value
+		}
 	}
 	switch {
 	case strings.EqualFold(size, "auto"):
@@ -507,7 +523,7 @@ func encodeImageV3Config(config *ImageConfig, defaults GenerationDefaults) []any
 			size = "1K"
 		}
 	}
-	wire := trimWireNil([]any{emptyAsNil(aspect), emptyAsNil(size)}, 0)
+	wire := trimWireNil([]any{emptyAsNil(aspect), emptyAsNil(size), background, task}, 0)
 	if len(wire) == 0 {
 		return nil
 	}
@@ -778,6 +794,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 按选中账户的目录行整理时偏离客户端要求的地方（NB3 范围不发最大输出、图片模型最大输出兜底、图片模型的 field 79 被忽略）写进
 	// 该请求的管理日志；换号重试时每个账户各记各的
 	for _, note := range nb3Notes(request, entry) {
+		ReportRequestNote(ctx, note)
+	}
+	// 图片背景与任务按所选账户的目录与通道决定发不发（Build 不带、账户没有码 102 不带背景、账户不在 NB3 范围不带任务），丢掉的写进管理日志
+	for _, note := range prepareImageConfigForAccount(&request, entry, build) {
 		ReportRequestNote(ctx, note)
 	}
 	interaction := entry.defaults.InteractionStream && !build
