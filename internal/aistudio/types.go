@@ -368,8 +368,8 @@ type GenerateRequest struct {
 	// 交出来源事件时据此给事件置 AutoSearch。客户端声明的工具不在这里
 	autoTools []string
 	// autoSearchHandled 为这次 Generate 的搜索由自动打开内置工具负责（总条件成立、google_search 在可开集合里，见 autoToolPlan.searchHandled；
-	// 不论这次是否已提前打开）：抗截断范围内据此不写“要求联网但没开工具”（docs/auto-tools.md 4.6）。救援换号时随续写状态交出、原样恢复（与第一次
-	// Generate 的决定一致）
+	// 不论这次是否已提前打开）：抗截断范围内据此把“要求联网但没开工具”留到这次 Generate 结束再决定（noteAskSearchAtExit），本请求真的自动打开了搜索
+	// 或请求已带工具时才不写（docs/auto-tools.md 4.6）。救援换号时随续写状态交出、原样恢复（与第一次 Generate 的决定一致）
 	autoSearchHandled bool
 	// ResumeSwitch 为这个请求允许救援换号（docs/anti-truncation.md 3.12.4，由生成服务每次尝试设置）：指定账号、带已上传文件、Interaction 带图绑定、
 	// 借自补充池的跨号池账号、只能经 Build 处理（Playground 已返回输入超过账号上限）的请求不允许（遇到 429/401 照旧体面结束），降级判定请求允许。

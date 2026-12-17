@@ -830,8 +830,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if plan != nil {
 		// 没开任何工具、提示里却要求联网搜索：写一行说明（每请求最多一行，只记类别；3.14.3）。包裹的 full- 按客户端请求判断（final 是本服务加的）。
 		// 搜索可能由自动打开内置工具接手（applyInitial 判断的总条件成立、google_search 在可开集合里；救援换号接着写时照第一次 Generate 的判断）时，
-		// 留到这次 Generate 结束再看本请求是否真的自动打开了搜索（auto_search、regen_search），打开了才不写（管理页标签与 diag_truncation.sh 按任意 auto_*/regen_*
-		// 排除，只开了读网页或代码执行、只有 auto_off 时与这一行仍有出入，见 docs/auto-tools.md 4.6 与第 13 节合并后整体复查第 6 条）；客户端声明过工具、本请求已停用等自动工具不会接手搜索的请求当场决定：本请求之前的
+		// 留到这次 Generate 结束再看本请求是否真的自动打开了搜索（auto_search、regen_search），打开了才不写（提前打开了读网页或代码执行时 client 已带工具，
+		// noteAskSearchWithoutTools 同样不写；管理页标签与 diag_truncation.sh 与此同一口径，见 docs/auto-tools.md 4.6）；客户端声明过工具、本请求已停用等自动工具不会接手搜索的请求当场决定：本请求之前的
 		// 尝试已自动打开过搜索（提前打开后被上游拒绝、首事件超时而停用并换号，标志已有 auto_search）时同样不写，否则照原样写（off 时没有这些标志，与原先相同）
 		client := unwrapRequest(source)
 		if source.autoSearchHandled {

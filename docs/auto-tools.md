@@ -427,7 +427,7 @@ const searchNounExclude = `(引擎|算法|功能|框|栏|结果|接口|服务|�
 - **结束标记**：`long-` 与不包裹的 `full-` 照常加 `[[END]]` 规则；自动工具不改变是否加标记。
 - **工具说明**（3.14.1）：请求已有工具，`requestNoTools` 为假（tool_unavailable_hint.go:153-158），“本次没有可用工具”两段说明不会再加；模型调用了没开的其他工具时按现有规则加第三段“只能使用本次请求里声明的工具”（事实成立：发往上游的请求里只有这些工具）。带工具时的迹象只有：没声明的函数调用 Part、没开的代码执行片段、`finishCallName` 取得出且没声明的名字、`unexpected_tool_call` 而取不出名字（tool_unavailable_hint.go:110-125）。**新写法 `call:名字{…}` 因 `finishCallName` 未改（只认 `print(名字(`，interrupt_record.go:354，11.R10）取不出名字，配 `malformed_function_call` 时不算带工具时的迹象，不加第三段**；旧写法 `print(code_execution(…))` 或幽灵 `code_execution` 函数调用 Part 才加。
 - **legacy `long-`**：不提前开（条件 12）。
-- **“要求联网但没开工具”日志**（`noteAskSearchWithoutTools`，tool_unavailable_hint.go）：**只在本请求真的自动打开了搜索**（请求标志有 `auto_search` 或 `regen_search`；原句“截断后的重试会加工具说明”“模型名加 -online 可开启”这时不准确）**时不写**，否则照 `off` 的原文写（第 13 节合并后整体复查第 6 条；原先按“总条件成立、`google_search` 在可开集合里”就不写，`fallback` 或 `early` 没命中词表时日志不写、标签与诊断却照样算“要求联网但没开工具”）。**与管理页标签、`diag_truncation.sh` 仍有出入**（合并后复查第三轮第 2 条）：那两处按任务要求保持不变，仍按任意 `auto_*`/`regen_*` 标志排除；所以本请求只自动打开了读网页或代码执行（`auto_url`、`auto_code`、`regen_url`、`regen_code`），或只有 `auto_off`（提前打开的不是搜索、随后停用）时，日志照写这一行，管理页不显示该标签、诊断脚本不计。打开了搜索（`auto_search`、`regen_search`）与什么都没打开的请求三处一致。把那两处收窄为只看 `auto_search`、`regen_search` 待所有者决定。做法：这次尝试的总条件成立、`google_search` 在可开集合里（搜索可能由自动工具接手）时，Generate 留到这次结束（发送阶段就失败返回之前、解码 goroutine 退出之前）再看本请求是否自动打开过搜索（`autoSearchOpened`：标志，或这次发送、每请求状态里带着自动加的 `google_search`），没有打开就照原文写；`off` 时，以及客户端声明过工具（含 `Tools.Dropped`、`tool_choice=none`、`-online`）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用、模型不支持搜索等自动工具不会接手搜索的请求，当场决定：本请求之前的尝试已自动打开过搜索（提前打开后被上游拒绝、首事件超时或分不清原因的 429 而停用并换号，标志已有 `auto_search`）时同样不写，否则照原样写（`off` 时没有这些标志，与原先逐字节相同；合并后复查第二轮第 2 条）。每请求最多一行（换号、救援换号接着写共用同因护栏的记录）；第一次尝试结束时已经写了、换号后的尝试才兜底打开搜索的，已写的一行不撤回（罕见，日志里那一行之后会有 L3）。调用点 generate.go 的 `noteAskSearchAtExit`。
+- **“要求联网但没开工具”日志**（`noteAskSearchWithoutTools`，tool_unavailable_hint.go）：**只在本请求真的自动打开了搜索**（请求标志有 `auto_search` 或 `regen_search`；原句“截断后的重试会加工具说明”“模型名加 -online 可开启”这时不准确）**时不写**，否则照 `off` 的原文写（第 13 节合并后整体复查第 6 条；原先按“总条件成立、`google_search` 在可开集合里”就不写，`fallback` 或 `early` 没命中词表时日志不写、标签与诊断却照样算“要求联网但没开工具”）。**管理页标签与 `diag_truncation.sh` 与这一行同一口径**（所有者 12-17 定，第 13 节“所有者 12-17 的两处决定”；合并后复查第三轮第 2 条时那两处按任意 `auto_*`/`regen_*` 排除，与日志有出入）。日志除了上面“自动打开了搜索不写”，还有 `noteAskSearchWithoutTools` 本身的前提：发出去的请求没开任何工具（`requestNoTools`）；提前打开的工具在这之前已写进 `Tools.Google`，所以提前打开了读网页或代码执行（`auto_url`、`auto_code`）时日志同样不写。三处的共同口径：提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）时日志不写、标签不显示、诊断不计；只兜底打开了读网页或代码执行（`regen_url`、`regen_code`：第一次发送没带工具），或只有 `auto_used`、`auto_off` 时日志照写、标签照常显示、诊断照常计（`TestAutoToolAskSearchNote` 锁住日志这一侧：`early` 提前打开读网页、代码执行不写，提前打开读网页后上游 400、同账号去掉工具重发也不写，`off` 下同样的提示照写）。罕见例外（一个请求有多次尝试，日志按每次尝试发出去的请求判断，标签与诊断按整个请求的标志判断）：之前的尝试提前打开过读网页或代码执行、之后的尝试没再带上（停用后换号、`MODEL_FALLBACKS` 改用不支持该工具的模型、两次尝试之间别的请求写了拒绝记忆、换到 Build 通道等），之后的尝试会写这一行，标签与诊断仍按 `auto_url`/`auto_code` 排除；反过来之前的尝试没带工具（拒绝记忆期内、换模型前的模型不支持）写了这一行、之后的尝试才提前打开的，同样日志有、标签没有。做法：这次尝试的总条件成立、`google_search` 在可开集合里（搜索可能由自动工具接手）时，Generate 留到这次结束（发送阶段就失败返回之前、解码 goroutine 退出之前）再看本请求是否自动打开过搜索（`autoSearchOpened`：标志，或这次发送、每请求状态里带着自动加的 `google_search`），没有打开就照原文写；`off` 时，以及客户端声明过工具（含 `Tools.Dropped`、`tool_choice=none`、`-online`）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用、模型不支持搜索等自动工具不会接手搜索的请求，当场决定：本请求之前的尝试已自动打开过搜索（提前打开后被上游拒绝、首事件超时或分不清原因的 429 而停用并换号，标志已有 `auto_search`）时同样不写，否则照原样写（`off` 时没有这些标志，与原先逐字节相同；合并后复查第二轮第 2 条）。每请求最多一行（换号、救援换号接着写共用同因护栏的记录）；第一次尝试结束时已经写了、换号后的尝试才兜底打开搜索的，已写的一行不撤回（罕见，日志里那一行之后会有 L3）。调用点 generate.go 的 `noteAskSearchAtExit`。
 - **请求标志**：`no_tools`、`google`、`ask_search`、`ask_url` 仍描述**客户端的请求**（`RequestFlags` 在 runtime.go:5389 计算，那时还没有自动工具），另补 `auto_*`（7.3）。
 
 ### 4.7 为什么另写词表、不改 `ask_search`
@@ -746,11 +746,11 @@ resend = "同账号重新生成（输入=" + input + "）"
 | `auto_off` | 本请求因上游报错停用了自动工具（5.8 三种情形任一） |
 
 - 账本不加列；`recovery`、`interrupts` 不变。`no_tools`、`google`、`ask_search`、`ask_url` 仍描述客户端的请求（4.6），所以“`no_tools` + `auto_search`”表示“客户端没开、网关替它开了”。
-- `tools/diag_truncation.sh`：“要求联网但没开工具”一项排除带 `auto_*`/`regen_*` 的记录，另加一行“自动打开内置工具：提前打开 N（其中用上 M），兜底打开 K（即兜底额外发送 K 次），想调没打开 J，因上游报错停用 E”（commit 2）。K 为全部记录里 `regen_*` 标志的个数之和（每个兜底打开的工具对应恰好一次额外发送）。
+- `tools/diag_truncation.sh`：“要求联网但没开工具”一项排除提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）的记录（与 4.6 日志、管理页标签同一口径；原先按任意 `auto_*`/`regen_*`，12-17 改），另加一行“自动打开内置工具：提前打开 N（其中用上 M），兜底打开 K（即兜底额外发送 K 次），想调没打开 J，因上游报错停用 E”（commit 2）。K 为全部记录里 `regen_*` 标志的个数之和（每个兜底打开的工具对应恰好一次额外发送）。
 
 ### 7.4 管理页请求卡片标签
 
-在 `requestTruncationTags`（web/src/antiTruncation.ts:265-370）里，排在“要求联网但没开工具”之前；带任何 `auto_*`/`regen_*` 标志时不再显示“要求联网但没开工具”（:342-354）。工具显示名：中文 搜索 / 读网页 / 代码执行，英文 Search / URL context / Code execution。
+在 `requestTruncationTags`（web/src/antiTruncation.ts:265-370）里，排在“要求联网但没开工具”之前；提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）时不再显示“要求联网但没开工具”（`askSearchSuppressed`；原先按任意 `auto_*`/`regen_*`，12-17 改为与 4.6 日志同一口径）。工具显示名：中文 搜索 / 读网页 / 代码执行，英文 Search / URL context / Code execution。
 
 | 键 | 中文 | English | 色调 | 悬停说明（中文） |
 |---|---|---|---|---|
@@ -865,7 +865,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 - **D3** `full-` + 提前开：不包裹（`工具包裹 | 不包裹：带 Google 内置工具`），系统指令带结束标记规则、没有 `final` 声明；`long-` 带标记；系统指令里没有任何工具说明。
 - **D4** legacy `long-`：不提前开（L2 原因 `抗截断关闭的 long- 只做失败兜底`），失败兜底照做。
 - **D5** 标志：`auto_search` 等插在 `tool_history` 之后，`no_tools`、`ask_search` 照旧；访问日志、账本、`request.finished` 三处一致；搜索事件出现时补 `auto_used`，没有时不补。
-- **D6** `noteAskSearchWithoutTools`（合并后整体复查第 6 条改了口径）：只在本请求真的自动打开了搜索时不写——`early` 提前打开搜索（标志 `auto_search`）不写；`fallback` 兜底打开了搜索（`regen_search`）不写；`fallback` 而模型照常回答（没打开搜索）照写；`fallback` 兜底打开的是代码执行（`regen_code`）、搜索仍没开照写（合并后复查第三轮第 2 条，管理页标签与诊断脚本对这类请求不显示、不计，见 4.6）；`off` 照写（原文不变）；客户端声明过工具（`Tools.Dropped`、函数加 `tool_choice=none`、`-online` 加 none）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用的请求在 `early`/`fallback` 下照写、与 `off` 相同，但本请求之前的尝试已自动打开过搜索、随后停用并换号的不写（合并后复查第二轮第 2 条，`TestAutoToolsAskSearchAfterDisableSwitch`：app，`long-`，第一次发送提前开搜索后遇分不清原因的 429 写 L10 换号，或 `ACCOUNT_RPM_LIMIT=1` 时 400 交给生成服务再试，`early` 整个请求 0 行、`off` 1 行）；救援换号接着写时每请求最多一行（`fallback` 第一次 Generate 没打开搜索、结束时写一行，接手时不再写）。
+- **D6** `noteAskSearchWithoutTools`（合并后整体复查第 6 条改了口径）：只在本请求真的自动打开了搜索时不写——`early` 提前打开搜索（标志 `auto_search`）不写；`fallback` 兜底打开了搜索（`regen_search`）不写；`fallback` 而模型照常回答（没打开搜索）照写；`fallback` 兜底打开的是代码执行（`regen_code`）、搜索仍没开照写（管理页标签与诊断脚本对这类请求同样显示、照计，12-17 起三处同一口径，见 4.6）；`early` 提前打开读网页（`auto_url`）或代码执行（`auto_code`）时请求已带工具、不写，提前打开读网页后上游 400、同账号去掉工具重发（`auto_url`、`auto_off`）也不写，`off` 下同样的提示照写；`off` 照写（原文不变）；客户端声明过工具（`Tools.Dropped`、函数加 `tool_choice=none`、`-online` 加 none）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用的请求在 `early`/`fallback` 下照写、与 `off` 相同，但本请求之前的尝试已自动打开过搜索、随后停用并换号的不写（合并后复查第二轮第 2 条，`TestAutoToolsAskSearchAfterDisableSwitch`：app，`long-`，第一次发送提前开搜索后遇分不清原因的 429 写 L10 换号，或 `ACCOUNT_RPM_LIMIT=1` 时 400 交给生成服务再试，`early` 整个请求 0 行、`off` 1 行）；救援换号接着写时每请求最多一行（`fallback` 第一次 Generate 没打开搜索、结束时写一行，接手时不再写）。
 - **D7** L1 每请求一行：第一个账号的发送遇到带 `quota_metric` 的模型额度 429（与工具无关，不停用，5.8）换号，第二个账号同样提前开，L1 不重复。
 
 ### E 失败兜底（aistudio）
@@ -932,7 +932,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 ### J 管理页（vitest）
 
 - **J1** 设置页：下拉三项、默认 `early`；旧版服务端缺字段按 `early` 显示；保存带 `auto_builtin_tools`；无效值提示；中英 i18n 键齐全。
-- **J2** 请求卡片：`auto_*`、`regen_*`、`want_*`、`auto_used` 的标签文字、色调与悬停说明；有 `auto_*`/`regen_*` 时不显示“要求联网但没开工具”；旧记录不显示。
+- **J2** 请求卡片：`auto_*`、`regen_*`、`want_*`、`auto_used` 的标签文字、色调与悬停说明；有 `auto_search`、`auto_url`、`auto_code` 或 `regen_search` 时不显示“要求联网但没开工具”，只兜底打开了读网页、代码执行或只有 `auto_used`、`auto_off` 时照常显示（与 4.6 日志同一口径）；旧记录不显示。
 
 ### K 文档
 
@@ -1057,7 +1057,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 | A8 | 自动工具固定顺序 `google_search`、`url_context`、`code_execution` | 没有官网顺序的证据，固定顺序便于金样与排查 |
 | A9 | 思考扣住只在这次发送没有任何工具时 | 缺工具是主要失败形态；已开工具后不再为第二种工具付延迟 |
 | A10 | `no_tools`/`google` 仍描述客户端请求，另加 11 个标志 | `off` 时标志不变；能区分“客户端开的”与“网关开的” |
-| A11 | 本请求真的自动打开了搜索（`auto_search`、`regen_search`）时不写 3.14.3 的“要求联网但没开工具”行（合并后整体复查第 6 条把原先的“自动工具负责搜索时不写”改成这个口径；管理页标签、诊断脚本仍按任意 `auto_*`/`regen_*` 排除，只开了读网页、代码执行或只有 `auto_off` 的请求与日志有出入，见 4.6） | 原句的“截断后的重试会加工具说明”“-online 可开启”在此时不准确 |
+| A11 | 本请求真的自动打开了搜索（`auto_search`、`regen_search`）时不写 3.14.3 的“要求联网但没开工具”行（合并后整体复查第 6 条把原先的“自动工具负责搜索时不写”改成这个口径；提前打开了读网页或代码执行时请求已带工具、同样不写；管理页标签、诊断脚本 12-17 起与日志同一口径，见 4.6） | 原句的“截断后的重试会加工具说明”“-online 可开启”在此时不准确 |
 | A12 | 新增 `auto_used` 标志 | 量化提前开的误报，作为调词表的依据 |
 | A13 | 抗截断关闭的 `long-` 只兜底、不提前开 | legacy 计划遇 Google 工具不续写（legacy_long.go:93-95） |
 | A14 | 代码执行片段算信号并截住 | 没开代码执行时模型给出的代码片段本身就是“想用代码执行”，交出去只是一段没执行的代码 |
@@ -1193,7 +1193,7 @@ A26–A31 为第 1c 段实现时新定（不是所有者拍板的内容），**�
 | 2 | C1 的“这个”可选，科幻设定的“AI，执行程序！”“他运行这个程序”提前打开代码执行 | 宾语为“程序”时拆成 C1′，要求“这段、下面的、以下的、上面的、我的”（4.4）；同理 C3 的 program 要求 my、(the) following/below/above（另补“Run the program, Jarvis.”这类英文叙述，是比原意见多走的一步）。L1 角色扮演误报仍为 0 | 10.C1、10.L1 |
 | 3 | `FIRST_EVENT_TIMEOUT` 开启时，提前开的搜索让首事件超时而换号，换号后的每次尝试照样带搜索、同样超时 | 首事件超时且这次发送带自动工具（`AutoToolState.sentAuto`，`sendRequest` 每次发送前记）时，app 层调 `aistudio.DisableAutoToolsAfterFirstEventTimeout`：先停用、写 L10（状态写“首事件超时”，不附错误文案）、补 `auto_off`，换号后的尝试按 `off` 发送；`off` 与这次发送没带自动工具时不变（5.8、11.R8） | 10.N7 |
 | 4 | 5.8 情形一、二的同账号重发不准入（`ACCOUNT_RPM_LIMIT` 已满、出口限速、冷却）时，400 直接回给客户端，能认出的搜索额度 429 让健康账号冷却到次日 | 照 `prefillFallback` 的先例：不准入时把上游错误包成 `*AutoToolRetryError` 交出，L7 写换号写法；app 层在额度冷却之前认出它（`autoToolRetry`）：换号（指定账号的请求在原账号）再试，不冷却、不计入额度失败与连续失败上限、不计入出口判定、不写“账号切换”，每请求最多一次；之后的尝试已停用自动工具、按 `off` 发送，对外与 `off` 一致或更好（5.8 第 3 步） | 10.N2 |
-| 6 | “要求联网但没开工具”的日志按“自动工具可能接手搜索”压掉，管理页标签与 `diag_truncation.sh` 却按 `auto_*`/`regen_*` 排除，三处口径不一 | 取复查建议之外的第三种做法，日志改成“本请求真的自动打开了搜索（`auto_search`、`regen_search`）才不写”：管理页标签与诊断脚本不变，日志留到这次 Generate 结束再决定，没打开就照 `off` 的原文写（4.6）。已知边界：第一次尝试结束时已写、换号后的尝试才兜底打开搜索的，已写的一行不撤回。**更正**（合并后复查第三轮第 2 条）：这里原写“三处统一”不准确，管理页标签与诊断脚本仍按任意 `auto_*`/`regen_*` 排除，只开了读网页或代码执行、只有 `auto_off` 的请求与日志有出入 | 10.D6 |
+| 6 | “要求联网但没开工具”的日志按“自动工具可能接手搜索”压掉，管理页标签与 `diag_truncation.sh` 却按 `auto_*`/`regen_*` 排除，三处口径不一 | 取复查建议之外的第三种做法，日志改成“本请求真的自动打开了搜索（`auto_search`、`regen_search`）才不写”：管理页标签与诊断脚本不变，日志留到这次 Generate 结束再决定，没打开就照 `off` 的原文写（4.6）。已知边界：第一次尝试结束时已写、换号后的尝试才兜底打开搜索的，已写的一行不撤回。**更正**（合并后复查第三轮第 2 条）：这里原写“三处统一”不准确，管理页标签与诊断脚本仍按任意 `auto_*`/`regen_*` 排除，只开了读网页或代码执行、只有 `auto_off` 的请求与日志有出入（12-17 已改为与日志同一口径，见本节末“所有者 12-17 的两处决定”） | 10.D6 |
 | 7、9 | 敏感链接检查借用提前开的链接正则：ASCII 括号、方括号、引号、花括号截断，`;` 分隔的参数被 `url.Query()` 丢掉，IPv6 字面量取不出；键名只认精确名单 | 敏感检查另用宽松提取式（ASCII 括号引号不截断），查询串、片段与路径段的 `;名=值` 手工按 `&`、`;` 拆开、键逐个解码（出错按敏感），键名小写并去掉 `- _ .` 后按集合、后缀（token、secret、signature、password 等）、前缀（X-Amz、X-Goog）比较（4.3）。比意见多做的三处（都往保守方向）：不带协议的 `www.` 链接、JSON 转义的 `\/`、片段里的 `#access_token=` 也查 | 10.C4、10.N3 |
 | 8 | 只出现过读不出的结束原因、之后流尾报错时，`DecodeGenerateStream` 不放出待定的结束事件，Generate 的 `finish` 为空，A28 的 `!hintExcludedFinish(finish)` 失效，`early` 会走 5.8 的退路重发 | 照复查建议的等价做法，不改 `DecodeGenerateStream` 的对外行为（放出待定结束事件会改变 `off` 的事件序列）：普通解码闭包在解码以错误结束时按解码器的 `pendingFinish && !finished` 记下 `longOutputRounds.unreadableTail`，`autoRetry` 另查 `unreadableTailSeen`；只在这次发送带自动工具时有读者，`off` 不变。legacy `long-` 遇 Google 工具不建续写计划，带自动工具的发送一定走普通解码，不需要另改 | 10.N4 |
 | 10 | `AUTO_BUILTIN_TOOLS=false`（以及 `0`、`no`、`disabled` 等）是无效值、按默认 `early` 启动，关闭开关写错反而打开（fail-open） | `NormalizeAutoBuiltinTools` 把 `false`、`0`、`no`、`off`、`disable`、`disabled`、`none`（不分大小写）换成 `off`，`true`、`1`、`yes`、`on`、`enable`、`enabled` 换成 `early`；其他无效值仍按默认 `early` 启动并在管理页提示；报错文字写明开关式写法（2.1），README 两份、`.env.example`、管理页帮助文字、docs/protocol.md 同步 | 10.A1 |
@@ -1227,3 +1227,10 @@ A26–A31 为第 1c 段实现时新定（不是所有者拍板的内容），**�
 | 3 | 第 4 条指定账号的分支没有测试锁定：把分支条件改成指定账号直接以 400 结束，现有测试全部照过 | 成立（变异体在工作树上同样存活）。行为本身正确，只补测试 | 10.N2 `TestAutoToolsDeniedRetryBoundAccount`（synctest，`AccountID=alice`、`ACCOUNT_RPM_LIMIT=1`，400 与搜索额度 429 各一例：200、两次都在 alice、第二次不带自动工具、耗时 1 到 2 分钟、不冷却、进度写“原账号（指定账号）再试…第 1/1 次”、运行日志不写账号切换；复查给的变异体下两例都失败） |
 
 文档同步：docs/auto-tools.md（4.3、4.6、10.C4、10.D6、10.N2、附录 A11、附录 B、第 13 节第 6 行的更正）、docs/logging.md（“要求联网但没开工具”两处与管理页、诊断脚本的出入）、docs/anti-truncation.md 3.14.3、docs/development.md、README 两份（敏感链接：紧挨着的几个链接逐个认、一次性验证码参数）。
+
+### 所有者 12-17 的两处决定
+
+合并后复查第三轮留给所有者的两处取舍，12-17 按推荐定下：
+
+- **不准入时换号再试**（5.8 第 3 步、7.2 L7）：网关自动加的工具引起上游 400（或能认出是搜索额度的 429）、同账号重发又因账号每分钟次数、出口限速或冷却不准入时，交给生成服务换号再试（没有其他可用账号或指定了账号时在原账号等名额），保留现状。这与“只有 429、401 才换号”字面上不同，理由是这次拒绝由网关自动加的工具引起，不是账号的问题；沿用原生续写被拒改回补用户消息时 400 换号的先例。
+- **“要求联网但没开工具”三处同一口径**（4.6、7.4）：管理页请求卡片的标签（`askSearchSuppressed`）与 `diag_truncation.sh` 的“要求联网但没开工具”一项，由“带任意 `auto_*`/`regen_*` 就排除”改为与日志那一行一致：提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）时排除；只兜底打开了读网页或代码执行（`regen_url`、`regen_code`）、只有 `auto_used` 或 `auto_off` 时照常显示、照常计。推荐时原写“只看 `auto_search`、`regen_search`”，复查发现日志在提前打开读网页或代码执行时也不写（请求已带工具，`requestNoTools` 为假），只看搜索反而会在这两种情形造出新的出入，所以按“三处一致”的本意把 `auto_url`、`auto_code` 也算进排除。罕见例外见 4.6。`off` 时没有这些标志，三处都与原先相同；Go 代码只改注释与测试，请求、响应、事件与日志不变，`internal/app/testdata` 的金样没有改动。测试：`web/src/autoTools.test.ts` 的 J2 用例（排除与照常显示的各种标志组合）；`internal/requestdb` 的 `TestDiagTruncationAskSearchExclusion`（13 种标志组合各占一个模型、逐组核对计 0 还是 1）与 `TestDiagTruncationScript`（混合库里带 `auto_url`+`auto_off`、`regen_search` 的不计，带 `regen_code`、只有 `auto_off` 的照计）；`internal/aistudio` 的 `TestAutoToolAskSearchNote`（日志一侧：提前打开读网页、代码执行不写，提前打开读网页后 400 去掉工具重发不写，`off` 下同样的提示照写）。

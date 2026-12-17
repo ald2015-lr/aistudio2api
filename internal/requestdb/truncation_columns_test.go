@@ -263,6 +263,17 @@ func TestDiagTruncationScript(t *testing.T) {
 	newRow("policy", "limited", true, func(row *Row) { row.FinishReason, row.Recovery = "max_tokens", "partial:policy_frame" })
 	newRow("tmtc", "limited", true, func(row *Row) { row.FinishReason, row.Recovery = "max_tokens", "partial:too_many_tool_calls" })
 	newRow("open", "completed", true, func(row *Row) { row.FinishReason, row.Tail, row.ReqFlags = "stop", "open", "long,no_tools" })
+	// “要求联网但没开工具”与日志那一行、管理页标签同一口径（docs/auto-tools.md 4.6）：提前打开过工具（这里是 auto_url，含随后 auto_off）、
+	// 兜底打开过搜索（regen_search）的不计；只兜底打开了代码执行（regen_code）、只有 auto_off 的照计
+	for id, flags := range map[string]string{
+		"auto-url-off": "no_tools,ask_search,auto_url,auto_off", "regen-search": "no_tools,ask_search,regen_search",
+		"regen-code": "no_tools,ask_search,regen_code", "off-only": "no_tools,ask_search,auto_off",
+	} {
+		newRow(id, "completed", true, func(row *Row) {
+			row.FinishReason, row.Tail = "stop", "end"
+			row.Interrupts, row.ReqFlags = "1.f=unexpected_tool_call,v0,t0", flags
+		})
+	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -273,7 +284,8 @@ func TestDiagTruncationScript(t *testing.T) {
 		"疑似:首事件后失败(流式与否未知) 1", "疑似:交出内容后失败(流式) 1", "如实:策略提示帧嫌疑(不救) 1",
 		"疑似:不续写的未完成(too_many_tool_calls) 1", "疑似:正常结束但结尾不完整(tail=open) 1",
 		"结果=如实(policy_frame) 1", "结果=不续写(too_many_tool_calls) 1",
-		"反复中断（第 1 步之后的记录 4 个）", "要求联网但没开工具 1（其中出现工具类中断 1）",
+		"反复中断（第 1 步之后的记录 8 个）", "要求联网但没开工具 3（其中出现工具类中断 3）",
+		"自动打开内置工具：提前打开 1（其中用上 0），兜底打开 2（即兜底额外发送 2 次），想调没打开 0，因上游报错停用 2",
 		"最常见的中断序列：unexpected_tool_call>malformed_function_call 1", "其中带 long-/full- 的请求：请求=1",
 	} {
 		if !strings.Contains(output, want) {

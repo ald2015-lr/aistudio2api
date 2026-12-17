@@ -179,8 +179,9 @@ for r in rows:
     else:
         unknown_cap[key] += 1
     flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
-    # 网关替请求自动打开过内置工具（auto_*、regen_*）：“要求联网但没开工具”一项不计这样的记录（no_tools、ask_search 描述的是客户端的请求）
-    auto_handled = any(f.startswith(("auto_", "regen_")) for f in flags)
+    # 网关提前打开过内置工具（auto_search、auto_url、auto_code：发出去的请求已带工具）或兜底打开过搜索（regen_search）：“要求联网但没开工具”一项不计
+    # 这样的记录（no_tools、ask_search 描述的是客户端的请求）；只兜底打开了读网页或代码执行、只有 auto_used 或 auto_off 时照常计，与日志那一行、管理页标签同一口径
+    auto_handled = any(f in flags for f in ("auto_search", "auto_url", "auto_code", "regen_search"))
     if AUTO_FLAGS & set(flags):
         a = auto[key]
         early = any("auto_" + t in flags for t in AUTO_TOOLS)

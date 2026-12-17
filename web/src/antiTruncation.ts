@@ -277,10 +277,12 @@ function autoToolList(flags: Set<string>, prefix: string): TranslationKey[] {
   return autoToolNames.filter(([suffix]) => flags.has(`${prefix}_${suffix}`)).map(([, key]) => key)
 }
 
-// autoToolsHandled 判断请求带自动打开内置工具的 auto_*（提前打开、用上、停用）或 regen_*（兜底打开）标志：这时网关已替请求打开过内置工具，
-// 不再显示“要求联网但没开工具”（ask_search、no_tools 仍描述客户端的请求）
-function autoToolsHandled(flags: Set<string>): boolean {
-  return [...flags].some((flag) => flag.startsWith('auto_') || flag.startsWith('regen_'))
+// askSearchSuppressed 判断“要求联网但没开工具”是否因自动打开内置工具而不显示（ask_search、no_tools 仍描述客户端的请求），与日志“提示里要求联网搜索，
+// 但请求没有开启搜索工具”那一行和 diag_truncation.sh 同一口径（docs/auto-tools.md 4.6）：提前打开过任何工具（auto_search、auto_url、auto_code：
+// 发出去的请求已带工具，日志不写）或兜底打开过搜索（regen_search）时不显示；只兜底打开了读网页或代码执行（regen_url、regen_code：第一次发送没带工具），
+// 或只有 auto_used、auto_off、want_* 时照常显示
+function askSearchSuppressed(flags: Set<string>): boolean {
+  return ['auto_search', 'auto_url', 'auto_code', 'regen_search'].some((flag) => flags.has(flag))
 }
 
 // autoToolTags 返回自动打开内置工具的标签（docs/auto-tools.md 7.4）：已自动打开（auto_*，悬停说明按 auto_used 写用没用上）、重新生成时打开
@@ -405,11 +407,11 @@ export function requestTruncationTags(request: TruncationFields): TruncationTag[
   }
   tags.push(...autoToolTags(flags))
   // 要求联网但没开工具：只在抗截断范围内（带 long-、full-）或请求有中断时显示，免得普通请求里“实时”“检索”之类的词都挂一个标签；
-  // 网关已替请求自动打开过内置工具（auto_*、regen_*）时不显示
+  // 网关已提前打开过内置工具或兜底打开过搜索时不显示（askSearchSuppressed）
   if (
     flags.has('no_tools') &&
     flags.has('ask_search') &&
-    !autoToolsHandled(flags) &&
+    !askSearchSuppressed(flags) &&
     (flags.has('long') || flags.has('full') || segments.length > 0)
   ) {
     tags.push({

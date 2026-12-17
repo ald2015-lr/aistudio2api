@@ -709,8 +709,9 @@ func (state *ResumeState) heldAutoUsed() bool {
 	return state != nil && slices.ContainsFunc(state.held, func(event Event) bool { return autoToolUsedBy(state.autoTools, event) })
 }
 
-// autoSearchOpened 判断本请求自动打开过谷歌搜索（提前开或兜底打开）：中断记录的请求标志有 auto_search 或 regen_search（与管理页标签、diag_truncation.sh
-// 的口径相同），或这次发送、每请求状态里带着自动加的 google_search（没挂中断记录时）。“要求联网但没开工具”只在这时不写（docs/auto-tools.md 4.6）
+// autoSearchOpened 判断本请求自动打开过谷歌搜索（提前开或兜底打开）：中断记录的请求标志有 auto_search 或 regen_search，或这次发送、每请求状态里
+// 带着自动加的 google_search（没挂中断记录时）。“要求联网但没开工具”在这时不写；另外提前打开了读网页或代码执行时请求已带工具，noteAskSearchWithoutTools
+// 的 requestNoTools 前提不成立、同样不写。管理页标签与 diag_truncation.sh 按这两条合起来的口径排除（docs/auto-tools.md 4.6）
 func autoSearchOpened(ctx context.Context, source GenerateRequest, plan *autoToolPlan) bool {
 	record := interruptRecordFrom(ctx)
 	if record.hasFlag(flagAutoSearch) || record.hasFlag(autoRegenFlag(autoToolSearch)) || slices.Contains(source.autoTools, autoToolSearch) {
