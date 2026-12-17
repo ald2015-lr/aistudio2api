@@ -900,6 +900,12 @@ INFO  service  已删除系统提示里 Claude Code 的计费行（x-anthropic-b
 INFO  service  模型名 gemini-4-argon-xhigh[1m] 末尾的 [1m]（Claude Code 1M 上下文模式的标记）已去掉，按 gemini-4-argon-xhigh 处理
 ```
 
+Gemini 原生与 OpenAI Chat 入口把模型历史里内联数据形式的 SVG（Gemini 原生 model 轮的 `inlineData`、Chat assistant 消息里的 `image_url` data URI）改成 ```` ```svg ```` 源码文字发送时（规则见 [protocol.md](protocol.md) 的“模型历史里的 SVG”），在选号前写一条进度 `模型历史里有 <N> 个 SVG 改为源码文字发送`（INFO，来源 `service`，进入排查记录的 `timeline`，不写 SVG 内容）。模型读到的是同一段源码，不是偏离客户端要求的调整，按 INFO 写，不按 WARN 淹没告警。正文里的 Markdown 图片形式在解析请求时改写，不计入 `<N>`；超过 256 KiB 的不改、不计入。Gemini `countTokens` 同样改写、不记这一行；Messages、Responses、Interactions 入口不改写、不记这一行。
+
+```text
+INFO  service  模型历史里有 1 个 SVG 改为源码文字发送
+```
+
 协议层整理请求时留下的其他说明同样在选号前写一条进度（WARN，来源 `service`），进入排查记录的 `timeline`，不影响响应（不写提示原文）。这些说明表示请求按与客户端要求不同的方式发送（例如图片尺寸按最接近的一档），所以按 WARN 写：
 
 | 消息 | 含义 |

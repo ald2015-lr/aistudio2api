@@ -27,7 +27,10 @@ import (
 // 去掉的 part 带思考签名时留一个只带签名的 part；是从本服务媒体链接恢复出来的（aistudio.Part.RestoredLink，带链接文本）时换回恢复前的
 // 链接文本，与恢复时拆开的前后文本合并回一段（同 app 层 restoredMediaAsLinks）；去掉之后没有内容的模型消息整条不发（末尾只有媒体的模型消息
 // 去掉后不再按预填充补续写提示，前后的模型消息照常合并）。用户消息与工具结果里的媒体不动。生成请求在请求日志写一行 WARN（个数与类型，
-// 见 modelMediaDroppedNote）。原项目在 CountTokens 里还按原位置补零还原逐轮计数，本服务的计数只回总数，没有这一步
+// 见 modelMediaDroppedNote）。原项目在 CountTokens 里还按原位置补零还原逐轮计数，本服务的计数只回总数，没有这一步。
+//
+// Gemini 原生与 OpenAI Chat 入口（含 Gemini countTokens）在此之前已把模型历史里的 SVG 改为源码文字（svg_history.go），这里看到的是文字 part；
+// 规则本身不变，Messages、Responses、Interactions 入口的 SVG 照旧按上面的规则处理
 
 // modelHistoryMediaMIME 为上游 GenerateContent（含 Drive 上传）直接接受的非 text/* 模型历史内联媒体类型，取自原项目 92c47fb 的表；
 // 图片在这里只是兜底（按文件头认得出的图片与 GIF 不查这张表）

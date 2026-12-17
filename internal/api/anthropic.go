@@ -297,8 +297,9 @@ func (request anthropicRequest) toGenerateRequest(id string) (aistudio.GenerateR
 			continue
 		}
 		if role == aistudio.RoleAssistant {
-			// assistant 文本里内联的 Markdown 图片（本服务输出图片的写法）拆回图片，见 restoreAssistantInlineImages
-			parts = restoreAssistantInlineImages(parts)
+			// assistant 文本里内联的 Markdown 图片（本服务输出图片的写法）拆回图片，见 restoreAssistantInlineImages；SVG 照旧留在文本里
+			// （只有 Gemini 原生与 OpenAI Chat 入口拆成源码文字，见 svg_history.go）
+			parts = restoreAssistantInlineImages(parts, false)
 		}
 		contents = append(contents, aistudio.Content{Role: role, Parts: parts})
 	}

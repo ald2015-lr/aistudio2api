@@ -182,6 +182,8 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	s.prepareClientSystem(r.Context(), &generateRequest)
 	// 回传历史里本服务的媒体链接恢复为媒体输入（见 restoreMediaLinks）
 	s.restoreMediaLinks(r.Context(), &generateRequest)
+	// 模型历史里的 SVG 改为源码文字（见 svg_history.go）：在恢复媒体链接之后（从链接恢复出的也算）、整理分轮之前
+	convertSVGHistory(&generateRequest)
 	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest)
 	if err != nil {
 		writeOpenAIInvalid(w, err)
@@ -305,8 +307,8 @@ func chatMessageContent(message chatMessage) (aistudio.Content, error) {
 		return aistudio.Content{}, fmt.Errorf("%s message content: %w", message.Role, err)
 	}
 	if role == aistudio.RoleAssistant {
-		// assistant 正文（字符串或数组的 text 块）里内联的 Markdown 图片拆回图片，见 restoreAssistantInlineImages
-		parts = restoreAssistantInlineImages(parts)
+		// assistant 正文（字符串或数组的 text 块）里内联的 Markdown 图片拆回图片，SVG 拆成源码文字，见 restoreAssistantInlineImages
+		parts = restoreAssistantInlineImages(parts, true)
 	}
 	for _, call := range message.ToolCalls {
 		if call.Type != "" && call.Type != "function" {
@@ -342,8 +344,10 @@ func historyFunctionArguments(arguments string) json.RawMessage {
 // aistudio.InteractionInlineImage），拆出的 part 按识别出的格式写标准 MIME（声明为 image/svg+xml、image/jpg 等而数据是 PNG、JPEG 的，
 // Playground 与 Build 会把声明的类型原样发给上游）。解码不出、SVG、声明为图片而数据不是这些格式的，以及落在围栏代码块或行内代码里的
 // （模型写给用户看的 Markdown 源码，规则按 CommonMark，见 markdownCodeRanges）留在原文本里照样发送：这段历史每轮都会回传，拆成上游不收的
-// 图片会让整段会话从此每轮失败，拆掉代码里的源码模型也看不到自己写过什么。一个 part 里能拆的与不能拆的各按各的处理；一处都不能拆时 ok 为 false
-func assistantImageParts(text string) ([]aistudio.Part, bool) {
+// 图片会让整段会话从此每轮失败，拆掉代码里的源码模型也看不到自己写过什么。一个 part 里能拆的与不能拆的各按各的处理；一处都不能拆时 ok 为 false。
+// svgText 为真时（只有 Gemini 原生与 OpenAI Chat 入口，见 svg_history.go）解出是 SVG 源码的（svgHistorySource，含大小上限）拆成一段
+// ```svg 源码文字 part（svgHistoryText），不再把整段 Base64 当文字发回；为假时 SVG 照旧留在原文本里
+func assistantImageParts(text string, svgText bool) ([]aistudio.Part, bool) {
 	matches := assistantImagePattern.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return nil, false
@@ -363,11 +367,13 @@ func assistantImageParts(text string) ([]aistudio.Part, bool) {
 		if err != nil {
 			continue
 		}
-		mimeType, ok := aistudio.InteractionInlineImageMIME(part)
-		if !ok {
+		if mimeType, ok := aistudio.InteractionInlineImageMIME(part); ok {
+			part.InlineData.MIME = mimeType
+		} else if source, ok := svgMarkdownSource(part, svgText); ok {
+			part = aistudio.Part{Text: svgHistoryText(source)}
+		} else {
 			continue
 		}
-		part.InlineData.MIME = mimeType
 		// 拆出的文本复制出来：子串会让整段原文（含已拆成图片的 base64）随这些 part 一直常驻
 		if match[0] > position {
 			parts = append(parts, aistudio.Part{Text: strings.Clone(text[position:match[0]])})
@@ -630,13 +636,14 @@ func markdownInlineCode(text string, from, to int) [][2]int {
 // 原生入口；Chat Completions 与 Messages 的图片本来就以这种 Markdown 写在正文里。原先 Gemini 原生与 Messages 把整段 Base64 当作文本发给上游，
 // 输入 token 暴涨、模型也看不到原图。只处理 assistant 轮（用户消息里的同样文本照原样发送），思考与语音元数据 part 不动，思考签名留在拆出的
 // 第一个 part 上；不能拆的保留原文本，不返回 400（Chat Completions 的字符串 content 原先对解码不出的 data URI 返回 400，这段历史每轮回传，
-// 整段会话从此每轮失败，现在同样按文本发送）
-func restoreAssistantInlineImages(parts []aistudio.Part) []aistudio.Part {
+// 整段会话从此每轮失败，现在同样按文本发送）。svgText 为真时 Markdown 里的 SVG 拆成源码文字（只有 Gemini 原生与 OpenAI Chat 入口传真，
+// Messages 传假、SVG 照旧留在文本里，见 assistantImageParts 与 svg_history.go）
+func restoreAssistantInlineImages(parts []aistudio.Part, svgText bool) []aistudio.Part {
 	var restored []aistudio.Part
 	for index, part := range parts {
 		var split []aistudio.Part
 		if part.Text != "" && !part.Thought && part.SpeechMetadata == nil && strings.Contains(part.Text, "data:image/") {
-			split, _ = assistantImageParts(part.Text)
+			split, _ = assistantImageParts(part.Text, svgText)
 		}
 		if split == nil {
 			if restored != nil {

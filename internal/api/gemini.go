@@ -506,6 +506,9 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 	s.prepareClientSystem(r.Context(), &generateRequest)
 	// 回传历史里本服务的媒体链接与 fileData 恢复为媒体输入（见 restoreMediaLinks）
 	s.restoreMediaLinks(r.Context(), &generateRequest)
+	// 模型历史里的 SVG 改为源码文字（见 svg_history.go）：在恢复媒体链接之后（从链接恢复出的也算）、整理分轮之前，countTokens 同样，
+	// 计数与实际发送的内容一致
+	convertSVGHistory(&generateRequest)
 	switch method {
 	case "countTokens":
 		s.handleGeminiCountTokens(w, r, generateRequest)
@@ -568,8 +571,8 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 			role = aistudio.RoleTool
 		}
 		if role == aistudio.RoleAssistant {
-			// 模型轮文本里内联的 Markdown 图片（中转把 inlineData 转成的 data URI）拆回图片，见 restoreAssistantInlineImages
-			parts = restoreAssistantInlineImages(parts)
+			// 模型轮文本里内联的 Markdown 图片（中转把 inlineData 转成的 data URI）拆回图片，SVG 拆成源码文字，见 restoreAssistantInlineImages
+			parts = restoreAssistantInlineImages(parts, true)
 		}
 		contents = append(contents, aistudio.Content{Role: role, Parts: parts})
 	}
