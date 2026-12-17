@@ -781,7 +781,7 @@ func TestToolContractPublicMessages(t *testing.T) {
 			"The model stopped (recitation) without calling any of the required tools (A, google_search) (tried 2 times)."},
 		{&ToolContractError{Kind: ToolContractMissingCall, Blocked: "prohibited_content"},
 			"The model stopped (prohibited_content) without calling a required tool."},
-		// 抗截断范围内另按明确拦截处理的结束原因：表里的名称与 provider_<N> 照写；解码器保留的未知名称（上游给的任意枚举名）不写原因
+		// 内容拦截类以外的结束原因（抗截断范围内结束原因读不出时为 unspecified）：表里的名称与 provider_<N> 照写；解码器保留的未知名称（上游给的任意枚举名）不写原因
 		{&ToolContractError{Kind: ToolContractMissingCall, Required: []string{"A"}, SingleFunction: true, Blocked: "language"},
 			"The model stopped (language) without calling the required function A."},
 		{&ToolContractError{Kind: ToolContractMissingCall, Required: []string{"A"}, SingleFunction: true, Blocked: "provider_20"},

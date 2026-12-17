@@ -690,7 +690,7 @@ func (info wrapRoundInfo) toolSign() string {
 // 没有可用工具”。上一次的结束不加说明时（hintExcludedFinish）一律不加
 func wrapRegenerationHint(source GenerateRequest, finish *Event, output *generatedOutputParts, reasoning bool, last wrapRoundInfo) (string, string) {
 	if hintExcludedFinish(finish) {
-		// 明确拦截、malformed_response、读不出的结束原因等不加任何说明（3.14.1“什么时候加”第 4 条），本轮的幽灵调用与参数不符也不算迹象
+		// malformed_response、读不出的结束原因、策略提示帧等不加任何说明（3.14.1“什么时候加”第 4 条），本轮的幽灵调用与参数不符也不算迹象
 		return "", ""
 	}
 	_, sign := toolHintFor(unwrapRequest(source), finish, output, reasoning, true)
@@ -969,7 +969,7 @@ func (run *rescueRun) wrapThoughtVerdict(plan *longOutputPlan, reason string) ro
 }
 
 // wrapExplicitStop 判断这一轮是 W1（读不出的结束原因、策略提示帧嫌疑）或本服务自己的结束原因：照 3.4 结束。
-// 上游拦截类原因（blockedFinish）不再停止，改为续写
+// 上游拦截类原因（blockedFinish）不在这里停，照 3.4 第 16 行断点续写
 func wrapExplicitStop(outcome roundOutcome) bool {
 	if outcome.policy || outcome.unreadable {
 		return true

@@ -18,7 +18,7 @@ import (
 //     固定期限，改按上游活动判空闲（generateContext.holdUpstream），续写各轮登记的这一轮结束函数在扣住期间同样生效。第一个可见正文放进缓冲时
 //     另通知一次（FirstEventClock.MarkHeldContent，见 markContent）：之后扣住期间上游静默满 90 秒只结束这一轮、断点续写（第 5 步）。
 //   - 放进扣住缓冲的那一刻就当作已交出（判定表的 D）：正文或客户端函数调用放进缓冲时局部 delivered 置真并 rounds.markDelivered()（思考不算），
-//     之后的中断由续写接着写，不再“交出前重新生成”；calledFunction 只在客户端函数调用事件放进缓冲时置真（之后的明确拦截才会按 trailing.go
+//     之后的中断由续写接着写，不再“交出前重新生成”；calledFunction 只在客户端函数调用事件放进缓冲时置真（之后的上游拦截才会按 trailing.go
 //     改成 stop，正文不能触发这条改写）。只扣住了思考或什么都没有时仍按交出前处理（重新生成、换号、HTTP 错误）。
 //   - 放进缓冲时记下事件的上游到达时刻（Event.ReceivedAt）：降级判定按它计算出字速度，不按一次放出的时刻（docs/anti-truncation.md 3.20）。
 //   - 缓冲在同账号重新生成时清空（与用量、输出、工具约束的核对一起），在停止序列出口与正常出口（发用量之前）先放出。
@@ -27,7 +27,8 @@ import (
 //     D=否 时交出原错误（现有规则）；D=是 的其他错误按失败方式：
 //     partial 转成 max_tokens 结束、连同已写内容交出并带 ProviderReason，error 丢掉扣住的内容、交出 *AntiTruncationFailedError（两种都经
 //     ContinuationFailed 交给生成服务按流内错误处理一次账号状态，error 的错误作为首个事件到达，生成服务不再按首事件错误处理、不换号）。
-//     明确拦截、策略提示帧嫌疑与 MALFORMED_RESPONSE 第二次出现在续写循环里已以结束事件收尾，不经过这里。
+//     读不出的结束原因、策略提示帧嫌疑与 MALFORMED_RESPONSE 第二次出现在续写循环里已以结束事件收尾，不经过这里（上游拦截续写救不回时与其他原因
+//     一样按失败方式）。
 //   - 扣住期间本服务的期限到期只结束第一轮：建出续写计划时由 decodeRounds 登记这一轮的结束函数，建不出时由 Generate 登记（fullHeldRound），
 //     结束后照上面的错误出口收尾，不结束整个请求、不丢扣住的内容（docs/anti-truncation.md 3.7.5 第 2 条）。
 //   - 经 Playground 与 Build 发送时扣住（第 4 步起 Build 也挂续写计划，at4b 起 Build 上同样能包裹就包裹），Interaction 通道不扣住。

@@ -769,7 +769,7 @@ func (trail *generationTrail) markSameCauseTool() {
 
 // sameCauseClass 返回这一段的同因类别（“中断记录”日志行的“同因连续”）：工具类结束原因与幽灵调用为工具类，上游真实给出的
 // other/unspecified、malformed_response 各为一类，断流按 breakKind 分类（流尾 5xx 不分状态码），浏览器无回应单独一类；其他结束
-// （正常结束、写到上限、明确拦截、读不出的结束原因、期限到期等）为空，连续计数从头算
+// （正常结束、写到上限、上游拦截、读不出的结束原因、期限到期等）为空，连续计数从头算
 func (segment *interruptSegment) sameCauseClass() string {
 	switch cause := segment.cause; {
 	case toolFinishReason(cause):

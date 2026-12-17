@@ -741,8 +741,8 @@ func lenientFinishResponse(raw []byte, err error) (buildResponse, json.RawMessag
 }
 
 // nonStringFinish 换算续写循环里不是字符串的 finishReason（见 lenientFinishResponse）：数字按编号换算（Gemini API 与 Playground 是同一个枚举，未知
-// 编号为 provider_<n>，按明确拦截如实结束）；对象、数组、布尔等读不出时为 unspecified、unreadable 为真（可能是本服务没读懂的拦截原因，判定表第 16 行
-// 按明确拦截如实结束，与 Playground 的 FinishUnreadable 相同）。每种写法写一次解码容错
+// 编号为 provider_<n>，按上游拦截类原因断点续写，判定表第 16 行）；对象、数组、布尔等读不出时为 unspecified、unreadable 为真（可能是本服务没读懂的
+// 拦截原因，如实结束，与 Playground 的 FinishUnreadable 相同）。每种写法写一次解码容错
 func (d *BuildStreamDecoder) nonStringFinish(raw json.RawMessage) (string, bool) {
 	const path = "$chunk.candidates[0].finishReason"
 	if jsonKind(raw) == "number" {
@@ -1049,11 +1049,11 @@ func decodeBuildUnary(source io.Reader, decoder *BuildStreamDecoder, emit func(E
 //   - raw 不完整（读到一半）或为空：交回 *buildUnaryReadError，解码器状态不变；
 //   - raw 是一个完整的响应、带完成 chunk stop（回答已经完整之后才断开）：照常交出事件，读流中断记在 streamBreak（由调用方写 WARN），返回 nil；
 //   - 续写循环里（round）raw 是一个完整的响应、带完成 chunk（不论结束原因）：与流式“完成 chunk 之后两个值之间断开”、Playground 两帧之间读流中断一样
-//     按这一轮正常完成：照常交出事件，读流中断记在 streamBreak（续写循环写 WARN），返回 nil，续写循环再按完成 chunk 走判定表（明确拦截如实结束、
-//     max_tokens 照常发延长轮、只有思考的发思考耗尽重发、异常结束计入同因）。原先只认 stop，其余情形把整段响应连同结束原因丢掉、按读流中断处理：
-//     明确拦截之后被当成断流同账号重发或断点续写，写到单轮上限的不发延长轮、按断流续写；
+//     按这一轮正常完成：照常交出事件，读流中断记在 streamBreak（续写循环写 WARN），返回 nil，续写循环再按完成 chunk 走判定表（上游拦截类原因按第 16 行
+//     断点续写、同因计数，max_tokens 照常发延长轮、只有思考的发思考耗尽重发、异常结束计入同因）。原先只认 stop，其余情形把整段响应连同结束原因丢掉、
+//     按读流中断处理：拦截之后被当成断流（同账号重发或按断流计数续写），写到单轮上限的不发延长轮、按断流续写；
 //   - 续写循环里 raw 是一个完整的响应、没有完成 chunk 或结束原因读不出（判定表第 16 行，与 Playground 一样不算完成）：先交出解码出的事件，再交回读流
-//     错误；解码出错时交回解码错误（promptFeedback 拦截按判定表第 17 行按内容拦截结束）；
+//     错误；解码出错时交回解码错误（promptFeedback 拦截按判定表第 17 行断点续写）；
 //   - 普通请求（没有续写计划）结束原因不是 stop、没有完成 chunk 或解码出错时照旧交回读流错误、不交出事件，解码器状态不变（在副本上解码）
 func (d *BuildStreamDecoder) unaryReadFailure(raw []byte, readErr error, emit func(Event) error, round bool) error {
 	failure := &buildUnaryReadError{Err: readErr}

@@ -14,8 +14,8 @@ import (
 
 // 抗截断第 2 步（api）的端到端测试：真实的 Playground 解码与续写循环（假上游）经公开协议入口写出。五种入口 × 流式与非流式：
 // 第一轮断流、救援轮写完时客户端收到合并后的全文、只有一个正常结束与一份用量；第一轮之后流尾 504、救不回时按“没写完”结束并带真实原因
-// （provider_finish_reason=interrupted；Gemini 写 finishMessage，Interactions 为 incomplete）；救援轮的请求被 promptFeedback 拦截（拦截原因
-// other）时按内容拦截结束（结束事件的 PromptBlocked 经生成服务原样交到协议层），provider_finish_reason=prompt_other，Gemini 为 OTHER 加拦截说明
+// （provider_finish_reason=interrupted；Gemini 写 finishMessage，Interactions 为 incomplete）；救援轮的请求连续两次被 promptFeedback 拦截（拦截原因
+// other，同因重复就停）时同样按“没写完”结束，provider_finish_reason=interrupted，不把拦截原因写给客户端
 
 // antiTruncationProtocolService 返回经 API 发 long- 请求用的生成服务（upstream 按调用顺序返回 streams）
 func antiTruncationProtocolService(t *testing.T, upstream *longRuntimeUpstream) *trackedService {
@@ -210,13 +210,13 @@ func TestAntiTruncationProtocolsEndToEnd(t *testing.T) {
 			message:  `"finishMessage":"Response was interrupted upstream; partial output returned."`,
 		},
 		{
-			name:    "救援轮被拦截",
-			streams: []string{broken, `[[[null,[2]]]]`},
+			name:    "救援轮的请求连续被拦截",
+			streams: []string{broken, `[[[null,[2]]]]`, `[[[null,[2]]]]`},
 			text:    "第一轮写到一半，",
-			finish: map[string]string{"chat": `"finish_reason":"content_filter"`, "anthropic": `"stop_reason":"refusal"`,
-				"responses": "incomplete/content_filter", "gemini": `"finishReason":"OTHER"`, "interactions": `"status":"incomplete"`},
-			provider: "prompt_other",
-			message:  `"finishMessage":"Prompt was blocked due to unknown reasons. (blockReason: OTHER)"`,
+			finish: map[string]string{"chat": `"finish_reason":"length"`, "anthropic": `"stop_reason":"max_tokens"`,
+				"responses": "incomplete/max_output_tokens", "gemini": `"finishReason":"MAX_TOKENS"`, "interactions": `"status":"incomplete"`},
+			provider: "interrupted",
+			message:  `"finishMessage":"Response was interrupted upstream; partial output returned."`,
 		},
 	} {
 		for _, endpoint := range antiTruncationProtocolEndpoints {

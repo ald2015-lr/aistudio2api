@@ -499,9 +499,9 @@ func TestOfficialBreakAfterMedia(t *testing.T) {
 	}
 }
 
-// TestOfficialBreakSafetyRules 明确拦截、策略提示帧与 MALFORMED_RESPONSE 在官网计划上与切换后都照判定表（long- 与 full- 各一组）：
-// 官网续写编码的这一轮被明确拦截如实结束、不改用模拟续写；策略提示帧嫌疑后断流按第 21 行结束、不改用模拟续写（不记 official_break）；切换后的救援轮被拦截
-// 如实结束、保留已写内容，出现策略提示帧按第 21 行结束；官网续写编码的这一轮以 MALFORMED_RESPONSE 结束时改用模拟续写续写恰好 1 轮（不加任何说明），再次
+// TestOfficialBreakSafetyRules 上游拦截、策略提示帧与 MALFORMED_RESPONSE 在官网计划上与切换后都照判定表（long- 与 full- 各一组）：
+// 官网续写编码的这一轮（含第一轮）被拦截时改用模拟续写断点续写（记 official_break）；策略提示帧嫌疑后断流按第 21 行结束、不改用模拟续写（不记
+// official_break）；切换后的救援轮被拦截同样断点续写，出现策略提示帧按第 21 行结束；官网续写编码的这一轮以 MALFORMED_RESPONSE 结束时改用模拟续写续写恰好 1 轮（不加任何说明），再次
 // 出现按 malformed_response 结束；切换后第一次出现 MALFORMED_RESPONSE 同样续写 1 轮
 func TestOfficialBreakSafetyRules(t *testing.T) {
 	policy := []string{shapeFrame("甲", true, true, false), shapeFrame("乙", true, true, false), shapeFrame("丙", true, false, false)}

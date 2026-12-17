@@ -1125,10 +1125,10 @@ func TestWrapStopSequenceAndUsage(t *testing.T) {
 	}
 }
 
-// TestWrapBlockedKeepsReason 安全必测第 2 条：一段或几段 final 之后上游以明确拦截结束（第 1 条清单里的全部原因：safety、recitation、language、
-// blocklist、prohibited_content、spii、image_*、provider_N、解码器保留的未知名称与读不出的结束原因）：交出已还原的正文，结束原因原样保留（不是 stop；
-// 读不出时为 unspecified 且标明读不出），TrailingError 为空，不续写。最后一个有效调用是 more=false（前一帧或与拦截同一帧）时同样如实结束：W1 先于
-// W2，不能按“写完了”改成 stop；读不出的结束原因之后流尾报错也一样。不包裹的 full-（tool_choice=none）与包裹降级之后同样原样保留
+// TestWrapBlockedKeepsReason 安全必测第 2 条：一段或几段 final 之后上游以拦截类原因结束（第 1 条清单里的全部原因：safety、recitation、language、
+// blocklist、prohibited_content、spii、image_*、provider_N、解码器保留的未知名称）：最后一个有效调用是 more=true 时断点续写（判定表第 16 行），
+// 续写轮写完按 stop 结束；more=false（前一帧或与拦截同一帧）时已写完，按 W2 以 stop 结束、不再续写。读不出的结束原因（含之后流尾报错、发生在续写轮）
+// 照 W1 如实结束：结束原因为 unspecified 且标明读不出，结果 blocked。不包裹的 full-（tool_choice=none）与包裹降级之后被拦截同样续写
 func TestWrapBlockedKeepsReason(t *testing.T) {
 	model, defaults := wrapModel()
 	// finishFrame 为只带结束原因（原文）与用量的完成帧，sameFrame 为一个 final 调用与结束原因在同一帧
@@ -1191,7 +1191,7 @@ func TestWrapBlockedKeepsReason(t *testing.T) {
 		finish.TrailingError != nil || finish.ProviderReason != "" || !errors.As(finish.CompletedTrailer, &rpcError) {
 		t.Fatalf("读不出的结束原因之后流尾报错：调用 %d 次，汇总 = %+v，结束 = %+v", len(observation.calls), summary, finish)
 	}
-	// 同样的情形发生在续写轮：按明确拦截记结果 blocked（不是按 more=false 写完了的 recovered）
+	// 同样的情形发生在续写轮：读不出的结束原因如实结束，记结果 blocked（不是按 more=false 写完了的 recovered）
 	upstream = &longUpstream{streams: []string{
 		longStream(wrapW5Frame("第一段。"), wrapStop),
 		regenStream(`[13,"internal error"]`, wrapFinalFrame("第二段。", false), `[[[null,{"x":1}]]]`), "不应再发",

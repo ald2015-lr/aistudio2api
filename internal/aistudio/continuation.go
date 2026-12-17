@@ -52,8 +52,8 @@ import (
 // 续写的后续轮次在 Generate 的原始上下文上发送（不用重发的上下文）：首事件计时不因续写的各轮重新起算。
 //
 // 流尾：每一轮的流尾 google.rpc 状态（见 decoder.go 的 playgroundTrailerError）在这一轮的帧之后、续写判断之前处理：完成帧 stop 之后的流尾错误
-// 按回答已完整处理（判定表第 15 行，见 completed_trailer.go）；完成帧为明确拦截、读不出、第 16a 行或只许有限几轮的结束原因时按结束原因判定，
-// 错误只交给生成服务处理账号状态（见 rescue.go 的 judgeAfterFinish）；其他流尾错误按判定表（5xx 断点续写、504 与 4xx 体面结束）。
+// 按回答已完整处理（判定表第 15 行，见 completed_trailer.go）；完成帧为上游拦截类、读不出、第 16a 行或只许有限几轮的结束原因时按结束原因判定
+// （错误不可续写时不在刚报错的账号上续写），错误只交给生成服务处理账号状态（见 rescue.go 的 judgeAfterFinish）；其他流尾错误按判定表（5xx 断点续写、504 与 4xx 体面结束）。
 //
 // 对客户端无感：各轮的正文、思考与工具事件按顺序接成一条流，用量与结束事件只在最后发一次（各轮用量合并，见 mergeContinuedUsage），
 // 不再续写时上游的 22 按 max_tokens 结束。第一轮还没向下游交出内容就失败时与普通请求相同（以该错误结束，由 Generate 重新生成、app 层换号）；
@@ -159,7 +159,7 @@ type ContinuationProgress struct {
 	// 首事件错误处理，见 app 包 generateForModel）
 	LogOnly bool
 	// Result 为 ContinuationResult 的结果：recovered（救回）、partial（救不回，交出已写内容）、failed（救不回，按配置返回错误）、
-	// blocked（救援轮被明确拦截）、extended（只有延长轮）；没有结果、只有不续写的原因时为空。Recovery 为写进账本 recovery 列的整串
+	// blocked（救援轮的结束原因读不出，如实结束）、extended（只有延长轮）；没有结果、只有不续写的原因时为空。Recovery 为写进账本 recovery 列的整串
 	// （如 recovered:interrupted）；Triggers 为各次触发的中文原因；Rescues 为发过的救援轮数；Finish 为最终的结束原因
 	Result, Recovery string
 	Triggers         []string
@@ -788,7 +788,7 @@ type roundFinishState struct {
 	// continuationRequired 为官网续写要求下一轮（终止原因 22 或带续写 token 的 max_tokens），token 为下一轮的续写 token
 	continuationRequired bool
 	token                string
-	// unreadable 为这一轮只出现过读不出的结束原因、因出错没有补成 unspecified（按明确拦截处理，判定表第 16 行），unreadableMessage 为那一帧的结束说明
+	// unreadable 为这一轮只出现过读不出的结束原因、因出错没有补成 unspecified（如实结束，与 FinishUnreadable 相同），unreadableMessage 为那一帧的结束说明
 	unreadable        bool
 	unreadableMessage string
 	// official 为这一轮按官网续写编码解码（读续写 token）；midToken 为这一轮第一个带续写 token 的中间帧的序号（从 1 计，没有时为 0），只作观测
@@ -1623,7 +1623,7 @@ func (c *Client) decodeRounds(
 		trail.end(roundCtx, tap, decoder, err, verdict.recordCause)
 		if verdict.recordCause == "" && verdict.action != actionBlocked {
 			// 中断记录的“同因连续”：这一段有想调工具的迹象（结束原因不是工具类时也算）就按工具类计，只看这一段本身，不看之后发不发
-			// 带说明的救援轮（与交出前的重新生成一致）。拦截、MALFORMED_RESPONSE 与策略提示帧没有迹象（见 hintExcludedFinish；包裹轮的幽灵调用
+			// 带说明的救援轮（与交出前的重新生成一致）。读不出的结束原因、MALFORMED_RESPONSE 与策略提示帧没有迹象（见 hintExcludedFinish；包裹轮的幽灵调用
 			// 与参数不符同样不算）
 			hintBase := request
 			if wrap != nil {
@@ -1687,8 +1687,8 @@ func (c *Client) decodeRounds(
 					// 通常不加）。迹象按去掉包裹的客户端请求判断（wrap.plain 要到下面的 wrap.degrade 才设置，与它只差系统指令末尾的结束标记规则，不影响
 					// 迹象）：这一段为空串或只重发已送达的段、本轮没有可见正文时，要求联网等按请求判断的迹象照样认得出
 					upcoming.hint, hintSign = toolHintFor(wrap.client, state.finish, &state.parts, state.reasoning, verdict.plain)
-				case verdict.degrade && wrap != nil:
-					// 包裹降级（W8 第 2 次或上游拦截，工具类中断引起）：之后不再包裹，按普通请求的规则加前两段工具说明（docs/anti-truncation.md 3.14.1）
+				case verdict.degrade:
+					// 包裹降级（W8 第 2 次，工具类中断引起）：之后不再包裹，按普通请求的规则加前两段工具说明（docs/anti-truncation.md 3.14.1）
 					upcoming.hint, hintSign = toolUnavailableHint, verdict.label
 					if verdict.plain {
 						upcoming.hint += "\n" + toolUnavailableAnswerHint
@@ -1794,7 +1794,7 @@ func (c *Client) decodeRounds(
 			next = &upcoming
 			continue
 		}
-		// 照上游结束，或明确拦截如实结束
+		// 照上游结束，或读不出的结束原因如实结束
 		stop := verdict.stop
 		if stop == "" {
 			stop = "上游结束"
@@ -1817,13 +1817,7 @@ func (c *Client) decodeRounds(
 			// 看到 stop，生成服务写 WARN、照流内错误处理账号状态，这次结束也不算模型资格验证成功
 			finish = Event{Kind: EventFinish, FinishReason: "stop"}
 		}
-		switch {
-		case err == nil:
-		case verdict.action == actionBlocked && state.finish == nil && !outcome.unreadable:
-			// 救援轮的请求被拦截：按内容拦截结束（结束原因带“输入被拦截”标记，判定表第 17 行），上游说明不对外。PromptBlocked 让协议层
-			// 分得出这个标记与上游写成 PROMPT_<X> 的表外结束原因
-			finish = Event{Kind: EventFinish, FinishReason: verdict.reason, PromptBlocked: true}
-		default:
+		if err != nil {
 			// 完成帧（或读不出的结束原因）之后才出错、按完成帧如实结束或照上游结束（见 judgeAfterFinish，写满总上限之后才出错见
 			// judgeAfterLimit）：错误挂在结束事件上，生成服务照流内错误处理账号状态（冷却、登录复核），这次结束也不算模型资格验证成功
 			if state.finish == nil && outcome.unreadable {
@@ -1855,7 +1849,7 @@ func (c *Client) decodeRounds(
 		}
 		resultStop := ""
 		if verdict.action == actionBlocked && verdict.stop != "" || verdict.stop == markerStillMissingStop || verdict.noteStop {
-			// 救援轮被拦截的原因；核对后仍缺标记、包裹核对后仍未表态或仍是绕过（按 stop 结束）写“不续写：<原因>”
+			// 结束原因读不出；核对后仍缺标记、包裹核对后仍未表态或仍是绕过（按 stop 结束）写“不续写：<原因>”
 			resultStop = verdict.stop
 		}
 		for _, flag := range verdict.flags {

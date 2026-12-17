@@ -40,8 +40,8 @@ var plainGoldenEndpoints = []struct {
 }
 
 // plainGoldenReplies 为普通请求的几种结束：正常结束、写到上限、上游异常结束（带上游说明与不带）、内容拦截、第 16a 行的两种原因、
-// MALFORMED_RESPONSE、不认识的编号，以及上游把结束原因写成 PROMPT_<X> 这类表外名称（解码器保留为 prompt_<x>，与救援轮被拦截的
-// 标记同形，但不带 PromptBlocked）。都不带 ProviderReason；prompt_* 两行的金样按 main（85bbd87）上的输出核对过
+// MALFORMED_RESPONSE、不认识的编号，以及上游把结束原因写成 PROMPT_<X> 这类表外名称（解码器保留为 prompt_<x>）。都不带 ProviderReason；
+// prompt_* 两行的金样按 main（85bbd87）上的输出核对过
 func plainGoldenReplies() []struct {
 	name   string
 	events []aistudio.Event

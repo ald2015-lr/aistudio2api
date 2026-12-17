@@ -359,38 +359,28 @@ func TestAntiTruncationProviderReasonValues(t *testing.T) {
 	}
 }
 
-// TestAntiTruncationPromptBlockedProtocols 救援轮的请求被 promptFeedback 拦截（判定表第 17 行，结束原因 prompt_<原因>，结束事件带
-// PromptBlocked）：五种入口的流式与非流式都按内容拦截结束（content_filter、refusal、incomplete/content_filter、对应的 Gemini 枚举、
-// incomplete），拦截原因为 other、unspecified、不认识的编号时也一样，不落到正常结束；已写内容保留，不附抗截断的 finishMessage，
-// Gemini 的 finishMessage 与第一轮就被拦截时 400 的错误消息相同。同形的结束原因不带 PromptBlocked（上游写成 PROMPT_<X> 的表外名称）时
-// 照未知的非标准原因写出：stop 加 provider_finish_reason，Gemini 为 OTHER、不补 finishMessage
-func TestAntiTruncationPromptBlockedProtocols(t *testing.T) {
+// TestPromptShapedFinishProtocols 结束原因写成 prompt_<原因> 的结束事件（上游写成 PROMPT_<X> 的表外名称、解码器保留的写法；抗截断救援轮的请求被
+// promptFeedback 拦截时断点续写，不会以这种结束原因结束，判定表第 17 行）：五种入口的流式与非流式都照未知的非标准原因写出，stop 加
+// provider_finish_reason，Gemini 为 OTHER、不补 finishMessage。第一轮就被拦截时 400 的错误消息按拦截原因的官方说明，不含中转的自动禁用关键词
+func TestPromptShapedFinishProtocols(t *testing.T) {
 	for _, test := range []struct {
-		reason, gemini, message string
+		reason, message string
 	}{
-		{reason: "prompt_safety", gemini: "SAFETY", message: "Prompt was blocked due to safety reasons. (blockReason: SAFETY)"},
-		{reason: "prompt_prohibited_content", gemini: "PROHIBITED_CONTENT", message: "Prompt was blocked due to prohibited content. (blockReason: PROHIBITED_CONTENT)"},
-		{reason: "prompt_blocklist", gemini: "BLOCKLIST",
-			message: "Prompt was blocked due to the terms which are included from the terminology blocklist. (blockReason: BLOCKLIST)"},
-		{reason: "prompt_image_safety", gemini: "IMAGE_SAFETY", message: "Candidates blocked due to unsafe image generation content. (blockReason: IMAGE_SAFETY)"},
-		{reason: "prompt_other", gemini: "OTHER", message: "Prompt was blocked due to unknown reasons. (blockReason: OTHER)"},
-		{reason: "prompt_unspecified", gemini: "OTHER", message: "Prompt was blocked. (blockReason: UNSPECIFIED)"},
-		{reason: "prompt_provider_9", gemini: "OTHER", message: "Prompt was blocked. (blockReason: PROVIDER_9)"},
+		{reason: "prompt_safety", message: "Prompt was blocked due to safety reasons. (blockReason: SAFETY)"},
+		{reason: "prompt_prohibited_content", message: "Prompt was blocked due to prohibited content. (blockReason: PROHIBITED_CONTENT)"},
+		{reason: "prompt_blocklist", message: "Prompt was blocked due to the terms which are included from the terminology blocklist. (blockReason: BLOCKLIST)"},
+		{reason: "prompt_image_safety", message: "Candidates blocked due to unsafe image generation content. (blockReason: IMAGE_SAFETY)"},
+		{reason: "prompt_other", message: "Prompt was blocked due to unknown reasons. (blockReason: OTHER)"},
+		{reason: "prompt_unspecified", message: "Prompt was blocked. (blockReason: UNSPECIFIED)"},
+		{reason: "prompt_provider_9", message: "Prompt was blocked. (blockReason: PROVIDER_9)"},
 	} {
-		if got := geminiFinishReason(test.reason, true); got != test.gemini {
-			t.Fatalf("%s：Gemini 结束原因 = %q，期望 %q", test.reason, got, test.gemini)
+		if got := geminiFinishReason(test.reason); got != "OTHER" {
+			t.Fatalf("%s：Gemini 结束原因 = %q，期望 OTHER", test.reason, got)
 		}
-		if got := geminiFinishReason(test.reason, false); got != "OTHER" {
-			t.Fatalf("%s 不带 PromptBlocked：Gemini 结束原因 = %q，期望 OTHER", test.reason, got)
-		}
-		assertNoRelayKeywords(t, test.reason+" finishMessage", test.message)
-		// 与第一轮就被拦截时的 400 同一套文案（解码器给出的拦截原因与 prompt_ 之后的部分相同，见 aistudio 的 judgeError）
+		assertNoRelayKeywords(t, test.reason+" 400 消息", test.message)
 		firstRound := publicErrorFor(&aistudio.PromptFeedbackError{Reason: strings.TrimPrefix(test.reason, "prompt_")}, "test-model")
 		if firstRound.Status != http.StatusBadRequest || firstRound.Message != test.message {
-			t.Fatalf("%s：第一轮 400 的消息 = %d %q，期望与 finishMessage 相同的 %q", test.reason, firstRound.Status, firstRound.Message, test.message)
-		}
-		want := map[string]string{
-			"chat": "content_filter", "anthropic": "refusal", "responses": "incomplete/content_filter", "gemini": test.gemini, "interactions": "incomplete",
+			t.Fatalf("%s：第一轮 400 的消息 = %d %q，期望 %q", test.reason, firstRound.Status, firstRound.Message, test.message)
 		}
 		spoofed := map[string]string{"chat": "stop", "anthropic": "end_turn", "responses": "completed", "gemini": "OTHER", "interactions": "completed"}
 		for _, endpoint := range antiTruncationEndpoints() {
@@ -401,25 +391,11 @@ func TestAntiTruncationPromptBlockedProtocols(t *testing.T) {
 			body := recorder.Body.String()
 			outcome := parseProtocolOutcome(t, endpoint.name, body)
 			if recorder.Code != http.StatusOK || len(outcome.finishes) != 1 || outcome.finishes[0] != spoofed[format] || outcome.finishMessage != "" {
-				t.Fatalf("%s 不带 PromptBlocked %s：status=%d 结束原因=%q finishMessage=%q: %s",
+				t.Fatalf("%s %s：status=%d 结束原因=%q finishMessage=%q: %s",
 					test.reason, endpoint.name, recorder.Code, outcome.finishes, outcome.finishMessage, body)
 			}
 			if format != "gemini" && format != "interactions" && (len(outcome.providers) != 1 || outcome.providers[0] != test.reason) {
-				t.Fatalf("%s 不带 PromptBlocked %s：provider_finish_reason = %q: %s", test.reason, endpoint.name, outcome.providers, body)
-			}
-			service = &sequenceService{modelListService: modelListService{models: longTestModels()},
-				replies: [][]aistudio.Event{rescuedReply(aistudio.Event{FinishReason: test.reason, PromptBlocked: true})}}
-			recorder = postJSON(t, NewHandler(service, Config{APIKey: "sk-test"}), endpoint.path, endpoint.body, endpoint.header)
-			body = recorder.Body.String()
-			outcome = parseProtocolOutcome(t, endpoint.name, body)
-			if recorder.Code != http.StatusOK || outcome.text != "第一轮写到一半，救援轮接着写完。" || len(outcome.finishes) != 1 || outcome.finishes[0] != want[format] {
-				t.Fatalf("%s %s：status=%d 正文=%q 结束原因=%q: %s", test.reason, endpoint.name, recorder.Code, outcome.text, outcome.finishes, body)
-			}
-			if format == "gemini" && outcome.finishMessage != test.message {
-				t.Fatalf("%s %s：finishMessage = %q，期望拦截原因的官方说明 %q", test.reason, endpoint.name, outcome.finishMessage, test.message)
-			}
-			if format != "gemini" && format != "interactions" && (len(outcome.providers) != 1 || outcome.providers[0] != test.reason || outcome.providerKeys != 1) {
-				t.Fatalf("%s %s：provider_finish_reason = %q（共出现 %d 次），期望一次 %q: %s", test.reason, endpoint.name, outcome.providers, outcome.providerKeys, test.reason, body)
+				t.Fatalf("%s %s：provider_finish_reason = %q: %s", test.reason, endpoint.name, outcome.providers, body)
 			}
 		}
 	}

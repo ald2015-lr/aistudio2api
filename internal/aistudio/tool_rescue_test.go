@@ -58,7 +58,7 @@ func hintedSystem(hint string) string {
 var markerSystem = hintedSystem("")
 
 // TestToolHintFor 工具说明加不加（docs/anti-truncation.md 3.14.1 第 3、4 条）：没开工具时前两段（重新生成另接第二段），带了工具时只在调用了
-// 没声明的工具时加第三段；明确拦截、读不出、MALFORMED_RESPONSE、策略提示帧、输入被拦截与第 16a 行之后一律不加，内容只有原文
+// 没声明的工具时加第三段；读不出、MALFORMED_RESPONSE、策略提示帧与第 16a 行之后一律不加，上游拦截类原因照迹象判断，内容只有原文
 func TestToolHintFor(t *testing.T) {
 	plain := GenerateRequest{Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "写一篇文章"}}}}}
 	askSearch := GenerateRequest{Contents: []Content{{Role: RoleUser, Parts: []Part{{Text: "请联网搜索一下今天的新闻"}}}}}
@@ -133,7 +133,6 @@ func TestToolHintFor(t *testing.T) {
 		{name: "too_many_tool_calls", request: plain, finish: finish("too_many_tool_calls", ""), output: code},
 		{name: "读不出", request: plain, finish: &Event{Kind: EventFinish, FinishReason: "unspecified", FinishUnreadable: true}, output: code},
 		{name: "策略提示帧", request: plain, finish: &Event{Kind: EventFinish, FinishReason: "max_tokens", ProviderReason: ProviderReasonPolicyFrame}, output: code},
-		{name: "输入被拦截", request: plain, finish: &Event{Kind: EventFinish, FinishReason: "prompt_other", PromptBlocked: true}, output: code},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			hint, sign := toolHintFor(test.request, test.finish, test.output, test.reasoning, test.unwritten)
@@ -154,7 +153,7 @@ func TestToolHintFor(t *testing.T) {
 }
 
 // TestToolHintRescueRounds 救援轮的工具说明：这一轮表现出想调工具时，下一轮的系统指令末尾带说明原文（只在线格式里，请求的 System 不变），
-// 其他情形不加；MALFORMED_RESPONSE 之后的续写轮即使有迹象也不加、与普通续写轮逐字节相同；明确拦截不发下一轮；第一轮永远不加
+// 其他情形不加；MALFORMED_RESPONSE 之后的续写轮即使有迹象也不加、与普通续写轮逐字节相同；上游拦截之后续写，有迹象时照样加；第一轮永远不加
 func TestToolHintRescueRounds(t *testing.T) {
 	model, defaults := toolRescueModel()
 	stop := longStream(longTextFrame("写完了。", false), longFinishFrame(1, "", 10, 5, 15))
@@ -191,7 +190,7 @@ func TestToolHintRescueRounds(t *testing.T) {
 		// MALFORMED_RESPONSE 之后：这一轮有代码执行片段，续写轮仍不加任何说明
 		{name: "代码执行之后 malformed_response", first: longStream(written, codeFrame(), longFinishFrame(19, "", 10, 5, 15)), calls: 2,
 			system: markerSystem, recovery: "recovered:malformed_response"},
-		// 上游拦截改为也救：发下一轮，有代码执行迹象时加工具说明
+		// 上游拦截之后断点续写（判定表第 16 行），有代码执行迹象时加工具说明
 		{name: "代码执行之后 safety", first: longStream(written, codeFrame(), longFinishFrame(3, "", 10, 5, 15)), calls: 2,
 			system: hintedSystem(toolUnavailableHint), recovery: "recovered:safety;hint", info: "原因=上一次 代码执行片段"},
 		{name: "代码执行之后 language", first: longStream(written, codeFrame(), namedFinishFrame("LANGUAGE")), calls: 2,

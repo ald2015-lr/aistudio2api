@@ -839,7 +839,7 @@ func anthropicToolChoice(raw json.RawMessage) (aistudio.ToolConfig, error) {
 }
 
 func buildAnthropicResponse(id string, model string, result generationResult, searchKey string, media mediaOutput) map[string]any {
-	stopReason, stopSequence := anthropicStop(result.finishReason, result.promptBlocked, len(result.toolCalls) > 0, result.stopSequence)
+	stopReason, stopSequence := anthropicStop(result.finishReason, len(result.toolCalls) > 0, result.stopSequence)
 	searchBlocks, searchCount := anthropicSearchBlocks(result.events, searchKey)
 	if searchCount > 0 {
 		result.citations = nil
@@ -991,7 +991,7 @@ func anthropicBlocks(result generationResult, media mediaOutput) []anthropicCont
 	return blocks
 }
 
-func anthropicStop(reason string, promptBlocked, hasTools bool, stopSequence string) (string, *string) {
+func anthropicStop(reason string, hasTools bool, stopSequence string) (string, *string) {
 	normalized := strings.ToLower(strings.TrimSpace(reason))
 	switch normalized {
 	case "max_tokens", "max_output_tokens", "length", "continuation":
@@ -1004,7 +1004,7 @@ func anthropicStop(reason string, promptBlocked, hasTools bool, stopSequence str
 	case "pause_turn":
 		return "pause_turn", nil
 	default:
-		if finishFiltered(reason, promptBlocked) {
+		if finishFiltered(reason) {
 			return "refusal", nil
 		}
 		if hasTools {
@@ -1327,7 +1327,7 @@ func (writer *anthropicStreamWriter) finish(result generationResult) error {
 	if searchCount > 0 {
 		usage["server_tool_use"] = map[string]int{"web_search_requests": searchCount, "web_fetch_requests": 0}
 	}
-	stopReason, stopSequence := anthropicStop(result.finishReason, result.promptBlocked, len(result.toolCalls) > 0, result.stopSequence)
+	stopReason, stopSequence := anthropicStop(result.finishReason, len(result.toolCalls) > 0, result.stopSequence)
 	delta := map[string]any{
 		"stop_reason": stopReason, "stop_sequence": stopSequence,
 	}

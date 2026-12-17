@@ -755,7 +755,7 @@ func roundEndOf(progress []ContinuationProgress, round int) ContinuationProgress
 // TestMarkerCheckRound 标记核对轮（判定表第 1、2 行，3.5.3、3.8.3）：完成帧 stop、有正文、缺标记 → 发核对轮（一律补用户消息 MarkerCheckPrompt，
 // 模型轮是已写正文，思考降到最低，输出上限为剩余额度），占救援轮数，触发码 marker，方式"标记核对"。只回标记 → 按 stop 结束、不追加内容、
 // recovered，不算无进展（只回标记之后断流或以 other 结束同样算通过）；回了正文 → 接上并删标记；仍缺 → 按 stop 结束、写明"核对后仍缺标记"；
-// 核对轮写了正文后断流 → 按判定表断点续写；核对轮被拦截 → 如实返回
+// 核对轮写了正文后断流、核对轮的请求被拦截 → 按判定表断点续写
 func TestMarkerCheckRound(t *testing.T) {
 	model, defaults := rescueModel()
 	written := longStream(longTextFrame("完整的回答。", false), longFinishFrame(1, "", 10, 5, 15))
@@ -789,10 +789,12 @@ func TestMarkerCheckRound(t *testing.T) {
 		{name: "核对轮写了正文后断流", streams: []string{written, longStream(longTextFrame("还有", false)),
 			longStream(longTextFrame("一段。", false), markerFrame, longFinishFrame(1, "", 10, 5, 15))},
 			calls: 3, text: "完整的回答。还有一段。", finish: "stop", recovery: "recovered:marker,interrupted", result: "recovered"},
-		// 上游拦截改为也救：核对轮被拦截时断点续写，但无进展的护栏拦下（prompt feedback 没有正文）
-		{name: "核对轮被拦截", streams: []string{written, longStream(`[null,[2]]`)},
-			calls: 2, text: "完整的回答。", finish: "max_tokens", recovery: "partial:marker,prompt_other", result: "partial",
-			stop: "无进展（救援轮没有新的正文）"},
+		// 核对轮的请求被拦截（判定表第 17 行）：断点续写（这一轮没有新正文不算无进展）；重发再被同一原因拦截就停（同因重复）
+		{name: "核对轮被拦截", streams: []string{written, longStream(`[null,[2]]`), longStream(`[null,[2]]`)},
+			calls: 3, text: "完整的回答。", finish: "max_tokens", recovery: "partial:marker,prompt_other,prompt_other;same_cause", result: "partial",
+			stop: "同因重复：prompt_other 连续 2 次"},
+		{name: "核对轮被拦截后重发救回", streams: []string{written, longStream(`[null,[2]]`), longStream(longTextFrame("还有一段。", false), markerFrame, longFinishFrame(1, "", 10, 5, 15))},
+			calls: 3, text: "完整的回答。还有一段。", finish: "stop", recovery: "recovered:marker,prompt_other", result: "recovered"},
 		{name: "核对轮以 safety 结束", streams: []string{written, longStream(longTextFrame("还有", false), longFinishFrame(3, "", 10, 5, 15)),
 			longStream(longTextFrame("一段。", false), longFinishFrame(1, "", 10, 5, 15))},
 			calls: 3, text: "完整的回答。还有一段。", finish: "stop", recovery: "recovered:marker,safety", result: "recovered",
@@ -825,11 +827,10 @@ func TestMarkerCheckRound(t *testing.T) {
 				*check.Config.MaxOutputTokens != 8192-5 || wireSystem(calls[1]) != markerSystem || !check.endMarker {
 				t.Fatalf("核对轮的请求 = %+v（系统指令 %s）", check, wireSystem(calls[1]))
 			}
-			// 轮末进度的"方式"为下一步的方式：第 1 轮结束时为标记核对；核对轮就是最后一轮时它结束的那一行同样是标记核对
-			// 例外：核对轮被拦截后救不回（result=partial）时，第 2 轮由无进展护栏终止，模式为模拟续写
+			// 轮末进度的“方式”为下一步的方式：第 1 轮结束时为标记核对；核对轮就是最后一轮时它结束的那一行同样是标记核对
 			first := roundEndOf(progress, 1)
 			if !first.Next || first.Mode != ContinuationRescueMarker || first.Prefill != ContinuationPrefillPrompt || first.Trigger != "marker" ||
-				test.calls == 2 && test.result != "partial" && roundEndOf(progress, 2).Mode != ContinuationRescueMarker {
+				test.calls == 2 && roundEndOf(progress, 2).Mode != ContinuationRescueMarker {
 				t.Fatalf("进度 = %+v", roundEnds(progress))
 			}
 			if lines := infos.matching("结束标记"); len(lines) != 1 || !strings.HasPrefix(lines[0], "抗截断 | 已加结束标记 [[END]]") {
@@ -844,7 +845,7 @@ func TestMarkerCheckRound(t *testing.T) {
 	}
 }
 
-// TestMarkerCheckSkipped 不核对的情形：以函数调用结尾（不要求标记）；明确拦截、读不出的结束原因、策略提示帧嫌疑（安全必测第 3 条：之后跟缺标记的 stop
+// TestMarkerCheckSkipped 不核对的情形：以函数调用结尾（不要求标记）；读不出的结束原因、策略提示帧嫌疑（安全必测第 3 条：之后跟缺标记的 stop
 // 也不核对，之后跟结尾带标记的 stop 也按第 21 行结束、不按 stop）；本请求出现过 MALFORMED_RESPONSE（交出后续写过、交出前因它重新生成过）；完成帧之后流尾报错；与延长轮组合时只看最后一轮的结尾
 func TestMarkerCheckSkipped(t *testing.T) {
 	model, defaults := toolRescueModel()
