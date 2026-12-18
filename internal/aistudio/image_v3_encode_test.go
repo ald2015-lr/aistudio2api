@@ -484,3 +484,135 @@ func nb3GenerateRoot(t *testing.T, body string) ([]any, []any) {
 	generation, _ := root[3].([]any)
 	return root, generation
 }
+
+// TestPrepareImageConfigChatSizeAuto Chat 写的 image_size auto（ChatSizeAuto，协议层按合并目录判为 NB3 范围收下）：所选账户的目录行在 NB3 范围时
+// 保留（由编码层省略尺寸），不在范围时清掉并写一行说明；Chat 写的（FromChat）清完四项都空时整个去掉，Gemini 写的照旧保留非 nil 的空
+// ImageConfig；Gemini 写的 imageSize auto（没有 ChatSizeAuto）不看。原来的 ImageConfig 不被改动
+func TestPrepareImageConfigChatSizeAuto(t *testing.T) {
+	catalog := nb3Catalog(t, nb3TestRow(),
+		nb3Row("nb3-no-background", []int{21, 47, 49}, func(row []any) { row[90] = 2 }),
+		nb3OldImageRow("golden-banana", nil),
+	)
+	chatAuto := func(aspect string) *ImageConfig {
+		return &ImageConfig{AspectRatio: aspect, ImageSize: "auto", ChatSizeAuto: true, FromChat: true}
+	}
+	outOfScope := imageOptionOutOfScopeNote
+	for _, test := range []struct {
+		name   string
+		model  string
+		build  bool
+		config *ImageConfig
+		want   *ImageConfig // 整理后的 ImageConfig；nil 表示保持原指针
+		gone   bool         // 整理后整个去掉
+		notes  []string
+	}{
+		{"NB3 账户保留 auto", nb3TestID, false, chatAuto(""), nil, false, nil},
+		{"NB3 账户经 Build 保留 auto", nb3TestID, true, chatAuto("16:9"), nil, false, nil},
+		{"不在范围的账户只有 auto", "golden-banana", false, chatAuto(""), nil, true, []string{imageChatSizeAutoNote}},
+		{"不在范围的账户经 Build 只有 auto", "golden-banana", true, chatAuto(""), nil, true, []string{imageChatSizeAutoNote}},
+		{"不在范围的账户保留宽高比", "golden-banana", false, chatAuto("16:9"), &ImageConfig{AspectRatio: "16:9", FromChat: true}, false,
+			[]string{imageChatSizeAutoNote}},
+		{"不在范围的账户 auto 加背景与任务", "golden-banana", false,
+			&ImageConfig{ImageSize: "AUTO", Background: "transparent", Task: "upscale", ChatSizeAuto: true, FromChat: true}, nil, true,
+			[]string{imageChatSizeAutoNote, imageBackgroundUnsupportedNote, outOfScope("task")}},
+		{"不在范围的账户经 Build 的 auto 加背景", "golden-banana", true,
+			&ImageConfig{AspectRatio: "1:1", ImageSize: "auto", Background: "opaque", ChatSizeAuto: true, FromChat: true},
+			&ImageConfig{AspectRatio: "1:1", FromChat: true}, false, []string{imageChatSizeAutoNote, imageOptionsBuildNote}},
+		// Gemini 写的 auto 不看：旧编码器照旧发 [null,"auto"]
+		{"Gemini 的 auto", "golden-banana", false, &ImageConfig{ImageSize: "auto"}, nil, false, nil},
+		{"Gemini 的 auto 与任务", "golden-banana", false, &ImageConfig{ImageSize: "auto", Task: "upscale"}, &ImageConfig{ImageSize: "auto"}, false,
+			[]string{outOfScope("task")}},
+		// Chat 写的只有背景、账户没有码 102：清空后整个去掉；Gemini 写的照旧留下空的 ImageConfig
+		{"Chat 只有背景、账户没有码 102", "nb3-no-background", false, &ImageConfig{Background: "transparent", FromChat: true}, nil, true,
+			[]string{imageBackgroundUnsupportedNote}},
+		{"Gemini 只有背景、账户没有码 102", "nb3-no-background", false, &ImageConfig{Background: "transparent"}, &ImageConfig{}, false,
+			[]string{imageBackgroundUnsupportedNote}},
+		{"Chat 只有任务、经 Build", nb3TestID, true, &ImageConfig{Task: "svg_layering", FromChat: true}, nil, true, []string{imageOptionsBuildNote}},
+		{"Chat 的尺寸与任务、经 Build", nb3TestID, true, &ImageConfig{ImageSize: "4K", Task: "svg_layering", FromChat: true},
+			&ImageConfig{ImageSize: "4K", FromChat: true}, false, []string{imageOptionsBuildNote}},
+		{"Chat 写的 4K 不受影响", "golden-banana", false, &ImageConfig{ImageSize: "4K", FromChat: true}, nil, false, nil},
+	} {
+		original := test.config
+		snapshot := *original
+		request := GenerateRequest{Model: test.model, Config: GenerationConfig{ImageConfig: original}}
+		notes := prepareImageConfigForAccount(&request, catalog.entries[test.model], test.build)
+		if !slices.Equal(notes, test.notes) {
+			t.Fatalf("%s：说明 %q，期望 %q", test.name, notes, test.notes)
+		}
+		if *original != snapshot {
+			t.Fatalf("%s：不应改动原来的 ImageConfig：%+v", test.name, *original)
+		}
+		switch {
+		case test.gone:
+			if request.Config.ImageConfig != nil {
+				t.Fatalf("%s：清空后应整个去掉：%+v", test.name, *request.Config.ImageConfig)
+			}
+		case test.want == nil && request.Config.ImageConfig != original:
+			t.Fatalf("%s：没有要丢的项时应保持原指针", test.name)
+		case test.want != nil && (request.Config.ImageConfig == original || request.Config.ImageConfig == nil || *request.Config.ImageConfig != *test.want):
+			t.Fatalf("%s：整理后 = %+v，期望 %+v（新的非 nil 指针）", test.name, request.Config.ImageConfig, *test.want)
+		}
+	}
+}
+
+// TestGenerateChatSizeAuto 经 Client.Generate 发送：Chat 写的 image_size auto 落到不在 NB3 范围的账户时，请求体与没写 image_config 时逐字节相同
+// （旧编码器默认 [null,"1K"]），写一行说明；落到 NB3 账户时不带第 27 项、不写说明；Gemini 写的 auto（没有 ChatSizeAuto）落到不在范围的账户
+// 照旧 [null,"auto"]、不写说明；Chat 写的宽高比加 auto 落到不在范围的账户时只发宽高比。客户端的 ImageConfig 发送后不变
+func TestGenerateChatSizeAuto(t *testing.T) {
+	stream := "[[" + `[[[[[[null,"好的"]],"model"]]]]` + "," + `[[[null,1]],null,[10,5,15]]` + "]]"
+	catalog := nb3Catalog(t, nb3TestRow(), nb3OldImageRow("golden-banana", nil))
+	send := func(model string, config *ImageConfig) (string, []string) {
+		t.Helper()
+		upstream := &regenUpstream{responses: []func() (*RPCResponse, error){streamResponse(stream)}}
+		client := regenClient(t, "test", upstream)
+		client.catalogs["alice@example.com"] = catalog
+		notes := &noteRecorder{}
+		request := regenRequest(model)
+		request.Config.ImageConfig = config
+		var snapshot ImageConfig
+		if config != nil {
+			snapshot = *config
+		}
+		events, err := client.Generate(notes.context(context.Background()), request)
+		if err != nil {
+			t.Fatalf("%s：%v", model, err)
+		}
+		if got := collectEvents(t, events); joinedText(got) != "好的" {
+			t.Fatalf("%s：事件 %+v", model, got)
+		}
+		if config != nil && *config != snapshot {
+			t.Fatalf("%s：客户端的 ImageConfig 被改动：%+v", model, *config)
+		}
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		return upstream.bodies[0], notes.notes
+	}
+	chatAuto := func(aspect string) *ImageConfig {
+		return &ImageConfig{AspectRatio: aspect, ImageSize: "auto", ChatSizeAuto: true, FromChat: true}
+	}
+
+	// 不在范围的账户：与没写 image_config 时逐字节相同
+	plain, plainNotes := send("golden-banana", nil)
+	if _, generation := nb3GenerateRoot(t, plain); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "1K"}) || len(plainNotes) != 0 {
+		t.Fatalf("没写 image_config：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), plainNotes)
+	}
+	body, notes := send("golden-banana", chatAuto(""))
+	if body != plain || !slices.Equal(notes, []string{imageChatSizeAutoNote}) {
+		t.Fatalf("Chat 的 auto 落到不在范围的账户：请求体\n%s\n没写时\n%s\n说明 %q", body, plain, notes)
+	}
+	body, notes = send("golden-banana", chatAuto("16:9"))
+	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{"16:9"}) ||
+		!slices.Equal(notes, []string{imageChatSizeAutoNote}) {
+		t.Fatalf("Chat 的宽高比加 auto：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), notes)
+	}
+	// Gemini 写的 auto：照旧原样发送
+	body, notes = send("golden-banana", &ImageConfig{ImageSize: "auto"})
+	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "auto"}) || len(notes) != 0 {
+		t.Fatalf("Gemini 的 auto：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), notes)
+	}
+	// NB3 账户：不带第 27 项
+	body, notes = send(nb3TestID, chatAuto(""))
+	if _, generation := nb3GenerateRoot(t, body); len(generation) > 26 && generation[26] != nil || len(notes) != 0 {
+		t.Fatalf("NB3 的 auto：GenerationConfig = %v，说明 %q", generation, notes)
+	}
+}

@@ -35,6 +35,9 @@ type chatRequest struct {
 	WebSearchOptions    json.RawMessage   `json:"web_search_options"`
 	// VideoConfig 为 Omni 视频设置扩展字段（OpenAI SDK 的 extra_body 会合并到顶层），见 omni_video.go
 	VideoConfig *videoConfigRequest `json:"video_config"`
+	// ImageConfig 为图片设置扩展字段（OpenAI SDK 的 extra_body 会合并到顶层），见 image_options.go：按原文收下（类型不对的值对文字模型等
+	// 不报错），模型名解析之后按合并目录决定是否生效
+	ImageConfig json.RawMessage `json:"image_config"`
 	// Functions、FunctionCall 为旧版的函数声明与调用要求（functions、function_call）：协议层不映射，只用来把映射结果标成“客户端声明过工具”
 	// （Tools.Dropped，自动打开内置工具据此不动手，docs/auto-tools.md 3.1）：functions 为非空数组或 function_call 为非 null 的任何值（含 "none"）即算
 	Functions    json.RawMessage `json:"functions,omitempty"`
@@ -186,6 +189,12 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	convertSVGHistory(&generateRequest)
 	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest)
 	if err != nil {
+		writeOpenAIInvalid(w, err)
+		return
+	}
+	// 顶层 image_config 在模型名解析之后按合并目录决定（见 applyChatImageConfig）：不是图片模型时丢掉（发出的请求与没写时相同），不在 NB3 范围的
+	// 图片模型只取宽高比与分辨率，NB3 范围全部校验（写错时 400）
+	if err := s.applyImageOptions(r.Context(), &generateRequest, imageRequestOptions{field: chatImageConfigField, chat: request.ImageConfig}); err != nil {
 		writeOpenAIInvalid(w, err)
 		return
 	}

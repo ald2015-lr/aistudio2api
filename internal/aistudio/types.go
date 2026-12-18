@@ -222,6 +222,12 @@ type ImageConfig struct {
 	ImageSize   string `json:"image_size,omitempty"`
 	Background  string `json:"background,omitempty"`
 	Task        string `json:"task,omitempty"`
+	// FromChat 表示由 OpenAI Chat 顶层 image_config 写入：发送前按所选账户清掉不发送的项后都空了时整个去掉（与 Chat 没写 image_config 时
+	// 相同）；Gemini 写的空 imageConfig 照旧保留非 nil。不进序列化，请求日志参数与排查记录与原先相同
+	FromChat bool `json:"-"`
+	// ChatSizeAuto 表示 Chat 的 image_config.image_size 为 auto（协议层只对合并目录判为 NB3 范围的模型这样收下）：所选账户的目录行不在
+	// NB3 范围时不发送（按没写处理，见 prepareImageConfigForAccount）；Gemini 写的 imageSize auto 照旧原样交给编码层。不进序列化
+	ChatSizeAuto bool `json:"-"`
 }
 
 // VideoConfig 表示 Omni 视频输出设置，对应官网 Run settings 的 Aspect ratio、Video duration、Resolution、Frame rate 与 Video task；

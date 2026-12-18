@@ -2178,6 +2178,25 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 
 系统提示：`OMNI_IGNORE_SYSTEM_PROMPT=true`（默认，热更新）时，发给能输出视频的 Omni 模型（同上，含带后缀的名称与目录别名）的请求去掉客户端的系统提示，不发给上游：OpenAI Chat 的 `system`、`developer` 消息，Responses 的 `instructions` 与 `input` 里的 `system`、`developer` 消息（含 `previous_response_id` 续接带上的系统指令），Anthropic 的顶层 `system` 与 `messages` 里的 `system` 角色消息（转成的 `<system-reminder>` 用户消息整轮去掉），Gemini 的 `systemInstruction`（`system_instruction`）与 `contents` 里 role 为 `system`、`developer` 的消息（开头的已并入系统指令，中途转成的 `<system-reminder>` 用户消息整轮去掉），Interactions 的 `system_instruction`。去掉发生在恢复回传的媒体链接与整理分轮之前（去掉后的请求与不带系统提示时完全相同，例如末尾的 `system` 角色消息去掉后，最后一条用户消息才是“这一轮”），其余消息原样；请求除系统提示外没有任何对话消息时保留（生成服务按用户消息发送），Anthropic 请求除顶层 `system` 外只有 `system` 角色消息时只去掉顶层 `system`，这些消息照常按用户消息发送。Gemini `countTokens` 与 Anthropic `count_tokens` 按同一规则计数。协议层按别名目录没有认出 Omni（启动期间别名目录取不到、别名目录缓存还没刷新，例如新加入的账户是唯一带 Omni 的账户）时只做标记（`GenerateRequest.IgnoreOmniSystemPrompt`），生成服务按所选账户的目录判定为 Omni 时在发送前按同一规则去掉。Omni 请求的工具（含 `tool_choice`）在选号前已整个去掉（见上文），不会追加工具要求。说明写进该请求的管理日志（见 [logging.md](logging.md)）。Chatbox 等客户端自动加的 “You are a helpful assistant.” 会让 Omni 只回文字、说无法生成视频，因此默认开启；`false` 时与原先完全一致。
 
+### 图片设置（NB3）
+
+图片模型（能力码 21、没有视频码 20）的宽高比、分辨率，以及 Nano Banana 3 一代（NB3 范围，判定见 [ListModels](#listmodels)）才有的背景与任务，在两种格式里的写法：
+
+| 协议 | 写法 |
+| --- | --- |
+| Gemini GenerateContent | `generationConfig.imageConfig:{aspectRatio,imageSize,background,task}`；`generationConfig.responseFormat`（单个对象或数组）的 `image:{aspectRatio,imageSize,background}`；整个 `generation_config` 用 snake_case 时同样接受。规则见 [Gemini GenerateContent](#gemini-generatecontent) 的 image 一行与 NB3 背景与任务一段 |
+| OpenAI Chat Completions | 顶层 `image_config:{aspect_ratio,image_size,background,task}`（本服务的扩展字段，OpenAI SDK 的 `extra_body` 会合并到顶层）；`output_format`、`output_compression` 暂不支持（请求日志写一行说明，按模型输出的格式原样返回） |
+
+Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录（各账户目录合并的结果；模型名按目录 ID 及后缀、`long-`/`full-` 前缀的写法解析，解析不到时再按目录别名查，与 Gemini 相同）分三种处理：
+
+| 模型 | 处理 |
+| --- | --- |
+| 不是图片模型（文本、语音、Omni、Veo、带视频码 20 的模型；合并目录里查不到或目录取不到时同样） | 不解析、不报错（写错与类型不对也一样），整个丢掉：发出的请求与没写 `image_config` 时逐字节相同，自动打开内置工具、包裹、续写计划、额度用完改用与随机后缀照旧（图片设置会关掉这些，所以在协议层丢掉）；请求日志写一行说明 |
+| 不在 NB3 范围的图片模型 | 只取 `aspect_ratio`、`image_size`（不是字符串或为空串时不取，`image_size` 为 `auto` 时按没写；`image_config` 不是对象时什么也不取），不报错；`background`、`task` 不发送，写了值时请求日志写一行说明。例如 `{aspect_ratio:"16:9",background:"transparent"}` 的 GenerationConfig field 27 为 `["16:9"]`（与 Gemini 只写宽高比时相同）。取到了宽高比或分辨率时按图片请求处理，与 Gemini 写了 `imageConfig` 时相同：不加零宽随机后缀、不按 `MIN_OUTPUT_TOKENS` 提高最大输出、额度用完不按 `MODEL_FALLBACKS` 改用（名字不含 `image` 的旧图片模型不写 `image_config` 时照旧） |
+| NB3 范围 | 全部校验：`image_config` 不是对象时 400 `image_config must be an object`；宽高比、分辨率不是字符串时 400 `image_config.aspect_ratio must be a string`、`image_config.image_size must be a string`；`background` 取 `auto`、`opaque`、`transparent`，`task` 取 `upscale`、`svg_layering`（写法同 Gemini：不分大小写，背景可带 `BACKGROUND_` 前缀，`BACKGROUND_UNSPECIFIED`、`TASK_UNSPECIFIED`、空串与 `null` 按没写），写错时 400 `image_config.background must be auto, opaque or transparent`、`image_config.task must be upscale or svg_layering`（文案不带客户端写的值）。都没写时与没写 `image_config` 相同（默认分辨率由所选账户目录给出，NB3 为 `2K`） |
+
+`image_size` 去掉首尾空白，`512`、`1k`、`2k`、`4k`、`8k` 不分大小写换成 `512`、`1K`、`2K`、`4K`、`8K`，其他写法（如 `768x512`）原样发送，是否接受由上游决定（与 Gemini 的 `imageSize` 相同）；`aspect_ratio` 去掉首尾空白后原样发送。NB3 的 `image_size:"auto"` 不发尺寸、由模型决定（只写了 `auto` 时不发 field 27）；合并目录判为 NB3 而这次所选账户的目录行不在 NB3 范围时，`auto` 不发送（按没写处理，例如旧编码器默认 `[null,"1K"]`），请求日志写一行说明（Gemini 写的 `imageSize:"auto"` 不受这条影响，照旧原样交给编码层）。背景与任务发送前同样按所选账户的目录行与通道再定（Build 不带、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务，见 Gemini 一节）；Chat 写的各项都被清掉时与没写 `image_config` 相同。例如 NB3（账户有码 102）收到 `image_config:{aspect_ratio:"16:9",image_size:"4k",background:"transparent"}` 时 field 27 为 `["16:9","4K",2]`，`{task:"svg_layering"}` 为 `[null,"2K",null,2]`，回复里是 SVG 与 PNG 预览两张 Markdown 图片。流式与非流式相同；错误在选号前返回（OpenAI 格式，`invalid_request_error`）。Anthropic Messages、Responses 等其他格式没有这个字段（写了照旧忽略）。中转（new-api 等）可能不转发顶层扩展字段，这时需直连。
+
 ### OpenAI Chat Completions
 
 `POST /v1/chat/completions` 请求字段：
@@ -2204,6 +2223,7 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 | `reasoning.effort` | nested thinking effort；与顶层字段映射到同一配置 |
 | `seed` | 64 位整数 |
 | `video_config` | Omni 视频设置扩展字段，见 [Omni 视频设置与模型名后缀](#omni-视频设置与模型名后缀) |
+| `image_config` | 图片设置扩展字段 `{aspect_ratio,image_size,background,task}`，宽高比与分辨率对图片模型生效，背景与任务只对 NB3 范围；不是图片模型时丢掉，见 [图片设置（NB3）](#图片设置nb3) |
 
 message 字段为 `role`、`content`、可选 `name`、`tool_call_id`、`tool_calls`。assistant tool call：
 

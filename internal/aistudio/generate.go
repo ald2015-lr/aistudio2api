@@ -796,7 +796,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	for _, note := range nb3Notes(request, entry) {
 		ReportRequestNote(ctx, note)
 	}
-	// 图片背景与任务按所选账户的目录与通道决定发不发（Build 不带、账户没有码 102 不带背景、账户不在 NB3 范围不带任务），丢掉的写进管理日志
+	// 图片背景与任务按所选账户的目录与通道决定发不发（Build 不带、账户没有码 102 不带背景、账户不在 NB3 范围不带任务；Chat 的 image_size auto
+	// 账户不在 NB3 范围时不发），丢掉的写进管理日志
 	for _, note := range prepareImageConfigForAccount(&request, entry, build) {
 		ReportRequestNote(ctx, note)
 	}

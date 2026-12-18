@@ -74,6 +74,9 @@ const (
 	imageOptionsBuildNote = "Build 通道不带图片背景与任务（与原项目相同），background、task 未发送"
 	// imageBackgroundUnsupportedNote：所选账户的目录行没有能力码 102（不能指定背景）
 	imageBackgroundUnsupportedNote = "所选账户的模型目录没有背景选项（能力码 102），background 未发送"
+	// imageChatSizeAutoNote：Chat 的 image_config.image_size 为 auto（协议层按合并目录判为 NB3 范围收下），所选账户的目录行却不在 NB3 范围：
+	// 不把 auto 字样发给不认它的模型，按没写尺寸处理
+	imageChatSizeAutoNote = "所选账户的模型目录不在 Nano Banana 3 范围，image_size auto 未发送（按没写处理）"
 )
 
 // imageOptionOutOfScopeNote 为所选账户的目录行不在 NB3 范围时丢掉 field（task；不是图片模型却带码 102 时的 background）的说明
@@ -81,25 +84,38 @@ func imageOptionOutOfScopeNote(field string) string {
 	return fmt.Sprintf("所选账户的模型目录不在 Nano Banana 3 范围，%s 未发送", field)
 }
 
-// prepareImageConfigForAccount 按所选账户的目录行与通道整理图片背景与任务（协议层按各账户合并后的目录收下，这里按这次选中的账户再定），返回丢掉时
-// 要写进管理日志的说明（Client.Generate 在选中账户、确定通道之后逐条报告，换号时各记各的）：
-//   - Build 通道两项都不带（Gemini API 的 imageConfig 只写宽高比与尺寸，与原项目相同）；
+// prepareImageConfigForAccount 按所选账户的目录行与通道整理图片背景、任务与 Chat 的 image_size auto（协议层按各账户合并后的目录收下，这里按
+// 这次选中的账户再定），返回丢掉时要写进管理日志的说明（Client.Generate 在选中账户、确定通道之后逐条报告，换号时各记各的）：
+//   - Chat 写的 image_size auto（ChatSizeAuto）只在账户目录行属于 NB3 范围时保留（由编码层省略尺寸），否则按没写尺寸处理；Gemini 写的
+//     imageSize auto 不看（照旧原样交给编码层）；
+//   - Build 通道背景与任务都不带（Gemini API 的 imageConfig 只写宽高比与尺寸，与原项目相同）；
 //   - 背景只在账户目录行属于 NB3 范围且有能力码 102 时保留；
 //   - 任务只在账户目录行属于 NB3 范围时保留。
 //
-// 要改时先复制 ImageConfig 再改（指针在换号的各次尝试之间共用，下一个账户要看到客户端原来的要求）；清空后四项都为空时照旧保留非 nil 的
-// 空 ImageConfig（与 Gemini 写了空 imageConfig 时相同，编码结果只看宽高比与尺寸）。没有背景与任务时原样返回、没有说明
+// 要改时先复制 ImageConfig 再改（指针在换号的各次尝试之间共用，下一个账户要看到客户端原来的要求）；清空后四项都为空时：Chat 写的（FromChat）
+// 整个去掉（与 Chat 没写 image_config 时相同，自动工具等按没有图片设置判断），其余照旧保留非 nil 的空 ImageConfig（与 Gemini 写了空
+// imageConfig 时相同，编码结果只看宽高比与尺寸）。没有要丢的项时原样返回、没有说明
 func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, build bool) []string {
 	config := request.Config.ImageConfig
-	if config == nil || config.Background == "" && config.Task == "" {
+	if config == nil {
 		return nil
 	}
 	defaults := entry.defaults
+	dropAuto := config.ChatSizeAuto && !defaults.ImageV3
+	if config.Background == "" && config.Task == "" && !dropAuto {
+		return nil
+	}
 	copied := *config
 	var notes []string
+	if dropAuto {
+		copied.ImageSize, copied.ChatSizeAuto = "", false
+		notes = append(notes, imageChatSizeAutoNote)
+	}
 	if build {
-		copied.Background, copied.Task = "", ""
-		notes = append(notes, imageOptionsBuildNote)
+		if copied.Background != "" || copied.Task != "" {
+			copied.Background, copied.Task = "", ""
+			notes = append(notes, imageOptionsBuildNote)
+		}
 	} else {
 		if copied.Background != "" && !(defaults.ImageV3 && defaults.ImageBackground) {
 			copied.Background = ""
@@ -115,7 +131,13 @@ func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, bu
 			notes = append(notes, imageOptionOutOfScopeNote("task"))
 		}
 	}
-	if len(notes) > 0 {
+	if len(notes) == 0 {
+		return nil
+	}
+	if copied.FromChat && copied.AspectRatio == "" && copied.ImageSize == "" && copied.Background == "" && copied.Task == "" {
+		// Chat 写的都清掉了：与没写 image_config 时相同
+		request.Config.ImageConfig = nil
+	} else {
 		request.Config.ImageConfig = &copied
 	}
 	return notes
