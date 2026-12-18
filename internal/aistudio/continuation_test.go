@@ -454,7 +454,7 @@ func TestOfficialContinuationRounds(t *testing.T) {
 
 // TestOfficialContinuationStops 官网续写到客户端给出的总上限（40000）时第二轮按 max_tokens 照常结束；终止原因 22 没有续写 token 时
 // 不报错，按 max_tokens 结束；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）。
-// 中途断流后切模拟（第 6 步）：救援轮的输出上限仍受“总上限 − 已输出”约束（不超过目录单轮上限）；剩余输出额度不足 1024 时不发救援轮，体面结束
+// 中途断流后切模拟（第 6 步）：救援轮的输出上限仍受“总上限 − 已输出”约束（不超过目录单轮上限）；剩余输出额度不足 256 时不发救援轮，体面结束
 // （recovery 带 official_break）；结构化输出时不改用模拟续写，保留已写内容按 max_tokens 结束
 func TestOfficialContinuationStops(t *testing.T) {
 	model, defaults := longArgonModel()
@@ -507,11 +507,11 @@ func TestOfficialContinuationStops(t *testing.T) {
 		t.Fatalf("中途断流的每轮进度 = %+v", ends)
 	}
 
-	// 剩余输出额度不足 1024（33500 − 32768 − 300）：不发救援轮，保留已写内容按 max_tokens 结束
+	// 剩余输出额度不足 256（33500 − 32768 − 600）：不发救援轮，保留已写内容按 max_tokens 结束
 	tight := int64(33500)
 	upstream = &longUpstream{streams: []string{
 		longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
-		longStream(officialMidFrame("中", "", 10, 300)),
+		longStream(officialMidFrame("中", "", 10, 600)),
 		longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	tightRequest := longRequest(model.ID, true)
@@ -521,7 +521,7 @@ func TestOfficialContinuationStops(t *testing.T) {
 		finish.ProviderReason != ProviderReasonInterrupted {
 		t.Fatalf("额度不足：调用=%d 结束=%+v", len(calls), finish)
 	}
-	if result := rescueResult(progress); result.Recovery != "partial:extend,interrupted;official_break" || !strings.Contains(result.Stop, "剩余输出额度不足 1024") {
+	if result := rescueResult(progress); result.Recovery != "partial:extend,interrupted;official_break" || !strings.Contains(result.Stop, "剩余输出额度不足 256") {
 		t.Fatalf("额度不足：结果 = %+v", result)
 	}
 
@@ -726,7 +726,7 @@ func TestLongOutputRoundFailure(t *testing.T) {
 	if _, err := client.Generate(context.Background(), request); !errors.Is(err, unavailable) {
 		t.Fatalf("第一轮发送失败应原样返回错误，得到 %v", err)
 	}
-	// 第一轮已交出正文后中断：抗截断按断点续写（这里剩余输出额度不足 1024，不发救援轮），不报错，保留已写内容按 max_tokens 结束
+	// 第一轮已交出正文后中断：抗截断按断点续写（这里救援轮救不回），不报错，保留已写内容按 max_tokens 结束
 	upstream = &longUpstream{streams: []string{`[[` + longTextFrame("第一轮", false)}}
 	events := runLongEvents(t, longClient(t, upstream, model, defaults), context.Background(), request, nil)
 	summary = summarizeLong(events)

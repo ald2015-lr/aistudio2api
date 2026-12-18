@@ -43,7 +43,7 @@ func (service failureErrorService) Generate(ctx context.Context, request aistudi
 }
 
 // TestFullOutputProtocolsEndToEnd 五种入口 × 流式与非流式的 full- 请求：第一轮断流、救援轮写完时客户端收到合并后的全文、只有一个正常结束与
-// 一份用量；第一轮之后流尾 504 救不回时按“没写完”结束并带真实原因；Interactions 入口的流式请求退回边写边发（结果相同）。请求标志记 full、
+// 一份用量；第一轮之后流尾 4xx 救不回时按“没写完”结束并带真实原因；Interactions 入口的流式请求退回边写边发（结果相同）。请求标志记 full、
 // 不记 long；时间线写“已识别”
 func TestFullOutputProtocolsEndToEnd(t *testing.T) {
 	broken := `[[` + longTextOnlyFrame("第一轮写到一半，") + `]]`
@@ -61,7 +61,7 @@ func TestFullOutputProtocolsEndToEnd(t *testing.T) {
 		},
 		{
 			name:    "救不回",
-			streams: []string{`[[` + longTextOnlyFrame("第一轮写到一半，") + `],[4,"Deadline expired before operation could complete."]]`},
+			streams: []string{`[[` + longTextOnlyFrame("第一轮写到一半，") + `],[3,"Request contains an invalid argument."]]`},
 			text:    "第一轮写到一半，",
 			finish: map[string]string{"chat": `"finish_reason":"length"`, "anthropic": `"stop_reason":"max_tokens"`,
 				"responses": "incomplete/max_output_tokens", "gemini": `"finishReason":"MAX_TOKENS"`, "interactions": `"status":"incomplete"`},
@@ -115,13 +115,13 @@ func TestFullOutputProtocolsEndToEnd(t *testing.T) {
 	}
 }
 
-// TestFullOutputFailureErrorNotRetried 失败方式 error（内部参数）时，扣住期间已写出内容后流尾 504、403、429：响应头还没提交时回 502（固定英文
+// TestFullOutputFailureErrorNotRetried 失败方式 error（内部参数）时，扣住期间已写出内容后流尾 400、403、429：响应头还没提交时回 502（固定英文
 // 文案，流式请求同样还没提交响应头），本服务内不换号、不从头重来（两个账号可用，上游只收到 1 次请求）；“按配置返回错误”的失败行只写一行。
 // 账号状态只按流内错误的规则处理一次（与 long- 非流式相同）：4xx 证据一行（末尾“自动续写第 1 轮”），403 不冷却、不登记无权限账户，
 // 429 写一次不升档的冷却（“自动续写的后续轮次”），不按首事件错误再处理
 func TestFullOutputFailureErrorNotRetried(t *testing.T) {
 	for _, trailer := range []string{
-		`[4,"Deadline expired before operation could complete."]`, `[7,"The caller does not have permission"]`, `[8,"Resource has been exhausted (e.g. check quota)."]`,
+		`[3,"Request contains an invalid argument."]`, `[7,"The caller does not have permission"]`, `[8,"Resource has been exhausted (e.g. check quota)."]`,
 	} {
 		for _, endpoint := range fullProtocolEndpoints() {
 			if endpoint.name != "chat" && endpoint.name != "chat-stream" && endpoint.name != "anthropic" && endpoint.name != "gemini-stream" {
@@ -154,7 +154,7 @@ func TestFullOutputFailureErrorNotRetried(t *testing.T) {
 				}
 				evidence, cooled := 0, 0
 				switch trailer[:2] {
-				case "[7", "[8":
+				case "[3", "[7", "[8":
 					evidence = 1
 				}
 				if trailer[:2] == "[8" {

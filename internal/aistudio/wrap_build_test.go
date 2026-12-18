@@ -317,7 +317,7 @@ func TestWrapBuildParityGhost(t *testing.T) {
 }
 
 // TestWrapBuildParityJudge 判定矩阵 W2–W11 在三个通道上相同：W2（more=false 之后 stop、max_tokens、other、断流都按 stop）；W3 延长轮；W4 断流回执
-// 续接、504 不续写；W9 续写 1 轮、再出现按 malformed_response 结束；W10 续写；W11 续写轮只有思考时思考耗尽重发（回到上一批的回执、思考降到最低），
+// 续接、504 续写 1 轮；W9 续写 1 轮、再出现按 malformed_response 结束；W10 续写；W11 续写轮只有思考时思考耗尽重发（回到上一批的回执、思考降到最低），
 // 第一轮只有思考时走交出前的重新生成。续写轮都是回执续接（被切断的指令）
 func TestWrapBuildParityJudge(t *testing.T) {
 	stop := pFinish("STOP")
@@ -334,8 +334,8 @@ func TestWrapBuildParityJudge(t *testing.T) {
 			want: parityExpect{calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "extended:extend"}, check: cut},
 		{name: "W4 断流", rounds: []parityRound{{chunks: []parityChunk{pFinal("一。", true)}, end: "drop"}, done},
 			want: parityExpect{calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:interrupted"}, check: cut},
-		{name: "W4 504", noUnary: true, rounds: []parityRound{{chunks: []parityChunk{pFinal("一。", true)}, end: "trailer:4"}},
-			want: parityExpect{calls: 1, text: "一。", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:timeout"}},
+		{name: "W4 504", noUnary: true, rounds: []parityRound{{chunks: []parityChunk{pFinal("一。", true)}, end: "trailer:4"}, done},
+			want: parityExpect{calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:timeout"}, check: cut},
 		{name: "W9", rounds: []parityRound{{chunks: []parityChunk{pFinal("一。", true), pFinish("MALFORMED_RESPONSE")}}, done},
 			want: parityExpect{calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:malformed_response"}, check: cut},
 		{name: "W9 再出现", rounds: []parityRound{

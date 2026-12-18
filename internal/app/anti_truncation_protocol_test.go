@@ -13,7 +13,7 @@ import (
 )
 
 // 抗截断第 2 步（api）的端到端测试：真实的 Playground 解码与续写循环（假上游）经公开协议入口写出。五种入口 × 流式与非流式：
-// 第一轮断流、救援轮写完时客户端收到合并后的全文、只有一个正常结束与一份用量；第一轮之后流尾 504、救不回时按“没写完”结束并带真实原因
+// 第一轮断流、救援轮写完时客户端收到合并后的全文、只有一个正常结束与一份用量；第一轮之后流尾 4xx、救不回时按“没写完”结束并带真实原因
 // （provider_finish_reason=interrupted；Gemini 写 finishMessage，Interactions 为 incomplete）；救援轮的请求连续两次被 promptFeedback 拦截（拦截原因
 // other，同因重复就停）时同样按“没写完”结束，provider_finish_reason=interrupted，不把拦截原因写给客户端
 
@@ -202,7 +202,7 @@ func TestAntiTruncationProtocolsEndToEnd(t *testing.T) {
 		},
 		{
 			name:    "救不回",
-			streams: []string{`[[` + longTextOnlyFrame("第一轮写到一半，") + `],[4,"Deadline expired before operation could complete."]]`},
+			streams: []string{`[[` + longTextOnlyFrame("第一轮写到一半，") + `],[3,"Request contains an invalid argument."]]`},
 			text:    "第一轮写到一半，",
 			finish: map[string]string{"chat": `"finish_reason":"length"`, "anthropic": `"stop_reason":"max_tokens"`,
 				"responses": "incomplete/max_output_tokens", "gemini": `"finishReason":"MAX_TOKENS"`, "interactions": `"status":"incomplete"`},

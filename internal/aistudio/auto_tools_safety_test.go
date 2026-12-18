@@ -592,7 +592,7 @@ func TestAutoToolSafetyMustResumeFields(t *testing.T) {
 }
 
 // TestAutoToolSafetyMustErrorMode 安全必测第 10 条在三种设置下（非流式、按配置返回错误）：策略提示帧嫌疑仍是 200 + 已写内容（max_tokens + policy_frame）、
-// 上游拦截断点续写救回，都不返回错误、不换号；救不回（流尾 504）照原规则返回 *AntiTruncationFailedError（与 off 相同）。第二次 MALFORMED_RESPONSE 见
+// 上游拦截断点续写救回，都不返回错误、不换号；救不回（流尾 4xx）照原规则返回 *AntiTruncationFailedError（与 off 相同）。第二次 MALFORMED_RESPONSE 见
 // TestAutoToolSafetyMustMalformedResponse
 func TestAutoToolSafetyMustErrorMode(t *testing.T) {
 	request := autoLongRequest("")
@@ -603,7 +603,7 @@ func TestAutoToolSafetyMustErrorMode(t *testing.T) {
 		raw: []string{longStream(longTextFrame("想", true), longTextFrame("第一段", false), longFinishFrame(3, "", 10, 5, 15)),
 			longStream(longTextFrame("写完了。", false), longFinishFrame(1, "", 10, 5, 15))}})
 	autoSafetyRun(t, autoSafetyCase{name: "救不回", request: request, held: true,
-		raw: []string{regenStream(`[4,"deadline exceeded"]`, longTextFrame("想", true), longTextFrame("第一段", false))},
+		raw: []string{regenStream(`[3,"Request contains an invalid argument."]`, longTextFrame("想", true), longTextFrame("第一段", false))},
 		check: func(t *testing.T, label string, _ autoSafetyMode, result autoFallbackResult, _ []string) {
 			t.Helper()
 			var failed *AntiTruncationFailedError

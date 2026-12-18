@@ -788,7 +788,7 @@ func TestOfficialBreakCodeExecutionHistory(t *testing.T) {
 
 // TestOfficialBreakNonContinuableError 官网续写计划上以不可续写的错误结束的一轮（不发救援轮，按错误体面结束）：交出正文后的流尾 429、401（判定表第 14a 行，第 7 步
 // 之前体面结束）与“交出正文后以 other 结束、之后流尾 429 或 504”（第 7 行的情形被不可续写的错误拦下）都是官网续写中途断开，recovery 带 official_break（第 22 行）；
-// 没有完成帧的流尾 504（第 12 行）不带；模拟续写计划上的流尾 429 不带
+// 模拟续写计划上的流尾 429 不带。对照：没有完成帧的流尾 504（第 12 行）续写 1 轮，从这一轮起改用模拟续写（recovered:timeout;official_break）
 func TestOfficialBreakNonContinuableError(t *testing.T) {
 	const quota = `[8,"Resource has been exhausted (e.g. check quota)."]`
 	text := longTextFrame("第一段", false)
@@ -804,7 +804,6 @@ func TestOfficialBreakNonContinuableError(t *testing.T) {
 			name: "other 之后流尾 504", first: regenStream(`[4,"Deadline expired before operation could complete."]`, text, longFinishFrame(5, "", 10, 5, 15)),
 			recovery: "partial:timeout;official_break",
 		},
-		{name: "交出后流尾 504", first: regenStream(`[4,"Deadline expired before operation could complete."]`, text), recovery: "partial:timeout"},
 		{name: "模拟续写计划的流尾 429", first: regenStream(quota, text), recovery: "partial:4xx", plain: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -830,6 +829,25 @@ func TestOfficialBreakNonContinuableError(t *testing.T) {
 			}
 		})
 	}
+	t.Run("交出后流尾 504 续写 1 轮", func(t *testing.T) {
+		model, defaults := longArgonModel()
+		upstream := &longUpstream{streams: []string{
+			regenStream(`[4,"Deadline expired before operation could complete."]`, text),
+			longStream(longTextFrame("接着写完。", false), longFinishFrame(1, "", 10, 5, 15)),
+		}}
+		run := runOfficial(t, longClient(t, upstream, model, defaults), upstream, context.Background(), officialRequest(model.ID, false))
+		summary := summarizeLong(run.events)
+		if len(run.calls) != 2 || summary.text != "第一段接着写完。" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
+			t.Fatalf("调用=%d 汇总=%+v", len(run.calls), summary)
+		}
+		assertSimulatedWire(t, run.calls[1], "第 2 轮")
+		if result := rescueResult(run.progress); result.Result != "recovered" || result.Recovery != "recovered:timeout;official_break" {
+			t.Fatalf("结果 = %+v", result)
+		}
+		if run.notes.count("之后改用模拟续写") != 1 {
+			t.Fatalf("应写一行切换说明: %v", run.notes.notes)
+		}
+	})
 }
 
 // TestOfficialBreakEstimatedUsage 官网续写的延长轮一发出就流尾 500（没有任何帧、没有用量），之后改用模拟续写救回：这一轮的用量只有本地估算的输出，按模拟方式
