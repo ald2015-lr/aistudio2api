@@ -17,6 +17,7 @@ import {
   matchFamilyIds,
   openManualCopy,
   openProfileEditor,
+  useFamilyStatus,
   vaultData,
   vaultErrorText,
   vaultNotice,
@@ -130,6 +131,11 @@ const familyCounts = computed(() => {
 
 const familiesFailed = computed(() =>
   (vaultData.value?.errors ?? []).some((entry) => entry.file === 'families'),
+)
+// familyStatus 只给家庭组下拉“按组选择”的每一项加权益标签（资料页不出“按权益”小块）
+const familyStatus = useFamilyStatus(
+  () => props.byEmail,
+  () => !props.accountsLoading,
 )
 
 const filtered = computed(() => {
@@ -362,6 +368,7 @@ const filterOptions = computed(() => [
         kind="profiles"
         :counts="familyCounts.result"
         :group-counts="familyCounts.groups"
+        :statuses="familyStatus"
         :unavailable="familiesFailed ? t('accounts.familyFilterUnavailable') : ''"
         trigger-class="input input-trigger w-full sm:w-auto sm:min-w-[10rem]"
       />

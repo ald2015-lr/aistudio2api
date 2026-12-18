@@ -4,27 +4,39 @@ import { api } from '@/api'
 import { stateDotClass, stateKeys } from '@/accountState'
 import { copyText } from '@/clipboard'
 import { confirmAction } from '@/confirm'
+import {
+  FAMILY_CATEGORIES,
+  categoryCounts,
+  categoryMatches,
+  categoryTier,
+  isFamilyCategory,
+  type FamilyCategory,
+} from '@/familyTier'
 import { useI18n } from '@/i18n'
 import type { Account, FamilyGroup } from '@/types'
 import {
   famClass,
   familiesBySeq,
+  familyTierName,
   groupEmails,
   groupMembers,
   groupSize,
   openAccountsView,
   openManualCopy,
+  useFamilyStatus,
   vaultErrorText,
   vaultNotice,
   vaultWrite,
 } from '@/vault'
 import FamilyEditor from './FamilyEditor.vue'
+import FamilyTierTag from './FamilyTierTag.vue'
 import UiIcon from '../UiIcon.vue'
 import UiPager from '../UiPager.vue'
 import UiPopover from '../UiPopover.vue'
 
 // FamilyCards 为家庭组卡片：按创建顺序、每页 24 张；卡片顶边为组色，主邮箱带皇冠与“主”标识，每个邮箱显示在账户列表里的状态点
-// 或“未存在”，可复制。菜单：编辑、在账户页查看本组、解散；成员：设为主邮箱、移出（移出最后一个成员 = 解散，要确认）
+// 或“未存在”，可复制。菜单：编辑、在账户页查看本组、解散；成员：设为主邮箱、移出（移出最后一个成员 = 解散，要确认）。
+// 头部有组的权益标签（familyTier.ts 的分类，账户列表还不知道时不显示），筛选多“Ultra / Pro / Plus / Free / 未知”（0 的不显示）
 const props = defineProps<{
   byEmail: ReadonlyMap<string, Account[]>
   accountsLoading: boolean
@@ -34,7 +46,7 @@ const emit = defineEmits<{ import: [] }>()
 const { t, tf } = useI18n()
 const PAGE_SIZE = 24
 
-type CardFilter = 'all' | 'missing' | 'over'
+type CardFilter = 'all' | 'missing' | 'over' | FamilyCategory
 const filter = ref<CardFilter>('all')
 const query = ref('')
 const page = ref(1)
@@ -42,6 +54,11 @@ const pageSize = ref(PAGE_SIZE)
 const editing = shallowRef<FamilyGroup | 'new' | null>(null)
 const working = ref('')
 const menuOpen = ref('')
+
+const familyStatus = useFamilyStatus(
+  () => props.byEmail,
+  () => !props.accountsLoading,
+)
 
 function missingOf(group: FamilyGroup): number {
   if (props.accountsLoading) return 0
@@ -63,6 +80,11 @@ const filtered = computed(() => {
   return familiesBySeq.value.filter((group) => {
     if (filter.value === 'missing' && missingOf(group) === 0) return false
     if (filter.value === 'over' && groupSize(group) <= 6) return false
+    if (
+      isFamilyCategory(filter.value) &&
+      !categoryMatches(filter.value, familyStatus.value.get(group.id))
+    )
+      return false
     if (term === '') return true
     return (
       (group.name ?? '').toLowerCase().includes(term) ||
@@ -171,6 +193,20 @@ const filterOptions = computed(() => [
   { value: 'missing' as const, label: t('family.filterMissing'), count: counts.value.missing },
   { value: 'over' as const, label: t('family.filterOverSix'), count: counts.value.over },
 ])
+
+// tierOptions 为按权益筛选（组数；0 的不显示，正选着的除外）
+const tierOptions = computed(() => {
+  const counts = categoryCounts(
+    familiesBySeq.value.map((group) => group.id),
+    new Map(),
+    familyStatus.value,
+  )
+  return FAMILY_CATEGORIES.flatMap((category) => {
+    const count = counts.get(category)?.groups ?? 0
+    if (count === 0 && filter.value !== category) return []
+    return [{ value: category, label: familyTierName(categoryTier(category)), count }]
+  })
+})
 </script>
 
 <template>
@@ -195,6 +231,21 @@ const filterOptions = computed(() => [
           :data-filter="option.value"
           @click="filter = option.value"
         >
+          {{ option.label }}
+          <span class="seg-count">{{ option.count }}</span>
+        </button>
+      </div>
+      <div v-if="tierOptions.length > 0" class="seg" data-testid="family-tier-filter">
+        <button
+          v-for="option in tierOptions"
+          :key="option.value"
+          class="seg-item"
+          :class="{ active: filter === option.value }"
+          type="button"
+          :data-filter="option.value"
+          @click="filter = option.value"
+        >
+          <UiIcon name="users" :size="12" />
           {{ option.label }}
           <span class="seg-count">{{ option.count }}</span>
         </button>
@@ -235,6 +286,11 @@ const filterOptions = computed(() => [
             <span v-if="group.name">{{ group.name }}</span>
             <span v-else class="font-normal text-gray-500">{{ t('family.unnamed') }}</span>
           </h4>
+          <FamilyTierTag
+            v-if="familyStatus.get(group.id)"
+            :status="familyStatus.get(group.id)!"
+            class="max-w-[55%]"
+          />
           <span
             class="shrink-0 text-xs"
             :class="groupSize(group) > 6 ? 'text-amber-300' : 'text-gray-400'"

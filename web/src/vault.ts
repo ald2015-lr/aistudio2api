@@ -2,6 +2,17 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, shallowRef } from 
 import { ApiError, api } from '@/api'
 import { trackPendingWrite } from '@/assetRecovery'
 import { copyText } from '@/clipboard'
+import {
+  categoryMatches,
+  familyStatuses,
+  isFamilyCategory,
+  tierNotes,
+  type FamilyCategory,
+  type FamilyStatus,
+  type GroupTier,
+  type Tier,
+  type TierNote,
+} from '@/familyTier'
 import { useI18n, type TranslationKey } from '@/i18n'
 import type {
   Account,
@@ -431,20 +442,26 @@ export function hasControl(value: string, allowNewline = false): boolean {
 // ---------- 家庭组筛选（账户页与资料页共用） ----------
 
 // FamilyFilter 为家庭组下拉的取值：grouped 为按家庭组显示（不筛选，按组排列），in 为仅家庭组账户（分组显示），
-// primary、member 为仅主邮箱、仅子成员，none 为非家庭组，group:<编号> 为只看这一组（分组显示）
+// primary、member 为仅主邮箱、仅子成员，none 为非家庭组，group:<编号> 为只看这一组（分组显示），
+// tier:<权益> 为只看这一类家庭组（“按权益”小块，分组显示；见 familyTier.ts 的 FamilyCategory）
 export type FamilyFilter =
-  'all' | 'grouped' | 'in' | 'primary' | 'member' | 'none' | `group:${string}`
+  'all' | 'grouped' | 'in' | 'primary' | 'member' | 'none' | `group:${string}` | FamilyCategory
 
 // familyFilterGroup 返回“按组选择”选中的组编号，其他取值为空字符串
 export function familyFilterGroup(filter: FamilyFilter): string {
   return filter.startsWith('group:') ? filter.slice('group:'.length) : ''
 }
 
-// familyFilterMatches 判断一个邮箱的家庭组身份是否符合筛选（all、grouped 不筛选）
+// familyFilterMatches 判断一个邮箱的家庭组身份是否符合筛选（all、grouped 不筛选）。statuses 为各组的权益分类（useFamilyStatus），
+// 只有按权益筛选（tier:*）时用到：分类在 familyTier.ts 的 categoryMatches 里判断；不传时这类筛选一个都不匹配，其他取值的行为不变
 export function familyFilterMatches(
   filter: FamilyFilter,
   membership: FamilyMembership | undefined,
+  statuses?: ReadonlyMap<string, FamilyStatus>,
 ): boolean {
+  // 必须在 switch 之前：default 分支把不认识的取值都当组编号
+  if (isFamilyCategory(filter))
+    return membership !== undefined && categoryMatches(filter, statuses?.get(membership.group.id))
   switch (filter) {
     case 'all':
     case 'grouped':
@@ -476,6 +493,102 @@ export function matchFamilyIds(term: string): Set<string> {
 // groupTitle 为家庭组的显示名：有名称时“名称 · 主邮箱”，没有时只写主邮箱
 export function groupTitle(group: Pick<FamilyGroup, 'name' | 'primary'>): string {
   return group.name ? `${group.name} · ${group.primary}` : group.primary
+}
+
+// ---------- 家庭组权益分类（判断都在 familyTier.ts，这里只转调与出显示文字） ----------
+
+// useFamilyStatus 为每个家庭组的权益分类（组编号 → 分类状态），账户页、资料页共用同一份算法。byEmail 为账户索引
+// （useAccountIndex 的 byEmail），ready 为账户列表已知（载入中、或载入失败且一个账户都没有时为假）。
+// 账户列表不知道、家庭组还没拉到或家庭组文件出错时为空：不显示分类，免得闪一下“未知”（判断在 familyTier.ts 的 familyStatuses）
+export function useFamilyStatus(
+  byEmail: () => ReadonlyMap<string, readonly Account[]>,
+  ready: () => boolean,
+) {
+  return computed<ReadonlyMap<string, FamilyStatus>>(() => {
+    const data = vaultData.value
+    if (data === null) return new Map()
+    return familyStatuses(
+      data.families,
+      byEmail(),
+      ready(),
+      data.errors.some((entry) => entry.file === 'families'),
+    )
+  })
+}
+
+// familyTierName 为权益档的显示名：Ultra、Pro、Plus、Free 原样，unknown 为“未知”
+export function familyTierName(tier: Tier): string {
+  const { t } = useI18n()
+  return tier === 'unknown' ? t('family.tierUnknown') : tier
+}
+
+// familyTierClass 为家庭组权益标签的样式：Ultra、Pro 沿用号池标记的配色，Plus、Free、未知另有样式（style.css）
+export function familyTierClass(tier: Tier): string {
+  switch (tier) {
+    case 'Ultra':
+      return 'tag-ultra'
+    case 'Pro':
+      return 'tag-pro'
+    case 'Plus':
+      return 'tag-plus'
+    case 'Free':
+      return 'tag-free'
+    default:
+      return 'tag-tier-unknown'
+  }
+}
+
+const TIER_NOTE_KEYS: Record<TierNote, TranslationKey> = {
+  byMembers: 'family.tierByMembers',
+  stale: 'family.tierStale',
+  primaryStale: 'family.tierPrimaryStale',
+}
+
+// familyTierNotes 为权益标签旁的灰色小字（选哪几条在 familyTier.ts 的 tierNotes）：按成员推断、权益可能过时（全组都不新鲜）
+// 或主邮箱权益可能过时（按新鲜成员定档时）
+export function familyTierNotes(info: GroupTier): string[] {
+  const { t } = useI18n()
+  return tierNotes(info).map((note) => t(TIER_NOTE_KEYS[note]))
+}
+
+// familyTierHelp 为权益标签的悬停说明：依据、可能过时的原因、疑似刚掉档，以及已读到权益、与整组不同的邮箱（逐个列出邮箱和档）
+export function familyTierHelp(info: GroupTier): string {
+  const { t, tf } = useI18n()
+  const tier = familyTierName(info.tier)
+  const parts: string[] = []
+  if (info.tier === 'unknown') parts.push(t('family.tierHelpUnknown'))
+  else if (!info.fresh) parts.push(tf('family.tierHelpStale', { tier }))
+  else if (info.basis === 'primary') parts.push(tf('family.tierHelpPrimary', { tier }))
+  else if (info.primary === 'missing') parts.push(tf('family.tierHelpMissing', { tier }))
+  else if (info.primary === 'unknown') parts.push(tf('family.tierHelpUnread', { tier }))
+  else parts.push(tf('family.tierHelpPrimaryOld', { tier }))
+  if (info.basis === 'members') parts.push(t('family.tierHelpGuess'))
+  if (info.primary === 'stale') parts.push(t('family.tierHelpPrimaryStale'))
+  if (info.suspectDrop !== null)
+    parts.push(tf('family.suspectDropHelp', { tier, members: familyTierName(info.suspectDrop) }))
+  if (info.differ.length > 0) {
+    const list = info.differ
+      .map(
+        (entry) =>
+          `${entry.email} ${familyTierName(entry.tier)}${entry.fresh ? '' : t('family.tierHelpStaleMark')}`,
+      )
+      .join(t('common.listSep'))
+    parts.push(tf('family.tierHelpDiffer', { list }))
+  }
+  if (info.unknown > 0) parts.push(tf('family.tierHelpNotRead', { count: info.unknown }))
+  return parts.join(' ')
+}
+
+// familyTierLine 为“主/子”徽标悬停说明里追加的一句：家庭组权益与依据（不加徽标外观，账户行本来就有权益列）
+export function familyTierLine(info: GroupTier): string {
+  const { t, tf } = useI18n()
+  if (info.tier === 'unknown') return t('family.tooltipTierUnknown')
+  const notes = [
+    ...(info.basis === 'primary' ? [t('family.basisPrimary')] : []),
+    ...familyTierNotes(info),
+    ...(info.suspectDrop !== null ? [t('family.suspectDrop')] : []),
+  ]
+  return tf('family.tooltipTier', { tier: info.tier, notes: notes.join(' · ') })
 }
 
 // ---------- 编辑框、提示 ----------
