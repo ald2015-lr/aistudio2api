@@ -161,6 +161,9 @@ type schedulingIndex struct {
 	blocked     []bool
 	active      []int32
 	draining    []bool
+	// planUntil 为账户有试用档记录的模型按冷却的通道口径被挡到的最晚时刻（planHoldUntilLocked，UnixNano，0 为没有），与 coolUntil 一样
+	// 由 accountChangedLocked 更新、refreshCoolingLocked 兜底；补充池把它与 coolUntil 同等看待（见 extra_pool.go）
+	planUntil []int64
 	// rateUntil 为账户每分钟窗口已满的截止时刻（rateUntilOf，UnixNano；0 未满，rateUntilPending 为只因预占而满），
 	// 由 rateChangedLocked 更新；分类时满窗的候选按忙碌处理
 	rateUntil []int64
@@ -185,7 +188,7 @@ func (p *AccountPool) schedulingLocked() *schedulingIndex {
 		index := &schedulingIndex{
 			accountsVersion: p.accountsVersion, sets: make(map[selectionKey]*candidateSet),
 			ids: make([]string, size), enabled: make([]bool, size), state: make([]AccountState, size),
-			tier: make([]BenefitTier, size), globalUntil: make([]int64, size), coolUntil: make([]int64, size),
+			tier: make([]BenefitTier, size), globalUntil: make([]int64, size), coolUntil: make([]int64, size), planUntil: make([]int64, size),
 			blocked: make([]bool, size), active: make([]int32, size), draining: make([]bool, size), warmStamp: make([]uint32, size),
 			rateUntil: make([]int64, size), egressID: make([]uint32, size), coolVersion: p.eligibilityVersion, coolSyncedAt: time.Now(),
 		}
@@ -222,6 +225,7 @@ func (index *schedulingIndex) syncAccount(p *AccountPool, account *Account) {
 	index.tier[position] = account.BenefitTier
 	index.globalUntil[position] = cooldownNanos(account.runtime.Cooldowns[globalCooldownKey])
 	index.coolUntil[position] = p.accountCoolingUntilLocked(account)
+	index.planUntil[position] = p.planHoldUntilLocked(account)
 }
 
 // refreshCoolingLocked 在目录版本变化后按节流重算全部账户的 coolUntil：账户自己的冷却表、目录与权益变化时 accountChangedLocked
@@ -245,6 +249,8 @@ func (index *schedulingIndex) refreshCoolingLocked(p *AccountPool, now time.Time
 	for position, account := range p.accounts {
 		if account != nil && position < len(index.coolUntil) {
 			index.coolUntil[position] = p.accountCoolingUntilLocked(account)
+			// 试用档记录按同一通道口径算（planHoldUntilLocked），同样依赖 Build 通道
+			index.planUntil[position] = p.planHoldUntilLocked(account)
 		}
 	}
 	index.coolVersion = p.eligibilityVersion
@@ -440,6 +446,7 @@ func (p *AccountPool) indexAccountAddedLocked(account *Account) {
 		index.tier = append(index.tier, 0)
 		index.globalUntil = append(index.globalUntil, 0)
 		index.coolUntil = append(index.coolUntil, 0)
+		index.planUntil = append(index.planUntil, 0)
 		index.blocked = append(index.blocked, accountBlocked(account))
 		index.active = append(index.active, int32(account.active))
 		index.draining = append(index.draining, account.draining)

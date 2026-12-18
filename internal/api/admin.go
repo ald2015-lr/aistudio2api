@@ -908,6 +908,11 @@ type RuntimeConfig struct {
 	// AutoBuiltinTools 为自动打开内置工具的方式（AUTO_BUILTIN_TOOLS：off、fallback 或 early，docs/auto-tools.md）；保存后对新请求立即生效，读取时总是返回，
 	// 保存时没有该字段（旧版页面）则沿用现值
 	AutoBuiltinTools *string `json:"auto_builtin_tools,omitempty"`
+	// TrialPlanMode 为试用档（订阅不含此模型）的处理方式（TRIAL_PLAN_MODE：learn 或 off），TrialPlanRecheckDays 为长记录多少天后放行一次复查
+	// （TRIAL_PLAN_RECHECK_DAYS，0 到 90，0 表示不复查）；都保存后立即生效。读取时与默认值（learn、7）不同才返回（都是默认值时与加入这两项之前
+	// 的返回逐字节相同，管理页按默认值显示），保存时没有这些字段（旧版页面）则沿用现值
+	TrialPlanMode        *string `json:"trial_plan_mode,omitempty"`
+	TrialPlanRecheckDays *int    `json:"trial_plan_recheck_days,omitempty"`
 	// StreamPlaygroundModels 为流式请求优先走 Playground 的模型（STREAM_PLAYGROUND_MODELS），读取时总是返回（可以为空数组）；
 	// 保存时没有该字段（旧版页面）则沿用现值
 	StreamPlaygroundModels *[]string `json:"stream_playground_models,omitempty"`
@@ -1051,6 +1056,18 @@ type PermissionDeniedClearResult struct {
 	Lifted  int `json:"lifted"`
 }
 
+// PlanLimitsClearResult 为清除试用档记录（订阅不含此模型）的结果：Cleared 为清除了记录或对应 403 登记的账户数，Records 为清除的记录格数
+type PlanLimitsClearResult struct {
+	Cleared int `json:"cleared"`
+	Records int `json:"records"`
+}
+
+// PlanLimitsService 为管理服务可选实现的清除试用档记录能力：实现时 /api/accounts/plan-limits/clear 按账户（account_ids）或全部（all）
+// 清除记录并连同对应的 403 登记；没有实现时返回 404（旧的管理服务与测试替身不受影响）
+type PlanLimitsService interface {
+	ClearPlanLimits(context.Context, PermissionDeniedClearInput) (PlanLimitsClearResult, error)
+}
+
 // AdminOrgDisabled 表示一个所属组织停用了 AI Studio 的账户（Google Workspace 账号的组织或 Google 关闭了这项服务）：载入 AI Studio
 // 被跳到 access.workspace.google.com 的 ServiceNotAllowed 页，或 RPC 返回 HTTP 403 “AI Studio app is disabled”。重新登录也没用，
 // 账户不参与任何调度，认证文件更新、管理员清除或长间隔复查通过后恢复。Source 为第一次进入的来源（启动、模型目录、验证、登录、请求、
@@ -1189,6 +1206,7 @@ func (s *server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/accounts/permission-denied", s.handlePermissionDenied)
 	mux.HandleFunc("POST /api/accounts/permission-denied/clear", s.handleClearPermissionDenied)
 	mux.HandleFunc("POST /api/accounts/org-disabled/clear", s.handleClearOrgDisabled)
+	mux.HandleFunc("POST /api/accounts/plan-limits/clear", s.handleClearPlanLimits)
 	mux.HandleFunc("GET /api/accounts/auth-records", s.handleAuthRecords)
 	mux.HandleFunc("POST /api/accounts/auth-records/clear", s.handleClearAuthRecords)
 	mux.HandleFunc("GET /api/requests", s.handleRequests)
@@ -1440,6 +1458,26 @@ func (s *server) handleClearOrgDisabled(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]int{"cleared": cleared})
+}
+
+// handleClearPlanLimits 清除试用档记录（订阅不含此模型），连同对应的 403 登记，返回 {"cleared":N,"records":M}；请求体同 403 无权限的清除接口
+func (s *server) handleClearPlanLimits(w http.ResponseWriter, r *http.Request) {
+	planLimits, ok := s.config.Admin.(PlanLimitsService)
+	if !ok {
+		writeAdminError(w, http.StatusNotFound, "not_found", "不支持清除试用档记录")
+		return
+	}
+	var input PermissionDeniedClearInput
+	if err := decodeJSON(r, &input); err != nil {
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	result, err := planLimits.ClearPlanLimits(r.Context(), input)
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 // handleAuthRecords 返回需要登录记录（需要重新登录与停放的疑似）列表 {"accounts":[...]}，按最近一次从新到旧；

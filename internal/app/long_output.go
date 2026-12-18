@@ -503,7 +503,7 @@ func (service *trackedService) continuationFailureState(attempt continuationAtte
 		if isPermissionDenied(err) && !aistudio.DefinitiveWAARuntimeFailure(err) {
 			// 首事件错误的单模型 403（换号循环里同样的判断：这里没有文件绑定、不是带图 Interaction 请求）
 			accountID := lease.Account().ID
-			if !accountLevelPermissionDenied(err.Error()) {
+			if !accountLevelPermissionDenied(err.Error()) && !service.planLimitedActive(err) {
 				service.recordForbiddenPause(lease, accountID, attempt.accountLabel, attempt.modelID)
 			}
 			if attempt.ctx != nil && attempt.ctx.Err() == nil && attempt.deniedRequest != nil {

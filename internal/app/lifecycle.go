@@ -765,6 +765,14 @@ func (manager *runtimeManager) OrgDisabled(ctx context.Context) ([]api.AdminOrgD
 	return nil, nil
 }
 
+// ClearPlanLimits 清除当前生成服务的试用档记录（订阅不含此模型，见 plan_limits.go）；生成服务的管理实现不支持时什么都不清
+func (manager *runtimeManager) ClearPlanLimits(ctx context.Context, input api.PermissionDeniedClearInput) (api.PlanLimitsClearResult, error) {
+	if admin, ok := manager.generation().admin.(api.PlanLimitsService); ok {
+		return admin.ClearPlanLimits(ctx, input)
+	}
+	return api.PlanLimitsClearResult{}, nil
+}
+
 // ClearOrgDisabled 清除当前生成服务的组织停用账户的状态，立即恢复调度
 func (manager *runtimeManager) ClearOrgDisabled(ctx context.Context, input api.PermissionDeniedClearInput) (int, error) {
 	if admin, ok := manager.generation().admin.(api.OrgDisabledService); ok {
@@ -1021,6 +1029,14 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	if value.AutoBuiltinTools != nil {
 		saved.AutoBuiltinTools = *value.AutoBuiltinTools
 	}
+	// 试用档：提交时省略（旧版页面）按生效值比较，模式按规范写法比较
+	saved.TrialPlanMode, saved.TrialPlanRecheckDays = active.TrialPlanMode, active.TrialPlanRecheckDays
+	if value.TrialPlanMode != nil {
+		saved.TrialPlanMode = *value.TrialPlanMode
+	}
+	if value.TrialPlanRecheckDays != nil {
+		saved.TrialPlanRecheckDays = *value.TrialPlanRecheckDays
+	}
 	if value.UltraIncludePro != nil {
 		saved.UltraIncludePro = *value.UltraIncludePro
 	}
@@ -1083,7 +1099,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		saved.MinOutputTokens == active.MinOutputTokens && saved.StreamDataHeartbeat == active.StreamDataHeartbeat &&
 		saved.OmniIgnoreSystemPrompt == active.OmniIgnoreSystemPrompt && saved.OmniImageBinding == active.OmniImageBinding &&
 		saved.LongOutputEnabled == active.LongOutputEnabled && saved.LongOutputMaxTokens == active.LongOutputMaxTokens &&
-		antiTruncationFieldsEqual(saved, active) && autoBuiltinToolsEqual(saved, active) &&
+		antiTruncationFieldsEqual(saved, active) && autoBuiltinToolsEqual(saved, active) && trialPlanFieldsEqual(saved, active) &&
 		saved.RoutingStrategy == active.RoutingStrategy &&
 		slices.Equal(saved.UpstreamChannels, active.UpstreamChannels) && saved.WAABackend == active.WAABackend &&
 		saved.DowngradeGuard.Equal(active.DowngradeGuard) &&

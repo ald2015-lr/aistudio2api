@@ -390,6 +390,11 @@ type Config struct {
 	// 写空值表示没有规则；进程环境变量的空值不生效（与其他配置项相同），清空只能在 .env 里写空值或在管理页清空。保存后立即生效
 	UltraOnlyModels []string `json:"ultra_only_models"`
 	PaidOnlyModels  []string `json:"paid_only_models"`
+	// TrialPlanMode 为试用档（订阅不含此模型）的处理方式（TRIAL_PLAN_MODE，见 trial_plan.go）：learn（默认，按被拒记录挡）或 off
+	// （不按记录挡，这句 403 照旧走阶梯冷却；记录照记）；.env 里写 auto 时按 learn 处理并记入无效项。保存后立即生效
+	TrialPlanMode string `json:"trial_plan_mode"`
+	// TrialPlanRecheckDays 为试用档长记录多少天后放行一次复查（TRIAL_PLAN_RECHECK_DAYS，默认 7，0 到 90，0 表示不复查），保存后立即生效
+	TrialPlanRecheckDays int `json:"trial_plan_recheck_days"`
 	// UltraWarmWorkerLimit 与 UltraMaxActiveWorkers 为 Ultra 分区（Ultra 号池的账户）的常驻与峰值 Worker 数，
 	// 与普通分区分开计算（WarmWorkerLimit、MaxActiveWorkers 只约束普通分区），浏览器总数最多为两个分区峰值之和；
 	// 常驻数可以为 0（只按需启动）
@@ -488,6 +493,8 @@ func Default() Config {
 		QuotaProbeLimit:        defaultQuotaProbeLimit,
 		UltraOnlyModels:        slices.Clone(defaultUltraOnlyModels),
 		PaidOnlyModels:         slices.Clone(defaultPaidOnlyModels),
+		TrialPlanMode:          TrialPlanModeLearn,
+		TrialPlanRecheckDays:   DefaultTrialPlanRecheckDays,
 		ModelFallbacks:         DefaultModelFallbacks,
 		ModelFallbackScope:     ModelFallbackScopeUltra,
 		WAABackend:             WAABackendCamoufox,
@@ -520,7 +527,7 @@ func Load(path string) (Config, error) {
 	}
 	// 进程环境变量优先于 .env；空值视为未设置，避免 docker compose 的 ${VAR} 在宿主机没有设置时把 .env 里的值清空
 	environment := make(map[string]bool)
-	for _, key := range configKeys {
+	for _, key := range envKeys() {
 		if value, ok := os.LookupEnv(key); ok && strings.TrimSpace(value) != "" {
 			values[key] = value
 			environment[key] = true
@@ -613,6 +620,11 @@ func Load(path string) (Config, error) {
 	// 写法无效（long-、full- 开头等，见 validateTierRuleModels）时由联动校验改回默认列表并记入无效项
 	models("ULTRA_ONLY_MODELS", &cfg.UltraOnlyModels)
 	models("PAID_ONLY_MODELS", &cfg.PaidOnlyModels)
+	// 试用档：空值沿用默认（learn、7）；auto 按 learn 处理并记入无效项，其他写法无效时按默认值并记入无效项（天数范围由联动校验检查）
+	_ = loader.field("TRIAL_PLAN_MODE", true, func(value string) error {
+		return parseTrialPlanMode(value, &cfg.TrialPlanMode)
+	})
+	integer("TRIAL_PLAN_RECHECK_DAYS", true, parseNonNegativeInt, &cfg.TrialPlanRecheckDays)
 	integer("ULTRA_WARM_WORKER_LIMIT", true, parseNonNegativeInt, &cfg.UltraWarmWorkerLimit)
 	integer("ULTRA_MAX_ACTIVE_WORKERS", true, parsePositiveInt, &cfg.UltraMaxActiveWorkers)
 	integer("PRO_WARM_WORKER_LIMIT", true, parseNonNegativeInt, &cfg.ProWarmWorkerLimit)
@@ -783,9 +795,9 @@ func (c Config) SaveKeepingUnset(path string, keep []string, unset []string) err
 	return c.save(path, kept, omitted)
 }
 
-// save 校验后按 configKeys 的顺序整体重写 env 文件；kept 里的键写它的值，omitted 里的键不写。
+// save 校验后按 envKeys 的顺序整体重写 env 文件；kept 里的键写它的值，omitted 里的键不写。
 // 多服务器的键（ClusterConfigKeys）为空值时不写这一行，除非沿用文件里的原行（kept）：集群模式关闭（没有设置）时 .env 与加入多服务器之前
-// 逐字节相同
+// 逐字节相同。试用档的两项（trialPlanConfigKeys）取默认值时同样不写
 func (c Config) save(path string, kept map[string]string, omitted map[string]struct{}) error {
 	if err := c.Validate(); err != nil {
 		return err
@@ -799,7 +811,15 @@ func (c Config) save(path string, kept map[string]string, omitted map[string]str
 			omitted[key] = struct{}{}
 		}
 	}
-	return atomicWrite(path, renderEnv(configKeys[:], values, omitted), 0o600)
+	for key, value := range trialPlanDefaults() {
+		if _, isKept := kept[key]; !isKept && values[key] == value {
+			if omitted == nil {
+				omitted = make(map[string]struct{})
+			}
+			omitted[key] = struct{}{}
+		}
+	}
+	return atomicWrite(path, renderEnv(envKeys(), values, omitted), 0o600)
 }
 
 // saveValues 返回保存时每个配置键要写的值（kept 里的键为它的值）
@@ -820,6 +840,8 @@ func (c Config) saveValues(kept map[string]string) map[string]string {
 		"PRO_POOL":                 strconv.FormatBool(c.ProPool),
 		"ULTRA_ONLY_MODELS":        strings.Join(c.UltraOnlyModels, ","),
 		"PAID_ONLY_MODELS":         strings.Join(c.PaidOnlyModels, ","),
+		"TRIAL_PLAN_MODE":          NormalizeTrialPlanMode(c.TrialPlanMode),
+		"TRIAL_PLAN_RECHECK_DAYS":  strconv.Itoa(c.TrialPlanRecheckDays),
 		"ULTRA_WARM_WORKER_LIMIT":  strconv.Itoa(c.UltraWarmWorkerLimit),
 		"ULTRA_MAX_ACTIVE_WORKERS": strconv.Itoa(c.UltraMaxActiveWorkers),
 		"PRO_WARM_WORKER_LIMIT":    strconv.Itoa(c.ProWarmWorkerLimit),
@@ -1045,6 +1067,8 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		ProPool                bool              `json:"pro_pool"`
 		UltraOnlyModels        []string          `json:"ultra_only_models"`
 		PaidOnlyModels         []string          `json:"paid_only_models"`
+		TrialPlanMode          string            `json:"trial_plan_mode"`
+		TrialPlanRecheckDays   int               `json:"trial_plan_recheck_days"`
 		UltraWarmWorkerLimit   int               `json:"ultra_warm_worker_limit"`
 		UltraMaxActiveWorkers  int               `json:"ultra_max_active_workers"`
 		ProWarmWorkerLimit     int               `json:"pro_warm_worker_limit"`
@@ -1113,6 +1137,8 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		ProPool:                c.ProPool,
 		UltraOnlyModels:        ultraOnlyModels,
 		PaidOnlyModels:         paidOnlyModels,
+		TrialPlanMode:          NormalizeTrialPlanMode(c.TrialPlanMode),
+		TrialPlanRecheckDays:   c.TrialPlanRecheckDays,
 		UltraWarmWorkerLimit:   c.UltraWarmWorkerLimit,
 		UltraMaxActiveWorkers:  c.UltraMaxActiveWorkers,
 		ProWarmWorkerLimit:     c.ProWarmWorkerLimit,
@@ -1185,6 +1211,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		ProPool                *bool              `json:"pro_pool"`
 		UltraOnlyModels        *[]string          `json:"ultra_only_models"`
 		PaidOnlyModels         *[]string          `json:"paid_only_models"`
+		TrialPlanMode          string             `json:"trial_plan_mode"`
+		TrialPlanRecheckDays   *int               `json:"trial_plan_recheck_days"`
 		UltraWarmWorkerLimit   *int               `json:"ultra_warm_worker_limit"`
 		UltraMaxActiveWorkers  *int               `json:"ultra_max_active_workers"`
 		ProWarmWorkerLimit     *int               `json:"pro_warm_worker_limit"`
@@ -1334,6 +1362,8 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		ProPool:                value.ProPool == nil || *value.ProPool,
 		UltraOnlyModels:        ultraOnlyModels,
 		PaidOnlyModels:         paidOnlyModels,
+		TrialPlanMode:          NormalizeTrialPlanMode(value.TrialPlanMode),
+		TrialPlanRecheckDays:   intOrDefault(value.TrialPlanRecheckDays, DefaultTrialPlanRecheckDays),
 		UltraWarmWorkerLimit:   intOrDefault(value.UltraWarmWorkerLimit, defaultUltraWarmWorkerLimit),
 		UltraMaxActiveWorkers:  intOrDefault(value.UltraMaxActiveWorkers, defaultUltraMaxActiveWorkers),
 		ProWarmWorkerLimit:     intOrDefault(value.ProWarmWorkerLimit, defaultProWarmWorkerLimit),
@@ -1833,12 +1863,7 @@ func readEnvFile(path string) (map[string]string, error) {
 }
 
 func isConfigKey(value string) bool {
-	for _, key := range configKeys {
-		if value == key {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(envKeys(), value)
 }
 
 func parseEnvValue(value string) (string, error) {

@@ -216,7 +216,7 @@ func liveFieldsEqual(saved config.Config, active config.Config) bool {
 		saved.StreamDataHeartbeat == active.StreamDataHeartbeat && saved.OmniIgnoreSystemPrompt == active.OmniIgnoreSystemPrompt &&
 		saved.OmniImageBinding == active.OmniImageBinding &&
 		saved.LongOutputEnabled == active.LongOutputEnabled && saved.LongOutputMaxTokens == active.LongOutputMaxTokens &&
-		antiTruncationFieldsEqual(saved, active) && autoBuiltinToolsEqual(saved, active) &&
+		antiTruncationFieldsEqual(saved, active) && autoBuiltinToolsEqual(saved, active) && trialPlanFieldsEqual(saved, active) &&
 		slices.Equal(saved.StreamPlaygroundModels, active.StreamPlaygroundModels) &&
 		slices.Equal(saved.PrimaryModels, active.PrimaryModels) && saved.PrimaryQueueWait == active.PrimaryQueueWait &&
 		slices.Equal(saved.UltraPrimaryModels, active.UltraPrimaryModels) && saved.UltraPrimaryQueueWait == active.UltraPrimaryQueueWait &&
@@ -340,6 +340,10 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	// ULTRA_ONLY_MODELS、PAID_ONLY_MODELS 热更新：锁顺序与 SetPoolRules 相同。候选索引与按版本缓存的派生结果在账户池内作废重建，
 	// 进行中的请求不受影响（已取得的租约发送前不看规则）
 	tierRulesChanged := admin.pool.SetModelTierRules(saved.UltraOnlyModels, saved.PaidOnlyModels)
+	// TRIAL_PLAN_MODE、TRIAL_PLAN_RECHECK_DAYS 热更新：锁顺序与权益规则相同。切换时候选索引与按版本缓存的派生结果在账户池内作废重建，
+	// 记录不删，切回 learn 立即恢复；进行中的请求不受影响（已取得的租约发送前不看记录）
+	planModeChanged := admin.pool.SetPlanLimitMode(config.TrialPlanOff(saved.TrialPlanMode))
+	planDaysChanged := admin.pool.SetPlanRecheckDays(saved.TrialPlanRecheckDays)
 	admin.service.setRequestTimeout(saved.RequestTimeout)
 	admin.service.firstEventTimeout.Store(int64(saved.FirstEventTimeout))
 	admin.service.ignoreSeed.Store(saved.IgnoreClientSeed)
@@ -408,6 +412,14 @@ func (manager *runtimeManager) applyLiveFields() (admin *runtimeAdmin, saved con
 	}
 	if tierRulesChanged {
 		manager.requests.log("service", "INFO", "权益规则已更新并立即生效 | "+tierRulesSummary(saved.UltraOnlyModels, saved.PaidOnlyModels))
+	}
+	if planModeChanged || planDaysChanged {
+		// 从 off 切回 learn：off 期间这句 403 照旧写了阶梯冷却，删掉有试用档记录的格上的这一种（记录照记，不用再补种）
+		dropped := 0
+		if planModeChanged && !config.TrialPlanOff(saved.TrialPlanMode) {
+			dropped = admin.service.dropPlanLadders()
+		}
+		manager.requests.log("service", "INFO", trialPlanSettingsLine(saved.TrialPlanMode, saved.TrialPlanRecheckDays, dropped))
 	}
 	if extraChanged {
 		// 补充池设置单独写一行（配置已热更新的汇总行不变），并唤醒排队的请求按新设置复查

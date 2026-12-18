@@ -101,9 +101,10 @@ func SaveClusterSettings(path string, settings ClusterSettings) error {
 		return err
 	}
 	cluster := settings.envValues()
-	values := make(map[string]string, len(configKeys))
+	keys := envKeys()
+	values := make(map[string]string, len(keys))
 	omitted := make(map[string]struct{})
-	for _, key := range configKeys {
+	for _, key := range keys {
 		if slices.Contains(ClusterConfigKeys, key) {
 			values[key] = cluster[key]
 			if values[key] == "" {
@@ -118,5 +119,5 @@ func SaveClusterSettings(path string, settings ClusterSettings) error {
 		}
 		values[key] = value
 	}
-	return atomicWrite(path, renderEnv(configKeys[:], values, omitted), 0o600)
+	return atomicWrite(path, renderEnv(keys, values, omitted), 0o600)
 }

@@ -1599,6 +1599,14 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 			return api.RuntimeConfig{}, invalidConfigError(errors.New(config.AutoBuiltinToolsInvalidMessage))
 		}
 	}
+	// 试用档（TRIAL_PLAN_MODE、TRIAL_PLAN_RECHECK_DAYS）：旧版页面保存时不带这些字段，沿用现值；写法无效、超出 0 到 90 由下面的 Validate 拒绝
+	trialPlanMode, trialPlanRecheckDays := config.NormalizeTrialPlanMode(saved.TrialPlanMode), saved.TrialPlanRecheckDays
+	if value.TrialPlanMode != nil {
+		trialPlanMode = config.NormalizeTrialPlanMode(*value.TrialPlanMode)
+	}
+	if value.TrialPlanRecheckDays != nil {
+		trialPlanRecheckDays = *value.TrialPlanRecheckDays
+	}
 	// 单账户每分钟上限：旧版页面保存时不带该字段，沿用现值（0 表示关闭，不能用零值判断是否缺省）
 	accountRPMLimit := saved.AccountRPMLimit
 	if value.AccountRPMLimit != nil {
@@ -1753,6 +1761,9 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		FullOutputWrap:                 fullOutputWrap,
 		// 自动打开内置工具
 		AutoBuiltinTools: autoBuiltinTools,
+		// 试用档
+		TrialPlanMode:        trialPlanMode,
+		TrialPlanRecheckDays: trialPlanRecheckDays,
 	}
 	if err := cfg.Validate(); err != nil {
 		return api.RuntimeConfig{}, invalidConfigError(err)
@@ -2389,6 +2400,15 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 	antiTruncationMaxRounds := cfg.AntiTruncationMaxRounds
 	antiTruncationFailure := config.AntiTruncationFailureOrDefault(cfg.AntiTruncationNonstreamFailure)
 	autoBuiltinTools := config.AutoBuiltinToolsOrDefault(cfg.AutoBuiltinTools)
+	// 试用档的两项与默认值（learn、7）不同时才返回：都是默认值时与加入这两项之前的返回逐字节相同，管理页没收到时按默认值显示
+	var trialPlanMode *string
+	var trialPlanRecheckDays *int
+	if mode := config.NormalizeTrialPlanMode(cfg.TrialPlanMode); mode != config.TrialPlanModeLearn {
+		trialPlanMode = &mode
+	}
+	if days := cfg.TrialPlanRecheckDays; days != config.DefaultTrialPlanRecheckDays {
+		trialPlanRecheckDays = &days
+	}
 	streamPlaygroundModels := append([]string{}, cfg.StreamPlaygroundModels...)
 	primaryModels := append([]string{}, cfg.PrimaryModels...)
 	ultraPrimaryModels := append([]string{}, cfg.UltraPrimaryModels...)
@@ -2461,6 +2481,9 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		FullOutputWrap:                 &cfg.FullOutputWrap,
 		// 自动打开内置工具（读取时总是返回）
 		AutoBuiltinTools: &autoBuiltinTools,
+		// 试用档（与默认值不同时才返回）
+		TrialPlanMode:        trialPlanMode,
+		TrialPlanRecheckDays: trialPlanRecheckDays,
 	}
 }
 

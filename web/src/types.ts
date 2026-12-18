@@ -1283,6 +1283,11 @@ export interface ServiceConfig {
   // （PAID_ONLY_MODELS）；空数组表示没有规则，保存后立即生效。旧版服务端不返回这两个字段
   ultra_only_models?: string[]
   paid_only_models?: string[]
+  // trial_plan_mode 为试用档（订阅不含此模型）的处理方式（TRIAL_PLAN_MODE：learn 按被拒记录挡，off 不按记录挡、这句 403 照旧走阶梯冷却），
+  // trial_plan_recheck_days 为长记录多少天后放行一次复查（TRIAL_PLAN_RECHECK_DAYS，0 到 90，0 表示不复查）；都保存后立即生效。
+  // 服务端只在与默认值（learn、7）不同时返回，旧版服务端不返回；没收到时按默认值显示（保存时旧版服务端忽略它们，新版服务端没收到时沿用现值）
+  trial_plan_mode?: TrialPlanMode
+  trial_plan_recheck_days?: number
   // tier_rule_hints 为比账户目录更严的权益规则（只读，保存时服务端忽略）：某个权益的账户目录显示能用规则排除的模型
   tier_rule_hints?: TierRuleHint[]
   ultra_warm_worker_limit: number
@@ -1384,6 +1389,9 @@ export type AntiTruncationFailure = 'partial' | 'error'
 
 // AutoBuiltinTools 为自动打开内置工具的方式：early 提前开 + 失败兜底（默认）、fallback 失败后才开、off 关闭（与原先逐字节相同）
 export type AutoBuiltinTools = 'off' | 'fallback' | 'early'
+
+// TrialPlanMode 为试用档（订阅不含此模型）的处理方式（TRIAL_PLAN_MODE）：learn 按被拒记录挡（默认），off 不按记录挡
+export type TrialPlanMode = 'learn' | 'off'
 
 // InvalidConfigValue 为一项取值无效、已按默认值生效的配置：value 为原值（凭据类配置不返回），reason 为服务端的说明，
 // environment 为取值来自进程环境变量（在设置页保存改不了它）

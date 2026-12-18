@@ -37,6 +37,17 @@ import { serverTime, useSecondClock } from '@/serverClock'
 import { overloadPauseAwaiting } from '@/overloadStatus'
 import { quotaProbeLimitMax, quotaProbeLimitValid } from '@/quotaProbe'
 import {
+  isTrialPlanKey,
+  isTrialPlanMode,
+  trialPlanFormFields,
+  trialPlanModeDefault,
+  trialPlanModeValid,
+  trialPlanRecheckDaysDefault,
+  trialPlanRecheckDaysMax,
+  trialPlanRecheckDaysValid,
+  trialPlanSnapshotValue,
+} from '@/trialPlan'
+import {
   antiTruncationFormFields,
   antiTruncationRoundsMax,
   antiTruncationRoundsValid,
@@ -95,6 +106,8 @@ type EditableKey =
   | 'extra_max_active_workers'
   | 'ultra_only_models'
   | 'paid_only_models'
+  | 'trial_plan_mode'
+  | 'trial_plan_recheck_days'
   | 'ultra_warm_worker_limit'
   | 'ultra_max_active_workers'
   | 'warm_startup_concurrency'
@@ -162,6 +175,8 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'extra_max_active_workers',
   'ultra_only_models',
   'paid_only_models',
+  'trial_plan_mode',
+  'trial_plan_recheck_days',
   'ultra_warm_worker_limit',
   'ultra_max_active_workers',
   'warm_startup_concurrency',
@@ -331,6 +346,8 @@ const form = reactive<ServiceConfig>({
   extra_max_active_workers: 50,
   ultra_only_models: [...DEFAULT_ULTRA_ONLY_MODELS],
   paid_only_models: [...DEFAULT_PAID_ONLY_MODELS],
+  trial_plan_mode: trialPlanModeDefault,
+  trial_plan_recheck_days: trialPlanRecheckDaysDefault,
   ultra_warm_worker_limit: 2,
   ultra_max_active_workers: 5,
   warm_startup_concurrency: 2,
@@ -501,14 +518,17 @@ const proxyTesting = ref(false)
 let applyDeferred = false
 let saveChain: Promise<unknown> = Promise.resolve()
 
-// snapshot 序列化可编辑字段，用于判断是否有未保存的修改；IP 池设置按固定的字段顺序序列化，不受服务端返回顺序影响
+// snapshot 序列化可编辑字段，用于判断是否有未保存的修改；IP 池设置按固定的字段顺序序列化，不受服务端返回顺序影响；
+// 试用档的两项服务端只在与默认值不同时返回，没收到时按默认值比较（与表单显示一致）
 function snapshot(source: ServiceConfig, keys: readonly EditableKey[] = EDITABLE_KEYS): string {
   return JSON.stringify(
-    keys.map((key) =>
-      key === 'proxy_pool' && source.proxy_pool !== undefined
-        ? cloneProxyPool(source.proxy_pool)
-        : source[key],
-    ),
+    keys.map((key) => {
+      if (key === 'proxy_pool' && source.proxy_pool !== undefined) {
+        return cloneProxyPool(source.proxy_pool)
+      }
+      if (isTrialPlanKey(key)) return trialPlanSnapshotValue(source, key)
+      return source[key]
+    }),
   )
 }
 
@@ -871,6 +891,11 @@ function validate(value: ServiceConfig): string {
   if (!autoBuiltinToolsValid(value.auto_builtin_tools)) {
     return t('settings.invalidAutoBuiltinTools')
   }
+  // 试用档：模式为 learn 或 off，复查天数为 0（不复查）到 90 的整数（旧版服务端不返回时没有这两项），与服务端校验一致
+  if (!trialPlanModeValid(value.trial_plan_mode)) return t('settings.invalidTrialPlanMode')
+  if (!trialPlanRecheckDaysValid(value.trial_plan_recheck_days)) {
+    return t('settings.invalidTrialPlanRecheckDays')
+  }
   const guard = value.downgrade_guard
   if (guard !== undefined && guard.enabled) {
     if (guard.models.length === 0) return t('settings.invalidDowngradeModels')
@@ -1005,6 +1030,14 @@ const antiTruncationFailure = computed<string>({
   set: (value) => {
     const mode: AntiTruncationFailure = value === 'error' ? 'error' : 'partial'
     form.anti_truncation_nonstream_failure = mode
+  },
+})
+
+// trialPlanMode 为“试用档处理方式”下拉框的 v-model：表单里这一项在旧版服务端时可能没有（按默认 learn 显示）
+const trialPlanMode = computed<string>({
+  get: () => form.trial_plan_mode ?? trialPlanModeDefault,
+  set: (value: string) => {
+    if (isTrialPlanMode(value)) form.trial_plan_mode = value
   },
 })
 
@@ -1346,6 +1379,8 @@ watch(
       Object.assign(form, antiTruncationFormFields(config))
       // 自动打开内置工具：旧版服务端不返回时按默认 early 显示（保存时旧版服务端忽略这个字段；新版服务端总是返回）
       form.auto_builtin_tools = autoBuiltinToolsFormField(config)
+      // 试用档的两项：新版服务端只在与默认值不同时返回，旧版服务端不返回；没收到时按默认值显示（保存时旧版服务端忽略这两个字段）
+      Object.assign(form, trialPlanFormFields(config))
       // 权益规则：新版服务端总是返回（没有规则时为空数组），旧版不返回时按默认值显示
       form.ultra_only_models = [...(config.ultra_only_models ?? DEFAULT_ULTRA_ONLY_MODELS)]
       ultraOnlyModelsText.value = form.ultra_only_models.join(', ')
@@ -1932,6 +1967,37 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <HelpText class="mt-2 block text-xs text-gray-500" :text="t('settings.tierRulesHelp')" />
+          <div class="mt-4 grid grid-cols-1 gap-4 md:grid-cols-3">
+            <label class="block">
+              <span class="mb-1 block text-sm font-medium text-gray-400">{{
+                t('settings.trialPlanMode')
+              }}</span>
+              <select
+                v-model="trialPlanMode"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                data-testid="settings-trial-plan-mode"
+              >
+                <option value="learn">{{ t('settings.trialPlanModeLearn') }}</option>
+                <option value="off">{{ t('settings.trialPlanModeOff') }}</option>
+              </select>
+            </label>
+            <label class="block">
+              <span class="mb-1 block text-sm font-medium text-gray-400">{{
+                t('settings.trialPlanRecheckDays')
+              }}</span>
+              <input
+                v-model.number="form.trial_plan_recheck_days"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                type="number"
+                min="0"
+                :max="trialPlanRecheckDaysMax"
+                step="1"
+                required
+                data-testid="settings-trial-plan-recheck-days"
+              />
+            </label>
+          </div>
+          <HelpText class="mt-2 block text-xs text-gray-500" :text="t('settings.trialPlanHelp')" />
         </div>
         <div class="mt-4 grid grid-cols-1 gap-4 border-t border-[#30363d] pt-4 md:grid-cols-2">
           <label class="block">

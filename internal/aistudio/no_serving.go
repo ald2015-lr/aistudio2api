@@ -54,6 +54,8 @@ type NoCandidateReport struct {
 	// Listed 为号池里目录列出该模型的账户数；其后为这些账户接不了的原因分布，按先后只计一项：停用、不可调度（需要登录等）、不在这次选号范围
 	// （指定账户、限定或排除列表）、按目录与通道能接（Servable）、权益不符、方法不符、这次可用的通道都不支持
 	Listed, Disabled, NotReady, Scoped, Servable, Tier, Method, Unsupported int
+	// PlanLimited 为只因试用档记录（订阅不含此模型，见 plan_limits.go）接不了的账户数，排在权益不符之后计
+	PlanLimited int
 	// Draining 为目录列出的账户里排空中的（分类时按忙碌处理，不会造成没有候选），AccountPaused 为 Build 暂停的账户数
 	Draining, AccountPaused int
 	// PlaygroundEnabled、BuildEnabled 为两个上游通道是否启用，BuildPaused 为 Build 生成全局暂停
@@ -136,6 +138,9 @@ func (report NoCandidateReport) Text() string {
 		report.NotReady, report.Scoped, report.Tier, report.Method, report.Unsupported, report.Servable, report.Draining, listed, index,
 		report.IndexCandidates, cooling(report.IndexCoolingFound), report.BruteCandidates, cooling(report.BruteCoolingFound), playground, build,
 	)
+	if report.PlanLimited > 0 {
+		text += fmt.Sprintf(" | 试用档不派=%d", report.PlanLimited)
+	}
 	if report.Rebuilt {
 		text += " | 已作废候选索引（下次选号重建）"
 	}
@@ -378,6 +383,9 @@ func (p *AccountPool) noCandidateReportLocked(selection AccountSelection, now ti
 		case inPlayground && !modelAllowedByTier(model, account.BenefitTier) || p.tierRuleExcludesLocked(account, selection.ModelID):
 			// 目录的访问模式或权益规则（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS，含 Build 独有的模型）不允许账户的权益
 			report.Tier++
+		case p.planLimitedLocked(account, selection):
+			// 不看试用档记录时能接：只因订阅不含此模型被挡（见 plan_limits.go）
+			report.PlanLimited++
 		case inPlayground && strings.TrimSpace(selection.Method) != "" && !hasMethod(model, selection.Method):
 			report.Method++
 		default:

@@ -385,6 +385,12 @@ const zhCN = {
     '账户的模型目录不一定标注哪些模型只限付费或只限 Ultra，这两份列表补上这一层：只收窄、不放宽（目录本身限制的模型仍按目录），按账户的真实权益判断，权益尚未读取的账户按 Free 处理，读到后自动恢复。写基础模型 ID（如 gemini-4-carbon，不要带 -high、-nothinking 等后缀，也不要带 long-、full- 前缀），覆盖它的全部后缀写法与目录别名，大小写不限。号池里没有账户能用的模型会从模型列表消失，请求按模型不可用返回 404。Google 以后放开时请从这里移除：目录标注了被排除的权益可用时，对应输入框下方会醒目提示；目录没有标注权益限制时，那里只用不醒目的说明列出靠规则挡住的账号，不必因此移除。修改后立即生效，进行中的请求不受影响。',
   'settings.tierRuleHintMarked':
     '{tier} 账号（{count} 个）的目录已标注 {model} 可用，确认 {tier} 能用后可从这里移除',
+  'settings.trialPlanMode': '试用档处理方式',
+  'settings.trialPlanModeLearn': 'learn：按被拒记录挡（默认）',
+  'settings.trialPlanModeOff': 'off：不按记录挡',
+  'settings.trialPlanRecheckDays': '试用档复查天数',
+  'settings.trialPlanHelp':
+    '试用、捆绑、免费学生等渠道的 Pro / Ultra 会员（官网用量页标 PRO TRIAL）调 gemini-4-neon 等模型时，Google 返回 403“Your Google AI subscription does not include access to this model.”。learn：按“账号 × 模型 × 通道”记住、选号时不再派这一格，能用的模型照常接；之前在这个模型上成功过的账号第一次只挡 1 小时，隔 30 分钟以上再被拒才挡满复查天数；升级时从已有的 403 记录里认出。off：不按记录挡，这句 403 照旧按 30 分钟、6 小时、次日零点的阶梯冷却（记录照记，切回 learn 立即恢复）。复查天数到期后等账号下一次日常目录同步放行一次复查，0 为不复查。与上面的权益规则是两回事：权益规则按权益档挡，试用档按实测被拒挡。修改后立即生效，进行中的请求不受影响。',
   'settings.tierRuleHintUnmarked':
     '{model}：{tiers}账号的目录没有标注权益限制，只靠这条规则不被选中。目录没有标注不代表这些账号能用，不必因此移除',
   'settings.tierRuleHintTier': '{tier}（{count} 个）',
@@ -1320,6 +1326,8 @@ const zhCN = {
   'settings.invalidOverloadPause': '模型过载刹车暂停应为 0（不刹车）或 5s 到 5m 的时长，例如 15s',
   'settings.invalidQuotaProbeLimit': '额度试探并发数应为 0（关闭）到 4 的整数',
   'settings.invalidTierRuleModels': '{field}不能写 long- 或 full- 开头的名称，请写基础模型 ID',
+  'settings.invalidTrialPlanMode': '试用档处理方式应为 learn 或 off',
+  'settings.invalidTrialPlanRecheckDays': '试用档复查天数应为 0（不复查）到 90 的整数',
   'settings.invalidUltraPrimaryQueueWait':
     'Ultra 主用模型排队上限应为 0（不排队）或不超过请求超时的时长，例如 10s',
   'settings.invalidListen': '监听地址格式应为 主机:端口',
@@ -2709,6 +2717,12 @@ const en: Record<TranslationKey, string> = {
     "Account model catalogs do not always mark which models are paid-only or Ultra-only, so these two lists add that layer. They only narrow, never widen (a model the catalog itself restricts stays restricted), use the account's real tier, and treat accounts whose tier has not been read yet as Free until it is read. Write the base model ID (for example gemini-4-carbon, without suffixes such as -high or -nothinking and without the long- or full- prefix); it covers every suffixed name and catalog alias, case-insensitively. A model no account in the pool can use disappears from the model list and requests for it return 404 model not available. Remove a model here once Google opens it up: a highlighted hint appears under the matching list when the catalogs mark an excluded tier as allowed; when the catalogs merely do not restrict it, a plain note there lists the accounts the rule keeps off it, which is no reason to remove it. Changes apply immediately and do not affect requests in progress.",
   'settings.tierRuleHintMarked':
     '{tier} account catalogs ({count}) mark {model} as available. Once you confirm {tier} accounts can use it, remove it here.',
+  'settings.trialPlanMode': 'Trial plan handling',
+  'settings.trialPlanModeLearn': 'learn: skip what was refused (default)',
+  'settings.trialPlanModeOff': 'off: do not skip',
+  'settings.trialPlanRecheckDays': 'Trial plan recheck days',
+  'settings.trialPlanHelp':
+    'Pro / Ultra members from trial, bundle, free student and similar channels (PRO TRIAL on the AI Studio usage page) get a 403 "Your Google AI subscription does not include access to this model." for gemini-4-neon and similar models. learn: remember it per account, model and channel and stop sending that cell, while the models the account can use keep working; an account that succeeded on the model before is first held for 1 hour only and held for the full recheck period once it is refused again at least 30 minutes later; existing 403 records are recognized on upgrade. off: do not skip; this 403 goes through the usual 30 minutes, 6 hours, next-midnight cool-down ladder (records are still kept and apply again when you switch back to learn). After the recheck days pass, one request is let through to recheck at the account\'s next daily catalog sync; 0 means never recheck. This is separate from the tier rules above: tier rules go by subscription tier, the trial plan goes by measured refusals. Changes apply immediately and do not affect requests in progress.',
   'settings.tierRuleHintUnmarked':
     '{model}: {tiers} account catalogs do not restrict it by tier, so only this rule keeps those accounts off it. An unmarked catalog does not mean they can use it, so this is no reason to remove it.',
   'settings.tierRuleHintTier': '{tier} ({count})',
@@ -3698,6 +3712,9 @@ const en: Record<TranslationKey, string> = {
   'settings.invalidQuotaProbeLimit': 'Quota probes at a time must be an integer from 0 (off) to 4',
   'settings.invalidTierRuleModels':
     '{field} cannot contain names starting with long- or full-; write the base model ID',
+  'settings.invalidTrialPlanMode': 'Trial plan handling must be learn or off',
+  'settings.invalidTrialPlanRecheckDays':
+    'Trial plan recheck days must be an integer from 0 (never) to 90',
   'settings.invalidUltraPrimaryQueueWait':
     'Ultra primary model queue limit must be 0 (never queue) or a duration not longer than the request timeout, such as 10s',
   'settings.invalidListen': 'Listen address must be host:port',

@@ -198,6 +198,10 @@ func (c *Config) resetKey(key string) {
 		c.UltraOnlyModels = slices.Clone(defaults.UltraOnlyModels)
 	case "PAID_ONLY_MODELS":
 		c.PaidOnlyModels = slices.Clone(defaults.PaidOnlyModels)
+	case "TRIAL_PLAN_MODE":
+		c.TrialPlanMode = defaults.TrialPlanMode
+	case "TRIAL_PLAN_RECHECK_DAYS":
+		c.TrialPlanRecheckDays = defaults.TrialPlanRecheckDays
 	case "ULTRA_PRIMARY_QUEUE_WAIT":
 		c.UltraPrimaryQueueWait = defaultPrimaryQueueWaitFor(c.RequestTimeout)
 	case "OTHER_QUEUE_WAIT":
@@ -447,6 +451,9 @@ var configChecks = []configCheck{
 	{keys: []string{"PAID_ONLY_MODELS"}, check: func(c Config) error {
 		return validateTierRuleModels("PAID_ONLY_MODELS", c.PaidOnlyModels)
 	}},
+	// 试用档（aistudio/plan_limits.go）：TRIAL_PLAN_MODE 为 learn 或 off，TRIAL_PLAN_RECHECK_DAYS 为 0 到 90 的整数
+	{keys: []string{"TRIAL_PLAN_MODE"}, check: func(c Config) error { return validateTrialPlanMode(NormalizeTrialPlanMode(c.TrialPlanMode)) }},
+	{keys: []string{"TRIAL_PLAN_RECHECK_DAYS"}, check: func(c Config) error { return validateTrialPlanRecheckDays(c.TrialPlanRecheckDays) }},
 	{keys: []string{"ULTRA_PRIMARY_QUEUE_WAIT"}, check: func(c Config) error {
 		if c.UltraPrimaryQueueWait < 0 {
 			return fmt.Errorf("ULTRA_PRIMARY_QUEUE_WAIT 必须是 0 或正数时长")

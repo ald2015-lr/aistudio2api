@@ -283,18 +283,24 @@ func accountBootstrapModelsLocked(account *Account) []string {
 }
 
 // accountWarmCoverageLocked 返回账户目录中可生成的模型数（PreferWarmPool 的排序依据）：权益规则（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS）
-// 排除的模型不计。目录、权益或规则变化时才重算（规则按 tierRulesVersion 判断）；调用方持有 p.mu
+// 排除的模型与试用档记录挡住的模型（见 plan_limits.go）不计。目录、权益、规则或试用档状态变化时才重算（规则按 tierRulesVersion、
+// 试用档按 plan.version 判断）；调用方持有 p.mu
 func (p *AccountPool) accountWarmCoverageLocked(account *Account) int {
 	if account.warmCoverageSource != nil && sameModelSlice(account.warmCoverageSource, account.Models) &&
-		account.warmCoverageTier == account.BenefitTier && account.warmCoverageRules == p.tierRulesVersion {
+		account.warmCoverageTier == account.BenefitTier && account.warmCoverageRules == p.tierRulesVersion &&
+		account.warmCoveragePlan == p.plan.version {
 		return account.warmCoverage
 	}
 	coverage := 0
+	// 按版本缓存：待复查的试用档记录按能接算，不看此刻有没有复查在途（见 plan_limits.go 的 planState.steady）
+	p.plan.steady = true
 	for _, model := range account.Models {
-		if account.SupportsMethod(model.ID, "generateContent") && p.tierRuleAllowsAccountModelLocked(account, model) {
+		if account.SupportsMethod(model.ID, "generateContent") && p.tierRuleAllowsAccountModelLocked(account, model) &&
+			p.planAllowsLocked(account, ChannelPlayground, AccountSelection{ModelID: model.ID, Method: "generateContent"}) {
 			coverage++
 		}
 	}
+	p.plan.steady = false
 	account.warmCoverage = coverage
 	account.warmCoverageSource = account.Models
 	if account.warmCoverageSource == nil {
@@ -302,6 +308,7 @@ func (p *AccountPool) accountWarmCoverageLocked(account *Account) int {
 	}
 	account.warmCoverageTier = account.BenefitTier
 	account.warmCoverageRules = p.tierRulesVersion
+	account.warmCoveragePlan = p.plan.version
 	return coverage
 }
 

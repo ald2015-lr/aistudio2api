@@ -430,6 +430,12 @@ func accountLevelPermissionDenied(message string) bool {
 	return strings.Contains(lower, "verify-account") || strings.Contains(lower, "must be verified")
 }
 
+// planLimitedDenied 判断 403 原文是试用档的“订阅不含此模型”（Your Google AI subscription does not include access to this model.，
+// 见 plan_limits.go）：不分大小写，含 subscription does not include access 即算。Google 换了措辞或语言时认不出，照旧走阶梯冷却
+func planLimitedDenied(message string) bool {
+	return strings.Contains(strings.ToLower(message), "subscription does not include access")
+}
+
 // verifyModels 返回账户登记里返回过账户级 403（需要验证账号，见 accountLevelPermissionDenied）的模型：按 normalizeGuardModel 归一、
 // 去重、排序。登记按模型一条，同一模型的 Playground 与 Build 在同一条的 Channels 里，只算一个；不看条目新旧（登记不过期，
 // 旧记录里在多个模型上要求验证的账户本来就是整户的）
@@ -557,8 +563,11 @@ func (registry *permissionDeniedRegistry) dropSystemic(
 	dropped := 0
 	for accountID, account := range registry.accounts {
 		model := account.Models[modelID]
-		// 需要验证账号的条目不撤销：号池级判定本来就不计它们（见 runtime 的 verifyRequired），撤销只会留下没有登记的长期暂停
-		if model == nil || model.FirstAt.Before(since) || inPool != nil && !inPool(accountID) || accountLevelPermissionDenied(model.Message) {
+		// 需要验证账号的条目不撤销：号池级判定本来就不计它们（见 runtime 的 verifyRequired），撤销只会留下没有登记的长期暂停；
+		// 订阅不含此模型（试用档）的条目在 TRIAL_PLAN_MODE 不是 off 时同样不撤销：它是账号自己的订阅，不参与号池级判定（见 plan_limits.go）；
+		// off 时它照旧参与判定，与改动前一样撤销
+		if model == nil || model.FirstAt.Before(since) || inPool != nil && !inPool(accountID) || accountLevelPermissionDenied(model.Message) ||
+			planLimitedDenied(model.Message) && pool.PlanLimitsActive() {
 			continue
 		}
 		delete(account.Models, modelID)
@@ -929,7 +938,12 @@ func (service *trackedService) clearPermissionDeniedState(accountID string, sour
 // （见 permissionDeniedRegistry.succeededAt：整户时任一模型、单个模型时这个模型本身，租约晚于最近一次需要验证账号的 403）时清除全部登记，
 // 并清除它全部 403 冷却与暂停，账户已在官网完成验证后立即重新参与这些模型的调度。只在一个模型上要求验证的账户，别的模型成功不解除它
 func (service *trackedService) permissionDeniedSucceeded(accountID string, modelID string, channel aistudio.Channel, checkedAt time.Time) {
-	if service == nil || !service.permissionDenied.succeededAt(accountID, modelID, channel, checkedAt) {
+	if service == nil {
+		return
+	}
+	// 试用档记录（订阅不含此模型）：这一格成功即清（见 plan_limits.go）
+	service.planLimitSucceeded(accountID, modelID, channel, checkedAt)
+	if !service.permissionDenied.succeededAt(accountID, modelID, channel, checkedAt) {
 		return
 	}
 	service.forbidden.forgetAccount(accountID)
@@ -1361,9 +1375,16 @@ func (admin *runtimeAdmin) ClearPermissionDenied(
 	if admin.service != nil {
 		registry = admin.service.permissionDenied
 	}
+	// 订阅不含此模型（试用档）的条目：同时清这些账户这些模型的试用档记录（见 plan_limits.go），在清登记之前取出
+	planModels := registry.planModels(accountIDs, input.All)
 	cleared := registry.clear(accountIDs, input.All)
 	if len(cleared) > 0 {
 		admin.requests.log("auth", "INFO", fmt.Sprintf("已清除 403 无权限账户记录 | 账户=%d", len(cleared)))
+	}
+	for _, accountID := range cleared {
+		if models := planModels[accountID]; len(models) > 0 {
+			admin.service.clearPlanLimitsOf(accountID, models, "管理页清除 403 记录")
+		}
 	}
 	// 按账户清除时解除指定的账户：登记表里清到的（登记表的写法），以及登记表里没有、暂停还在的（管理页“解除暂停”传入的账户）
 	lifted := admin.service.liftVerifyRequiredPauses(append(cleared, accountIDs...), input.All, time.Now())
@@ -1553,6 +1574,90 @@ func (registry *permissionDeniedRegistry) stageAccount(accountID string, raw jso
 	copied := clonePermissionDeniedAccount(account)
 	registry.mu.Unlock()
 	return copied, nil
+}
+
+// planRegistryEntry 为 403 登记里一个原文是“订阅不含此模型”的模型条目（启动播种用，见 plan_limits.go）
+type planRegistryEntry struct {
+	modelID  string
+	channels []string
+	firstAt  time.Time
+	lastAt   time.Time
+	count    int
+}
+
+// planEntries 返回登记里原文是“订阅不含此模型”的条目（按账户，每个账户按模型排序）
+func (registry *permissionDeniedRegistry) planEntries() map[string][]planRegistryEntry {
+	if registry == nil {
+		return nil
+	}
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+	entries := make(map[string][]planRegistryEntry)
+	for accountID, account := range registry.accounts {
+		for modelID, model := range account.Models {
+			if model == nil || len(model.Channels) == 0 || !planLimitedDenied(model.Message) {
+				continue
+			}
+			entries[accountID] = append(entries[accountID], planRegistryEntry{
+				modelID: modelID, channels: slices.Clone(model.Channels), firstAt: model.FirstAt, lastAt: model.LastAt, count: model.Count,
+			})
+		}
+	}
+	for _, list := range entries {
+		slices.SortFunc(list, func(a, b planRegistryEntry) int { return strings.Compare(a.modelID, b.modelID) })
+	}
+	return entries
+}
+
+// planModels 返回指定账户（all 时为全部）登记里原文是“订阅不含此模型”的模型，键为登记表里的账户 ID（匹配规则同 clear）
+func (registry *permissionDeniedRegistry) planModels(accountIDs []string, all bool) map[string][]string {
+	if registry == nil {
+		return nil
+	}
+	registry.mu.RLock()
+	defer registry.mu.RUnlock()
+	models := make(map[string][]string)
+	for accountID, account := range registry.accounts {
+		if !all && !slices.ContainsFunc(accountIDs, func(requested string) bool {
+			return requested == accountID || strings.EqualFold(requested, accountID)
+		}) {
+			continue
+		}
+		for modelID, model := range account.Models {
+			if model != nil && planLimitedDenied(model.Message) {
+				models[accountID] = append(models[accountID], modelID)
+			}
+		}
+		slices.Sort(models[accountID])
+	}
+	return models
+}
+
+// dropPlanEntries 删掉账户登记里原文是“订阅不含此模型”的条目（管理页清除试用档记录时连同 403 登记一起清），返回删掉的模型数
+func (registry *permissionDeniedRegistry) dropPlanEntries(accountID string) int {
+	if registry == nil {
+		return 0
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	account := registry.accounts[accountID]
+	if account == nil {
+		return 0
+	}
+	dropped := 0
+	for modelID, model := range account.Models {
+		if model != nil && planLimitedDenied(model.Message) {
+			delete(account.Models, modelID)
+			dropped++
+		}
+	}
+	if len(account.Models) == 0 {
+		delete(registry.accounts, accountID)
+	}
+	if dropped > 0 {
+		registry.scheduleSaveLocked()
+	}
+	return dropped
 }
 
 // levelEntriesOf 返回账户在登记里保存的冷却档位（同 levelEntries，只取这个账户）

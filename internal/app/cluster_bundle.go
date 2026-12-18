@@ -362,6 +362,8 @@ func (admin *runtimeAdmin) applyImportedAccount(accountID string, imported regis
 	if !forbiddenStale {
 		applied.Levels = service.seedForbiddenLevelsOf(accountID, now)
 		service.restoreOrgDisabledOf(accountID, now)
+		// 试用档记录随账户目录的运行态迁来；登记里有、运行态里还没有的格同样补种（与启动时相同，见 plan_limits.go）
+		service.seedPlanLimits(now, accountID)
 	}
 	if !authStale {
 		service.restoreAuthRequiredOf(accountID, now)

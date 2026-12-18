@@ -187,6 +187,9 @@ func newRuntime(
 	// 两个及以上模型、还没有暂停的补写整户暂停。要在对照之后（认证文件已更新的账户先清除登记）、首次预热之前，免得预热为它们冷启动 Worker
 	// 只为再吃一次 403，也免得只在一个模型上要求验证的账户的 Worker 被当成整户暂停释放
 	service.reconcileVerifyRequiredPauses(time.Now())
+	// 试用档记录（订阅不含此模型，见 plan_limits.go）：从 403 登记补种，并删掉对应通道的阶梯冷却；只补最近一次清除之后的、还没有记录的格，
+	// 每次启动都跑、结果一样。要在首次预热之前
+	service.seedPlanLimits(time.Now())
 	service.ignoreSeed.Store(cfg.IgnoreClientSeed)
 	service.repeatNonce.Store(cfg.RepeatPromptNonce)
 	service.minOutputTokens.Store(int64(cfg.MinOutputTokens))
@@ -328,6 +331,9 @@ func configurePool(pool *aistudio.AccountPool, cfg config.Config) {
 	pool.SetExtraPoolRules(extraRulesOf(cfg))
 	// 权益规则（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS）：第一次建立候选集之前写入；运行中由 applyLiveFields 热更新
 	pool.SetModelTierRules(cfg.UltraOnlyModels, cfg.PaidOnlyModels)
+	// 试用档（TRIAL_PLAN_MODE、TRIAL_PLAN_RECHECK_DAYS，见 plan_limits.go）：启动播种之前写入；运行中由 applyLiveFields 热更新
+	pool.SetPlanLimitMode(config.TrialPlanOff(cfg.TrialPlanMode))
+	pool.SetPlanRecheckDays(cfg.TrialPlanRecheckDays)
 	// 账户池构造时不限速（0），这里按配置打开；运行中由 applyLiveFields 热更新
 	pool.SetAccountRateLimit(cfg.AccountRPMLimit)
 }
@@ -7333,7 +7339,8 @@ func (service *trackedService) generateForModel(
 		// 带图 Interaction 请求的 403 与账户无关，不计入
 		// 需要验证账号的 403 不计入：单个模型的按模型长冷却、两个及以上模型的整户暂停都比这 30 分钟的自动暂停强；计入时同一次尝试里
 		// 先写的 30 分钟全局冷却会让随后的整户暂停按检查时间被当作陈旧跳过（日志却照写“账号暂停调度”）
-		if isPermissionDenied(attemptErr) && !imageDenied && !accountLevelPermissionDenied(attemptErr.Error()) {
+		// 订阅不含此模型（试用档，见 plan_limits.go）同样不计入：它只是这个模型不在账号的订阅里
+		if isPermissionDenied(attemptErr) && !imageDenied && !accountLevelPermissionDenied(attemptErr.Error()) && !service.planLimitedActive(attemptErr) {
 			service.recordForbiddenPause(lease, request.AccountID, accountLabel, modelID)
 		}
 		// 单个模型返回 403 无权限（常见于免费账号调用付费模型）：对该账号该通道的这个模型写入冷却，时长按 24 小时内该通道的次数递增
@@ -7917,6 +7924,10 @@ func (service *trackedService) applyModelDenied(
 	requestCtx context.Context, lease *aistudio.AccountLease, requestID string, accountID string, accountLabel string, modelID string,
 	scope aistudio.PoolScope, message error, err error, deniedRequest func() *permissionDeniedRequest, otherChannel func() bool,
 ) modelDeniedOutcome {
+	// 订阅不含此模型（试用档）：不进号池级 403 判定、不走阶梯冷却，按“号 × 模型 × 通道”记住（见 plan_limits.go）
+	if service.planLimitedActive(err) {
+		return service.applyPlanLimited(lease, accountID, accountLabel, modelID, message, deniedRequest, otherChannel)
+	}
 	var outcome modelDeniedOutcome
 	verifyRequired := accountLevelPermissionDenied(err.Error())
 	if !verifyRequired && service.forbidden.observeModelDenied(scope, accountID, modelID, time.Now()) {
@@ -7930,7 +7941,12 @@ func (service *trackedService) applyModelDenied(
 		return outcome
 	}
 	// 登记为 403 无权限账户，管理页单独列出（多半是没有同意 Google 的政策，重新获取认证文件上传后清除，见 permission_denied.go）
-	service.recordPermissionDenied(accountID, modelID, lease.Channel(), message.Error(), time.Now(), deniedRequest())
+	recordedAt := time.Now()
+	service.recordPermissionDenied(accountID, modelID, lease.Channel(), message.Error(), recordedAt, deniedRequest())
+	if planLimitedDenied(err.Error()) {
+		// TRIAL_PLAN_MODE=off：试用档记录照记、不挡，这句 403 照旧走下面的阶梯冷却（见 plan_limits.go 的 learnPlanLimitOff）
+		service.learnPlanLimitOff(lease, accountID, accountLabel, modelID, recordedAt)
+	}
 	// verifyModelOnly：本请求按已冷却换号（与组织停用一样不计连续失败上限、不退避，只受每请求换号硬上限约束），不在同账号另一通道再试（两个通道都已暂停）
 	if verifyRequired && len(service.permissionDenied.verifyModels(accountID)) < verifyAccountWideModels {
 		if stateErr := service.markModelVerifyRequired(lease, accountLabel, modelID); stateErr != nil {
