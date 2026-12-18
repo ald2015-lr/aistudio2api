@@ -193,8 +193,9 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 顶层 image_config 在模型名解析之后按合并目录决定（见 applyChatImageConfig）：不是图片模型时丢掉（发出的请求与没写时相同），不在 NB3 范围的
-	// 图片模型只取宽高比与分辨率，NB3 范围全部校验（写错时 400）
-	if err := s.applyImageOptions(r.Context(), &generateRequest, imageRequestOptions{field: chatImageConfigField, chat: request.ImageConfig}); err != nil {
+	// 图片模型只取宽高比与分辨率，NB3 范围全部校验（写错时 400）；format 为要在本机转换的输出格式（没要求或不转换时为 nil）
+	format, err := s.applyImageOptions(r.Context(), &generateRequest, imageRequestOptions{field: chatImageConfigField, chat: request.ImageConfig})
+	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return
 	}
@@ -210,12 +211,15 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	events = withHiddenReasoning(r.Context(), events, hideThought)
+	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
+	events = convertImageEvents(r.Context(), events, format)
 	created := time.Now().Unix()
 	if request.Stream {
 		// 额度用完改用了其他模型时报告实际使用的模型（流式收到首个事件后才确定，流内各块另按它更新，见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)
-		// 隐藏思维链时首个事件（思考）在过滤中被丢掉：按首个事件没到处理，提交时照样写一块心跳（见 handleGeminiGenerate）
-		s.streamChatCompletion(w, r, request, requestID, created, events, eventReady && !hideThought)
+		// 隐藏思维链时首个事件（思考）在过滤中被丢掉、转换图片格式时首个事件要经过转换的过滤：按首个事件没到处理，提交时照样写一块心跳
+		// （见 handleGeminiGenerate）
+		s.streamChatCompletion(w, r, request, requestID, created, events, eventReady && !hideThought && format == nil)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events, nil)

@@ -915,7 +915,10 @@ INFO  service  模型历史里有 1 个 SVG 改为源码文字发送
 | `<字段> 只对 Nano Banana 3 这类图片模型生效（<模型> 不在范围内），已忽略` | Gemini 原生请求写了 NB3 范围才生效的图片背景或任务（`<字段>` 为写了值的 `generationConfig.imageConfig.background`、`generationConfig.imageConfig.task`、`generationConfig.responseFormat.image.background`，以“、”分隔），而模型不在 NB3 范围（合并目录里查不到或目录取不到时同样；`<模型>` 为解析到的目录 ID，用目录别名请求时也写正式 ID，查不到时为请求的名称）：不解析、不报错（写错的值也一样），发出的请求与没写这些字段时相同。规则见 [protocol.md](protocol.md) 的 Gemini GenerateContent 一节 |
 | `image_config 只对图片模型生效（<模型> 不是图片模型），已忽略，发出的请求与没写时相同` | OpenAI Chat 请求写了顶层 `image_config`（null 不算），而模型不是图片模型（文本、语音、Omni 等；合并目录里查不到或目录取不到时同样；`<模型>` 为解析到的目录 ID，查不到时为请求的名称）：不解析、不报错，整个丢掉，发出的请求与没写时逐字节相同（自动工具、续写计划、随机后缀照旧）。规则见 [protocol.md](protocol.md#图片设置nb3) |
 | `image_config.background、task 只对 Nano Banana 3 这类图片模型生效，已忽略；宽高比与分辨率照常生效` | OpenAI Chat 的 `image_config` 写了 `background` 或 `task`，模型是不在 NB3 范围的图片模型：两项不发送、不校验，`aspect_ratio`、`image_size` 照常发送 |
-| `image_config.output_format、output_compression 暂不支持，按模型原样返回` | OpenAI Chat 的 `image_config` 写了 `output_format` 或 `output_compression`，模型是图片模型：本服务还不转换图片格式，按模型输出的格式原样返回。不是图片模型时不写这一行，只写上面“只对图片模型生效”那一行 |
+| `输出格式只对 Nano Banana 3 这类图片模型在本机转换（<模型> 不在范围内），按模型原样返回` | Gemini 原生请求写了输出格式（`imageConfig.outputMimeType`、`outputCompressionQuality`、`imageOutputOptions`、`responseFormat.image.mimeType`），或 OpenAI Chat 的 `image_config` 写了 `output_format`、`output_compression`，而模型不在 NB3 范围（Gemini 含合并目录里查不到或目录取不到；Chat 为不在 NB3 范围的图片模型，不是图片模型时只写上面“只对图片模型生效”那一行）：不解析、不报错、不转换，按模型输出的格式原样返回。与背景、任务的说明同时出现时各写一行。规则见 [protocol.md](protocol.md#图片设置nb3) 的“本机输出格式转换” |
+| `webp 不在本机转换（不引入新库），按模型原样返回` | NB3 的请求要求 webp 输出：本服务只用 Go 标准库，没有 webp 编码，按模型输出的格式原样返回 |
+| `透明背景不转成 JPEG，按模型原样返回` | NB3 的请求要求透明背景（`background` 为 `transparent`）又要 JPEG 输出：JPEG 没有透明通道，不转换，按模型输出的格式原样返回 |
+| `8K 图片不在本机转换，按模型原样返回` | NB3 的请求尺寸为 `8K`（含 `IMAGE_SIZE_EIGHT_K`）又要求了输出格式：图片可能几十 MB，不在本机转换，按模型输出的格式原样返回 |
 | `图片 output_format=<格式>：本服务不转码，按模型输出的格式原样返回（响应的 output_format 为实际格式）` | gpt-image 客户端要求 `jpeg`、`webp` 等格式：不转码，响应顶层 `output_format` 写实际格式（通常为 `png`） |
 | `模型历史里有 <N> 个上游不接受的内联媒体，已去掉、不发给上游（原样发送会被拒绝；带思考签名的留下签名，从本服务链接恢复的换回链接文本） \| 类型=<类型> <个数>、…` | assistant（model）消息里有上游不接受的内联媒体（`application/octet-stream` 的二进制、AVIF、7z、Matroska、`audio/x-m4a` 等，规则见 [protocol.md](protocol.md) 的“模型历史里上游不接受的内联媒体”）：去掉后发送，原样发出会被上游以 400 拒绝、客户端回传同一段历史时整段会话每轮都 400。类型为去掉参数、转小写的基础类型（没有声明为“未声明”，写法不合规为“无法解析”），按出现顺序最多分别列 6 种、其余合计，不写媒体内容与客户端原文。按文件头认得出、只是标错类型的图片改成标准 MIME 发送，不记这一行 |
 
@@ -923,6 +926,13 @@ INFO  service  模型历史里有 1 个 SVG 改为源码文字发送
 WARN  service  图片 size 1024x1792 按最接近的宽高比 9:16 发送（不缩放、不裁切）
 WARN  service  模型历史里有 2 个上游不接受的内联媒体，已去掉、不发给上游（原样发送会被拒绝；带思考签名的留下签名，从本服务链接恢复的换回链接文本） | 类型=image/avif 1、application/x-7z-compressed 1
 ```
+
+NB3 的本机输出格式转换（见 [protocol.md](protocol.md#图片设置nb3)）在事件开始返回之后才进行，不能再写请求说明：一张图片没有转换时按模型原样返回，客户端照常收到 200；原因写进该请求在请求日志里的错误列（已有错误时不覆盖），错误列非空，所以这一行请求日志按“请求失败”（ERROR，`state=failed`）记，用量账本同样记为失败（与“媒体保存失败，本次改为内联输出”相同；超过像素上限不是出错，也这样记），排查记录与运行日志（WARN，带 `request_id`）写同一句。客户端已断开（转换前或等转换名额时）的不转换、不写：
+
+| 错误列 | 含义 |
+| --- | --- |
+| `图片转码失败，本次按模型原样返回: <原因>` | 解码或编码失败（例如模型给了 webp 或内容残缺的图片），`<原因>` 为读取尺寸、解码或编码的错误 |
+| `图片超过本机转换像素上限，本次按模型原样返回` | 图片宽×高超过 2000 万像素，不在本机转换 |
 
 Anthropic `max_tokens` 为 `0` 的预热请求不调用上游、不进入生成服务，没有请求进度；请求结果写一行 INFO `预热完成（max_tokens 为 0，未调用上游，不计入用量账本）`（带模型、没有账户，状态 `completed`；模型不存在的 404 照常记“请求失败”），预热请求（含这类 404）都不写入用量账本，开启 `REQUEST_BODY_LOG` 时也不保存正文；排查记录（`/trace/`）的时间线写一行 `max_tokens 为 0：只做提示缓存预热，不调用上游，返回空内容、stop_reason 为 max_tokens（input_tokens 为本地估算）`。
 
@@ -1044,7 +1054,7 @@ WARN  service        视频模型带图请求被官网拒绝（没有权限）�
 
 生成服务的运行日志在管理页保存 `OMNI_IMAGE_BINDING` 且取值变化时写一行 INFO `视频模型带图校验值设置已更新并立即生效 | 开启=<BOOL>（OMNI_IMAGE_BINDING）`，下一次尝试起按新值计算 binding。
 
-管理页保存生成媒体输出设置且取值变化时写一行 INFO `媒体输出设置已更新并立即生效 | 输出=<inline/url> | 链接地址=<地址/按请求地址> | 保存期限=<时长/不清理> | 总量上限=<大小/不限>`，之后进入的请求按新设置输出。`MEDIA_OUTPUT=url` 只对视频与音频生效：图片（画图模型的输出与任何 `image/*` 媒体）总是按官网原样以 Base64 内联返回，不保存到 `runtime/media/`，媒体目录与清理日志里只会有视频与音频；视频或音频保存失败时这一个媒体改为内联输出，访问日志的错误写 `媒体保存失败，本次改为内联输出: <原因>`，请求照常成功。
+管理页保存生成媒体输出设置且取值变化时写一行 INFO `媒体输出设置已更新并立即生效 | 输出=<inline/url> | 链接地址=<地址/按请求地址> | 保存期限=<时长/不清理> | 总量上限=<大小/不限>`，之后进入的请求按新设置输出。`MEDIA_OUTPUT=url` 只对视频与音频生效：图片（画图模型的输出与任何 `image/*` 媒体）总是按官网原样以 Base64 内联返回，不保存到 `runtime/media/`，媒体目录与清理日志里只会有视频与音频；视频或音频保存失败时这一个媒体改为内联输出，访问日志的错误写 `媒体保存失败，本次改为内联输出: <原因>`，客户端照常收到成功响应（错误列非空，这一行请求日志按“请求失败”记，用量账本同样记为失败）。
 
 经排查路由（`/trace/`）的 Omni 请求，排查记录的 `attempts[].requests` 有发往上游的 CreateInteractionStream 请求体（图片 Base64 只留长度、指纹与开头），`attempts[].upstream_head` 为上游原始响应开头（上游返回 HTTP 错误时为错误响应体），`timeline` 有上面的请求结构摘要与 4xx 证据行（与请求日志同一行，来源为执行账号），`notes` 有 `CreateInteractionStream binding | 字节=<N> | sha256=<HEX>`（参与 WAA proof 的 binding 字符串的字节数与摘要，与官网页面算 proof 时的输入对照用；`OMNI_IMAGE_BINDING` 开启且带图时字节数含图片 Base64，是否计入见请求结构摘要的 `校验值含图片`）。
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -55,6 +56,14 @@ func (service *imageOptionsCatalogService) Models(context.Context) ([]aistudio.M
 // applyImageOptions，返回整理前后的请求
 func imageOptionsApply(t *testing.T, s *server, model string, config string) (before aistudio.GenerateRequest, after aistudio.GenerateRequest, err error) {
 	t.Helper()
+	before, after, _, err = imageOptionsApplyFormat(t, s, model, config)
+	return before, after, err
+}
+
+// imageOptionsApplyFormat 同 imageOptionsApply，另返回要在本机转换的输出格式
+func imageOptionsApplyFormat(t *testing.T, s *server, model string, config string) (before aistudio.GenerateRequest, after aistudio.GenerateRequest,
+	format *outputImageFormat, err error) {
+	t.Helper()
 	var input geminiRequest
 	if err := json.Unmarshal([]byte(`{"contents":[{"role":"user","parts":[{"text":"draw"}]}],`+config+`}`), &input); err != nil {
 		t.Fatalf("%s：%v", config, err)
@@ -76,11 +85,11 @@ func imageOptionsApply(t *testing.T, s *server, model string, config string) (be
 	if original != nil {
 		snapshot = *original
 	}
-	err = s.applyImageOptions(context.Background(), &request, input.GenerationConfig.imageOptions())
+	format, err = s.applyImageOptions(context.Background(), &request, input.GenerationConfig.imageOptions())
 	if original != nil && *original != snapshot {
 		t.Fatalf("%s：applyImageOptions 改动了原来的 ImageConfig：%+v", config, *original)
 	}
-	return before, request, err
+	return before, request, format, err
 }
 
 // TestGeminiImageOptionsNB3 NB3：任务（原项目 v0.4.1 TestGeminiResponseFormatImageMIME 里与任务有关的 4 例）、背景的各种写法（大小写、BACKGROUND_ 前缀、
@@ -494,6 +503,253 @@ func TestGeminiImageOptionsCatalogAlias(t *testing.T) {
 		want := imageOptionsIgnoredNote([]string{"generationConfig.imageConfig.background", "generationConfig.imageConfig.task"}, name)
 		if err != nil || request.Config.ImageConfig == nil || *request.Config.ImageConfig != (aistudio.ImageConfig{}) || len(request.Notes) != 1 || request.Notes[0] != want {
 			t.Fatalf("%q：%v %+v %q", name, err, request.Config.ImageConfig, request.Notes)
+		}
+	}
+}
+
+// TestGeminiImageOutputFormat NB3 的输出格式（outputMimeType、outputCompressionQuality、imageOutputOptions、responseFormat.image.mimeType）：原项目
+// v0.4.1 TestGeminiResponseFormatImageMIME 里其余 11 例（期望改为 outputImageFormat；invalid mime 的文案改为不回显客户端的值），另加各写法的
+// 优先级、压缩质量的写法、snake_case、写错与类型不对的英文报错（含禁词的写法不带禁词，背景与任务先报）、不转换的三种情形（webp、透明背景要 JPEG、
+// 8K）的说明。只写输出格式时图片设置与没写时相同（输出格式不发给上游）
+func TestGeminiImageOutputFormat(t *testing.T) {
+	s := &server{service: modelListService{models: imageOptionsModels()}}
+	format := func(mimeType string, compression ...int) *outputImageFormat {
+		result := &outputImageFormat{MIME: mimeType}
+		if len(compression) > 0 {
+			result.Compression = &compression[0]
+		}
+		return result
+	}
+	const (
+		mimeError        = "generationConfig.imageConfig.outputMimeType must be image/png, image/jpeg or image/webp"
+		optionsMIMEError = "generationConfig.imageConfig.imageOutputOptions.mimeType must be image/png, image/jpeg or image/webp"
+		formatMIMEError  = "generationConfig.responseFormat.image.mimeType must be IMAGE_PNG or IMAGE_JPEG"
+		qualityError     = "generationConfig.imageConfig.outputCompressionQuality must be between 0 and 100"
+		optionsQuality   = "generationConfig.imageConfig.imageOutputOptions.compressionQuality must be between 0 and 100"
+		optionsObject    = "generationConfig.imageConfig.imageOutputOptions must be an object"
+	)
+	for _, test := range []struct {
+		name   string
+		config string
+		want   *outputImageFormat
+		notes  []string
+		err    string
+	}{
+		// 原项目的 11 例
+		{"PNG", `"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`, format("image/png"), nil, ""},
+		{"JPEG", `"responseFormat":{"image":{"mimeType":"image_jpeg"}}`, format("image/jpeg"), nil, ""},
+		{"unspecified", `"responseFormat":{"image":{"mimeType":"MIME_TYPE_UNSPECIFIED"}}`, nil, nil, ""},
+		{"last mime overrides", `"responseFormat":[{"image":{"mimeType":"IMAGE_PNG"}},{"image":{"mimeType":"IMAGE_JPEG"}}]`, format("image/jpeg"), nil, ""},
+		{"PNG with transparent", `"imageConfig":{"background":"TRANSPARENT"},"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`, format("image/png"), nil, ""},
+		{"PNG mime string", `"responseFormat":{"image":{"mimeType":"image/png"}}`, format("image/png"), nil, ""},
+		{"imageOutputOptions PNG", `"imageConfig":{"imageOutputOptions":{"mimeType":"image/png"}}`, format("image/png"), nil, ""},
+		{"outputMimeType JPEG", `"imageConfig":{"outputMimeType":"image/jpeg","outputCompressionQuality":85}`, format("image/jpeg", 85), nil, ""},
+		{"responseFormat overrides imageConfig mime", `"imageConfig":{"outputMimeType":"image/jpeg"},"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`,
+			format("image/png"), nil, ""},
+		{"invalid compression", `"imageConfig":{"outputCompressionQuality":101}`, nil, nil, qualityError},
+		{"invalid mime", `"responseFormat":{"image":{"mimeType":"IMAGE_WEBP"}}`, nil, nil, formatMIMEError},
+		// 优先级与写法
+		{"imageOutputOptions 覆盖 outputMimeType", `"imageConfig":{"outputMimeType":"image/png","imageOutputOptions":{"mimeType":"IMAGE_JPEG","compressionQuality":70},"outputCompressionQuality":40}`,
+			format("image/jpeg", 70), nil, ""},
+		{"imageOutputOptions 只写质量", `"imageConfig":{"outputMimeType":"image/jpeg","outputCompressionQuality":40,"imageOutputOptions":{"compressionQuality":0}}`,
+			format("image/jpeg", 0), nil, ""},
+		{"responseFormat 的 unspecified 不覆盖", `"imageConfig":{"outputMimeType":"IMAGE_JPEG"},"responseFormat":{"image":{"mimeType":"MIME_TYPE_UNSPECIFIED"}}`,
+			format("image/jpeg"), nil, ""},
+		{"大小写与空白", `"imageConfig":{"outputMimeType":" Image/JPEG "}`, format("image/jpeg"), nil, ""},
+		{"空串与 null", `"imageConfig":{"outputMimeType":"","outputCompressionQuality":null,"imageOutputOptions":null},"responseFormat":{"image":{"mimeType":null}}`, nil, nil, ""},
+		{"只给质量", `"imageConfig":{"outputCompressionQuality":40}`, format("", 40), nil, ""},
+		{"质量写成 85.0", `"imageConfig":{"outputMimeType":"image/jpeg","outputCompressionQuality":85.0}`, format("image/jpeg", 85), nil, ""},
+		{"质量 0 与 100", `"imageConfig":{"outputCompressionQuality":0,"imageOutputOptions":{"compressionQuality":100}}`, format("", 100), nil, ""},
+		{"snake_case", `"generation_config":{"image_config":{"output_mime_type":"image/jpeg","output_compression_quality":60}}`, format("image/jpeg", 60), nil, ""},
+		{"snake_case 的 imageOutputOptions", `"generation_config":{"image_config":{"image_output_options":{"mime_type":"image/png"}}}`, format("image/png"), nil, ""},
+		{"snake_case 的 responseFormat", `"generation_config":{"response_format":{"image":{"mime_type":"IMAGE_JPEG"}}}`, format("image/jpeg"), nil, ""},
+		// 不转换的情形
+		{"webp", `"imageConfig":{"outputMimeType":"image/webp","outputCompressionQuality":50}`, nil, []string{imageOutputWebPNote}, ""},
+		{"imageOutputOptions 的 webp", `"imageConfig":{"imageOutputOptions":{"mimeType":"IMAGE_WEBP"}}`, nil, []string{imageOutputWebPNote}, ""},
+		{"webp 被 responseFormat 覆盖", `"imageConfig":{"outputMimeType":"image/webp"},"responseFormat":{"image":{"mimeType":"IMAGE_PNG"}}`, format("image/png"), nil, ""},
+		{"透明背景要 JPEG", `"imageConfig":{"background":"transparent","outputMimeType":"image/jpeg"}`, nil, []string{imageOutputTransparentJPEGNote}, ""},
+		{"responseFormat 的透明背景要 JPEG", `"responseFormat":{"image":{"background":"TRANSPARENT","mimeType":"IMAGE_JPEG"}}`, nil, []string{imageOutputTransparentJPEGNote}, ""},
+		{"不透明背景要 JPEG", `"imageConfig":{"background":"opaque","outputMimeType":"image/jpeg"}`, format("image/jpeg"), nil, ""},
+		{"透明背景只给质量", `"imageConfig":{"background":"transparent","outputCompressionQuality":50}`, format("", 50), nil, ""},
+		{"8K", `"imageConfig":{"imageSize":"8K","outputMimeType":"image/jpeg"}`, nil, []string{imageOutputEightKNote}, ""},
+		{"8k 小写", `"imageConfig":{"imageSize":"8k","outputCompressionQuality":30}`, nil, []string{imageOutputEightKNote}, ""},
+		{"8K 枚举名", `"responseFormat":{"image":{"imageSize":"IMAGE_SIZE_EIGHT_K","mimeType":"IMAGE_PNG"}}`, nil, []string{imageOutputEightKNote}, ""},
+		{"4K 照常", `"imageConfig":{"imageSize":"4K","outputMimeType":"image/png"}`, format("image/png"), nil, ""},
+		// 写错与类型不对
+		{"带禁词的 MIME", `"imageConfig":{"outputMimeType":"image/forbidden"}`, nil, nil, mimeError},
+		{"MIME 是数字", `"imageConfig":{"outputMimeType":7}`, nil, nil, mimeError},
+		{"GIF", `"imageConfig":{"outputMimeType":"IMAGE_GIF"}`, nil, nil, mimeError},
+		{"image/jpg 不认", `"imageConfig":{"outputMimeType":"image/jpg"}`, nil, nil, mimeError},
+		{"imageOutputOptions 的 MIME 写错", `"imageConfig":{"imageOutputOptions":{"mimeType":"quota"}}`, nil, nil, optionsMIMEError},
+		{"responseFormat 的 GIF", `"responseFormat":{"image":{"mimeType":"IMAGE_GIF"}}`, nil, nil, formatMIMEError},
+		{"responseFormat 前面写错也报", `"responseFormat":[{"image":{"mimeType":"image/webp"}},{"image":{"mimeType":"IMAGE_PNG"}}]`, nil, nil, formatMIMEError},
+		{"质量是字符串", `"imageConfig":{"outputCompressionQuality":"85"}`, nil, nil, qualityError},
+		{"质量有小数", `"imageConfig":{"outputCompressionQuality":85.5}`, nil, nil, qualityError},
+		{"质量为负", `"imageConfig":{"outputCompressionQuality":-1}`, nil, nil, qualityError},
+		{"imageOutputOptions 的质量写错", `"imageConfig":{"imageOutputOptions":{"compressionQuality":300}}`, nil, nil, optionsQuality},
+		{"imageOutputOptions 不是对象", `"imageConfig":{"imageOutputOptions":"x"}`, nil, nil, optionsObject},
+		{"imageOutputOptions 是数组", `"imageConfig":{"imageOutputOptions":[]}`, nil, nil, optionsObject},
+		{"先报 MIME 再报质量", `"imageConfig":{"outputMimeType":"x","outputCompressionQuality":101}`, nil, nil, mimeError},
+		{"背景先报", `"imageConfig":{"background":"PAINT","outputMimeType":"x"}`, nil, nil, "generationConfig.imageConfig: background must be auto, opaque or transparent"},
+		{"任务先报", `"imageConfig":{"task":7,"outputCompressionQuality":101}`, nil, nil, "generationConfig.imageConfig: task must be upscale or svg_layering"},
+	} {
+		config := test.config
+		if !strings.HasPrefix(config, `"generation_config"`) {
+			config = `"generationConfig":{` + config + `}`
+		}
+		for _, model := range []string{imageOptionsNB3, imageOptionsNB3Size} {
+			before, request, got, err := imageOptionsApplyFormat(t, s, model, config)
+			if test.err != "" {
+				if err == nil || err.Error() != test.err || got != nil {
+					t.Fatalf("%s（%s）：错误 = %v，期望 %q", test.name, model, err, test.err)
+				}
+				expectNoRelayKeywords(t, test.name, err.Error())
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s（%s）：%v", test.name, model, err)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("%s（%s）：输出格式 = %+v，期望 %+v", test.name, model, got, test.want)
+			}
+			if !slices.Equal(request.Notes, test.notes) {
+				t.Fatalf("%s（%s）：说明 %q，期望 %q", test.name, model, request.Notes, test.notes)
+			}
+			// 输出格式不进图片设置：没写背景与任务时与整理前相同
+			if !strings.Contains(config, "background") && !reflect.DeepEqual(before.Config.ImageConfig, request.Config.ImageConfig) {
+				t.Fatalf("%s（%s）：图片设置不应因输出格式改变：%+v → %+v", test.name, model, before.Config.ImageConfig, request.Config.ImageConfig)
+			}
+		}
+	}
+	for note, want := range map[string]string{
+		imageOutputWebPNote:            "webp 不在本机转换（不引入新库），按模型原样返回",
+		imageOutputTransparentJPEGNote: "透明背景不转成 JPEG，按模型原样返回",
+		imageOutputEightKNote:          "8K 图片不在本机转换，按模型原样返回",
+	} {
+		if note != want {
+			t.Fatalf("说明原文 = %q，期望 %q", note, want)
+		}
+	}
+}
+
+// TestGeminiImageOutputFormatOutsideScope 不在 NB3 范围的旧图片模型、文本模型、目录里查不到的模型与目录取不到时：输出格式不解析、不报错（写错与
+// 类型不对也一样）、不转换，发给生成服务的请求与不写时相同，说明一行（与背景、任务同时写时各一行）；只写了 null、空对象时不读目录、不写说明
+func TestGeminiImageOutputFormatOutsideScope(t *testing.T) {
+	healthy := &imageOptionsCatalogService{}
+	healthy.models = imageOptionsModels()
+	broken := &imageOptionsCatalogService{err: errors.New("目录取不到")}
+	for _, test := range []struct {
+		name    string
+		service *imageOptionsCatalogService
+		model   string
+		label   string
+	}{
+		{"旧图片模型", healthy, imageOptionsOld, imageOptionsOld},
+		{"文本模型", healthy, imageOptionsText, imageOptionsText},
+		{"目录里查不到", healthy, "gemini-nano-banana-9", "gemini-nano-banana-9"},
+		{"目录取不到", broken, imageOptionsNB3, imageOptionsNB3},
+	} {
+		s := &server{service: test.service}
+		for _, config := range []struct{ with, without, fields string }{
+			{`"generationConfig":{"imageConfig":{"outputMimeType":"image/jpeg","outputCompressionQuality":300,"imageOutputOptions":{"mimeType":"IMAGE_WEBP"}}}`,
+				`"generationConfig":{"imageConfig":{}}`, ""},
+			{`"generationConfig":{"responseFormat":{"image":{"mimeType":"IMAGE_GIF"}}}`, `"generationConfig":{"responseFormat":{"image":{}}}`, ""},
+			{`"generationConfig":{"imageConfig":{"aspectRatio":"16:9","outputMimeType":"image/forbidden","imageOutputOptions":"x"}}`,
+				`"generationConfig":{"imageConfig":{"aspectRatio":"16:9"}}`, ""},
+			{`"generationConfig":{"imageConfig":{"outputCompressionQuality":{}}}`, `"generationConfig":{"imageConfig":{}}`, ""},
+			{`"generationConfig":{"imageConfig":{"background":"TRANSPARENT","outputMimeType":"image/png"}}`, `"generationConfig":{"imageConfig":{}}`,
+				"generationConfig.imageConfig.background"},
+		} {
+			_, with, format, err := imageOptionsApplyFormat(t, s, test.model, config.with)
+			if err != nil || format != nil {
+				t.Fatalf("%s %s：不在范围不应报错、不应转换：%v %+v", test.name, config.with, err, format)
+			}
+			_, without, _ := imageOptionsApply(t, s, test.model, config.without)
+			want := []string{imageOutputIgnoredNote(test.label)}
+			if config.fields != "" {
+				want = append([]string{imageOptionsIgnoredNote(strings.Split(config.fields, "、"), test.label)}, want...)
+			}
+			if !slices.Equal(with.Notes, want) {
+				t.Fatalf("%s %s：说明 %q，期望 %q", test.name, config.with, with.Notes, want)
+			}
+			with.Notes = nil
+			if !reflect.DeepEqual(with, without) {
+				t.Fatalf("%s %s：发给生成服务的请求应与不写时相同\n%+v\n%+v", test.name, config.with, with.Config.ImageConfig, without.Config.ImageConfig)
+			}
+		}
+	}
+
+	quiet := &imageOptionsCatalogService{}
+	quiet.models = imageOptionsModels()
+	s := &server{service: quiet}
+	for _, config := range []string{
+		`"generationConfig":{"imageConfig":{"outputMimeType":null,"outputCompressionQuality":null,"imageOutputOptions":{}}}`,
+		`"generationConfig":{"imageConfig":{"imageOutputOptions":{"mimeType":null}},"responseFormat":[{"image":{"mimeType":null}}]}`,
+	} {
+		before, after, format, err := imageOptionsApplyFormat(t, s, imageOptionsNB3, config)
+		if err != nil || format != nil || !reflect.DeepEqual(before, after) || len(after.Notes) != 0 {
+			t.Fatalf("%s：没写输出格式时请求应不变：%v %+v", config, err, after)
+		}
+	}
+	if reads := quiet.reads.Load(); reads != 0 {
+		t.Fatalf("没写输出格式时不应读目录，读了 %d 次", reads)
+	}
+}
+
+// TestGeminiImageOutputFormatHTTP 经 Gemini 入口（generateContent 与 streamGenerateContent）：NB3 写错输出格式时 400、英文文案（不回显客户端的值、
+// 不含禁词），不调用生成服务；新字段写成不是字符串的值时文本模型与旧图片模型照常生成（解码不因类型报错，与原先忽略未知字段相同）；countTokens
+// 写错也照常计数
+func TestGeminiImageOutputFormatHTTP(t *testing.T) {
+	service := &mediaFilterService{}
+	service.models = imageOptionsModels()
+	handler := NewHandler(service, Config{APIKey: "sk-test"})
+	body := func(config string) string {
+		return `{"contents":[{"role":"user","parts":[{"text":"draw"}]}],"generationConfig":{` + config + `}}`
+	}
+	paths := func(model string) []string {
+		return []string{"/v1beta/models/" + model + ":generateContent", "/v1beta/models/" + model + ":streamGenerateContent?alt=sse"}
+	}
+	for _, test := range []struct{ config, message string }{
+		{`"responseFormat":{"image":{"mimeType":"IMAGE_WEBP"}}`, "generationConfig.responseFormat.image.mimeType must be IMAGE_PNG or IMAGE_JPEG"},
+		{`"imageConfig":{"outputCompressionQuality":101}`, "generationConfig.imageConfig.outputCompressionQuality must be between 0 and 100"},
+		{`"imageConfig":{"outputMimeType":"image/forbidden"}`, "generationConfig.imageConfig.outputMimeType must be image/png, image/jpeg or image/webp"},
+		{`"imageConfig":{"imageOutputOptions":{"mimeType":"permission denied"}}`,
+			"generationConfig.imageConfig.imageOutputOptions.mimeType must be image/png, image/jpeg or image/webp"},
+		{`"imageConfig":{"imageOutputOptions":"quota"}`, "generationConfig.imageConfig.imageOutputOptions must be an object"},
+	} {
+		for _, path := range paths(imageOptionsNB3) {
+			service.last = nil
+			recorder := postJSON(t, handler, path, body(test.config), nil)
+			var response struct {
+				Error struct {
+					Message string `json:"message"`
+					Status  string `json:"status"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil || recorder.Code != http.StatusBadRequest ||
+				response.Error.Message != test.message || response.Error.Status != "INVALID_ARGUMENT" || service.last != nil {
+				t.Fatalf("%s %s：%d %s（生成服务被调用：%v）", path, test.config, recorder.Code, recorder.Body.String(), service.last != nil)
+			}
+			expectNoRelayKeywords(t, test.config, recorder.Body.String())
+		}
+	}
+	for _, config := range []string{
+		`"imageConfig":{"outputMimeType":1,"outputCompressionQuality":"x","imageOutputOptions":7}`,
+		`"responseFormat":{"image":{"mimeType":{}}}`,
+		`"responseFormat":[{"image":{"mimeType":["IMAGE_PNG"]}}]`,
+	} {
+		for _, model := range []string{imageOptionsText, imageOptionsOld} {
+			for _, path := range paths(model) {
+				service.last = nil
+				if recorder := postJSON(t, handler, path, body(config), nil); recorder.Code != http.StatusOK || service.last == nil ||
+					len(service.last.Notes) != 1 || service.last.Notes[0] != imageOutputIgnoredNote(model) {
+					t.Fatalf("%s %s：不在范围不应报错：%d %s %+v", path, config, recorder.Code, recorder.Body.String(), service.last)
+				}
+			}
+		}
+		service.counted = nil
+		if recorder := postJSON(t, handler, "/v1beta/models/"+imageOptionsNB3+":countTokens", body(config), nil); recorder.Code != http.StatusOK || service.counted == nil {
+			t.Fatalf("countTokens %s：%d %s", config, recorder.Code, recorder.Body.String())
 		}
 	}
 }

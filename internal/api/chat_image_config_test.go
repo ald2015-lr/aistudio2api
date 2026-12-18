@@ -42,6 +42,13 @@ func chatImageConfigModels() []aistudio.Model {
 // chatImageApply 按 Chat 入口的顺序整理一份请求：解析 JSON（image_config 原文为 config，空串为不写）、toGenerateRequest、applyImageOptions
 func chatImageApply(t *testing.T, s *server, model string, config string) (aistudio.GenerateRequest, error) {
 	t.Helper()
+	request, _, err := chatImageApplyFormat(t, s, model, config)
+	return request, err
+}
+
+// chatImageApplyFormat 同 chatImageApply，另返回要在本机转换的输出格式
+func chatImageApplyFormat(t *testing.T, s *server, model string, config string) (aistudio.GenerateRequest, *outputImageFormat, error) {
+	t.Helper()
 	body := `{"model":"` + model + `","messages":[{"role":"user","content":"draw"}]`
 	if config != "" {
 		body += `,"image_config":` + config
@@ -54,8 +61,8 @@ func chatImageApply(t *testing.T, s *server, model string, config string) (aistu
 	if err != nil {
 		t.Fatalf("%s：%v", config, err)
 	}
-	err = s.applyImageOptions(context.Background(), &request, imageRequestOptions{field: chatImageConfigField, chat: input.ImageConfig})
-	return request, err
+	format, err := s.applyImageOptions(context.Background(), &request, imageRequestOptions{field: chatImageConfigField, chat: input.ImageConfig})
+	return request, format, err
 }
 
 // chatImage 返回 Chat 写进的图片设置（FromChat 为真；image_size 为 auto 时 ChatSizeAuto 为真）
@@ -67,8 +74,8 @@ func chatImage(aspect, size, background, task string) *aistudio.ImageConfig {
 }
 
 // TestChatImageConfigNB3 NB3 范围（能力码 102 与只靠默认分辨率 2K 的两种）：宽高比、分辨率、背景与任务都收下（4k 换成 4K、auto 标上
-// ChatSizeAuto、像素尺寸原样），取到的值都为空时不建图片设置；写错与类型不对时英文报错（文案不回显客户端的值）；output_format、
-// output_compression 写一行“暂不支持”的说明，其余没有说明
+// ChatSizeAuto、像素尺寸原样），取到的值都为空时不建图片设置；写错与类型不对时英文报错（文案不回显客户端的值）；只写 output_format、
+// output_compression 时不建图片设置、没有说明（输出格式见 TestChatImageOutputFormat）
 func TestChatImageConfigNB3(t *testing.T) {
 	s := &server{service: modelListService{models: chatImageConfigModels()}}
 	const (
@@ -98,8 +105,8 @@ func TestChatImageConfigNB3(t *testing.T) {
 		{"空对象", `{}`, nil, nil, ""},
 		{"全为 null、空串与枚举零值", `{"aspect_ratio":null,"image_size":"","background":"BACKGROUND_UNSPECIFIED","task":"TASK_UNSPECIFIED"}`, nil, nil, ""},
 		{"其他键忽略", `{"quality":"high","n":2,"Aspect":"1:1"}`, nil, nil, ""},
-		{"输出格式暂不支持", `{"output_format":"jpeg"}`, nil, []string{chatImageOutputUnsupportedNote}, ""},
-		{"压缩质量暂不支持", `{"aspect_ratio":"1:1","output_compression":50}`, chatImage("1:1", "", "", ""), []string{chatImageOutputUnsupportedNote}, ""},
+		{"只写输出格式", `{"output_format":"jpeg"}`, nil, nil, ""},
+		{"宽高比与压缩质量", `{"aspect_ratio":"1:1","output_compression":50}`, chatImage("1:1", "", "", ""), nil, ""},
 		{"输出格式为 null", `{"output_format":null,"output_compression":null}`, nil, nil, ""},
 		// 写错与类型不对
 		{"不是对象（字符串）", `"x"`, nil, nil, objectError},
@@ -143,7 +150,8 @@ func TestChatImageConfigNB3(t *testing.T) {
 }
 
 // TestChatImageConfigOldImage 不在 NB3 范围的旧图片模型：只取宽高比与分辨率（4k 换成 4K），不是字符串、空串与 auto 按没写，原文不是对象时什么也不取，
-// 都不报错；背景与任务写了值时写一行说明、不发送；output_format、output_compression 写一行“暂不支持”的说明。取到的值都为空时不建图片设置
+// 都不报错；背景与任务写了值时写一行说明、不发送；output_format、output_compression 写了值时另写一行说明（不在本机转换，按模型原样返回）。
+// 取到的值都为空时不建图片设置
 func TestChatImageConfigOldImage(t *testing.T) {
 	s := &server{service: modelListService{models: chatImageConfigModels()}}
 	for _, test := range []struct {
@@ -165,11 +173,19 @@ func TestChatImageConfigOldImage(t *testing.T) {
 		{`{"background":"glass","task":7}`, nil, []string{chatImageOptionsIgnoredNote}},
 		{`{"task":"upscale"}`, nil, []string{chatImageOptionsIgnoredNote}},
 		{`{"background":null,"task":null}`, nil, nil},
-		{`{"output_format":"jpeg","output_compression":300}`, nil, []string{chatImageOutputUnsupportedNote}},
+		{`{"output_format":"jpeg","output_compression":300}`, nil, []string{imageOutputIgnoredNote(imageOptionsOld)}},
+		{`{"output_format":"jpeg"}`, nil, []string{imageOutputIgnoredNote(imageOptionsOld)}},
+		{`{"aspect_ratio":"1:1","output_format":"png","output_compression":50}`, chatImage("1:1", "", "", ""), []string{imageOutputIgnoredNote(imageOptionsOld)}},
+		{`{"output_format":7}`, nil, []string{imageOutputIgnoredNote(imageOptionsOld)}},
+		{`{"output_compression":"high"}`, nil, []string{imageOutputIgnoredNote(imageOptionsOld)}},
+		{`{"output_format":null,"output_compression":null}`, nil, nil},
 		{`{"aspect_ratio":"16:9","background":"forbidden","task":"svg_layering","output_format":"quota"}`, chatImage("16:9", "", "", ""),
-			[]string{chatImageOptionsIgnoredNote, chatImageOutputUnsupportedNote}},
+			[]string{chatImageOptionsIgnoredNote, imageOutputIgnoredNote(imageOptionsOld)}},
 	} {
-		request, err := chatImageApply(t, s, imageOptionsOld, test.config)
+		request, format, err := chatImageApplyFormat(t, s, imageOptionsOld, test.config)
+		if format != nil {
+			t.Fatalf("%s：旧图片模型不应在本机转换：%+v", test.config, *format)
+		}
 		if err != nil {
 			t.Fatalf("%s：旧图片模型不应报错：%v", test.config, err)
 		}
@@ -184,8 +200,8 @@ func TestChatImageConfigOldImage(t *testing.T) {
 		}
 	}
 	if chatImageOptionsIgnoredNote != "image_config.background、task 只对 Nano Banana 3 这类图片模型生效，已忽略；宽高比与分辨率照常生效" ||
-		chatImageOutputUnsupportedNote != "image_config.output_format、output_compression 暂不支持，按模型原样返回" {
-		t.Fatalf("说明原文：%q %q", chatImageOptionsIgnoredNote, chatImageOutputUnsupportedNote)
+		imageOutputIgnoredNote(imageOptionsOld) != "输出格式只对 Nano Banana 3 这类图片模型在本机转换（golden-banana 不在范围内），按模型原样返回" {
+		t.Fatalf("说明原文：%q %q", chatImageOptionsIgnoredNote, imageOutputIgnoredNote(imageOptionsOld))
 	}
 }
 
@@ -295,8 +311,8 @@ func TestChatImageConfigCatalog(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := request
-			if err := s.applyImageOptions(context.Background(), &request, imageRequestOptions{field: chatImageConfigField, chat: input.ImageConfig}); err != nil ||
-				!reflect.DeepEqual(request, before) {
+			if format, err := s.applyImageOptions(context.Background(), &request, imageRequestOptions{field: chatImageConfigField, chat: input.ImageConfig}); err != nil ||
+				format != nil || !reflect.DeepEqual(request, before) {
 				t.Fatalf("%s %q：没写 image_config 时请求应不变：%v %+v", model, config, err, request)
 			}
 		}
@@ -397,6 +413,121 @@ func TestChatRequestDecodeErrors(t *testing.T) {
 			if recorder.Code != http.StatusBadRequest || recorder.Body.String() != test.body || service.last != nil {
 				t.Fatalf("%s %s：%d %s\n期望 %s", model, test.extra, recorder.Code, recorder.Body.String(), test.body)
 			}
+		}
+	}
+}
+
+// TestChatImageOutputFormat NB3 范围的 image_config.output_format、output_compression：png、jpeg、jpg、webp（不分大小写、去空白），压缩质量 0～100
+// 的整数；写错与类型不对时英文报错（不回显客户端的值、不含禁词，前面的项先报）；webp、透明背景要 JPEG、8K 不转换并写说明；只写输出格式时不建图片
+// 设置。文本模型等不是图片模型的照旧整个丢掉（不转换、只有“不是图片模型”一行说明）
+func TestChatImageOutputFormat(t *testing.T) {
+	s := &server{service: modelListService{models: chatImageConfigModels()}}
+	format := func(mimeType string, compression ...int) *outputImageFormat {
+		result := &outputImageFormat{MIME: mimeType}
+		if len(compression) > 0 {
+			result.Compression = &compression[0]
+		}
+		return result
+	}
+	const (
+		formatError      = "image_config.output_format must be png, jpeg or webp"
+		compressionError = "image_config.output_compression must be between 0 and 100"
+	)
+	for _, test := range []struct {
+		name   string
+		config string
+		want   *outputImageFormat
+		image  *aistudio.ImageConfig
+		notes  []string
+		err    string
+	}{
+		{"png", `{"output_format":"png"}`, format("image/png"), nil, nil, ""},
+		{"jpeg", `{"output_format":"jpeg","output_compression":85}`, format("image/jpeg", 85), nil, nil, ""},
+		{"jpg 大写带空白", `{"output_format":" JPG "}`, format("image/jpeg"), nil, nil, ""},
+		{"只给质量", `{"output_compression":0}`, format("", 0), nil, nil, ""},
+		{"质量 100.0", `{"output_format":"jpeg","output_compression":100.0}`, format("image/jpeg", 100), nil, nil, ""},
+		{"与宽高比一起", `{"aspect_ratio":"16:9","output_format":"png"}`, format("image/png"), chatImage("16:9", "", "", ""), nil, ""},
+		{"空串与 null", `{"output_format":"","output_compression":null}`, nil, nil, nil, ""},
+		{"webp", `{"output_format":"webp","output_compression":50}`, nil, nil, []string{imageOutputWebPNote}, ""},
+		{"透明背景要 JPEG", `{"background":"transparent","output_format":"jpeg"}`, nil, chatImage("", "", "transparent", ""), []string{imageOutputTransparentJPEGNote}, ""},
+		{"透明背景要 PNG", `{"background":"transparent","output_format":"png"}`, format("image/png"), chatImage("", "", "transparent", ""), nil, ""},
+		{"8k", `{"image_size":"8k","output_format":"png"}`, nil, chatImage("", "8K", "", ""), []string{imageOutputEightKNote}, ""},
+		{"分层 SVG 要 JPEG", `{"task":"svg_layering","output_format":"jpeg"}`, format("image/jpeg"), chatImage("", "", "", "svg_layering"), nil, ""},
+		{"带禁词的格式", `{"output_format":"quota"}`, nil, nil, nil, formatError},
+		{"gif", `{"output_format":"gif"}`, nil, nil, nil, formatError},
+		{"MIME 写法不认", `{"output_format":"image/png"}`, nil, nil, nil, formatError},
+		{"格式是数字", `{"output_format":7}`, nil, nil, nil, formatError},
+		{"质量超出", `{"output_format":"jpeg","output_compression":101}`, nil, nil, nil, compressionError},
+		{"质量是字符串", `{"output_compression":"high"}`, nil, nil, nil, compressionError},
+		{"质量有小数", `{"output_compression":0.5}`, nil, nil, nil, compressionError},
+		{"先报格式", `{"output_format":"x","output_compression":-1}`, nil, nil, nil, formatError},
+		{"任务先报", `{"task":"paint","output_format":"x"}`, nil, nil, nil, "image_config.task must be upscale or svg_layering"},
+	} {
+		for _, model := range []string{imageOptionsNB3, imageOptionsNB3Size} {
+			request, got, err := chatImageApplyFormat(t, s, model, test.config)
+			if test.err != "" {
+				if err == nil || err.Error() != test.err || got != nil {
+					t.Fatalf("%s（%s）：错误 = %v，期望 %q", test.name, model, err, test.err)
+				}
+				expectNoRelayKeywords(t, test.name, err.Error())
+				continue
+			}
+			if err != nil {
+				t.Fatalf("%s（%s）：%v", test.name, model, err)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("%s（%s）：输出格式 = %+v，期望 %+v", test.name, model, got, test.want)
+			}
+			if !reflect.DeepEqual(request.Config.ImageConfig, test.image) {
+				t.Fatalf("%s（%s）：ImageConfig = %+v，期望 %+v", test.name, model, request.Config.ImageConfig, test.image)
+			}
+			if !slices.Equal(request.Notes, test.notes) {
+				t.Fatalf("%s（%s）：说明 %q，期望 %q", test.name, model, request.Notes, test.notes)
+			}
+		}
+	}
+
+	// 不是图片模型：整个丢掉，不转换，写错也不报错
+	for _, model := range []string{imageOptionsText, chatImageSpeech, chatImageOmni} {
+		for _, config := range []string{`{"output_format":"jpeg","output_compression":85}`, `{"output_format":"quota","output_compression":300}`} {
+			request, got, err := chatImageApplyFormat(t, s, model, config)
+			if err != nil || got != nil || request.Config.ImageConfig != nil || !slices.Equal(request.Notes, []string{chatImageConfigNotImageNote(model)}) {
+				t.Fatalf("%s %s：不是图片模型应整个丢掉：%v %+v %+v %q", model, config, err, got, request.Config.ImageConfig, request.Notes)
+			}
+		}
+	}
+}
+
+// TestChatImageOutputFormatHTTP 经 Chat 入口（非流式与流式）：NB3 写错输出格式时 400（OpenAI 格式，文案固定、不回显客户端的值、不含禁词），不调用
+// 生成服务
+func TestChatImageOutputFormatHTTP(t *testing.T) {
+	service := &mediaFilterService{}
+	service.models = chatImageConfigModels()
+	handler := NewHandler(service, Config{APIKey: "sk-test"})
+	for _, test := range []struct{ config, message string }{
+		{`{"output_format":"quota"}`, "image_config.output_format must be png, jpeg or webp"},
+		{`{"output_format":"forbidden"}`, "image_config.output_format must be png, jpeg or webp"},
+		{`{"output_compression":101}`, "image_config.output_compression must be between 0 and 100"},
+		{`{"output_compression":"denied"}`, "image_config.output_compression must be between 0 and 100"},
+	} {
+		for _, stream := range []bool{false, true} {
+			body := `{"model":"` + imageOptionsNB3 + `","messages":[{"role":"user","content":"draw"}],"image_config":` + test.config
+			if stream {
+				body += `,"stream":true`
+			}
+			service.last = nil
+			recorder := postJSON(t, handler, "/v1/chat/completions", body+`}`, nil)
+			var response struct {
+				Error struct {
+					Message string `json:"message"`
+					Type    string `json:"type"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil || recorder.Code != http.StatusBadRequest ||
+				response.Error.Message != test.message || response.Error.Type != "invalid_request_error" || service.last != nil {
+				t.Fatalf("%s 流式=%v：%d %s（生成服务被调用：%v）", test.config, stream, recorder.Code, recorder.Body.String(), service.last != nil)
+			}
+			expectNoRelayKeywords(t, test.config, recorder.Body.String())
 		}
 	}
 }

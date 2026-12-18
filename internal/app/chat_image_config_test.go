@@ -21,7 +21,7 @@ import (
 const (
 	chatImageAppTextNote     = "image_config 只对图片模型生效（" + imageV3GoldenText + " 不是图片模型），已忽略，发出的请求与没写时相同"
 	chatImageAppIgnoredNote  = "image_config.background、task 只对 Nano Banana 3 这类图片模型生效，已忽略；宽高比与分辨率照常生效"
-	chatImageAppOutputNote   = "image_config.output_format、output_compression 暂不支持，按模型原样返回"
+	chatImageAppOutputNote   = "输出格式只对 Nano Banana 3 这类图片模型在本机转换（" + imageV3GoldenImage + " 不在范围内），按模型原样返回"
 	chatImageAppSizeAutoNote = "所选账户的模型目录不在 Nano Banana 3 范围，image_size auto 未发送（按没写处理）"
 )
 
@@ -119,7 +119,8 @@ func chatImageAppMarkdown(body string) []string {
 
 // TestNB3ChatImageConfigApp 经 Chat 入口（非流式与流式）发给 NB3（所选账户有码 102、默认 2K）的 image_config：宽高比、分辨率与背景为
 // ["16:9","4K",2]；分层 SVG 为 [null,"2K",null,2]，回复里 SVG 与 PNG 预览两张 Markdown 图片；image_size auto 不带第 27 项；output_format
-// 写一行“暂不支持”的说明、照常生成。旧图片模型 I 写宽高比与背景时为 ["16:9"]，写一行说明。带图片设置的请求都不加随机后缀（旧图片模型
+// 为 jpeg 时上游请求体与没写时相同（输出格式不发给上游），回复里的 PNG 在本机转成 JPEG（分层 SVG 的 SVG 原样、PNG 预览转 JPEG），没有说明。
+// 旧图片模型 I 写宽高比与背景时为 ["16:9"]，写一行说明；写 output_format 时不转换，另写一行说明。带图片设置的请求都不加随机后缀（旧图片模型
 // 不写 image_config 时照旧加）
 func TestNB3ChatImageConfigApp(t *testing.T) {
 	old := imageV3GoldenRow(imageV3GoldenImage, []int{21, 47, 49}, 32768)
@@ -136,9 +137,14 @@ func TestNB3ChatImageConfigApp(t *testing.T) {
 			[]any{"16:9", "4K", float64(2)}, nil, []string{"image/png"}},
 		{"分层 SVG", nb3AppID, `{"task":"svg_layering"}`, "svg", []any{nil, "2K", nil, float64(2)}, nil, []string{"image/svg+xml", "image/png"}},
 		{"auto", nb3AppID, `{"image_size":"auto"}`, "png", nil, nil, []string{"image/png"}},
-		{"输出格式暂不支持", nb3AppID, `{"output_format":"jpeg"}`, "png", []any{nil, "2K"}, []string{chatImageAppOutputNote}, []string{"image/png"}},
+		{"输出格式 jpeg", nb3AppID, `{"output_format":"jpeg"}`, "png", []any{nil, "2K"}, nil, []string{"image/jpeg"}},
+		{"分层 SVG 要 JPEG", nb3AppID, `{"task":"svg_layering","output_format":"jpg","output_compression":70}`, "svg", []any{nil, "2K", nil, float64(2)}, nil,
+			[]string{"image/svg+xml", "image/jpeg"}},
+		{"上游给 JPEG 要 PNG", nb3AppID, `{"output_format":"png"}`, "jpeg", []any{nil, "2K"}, nil, []string{"image/png"}},
 		{"旧图片模型", imageV3GoldenImage, `{"aspect_ratio":"16:9","background":"transparent","image_size":"auto"}`, "png",
 			[]any{"16:9"}, []string{chatImageAppIgnoredNote}, []string{"image/png"}},
+		{"旧图片模型写输出格式", imageV3GoldenImage, `{"aspect_ratio":"16:9","output_format":"jpeg"}`, "png",
+			[]any{"16:9"}, []string{chatImageAppOutputNote}, []string{"image/png"}},
 	} {
 		for _, stream := range []bool{false, true} {
 			name := fmt.Sprintf("%s/流式=%v", test.name, stream)

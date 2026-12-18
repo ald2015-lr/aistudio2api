@@ -181,14 +181,20 @@ type geminiTranscriptionConfig struct {
 }
 
 // geminiImageConfig 为 generationConfig.imageConfig，也用于 generationConfig.responseFormat 的 image（宽高比与尺寸整个替换 imageConfig 的；
-// 那里的 task 不读，任务只认 imageConfig 里的）。两处共用这一个类型：写成非对象时解码报错的文案带类型名，换类型会让所有模型的 400 文案变样
+// 那里的 task、outputMimeType、outputCompressionQuality、imageOutputOptions 不读，imageConfig 里的 mimeType 也不读）。两处共用这一个类型：
+// 写成非对象时解码报错的文案带类型名，换类型会让所有模型的 400 文案变样
 type geminiImageConfig struct {
 	AspectRatio string `json:"aspectRatio"`
 	ImageSize   string `json:"imageSize"`
-	// Background、Task 为 NB3 范围的背景与任务（见 image_options.go）：按原文收下，只在合并目录判为 NB3 范围时解析与校验，
-	// 其他模型写了类型不对的值也不报错（与原先忽略未知字段相同）
-	Background json.RawMessage `json:"background"`
-	Task       json.RawMessage `json:"task"`
+	// Background、Task 为 NB3 范围的背景与任务，OutputMIMEType、OutputCompressionQuality、ImageOutputOptions（imageConfig 里）与
+	// MIMEType（responseFormat.image 里）为 NB3 范围在本机转换的输出格式（见 image_options.go）：按原文收下，只在合并目录判为 NB3 范围时
+	// 解析与校验，其他模型写了类型不对的值也不报错（与原先忽略未知字段相同）
+	Background               json.RawMessage `json:"background"`
+	Task                     json.RawMessage `json:"task"`
+	OutputMIMEType           json.RawMessage `json:"outputMimeType"`
+	OutputCompressionQuality json.RawMessage `json:"outputCompressionQuality"`
+	ImageOutputOptions       json.RawMessage `json:"imageOutputOptions"`
+	MIMEType                 json.RawMessage `json:"mimeType"`
 }
 
 // geminiVideoConfig 为 generationConfig.videoConfig 扩展字段：task 取 Interactions API video_config.task 的取值，
@@ -502,7 +508,7 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 	}
 	// 转换之后不再读原始 contents 与系统指令（之后只用 generateRequest）：放掉它们，之后在这里再读 request 时也不会让原文常驻
 	request.Contents, request.SystemInstruction, request.SystemInstructionSnake = nil, nil, nil
-	// NB3 范围才生效的图片参数（背景、任务）：生成时按合并目录决定是否生效（见 applyImageOptions）；countTokens 不用（计数不看 generationConfig）
+	// NB3 范围才生效的图片参数（背景、任务与输出格式）：生成时按合并目录决定是否生效、要不要在本机转换格式（见 applyImageOptions）；countTokens 不用（计数不看 generationConfig）
 	imageOptions := request.GenerationConfig.imageOptions()
 	// 历史函数调用的签名缺失或为占位值（new-api 回程丢掉真签名，下一轮写 context_engineering_is_the_way_to_go）时，
 	// 按调用 ID（new-api 原样带回本服务输出的 call_local_*）补回本进程在同一模型、号池签发过的真实签名，Gemini 3 才能拿到前几步的思考上下文（见 thoughtSignatureStore）
@@ -673,19 +679,47 @@ func (config geminiGenerationConfig) mediaResolution() string {
 }
 
 // imageOptions 收集 NB3 范围才生效的图片参数原文（见 image_options.go）：背景依次为 imageConfig.background、各项 responseFormat.image.background
-// （按出现顺序，后写的优先），任务为 imageConfig.task。宽高比与尺寸照旧在 toGenerateRequest 里写进 Config.ImageConfig
+// （按出现顺序，后写的优先），任务为 imageConfig.task；输出格式依次为 imageConfig 的 outputMimeType 与 outputCompressionQuality、
+// imageConfig.imageOutputOptions 的 mimeType 与 compressionQuality、各项 responseFormat.image.mimeType（后写的优先，与原项目 v0.4.1 相同）。
+// 宽高比与尺寸照旧在 toGenerateRequest 里写进 Config.ImageConfig
 func (config geminiGenerationConfig) imageOptions() imageRequestOptions {
 	options := imageRequestOptions{field: geminiImageConfigField}
 	if image := config.ImageConfig; image != nil {
 		options.background = append(options.background, imageOptionRaw{field: geminiImageConfigField, raw: image.Background})
 		options.task = image.Task
+		options.output = append(options.output, imageOutputRaw{
+			mimeField: geminiImageConfigField + ".outputMimeType", mime: image.OutputMIMEType, allowWebP: true,
+			compressionField: geminiImageConfigField + ".outputCompressionQuality", compression: image.OutputCompressionQuality,
+		})
+		options.output = append(options.output, geminiImageOutputOptions(image.ImageOutputOptions))
 	}
 	for _, format := range config.ResponseFormat {
 		if image := format.Image; image != nil {
 			options.background = append(options.background, imageOptionRaw{field: geminiImageResponseFormatField, raw: image.Background})
+			options.output = append(options.output, imageOutputRaw{mimeField: geminiImageResponseFormatField + ".mimeType", mime: image.MIMEType})
 		}
 	}
 	return options
+}
+
+// geminiImageOutputOptions 读取 imageConfig.imageOutputOptions 原文（{mimeType, compressionQuality}）：省略与 null 为没写；写了值但不是对象时
+// 记下（NB3 范围按写错 400，其他模型只写说明）
+func geminiImageOutputOptions(raw json.RawMessage) imageOutputRaw {
+	field := geminiImageConfigField + ".imageOutputOptions"
+	item := imageOutputRaw{mimeField: field + ".mimeType", compressionField: field + ".compressionQuality", allowWebP: true}
+	if !imageOptionPresent(raw) {
+		return item
+	}
+	var nested struct {
+		MIMEType           json.RawMessage `json:"mimeType"`
+		CompressionQuality json.RawMessage `json:"compressionQuality"`
+	}
+	if json.Unmarshal(raw, &nested) != nil {
+		item.notObject = field
+		return item
+	}
+	item.mime, item.compression = nested.MIMEType, nested.CompressionQuality
+	return item
 }
 
 // validate 只拒绝无法遵守的多候选；frequencyPenalty、presencePenalty、responseLogprobs、logprobs
@@ -1187,8 +1221,10 @@ func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, re
 		writeGeminiInvalid(w, err)
 		return
 	}
-	// 背景与任务在模型名解析之后按合并目录决定：NB3 范围校验并写进图片设置（写错时 400），其他模型忽略并写一行说明
-	if err := s.applyImageOptions(r.Context(), &request, imageOptions); err != nil {
+	// 背景、任务与输出格式在模型名解析之后按合并目录决定：NB3 范围校验并写进图片设置（写错时 400），其他模型忽略并写一行说明；
+	// format 为要在本机转换的输出格式（没要求或不转换时为 nil）
+	format, err := s.applyImageOptions(r.Context(), &request, imageOptions)
+	if err != nil {
 		writeGeminiInvalid(w, err)
 		return
 	}
@@ -1203,12 +1239,14 @@ func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	events = withHiddenReasoning(r.Context(), events, hideThought)
+	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
+	events = convertImageEvents(r.Context(), events, format)
 	if stream {
 		// 额度用完改用了其他模型时 modelVersion 报告实际使用的模型（流式收到首个事件后才确定，流内各块另按它更新，见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)
 		// 隐藏思维链时首个事件（思考）在过滤中被丢掉，提交响应头后要等下一个可见事件或一个心跳间隔才有数据：按首个事件没到处理，
-		// 提交时照样写一块心跳（多一块对客户端没有副作用）
-		s.streamGemini(w, r, request, events, eventReady && !hideThought)
+		// 提交时照样写一块心跳（多一块对客户端没有副作用）。转换图片格式时同样（首个事件要经过转换的过滤才交出，是图片时还要等转换完）
+		s.streamGemini(w, r, request, events, eventReady && !hideThought && format == nil)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events, nil)
