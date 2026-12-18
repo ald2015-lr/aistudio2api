@@ -118,7 +118,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	s.prepareClientSystem(r.Context(), &generateRequest)
 	// 回传历史里本服务的媒体链接恢复为媒体输入（见 restoreMediaLinks）
 	s.restoreMediaLinks(r.Context(), &generateRequest)
-	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest)
+	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest, generateEntry{})
 	if err != nil {
 		writeAnthropicInvalid(w, err)
 		return
@@ -193,7 +193,8 @@ func (s *server) writeAnthropicWarmup(w http.ResponseWriter, r *http.Request, re
 	// 请求日志记下模型与预热标记，用量账本不记这次请求（模型不存在的 404 也不记，见 MarkAccessLogWarmup）
 	MarkAccessLogWarmup(r.Context(), generateRequest.Model)
 	if models, err := s.aliasCatalogFor(r.Context(), generateRequest.Model); err == nil && len(models) > 0 {
-		if _, _, _, _, ok := resolveLongRequestModel(models, generateRequest.Model); !ok {
+		// 只按 NB3 图片后缀才解析得到的名称与生成请求一样当作解析不到（Messages 不认图片后缀，见 applyModelAlias）
+		if _, alias, _, _, ok := resolveLongRequestModel(models, generateRequest.Model); !ok || alias.imageSuffixed() {
 			writeAnthropicRequestError(w, fmt.Errorf("%w: %s", aistudio.ErrModelNotFound, generateRequest.Model))
 			return
 		}

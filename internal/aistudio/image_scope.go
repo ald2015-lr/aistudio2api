@@ -39,6 +39,17 @@ func largerImageSize(left string, right string) string {
 	return left
 }
 
+// CatalogAspectRatio 判断 ratio（如 16:9）是模型目录宽高比编号表（图片 field 76 与视频选项共用，见 aspectRatios）里的取值：协议层按它认
+// NB3 图片模型名的宽高比后缀（-16x9、-21x9、-1x8 等，见 api 的 stripImageSuffix）
+func CatalogAspectRatio(ratio string) bool {
+	for _, known := range aspectRatios {
+		if known == ratio {
+			return true
+		}
+	}
+	return false
+}
+
 // 选中账户的目录行让本次发送偏离客户端要求时写进该请求管理日志的说明（docs/logging.md “API 请求”一节）
 const (
 	// nb3MaxOutputNotSentNote：NB3 范围的模型目录没有能力码 64，客户端给的最大输出不发送（与官网相同）

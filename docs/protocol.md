@@ -1921,7 +1921,7 @@ Bidi setup 成功使用 lease（本次会话持有的账户租约）的 `checked
 | --- | --- |
 | OpenAI | `GET /v1/models` 返回 OpenAI model list |
 | Anthropic | `GET /v1/models` 携带 `Anthropic-Version` 时返回 Anthropic model list |
-| 单模型查询 | `GET /v1/models/{model}` 按正式 ID、`models/` 前缀、目录别名或后缀别名（含 Omni 视频后缀组合）查找，携带 `Anthropic-Version` 时返回 Anthropic model 对象；不存在时 OpenAI 返回 404 `model_not_found`，Anthropic 返回 404 `not_found_error`。`GET /v1beta/models/{model}` 规则相同，返回 Gemini 格式 |
+| 单模型查询 | `GET /v1/models/{model}` 按正式 ID、`models/` 前缀、目录别名或后缀别名（含 Omni 视频后缀组合与 NB3 图片后缀组合，见 [图片模型名后缀（NB3）](#图片模型名后缀nb3)）查找，携带 `Anthropic-Version` 时返回 Anthropic model 对象；不存在时 OpenAI 返回 404 `model_not_found`，Anthropic 返回 404 `not_found_error`。NB3 的后缀组合只在 OpenAI 格式与 Gemini 格式下认，携带 `Anthropic-Version` 时不认（与 Messages 不认这些后缀一致，返回 404 `not_found_error`）。`GET /v1beta/models/{model}` 规则相同，返回 Gemini 格式 |
 | Gemini | 模型名称使用 `models/<ID>` |
 | 多账户同模型 | generation methods 与能力选项取并集 |
 | 多账户 token limit | 输入和输出上限分别取正数最小值 |
@@ -2210,13 +2210,35 @@ Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录�
 | 失败 | 解码或编码失败（例如模型给了 webp）、超过像素上限时这一张按模型原样返回，客户端照常收到 200；请求日志的错误列写 `图片转码失败，本次按模型原样返回: <原因>` 或 `图片超过本机转换像素上限，本次按模型原样返回`（已有错误时不覆盖），所以这一行请求日志按“请求失败”记，用量账本同样记为失败（与媒体保存失败相同），排查记录与运行日志（WARN，带请求 ID）写同一句 |
 | 流式 | 转换在交付这张图片之前完成，这张图会晚一点到，其他事件顺序不变；要求了格式的流式请求在首个事件到达前提交响应头时照样写一块心跳（与隐藏思维链时相同）。不写输出格式的请求不经过转换，响应与原先逐字节相同 |
 
+### 图片模型名后缀（NB3）
+
+不能传额外参数的客户端（经 new-api 等中转只能改模型名）可以用模型名给 Nano Banana 3 一代图片模型（NB3 范围，判定见 [ListModels](#listmodels)）选分辨率、宽高比、思考等级与联网，例如 `gemini-nano-banana-3-4k`、`gemini-nano-banana-3-16x9-2k-high`、`gemini-nano-banana-3-online`。只在 Gemini 原生（路径里的模型名：`generateContent`、`streamGenerateContent`、`countTokens`）与 OpenAI Chat Completions（`model` 字段，流式与非流式）生效。
+
+| 后缀 | 含义 |
+| --- | --- |
+| `-512`、`-1k`、`-2k`、`-4k`、`-8k` | 分辨率 `512`、`1K`、`2K`、`4K`、`8K`（GenerationConfig field 27 的第 2 项） |
+| `-1x1`、`-16x9`、`-9x16`、`-3x4`、`-4x3`、`-3x2`、`-2x3`、`-5x4`、`-4x5`、`-21x9`、`-9x21`、`-1x4`、`-4x1`、`-1x8`、`-8x1` | 宽高比（模型目录宽高比表的全部取值，`:` 写成 `x`；模型支不支持由上游决定，与请求参数相同） |
+| `-minimal`、`-low`、`-medium`、`-high`、`-xhigh`、`-128` | 思考等级，优先于客户端的思考参数，编码时按模型目录的等级就近换算（只支持思考预算的换算为预算）；合并目录没有给模型列出思考等级与思考预算时不生效，请求日志记一行说明 |
+| `-nothinking` | 模型会思考时不返回思维链（与文本模型相同） |
+| `-online` | 合并目录给模型列出联网能力（能力码 12）时开启 Google 搜索（`tool_choice` 为 `none` 时不加）；没有列出时不生效，请求日志记一行说明 |
+
+- 可以组合，顺序不限、不分大小写，同一项出现多次以最靠后的为准；可带 `models/` 前缀与末尾的 `[1m]`。`long-`、`full-` 前缀照常识别，但对图片模型不适用（请求日志记一行“不是能经 Playground 调用的文本对话模型”），不续写、不扣住整篇，请求形态标志不带 `long`、`full`，也不取抗截断设置。
+- 只在名称真的带了后缀时改写请求：交给生成服务的模型名为目录 ID，响应里的 `model`、`modelVersion` 为去掉后缀的目录 ID（与文本模型带后缀时相同）。不带后缀（含 `models/` 前缀、目录别名、只带 `long-`/`full-` 前缀）时与原先完全相同：不改写模型名、不设后缀选项，响应里的模型名照旧（只带前缀时照旧报告去掉前缀的名称）。
+- 不带等级后缀时不改思考参数（沿用客户端的参数与模型默认等级，不像文本模型那样设为 HIGH）。
+- 分辨率与宽高比后缀优先于请求参数：Gemini 的 `imageConfig`、`responseFormat.image` 与 Chat 的 `image_config` 里同一项不生效（照常校验，写错照常 400），其他项（宽高比或分辨率中后缀没给的一项、背景、任务、输出格式）照常生效。例如 `gemini-nano-banana-3-4k` 加 Chat `image_config:{image_size:"1K",background:"transparent"}` 时 field 27 为 `[null,"4K",2]`。
+- 与 Omni 视频后缀同名的 `-4k`、`-16x9`、`-9x16` 按模型类型分开认：能输出视频的 Omni 只认视频后缀（`-4k` 为视频 4k），NB3 只认图片后缀（`-4k` 为图片 4K）。解析先按文本后缀，再按 Omni 视频后缀，最后按图片后缀，结果必须是 NB3 范围的模型。
+- 不在 NB3 范围的图片模型、文本模型带图片后缀，以及未知后缀（`gemini-nano-banana-3-foo`）照旧原名转发，按模型不存在返回 404；NB3 的目录别名后面加图片后缀同样不解析。
+- Anthropic Messages、OpenAI Responses、Gemini Interactions 与 OpenAI Images 不认图片后缀：生成请求带这类名称时原名转发（与原先相同），Messages 的 `max_tokens:0` 预热照旧返回模型不存在，携带 `Anthropic-Version` 的单模型查询同样查不到（NB3 带后缀的名称都返回 404 `not_found_error`）。Gemini `countTokens` 与生成按同一个模型计数；Anthropic `count_tokens` 与思考签名的作用域共用同一套解析，同样把带图片后缀的名称解析为 NB3（只影响计数与作用域用的模型名）。
+- 单模型查询（`GET /v1beta/models/{model}`、不带 `Anthropic-Version` 的 `GET /v1/models/{model}`）认 NB3 的图片后缀，返回以请求名为 ID 的条目；`/v1/models`、`/v1beta/models` 不展开这些组合。
+- NB3 只在别的号池时，带图片后缀的名称得到普通的模型不存在，没有“在其他号池”的提示：找其他号池时不剥图片后缀（不看目录分不出 `-4k` 是后缀还是名称的一部分，与 Omni 视频后缀相同）；不带后缀的名称照常有提示。
+
 ### OpenAI Chat Completions
 
 `POST /v1/chat/completions` 请求字段：
 
 | 字段 | 类型与语义 |
 | --- | --- |
-| `model` | 必需模型 ID |
+| `model` | 必需模型 ID；NB3 可带图片模型名后缀，见 [图片模型名后缀（NB3）](#图片模型名后缀nb3) |
 | `messages` | 必需非空 message 数组 |
 | `stream` | boolean |
 | `stream_options.include_usage` | 在 finish chunk 后发送 usage-only chunk |
@@ -2555,7 +2577,7 @@ delta 联合类型为 `text_delta{text}`、`thinking_delta{thinking}`、`signatu
 
 | 字段 | 映射 |
 | --- | --- |
-| `model` | 必需；可带 `models/` 前缀，文本对话模型的 `-low`、`-medium`、`-high`、`-xhigh`、`-minimal`、`-128`、`-nothinking`、`-online` 后缀与 Omni 的视频后缀与其他入口一样解析，交互资源的 `model` 报告去掉后缀的模型名 |
+| `model` | 必需；可带 `models/` 前缀，文本对话模型的 `-low`、`-medium`、`-high`、`-xhigh`、`-minimal`、`-128`、`-nothinking`、`-online` 后缀与 Omni 的视频后缀与其他入口一样解析，交互资源的 `model` 报告去掉后缀的模型名；NB3 的图片后缀不解析（名称原样转发，见 [图片模型名后缀（NB3）](#图片模型名后缀nb3)） |
 | `input` | 字符串、单个内容块、内容块数组或步骤数组；内容类型为 `text`、`image`、`audio`、`video`、`document`。没有输入、续接历史和系统指令时选号前返回 400，只有系统指令时按用户消息生成 |
 | 媒体内容 | `mime_type` 与 `data`（Base64）或 `uri` 二选一，复用 Gemini 文件与内联媒体解析 |
 | 输入步骤 | `user_input`、`model_output`、`thought`、`function_call`、`function_result`；`function_call` 必须带 `id`，函数结果通过 `call_id` 匹配历史调用并补齐名称，对不上任何调用时返回 400；`thought.signature` 挂到随后的模型内容或函数调用上，连续多个签名各自保留 |

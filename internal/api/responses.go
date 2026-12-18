@@ -222,7 +222,7 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	// 整理客户端的系统提示（含续接带上的系统指令）：删除计费行、按 OMNI_IGNORE_SYSTEM_PROMPT 去掉发给 Omni 视频模型的系统提示
 	// （见 omni_system.go）；续接用的状态已在上面存下原样的系统指令，每次续接都重新整理
 	s.prepareClientSystem(r.Context(), &generateRequest)
-	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest)
+	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest, generateEntry{})
 	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return

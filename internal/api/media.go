@@ -165,13 +165,14 @@ var geminiImageAspectRatios = []string{"1:1", "2:3", "3:2", "3:4", "4:3", "4:5",
 // imageResolutionEdges 为图片分辨率档的标称边长（1:1 时的像素），按面积比较远近
 var imageResolutionEdges = map[string]float64{"512": 512, "1K": 1024, "2K": 2048, "4K": 4096}
 
-// imageModelOptions 返回请求模型在别名目录里的图片选项（image_aspect_ratios、image_output_resolutions）；目录取不到或没有这个模型时为 nil
+// imageModelOptions 返回请求模型在别名目录里的图片选项（image_aspect_ratios、image_output_resolutions）；目录取不到或没有这个模型时为 nil。
+// 只按 NB3 图片后缀才解析得到的名称按没有这个模型（OpenAI Images 不认图片后缀，名称原样转发，与原先相同）
 func (s *server) imageModelOptions(ctx context.Context, name string) map[string][]string {
 	models, err := s.aliasCatalogFor(ctx, name)
 	if err != nil {
 		return nil
 	}
-	if model, _, _, _, ok := resolveLongRequestModel(models, name); ok {
+	if model, alias, _, _, ok := resolveLongRequestModel(models, name); ok && !alias.imageSuffixed() {
 		return model.CapabilityOptions
 	}
 	return nil

@@ -12,7 +12,8 @@ import (
 
 // RequestAlias 为协议层按模型名（后缀与 long-、full- 前缀，见 api 包 applyModelAlias）整理请求之前的客户端设置与名称里的选项：
 // 生成服务改用其他模型时按目标模型重新整理思考强度、联网搜索与自动续写（见 api.RetargetGenerateRequest），与客户端直接请求目标模型、
-// 带同样的后缀时相同。只在协议层解析出文本对话模型时设置，其他请求为 nil
+// 带同样的后缀时相同。只在协议层解析出文本对话模型，以及 Gemini 原生、OpenAI Chat 入口带后缀的 NB3 范围图片模型（见 api 包
+// applyImageV3Alias）时设置，其他请求为 nil
 type RequestAlias struct {
 	// ReasoningEffort、ThinkingBudget 为客户端原来的思考参数（按名称后缀改写之前）
 	ReasoningEffort string
@@ -28,6 +29,10 @@ type RequestAlias struct {
 	// FullStreamed 为 Interactions 入口的 full- 流式请求退回边写边发（按 long- 抗截断，docs/anti-truncation.md 1.2 第 4 条）：
 	// 改用其他模型时同样按 long- 重新判断；Full 仍记名称带的前缀
 	FullStreamed bool
+	// ImageAspectRatio、ImageSize 为 NB3 图片模型名后缀指定的宽高比与分辨率（-16x9、-4k 等，只在 Gemini 原生与 OpenAI Chat 入口生效），
+	// 没有时为空：Chat 的 image_config 不覆盖它们（后缀优先）
+	ImageAspectRatio string
+	ImageSize        string
 }
 
 // ModelSwitch 记录生成服务把请求改用了哪个模型（额度用完改用其他模型）：协议层在每个公开 API 请求的 context 上挂一份
