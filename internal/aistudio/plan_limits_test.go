@@ -138,6 +138,13 @@ func TestPlanGoldenLearnOnlyBlockedCells(t *testing.T) {
 			want.Servable -= gone
 			scope, model, _ := strings.Cut(key, "|")
 			want.ModelListed = slices.Contains(got.Models[scope], model)
+			// 第 1b 步：只因试用档（或只因它与权益不符）接不了时原因写试用档；与方法不符、通道不支持混在一起时为通用说法（见 UnlistedReason）
+			switch {
+			case want.Method == 0 && want.Unsupported == 0:
+				want.Reason = planLimitedUnlistedReason
+			case want.Tier == 0 && (want.Method == 0) != (want.Unsupported == 0):
+				want.Reason = "no account in this pool can serve this model with its subscription tier and the enabled upstream channels"
+			}
 		}
 		if got.Reports[key] != want {
 			t.Errorf("核对 %s = %+v，期望 %+v", key, got.Reports[key], want)

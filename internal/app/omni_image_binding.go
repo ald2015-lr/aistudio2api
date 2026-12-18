@@ -82,12 +82,22 @@ const (
 // imageDeniedNote 为带图的 Interaction 请求被 403 拒绝时写进请求日志的一行：第 denials/limit 个账户、之后的去向、当时的 OMNI_IMAGE_BINDING
 // 与图片数（不含图片数据与提示词）
 func imageDeniedNote(denials int, limit int, next imageDeniedNext, binding bool, images int) string {
+	return imageDeniedNoteFor(denials, limit, next, binding, images, false)
+}
+
+// imageDeniedNoteFor 与 imageDeniedNote 相同；plan 为这次 403 是试用档的“订阅不含此模型”（TRIAL_PLAN_MODE 不是 off，见 plan_limits.go）：
+// 不再换号时写按上游 403 的口径返回 503，不写按 400 返回（结局见 generateForModel 循环后）
+func imageDeniedNoteFor(denials int, limit int, next imageDeniedNext, binding bool, images int, plan bool) string {
+	end := "按 400 返回（可以去掉图片重试）"
+	if plan {
+		end = "按上游 403 返回 503（订阅不含此模型）"
+	}
 	action := "换一个账户再试"
 	switch next {
 	case imageDeniedLimitReached:
-		action = "不再换号，按 400 返回（可以去掉图片重试）"
+		action = "不再换号，" + end
 	case imageDeniedNoOther:
-		action = "没有其他可换的账户，不再换号，按 400 返回（可以去掉图片重试）"
+		action = "没有其他可换的账户，不再换号，" + end
 	}
 	return fmt.Sprintf("视频模型带图请求被官网拒绝（没有权限），可能是校验值与官网不一致；不冷却、不登记账户，第 %d/%d 个账户，%s | "+
 		"OMNI_IMAGE_BINDING=%t | 图片=%d 张", denials, limit, action, binding, images)
@@ -99,8 +109,17 @@ func imageDeniedNote(denials int, limit int, next imageDeniedNext, binding bool,
 // 选号失败的原因，换到的账户没有向上游发出后换号次数用完或到每请求换号上限时为这一情况与那次尝试的错误，附在行尾；释放租约出错等
 // 没有这类原因时为空
 func imageDeniedEndNote(denials int, binding bool, images int, reason string) string {
-	note := fmt.Sprintf("视频模型带图请求被官网拒绝（没有权限），没有换到其他账户，不再换号，按 400 返回（共试 %d 个账户，可以去掉图片重试） | "+
-		"OMNI_IMAGE_BINDING=%t | 图片=%d 张", denials, binding, images)
+	return imageDeniedEndNoteFor(denials, binding, images, reason, false)
+}
+
+// imageDeniedEndNoteFor 与 imageDeniedEndNote 相同；plan 为那次 403 是试用档的“订阅不含此模型”（见 imageDeniedNoteFor）
+func imageDeniedEndNoteFor(denials int, binding bool, images int, reason string, plan bool) string {
+	end := fmt.Sprintf("按 400 返回（共试 %d 个账户，可以去掉图片重试）", denials)
+	if plan {
+		end = fmt.Sprintf("按上游 403 返回 503（订阅不含此模型，共试 %d 个账户）", denials)
+	}
+	note := fmt.Sprintf("视频模型带图请求被官网拒绝（没有权限），没有换到其他账户，不再换号，%s | "+
+		"OMNI_IMAGE_BINDING=%t | 图片=%d 张", end, binding, images)
 	if reason = strings.TrimSpace(reason); reason != "" {
 		note += " | 原因=" + reason
 	}

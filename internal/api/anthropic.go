@@ -186,7 +186,8 @@ const anthropicWarmupNote = "max_tokens 为 0：只做提示缓存预热，不�
 // 响应不含内容块，stop_reason 为 max_tokens。原先 0 被当作没有设置，按模型上限完整生成一次，白占一次请求额度。
 // 上游 Mag1cFall/AIStudio2API 改为发一次只输出 1 个 token 的生成；本服务不调用上游：AI Studio 没有客户端能写入的提示缓存，
 // 号池按账户分散选号，预热落到的账户与下一次请求多半不是同一个，发出去也预热不到什么，却同样占一次请求额度、一次选号与 WAA proof。
-// 请求照常整理（参数错误与生成请求一样返回 400）；别名目录取得到且不为空、模型却不在其中时与生成请求一样返回模型不存在。
+// 请求照常整理（参数错误与生成请求一样返回 400）；别名目录取得到且不为空、模型却不在其中时与生成请求一样返回模型不存在，模型在这个入口
+// 只因试用档记录不在模型列表里时与生成请求一样返回试用档的 404（见 planLimitedModeler）。
 // usage.input_tokens 为本地估算（与流式 message_start 的估算相同），output_tokens 为 0。流式按 message_start → message_delta
 // （stop_reason=max_tokens）→ message_stop 输出，没有内容块
 func (s *server) writeAnthropicWarmup(w http.ResponseWriter, r *http.Request, request anthropicRequest, id string, generateRequest aistudio.GenerateRequest) {
@@ -194,9 +195,19 @@ func (s *server) writeAnthropicWarmup(w http.ResponseWriter, r *http.Request, re
 	MarkAccessLogWarmup(r.Context(), generateRequest.Model)
 	if models, err := s.aliasCatalogFor(r.Context(), generateRequest.Model); err == nil && len(models) > 0 {
 		// 只按 NB3 图片后缀才解析得到的名称与生成请求一样当作解析不到（Messages 不认图片后缀，见 applyModelAlias）
-		if _, alias, _, _, ok := resolveLongRequestModel(models, generateRequest.Model); !ok || alias.imageSuffixed() {
+		model, alias, _, _, ok := resolveLongRequestModel(models, generateRequest.Model)
+		if !ok || alias.imageSuffixed() {
 			writeAnthropicRequestError(w, fmt.Errorf("%w: %s", aistudio.ErrModelNotFound, generateRequest.Model))
 			return
+		}
+		// 只因试用档记录不在模型列表里的模型（别名目录补上了它，见 aliasModels）：与正式请求一样按试用档的 404 返回，不按预热返回
+		if limited, isLimited := s.service.(planLimitedModeler); isLimited {
+			resolved := generateRequest
+			resolved.Model = model.ID
+			if err := limited.PlanLimitedModelError(r.Context(), resolved); err != nil {
+				writeAnthropicRequestError(w, err)
+				return
+			}
 		}
 	}
 	aistudio.TraceFromContext(r.Context()).Note(anthropicWarmupNote)

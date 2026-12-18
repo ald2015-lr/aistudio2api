@@ -485,7 +485,8 @@ func (p *AccountPool) CanonicalModelIDIn(scope PoolScope, modelID string) string
 // EligibleModelsIn 与 EligibleModels 相同，但只计号池内的启用账户：/ultra 的模型列表只列 Ultra 号池账户可用的模型。
 // 只列本服务调用得了的模型，按各账户自己的目录与启用的通道判断（见 callableChannelsInLocked）：合并目录里没有任何方法的模型原先按
 // playground 通道列出，new-api 等拉取模型列表后每次调用都是 404，现在只在有账户的 Build 目录能生成它时列出；只对付费 API key 开放的
-// 模型照旧因各账户的访问模式不允许任何权益而不列
+// 模型照旧因各账户的访问模式不允许任何权益而不列。试用档记录（订阅不含此模型，见 plan_limits.go）与选号闸门同口径：只剩试用档号能接普通生成
+// （不带文件绑定的 generateContent）的模型不列；只看 generateContent，CountTokens、Live 等方法不受记录影响，也不影响这个判断
 func (p *AccountPool) EligibleModelsIn(scope PoolScope, models []Model) []Model {
 	p.mu.Lock()
 	defer p.mu.Unlock()

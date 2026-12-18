@@ -28,17 +28,20 @@ import (
 //   - 请求的模型（startGenerate 已解析成目录模型 ID：后缀与 long- 前缀在协议层去掉，目录别名按号池解析）有规则；规则的源模型与目标也接受目录别名
 //   - 以额度类错误结束（modelQuotaEnd）：候选全部冷却（AllCoolingError，含 Ultra 主用模型的立即 429）、额度不足（PrimaryQuotaError，
 //     出口限流除外）、换号到最后仍是每日或分钟额度 429（按模型的，不是整个账号的全局额度）、租约账号发出前已冷却又不能再换号（ErrAccountCoolingDown）。
-//     候选全部只被需要验证账号的冷却挡住（Parked）或租约账号发出前被它拦下同样改用，但它不会自行恢复、不计最早恢复（不进 Retry-After）
+//     候选全部只被需要验证账号的冷却挡住（Parked）或租约账号发出前被它拦下同样改用，但它不会自行恢复、不计最早恢复（不进 Retry-After）；
+//     源模型在这个入口只因试用档记录（订阅不含此模型）而没有账户能接（aistudio.NoServingAccountError 的 PlanLimited，对外 404）同样改用、
+//     不带恢复时间（用户第 3 问 A，见 plan_limits.go），没有规则时照旧按 404 返回
 //   - 不固定账户、没有文件绑定（资源属于某个账户）、不在降级判定里（DOWNGRADE_GUARD_MODELS：事件流已交给按源模型建立的判定）、
 //     是文本对话生成（图片、语音、转录、Interaction 即 Omni 等不触发）
 //
-// 不触发：参数错误、内容拦截、上游 5xx、超时、取消、模型不在目录（404/503 没有候选）、带图 403 等非额度原因；号池繁忙排队超限
-// （CapacityBusyError：账号有额度只是都在忙，改用其他模型落在同一批账号与 Worker 上，只会多排一轮；唯一的例外是等额度试探结果超限，
+// 不触发：参数错误、内容拦截、上游 5xx、超时、取消、模型不在目录（404/503 没有候选，只因试用档的 404 除外）、带图 403 等非额度原因；
+// 号池繁忙排队超限（CapacityBusyError：账号有额度只是都在忙，改用其他模型落在同一批账号与 Worker 上，只会多排一轮；唯一的例外是等额度试探结果超限，
 // 原因为 waitReasonQuotaProbe：那是在等这个模型的每日额度有没有用完，见 quota_probe.go）；出口限流（同一出口上换模型照样被限）；
 // 整个账号的全局额度（换模型也落在同一批账号上）。Live、Veo 视频、图片与语音生成不经这条路径（各自的入口或非文本请求），countTokens、
 // 单模型查询与 /v1/models 不受影响。
 //
-// 改用目标：按规则顺序逐个检查，目标不在这个号池的模型目录里、与源模型相同、接不了这次请求（先按目标模型整理一份请求副本，再按
+// 改用目标：按规则顺序逐个检查，目标不在这个号池的模型目录里（只因试用档记录不在列时原因写 planLimitedEndReason）、与源模型相同、
+// 接不了这次请求（先按目标模型整理一份请求副本，再按
 // aistudio.FallbackTargetUnsupported 检查方法、文本对话路由、Interaction 与工具：-online 让协议层追加的 google_search 在整理时按目标的
 // 能力重新决定，不算客户端要求的工具）、在降级判定里（DOWNGRADE_GUARD_MODELS：判定在 startGenerate 按源模型建立，改用后没有判定，
 // 直接请求目标会被判定或拦截）时跳过并记一行原因；目标不递归套用它自己的规则（不会成环）。按目标模型重新整理：思考等级与预算、
@@ -285,6 +288,12 @@ func modelQuotaEnd(err error, now time.Time) (string, time.Time, bool) {
 	if errors.Is(err, aistudio.ErrAccountCoolingDown) {
 		return "租约账号发出前已冷却", time.Time{}, true
 	}
+	// 源模型在这个入口只因试用档记录而没有账户能接（不在列的 404，见 aistudio.NoServingAccountError 的 PlanLimited）：与只被需要验证账号
+	// 挡住一样改用其他模型（用户第 3 问 A），记录要等复查或清除，不计最早恢复
+	var noServing *aistudio.NoServingAccountError
+	if errors.As(err, &noServing) && noServing.PlanLimited {
+		return planLimitedEndReason, time.Time{}, true
+	}
 	if cooldown, ok := aistudio.QuotaCooldownForError(err, now); ok && !cooldown.Global &&
 		(cooldown.Kind == aistudio.DailyQuotaKind || cooldown.Kind == aistudio.MinuteQuotaKind) {
 		return cooldown.Kind + " 429", cooldown.Until, true
@@ -530,6 +539,10 @@ func (service *trackedService) modelFallbackTarget(scope aistudio.PoolScope, run
 			return aistudio.Model{}, "在降级判定里（DOWNGRADE_GUARD_MODELS），改用后没有按它建立的判定"
 		}
 		return model, ""
+	}
+	// 目录里有、只因试用档记录（订阅不含此模型）没有账户能接，不在列（见 aistudio.AccountPool.ModelPlanLimitedIn）：原因写明
+	if service.pool.ModelPlanLimitedIn(scope, canonical) {
+		return aistudio.Model{}, planLimitedEndReason
 	}
 	return aistudio.Model{}, "不在这个号池的模型目录里"
 }

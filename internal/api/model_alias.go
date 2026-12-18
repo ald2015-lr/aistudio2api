@@ -561,6 +561,26 @@ type poolRuleVersioner interface {
 	PoolRuleVersion() uint64
 }
 
+// aliasModeler 由能给出别名解析目录的生成服务实现（app 的 runtimeManager：模型列表之外补上只因试用档记录不在列的模型，带前缀或后缀的写法
+// 照样解析，见 app 的 AliasModels）
+type aliasModeler interface {
+	AliasModels(ctx context.Context) ([]aistudio.Model, error)
+}
+
+// planLimitedModeler 由能判断模型只因试用档记录不在模型列表里的生成服务实现（app 的 runtimeManager，见 PlanLimitedModelError）：
+// 别名目录补上了这类模型，不调用生成的路径（Anthropic 预热）据此与正式请求给出同一个 404
+type planLimitedModeler interface {
+	PlanLimitedModelError(ctx context.Context, request aistudio.GenerateRequest) error
+}
+
+// aliasModels 返回计算别名目录用的模型：生成服务实现 aliasModeler 时用它，否则用模型列表（Models）
+func (s *server) aliasModels(ctx context.Context) ([]aistudio.Model, error) {
+	if aliased, ok := s.service.(aliasModeler); ok {
+		return aliased.AliasModels(ctx)
+	}
+	return s.service.Models(ctx)
+}
+
 // poolRuleVersion 返回号池规则版本：PRO_POOL、ULTRA_INCLUDE_PRO 与权益规则（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS）每次实际变化时加一，
 // 号池的模型目录随之变化；生成服务不报告时为 0
 func (s *server) poolRuleVersion() uint64 {
@@ -621,7 +641,7 @@ func (s *server) aliasCatalog(ctx context.Context) ([]aistudio.Model, error) {
 		return cached.models, nil
 	}
 	started, version := time.Now(), s.poolRuleVersion()
-	models, err := s.service.Models(ctx)
+	models, err := s.aliasModels(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -660,7 +680,7 @@ func (s *server) aliasCatalogFor(ctx context.Context, name string) ([]aistudio.M
 		return snapshot.models, nil
 	}
 	started := time.Now()
-	fresh, err := s.service.Models(ctx)
+	fresh, err := s.aliasModels(ctx)
 	if err != nil {
 		return models, nil
 	}
@@ -683,7 +703,7 @@ func (s *server) refreshAliasCatalogAsync(cache *aliasCatalogCache, scope aistud
 		ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(context.Background(), scope), 2*time.Minute)
 		defer cancel()
 		started, version := time.Now(), s.poolRuleVersion()
-		models, err := s.service.Models(ctx)
+		models, err := s.aliasModels(ctx)
 		if err != nil {
 			return
 		}
