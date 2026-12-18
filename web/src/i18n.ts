@@ -2302,6 +2302,35 @@ const zhCN = {
   'accounts.familyNoneHead': '非家庭组账户 {count}',
   'accounts.familyViewProfiles': '在资料页查看',
   'accounts.familyMatched': '因家庭组 {group} 匹配',
+  // 家庭组按权益分类（familyTier.ts）
+  'family.tierUnknown': '未知',
+  'family.tierPick': '按权益（组数）',
+  'family.tierOnly': '仅 {tier} 家庭组',
+  'family.tierOnlyUnknown': '仅权益未知的家庭组',
+  'family.tierChipHelp': '{groups} 组 · {rows} 个账户',
+  'family.tierChipEmpty': '其中 {count} 组没有账户在列表里，请到资料页的家庭组卡片看',
+  'family.tierByMembers': '按成员推断',
+  'family.tierStale': '权益可能过时',
+  'family.tierPrimaryStale': '主邮箱权益可能过时',
+  'family.suspectDrop': '疑似刚掉档',
+  'family.suspectDropShort': '疑似掉档',
+  'family.suspectDropHelp':
+    '疑似刚掉档：主邮箱已是 {tier}，多数成员还是 {members}。多半是主号刚掉档、成员还没刷新（各号刷新最多差 1 天左右），成员也刷新后提示自动消失。',
+  'family.tierHelpPrimary': '家庭组权益按主邮箱：{tier}（会员是主邮箱买的，成员共享）。',
+  'family.tierHelpMissing': '主邮箱不在账户列表里，按新鲜成员的多数推断：{tier}。',
+  'family.tierHelpUnread': '主邮箱还没读到权益，按新鲜成员的多数推断：{tier}。',
+  'family.tierHelpPrimaryOld': '主邮箱只有旧值，按新鲜成员的多数推断：{tier}。',
+  'family.tierHelpStale': '全组都没有新鲜的权益，用的是最后一次读到的值：{tier}，权益可能过时。',
+  'family.tierHelpUnknown': '全组都读不到权益（不按 Free 算）。',
+  'family.tierHelpGuess': '成员读到的档是否等于这一组买的档还没实测过，只当参考。',
+  'family.tierHelpPrimaryStale':
+    '主邮箱已停用（或需要登录、不可用、组织停用、代理暂停），权益可能不是最新的。',
+  'family.tierHelpDiffer': '与整组不同：{list}。',
+  'family.tierHelpStaleMark': '（过时）',
+  'family.tierHelpNotRead': '{count} 个邮箱没读到权益。',
+  'family.basisPrimary': '按主邮箱',
+  'family.tooltipTier': ' · 家庭组权益：{tier}（{notes}）',
+  'family.tooltipTierUnknown': ' · 家庭组权益：未知',
   'accounts.vaultFilter': '资料筛选',
   'accounts.vaultFilterAll': '资料：全部',
   'accounts.vaultFilterHas': '有资料',
@@ -4760,6 +4789,42 @@ const en: Record<TranslationKey, string> = {
   'accounts.familyNoneHead': 'Accounts not in a family: {count}',
   'accounts.familyViewProfiles': 'View profiles',
   'accounts.familyMatched': 'Matched by family {group}',
+  // Family tiers (familyTier.ts)
+  'family.tierUnknown': 'Unknown',
+  'family.tierPick': 'By tier (families)',
+  'family.tierOnly': '{tier} families only',
+  'family.tierOnlyUnknown': 'Unknown-tier families only',
+  'family.tierChipHelp': '{groups} families · {rows} accounts',
+  'family.tierChipEmpty':
+    '{count} of them have no accounts in the list; see the family cards on the Profiles page',
+  'family.tierByMembers': 'inferred from members',
+  'family.tierStale': 'tier may be outdated',
+  'family.tierPrimaryStale': "main email's tier may be outdated",
+  'family.suspectDrop': 'Possibly just downgraded',
+  'family.suspectDropShort': 'Possible downgrade',
+  'family.suspectDropHelp':
+    'Possibly just downgraded: the main email is already {tier} while most members are still {members}. Usually the main account just lost its plan and the members have not refreshed yet (accounts refresh up to about a day apart); this clears once they do.',
+  'family.tierHelpPrimary':
+    'Family tier from the main email: {tier} (the plan belongs to the main email and is shared with members).',
+  'family.tierHelpMissing':
+    'The main email is not in the account list; inferred from the majority of fresh members: {tier}.',
+  'family.tierHelpUnread':
+    "The main email's tier has not been read yet; inferred from the majority of fresh members: {tier}.",
+  'family.tierHelpPrimaryOld':
+    'The main email only has an old value; inferred from the majority of fresh members: {tier}.',
+  'family.tierHelpStale':
+    'No account in this family has a fresh tier; using the last values read: {tier}. The tier may be outdated.',
+  'family.tierHelpUnknown': 'No tier could be read for this family (not counted as Free).',
+  'family.tierHelpGuess':
+    'Whether the tier members see equals the plan the family bought has not been verified; treat it as a hint.',
+  'family.tierHelpPrimaryStale':
+    'The main email is disabled (or needs sign-in, is unavailable, organization-disabled or proxy-paused), so its tier may not be current.',
+  'family.tierHelpDiffer': 'Different from the family: {list}.',
+  'family.tierHelpStaleMark': ' (outdated)',
+  'family.tierHelpNotRead': '{count} email(s) have no tier read yet.',
+  'family.basisPrimary': 'from main email',
+  'family.tooltipTier': ' · Family tier: {tier} ({notes})',
+  'family.tooltipTierUnknown': ' · Family tier: unknown',
   'accounts.vaultFilter': 'Profile filter',
   'accounts.vaultFilterAll': 'Profile: all',
   'accounts.vaultFilterHas': 'With profile',

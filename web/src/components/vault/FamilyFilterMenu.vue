@@ -1,22 +1,35 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
+import {
+  FAMILY_CATEGORIES,
+  categoryTier,
+  isFamilyCategory,
+  type CategoryCount,
+  type FamilyCategory,
+  type FamilyStatus,
+} from '@/familyTier'
 import { useI18n, type TranslationKey } from '@/i18n'
 import type { FamilyGroup } from '@/types'
 import {
   famClass,
   familiesBySeq,
   familyFilterGroup,
+  familyTierClass,
+  familyTierName,
   groupById,
   groupSize,
   vaultData,
   type FamilyFilter,
 } from '@/vault'
+import FamilyTierTag from './FamilyTierTag.vue'
 import UiIcon from '../UiIcon.vue'
 import UiPopover from '../UiPopover.vue'
 
 // FamilyFilterMenu 为家庭组下拉（账户页筛选栏、资料列表共用）：触发按钮与 select.input 同高同边框；弹层里是固定选项（带计数）与
 // “按组选择”（搜索主邮箱或名称，色点 + 名称 · 主邮箱 + 计数 + 人数，最多渲染 100 项）。原生 select 与 UiSelect 画不了色点，
-// 几百个组也要能搜索，所以自绘。键盘：↑↓ 移动、Enter 选中、Esc 关闭
+// 几百个组也要能搜索，所以自绘。键盘：↑↓ 移动、Enter 选中、Esc 关闭。
+// 传了 categories（账户页）时，固定选项之后多一行“按权益”小块（组数，0 的不显示）：它们是普通按钮，Tab 能到、aria-pressed 表示选中，
+// 不进上下键的列表（items 与组项序号不变）；传了 statuses 时“按组选择”的每一项加权益标签（资料页只传它，不出小块）
 type Mode = 'all' | 'grouped' | 'in' | 'primary' | 'member' | 'none'
 
 const props = withDefaults(
@@ -30,8 +43,18 @@ const props = withDefaults(
     // unavailable 为家庭组文件出错或拉取失败时的说明（下拉里灰字显示，计数为空）
     unavailable?: string
     triggerClass?: string
+    // statuses 为各组的权益分类（useFamilyStatus），categories 为“按权益”小块的计数（categoryCounts，只有账户页传）
+    statuses?: ReadonlyMap<string, FamilyStatus> | undefined
+    categories?: ReadonlyMap<FamilyCategory, CategoryCount> | undefined
   }>(),
-  { grouped: false, kind: 'accounts', unavailable: '', triggerClass: 'input input-trigger' },
+  {
+    grouped: false,
+    kind: 'accounts',
+    unavailable: '',
+    triggerClass: 'input input-trigger',
+    statuses: undefined,
+    categories: undefined,
+  },
 )
 const model = defineModel<FamilyFilter>({ required: true })
 
@@ -79,10 +102,49 @@ const items = computed<Item[]>(() => [
   ...matchedGroups.value.shown.map((group) => ({ kind: 'group' as const, group })),
 ])
 
-// currentMode 为当前选中的固定选项（选中某个组时不用）
+// currentMode 为当前选中的固定选项（选中某个组或某一类权益时不用）
 const currentMode = computed<Mode>(() =>
   (modes.value as string[]).includes(model.value) ? (model.value as Mode) : 'all',
 )
+
+// currentCategory 为选中的“按权益”小块（没选时为 null）：按钮显示“仅 Ultra 家庭组 (账户行数)”，不能落到“全部”
+const currentCategory = computed<FamilyCategory | null>(() =>
+  isFamilyCategory(model.value) ? model.value : null,
+)
+
+function categoryLabel(category: FamilyCategory): string {
+  const tier = categoryTier(category)
+  return tier === 'unknown' ? t('family.tierOnlyUnknown') : tf('family.tierOnly', { tier })
+}
+
+// chips 为“按权益”小块：组数为 0 的不显示（正选着的除外）；悬停写“N 组 · M 个账户”，有组没有账户行时写明到卡片看
+const chips = computed(() => {
+  const counts = props.categories
+  if (counts === undefined) return []
+  return FAMILY_CATEGORIES.flatMap((category) => {
+    const count = counts.get(category) ?? { groups: 0, rows: 0, empty: 0 }
+    if (count.groups === 0 && model.value !== category) return []
+    const tier = categoryTier(category)
+    const help = tf('family.tierChipHelp', { groups: count.groups, rows: count.rows })
+    return [
+      {
+        category,
+        tier,
+        name: familyTierName(tier),
+        groups: count.groups,
+        help:
+          count.empty > 0
+            ? `${help}${t('common.clauseSep')}${tf('family.tierChipEmpty', { count: count.empty })}`
+            : help,
+      },
+    ]
+  })
+})
+
+function toggleCategory(category: FamilyCategory): void {
+  model.value = model.value === category ? 'all' : category
+  open.value = false
+}
 
 const selectedGroup = computed(() => {
   const id = familyFilterGroup(model.value)
@@ -114,6 +176,8 @@ function isSelected(item: Item): boolean {
 // Safari 先结束组字再派发上屏的回车，这时 isComposing 为假，只能靠 keyCode 229（输入法处理的按键）认出来
 function onKeydown(event: KeyboardEvent): void {
   if (event.isComposing || event.keyCode === 229) return
+  // “按权益”小块不在上下键的列表里：焦点在小块上时回车交给按钮本身
+  if (event.target instanceof Element && event.target.closest('[data-family-chip]') !== null) return
   const count = items.value.length
   if (count === 0) return
   if (event.key === 'ArrowDown') {
@@ -154,7 +218,7 @@ watch(term, () => {
     v-model:open="open"
     :label="t('accounts.familyFilter')"
     :trigger-class="triggerClass"
-    content-class="w-80 max-w-[calc(100vw-16px)] p-1.5"
+    content-class="w-96 max-w-[calc(100vw-16px)] p-1.5"
   >
     <template #trigger>
       <span class="flex min-w-0 flex-1 items-center gap-1.5" data-testid="family-filter-trigger">
@@ -163,6 +227,12 @@ watch(term, () => {
           <span class="cell-truncate">{{ selectedGroup.name || selectedGroup.primary }}</span>
           <span class="shrink-0 text-gray-400">({{ groupCounts.get(selectedGroup.id) ?? 0 }})</span>
         </template>
+        <span v-else-if="currentCategory" class="cell-truncate"
+          >{{ categoryLabel(currentCategory) }}
+          <span v-if="unavailable === ''" class="text-gray-400"
+            >({{ categories?.get(currentCategory)?.rows ?? 0 }})</span
+          ></span
+        >
         <span v-else class="cell-truncate"
           >{{ t(modeLabels[currentMode]) }}
           <span v-if="unavailable === ''" class="text-gray-400"
@@ -198,6 +268,33 @@ watch(term, () => {
           }}</span>
         </button>
       </div>
+      <template v-if="unavailable === '' && chips.length > 0">
+        <div class="mx-1 my-1.5 flex items-center gap-2 text-[11px] text-gray-500">
+          <span class="h-px flex-1 bg-line"></span>
+          {{ t('family.tierPick') }}
+          <span class="h-px flex-1 bg-line"></span>
+        </div>
+        <div class="flex flex-wrap gap-1.5 px-1 pb-0.5" data-testid="family-tier-chips">
+          <button
+            v-for="chip in chips"
+            :key="chip.category"
+            v-tooltip="chip.help"
+            type="button"
+            class="tag h-6 cursor-pointer gap-1.5 px-2 transition hover:brightness-125"
+            :class="[
+              familyTierClass(chip.tier),
+              model === chip.category ? 'ring-1 ring-blue-400' : '',
+            ]"
+            :aria-pressed="model === chip.category"
+            :aria-label="`${categoryLabel(chip.category)} ${chip.help}`"
+            data-family-chip
+            :data-category="chip.category"
+            @click="toggleCategory(chip.category)"
+          >
+            {{ chip.name }}<span class="font-mono opacity-80">{{ chip.groups }}</span>
+          </button>
+        </div>
+      </template>
       <template v-if="unavailable === '' && familiesBySeq.length > 0">
         <div class="mx-1 my-1.5 flex items-center gap-2 text-[11px] text-gray-500">
           <span class="h-px flex-1 bg-line"></span>
@@ -238,6 +335,12 @@ watch(term, () => {
               <span v-if="group.name" class="text-gray-100">{{ group.name }} · </span>
               <span class="font-mono">{{ group.primary }}</span>
             </span>
+            <FamilyTierTag
+              v-if="statuses?.get(group.id)"
+              :status="statuses.get(group.id)!"
+              compact
+              class="shrink-0"
+            />
             <span class="font-mono text-gray-500">({{ groupCounts.get(group.id) ?? 0 }})</span>
             <span
               class="shrink-0 text-[11px]"

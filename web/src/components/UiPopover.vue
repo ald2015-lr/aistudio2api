@@ -16,19 +16,39 @@ const open = defineModel<boolean>('open', { default: false })
 const trigger = ref<HTMLButtonElement>()
 const content = ref<HTMLDivElement>()
 const position = ref({ top: 0, left: 0 })
+// maxHeight 为上下都放不下时按所放一边的空间限的高度（内容在浮层里滚动）；放得下时为 null，不限高
+const maxHeight = ref<number | null>(null)
 const contentId = `ui-popover-${Math.random().toString(36).slice(2)}`
+// MIN_HEIGHT 为限高时的下限（触发器几乎贴着窗口边时也留出能滚动的一小块）
+const MIN_HEIGHT = 96
 
-// place 按触发器位置计算浮层，下方空间不足时向上展开，左右不超出窗口
+// place 按触发器位置计算浮层，下方空间不足时向上展开，左右不超出窗口；上下都放不下时放在空间大的一边，
+// 高度限制在那一边的空间内（浮层内可滚动，滚动不会关掉浮层，见 onViewportChange）
 function place(): void {
   const rect = trigger.value?.getBoundingClientRect()
   if (!rect) return
-  const width = content.value?.offsetWidth ?? 0
-  const height = content.value?.offsetHeight ?? 0
+  const element = content.value
+  const width = element?.offsetWidth ?? 0
+  // 量不限高时的高度：已限高时 offsetHeight 是限过的，按内容高度（scrollHeight）加边框算
+  const height = element ? element.scrollHeight + element.offsetHeight - element.clientHeight : 0
   const preferred = props.align === 'end' ? rect.right - width : rect.left
   const left = Math.max(8, Math.min(preferred, window.innerWidth - width - 8))
   const below = rect.bottom + 6
-  const upward = below + height > window.innerHeight - 8 && rect.top - height - 6 > 8
-  position.value = { top: upward ? rect.top - height - 6 : below, left }
+  const spaceBelow = window.innerHeight - 8 - below
+  const spaceAbove = rect.top - 6 - 8
+  if (height <= spaceBelow) {
+    maxHeight.value = null
+    position.value = { top: below, left }
+  } else if (height < spaceAbove) {
+    maxHeight.value = null
+    position.value = { top: rect.top - height - 6, left }
+  } else if (spaceBelow >= spaceAbove) {
+    maxHeight.value = Math.max(spaceBelow, MIN_HEIGHT)
+    position.value = { top: below, left }
+  } else {
+    maxHeight.value = Math.max(spaceAbove, MIN_HEIGHT)
+    position.value = { top: rect.top - 6 - maxHeight.value, left }
+  }
 }
 
 function close(): void {
@@ -100,7 +120,11 @@ onBeforeUnmount(() => listen(false))
       :aria-label="label || undefined"
       class="ui-popover fixed z-[60] rounded-lg border border-line bg-panel shadow-xl shadow-black/40"
       :class="contentClass"
-      :style="{ top: `${position.top}px`, left: `${position.left}px` }"
+      :style="{
+        top: `${position.top}px`,
+        left: `${position.left}px`,
+        ...(maxHeight === null ? {} : { maxHeight: `${maxHeight}px`, overflowY: 'auto' }),
+      }"
     >
       <slot :close="close" />
     </div>

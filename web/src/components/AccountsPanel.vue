@@ -64,6 +64,7 @@ import {
   openVaultView,
   profileByEmail,
   useAccountIndex,
+  useFamilyStatus,
   useVaultData,
   vaultData,
   vaultErrorText,
@@ -72,6 +73,7 @@ import {
   type FamilyFilter,
   type FamilyMembership,
 } from '@/vault'
+import { categoryCounts, familyRowCounts, isFamilyCategory } from '@/familyTier'
 import OnboardingPanel from './OnboardingPanel.vue'
 import StudioKeysPanel from './StudioKeysPanel.vue'
 import ProxyInput from './ProxyInput.vue'
@@ -80,6 +82,7 @@ import UiPager from './UiPager.vue'
 import UiSelect from './UiSelect.vue'
 import FamilyBadge from './vault/FamilyBadge.vue'
 import FamilyFilterMenu from './vault/FamilyFilterMenu.vue'
+import FamilyTierTag from './vault/FamilyTierTag.vue'
 import SecretMenu from './vault/SecretMenu.vue'
 
 const props = defineProps<{
@@ -2137,22 +2140,26 @@ function decor(account: Account): AccountDecoration | undefined {
   return decorations.value.get(account.id)
 }
 
+// familyStatus 为各家庭组的权益分类（判断在 familyTier.ts）：账户列表还不知道（载入中，或载入失败且一个账户都没有，与 missingProfiles
+// 同口径）或家庭组文件出错时为空，分组标题、徽标与下拉都不显示分类
+const familyStatus = useFamilyStatus(
+  () => accountIndex.value.byEmail,
+  () =>
+    !props.loading && !(props.error !== '' && props.accounts.length === 0) && !familiesFailed.value,
+)
+
 // familyCounts、vaultCounts 为两个下拉的计数（与权益、号池下拉同口径：对全部账户计，不受其他筛选影响）
-const familyCounts = computed(() => {
-  const result = { all: props.accounts.length, in: 0, primary: 0, member: 0, none: 0 }
-  const groups = new Map<string, number>()
-  for (const account of props.accounts) {
-    const membership = decorations.value.get(account.id)?.membership
-    if (membership === undefined) {
-      result.none += 1
-      continue
-    }
-    result.in += 1
-    result[membership.role] += 1
-    groups.set(membership.group.id, (groups.get(membership.group.id) ?? 0) + 1)
-  }
-  return { result, groups }
-})
+const familyCounts = computed(() =>
+  familyRowCounts(props.accounts.map((account) => decorations.value.get(account.id)?.membership)),
+)
+// familyCategoryCounts 为家庭组下拉“按权益”小块的“组数 · 账户行数”（账户行数与上面 6 项同口径）
+const familyCategoryCounts = computed(() =>
+  categoryCounts(
+    familiesBySeq.value.map((group) => group.id),
+    familyCounts.value.groups,
+    familyStatus.value,
+  ),
+)
 const vaultCounts = computed(() => {
   const result: Record<VaultFilter, number> = { all: props.accounts.length, has: 0, none: 0, totp: 0 }
   for (const account of props.accounts) {
@@ -2209,12 +2216,13 @@ const missingProfiles = computed(() => {
   return count
 })
 
-// groupedMode 为按家庭组排列（按家庭组显示、仅家庭组账户、按组选择）：组按创建顺序，组内主邮箱在前，组之间插分组标题行
+// groupedMode 为按家庭组排列（按家庭组显示、仅家庭组账户、按组选择、按权益）：组按创建顺序，组内主邮箱在前，组之间插分组标题行
 const groupedMode = computed(
   () =>
     familyFilter.value === 'grouped' ||
     familyFilter.value === 'in' ||
-    familyFilterGroup(familyFilter.value) !== '',
+    familyFilterGroup(familyFilter.value) !== '' ||
+    isFamilyCategory(familyFilter.value),
 )
 
 const filterResult = computed(() => {
@@ -2237,7 +2245,8 @@ const filterResult = computed(() => {
     } else if (poolFilter.value !== 'all' && (account.pool ?? 'normal') !== poolFilter.value)
       return false
     const decoration = decorations.value.get(account.id)
-    if (!familyFilterMatches(familyFilter.value, decoration?.membership)) return false
+    if (!familyFilterMatches(familyFilter.value, decoration?.membership, familyStatus.value))
+      return false
     if (vaultFilter.value === 'has' && decoration?.profile === undefined) return false
     if (vaultFilter.value === 'none' && decoration?.profile !== undefined) return false
     if (vaultFilter.value === 'totp' && decoration?.profile?.has_totp !== true) return false
@@ -3997,6 +4006,8 @@ function closeBulkPanel(): void {
             grouped
             :counts="familyCounts.result"
             :group-counts="familyCounts.groups"
+            :statuses="familyStatus"
+            :categories="familyCategoryCounts"
             :unavailable="familiesFailed ? t('accounts.familyFilterUnavailable') : ''"
             trigger-class="input input-trigger w-full min-w-0 sm:w-auto sm:min-w-[9.5rem] sm:max-w-[20rem]"
           />
@@ -4198,6 +4209,10 @@ function closeBulkPanel(): void {
                           t('accounts.familyContinued')
                         }}</span>
                       </span>
+                      <FamilyTierTag
+                        v-if="familyStatus.get(row.group!.id)"
+                        :status="familyStatus.get(row.group!.id)!"
+                      />
                       <span :class="groupSize(row.group!) > 6 ? 'text-amber-300' : 'text-gray-400'">{{
                         tf('family.people', { count: groupSize(row.group!) })
                       }}</span>
@@ -4347,6 +4362,7 @@ function closeBulkPanel(): void {
                       v-if="decor(account)?.membership"
                       :membership="decor(account)!.membership!"
                       :missing="groupStats.get(decor(account)!.membership!.group.id)?.missing.length"
+                      :status="familyStatus.get(decor(account)!.membership!.group.id)"
                     />
                     <span
                       v-tooltip="emailTooltip(account)"
