@@ -269,6 +269,8 @@ func (admin *runtimeAdmin) Status(context.Context) (api.AdminStatus, error) {
 		ModelOverload: admin.service.overloadAdminStatus(running),
 		// 额度试探在学习期或暂停中的键（见 quota_probe_admin.go）：功能关闭、服务未运行或没有这样的键时为空
 		QuotaProbe: admin.service.quotaProbeAdminStatus(running),
+		// 试用档计数（与账户列表的 plan_class 同一口径，见 aistudio/plan_status.go）：没有账户有试用档记录时为空
+		TrialPlan: adminTrialPlan(admin.pool.PlanClassCounts()),
 		// 服务端时刻与启动、停止步骤（见 service_step.go）：管理页按服务端时钟换算步骤的已用时间
 		Time: time.Now(),
 	}
@@ -1378,7 +1380,50 @@ func adminAccountDTO(status aistudio.AccountStatus) api.AdminAccount {
 		OrgDisabled: status.OrgDisabled, Restriction: restriction,
 		Transition: string(status.Transition), ActiveRequests: status.ActiveRequests,
 		DeviceBoundSession: deviceBoundExpiring(status.DeviceBoundSession, status.ChromeRenewal),
+		// 试用档分类、依据与记录（见 aistudio/plan_status.go）
+		PlanClass: adminPlanClass(status.PlanClass), PlanEvidence: adminPlanEvidence(status.PlanEvidence), PlanLimits: adminPlanLimits(status.PlanLimits),
 	}
+}
+
+// adminPlanClass 投影试用档分类：未确认省略（管理页把没有分类的 Pro、Ultra 按未确认显示），没有这句 403 的服务账户列表与改动前逐字节相同
+func adminPlanClass(class aistudio.PlanClass) string {
+	if class == aistudio.PlanClassUnconfirmed {
+		return ""
+	}
+	return string(class)
+}
+
+// adminPlanEvidence 投影试用档分类的依据，没有时为 nil
+func adminPlanEvidence(evidence *aistudio.PlanEvidence) *api.AdminPlanEvidence {
+	if evidence == nil {
+		return nil
+	}
+	return &api.AdminPlanEvidence{
+		Basis: evidence.Basis, Model: evidence.Model, Channel: string(evidence.Channel), At: evidence.At, Count: evidence.Count,
+	}
+}
+
+// adminPlanLimits 投影账户的试用档记录，没有时为 nil（JSON 省略）
+func adminPlanLimits(limits []aistudio.PlanLimitStatus) []api.AdminPlanLimit {
+	if len(limits) == 0 {
+		return nil
+	}
+	result := make([]api.AdminPlanLimit, 0, len(limits))
+	for _, limit := range limits {
+		result = append(result, api.AdminPlanLimit{
+			Model: limit.Model, Channel: string(limit.Channel), FirstAt: limit.FirstAt, LastAt: limit.LastAt, Count: limit.Count,
+			Short: limit.Short, Until: limit.Until, Recheck: limit.Recheck, Restricted: limit.Restricted, Source: limit.Source,
+		})
+	}
+	return result
+}
+
+// adminTrialPlan 投影状态接口的试用档计数：没有账户有试用档记录时为 nil（省略，与加入它之前的返回相同）
+func adminTrialPlan(counts aistudio.PlanClassCounts) *api.AdminTrialPlan {
+	if counts.Limited == 0 {
+		return nil
+	}
+	return &api.AdminTrialPlan{Pro: counts.ProTrial, Ultra: counts.UltraTrial, Limited: counts.Limited, Off: counts.Off}
 }
 
 func invalidAccount(err error) error {

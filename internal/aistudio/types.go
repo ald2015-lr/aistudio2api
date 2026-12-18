@@ -477,6 +477,13 @@ type Model struct {
 	// （见 mergeModelInto）
 	ImageEightK      bool   `json:"-"`
 	ImageDefaultSize string `json:"-"`
+	// PlanLimitedAccounts、PlanServingAccounts、PlanBlockedAccounts 只在管理页目录中设置（见 CatalogModels 与 plan_status.go），只有有试用档记录
+	// （订阅不含此模型）的 Pro、Ultra 账户的模型才有：在这个模型上有挡着的记录的启用 Pro、Ultra 账户数（试用档实测不可用）、能接它普通生成请求的
+	// 启用账户数（可接）与只因试用档记录接不了的启用 Pro、Ultra 账户数（试用档不派）。账户目录、写盘缓存与公开目录里总为 0，按 omitempty 不写进
+	// JSON，账户目录指纹与改动前相同
+	PlanLimitedAccounts int `json:"plan_limited_accounts,omitempty"`
+	PlanServingAccounts int `json:"plan_serving_accounts,omitempty"`
+	PlanBlockedAccounts int `json:"plan_blocked_accounts,omitempty"`
 }
 
 // Usage 表示一次生成的 token 用量

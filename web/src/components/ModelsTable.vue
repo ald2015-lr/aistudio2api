@@ -2,7 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { channelLabelKey, useI18n } from '@/i18n'
 import { usePaging } from '@/paging'
-import type { Model, ModelUnavailableReason, UpstreamChannel } from '@/types'
+import type { Model, ModelUnavailableReason, TrialPlanStatus, UpstreamChannel } from '@/types'
 import UiIcon from './UiIcon.vue'
 import UiPager from './UiPager.vue'
 
@@ -10,9 +10,11 @@ const props = defineProps<{
   models: Model[]
   loading: boolean
   error: string
+  // trialPlan 为状态接口的试用档计数（没有账户有试用档记录、旧版服务端时为 null）：off 时模型上的试用档标记写“未生效”
+  trialPlan?: TrialPlanStatus | null
 }>()
 
-const { locale, t } = useI18n()
+const { locale, t, tf } = useI18n()
 const query = ref('')
 const selectedMethod = ref('')
 const selectedChannel = ref<'' | UpstreamChannel>('')
@@ -105,6 +107,31 @@ function expandPage(): void {
 
 function collapseAll(): void {
   expanded.value = new Set()
+}
+
+// planLimitedCount 为模型上有挡着的试用档记录的启用账户数（试用档实测不可用），没有时为 0（不标）
+function planLimitedCount(model: Model): number {
+  return model.plan_limited_accounts ?? 0
+}
+
+// planServingText 为“可接 X / 试用档不派 Y”（只有有试用档记录的模型才有）
+function planServingText(model: Model): string {
+  return tf('models.planServing', {
+    serving: model.plan_serving_accounts ?? 0,
+    blocked: model.plan_blocked_accounts ?? 0,
+  })
+}
+
+// planLimitedHelp 为“试用档实测不可用”的悬停说明：接着写可接与不派的账户数；off 时先写“未生效”，说明换成不含“不再派”的一句（照常派）
+function planLimitedHelp(model: Model): string {
+  const off = props.trialPlan?.off === true
+  const parts = [
+    t(off ? 'models.planLimitedHelpOff' : 'models.planLimitedHelp'),
+    planServingText(model),
+    t('models.planServingHelp'),
+  ]
+  if (off) parts.unshift(t('models.planInactive'))
+  return parts.join(t('common.clauseSep'))
 }
 </script>
 
@@ -205,6 +232,17 @@ function collapseAll(): void {
                       >
                         {{ t(unavailableLabel[model.unavailable]) }}
                       </span>
+                      <!-- 试用档实测不可用：有账户在这个模型上被 Google 以“订阅不含此模型”拒过、记录还挡着 -->
+                      <span
+                        v-if="planLimitedCount(model) > 0"
+                        v-tooltip="planLimitedHelp(model)"
+                        class="shrink-0 rounded border border-orange-700/60 bg-orange-900/20 px-1.5 text-[10px] leading-4 text-orange-300"
+                        :class="{ 'opacity-60': trialPlan?.off === true }"
+                        tabindex="0"
+                        data-testid="model-plan-limited"
+                      >
+                        {{ tf('models.planLimited', { count: planLimitedCount(model) }) }}
+                      </span>
                     </div>
                     <code class="cell-truncate block text-xs text-blue-400">{{ model.id }}</code>
                   </td>
@@ -248,6 +286,17 @@ function collapseAll(): void {
                       </p>
                       <p v-if="model.description" class="text-xs leading-5 text-gray-400">
                         {{ model.description }}
+                      </p>
+                      <p
+                        v-if="planLimitedCount(model) > 0"
+                        class="text-xs leading-5 text-orange-300"
+                        data-testid="model-plan-serving"
+                      >
+                        {{ planServingText(model) }}
+                        <span class="text-gray-500">{{ t('models.planServingHelp') }}</span>
+                        <span v-if="trialPlan?.off === true" class="text-gray-500">
+                          {{ t('models.planInactive') }}
+                        </span>
                       </p>
                       <div>
                         <span class="mb-1 block text-xs text-gray-500">

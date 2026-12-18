@@ -724,6 +724,11 @@ type AccountStatus struct {
 	// 由调用方判断（见 app/device_bound.go）
 	DeviceBoundSession bool `json:"-"`
 	ChromeRenewal      bool `json:"-"`
+	// PlanClass 为 Pro、Ultra 账户的试用档分类（paid、trial、unconfirmed，Free、Plus 为空），PlanEvidence 为分类的依据（认出方式），
+	// PlanLimits 为账户的试用档记录（订阅不含此模型，各权益都有）。见 plan_status.go；TRIAL_PLAN_MODE=off 时照样填写
+	PlanClass    PlanClass         `json:"plan_class,omitempty"`
+	PlanEvidence *PlanEvidence     `json:"plan_evidence,omitempty"`
+	PlanLimits   []PlanLimitStatus `json:"plan_limits,omitempty"`
 }
 
 // AccountSelection 描述账户调度所需的能力或粘性条件
@@ -1559,6 +1564,8 @@ func (p *AccountPool) CatalogModels(models []Model) []Model {
 	defer p.mu.Unlock()
 	catalog := make([]Model, 0, len(models))
 	var unavailable []Model
+	// 试用档计数（见 plan_status.go）：只有有记录的模型才有，其余为 0
+	planCounts := p.planCatalogCountsLocked(time.Now())
 	for _, model := range models {
 		if model.Methods == nil {
 			model.Methods = []string{}
@@ -1568,6 +1575,8 @@ func (p *AccountPool) CatalogModels(models []Model) []Model {
 		if len(model.Channels) == 0 {
 			model.Unavailable = modelUnavailableReason(model)
 		}
+		count := planCounts[model.ID]
+		model.PlanLimitedAccounts, model.PlanServingAccounts, model.PlanBlockedAccounts = count.limited, count.serving, count.blocked
 		if model.Unavailable != "" {
 			unavailable = append(unavailable, model)
 			continue
@@ -4123,6 +4132,8 @@ func (p *AccountPool) Status() []AccountStatus {
 	}
 	p.mu.Lock()
 	now := time.Now()
+	// 试用档分类的按权益汇总变了时缓存的列表作废（见 plan_status.go）
+	p.planStatusCacheCheckLocked()
 	if cached, ok := p.cachedStatusLocked(now); ok {
 		p.mu.Unlock()
 		return cloneStatuses(cached)
@@ -4272,6 +4283,12 @@ func (p *AccountPool) accountStatusLocked(account *Account, now time.Time) Accou
 		OrgDisabled:      account.orgDisabled,
 	}
 	status.DeviceBoundSession, status.ChromeRenewal = account.deviceBoundLocked()
+	// 试用档分类与记录（见 plan_status.go）：Free、Plus 没有记录时不必汇总
+	if len(account.runtime.PlanLimits) > 0 || account.BenefitTier == BenefitTierPro || account.BenefitTier == BenefitTierUltra {
+		view := p.planClassViewLocked()
+		status.PlanClass, status.PlanEvidence = p.planClassLocked(account, view)
+		status.PlanLimits = p.planLimitStatusesLocked(account, view)
+	}
 	if account.orgDisabled {
 		status.Restriction = account.orgDisabledKind
 	}
@@ -5306,6 +5323,8 @@ func (p *AccountPool) syncAccountRuntimeLocked(account *Account, runtimeState ac
 	if !changed {
 		return false, nil
 	}
+	// 管理页的试用档分类按运行态（成功记录、试用档记录）汇总，随之重算（见 plan_status.go）
+	p.plan.runtimeSeq++
 	for resourceID, owner := range p.resources {
 		if owner == account.ID {
 			delete(p.resources, resourceID)
