@@ -21,13 +21,99 @@ import (
 // 不进号池级 403 判定、不计多模型连续 403 的整户暂停、不走单模型 403 的阶梯冷却；本请求按已冷却换号（不计连续失败上限、不退避，只受
 // 每请求换号硬上限约束），同号另一通道可用时照现有规则在那里再试一次。TRIAL_PLAN_MODE=off 时这句 403 照旧走阶梯冷却与号池级判定，
 // 记录照记、不挡。
-// 带图 Interaction 请求的这句 403 照带图规则处理（不写记录、不冷却），带文件绑定的请求不进这个分支。
+// 带图 Interaction 请求的这句 403 照带图规则处理（不写记录、不冷却，结局按上游 403 的口径 503，不按图片被拒的 400），带文件绑定的请求
+// 不进这个分支。模型在这个入口只剩试用档号能接时请求立刻按 404 结束（不发给 Google），同一请求学到之后没有可派的号同样 404（见
+// generateForModel 的 planEnd，在不在列与模型列表同口径，见 planEntryListed）；MODEL_FALLBACKS 对它照常改用、跳过只剩试用档的目标（见
+// model_fallback.go 与 planLimitedEndReason）；公开 API 的别名目录补上这类模型（AliasModels），带 long-、full- 前缀或后缀的写法口径相同。
 // 启动时（以及集群迁入时）从 403 登记播种（seedPlanLimits），清除见 ClearPlanLimits 与 ClearPermissionDenied；重新登录、换认证文件、
 // 管理页验证都不清试用档记录
 
 // planLimitedActive 判断这次 403 按试用档处理：原文是“订阅不含此模型”，TRIAL_PLAN_MODE 不是 off
 func (service *trackedService) planLimitedActive(err error) bool {
 	return err != nil && service != nil && service.pool.PlanLimitsActive() && planLimitedDenied(err.Error())
+}
+
+// planLimitedEndReason 为模型在这个入口只因试用档记录没有账户能接（见 aistudio.NoServingAccountError 的 PlanLimited 与
+// aistudio.AccountPool.ModelPlanLimitedIn）时 MODEL_FALLBACKS 写进日志的原因：源模型触发改用（用户第 3 问 A）与目标被跳过都用它
+const planLimitedEndReason = "号池里没有订阅含此模型的账户"
+
+// extraPlanLimited 判断默认地址借用补充池服务付费模型（EXTRA_POOL、EXTRA_POOL_DEFAULT_PAID）时，补充池里能接这个模型普通生成的账户都只因
+// 试用档记录接不了（TRIAL_PLAN_MODE=off 时总为假）。请求号池自己的核对（aistudio.NoCandidateReport）只看本路由的账户，默认地址的模型列表
+// 却合并了补充池：这时没有候选按试用档说明（MarkPlanLimited），MODEL_FALLBACKS 照样改用。只在错误路径上调用
+func (service *trackedService) extraPlanLimited(ctx context.Context, modelID string) bool {
+	return service.extraDefaultPaidFor(ctx) && service.pool.ModelPlanLimitedIn(aistudio.PoolScopeExtra, modelID)
+}
+
+// planEntryListed 判断同一请求学到试用档记录之后，模型是否仍在这个入口的模型列表里（与 Models 同口径）：请求号池自己的核对（report）列出，
+// 或者默认地址借用补充池服务付费模型（EXTRA_POOL_DEFAULT_PAID，这个请求可以借用）时补充池的号池仍能接这个模型的普通生成（默认地址的列表
+// 合并了补充池，见 mergeEligibleModels；补充池里还有付费号，此刻忙、冷却或这次请求里已失败都算）。仍在列时不按 404 结束（照旧按那次 403，
+// 本请求有过额度失败时按额度不足的 429），不在列（入口里已没有可派的号）才按 404 结束，见 generateForModel 的 planEnd 与换号次数用完处。
+// 只在错误路径上调用
+func (service *trackedService) planEntryListed(ctx context.Context, report aistudio.NoCandidateReport, modelID string, borrow *extraPlan) bool {
+	return report.ModelListed || borrow != nil && borrow.eligible && service.extraDefaultPaidFor(ctx) &&
+		service.pool.ModelGenerationServableIn(aistudio.PoolScopeExtra, modelID)
+}
+
+// AliasModels 返回公开 API 解析模型名（后缀、long-、full- 前缀，见 api 的 aliasCatalog）用的目录：模型列表（Models）之外，按目录顺序补上在这个
+// 入口只因试用档记录不在列的模型（可用通道按不看记录时计算，见 aistudio.AccountPool.PlanLimitedModelsIn；默认地址借用补充池服务付费模型时
+// 补充池的同样补上），已在列表里的模型不变。带前缀或后缀的写法因此照样解析到目录模型，进入选号按试用档的 404 返回、照常触发 MODEL_FALLBACKS，
+// 与不带前缀的写法相同（原先解析不到、原样转发，得到通用的模型不存在 404，也不改用）。TRIAL_PLAN_MODE=off 或没有记录时与 Models 相同
+func (service *trackedService) AliasModels(ctx context.Context) ([]aistudio.Model, error) {
+	models, err := service.Models(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snapshot := service.modelSnapshot()
+	limited := service.pool.PlanLimitedModelsIn(aistudio.PoolScopeFromContext(ctx), snapshot)
+	if service.extraDefaultPaidFor(ctx) {
+		limited = mergeEligibleModels(snapshot, limited, service.pool.PlanLimitedModelsIn(aistudio.PoolScopeExtra, snapshot))
+	}
+	return withPlanLimitedModels(snapshot, models, limited), nil
+}
+
+// PlanLimitedModelError 返回模型（request.Model，目录模型 ID）在这个入口只因试用档记录不在模型列表里时，普通生成请求会得到的 404
+// （aistudio.NoServingAccountError，PlanLimited，对外为试用档的说明，与 generateForModel 选号没有候选时同口径；默认地址借用补充池时补充池里
+// 能接的号都只因试用档接不了也算）。模型在列、不在别名目录（不存在，调用方照模型不存在处理）、TRIAL_PLAN_MODE=off、没有记录，或这个请求会交给
+// MODEL_FALLBACKS 改用（正式请求会改用到目标，见 modelFallbackPending）时为 nil。只读：不选号、不写模型通道记忆、不发上游、不写日志。
+// 公开 API 的 Anthropic 预热（max_tokens 为 0，见 api 的 writeAnthropicWarmup）用它与正式请求给出同一结局：别名目录补上了这类模型
+// （AliasModels），只看别名目录时预热按 200 返回，同一模型的正式请求却立刻 404
+func (service *trackedService) PlanLimitedModelError(ctx context.Context, request aistudio.GenerateRequest) error {
+	if !service.pool.PlanLimitsActive() {
+		return nil
+	}
+	modelID := strings.TrimPrefix(strings.TrimSpace(request.Model), "models/")
+	request.Model = modelID
+	listed := func(models []aistudio.Model) bool {
+		return slices.ContainsFunc(models, func(model aistudio.Model) bool { return model.ID == modelID })
+	}
+	if models, err := service.Models(ctx); err != nil || listed(models) {
+		return nil
+	}
+	if aliased, err := service.AliasModels(ctx); err != nil || !listed(aliased) {
+		return nil
+	}
+	if service.modelFallbackPending(ctx, request, "", nil) {
+		return nil
+	}
+	scope := aistudio.PoolScopeFromContext(ctx)
+	noServing := aistudio.NewNoServingAccountError(
+		service.pool.NoCandidateReport(aistudio.AccountSelection{ModelID: modelID, Method: "generateContent", Pool: scope}), time.Now())
+	if !noServing.Listed && !noServing.PlanLimited && service.extraPlanLimited(ctx, modelID) {
+		noServing.MarkPlanLimited("补充池=只因试用档接不了")
+	}
+	if noServing.Listed || !noServing.PlanLimited {
+		return nil
+	}
+	return noServing
+}
+
+// withPlanLimitedModels 把只因试用档记录不在列的模型（limited）按目录顺序补进模型列表（models）：已在列表里的模型原样保留（默认地址上一个号池
+// 只因试用档不在列、另一个号池列出它时，不把前者不看记录时的通道并进来）；没有要补的时原样返回 models（见 mergeEligibleModels）
+func withPlanLimitedModels(catalog []aistudio.Model, models []aistudio.Model, limited []aistudio.Model) []aistudio.Model {
+	limited = slices.DeleteFunc(slices.Clone(limited), func(model aistudio.Model) bool {
+		return slices.ContainsFunc(models, func(listed aistudio.Model) bool { return listed.ID == model.ID })
+	})
+	return mergeEligibleModels(catalog, models, limited)
 }
 
 // planLadderCooldown 判断冷却是这句 403 写下的单模型阶梯冷却（原因以 forbiddenModelReasonPrefix 开头、含订阅不含此模型的原文）：
@@ -39,7 +125,8 @@ func planLadderCooldown(_ string, cooldown aistudio.CooldownState) bool {
 // applyPlanLimited 处理生成本身返回的“订阅不含此模型”（applyModelDenied 在号池级 403 判定之前分流，调用方已判断 planLimitedActive）：
 // 写试用档记录、登记 403 无权限账户；本请求按已冷却换号（outcome 设 cooled 与 exclude，不设 modelForbidden：不计连续失败上限），
 // 同号另一通道可用时放回候选在那里再试一次（默认按通道分开记）。迟到的 403（租约取得之后清除过、目录或权益已变，记录没写）不登记：
-// 登记的最近一次被拒晚于清除时间，启动播种会把刚清掉（或旧权益下）的这一格又种回来
+// 登记的最近一次被拒晚于清除时间，启动播种会把刚清掉（或旧权益下）的这一格又种回来。写了记录时设 planLearned：之后的选号没有候选、
+// 入口里已没有可派的号时按 404 结束（见 generateForModel 的 planEnd），不把这次 403 当结果
 func (service *trackedService) applyPlanLimited(
 	lease *aistudio.AccountLease, accountID string, accountLabel string, modelID string, message error,
 	deniedRequest func() *permissionDeniedRequest, otherChannel func() bool,
@@ -54,6 +141,7 @@ func (service *trackedService) applyPlanLimited(
 		return outcome
 	}
 	outcome.cooled = true
+	outcome.planLearned = learned.Written
 	if otherChannel != nil && otherChannel() {
 		outcome.otherChannel = true
 	} else {

@@ -201,7 +201,7 @@ func TestPlanDeniedOffModeKeepsLadder(t *testing.T) {
 	}
 }
 
-// TestPlanOmniImageDeniedNoRecord 带图 Omni 遇到这句：照带图规则最多试 2 个号，不写试用档记录、不冷却（对外口径留到第 1b 步）
+// TestPlanOmniImageDeniedNoRecord 带图 Omni 遇到这句：照带图规则最多试 2 个号，不写试用档记录、不冷却（对外口径见 TestPlanOmniImageDeniedPublic）
 func TestPlanOmniImageDeniedNoRecord(t *testing.T) {
 	pngData, _, _ := omniTestImages(t)
 	accounts := []string{"a-omni-plan@example.com", "b-omni-plan@example.com", "c-omni-plan@example.com"}

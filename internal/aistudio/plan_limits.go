@@ -29,7 +29,10 @@ import (
 //     启动播种不会把它种回；
 //   - 上游异常保险（见 planGuardObserveLocked）：同一模型 planGuardWindow 内 planGuardAccounts 个以上不同的号新学到、其中至少
 //     planGuardSucceeded 个在 planGuardSuccessWindow 内成功过，这一批撤回成 1 小时暂挡，之后 planGuardHold 内只挡 1 小时；
-//   - 渠道受限模型集合（PlanRestrictedModels）按权益分开算，只用于认定“试用档（已实测）”与显示，不做连带。
+//   - 渠道受限模型集合（PlanRestrictedModels）按权益分开算，只用于认定“试用档（已实测）”与显示，不做连带；
+//   - 模型在一个号池里只剩试用档号能接普通生成时不列出（模型列表与闸门同口径），没有候选的核对按试用档写原因、对外 404（见 no_serving.go 的
+//     PlanOnly）；ModelPlanLimitedIn 供 MODEL_FALLBACKS 与默认地址借用补充池时判断“只因试用档”，PlanLimitedModelsIn 供公开 API 的别名目录
+//     （带前缀或后缀的写法照样解析到这类模型）。
 //
 // TRIAL_PLAN_MODE=off 时闸门、补充池成员判定、原因计数全部与改动前相同（记录照记）。补充池（EXTRA_POOL）把生效的试用档记录与模型冷却
 // 同等看待（同一通道口径：模型在账户每个可用通道上都被挡才算，见 planHoldUntilLocked）：还有别的初始化模型能用的账户算补充池成员
@@ -307,6 +310,83 @@ func (p *AccountPool) planLimitedLocked(account *Account, selection AccountSelec
 	supported := p.accountSupportsAnyChannelLocked(account, selection)
 	p.plan.ignore = false
 	return supported
+}
+
+// ModelPlanLimitedIn 判断模型在号池里只因试用档记录而没有账户能接普通生成：按模型列表的口径（不带文件绑定的 generateContent，见
+// modelGenerationServableInLocked）没有启用账户能经某个启用的通道接它，不看试用档记录时却有（只查有记录的账户）。TRIAL_PLAN_MODE=off 时
+// 总为假。供 MODEL_FALLBACKS 写跳过原因、默认地址借用补充池时的 404 原因（见 app 的 model_fallback.go、plan_limits.go），只在错误路径上调用
+func (p *AccountPool) ModelPlanLimitedIn(scope PoolScope, modelID string) bool {
+	modelID = strings.TrimPrefix(strings.TrimSpace(modelID), "models/")
+	if p == nil || modelID == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.plan.off || p.modelGenerationServableInLocked(scope, modelID) {
+		return false
+	}
+	// 与 modelChannelsInLocked 同一选择（不看 Build 生成暂停），不看试用档记录；不写按版本记忆的模型通道
+	selection := AccountSelection{ModelID: modelID, Method: "generateContent", BuildProbe: true}
+	p.plan.ignore = true
+	defer func() { p.plan.ignore = false }()
+	for _, channel := range p.selectionChannelsLocked(selection) {
+		for _, account := range p.accounts {
+			if account != nil && account.Config.Enabled && len(account.runtime.PlanLimits) > 0 && p.inPoolLocked(scope, account) &&
+				p.channelSupportsLocked(account, channel, selection) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// PlanLimitedModelsIn 返回目录 models 里在号池中只因试用档记录不在模型列表里的模型（按目录顺序，与 ModelPlanLimitedIn 同口径），可用通道按
+// 不看记录时计算（与模型列表 EligibleModelsIn 的通道同一扫描）。TRIAL_PLAN_MODE=off 或没有账户有记录时为空。供公开 API 的别名目录（app 的
+// AliasModels）：模型只因试用档不在列时，带 long-、full- 前缀或后缀的写法照样解析到目录模型，进入选号按试用档的 404 返回、照常触发
+// MODEL_FALLBACKS。只读：不写按版本记忆的模型通道，只查在那个通道上有这个模型记录的账户（模型不在列时能接的账户一定有这一格记录）
+func (p *AccountPool) PlanLimitedModelsIn(scope PoolScope, models []Model) []Model {
+	if p == nil || len(models) == 0 {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.plan.off {
+		return nil
+	}
+	var recorded []*Account
+	for _, account := range p.accounts {
+		if account != nil && account.Config.Enabled && len(account.runtime.PlanLimits) > 0 && p.inPoolLocked(scope, account) {
+			recorded = append(recorded, account)
+		}
+	}
+	if len(recorded) == 0 {
+		return nil
+	}
+	var limited []Model
+	for _, model := range models {
+		// 与 callableChannelsInLocked 相同：没有方法的条目按生成请求查；有方法却不支持 generateContent 的不受闸门约束，不会只因试用档不在列
+		if len(model.Methods) > 0 && !hasMethod(model, "generateContent") || len(p.callableChannelsInLocked(model, scope)) > 0 {
+			continue
+		}
+		selection := AccountSelection{ModelID: model.ID, Method: "generateContent", BuildProbe: true}
+		var channels []string
+		p.plan.ignore = true
+		for _, channel := range p.selectionChannelsLocked(selection) {
+			key := PlanKey(channel, model.ID)
+			for _, account := range recorded {
+				if _, exists := account.runtime.PlanLimits[key]; exists && p.channelSupportsLocked(account, channel, selection) {
+					channels = append(channels, string(channel))
+					break
+				}
+			}
+		}
+		p.plan.ignore = false
+		if len(channels) > 0 {
+			model.Channels = channels
+			limited = append(limited, model)
+		}
+	}
+	return limited
 }
 
 // planProbeKeyLocked 返回租约是否要占一格复查：受闸门约束的选择、这一格是待复查的长记录、还没有复查在途；调用方持有 p.mu

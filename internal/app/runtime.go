@@ -4541,6 +4541,11 @@ func (service *trackedService) acquireLease(
 		groups, err := service.pool.ClassifyCandidates(ctx, selection, warm)
 		if err != nil {
 			if !ext.onlyFor(err) {
+				if ext != nil && errors.Is(err, aistudio.ErrModelNotFound) && service.extraPlanLimited(ctx, selection.ModelID) {
+					// 默认地址借用补充池：本路由账户的目录里没有这个模型，补充池里能接的号都只因试用档记录接不了（见 plan_limits.go）：
+					// 按没有候选返回，生成循环核对后按 404 结束（试用档的说明），不读目录、不提示改用入口
+					return nil, aistudio.ErrNoEligibleAccount
+				}
 				// 请求的模型不在号池任何账户的目录里：限频地挑高权益的空闲账户在后台立即读一次目录，本次照旧返回（见 catalog_probe.go）；
 				// 普通路径上只有 Pro 或 Ultra 号池能服务的模型带上改用哪个入口的提示，不读目录（见 missingModelError）
 				return nil, service.missingModelError(selection, err)
@@ -5007,6 +5012,11 @@ func (service *trackedService) acquireLease(
 					return nil, err
 				}
 				continue
+			}
+			// 补充池里能接的号都只因试用档记录接不了（这个请求借到的号或别的请求刚学到，见 plan_limits.go）：模型已不在默认地址的列表里，
+			// 按没有候选返回，生成循环照没有候选核对、按 404 结束；不按“模型在列、此刻借不到”的 503
+			if service.pool.ModelPlanLimitedIn(aistudio.PoolScopeExtra, selection.ModelID) {
+				return nil, aistudio.ErrNoEligibleAccount
 			}
 			return nil, aistudio.NewExtraUnavailableError(selection.ModelID, time.Now())
 		}
@@ -5767,6 +5777,9 @@ func (service *trackedService) generateForModel(
 	// noCandidateRechecked 保证“逐个账户核对还有候选”时的重试选号只做一次
 	var noCandidate *aistudio.NoCandidateReport
 	noCandidateRechecked := false
+	// planLearnedErr 为上一次尝试的错误、它在“订阅不含此模型”上写下了试用档记录（见 plan_limits.go 的 applyPlanLimited）：之后的选号没有候选时
+	// 同样核对，入口里已没有可派的号（模型不在列）时按 404 结束，不把这次 403 当结果（见下文 planEnd）。取得租约时清空
+	var planLearnedErr error
 	// omniDiagnostic：Interaction 模型（gemini-omni）的请求，取得租约时写一行临时诊断（见 omniSelectionNote），文字与带图请求都写
 	omniDiagnostic := interactionModel || inlineCount == 0 && service.pool.InteractionModel(modelID)
 	// longBuildNoted：long-、full- 请求的某次尝试经 Build 通道发送的说明已写过，换号后再经 Build 时不重复写；
@@ -6251,9 +6264,13 @@ func (service *trackedService) generateForModel(
 		if acquireErr != nil {
 			trace.Note("获取账号失败: " + acquireErr.Error())
 			noCandidate = nil
-			// 只在这次没有候选会成为请求的最终错误时核对（err 为空：之前没有失败的尝试，下面 err 取这次的错误）。换号用尽时 err 是上一次尝试的错误，
-			// 请求按它结束，核对结果用不上：不核对，不在账户池锁内为每个换号用尽的请求遍历全部账户
-			if err == nil && aistudio.NoCandidateFailure(acquireErr) && selection.AccountID == "" && selection.ResourceID == "" {
+			// planEnd：上一次尝试在“订阅不含此模型”上学到了试用档记录（见 plan_limits.go），这次选号没有候选：同样核对，模型已不在这个入口的
+			// 模型列表里（没有可派的号）时下面清空 err，按没有候选的 404 结束；仍在列时照下面原有的规则结束（本请求有过额度失败按额度不足 429，
+			// 付费号此刻在冷却按全部冷却 429，否则按那次 403）
+			planEnd := planLearnedErr != nil && errors.Is(err, planLearnedErr)
+			// 只在这次没有候选会成为请求的最终错误时核对（err 为空：之前没有失败的尝试，下面 err 取这次的错误；或 planEnd）。换号用尽时 err 是
+			// 上一次尝试的错误，请求按它结束，核对结果用不上：不核对，不在账户池锁内为每个换号用尽的请求遍历全部账户
+			if (err == nil || planEnd) && aistudio.NoCandidateFailure(acquireErr) && selection.AccountID == "" && selection.ResourceID == "" {
 				report := service.pool.NoCandidateReport(selection)
 				noCandidate = &report
 				// 重试只用于普通条件的选号：输入超限后的再试（只取立即可用的账号、限定更高权益的账号）在本次尝试开头已消费掉这些一次性条件，
@@ -6268,6 +6285,18 @@ func (service *trackedService) generateForModel(
 					service.requests.logRequestProgress(request.ID, "service", "ERROR", message)
 					maxAttempts++
 					continue
+				}
+				if planEnd {
+					// 在不在列与模型列表同口径：默认地址借用补充池时补充池里还有付费号能接也算在列（见 plan_limits.go 的 planEntryListed）
+					if service.planEntryListed(requestCtx, report, modelID, borrowPlan) {
+						noCandidate = nil
+					} else {
+						// 原因按入口本身核对：本请求排除的号（刚学到的试用档号）不按“不在选号范围”计
+						unscoped := selection
+						unscoped.ExcludedAccountIDs = nil
+						planReport := service.pool.NoCandidateReport(unscoped)
+						noCandidate, err = &planReport, nil
+					}
 				}
 			}
 			// buildOffEnd：改走 Build 的尝试（输入超过 Playground 上限）没有可用账号是因为官网停用了 Build 通道的生成：选号因 Build 暂停
@@ -6431,6 +6460,7 @@ func (service *trackedService) generateForModel(
 		// 之前选号没有候选的核对结果只属于那次选号：这次尝试以满足 NoCandidateFailure 的错误结束时（例如发送前的租约校验）照原来的错误返回，
 		// 不按旧摘要包装成“模型在列、暂时没有账户能接”
 		noCandidate = nil
+		planLearnedErr = nil
 		if omniDiagnostic && selection.AccountID == "" && selection.ResourceID == "" {
 			service.requests.logRequestProgress(request.ID, "service", "INFO", omniSelectionNote(selection, service.pool.CandidateIndexSummary(selection)))
 		}
@@ -7243,7 +7273,7 @@ func (service *trackedService) generateForModel(
 			if imageDeniedEnded {
 				retryable = false
 			}
-			note := imageDeniedNote(imageDenials, imageDeniedLimit, next, imageBinding, attemptImages)
+			note := imageDeniedNoteFor(imageDenials, imageDeniedLimit, next, imageBinding, attemptImages, service.planLimitedActive(attemptErr))
 			trace.Note(note)
 			service.requests.logRequestProgress(request.ID, accountLabel, "WARN", note)
 		} else if attemptReachedUpstream(generated, sentUpstream.Load() || source != nil, attemptErr) {
@@ -7386,6 +7416,9 @@ func (service *trackedService) generateForModel(
 			}
 			if denied.exclude {
 				attempted[request.AccountID] = struct{}{}
+			}
+			if denied.planLearned && len(denied.stateErrs) == 0 {
+				planLearnedErr = err
 			}
 		}
 		// 输入 token 超过上限（提示词过长）与账号无关：不冷却、不按一般失败换号，对外按 400 返回（上游有时按 429 返回这个错误，
@@ -7559,6 +7592,19 @@ func (service *trackedService) generateForModel(
 			if imageDeniedPending() {
 				keepImageDeniedEnd("换号次数已用完（号池里没有其他可试的账户）：" + progressReason(err))
 			}
+			if planLearnedErr != nil && errors.Is(err, planLearnedErr) && unbound && requestCtx.Err() == nil {
+				// 学到试用档记录之后换号次数用完（号池里的号都试过，见 plan_limits.go）：与学到之后选号没有候选相同（见上文 planEnd），
+				// 模型已不在这个入口的模型列表里时按没有候选的 404 结束。仍在列时（默认地址借用补充池时补充池里还有付费号能接也算，
+				// 见 planEntryListed）本请求有过计入换号上限的额度失败就按额度不足结束（429，带付费号的恢复时间，原因取那次额度失败），
+				// 与学到之后选号没有候选时（上文 primaryQuotaSelectionReason）一致，不被试用档号的 403 盖成 503；否则照旧按这次 403 结束
+				report := service.pool.NoCandidateReport(aistudio.AccountSelection{ModelID: modelID, Method: "generateContent", Pool: scope})
+				if !service.planEntryListed(requestCtx, report, modelID, borrowPlan) {
+					noCandidate, err = &report, aistudio.ErrNoEligibleAccount
+				} else if policy.counted && quota.hits() > 0 {
+					meta.accounts = len(tried)
+					err = service.finishQuotaFailure(request.ID, accountLabel, &quota, meta, primaryQuotaReasonNoOther, nil, nil)
+				}
+			}
 			break
 		}
 		// 每请求换号硬上限：已在 generateSwitchCeiling 个不同账号上尝试过，不再换号（同账号重建后重放不算换号，只在 Build 上被官网停用的
@@ -7693,11 +7739,15 @@ func (service *trackedService) generateForModel(
 	// 与对外的 tried on N accounts 一致，没有换到的原因附在行尾
 	if imageDeniedErr != nil && errors.Is(err, imageDeniedErr) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		if !imageDeniedEnded {
-			note := imageDeniedEndNote(imageDenials, imageDeniedBinding, imageDeniedImages, imageDeniedEndReason)
+			note := imageDeniedEndNoteFor(imageDenials, imageDeniedBinding, imageDeniedImages, imageDeniedEndReason, service.planLimitedActive(imageDeniedErr))
 			trace.Note(note)
 			service.requests.logRequestProgress(request.ID, "service", "WARN", note)
 		}
-		err = interactionImageRejected(modelID, imageDenials, imageDeniedImages, imageDeniedBinding, err)
+		// 订阅不含此模型（试用档，见 plan_limits.go）：照带图规则换号、不写记录、不冷却，结局按上游 403 的现有口径（503 通用说明），
+		// 不说成图片被拒（400）；TRIAL_PLAN_MODE=off 时照旧
+		if !service.planLimitedActive(imageDeniedErr) {
+			err = interactionImageRejected(modelID, imageDenials, imageDeniedImages, imageDeniedBinding, err)
+		}
 	}
 	// 不固定账户的选号没有候选、请求以此结束：写一行核对摘要（目录列出的账户数与按原因的分布、可用通道、选择条件、模型列表、候选索引，
 	// 见 aistudio.NoCandidateReport），对外按 aistudio.NoServingAccountError 返回：模型不在这个号池的模型列表里（权益、方法或启用的上游通道
@@ -7705,6 +7755,10 @@ func (service *trackedService) generateForModel(
 	// “没有符合条件的 AI Studio 账户”结束，请求日志里没有任何原因，对外一律按模型不存在的 404 model_not_found
 	if noCandidate != nil && aistudio.NoCandidateFailure(err) {
 		noServing := aistudio.NewNoServingAccountError(*noCandidate, time.Now())
+		// 默认地址借用补充池：补充池里能接这个模型的账户都只因试用档记录接不了时同样按试用档说明（见 plan_limits.go 的 extraPlanLimited）
+		if !noServing.Listed && !noServing.PlanLimited && borrowPlan != nil && borrowPlan.eligible && service.extraPlanLimited(requestCtx, modelID) {
+			noServing.MarkPlanLimited("补充池=只因试用档接不了")
+		}
 		decision := "模型不在这个号池的模型列表里，按 404 返回"
 		if noServing.Listed {
 			decision = "模型在这个号池的模型列表里，暂时没有账户能接，按 503 返回"
@@ -7908,6 +7962,8 @@ type modelDeniedOutcome struct {
 	otherChannel, exclude bool
 	// stateErrs 为写入账号状态失败的错误（按发生顺序；调用方并入错误、不再重试）
 	stateErrs []error
+	// planLearned 为这次 403 是“订阅不含此模型”、写下了试用档记录（见 applyPlanLimited）
+	planLearned bool
 }
 
 // applyModelDenied 处理生成本身返回的单模型 403 无权限（调用方已判断：没有文件绑定、不是登录失效、WAA 运行态失败或带图 Interaction 请求的 403）：
