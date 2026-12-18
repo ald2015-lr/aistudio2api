@@ -32,9 +32,16 @@ const (
 	// 请求没有带抗截断参数（AntiTruncation 为 nil）时按它
 	AntiTruncationDefaultRounds = 5
 	// rescueMinBudget 为发救援轮至少要剩下的输出额度（token，本请求总上限减去已输出）：思考耗尽重发不受它限制
-	rescueMinBudget = 1024
+	rescueMinBudget = 256
 	// rescueSamePlaceBytes 为“同一位置反复断”的新增正文字节数：救援轮新增不到这么多又以同一原因结束时立即停
 	rescueSamePlaceBytes = 64
+	// rescueProgressBytes 为一轮“有明显进展”的新增正文字节数：这样的一轮之后再以同一类断流、other/unspecified 结束不算同因重复；
+	// 这样的救援轮不占 ANTI_TRUNCATION_MAX_ROUNDS 的名额（docs/anti-truncation.md 3.4 护栏）
+	rescueProgressBytes = 1024
+	// rescueHardCap 为每请求救援轮数的硬上限（含退还了名额的救援轮）
+	rescueHardCap = 16
+	// timeoutRoundFloor 为流尾 504 之后那一轮输出上限减半时的下限（token）
+	timeoutRoundFloor = 4096
 )
 
 // Event.ProviderReason 的取值（救不回、按 max_tokens 体面结束时的真实原因，docs/anti-truncation.md 3.15）
@@ -90,8 +97,9 @@ func (e *RoundDeadlineError) Error() string {
 type roundErrorClass struct {
 	// cause 为中断记录的原因码（见 generationCause）
 	cause string
-	// continuable 为可续写（断点续写，见 continuableRoundError）；stall 为浏览器无回应（每请求最多 1 轮）
-	continuable, stall bool
+	// continuable 为可续写（断点续写，见 continuableRoundError）；stall 为浏览器无回应（每请求最多 1 轮）；timeout 为流尾 504：交出后断点续写
+	// 每请求最多 1 轮、这一轮的输出上限减半（judgeError），其余场合（完成帧之后的流尾 504、交出前）照不可续写处理
+	continuable, stall, timeout bool
 	// blocked 为输入被拦截（promptFeedback，判定表第 17 行）；passthrough 为本服务自己的结束原因（工具约束、停止序列等），原样交回
 	blocked, passthrough bool
 	// trigger 为账本 recovery 的触发码，label 为写进日志的中文原因
@@ -116,7 +124,7 @@ func classifyRoundError(err error) roundErrorClass {
 	case cause == "browser_stall":
 		class.continuable, class.stall, class.trigger = true, true, "stall"
 	case cause == "trailer_504":
-		class.trigger = "timeout"
+		class.trigger, class.timeout = "timeout", true
 	case cause == "deadline":
 		class.trigger = "deadline"
 	case cause == "429", cause == "401", strings.HasPrefix(cause, "trailer_4xx:"):
@@ -260,6 +268,8 @@ type roundVerdict struct {
 	breakKind    string
 	stall        bool
 	retryBlocked bool
+	// timeout 为流尾 504 之后的断点续写（每请求最多 1 轮）：这一轮的输出上限减半（不低于 timeoutRoundFloor），让生成在上游期限内写完
+	timeout bool
 	// recordCause 为写进中断记录的原因（覆盖解码结果，策略提示帧嫌疑时为 policy_frame），空为不覆盖
 	recordCause string
 	// flags 为写进账本 recovery 的标志（official_break 等）
@@ -292,8 +302,8 @@ type rescueRun struct {
 	// held 为 full- 请求（Generate 扣住整篇回复，见 full_output.go）：按失败方式 error 结束时错误作为首个事件交给生成服务、不经流内错误的处理，
 	// 续写失败进度照常处理账号状态（不只写日志，见 finishGraceful）
 	held bool
-	// rescues 为已发出的救援轮数，extensions 为已发出的延长轮数
-	rescues, extensions int
+	// rescues 为已发出的救援轮数，extensions 为已发出的延长轮数；refunded 为其中写出了明显进展、退还了名额的救援轮数（见 noteRoundProgress）
+	rescues, extensions, refunded int
 	// same 为请求的同因护栏状态（异常结束续写的 other/unspecified 与工具类、MALFORMED_RESPONSE 续写、浏览器无回应续写、思考耗尽重发各 1 次，
 	// 同一类断流连续 2 次就停，是否加过工具说明；换号的各次尝试与改用其他模型共用，见 same_cause.go）。不为 nil
 	same *SameCauseGuard
@@ -362,6 +372,24 @@ func (run *rescueRun) clone() *rescueRun {
 	return &copied
 }
 
+// noteRoundProgress 在一轮结束时记下进展：这一轮是救援轮、写出了明显进展（rescueProgressBytes）时退还它占的名额
+func (run *rescueRun) noteRoundProgress(outcome roundOutcome) {
+	if run.prevRescue && outcome.roundText >= rescueProgressBytes && run.refunded < run.rescues {
+		run.refunded++
+	}
+}
+
+// budgetStop 返回救援轮数用完的原因，没用完时为空串：占名额的救援轮达到 ANTI_TRUNCATION_MAX_ROUNDS，或合计达到硬上限
+func (run *rescueRun) budgetStop() string {
+	switch {
+	case run.rescues-run.refunded >= run.maxRounds:
+		return fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds)
+	case run.rescues >= rescueHardCap:
+		return fmt.Sprintf("救援轮数达到硬上限（%d）", rescueHardCap)
+	}
+	return ""
+}
+
 // addTrigger 记下一次触发
 func (run *rescueRun) addTrigger(trigger, label string) {
 	if trigger == "" {
@@ -406,7 +434,15 @@ func blockedFinish(reason string) bool {
 // provider_finish_reason 为 interrupted，不把拦截原因写给客户端（解码器保留的未知名称可能含中转禁用词，3.15）
 func blockedVerdict(name string) roundVerdict {
 	name = recordName(name)
-	return roundVerdict{action: actionRescue, kind: rescueBreak, trigger: name, label: name, reason: ProviderReasonInterrupted, breakKind: "blocked:" + name}
+	return roundVerdict{action: actionRescue, kind: rescueBreak, trigger: name, label: name, reason: ProviderReasonInterrupted, breakKind: blockedBreakPrefix + name}
+}
+
+// blockedBreakPrefix 为上游拦截在同因护栏里的断流类别前缀
+const blockedBreakPrefix = "blocked:"
+
+// blockedBreak 判断断流类别是上游拦截（同一拦截原因连续 2 次就停，不因这一轮有进展放宽）
+func blockedBreak(kind string) bool {
+	return strings.HasPrefix(kind, blockedBreakPrefix)
 }
 
 // unfinishedFinish 判断判定表第 16a 行：不是拦截理由、第一期不续写，交出后按“没写完”结束
@@ -541,18 +577,18 @@ func (run *rescueRun) judgeError(plan *longOutputPlan, outcome roundOutcome) rou
 		verdict := blockedVerdict(class.cause)
 		verdict.retryBlocked = true
 		return run.rescueVerdict(plan, verdict)
-	case !class.continuable:
+	case !class.continuable && !class.timeout:
 		// 第 7 步：429（额度类）、401、发出前被由 429 写入的额度类冷却拦下，而请求允许换号、换号次数没用完时换号接着写（判定表第 14a 行）
 		if verdict, ok := run.switchVerdict(plan, outcome, outcome.sendFailed || !outcome.received); ok {
 			return verdict
 		}
 		return run.errorGraceful(plan, class, outcome)
 	}
-	// 浏览器无回应每请求最多 1 轮、同一类断流连续 2 次就停，由同因护栏检查（见 sameCause）
+	// 浏览器无回应、流尾 504 每请求最多 1 轮，同一类断流在没有明显进展时连续 2 次就停，由同因护栏检查（见 sameCause）
 	plain := outcome.visible == 0
 	return run.rescueVerdict(plan, roundVerdict{
 		action: actionRescue, kind: rescueBreak, trigger: class.trigger, label: class.label, reason: ProviderReasonInterrupted,
-		plain: plain, keepThinking: plain, breakKind: breakKind(class.cause), stall: class.stall,
+		plain: plain, keepThinking: plain, breakKind: breakKind(class.cause), stall: class.stall, timeout: class.timeout,
 	})
 }
 
@@ -596,7 +632,7 @@ func (run *rescueRun) judgeAfterFinish(plan *longOutputPlan, outcome roundOutcom
 	finished.err = nil
 	verdict := run.judge(plan, finished)
 	if verdict.action == actionRescue {
-		if stop := run.sameCause(verdict); stop != "" {
+		if stop := run.sameCause(verdict, outcome); stop != "" {
 			// 这一类每请求 1 轮已经用过：按结束原因体面结束（与没有错误时相同），错误随体面结束交给生成服务
 			return run.sameCauseVerdict(verdict, stop), true
 		}
@@ -678,11 +714,12 @@ func (run *rescueRun) policyVerdict(reason string) roundVerdict {
 // markerVerdict 为以完成帧 stop 结束、有正文的一轮（判定表第 1、2 行）：加了结束标记而结尾缺标记（本轮没有函数调用与媒体输出，调用方已排除）时
 // 发标记核对轮（每请求最多 1 次，计数在请求的同因护栏上，换号与改用其他模型共享，第 3 步的包裹核对共用），占救援轮数；本请求已核对过时按 stop
 // 结束并写明“核对后仍缺标记”。不加标记、标记在结尾、还没有正文（第 3、5 行另有处理）时照上游结束。完成帧之后流尾又报错（第 15 行，按正常完成）
-// 时不核对：不在刚报错的账号上再发一轮；本请求出现过 MALFORMED_RESPONSE（交出后续写过，或交出前因它重新生成过）时不核对，按 stop 结束（安全边界：
+// 而错误不可续写（流尾 4xx、504 等）时不核对，不在刚报错的账号上再发一轮；可续写（流尾 5xx、读到一半断开）时照常核对。本请求出现过 MALFORMED_RESPONSE（交出后续写过，或交出前因它重新生成过）时不核对，按 stop 结束（安全边界：
 // 交出后续写每请求最多 1 轮）
 func (run *rescueRun) markerVerdict(plan *longOutputPlan, outcome roundOutcome) roundVerdict {
 	finish := outcome.finish
-	if !outcome.marker || outcome.markerAtEnd || outcome.visible == 0 || finish == nil || finish.CompletedTrailer != nil {
+	if !outcome.marker || outcome.markerAtEnd || outcome.visible == 0 || finish == nil ||
+		finish.CompletedTrailer != nil && !continuableRoundError(finish.CompletedTrailer) {
 		return roundVerdict{action: actionEnd}
 	}
 	if run.same.usedClass(sameCauseCheck) {
@@ -734,16 +771,17 @@ func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) 
 	return verdict
 }
 
-// guard 检查发救援轮之前的护栏（docs/anti-truncation.md 3.4，按方案的先后）：救援轮数用完、无进展、同因重复（3.14.2，见 sameCause）、
-// 同一位置反复断、剩余输出额度不足、过载收紧。任何一条触发都改为体面结束并写明原因（同因重复另记 recovery 标志 same_cause）。
+// guard 检查发救援轮之前的护栏（docs/anti-truncation.md 3.4，按方案的先后）：救援轮数用完（写出明显进展的救援轮已退还名额，合计不超过
+// rescueHardCap）、无进展、同因重复（3.14.2，见 sameCause）、同一位置反复断、剩余输出额度不足、过载收紧。任何一条触发都改为体面结束并写明原因
+// （同因重复另记 recovery 标志 same_cause）。
 // 例外：标记核对轮只回了标记时核对通过，按 stop 结束，不算无进展。remaining 为本请求剩余的输出额度（总上限减去已输出）
 func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome roundOutcome, remaining int64) roundVerdict {
 	if outcome.checkRound && outcome.markerAtEnd && !outcome.progress && !outcome.tools {
 		// 无进展的例外：标记核对轮只回了标记（去掉后没有正文）是核对通过，按 stop 结束，不算无进展，也不再发下一轮（docs/anti-truncation.md 3.4、3.5.3）
 		return roundVerdict{action: actionEnd, stop: "标记核对通过", checkPassed: true}
 	}
-	if run.rescues >= run.maxRounds {
-		return stopVerdict(verdict, fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds))
+	if stop := run.budgetStop(); stop != "" {
+		return stopVerdict(verdict, stop)
 	}
 	// 包裹降级的那一轮（W8 第 2 次、发一段就停或包裹轮静默断流连续第 2 次）只放行这一次：不受无进展、同因重复、同一位置反复断限制（W8 第 2 次常常
 	// 整段丢失、V 为空；发一段就停的一段常常不到 64 字节或只是重发已送达的段；静默断流的这一轮常常只写出不到 64 字节）；剩余额度与过载照常
@@ -751,7 +789,7 @@ func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome r
 	if !exempt && !verdict.retryBlocked && verdict.kind != rescueThought && run.prevRescue && !outcome.progress && !outcome.tools {
 		return stopVerdict(verdict, "无进展（救援轮没有新的正文）")
 	}
-	if stop := run.sameCause(verdict); !exempt && stop != "" {
+	if stop := run.sameCause(verdict, outcome); !exempt && stop != "" {
 		return run.sameCauseVerdict(verdict, stop)
 	}
 	switch {
@@ -774,10 +812,12 @@ func stopVerdict(verdict roundVerdict, stop string) roundVerdict {
 	return verdict
 }
 
-// sameCause 返回同因护栏（docs/anti-truncation.md 3.14.2）不许发这一轮救援的原因，许发时为空串：异常结束续写的工具类与 other/unspecified、
-// MALFORMED_RESPONSE 续写（交出前已因它重新生成过的为 0 轮）、浏览器无回应续写、思考耗尽重发每请求各 1 轮，同一类断流连续 2 次就停
-func (run *rescueRun) sameCause(verdict roundVerdict) string {
+// sameCause 返回同因护栏（docs/anti-truncation.md 3.14.2）不许发这一轮救援的原因，许发时为空串：异常结束续写的工具类、MALFORMED_RESPONSE 续写
+// （交出前已因它重新生成过的为 0 轮）、浏览器无回应续写、流尾 504 续写、思考耗尽重发每请求各 1 轮；other/unspecified 与同一类断流在这一轮
+// 没有明显进展（新增正文不到 rescueProgressBytes）时连续第 2 次就停；同一上游拦截原因连续 2 次就停，不看进展
+func (run *rescueRun) sameCause(verdict roundVerdict, outcome roundOutcome) string {
 	same := run.same
+	progressed := outcome.roundText >= rescueProgressBytes
 	switch verdict.kind {
 	case rescueAbnormal:
 		if verdict.trigger == "malformed" {
@@ -790,7 +830,7 @@ func (run *rescueRun) sameCause(verdict roundVerdict) string {
 			}
 			return stop
 		}
-		if same.usedClass(sameCauseOther) {
+		if same.usedClass(sameCauseOther) && !progressed {
 			return "同因重复：" + verdict.reason + " ×2"
 		}
 	case rescueMalformed:
@@ -805,7 +845,9 @@ func (run *rescueRun) sameCause(verdict roundVerdict) string {
 		switch {
 		case verdict.stall && same.usedClass(sameCauseStall):
 			return "浏览器无回应已续写过一次"
-		case same.repeatedBreak(verdict.breakKind):
+		case verdict.timeout && same.usedClass(sameCauseTimeout):
+			return "流尾 504 已续写过一次"
+		case same.repeatedBreak(verdict.breakKind) && (!progressed || blockedBreak(verdict.breakKind)):
 			return "同因重复：" + verdict.label + " 连续 2 次"
 		}
 	}
@@ -844,8 +886,11 @@ func (run *rescueRun) take(verdict roundVerdict) {
 			run.same.take(sameCauseOther)
 		}
 	case rescueBreak:
-		if verdict.stall {
+		switch {
+		case verdict.stall:
 			run.same.take(sameCauseStall)
+		case verdict.timeout:
+			run.same.take(sameCauseTimeout)
 		}
 	case rescueMarker, rescueWrapCheck:
 		run.same.take(sameCauseCheck)

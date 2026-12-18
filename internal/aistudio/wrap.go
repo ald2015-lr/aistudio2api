@@ -877,9 +877,10 @@ func (run *rescueRun) judgeWrap(plan *longOutputPlan, outcome roundOutcome, wrap
 			// 完成帧之后才出错（流尾 5xx 等可续写的错误）的工具类中断：照 W8，回执加“没有其他工具”，第 2 次降级
 			return run.wrapToolVerdict(plan, outcome, wrap, reason), true
 		}
-		if verdict := run.judge(plan, outcome); verdict.action == actionRescue && verdict.trigger == "quiet" && run.same.repeatedBreak(verdict.breakKind) {
-			// 包裹轮因上游静默被判断流连续第 2 次（第 5 步）：不按“同一类断流连续 2 次就停”停，降级为不包裹再续写 1 轮（断点续写、续写提示，只放行这一次，
-			// docs/anti-truncation.md 3.6.8）；降级后再因静默断流才按 3.14.2 停
+		if verdict := run.judge(plan, outcome); verdict.action == actionRescue && verdict.trigger == "quiet" && run.same.repeatedBreak(verdict.breakKind) &&
+			outcome.roundText < rescueProgressBytes {
+			// 包裹轮因上游静默被判断流连续第 2 次、这一轮没有明显进展（第 5 步）：不按“同一类断流连续 2 次就停”停，降级为不包裹再续写 1 轮（断点续写、
+			// 续写提示，只放行这一次，docs/anti-truncation.md 3.6.8）；降级后再因静默断流才按 3.14.2 停。有明显进展时不算连续，照常断点续写
 			verdict.degrade, verdict.quietDegrade = true, true
 			return verdict, true
 		}

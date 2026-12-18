@@ -260,8 +260,8 @@ func TestResumeSwitchBeforeSend(t *testing.T) {
 	}
 }
 
-// TestResumeNoSwitch 不换号的情形（判定表第 14a 行、安全必测第 6 条、第 5 节第 7 步第 3 条）：403、504、过载、上游拦截、MALFORMED_RESPONSE、策略
-// 提示帧嫌疑之后的 429 照原来结束（体面结束、如实结束或同账号续写），不交出续写状态；请求不允许换号（指定账号、带已上传文件、借自补充池的跨号池
+// TestResumeNoSwitch 不换号的情形（判定表第 14a 行、安全必测第 6 条、第 5 节第 7 步第 3 条）：403、504（同账号续写 1 轮）、过载、上游拦截、MALFORMED_RESPONSE、
+// 策略提示帧嫌疑之后的 429 照原来结束（体面结束、如实结束或同账号续写），不交出续写状态；请求不允许换号（指定账号、带已上传文件、借自补充池的跨号池
 // 账号，ResumeSwitch 为假）遇 429 照第 14 行体面结束。full- 与 long-（at7b 起 long- 同样换号）各跑一遍
 func TestResumeNoSwitch(t *testing.T) {
 	model, defaults := rescueModel()
@@ -281,7 +281,7 @@ func TestResumeNoSwitch(t *testing.T) {
 			finish  string
 		}{
 			{name: "403", stream: regenStream(`[7,"The caller does not have permission"]`, text), finish: "max_tokens"},
-			{name: "504", stream: regenStream(`[4,"Deadline expired before operation could complete."]`, text), finish: "max_tokens"},
+			{name: "504", stream: regenStream(`[4,"Deadline expired before operation could complete."]`, text), finish: "stop"},
 			{name: "过载", stream: regenStream(`[14,"The model is overloaded."]`, text), finish: "stop"},
 			{name: "明确拦截后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("SAFETY")), finish: "max_tokens"},
 			{name: "MALFORMED_RESPONSE 后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("MALFORMED_RESPONSE")), finish: "max_tokens"},

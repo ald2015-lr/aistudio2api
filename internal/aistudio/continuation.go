@@ -501,8 +501,10 @@ type nextRound struct {
 	kind rescueKind
 	// plain 为不带模型轮、不加提示（只交出了思考、还没有正文）；keepThinking 为保留原思考配置（断流类的这种重发）
 	plain, keepThinking bool
-	// limit 为这一轮的输出上限（模拟续写）；official、token 为官网续写的轮次（从 0 计）与续写 token
+	// limit 为这一轮的输出上限（模拟续写）；shrunk 为流尾 504 之后减半了的上限（写到它照样延长，不按“达到输出总上限”结束）；
+	// official、token 为官网续写的轮次（从 0 计）与续写 token
 	limit    int64
+	shrunk   bool
 	official int
 	token    string
 	// hint 为救援轮加在系统指令末尾的工具说明（见 tool_unavailable_hint.go），不加时为空；延长轮恒为空
@@ -1429,6 +1431,10 @@ func (c *Client) decodeRounds(
 		// 媒体输出时判定表第 18 行先不续写；代码执行与搜索来源不再停止续写，方案 3.10.3）；官网续写要有续写 token、累计输出（正文与思考）
 		// 还没到总上限（上游在累计输出已达总上限时仍可能给出 22 与续写 token）；都不超过最多轮数。空为可以延长
 		finished := decoder.finishState()
+		// fullRound 为这一轮按单轮上限发送（写到上限就是写满了这一轮、不是写满了总上限）：流尾 504 之后减半了上限的一轮（shrunk）同样算，
+		// 写到减半的上限而总上限还没到时照样延长（只救援、不延长的计划也是）
+		shrunk := next != nil && next.shrunk
+		fullRound := plan.extend && roundLimit >= plan.roundLimit || shrunk
 		extendStop := ""
 		switch {
 		case plan.official && finished.token == "":
@@ -1436,11 +1442,11 @@ func (c *Client) decodeRounds(
 		case plan.official && output >= total:
 			extendStop = "达到输出总上限"
 		case plan.official:
-		case wrapLost && wrap.lost > 0 && plan.extend && roundLimit >= plan.roundLimit && output < total:
+		case wrapLost && wrap.lost > 0 && fullRound && output < total:
 			extendStop = wrapLostAgainStop
 		case state.textBytes == 0 && !wrapLost:
 			extendStop = "本轮没有新的正文（思考占满单轮上限），不续写"
-		case !plan.extend, roundLimit < plan.roundLimit, output >= total:
+		case !fullRound, output >= total:
 			extendStop = "达到输出总上限"
 		}
 		if extendStop == "" && round+1 >= longOutputMaxRounds {
@@ -1456,8 +1462,7 @@ func (c *Client) decodeRounds(
 			}
 		}
 		// thoughtCapped 为这一轮只有思考就写到单轮上限、输出总上限还没到（包裹的 W11 在已有正文之后据此发思考耗尽重发，见 wrap.go）
-		thoughtCapped := !plan.official && plan.extend && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 &&
-			roundLimit >= plan.roundLimit && output < total
+		thoughtCapped := !plan.official && fullRound && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 && output < total
 		// autoExcluded 为自动打开内置工具在抗截断范围另有的三条排除条件（docs/auto-tools.md 5.1 第 3 条）：本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，
 		// 判定表第 21 行；钩子在判定之前，结束事件上还没有 policy_frame）、本轮只出现过读不出的结束原因（第 16 行）、写到单轮上限或上游要求续写（判定会走
 		// 延长，不交回 Generate）。第一轮的钩子与每轮末的观测共用
@@ -1494,6 +1499,8 @@ func (c *Client) decodeRounds(
 			// 放行的正文里出现过结束标记（正文中间、不独占一行或在代码栅栏内）：原样保留，每请求最多写一行
 			noteEndMarker(ctx, run.same, endMarkerMiddleInfo)
 		}
+		// 这一轮是救援轮、写出了明显进展：退还它占的救援名额（在判定与护栏之前）
+		run.noteRoundProgress(outcome)
 		var verdict roundVerdict
 		if errors.Is(err, errSeamRewrite) {
 			// 续写轮从头重写（接缝规则 4）：丢弃这一轮，停止续写，按 3.16 结束（原因取最后一次触发）
@@ -1573,10 +1580,10 @@ func (c *Client) decodeRounds(
 		// resendExtension 为换号后要原样重发的是这个账号上决定的延长轮（模拟续写或官网续写的延长轮、包裹的 W3 延长轮，决定时只计入了延长轮数）：
 		// 换号接着写占一轮救援（判定表第 14a 行）。换号后第 0 轮一个字都没有就又失败的（这个账号没有出过字）是交出前已计过的那一轮，不重复计
 		resendExtension := verdict.action == actionRescue && verdict.switchAccount && verdict.resend && next != nil && next.kind == 0 && run.ownOutput
-		if resendExtension && run.rescues >= run.maxRounds {
+		if stop := run.budgetStop(); resendExtension && stop != "" {
 			// 救援轮数已用完：不换号，按账号失败体面结束（判定表第 14 行），不记 switch
 			verdict = run.errorGraceful(plan, classifyRoundError(err), outcome)
-			verdict.stop = fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds)
+			verdict.stop = stop
 		}
 		if verdict.action == actionRescue && verdict.switchAccount && verdict.resend && next != nil {
 			// 救援换号（第 7 步）：这一轮没有任何输出就因账号失败结束（发送失败、发出前被由 429 写入的额度类冷却拦下，或一个事件都没收到）：
@@ -1716,6 +1723,10 @@ func (c *Client) decodeRounds(
 					roundLimit = firstLimit
 				} else {
 					roundLimit = min(plan.roundLimit, total-output)
+				}
+				if verdict.timeout {
+					// 流尾 504 之后的断点续写：这一轮的输出上限减半（不低于 timeoutRoundFloor），生成短一些、在上游期限内写完；写到这个上限照样延长
+					roundLimit, upcoming.shrunk = max(roundLimit/2, min(timeoutRoundFloor, roundLimit)), true
 				}
 			} else {
 				run.extensions++

@@ -13,9 +13,11 @@ import (
 // Generate 的重新生成与续写循环都读写它。下表“交出后”与“什么时候停”只数交出后的救援轮（交出前的重新生成是所有请求现有的规则，次数不变；
 // 交出前因 MALFORMED_RESPONSE 重新生成过也记在这里，只用于判断“再次出现”）：
 //   - 工具类（unexpected_tool_call、malformed_function_call）：续写 1 轮，加工具说明；加说明后再出现一次就停；
-//   - other / unspecified：续写 1 轮，第二次出现就停；
+//   - other / unspecified：续写 1 轮；再次出现时，这一轮写出了明显进展（rescueProgressBytes）就接着续写，没有就停；
 //   - MALFORMED_RESPONSE：续写 1 轮、不加任何说明，再次出现（含交出前已因它重新生成过）就停；
-//   - 断流：同一类断流（没有完成帧、帧间 EOF、页面读流报错、浏览器连接断开、连接重置、流尾 5xx 等）连续 2 次就停；浏览器无回应最多 1 次；
+//   - 断流：同一类断流（没有完成帧、帧间 EOF、页面读流报错、浏览器连接断开、连接重置、流尾 5xx 等）连续 2 次、第 2 次那一轮没有明显进展就停；
+//     浏览器无回应、流尾 504 各最多 1 次；
+//   - 上游拦截：同一拦截原因连续 2 次就停，不看进展；
 //   - 思考耗尽重发每请求 1 次。
 //
 // 护栏的先后（3.4）：救援轮数用完、无进展、同因重复、同一位置反复断、剩余额度、过载（见 rescue.go 的 guard）。
@@ -28,6 +30,7 @@ const (
 	sameCauseOther     = "other"
 	sameCauseMalformed = "malformed_response"
 	sameCauseStall     = "stall"
+	sameCauseTimeout   = "timeout"
 	sameCauseThought   = "thought"
 	// sameCauseCheck 为核对轮（标记核对，判定表第 2 行；包裹核对 W6、W7 共用，所有者第 13 条）：每请求最多 1 次
 	sameCauseCheck = "check"

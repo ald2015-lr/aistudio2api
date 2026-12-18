@@ -178,8 +178,8 @@ func TestRescueBreakContinues(t *testing.T) {
 	}
 }
 
-// TestRescueStreamErrorKinds 读流出错、流尾 500 断点续写；流尾 504 不续写，按 max_tokens 结束（interrupted，partial:timeout）；
-// 浏览器无回应续写 1 轮，第 2 轮再次无回应时体面结束
+// TestRescueStreamErrorKinds 读流出错、流尾 500 断点续写；流尾 504 续写 1 轮（recovered:timeout），续写轮再次 504 时体面结束
+// （interrupted，同因）；浏览器无回应续写 1 轮，第 2 轮再次无回应时体面结束
 func TestRescueStreamErrorKinds(t *testing.T) {
 	model, defaults := rescueModel()
 	stall := fmt.Errorf("浏览器没有回应: %w", context.DeadlineExceeded)
@@ -205,7 +205,15 @@ func TestRescueStreamErrorKinds(t *testing.T) {
 		},
 		{
 			name: "流尾 504", streams: []string{regenStream(`[4,"deadline exceeded"]`, longTextFrame("第一段", false)), stop},
-			calls: 1, finish: "max_tokens", reason: ProviderReasonInterrupted, recovery: "partial:timeout", stop: "流尾 HTTP 504",
+			calls: 2, finish: "stop", recovery: "recovered:timeout",
+		},
+		{
+			name: "流尾 504 两次",
+			streams: []string{
+				regenStream(`[4,"deadline exceeded"]`, longTextFrame("第一段", false)),
+				regenStream(`[4,"deadline exceeded"]`, longTextFrame("第二段", false)), stop,
+			},
+			calls: 2, finish: "max_tokens", reason: ProviderReasonInterrupted, recovery: "partial:timeout,timeout;same_cause", stop: "流尾 504 已续写过一次",
 		},
 		{
 			name: "浏览器无回应两次", streams: []string{"", ""},
@@ -855,7 +863,7 @@ func TestRescueFirstRoundRequestUnchanged(t *testing.T) {
 }
 
 // TestRescueGuards 护栏：连续断流到第 5 轮救援之后体面结束；救援轮只吐出空白 → 无进展；救援轮新增不到 64 字节又以同一原因结束 → 停；
-// 剩余额度不足 1024 → 停；第 2 轮先重写回复开头（超过 64 字节）、后面又写得不一样 → 从头重写并放弃（这一轮丢弃）；第 2 轮一字不差地
+// 剩余额度不足 256 → 停；第 2 轮先重写回复开头（超过 64 字节）、后面又写得不一样 → 从头重写并放弃（这一轮丢弃）；第 2 轮一字不差地
 // 重写全部已写正文再接着写 → 按末尾重叠去重后救回（接缝规则 1 先于规则 4）
 func TestRescueGuards(t *testing.T) {
 	model, defaults := rescueModel()
@@ -901,9 +909,9 @@ func TestRescueGuards(t *testing.T) {
 			longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 		}, calls: 2, text: segment(1) + "短", stop: "同一位置反复断（救援轮新增 3 字节又以同一原因结束）"},
 		{name: "剩余额度不足", limit: 1500, streams: []string{
-			longStream(usageTextFrame(segment(1), 10, 1000)),
+			longStream(usageTextFrame(segment(1), 10, 1300)),
 			longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
-		}, calls: 1, text: segment(1), stop: "剩余输出额度不足 1024"},
+		}, calls: 1, text: segment(1), stop: "剩余输出额度不足 256"},
 		{name: "从头重写", streams: []string{
 			longStream(longTextFrame(written, false)),
 			longStream(longTextFrame(written[:66]+"后面写得不一样了。", false), longFinishFrame(1, "", 10, 5, 15)),
@@ -1646,11 +1654,11 @@ func TestRescueRunWithoutSameCauseGuard(t *testing.T) {
 			{action: actionRescue, kind: rescueAbnormal, trigger: "other", reason: "other"},
 			{action: actionRescue, kind: rescueThought, trigger: "thought_only"},
 		} {
-			if stop := run.sameCause(verdict); stop != "" {
+			if stop := run.sameCause(verdict, roundOutcome{}); stop != "" {
 				t.Fatalf("%s：第一次 %v 应放行，得到 %q", name, verdict.kind, stop)
 			}
 			run.take(verdict)
-			if stop := run.sameCause(verdict); stop == "" {
+			if stop := run.sameCause(verdict, roundOutcome{}); stop == "" {
 				t.Fatalf("%s：%v/%s 已发过一轮，第二次应拦住", name, verdict.kind, verdict.trigger)
 			}
 		}
@@ -1735,14 +1743,14 @@ func TestRescueFailureErrorMode(t *testing.T) {
 	request := rescueRequest(model.ID)
 	request.Stream = false
 	request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 5, FailureError: true}
-	upstream := &longUpstream{streams: []string{regenStream(`[4,"deadline exceeded"]`, longTextFrame("第一段", false))}}
+	upstream := &longUpstream{streams: []string{regenStream(`[3,"Request contains an invalid argument."]`, longTextFrame("第一段", false))}}
 	events, _, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	summary := summarizeLong(events)
 	var failed *AntiTruncationFailedError
 	if len(summary.errs) != 1 || !errors.As(summary.errs[0], &failed) || failed.Reason != ProviderReasonInterrupted || len(summary.finishes) != 0 {
 		t.Fatalf("汇总 = %+v", summary)
 	}
-	if result := rescueResult(progress); result.Result != "failed" || result.Recovery != "failed:timeout" {
+	if result := rescueResult(progress); result.Result != "failed" || result.Recovery != "failed:4xx" {
 		t.Fatalf("结果 = %+v", result)
 	}
 	if items := rescueFailed(progress); len(items) != 1 || !items[0].LogOnly {
@@ -1755,7 +1763,7 @@ func TestRescueFailureErrorMode(t *testing.T) {
 		t.Fatalf("上游拦截续写后不返回错误: %+v", summary)
 	}
 	request.Stream = true
-	upstream = &longUpstream{streams: []string{regenStream(`[4,"deadline exceeded"]`, longTextFrame("第一段", false))}}
+	upstream = &longUpstream{streams: []string{regenStream(`[3,"Request contains an invalid argument."]`, longTextFrame("第一段", false))}}
 	events, _, _ = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if summary := summarizeLong(events); len(summary.errs) != 0 || summary.finishes[0] != "max_tokens" || summary.text != "第一段" {
 		t.Fatalf("流式固定交出已写内容: %+v", summary)

@@ -846,7 +846,8 @@ func TestMarkerCheckRound(t *testing.T) {
 }
 
 // TestMarkerCheckSkipped 不核对的情形：以函数调用结尾（不要求标记）；读不出的结束原因、策略提示帧嫌疑（安全必测第 3 条：之后跟缺标记的 stop
-// 也不核对，之后跟结尾带标记的 stop 也按第 21 行结束、不按 stop）；本请求出现过 MALFORMED_RESPONSE（交出后续写过、交出前因它重新生成过）；完成帧之后流尾报错；与延长轮组合时只看最后一轮的结尾
+// 也不核对，之后跟结尾带标记的 stop 也按第 21 行结束、不按 stop）；本请求出现过 MALFORMED_RESPONSE（交出后续写过、交出前因它重新生成过）；完成帧之后流尾报
+// 不可续写的错误（4xx、504）；与延长轮组合时只看最后一轮的结尾。对照：完成帧之后流尾报可续写的错误（5xx）照常核对
 func TestMarkerCheckSkipped(t *testing.T) {
 	model, defaults := toolRescueModel()
 	stop := longFinishFrame(1, "", 10, 5, 15)
@@ -859,6 +860,8 @@ func TestMarkerCheckSkipped(t *testing.T) {
 		finish  string
 		// reason 为结束事件的 ProviderReason，recovery 为最终结果的 Recovery，roundStop 为最后一轮结束进度里的原因（空为不核对）
 		reason, recovery, roundStop string
+		// check 为对照：照常发核对轮（最后一次调用是核对提示）
+		check bool
 	}{
 		{name: "以函数调用结尾", streams: []string{longStream(longTextFrame("我查一下。", false), longToolFrame("lookup"), stop)},
 			prepare: func(request *GenerateRequest) {
@@ -879,7 +882,13 @@ func TestMarkerCheckSkipped(t *testing.T) {
 			longStream(longFinishFrame(19, "", 10, 0, 10)),
 			longStream(longTextFrame("回答。", false), stop),
 		}, calls: 2, finish: "stop"},
-		{name: "完成帧之后流尾报错", streams: []string{regenStream(`[13,"internal error"]`, longTextFrame("完整的回答。", false), stop)}, calls: 1, finish: "stop"},
+		{name: "完成帧之后流尾 4xx", streams: []string{regenStream(`[3,"Request contains an invalid argument."]`, longTextFrame("完整的回答。", false), stop)}, calls: 1, finish: "stop"},
+		{name: "完成帧之后流尾 504", streams: []string{regenStream(`[4,"deadline exceeded"]`, longTextFrame("完整的回答。", false), stop)}, calls: 1, finish: "stop"},
+		// 对照：完成帧之后流尾 5xx 可续写，缺标记照常核对，核对轮只回标记时核对通过
+		{name: "完成帧之后流尾 5xx 照常核对", streams: []string{
+			regenStream(`[13,"internal error"]`, longTextFrame("完整的回答。", false), stop),
+			longStream(markerFrame, stop),
+		}, calls: 2, finish: "stop", recovery: "recovered:marker", check: true},
 		{name: "延长轮只看最后一轮", streams: []string{
 			longStream(longTextFrame("第一轮写满了，", false), longFinishFrame(2, "", 10, 8192, 8202)),
 			longStream(longTextFrame("第二轮写完。", false), markerFrame, stop),
@@ -899,12 +908,13 @@ func TestMarkerCheckSkipped(t *testing.T) {
 			if len(calls) != test.calls || finish.FinishReason != test.finish || finish.ProviderReason != test.reason || len(summarizeLong(events).errs) != 0 {
 				t.Fatalf("调用=%d 结束=%+v 汇总=%+v", len(calls), finish, summarizeLong(events))
 			}
-			for _, call := range calls {
-				if count := len(call.request.Contents); call.request.Contents[count-1].Parts[0].Text == MarkerCheckPrompt {
-					t.Fatal("不应发核对轮")
+			for index, call := range calls {
+				checkPrompt := call.request.Contents[len(call.request.Contents)-1].Parts[0].Text == MarkerCheckPrompt
+				if want := test.check && index == len(calls)-1; checkPrompt != want {
+					t.Fatalf("第 %d 次调用是核对轮 = %v，期望 %v", index+1, checkPrompt, want)
 				}
 			}
-			if result := rescueResult(progress); result.Recovery != test.recovery || strings.Contains(result.Recovery, "marker") {
+			if result := rescueResult(progress); result.Recovery != test.recovery || !test.check && strings.Contains(result.Recovery, "marker") {
 				t.Fatalf("结果 = %+v，期望 %s", result, test.recovery)
 			}
 			if test.roundStop != "" {

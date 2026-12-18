@@ -763,7 +763,7 @@ func TestWrapToolHints(t *testing.T) {
 }
 
 // TestWrapJudgeMatrix 判定矩阵 W2–W11：W2 more=false 以 stop、max_tokens、other 结束都按 stop；W3 写到单轮上限延长（回执为被切断）；W3 的
-// “只有思考 + max_tokens”走交出前重新生成；W4 断流续写、504 不续写；W9 MALFORMED_RESPONSE 续写 1 轮、再出现就停；W10 other 续写 1 轮
+// “只有思考 + max_tokens”走交出前重新生成；W4 断流续写、504 续写 1 轮；W9 MALFORMED_RESPONSE 续写 1 轮、再出现就停；W10 other 续写 1 轮
 func TestWrapJudgeMatrix(t *testing.T) {
 	model, defaults := wrapModel()
 	cut := receiptWith(wrapInstructionCut)
@@ -789,8 +789,8 @@ func TestWrapJudgeMatrix(t *testing.T) {
 			longStream(wrapFinalFrame("一。", true)), longStream(wrapFinalFrame("二。", false), wrapStop),
 		}, calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:interrupted", receipt: cut},
 		{name: "W4 504", streams: []string{
-			regenStream(`[4,"Deadline expired before operation could complete."]`, wrapFinalFrame("一。", true)),
-		}, calls: 1, text: "一。", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:timeout"},
+			regenStream(`[4,"Deadline expired before operation could complete."]`, wrapFinalFrame("一。", true)), longStream(wrapFinalFrame("二。", false), wrapStop),
+		}, calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:timeout", receipt: cut},
 		{name: "W9", streams: []string{
 			longStream(wrapFinalFrame("一。", true), longFinishFrame(19, "", 10, 5, 15)), longStream(wrapFinalFrame("二。", false), wrapStop),
 		}, calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:malformed_response", receipt: cut},

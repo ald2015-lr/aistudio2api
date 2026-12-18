@@ -240,7 +240,7 @@ func TestFullOutputErrorBeforeContent(t *testing.T) {
 	}
 }
 
-// TestFullOutputFailureError 失败方式 error（内部参数）对全部 full- 请求生效（客户端要求流式也管）：扣住期间已写出内容后流尾 504、403、
+// TestFullOutputFailureError 失败方式 error（内部参数）对全部 full- 请求生效（客户端要求流式也管）：扣住期间已写出内容后流尾 504 续写 1 轮又 504、403、
 // 连续两次 500（同因重复）救不回时丢掉已写内容、交出 *AntiTruncationFailedError；策略提示帧嫌疑不受影响，照样交出已写内容；上游拦截照样断点续写救回。
 // long- 的流式请求不受失败方式影响
 func TestFullOutputFailureError(t *testing.T) {
@@ -251,7 +251,10 @@ func TestFullOutputFailureError(t *testing.T) {
 		streams []string
 		calls   int
 	}{
-		{name: "流尾 504", streams: []string{regenStream(`[4,"Deadline expired before operation could complete."]`, text)}, calls: 1},
+		{name: "流尾 504 两次", streams: []string{
+			regenStream(`[4,"Deadline expired before operation could complete."]`, text),
+			regenStream(`[4,"Deadline expired before operation could complete."]`, longTextFrame("第二段", false)),
+		}, calls: 2},
 		{name: "流尾 403", streams: []string{regenStream(`[7,"The caller does not have permission"]`, text)}, calls: 1},
 		{name: "连续两次 500", streams: []string{regenStream(`[13,"internal error"]`, text), regenStream(`[13,"internal error"]`, longTextFrame("第二段", false))}, calls: 2},
 	} {

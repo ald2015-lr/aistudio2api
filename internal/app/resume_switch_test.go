@@ -302,16 +302,19 @@ func TestResumeSwitchEndsWithoutAccount(t *testing.T) {
 	}
 }
 
-// TestResumeSwitchNotAllowed 不换号（第 5 节第 7 步第 3 条、安全必测第 6 条）：指定账号的 full- 请求、403、504 遇到时照第 14 行体面结束（200 + length），
-// 不换号、不写“救援换号”
+// TestResumeSwitchNotAllowed 不换号（第 5 节第 7 步第 3 条、安全必测第 6 条）：指定账号的 full- 请求、403 遇到时照第 14 行体面结束（200 + length）；
+// 504 在同一账号上续写 1 轮救回（200 + stop）。都不换号、不写“救援换号”
 func TestResumeSwitchNotAllowed(t *testing.T) {
 	for _, test := range []struct {
 		name, trailer string
 		pinned        bool
+		// text、finish、calls 为期望的正文、结束原因与上游调用次数（空为交出已写内容、length、2 次）
+		text, finish string
+		calls        int
 	}{
 		{name: "指定账号的 429", trailer: resumeQuotaTrailer, pinned: true},
 		{name: "403", trailer: `[7,"The caller does not have permission"]`},
-		{name: "504", trailer: `[4,"Deadline expired before operation could complete."]`},
+		{name: "504", trailer: `[4,"Deadline expired before operation could complete."]`, text: "第一段，第二段，第三段。", finish: "stop", calls: 3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &longRuntimeUpstream{streams: resumeStreams(test.trailer)}
@@ -320,11 +323,15 @@ func TestResumeSwitchNotAllowed(t *testing.T) {
 			if test.pinned {
 				generate = pinnedAccountService{service, resumeTestAlice}
 			}
+			text, finish, count := "第一段，第二段，", "length", 2
+			if test.text != "" {
+				text, finish, count = test.text, test.finish, test.calls
+			}
 			code, body, entry := resumeRun(t, service, generate, resumeChatBody)
-			if code != http.StatusOK || protocolText(t, "chat", body) != "第一段，第二段，" || strings.Count(body, `"finish_reason":"length"`) != 1 {
+			if code != http.StatusOK || protocolText(t, "chat", body) != text || strings.Count(body, `"finish_reason":"`+finish+`"`) != 1 {
 				t.Fatalf("状态 %d: %s: %v", code, body, serviceLogMessages(service.requests))
 			}
-			if calls := upstream.accounts(); len(calls) != 2 || calls[1] != resumeTestAlice {
+			if calls := upstream.accounts(); len(calls) != count || slices.ContainsFunc(calls[1:], func(account string) bool { return account != resumeTestAlice }) {
 				t.Fatalf("上游调用 %v", calls)
 			}
 			if progressLogged(service, "救援换号") || strings.Contains(entry.Recovery, "switch") {
