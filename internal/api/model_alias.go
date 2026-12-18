@@ -28,6 +28,14 @@ import (
 // 目录里本身就以等级结尾的模型 ID（例如 xxx-low）不再强制 high，按 ID 里的等级设置。
 // 能输出视频的 Omni 模型另有视频后缀（-16x9、-720p、-8s、-i2v 等，见 omni_video.go），可与思考等级、-nothinking 组合，
 // 例如 gemini-omni-1.1-flash-9x16-720p-8s-low；Omni 不带等级后缀时沿用模型默认等级，不强制 high。
+// Nano Banana 3 一代图片模型（NB3 范围，见 aistudio.ImageV3Model）另有图片后缀（见 stripImageSuffix）：分辨率 -512、-1k、-2k、-4k、-8k，
+// 宽高比 -1x1、-16x9、-9x16、-21x9、-1x8 等（模型目录宽高比表的全部取值，: 写成 x），可与思考等级、-nothinking、-online、-128 组合，
+// 例如 gemini-nano-banana-3-16x9-2k-high。-4k、-16x9、-9x16 与 Omni 视频后缀同名：解析时按模型类型分开认，Omni 只认视频后缀、NB3 只认图片后缀，
+// 旧图片模型两种都不认（名称原样转发）。图片后缀只在 Gemini 原生与 OpenAI Chat 入口、名称真的带了后缀时改写请求（generateEntry.imageAlias，
+// 见 applyImageV3Alias）：不带等级后缀时不强制 high，不设 long-、full- 标记；Anthropic、Responses、Interactions 的生成请求带这类名称时
+// 与原先一样原名转发。计数、思考签名作用域与单个模型查询共用同一套解析（见 resolveRequestModel），会把这类名称解析为 NB3；
+// 带 Anthropic-Version 的单个模型查询与 Messages 一致，不认 NB3 的后缀（见 lookupPublicModelIn 的 imageV3）。
+// RequestModelBases 不剥图片后缀（与不剥 Omni 视频后缀同理：不看目录分不出来）；模型列表不展开图片后缀组合。
 //
 // 模型名前缀 long-（不分大小写）表示自动续写与流式抗截断（见 aistudio/continuation.go）：与上面的全部后缀照常组合，例如 long-gemini-4-argon、
 // long-gemini-4-argon-low、long-gemini-3.8-flash-nothinking。前缀 full-（不分大小写）表示非流抗截断：生成服务扣住整篇回复，写完（或确实救不回）
@@ -119,7 +127,8 @@ func resolveLongRequestModel(models []aistudio.Model, name string) (model aistud
 
 // RequestModelBases 返回请求模型名按 resolveRequestPrefixes 的后缀规则可能对应的目录 ID：去掉首尾空白与 models/ 的原名在前，
 // 其后依次为逐个剥离思考等级、-nothinking、-online、-128 后缀的名称，带 long-、full- 前缀时再按 cutRequestPrefixes 的先后对去掉前缀的名称
-// 做同样的剥离；去重、保持顺序。不剥 Omni 视频后缀（那套写法只对能输出视频的 Omni 模型生效，不看目录分不出来）。
+// 做同样的剥离；去重、保持顺序。不剥 Omni 视频后缀与 NB3 图片后缀（那两套写法只对能输出视频的 Omni 模型、NB3 范围的图片模型生效，不看目录
+// 分不出来；多剥会改变缺模型时读目录的频率）：NB3 只在别的号池时，带图片后缀的名称得到普通的模型不存在、没有“在其他号池”的提示。
 // 供请求号池的目录里没有这个名称时，在其他号池里按同一套写法找模型（见 app 的 otherPoolHint），只在错误路径上调用
 func RequestModelBases(name string) []string {
 	name = trimOneMillionContext(strings.TrimPrefix(strings.TrimSpace(name), "models/"))
@@ -130,7 +139,7 @@ func RequestModelBases(name string) []string {
 			if alias.base != "" && !slices.Contains(bases, alias.base) {
 				bases = append(bases, alias.base)
 			}
-			if !stripModelSuffix(&alias, false) || alias.base == "" {
+			if !stripModelSuffix(&alias, suffixText) || alias.base == "" {
 				return
 			}
 		}
@@ -197,14 +206,38 @@ var thinkingLevelSuffixes = []struct {
 }
 
 // modelAlias 表示从模型名解析出的后缀；level 为名称指定的思考等级（minimal、low、medium、high、xhigh），空串表示没有指定；
-// video 为 Omni 视频后缀指定的视频设置，没有视频后缀时为零值
+// video 为 Omni 视频后缀指定的视频设置，没有视频后缀时为零值；image 为 NB3 图片后缀指定的宽高比与分辨率（只用 AspectRatio、ImageSize），
+// 没有图片后缀时为零值；suffixed 为解析时剥离过至少一个后缀（目录 ID 本身以等级结尾、按 ID 记下的等级不算）
 type modelAlias struct {
 	base        string
 	level       string
 	hideThought bool
 	online      bool
 	video       aistudio.VideoConfig
+	image       aistudio.ImageConfig
+	suffixed    bool
 }
+
+// imageSuffixed 判断名称带了 NB3 图片后缀（只有按图片后缀解析时才有）
+func (alias modelAlias) imageSuffixed() bool {
+	return alias.image != (aistudio.ImageConfig{})
+}
+
+// hasOptions 判断名称真的带了后缀（图片分辨率或宽高比、思考等级、-nothinking、-online、-128 中的至少一项）：不带后缀的名称（含只带 long-、
+// full- 前缀）不进 NB3 的图片后缀分支，请求与原先逐字节相同（见 applyModelAlias）
+func (alias modelAlias) hasOptions() bool {
+	return alias.suffixed
+}
+
+// suffixKind 为剥离模型名后缀时认的后缀种类：文本后缀（思考等级、-nothinking、-online、-128）总是认，suffixVideo 另认 Omni 视频后缀
+// （见 stripVideoSuffix），suffixImage 另认 NB3 图片后缀（见 stripImageSuffix）
+type suffixKind int
+
+const (
+	suffixText suffixKind = iota
+	suffixVideo
+	suffixImage
+)
 
 // trailingThinkingLevel 返回名称末尾的思考等级后缀（-minimal、-low、-medium、-high、-xhigh）对应的等级，没有时返回空串
 func trailingThinkingLevel(name string) (string, string) {
@@ -224,9 +257,12 @@ type aliasVariant struct {
 }
 
 // stripModelSuffix 从 alias.base 末尾剥离一个已知后缀并记到 alias 上，没有可剥离的后缀时返回 false。
-// 思考等级后缀出现多个时以最靠后的为准（先剥离的先记）；video 为 true 时也剥离 Omni 视频后缀
-func stripModelSuffix(alias *modelAlias, video bool) bool {
-	if video && stripVideoSuffix(alias) {
+// 思考等级后缀出现多个时以最靠后的为准（先剥离的先记）；kind 为 suffixVideo 时也剥离 Omni 视频后缀，为 suffixImage 时也剥离 NB3 图片后缀
+func stripModelSuffix(alias *modelAlias, kind suffixKind) bool {
+	switch {
+	case kind == suffixVideo && stripVideoSuffix(alias):
+		return true
+	case kind == suffixImage && stripImageSuffix(alias):
 		return true
 	}
 	lower := strings.ToLower(alias.base)
@@ -256,10 +292,50 @@ func stripModelSuffix(alias *modelAlias, video bool) bool {
 	return true
 }
 
+// imageSizeSuffixes 为 NB3 图片模型名的分辨率后缀（不分大小写）与对应的分辨率
+var imageSizeSuffixes = map[string]string{"512": "512", "1k": "1K", "2k": "2K", "4k": "4K", "8k": "8K"}
+
+// stripImageSuffix 从 alias.base 末尾剥离一个 NB3 图片后缀（分辨率 -512、-1k、-2k、-4k、-8k，宽高比为模型目录宽高比表的全部取值把 : 写成 x，
+// 如 -1x1、-16x9、-9x16、-21x9、-1x8，不分大小写）并记到 alias.image；同一项出现多次时以最靠后的为准（先剥离的先记，与 stripVideoSuffix 相同）。
+// 没有可剥离的后缀时返回 false
+func stripImageSuffix(alias *modelAlias) bool {
+	index := strings.LastIndex(alias.base, "-")
+	if index <= 0 {
+		return false
+	}
+	token := strings.ToLower(alias.base[index+1:])
+	image := &alias.image
+	if size := imageSizeSuffixes[token]; size != "" {
+		if image.ImageSize == "" {
+			image.ImageSize = size
+		}
+	} else if ratio := imageAspectSuffix(token); ratio != "" {
+		if image.AspectRatio == "" {
+			image.AspectRatio = ratio
+		}
+	} else {
+		return false
+	}
+	alias.base = alias.base[:index]
+	return true
+}
+
+// imageAspectSuffix 把 16x9 形式的宽高比后缀（已转小写）换成 16:9；不是模型目录宽高比表里的取值时返回空串
+func imageAspectSuffix(token string) string {
+	width, height, ok := strings.Cut(token, "x")
+	if !ok || width == "" || height == "" {
+		return ""
+	}
+	if ratio := width + ":" + height; aistudio.CatalogAspectRatio(ratio) {
+		return ratio
+	}
+	return ""
+}
+
 // parseModelAlias 从名称末尾依次剥离全部已知后缀
 func parseModelAlias(name string) modelAlias {
 	alias := modelAlias{base: strings.TrimSpace(name)}
-	for stripModelSuffix(&alias, false) {
+	for stripModelSuffix(&alias, suffixText) {
 	}
 	return alias
 }
@@ -268,32 +344,39 @@ func parseModelAlias(name string) modelAlias {
 // 剥到第一个目录里有的名称为止（目录 ID 本身以 -low、-online 之类结尾时不会被多剥一层）。
 // 目录 ID 以思考等级结尾（例如 xxx-low）且后缀没有另外指定等级时按 ID 里的等级设置，不强制 high
 func resolveModelAlias(models []aistudio.Model, name string) (aistudio.Model, modelAlias, bool) {
-	return resolveModelAliasWith(models, name, false)
+	return resolveModelAliasWith(models, name, suffixText)
 }
 
 // resolveRequestModel 解析请求里的模型名：先按原有后缀解析（与原先完全相同）；解析不到时再连同 Omni 视频后缀解析，
-// 结果只接受能输出视频的 Omni 模型，其他模型名带 -720p、-8s 之类的字样时与原先一样保持原名（由上游返回原有错误）
+// 结果只接受能输出视频的 Omni 模型，其他模型名带 -720p、-8s 之类的字样时与原先一样保持原名（由上游返回原有错误）；还解析不到时再连同
+// NB3 图片后缀解析，结果只接受 NB3 范围的图片模型（aistudio.ImageV3Model），旧图片模型等带 -4k、-16x9 之类的字样时同样保持原名。
+// 同一个名称不会两边都认：Omni 带 -4k 在视频一步就接受，NB3 带 -4k 视频一步不接受、到图片一步才接受。按图片后缀解析出的 alias.image 不为零值
+// （imageSuffixed），只有 Gemini 原生与 OpenAI Chat 入口据此改写请求（见 applyModelAlias）
 func resolveRequestModel(models []aistudio.Model, name string) (aistudio.Model, modelAlias, bool) {
 	if model, alias, ok := resolveModelAlias(models, name); ok {
 		return model, alias, true
 	}
-	model, alias, ok := resolveModelAliasWith(models, name, true)
-	if !ok || !aistudio.OmniVideoModel(model) {
-		return aistudio.Model{}, alias, false
+	model, alias, ok := resolveModelAliasWith(models, name, suffixVideo)
+	if ok && aistudio.OmniVideoModel(model) {
+		return model, alias, true
 	}
-	return model, alias, true
+	if model, imageAlias, ok := resolveModelAliasWith(models, name, suffixImage); ok && aistudio.ImageV3Model(model) {
+		return model, imageAlias, true
+	}
+	return aistudio.Model{}, alias, false
 }
 
-// resolveModelAliasWith 与 resolveModelAlias 相同，video 为 true 时剥离后缀也包括 Omni 视频后缀，并且没有同名的目录 ID 时
-// 也按能输出视频的 Omni 模型的目录别名（capability_options.aliases，如 veo-3.1-fast-generate-preview）查找，alias.base 为该别名
-func resolveModelAliasWith(models []aistudio.Model, name string, video bool) (aistudio.Model, modelAlias, bool) {
+// resolveModelAliasWith 与 resolveModelAlias 相同，kind 为 suffixVideo 时剥离后缀也包括 Omni 视频后缀，并且没有同名的目录 ID 时
+// 也按能输出视频的 Omni 模型的目录别名（capability_options.aliases，如 veo-3.1-fast-generate-preview）查找，alias.base 为该别名；
+// kind 为 suffixImage 时剥离后缀也包括 NB3 图片后缀（只按目录 ID 查找）
+func resolveModelAliasWith(models []aistudio.Model, name string, kind suffixKind) (aistudio.Model, modelAlias, bool) {
 	byID := func(id string) (aistudio.Model, bool) {
 		for _, model := range models {
 			if model.ID == id {
 				return model, true
 			}
 		}
-		if video {
+		if kind == suffixVideo {
 			for _, model := range models {
 				if aistudio.OmniVideoModel(model) && slices.Contains(model.CapabilityOptions["aliases"], id) {
 					return model, true
@@ -315,9 +398,10 @@ func resolveModelAliasWith(models []aistudio.Model, name string, video bool) (ai
 			}
 			return model, alias, true
 		}
-		if !stripModelSuffix(&alias, video) || alias.base == "" {
+		if !stripModelSuffix(&alias, kind) || alias.base == "" {
 			return aistudio.Model{}, alias, false
 		}
+		alias.suffixed = true
 	}
 }
 
@@ -608,9 +692,10 @@ func (s *server) refreshAliasCatalogAsync(cache *aliasCatalogCache, scope aistud
 }
 
 // applyModelAlias 解析模型后缀并改写请求：换成目录模型名，按后缀设置思考强度与联网搜索；能输出视频的 Omni 模型另按视频后缀与
-// 模型目录整理视频设置（见 applyOmniVideoAlias），视频设置不成立时返回参数错误。
+// 模型目录整理视频设置（见 applyOmniVideoAlias），视频设置不成立时返回参数错误；entry.imageAlias 为真（Gemini 原生与 OpenAI Chat）时
+// NB3 范围的图片模型名真的带了后缀才按后缀改写（见 applyImageV3Alias），不带后缀时与原先相同。
 // 返回是否需要隐藏思维链。未知模型保持原样，由上游返回原有错误。
-func (s *server) applyModelAlias(ctx context.Context, request *aistudio.GenerateRequest) (bool, error) {
+func (s *server) applyModelAlias(ctx context.Context, request *aistudio.GenerateRequest, entry generateEntry) (bool, error) {
 	// 末尾的 [1m] 不论目录取不取得到、是不是文本对话模型都先去掉：生成服务的改用其他模型、权益规则、选号与请求日志都按去掉后的名称
 	if trimmed := trimOneMillionContext(request.Model); trimmed != request.Model {
 		request.InfoNotes = append(request.InfoNotes, fmt.Sprintf("模型名 %s 末尾的 [1m]（Claude Code 1M 上下文模式的标记）已去掉，按 %s 处理",
@@ -622,7 +707,9 @@ func (s *server) applyModelAlias(ctx context.Context, request *aistudio.Generate
 		return false, nil
 	}
 	model, alias, rest, long, full, ok := resolveRequestPrefixes(models, request.Model)
-	if !ok {
+	// 只按 NB3 图片后缀才解析得到的名称（gemini-nano-banana-3-4k 等）在不认图片后缀的入口（Anthropic、Responses、Interactions）与原先一样
+	// 当作解析不到：名称原样转发，long-、full- 前缀也不去掉
+	if !ok || alias.imageSuffixed() && !entry.imageAlias {
 		return false, nil
 	}
 	if long || full {
@@ -636,6 +723,9 @@ func (s *server) applyModelAlias(ctx context.Context, request *aistudio.Generate
 	}
 	if aistudio.OmniVideoModel(model) {
 		return applyOmniVideoAlias(request, model, alias)
+	}
+	if entry.imageAlias && aistudio.ImageV3Model(model) && alias.hasOptions() {
+		return applyImageV3Alias(request, model, alias), nil
 	}
 	if !isTextChatModel(model) {
 		return false, nil
@@ -653,6 +743,66 @@ func (s *server) applyModelAlias(ctx context.Context, request *aistudio.Generate
 	}
 	request.Alias = plan
 	return alias.hideThought && modelThinks(model), nil
+}
+
+// imageThinkingSuffixIgnoredNote 为 NB3 图片模型名带思考等级后缀、模型目录却没有思考等级与思考预算时写进请求日志的说明
+func imageThinkingSuffixIgnoredNote(modelID string, level string) string {
+	return fmt.Sprintf("模型名后缀指定的思考等级 %s 对 %s 不生效：模型目录没有思考等级与思考预算，已忽略后缀", level, modelID)
+}
+
+// imageOnlineIgnoredNote 为 NB3 图片模型名带 -online、模型目录却没有列出联网能力时写进请求日志的说明
+func imageOnlineIgnoredNote(modelID string) string {
+	return fmt.Sprintf("模型目录没有给 %s 列出联网能力（能力码 12），-online 已忽略", modelID)
+}
+
+// applyImageV3Alias 按名称后缀改写 NB3 范围图片模型的请求（只在 Gemini 原生与 OpenAI Chat 入口、名称真的带了后缀时调用，见 applyModelAlias）：
+//   - 换成目录模型名（响应里的模型名随之去掉后缀）；
+//   - 思考等级只在名称带等级后缀（含 -128）时设置，优先于客户端的思考参数（编码时按模型支持的等级就近换算，只支持预算的换算为预算），
+//     不像文本模型那样不带后缀时强制 high；模型目录没有思考等级与思考预算时不改思考参数，写一行说明；
+//   - 图片后缀的宽高比与分辨率覆盖请求里的（复制或新建 Config.ImageConfig；OpenAI Chat 的 image_config 之后也不覆盖它们，见 applyChatImageConfig）；
+//   - -online：模型目录列出联网能力（google_search）且客户端没有 tool_choice=none 时与文本模型一样追加 google_search，目录没有列出时写一行说明；
+//   - -nothinking 与文本模型相同（模型会思考时隐藏思维链）。
+//
+// request.Alias 照文本模型记下客户端原来的思考参数与名称里的选项，另记图片后缀；long-、full- 前缀对图片模型不适用（applyModelAlias 已写说明），
+// Long、Full 不设：请求形态标志不带 long、full，也不取抗截断设置。返回是否需要隐藏思维链
+func applyImageV3Alias(request *aistudio.GenerateRequest, model aistudio.Model, alias modelAlias) bool {
+	request.Model = model.ID
+	plan := &aistudio.RequestAlias{
+		ReasoningEffort: request.Config.ReasoningEffort, ThinkingBudget: cloneInt64(request.Config.ThinkingBudget),
+		Level: alias.level, Online: alias.online,
+		ImageAspectRatio: alias.image.AspectRatio, ImageSize: alias.image.ImageSize,
+	}
+	switch {
+	case alias.level == "":
+	case !thinkingControllable(model):
+		request.Notes = append(request.Notes, imageThinkingSuffixIgnoredNote(model.ID, alias.level))
+	default:
+		applyThinkingAlias(&request.Config, model, alias.level)
+	}
+	if alias.imageSuffixed() {
+		// 先复制再改：不动协议层其他地方可能还持有的图片设置
+		var image aistudio.ImageConfig
+		if request.Config.ImageConfig != nil {
+			image = *request.Config.ImageConfig
+		}
+		if alias.image.AspectRatio != "" {
+			image.AspectRatio = alias.image.AspectRatio
+		}
+		if alias.image.ImageSize != "" {
+			image.ImageSize = alias.image.ImageSize
+		}
+		request.Config.ImageConfig = &image
+	}
+	switch {
+	case !alias.online:
+	case !model.Capabilities["google_search"]:
+		request.Notes = append(request.Notes, imageOnlineIgnoredNote(model.ID))
+	case request.Tools.ToolConfig.Mode != "none":
+		plan.OnlineAppended = !slices.Contains(request.Tools.Google, "google_search")
+		request.Tools.Google = appendUnique(request.Tools.Google, "google_search")
+	}
+	request.Alias = plan
+	return alias.hideThought && modelThinks(model)
 }
 
 // cloneInt64 复制一个可空整数
@@ -725,7 +875,8 @@ func responseModel(request aistudio.GenerateRequest) string {
 	return strings.TrimSpace(request.Model)
 }
 
-// resolveModelName 把带后缀的名称换成目录模型名，供计数等只需要模型名的接口使用
+// resolveModelName 把带后缀的名称换成目录模型名，供计数等只需要模型名的接口使用（NB3 的图片后缀同样解析，Gemini countTokens 与生成按同一个
+// 模型；Anthropic count_tokens 与思考签名作用域共用这里，同样解析为 NB3，只影响计数与作用域用的模型名）
 func (s *server) resolveModelName(ctx context.Context, name string) string {
 	// 末尾的 [1m] 在目录取不到时也去掉，与生成请求（见 applyModelAlias）按同一个模型
 	name = trimOneMillionContext(name)
@@ -807,13 +958,15 @@ func expandAliases(models []aistudio.Model, prefixed bool) []aistudio.Model {
 }
 
 // lookupPublicModel 按单模型查询的名称查找模型：先匹配列表中的正式 ID 与后缀别名，再匹配目录别名，
-// 最后解析列表里没有展开的后缀组合（如 -nothinking-online）。目录别名返回对应的正式模型，后缀组合返回请求的名称
+// 最后解析列表里没有展开的后缀组合（如 -nothinking-online；文本对话模型、能输出视频的 Omni 与 NB3 范围的图片模型，NB3 含图片后缀，
+// 与 Gemini、Chat 生成请求的解析一致）。目录别名返回对应的正式模型，后缀组合返回请求的名称
 func lookupPublicModel(models []aistudio.Model, name string) (aistudio.Model, bool) {
-	return lookupPublicModelIn(models, name, true)
+	return lookupPublicModelIn(models, name, true, true)
 }
 
-// lookupPublicModelIn 为 lookupPublicModel 的实现：prefixed 为假时列表里的 long-<模型>、full-<模型> 不算（见 expandAliases）
-func lookupPublicModelIn(models []aistudio.Model, name string, prefixed bool) (aistudio.Model, bool) {
+// lookupPublicModelIn 为 lookupPublicModel 的实现：prefixed 为假时列表里的 long-<模型>、full-<模型> 不算（见 expandAliases）；
+// imageV3 为假时后缀组合不认 NB3 范围的图片模型（带 Anthropic-Version 的单模型查询：Messages 不认 NB3 的后缀，查询与改动前一样查不到）
+func lookupPublicModelIn(models []aistudio.Model, name string, prefixed, imageV3 bool) (aistudio.Model, bool) {
 	for _, model := range expandAliases(models, prefixed) {
 		if model.ID == name {
 			return model, true
@@ -826,7 +979,8 @@ func lookupPublicModelIn(models []aistudio.Model, name string, prefixed bool) (a
 			}
 		}
 	}
-	if model, alias, ok := resolveRequestModel(models, name); ok && alias.base != name && (isTextChatModel(model) || aistudio.OmniVideoModel(model)) {
+	if model, alias, ok := resolveRequestModel(models, name); ok && alias.base != name &&
+		(isTextChatModel(model) || aistudio.OmniVideoModel(model) || imageV3 && aistudio.ImageV3Model(model)) {
 		model.ID = name
 		return model, true
 	}
@@ -835,13 +989,14 @@ func lookupPublicModelIn(models []aistudio.Model, name string, prefixed bool) (a
 
 // lookupLongPublicModel 与 lookupPublicModel 相同，另识别 long-、full- 前缀（与生成请求的解析一致，见 cutRequestPrefixes）：整个名称查不到时
 // 按先后去掉前缀再查（去掉前缀之后不再按列表里的 long-<模型>、full-<模型> 查：每种前缀最多去一次，long-long-x、full-full-x 与生成请求一样
-// 查不到），查到的模型以请求的名称返回（列表只列出 long-<模型>、full-<模型>，前缀与后缀的组合、两个前缀叠加的写法在这里查到）
-func lookupLongPublicModel(models []aistudio.Model, name string) (aistudio.Model, bool) {
-	if model, ok := lookupPublicModel(models, name); ok {
+// 查不到），查到的模型以请求的名称返回（列表只列出 long-<模型>、full-<模型>，前缀与后缀的组合、两个前缀叠加的写法在这里查到）。
+// imageV3 见 lookupPublicModelIn：Gemini 原生与 OpenAI 格式的查询为真，带 Anthropic-Version 的为假
+func lookupLongPublicModel(models []aistudio.Model, name string, imageV3 bool) (aistudio.Model, bool) {
+	if model, ok := lookupPublicModelIn(models, name, true, imageV3); ok {
 		return model, true
 	}
 	for _, candidate := range cutRequestPrefixes(name) {
-		if model, ok := lookupPublicModelIn(models, candidate.name, false); ok {
+		if model, ok := lookupPublicModelIn(models, candidate.name, false, imageV3); ok {
 			model.ID = name
 			return model, true
 		}

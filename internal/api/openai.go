@@ -117,7 +117,8 @@ func (s *server) handleOpenAIModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	modelID := strings.TrimPrefix(r.PathValue("model"), "models/")
-	model, ok := lookupLongPublicModel(models, modelID)
+	// NB3 的图片后缀组合只在 OpenAI 格式下认：带 Anthropic-Version 时与 Messages 一样不认（查不到，与改动前相同）
+	model, ok := lookupLongPublicModel(models, modelID, !anthropic)
 	switch {
 	case !ok && anthropic:
 		writeAnthropicError(w, http.StatusNotFound, "not_found_error", "model: "+modelID)
@@ -187,7 +188,8 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	s.restoreMediaLinks(r.Context(), &generateRequest)
 	// 模型历史里的 SVG 改为源码文字（见 svg_history.go）：在恢复媒体链接之后（从链接恢复出的也算）、整理分轮之前
 	convertSVGHistory(&generateRequest)
-	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest)
+	// 模型名的 NB3 图片后缀（-4k、-16x9 等）只在 Gemini 原生与 OpenAI Chat 入口改写请求（见 applyModelAlias）
+	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest, generateEntry{imageAlias: true})
 	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return

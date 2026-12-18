@@ -52,7 +52,7 @@ func TestOneMillionContextModelResolution(t *testing.T) {
 	}) {
 		t.Fatalf("RequestModelBases = %v，期望含 gemini-4-argon、不含 [1m]", bases)
 	}
-	if model, ok := lookupLongPublicModel(models, "gemini-4-argon-low[1m]"); !ok || model.ID != "gemini-4-argon-low[1m]" {
+	if model, ok := lookupLongPublicModel(models, "gemini-4-argon-low[1m]", true); !ok || model.ID != "gemini-4-argon-low[1m]" {
 		t.Fatalf("单模型查询 = %+v %v，期望按请求的名称查到", model, ok)
 	}
 }

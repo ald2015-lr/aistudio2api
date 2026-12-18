@@ -365,8 +365,8 @@ type GenerateRequest struct {
 	// AntiTruncation 为抗截断参数（long-、full- 请求由生成服务按 ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP 在请求开始时填写，见 app/long_output.go 的
 	// prepareAntiTruncation）；为 nil 时按默认值（每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容、full- 用工具包裹），不参与编码
 	AntiTruncation *AntiTruncationOptions `json:"-"`
-	// Alias 为协议层按模型名整理之前的客户端设置与名称里的选项（只在文本对话模型上设置，见 RequestAlias）：额度用完改用其他模型时
-	// 按目标模型重新整理（MODEL_FALLBACKS，见 app/model_fallback.go），不参与编码
+	// Alias 为协议层按模型名整理之前的客户端设置与名称里的选项（只在文本对话模型，以及 Gemini 原生、OpenAI Chat 入口带后缀的 NB3 范围
+	// 图片模型上设置，见 RequestAlias）：额度用完改用其他模型时按目标模型重新整理（MODEL_FALLBACKS，见 app/model_fallback.go），不参与编码
 	Alias *RequestAlias `json:"-"`
 	// KeepAbnormalFinish 为按官方形状输出的 Gemini 原生接口：异常结束且没有输出时仍以该结束原因结束，不按 ABNORMAL_FINISH_ERROR
 	// 改成错误（见 abnormal_finish.go），不参与编码

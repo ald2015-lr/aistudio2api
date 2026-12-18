@@ -418,6 +418,8 @@ func chatImageOutputFormat(fields chatImageConfig) (outputImageFormat, error) {
 //   - NB3 范围：原文须是对象，宽高比与分辨率须是字符串，背景与任务的取值同 Gemini，输出格式见 chatImageOutputFormat，写错返回英文参数错误
 //     （调用方按 400 返回，文案不回显客户端的值）；image_size 为 auto 时原样交给编码层并标上 ChatSizeAuto（所选账户不在 NB3 范围时不发送）。
 //
+// 模型名带了 NB3 图片后缀（request.Alias 的 ImageAspectRatio、ImageSize，见 applyImageV3Alias）时后缀优先：image_config 的宽高比、分辨率照常校验，
+// 但不覆盖后缀给的那一项（与 Omni 视频后缀优先于 video_config 相同）。
 // 取到的值都为空时不建图片设置（NB3 由编码层补默认分辨率）；写进的图片设置标上 FromChat（发送前清空后整个去掉）。返回要在本机转换的输出格式
 // （只对 NB3 范围，没要求或不转换时为 nil，见 imageOutputDecision）
 func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.GenerateRequest, raw json.RawMessage) (*outputImageFormat, error) {
@@ -477,6 +479,15 @@ func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.Gen
 			request.Notes = append(request.Notes, imageOutputIgnoredNote(model.ID))
 		}
 	}
+	// 模型名的图片后缀优先：后缀给了的那一项不取 image_config 的（后缀只对 NB3 范围，见 applyImageV3Alias）
+	if alias := request.Alias; alias != nil {
+		if alias.ImageAspectRatio != "" {
+			aspect = ""
+		}
+		if alias.ImageSize != "" {
+			size = ""
+		}
+	}
 	if aspect != "" || size != "" || background != "" || task != "" {
 		// 先复制再改（Chat 的 generationConfig 不建图片设置，这里通常是新建）
 		var image aistudio.ImageConfig
@@ -505,7 +516,9 @@ func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.Gen
 // requestCatalogModel 按合并目录（别名目录，见 aliasCatalogFor）解析请求模型，long-、full- 前缀与后缀写法同 resolveRequestPrefixes；
 // 解析不到时再按目录别名（capability_options.aliases，见 catalogAliasModel）查：NB3 若有不含原名的目录别名，客户端用别名请求时生成服务按
 // 别名换成正式 ID（aistudio.AccountPool.CanonicalModelIDIn）照常按 NB3 生成，这里也要认出来，背景与任务才生效、写错才报错。
-// 目录取不到或都查不到时 ok 为假（按“不在 NB3 范围”处理）。aliasCatalogFor 在 applyModelAlias 里刚调过，这里命中同一份快照
+// 目录取不到或都查不到时 ok 为假（按“不在 NB3 范围”处理）。aliasCatalogFor 在 applyModelAlias 里刚调过，这里命中同一份快照。
+// 调用方只有 Gemini 原生与 OpenAI Chat 入口，NB3 带图片后缀的名称在这两个入口按 NB3 生成，这里同样认出（不像 media.go、anthropic.go 那样排除
+// alias.imageSuffixed()），参考图角色、背景与任务才与生成一致
 func (s *server) requestCatalogModel(ctx context.Context, name string) (aistudio.Model, bool) {
 	models, err := s.aliasCatalogFor(ctx, name)
 	if err != nil {

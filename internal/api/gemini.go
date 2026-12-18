@@ -400,7 +400,7 @@ func (s *server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if model, ok := lookupLongPublicModel(models, modelID); ok {
+	if model, ok := lookupLongPublicModel(models, modelID, true); ok {
 		writeJSON(w, http.StatusOK, geminiModelObject(model))
 		return
 	}
@@ -1234,7 +1234,8 @@ func (s *server) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, request aistudio.GenerateRequest, imageOptions imageRequestOptions, stream bool) {
-	hideThought, err := s.prepareGenerate(r.Context(), &request)
+	// 模型名的 NB3 图片后缀（-4k、-16x9 等）只在 Gemini 原生与 OpenAI Chat 入口改写请求（见 applyModelAlias）
+	hideThought, err := s.prepareGenerate(r.Context(), &request, generateEntry{imageAlias: true})
 	if err != nil {
 		writeGeminiInvalid(w, err)
 		return

@@ -117,13 +117,13 @@ func TestApplyModelAliasLongOutput(t *testing.T) {
 		"gemini-2.5-pro-medium", "vendor-model-low", "plain-chat", "gemini-3.8-flash-high-nothinking",
 	} {
 		plain := base(name)
-		plainHide, err := s.applyModelAlias(context.Background(), &plain)
+		plainHide, err := s.applyModelAlias(context.Background(), &plain, generateEntry{})
 		if err != nil || plain.LongOutput {
 			t.Fatalf("%s: 不带 long- 不应续写: %+v %v", name, plain, err)
 		}
 		for _, prefix := range []string{"long-", "LONG-", "Long-"} {
 			long := base(prefix + name)
-			longHide, err := s.applyModelAlias(context.Background(), &long)
+			longHide, err := s.applyModelAlias(context.Background(), &long, generateEntry{})
 			if err != nil || !long.LongOutput || longHide != plainHide {
 				t.Fatalf("%s%s: 应开启续写: %+v hide=%v %v", prefix, name, long, longHide, err)
 			}
@@ -142,7 +142,7 @@ func TestApplyModelAliasLongOutput(t *testing.T) {
 	}
 	for _, name := range []string{"long-image-model", "long-build-only-chat", "long-gemini-omni-1.1-flash"} {
 		request := base(name)
-		if _, err := s.applyModelAlias(context.Background(), &request); err != nil {
+		if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		want := strings.TrimPrefix(name, "long-")
@@ -152,7 +152,7 @@ func TestApplyModelAliasLongOutput(t *testing.T) {
 	}
 	for _, name := range []string{"long-unknown-model", "long-context-model"} {
 		request := base(name)
-		if _, err := s.applyModelAlias(context.Background(), &request); err != nil {
+		if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		if request.LongOutput || request.Model != name {

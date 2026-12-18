@@ -27,7 +27,7 @@ func TestApplyModelAliasFullOutput(t *testing.T) {
 	}
 	for _, name := range []string{"gemini-4-argon-low", "gemini-3.8-flash-nothinking-online", "plain-chat"} {
 		plain := base(name)
-		plainHide, _ := s.applyModelAlias(context.Background(), &plain)
+		plainHide, _ := s.applyModelAlias(context.Background(), &plain, generateEntry{})
 		for _, test := range []struct {
 			prefix     string
 			long, full bool
@@ -36,7 +36,7 @@ func TestApplyModelAliasFullOutput(t *testing.T) {
 			{prefix: "long-full-", long: true, full: true}, {prefix: "Full-Long-", long: true, full: true},
 		} {
 			request := base(test.prefix + name)
-			hide, err := s.applyModelAlias(context.Background(), &request)
+			hide, err := s.applyModelAlias(context.Background(), &request, generateEntry{})
 			if err != nil || request.LongOutput != test.long || !request.FullOutput || hide != plainHide || request.Alias == nil ||
 				request.Alias.Long != test.long || !request.Alias.Full {
 				t.Fatalf("%s%s: long=%v full=%v alias=%+v err=%v", test.prefix, name, request.LongOutput, request.FullOutput, request.Alias, err)
@@ -54,7 +54,7 @@ func TestApplyModelAliasFullOutput(t *testing.T) {
 		{name: "long-full-gemini-omni-1.1-flash", label: "long- 与 full-"},
 	} {
 		request := base(test.name)
-		if _, err := s.applyModelAlias(context.Background(), &request); err != nil {
+		if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		want := "模型名带 " + test.label + " 前缀，但 "
@@ -65,7 +65,7 @@ func TestApplyModelAliasFullOutput(t *testing.T) {
 	}
 	for _, name := range []string{"full-unknown-model", "full-full-gemini-4-argon"} {
 		request := base(name)
-		if _, err := s.applyModelAlias(context.Background(), &request); err != nil {
+		if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		if request.FullOutput || request.LongOutput || request.Model != name {
@@ -73,7 +73,7 @@ func TestApplyModelAliasFullOutput(t *testing.T) {
 		}
 	}
 	request := base("full-long-context-model")
-	if _, err := s.applyModelAlias(context.Background(), &request); err != nil || request.Model != "long-context-model" || !request.FullOutput || request.LongOutput {
+	if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil || request.Model != "long-context-model" || !request.FullOutput || request.LongOutput {
 		t.Fatalf("full-long-context-model 应解析为目录 ID long-context-model、只带 full: %+v %v", request, err)
 	}
 	if got := s.resolveModelName(context.Background(), "full-long-gemini-4-argon-low"); got != "gemini-4-argon" {
@@ -117,7 +117,7 @@ func TestRetargetFullOutput(t *testing.T) {
 	s := &server{service: modelListService{models: models}}
 	unfit := aistudio.GenerateRequest{Model: "full-build-only-chat", Stream: true,
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}}}
-	if _, err := s.applyModelAlias(context.Background(), &unfit); err != nil {
+	if _, err := s.applyModelAlias(context.Background(), &unfit, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	streamFullOutputAsLong(&unfit)
