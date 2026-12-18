@@ -98,6 +98,13 @@ type planState struct {
 	wakeAt int64
 	// guards 为上游异常保险按模型的状态
 	guards map[string]*planGuard
+	// runtimeSeq 在任一账户的运行态变化时加一（syncAccountRuntimeLocked）；classView、catalogMemo 为按版本缓存的管理页分类汇总与目录计数
+	// （见 plan_status.go）
+	runtimeSeq  uint64
+	classView   *planClassView
+	catalogMemo *planCatalogMemo
+	// statusEpoch 为缓存的状态列表按哪一份汇总算（见 planStatusCacheCheckLocked）
+	statusEpoch uint64
 }
 
 // planGuardLearn 为保险统计窗口里的一次新学到
@@ -965,10 +972,10 @@ func (p *AccountPool) BenefitTiers(accountIDs []string) map[string]BenefitTier {
 	return tiers
 }
 
-// planRestrictedLocked 返回权益 tier（只算 Pro、Ultra）的渠道受限模型：至少 planRestrictedMinAccounts 个同权益的号有这个模型的记录；
+// planRestrictedLocked 返回权益 tier（只算 Pro、Ultra）的渠道受限模型与它的起点：至少 planRestrictedMinAccounts 个同权益的号有这个模型的记录；
 // 同权益里有号在起点以后成功过、它自己没有这个模型的记录；权益规则与目录的访问方式允许这个权益（Pro 不收 ULTRA_ONLY_MODELS 里的模型）。
-// Free、Plus 的记录只挡它自己那一格，不参与。调用方持有 p.mu
-func (p *AccountPool) planRestrictedLocked(tier BenefitTier) map[string]bool {
+// Free、Plus 的记录只挡它自己那一格，不参与。管理页分类按版本缓存它（见 plan_status.go 的 planClassViewLocked）。调用方持有 p.mu
+func (p *AccountPool) planRestrictedLocked(tier BenefitTier) map[string]time.Time {
 	if tier != BenefitTierPro && tier != BenefitTierUltra {
 		return nil
 	}
@@ -987,7 +994,7 @@ func (p *AccountPool) planRestrictedLocked(tier BenefitTier) map[string]bool {
 			firsts[modelID] = append(firsts[modelID], planFirstDenied(account.runtime.PlanLimits, modelID))
 		}
 	}
-	restricted := make(map[string]bool)
+	restricted := make(map[string]time.Time)
 	for modelID, times := range firsts {
 		if len(times) < planRestrictedMinAccounts {
 			continue
@@ -1006,7 +1013,7 @@ func (p *AccountPool) planRestrictedLocked(tier BenefitTier) map[string]bool {
 				continue
 			}
 			if planSucceededSince(account.runtime.ModelAccess, modelID, origin) {
-				restricted[modelID] = true
+				restricted[modelID] = origin
 				break
 			}
 		}
@@ -1020,7 +1027,7 @@ func (p *AccountPool) PlanRestrictedModels(tier BenefitTier) []string {
 		return nil
 	}
 	p.mu.Lock()
-	restricted := p.planRestrictedLocked(tier)
+	restricted := p.planClassViewLocked().restrictedOf(tier)
 	p.mu.Unlock()
 	models := make([]string, 0, len(restricted))
 	for modelID := range restricted {
@@ -1030,7 +1037,8 @@ func (p *AccountPool) PlanRestrictedModels(tier BenefitTier) []string {
 	return models
 }
 
-// PlanTrialMeasured 返回账户是否认定为试用档（已实测）：Pro 或 Ultra，在同权益的某个渠道受限模型上有长记录（含待复查的）
+// PlanTrialMeasured 返回账户是否认定为试用档（已实测）：Pro 或 Ultra，在同权益的某个渠道受限模型上有长记录（含待复查的）。与管理页的
+// 分类、权益筛选与页头计数同一个判断（planClassLocked）
 func (p *AccountPool) PlanTrialMeasured(accountID string) bool {
 	if p == nil {
 		return false
@@ -1038,14 +1046,9 @@ func (p *AccountPool) PlanTrialMeasured(accountID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	account := p.byID[strings.TrimSpace(accountID)]
-	if account == nil || len(account.runtime.PlanLimits) == 0 {
+	if account == nil {
 		return false
 	}
-	restricted := p.planRestrictedLocked(account.BenefitTier)
-	for key, limit := range account.runtime.PlanLimits {
-		if !limit.Short && restricted[cooldownModelID(key)] {
-			return true
-		}
-	}
-	return false
+	class, _ := p.planClassLocked(account, p.planClassViewLocked())
+	return class == PlanClassTrial
 }

@@ -63,7 +63,8 @@ func (service *trackedService) applyPlanLimited(
 }
 
 // learnPlanLimit 按租约写一次试用档记录并写日志（TRIAL_PLAN_MODE=off 时同样调用：记录照记、不挡）：写入时一行 WARN“账号订阅不含此模型”，
-// 迟到的 403（租约取得之后目录或权益变了、清除过）一行 INFO；上游异常保险触发时另写一行 WARN（只写计数与模型）
+// 迟到的 403（租约取得之后目录或权益变了、清除过）一行 INFO；上游异常保险触发时另写一行 WARN（只写计数与模型）。写入时排一次模型目录推送
+// （见 TestPlanLearnPublishesModels）
 func (service *trackedService) learnPlanLimit(
 	lease *aistudio.AccountLease, accountID string, accountLabel string, modelID string,
 ) (aistudio.PlanLearn, error) {
@@ -105,6 +106,8 @@ func (service *trackedService) learnPlanLimit(
 			guard.Model, guard.Accounts, guard.Succeeded, kind, guard.Reverted, guard.Until.Format(time.RFC3339),
 		))
 	}
+	// 模型页的“试用档实测不可用”“可接 / 试用档不派”只随模型目录推送更新：写了记录就排一次合并推送（只推给管理页，不发出站请求）
+	service.publishModelAccess()
 	return learned, nil
 }
 

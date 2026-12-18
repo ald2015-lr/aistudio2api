@@ -2005,6 +2005,7 @@ onUnmounted(() => {
           :proxy-pool="status?.proxy_pool ?? null"
           :cooldowns="cooldowns"
           :auth-records="status?.auth_records ?? null"
+          :trial-plan="status?.trial_plan ?? null"
           @refresh="loadAccountData"
           @notice="showNotice"
         />
@@ -2013,6 +2014,7 @@ onUnmounted(() => {
           :models="models"
           :loading="loading.models"
           :error="errors.models"
+          :trial-plan="status?.trial_plan ?? null"
         />
         <RequestsPanel
           v-else-if="currentTab === 'requests'"

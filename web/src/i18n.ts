@@ -655,7 +655,7 @@ const zhCN = {
   'accounts.filterAll': '全部',
   'accounts.filterProblem': '出问题（403）',
   'accounts.problemHelp':
-    '只汇总返回 403 无权限的账户（如需要验证账号），每个账户写明原因；需要登录、组织已停用、不可用的账户各有单独的状态筛选，即使有 403 记录也不计入这里（重新登录或更新认证文件后 403 记录一并清除，上方 403 列表照常列出其中的普通 403）。403 的每个模型带最近一次的时间与次数，只涉及一个模型的归为“403 单个模型无权限”；需要验证账号只在一个模型上的归为“403 单个模型需要验证”（只暂停那个模型），2 个及以上模型或整户暂停仍生效的归为“403 需要验证账号”；不是账户级、超过 {hours} 小时没有再出现、账户也不在 403 冷却里的 403 记录视为陈旧，不计入（上方 403 列表里灰显，可逐行清除）',
+    '只汇总返回 403 无权限的账户（如需要验证账号），每个账户写明原因；需要登录、组织已停用、不可用的账户各有单独的状态筛选，即使有 403 记录也不计入这里（重新登录或更新认证文件后 403 记录一并清除，上方 403 列表照常列出其中的普通 403）。403 的每个模型带最近一次的时间与次数，只涉及一个模型的归为“403 单个模型无权限”；需要验证账号只在一个模型上的归为“403 单个模型需要验证”（只暂停那个模型），2 个及以上模型或整户暂停仍生效的归为“403 需要验证账号”；不是账户级、超过 {hours} 小时没有再出现、账户也不在 403 冷却里的 403 记录视为陈旧，不计入（上方 403 列表里灰显，可逐行清除）。原文是“订阅不含此模型”、这个号在这个模型上有试用档记录的 403 也不计入（用权益筛选的“试用档”或页头计数查看）',
   'accounts.problemCount': '{count} 个返回 403 的账户',
   'accounts.problemCopyWithReason': '复制邮箱与原因',
   'accounts.problemCopied': '已复制 {count} 个账户',
@@ -818,9 +818,11 @@ const zhCN = {
   'accounts.copiedEmails': '已复制 {count} 个邮箱',
   'accounts.permissionDeniedTitle': '403 无权限账户',
   'accounts.permissionDeniedHint': '（多半未同意 Google 政策，重新获取认证文件后上传即可）',
+  'accounts.permissionDeniedHintPlan':
+    '（多半未同意 Google 政策，重新获取认证文件后上传即可；标“订阅不含此模型”的行除外：那是订阅不含这个模型，重新上传只去掉这一行、不清试用档记录，见标题说明）',
   'accounts.permissionDeniedCount': '{count} 个',
   'accounts.permissionDeniedHelp':
-    '生成请求返回 HTTP 403 PERMISSION_DENIED（The caller does not have permission）的账户，每个模型记下最近一次的时间、次数与请求来源。以下情况清除记录：认证文件更新（上传新的 storage-state.json、浏览器登录或重新导入目录，同时解除它的 403 冷却）；该模型在该通道上成功一次（只清这个模型这个通道）；需要验证账号的账户通过验证（2 个及以上模型要求验证时任一模型成功，只有一个模型时这个模型本身成功）；管理页“验证”通过；启动时对账（账户已不在号池，或登录签名变了）；号池级 403 撤销；每行的“清除”与“清除记录”（只清这张表里列出的账户，不解除单模型 403 冷却）。超过 {hours} 小时没有再出现、账户也不在 403 冷却里的记录灰显为陈旧，多半是很早以前或别人（new-api 渠道测试、下游用户、模型别名、共用账户目录的另一个实例）调用留下的。号池级 403 不计入。需要验证账号（账户级 403：2 个及以上模型时整户暂停调度，只有一个模型时只暂停那个模型，都最长 30 天）的账户不列在这里，见下方“需要验证账号”汇总块与“403 单个模型需要验证”。',
+    '生成请求返回 HTTP 403 PERMISSION_DENIED（The caller does not have permission）的账户，每个模型记下最近一次的时间、次数与请求来源。以下情况清除记录：认证文件更新（上传新的 storage-state.json、浏览器登录或重新导入目录，同时解除它的 403 冷却）；该模型在该通道上成功一次（只清这个模型这个通道）；需要验证账号的账户通过验证（2 个及以上模型要求验证时任一模型成功，只有一个模型时这个模型本身成功）；管理页“验证”通过；启动时对账（账户已不在号池，或登录签名变了）；号池级 403 撤销；每行的“清除”与“清除记录”（只清这张表里列出的账户，不解除单模型 403 冷却）。超过 {hours} 小时没有再出现、账户也不在 403 冷却里的记录灰显为陈旧，多半是很早以前或别人（new-api 渠道测试、下游用户、模型别名、共用账户目录的另一个实例）调用留下的。号池级 403 不计入。需要验证账号（账户级 403：2 个及以上模型时整户暂停调度，只有一个模型时只暂停那个模型，都最长 30 天）的账户不列在这里，见下方“需要验证账号”汇总块与“403 单个模型需要验证”。原文是“Your Google AI subscription does not include access to this model.”的条目标“订阅不含此模型”（试用档等，订阅不含这个模型，不是没同意政策）：有试用档记录的这类条目不按 {hours} 小时判断陈旧，也不计入“出问题（403）”；每行的“清除”与“清除记录”会连同对应的试用档记录一起清除，被挡的模型重新派给它；重新上传认证文件只清这一行的 403 登记、不清试用档记录，账户仍不派这些模型，要恢复派发请用“清除试用档记录”（会连同这些登记一起删）。',
   'accounts.permissionDeniedEmail': '邮箱',
   'accounts.permissionDeniedModels': '模型 · 通道',
   'accounts.permissionDeniedLast': '最近一次',
@@ -832,6 +834,8 @@ const zhCN = {
     '清除列表中 {count} 个账户的 403 记录？不解除单模型 403 冷却与多模型 403 自动暂停；账户再次返回 403 时会重新列出。',
   'accounts.permissionDeniedClearKeepVerify':
     '不含需要验证账号的 {count} 个账户（整户与单个模型）：它们的 403 记录与暂停不动（见“需要验证账号”汇总块与“403 单个模型需要验证”）。',
+  'accounts.permissionDeniedClearPlan':
+    '其中 {count} 个账户有“订阅不含此模型”的条目，会连同对应的试用档记录一起清除，被挡的模型会重新派给它们（仍不含时再被拒一次即重新记住）；只想看清列表时不要清这些。',
   'accounts.permissionDeniedClearPartial':
     '已清除 {cleared} 个账户的 403 记录、解除 {lifted} 个账户的整户暂停后出错：{error}',
   'accounts.permissionDeniedCleared': '已清除 {count} 个账户的记录',
@@ -846,9 +850,21 @@ const zhCN = {
     '删除列表中 403 记录不陈旧的 {count} 个账户及其认证文件（账户目录会被移除）？另有 {stale} 个账户的 403 记录全部陈旧（灰显，多半没有问题），不删除，可以按行清除。删除后不能恢复，要重新上传认证文件才能再用；正在处理请求的账户会等它空闲后删除。账号资料与家庭组不受影响。',
   'accounts.permissionDeniedDeleteStaleHelp':
     '403 记录全部陈旧的账户（灰显，多半没有问题）不删除。',
+  'accounts.permissionDeniedDeletePlanHelp':
+    '只有“订阅不含此模型”的账户（试用档，其余模型照常能用）不删除。',
+  'accounts.permissionDeniedDeleteConfirmKept':
+    '删除列表中的 {count} 个账户及其认证文件（账户目录会被移除）？删除后不能恢复，要重新上传认证文件才能再用；正在处理请求的账户会等它空闲后删除。账号资料与家庭组不受影响。',
+  'accounts.permissionDeniedDeletePlanKept':
+    '另有 {count} 个账户的 403 只是“订阅不含此模型”（试用档，其余模型照常能用），不删除；确认已升级为付费时可以按行清除试用档记录。',
   'accounts.permissionDeniedDeleteStaleKept': '；{count} 个 403 记录全部陈旧的账户没有删除',
+  'accounts.permissionDeniedDeletePlanKeptSuffix':
+    '；{count} 个只有“订阅不含此模型” 403 的账户（试用档）没有删除',
   'accounts.permissionDeniedDeleteAllStale':
     '列表里 {count} 个账户的 403 记录全部陈旧（多半没有问题），一键删除不删除它们；可以按行清除记录，确实要删除时到账户列表里逐个删除',
+  'accounts.permissionDeniedDeleteAllPlan':
+    '列表里 {count} 个账户的 403 只是“订阅不含此模型”（试用档，其余模型照常能用），一键删除不删除它们；确认已升级为付费时可以按行清除试用档记录',
+  'accounts.permissionDeniedDeleteStaleAndPlan':
+    '列表里 {stale} 个账户的 403 记录全部陈旧（多半没有问题），{plan} 个账户的 403 只是“订阅不含此模型”（试用档，其余模型照常能用），一键删除都不删除它们；可以按行清除记录，确实要删除时到账户列表里逐个删除',
   'accounts.permissionDeniedDeleteResult':
     '已删除 {deleted} 个，不存在 {missing} 个，失败 {failed} 个',
   'accounts.permissionDeniedDeleteFailures': '；失败：{list}',
@@ -870,7 +886,8 @@ const zhCN = {
   'accounts.permissionDeniedStaleHelp':
     '超过 {hours} 小时没有再出现、账户也不在 403 冷却里，多半是很早以前或别人调用留下的，可以清除；不计入“出问题（403）”',
   'accounts.permissionDeniedClearRow': '清除',
-  'accounts.permissionDeniedClearRowHelp': '只清除这个账户的 403 记录，不解除单模型 403 冷却',
+  'accounts.permissionDeniedClearRowHelp':
+    '清除这个账户的 403 记录（“订阅不含此模型”的条目连同对应的试用档记录一起清除，被挡的模型重新派给它），不解除单模型 403 冷却',
   'accounts.permissionDeniedRowCleared': '已清除 {label} 的 403 记录',
   'accounts.permissionDeniedRowMissing': '{label} 的 403 记录已经不在（可能刚被清除）',
   'accounts.verifyRequiredTitle': '需要验证账号 {count} 个：',
@@ -889,6 +906,8 @@ const zhCN = {
   'accounts.verifyRequiredLift': '清除记录并解除暂停',
   'accounts.verifyRequiredLiftConfirm':
     '清除这 {count} 个需要验证账号的账户的 403 记录并解除整户暂停？它们重新参与调度；没在官网验证的账户下一次请求会再返回 403 并重新暂停（那次请求换号重试）。单模型 403 冷却不变。',
+  'accounts.verifyRequiredLiftPlan':
+    '其中 {count} 个账户另有“订阅不含此模型”的条目，会连同对应的试用档记录一起清除，被挡的模型会重新派给它们（仍不含时再被拒一次即重新记住）。',
   'accounts.verifyRequiredLifted':
     '已清除 {cleared} 个账户的 403 记录，解除 {lifted} 个账户需要验证账号的整户暂停',
   'accounts.verifyModelTitle': '403 单个模型需要验证 {count} 个：',
@@ -909,7 +928,7 @@ const zhCN = {
   'accounts.verifyModelVerifyHelp':
     '用隔离浏览器检查这个账户的登录是否有效：有效即清除它的 403 记录并解除该模型的暂停（不检查是否已在官网验证）；没在官网验证的话，下一次请求这个模型时会再返回 403 并重新暂停',
   'accounts.verifyModelClearRowHelp':
-    '清除这个账户的 403 记录并解除该模型的暂停；没在官网验证的话，下一次请求这个模型时会再返回 403 并重新暂停',
+    '清除这个账户的 403 记录并解除该模型的暂停；没在官网验证的话，下一次请求这个模型时会再返回 403 并重新暂停。它“订阅不含此模型”的条目连同对应的试用档记录一起清除，被挡的模型重新派给它',
   'accounts.verifyModelRowCleared': '已清除 {label} 的 403 记录',
   'accounts.orgDisabledTitle': '组织停用或受限、用不了 AI Studio 的账户',
   'accounts.orgDisabledHint':
@@ -1008,6 +1027,15 @@ const zhCN = {
     '官网只对付费 API key 开放这个模型，本服务以账户登录使用，调用不了；不列入公开 API 的模型列表',
   'models.noMethods': '不能经 API 调用',
   'models.noMethodsHelp': '上游没有为这个模型提供可调用的方法；不列入公开 API 的模型列表',
+  'models.planLimited': '试用档实测不可用（{count} 个号）',
+  'models.planLimitedHelp':
+    '这些 Pro、Ultra 账号调这个模型时 Google 返回“订阅不含此模型”（试用、捆绑等渠道的会员），选号时不再派给它们；账户页的权益筛选“试用档”可以看到是哪些号',
+  'models.planLimitedHelpOff':
+    '这些 Pro、Ultra 账号调这个模型时 Google 返回过“订阅不含此模型”（试用、捆绑等渠道的会员），记录照记；TRIAL_PLAN_MODE=off，照常派给它们',
+  'models.planServing': '可接 {serving} / 试用档不派 {blocked}',
+  'models.planServingHelp':
+    '可接：启用账户里能接这个模型普通生成请求的个数（不看忙碌与冷却）；试用档不派：只因试用档记录接不了的 Pro、Ultra 账户数（Free、Plus 自己的记录只挡它自己，不计入）',
+  'models.planInactive': '未生效（TRIAL_PLAN_MODE=off）：记录照记，选号不挡',
   'logs.compact': '精简',
   'logs.compactHint': '隐藏 Worker 启动等过程日志，并把一分钟内连续出现的同类信息合并为一行',
   'logs.extraFilter': '只看补充池',
@@ -1284,6 +1312,59 @@ const zhCN = {
   'accounts.tierFilterUnknown': '权益：未读取',
   'accounts.tierUnknown': '未读取',
   'accounts.tierUnknownHelp': '尚未从官网读取权益，暂按 Free 计入普通号池',
+  'accounts.planClassPaid': '付费（已实测）',
+  'accounts.planClassTrial': '试用档',
+  'accounts.planClassUnconfirmed': '未确认',
+  'accounts.tierFilterPlan': '权益：{tier} · {plan}',
+  'accounts.tierFilterPlanHelp':
+    'Pro、Ultra 各分三类：试用档为在同权益的渠道受限模型（同权益至少 3 个号被拒、又有号能用的模型）上被 Google 以“订阅不含此模型”拒过、已记住的号；付费（已实测）为在这样的模型上成功过、现在没有记录的号；未确认为其余的（多半还没调过这些模型）。权益筛选、页头计数与权益列的“试用档”标签按同一份分类计数',
+  'accounts.planTrialTag': '试用档',
+  'accounts.planTrialHelp':
+    '试用档：试用、捆绑、免费学生等渠道的会员（官网用量页标 PRO TRIAL）。Google 对下面这些模型返回“订阅不含此模型”，选号时不再派给它，能用的模型照常接',
+  'accounts.planInactive': '未生效（TRIAL_PLAN_MODE=off）：记录照记，选号不挡',
+  'accounts.planInactiveShort': '未生效',
+  'accounts.planEvidenceDenied':
+    '怎么认出来的：在 {model}{channel} 上被拒（{time}，共 {count} 次）',
+  'accounts.planEvidenceSucceeded':
+    '付费（已实测）：在 {model}{channel} 上 {time} 成功过，现在没有试用档记录',
+  'accounts.planBlocked': '不派：{models}',
+  'accounts.planBlockedShort': '{model} 暂挡到 {time}',
+  'accounts.planBlockedRecheck': '{model}（待复查）',
+  'accounts.planRecheckAt': '自动复查：{date} 起，等账号下一次日常目录同步放行一个请求',
+  'accounts.planRecheckPending': '已到复查日：下一个请求放行一次复查，再被拒续期、成功即清除',
+  'accounts.planRecheckNever': '不自动复查（TRIAL_PLAN_RECHECK_DAYS=0）',
+  'accounts.planClearAdvice': '确认已升级为付费时，可在操作里点“清除试用档记录”',
+  'accounts.planTrialCountPro': 'Pro 试用档 {count}',
+  'accounts.planTrialCountUltra': 'Ultra 试用档 {count}',
+  'accounts.planTrialCountHelp':
+    '试用档账户数（与权益筛选、权益列的“试用档”标签同一份分类）：这些号调渠道受限的模型会被 Google 以“订阅不含此模型”拒绝，选号时不再派这些模型，能用的模型照常接。点击筛选',
+  'accounts.planDeniedTag': '订阅不含此模型',
+  'accounts.planDeniedTagHelp':
+    'Google 返回“Your Google AI subscription does not include access to this model.”：这个号的订阅不含这个模型（试用档等），已按“号 × 模型 × 通道”记住、不再派它；有试用档记录的这类 403 不计入“出问题（403）”，也不按 {hours} 小时判断陈旧。确认已升级为付费时可逐行清除试用档记录',
+  'accounts.planClear': '清除试用档记录',
+  'accounts.planClearHelp':
+    '清除这个账户的试用档记录（连同对应的 403 登记）：被挡的模型重新派给它，仍不含时再被拒一次即重新记住',
+  'accounts.planCleared': '已清除 {label} 的试用档记录（{records} 格）',
+  'accounts.planClearMissing': '{label} 没有试用档记录',
+  'accounts.planClearSelected': '清除试用档记录（{count}）',
+  'accounts.planClearConfirm':
+    '清除 {count} 个账户的试用档记录（连同对应的 403 登记）？被挡的模型会重新派给它们，仍不含的每格再被拒一次即重新记住。',
+  'accounts.planClearedBulk': '已清除 {accounts} 个账户的试用档记录（{records} 格）',
+  'accounts.planClearPartial':
+    '已清除 {accounts} 个账户的试用档记录（{records} 格），其余失败：{error}',
+  'accounts.planRecordTag': '试用档记录',
+  'accounts.planRecordHelp':
+    '有“订阅不含此模型”的记录：Google 对下面这些模型返回过这句 403，已按“号 × 模型 × 通道”记住。这个号不算试用档（只是没把握的 1 小时暂挡、模型不是同权益的渠道受限模型，或权益不是 Pro、Ultra），其余模型照常接',
+  'accounts.planRecordHelpOff':
+    '有“订阅不含此模型”的记录：Google 对下面这些模型返回过这句 403，记录照记；TRIAL_PLAN_MODE=off，照常派。这个号不算试用档（只是没把握的 1 小时暂挡、模型不是同权益的渠道受限模型，或权益不是 Pro、Ultra）',
+  'accounts.planTrialHelpOff':
+    '试用档：试用、捆绑、免费学生等渠道的会员（官网用量页标 PRO TRIAL）。Google 对下面这些模型返回过“订阅不含此模型”，记录照记；TRIAL_PLAN_MODE=off，照常派',
+  'accounts.planRecorded': '有记录：{models}',
+  'accounts.planReleased': '暂挡已到期、照常派：{models}（成功即清除，再被拒按规则续挡）',
+  'accounts.planDeniedTagHelpOff':
+    'Google 返回“Your Google AI subscription does not include access to this model.”：这个号的订阅不含这个模型（试用档等），已按“号 × 模型 × 通道”记住；TRIAL_PLAN_MODE=off，照常派。有试用档记录的这类 403 不计入“出问题（403）”，也不按 {hours} 小时判断陈旧。确认已升级为付费时可逐行清除试用档记录',
+  'accounts.planTrialCountHelpOff':
+    '试用档账户数（与权益筛选、权益列的“试用档”标签同一份分类）：这些号调渠道受限的模型被 Google 以“订阅不含此模型”拒过；TRIAL_PLAN_MODE=off，照常派。点击筛选',
   'settings.helpExpand': '展开说明',
   'settings.helpCollapse': '收起说明',
   'settings.liveHint':
@@ -3035,7 +3116,7 @@ const en: Record<TranslationKey, string> = {
   'accounts.filterAll': 'All',
   'accounts.filterProblem': 'Problems (403)',
   'accounts.problemHelp':
-    'Only accounts with 403 permission denied (such as account verification required), each with its reason; accounts that need sign-in, have AI Studio disabled by their organization or are unavailable have their own state filters and are not counted here even with 403 records (signing in again or updating the auth file clears those records; the 403 list above still shows their ordinary 403s). Each 403 model shows the time and count of its latest 403, and an account with a 403 on only one model is grouped as "403 permission denied (single model)"; account verification required on one model only is grouped as "403 verification required on one model" (only that model is paused), and on 2 or more models, or with the whole-account pause still in effect, as "403 verification required". A 403 record that is not account-level, has not been seen for more than {hours} hours and whose account is not in a 403 cooldown counts as stale and is left out (it stays greyed out in the 403 list above and can be cleared per row)',
+    'Only accounts with 403 permission denied (such as account verification required), each with its reason; accounts that need sign-in, have AI Studio disabled by their organization or are unavailable have their own state filters and are not counted here even with 403 records (signing in again or updating the auth file clears those records; the 403 list above still shows their ordinary 403s). Each 403 model shows the time and count of its latest 403, and an account with a 403 on only one model is grouped as "403 permission denied (single model)"; account verification required on one model only is grouped as "403 verification required on one model" (only that model is paused), and on 2 or more models, or with the whole-account pause still in effect, as "403 verification required". A 403 record that is not account-level, has not been seen for more than {hours} hours and whose account is not in a 403 cooldown counts as stale and is left out (it stays greyed out in the 403 list above and can be cleared per row). A 403 saying "subscription does not include access to this model" on a model the account has a trial plan record for is left out as well (see the "trial plan" tier filter or the header counts)',
   'accounts.problemCount': '{count} accounts with 403',
   'accounts.problemCopyWithReason': 'Copy emails and reasons',
   'accounts.problemCopied': 'Copied {count} accounts',
@@ -3204,9 +3285,11 @@ const en: Record<TranslationKey, string> = {
   'accounts.permissionDeniedTitle': '403 permission denied accounts',
   'accounts.permissionDeniedHint':
     "(usually the account has not accepted Google's terms; fetch a new auth file and upload it)",
+  'accounts.permissionDeniedHintPlan':
+    '(usually the account has not accepted Google\'s terms; fetch a new auth file and upload it. Rows marked "Subscription excludes model" are different: the subscription does not include that model, and a new auth file only removes the row and keeps the trial plan records; see the title tooltip)',
   'accounts.permissionDeniedCount': '{count}',
   'accounts.permissionDeniedHelp':
-    'Accounts whose generation requests returned HTTP 403 PERMISSION_DENIED (The caller does not have permission); each model keeps the time and count of its latest 403 and where that request came from. A record is cleared when the auth file is updated (a new storage-state.json is uploaded, a browser login, or the directory is imported again; its 403 cooldowns are lifted too); when the model succeeds once on that channel (only that model and channel); when an account that needs verification passes it (any model succeeds when 2 or more models asked for verification, that model itself when only one did); when "Verify" passes on this page; by the startup reconciliation (the account left the pool or its login signature changed); when a pool-wide 403 is revoked; and by the "Clear" button of each row or "Clear records" (only the accounts listed in this table; per-model 403 cooldowns stay). Records not seen for more than {hours} hours while the account is not in a 403 cooldown are greyed out as stale: most likely left over from long ago or from someone else (new-api channel tests, downstream users, a model alias, another instance sharing the account directory). Pool-wide 403s are not counted. Accounts that need account verification (an account-level 403: paused as a whole with 2 or more models, only that model paused with one, either for at most 30 days) are not listed here; see the "Account verification required" summary and "403 verification required on one model" below.',
+    'Accounts whose generation requests returned HTTP 403 PERMISSION_DENIED (The caller does not have permission); each model keeps the time and count of its latest 403 and where that request came from. A record is cleared when the auth file is updated (a new storage-state.json is uploaded, a browser login, or the directory is imported again; its 403 cooldowns are lifted too); when the model succeeds once on that channel (only that model and channel); when an account that needs verification passes it (any model succeeds when 2 or more models asked for verification, that model itself when only one did); when "Verify" passes on this page; by the startup reconciliation (the account left the pool or its login signature changed); when a pool-wide 403 is revoked; and by the "Clear" button of each row or "Clear records" (only the accounts listed in this table; per-model 403 cooldowns stay). Records not seen for more than {hours} hours while the account is not in a 403 cooldown are greyed out as stale: most likely left over from long ago or from someone else (new-api channel tests, downstream users, a model alias, another instance sharing the account directory). Pool-wide 403s are not counted. Accounts that need account verification (an account-level 403: paused as a whole with 2 or more models, only that model paused with one, either for at most 30 days) are not listed here; see the "Account verification required" summary and "403 verification required on one model" below. Entries saying "Your Google AI subscription does not include access to this model." are marked "Subscription excludes model" (a trial plan or similar whose subscription does not include the model, not unaccepted terms): with a trial plan record they are not judged stale after {hours} hours and are not counted in "Problems (403)"; the per-row "Clear" and "Clear records" also clear the matching trial plan records, so the held models are sent to the account again; uploading a new auth file only clears the 403 entries of the row and keeps the trial plan records, so the account still gets none of those models: use "Clear trial plan records" to have them sent again (it also removes these entries).',
   'accounts.permissionDeniedEmail': 'Email',
   'accounts.permissionDeniedModels': 'Model · channel',
   'accounts.permissionDeniedLast': 'Last seen',
@@ -3218,6 +3301,8 @@ const en: Record<TranslationKey, string> = {
     'Clear the 403 records of the {count} listed accounts? Per-model 403 cooldowns and multi-model 403 auto-pauses stay; an account that returns 403 again is listed again.',
   'accounts.permissionDeniedClearKeepVerify':
     ' The {count} accounts that need account verification (whole account or one model) are not included: their 403 records and pauses stay (see the "Account verification required" summary and "403 verification required on one model").',
+  'accounts.permissionDeniedClearPlan':
+    ' {count} of them have "subscription does not include access to this model" entries, which are cleared together with the matching trial plan records, so the held models are sent to them again (a model that is still excluded is remembered again after one more refusal); do not clear these just to tidy up the list.',
   'accounts.permissionDeniedClearPartial':
     'Cleared the 403 records of {cleared} accounts and lifted the whole-account pause on {lifted} accounts, then failed: {error}',
   'accounts.permissionDeniedCleared': 'Cleared records of {count} accounts',
@@ -3232,10 +3317,22 @@ const en: Record<TranslationKey, string> = {
     'Delete the {count} listed accounts whose 403 records are not stale, and their auth files (the account directories are removed)? The other {stale} accounts have only stale 403 records (greyed out, most likely fine) and are not deleted; they can be cleared per row. This cannot be undone; an account can be used again only after its auth file is uploaded again. Accounts serving a request are deleted once they become idle. Saved profiles and family groups are kept.',
   'accounts.permissionDeniedDeleteStaleHelp':
     ' Accounts whose 403 records are all stale (greyed out, most likely fine) are not deleted.',
+  'accounts.permissionDeniedDeletePlanHelp':
+    ' Accounts whose only 403s say "subscription does not include access to this model" (trial plans, other models still work) are not deleted.',
+  'accounts.permissionDeniedDeleteConfirmKept':
+    'Delete the {count} listed accounts and their auth files (the account directories are removed)? This cannot be undone; you would have to upload auth files again to use them. Accounts handling requests are deleted once idle. Account profiles and families are not affected.',
+  'accounts.permissionDeniedDeletePlanKept':
+    ' {count} more accounts only have "subscription does not include access to this model" 403s (trial plans, other models still work) and are not deleted; clear their trial plan records per row once you know they were upgraded.',
   'accounts.permissionDeniedDeleteStaleKept':
     '; {count} accounts with only stale 403 records were not deleted',
+  'accounts.permissionDeniedDeletePlanKeptSuffix':
+    '; {count} accounts with only "subscription does not include access to this model" 403s (trial plans) were not deleted',
   'accounts.permissionDeniedDeleteAllStale':
     'All {count} listed accounts have only stale 403 records (most likely fine), so "Delete all" leaves them alone; clear their records per row, or delete them one by one in the account list if you really mean to',
+  'accounts.permissionDeniedDeleteAllPlan':
+    'The {count} listed accounts only have "subscription does not include access to this model" 403s (trial plans, other models still work), so "Delete all" leaves them alone; clear their trial plan records per row once you know they were upgraded',
+  'accounts.permissionDeniedDeleteStaleAndPlan':
+    'Of the listed accounts, {stale} have only stale 403 records (most likely fine) and {plan} only have "subscription does not include access to this model" 403s (trial plans, other models still work), so "Delete all" leaves them all alone; clear their records per row, or delete them one by one in the account list if you really mean to',
   'accounts.permissionDeniedDeleteResult':
     'Deleted {deleted}, {missing} no longer existed, {failed} failed',
   'accounts.permissionDeniedDeleteFailures': '; failed: {list}',
@@ -3260,7 +3357,7 @@ const en: Record<TranslationKey, string> = {
     'Not seen again for more than {hours} hours and the account is not in a 403 cooldown: most likely left over from long ago or from calls made by someone else, and safe to clear. Not counted under "Problems (403)".',
   'accounts.permissionDeniedClearRow': 'Clear',
   'accounts.permissionDeniedClearRowHelp':
-    'Clears only the 403 record of this account; per-model 403 cooldowns stay',
+    'Clears the 403 record of this account ("subscription does not include access to this model" entries are cleared together with the matching trial plan records, so the held models are sent to it again); per-model 403 cooldowns stay',
   'accounts.permissionDeniedRowCleared': 'Cleared the 403 record of {label}',
   'accounts.permissionDeniedRowMissing':
     'The 403 record of {label} no longer exists (it may have just been cleared)',
@@ -3281,6 +3378,8 @@ const en: Record<TranslationKey, string> = {
   'accounts.verifyRequiredLift': 'Clear records and lift pause',
   'accounts.verifyRequiredLiftConfirm':
     'Clear the 403 records of these {count} accounts that need account verification and lift their whole-account pause? They are scheduled again; an account not verified on the official site returns 403 on its next request and is paused again (that request switches to another account). Per-model 403 cooldowns stay.',
+  'accounts.verifyRequiredLiftPlan':
+    ' {count} of them also have "subscription does not include access to this model" entries, which are cleared together with the matching trial plan records, so the held models are sent to them again (a model that is still excluded is remembered again after one more refusal).',
   'accounts.verifyRequiredLifted':
     'Cleared the 403 records of {cleared} accounts and lifted the whole-account pause for account verification on {lifted} accounts',
   'accounts.verifyModelTitle': '403 verification required on one model: {count}.',
@@ -3301,7 +3400,7 @@ const en: Record<TranslationKey, string> = {
   'accounts.verifyModelVerifyHelp':
     'Check in an isolated browser whether this account is still signed in: if it is, its 403 records are cleared and the pause on the model is lifted (whether it was verified on the official site is not checked); if it was not verified, the next request for the model returns 403 and pauses it again',
   'accounts.verifyModelClearRowHelp':
-    'Clear the 403 record of this account and lift the pause on the model; if it is still unverified on the official site, the next request for the model returns 403 and pauses it again',
+    'Clear the 403 record of this account and lift the pause on the model; if it is still unverified on the official site, the next request for the model returns 403 and pauses it again. Its "subscription does not include access to this model" entries are cleared together with the matching trial plan records, so the held models are sent to it again',
   'accounts.verifyModelRowCleared': 'Cleared the 403 record of {label}',
   'accounts.orgDisabledTitle':
     'Accounts that cannot use AI Studio (disabled by organization or restricted)',
@@ -3406,6 +3505,16 @@ const en: Record<TranslationKey, string> = {
   'models.noMethods': 'Not callable via API',
   'models.noMethodsHelp':
     'The upstream provides no callable methods for this model. It is not listed in the public API model list',
+  'models.planLimited': 'Refused for trial plans ({count} accounts)',
+  'models.planLimitedHelp':
+    'Google answers "subscription does not include access to this model" when these Pro and Ultra accounts call this model (members from trial, bundle and similar channels), so it is no longer sent to them. The "trial plan" tier filter on the Accounts page shows which accounts they are',
+  'models.planLimitedHelpOff':
+    'Google answered "subscription does not include access to this model" when these Pro and Ultra accounts called this model (members from trial, bundle and similar channels); the records are kept, but with TRIAL_PLAN_MODE=off it is still sent to them',
+  'models.planServing': 'Can serve {serving} / held for trial plan {blocked}',
+  'models.planServingHelp':
+    'Can serve: enabled accounts that can take plain generation requests for this model (busy and cooling accounts included); held for trial plan: Pro and Ultra accounts held back only by trial plan records (records of Free and Plus accounts only hold that account and are not counted)',
+  'models.planInactive':
+    'Not in effect (TRIAL_PLAN_MODE=off): records are kept but do not affect account selection',
   'logs.compact': 'Compact',
   'logs.compactHint':
     'Hide worker startup steps and merge repeated messages within a minute into one row',
@@ -3695,6 +3804,65 @@ const en: Record<TranslationKey, string> = {
   'accounts.tierUnknown': 'Not read',
   'accounts.tierUnknownHelp':
     'The tier has not been read from AI Studio yet; the account counts as Free in the normal pool for now',
+  'accounts.planClassPaid': 'paid (measured)',
+  'accounts.planClassTrial': 'trial plan',
+  'accounts.planClassUnconfirmed': 'unconfirmed',
+  'accounts.tierFilterPlan': 'Tier: {tier} · {plan}',
+  'accounts.tierFilterPlanHelp':
+    'Pro and Ultra are each split three ways: trial plan accounts were refused by Google with "subscription does not include access to this model" on a channel-restricted model of their tier (a model at least 3 accounts of the tier were refused on while other accounts of the tier can use it) and are remembered; paid (measured) accounts succeeded on such a model and have no record now; unconfirmed are the rest (mostly ones that have not called these models yet). The tier filter, the header counts and the "trial plan" tag in the tier column use the same classification',
+  'accounts.planTrialTag': 'Trial',
+  'accounts.planTrialHelp':
+    'Trial plan: a member from a trial, bundle, free student or similar channel (PRO TRIAL on the AI Studio usage page). Google answers "subscription does not include access to this model" for the models below, so they are no longer sent to this account; the models it can use keep working',
+  'accounts.planInactive':
+    'Not in effect (TRIAL_PLAN_MODE=off): records are kept but do not affect account selection',
+  'accounts.planInactiveShort': 'not in effect',
+  'accounts.planEvidenceDenied':
+    'How it was recognized: refused on {model}{channel} ({time}, {count} times)',
+  'accounts.planEvidenceSucceeded':
+    'Paid (measured): succeeded on {model}{channel} at {time} and has no trial plan record now',
+  'accounts.planBlocked': 'Not sent: {models}',
+  'accounts.planBlockedShort': '{model} held until {time}',
+  'accounts.planBlockedRecheck': '{model} (recheck due)',
+  'accounts.planRecheckAt':
+    "Automatic recheck: from {date}, one request is let through at the account's next daily catalog sync",
+  'accounts.planRecheckPending':
+    'Recheck due: the next request is let through once; a refusal renews the record and a success clears it',
+  'accounts.planRecheckNever': 'No automatic recheck (TRIAL_PLAN_RECHECK_DAYS=0)',
+  'accounts.planClearAdvice':
+    'If you know the account was upgraded to a paid plan, use "Clear trial plan records" in its actions',
+  'accounts.planTrialCountPro': 'Pro trial plan {count}',
+  'accounts.planTrialCountUltra': 'Ultra trial plan {count}',
+  'accounts.planTrialCountHelp':
+    'Trial plan accounts (the same classification as the tier filter and the "trial plan" tag in the tier column): Google refuses them on channel-restricted models with "subscription does not include access to this model", so those models are no longer sent to them while the models they can use keep working. Click to filter',
+  'accounts.planDeniedTag': 'Subscription excludes model',
+  'accounts.planDeniedTagHelp':
+    'Google answered "Your Google AI subscription does not include access to this model.": this account\'s subscription does not include the model (a trial plan or similar), which is remembered per account, model and channel and no longer sent to it. Such 403s with a trial plan record are not counted in "Problems (403)" and are not judged stale after {hours} hours. Clear the trial plan records per row once you know the account was upgraded',
+  'accounts.planClear': 'Clear trial plan records',
+  'accounts.planClearHelp':
+    "Clear this account's trial plan records (and the matching 403 records): the held models are sent to it again, and a cell that is still excluded is remembered again after one more refusal",
+  'accounts.planCleared': 'Cleared the trial plan records of {label} ({records} cells)',
+  'accounts.planClearMissing': '{label} has no trial plan records',
+  'accounts.planClearSelected': 'Clear trial plan records ({count})',
+  'accounts.planClearConfirm':
+    'Clear the trial plan records of {count} accounts (and the matching 403 records)? The held models are sent to them again, and each cell that is still excluded is remembered again after one more refusal.',
+  'accounts.planClearedBulk':
+    'Cleared the trial plan records of {accounts} accounts ({records} cells)',
+  'accounts.planClearPartial':
+    'Cleared the trial plan records of {accounts} accounts ({records} cells), then the rest failed: {error}',
+  'accounts.planRecordTag': 'Plan record',
+  'accounts.planRecordHelp':
+    'Has "subscription does not include access to this model" records: Google answered this 403 for the models below, which is remembered per account, model and channel. This account is not counted as a trial plan (only an uncertain 1-hour hold, a model that is not channel-restricted for its tier, or a tier other than Pro and Ultra); its other models keep working',
+  'accounts.planRecordHelpOff':
+    'Has "subscription does not include access to this model" records: Google answered this 403 for the models below; the records are kept, but with TRIAL_PLAN_MODE=off they are still sent to it. This account is not counted as a trial plan (only an uncertain 1-hour hold, a model that is not channel-restricted for its tier, or a tier other than Pro and Ultra)',
+  'accounts.planTrialHelpOff':
+    'Trial plan: a member from a trial, bundle, free student or similar channel (PRO TRIAL on the AI Studio usage page). Google answered "subscription does not include access to this model" for the models below; the records are kept, but with TRIAL_PLAN_MODE=off they are still sent to this account',
+  'accounts.planRecorded': 'Recorded: {models}',
+  'accounts.planReleased':
+    'Hold expired, sent again: {models} (a success clears it; another refusal holds it again by the usual rules)',
+  'accounts.planDeniedTagHelpOff':
+    'Google answered "Your Google AI subscription does not include access to this model.": this account\'s subscription does not include the model (a trial plan or similar), which is remembered per account, model and channel; with TRIAL_PLAN_MODE=off it is still sent to it. Such 403s with a trial plan record are not counted in "Problems (403)" and are not judged stale after {hours} hours. Clear the trial plan records per row once you know the account was upgraded',
+  'accounts.planTrialCountHelpOff':
+    'Trial plan accounts (the same classification as the tier filter and the "trial plan" tag in the tier column): Google refused them on channel-restricted models with "subscription does not include access to this model"; with TRIAL_PLAN_MODE=off those models are still sent to them. Click to filter',
   'settings.helpExpand': 'Show more',
   'settings.helpCollapse': 'Show less',
   'settings.liveHint':

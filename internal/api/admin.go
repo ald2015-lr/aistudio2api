@@ -91,6 +91,8 @@ type AdminStatus struct {
 	// QuotaProbe 为额度试探（QUOTA_PROBE_LIMIT）在学习期或暂停中的“请求号池 × 模型”（见 AdminQuotaProbe）：功能关闭、服务未运行或
 	// 没有这样的键时省略
 	QuotaProbe *AdminQuotaProbe `json:"quota_probe,omitempty"`
+	// TrialPlan 为试用档（订阅不含此模型）的计数（见 AdminTrialPlan）：没有账户有试用档记录时省略（与加入它之前的返回相同）
+	TrialPlan *AdminTrialPlan `json:"trial_plan,omitempty"`
 	// Transition 为生成服务正在进行的启动或停止步骤，没有时省略。
 	// 启动：prepare_catalog 准备模型目录，wait_catalog 等待首个账户读取模型目录（没有目录缓存时），start_prewarm 开始后台预热 WAA Worker
 	// （首轮预热不等结果，服务随即进入运行，预热进度见 Workers.Prewarm）；
@@ -680,6 +682,51 @@ type AdminAccount struct {
 	DeviceBoundSession bool `json:"device_bound_session,omitempty"`
 	// AuthRecord 为账户的需要登录记录（见 AdminAuthRecord）：重启后仍需要重新登录、或停放的疑似（就绪，冷启动与选号排最后）；没有记录时省略
 	AuthRecord *AdminAuthRecord `json:"auth_record,omitempty"`
+	// PlanClass 为 Pro、Ultra 账户的试用档分类：paid（付费（已实测）：在同权益的某个渠道受限模型上起点以后成功过、现在没有记录）、
+	// trial（试用档：在同权益的某个渠道受限模型上有长记录）；未确认（其余的 Pro、Ultra）、Free、Plus 与旧版服务省略，管理页把没有分类的
+	// Pro、Ultra 按未确认显示（没有这句 403 的服务账户列表与加入它之前相同）。管理页的权益筛选、页头计数与权益标签都按它计，与状态接口的
+	// trial_plan 同一口径。TRIAL_PLAN_MODE=off 时照样给出（不挡，管理页标“未生效”）
+	PlanClass string `json:"plan_class,omitempty"`
+	// PlanEvidence 为分类的依据（认出方式，见 AdminPlanEvidence）；未确认与 Free、Plus 省略
+	PlanEvidence *AdminPlanEvidence `json:"plan_evidence,omitempty"`
+	// PlanLimits 为账户的试用档记录（订阅不含此模型，见 AdminPlanLimit），各权益都有，按模型、通道排序；没有记录时省略
+	PlanLimits []AdminPlanLimit `json:"plan_limits,omitempty"`
+}
+
+// AdminPlanEvidence 为试用档分类的依据：Basis 为 denied 时是认出试用档的那一格（渠道受限模型上的长记录里最近一次被拒的：模型、通道、
+// 最近一次被拒的时间 At 与次数 Count）；为 succeeded 时是起点以后成功过的渠道受限模型、成功所在通道与最近一次成功的时间（Count 省略）
+type AdminPlanEvidence struct {
+	Basis   string    `json:"basis"`
+	Model   string    `json:"model"`
+	Channel string    `json:"channel,omitempty"`
+	At      time.Time `json:"at"`
+	Count   int       `json:"count,omitempty"`
+}
+
+// AdminPlanLimit 为账户的一格试用档记录（号 × 模型 × 通道）：FirstAt、LastAt、Count 为首次与最近一次被拒的时间与次数；Short 为没把握的
+// 1 小时暂挡（Until 为挡到的时刻，到期后不再挡，等下一次成功或被拒更新）；长记录的 Until 为复查日（最近一次被拒加当前的复查天数，不复查时
+// 省略），Recheck 为已到期、下一个请求放行一次复查；Restricted 为模型在同权益的渠道受限模型集合里（长记录即据此认作试用档）；Source 为
+// 来源（403 为生成请求被拒，seed 为启动或迁入时从 403 登记补种）
+type AdminPlanLimit struct {
+	Model      string    `json:"model"`
+	Channel    string    `json:"channel"`
+	FirstAt    time.Time `json:"first_at"`
+	LastAt     time.Time `json:"last_at"`
+	Count      int       `json:"count"`
+	Short      bool      `json:"short,omitempty"`
+	Until      time.Time `json:"until,omitzero"`
+	Recheck    bool      `json:"recheck,omitempty"`
+	Restricted bool      `json:"restricted,omitempty"`
+	Source     string    `json:"source,omitempty"`
+}
+
+// AdminTrialPlan 为状态接口里的试用档计数（与账户列表的 plan_class 同一口径）：Pro、Ultra 为认作试用档（已实测）的账户数，Limited 为有试用档
+// 记录的账户数（各权益）；Off 为 TRIAL_PLAN_MODE=off（分类照算，记录不挡，管理页标“未生效”）
+type AdminTrialPlan struct {
+	Pro     int  `json:"pro"`
+	Ultra   int  `json:"ultra"`
+	Limited int  `json:"limited"`
+	Off     bool `json:"off,omitempty"`
 }
 
 // AdminAuthRecord 为一个账户的需要登录记录（跨重启保留，写在账户目录的 .auth-required.json）。Kind 为 login（需要重新登录：Worker 启动或
