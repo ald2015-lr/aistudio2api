@@ -9076,6 +9076,14 @@ func (service *trackedService) forwardEvents(
 			service.requests.logRequestProgress(requestID, accountLabel, "WARN", abnormalFinishNote(abnormalErr))
 			trace.Note(abnormalFinishNote(abnormalErr))
 			event = aistudio.Event{Kind: aistudio.EventError, Err: abnormalErr, ProviderModel: event.ProviderModel}
+			if !verified && finished {
+				// 换成错误时模型资格在交给下游之前登记：协议层收到错误事件就返回（不等事件流关闭，见 api.consumeEventsWithHeartbeat 与 api.awaitStreamStartSince），交出之后才登记时，
+				// 请求返回之后、登记之前 pool.WaitBackground 可能已经返回，这次写入与删除账户目录交错（测试清理时报 directory not empty）
+				verified = true
+				service.markModelAccessVerifiedAsync(
+					lease.Account().ID, accountLabel, lease.CooldownScope(requestedModelID), accessGeneration, lease.CheckedAt(),
+				)
+			}
 		}
 		if terminal {
 			stall, quiet = nil, nil
@@ -9113,7 +9121,10 @@ func (service *trackedService) forwardEvents(
 			return
 		}
 		if !verified && finished {
-			// 见上面 finished 的说明：续写失败、函数调用之后上游以错误结束不算验证成功
+			// 见上面 finished 的说明：续写失败、函数调用之后上游以错误结束不算验证成功。交出的是结束事件时，没有被降级判定闸门拒绝的请求
+			// 在协议层读到事件流关闭才返回，在这里登记不晚于请求返回（换成错误的异常结束已在交出之前登记）。例外是闸门判为降级：闸门把错误
+			// 交给协议层就返回、不等这里，这次登记可能晚于请求返回；只影响测试清理（生产代码不调用 pool.WaitBackground），相关测试先
+			// synctest.Wait 再清理（见 TestTruncationDowngradeRejectedDelivery）
 			verified = true
 			service.markModelAccessVerifiedAsync(
 				lease.Account().ID, accountLabel, lease.CooldownScope(requestedModelID), accessGeneration, lease.CheckedAt(),
