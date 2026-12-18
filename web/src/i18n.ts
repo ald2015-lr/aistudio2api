@@ -2269,6 +2269,7 @@ const zhCN = {
   'family.dissolve': '解散',
   'family.dissolveConfirm':
     '解散家庭组 {group}（{count} 人）？邮箱都变成非家庭组，账户与账号资料不受影响。解散前会自动存一份快照。',
+  'family.dissolveConfirmExpiry': '这个组带有到期日 {date}，会一起删除。',
   'family.dissolvedNotice': '已解散家庭组',
   'family.setPrimary': '设为主邮箱',
   'family.primarySet': '已把 {email} 设为主邮箱',
@@ -2288,13 +2289,15 @@ const zhCN = {
   'family.createdNotice': '已新建家庭组',
   'family.savedUnchanged': '家庭组没有变化',
   'family.createExisting': '主邮箱已在家庭组 {group} 里：保存会更新这个已有家庭组，不会新建。',
-  'family.createExistingMeta': '填写的名称与颜色不会采用（沿用原组的），要改请保存后在卡片里编辑。',
+  'family.createExistingMeta':
+    '填写的名称、颜色与到期日不会采用（沿用原组的），要改请保存后在卡片里编辑。',
   'family.updatedExistingNotice': '已更新已有家庭组 {group}',
   'family.existingUnchangedNotice': '已有家庭组 {group} 没有变化',
-  'family.metaIgnoredSuffix': '（名称与颜色未采用）',
+  'family.metaIgnoredSuffix': '（名称、颜色与到期日未采用）',
   'family.conflictRefreshed': '家庭组在预览之后被修改过，请重新核对',
   'family.renamed': '改名',
   'family.recolored': '改色',
+  'family.expiryChanged': '改到期日',
   'family.importLabel': '粘贴家庭组名单',
   'family.importPlaceholder':
     'main@example.com\nm1@example.com\nm2@example.com\n\nx@example.com, y@example.com',
@@ -2358,6 +2361,7 @@ const zhCN = {
   'family.warn.primary_in_members': '主邮箱又写在成员里，已去掉',
   'family.warn.maybe_missing_blank': '{count} 人正好是 {groups} 个完整家庭组的人数，可能少了空行',
   'family.warn.name_ignored': '已有家庭组的名称不按 # 行修改，请在卡片里改',
+  'family.warn.expiry_ignored': '已有家庭组的到期日不按新建修改，请在卡片里改',
   'family.warn.comment_split':
     '第 {line} 行被 # 注释掉的内容把这里分成了两块；要临时去掉一个成员请删掉这一行',
   'family.batch.primary_repeated':
@@ -2365,6 +2369,7 @@ const zhCN = {
   'family.batch.email_in_blocks': '{email} 同时出现在第 {blocks} 块：后一块会把它移过去',
   'family.moved': '{email} 从 {group} 移入',
   'family.dissolved': '{group} 的成员都被移走了，将解散',
+  'family.dissolvedExpiry': '（这个组带有到期日 {date}，会一起删除）',
   'accounts.familyFilter': '家庭组筛选',
   'accounts.familyFilterAll': '家庭组：全部',
   'accounts.familyGrouped': '按家庭组显示',
@@ -2390,20 +2395,16 @@ const zhCN = {
   'family.tierOnlyUnknown': '仅权益未知的家庭组',
   'family.tierChipHelp': '{groups} 组 · {rows} 个账户',
   'family.tierChipEmpty': '其中 {count} 组没有账户在列表里，请到资料页的家庭组卡片看',
-  'family.tierByMembers': '按成员推断',
   'family.tierStale': '权益可能过时',
-  'family.tierPrimaryStale': '主邮箱权益可能过时',
   'family.suspectDrop': '疑似刚掉档',
   'family.suspectDropShort': '疑似掉档',
   'family.suspectDropHelp':
     '疑似刚掉档：主邮箱已是 {tier}，多数成员还是 {members}。多半是主号刚掉档、成员还没刷新（各号刷新最多差 1 天左右），成员也刷新后提示自动消失。',
   'family.tierHelpPrimary': '家庭组权益按主邮箱：{tier}（会员是主邮箱买的，成员共享）。',
-  'family.tierHelpMissing': '主邮箱不在账户列表里，按新鲜成员的多数推断：{tier}。',
-  'family.tierHelpUnread': '主邮箱还没读到权益，按新鲜成员的多数推断：{tier}。',
-  'family.tierHelpPrimaryOld': '主邮箱只有旧值，按新鲜成员的多数推断：{tier}。',
-  'family.tierHelpStale': '全组都没有新鲜的权益，用的是最后一次读到的值：{tier}，权益可能过时。',
-  'family.tierHelpUnknown': '全组都读不到权益（不按 Free 算）。',
-  'family.tierHelpGuess': '成员读到的档是否等于这一组买的档还没实测过，只当参考。',
+  'family.tierHelpStale': '家庭组权益按主邮箱，用的是它最后一次读到的值：{tier}，权益可能过时。',
+  'family.tierHelpPrimaryMissing':
+    '主邮箱不在账户列表里：家庭组只按主邮箱定档，所以写“未知”（不按成员推断，也不按 Free 算）。',
+  'family.tierHelpPrimaryUnread': '主邮箱还没读到权益：写“未知”（不按成员推断，也不按 Free 算）。',
   'family.tierHelpPrimaryStale':
     '主邮箱已停用（或需要登录、不可用、组织停用、代理暂停），权益可能不是最新的。',
   'family.tierHelpDiffer': '与整组不同：{list}。',
@@ -2412,6 +2413,80 @@ const zhCN = {
   'family.basisPrimary': '按主邮箱',
   'family.tooltipTier': ' · 家庭组权益：{tier}（{notes}）',
   'family.tooltipTierUnknown': ' · 家庭组权益：未知',
+  'family.tooltipExpiry': ' · 到期 {date}，{days}',
+  // 家庭组到期日（手填）与续费提醒
+  'family.expiryToday': '今天到期',
+  'family.expiryDaysLeft': '剩 {count} 天',
+  'family.expiryDaysAgo': '已过 {count} 天',
+  'family.expiryBadge': '到期 {date} · {days}',
+  'family.expiryUnset': '未填到期日',
+  'family.expiryUnsetHelp':
+    '付费组还没填到期日：填了以后快到期、过了到期日或掉档时会提醒。点“已续费”或在编辑里填。',
+  'family.expiryHelpOk': '到期日 {date}（需要续费或扣款的那一天）。',
+  'family.expiryHelpSoon': '{date} 到期，已在 7 天内：续费后点“已续费”顺延。',
+  'family.expiryHelpStale': '主邮箱的权益可能过时。',
+  'family.expiryHelpPrimaryMissing': '主邮箱不在账户列表里，过了到期日将无法确认是否续上。',
+  'family.expiryHelpPrimaryUnread': '主邮箱还没读到权益，过了到期日将无法确认是否续上。',
+  'family.expiryExpiredPaid': '已过到期日 {date} · 仍是 {tier}',
+  'family.expiryHelpExpiredPaid':
+    '已过到期日 {date}，仍是 {tier}：可能已自动续费，也可能在扣款宽限期，请核对并更新日期（点“已续费”）。',
+  'family.expiryExpiredUnsure': '已过到期日 {date} · 无法确认',
+  'family.expiryHelpExpiredUnsure':
+    '已过到期日 {date}，权益可能过时（或读不到），无法确认是否续上，请核对。',
+  'family.expiryExpiredDropped': '已到期并已掉档 · {date}',
+  'family.expiryHelpExpiredDropped':
+    '已过到期日 {date}，主邮箱已是 Free：已到期并已掉档。续上后点“已续费”；不续了就点“不再续费”。',
+  'family.expiryDroppedEarly': '未到期但已是 Free · {date}',
+  'family.expiryHelpDroppedEarly':
+    '还没到 {date}，主邮箱已是 Free：可能扣款失败或被取消；不续了就点“不再续费”。',
+  'family.expiresOn': '到期日',
+  'family.expiresOnHelp':
+    '填需要续费或扣款的那一天：自动续费填下次扣款日，手动续费填会员最后一天。只精确到天，按这台电脑的日期提前 7 天提醒。',
+  'family.expiresOnClear': '清除',
+  'family.expiresOnIncomplete': '日期没填完整：请填完整，或点“清除”。',
+  'family.expiresOnFree': '这一组现在是 Free，填了以后会一直显示红色“未到期但已掉档”。',
+  'family.expiresOnPrimaryChanged': '换了主邮箱，到期日沿用原来的，请核对。',
+  'family.expiryNotSaved': '服务端没有保存到期日，可能是旧版本：请先把服务升级到新版再填。',
+  'family.renew': '已续费…',
+  'family.renewTitle': '已续费：选新的到期日',
+  'family.renewCurrent': '原到期日：{date}',
+  'family.renewNoDate': '还没填到期日',
+  'family.renewFromDate1': '原日期 +1 个月 → {date}',
+  'family.renewFromDate12': '原日期 +1 年 → {date}',
+  'family.renewFromToday1': '从今天起 +1 个月 → {date}',
+  'family.renewFromToday12': '从今天起 +1 年 → {date}',
+  'family.renewHint':
+    '点一下就保存。断了一阵再重新订阅的，扣款日一般从重新订阅那天算，以 Google 实际为准；目标月没有这一天时取当月最后一天。',
+  'family.renewPick': '自己选日期…',
+  'family.renewDone': '到期日已改为 {date}',
+  'family.renewConflict': '家庭组刚在别处改过，日期已刷新为 {date}，请再选一次',
+  'family.renewConflictNone': '家庭组刚在别处改过，现在没有到期日，请再选一次',
+  'family.stopRenew': '不再续费',
+  'family.stopRenewConfirm':
+    '不再续费 {group}？会清掉到期日 {date}，相关提醒（包括掉档的红色提醒）随之消失。',
+  'family.stopRenewDone': '已清掉到期日',
+  'family.filterAttention': '要处理',
+  'family.filterUnset': '付费未填日期',
+  'family.sortLabel': '家庭组排序',
+  'family.sortSeq': '按创建顺序',
+  'family.sortExpiry': '按到期日',
+  'family.expiryPick': '按到期（组数）',
+  'family.onlyAttention': '仅要处理的家庭组',
+  'family.onlyUnset': '仅付费未填到期日的家庭组',
+  'family.attentionHelp':
+    '要处理 = 红 + 黄：红为用新鲜数据确认已掉档，黄为要核对（快到期、过了到期日、疑似刚掉档）',
+  'family.unsetHelp': 'Ultra、Pro、Plus 的组还没填到期日',
+  'family.bannerTitle': '家庭组：{detail}',
+  'family.bannerRed': '{count} 组已掉档',
+  'family.bannerYellow': '{count} 组要核对',
+  'family.bannerOpen': '去查看',
+  'family.bannerDismiss': '今天不再提示',
+  'family.bannerServiceStopped': '生成服务未运行，权益不会刷新。',
+  'family.bannerHelp':
+    '红 = 用新鲜数据确认已掉档（不能关）；黄 = 要核对（快到期、过了到期日、疑似刚掉档）。“今天不再提示”只记在这台浏览器，第二天或要处理的组有变化时重新出现。',
+  'family.navAttention': '{count} 组家庭组要处理',
+  'accounts.familyAttention': '家庭组：{count} 组要处理',
+  'accounts.familyAttentionHelp': '筛出要处理的家庭组（红 + 黄），按到期日排列',
   'accounts.vaultFilter': '资料筛选',
   'accounts.vaultFilterAll': '资料：全部',
   'accounts.vaultFilterHas': '有资料',
@@ -4829,6 +4904,7 @@ const en: Record<TranslationKey, string> = {
   'family.dissolve': 'Dissolve',
   'family.dissolveConfirm':
     'Dissolve family {group} ({count} people)? The emails become non-family; accounts and profiles are not affected. A snapshot is saved first.',
+  'family.dissolveConfirmExpiry': 'Its expiry date {date} is deleted with it.',
   'family.dissolvedNotice': 'Family dissolved',
   'family.setPrimary': 'Make main',
   'family.primarySet': '{email} is now the main email',
@@ -4851,13 +4927,14 @@ const en: Record<TranslationKey, string> = {
   'family.createExisting':
     'The main email is already in family {group}: saving updates that family instead of creating a new one.',
   'family.createExistingMeta':
-    'The name and color you entered are not applied (the family keeps its own); edit them on its card after saving.',
+    'The name, color and expiry date you entered are not applied (the family keeps its own); edit them on its card after saving.',
   'family.updatedExistingNotice': 'Updated existing family {group}',
   'family.existingUnchangedNotice': 'Existing family {group} is unchanged',
-  'family.metaIgnoredSuffix': ' (name and color not applied)',
+  'family.metaIgnoredSuffix': ' (name, color and expiry date not applied)',
   'family.conflictRefreshed': 'Families changed after the preview; review again',
   'family.renamed': 'Renamed',
   'family.recolored': 'Recolored',
+  'family.expiryChanged': 'Expiry date changed',
   'family.importLabel': 'Paste family lists',
   'family.importPlaceholder':
     'main@example.com\nm1@example.com\nm2@example.com\n\nx@example.com, y@example.com',
@@ -4931,6 +5008,8 @@ const en: Record<TranslationKey, string> = {
     '{count} people is exactly {groups} full families; a blank line may be missing',
   'family.warn.name_ignored':
     'Existing family names are not changed by # lines; rename on the card',
+  'family.warn.expiry_ignored':
+    "An existing family's expiry date is not changed by creating it again; edit it on the card",
   'family.warn.comment_split':
     'The commented-out line {line} splits this into two blocks; delete the line to drop a member',
   'family.batch.primary_repeated':
@@ -4938,6 +5017,7 @@ const en: Record<TranslationKey, string> = {
   'family.batch.email_in_blocks': '{email} appears in blocks {blocks}; the later block moves it',
   'family.moved': '{email} moves in from {group}',
   'family.dissolved': '{group} loses all members and will be dissolved',
+  'family.dissolvedExpiry': ' (its expiry date {date} goes with it)',
   'accounts.familyFilter': 'Family filter',
   'accounts.familyFilterAll': 'Family: all',
   'accounts.familyGrouped': 'Group by family',
@@ -4965,26 +5045,19 @@ const en: Record<TranslationKey, string> = {
   'family.tierChipHelp': '{groups} families · {rows} accounts',
   'family.tierChipEmpty':
     '{count} of them have no accounts in the list; see the family cards on the Profiles page',
-  'family.tierByMembers': 'inferred from members',
   'family.tierStale': 'tier may be outdated',
-  'family.tierPrimaryStale': "main email's tier may be outdated",
   'family.suspectDrop': 'Possibly just downgraded',
   'family.suspectDropShort': 'Possible downgrade',
   'family.suspectDropHelp':
     'Possibly just downgraded: the main email is already {tier} while most members are still {members}. Usually the main account just lost its plan and the members have not refreshed yet (accounts refresh up to about a day apart); this clears once they do.',
   'family.tierHelpPrimary':
     'Family tier from the main email: {tier} (the plan belongs to the main email and is shared with members).',
-  'family.tierHelpMissing':
-    'The main email is not in the account list; inferred from the majority of fresh members: {tier}.',
-  'family.tierHelpUnread':
-    "The main email's tier has not been read yet; inferred from the majority of fresh members: {tier}.",
-  'family.tierHelpPrimaryOld':
-    'The main email only has an old value; inferred from the majority of fresh members: {tier}.',
   'family.tierHelpStale':
-    'No account in this family has a fresh tier; using the last values read: {tier}. The tier may be outdated.',
-  'family.tierHelpUnknown': 'No tier could be read for this family (not counted as Free).',
-  'family.tierHelpGuess':
-    'Whether the tier members see equals the plan the family bought has not been verified; treat it as a hint.',
+    'Family tier from the main email, using the last value read for it: {tier}. The tier may be outdated.',
+  'family.tierHelpPrimaryMissing':
+    'The main email is not in the account list. Families are classified by the main email only, so this one is Unknown (not inferred from members, not counted as Free).',
+  'family.tierHelpPrimaryUnread':
+    "The main email's tier has not been read yet, so this family is Unknown (not inferred from members, not counted as Free).",
   'family.tierHelpPrimaryStale':
     'The main email is disabled (or needs sign-in, is unavailable, organization-disabled or proxy-paused), so its tier may not be current.',
   'family.tierHelpDiffer': 'Different from the family: {list}.',
@@ -4993,6 +5066,90 @@ const en: Record<TranslationKey, string> = {
   'family.basisPrimary': 'from main email',
   'family.tooltipTier': ' · Family tier: {tier} ({notes})',
   'family.tooltipTierUnknown': ' · Family tier: unknown',
+  'family.tooltipExpiry': ' · Expires {date}, {days}',
+  // Family expiry dates (entered by hand) and renewal reminders
+  'family.expiryToday': 'expires today',
+  'family.expiryDaysLeft': '{count} days left',
+  'family.expiryDaysAgo': '{count} days ago',
+  'family.expiryBadge': 'Expires {date} · {days}',
+  'family.expiryUnset': 'No expiry date',
+  'family.expiryUnsetHelp':
+    'This paid family has no expiry date yet. Once set, you are reminded when it is close, past due or downgraded. Use “Renewed” or Edit to set it.',
+  'family.expiryHelpOk': 'Expiry date {date} (the day it renews or is charged).',
+  'family.expiryHelpSoon':
+    'Expires {date}, within 7 days: after renewing, use “Renewed” to move it forward.',
+  'family.expiryHelpStale': "The main email's tier may be outdated.",
+  'family.expiryHelpPrimaryMissing':
+    'The main email is not in the account list, so after the expiry date it cannot be confirmed whether it renewed.',
+  'family.expiryHelpPrimaryUnread':
+    "The main email's tier has not been read yet, so after the expiry date it cannot be confirmed whether it renewed.",
+  'family.expiryExpiredPaid': 'Past {date} · still {tier}',
+  'family.expiryHelpExpiredPaid':
+    'Past the expiry date {date} and still {tier}: it may have renewed automatically or be in a payment grace period. Check and update the date (“Renewed”).',
+  'family.expiryExpiredUnsure': 'Past {date} · cannot confirm',
+  'family.expiryHelpExpiredUnsure':
+    'Past the expiry date {date}, but the tier may be outdated (or unreadable), so whether it renewed cannot be confirmed. Please check.',
+  'family.expiryExpiredDropped': 'Expired and downgraded · {date}',
+  'family.expiryHelpExpiredDropped':
+    'Past the expiry date {date} and the main email is already Free: expired and downgraded. Use “Renewed” once renewed, or “Stop renewing” if you are not renewing.',
+  'family.expiryDroppedEarly': 'Free before expiry · {date}',
+  'family.expiryHelpDroppedEarly':
+    'Not yet {date}, but the main email is already Free: the payment may have failed or the plan was cancelled. Use “Stop renewing” if you are not renewing.',
+  'family.expiresOn': 'Expiry date',
+  'family.expiresOnHelp':
+    'The day it renews or is charged: the next charge date for auto-renewal, or the last day of the plan for manual renewal. Day precision only; reminders start 7 days ahead by this computer’s date.',
+  'family.expiresOnClear': 'Clear',
+  'family.expiresOnIncomplete': 'The date is incomplete: finish it or click Clear.',
+  'family.expiresOnFree':
+    'This family is Free right now; with a date it will keep showing the red “Free before expiry”.',
+  'family.expiresOnPrimaryChanged':
+    'The main email changed; the expiry date carries over, please check it.',
+  'family.expiryNotSaved':
+    'The server did not save the expiry date; it may be an older version. Upgrade the service before setting dates.',
+  'family.renew': 'Renewed…',
+  'family.renewTitle': 'Renewed: pick the new expiry date',
+  'family.renewCurrent': 'Current expiry date: {date}',
+  'family.renewNoDate': 'No expiry date yet',
+  'family.renewFromDate1': 'Date +1 month → {date}',
+  'family.renewFromDate12': 'Date +1 year → {date}',
+  'family.renewFromToday1': 'Today +1 month → {date}',
+  'family.renewFromToday12': 'Today +1 year → {date}',
+  'family.renewHint':
+    'One click saves. After a lapse, the charge date usually counts from the day you subscribed again; go by what Google shows. When the target month has no such day, the last day of that month is used.',
+  'family.renewPick': 'Pick a date…',
+  'family.renewDone': 'Expiry date set to {date}',
+  'family.renewConflict':
+    'The family just changed elsewhere; the date is now {date}. Please pick again',
+  'family.renewConflictNone':
+    'The family just changed elsewhere and has no expiry date now. Please pick again',
+  'family.stopRenew': 'Stop renewing',
+  'family.stopRenewConfirm':
+    'Stop renewing {group}? This clears the expiry date {date} and its reminders (including the red downgrade reminder).',
+  'family.stopRenewDone': 'Expiry date cleared',
+  'family.filterAttention': 'Needs attention',
+  'family.filterUnset': 'Paid, no date',
+  'family.sortLabel': 'Family order',
+  'family.sortSeq': 'By creation',
+  'family.sortExpiry': 'By expiry date',
+  'family.expiryPick': 'By expiry (families)',
+  'family.onlyAttention': 'Families needing attention only',
+  'family.onlyUnset': 'Paid families without a date only',
+  'family.attentionHelp':
+    'Needs attention = red + yellow: red is a downgrade confirmed by fresh data; yellow needs checking (close to expiry, past the date, possibly just downgraded)',
+  'family.unsetHelp': 'Ultra, Pro and Plus families without an expiry date',
+  'family.bannerTitle': 'Families: {detail}',
+  'family.bannerRed': '{count} downgraded',
+  'family.bannerYellow': '{count} to check',
+  'family.bannerOpen': 'View',
+  'family.bannerDismiss': 'Hide for today',
+  'family.bannerServiceStopped':
+    'The generation service is not running, so tiers are not refreshed.',
+  'family.bannerHelp':
+    'Red = downgrade confirmed by fresh data (cannot be hidden); yellow = needs checking (close to expiry, past the date, possibly just downgraded). “Hide for today” is remembered in this browser only and comes back tomorrow or when the families needing attention change.',
+  'family.navAttention': '{count} families need attention',
+  'accounts.familyAttention': 'Families: {count} need attention',
+  'accounts.familyAttentionHelp':
+    'Show the families needing attention (red + yellow), ordered by expiry date',
   'accounts.vaultFilter': 'Profile filter',
   'accounts.vaultFilterAll': 'Profile: all',
   'accounts.vaultFilterHas': 'With profile',

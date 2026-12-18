@@ -176,7 +176,7 @@ func (manager *runtimeManager) CreateFamily(ctx context.Context, input vault.Fam
 	return result, nil
 }
 
-// UpdateFamily 编辑家庭组（改名、改色、换主、改成员）
+// UpdateFamily 编辑家庭组（改名、改色、改到期日、换主、改成员）
 func (manager *runtimeManager) UpdateFamily(ctx context.Context, id string, input vault.FamilyUpdate) (vault.FamilyBlockResult, error) {
 	result, err := manager.vaultStore().UpdateFamily(ctx, id, input)
 	if err != nil || input.DryRun {
@@ -190,9 +190,10 @@ func (manager *runtimeManager) UpdateFamily(ctx context.Context, id string, inpu
 }
 
 func (manager *runtimeManager) logFamilyChange(result vault.FamilyBlockResult) {
-	manager.vaultLog("INFO", fmt.Sprintf("家庭组已修改 | 新增成员=%d | 移出成员=%d | 换主=%s | 改名=%s | 改色=%s | 移动邮箱=%d | 自动解散=%d",
+	// 到期日只写“改到期=是/否”，不写日期（与邮箱、组名一样不进日志）
+	manager.vaultLog("INFO", fmt.Sprintf("家庭组已修改 | 新增成员=%d | 移出成员=%d | 换主=%s | 改名=%s | 改色=%s | 改到期=%s | 移动邮箱=%d | 自动解散=%d",
 		len(result.Added), len(result.Removed), yesNo(result.Status == "primary_changed"), yesNo(result.Renamed), yesNo(result.Recolored),
-		len(result.Moved), len(result.Dissolved)))
+		yesNo(result.ExpiryChanged), len(result.Moved), len(result.Dissolved)))
 }
 
 // DissolveFamily 解散家庭组

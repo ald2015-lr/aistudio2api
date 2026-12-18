@@ -2,11 +2,11 @@
 import { computed } from 'vue'
 import { useI18n, type TranslationKey } from '@/i18n'
 import type { FamilyBlockResult } from '@/types'
-import { famClass, groupById } from '@/vault'
+import { famClass, familyShortDay, groupById } from '@/vault'
 
 // FamilyChanges 显示一块（或一次新建、编辑）的结果：状态、拒绝或无法识别的原因与处理办法、增减的成员、从别的组移入的邮箱、
-// 将自动解散的组、提示。录入预览与家庭组编辑框共用。邮箱不是秘密，原样列出
-// omitWarnings 为不显示的提示（新建框落到已有家庭组时自己说明名称不采用，不再显示录入用的 name_ignored）
+// 将自动解散的组（带到期日的写明日期会一起删除）、提示。录入预览与家庭组编辑框共用。邮箱不是秘密，原样列出
+// omitWarnings 为不显示的提示（新建框落到已有家庭组时自己说明名称与到期日不采用，不再显示 name_ignored、expiry_ignored）
 const props = withDefaults(defineProps<{ result: FamilyBlockResult; omitWarnings?: string[] }>(), {
   omitWarnings: () => [],
 })
@@ -53,6 +53,7 @@ const warnKeys: Record<string, TranslationKey> = {
   primary_in_members: 'family.warn.primary_in_members',
   maybe_missing_blank: 'family.warn.maybe_missing_blank',
   name_ignored: 'family.warn.name_ignored',
+  expiry_ignored: 'family.warn.expiry_ignored',
   comment_split: 'family.warn.comment_split',
 }
 
@@ -113,6 +114,9 @@ function warnText(code: string): string {
       }}</span>
       <span v-if="result.renamed" class="text-gray-400">{{ t('family.renamed') }}</span>
       <span v-if="result.recolored" class="text-gray-400">{{ t('family.recolored') }}</span>
+      <span v-if="result.expiry_changed" class="text-gray-400">{{
+        t('family.expiryChanged')
+      }}</span>
     </div>
     <p v-if="reasonText" class="text-red-300" data-testid="family-reason">{{ reasonText }}</p>
     <p v-if="rejectHint" class="text-gray-400">{{ rejectHint }}</p>
@@ -155,8 +159,11 @@ function warnText(code: string): string {
         :class="famClass(group.color)"
       >
         <span class="fam-dot"></span>
-        {{
-          tf('family.dissolved', { group: groupLabel(group.group_id, group.primary, group.name) })
+        {{ tf('family.dissolved', { group: groupLabel(group.group_id, group.primary, group.name) })
+        }}{{
+          group.expires_on
+            ? tf('family.dissolvedExpiry', { date: familyShortDay(group.expires_on) })
+            : ''
         }}
       </li>
     </ul>

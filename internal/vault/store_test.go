@@ -791,3 +791,130 @@ func TestReadFailureWarnOnceAcrossWrites(t *testing.T) {
 		t.Fatalf("另一个文件照常可写: %v", err)
 	}
 }
+
+// TestFamilyExpiryConcurrentStores 两个 Store 共用一个目录：不带 rev 时一边改到期日、一边改名，两边的改动都在；
+// 带同一个 rev 时后到的一笔 409，文件里只有先到的改动
+func TestFamilyExpiryConcurrentStores(t *testing.T) {
+	_, dir, logs := newTestStore(t)
+	left, right := openAgain(dir, logs), openAgain(dir, logs)
+	if _, err := left.ImportFamilies(bg, FamilyImportInput{Text: "g@example.com\ng1@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	group := familyByPrimary(t, left, "g@example.com")
+	var wait sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, edit := range []struct {
+		store *Store
+		input FamilyUpdate
+	}{
+		{left, FamilyUpdate{ExpiresOn: strPtr("2027-01-15")}},
+		{right, FamilyUpdate{Name: strPtr("张家")}},
+	} {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			if _, err := edit.store.UpdateFamily(bg, group.ID, edit.input); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wait.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("不带 rev 的两笔都应成功: %v", err)
+	}
+	both := familyByPrimary(t, openAgain(dir, logs), "g@example.com")
+	if both.ExpiresOn != "2027-01-15" || both.Name != "张家" || both.Rev != group.Rev+2 {
+		t.Fatalf("两边的改动都应在: %+v", both)
+	}
+	// 带同一个 rev：一个成功、一个 409；文件里只有成功的那一笔
+	type outcome struct {
+		input FamilyUpdate
+		err   error
+	}
+	results := make(chan outcome, 2)
+	for _, edit := range []struct {
+		store *Store
+		input FamilyUpdate
+	}{
+		{left, FamilyUpdate{Rev: &both.Rev, ExpiresOn: strPtr("2027-02-15")}},
+		{right, FamilyUpdate{Rev: &both.Rev, ExpiresOn: strPtr("2028-01-15")}},
+	} {
+		go func() {
+			_, err := edit.store.UpdateFamily(bg, group.ID, edit.input)
+			results <- outcome{edit.input, err}
+		}()
+	}
+	var winner *FamilyUpdate
+	var failures []error
+	for range 2 {
+		result := <-results
+		if result.err != nil {
+			failures = append(failures, result.err)
+		} else {
+			winner = &result.input
+		}
+	}
+	if len(failures) != 1 || winner == nil {
+		t.Fatalf("应恰好一个 409: %v", failures)
+	}
+	assertCode(t, failures[0], 409, CodeConflict)
+	final := familyByPrimary(t, openAgain(dir, logs), "g@example.com")
+	if final.ExpiresOn != *winner.ExpiresOn || final.Rev != both.Rev+1 || final.Name != "张家" {
+		t.Fatalf("文件里应只有先到的改动 %s: %+v", *winner.ExpiresOn, final)
+	}
+}
+
+// TestFamilyExpirySecretsUnaffected 保密不受影响：填了到期日之后，列表里资料仍只有打码视图；取出、导出的返回与填之前一致；
+// profiles.json 仍是版本 1、字节不变；到期日只在家庭组的完整视图里
+func TestFamilyExpirySecretsUnaffected(t *testing.T) {
+	store, dir, logs := newTestStore(t)
+	const password, note = "Fake-Pass-Expiry-1", "Fake-Note-Expiry-2"
+	importLines(t, store, "a@example.com----"+password+"----r@example.com----JBSWY3DPEHPK3PXP----"+note)
+	if _, err := store.ImportFamilies(bg, FamilyImportInput{Text: "a@example.com\nb@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	profilesPath := filepath.Join(dir, "profiles.json")
+	profilesBefore := readFile(t, profilesPath)
+	secretBefore := reveal(t, store, "a@example.com")
+	exportBefore, _ := store.ExportProfiles(bg, ExportInput{All: true, IncludeNote: true})
+	group := familyByPrimary(t, store, "a@example.com")
+	if _, err := store.UpdateFamily(bg, group.ID, FamilyUpdate{ExpiresOn: strPtr("2027-01-15")}); err != nil {
+		t.Fatal(err)
+	}
+	view, _ := store.View(bg, "")
+	data, _ := json.Marshal(view)
+	if strings.Contains(string(data), password) || strings.Contains(string(data), note) || strings.Contains(string(data), "JBSWY3DPEHPK3PXP") {
+		t.Fatalf("列表不应含密码、备注、2FA: %s", data)
+	}
+	if !strings.Contains(string(data), `"expires_on":"2027-01-15"`) {
+		t.Fatalf("家庭组的完整视图应带到期日: %s", data)
+	}
+	secretAfter := reveal(t, openAgain(dir, logs), "a@example.com")
+	// 验证码随时间变，比较前去掉；含秘密的结构体在 fmt 里打码，用 JSON 比较
+	secretBefore.TOTPCode, secretAfter.TOTPCode = nil, nil
+	beforeJSON, _ := json.Marshal(secretBefore)
+	afterJSON, _ := json.Marshal(secretAfter)
+	if secretAfter.Password != password || secretAfter.Note != note || !bytes.Equal(beforeJSON, afterJSON) {
+		t.Fatal("取出的返回应与填到期日之前一致")
+	}
+	exportAfter, _ := store.ExportProfiles(bg, ExportInput{All: true, IncludeNote: true})
+	if !slices.Equal(exportBefore.Lines, exportAfter.Lines) || exportBefore.Count != exportAfter.Count {
+		t.Fatal("导出的返回应与填到期日之前一致")
+	}
+	if got := readFile(t, profilesPath); !bytes.Equal(got, profilesBefore) {
+		t.Fatal("改到期日不应动 profiles.json")
+	}
+	var profiles profilesFile
+	if err := json.Unmarshal(profilesBefore, &profiles); err != nil || profiles.Version != 1 {
+		t.Fatalf("profiles.json 应仍是版本 1: %v %d", err, profiles.Version)
+	}
+	// 再改一条资料：资料文件照样写版本 1
+	importLines(t, store, "c@example.com----Fake-Pass-Expiry-3")
+	if err := json.Unmarshal(readFile(t, profilesPath), &profiles); err != nil || profiles.Version != 1 {
+		t.Fatalf("profiles.json 应仍写版本 1: %v %d", err, profiles.Version)
+	}
+	if strings.Contains(logs.all(), "2027-01-15") {
+		t.Fatalf("Store 的日志不应含到期日: %s", logs.all())
+	}
+}

@@ -100,7 +100,14 @@ import {
   type FamilyFilter,
   type FamilyMembership,
 } from '@/vault'
-import { categoryCounts, familyRowCounts, isFamilyCategory } from '@/familyTier'
+import {
+  attentionSummary,
+  categoryCounts,
+  expirySortKey,
+  familyRowCounts,
+  isExpiryCategory,
+  isFamilyCategory,
+} from '@/familyTier'
 import OnboardingPanel from './OnboardingPanel.vue'
 import StudioKeysPanel from './StudioKeysPanel.vue'
 import ProxyInput from './ProxyInput.vue'
@@ -108,6 +115,7 @@ import UiIcon from './UiIcon.vue'
 import UiPager from './UiPager.vue'
 import UiSelect from './UiSelect.vue'
 import FamilyBadge from './vault/FamilyBadge.vue'
+import FamilyExpiryBadge from './vault/FamilyExpiryBadge.vue'
 import FamilyFilterMenu from './vault/FamilyFilterMenu.vue'
 import FamilyTierTag from './vault/FamilyTierTag.vue'
 import SecretMenu from './vault/SecretMenu.vue'
@@ -2282,7 +2290,7 @@ const familyStatus = useFamilyStatus(
 const familyCounts = computed(() =>
   familyRowCounts(props.accounts.map((account) => decorations.value.get(account.id)?.membership)),
 )
-// familyCategoryCounts 为家庭组下拉“按权益”小块的“组数 · 账户行数”（账户行数与上面 6 项同口径）
+// familyCategoryCounts 为家庭组下拉“按权益”“按到期”小块的“组数 · 账户行数”（账户行数与上面 6 项同口径）
 const familyCategoryCounts = computed(() =>
   categoryCounts(
     familiesBySeq.value.map((group) => group.id),
@@ -2290,6 +2298,8 @@ const familyCategoryCounts = computed(() =>
     familyStatus.value,
   ),
 )
+// familyAttention 为筛选栏“家庭组：N 组要处理 ›”按钮（红 + 黄；有红色时按钮为红）
+const familyAttention = computed(() => attentionSummary(familyStatus.value))
 const vaultCounts = computed(() => {
   const result: Record<VaultFilter, number> = { all: props.accounts.length, has: 0, none: 0, totp: 0 }
   for (const account of props.accounts) {
@@ -2346,7 +2356,8 @@ const missingProfiles = computed(() => {
   return count
 })
 
-// groupedMode 为按家庭组排列（按家庭组显示、仅家庭组账户、按组选择、按权益）：组按创建顺序，组内主邮箱在前，组之间插分组标题行
+// groupedMode 为按家庭组排列（按家庭组显示、仅家庭组账户、按组选择、按权益、按到期）：组按创建顺序（按到期筛选时按到期日），
+// 组内主邮箱在前，组之间插分组标题行
 const groupedMode = computed(
   () =>
     familyFilter.value === 'grouped' ||
@@ -2420,14 +2431,18 @@ const filterResult = computed(() => {
   }
   if (groupedMode.value) {
     // 组按创建顺序；默认排序时组内按主邮箱、成员的录入顺序（同一邮箱的多个账户行相邻），其他排序时主邮箱在前、成员按所选排序；
-    // 非家庭组账户（只在“按家庭组显示”里出现）按所选排序排在最后
+    // 非家庭组账户（只在“按家庭组显示”里出现）按所选排序排在最后。按到期筛选（要处理、付费未填日期）时组按到期日排（没填的在后），
+    // seq 必须是第二键：同一天到期的两组否则会交错，displayRows 遇到组变化就插标题行，同一组会出现多个标题
     const order = new Map(list.map((account, index) => [account.id, index]))
     const byPosition = sortKey.value === 'default'
-    const rank = (account: Account): [number, number, number, number] => {
+    const byExpiry = isExpiryCategory(familyFilter.value)
+    const rank = (account: Account): [number, number, number, number, number] => {
       const membership = decorations.value.get(account.id)?.membership
       const index = order.get(account.id) ?? 0
-      if (membership === undefined) return [Number.MAX_SAFE_INTEGER, 0, 0, index]
+      if (membership === undefined)
+        return [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, 0, 0, index]
       return [
+        byExpiry ? expirySortKey(membership.group.expires_on) : 0,
         membership.group.seq,
         membership.role === 'primary' ? 0 : 1,
         byPosition ? membership.position : 0,
@@ -2437,7 +2452,7 @@ const filterResult = computed(() => {
     list.sort((left, right) => {
       const a = rank(left)
       const b = rank(right)
-      return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]
+      return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || a[4] - b[4]
     })
   }
   return { list, viaFamily }
@@ -4210,28 +4225,61 @@ function closeBulkPanel(): void {
           >
             {{ t('accounts.resetFilters') }}
           </button>
-          <button
-            v-if="profilesFailed || familiesFailed"
-            v-tooltip="tf('accounts.vaultFileErrorHelp', { message: vaultFailText })"
-            class="btn ml-auto shrink-0 border-red-500/50 bg-red-500/10 text-red-300"
-            type="button"
-            data-testid="accounts-vault-error"
-            @click="openVaultView({ sub: 'profiles' })"
+          <!-- 资料与家庭组的入口：v-if / v-else-if 链之后另起“家庭组：N 组要处理 ›”，三个按钮一起靠右 -->
+          <div
+            v-if="
+              profilesFailed ||
+              familiesFailed ||
+              missingProfiles > 0 ||
+              familyAttention.red + familyAttention.yellow > 0
+            "
+            class="ml-auto flex shrink-0 flex-wrap gap-2"
           >
-            <UiIcon name="warning" :size="12" />
-            {{ t('accounts.vaultFileError') }} ›
-          </button>
-          <button
-            v-else-if="missingProfiles > 0"
-            v-tooltip="t('accounts.vaultMissingHelp')"
-            class="btn ml-auto shrink-0 border-amber-500/50 bg-amber-500/10 text-amber-300 hover:text-amber-200"
-            type="button"
-            data-testid="accounts-vault-missing"
-            @click="openVaultView({ sub: 'profiles', filter: 'missing' })"
-          >
-            <UiIcon name="warning" :size="12" />
-            {{ tf('accounts.vaultMissing', { count: missingProfiles }) }} ›
-          </button>
+            <button
+              v-if="profilesFailed || familiesFailed"
+              v-tooltip="tf('accounts.vaultFileErrorHelp', { message: vaultFailText })"
+              class="btn shrink-0 border-red-500/50 bg-red-500/10 text-red-300"
+              type="button"
+              data-testid="accounts-vault-error"
+              @click="openVaultView({ sub: 'profiles' })"
+            >
+              <UiIcon name="warning" :size="12" />
+              {{ t('accounts.vaultFileError') }} ›
+            </button>
+            <button
+              v-else-if="missingProfiles > 0"
+              v-tooltip="t('accounts.vaultMissingHelp')"
+              class="btn shrink-0 border-amber-500/50 bg-amber-500/10 text-amber-300 hover:text-amber-200"
+              type="button"
+              data-testid="accounts-vault-missing"
+              @click="openVaultView({ sub: 'profiles', filter: 'missing' })"
+            >
+              <UiIcon name="warning" :size="12" />
+              {{ tf('accounts.vaultMissing', { count: missingProfiles }) }} ›
+            </button>
+            <button
+              v-if="familyAttention.red + familyAttention.yellow > 0"
+              v-tooltip="t('accounts.familyAttentionHelp')"
+              class="btn shrink-0"
+              :class="
+                familyAttention.red > 0
+                  ? 'border-red-500/50 bg-red-500/10 text-red-300'
+                  : 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:text-amber-200'
+              "
+              type="button"
+              :aria-pressed="familyFilter === 'expiry:attention'"
+              data-testid="accounts-family-attention"
+              @click="familyFilter = 'expiry:attention'"
+            >
+              <UiIcon name="users" :size="12" />
+              {{
+                tf('accounts.familyAttention', {
+                  count: familyAttention.red + familyAttention.yellow,
+                })
+              }}
+              ›
+            </button>
+          </div>
         </div>
         <!-- 字号写在容器上：控件的 font: inherit（style.css 未分层的基础规则）会盖过直接写在控件上的字号工具类 -->
         <div
@@ -4492,6 +4540,11 @@ function closeBulkPanel(): void {
                       <FamilyTierTag
                         v-if="familyStatus.get(row.group!.id)"
                         :status="familyStatus.get(row.group!.id)!"
+                      />
+                      <FamilyExpiryBadge
+                        v-if="familyStatus.get(row.group!.id)"
+                        :status="familyStatus.get(row.group!.id)!"
+                        :expires-on="row.group!.expires_on"
                       />
                       <span :class="groupSize(row.group!) > 6 ? 'text-amber-300' : 'text-gray-400'">{{
                         tf('family.people', { count: groupSize(row.group!) })

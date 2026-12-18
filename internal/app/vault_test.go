@@ -19,6 +19,9 @@ const (
 	vaultAppNote     = "Fake-Note-App-0002"
 	vaultAppKey      = "JBSWY3DPEHPK3PXP"
 	vaultAppSource   = "来源名-Fake-Source.txt"
+	// vaultAppExpiry、vaultAppRenewed 为家庭组到期日（日志里只写“改到期=是/否”，日期不进日志）
+	vaultAppExpiry  = "2027-03-14"
+	vaultAppRenewed = "2027-04-30"
 )
 
 // vaultTestManager 为带临时 .env 与运行日志的管理器（数据目录为 <临时目录>/runtime/account-vault）
@@ -87,7 +90,8 @@ func TestVaultPathFromConfig(t *testing.T) {
 	}
 }
 
-// TestVaultLogsOnlyCounts 写操作的运行日志只有计数与字段名（来源 auth），不含邮箱、密码、密钥、备注、验证码、来源名；预览与取出不写日志
+// TestVaultLogsOnlyCounts 写操作的运行日志只有计数与字段名（来源 auth），不含邮箱、密码、密钥、备注、验证码、来源名、到期日；
+// 预览与取出不写日志；只改到期日写“改到期=是”，值相同不写
 func TestVaultLogsOnlyCounts(t *testing.T) {
 	manager, _ := vaultTestManager(t)
 	ctx := context.Background()
@@ -124,14 +128,25 @@ func TestVaultLogsOnlyCounts(t *testing.T) {
 	if _, err := manager.ImportFamilies(ctx, vault.FamilyImportInput{Text: "main@example.com\nm1@example.com\n\nx@example.com\ny@example.com"}); err != nil {
 		t.Fatal(err)
 	}
-	created, err := manager.CreateFamily(ctx, vault.FamilyCreate{Primary: "n@example.com", Members: []string{"m1@example.com", "n1@example.com"}})
-	if err != nil || created.Status != "created" {
+	created, err := manager.CreateFamily(ctx, vault.FamilyCreate{Primary: "n@example.com", Members: []string{"m1@example.com", "n1@example.com"},
+		ExpiresOn: &[]string{vaultAppExpiry}[0]})
+	if err != nil || created.Status != "created" || created.Group == nil || created.Group.ExpiresOn != vaultAppExpiry {
 		t.Fatalf("新建 = %+v %v", created, err)
 	}
 	view, _ := manager.Vault(ctx, "")
 	updated, err := manager.UpdateFamily(ctx, view.Families[0].ID, vault.FamilyUpdate{Name: &[]string{"张家"}[0], Members: &[]string{"y@example.com", "z@example.com"}})
 	if err != nil || updated.Status != "replaced" {
 		t.Fatalf("编辑 = %+v %v", updated, err)
+	}
+	// 只改到期日：写一行“改到期=是”；再存一次同样的日期不改动、不写日志；预览不写日志
+	for _, input := range []vault.FamilyUpdate{
+		{ExpiresOn: &[]string{vaultAppRenewed}[0]},
+		{ExpiresOn: &[]string{vaultAppRenewed}[0]},
+		{DryRun: true, ExpiresOn: &[]string{""}[0]},
+	} {
+		if _, err := manager.UpdateFamily(ctx, view.Families[0].ID, input); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := manager.DissolveFamily(ctx, view.Families[0].ID, nil); err != nil {
 		t.Fatal(err)
@@ -150,16 +165,64 @@ func TestVaultLogsOnlyCounts(t *testing.T) {
 		"账号资料已删除 | 删除=1 | 不存在=1",
 		"家庭组录入 | 模式=按块 | 块=2 | 新建=2 | 替换成员=0 | 换主=0 | 未变化=0 | 拒绝=0 | 无法识别=0 | 移动邮箱=0 | 移出=0 | 自动解散=0",
 		"家庭组已新建 | 成员=3 | 移动邮箱=1 | 自动解散=1",
-		"家庭组已修改 | 新增成员=1 | 移出成员=0 | 换主=否 | 改名=是 | 改色=否 | 移动邮箱=0 | 自动解散=0",
+		"家庭组已修改 | 新增成员=1 | 移出成员=0 | 换主=否 | 改名=是 | 改色=否 | 改到期=否 | 移动邮箱=0 | 自动解散=0",
+		"家庭组已修改 | 新增成员=0 | 移出成员=0 | 换主=否 | 改名=否 | 改色=否 | 改到期=是 | 移动邮箱=0 | 自动解散=0",
 		"家庭组已解散 | 成员=3",
 	}
 	if !slices.Equal(messages, want) {
 		t.Fatalf("日志 =\n%s\n期望\n%s", strings.Join(messages, "\n"), strings.Join(want, "\n"))
 	}
 	all := strings.Join(serviceLogMessages(manager.requests), "\n")
-	for _, secret := range []string{"@example.com", vaultAppPassword, "Fake-Pass-App-0003", vaultAppKey, vaultAppNote, vaultAppSource, secret.TOTPCode.Code, "张家"} {
+	for _, secret := range []string{"@example.com", vaultAppPassword, "Fake-Pass-App-0003", vaultAppKey, vaultAppNote, vaultAppSource, secret.TOTPCode.Code, "张家",
+		vaultAppExpiry, vaultAppRenewed, "03-14", "04-30"} {
 		if strings.Contains(all, secret) {
 			t.Fatalf("日志不应含 %q: %s", secret, all)
+		}
+	}
+}
+
+// TestVaultFamilyChangeLogDocumented “家庭组已修改”这一行的字段（含改到期）与 docs/logging.md 的示例行、表格行逐个对上，
+// 字段改了而文档没跟上时失败
+func TestVaultFamilyChangeLogDocumented(t *testing.T) {
+	manager, _ := vaultTestManager(t)
+	manager.logFamilyChange(vault.FamilyBlockResult{Status: "updated", ExpiryChanged: true})
+	entries := vaultLogEntries(manager.requests)
+	if len(entries) != 1 {
+		t.Fatalf("日志 = %+v", entries)
+	}
+	// fieldNames 取“标题 | 键=值 | …”里各段的键（表格里的 \| 先还原；<是|否> 两侧没有空格，不会被拆开）
+	fieldNames := func(line string) []string {
+		parts := strings.Split(strings.ReplaceAll(line, `\|`, "|"), " | ")
+		var names []string
+		for _, part := range parts[1:] {
+			name, _, _ := strings.Cut(part, "=")
+			names = append(names, name)
+		}
+		return names
+	}
+	want := fieldNames(entries[0].Message)
+	if !slices.Contains(want, "改到期") {
+		t.Fatalf("日志没有“改到期”：%q", entries[0].Message)
+	}
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "logging.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var example, row string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "INFO  auth  家庭组已修改 | ") {
+			example = strings.TrimPrefix(line, "INFO  auth  ")
+		}
+		if strings.HasPrefix(line, "| `家庭组已修改 \\| ") {
+			row, _, _ = strings.Cut(strings.TrimPrefix(line, "| `"), "`")
+		}
+	}
+	if example == "" || row == "" {
+		t.Fatalf("docs/logging.md 里找不到“家庭组已修改”的示例行或表格行：示例=%q 表格=%q", example, row)
+	}
+	for label, line := range map[string]string{"示例行": example, "表格行": row} {
+		if got := fieldNames(line); !slices.Equal(got, want) {
+			t.Fatalf("docs/logging.md 的%s字段 = %v，代码为 %v", label, got, want)
 		}
 	}
 }

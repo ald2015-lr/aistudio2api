@@ -5,10 +5,13 @@ import { stateDotClass, stateKeys } from '@/accountState'
 import { copyText } from '@/clipboard'
 import { confirmAction } from '@/confirm'
 import {
-  FAMILY_CATEGORIES,
+  FAMILY_EXPIRY_CATEGORIES,
+  FAMILY_TIER_CATEGORIES,
   categoryCounts,
   categoryMatches,
   categoryTier,
+  compareByExpiry,
+  isExpiryCategory,
   isFamilyCategory,
   type FamilyCategory,
 } from '@/familyTier'
@@ -17,18 +20,23 @@ import type { Account, FamilyGroup } from '@/types'
 import {
   famClass,
   familiesBySeq,
+  familyShortDay,
   familyTierName,
   groupEmails,
   groupMembers,
   groupSize,
+  groupTitle,
   openAccountsView,
   openManualCopy,
   useFamilyStatus,
   vaultErrorText,
   vaultNotice,
   vaultWrite,
+  type FamilyCardFilter,
 } from '@/vault'
 import FamilyEditor from './FamilyEditor.vue'
+import FamilyExpiryBadge from './FamilyExpiryBadge.vue'
+import FamilyRenewDialog from './FamilyRenewDialog.vue'
 import FamilyTierTag from './FamilyTierTag.vue'
 import UiIcon from '../UiIcon.vue'
 import UiPager from '../UiPager.vue'
@@ -36,18 +44,26 @@ import UiPopover from '../UiPopover.vue'
 
 // FamilyCards 为家庭组卡片：按创建顺序、每页 24 张；卡片顶边为组色，主邮箱带皇冠与“主”标识，每个邮箱显示在账户列表里的状态点
 // 或“未存在”，可复制。菜单：编辑、在账户页查看本组、解散；成员：设为主邮箱、移出（移出最后一个成员 = 解散，要确认）。
-// 头部有组的权益标签（familyTier.ts 的分类，账户列表还不知道时不显示），筛选多“Ultra / Pro / Plus / Free / 未知”（0 的不显示）
+// 头部有组的权益标签与到期徽标（familyTier.ts 的分类与到期状态，账户列表还不知道时不显示；到期徽标点一下打开“已续费”弹框），
+// 筛选多“Ultra / Pro / Plus / Free / 未知”与“要处理 / 付费未填日期”（0 的不显示），排序可选“按到期日”（没填的在后）。
+// 菜单另有“已续费…”“不再续费”（清掉到期日，要确认）；解散与移出最后一个成员的确认框写明组带的到期日会一起删除。
+// initialFilter 为跳转带来的筛选（侧栏提示条“去查看”带 expiry:attention，这时按到期日排）
 const props = defineProps<{
   byEmail: ReadonlyMap<string, Account[]>
   accountsLoading: boolean
+  initialFilter?: FamilyCardFilter | undefined
 }>()
 const emit = defineEmits<{ import: [] }>()
 
 const { t, tf } = useI18n()
 const PAGE_SIZE = 24
 
-type CardFilter = 'all' | 'missing' | 'over' | FamilyCategory
-const filter = ref<CardFilter>('all')
+const filter = ref<FamilyCardFilter>(props.initialFilter ?? 'all')
+// sortMode 为卡片顺序：seq 按创建顺序，expiry 按到期日（[到期日（没填的在后）, seq]）
+const sortMode = ref<'seq' | 'expiry'>(
+  props.initialFilter !== undefined && isExpiryCategory(props.initialFilter) ? 'expiry' : 'seq',
+)
+const renewing = shallowRef<FamilyGroup | null>(null)
 const query = ref('')
 const page = ref(1)
 const pageSize = ref(PAGE_SIZE)
@@ -77,7 +93,7 @@ const counts = computed(() => {
 
 const filtered = computed(() => {
   const term = query.value.trim().toLowerCase()
-  return familiesBySeq.value.filter((group) => {
+  const list = familiesBySeq.value.filter((group) => {
     if (filter.value === 'missing' && missingOf(group) === 0) return false
     if (filter.value === 'over' && groupSize(group) <= 6) return false
     if (
@@ -91,12 +107,13 @@ const filtered = computed(() => {
       groupEmails(group).some((email) => email.includes(term))
     )
   })
+  return sortMode.value === 'expiry' ? list.sort(compareByExpiry) : list
 })
 
 const pageCards = computed(() =>
   filtered.value.slice((page.value - 1) * PAGE_SIZE, page.value * PAGE_SIZE),
 )
-watch([filter, query], () => {
+watch([filter, query, sortMode], () => {
   page.value = 1
 })
 watch(
@@ -138,12 +155,20 @@ async function run(key: string, work: () => Promise<unknown>, done: string): Pro
   }
 }
 
+// expiryClause 为确认框里追加的一句：组带着到期日时写明会一起删除
+function expiryClause(group: FamilyGroup): string {
+  return group.expires_on
+    ? ' ' + tf('family.dissolveConfirmExpiry', { date: familyShortDay(group.expires_on) })
+    : ''
+}
+
 async function dissolve(group: FamilyGroup): Promise<void> {
   menuOpen.value = ''
-  const message = tf('family.dissolveConfirm', {
-    group: group.name || group.primary,
-    count: groupSize(group),
-  })
+  const message =
+    tf('family.dissolveConfirm', {
+      group: group.name || group.primary,
+      count: groupSize(group),
+    }) + expiryClause(group)
   if (!(await confirmAction(message, t('family.dissolve')))) return
   await run(
     `dissolve:${group.id}`,
@@ -166,7 +191,8 @@ async function removeMember(group: FamilyGroup, email: string): Promise<void> {
   menuOpen.value = ''
   const rest = groupMembers(group).filter((member) => member !== email)
   if (rest.length === 0) {
-    if (!(await confirmAction(t('family.lastMemberConfirm'), t('family.dissolve')))) return
+    const message = t('family.lastMemberConfirm') + expiryClause(group)
+    if (!(await confirmAction(message, t('family.dissolve')))) return
     await run(
       `dissolve:${group.id}`,
       () => api.dissolveFamily(group.id, group.rev),
@@ -188,25 +214,73 @@ function viewInAccounts(group: FamilyGroup): void {
   openAccountsView({ family: group.id })
 }
 
+function openRenew(group: FamilyGroup): void {
+  menuOpen.value = ''
+  renewing.value = group
+}
+
+// pickDate 为“已续费”弹框里的“自己选日期”：关掉弹框、打开编辑框
+function pickDate(group: FamilyGroup): void {
+  renewing.value = null
+  editing.value = group
+}
+
+// stopRenew 为“不再续费”：确认后清掉到期日（带 rev），核对返回的组确实没有日期了（旧版服务端会忽略这个字段）
+async function stopRenew(group: FamilyGroup): Promise<void> {
+  menuOpen.value = ''
+  const message = tf('family.stopRenewConfirm', {
+    group: groupTitle(group),
+    date: group.expires_on ?? '',
+  })
+  if (!(await confirmAction(message, t('family.stopRenew')))) return
+  working.value = `expiry:${group.id}`
+  try {
+    const result = await vaultWrite(
+      api.updateFamily(group.id, { dry_run: false, rev: group.rev, expires_on: '' }),
+    )
+    if (result.group === undefined || (result.group.expires_on ?? '') !== '')
+      vaultNotice(t('family.expiryNotSaved'), 'error')
+    else vaultNotice(t('family.stopRenewDone'))
+  } catch (error) {
+    vaultNotice(vaultErrorText(error), 'error')
+  } finally {
+    working.value = ''
+  }
+}
+
 const filterOptions = computed(() => [
   { value: 'all' as const, label: t('family.filterAll'), count: counts.value.all },
   { value: 'missing' as const, label: t('family.filterMissing'), count: counts.value.missing },
   { value: 'over' as const, label: t('family.filterOverSix'), count: counts.value.over },
 ])
 
-// tierOptions 为按权益筛选（组数；0 的不显示，正选着的除外）
-const tierOptions = computed(() => {
-  const counts = categoryCounts(
+const categoryGroupCounts = computed(() =>
+  categoryCounts(
     familiesBySeq.value.map((group) => group.id),
     new Map(),
     familyStatus.value,
-  )
-  return FAMILY_CATEGORIES.flatMap((category) => {
-    const count = counts.get(category)?.groups ?? 0
+  ),
+)
+
+// tierOptions、expiryOptions 为按权益、按到期筛选（组数；0 的不显示，正选着的除外）
+const tierOptions = computed(() =>
+  FAMILY_TIER_CATEGORIES.flatMap((category) => {
+    const count = categoryGroupCounts.value.get(category)?.groups ?? 0
     if (count === 0 && filter.value !== category) return []
     return [{ value: category, label: familyTierName(categoryTier(category)), count }]
-  })
-})
+  }),
+)
+const expiryOptions = computed(() =>
+  FAMILY_EXPIRY_CATEGORIES.flatMap((category: FamilyCategory) => {
+    const count = categoryGroupCounts.value.get(category)?.groups ?? 0
+    if (count === 0 && filter.value !== category) return []
+    const label = t(
+      category === 'expiry:attention' ? 'family.filterAttention' : 'family.filterUnset',
+    )
+    const help = t(category === 'expiry:attention' ? 'family.attentionHelp' : 'family.unsetHelp')
+    return [{ value: category, label, count, help }]
+  }),
+)
 </script>
 
 <template>
@@ -250,6 +324,30 @@ const tierOptions = computed(() => {
           <span class="seg-count">{{ option.count }}</span>
         </button>
       </div>
+      <div v-if="expiryOptions.length > 0" class="seg" data-testid="family-expiry-filter">
+        <button
+          v-for="option in expiryOptions"
+          :key="option.value"
+          v-tooltip="option.help"
+          class="seg-item"
+          :class="{ active: filter === option.value }"
+          type="button"
+          :data-filter="option.value"
+          @click="filter = option.value"
+        >
+          {{ option.label }}
+          <span class="seg-count">{{ option.count }}</span>
+        </button>
+      </div>
+      <select
+        v-model="sortMode"
+        class="input w-auto"
+        :aria-label="t('family.sortLabel')"
+        data-testid="family-sort"
+      >
+        <option value="seq">{{ t('family.sortSeq') }}</option>
+        <option value="expiry">{{ t('family.sortExpiry') }}</option>
+      </select>
       <span class="flex-1"></span>
       <button class="btn" type="button" @click="emit('import')">
         <UiIcon name="upload" :size="14" />
@@ -291,6 +389,13 @@ const tierOptions = computed(() => {
             :status="familyStatus.get(group.id)!"
             class="max-w-[55%]"
           />
+          <FamilyExpiryBadge
+            v-if="familyStatus.get(group.id)"
+            :status="familyStatus.get(group.id)!"
+            :expires-on="group.expires_on"
+            renewable
+            @renew="openRenew(group)"
+          />
           <span
             class="shrink-0 text-xs"
             :class="groupSize(group) > 6 ? 'text-amber-300' : 'text-gray-400'"
@@ -315,6 +420,24 @@ const tierOptions = computed(() => {
                 @click="((menuOpen = ''), (editing = group))"
               >
                 {{ t('family.edit') }}
+              </button>
+              <button
+                class="rounded px-2 py-1.5 text-left text-gray-200 hover:bg-raised"
+                type="button"
+                data-testid="family-renew-open"
+                @click="openRenew(group)"
+              >
+                {{ t('family.renew') }}
+              </button>
+              <button
+                v-if="group.expires_on"
+                class="rounded px-2 py-1.5 text-left text-gray-200 hover:bg-raised"
+                type="button"
+                :disabled="working !== ''"
+                data-testid="family-stop-renew"
+                @click="stopRenew(group)"
+              >
+                {{ t('family.stopRenew') }}
               </button>
               <button
                 class="rounded px-2 py-1.5 text-left text-gray-200 hover:bg-raised"
@@ -427,7 +550,14 @@ const tierOptions = computed(() => {
     <FamilyEditor
       v-if="editing !== null"
       :group="editing === 'new' ? undefined : editing"
+      :status="editing === 'new' ? undefined : familyStatus.get(editing.id)"
       @close="editing = null"
+    />
+    <FamilyRenewDialog
+      v-if="renewing !== null"
+      :group="renewing"
+      @close="renewing = null"
+      @pick="pickDate"
     />
   </div>
 </template>

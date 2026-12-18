@@ -70,7 +70,18 @@ import {
   quotaProbeSection,
 } from '@/quotaProbe'
 import { readStorage, writeStorage } from '@/storage'
-import { profileEditor, setVaultNoticeHandler, vaultDraftDirty, vaultNav } from '@/vault'
+import {
+  familyToday,
+  openVaultView,
+  profileEditor,
+  setVaultNoticeHandler,
+  startVaultBackgroundRefresh,
+  useAccountIndex,
+  useFamilyStatus,
+  vaultDraftDirty,
+  vaultNav,
+} from '@/vault'
+import { attentionSummary, bannerDismissKey, bannerVisible } from '@/familyTier'
 
 const { availableLocales, locale, setLocale, t, tf } = useI18n()
 // 用量页按需加载：图表库只在打开用量页时下载，不进入主包。服务升级后旧页面载入旧版的块会失败，
@@ -1067,14 +1078,24 @@ async function toggleEgress(egress: EgressStatus): Promise<void> {
   }
 }
 
-// navBadge 在导航项旁显示账户就绪数与活动请求数
+// navBadge 在导航项旁显示账户就绪数、活动请求数，以及“资料与家庭组”旁要处理的家庭组数（红或黄底，见 navBadgeTone）
 function navBadge(id: TabID): string {
+  if (id === 'vault') {
+    const count = familySummary.value.red + familySummary.value.yellow
+    return count > 0 ? String(count) : ''
+  }
   if (status.value === null) return ''
   if (id === 'accounts') return `${status.value.accounts.ready}/${status.value.accounts.total}`
   if (id === 'requests' && status.value.active_requests > 0) {
     return String(status.value.active_requests)
   }
   return ''
+}
+
+// navBadgeTone 为导航徽标的底色：家庭组有已掉档的为红、只有要核对的为黄；其余照旧
+function navBadgeTone(id: TabID): string {
+  if (id !== 'vault') return 'bg-black/20 opacity-80'
+  return familySummary.value.red > 0 ? 'bg-red-600 text-white' : 'bg-amber-400 text-black'
 }
 
 const statusTextColor = computed(() => {
@@ -1408,8 +1429,45 @@ watch(
 setVaultNoticeHandler(showNotice)
 useUnsavedGuard(() => vaultDraftDirty() || profileEditor.open)
 
+// 家庭组到期提醒（设计第四节 4.2）：App 一直持有账户列表，按它算各组的分类与到期状态（与账户页、资料页同一份算法，useFamilyStatus）。
+// 侧栏提示条哪个页签都看得到：有已掉档（红）时红底、不能关；只有要核对（黄）时黄底，可以“今天不再提示”（只记在这台浏览器，
+// 第二天或要处理的组有变化时重新出现）；“去查看”打开资料页的家庭组卡片并筛“要处理”；生成服务没在运行时加一句权益不会刷新。
+// 数据由 startVaultBackgroundRefresh 在挂载时拉一次、之后每 15 分钟与窗口回到前台时刷新（只走本机管理接口）
+const FAMILY_BANNER_STORAGE_KEY = 'aistudio2api_family_banner_dismissed'
+const familyBannerDismissed = ref(readStorage(FAMILY_BANNER_STORAGE_KEY))
+const appAccountIndex = useAccountIndex(() => accounts.value)
+const appFamilyStatus = useFamilyStatus(
+  () => appAccountIndex.value.byEmail,
+  () => !loading.accounts && !(errors.accounts !== '' && accounts.value.length === 0),
+)
+const familySummary = computed(() => attentionSummary(appFamilyStatus.value))
+const familyBanner = computed(() => {
+  const summary = familySummary.value
+  if (!bannerVisible(summary, familyBannerDismissed.value, familyToday.value)) return null
+  const parts: string[] = []
+  if (summary.red > 0) parts.push(tf('family.bannerRed', { count: summary.red }))
+  if (summary.yellow > 0) parts.push(tf('family.bannerYellow', { count: summary.yellow }))
+  return {
+    red: summary.red > 0,
+    text: tf('family.bannerTitle', { detail: parts.join(' · ') }),
+    stopped: serviceState.value !== 'running',
+  }
+})
+
+function dismissFamilyBanner(): void {
+  const key = bannerDismissKey(familySummary.value, familyToday.value)
+  familyBannerDismissed.value = key
+  writeStorage(FAMILY_BANNER_STORAGE_KEY, key)
+}
+
+function openFamilyAttention(): void {
+  openVaultView({ sub: 'families', familyFilter: 'expiry:attention' })
+}
+let stopVaultBackground: (() => void) | undefined
+
 onMounted(async () => {
   document.title = t('app.title')
+  stopVaultBackground = startVaultBackgroundRefresh()
   statusTimer = window.setInterval(() => void pollStatus(), 3000)
   await refreshAll()
   eventConnection = openAdminEvents(
@@ -1437,6 +1495,7 @@ watch(locale, () => {
 })
 
 onUnmounted(() => {
+  stopVaultBackground?.()
   eventConnection?.close()
   if (statusTimer !== undefined) window.clearInterval(statusTimer)
   if (logFlushTimer !== undefined) window.clearTimeout(logFlushTimer)
@@ -1497,7 +1556,14 @@ onUnmounted(() => {
           {{ t(item.label) }}
           <span
             v-if="navBadge(item.id) !== ''"
-            class="ml-auto rounded bg-black/20 px-1.5 font-mono text-[11px] leading-5 opacity-80"
+            class="ml-auto rounded px-1.5 font-mono text-[11px] leading-5"
+            :class="navBadgeTone(item.id)"
+            :aria-label="
+              item.id === 'vault'
+                ? tf('family.navAttention', { count: navBadge(item.id) })
+                : undefined
+            "
+            :data-testid="item.id === 'vault' ? 'nav-family-attention' : undefined"
           >
             {{ navBadge(item.id) }}
           </span>
@@ -1560,6 +1626,48 @@ onUnmounted(() => {
             >
               {{ t('app.proPoolNoticeOpen') }}
             </button>
+          </p>
+        </div>
+        <!-- 家庭组到期提醒：红（已掉档）不可关闭，黄（要核对）可“今天不再提示”；“去查看”打开家庭组卡片并筛“要处理” -->
+        <div
+          v-if="familyBanner"
+          v-tooltip="t('family.bannerHelp')"
+          class="mb-3 rounded border px-2 py-1.5 text-[11px] leading-4"
+          :class="
+            familyBanner.red
+              ? 'border-red-500/50 bg-red-500/15 text-red-200'
+              : 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+          "
+          :role="familyBanner.red ? 'alert' : 'status'"
+          data-testid="family-banner"
+          :data-tone="familyBanner.red ? 'red' : 'yellow'"
+        >
+          <div class="flex items-start gap-1">
+            <p class="min-w-0 flex-1 font-bold break-words">
+              {{ familyBanner.text }}
+              <button
+                type="button"
+                class="whitespace-nowrap font-normal underline underline-offset-2 hover:text-white"
+                data-testid="family-banner-open"
+                @click="openFamilyAttention"
+              >
+                {{ t('family.bannerOpen') }} ›
+              </button>
+            </p>
+            <button
+              v-if="!familyBanner.red"
+              type="button"
+              class="shrink-0 rounded p-0.5 text-amber-300 transition hover:bg-amber-500/20 hover:text-white"
+              :aria-label="t('family.bannerDismiss')"
+              :title="t('family.bannerDismiss')"
+              data-testid="family-banner-dismiss"
+              @click="dismissFamilyBanner"
+            >
+              <UiIcon name="close" :size="12" />
+            </button>
+          </div>
+          <p v-if="familyBanner.stopped" class="mt-0.5 break-words font-normal">
+            {{ t('family.bannerServiceStopped') }}
           </p>
         </div>
         <div class="mb-2 text-xs text-gray-500">{{ t('app.status') }}</div>

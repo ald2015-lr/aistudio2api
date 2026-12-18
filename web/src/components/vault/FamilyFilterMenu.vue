@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import {
-  FAMILY_CATEGORIES,
+  FAMILY_EXPIRY_CATEGORIES,
+  FAMILY_TIER_CATEGORIES,
   categoryTier,
   isFamilyCategory,
+  isTierCategory,
+  needsAttention,
   type CategoryCount,
   type FamilyCategory,
   type FamilyStatus,
@@ -21,6 +24,7 @@ import {
   vaultData,
   type FamilyFilter,
 } from '@/vault'
+import FamilyExpiryBadge from './FamilyExpiryBadge.vue'
 import FamilyTierTag from './FamilyTierTag.vue'
 import UiIcon from '../UiIcon.vue'
 import UiPopover from '../UiPopover.vue'
@@ -28,8 +32,9 @@ import UiPopover from '../UiPopover.vue'
 // FamilyFilterMenu 为家庭组下拉（账户页筛选栏、资料列表共用）：触发按钮与 select.input 同高同边框；弹层里是固定选项（带计数）与
 // “按组选择”（搜索主邮箱或名称，色点 + 名称 · 主邮箱 + 计数 + 人数，最多渲染 100 项）。原生 select 与 UiSelect 画不了色点，
 // 几百个组也要能搜索，所以自绘。键盘：↑↓ 移动、Enter 选中、Esc 关闭。
-// 传了 categories（账户页）时，固定选项之后多一行“按权益”小块（组数，0 的不显示）：它们是普通按钮，Tab 能到、aria-pressed 表示选中，
-// 不进上下键的列表（items 与组项序号不变）；传了 statuses 时“按组选择”的每一项加权益标签（资料页只传它，不出小块）
+// 传了 categories（账户页）时，固定选项之后多一行“按权益”小块与一行“按到期”小块（要处理、付费未填日期；组数，0 的不显示）：
+// 它们是普通按钮，Tab 能到、aria-pressed 表示选中，不进上下键的列表（items 与组项序号不变）；传了 statuses 时“按组选择”的每一项
+// 加权益标签，要处理的组再加到期徽标（平时不占位置；资料页只传 statuses，不出小块）
 type Mode = 'all' | 'grouped' | 'in' | 'primary' | 'member' | 'none'
 
 const props = withDefaults(
@@ -113,33 +118,67 @@ const currentCategory = computed<FamilyCategory | null>(() =>
 )
 
 function categoryLabel(category: FamilyCategory): string {
+  if (category === 'expiry:attention') return t('family.onlyAttention')
+  if (category === 'expiry:unset') return t('family.onlyUnset')
   const tier = categoryTier(category)
   return tier === 'unknown' ? t('family.tierOnlyUnknown') : tf('family.tierOnly', { tier })
 }
 
-// chips 为“按权益”小块：组数为 0 的不显示（正选着的除外）；悬停写“N 组 · M 个账户”，有组没有账户行时写明到卡片看
-const chips = computed(() => {
+// chipHelp 为小块的悬停：“N 组 · M 个账户”（按到期的小块前面先写含义），有组没有账户行时写明到卡片看
+function chipHelp(category: FamilyCategory, count: CategoryCount): string {
+  const sep = t('common.clauseSep')
+  const parts = [tf('family.tierChipHelp', { groups: count.groups, rows: count.rows })]
+  if (category === 'expiry:attention') parts.unshift(t('family.attentionHelp'))
+  if (category === 'expiry:unset') parts.unshift(t('family.unsetHelp'))
+  if (count.empty > 0) parts.push(tf('family.tierChipEmpty', { count: count.empty }))
+  return parts.join(sep)
+}
+
+// chipsOf 为一行小块：组数为 0 的不显示（正选着的除外）
+function chipsOf(categories: readonly FamilyCategory[]) {
   const counts = props.categories
   if (counts === undefined) return []
-  return FAMILY_CATEGORIES.flatMap((category) => {
+  return categories.flatMap((category) => {
     const count = counts.get(category) ?? { groups: 0, rows: 0, empty: 0 }
     if (count.groups === 0 && model.value !== category) return []
-    const tier = categoryTier(category)
-    const help = tf('family.tierChipHelp', { groups: count.groups, rows: count.rows })
+    const tier = isTierCategory(category) ? categoryTier(category) : null
     return [
       {
         category,
-        tier,
-        name: familyTierName(tier),
+        className:
+          tier !== null
+            ? familyTierClass(tier)
+            : category === 'expiry:attention'
+              ? 'tag-expiry-yellow'
+              : 'tag-expiry-faint',
+        name:
+          tier !== null
+            ? familyTierName(tier)
+            : t(category === 'expiry:attention' ? 'family.filterAttention' : 'family.filterUnset'),
         groups: count.groups,
-        help:
-          count.empty > 0
-            ? `${help}${t('common.clauseSep')}${tf('family.tierChipEmpty', { count: count.empty })}`
-            : help,
+        help: chipHelp(category, count),
       },
     ]
   })
-})
+}
+
+// tierChips、expiryChips 为“按权益”“按到期”两行小块
+const tierChips = computed(() => chipsOf(FAMILY_TIER_CATEGORIES))
+const expiryChips = computed(() => chipsOf(FAMILY_EXPIRY_CATEGORIES))
+const chipRows = computed(() => [
+  {
+    key: 'tier',
+    title: 'family.tierPick' as const,
+    testid: 'family-tier-chips',
+    chips: tierChips.value,
+  },
+  {
+    key: 'expiry',
+    title: 'family.expiryPick' as const,
+    testid: 'family-expiry-chips',
+    chips: expiryChips.value,
+  },
+])
 
 function toggleCategory(category: FamilyCategory): void {
   model.value = model.value === category ? 'all' : category
@@ -268,32 +307,31 @@ watch(term, () => {
           }}</span>
         </button>
       </div>
-      <template v-if="unavailable === '' && chips.length > 0">
-        <div class="mx-1 my-1.5 flex items-center gap-2 text-[11px] text-gray-500">
-          <span class="h-px flex-1 bg-line"></span>
-          {{ t('family.tierPick') }}
-          <span class="h-px flex-1 bg-line"></span>
-        </div>
-        <div class="flex flex-wrap gap-1.5 px-1 pb-0.5" data-testid="family-tier-chips">
-          <button
-            v-for="chip in chips"
-            :key="chip.category"
-            v-tooltip="chip.help"
-            type="button"
-            class="tag h-6 cursor-pointer gap-1.5 px-2 transition hover:brightness-125"
-            :class="[
-              familyTierClass(chip.tier),
-              model === chip.category ? 'ring-1 ring-blue-400' : '',
-            ]"
-            :aria-pressed="model === chip.category"
-            :aria-label="`${categoryLabel(chip.category)} ${chip.help}`"
-            data-family-chip
-            :data-category="chip.category"
-            @click="toggleCategory(chip.category)"
-          >
-            {{ chip.name }}<span class="font-mono opacity-80">{{ chip.groups }}</span>
-          </button>
-        </div>
+      <template v-for="row in chipRows" :key="row.key">
+        <template v-if="unavailable === '' && row.chips.length > 0">
+          <div class="mx-1 my-1.5 flex items-center gap-2 text-[11px] text-gray-500">
+            <span class="h-px flex-1 bg-line"></span>
+            {{ t(row.title) }}
+            <span class="h-px flex-1 bg-line"></span>
+          </div>
+          <div class="flex flex-wrap gap-1.5 px-1 pb-0.5" :data-testid="row.testid">
+            <button
+              v-for="chip in row.chips"
+              :key="chip.category"
+              v-tooltip="chip.help"
+              type="button"
+              class="tag h-6 cursor-pointer gap-1.5 px-2 transition hover:brightness-125"
+              :class="[chip.className, model === chip.category ? 'ring-1 ring-blue-400' : '']"
+              :aria-pressed="model === chip.category"
+              :aria-label="`${categoryLabel(chip.category)} ${chip.help}`"
+              data-family-chip
+              :data-category="chip.category"
+              @click="toggleCategory(chip.category)"
+            >
+              {{ chip.name }}<span class="font-mono opacity-80">{{ chip.groups }}</span>
+            </button>
+          </div>
+        </template>
       </template>
       <template v-if="unavailable === '' && familiesBySeq.length > 0">
         <div class="mx-1 my-1.5 flex items-center gap-2 text-[11px] text-gray-500">
@@ -340,6 +378,12 @@ watch(term, () => {
               :status="statuses.get(group.id)!"
               compact
               class="shrink-0"
+            />
+            <FamilyExpiryBadge
+              v-if="statuses?.get(group.id) && needsAttention(statuses.get(group.id)!.alert)"
+              :status="statuses.get(group.id)!"
+              :expires-on="group.expires_on"
+              compact
             />
             <span class="font-mono text-gray-500">({{ groupCounts.get(group.id) ?? 0 }})</span>
             <span

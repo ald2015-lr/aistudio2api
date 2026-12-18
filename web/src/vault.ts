@@ -4,9 +4,14 @@ import { trackPendingWrite } from '@/assetRecovery'
 import { copyText } from '@/clipboard'
 import {
   categoryMatches,
+  dayNumber,
+  expiryBadgeKind,
+  expiryHelpNote,
   familyStatuses,
   isFamilyCategory,
+  shortDay,
   tierNotes,
+  type ExpiryHelpNote,
   type FamilyCategory,
   type FamilyStatus,
   type GroupTier,
@@ -30,7 +35,8 @@ import type {
 // 账号资料（密码、辅助邮箱、2FA、备注）与家庭组的前端数据：资料页与账户页共用同一份。
 // 约定：
 // - 数据只经 GET /api/vault 拉取（不走 SSE）：页面挂载时、60 秒轮询（有页面在用且窗口可见时）、窗口回到前台、每次写操作之后；
-//   带 since，没变时服务端只回 unchanged
+//   另外 App 挂载时拉一次，之后每 15 分钟与窗口回到前台时在没有页面轮询时各问一次（侧栏的家庭组到期提示要用，见
+//   startVaultBackgroundRefresh）。带 since，没变时服务端只回 unchanged
 // - profiles、families 整体替换（shallowRef + Object.freeze），索引在 computed 里一次 O(n) 建 Map，组件里只做 O(1) 查找
 // - 打码视图之外的明文（取出、导出的结果）不进这里：复制按钮拿到后立即复制、丢弃；手动复制框与“显示 30 秒”关掉即清空
 // - 导入草稿（粘贴的文本、选的文件、预览）只在这个模块的内存里，不写本地存储；导入成功后清空
@@ -239,6 +245,43 @@ export function useVaultData(): void {
   })
 }
 
+// VAULT_BACKGROUND_MS 为没有页面在轮询时的后台刷新间隔（侧栏的家庭组到期提示用；只走本机管理接口，不涉及 Google）
+const VAULT_BACKGROUND_MS = 15 * 60_000
+// FAMILY_TODAY_CHECK_MS 为检查“今天”是否已过零点的间隔
+const FAMILY_TODAY_CHECK_MS = 60_000
+
+// familyToday 为本地的今天（家庭组到期的“剩 N 天”与颜色按它算）：computed 里直接 new Date() 过了零点不会重算，所以由
+// startVaultBackgroundRefresh 每分钟与窗口回到前台时看一次日期，变了才换（只换日期变了的那一次，不会每分钟触发重算）
+export const familyToday = shallowRef(new Date())
+
+function checkFamilyToday(): void {
+  const now = new Date()
+  if (dayNumber(now) !== dayNumber(familyToday.value)) familyToday.value = now
+}
+
+// startVaultBackgroundRefresh 由 App 在挂载时调用一次：立即拉一次资料与家庭组；之后每 15 分钟、窗口回到前台时各问一次“有没有变”，
+// 只在窗口可见、且没有账户页或资料页在做 60 秒轮询时才问（它们在用时由 useVaultData 负责，免得重复）；每分钟检查一次日期。
+// 返回停止函数
+export function startVaultBackgroundRefresh(): () => void {
+  void refreshVault()
+  const idle = () => document.visibilityState === 'visible' && users === 0
+  const refreshTimer = window.setInterval(() => {
+    if (idle()) void refreshVault()
+  }, VAULT_BACKGROUND_MS)
+  const todayTimer = window.setInterval(checkFamilyToday, FAMILY_TODAY_CHECK_MS)
+  const onVisible = () => {
+    if (document.visibilityState !== 'visible') return
+    checkFamilyToday()
+    if (idle()) void refreshVault()
+  }
+  document.addEventListener('visibilitychange', onVisible)
+  return () => {
+    window.clearInterval(refreshTimer)
+    window.clearInterval(todayTimer)
+    document.removeEventListener('visibilitychange', onVisible)
+  }
+}
+
 // vaultWrite 执行一次写操作（登记为在途写操作），成功后刷新数据；失败照常抛给调用方
 export async function vaultWrite<T>(work: Promise<T>): Promise<T> {
   const result = await trackPendingWrite(work)
@@ -285,11 +328,16 @@ export function vaultErrorText(error: unknown, fallback?: (error: unknown) => st
 export type VaultSubTab = 'profiles' | 'families' | 'import' | 'familyImport'
 export type ProfileListFilter = 'all' | 'exists' | 'missing' | 'totp'
 
+// FamilyCardFilter 为家庭组卡片的筛选：全部、有未存在成员、超过 6 人，以及按权益、要处理、付费未填日期（familyTier.ts 的 FamilyCategory）
+export type FamilyCardFilter = 'all' | 'missing' | 'over' | FamilyCategory
+
 export interface VaultViewRequest {
   sub: VaultSubTab
   filter?: ProfileListFilter
   // family 为资料列表按这个家庭组筛选（组编号）
   family?: string
+  // familyFilter 为家庭组卡片的筛选（侧栏提示条“去查看”打开卡片并筛“要处理”）
+  familyFilter?: FamilyCardFilter
 }
 
 export const vaultNav = reactive({
@@ -443,7 +491,8 @@ export function hasControl(value: string, allowNewline = false): boolean {
 
 // FamilyFilter 为家庭组下拉的取值：grouped 为按家庭组显示（不筛选，按组排列），in 为仅家庭组账户（分组显示），
 // primary、member 为仅主邮箱、仅子成员，none 为非家庭组，group:<编号> 为只看这一组（分组显示），
-// tier:<权益> 为只看这一类家庭组（“按权益”小块，分组显示；见 familyTier.ts 的 FamilyCategory）
+// tier:<权益> 为只看这一类家庭组（“按权益”小块），expiry:attention、expiry:unset 为要处理、付费未填日期的组（“按到期”小块；
+// 分组显示，组按到期日排列）。后两类见 familyTier.ts 的 FamilyCategory
 export type FamilyFilter =
   'all' | 'grouped' | 'in' | 'primary' | 'member' | 'none' | `group:${string}` | FamilyCategory
 
@@ -452,8 +501,9 @@ export function familyFilterGroup(filter: FamilyFilter): string {
   return filter.startsWith('group:') ? filter.slice('group:'.length) : ''
 }
 
-// familyFilterMatches 判断一个邮箱的家庭组身份是否符合筛选（all、grouped 不筛选）。statuses 为各组的权益分类（useFamilyStatus），
-// 只有按权益筛选（tier:*）时用到：分类在 familyTier.ts 的 categoryMatches 里判断；不传时这类筛选一个都不匹配，其他取值的行为不变
+// familyFilterMatches 判断一个邮箱的家庭组身份是否符合筛选（all、grouped 不筛选）。statuses 为各组的分类与到期状态（useFamilyStatus），
+// 只有按权益、按到期筛选（tier:*、expiry:*）时用到：在 familyTier.ts 的 categoryMatches 里判断；不传时这类筛选一个都不匹配，
+// 其他取值的行为不变
 export function familyFilterMatches(
   filter: FamilyFilter,
   membership: FamilyMembership | undefined,
@@ -495,23 +545,25 @@ export function groupTitle(group: Pick<FamilyGroup, 'name' | 'primary'>): string
   return group.name ? `${group.name} · ${group.primary}` : group.primary
 }
 
-// ---------- 家庭组权益分类（判断都在 familyTier.ts，这里只转调与出显示文字） ----------
+// ---------- 家庭组权益分类与到期（判断都在 familyTier.ts，这里只转调与出显示文字） ----------
 
-// useFamilyStatus 为每个家庭组的权益分类（组编号 → 分类状态），账户页、资料页共用同一份算法。byEmail 为账户索引
+// useFamilyStatus 为每个家庭组的权益分类与到期状态（组编号 → 状态），App、账户页、资料页共用同一份算法。byEmail 为账户索引
 // （useAccountIndex 的 byEmail），ready 为账户列表已知（载入中、或载入失败且一个账户都没有时为假）。
-// 账户列表不知道、家庭组还没拉到或家庭组文件出错时为空：不显示分类，免得闪一下“未知”（判断在 familyTier.ts 的 familyStatuses）
+// 账户列表不知道、家庭组还没拉到或家庭组文件出错时为空：不显示分类与到期提醒，免得闪一下“未知”（判断在 familyTier.ts 的
+// familyStatuses）。没有家庭组时不碰账户索引（App 一直挂着，不为空数据建索引）。今天取 familyToday，过了零点跟着重算
 export function useFamilyStatus(
   byEmail: () => ReadonlyMap<string, readonly Account[]>,
   ready: () => boolean,
 ) {
   return computed<ReadonlyMap<string, FamilyStatus>>(() => {
     const data = vaultData.value
-    if (data === null) return new Map()
+    if (data === null || data.families.length === 0) return new Map()
     return familyStatuses(
       data.families,
       byEmail(),
       ready(),
       data.errors.some((entry) => entry.file === 'families'),
+      familyToday.value,
     )
   })
 }
@@ -539,30 +591,31 @@ export function familyTierClass(tier: Tier): string {
 }
 
 const TIER_NOTE_KEYS: Record<TierNote, TranslationKey> = {
-  byMembers: 'family.tierByMembers',
   stale: 'family.tierStale',
-  primaryStale: 'family.tierPrimaryStale',
 }
 
-// familyTierNotes 为权益标签旁的灰色小字（选哪几条在 familyTier.ts 的 tierNotes）：按成员推断、权益可能过时（全组都不新鲜）
-// 或主邮箱权益可能过时（按新鲜成员定档时）
+// familyTierNotes 为权益标签旁的灰色小字（选哪几条在 familyTier.ts 的 tierNotes）：主邮箱只有旧值时“权益可能过时”
 export function familyTierNotes(info: GroupTier): string[] {
   const { t } = useI18n()
   return tierNotes(info).map((note) => t(TIER_NOTE_KEYS[note]))
 }
 
-// familyTierHelp 为权益标签的悬停说明：依据、可能过时的原因、疑似刚掉档，以及已读到权益、与整组不同的邮箱（逐个列出邮箱和档）
+// familyTierHelp 为权益标签的悬停说明：依据（只按主邮箱）、未知或可能过时的原因、疑似刚掉档，以及已读到权益、与整组不同的邮箱
+// （逐个列出邮箱和档）
 export function familyTierHelp(info: GroupTier): string {
   const { t, tf } = useI18n()
   const tier = familyTierName(info.tier)
   const parts: string[] = []
-  if (info.tier === 'unknown') parts.push(t('family.tierHelpUnknown'))
+  if (info.tier === 'unknown')
+    parts.push(
+      t(
+        info.primary === 'missing'
+          ? 'family.tierHelpPrimaryMissing'
+          : 'family.tierHelpPrimaryUnread',
+      ),
+    )
   else if (!info.fresh) parts.push(tf('family.tierHelpStale', { tier }))
-  else if (info.basis === 'primary') parts.push(tf('family.tierHelpPrimary', { tier }))
-  else if (info.primary === 'missing') parts.push(tf('family.tierHelpMissing', { tier }))
-  else if (info.primary === 'unknown') parts.push(tf('family.tierHelpUnread', { tier }))
-  else parts.push(tf('family.tierHelpPrimaryOld', { tier }))
-  if (info.basis === 'members') parts.push(t('family.tierHelpGuess'))
+  else parts.push(tf('family.tierHelpPrimary', { tier }))
   if (info.primary === 'stale') parts.push(t('family.tierHelpPrimaryStale'))
   if (info.suspectDrop !== null)
     parts.push(tf('family.suspectDropHelp', { tier, members: familyTierName(info.suspectDrop) }))
@@ -579,16 +632,115 @@ export function familyTierHelp(info: GroupTier): string {
   return parts.join(' ')
 }
 
-// familyTierLine 为“主/子”徽标悬停说明里追加的一句：家庭组权益与依据（不加徽标外观，账户行本来就有权益列）
-export function familyTierLine(info: GroupTier): string {
+// familyTierLine 为“主/子”徽标悬停说明里追加的一句：家庭组权益与依据（不加徽标外观，账户行本来就有权益列），有到期日时再接
+// “到期 2027-01-15，剩 28 天”
+export function familyTierLine(status: FamilyStatus, expiresOn?: string): string {
   const { t, tf } = useI18n()
-  if (info.tier === 'unknown') return t('family.tooltipTierUnknown')
-  const notes = [
-    ...(info.basis === 'primary' ? [t('family.basisPrimary')] : []),
-    ...familyTierNotes(info),
-    ...(info.suspectDrop !== null ? [t('family.suspectDrop')] : []),
-  ]
-  return tf('family.tooltipTier', { tier: info.tier, notes: notes.join(' · ') })
+  const info = status.info
+  let line: string
+  if (info.tier === 'unknown') line = t('family.tooltipTierUnknown')
+  else {
+    const notes = [
+      t('family.basisPrimary'),
+      ...familyTierNotes(info),
+      ...(info.suspectDrop !== null ? [t('family.suspectDrop')] : []),
+    ]
+    line = tf('family.tooltipTier', { tier: info.tier, notes: notes.join(' · ') })
+  }
+  if (status.alert.days === null || expiresOn === undefined || expiresOn === '') return line
+  return (
+    line + tf('family.tooltipExpiry', { date: expiresOn, days: familyDaysText(status.alert.days) })
+  )
+}
+
+// ---------- 家庭组到期的显示文字（状态在 familyTier.ts 的 groupAlert） ----------
+
+// familyShortDay 为到期日的短写法（familyTier.ts 的 shortDay，按 familyToday 算）
+export function familyShortDay(value: string): string {
+  return shortDay(value, familyToday.value)
+}
+
+// familyDaysText 为“剩 N 天 / 今天到期 / 已过 N 天”
+export function familyDaysText(days: number): string {
+  const { t, tf } = useI18n()
+  if (days === 0) return t('family.expiryToday')
+  return days > 0
+    ? tf('family.expiryDaysLeft', { count: days })
+    : tf('family.expiryDaysAgo', { count: -days })
+}
+
+// FamilyExpiryView 为到期徽标的样子：text 为徽标上的字，help 为悬停说明，tone 为颜色（red 已掉档、yellow 要核对、gray 正常、faint 未填）
+export interface FamilyExpiryView {
+  text: string
+  help: string
+  tone: 'red' | 'yellow' | 'gray' | 'faint'
+}
+
+// EXPIRY_HELP_NOTE_KEYS 为“正常”“快到期”悬停说明后面另起的一句（选哪一句在 familyTier.ts 的 expiryHelpNote）：每句自带句号，
+// 与前一句用空格连接（与 familyTierHelp 一样），不用分句的“；”
+const EXPIRY_HELP_NOTE_KEYS: Record<ExpiryHelpNote, TranslationKey> = {
+  stale: 'family.expiryHelpStale',
+  missing: 'family.expiryHelpPrimaryMissing',
+  unknown: 'family.expiryHelpPrimaryUnread',
+}
+
+// familyExpiryView 为一组的到期徽标（设计 4.2 的状态表；按哪种状态显示见 familyTier.ts 的 expiryBadgeKind）；不需要徽标时为 null
+// （没填日期的非付费组、疑似刚掉档而没填日期的非付费组：疑似刚掉档由权益标签旁的黄字显示）。疑似刚掉档的付费组没填日期时
+// 显示淡灰的“未填到期日”
+export function familyExpiryView(
+  status: FamilyStatus,
+  expiresOn: string | undefined,
+): FamilyExpiryView | null {
+  const { t, tf } = useI18n()
+  const { alert, info } = status
+  const tier = familyTierName(info.tier)
+  const date = expiresOn ?? ''
+  const short = familyShortDay(date)
+  const days = alert.days ?? 0
+  const dated = () => tf('family.expiryBadge', { date: short, days: familyDaysText(days) })
+  const note = expiryHelpNote(info)
+  const withNote = (help: string) =>
+    note === null ? help : [help, t(EXPIRY_HELP_NOTE_KEYS[note])].join(' ')
+  switch (expiryBadgeKind(status)) {
+    case 'unset_paid':
+      return { text: t('family.expiryUnset'), help: t('family.expiryUnsetHelp'), tone: 'faint' }
+    case 'ok':
+      return { text: dated(), help: withNote(tf('family.expiryHelpOk', { date })), tone: 'gray' }
+    case 'soon':
+      return {
+        text: dated(),
+        help: withNote(tf('family.expiryHelpSoon', { date })),
+        tone: 'yellow',
+      }
+    case 'suspect_drop':
+      return { text: dated(), help: tf('family.expiryHelpOk', { date }), tone: 'gray' }
+    case 'expired_paid':
+      return {
+        text: tf('family.expiryExpiredPaid', { date: short, tier }),
+        help: tf('family.expiryHelpExpiredPaid', { date, tier }),
+        tone: 'yellow',
+      }
+    case 'expired_unsure':
+      return {
+        text: tf('family.expiryExpiredUnsure', { date: short }),
+        help: tf('family.expiryHelpExpiredUnsure', { date }),
+        tone: 'yellow',
+      }
+    case 'expired_dropped':
+      return {
+        text: tf('family.expiryExpiredDropped', { date: short }),
+        help: tf('family.expiryHelpExpiredDropped', { date }),
+        tone: 'red',
+      }
+    case 'dropped_early':
+      return {
+        text: tf('family.expiryDroppedEarly', { date: short }),
+        help: tf('family.expiryHelpDroppedEarly', { date }),
+        tone: 'red',
+      }
+    default:
+      return null
+  }
 }
 
 // ---------- 编辑框、提示 ----------

@@ -763,6 +763,37 @@ button[aria-busy='true']::before {
     color: #9ca3af;
   }
 
+  /* 家庭组到期徽标：红 = 用新鲜数据确认已掉档；黄 = 要核对；灰 = 正常；淡灰 = 付费组未填到期日（只有深色主题） */
+  .tag-expiry-red {
+    border-color: rgb(239 68 68 / 60%);
+    background: rgb(239 68 68 / 16%);
+    color: #fecaca;
+    font-family: inherit;
+    font-weight: 600;
+  }
+
+  .tag-expiry-yellow {
+    border-color: rgb(245 158 11 / 55%);
+    background: rgb(245 158 11 / 12%);
+    color: #fde68a;
+    font-family: inherit;
+  }
+
+  .tag-expiry-gray {
+    border-color: rgb(148 163 184 / 40%);
+    background: transparent;
+    color: #cbd5e1;
+    font-family: inherit;
+  }
+
+  .tag-expiry-faint {
+    border-style: dashed;
+    border-color: rgb(107 114 128 / 50%);
+    background: transparent;
+    color: #8b949e;
+    font-family: inherit;
+  }
+
   /* 按家庭组显示的分组标题行：不响应行悬停色，左侧 3px 组色条 */
   .data-table tbody tr.family-head td,
   .data-table tbody tr.family-head:hover td {

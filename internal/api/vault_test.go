@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -346,5 +348,66 @@ func TestVaultRouteShapes(t *testing.T) {
 	}
 	if recorder := vaultRequest(handler, http.MethodGet, "/api/vault?since=abc", ""); recorder.Code != http.StatusOK || admin.since[len(admin.since)-1] != "abc" {
 		t.Fatalf("since = %v", admin.since)
+	}
+}
+
+// TestVaultFamilyExpiry 家庭组到期日经接口：新建与编辑收 expires_on，返回与 GET /api/vault 带回；非法日期 400 invalid_field、
+// 不回显内容、文件不变；不是字符串 400；清除用空串；rev 不符 409；结果带 expiry_changed
+func TestVaultFamilyExpiry(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "vault")
+	admin := &vaultAdmin{store: vault.Open(dir, vault.Options{})}
+	handler := vaultHandler(admin)
+	created := vaultRequest(handler, http.MethodPost, "/api/vault/families", `{"primary":"a@example.com","members":["b@example.com"],"expires_on":"2027-01-15"}`)
+	var result vault.FamilyBlockResult
+	if err := json.Unmarshal(created.Body.Bytes(), &result); err != nil || created.Code != http.StatusOK || result.Group == nil || result.Group.ExpiresOn != "2027-01-15" {
+		t.Fatalf("新建 status=%d body=%s", created.Code, created.Body.String())
+	}
+	path := filepath.Join(dir, "families.json")
+	before, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(before), `"version": 2`) {
+		t.Fatalf("填了到期日应写版本 2: %s %v", before, err)
+	}
+	list := vaultRequest(handler, http.MethodGet, "/api/vault", "")
+	if !strings.Contains(list.Body.String(), `"expires_on":"2027-01-15"`) {
+		t.Fatalf("GET /api/vault 应带回到期日: %s", list.Body.String())
+	}
+	target := "/api/vault/families/" + result.GroupID
+	for _, item := range []struct {
+		method, target, body string
+		status               int
+		code                 string
+	}{
+		{http.MethodPut, target, `{"expires_on":"2027-02-30"}`, 400, vault.CodeInvalidField},
+		{http.MethodPut, target, `{"expires_on":"2027-1-5"}`, 400, vault.CodeInvalidField},
+		{http.MethodPut, target, `{"expires_on":" 2027-01-05"}`, 400, vault.CodeInvalidField},
+		{http.MethodPut, target, `{"expires_on":"Fake-Date-9999"}`, 400, vault.CodeInvalidField},
+		{http.MethodPut, target, `{"expires_on":20270105}`, 400, vault.CodeInvalidRequest},
+		{http.MethodPut, target, `{"rev":99,"expires_on":"2027-02-15"}`, 409, vault.CodeConflict},
+		{http.MethodPost, "/api/vault/families", `{"primary":"c@example.com","members":["d@example.com"],"expires_on":"2027-13-01"}`, 400, vault.CodeInvalidField},
+	} {
+		recorder := vaultRequest(handler, item.method, item.target, item.body)
+		if recorder.Code != item.status || vaultErrorCode(t, recorder) != item.code || strings.Contains(recorder.Body.String(), "Fake-Date-9999") {
+			t.Fatalf("%s %s status=%d body=%s，期望 %d %s", item.method, item.body, recorder.Code, recorder.Body.String(), item.status, item.code)
+		}
+		if after, _ := os.ReadFile(path); string(after) != string(before) {
+			t.Fatalf("%s 不应改动文件", item.body)
+		}
+	}
+	renewed := vaultRequest(handler, http.MethodPut, target, `{"rev":1,"expires_on":"2027-02-15"}`)
+	if renewed.Code != http.StatusOK || !strings.Contains(renewed.Body.String(), `"expiry_changed":true`) || !strings.Contains(renewed.Body.String(), `"expires_on":"2027-02-15"`) ||
+		!strings.Contains(renewed.Body.String(), `"status":"updated"`) {
+		t.Fatalf("续费 status=%d body=%s", renewed.Code, renewed.Body.String())
+	}
+	cleared := vaultRequest(handler, http.MethodPut, target, `{"expires_on":""}`)
+	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), `"expires_on"`) || !strings.Contains(cleared.Body.String(), `"expiry_changed":true`) {
+		t.Fatalf("清除 status=%d body=%s", cleared.Code, cleared.Body.String())
+	}
+	if after, _ := os.ReadFile(path); !strings.Contains(string(after), `"version": 1`) || strings.Contains(string(after), "expires_on") {
+		t.Fatalf("清空后应回到版本 1: %s", after)
+	}
+	// 只改名不带 expires_on：结果里没有 expiry_changed
+	renamed := vaultRequest(handler, http.MethodPut, target, `{"name":"张家"}`)
+	if renamed.Code != http.StatusOK || strings.Contains(renamed.Body.String(), "expiry_changed") {
+		t.Fatalf("只改名 status=%d body=%s", renamed.Code, renamed.Body.String())
 	}
 }

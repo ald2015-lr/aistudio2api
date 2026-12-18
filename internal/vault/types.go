@@ -84,7 +84,8 @@ type ProfileView struct {
 	UpdatedAt time.Time `json:"updated_at"`
 }
 
-// FamilyGroup 为一个家庭组（文件格式与接口返回相同）
+// FamilyGroup 为一个家庭组（文件格式与接口返回相同）。ExpiresOn 为手填的到期日（需要续费或扣款的那一天，YYYY-MM-DD，
+// 不带时区、只精确到天；没填为空）：不是保密字段，和名称、颜色一样在完整视图里返回；只存在 families.json 版本 2 里
 type FamilyGroup struct {
 	ID        string    `json:"id"`
 	Seq       int64     `json:"seq"`
@@ -93,6 +94,7 @@ type FamilyGroup struct {
 	Color     int       `json:"color"`
 	Primary   string    `json:"primary"`
 	Members   []string  `json:"members"`
+	ExpiresOn string    `json:"expires_on,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -347,12 +349,13 @@ type MovedEmail struct {
 	FromPrimary string `json:"from_primary"`
 }
 
-// DissolvedGroup 为成员都被移走、自动解散的组
+// DissolvedGroup 为成员都被移走、自动解散的组：ExpiresOn 为它带的到期日（随组一起删除，预览里写明；只在接口返回里，不进文件）
 type DissolvedGroup struct {
-	GroupID string `json:"group_id"`
-	Primary string `json:"primary"`
-	Name    string `json:"name,omitempty"`
-	Color   int    `json:"color"`
+	GroupID   string `json:"group_id"`
+	Primary   string `json:"primary"`
+	Name      string `json:"name,omitempty"`
+	Color     int    `json:"color"`
+	ExpiresOn string `json:"expires_on,omitempty"`
 }
 
 // BlockDetail 为拒绝或无法识别的具体位置（line/position 为文本里的行号与这一行的第几个），不含非邮箱的内容
@@ -364,7 +367,7 @@ type BlockDetail struct {
 	Position     int    `json:"position,omitempty"`
 }
 
-// FamilyBlockResult 为一块（或新建、编辑一个组）的结果。Status：created、replaced、primary_changed、updated（只改了名称或颜色）、
+// FamilyBlockResult 为一块（或新建、编辑一个组）的结果。Status：created、replaced、primary_changed、updated（只改了名称、颜色或到期日）、
 // unchanged、rejected、invalid
 type FamilyBlockResult struct {
 	Index       int              `json:"index"`
@@ -385,12 +388,13 @@ type FamilyBlockResult struct {
 	Detail      *BlockDetail     `json:"detail,omitempty"`
 	Warnings    []string         `json:"warnings,omitempty"`
 	CommentLine int              `json:"comment_line,omitempty"`
-	// Renamed、Recolored 为编辑改了名称、颜色
-	Renamed   bool         `json:"renamed,omitempty"`
-	Recolored bool         `json:"recolored,omitempty"`
-	Group     *FamilyGroup `json:"group,omitempty"`
-	DryRun    bool         `json:"dry_run,omitempty"`
-	Revision  string       `json:"revision,omitempty"`
+	// Renamed、Recolored、ExpiryChanged 为编辑改了名称、颜色、到期日
+	Renamed       bool         `json:"renamed,omitempty"`
+	Recolored     bool         `json:"recolored,omitempty"`
+	ExpiryChanged bool         `json:"expiry_changed,omitempty"`
+	Group         *FamilyGroup `json:"group,omitempty"`
+	DryRun        bool         `json:"dry_run,omitempty"`
+	Revision      string       `json:"revision,omitempty"`
 }
 
 // FamilyImportResult 为录入预览与确认的结果
@@ -403,17 +407,19 @@ type FamilyImportResult struct {
 	Blocks        []FamilyBlockResult `json:"blocks"`
 }
 
-// FamilyCreate 为新建家庭组（规则与录入的一块相同）
+// FamilyCreate 为新建家庭组（规则与录入的一块相同）。ExpiresOn 为到期日（YYYY-MM-DD；不带或空串为不填）：
+// 落到已有家庭组时和名称、颜色一样不采用（提示 expiry_ignored）
 type FamilyCreate struct {
 	DryRun       bool     `json:"dry_run"`
 	Primary      string   `json:"primary"`
 	Members      []string `json:"members"`
 	Name         *string  `json:"name,omitempty"`
 	Color        *int     `json:"color,omitempty"`
+	ExpiresOn    *string  `json:"expires_on,omitempty"`
 	BaseRevision string   `json:"base_revision,omitempty"`
 }
 
-// FamilyUpdate 为编辑家庭组：Rev 为组的 rev（不符 409）；Primary、Members 缺省时取原值
+// FamilyUpdate 为编辑家庭组：Rev 为组的 rev（不符 409）；Primary、Members 缺省时取原值；ExpiresOn 不带为不改、空串为清除
 type FamilyUpdate struct {
 	DryRun       bool      `json:"dry_run"`
 	Rev          *int64    `json:"rev,omitempty"`
@@ -421,6 +427,7 @@ type FamilyUpdate struct {
 	Color        *int      `json:"color,omitempty"`
 	Primary      *string   `json:"primary,omitempty"`
 	Members      *[]string `json:"members,omitempty"`
+	ExpiresOn    *string   `json:"expires_on,omitempty"`
 	BaseRevision string    `json:"base_revision,omitempty"`
 }
 

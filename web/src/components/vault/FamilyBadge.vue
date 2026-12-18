@@ -7,7 +7,8 @@ import UiIcon from '../UiIcon.vue'
 
 // FamilyBadge 为家庭组的“主/子”徽标：颜色取组的色板编号（fam-c{n}），主邮箱带皇冠图标；悬停说明写组名、主邮箱、人数与其中
 // 不在账户里的个数（missing 由调用方按账户列表算好传入，不知道时不写）。“主/子”文字本身能区分身份，不只靠颜色。
-// status 为组的权益分类（账户页传入）：外观不变，只在悬停说明里多一句“家庭组权益：Ultra（按主邮箱）”；可选，复制菜单等处不传
+// status 为组的权益分类与到期状态（账户页传入）：外观不变，只在悬停说明里多一句“家庭组权益：Ultra（按主邮箱）”，有到期日时再接
+// “到期 2027-01-15，剩 28 天”；可选，复制菜单等处不传
 const props = defineProps<{
   membership: FamilyMembership
   missing?: number | undefined
@@ -25,7 +26,7 @@ const tooltip = computed(() => {
     count: groupSize(group),
     missing: missing > 0 ? tf('family.tooltipMissing', { count: missing }) : '',
   })
-  return props.status === undefined ? text : text + familyTierLine(props.status.info)
+  return props.status === undefined ? text : text + familyTierLine(props.status, group.expires_on)
 })
 </script>
 

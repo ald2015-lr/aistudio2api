@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { api } from '@/api'
 import { confirmAction } from '@/confirm'
 import { useI18n, type TranslationKey } from '@/i18n'
@@ -16,8 +16,10 @@ import {
   vaultNotice,
   vaultStatus,
   vaultWrite,
+  type FamilyCardFilter,
   type ProfileListFilter,
   type VaultSubTab,
+  type VaultViewRequest,
 } from '@/vault'
 import FamilyCards from './FamilyCards.vue'
 import FamilyImport from './FamilyImport.vue'
@@ -47,6 +49,31 @@ const sub = ref<VaultSubTab>(request?.sub ?? 'profiles')
 const listKey = ref(0)
 const listFilter = ref<ProfileListFilter | undefined>(request?.filter)
 const listFamily = ref<string | undefined>(request?.family)
+// cardsFilter 为跳转带来的家庭组卡片筛选（侧栏提示条“去查看”带“要处理”）；cardsKey 让已经打开着的卡片按新的筛选重建。
+// 卡片不在 KeepAlive 里，每次切回“家庭组”子页签都会重建：跳转筛选只用一次，离开家庭组子页签就清掉，之后切回来与以前一样从“全部”开始
+const cardsKey = ref(0)
+const cardsFilter = ref<FamilyCardFilter | undefined>(request?.familyFilter)
+watch(sub, (next, prev) => {
+  if (prev === 'families' && next !== 'families') cardsFilter.value = undefined
+})
+
+// 已经在这个页签上时，侧栏提示条的“去查看”不会重新挂载本页：在这里接住跳转请求
+watch(
+  () => vaultNav.vault,
+  (next: VaultViewRequest | null) => {
+    if (next === null) return
+    vaultNav.vault = null
+    if (next.sub === 'families') {
+      cardsFilter.value = next.familyFilter
+      cardsKey.value += 1
+    } else if (next.sub === 'profiles') {
+      listFilter.value = next.filter
+      listFamily.value = next.family
+      listKey.value += 1
+    }
+    sub.value = next.sub
+  },
+)
 
 function goto(tab: VaultSubTab, filter?: ProfileListFilter): void {
   if (tab === 'profiles' && filter !== undefined) {
@@ -252,8 +279,10 @@ const tabs = computed<
           />
           <FamilyCards
             v-else-if="sub === 'families'"
+            :key="cardsKey"
             :by-email="byEmail"
             :accounts-loading="loading"
+            :initial-filter="cardsFilter"
             @import="sub = 'familyImport'"
           />
           <ProfileImport

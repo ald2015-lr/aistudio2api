@@ -6,8 +6,9 @@ import { familyTierClass, familyTierHelp, familyTierName, familyTierNotes } from
 import UiIcon from '../UiIcon.vue'
 
 // FamilyTierTag 为家庭组的权益标签（账户页分组标题行、资料页家庭组卡片头部、家庭组下拉“按组选择”的每一项共用）：
-// users 小图标 + 档位（和账户行里同色的“Ultra 号池”标记区分），旁边灰色小字“按成员推断”“权益可能过时”，黄色“疑似刚掉档”；
-// 悬停写依据与和整组不同的邮箱。compact 用在下拉的组项里：不出灰色小字（悬停里有），“疑似刚掉档”写短一些，标签不单独获得焦点
+// users 小图标 + 档位（和账户行里同色的“Ultra 号池”标记区分；只按主邮箱定档），主邮箱只有旧值时旁边灰色小字“权益可能过时”，
+// 黄色“疑似刚掉档”；悬停写依据与和整组不同的邮箱。compact 用在下拉的组项里：不出灰色小字（悬停里有），“疑似刚掉档”写短一些，
+// 标签不单独获得焦点
 const props = defineProps<{
   status: FamilyStatus
   compact?: boolean

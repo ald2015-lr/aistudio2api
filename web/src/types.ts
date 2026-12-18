@@ -1813,7 +1813,8 @@ export interface VaultProfile {
 }
 
 // FamilyGroup 为一个家庭组：primary 为主邮箱，members 为成员（不含主邮箱，保持录入顺序）；color 为色板编号 0–11（类名 fam-c{color}）；
-// seq 为创建顺序（按家庭组显示时的组顺序）；rev 每次改动加 1（编辑与解散的乐观并发）
+// seq 为创建顺序（按家庭组显示时的组顺序）；rev 每次改动加 1（编辑与解散的乐观并发）；expires_on 为手填的到期日（YYYY-MM-DD，
+// 需要续费或扣款的那一天；没填时不带。旧版服务端不认这个字段）
 export interface FamilyGroup {
   id: string
   seq: number
@@ -1822,6 +1823,7 @@ export interface FamilyGroup {
   color: number
   primary: string
   members: string[]
+  expires_on?: string
   created_at: string
   updated_at: string
 }
@@ -2014,7 +2016,7 @@ export interface FamilySummary {
   suspect: string[] | null
 }
 
-// FamilyBlockResult 为一块（或新建、编辑一个组）的结果：status 为 created、replaced、primary_changed、updated（只改了名称或颜色）、
+// FamilyBlockResult 为一块（或新建、编辑一个组）的结果：status 为 created、replaced、primary_changed、updated（只改了名称、颜色或到期日）、
 // unchanged、rejected、invalid；预览里新建的组 group_id 为临时编号 new-1…
 export interface FamilyBlockResult {
   index: number
@@ -2029,7 +2031,14 @@ export interface FamilyBlockResult {
   added?: string[]
   removed?: string[]
   moved?: { email: string; from_group: string; from_primary: string }[]
-  dissolved?: { group_id: string; primary: string; name?: string; color: number }[]
+  // dissolved 为自动解散的组：expires_on 为它带的到期日（随组一起删除）
+  dissolved?: {
+    group_id: string
+    primary: string
+    name?: string
+    color: number
+    expires_on?: string
+  }[]
   reason?: string
   hint?: string
   detail?: {
@@ -2043,6 +2052,7 @@ export interface FamilyBlockResult {
   comment_line?: number
   renamed?: boolean
   recolored?: boolean
+  expiry_changed?: boolean
   group?: FamilyGroup
   dry_run?: boolean
   revision?: string
@@ -2057,15 +2067,18 @@ export interface FamilyImportResult {
   blocks: FamilyBlockResult[] | null
 }
 
+// FamilyCreateInput 的 expires_on 为到期日（填了才带）；落到已有家庭组时不采用（提示 expiry_ignored）
 export interface FamilyCreateInput {
   dry_run: boolean
   primary: string
   members: string[]
   name?: string
   color?: number
+  expires_on?: string
   base_revision?: string
 }
 
+// FamilyUpdateInput 的 expires_on 不带为不改、空串为清除
 export interface FamilyUpdateInput {
   dry_run: boolean
   rev?: number
@@ -2073,6 +2086,7 @@ export interface FamilyUpdateInput {
   color?: number
   primary?: string
   members?: string[]
+  expires_on?: string
   base_revision?: string
 }
 
