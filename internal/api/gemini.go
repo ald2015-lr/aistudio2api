@@ -118,6 +118,10 @@ type geminiPart struct {
 	} `json:"codeExecutionResult"`
 	SpeechMetadata      *aistudio.SpeechMetadata `json:"speechMetadata"`
 	SpeechMetadataSnake *aistudio.SpeechMetadata `json:"speech_metadata"`
+	// ImageMetadata 为图片的参考图角色 {referenceType}（Nano Banana 3，见 imageReferenceType 与 applyImageReferences）：按原文收下，
+	// 写成任何值都不因类型报错（与没有这个字段时相同），只对 NB3 范围校验
+	ImageMetadata      json.RawMessage `json:"imageMetadata"`
+	ImageMetadataSnake json.RawMessage `json:"image_metadata"`
 }
 
 func (p geminiPart) speechMetadata() *aistudio.SpeechMetadata {
@@ -508,6 +512,12 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 	}
 	// 转换之后不再读原始 contents 与系统指令（之后只用 generateRequest）：放掉它们，之后在这里再读 request 时也不会让原文常驻
 	request.Contents, request.SystemInstruction, request.SystemInstructionSnake = nil, nil, nil
+	// 用户消息里图片的参考图角色（imageMetadata.referenceType）在恢复媒体链接、模型历史 SVG 改写与整理分轮之前按客户端写的原样决定（countTokens
+	// 同样）：NB3 范围写错时 400，其他模型与 model 消息里的写一行说明；写对的留到整理分轮之后在图片后插说明（见 insertImageReferences）
+	if err := s.applyImageReferences(r.Context(), &generateRequest); err != nil {
+		writeGeminiInvalid(w, err)
+		return
+	}
 	// NB3 范围才生效的图片参数（背景、任务与输出格式）：生成时按合并目录决定是否生效、要不要在本机转换格式（见 applyImageOptions）；countTokens 不用（计数不看 generationConfig）
 	imageOptions := request.GenerationConfig.imageOptions()
 	// 历史函数调用的签名缺失或为占位值（new-api 回程丢掉真签名，下一轮写 context_engineering_is_the_way_to_go）时，
@@ -547,7 +557,7 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		}
 	}
 	contents := make([]aistudio.Content, 0, len(request.Contents))
-	for _, content := range request.Contents {
+	for contentIndex, content := range request.Contents {
 		if content.Role == "system" || content.Role == "developer" {
 			// contents 里 role 为 system、developer 的消息（中转与 Agent 框架按 OpenAI 写法转来的系统消息，原先按不支持的角色返回 400）：
 			// 出现在任何对话消息之前的并入系统指令（另起一行接在 systemInstruction 之后）；对话中途的留在原位，与 Anthropic 的 system 角色消息
@@ -576,6 +586,12 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		}
 		if len(parts) == 0 {
 			continue
+		}
+		// 参考图角色的位置补上客户端写的消息下标（在跳过系统消息与空消息之前就确定，报错时是客户端请求里的位置）
+		for index := range parts {
+			if parts[index].ImageReferenceType != "" {
+				parts[index].ImageReferencePath = fmt.Sprintf("contents[%d].%s", contentIndex, parts[index].ImageReferencePath)
+			}
 		}
 		role, err := geminiRole(content.Role)
 		if err != nil {
@@ -893,11 +909,11 @@ func mapGeminiParts(input []geminiPart) ([]aistudio.Part, bool, error) {
 			}
 			// 解码后放掉 base64 原文：转换其余分段期间不再同时持有原文与解码结果（之后没有地方再读 inlineData.data）
 			inline.Data = ""
-			parts = append(parts, aistudio.Part{
+			parts = append(parts, imageReferencePart(aistudio.Part{
 				// 声明的类型不是文本类、内容却是文本时按 text/plain 发送（见 attachmentMIME）
 				InlineData:       normalizedImageBlob(attachmentMIME(mime, data), data),
 				ThoughtSignature: part.ThoughtSignature,
-			})
+			}, part, index))
 		case file != nil:
 			uri := file.URI()
 			if uri == "" {
@@ -910,14 +926,14 @@ func mapGeminiParts(input []geminiPart) ([]aistudio.Part, bool, error) {
 				mime = mimeForFilename(file.DisplayName, mimeForFilename(geminiFileURIPath(uri), ""))
 			}
 			if media, ok := aistudio.ExternalMediaForURL(uri); ok {
-				parts = append(parts, aistudio.Part{ExternalMedia: media, ThoughtSignature: part.ThoughtSignature})
+				parts = append(parts, imageReferencePart(aistudio.Part{ExternalMedia: media, ThoughtSignature: part.ThoughtSignature}, part, index))
 			} else {
-				parts = append(parts, aistudio.Part{
+				parts = append(parts, imageReferencePart(aistudio.Part{
 					File: &aistudio.FileRef{
 						ID: uri, Name: file.DisplayName, MIME: mime,
 					},
 					ThoughtSignature: part.ThoughtSignature,
-				})
+				}, part, index))
 			}
 		case part.FunctionCall != nil:
 			if part.FunctionCall.Name == "" {
@@ -1202,6 +1218,8 @@ func geminiFileURIPath(uri string) string {
 
 func (s *server) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request, request aistudio.GenerateRequest) {
 	contents, _ := normalizeTurns(request.Contents)
+	// 参考图角色的说明与生成时经同一个函数插入（NB3 在图片后插同样的说明），计数与实际发送的内容一致
+	contents = insertImageReferences(contents)
 	count, err := s.service.CountTokens(r.Context(), aistudio.TokenCountRequest{
 		Model: s.resolveModelName(r.Context(), request.Model), System: request.System, Contents: contents,
 		Tools: request.Tools,
@@ -1221,6 +1239,8 @@ func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, re
 		writeGeminiInvalid(w, err)
 		return
 	}
+	// NB3 范围用户消息里写对的参考图角色（applyImageReferences 已决定）在整理分轮之后插说明：图片后紧跟一段英文说明（countTokens 同样）
+	request.Contents = insertImageReferences(request.Contents)
 	// 背景、任务与输出格式在模型名解析之后按合并目录决定：NB3 范围校验并写进图片设置（写错时 400），其他模型忽略并写一行说明；
 	// format 为要在本机转换的输出格式（没要求或不转换时为 nil）
 	format, err := s.applyImageOptions(r.Context(), &request, imageOptions)

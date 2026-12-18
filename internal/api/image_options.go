@@ -36,6 +36,10 @@ import (
 // Config.ImageConfig，发送前再按所选账户的目录与通道决定发不发（Build 不带背景与任务、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务与
 // Chat 的 image_size auto，见 aistudio.prepareImageConfigForAccount）。输出格式不发给上游，只在协议层决定本机转不转换（见 image_convert.go）：
 // 要求 webp（不引入新库）、透明背景要 JPEG、尺寸为 8K 时不转换，写一行说明，按模型原样返回。countTokens 不看这些字段（计数不看 generationConfig）
+//
+// 另有 Gemini 用户消息里图片的参考图角色 contents[].parts[].imageMetadata.referenceType（或 image_metadata.reference_type）：BASE_IMAGE、MASK
+// （不分大小写，REFERENCE_TYPE_UNSPECIFIED 按没写），只对 NB3 范围在该图片后紧跟一段英文说明，写错时 400；生成与 countTokens 经同样的两个函数处理
+// （applyImageReferences 在恢复媒体链接之前按客户端写的原样决定报错与说明，insertImageReferences 在整理分轮之后插说明）。Chat 的图片块没有对应字段
 
 // 报错与说明里的字段前缀
 const (
@@ -526,4 +530,170 @@ func catalogAliasModel(models []aistudio.Model, name string) (aistudio.Model, bo
 		}
 	}
 	return aistudio.Model{}, false
+}
+
+// 参考图角色（Part.ImageReferenceType）的取值
+const (
+	imageReferenceBase    = "base_image"
+	imageReferenceMask    = "mask"
+	imageReferenceInvalid = "invalid"
+)
+
+// imageEditMaskInstruction 为原项目 v0.4.1 图片编辑接口里遮罩的说明（原文照搬）；参考图角色为 mask 时把其中的 "for the first image" 换成
+// "for the base image"（与原项目相同，见 imageMaskInstruction）
+const imageEditMaskInstruction = "The previous image is an edit mask for the first image: white pixels mark the area to edit and black pixels mark the area to keep. Apply the following edit only inside the white area and keep everything else unchanged."
+
+// imageBaseInstruction、imageMaskInstruction 为 NB3 范围在参考图角色为 base_image、mask 的图片后紧跟的说明（原项目 v0.4.1 原文）
+const imageBaseInstruction = "The previous image is the base image to edit."
+
+var imageMaskInstruction = strings.Replace(imageEditMaskInstruction, "for the first image", "for the base image", 1)
+
+// imageReferenceModelTurnNote 为 NB3 范围的请求在 model 消息里的图片写了参考图角色时的说明（docs/logging.md “API 请求”一节）
+const imageReferenceModelTurnNote = "imageMetadata.referenceType 只对用户消息里的图片生效，model 消息里的已忽略"
+
+// imageReferenceType 读取 Gemini part 的参考图角色原文：imageMetadata（没写或为 null 时看 image_metadata）里的 referenceType（没写或为 null 时看
+// reference_type）。没写、null、空串与 REFERENCE_TYPE_UNSPECIFIED 为 ""；BASE_IMAGE、MASK（不分大小写，去掉首尾空白）为 base_image、mask；
+// imageMetadata 不是对象、referenceType 不是字符串或是别的值为 invalid（与原项目 v0.4.1 相同的取值，原项目在解析时对所有模型报错，这里只记下，
+// 由 applyImageReferences 只对 NB3 范围报错）
+func (p geminiPart) imageReferenceType() string {
+	metadata := p.ImageMetadata
+	if !imageOptionPresent(metadata) {
+		metadata = p.ImageMetadataSnake
+	}
+	if !imageOptionPresent(metadata) {
+		return ""
+	}
+	var fields struct {
+		ReferenceType      json.RawMessage `json:"referenceType"`
+		ReferenceTypeSnake json.RawMessage `json:"reference_type"`
+	}
+	if json.Unmarshal(metadata, &fields) != nil {
+		return imageReferenceInvalid
+	}
+	raw := fields.ReferenceType
+	if !imageOptionPresent(raw) {
+		raw = fields.ReferenceTypeSnake
+	}
+	if !imageOptionPresent(raw) {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return imageReferenceInvalid
+	}
+	switch value := strings.ToLower(strings.TrimSpace(text)); value {
+	case "", "reference_type_unspecified":
+		return ""
+	case imageReferenceBase, imageReferenceMask:
+		return value
+	}
+	return imageReferenceInvalid
+}
+
+// imageReferencePart 给 mapGeminiParts 转换出的图片或文件 part 记下客户端写的参考图角色与它在 parts 里的下标 index（toGenerateRequest 再补上
+// 消息下标）；没写角色时原样返回
+func imageReferencePart(part aistudio.Part, source geminiPart, index int) aistudio.Part {
+	if reference := source.imageReferenceType(); reference != "" {
+		part.ImageReferenceType, part.ImageReferencePath = reference, fmt.Sprintf("parts[%d]", index)
+	}
+	return part
+}
+
+// withImageReference 把 source 的参考图角色与位置带到替换它的媒体 part 上（恢复媒体链接时恢复出的内联图片，见 restoreMediaLinks）
+func withImageReference(part aistudio.Part, source aistudio.Part) aistudio.Part {
+	part.ImageReferenceType, part.ImageReferencePath = source.ImageReferenceType, source.ImageReferencePath
+	return part
+}
+
+// contentHasImageReference 判断一条消息里有图片写了参考图角色
+func contentHasImageReference(content aistudio.Content) bool {
+	return slices.ContainsFunc(content.Parts, func(part aistudio.Part) bool { return part.ImageReferenceType != "" })
+}
+
+// applyImageReferences 按合并目录决定 Gemini 原生请求里图片的参考图角色（Part.ImageReferenceType，见 mapGeminiParts）：在 toGenerateRequest 之后、
+// 恢复媒体链接之前调用（生成与 countTokens 共用 handleGeminiAction 里的这一处），按客户端写的原样决定，报不报错、写不写说明不受之后恢复媒体链接
+// （文件在不在、同一条消息里有没有这张图的链接文本）、模型历史 SVG 改写与去掉模型消息里媒体的影响。没有任何图片写了角色时直接返回（不查目录、
+// 不改请求）。
+//   - NB3 范围：用户消息（不是 model 消息；带函数结果、整理后为 tool 角色的同样算）里写错的返回英文参数错误
+//     contents[I].parts[J].imageMetadata: reference_type must be base_image or mask（I、J 为客户端请求里的下标，不回显客户端的值），调用方按
+//     400 返回、请求不变；写对的（base_image、mask）留在 part 上，随恢复媒体链接与整理分轮带到最终的图片上，由 insertImageReferences 在图片后插
+//     说明；model 消息里的不插、不报错，写一行请求说明；
+//   - 不在 NB3 范围（含合并目录取不到、查不到这个模型）：不插、不报错（写错的也一样），写一行请求说明，发出的请求与没写时相同。
+//
+// 改写时复制 Contents 与消息的 Parts，不改调用方持有的切片；返回 nil 时只剩 NB3 范围用户消息里写对的角色与位置
+func (s *server) applyImageReferences(ctx context.Context, request *aistudio.GenerateRequest) error {
+	if !slices.ContainsFunc(request.Contents, contentHasImageReference) {
+		return nil
+	}
+	// 在模型名解析（prepareGenerate）之前查：末尾的 [1m]、long-、full- 前缀与目录别名由 requestCatalogModel 解析，与生成时看到的是同一个模型
+	model, ok := s.requestCatalogModel(ctx, request.Model)
+	v3 := ok && aistudio.ImageV3Model(model)
+	contents := slices.Clone(request.Contents)
+	modelTurn := false
+	for index, content := range contents {
+		if !contentHasImageReference(content) {
+			continue
+		}
+		user := content.Role != aistudio.RoleAssistant
+		parts := slices.Clone(content.Parts)
+		for partIndex := range parts {
+			part := &parts[partIndex]
+			switch {
+			case part.ImageReferenceType == "" || !v3:
+			case !user:
+				modelTurn = true
+			case part.ImageReferenceType == imageReferenceInvalid:
+				return fmt.Errorf("%s.imageMetadata: reference_type must be base_image or mask", part.ImageReferencePath)
+			default:
+				continue
+			}
+			part.ImageReferenceType, part.ImageReferencePath = "", ""
+		}
+		contents[index].Parts = parts
+	}
+	switch {
+	case !v3:
+		// 查不到时写请求的名称：这一步在 applyModelAlias 之前，末尾的 [1m] 按它的去法去掉，与同一请求里背景、任务等说明（模型名解析之后取名）一致
+		name := strings.TrimSpace(trimOneMillionContext(request.Model))
+		if ok {
+			name = model.ID
+		}
+		request.Notes = append(request.Notes, imageOptionsIgnoredNote([]string{"imageMetadata.referenceType"}, name))
+	case modelTurn:
+		request.Notes = append(request.Notes, imageReferenceModelTurnNote)
+	}
+	request.Contents = contents
+	return nil
+}
+
+// insertImageReferences 在整理分轮之后（生成在 prepareGenerate 之后、countTokens 在 normalizeTurns 之后，两处调用这同一个函数，计数与实际发送的
+// 内容一致）给 applyImageReferences 留下的参考图角色插说明：用户消息（不是 model 消息，含 tool 角色）里角色为 base_image、mask 的图片（内联、文件
+// 或外部地址）后面紧跟一段英文说明（imageBaseInstruction、imageMaskInstruction，原项目 v0.4.1 原文）；恢复媒体链接时没能恢复、改成链接文本或
+// 去掉的图片不带角色，不插说明。返回的历史里不再有角色与位置（这两个字段不交给生成服务）；没有要插的时原样返回传入的切片，插入时复制 Contents 与
+// 改动的消息的 Parts
+func insertImageReferences(contents []aistudio.Content) []aistudio.Content {
+	if !slices.ContainsFunc(contents, contentHasImageReference) {
+		return contents
+	}
+	contents = slices.Clone(contents)
+	for index, content := range contents {
+		if !contentHasImageReference(content) {
+			continue
+		}
+		parts := make([]aistudio.Part, 0, len(content.Parts)+1)
+		for _, part := range content.Parts {
+			reference := part.ImageReferenceType
+			part.ImageReferenceType, part.ImageReferencePath = "", ""
+			parts = append(parts, part)
+			switch {
+			case content.Role == aistudio.RoleAssistant || part.InlineData == nil && part.File == nil && part.ExternalMedia == nil:
+			case reference == imageReferenceBase:
+				parts = append(parts, aistudio.Part{Text: imageBaseInstruction})
+			case reference == imageReferenceMask:
+				parts = append(parts, aistudio.Part{Text: imageMaskInstruction})
+			}
+		}
+		contents[index].Parts = parts
+	}
+	return contents
 }

@@ -135,6 +135,11 @@ type Part struct {
 	// 恢复媒体、号池又没有可用的 Drive 授权账号时，换回链接文本发送（与恢复之前相同），不让请求失败
 	RestoredLink bool   `json:"-"`
 	RestoredText string `json:"-"`
+	// ImageReferenceType 为 Gemini 原生请求里图片的参考图角色（imageMetadata.referenceType，见 api 层 applyImageReferences）：base_image、mask，
+	// 不是字符串或不认识的值为 invalid，没写与 REFERENCE_TYPE_UNSPECIFIED 为空；ImageReferencePath 为这张图片在客户端请求里的位置
+	// contents[I].parts[J]（报错用，只在 ImageReferenceType 非空时写）。只在协议层使用，交给生成服务之前清空；不参与编码与序列化
+	ImageReferenceType string `json:"-"`
+	ImageReferencePath string `json:"-"`
 }
 
 // SpeechMetadata 表示语音文本分段的说话人与风格
