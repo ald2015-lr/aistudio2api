@@ -11,6 +11,7 @@ import (
 
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/cluster"
+	"github.com/Mag1cFall/AIStudio2API/internal/cluster/fleet"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
@@ -267,8 +268,9 @@ type clusterSettingChange struct {
 //     失败）；请求写了 controller 时把它写进文件。取值与文件相同、模式不用改时不写文件；
 //  5. 写了文件时：每个改了的容量键一行 L49（按键的顺序），写了模式时再写 L27；放开 envSaveMu 之后热切换（关闭主控模式时 L20）。
 //
-// 返回热切换之后的设置：已关闭主控模式时为 C2 的 {"mode":"off"}，否则为全部设置（clusterSettingsFull）。meta 留给审计（之后的提交）
-func (manager *runtimeManager) updateClusterSettings(update api.ClusterSettingsUpdate, _ api.ClusterRequestMeta) (any, error) {
+// 返回热切换之后的设置：已关闭主控模式时为 C2 的 {"mode":"off"}，否则为全部设置（clusterSettingsFull）。写了文件时在热切换之前审计
+// settings.update（meta 为请求来源，D39；写不进去时 L48，照常保存）
+func (manager *runtimeManager) updateClusterSettings(update api.ClusterSettingsUpdate, meta api.ClusterRequestMeta) (any, error) {
 	controller := manager.cluster.snapshot().controller
 	if controller == nil {
 		return nil, errClusterOff
@@ -345,6 +347,9 @@ func (manager *runtimeManager) updateClusterSettings(update api.ClusterSettingsU
 		if modeWritten != "" {
 			manager.requests.logDurable("service", "INFO", clusterLogSettingsSaved(modeWritten))
 		}
+		if controller.fleet != nil {
+			controller.fleet.auditRequest(meta, "settings.update", "", "", fleet.Entry{})
+		}
 		manager.applyClusterConfig()
 	}
 	if manager.cluster.currentMode() == clusterOff {
@@ -403,8 +408,8 @@ func clusterSettingField(settings *config.ClusterSettings, key string) *string {
 
 // clusterSettingsFull 返回主控的全部多服务器设置（GET 与 PUT /api/cluster/settings 的回答）：模式为当前模式；四个容量键为生效值
 // （.env 与进程环境变量，没有设置或写错的按默认值）；from_environment 为进程环境变量里设了（去空白后非空）的多服务器键（按名字排序）；
-// mode_invalid_in_file 为 .env 里的 CLUSTER_MODE 写错了。主控公钥与指纹在添加节点之后才有（之后的提交填写）。现有 .env 读不出来时
-// 409 config_unreadable
+// mode_invalid_in_file 为 .env 里的 CLUSTER_MODE 写错了；public_key 与 fingerprint 为主控公钥行与指纹（第一次添加节点之后才有；只读
+// secrets/controller_ed25519.pub，不建目录、不改权限，权限的修正只在节点管理启动时做，D45）。现有 .env 读不出来时 409 config_unreadable
 func (manager *runtimeManager) clusterSettingsFull() (api.ClusterSettingsFull, error) {
 	saved, err := config.Load(manager.configPath)
 	var file config.ClusterSettings
@@ -425,7 +430,7 @@ func (manager *runtimeManager) clusterSettingsFull() (api.ClusterSettingsFull, e
 	}
 	slices.Sort(fromEnvironment)
 	_, modeErr := config.NormalizeClusterMode(file.Mode)
-	return api.ClusterSettingsFull{
+	full := api.ClusterSettingsFull{
 		Mode:              manager.cluster.currentMode().String(),
 		BrowsersPerCore:   saved.Cluster.BrowsersPerCoreValue(),
 		BrowserMemGB:      saved.Cluster.BrowserMemGBValue(),
@@ -433,5 +438,9 @@ func (manager *runtimeManager) clusterSettingsFull() (api.ClusterSettingsFull, e
 		BrowserNice:       saved.Cluster.BrowserNiceValue(),
 		FromEnvironment:   fromEnvironment,
 		ModeInvalidInFile: modeErr != nil,
-	}, nil
+	}
+	if controller := manager.cluster.snapshot().controller; controller != nil && controller.fleet != nil {
+		full.PublicKey, full.Fingerprint = controller.fleet.publicKey()
+	}
+	return full, nil
 }

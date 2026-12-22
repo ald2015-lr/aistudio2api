@@ -93,6 +93,9 @@ type NodeRecord struct {
 	MemTotalMB int64  `json:"mem_total_mb,omitempty"`
 	// AuthorizedKeys 为节点用户的 authorized_keys 相对安装目录的路径（预检读到）
 	AuthorizedKeys string `json:"authorized_keys,omitempty"`
+	// InstallDirState 为最近一次预检读到的安装目录状态（absent、empty、ours；还没有预检时为空）：删除时据此判断安装目录里可能有没有
+	// 不是本主控下发的程序带来的数据（ours 可能是重新添加的旧安装）
+	InstallDirState string `json:"install_dir_state,omitempty"`
 	// RootSetupDone 为 root 装机脚本已经整个跑完；KeyInstalled 为主控密钥已经装进节点（脚本里装密钥那一步之后即为真，删除时据此回收）
 	RootSetupDone bool `json:"root_setup_done"`
 	KeyInstalled  bool `json:"key_installed"`

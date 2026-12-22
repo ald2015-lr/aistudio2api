@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -74,6 +76,38 @@ func (fleet *fakeClusterFleet) ClusterRetryProvision(_ context.Context, _ string
 	calls.passwords = append(calls.passwords, secretText(&input.Password))
 	calls.retries = append(calls.retries, input)
 	return fleet.err
+}
+
+func (fleet *fakeClusterFleet) ClusterNodes(context.Context) (ClusterNodesDTO, error) {
+	fleet.record("nodes")
+	return ClusterNodesDTO{Nodes: []ClusterNodeRow{{ID: "n-0a1b2c3d"}}}, fleet.err
+}
+
+func (fleet *fakeClusterFleet) ClusterNode(_ context.Context, id string) (ClusterNodeDetail, error) {
+	fleet.record("node " + id)
+	return ClusterNodeDetail{ClusterNodeRow: ClusterNodeRow{ID: id}, Provision: ClusterProvisionDetail{
+		Steps: []ClusterProvisionStep{{Name: "probe", State: "done"}},
+	}}, fleet.err
+}
+
+func (fleet *fakeClusterFleet) ClusterRestartNode(_ context.Context, id string, _ ClusterRequestMeta) error {
+	fleet.record("restart " + id)
+	return fleet.err
+}
+
+func (fleet *fakeClusterFleet) ClusterDeleteNode(_ context.Context, id string, options ClusterDeleteOptions, _ ClusterRequestMeta) error {
+	fleet.record(fmt.Sprintf("delete %s wipe=%t force=%t", id, options.Wipe, options.Force))
+	return fleet.err
+}
+
+func (fleet *fakeClusterFleet) ClusterRevealAdmin(_ context.Context, id string, _ ClusterRequestMeta) (ClusterRevealResult, error) {
+	fleet.record("reveal " + id)
+	return ClusterRevealResult{LocalURL: "http://" + id + ".localhost:22048/?admin_token=00", LocalPort: 22048}, fleet.err
+}
+
+func (fleet *fakeClusterFleet) ClusterSetCapacity(_ context.Context, id string, override int, _ ClusterRequestMeta) (ClusterNodeRow, error) {
+	fleet.record(fmt.Sprintf("capacity %s %d", id, override))
+	return ClusterNodeRow{ID: id, CapacityOverride: override}, fleet.err
 }
 
 // randomPassword 返回运行时生成的测试密码（带空格、引号、反斜杠与非 ASCII）
@@ -232,5 +266,135 @@ func TestClusterRequestMetaVia(t *testing.T) {
 		if meta := clusterRequestMeta(request); meta.Via != test.via {
 			t.Fatalf("%+v：via=%q", test, meta.Via)
 		}
+	}
+}
+
+// clusterNodeRouteRequests 为提交 6 的节点接口（方法、路径与正文）
+func clusterNodeRouteRequests() [][3]string {
+	return [][3]string{
+		{http.MethodPost, "/api/cluster/nodes/probe", `{"host":"node1.example.com","ssh_port":22}`},
+		{http.MethodPost, "/api/cluster/nodes", `{"probe_id":"p-0123456789abcdef"}`},
+		{http.MethodGet, "/api/cluster/nodes", ""},
+		{http.MethodGet, "/api/cluster/nodes/n-0a1b", ""},
+		{http.MethodPost, "/api/cluster/nodes/n-0a1b/provision/retry", `{}`},
+		{http.MethodPost, "/api/cluster/nodes/n-0a1b/restart", ""},
+		{http.MethodDelete, "/api/cluster/nodes/n-0a1b?wipe=1", ""},
+		{http.MethodPost, "/api/cluster/nodes/n-0a1b/reveal-admin", ""},
+		{http.MethodPut, "/api/cluster/nodes/n-0a1b/capacity", `{"override":12}`},
+	}
+}
+
+// TestClusterNodesRoutesNeedFleet 多服务器管理接口没有另外实现 ClusterFleet 时（C2 的替身）不注册节点接口（规格测试 33）：主控模式下
+// 每个节点接口与原路由的回答逐字节相同（404 page not found），不调用任何方法；实现了时按方法与路径交给对应的方法，路径里的 {id}、
+// wipe 与 force 照传，不认的 wipe、force 取值 400、不调用
+func TestClusterNodesRoutesNeedFleet(t *testing.T) {
+	control := clusterTestControl()
+	c2 := &fakeClusterAdmin{mode: "controller"}
+	handler := clusterControl(c2, control)
+	for _, request := range clusterNodeRouteRequests() {
+		got := clusterServe(handler, request[0], request[1], request[2], nil)
+		want := clusterServe(control, request[0], request[1], request[2], nil)
+		if got.status != http.StatusNotFound || !got.equal(want) {
+			t.Fatalf("C2 的替身 %s %s 应与原路由一样 404：%d %q", request[0], request[1], got.status, got.body)
+		}
+	}
+	if calls := c2.called(); len(calls) != 0 {
+		t.Fatalf("C2 的替身不应被调用：%v", calls)
+	}
+
+	fleet := &fakeClusterFleet{fakeClusterAdmin: &fakeClusterAdmin{mode: "controller"}}
+	fleet.nodeCalls().take = true
+	handler = clusterControl(fleet, control)
+	statuses := []int{http.StatusOK, http.StatusAccepted, http.StatusOK, http.StatusOK, http.StatusAccepted, http.StatusAccepted,
+		http.StatusAccepted, http.StatusOK, http.StatusOK}
+	for index, request := range clusterNodeRouteRequests() {
+		if got := clusterServe(handler, request[0], request[1], request[2], nil); got.status != statuses[index] {
+			t.Fatalf("%s %s：%d %q", request[0], request[1], got.status, got.body)
+		}
+	}
+	want := []string{"probe", "add", "nodes", "node n-0a1b", "retry", "restart n-0a1b", "delete n-0a1b wipe=true force=false",
+		"reveal n-0a1b", "capacity n-0a1b 12"}
+	if calls := fleet.called(); !slices.Equal(calls, want) {
+		t.Fatalf("调用 = %q，期望 %q", calls, want)
+	}
+	for _, test := range []struct {
+		query string
+		call  string
+	}{
+		{"", "delete n-0a1b wipe=true force=false"},
+		{"?wipe=0", "delete n-0a1b wipe=false force=false"},
+		{"?wipe=false&force=1", "delete n-0a1b wipe=false force=true"},
+		{"?force=true", "delete n-0a1b wipe=true force=true"},
+	} {
+		before := len(fleet.called())
+		if got := clusterServe(handler, http.MethodDelete, "/api/cluster/nodes/n-0a1b"+test.query, "", nil); got.status != http.StatusAccepted ||
+			string(got.body) != `{"node_id":"n-0a1b","op":"delete"}`+"\n" {
+			t.Fatalf("DELETE %s：%d %q", test.query, got.status, got.body)
+		}
+		if calls := fleet.called(); len(calls) != before+1 || calls[before] != test.call {
+			t.Fatalf("DELETE %s：调用 %q", test.query, calls[before:])
+		}
+	}
+	before := len(fleet.called())
+	for _, request := range [][4]string{
+		{http.MethodDelete, "/api/cluster/nodes/n-0a1b?wipe=yes", "", "wipe 只能是 0、1、true 或 false"},
+		{http.MethodDelete, "/api/cluster/nodes/n-0a1b?force=2", "", "force 只能是 0、1、true 或 false"},
+		{http.MethodPut, "/api/cluster/nodes/n-0a1b/capacity", `{}`, ""},
+		{http.MethodPut, "/api/cluster/nodes/n-0a1b/capacity", `{"override":"12"}`, ""},
+	} {
+		got := clusterServe(handler, request[0], request[1], request[2], nil)
+		if got.status != http.StatusBadRequest || request[3] != "" && !strings.Contains(string(got.body), `"message":"`+request[3]+`"`) {
+			t.Fatalf("%s %s %s 应 400（%s）：%d %q", request[0], request[1], request[2], request[3], got.status, got.body)
+		}
+	}
+	if calls := fleet.called(); len(calls) != before {
+		t.Fatalf("取值不对的请求不应调用：%q", calls[before:])
+	}
+	if got := clusterServe(handler, http.MethodPost, "/api/cluster/nodes/n-0a1b/restart", "", nil); string(got.body) !=
+		`{"node_id":"n-0a1b","op":"restart"}`+"\n" {
+		t.Fatalf("重启的回答：%q", got.body)
+	}
+	if got := clusterServe(handler, http.MethodGet, "/api/cluster/nodes", "", nil); !strings.Contains(string(got.body), `"alerts":[]`) ||
+		strings.Contains(string(got.body), `"alerts":null`) {
+		t.Fatalf("节点列表的列表应写 []：%q", got.body)
+	}
+	if got := clusterServe(handler, http.MethodGet, "/api/cluster/nodes/n-0a1b", "", nil); !strings.Contains(string(got.body),
+		`"output":[],"warnings":[]`) || !strings.Contains(string(got.body), `"parity":[]`) {
+		t.Fatalf("节点详情的列表应写 []：%q", got.body)
+	}
+	fleet.err = clusterTestError{}
+	if got := clusterServe(handler, http.MethodPost, "/api/cluster/nodes/n-0a1b/reveal-admin", "", nil); got.status != http.StatusConflict ||
+		strings.Contains(string(got.body), "admin_token") {
+		t.Fatalf("方法出错时按错误回答，不带地址：%d %q", got.status, got.body)
+	}
+}
+
+// TestClusterNodesNoStore 节点接口经 NewHandler 的完整管理链（规格测试 34）：每个回答都带 Cache-Control: no-store（管理接口一律如此），
+// 显示直连管理地址另带 Pragma: no-cache；没有令牌时与 /api/status 一样被拒绝、不调用
+func TestClusterNodesNoStore(t *testing.T) {
+	const adminToken = "admin-token"
+	fleet := &fakeClusterFleet{fakeClusterAdmin: &fakeClusterAdmin{mode: "controller"}}
+	fleet.nodeCalls().take = true
+	handler := NewHandler(&poolRecordingService{}, Config{APIKey: "sk-test", AdminToken: adminToken, Cluster: fleet})
+	token := map[string]string{"X-Admin-Token": adminToken, "Content-Type": "application/json"}
+	for _, request := range clusterNodeRouteRequests() {
+		got := clusterServe(handler, request[0], request[1], request[2], token)
+		if got.status >= 300 || got.header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s %s：%d %v %q", request[0], request[1], got.status, got.header, got.body)
+		}
+		if strings.HasSuffix(request[1], "/reveal-admin") != (got.header.Get("Pragma") == "no-cache") {
+			t.Fatalf("%s %s 的 Pragma：%v", request[0], request[1], got.header)
+		}
+	}
+	before := len(fleet.called())
+	for _, request := range clusterNodeRouteRequests() {
+		got := clusterServe(handler, request[0], request[1], request[2], nil)
+		want := clusterServe(handler, http.MethodGet, "/api/status", "", nil)
+		if got.status != http.StatusUnauthorized || !got.equal(want) {
+			t.Fatalf("没有令牌时 %s %s 应与 /api/status 一样 401：%d %q", request[0], request[1], got.status, got.body)
+		}
+	}
+	if calls := fleet.called(); len(calls) != before {
+		t.Fatalf("没有令牌时不应调用：%q", calls[before:])
 	}
 }

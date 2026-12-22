@@ -310,3 +310,27 @@ func clusterLogAuditFailed(reason string) string {
 func clusterLogNodeRepinned(name, oldFingerprint, newFingerprint string) string {
 	return "集群：节点 " + name + " 的主机密钥已重新确认 | 旧=" + oldFingerprint + " | 新=" + newFingerprint
 }
+
+// 删除节点时节点上清理的情形（L45 的“节点上清理”）
+const (
+	clusterDeleteCleaned     = "已清理"
+	clusterDeleteKeptData    = "已停用并撤销密钥，保留了数据"
+	clusterDeleteRevokedOnly = "已撤销密钥，保留了数据"
+	clusterDeleteNoKey       = "装机没有装上密钥，未清理"
+)
+
+// clusterLogNodeDeleted 为 L45：删除节点完成（cleanup 为 clusterDelete* 之一：在节点上停止、停用、删掉数据并撤销主控密钥；?wipe=0 时
+// 保留了数据，程序包还没装上的节点只撤销了密钥；主控密钥没有装进节点时只删本机的记录）
+func clusterLogNodeDeleted(name, id, cleanup string) string {
+	return "集群：已删除节点 | 节点=" + name + "（" + id + "） | 节点上清理=" + cleanup
+}
+
+// clusterLogNodeForceDeleted 为 L46：强制删除（?force=1）了装过主控密钥的节点，没有在节点上清理
+func clusterLogNodeForceDeleted(name, id string) string {
+	return "集群：强制删除了连不上的节点，节点上可能仍有主控公钥与账户数据 | 节点=" + name + "（" + id + "）"
+}
+
+// clusterLogNodeRestarted 为 L47：重启节点进程的操作完成（分发器的 restart 成功，状态查询看到节点进程重启了）
+func clusterLogNodeRestarted(name string) string {
+	return "集群：已重启节点进程 | 节点=" + name
+}

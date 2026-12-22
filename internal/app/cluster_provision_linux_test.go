@@ -241,6 +241,16 @@ type provisionEnv struct {
 	finishes map[*clusterNodeOp]bool
 	// hook 为测试另外的每一步之前的回调
 	hook atomic.Pointer[func(ctx context.Context, run *provisionRun, step string)]
+	// boot 为假节点状态里节点进程的启动时刻（开始时为一小时前；分发器的 restart 成功之后改为那一刻：主控按启动时刻前移判断重启了，D61）；
+	// holdBoot 为真时 restart 成功也不改（节点进程没有真的重启）
+	boot     atomic.Pointer[time.Time]
+	holdBoot atomic.Bool
+	// finished 为分发器跑完的命令（按顺序，整条命令行）
+	finished []string
+	// gates 为分发器命令开始之前要等的通道（命令的第一个词 → 通道；blockVerb 设置）
+	gates sync.Map
+	// adminTokenOutput 不为 nil 时 read-admin-token 不跑分发器、直接输出它（测试主控对管理令牌的校验，D53）
+	adminTokenOutput atomic.Pointer[string]
 }
 
 // provisionPathPattern 为脚本路径允许的字符（与 fleet 的规则相同：临时目录的路径要能渲染进脚本）
@@ -432,7 +442,8 @@ func (env *provisionEnv) nodeIdentity() (cluster.NodeIdentity, bool) {
 
 // startNodeHTTP 起假节点的 HTTP 服务（127.0.0.1 的随机端口，也是节点端口）
 func (env *provisionEnv) startNodeHTTP() {
-	started := time.Now()
+	booted := time.Now().Add(-time.Hour)
+	env.boot.Store(&booted)
 	env.nodeHTTP = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		env.mu.Lock()
 		env.nodeRequests = append(env.nodeRequests, r.Method+" "+r.URL.Path)
@@ -460,8 +471,8 @@ func (env *provisionEnv) startNodeHTTP() {
 			loopback := true
 			_ = json.NewEncoder(w).Encode(cluster.NodeStatus{
 				NodeID: identity.NodeID, ClusterProto: cluster.ProtoVersion(), State: cluster.NodeStateInert,
-				InertReason: cluster.InertUnclaimed, Service: "stopped", Time: time.Now(), BootMS: time.Since(started).Milliseconds(),
-				Host: &cluster.HostStats{CPUs: 8, MemTotalMB: 32 << 10}, ListenLoopback: &loopback,
+				InertReason: cluster.InertUnclaimed, Service: "stopped", Time: time.Now(), BootMS: time.Since(*env.boot.Load()).Milliseconds(),
+				Host: &cluster.HostStats{CPUs: 8, MemTotalMB: 32 << 10}, ListenLoopback: &loopback, Accounts: &cluster.AccountCounts{},
 			})
 		case r.Header.Get("X-Admin-Token") != env.adminToken:
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -503,11 +514,48 @@ func (env *provisionEnv) startSSH(options provisionEnvOptions) {
 	})
 }
 
-// dispatch 为 aistudio 的强制命令：以 SSH_ORIGINAL_COMMAND 跑分发器的副本（当前用户；stdin、stdout、stderr 接会话）
+// dispatch 为 aistudio 的强制命令：记下命令，blockVerb 拦着这个命令时先等放行，再跑分发器的副本（runDispatcher）；adminTokenOutput
+// 设了时 read-admin-token 直接输出它；restart 成功之后假节点状态里的启动时刻改为此刻（节点进程重启了）
 func (env *provisionEnv) dispatch(session *sshtest.Session, original string) int {
 	env.mu.Lock()
 	env.verbs = append(env.verbs, original)
 	env.mu.Unlock()
+	verb, _, _ := strings.Cut(original, " ")
+	if gate, ok := env.gates.Load(verb); ok {
+		<-gate.(chan struct{})
+	}
+	if output := env.adminTokenOutput.Load(); output != nil && verb == string(fleet.VerbReadAdminToken) {
+		fmt.Fprintln(session.Stdout, *output)
+		return 0
+	}
+	code := env.runDispatcher(session, original)
+	if code == 0 && verb == string(fleet.VerbRestart) && !env.holdBoot.Load() {
+		booted := time.Now()
+		env.boot.Store(&booted)
+	}
+	env.mu.Lock()
+	env.finished = append(env.finished, original)
+	env.mu.Unlock()
+	return code
+}
+
+// blockVerb 让分发器命令 verb 开始之前等着，返回放行的函数（可以重复调用；测试结束时一定放行）
+func (env *provisionEnv) blockVerb(verb fleet.Verb) func() {
+	gate := make(chan struct{})
+	env.gates.Store(string(verb), gate)
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			env.gates.Delete(string(verb))
+			close(gate)
+		})
+	}
+	env.t.Cleanup(release)
+	return release
+}
+
+// runDispatcher 以 SSH_ORIGINAL_COMMAND 跑分发器的副本（当前用户；stdin、stdout、stderr 接会话），返回退出码
+func (env *provisionEnv) runDispatcher(session *sshtest.Session, original string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	command := exec.CommandContext(ctx, env.ctlScript)
@@ -626,18 +674,6 @@ func (env *provisionEnv) request(method, target string, body any, mutate func(*h
 	env.bodies = append(env.bodies, recorder.Body.String())
 	env.mu.Unlock()
 	return recorder
-}
-
-// expectError 断言回答为 status 与错误码 code
-func expectError(t *testing.T, name string, recorder *httptest.ResponseRecorder, status int, code string) {
-	t.Helper()
-	var body struct {
-		Error struct{ Code, Message string } `json:"error"`
-	}
-	_ = json.Unmarshal(recorder.Body.Bytes(), &body)
-	if recorder.Code != status || body.Error.Code != code {
-		t.Fatalf("%s：%d %s，期望 %d %s", name, recorder.Code, recorder.Body.String(), status, code)
-	}
 }
 
 // sshPort 返回 sshtest 的端口
@@ -1523,16 +1559,6 @@ func ownInterfaceIP() net.IP {
 	return nil
 }
 
-// refusingDialer 为只记次数、一律失败的假拨号器（D62 的测试：拒绝的地址一个也不连）
-type refusingDialer struct {
-	count *atomic.Int32
-}
-
-func (d refusingDialer) DialContext(context.Context, string, string) (net.Conn, error) {
-	d.count.Add(1)
-	return nil, errors.New("测试：不应拨号")
-}
-
 // remoteAddrConn 为只有对端地址的假连接（对端检查的测试）
 type remoteAddrConn struct {
 	net.Conn
@@ -1886,10 +1912,14 @@ func TestRepinThenLoginFails(t *testing.T) {
 }
 
 // TestKeyRefusedReauthorize 节点拒绝了主控密钥（规格测试 14a）：sshtest 的 aistudio 换成别的公钥 → 主控密钥被拒绝、L55 一次；带密码
-// 重试 → root 的几步重跑（重新装上密钥行）、就绪，审计 node.reauthorize
+// 重试 → root 的几步重跑（重新装上密钥行）、就绪，审计 node.reauthorize。记录的 install_dir_state 跟着最近一次预检：第一次装机时安装目录
+// 不存在（absent），重跑时是上次建好的（ours）
 func TestKeyRefusedReauthorize(t *testing.T) {
 	env := newProvisionEnv(t, provisionEnvOptions{})
 	id := env.readyNode()
+	if record, _ := env.controller.nodeRecord(id); record.InstallDirState != fleet.InstallDirAbsent {
+		t.Fatalf("第一次装机时预检的安装目录状态：%q", record.InstallDirState)
+	}
 	env.server.SetUser(fleet.DefaultNodeUser, sshtest.User{AuthorizedKey: sshtest.NewSigner(t, ssh.KeyAlgoED25519).PublicKey()})
 	env.server.DropConnections()
 	waitFleetState(t, env.f, id, cluster.NodeStateKeyRefused)
@@ -1905,6 +1935,9 @@ func TestKeyRefusedReauthorize(t *testing.T) {
 	env.waitReady(id)
 	if env.commandsWith("bash -s") <= rootRuns || !env.hasAudit("node.reauthorize", id, "ok") {
 		t.Fatal("重新授权应重跑 root 的几步并写审计 node.reauthorize")
+	}
+	if record, _ := env.controller.nodeRecord(id); record.InstallDirState != fleet.InstallDirOurs {
+		t.Fatalf("重跑时预检的安装目录状态：%q", record.InstallDirState)
 	}
 	waitFleetState(t, env.f, id, cluster.NodeStateReady)
 }

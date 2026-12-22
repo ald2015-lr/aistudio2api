@@ -135,6 +135,8 @@ type clusterFleet struct {
 	provisionHook func(ctx context.Context, run *provisionRun, step string)
 	// retryHook 在重试接口返回之前调用（这时这一次不要的密码已经清零）
 	retryHook func(input *api.ClusterRetryInput)
+	// opLockHook 在重启与删除拿到节点的操作锁之后、重新读记录之前调用（模拟读记录与拿锁之间装机改了记录并放锁）
+	opLockHook func(id string)
 }
 
 // fleetNode 为一台登记的节点在主控内存里的运行状态（记录本身在 state.json，见 clusterControllerRuntime.nodeRecord）
@@ -163,9 +165,10 @@ type fleetNode struct {
 	poller *clusterPollHandle
 }
 
-// clusterPollHandle 为一个轮询协程的句柄：cancel 停止它（协程退出时只清掉自己的句柄）
+// clusterPollHandle 为一个轮询协程的句柄：cancel 停止它，done 在协程退出（清掉自己的句柄）之后关闭
 type clusterPollHandle struct {
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // clusterNodeOp 为节点上的一次长操作（装机、重启、删除；D27）。不可变：状态变化时整个换掉
@@ -380,8 +383,8 @@ func (f *clusterFleet) nodeList() []*fleetNode {
 }
 
 // startPolling 启动一台节点的连接与状态查询协程（已经在跑时什么也不做）；节点管理还没有启动或已经停止时返回假。每台节点同时只有
-// 一个轮询协程（node.live、事件队列与 kick、reauth 都归它）：协程只随节点管理停止而退出，单独停止一台节点的轮询（删除节点）由之后
-// 的提交连同“等旧协程退出再起新的”一起加
+// 一个轮询协程（node.live、事件队列与 kick、reauth 都归它）：协程随节点管理停止而退出，删除节点时由 stopPolling 单独停下并等它退出
+// （之后再起的是新的一个）
 func (f *clusterFleet) startPolling(node *fleetNode) bool {
 	f.runMu.Lock()
 	base := f.ctx
@@ -395,7 +398,7 @@ func (f *clusterFleet) startPolling(node *fleetNode) bool {
 		return true
 	}
 	ctx, cancel := context.WithCancel(base)
-	handle := &clusterPollHandle{cancel: cancel}
+	handle := &clusterPollHandle{cancel: cancel, done: make(chan struct{})}
 	node.poller = handle
 	f.mu.Unlock()
 	release := func() {
@@ -405,6 +408,7 @@ func (f *clusterFleet) startPolling(node *fleetNode) bool {
 		}
 		f.mu.Unlock()
 		cancel()
+		close(handle.done)
 	}
 	started := f.goFleet(ctx, func(ctx context.Context) {
 		defer release()
@@ -414,6 +418,19 @@ func (f *clusterFleet) startPolling(node *fleetNode) bool {
 		release()
 	}
 	return started
+}
+
+// stopPolling 停下一台节点的轮询协程并等它退出（删除节点时；它的连接随之关闭）。返回原来有没有在跑的轮询协程
+func (f *clusterFleet) stopPolling(node *fleetNode) bool {
+	f.mu.Lock()
+	handle := node.poller
+	f.mu.Unlock()
+	if handle == nil {
+		return false
+	}
+	handle.cancel()
+	<-handle.done
+	return true
 }
 
 // signalReauthorized 叫轮询协程重新连接（重新确认指纹或重新授权之后；主机密钥变了、主控密钥被拒绝时它在等这个）
@@ -432,7 +449,7 @@ func (node *fleetNode) wake() {
 	}
 }
 
-// beginRestart 记下一个在跑的重启操作（之后的提交在执行 restart 之前调用）：开始时刻为 at，启动时刻取最近一次状态的。返回这个操作，
+// beginRestart 记下一个在跑的重启操作（重启接口在执行 restart 之前调用）：开始时刻为 at，启动时刻取最近一次状态的。返回这个操作，
 // 状态查询看到节点进程重启了时关闭它的 restarted
 func (node *fleetNode) beginRestart(at time.Time) *clusterNodeOp {
 	op := &clusterNodeOp{name: clusterOpRestart, state: clusterOpRunning, started: at, restarted: make(chan struct{})}

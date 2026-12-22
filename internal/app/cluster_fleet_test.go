@@ -39,6 +39,8 @@ type fleetTestNode struct {
 	server *sshtest.Server
 	// statuses 为假的节点内部接口回答过的状态查询数（令牌对的）
 	statuses atomic.Int64
+	// status 为假的节点内部接口回答之前改状态的函数（nil 为不改）
+	status atomic.Pointer[func(*cluster.NodeStatus)]
 }
 
 // writeFleetTestState 把 state 写进 dir/state.json（dir 不存在时建成 0700）
@@ -69,7 +71,7 @@ func fleetTestState(t *testing.T, dir string) cluster.ControllerState {
 
 // seedFleetNode 在 dir（runtime/cluster）里登记一台装好了的节点：主控身份（state.json）、主控密钥、节点秘密（令牌运行时生成）、
 // known_hosts 钉住 sshtest 的主机密钥、节点记录（root 装机脚本已跑完）；sshtest 的 aistudio 用户只认主控密钥，转发只放行假的节点内部
-// 接口（回答“惰性、等认领”的状态）
+// 接口（回答“惰性、等认领”、号池为空的状态；测试可以设 status 在每次回答之前改状态）
 func seedFleetNode(t *testing.T, dir string) *fleetTestNode {
 	t.Helper()
 	state := fleetTestState(t, dir)
@@ -90,11 +92,15 @@ func seedFleetNode(t *testing.T, dir string) *fleetTestNode {
 		}
 		node.statuses.Add(1)
 		loopback := true
-		_ = json.NewEncoder(w).Encode(cluster.NodeStatus{
+		status := cluster.NodeStatus{
 			NodeID: fleetTestNodeID, ClusterProto: cluster.ProtoVersion(), State: cluster.NodeStateInert,
 			InertReason: cluster.InertUnclaimed, Service: "stopped", Time: time.Now(), BootMS: time.Since(started).Milliseconds(),
-			Host: &cluster.HostStats{CPUs: 8, MemTotalMB: 32 << 10}, ListenLoopback: &loopback,
-		})
+			Host: &cluster.HostStats{CPUs: 8, MemTotalMB: 32 << 10}, ListenLoopback: &loopback, Accounts: &cluster.AccountCounts{},
+		}
+		if mutate := node.status.Load(); mutate != nil {
+			(*mutate)(&status)
+		}
+		_ = json.NewEncoder(w).Encode(status)
 	}))
 	t.Cleanup(statusServer.Close)
 	_, nodePortText, err := net.SplitHostPort(statusServer.Listener.Addr().String())

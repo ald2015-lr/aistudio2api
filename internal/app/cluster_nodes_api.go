@@ -25,7 +25,11 @@ import (
 )
 
 // 主控服务器页的节点接口（api.ClusterFleet 的节点部分，C3 提交 6）：探测主机密钥、添加服务器与重试装机（含主机密钥变了、主控密钥被
-// 拒绝时的重新授权，D63）。列表、详情、重启、删除、显示直连管理地址与容量在之后的提交加上。
+// 拒绝时的重新授权，D63），节点列表与详情、重启节点进程（D27、D61）、删除节点（D26）、显示直连管理地址（D22）与容量覆盖值（D33）。
+//
+// 重启与删除是后台操作（接口回 202）：与装机、重试共用节点的操作锁（D27，同时只有一个；锁着时 409 cluster_node_busy），进度在节点行的
+// op 与 cluster 事件里。分发器命令经轮询协程连着的那条连接执行（没有时另建一条，用完关闭）。显示直连管理地址的回答带完整的节点管理
+// 令牌（D22，唯一的例外）：只在这个回答里出现，写审计 node.reveal-admin，不写日志、不发事件。
 //
 // 指纹两步确认（§0.9 第 4 项）：探测只做密钥交换（不发任何凭据），结果在内存里留 600 秒、只用一次、至多 32 条；添加时要带与探测
 // 结果相同的 fingerprint_confirmed，填了 expected_fingerprint 的还要与它相同（不填时要勾“无法核对指纹，接受风险”，写审计），之后先把
@@ -78,14 +82,50 @@ var (
 	// errClusterLocalAddrs 为读不出主控网卡的地址（D62 无从判断，一律拒绝）
 	errClusterLocalAddrs = &adminOperationError{status: http.StatusInternalServerError, code: "cluster_internal",
 		message: "集群：读不出主控网卡的地址，不能判断是不是主控自己"}
-	// errClusterFleetUnavailable 为节点管理还没有启动完或正在停止（热开启、热关闭主控模式的一瞬间）：添加与重试预约不到（begin）
+	// errClusterFleetUnavailable 为节点管理还没有启动完或正在停止（热开启、热关闭主控模式的一瞬间）：添加、重试、重启、删除与改容量
+	// 预约不到（begin）
 	errClusterFleetUnavailable = &adminOperationError{status: http.StatusServiceUnavailable, code: "cluster_fleet_unavailable",
 		message: "集群：节点管理正在启动或停止，稍后再试"}
+	// errClusterNodeNotReady 为显示直连管理地址时还没有读到节点的管理令牌（装机的 read-admin-token 还没做完）
+	errClusterNodeNotReady = &adminOperationError{status: http.StatusConflict, code: "cluster_node_not_ready",
+		message: "节点还没有装好（读不到管理令牌）"}
+	// errClusterRestartNotReady 为重启时节点上还没有分发器（root 装机脚本没有跑完）：与上一个同码，说明不同
+	errClusterRestartNotReady = &adminOperationError{status: http.StatusConflict, code: "cluster_node_not_ready",
+		message: "节点还没有装好（root 装机脚本没有跑完），不能重启"}
+	// errClusterRestartIncompatible 为重启时节点拒绝了状态查询（协议主版本不同）：看不出节点进程重启了没有
+	errClusterRestartIncompatible = &adminOperationError{status: http.StatusConflict, code: "cluster_node_not_ready",
+		message: "节点的协议主版本与主控不同（拒绝了状态查询），看不出重启的结果，不能重启"}
+	// errClusterRestartNoSecrets 为重启时节点的秘密文件读不出来：没有节点令牌就查询不了状态，看不出节点进程重启了没有
+	errClusterRestartNoSecrets = &adminOperationError{status: http.StatusConflict, code: "cluster_node_not_ready",
+		message: "节点的秘密文件读不出来，查询不了节点的状态，不能重启"}
+	// errClusterNodeHasAccounts 为删除时节点上还有账户（归属表里属于它的记录、状态里的账户数或暂存里的账户，D26）
+	errClusterNodeHasAccounts = &adminOperationError{status: http.StatusConflict, code: "cluster_node_has_accounts",
+		message: "节点上还有账户，C3 只能删除没有账户的节点"}
+	// errClusterNodeAccountsUnknown 为删除默认要清掉节点上的数据（wipe 删 auth/），而还没有查到节点上的账户数（没有状态，或节点读不出
+	// 号池）：不当作 0（D26）。这一个为轮询协程在查询、等得到状态的节点
+	errClusterNodeAccountsUnknown = &adminOperationError{status: http.StatusConflict, code: "cluster_node_accounts_unknown",
+		message: "还没有查到节点上的账户数，删除会清掉节点上的数据：等节点回答了状态再删，或带 ?wipe=0 保留节点上的数据"}
+	// errClusterAccountsUnknownDeleting 等四个与上一个同码，为主控查询不了节点的状态、等不来账户数（说明写出原因，只给 ?wipe=0 与
+	// ?force=1）：记录停在删除中（不起轮询协程）、root 装机脚本没有跑完（节点进程不会回答）、节点因协议主版本不同拒绝状态查询、秘密文件
+	// 读不出来
+	errClusterAccountsUnknownDeleting     = clusterAccountsUnknownError("上次没有删完，记录停在删除中")
+	errClusterAccountsUnknownNoSetup      = clusterAccountsUnknownError("root 装机脚本没有跑完")
+	errClusterAccountsUnknownIncompatible = clusterAccountsUnknownError("节点的协议主版本与主控不同")
+	errClusterAccountsUnknownNoSecrets    = clusterAccountsUnknownError("节点的秘密文件读不出来")
+	// errClusterCapacityRange 为容量覆盖值不在 0 到 512
+	errClusterCapacityRange = clusterNodeInputError(fmt.Errorf("容量覆盖值必须是 0 到 %d 的整数（0 为按公式）", cluster.MaxCapacityOverride))
 )
 
 // clusterNodeInputError 返回 400 cluster_node_input（err 只写字段与规则，不回显取值）
 func clusterNodeInputError(err error) error {
 	return &adminOperationError{status: http.StatusBadRequest, code: "cluster_node_input", message: err.Error()}
+}
+
+// clusterAccountsUnknownError 返回 409 cluster_node_accounts_unknown：主控查询不了节点的状态（reason 为原因），查不到账户数
+func clusterAccountsUnknownError(reason string) *adminOperationError {
+	return &adminOperationError{status: http.StatusConflict, code: "cluster_node_accounts_unknown",
+		message: "主控查询不了这台节点的状态（" + reason + "），查不到账户数，删除会清掉节点上的数据：带 ?wipe=0 保留节点上的数据，" +
+			"或带 ?force=1 只删本机"}
 }
 
 // clusterNodeExistsError 返回 409 cluster_node_exists（这台服务器已经添加过）
@@ -894,4 +934,754 @@ func (f *clusterFleet) appendAudit(entry fleet.Entry) {
 	if !seen {
 		f.controller.logLine("WARN", clusterLogAuditFailed(text))
 	}
+}
+
+// ClusterNodes 返回服务器页的节点列表（api.ClusterFleet）
+func (service clusterAdminService) ClusterNodes(context.Context) (api.ClusterNodesDTO, error) {
+	f, err := service.fleet()
+	if err != nil {
+		return api.ClusterNodesDTO{}, err
+	}
+	return f.nodesDTO(), nil
+}
+
+// ClusterNode 返回一台节点的详情（api.ClusterFleet）
+func (service clusterAdminService) ClusterNode(_ context.Context, id string) (api.ClusterNodeDetail, error) {
+	f, err := service.fleet()
+	if err != nil {
+		return api.ClusterNodeDetail{}, err
+	}
+	return f.nodeDetail(id)
+}
+
+// ClusterRestartNode 重启节点进程（api.ClusterFleet；后台操作）
+func (service clusterAdminService) ClusterRestartNode(ctx context.Context, id string, meta api.ClusterRequestMeta) error {
+	f, err := service.fleet()
+	if err != nil {
+		return err
+	}
+	return f.restartNode(ctx, id, meta)
+}
+
+// ClusterDeleteNode 删除节点（api.ClusterFleet；后台操作）
+func (service clusterAdminService) ClusterDeleteNode(ctx context.Context, id string, options api.ClusterDeleteOptions,
+	meta api.ClusterRequestMeta) error {
+	f, err := service.fleet()
+	if err != nil {
+		return err
+	}
+	return f.deleteNode(ctx, id, options, meta)
+}
+
+// ClusterRevealAdmin 返回节点的直连管理地址（api.ClusterFleet）
+func (service clusterAdminService) ClusterRevealAdmin(_ context.Context, id string, meta api.ClusterRequestMeta) (api.ClusterRevealResult, error) {
+	f, err := service.fleet()
+	if err != nil {
+		return api.ClusterRevealResult{}, err
+	}
+	return f.revealAdmin(id, meta)
+}
+
+// ClusterSetCapacity 改节点的容量覆盖值（api.ClusterFleet）
+func (service clusterAdminService) ClusterSetCapacity(ctx context.Context, id string, override int,
+	meta api.ClusterRequestMeta) (api.ClusterNodeRow, error) {
+	f, err := service.fleet()
+	if err != nil {
+		return api.ClusterNodeRow{}, err
+	}
+	return f.setCapacity(ctx, id, override, meta)
+}
+
+// 节点列表里由装机进度推出的告警（其余告警由轮询协程算，见 cluster_poll.go）
+const (
+	clusterAlertControllerWarning      = "controller_warning"
+	clusterAlertEnvParity              = "env_parity"
+	clusterAlertOtherControllerRemoved = "other_controller_removed"
+)
+
+// clusterOtherControllerNote 为 root 装机脚本删掉其他主控的密钥时那一条说明的开头（D51，见 root-setup.sh.tmpl）
+const clusterOtherControllerNote = "已删除其他主控的密钥"
+
+// 装机概况的状态（api.ClusterProvisionSummary.State）
+const (
+	clusterProvisionPending = "pending"
+	clusterProvisionRunning = "running"
+	clusterProvisionFailed  = "failed"
+	clusterProvisionDone    = "done"
+)
+
+// nodesDTO 返回服务器页的节点列表：“本机”一行（主控的机器指标、本机号池的计数与按公式算的本机容量，只作参考）、各节点一行（按添加的
+// 时刻，再按节点 ID）、告警（主控的提示加各节点的告警）与主控公钥。只读：不建目录、不改任何文件
+func (f *clusterFleet) nodesDTO() api.ClusterNodesDTO {
+	now := f.now()
+	settings := f.currentSettings()
+	local := f.localSnapshot()
+	capacity, _ := nodeCapacity(cluster.NodeRecord{}, local.Host, settings.capacity)
+	dto := api.ClusterNodesDTO{
+		Controller: api.ClusterControllerRow{
+			ControllerID: f.controller.controllerID(), Version: nodeVersion(), HostStats: local.Host, Accounts: local.Accounts,
+			Workers: local.Workers, Capacity: capacity,
+		},
+		Nodes: []api.ClusterNodeRow{}, Alerts: []api.ClusterAlert{},
+	}
+	for _, warning := range f.controller.summary().Warnings {
+		dto.Alerts = append(dto.Alerts, api.ClusterAlert{Code: clusterAlertControllerWarning, Message: warning})
+	}
+	records := f.controller.nodeRecords()
+	ids := sortedRecordIDs(records)
+	slices.SortStableFunc(ids, func(a, b string) int { return records[a].AddedAt.Compare(records[b].AddedAt) })
+	for _, id := range ids {
+		progress := f.readProgress(id)
+		row := f.nodeRow(id, records[id], progress, settings, now)
+		dto.Nodes = append(dto.Nodes, row)
+		dto.Alerts = append(dto.Alerts, row.Alerts...)
+	}
+	dto.PublicKey, dto.Fingerprint = f.publicKey()
+	return dto
+}
+
+// nodeDetail 返回一台节点的详情（没有这个节点时 404 cluster_node_unknown）
+func (f *clusterFleet) nodeDetail(id string) (api.ClusterNodeDetail, error) {
+	record, ok := f.controller.nodeRecord(id)
+	if !ok {
+		return api.ClusterNodeDetail{}, errClusterNodeUnknown
+	}
+	progress := f.readProgress(id)
+	row := f.nodeRow(id, record, progress, f.currentSettings(), f.now())
+	detail := api.ClusterNodeDetail{
+		ClusterNodeRow: row, Provision: api.ClusterProvisionDetail{ClusterProvisionSummary: row.Provision, Steps: []api.ClusterProvisionStep{}},
+		Parity: []string{}, LoginUser: record.LoginUser, AddedAt: record.AddedAt, RestrictFrom: record.RestrictFrom,
+		FingerprintVerified: record.FingerprintVerified,
+	}
+	if progress != nil {
+		detail.Provision.Updated = progress.Updated
+		for _, step := range progress.Steps {
+			detail.Provision.Steps = append(detail.Provision.Steps, api.ClusterProvisionStep{
+				Name: step.Name, State: step.State, Category: step.Category, Error: step.Error, Started: step.Started,
+				Finished: step.Finished, Output: slices.Clone(step.Output), Warnings: slices.Clone(step.Warnings), Note: step.Note,
+				NeedRoot: step.NeedRoot,
+			})
+			if step.Name == fleet.StepEnvParity {
+				detail.Parity = append(detail.Parity, step.Warnings...)
+			}
+		}
+	}
+	if record.Arch != "" {
+		detail.Preflight = &api.ClusterPreflightSummary{
+			Arch: record.Arch, OS: record.OS, GLIBC: record.GLIBC, CPUs: record.CPUs, MemTotalMB: record.MemTotalMB,
+			AuthorizedKeys: record.AuthorizedKeys, ControllerIP: record.ControllerIP,
+		}
+	}
+	return detail, nil
+}
+
+// readProgress 读节点的装机进度（没有或读不出来时为 nil）
+func (f *clusterFleet) readProgress(id string) *fleet.Progress {
+	progress, exists, err := fleet.ReadProgress(f.provisionPath(id))
+	if err != nil || !exists {
+		return nil
+	}
+	return &progress
+}
+
+// nodeRow 返回节点的一行：记录里的地址与选项、轮询协程最近的状态（机器指标、账户与 Worker 计数、往返时间、时钟偏差、回显的 nice、
+// 端口变化条数）、派生状态、版本、容量、最近的操作、装机概况与告警（轮询协程算的，加上装机进度推出的环境比对与删掉其他主控密钥的
+// 提示，与没有核对指纹的提示：还没有轮询协程的节点也有）。不含任何秘密
+func (f *clusterFleet) nodeRow(id string, record cluster.NodeRecord, progress *fleet.Progress, settings clusterFleetSettings,
+	now time.Time) api.ClusterNodeRow {
+	var snapshot clusterNodeSnapshot
+	var op *clusterNodeOp
+	if node, ok := f.lookup(id); ok {
+		snapshot = node.live.snapshot()
+		op = node.opState.Load()
+	}
+	row := api.ClusterNodeRow{
+		ID: id, Name: record.Name, Host: record.Host, SSHPort: record.SSHPort, InstallDir: record.InstallDir, NodePort: record.NodePort,
+		KeyType: record.KeyType, Fingerprint: record.Fingerprint, CapacityOverride: record.CapacityOverride, AutoAssign: record.AutoAssign,
+		PortReports: snapshot.PortReports, LastError: snapshot.LastError, Alerts: []api.ClusterAlert{},
+	}
+	row.State = clusterRowState(record, snapshot.State, now)
+	if status := snapshot.Status; status != nil {
+		row.HostStats, row.Accounts, row.Workers, row.BrowserNice = status.Host, status.Accounts, status.Workers, status.BrowserNice
+		// 节点没有报 sha256、或还没有下发过程序时无从比较，不算不同（与 L42 和告警 version_mismatch 的规则相同）
+		version := &api.ClusterNodeVersion{
+			SHA256: status.Version.SHA256, Revision: status.Version.Revision, Modified: status.Version.Modified,
+			ShippedSHA256: record.BinarySHA256,
+			Match:         status.Version.SHA256 == "" || record.BinarySHA256 == "" || status.Version.SHA256 == record.BinarySHA256,
+		}
+		if record.BinarySHA256 != "" {
+			own := f.ownSHA256()
+			version.ControllerNewer = own != "" && own != record.BinarySHA256
+		}
+		row.Version = version
+		rtt := int(snapshot.RTT / time.Millisecond)
+		row.RTTMS = &rtt
+	}
+	if snapshot.HasSkew {
+		skew := int(snapshot.Skew / time.Millisecond)
+		row.ClockSkewMS = &skew
+	}
+	row.Capacity, _ = nodeCapacity(record, row.HostStats, settings.capacity)
+	if op != nil {
+		row.Op = &api.ClusterNodeOp{Name: op.name, State: op.state, Error: op.err, Started: op.started}
+	}
+	row.Provision = clusterProvisionSummary(progress, op, row.State)
+
+	alerts := slices.Clone(snapshot.Alerts)
+	add := func(code, message string) {
+		if !slices.ContainsFunc(alerts, func(alert clusterNodeAlert) bool { return alert.Code == code }) {
+			alerts = append(alerts, clusterNodeAlert{Code: code, Message: message})
+		}
+	}
+	if !record.FingerprintVerified {
+		add(clusterAlertFingerprintUnverify, "添加时没有核对主机密钥的指纹")
+	}
+	if progress != nil {
+		for _, step := range progress.Steps {
+			switch step.Name {
+			case fleet.StepEnvParity:
+				if len(step.Warnings) > 0 {
+					add(clusterAlertEnvParity, fmt.Sprintf("装机时节点与主控的环境有 %d 处不同（见节点详情）", len(step.Warnings)))
+				}
+			case fleet.StepRootSetup:
+				for _, warning := range step.Warnings {
+					if strings.HasPrefix(warning, clusterOtherControllerNote) {
+						add(clusterAlertOtherControllerRemoved, warning)
+					}
+				}
+			}
+		}
+	}
+	slices.SortStableFunc(alerts, func(a, b clusterNodeAlert) int { return strings.Compare(a.Code, b.Code) })
+	for _, alert := range alerts {
+		row.Alerts = append(row.Alerts, api.ClusterAlert{Code: alert.Code, Node: id, Message: alert.Message})
+	}
+	return row
+}
+
+// clusterRowState 返回节点行的派生状态：记录为删除中、装机中时按记录（与 DeriveNodeState 的第一条相同，轮询协程还没有重新算时也
+// 不落后）；其余按轮询协程算的（重启中也由它算：开始重启时叫醒了它），还没有算过时按记录推（没有状态：装机失败或连接中）
+func clusterRowState(record cluster.NodeRecord, polled string, now time.Time) string {
+	switch {
+	case record.State == cluster.NodeRecordDeleting:
+		return cluster.NodeStateDeleting
+	case record.State == cluster.NodeRecordProvisioning:
+		return cluster.NodeStateProvisioning
+	case polled != "":
+		return polled
+	}
+	return cluster.DeriveNodeState(cluster.NodeStateInput{Record: record.State, Now: now})
+}
+
+// clusterProvisionSummary 返回装机概况：装机操作在跑时为 running（Step 为在跑的那一步），有失败的步骤时为 failed，16 步都完成或跳过
+// 时为 done，其余（还没有 provision.json、或停在中间）为 pending。NeedRoot 为重试要输入密码：失败的步骤要用 root，或派生状态为主机
+// 密钥变了、主控密钥被拒绝（重新授权，D63）
+func clusterProvisionSummary(progress *fleet.Progress, op *clusterNodeOp, state string) api.ClusterProvisionSummary {
+	summary := api.ClusterProvisionSummary{State: clusterProvisionPending}
+	running := op != nil && op.name == clusterOpProvision && op.state == clusterOpRunning
+	if progress != nil {
+		for _, step := range progress.Steps {
+			if step.State == fleet.StepRunning {
+				summary.Step = step.Name
+			}
+		}
+		if _, failed, ok := progress.FirstFailed(); ok {
+			summary.FailedStep, summary.NeedRoot = failed.Name, failed.NeedRoot
+		}
+		if !slices.ContainsFunc(progress.Steps, func(step fleet.Step) bool {
+			return step.State != fleet.StepDone && step.State != fleet.StepSkipped
+		}) {
+			summary.State = clusterProvisionDone
+		}
+	}
+	switch {
+	case running:
+		summary.State = clusterProvisionRunning
+	case summary.FailedStep != "":
+		summary.State = clusterProvisionFailed
+	}
+	if state == cluster.NodeStateHostKeyChanged || state == cluster.NodeStateKeyRefused {
+		summary.NeedRoot = true
+	}
+	return summary
+}
+
+// publicKey 返回主控公钥行与指纹（只读 secrets/controller_ed25519.pub：不建目录、不改权限；还没有或读不出来时为空）
+func (f *clusterFleet) publicKey() (line, fingerprint string) {
+	line, fingerprint, ok, err := fleet.ReadControllerPublic(filepath.Join(f.dir, clusterSecretsDir))
+	if err != nil || !ok {
+		return "", ""
+	}
+	return line, fingerprint
+}
+
+// nodeAccounts 判断节点上还有没有账户（D26）：归属表里有属于它的记录、最近的状态里账户数大于 0，或暂存里有账户时 holds 为真；known 为
+// 查到了节点上的账户数（holds 为真，或最近的状态里有账户数）。没有状态（轮询协程刚开始：主控刚启动、刚补上，或重新确认指纹、重新授权
+// 之后；节点进程没有回答过、协议不兼容、没有轮询协程）或状态里没有账户数（节点读不出号池）时 known 为假：不当作 0
+func (f *clusterFleet) nodeAccounts(id string) (holds, known bool) {
+	if f.controller.nodeHoldsAccounts(id) {
+		return true, true
+	}
+	node, ok := f.lookup(id)
+	if !ok {
+		return false, false
+	}
+	status := node.live.snapshot().Status
+	if status == nil {
+		return false, false
+	}
+	if status.Accounts != nil && status.Accounts.Total > 0 || len(status.Staged) > 0 {
+		return true, true
+	}
+	return false, status.Accounts != nil
+}
+
+// lockNodeOp 拿节点的操作锁（D27，重启与删除用）：没有这个节点时 404 cluster_node_unknown，锁着时 409 cluster_node_busy。拿到锁之后
+// 重新读记录（读记录与拿锁之间装机可能刚写完 key_installed、状态等并放了锁：之后的判断与后台操作都按锁里读到的），这时记录不在了也
+// 404。成功时由调用方放锁
+func (f *clusterFleet) lockNodeOp(id string) (*fleetNode, cluster.NodeRecord, error) {
+	record, ok := f.controller.nodeRecord(id)
+	if !ok {
+		return nil, cluster.NodeRecord{}, errClusterNodeUnknown
+	}
+	node := f.node(id)
+	if !node.op.TryLock() {
+		return nil, cluster.NodeRecord{}, clusterNodeBusyError(record.Name, node.opState.Load())
+	}
+	if hook := f.opLockHook; hook != nil {
+		hook(id)
+	}
+	if record, ok = f.controller.nodeRecord(id); !ok {
+		node.op.Unlock()
+		return nil, cluster.NodeRecord{}, errClusterNodeUnknown
+	}
+	return node, record, nil
+}
+
+// ensurePolling 让 root 装机脚本跑完了的节点有轮询协程（重启要靠它看到节点进程重启了，删除要靠它查到节点上的账户数）：主控启动时每台
+// 这样的节点都有，本次运行里装机停在 connect 之前的还没有，这里补上（与主控重启之后相同；已经在跑时什么也不做）。秘密还没读时先读：
+// 读不出来时返回 errClusterRestartNoSecrets，节点管理正在停止时返回 errClusterFleetUnavailable
+func (f *clusterFleet) ensurePolling(node *fleetNode) error {
+	if node.secrets.Load() == nil && !f.loadSecrets(node) {
+		return errClusterRestartNoSecrets
+	}
+	if !f.startPolling(node) {
+		return errClusterFleetUnavailable
+	}
+	return nil
+}
+
+// opConn 返回重启与删除用的到节点的连接：轮询协程连着时用它的连接（不归调用方关闭），否则另建一条（aistudio、主控密钥、严格的
+// known_hosts 与登记的主机密钥算法，连接池只要一条），release 关闭另建的这条
+func (f *clusterFleet) opConn(ctx context.Context, node *fleetNode, record cluster.NodeRecord) (conn *fleet.NodeConn, release func(), err error) {
+	if shared := node.conn.Load(); shared != nil {
+		return shared, func() {}, nil
+	}
+	key := f.controllerKey()
+	if key == nil {
+		return nil, nil, errClusterKeyMissing
+	}
+	callback, err := f.knownHosts.Callback()
+	if err != nil {
+		return nil, nil, err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, clusterDialTimeout)
+	defer cancel()
+	conn, err = fleet.Dial(dialCtx, fleet.ConnOptions{
+		Addr: clusterRecordAddr(record), User: fleet.DefaultNodeUser, Signer: key.Signer, HostKeys: callback,
+		HostKeyAlgorithms: fleet.HostKeyAlgorithmsFor(record.KeyType), NodePort: record.NodePort, Dialer: f.dialer, PoolMin: 1,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return conn, func() { _ = conn.Close() }, nil
+}
+
+// execVerb 在 conn 上执行一个分发器命令，输出（打过码）进 output：退出码不为 0 时返回中文的原因（带输出的最后一行），连接出错时同样
+// 返回原因；成功时为空。category 为失败的类别（network 或 dispatcher，审计用）
+func (f *clusterFleet) execVerb(ctx context.Context, conn *fleet.NodeConn, verb fleet.Verb, args []string,
+	output *fleet.OutputBuffer) (reason, category string) {
+	exit, err := conn.Exec(ctx, verb, args, nil, output, output.NewStream())
+	_ = output.Close()
+	if err != nil {
+		return fmt.Sprintf("分发器命令 %s 失败：%s", verb, clusterErrorText(err, f.roots()...)), fleet.CategoryNetwork
+	}
+	if exit != 0 {
+		reason := fmt.Sprintf("分发器命令 %s 失败（退出码 %d）", verb, exit)
+		if lines := output.Lines(); len(lines) > 0 {
+			reason += "：" + cluster.CutChars(strings.TrimSpace(lines[len(lines)-1]), 300)
+		}
+		return reason, fleet.CategoryDispatcher
+	}
+	return "", ""
+}
+
+// restartNode 重启节点进程（D27、D61）：预约节点管理（503 cluster_fleet_unavailable）→ 节点（404）→ 操作锁（409 cluster_node_busy；
+// 之后按锁里重新读的记录判断）→ 记录为删除中（上次删到一半时主控退出）时 409 cluster_node_busy → 节点上要有分发器（root 装机脚本跑完了、
+// 选定了节点端口）、状态查询看得出重启（节点没有因协议不兼容拒绝状态查询、秘密读得出来），否则 409 cluster_node_not_ready → 还没有轮询
+// 协程时补上（ensurePolling：重启完成只能由状态查询看到）→ 记下重启操作（派生状态为重启中，期间不计失败、不写 L36、L37）→ cluster
+// 事件 → 后台执行（runRestart）→ 回答 202。拒绝时放开操作锁
+func (f *clusterFleet) restartNode(parent context.Context, id string, meta api.ClusterRequestMeta) error {
+	_, done, ok := f.begin(parent)
+	if !ok {
+		return errClusterFleetUnavailable
+	}
+	defer done()
+	node, record, err := f.lockNodeOp(id)
+	if err != nil {
+		return err
+	}
+	switch {
+	case record.State == cluster.NodeRecordDeleting:
+		err = clusterNodeBusyError(record.Name, &clusterNodeOp{name: clusterOpDelete})
+	case !record.RootSetupDone || record.NodePort == 0:
+		err = errClusterRestartNotReady
+	case node.live.refused():
+		err = errClusterRestartIncompatible
+	default:
+		err = f.ensurePolling(node)
+	}
+	if err != nil {
+		node.op.Unlock()
+		return err
+	}
+	op := node.beginRestart(f.now())
+	f.publishNodeEvent(id, "op")
+	if !f.goReserved(func(ctx context.Context) { f.runRestart(ctx, node, op, record, meta) }) {
+		node.op.Unlock()
+		node.settleOp(op, clusterOpFailed, clusterRestartInterruptedText)
+		return errClusterFleetUnavailable
+	}
+	return nil
+}
+
+// refused 判断节点对最近一次状态查询回了 409 proto_mismatch（协议主版本不同，不给状态：看不出节点进程的启动时刻）
+func (live *clusterNodeLive) refused() bool {
+	live.mu.Lock()
+	defer live.mu.Unlock()
+	return live.protoRefused
+}
+
+// clusterRestartInterruptedText 为重启操作被中断（关闭了主控模式或主控退出）时的原因
+const clusterRestartInterruptedText = "重启被中断（关闭了主控模式或主控退出）"
+
+// runRestart 为重启操作（后台）：经分发器执行 restart（start.sh 在节点上自己的会话里跑完，D25），之后等状态查询看到节点进程的启动时刻
+// 前移（cluster.Restarted，D61；从操作开始算至多 10 分钟）。成功时写 L47、审计 node.restart ok；失败（命令失败、超时、被中断）时审计
+// node.restart error <类别>，原因记进操作。收尾顺序与装机相同：日志与审计 → 放开操作锁 → 操作记为结束 → cluster 事件
+func (f *clusterFleet) runRestart(ctx context.Context, node *fleetNode, op *clusterNodeOp, record cluster.NodeRecord,
+	meta api.ClusterRequestMeta) {
+	reason, category := "", ""
+	conn, release, err := f.opConn(ctx, node, record)
+	if err != nil {
+		reason, category = "连不上节点："+clusterErrorText(err, f.roots()...), fleet.CategoryNetwork
+	} else {
+		output := fleet.NewOutputBuffer(f.newRedactor(nil, node.secrets.Load()))
+		reason, category = f.execVerb(ctx, conn, fleet.VerbRestart, nil, output)
+		release()
+	}
+	switch {
+	case reason != "" && ctx.Err() != nil:
+		reason, category = clusterRestartInterruptedText, fleet.CategoryInterrupted
+	case reason == "":
+		timer := time.NewTimer(max(op.started.Add(clusterRestartLimit).Sub(f.now()), 0))
+		select {
+		case <-op.restarted:
+		case <-timer.C:
+			reason, category = "10 分钟内没有看到节点进程重启", fleet.CategoryStartTimeout
+		case <-ctx.Done():
+			reason, category = clusterRestartInterruptedText, fleet.CategoryInterrupted
+		}
+		timer.Stop()
+	}
+	if reason == "" {
+		f.controller.logLine("INFO", clusterLogNodeRestarted(record.Name))
+		f.auditRequest(meta, "node.restart", node.id, "", fleet.Entry{})
+		node.op.Unlock()
+		node.settleOp(op, clusterOpDone, "")
+	} else {
+		f.auditRequest(meta, "node.restart", node.id, category, fleet.Entry{})
+		node.op.Unlock()
+		node.settleOp(op, clusterOpFailed, reason)
+	}
+	f.publishNodeEvent(node.id, "op")
+}
+
+// settleOp 把 op 记为结束（state 为 done 或 failed）：op 还在、或换成了状态查询记下的它的副本（finishRestart：节点进程重启了）时换掉，
+// 已经换成别的操作时什么也不做
+func (node *fleetNode) settleOp(op *clusterNodeOp, state, errText string) {
+	for {
+		current := node.opState.Load()
+		if current == nil || current != op && (op.restarted == nil || current.restarted != op.restarted) {
+			return
+		}
+		done := *op
+		done.state, done.err = state, errText
+		if node.opState.CompareAndSwap(current, &done) {
+			node.wake()
+			return
+		}
+	}
+}
+
+// deleteNode 删除节点（D26）：预约节点管理（503）→ 节点（404）→ 操作锁（409 cluster_node_busy；之后按锁里重新读的记录）→ 节点上还有账户
+// 时 409 cluster_node_has_accounts → 要在节点上 wipe（装进了主控密钥、不是 ?wipe=0 与 ?force=1）、安装目录里可能有数据
+// （clusterNodeMayHoldData）而还没有查到节点上的账户数时 409 cluster_node_accounts_unknown（查不到不当作 0；说明按等不等得来状态，见
+// accountsUnknownError）→ 记下删除操作 → cluster 事件 → 后台执行（runDelete）→ 回答 202。记录已经是删除中（上次没有删完）的可以再删。
+// 拒绝时放开操作锁
+func (f *clusterFleet) deleteNode(parent context.Context, id string, options api.ClusterDeleteOptions, meta api.ClusterRequestMeta) error {
+	_, done, ok := f.begin(parent)
+	if !ok {
+		return errClusterFleetUnavailable
+	}
+	defer done()
+	node, record, err := f.lockNodeOp(id)
+	if err != nil {
+		return err
+	}
+	holds, known := f.nodeAccounts(id)
+	switch {
+	case holds:
+		node.op.Unlock()
+		return errClusterNodeHasAccounts
+	case !known && record.KeyInstalled && options.Wipe && !options.Force && clusterNodeMayHoldData(record):
+		err := f.accountsUnknownError(node, record)
+		node.op.Unlock()
+		return err
+	}
+	op := &clusterNodeOp{name: clusterOpDelete, state: clusterOpRunning, started: f.now()}
+	node.opState.Store(op)
+	f.publishNodeEvent(id, "op")
+	if !f.goReserved(func(ctx context.Context) { f.runDelete(ctx, node, op, record, options, meta) }) {
+		node.op.Unlock()
+		node.finishOp(op, clusterOpFailed, clusterDeleteInterruptedText)
+		return errClusterFleetUnavailable
+	}
+	return nil
+}
+
+// clusterNodeMayHoldData 判断节点的安装目录里可能有 wipe 要删的数据（auth/ 等）：本主控下发过程序（节点进程可能跑过、加过账户），或者
+// 最近一次预检时安装目录不是不存在或空的（ours：重新添加的旧安装在本主控下发程序之前就可能有 auth/，与上次装机建好目录、写了密钥之后
+// 失败的分不出来，一样算；还没有记下时也算）。预检时安装目录不存在或是空的、之后也没有下发程序的节点（root 装机做到一半）上没有数据，
+// 查不到账户数也照常删除（规格测试 17a）
+func clusterNodeMayHoldData(record cluster.NodeRecord) bool {
+	state := record.InstallDirState
+	return record.BinarySHA256 != "" || (state != fleet.InstallDirAbsent && state != fleet.InstallDirEmpty)
+}
+
+// accountsUnknownError 返回查不到账户数时删除（要 wipe）的 409 cluster_node_accounts_unknown：轮询协程在查询、等得到状态时为
+// errClusterNodeAccountsUnknown（等节点回答了状态再删；root 装机脚本跑完了而还没有轮询协程的这时补上）；主控查询不了这台节点的状态时
+// 等不来账户数，说明写出原因、只给 ?wipe=0 与 ?force=1：记录停在删除中（不起轮询协程）、root 装机脚本没有跑完（节点进程不会回答）、节点
+// 因协议主版本不同拒绝状态查询、秘密文件读不出来。节点管理正在停止时 503
+func (f *clusterFleet) accountsUnknownError(node *fleetNode, record cluster.NodeRecord) error {
+	switch {
+	case record.State == cluster.NodeRecordDeleting:
+		return errClusterAccountsUnknownDeleting
+	case !record.RootSetupDone:
+		return errClusterAccountsUnknownNoSetup
+	case node.live.refused():
+		return errClusterAccountsUnknownIncompatible
+	}
+	switch err := f.ensurePolling(node); {
+	case errors.Is(err, errClusterRestartNoSecrets):
+		return errClusterAccountsUnknownNoSecrets
+	case err != nil:
+		return err
+	}
+	return errClusterNodeAccountsUnknown
+}
+
+// runDelete 为删除操作（后台）：记录改为删除中 → 主控密钥装进了节点（key_installed，D26）且不是强制删除时在节点上清理：stop、disable、
+// wipe（?wipe=0 时不做）、revoke-self <主控 ID>，任何一步失败时记录改回原来的状态（拿到操作锁时读的）、原因记进操作（页面再提供强制
+// 删除）→ 本机删除，顺序按 D26：停下这台节点的轮询协程、关闭连接，删掉节点秘密、known_hosts 里这一行与 nodes/<id>/（后两个删不掉的写进
+// 摘要的提示），最后从 state.json 删掉记录（记录在时文件一定有人管：主控在这中间退出时留下删除中的记录，?force=1 再删一次就删干净；添加
+// 同一个地址在记录删掉之前 409，钉进 known_hosts 的新主机密钥不会被这里删掉）→ L45（强制删除装过密钥的节点为 L46）、审计 node.delete、
+// cluster 事件 removed。节点秘密删不掉（里面有节点令牌、API Key 与管理令牌，不能没有记录管着）或记录写不进 state.json 时，记录留在删除中、
+// 操作记为失败（要 ?force=1 再删）
+func (f *clusterFleet) runDelete(ctx context.Context, node *fleetNode, op *clusterNodeOp, record cluster.NodeRecord,
+	options api.ClusterDeleteOptions, meta api.ClusterRequestMeta) {
+	id := node.id
+	previous := record.State
+	_ = f.controller.updateNodeRecord(id, func(current *cluster.NodeRecord) bool {
+		if current.State == cluster.NodeRecordDeleting {
+			return false
+		}
+		current.State = cluster.NodeRecordDeleting
+		return true
+	})
+	node.wake()
+	fail := func(reason, category string) {
+		f.auditRequest(meta, "node.delete", id, category, fleet.Entry{})
+		node.op.Unlock()
+		node.finishOp(op, clusterOpFailed, reason)
+		f.publishNodeEvent(id, "op")
+	}
+	remote := record.KeyInstalled && !options.Force
+	if remote {
+		if reason, category := f.remoteCleanup(ctx, node, record, options.Wipe); reason != "" {
+			_ = f.controller.updateNodeRecord(id, func(current *cluster.NodeRecord) bool {
+				if current.State == previous {
+					return false
+				}
+				current.State = previous
+				return true
+			})
+			fail(reason, category)
+			return
+		}
+	}
+
+	f.stopPolling(node)
+	if conn := node.conn.Swap(nil); conn != nil {
+		_ = conn.Close()
+	}
+	if err := removeIfExists(f.secretsPath(id)); err != nil {
+		fail("节点秘密删不掉："+clusterErrorText(err, f.dir)+"（记录留在删除中：处理好之后请带 ?force=1 再删一次）", fleet.CategoryInternal)
+		return
+	}
+	var leftovers []string
+	if err := f.knownHosts.Remove(clusterRecordAddr(record)); err != nil {
+		leftovers = append(leftovers, clusterErrorText(err, f.dir))
+	}
+	if err := os.RemoveAll(filepath.Dir(f.provisionPath(id))); err != nil {
+		leftovers = append(leftovers, clusterErrorText(err, f.dir))
+	}
+	if len(leftovers) > 0 {
+		f.controller.addWarning("集群：删除节点 " + record.Name + " 时本机的文件没有删干净 | 错误=" + strings.Join(leftovers, "；"))
+	}
+	if err := f.controller.removeNodeRecord(id); err != nil {
+		fail("节点记录写不进去："+clusterErrorText(err, f.dir)+"（本机的节点文件已经删了，记录留在删除中：请带 ?force=1 再删一次）",
+			fleet.CategoryInternal)
+		return
+	}
+	f.mu.Lock()
+	delete(f.nodes, id)
+	f.mu.Unlock()
+	switch {
+	case !record.KeyInstalled:
+		f.controller.logLine("INFO", clusterLogNodeDeleted(record.Name, id, clusterDeleteNoKey))
+	case options.Force:
+		f.controller.logLine("WARN", clusterLogNodeForceDeleted(record.Name, id))
+	case options.Wipe:
+		f.controller.logLine("INFO", clusterLogNodeDeleted(record.Name, id, clusterDeleteCleaned))
+	case record.BinarySHA256 == "":
+		f.controller.logLine("INFO", clusterLogNodeDeleted(record.Name, id, clusterDeleteRevokedOnly))
+	default:
+		f.controller.logLine("INFO", clusterLogNodeDeleted(record.Name, id, clusterDeleteKeptData))
+	}
+	f.auditRequest(meta, "node.delete", id, "", fleet.Entry{})
+	node.op.Unlock()
+	node.finishOp(op, clusterOpDone, "")
+	f.publishNodeEvent(id, "removed")
+}
+
+// clusterDeleteInterruptedText 为删除操作被中断（关闭了主控模式或主控退出）时的原因
+const clusterDeleteInterruptedText = "删除被中断（关闭了主控模式或主控退出）"
+
+// remoteCleanup 在节点上清理（删除节点时）：stop、disable、wipe（wipe 为假时不做）、revoke-self <主控 ID>，逐个执行、任何一个失败就停；
+// 返回失败的原因与类别（成功时都为空；连接或命令失败时 ctx 已经结束的按被中断）。程序包还没有装上（装机停在 bundle 之前，记录里没有
+// 下发的程序：节点上没有本主控的 start.sh，也不会有本主控起的进程与 crontab 里的那一行）时不执行 stop 与 disable，照样撤销主控密钥
+func (f *clusterFleet) remoteCleanup(ctx context.Context, node *fleetNode, record cluster.NodeRecord, wipe bool) (reason, category string) {
+	conn, release, err := f.opConn(ctx, node, record)
+	if err != nil {
+		if ctx.Err() != nil {
+			return clusterDeleteInterruptedText, fleet.CategoryInterrupted
+		}
+		return "连不上节点：" + clusterErrorText(err, f.roots()...), fleet.CategoryNetwork
+	}
+	defer release()
+	type command struct {
+		verb fleet.Verb
+		args []string
+	}
+	var commands []command
+	if record.BinarySHA256 != "" {
+		commands = append(commands, command{verb: fleet.VerbStop}, command{verb: fleet.VerbDisable})
+	}
+	if wipe {
+		commands = append(commands, command{verb: fleet.VerbWipe})
+	}
+	commands = append(commands, command{verb: fleet.VerbRevokeSelf, args: []string{f.controller.controllerID()}})
+	redactor := f.newRedactor(nil, node.secrets.Load())
+	for _, step := range commands {
+		if reason, category := f.execVerb(ctx, conn, step.verb, step.args, fleet.NewOutputBuffer(redactor)); reason != "" {
+			if ctx.Err() != nil {
+				return clusterDeleteInterruptedText, fleet.CategoryInterrupted
+			}
+			return reason, category
+		}
+	}
+	return "", ""
+}
+
+// clusterRevealLocalPortBase 为直连管理地址的本机端口：20000 + 节点端口 % 10000（D22；节点端口 2048 → 22048）
+const clusterRevealLocalPortBase = 20000
+
+// revealAdmin 返回节点的直连管理地址（D22，Q8）：完整的节点管理令牌只在这个回答里出现。地址用节点自己的主机名 <节点 ID>.localhost，
+// 浏览器不会把主控的登录 cookie 带给节点；ssh_hint 为以装机的登录用户把本机端口转到节点管理监听的命令。没有这个节点时 404；还没有读到
+// 管理令牌（或节点端口）时 409 cluster_node_not_ready；删除中时 409 cluster_node_busy。写审计 node.reveal-admin，不写日志、不发事件
+func (f *clusterFleet) revealAdmin(id string, meta api.ClusterRequestMeta) (api.ClusterRevealResult, error) {
+	record, ok := f.controller.nodeRecord(id)
+	if !ok {
+		return api.ClusterRevealResult{}, errClusterNodeUnknown
+	}
+	if record.State == cluster.NodeRecordDeleting {
+		return api.ClusterRevealResult{}, clusterNodeBusyError(record.Name, &clusterNodeOp{name: clusterOpDelete})
+	}
+	node := f.node(id)
+	if node.secrets.Load() == nil {
+		f.loadSecrets(node)
+	}
+	secrets := node.secrets.Load()
+	if secrets == nil || secrets.AdminToken() == "" || record.NodePort == 0 {
+		return api.ClusterRevealResult{}, errClusterNodeNotReady
+	}
+	localPort := clusterRevealLocalPortBase + record.NodePort%10000
+	result := api.ClusterRevealResult{
+		LocalURL: "http://" + id + ".localhost:" + strconv.Itoa(localPort) + "/?admin_token=" + secrets.AdminToken(),
+		SSHHint: fmt.Sprintf("ssh -N -L %d:127.0.0.1:%d -p %d %s@%s", localPort, record.NodePort, record.SSHPort, record.LoginUser,
+			record.Host),
+		LocalPort: localPort,
+	}
+	f.auditRequest(meta, "node.reveal-admin", id, "", fleet.Entry{})
+	return result, nil
+}
+
+// setCapacity 改节点的容量覆盖值（D33）：0 到 512（400 cluster_node_input），记进节点记录，审计 node.capacity，叫醒轮询协程重新算告警
+// （容量太小），发 cluster 事件，回答改过的节点行。下发给节点（缩放 Worker 上限）在提交 7
+func (f *clusterFleet) setCapacity(parent context.Context, id string, override int, meta api.ClusterRequestMeta) (api.ClusterNodeRow, error) {
+	if override < 0 || override > cluster.MaxCapacityOverride {
+		return api.ClusterNodeRow{}, errClusterCapacityRange
+	}
+	_, done, ok := f.begin(parent)
+	if !ok {
+		return api.ClusterNodeRow{}, errClusterFleetUnavailable
+	}
+	defer done()
+	record, ok := f.controller.nodeRecord(id)
+	if !ok {
+		return api.ClusterNodeRow{}, errClusterNodeUnknown
+	}
+	if record.State == cluster.NodeRecordDeleting {
+		return api.ClusterNodeRow{}, clusterNodeBusyError(record.Name, &clusterNodeOp{name: clusterOpDelete})
+	}
+	err := f.controller.updateNodeRecord(id, func(current *cluster.NodeRecord) bool {
+		if current.CapacityOverride == override {
+			return false
+		}
+		current.CapacityOverride = override
+		return true
+	})
+	switch {
+	case errors.Is(err, errClusterNodeUnknown):
+		return api.ClusterNodeRow{}, err
+	case err != nil:
+		return api.ClusterNodeRow{}, clusterInternalError("节点记录写不进去：" + clusterErrorText(err, f.dir))
+	}
+	f.auditRequest(meta, "node.capacity", id, "", fleet.Entry{})
+	if node, ok := f.lookup(id); ok {
+		node.wake()
+	}
+	f.publishNodeEvent(id, "state")
+	record, _ = f.controller.nodeRecord(id)
+	return f.nodeRow(id, record, f.readProgress(id), f.currentSettings(), f.now()), nil
 }

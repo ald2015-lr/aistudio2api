@@ -459,7 +459,8 @@ func (w *capWriter) result() ([]byte, bool) {
 
 // stepPreflight 为第 3 步：渲染预检脚本（只读）以 root 执行，输出至多 64 KiB，解析并按主控的要求检查（附录 C：架构、系统、磁盘、
 // glibc、端口、sshd、universe、安装目录与上级目录、节点用户、主控地址），警告记进这一步，致命的让这一步失败；10 次保活往返的中位数
-// 超过 50 ms 时警告。记录记下节点的架构、系统、glibc、核数、内存、节点端口与 authorized_keys 的位置，容量太小时警告
+// 超过 50 ms 时警告。记录记下节点的架构、系统、glibc、核数、内存、节点端口、authorized_keys 的位置与安装目录的状态（删除时用），容量
+// 太小时警告
 func (run *provisionRun) stepPreflight(ctx context.Context, sc *fleet.StepContext) error {
 	f := run.fleet
 	if run.root == nil {
@@ -534,6 +535,7 @@ func (run *provisionRun) stepPreflight(ctx context.Context, sc *fleet.StepContex
 		}
 		record.NodePort = nodePort
 		record.AuthorizedKeys = strings.TrimPrefix(keys, record.InstallDir+"/")
+		record.InstallDirState = p.InstallDirState
 	})
 	if err != nil {
 		return err

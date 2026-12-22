@@ -28,7 +28,7 @@ func testNodeRecord() NodeRecord {
 		KeyType: "ssh-ed25519", Fingerprint: testFingerprint("node1"), FingerprintVerified: true, State: NodeRecordReady,
 		AddedAt: time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC), CapacityOverride: 12, RestrictFrom: true, ControllerIP: "127.0.0.1",
 		Arch: "x86_64", OS: "ubuntu 22.04", GLIBC: "2.35", CPUs: 16, MemTotalMB: 64000, AuthorizedKeys: ".ssh/authorized_keys",
-		RootSetupDone: true, KeyInstalled: true, BinarySHA256: strings.Repeat("ab", 32),
+		InstallDirState: "absent", RootSetupDone: true, KeyInstalled: true, BinarySHA256: strings.Repeat("ab", 32),
 	}
 }
 
@@ -75,8 +75,9 @@ func TestNodeRecordRoundTrip(t *testing.T) {
 	}
 	slices.Sort(keys)
 	want := []string{"added_at", "arch", "authorized_keys", "auto_assign", "binary_sha256", "capacity_override", "controller_ip", "cpus",
-		"disable_root_password_login", "fingerprint", "fingerprint_verified", "glibc", "host", "install_dir", "key_installed", "key_type",
-		"login_user", "mem_total_mb", "name", "node_port", "os", "restrict_from", "root_setup_done", "ssh_port", "state", "ufw_controller_only"}
+		"disable_root_password_login", "fingerprint", "fingerprint_verified", "glibc", "host", "install_dir", "install_dir_state",
+		"key_installed", "key_type", "login_user", "mem_total_mb", "name", "node_port", "os", "restrict_from", "root_setup_done", "ssh_port",
+		"state", "ufw_controller_only"}
 	// 字段表是固定的：加字段（尤其是秘密）要同时改这里
 	if !slices.Equal(keys, want) {
 		t.Fatalf("节点记录的字段 = %v\n期望 %v", keys, want)

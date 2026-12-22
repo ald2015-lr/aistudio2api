@@ -650,7 +650,7 @@ func (p *clusterPoller) recordPortReportsLocked(ports cluster.NodePorts) (badAcc
 	return badAccount
 }
 
-// finishRestart 状态查询看到节点进程重启了：把在跑的重启操作记为节点已重启（操作本身由之后的提交收尾：L47、审计与事件），关闭它的
+// finishRestart 状态查询看到节点进程重启了：把在跑的重启操作记为节点已重启（操作本身由 runRestart 收尾：L47、审计与事件），关闭它的
 // restarted
 func (node *fleetNode) finishRestart(op *clusterNodeOp) {
 	done := *op
