@@ -205,6 +205,8 @@ type interruptSegment struct {
 	executed, media bool
 	// hint 为这次发送加了抗截断的工具说明（类型，见 toolHintKind），没有时为空
 	hint string
+	// rung 为这次发送按上游内容拦截救援阶梯第几级发出（2–4，写 bp<k>；docs/anti-truncation.md 3.14.6），不是换写法的阶梯轮时为 0
+	rung int
 	// sameClass 为抗截断范围内这次生成的同因类别（见 sameCauseClass；范围外恒为空），streak 为写下一步时这一类连续出现的次数
 	// （同因护栏按发生顺序计，交出前的各次发送与交出后的各轮都算），只写进“中断记录”日志行，不进序列化结果
 	sameClass string
@@ -253,6 +255,9 @@ func (segment *interruptSegment) encode(sequence int) string {
 	}
 	if segment.hint != "" {
 		fields = append(fields, "hint")
+	}
+	if segment.rung >= 2 {
+		fields = append(fields, fmt.Sprintf("bp%d", segment.rung))
 	}
 	if segment.shapeAnomalous {
 		fields = append(fields, "shape")
@@ -553,8 +558,9 @@ type generationTap struct {
 	functionParts           int
 	ghost                   string
 	executed, media         bool
-	// hint 为这次发送加了抗截断的工具说明（类型），没有时为空
+	// hint 为这次发送加了抗截断的工具说明（类型），没有时为空；rung 为这次发送按拦截救援阶梯第几级发出（2–4），不是时为 0
 	hint   string
+	rung   int
 	finish *Event
 	// wrapped 为这次发送用了工具包裹（final 与 default_api:final 都不算未声明）；wrapCall、wrapCallLength 为包裹轮改写前结束说明里被调用的名字与
 	// 原说明的字数（结束说明在交给这里之前已改写，见 wrap.go）
@@ -567,6 +573,13 @@ type generationTap struct {
 func (tap *generationTap) addRestoredText(bytes int) {
 	if tap != nil {
 		tap.textBytes += bytes
+	}
+}
+
+// noteRung 记下这次发送按上游内容拦截救援阶梯第几级发出（中断记录写 bp<k>）
+func (tap *generationTap) noteRung(rung int) {
+	if tap != nil {
+		tap.rung = rung
 	}
 }
 
@@ -703,7 +716,7 @@ func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decod
 	segment := interruptSegment{
 		stage: tap.stage, cause: cause, code: code, delivered: delivered,
 		textBytes: tap.textBytes, thoughtBytes: tap.thoughtBytes, functions: tap.functions, functionParts: tap.functionParts,
-		ghost: tap.ghost, executed: tap.executed, media: tap.media, hint: tap.hint, elapsed: time.Since(tap.started),
+		ghost: tap.ghost, executed: tap.executed, media: tap.media, hint: tap.hint, rung: tap.rung, elapsed: time.Since(tap.started),
 	}
 	if tap.finish != nil {
 		segment.call = finishCallName(tap.finish.FinishMessage)

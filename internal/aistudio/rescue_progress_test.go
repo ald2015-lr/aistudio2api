@@ -8,7 +8,8 @@ import (
 )
 
 // 有明显进展的救援（docs/anti-truncation.md 3.4 护栏、3.14.2）：救援轮写出 rescueProgressBytes 以上的新正文时，之后再以同一类断流或
-// other/unspecified 结束不算同因重复、并退还它占的救援名额（每请求合计不超过 rescueHardCap）；同一上游拦截原因连续 2 次照样停。
+// other/unspecified 结束不算同因重复、并退还它占的救援名额（每请求合计不超过 rescueHardCap）；ANTI_TRUNCATION_BLOCK_RETRIES=0 时同一上游拦截原因
+// 连续 2 次照样停，内容类拦截按拦截救援阶梯（有进展的一轮之后是新断点，回到级 1）。
 // 流尾 504 交出后续写 1 轮、这一轮输出上限减半（不低于 timeoutRoundFloor），写到减半的上限照样延长
 
 // progressSegment 返回一段超过 rescueProgressBytes 的正文
@@ -23,6 +24,7 @@ func TestRescueProgressSameCause(t *testing.T) {
 		name     string
 		streams  []string
 		rounds   int
+		legacy   bool
 		calls    int
 		stop     string
 		recovery string
@@ -43,10 +45,15 @@ func TestRescueProgressSameCause(t *testing.T) {
 			longStream(longTextFrame(progressSegment(1), false), longFinishFrame(5, "", 10, 5, 15)),
 			longStream(longTextFrame("短的一段", false), longFinishFrame(5, "", 10, 5, 15)), stop,
 		}, calls: 2, stop: "同因重复：other ×2", recovery: "partial:other,other;same_cause"},
-		{name: "同一拦截原因有进展也连续 2 次就停", streams: []string{
+		{name: "同一拦截原因有进展也连续 2 次就停（BlockLegacy）", legacy: true, streams: []string{
 			longStream(longTextFrame(progressSegment(1), false), longFinishFrame(3, "", 10, 5, 15)),
 			longStream(longTextFrame(progressSegment(2), false), longFinishFrame(3, "", 10, 5, 15)), stop,
 		}, calls: 2, stop: "同因重复：safety 连续 2 次", recovery: "partial:safety,safety;same_cause"},
+		// 拦截救援阶梯（3.14.6）：写出明显进展的一轮之后再被拦截是新断点，回到级 1 原样续写（不换写法），照常续写
+		{name: "内容类拦截有进展是新断点", streams: []string{
+			longStream(longTextFrame(progressSegment(1), false), longFinishFrame(3, "", 10, 5, 15)),
+			longStream(longTextFrame(progressSegment(2), false), longFinishFrame(3, "", 10, 5, 15)), stop,
+		}, calls: 3, recovery: "recovered:safety,safety"},
 		{name: "有进展的救援轮退还名额", rounds: 1, streams: []string{
 			longStream(longTextFrame(progressSegment(1), false)), longStream(longTextFrame(progressSegment(2), false)),
 			longStream(longTextFrame(progressSegment(3), false)), stop,
@@ -66,6 +73,9 @@ func TestRescueProgressSameCause(t *testing.T) {
 			request.Config.MaxOutputTokens = &limit
 			if test.rounds != 0 {
 				request.AntiTruncation = &AntiTruncationOptions{MaxRounds: max(test.rounds, 0)}
+			}
+			if test.legacy {
+				request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, BlockLegacy: true}
 			}
 			_, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			result := rescueResult(progress)

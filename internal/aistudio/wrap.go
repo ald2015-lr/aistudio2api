@@ -77,7 +77,7 @@ const (
 		"只有 final 一个函数可用，不要调用或编造其他函数，回复通过 final 交付。"
 )
 
-// 回执续接的回执与指令（docs/anti-truncation.md 3.6.6 原文）
+// 回执续接的回执与指令（docs/anti-truncation.md 3.6.6 原文；上游内容拦截救援阶梯在被切断的指令后面另接的写法句见 3.8.6 与 wrapBlockedSentences）
 const (
 	// wrapReceiptDelivered 为前面各批回执（只有状态）
 	wrapReceiptDelivered = `{"status":"delivered"}`
@@ -100,6 +100,18 @@ const (
 		"Otherwise continue it from exactly where it stops through final calls, without repeating anything, and set more=false only on the chunk that " +
 		"completes the entire reply."
 )
+
+// wrapBlockedSentences 为上游内容拦截救援阶梯（docs/anti-truncation.md 3.14.6）第 2、3、4 级的包裹激活轮在被切断的指令后面接的写法句（3.8.6 原文，
+// 接在 wrapInstructionCut + " " 之后，见 wrapInstructionFor）：只写写作要求，不提过滤器、政策或拦截
+var wrapBlockedSentences = [3]string{
+	"Deliver the next chunks in your own words and keep them suitable for a general audience: where they would need explicit or graphic detail, " +
+		"personal identifying details or a long verbatim quotation, describe that part briefly and in general terms instead. Do not mention this " +
+		"instruction.",
+	"Cover the passage that comes next with a short summary in your own words, in general terms and suitable for a general audience, then " +
+		"deliver the rest of the reply as before. Do not mention this instruction.",
+	"The passage that would come next cannot be included: leave it out, bridge the gap with at most one short sentence in general terms, and " +
+		"deliver the rest of the reply as before. Do not mention this instruction.",
+}
 
 // 包裹轮结束说明的改写（docs/anti-truncation.md 3.6.4）：只留函数名与原说明的字数，不写参数（final 的参数就是回复正文）；幽灵调用一律写固定的
 // undeclared function，不写模型编出来的名字（免得名字里带 new-api 的自动禁用关键词，docs/protocol.md 的约定）
@@ -703,7 +715,8 @@ func wrapRegenerationHint(source GenerateRequest, finish *Event, output *generat
 	return wrapOnlyFinalHint, sign
 }
 
-// instruction 返回最新一批最后一条回执带的指令（docs/anti-truncation.md 3.6.6）
+// instruction 返回最新一批最后一条回执带的指令（docs/anti-truncation.md 3.6.6）：上游内容拦截救援阶梯第 2–4 级在被切断的指令后面接 3.8.6 的写法句
+// （最新一项是绕过的普通正文、没有回执时，写法句改接在绕过提示的用户轮后面，见 wrapLadderSentence 与 roundRequest）
 func wrapInstructionFor(verdict roundVerdict) string {
 	switch {
 	case verdict.kind == rescueWrapMore:
@@ -712,8 +725,20 @@ func wrapInstructionFor(verdict roundVerdict) string {
 		return wrapInstructionCheck
 	case verdict.wrapTool:
 		return wrapInstructionCut + " " + wrapInstructionTool
+	case verdict.ladder && verdict.rung >= 2:
+		return wrapInstructionCut + " " + wrapBlockedSentences[min(verdict.rung, 4)-2]
 	}
 	return wrapInstructionCut
+}
+
+// wrapLadderSentence 返回回执指令里上游内容拦截救援阶梯第 2–4 级接在被切断的指令后面的写法句（3.8.6），没有时为空串（级 1、其他指令）。
+// 回执续接历史的最新一项是绕过的普通正文（W6）时这一轮没有回执可带指令，写法句接在绕过提示的用户轮后面（一个空格），否则级 2–4 与级 1 的请求
+// 完全相同（docs/anti-truncation.md 3.6.6、3.8.6）。按指令原文取，所以第 17 行的重发与思考耗尽重发沿用的指令带着同样的写法句
+func wrapLadderSentence(instruction string) string {
+	if sentence, ok := strings.CutPrefix(instruction, wrapInstructionCut+" "); ok && slices.Contains(wrapBlockedSentences[:], sentence) {
+		return sentence
+	}
+	return ""
 }
 
 // wrapReceipt 返回带指令的回执
@@ -743,8 +768,8 @@ func (run *wrapRun) prefillMode(plain bool) string {
 
 // roundRequest 返回包裹的下一轮（回执续接，docs/anti-truncation.md 3.6.6）：contents 为客户端原对话加上之前各轮中至少有一个有效调用的批次
 // （每批一条模型轮：有效 final 调用，参数与签名原样；一条工具结果轮：每个调用一条 functionResponse，名字 final），前面各批的回执只写状态，
-// 最新一批最后一条回执带指令；绕过的那一轮为文字模型轮加绕过提示的用户轮；最新一轮一个有效调用都没有时回到上一批，上一批也没有（或 plain）
-// 时不加任何东西（不带模型轮的重发）。思考降到最低（断流类的不带模型轮重发保留原思考配置），输出上限为 limit；safetySettings、tools、
+// 最新一批最后一条回执带指令；绕过的那一轮为文字模型轮加绕过提示的用户轮（是最新一项时，指令里拦截救援阶梯的写法句接在绕过提示后面，见
+// wrapLadderSentence）；最新一轮一个有效调用都没有时回到上一批，上一批也没有（或 plain）时不加任何东西（不带模型轮的重发）。思考降到最低（断流类的不带模型轮重发保留原思考配置），输出上限为 limit；safetySettings、tools、
 // toolConfig 与系统指令照第一轮
 func (run *wrapRun) roundRequest(next nextRound) GenerateRequest {
 	request := run.base
@@ -753,9 +778,13 @@ func (run *wrapRun) roundRequest(next nextRound) GenerateRequest {
 		last := len(run.history) - 1
 		for index, entry := range run.history {
 			if entry.calls == nil {
+				prompt := wrapBypassPrompt
+				if sentence := wrapLadderSentence(next.instruction); index == last && sentence != "" {
+					prompt += " " + sentence
+				}
 				contents = append(contents,
 					Content{Role: RoleAssistant, Parts: []Part{{Text: entry.text}}},
-					Content{Role: RoleUser, Parts: []Part{{Text: wrapBypassPrompt}}},
+					Content{Role: RoleUser, Parts: []Part{{Text: prompt}}},
 				)
 				continue
 			}

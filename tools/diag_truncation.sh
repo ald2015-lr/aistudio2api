@@ -200,7 +200,7 @@ for r in rows:
         trial[key]["n"] += 1
         trial[key]["suspect"] += kind.startswith("疑似")
     if r.get("recovery"):
-        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass，不计入统计）
+        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip，不计入统计）
         codes = [t for t in triggers.split(",") if t]
         if "policy_frame" in codes:                 # 策略提示帧嫌疑按设计不救：单列，不算进 partial（未救回率）
             outcome = "如实(policy_frame)"
@@ -211,7 +211,7 @@ for r in rows:
             triggered[key]["原因=" + trigger] += 1
     if "interrupts" in r and r.get("delivered") in (0, 1):   # 第 1 步之后写入的记录才有中断记录，旧记录（-1）不算
         items = [i for i in str(r["interrupts"] or "").split(";") if "=" in i]
-        causes = [i.split("=", 1)[1].split(",")[0] for i in items]   # 只取原因码，不取标志
+        causes = [i.split("=", 1)[1].split(",")[0] for i in items]   # 只取原因码，不取标志（d、v<N>、t<N>、hint、bp<k> 等）
         inter[key]["n"] += 1
         inter[key]["中断%d次" % min(len(causes), 3)] += 1
         inter[key]["同因连续"] += any(a == b for a, b in zip(causes, causes[1:]))

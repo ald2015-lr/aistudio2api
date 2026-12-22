@@ -946,11 +946,13 @@ type RuntimeConfig struct {
 	LongOutputMaxTokens *int  `json:"long_output_max_tokens,omitempty"`
 	// AntiTruncationEnabled 为 long-、full- 抗截断的总开关（ANTI_TRUNCATION_ENABLED），AntiTruncationMaxRounds 为每个请求最多的救援轮数
 	// （ANTI_TRUNCATION_MAX_ROUNDS，0 到 8，0 表示不发救援轮），AntiTruncationNonstreamFailure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE：
-	// partial 或 error），FullOutputWrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）；都保存后对新请求立即生效，读取时总是返回，保存时没有这些字段
-	// （旧版页面）则沿用现值（false 与 0 都是有效值，用指针区分缺省）
+	// partial 或 error），AntiTruncationBlockRetries 为已输出后被上游内容拦截时同一断点最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，0 到 3，
+	// 0 表示按原规则：同一拦截原因连续 2 次就停），FullOutputWrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）；都保存后对新请求立即生效，读取时总是
+	// 返回，保存时没有这些字段（旧版页面）则沿用现值（false 与 0 都是有效值，用指针区分缺省）
 	AntiTruncationEnabled          *bool   `json:"anti_truncation_enabled,omitempty"`
 	AntiTruncationMaxRounds        *int    `json:"anti_truncation_max_rounds,omitempty"`
 	AntiTruncationNonstreamFailure *string `json:"anti_truncation_nonstream_failure,omitempty"`
+	AntiTruncationBlockRetries     *int    `json:"anti_truncation_block_retries,omitempty"`
 	FullOutputWrap                 *bool   `json:"full_output_wrap,omitempty"`
 	// AutoBuiltinTools 为自动打开内置工具的方式（AUTO_BUILTIN_TOOLS：off、fallback 或 early，docs/auto-tools.md）；保存后对新请求立即生效，读取时总是返回，
 	// 保存时没有该字段（旧版页面）则沿用现值

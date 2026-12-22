@@ -22,17 +22,18 @@ func repoFile(t *testing.T, path string) string {
 	return string(data)
 }
 
-// antiTruncationDocKeys 为文档里要写明默认值的配置键：抗截断的 4 项与第 8 步改了说明的 LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS
+// antiTruncationDocKeys 为文档里要写明默认值的配置键：抗截断的 5 项与第 8 步改了说明的 LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS
 var antiTruncationDocKeys = []string{
 	"LONG_OUTPUT_ENABLED",
 	"LONG_OUTPUT_MAX_TOKENS",
 	"ANTI_TRUNCATION_ENABLED",
 	"ANTI_TRUNCATION_MAX_ROUNDS",
 	"ANTI_TRUNCATION_NONSTREAM_FAILURE",
+	"ANTI_TRUNCATION_BLOCK_RETRIES",
 	"FULL_OUTPUT_WRAP",
 }
 
-// TestAntiTruncationDocsDefaults 核对 .env.example 与两份 README 的配置表里 4 个抗截断配置与两个自动续写配置的键名与默认值：.env.example
+// TestAntiTruncationDocsDefaults 核对 .env.example 与两份 README 的配置表里 5 个抗截断配置与两个自动续写配置的键名与默认值：.env.example
 // 有一行 KEY=默认值（与 Default() 保存进 .env 的写法相同，键的先后与 configKeys 相同），README 的配置表有一行 | `KEY` | `默认值` |
 func TestAntiTruncationDocsDefaults(t *testing.T) {
 	values := Default().saveValues(nil)
@@ -64,10 +65,10 @@ func TestAntiTruncationDocsDefaults(t *testing.T) {
 			}
 		}
 	}
-	// 默认值本身（方案 3.2.3）：开启、5 轮、partial、包裹
+	// 默认值本身（方案 3.2.3）：开启、5 轮、partial、换写法 3 种、包裹
 	want := map[string]string{
 		"ANTI_TRUNCATION_ENABLED": "true", "ANTI_TRUNCATION_MAX_ROUNDS": "5", "ANTI_TRUNCATION_NONSTREAM_FAILURE": "partial",
-		"FULL_OUTPUT_WRAP": "true", "LONG_OUTPUT_ENABLED": "true", "LONG_OUTPUT_MAX_TOKENS": "262144",
+		"ANTI_TRUNCATION_BLOCK_RETRIES": "3", "FULL_OUTPUT_WRAP": "true", "LONG_OUTPUT_ENABLED": "true", "LONG_OUTPUT_MAX_TOKENS": "262144",
 	}
 	for key, value := range want {
 		if values[key] != value {
@@ -81,6 +82,13 @@ func TestAntiTruncationDocsDefaults(t *testing.T) {
 		}
 		if maxAntiTruncationMaxRounds != 8 || defaultAntiTruncationMaxRounds != 5 {
 			t.Fatalf("轮数上限或默认值变了，同步文档：%d、%d", maxAntiTruncationMaxRounds, defaultAntiTruncationMaxRounds)
+		}
+		// 换写法种数的范围（3.14.6）：三处都写明 0 到 3
+		if !strings.Contains(text, "0 到 3") && !strings.Contains(text, "0 to 3") {
+			t.Errorf("%s 没有写明 ANTI_TRUNCATION_BLOCK_RETRIES 的范围 0 到 3", name)
+		}
+		if maxAntiTruncationBlockRetries != 3 || defaultAntiTruncationBlockRetries != 3 {
+			t.Fatalf("换写法种数的上限或默认值变了，同步文档：%d、%d", maxAntiTruncationBlockRetries, defaultAntiTruncationBlockRetries)
 		}
 		for _, mode := range []string{AntiTruncationFailurePartial, AntiTruncationFailureError} {
 			if !regexp.MustCompile(`(^|[^A-Za-z_])` + mode + `([^A-Za-z_]|$)`).MatchString(text) {
@@ -116,6 +124,15 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{" | ANTI_TRUNCATION_MAX_ROUNDS=", "app/long_output.go"},
 	{" | ANTI_TRUNCATION_NONSTREAM_FAILURE=", "app/long_output.go"},
 	{" | FULL_OUTPUT_WRAP=", "app/long_output.go"},
+	{" | ANTI_TRUNCATION_BLOCK_RETRIES=", "app/long_output.go"},
+	// 上游内容拦截救援阶梯（3.14.6，L1、L3）
+	{"抗截断 | 上游拦截后换写法续写 | 第 ", "aistudio/continuation.go"},
+	{" 轮 | 写法=", "aistudio/continuation.go"},
+	{" | 同一断点第 ", "aistudio/continuation.go"},
+	{"概括写法", "aistudio/continuation.go"},
+	{"只写概要", "aistudio/continuation.go"},
+	{"略过这一段", "aistudio/continuation.go"},
+	{" 次（换写法已用完）", "aistudio/rescue.go"},
 	// 结束标记与工具包裹（3.17 第 1、2、9、14 条，at3c 的暂停与降级）
 	{"抗截断 | 已加结束标记 [[END]] | 历史补标记=", "aistudio/end_marker.go"},
 	{"抗截断 | 不加结束标记：", "aistudio/end_marker.go"},

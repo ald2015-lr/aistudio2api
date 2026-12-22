@@ -471,8 +471,9 @@ func (plan *longOutputPlan) simulatedRound(request GenerateRequest, parts []Part
 }
 
 // roundWithPrompt 为 simulatedRound 的构造：prompt 为补在最后的用户消息，为空时原样以模型轮结尾（原生预填充）。标记核对轮一律补
-// MarkerCheckPrompt（docs/anti-truncation.md 3.8.1）。官网续写中途断开之后的救援轮（afterOfficialBreak）收到的是按官网续写编码的第一轮请求：
-// 一律去掉官网续写的设置（不写 generation config field 46、恢复根 field 11、不带续写 token），按模拟续写编码
+// MarkerCheckPrompt（docs/anti-truncation.md 3.8.1），拦截救援阶梯第 2–4 级一律补那一级的写法要求（3.8.6）。官网续写中途断开之后的救援轮
+// （afterOfficialBreak）收到的是按官网续写编码的第一轮请求：一律去掉官网续写的设置（不写 generation config field 46、恢复根 field 11、不带续写
+// token），按模拟续写编码
 func (plan *longOutputPlan) roundWithPrompt(request GenerateRequest, parts []Part, limit int64, prompt string) GenerateRequest {
 	request.continuation = nil
 	if len(parts) > 0 {
@@ -507,8 +508,9 @@ type nextRound struct {
 	shrunk   bool
 	official int
 	token    string
-	// hint 为救援轮加在系统指令末尾的工具说明（见 tool_unavailable_hint.go），不加时为空；延长轮恒为空
-	hint string
+	// hint 为救援轮加在系统指令末尾的工具说明（见 tool_unavailable_hint.go），不加时为空；延长轮恒为空。hintSign 为加说明的迹象（写日志，第 17 行的
+	// 重发沿用说明时照写）
+	hint, hintSign string
 	// wrap 为下一轮仍用工具包裹（回执续接，见 wrap.go），instruction 为最新一批最后一条回执带的指令；degrade 为下一轮是包裹降级之后的第一轮
 	// （合并成纯文本模型轮、补用户消息，docs/anti-truncation.md 3.6.8）；wrapPrefill 为包裹的下一轮写进日志的接续方式
 	wrap, degrade bool
@@ -516,6 +518,11 @@ type nextRound struct {
 	wrapPrefill   string
 	// switched 为官网续写中途断开之后改用模拟续写的第一轮（docs/anti-truncation.md 3.11）：方式写“模拟续写（官网续写中断后）”
 	switched bool
+	// rung 为这一轮按上游内容拦截救援阶梯发的级（docs/anti-truncation.md 3.14.6；0 为不是阶梯轮，1 为原样续写）：2–4 级的最后一条用户轮换成
+	// BlockedContinuationPrompts（原生预填充名单内的模型也补用户轮），包裹的回执指令另接写法句（见 wrapInstructionFor）；blockReason 为拦截原因。
+	// 第 17 行的重发沿用被拦那一轮的级
+	rung        int
+	blockReason string
 }
 
 // mode 返回下一轮写进日志的方式（仍包裹的回执续接轮为包裹续写或包裹核对，包裹降级之后的轮不算包裹）
@@ -535,27 +542,28 @@ func (next nextRound) mode(plan *longOutputPlan) string {
 	return next.kind.mode()
 }
 
-// prefill 返回下一轮写进日志的接续方式（标记核对轮一律补用户消息）
+// prefill 返回下一轮写进日志的接续方式（标记核对轮与拦截救援阶梯第 2–4 级一律补用户消息）
 func (next nextRound) prefill(plan *longOutputPlan) string {
 	switch {
 	case next.plain:
 		return ContinuationPrefillPlain
 	case next.wrap:
 		return next.wrapPrefill
-	case next.kind == rescueMarker, next.degrade:
+	case next.kind == rescueMarker, next.degrade, next.rung >= 2:
 		return ContinuationPrefillPrompt
 	}
 	return plan.prefillMode()
 }
 
-// native 判断下一轮原样以模型轮结尾（模拟续写、能原生预填充、带模型轮，不是标记核对轮，也不是包裹的回执续接与降级轮）：上游以 400 拒绝时
-// 在这一轮内改补用户消息重发
+// native 判断下一轮原样以模型轮结尾（模拟续写、能原生预填充、带模型轮，不是标记核对轮与拦截救援阶梯第 2–4 级，也不是包裹的回执续接与降级轮）：
+// 上游以 400 拒绝时在这一轮内改补用户消息重发
 func (next nextRound) native(plan *longOutputPlan) bool {
-	return !plan.official && plan.prefill && !next.plain && next.kind != rescueMarker && !next.wrap && !next.degrade
+	return !plan.official && plan.prefill && !next.plain && next.kind != rescueMarker && !next.wrap && !next.degrade && next.rung < 2
 }
 
 // roundRequest 返回下一轮的请求（parts 为之前各轮放行的片段）。官网续写的延长轮复制原请求（含第一轮的工具说明：同一次生成由上游接着写）；
-// 模拟续写的各轮按这一轮的决定设置工具说明（救援轮按上一轮的迹象，延长轮不加），不沿用第一轮的
+// 模拟续写的各轮按这一轮的决定设置工具说明（救援轮按上一轮的迹象，延长轮不加），不沿用第一轮的。拦截救援阶梯第 2–4 级（docs/anti-truncation.md
+// 3.14.6）只把最后一条用户轮换成那一级的写法要求（原生预填充名单内的模型也补），其余与原样续写逐字节相同
 func (plan *longOutputPlan) roundRequest(request GenerateRequest, parts []Part, next nextRound) GenerateRequest {
 	if plan.official && next.kind == 0 {
 		return plan.officialRound(request, next.official, next.token)
@@ -564,9 +572,12 @@ func (plan *longOutputPlan) roundRequest(request GenerateRequest, parts []Part, 
 		parts = nil
 	}
 	var round GenerateRequest
-	if next.kind == rescueMarker {
+	switch {
+	case next.kind == rescueMarker:
 		round = plan.roundWithPrompt(request, parts, next.limit, MarkerCheckPrompt)
-	} else {
+	case next.rung >= 2:
+		round = plan.roundWithPrompt(request, parts, next.limit, blockedContinuationPrompt(request, next.rung))
+	default:
 		round = plan.simulatedRound(request, parts, next.limit)
 	}
 	round.toolHint = next.hint
@@ -1144,10 +1155,10 @@ func (c *Client) decodeRounds(
 		// roundBase 为之前各轮放行的正文字节数（模拟续写的后续轮次据此换算搜索来源里正文片段的位置）
 		roundBase := text.Len()
 		if followUp {
-			// 补用户消息方式（规则 3、5 只在这种方式下）：不能原生预填充，或这一轮是标记核对轮（一律补用户消息）；这一轮加了结束标记时比对不看
-			// 结尾的标记
+			// 补用户消息方式（规则 3、5 只在这种方式下）：不能原生预填充，或这一轮是标记核对轮、拦截救援阶梯第 2–4 级（一律补用户消息）；这一轮加了
+			// 结束标记时比对不看结尾的标记
 			// 包裹的回执续接轮按原生续写处理（段间另有分隔，规则 3、5 不适用），降级之后的第一轮补用户消息
-			prompt := !plan.prefill || next.kind == rescueMarker
+			prompt := !plan.prefill || next.kind == rescueMarker || next.rung >= 2
 			switch {
 			case next.wrap:
 				prompt = false
@@ -1187,6 +1198,10 @@ func (c *Client) decodeRounds(
 				}
 			}
 			tap = trail.begin(sentRequest, roundSent, stage)
+			if next != nil && next.rung >= 2 {
+				// 中断记录：这一段按拦截救援阶梯第几级发出（bp<k>）
+				tap.noteRung(next.rung)
+			}
 			pass := func(event Event) error {
 				state.parts.observe(event)
 				switch event.Kind {
@@ -1667,7 +1682,32 @@ func (c *Client) decodeRounds(
 		case actionExtend, actionRescue:
 			// 决定发第二轮起：本次 Generate 不再重新生成（见 longOutputRounds）
 			rounds.continued.Store(true)
-			upcoming := nextRound{kind: verdict.kind, plain: verdict.plain, keepThinking: verdict.keepThinking}
+			upcoming := nextRound{kind: verdict.kind, plain: verdict.plain, keepThinking: verdict.keepThinking, rung: verdict.rung, blockReason: verdict.blockReason}
+			// resendBlocked 为第 17 行（救援轮的请求被 promptFeedback 拦截）的重发：拦截救援阶梯打开时与被拦的那次逐字节相同（沿用级别与续写提示、
+			// 标记核对提示、带不带模型轮、思考配置、输出上限、工具说明、包裹的回执指令，以及被拦的那次是不是包裹降级之后的第一轮；不进阶梯、不改级，
+			// docs/anti-truncation.md 3.14.6）。被拦的那次按官网续写编码时改用模拟续写（3.11），谈不上逐字节相同，照原规则；
+			// ANTI_TRUNCATION_BLOCK_RETRIES=0 时照原规则
+			resendBlocked := run.ladderOn && verdict.retryBlocked && next != nil && !roundOfficial
+			if resendBlocked {
+				upcoming.rung, upcoming.blockReason = next.rung, next.blockReason
+				upcoming.plain, upcoming.keepThinking = next.plain, next.keepThinking
+				// 被拦的是包裹降级之后的第一轮（3.6.8）：重发照样按降级轮构造（补续写提示的用户轮；原样按 plan.roundRequest 构造时原生预填充名单内的
+				// 模型以模型轮结尾，与被拦的那次不同）。“发一段就停”的降级轮另沿用种类，接缝照样按包裹的段间分隔另起一段
+				upcoming.degrade = next.degrade
+				if next.kind == rescueMarker || next.degrade && next.kind == rescueWrapMore {
+					upcoming.kind = next.kind
+				}
+			}
+			if verdict.ladder {
+				// 拦截救援阶梯（3.14.6）：记下这一断点已发到的级（之后有一轮写出明显进展时清零，见 noteRoundProgress）；标志只记真发出的级
+				run.same.setBlockRung(verdict.rung)
+				if verdict.rung >= 2 {
+					run.addFlag("block_rewrite")
+				}
+				if verdict.rung >= 4 {
+					run.addFlag("block_skip")
+				}
+			}
 			// 同一类断流连续 2 次就停：记下这一轮发断点续写的断流类别（其他情形清掉，见 same_cause.go）
 			run.same.setLastBreak(verdict.breakKind)
 			hintSign := ""
@@ -1712,6 +1752,11 @@ func (c *Client) decodeRounds(
 					// 交出前的重新生成同样另接第二段
 					upcoming.hint, hintSign = toolHintFor(request, state.finish, &state.parts, state.reasoning, verdict.plain)
 				}
+				if resendBlocked {
+					// 第 17 行的重发：工具说明与被拦的那次相同（这一轮没有输出，按它算不出迹象）
+					upcoming.hint, hintSign = next.hint, next.hintSign
+				}
+				upcoming.hintSign = hintSign
 				if upcoming.hint != "" {
 					run.addFlag("hint")
 					run.same.markHinted(verdict.kind == rescueAbnormal && verdict.trigger == "malformed")
@@ -1727,6 +1772,10 @@ func (c *Client) decodeRounds(
 				if verdict.timeout {
 					// 流尾 504 之后的断点续写：这一轮的输出上限减半（不低于 timeoutRoundFloor），生成短一些、在上游期限内写完；写到这个上限照样延长
 					roundLimit, upcoming.shrunk = max(roundLimit/2, min(timeoutRoundFloor, roundLimit)), true
+				}
+				if resendBlocked {
+					// 第 17 行的重发：输出上限与被拦的那次相同（这一轮没有输出，已输出不变）
+					roundLimit, upcoming.shrunk = next.limit, next.shrunk
 				}
 			} else {
 				run.extensions++
@@ -1757,6 +1806,10 @@ func (c *Client) decodeRounds(
 					upcoming.instruction = wrapInstructionFor(verdict)
 					if verdict.kind == rescueThought && wrap.instruction != "" {
 						upcoming.instruction = wrap.instruction
+					}
+					if resendBlocked && next.wrap {
+						// 第 17 行的重发：回执指令与被拦的那次相同（含拦截救援阶梯的写法句）
+						upcoming.instruction = next.instruction
 					}
 					if !upcoming.plain {
 						wrap.instruction = upcoming.instruction
@@ -1791,6 +1844,10 @@ func (c *Client) decodeRounds(
 				cancel(&ContinuationInterruptedError{Cause: cause})
 			}
 			reportContinuation(ctx, progress)
+			if verdict.ladder && verdict.rung >= 2 {
+				// 拦截救援阶梯换写法的一轮（L1，INFO）：只记轮次、写法、原因码与级，不记正文
+				ReportRequestInfo(ctx, ladderInfo(round+2, verdict.rung, verdict.blockReason))
+			}
 			if switchNote != "" {
 				ReportRequestNote(ctx, switchNote)
 			}
@@ -1875,6 +1932,15 @@ func (c *Client) decodeRounds(
 		}
 		return emit(finish)
 	}
+}
+
+// ladderStyles 为拦截救援阶梯第 2、3、4 级写进日志的写法
+var ladderStyles = [3]string{"概括写法", "只写概要", "略过这一段"}
+
+// ladderInfo 返回拦截救援阶梯换写法的一轮写进请求日志的说明（INFO，docs/anti-truncation.md 3.17）：round 为要发的这一轮（从 1 计），rung 为级（2–4），
+// reason 为拦截原因码。只记轮次、写法、原因码与级，不记正文
+func ladderInfo(round, rung int, reason string) string {
+	return fmt.Sprintf("抗截断 | 上游拦截后换写法续写 | 第 %d 轮 | 写法=%s | 原因=%s | 同一断点第 %d 次", round, ladderStyles[min(max(rung, 2), 4)-2], reason, rung)
 }
 
 // noteSeam 写这一轮接缝处理的请求日志（规则名与去掉或补上的字节数，不记内容）与前言观测，记下 recovery 的标志

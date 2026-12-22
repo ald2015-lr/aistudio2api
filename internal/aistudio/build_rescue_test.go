@@ -694,8 +694,9 @@ func jsonEscaped(text string) string {
 
 // TestBuildRescueParityBlocks 安全必测第 1 条（Build 写法逐个，判定表第 16 行）：safety、recitation、language、blocklist、prohibited_content、spii 与
 // 解码器保留的未知名称（Build 为小写原名：new_thing、escalation、pup_limited_disabled、model_armor）在 Playground、Build 流式与单次调用上交出后都
-// 断点续写，同一拦截原因连续 2 次就停（按 max_tokens + interrupted 结束）。安全必测第 4 条（判定表第 17 行）：救援轮被 promptFeedback 拦截同样断点续写
-// （这一轮没有新正文不算无进展），同因连续 2 次就停
+// 断点续写；内容类原因（safety 等）再被拦截时按拦截救援阶梯换写法续写（3.14.6，级 2 补 BlockedContinuationPrompts[0]），非内容类原因与
+// ANTI_TRUNCATION_BLOCK_RETRIES=0 时同一拦截原因连续 2 次就停（按 max_tokens + interrupted 结束）。安全必测第 4 条（判定表第 17 行）：救援轮被
+// promptFeedback 拦截同样断点续写（这一轮没有新正文不算无进展），同因连续 2 次就停
 func TestBuildRescueParityBlocks(t *testing.T) {
 	var cases []parityCase
 	stopRound := parityRound{chunks: []parityChunk{pText("续写段"), pFinish("STOP")}}
@@ -718,11 +719,31 @@ func TestBuildRescueParityBlocks(t *testing.T) {
 			}, want: parityExpect{calls: 3, text: "第一段第二段续写段", finish: "stop", recovery: "recovered:interrupted," + reason, breaks: 1}},
 		)
 	}
-	// 续写轮又以同一拦截原因结束：同因重复就停，保留已写内容，对外按 max_tokens + interrupted
-	cases = append(cases, parityCase{name: "safety/连续拦截", rounds: []parityRound{
+	// 续写轮又以同一内容类拦截原因结束：按拦截救援阶梯第 2 级换写法续写，三个通道的请求都以 BlockedContinuationPrompts[0] 结尾
+	blockedRounds := []parityRound{
 		{chunks: []parityChunk{pText("第一段"), pFinish("SAFETY")}}, {chunks: []parityChunk{pText("第二段"), pFinish("SAFETY")}}, stopRound,
-	}, want: parityExpect{calls: 2, text: "第一段第二段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:safety,safety;same_cause",
-		stop: "同因重复：safety 连续 2 次"}})
+	}
+	cases = append(cases, parityCase{name: "safety/连续拦截", rounds: blockedRounds,
+		want: parityExpect{calls: 3, text: "第一段第二段续写段", finish: "stop", recovery: "recovered:safety,safety;block_rewrite"},
+		check: func(t *testing.T, channel string, result parityRunResult) {
+			if got := tailUserText(result.calls[1].request); got != markedContinuationPrompt {
+				t.Fatalf("%s 级 1 应原样续写: %q", channel, got)
+			}
+			if got := tailUserText(result.calls[2].request); got != BlockedContinuationPrompts[0]+" "+endMarkerContinuationSentence {
+				t.Fatalf("%s 级 2 应换写法: %q", channel, got)
+			}
+		}})
+	// ANTI_TRUNCATION_BLOCK_RETRIES=0（BlockLegacy）与非内容类原因：同因重复就停，保留已写内容，对外按 max_tokens + interrupted
+	cases = append(cases, parityCase{name: "safety/连续拦截/legacy", rounds: blockedRounds,
+		modify: func(request *GenerateRequest) {
+			request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, BlockLegacy: true}
+		},
+		want: parityExpect{calls: 2, text: "第一段第二段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:safety,safety;same_cause",
+			stop: "同因重复：safety 连续 2 次"}})
+	cases = append(cases, parityCase{name: "language/连续拦截", rounds: []parityRound{
+		{chunks: []parityChunk{pText("第一段"), pFinish("LANGUAGE")}}, {chunks: []parityChunk{pText("第二段"), pFinish("LANGUAGE")}}, stopRound,
+	}, want: parityExpect{calls: 2, text: "第一段第二段", finish: "max_tokens", provider: ProviderReasonInterrupted,
+		recovery: "partial:language,language;same_cause", stop: "同因重复：language 连续 2 次"}})
 	// 延长轮上游拦截后断开：判定为断点续写，但剩余额度不足 256 时按体面结束
 	cases = append(cases, parityCase{name: "safety/延长轮拦截后断开", extend: true, rounds: []parityRound{
 		{chunks: []parityChunk{{text: "第一段", usage: [3]int64{10, 100, 110}}, {finish: "MAX_TOKENS", usage: [3]int64{10, 100, 110}}}},

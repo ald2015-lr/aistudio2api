@@ -1616,10 +1616,11 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	if value.LongOutputMaxTokens != nil {
 		longOutputMaxTokens = *value.LongOutputMaxTokens
 	}
-	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：旧版页面保存时不带这些字段，沿用现值（关闭与 0 轮都是有效值，不能用零值判断是否缺省）；
-	// 轮数超出 0 到 8、写出方式不是 partial 或 error 时由下面的 Validate 拒绝保存
+	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：旧版页面保存时不带这些字段，沿用现值（关闭与 0 轮、0 种换写法都是有效值，不能用零值判断是否
+	// 缺省）；轮数超出 0 到 8、写出方式不是 partial 或 error、换写法超出 0 到 3 时由下面的 Validate 拒绝保存
 	antiTruncationEnabled, antiTruncationMaxRounds := saved.AntiTruncationEnabled, saved.AntiTruncationMaxRounds
 	antiTruncationFailure, fullOutputWrap := saved.AntiTruncationNonstreamFailure, saved.FullOutputWrap
+	antiTruncationBlockRetries := saved.AntiTruncationBlockRetries
 	if value.AntiTruncationEnabled != nil {
 		antiTruncationEnabled = *value.AntiTruncationEnabled
 	}
@@ -1631,6 +1632,9 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		if antiTruncationFailure == "" {
 			return api.RuntimeConfig{}, invalidConfigError(errors.New("ANTI_TRUNCATION_NONSTREAM_FAILURE 必须是 partial 或 error"))
 		}
+	}
+	if value.AntiTruncationBlockRetries != nil {
+		antiTruncationBlockRetries = *value.AntiTruncationBlockRetries
 	}
 	if value.FullOutputWrap != nil {
 		fullOutputWrap = *value.FullOutputWrap
@@ -1803,6 +1807,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		AntiTruncationEnabled:          antiTruncationEnabled,
 		AntiTruncationMaxRounds:        antiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: antiTruncationFailure,
+		AntiTruncationBlockRetries:     antiTruncationBlockRetries,
 		FullOutputWrap:                 fullOutputWrap,
 		// 自动打开内置工具
 		AutoBuiltinTools: autoBuiltinTools,
@@ -2444,6 +2449,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 	quotaProbeLimit := cfg.QuotaProbeLimit
 	antiTruncationMaxRounds := cfg.AntiTruncationMaxRounds
 	antiTruncationFailure := config.AntiTruncationFailureOrDefault(cfg.AntiTruncationNonstreamFailure)
+	antiTruncationBlockRetries := cfg.AntiTruncationBlockRetries
 	autoBuiltinTools := config.AutoBuiltinToolsOrDefault(cfg.AutoBuiltinTools)
 	// 试用档的两项与默认值（learn、7）不同时才返回：都是默认值时与加入这两项之前的返回逐字节相同，管理页没收到时按默认值显示
 	var trialPlanMode *string
@@ -2523,6 +2529,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		AntiTruncationEnabled:          &cfg.AntiTruncationEnabled,
 		AntiTruncationMaxRounds:        &antiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: &antiTruncationFailure,
+		AntiTruncationBlockRetries:     &antiTruncationBlockRetries,
 		FullOutputWrap:                 &cfg.FullOutputWrap,
 		// 自动打开内置工具（读取时总是返回）
 		AutoBuiltinTools: &autoBuiltinTools,

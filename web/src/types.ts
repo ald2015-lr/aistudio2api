@@ -1397,11 +1397,14 @@ export interface ServiceConfig {
   // anti_truncation_enabled 为总开关（ANTI_TRUNCATION_ENABLED，默认开启；关闭时 long- 回到只在写到单轮上限时续写、full- 按普通请求处理）；
   // anti_truncation_max_rounds 为每个请求最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0 到 8，默认 5，延长轮不算）；
   // anti_truncation_nonstream_failure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE，partial 交出已写内容、error 返回错误，默认 partial；
-  // 只管全部 full- 与 long- 的非流式请求）；full_output_wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP，默认开启，关闭时改用结束标记）。
+  // 只管全部 full- 与 long- 的非流式请求）；anti_truncation_block_retries 为已输出后被上游内容拦截时同一断点在原样续写之后最多再换几种写法
+  // （ANTI_TRUNCATION_BLOCK_RETRIES，0 到 3，默认 3，0 按原规则：同一拦截原因连续 2 次就停，docs/anti-truncation.md 3.14.6）；full_output_wrap 为
+  // full- 用工具包裹（FULL_OUTPUT_WRAP，默认开启，关闭时改用结束标记）。
   // 旧版服务端不返回这几个字段（按默认值显示，保存时旧版服务端忽略它们；新版服务端没收到时沿用现值）
   anti_truncation_enabled?: boolean
   anti_truncation_max_rounds?: number
   anti_truncation_nonstream_failure?: AntiTruncationFailure
+  anti_truncation_block_retries?: number
   full_output_wrap?: boolean
   // auto_builtin_tools 为自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 2.1）：客户端没声明任何函数与内置工具、模型目录支持时，
   // 由服务端替请求打开谷歌搜索、读网页或代码执行；early 提前开 + 失败兜底（默认），fallback 失败后才开，off 关闭。保存后对新请求立即生效。

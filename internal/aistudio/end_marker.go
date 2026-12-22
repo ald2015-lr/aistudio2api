@@ -225,6 +225,16 @@ func continuationPrompt(request GenerateRequest) string {
 	return ContinuationPrompt
 }
 
+// blockedContinuationPrompt 返回拦截救援阶梯第 rung 级（2–4，docs/anti-truncation.md 3.14.6）补在最后的用户消息：BlockedContinuationPrompts[rung-2]，
+// 加了结束标记时后面接同一句写完时单独一行写 [[END]]（与 continuationPrompt 相同）
+func blockedContinuationPrompt(request GenerateRequest, rung int) string {
+	prompt := BlockedContinuationPrompts[min(max(rung, 2), 4)-2]
+	if request.endMarker {
+		return prompt + " " + endMarkerContinuationSentence
+	}
+	return prompt
+}
+
 // markerSpaces 为标记括号内可选的空格写法
 var markerSpaces = []string{" ", "\t", "\u3000"}
 

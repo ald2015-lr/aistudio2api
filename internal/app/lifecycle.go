@@ -1035,6 +1035,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	// 抗截断：提交时省略（旧版页面）按生效值比较，写出方式按规范写法比较
 	saved.AntiTruncationEnabled, saved.AntiTruncationMaxRounds = active.AntiTruncationEnabled, active.AntiTruncationMaxRounds
 	saved.AntiTruncationNonstreamFailure, saved.FullOutputWrap = active.AntiTruncationNonstreamFailure, active.FullOutputWrap
+	saved.AntiTruncationBlockRetries = active.AntiTruncationBlockRetries
 	if value.AntiTruncationEnabled != nil {
 		saved.AntiTruncationEnabled = *value.AntiTruncationEnabled
 	}
@@ -1043,6 +1044,9 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	}
 	if value.AntiTruncationNonstreamFailure != nil {
 		saved.AntiTruncationNonstreamFailure = *value.AntiTruncationNonstreamFailure
+	}
+	if value.AntiTruncationBlockRetries != nil {
+		saved.AntiTruncationBlockRetries = *value.AntiTruncationBlockRetries
 	}
 	if value.FullOutputWrap != nil {
 		saved.FullOutputWrap = *value.FullOutputWrap

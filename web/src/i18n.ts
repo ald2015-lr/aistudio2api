@@ -178,6 +178,12 @@ const zhCN = {
   'logs.truncSwitchFailed': '换号未成功',
   'logs.truncSwitchFailedHelp':
     '最后一次因额度用完（429）或登录失效（401）要换号接着写时没有换成（没有可换的账号、登录失效或额度的换号上限或每请求账号上限用完、过载刹车等），按救不回处理：交出已写内容，或按配置返回错误',
+  'logs.truncBlockRewrite': '拦截后换写法续写',
+  'logs.truncBlockRewriteHelp':
+    '已经输出之后被上游以内容类原因（safety、recitation、blocklist、prohibited_content、spii）拦截，同一断点原样续写之后仍被拦截，改为用自己的话、按一般读者可读的写法或只写概要接着写（ANTI_TRUNCATION_BLOCK_RETRIES）。只改本服务自己写的续写提示，用户内容不改；救回的部分可能比原来更概括',
+  'logs.truncBlockSkip': '拦截后略过一段',
+  'logs.truncBlockSkipHelp':
+    '换写法之后仍被拦截，最后一级请模型略过接下来那一段、最多用一句概括的话衔接后接着写：回复里少了一段内容（ANTI_TRUNCATION_BLOCK_RETRIES=3 时才有这一级）',
   'logs.truncWrap': '工具包裹',
   'logs.truncWrapHelp':
     'full- 请求让模型通过内部函数 final 分段交付，网关还原成普通文字，并据此判断有没有写完；客户端看不到函数调用',
@@ -527,7 +533,7 @@ const zhCN = {
   'settings.invalidLongOutputMaxTokens': '自动续写默认总上限必须是 0 到 1048576 的整数',
   'settings.antiTruncation': '抗截断（long- / full-）',
   'settings.antiTruncationHelp':
-    '只对模型名带 long- 或 full- 的请求生效，普通请求不受影响。long- 是流式抗截断：边写边发，不用等太久；full- 是非流抗截断：扣住整篇回复，写完才一次性交出（等待较长，客户端要求流式时期间只发心跳）；两个前缀可以叠加（long-full-）。包括上游拦截在内的所有截断均尝试续写：断流、上游静默、异常结束、看似写完其实没写完，以及已经输出之后被上游以安全、版权、违禁内容等理由拦截（续写轮的请求被拦截也一样），同一拦截原因连续 2 次就停；救不回时把已写内容交给客户端、标“没写完”（结束原因 length，附 provider_finish_reason）。还没输出任何内容就被拦截时没有可续写的，照上游如实返回。救援轮与换号都要再发请求，消耗账号额度。酒馆（SillyTavern）等客户端不显示结束原因，看不到“没写完”，可以在请求日志的卡片里看。保存后立即生效、无需重启，只影响新请求。',
+    '只对模型名带 long- 或 full- 的请求生效，普通请求不受影响。long- 是流式抗截断：边写边发，不用等太久；full- 是非流抗截断：扣住整篇回复，写完才一次性交出（等待较长，客户端要求流式时期间只发心跳）；两个前缀可以叠加（long-full-）。包括上游拦截在内的所有截断均尝试续写：断流、上游静默、异常结束、看似写完其实没写完，以及已经输出之后被上游以安全、版权、违禁内容等理由拦截（续写轮的请求被拦截也一样）：内容类拦截（safety、recitation、blocklist、prohibited_content、spii）在同一断点原样续写仍被拦截时逐级换一种写法再试（见“内容拦截后最多再换几种写法”），其他拦截原因同一原因连续 2 次就停；救不回时把已写内容交给客户端、标“没写完”（结束原因 length，附 provider_finish_reason）。还没输出任何内容就被拦截时没有可续写的，照上游如实返回。救援轮与换号都要再发请求，消耗账号额度。酒馆（SillyTavern）等客户端不显示结束原因，看不到“没写完”，可以在请求日志的卡片里看。保存后立即生效、无需重启，只影响新请求。',
   'settings.antiTruncationEnabled': '启用抗截断',
   'settings.antiTruncationEnabledHelp':
     '关闭后 long- 回到原来的自动续写：只在写到单轮上限时接着写，断流、异常结束不救，不加结束标记、不换号；full- 去掉前缀按普通请求处理。与“救援轮数设为 0”不同：0 时仍做交出前的重新生成（空回复、只有思考）、救不回时保留已写内容并标“没写完”、完成帧之后的流尾报错按正常完成，只是不发救援轮、不加结束标记。对应 ANTI_TRUNCATION_ENABLED。',
@@ -539,10 +545,14 @@ const zhCN = {
   'settings.antiTruncationFailureError': '返回错误',
   'settings.antiTruncationNonstreamFailureHelp':
     '救援轮数用完或不能再续写时怎么结束。交出已写内容（默认）：已写的内容完整返回，结束原因为 length（OpenAI）/ max_tokens，附 provider_finish_reason 写明真实原因。返回错误：丢掉已写内容，响应头还没发出时返回 HTTP 502（new-api 等中转会换渠道重试），本服务内不换号重来。只管全部 full- 请求与 long- 的非流式请求；long- 的流式请求已经边写边发，始终交出已写内容。策略提示帧嫌疑与第二次 MALFORMED_RESPONSE 不受这一项影响，始终交出已写内容；上游拦截续写救不回时与其他原因一样按这一项结束。对应 ANTI_TRUNCATION_NONSTREAM_FAILURE。',
+  'settings.antiTruncationBlockRetries': '内容拦截后最多再换几种写法',
+  'settings.antiTruncationBlockRetriesHelp':
+    '0 到 3，默认 3。已经输出之后被上游以内容类原因（safety、recitation、blocklist、prohibited_content、spii）拦截、同一断点原样续写之后仍被拦截时，最多再换几种写法接着写：1 用自己的话、一般读者可读；2 再加“下一段只写概要”；3 再加“略过下一段”（回复里会少一段）。只改本服务自己写的续写提示，用户内容一个字不改；每一份输出照样经过上游的检查。写出 1KB 以上新正文算新断点，从原样续写重新开始；每一轮仍占救援轮数。救回的部分可能更概括或略过一段。0：按原规则，同一拦截原因连续 2 次就停，不换写法。其他拦截原因（language、image_*、账号被限制类与本服务不认识的原因）不换写法，同一原因连续 2 次就停。对应 ANTI_TRUNCATION_BLOCK_RETRIES。',
   'settings.fullOutputWrap': 'full- 用工具包裹',
   'settings.fullOutputWrapHelp':
     '开启（默认）时，能包裹的 full- 请求让模型通过内部函数 final 分段交付、写完的那一段标明写完，网关据此判断有没有写完并还原成普通文字，客户端看不到函数调用。只包模型输出：客户端写的用户消息、系统提示与历史原文一字不改，只在系统指令末尾追加一段交付格式说明；降级后的续写轮去掉 final。带函数声明、Google 内置工具（含 -online）、结构化输出、tool_choice=none、历史里有函数调用或以模型轮结尾、官网续写模型的请求不包裹（能加结束标记的改用结束标记）；模型不配合（发一段就停等）时本请求自动降级为结束标记，同一模型连续 3 次发一段就停时暂停包裹 30 分钟。关闭后 full- 一律改用结束标记 [[END]]，缺标记时发一轮核对。对应 FULL_OUTPUT_WRAP。',
   'settings.invalidAntiTruncationMaxRounds': '每个请求最多救援轮数应为 0 到 8 的整数',
+  'settings.invalidAntiTruncationBlockRetries': '内容拦截后最多再换几种写法应为 0 到 3 的整数',
   'settings.autoBuiltinTools': '自动打开内置工具（搜索 / 读网页 / 代码执行）',
   'settings.autoBuiltinToolsEarly': '提前开 + 失败兜底（默认）',
   'settings.autoBuiltinToolsFallback': '失败后才开',
@@ -2690,6 +2700,12 @@ const en: Record<TranslationKey, string> = {
   'logs.truncSwitchFailed': 'Account switch failed',
   'logs.truncSwitchFailedHelp':
     'The last switch to another account after quota ran out (429) or the sign-in expired (401) did not happen (no account to switch to, the sign-in or quota switch limit or the per-request account limit was used up, the overload brake, and so on), so the reply was treated as not recovered: the text written so far was returned, or an error as configured',
+  'logs.truncBlockRewrite': 'Rewritten after a block',
+  'logs.truncBlockRewriteHelp':
+    "Output was cut off by an upstream content block (safety, recitation, blocklist, prohibited_content, spii) and blocked again after a plain continuation at the same point, so the reply was continued in the model's own words for a general audience, or with a short summary of the next passage (ANTI_TRUNCATION_BLOCK_RETRIES). Only the continuation prompt written by this service changes, never the user's content; the rescued part may be more general than the original",
+  'logs.truncBlockSkip': 'Passage skipped after a block',
+  'logs.truncBlockSkipHelp':
+    'Still blocked after rewriting, so the last step asked the model to leave out the next passage and bridge the gap with at most one short sentence: the reply is missing a passage (this step only exists with ANTI_TRUNCATION_BLOCK_RETRIES=3)',
   'logs.truncWrap': 'Tool wrapping',
   'logs.truncWrapHelp':
     'The full- request had the model deliver the reply in chunks through the internal function final; the gateway turned them back into plain text and used them to tell whether the reply was finished. The client never sees the function call',
@@ -3052,7 +3068,7 @@ const en: Record<TranslationKey, string> = {
     'Default total limit for continuation must be an integer from 0 to 1048576',
   'settings.antiTruncation': 'Anti-truncation (long- / full-)',
   'settings.antiTruncationHelp':
-    'Only affects requests whose model name starts with long- or full-; other requests are unchanged. long- is streaming anti-truncation: text is sent as it is written, so there is no long wait. full- is non-streaming anti-truncation: the whole reply is held back and delivered at once when finished (longer wait; streaming clients only get heartbeats meanwhile). The prefixes can be combined (long-full-). Every kind of truncation is rescued, upstream blocks included: stream breaks, upstream silence, abnormal endings, replies that look finished but are not, and output cut off by an upstream block (safety, recitation, prohibited content and so on, also when a continuation request itself is blocked), stopping when the same block reason comes twice in a row; when it cannot be rescued, the text written so far is returned and marked unfinished (finish reason length, with provider_finish_reason). A block before any output leaves nothing to continue and is returned as is. Rescue rounds and account switches send further requests and use account quota. Clients such as SillyTavern do not show the finish reason, so the unfinished mark is only visible on the request card in the logs. Applies immediately after saving, without a restart, to new requests only.',
+    'Only affects requests whose model name starts with long- or full-; other requests are unchanged. long- is streaming anti-truncation: text is sent as it is written, so there is no long wait. full- is non-streaming anti-truncation: the whole reply is held back and delivered at once when finished (longer wait; streaming clients only get heartbeats meanwhile). The prefixes can be combined (long-full-). Every kind of truncation is rescued, upstream blocks included: stream breaks, upstream silence, abnormal endings, replies that look finished but are not, and output cut off by an upstream block (safety, recitation, prohibited content and so on, also when a continuation request itself is blocked): a content block (safety, recitation, blocklist, prohibited_content, spii) that comes again at the same point after a plain continuation is retried with a different way of writing, step by step (see Rewrites after a content block), while other block reasons stop when the same reason comes twice in a row; when it cannot be rescued, the text written so far is returned and marked unfinished (finish reason length, with provider_finish_reason). A block before any output leaves nothing to continue and is returned as is. Rescue rounds and account switches send further requests and use account quota. Clients such as SillyTavern do not show the finish reason, so the unfinished mark is only visible on the request card in the logs. Applies immediately after saving, without a restart, to new requests only.',
   'settings.antiTruncationEnabled': 'Enable anti-truncation',
   'settings.antiTruncationEnabledHelp':
     'When off, long- goes back to the original automatic continuation: it only continues when the per-round limit is reached, stream breaks and abnormal endings are not rescued, and no end marker or account switch is used; full- has its prefix removed and is handled as a normal request. This differs from setting the rescue rounds to 0: with 0 the regeneration before delivery (empty reply, thinking only) still happens, unrescued replies still keep the text written so far and are marked unfinished, and a trailing error after the finish frame is still treated as a normal finish; only rescue rounds and the end marker are dropped. Same as ANTI_TRUNCATION_ENABLED.',
@@ -3064,11 +3080,16 @@ const en: Record<TranslationKey, string> = {
   'settings.antiTruncationFailureError': 'Return an error',
   'settings.antiTruncationNonstreamFailureHelp':
     'How to end when the rescue rounds are used up or the reply cannot be continued. Return what was written (default): the text written so far is returned in full with finish reason length (OpenAI) / max_tokens and provider_finish_reason giving the real cause. Return an error: the text written so far is discarded and HTTP 502 is returned while the headers have not been sent (relays such as new-api retry on another channel); the service itself does not switch accounts or start over. Applies to all full- requests and non-streaming long- requests; streaming long- requests have already sent their text and always return what was written. Suspected policy frames and a second MALFORMED_RESPONSE are not affected and always return what was written; a reply cut off by an upstream block that cannot be rescued ends according to this setting like any other cause. Same as ANTI_TRUNCATION_NONSTREAM_FAILURE.',
+  'settings.antiTruncationBlockRetries': 'Rewrites after a content block',
+  'settings.antiTruncationBlockRetriesHelp':
+    "0 to 3, default 3. When output is cut off by an upstream content block (safety, recitation, blocklist, prohibited_content, spii) and blocked again after a plain continuation at the same point, the most extra ways of writing to try: 1 in the model's own words, suitable for a general audience; 2 also a short summary of the next passage; 3 also leaving the next passage out (the reply is missing a passage). Only the continuation prompt written by this service changes, never a word of the user's content, and every output still goes through the upstream checks. More than 1 KB of new text starts a new point that begins again with a plain continuation; every round still counts toward the rescue rounds. The rescued part may be more general or skip a passage. 0: the original rule, stopping when the same block reason comes twice in a row, without rewriting. Other block reasons (language, image_*, account restrictions and reasons this service does not know) are not rewritten and stop when the same reason comes twice in a row. Same as ANTI_TRUNCATION_BLOCK_RETRIES.",
   'settings.fullOutputWrap': 'Tool wrapping for full-',
   'settings.fullOutputWrapHelp':
     "When on (default), full- requests that can be wrapped have the model deliver the reply in chunks through the internal function final and mark the chunk that finishes the reply; the gateway uses this to tell whether the reply is finished and turns it back into plain text, so the client never sees the function call. Only the model output is wrapped: the client's user messages, system prompt and history are left as written, and only a delivery-format note is appended to the system instruction; after a fallback, continuation rounds drop final. Requests with function declarations, Google built-in tools (including -online), structured output, tool_choice=none, function calls in the history or a trailing model turn, and models with official continuation are not wrapped (they use the end marker where it applies). When the model does not cooperate (for example stops after one chunk) the request falls back to the end marker, and a model that stops after one chunk 3 times in a row is not wrapped for 30 minutes. When off, full- always uses the end marker [[END]] with one check round when it is missing. Same as FULL_OUTPUT_WRAP.",
   'settings.invalidAntiTruncationMaxRounds':
     'Rescue rounds per request must be an integer from 0 to 8',
+  'settings.invalidAntiTruncationBlockRetries':
+    'Rewrites after a content block must be an integer from 0 to 3',
   'settings.autoBuiltinTools': 'Auto-enable built-in tools (Search / URL context / Code execution)',
   'settings.autoBuiltinToolsEarly': 'Early + fallback (default)',
   'settings.autoBuiltinToolsFallback': 'Only after a failed call',

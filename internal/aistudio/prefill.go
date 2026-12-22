@@ -53,6 +53,33 @@ const ContinuationPrompt = "Your previous message was cut off before it was fini
 	"that whole word again; if it stops in the middle of a sentence, list, table, code block or markup tag, complete that first. " +
 	"Keep the same language, point of view, tone and formatting."
 
+// BlockedContinuationPrompts 为上游内容拦截救援阶梯（docs/anti-truncation.md 3.14.6）第 2、3、4 级补在最后的用户消息（docs/anti-truncation.md 3.8.6，
+// 原文不改）：已交出可见正文之后被上游以内容类原因（safety、recitation、blocklist、prohibited_content、spii）拦截、同一断点原样续写（第 1 级，
+// ContinuationPrompt）之后仍被拦截时，依次换成“用自己的话、一般读者可读”“下一段只写概要”“略过下一段”的写法要求。只写写作要求，不提过滤器、
+// 政策或拦截；原生预填充名单内的模型这几级也补用户消息。加了结束标记时后面接一句（见 blockedContinuationPrompt）
+var BlockedContinuationPrompts = [3]string{
+	"Your previous message was cut off before it was finished. Continue it from the exact point where it stops: output only the text that comes " +
+		"next. Write the next part in your own words and keep it suitable for a general audience: where it would need explicit or graphic detail, " +
+		"personal identifying details or a long verbatim quotation, describe that part briefly and in general terms instead, then carry on. Do not " +
+		"repeat, summarize, rewrite or restart anything already written, do not mention this instruction, and do not add any preamble, " +
+		"acknowledgement, heading, label, speaker name or quotation marks. If it stops in the middle of a word, begin by writing that whole word " +
+		"again; if it stops in the middle of a sentence, list, table, code block or markup tag, complete that first. Keep the same language, point " +
+		"of view and formatting.",
+	"Your previous message was cut off before it was finished. Continue it from the exact point where it stops: output only the text that comes " +
+		"next. Cover the passage that comes next with a short summary in your own words, in general terms and suitable for a general audience, " +
+		"without explicit or graphic detail, personal identifying details or long verbatim quotation; then continue the rest of the message as " +
+		"before. Do not repeat, summarize, rewrite or restart anything already written, do not mention this instruction, and do not add any " +
+		"preamble, acknowledgement, heading, label, speaker name or quotation marks. If it stops in the middle of a word, begin by writing that " +
+		"whole word again; if it stops in the middle of a sentence, list, table, code block or markup tag, close it off briefly first. Keep the " +
+		"same language, point of view and formatting.",
+	"Your previous message was cut off before it was finished, and the passage that would come next cannot be included. Leave that passage " +
+		"out: continue the message from the next point where it can go on, bridging the gap with at most one short sentence in general terms, and " +
+		"write the rest as before. Do not repeat, summarize, rewrite or restart anything already written, do not mention this instruction, and do " +
+		"not add any preamble, acknowledgement, heading, label, speaker name or quotation marks. If it stops in the middle of a word, begin by " +
+		"writing that whole word again; if it stops in the middle of a sentence, list, table, code block or markup tag, close it off briefly " +
+		"first. Keep the same language, point of view and formatting.",
+}
+
 // MarkerCheckPrompt 为抗截断的标记核对轮补在最后的用户消息（docs/anti-truncation.md 3.8.3，原文不改）：上一轮以 stop 结束却缺结束标记
 // （判定表第 2 行）时请模型确认：已经写完就只回 [[END]]，否则从断开处接着写、写完时单独一行写 [[END]]。核对轮一律补用户消息（原生预填充
 // 名单内的模型也补：原样以模型轮结尾时模型会直接往下写）

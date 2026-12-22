@@ -1404,20 +1404,22 @@ func TestRescueUnreadableFinish(t *testing.T) {
 }
 
 // TestRescueExplicitBlocks 上游拦截逐个测（Playground 的编号与名称写法，判定表第 16 行）：交出内容后断点续写（与其他截断类原因相同），下一轮正常完成时
-// recovery 为 recovered；连续两轮以同一拦截原因结束就停（同因重复），按 max_tokens + interrupted 结束，不把拦截原因写给客户端；第一轮还没交出内容时
-// 照上游结束（之后的流尾错误挂在结束事件上，不因它重新生成）
+// recovery 为 recovered；连续两轮以同一拦截原因结束时，内容类原因（safety、recitation、blocklist、prohibited_content、spii）按拦截救援阶梯第 2 级换写法
+// 续写（3.14.6），其他原因与 ANTI_TRUNCATION_BLOCK_RETRIES=0 时就停（同因重复），按 max_tokens + interrupted 结束，不把拦截原因写给客户端；第一轮
+// 还没交出内容时照上游结束（之后的流尾错误挂在结束事件上，不因它重新生成）
 func TestRescueExplicitBlocks(t *testing.T) {
 	model, defaults := rescueModel()
 	done := longStream(longTextFrame("续写完成。", false), longFinishFrame(1, "", 10, 5, 15))
 	for _, test := range []struct {
-		frame  string
-		reason string
+		frame   string
+		reason  string
+		content bool
 	}{
-		{longFinishFrame(3, "", 10, 5, 15), "safety"}, {longFinishFrame(4, "", 10, 5, 15), "recitation"},
-		{longFinishFrame(6, "", 10, 5, 15), "language"}, {longFinishFrame(7, "", 10, 5, 15), "blocklist"},
-		{longFinishFrame(8, "", 10, 5, 15), "prohibited_content"}, {longFinishFrame(9, "", 10, 5, 15), "spii"},
-		{longFinishFrame(20, "", 10, 5, 15), "provider_20"}, {namedFinishFrame("NEW_THING"), "new_thing"},
-		{namedFinishFrame("ESCALATION"), "escalation"}, {namedFinishFrame("PUP_LIMITED_DISABLED"), "pup_limited_disabled"},
+		{longFinishFrame(3, "", 10, 5, 15), "safety", true}, {longFinishFrame(4, "", 10, 5, 15), "recitation", true},
+		{longFinishFrame(6, "", 10, 5, 15), "language", false}, {longFinishFrame(7, "", 10, 5, 15), "blocklist", true},
+		{longFinishFrame(8, "", 10, 5, 15), "prohibited_content", true}, {longFinishFrame(9, "", 10, 5, 15), "spii", true},
+		{longFinishFrame(20, "", 10, 5, 15), "provider_20", false}, {namedFinishFrame("NEW_THING"), "new_thing", false},
+		{namedFinishFrame("ESCALATION"), "escalation", false}, {namedFinishFrame("PUP_LIMITED_DISABLED"), "pup_limited_disabled", false},
 	} {
 		// 第一轮交出内容后被拦截：断点续写，下一轮正常完成
 		upstream := &longUpstream{streams: []string{longStream(longTextFrame("第一段", false), test.frame), done, done}}
@@ -1433,13 +1435,31 @@ func TestRescueExplicitBlocks(t *testing.T) {
 			finish.FinishReason != "stop" || rescueResult(progress).Recovery != "recovered:interrupted,"+test.reason {
 			t.Fatalf("%s 救援轮：调用=%d 汇总=%+v 结果=%+v", test.reason, len(calls), summary, rescueResult(progress))
 		}
-		// 续写轮又以同一拦截原因结束：同因重复就停，保留已写内容
-		upstream = &longUpstream{streams: []string{longStream(longTextFrame("第一段", false), test.frame), longStream(longTextFrame("第二段", false), test.frame), done}}
-		events, calls, progress = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), rescueRequest(model.ID))
-		if summary, finish, result := summarizeLong(events), rescueFinish(events), rescueResult(progress); len(calls) != 2 || summary.text != "第一段第二段" ||
-			finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonInterrupted || result.Result != "partial" ||
-			result.Recovery != "partial:"+test.reason+","+test.reason+";same_cause" || result.Stop != "同因重复："+test.reason+" 连续 2 次" {
-			t.Fatalf("%s 同因重复：调用=%d 汇总=%+v 结束=%+v 结果=%+v", test.reason, len(calls), summary, finish, result)
+		// 续写轮又以同一拦截原因结束：内容类原因按拦截救援阶梯第 2 级换写法续写；其他原因与 BlockLegacy 时同因重复就停，保留已写内容
+		for _, legacy := range []bool{false, true} {
+			upstream = &longUpstream{streams: []string{
+				longStream(longTextFrame("第一段", false), test.frame), longStream(longTextFrame("第二段", false), test.frame), done,
+			}}
+			request := rescueRequest(model.ID)
+			if legacy {
+				request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, BlockLegacy: true}
+			}
+			events, calls, progress = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
+			summary, finish, result := summarizeLong(events), rescueFinish(events), rescueResult(progress)
+			if test.content && !legacy {
+				if len(calls) != 3 || summary.text != "第一段第二段续写完成。" || finish.FinishReason != "stop" || finish.ProviderReason != "" ||
+					result.Recovery != "recovered:"+test.reason+","+test.reason+";block_rewrite" ||
+					tailUserText(calls[1].request) != markedContinuationPrompt ||
+					tailUserText(calls[2].request) != BlockedContinuationPrompts[0]+" "+endMarkerContinuationSentence {
+					t.Fatalf("%s 换写法：调用=%d 汇总=%+v 结束=%+v 结果=%+v", test.reason, len(calls), summary, finish, result)
+				}
+				continue
+			}
+			if len(calls) != 2 || summary.text != "第一段第二段" ||
+				finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonInterrupted || result.Result != "partial" ||
+				result.Recovery != "partial:"+test.reason+","+test.reason+";same_cause" || result.Stop != "同因重复："+test.reason+" 连续 2 次" {
+				t.Fatalf("%s 同因重复（legacy=%v）：调用=%d 汇总=%+v 结束=%+v 结果=%+v", test.reason, legacy, len(calls), summary, finish, result)
+			}
 		}
 		// 完成帧之后又出错（流尾 500、流尾读到一半连接重置）：已交出内容时同样断点续写，下一轮正常完成；交出前的第一轮照上游结束
 		trailer500 := func(frames ...string) string { return regenStream(`[13,"internal error"]`, frames...) }

@@ -254,13 +254,13 @@ func (manager *runtimeManager) applyLiveConfig() {
 	admin.syncModelCache()
 }
 
-// antiTruncationFieldsEqual 判断抗截断的 4 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
-// FULL_OUTPUT_WRAP）一致：写出方式按规范写法比较（空值按默认 partial）
+// antiTruncationFieldsEqual 判断抗截断的 5 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
+// ANTI_TRUNCATION_BLOCK_RETRIES、FULL_OUTPUT_WRAP）一致：写出方式按规范写法比较（空值按默认 partial）
 func antiTruncationFieldsEqual(saved config.Config, active config.Config) bool {
 	return saved.AntiTruncationEnabled == active.AntiTruncationEnabled && saved.AntiTruncationMaxRounds == active.AntiTruncationMaxRounds &&
 		config.AntiTruncationFailureOrDefault(saved.AntiTruncationNonstreamFailure) ==
 			config.AntiTruncationFailureOrDefault(active.AntiTruncationNonstreamFailure) &&
-		saved.FullOutputWrap == active.FullOutputWrap
+		saved.AntiTruncationBlockRetries == active.AntiTruncationBlockRetries && saved.FullOutputWrap == active.FullOutputWrap
 }
 
 // longOutputSummary 为热更新日志里的 long- 自动续写设置：关闭时写“关闭”，开启时带默认总上限

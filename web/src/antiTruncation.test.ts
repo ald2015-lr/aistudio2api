@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs'
 import { describe, test } from 'node:test'
 import type { TranslationKey } from '@/i18n'
 import {
+  antiTruncationBlockRetriesDefault,
+  antiTruncationBlockRetriesMax,
+  antiTruncationBlockRetriesValid,
   antiTruncationFormFields,
   antiTruncationRoundsDefault,
   antiTruncationRoundsMax,
@@ -16,7 +19,8 @@ import {
   type TruncationTag,
 } from './antiTruncation.ts'
 
-// 抗截断在管理页的显示规则（npm test）：设置页“每个请求最多救援轮数”的取值范围（与服务端 ANTI_TRUNCATION_MAX_ROUNDS 一致：0 到 8 的整数）；
+// 抗截断在管理页的显示规则（npm test）：设置页“每个请求最多救援轮数”的取值范围（与服务端 ANTI_TRUNCATION_MAX_ROUNDS 一致：0 到 8 的整数）与
+// “内容拦截后最多再换几种写法”的取值范围（与服务端 ANTI_TRUNCATION_BLOCK_RETRIES 一致：0 到 3 的整数）；
 // 请求卡片“结束原因”旁的标签只按 request.finished 已有的字段显示、旧记录不显示；标签与设置项的文字中英两份都有（读 i18n.ts 原文核对，
 // i18n.ts 引用 vue 与路径别名，不能在 node 里直接导入）
 
@@ -97,28 +101,49 @@ describe('antiTruncationRoundsValid', () => {
   })
 })
 
+describe('antiTruncationBlockRetriesValid', () => {
+  test('0 到 3 的整数可以保存，默认 3', () => {
+    for (let value = 0; value <= 3; value += 1) {
+      assert.equal(antiTruncationBlockRetriesValid(value), true, String(value))
+    }
+    assert.equal(antiTruncationBlockRetriesMax, 3)
+    assert.equal(antiTruncationBlockRetriesDefault, 3)
+  })
+  test('超出范围、小数与非数字不能保存', () => {
+    for (const value of [-1, 4, 8, 2.5, Number.NaN, '3', '', null, false]) {
+      assert.equal(antiTruncationBlockRetriesValid(value), false, String(value))
+    }
+  })
+  test('旧版服务端不返回时不校验', () => {
+    assert.equal(antiTruncationBlockRetriesValid(undefined), true)
+  })
+})
+
 describe('antiTruncationFormFields', () => {
-  test('服务端返回的值照搬（关掉的开关、0 轮、error 不能被默认值盖掉）', () => {
+  test('服务端返回的值照搬（关掉的开关、0 轮、error、0 种换写法不能被默认值盖掉）', () => {
     assert.deepEqual(
       antiTruncationFormFields({
         anti_truncation_enabled: false,
         anti_truncation_max_rounds: 0,
         anti_truncation_nonstream_failure: 'error',
+        anti_truncation_block_retries: 0,
         full_output_wrap: false,
       }),
       {
         anti_truncation_enabled: false,
         anti_truncation_max_rounds: 0,
         anti_truncation_nonstream_failure: 'error',
+        anti_truncation_block_retries: 0,
         full_output_wrap: false,
       },
     )
   })
-  test('旧版服务端缺字段时按服务端默认值：开启、5 轮、partial、包裹', () => {
+  test('旧版服务端缺字段时按服务端默认值：开启、5 轮、partial、换写法 3 种、包裹', () => {
     assert.deepEqual(antiTruncationFormFields({}), {
       anti_truncation_enabled: true,
       anti_truncation_max_rounds: 5,
       anti_truncation_nonstream_failure: 'partial',
+      anti_truncation_block_retries: 3,
       full_output_wrap: true,
     })
   })
@@ -381,6 +406,50 @@ describe('requestTruncationTags', () => {
       ['救援轮结束原因读不出（断流）', '换号 1 次'],
     )
   })
+  test('拦截后换写法与略过一段：只按 recovery 的 block_rewrite、block_skip 显示', () => {
+    const rewritten = requestTruncationTags({
+      rounds: 3,
+      recovery: 'recovered:prohibited_content,prohibited_content;block_rewrite',
+    })
+    assert.deepEqual(texts(rewritten), {
+      zh: ['已续写 2 轮（prohibited_content ×2）', '拦截后换写法续写'],
+      en: ['Continued 2 round(s) (prohibited_content ×2)', 'Rewritten after a block'],
+    })
+    assert.equal(rewritten[1]!.tone, 'info')
+    assert.equal(rewritten[1]!.help, 'logs.truncBlockRewriteHelp')
+    const skipped = requestTruncationTags({
+      rounds: 5,
+      recovery:
+        'partial:prohibited_content,prohibited_content,prohibited_content,prohibited_content,prohibited_content;block_rewrite,block_skip,same_cause',
+    })
+    assert.deepEqual(texts(skipped), {
+      zh: ['未救回，按 length 返回（prohibited_content ×5）', '拦截后换写法续写', '拦截后略过一段'],
+      en: [
+        'Not recovered, returned as length (prohibited_content ×5)',
+        'Rewritten after a block',
+        'Passage skipped after a block',
+      ],
+    })
+    assert.equal(skipped[2]!.tone, 'warn')
+    assert.equal(skipped[2]!.help, 'logs.truncBlockSkipHelp')
+    // 标志写在请求标志或中断记录里不算（只看 recovery）；只按原规则续写的拦截没有这两个标签
+    assert.deepEqual(
+      texts(
+        requestTruncationTags({
+          recovery: 'partial:safety,safety;same_cause',
+          req_flags: 'long,block_rewrite',
+        }),
+      ).zh,
+      ['未救回，按 length 返回（safety ×2）'],
+    )
+  })
+  test('中断记录的阶梯级别 bp<k> 按通用标志处理，不影响中断判断', () => {
+    const segments = parseInterrupts(
+      '1.f=prohibited_content,v40,t0;2.r=prohibited_content,d,v12,t0;3.r=prohibited_content,d,v8,t0,bp2',
+    )
+    assert.deepEqual(segments[2]!.flags, ['d', 'v8', 't0', 'bp2'])
+    assert.equal(segmentVerdict(segments[2]!), 'yes')
+  })
   test('工具包裹与降级', () => {
     assert.deepEqual(texts(requestTruncationTags({ req_flags: 'full,wrap,no_tools' })), {
       zh: ['工具包裹'],
@@ -568,6 +637,8 @@ describe('中英两份文字', () => {
   test('设置页抗截断分组的每个键中英两份都有', () => {
     assert.deepEqual(settingsKeys.sort(), [
       'settings.antiTruncation',
+      'settings.antiTruncationBlockRetries',
+      'settings.antiTruncationBlockRetriesHelp',
       'settings.antiTruncationEnabled',
       'settings.antiTruncationEnabledHelp',
       'settings.antiTruncationFailureError',
@@ -579,6 +650,7 @@ describe('中英两份文字', () => {
       'settings.antiTruncationNonstreamFailureHelp',
       'settings.fullOutputWrap',
       'settings.fullOutputWrapHelp',
+      'settings.invalidAntiTruncationBlockRetries',
       'settings.invalidAntiTruncationMaxRounds',
     ])
     for (const key of settingsKeys) {
@@ -616,8 +688,24 @@ describe('中英两份文字', () => {
     assert.match(help('settings.antiTruncationHelp', 'zh'), /酒馆/)
     assert.match(help('settings.antiTruncationHelp', 'zh'), /消耗账号额度/)
     assert.match(help('settings.antiTruncationHelp', 'zh'), /包括上游拦截在内的所有截断均尝试续写/)
-    assert.match(help('settings.antiTruncationHelp', 'zh'), /同一拦截原因连续 2 次就停/)
+    assert.match(
+      help('settings.antiTruncationHelp', 'zh'),
+      /内容类拦截（safety、recitation、blocklist、prohibited_content、spii）在同一断点原样续写仍被拦截时逐级换一种写法再试/,
+    )
+    assert.match(help('settings.antiTruncationHelp', 'zh'), /其他拦截原因同一原因连续 2 次就停/)
+    assert.doesNotMatch(help('settings.antiTruncationHelp', 'zh'), /同一拦截原因连续 2 次就停/)
     assert.match(help('settings.antiTruncationHelp', 'en'), /upstream blocks included/)
+    assert.match(
+      help('settings.antiTruncationHelp', 'en'),
+      /retried with a different way of writing/,
+    )
+    assert.match(help('settings.antiTruncationBlockRetriesHelp', 'zh'), /^0 到 3，默认 3/)
+    assert.match(help('settings.antiTruncationBlockRetriesHelp', 'en'), /^0 to 3, default 3/)
+    assert.match(
+      help('settings.antiTruncationBlockRetriesHelp', 'zh'),
+      /0：按原规则，同一拦截原因连续 2 次就停，不换写法/,
+    )
+    assert.match(help('settings.antiTruncationBlockRetriesHelp', 'zh'), /用户内容一个字不改/)
     assert.match(help('settings.antiTruncationHelp', 'en'), /SillyTavern/)
     assert.match(
       help('settings.antiTruncationNonstreamFailureHelp', 'zh'),
@@ -634,6 +722,7 @@ describe('中英两份文字', () => {
       ['settings.antiTruncationEnabledHelp', 'ANTI_TRUNCATION_ENABLED'],
       ['settings.antiTruncationMaxRoundsHelp', 'ANTI_TRUNCATION_MAX_ROUNDS'],
       ['settings.antiTruncationNonstreamFailureHelp', 'ANTI_TRUNCATION_NONSTREAM_FAILURE'],
+      ['settings.antiTruncationBlockRetriesHelp', 'ANTI_TRUNCATION_BLOCK_RETRIES'],
       ['settings.fullOutputWrapHelp', 'FULL_OUTPUT_WRAP'],
     ]
     for (const [key, name] of configKeys) {
@@ -644,7 +733,7 @@ describe('中英两份文字', () => {
 })
 
 describe('设置页与请求卡片的接线', () => {
-  // 读 SettingsPanel.vue、RequestLogCard.vue 原文核对（.vue 不能在 node 里直接导入）：4 项读入表单（旧版服务端缺字段时按默认值）、
+  // 读 SettingsPanel.vue、RequestLogCard.vue 原文核对（.vue 不能在 node 里直接导入）：5 项读入表单（旧版服务端缺字段时按默认值）、
   // 放进可保存的字段、保存前校验轮数；请求卡片按 requestTruncationTags 渲染标签
   const panel = readFileSync(new URL('./components/SettingsPanel.vue', import.meta.url), 'utf8')
   const card = readFileSync(new URL('./components/RequestLogCard.vue', import.meta.url), 'utf8')
@@ -652,10 +741,11 @@ describe('设置页与请求卡片的接线', () => {
     'anti_truncation_enabled',
     'anti_truncation_max_rounds',
     'anti_truncation_nonstream_failure',
+    'anti_truncation_block_retries',
     'full_output_wrap',
   ]
 
-  test('4 项都在可保存的字段里，且都有输入框', () => {
+  test('5 项都在可保存的字段里，且都有输入框', () => {
     const declaration = 'const EDITABLE_KEYS: readonly EditableKey[] = ['
     const start = panel.indexOf(declaration)
     const end = panel.indexOf(']', start + declaration.length)
@@ -667,6 +757,7 @@ describe('设置页与请求卡片的接线', () => {
     assert.match(panel, /v-model="form\.anti_truncation_enabled"/)
     assert.match(panel, /v-model\.number="form\.anti_truncation_max_rounds"/)
     assert.match(panel, /v-model="antiTruncationFailure"/)
+    assert.match(panel, /v-model\.number="form\.anti_truncation_block_retries"/)
     assert.match(panel, /v-model="form\.full_output_wrap"/)
   })
   test('读入服务配置时经 antiTruncationFormFields 写进表单，默认值也取自它', () => {
@@ -676,9 +767,13 @@ describe('设置页与请求卡片的接线', () => {
     assert.ok(watch.includes('Object.assign(form, antiTruncationFormFields(config))'))
     assert.ok(panel.includes('...antiTruncationFormFields({}),'))
   })
-  test('保存前校验救援轮数的范围', () => {
+  test('保存前校验救援轮数与换写法种数的范围', () => {
     assert.ok(panel.includes('antiTruncationRoundsValid(value.anti_truncation_max_rounds)'))
     assert.ok(panel.includes(':max="antiTruncationRoundsMax"'))
+    assert.ok(
+      panel.includes('antiTruncationBlockRetriesValid(value.anti_truncation_block_retries)'),
+    )
+    assert.ok(panel.includes(':max="antiTruncationBlockRetriesMax"'))
   })
   test('请求卡片按 requestTruncationTags 渲染标签', () => {
     assert.ok(card.includes('requestTruncationTags(request.value)'))

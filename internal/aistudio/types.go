@@ -411,6 +411,11 @@ type AntiTruncationOptions struct {
 	// 第二轮起失败按 max_tokens 交出已写内容，见 legacy_long.go），与抗截断之前逐字节相同；full- 请求由生成服务去掉标记、按普通请求处理，
 	// 带 full- 时不看它
 	Disabled bool
+	// BlockLegacy 为 ANTI_TRUNCATION_BLOCK_RETRIES=0：上游内容拦截按原规则（同一拦截原因连续 2 次就停），不进拦截救援阶梯（docs/anti-truncation.md
+	// 3.14.6），与之前逐字节相同
+	BlockLegacy bool
+	// BlockRetries 为同一断点在原样续写之后最多再换几种写法（1–3）；0 按默认 3（零值即默认，结构体仍可用 == 比较）
+	BlockRetries int
 }
 
 // AntiTruncationFailedError 为抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，见 docs/anti-truncation.md 3.7.4）：

@@ -47,6 +47,11 @@ const (
 	// 的默认值，maxAntiTruncationMaxRounds 为它的上限；0 表示不发救援轮（交出前的重新生成、救不回时保留内容并标“没写完”照做）
 	defaultAntiTruncationMaxRounds = 5
 	maxAntiTruncationMaxRounds     = 8
+	// defaultAntiTruncationBlockRetries 为已输出后被上游内容拦截时同一断点在原样续写之后最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，
+	// docs/anti-truncation.md 3.14.6）的默认值，maxAntiTruncationBlockRetries 为它的上限（换写法的提示只有 3 种）；0 表示按原规则：同一拦截原因
+	// 连续 2 次就停，不换写法
+	defaultAntiTruncationBlockRetries = 3
+	maxAntiTruncationBlockRetries     = 3
 	// defaultUltraWarmWorkerLimit 与 defaultUltraMaxActiveWorkers 为 Ultra 分区的常驻与峰值 Worker 数
 	defaultUltraWarmWorkerLimit  = 2
 	defaultUltraMaxActiveWorkers = 5
@@ -145,6 +150,7 @@ var configKeys = [...]string{
 	"ANTI_TRUNCATION_ENABLED",
 	"ANTI_TRUNCATION_MAX_ROUNDS",
 	"ANTI_TRUNCATION_NONSTREAM_FAILURE",
+	"ANTI_TRUNCATION_BLOCK_RETRIES",
 	"FULL_OUTPUT_WRAP",
 	"AUTO_BUILTIN_TOOLS",
 	"DOWNGRADE_GUARD",
@@ -349,6 +355,11 @@ type Config struct {
 	// 管全部 full- 请求与 long- 的非流式请求，long- 的流式请求固定 partial；策略提示帧嫌疑、MALFORMED_RESPONSE 第二次出现不受它影响，
 	// 始终交出已写内容，上游拦截续写救不回时照它结束（docs/anti-truncation.md 3.7.4、3.16）
 	AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
+	// AntiTruncationBlockRetries 为已输出后被上游以内容类原因（safety、recitation、blocklist、prohibited_content、spii）拦截时，同一断点在原样续写之后
+	// 最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，默认 3，0 到 3，保存后对新请求立即生效，docs/anti-truncation.md 3.14.6）：1 用自己的话、
+	// 一般读者可读，2 再加“只写概要”，3 再加“略过这一段”；每一轮仍占救援轮数。0 表示按原规则：同一拦截原因连续 2 次就停，不换写法（与加入这一项
+	// 之前逐字节相同）。Config{} 字面量为 0
+	AntiTruncationBlockRetries int `json:"anti_truncation_block_retries"`
 	// FullOutputWrap 为 full- 请求是否用工具包裹（FULL_OUTPUT_WRAP，默认开启，保存后对新请求立即生效）：关闭时 full- 一律改用结束标记
 	// [[END]] 加核对（docs/anti-truncation.md 3.6.2 第 1 条；ANTI_TRUNCATION_MAX_ROUNDS=0 时不加标记，见 docs/protocol.md 的结束标记一节）
 	FullOutputWrap bool `json:"full_output_wrap"`
@@ -507,10 +518,12 @@ func Default() Config {
 		AutoStart:              true,
 		// 坏 IP 自动换的上限（config.Config{} 字面量为 0，即不自动换）
 		ProxyPoolFixedAutoReplace: DefaultProxyPoolFixedAutoReplace,
-		// 抗截断（docs/anti-truncation.md 3.2.3）：总开关开启、每请求最多救援 5 轮、救不回时交出已写内容、full- 用工具包裹
+		// 抗截断（docs/anti-truncation.md 3.2.3）：总开关开启、每请求最多救援 5 轮、救不回时交出已写内容、内容拦截后最多再换 3 种写法、
+		// full- 用工具包裹
 		AntiTruncationEnabled:          true,
 		AntiTruncationMaxRounds:        defaultAntiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: AntiTruncationFailurePartial,
+		AntiTruncationBlockRetries:     defaultAntiTruncationBlockRetries,
 		FullOutputWrap:                 true,
 		// 自动打开内置工具（docs/auto-tools.md 2.1）：提前开 + 失败兜底
 		AutoBuiltinTools: AutoBuiltinToolsEarly,
@@ -713,8 +726,8 @@ func Load(path string) (Config, error) {
 		cfg.LongOutputMaxTokens = parsed
 		return nil
 	})
-	// 抗截断：空值沿用默认（开启、5 轮、partial、包裹）；写法无效时按默认值启动并记入无效项（管理页顶部列出），轮数超出 0 到 8 由联动校验
-	// 改回默认值并记入无效项
+	// 抗截断：空值沿用默认（开启、5 轮、partial、换写法 3 种、包裹）；写法无效时按默认值启动并记入无效项（管理页顶部列出），轮数超出 0 到 8、
+	// 换写法超出 0 到 3 由联动校验改回默认值并记入无效项
 	boolean("ANTI_TRUNCATION_ENABLED", true, &cfg.AntiTruncationEnabled)
 	integer("ANTI_TRUNCATION_MAX_ROUNDS", true, parseNonNegativeInt, &cfg.AntiTruncationMaxRounds)
 	_ = loader.field("ANTI_TRUNCATION_NONSTREAM_FAILURE", true, func(value string) error {
@@ -725,6 +738,7 @@ func Load(path string) (Config, error) {
 		cfg.AntiTruncationNonstreamFailure = mode
 		return nil
 	})
+	integer("ANTI_TRUNCATION_BLOCK_RETRIES", true, parseAntiTruncationBlockRetries, &cfg.AntiTruncationBlockRetries)
 	boolean("FULL_OUTPUT_WRAP", true, &cfg.FullOutputWrap)
 	// 自动打开内置工具：不分大小写、去首尾空白，空值沿用默认 early；false、0、no、none、disable、disabled 按 off，true、1、yes、on、enable、enabled
 	// 按 early；其他写法无效时按默认值启动并记入无效项（管理页顶部列出）
@@ -900,6 +914,7 @@ func (c Config) saveValues(kept map[string]string) map[string]string {
 	values["ANTI_TRUNCATION_ENABLED"] = strconv.FormatBool(c.AntiTruncationEnabled)
 	values["ANTI_TRUNCATION_MAX_ROUNDS"] = strconv.Itoa(c.AntiTruncationMaxRounds)
 	values["ANTI_TRUNCATION_NONSTREAM_FAILURE"] = AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure)
+	values["ANTI_TRUNCATION_BLOCK_RETRIES"] = strconv.Itoa(c.AntiTruncationBlockRetries)
 	values["FULL_OUTPUT_WRAP"] = strconv.FormatBool(c.FullOutputWrap)
 	// 自动打开内置工具（按规范写法，小写；空值写默认 early）
 	values["AUTO_BUILTIN_TOOLS"] = AutoBuiltinToolsOrDefault(c.AutoBuiltinTools)
@@ -980,6 +995,14 @@ func validateQuotaProbeLimit(limit int) error {
 func validateAntiTruncationMaxRounds(rounds int) error {
 	if rounds < 0 || rounds > maxAntiTruncationMaxRounds {
 		return fmt.Errorf("ANTI_TRUNCATION_MAX_ROUNDS 必须是 0 到 %d 的整数（0 表示不发救援轮）", maxAntiTruncationMaxRounds)
+	}
+	return nil
+}
+
+// validateAntiTruncationBlockRetries 校验内容拦截后同一断点最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES）：0 到 maxAntiTruncationBlockRetries 的整数
+func validateAntiTruncationBlockRetries(retries int) error {
+	if retries < 0 || retries > maxAntiTruncationBlockRetries {
+		return fmt.Errorf("ANTI_TRUNCATION_BLOCK_RETRIES 必须是 0 到 %d 的整数（0 表示按原规则：同一拦截原因连续 2 次就停）", maxAntiTruncationBlockRetries)
 	}
 	return nil
 }
@@ -1114,6 +1137,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		AntiTruncationEnabled          bool   `json:"anti_truncation_enabled"`
 		AntiTruncationMaxRounds        int    `json:"anti_truncation_max_rounds"`
 		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
+		AntiTruncationBlockRetries     int    `json:"anti_truncation_block_retries"`
 		FullOutputWrap                 bool   `json:"full_output_wrap"`
 		// 自动打开内置工具（docs/auto-tools.md 2.1）
 		AutoBuiltinTools string `json:"auto_builtin_tools"`
@@ -1184,6 +1208,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		AntiTruncationEnabled:          c.AntiTruncationEnabled,
 		AntiTruncationMaxRounds:        c.AntiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure),
+		AntiTruncationBlockRetries:     c.AntiTruncationBlockRetries,
 		FullOutputWrap:                 c.FullOutputWrap,
 		// 自动打开内置工具
 		AutoBuiltinTools: AutoBuiltinToolsOrDefault(c.AutoBuiltinTools),
@@ -1254,10 +1279,11 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		Media                  *mediaSettingsJSON `json:"media"`
 		// 固定分配下坏 IP 自动换的上限：旧数据没有这一项时为默认 10
 		ProxyPoolFixedAutoReplace *int `json:"proxy_pool_fixed_auto_replace"`
-		// 抗截断：旧数据没有这些字段时为默认值（开启、5 轮、partial、包裹）
+		// 抗截断：旧数据没有这些字段时为默认值（开启、5 轮、partial、换写法 3 种、包裹）
 		AntiTruncationEnabled          *bool  `json:"anti_truncation_enabled"`
 		AntiTruncationMaxRounds        *int   `json:"anti_truncation_max_rounds"`
 		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
+		AntiTruncationBlockRetries     *int   `json:"anti_truncation_block_retries"`
 		FullOutputWrap                 *bool  `json:"full_output_wrap"`
 		// 自动打开内置工具：旧数据没有这一项时为默认 early
 		AutoBuiltinTools string `json:"auto_builtin_tools"`
@@ -1410,6 +1436,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		AntiTruncationEnabled:          value.AntiTruncationEnabled == nil || *value.AntiTruncationEnabled,
 		AntiTruncationMaxRounds:        intOrDefault(value.AntiTruncationMaxRounds, defaultAntiTruncationMaxRounds),
 		AntiTruncationNonstreamFailure: antiTruncationFailure,
+		AntiTruncationBlockRetries:     intOrDefault(value.AntiTruncationBlockRetries, defaultAntiTruncationBlockRetries),
 		FullOutputWrap:                 value.FullOutputWrap == nil || *value.FullOutputWrap,
 		// 自动打开内置工具：旧数据没有这一项时为默认 early
 		AutoBuiltinTools: AutoBuiltinToolsOrDefault(value.AutoBuiltinTools),
@@ -1983,6 +2010,19 @@ func parsePositiveInt(key string, value string) (int, error) {
 	parsed, err := strconv.Atoi(strings.TrimSpace(value))
 	if err != nil || parsed <= 0 {
 		return 0, fmt.Errorf("%s 必须是正整数", key)
+	}
+	return parsed, nil
+}
+
+// parseAntiTruncationBlockRetries 解析 ANTI_TRUNCATION_BLOCK_RETRIES：写法无效、负数与超出 0 到 3 都返回 validateAntiTruncationBlockRetries 的
+// 同一句范围说明（不用 parseNonNegativeInt 的“0 或正整数”，免得无效项暗示任意正整数都能保存，docs/anti-truncation.md 3.2.3）
+func parseAntiTruncationBlockRetries(_ string, value string) (int, error) {
+	parsed, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		parsed = -1
+	}
+	if err := validateAntiTruncationBlockRetries(parsed); err != nil {
+		return 0, err
 	}
 	return parsed, nil
 }

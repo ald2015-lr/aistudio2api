@@ -2,7 +2,8 @@ import type { TranslationKey } from '@/i18n'
 import type { AntiTruncationFailure, RequestLog, ServiceConfig } from '@/types'
 
 // 抗截断（long- 流式、full- 一次性完整输出，docs/anti-truncation.md）在管理页的显示规则，设置页与请求卡片共用：
-//   - 设置页“每个请求最多救援轮数”的取值范围（与服务端 ANTI_TRUNCATION_MAX_ROUNDS 的校验一致：0 到 8 的整数）；
+//   - 设置页“每个请求最多救援轮数”的取值范围（与服务端 ANTI_TRUNCATION_MAX_ROUNDS 的校验一致：0 到 8 的整数）与“内容拦截后最多再换几种写法”的
+//     取值范围（与服务端 ANTI_TRUNCATION_BLOCK_RETRIES 的校验一致：0 到 3 的整数）；
 //   - 请求卡片“结束原因”旁的标签：只按 request.finished 已有的抗截断字段（rounds、recovery、tail、req_flags、interrupts，
 //     未救回时另看 finish_reason）显示，
 //     这些字段只在生成请求上写、零值不写，旧版服务端与旧记录没有它们时不显示任何标签。标签文字在 i18n.ts（logs.trunc*，中英两份）；
@@ -13,33 +14,44 @@ import type { AntiTruncationFailure, RequestLog, ServiceConfig } from '@/types'
 export const antiTruncationRoundsMax = 8
 export const antiTruncationRoundsDefault = 5
 
-// antiTruncationRoundsValid 判断每个请求最多救援轮数可以保存：0 到 8 的整数；旧版服务端不返回这一项时不校验
-export function antiTruncationRoundsValid(value: unknown): boolean {
+// antiTruncationBlockRetriesMax、antiTruncationBlockRetriesDefault 与服务端 ANTI_TRUNCATION_BLOCK_RETRIES 的上限、默认值一致（换写法的提示只有 3 种）
+export const antiTruncationBlockRetriesMax = 3
+export const antiTruncationBlockRetriesDefault = 3
+
+// integerInRange 判断取值是 0 到 max 的整数；旧版服务端不返回这一项（undefined）时不校验
+function integerInRange(value: unknown, max: number): boolean {
   if (value === undefined) return true
-  return (
-    typeof value === 'number' &&
-    Number.isInteger(value) &&
-    value >= 0 &&
-    value <= antiTruncationRoundsMax
-  )
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= max
 }
 
-// AntiTruncationFormFields 为设置页“抗截断（long- / full-）”分组的 4 项
+// antiTruncationRoundsValid 判断每个请求最多救援轮数可以保存：0 到 8 的整数；旧版服务端不返回这一项时不校验
+export function antiTruncationRoundsValid(value: unknown): boolean {
+  return integerInRange(value, antiTruncationRoundsMax)
+}
+
+// antiTruncationBlockRetriesValid 判断内容拦截后最多再换几种写法可以保存：0 到 3 的整数；旧版服务端不返回这一项时不校验
+export function antiTruncationBlockRetriesValid(value: unknown): boolean {
+  return integerInRange(value, antiTruncationBlockRetriesMax)
+}
+
+// AntiTruncationFormFields 为设置页“抗截断（long- / full-）”分组的 5 项
 export interface AntiTruncationFormFields {
   anti_truncation_enabled: boolean
   anti_truncation_max_rounds: number
   anti_truncation_nonstream_failure: AntiTruncationFailure
+  anti_truncation_block_retries: number
   full_output_wrap: boolean
 }
 
-// antiTruncationFormFields 返回设置页读入服务配置时这 4 项的取值：服务端返回的值照搬；旧版服务端不返回时按服务端的默认值
-// （开启、5 轮、partial、包裹）显示（保存时旧版服务端忽略这几个字段，新版服务端总是返回，不会把默认值写回去）
+// antiTruncationFormFields 返回设置页读入服务配置时这 5 项的取值：服务端返回的值照搬；旧版服务端不返回时按服务端的默认值
+// （开启、5 轮、partial、换写法 3 种、包裹）显示（保存时旧版服务端忽略这几个字段，新版服务端总是返回，不会把默认值写回去）
 export function antiTruncationFormFields(
   config: Pick<
     ServiceConfig,
     | 'anti_truncation_enabled'
     | 'anti_truncation_max_rounds'
     | 'anti_truncation_nonstream_failure'
+    | 'anti_truncation_block_retries'
     | 'full_output_wrap'
   >,
 ): AntiTruncationFormFields {
@@ -47,6 +59,8 @@ export function antiTruncationFormFields(
     anti_truncation_enabled: config.anti_truncation_enabled ?? true,
     anti_truncation_max_rounds: config.anti_truncation_max_rounds ?? antiTruncationRoundsDefault,
     anti_truncation_nonstream_failure: config.anti_truncation_nonstream_failure ?? 'partial',
+    anti_truncation_block_retries:
+      config.anti_truncation_block_retries ?? antiTruncationBlockRetriesDefault,
     full_output_wrap: config.full_output_wrap ?? true,
   }
 }
@@ -328,8 +342,8 @@ function autoToolTags(flags: Set<string>): TruncationTag[] {
   return tags
 }
 
-// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、工具包裹、官网续写中断、工具说明、自动打开内置工具、
-// 联网识别、中断、结尾形态的顺序）。
+// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、拦截后换写法与略过一段、工具包裹、官网续写中断、工具说明、
+// 自动打开内置工具、联网识别、中断、结尾形态的顺序）。
 // 没有任何抗截断字段（旧记录、旧版服务端、不是生成请求）时为空
 export function requestTruncationTags(request: TruncationFields): TruncationTag[] {
   const tags: TruncationTag[] = []
@@ -362,6 +376,24 @@ export function requestTruncationTags(request: TruncationFields): TruncationTag[
       tone: 'warn',
       values: {},
       help: 'logs.truncSwitchFailedHelp',
+    })
+  }
+  // 上游内容拦截救援阶梯（docs/anti-truncation.md 3.14.6）：block_rewrite 为发过换写法的一级（第 2–4 级），block_skip 为发过“略过这一段”（第 4 级，
+  // 回复里少了一段）；只记真发出的级，被护栏拦下时不记
+  if (recovery?.flags.includes('block_rewrite')) {
+    tags.push({
+      key: 'logs.truncBlockRewrite',
+      tone: 'info',
+      values: {},
+      help: 'logs.truncBlockRewriteHelp',
+    })
+  }
+  if (recovery?.flags.includes('block_skip')) {
+    tags.push({
+      key: 'logs.truncBlockSkip',
+      tone: 'warn',
+      values: {},
+      help: 'logs.truncBlockSkipHelp',
     })
   }
   if (recovery?.flags.includes('wrap_degraded')) {
