@@ -934,6 +934,38 @@ func TestStatusBodyLimit(t *testing.T) {
 	})
 }
 
+// TestStopPollingWaitsForPoller stopPolling 停下轮询协程并等它退出（删除节点时在这之后才关连接、删节点秘密与 known_hosts，D26）：
+// 轮询协程在连接时被停下，连接的回调还要再过 1 秒（气泡的时钟，只在其余协程都阻塞时才走）才返回；stopPolling 返回时回调已经返回、
+// 协程已经清掉自己的句柄。之后再停返回假
+func TestStopPollingWaitsForPoller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newPollTestEnv(t, pollTestRecord(t))
+		var returned atomic.Bool
+		env.fleet.connect = func(ctx context.Context, _ fleet.ConnOptions) (clusterNodeConn, error) {
+			<-ctx.Done()
+			time.Sleep(time.Second)
+			returned.Store(true)
+			return nil, ctx.Err()
+		}
+		if !env.fleet.startPolling(env.node) {
+			t.Fatal("轮询协程没有起来")
+		}
+		synctest.Wait()
+		if !env.fleet.stopPolling(env.node) {
+			t.Fatal("应有在跑的轮询协程")
+		}
+		env.fleet.mu.Lock()
+		handle := env.node.poller
+		env.fleet.mu.Unlock()
+		if !returned.Load() || handle != nil {
+			t.Fatalf("stopPolling 返回时轮询协程应已退出：连接的回调返回了 %t，句柄 %v", returned.Load(), handle)
+		}
+		if env.fleet.stopPolling(env.node) {
+			t.Fatal("轮询协程退出之后再停应返回假")
+		}
+	})
+}
+
 // TestPollerDialRefusals 连接时主机密钥变了（L39）或主控密钥被拒绝（L55）：各写一次，不再重试，等重新授权；重新授权之后重新连接。
 // 其余连接失败按退避重试、算状态查询失败
 func TestPollerDialRefusals(t *testing.T) {

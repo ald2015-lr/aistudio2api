@@ -480,6 +480,65 @@ func TestRestartNode(t *testing.T) {
 	}
 }
 
+// TestNodeOpErrorRedacted 重启与删除的分发器命令失败时，输出的最后一行进操作的原因之前经过打码（§0.9 第 6 项）：分发器的 stderr 带着
+// 节点令牌、API Key 与管理令牌（各接在下划线后面：单独的 64 位十六进制的规则认不出，只有登记的节点秘密逐字替换得掉）时，操作失败、
+// 原因写出退出码与这一行，秘密都换成 [已打码]；节点详情与审计里也没有。删除失败之后记录改回就绪
+func TestNodeOpErrorRedacted(t *testing.T) {
+	env := newProvisionEnv(t, provisionEnvOptions{})
+	id := env.add(nil)
+	env.waitReady(id)
+	waitFleetState(t, env.f, id, cluster.NodeStateReady)
+	node := lookupNode(t, env.f, id)
+	if !waitUntil(time.Minute, func() bool {
+		status := node.live.snapshot().Status
+		return status != nil && status.Accounts != nil
+	}) {
+		t.Fatal("轮询协程一直没有查到账户数")
+	}
+	var secrets cluster.NodeSecrets
+	if exists, err := cluster.ReadJSON(env.f.secretsPath(id), &secrets); err != nil || !exists {
+		t.Fatalf("节点秘密：%v", err)
+	}
+	values := []string{secrets.NodeToken(), secrets.APIKey(), secrets.AdminToken()}
+	for _, value := range values {
+		if value == "" {
+			t.Fatal("测试前提：节点的三个秘密都不应为空")
+		}
+	}
+	line := "cluster-ctl：测试 token_" + values[0] + " key_" + values[1] + " admin_" + values[2]
+	for _, test := range []struct {
+		verb   fleet.Verb
+		method string
+		target string
+		op     string
+	}{
+		{fleet.VerbRestart, http.MethodPost, "/api/cluster/nodes/" + id + "/restart", clusterOpRestart},
+		{fleet.VerbStop, http.MethodDelete, "/api/cluster/nodes/" + id, clusterOpDelete},
+	} {
+		env.failVerb(test.verb, line)
+		if recorder := env.request(test.method, test.target, nil, nil); recorder.Code != http.StatusAccepted {
+			t.Fatalf("%s：%d %s", test.verb, recorder.Code, recorder.Body.String())
+		}
+		op := waitOpDone(t, node, test.op)
+		prefix := "分发器命令 " + string(test.verb) + " 失败（退出码 1）：cluster-ctl：测试 token_" + cluster.RedactedMark
+		if op.state != clusterOpFailed || !strings.HasPrefix(op.err, prefix) || strings.Count(op.err, cluster.RedactedMark) != 3 {
+			t.Fatalf("%s 失败时原因应带打过码的输出：%+v", test.verb, op)
+		}
+		detail := env.request(http.MethodGet, "/api/cluster/nodes/"+id, nil, nil).Body.String()
+		audit, _ := json.Marshal(env.auditEntries())
+		for _, value := range values {
+			for _, text := range []string{op.err, detail, string(audit)} {
+				if strings.Contains(text, value) {
+					t.Fatalf("%s：操作的原因、节点详情与审计里不应有节点的秘密：%q", test.verb, cluster.CutChars(text, 300))
+				}
+			}
+		}
+	}
+	if record, _ := env.controller.nodeRecord(id); record.State != cluster.NodeRecordReady {
+		t.Fatalf("删除失败之后记录应改回就绪：%+v", record)
+	}
+}
+
 // newNoPollerEnv 装一台停在 read-admin-token 的节点（分发器输出 31 位十六进制：令牌格式不对）：root 装机脚本跑完了、节点进程起来了，但
 // 本次运行里装机没有走到 connect，还没有轮询协程、没有查询过状态
 func newNoPollerEnv(t *testing.T) (*provisionEnv, string, *fleetNode) {

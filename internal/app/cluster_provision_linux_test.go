@@ -251,6 +251,8 @@ type provisionEnv struct {
 	gates sync.Map
 	// adminTokenOutput 不为 nil 时 read-admin-token 不跑分发器、直接输出它（测试主控对管理令牌的校验，D53）
 	adminTokenOutput atomic.Pointer[string]
+	// failures 为下一次要失败的分发器命令（命令的第一个词 → 写进 stderr 的一行；failVerb 设置，用一次）
+	failures sync.Map
 }
 
 // provisionPathPattern 为脚本路径允许的字符（与 fleet 的规则相同：临时目录的路径要能渲染进脚本）
@@ -514,8 +516,9 @@ func (env *provisionEnv) startSSH(options provisionEnvOptions) {
 	})
 }
 
-// dispatch 为 aistudio 的强制命令：记下命令，blockVerb 拦着这个命令时先等放行，再跑分发器的副本（runDispatcher）；adminTokenOutput
-// 设了时 read-admin-token 直接输出它；restart 成功之后假节点状态里的启动时刻改为此刻（节点进程重启了）
+// dispatch 为 aistudio 的强制命令：记下命令，blockVerb 拦着这个命令时先等放行，再跑分发器的副本（runDispatcher）；failVerb 设了这个
+// 命令时不跑分发器、把那一行写进 stderr 并以 1 退出；adminTokenOutput 设了时 read-admin-token 直接输出它；restart 成功之后假节点状态里的
+// 启动时刻改为此刻（节点进程重启了）
 func (env *provisionEnv) dispatch(session *sshtest.Session, original string) int {
 	env.mu.Lock()
 	env.verbs = append(env.verbs, original)
@@ -523,6 +526,10 @@ func (env *provisionEnv) dispatch(session *sshtest.Session, original string) int
 	verb, _, _ := strings.Cut(original, " ")
 	if gate, ok := env.gates.Load(verb); ok {
 		<-gate.(chan struct{})
+	}
+	if line, ok := env.failures.LoadAndDelete(verb); ok {
+		fmt.Fprintln(session.Stderr, line.(string))
+		return 1
 	}
 	if output := env.adminTokenOutput.Load(); output != nil && verb == string(fleet.VerbReadAdminToken) {
 		fmt.Fprintln(session.Stdout, *output)
@@ -552,6 +559,11 @@ func (env *provisionEnv) blockVerb(verb fleet.Verb) func() {
 	}
 	env.t.Cleanup(release)
 	return release
+}
+
+// failVerb 让分发器命令 verb 下一次失败：不执行，stderr 写 line，退出码 1
+func (env *provisionEnv) failVerb(verb fleet.Verb, line string) {
+	env.failures.Store(string(verb), line)
 }
 
 // runDispatcher 以 SSH_ORIGINAL_COMMAND 跑分发器的副本（当前用户；stdin、stdout、stderr 接会话），返回退出码
@@ -2006,14 +2018,14 @@ func TestPlaintextAckRule(t *testing.T) {
 		ack                  bool
 		code                 string
 	}{
-		{"外部来源没有 Origin", "10.1.2.3:5", "", false, "cluster_plaintext_ack_required"},
-		{"外部来源没有 Origin 勾选", "10.1.2.3:5", "", true, "cluster_probe_expired"},
+		{"外部来源没有 Origin", "192.0.2.3:5", "", false, "cluster_plaintext_ack_required"},
+		{"外部来源没有 Origin 勾选", "192.0.2.3:5", "", true, "cluster_probe_expired"},
 		{"回环来源没有 Origin", "127.0.0.1:5", "", false, "cluster_probe_expired"},
 		{"回环来源 http 的外部页面", "127.0.0.1:5", "http://example.com", false, "cluster_plaintext_ack_required"},
 		{"回环来源 http 的外部页面勾选", "127.0.0.1:5", "http://example.com", true, "cluster_probe_expired"},
 		{"https 页面", "127.0.0.1:5", "https://example.com", false, "cluster_probe_expired"},
-		{"本机页面", "10.1.2.3:5", "http://127.0.0.1:8080", false, "cluster_probe_expired"},
-		{"localhost 页面", "10.1.2.3:5", "http://localhost:8080", false, "cluster_probe_expired"},
+		{"本机页面", "192.0.2.3:5", "http://127.0.0.1:8080", false, "cluster_probe_expired"},
+		{"localhost 页面", "192.0.2.3:5", "http://localhost:8080", false, "cluster_probe_expired"},
 	} {
 		recorder := env.request(http.MethodPost, "/api/cluster/nodes", withAck(test.ack), origin(test.remote, test.origin))
 		status := http.StatusConflict

@@ -249,11 +249,11 @@ func TestClusterRequestMetaVia(t *testing.T) {
 	for _, test := range []struct {
 		remote, realIP, forwarded, via string
 	}{
-		{"127.0.0.1:5", "10.1.2.3", "10.9.9.9", "10.1.2.3"},
-		{"127.0.0.1:5", "", "10.9.9.9, 10.8.8.8", "10.9.9.9"},
+		{"127.0.0.1:5", "192.0.2.3", "192.0.2.9", "192.0.2.3"},
+		{"127.0.0.1:5", "", "192.0.2.9, 192.0.2.8", "192.0.2.9"},
 		{"127.0.0.1:5", "not-an-ip", "also bad", ""},
 		{"[::1]:5", "", "2001:db8::1", "2001:db8::1"},
-		{"10.0.0.5:5", "10.1.2.3", "10.9.9.9", ""},
+		{"192.0.2.5:5", "192.0.2.3", "192.0.2.9", ""},
 	} {
 		request := httptest.NewRequest(http.MethodPost, "/api/cluster/nodes", nil)
 		request.RemoteAddr = test.remote

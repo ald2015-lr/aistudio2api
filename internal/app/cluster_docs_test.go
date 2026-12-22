@@ -145,6 +145,19 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 		}},
 		{"管理页面登录地址：", []string{clusterLogNodeLoginHint(adminTokenPath(".env"))}},
 	}
+	// L45 的模板里“节点上清理”是 <情形>，上面的对照认不出情形的文案改了：这一行的说明要逐字写出每一种（`已清理` 等）
+	l45Row := ""
+	for _, line := range strings.Split(doc, "\n") {
+		if strings.HasPrefix(line, "| `集群：已删除节点") {
+			l45Row = line
+			break
+		}
+	}
+	for _, cleanup := range []string{clusterDeleteCleaned, clusterDeleteKeptData, clusterDeleteRevokedOnly, clusterDeleteNoKey} {
+		if !strings.Contains(l45Row, "`"+cleanup+"`") {
+			t.Fatalf("docs/logging.md 的 L45 说明里没有情形 `%s`：%q", cleanup, l45Row)
+		}
+	}
 	covered := make(map[string]bool)
 	for _, test := range formatters {
 		covered[docLogTemplate(t, doc, test.prefix)] = true

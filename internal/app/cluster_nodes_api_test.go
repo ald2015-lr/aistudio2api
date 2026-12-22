@@ -946,19 +946,24 @@ func TestDeleteAccountsUnknownWithoutStatus(t *testing.T) {
 	incompatible.live.mu.Lock()
 	incompatible.live.protoRefused = true
 	incompatible.live.mu.Unlock()
+	// reason 为说明里逐字写出的原因（按文字钉住，不只比对同一个变量：原因丢了、改了都对不上）；轮询协程在查询的为等状态的说明
 	for _, row := range []struct {
 		id      string
 		message string
+		reason  string
 	}{
-		{reused, errClusterAccountsUnknownNoSetup.message},
-		{unrecorded, errClusterAccountsUnknownNoSetup.message},
-		{noSecrets, errClusterAccountsUnknownNoSecrets.message},
-		{refused, errClusterAccountsUnknownIncompatible.message},
-		{polling, errClusterNodeAccountsUnknown.message},
+		{reused, errClusterAccountsUnknownNoSetup.message, "主控查询不了这台节点的状态（root 装机脚本没有跑完）"},
+		{unrecorded, errClusterAccountsUnknownNoSetup.message, "主控查询不了这台节点的状态（root 装机脚本没有跑完）"},
+		{noSecrets, errClusterAccountsUnknownNoSecrets.message, "主控查询不了这台节点的状态（节点的秘密文件读不出来）"},
+		{refused, errClusterAccountsUnknownIncompatible.message, "主控查询不了这台节点的状态（节点的协议主版本与主控不同）"},
+		{polling, errClusterNodeAccountsUnknown.message, "等节点回答了状态再删"},
 	} {
 		before, _ := env.controller.nodeRecord(row.id)
 		recorder := nodesAPIRequest(t, env.handler, http.MethodDelete, "/api/cluster/nodes/"+row.id, "")
 		assertClusterAdminError(t, recorder, http.StatusConflict, "cluster_node_accounts_unknown", row.message)
+		if !strings.Contains(row.message, row.reason) {
+			t.Fatalf("%s：说明里应写出原因 %q：%q", row.id, row.reason, row.message)
+		}
 		node := lookupNode(t, f, row.id)
 		assertOpLockFree(t, row.id, node)
 		if after, _ := env.controller.nodeRecord(row.id); node.opState.Load() != nil || after != before {
@@ -1023,6 +1028,10 @@ func TestDeletingRecordLeftByCrash(t *testing.T) {
 	assertOpLockFree(t, "重启", node)
 	assertClusterAdminError(t, nodesAPIRequest(t, env.handler, http.MethodDelete, target, ""), http.StatusConflict,
 		"cluster_node_accounts_unknown", errClusterAccountsUnknownDeleting.message)
+	const deletingReason = "主控查询不了这台节点的状态（上次没有删完，记录停在删除中）"
+	if !strings.Contains(errClusterAccountsUnknownDeleting.message, deletingReason) {
+		t.Fatalf("说明里应写出原因 %q：%q", deletingReason, errClusterAccountsUnknownDeleting.message)
+	}
 	f.mu.Lock()
 	polling := node.poller != nil
 	f.mu.Unlock()
@@ -1269,8 +1278,9 @@ func TestDeleteRecordWriteFailure(t *testing.T) {
 	}
 }
 
-// TestDeleteRacesAddKnownHosts 删除与添加同一个地址交错：删除从 state.json 删记录时（添加的查重这时才放行）known_hosts 里旧的那一行已经
-// 删掉，添加随后钉进的新主机密钥留着
+// TestDeleteRacesAddKnownHosts 删除与添加同一个地址交错：记录改为删除中时（known_hosts 里旧的那一行还在）添加同一个地址 409
+// cluster_node_exists，查重算上删除中的记录，不钉主机密钥；删除从 state.json 删记录时（添加的查重这时才放行）known_hosts 里旧的那一行
+// 已经删掉，添加随后钉进的新主机密钥留着
 func TestDeleteRacesAddKnownHosts(t *testing.T) {
 	const id, addr = "n-0a1b2c3d", "127.0.0.1:22"
 	public, _, err := ed25519.GenerateKey(rand.Reader)
@@ -1282,12 +1292,23 @@ func TestDeleteRacesAddKnownHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	fingerprint := ssh.FingerprintSHA256(newKey)
-	var armed, fired atomic.Bool
+	const earlyProbe, lateProbe = "p-0011223344556677", "p-00112233aabbccdd"
+	var armed, tried, fired atomic.Bool
 	var fleetRef atomic.Pointer[clusterFleet]
 	added := make(chan struct{})
 	var result api.ClusterAddNodeResult
-	var addErr error
+	var addErr, earlyErr error
+	var earlyPinned bool
 	var dials atomic.Int32
+	add := func(f *clusterFleet, probeID string) (api.ClusterAddNodeResult, error) {
+		var input api.ClusterAddNodeInput
+		body := `{"probe_id":"` + probeID + `","fingerprint_confirmed":"` + fingerprint + `","expected_fingerprint":"` + fingerprint +
+			`","password":"pw-example"}`
+		if err := json.Unmarshal([]byte(body), &input); err != nil {
+			return api.ClusterAddNodeResult{}, err
+		}
+		return f.addNode(context.Background(), &input, api.ClusterRequestMeta{From: "127.0.0.1", Secure: true})
+	}
 	env := newControllerTestEnv(t, controllerTestOptions{
 		before: func(t *testing.T, dir string) {
 			seedNodeRecord(t, dir, id, "", func(record *cluster.NodeRecord) { record.Host = "127.0.0.1" })
@@ -1296,19 +1317,36 @@ func TestDeleteRacesAddKnownHosts(t *testing.T) {
 			f.dialer = refusingDialer{count: &dials}
 			f.allowLocalTargets = true
 			f.controller.onStateWrite = func(state cluster.ControllerState) {
-				if _, exists := state.Nodes[id]; exists || !armed.Load() || fired.Swap(true) {
+				if !armed.Load() {
+					return
+				}
+				f := fleetRef.Load()
+				if records, _ := state.NodeRecords(); records[id].State == cluster.NodeRecordDeleting {
+					if tried.Swap(true) {
+						return
+					}
+					// 记录刚改为删除中（还没删 known_hosts 里旧的那一行）：添加同一个地址应 409。添加在另一个 goroutine 里跑：查重放行时
+					// 它要写 state.json，而这里（删除的 goroutine）拿着 state.json 的写锁，会一直等到下面的期限
+					done := make(chan error, 1)
+					go func() {
+						_, err := add(f, earlyProbe)
+						done <- err
+					}()
+					select {
+					case earlyErr = <-done:
+					case <-time.After(10 * time.Second):
+						earlyErr = errors.New("添加一直没有返回（查重没有算上删除中的记录，在等 state.json 的写锁）")
+					}
+					earlyPinned, _, _ = f.knownHosts.Lookup(addr, newKey)
+					return
+				}
+				if _, exists := state.Nodes[id]; exists || fired.Swap(true) {
 					return
 				}
 				// 记录刚从 state.json 删掉：这时添加同一个地址（查重放行），等它把新的主机密钥钉进 known_hosts 再让删除继续
-				f := fleetRef.Load()
 				go func() {
 					defer close(added)
-					var input api.ClusterAddNodeInput
-					body := `{"probe_id":"p-00112233aabbccdd","fingerprint_confirmed":"` + fingerprint + `","expected_fingerprint":"` +
-						fingerprint + `","password":"pw-example"}`
-					if addErr = json.Unmarshal([]byte(body), &input); addErr == nil {
-						result, addErr = f.addNode(context.Background(), &input, api.ClusterRequestMeta{From: "127.0.0.1", Secure: true})
-					}
+					result, addErr = add(f, lateProbe)
 				}()
 				waitUntil(10*time.Second, func() bool {
 					known, _, _ := f.knownHosts.Lookup(addr, newKey)
@@ -1320,10 +1358,13 @@ func TestDeleteRacesAddKnownHosts(t *testing.T) {
 	f := env.controller.fleet
 	fleetRef.Store(f)
 	now := f.now()
-	f.probes.put(&clusterProbe{
-		id: "p-00112233aabbccdd", host: "127.0.0.1", port: 22, key: newKey, keyType: newKey.Type(), fingerprint: fingerprint,
-		expires: now.Add(10 * time.Minute),
-	}, now)
+	// 每次添加取走一个探测结果（查重之前）：删除中那一次与记录删掉之后那一次各用一个
+	for _, probeID := range []string{earlyProbe, lateProbe} {
+		f.probes.put(&clusterProbe{
+			id: probeID, host: "127.0.0.1", port: 22, key: newKey, keyType: newKey.Type(), fingerprint: fingerprint,
+			expires: now.Add(10 * time.Minute),
+		}, now)
+	}
 	old := lookupNode(t, f, id)
 	armed.Store(true)
 	if recorder := nodesAPIRequest(t, env.handler, http.MethodDelete, "/api/cluster/nodes/"+id, ""); recorder.Code != http.StatusAccepted {
@@ -1331,6 +1372,12 @@ func TestDeleteRacesAddKnownHosts(t *testing.T) {
 	}
 	if op := waitOpDone(t, old, clusterOpDelete); op.state != clusterOpDone {
 		t.Fatalf("删除应完成：%+v", op)
+	}
+	var conflict *adminOperationError
+	if !tried.Load() || !errors.As(earlyErr, &conflict) || conflict.status != http.StatusConflict ||
+		conflict.code != "cluster_node_exists" || earlyPinned {
+		t.Fatalf("记录为删除中时添加同一个地址应 409 cluster_node_exists、不钉主机密钥：tried=%t err=%v pinned=%t", tried.Load(), earlyErr,
+			earlyPinned)
 	}
 	select {
 	case <-added:

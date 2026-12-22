@@ -336,7 +336,7 @@ func TestRenderRootSetupQuoting(t *testing.T) {
 			{"ControllerIP", "127.0.0.1; id", nil},
 			{"ControllerIP", "node1.example.com", nil},
 			{"ControllerIP", "[::1]", nil},
-			{"ControllerIP", "fe80::1%eth0", nil},
+			{"ControllerIP", "2001:db8::1%eth0", nil},
 			{"KeyLine", "", nil},
 			{"KeyLine", good + "\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5 evil", nil},
 			{"KeyLine", strings.Replace(good, "restrict,", "restrict,agent-forwarding,", 1), nil},
