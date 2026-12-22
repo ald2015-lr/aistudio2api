@@ -35,6 +35,9 @@ type chatRequest struct {
 	WebSearchOptions    json.RawMessage   `json:"web_search_options"`
 	// VideoConfig 为 Omni 视频设置扩展字段（OpenAI SDK 的 extra_body 会合并到顶层），见 omni_video.go
 	VideoConfig *videoConfigRequest `json:"video_config"`
+	// ImageConfig 为图片设置扩展字段（OpenAI SDK 的 extra_body 会合并到顶层），见 image_options.go：按原文收下（类型不对的值对文字模型等
+	// 不报错），模型名解析之后按合并目录决定是否生效
+	ImageConfig json.RawMessage `json:"image_config"`
 	// Functions、FunctionCall 为旧版的函数声明与调用要求（functions、function_call）：协议层不映射，只用来把映射结果标成“客户端声明过工具”
 	// （Tools.Dropped，自动打开内置工具据此不动手，docs/auto-tools.md 3.1）：functions 为非空数组或 function_call 为非 null 的任何值（含 "none"）即算
 	Functions    json.RawMessage `json:"functions,omitempty"`
@@ -114,7 +117,8 @@ func (s *server) handleOpenAIModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	modelID := strings.TrimPrefix(r.PathValue("model"), "models/")
-	model, ok := lookupLongPublicModel(models, modelID)
+	// NB3 的图片后缀组合只在 OpenAI 格式下认：带 Anthropic-Version 时与 Messages 一样不认（查不到，与改动前相同）
+	model, ok := lookupLongPublicModel(models, modelID, !anthropic)
 	switch {
 	case !ok && anthropic:
 		writeAnthropicError(w, http.StatusNotFound, "not_found_error", "model: "+modelID)
@@ -182,7 +186,17 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	s.prepareClientSystem(r.Context(), &generateRequest)
 	// 回传历史里本服务的媒体链接恢复为媒体输入（见 restoreMediaLinks）
 	s.restoreMediaLinks(r.Context(), &generateRequest)
-	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest)
+	// 模型历史里的 SVG 改为源码文字（见 svg_history.go）：在恢复媒体链接之后（从链接恢复出的也算）、整理分轮之前
+	convertSVGHistory(&generateRequest)
+	// 模型名的 NB3 图片后缀（-4k、-16x9 等）只在 Gemini 原生与 OpenAI Chat 入口改写请求（见 applyModelAlias）
+	hideThought, err := s.prepareGenerate(r.Context(), &generateRequest, generateEntry{imageAlias: true})
+	if err != nil {
+		writeOpenAIInvalid(w, err)
+		return
+	}
+	// 顶层 image_config 在模型名解析之后按合并目录决定（见 applyChatImageConfig）：不是图片模型时丢掉（发出的请求与没写时相同），不在 NB3 范围的
+	// 图片模型只取宽高比与分辨率，NB3 范围全部校验（写错时 400）；format 为要在本机转换的输出格式（没要求或不转换时为 nil）
+	format, err := s.applyImageOptions(r.Context(), &generateRequest, imageRequestOptions{field: chatImageConfigField, chat: request.ImageConfig})
 	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return
@@ -199,12 +213,15 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	events = withHiddenReasoning(r.Context(), events, hideThought)
+	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
+	events = convertImageEvents(r.Context(), events, format)
 	created := time.Now().Unix()
 	if request.Stream {
 		// 额度用完改用了其他模型时报告实际使用的模型（流式收到首个事件后才确定，流内各块另按它更新，见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)
-		// 隐藏思维链时首个事件（思考）在过滤中被丢掉：按首个事件没到处理，提交时照样写一块心跳（见 handleGeminiGenerate）
-		s.streamChatCompletion(w, r, request, requestID, created, events, eventReady && !hideThought)
+		// 隐藏思维链时首个事件（思考）在过滤中被丢掉、转换图片格式时首个事件要经过转换的过滤：按首个事件没到处理，提交时照样写一块心跳
+		// （见 handleGeminiGenerate）
+		s.streamChatCompletion(w, r, request, requestID, created, events, eventReady && !hideThought && format == nil)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events, nil)
@@ -305,8 +322,8 @@ func chatMessageContent(message chatMessage) (aistudio.Content, error) {
 		return aistudio.Content{}, fmt.Errorf("%s message content: %w", message.Role, err)
 	}
 	if role == aistudio.RoleAssistant {
-		// assistant 正文（字符串或数组的 text 块）里内联的 Markdown 图片拆回图片，见 restoreAssistantInlineImages
-		parts = restoreAssistantInlineImages(parts)
+		// assistant 正文（字符串或数组的 text 块）里内联的 Markdown 图片拆回图片，SVG 拆成源码文字，见 restoreAssistantInlineImages
+		parts = restoreAssistantInlineImages(parts, true)
 	}
 	for _, call := range message.ToolCalls {
 		if call.Type != "" && call.Type != "function" {
@@ -342,8 +359,10 @@ func historyFunctionArguments(arguments string) json.RawMessage {
 // aistudio.InteractionInlineImage），拆出的 part 按识别出的格式写标准 MIME（声明为 image/svg+xml、image/jpg 等而数据是 PNG、JPEG 的，
 // Playground 与 Build 会把声明的类型原样发给上游）。解码不出、SVG、声明为图片而数据不是这些格式的，以及落在围栏代码块或行内代码里的
 // （模型写给用户看的 Markdown 源码，规则按 CommonMark，见 markdownCodeRanges）留在原文本里照样发送：这段历史每轮都会回传，拆成上游不收的
-// 图片会让整段会话从此每轮失败，拆掉代码里的源码模型也看不到自己写过什么。一个 part 里能拆的与不能拆的各按各的处理；一处都不能拆时 ok 为 false
-func assistantImageParts(text string) ([]aistudio.Part, bool) {
+// 图片会让整段会话从此每轮失败，拆掉代码里的源码模型也看不到自己写过什么。一个 part 里能拆的与不能拆的各按各的处理；一处都不能拆时 ok 为 false。
+// svgText 为真时（只有 Gemini 原生与 OpenAI Chat 入口，见 svg_history.go）解出是 SVG 源码的（svgHistorySource，含大小上限）拆成一段
+// ```svg 源码文字 part（svgHistoryText），不再把整段 Base64 当文字发回；为假时 SVG 照旧留在原文本里
+func assistantImageParts(text string, svgText bool) ([]aistudio.Part, bool) {
 	matches := assistantImagePattern.FindAllStringSubmatchIndex(text, -1)
 	if len(matches) == 0 {
 		return nil, false
@@ -363,11 +382,13 @@ func assistantImageParts(text string) ([]aistudio.Part, bool) {
 		if err != nil {
 			continue
 		}
-		mimeType, ok := aistudio.InteractionInlineImageMIME(part)
-		if !ok {
+		if mimeType, ok := aistudio.InteractionInlineImageMIME(part); ok {
+			part.InlineData.MIME = mimeType
+		} else if source, ok := svgMarkdownSource(part, svgText); ok {
+			part = aistudio.Part{Text: svgHistoryText(source)}
+		} else {
 			continue
 		}
-		part.InlineData.MIME = mimeType
 		// 拆出的文本复制出来：子串会让整段原文（含已拆成图片的 base64）随这些 part 一直常驻
 		if match[0] > position {
 			parts = append(parts, aistudio.Part{Text: strings.Clone(text[position:match[0]])})
@@ -630,13 +651,14 @@ func markdownInlineCode(text string, from, to int) [][2]int {
 // 原生入口；Chat Completions 与 Messages 的图片本来就以这种 Markdown 写在正文里。原先 Gemini 原生与 Messages 把整段 Base64 当作文本发给上游，
 // 输入 token 暴涨、模型也看不到原图。只处理 assistant 轮（用户消息里的同样文本照原样发送），思考与语音元数据 part 不动，思考签名留在拆出的
 // 第一个 part 上；不能拆的保留原文本，不返回 400（Chat Completions 的字符串 content 原先对解码不出的 data URI 返回 400，这段历史每轮回传，
-// 整段会话从此每轮失败，现在同样按文本发送）
-func restoreAssistantInlineImages(parts []aistudio.Part) []aistudio.Part {
+// 整段会话从此每轮失败，现在同样按文本发送）。svgText 为真时 Markdown 里的 SVG 拆成源码文字（只有 Gemini 原生与 OpenAI Chat 入口传真，
+// Messages 传假、SVG 照旧留在文本里，见 assistantImageParts 与 svg_history.go）
+func restoreAssistantInlineImages(parts []aistudio.Part, svgText bool) []aistudio.Part {
 	var restored []aistudio.Part
 	for index, part := range parts {
 		var split []aistudio.Part
 		if part.Text != "" && !part.Thought && part.SpeechMetadata == nil && strings.Contains(part.Text, "data:image/") {
-			split, _ = assistantImageParts(part.Text)
+			split, _ = assistantImageParts(part.Text, svgText)
 		}
 		if split == nil {
 			if restored != nil {
@@ -1084,7 +1106,7 @@ func buildChatCompletion(id string, created int64, model string, result generati
 		"index":         0,
 		"message":       message,
 		"logprobs":      nil,
-		"finish_reason": openAIFinishReason(result.finishReason, result.promptBlocked, len(result.toolCalls) > 0),
+		"finish_reason": openAIFinishReason(result.finishReason, len(result.toolCalls) > 0),
 	}
 	if providerReason := result.finishProviderReason(); providerReason != "" {
 		choice["provider_finish_reason"] = providerReason
@@ -1207,7 +1229,7 @@ func (s *server) streamChatCompletion(
 	if len(result.citations) > 0 {
 		_ = writeChatChunk(w, id, created, request.Model, map[string]any{"annotations": openAICitations(result.citations)}, nil, request.StreamOptions.IncludeUsage)
 	}
-	finish := openAIFinishReason(result.finishReason, result.promptBlocked, len(result.toolCalls) > 0)
+	finish := openAIFinishReason(result.finishReason, len(result.toolCalls) > 0)
 	finalDelta := map[string]any{}
 	if providerReason := result.finishProviderReason(); providerReason != "" {
 		finalDelta["provider_finish_reason"] = providerReason
@@ -1254,14 +1276,14 @@ func writeChatChunk(w http.ResponseWriter, id string, created int64, model strin
 	return writeSSE(w, "", chunk)
 }
 
-func openAIFinishReason(reason string, promptBlocked, hasTools bool) string {
+func openAIFinishReason(reason string, hasTools bool) string {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "max_tokens", "max_output_tokens", "length", "continuation":
 		return "length"
 	case "stop_sequence":
 		return "stop"
 	default:
-		if finishFiltered(reason, promptBlocked) {
+		if finishFiltered(reason) {
 			return "content_filter"
 		}
 		if hasTools {

@@ -116,6 +116,12 @@ interface PermissionDeniedClearResponse {
   lifted?: number
 }
 
+// PlanLimitsClearResponse 为清除试用档记录的结果：cleared 为清除了记录或对应 403 登记的账户数，records 为清除的记录格数
+export interface PlanLimitsClearResponse {
+  cleared: number
+  records: number
+}
+
 export interface EventConnection {
   close: () => void
 }
@@ -367,6 +373,12 @@ export const api = {
   },
   clearPermissionDenied: (input: { account_ids?: string[]; all?: boolean }) =>
     requestJSON<PermissionDeniedClearResponse>('/api/accounts/permission-denied/clear', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  // clearPlanLimits 清除试用档记录（订阅不含此模型），连同对应的 403 登记：按账户（单个或批量）或全部；返回清除了记录的账户数与格数
+  clearPlanLimits: (input: { account_ids?: string[]; all?: boolean }) =>
+    requestJSON<PlanLimitsClearResponse>('/api/accounts/plan-limits/clear', {
       method: 'POST',
       body: JSON.stringify(input),
     }),

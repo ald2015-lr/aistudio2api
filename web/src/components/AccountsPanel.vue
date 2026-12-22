@@ -41,11 +41,38 @@ import type {
   PartitionWorkerCounters,
   ExtraPoolStatus,
   ProfileExport,
+  TrialPlanStatus,
   VaultProfile,
   WorkerCounters,
   WorkerState,
 } from '@/types'
 import { maskProxy, proxyHasAuth } from '@/proxy'
+import {
+  ACCOUNT_LEVEL_DENIED,
+  accountPlanClass,
+  accountTier,
+  classifyPermissionDenied,
+  clearPlanLimitsInChunks,
+  deleteSkippedText,
+  deniedAllStale,
+  deniedPlanOnly,
+  deniedProblem,
+  planClearTargets,
+  planDeniedAccounts,
+  planDeniedMessage,
+  planRecordIndex,
+  planRecordTag,
+  planTagTooltip,
+  planTrialTag,
+  tierFilterCounts,
+  tierFilterMatches,
+  tierFilterValues,
+  trialCounts,
+  type PermissionDeniedView,
+  type PlanClearProgress,
+  type PlanTier,
+  type TierFilter,
+} from '@/planClass'
 import { serverNow } from '@/serverClock'
 import { proxyPoolActive, proxyPoolFixedStatic, slotLabel } from '@/proxyPool'
 import {
@@ -64,6 +91,7 @@ import {
   openVaultView,
   profileByEmail,
   useAccountIndex,
+  useFamilyStatus,
   useVaultData,
   vaultData,
   vaultErrorText,
@@ -72,6 +100,14 @@ import {
   type FamilyFilter,
   type FamilyMembership,
 } from '@/vault'
+import {
+  attentionSummary,
+  categoryCounts,
+  expirySortKey,
+  familyRowCounts,
+  isExpiryCategory,
+  isFamilyCategory,
+} from '@/familyTier'
 import OnboardingPanel from './OnboardingPanel.vue'
 import StudioKeysPanel from './StudioKeysPanel.vue'
 import ProxyInput from './ProxyInput.vue'
@@ -79,7 +115,9 @@ import UiIcon from './UiIcon.vue'
 import UiPager from './UiPager.vue'
 import UiSelect from './UiSelect.vue'
 import FamilyBadge from './vault/FamilyBadge.vue'
+import FamilyExpiryBadge from './vault/FamilyExpiryBadge.vue'
 import FamilyFilterMenu from './vault/FamilyFilterMenu.vue'
+import FamilyTierTag from './vault/FamilyTierTag.vue'
 import SecretMenu from './vault/SecretMenu.vue'
 
 const props = defineProps<{
@@ -99,6 +137,9 @@ const props = defineProps<{
   cooldowns: Cooldown[]
   // authRecords 为状态接口的需要登录记录与后台浏览器复核（没有记录、旧版服务端时为 null）
   authRecords?: AuthRecordsStatus | null
+  // trialPlan 为状态接口的试用档计数（没有账户有试用档记录、旧版服务端时为 null）：这里只用它的 off（TRIAL_PLAN_MODE=off，分类照显示、
+  // 标“未生效”）；页头计数、权益筛选与权益标签都按账户列表的 plan_class 算，三处同一来源
+  trialPlan?: TrialPlanStatus | null
 }>()
 
 const emit = defineEmits<{
@@ -344,8 +385,7 @@ const PERMISSION_DENIED_STALE_MS = PERMISSION_DENIED_STALE_HOURS * 60 * 60 * 100
 // 服务端 forbiddenCooldown 认得的 403 冷却原因：单模型 403 冷却的前缀，多模型连续 403 自动暂停（含需要验证账号的整户暂停）的后缀
 const FORBIDDEN_MODEL_REASON_PREFIX = '无权限（模型）: '
 const FORBIDDEN_PAUSE_REASON_SUFFIX = '次返回 403 无权限，自动暂停'
-// 账户级的 403（需要验证账号）：与服务端 accountLevelPermissionDenied 相同
-const ACCOUNT_LEVEL_DENIED = /verify-account|must be verified/i
+// 账户级的 403（需要验证账号）ACCOUNT_LEVEL_DENIED 见 planClass.ts（与服务端 accountLevelPermissionDenied 相同）
 // 单个模型需要验证账号的冷却原因开头（服务端 ModelVerifyRequiredReason）：旧版服务的冷却列表不带 verify 字段时按它区分整户暂停
 const MODEL_VERIFY_REASON_PREFIX = '单个模型需要验证账号'
 // 需要验证账号的两个桶：account 为整户（整户暂停此刻生效，或登记里账户级 403 涉及 2 个及以上模型），model 为单个模型需要验证（其余）。
@@ -370,7 +410,6 @@ function cooldownVerifyKind(cooldown: Cooldown): VerifyBucket | undefined {
     return undefined
   return reason.startsWith(MODEL_VERIFY_REASON_PREFIX) ? 'model' : 'account'
 }
-const DAY_MS = 24 * 60 * 60 * 1000
 
 // minuteClock 为按分钟取整的当前时间：陈旧判断不需要秒级精度，“出问题”的统计不随每秒的倒计时重新计算
 const minuteClock = computed(() => Math.floor(clock.value / 60000) * 60000)
@@ -411,49 +450,26 @@ const forbiddenCooldownState = computed(() => {
   return { cooling, verifyPaused, verifyModelCooled }
 })
 
-// PermissionDeniedView 为一个 403 账户的分类：verify 为有账户级条目（需要验证账号），verifyModels 为这些账户级条目；fresh 与 stale
-// 为不是账户级的条目里不陈旧与陈旧的；staleDays 为陈旧条目里最近一次 403 距今的天数
-interface PermissionDeniedView {
-  verify: boolean
-  verifyModels: PermissionDeniedModel[]
-  fresh: PermissionDeniedModel[]
-  stale: PermissionDeniedModel[]
-  staleDays: number
-}
+// planRecords 为各账户有试用档记录的模型（账户列表的 plan_limits，归一的模型名）
+const planRecords = computed(() => planRecordIndex(props.accounts))
 
+// permissionDeniedViews 为每个 403 账户的分类（verify、fresh、stale、plan 与计入“出问题”原因的条目，见 planClass.ts 的
+// classifyPermissionDenied）：原文是“订阅不含此模型”、这个号在这个模型上有试用档记录的条目分到 plan，不计入“出问题”，也不按 72 小时判断陈旧
 const permissionDeniedViews = computed(() => {
   const now = minuteClock.value
   const { cooling } = forbiddenCooldownState.value
-  const views = new Map<string, PermissionDeniedView>()
+  const views = new Map<string, PermissionDeniedView<PermissionDeniedModel>>()
   for (const account of permissionDenied.value) {
-    const view: PermissionDeniedView = {
-      verify: false,
-      verifyModels: [],
-      fresh: [],
-      stale: [],
-      staleDays: 0,
-    }
-    let staleLatest = 0
-    for (const model of account.models) {
-      if (ACCOUNT_LEVEL_DENIED.test(model.message ?? '')) {
-        view.verify = true
-        view.verifyModels.push(model)
-        continue
-      }
-      const last = Date.parse(model.last_at)
-      if (
-        !cooling.has(account.id) &&
-        Number.isFinite(last) &&
-        now - last > PERMISSION_DENIED_STALE_MS
-      ) {
-        view.stale.push(model)
-        staleLatest = Math.max(staleLatest, last)
-      } else {
-        view.fresh.push(model)
-      }
-    }
-    if (staleLatest > 0) view.staleDays = Math.floor((now - staleLatest) / DAY_MS)
-    views.set(account.id, view)
+    views.set(
+      account.id,
+      classifyPermissionDenied(
+        account.models,
+        planRecords.value.get(account.id),
+        cooling.has(account.id),
+        now,
+        PERMISSION_DENIED_STALE_MS,
+      ),
+    )
   }
   return views
 })
@@ -461,11 +477,9 @@ const permissionDeniedViews = computed(() => {
 // permissionDeniedStaleView 返回账户的分类；账户的 403 记录全部陈旧（没有账户级条目、不陈旧的条目为 0）时才返回，其余为 undefined
 function permissionDeniedStaleView(
   account: PermissionDeniedAccount,
-): PermissionDeniedView | undefined {
+): PermissionDeniedView<PermissionDeniedModel> | undefined {
   const view = permissionDeniedViews.value.get(account.id)
-  return view !== undefined && !view.verify && view.fresh.length === 0 && view.stale.length > 0
-    ? view
-    : undefined
+  return view !== undefined && deniedAllStale(view) ? view : undefined
 }
 
 // verifyHiddenIDs 为不在“403 无权限账户”卡片里列出的账户：登记里有账户级条目（需要验证账号）的，以及需要验证账号整户暂停仍生效的，
@@ -496,6 +510,16 @@ const permissionDeniedListed = computed(() =>
 
 const permissionDeniedStaleCount = computed(
   () => permissionDeniedListed.value.filter((account) => permissionDeniedStaleView(account)).length,
+)
+
+// permissionDeniedPlanOnly 判断账户的 403 记录只有“订阅不含此模型”且有试用档记录的条目（试用档，其余模型照常能用）：不计入“出问题”，
+// 一键删除也不删它（同陈旧的账户）
+function permissionDeniedPlanOnly(account: PermissionDeniedAccount): boolean {
+  const view = permissionDeniedViews.value.get(account.id)
+  return view !== undefined && deniedPlanOnly(view)
+}
+const permissionDeniedPlanOnlyCount = computed(
+  () => permissionDeniedListed.value.filter(permissionDeniedPlanOnly).length,
 )
 
 // formatShortTime 把时间写成本机时区的“MM-DD HH:MM”（与表格“最近一次”同一时区）
@@ -539,15 +563,27 @@ function latestRequestText(account: PermissionDeniedAccount): string {
   return account.models.length > 1 ? `${model.model}：${text}` : text
 }
 
-// permissionDeniedModels 把账户的 403 模型格式化为"模型（通道）"，按最近一次从新到旧
+// permissionDeniedModels 把账户的 403 模型格式化为"模型（通道）"，按最近一次从新到旧；原文是“订阅不含此模型”的条目后面标出来
 function permissionDeniedModels(account: PermissionDeniedAccount): string {
   return account.models
     .map((model) => {
       const channels = model.channels.map((channel) => t(channelLabelKey(channel))).join('/')
-      return channels === '' ? model.model : `${model.model} (${channels})`
+      const text = channels === '' ? model.model : `${model.model} (${channels})`
+      return planDeniedMessage(model.message) ? `${text} · ${t('accounts.planDeniedTag')}` : text
     })
     .join(', ')
 }
+
+// permissionDeniedPlan 判断 403 列表的这一行有“订阅不含此模型”的条目（标签与“清除试用档记录”按钮）
+function permissionDeniedPlan(account: PermissionDeniedAccount): boolean {
+  return account.models.some((model) => planDeniedMessage(model.message))
+}
+
+// permissionDeniedHasPlan 表示卡片列出的行里有“订阅不含此模型”的条目：标题旁的提示换一句（重新上传认证文件只清 403 登记、不清试用档记录，
+// 对这类行不是办法），没有时同原来
+const permissionDeniedHasPlan = computed(() =>
+  permissionDeniedListed.value.some(permissionDeniedPlan),
+)
 
 // permissionDeniedDetail 为模型一栏的悬停提示：每个模型的最近时间、次数、是否陈旧、上游原文与最近一次请求
 function permissionDeniedDetail(account: PermissionDeniedAccount): string {
@@ -692,9 +728,12 @@ async function clearPermissionDenied(): Promise<void> {
   const confirmed = permissionDeniedListed.value.map((account) => account.id)
   if (confirmed.length === 0 || clearBusy()) return
   const verify = verifyRequiredAccounts.value.length + verifyModelAccounts.value.length
+  // 有“订阅不含此模型”条目的账户：服务端清 403 登记时连同对应的试用档记录一起清（被挡的模型重新派给它们），确认框写明
+  const plan = planDeniedAccounts(confirmed, permissionDeniedViews.value)
   const text =
     tf('accounts.permissionDeniedClearConfirm', { count: confirmed.length }) +
-    (verify > 0 ? tf('accounts.permissionDeniedClearKeepVerify', { count: verify }) : '')
+    (verify > 0 ? tf('accounts.permissionDeniedClearKeepVerify', { count: verify }) : '') +
+    (plan > 0 ? tf('accounts.permissionDeniedClearPlan', { count: plan }) : '')
   if (!(await confirmAction(text, t('accounts.permissionDeniedClear')))) return
   if (clearBusy()) return
   permissionDeniedClearing.value = true
@@ -763,7 +802,8 @@ async function clearPermissionDeniedAccount(account: PermissionDeniedAccount): P
 }
 
 // clearVerifyModelAccount 清除“403 单个模型需要验证”块里一个账户的 403 记录并解除它这个模型的暂停（服务端按清除 403 记录解除需要验证账号的
-// 两种暂停）：该模型重新参与调度，没在官网验证的下一次请求会再返回 403 并重新暂停。成功后刷新列表与账户状态
+// 两种暂停）：该模型重新参与调度，没在官网验证的下一次请求会再返回 403 并重新暂停。“订阅不含此模型”的条目连同试用档记录一起清（行说明
+// verifyModelClearRowHelp 写明）。成功后刷新列表与账户状态
 async function clearVerifyModelAccount(row: { id: string; label: string }): Promise<void> {
   if (clearBusy()) return
   permissionDeniedRowClearing.value = row.id
@@ -797,9 +837,12 @@ function liftedNotice(result: { lifted?: number }): string {
 async function liftVerifyRequired(): Promise<void> {
   const targets = verifyRequiredAccounts.value.map((account) => account.id)
   if (targets.length === 0 || clearBusy()) return
+  // 另有“订阅不含此模型”条目的账户：清除接口清 403 登记时连同对应的试用档记录一起清（与卡片的“清除记录”相同），确认框写明
+  const plan = planDeniedAccounts(targets, permissionDeniedViews.value)
   if (
     !(await confirmAction(
-      tf('accounts.verifyRequiredLiftConfirm', { count: targets.length }),
+      tf('accounts.verifyRequiredLiftConfirm', { count: targets.length }) +
+        (plan > 0 ? tf('accounts.verifyRequiredLiftPlan', { count: plan }) : ''),
       t('accounts.verifyRequiredLift'),
     ))
   )
@@ -1439,9 +1482,7 @@ const problemKindOptions: { value: ProblemKind; label: TranslationKey }[] = [
   { value: 'model_forbidden', label: 'accounts.problemKindModelForbidden' },
 ]
 type WorkerFilter = 'all' | WorkerState
-// AccountTier 为筛选与显示用的权益：unknown 表示权益尚未从官网读取
-type AccountTier = 'Ultra' | 'Pro' | 'Plus' | 'Free' | 'unknown'
-type TierFilter = 'all' | AccountTier
+// 权益筛选（TierFilter）与权益（accountTier）见 planClass.ts：Pro、Ultra 各拆成付费（已实测）、试用档、未确认，每项带计数
 type SortKey = 'default' | 'state' | 'label' | 'models' | 'worker'
 
 // proxy_paused（IP 池固定分配下固定端口暂停使用）只在有这样的账户或正在按它筛选时显示，见 visibleFilterStates
@@ -1488,14 +1529,33 @@ const basePoolFilterOptions: { value: PoolFilter; label: TranslationKey }[] = [
   { value: 'pro', label: 'accounts.poolFilterPro' },
   { value: 'ultra', label: 'accounts.poolFilterUltra' },
 ]
-const tierFilterOptions: { value: TierFilter; label: TranslationKey }[] = [
-  { value: 'all', label: 'accounts.tierFilterAll' },
-  { value: 'Ultra', label: 'accounts.tierFilterUltra' },
-  { value: 'Pro', label: 'accounts.tierFilterPro' },
-  { value: 'Plus', label: 'accounts.tierFilterPlus' },
-  { value: 'Free', label: 'accounts.tierFilterFree' },
-  { value: 'unknown', label: 'accounts.tierFilterUnknown' },
-]
+// tierFilterLabelKeys 为权益筛选里不分类的选项；Pro、Ultra 的三类按 tierFilterLabel 拼出“权益：Pro · 试用档”
+const tierFilterLabelKeys: Record<
+  'all' | 'Ultra' | 'Pro' | 'Plus' | 'Free' | 'unknown',
+  TranslationKey
+> = {
+  all: 'accounts.tierFilterAll',
+  Ultra: 'accounts.tierFilterUltra',
+  Pro: 'accounts.tierFilterPro',
+  Plus: 'accounts.tierFilterPlus',
+  Free: 'accounts.tierFilterFree',
+  unknown: 'accounts.tierFilterUnknown',
+}
+const planClassKeys = {
+  paid: 'accounts.planClassPaid',
+  trial: 'accounts.planClassTrial',
+  unconfirmed: 'accounts.planClassUnconfirmed',
+} as const satisfies Record<string, TranslationKey>
+
+// tierFilterLabel 为权益筛选选项的文字（不含计数）
+function tierFilterLabel(value: TierFilter): string {
+  const [tier, plan] = value.split(':') as [
+    keyof typeof tierFilterLabelKeys,
+    keyof typeof planClassKeys | undefined,
+  ]
+  if (plan === undefined) return t(tierFilterLabelKeys[tier])
+  return tf('accounts.tierFilterPlan', { tier, plan: t(planClassKeys[plan]) })
+}
 const workerOrder: Record<WorkerState, number> = { warm: 0, starting: 1, none: 2 }
 const workerLabelKeys: Record<WorkerState, TranslationKey> = {
   warm: 'accounts.workerWarm',
@@ -1511,16 +1571,6 @@ const workerDotClass: Record<WorkerState, string> = {
   warm: 'bg-green-500',
   starting: 'bg-cyan-400 animate-pulse',
   none: 'bg-gray-700',
-}
-
-// accountTier 返回账户的真实权益，不随号池变化：开启 ULTRA_INCLUDE_PRO 后 Pro 账户属于 Ultra 号池，仍显示为 Pro，
-// 也仍能用“权益：Pro”筛出来。权益尚未读取时为 unknown（服务端暂按 Free 显示，计入普通号池）；
-// 已经属于 Ultra 号池的账户不按 unknown 显示，这样有权益但还没有目录指纹的已入池账户仍显示它的权益
-function accountTier(account: Account): AccountTier {
-  if (account.benefit_tier_known === false && account.pool !== 'ultra' && account.pool !== 'pro')
-    return 'unknown'
-  const tier = account.benefit_tier
-  return tier === 'Ultra' || tier === 'Pro' || tier === 'Plus' ? tier : 'Free'
 }
 
 // inUltraPool 判断账户是否属于 Ultra 号池（成员关系，不是权益）：经 /ultra 前缀的请求只用这些账户，
@@ -1727,20 +1777,20 @@ const visibleFilterStates = computed(() =>
   ),
 )
 
-// tierCounts 按真实权益统计账户数，供权益筛选显示数量；ultraPoolCount 与 ultraReady 按号池成员关系统计
-// Ultra 号池的账户数与其中就绪的账户数，开启 ULTRA_INCLUDE_PRO 时含 Pro 账户
-const tierCounts = computed(() => {
-  const counts: Record<TierFilter, number> = {
-    all: props.accounts.length,
-    Ultra: 0,
-    Pro: 0,
-    Plus: 0,
-    Free: 0,
-    unknown: 0,
-  }
-  for (const account of props.accounts) counts[accountTier(account)] += 1
-  return counts
-})
+// tierCounts 按真实权益与试用档分类统计账户数，供权益筛选显示数量（见 planClass.ts）；planTrialCounts 为页头的“Pro 试用档 N · Ultra 试用档 M”，
+// 直接取它的两项，与权益列的“试用档”标签同一个判断。ultraPoolCount 与 ultraReady 按号池成员关系统计 Ultra 号池的账户数与其中就绪的
+// 账户数，开启 ULTRA_INCLUDE_PRO 时含 Pro 账户
+const tierCounts = computed(() => tierFilterCounts(props.accounts))
+const planTrialCounts = computed(() => trialCounts(tierCounts.value))
+// tierFilterShown 为权益筛选里列出的选项：Pro、Ultra 的三类只在有这个权益的账户或正在按它筛选时列出
+const tierFilterShown = computed(() =>
+  tierFilterValues.filter((value) => {
+    const tier = value.split(':')[0] as 'Pro' | 'Ultra'
+    return !value.includes(':') || tierCounts.value[tier] > 0 || tierFilter.value === value
+  }),
+)
+// planInactive 为 TRIAL_PLAN_MODE=off：分类照显示，标“未生效”
+const planInactive = computed(() => props.trialPlan?.off === true)
 const ultraPoolCount = computed(() => props.accounts.filter(inUltraPool).length)
 // poolCounts 按号池成员关系统计账户数，供号池筛选显示数量；proPoolCount 与 proReady 为 Pro 号池的账户数与其中就绪的账户数
 const poolCounts = computed(() => {
@@ -1791,12 +1841,13 @@ const tableMinWidth = computed(
 const proReady = computed(
   () => props.accounts.filter((account) => inProPool(account) && account.state === 'ready').length,
 )
-// poolTagShown 表示有账户要在权益旁另加 Ultra 号池标记（权益不是 Ultra 却属于 Ultra 号池）。原来的权益列放不下
+// poolTagShown 表示有账户要在权益旁另加 Ultra 号池标记（权益不是 Ultra 却属于 Ultra 号池）、“可补充”、“试用档”或“试用档记录”标签。原来的权益列放不下
 // “权益 + 标记”，只在这时加宽权益列并同样加大表格最小宽度，账户列不被挤窄；开关关闭时表格布局与原来一致
 const poolTagShown = computed(
   () =>
     props.accounts.some((account) => inUltraPool(account) && accountTier(account) !== 'Ultra') ||
-    extraMemberShown.value,
+    extraMemberShown.value ||
+    props.accounts.some((account) => planTrialTag(account) || planRecordTag(account)),
 )
 const ultraReady = computed(
   () =>
@@ -1843,8 +1894,9 @@ const problemInfo = computed(() => {
   for (const account of permissionDenied.value) {
     if (problemExcluded.has(account.id)) continue
     const view = permissionDeniedViews.value.get(account.id)
-    if (view === undefined || (!view.verify && view.fresh.length === 0)) continue
-    const counted = view.verify ? account.models : view.fresh
+    if (view === undefined || !deniedProblem(view)) continue
+    // 计入的条目不含“订阅不含此模型”且有试用档记录的（view.plan），有账户级条目时同样不含
+    const counted = view.counted
     const messages = [
       ...new Set(
         counted
@@ -2098,6 +2150,95 @@ async function viewParked(): Promise<void> {
   accountListAnchor.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
 }
 
+// viewTrialPlan 在账户列表里查看 Pro 或 Ultra 的试用档账户（页头“Pro 试用档 N · Ultra 试用档 M”的点击）：权益筛选切到“试用档”，
+// 清空搜索与其他筛选（同 viewVerifyRequired），滚动到账户列表
+async function viewTrialPlan(tier: PlanTier): Promise<void> {
+  stateFilter.value = 'all'
+  query.value = ''
+  workerFilter.value = 'all'
+  tierFilter.value = `${tier}:trial`
+  poolFilter.value = 'all'
+  familyFilter.value = 'all'
+  vaultFilter.value = 'all'
+  await nextTick()
+  accountListAnchor.value?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+// ---------- 试用档（订阅不含此模型，见 planClass.ts）的权益标签与清除 ----------
+
+// planChannelSuffix 为模型名后面的通道：Build 写“（Build）”，Playground 不写（大多数记录在 Playground）
+function planChannelSuffix(channel: string | undefined): string {
+  return channel === 'build' ? ` (${t(channelLabelKey('build'))})` : ''
+}
+
+// formatMonthDay 与 formatHourMinute 把毫秒时刻写成本机时区的“MM-DD”与“HH:MM”
+function formatMonthDay(time: number): string {
+  const date = new Date(time)
+  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+function formatHourMinute(time: number): string {
+  const date = new Date(time)
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
+
+// planTip 为权益列“试用档”（橙色）与“试用档记录”（灰色）标签的悬停说明（见 planClass.ts 的 planTagTooltip）：怎么认出来的、哪些模型不派
+// （1 小时暂挡的写“暂挡到 HH:MM”）、哪天自动复查；TRIAL_PLAN_MODE=off 时写“未生效”，只列有记录的格
+function planTip(account: Account): string {
+  return planTagTooltip(account, clock.value, planInactive.value, {
+    t,
+    tf,
+    shortTime: formatShortTime,
+    hourMinute: formatHourMinute,
+    monthDay: formatMonthDay,
+    channel: planChannelSuffix,
+  })
+}
+
+// planPaidTooltip 为付费（已实测）账户权益的悬停说明：在哪个模型上、什么时候成功过；其余账户为空（不显示）
+function planPaidTooltip(account: Account): string {
+  const evidence = account.plan_evidence
+  if (accountPlanClass(account) !== 'paid' || evidence?.basis !== 'succeeded') return ''
+  return tf('accounts.planEvidenceSucceeded', {
+    model: evidence.model,
+    channel: planChannelSuffix(evidence.channel),
+    time: formatShortTime(evidence.at),
+  })
+}
+
+// PLAN_CLEAR_CHUNK 为批量清除试用档记录时每次请求提交的账户数（与清除 403 记录相同）
+const PLAN_CLEAR_CHUNK = 500
+// planClearing 为正在清除试用档记录的对象：单个账户为它的 ID，批量为“*”；同一时间只做一件
+const planClearing = ref('')
+
+// hasPlanLimits 判断账户有试用档记录（账户行显示“清除试用档记录”）
+function hasPlanLimits(account: Account): boolean {
+  return (account.plan_limits ?? []).length > 0
+}
+
+// clearPlanLimitsOf 清除一个账户的试用档记录（账户行与上方 403 列表每行的“清除试用档记录”），服务端连同对应的 403 登记一起删；成功后刷新
+// 账户与 403 列表
+async function clearPlanLimitsOf(account: { id: string; label: string }): Promise<void> {
+  if (planClearing.value !== '') return
+  planClearing.value = account.id
+  try {
+    const result = await trackPendingWrite(api.clearPlanLimits({ account_ids: [account.id] }))
+    permissionDeniedVersion += 1
+    emit(
+      'notice',
+      result.cleared > 0
+        ? tf('accounts.planCleared', { label: account.label, records: result.records })
+        : tf('accounts.planClearMissing', { label: account.label }),
+      'success',
+    )
+    emit('refresh')
+    void loadPermissionDenied()
+  } catch (error) {
+    actionError(error)
+  } finally {
+    planClearing.value = ''
+  }
+}
+
 // ---------- 账号资料与家庭组（只用于查看、复制与分类显示，不参与调度） ----------
 // 账户按规范化邮箱（label 去首尾空白转小写）关联资料与家庭组；一个邮箱可能对应多个账户行。每行要用的装饰预先算进 Map，
 // 模板与筛选里只做 O(1) 查找。资料或家庭组文件出错（或拉取失败）时与它有关的徽标、钥匙与计数都不显示，筛选栏给出入口
@@ -2137,22 +2278,28 @@ function decor(account: Account): AccountDecoration | undefined {
   return decorations.value.get(account.id)
 }
 
+// familyStatus 为各家庭组的权益分类（判断在 familyTier.ts）：账户列表还不知道（载入中，或载入失败且一个账户都没有，与 missingProfiles
+// 同口径）或家庭组文件出错时为空，分组标题、徽标与下拉都不显示分类
+const familyStatus = useFamilyStatus(
+  () => accountIndex.value.byEmail,
+  () =>
+    !props.loading && !(props.error !== '' && props.accounts.length === 0) && !familiesFailed.value,
+)
+
 // familyCounts、vaultCounts 为两个下拉的计数（与权益、号池下拉同口径：对全部账户计，不受其他筛选影响）
-const familyCounts = computed(() => {
-  const result = { all: props.accounts.length, in: 0, primary: 0, member: 0, none: 0 }
-  const groups = new Map<string, number>()
-  for (const account of props.accounts) {
-    const membership = decorations.value.get(account.id)?.membership
-    if (membership === undefined) {
-      result.none += 1
-      continue
-    }
-    result.in += 1
-    result[membership.role] += 1
-    groups.set(membership.group.id, (groups.get(membership.group.id) ?? 0) + 1)
-  }
-  return { result, groups }
-})
+const familyCounts = computed(() =>
+  familyRowCounts(props.accounts.map((account) => decorations.value.get(account.id)?.membership)),
+)
+// familyCategoryCounts 为家庭组下拉“按权益”“按到期”小块的“组数 · 账户行数”（账户行数与上面 6 项同口径）
+const familyCategoryCounts = computed(() =>
+  categoryCounts(
+    familiesBySeq.value.map((group) => group.id),
+    familyCounts.value.groups,
+    familyStatus.value,
+  ),
+)
+// familyAttention 为筛选栏“家庭组：N 组要处理 ›”按钮（红 + 黄；有红色时按钮为红）
+const familyAttention = computed(() => attentionSummary(familyStatus.value))
 const vaultCounts = computed(() => {
   const result: Record<VaultFilter, number> = { all: props.accounts.length, has: 0, none: 0, totp: 0 }
   for (const account of props.accounts) {
@@ -2209,12 +2356,14 @@ const missingProfiles = computed(() => {
   return count
 })
 
-// groupedMode 为按家庭组排列（按家庭组显示、仅家庭组账户、按组选择）：组按创建顺序，组内主邮箱在前，组之间插分组标题行
+// groupedMode 为按家庭组排列（按家庭组显示、仅家庭组账户、按组选择、按权益、按到期）：组按创建顺序（按到期筛选时按到期日），
+// 组内主邮箱在前，组之间插分组标题行
 const groupedMode = computed(
   () =>
     familyFilter.value === 'grouped' ||
     familyFilter.value === 'in' ||
-    familyFilterGroup(familyFilter.value) !== '',
+    familyFilterGroup(familyFilter.value) !== '' ||
+    isFamilyCategory(familyFilter.value),
 )
 
 const filterResult = computed(() => {
@@ -2231,13 +2380,14 @@ const filterResult = computed(() => {
       if (problemKind.value !== 'all' && !kinds.has(problemKind.value)) return false
     } else if (stateFilter.value !== 'all' && account.state !== stateFilter.value) return false
     if (workerFilter.value !== 'all' && workerState(account) !== workerFilter.value) return false
-    if (tierFilter.value !== 'all' && accountTier(account) !== tierFilter.value) return false
+    if (!tierFilterMatches(tierFilter.value, account)) return false
     if (poolFilter.value === 'extra') {
       if (!inExtraPool(account)) return false
     } else if (poolFilter.value !== 'all' && (account.pool ?? 'normal') !== poolFilter.value)
       return false
     const decoration = decorations.value.get(account.id)
-    if (!familyFilterMatches(familyFilter.value, decoration?.membership)) return false
+    if (!familyFilterMatches(familyFilter.value, decoration?.membership, familyStatus.value))
+      return false
     if (vaultFilter.value === 'has' && decoration?.profile === undefined) return false
     if (vaultFilter.value === 'none' && decoration?.profile !== undefined) return false
     if (vaultFilter.value === 'totp' && decoration?.profile?.has_totp !== true) return false
@@ -2281,14 +2431,18 @@ const filterResult = computed(() => {
   }
   if (groupedMode.value) {
     // 组按创建顺序；默认排序时组内按主邮箱、成员的录入顺序（同一邮箱的多个账户行相邻），其他排序时主邮箱在前、成员按所选排序；
-    // 非家庭组账户（只在“按家庭组显示”里出现）按所选排序排在最后
+    // 非家庭组账户（只在“按家庭组显示”里出现）按所选排序排在最后。按到期筛选（要处理、付费未填日期）时组按到期日排（没填的在后），
+    // seq 必须是第二键：同一天到期的两组否则会交错，displayRows 遇到组变化就插标题行，同一组会出现多个标题
     const order = new Map(list.map((account, index) => [account.id, index]))
     const byPosition = sortKey.value === 'default'
-    const rank = (account: Account): [number, number, number, number] => {
+    const byExpiry = isExpiryCategory(familyFilter.value)
+    const rank = (account: Account): [number, number, number, number, number] => {
       const membership = decorations.value.get(account.id)?.membership
       const index = order.get(account.id) ?? 0
-      if (membership === undefined) return [Number.MAX_SAFE_INTEGER, 0, 0, index]
+      if (membership === undefined)
+        return [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, 0, 0, index]
       return [
+        byExpiry ? expirySortKey(membership.group.expires_on) : 0,
         membership.group.seq,
         membership.role === 'primary' ? 0 : 1,
         byPosition ? membership.position : 0,
@@ -2298,7 +2452,7 @@ const filterResult = computed(() => {
     list.sort((left, right) => {
       const a = rank(left)
       const b = rank(right)
-      return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3]
+      return a[0] - b[0] || a[1] - b[1] || a[2] - b[2] || a[3] - b[3] || a[4] - b[4]
     })
   }
   return { list, viaFamily }
@@ -2481,6 +2635,55 @@ async function copySelectedProfiles(): Promise<void> {
 const selectedAccounts = computed(() =>
   props.accounts.filter((account) => selected.value.has(account.id)),
 )
+// planClearSelected 为选中账户里有试用档记录的（选择工具条的“清除试用档记录”）
+const planClearSelected = computed(() => planClearTargets(selectedAccounts.value))
+
+// clearSelectedPlanLimits 清除选中账户的试用档记录（确认后按 PLAN_CLEAR_CHUNK 分批），连同对应的 403 登记
+async function clearSelectedPlanLimits(): Promise<void> {
+  const targets = planClearSelected.value
+  if (targets.length === 0 || planClearing.value !== '') return
+  if (
+    !(await confirmAction(
+      tf('accounts.planClearConfirm', { count: targets.length }),
+      t('accounts.planClear'),
+    ))
+  )
+    return
+  if (planClearing.value !== '') return
+  planClearing.value = '*'
+  const progress: PlanClearProgress = { requests: 0, accounts: 0, records: 0 }
+  try {
+    await clearPlanLimitsInChunks(
+      targets.map((account) => account.id),
+      PLAN_CLEAR_CHUNK,
+      (ids) => trackPendingWrite(api.clearPlanLimits({ account_ids: ids })),
+      progress,
+    )
+    emit(
+      'notice',
+      tf('accounts.planClearedBulk', { accounts: progress.accounts, records: progress.records }),
+      'success',
+    )
+  } catch (error) {
+    // 已有成功的批次时写明已清除多少（同 403 记录的分批清除，见 clearFailed），否则同其他写操作
+    if (progress.requests === 0) actionError(error)
+    else
+      emit(
+        'notice',
+        tf('accounts.planClearPartial', {
+          accounts: progress.accounts,
+          records: progress.records,
+          error: messageOf(error),
+        }),
+        'error',
+      )
+  } finally {
+    planClearing.value = ''
+    permissionDeniedVersion += 1
+    emit('refresh')
+    void loadPermissionDenied()
+  }
+}
 const pageAllSelected = computed(
   () =>
     pageItems.value.length > 0 &&
@@ -2732,30 +2935,37 @@ async function deleteOrgDisabled(): Promise<void> {
 async function deleteListed(kind: ListedKind): Promise<void> {
   const deleting = kind === 'permissionDenied' ? permissionDeniedDeleting : orgDisabledDeleting
   const listed = listedAccounts(kind)
+  // 只有“订阅不含此模型”（有试用档记录）的账户同陈旧的一样不删除：它们是试用档，其余模型照常能用
+  const planSkipped = kind === 'permissionDenied' ? permissionDeniedPlanOnlyCount.value : 0
   const confirmed = (
     kind === 'permissionDenied'
-      ? permissionDeniedListed.value.filter((account) => !permissionDeniedStaleView(account))
+      ? permissionDeniedListed.value.filter(
+          (account) => !permissionDeniedStaleView(account) && !permissionDeniedPlanOnly(account),
+        )
       : listed
   ).map(({ id, label }) => ({ id, label }))
-  const staleSkipped = listed.length - confirmed.length
+  const staleSkipped = listed.length - confirmed.length - planSkipped
+  // planKept 接在确认框的整句之后（“另有 N 个……”）；没有可删账户时与结果里另用整句与后缀（见 deleteSkippedText、DeletePlanKeptSuffix）
+  const planKept =
+    planSkipped > 0 ? tf('accounts.permissionDeniedDeletePlanKept', { count: planSkipped }) : ''
   if (busy.value || permissionDeniedDeleting.value || orgDisabledDeleting.value) return
   if (confirmed.length === 0) {
-    if (staleSkipped > 0) {
-      emit(
-        'notice',
-        tf('accounts.permissionDeniedDeleteAllStale', { count: staleSkipped }),
-        'success',
-      )
-    }
+    const skipped = deleteSkippedText(staleSkipped, planSkipped, { t, tf })
+    if (skipped !== '') emit('notice', skipped, 'success')
     return
   }
   const confirmText =
-    staleSkipped > 0
+    (staleSkipped > 0
       ? tf('accounts.permissionDeniedDeleteConfirmFresh', {
           count: confirmed.length,
           stale: staleSkipped,
         })
-      : tf('accounts.permissionDeniedDeleteConfirm', { count: confirmed.length })
+      : tf(
+          planSkipped > 0
+            ? 'accounts.permissionDeniedDeleteConfirmKept'
+            : 'accounts.permissionDeniedDeleteConfirm',
+          { count: confirmed.length },
+        )) + planKept
   if (!(await confirmAction(confirmText, t('accounts.permissionDeniedDelete')))) return
   if (busy.value || permissionDeniedDeleting.value || orgDisabledDeleting.value) return
   deleting.value = true
@@ -2846,6 +3056,9 @@ async function deleteListed(kind: ListedKind): Promise<void> {
   }
   if (staleSkipped > 0) {
     message += tf('accounts.permissionDeniedDeleteStaleKept', { count: staleSkipped })
+  }
+  if (planSkipped > 0) {
+    message += tf('accounts.permissionDeniedDeletePlanKeptSuffix', { count: planSkipped })
   }
   emit('notice', message, failures.length === 0 && totals.remaining === 0 ? 'success' : 'error')
 }
@@ -3040,6 +3253,41 @@ function closeBulkPanel(): void {
                 : tf('accounts.extraCountOff', { workers: extraPool.workers.occupied })
             }}
           </span>
+          <!-- 试用档：Pro、Ultra 的试用档账户数（与权益筛选、权益列的“试用档”标签同一份分类），点击即筛选；都为 0 时不显示 -->
+          <span
+            v-if="planTrialCounts.pro + planTrialCounts.ultra > 0"
+            v-tooltip="
+              planInactive
+                ? t('accounts.planInactive') +
+                  t('common.clauseSep') +
+                  t('accounts.planTrialCountHelpOff')
+                : t('accounts.planTrialCountHelp')
+            "
+            class="inline-flex items-baseline gap-1 font-mono text-xs text-orange-300"
+            tabindex="0"
+            data-testid="accounts-trial-count"
+          >
+            <button
+              type="button"
+              class="hover:underline"
+              data-testid="accounts-trial-count-pro"
+              @click="viewTrialPlan('Pro')"
+            >
+              {{ tf('accounts.planTrialCountPro', { count: planTrialCounts.pro }) }}
+            </button>
+            <span class="text-gray-500">·</span>
+            <button
+              type="button"
+              class="hover:underline"
+              data-testid="accounts-trial-count-ultra"
+              @click="viewTrialPlan('Ultra')"
+            >
+              {{ tf('accounts.planTrialCountUltra', { count: planTrialCounts.ultra }) }}
+            </button>
+            <span v-if="planInactive" class="text-gray-500"
+              >({{ t('accounts.planInactiveShort') }})</span
+            >
+          </span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <button
@@ -3094,7 +3342,13 @@ function closeBulkPanel(): void {
             >
               {{ t('accounts.permissionDeniedTitle') }}
             </span>
-            <span class="text-gray-300">{{ t('accounts.permissionDeniedHint') }}</span>
+            <span class="text-gray-300">{{
+              t(
+                permissionDeniedHasPlan
+                  ? 'accounts.permissionDeniedHintPlan'
+                  : 'accounts.permissionDeniedHint',
+              )
+            }}</span>
             <span class="font-mono text-red-300">
               {{ tf('accounts.permissionDeniedCount', { count: permissionDeniedListed.length }) }}
             </span>
@@ -3132,7 +3386,8 @@ function closeBulkPanel(): void {
             <button
               v-tooltip="
                 t('accounts.permissionDeniedDeleteHelp') +
-                t('accounts.permissionDeniedDeleteStaleHelp')
+                t('accounts.permissionDeniedDeleteStaleHelp') +
+                t('accounts.permissionDeniedDeletePlanHelp')
               "
               class="btn btn-sm btn-danger"
               type="button"
@@ -3140,7 +3395,8 @@ function closeBulkPanel(): void {
                 busy ||
                 permissionDeniedDeleting ||
                 clearBusy() ||
-                permissionDeniedListed.length === permissionDeniedStaleCount
+                permissionDeniedListed.length ===
+                  permissionDeniedStaleCount + permissionDeniedPlanOnlyCount
               "
               :aria-busy="permissionDeniedDeleting"
               @click="deletePermissionDenied"
@@ -3179,8 +3435,30 @@ function closeBulkPanel(): void {
               >
                 <td class="py-1 pr-3 font-mono text-gray-200">{{ account.label }}</td>
                 <td class="max-w-md py-1 pr-3">
-                  <div class="cell-truncate text-gray-300" :title="permissionDeniedDetail(account)">
-                    {{ permissionDeniedModels(account) }}
+                  <div class="flex min-w-0 items-center gap-1">
+                    <span
+                      v-if="permissionDeniedPlan(account)"
+                      v-tooltip="
+                        tf(
+                          planInactive
+                            ? 'accounts.planDeniedTagHelpOff'
+                            : 'accounts.planDeniedTagHelp',
+                          {
+                            hours: PERMISSION_DENIED_STALE_HOURS,
+                          },
+                        )
+                      "
+                      class="shrink-0 rounded bg-orange-500/15 px-1 text-orange-300"
+                      tabindex="0"
+                      data-testid="permission-denied-plan-tag"
+                      >{{ t('accounts.planDeniedTag') }}</span
+                    >
+                    <div
+                      class="cell-truncate text-gray-300"
+                      :title="permissionDeniedDetail(account)"
+                    >
+                      {{ permissionDeniedModels(account) }}
+                    </div>
                   </div>
                   <div
                     v-if="latestRequestText(account) !== ''"
@@ -3210,7 +3488,19 @@ function closeBulkPanel(): void {
                   </span>
                 </td>
                 <td class="py-1 text-right font-mono text-red-300">{{ account.count }}</td>
-                <td class="py-1 pl-3 text-right">
+                <td class="whitespace-nowrap py-1 pl-3 text-right">
+                  <button
+                    v-if="permissionDeniedPlan(account)"
+                    v-tooltip="t('accounts.planClearHelp')"
+                    class="btn btn-sm mr-1"
+                    type="button"
+                    :disabled="planClearing !== '' || permissionDeniedDeleting"
+                    :aria-busy="planClearing === account.id"
+                    data-testid="permission-denied-plan-clear"
+                    @click="clearPlanLimitsOf(account)"
+                  >
+                    {{ t('accounts.planClear') }}
+                  </button>
                   <button
                     class="btn btn-sm"
                     type="button"
@@ -3935,28 +4225,61 @@ function closeBulkPanel(): void {
           >
             {{ t('accounts.resetFilters') }}
           </button>
-          <button
-            v-if="profilesFailed || familiesFailed"
-            v-tooltip="tf('accounts.vaultFileErrorHelp', { message: vaultFailText })"
-            class="btn ml-auto shrink-0 border-red-500/50 bg-red-500/10 text-red-300"
-            type="button"
-            data-testid="accounts-vault-error"
-            @click="openVaultView({ sub: 'profiles' })"
+          <!-- 资料与家庭组的入口：v-if / v-else-if 链之后另起“家庭组：N 组要处理 ›”，三个按钮一起靠右 -->
+          <div
+            v-if="
+              profilesFailed ||
+              familiesFailed ||
+              missingProfiles > 0 ||
+              familyAttention.red + familyAttention.yellow > 0
+            "
+            class="ml-auto flex shrink-0 flex-wrap gap-2"
           >
-            <UiIcon name="warning" :size="12" />
-            {{ t('accounts.vaultFileError') }} ›
-          </button>
-          <button
-            v-else-if="missingProfiles > 0"
-            v-tooltip="t('accounts.vaultMissingHelp')"
-            class="btn ml-auto shrink-0 border-amber-500/50 bg-amber-500/10 text-amber-300 hover:text-amber-200"
-            type="button"
-            data-testid="accounts-vault-missing"
-            @click="openVaultView({ sub: 'profiles', filter: 'missing' })"
-          >
-            <UiIcon name="warning" :size="12" />
-            {{ tf('accounts.vaultMissing', { count: missingProfiles }) }} ›
-          </button>
+            <button
+              v-if="profilesFailed || familiesFailed"
+              v-tooltip="tf('accounts.vaultFileErrorHelp', { message: vaultFailText })"
+              class="btn shrink-0 border-red-500/50 bg-red-500/10 text-red-300"
+              type="button"
+              data-testid="accounts-vault-error"
+              @click="openVaultView({ sub: 'profiles' })"
+            >
+              <UiIcon name="warning" :size="12" />
+              {{ t('accounts.vaultFileError') }} ›
+            </button>
+            <button
+              v-else-if="missingProfiles > 0"
+              v-tooltip="t('accounts.vaultMissingHelp')"
+              class="btn shrink-0 border-amber-500/50 bg-amber-500/10 text-amber-300 hover:text-amber-200"
+              type="button"
+              data-testid="accounts-vault-missing"
+              @click="openVaultView({ sub: 'profiles', filter: 'missing' })"
+            >
+              <UiIcon name="warning" :size="12" />
+              {{ tf('accounts.vaultMissing', { count: missingProfiles }) }} ›
+            </button>
+            <button
+              v-if="familyAttention.red + familyAttention.yellow > 0"
+              v-tooltip="t('accounts.familyAttentionHelp')"
+              class="btn shrink-0"
+              :class="
+                familyAttention.red > 0
+                  ? 'border-red-500/50 bg-red-500/10 text-red-300'
+                  : 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:text-amber-200'
+              "
+              type="button"
+              :aria-pressed="familyFilter === 'expiry:attention'"
+              data-testid="accounts-family-attention"
+              @click="familyFilter = 'expiry:attention'"
+            >
+              <UiIcon name="users" :size="12" />
+              {{
+                tf('accounts.familyAttention', {
+                  count: familyAttention.red + familyAttention.yellow,
+                })
+              }}
+              ›
+            </button>
+          </div>
         </div>
         <!-- 字号写在容器上：控件的 font: inherit（style.css 未分层的基础规则）会盖过直接写在控件上的字号工具类 -->
         <div
@@ -3974,11 +4297,13 @@ function closeBulkPanel(): void {
           </select>
           <select
             v-model="tierFilter"
+            v-tooltip="t('accounts.tierFilterPlanHelp')"
             class="input w-full min-w-0 sm:w-auto sm:min-w-[9.5rem] sm:field-sizing-content"
             :aria-label="t('accounts.benefitTier')"
+            data-testid="accounts-tier-filter"
           >
-            <option v-for="option in tierFilterOptions" :key="option.value" :value="option.value">
-              {{ t(option.label) }} ({{ tierCounts[option.value] }})
+            <option v-for="value in tierFilterShown" :key="value" :value="value">
+              {{ tierFilterLabel(value) }} ({{ tierCounts[value] }})
             </option>
           </select>
           <select
@@ -3997,6 +4322,8 @@ function closeBulkPanel(): void {
             grouped
             :counts="familyCounts.result"
             :group-counts="familyCounts.groups"
+            :statuses="familyStatus"
+            :categories="familyCategoryCounts"
             :unavailable="familiesFailed ? t('accounts.familyFilterUnavailable') : ''"
             trigger-class="input input-trigger w-full min-w-0 sm:w-auto sm:min-w-[9.5rem] sm:max-w-[20rem]"
           />
@@ -4084,6 +4411,18 @@ function closeBulkPanel(): void {
         </button>
         <button class="btn btn-sm" type="button" :disabled="busy" @click="fetchSelectedStudioKeys">
           {{ tf('studioKey.fetchSelected', { count: selected.size }) }}
+        </button>
+        <button
+          v-if="planClearSelected.length > 0"
+          v-tooltip="t('accounts.planClearHelp')"
+          class="btn btn-sm"
+          type="button"
+          :disabled="busy || planClearing !== ''"
+          :aria-busy="planClearing === '*'"
+          data-testid="accounts-plan-clear-selected"
+          @click="clearSelectedPlanLimits"
+        >
+          {{ tf('accounts.planClearSelected', { count: planClearSelected.length }) }}
         </button>
         <button
           class="btn btn-sm btn-danger"
@@ -4198,6 +4537,15 @@ function closeBulkPanel(): void {
                           t('accounts.familyContinued')
                         }}</span>
                       </span>
+                      <FamilyTierTag
+                        v-if="familyStatus.get(row.group!.id)"
+                        :status="familyStatus.get(row.group!.id)!"
+                      />
+                      <FamilyExpiryBadge
+                        v-if="familyStatus.get(row.group!.id)"
+                        :status="familyStatus.get(row.group!.id)!"
+                        :expires-on="row.group!.expires_on"
+                      />
                       <span :class="groupSize(row.group!) > 6 ? 'text-amber-300' : 'text-gray-400'">{{
                         tf('family.people', { count: groupSize(row.group!) })
                       }}</span>
@@ -4347,6 +4695,7 @@ function closeBulkPanel(): void {
                       v-if="decor(account)?.membership"
                       :membership="decor(account)!.membership!"
                       :missing="groupStats.get(decor(account)!.membership!.group.id)?.missing.length"
+                      :status="familyStatus.get(decor(account)!.membership!.group.id)"
                     />
                     <span
                       v-tooltip="emailTooltip(account)"
@@ -4411,7 +4760,7 @@ function closeBulkPanel(): void {
                     >{{ t('accounts.tierUnknown') }}</span
                   >
                   <template v-else>
-                    {{ accountTier(account) }}
+                    <span v-tooltip="planPaidTooltip(account)">{{ accountTier(account) }}</span>
                     <!-- 权益不是 Ultra 却属于 Ultra 号池（开启 ULTRA_INCLUDE_PRO 的 Pro 账户）：权益照常显示，另加号池标记 -->
                     <span
                       v-if="inUltraPool(account)"
@@ -4421,6 +4770,27 @@ function closeBulkPanel(): void {
                       >{{ t('accounts.poolUltraTag') }}</span
                     >
                   </template>
+                  <!-- 试用档（与权益筛选、页头计数同一份分类）：权益旁加橙色“试用档”，悬停写明怎么认出来的、哪些模型不派、哪天复查 -->
+                  <span
+                    v-if="planTrialTag(account)"
+                    v-tooltip="planTip(account)"
+                    class="tag ml-1 border-orange-500/50 bg-orange-500/10 text-orange-300"
+                    :class="{ 'opacity-60': planInactive }"
+                    tabindex="0"
+                    data-testid="account-trial-tag"
+                    >{{ t('accounts.planTrialTag') }}</span
+                  >
+                  <!-- 有试用档记录、但不算试用档（没把握的 1 小时暂挡、不是渠道受限的模型、Free 与 Plus）：灰色“试用档记录”，悬停同样写明
+                       哪些模型不派、暂挡到几点（不写“试用档”那句说明），不改分类与计数 -->
+                  <span
+                    v-if="planRecordTag(account)"
+                    v-tooltip="planTip(account)"
+                    class="tag ml-1 border-gray-600 bg-gray-700/30 text-gray-400"
+                    :class="{ 'opacity-60': planInactive }"
+                    tabindex="0"
+                    data-testid="account-plan-record-tag"
+                    >{{ t('accounts.planRecordTag') }}</span
+                  >
                   <!-- 补充池成员（Worker 没有计入补充池的）：权益旁加浅色的“可补充” -->
                   <span
                     v-if="extraMember(account)"
@@ -4505,6 +4875,18 @@ function closeBulkPanel(): void {
                       @click="fetchStudioKeys([account.id])"
                     >
                       {{ t('studioKey.fetch') }}
+                    </button>
+                    <button
+                      v-if="hasPlanLimits(account)"
+                      v-tooltip="t('accounts.planClearHelp')"
+                      class="btn btn-sm"
+                      type="button"
+                      :disabled="busy || planClearing !== ''"
+                      :aria-busy="planClearing === account.id"
+                      data-testid="account-plan-clear"
+                      @click="clearPlanLimitsOf(account)"
+                    >
+                      {{ t('accounts.planClear') }}
                     </button>
                     <button
                       class="btn btn-sm btn-danger"

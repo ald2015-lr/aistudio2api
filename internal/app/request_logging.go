@@ -25,7 +25,7 @@ const trailingErrorPrefix = "函数调用之后上游结束生成（已按正常
 const completedTrailerPrefix = "回答已完整后上游流尾报错（已按正常完成交给客户端）: "
 
 // completedTrailerDetailPrefix 返回完成帧之后流尾报错写进错误详情的前缀：完成帧 stop、交给客户端的也是 stop 时为 completedTrailerPrefix；
-// 完成帧是其他结束原因（明确拦截、读不出、写满总上限等），或交给客户端的结束原因不同（策略提示帧嫌疑压住第 15 行改按 max_tokens 结束）时
+// 完成帧是其他结束原因（交出前的上游拦截、读不出、写满总上限等），或交给客户端的结束原因不同（策略提示帧嫌疑压住第 15 行改按 max_tokens 结束）时
 // 写明两者，不写“回答已完整”。frame 为完成帧的结束原因（空为 stop），delivered 为交给客户端的结束原因（空为与完成帧相同）
 func completedTrailerDetailPrefix(frame, delivered string) string {
 	frame = cmp.Or(frame, "stop")

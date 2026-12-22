@@ -277,8 +277,8 @@ func TestAutoToolEarlyFlags(t *testing.T) {
 
 // TestAutoToolAskSearchNote 见 docs/auto-tools.md 10.D6（第 13 节合并后整体复查第 6 条改了口径）：“要求联网但没开工具”（3.14.3）只在本请求真的自动打开了搜索
 // （auto_search 或 regen_search）时不写：early 提前打开搜索后不写；fallback 兜底打开了搜索时不写；fallback 而模型照常回答（没有打开搜索）照写（留到这次
-// Generate 结束时写）；fallback 兜底打开的是代码执行（regen_code）、搜索仍没开时照写（合并后复查第三轮第 2 条：管理页标签与 diag_truncation.sh 按任意
-// auto_*/regen_* 排除，这类请求在那两处不显示、不计，与日志有出入，见 4.6）；off 照写（原文不变）；模型不支持搜索时 fallback 也照写。客户端声明过工具（协议层
+// Generate 结束时写）；fallback 兜底打开的是代码执行（regen_code）、搜索仍没开时照写（管理页标签与 diag_truncation.sh 与日志同一口径，
+// 这类请求在那两处同样显示、照计，见 4.6）；early 提前打开读网页、代码执行时请求已带工具，不写（提前打开读网页后 400、同账号去掉工具重发也不写），off 下同样的提示照写；off 照写（原文不变）；模型不支持搜索时 fallback 也照写。客户端声明过工具（协议层
 // 丢掉的写法、函数加 tool_choice=none、-online 加 none）、结构化输出、历史有函数调用、拒绝记忆期内、本请求已停用的请求，early 与 fallback 下照写、与 off 相同
 func TestAutoToolAskSearchNote(t *testing.T) {
 	model, defaults := autoToolModel("auto-test")
@@ -314,19 +314,31 @@ func TestAutoToolAskSearchNote(t *testing.T) {
 		mutate  func(*GenerateRequest)
 		prepare func(*Client, context.Context) context.Context
 		lines   int
-		// streams 为上游的响应（为空时照常回答）；flags 为期望的请求标志（为空时不查）
+		// streams 为上游的响应（为空时照常回答）；flags 为期望的请求标志（为空时不查）；prompt 为最后一条用户消息（为空时用要求联网搜索的一句）；
+		// errs 为上游第几次发送返回的错误
 		streams []string
 		flags   string
+		prompt  string
+		errs    map[int]error
 	}
 	answer := longStream(longTextFrame("正文", false), longFinishFrame(1, "", 10, 5, 15))
 	searchCall := longStream(`[[[null,10,null,"Malformed function call: call:google_search{queries:[x]}"]],null,[10,5,15]]`)
 	codeCall := longStream(`[[[null,10,null,"Malformed function call: call:code_execution{code:print(2**10)}"]],null,[10,5,15]]`)
+	// urlPrompt、codePrompt 只命中提前开读网页、代码执行的词表（不命中提前开搜索），“实时”让 ask_search 成立：提前开了读网页或代码执行时请求已带工具
+	// （requestNoTools 为假），同样不写；管理页标签与 diag_truncation.sh 因此也排除 auto_url、auto_code（docs/auto-tools.md 4.6）。off 时同样的提示照写
+	const urlPrompt, codePrompt = "看看 https://example.com/a 的实时内容", "请运行代码计算 2**100 的实时结果"
 	cases := []noteCase{
 		{name: "early", options: &AutoToolsOptions{Early: true}, model: model, flags: "no_tools,auto_search"},
 		{name: "fallback 而模型照常回答（没打开搜索）", options: &AutoToolsOptions{}, model: model, lines: 1, flags: "no_tools"},
 		{name: "fallback 兜底打开了搜索", options: &AutoToolsOptions{}, model: model, streams: []string{searchCall, answer}, flags: "no_tools,regen_search"},
 		{name: "fallback 兜底打开的是代码执行（搜索没开）", options: &AutoToolsOptions{}, model: model, streams: []string{codeCall, answer}, lines: 1, flags: "no_tools,regen_code"},
 		{name: "off", model: model, lines: 1},
+		{name: "early 提前打开读网页（请求已带工具）", options: &AutoToolsOptions{Early: true}, model: model, prompt: urlPrompt, flags: "no_tools,auto_url"},
+		{name: "off 同样的读网页提示", model: model, prompt: urlPrompt, lines: 1},
+		{name: "early 提前打开代码执行（请求已带工具）", options: &AutoToolsOptions{Early: true}, model: model, prompt: codePrompt, flags: "no_tools,auto_code"},
+		{name: "off 同样的代码执行提示", model: model, prompt: codePrompt, lines: 1},
+		{name: "early 提前打开读网页后上游 400、同账号去掉工具重发", options: &AutoToolsOptions{Early: true}, model: model, prompt: urlPrompt,
+			errs: map[int]error{0: autoRejected400()}, streams: []string{answer, answer}, flags: "no_tools,auto_url,auto_off"},
 		{name: "fallback 而模型不支持搜索", options: &AutoToolsOptions{}, model: plain, lines: 1},
 		{name: "early 而拒绝记忆期内", options: &AutoToolsOptions{Early: true}, model: model, lines: 1,
 			prepare: func(client *Client, ctx context.Context) context.Context {
@@ -352,7 +364,11 @@ func TestAutoToolAskSearchNote(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			request := rescueRequest(model.ID)
 			request.AutoTools = test.options
-			request.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: "请联网搜索一下最新消息"}}}}
+			prompt := test.prompt
+			if prompt == "" {
+				prompt = "请联网搜索一下最新消息"
+			}
+			request.Contents = []Content{{Role: RoleUser, Parts: []Part{{Text: prompt}}}}
 			if test.mutate != nil {
 				test.mutate(&request)
 			}
@@ -360,7 +376,7 @@ func TestAutoToolAskSearchNote(t *testing.T) {
 			if streams == nil {
 				streams = []string{answer}
 			}
-			upstream := &longUpstream{streams: streams}
+			upstream := &longUpstream{streams: streams, errs: test.errs}
 			client := longClient(t, upstream, test.model, defaults)
 			infos := &infoRecorder{}
 			record := NewInterruptRecord("no_tools", nil)

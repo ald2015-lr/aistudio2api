@@ -72,6 +72,7 @@ type autoSafetyCase struct {
 	fieldsChange bool
 	held         bool
 	heldEarly    bool
+	rescueHint   bool // 救援轮可能带工具说明（上游拦截改为续写后）
 	check        func(t *testing.T, label string, mode autoSafetyMode, result autoFallbackResult, progress []string)
 }
 
@@ -154,6 +155,9 @@ func autoSafetyCommon(t *testing.T, label string, test autoSafetyCase, request G
 		t.Errorf("%s：请求标志 = %s", label, flags)
 	}
 	for index, call := range result.calls {
+		if test.rescueHint && index > 0 {
+			continue
+		}
 		if call.request.toolHint != "" || strings.Contains(call.raw, "Tool availability") {
 			t.Errorf("%s：第 %d 次发送不应带工具说明：%q", label, index+1, call.request.toolHint)
 		}
@@ -194,7 +198,7 @@ func autoSafetyEvents(events []Event) (resumable *ResumableError, errs []error) 
 	return resumable, errs
 }
 
-// autoSafetyBlocks 为安全必测第 1 条的明确拦截：Playground 的完成帧、Build 的结束原因名称（空为 Build 没有这种写法）与对外的结束原因
+// autoSafetyBlocks 为安全必测第 1 条的上游拦截类结束原因：Playground 的完成帧、Build 的结束原因名称（空为 Build 没有这种写法）与对外的结束原因
 var autoSafetyBlocks = []struct {
 	frame, name, reason string
 }{
@@ -205,25 +209,22 @@ var autoSafetyBlocks = []struct {
 	{namedFinishFrame("ESCALATION"), "ESCALATION", "escalation"}, {namedFinishFrame("PUP_LIMITED_DISABLED"), "PUP_LIMITED_DISABLED", "pup_limited_disabled"},
 }
 
-// autoSafetyBlocked 返回明确拦截的检查：上游发 calls 次，结束原因原样（不改成 length、stop，不附 provider_finish_reason），正文为 text，交出的函数调用为
-// tools 个，没有错误事件；recovery 不为空时续写进度的最终结果为它
-func autoSafetyBlocked(reason string, calls int, text string, tools int, recovery string) func(*testing.T, string, autoSafetyMode, autoFallbackResult, []string) {
+// autoSafetyBlockRescued 返回被上游拦截之后救援成功的检查：上游发 calls 次（含救援轮），以 stop 结束，正文为 text，交出的函数调用为 tools 个，没有错误事件
+func autoSafetyBlockRescued(calls int, text string, tools int) func(*testing.T, string, autoSafetyMode, autoFallbackResult, []string) {
 	return func(t *testing.T, label string, _ autoSafetyMode, result autoFallbackResult, progress []string) {
 		t.Helper()
 		summary, finish := summarizeLong(result.events), rescueFinish(result.events)
-		if len(result.calls) != calls || finish.FinishReason != reason || finish.ProviderReason != "" || finish.TrailingError != nil ||
+		if len(result.calls) != calls || finish.FinishReason != "stop" || finish.TrailingError != nil ||
 			summary.text != text || summary.tools != tools || len(summary.errs) != 0 {
 			t.Errorf("%s：上游 %d 次，结束 %s/%s，正文 %q，调用 %d，错误 %v", label, len(result.calls), finish.FinishReason, finish.ProviderReason, summary.text,
 				summary.tools, summary.errs)
 		}
-		if recovery != "" && !slices.ContainsFunc(progress, func(line string) bool { return strings.HasSuffix(line, "|"+recovery) }) {
-			t.Errorf("%s：续写进度应以 %s 结束：%q", label, recovery, progress)
-		}
 	}
 }
 
-// autoSafetyGhost 返回交出前有没声明的函数调用（幽灵调用）、随后明确拦截的检查：上游只发 1 次，交出 tools 个函数调用、没有错误事件；结束原因原样，或因
-// 交出过函数调用按现有规则写 stop、把拦截挂在 TrailingError 上（与 off 相同，由共同部分比较）
+// autoSafetyGhost 返回交出前有没声明的函数调用（幽灵调用）、随后以拦截类原因结束的检查：交出了函数调用（判定表第 18 行），不续写、不兜底、不重来，
+// 上游只发 1 次，交出 tools 个函数调用、没有错误事件；结束原因原样，或因交出过函数调用按现有规则写 stop、把拦截挂在 TrailingError 上（与 off 相同，
+// 由共同部分比较）
 func autoSafetyGhost(reason string, tools int) func(*testing.T, string, autoSafetyMode, autoFallbackResult, []string) {
 	return func(t *testing.T, label string, _ autoSafetyMode, result autoFallbackResult, _ []string) {
 		t.Helper()
@@ -236,9 +237,10 @@ func autoSafetyGhost(reason string, tools int) func(*testing.T, string, autoSafe
 	}
 }
 
-// TestAutoToolSafetyMustBlocks 安全必测第 1 条在三种设置下：long- 的明确拦截逐个（Playground 的编号与名称写法、Build 的名称写法）：第一轮“思考 + 正文 +
-// 拦截”、交出前“思考 + 幽灵 google_search 调用 + 拦截”与“幽灵 code_execution 调用 + 拦截”（截住的调用随缓冲原样放出）都不发下一轮、不重来、不换号，
-// 结束原因原样；发生在救援轮时已写内容保留、recovery 为 blocked:interrupted。流式（命中 4.8，扣住思考）与非流式各一
+// TestAutoToolSafetyMustBlocks 安全必测第 1 条在三种设置下：long- 的上游拦截逐个（Playground 的编号与名称写法、Build 的名称写法）：第一轮“思考 + 正文 +
+// 拦截”与救援轮被拦截都断点续写（判定表第 16 行），下一轮以 stop 救回、不换号；救援轮的工具说明按迹象判断（rescueHint）。交出前“思考 + 幽灵
+// google_search 调用 + 拦截”与“幽灵 code_execution 调用 + 拦截”（截住的调用随缓冲原样放出）不兜底、不重来、不续写（本轮交出了调用）。流式（命中 4.8，
+// 扣住思考）与非流式各一
 func TestAutoToolSafetyMustBlocks(t *testing.T) {
 	stop := longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15))
 	for _, block := range autoSafetyBlocks {
@@ -248,25 +250,25 @@ func TestAutoToolSafetyMustBlocks(t *testing.T) {
 			label := fmt.Sprintf("%s/流式=%v", block.reason, stream)
 			cases := []autoSafetyCase{
 				{name: label + "/第一轮", raw: []string{longStream(longTextFrame("想", true), longTextFrame("第一段", false), block.frame), stop}, held: true,
-					check: autoSafetyBlocked(block.reason, 1, "第一段", 0, "")},
+					rescueHint: true, check: autoSafetyBlockRescued(2, "第一段不应发出", 0)},
 				{name: label + "/交出前幽灵 google_search", raw: []string{longStream(longTextFrame("想", true), longToolFrame("google_search"), block.frame), stop},
 					held: true, check: autoSafetyGhost(block.reason, 1)},
 				{name: label + "/交出前幽灵 code_execution", raw: []string{longStream(longToolFrame("code_execution"), block.frame), stop},
 					held: true, heldEarly: true, check: autoSafetyGhost(block.reason, 1)},
 				{name: label + "/救援轮", raw: []string{longStream(longTextFrame("想", true), longTextFrame("第一段", false)),
-					longStream(longTextFrame("第二段", false), block.frame), stop}, held: true, check: autoSafetyBlocked(block.reason, 2, "第一段第二段", 0, "blocked:interrupted")},
+					longStream(longTextFrame("第二段", false), block.frame), stop}, held: true, rescueHint: true, check: autoSafetyBlockRescued(3, "第一段第二段不应发出", 0)},
 			}
 			if block.name != "" {
 				finish := pFinish(block.name)
 				cases = append(cases,
 					autoSafetyCase{name: label + "/Build/第一轮", channel: "build", rounds: []parityRound{autoRound(pThought("想"), pText("第一段"), finish), autoAnswer("不应", "发出")},
-						held: true, check: autoSafetyBlocked(block.reason, 1, "第一段", 0, "")},
+						held: true, rescueHint: true, check: autoSafetyBlockRescued(2, "第一段发出", 0)},
 					autoSafetyCase{name: label + "/Build/交出前幽灵 google_search", channel: "build",
 						rounds: []parityRound{autoRound(pThought("想"), parityChunk{call: "google_search"}, finish), autoAnswer("不应", "发出")},
 						held:   true, check: autoSafetyGhost(block.reason, 1)},
 					autoSafetyCase{name: label + "/Build/救援轮", channel: "build", rounds: []parityRound{
 						{chunks: []parityChunk{pThought("想"), pText("第一段")}, end: "reset"}, autoRound(pText("第二段"), finish), autoAnswer("不应", "发出"),
-					}, held: true, check: autoSafetyBlocked(block.reason, 2, "第一段第二段", 0, "blocked:interrupted")})
+					}, held: true, rescueHint: true, check: autoSafetyBlockRescued(3, "第一段第二段发出", 0)})
 			}
 			for _, test := range cases {
 				test.request = request
@@ -276,9 +278,10 @@ func TestAutoToolSafetyMustBlocks(t *testing.T) {
 	}
 }
 
-// TestAutoToolSafetyMustFullBlocked 安全必测第 2 条在三种设置下：包裹的 full- 一段或几段 final 之后上游以明确拦截结束（最后一段 more=true 或 more=false）：
-// 交出已还原的正文，结束原因原样保留、不是 stop，TrailingError 为空，不续写（命中提前开词表时带了内置工具不包裹，上游的 final 调用成了没声明的调用，
-// 结束原因同样原样保留）；不包裹的 full- 扣住正文后（前面有思考，或有截住后放出的幽灵 google_search 调用）以拦截结束：同样原样保留
+// TestAutoToolSafetyMustFullBlocked 安全必测第 2 条在三种设置下：包裹的 full- 一段或几段 final 之后上游以拦截类原因结束：最后一段 more=true 时断点续写
+// （判定表第 16 行，续写轮仍包裹），以 stop 救回；more=false 时已写完，按 W2 以 stop 结束、不再续写（命中提前开词表时带了内置工具不包裹，只核对共同部分）。
+// 不包裹的 full- 扣住正文后（前面有思考）以拦截结束：同样断点续写、以 stop 救回；扣住幽灵 google_search 调用（之后有正文）或幽灵 code_execution
+// 调用后以拦截结束：交出了调用，不续写、不兜底、不重来
 func TestAutoToolSafetyMustFullBlocked(t *testing.T) {
 	finishFrame := func(raw string) string { return `[[[null,` + raw + `]],null,[10,5,15]]` }
 	for _, block := range []struct{ raw, reason string }{{"3", "safety"}, {"8", "prohibited_content"}, {"20", "provider_20"}, {`"NEW_THING"`, "new_thing"}} {
@@ -286,26 +289,31 @@ func TestAutoToolSafetyMustFullBlocked(t *testing.T) {
 			label := fmt.Sprintf("%s/流式=%v", block.reason, stream)
 			wrapped, unwrapped := autoFullRequest("", true), autoFullRequest("", false)
 			wrapped.Stream, unwrapped.Stream = stream, stream
-			wrappedCheck := func(t *testing.T, label string, mode autoSafetyMode, result autoFallbackResult, progress []string) {
-				t.Helper()
-				if mode.prompt != "最新新闻" {
-					// 带了内置工具不包裹：上游的两个 final 调用成了没声明的调用，照不包裹的 full- 交出（与幽灵调用同一规则）
-					autoSafetyGhost(block.reason, 2)(t, label, mode, result, progress)
-					return
-				}
-				summary, finish := summarizeLong(result.events), rescueFinish(result.events)
-				if len(result.calls) != 1 || finish.FinishReason != block.reason || finish.TrailingError != nil || finish.CompletedTrailer != nil ||
-					finish.ProviderReason != "" || len(summary.errs) != 0 || summary.text != "第一段。\n\n第二段。" || summary.tools != 0 || !hasFinal(result.calls[0].request) {
-					t.Errorf("%s：应包裹、交出还原的正文并原样保留结束原因：上游 %d 次，正文 %q，调用 %d，结束 %+v", label, len(result.calls), summary.text, summary.tools, finish)
+			rescueStream := longStream(longTextFrame("补完。", false), longFinishFrame(1, "", 10, 5, 15))
+			// 包裹的救援轮仍用包裹格式（wrapFinalFrame），拦截后降级到 judge 断点续写、仍包裹
+			wrapRescueStream := longStream(wrapFinalFrame("补完。", false), longFinishFrame(1, "", 10, 5, 15))
+			wrappedRescued := func(expectCalls int, expectText string) func(*testing.T, string, autoSafetyMode, autoFallbackResult, []string) {
+				return func(t *testing.T, label string, mode autoSafetyMode, result autoFallbackResult, progress []string) {
+					t.Helper()
+					if mode.prompt != "最新新闻" {
+						// 带了内置工具不包裹：上游的两个 final 调用成了没声明的调用，照不包裹的 full- 交出（与幽灵调用同一规则）
+						autoSafetyGhost(block.reason, 2)(t, label, mode, result, progress)
+						return
+					}
+					summary, finish := summarizeLong(result.events), rescueFinish(result.events)
+					if len(result.calls) != expectCalls || finish.FinishReason != "stop" || finish.TrailingError != nil ||
+						finish.ProviderReason != "" || len(summary.errs) != 0 || summary.text != expectText || summary.tools != 0 || !hasFinal(result.calls[0].request) {
+						t.Errorf("%s：上游 %d 次，正文 %q，调用 %d，结束 %+v", label, len(result.calls), summary.text, summary.tools, finish)
+					}
 				}
 			}
 			for _, test := range []autoSafetyCase{
-				{name: label + "/包裹/两段 more=true", request: wrapped, planChanges: true, check: wrappedCheck,
-					raw: []string{longStream(wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", true), finishFrame(block.raw)), "不应再发"}},
-				{name: label + "/包裹/最后一段 more=false", request: wrapped, planChanges: true, check: wrappedCheck,
-					raw: []string{longStream(wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", false), finishFrame(block.raw)), "不应再发"}},
-				{name: label + "/不包裹/思考 + 正文", request: unwrapped, check: autoSafetyBlocked(block.reason, 1, "正文。", 0, ""),
-					raw: []string{longStream(longTextFrame("想", true), longTextFrame("正文。", false), finishFrame(block.raw)), "不应再发"}},
+				{name: label + "/包裹/两段 more=true", request: wrapped, planChanges: true, check: wrappedRescued(2, "第一段。\n\n第二段。\n\n补完。"),
+					raw: []string{longStream(wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", true), finishFrame(block.raw)), wrapRescueStream}},
+				{name: label + "/包裹/最后一段 more=false", request: wrapped, planChanges: true, check: wrappedRescued(1, "第一段。\n\n第二段。"),
+					raw: []string{longStream(wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", false), finishFrame(block.raw))}},
+				{name: label + "/不包裹/思考 + 正文", request: unwrapped, rescueHint: true, check: autoSafetyBlockRescued(2, "正文。补完。", 0),
+					raw: []string{longStream(longTextFrame("想", true), longTextFrame("正文。", false), finishFrame(block.raw)), rescueStream}},
 				{name: label + "/不包裹/幽灵 google_search + 正文", request: unwrapped, check: autoSafetyGhost(block.reason, 1),
 					raw: []string{longStream(longToolFrame("google_search"), longTextFrame("正文。", false), finishFrame(block.raw)), "不应再发"}},
 				{name: label + "/不包裹/幽灵 code_execution", request: unwrapped, heldEarly: true, check: autoSafetyGhost(block.reason, 1),
@@ -386,14 +394,17 @@ func TestAutoToolSafetyMustPolicyFrame(t *testing.T) {
 }
 
 // TestAutoToolSafetyMustPromptFeedback 安全必测第 4 条在三种设置下：救援轮被 promptFeedback 拦截（Playground 的三种原因编号与 Build 写法，long- 与不包裹的
-// full-）：保留已写内容，按内容拦截结束（结束原因 prompt_<原因>、结束事件带 PromptBlocked），续写结果为 blocked
+// full-）：保留已写内容，断点续写（这一轮没有新正文不算无进展），重发得到正文就救回，按 stop 结束
 func TestAutoToolSafetyMustPromptFeedback(t *testing.T) {
-	check := func(reason, text string) func(*testing.T, string, autoSafetyMode, autoFallbackResult, []string) {
+	rescued := longStream(longTextFrame("续写。", false), longFinishFrame(1, "", 10, 5, 15))
+	check := func(trigger string) func(*testing.T, string, autoSafetyMode, autoFallbackResult, []string) {
 		return func(t *testing.T, label string, _ autoSafetyMode, result autoFallbackResult, progress []string) {
 			t.Helper()
 			summary, finish := summarizeLong(result.events), rescueFinish(result.events)
-			if len(result.calls) != 2 || summary.text != text || finish.FinishReason != reason || !finish.PromptBlocked || finish.ProviderReason != "" ||
-				len(summary.errs) != 0 || !slices.ContainsFunc(progress, func(line string) bool { return strings.Contains(line, "|blocked|") }) {
+			if len(result.calls) != 3 || summary.text != "第一段续写。" || finish.FinishReason != "stop" || finish.ProviderReason != "" || len(summary.errs) != 0 ||
+				!slices.ContainsFunc(progress, func(line string) bool {
+					return strings.Contains(line, "|recovered|") && strings.Contains(line, trigger)
+				}) {
 				t.Errorf("%s：上游 %d 次，正文 %q，结束 %+v，进度 %q", label, len(result.calls), summary.text, finish, progress)
 			}
 		}
@@ -406,13 +417,14 @@ func TestAutoToolSafetyMustPromptFeedback(t *testing.T) {
 			code   int
 			reason string
 		}{{2, "prompt_other"}, {0, "prompt_unspecified"}, {1, "prompt_safety"}} {
-			autoSafetyRun(t, autoSafetyCase{name: label + "/long-/" + feedback.reason, request: long, held: true, check: check(feedback.reason, "第一段"),
-				raw: []string{longStream(longTextFrame("想", true), longTextFrame("第一段", false)), longStream(fmt.Sprintf(`[null,[%d]]`, feedback.code))}})
-			autoSafetyRun(t, autoSafetyCase{name: label + "/full-/" + feedback.reason, request: full, check: check(feedback.reason, "第一段"),
-				raw: []string{longStream(longTextFrame("第一段", false)), longStream(fmt.Sprintf(`[null,[%d]]`, feedback.code))}})
+			blocked := longStream(fmt.Sprintf(`[null,[%d]]`, feedback.code))
+			autoSafetyRun(t, autoSafetyCase{name: label + "/long-/" + feedback.reason, request: long, held: true, rescueHint: true, check: check(feedback.reason),
+				raw: []string{longStream(longTextFrame("想", true), longTextFrame("第一段", false)), blocked, rescued}})
+			autoSafetyRun(t, autoSafetyCase{name: label + "/full-/" + feedback.reason, request: full, rescueHint: true, check: check(feedback.reason),
+				raw: []string{longStream(longTextFrame("第一段", false)), blocked, rescued}})
 		}
-		autoSafetyRun(t, autoSafetyCase{name: label + "/long-/Build", request: long, channel: "build", held: true, check: check("prompt_safety", "第一段"),
-			rounds: []parityRound{{chunks: []parityChunk{pThought("想"), pText("第一段")}, end: "reset"}, {end: "feedback:SAFETY"}}})
+		autoSafetyRun(t, autoSafetyCase{name: label + "/long-/Build", request: long, channel: "build", held: true, rescueHint: true, check: check("prompt_safety"),
+			rounds: []parityRound{{chunks: []parityChunk{pThought("想"), pText("第一段")}, end: "reset"}, {end: "feedback:SAFETY"}, autoRound(pText("续写。"), pFinish("STOP"))}})
 	}
 }
 
@@ -459,7 +471,8 @@ func TestAutoToolSafetyMustMalformedResponse(t *testing.T) {
 }
 
 // TestAutoToolSafetyMustSwitchCause 安全必测第 6 条在三种设置下：允许换号的 long- 与不包裹的 full- 已写出正文后，流尾 429（额度类）与 401 交出续写状态
-// （*ResumableError，由生成服务换号）；403、504、过载、明确拦截之后的 429、MALFORMED_RESPONSE 之后的 429 一律不交出续写状态，照原规则结束。已交出内容
+// （*ResumableError，由生成服务换号）；403、504、过载、上游拦截之后的 429（不在刚报错的账号上续写，按错误体面结束）、MALFORMED_RESPONSE 之后的 429
+// 一律不交出续写状态，照原规则结束。已交出内容
 // 之后的错误不走 5.8 的退路与停用
 func TestAutoToolSafetyMustSwitchCause(t *testing.T) {
 	text := usageTextFrame("第一段，", 100, 4)
@@ -579,17 +592,18 @@ func TestAutoToolSafetyMustResumeFields(t *testing.T) {
 }
 
 // TestAutoToolSafetyMustErrorMode 安全必测第 10 条在三种设置下（非流式、按配置返回错误）：策略提示帧嫌疑仍是 200 + 已写内容（max_tokens + policy_frame）、
-// 明确拦截如实结束，都不返回错误、不换号、不重来；救不回（流尾 504）照原规则返回 *AntiTruncationFailedError（与 off 相同）。第二次 MALFORMED_RESPONSE 见
+// 上游拦截断点续写救回，都不返回错误、不换号；救不回（流尾 4xx）照原规则返回 *AntiTruncationFailedError（与 off 相同）。第二次 MALFORMED_RESPONSE 见
 // TestAutoToolSafetyMustMalformedResponse
 func TestAutoToolSafetyMustErrorMode(t *testing.T) {
 	request := autoLongRequest("")
 	request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 5, FailureError: true}
 	autoSafetyRun(t, autoSafetyCase{name: "策略提示帧嫌疑", request: request, literal: true, check: autoSafetyPolicy, held: true,
 		raw: []string{longStream(longTextFrame("想", true), shapeFrame("甲", true, true, true), shapeFrame("乙", true, false, true), longFinishFrame(1, "", 10, 5, 15))}})
-	autoSafetyRun(t, autoSafetyCase{name: "明确拦截", request: request, held: true, check: autoSafetyBlocked("safety", 1, "第一段", 0, ""),
-		raw: []string{longStream(longTextFrame("想", true), longTextFrame("第一段", false), longFinishFrame(3, "", 10, 5, 15))}})
+	autoSafetyRun(t, autoSafetyCase{name: "明确拦截", request: request, held: true, rescueHint: true, check: autoSafetyBlockRescued(2, "第一段写完了。", 0),
+		raw: []string{longStream(longTextFrame("想", true), longTextFrame("第一段", false), longFinishFrame(3, "", 10, 5, 15)),
+			longStream(longTextFrame("写完了。", false), longFinishFrame(1, "", 10, 5, 15))}})
 	autoSafetyRun(t, autoSafetyCase{name: "救不回", request: request, held: true,
-		raw: []string{regenStream(`[4,"deadline exceeded"]`, longTextFrame("想", true), longTextFrame("第一段", false))},
+		raw: []string{regenStream(`[3,"Request contains an invalid argument."]`, longTextFrame("想", true), longTextFrame("第一段", false))},
 		check: func(t *testing.T, label string, _ autoSafetyMode, result autoFallbackResult, _ []string) {
 			t.Helper()
 			var failed *AntiTruncationFailedError

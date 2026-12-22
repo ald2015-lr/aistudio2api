@@ -522,11 +522,13 @@ func (restorer *mediaRestorer) rewrite(index int, content aistudio.Content) []ai
 			if !linked[name] {
 				restoredText = mediaLinkText(mediaPartURL(part), name)
 			}
-			parts = append(parts, aistudio.Part{
+			// 参考图角色与位置（Gemini 原生 imageMetadata，见 applyImageReferences）随图片带到恢复出的 part 上，整理分轮之后在它后面插说明；
+			// 改成链接文本或去掉的不带（角色已在恢复之前按客户端写的原样校验过）
+			parts = append(parts, withImageReference(aistudio.Part{
 				InlineData:       &aistudio.Blob{MIME: mediastore.ContentType(name), Data: data},
 				ThoughtSignature: part.ThoughtSignature,
 				RestoredLink:     true, RestoredText: restoredText,
-			})
+			}, part))
 			continue
 		}
 		// 外部地址可恢复、但文件不在（也可能是别的站点同样路径的地址）或超出总量：保持原样，由上游按地址读取。

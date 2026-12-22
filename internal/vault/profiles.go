@@ -132,7 +132,7 @@ func decodeProfiles(data []byte) (*profileDoc, *loadProblem) {
 	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, jsonProblem(err)
 	}
-	if file.Version != fileVersion {
+	if file.Version != profilesVersion {
 		return nil, versionProblem(file.Version)
 	}
 	seen := make(map[string]bool, len(file.Profiles))
@@ -157,7 +157,7 @@ func encodeProfiles(doc *profileDoc, writeID string, savedAt time.Time) []byte {
 	if list == nil {
 		list = []profile{}
 	}
-	data, _ := json.MarshalIndent(profilesFile{Version: fileVersion, SavedAt: savedAt.UTC(), WriteID: writeID, Profiles: list}, "", "  ")
+	data, _ := json.MarshalIndent(profilesFile{Version: profilesVersion, SavedAt: savedAt.UTC(), WriteID: writeID, Profiles: list}, "", "  ")
 	return append(data, '\n')
 }
 

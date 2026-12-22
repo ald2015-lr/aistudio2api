@@ -260,8 +260,8 @@ func TestResumeSwitchBeforeSend(t *testing.T) {
 	}
 }
 
-// TestResumeNoSwitch 不换号的情形（判定表第 14a 行、安全必测第 6 条、第 5 节第 7 步第 3 条）：403、504、过载、明确拦截、MALFORMED_RESPONSE、策略
-// 提示帧嫌疑之后的 429 照原来结束（体面结束、如实结束或同账号续写），不交出续写状态；请求不允许换号（指定账号、带已上传文件、借自补充池的跨号池
+// TestResumeNoSwitch 不换号的情形（判定表第 14a 行、安全必测第 6 条、第 5 节第 7 步第 3 条）：403、504（同账号续写 1 轮）、过载、上游拦截、MALFORMED_RESPONSE、
+// 策略提示帧嫌疑之后的 429 照原来结束（体面结束、如实结束或同账号续写），不交出续写状态；请求不允许换号（指定账号、带已上传文件、借自补充池的跨号池
 // 账号，ResumeSwitch 为假）遇 429 照第 14 行体面结束。full- 与 long-（at7b 起 long- 同样换号）各跑一遍
 func TestResumeNoSwitch(t *testing.T) {
 	model, defaults := rescueModel()
@@ -281,9 +281,9 @@ func TestResumeNoSwitch(t *testing.T) {
 			finish  string
 		}{
 			{name: "403", stream: regenStream(`[7,"The caller does not have permission"]`, text), finish: "max_tokens"},
-			{name: "504", stream: regenStream(`[4,"Deadline expired before operation could complete."]`, text), finish: "max_tokens"},
+			{name: "504", stream: regenStream(`[4,"Deadline expired before operation could complete."]`, text), finish: "stop"},
 			{name: "过载", stream: regenStream(`[14,"The model is overloaded."]`, text), finish: "stop"},
-			{name: "明确拦截后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("SAFETY")), finish: "safety"},
+			{name: "明确拦截后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("SAFETY")), finish: "max_tokens"},
 			{name: "MALFORMED_RESPONSE 后的 429", stream: regenStream(resumeQuotaTrailer, text, namedFinishFrame("MALFORMED_RESPONSE")), finish: "max_tokens"},
 			{name: "策略提示帧嫌疑后的 429", stream: policy, literal: true, finish: "max_tokens"},
 			{name: "不允许换号", stream: regenStream(resumeQuotaTrailer, text), request: notAllowed, finish: "max_tokens"},
@@ -609,32 +609,30 @@ func TestResumeOfficialAfterCallNoSwitch(t *testing.T) {
 	}
 }
 
-// TestResumeSwitchPromptBlocked 换号后的续写轮被拦截（安全必测第 4 条、判定表第 17 行；新账号上第 0 轮就是救援轮）：保留已写正文，按内容拦截结束
-// （prompt_<原因>、PromptBlocked），结果为 blocked，不再交出续写状态；SAFETY 等明确拦截照实结束。都不改写成 max_tokens
+// TestResumeSwitchPromptBlocked 换号后的续写轮被拦截（安全必测第 4 条、判定表第 16、17 行；新账号上第 0 轮就是救援轮）：promptFeedback 与 SAFETY
+// 都在新账号上断点续写（promptFeedback 的这一轮没有新正文也不算无进展），救回按 stop 结束，不再交出续写状态
 func TestResumeSwitchPromptBlocked(t *testing.T) {
 	model, defaults := rescueModel()
 	for _, test := range []struct {
-		name, stream, finish string
-		prompt               bool
+		name, stream, text, trigger string
 	}{
-		{name: "promptFeedback", stream: longStream(`[null,[1]]`), finish: "prompt_safety", prompt: true},
-		{name: "SAFETY", stream: longStream(longTextFrame("第二", false), namedFinishFrame("SAFETY")), finish: "safety"},
+		{name: "promptFeedback", stream: longStream(`[null,[1]]`), text: "第一段，第三段。", trigger: "prompt_safety"},
+		{name: "SAFETY", stream: longStream(longTextFrame("第二段", false), namedFinishFrame("SAFETY")), text: "第一段，第二段第三段。", trigger: "safety"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &longUpstream{streams: []string{
 				regenStream(resumeQuotaTrailer, usageTextFrame("第一段，", 100, 4)),
 				test.stream,
-				longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
-			}, literal: !test.prompt}
+				longStream(longTextFrame("第三段。", false), longFinishFrame(1, "", 10, 5, 15)),
+			}}
 			client := resumeClient(t, upstream, model, defaults)
 			events, _, _ := rescueRunRequest(t, client, upstream, context.Background(), resumeRequest(model.ID))
 			resumable := resumableFrom(t, events)
 			events, calls, progress := resumeOn(t, client, upstream, resumeRequest(model.ID), resumeAccountB, resumable.State)
-			summary, finish := summarizeLong(events), rescueFinish(events)
-			if len(calls) != 2 || len(summary.errs) != 0 || !strings.HasPrefix(summary.text, "第一段，") || finish.FinishReason != test.finish ||
-				finish.PromptBlocked != test.prompt || finish.ProviderReason == ProviderReasonInterrupted || rescueResult(progress).Result != "blocked" ||
-				len(progressStages(progress, ContinuationSwitching)) != 0 {
-				t.Fatalf("调用=%d 汇总=%+v 结束=%+v 结果=%+v", len(calls), summary, finish, rescueResult(progress))
+			summary, finish, result := summarizeLong(events), rescueFinish(events), rescueResult(progress)
+			if len(calls) != 3 || len(summary.errs) != 0 || summary.text != test.text || finish.FinishReason != "stop" || finish.ProviderReason != "" ||
+				result.Result != "recovered" || !strings.Contains(result.Recovery, test.trigger) || len(progressStages(progress, ContinuationSwitching)) != 0 {
+				t.Fatalf("调用=%d 汇总=%+v 结束=%+v 结果=%+v", len(calls), summary, finish, result)
 			}
 		})
 	}

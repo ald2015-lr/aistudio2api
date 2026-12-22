@@ -14,8 +14,9 @@ import (
 // 权益规则（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS、目录访问模式）照常在 channelSupportsLocked 里按账户真实权益执行，补充池不绕过。
 //
 // 成员（ExtraMembers、ExtraMemberStates）只描述账户此刻的状态：整户可调度、没有长的全局冷却、至少一个模型在账户可用的每个通道上都在冷却
-// （与管理页显示冷却同一口径，accountModelCoolingUntilLocked），同时还有初始化模型能用。完全没有冷却的账户留在主号池，
-// 整户不可用（需要登录、停用、组织停用、长的全局冷却）的账户不进补充池
+// （与管理页显示冷却同一口径，accountModelCoolingUntilLocked）或被试用档记录挡住（订阅不含此模型；与冷却同一通道口径，记录或冷却挡住
+// 每个可用通道才算，planHoldUntilLocked；TRIAL_PLAN_MODE=off 时不算），同时还有初始化模型能用。完全没有冷却与试用档记录的账户留在主号池，
+// 整户不可用（需要登录、停用、组织停用、长的全局冷却）的账户不进补充池。借出时试用档闸门照常，被挡的模型不派给它
 
 const (
 	// extraGlobalExit 为补充池成员留存时容忍的全局冷却：剩余少于它（分钟限额一类的短冷却）不离开，不少于它按整户不可用离开
@@ -184,7 +185,8 @@ func (p *AccountPool) extraMembersLocked(now time.Time, entryMin time.Duration, 
 			index.globalUntil[position] > nowNanos {
 			continue
 		}
-		until := index.coolUntil[position]
+		// 试用档记录与模型冷却同等看待（见 plan_limits.go）
+		until := max(index.coolUntil[position], index.planUntil[position])
 		if until <= nowNanos || until-nowNanos < minNanos || !anyServeable(sets, position, nowNanos, shortNanos) {
 			continue
 		}
@@ -251,7 +253,8 @@ func (p *AccountPool) extraExitLocked(account *Account, now time.Time, min time.
 		(min > 0 || global-nowNanos >= int64(extraGlobalExit)) {
 		return ExtraGlobalCooling
 	}
-	var modelUntil int64
+	// 生效的试用档记录与模型冷却同等看待：记录到期或被清除后按“冷却已结束”离开
+	modelUntil := p.planHoldUntilLocked(account)
 	for key := range account.runtime.Cooldowns {
 		if key != globalCooldownKey {
 			modelUntil = max(modelUntil, p.accountModelCoolingUntilLocked(account, cooldownModelID(key)))

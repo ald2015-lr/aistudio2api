@@ -370,6 +370,12 @@ func hasFunctionCall(content aistudio.Content) bool {
 	return false
 }
 
+// generateEntry 为调用 prepareGenerate 的入口带来的开关，零值为原有行为：imageAlias 为认 NB3 图片模型名后缀（-4k、-16x9 等）并按它改写请求
+// （只有 Gemini 原生与 OpenAI Chat 打开；Anthropic、Responses、Interactions 的生成请求带这类名称时与原先一样原名转发，见 applyModelAlias）
+type generateEntry struct {
+	imageAlias bool
+}
+
 // prepareGenerate 在发往上游前整理请求：先修正对话历史分轮，再解析模型名后缀（Omni 模型另整理视频设置）。
 // 各入口在此之前已按 OMNI_IGNORE_SYSTEM_PROMPT 去掉发给 Omni 视频模型的系统提示（见 omni_system.go），预填充判断与分轮合并按去掉后的对话进行。
 // 返回是否需要隐藏思维链；Omni 视频设置不成立（例如非第一轮指定视频任务、帧率不是 24fps）时返回参数错误，调用方在选号前按 400 返回
@@ -377,14 +383,15 @@ func hasFunctionCall(content aistudio.Content) bool {
 // 历史以模型的文字消息结尾（预填充、续写）时按解析后的模型处理：接受以模型轮结尾的模型（aistudio.NativePrefillModel，
 // 3.5 以前的模型与 gemma-）原样发送、靠模型原生续写（标记 PrefillTail，上游仍拒绝时生成服务改回补用户消息重试一次），
 // 其余模型在末尾补一条请模型从这里接着写的用户消息。
-// 模型消息里去掉了上游不接受的内联媒体时在请求日志写一行 WARN（个数与类型，见 dropModelHistoryMedia）
-func (s *server) prepareGenerate(ctx context.Context, request *aistudio.GenerateRequest) (bool, error) {
+// 模型消息里去掉了上游不接受的内联媒体时在请求日志写一行 WARN（个数与类型，见 dropModelHistoryMedia）。
+// entry 为入口带来的开关（零值为原有行为）：Gemini 原生与 OpenAI Chat 打开 imageAlias，Anthropic、Responses、Interactions 传零值
+func (s *server) prepareGenerate(ctx context.Context, request *aistudio.GenerateRequest, entry generateEntry) (bool, error) {
 	var dropped []string
 	request.Contents, _, dropped = normalizeTurnSplits(request.Contents)
 	if note := modelMediaDroppedNote(dropped); note != "" {
 		request.Notes = append(request.Notes, note)
 	}
-	hide, err := s.applyModelAlias(ctx, request)
+	hide, err := s.applyModelAlias(ctx, request, entry)
 	if err != nil || !aistudio.EndsWithModelText(request.Contents) {
 		return hide, err
 	}

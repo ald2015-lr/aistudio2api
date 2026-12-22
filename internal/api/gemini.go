@@ -118,6 +118,10 @@ type geminiPart struct {
 	} `json:"codeExecutionResult"`
 	SpeechMetadata      *aistudio.SpeechMetadata `json:"speechMetadata"`
 	SpeechMetadataSnake *aistudio.SpeechMetadata `json:"speech_metadata"`
+	// ImageMetadata 为图片的参考图角色 {referenceType}（Nano Banana 3，见 imageReferenceType 与 applyImageReferences）：按原文收下，
+	// 写成任何值都不因类型报错（与没有这个字段时相同），只对 NB3 范围校验
+	ImageMetadata      json.RawMessage `json:"imageMetadata"`
+	ImageMetadataSnake json.RawMessage `json:"image_metadata"`
 }
 
 func (p geminiPart) speechMetadata() *aistudio.SpeechMetadata {
@@ -180,9 +184,21 @@ type geminiTranscriptionConfig struct {
 	SmartTranscription bool     `json:"smartTranscription"`
 }
 
+// geminiImageConfig 为 generationConfig.imageConfig，也用于 generationConfig.responseFormat 的 image（宽高比与尺寸整个替换 imageConfig 的；
+// 那里的 task、outputMimeType、outputCompressionQuality、imageOutputOptions 不读，imageConfig 里的 mimeType 也不读）。两处共用这一个类型：
+// 写成非对象时解码报错的文案带类型名，换类型会让所有模型的 400 文案变样
 type geminiImageConfig struct {
 	AspectRatio string `json:"aspectRatio"`
 	ImageSize   string `json:"imageSize"`
+	// Background、Task 为 NB3 范围的背景与任务，OutputMIMEType、OutputCompressionQuality、ImageOutputOptions（imageConfig 里）与
+	// MIMEType（responseFormat.image 里）为 NB3 范围在本机转换的输出格式（见 image_options.go）：按原文收下，只在合并目录判为 NB3 范围时
+	// 解析与校验，其他模型写了类型不对的值也不报错（与原先忽略未知字段相同）
+	Background               json.RawMessage `json:"background"`
+	Task                     json.RawMessage `json:"task"`
+	OutputMIMEType           json.RawMessage `json:"outputMimeType"`
+	OutputCompressionQuality json.RawMessage `json:"outputCompressionQuality"`
+	ImageOutputOptions       json.RawMessage `json:"imageOutputOptions"`
+	MIMEType                 json.RawMessage `json:"mimeType"`
 }
 
 // geminiVideoConfig 为 generationConfig.videoConfig 扩展字段：task 取 Interactions API video_config.task 的取值，
@@ -384,7 +400,7 @@ func (s *server) handleGeminiModel(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if model, ok := lookupLongPublicModel(models, modelID); ok {
+	if model, ok := lookupLongPublicModel(models, modelID, true); ok {
 		writeJSON(w, http.StatusOK, geminiModelObject(model))
 		return
 	}
@@ -496,6 +512,14 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 	}
 	// 转换之后不再读原始 contents 与系统指令（之后只用 generateRequest）：放掉它们，之后在这里再读 request 时也不会让原文常驻
 	request.Contents, request.SystemInstruction, request.SystemInstructionSnake = nil, nil, nil
+	// 用户消息里图片的参考图角色（imageMetadata.referenceType）在恢复媒体链接、模型历史 SVG 改写与整理分轮之前按客户端写的原样决定（countTokens
+	// 同样）：NB3 范围写错时 400，其他模型与 model 消息里的写一行说明；写对的留到整理分轮之后在图片后插说明（见 insertImageReferences）
+	if err := s.applyImageReferences(r.Context(), &generateRequest); err != nil {
+		writeGeminiInvalid(w, err)
+		return
+	}
+	// NB3 范围才生效的图片参数（背景、任务与输出格式）：生成时按合并目录决定是否生效、要不要在本机转换格式（见 applyImageOptions）；countTokens 不用（计数不看 generationConfig）
+	imageOptions := request.GenerationConfig.imageOptions()
 	// 历史函数调用的签名缺失或为占位值（new-api 回程丢掉真签名，下一轮写 context_engineering_is_the_way_to_go）时，
 	// 按调用 ID（new-api 原样带回本服务输出的 call_local_*）补回本进程在同一模型、号池签发过的真实签名，Gemini 3 才能拿到前几步的思考上下文（见 thoughtSignatureStore）
 	if restored := s.thoughtSignatures.Restore(s.thoughtSignatureScope(r.Context(), generateRequest.Model), generateRequest.Contents); restored > 0 {
@@ -506,13 +530,16 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 	s.prepareClientSystem(r.Context(), &generateRequest)
 	// 回传历史里本服务的媒体链接与 fileData 恢复为媒体输入（见 restoreMediaLinks）
 	s.restoreMediaLinks(r.Context(), &generateRequest)
+	// 模型历史里的 SVG 改为源码文字（见 svg_history.go）：在恢复媒体链接之后（从链接恢复出的也算）、整理分轮之前，countTokens 同样，
+	// 计数与实际发送的内容一致
+	convertSVGHistory(&generateRequest)
 	switch method {
 	case "countTokens":
 		s.handleGeminiCountTokens(w, r, generateRequest)
 	case "generateContent":
-		s.handleGeminiGenerate(w, r, generateRequest, false)
+		s.handleGeminiGenerate(w, r, generateRequest, imageOptions, false)
 	case "streamGenerateContent":
-		s.handleGeminiGenerate(w, r, generateRequest, true)
+		s.handleGeminiGenerate(w, r, generateRequest, imageOptions, true)
 	default:
 		writeGeminiError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "unknown method: "+method)
 	}
@@ -530,7 +557,7 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		}
 	}
 	contents := make([]aistudio.Content, 0, len(request.Contents))
-	for _, content := range request.Contents {
+	for contentIndex, content := range request.Contents {
 		if content.Role == "system" || content.Role == "developer" {
 			// contents 里 role 为 system、developer 的消息（中转与 Agent 框架按 OpenAI 写法转来的系统消息，原先按不支持的角色返回 400）：
 			// 出现在任何对话消息之前的并入系统指令（另起一行接在 systemInstruction 之后）；对话中途的留在原位，与 Anthropic 的 system 角色消息
@@ -560,6 +587,12 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		if len(parts) == 0 {
 			continue
 		}
+		// 参考图角色的位置补上客户端写的消息下标（在跳过系统消息与空消息之前就确定，报错时是客户端请求里的位置）
+		for index := range parts {
+			if parts[index].ImageReferenceType != "" {
+				parts[index].ImageReferencePath = fmt.Sprintf("contents[%d].%s", contentIndex, parts[index].ImageReferencePath)
+			}
+		}
 		role, err := geminiRole(content.Role)
 		if err != nil {
 			return aistudio.GenerateRequest{}, err
@@ -568,8 +601,8 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 			role = aistudio.RoleTool
 		}
 		if role == aistudio.RoleAssistant {
-			// 模型轮文本里内联的 Markdown 图片（中转把 inlineData 转成的 data URI）拆回图片，见 restoreAssistantInlineImages
-			parts = restoreAssistantInlineImages(parts)
+			// 模型轮文本里内联的 Markdown 图片（中转把 inlineData 转成的 data URI）拆回图片，SVG 拆成源码文字，见 restoreAssistantInlineImages
+			parts = restoreAssistantInlineImages(parts, true)
 		}
 		contents = append(contents, aistudio.Content{Role: role, Parts: parts})
 	}
@@ -659,6 +692,50 @@ func (config geminiGenerationConfig) mediaResolution() string {
 		return config.MediaResolution
 	}
 	return config.MediaResolutionSnake
+}
+
+// imageOptions 收集 NB3 范围才生效的图片参数原文（见 image_options.go）：背景依次为 imageConfig.background、各项 responseFormat.image.background
+// （按出现顺序，后写的优先），任务为 imageConfig.task；输出格式依次为 imageConfig 的 outputMimeType 与 outputCompressionQuality、
+// imageConfig.imageOutputOptions 的 mimeType 与 compressionQuality、各项 responseFormat.image.mimeType（后写的优先，与原项目 v0.4.1 相同）。
+// 宽高比与尺寸照旧在 toGenerateRequest 里写进 Config.ImageConfig
+func (config geminiGenerationConfig) imageOptions() imageRequestOptions {
+	options := imageRequestOptions{field: geminiImageConfigField}
+	if image := config.ImageConfig; image != nil {
+		options.background = append(options.background, imageOptionRaw{field: geminiImageConfigField, raw: image.Background})
+		options.task = image.Task
+		options.output = append(options.output, imageOutputRaw{
+			mimeField: geminiImageConfigField + ".outputMimeType", mime: image.OutputMIMEType, allowWebP: true,
+			compressionField: geminiImageConfigField + ".outputCompressionQuality", compression: image.OutputCompressionQuality,
+		})
+		options.output = append(options.output, geminiImageOutputOptions(image.ImageOutputOptions))
+	}
+	for _, format := range config.ResponseFormat {
+		if image := format.Image; image != nil {
+			options.background = append(options.background, imageOptionRaw{field: geminiImageResponseFormatField, raw: image.Background})
+			options.output = append(options.output, imageOutputRaw{mimeField: geminiImageResponseFormatField + ".mimeType", mime: image.MIMEType})
+		}
+	}
+	return options
+}
+
+// geminiImageOutputOptions 读取 imageConfig.imageOutputOptions 原文（{mimeType, compressionQuality}）：省略与 null 为没写；写了值但不是对象时
+// 记下（NB3 范围按写错 400，其他模型只写说明）
+func geminiImageOutputOptions(raw json.RawMessage) imageOutputRaw {
+	field := geminiImageConfigField + ".imageOutputOptions"
+	item := imageOutputRaw{mimeField: field + ".mimeType", compressionField: field + ".compressionQuality", allowWebP: true}
+	if !imageOptionPresent(raw) {
+		return item
+	}
+	var nested struct {
+		MIMEType           json.RawMessage `json:"mimeType"`
+		CompressionQuality json.RawMessage `json:"compressionQuality"`
+	}
+	if json.Unmarshal(raw, &nested) != nil {
+		item.notObject = field
+		return item
+	}
+	item.mime, item.compression = nested.MIMEType, nested.CompressionQuality
+	return item
 }
 
 // validate 只拒绝无法遵守的多候选；frequencyPenalty、presencePenalty、responseLogprobs、logprobs
@@ -832,11 +909,11 @@ func mapGeminiParts(input []geminiPart) ([]aistudio.Part, bool, error) {
 			}
 			// 解码后放掉 base64 原文：转换其余分段期间不再同时持有原文与解码结果（之后没有地方再读 inlineData.data）
 			inline.Data = ""
-			parts = append(parts, aistudio.Part{
+			parts = append(parts, imageReferencePart(aistudio.Part{
 				// 声明的类型不是文本类、内容却是文本时按 text/plain 发送（见 attachmentMIME）
 				InlineData:       normalizedImageBlob(attachmentMIME(mime, data), data),
 				ThoughtSignature: part.ThoughtSignature,
-			})
+			}, part, index))
 		case file != nil:
 			uri := file.URI()
 			if uri == "" {
@@ -849,14 +926,14 @@ func mapGeminiParts(input []geminiPart) ([]aistudio.Part, bool, error) {
 				mime = mimeForFilename(file.DisplayName, mimeForFilename(geminiFileURIPath(uri), ""))
 			}
 			if media, ok := aistudio.ExternalMediaForURL(uri); ok {
-				parts = append(parts, aistudio.Part{ExternalMedia: media, ThoughtSignature: part.ThoughtSignature})
+				parts = append(parts, imageReferencePart(aistudio.Part{ExternalMedia: media, ThoughtSignature: part.ThoughtSignature}, part, index))
 			} else {
-				parts = append(parts, aistudio.Part{
+				parts = append(parts, imageReferencePart(aistudio.Part{
 					File: &aistudio.FileRef{
 						ID: uri, Name: file.DisplayName, MIME: mime,
 					},
 					ThoughtSignature: part.ThoughtSignature,
-				})
+				}, part, index))
 			}
 		case part.FunctionCall != nil:
 			if part.FunctionCall.Name == "" {
@@ -1141,6 +1218,8 @@ func geminiFileURIPath(uri string) string {
 
 func (s *server) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request, request aistudio.GenerateRequest) {
 	contents, _ := normalizeTurns(request.Contents)
+	// 参考图角色的说明与生成时经同一个函数插入（NB3 在图片后插同样的说明），计数与实际发送的内容一致
+	contents = insertImageReferences(contents)
 	count, err := s.service.CountTokens(r.Context(), aistudio.TokenCountRequest{
 		Model: s.resolveModelName(r.Context(), request.Model), System: request.System, Contents: contents,
 		Tools: request.Tools,
@@ -1154,8 +1233,18 @@ func (s *server) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request,
 	writeJSON(w, http.StatusOK, map[string]int64{"totalTokens": count.InputTokens})
 }
 
-func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, request aistudio.GenerateRequest, stream bool) {
-	hideThought, err := s.prepareGenerate(r.Context(), &request)
+func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, request aistudio.GenerateRequest, imageOptions imageRequestOptions, stream bool) {
+	// 模型名的 NB3 图片后缀（-4k、-16x9 等）只在 Gemini 原生与 OpenAI Chat 入口改写请求（见 applyModelAlias）
+	hideThought, err := s.prepareGenerate(r.Context(), &request, generateEntry{imageAlias: true})
+	if err != nil {
+		writeGeminiInvalid(w, err)
+		return
+	}
+	// NB3 范围用户消息里写对的参考图角色（applyImageReferences 已决定）在整理分轮之后插说明：图片后紧跟一段英文说明（countTokens 同样）
+	request.Contents = insertImageReferences(request.Contents)
+	// 背景、任务与输出格式在模型名解析之后按合并目录决定：NB3 范围校验并写进图片设置（写错时 400），其他模型忽略并写一行说明；
+	// format 为要在本机转换的输出格式（没要求或不转换时为 nil）
+	format, err := s.applyImageOptions(r.Context(), &request, imageOptions)
 	if err != nil {
 		writeGeminiInvalid(w, err)
 		return
@@ -1171,12 +1260,14 @@ func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	events = withHiddenReasoning(r.Context(), events, hideThought)
+	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
+	events = convertImageEvents(r.Context(), events, format)
 	if stream {
 		// 额度用完改用了其他模型时 modelVersion 报告实际使用的模型（流式收到首个事件后才确定，流内各块另按它更新，见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)
 		// 隐藏思维链时首个事件（思考）在过滤中被丢掉，提交响应头后要等下一个可见事件或一个心跳间隔才有数据：按首个事件没到处理，
-		// 提交时照样写一块心跳（多一块对客户端没有副作用）
-		s.streamGemini(w, r, request, events, eventReady && !hideThought)
+		// 提交时照样写一块心跳（多一块对客户端没有副作用）。转换图片格式时同样（首个事件要经过转换的过滤才交出，是图片时还要等转换完）
+		s.streamGemini(w, r, request, events, eventReady && !hideThought && format == nil)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events, nil)
@@ -1481,15 +1572,7 @@ func geminiGroundingMetadata(metadata aistudio.GroundingMetadata) map[string]any
 	return output
 }
 
-func geminiFinishReason(reason string, promptBlocked bool) string {
-	if blocked, ok := promptBlockedReason(reason, promptBlocked); ok {
-		// long- 救援轮的请求被 promptFeedback 拦截（抗截断判定表第 17 行，结束原因带“输入被拦截”标记，见 promptBlockedReason）：拦截原因
-		// 按对应的枚举（SAFETY、BLOCKLIST、PROHIBITED_CONTENT、IMAGE_SAFETY 等），other、unspecified 与不认识的编号为 OTHER，不报成 STOP
-		if finishFiltered(blocked, false) {
-			return geminiFinishReason(blocked, false)
-		}
-		return "OTHER"
-	}
+func geminiFinishReason(reason string) string {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "", "stop", "stop_sequence":
 		return "STOP"
@@ -1567,19 +1650,15 @@ func geminiProviderFinishMessage(reason string) string {
 }
 
 // setGeminiFinish 写入终止原因；抗截断救不回时 finishMessage 按真实原因写一句说明（见 geminiProviderFinishMessage），否则上游给出
-// finishMessage 时原样作为 finishMessage，没有时只为 long- 救援轮的请求被拦截（prompt_*，写拦截原因的官方说明，与第一轮就被拦截时
-// 400 的错误消息同一套文案）、missing_thought_signature 与无法映射的 provider_* 原因补一段说明
+// finishMessage 时原样作为 finishMessage，没有时只为 missing_thought_signature 与无法映射的 provider_* 原因补一段说明
 func setGeminiFinish(candidate map[string]any, result *generationResult) {
 	reason := result.finishReason
-	candidate["finishReason"] = geminiFinishReason(reason, result.promptBlocked)
+	candidate["finishReason"] = geminiFinishReason(reason)
 	normalized := strings.ToLower(strings.TrimSpace(reason))
-	blocked, promptBlocked := promptBlockedReason(reason, result.promptBlocked)
 	if provider := strings.ToLower(strings.TrimSpace(result.providerReason)); provider != "" {
 		candidate["finishMessage"] = geminiProviderFinishMessage(provider)
 	} else if message := upstreamFinishMessage(result.events); message != "" {
 		candidate["finishMessage"] = message
-	} else if promptBlocked {
-		candidate["finishMessage"] = blockedPromptMessage(blocked)
 	} else if normalized == "missing_thought_signature" {
 		candidate["finishMessage"] = "Missing thought signature"
 	} else if strings.HasPrefix(normalized, "provider_") {

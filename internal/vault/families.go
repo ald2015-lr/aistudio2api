@@ -40,6 +40,7 @@ const (
 	familyWarnPrimaryInMembers  = "primary_in_members"
 	familyWarnMissingBlank      = "maybe_missing_blank"
 	familyWarnNameIgnored       = "name_ignored"
+	familyWarnExpiryIgnored     = "expiry_ignored"
 	familyWarnCommentSplit      = "comment_split"
 	familyHintLooksLikeName     = "looks_like_name"
 	familyBatchPrimaryRepeated  = "primary_repeated"
@@ -84,7 +85,7 @@ func emptyFamilyDoc() *familyDoc { return newFamilyDoc(nil) }
 
 func familyRecords(doc *familyDoc) int { return len(doc.groups) }
 
-// familiesFile 为 families.json 的格式（版本 1）
+// familiesFile 为 families.json 的格式：版本 1 没有到期日；版本 2 的组多一个 expires_on（有任何组填了到期日时才写版本 2）
 type familiesFile struct {
 	Version int           `json:"version"`
 	SavedAt time.Time     `json:"saved_at"`
@@ -92,23 +93,76 @@ type familiesFile struct {
 	Groups  []FamilyGroup `json:"groups"`
 }
 
-// decodeFamilies 载入并校验不变式：id 唯一且格式正确；主邮箱与成员都是合法邮箱；同一邮箱在全部组里最多出现一次；颜色 0–11；seq、rev ≥ 0。
+// familyRecord 为读文件时的一个组：expires_on 先按原始 JSON 读进来、再按版本解释（外层字段盖过 FamilyGroup 里的同名字段），
+// 版本 1 里人工加的这个字段不论值是什么都忽略，不会因为类型不对整份文件读不出
+type familyRecord struct {
+	FamilyGroup
+	ExpiresOn json.RawMessage `json:"expires_on"`
+}
+
+// familiesFileRecords 为读文件用的结构。SavedAt 读后不用，留着是为了与以前一样校验：saved_at 写坏（不是时间）时整份文件读不出，
+// 进只读错误状态，不会在下次写盘时被悄悄改写
+type familiesFileRecords struct {
+	Version int            `json:"version"`
+	SavedAt time.Time      `json:"saved_at"`
+	WriteID string         `json:"write_id"`
+	Groups  []familyRecord `json:"groups"`
+}
+
+var expiryPattern = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+
+// validExpiry 判断到期日是 YYYY-MM-DD 写法、真实存在、年份 2000–2100 的日期（不带时区，只精确到天）
+func validExpiry(value string) bool {
+	if !expiryPattern.MatchString(value) {
+		return false
+	}
+	day, err := time.Parse(time.DateOnly, value)
+	return err == nil && day.Year() >= 2000 && day.Year() <= 2100
+}
+
+// recordExpiry 为版本 2 文件里一个组的到期日：没有这个字段、null 或空串为没填；不是字符串或不是合法日期时 ok 为假
+func recordExpiry(raw json.RawMessage) (string, bool) {
+	if len(raw) == 0 {
+		return "", true
+	}
+	var value *string
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return "", false
+	}
+	if value == nil || *value == "" {
+		return "", true
+	}
+	return *value, validExpiry(*value)
+}
+
+// decodeFamilies 载入并校验不变式：id 唯一且格式正确；主邮箱与成员都是合法邮箱；同一邮箱在全部组里最多出现一次；颜色 0–11；seq、rev ≥ 0；
+// 版本 2 的到期日为空或合法日期。版本 1 一律视为没有到期日（同一版本内未知字段读时忽略）；版本 3 及以上不认识。
 // 人工编辑造出的空成员组照常载入
 func decodeFamilies(data []byte) (*familyDoc, *loadProblem) {
 	if problem := checkJSON(data); problem != nil {
 		return nil, problem
 	}
-	var file familiesFile
+	var file familiesFileRecords
 	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, jsonProblem(err)
 	}
-	if file.Version != fileVersion {
+	if file.Version < familiesBaseVersion || file.Version > familiesVersion {
 		return nil, versionProblem(file.Version)
 	}
+	groups := make([]FamilyGroup, len(file.Groups))
 	ids := map[string]bool{}
 	emails := map[string]bool{}
 	for index := range file.Groups {
-		group := &file.Groups[index]
+		group := &groups[index]
+		*group = file.Groups[index].FamilyGroup
+		group.ExpiresOn = ""
+		if file.Version != familiesBaseVersion {
+			expiry, ok := recordExpiry(file.Groups[index].ExpiresOn)
+			if !ok {
+				return nil, invalidProblem(index, "到期日不是 YYYY-MM-DD 写法的真实日期（2000–2100 年）")
+			}
+			group.ExpiresOn = expiry
+		}
 		if !familyIDPattern.MatchString(group.ID) {
 			return nil, invalidProblem(index, "家庭组编号不合法")
 		}
@@ -143,17 +197,25 @@ func decodeFamilies(data []byte) (*familyDoc, *loadProblem) {
 			group.Members[position] = normalized
 		}
 	}
-	doc := newFamilyDoc(file.Groups)
+	doc := newFamilyDoc(groups)
 	doc.writeID = file.WriteID
 	return doc, nil
 }
 
+// encodeFamilies 写文件：有任何组填了到期日时写版本 2，否则写版本 1（expires_on 为 omitempty，不用到期日时写出的文件与以前逐字节相同）
 func encodeFamilies(doc *familyDoc, writeID string, savedAt time.Time) []byte {
 	groups := doc.groups
 	if groups == nil {
 		groups = []FamilyGroup{}
 	}
-	data, _ := json.MarshalIndent(familiesFile{Version: fileVersion, SavedAt: savedAt.UTC(), WriteID: writeID, Groups: groups}, "", "  ")
+	version := familiesBaseVersion
+	for index := range groups {
+		if groups[index].ExpiresOn != "" {
+			version = familiesVersion
+			break
+		}
+	}
+	data, _ := json.MarshalIndent(familiesFile{Version: version, SavedAt: savedAt.UTC(), WriteID: writeID, Groups: groups}, "", "  ")
 	return append(data, '\n')
 }
 
@@ -561,8 +623,9 @@ func (work *familyWork) memberPrimaryConflict(target *FamilyGroup, members []str
 }
 
 // assign 让 target（nil 为新建）成为“primary + members”：其他组里的这些邮箱移过来（被移空的组自动解散），
-// target 原有、不在新名单里的移出。调用前已检查过拒绝条件
-func (work *familyWork) assign(target *FamilyGroup, primary string, members []string, name string, color *int, result *FamilyBlockResult) *FamilyGroup {
+// target 原有、不在新名单里的移出。名称、颜色、到期日只用在新建的组上；替换成员与换主原地改原组，它的名称、颜色、到期日都沿用。
+// 调用前已检查过拒绝条件
+func (work *familyWork) assign(target *FamilyGroup, primary string, members []string, name string, color *int, expiresOn string, result *FamilyBlockResult) *FamilyGroup {
 	if target != nil && target.Primary == primary && sameStringSet(target.Members, members) {
 		result.Status = familyUnchanged
 		return target
@@ -575,7 +638,8 @@ func (work *familyWork) assign(target *FamilyGroup, primary string, members []st
 		work.removeMember(from, email)
 		result.Moved = append(result.Moved, MovedEmail{Email: email, FromGroup: from.ID, FromPrimary: from.Primary})
 		if len(from.Members) == 0 {
-			result.Dissolved = append(result.Dissolved, DissolvedGroup{GroupID: from.ID, Primary: from.Primary, Name: from.Name, Color: from.Color})
+			result.Dissolved = append(result.Dissolved, DissolvedGroup{GroupID: from.ID, Primary: from.Primary, Name: from.Name, Color: from.Color,
+				ExpiresOn: from.ExpiresOn})
 			work.dissolve(from)
 		}
 	}
@@ -588,7 +652,7 @@ func (work *familyWork) assign(target *FamilyGroup, primary string, members []st
 		work.maxSeq++
 		group := &FamilyGroup{
 			ID: work.newID(func(id string) bool { return work.byID[id] != nil }), Seq: work.maxSeq, Rev: 1, Name: name, Color: groupColor,
-			Primary: primary, Members: slices.Clone(members), CreatedAt: work.now, UpdatedAt: work.now,
+			Primary: primary, Members: slices.Clone(members), ExpiresOn: expiresOn, CreatedAt: work.now, UpdatedAt: work.now,
 		}
 		work.groups = append(work.groups, group)
 		work.byID[group.ID] = group
@@ -664,8 +728,8 @@ func rejectMemberIsPrimary(result *FamilyBlockResult, conflictGroup *FamilyGroup
 	result.Detail = detail
 }
 
-// applyBlock 按冲突规则应用一块（录入与新建共用）；被拒绝的块不改动任何组
-func (work *familyWork) applyBlock(result *FamilyBlockResult, primary string, members []string, tokens map[string]emailToken, name string, color *int) {
+// applyBlock 按冲突规则应用一块（录入与新建共用）；被拒绝的块不改动任何组。落到已有组时，填写的名称与到期日不采用（与原组不同时提示）
+func (work *familyWork) applyBlock(result *FamilyBlockResult, primary string, members []string, tokens map[string]emailToken, name string, color *int, expiresOn string) {
 	target := work.blockTarget(primary, members)
 	if conflictGroup := work.memberPrimaryConflict(target, members); conflictGroup != nil {
 		rejectMemberIsPrimary(result, conflictGroup, tokens)
@@ -678,7 +742,10 @@ func (work *familyWork) applyBlock(result *FamilyBlockResult, primary string, me
 	if target != nil && name != "" && name != target.Name {
 		result.Warnings = appendOnce(result.Warnings, familyWarnNameIgnored)
 	}
-	group := work.assign(target, primary, members, name, color, result)
+	if target != nil && expiresOn != "" && expiresOn != target.ExpiresOn {
+		result.Warnings = appendOnce(result.Warnings, familyWarnExpiryIgnored)
+	}
+	group := work.assign(target, primary, members, name, color, expiresOn, result)
 	describe(result, group)
 }
 
@@ -736,7 +803,7 @@ func applyFamilyImport(doc *familyDoc, blocks []*familyBlock, now time.Time, new
 			continue
 		}
 		result.Primary, result.Members = block.primary, slices.Clone(block.members)
-		work.applyBlock(&result, block.primary, block.members, block.tokens, block.name, nil)
+		work.applyBlock(&result, block.primary, block.members, block.tokens, block.name, nil, "")
 		results = append(results, result)
 	}
 	imported := FamilyImportResult{Summary: summarizeFamilies(results), BatchWarnings: batchWarnings(blocks), Blocks: results}
@@ -786,6 +853,19 @@ func normalizeMembership(primaryText string, memberTexts []string) (familyMember
 	return membership, nil
 }
 
+// normalizeExpiry 校验新建与编辑带来的到期日：不带为 nil（不改）；空串为清除（新建时等于没填）；其余必须是 YYYY-MM-DD 写法的
+// 真实日期、年份 2000–2100（不去空白，不认别的写法）。文案固定，不回显请求里的值
+func normalizeExpiry(value *string) (*string, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if *value != "" && !validExpiry(*value) {
+		return nil, invalidField("到期日应为 YYYY-MM-DD 写法的真实日期（2000–2100 年），清除请传空字符串")
+	}
+	text := *value
+	return &text, nil
+}
+
 // normalizeGroupName 校验名称：去首尾空白后最多 40 个字符、不含控制字符与 Tab
 func normalizeGroupName(name *string) (*string, error) {
 	if name == nil {
@@ -805,8 +885,8 @@ func validateColor(color *int) error {
 	return nil
 }
 
-// applyFamilyCreate 新建家庭组（规则与录入的一块相同：主邮箱已是某组主邮箱时按替换处理）
-func applyFamilyCreate(doc *familyDoc, membership familyMembership, name string, color *int, now time.Time, newID func(exists func(string) bool) string) (FamilyBlockResult, *familyDoc, bool) {
+// applyFamilyCreate 新建家庭组（规则与录入的一块相同：主邮箱已是某组主邮箱时按替换处理，名称、颜色、到期日不采用）
+func applyFamilyCreate(doc *familyDoc, membership familyMembership, name string, color *int, expiresOn string, now time.Time, newID func(exists func(string) bool) string) (FamilyBlockResult, *familyDoc, bool) {
 	work := newFamilyWork(doc, now, newID)
 	result := FamilyBlockResult{Index: 1, Primary: membership.primary, Members: slices.Clone(membership.members), Warnings: slices.Clone(membership.warnings)}
 	if 1+len(membership.members) > MaxGroupEmails {
@@ -816,7 +896,7 @@ func applyFamilyCreate(doc *familyDoc, membership familyMembership, name string,
 	if len(membership.members) > 5 {
 		result.Warnings = append(result.Warnings, familyWarnOverFive)
 	}
-	work.applyBlock(&result, membership.primary, membership.members, membership.tokens, name, color)
+	work.applyBlock(&result, membership.primary, membership.members, membership.tokens, name, color, expiresOn)
 	if result.Status == familyRejected || !work.changed {
 		return result, doc, false
 	}
@@ -833,11 +913,12 @@ func attachGroup(result *FamilyBlockResult, doc *familyDoc) {
 	}
 }
 
-// familyEdit 为校验过的编辑请求
+// familyEdit 为校验过的编辑请求：expiresOn 为 nil 时不改，空串为清除
 type familyEdit struct {
 	rev        *int64
 	name       *string
 	color      *int
+	expiresOn  *string
 	primary    string
 	hasPrimary bool
 	members    []string
@@ -892,7 +973,7 @@ func applyFamilyEdit(doc *familyDoc, id string, edit familyEdit, now time.Time, 
 		if len(membership.members) > 5 {
 			result.Warnings = append(result.Warnings, familyWarnOverFive)
 		}
-		work.assign(target, membership.primary, membership.members, "", nil, &result)
+		work.assign(target, membership.primary, membership.members, "", nil, "", &result)
 	} else {
 		result.Status = familyUnchanged
 	}
@@ -903,6 +984,11 @@ func applyFamilyEdit(doc *familyDoc, id string, edit familyEdit, now time.Time, 
 	if edit.color != nil && *edit.color != target.Color {
 		work.recolor(target, *edit.color)
 		metaChanged, result.Recolored = true, true
+	}
+	// 到期日与改名同一写法：值变了才算改动（只改它时 rev 加 1、status 为 updated）；值相同不写盘
+	if edit.expiresOn != nil && *edit.expiresOn != target.ExpiresOn {
+		target.ExpiresOn = *edit.expiresOn
+		metaChanged, result.ExpiryChanged = true, true
 	}
 	if metaChanged {
 		work.changed = true

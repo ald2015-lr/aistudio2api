@@ -539,8 +539,9 @@ func (p *AccountPool) WarmWorkerStates(accountIDs []string, modelID string, minR
 				cooling && until.Sub(now) >= ShortCooldownMax,
 			Dead:          p.longCoolingLocked(account, modelID, now, minRemaining),
 			Unschedulable: unschedulableReasonLocked(account, now),
+			// 试用档记录挡住这个模型（见 plan_limits.go）同样算接不了：替换这个模型的 Worker 时优先换掉它
 			Unservable: modelID != "" && !p.accountSupportsAnyChannelLocked(account, selection) &&
-				!p.accountSupportsSelectionLocked(account, AccountSelection{ModelID: modelID}),
+				(!p.accountSupportsSelectionLocked(account, AccountSelection{ModelID: modelID}) || p.planLimitedLocked(account, selection)),
 		}
 	}
 	return states

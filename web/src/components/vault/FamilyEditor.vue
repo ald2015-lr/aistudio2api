@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { VaultApiError, api } from '@/api'
+import { expiryInputState, type FamilyStatus } from '@/familyTier'
 import { useI18n } from '@/i18n'
 import { vOverlayClose } from '@/overlay'
 import type { FamilyBlockResult, FamilyCreateInput, FamilyGroup, FamilyUpdateInput } from '@/types'
@@ -8,6 +9,7 @@ import {
   PALETTE_SIZE,
   famClass,
   familiesBySeq,
+  familyShortDay,
   groupById,
   groupMembers,
   normEmail,
@@ -22,8 +24,15 @@ import UiIcon from '../UiIcon.vue'
 // FamilyEditor 为新建或编辑家庭组的弹窗：名称、颜色、主邮箱、成员（一行一个，也接受同一行用 ----、逗号、顿号或空格分隔）。
 // 保存先按 dry-run 预览：有移动、移出、自动解散、换主或拒绝时在框内列出结果，按钮变成“确认保存”，确认时带预览的版本（期间
 // 家庭组被别处改过则 409，换成新预览）。新建时主邮箱已在某个组里（预览为替换、换主或未变化）不会新建：框内说明将更新那个
-// 已有家庭组、填写的名称与颜色不采用，确认后的提示也照实写。编辑时成员删到为空 = 解散（按钮变成“解散家庭组”）。弹窗里不叠确认框
-const props = defineProps<{ group?: FamilyGroup | undefined }>()
+// 已有家庭组、填写的名称、颜色与到期日不采用，确认后的提示也照实写。编辑时成员删到为空 = 解散（按钮变成“解散家庭组”）。弹窗里不叠确认框。
+// 到期日（需要续费或扣款的那一天）用日期框填、旁边“清除”；新建时填了才带，编辑时变了才带（空串为清除）。日期框里没填完整（删掉了
+// 某一段）时框的值也是空串，按 validity.badInput 认出来、不让保存，只有点“清除”才算清空。成员删空解散时，组带着到期日就写明会一起
+// 删除。保存后核对返回的到期日：旧版服务端会忽略这个字段、照样回成功，这时报错而不是提示成功。status 为这个组现在的分类（卡片
+// 传入）：现在是 Free 时提示填了会一直红
+const props = defineProps<{
+  group?: FamilyGroup | undefined
+  status?: FamilyStatus | undefined
+}>()
 const emit = defineEmits<{ close: [] }>()
 
 const { t, tf } = useI18n()
@@ -33,6 +42,10 @@ const name = ref(props.group?.name ?? '')
 const color = ref<number | null>(props.group?.color ?? null)
 const primary = ref(props.group?.primary ?? '')
 const membersText = ref((props.group?.members ?? []).join('\n'))
+// expiresOn 为日期框的值（YYYY-MM-DD；没填为空串）；dateIncomplete 为日期框里的日期没填完整（validity.badInput，见 checkDate）
+const expiresOn = ref(props.group?.expires_on ?? '')
+const dateInput = ref<HTMLInputElement | null>(null)
+const dateIncomplete = ref(false)
 const preview = shallowRef<FamilyBlockResult | null>(null)
 const saving = ref(false)
 const error = ref('')
@@ -51,6 +64,12 @@ function parseMembers(text: string): string[] {
 
 const members = computed(() => parseMembers(membersText.value))
 const willDissolve = computed(() => editing.value && members.value.length === 0)
+// dissolveExpiry 为成员删空解散时追加的一句：组带着到期日时写明会一起删除（与卡片上解散、移出最后一个成员的确认框同一句）
+const dissolveExpiry = computed(() =>
+  props.group?.expires_on
+    ? tf('family.dissolveConfirmExpiry', { date: familyShortDay(props.group.expires_on) })
+    : '',
+)
 
 const usage = computed(() => {
   const counts = Array.from({ length: PALETTE_SIZE }, () => 0)
@@ -73,6 +92,48 @@ function sameList(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index])
 }
 
+// expiryState 为日期框的状态（familyTier.ts 的 expiryInputState）；expiryValid 为可以保存：空（不填或清除）或真实存在的日期，
+// 没填完整的不行
+const expiryState = computed(() => expiryInputState(expiresOn.value, dateIncomplete.value))
+const expiryValid = computed(() => expiryState.value === 'empty' || expiryState.value === 'valid')
+// expiryChanged 为编辑时改了到期日（新建时为填了到期日）
+const expiryChanged = computed(() => expiresOn.value !== (props.group?.expires_on ?? ''))
+// freeWarning 为这一组现在是 Free（新鲜数据）却填了日期：会一直显示红色“未到期但已掉档”
+const freeWarning = computed(
+  () =>
+    expiresOn.value !== '' &&
+    props.status?.info.tier === 'Free' &&
+    props.status.info.fresh === true,
+)
+// primaryChangedNote 为编辑时换了主邮箱、组带着到期日：日期沿用，请核对
+const primaryChangedNote = computed(
+  () =>
+    editing.value &&
+    expiresOn.value !== '' &&
+    normEmail(primary.value) !== '' &&
+    normEmail(primary.value) !== props.group?.primary,
+)
+
+// checkDate 读日期框的 validity.badInput：没填完整时框的值为空串，v-model 会把 expiresOn 设成空串，不能当成清除。
+// 从空框开始填了一半时浏览器不发 input（值一直是空串），所以失焦、按键与保存前都再读一次
+function checkDate(): boolean {
+  dateIncomplete.value = dateInput.value?.validity.badInput === true
+  return dateIncomplete.value
+}
+
+function onDateInput(): void {
+  checkDate()
+  touched()
+}
+
+// clearExpiry 为“清除”：没填完整时 expiresOn 已是空串，v-model 不会去动框里残留的半个日期，这里直接清掉框的值
+function clearExpiry(): void {
+  expiresOn.value = ''
+  if (dateInput.value !== null) dateInput.value.value = ''
+  dateIncomplete.value = false
+  touched()
+}
+
 function createInput(dryRun: boolean, baseRevision?: string): FamilyCreateInput {
   const input: FamilyCreateInput = {
     dry_run: dryRun,
@@ -81,6 +142,7 @@ function createInput(dryRun: boolean, baseRevision?: string): FamilyCreateInput 
   }
   if (name.value.trim() !== '') input.name = name.value.trim()
   if (color.value !== null) input.color = color.value
+  if (expiresOn.value !== '') input.expires_on = expiresOn.value
   if (baseRevision !== undefined) input.base_revision = baseRevision
   return input
 }
@@ -93,6 +155,7 @@ function updateInput(dryRun: boolean, baseRevision?: string): FamilyUpdateInput 
   const nextPrimary = normEmail(primary.value)
   if (nextPrimary !== group.primary) input.primary = nextPrimary
   if (!sameList(members.value, groupMembers(group))) input.members = members.value
+  if (expiryChanged.value) input.expires_on = expiresOn.value
   if (baseRevision !== undefined) input.base_revision = baseRevision
   return input
 }
@@ -125,12 +188,13 @@ function groupText(group: { name?: string | undefined; primary: string }): strin
     : group.primary
 }
 
-// metaIgnored 为新建落到已有家庭组时填写了与原组不同的名称或颜色（不会采用）
+// metaIgnored 为新建落到已有家庭组时填写了与原组不同的名称、颜色或到期日（不会采用）
 function metaIgnored(existing: FamilyGroup | undefined): boolean {
   const typed = name.value.trim()
   return (
     (typed !== '' && typed !== (existing?.name ?? '')) ||
-    (color.value !== null && color.value !== existing?.color)
+    (color.value !== null && color.value !== existing?.color) ||
+    (expiresOn.value !== '' && expiresOn.value !== (existing?.expires_on ?? ''))
   )
 }
 
@@ -167,9 +231,20 @@ const rejected = computed(
   () => preview.value !== null && ['rejected', 'invalid'].includes(preview.value.status),
 )
 
+// expiryLost 为发了到期日、服务端却没有存下：返回的组没有这个日期（旧版服务端忽略不认识的字段、照样回成功）。
+// 新建落到已有家庭组时到期日按规则不采用，不算
+function expiryLost(result: FamilyBlockResult): boolean {
+  if (!expiryChanged.value || landsOnExisting(result)) return false
+  return (result.group?.expires_on ?? '') !== expiresOn.value
+}
+
 async function apply(baseRevision: string): Promise<void> {
   const result = await vaultWrite(request(false, baseRevision))
-  // 落到已有家庭组时名称与颜色不采用，写完之后那个组的名称、颜色不变，按写完的组判断有没有被忽略即可
+  if (expiryLost(result)) {
+    error.value = t('family.expiryNotSaved')
+    return
+  }
+  // 落到已有家庭组时名称、颜色与到期日不采用，写完之后那个组的这几项不变，按写完的组判断有没有被忽略即可
   const target = result.group_id === undefined ? undefined : groupById.value.get(result.group_id)
   vaultNotice(savedText(result, landsOnExisting(result) && metaIgnored(target)))
   emit('close')
@@ -180,6 +255,7 @@ async function save(): Promise<void> {
   saving.value = true
   error.value = ''
   try {
+    if (!willDissolve.value && checkDate()) return
     if (willDissolve.value) {
       await vaultWrite(api.dissolveFamily(props.group!.id, props.group!.rev))
       vaultNotice(t('family.dissolvedNotice'))
@@ -331,7 +407,66 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
             <span v-if="willDissolve" class="mt-1 block text-[11px] text-red-300">{{
               t('family.willDissolve')
             }}</span>
+            <span
+              v-if="willDissolve && dissolveExpiry !== ''"
+              class="mt-0.5 block text-[11px] text-red-300"
+              data-testid="family-dissolve-expiry"
+              >{{ dissolveExpiry }}</span
+            >
           </label>
+          <div data-testid="family-expiry-field">
+            <label class="mb-1 block text-xs text-gray-400" for="family-expires-on">{{
+              t('family.expiresOn')
+            }}</label>
+            <div class="flex items-center gap-2">
+              <input
+                id="family-expires-on"
+                ref="dateInput"
+                v-model="expiresOn"
+                class="input w-44"
+                type="date"
+                min="2000-01-01"
+                max="2100-12-31"
+                data-field="expires_on"
+                :aria-invalid="dateIncomplete || undefined"
+                @input="onDateInput"
+                @keyup="checkDate"
+                @blur="checkDate"
+              />
+              <button
+                v-if="expiresOn !== '' || dateIncomplete"
+                class="btn btn-sm"
+                type="button"
+                data-testid="family-expiry-clear"
+                @click="clearExpiry"
+              >
+                {{ t('family.expiresOnClear') }}
+              </button>
+            </div>
+            <p
+              v-if="dateIncomplete"
+              class="mt-1 text-[11px] text-red-300"
+              role="alert"
+              data-testid="family-expiry-incomplete"
+            >
+              {{ t('family.expiresOnIncomplete') }}
+            </p>
+            <p class="mt-1 text-[11px] leading-4 text-gray-500">{{ t('family.expiresOnHelp') }}</p>
+            <p
+              v-if="freeWarning"
+              class="mt-1 text-[11px] text-amber-300"
+              data-testid="family-expiry-free"
+            >
+              {{ t('family.expiresOnFree') }}
+            </p>
+            <p
+              v-if="primaryChangedNote"
+              class="mt-1 text-[11px] text-amber-300"
+              data-testid="family-expiry-primary"
+            >
+              {{ t('family.expiresOnPrimaryChanged') }}
+            </p>
+          </div>
 
           <div
             v-if="existingNote"
@@ -346,7 +481,9 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
           <FamilyChanges
             v-if="preview"
             :result="preview"
-            :omit-warnings="existingNote ? ['name_ignored', 'over_five'] : ['over_five']"
+            :omit-warnings="
+              existingNote ? ['name_ignored', 'expiry_ignored', 'over_five'] : ['over_five']
+            "
           />
           <p
             v-if="error"
@@ -367,7 +504,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', onKeydown))
             :disabled="
               saving ||
               rejected ||
-              (!willDissolve && (primary.trim() === '' || members.length === 0))
+              (!willDissolve && (primary.trim() === '' || members.length === 0 || !expiryValid))
             "
             :aria-busy="saving"
             @click="save"

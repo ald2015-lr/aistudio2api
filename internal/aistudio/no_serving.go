@@ -22,7 +22,8 @@ import (
 //     账户状态刚变化。候选索引没有而逐个核对有时作废候选索引（下次选号重建），app 层按同样的条件重试一次选号（输入超限后的再试除外），
 //     不占换号次数，按 ERROR 写一行摘要；
 //   - 模型不在这个号池的模型列表里（与 GET /v1/models 同口径，见 EligibleModelsIn）：目录列出它的账户都因权益、方法或启用的上游通道
-//     接不了，属于长期状态，按 404 NOT_FOUND 返回写明原因类别的英文说明，客户端与中转不必重试；
+//     接不了，属于长期状态，按 404 NOT_FOUND 返回写明原因类别的英文说明，客户端与中转不必重试。只因试用档记录（订阅不含此模型，
+//     见 plan_limits.go）、或只因它与权益不符时同样按 404 返回，原因写试用档（见 PlanOnly）；
 //   - 模型在列、重试后仍没有候选：暂时性原因，按 503 UNAVAILABLE 与 Retry-After 返回。
 //
 // 指定账户或绑定文件的选号不经这里，照原来的错误返回。线上定位时在同一秒内先后发一次文字、一次图片请求，对照失败请求的核对摘要与
@@ -38,6 +39,9 @@ const (
 	noCandidateReportMax = 64
 	// noServingRetryAfter 为模型在列、暂时没有账户能接时建议客户端重试的间隔（写 Retry-After）
 	noServingRetryAfter = 5 * time.Second
+	// planLimitedUnlistedReason 为模型不在列只因试用档记录（订阅不含此模型，见 plan_limits.go）时给客户端的英文原因（见 PlanOnly）：
+	// 沿用其他原因的句式，不含 new-api 等中转的自动禁用关键词
+	planLimitedUnlistedReason = "no account in this pool is on a Google AI plan that includes this model"
 )
 
 // NoCandidateReport 为生成选号没有候选时的核对结果（不含账户，写管理日志）
@@ -54,6 +58,8 @@ type NoCandidateReport struct {
 	// Listed 为号池里目录列出该模型的账户数；其后为这些账户接不了的原因分布，按先后只计一项：停用、不可调度（需要登录等）、不在这次选号范围
 	// （指定账户、限定或排除列表）、按目录与通道能接（Servable）、权益不符、方法不符、这次可用的通道都不支持
 	Listed, Disabled, NotReady, Scoped, Servable, Tier, Method, Unsupported int
+	// PlanLimited 为只因试用档记录（订阅不含此模型，见 plan_limits.go）接不了的账户数，排在权益不符之后计
+	PlanLimited int
 	// Draining 为目录列出的账户里排空中的（分类时按忙碌处理，不会造成没有候选），AccountPaused 为 Build 暂停的账户数
 	Draining, AccountPaused int
 	// PlaygroundEnabled、BuildEnabled 为两个上游通道是否启用，BuildPaused 为 Build 生成全局暂停
@@ -136,6 +142,9 @@ func (report NoCandidateReport) Text() string {
 		report.NotReady, report.Scoped, report.Tier, report.Method, report.Unsupported, report.Servable, report.Draining, listed, index,
 		report.IndexCandidates, cooling(report.IndexCoolingFound), report.BruteCandidates, cooling(report.BruteCoolingFound), playground, build,
 	)
+	if report.PlanLimited > 0 {
+		text += fmt.Sprintf(" | 试用档不派=%d", report.PlanLimited)
+	}
 	if report.Rebuilt {
 		text += " | 已作废候选索引（下次选号重建）"
 	}
@@ -145,16 +154,25 @@ func (report NoCandidateReport) Text() string {
 	return text
 }
 
-// UnlistedReason 返回模型不在这个号池的模型列表里时给客户端的英文原因（不含账户）：只有一种原因时写明是权益、方法还是启用的上游通道
+// PlanOnly 判断目录列出该模型的账户接不了只因试用档记录（订阅不含此模型，见 plan_limits.go），或只因它与权益不符：不看试用档记录时
+// 有账户能接（PlanLimited 大于 0），又没有方法不符、所选通道不支持的。TRIAL_PLAN_MODE=off 时 PlanLimited 总为 0，总为假
+func (report NoCandidateReport) PlanOnly() bool {
+	return report.PlanLimited > 0 && report.Method == 0 && report.Unsupported == 0
+}
+
+// UnlistedReason 返回模型不在这个号池的模型列表里时给客户端的英文原因（不含账户）：只有一种原因时写明是权益、方法、启用的上游通道还是
+// 试用档；只有试用档与权益不符两种时按试用档写（见 PlanOnly）
 func (report NoCandidateReport) UnlistedReason() string {
 	switch {
 	case report.Listed == 0:
 		return "no account in this pool lists this model in its catalog"
+	case report.PlanOnly():
+		return planLimitedUnlistedReason
 	case report.Tier > 0 && report.Method == 0 && report.Unsupported == 0:
 		return "no account in this pool has a subscription tier that allows this model"
-	case report.Method > 0 && report.Tier == 0 && report.Unsupported == 0:
+	case report.Method > 0 && report.Tier == 0 && report.Unsupported == 0 && report.PlanLimited == 0:
 		return "no account in this pool supports generating content with this model"
-	case report.Unsupported > 0 && report.Tier == 0 && report.Method == 0:
+	case report.Unsupported > 0 && report.Tier == 0 && report.Method == 0 && report.PlanLimited == 0:
 		channels := "none"
 		if len(report.EnabledChannels) > 0 {
 			channels = strings.Join(report.EnabledChannels, ", ")
@@ -165,15 +183,17 @@ func (report NoCandidateReport) UnlistedReason() string {
 }
 
 // NoServingAccountError 表示不固定账户的生成选号没有候选（见文件开头）：Summary 为核对摘要（中文，只写管理日志）；Listed 为模型在这个号池的
-// 模型列表里——为真时是暂时性原因，按 503 UNAVAILABLE 与 Retry-After（Until）返回；为假时是长期状态（权益、方法或启用的上游通道），按 404
-// NOT_FOUND 返回写明原因类别（Reason，英文）的说明，与 GET /v1/models 不列出它一致。
+// 模型列表里——为真时是暂时性原因，按 503 UNAVAILABLE 与 Retry-After（Until）返回；为假时是长期状态（权益、方法、启用的上游通道或试用档），
+// 按 404 NOT_FOUND 返回写明原因类别（Reason，英文）的说明，与 GET /v1/models 不列出它一致。PlanLimited 为不在列只因试用档记录（订阅不含
+// 此模型，见 NoCandidateReport.PlanOnly 与 MarkPlanLimited）：不发给 Google、不排队，MODEL_FALLBACKS 据此改用（见 app 的 modelQuotaEnd）。
 // 同时满足 errors.Is(err, ErrNoEligibleAccount)，换号、额度与文件复制等按“没有可用账户”的原规则处理不变
 type NoServingAccountError struct {
-	Model   string
-	Summary string
-	Listed  bool
-	Reason  string
-	Until   time.Time
+	Model       string
+	Summary     string
+	Listed      bool
+	Reason      string
+	Until       time.Time
+	PlanLimited bool
 }
 
 // NewNoServingAccountError 按核对结果构造没有候选的错误；now 为结束请求的时刻（模型在列时据此给出建议的重试时间）
@@ -183,15 +203,31 @@ func NewNoServingAccountError(report NoCandidateReport, now time.Time) *NoServin
 		err.Until = now.Add(noServingRetryAfter)
 	} else {
 		err.Reason = report.UnlistedReason()
+		err.PlanLimited = report.PlanOnly()
 	}
 	return err
 }
 
+// MarkPlanLimited 把不在列的没有候选改按试用档处理（对外原因与 PlanLimited，见 PlanOnly）：默认地址能借补充池服务付费模型、补充池里能接
+// 这个模型的账户都只因试用档记录接不了时由 app 调用（请求号池自己的核对只看本路由的账户）；note 追加到核对摘要。模型在列时不动
+func (e *NoServingAccountError) MarkPlanLimited(note string) {
+	if e == nil || e.Listed {
+		return
+	}
+	e.PlanLimited, e.Reason = true, planLimitedUnlistedReason
+	if note = strings.TrimSpace(note); note != "" {
+		e.Summary += " | " + note
+	}
+}
+
 func (e *NoServingAccountError) Error() string {
 	message := ErrNoEligibleAccount.Error() + "：模型 " + strings.TrimSpace(e.Model)
-	if e.Listed {
+	switch {
+	case e.Listed:
 		message += " 在号池的模型列表里，但这次选号没有账户能接这个请求"
-	} else {
+	case e.PlanLimited:
+		message += " 不在号池的模型列表里（目录列出它的账户都因试用档记录（订阅不含此模型）或权益接不了）"
+	default:
 		message += " 不在号池的模型列表里（目录列出它的账户都因权益、方法或启用的上游通道接不了）"
 	}
 	if summary := strings.TrimSpace(e.Summary); summary != "" {
@@ -378,6 +414,9 @@ func (p *AccountPool) noCandidateReportLocked(selection AccountSelection, now ti
 		case inPlayground && !modelAllowedByTier(model, account.BenefitTier) || p.tierRuleExcludesLocked(account, selection.ModelID):
 			// 目录的访问模式或权益规则（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS，含 Build 独有的模型）不允许账户的权益
 			report.Tier++
+		case p.planLimitedLocked(account, selection):
+			// 不看试用档记录时能接：只因订阅不含此模型被挡（见 plan_limits.go）
+			report.PlanLimited++
 		case inPlayground && strings.TrimSpace(selection.Method) != "" && !hasMethod(model, selection.Method):
 			report.Method++
 		default:

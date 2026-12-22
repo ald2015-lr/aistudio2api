@@ -186,7 +186,7 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"抗截断 | 已救回 | 轮数=", "app/long_output.go"},
 	{"抗截断 | 未救回，按 max_tokens 返回已写内容 | 轮数=", "app/long_output.go"},
 	{"抗截断 | 未救回，按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error） | 轮数=", "app/long_output.go"},
-	{"抗截断 | 救援轮被上游拦截，如实返回 | 结束原因=", "app/long_output.go"},
+	{"抗截断 | 救援轮结束原因读不出，如实返回 | 结束原因=", "app/long_output.go"},
 	{"抗截断 | 不续写：", "app/long_output.go"},
 	{" | 停止原因=", "app/long_output.go"},
 	{" | 最后错误=", "app/long_output.go"},

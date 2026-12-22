@@ -136,10 +136,10 @@ func (w *autoToolWatch) holdExpired() bool {
 }
 
 // mayFallback 判断这次发送以 finish 结束时扣着的事件还可能被兜底放弃（legacy 的轮末报告据此决定写不写）：还扣着事件、结束不属于 5.1 先排除的那一类
-// （hintExcludedFinish：明确拦截、malformed_response 等）、没有扣住满上限。扣着的事件都经第 2、3 步截住（或扣住的思考），resolve 第 1–3 项此时都成立，
+// （autoExcludedFinish：读不出的结束原因、上游拦截类结束原因、malformed_response 等）、没有扣住满上限。扣着的事件都经第 2、3 步截住（或扣住的思考），resolve 第 1–3 项此时都成立，
 // 只差第 4 项 commit（期限、次数、准入）要到 resolve 才知道
 func (w *autoToolWatch) mayFallback(finish *Event) bool {
-	return w.holding() && !hintExcludedFinish(finish) && !w.holdExpired()
+	return w.holding() && !autoExcludedFinish(finish) && !w.holdExpired()
 }
 
 // pass 放行一个事件（记下放行过思考、签名与本可截住的调用或片段以外的事件）

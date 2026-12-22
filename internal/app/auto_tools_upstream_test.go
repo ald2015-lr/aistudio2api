@@ -566,7 +566,7 @@ func TestAutoToolsDeniedRetryBoundAccount(t *testing.T) {
 
 // TestAutoToolsAskSearchAfterDisableSwitch 见 docs/auto-tools.md 4.6、10.D6 与合并后复查第二轮第 2 条：long-、提示“请联网搜索一下最新消息”，第一次发送已提前
 // 打开搜索（auto_search），随后本请求停用自动工具并换号（分不清原因的 429 写 L10；ACCOUNT_RPM_LIMIT=1 时 400 交给生成服务再试）。换号后的尝试已停用、
-// 搜索不由自动工具接手，但本请求已经自动打开过搜索：整个请求不写“要求联网但没开工具”一行，与管理页标签、diag_truncation.sh 按 auto_* 排除的口径一致。
+// 搜索不由自动工具接手，但本请求已经自动打开过搜索：整个请求不写“要求联网但没开工具”一行，与管理页标签、diag_truncation.sh 按 auto_search 排除的口径一致。
 // 对照：off 时照写一行
 func TestAutoToolsAskSearchAfterDisableSwitch(t *testing.T) {
 	answer := autoGoldenStream(autoGoldenText, autoGoldenStop)

@@ -117,13 +117,13 @@ func TestApplyModelAliasLongOutput(t *testing.T) {
 		"gemini-2.5-pro-medium", "vendor-model-low", "plain-chat", "gemini-3.8-flash-high-nothinking",
 	} {
 		plain := base(name)
-		plainHide, err := s.applyModelAlias(context.Background(), &plain)
+		plainHide, err := s.applyModelAlias(context.Background(), &plain, generateEntry{})
 		if err != nil || plain.LongOutput {
 			t.Fatalf("%s: 不带 long- 不应续写: %+v %v", name, plain, err)
 		}
 		for _, prefix := range []string{"long-", "LONG-", "Long-"} {
 			long := base(prefix + name)
-			longHide, err := s.applyModelAlias(context.Background(), &long)
+			longHide, err := s.applyModelAlias(context.Background(), &long, generateEntry{})
 			if err != nil || !long.LongOutput || longHide != plainHide {
 				t.Fatalf("%s%s: 应开启续写: %+v hide=%v %v", prefix, name, long, longHide, err)
 			}
@@ -142,7 +142,7 @@ func TestApplyModelAliasLongOutput(t *testing.T) {
 	}
 	for _, name := range []string{"long-image-model", "long-build-only-chat", "long-gemini-omni-1.1-flash"} {
 		request := base(name)
-		if _, err := s.applyModelAlias(context.Background(), &request); err != nil {
+		if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		want := strings.TrimPrefix(name, "long-")
@@ -152,7 +152,7 @@ func TestApplyModelAliasLongOutput(t *testing.T) {
 	}
 	for _, name := range []string{"long-unknown-model", "long-context-model"} {
 		request := base(name)
-		if _, err := s.applyModelAlias(context.Background(), &request); err != nil {
+		if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		if request.LongOutput || request.Model != name {
@@ -237,13 +237,13 @@ func TestLongOutputModelListing(t *testing.T) {
 
 // TestContinuationFinishReason 结束码 22（continuation）按长度截断映射，不当作上游特殊原因
 func TestContinuationFinishReason(t *testing.T) {
-	if got := openAIFinishReason("continuation", false, false); got != "length" {
+	if got := openAIFinishReason("continuation", false); got != "length" {
 		t.Fatalf("OpenAI = %q", got)
 	}
-	if got, _ := anthropicStop("continuation", false, false, ""); got != "max_tokens" {
+	if got, _ := anthropicStop("continuation", false, ""); got != "max_tokens" {
 		t.Fatalf("Anthropic = %q", got)
 	}
-	if got := geminiFinishReason("continuation", false); got != "MAX_TOKENS" {
+	if got := geminiFinishReason("continuation"); got != "MAX_TOKENS" {
 		t.Fatalf("Gemini = %q", got)
 	}
 	if got := providerFinishReason("continuation"); got != "" {

@@ -52,8 +52,8 @@ import (
 // 续写的后续轮次在 Generate 的原始上下文上发送（不用重发的上下文）：首事件计时不因续写的各轮重新起算。
 //
 // 流尾：每一轮的流尾 google.rpc 状态（见 decoder.go 的 playgroundTrailerError）在这一轮的帧之后、续写判断之前处理：完成帧 stop 之后的流尾错误
-// 按回答已完整处理（判定表第 15 行，见 completed_trailer.go）；完成帧为明确拦截、读不出、第 16a 行或只许有限几轮的结束原因时按结束原因判定，
-// 错误只交给生成服务处理账号状态（见 rescue.go 的 judgeAfterFinish）；其他流尾错误按判定表（5xx 断点续写、504 与 4xx 体面结束）。
+// 按回答已完整处理（判定表第 15 行，见 completed_trailer.go）；完成帧为上游拦截类、读不出、第 16a 行或只许有限几轮的结束原因时按结束原因判定
+// （错误不可续写时不在刚报错的账号上续写），错误只交给生成服务处理账号状态（见 rescue.go 的 judgeAfterFinish）；其他流尾错误按判定表（5xx 断点续写、504 与 4xx 体面结束）。
 //
 // 对客户端无感：各轮的正文、思考与工具事件按顺序接成一条流，用量与结束事件只在最后发一次（各轮用量合并，见 mergeContinuedUsage），
 // 不再续写时上游的 22 按 max_tokens 结束。第一轮还没向下游交出内容就失败时与普通请求相同（以该错误结束，由 Generate 重新生成、app 层换号）；
@@ -159,7 +159,7 @@ type ContinuationProgress struct {
 	// 首事件错误处理，见 app 包 generateForModel）
 	LogOnly bool
 	// Result 为 ContinuationResult 的结果：recovered（救回）、partial（救不回，交出已写内容）、failed（救不回，按配置返回错误）、
-	// blocked（救援轮被明确拦截）、extended（只有延长轮）；没有结果、只有不续写的原因时为空。Recovery 为写进账本 recovery 列的整串
+	// blocked（救援轮的结束原因读不出，如实结束）、extended（只有延长轮）；没有结果、只有不续写的原因时为空。Recovery 为写进账本 recovery 列的整串
 	// （如 recovered:interrupted）；Triggers 为各次触发的中文原因；Rescues 为发过的救援轮数；Finish 为最终的结束原因
 	Result, Recovery string
 	Triggers         []string
@@ -501,8 +501,10 @@ type nextRound struct {
 	kind rescueKind
 	// plain 为不带模型轮、不加提示（只交出了思考、还没有正文）；keepThinking 为保留原思考配置（断流类的这种重发）
 	plain, keepThinking bool
-	// limit 为这一轮的输出上限（模拟续写）；official、token 为官网续写的轮次（从 0 计）与续写 token
+	// limit 为这一轮的输出上限（模拟续写）；shrunk 为流尾 504 之后减半了的上限（写到它照样延长，不按“达到输出总上限”结束）；
+	// official、token 为官网续写的轮次（从 0 计）与续写 token
 	limit    int64
+	shrunk   bool
 	official int
 	token    string
 	// hint 为救援轮加在系统指令末尾的工具说明（见 tool_unavailable_hint.go），不加时为空；延长轮恒为空
@@ -788,7 +790,7 @@ type roundFinishState struct {
 	// continuationRequired 为官网续写要求下一轮（终止原因 22 或带续写 token 的 max_tokens），token 为下一轮的续写 token
 	continuationRequired bool
 	token                string
-	// unreadable 为这一轮只出现过读不出的结束原因、因出错没有补成 unspecified（按明确拦截处理，判定表第 16 行），unreadableMessage 为那一帧的结束说明
+	// unreadable 为这一轮只出现过读不出的结束原因、因出错没有补成 unspecified（如实结束，与 FinishUnreadable 相同），unreadableMessage 为那一帧的结束说明
 	unreadable        bool
 	unreadableMessage string
 	// official 为这一轮按官网续写编码解码（读续写 token）；midToken 为这一轮第一个带续写 token 的中间帧的序号（从 1 计，没有时为 0），只作观测
@@ -1429,6 +1431,10 @@ func (c *Client) decodeRounds(
 		// 媒体输出时判定表第 18 行先不续写；代码执行与搜索来源不再停止续写，方案 3.10.3）；官网续写要有续写 token、累计输出（正文与思考）
 		// 还没到总上限（上游在累计输出已达总上限时仍可能给出 22 与续写 token）；都不超过最多轮数。空为可以延长
 		finished := decoder.finishState()
+		// fullRound 为这一轮按单轮上限发送（写到上限就是写满了这一轮、不是写满了总上限）：流尾 504 之后减半了上限的一轮（shrunk）同样算，
+		// 写到减半的上限而总上限还没到时照样延长（只救援、不延长的计划也是）
+		shrunk := next != nil && next.shrunk
+		fullRound := plan.extend && roundLimit >= plan.roundLimit || shrunk
 		extendStop := ""
 		switch {
 		case plan.official && finished.token == "":
@@ -1436,11 +1442,11 @@ func (c *Client) decodeRounds(
 		case plan.official && output >= total:
 			extendStop = "达到输出总上限"
 		case plan.official:
-		case wrapLost && wrap.lost > 0 && plan.extend && roundLimit >= plan.roundLimit && output < total:
+		case wrapLost && wrap.lost > 0 && fullRound && output < total:
 			extendStop = wrapLostAgainStop
 		case state.textBytes == 0 && !wrapLost:
 			extendStop = "本轮没有新的正文（思考占满单轮上限），不续写"
-		case !plan.extend, roundLimit < plan.roundLimit, output >= total:
+		case !fullRound, output >= total:
 			extendStop = "达到输出总上限"
 		}
 		if extendStop == "" && round+1 >= longOutputMaxRounds {
@@ -1456,8 +1462,7 @@ func (c *Client) decodeRounds(
 			}
 		}
 		// thoughtCapped 为这一轮只有思考就写到单轮上限、输出总上限还没到（包裹的 W11 在已有正文之后据此发思考耗尽重发，见 wrap.go）
-		thoughtCapped := !plan.official && plan.extend && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 &&
-			roundLimit >= plan.roundLimit && output < total
+		thoughtCapped := !plan.official && fullRound && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 && output < total
 		// autoExcluded 为自动打开内置工具在抗截断范围另有的三条排除条件（docs/auto-tools.md 5.1 第 3 条）：本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，
 		// 判定表第 21 行；钩子在判定之前，结束事件上还没有 policy_frame）、本轮只出现过读不出的结束原因（第 16 行）、写到单轮上限或上游要求续写（判定会走
 		// 延长，不交回 Generate）。第一轮的钩子与每轮末的观测共用
@@ -1494,6 +1499,8 @@ func (c *Client) decodeRounds(
 			// 放行的正文里出现过结束标记（正文中间、不独占一行或在代码栅栏内）：原样保留，每请求最多写一行
 			noteEndMarker(ctx, run.same, endMarkerMiddleInfo)
 		}
+		// 这一轮是救援轮、写出了明显进展：退还它占的救援名额（在判定与护栏之前）
+		run.noteRoundProgress(outcome)
 		var verdict roundVerdict
 		if errors.Is(err, errSeamRewrite) {
 			// 续写轮从头重写（接缝规则 4）：丢弃这一轮，停止续写，按 3.16 结束（原因取最后一次触发）
@@ -1573,10 +1580,10 @@ func (c *Client) decodeRounds(
 		// resendExtension 为换号后要原样重发的是这个账号上决定的延长轮（模拟续写或官网续写的延长轮、包裹的 W3 延长轮，决定时只计入了延长轮数）：
 		// 换号接着写占一轮救援（判定表第 14a 行）。换号后第 0 轮一个字都没有就又失败的（这个账号没有出过字）是交出前已计过的那一轮，不重复计
 		resendExtension := verdict.action == actionRescue && verdict.switchAccount && verdict.resend && next != nil && next.kind == 0 && run.ownOutput
-		if resendExtension && run.rescues >= run.maxRounds {
+		if stop := run.budgetStop(); resendExtension && stop != "" {
 			// 救援轮数已用完：不换号，按账号失败体面结束（判定表第 14 行），不记 switch
 			verdict = run.errorGraceful(plan, classifyRoundError(err), outcome)
-			verdict.stop = fmt.Sprintf("救援轮数已用完（%d）", run.maxRounds)
+			verdict.stop = stop
 		}
 		if verdict.action == actionRescue && verdict.switchAccount && verdict.resend && next != nil {
 			// 救援换号（第 7 步）：这一轮没有任何输出就因账号失败结束（发送失败、发出前被由 429 写入的额度类冷却拦下，或一个事件都没收到）：
@@ -1623,7 +1630,7 @@ func (c *Client) decodeRounds(
 		trail.end(roundCtx, tap, decoder, err, verdict.recordCause)
 		if verdict.recordCause == "" && verdict.action != actionBlocked {
 			// 中断记录的“同因连续”：这一段有想调工具的迹象（结束原因不是工具类时也算）就按工具类计，只看这一段本身，不看之后发不发
-			// 带说明的救援轮（与交出前的重新生成一致）。拦截、MALFORMED_RESPONSE 与策略提示帧没有迹象（见 hintExcludedFinish；包裹轮的幽灵调用
+			// 带说明的救援轮（与交出前的重新生成一致）。读不出的结束原因、MALFORMED_RESPONSE 与策略提示帧没有迹象（见 hintExcludedFinish；包裹轮的幽灵调用
 			// 与参数不符同样不算）
 			hintBase := request
 			if wrap != nil {
@@ -1717,6 +1724,10 @@ func (c *Client) decodeRounds(
 				} else {
 					roundLimit = min(plan.roundLimit, total-output)
 				}
+				if verdict.timeout {
+					// 流尾 504 之后的断点续写：这一轮的输出上限减半（不低于 timeoutRoundFloor），生成短一些、在上游期限内写完；写到这个上限照样延长
+					roundLimit, upcoming.shrunk = max(roundLimit/2, min(timeoutRoundFloor, roundLimit)), true
+				}
 			} else {
 				run.extensions++
 				roundLimit = min(plan.roundLimit, total-output)
@@ -1794,7 +1805,7 @@ func (c *Client) decodeRounds(
 			next = &upcoming
 			continue
 		}
-		// 照上游结束，或明确拦截如实结束
+		// 照上游结束，或读不出的结束原因如实结束
 		stop := verdict.stop
 		if stop == "" {
 			stop = "上游结束"
@@ -1817,13 +1828,7 @@ func (c *Client) decodeRounds(
 			// 看到 stop，生成服务写 WARN、照流内错误处理账号状态，这次结束也不算模型资格验证成功
 			finish = Event{Kind: EventFinish, FinishReason: "stop"}
 		}
-		switch {
-		case err == nil:
-		case verdict.action == actionBlocked && state.finish == nil && !outcome.unreadable:
-			// 救援轮的请求被拦截：按内容拦截结束（结束原因带“输入被拦截”标记，判定表第 17 行），上游说明不对外。PromptBlocked 让协议层
-			// 分得出这个标记与上游写成 PROMPT_<X> 的表外结束原因
-			finish = Event{Kind: EventFinish, FinishReason: verdict.reason, PromptBlocked: true}
-		default:
+		if err != nil {
 			// 完成帧（或读不出的结束原因）之后才出错、按完成帧如实结束或照上游结束（见 judgeAfterFinish，写满总上限之后才出错见
 			// judgeAfterLimit）：错误挂在结束事件上，生成服务照流内错误处理账号状态（冷却、登录复核），这次结束也不算模型资格验证成功
 			if state.finish == nil && outcome.unreadable {
@@ -1855,7 +1860,7 @@ func (c *Client) decodeRounds(
 		}
 		resultStop := ""
 		if verdict.action == actionBlocked && verdict.stop != "" || verdict.stop == markerStillMissingStop || verdict.noteStop {
-			// 救援轮被拦截的原因；核对后仍缺标记、包裹核对后仍未表态或仍是绕过（按 stop 结束）写“不续写：<原因>”
+			// 结束原因读不出；核对后仍缺标记、包裹核对后仍未表态或仍是绕过（按 stop 结束）写“不续写：<原因>”
 			resultStop = verdict.stop
 		}
 		for _, flag := range verdict.flags {

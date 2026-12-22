@@ -1,0 +1,712 @@
+package api
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+)
+
+// Nano Banana 3 一代图片模型（NB3 范围，见 aistudio.ImageV3Model）的背景、任务与本机转换的输出格式，以及 Chat 的图片设置在各协议中的写法：
+//
+//	Gemini         generationConfig.imageConfig {background, task, outputMimeType, outputCompressionQuality,
+//	               imageOutputOptions {mimeType, compressionQuality}}
+//	               generationConfig.responseFormat[].image {background, mimeType}（背景与 imageConfig.background 按出现顺序合并，后写的优先；
+//	               宽高比与尺寸照旧由 responseFormat.image 整个替换 imageConfig 的）
+//	OpenAI Chat    顶层 image_config {aspect_ratio, image_size, background, task, output_format, output_compression}（本服务的扩展字段，
+//	               OpenAI SDK 的 extra_body 会合并到顶层）
+//
+// 取值：background 为 auto、opaque、transparent（不分大小写，可带 BACKGROUND_ 前缀，BACKGROUND_UNSPECIFIED 按没写）；task 为 upscale、
+// svg_layering（不分大小写，TASK_UNSPECIFIED 按没写）；null 与省略为没写。Chat 的 image_size 去掉首尾空白，512、1k、2k、4k、8k 不分大小写
+// 换成 512、1K、2K、4K、8K，auto 只对 NB3 范围有意义（由编码层省略尺寸），其他写法（如 768x512）原样发送。
+// 输出格式：Gemini imageConfig 的两种写法取 IMAGE_PNG、IMAGE_JPEG、IMAGE_WEBP 或 image/png、image/jpeg、image/webp（不分大小写，
+// MIME_TYPE_UNSPECIFIED 按没写），responseFormat.image.mimeType 不收 webp；按 outputMimeType、imageOutputOptions、各项
+// responseFormat.image.mimeType 的顺序后写的优先（与原项目 v0.4.1 相同）。Chat 的 output_format 取 png、jpeg、jpg、webp（不分大小写）。
+// 压缩质量为 0～100 的整数，后写的优先。
+//
+// Gemini 的背景、任务与输出格式只对合并目录判为 NB3 范围的模型解析与校验，写错时 400（文案不回显客户端的值）；其他模型不解析、不报错，写一行
+// 请求说明，发出的请求与没写时相同、响应按模型原样返回。Chat 的 image_config 按合并目录分三种：不是图片模型（含目录取不到、查不到）时不解析、
+// 整个丢掉，发出的请求与没写时相同（图片设置非 nil 会关掉自动工具、包裹、续写、额度用完改用与随机后缀，所以必须在这里丢掉）；不在 NB3 范围的
+// 图片模型只取宽高比与分辨率（类型不对的不取、auto 按没写），背景、任务与输出格式丢掉，不报错；NB3 范围全部校验，写错时 400。收下的值写进
+// Config.ImageConfig，发送前再按所选账户的目录与通道决定发不发（Build 不带背景与任务、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务与
+// Chat 的 image_size auto，见 aistudio.prepareImageConfigForAccount）。输出格式不发给上游，只在协议层决定本机转不转换（见 image_convert.go）：
+// 要求 webp（不引入新库）、透明背景要 JPEG、尺寸为 8K 时不转换，写一行说明，按模型原样返回。countTokens 不看这些字段（计数不看 generationConfig）
+//
+// 另有 Gemini 用户消息里图片的参考图角色 contents[].parts[].imageMetadata.referenceType（或 image_metadata.reference_type）：BASE_IMAGE、MASK
+// （不分大小写，REFERENCE_TYPE_UNSPECIFIED 按没写），只对 NB3 范围在该图片后紧跟一段英文说明，写错时 400；生成与 countTokens 经同样的两个函数处理
+// （applyImageReferences 在恢复媒体链接之前按客户端写的原样决定报错与说明，insertImageReferences 在整理分轮之后插说明）。Chat 的图片块没有对应字段
+
+// 报错与说明里的字段前缀
+const (
+	geminiImageConfigField         = "generationConfig.imageConfig"
+	geminiImageResponseFormatField = "generationConfig.responseFormat.image"
+	chatImageConfigField           = "image_config"
+)
+
+// imageOptionRaw 为一处图片参数的原文与它所在的字段（报错与说明用）
+type imageOptionRaw struct {
+	field string
+	raw   json.RawMessage
+}
+
+// imageRequestOptions 为协议层收到、要按合并目录决定是否生效的图片参数原文。Gemini 的宽高比与尺寸照旧在 toGenerateRequest 写进
+// Config.ImageConfig（与原先逐字节相同），这里只放新字段：一律按原文收下（类型不对的值对其他模型不报错），只在 NB3 范围才解析
+type imageRequestOptions struct {
+	// field 为任务所在的字段（报错用）：Gemini 为 "generationConfig.imageConfig"，Chat 为 "image_config"（这时只看 chat）
+	field string
+	// chat 为 Chat 顶层 image_config 原文
+	chat json.RawMessage
+	// background 为各处背景原文：imageConfig.background，再依次为各项 responseFormat.image.background（后写的优先）
+	background []imageOptionRaw
+	// task 为 imageConfig.task 原文
+	task json.RawMessage
+	// output 为各处输出格式原文：imageConfig 的 outputMimeType 与 outputCompressionQuality、imageConfig.imageOutputOptions，再依次为各项
+	// responseFormat.image.mimeType（后写的优先）
+	output []imageOutputRaw
+}
+
+// imageOutputRaw 为一处输出格式的原文：MIME 类型与压缩质量两项（responseFormat.image 只有 MIME 类型）
+type imageOutputRaw struct {
+	// mimeField、compressionField 为两项的字段全名（报错用）
+	mimeField, compressionField string
+	mime, compression           json.RawMessage
+	// allowWebP 为 MIME 类型接受 webp（imageConfig 的两种写法；responseFormat.image 只接受 PNG 与 JPEG，与原项目 v0.4.1 相同）
+	allowWebP bool
+	// notObject 为写了值但不是对象的字段全名（imageConfig.imageOutputOptions），没有时为空
+	notObject string
+}
+
+// written 判断这一处写了输出格式（不是对象的 imageOutputOptions 也算）
+func (item imageOutputRaw) written() bool {
+	return item.notObject != "" || imageOptionPresent(item.mime) || imageOptionPresent(item.compression)
+}
+
+// outputImageFormat 为要在本机转换的输出格式（见 image_convert.go）：MIME 为 image/png 或 image/jpeg，为空时只按 Compression 重新压缩
+// JPEG 图片；Compression 为 0～100 的压缩质量（只用于 JPEG），nil 为没给（按 jpeg.DefaultQuality）
+type outputImageFormat struct {
+	MIME        string
+	Compression *int
+}
+
+// 不在本机转换输出格式时写进请求日志的说明（docs/logging.md “API 请求”一节）
+const (
+	// imageOutputWebPNote：NB3 要求 webp（只用 Go 标准库，没有 webp 编码）
+	imageOutputWebPNote = "webp 不在本机转换（不引入新库），按模型原样返回"
+	// imageOutputTransparentJPEGNote：NB3 要求透明背景又要 JPEG（JPEG 没有透明通道，与原项目 v0.4.1 相同）
+	imageOutputTransparentJPEGNote = "透明背景不转成 JPEG，按模型原样返回"
+	// imageOutputEightKNote：NB3 要求 8K（图片可能几十 MB，转换占内存过多）
+	imageOutputEightKNote = "8K 图片不在本机转换，按模型原样返回"
+)
+
+// imageOutputIgnoredNote 为模型不在 NB3 范围（含合并目录里查不到、Chat 的旧图片模型）时写了输出格式的说明
+func imageOutputIgnoredNote(model string) string {
+	return fmt.Sprintf("输出格式只对 Nano Banana 3 这类图片模型在本机转换（%s 不在范围内），按模型原样返回", model)
+}
+
+// outputWritten 判断写了任何输出格式
+func (options imageRequestOptions) outputWritten() bool {
+	return slices.ContainsFunc(options.output, imageOutputRaw.written)
+}
+
+// outputFormat 按出现顺序解析各处输出格式（NB3 范围才调用）：每一处都校验，写错返回英文参数错误（不回显客户端的值）；合法的非空值后写的优先
+func (options imageRequestOptions) outputFormat() (outputImageFormat, error) {
+	var format outputImageFormat
+	for _, item := range options.output {
+		if item.notObject != "" {
+			return outputImageFormat{}, fmt.Errorf("%s must be an object", item.notObject)
+		}
+		mimeType, err := parseImageOutputMIME(item.mime, item.allowWebP, item.mimeField)
+		if err != nil {
+			return outputImageFormat{}, err
+		}
+		if mimeType != "" {
+			format.MIME = mimeType
+		}
+		if item.compressionField == "" {
+			continue
+		}
+		compression, err := parseImageCompression(item.compression, item.compressionField)
+		if err != nil {
+			return outputImageFormat{}, err
+		}
+		if compression != nil {
+			format.Compression = compression
+		}
+	}
+	return format, nil
+}
+
+// parseImageOutputMIME 解析 Gemini 的输出 MIME 类型原文：没写、空串与 MIME_TYPE_UNSPECIFIED 为 ""；IMAGE_PNG、image/png 为 image/png，
+// IMAGE_JPEG、image/jpeg 为 image/jpeg，IMAGE_WEBP、image/webp 在 allowWebP 时为 image/webp（不分大小写）；其他值与不是字符串的写法返回
+// 英文参数错误，文案只列字段名与允许的取值、不回显客户端的值（原项目 v0.4.1 回显，客户端的值可能带中转的自动禁用关键词）
+func parseImageOutputMIME(raw json.RawMessage, allowWebP bool, field string) (string, error) {
+	if !imageOptionPresent(raw) {
+		return "", nil
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		switch strings.ToLower(strings.TrimSpace(text)) {
+		case "", "mime_type_unspecified":
+			return "", nil
+		case "image_png", "image/png":
+			return "image/png", nil
+		case "image_jpeg", "image/jpeg":
+			return "image/jpeg", nil
+		case "image_webp", "image/webp":
+			if allowWebP {
+				return "image/webp", nil
+			}
+		}
+	}
+	if allowWebP {
+		return "", fmt.Errorf("%s must be image/png, image/jpeg or image/webp", field)
+	}
+	return "", fmt.Errorf("%s must be IMAGE_PNG or IMAGE_JPEG", field)
+}
+
+// parseImageCompression 解析压缩质量原文：没写为 nil；0～100 的整数（含 85.0 这样整数值的数字）为取值；其他值与不是数字的写法返回英文参数错误
+func parseImageCompression(raw json.RawMessage, field string) (*int, error) {
+	if !imageOptionPresent(raw) {
+		return nil, nil
+	}
+	var number float64
+	if json.Unmarshal(raw, &number) != nil || number != math.Trunc(number) || number < 0 || number > 100 {
+		return nil, fmt.Errorf("%s must be between 0 and 100", field)
+	}
+	value := int(number)
+	return &value, nil
+}
+
+// imageOutputDecision 按 NB3 范围收下的输出格式与图片设置决定本机转不转换：没要求格式时为 nil；要求 webp、透明背景要 JPEG、尺寸为 8K 时
+// 不转换，写一行说明并返回 nil；其他返回要转换的格式
+func imageOutputDecision(request *aistudio.GenerateRequest, format outputImageFormat) *outputImageFormat {
+	if format.MIME == "" && format.Compression == nil {
+		return nil
+	}
+	var background, size string
+	if image := request.Config.ImageConfig; image != nil {
+		background, size = image.Background, strings.TrimSpace(image.ImageSize)
+	}
+	switch {
+	case format.MIME == "image/webp":
+		request.Notes = append(request.Notes, imageOutputWebPNote)
+	case format.MIME == "image/jpeg" && background == "transparent":
+		request.Notes = append(request.Notes, imageOutputTransparentJPEGNote)
+	case strings.EqualFold(size, "8K") || size == "IMAGE_SIZE_EIGHT_K":
+		request.Notes = append(request.Notes, imageOutputEightKNote)
+	default:
+		return &format
+	}
+	return nil
+}
+
+// imageOptionPresent 判断原文写了值：省略与 null 为没写
+func imageOptionPresent(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// writtenFields 返回写了值的字段（说明用，按 imageConfig.background、imageConfig.task、responseFormat.image.background 的先后，去重）；
+// 都没写时为空
+func (options imageRequestOptions) writtenFields() []string {
+	var fields []string
+	add := func(field string) {
+		if !slices.Contains(fields, field) {
+			fields = append(fields, field)
+		}
+	}
+	for _, item := range options.background {
+		if item.field == options.field && imageOptionPresent(item.raw) {
+			add(item.field + ".background")
+		}
+	}
+	if imageOptionPresent(options.task) {
+		add(options.field + ".task")
+	}
+	for _, item := range options.background {
+		if item.field != options.field && imageOptionPresent(item.raw) {
+			add(item.field + ".background")
+		}
+	}
+	return fields
+}
+
+// imageBackgroundValue 解析背景原文：没写、空串与 BACKGROUND_UNSPECIFIED 为 ""；auto、opaque、transparent（不分大小写，可带 BACKGROUND_
+// 前缀）为小写取值；其他值与不是字符串的写法 ok 为假（与原项目 v0.4.1 相同，另按枚举零值认 BACKGROUND_UNSPECIFIED）
+func imageBackgroundValue(raw json.RawMessage) (string, bool) {
+	if !imageOptionPresent(raw) {
+		return "", true
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return "", false
+	}
+	switch value := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(text)), "background_"); value {
+	case "", "unspecified":
+		return "", true
+	case "auto", "opaque", "transparent":
+		return value, true
+	}
+	return "", false
+}
+
+// imageTaskValue 解析任务原文：没写、空串与 TASK_UNSPECIFIED 为 ""；upscale、svg_layering（不分大小写）为小写取值；其他值与不是字符串的
+// 写法 ok 为假（与原项目 v0.4.1 相同）
+func imageTaskValue(raw json.RawMessage) (string, bool) {
+	if !imageOptionPresent(raw) {
+		return "", true
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return "", false
+	}
+	switch value := strings.ToLower(strings.TrimSpace(text)); value {
+	case "", "task_unspecified":
+		return "", true
+	case "upscale", "svg_layering":
+		return value, true
+	}
+	return "", false
+}
+
+// imageOptionsIgnoredNote 为模型不在 NB3 范围（含合并目录里查不到）时写进请求日志的说明：fields 为写了值的字段
+func imageOptionsIgnoredNote(fields []string, model string) string {
+	return fmt.Sprintf("%s 只对 Nano Banana 3 这类图片模型生效（%s 不在范围内），已忽略", strings.Join(fields, "、"), model)
+}
+
+// applyImageOptions 在 prepareGenerate 之后调用（模型名已解析），按合并目录决定 NB3 才生效的图片参数（Chat 的 image_config 见
+// applyChatImageConfig）：没写任何新字段时直接返回（不查目录、不改请求）；NB3 范围内解析与校验，写错返回英文参数错误（调用方按 400 返回），
+// 收下的背景与任务写进 Config.ImageConfig（先复制再改）；不在范围（含合并目录取不到、查不到这个模型）时不解析、不改请求，写一行请求说明
+// （背景与任务一行、输出格式一行）。返回要在本机转换的输出格式（没要求、不在范围或不转换时为 nil，见 imageOutputDecision）
+func (s *server) applyImageOptions(ctx context.Context, request *aistudio.GenerateRequest, options imageRequestOptions) (*outputImageFormat, error) {
+	if options.field == chatImageConfigField {
+		return s.applyChatImageConfig(ctx, request, options.chat)
+	}
+	fields := options.writtenFields()
+	output := options.outputWritten()
+	if len(fields) == 0 && !output {
+		return nil, nil
+	}
+	model, ok := s.requestCatalogModel(ctx, request.Model)
+	if !ok || !aistudio.ImageV3Model(model) {
+		name := strings.TrimSpace(request.Model)
+		if ok {
+			name = model.ID
+		}
+		if len(fields) > 0 {
+			request.Notes = append(request.Notes, imageOptionsIgnoredNote(fields, name))
+		}
+		if output {
+			request.Notes = append(request.Notes, imageOutputIgnoredNote(name))
+		}
+		return nil, nil
+	}
+	// 每一处都校验；合法的非空值后写的优先（responseFormat.image 只覆盖背景，没写背景时保留 imageConfig 的）
+	background := ""
+	for _, item := range options.background {
+		value, valid := imageBackgroundValue(item.raw)
+		if !valid {
+			return nil, fmt.Errorf("%s: background must be auto, opaque or transparent", item.field)
+		}
+		if value != "" {
+			background = value
+		}
+	}
+	task, valid := imageTaskValue(options.task)
+	if !valid {
+		return nil, fmt.Errorf("%s: task must be upscale or svg_layering", options.field)
+	}
+	format, err := options.outputFormat()
+	if err != nil {
+		return nil, err
+	}
+	if background != "" || task != "" {
+		// 先复制再改：不动协议层其他地方可能还持有的图片设置
+		var image aistudio.ImageConfig
+		if request.Config.ImageConfig != nil {
+			image = *request.Config.ImageConfig
+		}
+		if background != "" {
+			image.Background = background
+		}
+		if task != "" {
+			image.Task = task
+		}
+		request.Config.ImageConfig = &image
+	}
+	return imageOutputDecision(request, format), nil
+}
+
+// chatImageConfig 为 Chat 顶层 image_config 的各项原文：一律按原文收下（类型不对的值对其他模型不报错），按合并目录判定之后才解析；其余键忽略
+type chatImageConfig struct {
+	AspectRatio       json.RawMessage `json:"aspect_ratio"`
+	ImageSize         json.RawMessage `json:"image_size"`
+	Background        json.RawMessage `json:"background"`
+	Task              json.RawMessage `json:"task"`
+	OutputFormat      json.RawMessage `json:"output_format"`
+	OutputCompression json.RawMessage `json:"output_compression"`
+}
+
+// chatImageOptionsIgnoredNote 为不在 NB3 范围的图片模型在 Chat 的 image_config 写了背景或任务时写进请求日志的说明（docs/logging.md
+// “API 请求”一节）
+const chatImageOptionsIgnoredNote = "image_config.background、task 只对 Nano Banana 3 这类图片模型生效，已忽略；宽高比与分辨率照常生效"
+
+// chatImageConfigNotImageNote 为 Chat 的 image_config 发给不是图片模型（含合并目录里查不到、目录取不到）时的说明
+func chatImageConfigNotImageNote(model string) string {
+	return fmt.Sprintf("image_config 只对图片模型生效（%s 不是图片模型），已忽略，发出的请求与没写时相同", model)
+}
+
+// chatImageText 读取 image_config 里一项字符串原文（去掉首尾空白）：省略与 null 为空串；不是字符串时 ok 为假
+func chatImageText(raw json.RawMessage) (string, bool) {
+	if !imageOptionPresent(raw) {
+		return "", true
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(text), true
+}
+
+// chatImageSize 规范 Chat 的 image_size（已去掉首尾空白）：512、1k、2k、4k、8k 不分大小写换成 512、1K、2K、4K、8K；其他写法（auto、768x512
+// 等）原样，是否接受由编码层与上游决定（与 Gemini 的 imageSize 相同）
+func chatImageSize(size string) string {
+	switch upper := strings.ToUpper(size); upper {
+	case "512", "1K", "2K", "4K", "8K":
+		return upper
+	}
+	return size
+}
+
+// chatImageOutputFormat 解析 Chat 的 output_format、output_compression（NB3 范围才调用）：output_format 取 png、jpeg、jpg、webp（不分大小写，
+// 去掉首尾空白），省略、null 与空串为没写；output_compression 同 Gemini 的压缩质量。写错返回英文参数错误（不回显客户端的值）
+func chatImageOutputFormat(fields chatImageConfig) (outputImageFormat, error) {
+	var format outputImageFormat
+	text, valid := chatImageText(fields.OutputFormat)
+	switch strings.ToLower(text) {
+	case "":
+	case "png":
+		format.MIME = "image/png"
+	case "jpeg", "jpg":
+		format.MIME = "image/jpeg"
+	case "webp":
+		format.MIME = "image/webp"
+	default:
+		valid = false
+	}
+	if !valid {
+		return outputImageFormat{}, fmt.Errorf("%s.output_format must be png, jpeg or webp", chatImageConfigField)
+	}
+	compression, err := parseImageCompression(fields.OutputCompression, chatImageConfigField+".output_compression")
+	if err != nil {
+		return outputImageFormat{}, err
+	}
+	format.Compression = compression
+	return format, nil
+}
+
+// applyChatImageConfig 按合并目录整理 Chat 顶层 image_config（raw 为原文）：省略与 null 时直接返回（不查目录、不改请求）。
+//   - 不是图片模型（没有 image_route、带 video_route，含合并目录取不到、查不到）：不解析、不改请求（图片设置保持 nil，自动工具、包裹、续写、
+//     额度用完改用与随机后缀照旧），写一行说明；
+//   - 不在 NB3 范围的图片模型：只取 aspect_ratio、image_size（不是字符串与空串不取，image_size 为 auto 时按没写），background、task 写了值时
+//     写一行说明，output_format、output_compression 写了值时另写一行说明（按模型原样返回），不报错；原文不是对象时什么也不取；
+//   - NB3 范围：原文须是对象，宽高比与分辨率须是字符串，背景与任务的取值同 Gemini，输出格式见 chatImageOutputFormat，写错返回英文参数错误
+//     （调用方按 400 返回，文案不回显客户端的值）；image_size 为 auto 时原样交给编码层并标上 ChatSizeAuto（所选账户不在 NB3 范围时不发送）。
+//
+// 模型名带了 NB3 图片后缀（request.Alias 的 ImageAspectRatio、ImageSize，见 applyImageV3Alias）时后缀优先：image_config 的宽高比、分辨率照常校验，
+// 但不覆盖后缀给的那一项（与 Omni 视频后缀优先于 video_config 相同）。
+// 取到的值都为空时不建图片设置（NB3 由编码层补默认分辨率）；写进的图片设置标上 FromChat（发送前清空后整个去掉）。返回要在本机转换的输出格式
+// （只对 NB3 范围，没要求或不转换时为 nil，见 imageOutputDecision）
+func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.GenerateRequest, raw json.RawMessage) (*outputImageFormat, error) {
+	if !imageOptionPresent(raw) {
+		return nil, nil
+	}
+	model, ok := s.requestCatalogModel(ctx, request.Model)
+	if !ok || !model.Capabilities["image_route"] || model.Capabilities["video_route"] {
+		name := strings.TrimSpace(request.Model)
+		if ok {
+			name = model.ID
+		}
+		request.Notes = append(request.Notes, chatImageConfigNotImageNote(name))
+		return nil, nil
+	}
+	v3 := aistudio.ImageV3Model(model)
+	var fields chatImageConfig
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		// 各项都按原文收下，只有原文不是对象时出错
+		if v3 {
+			return nil, fmt.Errorf("%s must be an object", chatImageConfigField)
+		}
+		return nil, nil
+	}
+	aspect, aspectValid := chatImageText(fields.AspectRatio)
+	size, sizeValid := chatImageText(fields.ImageSize)
+	size = chatImageSize(size)
+	var background, task string
+	var format outputImageFormat
+	if v3 {
+		if !aspectValid {
+			return nil, fmt.Errorf("%s.aspect_ratio must be a string", chatImageConfigField)
+		}
+		if !sizeValid {
+			return nil, fmt.Errorf("%s.image_size must be a string", chatImageConfigField)
+		}
+		var valid bool
+		if background, valid = imageBackgroundValue(fields.Background); !valid {
+			return nil, fmt.Errorf("%s.background must be auto, opaque or transparent", chatImageConfigField)
+		}
+		if task, valid = imageTaskValue(fields.Task); !valid {
+			return nil, fmt.Errorf("%s.task must be upscale or svg_layering", chatImageConfigField)
+		}
+		var err error
+		if format, err = chatImageOutputFormat(fields); err != nil {
+			return nil, err
+		}
+	} else {
+		// 不在 NB3 范围：auto 字样不发给不认它的模型；背景、任务与输出格式丢掉
+		if strings.EqualFold(size, "auto") {
+			size = ""
+		}
+		if imageOptionPresent(fields.Background) || imageOptionPresent(fields.Task) {
+			request.Notes = append(request.Notes, chatImageOptionsIgnoredNote)
+		}
+		if imageOptionPresent(fields.OutputFormat) || imageOptionPresent(fields.OutputCompression) {
+			request.Notes = append(request.Notes, imageOutputIgnoredNote(model.ID))
+		}
+	}
+	// 模型名的图片后缀优先：后缀给了的那一项不取 image_config 的（后缀只对 NB3 范围，见 applyImageV3Alias）
+	if alias := request.Alias; alias != nil {
+		if alias.ImageAspectRatio != "" {
+			aspect = ""
+		}
+		if alias.ImageSize != "" {
+			size = ""
+		}
+	}
+	if aspect != "" || size != "" || background != "" || task != "" {
+		// 先复制再改（Chat 的 generationConfig 不建图片设置，这里通常是新建）
+		var image aistudio.ImageConfig
+		if request.Config.ImageConfig != nil {
+			image = *request.Config.ImageConfig
+		}
+		if aspect != "" {
+			image.AspectRatio = aspect
+		}
+		if size != "" {
+			image.ImageSize = size
+			image.ChatSizeAuto = v3 && strings.EqualFold(size, "auto")
+		}
+		if background != "" {
+			image.Background = background
+		}
+		if task != "" {
+			image.Task = task
+		}
+		image.FromChat = true
+		request.Config.ImageConfig = &image
+	}
+	return imageOutputDecision(request, format), nil
+}
+
+// requestCatalogModel 按合并目录（别名目录，见 aliasCatalogFor）解析请求模型，long-、full- 前缀与后缀写法同 resolveRequestPrefixes；
+// 解析不到时再按目录别名（capability_options.aliases，见 catalogAliasModel）查：NB3 若有不含原名的目录别名，客户端用别名请求时生成服务按
+// 别名换成正式 ID（aistudio.AccountPool.CanonicalModelIDIn）照常按 NB3 生成，这里也要认出来，背景与任务才生效、写错才报错。
+// 目录取不到或都查不到时 ok 为假（按“不在 NB3 范围”处理）。aliasCatalogFor 在 applyModelAlias 里刚调过，这里命中同一份快照。
+// 调用方只有 Gemini 原生与 OpenAI Chat 入口，NB3 带图片后缀的名称在这两个入口按 NB3 生成，这里同样认出（不像 media.go、anthropic.go 那样排除
+// alias.imageSuffixed()），参考图角色、背景与任务才与生成一致
+func (s *server) requestCatalogModel(ctx context.Context, name string) (aistudio.Model, bool) {
+	models, err := s.aliasCatalogFor(ctx, name)
+	if err != nil {
+		return aistudio.Model{}, false
+	}
+	if model, _, _, _, _, ok := resolveRequestPrefixes(models, name); ok {
+		return model, true
+	}
+	return catalogAliasModel(models, name)
+}
+
+// catalogAliasModel 按目录别名找模型：去掉首尾空白与 models/ 后，返回第一个 capability_options.aliases 含这个名称的目录行（与
+// lookupPublicModelIn 的目录别名一步相同；不剥后缀、不认 long-、full- 前缀，与生成服务按别名换正式 ID 时一样只认原样的别名）
+func catalogAliasModel(models []aistudio.Model, name string) (aistudio.Model, bool) {
+	name = strings.TrimPrefix(strings.TrimSpace(name), "models/")
+	if name == "" {
+		return aistudio.Model{}, false
+	}
+	for _, model := range models {
+		if slices.Contains(model.CapabilityOptions["aliases"], name) {
+			return model, true
+		}
+	}
+	return aistudio.Model{}, false
+}
+
+// 参考图角色（Part.ImageReferenceType）的取值
+const (
+	imageReferenceBase    = "base_image"
+	imageReferenceMask    = "mask"
+	imageReferenceInvalid = "invalid"
+)
+
+// imageEditMaskInstruction 为原项目 v0.4.1 图片编辑接口里遮罩的说明（原文照搬）；参考图角色为 mask 时把其中的 "for the first image" 换成
+// "for the base image"（与原项目相同，见 imageMaskInstruction）
+const imageEditMaskInstruction = "The previous image is an edit mask for the first image: white pixels mark the area to edit and black pixels mark the area to keep. Apply the following edit only inside the white area and keep everything else unchanged."
+
+// imageBaseInstruction、imageMaskInstruction 为 NB3 范围在参考图角色为 base_image、mask 的图片后紧跟的说明（原项目 v0.4.1 原文）
+const imageBaseInstruction = "The previous image is the base image to edit."
+
+var imageMaskInstruction = strings.Replace(imageEditMaskInstruction, "for the first image", "for the base image", 1)
+
+// imageReferenceModelTurnNote 为 NB3 范围的请求在 model 消息里的图片写了参考图角色时的说明（docs/logging.md “API 请求”一节）
+const imageReferenceModelTurnNote = "imageMetadata.referenceType 只对用户消息里的图片生效，model 消息里的已忽略"
+
+// imageReferenceType 读取 Gemini part 的参考图角色原文：imageMetadata（没写或为 null 时看 image_metadata）里的 referenceType（没写或为 null 时看
+// reference_type）。没写、null、空串与 REFERENCE_TYPE_UNSPECIFIED 为 ""；BASE_IMAGE、MASK（不分大小写，去掉首尾空白）为 base_image、mask；
+// imageMetadata 不是对象、referenceType 不是字符串或是别的值为 invalid（与原项目 v0.4.1 相同的取值，原项目在解析时对所有模型报错，这里只记下，
+// 由 applyImageReferences 只对 NB3 范围报错）
+func (p geminiPart) imageReferenceType() string {
+	metadata := p.ImageMetadata
+	if !imageOptionPresent(metadata) {
+		metadata = p.ImageMetadataSnake
+	}
+	if !imageOptionPresent(metadata) {
+		return ""
+	}
+	var fields struct {
+		ReferenceType      json.RawMessage `json:"referenceType"`
+		ReferenceTypeSnake json.RawMessage `json:"reference_type"`
+	}
+	if json.Unmarshal(metadata, &fields) != nil {
+		return imageReferenceInvalid
+	}
+	raw := fields.ReferenceType
+	if !imageOptionPresent(raw) {
+		raw = fields.ReferenceTypeSnake
+	}
+	if !imageOptionPresent(raw) {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil {
+		return imageReferenceInvalid
+	}
+	switch value := strings.ToLower(strings.TrimSpace(text)); value {
+	case "", "reference_type_unspecified":
+		return ""
+	case imageReferenceBase, imageReferenceMask:
+		return value
+	}
+	return imageReferenceInvalid
+}
+
+// imageReferencePart 给 mapGeminiParts 转换出的图片或文件 part 记下客户端写的参考图角色与它在 parts 里的下标 index（toGenerateRequest 再补上
+// 消息下标）；没写角色时原样返回
+func imageReferencePart(part aistudio.Part, source geminiPart, index int) aistudio.Part {
+	if reference := source.imageReferenceType(); reference != "" {
+		part.ImageReferenceType, part.ImageReferencePath = reference, fmt.Sprintf("parts[%d]", index)
+	}
+	return part
+}
+
+// withImageReference 把 source 的参考图角色与位置带到替换它的媒体 part 上（恢复媒体链接时恢复出的内联图片，见 restoreMediaLinks）
+func withImageReference(part aistudio.Part, source aistudio.Part) aistudio.Part {
+	part.ImageReferenceType, part.ImageReferencePath = source.ImageReferenceType, source.ImageReferencePath
+	return part
+}
+
+// contentHasImageReference 判断一条消息里有图片写了参考图角色
+func contentHasImageReference(content aistudio.Content) bool {
+	return slices.ContainsFunc(content.Parts, func(part aistudio.Part) bool { return part.ImageReferenceType != "" })
+}
+
+// applyImageReferences 按合并目录决定 Gemini 原生请求里图片的参考图角色（Part.ImageReferenceType，见 mapGeminiParts）：在 toGenerateRequest 之后、
+// 恢复媒体链接之前调用（生成与 countTokens 共用 handleGeminiAction 里的这一处），按客户端写的原样决定，报不报错、写不写说明不受之后恢复媒体链接
+// （文件在不在、同一条消息里有没有这张图的链接文本）、模型历史 SVG 改写与去掉模型消息里媒体的影响。没有任何图片写了角色时直接返回（不查目录、
+// 不改请求）。
+//   - NB3 范围：用户消息（不是 model 消息；带函数结果、整理后为 tool 角色的同样算）里写错的返回英文参数错误
+//     contents[I].parts[J].imageMetadata: reference_type must be base_image or mask（I、J 为客户端请求里的下标，不回显客户端的值），调用方按
+//     400 返回、请求不变；写对的（base_image、mask）留在 part 上，随恢复媒体链接与整理分轮带到最终的图片上，由 insertImageReferences 在图片后插
+//     说明；model 消息里的不插、不报错，写一行请求说明；
+//   - 不在 NB3 范围（含合并目录取不到、查不到这个模型）：不插、不报错（写错的也一样），写一行请求说明，发出的请求与没写时相同。
+//
+// 改写时复制 Contents 与消息的 Parts，不改调用方持有的切片；返回 nil 时只剩 NB3 范围用户消息里写对的角色与位置
+func (s *server) applyImageReferences(ctx context.Context, request *aistudio.GenerateRequest) error {
+	if !slices.ContainsFunc(request.Contents, contentHasImageReference) {
+		return nil
+	}
+	// 在模型名解析（prepareGenerate）之前查：末尾的 [1m]、long-、full- 前缀与目录别名由 requestCatalogModel 解析，与生成时看到的是同一个模型
+	model, ok := s.requestCatalogModel(ctx, request.Model)
+	v3 := ok && aistudio.ImageV3Model(model)
+	contents := slices.Clone(request.Contents)
+	modelTurn := false
+	for index, content := range contents {
+		if !contentHasImageReference(content) {
+			continue
+		}
+		user := content.Role != aistudio.RoleAssistant
+		parts := slices.Clone(content.Parts)
+		for partIndex := range parts {
+			part := &parts[partIndex]
+			switch {
+			case part.ImageReferenceType == "" || !v3:
+			case !user:
+				modelTurn = true
+			case part.ImageReferenceType == imageReferenceInvalid:
+				return fmt.Errorf("%s.imageMetadata: reference_type must be base_image or mask", part.ImageReferencePath)
+			default:
+				continue
+			}
+			part.ImageReferenceType, part.ImageReferencePath = "", ""
+		}
+		contents[index].Parts = parts
+	}
+	switch {
+	case !v3:
+		// 查不到时写请求的名称：这一步在 applyModelAlias 之前，末尾的 [1m] 按它的去法去掉，与同一请求里背景、任务等说明（模型名解析之后取名）一致
+		name := strings.TrimSpace(trimOneMillionContext(request.Model))
+		if ok {
+			name = model.ID
+		}
+		request.Notes = append(request.Notes, imageOptionsIgnoredNote([]string{"imageMetadata.referenceType"}, name))
+	case modelTurn:
+		request.Notes = append(request.Notes, imageReferenceModelTurnNote)
+	}
+	request.Contents = contents
+	return nil
+}
+
+// insertImageReferences 在整理分轮之后（生成在 prepareGenerate 之后、countTokens 在 normalizeTurns 之后，两处调用这同一个函数，计数与实际发送的
+// 内容一致）给 applyImageReferences 留下的参考图角色插说明：用户消息（不是 model 消息，含 tool 角色）里角色为 base_image、mask 的图片（内联、文件
+// 或外部地址）后面紧跟一段英文说明（imageBaseInstruction、imageMaskInstruction，原项目 v0.4.1 原文）；恢复媒体链接时没能恢复、改成链接文本或
+// 去掉的图片不带角色，不插说明。返回的历史里不再有角色与位置（这两个字段不交给生成服务）；没有要插的时原样返回传入的切片，插入时复制 Contents 与
+// 改动的消息的 Parts
+func insertImageReferences(contents []aistudio.Content) []aistudio.Content {
+	if !slices.ContainsFunc(contents, contentHasImageReference) {
+		return contents
+	}
+	contents = slices.Clone(contents)
+	for index, content := range contents {
+		if !contentHasImageReference(content) {
+			continue
+		}
+		parts := make([]aistudio.Part, 0, len(content.Parts)+1)
+		for _, part := range content.Parts {
+			reference := part.ImageReferenceType
+			part.ImageReferenceType, part.ImageReferencePath = "", ""
+			parts = append(parts, part)
+			switch {
+			case content.Role == aistudio.RoleAssistant || part.InlineData == nil && part.File == nil && part.ExternalMedia == nil:
+			case reference == imageReferenceBase:
+				parts = append(parts, aistudio.Part{Text: imageBaseInstruction})
+			case reference == imageReferenceMask:
+				parts = append(parts, aistudio.Part{Text: imageMaskInstruction})
+			}
+		}
+		contents[index].Parts = parts
+	}
+	return contents
+}

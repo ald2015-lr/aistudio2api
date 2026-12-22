@@ -1606,10 +1606,11 @@ func TestInlineImageHistoryRestored(t *testing.T) {
 }
 
 // TestInlineImageHistoryRules 回传的 data URI 图片只在 assistant（model）轮、且是上游能收的图片时拆回，Chat Completions（content 为字符串
-// 或数组的 text 块）、Messages（字符串或 text 块）与 Gemini 原生三个入口规则相同：SVG、声明为 PNG 而数据不是图片的、Base64 解码不出的保留
+// 或数组的 text 块）、Messages（字符串或 text 块）与 Gemini 原生三个入口规则相同：声明为 PNG 而数据不是图片的、Base64 解码不出的保留
 // 原文本（不返回 400），GIF 转成 PNG 后拆回，标错类型的图片按文件头写标准 MIME；同一段里能拆的照拆、不能拆的留在文本里；``` 与 ~~~ 围栏
 // 代码块（含列表项标记之后的）、成对反引号的行内代码里的不拆（模型写给用户看的 Markdown 源码），没有配对的、转义的反引号以及隔着空行、
-// 标题、列表项的落单反引号不影响；用户消息里的同样文本不拆
+// 标题、列表项的落单反引号不影响；用户消息里的同样文本不拆。SVG 在 Chat Completions 与 Gemini 原生拆成 ```svg 源码文字（svg_history.go），
+// Messages 照旧留在原文本里
 func TestInlineImageHistoryRules(t *testing.T) {
 	_, _, gifData := omniImageFixtures(t)
 	gifPNG, ok := aistudio.GIFFirstFramePNG(gifData)
@@ -1619,7 +1620,9 @@ func TestInlineImageHistoryRules(t *testing.T) {
 	encode := func(data []byte) string { return base64.StdEncoding.EncodeToString(data) }
 	png := testImageMarkdown()
 	pngPart := "inline:image/png:" + sha256Hex(testImage)[:8]
-	svg := "![logo](data:image/svg+xml;base64," + encode([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`)) + ")"
+	svgSource := `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`
+	svg := "![logo](data:image/svg+xml;base64," + encode([]byte(svgSource)) + ")"
+	svgPart := "text:```svg\n" + svgSource + "\n```"
 	fake := "![image](data:image/png;base64," + encode([]byte("this decodes but is not an image")) + ")"
 	broken := "![image](data:image/png;base64,a)"
 	gif := "![anim](data:image/gif;base64," + encode(gifData) + ")"
@@ -1628,14 +1631,15 @@ func TestInlineImageHistoryRules(t *testing.T) {
 	jpegPNG := "![x](data:image/jpeg;base64," + encode(testImage) + ")"
 	cases := []struct {
 		name, text string
-		// want 为拆分结果（describeParts 以 | 连接），为空时期望原样的一个文本 part
-		want string
+		// want 为拆分结果（describeParts 以 | 连接），为空时期望原样的一个文本 part；wantSVG 不为空时为 SVG 拆成源码文字的入口
+		// （Chat Completions 与 Gemini 原生）的拆分结果
+		want, wantSVG string
 	}{
-		{name: "SVG", text: "看 " + svg},
+		{name: "SVG", text: "看 " + svg, wantSVG: "text:看 |" + svgPart},
 		{name: "声明为 PNG 的非图片数据", text: "看 " + fake},
 		{name: "Base64 解码不出", text: "看 " + broken},
 		{name: "GIF 转成 PNG", text: "看 " + gif, want: "text:看 |inline:image/png:" + sha256Hex(gifPNG)[:8]},
-		{name: "能拆的与不能拆的", text: png + "\n" + svg, want: pngPart + "|text:\n" + svg},
+		{name: "能拆的与不能拆的", text: png + "\n" + svg, want: pngPart + "|text:\n" + svg, wantSVG: pngPart + "|text:\n|" + svgPart},
 		{name: "反引号围栏", text: "写法：\n```markdown\n" + png + "\n```\n"},
 		{name: "波浪号围栏", text: "写法：\n~~~\n" + png + "\n~~~"},
 		{name: "没有闭合的围栏", text: "写法：\n  ```md\n" + png},
@@ -1661,37 +1665,39 @@ func TestInlineImageHistoryRules(t *testing.T) {
 	userImage := "画好了\n" + png
 	entries := []struct {
 		name string
-		send func(assistant string) *httptest.ResponseRecorder
+		// svgText 为这个入口把 SVG 拆成源码文字
+		svgText bool
+		send    func(assistant string) *httptest.ResponseRecorder
 	}{
-		{"Chat 字符串", func(assistant string) *httptest.ResponseRecorder {
+		{"Chat 字符串", true, func(assistant string) *httptest.ResponseRecorder {
 			return postJSON(t, handler, "/v1/chat/completions", mustJSONText(t, map[string]any{"model": "gemini-3-pro-image", "messages": []any{
 				map[string]any{"role": "user", "content": userImage},
 				map[string]any{"role": "assistant", "content": assistant},
 				map[string]any{"role": "user", "content": "继续"},
 			}}), nil)
 		}},
-		{"Chat 数组", func(assistant string) *httptest.ResponseRecorder {
+		{"Chat 数组", true, func(assistant string) *httptest.ResponseRecorder {
 			return postJSON(t, handler, "/v1/chat/completions", mustJSONText(t, map[string]any{"model": "gemini-3-pro-image", "messages": []any{
 				map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": userImage}}},
 				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": assistant}}},
 				map[string]any{"role": "user", "content": "继续"},
 			}}), nil)
 		}},
-		{"Messages 字符串", func(assistant string) *httptest.ResponseRecorder {
+		{"Messages 字符串", false, func(assistant string) *httptest.ResponseRecorder {
 			return postJSON(t, handler, "/v1/messages", mustJSONText(t, map[string]any{"model": "gemini-3-pro-image", "max_tokens": 64, "messages": []any{
 				map[string]any{"role": "user", "content": userImage},
 				map[string]any{"role": "assistant", "content": assistant},
 				map[string]any{"role": "user", "content": "继续"},
 			}}), anthropic)
 		}},
-		{"Messages text 块", func(assistant string) *httptest.ResponseRecorder {
+		{"Messages text 块", false, func(assistant string) *httptest.ResponseRecorder {
 			return postJSON(t, handler, "/v1/messages", mustJSONText(t, map[string]any{"model": "gemini-3-pro-image", "max_tokens": 64, "messages": []any{
 				map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": userImage}}},
 				map[string]any{"role": "assistant", "content": []any{map[string]any{"type": "text", "text": assistant}}},
 				map[string]any{"role": "user", "content": "继续"},
 			}}), anthropic)
 		}},
-		{"Gemini 原生", func(assistant string) *httptest.ResponseRecorder {
+		{"Gemini 原生", true, func(assistant string) *httptest.ResponseRecorder {
 			return postJSON(t, handler, "/v1beta/models/gemini-3-pro-image:generateContent", mustJSONText(t, map[string]any{"contents": []any{
 				map[string]any{"role": "user", "parts": []any{map[string]any{"text": userImage}}},
 				map[string]any{"role": "model", "parts": []any{map[string]any{"text": assistant}}},
@@ -1707,6 +1713,9 @@ func TestInlineImageHistoryRules(t *testing.T) {
 					t.Fatalf("%s：状态 %d %.300s", test.name, recorder.Code, recorder.Body.String())
 				}
 				want := test.want
+				if entry.svgText && test.wantSVG != "" {
+					want = test.wantSVG
+				}
 				if want == "" {
 					want = "text:" + test.text
 				}
@@ -1726,7 +1735,7 @@ func TestInlineImageHistoryRules(t *testing.T) {
 func TestRestoreAssistantInlineImages(t *testing.T) {
 	image := testImageMarkdown()
 	plain := []aistudio.Part{{Text: "hello"}, {FunctionCall: &aistudio.FunctionCall{Name: "f"}}}
-	if got := restoreAssistantInlineImages(plain); &got[0] != &plain[0] {
+	if got := restoreAssistantInlineImages(plain, false); &got[0] != &plain[0] {
 		t.Fatal("没有内联图片时应返回原切片")
 	}
 	parts := []aistudio.Part{
@@ -1736,7 +1745,7 @@ func TestRestoreAssistantInlineImages(t *testing.T) {
 		{Text: "a" + image + "b" + image},
 		{FunctionCall: &aistudio.FunctionCall{Name: "f"}},
 	}
-	got := restoreAssistantInlineImages(parts)
+	got := restoreAssistantInlineImages(parts, false)
 	hash := sha256Hex(testImage)[:8]
 	want := []string{"text:before", "text:" + image, "text:" + image, "text:a", "inline:image/png:" + hash, "text:b", "inline:image/png:" + hash}
 	if described := describeParts(got); strings.Join(described, "|") != strings.Join(want, "|") || len(got) != 8 || got[7].FunctionCall == nil ||

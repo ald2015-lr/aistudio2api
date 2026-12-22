@@ -371,6 +371,9 @@ func TestTruncationDowngradeRejectedDelivery(t *testing.T) {
 				guard.Enabled, guard.Models, guard.FastMode = true, []string{testRuntimeModel}, test.fast
 				service.setDowngradeGuard(guard)
 				entry := observeRequest(t, service, test.stream, "写一段话")
+				// 判为降级时闸门把错误交给协议层就返回，forwardEvents 可能稍后才读到结束事件并登记模型资格的后台写入，晚于清理里的
+				// pool.WaitBackground：先等气泡内的协程都停下再清理，免得写入与删除账户目录交错
+				synctest.Wait()
 				if !strings.Contains(entry.Error, test.err) || test.err == upstreamFailed && strings.Contains(entry.Error, rejected) {
 					t.Fatalf("访问日志 error=%q，期望以 %q 结束", entry.Error, test.err)
 				}

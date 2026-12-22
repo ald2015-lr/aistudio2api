@@ -544,6 +544,10 @@ type accountRuntimeState struct {
 	ModelAccess        map[string]ModelAccess     `json:"model_access,omitempty"`
 	BenefitTier        BenefitTier                `json:"benefit_tier,omitempty"`
 	CatalogFingerprint string                     `json:"catalog_fingerprint,omitempty"`
+	// PlanLimits 为试用档记录（订阅不含此模型，见 plan_limits.go），键与冷却键相同；PlanClearedAt 为最近一次清除试用档记录的时间
+	// （之后迟到的 403 不写，启动播种不把清掉的种回）。旧版本读到会忽略，改写文件时丢掉
+	PlanLimits    map[string]PlanLimit `json:"plan_limits,omitempty"`
+	PlanClearedAt time.Time            `json:"plan_cleared_at,omitzero"`
 }
 
 // ModelAccessState 表示账户对单个模型的实测调用资格
@@ -676,6 +680,10 @@ type Account struct {
 	authHold string
 	// transition 为管理页启停账户之后的后台收尾阶段（见 SetTransition），受账户池 mu 保护
 	transition AccountTransition
+	// planProbes 为正在复查的试用档记录格与占着它的租约（复查单飞，见 plan_limits.go）；warmCoveragePlan 为计算 warmCoverage 时
+	// 账户池试用档状态的版本。均受账户池 mu 保护
+	planProbes       map[string]*AccountLease
+	warmCoveragePlan uint64
 }
 
 // AccountStatus 表示管理界面使用的脱敏账户状态
@@ -716,6 +724,11 @@ type AccountStatus struct {
 	// 由调用方判断（见 app/device_bound.go）
 	DeviceBoundSession bool `json:"-"`
 	ChromeRenewal      bool `json:"-"`
+	// PlanClass 为 Pro、Ultra 账户的试用档分类（paid、trial、unconfirmed，Free、Plus 为空），PlanEvidence 为分类的依据（认出方式），
+	// PlanLimits 为账户的试用档记录（订阅不含此模型，各权益都有）。见 plan_status.go；TRIAL_PLAN_MODE=off 时照样填写
+	PlanClass    PlanClass         `json:"plan_class,omitempty"`
+	PlanEvidence *PlanEvidence     `json:"plan_evidence,omitempty"`
+	PlanLimits   []PlanLimitStatus `json:"plan_limits,omitempty"`
 }
 
 // AccountSelection 描述账户调度所需的能力或粘性条件
@@ -909,6 +922,8 @@ type AccountPool struct {
 	accessDeferral       atomic.Bool
 	accessFlushScheduled bool
 	accessFlushInterval  time.Duration
+	// plan 为试用档记录的模式、复查天数、复查单飞与暂挡到期计时（见 plan_limits.go）
+	plan planState
 }
 
 // AccountLease 表示一个账户请求槽位
@@ -944,6 +959,8 @@ type AccountLease struct {
 	longOutput       bool
 	// openingWaits 为本租约计入账户 openingWaiters 的次数（见 BeginOpeningWait），受账户池 mu 保护；释放时一并撤销
 	openingWaits int
+	// planProbe 为本租约占着复查的试用档记录格（见 plan_limits.go），释放时收回；受账户池 mu 保护
+	planProbe string
 }
 
 // AccountRuntimeLease 保证同一邮箱只有一个 WAA runtime
@@ -1444,7 +1461,8 @@ func (a *Account) SupportsMethod(modelID string, method string) bool {
 }
 
 // accountSupportsSelectionLocked 判断账户的 Playground 目录支持选择：目录有这个模型、目录的访问模式与权益规则（ULTRA_ONLY_MODELS、
-// PAID_ONLY_MODELS，见 tier_rules.go）都允许账户的真实权益，并声明了所需的方法与能力；调用方持有 p.mu
+// PAID_ONLY_MODELS，见 tier_rules.go）都允许账户的真实权益，并声明了所需的方法与能力，试用档记录（见 plan_limits.go）也没有挡住
+// 这次不带文件绑定的 generateContent 选号；调用方持有 p.mu
 func (p *AccountPool) accountSupportsSelectionLocked(account *Account, selection AccountSelection) bool {
 	modelID := strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
 	if modelID == "" {
@@ -1460,7 +1478,18 @@ func (p *AccountPool) accountSupportsSelectionLocked(account *Account, selection
 	if strings.TrimSpace(selection.Method) != "" && !hasMethod(model, selection.Method) {
 		return false
 	}
-	return strings.TrimSpace(selection.Capability) == "" || model.Capabilities[selection.Capability]
+	if strings.TrimSpace(selection.Capability) != "" && !model.Capabilities[selection.Capability] {
+		return false
+	}
+	if !p.planAllowsLocked(account, ChannelPlayground, selection) {
+		return false
+	}
+	if model.ID != modelID {
+		// 按别名选中的目录项：记录按正式模型 ID 记（生成请求先把别名换成正式 ID），两个都查
+		selection.ModelID = model.ID
+		return p.planAllowsLocked(account, ChannelPlayground, selection)
+	}
+	return true
 }
 
 // sameModelSlice 判断两个目录切片是否为同一份（长度相同且指向同一底层数组）
@@ -1535,6 +1564,8 @@ func (p *AccountPool) CatalogModels(models []Model) []Model {
 	defer p.mu.Unlock()
 	catalog := make([]Model, 0, len(models))
 	var unavailable []Model
+	// 试用档计数（见 plan_status.go）：只有有记录的模型才有，其余为 0
+	planCounts := p.planCatalogCountsLocked(time.Now())
 	for _, model := range models {
 		if model.Methods == nil {
 			model.Methods = []string{}
@@ -1544,6 +1575,8 @@ func (p *AccountPool) CatalogModels(models []Model) []Model {
 		if len(model.Channels) == 0 {
 			model.Unavailable = modelUnavailableReason(model)
 		}
+		count := planCounts[model.ID]
+		model.PlanLimitedAccounts, model.PlanServingAccounts, model.PlanBlockedAccounts = count.limited, count.serving, count.blocked
 		if model.Unavailable != "" {
 			unavailable = append(unavailable, model)
 			continue
@@ -1587,6 +1620,7 @@ func NewAccountPool(accounts []*Account, perAccountConcurrency int) *AccountPool
 		// （见 app 的 configurePool）
 		rules: newPoolRules(false, false),
 	}
+	p.plan.recheckDays = DefaultPlanRecheckDays
 	for position, account := range p.accounts {
 		if account == nil {
 			continue
@@ -1608,6 +1642,7 @@ func NewAccountPool(accounts []*Account, perAccountConcurrency int) *AccountPool
 		for resourceID := range account.runtime.Resources {
 			p.resources[resourceID] = account.ID
 		}
+		p.planNoteAccountLocked(account, time.Now())
 	}
 	// 构造时全局代理为空，configurePool 随后经 SetGlobalProxy 重挂
 	p.reattachEgressAllLocked()
@@ -1706,6 +1741,7 @@ func (p *AccountPool) Add(account *Account) (resultErr error) {
 	for resourceID := range account.runtime.Resources {
 		p.resources[resourceID] = account.ID
 	}
+	p.planNoteAccountLocked(account, time.Now())
 	p.notifyLocked()
 	return nil
 }
@@ -1804,6 +1840,10 @@ func (p *AccountPool) removeExclusive(account *Account, leaseLock *flock.Flock, 
 	p.detachEgressLocked(account)
 	// 移出号池的账户不再排空：调用方另建同 ID 账户时从未排空开始
 	account.draining = false
+	if _, short := p.plan.short[account]; short {
+		delete(p.plan.short, account)
+		p.planScheduleWakeLocked()
+	}
 	for index, candidate := range p.accounts {
 		if candidate != nil && candidate.ID == accountID {
 			p.accounts = append(p.accounts[:index], p.accounts[index+1:]...)
@@ -2246,7 +2286,11 @@ func (p *AccountPool) refreshAndValidateLease(
 		// 刷新运行态期间账户权益或号池开关（PRO_POOL、ULTRA_INCLUDE_PRO）变化、已不属于请求的号池：放弃这个账户重新选号
 		return false, nil
 	}
-	if selection.ModelID != "" && !p.channelSupportsLocked(account, lease.Channel(), selection) {
+	// 这个租约自己占着的试用档复查不挡它自己（见 plan_limits.go 的 planBlockingLocked）
+	p.plan.validating = lease
+	supported := selection.ModelID == "" || p.channelSupportsLocked(account, lease.Channel(), selection)
+	p.plan.validating = nil
+	if !supported {
 		return false, nil
 	}
 	if selection.ResourceID == "" {
@@ -3397,6 +3441,9 @@ func (l *AccountLease) releaseLocked() {
 		l.account.openingWaiters = max(l.account.openingWaiters-l.openingWaits, 0)
 		l.openingWaits = 0
 	}
+	if l.planProbe != "" {
+		l.pool.planEndProbeLocked(l)
+	}
 	l.pool.notifyLocked()
 }
 
@@ -3426,6 +3473,10 @@ func (p *AccountPool) SetCatalog(accountID string, tier BenefitTier, models []Mo
 					runtimeChanged = true
 				}
 			}
+		}
+		// 试用档记录：权益档变了清除全部，到期的长记录标为待复查（见 plan_limits.go）；在写入新权益之前比较
+		if p.planCatalogLocked(runtimeState, tier, time.Now()) {
+			runtimeChanged = true
 		}
 		runtimeState.BenefitTier = tier
 		runtimeState.CatalogFingerprint = fingerprint
@@ -4081,6 +4132,8 @@ func (p *AccountPool) Status() []AccountStatus {
 	}
 	p.mu.Lock()
 	now := time.Now()
+	// 试用档分类的按权益汇总变了时缓存的列表作废（见 plan_status.go）
+	p.planStatusCacheCheckLocked()
 	if cached, ok := p.cachedStatusLocked(now); ok {
 		p.mu.Unlock()
 		return cloneStatuses(cached)
@@ -4230,6 +4283,12 @@ func (p *AccountPool) accountStatusLocked(account *Account, now time.Time) Accou
 		OrgDisabled:      account.orgDisabled,
 	}
 	status.DeviceBoundSession, status.ChromeRenewal = account.deviceBoundLocked()
+	// 试用档分类与记录（见 plan_status.go）：Free、Plus 没有记录时不必汇总
+	if len(account.runtime.PlanLimits) > 0 || account.BenefitTier == BenefitTierPro || account.BenefitTier == BenefitTierUltra {
+		view := p.planClassViewLocked()
+		status.PlanClass, status.PlanEvidence = p.planClassLocked(account, view)
+		status.PlanLimits = p.planLimitStatusesLocked(account, view)
+	}
 	if account.orgDisabled {
 		status.Restriction = account.orgDisabledKind
 	}
@@ -4537,6 +4596,10 @@ func (p *AccountPool) leaseCandidateLocked(
 	if gated {
 		p.reserveRateLocked(account, lease, now)
 		p.reserveEgressLocked(lease, now, selection.EgressPriority)
+	}
+	// 待复查的试用档记录格只放这一个请求出去（复查单飞，见 plan_limits.go）：调用方拿到租约立即返回，之后才改候选集
+	if key, probe := p.planProbeKeyLocked(account, channel, selection); probe {
+		p.planStartProbeLocked(account, key, lease)
 	}
 	return lease, nil
 }
@@ -5260,6 +5323,8 @@ func (p *AccountPool) syncAccountRuntimeLocked(account *Account, runtimeState ac
 	if !changed {
 		return false, nil
 	}
+	// 管理页的试用档分类按运行态（成功记录、试用档记录）汇总，随之重算（见 plan_status.go）
+	p.plan.runtimeSeq++
 	for resourceID, owner := range p.resources {
 		if owner == account.ID {
 			delete(p.resources, resourceID)
@@ -5271,6 +5336,7 @@ func (p *AccountPool) syncAccountRuntimeLocked(account *Account, runtimeState ac
 		// 权益变化会把账户换到另一个号池
 		p.eligibilityVersion++
 	}
+	planChanged := !planLimitsEqual(account.runtime, runtimeState)
 	account.runtime = cloneRuntime(runtimeState)
 	account.BenefitTier = runtimeState.BenefitTier
 	for resourceID := range runtimeState.Resources {
@@ -5278,6 +5344,10 @@ func (p *AccountPool) syncAccountRuntimeLocked(account *Account, runtimeState ac
 	}
 	if catalogChanged {
 		account.modelAccessGeneration++
+	}
+	if planChanged {
+		// 试用档记录（本进程学到、清除，或别的进程写了运行态）变化：闸门的结论变了，按版本缓存的模型通道等重建（见 plan_limits.go）
+		p.planRuntimeChangedLocked(account)
 	}
 	// 冷却表或权益变化后更新候选集
 	p.accountChangedLocked(account)
@@ -5513,6 +5583,8 @@ func cloneRuntime(value accountRuntimeState) accountRuntimeState {
 		ModelAccess:        make(map[string]ModelAccess, len(value.ModelAccess)),
 		BenefitTier:        value.BenefitTier,
 		CatalogFingerprint: value.CatalogFingerprint,
+		PlanLimits:         clonePlanLimits(value.PlanLimits),
+		PlanClearedAt:      value.PlanClearedAt,
 	}
 	for key, cooldown := range value.Cooldowns {
 		result.Cooldowns[key] = cooldown

@@ -72,8 +72,8 @@ func catalogInternClone(models []Model) []Model {
 }
 
 // catalogInternHash 返回目录的查表键：按顺序、带长度前缀散列各模型的 ID、名称、说明、方法、两个 token 上限、访问模式、能力与
-// 能力选项的个数、别名，以及 Paid、ExtraHighThinking、BuildUnary 与各子切片、映射是否为 nil。不分配内存；只影响查表快慢，
-// 是否相同由 reflect.DeepEqual 判断
+// 能力选项的个数、别名，以及 Paid、ExtraHighThinking、BuildUnary 与各子切片、映射是否为 nil，ImageEightK 与 ImageDefaultSize。
+// 不分配内存；只影响查表快慢，是否相同由 reflect.DeepEqual 判断
 func catalogInternHash(models []Model) uint64 {
 	var hash maphash.Hash
 	hash.SetSeed(catalogKeySeed)
@@ -119,6 +119,13 @@ func catalogInternHash(models []Model) uint64 {
 			}
 		}
 		_ = hash.WriteByte(flags)
+		// 上面的 flags 已用满 8 位（1 << 8 在 byte 上为 0，第 9 项会被静默丢掉）：NB3 范围的标记另写一个字节
+		var imageFlags byte
+		if model.ImageEightK {
+			imageFlags = 1
+		}
+		_ = hash.WriteByte(imageFlags)
+		writeString(model.ImageDefaultSize)
 	}
 	return hash.Sum64()
 }

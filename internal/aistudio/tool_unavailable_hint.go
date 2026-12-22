@@ -15,10 +15,10 @@ import (
 //  2. 这一次发送是交出前的重新生成或救援轮。第一轮永远不加（没截断的请求逐字节不变），延长轮不加（官网续写的延长轮复制原请求）；
 //  3. 上一次生成有“想调工具”的迹象（见 toolHintFor）：没开任何工具的请求（no_tools）加前两段，带了工具的请求只在调用了没声明的函数
 //     或没开的内置工具时加第三段；
-//  4. 上一次的结束原因不属于明确拦截，也不是 MALFORMED_RESPONSE、策略提示帧嫌疑与输入被拦截（这几种不加任何东西；MALFORMED_RESPONSE
-//     的续写轮与普通续写轮逐字节相同）。
+//  4. 上一次的结束原因不是读不出的结束原因、MALFORMED_RESPONSE、策略提示帧嫌疑与判定表第 16a 行的两种（这几种不加任何东西；MALFORMED_RESPONSE
+//     的续写轮与普通续写轮逐字节相同）。上游拦截类原因与输入被拦截不排除，照第 3 条按迹象判断。
 //
-// 每次决定都按上一次生成重新判断，不沿用前一次的说明：MALFORMED_RESPONSE、明确拦截之后的发送一定没有说明。
+// 每次决定都按上一次生成重新判断，不沿用前一次的说明：MALFORMED_RESPONSE、读不出的结束原因之后的发送一定没有说明。
 // 用了工具包裹的 full- 一律不加这三段，改用包裹专用说明（wrapOnlyFinalHint，见 wrap.go 的 wrapRegenerationHint）；包裹降级之后按这里的规则加
 
 // 工具说明原文（中英双语：长篇中文预设容易把单独的英文规则淹没）
@@ -55,14 +55,14 @@ func toolHintKind(hint string) string {
 }
 
 // hintExcludedFinish 判断上一次的结束不加任何工具说明、也不算“想调工具”的迹象（docs/anti-truncation.md 3.14.1“什么时候加”第 4 条）：读不出的
-// 结束原因、输入被拦截、策略提示帧、malformed_response、明确拦截与判定表第 16a 行的两种。没有结束事件（断流等）时为假
+// 结束原因、策略提示帧、malformed_response 与判定表第 16a 行的两种（上游拦截照常判断）。没有结束事件（断流、输入被拦截等）时为假
 func hintExcludedFinish(finish *Event) bool {
 	if finish == nil {
 		return false
 	}
 	reason := finish.FinishReason
-	return finish.FinishUnreadable || finish.PromptBlocked || finish.ProviderReason == ProviderReasonPolicyFrame || reason == "malformed_response" ||
-		reason != "" && (blockedFinish(reason) || unfinishedFinish(reason))
+	return finish.FinishUnreadable || finish.ProviderReason == ProviderReasonPolicyFrame || reason == "malformed_response" ||
+		reason != "" && unfinishedFinish(reason)
 }
 
 // toolHintFor 按上一次生成的结果返回下一次发送要加的工具说明（docs/anti-truncation.md 3.14.1 第 3、4 条）与写进日志的迹象，

@@ -376,6 +376,12 @@ func TestInternCatalogDistinguishesEveryField(t *testing.T) {
 		"BuildUnary":        {func(model *Model) { model.BuildUnary = true }},
 		"Unavailable":       {func(model *Model) { model.Unavailable = ModelUnavailableNoMethods }},
 		"ExtraHighThinking": {func(model *Model) { model.ExtraHighThinking = true }},
+		"ImageEightK":       {func(model *Model) { model.ImageEightK = true }},
+		"ImageDefaultSize":  {func(model *Model) { model.ImageDefaultSize = "2K" }},
+		// 试用档计数只在管理页目录中设置，账户目录里总为 0（见 plan_status.go）
+		"PlanLimitedAccounts": {func(model *Model) { model.PlanLimitedAccounts = 1 }},
+		"PlanServingAccounts": {func(model *Model) { model.PlanServingAccounts = 1 }},
+		"PlanBlockedAccounts": {func(model *Model) { model.PlanBlockedAccounts = 1 }},
 	}
 	modelType := reflect.TypeOf(Model{})
 	if modelType.NumField() != len(mutators) {

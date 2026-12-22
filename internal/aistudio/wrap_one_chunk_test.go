@@ -370,7 +370,7 @@ func TestWrapOneChunkHintFromClientRequest(t *testing.T) {
 }
 
 // TestWrapOneChunkPrecedence “发一段就停”的识别只在没有其他异常时：同一轮有幽灵调用、参数不符时照 W8 续写（回执带“没有其他工具”），只有普通正文
-// （绕过）时照 W6 核对，策略提示帧嫌疑与明确拦截照 W1 如实结束（不续写、不降级）；完成帧 stop 之后流尾报错时照 W5 体面结束、不在同一账号上再发。
+// （绕过）时照 W6 核对，策略提示帧嫌疑照 W1 如实结束、上游拦截照第 16 行断点续写（都不降级）；完成帧 stop 之后流尾报错时照 W5 体面结束、不在同一账号上再发。
 // 这些情形都不写降级、不计入暂停记忆。有效 final 之外另有开场白（通道冲突，不是绕过）时仍是“发一段就停”
 func TestWrapOneChunkPrecedence(t *testing.T) {
 	model, defaults := wrapModel()
@@ -396,8 +396,9 @@ func TestWrapOneChunkPrecedence(t *testing.T) {
 			text: "一。", finish: "stop", recovery: "recovered:marker;bypass"},
 		{name: "策略提示帧嫌疑", streams: []string{longStream(plain("开场白。"), wrapShapeFrame(wrapFinalPart("一。", true), false, true, true), wrapStop)},
 			calls: 1, text: "一。", finish: "max_tokens", provider: ProviderReasonPolicyFrame, recovery: "partial:policy_frame"},
-		{name: "明确拦截", streams: []string{longStream(wrapFinalFrame("一。", true), longFinishFrame(3, "", 10, 5, 15))}, calls: 1, text: "一。",
-			finish: "safety"},
+		{name: "上游拦截也救", streams: []string{longStream(wrapFinalFrame("一。", true), longFinishFrame(3, "", 10, 5, 15)),
+			longStream(wrapFinalFrame("二。", false), wrapStop)}, calls: 2, text: "一。\n\n二。",
+			finish: "stop", recovery: "recovered:safety"},
 		{name: "完成帧 stop 之后流尾报错", streams: []string{regenStream(`[8,"Resource has been exhausted (e.g. check quota)."]`,
 			wrapFinalFrame("一。", true), wrapStop)}, calls: 1, text: "一。", finish: "max_tokens", provider: ProviderReasonInterrupted,
 			recovery: "partial:more"},

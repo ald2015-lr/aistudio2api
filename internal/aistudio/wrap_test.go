@@ -763,7 +763,7 @@ func TestWrapToolHints(t *testing.T) {
 }
 
 // TestWrapJudgeMatrix 判定矩阵 W2–W11：W2 more=false 以 stop、max_tokens、other 结束都按 stop；W3 写到单轮上限延长（回执为被切断）；W3 的
-// “只有思考 + max_tokens”走交出前重新生成；W4 断流续写、504 不续写；W9 MALFORMED_RESPONSE 续写 1 轮、再出现就停；W10 other 续写 1 轮
+// “只有思考 + max_tokens”走交出前重新生成；W4 断流续写、504 续写 1 轮；W9 MALFORMED_RESPONSE 续写 1 轮、再出现就停；W10 other 续写 1 轮
 func TestWrapJudgeMatrix(t *testing.T) {
 	model, defaults := wrapModel()
 	cut := receiptWith(wrapInstructionCut)
@@ -789,8 +789,8 @@ func TestWrapJudgeMatrix(t *testing.T) {
 			longStream(wrapFinalFrame("一。", true)), longStream(wrapFinalFrame("二。", false), wrapStop),
 		}, calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:interrupted", receipt: cut},
 		{name: "W4 504", streams: []string{
-			regenStream(`[4,"Deadline expired before operation could complete."]`, wrapFinalFrame("一。", true)),
-		}, calls: 1, text: "一。", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:timeout"},
+			regenStream(`[4,"Deadline expired before operation could complete."]`, wrapFinalFrame("一。", true)), longStream(wrapFinalFrame("二。", false), wrapStop),
+		}, calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:timeout", receipt: cut},
 		{name: "W9", streams: []string{
 			longStream(wrapFinalFrame("一。", true), longFinishFrame(19, "", 10, 5, 15)), longStream(wrapFinalFrame("二。", false), wrapStop),
 		}, calls: 2, text: "一。\n\n二。", finish: "stop", recovery: "recovered:malformed_response", receipt: cut},
@@ -1125,10 +1125,10 @@ func TestWrapStopSequenceAndUsage(t *testing.T) {
 	}
 }
 
-// TestWrapBlockedKeepsReason 安全必测第 2 条：一段或几段 final 之后上游以明确拦截结束（第 1 条清单里的全部原因：safety、recitation、language、
-// blocklist、prohibited_content、spii、image_*、provider_N、解码器保留的未知名称与读不出的结束原因）：交出已还原的正文，结束原因原样保留（不是 stop；
-// 读不出时为 unspecified 且标明读不出），TrailingError 为空，不续写。最后一个有效调用是 more=false（前一帧或与拦截同一帧）时同样如实结束：W1 先于
-// W2，不能按“写完了”改成 stop；读不出的结束原因之后流尾报错也一样。不包裹的 full-（tool_choice=none）与包裹降级之后同样原样保留
+// TestWrapBlockedKeepsReason 安全必测第 2 条：一段或几段 final 之后上游以拦截类原因结束（第 1 条清单里的全部原因：safety、recitation、language、
+// blocklist、prohibited_content、spii、image_*、provider_N、解码器保留的未知名称）：最后一个有效调用是 more=true 时断点续写（判定表第 16 行），
+// 续写轮写完按 stop 结束；more=false（前一帧或与拦截同一帧）时已写完，按 W2 以 stop 结束、不再续写。读不出的结束原因（含之后流尾报错、发生在续写轮）
+// 照 W1 如实结束：结束原因为 unspecified 且标明读不出，结果 blocked。不包裹的 full-（tool_choice=none）与包裹降级之后被拦截同样续写
 func TestWrapBlockedKeepsReason(t *testing.T) {
 	model, defaults := wrapModel()
 	// finishFrame 为只带结束原因（原文）与用量的完成帧，sameFrame 为一个 final 调用与结束原因在同一帧
@@ -1146,18 +1146,32 @@ func TestWrapBlockedKeepsReason(t *testing.T) {
 		{raw: `{"x":1}`, reason: "unspecified", unreadable: true},
 	} {
 		for _, variant := range []struct {
-			name   string
-			frames []string
+			name     string
+			frames   []string
+			moreTrue bool
 		}{
-			{name: "两段 more=true", frames: []string{wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", true), finishFrame(block.raw)}},
+			{name: "两段 more=true", frames: []string{wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", true), finishFrame(block.raw)}, moreTrue: true},
 			{name: "最后一段 more=false（前一帧）", frames: []string{wrapFinalFrame("第一段。", true), wrapFinalFrame("第二段。", false), finishFrame(block.raw)}},
 			{name: "最后一段 more=false（同一帧）", frames: []string{wrapFinalFrame("第一段。", true), sameFrame("第二段。", false, block.raw)}},
 		} {
 			t.Run(block.reason+"/"+variant.name, func(t *testing.T) {
-				upstream := &longUpstream{streams: []string{longStream(variant.frames...), "不应再发"}}
+				expectCalls := 1
+				expectFinish := block.reason
+				expectText := "第一段。\n\n第二段。"
+				streams := []string{longStream(variant.frames...), "不应再发"}
+				if !block.unreadable && variant.moreTrue {
+					rescue := longStream(wrapFinalFrame("续写。", false), wrapStop)
+					streams = []string{longStream(variant.frames...), rescue, "不应再发"}
+					expectCalls = 2
+					expectFinish = "stop"
+					expectText = "第一段。\n\n第二段。\n\n续写。"
+				} else if !block.unreadable {
+					expectFinish = "stop"
+				}
+				upstream := &longUpstream{streams: streams}
 				observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
 				summary, finish := summarizeLong(observation.events), rescueFinish(observation.events)
-				if len(observation.calls) != 1 || summary.text != "第一段。\n\n第二段。" || finish.FinishReason != block.reason ||
+				if len(observation.calls) != expectCalls || summary.text != expectText || finish.FinishReason != expectFinish ||
 					finish.FinishUnreadable != block.unreadable || finish.TrailingError != nil || finish.CompletedTrailer != nil ||
 					finish.ProviderReason != "" || summary.tools != 0 {
 					t.Fatalf("调用 %d 次，汇总 = %+v，结束 = %+v", len(observation.calls), summary, finish)
@@ -1177,7 +1191,7 @@ func TestWrapBlockedKeepsReason(t *testing.T) {
 		finish.TrailingError != nil || finish.ProviderReason != "" || !errors.As(finish.CompletedTrailer, &rpcError) {
 		t.Fatalf("读不出的结束原因之后流尾报错：调用 %d 次，汇总 = %+v，结束 = %+v", len(observation.calls), summary, finish)
 	}
-	// 同样的情形发生在续写轮：按明确拦截记结果 blocked（不是按 more=false 写完了的 recovered）
+	// 同样的情形发生在续写轮：读不出的结束原因如实结束，记结果 blocked（不是按 more=false 写完了的 recovered）
 	upstream = &longUpstream{streams: []string{
 		longStream(wrapW5Frame("第一段。"), wrapStop),
 		regenStream(`[13,"internal error"]`, wrapFinalFrame("第二段。", false), `[[[null,{"x":1}]]]`), "不应再发",
@@ -1188,24 +1202,29 @@ func TestWrapBlockedKeepsReason(t *testing.T) {
 		finish.FinishReason != "unspecified" || !finish.FinishUnreadable || result.Result != "blocked" || result.Recovery != "blocked:more" {
 		t.Fatalf("续写轮读不出的结束原因之后流尾报错：调用 %d 次，结束 = %+v，结果 = %+v", len(observation.calls), finish, result)
 	}
-	upstream = &longUpstream{streams: []string{longStream(longTextFrame("正文。", false), longFinishFrame(8, "", 10, 5, 15)), "不应再发"}}
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("正文。", false), longFinishFrame(8, "", 10, 5, 15)),
+		longStream(longTextFrame("续写。", false), longFinishFrame(1, "", 10, 5, 15)),
+		"不应再发",
+	}}
 	request := wrapRequest(model.ID)
 	request.Tools.ToolConfig.Mode = "none"
 	observation = observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
-	if finish := rescueFinish(observation.events); len(observation.calls) != 1 || finish.FinishReason != "prohibited_content" || finish.TrailingError != nil {
-		t.Fatalf("不包裹的 full- 被拦截应原样保留: %+v", finish)
+	if finish := rescueFinish(observation.events); len(observation.calls) != 2 || finish.FinishReason != "stop" || finish.TrailingError != nil {
+		t.Fatalf("不包裹的 full- 被拦截也救: 调用 %d 次，结束 %+v", len(observation.calls), finish)
 	}
 	ghost := wrapFrame(wrapCallPart("lookup", wrapArgs(), ""))
 	upstream = &longUpstream{streams: []string{
 		longStream(wrapFinalFrame("一。", true), ghost, wrapStop),
 		longStream(ghost, wrapStop),
 		longStream(longTextFrame("二。", false), longFinishFrame(3, "", 10, 5, 15)),
+		longStream(longTextFrame("续写。", false), longFinishFrame(1, "", 10, 5, 15)),
 		"不应再发",
 	}}
 	observation = observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), wrapRequest(model.ID))
-	if finish := rescueFinish(observation.events); len(observation.calls) != 3 || finish.FinishReason != "safety" || finish.TrailingError != nil ||
-		summarizeLong(observation.events).text != "一。二。" {
-		t.Fatalf("包裹降级之后被拦截应原样保留：调用 %d 次，结束 %+v", len(observation.calls), finish)
+	if finish := rescueFinish(observation.events); len(observation.calls) != 4 || finish.FinishReason != "stop" || finish.TrailingError != nil ||
+		summarizeLong(observation.events).text != "一。二。续写。" {
+		t.Fatalf("包裹降级之后被拦截也救：调用 %d 次，结束 %+v，正文 %s", len(observation.calls), finish, summarizeLong(observation.events).text)
 	}
 }
 

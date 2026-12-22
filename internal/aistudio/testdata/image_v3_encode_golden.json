@@ -1,0 +1,293 @@
+{
+  "I/1 无图片参数": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/11 最大输出 1000": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":1000,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/11 最大输出 1000 16:9": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":1000,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/11 最大输出 100000": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/2 16:9": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/2 1:1 2K": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"1:1\",\"2K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"2K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/2 4K": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"4K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"4K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/2 8K": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"8K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"8K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/2 AUTO 带空格": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\",\"AUTO\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\",\"imageSize\":\"AUTO\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/2 auto": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"auto\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"auto\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/2 auto 1:1": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"1:1\",\"auto\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"auto\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I/3 空 ImageConfig": {
+    "generate": "[\"models/golden-banana\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I0/11 最大输出 1000": {
+    "generate": "[\"models/golden-banana-open\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-open:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":1000,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I0/11 最大输出 1000 16:9": {
+    "generate": "[\"models/golden-banana-open\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-open:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":1000,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I0/11 最大输出 100000": {
+    "generate": "[\"models/golden-banana-open\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,100000,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-open:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":100000,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/1 无图片参数": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/11 最大输出 1000": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":1000,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/11 最大输出 1000 16:9": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":1000,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/11 最大输出 100000": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/2 16:9": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/2 1:1 2K": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"1:1\",\"2K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"2K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/2 4K": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"4K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"4K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/2 8K": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"8K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"8K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/2 AUTO 带空格": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\",\"AUTO\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\",\"imageSize\":\"AUTO\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/2 auto": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"auto\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"auto\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/2 auto 1:1": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[\"1:1\",\"auto\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"auto\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "I1/3 空 ImageConfig": {
+    "generate": "[\"models/golden-banana-one\",[[[[null,\"画一只猫\"]],\"user\"]],null,[null,null,null,32768,0.7,0.95,64,null,null,null,null,null,null,null,[2,1],null,null,null,null,null,null,null,null,null,null,null,[null,\"1K\"]],null,null,[[null,null,null,[null,[]]]],null,null,null,1]",
+    "build_path": "/v1beta/models/golden-banana-one:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"1K\"},\"maxOutputTokens\":32768,\"responseModalities\":[\"IMAGE\",\"TEXT\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95}}"
+  },
+  "O/1 无图片参数": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/11 最大输出 1000": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,1000,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/11 最大输出 1000 16:9": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,1000,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/11 最大输出 100000": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/2 16:9": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/2 1:1 2K": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/2 4K": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/2 8K": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/2 AUTO 带空格": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/2 auto": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/2 auto 1:1": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "O/3 空 ImageConfig": {
+    "interaction": "[1,1,null,[null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"models/golden-omni\",[null,null,null,null,null,4,1,65536,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[]]],null,null,null,null,null,null,null,null,[[[[[[[\"画一只猫\"]]]]]]],null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[[[null,null,null,[null,null,null,null,null,1]]]]],null,1]"
+  },
+  "S/1 无图片参数": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/11 最大输出 1000": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,[3]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":1000,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/11 最大输出 1000 16:9": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,[3],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":1000,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/11 最大输出 100000": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/2 16:9": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/2 1:1 2K": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3],null,null,null,null,null,null,null,null,null,null,null,[\"1:1\",\"2K\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"2K\"},\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/2 4K": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3],null,null,null,null,null,null,null,null,null,null,null,[null,\"4K\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"4K\"},\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/2 8K": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3],null,null,null,null,null,null,null,null,null,null,null,[null,\"8K\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"8K\"},\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/2 AUTO 带空格": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3],null,null,null,null,null,null,null,null,null,null,null,[\"16:9\",\"AUTO\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\",\"imageSize\":\"AUTO\"},\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/2 auto": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3],null,null,null,null,null,null,null,null,null,null,null,[null,\"auto\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"auto\"},\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/2 auto 1:1": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3],null,null,null,null,null,null,null,null,null,null,null,[\"1:1\",\"auto\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"auto\"},\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "S/3 空 ImageConfig": {
+    "generate": "[\"models/golden-voice-tts\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,[3]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-voice-tts:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":8192,\"responseModalities\":[\"AUDIO\"],\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/1 无图片参数": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/11 最大输出 1000": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,1000,0.7,0.95,64],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":1000,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/11 最大输出 1000 16:9": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,1000,0.7,0.95,64,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":1000,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/11 最大输出 100000": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/2 16:9": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"16:9\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\"},\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/2 1:1 2K": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"1:1\",\"2K\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"2K\"},\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/2 4K": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[null,\"4K\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"4K\"},\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/2 8K": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[null,\"8K\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"8K\"},\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/2 AUTO 带空格": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"16:9\",\"AUTO\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"16:9\",\"imageSize\":\"AUTO\"},\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/2 auto": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[null,\"auto\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"imageSize\":\"auto\"},\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/2 auto 1:1": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,null,[\"1:1\",\"auto\"]],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"auto\"},\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  },
+  "T/3 空 ImageConfig": {
+    "generate": "[\"models/golden-text\",[[[[null,\"画一只猫\"]],\"user\"]],[[null,null,7,5],[null,null,8,5],[null,null,9,5],[null,null,10,5]],[null,null,null,8192,0.7,0.95,64],null,null,null,null,null,null,1]",
+    "build_path": "/v1beta/models/golden-text:streamGenerateContent",
+    "build": "{\"contents\":[{\"parts\":[{\"text\":\"画一只猫\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":8192,\"temperature\":0.7,\"topK\":64,\"topP\":0.95},\"safetySettings\":[{\"category\":\"HARM_CATEGORY_HARASSMENT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_HATE_SPEECH\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"threshold\":\"OFF\"},{\"category\":\"HARM_CATEGORY_DANGEROUS_CONTENT\",\"threshold\":\"OFF\"}]}"
+  }
+}

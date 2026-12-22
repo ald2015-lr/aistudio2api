@@ -440,9 +440,16 @@ func (store *Store) CreateFamily(ctx context.Context, input FamilyCreate) (Famil
 	if err := validateColor(input.Color); err != nil {
 		return FamilyBlockResult{}, err
 	}
-	nameText := ""
+	expiry, err := normalizeExpiry(input.ExpiresOn)
+	if err != nil {
+		return FamilyBlockResult{}, err
+	}
+	nameText, expiryText := "", ""
 	if name != nil {
 		nameText = *name
+	}
+	if expiry != nil {
+		expiryText = *expiry
 	}
 	now := store.now().UTC()
 	if input.DryRun {
@@ -450,18 +457,18 @@ func (store *Store) CreateFamily(ctx context.Context, input FamilyCreate) (Famil
 		if err != nil {
 			return FamilyBlockResult{}, err
 		}
-		result, _, _ := applyFamilyCreate(current, membership, nameText, input.Color, now, dryRunGroupIDs())
+		result, _, _ := applyFamilyCreate(current, membership, nameText, input.Color, expiryText, now, dryRunGroupIDs())
 		result.DryRun, result.Revision = true, revision
 		return result, nil
 	}
 	var result FamilyBlockResult
 	revision, err := store.mutateFamilies(ctx, false, func(current *familyDoc, revision string) (*familyDoc, bool, error) {
 		if baseChanged(input.BaseRevision, current) {
-			preview, _, _ := applyFamilyCreate(current, membership, nameText, input.Color, now, dryRunGroupIDs())
+			preview, _, _ := applyFamilyCreate(current, membership, nameText, input.Color, expiryText, now, dryRunGroupIDs())
 			preview.DryRun, preview.Revision = true, revision
 			return nil, false, familyConflict("家庭组在预览之后被修改过，请重新核对", preview)
 		}
-		computed, next, changed := applyFamilyCreate(current, membership, nameText, input.Color, now, store.newGroupID)
+		computed, next, changed := applyFamilyCreate(current, membership, nameText, input.Color, expiryText, now, store.newGroupID)
 		result = computed
 		return next, changed, nil
 	})
@@ -476,7 +483,7 @@ func familyNotFound() *Error {
 	return &Error{Status: http.StatusNotFound, Code: CodeFamilyNotFound, Message: "家庭组不存在（可能已被解散）"}
 }
 
-// UpdateFamily 编辑家庭组：改名、改色、换主邮箱、改成员（dry_run 先看结果）
+// UpdateFamily 编辑家庭组：改名、改色、改到期日、换主邮箱、改成员（dry_run 先看结果）
 func (store *Store) UpdateFamily(ctx context.Context, id string, input FamilyUpdate) (FamilyBlockResult, error) {
 	if !familyIDPattern.MatchString(id) {
 		return FamilyBlockResult{}, familyNotFound()
@@ -488,7 +495,11 @@ func (store *Store) UpdateFamily(ctx context.Context, id string, input FamilyUpd
 	if err := validateColor(input.Color); err != nil {
 		return FamilyBlockResult{}, err
 	}
-	edit := familyEdit{rev: input.Rev, name: name, color: input.Color}
+	expiry, err := normalizeExpiry(input.ExpiresOn)
+	if err != nil {
+		return FamilyBlockResult{}, err
+	}
+	edit := familyEdit{rev: input.Rev, name: name, color: input.Color, expiresOn: expiry}
 	if input.Primary != nil {
 		edit.primary, edit.hasPrimary = *input.Primary, true
 	}

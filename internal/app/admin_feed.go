@@ -1287,7 +1287,38 @@ func adminAccountEqual(left *api.AdminAccount, right *api.AdminAccount) bool {
 		left.ProxyPoolFixedPort == right.ProxyPoolFixedPort && left.OrgDisabled == right.OrgDisabled &&
 		left.Restriction == right.Restriction && left.Transition == right.Transition &&
 		left.ActiveRequests == right.ActiveRequests && left.DeviceBoundSession == right.DeviceBoundSession &&
-		adminAuthRecordEqual(left.AuthRecord, right.AuthRecord)
+		adminAuthRecordEqual(left.AuthRecord, right.AuthRecord) && left.PlanClass == right.PlanClass &&
+		adminPlanEvidenceEqual(left.PlanEvidence, right.PlanEvidence) && adminPlanLimitsEqual(left.PlanLimits, right.PlanLimits)
+}
+
+// adminPlanEvidenceEqual 逐字段比较两个试用档分类依据（可选，按值比较），时间按时刻比较：AdminPlanEvidence 加字段时要同时加在这里
+// （TestAdminPlanEvidenceEqualCoversFields 用反射检查）
+func adminPlanEvidenceEqual(left *api.AdminPlanEvidence, right *api.AdminPlanEvidence) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return left.Basis == right.Basis && left.Model == right.Model && left.Channel == right.Channel && left.At.Equal(right.At) &&
+		left.Count == right.Count
+}
+
+// adminPlanLimitsEqual 判断两份试用档记录列表相同（含顺序与是否为 nil）
+func adminPlanLimitsEqual(left []api.AdminPlanLimit, right []api.AdminPlanLimit) bool {
+	if len(left) != len(right) || (left == nil) != (right == nil) {
+		return false
+	}
+	for index := range left {
+		if !adminPlanLimitEqual(&left[index], &right[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+// adminPlanLimitEqual 逐字段比较两格试用档记录，时间按时刻比较：AdminPlanLimit 加字段时要同时加在这里（TestAdminPlanLimitEqualCoversFields）
+func adminPlanLimitEqual(left *api.AdminPlanLimit, right *api.AdminPlanLimit) bool {
+	return left.Model == right.Model && left.Channel == right.Channel && left.FirstAt.Equal(right.FirstAt) &&
+		left.LastAt.Equal(right.LastAt) && left.Count == right.Count && left.Short == right.Short && left.Until.Equal(right.Until) &&
+		left.Recheck == right.Recheck && left.Restricted == right.Restricted && left.Source == right.Source
 }
 
 // equalBoolPointer 按值比较两个可选布尔

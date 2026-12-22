@@ -1,0 +1,155 @@
+package aistudio
+
+import "fmt"
+
+// ImageV3Model 判断模型属于“NB3 范围”（gemini-nano-banana-3 这一代图片模型）：图片模型（能力码 21，且不带视频码 20），并且目录给出的
+// 默认分辨率（field 91）在 2K 及以上，或能指定背景（能力码 102）。新的默认分辨率、auto 省略、背景、任务、本机格式转换、参考图角色、
+// 图片模型名后缀、“不带能力码 64 时不发最大输出”只对这类模型生效。
+// 默认 1K 的图片模型即使带了 field 91，默认分辨率与原先相同，不算在内（例如 nano-banana-2.1 带 field 91=1 也不受影响）；
+// 判断只看目录：编码层按选中账户自己的目录行，协议层按各账户合并后的目录（能力码取或、默认分辨率取较大档）
+func ImageV3Model(model Model) bool {
+	caps := model.Capabilities
+	return caps["image_route"] && !caps["video_route"] &&
+		(imageSizeRank(model.ImageDefaultSize) >= imageSizeRank("2K") || caps["capability_code_102"])
+}
+
+// imageSizeRank 返回图片分辨率的档位（512 < 1K < 2K < 4K < 8K），空串与其他写法为 0
+func imageSizeRank(size string) int {
+	switch size {
+	case "512":
+		return 1
+	case "1K":
+		return 2
+	case "2K":
+		return 3
+	case "4K":
+		return 4
+	case "8K":
+		return 5
+	}
+	return 0
+}
+
+// largerImageSize 返回两个分辨率中较大的一档（合并多个账户的目录用）；档位相同时取字符串较大者，结果与先后顺序无关
+func largerImageSize(left string, right string) string {
+	leftRank, rightRank := imageSizeRank(left), imageSizeRank(right)
+	if rightRank > leftRank || rightRank == leftRank && right > left {
+		return right
+	}
+	return left
+}
+
+// CatalogAspectRatio 判断 ratio（如 16:9）是模型目录宽高比编号表（图片 field 76 与视频选项共用，见 aspectRatios）里的取值：协议层按它认
+// NB3 图片模型名的宽高比后缀（-16x9、-21x9、-1x8 等，见 api 的 stripImageSuffix）
+func CatalogAspectRatio(ratio string) bool {
+	for _, known := range aspectRatios {
+		if known == ratio {
+			return true
+		}
+	}
+	return false
+}
+
+// 选中账户的目录行让本次发送偏离客户端要求时写进该请求管理日志的说明（docs/logging.md “API 请求”一节）
+const (
+	// nb3MaxOutputNotSentNote：NB3 范围的模型目录没有能力码 64，客户端给的最大输出不发送（与官网相同）
+	nb3MaxOutputNotSentNote = "模型目录不设输出上限（没有能力码 64），客户端的最大输出未发送"
+	// imageMaxOutputFallbackNote：不在 NB3 范围的图片模型目录既没有输出上限也没有能力码 64、客户端也没给最大输出，原先在本地报错，
+	// 现在不发最大输出（见 imageMaxOutputFallback）
+	imageMaxOutputFallbackNote = "模型目录没有输出上限也没有能力码 64，客户端也没给最大输出，最大输出未发送（原先在本地报错）"
+	// imageInteractionConfigIgnoredNote：图片模型的目录行带 field 79（Interaction 配置），按 GenerateContent 发送（见 interactionConfig.ignoredForImage）
+	imageInteractionConfigIgnoredNote = "模型目录给这个图片模型标了 Interaction 配置（field 79），本服务按 GenerateContent 发送"
+)
+
+// nb3Notes 返回按选中账户的目录行整理这次请求时要写进管理日志的说明（Client.Generate 在选中账户、确定通道之后逐条报告）：
+// NB3 范围不发客户端的最大输出、图片模型最大输出兜底生效、图片模型的 field 79 被忽略。其他模型、其他情形返回空
+func nb3Notes(request GenerateRequest, entry modelEntry) []string {
+	defaults := entry.defaults
+	var notes []string
+	if defaults.NoMaxOutputTokens && request.Config.MaxOutputTokens != nil {
+		notes = append(notes, nb3MaxOutputNotSentNote)
+	}
+	// 与编码时同一判断（编码前同样先按最大输出下限调整，见 EncodeGenerateContentRequest、EncodeBuildGenerateRequest）
+	if imageMaxOutputFallback(applyOutputFloor(request.Config, request.MinOutputTokens, defaults.MaxOutputTokens), defaults) {
+		notes = append(notes, imageMaxOutputFallbackNote)
+	}
+	if defaults.InteractionConfigIgnored {
+		notes = append(notes, imageInteractionConfigIgnoredNote)
+	}
+	return notes
+}
+
+// 图片背景与任务按所选账户的目录与通道没有发送时写进该请求管理日志的说明（docs/logging.md “API 请求”一节）
+const (
+	// imageOptionsBuildNote：Build 通道（Gemini API generateContent）不带图片背景与任务，与原项目相同
+	imageOptionsBuildNote = "Build 通道不带图片背景与任务（与原项目相同），background、task 未发送"
+	// imageBackgroundUnsupportedNote：所选账户的目录行没有能力码 102（不能指定背景）
+	imageBackgroundUnsupportedNote = "所选账户的模型目录没有背景选项（能力码 102），background 未发送"
+	// imageChatSizeAutoNote：Chat 的 image_config.image_size 为 auto（协议层按合并目录判为 NB3 范围收下），所选账户的目录行却不在 NB3 范围：
+	// 不把 auto 字样发给不认它的模型，按没写尺寸处理
+	imageChatSizeAutoNote = "所选账户的模型目录不在 Nano Banana 3 范围，image_size auto 未发送（按没写处理）"
+)
+
+// imageOptionOutOfScopeNote 为所选账户的目录行不在 NB3 范围时丢掉 field（task；不是图片模型却带码 102 时的 background）的说明
+func imageOptionOutOfScopeNote(field string) string {
+	return fmt.Sprintf("所选账户的模型目录不在 Nano Banana 3 范围，%s 未发送", field)
+}
+
+// prepareImageConfigForAccount 按所选账户的目录行与通道整理图片背景、任务与 Chat 的 image_size auto（协议层按各账户合并后的目录收下，这里按
+// 这次选中的账户再定），返回丢掉时要写进管理日志的说明（Client.Generate 在选中账户、确定通道之后逐条报告，换号时各记各的）：
+//   - Chat 写的 image_size auto（ChatSizeAuto）只在账户目录行属于 NB3 范围时保留（由编码层省略尺寸），否则按没写尺寸处理；Gemini 写的
+//     imageSize auto 不看（照旧原样交给编码层）；
+//   - Build 通道背景与任务都不带（Gemini API 的 imageConfig 只写宽高比与尺寸，与原项目相同）；
+//   - 背景只在账户目录行属于 NB3 范围且有能力码 102 时保留；
+//   - 任务只在账户目录行属于 NB3 范围时保留。
+//
+// 要改时先复制 ImageConfig 再改（指针在换号的各次尝试之间共用，下一个账户要看到客户端原来的要求）；清空后四项都为空时：Chat 写的（FromChat）
+// 整个去掉（与 Chat 没写 image_config 时相同，自动工具等按没有图片设置判断），其余照旧保留非 nil 的空 ImageConfig（与 Gemini 写了空
+// imageConfig 时相同，编码结果只看宽高比与尺寸）。没有要丢的项时原样返回、没有说明
+func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, build bool) []string {
+	config := request.Config.ImageConfig
+	if config == nil {
+		return nil
+	}
+	defaults := entry.defaults
+	dropAuto := config.ChatSizeAuto && !defaults.ImageV3
+	if config.Background == "" && config.Task == "" && !dropAuto {
+		return nil
+	}
+	copied := *config
+	var notes []string
+	if dropAuto {
+		copied.ImageSize, copied.ChatSizeAuto = "", false
+		notes = append(notes, imageChatSizeAutoNote)
+	}
+	if build {
+		if copied.Background != "" || copied.Task != "" {
+			copied.Background, copied.Task = "", ""
+			notes = append(notes, imageOptionsBuildNote)
+		}
+	} else {
+		if copied.Background != "" && !(defaults.ImageV3 && defaults.ImageBackground) {
+			copied.Background = ""
+			if defaults.ImageBackground {
+				// 目录行带码 102 却不在 NB3 范围（不是图片模型，或带视频码 20）
+				notes = append(notes, imageOptionOutOfScopeNote("background"))
+			} else {
+				notes = append(notes, imageBackgroundUnsupportedNote)
+			}
+		}
+		if copied.Task != "" && !defaults.ImageV3 {
+			copied.Task = ""
+			notes = append(notes, imageOptionOutOfScopeNote("task"))
+		}
+	}
+	if len(notes) == 0 {
+		return nil
+	}
+	if copied.FromChat && copied.AspectRatio == "" && copied.ImageSize == "" && copied.Background == "" && copied.Task == "" {
+		// Chat 写的都清掉了：与没写 image_config 时相同
+		request.Config.ImageConfig = nil
+	} else {
+		request.Config.ImageConfig = &copied
+	}
+	return notes
+}

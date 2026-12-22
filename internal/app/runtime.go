@@ -187,6 +187,9 @@ func newRuntime(
 	// 两个及以上模型、还没有暂停的补写整户暂停。要在对照之后（认证文件已更新的账户先清除登记）、首次预热之前，免得预热为它们冷启动 Worker
 	// 只为再吃一次 403，也免得只在一个模型上要求验证的账户的 Worker 被当成整户暂停释放
 	service.reconcileVerifyRequiredPauses(time.Now())
+	// 试用档记录（订阅不含此模型，见 plan_limits.go）：从 403 登记补种，并删掉对应通道的阶梯冷却；只补最近一次清除之后的、还没有记录的格，
+	// 每次启动都跑、结果一样。要在首次预热之前
+	service.seedPlanLimits(time.Now())
 	service.ignoreSeed.Store(cfg.IgnoreClientSeed)
 	service.repeatNonce.Store(cfg.RepeatPromptNonce)
 	service.minOutputTokens.Store(int64(cfg.MinOutputTokens))
@@ -328,6 +331,9 @@ func configurePool(pool *aistudio.AccountPool, cfg config.Config) {
 	pool.SetExtraPoolRules(extraRulesOf(cfg))
 	// 权益规则（ULTRA_ONLY_MODELS、PAID_ONLY_MODELS）：第一次建立候选集之前写入；运行中由 applyLiveFields 热更新
 	pool.SetModelTierRules(cfg.UltraOnlyModels, cfg.PaidOnlyModels)
+	// 试用档（TRIAL_PLAN_MODE、TRIAL_PLAN_RECHECK_DAYS，见 plan_limits.go）：启动播种之前写入；运行中由 applyLiveFields 热更新
+	pool.SetPlanLimitMode(config.TrialPlanOff(cfg.TrialPlanMode))
+	pool.SetPlanRecheckDays(cfg.TrialPlanRecheckDays)
 	// 账户池构造时不限速（0），这里按配置打开；运行中由 applyLiveFields 热更新
 	pool.SetAccountRateLimit(cfg.AccountRPMLimit)
 }
@@ -4535,6 +4541,11 @@ func (service *trackedService) acquireLease(
 		groups, err := service.pool.ClassifyCandidates(ctx, selection, warm)
 		if err != nil {
 			if !ext.onlyFor(err) {
+				if ext != nil && errors.Is(err, aistudio.ErrModelNotFound) && service.extraPlanLimited(ctx, selection.ModelID) {
+					// 默认地址借用补充池：本路由账户的目录里没有这个模型，补充池里能接的号都只因试用档记录接不了（见 plan_limits.go）：
+					// 按没有候选返回，生成循环核对后按 404 结束（试用档的说明），不读目录、不提示改用入口
+					return nil, aistudio.ErrNoEligibleAccount
+				}
 				// 请求的模型不在号池任何账户的目录里：限频地挑高权益的空闲账户在后台立即读一次目录，本次照旧返回（见 catalog_probe.go）；
 				// 普通路径上只有 Pro 或 Ultra 号池能服务的模型带上改用哪个入口的提示，不读目录（见 missingModelError）
 				return nil, service.missingModelError(selection, err)
@@ -5002,6 +5013,11 @@ func (service *trackedService) acquireLease(
 				}
 				continue
 			}
+			// 补充池里能接的号都只因试用档记录接不了（这个请求借到的号或别的请求刚学到，见 plan_limits.go）：模型已不在默认地址的列表里，
+			// 按没有候选返回，生成循环照没有候选核对、按 404 结束；不按“模型在列、此刻借不到”的 503
+			if service.pool.ModelPlanLimitedIn(aistudio.PoolScopeExtra, selection.ModelID) {
+				return nil, aistudio.ErrNoEligibleAccount
+			}
 			return nil, aistudio.NewExtraUnavailableError(selection.ModelID, time.Now())
 		}
 		if !groups.EarliestCooldown.IsZero() {
@@ -5324,8 +5340,11 @@ func (service *trackedService) startGenerate(
 	// 生成参数完全按客户端：客户端没传 seed 时不再自动加随机 seed（网页版也不发 seed），
 	// 避免相同请求得到相同回复靠的是随机后缀（见 maybeAddPromptNonce）
 	diag := newGenerationDiagnostics(request, seedNote)
+	// 模型目录别名换成正式 ID（只查内存索引；发送前同样用它，见下）：客户端用 Nano Banana 3 不含 nano-banana-3 的目录别名请求时，
+	// 最大输出下限与随机后缀同样按正式 ID 排除
+	canonical := service.canonicalModelFor(ctx, request.Model)
 	// 最大输出下限：客户端设得太小时提高（编码时生效，不超过模型上限）；图片、语音等模型不调整
-	if floor := service.minOutputTokens.Load(); floor > 0 && randomSeedApplicable(request.Model, request.Config) {
+	if floor := service.minOutputTokens.Load(); floor > 0 && randomSeedApplicable(request.Model, request.Config) && !nanoBananaV3Name(canonical) {
 		request.MinOutputTokens = floor
 		if request.Config.MaxOutputTokens != nil && *request.Config.MaxOutputTokens < floor {
 			api.MarkAccessLogMaxOutputRaised(ctx, floor)
@@ -5336,7 +5355,7 @@ func (service *trackedService) startGenerate(
 	api.SetAccessLogGenerationInput(ctx, request)
 	// 降级判定的对话指纹与输入字数按客户端原始内容计算（随机后缀加在最后一条用户消息的副本上，不改原切片）
 	guardContents := request.Contents
-	if service.maybeAddPromptNonce(&request, diag, honoredClientSeed) {
+	if !nanoBananaV3Name(canonical) && service.maybeAddPromptNonce(&request, diag, honoredClientSeed) {
 		api.MarkAccessLogSeedNote(ctx, "已加随机后缀")
 		trace.Note("已在最后一条用户消息末尾加入不可见的零宽字符随机后缀，避免上游对相同或相近的请求返回相同回复")
 	}
@@ -5366,7 +5385,8 @@ func (service *trackedService) startGenerate(
 	trace.AddParameters("发往上游（seed 与随机后缀处理后）", request)
 	trace.SetPrompt(diag.promptHash, request)
 	api.StartAccessLog(ctx)
-	request.Model = service.canonicalModelFor(ctx, request.Model)
+	// 与上面取的是同一个值（这之间不改 request.Model），不再查一次
+	request.Model = canonical
 	// Interaction 模型（gemini-omni）的 CreateInteractionStream 不带工具：中转与客户端附带的函数（new-api 的 save_memory、delete_memory 等）
 	// 与 Google 工具在这里去掉并记一行说明，与停止序列一样不发送。原先函数声明发送前按模型目录校验（Omni 没有 function_declarations），
 	// 中文原因被换成通用措辞，经 new-api 的多轮请求对外成了 400 “Request contains an invalid argument.”
@@ -5757,6 +5777,9 @@ func (service *trackedService) generateForModel(
 	// noCandidateRechecked 保证“逐个账户核对还有候选”时的重试选号只做一次
 	var noCandidate *aistudio.NoCandidateReport
 	noCandidateRechecked := false
+	// planLearnedErr 为上一次尝试的错误、它在“订阅不含此模型”上写下了试用档记录（见 plan_limits.go 的 applyPlanLimited）：之后的选号没有候选时
+	// 同样核对，入口里已没有可派的号（模型不在列）时按 404 结束，不把这次 403 当结果（见下文 planEnd）。取得租约时清空
+	var planLearnedErr error
 	// omniDiagnostic：Interaction 模型（gemini-omni）的请求，取得租约时写一行临时诊断（见 omniSelectionNote），文字与带图请求都写
 	omniDiagnostic := interactionModel || inlineCount == 0 && service.pool.InteractionModel(modelID)
 	// longBuildNoted：long-、full- 请求的某次尝试经 Build 通道发送的说明已写过，换号后再经 Build 时不重复写；
@@ -6241,9 +6264,13 @@ func (service *trackedService) generateForModel(
 		if acquireErr != nil {
 			trace.Note("获取账号失败: " + acquireErr.Error())
 			noCandidate = nil
-			// 只在这次没有候选会成为请求的最终错误时核对（err 为空：之前没有失败的尝试，下面 err 取这次的错误）。换号用尽时 err 是上一次尝试的错误，
-			// 请求按它结束，核对结果用不上：不核对，不在账户池锁内为每个换号用尽的请求遍历全部账户
-			if err == nil && aistudio.NoCandidateFailure(acquireErr) && selection.AccountID == "" && selection.ResourceID == "" {
+			// planEnd：上一次尝试在“订阅不含此模型”上学到了试用档记录（见 plan_limits.go），这次选号没有候选：同样核对，模型已不在这个入口的
+			// 模型列表里（没有可派的号）时下面清空 err，按没有候选的 404 结束；仍在列时照下面原有的规则结束（本请求有过额度失败按额度不足 429，
+			// 付费号此刻在冷却按全部冷却 429，否则按那次 403）
+			planEnd := planLearnedErr != nil && errors.Is(err, planLearnedErr)
+			// 只在这次没有候选会成为请求的最终错误时核对（err 为空：之前没有失败的尝试，下面 err 取这次的错误；或 planEnd）。换号用尽时 err 是
+			// 上一次尝试的错误，请求按它结束，核对结果用不上：不核对，不在账户池锁内为每个换号用尽的请求遍历全部账户
+			if (err == nil || planEnd) && aistudio.NoCandidateFailure(acquireErr) && selection.AccountID == "" && selection.ResourceID == "" {
 				report := service.pool.NoCandidateReport(selection)
 				noCandidate = &report
 				// 重试只用于普通条件的选号：输入超限后的再试（只取立即可用的账号、限定更高权益的账号）在本次尝试开头已消费掉这些一次性条件，
@@ -6258,6 +6285,18 @@ func (service *trackedService) generateForModel(
 					service.requests.logRequestProgress(request.ID, "service", "ERROR", message)
 					maxAttempts++
 					continue
+				}
+				if planEnd {
+					// 在不在列与模型列表同口径：默认地址借用补充池时补充池里还有付费号能接也算在列（见 plan_limits.go 的 planEntryListed）
+					if service.planEntryListed(requestCtx, report, modelID, borrowPlan) {
+						noCandidate = nil
+					} else {
+						// 原因按入口本身核对：本请求排除的号（刚学到的试用档号）不按“不在选号范围”计
+						unscoped := selection
+						unscoped.ExcludedAccountIDs = nil
+						planReport := service.pool.NoCandidateReport(unscoped)
+						noCandidate, err = &planReport, nil
+					}
 				}
 			}
 			// buildOffEnd：改走 Build 的尝试（输入超过 Playground 上限）没有可用账号是因为官网停用了 Build 通道的生成：选号因 Build 暂停
@@ -6421,6 +6460,7 @@ func (service *trackedService) generateForModel(
 		// 之前选号没有候选的核对结果只属于那次选号：这次尝试以满足 NoCandidateFailure 的错误结束时（例如发送前的租约校验）照原来的错误返回，
 		// 不按旧摘要包装成“模型在列、暂时没有账户能接”
 		noCandidate = nil
+		planLearnedErr = nil
 		if omniDiagnostic && selection.AccountID == "" && selection.ResourceID == "" {
 			service.requests.logRequestProgress(request.ID, "service", "INFO", omniSelectionNote(selection, service.pool.CandidateIndexSummary(selection)))
 		}
@@ -7233,7 +7273,7 @@ func (service *trackedService) generateForModel(
 			if imageDeniedEnded {
 				retryable = false
 			}
-			note := imageDeniedNote(imageDenials, imageDeniedLimit, next, imageBinding, attemptImages)
+			note := imageDeniedNoteFor(imageDenials, imageDeniedLimit, next, imageBinding, attemptImages, service.planLimitedActive(attemptErr))
 			trace.Note(note)
 			service.requests.logRequestProgress(request.ID, accountLabel, "WARN", note)
 		} else if attemptReachedUpstream(generated, sentUpstream.Load() || source != nil, attemptErr) {
@@ -7329,7 +7369,8 @@ func (service *trackedService) generateForModel(
 		// 带图 Interaction 请求的 403 与账户无关，不计入
 		// 需要验证账号的 403 不计入：单个模型的按模型长冷却、两个及以上模型的整户暂停都比这 30 分钟的自动暂停强；计入时同一次尝试里
 		// 先写的 30 分钟全局冷却会让随后的整户暂停按检查时间被当作陈旧跳过（日志却照写“账号暂停调度”）
-		if isPermissionDenied(attemptErr) && !imageDenied && !accountLevelPermissionDenied(attemptErr.Error()) {
+		// 订阅不含此模型（试用档，见 plan_limits.go）同样不计入：它只是这个模型不在账号的订阅里
+		if isPermissionDenied(attemptErr) && !imageDenied && !accountLevelPermissionDenied(attemptErr.Error()) && !service.planLimitedActive(attemptErr) {
 			service.recordForbiddenPause(lease, request.AccountID, accountLabel, modelID)
 		}
 		// 单个模型返回 403 无权限（常见于免费账号调用付费模型）：对该账号该通道的这个模型写入冷却，时长按 24 小时内该通道的次数递增
@@ -7375,6 +7416,9 @@ func (service *trackedService) generateForModel(
 			}
 			if denied.exclude {
 				attempted[request.AccountID] = struct{}{}
+			}
+			if denied.planLearned && len(denied.stateErrs) == 0 {
+				planLearnedErr = err
 			}
 		}
 		// 输入 token 超过上限（提示词过长）与账号无关：不冷却、不按一般失败换号，对外按 400 返回（上游有时按 429 返回这个错误，
@@ -7548,6 +7592,19 @@ func (service *trackedService) generateForModel(
 			if imageDeniedPending() {
 				keepImageDeniedEnd("换号次数已用完（号池里没有其他可试的账户）：" + progressReason(err))
 			}
+			if planLearnedErr != nil && errors.Is(err, planLearnedErr) && unbound && requestCtx.Err() == nil {
+				// 学到试用档记录之后换号次数用完（号池里的号都试过，见 plan_limits.go）：与学到之后选号没有候选相同（见上文 planEnd），
+				// 模型已不在这个入口的模型列表里时按没有候选的 404 结束。仍在列时（默认地址借用补充池时补充池里还有付费号能接也算，
+				// 见 planEntryListed）本请求有过计入换号上限的额度失败就按额度不足结束（429，带付费号的恢复时间，原因取那次额度失败），
+				// 与学到之后选号没有候选时（上文 primaryQuotaSelectionReason）一致，不被试用档号的 403 盖成 503；否则照旧按这次 403 结束
+				report := service.pool.NoCandidateReport(aistudio.AccountSelection{ModelID: modelID, Method: "generateContent", Pool: scope})
+				if !service.planEntryListed(requestCtx, report, modelID, borrowPlan) {
+					noCandidate, err = &report, aistudio.ErrNoEligibleAccount
+				} else if policy.counted && quota.hits() > 0 {
+					meta.accounts = len(tried)
+					err = service.finishQuotaFailure(request.ID, accountLabel, &quota, meta, primaryQuotaReasonNoOther, nil, nil)
+				}
+			}
 			break
 		}
 		// 每请求换号硬上限：已在 generateSwitchCeiling 个不同账号上尝试过，不再换号（同账号重建后重放不算换号，只在 Build 上被官网停用的
@@ -7682,11 +7739,15 @@ func (service *trackedService) generateForModel(
 	// 与对外的 tried on N accounts 一致，没有换到的原因附在行尾
 	if imageDeniedErr != nil && errors.Is(err, imageDeniedErr) && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 		if !imageDeniedEnded {
-			note := imageDeniedEndNote(imageDenials, imageDeniedBinding, imageDeniedImages, imageDeniedEndReason)
+			note := imageDeniedEndNoteFor(imageDenials, imageDeniedBinding, imageDeniedImages, imageDeniedEndReason, service.planLimitedActive(imageDeniedErr))
 			trace.Note(note)
 			service.requests.logRequestProgress(request.ID, "service", "WARN", note)
 		}
-		err = interactionImageRejected(modelID, imageDenials, imageDeniedImages, imageDeniedBinding, err)
+		// 订阅不含此模型（试用档，见 plan_limits.go）：照带图规则换号、不写记录、不冷却，结局按上游 403 的现有口径（503 通用说明），
+		// 不说成图片被拒（400）；TRIAL_PLAN_MODE=off 时照旧
+		if !service.planLimitedActive(imageDeniedErr) {
+			err = interactionImageRejected(modelID, imageDenials, imageDeniedImages, imageDeniedBinding, err)
+		}
 	}
 	// 不固定账户的选号没有候选、请求以此结束：写一行核对摘要（目录列出的账户数与按原因的分布、可用通道、选择条件、模型列表、候选索引，
 	// 见 aistudio.NoCandidateReport），对外按 aistudio.NoServingAccountError 返回：模型不在这个号池的模型列表里（权益、方法或启用的上游通道
@@ -7694,6 +7755,10 @@ func (service *trackedService) generateForModel(
 	// “没有符合条件的 AI Studio 账户”结束，请求日志里没有任何原因，对外一律按模型不存在的 404 model_not_found
 	if noCandidate != nil && aistudio.NoCandidateFailure(err) {
 		noServing := aistudio.NewNoServingAccountError(*noCandidate, time.Now())
+		// 默认地址借用补充池：补充池里能接这个模型的账户都只因试用档记录接不了时同样按试用档说明（见 plan_limits.go 的 extraPlanLimited）
+		if !noServing.Listed && !noServing.PlanLimited && borrowPlan != nil && borrowPlan.eligible && service.extraPlanLimited(requestCtx, modelID) {
+			noServing.MarkPlanLimited("补充池=只因试用档接不了")
+		}
 		decision := "模型不在这个号池的模型列表里，按 404 返回"
 		if noServing.Listed {
 			decision = "模型在这个号池的模型列表里，暂时没有账户能接，按 503 返回"
@@ -7897,6 +7962,8 @@ type modelDeniedOutcome struct {
 	otherChannel, exclude bool
 	// stateErrs 为写入账号状态失败的错误（按发生顺序；调用方并入错误、不再重试）
 	stateErrs []error
+	// planLearned 为这次 403 是“订阅不含此模型”、写下了试用档记录（见 applyPlanLimited）
+	planLearned bool
 }
 
 // applyModelDenied 处理生成本身返回的单模型 403 无权限（调用方已判断：没有文件绑定、不是登录失效、WAA 运行态失败或带图 Interaction 请求的 403）：
@@ -7913,6 +7980,10 @@ func (service *trackedService) applyModelDenied(
 	requestCtx context.Context, lease *aistudio.AccountLease, requestID string, accountID string, accountLabel string, modelID string,
 	scope aistudio.PoolScope, message error, err error, deniedRequest func() *permissionDeniedRequest, otherChannel func() bool,
 ) modelDeniedOutcome {
+	// 订阅不含此模型（试用档）：不进号池级 403 判定、不走阶梯冷却，按“号 × 模型 × 通道”记住（见 plan_limits.go）
+	if service.planLimitedActive(err) {
+		return service.applyPlanLimited(lease, accountID, accountLabel, modelID, message, deniedRequest, otherChannel)
+	}
 	var outcome modelDeniedOutcome
 	verifyRequired := accountLevelPermissionDenied(err.Error())
 	if !verifyRequired && service.forbidden.observeModelDenied(scope, accountID, modelID, time.Now()) {
@@ -7926,7 +7997,12 @@ func (service *trackedService) applyModelDenied(
 		return outcome
 	}
 	// 登记为 403 无权限账户，管理页单独列出（多半是没有同意 Google 的政策，重新获取认证文件上传后清除，见 permission_denied.go）
-	service.recordPermissionDenied(accountID, modelID, lease.Channel(), message.Error(), time.Now(), deniedRequest())
+	recordedAt := time.Now()
+	service.recordPermissionDenied(accountID, modelID, lease.Channel(), message.Error(), recordedAt, deniedRequest())
+	if planLimitedDenied(err.Error()) {
+		// TRIAL_PLAN_MODE=off：试用档记录照记、不挡，这句 403 照旧走下面的阶梯冷却（见 plan_limits.go 的 learnPlanLimitOff）
+		service.learnPlanLimitOff(lease, accountID, accountLabel, modelID, recordedAt)
+	}
 	// verifyModelOnly：本请求按已冷却换号（与组织停用一样不计连续失败上限、不退避，只受每请求换号硬上限约束），不在同账号另一通道再试（两个通道都已暂停）
 	if verifyRequired && len(service.permissionDenied.verifyModels(accountID)) < verifyAccountWideModels {
 		if stateErr := service.markModelVerifyRequired(lease, accountLabel, modelID); stateErr != nil {
@@ -9072,6 +9148,14 @@ func (service *trackedService) forwardEvents(
 			service.requests.logRequestProgress(requestID, accountLabel, "WARN", abnormalFinishNote(abnormalErr))
 			trace.Note(abnormalFinishNote(abnormalErr))
 			event = aistudio.Event{Kind: aistudio.EventError, Err: abnormalErr, ProviderModel: event.ProviderModel}
+			if !verified && finished {
+				// 换成错误时模型资格在交给下游之前登记：协议层收到错误事件就返回（不等事件流关闭，见 api.consumeEventsWithHeartbeat 与 api.awaitStreamStartSince），交出之后才登记时，
+				// 请求返回之后、登记之前 pool.WaitBackground 可能已经返回，这次写入与删除账户目录交错（测试清理时报 directory not empty）
+				verified = true
+				service.markModelAccessVerifiedAsync(
+					lease.Account().ID, accountLabel, lease.CooldownScope(requestedModelID), accessGeneration, lease.CheckedAt(),
+				)
+			}
 		}
 		if terminal {
 			stall, quiet = nil, nil
@@ -9109,7 +9193,10 @@ func (service *trackedService) forwardEvents(
 			return
 		}
 		if !verified && finished {
-			// 见上面 finished 的说明：续写失败、函数调用之后上游以错误结束不算验证成功
+			// 见上面 finished 的说明：续写失败、函数调用之后上游以错误结束不算验证成功。交出的是结束事件时，没有被降级判定闸门拒绝的请求
+			// 在协议层读到事件流关闭才返回，在这里登记不晚于请求返回（换成错误的异常结束已在交出之前登记）。例外是闸门判为降级：闸门把错误
+			// 交给协议层就返回、不等这里，这次登记可能晚于请求返回；只影响测试清理（生产代码不调用 pool.WaitBackground），相关测试先
+			// synctest.Wait 再清理（见 TestTruncationDowngradeRejectedDelivery）
 			verified = true
 			service.markModelAccessVerifiedAsync(
 				lease.Account().ID, accountLabel, lease.CooldownScope(requestedModelID), accessGeneration, lease.CheckedAt(),
@@ -9231,7 +9318,26 @@ func randomSeedApplicable(model string, config aistudio.GenerationConfig) bool {
 			return false
 		}
 	}
-	return true
+	return !nanoBananaV3Name(name)
+}
+
+// nanoBananaV3Name 判断模型名是 Nano Banana 3（gemini-nano-banana-3 及带后缀的写法）：小写名字里出现 nano-banana-3，且其后是结尾、- 或 .。
+// 只认这一代，nano-banana-2.1 等不受影响。按名字判断（不查目录）：调用处在查目录之前，目录还没载入时也要稳定
+func nanoBananaV3Name(model string) bool {
+	const marker = "nano-banana-3"
+	name := strings.ToLower(model)
+	for offset := 0; offset < len(name); {
+		index := strings.Index(name[offset:], marker)
+		if index < 0 {
+			return false
+		}
+		end := offset + index + len(marker)
+		if end == len(name) || name[end] == '-' || name[end] == '.' {
+			return true
+		}
+		offset += index + 1
+	}
+	return false
 }
 
 func finalRequestState(err error) string {

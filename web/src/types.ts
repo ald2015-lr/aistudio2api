@@ -76,6 +76,49 @@ export interface Account {
   // auth_record 为账户的需要登录记录（跨重启保留）：需要重新登录（重启后仍不可调度）或停放的疑似（就绪，只在没有其他账户可用时才启动）；
   // 没有记录时没有这个字段，旧版服务端不返回
   auth_record?: AuthRecord
+  // plan_class 为 Pro、Ultra 账户的试用档分类（见 PlanClass）：服务端省略未确认，Free、Plus 与旧版服务端也没有这个字段（Pro、Ultra 没有时按未确认显示）；
+  // plan_evidence 为分类的依据（认出方式），plan_limits 为账户的试用档记录（订阅不含此模型，各权益都有）。权益筛选、页头计数与权益标签都按它们算
+  plan_class?: PlanClass
+  plan_evidence?: PlanEvidence
+  plan_limits?: PlanLimit[]
+}
+
+// PlanClass 为 Pro、Ultra 账户的试用档分类：paid 为付费（已实测：在同权益的某个渠道受限模型上起点以后成功过、现在没有记录），
+// trial 为试用档（在同权益的某个渠道受限模型上有长记录），unconfirmed 为未确认（其余，多半是还没调过这些模型）
+export type PlanClass = 'paid' | 'trial' | 'unconfirmed'
+
+// PlanEvidence 为试用档分类的依据：basis 为 denied 时是认出试用档的那一格（模型、通道、最近一次被拒的时间 at 与次数 count），
+// 为 succeeded 时是起点以后成功过的模型、通道与最近一次成功的时间
+export interface PlanEvidence {
+  basis: 'denied' | 'succeeded'
+  model: string
+  channel?: UpstreamChannel
+  at: string
+  count?: number
+}
+
+// PlanLimit 为账户的一格试用档记录（号 × 模型 × 通道）：short 为 1 小时暂挡（until 为挡到的时刻，到期后不再挡）；长记录的 until 为复查日
+// （不复查时没有），recheck 为已到期、下一个请求放行一次复查；restricted 为模型在同权益的渠道受限模型集合里；source 为 403 或 seed（启动补种）
+export interface PlanLimit {
+  model: string
+  channel: UpstreamChannel
+  first_at: string
+  last_at: string
+  count: number
+  short?: boolean
+  until?: string
+  recheck?: boolean
+  restricted?: boolean
+  source?: string
+}
+
+// TrialPlanStatus 为状态接口的试用档计数（与账户列表的 plan_class 同一口径）：pro、ultra 为试用档账户数，limited 为有试用档记录的账户数；
+// off 为 TRIAL_PLAN_MODE=off（分类照显示，记录不挡，标“未生效”）。没有账户有记录时没有这一项
+export interface TrialPlanStatus {
+  pro: number
+  ultra: number
+  limited: number
+  off?: boolean
 }
 
 // AuthRecordKind 为需要登录记录的种类：login 为需要重新登录（Worker 启动或管理验证时浏览器停在 Google 登录页，重启后仍不可调度），
@@ -544,6 +587,8 @@ export interface ServiceStatus {
   model_overload?: ModelOverloadStatus
   // quota_probe 为额度试探在学习期或暂停中的键（见 QuotaProbeStatus）：功能关闭、服务未运行或没有这样的键时没有
   quota_probe?: QuotaProbeStatus
+  // trial_plan 为试用档计数（见 TrialPlanStatus）：没有账户有试用档记录时没有，旧版服务端不返回
+  trial_plan?: TrialPlanStatus
   // drive 为启用账户的 Google Drive 授权状态计数（gemini-omni 的视频输入及不能内联的图片只交给可用或未知的账户，PNG、JPEG、WebP 等能内联的图片不需要 Drive）；旧版服务端不返回
   drive?: DriveCounters
   // balanced 为平均调用（ROUTING_STRATEGY=balanced）的概况：开启且服务运行时才有；旧版服务端不返回
@@ -1102,6 +1147,12 @@ export interface Model {
   // unavailable 为本服务调用不了模型的原因（只在管理目录里有）：paid_api_key 为只对付费 API key 开放，no_methods 为上游没有提供
   // 任何方法；这类模型没有 channels，不在公开 API 的模型列表里
   unavailable?: ModelUnavailableReason
+  // 试用档计数（只在管理目录里有，只有有试用档记录的模型才有）：plan_limited_accounts 为在这个模型上有挡着的记录的启用账户数
+  // （试用档实测不可用），plan_serving_accounts 为能接它普通生成请求的启用账户数（可接），plan_blocked_accounts 为只因试用档记录
+  // 接不了的启用账户数（试用档不派，TRIAL_PLAN_MODE=off 时为 0）
+  plan_limited_accounts?: number
+  plan_serving_accounts?: number
+  plan_blocked_accounts?: number
 }
 
 export type ModelUnavailableReason = 'paid_api_key' | 'no_methods'
@@ -1283,6 +1334,11 @@ export interface ServiceConfig {
   // （PAID_ONLY_MODELS）；空数组表示没有规则，保存后立即生效。旧版服务端不返回这两个字段
   ultra_only_models?: string[]
   paid_only_models?: string[]
+  // trial_plan_mode 为试用档（订阅不含此模型）的处理方式（TRIAL_PLAN_MODE：learn 按被拒记录挡，off 不按记录挡、这句 403 照旧走阶梯冷却），
+  // trial_plan_recheck_days 为长记录多少天后放行一次复查（TRIAL_PLAN_RECHECK_DAYS，0 到 90，0 表示不复查）；都保存后立即生效。
+  // 服务端只在与默认值（learn、7）不同时返回，旧版服务端不返回；没收到时按默认值显示（保存时旧版服务端忽略它们，新版服务端没收到时沿用现值）
+  trial_plan_mode?: TrialPlanMode
+  trial_plan_recheck_days?: number
   // tier_rule_hints 为比账户目录更严的权益规则（只读，保存时服务端忽略）：某个权益的账户目录显示能用规则排除的模型
   tier_rule_hints?: TierRuleHint[]
   ultra_warm_worker_limit: number
@@ -1384,6 +1440,9 @@ export type AntiTruncationFailure = 'partial' | 'error'
 
 // AutoBuiltinTools 为自动打开内置工具的方式：early 提前开 + 失败兜底（默认）、fallback 失败后才开、off 关闭（与原先逐字节相同）
 export type AutoBuiltinTools = 'off' | 'fallback' | 'early'
+
+// TrialPlanMode 为试用档（订阅不含此模型）的处理方式（TRIAL_PLAN_MODE）：learn 按被拒记录挡（默认），off 不按记录挡
+export type TrialPlanMode = 'learn' | 'off'
 
 // InvalidConfigValue 为一项取值无效、已按默认值生效的配置：value 为原值（凭据类配置不返回），reason 为服务端的说明，
 // environment 为取值来自进程环境变量（在设置页保存改不了它）
@@ -1754,7 +1813,8 @@ export interface VaultProfile {
 }
 
 // FamilyGroup 为一个家庭组：primary 为主邮箱，members 为成员（不含主邮箱，保持录入顺序）；color 为色板编号 0–11（类名 fam-c{color}）；
-// seq 为创建顺序（按家庭组显示时的组顺序）；rev 每次改动加 1（编辑与解散的乐观并发）
+// seq 为创建顺序（按家庭组显示时的组顺序）；rev 每次改动加 1（编辑与解散的乐观并发）；expires_on 为手填的到期日（YYYY-MM-DD，
+// 需要续费或扣款的那一天；没填时不带。旧版服务端不认这个字段）
 export interface FamilyGroup {
   id: string
   seq: number
@@ -1763,6 +1823,7 @@ export interface FamilyGroup {
   color: number
   primary: string
   members: string[]
+  expires_on?: string
   created_at: string
   updated_at: string
 }
@@ -1955,7 +2016,7 @@ export interface FamilySummary {
   suspect: string[] | null
 }
 
-// FamilyBlockResult 为一块（或新建、编辑一个组）的结果：status 为 created、replaced、primary_changed、updated（只改了名称或颜色）、
+// FamilyBlockResult 为一块（或新建、编辑一个组）的结果：status 为 created、replaced、primary_changed、updated（只改了名称、颜色或到期日）、
 // unchanged、rejected、invalid；预览里新建的组 group_id 为临时编号 new-1…
 export interface FamilyBlockResult {
   index: number
@@ -1970,7 +2031,14 @@ export interface FamilyBlockResult {
   added?: string[]
   removed?: string[]
   moved?: { email: string; from_group: string; from_primary: string }[]
-  dissolved?: { group_id: string; primary: string; name?: string; color: number }[]
+  // dissolved 为自动解散的组：expires_on 为它带的到期日（随组一起删除）
+  dissolved?: {
+    group_id: string
+    primary: string
+    name?: string
+    color: number
+    expires_on?: string
+  }[]
   reason?: string
   hint?: string
   detail?: {
@@ -1984,6 +2052,7 @@ export interface FamilyBlockResult {
   comment_line?: number
   renamed?: boolean
   recolored?: boolean
+  expiry_changed?: boolean
   group?: FamilyGroup
   dry_run?: boolean
   revision?: string
@@ -1998,15 +2067,18 @@ export interface FamilyImportResult {
   blocks: FamilyBlockResult[] | null
 }
 
+// FamilyCreateInput 的 expires_on 为到期日（填了才带）；落到已有家庭组时不采用（提示 expiry_ignored）
 export interface FamilyCreateInput {
   dry_run: boolean
   primary: string
   members: string[]
   name?: string
   color?: number
+  expires_on?: string
   base_revision?: string
 }
 
+// FamilyUpdateInput 的 expires_on 不带为不改、空串为清除
 export interface FamilyUpdateInput {
   dry_run: boolean
   rev?: number
@@ -2014,6 +2086,7 @@ export interface FamilyUpdateInput {
   color?: number
   primary?: string
   members?: string[]
+  expires_on?: string
   base_revision?: string
 }
 

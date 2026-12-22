@@ -333,7 +333,7 @@ func TestSaveClusterSettingsKeepsOtherClusterLines(t *testing.T) {
 }
 
 // TestRenderEnvStrict 节点 .env 的严格渲染：与 Save 写出的内容相同；任何值含换行、回车或 NUL 时报错（只写键名，不写原值），
-// 而 Save 照旧去掉换行；没有设置的多服务器键不写，设了的照写
+// 而 Save 照旧去掉换行；没有设置的多服务器键不写，设了的照写；试用档的两项与 Save 一样取默认值时不写
 func TestRenderEnvStrict(t *testing.T) {
 	clearConfigEnv(t)
 	path := filepath.Join(t.TempDir(), ".env")
@@ -366,6 +366,22 @@ func TestRenderEnvStrict(t *testing.T) {
 				t.Fatalf("Save 照旧去掉换行：%v", err)
 			}
 		}
+	}
+	// 试用档的两项（不在 configKeys 里，见 envKeys）：改过的与 Save 一样写在 PAID_ONLY_MODELS 之后，取默认值的一项不写
+	trial := Default()
+	trial.PaidOnlyModels = []string{}
+	trial.TrialPlanMode, trial.TrialPlanRecheckDays = TrialPlanModeOff, 0
+	for _, want := range []string{"\nPAID_ONLY_MODELS=\nTRIAL_PLAN_MODE=off\nTRIAL_PLAN_RECHECK_DAYS=0\nULTRA_WARM_WORKER_LIMIT=",
+		"\nPAID_ONLY_MODELS=\nTRIAL_PLAN_RECHECK_DAYS=0\nULTRA_WARM_WORKER_LIMIT="} {
+		rendered, err := trial.RenderEnv()
+		if err := trial.Save(path); err != nil {
+			t.Fatal(err)
+		}
+		saved, readErr := os.ReadFile(path)
+		if err != nil || readErr != nil || string(rendered) != string(saved) || !strings.Contains(string(rendered), want) {
+			t.Fatalf("试用档的两项应与 Save 写法相同、含 %q（err=%v）：\n%s\n---\n%s", want, err, rendered, saved)
+		}
+		trial.TrialPlanMode = TrialPlanModeLearn
 	}
 	cfg := Default()
 	cfg.Cluster = ClusterSettings{Mode: ClusterModeNode, BrowserNice: "7"}

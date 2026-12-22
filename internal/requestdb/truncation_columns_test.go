@@ -207,7 +207,7 @@ func treeDigest(t *testing.T, dir string) string {
 }
 
 // TestDiagTruncationScript 诊断脚本在没有新列的旧库、加列前后记录混在窗口里的库、只有新记录的库上各跑一次：不报错；旧库按旧口径统计；
-// 混合库里旧记录（stream、delivered 为 -1）仍按旧口径、不算进“反复中断”；recovery 带 policy_frame 的与第 16a 行的各归自己的类别、
+// 混合库里旧记录（stream、delivered 为 -1）仍按旧口径、不算进“反复中断”；上游拦截已有正文时算疑似、还没输出时算如实；recovery 带 policy_frame 的与第 16a 行的各归自己的类别、
 // 不算进“救援未救回”与结果=partial；输出里没有请求 ID、账号与错误原文
 func TestDiagTruncationScript(t *testing.T) {
 	script := diagScript(t)
@@ -263,6 +263,20 @@ func TestDiagTruncationScript(t *testing.T) {
 	newRow("policy", "limited", true, func(row *Row) { row.FinishReason, row.Recovery = "max_tokens", "partial:policy_frame" })
 	newRow("tmtc", "limited", true, func(row *Row) { row.FinishReason, row.Recovery = "max_tokens", "partial:too_many_tool_calls" })
 	newRow("open", "completed", true, func(row *Row) { row.FinishReason, row.Tail, row.ReqFlags = "stop", "open", "long,no_tools" })
+	// 上游拦截：已有正文时算抗截断能接着写的截断（疑似），还没输出时如实
+	newRow("blocked-after", "blocked", true, func(row *Row) { row.FinishReason = "safety" })
+	newRow("blocked-before", "blocked", false, func(row *Row) { row.FinishReason, row.ReplyTokens = "prohibited_content", 0 })
+	// “要求联网但没开工具”与日志那一行、管理页标签同一口径（docs/auto-tools.md 4.6）：提前打开过工具（这里是 auto_url，含随后 auto_off）、
+	// 兜底打开过搜索（regen_search）的不计；只兜底打开了代码执行（regen_code）、只有 auto_off 的照计
+	for id, flags := range map[string]string{
+		"auto-url-off": "no_tools,ask_search,auto_url,auto_off", "regen-search": "no_tools,ask_search,regen_search",
+		"regen-code": "no_tools,ask_search,regen_code", "off-only": "no_tools,ask_search,auto_off",
+	} {
+		newRow(id, "completed", true, func(row *Row) {
+			row.FinishReason, row.Tail = "stop", "end"
+			row.Interrupts, row.ReqFlags = "1.f=unexpected_tool_call,v0,t0", flags
+		})
+	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -272,8 +286,10 @@ func TestDiagTruncationScript(t *testing.T) {
 		"账本已有抗截断观测列：finish_reason, rounds, recovery, tail, stream, delivered, out_bytes, req_flags, interrupts",
 		"疑似:首事件后失败(流式与否未知) 1", "疑似:交出内容后失败(流式) 1", "如实:策略提示帧嫌疑(不救) 1",
 		"疑似:不续写的未完成(too_many_tool_calls) 1", "疑似:正常结束但结尾不完整(tail=open) 1",
+		"疑似:交出后被上游拦截(safety) 1", "如实:硬性拦截 1",
 		"结果=如实(policy_frame) 1", "结果=不续写(too_many_tool_calls) 1",
-		"反复中断（第 1 步之后的记录 4 个）", "要求联网但没开工具 1（其中出现工具类中断 1）",
+		"反复中断（第 1 步之后的记录 10 个）", "要求联网但没开工具 3（其中出现工具类中断 3）",
+		"自动打开内置工具：提前打开 1（其中用上 0），兜底打开 2（即兜底额外发送 2 次），想调没打开 0，因上游报错停用 2",
 		"最常见的中断序列：unexpected_tool_call>malformed_function_call 1", "其中带 long-/full- 的请求：请求=1",
 	} {
 		if !strings.Contains(output, want) {

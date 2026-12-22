@@ -16,7 +16,7 @@ import (
 )
 
 // Build 通道的抗截断续写（抗截断第 4 步 at4a，docs/anti-truncation.md 第 5 节第 4 步）：第 2 步的测试矩阵（断流续写、异常结束续写、MALFORMED_RESPONSE、
-// 思考耗尽、延长轮、明确拦截逐个、promptFeedback、同因护栏、工具说明、结束标记删除与核对）与策略提示帧嫌疑，用同一组情形描述分别渲染成 Playground 的
+// 思考耗尽、延长轮、上游拦截逐个、promptFeedback、同因护栏、工具说明、结束标记删除与核对）与策略提示帧嫌疑，用同一组情形描述分别渲染成 Playground 的
 // GenerateContent 帧、Build 的流式响应（ProxyStreamedCall）与单次响应（ProxyUnaryCall），三个通道按同一份期望核对（期望即 Playground 的判定）
 
 // parityChunk 为一段上游输出（Playground 的一帧、Build 的一个 chunk）：正文、思考、函数调用（函数名）、结束原因（Gemini API 枚举名，如 STOP、OTHER；
@@ -471,11 +471,11 @@ func parityRun(t *testing.T, channel string, rounds []parityRound, literal, exte
 // parityExpect 为一个情形的期望（三个通道相同；build 不为 nil 时 Build 的两个通道按它，unary 不为 nil 时单次调用按它）：stop 不为空时核对最终结果的
 // 停止原因；breaks 大于 0 时核对“回答已完整，之后读流中断，按正常完成”的 WARN 恰好这么多行，且方法为这个通道的方法
 type parityExpect struct {
-	calls                      int
-	text, finish, provider     string
-	recovery, result, stop     string
-	promptBlocked, trailerSeen bool
-	breaks                     int
+	calls                  int
+	text, finish, provider string
+	recovery, result, stop string
+	trailerSeen            bool
+	breaks                 int
 }
 
 // parityCase 为一个情形：rounds 为各次发送的上游响应；literal 为照原样返回（不模拟听话的模型写结束标记）；extend 为可延长的计划（单轮上限 100、
@@ -511,7 +511,7 @@ func runParityCases(t *testing.T, cases []parityCase) {
 				summary, finish, outcome := summarizeLong(result.events), rescueFinish(result.events), rescueResult(result.progress)
 				if len(result.calls) != want.calls || summary.text != want.text || len(summary.errs) != 0 || len(summary.finishes) != 1 ||
 					finish.FinishReason != want.finish || finish.ProviderReason != want.provider || outcome.Recovery != want.recovery ||
-					want.result != "" && outcome.Result != want.result || finish.PromptBlocked != want.promptBlocked ||
+					want.result != "" && outcome.Result != want.result ||
 					(finish.CompletedTrailer != nil) != want.trailerSeen || len(summary.usages) != 1 {
 					t.Fatalf("发送 %d 次（期望 %d），正文 %q（期望 %q），结束 %+v（期望 %s/%s），结果 %+v（期望 %q），错误 %v，用量 %d 份",
 						len(result.calls), want.calls, summary.text, want.text, finish, want.finish, want.provider, outcome, want.recovery,
@@ -548,8 +548,8 @@ func lastContents(request GenerateRequest, n int) []string {
 }
 
 // TestBuildRescueParity 第 2 步测试矩阵在 Playground、Build 流式与单次调用上各跑一遍，期望相同：断流（流结束前没有完成帧、连接重置、流尾 500）断点
-// 续写，第 2 轮请求末尾是逐字等于已写正文的模型轮加续写提示（带结束标记的一句），思考降到最低，输出上限为剩余额度；流尾 504 不续写、按 max_tokens +
-// interrupted；other 异常结束续写（不加工具说明）；工具类原因续写并在系统指令末尾加工具说明；MALFORMED_RESPONSE 交出后续写恰好 1 轮、再出现按
+// 续写，第 2 轮请求末尾是逐字等于已写正文的模型轮加续写提示（带结束标记的一句），思考降到最低，输出上限为剩余额度；流尾 504 续写 1 轮、这一轮输出上限
+// 减半（不低于 4096）；other 异常结束续写（不加工具说明）；工具类原因续写并在系统指令末尾加工具说明；MALFORMED_RESPONSE 交出后续写恰好 1 轮、再出现按
 // max_tokens + malformed_response；只有思考就写到上限时不带模型轮重发；写到单轮上限发延长轮；同因护栏；本轮有函数调用不续写；结束标记删掉，缺标记时
 // 发一轮核对（只回标记按 stop），核对后仍缺按 stop
 func TestBuildRescueParity(t *testing.T) {
@@ -587,6 +587,20 @@ func TestBuildRescueParity(t *testing.T) {
 			t.Fatalf("Build 续写轮的系统指令应带工具说明：%s", result.calls[1].build["systemInstruction"])
 		}
 	}
+	// timeoutCheck 为流尾 504 之后的续写轮：输出上限为剩余额度减半、不低于 4096（8192 − 5 减半为 4093，取 4096）
+	timeoutCheck := func(t *testing.T, channel string, result parityRunResult) {
+		t.Helper()
+		if limit := result.calls[1].request.Config.MaxOutputTokens; limit == nil || *limit != 4096 {
+			t.Fatalf("504 之后第 2 轮的输出上限 = %v，期望 4096", limit)
+		}
+		if channel != "playground" {
+			var config map[string]any
+			_ = json.Unmarshal(result.calls[1].build["generationConfig"], &config)
+			if config["maxOutputTokens"] != float64(4096) {
+				t.Fatalf("Build 第 2 轮 generationConfig = %v", config)
+			}
+		}
+	}
 	noHint := func(t *testing.T, channel string, result parityRunResult) {
 		t.Helper()
 		for index, call := range result.calls[1:] {
@@ -621,8 +635,8 @@ func TestBuildRescueParity(t *testing.T) {
 			unary: &parityExpect{calls: 2, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:interrupted,interrupted"}},
 		{name: "流尾 500 续写", noUnary: true, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}, end: "trailer:13"}, {chunks: []parityChunk{pText("第二段"), pFinish("STOP")}}},
 			want: parityExpect{calls: 2, text: "第一段第二段", finish: "stop", recovery: "recovered:interrupted"}, check: breakCheck},
-		{name: "流尾 504 不续写", noUnary: true, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}, end: "trailer:4"}},
-			want: parityExpect{calls: 1, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:timeout"}},
+		{name: "流尾 504 续写 1 轮", noUnary: true, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}, end: "trailer:4"}, {chunks: []parityChunk{pText("第二段"), pFinish("STOP")}}},
+			want: parityExpect{calls: 2, text: "第一段第二段", finish: "stop", recovery: "recovered:timeout"}, check: timeoutCheck},
 		{name: "other 异常结束续写", rounds: []parityRound{{chunks: []parityChunk{pText("第一段"), pFinish("OTHER")}}, {chunks: []parityChunk{pText("第二段"), pFinish("STOP")}}},
 			want: parityExpect{calls: 2, text: "第一段第二段", finish: "stop", recovery: "recovered:other"}, check: noHint},
 		{name: "工具类原因续写加工具说明", rounds: []parityRound{
@@ -678,42 +692,56 @@ func jsonEscaped(text string) string {
 	return string(quoted[1 : len(quoted)-1])
 }
 
-// TestBuildRescueParityBlocks 安全必测第 1 条（Build 写法逐个）：safety、recitation、language、blocklist、prohibited_content、spii 与解码器保留的
-// 未知名称（Build 为小写原名：new_thing、escalation、pup_limited_disabled、model_armor）在 Playground、Build 流式与单次调用上都不续写、不重来，
-// 结束原因原样（不改成 length）；发生在救援轮时已写内容保留、结果 blocked。安全必测第 4 条：救援轮被 promptFeedback 拦截按内容拦截结束
-// （prompt_<原因>，结束事件带 PromptBlocked）
+// TestBuildRescueParityBlocks 安全必测第 1 条（Build 写法逐个，判定表第 16 行）：safety、recitation、language、blocklist、prohibited_content、spii 与
+// 解码器保留的未知名称（Build 为小写原名：new_thing、escalation、pup_limited_disabled、model_armor）在 Playground、Build 流式与单次调用上交出后都
+// 断点续写，同一拦截原因连续 2 次就停（按 max_tokens + interrupted 结束）。安全必测第 4 条（判定表第 17 行）：救援轮被 promptFeedback 拦截同样断点续写
+// （这一轮没有新正文不算无进展），同因连续 2 次就停
 func TestBuildRescueParityBlocks(t *testing.T) {
 	var cases []parityCase
+	stopRound := parityRound{chunks: []parityChunk{pText("续写段"), pFinish("STOP")}}
 	for _, name := range []string{"SAFETY", "RECITATION", "LANGUAGE", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "NEW_THING", "ESCALATION", "PUP_LIMITED_DISABLED", "MODEL_ARMOR"} {
 		reason := strings.ToLower(name)
 		cases = append(cases,
-			parityCase{name: reason + "/第一轮", rounds: []parityRound{{chunks: []parityChunk{pText("第一段"), pFinish(name)}}, {chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}}},
-				want: parityExpect{calls: 1, text: "第一段", finish: reason}},
+			// 第一轮上游拦截：断点续写（判定表第 16 行改为也救）
+			parityCase{name: reason + "/第一轮", rounds: []parityRound{{chunks: []parityChunk{pText("第一段"), pFinish(name)}}, stopRound},
+				want: parityExpect{calls: 2, text: "第一段续写段", finish: "stop", recovery: "recovered:" + reason}},
+			// 救援轮上游拦截：继续断点续写
 			parityCase{name: reason + "/救援轮", rounds: []parityRound{
-				{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), pFinish(name)}}, {chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
-			}, want: parityExpect{calls: 2, text: "第一段第二段", finish: reason, recovery: "blocked:interrupted"}},
-			// 完整的拦截响应读完之后才断开（单次调用为整段响应读完之后读响应体出错）：照样按拦截如实结束，不当成断流重发或续写；与 Playground 一样写
-			// “回答已完整，之后读流中断”的 WARN，读流错误不挂在结束事件上（不写成“完成帧之后流尾报错”）
+				{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), pFinish(name)}}, stopRound,
+			}, want: parityExpect{calls: 3, text: "第一段第二段续写段", finish: "stop", recovery: "recovered:interrupted," + reason}},
+			// 拦截响应读完之后才断开：照样断点续写，写"回答已完整，之后读流中断"的 WARN
 			parityCase{name: reason + "/第一轮拦截后断开", rounds: []parityRound{
-				{chunks: []parityChunk{pText("第一段"), pFinish(name)}, end: "drop"}, {chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
-			}, want: parityExpect{calls: 1, text: "第一段", finish: reason, breaks: 1}},
+				{chunks: []parityChunk{pText("第一段"), pFinish(name)}, end: "drop"}, stopRound,
+			}, want: parityExpect{calls: 2, text: "第一段续写段", finish: "stop", recovery: "recovered:" + reason, breaks: 1}},
 			parityCase{name: reason + "/救援轮拦截后断开", rounds: []parityRound{
-				{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), pFinish(name)}, end: "drop"}, {chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
-			}, want: parityExpect{calls: 2, text: "第一段第二段", finish: reason, recovery: "blocked:interrupted", breaks: 1}},
+				{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), pFinish(name)}, end: "drop"}, stopRound,
+			}, want: parityExpect{calls: 3, text: "第一段第二段续写段", finish: "stop", recovery: "recovered:interrupted," + reason, breaks: 1}},
 		)
 	}
-	// 延长轮的拦截响应读完之后才断开：按拦截如实结束（blocked:extend），不发救援轮、核对轮
+	// 续写轮又以同一拦截原因结束：同因重复就停，保留已写内容，对外按 max_tokens + interrupted
+	cases = append(cases, parityCase{name: "safety/连续拦截", rounds: []parityRound{
+		{chunks: []parityChunk{pText("第一段"), pFinish("SAFETY")}}, {chunks: []parityChunk{pText("第二段"), pFinish("SAFETY")}}, stopRound,
+	}, want: parityExpect{calls: 2, text: "第一段第二段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:safety,safety;same_cause",
+		stop: "同因重复：safety 连续 2 次"}})
+	// 延长轮上游拦截后断开：判定为断点续写，但剩余额度不足 256 时按体面结束
 	cases = append(cases, parityCase{name: "safety/延长轮拦截后断开", extend: true, rounds: []parityRound{
 		{chunks: []parityChunk{{text: "第一段", usage: [3]int64{10, 100, 110}}, {finish: "MAX_TOKENS", usage: [3]int64{10, 100, 110}}}},
 		{chunks: []parityChunk{{text: "第二段", usage: [3]int64{10, 20, 30}}, {finish: "SAFETY", usage: [3]int64{10, 20, 30}}}, end: "drop"},
 		{chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
-	}, want: parityExpect{calls: 2, text: "第一段第二段", finish: "safety", recovery: "blocked:extend", breaks: 1}})
+	}, want: parityExpect{calls: 2, text: "第一段第二段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:extend,safety", breaks: 1,
+		stop: "剩余输出额度不足 256"}})
 	for _, reason := range []string{"OTHER", "BLOCK_REASON_UNSPECIFIED", "SAFETY"} {
 		finish := "prompt_" + strings.TrimPrefix(strings.ToLower(reason), "block_reason_")
-		cases = append(cases, parityCase{name: finish, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "feedback:" + reason}},
-			want: parityExpect{calls: 2, text: "第一段", finish: finish, promptBlocked: true, recovery: "blocked:interrupted", result: "blocked"}},
-			parityCase{name: finish + "/拦截后断开", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "feedback-drop:" + reason}},
-				want: parityExpect{calls: 2, text: "第一段", finish: finish, promptBlocked: true, recovery: "blocked:interrupted", result: "blocked"}})
+		// promptFeedback 拦截：断点续写，这一轮没有新正文不算无进展，重发得到正文就救回
+		cases = append(cases, parityCase{name: finish, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "feedback:" + reason}, stopRound},
+			want: parityExpect{calls: 3, text: "第一段续写段", finish: "stop", recovery: "recovered:interrupted," + finish}},
+			parityCase{name: finish + "/拦截后断开", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "feedback-drop:" + reason}, stopRound},
+				want: parityExpect{calls: 3, text: "第一段续写段", finish: "stop", recovery: "recovered:interrupted," + finish}},
+			// 重发又被同一原因拦截：同因重复就停
+			parityCase{name: finish + "/连续拦截", rounds: []parityRound{
+				{chunks: []parityChunk{pText("第一段")}}, {end: "feedback:" + reason}, {end: "feedback:" + reason}, stopRound,
+			}, want: parityExpect{calls: 3, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted,
+				recovery: "partial:interrupted," + finish + "," + finish + ";same_cause", stop: "同因重复：" + finish + " 连续 2 次"}})
 	}
 	runParityCases(t, cases)
 }
@@ -742,10 +770,10 @@ func TestBuildRescueParityAfterDrop(t *testing.T) {
 		{name: "max_tokens 总上限未到后干净结束发延长轮", extend: true, noUnary: true, rounds: []parityRound{limitRound("第一轮", "eof"), stopRound("第二轮"), stopRound("不应发出")},
 			want: parityExpect{calls: 2, text: "第一轮第二轮", finish: "stop", recovery: "extended:extend", breaks: 1}},
 		// 完成 chunk 之后下一块读到一半才断开（不是两个值之间）：三个通道都不按完成处理（只有 stop 才按完成），写到上限之后按断流续写，这里剩余额度不足
-		// 1024 就体面结束
+		// 256 就体面结束
 		{name: "max_tokens 后下一块读到一半断开不按完成", extend: true, noUnary: true, rounds: []parityRound{limitRound("第一轮", "cut"), stopRound("不应发出")},
 			want: parityExpect{calls: 1, text: "第一轮", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:interrupted",
-				stop: "剩余输出额度不足 1024"}},
+				stop: "剩余输出额度不足 256"}},
 		{name: "大预算下连续 max_tokens 后断开", extend: true, modify: bigBudget, rounds: []parityRound{
 			limitRound("第一轮", "drop"), limitRound("第二轮", "drop"), limitRound("第三轮", "drop"), stopRound("第四轮"), stopRound("不应发出"),
 		}, want: parityExpect{calls: 4, text: "第一轮第二轮第三轮第四轮", finish: "stop", recovery: "extended:extend,extend,extend", breaks: 3}},
@@ -805,10 +833,11 @@ func TestBuildRescueParityStartBreak(t *testing.T) {
 }
 
 // TestBuildRescueUnreadableFinish 判定表第 16 行（Build 写法）：续写循环里 finishReason 不是字符串时（proto3 JSON 对未知的枚举值写成整数，也可能是对象、
-// 数组、布尔）不按读流出错断点续写：数字按编号换算（与 Playground 是同一个枚举：3 为 safety，未知编号为 provider_<n>，都按明确拦截如实结束），读不出的
-// 按 unspecified 如实结束（结束事件带 FinishUnreadable）。发生在延长轮与救援轮都一样：只发 2 次，不发救援轮、核对轮，已写内容保留。三个通道相同
+// 数组、布尔）：数字按编号换算（与 Playground 是同一个枚举：3 为 safety，未知编号为 provider_<n>，改为断点续写），读不出的
+// 按 unspecified 如实结束（结束事件带 FinishUnreadable）。三个通道相同
 func TestBuildRescueUnreadableFinish(t *testing.T) {
 	var cases []parityCase
+	stopRound := parityRound{chunks: []parityChunk{pText("续写段"), pFinish("STOP")}}
 	for _, test := range []struct{ raw, finish string }{
 		{raw: "3", finish: "safety"}, {raw: "99", finish: "provider_99"}, {raw: `{"x":1}`, finish: "unspecified"}, {raw: "[1]", finish: "unspecified"},
 		{raw: "true", finish: "unspecified"},
@@ -820,33 +849,51 @@ func TestBuildRescueUnreadableFinish(t *testing.T) {
 				t.Fatalf("结束事件的 FinishUnreadable = %v，期望 %v", finish.FinishUnreadable, unreadable)
 			}
 		}
-		cases = append(cases,
-			parityCase{name: test.raw + "/延长轮", extend: true, rounds: []parityRound{
-				{chunks: []parityChunk{{text: "第一段", usage: [3]int64{10, 100, 110}}, {finish: "MAX_TOKENS", usage: [3]int64{10, 100, 110}}}},
-				{chunks: []parityChunk{{text: "第二段", usage: [3]int64{10, 20, 30}}, {finishRaw: test.raw, usage: [3]int64{10, 20, 30}}}},
-				{chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
-			}, want: parityExpect{calls: 2, text: "第一段第二段", finish: test.finish, recovery: "blocked:extend"}, check: check},
-			parityCase{name: test.raw + "/救援轮", rounds: []parityRound{
-				{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), {finishRaw: test.raw, usage: [3]int64{10, 5, 15}}}},
-				{chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
-			}, want: parityExpect{calls: 2, text: "第一段第二段", finish: test.finish, recovery: "blocked:interrupted"}, check: check},
-		)
-		// 之后断开：能换算出编号的与 Playground 一样按这一轮正常完成（写 WARN、不挂读流错误）；读不出的与 Playground 一样不算完成（判定表第 16 行照样
-		// 如实结束，读流错误挂在结束事件上）
-		afterDrop := parityExpect{calls: 2, text: "第一段第二段", finish: test.finish, recovery: "blocked:interrupted", breaks: 1}
 		if unreadable {
-			afterDrop.breaks, afterDrop.trailerSeen = 0, true
+			// 读不出的结束原因（对象、数组、布尔）：仍按 unspecified 如实结束（FinishUnreadable），不续写
+			cases = append(cases,
+				parityCase{name: test.raw + "/延长轮", extend: true, rounds: []parityRound{
+					{chunks: []parityChunk{{text: "第一段", usage: [3]int64{10, 100, 110}}, {finish: "MAX_TOKENS", usage: [3]int64{10, 100, 110}}}},
+					{chunks: []parityChunk{{text: "第二段", usage: [3]int64{10, 20, 30}}, {finishRaw: test.raw, usage: [3]int64{10, 20, 30}}}},
+					{chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
+				}, want: parityExpect{calls: 2, text: "第一段第二段", finish: test.finish, recovery: "blocked:extend"}, check: check},
+				parityCase{name: test.raw + "/救援轮", rounds: []parityRound{
+					{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), {finishRaw: test.raw, usage: [3]int64{10, 5, 15}}}},
+					{chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
+				}, want: parityExpect{calls: 2, text: "第一段第二段", finish: test.finish, recovery: "blocked:interrupted"}, check: check},
+			)
+			afterDrop := parityExpect{calls: 2, text: "第一段第二段", finish: test.finish, recovery: "blocked:interrupted", trailerSeen: true}
+			cases = append(cases, parityCase{name: test.raw + "/救援轮后断开", rounds: []parityRound{
+				{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), {finishRaw: test.raw, usage: [3]int64{10, 5, 15}}}, end: "drop"},
+				{chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
+			}, want: afterDrop, check: func(t *testing.T, channel string, result parityRunResult) {
+				t.Helper()
+				check(t, channel, result)
+				if result.notes.count(streamBreakNote) != 0 {
+					t.Fatalf("读不出的结束原因之后断开不应按正常完成：%q", result.notes.notes)
+				}
+			}})
+		} else {
+			// 数字换算出的编号（3→safety、99→provider_99）：断点续写，但延长轮总额度 300 tokens 不够第 3 轮（<256），按体面结束（对外为 interrupted，
+			// 不写拦截原因）
+			cases = append(cases,
+				parityCase{name: test.raw + "/延长轮", extend: true, rounds: []parityRound{
+					{chunks: []parityChunk{{text: "第一段", usage: [3]int64{10, 100, 110}}, {finish: "MAX_TOKENS", usage: [3]int64{10, 100, 110}}}},
+					{chunks: []parityChunk{{text: "第二段", usage: [3]int64{10, 20, 30}}, {finishRaw: test.raw, usage: [3]int64{10, 20, 30}}}},
+					{chunks: []parityChunk{{text: "续写段", usage: [3]int64{10, 20, 30}}, {finish: "STOP", usage: [3]int64{10, 20, 30}}}},
+				}, want: parityExpect{calls: 2, text: "第一段第二段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:extend," + test.finish,
+					stop: "剩余输出额度不足 256"}, check: check},
+				parityCase{name: test.raw + "/救援轮", rounds: []parityRound{
+					{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), {finishRaw: test.raw, usage: [3]int64{10, 5, 15}}}},
+					stopRound,
+				}, want: parityExpect{calls: 3, text: "第一段第二段续写段", finish: "stop", recovery: "recovered:interrupted," + test.finish}, check: check},
+			)
+			// 之后断开：能换算出编号的按正常完成（写 WARN），再断点续写
+			cases = append(cases, parityCase{name: test.raw + "/救援轮后断开", rounds: []parityRound{
+				{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), {finishRaw: test.raw, usage: [3]int64{10, 5, 15}}}, end: "drop"},
+				stopRound,
+			}, want: parityExpect{calls: 3, text: "第一段第二段续写段", finish: "stop", recovery: "recovered:interrupted," + test.finish, breaks: 1}, check: check})
 		}
-		cases = append(cases, parityCase{name: test.raw + "/救援轮后断开", rounds: []parityRound{
-			{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), {finishRaw: test.raw, usage: [3]int64{10, 5, 15}}}, end: "drop"},
-			{chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
-		}, want: afterDrop, check: func(t *testing.T, channel string, result parityRunResult) {
-			t.Helper()
-			check(t, channel, result)
-			if unreadable && result.notes.count(streamBreakNote) != 0 {
-				t.Fatalf("读不出的结束原因之后断开不应按正常完成：%q", result.notes.notes)
-			}
-		}})
 	}
 	runParityCases(t, cases)
 	// 中断记录的结束原因：数字换算出的写原编号（未知编号 99 换算成 provider_99，与 Playground 一样写 provider_99(99)），读不出的与 Playground 补出的
@@ -1137,7 +1184,7 @@ func TestBuildFullOutputHolds(t *testing.T) {
 }
 
 // TestBuildFullOutputParity Build 上的 full- 与 Playground 不包裹的 full-（tool_choice=none）相同（流式与单次调用）：第一轮断流后续写补好，连同用量与
-// 一个结束一次交出；流尾 504 救不回时交出已写内容、按 max_tokens + interrupted 结束；明确拦截原样结束；结尾的结束标记删掉，缺标记时发核对轮
+// 一个结束一次交出；流尾 504 续写 1 轮，续写轮再 504 救不回时交出已写内容、按 max_tokens + interrupted 结束；上游拦截断点续写；结尾的结束标记删掉，缺标记时发核对轮
 func TestBuildFullOutputParity(t *testing.T) {
 	// tool_choice=none 的 full- 在 Playground 上同样不包裹、改用结束标记（3.6.2 第 4 条），三个通道的判定相同
 	full := func(request *GenerateRequest) {
@@ -1147,10 +1194,16 @@ func TestBuildFullOutputParity(t *testing.T) {
 	runParityCases(t, []parityCase{
 		{name: "full- 断流续写", modify: full, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText("第二段"), pFinish("STOP")}}},
 			want: parityExpect{calls: 2, text: "第一段第二段", finish: "stop", recovery: "recovered:interrupted"}},
-		{name: "full- 流尾 504", modify: full, noUnary: true, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}, end: "trailer:4"}},
-			want: parityExpect{calls: 1, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:timeout"}},
-		{name: "full- 明确拦截", modify: full, rounds: []parityRound{{chunks: []parityChunk{pText("第一段"), pFinish("PROHIBITED_CONTENT")}}},
-			want: parityExpect{calls: 1, text: "第一段", finish: "prohibited_content"}},
+		{name: "full- 流尾 504 续写 1 轮", modify: full, noUnary: true, rounds: []parityRound{
+			{chunks: []parityChunk{pText("第一段")}, end: "trailer:4"}, {chunks: []parityChunk{pText("第二段"), pFinish("STOP")}},
+		}, want: parityExpect{calls: 2, text: "第一段第二段", finish: "stop", recovery: "recovered:timeout"}},
+		{name: "full- 流尾 504 两次", modify: full, noUnary: true, rounds: []parityRound{
+			{chunks: []parityChunk{pText("第一段")}, end: "trailer:4"}, {chunks: []parityChunk{pText("第二段")}, end: "trailer:4"},
+			{chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
+		}, want: parityExpect{calls: 2, text: "第一段第二段", finish: "max_tokens", provider: ProviderReasonInterrupted,
+			recovery: "partial:timeout,timeout;same_cause", stop: "流尾 504 已续写过一次"}},
+		{name: "full- 上游拦截续写", modify: full, rounds: []parityRound{{chunks: []parityChunk{pText("第一段"), pFinish("PROHIBITED_CONTENT")}}, {chunks: []parityChunk{pText("续写段"), pFinish("STOP")}}},
+			want: parityExpect{calls: 2, text: "第一段续写段", finish: "stop", recovery: "recovered:prohibited_content"}},
 		{name: "full- 删标记", modify: full, rounds: []parityRound{{chunks: []parityChunk{pText("完整的回答。"), pFinish("STOP")}}},
 			want: parityExpect{calls: 1, text: "完整的回答。", finish: "stop"}},
 		{name: "full- 缺标记发核对轮", modify: full, literal: true, rounds: []parityRound{

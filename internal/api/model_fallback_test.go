@@ -31,7 +31,7 @@ func TestRetargetGenerateRequest(t *testing.T) {
 			Model: name, Config: config,
 			Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
 		}
-		if _, err := s.prepareGenerate(context.Background(), &request); err != nil {
+		if _, err := s.prepareGenerate(context.Background(), &request, generateEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		return request

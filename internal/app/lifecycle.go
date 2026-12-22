@@ -467,6 +467,29 @@ func (manager *runtimeManager) Models(ctx context.Context) ([]aistudio.Model, er
 	return manager.generation().service.Models(ctx)
 }
 
+// AliasModels 返回当前生成服务的别名解析目录（见 trackedService.AliasModels，模型列表之外补上只因试用档记录不在列的模型）；服务不提供时
+// 与 Models 相同
+func (manager *runtimeManager) AliasModels(ctx context.Context) ([]aistudio.Model, error) {
+	service := manager.generation().service
+	if aliased, ok := service.(interface {
+		AliasModels(context.Context) ([]aistudio.Model, error)
+	}); ok {
+		return aliased.AliasModels(ctx)
+	}
+	return service.Models(ctx)
+}
+
+// PlanLimitedModelError 返回模型在这个入口只因试用档记录不在模型列表里时普通生成请求会得到的 404（见 trackedService.PlanLimitedModelError）；
+// 服务不提供时为 nil
+func (manager *runtimeManager) PlanLimitedModelError(ctx context.Context, request aistudio.GenerateRequest) error {
+	if limited, ok := manager.generation().service.(interface {
+		PlanLimitedModelError(context.Context, aistudio.GenerateRequest) error
+	}); ok {
+		return limited.PlanLimitedModelError(ctx, request)
+	}
+	return nil
+}
+
 // PoolRuleVersion 返回当前生成服务账户池的号池规则版本（ULTRA_INCLUDE_PRO、权益规则每次实际变化时加一）：公开 API 的别名目录快照
 // 据此判断建立之后号池规则是否变过（见 api 的 aliasCatalogFor）；服务没有账户池时为 0
 func (manager *runtimeManager) PoolRuleVersion() uint64 {
@@ -765,6 +788,14 @@ func (manager *runtimeManager) OrgDisabled(ctx context.Context) ([]api.AdminOrgD
 	return nil, nil
 }
 
+// ClearPlanLimits 清除当前生成服务的试用档记录（订阅不含此模型，见 plan_limits.go）；生成服务的管理实现不支持时什么都不清
+func (manager *runtimeManager) ClearPlanLimits(ctx context.Context, input api.PermissionDeniedClearInput) (api.PlanLimitsClearResult, error) {
+	if admin, ok := manager.generation().admin.(api.PlanLimitsService); ok {
+		return admin.ClearPlanLimits(ctx, input)
+	}
+	return api.PlanLimitsClearResult{}, nil
+}
+
 // ClearOrgDisabled 清除当前生成服务的组织停用账户的状态，立即恢复调度
 func (manager *runtimeManager) ClearOrgDisabled(ctx context.Context, input api.PermissionDeniedClearInput) (int, error) {
 	if admin, ok := manager.generation().admin.(api.OrgDisabledService); ok {
@@ -1021,6 +1052,14 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	if value.AutoBuiltinTools != nil {
 		saved.AutoBuiltinTools = *value.AutoBuiltinTools
 	}
+	// 试用档：提交时省略（旧版页面）按生效值比较，模式按规范写法比较
+	saved.TrialPlanMode, saved.TrialPlanRecheckDays = active.TrialPlanMode, active.TrialPlanRecheckDays
+	if value.TrialPlanMode != nil {
+		saved.TrialPlanMode = *value.TrialPlanMode
+	}
+	if value.TrialPlanRecheckDays != nil {
+		saved.TrialPlanRecheckDays = *value.TrialPlanRecheckDays
+	}
 	if value.UltraIncludePro != nil {
 		saved.UltraIncludePro = *value.UltraIncludePro
 	}
@@ -1083,7 +1122,7 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 		saved.MinOutputTokens == active.MinOutputTokens && saved.StreamDataHeartbeat == active.StreamDataHeartbeat &&
 		saved.OmniIgnoreSystemPrompt == active.OmniIgnoreSystemPrompt && saved.OmniImageBinding == active.OmniImageBinding &&
 		saved.LongOutputEnabled == active.LongOutputEnabled && saved.LongOutputMaxTokens == active.LongOutputMaxTokens &&
-		antiTruncationFieldsEqual(saved, active) && autoBuiltinToolsEqual(saved, active) &&
+		antiTruncationFieldsEqual(saved, active) && autoBuiltinToolsEqual(saved, active) && trialPlanFieldsEqual(saved, active) &&
 		saved.RoutingStrategy == active.RoutingStrategy &&
 		slices.Equal(saved.UpstreamChannels, active.UpstreamChannels) && saved.WAABackend == active.WAABackend &&
 		saved.DowngradeGuard.Equal(active.DowngradeGuard) &&

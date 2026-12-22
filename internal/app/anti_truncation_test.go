@@ -40,7 +40,7 @@ func rescueRuntimeService(t *testing.T, upstream *longRuntimeUpstream) *trackedS
 	return service
 }
 
-// TestRecoveryResultMessage 抗截断最终结果的日志行（方案 3.17 第 6 条）：已救回、未救回按 max_tokens 返回、按配置返回错误、救援轮被拦截、
+// TestRecoveryResultMessage 抗截断最终结果的日志行（方案 3.17 第 6 条）：已救回、未救回按 max_tokens 返回、按配置返回错误、救援轮结束原因读不出、
 // 没发救援轮时的“不续写：<原因>”；只有延长轮时不写
 func TestRecoveryResultMessage(t *testing.T) {
 	failure := &aistudio.RPCError{Method: "GenerateContent", StatusCode: http.StatusGatewayTimeout, Code: 4, Message: "deadline exceeded"}
@@ -55,8 +55,8 @@ func TestRecoveryResultMessage(t *testing.T) {
 			"WARN", "抗截断 | 未救回，按 max_tokens 返回已写内容 | 轮数=6 | 原因=流中断,流中断 | 停止原因=救援轮数已用完（5）"},
 		{aistudio.ContinuationProgress{Result: "failed", Round: 2, Rescues: 1, Triggers: []string{"流中断"}, Stop: "流尾 HTTP 504", Err: failure},
 			"WARN", "抗截断 | 未救回，按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error） | 轮数=2 | 原因=流中断 | 停止原因=流尾 HTTP 504 | 最后错误="},
-		{aistudio.ContinuationProgress{Result: "blocked", Round: 2, Rescues: 1, Finish: "prohibited_content"},
-			"WARN", "抗截断 | 救援轮被上游拦截，如实返回 | 结束原因=prohibited_content | 轮数=2"},
+		{aistudio.ContinuationProgress{Result: "blocked", Round: 2, Rescues: 1, Finish: "unspecified"},
+			"WARN", "抗截断 | 救援轮结束原因读不出，如实返回 | 结束原因=unspecified | 轮数=2"},
 		{aistudio.ContinuationProgress{Result: "partial", Round: 1, Stop: "流尾 HTTP 504"}, "INFO", "抗截断 | 不续写：流尾 HTTP 504"},
 		{aistudio.ContinuationProgress{Result: "extended", Round: 3}, "", ""},
 	} {
@@ -325,7 +325,7 @@ func TestRuntimeCompletedTrailer(t *testing.T) {
 	if data := requestLogData(api.AccessLog{}); data.Error != "" {
 		t.Fatalf("没有流尾错误时错误详情应为空: %q", data.Error)
 	}
-	// 完成帧不是 stop（明确拦截、读不出、写满总上限），或交给客户端的结束原因不是 stop（策略提示帧嫌疑压住第 15 行）：错误详情写明完成帧与
+	// 完成帧不是 stop（交出前的上游拦截、读不出、写满总上限），或交给客户端的结束原因不是 stop（策略提示帧嫌疑压住第 15 行）：错误详情写明完成帧与
 	// 交给客户端的结束原因，不写“回答已完整”“已按正常完成”
 	for _, test := range []struct{ frame, delivered, want string }{
 		{frame: "stop", delivered: "stop", want: completedTrailerPrefix},
@@ -342,10 +342,10 @@ func TestRuntimeCompletedTrailer(t *testing.T) {
 	}
 }
 
-// TestAccessLogCompletedTrailerFinish 经 API 层发 long- 请求，上游以 safety 结束后流尾 500：请求按 safety 交给客户端，访问日志记下完成帧的
-// 结束原因，请求日志与账本的错误详情不写“回答已完整”“已按正常完成”
+// TestAccessLogCompletedTrailerFinish 经 API 层发 long- 请求，上游还没交出内容就以 safety 结束、之后流尾 500（判定表第 16 行交出前照上游如实结束，
+// 不因流尾错误重新生成）：请求按 safety 交给客户端，访问日志记下完成帧的结束原因，请求日志与账本的错误详情不写“回答已完整”“已按正常完成”
 func TestAccessLogCompletedTrailerFinish(t *testing.T) {
-	stream := strings.TrimSuffix(longFrames("被拦截前的一段。", 3, [3]int64{20, 5, 25}), "]") + `,[13,"internal error"]]`
+	stream := `[[[[[null,3]],null,[20,0,20]]],[13,"internal error"]]`
 	upstream := &longRuntimeUpstream{streams: []string{stream}}
 	service := rescueRuntimeService(t, upstream)
 	service.state.Store(serviceRunning)

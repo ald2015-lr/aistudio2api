@@ -235,7 +235,7 @@ func autoEventDigest(events []Event) string {
 				item += fmt.Sprintf("=%d/%d/%d", event.Usage.InputTokens, event.Usage.OutputTokens, event.Usage.TotalTokens)
 			}
 		case EventFinish:
-			item += fmt.Sprintf("=%s|%s|%s|%v|%v", event.FinishReason, event.ProviderReason, event.FinishMessage, event.FinishUnreadable, event.PromptBlocked)
+			item += fmt.Sprintf("=%s|%s|%s|%v", event.FinishReason, event.ProviderReason, event.FinishMessage, event.FinishUnreadable)
 		case EventError:
 			item += fmt.Sprintf("=%v", event.Err)
 		}
@@ -384,7 +384,7 @@ func TestAutoToolFallbackThoughtSearch(t *testing.T) {
 		if autoLastUser(result.calls[0]) != "最新新闻" || autoLastUser(result.calls[1]) != "最新新闻"+variantMarker+"1" {
 			t.Fatalf("%s：随机后缀：%q → %q", name, autoLastUser(result.calls[0]), autoLastUser(result.calls[1]))
 		}
-		if got := autoEventDigest(result.events); got != "reasoning=第二次思考| ; text=带来源的回答| ; usage=10/5/15 ; finish=stop|||false|false" {
+		if got := autoEventDigest(result.events); got != "reasoning=第二次思考| ; text=带来源的回答| ; usage=10/5/15 ; finish=stop|||false" {
 			t.Fatalf("%s：客户端事件 = %s", name, got)
 		}
 		if result.clock.pauses.Load() != 1 {
@@ -576,7 +576,7 @@ func TestAutoToolFallbackHoldLimit(t *testing.T) {
 	if len(result.calls) != 1 || len(notes) != 0 || fmt.Sprint(infos) != "["+autoL5+" "+l6+" "+
 		"自动打开内置工具 | 模型去调 google_search，但客户端已收到内容（不改工具，救援轮的工具与第一轮逐字节相同），按原有规则处理 | 迹象=结束原因 malformed_function_call，结束说明里的调用 google_search]" ||
 		result.record.requestFlags() != "no_tools,want_search" || autoEventDigest(result.events) != "reasoning=想| ; reasoning=想| ; usage=10/5/15 ; "+
-		"finish=malformed_function_call||Malformed function call: call:google_search{queries:[最新新闻 今日头条]}|false|false" {
+		"finish=malformed_function_call||Malformed function call: call:google_search{queries:[最新新闻 今日头条]}|false" {
 		t.Fatalf("admit 发现到限：上游 %d 次，INFO %q，WARN %q，标志 %s，事件 %s", len(result.calls), infos, notes, result.record.requestFlags(), autoEventDigest(result.events))
 	}
 	// 超过上限之后才来结束帧：resolve 发现到限
@@ -748,11 +748,11 @@ func TestAutoToolFallbackAdmission(t *testing.T) {
 	})
 }
 
-// TestAutoToolFallbackBlocked 见 docs/auto-tools.md 10.E11（安全必测第 1 条在 AUTO_BUILTIN_TOOLS=early 下重跑）：思考 + 明确拦截（safety、recitation、
-// language、blocklist、prohibited_content、spii、escalation、pup_limited_disabled、未知名称 new_thing、malformed_response，Playground 另有 provider_20 与
-// 读不出的结束原因）与 promptFeedback，每种结束原因另有“思考 + 幽灵 google_search 调用 + 该结束原因”一例，Playground 与 Build 两个通道各跑一遍：非流式与
-// 命中 4.8 的流式都扣住了思考（首事件计时暂停过），但不兜底、不重来、不换号（上游只发 1 次），客户端事件与结束原因、中断记录与日志和 off 完全相同，截住的
-// 调用随缓冲原样放出；没有 L3、没有 regen_*
+// TestAutoToolFallbackBlocked 见 docs/auto-tools.md 10.E11（安全必测第 1 条在 AUTO_BUILTIN_TOOLS=early 下重跑）：交出前（只有思考）以上游拦截类原因
+// （safety、recitation、language、blocklist、prohibited_content、spii、escalation、pup_limited_disabled、未知名称 new_thing）、malformed_response 结束
+// （Playground 另有 provider_20 与读不出的结束原因）与第一轮就被 promptFeedback 拦截，每种结束原因另有“思考 + 幽灵 google_search 调用 + 该结束原因”
+// 一例，Playground 与 Build 两个通道各跑一遍：非流式与命中 4.8 的流式都扣住了思考（首事件计时暂停过），但不兜底、不重来、不换号（上游只发 1 次），
+// 客户端事件与结束原因、中断记录与日志和 off 完全相同，截住的调用随缓冲原样放出；没有 L3、没有 regen_*
 func TestAutoToolFallbackBlocked(t *testing.T) {
 	type blocked struct {
 		name    string
@@ -789,10 +789,10 @@ func TestAutoToolFallbackBlocked(t *testing.T) {
 			off := autoFallbackRun(t, autoOff(request), autoFallbackSetup{channel: test.channel}, test.rounds...)
 			autoAssertSameAsOff(t, name, got, off)
 			if len(got.calls) != 1 {
-				t.Errorf("%s：明确拦截不应重来：上游 %d 次", name, len(got.calls))
+				t.Errorf("%s：交出前的拦截不应重来：上游 %d 次", name, len(got.calls))
 			}
 			if _, notes := autoAutoLines(got); len(notes) != 0 || strings.Contains(got.record.requestFlags(), "regen_") {
-				t.Errorf("%s：明确拦截不应兜底：%q %s", name, notes, got.record.requestFlags())
+				t.Errorf("%s：交出前的拦截不应兜底：%q %s", name, notes, got.record.requestFlags())
 			}
 			if paused := got.clock.pauses.Load() != 0; paused != test.held {
 				t.Errorf("%s：应扣住思考=%v，首事件计时暂停 %d 次", name, test.held, got.clock.pauses.Load())
@@ -921,7 +921,7 @@ func TestAutoToolFallbackHideThinking(t *testing.T) {
 			1: longStream(signed("第二次", "sig-2"), longTextFrame("答", false), longFinishFrame(1, "", 10, 5, 15)),
 		}
 	}})
-	if got := autoEventDigest(result.events); len(result.calls) != 2 || got != "thought_signature=sig-2 ; text=答| ; usage=10/5/15 ; finish=stop|||false|false" {
+	if got := autoEventDigest(result.events); len(result.calls) != 2 || got != "thought_signature=sig-2 ; text=答| ; usage=10/5/15 ; finish=stop|||false" {
 		t.Fatalf("HideThinking：上游 %d 次，事件 %s", len(result.calls), got)
 	}
 	if infos, _ := autoAutoLines(result); fmt.Sprint(infos) != "["+autoL5+"]" {
@@ -1016,20 +1016,15 @@ func TestAutoToolFallbackLegacyLong(t *testing.T) {
 	if a, b := gotProgress(), offProgress(); fmt.Sprint(a) != fmt.Sprint(b) || len(autoRoundEnds(a)) != 1 {
 		t.Fatalf("legacy 有思考：进度与 off 不同：\n得到 %q\noff  %q", a, b)
 	}
-	// 截住了幽灵调用或代码执行片段、之后以不会兜底的原因结束（明确拦截与 malformed_response 属于 5.1 先排除的那一类）：扣着的事件原样放出，第 1 轮的
-	// 轮末报告照写，进度、事件、上游次数、中断记录与 off 完全相同（扣着事件不等于还可能兜底）
-	codeSafety := longStream(`[[[[[[null,null,null,null,null,null,null,[1,"print(1)"]],[null,null,null,null,null,null,null,null,[1,"1"]]],"model"]]]]`,
-		longFinishFrame(3, "", 10, 5, 15))
+	// 截住了幽灵调用或代码执行片段、之后以不会兜底的原因结束（malformed_response 属于 5.1 先排除的那一类；上游拦截不再排除，见 hintExcludedFinish）：
+	// 扣着的事件原样放出，第 1 轮的轮末报告照写，进度、事件、上游次数、中断记录与 off 完全相同（扣着事件不等于还可能兜底）
 	for _, test := range []struct {
 		name    string
 		first   parityRound
 		prepare func(*autoFallbackUpstream)
 		finish  string
 	}{
-		{name: "幽灵调用+SAFETY", first: autoRound(parityChunk{call: "google_search"}, pFinish("SAFETY")), finish: "safety"},
-		{name: "幽灵调用+PROHIBITED_CONTENT", first: autoRound(parityChunk{call: "google_search"}, pFinish("PROHIBITED_CONTENT")), finish: "prohibited_content"},
 		{name: "幽灵调用+MALFORMED_RESPONSE", first: autoRound(parityChunk{call: "google_search"}, pFinish("MALFORMED_RESPONSE")), finish: "malformed_response"},
-		{name: "代码执行片段+SAFETY", prepare: func(upstream *autoFallbackUpstream) { upstream.raw = map[int]string{0: codeSafety} }, finish: "safety"},
 	} {
 		rounds := []parityRound{test.first, autoAnswer("不应", "发出"), autoAnswer("不应", "发出")}
 		gotSetup, gotProgress := autoProgressSetup(autoFallbackSetup{prepare: test.prepare})

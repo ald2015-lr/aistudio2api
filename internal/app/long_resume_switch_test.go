@@ -914,8 +914,8 @@ func TestLongResumeSwitchFallbackTargetBraked(t *testing.T) {
 	}
 }
 
-// TestLongResumeSwitchNotAllowed 不换号（第 5 节第 7 步第 3 条、安全必测第 6、11 条）：指定账号的 429、403、504、过载、明确拦截之后的 429、
-// MALFORMED_RESPONSE 之后的 429，发送救援轮前账号处于需要验证账号的冷却或单模型 403 阶梯冷却：照原来结束（交出已写内容），不换号、不写“救援换号”、
+// TestLongResumeSwitchNotAllowed 不换号（第 5 节第 7 步第 3 条、安全必测第 6、11 条）：指定账号的 429、403、504（同账号续写 1 轮救回）、过载、上游拦截之后的 429（不在刚报错的
+// 账号上续写，按错误体面结束）、MALFORMED_RESPONSE 之后的 429，发送救援轮前账号处于需要验证账号的冷却或单模型 403 阶梯冷却：照原来结束（交出已写内容），不换号、不写“救援换号”、
 // recovery 不含 switch。带已上传文件、借自补充池的跨号池账号的规则与接线见 TestResumeSwitchAllowedRule、TestLongResumeSwitchFlagWiring（各有一例经
 // generateWithRetry 断言这次尝试的请求不允许换号）
 func TestLongResumeSwitchNotAllowed(t *testing.T) {
@@ -931,10 +931,10 @@ func TestLongResumeSwitchNotAllowed(t *testing.T) {
 	}{
 		{name: "指定账号的 429", streams: resumeStreams(resumeQuotaTrailer), pinned: true, text: "第一段，第二段，", finish: "length"},
 		{name: "403", streams: resumeStreams(`[7,"The caller does not have permission"]`), text: "第一段，第二段，", finish: "length"},
-		{name: "504", streams: resumeStreams(`[4,"Deadline expired before operation could complete."]`), text: "第一段，第二段，", finish: "length"},
+		{name: "504", streams: resumeStreams(`[4,"Deadline expired before operation could complete."]`), text: "第一段，第二段，第三段。", finish: "stop"},
 		{name: "过载", streams: resumeStreams(`[14,"The model is overloaded."]`), text: "第一段，第二段，", finish: "length"},
 		{name: "明确拦截之后的 429", streams: []string{first, `[[` + longTextOnlyFrame("第二段，") + `,` + appNamedFinishFrame("SAFETY") + `],` + resumeQuotaTrailer + `]`},
-			text: "第一段，第二段，", finish: "content_filter"},
+			text: "第一段，第二段，", finish: "length"},
 		{name: "MALFORMED_RESPONSE 之后的 429", streams: []string{first, `[[` + longTextOnlyFrame("第二段，") + `,` + appNamedFinishFrame("MALFORMED_RESPONSE") + `],` + resumeQuotaTrailer + `]`},
 			text: "第一段，第二段，", finish: "length"},
 		{name: "需要验证账号的冷却", streams: []string{first, ""},

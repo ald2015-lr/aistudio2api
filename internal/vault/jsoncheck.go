@@ -9,8 +9,14 @@ import (
 	"strings"
 )
 
-// fileVersion 为两份文件当前的格式版本；以后任何格式变化都要升版本
-const fileVersion = 1
+// 两份文件当前的格式版本；以后任何格式变化都要升版本。
+// families.json 用到才升：有任何组填了到期日（expires_on）时写版本 2，否则仍写版本 1，读时 1、2 都接受（见 doc.go）
+const (
+	profilesVersion = 1
+	// familiesBaseVersion 为没有任何到期日时写的版本；familiesVersion 为能读、能写的最高版本
+	familiesBaseVersion = 1
+	familiesVersion     = 2
+)
 
 // 文件错误的原因类别（FileError.Reason）
 const (

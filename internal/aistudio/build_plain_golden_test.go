@@ -182,8 +182,8 @@ func buildPlainEventDump(events []Event) string {
 	var lines []string
 	for _, event := range events {
 		encoded, _ := json.Marshal(event)
-		lines = append(lines, fmt.Sprintf("%s|err=%s|cont=%s|provider=%q|blocked=%v|round=%d|unreadable=%v|trailer=%s|trailing=%s|up=%d/%d",
-			encoded, errText(event.Err), errText(event.ContinuationErr), event.ProviderReason, event.PromptBlocked, event.Round, event.FinishUnreadable,
+		lines = append(lines, fmt.Sprintf("%s|err=%s|cont=%s|provider=%q|round=%d|unreadable=%v|trailer=%s|trailing=%s|up=%d/%d",
+			encoded, errText(event.Err), errText(event.ContinuationErr), event.ProviderReason, event.Round, event.FinishUnreadable,
 			errText(event.CompletedTrailer), errText(event.TrailingError), event.UpstreamPromptTokens, event.UpstreamOutputTokens))
 	}
 	// 本地补的调用 ID 每次不同，按占位写

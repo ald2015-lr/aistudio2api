@@ -18,8 +18,8 @@ import {
 
 // 自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 2.6、7.4，测试计划 10.J）在管理页的显示规则（npm test）：
 //   - J1 设置页：下拉框三项、默认 early，旧版服务端缺字段时按 early 显示，保存时带上这个字段，无效值提示，中英两份文字齐全；
-//   - J2 请求卡片：auto_*、regen_*、want_*、auto_used、auto_off 的标签文字、色调与悬停说明，带 auto_*/regen_* 时不再显示
-//     “要求联网但没开工具”，旧记录不显示。
+//   - J2 请求卡片：auto_*、regen_*、want_*、auto_used、auto_off 的标签文字、色调与悬停说明，提前打开过工具（auto_search、auto_url、auto_code）
+//     或兜底打开过搜索（regen_search）时不再显示“要求联网但没开工具”，旧记录不显示。
 // i18n.ts 与 .vue 引用 vue 与路径别名，不能在 node 里直接导入：文字与接线读原文核对
 
 type Dictionary = Map<string, string>
@@ -296,16 +296,37 @@ describe('请求卡片：自动打开内置工具的标签（10.J2）', () => {
     // auto_used 只改提前打开那个标签的说明，自己不单独成标签
     assert.deepEqual(requestTruncationTags({ req_flags: 'auto_used' }), [])
   })
-  test('带 auto_*/regen_* 时不再显示“要求联网但没开工具”；只有 want_* 时照常显示，自动工具标签排在它之前', () => {
-    for (const flag of ['auto_search', 'regen_search', 'auto_off', 'auto_url']) {
-      assert.deepEqual(
-        texts(requestTruncationTags({ req_flags: `long,no_tools,ask_search,${flag}` })).zh.filter(
-          (text) => text === '要求联网但没开工具',
-        ),
-        [],
-        flag,
+  test('提前打开过工具或兜底打开过搜索时不再显示“要求联网但没开工具”；只兜底打开了读网页、代码执行，或只有 auto_used、auto_off、want_* 时照常显示，自动工具标签排在它之前', () => {
+    const askSearch = (flag: string) =>
+      texts(requestTruncationTags({ req_flags: `long,no_tools,ask_search,${flag}` })).zh.filter(
+        (text) => text === '要求联网但没开工具',
       )
+    // 与日志“提示里要求联网搜索，但请求没有开启搜索工具”那一行、diag_truncation.sh 同一口径（docs/auto-tools.md 4.6）：提前打开过任何工具时
+    // 发出去的请求已带工具，日志不写；兜底打开了搜索时日志也不写
+    for (const flag of [
+      'auto_search',
+      'auto_url',
+      'auto_code',
+      'regen_search',
+      'auto_url,auto_off',
+      'regen_code,auto_search,auto_used',
+    ]) {
+      assert.deepEqual(askSearch(flag), [], flag)
     }
+    // 只兜底打开了读网页、代码执行（第一次发送没带工具，日志照写），或只有 auto_used、auto_off：照常显示
+    for (const flag of [
+      'regen_url',
+      'regen_code',
+      'regen_url,regen_code',
+      'auto_used',
+      'auto_off',
+    ]) {
+      assert.deepEqual(askSearch(flag), ['要求联网但没开工具'], flag)
+    }
+    assert.deepEqual(
+      texts(requestTruncationTags({ req_flags: 'long,no_tools,ask_search,regen_code' })).zh,
+      ['重新生成时打开：代码执行', '要求联网但没开工具'],
+    )
     assert.deepEqual(
       texts(requestTruncationTags({ req_flags: 'long,no_tools,ask_search,auto_search,auto_used' }))
         .zh,

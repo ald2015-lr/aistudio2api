@@ -168,9 +168,9 @@ const zhCN = {
   'logs.truncFailed': '未救回，按配置返回错误（{causes}）',
   'logs.truncFailedHelp':
     '抗截断没能写完：按 ANTI_TRUNCATION_NONSTREAM_FAILURE=error 丢掉已写内容、返回错误（本服务内不换号重来） | 记录={value}',
-  'logs.truncBlocked': '救援轮被拦截（{causes}）',
+  'logs.truncBlocked': '救援轮结束原因读不出（{causes}）',
   'logs.truncBlockedHelp':
-    '续写的那一轮被上游明确拦截：如实返回拦截原因，已写内容保留，不再续写、不重来、不换号 | 记录={value}',
+    '续写的那一轮的结束原因读不出（可能是本服务不认识的拦截原因，也可能是协议变了）：如实返回，已写内容保留，不再续写、不重来、不换号。上游给出明确拦截原因时照常续写，不是这个标签 | 记录={value}',
   'logs.truncRecoveryRaw': '抗截断：{value}',
   'logs.truncSwitches': '换号 {count} 次',
   'logs.truncSwitchesHelp':
@@ -385,6 +385,12 @@ const zhCN = {
     '账户的模型目录不一定标注哪些模型只限付费或只限 Ultra，这两份列表补上这一层：只收窄、不放宽（目录本身限制的模型仍按目录），按账户的真实权益判断，权益尚未读取的账户按 Free 处理，读到后自动恢复。写基础模型 ID（如 gemini-4-carbon，不要带 -high、-nothinking 等后缀，也不要带 long-、full- 前缀），覆盖它的全部后缀写法与目录别名，大小写不限。号池里没有账户能用的模型会从模型列表消失，请求按模型不可用返回 404。Google 以后放开时请从这里移除：目录标注了被排除的权益可用时，对应输入框下方会醒目提示；目录没有标注权益限制时，那里只用不醒目的说明列出靠规则挡住的账号，不必因此移除。修改后立即生效，进行中的请求不受影响。',
   'settings.tierRuleHintMarked':
     '{tier} 账号（{count} 个）的目录已标注 {model} 可用，确认 {tier} 能用后可从这里移除',
+  'settings.trialPlanMode': '试用档处理方式',
+  'settings.trialPlanModeLearn': 'learn：按被拒记录挡（默认）',
+  'settings.trialPlanModeOff': 'off：不按记录挡',
+  'settings.trialPlanRecheckDays': '试用档复查天数',
+  'settings.trialPlanHelp':
+    '试用、捆绑、免费学生等渠道的 Pro / Ultra 会员（官网用量页标 PRO TRIAL）调 gemini-4-neon 等模型时，Google 返回 403“Your Google AI subscription does not include access to this model.”。learn：按“账号 × 模型 × 通道”记住、选号时不再派这一格，能用的模型照常接；之前在这个模型上成功过的账号第一次只挡 1 小时，隔 30 分钟以上再被拒才挡满复查天数；升级时从已有的 403 记录里认出。off：不按记录挡，这句 403 照旧按 30 分钟、6 小时、次日零点的阶梯冷却（记录照记，切回 learn 立即恢复）。复查天数到期后等账号下一次日常目录同步放行一次复查，0 为不复查。与上面的权益规则是两回事：权益规则按权益档挡，试用档按实测被拒挡。修改后立即生效，进行中的请求不受影响。',
   'settings.tierRuleHintUnmarked':
     '{model}：{tiers}账号的目录没有标注权益限制，只靠这条规则不被选中。目录没有标注不代表这些账号能用，不必因此移除',
   'settings.tierRuleHintTier': '{tier}（{count} 个）',
@@ -521,18 +527,18 @@ const zhCN = {
   'settings.invalidLongOutputMaxTokens': '自动续写默认总上限必须是 0 到 1048576 的整数',
   'settings.antiTruncation': '抗截断（long- / full-）',
   'settings.antiTruncationHelp':
-    '只对模型名带 long- 或 full- 的请求生效，普通请求不受影响。long- 是流式抗截断：边写边发，不用等太久；full- 是非流抗截断：扣住整篇回复，写完才一次性交出（等待较长，客户端要求流式时期间只发心跳）；两个前缀可以叠加（long-full-）。只救没写完的输出（断流、上游静默、异常结束、看似写完其实没写完等），救不回时把已写内容交给客户端、标“没写完”（结束原因 length，附 provider_finish_reason）；上游给出明确拦截理由（安全、版权、违禁内容等）时如实返回，不续写、不重来、不换号。救援轮与换号都要再发请求，消耗账号额度。酒馆（SillyTavern）等客户端不显示结束原因，看不到“没写完”，可以在请求日志的卡片里看。保存后立即生效、无需重启，只影响新请求。',
+    '只对模型名带 long- 或 full- 的请求生效，普通请求不受影响。long- 是流式抗截断：边写边发，不用等太久；full- 是非流抗截断：扣住整篇回复，写完才一次性交出（等待较长，客户端要求流式时期间只发心跳）；两个前缀可以叠加（long-full-）。包括上游拦截在内的所有截断均尝试续写：断流、上游静默、异常结束、看似写完其实没写完，以及已经输出之后被上游以安全、版权、违禁内容等理由拦截（续写轮的请求被拦截也一样），同一拦截原因连续 2 次就停；救不回时把已写内容交给客户端、标“没写完”（结束原因 length，附 provider_finish_reason）。还没输出任何内容就被拦截时没有可续写的，照上游如实返回。救援轮与换号都要再发请求，消耗账号额度。酒馆（SillyTavern）等客户端不显示结束原因，看不到“没写完”，可以在请求日志的卡片里看。保存后立即生效、无需重启，只影响新请求。',
   'settings.antiTruncationEnabled': '启用抗截断',
   'settings.antiTruncationEnabledHelp':
     '关闭后 long- 回到原来的自动续写：只在写到单轮上限时接着写，断流、异常结束不救，不加结束标记、不换号；full- 去掉前缀按普通请求处理。与“救援轮数设为 0”不同：0 时仍做交出前的重新生成（空回复、只有思考）、救不回时保留已写内容并标“没写完”、完成帧之后的流尾报错按正常完成，只是不发救援轮、不加结束标记。对应 ANTI_TRUNCATION_ENABLED。',
   'settings.antiTruncationMaxRounds': '每个请求最多救援轮数',
   'settings.antiTruncationMaxRoundsHelp':
-    '0 到 8，默认 5。回复被掐断后从断开处接着写的轮数上限：断点续写、异常结束续写、结束标记核对、换号后的续写等都算；写到单轮上限后的延长轮不算。每轮是一次新的生成请求，占一次请求额度并计入每账号每分钟上限。0：不发救援轮，也不加结束标记（核对轮发不出），但仍做交出前的重新生成、救不回时保留已写内容并标“没写完”、完成帧之后的误报按正常完成。对应 ANTI_TRUNCATION_MAX_ROUNDS。',
+    '0 到 8，默认 5。回复被掐断后从断开处接着写的轮数上限：断点续写、异常结束续写、结束标记核对、换号后的续写等都算；写到单轮上限后的延长轮不算；写出 1KB 以上新正文的救援轮不占名额（合计每请求最多 16 轮），长回复中途多断几次也能一直接着写。每轮是一次新的生成请求，占一次请求额度并计入每账号每分钟上限。0：不发救援轮，也不加结束标记（核对轮发不出），但仍做交出前的重新生成、救不回时保留已写内容并标“没写完”、完成帧之后的误报按正常完成。对应 ANTI_TRUNCATION_MAX_ROUNDS。',
   'settings.antiTruncationNonstreamFailure': '非流式救不回时',
   'settings.antiTruncationFailurePartial': '交出已写内容（标没写完）',
   'settings.antiTruncationFailureError': '返回错误',
   'settings.antiTruncationNonstreamFailureHelp':
-    '救援轮数用完或不能再续写时怎么结束。交出已写内容（默认）：已写的内容完整返回，结束原因为 length（OpenAI）/ max_tokens，附 provider_finish_reason 写明真实原因。返回错误：丢掉已写内容，响应头还没发出时返回 HTTP 502（new-api 等中转会换渠道重试），本服务内不换号重来。只管全部 full- 请求与 long- 的非流式请求；long- 的流式请求已经边写边发，始终交出已写内容。明确拦截与策略提示帧嫌疑（以及第二次 MALFORMED_RESPONSE）不受这一项影响，始终如实交出已写内容。对应 ANTI_TRUNCATION_NONSTREAM_FAILURE。',
+    '救援轮数用完或不能再续写时怎么结束。交出已写内容（默认）：已写的内容完整返回，结束原因为 length（OpenAI）/ max_tokens，附 provider_finish_reason 写明真实原因。返回错误：丢掉已写内容，响应头还没发出时返回 HTTP 502（new-api 等中转会换渠道重试），本服务内不换号重来。只管全部 full- 请求与 long- 的非流式请求；long- 的流式请求已经边写边发，始终交出已写内容。策略提示帧嫌疑与第二次 MALFORMED_RESPONSE 不受这一项影响，始终交出已写内容；上游拦截续写救不回时与其他原因一样按这一项结束。对应 ANTI_TRUNCATION_NONSTREAM_FAILURE。',
   'settings.fullOutputWrap': 'full- 用工具包裹',
   'settings.fullOutputWrapHelp':
     '开启（默认）时，能包裹的 full- 请求让模型通过内部函数 final 分段交付、写完的那一段标明写完，网关据此判断有没有写完并还原成普通文字，客户端看不到函数调用。只包模型输出：客户端写的用户消息、系统提示与历史原文一字不改，只在系统指令末尾追加一段交付格式说明；降级后的续写轮去掉 final。带函数声明、Google 内置工具（含 -online）、结构化输出、tool_choice=none、历史里有函数调用或以模型轮结尾、官网续写模型的请求不包裹（能加结束标记的改用结束标记）；模型不配合（发一段就停等）时本请求自动降级为结束标记，同一模型连续 3 次发一段就停时暂停包裹 30 分钟。关闭后 full- 一律改用结束标记 [[END]]，缺标记时发一轮核对。对应 FULL_OUTPUT_WRAP。',
@@ -649,7 +655,7 @@ const zhCN = {
   'accounts.filterAll': '全部',
   'accounts.filterProblem': '出问题（403）',
   'accounts.problemHelp':
-    '只汇总返回 403 无权限的账户（如需要验证账号），每个账户写明原因；需要登录、组织已停用、不可用的账户各有单独的状态筛选，即使有 403 记录也不计入这里（重新登录或更新认证文件后 403 记录一并清除，上方 403 列表照常列出其中的普通 403）。403 的每个模型带最近一次的时间与次数，只涉及一个模型的归为“403 单个模型无权限”；需要验证账号只在一个模型上的归为“403 单个模型需要验证”（只暂停那个模型），2 个及以上模型或整户暂停仍生效的归为“403 需要验证账号”；不是账户级、超过 {hours} 小时没有再出现、账户也不在 403 冷却里的 403 记录视为陈旧，不计入（上方 403 列表里灰显，可逐行清除）',
+    '只汇总返回 403 无权限的账户（如需要验证账号），每个账户写明原因；需要登录、组织已停用、不可用的账户各有单独的状态筛选，即使有 403 记录也不计入这里（重新登录或更新认证文件后 403 记录一并清除，上方 403 列表照常列出其中的普通 403）。403 的每个模型带最近一次的时间与次数，只涉及一个模型的归为“403 单个模型无权限”；需要验证账号只在一个模型上的归为“403 单个模型需要验证”（只暂停那个模型），2 个及以上模型或整户暂停仍生效的归为“403 需要验证账号”；不是账户级、超过 {hours} 小时没有再出现、账户也不在 403 冷却里的 403 记录视为陈旧，不计入（上方 403 列表里灰显，可逐行清除）。原文是“订阅不含此模型”、这个号在这个模型上有试用档记录的 403 也不计入（用权益筛选的“试用档”或页头计数查看）',
   'accounts.problemCount': '{count} 个返回 403 的账户',
   'accounts.problemCopyWithReason': '复制邮箱与原因',
   'accounts.problemCopied': '已复制 {count} 个账户',
@@ -812,9 +818,11 @@ const zhCN = {
   'accounts.copiedEmails': '已复制 {count} 个邮箱',
   'accounts.permissionDeniedTitle': '403 无权限账户',
   'accounts.permissionDeniedHint': '（多半未同意 Google 政策，重新获取认证文件后上传即可）',
+  'accounts.permissionDeniedHintPlan':
+    '（多半未同意 Google 政策，重新获取认证文件后上传即可；标“订阅不含此模型”的行除外：那是订阅不含这个模型，重新上传只去掉这一行、不清试用档记录，见标题说明）',
   'accounts.permissionDeniedCount': '{count} 个',
   'accounts.permissionDeniedHelp':
-    '生成请求返回 HTTP 403 PERMISSION_DENIED（The caller does not have permission）的账户，每个模型记下最近一次的时间、次数与请求来源。以下情况清除记录：认证文件更新（上传新的 storage-state.json、浏览器登录或重新导入目录，同时解除它的 403 冷却）；该模型在该通道上成功一次（只清这个模型这个通道）；需要验证账号的账户通过验证（2 个及以上模型要求验证时任一模型成功，只有一个模型时这个模型本身成功）；管理页“验证”通过；启动时对账（账户已不在号池，或登录签名变了）；号池级 403 撤销；每行的“清除”与“清除记录”（只清这张表里列出的账户，不解除单模型 403 冷却）。超过 {hours} 小时没有再出现、账户也不在 403 冷却里的记录灰显为陈旧，多半是很早以前或别人（new-api 渠道测试、下游用户、模型别名、共用账户目录的另一个实例）调用留下的。号池级 403 不计入。需要验证账号（账户级 403：2 个及以上模型时整户暂停调度，只有一个模型时只暂停那个模型，都最长 30 天）的账户不列在这里，见下方“需要验证账号”汇总块与“403 单个模型需要验证”。',
+    '生成请求返回 HTTP 403 PERMISSION_DENIED（The caller does not have permission）的账户，每个模型记下最近一次的时间、次数与请求来源。以下情况清除记录：认证文件更新（上传新的 storage-state.json、浏览器登录或重新导入目录，同时解除它的 403 冷却）；该模型在该通道上成功一次（只清这个模型这个通道）；需要验证账号的账户通过验证（2 个及以上模型要求验证时任一模型成功，只有一个模型时这个模型本身成功）；管理页“验证”通过；启动时对账（账户已不在号池，或登录签名变了）；号池级 403 撤销；每行的“清除”与“清除记录”（只清这张表里列出的账户，不解除单模型 403 冷却）。超过 {hours} 小时没有再出现、账户也不在 403 冷却里的记录灰显为陈旧，多半是很早以前或别人（new-api 渠道测试、下游用户、模型别名、共用账户目录的另一个实例）调用留下的。号池级 403 不计入。需要验证账号（账户级 403：2 个及以上模型时整户暂停调度，只有一个模型时只暂停那个模型，都最长 30 天）的账户不列在这里，见下方“需要验证账号”汇总块与“403 单个模型需要验证”。原文是“Your Google AI subscription does not include access to this model.”的条目标“订阅不含此模型”（试用档等，订阅不含这个模型，不是没同意政策）：有试用档记录的这类条目不按 {hours} 小时判断陈旧，也不计入“出问题（403）”；每行的“清除”与“清除记录”会连同对应的试用档记录一起清除，被挡的模型重新派给它；重新上传认证文件只清这一行的 403 登记、不清试用档记录，账户仍不派这些模型，要恢复派发请用“清除试用档记录”（会连同这些登记一起删）。',
   'accounts.permissionDeniedEmail': '邮箱',
   'accounts.permissionDeniedModels': '模型 · 通道',
   'accounts.permissionDeniedLast': '最近一次',
@@ -826,6 +834,8 @@ const zhCN = {
     '清除列表中 {count} 个账户的 403 记录？不解除单模型 403 冷却与多模型 403 自动暂停；账户再次返回 403 时会重新列出。',
   'accounts.permissionDeniedClearKeepVerify':
     '不含需要验证账号的 {count} 个账户（整户与单个模型）：它们的 403 记录与暂停不动（见“需要验证账号”汇总块与“403 单个模型需要验证”）。',
+  'accounts.permissionDeniedClearPlan':
+    '其中 {count} 个账户有“订阅不含此模型”的条目，会连同对应的试用档记录一起清除，被挡的模型会重新派给它们（仍不含时再被拒一次即重新记住）；只想看清列表时不要清这些。',
   'accounts.permissionDeniedClearPartial':
     '已清除 {cleared} 个账户的 403 记录、解除 {lifted} 个账户的整户暂停后出错：{error}',
   'accounts.permissionDeniedCleared': '已清除 {count} 个账户的记录',
@@ -840,9 +850,21 @@ const zhCN = {
     '删除列表中 403 记录不陈旧的 {count} 个账户及其认证文件（账户目录会被移除）？另有 {stale} 个账户的 403 记录全部陈旧（灰显，多半没有问题），不删除，可以按行清除。删除后不能恢复，要重新上传认证文件才能再用；正在处理请求的账户会等它空闲后删除。账号资料与家庭组不受影响。',
   'accounts.permissionDeniedDeleteStaleHelp':
     '403 记录全部陈旧的账户（灰显，多半没有问题）不删除。',
+  'accounts.permissionDeniedDeletePlanHelp':
+    '只有“订阅不含此模型”的账户（试用档，其余模型照常能用）不删除。',
+  'accounts.permissionDeniedDeleteConfirmKept':
+    '删除列表中的 {count} 个账户及其认证文件（账户目录会被移除）？删除后不能恢复，要重新上传认证文件才能再用；正在处理请求的账户会等它空闲后删除。账号资料与家庭组不受影响。',
+  'accounts.permissionDeniedDeletePlanKept':
+    '另有 {count} 个账户的 403 只是“订阅不含此模型”（试用档，其余模型照常能用），不删除；确认已升级为付费时可以按行清除试用档记录。',
   'accounts.permissionDeniedDeleteStaleKept': '；{count} 个 403 记录全部陈旧的账户没有删除',
+  'accounts.permissionDeniedDeletePlanKeptSuffix':
+    '；{count} 个只有“订阅不含此模型” 403 的账户（试用档）没有删除',
   'accounts.permissionDeniedDeleteAllStale':
     '列表里 {count} 个账户的 403 记录全部陈旧（多半没有问题），一键删除不删除它们；可以按行清除记录，确实要删除时到账户列表里逐个删除',
+  'accounts.permissionDeniedDeleteAllPlan':
+    '列表里 {count} 个账户的 403 只是“订阅不含此模型”（试用档，其余模型照常能用），一键删除不删除它们；确认已升级为付费时可以按行清除试用档记录',
+  'accounts.permissionDeniedDeleteStaleAndPlan':
+    '列表里 {stale} 个账户的 403 记录全部陈旧（多半没有问题），{plan} 个账户的 403 只是“订阅不含此模型”（试用档，其余模型照常能用），一键删除都不删除它们；可以按行清除记录，确实要删除时到账户列表里逐个删除',
   'accounts.permissionDeniedDeleteResult':
     '已删除 {deleted} 个，不存在 {missing} 个，失败 {failed} 个',
   'accounts.permissionDeniedDeleteFailures': '；失败：{list}',
@@ -864,7 +886,8 @@ const zhCN = {
   'accounts.permissionDeniedStaleHelp':
     '超过 {hours} 小时没有再出现、账户也不在 403 冷却里，多半是很早以前或别人调用留下的，可以清除；不计入“出问题（403）”',
   'accounts.permissionDeniedClearRow': '清除',
-  'accounts.permissionDeniedClearRowHelp': '只清除这个账户的 403 记录，不解除单模型 403 冷却',
+  'accounts.permissionDeniedClearRowHelp':
+    '清除这个账户的 403 记录（“订阅不含此模型”的条目连同对应的试用档记录一起清除，被挡的模型重新派给它），不解除单模型 403 冷却',
   'accounts.permissionDeniedRowCleared': '已清除 {label} 的 403 记录',
   'accounts.permissionDeniedRowMissing': '{label} 的 403 记录已经不在（可能刚被清除）',
   'accounts.verifyRequiredTitle': '需要验证账号 {count} 个：',
@@ -883,6 +906,8 @@ const zhCN = {
   'accounts.verifyRequiredLift': '清除记录并解除暂停',
   'accounts.verifyRequiredLiftConfirm':
     '清除这 {count} 个需要验证账号的账户的 403 记录并解除整户暂停？它们重新参与调度；没在官网验证的账户下一次请求会再返回 403 并重新暂停（那次请求换号重试）。单模型 403 冷却不变。',
+  'accounts.verifyRequiredLiftPlan':
+    '其中 {count} 个账户另有“订阅不含此模型”的条目，会连同对应的试用档记录一起清除，被挡的模型会重新派给它们（仍不含时再被拒一次即重新记住）。',
   'accounts.verifyRequiredLifted':
     '已清除 {cleared} 个账户的 403 记录，解除 {lifted} 个账户需要验证账号的整户暂停',
   'accounts.verifyModelTitle': '403 单个模型需要验证 {count} 个：',
@@ -903,7 +928,7 @@ const zhCN = {
   'accounts.verifyModelVerifyHelp':
     '用隔离浏览器检查这个账户的登录是否有效：有效即清除它的 403 记录并解除该模型的暂停（不检查是否已在官网验证）；没在官网验证的话，下一次请求这个模型时会再返回 403 并重新暂停',
   'accounts.verifyModelClearRowHelp':
-    '清除这个账户的 403 记录并解除该模型的暂停；没在官网验证的话，下一次请求这个模型时会再返回 403 并重新暂停',
+    '清除这个账户的 403 记录并解除该模型的暂停；没在官网验证的话，下一次请求这个模型时会再返回 403 并重新暂停。它“订阅不含此模型”的条目连同对应的试用档记录一起清除，被挡的模型重新派给它',
   'accounts.verifyModelRowCleared': '已清除 {label} 的 403 记录',
   'accounts.orgDisabledTitle': '组织停用或受限、用不了 AI Studio 的账户',
   'accounts.orgDisabledHint':
@@ -1002,6 +1027,15 @@ const zhCN = {
     '官网只对付费 API key 开放这个模型，本服务以账户登录使用，调用不了；不列入公开 API 的模型列表',
   'models.noMethods': '不能经 API 调用',
   'models.noMethodsHelp': '上游没有为这个模型提供可调用的方法；不列入公开 API 的模型列表',
+  'models.planLimited': '试用档实测不可用（{count} 个号）',
+  'models.planLimitedHelp':
+    '这些 Pro、Ultra 账号调这个模型时 Google 返回“订阅不含此模型”（试用、捆绑等渠道的会员），选号时不再派给它们；账户页的权益筛选“试用档”可以看到是哪些号',
+  'models.planLimitedHelpOff':
+    '这些 Pro、Ultra 账号调这个模型时 Google 返回过“订阅不含此模型”（试用、捆绑等渠道的会员），记录照记；TRIAL_PLAN_MODE=off，照常派给它们',
+  'models.planServing': '可接 {serving} / 试用档不派 {blocked}',
+  'models.planServingHelp':
+    '可接：启用账户里能接这个模型普通生成请求的个数（不看忙碌与冷却）；试用档不派：只因试用档记录接不了的 Pro、Ultra 账户数（Free、Plus 自己的记录只挡它自己，不计入）',
+  'models.planInactive': '未生效（TRIAL_PLAN_MODE=off）：记录照记，选号不挡',
   'logs.compact': '精简',
   'logs.compactHint': '隐藏 Worker 启动等过程日志，并把一分钟内连续出现的同类信息合并为一行',
   'logs.extraFilter': '只看补充池',
@@ -1278,6 +1312,59 @@ const zhCN = {
   'accounts.tierFilterUnknown': '权益：未读取',
   'accounts.tierUnknown': '未读取',
   'accounts.tierUnknownHelp': '尚未从官网读取权益，暂按 Free 计入普通号池',
+  'accounts.planClassPaid': '付费（已实测）',
+  'accounts.planClassTrial': '试用档',
+  'accounts.planClassUnconfirmed': '未确认',
+  'accounts.tierFilterPlan': '权益：{tier} · {plan}',
+  'accounts.tierFilterPlanHelp':
+    'Pro、Ultra 各分三类：试用档为在同权益的渠道受限模型（同权益至少 3 个号被拒、又有号能用的模型）上被 Google 以“订阅不含此模型”拒过、已记住的号；付费（已实测）为在这样的模型上成功过、现在没有记录的号；未确认为其余的（多半还没调过这些模型）。权益筛选、页头计数与权益列的“试用档”标签按同一份分类计数',
+  'accounts.planTrialTag': '试用档',
+  'accounts.planTrialHelp':
+    '试用档：试用、捆绑、免费学生等渠道的会员（官网用量页标 PRO TRIAL）。Google 对下面这些模型返回“订阅不含此模型”，选号时不再派给它，能用的模型照常接',
+  'accounts.planInactive': '未生效（TRIAL_PLAN_MODE=off）：记录照记，选号不挡',
+  'accounts.planInactiveShort': '未生效',
+  'accounts.planEvidenceDenied':
+    '怎么认出来的：在 {model}{channel} 上被拒（{time}，共 {count} 次）',
+  'accounts.planEvidenceSucceeded':
+    '付费（已实测）：在 {model}{channel} 上 {time} 成功过，现在没有试用档记录',
+  'accounts.planBlocked': '不派：{models}',
+  'accounts.planBlockedShort': '{model} 暂挡到 {time}',
+  'accounts.planBlockedRecheck': '{model}（待复查）',
+  'accounts.planRecheckAt': '自动复查：{date} 起，等账号下一次日常目录同步放行一个请求',
+  'accounts.planRecheckPending': '已到复查日：下一个请求放行一次复查，再被拒续期、成功即清除',
+  'accounts.planRecheckNever': '不自动复查（TRIAL_PLAN_RECHECK_DAYS=0）',
+  'accounts.planClearAdvice': '确认已升级为付费时，可在操作里点“清除试用档记录”',
+  'accounts.planTrialCountPro': 'Pro 试用档 {count}',
+  'accounts.planTrialCountUltra': 'Ultra 试用档 {count}',
+  'accounts.planTrialCountHelp':
+    '试用档账户数（与权益筛选、权益列的“试用档”标签同一份分类）：这些号调渠道受限的模型会被 Google 以“订阅不含此模型”拒绝，选号时不再派这些模型，能用的模型照常接。点击筛选',
+  'accounts.planDeniedTag': '订阅不含此模型',
+  'accounts.planDeniedTagHelp':
+    'Google 返回“Your Google AI subscription does not include access to this model.”：这个号的订阅不含这个模型（试用档等），已按“号 × 模型 × 通道”记住、不再派它；有试用档记录的这类 403 不计入“出问题（403）”，也不按 {hours} 小时判断陈旧。确认已升级为付费时可逐行清除试用档记录',
+  'accounts.planClear': '清除试用档记录',
+  'accounts.planClearHelp':
+    '清除这个账户的试用档记录（连同对应的 403 登记）：被挡的模型重新派给它，仍不含时再被拒一次即重新记住',
+  'accounts.planCleared': '已清除 {label} 的试用档记录（{records} 格）',
+  'accounts.planClearMissing': '{label} 没有试用档记录',
+  'accounts.planClearSelected': '清除试用档记录（{count}）',
+  'accounts.planClearConfirm':
+    '清除 {count} 个账户的试用档记录（连同对应的 403 登记）？被挡的模型会重新派给它们，仍不含的每格再被拒一次即重新记住。',
+  'accounts.planClearedBulk': '已清除 {accounts} 个账户的试用档记录（{records} 格）',
+  'accounts.planClearPartial':
+    '已清除 {accounts} 个账户的试用档记录（{records} 格），其余失败：{error}',
+  'accounts.planRecordTag': '试用档记录',
+  'accounts.planRecordHelp':
+    '有“订阅不含此模型”的记录：Google 对下面这些模型返回过这句 403，已按“号 × 模型 × 通道”记住。这个号不算试用档（只是没把握的 1 小时暂挡、模型不是同权益的渠道受限模型，或权益不是 Pro、Ultra），其余模型照常接',
+  'accounts.planRecordHelpOff':
+    '有“订阅不含此模型”的记录：Google 对下面这些模型返回过这句 403，记录照记；TRIAL_PLAN_MODE=off，照常派。这个号不算试用档（只是没把握的 1 小时暂挡、模型不是同权益的渠道受限模型，或权益不是 Pro、Ultra）',
+  'accounts.planTrialHelpOff':
+    '试用档：试用、捆绑、免费学生等渠道的会员（官网用量页标 PRO TRIAL）。Google 对下面这些模型返回过“订阅不含此模型”，记录照记；TRIAL_PLAN_MODE=off，照常派',
+  'accounts.planRecorded': '有记录：{models}',
+  'accounts.planReleased': '暂挡已到期、照常派：{models}（成功即清除，再被拒按规则续挡）',
+  'accounts.planDeniedTagHelpOff':
+    'Google 返回“Your Google AI subscription does not include access to this model.”：这个号的订阅不含这个模型（试用档等），已按“号 × 模型 × 通道”记住；TRIAL_PLAN_MODE=off，照常派。有试用档记录的这类 403 不计入“出问题（403）”，也不按 {hours} 小时判断陈旧。确认已升级为付费时可逐行清除试用档记录',
+  'accounts.planTrialCountHelpOff':
+    '试用档账户数（与权益筛选、权益列的“试用档”标签同一份分类）：这些号调渠道受限的模型被 Google 以“订阅不含此模型”拒过；TRIAL_PLAN_MODE=off，照常派。点击筛选',
   'settings.helpExpand': '展开说明',
   'settings.helpCollapse': '收起说明',
   'settings.liveHint':
@@ -1320,6 +1407,8 @@ const zhCN = {
   'settings.invalidOverloadPause': '模型过载刹车暂停应为 0（不刹车）或 5s 到 5m 的时长，例如 15s',
   'settings.invalidQuotaProbeLimit': '额度试探并发数应为 0（关闭）到 4 的整数',
   'settings.invalidTierRuleModels': '{field}不能写 long- 或 full- 开头的名称，请写基础模型 ID',
+  'settings.invalidTrialPlanMode': '试用档处理方式应为 learn 或 off',
+  'settings.invalidTrialPlanRecheckDays': '试用档复查天数应为 0（不复查）到 90 的整数',
   'settings.invalidUltraPrimaryQueueWait':
     'Ultra 主用模型排队上限应为 0（不排队）或不超过请求超时的时长，例如 10s',
   'settings.invalidListen': '监听地址格式应为 主机:端口',
@@ -2180,6 +2269,7 @@ const zhCN = {
   'family.dissolve': '解散',
   'family.dissolveConfirm':
     '解散家庭组 {group}（{count} 人）？邮箱都变成非家庭组，账户与账号资料不受影响。解散前会自动存一份快照。',
+  'family.dissolveConfirmExpiry': '这个组带有到期日 {date}，会一起删除。',
   'family.dissolvedNotice': '已解散家庭组',
   'family.setPrimary': '设为主邮箱',
   'family.primarySet': '已把 {email} 设为主邮箱',
@@ -2199,13 +2289,15 @@ const zhCN = {
   'family.createdNotice': '已新建家庭组',
   'family.savedUnchanged': '家庭组没有变化',
   'family.createExisting': '主邮箱已在家庭组 {group} 里：保存会更新这个已有家庭组，不会新建。',
-  'family.createExistingMeta': '填写的名称与颜色不会采用（沿用原组的），要改请保存后在卡片里编辑。',
+  'family.createExistingMeta':
+    '填写的名称、颜色与到期日不会采用（沿用原组的），要改请保存后在卡片里编辑。',
   'family.updatedExistingNotice': '已更新已有家庭组 {group}',
   'family.existingUnchangedNotice': '已有家庭组 {group} 没有变化',
-  'family.metaIgnoredSuffix': '（名称与颜色未采用）',
+  'family.metaIgnoredSuffix': '（名称、颜色与到期日未采用）',
   'family.conflictRefreshed': '家庭组在预览之后被修改过，请重新核对',
   'family.renamed': '改名',
   'family.recolored': '改色',
+  'family.expiryChanged': '改到期日',
   'family.importLabel': '粘贴家庭组名单',
   'family.importPlaceholder':
     'main@example.com\nm1@example.com\nm2@example.com\n\nx@example.com, y@example.com',
@@ -2269,6 +2361,7 @@ const zhCN = {
   'family.warn.primary_in_members': '主邮箱又写在成员里，已去掉',
   'family.warn.maybe_missing_blank': '{count} 人正好是 {groups} 个完整家庭组的人数，可能少了空行',
   'family.warn.name_ignored': '已有家庭组的名称不按 # 行修改，请在卡片里改',
+  'family.warn.expiry_ignored': '已有家庭组的到期日不按新建修改，请在卡片里改',
   'family.warn.comment_split':
     '第 {line} 行被 # 注释掉的内容把这里分成了两块；要临时去掉一个成员请删掉这一行',
   'family.batch.primary_repeated':
@@ -2276,6 +2369,7 @@ const zhCN = {
   'family.batch.email_in_blocks': '{email} 同时出现在第 {blocks} 块：后一块会把它移过去',
   'family.moved': '{email} 从 {group} 移入',
   'family.dissolved': '{group} 的成员都被移走了，将解散',
+  'family.dissolvedExpiry': '（这个组带有到期日 {date}，会一起删除）',
   'accounts.familyFilter': '家庭组筛选',
   'accounts.familyFilterAll': '家庭组：全部',
   'accounts.familyGrouped': '按家庭组显示',
@@ -2294,6 +2388,105 @@ const zhCN = {
   'accounts.familyNoneHead': '非家庭组账户 {count}',
   'accounts.familyViewProfiles': '在资料页查看',
   'accounts.familyMatched': '因家庭组 {group} 匹配',
+  // 家庭组按权益分类（familyTier.ts）
+  'family.tierUnknown': '未知',
+  'family.tierPick': '按权益（组数）',
+  'family.tierOnly': '仅 {tier} 家庭组',
+  'family.tierOnlyUnknown': '仅权益未知的家庭组',
+  'family.tierChipHelp': '{groups} 组 · {rows} 个账户',
+  'family.tierChipEmpty': '其中 {count} 组没有账户在列表里，请到资料页的家庭组卡片看',
+  'family.tierStale': '权益可能过时',
+  'family.suspectDrop': '疑似刚掉档',
+  'family.suspectDropShort': '疑似掉档',
+  'family.suspectDropHelp':
+    '疑似刚掉档：主邮箱已是 {tier}，多数成员还是 {members}。多半是主号刚掉档、成员还没刷新（各号刷新最多差 1 天左右），成员也刷新后提示自动消失。',
+  'family.tierHelpPrimary': '家庭组权益按主邮箱：{tier}（会员是主邮箱买的，成员共享）。',
+  'family.tierHelpStale': '家庭组权益按主邮箱，用的是它最后一次读到的值：{tier}，权益可能过时。',
+  'family.tierHelpPrimaryMissing':
+    '主邮箱不在账户列表里：家庭组只按主邮箱定档，所以写“未知”（不按成员推断，也不按 Free 算）。',
+  'family.tierHelpPrimaryUnread': '主邮箱还没读到权益：写“未知”（不按成员推断，也不按 Free 算）。',
+  'family.tierHelpPrimaryStale':
+    '主邮箱已停用（或需要登录、不可用、组织停用、代理暂停），权益可能不是最新的。',
+  'family.tierHelpDiffer': '与整组不同：{list}。',
+  'family.tierHelpStaleMark': '（过时）',
+  'family.tierHelpNotRead': '{count} 个邮箱没读到权益。',
+  'family.basisPrimary': '按主邮箱',
+  'family.tooltipTier': ' · 家庭组权益：{tier}（{notes}）',
+  'family.tooltipTierUnknown': ' · 家庭组权益：未知',
+  'family.tooltipExpiry': ' · 到期 {date}，{days}',
+  // 家庭组到期日（手填）与续费提醒
+  'family.expiryToday': '今天到期',
+  'family.expiryDaysLeft': '剩 {count} 天',
+  'family.expiryDaysAgo': '已过 {count} 天',
+  'family.expiryBadge': '到期 {date} · {days}',
+  'family.expiryUnset': '未填到期日',
+  'family.expiryUnsetHelp':
+    '付费组还没填到期日：填了以后快到期、过了到期日或掉档时会提醒。点“已续费”或在编辑里填。',
+  'family.expiryHelpOk': '到期日 {date}（需要续费或扣款的那一天）。',
+  'family.expiryHelpSoon': '{date} 到期，已在 7 天内：续费后点“已续费”顺延。',
+  'family.expiryHelpStale': '主邮箱的权益可能过时。',
+  'family.expiryHelpPrimaryMissing': '主邮箱不在账户列表里，过了到期日将无法确认是否续上。',
+  'family.expiryHelpPrimaryUnread': '主邮箱还没读到权益，过了到期日将无法确认是否续上。',
+  'family.expiryExpiredPaid': '已过到期日 {date} · 仍是 {tier}',
+  'family.expiryHelpExpiredPaid':
+    '已过到期日 {date}，仍是 {tier}：可能已自动续费，也可能在扣款宽限期，请核对并更新日期（点“已续费”）。',
+  'family.expiryExpiredUnsure': '已过到期日 {date} · 无法确认',
+  'family.expiryHelpExpiredUnsure':
+    '已过到期日 {date}，权益可能过时（或读不到），无法确认是否续上，请核对。',
+  'family.expiryExpiredDropped': '已到期并已掉档 · {date}',
+  'family.expiryHelpExpiredDropped':
+    '已过到期日 {date}，主邮箱已是 Free：已到期并已掉档。续上后点“已续费”；不续了就点“不再续费”。',
+  'family.expiryDroppedEarly': '未到期但已是 Free · {date}',
+  'family.expiryHelpDroppedEarly':
+    '还没到 {date}，主邮箱已是 Free：可能扣款失败或被取消；不续了就点“不再续费”。',
+  'family.expiresOn': '到期日',
+  'family.expiresOnHelp':
+    '填需要续费或扣款的那一天：自动续费填下次扣款日，手动续费填会员最后一天。只精确到天，按这台电脑的日期提前 7 天提醒。',
+  'family.expiresOnClear': '清除',
+  'family.expiresOnIncomplete': '日期没填完整：请填完整，或点“清除”。',
+  'family.expiresOnFree': '这一组现在是 Free，填了以后会一直显示红色“未到期但已掉档”。',
+  'family.expiresOnPrimaryChanged': '换了主邮箱，到期日沿用原来的，请核对。',
+  'family.expiryNotSaved': '服务端没有保存到期日，可能是旧版本：请先把服务升级到新版再填。',
+  'family.renew': '已续费…',
+  'family.renewTitle': '已续费：选新的到期日',
+  'family.renewCurrent': '原到期日：{date}',
+  'family.renewNoDate': '还没填到期日',
+  'family.renewFromDate1': '原日期 +1 个月 → {date}',
+  'family.renewFromDate12': '原日期 +1 年 → {date}',
+  'family.renewFromToday1': '从今天起 +1 个月 → {date}',
+  'family.renewFromToday12': '从今天起 +1 年 → {date}',
+  'family.renewHint':
+    '点一下就保存。断了一阵再重新订阅的，扣款日一般从重新订阅那天算，以 Google 实际为准；目标月没有这一天时取当月最后一天。',
+  'family.renewPick': '自己选日期…',
+  'family.renewDone': '到期日已改为 {date}',
+  'family.renewConflict': '家庭组刚在别处改过，日期已刷新为 {date}，请再选一次',
+  'family.renewConflictNone': '家庭组刚在别处改过，现在没有到期日，请再选一次',
+  'family.stopRenew': '不再续费',
+  'family.stopRenewConfirm':
+    '不再续费 {group}？会清掉到期日 {date}，相关提醒（包括掉档的红色提醒）随之消失。',
+  'family.stopRenewDone': '已清掉到期日',
+  'family.filterAttention': '要处理',
+  'family.filterUnset': '付费未填日期',
+  'family.sortLabel': '家庭组排序',
+  'family.sortSeq': '按创建顺序',
+  'family.sortExpiry': '按到期日',
+  'family.expiryPick': '按到期（组数）',
+  'family.onlyAttention': '仅要处理的家庭组',
+  'family.onlyUnset': '仅付费未填到期日的家庭组',
+  'family.attentionHelp':
+    '要处理 = 红 + 黄：红为用新鲜数据确认已掉档，黄为要核对（快到期、过了到期日、疑似刚掉档）',
+  'family.unsetHelp': 'Ultra、Pro、Plus 的组还没填到期日',
+  'family.bannerTitle': '家庭组：{detail}',
+  'family.bannerRed': '{count} 组已掉档',
+  'family.bannerYellow': '{count} 组要核对',
+  'family.bannerOpen': '去查看',
+  'family.bannerDismiss': '今天不再提示',
+  'family.bannerServiceStopped': '生成服务未运行，权益不会刷新。',
+  'family.bannerHelp':
+    '红 = 用新鲜数据确认已掉档（不能关）；黄 = 要核对（快到期、过了到期日、疑似刚掉档）。“今天不再提示”只记在这台浏览器，第二天或要处理的组有变化时重新出现。',
+  'family.navAttention': '{count} 组家庭组要处理',
+  'accounts.familyAttention': '家庭组：{count} 组要处理',
+  'accounts.familyAttentionHelp': '筛出要处理的家庭组（红 + 黄），按到期日排列',
   'accounts.vaultFilter': '资料筛选',
   'accounts.vaultFilterAll': '资料：全部',
   'accounts.vaultFilterHas': '有资料',
@@ -2487,9 +2680,9 @@ const en: Record<TranslationKey, string> = {
   'logs.truncFailed': 'Not recovered, returned an error ({causes})',
   'logs.truncFailedHelp':
     'Anti-truncation could not finish the reply: ANTI_TRUNCATION_NONSTREAM_FAILURE=error discarded the text written so far and returned an error (no account switch or retry inside the service) | record={value}',
-  'logs.truncBlocked': 'Rescue round blocked ({causes})',
+  'logs.truncBlocked': 'Rescue round finish reason unreadable ({causes})',
   'logs.truncBlockedHelp':
-    'The continuation round was explicitly blocked upstream: the block reason was returned as is and the text written so far kept, with no further continuation, regeneration or account switch | record={value}',
+    'The finish reason of the continuation round could not be read (possibly a block reason this service does not know, or a protocol change): it was returned as is and the text written so far kept, with no further continuation, regeneration or account switch. Explicit upstream block reasons are continued as usual and do not get this tag | record={value}',
   'logs.truncRecoveryRaw': 'Anti-truncation: {value}',
   'logs.truncSwitches': 'Switched account {count} time(s)',
   'logs.truncSwitchesHelp':
@@ -2709,6 +2902,12 @@ const en: Record<TranslationKey, string> = {
     "Account model catalogs do not always mark which models are paid-only or Ultra-only, so these two lists add that layer. They only narrow, never widen (a model the catalog itself restricts stays restricted), use the account's real tier, and treat accounts whose tier has not been read yet as Free until it is read. Write the base model ID (for example gemini-4-carbon, without suffixes such as -high or -nothinking and without the long- or full- prefix); it covers every suffixed name and catalog alias, case-insensitively. A model no account in the pool can use disappears from the model list and requests for it return 404 model not available. Remove a model here once Google opens it up: a highlighted hint appears under the matching list when the catalogs mark an excluded tier as allowed; when the catalogs merely do not restrict it, a plain note there lists the accounts the rule keeps off it, which is no reason to remove it. Changes apply immediately and do not affect requests in progress.",
   'settings.tierRuleHintMarked':
     '{tier} account catalogs ({count}) mark {model} as available. Once you confirm {tier} accounts can use it, remove it here.',
+  'settings.trialPlanMode': 'Trial plan handling',
+  'settings.trialPlanModeLearn': 'learn: skip what was refused (default)',
+  'settings.trialPlanModeOff': 'off: do not skip',
+  'settings.trialPlanRecheckDays': 'Trial plan recheck days',
+  'settings.trialPlanHelp':
+    'Pro / Ultra members from trial, bundle, free student and similar channels (PRO TRIAL on the AI Studio usage page) get a 403 "Your Google AI subscription does not include access to this model." for gemini-4-neon and similar models. learn: remember it per account, model and channel and stop sending that cell, while the models the account can use keep working; an account that succeeded on the model before is first held for 1 hour only and held for the full recheck period once it is refused again at least 30 minutes later; existing 403 records are recognized on upgrade. off: do not skip; this 403 goes through the usual 30 minutes, 6 hours, next-midnight cool-down ladder (records are still kept and apply again when you switch back to learn). After the recheck days pass, one request is let through to recheck at the account\'s next daily catalog sync; 0 means never recheck. This is separate from the tier rules above: tier rules go by subscription tier, the trial plan goes by measured refusals. Changes apply immediately and do not affect requests in progress.',
   'settings.tierRuleHintUnmarked':
     '{model}: {tiers} account catalogs do not restrict it by tier, so only this rule keeps those accounts off it. An unmarked catalog does not mean they can use it, so this is no reason to remove it.',
   'settings.tierRuleHintTier': '{tier} ({count})',
@@ -2853,18 +3052,18 @@ const en: Record<TranslationKey, string> = {
     'Default total limit for continuation must be an integer from 0 to 1048576',
   'settings.antiTruncation': 'Anti-truncation (long- / full-)',
   'settings.antiTruncationHelp':
-    'Only affects requests whose model name starts with long- or full-; other requests are unchanged. long- is streaming anti-truncation: text is sent as it is written, so there is no long wait. full- is non-streaming anti-truncation: the whole reply is held back and delivered at once when finished (longer wait; streaming clients only get heartbeats meanwhile). The prefixes can be combined (long-full-). Only unfinished output is rescued (stream breaks, upstream silence, abnormal endings, replies that look finished but are not); when it cannot be rescued, the text written so far is returned and marked unfinished (finish reason length, with provider_finish_reason). When the upstream gives an explicit block reason (safety, recitation, prohibited content and so on) the block is returned as is, with no continuation, regeneration or account switch. Rescue rounds and account switches send further requests and use account quota. Clients such as SillyTavern do not show the finish reason, so the unfinished mark is only visible on the request card in the logs. Applies immediately after saving, without a restart, to new requests only.',
+    'Only affects requests whose model name starts with long- or full-; other requests are unchanged. long- is streaming anti-truncation: text is sent as it is written, so there is no long wait. full- is non-streaming anti-truncation: the whole reply is held back and delivered at once when finished (longer wait; streaming clients only get heartbeats meanwhile). The prefixes can be combined (long-full-). Every kind of truncation is rescued, upstream blocks included: stream breaks, upstream silence, abnormal endings, replies that look finished but are not, and output cut off by an upstream block (safety, recitation, prohibited content and so on, also when a continuation request itself is blocked), stopping when the same block reason comes twice in a row; when it cannot be rescued, the text written so far is returned and marked unfinished (finish reason length, with provider_finish_reason). A block before any output leaves nothing to continue and is returned as is. Rescue rounds and account switches send further requests and use account quota. Clients such as SillyTavern do not show the finish reason, so the unfinished mark is only visible on the request card in the logs. Applies immediately after saving, without a restart, to new requests only.',
   'settings.antiTruncationEnabled': 'Enable anti-truncation',
   'settings.antiTruncationEnabledHelp':
     'When off, long- goes back to the original automatic continuation: it only continues when the per-round limit is reached, stream breaks and abnormal endings are not rescued, and no end marker or account switch is used; full- has its prefix removed and is handled as a normal request. This differs from setting the rescue rounds to 0: with 0 the regeneration before delivery (empty reply, thinking only) still happens, unrescued replies still keep the text written so far and are marked unfinished, and a trailing error after the finish frame is still treated as a normal finish; only rescue rounds and the end marker are dropped. Same as ANTI_TRUNCATION_ENABLED.',
   'settings.antiTruncationMaxRounds': 'Rescue rounds per request',
   'settings.antiTruncationMaxRoundsHelp':
-    '0 to 8, default 5. The most rounds used to continue a cut-off reply from where it stopped: resuming after a break, continuing after an abnormal ending, end-marker checks and continuing after an account switch all count; extension rounds after reaching the per-round limit do not. Each round is a new generation request that uses one request of quota and counts toward the per-account per-minute limit. 0: no rescue rounds and no end marker (the check round could not be sent), but regeneration before delivery, keeping the text written so far and marking it unfinished, and treating a trailing error after the finish frame as a normal finish still apply. Same as ANTI_TRUNCATION_MAX_ROUNDS.',
+    '0 to 8, default 5. The most rounds used to continue a cut-off reply from where it stopped: resuming after a break, continuing after an abnormal ending, end-marker checks and continuing after an account switch all count; extension rounds after reaching the per-round limit do not; a rescue round that writes more than 1 KB of new text gives its slot back (up to 16 rounds per request in total), so a long reply that breaks several times keeps going. Each round is a new generation request that uses one request of quota and counts toward the per-account per-minute limit. 0: no rescue rounds and no end marker (the check round could not be sent), but regeneration before delivery, keeping the text written so far and marking it unfinished, and treating a trailing error after the finish frame as a normal finish still apply. Same as ANTI_TRUNCATION_MAX_ROUNDS.',
   'settings.antiTruncationNonstreamFailure': 'When a non-streaming reply cannot be rescued',
   'settings.antiTruncationFailurePartial': 'Return what was written (marked unfinished)',
   'settings.antiTruncationFailureError': 'Return an error',
   'settings.antiTruncationNonstreamFailureHelp':
-    'How to end when the rescue rounds are used up or the reply cannot be continued. Return what was written (default): the text written so far is returned in full with finish reason length (OpenAI) / max_tokens and provider_finish_reason giving the real cause. Return an error: the text written so far is discarded and HTTP 502 is returned while the headers have not been sent (relays such as new-api retry on another channel); the service itself does not switch accounts or start over. Applies to all full- requests and non-streaming long- requests; streaming long- requests have already sent their text and always return what was written. Explicit blocks and suspected policy frames (and a second MALFORMED_RESPONSE) are not affected and always return what was written. Same as ANTI_TRUNCATION_NONSTREAM_FAILURE.',
+    'How to end when the rescue rounds are used up or the reply cannot be continued. Return what was written (default): the text written so far is returned in full with finish reason length (OpenAI) / max_tokens and provider_finish_reason giving the real cause. Return an error: the text written so far is discarded and HTTP 502 is returned while the headers have not been sent (relays such as new-api retry on another channel); the service itself does not switch accounts or start over. Applies to all full- requests and non-streaming long- requests; streaming long- requests have already sent their text and always return what was written. Suspected policy frames and a second MALFORMED_RESPONSE are not affected and always return what was written; a reply cut off by an upstream block that cannot be rescued ends according to this setting like any other cause. Same as ANTI_TRUNCATION_NONSTREAM_FAILURE.',
   'settings.fullOutputWrap': 'Tool wrapping for full-',
   'settings.fullOutputWrapHelp':
     "When on (default), full- requests that can be wrapped have the model deliver the reply in chunks through the internal function final and mark the chunk that finishes the reply; the gateway uses this to tell whether the reply is finished and turns it back into plain text, so the client never sees the function call. Only the model output is wrapped: the client's user messages, system prompt and history are left as written, and only a delivery-format note is appended to the system instruction; after a fallback, continuation rounds drop final. Requests with function declarations, Google built-in tools (including -online), structured output, tool_choice=none, function calls in the history or a trailing model turn, and models with official continuation are not wrapped (they use the end marker where it applies). When the model does not cooperate (for example stops after one chunk) the request falls back to the end marker, and a model that stops after one chunk 3 times in a row is not wrapped for 30 minutes. When off, full- always uses the end marker [[END]] with one check round when it is missing. Same as FULL_OUTPUT_WRAP.",
@@ -2992,7 +3191,7 @@ const en: Record<TranslationKey, string> = {
   'accounts.filterAll': 'All',
   'accounts.filterProblem': 'Problems (403)',
   'accounts.problemHelp':
-    'Only accounts with 403 permission denied (such as account verification required), each with its reason; accounts that need sign-in, have AI Studio disabled by their organization or are unavailable have their own state filters and are not counted here even with 403 records (signing in again or updating the auth file clears those records; the 403 list above still shows their ordinary 403s). Each 403 model shows the time and count of its latest 403, and an account with a 403 on only one model is grouped as "403 permission denied (single model)"; account verification required on one model only is grouped as "403 verification required on one model" (only that model is paused), and on 2 or more models, or with the whole-account pause still in effect, as "403 verification required". A 403 record that is not account-level, has not been seen for more than {hours} hours and whose account is not in a 403 cooldown counts as stale and is left out (it stays greyed out in the 403 list above and can be cleared per row)',
+    'Only accounts with 403 permission denied (such as account verification required), each with its reason; accounts that need sign-in, have AI Studio disabled by their organization or are unavailable have their own state filters and are not counted here even with 403 records (signing in again or updating the auth file clears those records; the 403 list above still shows their ordinary 403s). Each 403 model shows the time and count of its latest 403, and an account with a 403 on only one model is grouped as "403 permission denied (single model)"; account verification required on one model only is grouped as "403 verification required on one model" (only that model is paused), and on 2 or more models, or with the whole-account pause still in effect, as "403 verification required". A 403 record that is not account-level, has not been seen for more than {hours} hours and whose account is not in a 403 cooldown counts as stale and is left out (it stays greyed out in the 403 list above and can be cleared per row). A 403 saying "subscription does not include access to this model" on a model the account has a trial plan record for is left out as well (see the "trial plan" tier filter or the header counts)',
   'accounts.problemCount': '{count} accounts with 403',
   'accounts.problemCopyWithReason': 'Copy emails and reasons',
   'accounts.problemCopied': 'Copied {count} accounts',
@@ -3161,9 +3360,11 @@ const en: Record<TranslationKey, string> = {
   'accounts.permissionDeniedTitle': '403 permission denied accounts',
   'accounts.permissionDeniedHint':
     "(usually the account has not accepted Google's terms; fetch a new auth file and upload it)",
+  'accounts.permissionDeniedHintPlan':
+    '(usually the account has not accepted Google\'s terms; fetch a new auth file and upload it. Rows marked "Subscription excludes model" are different: the subscription does not include that model, and a new auth file only removes the row and keeps the trial plan records; see the title tooltip)',
   'accounts.permissionDeniedCount': '{count}',
   'accounts.permissionDeniedHelp':
-    'Accounts whose generation requests returned HTTP 403 PERMISSION_DENIED (The caller does not have permission); each model keeps the time and count of its latest 403 and where that request came from. A record is cleared when the auth file is updated (a new storage-state.json is uploaded, a browser login, or the directory is imported again; its 403 cooldowns are lifted too); when the model succeeds once on that channel (only that model and channel); when an account that needs verification passes it (any model succeeds when 2 or more models asked for verification, that model itself when only one did); when "Verify" passes on this page; by the startup reconciliation (the account left the pool or its login signature changed); when a pool-wide 403 is revoked; and by the "Clear" button of each row or "Clear records" (only the accounts listed in this table; per-model 403 cooldowns stay). Records not seen for more than {hours} hours while the account is not in a 403 cooldown are greyed out as stale: most likely left over from long ago or from someone else (new-api channel tests, downstream users, a model alias, another instance sharing the account directory). Pool-wide 403s are not counted. Accounts that need account verification (an account-level 403: paused as a whole with 2 or more models, only that model paused with one, either for at most 30 days) are not listed here; see the "Account verification required" summary and "403 verification required on one model" below.',
+    'Accounts whose generation requests returned HTTP 403 PERMISSION_DENIED (The caller does not have permission); each model keeps the time and count of its latest 403 and where that request came from. A record is cleared when the auth file is updated (a new storage-state.json is uploaded, a browser login, or the directory is imported again; its 403 cooldowns are lifted too); when the model succeeds once on that channel (only that model and channel); when an account that needs verification passes it (any model succeeds when 2 or more models asked for verification, that model itself when only one did); when "Verify" passes on this page; by the startup reconciliation (the account left the pool or its login signature changed); when a pool-wide 403 is revoked; and by the "Clear" button of each row or "Clear records" (only the accounts listed in this table; per-model 403 cooldowns stay). Records not seen for more than {hours} hours while the account is not in a 403 cooldown are greyed out as stale: most likely left over from long ago or from someone else (new-api channel tests, downstream users, a model alias, another instance sharing the account directory). Pool-wide 403s are not counted. Accounts that need account verification (an account-level 403: paused as a whole with 2 or more models, only that model paused with one, either for at most 30 days) are not listed here; see the "Account verification required" summary and "403 verification required on one model" below. Entries saying "Your Google AI subscription does not include access to this model." are marked "Subscription excludes model" (a trial plan or similar whose subscription does not include the model, not unaccepted terms): with a trial plan record they are not judged stale after {hours} hours and are not counted in "Problems (403)"; the per-row "Clear" and "Clear records" also clear the matching trial plan records, so the held models are sent to the account again; uploading a new auth file only clears the 403 entries of the row and keeps the trial plan records, so the account still gets none of those models: use "Clear trial plan records" to have them sent again (it also removes these entries).',
   'accounts.permissionDeniedEmail': 'Email',
   'accounts.permissionDeniedModels': 'Model · channel',
   'accounts.permissionDeniedLast': 'Last seen',
@@ -3175,6 +3376,8 @@ const en: Record<TranslationKey, string> = {
     'Clear the 403 records of the {count} listed accounts? Per-model 403 cooldowns and multi-model 403 auto-pauses stay; an account that returns 403 again is listed again.',
   'accounts.permissionDeniedClearKeepVerify':
     ' The {count} accounts that need account verification (whole account or one model) are not included: their 403 records and pauses stay (see the "Account verification required" summary and "403 verification required on one model").',
+  'accounts.permissionDeniedClearPlan':
+    ' {count} of them have "subscription does not include access to this model" entries, which are cleared together with the matching trial plan records, so the held models are sent to them again (a model that is still excluded is remembered again after one more refusal); do not clear these just to tidy up the list.',
   'accounts.permissionDeniedClearPartial':
     'Cleared the 403 records of {cleared} accounts and lifted the whole-account pause on {lifted} accounts, then failed: {error}',
   'accounts.permissionDeniedCleared': 'Cleared records of {count} accounts',
@@ -3189,10 +3392,22 @@ const en: Record<TranslationKey, string> = {
     'Delete the {count} listed accounts whose 403 records are not stale, and their auth files (the account directories are removed)? The other {stale} accounts have only stale 403 records (greyed out, most likely fine) and are not deleted; they can be cleared per row. This cannot be undone; an account can be used again only after its auth file is uploaded again. Accounts serving a request are deleted once they become idle. Saved profiles and family groups are kept.',
   'accounts.permissionDeniedDeleteStaleHelp':
     ' Accounts whose 403 records are all stale (greyed out, most likely fine) are not deleted.',
+  'accounts.permissionDeniedDeletePlanHelp':
+    ' Accounts whose only 403s say "subscription does not include access to this model" (trial plans, other models still work) are not deleted.',
+  'accounts.permissionDeniedDeleteConfirmKept':
+    'Delete the {count} listed accounts and their auth files (the account directories are removed)? This cannot be undone; you would have to upload auth files again to use them. Accounts handling requests are deleted once idle. Account profiles and families are not affected.',
+  'accounts.permissionDeniedDeletePlanKept':
+    ' {count} more accounts only have "subscription does not include access to this model" 403s (trial plans, other models still work) and are not deleted; clear their trial plan records per row once you know they were upgraded.',
   'accounts.permissionDeniedDeleteStaleKept':
     '; {count} accounts with only stale 403 records were not deleted',
+  'accounts.permissionDeniedDeletePlanKeptSuffix':
+    '; {count} accounts with only "subscription does not include access to this model" 403s (trial plans) were not deleted',
   'accounts.permissionDeniedDeleteAllStale':
     'All {count} listed accounts have only stale 403 records (most likely fine), so "Delete all" leaves them alone; clear their records per row, or delete them one by one in the account list if you really mean to',
+  'accounts.permissionDeniedDeleteAllPlan':
+    'The {count} listed accounts only have "subscription does not include access to this model" 403s (trial plans, other models still work), so "Delete all" leaves them alone; clear their trial plan records per row once you know they were upgraded',
+  'accounts.permissionDeniedDeleteStaleAndPlan':
+    'Of the listed accounts, {stale} have only stale 403 records (most likely fine) and {plan} only have "subscription does not include access to this model" 403s (trial plans, other models still work), so "Delete all" leaves them all alone; clear their records per row, or delete them one by one in the account list if you really mean to',
   'accounts.permissionDeniedDeleteResult':
     'Deleted {deleted}, {missing} no longer existed, {failed} failed',
   'accounts.permissionDeniedDeleteFailures': '; failed: {list}',
@@ -3217,7 +3432,7 @@ const en: Record<TranslationKey, string> = {
     'Not seen again for more than {hours} hours and the account is not in a 403 cooldown: most likely left over from long ago or from calls made by someone else, and safe to clear. Not counted under "Problems (403)".',
   'accounts.permissionDeniedClearRow': 'Clear',
   'accounts.permissionDeniedClearRowHelp':
-    'Clears only the 403 record of this account; per-model 403 cooldowns stay',
+    'Clears the 403 record of this account ("subscription does not include access to this model" entries are cleared together with the matching trial plan records, so the held models are sent to it again); per-model 403 cooldowns stay',
   'accounts.permissionDeniedRowCleared': 'Cleared the 403 record of {label}',
   'accounts.permissionDeniedRowMissing':
     'The 403 record of {label} no longer exists (it may have just been cleared)',
@@ -3238,6 +3453,8 @@ const en: Record<TranslationKey, string> = {
   'accounts.verifyRequiredLift': 'Clear records and lift pause',
   'accounts.verifyRequiredLiftConfirm':
     'Clear the 403 records of these {count} accounts that need account verification and lift their whole-account pause? They are scheduled again; an account not verified on the official site returns 403 on its next request and is paused again (that request switches to another account). Per-model 403 cooldowns stay.',
+  'accounts.verifyRequiredLiftPlan':
+    ' {count} of them also have "subscription does not include access to this model" entries, which are cleared together with the matching trial plan records, so the held models are sent to them again (a model that is still excluded is remembered again after one more refusal).',
   'accounts.verifyRequiredLifted':
     'Cleared the 403 records of {cleared} accounts and lifted the whole-account pause for account verification on {lifted} accounts',
   'accounts.verifyModelTitle': '403 verification required on one model: {count}.',
@@ -3258,7 +3475,7 @@ const en: Record<TranslationKey, string> = {
   'accounts.verifyModelVerifyHelp':
     'Check in an isolated browser whether this account is still signed in: if it is, its 403 records are cleared and the pause on the model is lifted (whether it was verified on the official site is not checked); if it was not verified, the next request for the model returns 403 and pauses it again',
   'accounts.verifyModelClearRowHelp':
-    'Clear the 403 record of this account and lift the pause on the model; if it is still unverified on the official site, the next request for the model returns 403 and pauses it again',
+    'Clear the 403 record of this account and lift the pause on the model; if it is still unverified on the official site, the next request for the model returns 403 and pauses it again. Its "subscription does not include access to this model" entries are cleared together with the matching trial plan records, so the held models are sent to it again',
   'accounts.verifyModelRowCleared': 'Cleared the 403 record of {label}',
   'accounts.orgDisabledTitle':
     'Accounts that cannot use AI Studio (disabled by organization or restricted)',
@@ -3363,6 +3580,16 @@ const en: Record<TranslationKey, string> = {
   'models.noMethods': 'Not callable via API',
   'models.noMethodsHelp':
     'The upstream provides no callable methods for this model. It is not listed in the public API model list',
+  'models.planLimited': 'Refused for trial plans ({count} accounts)',
+  'models.planLimitedHelp':
+    'Google answers "subscription does not include access to this model" when these Pro and Ultra accounts call this model (members from trial, bundle and similar channels), so it is no longer sent to them. The "trial plan" tier filter on the Accounts page shows which accounts they are',
+  'models.planLimitedHelpOff':
+    'Google answered "subscription does not include access to this model" when these Pro and Ultra accounts called this model (members from trial, bundle and similar channels); the records are kept, but with TRIAL_PLAN_MODE=off it is still sent to them',
+  'models.planServing': 'Can serve {serving} / held for trial plan {blocked}',
+  'models.planServingHelp':
+    'Can serve: enabled accounts that can take plain generation requests for this model (busy and cooling accounts included); held for trial plan: Pro and Ultra accounts held back only by trial plan records (records of Free and Plus accounts only hold that account and are not counted)',
+  'models.planInactive':
+    'Not in effect (TRIAL_PLAN_MODE=off): records are kept but do not affect account selection',
   'logs.compact': 'Compact',
   'logs.compactHint':
     'Hide worker startup steps and merge repeated messages within a minute into one row',
@@ -3652,6 +3879,65 @@ const en: Record<TranslationKey, string> = {
   'accounts.tierUnknown': 'Not read',
   'accounts.tierUnknownHelp':
     'The tier has not been read from AI Studio yet; the account counts as Free in the normal pool for now',
+  'accounts.planClassPaid': 'paid (measured)',
+  'accounts.planClassTrial': 'trial plan',
+  'accounts.planClassUnconfirmed': 'unconfirmed',
+  'accounts.tierFilterPlan': 'Tier: {tier} · {plan}',
+  'accounts.tierFilterPlanHelp':
+    'Pro and Ultra are each split three ways: trial plan accounts were refused by Google with "subscription does not include access to this model" on a channel-restricted model of their tier (a model at least 3 accounts of the tier were refused on while other accounts of the tier can use it) and are remembered; paid (measured) accounts succeeded on such a model and have no record now; unconfirmed are the rest (mostly ones that have not called these models yet). The tier filter, the header counts and the "trial plan" tag in the tier column use the same classification',
+  'accounts.planTrialTag': 'Trial',
+  'accounts.planTrialHelp':
+    'Trial plan: a member from a trial, bundle, free student or similar channel (PRO TRIAL on the AI Studio usage page). Google answers "subscription does not include access to this model" for the models below, so they are no longer sent to this account; the models it can use keep working',
+  'accounts.planInactive':
+    'Not in effect (TRIAL_PLAN_MODE=off): records are kept but do not affect account selection',
+  'accounts.planInactiveShort': 'not in effect',
+  'accounts.planEvidenceDenied':
+    'How it was recognized: refused on {model}{channel} ({time}, {count} times)',
+  'accounts.planEvidenceSucceeded':
+    'Paid (measured): succeeded on {model}{channel} at {time} and has no trial plan record now',
+  'accounts.planBlocked': 'Not sent: {models}',
+  'accounts.planBlockedShort': '{model} held until {time}',
+  'accounts.planBlockedRecheck': '{model} (recheck due)',
+  'accounts.planRecheckAt':
+    "Automatic recheck: from {date}, one request is let through at the account's next daily catalog sync",
+  'accounts.planRecheckPending':
+    'Recheck due: the next request is let through once; a refusal renews the record and a success clears it',
+  'accounts.planRecheckNever': 'No automatic recheck (TRIAL_PLAN_RECHECK_DAYS=0)',
+  'accounts.planClearAdvice':
+    'If you know the account was upgraded to a paid plan, use "Clear trial plan records" in its actions',
+  'accounts.planTrialCountPro': 'Pro trial plan {count}',
+  'accounts.planTrialCountUltra': 'Ultra trial plan {count}',
+  'accounts.planTrialCountHelp':
+    'Trial plan accounts (the same classification as the tier filter and the "trial plan" tag in the tier column): Google refuses them on channel-restricted models with "subscription does not include access to this model", so those models are no longer sent to them while the models they can use keep working. Click to filter',
+  'accounts.planDeniedTag': 'Subscription excludes model',
+  'accounts.planDeniedTagHelp':
+    'Google answered "Your Google AI subscription does not include access to this model.": this account\'s subscription does not include the model (a trial plan or similar), which is remembered per account, model and channel and no longer sent to it. Such 403s with a trial plan record are not counted in "Problems (403)" and are not judged stale after {hours} hours. Clear the trial plan records per row once you know the account was upgraded',
+  'accounts.planClear': 'Clear trial plan records',
+  'accounts.planClearHelp':
+    "Clear this account's trial plan records (and the matching 403 records): the held models are sent to it again, and a cell that is still excluded is remembered again after one more refusal",
+  'accounts.planCleared': 'Cleared the trial plan records of {label} ({records} cells)',
+  'accounts.planClearMissing': '{label} has no trial plan records',
+  'accounts.planClearSelected': 'Clear trial plan records ({count})',
+  'accounts.planClearConfirm':
+    'Clear the trial plan records of {count} accounts (and the matching 403 records)? The held models are sent to them again, and each cell that is still excluded is remembered again after one more refusal.',
+  'accounts.planClearedBulk':
+    'Cleared the trial plan records of {accounts} accounts ({records} cells)',
+  'accounts.planClearPartial':
+    'Cleared the trial plan records of {accounts} accounts ({records} cells), then the rest failed: {error}',
+  'accounts.planRecordTag': 'Plan record',
+  'accounts.planRecordHelp':
+    'Has "subscription does not include access to this model" records: Google answered this 403 for the models below, which is remembered per account, model and channel. This account is not counted as a trial plan (only an uncertain 1-hour hold, a model that is not channel-restricted for its tier, or a tier other than Pro and Ultra); its other models keep working',
+  'accounts.planRecordHelpOff':
+    'Has "subscription does not include access to this model" records: Google answered this 403 for the models below; the records are kept, but with TRIAL_PLAN_MODE=off they are still sent to it. This account is not counted as a trial plan (only an uncertain 1-hour hold, a model that is not channel-restricted for its tier, or a tier other than Pro and Ultra)',
+  'accounts.planTrialHelpOff':
+    'Trial plan: a member from a trial, bundle, free student or similar channel (PRO TRIAL on the AI Studio usage page). Google answered "subscription does not include access to this model" for the models below; the records are kept, but with TRIAL_PLAN_MODE=off they are still sent to this account',
+  'accounts.planRecorded': 'Recorded: {models}',
+  'accounts.planReleased':
+    'Hold expired, sent again: {models} (a success clears it; another refusal holds it again by the usual rules)',
+  'accounts.planDeniedTagHelpOff':
+    'Google answered "Your Google AI subscription does not include access to this model.": this account\'s subscription does not include the model (a trial plan or similar), which is remembered per account, model and channel; with TRIAL_PLAN_MODE=off it is still sent to it. Such 403s with a trial plan record are not counted in "Problems (403)" and are not judged stale after {hours} hours. Clear the trial plan records per row once you know the account was upgraded',
+  'accounts.planTrialCountHelpOff':
+    'Trial plan accounts (the same classification as the tier filter and the "trial plan" tag in the tier column): Google refused them on channel-restricted models with "subscription does not include access to this model"; with TRIAL_PLAN_MODE=off those models are still sent to them. Click to filter',
   'settings.helpExpand': 'Show more',
   'settings.helpCollapse': 'Show less',
   'settings.liveHint':
@@ -3698,6 +3984,9 @@ const en: Record<TranslationKey, string> = {
   'settings.invalidQuotaProbeLimit': 'Quota probes at a time must be an integer from 0 (off) to 4',
   'settings.invalidTierRuleModels':
     '{field} cannot contain names starting with long- or full-; write the base model ID',
+  'settings.invalidTrialPlanMode': 'Trial plan handling must be learn or off',
+  'settings.invalidTrialPlanRecheckDays':
+    'Trial plan recheck days must be an integer from 0 (never) to 90',
   'settings.invalidUltraPrimaryQueueWait':
     'Ultra primary model queue limit must be 0 (never queue) or a duration not longer than the request timeout, such as 10s',
   'settings.invalidListen': 'Listen address must be host:port',
@@ -4615,6 +4904,7 @@ const en: Record<TranslationKey, string> = {
   'family.dissolve': 'Dissolve',
   'family.dissolveConfirm':
     'Dissolve family {group} ({count} people)? The emails become non-family; accounts and profiles are not affected. A snapshot is saved first.',
+  'family.dissolveConfirmExpiry': 'Its expiry date {date} is deleted with it.',
   'family.dissolvedNotice': 'Family dissolved',
   'family.setPrimary': 'Make main',
   'family.primarySet': '{email} is now the main email',
@@ -4637,13 +4927,14 @@ const en: Record<TranslationKey, string> = {
   'family.createExisting':
     'The main email is already in family {group}: saving updates that family instead of creating a new one.',
   'family.createExistingMeta':
-    'The name and color you entered are not applied (the family keeps its own); edit them on its card after saving.',
+    'The name, color and expiry date you entered are not applied (the family keeps its own); edit them on its card after saving.',
   'family.updatedExistingNotice': 'Updated existing family {group}',
   'family.existingUnchangedNotice': 'Existing family {group} is unchanged',
-  'family.metaIgnoredSuffix': ' (name and color not applied)',
+  'family.metaIgnoredSuffix': ' (name, color and expiry date not applied)',
   'family.conflictRefreshed': 'Families changed after the preview; review again',
   'family.renamed': 'Renamed',
   'family.recolored': 'Recolored',
+  'family.expiryChanged': 'Expiry date changed',
   'family.importLabel': 'Paste family lists',
   'family.importPlaceholder':
     'main@example.com\nm1@example.com\nm2@example.com\n\nx@example.com, y@example.com',
@@ -4717,6 +5008,8 @@ const en: Record<TranslationKey, string> = {
     '{count} people is exactly {groups} full families; a blank line may be missing',
   'family.warn.name_ignored':
     'Existing family names are not changed by # lines; rename on the card',
+  'family.warn.expiry_ignored':
+    "An existing family's expiry date is not changed by creating it again; edit it on the card",
   'family.warn.comment_split':
     'The commented-out line {line} splits this into two blocks; delete the line to drop a member',
   'family.batch.primary_repeated':
@@ -4724,6 +5017,7 @@ const en: Record<TranslationKey, string> = {
   'family.batch.email_in_blocks': '{email} appears in blocks {blocks}; the later block moves it',
   'family.moved': '{email} moves in from {group}',
   'family.dissolved': '{group} loses all members and will be dissolved',
+  'family.dissolvedExpiry': ' (its expiry date {date} goes with it)',
   'accounts.familyFilter': 'Family filter',
   'accounts.familyFilterAll': 'Family: all',
   'accounts.familyGrouped': 'Group by family',
@@ -4743,6 +5037,119 @@ const en: Record<TranslationKey, string> = {
   'accounts.familyNoneHead': 'Accounts not in a family: {count}',
   'accounts.familyViewProfiles': 'View profiles',
   'accounts.familyMatched': 'Matched by family {group}',
+  // Family tiers (familyTier.ts)
+  'family.tierUnknown': 'Unknown',
+  'family.tierPick': 'By tier (families)',
+  'family.tierOnly': '{tier} families only',
+  'family.tierOnlyUnknown': 'Unknown-tier families only',
+  'family.tierChipHelp': '{groups} families · {rows} accounts',
+  'family.tierChipEmpty':
+    '{count} of them have no accounts in the list; see the family cards on the Profiles page',
+  'family.tierStale': 'tier may be outdated',
+  'family.suspectDrop': 'Possibly just downgraded',
+  'family.suspectDropShort': 'Possible downgrade',
+  'family.suspectDropHelp':
+    'Possibly just downgraded: the main email is already {tier} while most members are still {members}. Usually the main account just lost its plan and the members have not refreshed yet (accounts refresh up to about a day apart); this clears once they do.',
+  'family.tierHelpPrimary':
+    'Family tier from the main email: {tier} (the plan belongs to the main email and is shared with members).',
+  'family.tierHelpStale':
+    'Family tier from the main email, using the last value read for it: {tier}. The tier may be outdated.',
+  'family.tierHelpPrimaryMissing':
+    'The main email is not in the account list. Families are classified by the main email only, so this one is Unknown (not inferred from members, not counted as Free).',
+  'family.tierHelpPrimaryUnread':
+    "The main email's tier has not been read yet, so this family is Unknown (not inferred from members, not counted as Free).",
+  'family.tierHelpPrimaryStale':
+    'The main email is disabled (or needs sign-in, is unavailable, organization-disabled or proxy-paused), so its tier may not be current.',
+  'family.tierHelpDiffer': 'Different from the family: {list}.',
+  'family.tierHelpStaleMark': ' (outdated)',
+  'family.tierHelpNotRead': '{count} email(s) have no tier read yet.',
+  'family.basisPrimary': 'from main email',
+  'family.tooltipTier': ' · Family tier: {tier} ({notes})',
+  'family.tooltipTierUnknown': ' · Family tier: unknown',
+  'family.tooltipExpiry': ' · Expires {date}, {days}',
+  // Family expiry dates (entered by hand) and renewal reminders
+  'family.expiryToday': 'expires today',
+  'family.expiryDaysLeft': '{count} days left',
+  'family.expiryDaysAgo': '{count} days ago',
+  'family.expiryBadge': 'Expires {date} · {days}',
+  'family.expiryUnset': 'No expiry date',
+  'family.expiryUnsetHelp':
+    'This paid family has no expiry date yet. Once set, you are reminded when it is close, past due or downgraded. Use “Renewed” or Edit to set it.',
+  'family.expiryHelpOk': 'Expiry date {date} (the day it renews or is charged).',
+  'family.expiryHelpSoon':
+    'Expires {date}, within 7 days: after renewing, use “Renewed” to move it forward.',
+  'family.expiryHelpStale': "The main email's tier may be outdated.",
+  'family.expiryHelpPrimaryMissing':
+    'The main email is not in the account list, so after the expiry date it cannot be confirmed whether it renewed.',
+  'family.expiryHelpPrimaryUnread':
+    "The main email's tier has not been read yet, so after the expiry date it cannot be confirmed whether it renewed.",
+  'family.expiryExpiredPaid': 'Past {date} · still {tier}',
+  'family.expiryHelpExpiredPaid':
+    'Past the expiry date {date} and still {tier}: it may have renewed automatically or be in a payment grace period. Check and update the date (“Renewed”).',
+  'family.expiryExpiredUnsure': 'Past {date} · cannot confirm',
+  'family.expiryHelpExpiredUnsure':
+    'Past the expiry date {date}, but the tier may be outdated (or unreadable), so whether it renewed cannot be confirmed. Please check.',
+  'family.expiryExpiredDropped': 'Expired and downgraded · {date}',
+  'family.expiryHelpExpiredDropped':
+    'Past the expiry date {date} and the main email is already Free: expired and downgraded. Use “Renewed” once renewed, or “Stop renewing” if you are not renewing.',
+  'family.expiryDroppedEarly': 'Free before expiry · {date}',
+  'family.expiryHelpDroppedEarly':
+    'Not yet {date}, but the main email is already Free: the payment may have failed or the plan was cancelled. Use “Stop renewing” if you are not renewing.',
+  'family.expiresOn': 'Expiry date',
+  'family.expiresOnHelp':
+    'The day it renews or is charged: the next charge date for auto-renewal, or the last day of the plan for manual renewal. Day precision only; reminders start 7 days ahead by this computer’s date.',
+  'family.expiresOnClear': 'Clear',
+  'family.expiresOnIncomplete': 'The date is incomplete: finish it or click Clear.',
+  'family.expiresOnFree':
+    'This family is Free right now; with a date it will keep showing the red “Free before expiry”.',
+  'family.expiresOnPrimaryChanged':
+    'The main email changed; the expiry date carries over, please check it.',
+  'family.expiryNotSaved':
+    'The server did not save the expiry date; it may be an older version. Upgrade the service before setting dates.',
+  'family.renew': 'Renewed…',
+  'family.renewTitle': 'Renewed: pick the new expiry date',
+  'family.renewCurrent': 'Current expiry date: {date}',
+  'family.renewNoDate': 'No expiry date yet',
+  'family.renewFromDate1': 'Date +1 month → {date}',
+  'family.renewFromDate12': 'Date +1 year → {date}',
+  'family.renewFromToday1': 'Today +1 month → {date}',
+  'family.renewFromToday12': 'Today +1 year → {date}',
+  'family.renewHint':
+    'One click saves. After a lapse, the charge date usually counts from the day you subscribed again; go by what Google shows. When the target month has no such day, the last day of that month is used.',
+  'family.renewPick': 'Pick a date…',
+  'family.renewDone': 'Expiry date set to {date}',
+  'family.renewConflict':
+    'The family just changed elsewhere; the date is now {date}. Please pick again',
+  'family.renewConflictNone':
+    'The family just changed elsewhere and has no expiry date now. Please pick again',
+  'family.stopRenew': 'Stop renewing',
+  'family.stopRenewConfirm':
+    'Stop renewing {group}? This clears the expiry date {date} and its reminders (including the red downgrade reminder).',
+  'family.stopRenewDone': 'Expiry date cleared',
+  'family.filterAttention': 'Needs attention',
+  'family.filterUnset': 'Paid, no date',
+  'family.sortLabel': 'Family order',
+  'family.sortSeq': 'By creation',
+  'family.sortExpiry': 'By expiry date',
+  'family.expiryPick': 'By expiry (families)',
+  'family.onlyAttention': 'Families needing attention only',
+  'family.onlyUnset': 'Paid families without a date only',
+  'family.attentionHelp':
+    'Needs attention = red + yellow: red is a downgrade confirmed by fresh data; yellow needs checking (close to expiry, past the date, possibly just downgraded)',
+  'family.unsetHelp': 'Ultra, Pro and Plus families without an expiry date',
+  'family.bannerTitle': 'Families: {detail}',
+  'family.bannerRed': '{count} downgraded',
+  'family.bannerYellow': '{count} to check',
+  'family.bannerOpen': 'View',
+  'family.bannerDismiss': 'Hide for today',
+  'family.bannerServiceStopped':
+    'The generation service is not running, so tiers are not refreshed.',
+  'family.bannerHelp':
+    'Red = downgrade confirmed by fresh data (cannot be hidden); yellow = needs checking (close to expiry, past the date, possibly just downgraded). “Hide for today” is remembered in this browser only and comes back tomorrow or when the families needing attention change.',
+  'family.navAttention': '{count} families need attention',
+  'accounts.familyAttention': 'Families: {count} need attention',
+  'accounts.familyAttentionHelp':
+    'Show the families needing attention (red + yellow), ordered by expiry date',
   'accounts.vaultFilter': 'Profile filter',
   'accounts.vaultFilterAll': 'Profile: all',
   'accounts.vaultFilterHas': 'With profile',

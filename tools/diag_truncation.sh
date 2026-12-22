@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AIStudio2API 抗截断诊断（docs/anti-truncation.md 7.1 的只读命令）：按“模型 × 通道”统计文本生成请求里疑似没写完的回复
-# （首事件或交出内容后失败、异常结束、只有思考、结尾不完整等）、写到客户端上限的回复与按设计如实返回的拦截，抗截断第 1 步之后另有
+# （首事件或交出内容后失败、异常结束、交出后被上游拦截、只有思考、结尾不完整等）、写到客户端上限的回复与还没输出就被拦截（按设计如实返回），抗截断第 1 步之后另有
 # 请求形态（req_flags）、救援结果（recovery）与“反复中断”（interrupts）的统计，以及自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 7.3）
 # 的提前打开、兜底打开（即兜底额外发送的次数）、想调没打开与停用的次数；第 1 步之前写入的旧记录（stream、delivered 为 -1）按旧口径统计，
 # 新旧记录混在统计窗口里不会错分。
@@ -133,8 +133,9 @@ def classify(r):
     err, state, reply = r["err"] or "", r["state"], r["reply"] or 0
     if state == "cancelled": return "取消"
     if err.startswith("AI Studio 拒绝当前输入"): return "如实:输入被拦截"
-    if fr in HARD: return "如实:硬性拦截"
-    if fr in POLICY: return "如实:内容策略或语言(" + fr + ")"
+    if fr in HARD or fr in POLICY:                  # 上游拦截：已有正文时是抗截断能接着写的截断（判定表第 16 行），还没输出时没有可续写的，如实
+        if reply > 0: return "疑似:交出后被上游拦截(" + fr + ")"
+        return "如实:硬性拦截" if fr in HARD else "如实:内容策略或语言(" + fr + ")"
     if "policy_frame" in str(r.get("recovery") or ""): return "如实:策略提示帧嫌疑(不救)"
     rec_codes = {t for t in str(r.get("recovery") or "").split(";")[0].partition(":")[2].split(",") if t}
     for code in sorted(NOCONT):                     # 触发码全是第 16a 行那两种（没发过救援轮）才算；第 2 步之前的旧记录按结束原因认
@@ -155,7 +156,8 @@ def classify(r):
     if state == "blocked":
         if fr in SAVABLE: return "疑似:异常结束(" + fr + ")"
         if fr == "malformed_response": return "疑似:异常结束(malformed_response)" if reply > 0 else "失败:没有输出(malformed_response)"
-        return "如实:其他结束(" + fr + ")" if fr else "待查:上游中止(日志已轮转,原因不明)"
+        if not fr: return "待查:上游中止(日志已轮转,原因不明)"
+        return "疑似:交出后被上游拦截(" + fr + ")" if reply > 0 else "如实:其他结束(" + fr + ")"
     if reply == 0 and (r["tools"] or 0) == 0: return "疑似:只有思考没有正文" if (r["reasoning"] or 0) > 0 else "疑似:空回复"
     if r.get("tail") in ("open", "fence", "tag"): return "疑似:正常结束但结尾不完整(tail=%s)" % r["tail"]
     return "正常"
@@ -179,8 +181,9 @@ for r in rows:
     else:
         unknown_cap[key] += 1
     flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
-    # 网关替请求自动打开过内置工具（auto_*、regen_*）：“要求联网但没开工具”一项不计这样的记录（no_tools、ask_search 描述的是客户端的请求）
-    auto_handled = any(f.startswith(("auto_", "regen_")) for f in flags)
+    # 网关提前打开过内置工具（auto_search、auto_url、auto_code：发出去的请求已带工具）或兜底打开过搜索（regen_search）：“要求联网但没开工具”一项不计
+    # 这样的记录（no_tools、ask_search 描述的是客户端的请求）；只兜底打开了读网页或代码执行、只有 auto_used 或 auto_off 时照常计，与日志那一行、管理页标签同一口径
+    auto_handled = any(f in flags for f in ("auto_search", "auto_url", "auto_code", "regen_search"))
     if AUTO_FLAGS & set(flags):
         a = auto[key]
         early = any("auto_" + t in flags for t in AUTO_TOOLS)
@@ -226,7 +229,7 @@ print("统计窗口：最近 %g 小时；文本生成请求 %d 个（不含图�
 if note:
     print("账本：" + note)
 print("账本已有抗截断观测列：" + (", ".join(EXTRA) if EXTRA else "没有（第 1 步之前，按旧口径统计；流式与否只能从 Gemini 路径或已保存的请求原文判断）"))
-print("“疑似”= 可能没写完、属于抗截断能处理的类型（只有带 long-/full- 的请求会被救）；“如实”= 上游给了明确理由，按设计如实返回，不救；"
+print("“疑似”= 可能没写完、属于抗截断能处理的类型（含交出后被上游拦截；只有带 long-/full- 的请求会被救）；“如实”= 还没输出就被上游拦截，没有可续写的内容，按设计如实返回；"
       "“上限”= 写到客户端给的长度上限，按设计如实返回（需要更长时用 long- 或 full-），不算在“疑似没写完”里；“待查”= 原因不明，不计入“疑似”；“失败:没有输出”不算截断。")
 for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
     n = sum(counter.values())

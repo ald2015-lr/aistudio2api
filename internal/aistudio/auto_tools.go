@@ -709,8 +709,9 @@ func (state *ResumeState) heldAutoUsed() bool {
 	return state != nil && slices.ContainsFunc(state.held, func(event Event) bool { return autoToolUsedBy(state.autoTools, event) })
 }
 
-// autoSearchOpened 判断本请求自动打开过谷歌搜索（提前开或兜底打开）：中断记录的请求标志有 auto_search 或 regen_search（与管理页标签、diag_truncation.sh
-// 的口径相同），或这次发送、每请求状态里带着自动加的 google_search（没挂中断记录时）。“要求联网但没开工具”只在这时不写（docs/auto-tools.md 4.6）
+// autoSearchOpened 判断本请求自动打开过谷歌搜索（提前开或兜底打开）：中断记录的请求标志有 auto_search 或 regen_search，或这次发送、每请求状态里
+// 带着自动加的 google_search（没挂中断记录时）。“要求联网但没开工具”在这时不写；另外提前打开了读网页或代码执行时请求已带工具，noteAskSearchWithoutTools
+// 的 requestNoTools 前提不成立、同样不写。管理页标签与 diag_truncation.sh 按这两条合起来的口径排除（docs/auto-tools.md 4.6）
 func autoSearchOpened(ctx context.Context, source GenerateRequest, plan *autoToolPlan) bool {
 	record := interruptRecordFrom(ctx)
 	if record.hasFlag(flagAutoSearch) || record.hasFlag(autoRegenFlag(autoToolSearch)) || slices.Contains(source.autoTools, autoToolSearch) {
@@ -1189,13 +1190,19 @@ type autoSignal struct {
 	sequence  int
 }
 
-// autoSignalFor 按这次发送的结果求兜底信号（5.1）：先排除——结束事件属于 hintExcludedFinish（读不出的结束原因、输入被拦截、策略提示帧、malformed_response、
-// 明确拦截与判定表第 16a 行）、以错误结束（断流、流尾 5xx 等）、excluded 为真（抗截断范围第一轮钩子另有的三条，由续写循环传入；普通请求与 legacy 恒为假）
+// autoExcludedFinish 判断这次发送的结束不兜底（docs/auto-tools.md 5.1 第 1 条）：hintExcludedFinish 的几种，加上上游拦截类结束原因（交出前照上游如实结束，
+// 不因它打开内置工具重来）
+func autoExcludedFinish(finish *Event) bool {
+	return hintExcludedFinish(finish) || finish != nil && finish.FinishReason != "" && blockedFinish(finish.FinishReason)
+}
+
+// autoSignalFor 按这次发送的结果求兜底信号（5.1）：先排除——结束事件属于 autoExcludedFinish（读不出的结束原因、策略提示帧、malformed_response、
+// 上游拦截类结束原因与判定表第 16a 行）、以错误结束（断流、流尾 5xx 等）、excluded 为真（抗截断范围第一轮钩子另有的三条，由续写循环传入；普通请求与 legacy 恒为假）
 // 时没有信号；其余按优先级取第一个：幽灵函数调用（名字映射到内置工具）、代码执行片段（这次发送没开代码执行）、包裹轮里的调用（工具包裹的 full-：幽灵调用
 // 由 wrapRound.unpack 吞掉、结束说明在到达 Generate 之前被改写，名字记在 wrapLast.builtin）、工具类结束原因且结束说明里取出的名字映射到内置工具。sent 为这次
 // 发送已带的自动工具：幽灵调用与结束说明的工具已在其中时照样返回（调用方按“本请求已打开过”处理），代码执行片段在已开代码执行时是工具正常用上，不算
 func autoSignalFor(finish *Event, output *generatedOutputParts, wrapLast wrapRoundInfo, err error, excluded bool, sent []string) autoSignal {
-	if excluded || err != nil || hintExcludedFinish(finish) {
+	if excluded || err != nil || autoExcludedFinish(finish) {
 		return autoSignal{}
 	}
 	if output != nil {

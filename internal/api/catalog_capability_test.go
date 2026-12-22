@@ -92,7 +92,7 @@ func TestCapability59TextModelAliases(t *testing.T) {
 	}
 	s := &server{service: modelListService{models: models}}
 	request := aistudio.GenerateRequest{Model: "long-gemini-4-argon-low", Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}}}
-	if _, err := s.applyModelAlias(context.Background(), &request); err != nil {
+	if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if request.Model != "gemini-4-argon" || request.Config.ReasoningEffort != "low" || !request.LongOutput || request.Alias == nil {
@@ -116,7 +116,7 @@ func TestOmniThinkingSuffixWithoutLevel(t *testing.T) {
 		{name: "gemini-omni-1.1-flash-9x16-5s-low", model: "gemini-omni-1.1-flash", effort: "low"},
 	} {
 		request := aistudio.GenerateRequest{Model: test.name, Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "做个视频"}}}}}
-		if _, err := s.applyModelAlias(context.Background(), &request); err != nil {
+		if _, err := s.applyModelAlias(context.Background(), &request, generateEntry{}); err != nil {
 			t.Fatalf("%s: %v", test.name, err)
 		}
 		suffixVideo := strings.Contains(test.name, "-9x16")

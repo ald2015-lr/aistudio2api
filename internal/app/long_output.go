@@ -33,7 +33,7 @@ import (
 //     内容按 max_tokens 结束；离绝对总时长上限不到一个首事件后空闲期限时不再发下一轮；
 //   - 每一轮结束写一行请求进度：续写第 N 轮、方式、本轮结束原因、本轮与累计输出 token、下一步；救不回体面结束时写一行原因，
 //     并照流内错误的规则写上游 4xx 证据行、处理账号状态（额度冷却、登录失效），请求按 max_tokens 正常结束；最后写一行抗截断的结果
-//     （已救回、未救回、救援轮被拦截或不续写的原因），recovery 写进访问日志。
+//     （已救回、未救回、救援轮结束原因读不出或不续写的原因），recovery 写进访问日志。
 //
 // 续写在同一个租约上进行：不换号、不重新排队（主用模型的排队预算只在第一轮选号时生效），租约在整段输出结束后才释放（因 429/401 换号接着写——
 // full- 扣住期间回到换号循环、long- 已交出后另开续写运行——见 resume_switch.go）；
@@ -503,7 +503,7 @@ func (service *trackedService) continuationFailureState(attempt continuationAtte
 		if isPermissionDenied(err) && !aistudio.DefinitiveWAARuntimeFailure(err) {
 			// 首事件错误的单模型 403（换号循环里同样的判断：这里没有文件绑定、不是带图 Interaction 请求）
 			accountID := lease.Account().ID
-			if !accountLevelPermissionDenied(err.Error()) {
+			if !accountLevelPermissionDenied(err.Error()) && !service.planLimitedActive(err) {
 				service.recordForbiddenPause(lease, accountID, attempt.accountLabel, attempt.modelID)
 			}
 			if attempt.ctx != nil && attempt.ctx.Err() == nil && attempt.deniedRequest != nil {
@@ -545,7 +545,7 @@ func continuationWaitMessage(progress aistudio.ContinuationProgress) string {
 	return fmt.Sprintf("自动续写第 %d 轮等待%s | 方式=%s | 原因=%s | 等待=%s", progress.Round, progress.WaitReason, progress.Mode, detail, wait)
 }
 
-// recoveryResultMessage 返回抗截断最终结果的日志级别与一行请求日志（docs/anti-truncation.md 3.17 第 6 条）：发过救援轮时写已救回、未救回或救援轮被拦截；
+// recoveryResultMessage 返回抗截断最终结果的日志级别与一行请求日志（docs/anti-truncation.md 3.17 第 6 条）：发过救援轮时写已救回、未救回或救援轮结束原因读不出；
 // 没有发救援轮、因某个原因不续写时，以及标记核对之后仍缺标记（按 stop 结束）时写“不续写：<原因>”；只有延长轮、没有特别原因时不写
 func recoveryResultMessage(progress aistudio.ContinuationProgress) (string, string) {
 	reasons := strings.Join(progress.Triggers, ",")
@@ -562,7 +562,7 @@ func recoveryResultMessage(progress aistudio.ContinuationProgress) (string, stri
 	}
 	switch {
 	case progress.Result == "blocked":
-		return "WARN", fmt.Sprintf("抗截断 | 救援轮被上游拦截，如实返回 | 结束原因=%s | 轮数=%d", progress.Finish, progress.Round)
+		return "WARN", fmt.Sprintf("抗截断 | 救援轮结束原因读不出，如实返回 | 结束原因=%s | 轮数=%d", progress.Finish, progress.Round)
 	case progress.Rescues == 0:
 		if progress.Stop == "" {
 			return "", ""

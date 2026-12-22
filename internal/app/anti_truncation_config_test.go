@@ -298,7 +298,8 @@ func (service accountPinnedService) Generate(ctx context.Context, request aistud
 //   - ANTI_TRUNCATION_ENABLED=false：full- 按普通请求处理（不扣住、不加标记，写一行说明）
 func TestAntiTruncationConfigNextRequest(t *testing.T) {
 	broken := `[[` + longTextOnlyFrame("第一轮写到一半，") + `]]`
-	timeout := `[[` + longTextOnlyFrame("第一轮写到一半，") + `],[4,"Deadline expired before operation could complete."]]`
+	// rejected 为写出正文后流尾 4xx（不可续写）：救不回
+	rejected := `[[` + longTextOnlyFrame("第一轮写到一半，") + `],[3,"Request contains an invalid argument."]]`
 	chat := func(model string, stream bool) string {
 		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`
 		if stream {
@@ -327,7 +328,7 @@ func TestAntiTruncationConfigNextRequest(t *testing.T) {
 		}
 	})
 	t.Run("ANTI_TRUNCATION_NONSTREAM_FAILURE", func(t *testing.T) {
-		upstream := &longRuntimeUpstream{streams: []string{timeout, timeout}}
+		upstream := &longRuntimeUpstream{streams: []string{rejected, rejected}}
 		service := antiTruncationProtocolService(t, upstream)
 		manager, _ := antiTruncationHotManager(t, service)
 		saveAntiTruncation(t, manager, nil, nil, stringRef("error"), nil)

@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -97,7 +98,33 @@ type GenerationDefaults struct {
 	// ContinuedOutputTokens 为有官网自动续写能力（能力码 91）的模型的输出总上限（模型目录的 inputTokenLimit），其他模型为 0。
 	// 只用于模型名带 long- 前缀的请求（见 continuation.go），不带前缀的请求仍按 MaxOutputTokens 发送
 	ContinuedOutputTokens int64
+	// 以下 DefaultImageSize、EightK、ImageV3、NoMaxOutputTokens 四项只对 NB3 范围（见 ImageV3Model）的目录行写入，不在范围的行
+	// 为零值，与原先相同：目录内容键（catalogContentKey）、共用目录与合并结果都不变。InteractionConfigIgnored、ImageBackground、
+	// ImageMaxOutputOptional 不限 NB3 范围（不在范围的行也可能为真），各自的取值范围见字段注释；只想对 NB3 生效时还要看 ImageV3。
+	// DefaultImageSize 为目录 field 91 换算后的默认分辨率（NB3 为 2K），编码时客户端没有指定尺寸就用它（见 encodeImageV3Config）；
+	// EightK 为分辨率列表（field 77）含码 5（8K）。两项进内容键（omitempty），只差默认分辨率或 8K 的两份含 NB3 的目录不共用一份
+	DefaultImageSize string `json:",omitempty"`
+	EightK           bool   `json:",omitempty"`
+	// InteractionConfigIgnored 表示这一行是图片模型（能力码 21、没有视频码 20）却带会让它算作 Interaction 模型的 field 79，
+	// 按 GenerateContent 发送并写一行说明（见 interactionConfig.ignoredForImage）；不限 NB3 范围，任何这样的图片行都为真。
+	// 只影响请求说明，放进内容键免得共用目录后说明写错
+	InteractionConfigIgnored bool `json:",omitempty"`
+	// ImageV3 表示这一行属于 NB3 范围（ImageV3Model），编码只看它；ImageBackground 为能力码 102（能指定背景），不限 NB3 范围：
+	// 任何带码 102 的行都为真，包括不是图片模型的行。都由能力码与 field 91 推出（field 91 只有在 2K 及以上时才可能让 ImageV3 为真，
+	// 那时 DefaultImageSize 已进内容键），不进内容键
+	ImageV3         bool `json:"-"`
+	ImageBackground bool `json:"-"`
+	// NoMaxOutputTokens 表示 NB3 范围的模型目录没有能力码 64：GenerationConfig 第 4 项（最大输出）不发送，与官网相同。写成否定是为了零值
+	// 照旧发送（同 NoEnhancedCivicAnswers）；只对 NB3 范围为真
+	NoMaxOutputTokens bool `json:"-"`
+	// ImageMaxOutputOptional 表示图片模型（能力码 21、没有视频码 20）没有能力码 64：不限 NB3 范围，没有码 64 的旧图片模型都为真，
+	// 目录带输出上限（field 6）的也一样。只在编码时“本来会因目录没有输出上限而本地报错”的情形下看它（见 imageMaxOutputFallback），
+	// 平时不影响发送。完全由能力码推出，不进内容键
+	ImageMaxOutputOptional bool `json:"-"`
 }
+
+// imageDefaultResolutions 为模型目录 field 91（默认分辨率）的编号，与上游相同（5 为 8K）
+var imageDefaultResolutions = map[int64]string{1: "1K", 2: "2K", 3: "4K", 4: "512", 5: "8K"}
 
 type modelEntry struct {
 	model    Model
@@ -198,6 +225,15 @@ func (config interactionConfig) interactionOnly() bool {
 	return config.present && !(config.kind == 2 && config.background)
 }
 
+// ignoredForImage 判断图片模型（能力码 21、没有视频码 20）的 field 79 不生效：按普通 GenerateContent 图片模型处理（不打 interactions_api、
+// 不经 CreateInteractionStream），编码时写一行说明（见 nb3Notes）。官网图片模型照常经 GenerateContent 生成，按现有资料没有带 field 79 的
+// 图片模型；万一 Google 给 NB3 一类模型加上 Omni 那样的 [null,null,false,2]，原先会被当成 Interaction 模型（去掉工具、按 Interaction
+// 上传媒体、不走 Build、编码成 CreateInteractionStream），图片请求就发不对。只看已经让它生效的两种配置（interactionOnly、stream）；
+// Omni（能力码 1、25、52、59，没有 21）与 [null,null,1,2] 的文本模型不受影响
+func (config interactionConfig) ignoredForImage(capabilities map[string]bool) bool {
+	return config.present && capabilities["image_route"] && !capabilities["video_route"] && (config.interactionOnly() || config.stream())
+}
+
 func decodeModelRow(raw json.RawMessage, rowIndex int) (modelEntry, error) {
 	path := fmt.Sprintf("$[0][%d]", rowIndex)
 	row, err := rawArray(raw, path, raw)
@@ -254,7 +290,7 @@ func decodeModelRow(raw json.RawMessage, rowIndex int) (modelEntry, error) {
 	if err != nil {
 		return modelEntry{}, err
 	}
-	if interaction.interactionOnly() {
+	if interaction.interactionOnly() && !interaction.ignoredForImage(capabilities) {
 		capabilities["interactions_api"] = true
 	}
 	accessModes, err := intSliceField(row, 82, path, raw)
@@ -296,7 +332,48 @@ func decodeModelRow(raw json.RawMessage, rowIndex int) (modelEntry, error) {
 		defaults.ContinuedOutputTokens = inputLimit
 	}
 	model.ExtraHighThinking = extraHighThinkingSupported(defaults)
+	decodeImageV3Fields(row, &model, &defaults)
 	return modelEntry{model: model, defaults: defaults}, nil
+}
+
+// decodeImageV3Fields 按 NB3 范围（见 ImageV3Model）写目录行的新字段（ImageBackground、ImageMaxOutputOptional 不看范围，
+// 见 GenerationDefaults 的字段注释）。field 91（默认分辨率）与分辨率列表（field 77）里的码 5（8K）
+// 先只读进局部变量：判定本身要用 field 91，先按换算出的默认分辨率算一次 ImageV3Model，属于范围才写 Model.ImageEightK 与
+// GenerationDefaults 的 DefaultImageSize、EightK，不属于范围时把 Model.ImageDefaultSize 清空，四项都是零值，与原先相同
+// （带 field 91=1 或分辨率列表含码 5 的旧图片模型，目录内容键、共用目录与合并结果都不变）。
+// field 91 容错读取：不是整数（字符串、对象、数组）或不在编号表里就当没有，不让整份目录失败；分辨率列表的形状不对时
+// decodeCapabilityOptions 已经整份报错，这里不再重复
+func decodeImageV3Fields(row []json.RawMessage, model *Model, defaults *GenerationDefaults) {
+	defaultSize := ""
+	if code, ok := lenientIntAt(row, 90); ok {
+		defaultSize = imageDefaultResolutions[code]
+	}
+	eightK := len(lenientMappedCodes(rawAt(row, 76), map[int64]string{5: "8K"})) > 0
+	model.ImageDefaultSize = defaultSize
+	v3 := ImageV3Model(*model)
+	if v3 {
+		model.ImageEightK = eightK
+		defaults.DefaultImageSize = defaultSize
+		defaults.EightK = eightK
+	} else {
+		model.ImageDefaultSize = ""
+	}
+	caps := model.Capabilities
+	defaults.ImageV3 = v3
+	defaults.ImageBackground = caps["capability_code_102"]
+	defaults.NoMaxOutputTokens = v3 && !caps["capability_code_64"]
+	defaults.ImageMaxOutputOptional = caps["image_route"] && !caps["video_route"] && !caps["capability_code_64"]
+}
+
+// lenientIntAt 读目录行下标 index 的整数；缺位、null、不是 JSON 整数（带引号的字符串、对象、数组、小数）时 ok 为假，不报协议错误：
+// 用于官网后来加的可选目录项，形状变化时只当没有这一项
+func lenientIntAt(row []json.RawMessage, index int) (int64, bool) {
+	raw := bytes.TrimSpace(rawAt(row, index))
+	if len(raw) == 0 || raw[0] != '-' && (raw[0] < '0' || raw[0] > '9') {
+		return 0, false
+	}
+	value, err := strconv.ParseInt(string(raw), 10, 64)
+	return value, err == nil
 }
 
 func decodeCapabilityOptions(row []json.RawMessage, path string, evidence json.RawMessage) (map[string][]string, error) {
@@ -404,7 +481,10 @@ func decodeGenerationDefaults(row []json.RawMessage, path string, evidence json.
 	if err != nil {
 		return GenerationDefaults{}, err
 	}
-	defaults.InteractionStream = interaction.stream()
+	// 图片模型的 field 79 不生效（见 interactionConfig.ignoredForImage）：不经 CreateInteractionStream，编码时写一行说明
+	ignored := interaction.ignoredForImage(capabilities)
+	defaults.InteractionStream = interaction.stream() && !ignored
+	defaults.InteractionConfigIgnored = ignored
 	if raw := rawAt(row, 71); !isJSONNull(raw) {
 		thinking, err := rawArray(raw, path+"[71]", evidence)
 		if err != nil {

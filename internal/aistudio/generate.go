@@ -168,10 +168,16 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 		// 模型只支持思考等级时已换算为等级；两者都不支持时忽略客户端传来的预算
 		thinkingBudget = nil
 	}
-	includeMaxOutput := config.SpeechConfig == nil || config.MaxOutputTokens != nil
+	// NB3 范围的模型目录没有能力码 64 时不发最大输出（与官网相同，见 GenerationDefaults.NoMaxOutputTokens）；下面的报错与按上限截断都随之不做
+	includeMaxOutput := (config.SpeechConfig == nil || config.MaxOutputTokens != nil) && !defaults.NoMaxOutputTokens
 	maxOutput := defaults.MaxOutputTokens
 	if config.MaxOutputTokens != nil && *config.MaxOutputTokens > 0 {
 		maxOutput = *config.MaxOutputTokens
+	}
+	if imageMaxOutputFallback(config, defaults) {
+		// 图片模型目录既没有输出上限（field 6）也没有能力码 64、客户端也没给正数上限：原先在这里报错（对外 500），改为不发最大输出。
+		// 客户端给了上限时照旧发送客户端的值
+		includeMaxOutput = false
 	}
 	if includeMaxOutput && maxOutput <= 0 {
 		return nil, fmt.Errorf("模型目录缺少有效 output token limit")
@@ -206,10 +212,16 @@ func encodeGenerationConfig(config GenerationConfig, defaults GenerationDefaults
 	if err != nil {
 		return nil, err
 	}
-	imageConfig := encodeImageConfig(config.ImageConfig)
-	if defaults.OutputResolution && imageConfig == nil {
-		// 可设置分辨率模型的默认输出尺寸
-		imageConfig = []any{nil, "1K"}
+	var imageConfig []any
+	if defaults.ImageV3 {
+		// NB3 范围：默认分辨率按目录（NB3 为 2K），auto 不发尺寸（见 encodeImageV3Config）
+		imageConfig = encodeImageV3Config(config.ImageConfig, defaults)
+	} else {
+		imageConfig = encodeImageConfig(config.ImageConfig)
+		if defaults.OutputResolution && imageConfig == nil {
+			// 可设置分辨率模型的默认输出尺寸
+			imageConfig = []any{nil, "1K"}
+		}
 	}
 	speechConfig, err := encodeSpeechConfig(config.SpeechConfig)
 	if err != nil {
@@ -444,6 +456,8 @@ func encodeResponseModalities(modalities []ResponseModality) ([]int64, error) {
 	}
 }
 
+// encodeImageConfig 编码不在 NB3 范围的模型的 GenerationConfig 第 27 项：只有宽高比与尺寸，不看 Background、Task（协议层只给 NB3 范围写入，
+// 落到不在范围的账户时 prepareImageConfigForAccount 已清掉，这里再保一层）
 func encodeImageConfig(config *ImageConfig) []any {
 	if config == nil {
 		return nil
@@ -461,6 +475,67 @@ func encodeImageConfig(config *ImageConfig) []any {
 		aspect = aspectRatio
 	}
 	return []any{aspect, imageSize}
+}
+
+// imageMaxOutputFallback 判断第 1 步的最大输出兜底生效：图片模型（能力码 21、没有视频码 20）目录既没有输出上限（field 6）也没有能力码 64，
+// 客户端也没给正数上限，这次本来要发最大输出——原先编码时在这里报“模型目录缺少有效 output token limit”（对外 500），现在不发。
+// 只改这一种本来会本地报错的请求：客户端给了上限时照旧发送客户端的值；NB3 范围本来就不发（NoMaxOutputTokens），不算兜底；
+// 文本模型目录没有输出上限时照旧报错。config 为已按最大输出下限调整过的 GenerationConfig（编码与写请求说明用同一判断，见 nb3Notes）
+func imageMaxOutputFallback(config GenerationConfig, defaults GenerationDefaults) bool {
+	if !defaults.ImageMaxOutputOptional || defaults.NoMaxOutputTokens || defaults.MaxOutputTokens > 0 {
+		return false
+	}
+	if config.SpeechConfig != nil && config.MaxOutputTokens == nil {
+		// 语音输出且客户端没给最大输出时本来就不发
+		return false
+	}
+	return config.MaxOutputTokens == nil || *config.MaxOutputTokens <= 0
+}
+
+// imageBackgrounds 为 ImageConfig 背景（GenerationConfig 第 27 项的第 3 个元素）的枚举值（原项目 v0.4.1）
+var imageBackgrounds = map[string]int64{"auto": 1, "transparent": 2, "opaque": 3}
+
+// imageTasks 为 ImageConfig 任务（GenerationConfig 第 27 项的第 4 个元素）的枚举值（原项目 v0.4.1）
+var imageTasks = map[string]int64{"upscale": 1, "svg_layering": 2}
+
+// encodeImageV3Config 编码 NB3 范围模型的 GenerationConfig 第 27 项（ImageConfig）`[aspect, size, background, task]`：客户端写 auto（不分大小写）
+// 时不发尺寸，由模型决定；没有写尺寸时（只给宽高比或整个没给）补目录的默认分辨率（NB3 为 2K，目录没有给出时 1K），与官网一致。
+// 背景只在所选账户的目录有能力码 102 时发送（协议层与 prepareImageConfigForAccount 已按账户整理过，这里再看一次）；末尾没有值的项不发，
+// 四项都没有时不发这一项
+func encodeImageV3Config(config *ImageConfig, defaults GenerationDefaults) []any {
+	var aspect, size string
+	var background, task any
+	if config != nil {
+		aspect, size = strings.TrimSpace(config.AspectRatio), strings.TrimSpace(config.ImageSize)
+		if value, ok := imageBackgrounds[config.Background]; ok && defaults.ImageBackground {
+			background = value
+		}
+		if value, ok := imageTasks[config.Task]; ok {
+			task = value
+		}
+	}
+	switch {
+	case strings.EqualFold(size, "auto"):
+		size = ""
+	case size == "" && defaults.OutputResolution:
+		size = defaults.DefaultImageSize
+		if size == "" {
+			size = "1K"
+		}
+	}
+	wire := trimWireNil([]any{emptyAsNil(aspect), emptyAsNil(size), background, task}, 0)
+	if len(wire) == 0 {
+		return nil
+	}
+	return wire
+}
+
+// emptyAsNil 把空串换成 nil（编码为 JSON null），其余原样返回
+func emptyAsNil(value string) any {
+	if value == "" {
+		return nil
+	}
+	return value
 }
 
 func encodeSpeechConfig(config *SpeechConfig) ([]any, error) {
@@ -716,6 +791,16 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if build {
 		channel = ChannelBuild
 	}
+	// 按选中账户的目录行整理时偏离客户端要求的地方（NB3 范围不发最大输出、图片模型最大输出兜底、图片模型的 field 79 被忽略）写进
+	// 该请求的管理日志；换号重试时每个账户各记各的
+	for _, note := range nb3Notes(request, entry) {
+		ReportRequestNote(ctx, note)
+	}
+	// 图片背景与任务按所选账户的目录与通道决定发不发（Build 不带、账户没有码 102 不带背景、账户不在 NB3 范围不带任务；Chat 的 image_size auto
+	// 账户不在 NB3 范围时不发），丢掉的写进管理日志
+	for _, note := range prepareImageConfigForAccount(&request, entry, build) {
+		ReportRequestNote(ctx, note)
+	}
 	interaction := entry.defaults.InteractionStream && !build
 	// 自动打开内置工具（AUTO_BUILTIN_TOOLS，见 auto_tools.go；docs/auto-tools.md 3.3）：按这次尝试的模型目录与通道判断，在截断、续写计划、包裹判断与
 	// reportSentInput 之前加上，它们都看到带工具的请求；救援换号接着写时照续写状态原样加回。request.AutoTools 为 nil（off）时原样返回、autoPlan 为 nil。
@@ -830,8 +915,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if plan != nil {
 		// 没开任何工具、提示里却要求联网搜索：写一行说明（每请求最多一行，只记类别；3.14.3）。包裹的 full- 按客户端请求判断（final 是本服务加的）。
 		// 搜索可能由自动打开内置工具接手（applyInitial 判断的总条件成立、google_search 在可开集合里；救援换号接着写时照第一次 Generate 的判断）时，
-		// 留到这次 Generate 结束再看本请求是否真的自动打开了搜索（auto_search、regen_search），打开了才不写（管理页标签与 diag_truncation.sh 按任意 auto_*/regen_*
-		// 排除，只开了读网页或代码执行、只有 auto_off 时与这一行仍有出入，见 docs/auto-tools.md 4.6 与第 13 节合并后整体复查第 6 条）；客户端声明过工具、本请求已停用等自动工具不会接手搜索的请求当场决定：本请求之前的
+		// 留到这次 Generate 结束再看本请求是否真的自动打开了搜索（auto_search、regen_search），打开了才不写（提前打开了读网页或代码执行时 client 已带工具，
+		// noteAskSearchWithoutTools 同样不写；管理页标签与 diag_truncation.sh 与此同一口径，见 docs/auto-tools.md 4.6）；客户端声明过工具、本请求已停用等自动工具不会接手搜索的请求当场决定：本请求之前的
 		// 尝试已自动打开过搜索（提前打开后被上游拒绝、首事件超时而停用并换号，标志已有 auto_search）时同样不写，否则照原样写（off 时没有这些标志，与原先相同）
 		client := unwrapRequest(source)
 		if source.autoSearchHandled {
@@ -1259,11 +1344,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			// autoRetry 为这次带自动工具的发送以上游错误结束（流尾 400、搜索额度 429 等，抗截断范围的第一轮经续写循环原样交回）、客户端还没收到内容：去掉自动
 			// 工具后同账号原样重发一次（docs/auto-tools.md 5.8 情形一、二）；分不清原因的 429/5xx 只停用自动工具、照下面的原有分支处理（情形三）。上游先以
-			// 5.1 先排除的那类结束（明确拦截、输入被拦截、读不出的结束原因、malformed_response、判定表第 16a 行）收尾、之后流尾报错时不走退路也不停用，照
-			// off 的原有分支处理（安全边界：明确拦截不重来）。只出现过读不出的结束原因、之后流尾报错的，DecodeGenerateStream 不放出待定的结束事件（finish 为 nil），
+			// 5.1 先排除的那类结束（autoExcludedFinish：读不出的结束原因、策略提示帧、malformed_response、上游拦截类结束原因、判定表第 16a 行）收尾、
+			// 之后流尾报错时不走退路也不停用，照 off 的原有分支处理（安全边界：交出前的拦截不重来）。只出现过读不出的结束原因、之后流尾报错的，DecodeGenerateStream 不放出待定的结束事件（finish 为 nil），
 			// 另按 rounds.unreadableTailSeen 排除
 			autoRetry := false
-			if err != nil && !delivered && !rounds.started() && !errors.Is(err, errStopSequenceMatched) && !hintExcludedFinish(finish) &&
+			if err != nil && !delivered && !rounds.started() && !errors.Is(err, errStopSequenceMatched) && !autoExcludedFinish(finish) &&
 				!rounds.unreadableTailSeen() {
 				// 本账号不准入时 err 换成 *AutoToolRetryError（照下面的原有分支交出，app 层换号再试）
 				autoRetry, err = autoErrorFallback(err)
@@ -1272,9 +1357,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// 工具约束未满足：还没交出事件时同账号重新生成（工具要求写得更明确），否则以 *ToolContractError 结束（扣住的事件不交出）
 				err = violation
 				if rounds.antiTruncation && violation.Kind == ToolContractMissingCall && violation.Blocked == "" && finish != nil &&
-					(blockedFinish(finish.FinishReason) || finish.FinishUnreadable) {
-					// 抗截断范围内：上游以续写名单以外的结束原因结束（language、provider_N、解码器保留的未知名称、读不出的结束原因等，
-					// contentBlockedFinish 不认的那些）也按明确拦截处理，任何时候都不在同一账号上重来（判定表第 16 行）。普通请求照旧
+					finish.FinishUnreadable {
+					// 抗截断范围内：结束原因读不出时如实结束，不在同一账号上重来。上游拦截类原因与普通请求相同：内容拦截类（contentBlockedFinish）
+					// 由 guard.violation 记上、不重来，其余照常加强工具要求重新生成
 					violation.Blocked = finish.FinishReason
 				}
 				if ctx.Err() != nil {

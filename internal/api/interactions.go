@@ -57,7 +57,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	generate.Contents = contents
 	// 整理客户端的系统提示：删除计费行、按 OMNI_IGNORE_SYSTEM_PROMPT 去掉发给 Omni 视频模型的系统提示（见 omni_system.go）
 	s.prepareClientSystem(r.Context(), &generate)
-	hideThought, err := s.prepareGenerate(r.Context(), &generate)
+	hideThought, err := s.prepareGenerate(r.Context(), &generate, generateEntry{})
 	if err != nil {
 		writeGeminiInvalid(w, err)
 		return
@@ -208,7 +208,7 @@ func interactionObject(id string, previousID string, model string, created strin
 // interactionStatus 将生成终态转换为交互资源状态：只有输出上限与内容拦截算提前终止，
 // 停止序列、malformed_function_call 等其他原因与其他协议一样按正常结束
 func interactionStatus(result generationResult) string {
-	switch openAIFinishReason(result.finishReason, result.promptBlocked, false) {
+	switch openAIFinishReason(result.finishReason, false) {
 	case "length", "content_filter":
 		return "incomplete"
 	}

@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
@@ -552,7 +553,7 @@ func TestFamilyWorkIncremental(t *testing.T) {
 			continue
 		}
 		result := FamilyBlockResult{Index: step}
-		work.applyBlock(&result, primary, members, map[string]emailToken{}, "", nil)
+		work.applyBlock(&result, primary, members, map[string]emailToken{}, "", nil, "")
 		check(step)
 	}
 	next := work.result()
@@ -563,5 +564,342 @@ func TestFamilyWorkIncremental(t *testing.T) {
 		if next.groups[index-1].Seq >= next.groups[index].Seq {
 			t.Fatal("结果应按 seq 升序")
 		}
+	}
+}
+
+// ---- 到期日（设计第四节 4.2、第五节、第七节第 2 步） ----
+
+// familyByPrimary 为当前视图里主邮箱为 primary 的组
+func familyByPrimary(t *testing.T, store *Store, primary string) FamilyGroup {
+	t.Helper()
+	view, err := store.View(bg, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range view.Families {
+		if group.Primary == primary {
+			return group
+		}
+	}
+	t.Fatalf("没有主邮箱为 %s 的组", primary)
+	return FamilyGroup{}
+}
+
+// TestFamilyExpiryReadOldFiles 旧文件读入：版本 1 文件带不带 expires_on（字符串、非法日期、不是字符串）读入后都没有到期日，
+// 其他内容逐字段相同；版本 2 里 "expires_on": ""、null 或没有这个字段都读作没填，不进错误状态；一个日期都没有的版本 2 下次写盘回到 1
+func TestFamilyExpiryReadOldFiles(t *testing.T) {
+	plain := []byte(legacyV1Input)
+	base, problem := decodeFamilies(plain)
+	if problem != nil {
+		t.Fatal(problem.text)
+	}
+	for _, value := range []string{`"2027-01-15"`, `"2027-02-30"`, `5`, `null`, `""`, `{"x":1}`} {
+		withField := bytes.Replace(plain, []byte(`"color": 4,`), []byte(`"color": 4, "expires_on": `+value+`,`), 1)
+		if bytes.Equal(withField, plain) {
+			t.Fatal("没插进去")
+		}
+		doc, problem := decodeFamilies(withField)
+		if problem != nil {
+			t.Fatalf("版本 1 带 expires_on=%s 应照常读: %s", value, problem.text)
+		}
+		for index := range base.groups {
+			if doc.groups[index].ExpiresOn != "" || !sameGroup(doc.groups[index], base.groups[index]) {
+				t.Fatalf("版本 1 带 expires_on=%s 第 %d 组 = %+v，期望 %+v", value, index, doc.groups[index], base.groups[index])
+			}
+		}
+	}
+	v2 := bytes.Replace(plain, []byte(`"version": 1`), []byte(`"version": 2`), 1)
+	for _, value := range []string{`""`, `null`} {
+		withField := bytes.Replace(v2, []byte(`"color": 4,`), []byte(`"color": 4, "expires_on": `+value+`,`), 1)
+		doc, problem := decodeFamilies(withField)
+		if problem != nil || doc.groups[0].ExpiresOn != "" {
+			t.Fatalf("版本 2 里 expires_on=%s 应读作没填: %+v", value, problem)
+		}
+	}
+	// 一个日期都没有的版本 2（比如人工清空了）照常读，下一次写盘回到版本 1
+	dir := filepath.Join(t.TempDir(), "vault")
+	path := writeFamiliesFile(t, dir, string(bytes.Replace(v2, []byte(`"color": 4,`), []byte(`"color": 4, "expires_on": "",`), 1)))
+	store := fixedStore(dir)
+	if view, err := store.View(bg, ""); err != nil || len(view.Errors) != 0 || len(view.Families) != 2 {
+		t.Fatalf("没有日期的版本 2 = %+v %v", view.Errors, err)
+	}
+	if _, err := store.UpdateFamily(bg, groupB, FamilyUpdate{Name: strPtr("改")}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, path); fileVersionOf(t, got) != 1 || bytes.Contains(got, []byte("expires_on")) {
+		t.Fatalf("没有日期时应写回版本 1: %s", got)
+	}
+}
+
+// TestFamilyExpiryVersionUpgrade 用了才升：设了到期日写出版本 2（日期写进文件）；清空全部到期日后写出版本 1，逐字节与从没填过一样
+func TestFamilyExpiryVersionUpgrade(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "vault")
+	path := writeFamiliesFile(t, dir, legacyV1Input)
+	store := fixedStore(dir)
+	if _, err := store.UpdateFamily(bg, groupA, FamilyUpdate{Rev: int64Ptr(3), Name: strPtr("张家")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateFamily(bg, FamilyCreate{Primary: "n@example.com", Members: []string{"n1@example.com"}}); err != nil {
+		t.Fatal(err)
+	}
+	unused := readFile(t, path)
+	set, err := store.UpdateFamily(bg, groupB, FamilyUpdate{ExpiresOn: strPtr("2027-01-31")})
+	if err != nil || !set.ExpiryChanged || set.Group.ExpiresOn != "2027-01-31" {
+		t.Fatalf("设到期日 = %+v %v", set, err)
+	}
+	upgraded := readFile(t, path)
+	if fileVersionOf(t, upgraded) != 2 || !bytes.Contains(upgraded, []byte(`"expires_on": "2027-01-31"`)) {
+		t.Fatalf("填了到期日应写版本 2: %s", upgraded)
+	}
+	if !bytes.Equal(readFile(t, path+".bak"), unused) {
+		t.Fatal(".bak 应是上一版的原样字节")
+	}
+	// 两个组都填，再逐个清空：清空一个仍是 2，全部清空回到 1
+	if _, err := store.UpdateFamily(bg, groupA, FamilyUpdate{ExpiresOn: strPtr("2027-02-28")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpdateFamily(bg, groupA, FamilyUpdate{ExpiresOn: strPtr("")}); err != nil {
+		t.Fatal(err)
+	}
+	if fileVersionOf(t, readFile(t, path)) != 2 {
+		t.Fatal("还有组带日期时应仍是版本 2")
+	}
+	if _, err := store.UpdateFamily(bg, groupB, FamilyUpdate{ExpiresOn: strPtr("")}); err != nil {
+		t.Fatal(err)
+	}
+	cleared := readFile(t, path)
+	if fileVersionOf(t, cleared) != 1 || bytes.Contains(cleared, []byte("expires_on")) {
+		t.Fatalf("全部清空后应回到版本 1: %s", cleared)
+	}
+	// 除 rev、updated_at、saved_at、write_id 外与从没填过时相同
+	var before, after familiesFile
+	_ = json.Unmarshal(unused, &before)
+	_ = json.Unmarshal(cleared, &after)
+	for index := range before.Groups {
+		before.Groups[index].Rev, before.Groups[index].UpdatedAt = 0, time.Time{}
+		after.Groups[index].Rev, after.Groups[index].UpdatedAt = 0, time.Time{}
+		if !sameGroup(before.Groups[index], after.Groups[index]) {
+			t.Fatalf("第 %d 组 = %+v，期望 %+v", index, after.Groups[index], before.Groups[index])
+		}
+	}
+}
+
+// TestFamilyExpiryInvalidFile 非法内容：版本 3 → 版本错误；版本 2 里日期非法（不存在的日期、不补零、带空格、年份越界、全角数字、
+// 不是字符串）→ 只读错误状态（内容不合法），文件不被改动
+func TestFamilyExpiryInvalidFile(t *testing.T) {
+	v2 := bytes.Replace([]byte(legacyV1Input), []byte(`"version": 1`), []byte(`"version": 2`), 1)
+	cases := map[string]string{"版本 3": problemVersion}
+	files := map[string][]byte{"版本 3": bytes.Replace([]byte(legacyV1Input), []byte(`"version": 1`), []byte(`"version": 3`), 1)}
+	// sentinels 为坏日期去掉引号后的原值：运行日志（WARN）与页面上的错误说明都不能带出它（到期日不进日志）。数字、true 容易和路径、
+	// 别的数字撞上，不查；“2101-07-09”为专门的哨兵。子测试名只用序号：名字会进临时目录路径，而日志里写着文件路径
+	sentinels := map[string]string{}
+	for index, value := range []string{`"2027-02-30"`, `"2027-1-5"`, `" 2027-01-05"`, `"2027-01-05 "`, `"2027/01/05"`, `"1999-12-31"`, `"2101-01-01"`,
+		`"２０２７-01-05"`, `"2027-01-05T00:00:00Z"`, `"2101-07-09"`, `5`, `true`} {
+		name := fmt.Sprintf("日期 %d", index)
+		cases[name] = problemInvalid
+		files[name] = bytes.Replace(v2, []byte(`"color": 1,`), []byte(`"color": 1, "expires_on": `+value+`,`), 1)
+		if strings.HasPrefix(value, `"`) {
+			sentinels[name] = strings.Trim(value, `"`)
+		}
+	}
+	for name, reason := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "vault")
+			path := writeFamiliesFile(t, dir, string(files[name]))
+			logs := &testLogs{}
+			store := openAgain(dir, logs)
+			view, err := store.View(bg, "")
+			if err != nil || len(view.Errors) != 1 || view.Errors[0].Reason != reason || len(view.Families) != 0 {
+				t.Fatalf("View = %+v %v", view.Errors, err)
+			}
+			if reason == problemInvalid && !strings.Contains(view.Errors[0].Message, "第 2 条记录不合法（到期日") {
+				t.Fatalf("说明 = %s", view.Errors[0].Message)
+			}
+			_, err = store.UpdateFamily(bg, groupA, FamilyUpdate{ExpiresOn: strPtr("2027-01-15")})
+			assertCode(t, err, 409, CodeUnreadable)
+			if !bytes.Equal(readFile(t, path), files[name]) {
+				t.Fatal("坏文件不应被改动")
+			}
+			// 只写一行 WARN；日志、列表与错误说明都不带出坏日期
+			if warns, _ := logs.counts(); warns != 1 {
+				t.Fatalf("WARN 应只有一行: %s", logs.all())
+			}
+			if sentinel, ok := sentinels[name]; ok {
+				if strings.Contains(logs.all(), sentinel) {
+					t.Fatalf("日志不应含到期日 %q: %s", sentinel, logs.all())
+				}
+				again, _ := store.View(bg, "")
+				if data, _ := json.Marshal(again); strings.Contains(string(data), sentinel) {
+					t.Fatalf("列表不应含到期日 %q: %s", sentinel, data)
+				}
+			}
+		})
+	}
+	// 合法边界照常读：2000-01-01、2100-12-31、闰日
+	for _, value := range []string{"2000-01-01", "2100-12-31", "2028-02-29"} {
+		doc, problem := decodeFamilies(bytes.Replace(v2, []byte(`"color": 1,`), []byte(`"color": 1, "expires_on": "`+value+`",`), 1))
+		if problem != nil || doc.groups[1].ExpiresOn != value {
+			t.Fatalf("%s 应合法: %+v", value, problem)
+		}
+	}
+}
+
+// TestFamilyExpiryEditRules 编辑规则：设置、清除；值相同不改（rev 不变、不写盘）；改了 rev 加 1；rev 不符 409；非法 400、文件不变；
+// 预览不写盘；和成员一起改时 rev 只加 1
+func TestFamilyExpiryEditRules(t *testing.T) {
+	store, dir, _ := newTestStore(t)
+	if _, err := store.ImportFamilies(bg, FamilyImportInput{Text: "main@example.com\nm1@example.com\nm2@example.com\n\nx@example.com\ny@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "families.json")
+	a := familyByPrimary(t, store, "main@example.com")
+	set, err := store.UpdateFamily(bg, a.ID, FamilyUpdate{Rev: &a.Rev, ExpiresOn: strPtr("2027-01-15")})
+	if err != nil || set.Status != familyUpdated || !set.ExpiryChanged || set.Renamed || set.Recolored || set.Group.ExpiresOn != "2027-01-15" ||
+		set.Group.Rev != a.Rev+1 {
+		t.Fatalf("设置 = %+v %v", set, err)
+	}
+	afterSet := readFile(t, path)
+	setInfo, _ := os.Stat(path)
+	time.Sleep(10 * time.Millisecond)
+	// 值相同：不改、不写盘、rev 不变
+	same, err := store.UpdateFamily(bg, a.ID, FamilyUpdate{Rev: &set.Group.Rev, ExpiresOn: strPtr("2027-01-15")})
+	if err != nil || same.Status != familyUnchanged || same.ExpiryChanged {
+		t.Fatalf("值相同 = %+v %v", same, err)
+	}
+	if info, _ := os.Stat(path); !info.ModTime().Equal(setInfo.ModTime()) || !bytes.Equal(readFile(t, path), afterSet) {
+		t.Fatal("值相同不应写盘")
+	}
+	if got := familyByPrimary(t, store, "main@example.com"); got.Rev != set.Group.Rev {
+		t.Fatalf("值相同 rev 不应变: %d → %d", set.Group.Rev, got.Rev)
+	}
+	// 旧 rev → 409，文件不变
+	_, err = store.UpdateFamily(bg, a.ID, FamilyUpdate{Rev: &a.Rev, ExpiresOn: strPtr("2027-02-15")})
+	assertCode(t, err, 409, CodeConflict)
+	// 非法 → 400，文件不变
+	for _, value := range []string{"2027-02-30", "2027-1-5", " 2027-01-05", "20270105", "2099-13-01", "1999-12-31", "明天"} {
+		_, err = store.UpdateFamily(bg, a.ID, FamilyUpdate{ExpiresOn: strPtr(value)})
+		assertCode(t, err, 400, CodeInvalidField)
+		if err != nil && strings.Contains(err.Error(), value) {
+			t.Fatalf("错误文案不应回显请求里的值: %v", err)
+		}
+		_, err = store.CreateFamily(bg, FamilyCreate{Primary: "n@example.com", Members: []string{"n1@example.com"}, ExpiresOn: strPtr(value)})
+		assertCode(t, err, 400, CodeInvalidField)
+	}
+	// 预览不写盘
+	dry, err := store.UpdateFamily(bg, a.ID, FamilyUpdate{DryRun: true, ExpiresOn: strPtr("2027-03-01")})
+	if err != nil || !dry.DryRun || !dry.ExpiryChanged || dry.Group.ExpiresOn != "2027-03-01" {
+		t.Fatalf("预览 = %+v %v", dry, err)
+	}
+	if !bytes.Equal(readFile(t, path), afterSet) {
+		t.Fatal("409、400 与预览都不应写盘")
+	}
+	// 和成员一起改：status 为 replaced，rev 只加 1，两样都改到
+	both, err := store.UpdateFamily(bg, a.ID, FamilyUpdate{Rev: &set.Group.Rev, Members: &[]string{"m1@example.com"}, ExpiresOn: strPtr("2027-02-15")})
+	if err != nil || both.Status != familyReplaced || !both.ExpiryChanged || both.Group.Rev != set.Group.Rev+1 || both.Group.ExpiresOn != "2027-02-15" {
+		t.Fatalf("和成员一起改 = %+v %v", both, err)
+	}
+	if !bytes.Equal(readFile(t, path+".bak"), afterSet) {
+		t.Fatal(".bak 应是上一版的原样字节")
+	}
+	// 清除
+	cleared, err := store.UpdateFamily(bg, a.ID, FamilyUpdate{ExpiresOn: strPtr("")})
+	if err != nil || cleared.Status != familyUpdated || !cleared.ExpiryChanged || cleared.Group.ExpiresOn != "" {
+		t.Fatalf("清除 = %+v %v", cleared, err)
+	}
+	// 没填时再清除：不改
+	again, err := store.UpdateFamily(bg, a.ID, FamilyUpdate{ExpiresOn: strPtr("")})
+	if err != nil || again.Status != familyUnchanged || again.ExpiryChanged {
+		t.Fatalf("没填时清除 = %+v %v", again, err)
+	}
+	// 不带 expires_on 的编辑不动到期日
+	if _, err := store.UpdateFamily(bg, a.ID, FamilyUpdate{ExpiresOn: strPtr("2027-04-01")}); err != nil {
+		t.Fatal(err)
+	}
+	renamed, err := store.UpdateFamily(bg, a.ID, FamilyUpdate{Name: strPtr("张家")})
+	if err != nil || renamed.ExpiryChanged || renamed.Group.ExpiresOn != "2027-04-01" {
+		t.Fatalf("只改名 = %+v %v", renamed, err)
+	}
+}
+
+// TestFamilyExpiryKeptAndDropped 新建带到期日；新建落到已有组时不采用并提示；录入替换成员、换主（录入与编辑）后保留；
+// 自动解散的结果里带 expires_on；手动解散后消失（快照里还在）
+func TestFamilyExpiryKeptAndDropped(t *testing.T) {
+	store, dir, _ := newTestStore(t)
+	created, err := store.CreateFamily(bg, FamilyCreate{Primary: "main@example.com", Members: []string{"m1@example.com", "m2@example.com"}, ExpiresOn: strPtr("2027-01-15")})
+	if err != nil || created.Status != familyCreated || created.Group.ExpiresOn != "2027-01-15" || len(created.Warnings) != 0 {
+		t.Fatalf("新建 = %+v %v", created, err)
+	}
+	plain, err := store.CreateFamily(bg, FamilyCreate{Primary: "x@example.com", Members: []string{"y@example.com"}, ExpiresOn: strPtr("")})
+	if err != nil || plain.Group.ExpiresOn != "" {
+		t.Fatalf("空串等于没填 = %+v %v", plain, err)
+	}
+	// 新建落到已有组（主邮箱已是某组主邮箱）：到期日不采用，提示 expiry_ignored；与原组相同或没填时不提示
+	landed, err := store.CreateFamily(bg, FamilyCreate{Primary: "main@example.com", Members: []string{"m1@example.com", "m3@example.com"}, ExpiresOn: strPtr("2028-01-01")})
+	if err != nil || landed.Status != familyReplaced || landed.Group.ExpiresOn != "2027-01-15" || !slices.Contains(landed.Warnings, familyWarnExpiryIgnored) {
+		t.Fatalf("落到已有组 = %+v %v", landed, err)
+	}
+	for _, value := range []string{"2027-01-15", ""} {
+		dry, err := store.CreateFamily(bg, FamilyCreate{DryRun: true, Primary: "main@example.com", Members: []string{"m1@example.com"}, ExpiresOn: strPtr(value)})
+		if err != nil || slices.Contains(dry.Warnings, familyWarnExpiryIgnored) {
+			t.Fatalf("到期日与原组相同或没填 %q 不应提示 = %+v %v", value, dry, err)
+		}
+	}
+	// 录入替换成员、换主：保留原组的日期
+	if _, err := store.ImportFamilies(bg, FamilyImportInput{Text: "main@example.com\nm4@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := familyByPrimary(t, store, "main@example.com"); got.ExpiresOn != "2027-01-15" || !slices.Equal(got.Members, []string{"m4@example.com"}) {
+		t.Fatalf("录入替换成员后 = %+v", got)
+	}
+	if _, err := store.ImportFamilies(bg, FamilyImportInput{Text: "m4@example.com\nmain@example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	swapped := familyByPrimary(t, store, "m4@example.com")
+	if swapped.ExpiresOn != "2027-01-15" || swapped.ID != created.GroupID {
+		t.Fatalf("录入换主后 = %+v", swapped)
+	}
+	edited, err := store.UpdateFamily(bg, swapped.ID, FamilyUpdate{Primary: strPtr("main@example.com")})
+	if err != nil || edited.Status != familyPrimaryChanged || edited.ExpiryChanged || edited.Group.ExpiresOn != "2027-01-15" {
+		t.Fatalf("编辑换主后 = %+v %v", edited, err)
+	}
+	// 自动解散：把带日期的组的成员全部拉走 → 结果里带 expires_on（预览与确认一样）
+	for _, dryRun := range []bool{true, false} {
+		moved, err := store.UpdateFamily(bg, plain.GroupID, FamilyUpdate{DryRun: dryRun, Members: &[]string{"y@example.com", "m4@example.com"}})
+		if err != nil || len(moved.Dissolved) != 1 || moved.Dissolved[0].GroupID != created.GroupID || moved.Dissolved[0].ExpiresOn != "2027-01-15" {
+			t.Fatalf("自动解散 dry=%v = %+v %v", dryRun, moved, err)
+		}
+	}
+	data, _ := json.Marshal(FamilyBlockResult{Dissolved: []DissolvedGroup{{GroupID: groupA, Primary: "p@example.com"}}})
+	if bytes.Contains(data, []byte("expires_on")) {
+		t.Fatalf("没有日期的解散组不应带 expires_on: %s", data)
+	}
+	view, _ := store.View(bg, "")
+	if len(view.Families) != 1 || view.Families[0].ExpiresOn != "" {
+		t.Fatalf("自动解散后日期随组消失: %+v", view.Families)
+	}
+	if got := readFile(t, filepath.Join(dir, "families.json")); fileVersionOf(t, got) != 1 {
+		t.Fatalf("带日期的组没了应回到版本 1: %s", got)
+	}
+	// 录入里被拉空的组（自动解散）同样带日期；手动解散后消失，快照里还在
+	if _, err := store.UpdateFamily(bg, plain.GroupID, FamilyUpdate{ExpiresOn: strPtr("2027-06-30")}); err != nil {
+		t.Fatal(err)
+	}
+	imported, err := store.ImportFamilies(bg, FamilyImportInput{DryRun: true, Text: "z@example.com\ny@example.com\nm4@example.com\nmain@example.com"})
+	if err != nil || len(imported.Blocks) != 1 || len(imported.Blocks[0].Dissolved) != 1 || imported.Blocks[0].Dissolved[0].ExpiresOn != "2027-06-30" {
+		t.Fatalf("录入自动解散 = %+v %v", imported, err)
+	}
+	if _, err := store.DissolveFamily(bg, plain.GroupID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if view, _ := store.View(bg, ""); len(view.Families) != 0 {
+		t.Fatalf("解散后 = %+v", view.Families)
+	}
+	snapshots, _ := filepath.Glob(filepath.Join(dir, "snapshots", "families-*.json"))
+	found := false
+	for _, snapshot := range snapshots {
+		found = found || bytes.Contains(readFile(t, snapshot), []byte(`"expires_on": "2027-06-30"`))
+	}
+	if !found {
+		t.Fatal("解散前的快照里应还有日期")
 	}
 }

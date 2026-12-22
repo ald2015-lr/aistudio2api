@@ -135,6 +135,11 @@ type Part struct {
 	// 恢复媒体、号池又没有可用的 Drive 授权账号时，换回链接文本发送（与恢复之前相同），不让请求失败
 	RestoredLink bool   `json:"-"`
 	RestoredText string `json:"-"`
+	// ImageReferenceType 为 Gemini 原生请求里图片的参考图角色（imageMetadata.referenceType，见 api 层 applyImageReferences）：base_image、mask，
+	// 不是字符串或不认识的值为 invalid，没写与 REFERENCE_TYPE_UNSPECIFIED 为空；ImageReferencePath 为这张图片在客户端请求里的位置
+	// contents[I].parts[J]（报错用，只在 ImageReferenceType 非空时写）。只在协议层使用，交给生成服务之前清空；不参与编码与序列化
+	ImageReferenceType string `json:"-"`
+	ImageReferencePath string `json:"-"`
 }
 
 // SpeechMetadata 表示语音文本分段的说话人与风格
@@ -214,10 +219,20 @@ const (
 	ResponseModalityAudio ResponseModality = "AUDIO"
 )
 
-// ImageConfig 表示图片生成参数
+// ImageConfig 表示图片生成参数。Background、Task 为 NB3 范围（见 ImageV3Model）的背景与任务，取值已规范化（auto、transparent、opaque；
+// upscale、svg_layering）：协议层只在合并目录判为 NB3 范围时写入，编码层再按所选账户的目录决定是否发送（见 prepareImageConfigForAccount）。
+// omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
 type ImageConfig struct {
 	AspectRatio string `json:"aspect_ratio,omitempty"`
 	ImageSize   string `json:"image_size,omitempty"`
+	Background  string `json:"background,omitempty"`
+	Task        string `json:"task,omitempty"`
+	// FromChat 表示由 OpenAI Chat 顶层 image_config 写入：发送前按所选账户清掉不发送的项后都空了时整个去掉（与 Chat 没写 image_config 时
+	// 相同）；Gemini 写的空 imageConfig 照旧保留非 nil。不进序列化，请求日志参数与排查记录与原先相同
+	FromChat bool `json:"-"`
+	// ChatSizeAuto 表示 Chat 的 image_config.image_size 为 auto（协议层只对合并目录判为 NB3 范围的模型这样收下）：所选账户的目录行不在
+	// NB3 范围时不发送（按没写处理，见 prepareImageConfigForAccount）；Gemini 写的 imageSize auto 照旧原样交给编码层。不进序列化
+	ChatSizeAuto bool `json:"-"`
 }
 
 // VideoConfig 表示 Omni 视频输出设置，对应官网 Run settings 的 Aspect ratio、Video duration、Resolution、Frame rate 与 Video task；
@@ -350,8 +365,8 @@ type GenerateRequest struct {
 	// AntiTruncation 为抗截断参数（long-、full- 请求由生成服务按 ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP 在请求开始时填写，见 app/long_output.go 的
 	// prepareAntiTruncation）；为 nil 时按默认值（每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容、full- 用工具包裹），不参与编码
 	AntiTruncation *AntiTruncationOptions `json:"-"`
-	// Alias 为协议层按模型名整理之前的客户端设置与名称里的选项（只在文本对话模型上设置，见 RequestAlias）：额度用完改用其他模型时
-	// 按目标模型重新整理（MODEL_FALLBACKS，见 app/model_fallback.go），不参与编码
+	// Alias 为协议层按模型名整理之前的客户端设置与名称里的选项（只在文本对话模型，以及 Gemini 原生、OpenAI Chat 入口带后缀的 NB3 范围
+	// 图片模型上设置，见 RequestAlias）：额度用完改用其他模型时按目标模型重新整理（MODEL_FALLBACKS，见 app/model_fallback.go），不参与编码
 	Alias *RequestAlias `json:"-"`
 	// KeepAbnormalFinish 为按官方形状输出的 Gemini 原生接口：异常结束且没有输出时仍以该结束原因结束，不按 ABNORMAL_FINISH_ERROR
 	// 改成错误（见 abnormal_finish.go），不参与编码
@@ -368,8 +383,8 @@ type GenerateRequest struct {
 	// 交出来源事件时据此给事件置 AutoSearch。客户端声明的工具不在这里
 	autoTools []string
 	// autoSearchHandled 为这次 Generate 的搜索由自动打开内置工具负责（总条件成立、google_search 在可开集合里，见 autoToolPlan.searchHandled；
-	// 不论这次是否已提前打开）：抗截断范围内据此不写“要求联网但没开工具”（docs/auto-tools.md 4.6）。救援换号时随续写状态交出、原样恢复（与第一次
-	// Generate 的决定一致）
+	// 不论这次是否已提前打开）：抗截断范围内据此把“要求联网但没开工具”留到这次 Generate 结束再决定（noteAskSearchAtExit），本请求真的自动打开了搜索
+	// 或请求已带工具时才不写（docs/auto-tools.md 4.6）。救援换号时随续写状态交出、原样恢复（与第一次 Generate 的决定一致）
 	autoSearchHandled bool
 	// ResumeSwitch 为这个请求允许救援换号（docs/anti-truncation.md 3.12.4，由生成服务每次尝试设置）：指定账号、带已上传文件、Interaction 带图绑定、
 	// 借自补充池的跨号池账号、只能经 Build 处理（Playground 已返回输入超过账号上限）的请求不允许（遇到 429/401 照旧体面结束），降级判定请求允许。
@@ -386,8 +401,8 @@ type AntiTruncationOptions struct {
 	// wrapCheckVerdict）
 	MaxRounds int
 	// FailureError 为救不回时丢掉已写内容、返回 *AntiTruncationFailedError（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，默认 partial）；对全部 full-
-	// 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出已写内容）。明确拦截、策略提示帧
-	// 嫌疑与 MALFORMED_RESPONSE 第二次出现不受它影响
+	// 请求（客户端要求流式也管：full- 是一次性交付）与客户端要求非流式的 long- 请求生效（long- 的流式请求固定交出已写内容）。策略提示帧嫌疑与
+	// MALFORMED_RESPONSE 第二次出现不受它影响（上游拦截续写救不回时照它结束）
 	FailureError bool
 	// WrapDisabled 为 full- 请求不用工具包裹、一律改用结束标记加核对（FULL_OUTPUT_WRAP=false，默认开，docs/anti-truncation.md 3.6.2 第 1 条；
 	// MaxRounds 为 0 时不加标记，见 endMarkerSkipReason）
@@ -455,6 +470,20 @@ type Model struct {
 	// 不写进 JSON：账户目录指纹（accountCatalogFingerprint）按目录的 JSON 计算，写进去会让升级后全部账户的指纹变化、目录按过期重新同步；
 	// 写盘缓存保存 ListModels 原文、恢复时重新解析，这一项照样得到。多个账户的目录合并时取或（见 mergeModelInto）
 	ExtraHighThinking bool `json:"-"`
+	// ImageEightK 表示 Playground 目录的分辨率列表（field 77）含码 5（8K），且这一行属于 NB3 范围（见 ImageV3Model；不在范围的行总为假）：
+	// 只记下，暂不对外列出。ImageDefaultSize 为目录 field 91 换算后的默认分辨率（1K、2K、4K、512、8K），只在这一行属于 NB3 范围时有值。
+	// 两项都不写进 JSON，理由与 ExtraHighThinking 相同：账户目录指纹按目录的 JSON 计算，写进去会让升级后全部账户的指纹变化、目录按过期
+	// 重新同步；写盘缓存保存 ListModels 原文、恢复时重新解析，这两项照样得到。多个账户的目录合并时 8K 取或、默认分辨率取较大的一档
+	// （见 mergeModelInto）
+	ImageEightK      bool   `json:"-"`
+	ImageDefaultSize string `json:"-"`
+	// PlanLimitedAccounts、PlanServingAccounts、PlanBlockedAccounts 只在管理页目录中设置（见 CatalogModels 与 plan_status.go），只有有试用档记录
+	// （订阅不含此模型）的 Pro、Ultra 账户的模型才有：在这个模型上有挡着的记录的启用 Pro、Ultra 账户数（试用档实测不可用）、能接它普通生成请求的
+	// 启用账户数（可接）与只因试用档记录接不了的启用 Pro、Ultra 账户数（试用档不派）。账户目录、写盘缓存与公开目录里总为 0，按 omitempty 不写进
+	// JSON，账户目录指纹与改动前相同
+	PlanLimitedAccounts int `json:"plan_limited_accounts,omitempty"`
+	PlanServingAccounts int `json:"plan_serving_accounts,omitempty"`
+	PlanBlockedAccounts int `json:"plan_blocked_accounts,omitempty"`
 }
 
 // Usage 表示一次生成的 token 用量
@@ -564,12 +593,8 @@ type Event struct {
 	ContinuationErr error `json:"-"`
 	// ProviderReason 只出现在抗截断救不回、按 max_tokens 体面结束的结束事件上（见 docs/anti-truncation.md 3.15）：真实原因
 	// （interrupted、other、unspecified、malformed_function_call、unexpected_tool_call、malformed_response、too_many_tool_calls、
-	// missing_thought_signature、policy_frame），协议层写进 provider_finish_reason；其他结束事件为空
+	// missing_thought_signature、policy_frame；上游拦截续写救不回时为 interrupted），协议层写进 provider_finish_reason；其他结束事件为空
 	ProviderReason string `json:"-"`
-	// PromptBlocked 只出现在 long- 救援轮的请求被 promptFeedback 拦截、按内容拦截结束的结束事件上（判定表第 17 行，见 continuation.go）：
-	// 这时结束原因为 prompt_<拦截原因>，协议层只在带这个标志时按内容拦截写出。上游把结束原因写成 PROMPT_<X> 这类表外名称时，解码器
-	// 保留的 prompt_<x> 与这个标记同形，但不带标志，照未知的非标准原因处理（普通请求的输出不变）
-	PromptBlocked bool `json:"-"`
 	// Round 为搜索来源与引用事件所在的上游生成轮次（long- 续写从 0 计，其他事件与普通请求恒为 0）：来源的下标（ChunkIndices）只指向
 	// 这个事件自己的 Chunks，协议层的非流式累积按轮次合并多轮来源（docs/anti-truncation.md 3.10.3）
 	Round int `json:"-"`
@@ -577,10 +602,10 @@ type Event struct {
 	// （整篇一次放出时按放出的时刻算，速度会失真，docs/anti-truncation.md 3.20）；其他事件为零值
 	ReceivedAt time.Time `json:"-"`
 	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
-	// 抗截断按明确拦截处理，不续写、不重新生成（docs/anti-truncation.md 3.4）
+	// 抗截断照上游如实结束，不续写、不重新生成（docs/anti-truncation.md 3.4）
 	FinishUnreadable bool `json:"-"`
 	// CompletedTrailer 只出现在抗截断范围内的结束事件与经 Build 通道的结束事件上（Build 第 4 步起对所有请求，见 stream_break.go 的
-	// settleBuildStreamBreak）：完成帧 stop 已经收到、回答已经完整，之后流尾又报错（按正常完成），或完成帧为明确拦截等原因、按它如实结束之后
+	// settleBuildStreamBreak）：完成帧 stop 已经收到、回答已经完整，之后流尾又报错（按正常完成），或完成帧为读不出的结束原因等、按它如实结束之后
 	// 流尾又报错（见 completed_trailer.go），为那个流尾错误（*CompletedTrailerError，Finish 为完成帧的结束原因）。协议层照常按结束原因处理；生成服务据此写 WARN 与错误详情，照流内错误处理账号状态，这次结束不算模型资格验证成功
 	CompletedTrailer error `json:"-"`
 	// TrailingError 只出现在结束事件上：上游在已交给客户端的函数调用之后结束生成（流尾错误、流中断、拦截请求、内容策略类结束原因、

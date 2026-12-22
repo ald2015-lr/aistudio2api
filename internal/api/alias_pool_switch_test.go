@@ -144,7 +144,7 @@ func TestAliasCatalogMissRefreshes(t *testing.T) {
 
 	// 快照还新：不重算，仍解析不到，原名保持不变
 	fresh := aistudio.GenerateRequest{Model: "late-model-medium"}
-	if _, err := s.applyModelAlias(ctx, &fresh); err != nil {
+	if _, err := s.applyModelAlias(ctx, &fresh, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if fresh.Model != "late-model-medium" || drainCatalogCalls(service) != 0 {
@@ -154,7 +154,7 @@ func TestAliasCatalogMissRefreshes(t *testing.T) {
 	// 快照变旧：解析不到时同步重算一次，带后缀的名称当场换成目录模型名
 	ageAliasSnapshot(t, s, ctx, aliasMissRefreshAfter+time.Second)
 	request := aistudio.GenerateRequest{Model: "late-model-medium"}
-	if _, err := s.applyModelAlias(ctx, &request); err != nil {
+	if _, err := s.applyModelAlias(ctx, &request, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if request.Model != "late-model" || request.Alias == nil || request.Alias.Level != "medium" {
@@ -169,7 +169,7 @@ func TestAliasCatalogMissRefreshes(t *testing.T) {
 
 	// 刚重算过：目录里没有的名字不再重算（客户端一直发错名字也不会反复占账户池锁）
 	unknown := aistudio.GenerateRequest{Model: "missing-model-low"}
-	if _, err := s.applyModelAlias(ctx, &unknown); err != nil {
+	if _, err := s.applyModelAlias(ctx, &unknown, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if unknown.Model != "missing-model-low" || drainCatalogCalls(service) != 0 {
@@ -267,14 +267,14 @@ func TestSuffixWithInteractionConfig(t *testing.T) {
 	ctx := aistudio.ContextWithPoolScope(context.Background(), aistudio.PoolScopeNormal)
 
 	request := aistudio.GenerateRequest{Model: "gemini-4-neon-medium"}
-	if _, err := s.applyModelAlias(ctx, &request); err != nil {
+	if _, err := s.applyModelAlias(ctx, &request, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if request.Model != "gemini-4-neon" || request.Alias == nil || request.Alias.Level != "medium" {
 		t.Fatalf("带 [null,null,1,2] 的 Gemini 4 模型应按后缀改写：模型 = %s，别名 = %+v", request.Model, request.Alias)
 	}
 	omni := aistudio.GenerateRequest{Model: "gemini-omni-test-medium"}
-	if _, err := s.applyModelAlias(ctx, &omni); err != nil {
+	if _, err := s.applyModelAlias(ctx, &omni, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if omni.Model != "gemini-omni-test-medium" || omni.Alias != nil {
@@ -305,7 +305,7 @@ func TestAliasCatalogMissRefreshesAfterRuleChange(t *testing.T) {
 
 	// 规则没变、快照还新：不重算
 	before := aistudio.GenerateRequest{Model: "ruled-model-low"}
-	if _, err := s.applyModelAlias(ctx, &before); err != nil {
+	if _, err := s.applyModelAlias(ctx, &before, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if before.Model != "ruled-model-low" || drainCatalogCalls(service.switchingCatalogService) != 0 {
@@ -315,7 +315,7 @@ func TestAliasCatalogMissRefreshesAfterRuleChange(t *testing.T) {
 	// 规则变了（快照仍不到 aliasMissRefreshAfter）：解析不到时当场重算一次，带后缀的名称换成目录模型名
 	service.version.Add(1)
 	after := aistudio.GenerateRequest{Model: "ruled-model-low"}
-	if _, err := s.applyModelAlias(ctx, &after); err != nil {
+	if _, err := s.applyModelAlias(ctx, &after, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if after.Model != "ruled-model" || after.Alias == nil || after.Alias.Level != "low" {
@@ -326,7 +326,7 @@ func TestAliasCatalogMissRefreshesAfterRuleChange(t *testing.T) {
 	}
 	// 新快照记下了新版本：目录里没有的名字不再重算
 	unknown := aistudio.GenerateRequest{Model: "missing-model-low"}
-	if _, err := s.applyModelAlias(ctx, &unknown); err != nil {
+	if _, err := s.applyModelAlias(ctx, &unknown, generateEntry{}); err != nil {
 		t.Fatal(err)
 	}
 	if unknown.Model != "missing-model-low" || drainCatalogCalls(service.switchingCatalogService) != 0 {
@@ -345,7 +345,7 @@ func TestAliasSnapshotRecordsRuleVersion(t *testing.T) {
 	miss := func(stage string) {
 		t.Helper()
 		request := aistudio.GenerateRequest{Model: "missing-model-low"}
-		if _, err := s.applyModelAlias(ctx, &request); err != nil {
+		if _, err := s.applyModelAlias(ctx, &request, generateEntry{}); err != nil {
 			t.Fatal(err)
 		}
 		if calls := drainCatalogCalls(service.switchingCatalogService); calls != 0 {

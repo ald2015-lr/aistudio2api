@@ -133,7 +133,7 @@ func TestAutoToolUpstreamRejected(t *testing.T) {
 	if first.err != nil || len(first.calls) != 2 || autoWire6(t, first.calls[0]) != autoSearchWire || !autoNoTools(t, first.calls[1]) {
 		t.Fatalf("H1：错误 %v，上游 %d 次", first.err, len(first.calls))
 	}
-	if got := autoEventDigest(first.events); got != "reasoning=想| ; text=答| ; usage=10/5/15 ; finish=stop|||false|false" {
+	if got := autoEventDigest(first.events); got != "reasoning=想| ; text=答| ; usage=10/5/15 ; finish=stop|||false" {
 		t.Fatalf("H1：事件 = %s", got)
 	}
 	infos, notes := autoAutoLines(first)
