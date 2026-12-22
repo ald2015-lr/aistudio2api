@@ -174,10 +174,10 @@ const zhCN = {
   'logs.truncRecoveryRaw': '抗截断：{value}',
   'logs.truncSwitches': '换号 {count} 次',
   'logs.truncSwitchesHelp':
-    '续写中遇到额度用完（429）或登录失效（401），换到另一个账号接着写（每个请求最多换 2 次，只认 429 与 401）',
+    '续写中遇到额度用完（429）或登录失效（401），换到另一个账号接着写（每个请求最多换 2 次，只认 429 与 401；另外内容拦截换写法到“略过这一段”时可选换号 1 次，见 ANTI_TRUNCATION_BLOCK_SWITCH，计入这 2 次）',
   'logs.truncSwitchFailed': '换号未成功',
   'logs.truncSwitchFailedHelp':
-    '最后一次因额度用完（429）或登录失效（401）要换号接着写时没有换成（没有可换的账号、登录失效或额度的换号上限或每请求账号上限用完、过载刹车等），按救不回处理：交出已写内容，或按配置返回错误',
+    '最后一次因额度用完（429）、登录失效（401）或内容拦截换写法到“略过这一段”时的拦截换号（ANTI_TRUNCATION_BLOCK_SWITCH）要换号接着写时没有换成（没有可换的账号、拦截换号时没有其他已启动的 Worker、登录失效或额度的换号上限或每请求账号上限用完、过载刹车等），按救不回处理：交出已写内容，或按配置返回错误',
   'logs.truncBlockRewrite': '拦截后换写法续写',
   'logs.truncBlockRewriteHelp':
     '已经输出之后被上游以内容类原因（safety、recitation、blocklist、prohibited_content、spii）拦截，同一断点原样续写之后仍被拦截，改为用自己的话、按一般读者可读的写法或只写概要接着写（ANTI_TRUNCATION_BLOCK_RETRIES）。只改本服务自己写的续写提示，用户内容不改；救回的部分可能比原来更概括',
@@ -187,6 +187,9 @@ const zhCN = {
   'logs.truncRollback': '拦截后退回上一句',
   'logs.truncRollbackHelp':
     '换写法续写期间又被上游以内容类原因拦截，那一轮还没交给客户端的半句被丢掉，从上一个完整句子接着写：客户端没有收到这半句，也不会看到它被重写（只丢还没交出的部分，已交出的内容不改）',
+  'logs.truncBlockSwitch': '拦截后换号',
+  'logs.truncBlockSwitchHelp':
+    '换写法到最后一级（略过这一段）时改在另一个账号上发（ANTI_TRUNCATION_BLOCK_SWITCH）：每个请求最多 1 次，计入换号次数。上游对同样的输入给出同样的回复，换号不提高救回率，只是把这一轮放到另一个账号上；被换下的账号不冷却、不计失败',
   'logs.truncWrap': '工具包裹',
   'logs.truncWrapHelp':
     'full- 请求让模型通过内部函数 final 分段交付，网关还原成普通文字，并据此判断有没有写完；客户端看不到函数调用',
@@ -551,6 +554,9 @@ const zhCN = {
   'settings.antiTruncationBlockRetries': '内容拦截后最多再换几种写法',
   'settings.antiTruncationBlockRetriesHelp':
     '0 到 3，默认 3。已经输出之后被上游以内容类原因（safety、recitation、blocklist、prohibited_content、spii）拦截、同一断点原样续写之后仍被拦截时，最多再换几种写法接着写：1 用自己的话、一般读者可读；2 再加“下一段只写概要”；3 再加“略过下一段”（回复里会少一段）。只改本服务自己写的续写提示，用户内容一个字不改；每一份输出照样经过上游的检查。换写法期间被拦那一轮还没交出的半句丢掉，从上一个完整句子接着写。写出 1KB 以上新正文算新断点，从原样续写重新开始；每一轮仍占救援轮数。救回的部分可能更概括或略过一段。0：按原规则，同一拦截原因连续 2 次就停，不换写法、不回退。其他拦截原因（language、image_*、账号被限制类与本服务不认识的原因）不换写法，同一原因连续 2 次就停。对应 ANTI_TRUNCATION_BLOCK_RETRIES。',
+  'settings.antiTruncationBlockSwitch': '略过这一段时换一个账号发',
+  'settings.antiTruncationBlockSwitchHelp':
+    '默认关闭。换写法到最后一级（略过下一段，内容拦截后最多再换几种写法为 3 时才有）时，这一轮改在另一个账号上发：每个请求最多 1 次，计入每请求 2 次换号，只用已经启动的账号，换不到时交出已写内容。上游对同样的输入给出同样的回复，换号不提高救回率，只是把这一轮放到另一个账号上；被换下的账号不冷却、不复核、不计失败。只对上面 5 个内容类原因，账号被限制类与本服务不认识的拦截原因一律不换号。请求卡片标“拦截后换号”。对应 ANTI_TRUNCATION_BLOCK_SWITCH。',
   'settings.fullOutputWrap': 'full- 用工具包裹',
   'settings.fullOutputWrapHelp':
     '开启（默认）时，能包裹的 full- 请求让模型通过内部函数 final 分段交付、写完的那一段标明写完，网关据此判断有没有写完并还原成普通文字，客户端看不到函数调用。只包模型输出：客户端写的用户消息、系统提示与历史原文一字不改，只在系统指令末尾追加一段交付格式说明；降级后的续写轮去掉 final。带函数声明、Google 内置工具（含 -online）、结构化输出、tool_choice=none、历史里有函数调用或以模型轮结尾、官网续写模型的请求不包裹（能加结束标记的改用结束标记）；模型不配合（发一段就停等）时本请求自动降级为结束标记，同一模型连续 3 次发一段就停时暂停包裹 30 分钟。关闭后 full- 一律改用结束标记 [[END]]，缺标记时发一轮核对。对应 FULL_OUTPUT_WRAP。',
@@ -2699,10 +2705,10 @@ const en: Record<TranslationKey, string> = {
   'logs.truncRecoveryRaw': 'Anti-truncation: {value}',
   'logs.truncSwitches': 'Switched account {count} time(s)',
   'logs.truncSwitchesHelp':
-    'Quota ran out (429) or the sign-in expired (401) while continuing, and another account continued the reply (at most 2 switches per request, only for 429 and 401)',
+    'Quota ran out (429) or the sign-in expired (401) while continuing, and another account continued the reply (at most 2 switches per request, only for 429 and 401; in addition, the "leave the passage out" step of the content-block rewriting can switch accounts once, see ANTI_TRUNCATION_BLOCK_SWITCH, counted in the 2)',
   'logs.truncSwitchFailed': 'Account switch failed',
   'logs.truncSwitchFailedHelp':
-    'The last switch to another account after quota ran out (429) or the sign-in expired (401) did not happen (no account to switch to, the sign-in or quota switch limit or the per-request account limit was used up, the overload brake, and so on), so the reply was treated as not recovered: the text written so far was returned, or an error as configured',
+    'The last switch to another account after quota ran out (429), the sign-in expired (401) or the "leave the passage out" step of the content-block rewriting asked for a switch (ANTI_TRUNCATION_BLOCK_SWITCH) did not happen (no account to switch to, no other started Worker for a switch after a content block, the sign-in or quota switch limit or the per-request account limit was used up, the overload brake, and so on), so the reply was treated as not recovered: the text written so far was returned, or an error as configured',
   'logs.truncBlockRewrite': 'Rewritten after a block',
   'logs.truncBlockRewriteHelp':
     "Output was cut off by an upstream content block (safety, recitation, blocklist, prohibited_content, spii) and blocked again after a plain continuation at the same point, so the reply was continued in the model's own words for a general audience, or with a short summary of the next passage (ANTI_TRUNCATION_BLOCK_RETRIES). Only the continuation prompt written by this service changes, never the user's content; the rescued part may be more general than the original",
@@ -2712,6 +2718,9 @@ const en: Record<TranslationKey, string> = {
   'logs.truncRollback': 'Rolled back after a block',
   'logs.truncRollbackHelp':
     'Blocked again by an upstream content block while the reply was being continued in a different way, so the unfinished sentence of that round, which had not reached the client yet, was dropped and writing resumed from the last complete sentence: the client never received that half sentence or saw it rewritten (only text not yet delivered is dropped; delivered text is never changed)',
+  'logs.truncBlockSwitch': 'Switched account after a block',
+  'logs.truncBlockSwitchHelp':
+    'The last rewriting step (leaving the passage out) was sent from another account (ANTI_TRUNCATION_BLOCK_SWITCH): at most once per request, counted in the account switches. The upstream gives the same reply to the same input, so switching does not raise the rescue rate; it only moves that round to another account. The account switched away from is not cooled down or counted as a failure',
   'logs.truncWrap': 'Tool wrapping',
   'logs.truncWrapHelp':
     'The full- request had the model deliver the reply in chunks through the internal function final; the gateway turned them back into plain text and used them to tell whether the reply was finished. The client never sees the function call',
@@ -3089,6 +3098,9 @@ const en: Record<TranslationKey, string> = {
   'settings.antiTruncationBlockRetries': 'Rewrites after a content block',
   'settings.antiTruncationBlockRetriesHelp':
     "0 to 3, default 3. When output is cut off by an upstream content block (safety, recitation, blocklist, prohibited_content, spii) and blocked again after a plain continuation at the same point, the most extra ways of writing to try: 1 in the model's own words, suitable for a general audience; 2 also a short summary of the next passage; 3 also leaving the next passage out (the reply is missing a passage). Only the continuation prompt written by this service changes, never a word of the user's content, and every output still goes through the upstream checks. While rewriting, the unfinished sentence of a blocked round that has not been delivered yet is dropped and writing resumes from the last complete sentence. More than 1 KB of new text starts a new point that begins again with a plain continuation; every round still counts toward the rescue rounds. The rescued part may be more general or skip a passage. 0: the original rule, stopping when the same block reason comes twice in a row, without rewriting or rolling back. Other block reasons (language, image_*, account restrictions and reasons this service does not know) are not rewritten and stop when the same reason comes twice in a row. Same as ANTI_TRUNCATION_BLOCK_RETRIES.",
+  'settings.antiTruncationBlockSwitch': 'Switch accounts for the skip step',
+  'settings.antiTruncationBlockSwitchHelp':
+    'Off by default. When the rewriting reaches its last step (leaving the next passage out, which only exists with 3 rewrites after a content block), that round is sent from another account: at most once per request, counted in the 2 account switches per request, only already started accounts are used, and when none is available the text written so far is returned. The upstream gives the same reply to the same input, so switching does not raise the rescue rate; it only moves that round to another account. The account switched away from is not cooled down, rechecked or counted as a failure. Only for the 5 content reasons above; account restrictions and block reasons this service does not know never switch accounts. Request cards show "Switched account after a block". Same as ANTI_TRUNCATION_BLOCK_SWITCH.',
   'settings.fullOutputWrap': 'Tool wrapping for full-',
   'settings.fullOutputWrapHelp':
     "When on (default), full- requests that can be wrapped have the model deliver the reply in chunks through the internal function final and mark the chunk that finishes the reply; the gateway uses this to tell whether the reply is finished and turns it back into plain text, so the client never sees the function call. Only the model output is wrapped: the client's user messages, system prompt and history are left as written, and only a delivery-format note is appended to the system instruction; after a fallback, continuation rounds drop final. Requests with function declarations, Google built-in tools (including -online), structured output, tool_choice=none, function calls in the history or a trailing model turn, and models with official continuation are not wrapped (they use the end marker where it applies). When the model does not cooperate (for example stops after one chunk) the request falls back to the end marker, and a model that stops after one chunk 3 times in a row is not wrapped for 30 minutes. When off, full- always uses the end marker [[END]] with one check round when it is missing. Same as FULL_OUTPUT_WRAP.",

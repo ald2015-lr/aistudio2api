@@ -356,7 +356,7 @@ func TestBlockLadderNoProgressContinues(t *testing.T) {
 }
 
 // TestBlockLadderIneligibleReasons 不进阶梯的拦截原因（language、provider_N、解码器保留的未知名称、image_*）与原规则逐字节相同：调用 2 次，
-// 同一拦截原因连续 2 次就停（same_cause），没有 block_* 标志，续写轮为 ContinuationPrompt；允许救援换号也不换号
+// 同一拦截原因连续 2 次就停（same_cause），没有 block_* 标志，续写轮为 ContinuationPrompt；允许救援换号、打开拦截换号也不换号
 func TestBlockLadderIneligibleReasons(t *testing.T) {
 	model, defaults := rescueModel()
 	done := ladderRound("完。", ladderDone)
@@ -369,7 +369,7 @@ func TestBlockLadderIneligibleReasons(t *testing.T) {
 	} {
 		t.Run(test.reason, func(t *testing.T) {
 			request := rescueRequest(model.ID)
-			request.ResumeSwitch = true
+			request.ResumeSwitch, request.AntiTruncation = true, &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, BlockSwitch: true}
 			observation := sameAsLegacy(t, model, defaults, []string{ladderRound("第一段", test.frame), ladderRound("第二段", test.frame), done}, request)
 			result := observation.result()
 			if len(observation.calls) != 2 || result.Stop != "同因重复："+test.reason+" 连续 2 次" ||
@@ -733,12 +733,13 @@ func countingVariantContext(ctx context.Context, calls *atomic.Int32) context.Co
 }
 
 // TestRescuePromptFeedbackIdentical 第 17 行：级 2 的请求被 promptFeedback 拦截，重发与被拦的那次编码字节完全相同（提示、模型轮、思考、上限、
-// 随机后缀，包裹的回执指令同样沿用），不进阶梯（不改级）；再被拦截时按同因重复停。换输入函数不被调用
+// 随机后缀，包裹的回执指令同样沿用），不进阶梯（不改级）；再被拦截时按同因重复停。换输入函数不被调用；允许救援换号、打开拦截换号也不换号
 func TestRescuePromptFeedbackIdentical(t *testing.T) {
 	model, defaults := rescueModel()
 	feedback := longStream(`[null,[1]]`)
 	request := rescueRequest(model.ID)
 	request.Contents[0].Parts[0].Text += zeroWidthNonce
+	request.ResumeSwitch, request.AntiTruncation = true, &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, BlockSwitch: true}
 	for _, again := range []bool{false, true} {
 		t.Run(fmt.Sprintf("again=%v", again), func(t *testing.T) {
 			last := ladderRound("完。", ladderDone)

@@ -1616,11 +1616,11 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	if value.LongOutputMaxTokens != nil {
 		longOutputMaxTokens = *value.LongOutputMaxTokens
 	}
-	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：旧版页面保存时不带这些字段，沿用现值（关闭与 0 轮、0 种换写法都是有效值，不能用零值判断是否
-	// 缺省）；轮数超出 0 到 8、写出方式不是 partial 或 error、换写法超出 0 到 3 时由下面的 Validate 拒绝保存
+	// 抗截断（ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP）：旧版页面保存时不带这些字段，沿用现值（关闭与 0 轮、0 种换写法、拦截不换号都是有效值，不能用
+	// 零值判断是否缺省）；轮数超出 0 到 8、写出方式不是 partial 或 error、换写法超出 0 到 3 时由下面的 Validate 拒绝保存
 	antiTruncationEnabled, antiTruncationMaxRounds := saved.AntiTruncationEnabled, saved.AntiTruncationMaxRounds
 	antiTruncationFailure, fullOutputWrap := saved.AntiTruncationNonstreamFailure, saved.FullOutputWrap
-	antiTruncationBlockRetries := saved.AntiTruncationBlockRetries
+	antiTruncationBlockRetries, antiTruncationBlockSwitch := saved.AntiTruncationBlockRetries, saved.AntiTruncationBlockSwitch
 	if value.AntiTruncationEnabled != nil {
 		antiTruncationEnabled = *value.AntiTruncationEnabled
 	}
@@ -1635,6 +1635,9 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	}
 	if value.AntiTruncationBlockRetries != nil {
 		antiTruncationBlockRetries = *value.AntiTruncationBlockRetries
+	}
+	if value.AntiTruncationBlockSwitch != nil {
+		antiTruncationBlockSwitch = *value.AntiTruncationBlockSwitch
 	}
 	if value.FullOutputWrap != nil {
 		fullOutputWrap = *value.FullOutputWrap
@@ -1808,6 +1811,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 		AntiTruncationMaxRounds:        antiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: antiTruncationFailure,
 		AntiTruncationBlockRetries:     antiTruncationBlockRetries,
+		AntiTruncationBlockSwitch:      antiTruncationBlockSwitch,
 		FullOutputWrap:                 fullOutputWrap,
 		// 自动打开内置工具
 		AutoBuiltinTools: autoBuiltinTools,
@@ -2530,6 +2534,7 @@ func runtimeConfigDTO(cfg config.Config) api.RuntimeConfig {
 		AntiTruncationMaxRounds:        &antiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: &antiTruncationFailure,
 		AntiTruncationBlockRetries:     &antiTruncationBlockRetries,
+		AntiTruncationBlockSwitch:      &cfg.AntiTruncationBlockSwitch,
 		FullOutputWrap:                 &cfg.FullOutputWrap,
 		// 自动打开内置工具（读取时总是返回）
 		AutoBuiltinTools: &autoBuiltinTools,

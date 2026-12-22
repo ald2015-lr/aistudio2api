@@ -416,6 +416,9 @@ type AntiTruncationOptions struct {
 	BlockLegacy bool
 	// BlockRetries 为同一断点在原样续写之后最多再换几种写法（1–3）；0 按默认 3（零值即默认，结构体仍可用 == 比较）
 	BlockRetries int
+	// BlockSwitch 为拦截救援阶梯第 4 级（略过这一段）改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH，默认 false；每请求最多 1 次，计入每请求 2 次
+	// 救援换号，见 resume.go 的 BlockedSwitchError 与 docs/anti-truncation.md 3.12、3.14.6）
+	BlockSwitch bool
 }
 
 // AntiTruncationFailedError 为抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，见 docs/anti-truncation.md 3.7.4）：

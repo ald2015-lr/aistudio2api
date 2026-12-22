@@ -16,7 +16,8 @@ import (
 // 模型名带 long-、full- 前缀的自动续写与抗截断（续写与判定见 aistudio/continuation.go、rescue.go，full- 的一次性交付见 aistudio/full_output.go，
 // 前缀解析见 api/model_alias.go，方案见 docs/anti-truncation.md）。生成服务这一侧负责：
 //   - 开关、默认总上限与抗截断设置（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS 与 ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、
-//     ANTI_TRUNCATION_NONSTREAM_FAILURE、ANTI_TRUNCATION_BLOCK_RETRIES、FULL_OUTPUT_WRAP，都可热更新、每个请求开始时取一份）：LONG_OUTPUT_ENABLED=false 时 long- 按普通请求处理，
+//     ANTI_TRUNCATION_NONSTREAM_FAILURE、ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、FULL_OUTPUT_WRAP，都可热更新、每个请求开始时取一份）：
+//     LONG_OUTPUT_ENABLED=false 时 long- 按普通请求处理，
 //     ANTI_TRUNCATION_ENABLED=false 时 full- 按普通请求处理、long- 回到抗截断之前的规则（见 aistudio/legacy_long.go）；其余照设置给请求填上抗截断参数
 //     （见 prepareAntiTruncation）；
 //   - 在 Playground GenerateContent 与 Build 通道续写（第 4 步起 Build 也挂续写计划，各轮按 Gemini API 格式发送，见 aistudio/build.go）：
@@ -82,19 +83,21 @@ func (service *trackedService) setLongOutput(enabled bool, maxTokens int) {
 	service.longOutputMaxTokens.Store(int64(maxTokens))
 }
 
-// antiTruncationSettings 为抗截断的 5 项设置（docs/anti-truncation.md 3.2.3）：enabled 为总开关（ANTI_TRUNCATION_ENABLED），maxRounds 为每个请求
+// antiTruncationSettings 为抗截断的 6 项设置（docs/anti-truncation.md 3.2.3）：enabled 为总开关（ANTI_TRUNCATION_ENABLED），maxRounds 为每个请求
 // 最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0 到 8），failureError 为救不回时返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error），blockRetries 为
-// 内容拦截后同一断点最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，0 到 3，0 按原规则，3.14.6），wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）。
-// 结束标记、上游静默 90 秒与换号 2 次是代码常量，不在这里
+// 内容拦截后同一断点最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，0 到 3，0 按原规则，3.14.6），blockSwitch 为拦截救援阶梯第 4 级改在新账号上发
+// （ANTI_TRUNCATION_BLOCK_SWITCH，默认 false，3.12），wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）。结束标记、上游静默 90 秒与换号 2 次是代码常量，
+// 不在这里
 type antiTruncationSettings struct {
 	enabled      bool
 	maxRounds    int
 	failureError bool
 	blockRetries int
+	blockSwitch  bool
 	wrap         bool
 }
 
-// defaultAntiTruncationSettings 为没有应用过配置时的设置（与 config.Default 相同：开启、5 轮、partial、换写法 3 种、包裹）
+// defaultAntiTruncationSettings 为没有应用过配置时的设置（与 config.Default 相同：开启、5 轮、partial、换写法 3 种、拦截不换号、包裹）
 var defaultAntiTruncationSettings = antiTruncationSettings{
 	enabled: true, maxRounds: aistudio.AntiTruncationDefaultRounds, blockRetries: aistudio.AntiTruncationDefaultBlockRetries, wrap: true,
 }
@@ -106,6 +109,7 @@ func antiTruncationSettingsOf(cfg config.Config) antiTruncationSettings {
 		maxRounds:    cfg.AntiTruncationMaxRounds,
 		failureError: config.AntiTruncationFailureOrDefault(cfg.AntiTruncationNonstreamFailure) == config.AntiTruncationFailureError,
 		blockRetries: cfg.AntiTruncationBlockRetries,
+		blockSwitch:  cfg.AntiTruncationBlockSwitch,
 		wrap:         cfg.FullOutputWrap,
 	}
 }
@@ -117,14 +121,16 @@ func (settings antiTruncationSettings) summary() string {
 		failure = config.AntiTruncationFailureError
 	}
 	return fmt.Sprintf("ANTI_TRUNCATION_ENABLED=%t | ANTI_TRUNCATION_MAX_ROUNDS=%d | ANTI_TRUNCATION_NONSTREAM_FAILURE=%s | FULL_OUTPUT_WRAP=%t"+
-		" | ANTI_TRUNCATION_BLOCK_RETRIES=%d", settings.enabled, settings.maxRounds, failure, settings.wrap, settings.blockRetries)
+		" | ANTI_TRUNCATION_BLOCK_RETRIES=%d | ANTI_TRUNCATION_BLOCK_SWITCH=%t", settings.enabled, settings.maxRounds, failure, settings.wrap,
+		settings.blockRetries, settings.blockSwitch)
 }
 
-// options 返回按这份设置填写的请求抗截断参数（ANTI_TRUNCATION_BLOCK_RETRIES=0 为 BlockLegacy：上游内容拦截按原规则，与加入拦截救援阶梯之前逐字节相同）
+// options 返回按这份设置填写的请求抗截断参数（ANTI_TRUNCATION_BLOCK_RETRIES=0 为 BlockLegacy：上游内容拦截按原规则，与加入拦截救援阶梯之前逐字节相同；
+// ANTI_TRUNCATION_BLOCK_SWITCH 为 BlockSwitch）
 func (settings antiTruncationSettings) options() aistudio.AntiTruncationOptions {
 	return aistudio.AntiTruncationOptions{
 		MaxRounds: settings.maxRounds, FailureError: settings.failureError, WrapDisabled: !settings.wrap, Disabled: !settings.enabled,
-		BlockLegacy: settings.blockRetries == 0, BlockRetries: settings.blockRetries,
+		BlockLegacy: settings.blockRetries == 0, BlockRetries: settings.blockRetries, BlockSwitch: settings.blockSwitch,
 	}
 }
 
@@ -530,11 +536,16 @@ func (service *trackedService) continuationFailureState(attempt continuationAtte
 	}
 }
 
-// continuationSwitchingMessage 为这一轮因账号失败准备换号接着写的进度行（WARN，只写日志，不含正文）
+// continuationSwitchingMessage 为这一轮因账号失败准备换号接着写的进度行（WARN，只写日志，不含正文）；拦截救援阶梯第 4 级的拦截换号
+// （aistudio.BlockedSwitchError，docs/anti-truncation.md 3.14.6）写“被上游拦截，准备换号接着写”，不写错误（原因已是“上游拦截（<原因>）”）
 func continuationSwitchingMessage(progress aistudio.ContinuationProgress) string {
 	finish := progress.RoundFinish
 	if finish == "" {
 		finish = "-"
+	}
+	if aistudio.BlockedSwitch(progress.Err) {
+		return fmt.Sprintf("自动续写 | 第 %d 轮被上游拦截，准备换号接着写 | 方式=%s | 本轮结束原因=%s | 原因=%s | 已输出=%d 字节 | 累计输出=%d | 总上限=%d",
+			progress.Round, progress.Mode, finish, progress.Stop, progress.VisibleBytes, progress.Output, progress.Total)
 	}
 	return fmt.Sprintf("自动续写 | 第 %d 轮因账号失败准备换号接着写 | 方式=%s | 本轮结束原因=%s | 原因=%s | 已输出=%d 字节 | 累计输出=%d | 总上限=%d | 错误=%s",
 		progress.Round, progress.Mode, finish, progress.Stop, progress.VisibleBytes, progress.Output, progress.Total, progressReason(progress.Err))

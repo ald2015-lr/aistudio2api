@@ -151,6 +151,7 @@ var configKeys = [...]string{
 	"ANTI_TRUNCATION_MAX_ROUNDS",
 	"ANTI_TRUNCATION_NONSTREAM_FAILURE",
 	"ANTI_TRUNCATION_BLOCK_RETRIES",
+	"ANTI_TRUNCATION_BLOCK_SWITCH",
 	"FULL_OUTPUT_WRAP",
 	"AUTO_BUILTIN_TOOLS",
 	"DOWNGRADE_GUARD",
@@ -360,6 +361,10 @@ type Config struct {
 	// 一般读者可读，2 再加“只写概要”，3 再加“略过这一段”；每一轮仍占救援轮数。0 表示按原规则：同一拦截原因连续 2 次就停，不换写法（与加入这一项
 	// 之前逐字节相同）。Config{} 字面量为 0
 	AntiTruncationBlockRetries int `json:"anti_truncation_block_retries"`
+	// AntiTruncationBlockSwitch 为上述阶梯的第 4 级（略过这一段，ANTI_TRUNCATION_BLOCK_RETRIES=3 时才有）是否改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH，
+	// 默认 false，保存后对新请求立即生效，docs/anti-truncation.md 3.12、3.14.6）：每请求最多 1 次，计入每请求 2 次救援换号；被换下的账号不冷却。
+	// 上游对同样的输入给出同样的回复，换号不提高救回率，只是把这一轮放到另一个账号上；账号级原因一律不换号。Config{} 字面量为 false（即默认）
+	AntiTruncationBlockSwitch bool `json:"anti_truncation_block_switch"`
 	// FullOutputWrap 为 full- 请求是否用工具包裹（FULL_OUTPUT_WRAP，默认开启，保存后对新请求立即生效）：关闭时 full- 一律改用结束标记
 	// [[END]] 加核对（docs/anti-truncation.md 3.6.2 第 1 条；ANTI_TRUNCATION_MAX_ROUNDS=0 时不加标记，见 docs/protocol.md 的结束标记一节）
 	FullOutputWrap bool `json:"full_output_wrap"`
@@ -519,7 +524,7 @@ func Default() Config {
 		// 坏 IP 自动换的上限（config.Config{} 字面量为 0，即不自动换）
 		ProxyPoolFixedAutoReplace: DefaultProxyPoolFixedAutoReplace,
 		// 抗截断（docs/anti-truncation.md 3.2.3）：总开关开启、每请求最多救援 5 轮、救不回时交出已写内容、内容拦截后最多再换 3 种写法、
-		// full- 用工具包裹
+		// 阶梯第 4 级不换号（AntiTruncationBlockSwitch 零值）、full- 用工具包裹
 		AntiTruncationEnabled:          true,
 		AntiTruncationMaxRounds:        defaultAntiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: AntiTruncationFailurePartial,
@@ -726,8 +731,8 @@ func Load(path string) (Config, error) {
 		cfg.LongOutputMaxTokens = parsed
 		return nil
 	})
-	// 抗截断：空值沿用默认（开启、5 轮、partial、换写法 3 种、包裹）；写法无效时按默认值启动并记入无效项（管理页顶部列出），轮数超出 0 到 8、
-	// 换写法超出 0 到 3 由联动校验改回默认值并记入无效项
+	// 抗截断：空值沿用默认（开启、5 轮、partial、换写法 3 种、拦截不换号、包裹）；写法无效时按默认值启动并记入无效项（管理页顶部列出），
+	// 轮数超出 0 到 8、换写法超出 0 到 3 由联动校验改回默认值并记入无效项
 	boolean("ANTI_TRUNCATION_ENABLED", true, &cfg.AntiTruncationEnabled)
 	integer("ANTI_TRUNCATION_MAX_ROUNDS", true, parseNonNegativeInt, &cfg.AntiTruncationMaxRounds)
 	_ = loader.field("ANTI_TRUNCATION_NONSTREAM_FAILURE", true, func(value string) error {
@@ -739,6 +744,7 @@ func Load(path string) (Config, error) {
 		return nil
 	})
 	integer("ANTI_TRUNCATION_BLOCK_RETRIES", true, parseAntiTruncationBlockRetries, &cfg.AntiTruncationBlockRetries)
+	boolean("ANTI_TRUNCATION_BLOCK_SWITCH", true, &cfg.AntiTruncationBlockSwitch)
 	boolean("FULL_OUTPUT_WRAP", true, &cfg.FullOutputWrap)
 	// 自动打开内置工具：不分大小写、去首尾空白，空值沿用默认 early；false、0、no、none、disable、disabled 按 off，true、1、yes、on、enable、enabled
 	// 按 early；其他写法无效时按默认值启动并记入无效项（管理页顶部列出）
@@ -915,6 +921,7 @@ func (c Config) saveValues(kept map[string]string) map[string]string {
 	values["ANTI_TRUNCATION_MAX_ROUNDS"] = strconv.Itoa(c.AntiTruncationMaxRounds)
 	values["ANTI_TRUNCATION_NONSTREAM_FAILURE"] = AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure)
 	values["ANTI_TRUNCATION_BLOCK_RETRIES"] = strconv.Itoa(c.AntiTruncationBlockRetries)
+	values["ANTI_TRUNCATION_BLOCK_SWITCH"] = strconv.FormatBool(c.AntiTruncationBlockSwitch)
 	values["FULL_OUTPUT_WRAP"] = strconv.FormatBool(c.FullOutputWrap)
 	// 自动打开内置工具（按规范写法，小写；空值写默认 early）
 	values["AUTO_BUILTIN_TOOLS"] = AutoBuiltinToolsOrDefault(c.AutoBuiltinTools)
@@ -1138,6 +1145,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		AntiTruncationMaxRounds        int    `json:"anti_truncation_max_rounds"`
 		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
 		AntiTruncationBlockRetries     int    `json:"anti_truncation_block_retries"`
+		AntiTruncationBlockSwitch      bool   `json:"anti_truncation_block_switch"`
 		FullOutputWrap                 bool   `json:"full_output_wrap"`
 		// 自动打开内置工具（docs/auto-tools.md 2.1）
 		AutoBuiltinTools string `json:"auto_builtin_tools"`
@@ -1209,6 +1217,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		AntiTruncationMaxRounds:        c.AntiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure),
 		AntiTruncationBlockRetries:     c.AntiTruncationBlockRetries,
+		AntiTruncationBlockSwitch:      c.AntiTruncationBlockSwitch,
 		FullOutputWrap:                 c.FullOutputWrap,
 		// 自动打开内置工具
 		AutoBuiltinTools: AutoBuiltinToolsOrDefault(c.AutoBuiltinTools),
@@ -1279,11 +1288,12 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		Media                  *mediaSettingsJSON `json:"media"`
 		// 固定分配下坏 IP 自动换的上限：旧数据没有这一项时为默认 10
 		ProxyPoolFixedAutoReplace *int `json:"proxy_pool_fixed_auto_replace"`
-		// 抗截断：旧数据没有这些字段时为默认值（开启、5 轮、partial、换写法 3 种、包裹）
+		// 抗截断：旧数据没有这些字段时为默认值（开启、5 轮、partial、换写法 3 种、拦截不换号、包裹）
 		AntiTruncationEnabled          *bool  `json:"anti_truncation_enabled"`
 		AntiTruncationMaxRounds        *int   `json:"anti_truncation_max_rounds"`
 		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
 		AntiTruncationBlockRetries     *int   `json:"anti_truncation_block_retries"`
+		AntiTruncationBlockSwitch      bool   `json:"anti_truncation_block_switch"`
 		FullOutputWrap                 *bool  `json:"full_output_wrap"`
 		// 自动打开内置工具：旧数据没有这一项时为默认 early
 		AutoBuiltinTools string `json:"auto_builtin_tools"`
@@ -1437,6 +1447,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		AntiTruncationMaxRounds:        intOrDefault(value.AntiTruncationMaxRounds, defaultAntiTruncationMaxRounds),
 		AntiTruncationNonstreamFailure: antiTruncationFailure,
 		AntiTruncationBlockRetries:     intOrDefault(value.AntiTruncationBlockRetries, defaultAntiTruncationBlockRetries),
+		AntiTruncationBlockSwitch:      value.AntiTruncationBlockSwitch,
 		FullOutputWrap:                 value.FullOutputWrap == nil || *value.FullOutputWrap,
 		// 自动打开内置工具：旧数据没有这一项时为默认 early
 		AutoBuiltinTools: AutoBuiltinToolsOrDefault(value.AutoBuiltinTools),

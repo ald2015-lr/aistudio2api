@@ -120,13 +120,14 @@ describe('antiTruncationBlockRetriesValid', () => {
 })
 
 describe('antiTruncationFormFields', () => {
-  test('服务端返回的值照搬（关掉的开关、0 轮、error、0 种换写法不能被默认值盖掉）', () => {
+  test('服务端返回的值照搬（关掉的开关、0 轮、error、0 种换写法、打开的拦截换号不能被默认值盖掉）', () => {
     assert.deepEqual(
       antiTruncationFormFields({
         anti_truncation_enabled: false,
         anti_truncation_max_rounds: 0,
         anti_truncation_nonstream_failure: 'error',
         anti_truncation_block_retries: 0,
+        anti_truncation_block_switch: true,
         full_output_wrap: false,
       }),
       {
@@ -134,16 +135,18 @@ describe('antiTruncationFormFields', () => {
         anti_truncation_max_rounds: 0,
         anti_truncation_nonstream_failure: 'error',
         anti_truncation_block_retries: 0,
+        anti_truncation_block_switch: true,
         full_output_wrap: false,
       },
     )
   })
-  test('旧版服务端缺字段时按服务端默认值：开启、5 轮、partial、换写法 3 种、包裹', () => {
+  test('旧版服务端缺字段时按服务端默认值：开启、5 轮、partial、换写法 3 种、拦截不换号、包裹', () => {
     assert.deepEqual(antiTruncationFormFields({}), {
       anti_truncation_enabled: true,
       anti_truncation_max_rounds: 5,
       anti_truncation_nonstream_failure: 'partial',
       anti_truncation_block_retries: 3,
+      anti_truncation_block_switch: false,
       full_output_wrap: true,
     })
   })
@@ -468,6 +471,50 @@ describe('requestTruncationTags', () => {
       ['未救回，按 length 返回（safety ×2）'],
     )
   })
+  test('拦截后换号：按 recovery 的 block_switch 显示，换号次数照样按触发码 switch 数', () => {
+    const switched = requestTruncationTags({
+      rounds: 5,
+      recovery:
+        'recovered:prohibited_content,prohibited_content,prohibited_content,switch;block_rewrite,block_switch,block_skip',
+    })
+    assert.deepEqual(texts(switched), {
+      zh: [
+        '已续写 4 轮（prohibited_content ×3）',
+        '换号 1 次',
+        '拦截后换写法续写',
+        '拦截后略过一段',
+        '拦截后换号',
+      ],
+      en: [
+        'Continued 4 round(s) (prohibited_content ×3)',
+        'Switched account 1 time(s)',
+        'Rewritten after a block',
+        'Passage skipped after a block',
+        'Switched account after a block',
+      ],
+    })
+    assert.equal(switched[4]!.tone, 'info')
+    assert.equal(switched[4]!.help, 'logs.truncBlockSwitchHelp')
+    // 换不成（最后一个触发码是 switch 而结果为 partial）：照常显示“换号未成功”，block_switch 仍显示；第 4 级没有发出，服务端不记 block_skip，
+    // 不显示“拦截后略过一段”
+    const failed = requestTruncationTags({
+      rounds: 4,
+      recovery:
+        'partial:prohibited_content,prohibited_content,prohibited_content,switch;block_rewrite,block_switch',
+    })
+    assert.ok(texts(failed).zh.includes('换号未成功'))
+    assert.ok(texts(failed).zh.includes('拦截后换号'))
+    assert.ok(!texts(failed).zh.includes('拦截后略过一段'))
+    // 标志写在请求标志里不算（只看 recovery）
+    assert.ok(
+      !texts(
+        requestTruncationTags({
+          recovery: 'recovered:interrupted',
+          req_flags: 'long,block_switch',
+        }),
+      ).zh.includes('拦截后换号'),
+    )
+  })
   test('中断记录的阶梯级别 bp<k> 按通用标志处理，不影响中断判断', () => {
     const segments = parseInterrupts(
       '1.f=prohibited_content,v40,t0;2.r=prohibited_content,d,v12,t0;3.r=prohibited_content,d,v8,t0,bp2',
@@ -664,6 +711,8 @@ describe('中英两份文字', () => {
       'settings.antiTruncation',
       'settings.antiTruncationBlockRetries',
       'settings.antiTruncationBlockRetriesHelp',
+      'settings.antiTruncationBlockSwitch',
+      'settings.antiTruncationBlockSwitchHelp',
       'settings.antiTruncationEnabled',
       'settings.antiTruncationEnabledHelp',
       'settings.antiTruncationFailureError',
@@ -693,6 +742,10 @@ describe('中英两份文字', () => {
     assert.doesNotMatch(zhText, /救援轮数/)
     assert.match(enText, /no account to switch to/)
     assert.doesNotMatch(enText, /rescue round/)
+    // 拦截换号没换成同样显示这个标签：说明写明它，不只列 429 与 401
+    assert.match(zhText, /ANTI_TRUNCATION_BLOCK_SWITCH/)
+    assert.match(zhText, /没有其他已启动的 Worker/)
+    assert.match(enText, /ANTI_TRUNCATION_BLOCK_SWITCH/)
   })
   test('“未救回（已交出函数调用，按 stop 结束）”的说明写明按 stop 结束、不附 provider_finish_reason', () => {
     assert.match(
@@ -741,6 +794,20 @@ describe('中英两份文字', () => {
       /resumes from the last complete sentence/,
     )
     assert.match(help('settings.antiTruncationHelp', 'en'), /SillyTavern/)
+    assert.match(help('settings.antiTruncationBlockSwitchHelp', 'zh'), /^默认关闭/)
+    assert.match(help('settings.antiTruncationBlockSwitchHelp', 'en'), /^Off by default/)
+    assert.match(
+      help('settings.antiTruncationBlockSwitchHelp', 'zh'),
+      /每个请求最多 1 次，计入每请求 2 次换号/,
+    )
+    assert.match(help('settings.antiTruncationBlockSwitchHelp', 'zh'), /换号不提高救回率/)
+    assert.match(help('settings.antiTruncationBlockSwitchHelp', 'zh'), /被换下的账号不冷却/)
+    assert.match(
+      help('settings.antiTruncationBlockSwitchHelp', 'en'),
+      /does not raise the rescue rate/,
+    )
+    assert.match(help('logs.truncSwitchesHelp', 'zh'), /ANTI_TRUNCATION_BLOCK_SWITCH/)
+    assert.match(help('logs.truncSwitchesHelp', 'en'), /ANTI_TRUNCATION_BLOCK_SWITCH/)
     assert.match(
       help('settings.antiTruncationNonstreamFailureHelp', 'zh'),
       /上游拦截续写救不回时与其他原因一样按这一项结束/,
@@ -757,6 +824,7 @@ describe('中英两份文字', () => {
       ['settings.antiTruncationMaxRoundsHelp', 'ANTI_TRUNCATION_MAX_ROUNDS'],
       ['settings.antiTruncationNonstreamFailureHelp', 'ANTI_TRUNCATION_NONSTREAM_FAILURE'],
       ['settings.antiTruncationBlockRetriesHelp', 'ANTI_TRUNCATION_BLOCK_RETRIES'],
+      ['settings.antiTruncationBlockSwitchHelp', 'ANTI_TRUNCATION_BLOCK_SWITCH'],
       ['settings.fullOutputWrapHelp', 'FULL_OUTPUT_WRAP'],
     ]
     for (const [key, name] of configKeys) {
@@ -767,7 +835,7 @@ describe('中英两份文字', () => {
 })
 
 describe('设置页与请求卡片的接线', () => {
-  // 读 SettingsPanel.vue、RequestLogCard.vue 原文核对（.vue 不能在 node 里直接导入）：5 项读入表单（旧版服务端缺字段时按默认值）、
+  // 读 SettingsPanel.vue、RequestLogCard.vue 原文核对（.vue 不能在 node 里直接导入）：6 项读入表单（旧版服务端缺字段时按默认值）、
   // 放进可保存的字段、保存前校验轮数；请求卡片按 requestTruncationTags 渲染标签
   const panel = readFileSync(new URL('./components/SettingsPanel.vue', import.meta.url), 'utf8')
   const card = readFileSync(new URL('./components/RequestLogCard.vue', import.meta.url), 'utf8')
@@ -776,10 +844,11 @@ describe('设置页与请求卡片的接线', () => {
     'anti_truncation_max_rounds',
     'anti_truncation_nonstream_failure',
     'anti_truncation_block_retries',
+    'anti_truncation_block_switch',
     'full_output_wrap',
   ]
 
-  test('5 项都在可保存的字段里，且都有输入框', () => {
+  test('6 项都在可保存的字段里，且都有输入框', () => {
     const declaration = 'const EDITABLE_KEYS: readonly EditableKey[] = ['
     const start = panel.indexOf(declaration)
     const end = panel.indexOf(']', start + declaration.length)
@@ -792,6 +861,7 @@ describe('设置页与请求卡片的接线', () => {
     assert.match(panel, /v-model\.number="form\.anti_truncation_max_rounds"/)
     assert.match(panel, /v-model="antiTruncationFailure"/)
     assert.match(panel, /v-model\.number="form\.anti_truncation_block_retries"/)
+    assert.match(panel, /v-model="form\.anti_truncation_block_switch"/)
     assert.match(panel, /v-model="form\.full_output_wrap"/)
   })
   test('读入服务配置时经 antiTruncationFormFields 写进表单，默认值也取自它', () => {

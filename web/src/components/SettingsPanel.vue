@@ -141,6 +141,7 @@ type EditableKey =
   | 'anti_truncation_max_rounds'
   | 'anti_truncation_nonstream_failure'
   | 'anti_truncation_block_retries'
+  | 'anti_truncation_block_switch'
   | 'full_output_wrap'
   | 'auto_builtin_tools'
   | 'downgrade_guard'
@@ -211,6 +212,7 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'anti_truncation_max_rounds',
   'anti_truncation_nonstream_failure',
   'anti_truncation_block_retries',
+  'anti_truncation_block_switch',
   'full_output_wrap',
   'auto_builtin_tools',
   'downgrade_guard',
@@ -1383,7 +1385,7 @@ watch(
       form.overload_pause = config.overload_pause ?? '15s'
       // 额度试探并发数：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这个字段）
       form.quota_probe_limit = config.quota_probe_limit ?? 1
-      // 抗截断的 5 项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这几个字段；新版服务端总是返回）
+      // 抗截断的 6 项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这几个字段；新版服务端总是返回）
       Object.assign(form, antiTruncationFormFields(config))
       // 自动打开内置工具：旧版服务端不返回时按默认 early 显示（保存时旧版服务端忽略这个字段；新版服务端总是返回）
       form.auto_builtin_tools = autoBuiltinToolsFormField(config)
@@ -2795,6 +2797,25 @@ onBeforeUnmount(() => {
                 class="mt-2 block text-xs text-gray-500"
                 :text="t('settings.antiTruncationBlockRetriesHelp')"
               />
+            </label>
+          </HelpField>
+          <HelpField>
+            <label class="flex items-start gap-3">
+              <input
+                v-model="form.anti_truncation_block_switch"
+                class="mt-0.5 h-4 w-4 accent-blue-500"
+                type="checkbox"
+                data-testid="settings-anti-truncation-block-switch"
+              />
+              <span>
+                <span class="block text-sm font-medium text-gray-300">{{
+                  t('settings.antiTruncationBlockSwitch')
+                }}</span>
+                <HelpText
+                  class="mt-1 block text-xs text-gray-500"
+                  :text="t('settings.antiTruncationBlockSwitchHelp')"
+                />
+              </span>
             </label>
           </HelpField>
           <HelpField>

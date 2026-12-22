@@ -10,16 +10,17 @@ import (
 	"testing"
 )
 
-// 抗截断的 5 个配置（docs/anti-truncation.md 3.2.3，第 8 步与拦截救援阶梯 3.14.6）：ANTI_TRUNCATION_ENABLED（true/false，默认 true）、
+// 抗截断的 6 个配置（docs/anti-truncation.md 3.2.3，第 8 步与拦截救援阶梯 3.14.6）：ANTI_TRUNCATION_ENABLED（true/false，默认 true）、
 // ANTI_TRUNCATION_MAX_ROUNDS（0 到 8，默认 5）、ANTI_TRUNCATION_NONSTREAM_FAILURE（partial/error，默认 partial）、ANTI_TRUNCATION_BLOCK_RETRIES
-// （0 到 3，默认 3，0 按原规则）、FULL_OUTPUT_WRAP（true/false，默认 true）
+// （0 到 3，默认 3，0 按原规则）、ANTI_TRUNCATION_BLOCK_SWITCH（true/false，默认 false）、FULL_OUTPUT_WRAP（true/false，默认 true）
 
-// antiTruncationKeys 为 5 个键，按 configKeys 里的顺序
+// antiTruncationKeys 为 6 个键，按 configKeys 里的顺序
 var antiTruncationKeys = []string{
-	"ANTI_TRUNCATION_ENABLED", "ANTI_TRUNCATION_MAX_ROUNDS", "ANTI_TRUNCATION_NONSTREAM_FAILURE", "ANTI_TRUNCATION_BLOCK_RETRIES", "FULL_OUTPUT_WRAP",
+	"ANTI_TRUNCATION_ENABLED", "ANTI_TRUNCATION_MAX_ROUNDS", "ANTI_TRUNCATION_NONSTREAM_FAILURE", "ANTI_TRUNCATION_BLOCK_RETRIES",
+	"ANTI_TRUNCATION_BLOCK_SWITCH", "FULL_OUTPUT_WRAP",
 }
 
-// TestAntiTruncationConfigDefaults 默认值：开启、5 轮、partial、换写法 3 种、包裹；5 个键在 configKeys 里、紧跟 LONG_OUTPUT_MAX_TOKENS（Save 不会丢、
+// TestAntiTruncationConfigDefaults 默认值：开启、5 轮、partial、换写法 3 种、拦截不换号、包裹；6 个键在 configKeys 里、紧跟 LONG_OUTPUT_MAX_TOKENS（Save 不会丢、
 // 进程环境变量能覆盖）；空值与没写都按默认值、不记无效项
 func TestAntiTruncationConfigDefaults(t *testing.T) {
 	clearOtherQueueEnv(t)
@@ -29,16 +30,17 @@ func TestAntiTruncationConfigDefaults(t *testing.T) {
 	}
 	defaults := Default()
 	if !defaults.AntiTruncationEnabled || defaults.AntiTruncationMaxRounds != 5 || defaults.AntiTruncationNonstreamFailure != "partial" ||
-		defaults.AntiTruncationBlockRetries != 3 || !defaults.FullOutputWrap {
-		t.Fatalf("默认值 = %t %d %q %d %t", defaults.AntiTruncationEnabled, defaults.AntiTruncationMaxRounds, defaults.AntiTruncationNonstreamFailure,
-			defaults.AntiTruncationBlockRetries, defaults.FullOutputWrap)
+		defaults.AntiTruncationBlockRetries != 3 || defaults.AntiTruncationBlockSwitch || !defaults.FullOutputWrap || (Config{}).AntiTruncationBlockSwitch {
+		t.Fatalf("默认值 = %t %d %q %d %t %t", defaults.AntiTruncationEnabled, defaults.AntiTruncationMaxRounds, defaults.AntiTruncationNonstreamFailure,
+			defaults.AntiTruncationBlockRetries, defaults.AntiTruncationBlockSwitch, defaults.FullOutputWrap)
 	}
 	for _, content := range []string{
-		"", "ANTI_TRUNCATION_ENABLED=\nANTI_TRUNCATION_MAX_ROUNDS=\nANTI_TRUNCATION_NONSTREAM_FAILURE=\nANTI_TRUNCATION_BLOCK_RETRIES=\nFULL_OUTPUT_WRAP=\n",
+		"", "ANTI_TRUNCATION_ENABLED=\nANTI_TRUNCATION_MAX_ROUNDS=\nANTI_TRUNCATION_NONSTREAM_FAILURE=\nANTI_TRUNCATION_BLOCK_RETRIES=\n" +
+			"ANTI_TRUNCATION_BLOCK_SWITCH=\nFULL_OUTPUT_WRAP=\n",
 	} {
 		cfg, err := loadEnvContent(t, content)
 		if err != nil || len(cfg.Invalid) != 0 || !cfg.AntiTruncationEnabled || cfg.AntiTruncationMaxRounds != 5 ||
-			cfg.AntiTruncationNonstreamFailure != "partial" || cfg.AntiTruncationBlockRetries != 3 || !cfg.FullOutputWrap {
+			cfg.AntiTruncationNonstreamFailure != "partial" || cfg.AntiTruncationBlockRetries != 3 || cfg.AntiTruncationBlockSwitch || !cfg.FullOutputWrap {
 			t.Fatalf("%q：%+v 无效项 %+v err=%v，期望默认值", content, cfg, cfg.Invalid, err)
 		}
 	}
@@ -55,11 +57,11 @@ func TestAntiTruncationConfigDefaults(t *testing.T) {
 func TestAntiTruncationConfigLoad(t *testing.T) {
 	clearOtherQueueEnv(t)
 	cfg, err := loadEnvContent(t, "ANTI_TRUNCATION_ENABLED=false\nANTI_TRUNCATION_MAX_ROUNDS=0\nANTI_TRUNCATION_NONSTREAM_FAILURE= Error \n"+
-		"ANTI_TRUNCATION_BLOCK_RETRIES=0\nFULL_OUTPUT_WRAP=false\n")
+		"ANTI_TRUNCATION_BLOCK_RETRIES=0\nANTI_TRUNCATION_BLOCK_SWITCH=true\nFULL_OUTPUT_WRAP=false\n")
 	if err != nil || len(cfg.Invalid) != 0 || cfg.AntiTruncationEnabled || cfg.AntiTruncationMaxRounds != 0 ||
-		cfg.AntiTruncationNonstreamFailure != "error" || cfg.AntiTruncationBlockRetries != 0 || cfg.FullOutputWrap {
-		t.Fatalf("有效值：%t %d %q %d %t 无效项 %+v err=%v", cfg.AntiTruncationEnabled, cfg.AntiTruncationMaxRounds, cfg.AntiTruncationNonstreamFailure,
-			cfg.AntiTruncationBlockRetries, cfg.FullOutputWrap, cfg.Invalid, err)
+		cfg.AntiTruncationNonstreamFailure != "error" || cfg.AntiTruncationBlockRetries != 0 || !cfg.AntiTruncationBlockSwitch || cfg.FullOutputWrap {
+		t.Fatalf("有效值：%t %d %q %d %t %t 无效项 %+v err=%v", cfg.AntiTruncationEnabled, cfg.AntiTruncationMaxRounds, cfg.AntiTruncationNonstreamFailure,
+			cfg.AntiTruncationBlockRetries, cfg.AntiTruncationBlockSwitch, cfg.FullOutputWrap, cfg.Invalid, err)
 	}
 	if cfg, err := loadEnvContent(t, "ANTI_TRUNCATION_MAX_ROUNDS=8\n"); err != nil || cfg.AntiTruncationMaxRounds != 8 || len(cfg.Invalid) != 0 {
 		t.Fatalf("上限 8 应有效：%d %+v err=%v", cfg.AntiTruncationMaxRounds, cfg.Invalid, err)
@@ -94,6 +96,8 @@ func TestAntiTruncationConfigLoad(t *testing.T) {
 		{"ANTI_TRUNCATION_ENABLED=maybe\n", "ANTI_TRUNCATION_ENABLED", "ANTI_TRUNCATION_ENABLED 必须是 true 或 false",
 			func(cfg Config) bool { return cfg.AntiTruncationEnabled }},
 		{"FULL_OUTPUT_WRAP=nope\n", "FULL_OUTPUT_WRAP", "FULL_OUTPUT_WRAP 必须是 true 或 false", func(cfg Config) bool { return cfg.FullOutputWrap }},
+		{"ANTI_TRUNCATION_BLOCK_SWITCH=on\n", "ANTI_TRUNCATION_BLOCK_SWITCH", "ANTI_TRUNCATION_BLOCK_SWITCH 必须是 true 或 false",
+			func(cfg Config) bool { return !cfg.AntiTruncationBlockSwitch }},
 	} {
 		cfg, err := loadEnvContent(t, test.content)
 		item := requireInvalidKey(t, test.content, cfg, err, test.key)
@@ -121,8 +125,9 @@ func TestAntiTruncationConfigLoad(t *testing.T) {
 	}
 	t.Setenv("ANTI_TRUNCATION_MAX_ROUNDS", "1")
 	t.Setenv("ANTI_TRUNCATION_BLOCK_RETRIES", "1")
-	if cfg, err := Load(path); err != nil || cfg.AntiTruncationBlockRetries != 1 || len(cfg.Invalid) != 0 {
-		t.Fatalf("环境变量应能设置换写法种数：%d %+v err=%v", cfg.AntiTruncationBlockRetries, cfg.Invalid, err)
+	t.Setenv("ANTI_TRUNCATION_BLOCK_SWITCH", "true")
+	if cfg, err := Load(path); err != nil || cfg.AntiTruncationBlockRetries != 1 || !cfg.AntiTruncationBlockSwitch || len(cfg.Invalid) != 0 {
+		t.Fatalf("环境变量应能设置换写法种数与拦截换号：%d %t %+v err=%v", cfg.AntiTruncationBlockRetries, cfg.AntiTruncationBlockSwitch, cfg.Invalid, err)
 	}
 }
 
@@ -176,7 +181,7 @@ func TestAntiTruncationConfigValidate(t *testing.T) {
 }
 
 // TestAntiTruncationConfigRoundTrip .env 往返：读入、保存、再读入，第二次保存与第一次逐字节相同；保存的 .env 在 LONG_OUTPUT_MAX_TOKENS 之后依次写明
-// 5 行（按现有约定，没有设置时写默认值，写出方式按规范写法小写）；JSON 往返保留（含关闭与 0），旧版 JSON 没有这些字段时按默认值
+// 6 行（按现有约定，没有设置时写默认值，写出方式按规范写法小写）；JSON 往返保留（含关闭与 0），旧版 JSON 没有这些字段时按默认值
 func TestAntiTruncationConfigRoundTrip(t *testing.T) {
 	clearOtherQueueEnv(t)
 	dir := t.TempDir()
@@ -185,11 +190,11 @@ func TestAntiTruncationConfigRoundTrip(t *testing.T) {
 	}{
 		{name: "没有设置", content: "",
 			lines: "\nLONG_OUTPUT_MAX_TOKENS=262144\nANTI_TRUNCATION_ENABLED=true\nANTI_TRUNCATION_MAX_ROUNDS=5\nANTI_TRUNCATION_NONSTREAM_FAILURE=partial\n" +
-				"ANTI_TRUNCATION_BLOCK_RETRIES=3\nFULL_OUTPUT_WRAP=true\nAUTO_BUILTIN_TOOLS=early\nDOWNGRADE_GUARD="},
+				"ANTI_TRUNCATION_BLOCK_RETRIES=3\nANTI_TRUNCATION_BLOCK_SWITCH=false\nFULL_OUTPUT_WRAP=true\nAUTO_BUILTIN_TOOLS=early\nDOWNGRADE_GUARD="},
 		{name: "全部改过", content: "ANTI_TRUNCATION_ENABLED=false\nANTI_TRUNCATION_MAX_ROUNDS=0\nANTI_TRUNCATION_NONSTREAM_FAILURE=ERROR\n" +
-			"ANTI_TRUNCATION_BLOCK_RETRIES=0\nFULL_OUTPUT_WRAP=false\n",
+			"ANTI_TRUNCATION_BLOCK_RETRIES=0\nANTI_TRUNCATION_BLOCK_SWITCH=TRUE\nFULL_OUTPUT_WRAP=false\n",
 			lines: "\nLONG_OUTPUT_MAX_TOKENS=262144\nANTI_TRUNCATION_ENABLED=false\nANTI_TRUNCATION_MAX_ROUNDS=0\nANTI_TRUNCATION_NONSTREAM_FAILURE=error\n" +
-				"ANTI_TRUNCATION_BLOCK_RETRIES=0\nFULL_OUTPUT_WRAP=false\nAUTO_BUILTIN_TOOLS=early\nDOWNGRADE_GUARD="},
+				"ANTI_TRUNCATION_BLOCK_RETRIES=0\nANTI_TRUNCATION_BLOCK_SWITCH=true\nFULL_OUTPUT_WRAP=false\nAUTO_BUILTIN_TOOLS=early\nDOWNGRADE_GUARD="},
 		{name: "上限", content: "ANTI_TRUNCATION_MAX_ROUNDS=8\nANTI_TRUNCATION_BLOCK_RETRIES=2\n",
 			lines: "\nANTI_TRUNCATION_MAX_ROUNDS=8\nANTI_TRUNCATION_NONSTREAM_FAILURE=partial\nANTI_TRUNCATION_BLOCK_RETRIES=2\n"},
 	} {
@@ -243,12 +248,14 @@ func TestAntiTruncationConfigRoundTrip(t *testing.T) {
 	}
 	if fields["anti_truncation_enabled"] != true || fields["anti_truncation_max_rounds"] != float64(5) ||
 		fields["anti_truncation_nonstream_failure"] != "partial" || fields["anti_truncation_block_retries"] != float64(3) ||
-		fields["full_output_wrap"] != true {
-		t.Fatalf("JSON 字段 = %v %v %v %v %v", fields["anti_truncation_enabled"], fields["anti_truncation_max_rounds"],
-			fields["anti_truncation_nonstream_failure"], fields["anti_truncation_block_retries"], fields["full_output_wrap"])
+		fields["anti_truncation_block_switch"] != false || fields["full_output_wrap"] != true {
+		t.Fatalf("JSON 字段 = %v %v %v %v %v %v", fields["anti_truncation_enabled"], fields["anti_truncation_max_rounds"],
+			fields["anti_truncation_nonstream_failure"], fields["anti_truncation_block_retries"], fields["anti_truncation_block_switch"],
+			fields["full_output_wrap"])
 	}
 	for _, key := range []string{
-		"anti_truncation_enabled", "anti_truncation_max_rounds", "anti_truncation_nonstream_failure", "anti_truncation_block_retries", "full_output_wrap",
+		"anti_truncation_enabled", "anti_truncation_max_rounds", "anti_truncation_nonstream_failure", "anti_truncation_block_retries",
+		"anti_truncation_block_switch", "full_output_wrap",
 	} {
 		delete(fields, key)
 	}
@@ -258,12 +265,12 @@ func TestAntiTruncationConfigRoundTrip(t *testing.T) {
 		t.Fatalf("旧版 JSON（没有这些字段）应按默认值：%+v err=%v", legacy, err)
 	}
 	fields["anti_truncation_max_rounds"], fields["anti_truncation_enabled"], fields["full_output_wrap"] = 0, false, false
-	fields["anti_truncation_block_retries"] = 0
+	fields["anti_truncation_block_retries"], fields["anti_truncation_block_switch"] = 0, true
 	offData, _ := json.Marshal(fields)
 	var off Config
 	if err := json.Unmarshal(offData, &off); err != nil || off.AntiTruncationMaxRounds != 0 || off.AntiTruncationEnabled || off.FullOutputWrap ||
-		off.AntiTruncationBlockRetries != 0 {
-		t.Fatalf("显式的 0 与关闭应保留：%+v err=%v", off, err)
+		off.AntiTruncationBlockRetries != 0 || !off.AntiTruncationBlockSwitch {
+		t.Fatalf("显式的 0、关闭与打开拦截换号应保留：%+v err=%v", off, err)
 	}
 	fields["anti_truncation_max_rounds"] = 9
 	badData, _ := json.Marshal(fields)
@@ -302,9 +309,10 @@ func TestTierRuleModelsRejectFullPrefix(t *testing.T) {
 	}
 }
 
-// antiTruncationEqual 比较两份配置的 5 项抗截断设置（写出方式按规范写法）
+// antiTruncationEqual 比较两份配置的 6 项抗截断设置（写出方式按规范写法）
 func antiTruncationEqual(a, b Config) bool {
 	return a.AntiTruncationEnabled == b.AntiTruncationEnabled && a.AntiTruncationMaxRounds == b.AntiTruncationMaxRounds &&
 		AntiTruncationFailureOrDefault(a.AntiTruncationNonstreamFailure) == AntiTruncationFailureOrDefault(b.AntiTruncationNonstreamFailure) &&
-		a.AntiTruncationBlockRetries == b.AntiTruncationBlockRetries && a.FullOutputWrap == b.FullOutputWrap
+		a.AntiTruncationBlockRetries == b.AntiTruncationBlockRetries && a.AntiTruncationBlockSwitch == b.AntiTruncationBlockSwitch &&
+		a.FullOutputWrap == b.FullOutputWrap
 }

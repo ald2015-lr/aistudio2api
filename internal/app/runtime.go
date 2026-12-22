@@ -3264,9 +3264,9 @@ type trackedService struct {
 	// 模型在客户端没有给出输出上限时的输出总上限（LONG_OUTPUT_MAX_TOKENS，可热更新），见 long_output.go
 	longOutputEnabled   atomic.Bool
 	longOutputMaxTokens atomic.Int64
-	// antiTruncation 为抗截断的 5 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
-	// ANTI_TRUNCATION_BLOCK_RETRIES、FULL_OUTPUT_WRAP，可热更新），每个请求开始时取一份（见 long_output.go 的 prepareAntiTruncation）；没有应用过配置时
-	// 为 nil，按默认值
+	// antiTruncation 为抗截断的 6 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
+	// ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、FULL_OUTPUT_WRAP，可热更新），每个请求开始时取一份（见 long_output.go 的
+	// prepareAntiTruncation）；没有应用过配置时为 nil，按默认值
 	antiTruncation atomic.Pointer[antiTruncationSettings]
 	// autoBuiltinTools 为自动打开内置工具的方式（AUTO_BUILTIN_TOOLS：off、fallback、early，可热更新），每个请求开始时取一份（见 auto_tools.go 的
 	// prepareAutoTools）；没有应用过配置时为 nil，按 off（与 antiTruncation 不同，docs/auto-tools.md 2.2）
@@ -6998,6 +6998,10 @@ func (service *trackedService) generateForModel(
 		var resumable *aistudio.ResumableError
 		resumed := errors.As(attemptErr, &resumable) && resumable.State != nil
 		resumeOutput := resumed && resumable.Output
+		// blockedSwitch：交出续写状态的原因是拦截救援阶梯第 4 级的拦截换号（aistudio.BlockedSwitchError，ANTI_TRUNCATION_BLOCK_SWITCH，
+		// docs/anti-truncation.md 3.12.2、3.14.6），不是账号失败：照常换号（retryableGenerateAccountError 认它），旧账号不冷却、不复核、不记 4xx 证据
+		// （错误链上没有上游错误，下面的处理本来就不动它），不计连续失败、不退避，只用已启动的 Worker，运行日志不写“账号切换”
+		blockedSwitch := resumed && aistudio.BlockedSwitch(attemptErr)
 		if generated && requestCtx.Err() == nil && (antiTruncationFailed || resumeOutput || errors.As(attemptErr, &contractErr)) &&
 			!resumeNoOutput(request, signals) {
 			upstreamResponded()
@@ -7361,6 +7365,10 @@ func (service *trackedService) generateForModel(
 		if quotaFailure && policy.warmAfter(quota.last) || policy.ultra && coolingDown && quota.hits() > 0 {
 			warmOnlyNext = true
 		}
+		if blockedSwitch {
+			// 拦截换号：回答中途等不起冷启动，与 long- 的续写运行相同，下一次选号只用已启动的 Worker
+			warmOnlyNext = true
+		}
 		sameAccountQuotaNext = quotaFailure && quotaSameAccount
 		// 额度试探：这次尝试结束，没有出结论的名额放开（限流类 429、码 14、5xx、超时、发出前已冷却等都没有每日额度证据）；
 		// 模型过载的观测照常在下面记
@@ -7490,7 +7498,7 @@ func (service *trackedService) generateForModel(
 		// countsHard：这次失败换号时计入连续失败上限（hardFailures，见下文）。没等到关闭就换号时 recoverWorker 一定为 false，
 		// 是否计入只看这几项
 		countsHard := (!cooled || modelForbidden) && !switchedToBuild && !inputLimitRetry && !quotaFailure && !buildDisabled && !driveMissing &&
-			!prefillRetry && !autoToolRetry && !imageDenied
+			!prefillRetry && !autoToolRetry && !imageDenied && !blockedSwitch
 		// 最近一次额度失败所在类别超过它的换号上限：不再换号（租约照常由下面的 recoverWorkerOnce 释放），随后按额度不足结束
 		exhaustReason, exhausted := quota.exhaustedReason()
 		quotaExhausted := quotaFailure && exhausted
@@ -7701,6 +7709,11 @@ func (service *trackedService) generateForModel(
 		}
 		if imageDenied {
 			// 带图请求被 403 拒绝的进度上面已写；与账号无关，运行日志不写账号切换
+			continue
+		}
+		if blockedSwitch {
+			// 拦截换号：不是账号失败，运行日志不写“账号切换”、请求日志不写“换号重试”；“救援换号 | … | 原因=上游拦截（<原因>） | … | 新账号=…”
+			// 在新账号选到后照常写（见上文 resumeSwitchMessage）
 			continue
 		}
 		switchMessage := fmt.Sprintf(
@@ -8529,6 +8542,11 @@ func retryableGenerateAccountError(ctx context.Context, err error) bool {
 	if errors.As(err, &failed) {
 		return false
 	}
+	// 拦截救援阶梯第 4 级的拦截换号（aistudio.BlockedSwitchError，docs/anti-truncation.md 3.12.2）：错误链上没有上游错误，照常换号接着写（不认它时
+	// 下面按非 RPCError 不换号，full- 换号循环就此结束）
+	if aistudio.BlockedSwitch(err) {
+		return ctx.Err() == nil
+	}
 	if errors.Is(err, errStreamClosedBeforeFirstEvent) || errors.Is(err, aistudio.ErrAccountCoolingDown) {
 		return true
 	}
@@ -9074,10 +9092,14 @@ func (service *trackedService) forwardEvents(
 			// long- 救援换号（第 7 步）：这一轮因账号失败交出续写状态，不转发。旧账号的状态只在这里处理一次（4xx 证据一行、401 经复核标记、额度 429 写一次
 			// 不升档的冷却，端口限流计数与坏号记忆各记一次，docs/anti-truncation.md 3.12.2 共同部分第 3 条：生成服务的“准备换号”进度只写日志）；
 			// 异常结束闸门扣住的事件照原顺序先放出；读完旧事件流（确认上游 goroutine 退出），defer 随后释放旧租约
-			if stateErr := service.settleStreamError(
-				requestCtx, requestID, accountLabel, lease, requestedModelID, event.Err, fmt.Sprintf("自动续写第 %d 轮", resumable.Round),
-			); stateErr != nil {
-				service.requests.logRequestProgress(requestID, accountLabel, "WARN", "救援换号前写回账号状态失败 | 原因="+progressReason(stateErr))
+			// 拦截换号（aistudio.BlockedSwitchError，docs/anti-truncation.md 3.12.2）不是账号失败：旧账号不经 settleStreamError（它对这个错误本来什么都
+			// 不做，这里只是兜底）
+			if !aistudio.BlockedSwitch(event.Err) {
+				if stateErr := service.settleStreamError(
+					requestCtx, requestID, accountLabel, lease, requestedModelID, event.Err, fmt.Sprintf("自动续写第 %d 轮", resumable.Round),
+				); stateErr != nil {
+					service.requests.logRequestProgress(requestID, accountLabel, "WARN", "救援换号前写回账号状态失败 | 原因="+progressReason(stateErr))
+				}
 			}
 			for _, held := range abnormal.release() {
 				if fallbackModel != "" {

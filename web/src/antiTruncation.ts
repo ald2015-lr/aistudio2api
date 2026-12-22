@@ -34,17 +34,18 @@ export function antiTruncationBlockRetriesValid(value: unknown): boolean {
   return integerInRange(value, antiTruncationBlockRetriesMax)
 }
 
-// AntiTruncationFormFields 为设置页“抗截断（long- / full-）”分组的 5 项
+// AntiTruncationFormFields 为设置页“抗截断（long- / full-）”分组的 6 项
 export interface AntiTruncationFormFields {
   anti_truncation_enabled: boolean
   anti_truncation_max_rounds: number
   anti_truncation_nonstream_failure: AntiTruncationFailure
   anti_truncation_block_retries: number
+  anti_truncation_block_switch: boolean
   full_output_wrap: boolean
 }
 
-// antiTruncationFormFields 返回设置页读入服务配置时这 5 项的取值：服务端返回的值照搬；旧版服务端不返回时按服务端的默认值
-// （开启、5 轮、partial、换写法 3 种、包裹）显示（保存时旧版服务端忽略这几个字段，新版服务端总是返回，不会把默认值写回去）
+// antiTruncationFormFields 返回设置页读入服务配置时这 6 项的取值：服务端返回的值照搬；旧版服务端不返回时按服务端的默认值
+// （开启、5 轮、partial、换写法 3 种、拦截不换号、包裹）显示（保存时旧版服务端忽略这几个字段，新版服务端总是返回，不会把默认值写回去）
 export function antiTruncationFormFields(
   config: Pick<
     ServiceConfig,
@@ -52,6 +53,7 @@ export function antiTruncationFormFields(
     | 'anti_truncation_max_rounds'
     | 'anti_truncation_nonstream_failure'
     | 'anti_truncation_block_retries'
+    | 'anti_truncation_block_switch'
     | 'full_output_wrap'
   >,
 ): AntiTruncationFormFields {
@@ -61,6 +63,7 @@ export function antiTruncationFormFields(
     anti_truncation_nonstream_failure: config.anti_truncation_nonstream_failure ?? 'partial',
     anti_truncation_block_retries:
       config.anti_truncation_block_retries ?? antiTruncationBlockRetriesDefault,
+    anti_truncation_block_switch: config.anti_truncation_block_switch ?? false,
     full_output_wrap: config.full_output_wrap ?? true,
   }
 }
@@ -342,7 +345,7 @@ function autoToolTags(flags: Set<string>): TruncationTag[] {
   return tags
 }
 
-// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、拦截后换写法、略过一段与退回上一句、工具包裹、官网续写中断、工具说明、
+// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、拦截后换写法、略过一段、退回上一句与拦截后换号、工具包裹、官网续写中断、工具说明、
 // 自动打开内置工具、联网识别、中断、结尾形态的顺序）。
 // 没有任何抗截断字段（旧记录、旧版服务端、不是生成请求）时为空
 export function requestTruncationTags(request: TruncationFields): TruncationTag[] {
@@ -403,6 +406,15 @@ export function requestTruncationTags(request: TruncationFields): TruncationTag[
       tone: 'info',
       values: {},
       help: 'logs.truncRollbackHelp',
+    })
+  }
+  // block_switch 为阶梯第 4 级改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH，docs/anti-truncation.md 3.12、3.14.6）；换号次数照样按触发码 switch 数
+  if (recovery?.flags.includes('block_switch')) {
+    tags.push({
+      key: 'logs.truncBlockSwitch',
+      tone: 'info',
+      values: {},
+      help: 'logs.truncBlockSwitchHelp',
     })
   }
   if (recovery?.flags.includes('wrap_degraded')) {

@@ -973,6 +973,11 @@ func (c *Client) decodeRounds(
 		visible, called = resume.visible, resume.called
 		output, total, firstLimit = resume.output, resume.total, resume.firstLimit
 		upcoming := resume.next
+		if upcoming.rung >= 4 {
+			// 拦截换号交出的第 4 级（略过这一段，3.14.6）在这个账号上才真正发出：block_skip 记在这里，换不成号时（GiveUp）recovery 不带它。
+			// 第 4 级那一轮因 429/401 原样重发的，决定时已记过（标志去重）
+			run.addFlag("block_skip")
+		}
 		if resume.plan.official {
 			// 交出时还是官网续写（官网续写的延长轮在发送阶段就因账号失败结束）：换号后没有续写凭证，从这一轮起改用模拟续写（与官网续写中途断开
 			// 同一条路径，3.11；计划已由 Generate 按 planFor 换成模拟续写）
@@ -1650,13 +1655,15 @@ func (c *Client) decodeRounds(
 			if guarded.action == actionRescue && round+1 >= longOutputMaxRounds {
 				guarded.action, guarded.stop = actionGraceful, "达到最多轮数"
 			}
-			if verdict.switchAccount && guarded.action == actionGraceful {
-				// 换号接着写被护栏拦下（救援轮数用完、无进展、剩余输出额度不足等）：按账号失败体面结束（判定表第 14 行），不记 switch
+			if verdict.switchAccount && !verdict.blockSwitch && guarded.action == actionGraceful {
+				// 换号接着写被护栏拦下（救援轮数用完、无进展、剩余输出额度不足等）：按账号失败体面结束（判定表第 14 行），不记 switch。拦截换号在护栏之后
+				// 才加（见下），到不了这里，排除它只是防御
 				stop := guarded.stop
 				guarded = run.errorGraceful(plan, classifyRoundError(err), outcome)
 				guarded.stop = stop
 			}
-			verdict = guarded
+			// 拦截换号（ANTI_TRUNCATION_BLOCK_SWITCH，docs/anti-truncation.md 3.12、3.14.6）：护栏与 64 轮检查放行之后，阶梯第 4 级改在新账号上发
+			verdict = run.blockSwitchVerdict(plan, guarded)
 		}
 		if tail.pendingBytes() > 0 {
 			// 尾部扣住的残句的去留（docs/anti-truncation.md 3.9.1），在护栏、64 轮检查之后、这一段中断记录之前：最终按阶梯续写时丢掉（模型从上一个完整
@@ -1745,7 +1752,8 @@ func (c *Client) decodeRounds(
 				if verdict.rung >= 2 {
 					run.addFlag("block_rewrite")
 				}
-				if verdict.rung >= 4 {
+				if verdict.rung >= 4 && !verdict.blockSwitch {
+					// 拦截换号的第 4 级不在这个账号上发：block_skip 记在新账号真正接着写的这次（见上面接手状态的一段），换不成号时不记
 					run.addFlag("block_skip")
 				}
 			}
@@ -1865,14 +1873,24 @@ func (c *Client) decodeRounds(
 			run.prevTrigger, run.prevRescue = verdict.trigger, verdict.action == actionRescue
 			if verdict.switchAccount {
 				// 救援换号（第 7 步）：这一轮已有输出之后因账号失败结束，换号后的第 0 轮就是这一轮之后的续写轮（断点续写的写法，已计入救援轮数），
-				// 交出续写状态，不在这个账号上再发
+				// 交出续写状态，不在这个账号上再发。拦截换号（blockSwitch）：换号后的第 0 轮就是阶梯第 4 级（补用户轮），原因为 *BlockedSwitchError
+				// （不是账号失败，生成服务不冷却、不复核、不记 4xx 证据、不计连续失败、不退避），每请求最多 blockMaxSwitches 次
+				if verdict.ladder && verdict.rung >= 2 {
+					// L1 写在交出之前（新账号上的第 0 轮不再写）
+					ReportRequestInfo(ctx, ladderInfo(round+2, verdict.rung, verdict.blockReason, verdict.blockSwitch))
+				}
 				if switchNote != "" {
 					ReportRequestNote(ctx, switchNote)
 				}
 				if upcoming.hint != "" {
 					ReportRequestInfo(ctx, toolHintInfo(hintSign, upcoming.hint))
 				}
-				return handoff(upcoming, round+1, round, err, verdict.label, progress)
+				cause := err
+				if verdict.blockSwitch {
+					cause = &BlockedSwitchError{Reason: verdict.blockReason}
+					run.blockSwitches++
+				}
+				return handoff(upcoming, round+1, round, cause, verdict.label, progress)
 			}
 			progress.Next, progress.Prefill, progress.Total = true, upcoming.prefill(plan), total
 			progress.Mode = upcoming.mode(plan)
@@ -1887,7 +1905,7 @@ func (c *Client) decodeRounds(
 			reportContinuation(ctx, progress)
 			if verdict.ladder && verdict.rung >= 2 {
 				// 拦截救援阶梯换写法的一轮（L1，INFO）：只记轮次、写法、原因码与级，不记正文
-				ReportRequestInfo(ctx, ladderInfo(round+2, verdict.rung, verdict.blockReason))
+				ReportRequestInfo(ctx, ladderInfo(round+2, verdict.rung, verdict.blockReason, false))
 			}
 			if switchNote != "" {
 				ReportRequestNote(ctx, switchNote)
@@ -1993,13 +2011,19 @@ func tailHoldWanted(
 // （从 1 计）与丢掉的字节数，不记正文
 const blockRollbackInfo = "抗截断 | 第 %d 轮被上游拦截，退回到上一个完整句子 | 丢掉未交出的 %d 字节"
 
-// ladderStyles 为拦截救援阶梯第 2、3、4 级写进日志的写法
+// ladderStyles 为拦截救援阶梯第 2、3、4 级写进日志的写法；ladderSwitchStyle 接在拦截换号那一级的写法后面
 var ladderStyles = [3]string{"概括写法", "只写概要", "略过这一段"}
 
+const ladderSwitchStyle = "，换号"
+
 // ladderInfo 返回拦截救援阶梯换写法的一轮写进请求日志的说明（INFO，docs/anti-truncation.md 3.17）：round 为要发的这一轮（从 1 计），rung 为级（2–4），
-// reason 为拦截原因码。只记轮次、写法、原因码与级，不记正文
-func ladderInfo(round, rung int, reason string) string {
-	return fmt.Sprintf("抗截断 | 上游拦截后换写法续写 | 第 %d 轮 | 写法=%s | 原因=%s | 同一断点第 %d 次", round, ladderStyles[min(max(rung, 2), 4)-2], reason, rung)
+// reason 为拦截原因码，switched 为这一级改在新账号上发（拦截换号，写法后面接“，换号”）。只记轮次、写法、原因码与级，不记正文
+func ladderInfo(round, rung int, reason string, switched bool) string {
+	style := ladderStyles[min(max(rung, 2), 4)-2]
+	if switched {
+		style += ladderSwitchStyle
+	}
+	return fmt.Sprintf("抗截断 | 上游拦截后换写法续写 | 第 %d 轮 | 写法=%s | 原因=%s | 同一断点第 %d 次", round, style, reason, rung)
 }
 
 // noteSeam 写这一轮接缝处理的请求日志（规则名与去掉或补上的字节数，不记内容）与前言观测，记下 recovery 的标志

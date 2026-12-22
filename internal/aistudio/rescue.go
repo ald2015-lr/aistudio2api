@@ -19,7 +19,8 @@ import (
 // 换号或报错）。上游拦截类结束原因（含本服务不认识、解码器保留的名称）与救援轮的请求被 promptFeedback 拦截交出后断点续写（第 16、17 行）：已交出
 // 可见正文之后以内容类原因（safety、recitation、blocklist、prohibited_content、spii）被拦截时按拦截救援阶梯（3.14.6，见 ladderVerdict）在同一断点
 // 逐级换一种写法续写（原样续写 → 用自己的话、一般读者可读 → 只写概要 → 略过这一段，最多 1+ANTI_TRUNCATION_BLOCK_RETRIES 轮），只换本服务自己写的
-// 续写提示；其他拦截原因、第 17 行与 ANTI_TRUNCATION_BLOCK_RETRIES=0 时同一拦截原因连续 2 次就停；第 17 行的重发与被拦的那次逐字节相同。读不出的
+// 续写提示（第 4 级在 ANTI_TRUNCATION_BLOCK_SWITCH 打开时可改在新账号上发，每请求 1 次，见 blockSwitchVerdict）；其他拦截原因、第 17 行与
+// ANTI_TRUNCATION_BLOCK_RETRIES=0 时同一拦截原因连续 2 次就停；第 17 行的重发与被拦的那次逐字节相同。读不出的
 // 结束原因如实结束。本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，第 21 行）压住一切续写、延长、重来与换号，只让位于上游拦截类结束原因（照第 16 行
 // 续写）、读不出的结束原因与第 16a、18、19、20 行。
 //
@@ -301,10 +302,13 @@ type roundVerdict struct {
 	// 延长轮这时占一轮救援，见 decodeRounds）
 	switchAccount, resend bool
 	// ladder 为这一轮按上游内容拦截救援阶梯续写（docs/anti-truncation.md 3.14.6，见 ladderVerdict）：不受无进展、同因重复、同一位置反复断限制，
-	// 超过最高级时由 guard 按同因重复停；rung 为要发的这一轮的级（1–4，1 为原样续写，2–4 换写法）；blockReason 为拦截原因
+	// 超过最高级时由 guard 按同因重复停；rung 为要发的这一轮的级（1–4，1 为原样续写，2–4 换写法）；blockReason 为拦截原因（label 在拦截换号时
+	// 改成“上游拦截（<原因>）”）；blockSwitch 为阶梯第 4 级改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH，见 blockSwitchVerdict）：与 switchAccount
+	// 同时为真，交出的 *ResumableError 的 Cause 为 *BlockedSwitchError
 	ladder      bool
 	rung        int
 	blockReason string
+	blockSwitch bool
 }
 
 // rescueRun 为一次 Generate 里抗截断的计数与记录（救援轮数、触发码；每请求 1 次的各类续写与同一类断流记在请求的同因护栏上）。
@@ -342,6 +346,10 @@ type rescueRun struct {
 	// 拦截原因连续 2 次就停，与之前逐字节相同）；blockRetries 为同一断点在原样续写之后最多再换几种写法（1–3，最高级为 1+blockRetries）
 	ladderOn     bool
 	blockRetries int
+	// blockSwitchOn 为阶梯第 4 级可以改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH）；blockSwitches 为本请求已因拦截换号的次数（每请求最多
+	// blockMaxSwitches 次，同时计入 switches；随续写状态交出、接着算）
+	blockSwitchOn bool
+	blockSwitches int
 }
 
 // newRescueRun 按请求的抗截断参数建立这一次 Generate 的计数
@@ -360,6 +368,7 @@ func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun 
 		if options.BlockRetries >= 1 && options.BlockRetries <= maxBlockRetries {
 			run.blockRetries = options.BlockRetries
 		}
+		run.blockSwitchOn = options.BlockSwitch
 	}
 	if rounds != nil {
 		run.same = rounds.same
@@ -494,6 +503,26 @@ func (run *rescueRun) ladderVerdict(verdict roundVerdict, outcome roundOutcome) 
 		return verdict
 	}
 	verdict.ladder, verdict.rung, verdict.blockReason = true, run.same.blockRungValue()+1, verdict.label
+	return verdict
+}
+
+// blockSwitchRung 为拦截换号的级：阶梯第 4 级（略过这一段，ANTI_TRUNCATION_BLOCK_RETRIES=3 时的最高级）。ANTI_TRUNCATION_BLOCK_RETRIES 为 1、2 时阶梯
+// 到不了这一级，不因拦截换号（换号不改变上游对同样输入的回复，只在最克制的写法也被拦之前给另一份请求一次机会，docs/anti-truncation.md 3.14.6）
+const blockSwitchRung = 1 + maxBlockRetries
+
+// blockSwitchVerdict 在护栏与 64 轮检查之后给拦截救援阶梯的一轮加上拦截换号（docs/anti-truncation.md 3.12、3.14.6）：要发的是阶梯第 4 级、这一级是
+// 最高级、ANTI_TRUNCATION_BLOCK_SWITCH 打开、请求允许救援换号、每请求 2 次救援换号与 1 次拦截换号都没用完、这个账号已有上游输出、不是结构化输出时，
+// 改为交出续写状态、在新账号上发这一级（触发码 switch，原因“上游拦截（<原因>）”，标志 block_switch）。只在护栏放行之后改：被护栏拦下的不记 switch，
+// 管理页不会误显示“换号未成功”。因 429/401 换号的判定（switchAccount 已为真）不改。官网续写已交出调用的情形在护栏之前已经停，不到这里
+func (run *rescueRun) blockSwitchVerdict(plan *longOutputPlan, verdict roundVerdict) roundVerdict {
+	if verdict.action != actionRescue || !verdict.ladder || verdict.switchAccount || verdict.rung != blockSwitchRung || verdict.rung != run.ladderTop() ||
+		!run.blockSwitchOn || !run.switchAllowed || run.switches >= resumeMaxSwitches || run.blockSwitches >= blockMaxSwitches || !run.ownOutput ||
+		plan.structured {
+		return verdict
+	}
+	verdict.switchAccount, verdict.blockSwitch = true, true
+	verdict.trigger, verdict.label = "switch", fmt.Sprintf(ResumeCauseBlockedFormat, verdict.blockReason)
+	verdict.flags = append(slices.Clone(verdict.flags), "block_switch")
 	return verdict
 }
 
