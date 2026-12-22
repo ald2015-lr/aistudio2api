@@ -704,6 +704,9 @@ type longOutputRounds struct {
 	// 结束时重写；off 时没有读者（autoErrorFallback 只在这次发送带自动工具时动作）。抗截断关闭的 long-（legacy）遇 Google 工具不建续写计划，带自动
 	// 工具的发送一定走普通解码；抗截断范围由续写循环按 outcome.unreadable 判定
 	unreadableTail bool
+	// stopSequences 为客户端请求带停止序列（Playground 的停止序列由 Generate 在本地匹配、不发往上游，续写循环拿到的请求里没有它）：尾部扣住不启用
+	// （判定之后再放出时可能命中停止序列这条出口，见 tailHoldWanted）
+	stopSequences bool
 }
 
 // noteUnreadableTail 在普通请求的解码结束时记下 unreadableTail（见该字段）。nil 安全
@@ -1180,6 +1183,10 @@ func (c *Client) decodeRounds(
 		if sentRequest.endMarker {
 			marker = newRoundMarker(openFence(replyStart + text.String()))
 		}
+		// tail 为这一轮的尾部扣住（拦截救援阶梯期间的回退，docs/anti-truncation.md 3.9.1，见 rollback.go）：在结束标记过滤器之后、pass 之前扣住最后
+		// 一个句子边界之后的残句，这一轮被内容拦截、判定按阶梯续写时丢掉。启用条件见 tailHoldWanted
+		tailOn := tailHoldWanted(run, plan, request, rounds, round, startRound, roundOfficial, wrapRound != nil && wrapRound.active)
+		tail := newTailHold(tailOn, openFence(replyStart+text.String()), text.String())
 		state := &longRound{}
 		var tap *generationTap
 		// emitFailed 为 emit 本身返回了错误（客户端已断开、命中停止序列）：这时原样返回，不按续写失败处理
@@ -1188,6 +1195,8 @@ func (c *Client) decodeRounds(
 		// 流尾错误等）：重写丢弃这一轮，错误仍随体面结束交给生成服务处理账号状态（冷却、登录复核与 4xx 证据）
 		var rewriteCause error
 		var decodeErr error
+		// pass 为这一轮放行一个事件（计入正文、模型历史与可见字节数，交给 emit）；尾部扣住的残句在判定之后经它放出（发送失败的这一轮没有事件，为 nil）
+		var pass func(Event) error
 		if sendErr == nil {
 			// tap 统计这一轮解码出的事件（中断记录，第二轮起的思考在丢弃之前统计）：延长轮记 e、救援轮记 r
 			stage := byte(0)
@@ -1202,7 +1211,7 @@ func (c *Client) decodeRounds(
 				// 中断记录：这一段按拦截救援阶梯第几级发出（bp<k>）
 				tap.noteRung(next.rung)
 			}
-			pass := func(event Event) error {
+			pass = func(event Event) error {
 				state.parts.observe(event)
 				switch event.Kind {
 				case EventText:
@@ -1232,12 +1241,14 @@ func (c *Client) decodeRounds(
 				}
 				return nil
 			}
-			// filtered 为接缝处理之后的一步：过滤结束标记（正文扣住结尾可能是标记的几个字节，思考只删字面量，见 end_marker.go），再放行
+			// hpass 为放行之前的尾部扣住（不扣的轮直通 pass）
+			hpass := func(event Event) error { return tail.forward(event, pass) }
+			// filtered 为接缝处理之后的一步：过滤结束标记（正文扣住结尾可能是标记的几个字节，思考只删字面量，见 end_marker.go），再经尾部扣住放行
 			filtered := func(event Event) error {
 				if marker != nil {
-					return marker.forward(event, pass)
+					return marker.forward(event, hpass)
 				}
-				return pass(event)
+				return hpass(event)
 			}
 			releaseSeam := func() error {
 				if seam == nil {
@@ -1340,16 +1351,24 @@ func (c *Client) decodeRounds(
 			}
 			// finishRound 在这一轮结束时先处理接缝扣住的开头（短的一轮到这里才比对），再放行结束标记扣住的正文与思考（结尾的标记删掉，
 			// 见 end_marker.go）。这一轮不是以完成帧 stop 结束（断流、出错、写到单轮上限等）时，结尾写到一半的标记丢掉，不交出也不写进
-			// 下一轮的模型轮
+			// 下一轮的模型轮。最后处理尾部扣住：这一轮以阶梯资格原因被拦截、已交出内容、没有调用与媒体时，句末之后的残句留着等判定之后决定去留
+			// （不计入 visible、roundText 与进展），其余全部放出（与不扣时字节相同）
 			finishRound := func() error {
 				// 包裹轮的普通正文缓冲：策略提示帧嫌疑那一帧的正文不算正文，其余有有效 final 就丢掉，没有就是本轮输出（绕过），见 wrap.go
 				if err := wrapRound.end(decoder.shapes().anomalousPlainBytes(), deliver); err != nil {
 					return err
 				}
-				if err := releaseSeam(); err != nil || marker == nil {
+				if err := releaseSeam(); err != nil {
 					return err
 				}
-				return marker.finish(pass, state.finish == nil || state.finish.FinishReason != "stop")
+				if marker != nil {
+					if err := marker.finish(hpass, state.finish == nil || state.finish.FinishReason != "stop"); err != nil {
+						return err
+					}
+				}
+				keep := state.finish != nil && !state.finish.FinishUnreadable && ladderReason(recordName(state.finish.FinishReason)) &&
+					rounds != nil && rounds.delivered.Load() && !state.tools && !state.media
+				return tail.end(pass, keep)
 			}
 			if decodeErr == nil {
 				decodeErr = finishRound()
@@ -1529,6 +1548,8 @@ func (c *Client) decodeRounds(
 			}
 			// 这一轮原有的错误（没有时为 nil）随体面结束报告（ContinuationFailed），生成服务照流内错误处理账号状态
 			outcome.err, err = nil, rewriteCause
+			// 这一轮整轮作废：尾部扣住的部分不放出（按构造接缝还扣着这一轮的开头，这里为空，只是兜底）
+			tail.discard()
 		} else if wrapVerdict, ok := run.judgeWrap(plan, outcome, wrapRound.judgement()); ok {
 			// 工具包裹的判定增量（docs/anti-truncation.md 3.6.5，见 wrap.go）
 			verdict = wrapVerdict
@@ -1637,6 +1658,24 @@ func (c *Client) decodeRounds(
 			}
 			verdict = guarded
 		}
+		if tail.pendingBytes() > 0 {
+			// 尾部扣住的残句的去留（docs/anti-truncation.md 3.9.1），在护栏、64 轮检查之后、这一段中断记录之前：最终按阶梯续写时丢掉（模型从上一个完整
+			// 句子接着写，客户端、text、history 与 visible 都没有它）；其他一切动作（体面结束、照上游结束等）照常放出，在结束事件之前，客户端拿到的
+			// 与不扣时相同。放出时客户端已断开：原样返回
+			if verdict.action == actionRescue && verdict.ladder {
+				dropped, dropErr := tail.drop(pass)
+				if dropErr != nil {
+					trail.end(roundCtx, tap, decoder, dropErr, "")
+					return dropErr
+				}
+				run.addFlag("rollback")
+				tap.noteRollback(dropped)
+				ReportRequestInfo(ctx, fmt.Sprintf(blockRollbackInfo, round+1, dropped))
+			} else if releaseErr := tail.release(pass); releaseErr != nil {
+				trail.end(roundCtx, tap, decoder, releaseErr, "")
+				return releaseErr
+			}
+		}
 		if outcome.delivered && err == nil && rounds != nil {
 			// 自动打开内置工具（docs/auto-tools.md 5.6）：客户端已收到内容之后模型仍去调没开的内置工具时只记不动（L4、want_*，每请求每工具最多一行），
 			// 救援轮、核对轮、延长轮的工具不变。工具包裹的 full- 按这一轮的包裹摘要认出包裹轮里的调用（5.1 第 3 项）
@@ -1701,6 +1740,8 @@ func (c *Client) decodeRounds(
 			if verdict.ladder {
 				// 拦截救援阶梯（3.14.6）：记下这一断点已发到的级（之后有一轮写出明显进展时清零，见 noteRoundProgress）；标志只记真发出的级
 				run.same.setBlockRung(verdict.rung)
+				// 本请求出现过阶梯判定：从下一轮起尾部扣住（3.9.1）
+				run.same.markBlockSeen()
 				if verdict.rung >= 2 {
 					run.addFlag("block_rewrite")
 				}
@@ -1933,6 +1974,24 @@ func (c *Client) decodeRounds(
 		return emit(finish)
 	}
 }
+
+// tailHoldWanted 判断这一轮要尾部扣住（docs/anti-truncation.md 3.9.1 的启用条件，每轮现算）：拦截救援阶梯打开、救援轮数不为 0（为 0 时没有阶梯轮）、
+// 本请求出现过阶梯判定（没有被拦过的请求零影响；请求级，换号后照样带着），且不是这个 Generate 的第一轮（round 与 startRound 都从 0 计；含第 0 轮与
+// 换号接手的第一轮：full- 的降级判定按放进扣住缓冲的时刻计速、判定窗口在第一轮，首事件计时在扣住第一个事件时暂停，第一轮按句子突发会干扰它们）。
+// 官网续写编码的轮（official）、结构化输出（只体面结束）、带停止序列的请求（判定之后再放出时可能命中停止序列这条出口；Playground 的停止序列在
+// 本地匹配、不在 request 里，看 rounds.stopSequences）与包裹激活轮（wrapActive：拆包在交出之前已改写回执，被拦的那段 final 本来就整段到不了，
+// 天然是段级回退）不扣
+func tailHoldWanted(
+	run *rescueRun, plan *longOutputPlan, request GenerateRequest, rounds *longOutputRounds, round, startRound int, official, wrapActive bool,
+) bool {
+	stopSequences := len(request.Config.StopSequences) > 0 || rounds != nil && rounds.stopSequences
+	return run.ladderOn && run.maxRounds > 0 && round > startRound && run.same.blockSeenBefore() && !official && !plan.structured &&
+		!stopSequences && !wrapActive
+}
+
+// blockRollbackInfo 为尾部扣住的残句在判定按阶梯续写之后丢掉时写进请求日志的说明（INFO，L2，docs/anti-truncation.md 3.9.1、3.17）：被拦的这一轮
+// （从 1 计）与丢掉的字节数，不记正文
+const blockRollbackInfo = "抗截断 | 第 %d 轮被上游拦截，退回到上一个完整句子 | 丢掉未交出的 %d 字节"
 
 // ladderStyles 为拦截救援阶梯第 2、3、4 级写进日志的写法
 var ladderStyles = [3]string{"概括写法", "只写概要", "略过这一段"}

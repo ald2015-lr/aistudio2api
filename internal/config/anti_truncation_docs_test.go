@@ -133,6 +133,9 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"只写概要", "aistudio/continuation.go"},
 	{"略过这一段", "aistudio/continuation.go"},
 	{" 次（换写法已用完）", "aistudio/rescue.go"},
+	// 拦截后的回退（3.9.1，L2）
+	{"抗截断 | 第 ", "aistudio/continuation.go"},
+	{" 轮被上游拦截，退回到上一个完整句子 | 丢掉未交出的 ", "aistudio/continuation.go"},
 	// 结束标记与工具包裹（3.17 第 1、2、9、14 条，at3c 的暂停与降级）
 	{"抗截断 | 已加结束标记 [[END]] | 历史补标记=", "aistudio/end_marker.go"},
 	{"抗截断 | 不加结束标记：", "aistudio/end_marker.go"},

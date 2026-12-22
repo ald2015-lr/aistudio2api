@@ -1435,7 +1435,8 @@ func TestRescueExplicitBlocks(t *testing.T) {
 			finish.FinishReason != "stop" || rescueResult(progress).Recovery != "recovered:interrupted,"+test.reason {
 			t.Fatalf("%s 救援轮：调用=%d 汇总=%+v 结果=%+v", test.reason, len(calls), summary, rescueResult(progress))
 		}
-		// 续写轮又以同一拦截原因结束：内容类原因按拦截救援阶梯第 2 级换写法续写；其他原因与 BlockLegacy 时同因重复就停，保留已写内容
+		// 续写轮又以同一拦截原因结束：内容类原因按拦截救援阶梯第 2 级换写法续写，被拦的续写轮没有句子边界、整段是未交出的残句，回退丢掉
+		// （3.9.1，标志 rollback）；其他原因与 BlockLegacy 时同因重复就停，保留已写内容
 		for _, legacy := range []bool{false, true} {
 			upstream = &longUpstream{streams: []string{
 				longStream(longTextFrame("第一段", false), test.frame), longStream(longTextFrame("第二段", false), test.frame), done,
@@ -1447,8 +1448,9 @@ func TestRescueExplicitBlocks(t *testing.T) {
 			events, calls, progress = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			summary, finish, result := summarizeLong(events), rescueFinish(events), rescueResult(progress)
 			if test.content && !legacy {
-				if len(calls) != 3 || summary.text != "第一段第二段续写完成。" || finish.FinishReason != "stop" || finish.ProviderReason != "" ||
-					result.Recovery != "recovered:"+test.reason+","+test.reason+";block_rewrite" ||
+				if len(calls) != 3 || summary.text != "第一段续写完成。" || finish.FinishReason != "stop" || finish.ProviderReason != "" ||
+					result.Recovery != "recovered:"+test.reason+","+test.reason+";rollback,block_rewrite" ||
+					!reflect.DeepEqual(calls[2].request.Contents[1], calls[1].request.Contents[1]) ||
 					tailUserText(calls[1].request) != markedContinuationPrompt ||
 					tailUserText(calls[2].request) != BlockedContinuationPrompts[0]+" "+endMarkerContinuationSentence {
 					t.Fatalf("%s 换写法：调用=%d 汇总=%+v 结束=%+v 结果=%+v", test.reason, len(calls), summary, finish, result)

@@ -18,8 +18,8 @@ import (
 //   - 断流：同一类断流（没有完成帧、帧间 EOF、页面读流报错、浏览器连接断开、连接重置、流尾 5xx 等）连续 2 次、第 2 次那一轮没有明显进展就停；
 //     浏览器无回应、流尾 504 各最多 1 次；
 //   - 上游拦截：内容类原因（safety、recitation、blocklist、prohibited_content、spii）按拦截救援阶梯换写法续写，同一断点最多
-//     1+ANTI_TRUNCATION_BLOCK_RETRIES 轮（3.14.6，级数记在 blockRung 上）；其他拦截原因与 ANTI_TRUNCATION_BLOCK_RETRIES=0 时同一拦截原因连续 2 次就停，
-//     不看进展；
+//     1+ANTI_TRUNCATION_BLOCK_RETRIES 轮（3.14.6，级数记在 blockRung 上），出现过阶梯判定之后（blockSeen）被拦那一轮还没交出的残句退回到上一个
+//     完整句子（3.9.1）；其他拦截原因与 ANTI_TRUNCATION_BLOCK_RETRIES=0 时同一拦截原因连续 2 次就停，不看进展；
 //   - 思考耗尽重发每请求 1 次。
 //
 // 护栏的先后（3.4）：救援轮数用完、无进展、同因重复、同一位置反复断、剩余额度、过载（见 rescue.go 的 guard）。
@@ -63,6 +63,9 @@ type SameCauseGuard struct {
 	// blockRung 为拦截救援阶梯在当前断点已发到第几级（1–4，0 为还没有阶梯判定或已有一轮写出明显进展，docs/anti-truncation.md 3.14.6）：决定发阶梯轮时
 	// 写入这一轮的级；任何一轮写出 rescueProgressBytes 以上的新正文时清零（新断点）；中间夹着的其他救援轮与第 17 行的重发不改它。请求级，换号后接着算
 	blockRung int
+	// blockSeen 为本请求出现过拦截救援阶梯判定（决定发过阶梯轮，任何一级）：之后的各轮（每个 Generate 的第一轮除外）扣住句末之后的残句，被内容拦截、
+	// 判定按阶梯续写时丢掉（尾部扣住，docs/anti-truncation.md 3.9.1）。请求级，换号后照样带着；一旦记下不再清除
+	blockSeen bool
 }
 
 // NewSameCauseGuard 返回一个请求的同因护栏状态
@@ -149,6 +152,26 @@ func (guard *SameCauseGuard) setBlockRung(rung int) {
 	guard.mu.Lock()
 	defer guard.mu.Unlock()
 	guard.blockRung = rung
+}
+
+// markBlockSeen 在决定发拦截救援阶梯轮时记下本请求出现过阶梯判定（尾部扣住从下一轮起启用）
+func (guard *SameCauseGuard) markBlockSeen() {
+	if guard == nil {
+		return
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	guard.blockSeen = true
+}
+
+// blockSeenBefore 判断本请求出现过拦截救援阶梯判定（换号之前的尝试也算）
+func (guard *SameCauseGuard) blockSeenBefore() bool {
+	if guard == nil {
+		return false
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	return guard.blockSeen
 }
 
 // markHinted 记下本请求加了一次工具说明（tool 为工具类原因的异常结束续写）

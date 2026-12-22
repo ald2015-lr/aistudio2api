@@ -909,7 +909,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 必须调用工具时第一轮的事件先扣住，还没调用就结束的第一轮可能被重新生成放弃（见 longOutputRounds.mayRegenerate）
 	// regenerations 为本请求的重新生成次数（换号重试的各次尝试共用，见 regenerate.go）
 	regenerations := regenerationBudgetFrom(ctx)
-	rounds := &longOutputRounds{holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause}
+	// stopSequences 为请求带停止序列（在本地匹配）：续写循环不尾部扣住（见 tailHoldWanted）
+	rounds := &longOutputRounds{
+		holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause, stopSequences: len(request.Config.StopSequences) > 0,
+	}
 	// askSearchPending 为“要求联网但没开工具”留到这次 Generate 结束时再决定写不写的那一行（见 noteAskSearchAtExit）
 	var askSearchPending *GenerateRequest
 	if plan != nil {

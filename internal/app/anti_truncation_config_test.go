@@ -368,8 +368,9 @@ func TestAntiTruncationConfigNextRequest(t *testing.T) {
 		manager, _ := antiTruncationHotManager(t, service)
 		code, body, entries := post(t, service, chat("long-test-model", false))
 		sent := upstream.sentBodies()
-		if code != http.StatusOK || len(sent) != 3 || !strings.Contains(body, "第一轮写到一半，接着写一句，换了写法写完。") ||
-			!strings.Contains(body, `"finish_reason":"stop"`) {
+		// 级 1 那一轮 “接着写一句，” 没有句子边界又被拦截：整段是还没交出的残句，回退丢掉（docs/anti-truncation.md 3.9.1），客户端与级 2 的模型轮都没有它
+		if code != http.StatusOK || len(sent) != 3 || !strings.Contains(body, "第一轮写到一半，换了写法写完。") || strings.Contains(body, "接着写一句") ||
+			strings.Contains(sent[2], "接着写一句") || !strings.Contains(body, `"finish_reason":"stop"`) {
 			t.Fatalf("默认应按阶梯救回：状态 %d 上游 %d 次: %s", code, len(sent), body)
 		}
 		// 提示原文没有引号与反斜杠，在请求体里逐字出现
@@ -377,9 +378,10 @@ func TestAntiTruncationConfigNextRequest(t *testing.T) {
 			!strings.Contains(sent[2], aistudio.BlockedContinuationPrompts[0]) || strings.Contains(sent[2], aistudio.ContinuationPrompt) {
 			t.Fatal("第 2 次发送应原样续写、第 3 次换成第 2 级的写法要求")
 		}
-		if len(entries) != 1 || !strings.Contains(entries[0].Recovery, "block_rewrite") ||
-			!progressLogged(service, "抗截断 | 上游拦截后换写法续写 | 第 3 轮 | 写法=概括写法 | 原因=prohibited_content | 同一断点第 2 次") {
-			t.Fatalf("应记 block_rewrite 并写换写法的说明：%+v %v", entries, serviceLogMessages(service.requests))
+		if len(entries) != 1 || entries[0].Recovery != "recovered:prohibited_content,prohibited_content;rollback,block_rewrite" ||
+			!progressLogged(service, "抗截断 | 上游拦截后换写法续写 | 第 3 轮 | 写法=概括写法 | 原因=prohibited_content | 同一断点第 2 次") ||
+			!progressLogged(service, "抗截断 | 第 2 轮被上游拦截，退回到上一个完整句子 | 丢掉未交出的 18 字节") {
+			t.Fatalf("应记 rollback、block_rewrite 并写回退与换写法的说明：%+v %v", entries, serviceLogMessages(service.requests))
 		}
 		saveAntiTruncation(t, manager, nil, nil, nil, intRef(0), nil)
 		code, body, entries = post(t, service, chat("long-test-model", false))

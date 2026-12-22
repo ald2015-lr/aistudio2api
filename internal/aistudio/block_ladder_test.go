@@ -384,17 +384,19 @@ func TestBlockLadderIneligibleReasons(t *testing.T) {
 }
 
 // TestBlockLadderNativePrefill 原生预填充名单内的模型：级 1 原样以模型轮结尾；级 2 起一律补用户轮（Sending 进度的接续方式为补用户消息），
-// 接缝按补用户消息方式处理（规则 3 词中断开生效）；native() 为假，不走以模型轮结尾被拒（400）的回退
+// 接缝按补用户消息方式处理（规则 3 词中断开生效）；native() 为假，不走以模型轮结尾被拒（400）的回退。级 1 那一轮没有句子边界，被拦截后整段回退
+// （3.9.1），级 2 的模型轮仍停在 “Hello wor”，新一轮重写整词 “world” 时去掉重复的 “wor”
 func TestBlockLadderNativePrefill(t *testing.T) {
 	model, defaults := rescueModel()
 	model.ID = ladderNativeModel()
 	forgetPrefillRejection(t, model.ID)
 	observation := observeLadder(t, model, defaults, []string{
-		ladderRound("Hello wor", ladderBlocked), ladderRound("ld agai", ladderBlocked), ladderRound("again and more.", ladderDone), "不应再发",
+		ladderRound("Hello wor", ladderBlocked), ladderRound("ld agai", ladderBlocked), ladderRound("world again and more.", ladderDone), "不应再发",
 	}, rescueRequest(model.ID))
 	calls, summary := observation.calls, summarizeLong(observation.events)
-	if len(calls) != 3 || summary.text != "Hello world again and more." || summary.finishes[0] != "stop" {
-		t.Fatalf("调用=%d 汇总=%+v", len(calls), summary)
+	if len(calls) != 3 || summary.text != "Hello world again and more." || summary.finishes[0] != "stop" || modelTurnText(calls[2].request) != "Hello wor" ||
+		observation.result().Recovery != "recovered:prohibited_content,prohibited_content;rollback,block_rewrite" {
+		t.Fatalf("调用=%d 汇总=%+v 结果=%+v", len(calls), summary, observation.result())
 	}
 	if !longEndsWithModel(calls[1].request) || tailUserText(calls[2].request) != ladderPrompt(2, true) {
 		t.Fatalf("级 1 应原样以模型轮结尾、级 2 补用户轮: %+v / %q", calls[1].request.Contents, tailUserText(calls[2].request))
@@ -586,8 +588,8 @@ func TestBlockLadderUnchangedCases(t *testing.T) {
 	}
 }
 
-// TestBlockLadderTrailer 完成帧之后才出错：被拦截后流尾 5xx、流尾读到一半断开照阶梯；流尾 4xx、504、429 不在刚报错的账号上再发，按错误体面结束
-// （第一次被拦截时与原规则逐字节相同）
+// TestBlockLadderTrailer 完成帧之后才出错：被拦截后流尾 5xx、流尾读到一半断开照阶梯（被拦那一轮没有句子边界，整段回退）；流尾 4xx、504、429
+// 不在刚报错的账号上再发，按错误体面结束（第一次被拦截时与原规则逐字节相同；阶梯中时残句照常放出）
 func TestBlockLadderTrailer(t *testing.T) {
 	model, defaults := rescueModel()
 	done := ladderRound("完。", ladderDone)
@@ -596,8 +598,9 @@ func TestBlockLadderTrailer(t *testing.T) {
 		observation := observeLadder(t, model, defaults, []string{
 			first, regenStream(`[13,"internal error"]`, longTextFrame("第二段", false), ladderBlocked), done, "不应再发",
 		}, rescueRequest(model.ID))
-		if result := observation.result(); len(observation.calls) != 3 || result.Recovery != "recovered:prohibited_content,prohibited_content;block_rewrite" ||
-			tailUserText(observation.calls[2].request) != ladderPrompt(2, true) {
+		if result := observation.result(); len(observation.calls) != 3 ||
+			result.Recovery != "recovered:prohibited_content,prohibited_content;rollback,block_rewrite" ||
+			tailUserText(observation.calls[2].request) != ladderPrompt(2, true) || summarizeLong(observation.events).text != "第一段完。" {
 			t.Fatalf("调用=%d 结果=%+v", len(observation.calls), result)
 		}
 	})
@@ -606,7 +609,8 @@ func TestBlockLadderTrailer(t *testing.T) {
 			1: &interruptedBody{data: strings.NewReader("[[" + longTextFrame("第二段", false) + "," + ladderBlocked + "],[13")},
 		}}
 		observation := observeLadderUpstream(t, model, defaults, upstream, context.Background(), rescueRequest(model.ID))
-		if result := observation.result(); len(observation.calls) != 3 || result.Recovery != "recovered:prohibited_content,prohibited_content;block_rewrite" {
+		if result := observation.result(); len(observation.calls) != 3 ||
+			result.Recovery != "recovered:prohibited_content,prohibited_content;rollback,block_rewrite" || summarizeLong(observation.events).text != "第一段完。" {
 			t.Fatalf("调用=%d 结果=%+v", len(observation.calls), result)
 		}
 	})
@@ -629,7 +633,8 @@ func TestBlockLadderTrailer(t *testing.T) {
 			observation = observeLadder(t, model, defaults, []string{
 				first, regenStream(test.trailer, longTextFrame("第二段", false), ladderBlocked), done, "不应再发",
 			}, rescueRequest(model.ID))
-			if result := observation.result(); len(observation.calls) != 2 || result.Recovery != "partial:prohibited_content,"+test.trigger {
+			if result := observation.result(); len(observation.calls) != 2 || result.Recovery != "partial:prohibited_content,"+test.trigger ||
+				summarizeLong(observation.events).text != "第一段第二段" {
 				t.Fatalf("阶梯中：调用=%d 结果=%+v", len(observation.calls), result)
 			}
 		})

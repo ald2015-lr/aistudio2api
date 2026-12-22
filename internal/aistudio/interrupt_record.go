@@ -207,6 +207,8 @@ type interruptSegment struct {
 	hint string
 	// rung 为这次发送按上游内容拦截救援阶梯第几级发出（2–4，写 bp<k>；docs/anti-truncation.md 3.14.6），不是换写法的阶梯轮时为 0
 	rung int
+	// rolledBack 为这次生成被内容拦截、判定按阶梯续写时丢掉的未交出残句字节数（写 rb<N>；尾部扣住，3.9.1），没有丢掉时为 0
+	rolledBack int
 	// sameClass 为抗截断范围内这次生成的同因类别（见 sameCauseClass；范围外恒为空），streak 为写下一步时这一类连续出现的次数
 	// （同因护栏按发生顺序计，交出前的各次发送与交出后的各轮都算），只写进“中断记录”日志行，不进序列化结果
 	sameClass string
@@ -258,6 +260,9 @@ func (segment *interruptSegment) encode(sequence int) string {
 	}
 	if segment.rung >= 2 {
 		fields = append(fields, fmt.Sprintf("bp%d", segment.rung))
+	}
+	if segment.rolledBack > 0 {
+		fields = append(fields, fmt.Sprintf("rb%d", segment.rolledBack))
 	}
 	if segment.shapeAnomalous {
 		fields = append(fields, "shape")
@@ -558,10 +563,12 @@ type generationTap struct {
 	functionParts           int
 	ghost                   string
 	executed, media         bool
-	// hint 为这次发送加了抗截断的工具说明（类型），没有时为空；rung 为这次发送按拦截救援阶梯第几级发出（2–4），不是时为 0
-	hint   string
-	rung   int
-	finish *Event
+	// hint 为这次发送加了抗截断的工具说明（类型），没有时为空；rung 为这次发送按拦截救援阶梯第几级发出（2–4），不是时为 0；rolledBack 为被拦后
+	// 丢掉的未交出残句字节数（尾部扣住），没有时为 0
+	hint       string
+	rung       int
+	rolledBack int
+	finish     *Event
 	// wrapped 为这次发送用了工具包裹（final 与 default_api:final 都不算未声明）；wrapCall、wrapCallLength 为包裹轮改写前结束说明里被调用的名字与
 	// 原说明的字数（结束说明在交给这里之前已改写，见 wrap.go）
 	wrapped        bool
@@ -580,6 +587,13 @@ func (tap *generationTap) addRestoredText(bytes int) {
 func (tap *generationTap) noteRung(rung int) {
 	if tap != nil {
 		tap.rung = rung
+	}
+}
+
+// noteRollback 记下这次生成被内容拦截后丢掉的未交出残句字节数（中断记录写 rb<N>）
+func (tap *generationTap) noteRollback(bytes int) {
+	if tap != nil && bytes > 0 {
+		tap.rolledBack += bytes
 	}
 }
 
@@ -716,7 +730,8 @@ func (trail *generationTrail) end(ctx context.Context, tap *generationTap, decod
 	segment := interruptSegment{
 		stage: tap.stage, cause: cause, code: code, delivered: delivered,
 		textBytes: tap.textBytes, thoughtBytes: tap.thoughtBytes, functions: tap.functions, functionParts: tap.functionParts,
-		ghost: tap.ghost, executed: tap.executed, media: tap.media, hint: tap.hint, rung: tap.rung, elapsed: time.Since(tap.started),
+		ghost: tap.ghost, executed: tap.executed, media: tap.media, hint: tap.hint, rung: tap.rung, rolledBack: tap.rolledBack,
+		elapsed: time.Since(tap.started),
 	}
 	if tap.finish != nil {
 		segment.call = finishCallName(tap.finish.FinishMessage)

@@ -177,34 +177,8 @@ func (seam *seamGuard) rules(text string) string {
 
 // fragment 返回已输出正文最后一个句末符号之后的残句（规则 2），不在 4–200 个字符之间、或末尾窗口里找不到句子的开头时为空
 func (seam *seamGuard) fragment() string {
-	start, found := 0, false
-	for index := 0; index < len(seam.tail); {
-		r, size := utf8.DecodeRuneInString(seam.tail[index:])
-		end := index + size
-		terminal := false
-		switch r {
-		case '。', '！', '？', '!', '?', '…', '\n':
-			terminal = true
-		case '.':
-			// ASCII 句点只在后面跟空白时算句末（小数点、缩写里的点不算）
-			if next, _ := utf8.DecodeRuneInString(seam.tail[end:]); end < len(seam.tail) && unicode.IsSpace(next) {
-				terminal = true
-			}
-		}
-		if terminal {
-			// 句末符号后面可以跟右引号或右括号（属于前一句）
-			for end < len(seam.tail) {
-				next, nextSize := utf8.DecodeRuneInString(seam.tail[end:])
-				if !strings.ContainsRune(`"'”’」』)）]】》`, next) {
-					break
-				}
-				end += nextSize
-			}
-			start, found = end, true
-		}
-		index += size
-	}
-	if !found && !seam.whole {
+	start := sentenceBoundary(seam.tail, false)
+	if start == 0 && !seam.whole {
 		return ""
 	}
 	fragment := strings.TrimLeftFunc(seam.tail[start:], unicode.IsSpace)
@@ -212,6 +186,51 @@ func (seam *seamGuard) fragment() string {
 		return ""
 	}
 	return fragment
+}
+
+// sentenceBoundary 返回 text 里最后一个句子边界的偏移（边界之后的下一句从这里开始），没有边界时为 0。接缝规则 2 的残句（fragment）与拦截救援阶梯
+// 的尾部扣住（rollback.go，docs/anti-truncation.md 3.9.1）共用这一套判定，见 eachSentenceBoundary
+func sentenceBoundary(text string, fenced bool) int {
+	last := 0
+	eachSentenceBoundary(text, fenced, func(end int) { last = end })
+	return last
+}
+
+// sentenceClosers 为句末符号后面可以跟着的右引号与右括号（属于前一句）
+const sentenceClosers = `"'”’」』)）]】》`
+
+// eachSentenceBoundary 按先后对 text 里的每个句子边界调用 visit（end 为边界的偏移）：句末符号指 `。！？!?…`、后面跟空白的 ASCII 句点（小数点、
+// 缩写里的点不算；句点在 text 末尾时还不知道后面是什么，不算）与换行，后面可以跟右引号或右括号（属于前一句，边界在它们之后）。fenced 为在代码
+// 栅栏内：只认换行，换行之后的括号属于下一行代码，不并入
+func eachSentenceBoundary(text string, fenced bool, visit func(end int)) {
+	for index := 0; index < len(text); {
+		r, size := utf8.DecodeRuneInString(text[index:])
+		end := index + size
+		terminal := false
+		switch r {
+		case '\n':
+			terminal = true
+		case '。', '！', '？', '!', '?', '…':
+			terminal = !fenced
+		case '.':
+			// ASCII 句点只在后面跟空白时算句末（小数点、缩写里的点不算）
+			if next, _ := utf8.DecodeRuneInString(text[end:]); !fenced && end < len(text) && unicode.IsSpace(next) {
+				terminal = true
+			}
+		}
+		if terminal {
+			// 句末符号后面可以跟右引号或右括号（属于前一句）
+			for !fenced && end < len(text) {
+				next, nextSize := utf8.DecodeRuneInString(text[end:])
+				if !strings.ContainsRune(sentenceClosers, next) {
+					break
+				}
+				end += nextSize
+			}
+			visit(end)
+		}
+		index += size
+	}
 }
 
 // seamOverlap 返回 next 开头与 tail 末尾重复的最长字节数（不少于 seamMinOverlap，否则为 0）。tail 与 next 都是合法 UTF-8：

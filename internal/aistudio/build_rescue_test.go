@@ -719,20 +719,27 @@ func TestBuildRescueParityBlocks(t *testing.T) {
 			}, want: parityExpect{calls: 3, text: "第一段第二段续写段", finish: "stop", recovery: "recovered:interrupted," + reason, breaks: 1}},
 		)
 	}
-	// 续写轮又以同一内容类拦截原因结束：按拦截救援阶梯第 2 级换写法续写，三个通道的请求都以 BlockedContinuationPrompts[0] 结尾
+	// 续写轮又以同一内容类拦截原因结束：按拦截救援阶梯第 2 级换写法续写，三个通道的请求都以 BlockedContinuationPrompts[0] 结尾；被拦的续写轮
+	// 句末之后还没交出的残句丢掉（尾部扣住，3.9.1）：“第二段”没有句子边界、整段丢掉，“第二段。半句”只丢“半句”，级 2 的模型轮恰好是客户端已收到的正文
 	blockedRounds := []parityRound{
 		{chunks: []parityChunk{pText("第一段"), pFinish("SAFETY")}}, {chunks: []parityChunk{pText("第二段"), pFinish("SAFETY")}}, stopRound,
 	}
-	cases = append(cases, parityCase{name: "safety/连续拦截", rounds: blockedRounds,
-		want: parityExpect{calls: 3, text: "第一段第二段续写段", finish: "stop", recovery: "recovered:safety,safety;block_rewrite"},
-		check: func(t *testing.T, channel string, result parityRunResult) {
-			if got := tailUserText(result.calls[1].request); got != markedContinuationPrompt {
-				t.Fatalf("%s 级 1 应原样续写: %q", channel, got)
-			}
-			if got := tailUserText(result.calls[2].request); got != BlockedContinuationPrompts[0]+" "+endMarkerContinuationSentence {
-				t.Fatalf("%s 级 2 应换写法: %q", channel, got)
-			}
-		}})
+	for _, rollback := range []struct{ second, kept string }{{"第二段", ""}, {"第二段。半句", "第二段。"}} {
+		cases = append(cases, parityCase{name: "safety/连续拦截/" + rollback.second, rounds: []parityRound{
+			{chunks: []parityChunk{pText("第一段"), pFinish("SAFETY")}}, {chunks: []parityChunk{pText(rollback.second), pFinish("SAFETY")}}, stopRound,
+		}, want: parityExpect{calls: 3, text: "第一段" + rollback.kept + "续写段", finish: "stop", recovery: "recovered:safety,safety;rollback,block_rewrite"},
+			check: func(t *testing.T, channel string, result parityRunResult) {
+				if got := tailUserText(result.calls[1].request); got != markedContinuationPrompt {
+					t.Fatalf("%s 级 1 应原样续写: %q", channel, got)
+				}
+				if got := tailUserText(result.calls[2].request); got != BlockedContinuationPrompts[0]+" "+endMarkerContinuationSentence {
+					t.Fatalf("%s 级 2 应换写法: %q", channel, got)
+				}
+				if got := modelTurnText(result.calls[2].request); got != "第一段"+rollback.kept {
+					t.Fatalf("%s 级 2 的模型轮 = %q，期望 %q", channel, got, "第一段"+rollback.kept)
+				}
+			}})
+	}
 	// ANTI_TRUNCATION_BLOCK_RETRIES=0（BlockLegacy）与非内容类原因：同因重复就停，保留已写内容，对外按 max_tokens + interrupted
 	cases = append(cases, parityCase{name: "safety/连续拦截/legacy", rounds: blockedRounds,
 		modify: func(request *GenerateRequest) {

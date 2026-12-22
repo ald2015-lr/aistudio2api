@@ -406,7 +406,7 @@ describe('requestTruncationTags', () => {
       ['救援轮结束原因读不出（断流）', '换号 1 次'],
     )
   })
-  test('拦截后换写法与略过一段：只按 recovery 的 block_rewrite、block_skip 显示', () => {
+  test('拦截后换写法、略过一段与退回上一句：只按 recovery 的 block_rewrite、block_skip、rollback 显示', () => {
     const rewritten = requestTruncationTags({
       rounds: 3,
       recovery: 'recovered:prohibited_content,prohibited_content;block_rewrite',
@@ -432,12 +432,37 @@ describe('requestTruncationTags', () => {
     })
     assert.equal(skipped[2]!.tone, 'warn')
     assert.equal(skipped[2]!.help, 'logs.truncBlockSkipHelp')
-    // 标志写在请求标志或中断记录里不算（只看 recovery）；只按原规则续写的拦截没有这两个标签
+    // 回退（尾部扣住）丢掉过残句：另显示“拦截后退回上一句”，排在换写法与略过一段之后
+    const rolledBack = requestTruncationTags({
+      rounds: 3,
+      recovery: 'recovered:prohibited_content,prohibited_content;rollback,block_rewrite',
+      interrupts:
+        '1.f=prohibited_content,v40,t0;2.r=prohibited_content,d,v20,t0,rb8;3.r=stop,d,v30,t0,bp2',
+    })
+    assert.deepEqual(texts(rolledBack).zh.slice(0, 3), [
+      '已续写 2 轮（prohibited_content ×2）',
+      '拦截后换写法续写',
+      '拦截后退回上一句',
+    ])
+    assert.deepEqual(texts(rolledBack).en.slice(1, 3), [
+      'Rewritten after a block',
+      'Rolled back after a block',
+    ])
+    assert.equal(rolledBack[2]!.tone, 'info')
+    assert.equal(rolledBack[2]!.help, 'logs.truncRollbackHelp')
+    // 中断记录的 rb<N> 按通用标志拆开，不影响中断的判断
+    assert.deepEqual(parseInterrupts('2.r=prohibited_content,d,v20,t0,rb8')[0]!.flags, [
+      'd',
+      'v20',
+      't0',
+      'rb8',
+    ])
+    // 标志写在请求标志或中断记录里不算（只看 recovery）；只按原规则续写的拦截没有这三个标签
     assert.deepEqual(
       texts(
         requestTruncationTags({
           recovery: 'partial:safety,safety;same_cause',
-          req_flags: 'long,block_rewrite',
+          req_flags: 'long,block_rewrite,rollback',
         }),
       ).zh,
       ['未救回，按 length 返回（safety ×2）'],
@@ -706,6 +731,15 @@ describe('中英两份文字', () => {
       /0：按原规则，同一拦截原因连续 2 次就停，不换写法/,
     )
     assert.match(help('settings.antiTruncationBlockRetriesHelp', 'zh'), /用户内容一个字不改/)
+    assert.match(
+      help('settings.antiTruncationBlockRetriesHelp', 'zh'),
+      /还没交出的半句丢掉，从上一个完整句子接着写/,
+    )
+    assert.match(help('settings.antiTruncationBlockRetriesHelp', 'zh'), /不换写法、不回退/)
+    assert.match(
+      help('settings.antiTruncationBlockRetriesHelp', 'en'),
+      /resumes from the last complete sentence/,
+    )
     assert.match(help('settings.antiTruncationHelp', 'en'), /SillyTavern/)
     assert.match(
       help('settings.antiTruncationNonstreamFailureHelp', 'zh'),
