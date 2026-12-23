@@ -98,12 +98,18 @@ func TestResponsesReplayOwnOutputItems(t *testing.T) {
 func TestGeminiThinkingConfig(t *testing.T) {
 	var request geminiRequest
 	decodeInto(t, `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":-1,"includeThoughts":false}}}`, &request)
+	if err := request.normalizeVariants(); err != nil {
+		t.Fatal(err)
+	}
 	generate, err := request.toGenerateRequest("id", "gemini-x")
 	if err != nil || generate.Config.ThinkingBudget != nil || !generate.Config.HideThinking {
 		t.Fatalf("config=%+v err=%v", generate.Config, err)
 	}
 	var budgeted geminiRequest
 	decodeInto(t, `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"thinkingConfig":{"thinkingBudget":512}}}`, &budgeted)
+	if err := budgeted.normalizeVariants(); err != nil {
+		t.Fatal(err)
+	}
 	generate, err = budgeted.toGenerateRequest("id", "gemini-x")
 	if err != nil || generate.Config.ThinkingBudget == nil || *generate.Config.ThinkingBudget != 512 || generate.Config.HideThinking {
 		t.Fatalf("config=%+v err=%v", generate.Config, err)

@@ -47,7 +47,7 @@ func buildRuntimeServiceWith(t *testing.T, upstream *longRuntimeUpstream, unary 
 		client.PrimeAccountCatalog(account, aistudio.BenefitTierFree, data)
 	}
 	service, _ := firstEventTestService(t, client, 0, accounts...)
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 356)
 	return service
 }
 

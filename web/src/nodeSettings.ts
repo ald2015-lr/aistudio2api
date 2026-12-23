@@ -165,6 +165,9 @@ const GROUPS: readonly { title: TranslationKey; specs: readonly Spec[] }[] = [
           error: 'settings.antiTruncationFailureError',
         },
       },
+      { path: 'anti_truncation_block_retries', label: 'settings.antiTruncationBlockRetries' },
+      { path: 'anti_truncation_block_switch', label: 'settings.antiTruncationBlockSwitch' },
+      { path: 'anti_truncation_tail_check', label: 'settings.antiTruncationTailCheck' },
       { path: 'full_output_wrap', label: 'settings.fullOutputWrap' },
       {
         path: 'auto_builtin_tools',

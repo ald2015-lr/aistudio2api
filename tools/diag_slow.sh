@@ -294,6 +294,7 @@ entries = [e for e in entries if e["_t"] >= since]
 
 started, first_wait, attempts, finished = {}, {}, collections.Counter(), {}
 last_wait, proof_done, header_seen, first_seen = {}, {}, {}, {}
+model_cut = set()     # 客户端的最大输出超过模型单轮上限、只发到单轮上限的请求
 switch_reasons, rebuilds, pauses = collections.Counter(), 0, 0
 restarts = []
 stop_signals = []
@@ -313,6 +314,8 @@ for e in entries:
         header_seen[rid] = e["_t"]
     elif event == "request.progress" and rid and msg.startswith("收到上游首个事件"):
         first_seen[rid] = e["_t"]
+    elif event == "request.progress" and rid and re.match(r"客户端最大输出 \d+ 超过模型单轮上限 ", msg):
+        model_cut.add(rid)
     elif event == "request.finished" and rid:
         finished[rid] = e
     elif msg.startswith("账号切换"):
@@ -365,7 +368,7 @@ for rid, e in finished.items():
         "tps": usage.get("average_tokens_per_second"), "chars": req.get("input_text_chars", 0),
         "source": e.get("source", ""), "attempts": attempts.get(rid, 0),
         "finish": req.get("finish_reason", ""), "error": req.get("error", ""),
-        "max_out": (req.get("parameters") or {}).get("max_output_tokens", "默认"),
+        "max_out": (req.get("parameters") or {}).get("max_output_tokens", "默认"), "model_cut": rid in model_cut,
         "seed": (req.get("parameters") or {}).get("seed", "默认") or "默认",
         "temp": (req.get("parameters") or {}).get("temperature", "默认") or "默认",
         "hash": req.get("reply_hash", ""), "served": req.get("served_model", ""),
@@ -547,6 +550,9 @@ had_output = [r for r in rows if r["first"]]
 policy_cut = [r for r in had_output if r["state"] == "blocked" and (r["finish"] or "").upper() in POLICY]
 upstream_cut = [r for r in had_output if r["state"] == "blocked" and (r["finish"] or "").upper() not in POLICY]
 limit_cut = [r for r in rows if r["state"] == "limited"]
+# 上限就是客户端给的值：最大输出一栏只有一个数。“默认”、“16，已提高到 65536”“100000，已封顶到 65536”的上限由模型或本服务的设置决定，
+# 超过模型单轮上限而只发到单轮上限的（model_cut）也是
+client_limit = [r for r in limit_cut if re.fullmatch(r"\s*\d+\s*", str(r["max_out"])) and not r["model_cut"]]
 def near_restart(moment):
     # 新版以"收到停止信号"为准；旧版以重启后的"管理服务就绪"往前推 2 分钟估计
     if any(stop <= moment <= stop + datetime.timedelta(seconds=120) for stop in stop_signals):
@@ -570,10 +576,11 @@ if truncated:
         settings = collections.Counter(str(r["max_out"]) for r in limit_cut).most_common(3)
         thinking = pct([r["reasoning"] for r in limit_cut if r["reasoning"]], .5)
         replies = pct([r["reply"] for r in limit_cut if r["reply"]], .5)
-        limit_detail = "客户端设置的最大输出长度不够：常见设置 " + "、".join(f"{k}（{v} 次）" for k, v in settings)
+        limit_detail = ("写到长度上限：常见设置 " + "、".join(f"{k}（{v} 次）" for k, v in settings)
+                        + "；带 long-、full- 的请求上限固定为 LONG_OUTPUT_MAX_TOKENS，客户端调大不起作用；其余为客户端给的最大输出，没给时为模型上限")
         if thinking:
             limit_detail += f"；思考用掉中位 {thinking} tokens、正文只写了 {replies or '-'} tokens（Gemini 的思考也算在输出上限内）"
-        print(f"    达到输出上限         {share(limit_cut)}  客户端：{limit_detail}")
+        print(f"    达到输出上限         {share(limit_cut)}  客户端 {len(client_limit)} 个，模型或本服务的上限 {len(limit_cut) - len(client_limit)} 个：{limit_detail}")
     if client_cut:
         durations = sorted(r["duration"] for r in client_cut)
         print(f"    客户端中途断开       {share(client_cut)}  客户端：用户点了停止，或客户端/中转站超时"
@@ -586,9 +593,11 @@ if truncated:
               "、".join(f"{moment:%H:%M:%S}" for moment in restarts[:5]) +
               "）；旧版本重启会立即中断所有进行中的回复，新版会先等进行中的请求完成（最多 60 秒）")
     official = len(policy_cut) + len(upstream_cut)
-    client = len(limit_cut) + len(client_cut)
+    client = len(client_limit) + len(client_cut)
+    capped = len(limit_cut) - len(client_limit)
     ours = len(proxy_cut) + len(restart_cut)
-    print(f"    合计：官方 {official * 100 // truncated}%，客户端 {client * 100 // truncated}%，本服务/网络 {ours * 100 // truncated}%")
+    print(f"    合计：官方 {official * 100 // truncated}%，客户端 {client * 100 // truncated}%，本服务/网络 {ours * 100 // truncated}%"
+          + (f"，模型或本服务的输出上限 {capped * 100 // truncated}%" if capped else ""))
 
 # 重复回复分析：按回复正文指纹找出内容完全相同的回复，并列出当时的 seed 与温度
 print()

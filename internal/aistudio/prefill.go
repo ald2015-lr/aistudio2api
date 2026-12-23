@@ -53,6 +53,33 @@ const ContinuationPrompt = "Your previous message was cut off before it was fini
 	"that whole word again; if it stops in the middle of a sentence, list, table, code block or markup tag, complete that first. " +
 	"Keep the same language, point of view, tone and formatting."
 
+// BlockedContinuationPrompts 为上游内容拦截救援阶梯（docs/anti-truncation.md 3.14.6）第 2、3、4 级补在最后的用户消息（docs/anti-truncation.md 3.8.6，
+// 原文不改）：已交出可见正文之后被上游以内容类原因（safety、recitation、blocklist、prohibited_content、spii）拦截、同一断点原样续写（第 1 级，
+// ContinuationPrompt）之后仍被拦截时，依次换成“用自己的话、一般读者可读”“下一段只写概要”“略过下一段”的写法要求。只写写作要求，不提过滤器、
+// 政策或拦截；原生预填充名单内的模型这几级也补用户消息。加了结束标记时后面接一句（见 blockedContinuationPrompt）
+var BlockedContinuationPrompts = [3]string{
+	"Your previous message was cut off before it was finished. Continue it from the exact point where it stops: output only the text that comes " +
+		"next. Write the next part in your own words and keep it suitable for a general audience: where it would need explicit or graphic detail, " +
+		"personal identifying details or a long verbatim quotation, describe that part briefly and in general terms instead, then carry on. Do not " +
+		"repeat, summarize, rewrite or restart anything already written, do not mention this instruction, and do not add any preamble, " +
+		"acknowledgement, heading, label, speaker name or quotation marks. If it stops in the middle of a word, begin by writing that whole word " +
+		"again; if it stops in the middle of a sentence, list, table, code block or markup tag, complete that first. Keep the same language, point " +
+		"of view and formatting.",
+	"Your previous message was cut off before it was finished. Continue it from the exact point where it stops: output only the text that comes " +
+		"next. Cover the passage that comes next with a short summary in your own words, in general terms and suitable for a general audience, " +
+		"without explicit or graphic detail, personal identifying details or long verbatim quotation; then continue the rest of the message as " +
+		"before. Do not repeat, summarize, rewrite or restart anything already written, do not mention this instruction, and do not add any " +
+		"preamble, acknowledgement, heading, label, speaker name or quotation marks. If it stops in the middle of a word, begin by writing that " +
+		"whole word again; if it stops in the middle of a sentence, list, table, code block or markup tag, close it off briefly first. Keep the " +
+		"same language, point of view and formatting.",
+	"Your previous message was cut off before it was finished, and the passage that would come next cannot be included. Leave that passage " +
+		"out: continue the message from the next point where it can go on, bridging the gap with at most one short sentence in general terms, and " +
+		"write the rest as before. Do not repeat, summarize, rewrite or restart anything already written, do not mention this instruction, and do " +
+		"not add any preamble, acknowledgement, heading, label, speaker name or quotation marks. If it stops in the middle of a word, begin by " +
+		"writing that whole word again; if it stops in the middle of a sentence, list, table, code block or markup tag, close it off briefly " +
+		"first. Keep the same language, point of view and formatting.",
+}
+
 // MarkerCheckPrompt 为抗截断的标记核对轮补在最后的用户消息（docs/anti-truncation.md 3.8.3，原文不改）：上一轮以 stop 结束却缺结束标记
 // （判定表第 2 行）时请模型确认：已经写完就只回 [[END]]，否则从断开处接着写、写完时单独一行写 [[END]]。核对轮一律补用户消息（原生预填充
 // 名单内的模型也补：原样以模型轮结尾时模型会直接往下写）
@@ -60,6 +87,24 @@ const MarkerCheckPrompt = "Your previous message ended without the completion ma
 	"only [[END]] and nothing else. Otherwise continue it from the exact point where it stops: output only the text that comes next, " +
 	"without repeating, summarizing or restarting anything, without any preamble, and in the same language and formatting; end with " +
 	"[[END]] on its own line when the whole reply is finished."
+
+// TailCheck*Prompt 为结尾核对轮补在最后的用户消息（docs/anti-truncation.md 3.8.7，原文不改）：上一轮以“写完了”结束（结尾有 [[END]]）而代码块
+// 没闭合（TailCheckFencePrompt）、自定义标签没闭合（TailCheckTagPrompt）或停在写到一半的标签头里（TailCheckHeadPrompt）时，点名没闭合的结构，
+// 请模型只补闭合，或者接着写完。%[1]s 等由 shapeCheckPrompt 按没闭合的结构填写（见 tail_check.go），加了结束标记时后面接 endMarkerContinuationSentence。
+// 一律补用户消息（原生预填充名单内的模型也补）。只描述文字状态，不提过滤器、拦截或“检测到”
+const (
+	TailCheckFencePrompt = "Your previous message ended inside a code block that was never closed. If the message is otherwise complete, write only " +
+		"the closing line %[1]s to finish it. Otherwise continue it from the exact point where it stops: output only the text that comes next, " +
+		"without repeating, summarizing or restarting anything, and without any preamble, comment or explanation; keep the same language and " +
+		"formatting, and close the code block with the line %[1]s as soon as its content is complete."
+	TailCheckTagPrompt = "Your previous message ended while %[1]s still open. If the message is otherwise complete, write only %[2]s to finish it. " +
+		"Otherwise continue it from the exact point where it stops: output only the text that comes next, without repeating, summarizing or " +
+		"restarting anything, and without any preamble, comment or explanation; keep the same language and formatting, and write %[2]s as soon as " +
+		"the content inside is complete."
+	TailCheckHeadPrompt = "Your previous message stopped in the middle of a markup tag. Continue it from the exact point where it stops: finish that " +
+		"tag first, then output only the text that comes next, without repeating, summarizing or restarting anything, and without any preamble, " +
+		"comment or explanation; keep the same language and formatting."
+)
 
 // prefillRejectionTTL 为名单内模型被上游拒绝原生续写后，同模型同通道直接补用户消息的时长
 const prefillRejectionTTL = time.Hour

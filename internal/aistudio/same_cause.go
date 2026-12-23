@@ -17,8 +17,12 @@ import (
 //   - MALFORMED_RESPONSE：续写 1 轮、不加任何说明，再次出现（含交出前已因它重新生成过）就停；
 //   - 断流：同一类断流（没有完成帧、帧间 EOF、页面读流报错、浏览器连接断开、连接重置、流尾 5xx 等）连续 2 次、第 2 次那一轮没有明显进展就停；
 //     浏览器无回应、流尾 504 各最多 1 次；
-//   - 上游拦截：同一拦截原因连续 2 次就停，不看进展；
-//   - 思考耗尽重发每请求 1 次。
+//   - 上游拦截：内容类原因（safety、recitation、blocklist、prohibited_content、spii）按拦截救援阶梯换写法续写，同一断点最多
+//     1+ANTI_TRUNCATION_BLOCK_RETRIES 轮（3.14.6，级数记在 blockRung 上），出现过阶梯判定之后（blockSeen）被拦那一轮还没交出的残句退回到上一个
+//     完整句子（3.9.1）；其他拦截原因与 ANTI_TRUNCATION_BLOCK_RETRIES=0 时同一拦截原因连续 2 次就停，不看进展；
+//   - 思考耗尽重发每请求 1 次；
+//   - 标记核对与包裹核对（W6、W7）合起来每请求 1 次；结尾核对（结尾的代码块或自定义标签没闭合，docs/anti-truncation.md 3.5.5）另计每请求 1 次，
+//     发出时同时记一次核对（之后不再发标记核对或包裹核对），所以一个请求最多 2 轮核对。
 //
 // 护栏的先后（3.4）：救援轮数用完、无进展、同因重复、同一位置反复断、剩余额度、过载（见 rescue.go 的 guard）。
 // 交出前“加了工具说明仍是工具类原因就不发第 2 次”按那一次发送本身判断，见 generate.go。
@@ -34,6 +38,8 @@ const (
 	sameCauseThought   = "thought"
 	// sameCauseCheck 为核对轮（标记核对，判定表第 2 行；包裹核对 W6、W7 共用，所有者第 13 条）：每请求最多 1 次
 	sameCauseCheck = "check"
+	// sameCauseShape 为结尾核对轮（判定表第 1a 行与第 2 行、W7 的合并，docs/anti-truncation.md 3.5.5）：每请求最多 1 次，发出时同时记 sameCauseCheck
+	sameCauseShape = "shape"
 )
 
 // SameCauseGuard 为一个请求的同因护栏状态。方法都 nil 安全（为 nil 时不记、不拦；续写循环在没有挂状态时另建一份，不靠这一点放行，
@@ -56,8 +62,14 @@ type SameCauseGuard struct {
 	streak    int
 	// wrapDegraded 为本请求的 full- 工具包裹已降级为不包裹（之后的各次尝试不再包裹，docs/anti-truncation.md 3.6.2 第 11 条）
 	wrapDegraded bool
-	// noted 为每请求最多写一行的日志（结束标记加了没加、正文中间出现结束标记等，按整句去重）
+	// noted 为每请求最多写一行的日志（结束标记加了没加、正文中间出现结束标记、最大输出截到单轮上限等，按整句去重；普通请求也用它去重）
 	noted map[string]bool
+	// blockRung 为拦截救援阶梯在当前断点已发到第几级（1–4，0 为还没有阶梯判定或已有一轮写出明显进展，docs/anti-truncation.md 3.14.6）：决定发阶梯轮时
+	// 写入这一轮的级；任何一轮写出 rescueProgressBytes 以上的新正文时清零（新断点）；中间夹着的其他救援轮与第 17 行的重发不改它。请求级，换号后接着算
+	blockRung int
+	// blockSeen 为本请求出现过拦截救援阶梯判定（决定发过阶梯轮，任何一级）：之后的各轮（每个 Generate 的第一轮除外）扣住句末之后的残句，被内容拦截、
+	// 判定按阶梯续写时丢掉（尾部扣住，docs/anti-truncation.md 3.9.1）。请求级，换号后照样带着；一旦记下不再清除
+	blockSeen bool
 }
 
 // NewSameCauseGuard 返回一个请求的同因护栏状态
@@ -124,6 +136,46 @@ func (guard *SameCauseGuard) setLastBreak(kind string) {
 	guard.mu.Lock()
 	defer guard.mu.Unlock()
 	guard.lastBreak = kind
+}
+
+// blockRungValue 返回拦截救援阶梯在当前断点已发到的级（0 为还没有）
+func (guard *SameCauseGuard) blockRungValue() int {
+	if guard == nil {
+		return 0
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	return guard.blockRung
+}
+
+// setBlockRung 在决定发阶梯轮时记下这一轮的级，有一轮写出明显进展时清零
+func (guard *SameCauseGuard) setBlockRung(rung int) {
+	if guard == nil {
+		return
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	guard.blockRung = rung
+}
+
+// markBlockSeen 在决定发拦截救援阶梯轮时记下本请求出现过阶梯判定（尾部扣住从下一轮起启用）
+func (guard *SameCauseGuard) markBlockSeen() {
+	if guard == nil {
+		return
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	guard.blockSeen = true
+}
+
+// blockSeenBefore 判断本请求出现过拦截救援阶梯判定（换号之前的尝试也算）
+func (guard *SameCauseGuard) blockSeenBefore() bool {
+	if guard == nil {
+		return false
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	return guard.blockSeen
 }
 
 // markHinted 记下本请求加了一次工具说明（tool 为工具类原因的异常结束续写）

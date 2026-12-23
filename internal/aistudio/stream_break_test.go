@@ -541,7 +541,7 @@ func TestLongOutputRoundCompletedBreak(t *testing.T) {
 			"[["+longTextFrame("第二轮的正文。", false)+","+markerFrame, ","+longFinishFrame(1, "", 20, 30, 50))},
 	}
 	request := longRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	notes := &noteRecorder{}
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, notes.context(context.Background()), request)
 	if len(calls) != 2 || summary.text != "第一轮的正文。第二轮的正文。" || len(summary.errs) != 0 ||
@@ -855,7 +855,7 @@ func TestLongOutputCompletedBreakStopSequence(t *testing.T) {
 			"[["+longTextFrame("第一轮的正文。", false), ","+longFinishFrame(2, "", 10, 100, 110))},
 	}
 	request := longRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	request.Config.StopSequences = []string{"停在这里"}
 	notes := &noteRecorder{}
 	summary, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, notes.context(context.Background()), request)

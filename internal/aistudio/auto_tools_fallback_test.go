@@ -1055,7 +1055,7 @@ func TestAutoToolFallbackLegacyLong(t *testing.T) {
 	gotSetup, gotProgress = autoProgressSetup(autoFallbackSetup{defaults: &official, prepare: raw})
 	offSetup, offProgress = autoProgressSetup(autoFallbackSetup{defaults: &official, prepare: raw})
 	request := legacy("最新新闻")
-	request.LongOutputDefaultTokens = 0
+	request.LongOutputDefaultTokens = 65536
 	got = autoFallbackRun(t, request, gotSetup)
 	off = autoFallbackRun(t, autoOff(request), offSetup)
 	autoAssertSameAsOff(t, "legacy 官网续写", got, off)

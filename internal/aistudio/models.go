@@ -96,7 +96,8 @@ type GenerationDefaults struct {
 	// Interaction 视频输出格式没有指定分辨率时使用
 	VideoResolution string
 	// ContinuedOutputTokens 为有官网自动续写能力（能力码 91）的模型的输出总上限（模型目录的 inputTokenLimit），其他模型为 0。
-	// 只用于模型名带 long- 前缀的请求（见 continuation.go），不带前缀的请求仍按 MaxOutputTokens 发送
+	// 用于模型名带 long-、full- 前缀的请求（见 continuation.go），以及经 Playground 发送、客户端给出的最大输出超过 32768 的不带前缀的请求
+	// （照官网分段，见 legacy_long.go 的 plainOfficialRequest）；其余不带前缀的请求仍按 MaxOutputTokens 发送
 	ContinuedOutputTokens int64
 	// 以下 DefaultImageSize、EightK、ImageV3、NoMaxOutputTokens 四项只对 NB3 范围（见 ImageV3Model）的目录行写入，不在范围的行
 	// 为零值，与原先相同：目录内容键（catalogContentKey）、共用目录与合并结果都不变。InteractionConfigIgnored、ImageBackground、

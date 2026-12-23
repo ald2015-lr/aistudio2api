@@ -22,17 +22,20 @@ func repoFile(t *testing.T, path string) string {
 	return string(data)
 }
 
-// antiTruncationDocKeys 为文档里要写明默认值的配置键：抗截断的 4 项与第 8 步改了说明的 LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS
+// antiTruncationDocKeys 为文档里要写明默认值的配置键：抗截断的 7 项与第 8 步改了说明的 LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS
 var antiTruncationDocKeys = []string{
 	"LONG_OUTPUT_ENABLED",
 	"LONG_OUTPUT_MAX_TOKENS",
 	"ANTI_TRUNCATION_ENABLED",
 	"ANTI_TRUNCATION_MAX_ROUNDS",
 	"ANTI_TRUNCATION_NONSTREAM_FAILURE",
+	"ANTI_TRUNCATION_BLOCK_RETRIES",
+	"ANTI_TRUNCATION_BLOCK_SWITCH",
+	"ANTI_TRUNCATION_TAIL_CHECK",
 	"FULL_OUTPUT_WRAP",
 }
 
-// TestAntiTruncationDocsDefaults 核对 .env.example 与两份 README 的配置表里 4 个抗截断配置与两个自动续写配置的键名与默认值：.env.example
+// TestAntiTruncationDocsDefaults 核对 .env.example 与两份 README 的配置表里 7 个抗截断配置与两个自动续写配置的键名与默认值：.env.example
 // 有一行 KEY=默认值（与 Default() 保存进 .env 的写法相同，键的先后与 configKeys 相同），README 的配置表有一行 | `KEY` | `默认值` |
 func TestAntiTruncationDocsDefaults(t *testing.T) {
 	values := Default().saveValues(nil)
@@ -64,10 +67,11 @@ func TestAntiTruncationDocsDefaults(t *testing.T) {
 			}
 		}
 	}
-	// 默认值本身（方案 3.2.3）：开启、5 轮、partial、包裹
+	// 默认值本身（方案 3.2.3）：开启、5 轮、partial、换写法 3 种、拦截不换号、结尾核对 fence,tag、包裹
 	want := map[string]string{
 		"ANTI_TRUNCATION_ENABLED": "true", "ANTI_TRUNCATION_MAX_ROUNDS": "5", "ANTI_TRUNCATION_NONSTREAM_FAILURE": "partial",
-		"FULL_OUTPUT_WRAP": "true", "LONG_OUTPUT_ENABLED": "true", "LONG_OUTPUT_MAX_TOKENS": "262144",
+		"ANTI_TRUNCATION_BLOCK_RETRIES": "3", "ANTI_TRUNCATION_BLOCK_SWITCH": "false", "ANTI_TRUNCATION_TAIL_CHECK": "fence,tag",
+		"FULL_OUTPUT_WRAP": "true", "LONG_OUTPUT_ENABLED": "true", "LONG_OUTPUT_MAX_TOKENS": "65536",
 	}
 	for key, value := range want {
 		if values[key] != value {
@@ -82,9 +86,25 @@ func TestAntiTruncationDocsDefaults(t *testing.T) {
 		if maxAntiTruncationMaxRounds != 8 || defaultAntiTruncationMaxRounds != 5 {
 			t.Fatalf("轮数上限或默认值变了，同步文档：%d、%d", maxAntiTruncationMaxRounds, defaultAntiTruncationMaxRounds)
 		}
+		// 换写法种数的范围（3.14.6）：三处都写明 0 到 3
+		if !strings.Contains(text, "0 到 3") && !strings.Contains(text, "0 to 3") {
+			t.Errorf("%s 没有写明 ANTI_TRUNCATION_BLOCK_RETRIES 的范围 0 到 3", name)
+		}
+		if maxAntiTruncationBlockRetries != 3 || defaultAntiTruncationBlockRetries != 3 {
+			t.Fatalf("换写法种数的上限或默认值变了，同步文档：%d、%d", maxAntiTruncationBlockRetries, defaultAntiTruncationBlockRetries)
+		}
 		for _, mode := range []string{AntiTruncationFailurePartial, AntiTruncationFailureError} {
 			if !regexp.MustCompile(`(^|[^A-Za-z_])` + mode + `([^A-Za-z_]|$)`).MatchString(text) {
 				t.Errorf("%s 没有写明 ANTI_TRUNCATION_NONSTREAM_FAILURE 的取值 %s", name, mode)
+			}
+		}
+		// 结尾核对的取值（3.5.5）：三处都写明 off 与 fence、tag 两个类别
+		for _, mode := range []string{"`" + AntiTruncationTailCheckOff + "`", "`" + AntiTruncationTailCheckFence + "`", "`" + AntiTruncationTailCheckTag + "`"} {
+			if name == ".env.example" {
+				mode = strings.Trim(mode, "`")
+			}
+			if !strings.Contains(text, mode) {
+				t.Errorf("%s 没有写明 ANTI_TRUNCATION_TAIL_CHECK 的取值 %s", name, mode)
 			}
 		}
 	}
@@ -106,7 +126,9 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"前缀，本次经 Build 通道发送：自动续写与抗截断照常进行（各轮按 Gemini API 格式发送）", "app/long_output.go"},
 	{"模型名带 long- 前缀，但本次经 Build 通道发送：自动续写只在 Playground 通道进行，按普通请求处理", "app/long_output.go"},
 	{"前缀已识别，发送时按模型目录决定是否自动续写 | 客户端输出上限=", "app/long_output.go"},
-	{"未给出（能力码 91 的模型按官网续写总量，其他模型按 LONG_OUTPUT_MAX_TOKENS）", "app/long_output.go"},
+	{"（不改变总上限）", "app/long_output.go"},
+	{"（不改变总上限，经 Build 发送时除外）", "app/long_output.go"},
+	{" 不计入总上限）", "app/long_output.go"},
 	{" 前缀，但该模型经 Interaction 通道生成：自动续写只在 Playground GenerateContent 进行，按普通请求处理", "app/long_output.go"},
 	{"，仍扣住输出、写完一次性交付", "app/long_output.go"},
 	{"模型名带 full- 前缀，但 Interactions 入口的流式请求改为边写边发（按 long- 抗截断）：", "api/model_alias.go"},
@@ -116,10 +138,41 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{" | ANTI_TRUNCATION_MAX_ROUNDS=", "app/long_output.go"},
 	{" | ANTI_TRUNCATION_NONSTREAM_FAILURE=", "app/long_output.go"},
 	{" | FULL_OUTPUT_WRAP=", "app/long_output.go"},
-	// 结束标记与工具包裹（3.17 第 1、2、9、14 条，at3c 的暂停与降级）
+	{" | ANTI_TRUNCATION_BLOCK_RETRIES=", "app/long_output.go"},
+	{" | ANTI_TRUNCATION_BLOCK_SWITCH=", "app/long_output.go"},
+	{" | ANTI_TRUNCATION_TAIL_CHECK=", "app/long_output.go"},
+	// 结尾核对（3.5.5，LT1–LT4、LT6）：方式、不核对的原因、收口检查丢弃、不续写的原因、触发的中文原因、收口检查的接缝规则
+	{"结尾核对", "aistudio/rescue.go"},
+	{"抗截断 | 结尾未闭合，不核对：", "aistudio/tail_check.go"},
+	{"标签没有成对写法", "aistudio/tail_check.go"},
+	{"裸 ~~~ 栅栏", "aistudio/tail_check.go"},
+	{"闭合写法无法点名", "aistudio/tail_check.go"},
+	{"抗截断 | 结尾核对轮的回复没有收住结构，已丢弃（", "aistudio/tail_check.go"},
+	{"结尾核对后仍没闭合", "aistudio/tail_check.go"},
+	{"结尾核对轮的回复没有收住结构，已丢弃，按核对前的 stop 结束", "aistudio/tail_check.go"},
+	{"结尾核对轮从头重写，已丢弃，按核对前的 stop 结束", "aistudio/tail_check.go"},
+	{"，按核对前的 stop 结束", "aistudio/tail_check.go"},
+	{"结尾代码块没闭合", "aistudio/tail_check.go"},
+	{"结尾标签没闭合", "aistudio/tail_check.go"},
+	{"结尾停在标签中间", "aistudio/tail_check.go"},
+	{"去掉前言", "aistudio/tail_check.go"},
+	// 上游内容拦截救援阶梯（3.14.6，L1、L3）
+	{"抗截断 | 上游拦截后换写法续写 | 第 ", "aistudio/continuation.go"},
+	{" 轮 | 写法=", "aistudio/continuation.go"},
+	{" | 同一断点第 ", "aistudio/continuation.go"},
+	{"概括写法", "aistudio/continuation.go"},
+	{"只写概要", "aistudio/continuation.go"},
+	{"略过这一段", "aistudio/continuation.go"},
+	{"，换号", "aistudio/continuation.go"},
+	{" 次（换写法已用完）", "aistudio/rescue.go"},
+	// 拦截后的回退（3.9.1，L2）
+	{"抗截断 | 第 ", "aistudio/continuation.go"},
+	{" 轮被上游拦截，退回到上一个完整句子 | 丢掉未交出的 ", "aistudio/continuation.go"},
+	// 结束标记与工具包裹（3.17 第 1、2、9、14、23 条，at3c 的暂停与降级）
 	{"抗截断 | 已加结束标记 [[END]] | 历史补标记=", "aistudio/end_marker.go"},
 	{"抗截断 | 不加结束标记：", "aistudio/end_marker.go"},
 	{"抗截断 | 正文中间出现结束标记，原样保留", "aistudio/end_marker.go"},
+	{"抗截断 | 结束标记写在没闭合的代码块里，已按结尾删除", "aistudio/end_marker.go"},
 	{"ANTI_TRUNCATION_MAX_ROUNDS=0（不发核对轮）", "aistudio/end_marker.go"},
 	{"工具包裹 | 已启用 | 声明=", "aistudio/wrap.go"},
 	{"工具包裹 | 不包裹：", "aistudio/wrap.go"},
@@ -150,11 +203,15 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{" 轮正文开始后上游静默 ", "app/long_output.go"},
 	{"，结束这一轮改为断点续写", "app/long_output.go"},
 	{" 轮因账号失败准备换号接着写 | 方式=", "app/long_output.go"},
+	// 拦截救援阶梯第 4 级的拦截换号（3.12.6、3.14.6，L4、L5）
+	{" 轮被上游拦截，准备换号接着写 | 方式=", "app/long_output.go"},
+	{"上游拦截（", "aistudio/resume.go"},
 	{"自动续写失败后写回账号状态失败 | 原因=", "app/long_output.go"},
 	{"自动续写失败后写回账号冷却失败 | 原因=", "app/long_output.go"},
 	{"自动续写 | 官网续写第 ", "aistudio/continuation.go"},
 	{" 轮中途断开，之后改用模拟续写 | 已写=", "aistudio/continuation.go"},
 	{" 轮接缝处理 | 规则=", "aistudio/continuation.go"},
+	{"栅栏换行", "aistudio/seam.go"},
 	{" 轮开头疑似前言（未删除）", "aistudio/continuation.go"},
 	{"模拟续写（官网续写中断后）", "aistudio/continuation.go"},
 	{"上游不接受以模型轮结尾的请求，改回在末尾补用户消息重试一次 | 模型=", "aistudio/prefill.go"},
@@ -175,7 +232,7 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{" 不超过官网续写的单轮上限 ", "aistudio/legacy_long.go"},
 	{"结构化输出（JSON Schema 或 JSON 模式）不能模拟续写", "aistudio/legacy_long.go"},
 	{"请求带 Google 内置工具（联网搜索、URL Context、地图、代码执行），来源与引用位置按单轮给出，不能模拟续写", "aistudio/legacy_long.go"},
-	{"客户端没有给出最大输出且 LONG_OUTPUT_MAX_TOKENS=0（不模拟续写）", "aistudio/legacy_long.go"},
+	{"LONG_OUTPUT_MAX_TOKENS=0（不延长）", "aistudio/legacy_long.go"},
 	{" 不超过模型单轮上限 ", "aistudio/legacy_long.go"},
 	{"本轮有工具调用，不续写", "aistudio/legacy_long.go"},
 	{"本轮有代码执行或媒体输出，不续写", "aistudio/legacy_long.go"},
@@ -216,6 +273,9 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"，正文为空）", "aistudio/regenerate.go"},
 	{"客户端还没收到内容，已加工具说明重新生成后仍是 ", "aistudio/generate.go"},
 	{"，同因重复，不再重新生成 | ", "aistudio/generate.go"},
+	// 交出前被上游内容拦截（3.14.6 的第 0 轮，L7）
+	{"（交出前被上游拦截）", "aistudio/regenerate.go"},
+	{"客户端还没收到内容，被上游拦截而思考已是最低，不重新生成（拦截不换随机后缀）", "aistudio/regenerate.go"},
 	{"抗截断 | 已加工具说明 | 原因=上一次 ", "aistudio/tool_unavailable_hint.go"},
 	{"抗截断 | 提示里要求联网搜索，但请求没有开启搜索工具（模型名加 -online 可开启）| 依据=联网/搜索类词语 | 本请求在抗截断范围内：截断后的重试会加工具说明", "aistudio/tool_unavailable_hint.go"},
 	{"只能用声明的工具", "aistudio/tool_unavailable_hint.go"},
@@ -252,6 +312,13 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"回答已完整之后上游流尾报错，写回账号状态失败 | 原因=", "app/runtime.go"},
 	{"回答已完整后上游流尾报错（已按正常完成交给客户端）: ", "app/request_logging.go"},
 	{"回答已完整，之后读流中断，按正常完成", "aistudio/stream_break.go"},
+	// 不分段、不延长的请求被截到单轮上限（docs/logging.md “API 请求”一节）
+	{"（官网分段只在 Playground、能力码 91 的模型上进行）", "aistudio/output_limit.go"},
+	// 不带前缀按官网分段的请求被封顶到总上限；要求调用工具的请求写到客户端给出的最大输出仍没有调用
+	{" 超过普通请求的总上限 ", "aistudio/output_limit.go"},
+	{" 分段发送", "aistudio/output_limit.go"},
+	{"，回复写到客户端给出的最大输出 ", "aistudio/tool_guard.go"},
+	{" 仍没有调用，按 max_tokens 结束，不重新生成", "aistudio/tool_guard.go"},
 	// 用量账本的加列
 	{"请求账本已加入抗截断观测列 | 列=", "requestdb/migrate.go"},
 }
@@ -327,6 +394,9 @@ func TestAntiTruncationResultLinesDocumented(t *testing.T) {
 	for _, graceful := range []string{
 		"`结构化输出`", "`官网续写中途断开，之前的轮次已交出函数调用或媒体输出，不改用模拟续写`", "`完成帧 stop 之后流尾报错，不在同一账号上续写`",
 		"`包裹轮写到单轮上限、被切断的那段连续整段丢失，不再延长`", "`核对后仍缺标记`", "`包裹核对后仍未表态`",
+		// 结尾核对（docs/anti-truncation.md 3.5.5）的不续写原因：照上游结束时改写的停止原因与失败退回，都经 noteStop 写进这一行
+		"`结尾核对后仍没闭合`", "`结尾核对轮的回复没有收住结构，已丢弃，按核对前的 stop 结束`", "`结尾核对轮从头重写，已丢弃，按核对前的 stop 结束`",
+		"`结尾核对轮<原因>，按核对前的 stop 结束`",
 	} {
 		if !strings.Contains(row, graceful) {
 			t.Errorf("“不续写”一行应列 %s", graceful)

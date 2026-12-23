@@ -66,9 +66,10 @@ func configObjectForTest(t *testing.T, cfg config.Config) map[string]any {
 }
 
 // TestOverlaySettings JSON 层的合并（规格测试 7.1，N20）：主控的全局设置覆盖节点的；节点自己的三项（监听地址、API 密钥、账户目录）留着；
-// 只读字段两边都去掉、不算改了；容量字段换成算好的；主控有而节点没有的键带上，节点有而主控没有的键留着；changed 只有键名、按名字排序；
-// 数字按 json.Number 的原文比较（7 与 7.0 不同）。试用档两项（main ea290bf）：/api/config 在 learn、7 时不返回，比较之前两边补上默认值——
-// 两边都没有时不算改了，主控改回默认值时节点的 off、0 改回 learn、7（不补的话永远改不回来），主控为 off 时节点没有的两项改成 off
+// 只读字段两边都去掉、不算改了；容量字段换成算好的；节点没有的键（节点的程序比主控旧）不带、不算改了，节点有而主控没有的键留着；
+// changed 只有键名、按名字排序；数字按 json.Number 的原文比较（7 与 7.0 不同）。试用档两项（main ea290bf）：/api/config 在 learn、7 时
+// 不返回，比较之前两边补上默认值——两边都没有时不算改了，主控改回默认值时节点的 off、0 改回 learn、7（不补的话永远改不回来），主控为 off
+// 时节点没有的两项改成 off
 func TestOverlaySettings(t *testing.T) {
 	number := func(text string) json.Number { return json.Number(text) }
 	base := func() map[string]any {
@@ -110,10 +111,16 @@ func TestOverlaySettings(t *testing.T) {
 			return c
 		}, base, capacity, map[string]any{"request_timeout": "5m0s", "warm_worker_limit": number("2"), "max_active_workers": number("6")},
 			[]string{"max_active_workers", "warm_worker_limit"}},
-		{"主控的新键带上、节点的旧键留着", func() map[string]any { c := base(); c["future_key"] = true; return c },
-			func() map[string]any { n := base(); n["node_extra"] = "kept"; return n }, nil,
-			map[string]any{"request_timeout": "5m0s", "warm_worker_limit": number("4"), "max_active_workers": number("10"),
-				"future_key": true, "node_extra": "kept"}, []string{"future_key"}},
+		{"节点没有的键不带也不算改了、节点多的键留着", func() map[string]any {
+			c := base()
+			c["future_key"], c["request_timeout"] = true, "7m0s"
+			return c
+		}, func() map[string]any { n := base(); n["node_extra"] = "kept"; return n }, nil,
+			map[string]any{"request_timeout": "7m0s", "warm_worker_limit": number("4"), "max_active_workers": number("10"),
+				"node_extra": "kept"}, []string{"request_timeout"}},
+		{"只差节点没有的键时不算改了", func() map[string]any { c := base(); c["future_key"] = true; return c }, base, nil, base(), nil},
+		{"节点没有的容量字段同样不带", base, func() map[string]any { n := base(); delete(n, "max_active_workers"); return n }, capacity,
+			map[string]any{"request_timeout": "5m0s", "warm_worker_limit": number("2")}, []string{"warm_worker_limit"}},
 		{"数字按原文比较", func() map[string]any { c := base(); c["min_output_tokens"] = number("7.0"); return c },
 			func() map[string]any { n := base(); n["min_output_tokens"] = number("7"); return n }, nil,
 			map[string]any{"request_timeout": "5m0s", "warm_worker_limit": number("4"), "max_active_workers": number("10"),
@@ -160,7 +167,7 @@ func TestOverlaySettings(t *testing.T) {
 	}
 	// changed 只有键名：取值（含凭据）不在里面
 	controller, node := base(), base()
-	controller["proxy"] = "http://user-x:pw-x@proxy.example.com:8080"
+	controller["proxy"], node["proxy"] = "http://user-x:pw-x@proxy.example.com:8080", ""
 	if _, changed := overlaySettings(controller, node, nil); !slices.Equal(changed, []string{"proxy"}) {
 		t.Fatalf("改了的键只应有 proxy：%q", changed)
 	}
@@ -1050,6 +1057,11 @@ func TestSettingsSyncAfterInstallIsNoop(t *testing.T) {
 		"过载与额度试探": func(cfg *config.Config) {
 			cfg.OverloadRetry, cfg.OverloadPause, cfg.QuotaProbeLimit = 3, 45*time.Second, 2
 		},
+		"最大输出与抗截断": func(cfg *config.Config) {
+			cfg.MinOutputTokens, cfg.LongOutputMaxTokens = 60000, 262144
+			cfg.AntiTruncationBlockRetries, cfg.AntiTruncationBlockSwitch = 0, true
+			cfg.AntiTruncationTailCheck = config.AntiTruncationTailCheckOff
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := syncTestControllerConfig()
@@ -1205,6 +1217,167 @@ func TestSyncIncludesTrialPlanKeys(t *testing.T) {
 	}
 	if result = env.sync(); !result.OK || len(result.Changed) != 0 {
 		t.Fatalf("改回之后再同步不用改：%+v", result)
+	}
+}
+
+// TestSyncIncludesOutputKeys 最大输出与抗截断的设置同步到节点（main d48ac36）：节点按旧的默认值装（.env 里明写着 MIN_OUTPUT_TOKENS=60000、
+// LONG_OUTPUT_MAX_TOKENS=262144），主控的 .env 里没有这两行、按新的默认值 0、65536 运行时，节点跟着改成 0、65536（节点按 .env 里明写的值
+// 运行，不同步的话一直是旧的上限）；主控改了内容拦截与结尾核对的三项时节点跟着改（0、true、off 是有效值，不当成没写），改回默认值时同样
+// 改回，都热生效、不用重启
+func TestSyncIncludesOutputKeys(t *testing.T) {
+	installed := syncTestControllerConfig()
+	installed.MinOutputTokens, installed.LongOutputMaxTokens = 60000, 262144
+	current := syncTestControllerConfig()
+	env := newSyncNodeEnv(t, installed, current)
+	syncWith := func(controller config.Config, changed, lines []string) {
+		t.Helper()
+		env.fleet.settings.Store(clusterSettingsOf(controller, &controller))
+		result := env.sync()
+		if !result.OK || result.RestartRequired || !slices.Equal(result.Changed, changed) {
+			t.Fatalf("同步：%+v，期望改了 %q", result, changed)
+		}
+		text := readEnvText(t)
+		for _, line := range lines {
+			if !strings.Contains(text, "\n"+line+"\n") {
+				t.Fatalf("节点的 .env 应有 %s：\n%s", line, text)
+			}
+		}
+	}
+	if text := readEnvText(t); envLine(text, "MIN_OUTPUT_TOKENS") != "MIN_OUTPUT_TOKENS=60000" {
+		t.Fatalf("前提：节点的 .env 明写着旧的默认值：\n%s", text)
+	}
+	syncWith(current, []string{"long_output_max_tokens", "min_output_tokens"},
+		[]string{"MIN_OUTPUT_TOKENS=0", "LONG_OUTPUT_MAX_TOKENS=65536"})
+	blocked := []string{"anti_truncation_block_retries", "anti_truncation_block_switch", "anti_truncation_tail_check"}
+	changed := current
+	changed.AntiTruncationBlockRetries, changed.AntiTruncationBlockSwitch = 0, true
+	changed.AntiTruncationTailCheck = config.AntiTruncationTailCheckOff
+	syncWith(changed, blocked,
+		[]string{"ANTI_TRUNCATION_BLOCK_RETRIES=0", "ANTI_TRUNCATION_BLOCK_SWITCH=true", "ANTI_TRUNCATION_TAIL_CHECK=off"})
+	syncWith(current, blocked,
+		[]string{"ANTI_TRUNCATION_BLOCK_RETRIES=3", "ANTI_TRUNCATION_BLOCK_SWITCH=false", "ANTI_TRUNCATION_TAIL_CHECK=fence,tag"})
+	syncWith(current, nil, nil)
+}
+
+// syncOldProgram 让真的节点像还没有 keys 这几项设置的旧程序：PUT 的正文里有它们时忽略，回答里也没有它们；sent 记下收到过的这几个键
+func syncOldProgram(t *testing.T, handler http.Handler, keys []string, sent *[]string) http.Handler {
+	strip := func(data []byte) ([]byte, []string) {
+		object, err := decodeSyncObject(data)
+		if err != nil {
+			t.Errorf("设置的正文不对：%v", err)
+			return data, nil
+		}
+		var found []string
+		for _, key := range keys {
+			if _, ok := object[key]; ok {
+				found = append(found, key)
+				delete(object, key)
+			}
+		}
+		return []byte(maps2JSON(t, object)), found
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Errorf("读正文：%v", err)
+			}
+			data, found := strip(data)
+			*sent = append(*sent, found...)
+			r = r.Clone(r.Context())
+			r.Body, r.ContentLength = io.NopCloser(bytes.NewReader(data)), int64(len(data))
+		}
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, r)
+		data, _ := strip(recorder.Body.Bytes())
+		w.Header().Set("Content-Type", recorder.Header().Get("Content-Type"))
+		w.WriteHeader(recorder.Code)
+		_, _ = w.Write(data)
+	})
+}
+
+// TestSyncOlderNodeSkipsUnknownKeys 节点的程序比主控旧（主控更新之后，节点还是装机时的程序，D17）、没有主控新加的设置时：这几项不发给
+// 节点、不算改了，没有别的要改就不 PUT、不重写节点的 .env（规格 §7），手动同步几次都一样；认识的设置照常同步，改了的键里没有它们；
+// 节点换成新的程序之后，下一次同步补上
+func TestSyncOlderNodeSkipsUnknownKeys(t *testing.T) {
+	installed := syncTestControllerConfig()
+	current := installed
+	current.AntiTruncationBlockRetries = 0
+	env := newSyncNodeEnv(t, installed, current)
+	var sent []string
+	env.conn.handler = syncOldProgram(t, env.handler,
+		[]string{"anti_truncation_block_retries", "anti_truncation_block_switch", "anti_truncation_tail_check"}, &sent)
+	before, err := os.Stat(".env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if result := env.sync(); !result.OK || len(result.Changed) != 0 {
+			t.Fatalf("只差节点没有的设置时不应有改了的键：%+v", result)
+		}
+	}
+	after, err := os.Stat(".env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if puts := env.conn.count(http.MethodPut); puts != 0 || !os.SameFile(before, after) || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatalf("没有要改的不应 PUT、不应重写节点的 .env：PUT %d", puts)
+	}
+
+	current.RequestTimeout = 7 * time.Minute
+	env.fleet.settings.Store(clusterSettingsOf(current, &current))
+	if result := env.sync(); !result.OK || !slices.Equal(result.Changed, []string{"request_timeout"}) {
+		t.Fatalf("节点认识的设置照常同步、只报它：%+v", result)
+	}
+	if text := readEnvText(t); envLine(text, "REQUEST_TIMEOUT") != "REQUEST_TIMEOUT=7m0s" {
+		t.Fatalf("节点的 .env 应有新的 REQUEST_TIMEOUT：\n%s", text)
+	}
+	if len(sent) != 0 {
+		t.Fatalf("节点没有的设置不应发给它：%q", sent)
+	}
+
+	env.conn.handler = env.handler
+	if result := env.sync(); !result.OK || !slices.Equal(result.Changed, []string{"anti_truncation_block_retries"}) {
+		t.Fatalf("节点换成新的程序之后应补上：%+v", result)
+	}
+	if text := readEnvText(t); envLine(text, "ANTI_TRUNCATION_BLOCK_RETRIES") != "ANTI_TRUNCATION_BLOCK_RETRIES=0" {
+		t.Fatalf("节点的 .env 应有主控的取值：\n%s", text)
+	}
+}
+
+// TestSyncedKeysAlwaysAnswered 同步把节点的回答里没有的键当成节点不认识、不发给它（overlaySettings），所以同一个程序的 GET /api/config
+// 必须总是返回每一项要同步的设置：取默认值与任何一项清零时都在（取默认值时不返回的试用档两项由 normalizeTrialPlan 补上；新加的设置
+// 也这样省略时同样要在那里补）。MODEL_FALLBACK_SCOPE 是例外：它为空时不返回，而 config.Load 从不留空
+func TestSyncedKeysAlwaysAnswered(t *testing.T) {
+	var keys []string
+	for dto, i := reflect.TypeFor[api.RuntimeConfig](), 0; i < dto.NumField(); i++ {
+		key, _, _ := strings.Cut(dto.Field(i).Tag.Get("json"), ",")
+		if key != "" && key != "-" && !slices.Contains(syncReadOnlyKeys, key) {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) < 60 {
+		t.Fatalf("只找到 %d 个键", len(keys))
+	}
+	check := func(what string, cfg config.Config, except string) {
+		t.Helper()
+		object := configObjectForTest(t, cfg)
+		normalizeTrialPlan(object)
+		for _, key := range keys {
+			if _, ok := object[key]; !ok && key != except {
+				t.Errorf("%s：/api/config 没有 %s", what, key)
+			}
+		}
+	}
+	check("默认值", config.Default(), "")
+	for fields, i := reflect.TypeFor[config.Config](), 0; i < fields.NumField(); i++ {
+		cfg := config.Default()
+		reflect.ValueOf(&cfg).Elem().Field(i).SetZero()
+		name, except := fields.Field(i).Name, ""
+		if name == "ModelFallbackScope" {
+			except = "model_fallback_scope"
+		}
+		check(name+" 清零", cfg, except)
 	}
 }
 

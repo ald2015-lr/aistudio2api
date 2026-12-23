@@ -11,12 +11,14 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
+	"github.com/Mag1cFall/AIStudio2API/internal/replytail"
 )
 
 // 模型名带 long-、full- 前缀的自动续写与抗截断（续写与判定见 aistudio/continuation.go、rescue.go，full- 的一次性交付见 aistudio/full_output.go，
 // 前缀解析见 api/model_alias.go，方案见 docs/anti-truncation.md）。生成服务这一侧负责：
-//   - 开关、默认总上限与抗截断设置（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS 与 ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、
-//     ANTI_TRUNCATION_NONSTREAM_FAILURE、FULL_OUTPUT_WRAP，都可热更新、每个请求开始时取一份）：LONG_OUTPUT_ENABLED=false 时 long- 按普通请求处理，
+//   - 开关、总上限与抗截断设置（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS 与 ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、
+//     ANTI_TRUNCATION_NONSTREAM_FAILURE、ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、ANTI_TRUNCATION_TAIL_CHECK、FULL_OUTPUT_WRAP，
+//     都可热更新、每个请求开始时取一份）：LONG_OUTPUT_ENABLED=false 时 long- 按普通请求处理，
 //     ANTI_TRUNCATION_ENABLED=false 时 full- 按普通请求处理、long- 回到抗截断之前的规则（见 aistudio/legacy_long.go）；其余照设置给请求填上抗截断参数
 //     （见 prepareAntiTruncation）；
 //   - 在 Playground GenerateContent 与 Build 通道续写（第 4 步起 Build 也挂续写计划，各轮按 Gemini API 格式发送，见 aistudio/build.go）：
@@ -82,43 +84,77 @@ func (service *trackedService) setLongOutput(enabled bool, maxTokens int) {
 	service.longOutputMaxTokens.Store(int64(maxTokens))
 }
 
-// antiTruncationSettings 为抗截断的 4 项设置（docs/anti-truncation.md 3.2.3）：enabled 为总开关（ANTI_TRUNCATION_ENABLED），maxRounds 为每个请求
-// 最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0 到 8），failureError 为救不回时返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error），wrap 为 full- 用
-// 工具包裹（FULL_OUTPUT_WRAP）。结束标记、上游静默 90 秒与换号 2 次是代码常量，不在这里
+// antiTruncationSettings 为抗截断的 7 项设置（docs/anti-truncation.md 3.2.3）：enabled 为总开关（ANTI_TRUNCATION_ENABLED），maxRounds 为每个请求
+// 最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0 到 8），failureError 为救不回时返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error），blockRetries 为
+// 内容拦截后同一断点最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，0 到 3，0 按原规则，3.14.6），blockSwitch 为拦截救援阶梯第 4 级改在新账号上发
+// （ANTI_TRUNCATION_BLOCK_SWITCH，默认 false，3.12），tailCheckOff、tailChecks 为结尾核对关闭与开着的类别（ANTI_TRUNCATION_TAIL_CHECK，默认 fence,tag，
+// 3.5.5；off 时 tailChecks 为 0，类别为 0 而没有关闭时按默认），wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）。结束标记、上游静默 90 秒与换号 2 次
+// 是代码常量，不在这里。结构体保持可用 == 比较（setAntiTruncation 据此判断有没有变化）
 type antiTruncationSettings struct {
 	enabled      bool
 	maxRounds    int
 	failureError bool
+	blockRetries int
+	blockSwitch  bool
+	tailCheckOff bool
+	tailChecks   replytail.Classes
 	wrap         bool
 }
 
-// defaultAntiTruncationSettings 为没有应用过配置时的设置（与 config.Default 相同：开启、5 轮、partial、包裹）
-var defaultAntiTruncationSettings = antiTruncationSettings{enabled: true, maxRounds: aistudio.AntiTruncationDefaultRounds, wrap: true}
+// defaultAntiTruncationSettings 为没有应用过配置时的设置（与 config.Default 相同：开启、5 轮、partial、换写法 3 种、拦截不换号、结尾核对 fence,tag、
+// 包裹）
+var defaultAntiTruncationSettings = antiTruncationSettings{
+	enabled: true, maxRounds: aistudio.AntiTruncationDefaultRounds, blockRetries: aistudio.AntiTruncationDefaultBlockRetries,
+	tailChecks: replytail.DefaultClasses, wrap: true,
+}
 
-// antiTruncationSettingsOf 返回配置里的抗截断设置
+// antiTruncationSettingsOf 返回配置里的抗截断设置。结尾核对类别按 replytail.ParseClasses 转成位集（配置包只存校验过的规范写法；万一解析不了按默认）
 func antiTruncationSettingsOf(cfg config.Config) antiTruncationSettings {
+	tailChecks, tailCheckOff, ok := replytail.ParseClasses(config.AntiTruncationTailCheckOrDefault(cfg.AntiTruncationTailCheck))
+	if !ok {
+		tailChecks, tailCheckOff = replytail.DefaultClasses, false
+	}
 	return antiTruncationSettings{
 		enabled:      cfg.AntiTruncationEnabled,
 		maxRounds:    cfg.AntiTruncationMaxRounds,
 		failureError: config.AntiTruncationFailureOrDefault(cfg.AntiTruncationNonstreamFailure) == config.AntiTruncationFailureError,
+		blockRetries: cfg.AntiTruncationBlockRetries,
+		blockSwitch:  cfg.AntiTruncationBlockSwitch,
+		tailCheckOff: tailCheckOff,
+		tailChecks:   tailChecks,
 		wrap:         cfg.FullOutputWrap,
 	}
 }
 
-// summary 为设置更新日志里的写法（键=值，与 .env 的写法相同）
+// tailCheck 返回结尾核对类别的规范写法（off、fence、tag 或 fence,tag；类别为 0 而没有关闭时按默认 fence,tag，与 aistudio 的零值约定相同）
+func (settings antiTruncationSettings) tailCheck() string {
+	switch {
+	case settings.tailCheckOff:
+		return config.AntiTruncationTailCheckOff
+	case settings.tailChecks == 0:
+		return replytail.DefaultClasses.String()
+	}
+	return settings.tailChecks.String()
+}
+
+// summary 为设置更新日志里的写法（键=值，与 .env 的写法相同；后加的项接在末尾，前面各项的写法不变）
 func (settings antiTruncationSettings) summary() string {
 	failure := config.AntiTruncationFailurePartial
 	if settings.failureError {
 		failure = config.AntiTruncationFailureError
 	}
-	return fmt.Sprintf("ANTI_TRUNCATION_ENABLED=%t | ANTI_TRUNCATION_MAX_ROUNDS=%d | ANTI_TRUNCATION_NONSTREAM_FAILURE=%s | FULL_OUTPUT_WRAP=%t",
-		settings.enabled, settings.maxRounds, failure, settings.wrap)
+	return fmt.Sprintf("ANTI_TRUNCATION_ENABLED=%t | ANTI_TRUNCATION_MAX_ROUNDS=%d | ANTI_TRUNCATION_NONSTREAM_FAILURE=%s | FULL_OUTPUT_WRAP=%t"+
+		" | ANTI_TRUNCATION_BLOCK_RETRIES=%d | ANTI_TRUNCATION_BLOCK_SWITCH=%t | ANTI_TRUNCATION_TAIL_CHECK=%s", settings.enabled, settings.maxRounds,
+		failure, settings.wrap, settings.blockRetries, settings.blockSwitch, settings.tailCheck())
 }
 
-// options 返回按这份设置填写的请求抗截断参数
+// options 返回按这份设置填写的请求抗截断参数（ANTI_TRUNCATION_BLOCK_RETRIES=0 为 BlockLegacy：上游内容拦截按原规则，与加入拦截救援阶梯之前逐字节相同；
+// ANTI_TRUNCATION_BLOCK_SWITCH 为 BlockSwitch；ANTI_TRUNCATION_TAIL_CHECK 为 TailCheckOff 与 TailChecks）
 func (settings antiTruncationSettings) options() aistudio.AntiTruncationOptions {
 	return aistudio.AntiTruncationOptions{
 		MaxRounds: settings.maxRounds, FailureError: settings.failureError, WrapDisabled: !settings.wrap, Disabled: !settings.enabled,
+		BlockLegacy: settings.blockRetries == 0, BlockRetries: settings.blockRetries, BlockSwitch: settings.blockSwitch,
+		TailCheckOff: settings.tailCheckOff, TailChecks: settings.tailChecks,
 	}
 }
 
@@ -160,11 +196,13 @@ const (
 //     标记没设的请求也在开始时取，存进 request.AntiTruncation（已经带着时保留：改用其他模型按目标模型重新判断时沿用这一份；协议层不设，
 //     测试可以经它直接给出参数）；
 //   - LONG_OUTPUT_ENABLED=false 只关 long-（去掉标记、写一行说明），ANTI_TRUNCATION_ENABLED=false 时 full- 去掉标记按普通请求处理（写一行说明），
-//     long- 回到抗截断之前的规则（只在写到单轮上限时续写，AntiTruncationOptions.Disabled，见 aistudio/legacy_long.go），与之前逐字节相同、不另写说明；
+//     long- 回到抗截断之前的规则（只在写到单轮上限时续写，AntiTruncationOptions.Disabled，见 aistudio/legacy_long.go；总上限同样是
+//     LONG_OUTPUT_MAX_TOKENS），不另写说明；
 //     两个前缀叠加、只关一个开关时只去掉对应的前缀（写一行说明）；Interactions 入口的 full- 流式请求（按 long- 生成、Alias.FullStreamed）名称带的
 //     是 full-，按 full- 的开关判断，名称同时带 long- 时（Alias.Long）两个开关都看，与其他入口的同名请求一致；
 //   - 模型经 Interaction 生成时清除两个标记并写一行说明（措辞两种前缀相同）；
-//   - 否则填上默认总上限与抗截断参数，写一行“已识别”（是否续写在发送时按该账号的模型目录决定，建不出计划时另写原因），两个前缀叠加时另写一行。
+//   - 否则填上总上限（LONG_OUTPUT_MAX_TOKENS）与抗截断参数，写一行“已识别”（是否续写在发送时按该账号的模型目录决定，建不出计划
+//     时另写原因），两个前缀叠加时另写一行。
 //
 // request.Model 已是规范模型 ID
 func (service *trackedService) prepareAntiTruncation(request *aistudio.GenerateRequest) {
@@ -225,9 +263,13 @@ func (service *trackedService) prepareAntiTruncation(request *aistudio.GenerateR
 		return
 	}
 	request.LongOutputDefaultTokens = service.longOutputMaxTokens.Load()
-	limit := "未给出（能力码 91 的模型按官网续写总量，其他模型按 LONG_OUTPUT_MAX_TOKENS）"
+	limit := "未给出"
 	if request.Config.MaxOutputTokens != nil {
-		limit = fmt.Sprintf("%d", *request.Config.MaxOutputTokens)
+		limit = fmt.Sprintf("%d（不改变总上限）", *request.Config.MaxOutputTokens)
+		if legacyLongOutput(*request) {
+			// 抗截断关闭的 long- 只在 Playground 按总上限发送：之后经 Build 发送的尝试按普通请求处理，用客户端的值（另写 legacyLongBuildNote）
+			limit = fmt.Sprintf("%d（不改变总上限，经 Build 发送时除外）", *request.Config.MaxOutputTokens)
+		}
 	}
 	service.requests.logRequestProgress(request.ID, "service", "INFO", fmt.Sprintf(
 		"模型名带 %s 前缀已识别，发送时按模型目录决定是否自动续写 | 客户端输出上限=%s | LONG_OUTPUT_MAX_TOKENS=%d",
@@ -267,9 +309,9 @@ type continuationAttempt struct {
 	deniedRequest func() *permissionDeniedRequest
 	// signals 为续写失败交给换号循环的标记（见 continuationSignals）；为 nil 时不记
 	signals *continuationSignals
-	// legacy 为抗截断关闭的 long- 请求（见 legacyLongOutput）：续写各轮按抗截断之前的做法登记结束函数（generateContext.beginLegacyLongRound：
-	// 不开正文开始后上游静默的计时），本服务的期限结束这一轮时把 aistudio.RoundDeadlineError 换成同样文字的普通错误再交给生成服务（中断记录按
-	// “本服务期限到期”记，与那时相同）
+	// legacy 为抗截断关闭的 long- 请求（见 legacyLongOutput），或不带前缀、可能按官网分段的请求（见 aistudio.PlainOfficialCandidate）：续写各轮按
+	// 抗截断之前的做法登记结束函数（generateContext.beginLegacyLongRound：不开正文开始后上游静默的计时），本服务的期限结束这一轮时把
+	// aistudio.RoundDeadlineError 换成同样文字的普通错误再交给生成服务（中断记录按“本服务期限到期”记，与那时相同）
 	legacy bool
 }
 
@@ -283,8 +325,8 @@ type continuationSignals struct {
 	noOwnOutput, authFailed atomic.Bool
 }
 
-// longOutputRecovery 把 long- 合并进回复的上游生成轮数与结果写进访问日志：轮数大于 1（发过写到单轮上限之后的延长轮）时结果为
-// extended，触发码为每个延长轮一个 extend（如 3 轮为 extended:extend,extend）；只有一轮时结果为空
+// longOutputRecovery 把续写（long- 或不带前缀的官网分段）合并进回复的上游生成轮数与结果写进访问日志：轮数大于 1（发过写到单轮上限之后的延长轮）
+// 时结果为 extended，触发码为每个延长轮一个 extend（如 3 轮为 extended:extend,extend）；只有一轮时结果为空，0 为清掉（之前各轮作废）
 func longOutputRecovery(ctx context.Context, rounds int) {
 	if ctx == nil {
 		return
@@ -406,8 +448,7 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 			if aistudio.InputTokenLimitError(progress.Err) {
 				level = "INFO"
 			}
-			message := fmt.Sprintf("自动续写 | %s | 方式=%s | 累计输出=%d | 总上限=%d | 原因=%s",
-				progress.Stop, progress.Mode, progress.Output, progress.Total, progressReason(progress.Err))
+			message := fmt.Sprintf("自动续写 | %s | 方式=%s | %s | 原因=%s", progress.Stop, progress.Mode, continuationOutput(progress), progressReason(progress.Err))
 			if progress.FrameShape != "" {
 				// 读流中断：附上这一轮最后一个带内容的帧的形态（字段有无与字节数，不含内容）
 				message += " | " + progress.FrameShape
@@ -418,10 +459,14 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 				// 处理（按配置返回错误时错误作为首个事件到达，换号循环不再按首事件错误处理，见 generateForModel 的 antiTruncationFailed）
 				service.continuationFailureState(attempt, progress.Round, progress.Err, progress.NoOwnOutput)
 			}
-			// 发送阶段失败的这一轮没有输出，输出中途失败的这一轮已输出的部分合并进了回复
-			if progress.Sending {
+			switch {
+			case progress.LogOnly && attempt.legacy:
+				// 客户端还没收到任何内容，错误交回生成服务（重新生成、换号或报错）：之前各轮都不在回复里，已写的轮数清掉
+				longOutputRecovery(attempt.ctx, 0)
+			case progress.Sending:
+				// 发送阶段失败的这一轮没有输出，输出中途失败的这一轮已输出的部分合并进了回复
 				longOutputRecovery(attempt.ctx, progress.Round-1)
-			} else {
+			default:
 				longOutputRecovery(attempt.ctx, progress.Round)
 			}
 		}
@@ -524,14 +569,19 @@ func (service *trackedService) continuationFailureState(attempt continuationAtte
 	}
 }
 
-// continuationSwitchingMessage 为这一轮因账号失败准备换号接着写的进度行（WARN，只写日志，不含正文）
+// continuationSwitchingMessage 为这一轮因账号失败准备换号接着写的进度行（WARN，只写日志，不含正文）；拦截救援阶梯第 4 级的拦截换号
+// （aistudio.BlockedSwitchError，docs/anti-truncation.md 3.14.6）写“被上游拦截，准备换号接着写”，不写错误（原因已是“上游拦截（<原因>）”）
 func continuationSwitchingMessage(progress aistudio.ContinuationProgress) string {
 	finish := progress.RoundFinish
 	if finish == "" {
 		finish = "-"
 	}
-	return fmt.Sprintf("自动续写 | 第 %d 轮因账号失败准备换号接着写 | 方式=%s | 本轮结束原因=%s | 原因=%s | 已输出=%d 字节 | 累计输出=%d | 总上限=%d | 错误=%s",
-		progress.Round, progress.Mode, finish, progress.Stop, progress.VisibleBytes, progress.Output, progress.Total, progressReason(progress.Err))
+	if aistudio.BlockedSwitch(progress.Err) {
+		return fmt.Sprintf("自动续写 | 第 %d 轮被上游拦截，准备换号接着写 | 方式=%s | 本轮结束原因=%s | 原因=%s | 已输出=%d 字节 | %s",
+			progress.Round, progress.Mode, finish, progress.Stop, progress.VisibleBytes, continuationOutput(progress))
+	}
+	return fmt.Sprintf("自动续写 | 第 %d 轮因账号失败准备换号接着写 | 方式=%s | 本轮结束原因=%s | 原因=%s | 已输出=%d 字节 | %s | 错误=%s",
+		progress.Round, progress.Mode, finish, progress.Stop, progress.VisibleBytes, continuationOutput(progress), progressReason(progress.Err))
 }
 
 // continuationWaitMessage 为下一轮等号池准入的进度行（同一轮同一原因最多一行）：原因的写法与重新生成、续写回退不准入时的请求说明相同
@@ -596,6 +646,16 @@ func continuationRoundMessage(progress aistudio.ContinuationProgress) string {
 	if finish == "" {
 		finish = "-"
 	}
-	return fmt.Sprintf("自动续写 | 第 %d 轮结束 | 方式=%s | 本轮结束原因=%s | 本轮输入=%d | 本轮输出=%d | 累计输出=%d | 总上限=%d | 下一步=%s",
-		progress.Round, progress.Mode, finish, progress.RoundInput, progress.RoundOutput, progress.Output, progress.Total, next)
+	return fmt.Sprintf("自动续写 | 第 %d 轮结束 | 方式=%s | 本轮结束原因=%s | 本轮输入=%d | 本轮输出=%d | %s | 下一步=%s",
+		progress.Round, progress.Mode, finish, progress.RoundInput, progress.RoundOutput, continuationOutput(progress), next)
+}
+
+// continuationOutput 返回续写进度行里的累计输出与总上限：有不计入总上限的输出（救援轮的思考、没有交给客户端的正文等，见 aistudio/continuation.go 的
+// decodeRounds）时写明多少，累计输出因此可以超过总上限
+func continuationOutput(progress aistudio.ContinuationProgress) string {
+	uncounted := ""
+	if progress.Uncounted > 0 {
+		uncounted = fmt.Sprintf("（其中 %d 不计入总上限）", progress.Uncounted)
+	}
+	return fmt.Sprintf("累计输出=%d%s | 总上限=%d", progress.Output, uncounted, progress.Total)
 }

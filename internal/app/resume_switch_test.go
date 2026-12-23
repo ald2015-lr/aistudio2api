@@ -63,7 +63,7 @@ func resumeService(t *testing.T, upstream *longRuntimeUpstream, accounts []strin
 		client.PrimeAccountCatalog(account, aistudio.BenefitTierFree, data)
 	}
 	service, _ := firstEventTestService(t, client, 0, accounts...)
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 8192)
 	service.state.Store(serviceRunning)
 	service.dataContext = context.Background()
 	service.timeout.Store(int64(time.Minute))

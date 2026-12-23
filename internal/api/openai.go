@@ -23,6 +23,7 @@ type chatRequest struct {
 	ToolChoice          json.RawMessage   `json:"tool_choice"`
 	Temperature         *float64          `json:"temperature"`
 	TopP                *float64          `json:"top_p"`
+	TopK                openAITopK        `json:"top_k"`
 	MaxTokens           *int64            `json:"max_tokens"`
 	MaxCompletionTokens *int64            `json:"max_completion_tokens"`
 	N                   *int64            `json:"n"`
@@ -260,7 +261,7 @@ func (request chatRequest) toGenerateRequest(id string) (aistudio.GenerateReques
 		}
 		contents = append(contents, content)
 	}
-	tools, err := mapOpenAITools(request.Tools, request.ToolChoice)
+	tools, chosen, err := mapOpenAITools(request.Tools, request.ToolChoice)
 	if err != nil {
 		return aistudio.GenerateRequest{}, err
 	}
@@ -274,11 +275,15 @@ func (request chatRequest) toGenerateRequest(id string) (aistudio.GenerateReques
 		if err := json.Unmarshal(request.WebSearchOptions, &options); err != nil {
 			return aistudio.GenerateRequest{}, fmt.Errorf("web_search_options must be an object")
 		}
-		tools.GoogleSearch, err = mapSearchOptions(options.SearchContextSize, options.UserLocation, nil)
+		search, err := mapSearchOptions(options.SearchContextSize, options.UserLocation, nil)
 		if err != nil {
 			return aistudio.GenerateRequest{}, err
 		}
-		tools.Google = appendUnique(tools.Google, "google_search")
+		// tool_choice 指定了伪函数 codeExecution、urlContext 时本次只开启它对应的内置工具（见 mapOpenAITools），搜索选项照常校验、不开启搜索
+		if chosen == "" || chosen == "google_search" {
+			tools.GoogleSearch = search
+			tools.Google = appendUnique(tools.Google, "google_search")
+		}
 	}
 	// parallel_tool_calls=false：一次回复最多调用一个函数
 	tools.ToolConfig.ParallelCalls = request.ParallelToolCalls
@@ -293,6 +298,8 @@ func (request chatRequest) toGenerateRequest(id string) (aistudio.GenerateReques
 		Contents: contents,
 		Config:   config,
 		Tools:    tools,
+
+		InfoNotes: request.TopK.notes(),
 	}, nil
 }
 
@@ -912,13 +919,72 @@ func audioMIME(format string) string {
 	}
 }
 
-func mapOpenAITools(tools []openAITool, choice json.RawMessage) (aistudio.Tools, error) {
+// newAPIBuiltinFunctions 为 new-api 约定的伪函数名与对应的 Google 内置工具：它的 Gemini 渠道把 OpenAI Chat 里这三个名字的函数认作内置工具
+// （源码注释称这些名字是 “historical public contract”），客户端据此用函数开联网、代码执行与读网页；经它的 OpenAI 渠道原样转发到本服务时
+// 仍是普通函数
+var newAPIBuiltinFunctions = map[string]string{"googleSearch": "google_search", "codeExecution": "code_execution", "urlContext": "url_context"}
+
+// newAPIBuiltinFunction 返回伪函数对应的内置工具：名字是 newAPIBuiltinFunctions 里的（区分大小写）、而且没有声明参数（见
+// openAIParametersEmpty）时才认，带了参数的同名函数是客户端自己的函数，照常声明；不是时返回空串
+func newAPIBuiltinFunction(name string, parameters json.RawMessage) string {
+	if tool, ok := newAPIBuiltinFunctions[name]; ok && openAIParametersEmpty(parameters) {
+		return tool
+	}
+	return ""
+}
+
+// openAIParametersEmpty 判断函数的参数 Schema 没有声明参数：省略、为 null，或为只含这些键的对象：type 为 "object"、properties 为空对象
+// 或 null、required 为空数组或 null，以及 additionalProperties、$schema、title、description（zod 等生成器常带，不影响“没有参数”）
+func openAIParametersEmpty(raw json.RawMessage) bool {
+	if !geminiRawObjectPresent(raw) {
+		return true
+	}
+	var schema map[string]json.RawMessage
+	if json.Unmarshal(raw, &schema) != nil || schema == nil {
+		return false
+	}
+	for key, value := range schema {
+		switch key {
+		case "type":
+			var kind string
+			if json.Unmarshal(value, &kind) != nil || kind != "object" {
+				return false
+			}
+		case "properties":
+			var properties map[string]json.RawMessage
+			if json.Unmarshal(value, &properties) != nil || len(properties) > 0 {
+				return false
+			}
+		case "required":
+			var required []json.RawMessage
+			if json.Unmarshal(value, &required) != nil || len(required) > 0 {
+				return false
+			}
+		case "additionalProperties", "$schema", "title", "description":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// mapOpenAITools 映射 Chat 的 tools 与 tool_choice；chosen 为 tool_choice 指定的伪函数对应的内置工具（见下），没有时为空串
+func mapOpenAITools(tools []openAITool, choice json.RawMessage) (aistudio.Tools, string, error) {
 	var mapped aistudio.Tools
+	// builtins 为映射成内置工具的伪函数名
+	builtins := map[string]string{}
 	for _, tool := range tools {
 		switch tool.Type {
 		case "function":
 			if tool.Function.Name == "" {
-				return aistudio.Tools{}, fmt.Errorf("function tool name is required")
+				return aistudio.Tools{}, "", fmt.Errorf("function tool name is required")
+			}
+			// new-api 的伪函数名（googleSearch、codeExecution、urlContext，没有参数）按对应的内置工具映射，与 web_search 等写法同样按模型目录
+			// 校验（图片模型按目录去掉接不了的）；tool_choice 指定这三个名字时见下文的 chosen
+			if builtin := newAPIBuiltinFunction(tool.Function.Name, tool.Function.Parameters); builtin != "" {
+				mapped.Google = appendUnique(mapped.Google, builtin)
+				builtins[tool.Function.Name] = builtin
+				continue
 			}
 			parameters := tool.Function.Parameters
 			if len(parameters) == 0 {
@@ -941,15 +1007,31 @@ func mapOpenAITools(tools []openAITool, choice json.RawMessage) (aistudio.Tools,
 		case "image_search":
 			mapped.Google = appendUnique(mapped.Google, "image_search")
 		default:
-			return aistudio.Tools{}, fmt.Errorf("unsupported tool type %q", tool.Type)
+			return aistudio.Tools{}, "", fmt.Errorf("unsupported tool type %q", tool.Type)
 		}
 	}
 	config, err := openAIToolChoice(choice)
 	if err != nil {
-		return aistudio.Tools{}, err
+		return aistudio.Tools{}, "", err
+	}
+	// chosen：tool_choice 指定的名字是映射成内置工具的伪函数（客户端没有声明同名的真函数）时，与 Anthropic 指定 server tool 相同（见
+	// mapAnthropicTools）：仍为必须调用，本次只开启它对应的内置工具，不声明函数、不带其余内置工具，生成服务按“必须调用加内置工具”核对
+	// （用了内置工具即满足）。这个名字已不是函数，不改写就会在选号前按“引用了未声明函数”返回 400；这三个名字原先当作普通函数声明发送，
+	// 文本模型上强制调用这个函数
+	chosen := ""
+	if len(config.AllowedFunctionNames) == 1 {
+		name := config.AllowedFunctionNames[0]
+		declared := false
+		for _, function := range mapped.Functions {
+			declared = declared || function.Name == name
+		}
+		if builtin := builtins[name]; builtin != "" && !declared {
+			chosen = builtin
+			config.AllowedFunctionNames, mapped.Functions, mapped.Google = nil, nil, []string{builtin}
+		}
 	}
 	mapped.ToolConfig = config
-	return mapped, nil
+	return mapped, chosen, nil
 }
 
 func openAIToolChoice(raw json.RawMessage) (aistudio.ToolConfig, error) {
@@ -1004,9 +1086,11 @@ func (request chatRequest) generationConfig() (aistudio.GenerationConfig, error)
 	}
 	// frequency_penalty、presence_penalty、logprobs、top_logprobs、logit_bias 上游没有对应参数，忽略：
 	// SillyTavern、LobeChat 等客户端常带非 0 的 penalty，经 new-api 原样转发，原先整个请求返回 400
+	// top_k 不是 OpenAI 的参数，但上游有：与 Anthropic、Gemini 入口一样发给上游，写得不对时忽略（见 openAITopK，Responses 同样）
 	config := aistudio.GenerationConfig{
 		Temperature:     request.Temperature,
 		TopP:            request.TopP,
+		TopK:            request.TopK.value,
 		ReasoningEffort: request.ReasoningEffort,
 		Seed:            request.Seed,
 		VideoConfig:     request.VideoConfig.videoConfig(),

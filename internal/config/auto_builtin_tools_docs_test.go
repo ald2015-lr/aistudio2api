@@ -276,6 +276,18 @@ func TestDiagTruncationScriptMatchesDoc(t *testing.T) {
 	}
 	doc := heredoc("docs/anti-truncation.md", "HOURS=72 python3 -I - <<'PY'")
 	script := heredoc("tools/diag_truncation.sh", "exec python3 -I - <<'PY'")
+	// 7.1 只看 long-/full- 的写法是用 sed 在这一行之后插一行过滤：它必须逐字不动、在脚本里只出现一次（两份副本一起改了这一行时，逐字比对
+	// 发现不了，sed 却会匹配不到或插两次）
+	const anchor = `rows = [r for r in rows if not any(k in (r["model"] or "").lower() for k in NON_TEXT)]`
+	count := 0
+	for _, line := range strings.Split(script, "\n") {
+		if line == anchor {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("tools/diag_truncation.sh 里与 sed 锚点逐字相同的行有 %d 行，期望恰好 1 行：%s", count, anchor)
+	}
 	if doc == script {
 		return
 	}

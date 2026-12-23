@@ -14,35 +14,51 @@ import (
 
 // 官网续写模型（能力码 91）的请求在第 6 步（官网续写中途断开后改用模拟续写）之后逐字节、逐事件不变：官网续写正常走完（没有中断）的 long-、full-
 // 请求与不带前缀的普通请求，各次发送的请求体、交给下游的事件、续写进度与请求日志说明对照第 6 步之前的代码跑出的金样
-// （testdata/official_plain_golden.json，由同一组情形在第 6 步之前的提交上生成）。中途断开改用模拟续写的情形见 official_break_test.go
+// （testdata/official_plain_golden.json，由同一组情形在第 6 步之前的提交上生成）。中途断开改用模拟续写的情形见 official_break_test.go。
+// 普通请求按官网分段的情形（客户端最大输出超过 32768，见 legacy_long.go 的 PlainOfficialCandidate）对照的是抗截断关闭的 long- 同一请求在这项改动
+// 之前的提交上跑出的金样（情形的 golden）
 
-// updateOfficialGolden 重新生成金样（只在第 6 步之前的提交上运行，见文件开头）
+// updateOfficialGolden 重新生成金样（只在情形对应的改动之前的提交上运行，见文件开头）
 var updateOfficialGolden = flag.Bool("update-official-golden", false, "重新生成 testdata/official_plain_golden.json")
 
-// officialPlainScenario 为一个情形：streams 为假上游按调用顺序返回的流，request 改动请求
+// officialPlainScenario 为一个情形：streams 为假上游按调用顺序返回的流，request 改动请求，model 改动模型目录行；golden 为生成金样时再对请求做的改动
+// （金样来自另一种请求时用，nil 为没有）
 type officialPlainScenario struct {
 	name    string
 	streams []string
 	request func(*GenerateRequest)
+	model   func(*Model)
+	golden  func(*GenerateRequest)
 }
 
 func officialPlainScenarios() []officialPlainScenario {
 	limit := func(value int64) func(*GenerateRequest) {
 		return func(request *GenerateRequest) { request.Config.MaxOutputTokens = &value }
 	}
+	total := func(value int64) func(*GenerateRequest) {
+		return func(request *GenerateRequest) { request.LongOutputDefaultTokens = value }
+	}
 	plain := func(request *GenerateRequest) { request.LongOutput = false }
 	full := func(request *GenerateRequest) { request.LongOutput, request.FullOutput = false, true }
+	segmented := func(request *GenerateRequest) {
+		plain(request)
+		limit(60000)(request)
+		request.MinOutputTokens = 60000
+	}
+	legacyLong := func(request *GenerateRequest) {
+		request.LongOutput, request.AntiTruncation, request.LongOutputDefaultTokens = true, legacyOptions(), 60000
+	}
 	return []officialPlainScenario{
 		{name: "官网续写三轮", streams: []string{
 			longStream(`[[[[[`+longPart("第一段", false)+`],"model"],null,null,null,null,null,null,null,"tok-early"]]]`, longFinishFrame(22, "tok-1", 100, 32000, 32100)),
 			longStream(longTextFrame("第二段", false), longFinishFrame(2, "tok-2", 100, 32768, 32868)),
 			longStream(longTextFrame("第三段", false), longFinishFrame(1, "", 100, 100, 200)),
 		}},
-		{name: "官网续写到客户端总上限", request: limit(40000), streams: []string{
+		{name: "官网续写到客户端总上限", request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
 			longStream(longTextFrame("后", false), longFinishFrame(2, "tok-2", 10, 7232, 7242)),
 		}},
-		{name: "官网续写累计输出已达总上限", request: limit(40000), streams: []string{
+		{name: "官网续写累计输出已达总上限", request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(22, "tok-1", 10, 32768, 40778, 8000)),
 		}},
 		{name: "官网续写 22 没有续写 token", streams: []string{longStream(longTextFrame("只有一轮", false), longFinishFrame(22, "", 10, 5, 15))}},
@@ -59,7 +75,15 @@ func officialPlainScenarios() []officialPlainScenario {
 		{name: "官网续写模型的普通请求 22", request: plain, streams: []string{longStream(longTextFrame("普通", false), longFinishFrame(22, "tok-1", 10, 5, 15))}},
 		{name: "官网续写模型的普通请求交出后 other", request: plain, streams: []string{longStream(longTextFrame("普通", false), longFinishFrame(5, "", 10, 5, 15))}},
 		{name: "官网续写模型的普通请求流尾 500", request: plain, streams: []string{regenStream(`[13,"internal error"]`, longTextFrame("普通", false))}},
-		{name: "官网续写模型总上限不超过一轮", request: limit(20000), streams: []string{longStream(longTextFrame("短", false), longFinishFrame(1, "", 10, 5, 15))}},
+		{name: "官网续写模型的普通请求 60000 两轮", request: segmented, golden: legacyLong, streams: []string{
+			longStream(longTextFrame("想一想", true), longTextFrame("第一段", false), longFinishFrame(2, "tok-1", 100, 32000, 32868, 768)),
+			longStream(longTextFrame("第二段", false), longFinishFrame(1, "", 100, 20000, 20100)),
+		}},
+		{name: "官网续写模型的普通请求 60000 第二轮断开", request: segmented, golden: legacyLong, streams: []string{
+			longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 100, 32768, 32868)),
+			`[[` + longTextFrame("第二段半截", false) + `,`,
+		}},
+		{name: "官网续写模型总上限不超过一轮", request: total(20000), streams: []string{longStream(longTextFrame("短", false), longFinishFrame(1, "", 10, 5, 15))}},
 	}
 }
 
@@ -77,13 +101,16 @@ func (upstream *officialRawUpstream) DoProtected(ctx context.Context, request Ge
 	return upstream.inner.DoProtected(ctx, request, rpc)
 }
 
-// officialPlainElapsed 匹配说明里每次运行不同的耗时
-var officialPlainElapsed = regexp.MustCompile(`(本次)?耗时=[^ |]+`)
+// officialPlainElapsed 匹配说明里每次运行不同的耗时（工具约束扣住那一行的写法为“首个上游事件=”）
+var officialPlainElapsed = regexp.MustCompile(`((本次)?耗时|首个上游事件)=[^ |]+`)
 
-// runOfficialPlainScenario 发送情形里的请求，返回各次发送的请求体与事件、进度、说明的逐项写法
-func runOfficialPlainScenario(t *testing.T, scenario officialPlainScenario) ([]string, string) {
+// officialPlainDump 发送情形里的请求，返回各次发送的请求体、事件与进度、说明、中断记录的逐项写法，以及事件本身
+func officialPlainDump(t *testing.T, scenario officialPlainScenario) ([]string, string, []Event) {
 	t.Helper()
 	model, defaults := longArgonModel()
+	if scenario.model != nil {
+		scenario.model(&model)
+	}
 	upstream := &officialRawUpstream{inner: &longUpstream{streams: scenario.streams}}
 	client, err := NewClient(ClientOptions{Transport: ceilingTransport{}, Protected: upstream})
 	if err != nil {
@@ -118,7 +145,7 @@ func runOfficialPlainScenario(t *testing.T, scenario officialPlainScenario) ([]s
 	ctx, record, _ := recordContext(ctx, "long")
 	events, err := client.Generate(ctx, request)
 	if err != nil {
-		return nil, "generate error: " + err.Error()
+		return nil, "generate error: " + err.Error(), nil
 	}
 	got := collectEvents(t, events)
 	upstream.mu.Lock()
@@ -130,12 +157,12 @@ func runOfficialPlainScenario(t *testing.T, scenario officialPlainScenario) ([]s
 	defer mu.Unlock()
 	dump := buildPlainEventDump(got) + "\nprogress=" + strings.Join(progress, "\n") + "\nnotes=" + strings.Join(notes.notes, " / ") +
 		"\ninfos=" + strings.Join(infos, " / ") + "\nrecord=" + record.String()
-	return bodies, officialPlainElapsed.ReplaceAllString(dump, "耗时=X")
+	return bodies, officialPlainElapsed.ReplaceAllString(dump, "耗时=X"), got
 }
 
 // TestOfficialPlainGolden 官网续写正常走完（没有中断）的 long-、full- 请求（三轮、到客户端总上限、累计输出已达总上限、22 没有续写 token、带思考与
 // 搜索来源）与官网续写模型的普通请求（正常结束、断流、22、交出后 other、流尾 500）以及总上限不超过一轮的 long- 请求：各次发送的请求体、事件、
-// 续写进度、请求日志说明与中断记录与第 6 步之前的金样逐字节相同
+// 续写进度、请求日志说明与中断记录与第 6 步之前的金样逐字节相同；普通请求 60000 按官网分段的两例与抗截断关闭的 long- 的金样相同
 func TestOfficialPlainGolden(t *testing.T) {
 	scenarios := officialPlainScenarios()
 	if *updateOfficialGolden {
@@ -144,7 +171,11 @@ func TestOfficialPlainGolden(t *testing.T) {
 			Events string   `json:"events"`
 		}{}
 		for _, scenario := range scenarios {
-			bodies, events := runOfficialPlainScenario(t, scenario)
+			if golden := scenario.golden; golden != nil {
+				change := scenario.request
+				scenario.request = func(request *GenerateRequest) { change(request); golden(request) }
+			}
+			bodies, events, _ := officialPlainDump(t, scenario)
 			golden[scenario.name] = struct {
 				Bodies []string `json:"bodies"`
 				Events string   `json:"events"`
@@ -179,7 +210,7 @@ func TestOfficialPlainGolden(t *testing.T) {
 			if !ok {
 				t.Fatal("金样里没有这个情形")
 			}
-			bodies, events := runOfficialPlainScenario(t, scenario)
+			bodies, events, _ := officialPlainDump(t, scenario)
 			if strings.Join(bodies, "\n") != strings.Join(want.Bodies, "\n") {
 				t.Fatalf("请求体与金样不同：\n得到 %q\n金样 %q", bodies, want.Bodies)
 			}

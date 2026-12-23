@@ -30,8 +30,10 @@ import (
 // 或反引号；后面可以跟一个 . 或 。。
 //
 // 删除（endMarkerFilter，每轮一个）：只在结尾删——标记（连同包裹符号与句点）独占一行、之后到本轮结束只剩空白时整段删掉，连同它前面紧挨着的空白；
-// 结尾是“栅栏内只有标记”的代码块时连同空栅栏一起删，标记是最后一个代码块的最后一行、后面只有闭合栅栏与空白时只删标记那一行。出现在正文中间、
-// 不独占一行、或在代码栅栏内（上面两种例外除外）一律原样放行，每请求最多写一行“正文中间出现结束标记，原样保留”。流式只扣住可能是标记开头的
+// 结尾是“栅栏内只有标记”的代码块时连同空栅栏一起删，标记是最后一个代码块的最后一行、后面只有闭合栅栏与空白时只删标记那一行；例外 3：本轮以
+// 完成帧 stop 结束、结尾是没闭合的代码块里独占一行的标记、之后只剩空白时同样按结尾删（连同前面紧挨着的空白，代码块仍没闭合；流式时它一直扣在
+// 过滤器里，还没交出），每请求最多写一行“结束标记写在没闭合的代码块里，已按结尾删除”，函数调用、代码执行或媒体之前（cut）不适用。出现在正文中间、
+// 不独占一行、或在代码栅栏内（上面三种例外除外）一律原样放行，每请求最多写一行“正文中间出现结束标记，原样保留”。流式只扣住可能是标记开头的
 // 几个字节连同前后的空白，来了不能接成标记的内容就放行。代码栅栏的开闭跨轮接上：每轮开始时从本条回复已有的正文（客户端预填充与之前各轮放行的
 // 正文）算出仍打开的栅栏，行首状态每轮重新算；本轮还没放行过正文、整轮只是空白与一个标记时不论栅栏状态都按结尾删（核对轮只回了标记）。
 // 函数调用、代码执行或媒体之前扣住的完整结尾序列删掉（模型照规则在调用之前写了标记）；本轮不是以完成帧 stop 结束（断流、出错、写到单轮上限）时
@@ -58,11 +60,13 @@ const (
 	endMarkerMaxInfo = 64
 )
 
-// 结束标记写进请求日志的说明（docs/anti-truncation.md 3.17 第 1、2、9 条与第 6 条的“核对后仍缺标记”）
+// 结束标记写进请求日志的说明（docs/anti-truncation.md 3.17 第 1、2、9、23 条与第 6 条的“核对后仍缺标记”；第 23 条 endMarkerFencedEndInfo 为
+// 没闭合的代码块里独占一行的标记在本轮以 stop 结束时按结尾删掉，3.5.2 例外 3，见 endMarkerFilter.settle）
 const (
 	endMarkerAddedInfo     = "抗截断 | 已加结束标记 [[END]] | 历史补标记=%d 条"
 	endMarkerSkippedInfo   = "抗截断 | 不加结束标记："
 	endMarkerMiddleInfo    = "抗截断 | 正文中间出现结束标记，原样保留"
+	endMarkerFencedEndInfo = "抗截断 | 结束标记写在没闭合的代码块里，已按结尾删除"
 	markerStillMissingStop = "核对后仍缺标记"
 	// markerAfterMalformedStop 为本请求出现过 MALFORMED_RESPONSE、缺标记也不核对时写进轮末进度的原因
 	markerAfterMalformedStop = "缺结束标记，malformed_response 之后不核对"
@@ -223,6 +227,16 @@ func continuationPrompt(request GenerateRequest) string {
 		return ContinuationPrompt + " " + endMarkerContinuationSentence
 	}
 	return ContinuationPrompt
+}
+
+// blockedContinuationPrompt 返回拦截救援阶梯第 rung 级（2–4，docs/anti-truncation.md 3.14.6）补在最后的用户消息：BlockedContinuationPrompts[rung-2]，
+// 加了结束标记时后面接同一句写完时单独一行写 [[END]]（与 continuationPrompt 相同）
+func blockedContinuationPrompt(request GenerateRequest, rung int) string {
+	prompt := BlockedContinuationPrompts[min(max(rung, 2), 4)-2]
+	if request.endMarker {
+		return prompt + " " + endMarkerContinuationSentence
+	}
+	return prompt
 }
 
 // markerSpaces 为标记括号内可选的空格写法
@@ -682,7 +696,7 @@ func markerBeforeClose(s string, fence string, final bool) (bool, bool, string) 
 	return false, false, ""
 }
 
-// nextFence 返回 line 这一行结束之后的代码栅栏状态（fence 为这一行开始时的状态；规则与 seam.go 的 fenceOpen 相同：行首最多 3 个空格，
+// nextFence 返回 line 这一行结束之后的代码栅栏状态（fence 为这一行开始时的状态；接缝、尾部扣住与包裹的拼接共用这套规则：行首最多 3 个空格，
 // ``` 或 ~~~ 开头的行打开栅栏，闭合栅栏与打开的同一种字符、不短于它、后面只有空白）
 func nextFence(line string, fence string) string {
 	trimmed := strings.TrimLeft(line, " ")
@@ -733,8 +747,8 @@ type endMarkerFilter struct {
 	fence string
 	// released 为本轮已放行过正文
 	released bool
-	// atEnd 为本轮结束时标记在结尾、已删掉
-	atEnd bool
+	// atEnd 为本轮结束时标记在结尾、已删掉；fencedEnd 为删掉的是没闭合的代码块里独占一行的标记（3.5.2 例外 3，代码块仍没闭合）
+	atEnd, fencedEnd bool
 	// scan 在放行的正文里找标记字面量（只用于“正文中间出现结束标记”的日志）
 	scan markerScanner
 }
@@ -801,26 +815,27 @@ func (filter *endMarkerFilter) releaseAll() string {
 	return out.String()
 }
 
-// flush 在本轮结束时处理扣住的正文（见 settle）。broken 为本轮不是以完成帧 stop 结束（断流、出错、写到单轮上限等）：结尾写到一半的标记
-// 丢掉（见 partialMarker），不交出、也不写进下一轮的模型轮，免得续写轮接着写出后半截、拼成客户端看得到的标记
+// flush 在本轮结束时处理扣住的正文（见 settle，roundEnd 为真）。broken 为本轮不是以完成帧 stop 结束（断流、出错、写到单轮上限等）：结尾写到
+// 一半的标记丢掉（见 partialMarker），不交出、也不写进下一轮的模型轮，免得续写轮接着写出后半截、拼成客户端看得到的标记
 func (filter *endMarkerFilter) flush(broken bool) string {
-	out, atEnd := filter.settle(broken)
+	out, atEnd := filter.settle(broken, true)
 	filter.atEnd = atEnd
 	filter.scan.flush()
 	return out
 }
 
-// cut 在函数调用、代码执行或媒体到来时处理扣住的正文（见 settle）：模型照规则在调用之前把标记写成最后一段文字时删掉（这一轮有 T，判定本来就
-// 不要求标记，不记结尾），否则放行
+// cut 在函数调用、代码执行或媒体到来时处理扣住的正文（见 settle，不是轮末）：模型照规则在调用之前把标记写成最后一段文字时删掉（这一轮有 T，
+// 判定本来就不要求标记，不记结尾），否则放行。没闭合的代码块里的标记照样放行（3.5.2 例外 3 只用于轮末）
 func (filter *endMarkerFilter) cut() string {
-	out, _ := filter.settle(false)
+	out, _ := filter.settle(false, false)
 	return out
 }
 
 // settle 处理扣住的正文（之后本轮没有正文了，或之后是别的内容），返回放行的正文与是否删掉了结尾的标记：完整的结尾序列删掉（标记是最后一个
 // 代码块的最后一行时留下闭合栅栏）；本轮还没放行过正文、扣住的只是空白与一个标记时，不论接上的代码栅栏状态如何都删掉（上一段停在没闭合的
-// 代码块里、核对轮只回了标记）；broken 时写到一半的标记丢掉；其余放行
-func (filter *endMarkerFilter) settle(broken bool) (string, bool) {
+// 代码块里、核对轮只回了标记）；roundEnd（本轮在这里结束，不是 cut）且不是 broken 时，没闭合的代码块里独占一行、之后只剩空白的标记按结尾删
+// （3.5.2 例外 3，记 fencedEnd；broken 时这样的标记已按写到一半的标记丢掉，见下面）；broken 时写到一半的标记丢掉；其余放行
+func (filter *endMarkerFilter) settle(broken, roundEnd bool) (string, bool) {
 	var out strings.Builder
 	if !filter.released && onlyMarker(filter.pending) {
 		filter.pending = ""
@@ -833,6 +848,12 @@ func (filter *endMarkerFilter) settle(broken bool) (string, bool) {
 			filter.release(&out, keep)
 			return out.String(), true
 		}
+		if roundEnd && !broken && fencedMarkerAtEnd(ctx, filter.pending) {
+			// 3.5.2 例外 3：本轮以完成帧 stop 结束，结尾是没闭合的代码块里独占一行的标记、之后只剩空白（流式时它一直扣在这里，还没交出）：按结尾删，
+			// 连同前面紧挨着的空白；代码块仍没闭合
+			filter.pending, filter.fencedEnd = "", true
+			return out.String(), true
+		}
 		if viable, _, _ := endSequence(ctx, filter.pending, false); broken && viable &&
 			partialMarker(strings.TrimLeftFunc(filter.pending, unicode.IsSpace)) {
 			filter.pending = ""
@@ -843,6 +864,21 @@ func (filter *endMarkerFilter) settle(broken bool) (string, bool) {
 		filter.pending = filter.pending[size:]
 	}
 	return out.String(), false
+}
+
+// fencedMarkerAtEnd 判断 s（从扣住处开始）是“空白（可含换行）+ 位于打开的代码栅栏里、独占一行的标记 + 只剩空白”（3.5.2 例外 3）：开头的空白里
+// 有换行时标记在下一行，按已放行的当前行结束之后的栅栏状态；没有换行时 s 开头要位于行首，按这一行的栅栏状态
+func fencedMarkerAtEnd(ctx endContext, s string) bool {
+	trimmed := strings.TrimLeftFunc(s, unicode.IsSpace)
+	fence := ctx.fenceNow
+	switch {
+	case strings.Contains(s[:len(s)-len(trimmed)], "\n"):
+		fence = ctx.fenceNext
+	case !ctx.lineStart:
+		return false
+	}
+	_, complete := markerLineAtEnd(trimmed, true)
+	return fence != "" && complete
 }
 
 // splitEndMarker 把 text 末尾独占一行的结束标记连同它前后的空白分出来：body 为前面的部分，trailer 为分出的部分（没有时 body 就是 text、

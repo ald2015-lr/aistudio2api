@@ -189,7 +189,7 @@ func TestAutoToolsLongFirstRoundHeldStall(t *testing.T) {
 			bodies:  map[int]func() io.ReadCloser{0: stallingBody(`[[` + autoGoldenThought + `,`)},
 		}
 		service := autoHoldRuntimeService(t, upstream)
-		service.setLongOutput(true, 300)
+		service.setLongOutput(true, 356)
 		states := watchRequestStates(t, service)
 		gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 10*time.Second)
 		request := deadlineRequest("req-auto-long-held-stall")
@@ -330,7 +330,7 @@ func TestAutoToolsLongRegenerationHeldStall(t *testing.T) {
 			bodies:  map[int]func() io.ReadCloser{1: stallingBody(``)},
 		}
 		service := autoHoldRuntimeService(t, upstream)
-		service.setLongOutput(true, 300)
+		service.setLongOutput(true, 356)
 		states := watchRequestStates(t, service)
 		gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 10*time.Second)
 		request := deadlineRequest("req-auto-long-regen-stall")

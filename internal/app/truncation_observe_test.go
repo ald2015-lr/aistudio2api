@@ -24,12 +24,18 @@ import (
 // observeRequest 经 API 层发一次 OpenAI Chat 请求，返回写下的访问日志
 func observeRequest(t *testing.T, service aistudio.Service, stream bool, content string) api.AccessLog {
 	t.Helper()
-	admin := &accessLogCapture{}
-	handler := api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin})
 	body, _ := json.Marshal(map[string]any{
 		"model": testRuntimeModel, "stream": stream, "messages": []map[string]string{{"role": "user", "content": content}},
 	})
-	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(body)))
+	return observeBody(t, service, string(body))
+}
+
+// observeBody 经 API 层发一次请求体为 body 的 OpenAI Chat 请求，返回写下的访问日志
+func observeBody(t *testing.T, service aistudio.Service, body string) api.AccessLog {
+	t.Helper()
+	admin := &accessLogCapture{}
+	handler := api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin})
+	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	request.Header.Set("Authorization", "Bearer sk-test")
 	request.Header.Set("Content-Type", "application/json")
 	handler.ServeHTTP(httptest.NewRecorder(), request)
@@ -60,10 +66,10 @@ func TestTruncationObservationAccessLog(t *testing.T) {
 	if entry.Error == "" || !entry.Generation {
 		t.Fatalf("访问日志 error=%q generation=%t，期望生成请求以错误结束", entry.Error, entry.Generation)
 	}
-	if !entry.Stream || !entry.Delivered || entry.OutBytes != int64(len(text)) || entry.Tail != "open" ||
+	if !entry.Stream || !entry.Delivered || entry.OutBytes != int64(len(text)) || entry.Tail != "open" || entry.TailKind != "cjk_prose" ||
 		entry.RequestFlags != "no_tools,ask_search" || entry.Interrupts != "1.f=no_finish_frame,d,v27,t0" || entry.Rounds != 0 {
-		t.Fatalf("访问日志 stream=%t delivered=%t out_bytes=%d tail=%q flags=%q interrupts=%q rounds=%d", entry.Stream, entry.Delivered,
-			entry.OutBytes, entry.Tail, entry.RequestFlags, entry.Interrupts, entry.Rounds)
+		t.Fatalf("访问日志 stream=%t delivered=%t out_bytes=%d tail=%q tail_kind=%q flags=%q interrupts=%q rounds=%d", entry.Stream,
+			entry.Delivered, entry.OutBytes, entry.Tail, entry.TailKind, entry.RequestFlags, entry.Interrupts, entry.Rounds)
 	}
 	// “中断记录”日志行：已交出与访问日志一致（是），请求标志取自 startGenerate 算出的标志（generateWithRetry 建中断记录时带上）
 	if progressCount(cut, "中断记录 | 第 1 次 | 阶段=首轮 | 原因=流结束前没有完成帧 | 已交出=是 | 本次正文=27 字节 |") != 1 ||
@@ -72,7 +78,7 @@ func TestTruncationObservationAccessLog(t *testing.T) {
 	}
 	data, _, _ := finishedRequestLog(entry)
 	encoded, _ := json.Marshal(data)
-	for _, want := range []string{`"tail":"open"`, `"stream":true`, `"delivered":true`, `"req_flags":"no_tools,ask_search"`,
+	for _, want := range []string{`"tail":"open","tail_kind":"cjk_prose"`, `"stream":true`, `"delivered":true`, `"req_flags":"no_tools,ask_search"`,
 		`"interrupts":"1.f=no_finish_frame,d,v27,t0"`} {
 		if !strings.Contains(string(encoded), want) {
 			t.Fatalf("request.finished 缺少 %s：%s", want, encoded)
@@ -83,7 +89,8 @@ func TestTruncationObservationAccessLog(t *testing.T) {
 	}
 	row := requestRow(entry, time.Now())
 	if row.Stream == nil || !*row.Stream || row.Delivered == nil || !*row.Delivered || row.OutBytes != int64(len(text)) ||
-		row.Tail != "open" || row.ReqFlags != "no_tools,ask_search" || row.Interrupts != entry.Interrupts || row.State != "failed" {
+		row.Tail != "open" || row.TailKind != "cjk_prose" || row.ReqFlags != "no_tools,ask_search" || row.Interrupts != entry.Interrupts ||
+		row.State != "failed" {
 		t.Fatalf("账本行 = %+v", row)
 	}
 
@@ -102,6 +109,66 @@ func TestTruncationObservationAccessLog(t *testing.T) {
 	row = requestRow(entry, time.Now())
 	if row.Stream == nil || *row.Stream || row.FinishReason != "stop" || row.Rounds != 0 {
 		t.Fatalf("账本行 stream=%v finish=%q rounds=%d，期望非流式为 0、结束原因 stop", row.Stream, row.FinishReason, row.Rounds)
+	}
+}
+
+// TestTruncationObservationTailKind 账本与 request.finished 的 tail_kind（新口径，接上客户端预填充，open 细分）与 tail（v1 口径）并存：
+// 正文以全角冒号结尾为 colon（tail 为 open）；“我来查一下：”之后交出函数调用为 call（tail 为 open）；客户端预填充了 ```json、模型写完并
+// 闭合为 end（tail 看不到预填充，按栅栏行的奇偶为 fence）。都只记类别，request.finished 里没有正文与提示词
+func TestTruncationObservationTailKind(t *testing.T) {
+	colon := observeService(t, longFrames("下面是具体步骤：", 1, [3]int64{10, 5, 15}))
+	call := &speedService{stallingService: newStallingService(), events: []speedEvent{
+		{event: aistudio.Event{Kind: aistudio.EventText, Text: "我来查一下："}},
+		{event: aistudio.Event{Kind: aistudio.EventToolCall, ToolCall: &aistudio.FunctionCall{ID: "call-1", Name: "lookup", Arguments: []byte(`{}`)}}},
+		{event: aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "stop"}},
+	}}
+	called, _ := runningGenerateService(t, call, context.Background(), time.Minute, "alice@example.com")
+	closed := observeService(t, longFrames("{\"a\": 1}\n```", 1, [3]int64{10, 5, 15}))
+	message := func(role, content string) map[string]string {
+		return map[string]string{"role": role, "content": content}
+	}
+	body := func(messages []map[string]string, tools bool) string {
+		request := map[string]any{"model": testRuntimeModel, "stream": false, "messages": messages}
+		if tools {
+			request["tools"] = []any{map[string]any{"type": "function", "function": map[string]any{
+				"name": "lookup", "parameters": map[string]any{"type": "object", "properties": map[string]any{}},
+			}}}
+		}
+		data, _ := json.Marshal(request)
+		return string(data)
+	}
+	for _, test := range []struct {
+		name, body, tail, kind string
+		service                aistudio.Service
+	}{
+		{name: "冒号结尾", service: colon, body: body([]map[string]string{message("user", "列一下步骤")}, false), tail: "open", kind: "colon"},
+		{name: "正文之后交出函数调用", service: called, body: body([]map[string]string{message("user", "查一下天气")}, true), tail: "open",
+			kind: "call"},
+		{name: "预填充的代码块由模型闭合", service: closed, body: body([]map[string]string{message("user", "给一个 JSON"),
+			message("assistant", "```json\n")}, false), tail: "fence", kind: "end"},
+	} {
+		entry := observeBody(t, test.service, test.body)
+		if entry.Error != "" || entry.Tail != test.tail || entry.TailKind != test.kind {
+			t.Fatalf("%s：访问日志 error=%q tail=%q tail_kind=%q，期望 %q、%q", test.name, entry.Error, entry.Tail, entry.TailKind, test.tail,
+				test.kind)
+		}
+		data, _, _ := finishedRequestLog(entry)
+		encoded, _ := json.Marshal(data)
+		if !strings.Contains(string(encoded), `"tail":"`+test.tail+`","tail_kind":"`+test.kind+`"`) || strings.Contains(string(encoded), "步骤") ||
+			strings.Contains(string(encoded), "json") {
+			t.Fatalf("%s：request.finished = %s，期望带两个结尾形态、不带正文", test.name, encoded)
+		}
+		if row := requestRow(entry, time.Now()); row.Tail != test.tail || row.TailKind != test.kind {
+			t.Fatalf("%s：账本行 tail=%q tail_kind=%q", test.name, row.Tail, row.TailKind)
+		}
+	}
+	// 没有观测过的请求不投影 tail_kind；零值不写
+	if data, _, _ := finishedRequestLog(api.AccessLog{Path: "/v1/models", TailKind: "colon"}); data.TailKind != "" {
+		t.Fatalf("没有观测过的请求不应投影 tail_kind：%+v", data)
+	}
+	data, _, _ := finishedRequestLog(api.AccessLog{Path: "/v1/chat/completions", Generation: true, TruncationObserved: true})
+	if encoded, _ := json.Marshal(data); strings.Contains(string(encoded), "tail") {
+		t.Fatalf("没有正文时不写 tail、tail_kind：%s", encoded)
 	}
 }
 
@@ -192,7 +259,7 @@ func TestLongOutputObserverRecovery(t *testing.T) {
 		}, rounds: 2, recovery: "extended:extend"},
 		{name: "第 2 轮输出中断", progress: []aistudio.ContinuationProgress{
 			{Stage: aistudio.ContinuationRoundEnd, Round: 1, Next: true},
-			{Stage: aistudio.ContinuationFailed, Round: 2, Mode: aistudio.ContinuationSimulated, Output: 120, Total: 300, FrameShape: shape,
+			{Stage: aistudio.ContinuationFailed, Round: 2, Mode: aistudio.ContinuationSimulated, Output: 120, Total: 300, Uncounted: 20, FrameShape: shape,
 				Stop: "续写第 2 轮输出中断，按 max_tokens 结束（已输出的内容完整返回）"},
 		}, rounds: 2, recovery: "extended:extend"},
 		// 抗截断的最终结果覆盖 RoundEnd 按延长轮写的 extended（救援轮救回时账本记 recovered，不是 extended:extend）
@@ -233,9 +300,9 @@ func TestLongOutputObserverRecovery(t *testing.T) {
 				}
 				if test.name == "第 2 轮输出中断" {
 					want := "自动续写 | 续写第 2 轮输出中断，按 max_tokens 结束（已输出的内容完整返回） | 方式=" + aistudio.ContinuationSimulated +
-						" | 累计输出=120 | 总上限=300 | 原因= | " + shape
+						" | 累计输出=120（其中 20 不计入总上限） | 总上限=300 | 原因= | " + shape
 					if progressCount(service, want) != 1 {
-						t.Fatalf("续写失败的日志行应附帧形态：%v", serviceLogMessages(service.requests))
+						t.Fatalf("续写失败的日志行应写明不计入总上限的输出、附帧形态：%v", serviceLogMessages(service.requests))
 					}
 				}
 			})
@@ -272,7 +339,7 @@ func TestTruncationDeliveryBeforeErrorEvent(t *testing.T) {
 type longOutputService struct{ *trackedService }
 
 func (service longOutputService) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
-	request.LongOutput, request.LongOutputDefaultTokens = true, 300
+	request.LongOutput, request.LongOutputDefaultTokens = true, 356
 	return service.trackedService.Generate(ctx, request)
 }
 
@@ -387,8 +454,8 @@ func TestTruncationDowngradeRejectedDelivery(t *testing.T) {
 }
 
 // TestDowngradeGatePublishDelivery 判定闸门改写交出观测：没有判定为降级时照 forwardEvents 的统计写；判定为降级、什么都没放出时按没有交出写，
-// 之后 forwardEvents 再写也不改回来；只放出过思考时已交出为是、正文字节数与结尾形态按没有正文写；放出过正文时照统计写（判定在
-// forwardEvents 写完之后才出来时也不改掉）。判定前上游出错丢弃缓存（setDiscarded）与判定为降级同一口径
+// 之后 forwardEvents 再写也不改回来；只放出过思考时已交出为是、正文字节数与两个结尾形态（tail、tail_kind）按没有正文写（都清空）；
+// 放出过正文时照统计写（判定在 forwardEvents 写完之后才出来时也不改掉）。判定前上游出错丢弃缓存（setDiscarded）与判定为降级同一口径
 func TestDowngradeGatePublishDelivery(t *testing.T) {
 	thought := aistudio.Event{Kind: aistudio.EventReasoning, Text: "想一想"}
 	text := aistudio.Event{Kind: aistudio.EventText, Text: "正文"}
@@ -417,7 +484,7 @@ func TestDowngradeGatePublishDelivery(t *testing.T) {
 					for _, event := range test.passed {
 						gate.markPassed(event)
 					}
-					gate.publishDelivery(ctx, true, 12, "open")
+					gate.publishDelivery(ctx, true, 12, "open", "colon")
 					if test.reject {
 						gate.setRejected(&aistudio.ModelDowngradedError{Model: testRuntimeModel})
 					}
@@ -425,13 +492,17 @@ func TestDowngradeGatePublishDelivery(t *testing.T) {
 						gate.setDiscarded()
 					}
 					if again {
-						gate.publishDelivery(ctx, true, 12, "open")
+						gate.publishDelivery(ctx, true, 12, "open", "colon")
 					}
 				}}
 				entry := observeRequest(t, upstream, false, "hi")
-				if entry.Delivered != test.delivered || entry.OutBytes != test.outBytes || entry.Tail != test.tail {
-					t.Fatalf("again=%t：访问日志 delivered=%t out_bytes=%d tail=%q，期望 %t %d %q", again, entry.Delivered, entry.OutBytes,
-						entry.Tail, test.delivered, test.outBytes, test.tail)
+				kind := ""
+				if test.tail != "" {
+					kind = "colon"
+				}
+				if entry.Delivered != test.delivered || entry.OutBytes != test.outBytes || entry.Tail != test.tail || entry.TailKind != kind {
+					t.Fatalf("again=%t：访问日志 delivered=%t out_bytes=%d tail=%q tail_kind=%q，期望 %t %d %q %q", again, entry.Delivered,
+						entry.OutBytes, entry.Tail, entry.TailKind, test.delivered, test.outBytes, test.tail, kind)
 				}
 			}
 		})

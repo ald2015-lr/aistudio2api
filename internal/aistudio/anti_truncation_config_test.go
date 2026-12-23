@@ -177,7 +177,7 @@ func TestRescueMaxRoundsZero(t *testing.T) {
 		}
 	})
 	t.Run("延长轮不算", func(t *testing.T) {
-		// 单轮上限 100、总上限 300：写到单轮上限照样发延长轮（不占救援轮数），之后断流不发救援轮
+		// 单轮上限 100、总上限 356：写到单轮上限照样发延长轮（不占救援轮数），之后断流不发救援轮
 		plain, plainDefaults := longPlainModel("plain-zero")
 		upstream := &longUpstream{streams: []string{
 			longStream(longTextFrame("第一轮。", false), longFinishFrame(2, "", 10, 100, 110)),
@@ -185,7 +185,7 @@ func TestRescueMaxRoundsZero(t *testing.T) {
 			longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 		}}
 		request := longRequest(plain.ID, true)
-		request.LongOutputDefaultTokens = 300
+		request.LongOutputDefaultTokens = 356
 		request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 0}
 		events, calls, _ := rescueRunRequest(t, longClient(t, upstream, plain, plainDefaults), upstream, context.Background(), request)
 		summary, finish := summarizeLong(events), rescueFinish(events)
@@ -229,7 +229,7 @@ func TestLegacyLongNoAntiTruncation(t *testing.T) {
 	model, defaults := longPlainModel("legacy-plain")
 	legacy := func() GenerateRequest {
 		request := legacyRequest(model.ID, true)
-		request.LongOutputDefaultTokens = 300
+		request.LongOutputDefaultTokens = 356
 		return request
 	}
 	plain := func() GenerateRequest { return legacyRequest(model.ID, false) }

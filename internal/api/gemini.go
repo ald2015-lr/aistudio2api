@@ -19,11 +19,13 @@ import (
 )
 
 type geminiRequest struct {
-	Contents          []geminiContent        `json:"contents"`
-	SystemInstruction *geminiContent         `json:"systemInstruction"`
-	GenerationConfig  geminiGenerationConfig `json:"generationConfig"`
-	Tools             []geminiToolGroup      `json:"tools"`
-	ToolConfig        geminiToolConfig       `json:"toolConfig"`
+	Contents          []geminiContent `json:"contents"`
+	SystemInstruction *geminiContent  `json:"systemInstruction"`
+	// GenerationConfig 由 normalizeVariants 从 GenerationConfigRaw 解码：里面可以混用 snake_case 键名，见 gemini_config_keys.go
+	GenerationConfig    geminiGenerationConfig `json:"-"`
+	GenerationConfigRaw json.RawMessage        `json:"generationConfig"`
+	Tools               []geminiToolGroup      `json:"tools"`
+	ToolConfig          geminiToolConfig       `json:"toolConfig"`
 	// SafetySettings 的名称原样交给协议核心，无法识别的类别或阈值在选号前跳过并记 WARN
 	SafetySettings []aistudio.SafetySetting `json:"safetySettings"`
 	// 兼容写法：snake_case 字段名（Gemini 官方文档的 curl 示例就用 system_instruction，官方接口两种写法都接受），
@@ -172,8 +174,6 @@ type geminiGenerationConfig struct {
 		ThinkingLevel   string `json:"thinkingLevel"`
 		IncludeThoughts *bool  `json:"includeThoughts"`
 	} `json:"thinkingConfig"`
-	// MediaResolutionSnake 为 generationConfig 内的 snake_case 写法；整个 generation_config 用 snake_case 时已统一转换为 camelCase
-	MediaResolutionSnake string `json:"media_resolution"`
 }
 
 type geminiTranscriptionConfig struct {
@@ -330,9 +330,13 @@ type geminiToolGroup struct {
 	CodeExecution         json.RawMessage `json:"codeExecution"`
 	GoogleMaps            json.RawMessage `json:"googleMaps"`
 	ImageSearch           json.RawMessage `json:"imageSearch"`
-	// 以下字段只为接住协议层原先悄悄丢掉的工具写法（官方 REST 也接受的 snake_case 写法与本服务不支持的工具），有非 null 的值时把映射结果标成
-	// “客户端声明过工具”（Tools.Dropped，自动打开内置工具据此不动手，docs/auto-tools.md 3.1），不改原有映射。不用自定义 UnmarshalJSON：那样会改变
-	// 解码出错时的错误文字（经访问日志与账本记录），加字段的写法错误文字不变；拼错或不在这里的键仍认不出
+	// 以下前 7 个为官方 REST 也接受的 snake_case 写法（proto3 JSON 同时接受原字段名与 lowerCamel；SillyTavern 的 Google 源、one-api 的 Gemini
+	// 渠道就发 function_declarations 与 google_search），与上面的 camelCase 写法照同一规则映射（mapGeminiTools），同一工具组里两种写法都有时一并
+	// 映射；原先只把映射结果标成“客户端声明过工具”、工具本身悄悄丢掉（联网不生效，文本模型上函数调用也失效）。函数声明与搜索选项按原始 JSON 收下、
+	// 在 mapGeminiTools 里解码，不改上面 camelCase 字段的类型：解码出错时的错误文字（经访问日志与账本记录）照旧。
+	// 其余字段（fileSearch 起）只为接住本服务不支持的工具（两种写法），有非 null 的值时把映射结果标成“客户端声明过工具”（Tools.Dropped，自动打开
+	// 内置工具据此不动手，docs/auto-tools.md 3.1），工具本身不发。不用自定义 UnmarshalJSON：那样会改变解码出错时的错误文字，加字段的写法错误文字
+	// 不变；拼错或不在这里的键仍认不出
 	FunctionDeclarationsSnake  json.RawMessage `json:"function_declarations,omitempty"`
 	GoogleSearchSnake          json.RawMessage `json:"google_search,omitempty"`
 	GoogleSearchRetrievalSnake json.RawMessage `json:"google_search_retrieval,omitempty"`
@@ -351,14 +355,11 @@ type geminiToolGroup struct {
 	Retrieval                  json.RawMessage `json:"retrieval,omitempty"`
 }
 
-// dropped 判断这个工具组里有协议层不映射的工具写法（docs/auto-tools.md 3.1）：上面这些字段有非 null 的值；function_declarations 为空数组的照“空声明”不算
+// dropped 判断这个工具组里有协议层不映射的工具写法（docs/auto-tools.md 3.1）：本服务不支持的工具字段有非 null 的值。snake_case 的函数声明与
+// 内置工具照常映射，不在这里
 func (group geminiToolGroup) dropped() bool {
-	if rawToolsDeclared(group.FunctionDeclarationsSnake) {
-		return true
-	}
 	for _, raw := range []json.RawMessage{
-		group.GoogleSearchSnake, group.GoogleSearchRetrievalSnake, group.URLContextSnake, group.CodeExecutionSnake, group.GoogleMapsSnake,
-		group.ImageSearchSnake, group.FileSearch, group.FileSearchSnake, group.ComputerUse, group.ComputerUseSnake, group.MCPServers,
+		group.FileSearch, group.FileSearchSnake, group.ComputerUse, group.ComputerUseSnake, group.MCPServers,
 		group.MCPServersSnake, group.EnterpriseWebSearch, group.EnterpriseWebSearchSnake, group.Retrieval,
 	} {
 		if geminiRawObjectPresent(raw) {
@@ -618,7 +619,7 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		StopSequences:    normalizeStopSequences(request.GenerationConfig.StopSequences),
 		ResponseMIMEType: request.GenerationConfig.ResponseMIMEType,
 		Seed:             request.GenerationConfig.Seed,
-		MediaResolution:  request.GenerationConfig.mediaResolution(),
+		MediaResolution:  request.GenerationConfig.MediaResolution,
 	}
 	// 媒体分辨率只接受 Gemini API 枚举名，写错时在选号前返回 400
 	if err := aistudio.ValidateMediaResolution(config.MediaResolution); err != nil {
@@ -684,14 +685,6 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		ID: id, Model: model, System: system, Contents: contents, Config: config, Tools: tools,
 		SafetySettings: append([]aistudio.SafetySetting(nil), request.SafetySettings...),
 	}, nil
-}
-
-// mediaResolution 返回输入媒体分辨率，两种写法同时出现时以 camelCase 为准
-func (config geminiGenerationConfig) mediaResolution() string {
-	if config.MediaResolution != "" {
-		return config.MediaResolution
-	}
-	return config.MediaResolutionSnake
 }
 
 // imageOptions 收集 NB3 范围才生效的图片参数原文（见 image_options.go）：背景依次为 imageConfig.background、各项 responseFormat.image.background
@@ -1057,52 +1050,85 @@ func geminiFunctionResponseMedia(input []geminiPart) ([]aistudio.Part, error) {
 	return media, nil
 }
 
-func mapGeminiGoogleSearch(raw json.RawMessage) (*aistudio.GoogleSearchOptions, error) {
+// geminiSearchTypes 为 googleSearch 的 searchTypes：webSearch、imageSearch 两项，各自两种写法都认（有一种写了就算启用）
+type geminiSearchTypes struct {
+	WebSearch        json.RawMessage `json:"webSearch"`
+	WebSearchSnake   json.RawMessage `json:"web_search"`
+	ImageSearch      json.RawMessage `json:"imageSearch"`
+	ImageSearchSnake json.RawMessage `json:"image_search"`
+}
+
+// geminiTimeRangeFilter 为 googleSearch 的 timeRangeFilter；同一项两种写法都写了时以 camelCase 为准
+type geminiTimeRangeFilter struct {
+	StartTime      string `json:"startTime"`
+	StartTimeSnake string `json:"start_time"`
+	EndTime        string `json:"endTime"`
+	EndTimeSnake   string `json:"end_time"`
+}
+
+// mapGeminiGoogleSearch 映射工具组里的 googleSearch（field 为客户端写的键名 googleSearch 或 google_search，用在错误文字里）。里面的键
+// camelCase 与 snake_case 两种写法都认（searchTypes 或 search_types、webSearch 或 web_search、timeRangeFilter 或 time_range_filter 等），
+// 同一项两种写法都写了时以 camelCase 为准（与 normalizeVariants 相同）；全用 camelCase 时的结果与错误文字与原先相同
+func mapGeminiGoogleSearch(raw json.RawMessage, field string) (*aistudio.GoogleSearchOptions, error) {
 	if !geminiRawObjectPresent(raw) {
 		return nil, nil
 	}
 	var config struct {
-		SearchTypes *struct {
-			WebSearch   json.RawMessage `json:"webSearch"`
-			ImageSearch json.RawMessage `json:"imageSearch"`
-		} `json:"searchTypes"`
-		TimeRangeFilter *struct {
-			StartTime string `json:"startTime"`
-			EndTime   string `json:"endTime"`
-		} `json:"timeRangeFilter"`
+		SearchTypes          *geminiSearchTypes     `json:"searchTypes"`
+		SearchTypesSnake     *geminiSearchTypes     `json:"search_types"`
+		TimeRangeFilter      *geminiTimeRangeFilter `json:"timeRangeFilter"`
+		TimeRangeFilterSnake *geminiTimeRangeFilter `json:"time_range_filter"`
 	}
 	if err := json.Unmarshal(raw, &config); err != nil {
-		return nil, fmt.Errorf("googleSearch must be an object")
+		return nil, fmt.Errorf("%s must be an object", field)
 	}
 	options := &aistudio.GoogleSearchOptions{}
-	if config.SearchTypes == nil {
+	searchTypes := config.SearchTypes
+	if searchTypes == nil {
+		searchTypes = config.SearchTypesSnake
+	}
+	if searchTypes == nil {
 		options.WebSearch = true
 	} else {
-		options.WebSearch = geminiRawObjectPresent(config.SearchTypes.WebSearch)
-		options.ImageSearch = geminiRawObjectPresent(config.SearchTypes.ImageSearch)
+		options.WebSearch = geminiRawObjectPresent(searchTypes.WebSearch) || geminiRawObjectPresent(searchTypes.WebSearchSnake)
+		options.ImageSearch = geminiRawObjectPresent(searchTypes.ImageSearch) || geminiRawObjectPresent(searchTypes.ImageSearchSnake)
 		if !options.WebSearch && !options.ImageSearch {
 			options.WebSearch = true
 		}
 	}
-	if config.TimeRangeFilter != nil {
+	filter, filterField := config.TimeRangeFilter, field+".timeRangeFilter"
+	if filter == nil && config.TimeRangeFilterSnake != nil {
+		filter, filterField = config.TimeRangeFilterSnake, field+".time_range_filter"
+	}
+	if filter != nil {
 		timeRange := &aistudio.GoogleSearchTimeRange{}
-		if config.TimeRangeFilter.StartTime != "" {
-			value, err := time.Parse(time.RFC3339Nano, config.TimeRangeFilter.StartTime)
-			if err != nil {
-				return nil, fmt.Errorf("googleSearch.timeRangeFilter.startTime: %w", err)
-			}
-			timeRange.StartTime = value
+		var err error
+		if timeRange.StartTime, err = geminiSearchTime(filter.StartTime, filter.StartTimeSnake, filterField, "startTime", "start_time"); err != nil {
+			return nil, err
 		}
-		if config.TimeRangeFilter.EndTime != "" {
-			value, err := time.Parse(time.RFC3339Nano, config.TimeRangeFilter.EndTime)
-			if err != nil {
-				return nil, fmt.Errorf("googleSearch.timeRangeFilter.endTime: %w", err)
-			}
-			timeRange.EndTime = value
+		if timeRange.EndTime, err = geminiSearchTime(filter.EndTime, filter.EndTimeSnake, filterField, "endTime", "end_time"); err != nil {
+			return nil, err
 		}
 		options.TimeRange = timeRange
 	}
 	return options, nil
+}
+
+// geminiSearchTime 解析 timeRangeFilter 的一个时间（RFC 3339 Nano）：camelCase 写法为空时取 snake_case 写法，都没写时为零值；
+// 错误文字带客户端写的键名
+func geminiSearchTime(camel, snake, field, camelName, snakeName string) (time.Time, error) {
+	value, name := camel, camelName
+	if value == "" {
+		value, name = snake, snakeName
+	}
+	if value == "" {
+		return time.Time{}, nil
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%s.%s: %w", field, name, err)
+	}
+	return parsed, nil
 }
 
 func geminiRawObjectPresent(raw json.RawMessage) bool {
@@ -1121,32 +1147,71 @@ func rawToolsDeclared(raw json.RawMessage) bool {
 	return true
 }
 
+// geminiFunctionDeclarationSnake 为 snake_case 写法 function_declarations 里的一项；参数 Schema 的键 parametersJsonSchema 两种写法都认
+type geminiFunctionDeclarationSnake struct {
+	Name                      string          `json:"name"`
+	Description               string          `json:"description"`
+	Parameters                json.RawMessage `json:"parameters"`
+	ParametersJSONSchema      json.RawMessage `json:"parametersJsonSchema"`
+	ParametersJSONSchemaSnake json.RawMessage `json:"parameters_json_schema"`
+}
+
+// geminiFunctionDeclaration 把一项函数声明转成共同请求的写法（两种写法共用）：schemas 依次为 parametersJsonSchema 的写法，第一个非 null 的
+// 覆盖 parameters（为 null 时不能覆盖 parameters 里的真实参数），都没写时按没有参数的对象
+func geminiFunctionDeclaration(name, description string, parameters json.RawMessage, schemas ...json.RawMessage) (aistudio.FunctionDeclaration, error) {
+	if name == "" {
+		return aistudio.FunctionDeclaration{}, fmt.Errorf("function declaration name is required")
+	}
+	for _, schema := range schemas {
+		if geminiRawObjectPresent(schema) {
+			parameters = schema
+			break
+		}
+	}
+	if len(parameters) == 0 {
+		parameters = json.RawMessage(`{"type":"object","properties":{}}`)
+	}
+	return aistudio.FunctionDeclaration{Name: name, Description: description, Parameters: parameters}, nil
+}
+
 func mapGeminiTools(groups []geminiToolGroup, config geminiToolConfig) (aistudio.Tools, error) {
 	var mapped aistudio.Tools
 	for _, group := range groups {
 		// 协议层不映射的工具写法：只记下“客户端声明过工具”，映射照旧（见 geminiToolGroup.dropped）
 		mapped.Dropped = mapped.Dropped || group.dropped()
 		for _, declaration := range group.FunctionDeclarations {
-			if declaration.Name == "" {
-				return aistudio.Tools{}, fmt.Errorf("function declaration name is required")
+			function, err := geminiFunctionDeclaration(declaration.Name, declaration.Description, declaration.Parameters, declaration.ParametersJSONSchema)
+			if err != nil {
+				return aistudio.Tools{}, err
 			}
-			parameters := declaration.Parameters
-			// parametersJsonSchema 为 null 时不能覆盖 parameters 里的真实参数
-			if geminiRawObjectPresent(declaration.ParametersJSONSchema) {
-				parameters = declaration.ParametersJSONSchema
-			}
-			if len(parameters) == 0 {
-				parameters = json.RawMessage(`{"type":"object","properties":{}}`)
-			}
-			mapped.Functions = append(mapped.Functions, aistudio.FunctionDeclaration{
-				Name: declaration.Name, Description: declaration.Description, Parameters: parameters,
-			})
+			mapped.Functions = append(mapped.Functions, function)
 		}
-		search, err := mapGeminiGoogleSearch(group.GoogleSearch)
-		if err != nil {
-			return aistudio.Tools{}, err
+		// snake_case 写法（SillyTavern、one-api）：与 camelCase 照同一规则映射，排在同一工具组的 camelCase 声明之后；空数组照“空声明”
+		if geminiRawObjectPresent(group.FunctionDeclarationsSnake) {
+			var declarations []geminiFunctionDeclarationSnake
+			if err := json.Unmarshal(group.FunctionDeclarationsSnake, &declarations); err != nil {
+				return aistudio.Tools{}, fmt.Errorf("function_declarations must be an array of function declarations")
+			}
+			for _, declaration := range declarations {
+				function, err := geminiFunctionDeclaration(declaration.Name, declaration.Description, declaration.Parameters,
+					declaration.ParametersJSONSchema, declaration.ParametersJSONSchemaSnake)
+				if err != nil {
+					return aistudio.Tools{}, err
+				}
+				mapped.Functions = append(mapped.Functions, function)
+			}
 		}
-		if search != nil {
+		for _, field := range []struct {
+			raw  json.RawMessage
+			name string
+		}{{group.GoogleSearch, "googleSearch"}, {group.GoogleSearchSnake, "google_search"}} {
+			search, err := mapGeminiGoogleSearch(field.raw, field.name)
+			if err != nil {
+				return aistudio.Tools{}, err
+			}
+			if search == nil {
+				continue
+			}
 			if mapped.GoogleSearch == nil {
 				mapped.GoogleSearch = search
 			} else {
@@ -1161,20 +1226,25 @@ func mapGeminiTools(groups []geminiToolGroup, config geminiToolConfig) (aistudio
 		if err != nil {
 			return aistudio.Tools{}, err
 		}
-		if retrieval {
+		retrievalSnake, err := geminiObjectPresent(group.GoogleSearchRetrievalSnake, "google_search_retrieval")
+		if err != nil {
+			return aistudio.Tools{}, err
+		}
+		if retrieval || retrievalSnake {
 			mapped.Google = appendUnique(mapped.Google, "google_search")
 		}
-		if geminiRawObjectPresent(group.URLContext) {
-			mapped.Google = appendUnique(mapped.Google, "url_context")
-		}
-		if geminiRawObjectPresent(group.CodeExecution) {
-			mapped.Google = appendUnique(mapped.Google, "code_execution")
-		}
-		if geminiRawObjectPresent(group.GoogleMaps) {
-			mapped.Google = appendUnique(mapped.Google, "google_maps")
-		}
-		if geminiRawObjectPresent(group.ImageSearch) {
-			mapped.Google = appendUnique(mapped.Google, "image_search")
+		for _, tool := range []struct {
+			camel, snake json.RawMessage
+			name         string
+		}{
+			{group.URLContext, group.URLContextSnake, "url_context"},
+			{group.CodeExecution, group.CodeExecutionSnake, "code_execution"},
+			{group.GoogleMaps, group.GoogleMapsSnake, "google_maps"},
+			{group.ImageSearch, group.ImageSearchSnake, "image_search"},
+		} {
+			if geminiRawObjectPresent(tool.camel) || geminiRawObjectPresent(tool.snake) {
+				mapped.Google = appendUnique(mapped.Google, tool.name)
+			}
 		}
 	}
 	toolConfig := aistudio.ToolConfig{AllowedFunctionNames: config.FunctionCallingConfig.AllowedFunctionNames}
@@ -1947,9 +2017,12 @@ func nonEmptyGeminiParts(parts []geminiPart) []geminiPart {
 // geminiSmallBodyLimit 以内的请求体先读进内存，便于在出错时列出顶层字段
 const geminiSmallBodyLimit = 64 << 10
 
-// normalizeVariants 把兼容写法合并到标准字段：countTokens 的 generateContentRequest 包装、snake_case 字段名。
-// 两种写法同时出现时以 camelCase 为准
+// normalizeVariants 解码 generationConfig，并把兼容写法合并到标准字段：countTokens 的 generateContentRequest 包装、snake_case 字段名。
+// 两种写法同时出现时以 camelCase 为准；generationConfig 与 generation_config 都写时逐个字段合并（见 mergeConfig）
 func (request *geminiRequest) normalizeVariants() error {
+	if err := request.decodeGenerationConfig(); err != nil {
+		return err
+	}
 	// 包装写法可能嵌套（如 requests 里再包 generateContentRequest），最多解开几层
 	for depth := 0; depth < 3 && len(request.Contents) == 0 && request.SystemInstruction == nil &&
 		request.SystemInstructionSnake == nil; depth++ {
@@ -1977,11 +2050,16 @@ func (request *geminiRequest) normalizeVariants() error {
 		request.SafetySettings = request.SafetySettingsSnake
 	}
 	request.SafetySettingsSnake = nil
-	if geminiRawObjectPresent(request.GenerationConfigSnake) && reflect.ValueOf(request.GenerationConfig).IsZero() {
-		if err := decodeSnakeJSON(request.GenerationConfigSnake, &request.GenerationConfig); err != nil {
+	if geminiRawObjectPresent(request.GenerationConfigSnake) {
+		if !reflect.ValueOf(request.GenerationConfig).IsZero() {
+			if err := request.mergeGenerationConfigSnake(); err != nil {
+				return err
+			}
+		} else if err := decodeSnakeJSON(request.GenerationConfigSnake, &request.GenerationConfig); err != nil {
 			return fmt.Errorf("generation_config: %w", err)
 		}
 	}
+	request.GenerationConfigRaw, request.GenerationConfigSnake = nil, nil
 	if geminiRawObjectPresent(request.ToolConfigSnake) && reflect.ValueOf(request.ToolConfig).IsZero() {
 		if err := decodeSnakeJSON(request.ToolConfigSnake, &request.ToolConfig); err != nil {
 			return fmt.Errorf("tool_config: %w", err)
@@ -1991,8 +2069,12 @@ func (request *geminiRequest) normalizeVariants() error {
 }
 
 // decodeSnakeJSON 把对象里的 snake_case 键名转成 camelCase 后解码；只用于 generation_config 这类小对象。
-// 结构化输出的 schema（response_schema 等）里是用户自己定义的属性名，原样保留
+// 结构化输出的 schema（response_schema 等）里是用户自己定义的属性名，原样保留；两种写法都有的字段先由 camelizeConfig 按同一规则合并
 func decodeSnakeJSON(raw json.RawMessage, target any) error {
+	raw, err := camelizeConfig(raw)
+	if err != nil {
+		return err
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
@@ -2013,7 +2095,7 @@ func camelizeKeys(value any) any {
 		for key, item := range typed {
 			name := snakeToCamel(key)
 			// responseFormat.text.schema 同样是用户定义的 Schema，原样保留
-			if name == "responseSchema" || name == "responseJsonSchema" || name == "schema" {
+			if userSchemaKey(name) {
 				result[name] = item
 				continue
 			}

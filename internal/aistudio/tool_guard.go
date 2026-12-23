@@ -33,10 +33,13 @@ import (
 //     第二次再加一句。没有随机后缀的请求同样重新生成；要求已是第 2 级（必须调用时的第二次重新生成）而没有随机后缀可换时，这次发送会与
 //     上一次逐字节相同，上游对完全相同的输入返回完全相同的回复（见 regenerate.go），与批次 B 遇到确定性结果时一样不再重新生成，写一行说明
 //     后按 502 结束，不占次数与准入（见 toolRegeneration）。WAA binding 的组成规则不变，内容本身的变化照常参与
-//   - 已经交出过事件（auto 模式的 strict 违约发生在正文之后等）、long- 续写已决定发第二轮、次数用完或不准入时不重新生成，按 502 结束
+//   - 已经交出过事件（auto 模式的 strict 违约发生在正文之后等）、long- 续写已决定发第二轮（不带前缀按官网分段的请求不算，写了几段仍没有调用时
+//     照常重新生成，见 legacy_long.go）、次数用完或不准入时不重新生成，按 502 结束
 //     （*ToolContractError，PublicMessage 写明是哪种违约与共生成了几次），请求说明写明原因。要求必须调用而上游以内容拦截类原因结束
 //     （safety、recitation、prohibited_content 等，加强工具要求对它基本没有作用）时同样不重新生成、不占次数，说明写出结束原因；
 //     max_tokens 等其他结束原因照常重新生成，请求说明里的原因带着结束原因
+//   - 例外：按普通请求处理的请求要求调用却没有调用，而回复就是被客户端给出的最大输出截断的（clientLimitReached：思考或正文把额度用完，还没写到调用），不算违约。
+//     照官网如实返回：不重新生成，扣住的内容交出，按 max_tokens 结束（toolGuard.yield）。Build 通道同样不报违约（见 toolContract.forward）
 //   - 只要求内置工具（如只声明了 google_search 的必须调用）时加强的要求写“回答前必须使用这个工具”，不称为函数、不要求只回复调用，
 //     免得模型输出同名的函数调用、被判为调用了未选择的函数
 //   - 不带工具约束的请求（contract 为 nil）逐字节、逐事件不变；契约第一次就满足时事件序列不变（必须调用时只是扣住到调用出现）。
@@ -118,6 +121,13 @@ func (guard *toolGuard) release(event Event) []Event {
 	pass := append(guard.held, event)
 	guard.held = nil
 	return pass
+}
+
+// yield 放弃“必须调用”的核对，返回扣住的事件（按到达顺序，由调用方交出）：回复被客户端给出的最大输出截断、不再等调用时用，之后的事件照常放行
+func (guard *toolGuard) yield() []Event {
+	held := guard.held
+	guard.held, guard.satisfied = nil, true
+	return held
 }
 
 // violation 判断本次发送解码结束后的违约：解码中途核对出的违约（admit 返回、经 emit 传回），或正常结束（含命中停止序列）时要求调用
@@ -308,7 +318,7 @@ type toolRegenerationInput struct {
 	finish            *Event
 	elapsed           time.Duration
 	firstEventElapsed time.Duration
-	// delivered 为已经向下游交出过事件，continued 为 long- 续写已决定发第二轮
+	// delivered 为已经向下游交出过事件，continued 为续写已决定发第二轮（longOutputRounds.started）
 	delivered, continued bool
 	// unchanged 为这次重新生成的输入会与上一次发送逐字节相同：没有随机后缀可换（调用方已调用过一次换后缀的函数，结果留着重新生成时用），
 	// 工具要求也已是第 2 级（toolGuard.canStrengthen 为假）
@@ -330,7 +340,7 @@ func toolRegeneration(ctx context.Context, input toolRegenerationInput) (int, bo
 		ReportRequestNote(ctx, "工具约束未满足，已向客户端交出内容，不重新生成 | "+reason)
 		return 0, false
 	case input.continued:
-		ReportRequestNote(ctx, "工具约束未满足，long- 续写已发第二轮，不重新生成 | "+reason)
+		ReportRequestNote(ctx, "工具约束未满足，续写已发第二轮，不重新生成 | "+reason)
 		return 0, false
 	case input.violation.Blocked != "":
 		ReportRequestNote(ctx, "工具约束未满足，上游以内容拦截结束（结束原因="+input.violation.Blocked+
@@ -365,6 +375,12 @@ func toolRegeneration(ctx context.Context, input toolRegenerationInput) (int, bo
 // regenerationNoVariantNote 同一个道理）
 const toolRegenerationNoVariantNote = "工具约束未满足，但请求没有加随机后缀（客户端指定了 seed、温度为 0、最后一轮是工具结果或 REPEAT_PROMPT_NONCE 关闭）" +
 	"且工具要求已是最高的第 2 级，原样重发多半得到同样的结果，不再重新生成"
+
+// toolLimitReachedInfo 为要求调用却没有调用、回复又是被客户端给出的最大输出 limit 截断时写进请求日志的一行（INFO，不重新生成，照官网如实返回）
+func toolLimitReachedInfo(contract *toolContract, limit int64) string {
+	return fmt.Sprintf("要求调用工具 %s，回复写到客户端给出的最大输出 %d 仍没有调用，按 max_tokens 结束，不重新生成",
+		strings.Join(contract.toolNames, ", "), limit)
+}
 
 // toolRegenerationNote 为因工具约束同账号重新生成写进请求说明的一行：原因、第几次、被放弃这次的耗时与上游结束说明、输入怎么换的
 func toolRegenerationNote(violation *ToolContractError, finish *Event, elapsed time.Duration, sequence int, input string) string {

@@ -123,7 +123,7 @@ Malformed function call: call:google_search{queries:[最新新闻 今日头条 �
 | 配置 | 关系 |
 |---|---|
 | `LONG_OUTPUT_ENABLED`、`ANTI_TRUNCATION_*`、`FULL_OUTPUT_WRAP` | 互不依赖。自动工具对普通请求、`long-`、`full-` 都生效；在抗截断范围内时影响包裹与工具说明的取舍（4.6、6） |
-| `ANTI_TRUNCATION_ENABLED=false` 的 `long-`（legacy） | 只做失败兜底，不提前开：legacy 计划遇 Google 工具就不模拟续写（legacy_long.go:93-95），提前开会让这类请求失去写到单轮上限后的续写 |
+| `ANTI_TRUNCATION_ENABLED=false` 的 `long-`（legacy） | 只做失败兜底，不提前开：legacy 计划遇 Google 工具就不模拟续写（legacy_long.go 的 `newLegacyLongPlan`），提前开会让这类请求失去写到单轮上限后的续写 |
 | `REPEAT_PROMPT_NONCE`、客户端 seed、温度 0 | 失败兜底不要求随机后缀（打开工具已改变输入，与加工具说明同理，generate.go:1166-1172）；有后缀时照样换 |
 | `ABNORMAL_FINISH_ERROR` | 兜底用完仍失败、客户端什么都没收到时照原规则：默认空回复，开关为 true 时 502（文案不变，“tried N times”含兜底的那次） |
 | `ACCOUNT_RPM_LIMIT`、出口限速 | 兜底的重新生成照原规则经 `ReserveRegeneration` 准入（generate.go:1179-1185） |
@@ -243,15 +243,17 @@ Requests that declare their own functions or tools, use -online, set tool_choice
 | 9 | 模型目录有该工具的能力：`google_search`→`google_search`，`url_context`→`browse`，`code_execution`→`code_execution`；按**这次尝试的** `entry.model` 判断。`url_context` 另要求整个请求（系统提示与全部消息的文字 part，去掉零宽字符后）里没有带凭据或一次性参数的链接（4.3 的“敏感链接”） | tool_validation.go:23-31；K5：只在 Build 上有的模型没有工具能力（build.go:1403-1431），协议层的合并目录可能与选中账号对不上；敏感链接见 4.3 | `模型目录没有 <能力名> 能力`；`请求里有带凭据或一次性参数的链接` |
 | 10 | 本模型在这个通道上不处于“上游拒绝过自动工具”的记忆期内（400 或搜索额度 429，5.8） | 防止每个请求都多发一次 | `本模型在 <通道> 上暂不自动打开（上游拒绝过，至 15:04:05）` |
 | 11 | 本请求没有因上游报错停用自动工具（`AutoToolState.disabled`，5.8） | 3.4；复查意见第 3、15 条 | 不写（停用时已写 L7 或 L10） |
-| 12 | 只对提前开：不是抗截断关闭的 `long-`（legacy，generate.go:743） | legacy_long.go:93-95 | `抗截断关闭的 long- 只做失败兜底` |
+| 12 | 只对提前开：不是抗截断关闭的 `long-`（legacy，generate.go:743） | legacy_long.go 的 `newLegacyLongPlan` | `抗截断关闭的 long- 只做失败兜底` |
 
 说明：
 
 - **`Tools.Dropped`**（新字段，`json:"-"`）：客户端用某种写法声明了工具、协议层映射时却悄悄丢掉（Go JSON 忽略不认识的键）就置真。只多记一个不输出的字段，不改原有映射，`off` 时对外与排查记录逐字节不变。逐个入口核实过（探针用 `go test -overlay` 跑 `internal/api`）：
   - **Anthropic**：`tool_search_tool_*` 与 `*toolset*`（anthropic.go:739-741，现有忽略分支）；顶层 `mcp_servers`（`anthropicRequest` 没有这个字段，复查时补查）：给结构体加 `MCPServers json.RawMessage \`json:"mcp_servers,omitempty"\``，非空数组即置真。
   - **Gemini**：`geminiToolGroup`（gemini.go:304-317）只有 camelCase 字段，`normalizeVariants`（gemini.go:1823-1862）不转换 `tools`，于是官方 REST 也接受的 snake_case 写法（`function_declarations`、`google_search`、`code_execution`、`url_context` 等）与本服务不支持的工具（`fileSearch`、`computerUse` 等）都被丢掉，映射成 functions=0、mode=auto、无错误。做法：给 `geminiToolGroup` **加 `json.RawMessage` 字段**接住这些键——`function_declarations`、`google_search`、`google_search_retrieval`、`url_context`、`code_execution`、`google_maps`、`image_search`、`fileSearch`/`file_search`、`computerUse`/`computer_use`、`mcpServers`/`mcp_servers`、`enterpriseWebSearch`/`enterprise_web_search`、`retrieval`（都带 `omitempty`；该结构体不被重新序列化）。任何一个工具组里这些字段有非 `null` 的值（`function_declarations` 为空数组的照“空声明”不算）就置真。**不用自定义 `UnmarshalJSON`**：探针实测它会把解码出错时的内部错误文字从 `of type api.geminiToolGroup` 变成 `of type api.plain`、字段路径也变（这段文字经 `recordResponseError` 进访问日志与账本），违反关闭时逐字节相同；加 `RawMessage` 字段的写法实测错误文字不变，`internal/api` 全部测试照过。拼错、不在上表里的键仍认不出（11.R14）。
+    - **后来的变化**（NB3 工具修复的补充提交）：前 7 个 snake_case 键（`function_declarations`、`google_search`、`google_search_retrieval`、`url_context`、`code_execution`、`google_maps`、`image_search`）改为与 camelCase 照同一规则映射（`mapGeminiTools`），不再置 `Dropped`：SillyTavern 的 Google 源、one-api 的 Gemini 渠道发的联网与函数原先在这里悄悄丢掉。映射出的工具本身就让请求算“客户端声明过工具”，第 5 条照旧静默。只剩 `fileSearch` 起的本服务不支持的工具仍置 `Dropped`。函数声明与搜索选项仍按 `RawMessage` 收下、在映射时解码，camelCase 字段的类型不变，解码出错时的错误文字照旧。关闭金样与敏感性检查里“协议层丢掉的 Gemini 写法”一例相应改用 `file_search`（在 505ba73 里同样是认不出的键，金样逐字节不变）。
   - **OpenAI Chat**：`chatRequest`（openai.go:20 起）没有旧版 `functions`/`function_call` 字段，`functions:[…]`、`function_call:"none"` 映射成 functions=0、mode=auto。做法：加 `Functions json.RawMessage \`json:"functions,omitempty"\`` 与 `FunctionCall json.RawMessage \`json:"function_call,omitempty"\``，`functions` 为非空数组或 `function_call` 为非 `null` 的任何值（含 `"none"`）就置真。
   - **Responses、Interactions、OpenAI `tools[]` 里不认识的 `type`**：照原样报 400（responses.go:566、interaction_input.go:182、openai.go:916），到不了自动工具，不需要处理。
+  - **图片模型按目录去掉的工具**：生成服务按这次选中账户的目录行给图片模型（能力码 21、没有视频码 20）去掉接不了的工具时（image_tools.go，在 applyInitial 之前）同样置真，于是第 5 条照旧静默。图片模型本来就不会被自动加工具，置真只是让去掉工具的请求不落到带原因的第 4 条（否则提前开且命中词表时会多写一行“不是纯文本请求”）。
 - **空声明**：Gemini 的 `tools: [{"functionDeclarations": []}]`、`tools: [{}]`，OpenAI 的 `tools: []`、`functions: []` 等映射后什么都没有，视为没声明。
 - **`-online` 但模型不支持搜索**：`-online` 静默不加（model_alias.go:650），按第 5 条仍视为客户端已决定，不自动加读网页或代码执行。
 - **判断时机**：条件 1–8、10、11 是“这次尝试能不能自动打开”的总条件（`autoEligible`），第 9 条按工具逐个判断，得到“可开集合”。两者都在 `applyInitial` 里、**加任何自动工具之前、按客户端的请求**每次尝试算一次，存在这次 Generate 的观察器上（5.3）。之后每次发送重新武装时只重算“可开集合 − 这次发送已带的工具”与剩余重新生成次数，**不再对已加了自动工具的请求重判第 5 条**——否则提前开或兜底开过一种工具后第 5 条不再成立，“提前开了搜索、模型改调代码执行仍兜底”就做不到。换号、改用其他模型是新的尝试，按客户端的请求与新的 `entry.model` 重算。
@@ -643,7 +645,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 
 ### 5.8 上游因自动工具报错时的退路与停用
 
-客户端原来没有工具的请求，因为本服务加了工具而得到错误，对客户端是凭空多出来的失败；换号后的尝试如果又加上同样的工具，还会再失败一次，冷却与坏号还会波及这个账号上的其他请求。分三种情形处理（另有一种与之相关的停用：开启 `FIRST_EVENT_TIMEOUT` 时，带自动工具的发送首事件超时（提前打开的搜索可能让首事件变晚，11.R8），app 层调 `DisableAutoToolsAfterFirstEventTimeout` 先停用本请求的自动工具、写 L10（状态写“首事件超时”）、补 `auto_off`，换号后的尝试按 `off` 发送；这次发送没带自动工具时不停用，第 13 节合并后整体复查第 3 条），共同的前提是：**这次发送的请求带自动工具、本次还没交出任何内容**（已交出时照原规则，不改工具，5.6；以错误结束时 `resolve` 没有信号、会先放出扣住的思考，所以“思考之后流尾报错”算已交出，与 `off` 时思考先到的结果相同。工具不被接受的 400 通常在发送阶段就返回，不受影响）；续写还没发第二轮；上游没有先以 5.1 先排除的那类结束（明确拦截、输入被拦截、读不出的结束原因、`malformed_response`、判定表第 16a 行）收尾——明确拦截之后的流尾错误照 `off` 的原有分支处理，不走退路也不停用（第 8 节：明确拦截不重来；附录 A28）。只出现过读不出的结束原因、之后流尾报错时 `DecodeGenerateStream` 不放出待定的结束事件（Generate 看到的结束事件为空，`hintExcludedFinish` 排除不掉），普通解码另按解码器的 `pendingFinish` 记下（`longOutputRounds.unreadableTail`），同样不走退路（第 13 节合并后整体复查第 8 条）。
+客户端原来没有工具的请求，因为本服务加了工具而得到错误，对客户端是凭空多出来的失败；换号后的尝试如果又加上同样的工具，还会再失败一次，冷却与坏号还会波及这个账号上的其他请求。分三种情形处理（另有一种与之相关的停用：开启 `FIRST_EVENT_TIMEOUT` 时，带自动工具的发送首事件超时（提前打开的搜索可能让首事件变晚，11.R8），app 层调 `DisableAutoToolsAfterFirstEventTimeout` 先停用本请求的自动工具、写 L10（状态写“首事件超时”）、补 `auto_off`，换号后的尝试按 `off` 发送；这次发送没带自动工具时不停用，第 13 节合并后整体复查第 3 条），共同的前提是：**这次发送的请求带自动工具、本次还没交出任何内容**（已交出时照原规则，不改工具，5.6；以错误结束时 `resolve` 没有信号、会先放出扣住的思考，所以“思考之后流尾报错”算已交出，与 `off` 时思考先到的结果相同。工具不被接受的 400 通常在发送阶段就返回，不受影响）；续写还没发第二轮；上游没有先以 5.1 先排除的那类结束（明确拦截、输入被拦截、读不出的结束原因、`malformed_response`、判定表第 16a 行）收尾——明确拦截之后的流尾错误照 `off` 的原有分支处理，不走退路也不停用（第 8 节：明确拦截不重来；附录 A28）。只出现过读不出的结束原因、之后流尾报错时 `DecodeGenerateStream` 不放出待定的结束事件（Generate 看到的结束事件为空，`hintExcludedFinish` 排除不掉），普通解码与抗截断关闭的 `long-`（legacy）的第一轮另按解码器的 `pendingFinish` 记下（`longOutputRounds.unreadableTail`），同样不走退路（第 13 节合并后整体复查第 8 条）。
 
 **情形一：HTTP 400**（`*RPCError` 且 `StatusCode == 400`，发送阶段或解码出流尾 400），而且不是原生续写被拒（`prefillRejectedError`，prefill.go:116-128，那个照原规则改回补用户消息），也不是输入超限或 Build 停用的 400（附录 A26、A27，见下面“与工具无关、不处理的错误”）。
 
@@ -955,7 +957,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 - **N1**（第 0、5 条）`TestAutoToolsLongFirstRoundHeldStall`（app，off/fallback/early × 流式/非流式，`long-` 第一轮只给一段思考后停住，期望与 off 一样断点续写救回，客户端内容与 off 相同）、`TestAutoToolsHeldFirstRoundDeadline`（generateContext 单元：扣住期间空闲与总时长上限 × 自动工具/`full-`/工具约束）、`TestAutoToolsLongRegenerationHeldStall`（兜底重新生成之后的那次发送在任何事件之前停住：照原规则 504）。
 - **N2**（第 4 条）`TestAutoToolUpstreamDenied`（aistudio：第一次发送阶段 400、搜索额度 429、流尾 400、兜底之后的发送阶段 400，`ReserveRegeneration` 不准入时交出 `AutoToolRetryError`、L7 换号写法、`auto_off`、已停用）、`TestAutoToolsDeniedRetrySwitch`（app，`ACCOUNT_RPM_LIMIT=1`：换号后成功 200、不冷却、不写额度失败与账号切换、没有拒绝记忆；在 synctest 里核对换号前不退避，即耗时小于 `generateRetryBackoff(1)`；`retryableGenerateAccountError`、`egressCountsOther`）、`TestAutoToolsDeniedRetrySingleAccount`（app，号池只有一个账号、不固定账号，synctest：在原账号等每分钟窗口释放后不带工具再试、200、两次都在唯一的账号上、不冷却）、`TestAutoToolsDeniedRetryBoundAccount`（app，指定账号 `AccountID=alice`、号池里另有 bob，synctest，400 与搜索额度 429 各一例：在 alice 上等每分钟窗口释放后不带自动工具再试并成功、两次都在 alice 上、耗时 1 到 2 分钟、不冷却，进度写“原账号（指定账号）再试”，运行日志不写账号切换；合并后复查第三轮第 3 条，把分支条件改成指定账号直接以 400 结束的变异体会失败）。
 - **N3**（第 7、9 条）见 10.C4 的两个测试。
-- **N4**（第 8 条）`TestAutoToolUpstreamAfterUnreadable`（aistudio：普通请求只出现过读不出的结束原因、之后流尾 400 或搜索额度 429，流式与非流式，与 off 相同、只发 1 次；legacy `long-` 兜底之后的那次发送同样不走退路；对照：没有读不出的结束原因时照常走退路）。
+- **N4**（第 8 条）`TestAutoToolUpstreamAfterUnreadable`（aistudio：普通请求只出现过读不出的结束原因、之后流尾 400 或搜索额度 429，流式与非流式，与 off 相同、只发 1 次；legacy `long-` 兜底之后的那次发送同样不走退路，走普通解码的模型与能力码 91、按官网续写编码的模型各一；对照：没有读不出的结束原因时照常走退路）。
 - **N5**（第 1、2 条）见 10.C1（C1′、C3 的 program）、10.C5、10.L1、10.L2。
 - **N6**（第 6 条）见 10.D6。
 - **N7**（第 3 条）`TestAutoToolsFirstEventTimeoutDisable`（app，`FIRST_EVENT_TIMEOUT=2s`、第一次发送 3s 才返回：early 写 L10“首事件超时”、补 `auto_off`、换号后的尝试不带任何自动工具；fallback 与 off 不停用、不写 L10）。
@@ -1059,7 +1061,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 | A10 | `no_tools`/`google` 仍描述客户端请求，另加 11 个标志 | `off` 时标志不变；能区分“客户端开的”与“网关开的” |
 | A11 | 本请求真的自动打开了搜索（`auto_search`、`regen_search`）时不写 3.14.3 的“要求联网但没开工具”行（合并后整体复查第 6 条把原先的“自动工具负责搜索时不写”改成这个口径；提前打开了读网页或代码执行时请求已带工具、同样不写；管理页标签、诊断脚本 12-17 起与日志同一口径，见 4.6） | 原句的“截断后的重试会加工具说明”“-online 可开启”在此时不准确 |
 | A12 | 新增 `auto_used` 标志 | 量化提前开的误报，作为调词表的依据 |
-| A13 | 抗截断关闭的 `long-` 只兜底、不提前开 | legacy 计划遇 Google 工具不续写（legacy_long.go:93-95） |
+| A13 | 抗截断关闭的 `long-` 只兜底、不提前开 | legacy 的模拟续写计划遇 Google 工具不续写（legacy_long.go 的 `newLegacyLongPlan`；官网续写不受影响） |
 | A14 | 代码执行片段算信号并截住 | 没开代码执行时模型给出的代码片段本身就是“想用代码执行”，交出去只是一段没执行的代码 |
 | A15 | 结束说明只在工具类结束原因时取名 | 所有者口径“结束原因 10/工具类”；`other` 带说明的情形由原规则处理 |
 | A16 | 判断放在 `aistudio.Generate`，app 层只取快照 | 能按这次尝试的目录判断、不改 Retarget 与目标校验、不改变 app 层请求（3.3） |
@@ -1195,7 +1197,7 @@ A26–A31 为第 1c 段实现时新定（不是所有者拍板的内容），**�
 | 4 | 5.8 情形一、二的同账号重发不准入（`ACCOUNT_RPM_LIMIT` 已满、出口限速、冷却）时，400 直接回给客户端，能认出的搜索额度 429 让健康账号冷却到次日 | 照 `prefillFallback` 的先例：不准入时把上游错误包成 `*AutoToolRetryError` 交出，L7 写换号写法；app 层在额度冷却之前认出它（`autoToolRetry`）：换号（指定账号的请求在原账号）再试，不冷却、不计入额度失败与连续失败上限、不计入出口判定、不写“账号切换”，每请求最多一次；之后的尝试已停用自动工具、按 `off` 发送，对外与 `off` 一致或更好（5.8 第 3 步） | 10.N2 |
 | 6 | “要求联网但没开工具”的日志按“自动工具可能接手搜索”压掉，管理页标签与 `diag_truncation.sh` 却按 `auto_*`/`regen_*` 排除，三处口径不一 | 取复查建议之外的第三种做法，日志改成“本请求真的自动打开了搜索（`auto_search`、`regen_search`）才不写”：管理页标签与诊断脚本不变，日志留到这次 Generate 结束再决定，没打开就照 `off` 的原文写（4.6）。已知边界：第一次尝试结束时已写、换号后的尝试才兜底打开搜索的，已写的一行不撤回。**更正**（合并后复查第三轮第 2 条）：这里原写“三处统一”不准确，管理页标签与诊断脚本仍按任意 `auto_*`/`regen_*` 排除，只开了读网页或代码执行、只有 `auto_off` 的请求与日志有出入（12-17 已改为与日志同一口径，见本节末“所有者 12-17 的两处决定”） | 10.D6 |
 | 7、9 | 敏感链接检查借用提前开的链接正则：ASCII 括号、方括号、引号、花括号截断，`;` 分隔的参数被 `url.Query()` 丢掉，IPv6 字面量取不出；键名只认精确名单 | 敏感检查另用宽松提取式（ASCII 括号引号不截断），查询串、片段与路径段的 `;名=值` 手工按 `&`、`;` 拆开、键逐个解码（出错按敏感），键名小写并去掉 `- _ .` 后按集合、后缀（token、secret、signature、password 等）、前缀（X-Amz、X-Goog）比较（4.3）。比意见多做的三处（都往保守方向）：不带协议的 `www.` 链接、JSON 转义的 `\/`、片段里的 `#access_token=` 也查 | 10.C4、10.N3 |
-| 8 | 只出现过读不出的结束原因、之后流尾报错时，`DecodeGenerateStream` 不放出待定的结束事件，Generate 的 `finish` 为空，A28 的 `!hintExcludedFinish(finish)` 失效，`early` 会走 5.8 的退路重发 | 照复查建议的等价做法，不改 `DecodeGenerateStream` 的对外行为（放出待定结束事件会改变 `off` 的事件序列）：普通解码闭包在解码以错误结束时按解码器的 `pendingFinish && !finished` 记下 `longOutputRounds.unreadableTail`，`autoRetry` 另查 `unreadableTailSeen`；只在这次发送带自动工具时有读者，`off` 不变。legacy `long-` 遇 Google 工具不建续写计划，带自动工具的发送一定走普通解码，不需要另改 | 10.N4 |
+| 8 | 只出现过读不出的结束原因、之后流尾报错时，`DecodeGenerateStream` 不放出待定的结束事件，Generate 的 `finish` 为空，A28 的 `!hintExcludedFinish(finish)` 失效，`early` 会走 5.8 的退路重发 | 照复查建议的等价做法，不改 `DecodeGenerateStream` 的对外行为（放出待定结束事件会改变 `off` 的事件序列）：普通解码闭包在解码以错误结束时按解码器的 `pendingFinish && !finished` 记下 `longOutputRounds.unreadableTail`，`autoRetry` 另查 `unreadableTailSeen`；只在这次发送带自动工具时有读者，`off` 不变。抗截断关闭的 `long-`（legacy）遇 Google 工具只是不建模拟续写计划、走普通解码；能力码 91 的模型照样建官网续写计划（它不看 Google 工具），兜底打开工具后的那次发送由 `decodeLegacyLongRounds` 解码，第一轮同样记 `unreadableTail`；不带前缀、照官网分段的请求（protocol.md“不带前缀的官网分段”）走同一处解码，每一段都记：客户端还没收到任何内容时第二段起的错误也交回 Generate，会走到 5.8 的判断。**更正**：这里原写“带自动工具的发送一定走普通解码，不需要另改”，只对模拟续写成立；补上之前，能力码 91 的模型上这样的发送仍会去掉工具重发一次 | 10.N4 |
 | 10 | `AUTO_BUILTIN_TOOLS=false`（以及 `0`、`no`、`disabled` 等）是无效值、按默认 `early` 启动，关闭开关写错反而打开（fail-open） | `NormalizeAutoBuiltinTools` 把 `false`、`0`、`no`、`off`、`disable`、`disabled`、`none`（不分大小写）换成 `off`，`true`、`1`、`yes`、`on`、`enable`、`enabled` 换成 `early`；其他无效值仍按默认 `early` 启动并在管理页提示；报错文字写明开关式写法（2.1），README 两份、`.env.example`、管理页帮助文字、docs/protocol.md 同步 | 10.A1 |
 
 文档同步：README 两份（配置表一行、扣住思考的举例、敏感链接、“代价”里的不准入换号与首事件超时、故障排除里 `long-` 第一轮的说法）、`.env.example`、管理页帮助文字（`web/src/i18n.ts`）、docs/logging.md（L7 换号写法、L10 首事件超时、生成服务的换号再试一行、“要求联网但没开工具”的口径、`long-` 第一轮扣住期间到期）、docs/development.md、docs/protocol.md。`internal/app/testdata` 的金样没有改动。

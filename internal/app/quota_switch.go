@@ -224,8 +224,12 @@ func egressOtherOutcome(requestCtx context.Context, generated, coolingDown, bare
 
 // egressCountsOther 判断失败是否计入出口的“其他失败”（5xx、首事件超时、带指标的每日或分钟限额、403、404 等）：
 // 输入超限、参数错误、上游 400（内容、安全审核类）、官网停用 Build 通道的生成（PROXY_GENERATION_DISABLED）、请求取消、
-// 本地 Worker 替换、工具约束违约（上游正常返回了回复，只是没照工具要求做）与上游拒绝了本服务自动加的工具（aistudio.AutoToolRetryError）与出口无关，不计
+// 本地 Worker 替换、工具约束违约（上游正常返回了回复，只是没照工具要求做）、上游拒绝了本服务自动加的工具（aistudio.AutoToolRetryError）与拦截救援
+// 阶梯的拦截换号（aistudio.BlockedSwitchError，上游正常返回了回复；full- 本来已因“已有上游输出”不计，这里是兜底）与出口无关，不计
 func egressCountsOther(err error) bool {
+	if aistudio.BlockedSwitch(err) {
+		return false
+	}
 	if err == nil || inputTokenLimitError(err) || errors.Is(err, aistudio.ErrInvalidArgument) ||
 		aistudio.BuildGenerationDisabledFailure(err) ||
 		errors.Is(err, context.Canceled) || errors.Is(err, errAccountWorkerReplaced) {

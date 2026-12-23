@@ -80,10 +80,11 @@ const rollupColumns = `
 const requestFields = `id, time, protocol, path, model, account, channel, status, state,
  duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls,
  error, attempts, served_model, downgrade, reply_hash, duplicate, pool,
- finish_reason, rounds, recovery, tail, stream, delivered, out_bytes, req_flags, interrupts`
+ finish_reason, rounds, recovery, tail, stream, delivered, out_bytes, req_flags, interrupts, tail_kind`
 
-// truncationColumns 是抗截断观测的 9 列（见 docs/anti-truncation.md 3.17）：建表语句与旧账本迁移（见 migrate）都按这个顺序追加在 pool 之后。
-// stream、delivered 默认 -1（加列之前写入的旧记录为“未知”），rounds 默认 1（没有续写），其余默认空串或 0
+// truncationColumns 是抗截断观测的 10 列（见 docs/anti-truncation.md 3.17）：建表语句与旧账本迁移（见 migrate）都按这个顺序追加在 pool 之后。
+// stream、delivered 默认 -1（加列之前写入的旧记录为“未知”），rounds 默认 1（没有续写），其余默认空串或 0。tail_kind 是后加的一列（新口径的
+// 结尾形态），SQLite 加带常量默认值的列不重写表；旧版本程序的 INSERT 写明了列名，回滚之后照常写入，这一列取默认的空串
 var truncationColumns = []struct{ name, definition string }{
 	{"finish_reason", "TEXT NOT NULL DEFAULT ''"},
 	{"rounds", "INTEGER NOT NULL DEFAULT 1"},
@@ -94,9 +95,10 @@ var truncationColumns = []struct{ name, definition string }{
 	{"out_bytes", "INTEGER NOT NULL DEFAULT 0"},
 	{"req_flags", "TEXT NOT NULL DEFAULT ''"},
 	{"interrupts", "TEXT NOT NULL DEFAULT ''"},
+	{"tail_kind", "TEXT NOT NULL DEFAULT ''"},
 }
 
-// truncationColumnsDDL 是建表语句里这 9 列的定义（逗号开头）
+// truncationColumnsDDL 是建表语句里这 10 列的定义（逗号开头）
 func truncationColumnsDDL() string {
 	var ddl strings.Builder
 	for _, column := range truncationColumns {
@@ -125,7 +127,7 @@ CREATE INDEX IF NOT EXISTS extra_served_time ON extra_served(time);`
 // 本地相对上游新增 served_model（上游标明的实际模型）、downgrade（降级判定结论）、reply_hash（回复正文指纹）
 // 与 duplicate（窗口内出现过相同回复），用于统计降级拦截率与重复回复率；指纹只用于比对，不保存回复内容。
 // pool 为请求的号池（经 /ultra 进入的请求为 ultra，经 /pro 进入的为 pro，其余为空），旧账本打开时由 migrate 补上（见 migrate）；
-// 之后是抗截断观测的 9 列（见 truncationColumns），同样由 migrate 给旧账本补上
+// 之后是抗截断观测的 10 列（见 truncationColumns），同样由 migrate 给旧账本补上
 var schema = `
 CREATE TABLE IF NOT EXISTS requests (
  id TEXT PRIMARY KEY, time INTEGER NOT NULL, protocol TEXT NOT NULL, path TEXT NOT NULL,
@@ -178,9 +180,9 @@ type Row struct {
 	// Extra 为最后一次尝试的租约借自补充池（由补充池服务）：为真时另写一行附表 extra_served，requests 表的列不变
 	Extra bool
 	// 以下为抗截断观测（见 docs/anti-truncation.md 3.17）：FinishReason 为最终的内部结束原因；Rounds 为合并进这条回复的上游生成轮数
-	// （小于 1 时按 1 写）；Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态（不存内容）；Stream 为客户端要求流式、
-	// Delivered 为已向客户端交出过正文、思考或调用（nil 为未知，写 -1：不是生成请求）；OutBytes 为已交给客户端的可见正文字节数；
-	// ReqFlags 为请求形态标志；Interrupts 为中断记录
+	// （小于 1 时按 1 写）；Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态（v1 口径，不存内容）；Stream 为客户端要求
+	// 流式、Delivered 为已向客户端交出过正文、思考或调用（nil 为未知，写 -1：不是生成请求）；OutBytes 为已交给客户端的可见正文字节数；
+	// ReqFlags 为请求形态标志；Interrupts 为中断记录；TailKind 为新口径的结尾形态（只有类别）
 	FinishReason string
 	Rounds       int
 	Recovery     string
@@ -190,6 +192,7 @@ type Row struct {
 	OutBytes     int64
 	ReqFlags     string
 	Interrupts   string
+	TailKind     string
 }
 
 // knownFlag 把可能未知的布尔值换成账本里的整数：nil 为 -1（未知），否则为 1 或 0
@@ -533,13 +536,13 @@ func (store *Store) write(batch []write) (err error) {
 					return err
 				}
 			}
-			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (`+requestFields+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			result, err := tx.Exec(`INSERT OR IGNORE INTO requests (`+requestFields+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				row.ID, row.Time.UnixMilli(), row.Protocol, row.Path, row.Model, row.Account, row.Channel, row.Status, row.State,
 				row.Duration.Milliseconds(), row.FirstEvent.Milliseconds(), row.Queue.Milliseconds(),
 				row.InputTokens, row.ReasoningTokens, row.ReplyTokens, row.TotalTokens, row.ToolCalls, row.Error, string(encoded),
 				row.ServedModel, row.Downgrade, row.ReplyHash, duplicate, row.Pool,
 				row.FinishReason, max(row.Rounds, 1), row.Recovery, row.Tail, knownFlag(row.Stream), knownFlag(row.Delivered),
-				row.OutBytes, row.ReqFlags, row.Interrupts)
+				row.OutBytes, row.ReqFlags, row.Interrupts, row.TailKind)
 			if err != nil {
 				return err
 			}

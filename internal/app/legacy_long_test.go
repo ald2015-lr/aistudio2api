@@ -30,7 +30,7 @@ func legacyAppOptions() *aistudio.AntiTruncationOptions {
 func runLegacyChannelRequest(t *testing.T, service *trackedService, recorder *channelRecorder, id string) []string {
 	t.Helper()
 	request := aistudio.GenerateRequest{
-		ID: id, Model: streamTestModel, LongOutput: true, LongOutputDefaultTokens: 300, AntiTruncation: legacyAppOptions(),
+		ID: id, Model: streamTestModel, LongOutput: true, LongOutputDefaultTokens: 356, AntiTruncation: legacyAppOptions(),
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
 	}
 	before := len(recorder.called())
@@ -71,7 +71,7 @@ func TestLegacyLongOutputRuntimeRounds(t *testing.T) {
 		// 首事件前期限与首事件后空闲期限 300ms，总时长上限 800ms：整段正好 900ms（第二轮等窗口 700ms、上游 200ms）
 		gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 800*time.Millisecond)
 		request := deadlineRequest("req-long-runtime")
-		request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 300, legacyAppOptions()
+		request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 356, legacyAppOptions()
 		result := runDeadlineRequest(t, service, states, request, gc)
 		if result.err != nil || result.state != "completed" {
 			t.Fatalf("err=%v state=%s，期望两轮完整结束", result.err, result.state)
@@ -104,8 +104,8 @@ func TestLegacyLongOutputRuntimeRounds(t *testing.T) {
 		}
 		// 后续轮次的准备 WAA proof、等响应头只算上游有进展，不再逐阶段写（第一轮照常各写一行）
 		for _, line := range []string{
-			"自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=max_tokens | 本轮输入=20 | 本轮输出=100 | 累计输出=100 | 总上限=300 | 下一步=第 2 轮（补用户消息）",
-			"自动续写 | 第 2 轮结束 | 方式=模拟续写 | 本轮结束原因=stop | 本轮输入=150 | 本轮输出=30 | 累计输出=130 | 总上限=300 | 下一步=结束（上游结束）",
+			"自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=max_tokens | 本轮输入=20 | 本轮输出=100 | 累计输出=100 | 总上限=356 | 下一步=第 2 轮（补用户消息）",
+			"自动续写 | 第 2 轮结束 | 方式=模拟续写 | 本轮结束原因=stop | 本轮输入=150 | 本轮输出=30 | 累计输出=130 | 总上限=356 | 下一步=结束（上游结束）",
 			"收到上游首个事件", "WAA proof 完成", "上游已返回响应头",
 		} {
 			if count := progressCount(service, line); count != 1 {
@@ -137,7 +137,7 @@ func TestLegacyLongOutputRuntimeRoundFailure(t *testing.T) {
 	states := watchRequestStates(t, service)
 	gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request := deadlineRequest("req-long-failure")
-	request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 300, legacyAppOptions()
+	request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 356, legacyAppOptions()
 	result := runDeadlineRequest(t, service, states, request, gc)
 	if result.err != nil || result.errEvents != 0 || result.state != "completed" {
 		t.Fatalf("err=%v 错误事件=%d state=%s，期望按 max_tokens 正常结束", result.err, result.errEvents, result.state)
@@ -202,7 +202,7 @@ func TestLegacyLongOutputRuntimeRoundClientError(t *testing.T) {
 			states := watchRequestStates(t, service)
 			gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 			request := deadlineRequest("req-long-client-error")
-			request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 300, legacyAppOptions()
+			request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 356, legacyAppOptions()
 			result := runDeadlineRequest(t, service, states, request, gc)
 			if result.err != nil || result.errEvents != 0 || result.state != "completed" {
 				t.Fatalf("err=%v 错误事件=%d state=%s，期望按 max_tokens 正常结束", result.err, result.errEvents, result.state)
@@ -238,16 +238,14 @@ func TestLegacyLongOutputRuntimeRoundClientError(t *testing.T) {
 	}
 }
 
-// TestLegacyLongOutputRuntimeSkipped 为第 2 步之前（27251b9 的 long_output_test.go）的 TestLongOutputRuntimeSkipped 原样搬来、按抗截断关闭的 long- 请求跑：long- 请求按模型目录不续写时（客户端给出的上限不超过单轮上限）写一行原因，一个请求最多一次
+// TestLegacyLongOutputRuntimeSkipped 为第 2 步之前（27251b9 的 long_output_test.go）的 TestLongOutputRuntimeSkipped 原样搬来、按抗截断关闭的 long- 请求跑：long- 请求按模型目录不续写时（总上限不超过单轮上限）写一行原因，一个请求最多一次
 func TestLegacyLongOutputRuntimeSkipped(t *testing.T) {
 	upstream := &longRuntimeUpstream{streams: []string{longFrames("一轮就够。", 2, [3]int64{20, 80, 100})}}
 	service, _ := longRuntimeService(t, upstream, 0)
 	states := watchRequestStates(t, service)
 	gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request := deadlineRequest("req-long-skipped")
-	limit := int64(80)
-	request.Config.MaxOutputTokens = &limit
-	request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 300, legacyAppOptions()
+	request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 80, legacyAppOptions()
 	result := runDeadlineRequest(t, service, states, request, gc)
 	if result.err != nil || result.state != "completed" || len(upstream.accounts()) != 1 {
 		t.Fatalf("err=%v state=%s 调用=%v", result.err, result.state, upstream.accounts())
@@ -301,7 +299,7 @@ func TestLegacyLongOutputRuntimeRoundDeadlines(t *testing.T) {
 				states := watchRequestStates(t, service)
 				gc := newGenerateContext(service.lifecycle, time.Now(), test.idle, test.total)
 				request := deadlineRequest("req-long-deadline")
-				request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 300, legacyAppOptions()
+				request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 356, legacyAppOptions()
 				result := runDeadlineRequest(t, service, states, request, gc)
 				if result.err != nil || result.errEvents != 0 || result.state != "completed" {
 					t.Fatalf("err=%v 错误事件=%d state=%s，期望第二轮被结束后按 max_tokens 正常完成: %v",
@@ -451,7 +449,7 @@ func TestLegacyLongOutputNotUsedAsBuildProbe(t *testing.T) {
 	*now = now.Add(buildPauseInterval + time.Minute + buildProbeRelax)
 	upstream.recovered.Store(true)
 	request := aistudio.GenerateRequest{
-		ID: "req-long-probe", Model: buildOffShared, LongOutput: true, LongOutputDefaultTokens: 300, AntiTruncation: legacyAppOptions(),
+		ID: "req-long-probe", Model: buildOffShared, LongOutput: true, LongOutputDefaultTokens: 356, AntiTruncation: legacyAppOptions(),
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
 	}
 	requestCtx, requestCancel := context.WithTimeout(service.lifecycle, 20*time.Second)

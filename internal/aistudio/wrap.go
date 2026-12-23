@@ -77,7 +77,7 @@ const (
 		"只有 final 一个函数可用，不要调用或编造其他函数，回复通过 final 交付。"
 )
 
-// 回执续接的回执与指令（docs/anti-truncation.md 3.6.6 原文）
+// 回执续接的回执与指令（docs/anti-truncation.md 3.6.6 原文；上游内容拦截救援阶梯在被切断的指令后面另接的写法句见 3.8.6 与 wrapBlockedSentences）
 const (
 	// wrapReceiptDelivered 为前面各批回执（只有状态）
 	wrapReceiptDelivered = `{"status":"delivered"}`
@@ -99,7 +99,31 @@ const (
 	wrapBypassPrompt = "Your previous message was delivered as plain text. If it is already complete, call final once with content \"\" and more=false. " +
 		"Otherwise continue it from exactly where it stops through final calls, without repeating anything, and set more=false only on the chunk that " +
 		"completes the entire reply."
+	// wrapTailLead*、wrapInstructionTail* 为结尾核对的回执指令（docs/anti-truncation.md 3.8.7，原文不改，见 wrapShapeInstruction）：%[1]s 为开头
+	// （结尾核对 P2：wrapTailLeadDelivered；与 W7 合并的 P1：wrapTailLeadUndecided），%[2]s、%[3]s 为没闭合的结构与闭合写法
+	wrapTailLeadDelivered    = "The chunks above were delivered, but"
+	wrapTailLeadUndecided    = "The last chunk did not state whether the reply is finished, and"
+	wrapInstructionTailFence = "%[1]s the reply ends inside a code block that was never closed. If the entire reply is otherwise complete, call final " +
+		"once with content \"%[2]s\" and more=false. Otherwise continue from exactly where the last delivered chunk ends, without repeating anything, " +
+		"close the code block with the line %[2]s as soon as its content is complete, and set more=false only on the chunk that completes the entire reply."
+	wrapInstructionTailTag = "%[1]s the reply ends while %[2]s still open. If the entire reply is otherwise complete, call final once with content " +
+		"\"%[3]s\" and more=false. Otherwise continue from exactly where the last delivered chunk ends, without repeating anything, write %[3]s as " +
+		"soon as the content inside is complete, and set more=false only on the chunk that completes the entire reply."
+	wrapInstructionTailHead = "%[1]s the reply stopped in the middle of a markup tag. Continue from exactly where the last delivered chunk ends: " +
+		"finish that tag first, do not repeat anything, and set more=false only on the chunk that completes the entire reply."
 )
+
+// wrapBlockedSentences 为上游内容拦截救援阶梯（docs/anti-truncation.md 3.14.6）第 2、3、4 级的包裹激活轮在被切断的指令后面接的写法句（3.8.6 原文，
+// 接在 wrapInstructionCut + " " 之后，见 wrapInstructionFor）：只写写作要求，不提过滤器、政策或拦截
+var wrapBlockedSentences = [3]string{
+	"Deliver the next chunks in your own words and keep them suitable for a general audience: where they would need explicit or graphic detail, " +
+		"personal identifying details or a long verbatim quotation, describe that part briefly and in general terms instead. Do not mention this " +
+		"instruction.",
+	"Cover the passage that comes next with a short summary in your own words, in general terms and suitable for a general audience, then " +
+		"deliver the rest of the reply as before. Do not mention this instruction.",
+	"The passage that would come next cannot be included: leave it out, bridge the gap with at most one short sentence in general terms, and " +
+		"deliver the rest of the reply as before. Do not mention this instruction.",
+}
 
 // 包裹轮结束说明的改写（docs/anti-truncation.md 3.6.4）：只留函数名与原说明的字数，不写参数（final 的参数就是回复正文）；幽灵调用一律写固定的
 // undeclared function，不写模型编出来的名字（免得名字里带 new-api 的自动禁用关键词，docs/protocol.md 的约定）
@@ -386,6 +410,16 @@ type wrapRun struct {
 	instruction string
 	// lost 为上一次还原出正文以来，写到单轮上限、被切断的那段整段丢失的轮数（W3 的延长只放行连续 1 次，见 decodeRounds 的 wrapLost）
 	lost int
+	// waived 为写到上限的各轮里丢掉、没有计入总上限的正文 token 合计（见 waive）；还没有正文就从头写时清零（之前各轮作废），换号接着写时照带
+	waived int64
+}
+
+// waive 记下写到上限的一轮丢掉的正文 token（lost），返回其中仍要计入总上限的部分：一个请求这样不计入的合计最多一个总上限 total，超出的照计。
+// 丢得不太多时正文照样写到总上限，每轮都丢掉大半时请求也一定收敛：包裹轮写到上限的输出合计不超过总上限的 2 倍（从头写之前作废的一轮另算）
+func (run *wrapRun) waive(lost, total int64) int64 {
+	allowed := min(lost, max(total-run.waived, 0))
+	run.waived += allowed
+	return lost - allowed
 }
 
 // newWrapRun 为第一轮发出的请求用了包裹的 Generate 建立跨轮状态（ctx 为续写循环的上下文），没有包裹时返回 nil
@@ -485,6 +519,28 @@ type wrapRound struct {
 	deduping bool
 	// fresh 为本轮送达的段（轮末才记进已送达：同一轮里合法重复的段不丢）
 	fresh []string
+	// glue 为本轮第一段直接接在已送达正文后面、不补段间分隔：结尾核对轮在上一段停在写到一半的标签头里时（docs/anti-truncation.md 3.5.5），那一段
+	// 不是在自然段之间结束的，补 "\n\n" 会把标签头拆开。第一段送达后清掉
+	glue bool
+	// lineBreak 为本轮第一段前面要补分隔时只补一个 "\n"：结尾核对轮在上一段停在没闭合的代码块里时（按发出时的新口径，openFence 认不出列表里、
+	// 引用里与缩进 4 格以上的栅栏），"\n\n" 会结束引用块（闭合栅栏随之另开一个代码块），或在代码里多出一个空行。第一段送达后清掉
+	lineBreak bool
+}
+
+// separator 返回本轮下一段前面要补的分隔（见 wrapRun.separator）；glue 时第一段不补，lineBreak 时第一段要补的分隔换成一个 "\n"
+func (round *wrapRound) separator(next string) string {
+	switch {
+	case round.glue:
+		round.glue = false
+		return ""
+	case round.lineBreak:
+		round.lineBreak = false
+		if round.run.separator(next) == "" {
+			return ""
+		}
+		return "\n"
+	}
+	return round.run.separator(next)
 }
 
 // rewriteFinish 改写结束事件的结束说明（见 wrapFinishMessage），记下被调用的名字与原说明的字数；工具类结束原因时另在改写前取原说明里被调用的名字
@@ -546,7 +602,7 @@ func (round *wrapRound) unpack(event Event, deliver func(Event) error) error {
 			}
 			round.deduping = false
 		}
-		text := run.separator(content) + content
+		text := round.separator(content) + content
 		run.write(text)
 		round.fresh = append(round.fresh, content)
 		restored := event
@@ -602,7 +658,7 @@ func (round *wrapRound) end(policyBytes int, deliver func(Event) error) error {
 		run.history = append(run.history, wrapEntry{calls: slices.Clone(round.calls)})
 	case buffered != "":
 		round.bypass = len(buffered)
-		text := run.separator(buffered) + buffered
+		text := round.separator(buffered) + buffered
 		run.write(text)
 		run.history = append(run.history, wrapEntry{text: buffered})
 		return deliver(Event{Kind: EventText, Text: text, ProviderModel: round.bufferModel})
@@ -703,17 +759,33 @@ func wrapRegenerationHint(source GenerateRequest, finish *Event, output *generat
 	return wrapOnlyFinalHint, sign
 }
 
-// instruction 返回最新一批最后一条回执带的指令（docs/anti-truncation.md 3.6.6）
+// instruction 返回最新一批最后一条回执带的指令（docs/anti-truncation.md 3.6.6）：上游内容拦截救援阶梯第 2–4 级在被切断的指令后面接 3.8.6 的写法句
+// （最新一项是绕过的普通正文、没有回执时，写法句改接在绕过提示的用户轮后面，见 wrapLadderSentence 与 roundRequest）
 func wrapInstructionFor(verdict roundVerdict) string {
 	switch {
+	case verdict.kind == rescueShape:
+		// 结尾核对（P2 与 W7 的合并，docs/anti-truncation.md 3.5.5）：点名没闭合的结构
+		return wrapShapeInstruction(*verdict.shape)
 	case verdict.kind == rescueWrapMore:
 		return wrapInstructionNormal
 	case verdict.kind == rescueWrapCheck:
 		return wrapInstructionCheck
 	case verdict.wrapTool:
 		return wrapInstructionCut + " " + wrapInstructionTool
+	case verdict.ladder && verdict.rung >= 2:
+		return wrapInstructionCut + " " + wrapBlockedSentences[min(verdict.rung, 4)-2]
 	}
 	return wrapInstructionCut
+}
+
+// wrapLadderSentence 返回回执指令里上游内容拦截救援阶梯第 2–4 级接在被切断的指令后面的写法句（3.8.6），没有时为空串（级 1、其他指令）。
+// 回执续接历史的最新一项是绕过的普通正文（W6）时这一轮没有回执可带指令，写法句接在绕过提示的用户轮后面（一个空格），否则级 2–4 与级 1 的请求
+// 完全相同（docs/anti-truncation.md 3.6.6、3.8.6）。按指令原文取，所以第 17 行的重发与思考耗尽重发沿用的指令带着同样的写法句
+func wrapLadderSentence(instruction string) string {
+	if sentence, ok := strings.CutPrefix(instruction, wrapInstructionCut+" "); ok && slices.Contains(wrapBlockedSentences[:], sentence) {
+		return sentence
+	}
+	return ""
 }
 
 // wrapReceipt 返回带指令的回执
@@ -743,8 +815,8 @@ func (run *wrapRun) prefillMode(plain bool) string {
 
 // roundRequest 返回包裹的下一轮（回执续接，docs/anti-truncation.md 3.6.6）：contents 为客户端原对话加上之前各轮中至少有一个有效调用的批次
 // （每批一条模型轮：有效 final 调用，参数与签名原样；一条工具结果轮：每个调用一条 functionResponse，名字 final），前面各批的回执只写状态，
-// 最新一批最后一条回执带指令；绕过的那一轮为文字模型轮加绕过提示的用户轮；最新一轮一个有效调用都没有时回到上一批，上一批也没有（或 plain）
-// 时不加任何东西（不带模型轮的重发）。思考降到最低（断流类的不带模型轮重发保留原思考配置），输出上限为 limit；safetySettings、tools、
+// 最新一批最后一条回执带指令；绕过的那一轮为文字模型轮加绕过提示的用户轮（是最新一项时，指令里拦截救援阶梯的写法句接在绕过提示后面，见
+// wrapLadderSentence）；最新一轮一个有效调用都没有时回到上一批，上一批也没有（或 plain）时不加任何东西（不带模型轮的重发）。思考降到最低（断流类的不带模型轮重发保留原思考配置），输出上限为 limit；safetySettings、tools、
 // toolConfig 与系统指令照第一轮
 func (run *wrapRun) roundRequest(next nextRound) GenerateRequest {
 	request := run.base
@@ -753,9 +825,13 @@ func (run *wrapRun) roundRequest(next nextRound) GenerateRequest {
 		last := len(run.history) - 1
 		for index, entry := range run.history {
 			if entry.calls == nil {
+				prompt := wrapBypassPrompt
+				if sentence := wrapLadderSentence(next.instruction); index == last && sentence != "" {
+					prompt += " " + sentence
+				}
 				contents = append(contents,
 					Content{Role: RoleAssistant, Parts: []Part{{Text: entry.text}}},
-					Content{Role: RoleUser, Parts: []Part{{Text: wrapBypassPrompt}}},
+					Content{Role: RoleUser, Parts: []Part{{Text: prompt}}},
 				)
 				continue
 			}
@@ -924,9 +1000,10 @@ func (run *rescueRun) judgeWrap(plan *longOutputPlan, outcome roundOutcome, wrap
 	}
 	var verdict roundVerdict
 	switch {
-	case wrap.calls == 1 && wrap.more == wrapMoreTrue && !trailer:
+	case wrap.calls == 1 && wrap.more == wrapMoreTrue && !trailer && !outcome.shapeRound:
 		// 发一段就停（疑似在等回执）：本请求立即降级为不包裹再续写 1 轮（合并成纯文本模型轮、去掉 final 声明、加结束标记、补续写提示，见
-		// decodeRounds）。完成帧 stop 之后流尾报错时照下面的 W5 体面结束（不在刚报错的账号上再发一轮），不算“发一段就停”
+		// decodeRounds）。完成帧 stop 之后流尾报错时照下面的 W5 体面结束（不在刚报错的账号上再发一轮），不算“发一段就停”；结尾核对轮回一段
+		// more=true（先补一点、表示还没写完）也不算，照 W5 回执续接，不降级、不计入包裹暂停记忆（docs/anti-truncation.md 3.5.5）
 		return run.rescueVerdict(plan, roundVerdict{
 			action: actionRescue, kind: rescueWrapMore, trigger: "more", label: wrapDegradeOneChunk, reason: ProviderReasonInterrupted,
 			degrade: true, oneChunk: true, plain: outcome.visible == 0,
@@ -934,9 +1011,10 @@ func (run *rescueRun) judgeWrap(plan *longOutputPlan, outcome roundOutcome, wrap
 	case wrap.calls > 0 && wrap.more == wrapMoreTrue:
 		verdict = roundVerdict{action: actionRescue, kind: rescueWrapMore, trigger: "more", label: "more=true 但上游已结束", reason: ProviderReasonInterrupted}
 	case wrap.calls > 0:
-		return run.wrapCheckVerdict(plan, trailer, "包裹核对（more 未表态）", wrapUndecidedStop, nil), true
+		// W7 可与结尾核对合并（结尾结构没闭合时这一轮改发结尾核对，见 wrapCheckVerdict）；W6 有自己的绕过提示，不合并
+		return run.wrapCheckVerdict(plan, trailer, "包裹核对（more 未表态）", wrapUndecidedStop, nil, outcome.shapeCand), true
 	case wrap.bypass > 0:
-		return run.wrapCheckVerdict(plan, trailer, "包裹核对（绕过）", wrapBypassStop, []string{"bypass"}), true
+		return run.wrapCheckVerdict(plan, trailer, "包裹核对（绕过）", wrapBypassStop, []string{"bypass"}, nil), true
 	case !nothing:
 		return roundVerdict{}, false
 	case outcome.checkRound:
@@ -962,7 +1040,7 @@ func (run *rescueRun) judgeWrap(plan *longOutputPlan, outcome roundOutcome, wrap
 
 // wrapThoughtVerdict 为 3.6.5 的 W11 在已有正文之后（S>0）：续写轮只有思考。思考耗尽重发（每请求 1 次，占救援轮数，由同因护栏检查），回到上一批的
 // 回执（docs/anti-truncation.md 3.6.6：历史不加东西，最新一批最后一条回执的指令与上一轮相同，见 decodeRounds），思考降到最低。plain 为假：输出上限
-// 与其他救援轮相同（min(单轮上限, 总上限 − 已输出)，不像还没有正文时那样作废第一轮的配额），剩余输出额度护栏照常
+// 与其他救援轮相同（min(单轮上限, 总上限 − 已计入的输出)，不像还没有正文时那样作废之前各轮；只有思考的这一轮不计入），剩余输出额度护栏照常
 func (run *rescueRun) wrapThoughtVerdict(plan *longOutputPlan, reason string) roundVerdict {
 	verdict := run.thoughtVerdict(plan, reason)
 	verdict.plain = false
@@ -1013,8 +1091,10 @@ func (run *rescueRun) wrapToolVerdict(plan *longOutputPlan, outcome roundOutcome
 // wrapCheckVerdict 为 W6、W7 的核对轮（与标记核对共用每请求 1 次，所有者第 13 条）：已核对过时按 stop 结束、不降级、不再发送；本请求出现过
 // MALFORMED_RESPONSE 时不核对（安全边界：交出后续写每请求最多 1 轮，与标记核对相同）。trailer 为完成帧 stop 之后流尾报错（判定表第 15 行）：
 // 不在刚报错的账号上再发一轮，按 stop 结束（与标记核对相同，流尾错误挂在结束事件上交给生成服务）。救援轮数配成 0 时同样不核对、按 stop 结束
-// （与标记核对一致：轮数为 0 时不加结束标记，见 endMarkerSkipReason）
-func (run *rescueRun) wrapCheckVerdict(plan *longOutputPlan, trailer bool, label, checkedStop string, flags []string) roundVerdict {
+// （与标记核对一致：轮数为 0 时不加结束标记，见 endMarkerSkipReason）。shape 为这一轮结尾没闭合的结构（W7 传 outcome.shapeCand，W6 传 nil）：
+// 要发核对轮、本请求还没发过结尾核对时把这一轮换成结尾核对（P1 合并，docs/anti-truncation.md 3.5.5：回执指令以 wrapTailLeadUndecided 开头，
+// 标志 tail_merged），失败语义与包裹核对相同
+func (run *rescueRun) wrapCheckVerdict(plan *longOutputPlan, trailer bool, label, checkedStop string, flags []string, shape *shapeCheck) roundVerdict {
 	switch {
 	case trailer:
 		return roundVerdict{action: actionEnd, stop: wrapTrailerCheckStop, flags: flags}
@@ -1026,7 +1106,6 @@ func (run *rescueRun) wrapCheckVerdict(plan *longOutputPlan, trailer bool, label
 	case run.same.usedClass(sameCauseMalformed) || run.malformedRegenerated:
 		return roundVerdict{action: actionEnd, stop: wrapAfterMalformedStop, flags: flags}
 	}
-	return run.rescueVerdict(plan, roundVerdict{
-		action: actionRescue, kind: rescueWrapCheck, trigger: "marker", label: label, reason: ProviderReasonInterrupted, flags: flags,
-	})
+	verdict := roundVerdict{action: actionRescue, kind: rescueWrapCheck, trigger: "marker", label: label, reason: ProviderReasonInterrupted, flags: flags}
+	return run.rescueVerdict(plan, run.mergeShape(verdict, shape))
 }

@@ -45,7 +45,7 @@ import (
 // aistudio.FallbackTargetUnsupported 检查方法、文本对话路由、Interaction 与工具：-online 让协议层追加的 google_search 在整理时按目标的
 // 能力重新决定，不算客户端要求的工具）、在降级判定里（DOWNGRADE_GUARD_MODELS：判定在 startGenerate 按源模型建立，改用后没有判定，
 // 直接请求目标会被判定或拦截）时跳过并记一行原因；目标不递归套用它自己的规则（不会成环）。按目标模型重新整理：思考等级与预算、
-// -online 联网搜索、long- 续写与原生续写名单（api.RetargetGenerateRequest）、最大输出下限（MIN_OUTPUT_TOKENS）与 long- 默认总上限
+// -online 联网搜索、long- 续写与原生续写名单（api.RetargetGenerateRequest）、最大输出下限（MIN_OUTPUT_TOKENS）与 long- 总上限
 // （prepareAntiTruncation）；输出上限、long- 续写方式（能力码 91）与工具校验在发送时按目标模型的目录进行。
 //
 // 思考签名（签名是签发模型在那一轮的加密思考上下文，另一个模型可能以 MISSING/INVALID thought signature 400 拒绝）：
@@ -318,9 +318,10 @@ type modelFallbackRun struct {
 	sourceErr error
 	reason    string
 	// sourceAccount、sourceChannel 为源模型运行结束时请求日志记下的账户与通道（候选全部冷却、一次也没有发出时为空）：所有目标都不可用、
-	// 按源模型的错误结束时恢复，不记成目标模型最后用过的账户与通道
-	sourceAccount string
-	sourceChannel string
+	// 按源模型的错误结束时恢复，不记成目标模型最后用过的账户与通道。sourceAdjusted 为同一时刻记下的最大输出“已提高到”“已封顶到”的值（没有为 0），一起恢复
+	sourceAccount  string
+	sourceChannel  string
+	sourceAdjusted int64
 	// earliest 为源模型与额度用完的目标中最早的恢复时间（Retry-After）
 	earliest time.Time
 	// targets 为规则里的目标，next 为下一个要检查的位置，current 为正在运行的目标
@@ -410,6 +411,7 @@ func (service *trackedService) continueWithModelFallback(
 			targets: targets, tried: make(map[string]struct{}, len(targets)), modelStartedAt: startedAt,
 		}
 		run.sourceAccount, run.sourceChannel = api.AccessLogTarget(requestCtx)
+		run.sourceAdjusted = api.AccessLogMaxOutputAdjusted(requestCtx)
 	} else {
 		// 目标模型的运行以错误结束：记下结果。额度用完时它的恢复时间参与 Retry-After；只是暂时不可用（号池繁忙、出口限流、发出前冷却等）
 		// 而错误带建议重试时间时同样参与：几秒后再发多半就能改用过去，不按源模型的十几小时。目标以模型过载结束时只有刹车给出的恢复时刻参与
@@ -588,12 +590,12 @@ func (service *trackedService) switchModelFallback(
 	for _, extra := range notes {
 		service.requests.logRequestProgress(request.ID, "service", "WARN", extra)
 	}
-	// long- 前缀按目标模型重新判断后，开关与 Interaction 的检查、默认总上限与 startGenerate 相同
+	// long- 前缀按目标模型重新判断后，开关与 Interaction 的检查、总上限与 startGenerate 相同
 	if request.Alias != nil {
 		service.prepareAntiTruncation(&request)
 	}
 	api.SetAccessLogModelFallback(requestCtx, run.sourceModel, target.ID)
-	api.SetAccessLogGenerationConfig(requestCtx, request.Config)
+	api.SetAccessLogFallbackConfig(requestCtx, request.Config)
 	if !run.switched {
 		// 账本的上游尝试：第一次真正改用时给改用前源模型的尝试记上源模型，之后目标模型的尝试记下时写目标模型（请求本身的模型只有一个，
 		// 诊断脚本按尝试的模型分类）。要在追加改用备注之前，否则备注也被记成源模型
@@ -614,7 +616,7 @@ func (service *trackedService) switchModelFallback(
 }
 
 // endModelFallback 在改用之后仍以错误结束时写一行日志（试过哪些目标、结果与 Retry-After），并把请求日志、账本、活动请求列表与响应报告的
-// 模型恢复为源模型，请求日志与账本的账户、通道恢复为源模型运行结束时的值（目标模型的尝试仍在账本的上游尝试里，各带模型）
+// 模型恢复为源模型，请求日志与账本的账户、通道、生成参数恢复为源模型运行结束时的值（目标模型的尝试仍在账本的上游尝试里，各带模型）
 func (service *trackedService) endModelFallback(requestCtx context.Context, run *modelFallbackRun, outcome string) {
 	retry := "-"
 	if !run.earliest.IsZero() {
@@ -628,8 +630,11 @@ func (service *trackedService) endModelFallback(requestCtx context.Context, run 
 		run.sourceModel, outcome, tried, retry)
 	aistudio.TraceFromContext(requestCtx).Note(note)
 	service.requests.logRequestProgress(run.source.ID, "service", "WARN", note)
-	// 模型、改用标记、账户与通道在同一把锁内一起恢复：访问日志随时可能取快照（客户端断开 499 时），不记下一半是源模型、一半是目标模型的记录
-	api.RestoreAccessLogSource(requestCtx, run.sourceModel, run.sourceAccount, run.sourceChannel)
+	// 模型、改用标记、账户、通道与生成参数在同一把锁内一起恢复：访问日志随时可能取快照（客户端断开 499 时），不记下一半是源模型、一半是目标模型的记录
+	api.RestoreAccessLogSource(requestCtx, api.AccessLogSource{
+		Model: run.sourceModel, Account: run.sourceAccount, Channel: run.sourceChannel,
+		Config: run.source.Config, MaxOutputAdjusted: run.sourceAdjusted,
+	})
 	aistudio.ModelSwitchFromContext(requestCtx).Switch(run.sourceModel, "")
 	service.requests.markModelFallback(run.source.ID, run.sourceModel, "")
 }

@@ -1388,9 +1388,10 @@ export interface ServiceConfig {
   // abnormal_finish_error 为重新生成用完仍异常结束且没有输出时按 502 返回（ABNORMAL_FINISH_ERROR，默认关闭，保存后立即生效）。
   // 服务端总是返回该字段，因此这里不是可选字段
   abnormal_finish_error: boolean
+  // min_output_tokens 为最大输出 token 的下限（MIN_OUTPUT_TOKENS，默认 0：客户端给出的值原样生效），保存后立即生效
   min_output_tokens: number
-  // long_output_enabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），long_output_max_tokens 为没有官网续写能力的模型
-  // 在客户端没有给出输出上限时的输出总上限（LONG_OUTPUT_MAX_TOKENS，0 表示不延长，被掐断时照样救援）；都保存后立即生效。
+  // long_output_enabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），long_output_max_tokens 为 long-、full- 请求的输出总上限
+  // （LONG_OUTPUT_MAX_TOKENS，默认 65536，不随客户端给出的最大输出变；0 表示不延长，被掐断时照样救援）；都保存后立即生效。
   // 服务端总是返回这两个字段，因此这里不是可选字段
   long_output_enabled: boolean
   long_output_max_tokens: number
@@ -1398,11 +1399,19 @@ export interface ServiceConfig {
   // anti_truncation_enabled 为总开关（ANTI_TRUNCATION_ENABLED，默认开启；关闭时 long- 回到只在写到单轮上限时续写、full- 按普通请求处理）；
   // anti_truncation_max_rounds 为每个请求最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0 到 8，默认 5，延长轮不算）；
   // anti_truncation_nonstream_failure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE，partial 交出已写内容、error 返回错误，默认 partial；
-  // 只管全部 full- 与 long- 的非流式请求）；full_output_wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP，默认开启，关闭时改用结束标记）。
+  // 只管全部 full- 与 long- 的非流式请求）；anti_truncation_block_retries 为已输出后被上游内容拦截时同一断点在原样续写之后最多再换几种写法
+  // （ANTI_TRUNCATION_BLOCK_RETRIES，0 到 3，默认 3，0 按原规则：同一拦截原因连续 2 次就停，docs/anti-truncation.md 3.14.6）；
+  // anti_truncation_block_switch 为换写法的第 4 级（略过这一段）是否换一个账号发（ANTI_TRUNCATION_BLOCK_SWITCH，默认关闭，每请求最多 1 次，
+  // 计入每请求 2 次换号）；anti_truncation_tail_check 为结尾核对开着的类别（ANTI_TRUNCATION_TAIL_CHECK：off，或 fence、tag 中的一个或两个，
+  // 逗号分隔，默认 fence,tag，服务端按规范写法返回，docs/anti-truncation.md 3.5.5）；full_output_wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP，
+  // 默认开启，关闭时改用结束标记）。
   // 旧版服务端不返回这几个字段（按默认值显示，保存时旧版服务端忽略它们；新版服务端没收到时沿用现值）
   anti_truncation_enabled?: boolean
   anti_truncation_max_rounds?: number
   anti_truncation_nonstream_failure?: AntiTruncationFailure
+  anti_truncation_block_retries?: number
+  anti_truncation_block_switch?: boolean
+  anti_truncation_tail_check?: string
   full_output_wrap?: boolean
   // auto_builtin_tools 为自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 2.1）：客户端没声明任何函数与内置工具、模型目录支持时，
   // 由服务端替请求打开谷歌搜索、读网页或代码执行；early 提前开 + 失败兜底（默认），fallback 失败后才开，off 关闭。保存后对新请求立即生效。

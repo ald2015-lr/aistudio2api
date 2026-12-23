@@ -237,7 +237,8 @@ type generateContext struct {
 	funcs      map[*generateAfterFunc]struct{} // 结束时置 nil
 	stopParent func() bool
 	// longRound 为 long-、full- 自动续写当前这一轮的结束函数（第二轮起见 beginLongRound、beginFullRound，第一轮见 beginFirstRound，没有时为 nil）；
-	// longRoundFired 为已经为这一轮调用过（之后到期按原规则结束整个请求）；longRoundFirst 为登记的是第一轮
+	// longRoundFired 为已经为这一轮调用过（之后到期按原规则结束整个请求）；longRoundFirst 为登记的是第一轮（或 beginLegacyLongRound 登记的后续轮，
+	// 而工具约束扣着、还没交出任何事件：与第一轮一样没有已写内容可保留）
 	longRound      func(error)
 	longRoundFired bool
 	longRoundFirst bool
@@ -513,7 +514,7 @@ func (c *generateContext) deadlineReached(gen uint64) {
 			// 兜底信号，先把扣住的思考按原顺序放出（交出首事件时 beginStreaming 清掉 heldRoundCause），之后的判定与 off 相同（docs/auto-tools.md 5.3
 			// “不兜底时与原来的差别只有交给 app 层的时刻”）；什么都没扣住（兜底重新生成之后的那次发送在任何事件之前停住）时生成服务把结束原样交回，
 			// 同样由 expireHeldRound 按原规则结束整个请求（对外 504，与改动前相同）。其他请求的第一轮在扣住期间（工具约束要求必须调用）还没交出任何
-			// 事件，按原规则结束整个请求（与普通请求相同）
+			// 事件，按原规则结束整个请求（与普通请求相同；抗截断关闭的 long- 与按官网分段的请求后续各轮同样，见 beginLegacyLongRound）
 			if c.longRoundFirst {
 				held := *cause
 				c.heldRoundCause = &held
@@ -803,7 +804,8 @@ func (c *generateContext) beginLongRound(interrupt func(error)) (remaining time.
 
 // beginLegacyLongRound 为抗截断关闭的 long- 请求（按抗截断之前的规则续写，见 aistudio/legacy_long.go）决定发下一轮（第二轮起）时调用，代替
 // beginLongRound：同样登记这一轮的结束函数并从此刻重新计算总时长上限，但不记“登记过续写各轮”（quietTimeout 为 0：不按正文开始后上游静默结束
-// 这一轮，与那时相同，只按首事件后空闲期限与总时长上限）。返回离绝对总时长上限的剩余时间；已结束或为 nil 时不做任何事，ok 为假
+// 这一轮，与那时相同，只按首事件后空闲期限与总时长上限）。必须调用工具、扣着的内容还没交出时期限到期按原规则结束整个请求（对外 504，与第一轮
+// 相同）：扣着的内容不交出，只结束这一轮会变成“没有调用要求的工具”。返回离绝对总时长上限的剩余时间；已结束或为 nil 时不做任何事，ok 为假
 func (c *generateContext) beginLegacyLongRound(interrupt func(error)) (remaining time.Duration, ok bool) {
 	if c == nil {
 		return 0, false
@@ -813,7 +815,9 @@ func (c *generateContext) beginLegacyLongRound(interrupt func(error)) (remaining
 	if c.err != nil {
 		return 0, false
 	}
-	c.longRound, c.longRoundFired, c.longRoundFirst, c.heldRoundCause = interrupt, false, false, nil
+	// 还没交出首个事件时按第一轮登记（见 longRoundFirst；这时可能还没扣住：前一段只有不返回的思考）。观察器扣着思考的（autoTools）到期照旧只结束这一轮
+	undelivered := c.stage == generateStarting
+	c.longRound, c.longRoundFired, c.longRoundFirst, c.heldRoundCause = interrupt, false, undelivered, nil
 	c.renewTotalLocked()
 	return time.Until(c.startedAt.Add(c.longLimit)), true
 }

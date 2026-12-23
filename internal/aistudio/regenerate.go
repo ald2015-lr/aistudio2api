@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -27,6 +28,12 @@ import (
 //     被调名字、没开工具又要求联网时的只有思考或空回复等，见 tool_unavailable_hint.go）时，这次重新生成在系统指令末尾加工具说明（输入已经
 //     变了，不要求随机后缀，有就照样换）；加了说明的这次仍是工具类原因就不发第 2 次（同因重复，见 generate.go）。MALFORMED_RESPONSE、
 //     读不出的结束原因之后的重新生成一定没有说明；流中断原样重发保留当次的说明
+//   - 抗截断范围内交出前被上游内容拦截（拦截救援阶梯的 5 个原因 safety、recitation、blocklist、prohibited_content、spii，没有任何可见输出，
+//     ANTI_TRUNCATION_BLOCK_RETRIES 不为 0；docs/anti-truncation.md 3.14.6 的第 0 轮）：把思考降到最低重新生成 1 次，共用下面的次数、准入与
+//     期限判断。只改思考，不加工具说明、不换随机后缀（不调用换输入函数：在拦截之后专门扰动不可见输入属于请求形态随机化，3.21）；思考已是
+//     最低、或降低思考不改变发往上游的请求（模型不支持调节思考）时不重新生成，写一行说明（原样重发得到同样的回复）。流尾另有错误时
+//     （结束事件带 CompletedTrailer，例如流尾 429）不重新生成，错误照旧交给 app 层处理账号状态。第一轮输入被拦截（promptFeedback，对外 400）、
+//     必须调用工具时的工具约束路径与其他拦截原因不变
 //   - 每个请求最多 regenerationLimit 次，换号重试共用这个次数（app 层每个请求建一个 RegenerationBudget 挂到各次尝试上），
 //     不会因为换了账号再各来一轮
 //   - 每次重新生成先经 AccountLease.ReserveRegeneration：账号已冷却、每分钟名额（ACCOUNT_RPM_LIMIT）已满或出口令牌桶不准入时
@@ -34,6 +41,7 @@ import (
 //     与 long- 续写的下一轮共用同一套预占、判断与退还（见 resend_admission.go）
 //   - long- 自动续写（continuation.go）：重新生成只可能落在第一轮（还没交出事件），重发经 sendPlayground 按同一份请求重新生成续写计划，
 //     官网续写的编码照旧；续写决定发第二轮之后不再重新生成（longOutputRounds），第二轮起的失败按续写规则体面结束。
+//     例外：按官网分段的请求与抗截断关闭的 long- 在客户端仍没收到任何内容时照第一轮判断（见 legacy_long.go 的 legacyHandBackRound）。
 //     重新生成次数与续写轮数互不占用
 //   - 只交出最后一次的用量（前面几次的用量与结束事件丢弃），用量账本与访问日志只记一次；降级判定的计时从第一块正文开始，
 //     重新生成发生在任何正文之前，不受影响
@@ -140,6 +148,25 @@ func regenerationVariant(ctx context.Context, request GenerateRequest) (Generate
 	return variant(request)
 }
 
+// blockedRegenerationReason 为交出前被上游内容拦截时重新生成说明里的原因（%s 为结束原因；docs/logging.md 的 L7）
+const blockedRegenerationReason = "结束原因=%s（交出前被上游拦截）"
+
+// blockedNoLowerNote 为交出前被上游内容拦截、思考已是最低（或降低思考不改变发往上游的请求）而不重新生成时的说明：拦截之后不换随机后缀，
+// 输入不变的重发只会得到同样的回复
+const blockedNoLowerNote = "客户端还没收到内容，被上游拦截而思考已是最低，不重新生成（拦截不换随机后缀）"
+
+// thinkingLoweredOnWire 判断把思考降到最低（lowerContinuationThinking）确实改变了发往上游的生成设置：配置改了（thinkingLowered），而且按模型
+// 目录编码后的生成设置不同（模型不支持调节思考、或只支持一个思考等级时 minimal 编码后与原来相同，这时重发与被放弃的那次逐字节相同）。
+// Playground 与 Build 都按 encodeGenerationConfig 的结果编码思考（见 build.go）
+func thinkingLoweredOnWire(before, after GenerationConfig, defaults GenerationDefaults) bool {
+	if !thinkingLowered(before, after) {
+		return false
+	}
+	previous, previousErr := encodeGenerationConfig(before, defaults)
+	lowered, loweredErr := encodeGenerationConfig(after, defaults)
+	return previousErr != nil || loweredErr != nil || !reflect.DeepEqual(previous, lowered)
+}
+
 // regenerationNoVariantNote 为因结束原因、但请求没有可换的输入而不重新生成时的说明
 const regenerationNoVariantNote = "客户端还没收到内容，但请求没有加随机后缀（客户端指定了 seed、温度为 0、最后一轮是工具结果或 REPEAT_PROMPT_NONCE 关闭），" +
 	"原样重发多半得到同样的结果，不因结束原因重新生成"
@@ -242,15 +269,21 @@ const (
 	// regenerateThought 为只有思考（max_tokens、stop、other、unspecified，正文为空，抗截断范围内，判定表第 4 行）：思考降到最低，
 	// 请求已改变，不要求随机后缀（客户端本来就是最低思考时同样要换随机后缀）
 	regenerateThought
+	// regenerateBlocked 为交出前被上游内容拦截（拦截救援阶梯的 5 个原因，没有任何可见输出，抗截断范围内，判定表第 16 行 D=否）：思考降到最低；
+	// 思考已是最低、或发往上游的请求不因此改变时不重新生成。不换随机后缀、不加工具说明（docs/anti-truncation.md 3.14.6 的第 0 轮）
+	regenerateBlocked
 )
 
-// regenerationScope 为判断重新生成原因时这次发送的情况：antiTruncation 为抗截断范围内（建出了续写计划），output 为这次已解码的输出
+// regenerationScope 为判断重新生成原因时这次发送的情况：antiTruncation 为抗截断范围内（建出了续写计划），output 为这次已解码的输出，
+// blocked 为交出前被上游内容拦截时降低思考重新生成（longOutputRounds.blockRegenerate）
 type regenerationScope struct {
 	antiTruncation bool
 	output         *generatedOutputParts
+	blocked        bool
 }
 
-// regenerationReason 返回可以在同一账号重新生成的原因（写进请求说明）与类别，不能重新生成时为空。readErr 为读取上游响应时的非 EOF 错误。
+// regenerationReason 返回可以在同一账号重新生成的原因（写进请求说明）与类别，不能重新生成时为空。readErr 为读取上游响应时的非 EOF 错误（按官网
+// 分段的请求在后续轮次读流出错、客户端还没收到内容时，错误链上带 *laterRoundReadError，同样算）。
 // 抗截断范围内另按空回复、只有思考重新生成（只看这次的输出，不改 regenerableFinish：ABNORMAL_FINISH_ERROR 仍只管异常结束原因）；
 // 第一轮被本服务结束（*ContinuationInterruptedError，本服务自己的期限）时不重新生成，按原期限规则结束（关闭响应体会留下一个读流错误，
 // 不能当成流中断在同账号重发、绕过期限，docs/anti-truncation.md 3.13）
@@ -262,11 +295,13 @@ func regenerationReason(err error, readErr error, finish *Event, scope regenerat
 		if !scope.antiTruncation {
 			return "", regenerateNone
 		}
-		switch outputRegeneration(finish, scope.output) {
+		switch outputRegeneration(finish, scope.output, scope.blocked) {
 		case regenerateEmpty:
 			return fmt.Sprintf("结束原因=空回复（%s 且没有任何输出）", finish.FinishReason), regenerateEmpty
 		case regenerateThought:
 			return fmt.Sprintf("结束原因=只有思考（%s，正文为空）", finish.FinishReason), regenerateThought
+		case regenerateBlocked:
+			return fmt.Sprintf(blockedRegenerationReason, finish.FinishReason), regenerateBlocked
 		}
 		return "", regenerateNone
 	}
@@ -282,18 +317,24 @@ func regenerationReason(err error, readErr error, finish *Event, scope regenerat
 		}
 		return "", regenerateNone
 	}
-	if readErr != nil || StreamInterrupted(err) {
+	var later *laterRoundReadError
+	if readErr != nil || errors.As(err, &later) || StreamInterrupted(err) {
 		return "流中断", regenerateStream
 	}
 	return "", regenerateNone
 }
 
 // outputRegeneration 返回抗截断范围内按这次输出重新生成的类别（判定表第 4、5 行）：没有正文、函数调用、代码执行与媒体，有思考时为只有思考
-// （max_tokens、stop、other、unspecified），什么都没有时为空回复（stop、other、unspecified）。结束原因读不出（可能是没读懂的拦截原因）、
-// 抗截断已按 3.16 结束（带 ProviderReason，例如策略提示帧嫌疑）时不重新生成
-func outputRegeneration(finish *Event, output *generatedOutputParts) regenerationKind {
+// （max_tokens、stop、other、unspecified），什么都没有时为空回复（stop、other、unspecified）。blocked（longOutputRounds.blockRegenerate）时
+// 另按交出前被上游内容拦截（判定表第 16 行 D=否：ladderReason 的 5 个原因，有没有思考都算）重新生成，流尾另有错误（CompletedTrailer，例如流尾
+// 429）时不算，错误不能把它变成在同一账号上重来。结束原因读不出（可能是没读懂的拦截原因）、抗截断已按 3.16 结束（带 ProviderReason，例如
+// 策略提示帧嫌疑）时不重新生成
+func outputRegeneration(finish *Event, output *generatedOutputParts, blocked bool) regenerationKind {
 	if finish == nil || output == nil || finish.FinishUnreadable || finish.ProviderReason != "" || len(output.visible) > 0 {
 		return regenerateNone
+	}
+	if blocked && ladderReason(finish.FinishReason) && finish.CompletedTrailer == nil {
+		return regenerateBlocked
 	}
 	switch finish.FinishReason {
 	case "stop", "other", "unspecified":

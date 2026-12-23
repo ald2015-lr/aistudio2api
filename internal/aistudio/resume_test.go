@@ -413,7 +413,7 @@ func TestResumeOfficialPlan(t *testing.T) {
 	plain := Model{ID: model.ID, Methods: model.Methods, InputTokenLimit: model.InputTokenLimit, OutputTokenLimit: 65536, Capabilities: map[string]bool{"chat_model": true}}
 	client.catalogs[resumeAccountB] = modelCatalog{models: []Model{plain}, entries: map[string]modelEntry{plain.ID: {model: plain, defaults: GenerationDefaults{MaxOutputTokens: 65536}}}}
 	request := fullRequest(model.ID)
-	request.Config.MaxOutputTokens = nil
+	request.LongOutputDefaultTokens = 1048576
 	request.ResumeSwitch = true
 	events, calls, _ := rescueRunRequest(t, client, upstream, context.Background(), request)
 	resumable := resumableFrom(t, events)
@@ -539,8 +539,7 @@ func TestResumeSwitchExtensionCounts(t *testing.T) {
 		}
 	}
 	request := fullRequest(model.ID)
-	limit := int64(20000)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 20000
 	request.ResumeSwitch = true
 	upstream := &longUpstream{streams: streams(), errs: map[int]error{1: quota}}
 	client := resumeClient(t, upstream, model, defaults)

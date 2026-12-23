@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/replytail"
 )
 
 // Role 表示规范消息角色
@@ -201,9 +203,10 @@ type Tools struct {
 	Google       []string              `json:"google,omitempty"`
 	GoogleSearch *GoogleSearchOptions  `json:"google_search,omitempty"`
 	ToolConfig   ToolConfig            `json:"tool_config,omitempty"`
-	// Dropped 为客户端用某种写法声明了工具、协议层映射时却悄悄丢掉（Anthropic 的工具搜索、MCP toolset 与 mcp_servers，Gemini 的 snake_case 工具字段与
-	// 本服务不支持的工具，OpenAI 旧版 functions/function_call，见 docs/auto-tools.md 3.1）：只多记一个不输出的字段，不改原有映射。自动打开内置工具
-	// 据此把请求当作“客户端声明过工具”、不动手
+	// Dropped 为客户端用某种写法声明了工具、协议层映射时却悄悄丢掉（Anthropic 的工具搜索、MCP toolset 与 mcp_servers，Gemini 里本服务不支持的工具
+	// （snake_case 的函数声明与内置工具照常映射，不算），OpenAI 旧版 functions/function_call，见 docs/auto-tools.md 3.1）：只多记一个不输出的字段，
+	// 不改原有映射。自动打开内置工具据此把请求当作“客户端声明过工具”、不动手。生成服务按所选账户的目录行给图片模型去掉接不了的工具、NB3 图片任务
+	// 真的发送而整组工具不发时同样置真（见 image_tools.go）
 	Dropped bool `json:"-"`
 }
 
@@ -220,8 +223,8 @@ const (
 )
 
 // ImageConfig 表示图片生成参数。Background、Task 为 NB3 范围（见 ImageV3Model）的背景与任务，取值已规范化（auto、transparent、opaque；
-// upscale、svg_layering）：协议层只在合并目录判为 NB3 范围时写入，编码层再按所选账户的目录决定是否发送（见 prepareImageConfigForAccount）。
-// omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
+// upscale、svg_layering）：协议层只在合并目录判为 NB3 范围时写入，编码层再按所选账户的目录决定是否发送（见 prepareImageConfigForAccount）；
+// 任务真的发送时整组工具不发（见 image_tools.go 的 prepareImageTools）。omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
 type ImageConfig struct {
 	AspectRatio string `json:"aspect_ratio,omitempty"`
 	ImageSize   string `json:"image_size,omitempty"`
@@ -359,8 +362,8 @@ type GenerateRequest struct {
 	// 结束标记与判定表相同）；总时长不随续写重新计算、租约不标记 long-（只带 full- 时）。与 LongOutput 可以同时为真（两个前缀叠加：
 	// 交付按 full-，总时长与账号排空按 long-）。Interaction 通道按普通请求处理
 	FullOutput bool `json:"-"`
-	// LongOutputDefaultTokens 为 long- 请求没有给出输出上限时、模型目录没有官网续写能力（能力码 91）的模型的输出总上限
-	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
+	// LongOutputDefaultTokens 为 long-、full- 请求的输出总上限（LONG_OUTPUT_MAX_TOKENS，由生成服务填写）：对所有模型都固定按它，客户端给出的输出上限
+	// 不改变它（见 longOutputTotal）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
 	LongOutputDefaultTokens int64 `json:"-"`
 	// AntiTruncation 为抗截断参数（long-、full- 请求由生成服务按 ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP 在请求开始时填写，见 app/long_output.go 的
 	// prepareAntiTruncation）；为 nil 时按默认值（每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容、full- 用工具包裹），不参与编码
@@ -411,6 +414,18 @@ type AntiTruncationOptions struct {
 	// 第二轮起失败按 max_tokens 交出已写内容，见 legacy_long.go），与抗截断之前逐字节相同；full- 请求由生成服务去掉标记、按普通请求处理，
 	// 带 full- 时不看它
 	Disabled bool
+	// BlockLegacy 为 ANTI_TRUNCATION_BLOCK_RETRIES=0：上游内容拦截按原规则（同一拦截原因连续 2 次就停），不进拦截救援阶梯（docs/anti-truncation.md
+	// 3.14.6），交出前被内容拦截也不降低思考重新生成（第 0 轮），与之前逐字节相同
+	BlockLegacy bool
+	// BlockRetries 为同一断点在原样续写之后最多再换几种写法（1–3）；0 按默认 3（零值即默认，结构体仍可用 == 比较）
+	BlockRetries int
+	// BlockSwitch 为拦截救援阶梯第 4 级（略过这一段）改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH，默认 false；每请求最多 1 次，计入每请求 2 次
+	// 救援换号，见 resume.go 的 BlockedSwitchError 与 docs/anti-truncation.md 3.12、3.14.6）
+	BlockSwitch bool
+	// TailCheckOff 为不发结尾核对（ANTI_TRUNCATION_TAIL_CHECK=off，docs/anti-truncation.md 3.5.5）；TailChecks 为结尾核对开着的类别（fence、tag 的组合），
+	// 零值按默认 fence,tag（结构体仍可用 == 比较）。结束标记的例外 3、栅栏换行与账本 tail_kind 与它无关
+	TailCheckOff bool
+	TailChecks   replytail.Classes
 }
 
 // AntiTruncationFailedError 为抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，见 docs/anti-truncation.md 3.7.4）：
@@ -588,7 +603,8 @@ type Event struct {
 	// UpstreamPromptTokens 为上游在这一块报告的输入 token（0 表示这一块没有），只供降级判定校准"字数 → token"的比例
 	UpstreamPromptTokens int64 `json:"-"`
 	Err                  error `json:"-"`
-	// ContinuationErr 只出现在 long- 自动续写失败后体面结束的结束事件上（见 continuation.go 的 finishGraceful），为失败的原因：
+	// ContinuationErr 只出现在自动续写（long- 请求，或不带前缀按官网分段的请求）失败后体面结束的结束事件上（见 continuation.go 的 finishGraceful、
+	// legacy_long.go 的 legacyFinishFailedRound），为失败的原因：
 	// 生成服务不把这次结束当作模型资格验证成功（否则会清掉刚为这次失败写回的冷却）；协议层照常按结束原因处理
 	ContinuationErr error `json:"-"`
 	// ProviderReason 只出现在抗截断救不回、按 max_tokens 体面结束的结束事件上（见 docs/anti-truncation.md 3.15）：真实原因

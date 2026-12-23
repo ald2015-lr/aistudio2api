@@ -359,8 +359,7 @@ func TestAutoToolSafetyMustPolicyFrame(t *testing.T) {
 		long.Stream, full.Stream, wrapped.Stream = stream, stream, stream
 		long.ResumeSwitch, full.ResumeSwitch, wrapped.ResumeSwitch = true, true, true
 		extend := long
-		limit := int64(20000)
-		extend.Config.MaxOutputTokens = &limit
+		extend.LongOutputDefaultTokens = 20000
 		label := fmt.Sprintf("流式=%v", stream)
 		for _, test := range []autoSafetyCase{
 			{name: label + "/long-/缺标记的 stop", request: long, raw: []string{longStream(good, bad, longFinishFrame(1, "", 10, 5, 15))}},
@@ -520,8 +519,7 @@ func TestAutoToolSafetyMustRequestFields(t *testing.T) {
 	long := autoLongRequest("")
 	long.SafetySettings = safety
 	extend := long
-	limit := int64(20000)
-	extend.Config.MaxOutputTokens = &limit
+	extend.LongOutputDefaultTokens = 20000
 	wrapped := autoFullRequest("", true)
 	wrapped.SafetySettings = safety
 	calls := func(count int) func(*testing.T, string, autoSafetyMode, autoFallbackResult, []string) {

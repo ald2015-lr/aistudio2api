@@ -27,6 +27,10 @@ import (
 //     continuationFailureState），换号循环不记它的成功侧（resumeNoOutput）；
 //   - 账本 account 列与访问日志的目标账号是最后一个账号（换不成时为最后一个出过字的账号），之前的账号在 attempts 里；recovery 触发码 switch；
 //     换号接着写完时请求日志的生成速度从第一个账号扣住第一个上游事件起算。
+//   - 拦截换号（ANTI_TRUNCATION_BLOCK_SWITCH，默认关闭，docs/anti-truncation.md 3.12、3.14.6）：内容类拦截救援阶梯第 4 级改在新账号上发时，
+//     ResumableError.Cause 为 *aistudio.BlockedSwitchError（不是账号失败）。换号循环认它可以换号（retryableGenerateAccountError），旧账号照“正常响应”
+//     记成功侧：不冷却、不复核、不记 4xx 证据、不计连续失败、不退避、不计出口失败，下一次选号只用已启动的 Worker，运行日志不写“账号切换”；
+//     “准备换号”一行写“被上游拦截，准备换号接着写”，“救援换号”一行的原因为“上游拦截（<原因>）”。long- 的转发不经 settleStreamError。
 //
 // long- 已交出后（at7b，3.12.2 long- 部分与“不推荐的备选”：不在同一个 Generate 内换租约，一次 Generate 仍对应一个租约）：
 //   - 生成服务交出的 *aistudio.ResumableError 是流内错误，forwardEvents 不转发：按 settleStreamError 处理旧账号一次（不升档；4xx 证据一行、401 复核一次、
@@ -159,7 +163,7 @@ func (service *trackedService) finishResumeState(
 		// 用量全记在最后一个出过字的账号名下（之前的账号在 attempts 里）
 		api.SetAccessLogTarget(requestCtx, modelID, outputLabel)
 	}
-	outcome := newReplyOutcome()
+	outcome := newReplyOutcome(diag.replyPrefill())
 	guard := diag.guard()
 	var usage *aistudio.Usage
 	// replyDigest 对回复正文计算指纹（与 forwardEvents 相同，不保存内容本身）
@@ -185,6 +189,10 @@ func (service *trackedService) finishResumeState(
 			replyDigest.Write([]byte(event.Text))
 			replyBytes += len(event.Text)
 			outcome.write(event.Text)
+		case aistudio.EventToolCall:
+			if event.ToolCall != nil {
+				outcome.noteCall()
+			}
 		case aistudio.EventUsage:
 			usage = event.Usage
 		case aistudio.EventFinish:
@@ -210,6 +218,6 @@ func (service *trackedService) finishResumeState(
 	} else {
 		api.SetAccessLogFirstOutput(requestCtx, time.Time{})
 	}
-	guard.publishDelivery(requestCtx, outcome.delivered, outcome.bytes, outcome.tail())
+	guard.publishDelivery(requestCtx, outcome.delivered, outcome.bytes, outcome.tail(), outcome.kind())
 	return true, guard.rejection(), nil
 }

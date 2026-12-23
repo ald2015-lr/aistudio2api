@@ -423,7 +423,7 @@ func TestInterruptRecordLongRoundBreak(t *testing.T) {
 		bodies:  map[int]io.ReadCloser{1: &interruptedBody{data: strings.NewReader(`[[` + longTextFrame("第二轮", false))}},
 	}
 	request := longRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	notes := &noteRecorder{}
 	ctx, record, _ := recordContext(notes.context(context.Background()), "long,no_tools")
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, ctx, request)

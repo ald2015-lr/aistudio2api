@@ -42,7 +42,8 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	}
 	official := request.continuation
 	if official != nil {
-		// long- 请求的官网自动续写（能力码 91，见 continuation.go）：与官网一致开启续写，输出上限按本轮的累计上限
+		// 官网自动续写（能力码 91；long- 请求见 continuation.go，不带前缀、最大输出超过 32768 的请求见 legacy_long.go）：与官网一致开启续写，
+		// 输出上限按本轮的累计上限
 		config = continueGenerationConfig(config, official.round, official.total)
 	}
 	serverSideTools := explicitTools && len(request.Tools.Functions) > 0 && (len(request.Tools.Google) > 0 || request.Tools.GoogleSearch != nil)
@@ -775,6 +776,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if err != nil {
 		return nil, err
 	}
+	// 图片模型按这次选中账户的目录行去掉接不了的工具（见 image_tools.go）：原先在下面的校验里本地返回 400；tool_choice 随之整理，
+	// 系统指令里为去掉的工具追加的要求一并撤回；NB3 的 upscale、svg_layering 任务真的发送时（Playground、账户属于 NB3 范围）整组工具不发；
+	// 目录行没有函数声明能力（码 10）时对话历史里的函数调用、结果与代码执行改为文本。说明在下面的本地校验都通过之后才写进该请求的管理日志
+	// （换号时每个账户各记各的）。其他模型原样返回
+	imageToolNotes, err := prepareImageTools(&request, entry, build)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
 	if err := validateRequestedTools(request.Tools, entry.model); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
@@ -786,6 +795,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	if err := ValidateMediaResolution(request.Config.MediaResolution); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+	// prepareImageTools 的说明：本地返回 400 的请求（不认识的 Google 工具名、停止序列写错等）不发上游，不写“已忽略、照常发送”
+	for _, note := range imageToolNotes {
+		ReportRequestNote(ctx, note)
 	}
 	channel := ChannelPlayground
 	if build {
@@ -854,6 +867,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		request = applyEndMarker(ctx, request, plan, planSkip, interaction, sameCause)
 	}
 	reportSentInput(ctx, channel, request)
+	if resume == nil {
+		// 这次发送采用的最大输出（被下限提高到的值、截到单轮上限，见 output_limit.go）。换号接着写时总上限照续写状态，已在第一次 Generate 报告过
+		reportOutputLimit(ctx, request, entry, channel, interaction, plan, sameCause)
+	}
 	// contract 为需要在事件流上核对的工具约束（见 prepareToolRequest）：Interaction 与 Build 通道照旧经 forward 核对；
 	// Playground 通道在下面的解码循环里核对，必须调用时扣住事件，违约且还没交出事件时同账号重新生成（见 tool_guard.go）
 	contract := request.toolContract
@@ -862,7 +879,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		if err != nil {
 			return nil, err
 		}
-		return contract.forward(ctx, events), nil
+		return contract.forward(ctx, events, nil), nil
 	}
 	// 超过 63 字节的函数名按截短名发往上游（Playground 与 Build 通道相同，见 wireFunctionName）：每次尝试（换号时每个账号各一行）写一行
 	// 截短名与原名的对照（INFO），上游结束说明、重新生成说明与排查记录里引用的截短名据此对应到客户端的函数
@@ -909,7 +926,21 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 必须调用工具时第一轮的事件先扣住，还没调用就结束的第一轮可能被重新生成放弃（见 longOutputRounds.mayRegenerate）
 	// regenerations 为本请求的重新生成次数（换号重试的各次尝试共用，见 regenerate.go）
 	regenerations := regenerationBudgetFrom(ctx)
-	rounds := &longOutputRounds{holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause}
+	// stopSequences 为请求带停止序列（在本地匹配）：续写循环不尾部扣住（见 tailHoldWanted）。blockRegenerate 为交出前被上游内容拦截时降低思考
+	// 重新生成（抗截断范围内，ANTI_TRUNCATION_BLOCK_RETRIES=0 时不做，见 regenerate.go）
+	rounds := &longOutputRounds{
+		holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause, stopSequences: len(request.Config.StopSequences) > 0,
+		blockRegenerate: plan != nil && (request.AntiTruncation == nil || !request.AntiTruncation.BlockLegacy),
+	}
+	// limited 判断要求必须调用、却没有调用就结束的回复就是被客户端给出的最大输出截断的：不算违约，写一行说明，照官网如实按 max_tokens 结束
+	limitedRequest := request
+	limited := func(finish *Event) bool {
+		if !clientLimitReached(limitedRequest, entry, channel, plan, finish, rounds.finalSegment) {
+			return false
+		}
+		ReportRequestInfo(ctx, toolLimitReachedInfo(contract, *limitedRequest.Config.MaxOutputTokens))
+		return true
+	}
 	// askSearchPending 为“要求联网但没开工具”留到这次 Generate 结束时再决定写不写的那一行（见 noteAskSearchAtExit）
 	var askSearchPending *GenerateRequest
 	if plan != nil {
@@ -1353,7 +1384,20 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// 本账号不准入时 err 换成 *AutoToolRetryError（照下面的原有分支交出，app 层换号再试）
 				autoRetry, err = autoErrorFallback(err)
 			}
-			if violation := guard.violation(err, finish); violation != nil {
+			violation := guard.violation(err, finish)
+			if violation != nil && err == nil && limited(finish) {
+				// 扣住的内容交出、照上游的 max_tokens 结束
+				for _, event := range guard.yield() {
+					if err = deliverOne(event); err != nil {
+						break
+					}
+				}
+				if delivered {
+					trail.deliverPending()
+				}
+				break
+			}
+			if violation != nil {
 				// 工具约束未满足：还没交出事件时同账号重新生成（工具要求写得更明确），否则以 *ToolContractError 结束（扣住的事件不交出）
 				err = violation
 				if rounds.antiTruncation && violation.Kind == ToolContractMissingCall && violation.Blocked == "" && finish != nil &&
@@ -1446,7 +1490,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				}
 				resend = "改回补用户消息重发"
 			} else {
-				reason, kind := regenerationReason(err, reader.err, finish, regenerationScope{antiTruncation: rounds.antiTruncation, output: &output})
+				reason, kind := regenerationReason(err, reader.err, finish, regenerationScope{
+					antiTruncation: rounds.antiTruncation, output: &output, blocked: rounds.blockRegenerate,
+				})
 				if reason == "" {
 					break
 				}
@@ -1463,10 +1509,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// 抗截断范围内的工具说明（3.14.1、3.14.2）：被放弃的这次表现出想调工具（工具类结束原因、幽灵调用、没开工具又要求联网时的只有思考
 				// 或空回复等）时，这次重新生成在系统指令末尾加说明（输入已经变了，不要求随机后缀）；这次本身已经加了说明、仍是工具类原因就不发
 				// 第 2 次（同因重复）。工具类原因按结束原因判断（判定表第 6 行）：有想调工具的迹象，或结束原因为 unexpected_tool_call、
-				// malformed_function_call（带了工具时调用声明过的函数却格式坏了，不加说明，但同样算）。流中断原样重发，不重新决定。普通请求不变
+				// malformed_function_call（带了工具时调用声明过的函数却格式坏了，不加说明，但同样算）。流中断原样重发，不重新决定。交出前被上游
+				// 内容拦截的重新生成只降低思考，不加说明（docs/anti-truncation.md 3.14.6 的第 0 轮）。普通请求不变
 				hint, hintSign := "", ""
 				toolClass := false
-				if rounds.antiTruncation && err == nil && kind != regenerateStream {
+				if rounds.antiTruncation && err == nil && kind != regenerateStream && kind != regenerateBlocked {
 					if source.wrap != nil {
 						// 包裹的 full-：只加包裹专用说明，不加“本次没有可用工具”那三段（docs/anti-truncation.md 3.14.1、3.6.5 的 W11）；幽灵调用与
 						// final 参数不符没有交给这里，按续写循环记下的本轮摘要判断
@@ -1504,13 +1551,22 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					break
 				}
 				// 因结束原因重新生成要换一个输入（重新加随机后缀）：原样重发多半还是同一个错误调用。只有思考（抗截断范围内）改为把思考降到
-				// 最低，请求已经变了，不要求随机后缀；客户端本来就是最低思考时同样换随机后缀
+				// 最低，请求已经变了，不要求随机后缀；客户端本来就是最低思考时同样换随机后缀。交出前被上游内容拦截只降低思考：思考已是最低、
+				// 或降低思考不改变发往上游的请求时不重新生成，一律不调用换输入函数（拦截之后不换随机后缀，docs/anti-truncation.md 3.14.6）
 				varied, variedOK := source, false
 				lowered := source.Config
 				thinking := false
-				if kind == regenerateThought {
+				switch kind {
+				case regenerateThought:
 					lowered = lowerContinuationThinking(source.Config)
 					thinking = thinkingLowered(source.Config, lowered)
+				case regenerateBlocked:
+					lowered = lowerContinuationThinking(source.Config)
+					thinking = thinkingLoweredOnWire(source.Config, lowered, entry.defaults)
+				}
+				if kind == regenerateBlocked && !thinking {
+					note(blockedNoLowerNote + " | " + reason)
+					break
 				}
 				if err == nil && !thinking {
 					// 加工具说明时输入已经变了：有随机后缀照样换一个，没有也重新生成
@@ -1544,9 +1600,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				if thinking {
 					source.Config, changed = lowered, append(changed, "思考降到最低")
 				}
-				// 因结束原因重新生成时工具说明按这次重新决定（不加时去掉上一次的）；流中断原样重发保留
-				hintChanged := kind != regenerateStream && hint != toolHint
-				if kind != regenerateStream {
+				// 因结束原因重新生成时工具说明按这次重新决定（不加时去掉上一次的）；流中断原样重发与交出前被上游内容拦截的重新生成保留（后者只降低
+				// 思考：同一请求里之前的重新生成加过的说明照样带着，系统指令不变，docs/anti-truncation.md 3.14.6 的第 0 轮）
+				keepHint := kind == regenerateStream || kind == regenerateBlocked
+				hintChanged := !keepHint && hint != toolHint
+				if !keepHint {
 					toolHint = hint
 				}
 				if hint != "" {
@@ -1770,7 +1828,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}()
 	if build {
 		// Build 通道按 functionCallingConfig 原生执行，照旧在事件流上核对，不扣住、不重新生成
-		return contract.forward(ctx, events), nil
+		return contract.forward(ctx, events, limited), nil
 	}
 	return events, nil
 }
@@ -1807,15 +1865,17 @@ func (c *Client) sendPlayground(
 	if plan != nil {
 		request = plan.firstRequest(request)
 	}
-	// 抗截断关闭的 long- 请求按抗截断之前的规则续写（见 legacy_long.go）：每次发送按这次的线格式请求生成计划，不续写时报告一次原因、与普通请求
-	// 完全相同
+	// 抗截断关闭的 long- 请求按抗截断之前的规则续写（见 legacy_long.go）：每次发送按这次的线格式请求生成计划，不续写时报告一次原因、除最大输出外与
+	// 普通请求完全相同（见 legacySingleRequest）。不带前缀的请求在模型有官网续写能力、客户端给出的最大输出超过 32768 时复用同一个计划的官网分支（与官网 Output length 超过 32768 时
+	// 相同），建不出计划时不报告原因、照普通请求发送
 	var legacy *legacyLongPlan
-	if plan == nil && legacyLongRequest(request) {
+	if plan == nil && (legacyLongRequest(request) || plainOfficialRequest(request, entry.defaults)) {
 		var skip string
 		if legacy, skip = newLegacyLongPlan(request, entry.defaults, entry.model.ID); legacy != nil {
 			request = legacy.firstRequest(request)
-		} else {
+		} else if legacyLongRequest(request) {
 			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: skip})
+			request = legacySingleRequest(request, entry.defaults)
 		}
 	}
 	if plan != nil && request.Resume != nil {
@@ -1849,7 +1909,7 @@ func (c *Client) sendPlayground(
 		}, nil
 	}
 	if legacy != nil {
-		// 抗截断关闭的 long- 请求：第一轮的响应体同样换成只关一次的包装（decodeLegacyLongRounds 在发送第二轮之前关闭）
+		// 抗截断关闭的 long- 请求与按官网分段的普通请求：第一轮的响应体同样换成只关一次的包装（decodeLegacyLongRounds 在发送第二轮之前关闭）
 		response.Body = newOnceCloseBody(response.Body)
 		first := response.Body
 		return response, func(source io.Reader, emit func(Event) error) error {

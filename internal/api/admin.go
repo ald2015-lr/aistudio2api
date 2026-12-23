@@ -484,11 +484,13 @@ type RequestLog struct {
 	// Disconnect 为请求取消（499、cancelled）时的现场，其余请求没有
 	Disconnect *RequestDisconnect `json:"disconnect,omitempty"`
 	// 以下为抗截断观测（见 docs/anti-truncation.md 3.17），只在生成请求的 request.finished 里出现，零值一律不写：Rounds 为合并进回复的
-	// 上游生成轮数（只在大于 1 时写）；Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态（fence、tag、end、open）；
-	// Stream 为客户端要求流式；Delivered 为已向客户端交出过正文、思考或调用；RequestFlags 为请求形态标志；Interrupts 为中断记录。都不含正文
+	// 上游生成轮数（只在大于 1 时写）；Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态（v1 口径：fence、tag、end、open），
+	// TailKind 为新口径的结尾形态（接上客户端预填充，open 细分 19 类，取值见 internal/replytail）；Stream 为客户端要求流式；Delivered 为已向
+	// 客户端交出过正文、思考或调用；RequestFlags 为请求形态标志；Interrupts 为中断记录。都不含正文
 	Rounds       int    `json:"rounds,omitempty"`
 	Recovery     string `json:"recovery,omitempty"`
 	Tail         string `json:"tail,omitempty"`
+	TailKind     string `json:"tail_kind,omitempty"`
 	Stream       bool   `json:"stream,omitempty"`
 	Delivered    bool   `json:"delivered,omitempty"`
 	RequestFlags string `json:"req_flags,omitempty"`
@@ -604,7 +606,8 @@ type AccessLog struct {
 	// 以下为抗截断观测（见 SetAccessLogStream 等），只在生成请求上由生成服务写入：TruncationObserved 为生成服务观测过这次请求
 	// （SetAccessLogStream 写入时置真；音频转写等不经过生成服务的请求为假，账本的 stream、delivered 写 -1）；Stream 为客户端要求流式；
 	// Delivered 为已向客户端交出过正文、思考或调用，OutBytes 为已交给客户端的可见正文字节数；Rounds 为合并进回复的上游生成轮数（0 与 1
-	// 都表示没有续写），Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态；RequestFlags 为请求形态标志；Interrupts 为中断记录
+	// 都表示没有续写），Recovery 为续写与救援的结果与触发码；Tail 为最终可见正文的结尾形态（v1 口径），TailKind 为新口径的结尾形态；
+	// RequestFlags 为请求形态标志；Interrupts 为中断记录
 	TruncationObserved bool
 	Stream             bool
 	Delivered          bool
@@ -612,6 +615,7 @@ type AccessLog struct {
 	Rounds             int
 	Recovery           string
 	Tail               string
+	TailKind           string
 	RequestFlags       string
 	Interrupts         string
 }
@@ -940,17 +944,23 @@ type RuntimeConfig struct {
 	// AbnormalFinishError 为重新生成用完仍异常结束且没有输出时按 502 结束（ABNORMAL_FINISH_ERROR，默认关闭，保存后立即生效）；
 	// 读取时总是返回，保存时没有该字段（旧版页面）则沿用现值
 	AbnormalFinishError *bool `json:"abnormal_finish_error,omitempty"`
-	// LongOutputEnabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），LongOutputMaxTokens 为没有官网续写能力的模型的默认输出
-	// 总上限（LONG_OUTPUT_MAX_TOKENS，0 表示不模拟续写）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
+	// LongOutputEnabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），LongOutputMaxTokens 为 long-、full- 请求的输出总上限
+	// （LONG_OUTPUT_MAX_TOKENS，0 表示不延长）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
 	LongOutputEnabled   *bool `json:"long_output_enabled,omitempty"`
 	LongOutputMaxTokens *int  `json:"long_output_max_tokens,omitempty"`
 	// AntiTruncationEnabled 为 long-、full- 抗截断的总开关（ANTI_TRUNCATION_ENABLED），AntiTruncationMaxRounds 为每个请求最多的救援轮数
 	// （ANTI_TRUNCATION_MAX_ROUNDS，0 到 8，0 表示不发救援轮），AntiTruncationNonstreamFailure 为救不回时的写出方式（ANTI_TRUNCATION_NONSTREAM_FAILURE：
-	// partial 或 error），FullOutputWrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）；都保存后对新请求立即生效，读取时总是返回，保存时没有这些字段
-	// （旧版页面）则沿用现值（false 与 0 都是有效值，用指针区分缺省）
+	// partial 或 error），AntiTruncationBlockRetries 为已输出后被上游内容拦截时同一断点最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，0 到 3，
+	// 0 表示按原规则：同一拦截原因连续 2 次就停），AntiTruncationBlockSwitch 为拦截救援阶梯第 4 级改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH，
+	// 默认 false），AntiTruncationTailCheck 为结尾核对开着的类别（ANTI_TRUNCATION_TAIL_CHECK：off，或 fence、tag 中的一个或两个，默认 fence,tag），
+	// FullOutputWrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）；都保存后对新请求立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
+	// （false 与 0 都是有效值，用指针区分缺省）
 	AntiTruncationEnabled          *bool   `json:"anti_truncation_enabled,omitempty"`
 	AntiTruncationMaxRounds        *int    `json:"anti_truncation_max_rounds,omitempty"`
 	AntiTruncationNonstreamFailure *string `json:"anti_truncation_nonstream_failure,omitempty"`
+	AntiTruncationBlockRetries     *int    `json:"anti_truncation_block_retries,omitempty"`
+	AntiTruncationBlockSwitch      *bool   `json:"anti_truncation_block_switch,omitempty"`
+	AntiTruncationTailCheck        *string `json:"anti_truncation_tail_check,omitempty"`
 	FullOutputWrap                 *bool   `json:"full_output_wrap,omitempty"`
 	// AutoBuiltinTools 为自动打开内置工具的方式（AUTO_BUILTIN_TOOLS：off、fallback 或 early，docs/auto-tools.md）；保存后对新请求立即生效，读取时总是返回，
 	// 保存时没有该字段（旧版页面）则沿用现值

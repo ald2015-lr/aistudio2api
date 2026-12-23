@@ -935,6 +935,10 @@ def fingerprints(row):
     if messages or chars:
         params = dict(data.get("parameters") or {})
         params.pop("seed", None)
+        # 最大输出只取客户端给出的值：“，已提高到 <N>”“，已封顶到 <N>”要到发送时才写，还没发送就结束的请求没有，换到上限不同的账号时 N 也不同，都不是
+        # 输入变了（旧版本在选号之前写下限本身，去掉之后新旧日志也对得上）
+        if isinstance(params.get("max_output_tokens"), str):
+            params["max_output_tokens"] = re.split("，已(?:提高|封顶)到", params["max_output_tokens"], maxsplit=1)[0]
         # 账本的 model 收到首事件后改成上游标明的模型名：MODEL=all 时用请求开始时的模型名，失败与重发的同一输入才对得上
         family = MODEL if MODEL not in ("all", "*") else model_key((item.get("data_started") or {}).get("model") or row["model"])
         key = (row["protocol"] or protocol_of(row["path"]), row["pool"], family, messages, chars, data.get("input_media") or 0,

@@ -626,7 +626,7 @@ func TestModelFallbackCatalogAliases(t *testing.T) {
 }
 
 // TestModelFallbackRetargetsRequest 改用时按目标模型重新整理：long- 前缀与 -low 后缀的组合按目标的能力续写与映射思考强度，
-// 只支持预算的目标换成预算；long- 的默认总上限（LONG_OUTPUT_MAX_TOKENS）按目标重新填，自动续写关闭时目标同样不续写；
+// 只支持预算的目标换成预算；long- 的总上限（LONG_OUTPUT_MAX_TOKENS）按目标重新填，自动续写关闭时目标同样不续写；
 // 历史里的思考签名换成跳过校验的占位值；最大输出下限按目标重新判断
 func TestModelFallbackRetargetsRequest(t *testing.T) {
 	accounts := ultraTestIDs(2)
@@ -664,9 +664,9 @@ func TestModelFallbackRetargetsRequest(t *testing.T) {
 				t.Fatalf("发往目标的请求 model=%s long=%v effort=%q，期望 %s long=%v effort=%q",
 					sent.Model, sent.LongOutput, sent.Config.ReasoningEffort, test.target, test.longOutput, test.effort)
 			}
-			// long- 的默认总上限按目标模型重新填（RetargetGenerateRequest 先清零）：没有它时 long- 按单轮上限处理，不再模拟续写
+			// long- 的总上限按目标模型重新填（RetargetGenerateRequest 先清零）：没有它时 long- 按单轮上限处理，不再模拟续写
 			if want := map[bool]int64{true: 262144, false: 0}[test.longOutput]; sent.LongOutputDefaultTokens != want {
-				t.Fatalf("long- 默认总上限 = %d，期望 %d", sent.LongOutputDefaultTokens, want)
+				t.Fatalf("long- 总上限 = %d，期望 %d", sent.LongOutputDefaultTokens, want)
 			}
 			// 自动续写关闭：源模型与目标模型各按开关检查一次，各写一行
 			if test.longDisabled && progressCountAll(service, "模型名带 long- 前缀，但自动续写已关闭") != 2 {

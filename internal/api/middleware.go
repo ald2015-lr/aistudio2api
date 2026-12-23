@@ -57,8 +57,11 @@ type accessLogMetadata struct {
 	topK            string
 	thinking        string
 	maxOutputTokens string
-	seed            string
-	requestID       string
+	// maxOutputClient 为客户端给出的最大输出（没给时为 0），maxOutputAdjusted 为最近一次尝试发送时采用的、与它不同的值（被下限提高，或按官网分段时被
+	// 封顶；没有时为 0，见 SetAccessLogMaxOutputAdjusted）
+	maxOutputClient, maxOutputAdjusted int64
+	seed                               string
+	requestID                          string
 	// fallbackFrom 为额度用完改用其他模型（MODEL_FALLBACKS）前的模型，model 为改用后实际使用的模型；没有改用时为空
 	fallbackFrom string
 	// stopTrailer 为完成帧之后的流尾错误（请求仍按结束事件记录，见 SetAccessLogCompletedTrailer），stopTrailerFinish 为那个完成帧的结束原因
@@ -93,7 +96,8 @@ type accessLogMetadata struct {
 // accessTruncation 为一次生成请求的抗截断观测：observed 为生成服务观测过这次请求（SetAccessLogStream 置真，只有生成服务的 startGenerate
 // 调它；音频转写等也写生成参数、却不经过它的请求为假）；stream 为客户端要求流式；delivered 为已向客户端交出过正文、思考或调用，outBytes 为
 // 已交给客户端的可见正文字节数（失败的请求也有值）；rounds 为合并进回复的上游生成轮数（0 与 1 都表示没有续写），recovery 为续写与救援的
-// 结果与触发码；tail 为最终可见正文的结尾形态；flags 为请求形态标志；interrupts 为中断记录（一次中断都没有时为空）。都不含正文
+// 结果与触发码；tail 为最终可见正文的结尾形态（v1 口径），tailKind 为新口径的结尾形态；flags 为请求形态标志；interrupts 为中断记录
+// （一次中断都没有时为空）。都不含正文
 type accessTruncation struct {
 	observed   bool
 	stream     bool
@@ -102,6 +106,7 @@ type accessTruncation struct {
 	rounds     int
 	recovery   string
 	tail       string
+	tailKind   string
 	flags      string
 	interrupts string
 }
@@ -314,7 +319,7 @@ func (metadata *accessLogMetadata) start(force bool) {
 		Method: metadata.method, Path: metadata.path, Pool: metadata.pool, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		Extra:       metadata.extra,
 		Temperature: metadata.temperature, TopP: metadata.topP, TopK: metadata.topK, Thinking: metadata.thinking,
-		MaxOutputTokens: metadata.maxOutputTokens, Seed: metadata.seed, Generation: metadata.generation, RequestID: metadata.requestID,
+		MaxOutputTokens: metadata.maxOutputLocked(), Seed: metadata.seed, Generation: metadata.generation, RequestID: metadata.requestID,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
 	}
@@ -421,15 +426,24 @@ func AccessLogTarget(ctx context.Context) (string, string) {
 	return "", ""
 }
 
-// RestoreAccessLogSource 把请求日志与用量账本的模型恢复为源模型 model、清除改用标记（fallback_from），账户与通道恢复为 account、channel
-// （可以为空）：额度用完改用其他模型、所有目标也都不可用而按源模型的错误结束时，恢复为源模型运行结束时的值（源模型候选全部冷却、一次也没有
-// 发出时为空），不记成目标模型最后用过的账户与通道。四项在同一把锁内写入：访问日志随时可能取快照（例如客户端断开 499 时立即取），
-// 不会记下模型已是源模型、没有 fallback_from，账户与通道却还是目标模型的一半状态
-func RestoreAccessLogSource(ctx context.Context, model string, account string, channel string) {
+// AccessLogSource 为额度用完改用其他模型之前、源模型运行结束时请求日志记下的值（见 RestoreAccessLogSource）：账户与通道可以为空（源模型候选全部冷却、
+// 一次也没有发出），Config 为源模型的生成参数，MaxOutputAdjusted 为最大输出采用的、与客户端的值不同的值（没有不同、没有发出时为 0）
+type AccessLogSource struct {
+	Model, Account, Channel string
+	Config                  aistudio.GenerationConfig
+	MaxOutputAdjusted       int64
+}
+
+// RestoreAccessLogSource 把请求日志与用量账本的模型恢复为源模型、清除改用标记（fallback_from），账户、通道与生成参数恢复为 source 里的值：
+// 额度用完改用其他模型、所有目标也都不可用而按源模型的错误结束时，恢复为源模型运行结束时的值，不记成目标模型最后用过的账户、通道与参数（seed 改用时
+// 没有改，不用恢复）。各项在同一把锁内写入：访问日志随时可能取快照（例如客户端断开 499 时立即取），不会记下模型已是源模型、没有 fallback_from，
+// 账户与通道却还是目标模型的一半状态
+func RestoreAccessLogSource(ctx context.Context, source AccessLogSource) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
-		metadata.model, metadata.fallbackFrom = strings.TrimPrefix(strings.TrimSpace(model), "models/"), ""
-		metadata.account, metadata.channel = strings.TrimSpace(account), strings.TrimSpace(channel)
+		metadata.model, metadata.fallbackFrom = strings.TrimPrefix(strings.TrimSpace(source.Model), "models/"), ""
+		metadata.account, metadata.channel = strings.TrimSpace(source.Account), strings.TrimSpace(source.Channel)
+		metadata.setModelConfigLocked(source.Config, source.MaxOutputAdjusted)
 		metadata.mu.Unlock()
 	}
 }
@@ -486,20 +500,65 @@ func (metadata *accessLogMetadata) setGenerationResult(
 func (metadata *accessLogMetadata) setGenerationConfig(config aistudio.GenerationConfig) {
 	metadata.mu.Lock()
 	metadata.generation = true
-	metadata.temperature = formatLogFloat(config.Temperature)
-	metadata.topP = formatLogFloat(config.TopP)
-	metadata.topK = formatLogTopK(config.TopK)
-	metadata.thinking = formatLogThinking(config)
-	metadata.maxOutputTokens = formatLogInt(config.MaxOutputTokens)
+	metadata.setModelConfigLocked(config, 0)
 	metadata.seed = formatLogInt(config.Seed)
 	metadata.mu.Unlock()
 }
 
-// MarkAccessLogMaxOutputRaised 记下最大输出被提高到下限（实际值不超过模型上限）
-func MarkAccessLogMaxOutputRaised(ctx context.Context, floor int64) {
+// setModelConfigLocked 写入 seed 以外的生成参数，adjusted 为最大输出采用的、与客户端的值不同的值（没有不同、还没发送时为 0）；调用方持有 metadata.mu
+func (metadata *accessLogMetadata) setModelConfigLocked(config aistudio.GenerationConfig, adjusted int64) {
+	metadata.temperature = formatLogFloat(config.Temperature)
+	metadata.topP = formatLogFloat(config.TopP)
+	metadata.topK = formatLogTopK(config.TopK)
+	metadata.thinking = formatLogThinking(config)
+	metadata.maxOutputTokens, metadata.maxOutputClient = formatLogInt(config.MaxOutputTokens), 0
+	if config.MaxOutputTokens != nil {
+		metadata.maxOutputClient = *config.MaxOutputTokens
+	}
+	metadata.maxOutputAdjusted = adjusted
+}
+
+// maxOutputLocked 返回最大输出一栏：客户端的值（没给时为“默认”），发送时被下限提高时追加“，已提高到 N”，按官网分段时被封顶追加“，已封顶到 N”，
+// long-、full- 请求按总上限（LONG_OUTPUT_MAX_TOKENS）发送时照两者的大小写其中一种
+// （tools/diag_truncation.sh 按这两种写法取实际值，tools/diag_regen.sh 去掉它们只留客户端的值）；调用方持有 metadata.mu
+func (metadata *accessLogMetadata) maxOutputLocked() string {
+	if metadata.maxOutputAdjusted <= 0 {
+		return metadata.maxOutputTokens
+	}
+	verb := "，已提高到 "
+	if metadata.maxOutputAdjusted < metadata.maxOutputClient {
+		verb = "，已封顶到 "
+	}
+	return metadata.maxOutputTokens + verb + strconv.FormatInt(metadata.maxOutputAdjusted, 10)
+}
+
+// SetAccessLogMaxOutputAdjusted 记下这次尝试发送时采用的最大输出 adjusted：被下限（MIN_OUTPUT_TOKENS）提高到的值（不超过所选账户的模型上限），不带前缀的
+// 请求按官网分段时封顶到的总上限，或 long-、full- 请求的总上限（与客户端的值不同时），都没有时为 0。每次尝试都写，请求日志以最后一次尝试
+// 为准。还没有发送过时不写（request.started 只有客户端的值）
+func SetAccessLogMaxOutputAdjusted(ctx context.Context, adjusted int64) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
-		metadata.maxOutputTokens += "，已提高到 " + strconv.FormatInt(floor, 10)
+		metadata.maxOutputAdjusted = adjusted
+		metadata.mu.Unlock()
+	}
+}
+
+// AccessLogMaxOutputAdjusted 返回请求日志当前记下的 SetAccessLogMaxOutputAdjusted 的值（额度用完改用其他模型时记下源模型运行结束时的值，见 RestoreAccessLogSource）
+func AccessLogMaxOutputAdjusted(ctx context.Context) int64 {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		defer metadata.mu.Unlock()
+		return metadata.maxOutputAdjusted
+	}
+	return 0
+}
+
+// SetAccessLogFallbackConfig 额度用完改用其他模型时改记按目标模型整理过的生成参数（思考强度按目标模型重新映射）。seed 不随模型变，保留原来的值与
+// 已追加的说明（“（已忽略）”“已加随机后缀”，见 MarkAccessLogSeedIgnored、MarkAccessLogSeedNote）；最大输出的“已提高到”“已封顶到”等目标模型发送时再写
+func SetAccessLogFallbackConfig(ctx context.Context, config aistudio.GenerationConfig) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.setModelConfigLocked(config, 0)
 		metadata.mu.Unlock()
 	}
 }
@@ -601,7 +660,7 @@ func (metadata *accessLogMetadata) snapshot() accessLogSnapshot {
 		inputMessages: metadata.inputMessages, inputTextChars: metadata.inputTextChars,
 		inputMedia: metadata.inputMedia, inputMediaBytes: metadata.inputMediaBytes, inputFiles: metadata.inputFiles,
 		temperature: metadata.temperature, topP: metadata.topP, topK: metadata.topK,
-		thinking: metadata.thinking, maxOutputTokens: metadata.maxOutputTokens, seed: metadata.seed, requestID: metadata.requestID,
+		thinking: metadata.thinking, maxOutputTokens: metadata.maxOutputLocked(), seed: metadata.seed, requestID: metadata.requestID,
 		queueWait: metadata.queueWait, proof: metadata.proof,
 		attempts: slices.Clone(metadata.attempts), authorized: metadata.authorized, warmup: metadata.warmup, disconnect: metadata.disconnect,
 		truncation: metadata.truncation,
@@ -878,9 +937,10 @@ func SetAccessLogRecovery(ctx context.Context, rounds int, recovery string) {
 	})
 }
 
-// SetAccessLogTail 写入最终可见正文的结尾形态（空串为没有正文，其余为 fence、tag、end、open，不含内容）
-func SetAccessLogTail(ctx context.Context, tail string) {
-	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.tail = tail })
+// SetAccessLogTail 写入最终可见正文的两个结尾形态（不含内容）：tail 为 v1 口径（空串为没有正文，其余为 fence、tag、end、open），
+// kind 为新口径（账本 tail_kind，取值见 internal/replytail 的包注释）
+func SetAccessLogTail(ctx context.Context, tail string, kind string) {
+	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.tail, truncation.tailKind = tail, kind })
 }
 
 // SetAccessLogRequestFlags 写入请求形态标志（逗号分隔，只有标志，不含命中的文字）
@@ -983,7 +1043,7 @@ func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handle
 				TruncationObserved: snapshot.truncation.observed, Stream: snapshot.truncation.stream,
 				Delivered: snapshot.truncation.delivered, OutBytes: snapshot.truncation.outBytes,
 				Rounds: snapshot.truncation.rounds, Recovery: snapshot.truncation.recovery, Tail: snapshot.truncation.tail,
-				RequestFlags: snapshot.truncation.flags, Interrupts: snapshot.truncation.interrupts,
+				TailKind: snapshot.truncation.tailKind, RequestFlags: snapshot.truncation.flags, Interrupts: snapshot.truncation.interrupts,
 			})
 		}
 		if aborted {

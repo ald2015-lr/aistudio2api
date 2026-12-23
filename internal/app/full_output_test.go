@@ -323,8 +323,7 @@ func TestFullOutputHeldFirstRound(t *testing.T) {
 				states := watchRequestStates(t, service)
 				gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 10*time.Second)
 				request := deadlineRequest("req-full-held")
-				limit := int64(8192)
-				request.Config.MaxOutputTokens = &limit
+				request.LongOutputDefaultTokens = 8192
 				request.FullOutput = true
 				result := runDeadlineRequest(t, service, states, request, gc)
 				if calls := upstream.accounts(); len(calls) != test.calls {
@@ -386,8 +385,7 @@ func TestFullOutputHeldDeadlineEnds(t *testing.T) {
 				states := watchRequestStates(t, service)
 				gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, test.total)
 				request := deadlineRequest("req-full-held-deadline")
-				limit := int64(8192)
-				request.Config.MaxOutputTokens = &limit
+				request.LongOutputDefaultTokens = 8192
 				request.FullOutput = true
 				request.AntiTruncation = &aistudio.AntiTruncationOptions{MaxRounds: aistudio.AntiTruncationDefaultRounds, FailureError: test.failure}
 				if test.planless {
@@ -459,7 +457,7 @@ func TestFullOutputDurationAndDrain(t *testing.T) {
 				// 总时长上限 800ms：第二轮等窗口 700ms、上游 200ms，整段 900ms；不重新计算时第二轮在 800ms 被结束
 				gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 800*time.Millisecond)
 				request := deadlineRequest("req-full-duration")
-				request.LongOutput, request.FullOutput, request.LongOutputDefaultTokens = test.long, test.full, 300
+				request.LongOutput, request.FullOutput, request.LongOutputDefaultTokens = test.long, test.full, 356
 				result := runDeadlineRequest(t, service, states, request, gc)
 				outcome := summarizeLongRound(result)
 				if result.err != nil || result.state != "completed" || outcome.text != test.text || outcome.finish != test.finish || outcome.usages != 1 {
@@ -542,12 +540,12 @@ func TestPrepareAntiTruncationFull(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 356)
 	request := deadlineRequest("req-full-prepare")
 	request.FullOutput = true
 	service.prepareAntiTruncation(&request)
 	if !request.FullOutput || request.AntiTruncation == nil || request.AntiTruncation.MaxRounds != aistudio.AntiTruncationDefaultRounds ||
-		request.AntiTruncation.FailureError || request.LongOutputDefaultTokens != 300 || progressLogged(service, fullOutputStackedNote) {
+		request.AntiTruncation.FailureError || request.LongOutputDefaultTokens != 356 || progressLogged(service, fullOutputStackedNote) {
 		t.Fatalf("full-：%+v", request)
 	}
 	stacked := deadlineRequest("req-full-stacked")
@@ -574,7 +572,7 @@ func TestPrepareAntiTruncationFull(t *testing.T) {
 		t.Fatalf("LONG_OUTPUT_ENABLED=false 时 full- 应照常：%+v", longOff)
 	}
 	// ANTI_TRUNCATION_ENABLED=false：full- 去掉前缀按普通请求处理，写一行说明
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 356)
 	service.setAntiTruncation(antiTruncationSettings{enabled: false, maxRounds: 5, wrap: true})
 	disabled := deadlineRequest("req-full-disabled")
 	disabled.FullOutput = true
@@ -682,8 +680,7 @@ func TestFullOutputHoldWaitLog(t *testing.T) {
 		states := watchRequestStates(t, service)
 		gc := newGenerateContext(service.lifecycle, time.Now(), time.Minute, time.Hour)
 		request := deadlineRequest("req-full-wait")
-		limit := int64(8192)
-		request.Config.MaxOutputTokens = &limit
+		request.LongOutputDefaultTokens = 8192
 		request.FullOutput = true
 		result := runDeadlineRequest(t, service, states, request, gc)
 		if outcome := summarizeLongRound(result); result.err != nil || outcome.text != "第一段，第二段。" || outcome.finish != "stop" {
@@ -753,7 +750,7 @@ func TestDowngradeGuardReceivedAt(t *testing.T) {
 func runFullChannelRequest(t *testing.T, service *trackedService, recorder *channelRecorder, id string) []string {
 	t.Helper()
 	request := aistudio.GenerateRequest{
-		ID: id, Model: streamTestModel, FullOutput: true, LongOutputDefaultTokens: 300,
+		ID: id, Model: streamTestModel, FullOutput: true, LongOutputDefaultTokens: 356,
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
 	}
 	before := len(recorder.called())
@@ -802,7 +799,7 @@ func TestFullOutputChannelSelection(t *testing.T) {
 	*now = now.Add(buildPauseInterval + time.Minute + buildProbeRelax)
 	upstream.recovered.Store(true)
 	request := aistudio.GenerateRequest{
-		ID: "req-full-probe", Model: buildOffShared, FullOutput: true, LongOutputDefaultTokens: 300,
+		ID: "req-full-probe", Model: buildOffShared, FullOutput: true, LongOutputDefaultTokens: 356,
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
 	}
 	requestCtx, requestCancel := context.WithTimeout(probeService.lifecycle, 20*time.Second)
@@ -828,8 +825,7 @@ func TestFullOutputSwitchBeforeContent(t *testing.T) {
 	states := watchRequestStates(t, service)
 	gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request := deadlineRequest("req-full-switch")
-	limit := int64(8192)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 8192
 	request.FullOutput = true
 	result := runDeadlineRequest(t, service, states, request, gc)
 	outcome := summarizeLongRound(result)

@@ -65,7 +65,7 @@ func TestContinuationPrefillSharedWithClientPrefill(t *testing.T) {
 	client := longClient(t, upstream, model, defaults)
 	notes := &noteRecorder{}
 	request := longRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	summary, calls, progress := runLong(t, client, upstream, notes.context(context.Background()), request)
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 {
 		t.Fatalf("调用=%d 正文=%q 错误=%v", len(calls), summary.text, summary.errs)
@@ -102,7 +102,7 @@ func TestContinuationPrefillSharedWithClientPrefill(t *testing.T) {
 	}
 	client = longClient(t, upstream, model, defaults)
 	request = clientPrefillRequest(model.ID)
-	request.LongOutput, request.LongOutputDefaultTokens = true, 300
+	request.LongOutput, request.LongOutputDefaultTokens = true, 356
 	summary, calls, progress = runLong(t, client, upstream, context.Background(), request)
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 {
 		t.Fatalf("调用=%d 正文=%q 错误=%v", len(calls), summary.text, summary.errs)
@@ -128,7 +128,7 @@ func TestContinuationPrefillTrailerRejection(t *testing.T) {
 		},
 	}
 	request := longRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
 		t.Fatalf("调用=%d 正文=%q 错误=%v 结束=%v", len(calls), summary.text, summary.errs, summary.finishes)
@@ -160,7 +160,7 @@ func TestLongOutputFirstRoundPrefillRetryError(t *testing.T) {
 		gate: recorder.send,
 	}
 	request := clientPrefillRequest(model.ID)
-	request.LongOutput, request.LongOutputDefaultTokens = true, 300
+	request.LongOutput, request.LongOutputDefaultTokens = true, 356
 	_, err := longClient(t, upstream, model, defaults).Generate(ContextWithAccountLease(context.Background(), lease), request)
 	var retry *PrefillRetryError
 	if !errors.As(err, &retry) || !strings.Contains(retry.Denied, "每分钟名额 1/1") {

@@ -48,9 +48,12 @@ import {
   trialPlanSnapshotValue,
 } from '@/trialPlan'
 import {
+  antiTruncationBlockRetriesMax,
+  antiTruncationBlockRetriesValid,
   antiTruncationFormFields,
   antiTruncationRoundsMax,
   antiTruncationRoundsValid,
+  antiTruncationTailCheckValid,
 } from '@/antiTruncation'
 import {
   autoBuiltinToolsDefault,
@@ -138,6 +141,9 @@ type EditableKey =
   | 'anti_truncation_enabled'
   | 'anti_truncation_max_rounds'
   | 'anti_truncation_nonstream_failure'
+  | 'anti_truncation_block_retries'
+  | 'anti_truncation_block_switch'
+  | 'anti_truncation_tail_check'
   | 'full_output_wrap'
   | 'auto_builtin_tools'
   | 'downgrade_guard'
@@ -207,6 +213,9 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'anti_truncation_enabled',
   'anti_truncation_max_rounds',
   'anti_truncation_nonstream_failure',
+  'anti_truncation_block_retries',
+  'anti_truncation_block_switch',
+  'anti_truncation_tail_check',
   'full_output_wrap',
   'auto_builtin_tools',
   'downgrade_guard',
@@ -372,9 +381,9 @@ const form = reactive<ServiceConfig>({
   ignore_client_seed: false,
   repeat_prompt_nonce: true,
   abnormal_finish_error: false,
-  min_output_tokens: 60000,
+  min_output_tokens: 0,
   long_output_enabled: true,
-  long_output_max_tokens: 262144,
+  long_output_max_tokens: 65536,
   ...antiTruncationFormFields({}),
   auto_builtin_tools: autoBuiltinToolsDefault,
   downgrade_guard: defaultDowngradeGuard(),
@@ -873,7 +882,7 @@ function validate(value: ServiceConfig): string {
   if (typeof floor !== 'number' || !Number.isInteger(floor) || floor < 0) {
     return tf('settings.invalidNumber', { field: label('settings.minOutputTokens') })
   }
-  // 自动续写的默认总上限可以为 0（不模拟续写），最大 1048576（与官网自动续写的总量相同）
+  // long-、full- 的总上限可以为 0（不延长），最大 1048576（与官网自动续写的总量相同）
   const longTotal = value.long_output_max_tokens
   if (
     typeof longTotal !== 'number' ||
@@ -886,6 +895,14 @@ function validate(value: ServiceConfig): string {
   // 每个请求最多救援轮数为 0（不发救援轮）到 8 的整数（旧版服务端不返回时没有这一项），与服务端 ANTI_TRUNCATION_MAX_ROUNDS 的校验一致
   if (!antiTruncationRoundsValid(value.anti_truncation_max_rounds)) {
     return t('settings.invalidAntiTruncationMaxRounds')
+  }
+  // 内容拦截后最多再换几种写法为 0（按原规则）到 3 的整数（旧版服务端不返回时没有这一项），与服务端 ANTI_TRUNCATION_BLOCK_RETRIES 的校验一致
+  if (!antiTruncationBlockRetriesValid(value.anti_truncation_block_retries)) {
+    return t('settings.invalidAntiTruncationBlockRetries')
+  }
+  // 结尾核对为 off，或 fence、tag 中的一个或两个（旧版服务端不返回时没有这一项），与服务端 ANTI_TRUNCATION_TAIL_CHECK 的校验一致
+  if (!antiTruncationTailCheckValid(value.anti_truncation_tail_check)) {
+    return t('settings.invalidAntiTruncationTailCheck')
   }
   // 自动打开内置工具为 off、fallback 或 early（旧版服务端不返回时没有这一项），与服务端 AUTO_BUILTIN_TOOLS 的校验一致
   if (!autoBuiltinToolsValid(value.auto_builtin_tools)) {
@@ -1375,7 +1392,7 @@ watch(
       form.overload_pause = config.overload_pause ?? '15s'
       // 额度试探并发数：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这个字段）
       form.quota_probe_limit = config.quota_probe_limit ?? 1
-      // 抗截断的 4 项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这几个字段；新版服务端总是返回）
+      // 抗截断的 7 项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这几个字段；新版服务端总是返回）
       Object.assign(form, antiTruncationFormFields(config))
       // 自动打开内置工具：旧版服务端不返回时按默认 early 显示（保存时旧版服务端忽略这个字段；新版服务端总是返回）
       form.auto_builtin_tools = autoBuiltinToolsFormField(config)
@@ -2765,6 +2782,66 @@ onBeforeUnmount(() => {
               <HelpText
                 class="mt-2 block text-xs text-gray-500"
                 :text="t('settings.antiTruncationNonstreamFailureHelp')"
+              />
+            </label>
+          </HelpField>
+          <HelpField>
+            <label class="block">
+              <span class="mb-2 block text-sm font-medium text-gray-300">{{
+                t('settings.antiTruncationBlockRetries')
+              }}</span>
+              <input
+                v-model.number="form.anti_truncation_block_retries"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                type="number"
+                min="0"
+                :max="antiTruncationBlockRetriesMax"
+                step="1"
+                required
+                data-testid="settings-anti-truncation-block-retries"
+              />
+              <HelpText
+                class="mt-2 block text-xs text-gray-500"
+                :text="t('settings.antiTruncationBlockRetriesHelp')"
+              />
+            </label>
+          </HelpField>
+          <HelpField>
+            <label class="flex items-start gap-3">
+              <input
+                v-model="form.anti_truncation_block_switch"
+                class="mt-0.5 h-4 w-4 accent-blue-500"
+                type="checkbox"
+                data-testid="settings-anti-truncation-block-switch"
+              />
+              <span>
+                <span class="block text-sm font-medium text-gray-300">{{
+                  t('settings.antiTruncationBlockSwitch')
+                }}</span>
+                <HelpText
+                  class="mt-1 block text-xs text-gray-500"
+                  :text="t('settings.antiTruncationBlockSwitchHelp')"
+                />
+              </span>
+            </label>
+          </HelpField>
+          <HelpField>
+            <label class="block">
+              <span class="mb-2 block text-sm font-medium text-gray-300">{{
+                t('settings.antiTruncationTailCheck')
+              }}</span>
+              <input
+                v-model.trim="form.anti_truncation_tail_check"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="fence,tag"
+                data-testid="settings-anti-truncation-tail-check"
+              />
+              <HelpText
+                class="mt-2 block text-xs text-gray-500"
+                :text="t('settings.antiTruncationTailCheckHelp')"
               />
             </label>
           </HelpField>

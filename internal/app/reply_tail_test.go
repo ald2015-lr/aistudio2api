@@ -1,63 +1,38 @@
 package app
 
-import (
-	"strings"
-	"testing"
-)
+import "testing"
 
-// TestReplyTail 结尾形态（账本 tail 列）：没有正文为空串；代码块没闭合为 fence；停在标签里或自定义标签没闭合为 tag（HTML 元素与
-// 自闭合标签不算）；以句末符号、右括号或右引号、*、~、>、—、反引号或 emoji 结尾为 end；其余为 open
-func TestReplyTail(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		chunks []string
-		want   string
-	}{
-		{name: "没有正文", want: ""},
-		{name: "只有空白", chunks: []string{"\n  \n"}, want: ""},
-		{name: "句号", chunks: []string{"这是一段完整的回答。"}, want: "end"},
-		{name: "末尾空白不算", chunks: []string{"Done!", "\n\n"}, want: "end"},
-		{name: "停在句中", chunks: []string{"他转过身，看见了"}, want: "open"},
-		{name: "英文停在句中", chunks: []string{"The answer is"}, want: "open"},
-		{name: "星号", chunks: []string{"*她笑了*"}, want: "end"},
-		{name: "直角引号", chunks: []string{"「走吧」"}, want: "end"},
-		{name: "波浪号与破折号", chunks: []string{"好呀~"}, want: "end"},
-		{name: "破折号", chunks: []string{"然而——"}, want: "end"},
-		{name: "emoji", chunks: []string{"晚安🌙"}, want: "end"},
-		{name: "带变体选择符的 emoji", chunks: []string{"好的❤️"}, want: "end"},
-		{name: "右括号", chunks: []string{"（完）"}, want: "end"},
-		{name: "代码块没闭合", chunks: []string{"示例：\n```go\nfunc main() {\n"}, want: "fence"},
-		{name: "代码块闭合", chunks: []string{"示例：\n```go\nfunc main() {}\n```\n"}, want: "end"},
-		{name: "栅栏跨块到达", chunks: []string{"示例：\n`", "``\ncode\n``", "`\n说明完毕。"}, want: "end"},
-		{name: "缩进的栅栏", chunks: []string{"1. 步骤\n   ```\n   ls\n"}, want: "fence"},
-		{name: "停在标签里", chunks: []string{"<status>ok</status>\n<div class=\"a"}, want: "tag"},
-		{name: "自定义标签没闭合", chunks: []string{"<status>\nHP 100\n"}, want: "tag"},
-		{name: "自定义标签闭合", chunks: []string{"<status>\nHP 100\n</status>"}, want: "end"},
-		{name: "闭合后正文停在句中", chunks: []string{"<thinking>想一想</thinking>\n然后他"}, want: "open"},
-		{name: "HTML 元素不算", chunks: []string{"<p>第一段<br>第二段"}, want: "open"},
-		{name: "自闭合标签不算", chunks: []string{"分隔 <divider/> 结束。"}, want: "end"},
-		{name: "代码里的尖括号不算", chunks: []string{"```java\nList<String> a;\n```\n用法如上。"}, want: "end"},
-		{name: "行内代码里的尖括号不算", chunks: []string{"写成 `Map<K` 即可。"}, want: "end"},
-		{name: "比较符号不算标签", chunks: []string{"当 a < b 时成立。"}, want: "end"},
+// TestReplyTailOutcome 薄包装：write 累计可见正文字节数（账本 out_bytes）并把正文交给 replytail，tail 取 LegacyTail、kind 取 Kind，
+// delivered 只由转发循环置；结尾形态的规则与用例在 internal/replytail（TestReplyTailLegacyUnchanged、TestReplyTailV2Corpus）
+func TestReplyTailOutcome(t *testing.T) {
+	outcome := newReplyOutcome("")
+	if outcome.delivered || outcome.bytes != 0 || outcome.tail() != "" || outcome.kind() != "" {
+		t.Fatalf("空观测：delivered=%v、字节 %d、结尾形态 %q/%q", outcome.delivered, outcome.bytes, outcome.tail(), outcome.kind())
+	}
+	written := ""
+	for _, step := range []struct{ text, tail, kind string }{
+		{text: "", tail: "", kind: ""},
+		{text: "示例：\n`", tail: "end", kind: "end"},
+		{text: "``go\nfunc main() {}\n", tail: "fence", kind: "fence"},
+		{text: "```\n<status>", tail: "tag", kind: "tag"},
+		{text: "HP 100</status>\n完成。", tail: "end", kind: "end"},
+		{text: "\n下一步：", tail: "open", kind: "colon"},
 	} {
-		outcome := newReplyOutcome()
-		for _, chunk := range test.chunks {
-			outcome.write(chunk)
-		}
-		if got := outcome.tail(); got != test.want {
-			t.Errorf("%s：结尾形态 = %q，期望 %q", test.name, got, test.want)
+		outcome.write(step.text)
+		written += step.text
+		if outcome.bytes != int64(len(written)) || outcome.tail() != step.tail || outcome.kind() != step.kind || outcome.delivered {
+			t.Fatalf("写入 %q 之后：字节 %d（期望 %d）、结尾形态 %q/%q（期望 %q/%q）、delivered=%v",
+				step.text, outcome.bytes, len(written), outcome.tail(), outcome.kind(), step.tail, step.kind, outcome.delivered)
 		}
 	}
-	// 只保留末尾 2 KB：很长的回复前面开过代码块又闭合、末尾的自定义标签没闭合
-	outcome := newReplyOutcome()
-	outcome.write("```\n" + strings.Repeat("代码行\n", 2000) + "```\n")
-	outcome.write(strings.Repeat("正文。", 1000) + "<status>")
-	if window, trimmed := outcome.tailWindow(); outcome.tail() != "tag" || len(window) > replyTailWindow || !trimmed ||
-		len(outcome.window) > 2*replyTailWindow {
-		t.Fatalf("长回复：结尾形态 = %q、判断窗口 %d 字节、保留 %d 字节、总字节 %d", outcome.tail(), len(window), len(outcome.window), outcome.bytes)
+	outcome.noteCall()
+	if outcome.tail() != "open" || outcome.kind() != "call" {
+		t.Fatalf("正文之后交出函数调用：结尾形态 %q/%q，期望 open/call", outcome.tail(), outcome.kind())
 	}
-	outcome.write("……</status>")
-	if got := outcome.tail(); got != "end" {
-		t.Fatalf("长回复闭合后：结尾形态 = %q，期望 end", got)
+	// 预填充只进 tail_kind：不算字节，tail 不看它
+	prefilled := newReplyOutcome("```json\n")
+	prefilled.write("{\"a\": 1}\n```\n")
+	if prefilled.bytes != int64(len("{\"a\": 1}\n```\n")) || prefilled.tail() != "fence" || prefilled.kind() != "end" {
+		t.Fatalf("预填充 ```json：字节 %d、结尾形态 %q/%q，期望 fence/end", prefilled.bytes, prefilled.tail(), prefilled.kind())
 	}
 }

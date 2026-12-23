@@ -3,6 +3,7 @@ package aistudio
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"time"
@@ -13,8 +14,13 @@ import (
 // （AccountCoolingDownError 且冷却类别为每日限额或分钟限额/限流，判定表第 14a 行）——而这个请求允许换号（GenerateRequest.ResumeSwitch，3.12.4）、
 // 换号次数还没用完（每请求最多 resumeMaxSwitches 次）时，续写循环不体面结束：先报告一次“准备换号”的进度（ContinuationSwitching，只写日志、
 // 不处理账号状态），关闭这一轮的响应体，交出 *ResumableError（续写状态 + 原因）。这一轮及以前的用量、结束事件都不发出，留在状态里。
-// 拦截类原因、策略提示帧嫌疑、504、过载（码 14 或 503 high demand）、403、由 403 写入的冷却（需要验证账号、单模型 403 阶梯冷却、连续 403 自动暂停）
-// 与其他冷却、MALFORMED_RESPONSE 一律不走这条路（判定表的白名单只认上面三种）。
+// 拦截类原因（内容类拦截阶梯第 4 级的拦截换号除外，见下）、策略提示帧嫌疑、504、过载（码 14 或 503 high demand）、403、由 403 写入的冷却（需要验证账号、
+// 单模型 403 阶梯冷却、连续 403 自动暂停）与其他冷却、MALFORMED_RESPONSE 一律不走这条路（判定表的白名单只认上面三种）。
+//
+// 拦截换号（docs/anti-truncation.md 3.12、3.14.6，ANTI_TRUNCATION_BLOCK_SWITCH，默认关闭）：内容类拦截（safety、recitation、blocklist、
+// prohibited_content、spii）的救援阶梯走到第 4 级时，这一级可以改在新账号上发，每请求最多 blockMaxSwitches 次、计入上面的 resumeMaxSwitches。
+// 同样交出 *ResumableError，Cause 为 *BlockedSwitchError（不是账号失败）：生成服务据此可换号，但旧账号不冷却、不复核、不记 4xx 证据、不计连续失败、
+// 不退避、不计出口失败。账号级或未知的拦截原因（pup_limited_disabled、escalation、provider_N、model_armor 等）一律不换号。
 //
 // full- 请求在扣住阶段：*ResumableError 就是 Generate 交给 app 的“首个事件”错误，app 的换号循环把状态挂到下一次尝试的 GenerateRequest.Resume 上，
 // 限定 Playground。long- 请求已交出（at7b）：*ResumableError 作为流内错误交给 app 的转发，转发不交给客户端，按流内错误处理旧账号一次、释放旧租约，
@@ -31,12 +37,32 @@ import (
 // app 换号循环原有的额度换号上限与登录失效换号上限同时生效，先到先停
 const resumeMaxSwitches = 2
 
-// 救援换号的原因（写进日志，docs/anti-truncation.md 3.12.5 的写法）
+// blockMaxSwitches 为每请求最多因拦截换号的次数（docs/anti-truncation.md 3.12.3、3.14.6）：同时计入 resumeMaxSwitches
+const blockMaxSwitches = 1
+
+// 救援换号的原因（写进日志，docs/anti-truncation.md 3.12.5 的写法）；ResumeCauseBlockedFormat 为拦截换号的原因（%s 为拦截原因，如 prohibited_content）
 const (
-	ResumeCauseQuota   = "额度用完（429）"
-	ResumeCauseAuth    = "登录失效（401）"
-	ResumeCauseCooling = "账号额度冷却（由 429 写入）"
+	ResumeCauseQuota         = "额度用完（429）"
+	ResumeCauseAuth          = "登录失效（401）"
+	ResumeCauseCooling       = "账号额度冷却（由 429 写入）"
+	ResumeCauseBlockedFormat = "上游拦截（%s）"
 )
+
+// BlockedSwitchError 为拦截救援阶梯第 4 级换号接着写的原因（ResumableError.Cause；只写日志与尝试记录，不进客户端文本）。生成服务据此按可换号处理，
+// 但不冷却、不复核、不记 4xx 证据、不计连续失败、不退避、不计出口失败（docs/anti-truncation.md 3.12.2、3.14.6）。Reason 为拦截原因（中断记录的写法）
+type BlockedSwitchError struct {
+	Reason string
+}
+
+func (e *BlockedSwitchError) Error() string {
+	return fmt.Sprintf(ResumeCauseBlockedFormat, e.Reason)
+}
+
+// BlockedSwitch 判断错误链上有 *BlockedSwitchError（穿过 ResumableError.Unwrap）：这次交出的续写状态是拦截换号，不是账号失败
+func BlockedSwitch(err error) bool {
+	var blocked *BlockedSwitchError
+	return errors.As(err, &blocked)
+}
 
 // ResumeState 为救援换号交出的续写状态（docs/anti-truncation.md 3.12.2 共同部分第 1 条）：已写正文与可见片段（含代码执行片段）、之前各轮的来源事件
 // （带轮次，在 full- 的扣住内容里）、合并用量、累计输出与输出总上限、救援计数（已用救援轮数、触发码与标志，见 rescueRun）、每请求 1 次的各类计数与
@@ -54,8 +80,8 @@ type ResumeState struct {
 	history roundHistory
 	visible int
 	called  bool
-	// output 为累计输出 token，total 为输出总上限（思考耗尽重发后改过），firstLimit 为第一轮实际发送的上限
-	output, total, firstLimit int64
+	// output 为累计输出 token，spent 为其中计入总上限的部分（见 decodeRounds），total 为输出总上限，firstLimit 为第一轮实际发送的上限
+	output, spent, total, firstLimit int64
 	// next 为接着发的那一轮（换号后的第 0 轮），round 为它的轮次（从 0 计）
 	next  nextRound
 	round int
@@ -79,7 +105,7 @@ type ResumeState struct {
 }
 
 // ResumableError 为续写循环因账号失败交出续写状态、请生成服务换号接着写（第 7 步，docs/anti-truncation.md 3.12）。Cause 为这一轮的错误（429、401
-// 或发出前被冷却拦下），Reason 为写进日志的中文原因（ResumeCause*），Round 为出错的这一轮（从 1 计），Bytes 为已写的可见正文字节数；Output 为
+// 或发出前被冷却拦下；拦截换号时为 *BlockedSwitchError），Reason 为写进日志的中文原因（ResumeCause*），Round 为出错的这一轮（从 1 计），Bytes 为已写的可见正文字节数；Output 为
 // 这次 Generate（这个账号）已有上游输出（“已有上游输出”标记）：换号循环据此处理账号状态时不升档（applyQuotaCooldown 的 escalate 为假，共同部分
 // 第 3 条）。换号后第 0 轮还没有任何输出就又遇到 429/401 时为假（这个账号没有出过字，按普通的首事件错误处理，也不占每请求 2 次的换号次数）
 type ResumableError struct {
@@ -136,7 +162,7 @@ func resumeSwitchCause(err error) (string, bool) {
 }
 
 // switchVerdict 为以账号失败结束的一轮给出换号接着写的判定（调用方已排除上游拦截（拦截类完成帧之后的流尾错误按错误体面结束，救援轮的请求被拦截
-// 按第 17 行续写）、策略提示帧嫌疑、本轮有工具调用、第一轮还没交出内容与可续写的错误）：请求允许换号、换号次数没用完、错误是 resumeSwitchCause 认的原因时，判定为一轮“换号后的续写轮”（断点续写的写法，触发码 switch，占救援轮数；
+// 按第 17 行续写；内容类拦截阶梯第 4 级另走 BlockedSwitchError，见 rescueRun.blockSwitchVerdict）、策略提示帧嫌疑、本轮有工具调用、第一轮还没交出内容与可续写的错误）：请求允许换号、换号次数没用完、错误是 resumeSwitchCause 认的原因时，判定为一轮“换号后的续写轮”（断点续写的写法，触发码 switch，占救援轮数；
 // 只交出了思考时不带模型轮、思考降到最低）。resend 为这一轮没有任何输出（发送阶段就失败、或一个事件都没收到）：换号后原样重发这一轮（救援轮在决定时
 // 已计入救援轮数、不另占；延长轮这时占一轮救援，见 decodeRounds）。结构化输出的“只体面结束”计划照常体面结束（rescueVerdict）；官网续写在之前的轮次
 // 已交出函数调用或媒体输出之后不换号（换号后要改用模拟续写，放不进已交出的调用，由 decodeRounds 改按账号失败体面结束）

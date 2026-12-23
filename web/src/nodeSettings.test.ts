@@ -47,6 +47,35 @@ describe('nodeSettingGroups', () => {
     const off = rows({ trial_plan_mode: 'off', trial_plan_recheck_days: 0 })
     assert.deepEqual(off.get('trial_plan_recheck_days')?.value, { kind: 'text', text: '0' })
   })
+  test('抗截断的内容拦截与结尾核对：有标签，按数字、开关与原文显示，排在一起', () => {
+    const got = rows({
+      anti_truncation_block_retries: 0,
+      anti_truncation_block_switch: false,
+      anti_truncation_tail_check: 'fence,tag',
+      full_output_wrap: true,
+    })
+    assert.deepEqual(
+      [...got.values()].slice(-4).map((row) => [row.key, row.label, row.value]),
+      [
+        [
+          'anti_truncation_block_retries',
+          'settings.antiTruncationBlockRetries',
+          { kind: 'text', text: '0' },
+        ],
+        [
+          'anti_truncation_block_switch',
+          'settings.antiTruncationBlockSwitch',
+          { kind: 'bool', on: false },
+        ],
+        [
+          'anti_truncation_tail_check',
+          'settings.antiTruncationTailCheck',
+          { kind: 'text', text: 'fence,tag' },
+        ],
+        ['full_output_wrap', 'settings.fullOutputWrap', { kind: 'bool', on: true }],
+      ],
+    )
+  })
   test('不认识的设置列在“其他”里，不是设置的只读字段不列', () => {
     const groups = nodeSettingGroups({
       brand_new: 'x',

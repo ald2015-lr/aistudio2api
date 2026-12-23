@@ -32,7 +32,8 @@ func migrate(db *sql.DB, log Logger) error {
 	if added || rebuilt > 0 {
 		log("INFO", fmt.Sprintf("请求账本已加入号池列 | 原始记录=%t | 重建汇总表=%d", added, rebuilt))
 	}
-	// 抗截断观测的 9 列（见 truncationColumns）：缺哪列补哪列，旧记录取默认值（stream、delivered 为 -1，即“未知”）
+	// 抗截断观测的 10 列（见 truncationColumns）：缺哪列补哪列，旧记录取默认值（stream、delivered 为 -1，即“未知”）；只有 9 列的账本
+	// （加 tail_kind 之前）只补 tail_kind
 	var columns []string
 	for _, column := range truncationColumns {
 		done, err := addColumn(db, "requests", column.name, `ALTER TABLE requests ADD COLUMN `+column.name+` `+column.definition)

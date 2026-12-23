@@ -20,7 +20,8 @@ import (
 // 抗截断关闭（ANTI_TRUNCATION_ENABLED=false，AntiTruncationOptions.Disabled）时 long- 与第 2 步之前逐字节相同的对照测试（docs/anti-truncation.md
 // 3.2.3、第 5 节第 8 步）：下面的 TestLegacy* 是第 2 步之前（第 1 步提交 27251b9）的 continuation_test.go、continuation_merge_test.go、
 // continuation_admission_test.go 里的 long- 测试原样搬来（只把请求换成抗截断关闭的 long- 请求、把计划与接缝换成冻结的 legacy 实现），
-// 断言的正文、上游请求体、进度与结束事件都是那时的。另有几项补充（legacy 不加结束标记、不发救援轮、经 Build 按普通请求、完成帧后流尾报错照普通请求）
+// 断言的正文、上游请求体、进度与结束事件都是那时的。另有几项补充（legacy 不加结束标记、不发救援轮、经 Build 按普通请求、完成帧后流尾报错照普通请求），
+// 以及与那时不同的两处（策略提示帧嫌疑不发延长轮，官网续写中途出错、没有用量的一轮保留输入）
 
 // legacyOptions 为抗截断关闭时生成服务填写的抗截断参数
 func legacyOptions() *AntiTruncationOptions {
@@ -130,17 +131,16 @@ func TestLegacyOfficialContinuationRounds(t *testing.T) {
 	}
 }
 
-// TestLegacyOfficialContinuationStops 为第 2 步之前（27251b9 的 continuation_test.go）的 TestOfficialContinuationStops 原样搬来、按抗截断关闭的 long- 请求跑：官网续写到客户端给出的总上限（40000）时第二轮按 max_tokens 照常结束；终止原因 22 没有续写 token 时
+// TestLegacyOfficialContinuationStops 为第 2 步之前（27251b9 的 continuation_test.go）的 TestOfficialContinuationStops 原样搬来、按抗截断关闭的 long- 请求跑（总上限改为 LONG_OUTPUT_MAX_TOKENS，所有者 12-23）：官网续写到总上限（40000）时第二轮按 max_tokens 照常结束；终止原因 22 没有续写 token 时
 // 不报错，按 max_tokens 结束；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）
 func TestLegacyOfficialContinuationStops(t *testing.T) {
 	model, defaults := longArgonModel()
-	limit := int64(40000)
 	upstream := &longUpstream{streams: []string{
 		longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
 		longStream(longTextFrame("后", false), longFinishFrame(2, "tok-2", 10, 7232, 7242)),
 	}}
 	request := legacyRequest(model.ID, true)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 40000
 	summary, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 2 || wireConfig(t, calls[1].body)[3] != float64(40000) || summary.text != "前后" ||
 		len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
@@ -158,7 +158,7 @@ func TestLegacyOfficialContinuationStops(t *testing.T) {
 	for _, long := range []bool{false, true} {
 		upstream = &longUpstream{streams: []string{longStream(longTextFrame("短", false), longFinishFrame(2, "tok", 10, 5, 15))}}
 		request := legacyRequest(model.ID, long)
-		request.Config.MaxOutputTokens = &small
+		request.Config.MaxOutputTokens, request.LongOutputDefaultTokens = &small, small
 		_, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 		if len(calls) != 1 || len(calls[0].body) != 11 || calls[0].body[10] != float64(1) || wireConfig(t, calls[0].body)[3] != float64(20000) {
 			t.Fatalf("long=%v 总上限不超过 32768 时应按普通请求发送: %v", long, calls)
@@ -178,7 +178,7 @@ func TestLegacySimulatedContinuationSeam(t *testing.T) {
 			longFinishFrame(1, "", 400, 20, 430, 10)),
 	}}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 370
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 2 {
 		t.Fatalf("调用 %d 次，期望 2", len(calls))
@@ -220,7 +220,7 @@ func TestLegacySimulatedContinuationNativePrefill(t *testing.T) {
 		errs: map[int]error{1: &RPCError{Method: "GenerateContent", StatusCode: http.StatusBadRequest, Code: 3, Message: "Requests ending with a model turn are not supported"}},
 	}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 {
 		t.Fatalf("调用=%d 正文=%q 错误=%v", len(calls), summary.text, summary.errs)
@@ -243,7 +243,7 @@ func TestLegacySimulatedContinuationNativePrefill(t *testing.T) {
 }
 
 // TestLegacySimulatedContinuationStopRules 为第 2 步之前（27251b9 的 continuation_test.go）的 TestSimulatedContinuationStopRules 原样搬来、按抗截断关闭的 long- 请求跑：模拟续写不续写的情形：自然结束、本轮有工具调用、本轮只有思考、本轮上限已由总上限决定、
-// 客户端给出的上限不超过单轮上限（与不带 long- 的请求逐字节相同）、不带 long-（以 max_tokens 结束也只发一次）
+// 总上限不超过单轮上限（与最大输出相同的普通请求逐字节相同）、不带 long-（以 max_tokens 结束也只发一次）
 func TestLegacySimulatedContinuationStopRules(t *testing.T) {
 	model, defaults := longPlainModel("plain-test")
 	type outcome struct {
@@ -251,29 +251,35 @@ func TestLegacySimulatedContinuationStopRules(t *testing.T) {
 		finish string
 	}
 	for _, test := range []struct {
-		name    string
-		long    bool
+		name string
+		long bool
+		// single 为模型的单轮上限（0 为 longPlainModel 的 100）
+		single  int64
 		total   int64
 		limit   *int64
 		streams []string
 		want    outcome
 		stop    string
 	}{
-		{name: "自然结束", long: true, total: 300, streams: []string{longStream(longTextFrame("完", false), longFinishFrame(1, "", 10, 5, 15))},
+		{name: "自然结束", long: true, total: 356, streams: []string{longStream(longTextFrame("完", false), longFinishFrame(1, "", 10, 5, 15))},
 			want: outcome{1, "stop"}, stop: "上游结束"},
-		{name: "工具调用", long: true, total: 300, streams: []string{longStream(longTextFrame("查一下", false), longToolFrame("lookup"), longFinishFrame(2, "", 10, 100, 110))},
+		{name: "工具调用", long: true, total: 356, streams: []string{longStream(longTextFrame("查一下", false), longToolFrame("lookup"), longFinishFrame(2, "", 10, 100, 110))},
 			want: outcome{1, "max_tokens"}, stop: "工具调用"},
-		{name: "只有思考", long: true, total: 300, streams: []string{longStream(longTextFrame("一直在想", true), longFinishFrame(2, "", 10, 0, 110, 100))},
+		{name: "只有思考", long: true, total: 356, streams: []string{longStream(longTextFrame("一直在想", true), longFinishFrame(2, "", 10, 0, 110, 100))},
 			want: outcome{1, "max_tokens"}, stop: "没有新的正文"},
-		{name: "到总上限", long: true, total: 150, streams: []string{
-			longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 100, 110)),
-			// 第二轮的上限已由总上限决定（50）：以 max_tokens 结束就不再续写，即使上游报告的输出（40）还没到总上限
-			longStream(longTextFrame("二", false), longFinishFrame(2, "", 10, 40, 50)),
+		{name: "到总上限", long: true, single: 8192, total: 12288, streams: []string{
+			longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 8192, 8202)),
+			// 第二轮的上限已由总上限决定（4096）：以 max_tokens 结束就不再续写，即使上游报告的输出（3000）还没到总上限
+			longStream(longTextFrame("二", false), longFinishFrame(2, "", 10, 3000, 3010)),
 		}, want: outcome{2, "max_tokens"}, stop: "总上限"},
-		{name: "不带 long-", long: false, total: 300, streams: []string{longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 100, 110))},
+		{name: "不带 long-", long: false, total: 356, streams: []string{longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 100, 110))},
 			want: outcome{1, "max_tokens"}},
 	} {
 		upstream := &longUpstream{streams: test.streams}
+		defaults := defaults
+		if test.single > 0 {
+			defaults.MaxOutputTokens = test.single
+		}
 		request := legacyRequest(model.ID, test.long)
 		request.LongOutputDefaultTokens = test.total
 		summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
@@ -284,18 +290,17 @@ func TestLegacySimulatedContinuationStopRules(t *testing.T) {
 		if test.stop == "" && len(ends) != 0 || test.stop != "" && (len(ends) != test.want.calls || !strings.Contains(ends[len(ends)-1].Stop, test.stop)) {
 			t.Fatalf("%s: 进度 = %+v，期望不续写原因含 %q", test.name, ends, test.stop)
 		}
-		if test.name == "到总上限" && *calls[1].request.Config.MaxOutputTokens != 50 {
-			t.Fatalf("第二轮输出上限 = %d，期望剩余的 50", *calls[1].request.Config.MaxOutputTokens)
+		if test.name == "到总上限" && *calls[1].request.Config.MaxOutputTokens != 4096 {
+			t.Fatalf("第二轮输出上限 = %d，期望剩余的 4096", *calls[1].request.Config.MaxOutputTokens)
 		}
 	}
-	// 客户端给出的上限不超过单轮上限：按普通请求发送，请求体与不带 long- 的相同
+	// 总上限不超过单轮上限：只发一轮，请求体与客户端给出同样上限的普通请求相同
 	limit := int64(80)
 	var bodies [2][]any
 	for index, long := range []bool{false, true} {
 		upstream := &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 80, 90))}}
 		request := legacyRequest(model.ID, long)
-		request.Config.MaxOutputTokens = &limit
-		request.LongOutputDefaultTokens = 300
+		request.Config.MaxOutputTokens, request.LongOutputDefaultTokens = &limit, limit
 		_, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 		if len(calls) != 1 {
 			t.Fatalf("long=%v: 调用 %d 次", long, len(calls))
@@ -317,7 +322,7 @@ func TestLegacyLongOutputRoundFailure(t *testing.T) {
 		errs:    map[int]error{1: unavailable},
 	}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 2 || summary.text != "已经输出" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
 		t.Fatalf("调用=%d %+v，期望保留已输出正文、不报错、按 max_tokens 结束", len(calls), summary)
@@ -356,7 +361,7 @@ func TestLegacyLongOutputRoundStreamError(t *testing.T) {
 		`[[` + longTextFrame("第二轮已收到的正文", false) + `,{"broken"`,
 	}}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 2 || summary.text != "第一轮的正文。第二轮已收到的正文" || len(summary.errs) != 0 ||
 		len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
@@ -477,29 +482,59 @@ func TestLegacyLongOutputSameLeaseAndRateWindow(t *testing.T) {
 	})
 }
 
-// TestLegacyNewLongOutputPlan 为第 2 步之前（27251b9 的 continuation_test.go）的 TestNewLongOutputPlan 原样搬来、按抗截断关闭的 long- 请求跑：续写计划：官网续写的总上限取客户端上限或目录的续写总量，模拟续写取客户端上限或 LONG_OUTPUT_MAX_TOKENS；
-// 客户端上限先套用最大输出下限；总上限不超过单轮上限、Interaction 模型、图片与语音请求、非文本输出不续写
+// TestLegacyNewLongOutputPlan 抗截断关闭的 long- 的续写计划（第 2 步之前的规则，总上限按所有者 12-23 改为固定取 LONG_OUTPUT_MAX_TOKENS）：客户端给出的
+// 最大输出（更小、更大，或被最大输出下限提高的）不改变总上限，也不改变第一轮发送的上限；能力码 91 的模型同样受它约束。总上限不超过单轮上限（含 0）时
+// 不续写、只发一轮，上限为 min(总上限, 单轮上限)；Interaction 模型、图片与语音请求、非文本输出不续写，照普通请求发送客户端的值
 func TestLegacyNewLongOutputPlan(t *testing.T) {
 	_, argon := longArgonModel()
 	_, plain := longPlainModel("plain-test")
-	value := func(v int64) *int64 { return &v }
+	single := func(limit int64) GenerationDefaults { return GenerationDefaults{MaxOutputTokens: limit} }
 	for _, test := range []struct {
 		name     string
-		request  GenerateRequest
+		total    int64
 		defaults GenerationDefaults
 		official bool
-		total    int64
+		// want 为计划的总上限，建不出计划时为 0；first 为第一轮发送的上限；reason 为建不出计划的原因
+		want, first int64
+		reason      string
 	}{
-		{name: "官网续写默认总量", request: GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions()}, defaults: argon, official: true, total: 1048576},
-		{name: "官网续写客户端上限", request: GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), Config: GenerationConfig{MaxOutputTokens: value(500000)}}, defaults: argon, official: true, total: 500000},
-		{name: "官网续写上限按续写总量封顶", request: GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), Config: GenerationConfig{MaxOutputTokens: value(5000000)}}, defaults: argon, official: true, total: 1048576},
-		{name: "下限提高后作为总上限", request: GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), MinOutputTokens: 60000, Config: GenerationConfig{MaxOutputTokens: value(1000)}}, defaults: argon, official: true, total: 60000},
-		{name: "模拟续写默认总量", request: GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), LongOutputDefaultTokens: 262144}, defaults: plain, total: 262144},
-		{name: "模拟续写客户端上限", request: GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), LongOutputDefaultTokens: 262144, Config: GenerationConfig{MaxOutputTokens: value(250)}}, defaults: plain, total: 250},
+		{name: "能力码 91 默认", total: 65536, defaults: argon, official: true, want: 65536, first: 32768},
+		{name: "能力码 91 设得更大", total: 262144, defaults: argon, official: true, want: 262144, first: 32768},
+		{name: "能力码 91 一段就够", total: 32768, defaults: argon, first: 32768, reason: "总上限 32768 不超过官网续写的单轮上限 32768"},
+		{name: "能力码 91 不延长", total: 0, defaults: argon, first: 65536, reason: "LONG_OUTPUT_MAX_TOKENS=0（不延长）"},
+		{name: "单轮 65536 默认", total: 65536, defaults: single(65536), first: 65536, reason: "总上限 65536 不超过模型单轮上限 65536"},
+		{name: "单轮 8192 默认", total: 65536, defaults: single(8192), want: 65536, first: 8192},
+		{name: "单轮上限更高", total: 65536, defaults: single(131072), first: 65536, reason: "总上限 65536 不超过模型单轮上限 131072"},
+		{name: "单轮 65536 设得更大", total: 262144, defaults: single(65536), want: 262144, first: 65536},
+		{name: "单轮 65536 不延长", total: 0, defaults: single(65536), first: 65536, reason: "LONG_OUTPUT_MAX_TOKENS=0（不延长）"},
 	} {
-		plan, reason := newLegacyLongPlan(test.request, test.defaults, "plan-test")
-		if plan == nil || plan.official != test.official || plan.total != test.total || reason != "" {
-			t.Fatalf("%s: 计划 = %+v（%s），期望 official=%v total=%d", test.name, plan, reason, test.official, test.total)
+		for _, client := range []*int64{nil, clientMax(16), clientMax(40000), clientMax(5000000)} {
+			for _, floor := range []int64{0, 60000} {
+				request := GenerateRequest{
+					LongOutput: true, AntiTruncation: legacyOptions(), LongOutputDefaultTokens: test.total, MinOutputTokens: floor,
+					Config: GenerationConfig{MaxOutputTokens: client},
+				}
+				plan, reason := newLegacyLongPlan(request, test.defaults, "plan-test")
+				var first GenerateRequest
+				switch {
+				case plan == nil && test.want == 0:
+					first = legacySingleRequest(request, test.defaults)
+				case plan != nil && plan.official == test.official && plan.total == test.want:
+					first = plan.firstRequest(request)
+				default:
+					t.Fatalf("%s: 计划 = %+v，期望 %+v", test.name, plan, test)
+				}
+				if reason != test.reason {
+					t.Fatalf("%s: 原因 = %q，期望 %q", test.name, reason, test.reason)
+				}
+				if test.official {
+					if first.continuation == nil || first.continuation.total != test.want {
+						t.Fatalf("%s: 第一轮的官网续写 = %+v", test.name, first.continuation)
+					}
+				} else if first.Config.MaxOutputTokens == nil || *first.Config.MaxOutputTokens != test.first || first.MinOutputTokens != 0 {
+					t.Fatalf("%s: 第一轮 = %+v，期望上限 %d", test.name, first.Config, test.first)
+				}
+			}
 		}
 	}
 	interaction := plain
@@ -512,9 +547,6 @@ func TestLegacyNewLongOutputPlan(t *testing.T) {
 		reason   string
 	}{
 		"不带 long-":       {GenerateRequest{LongOutputDefaultTokens: 262144}, plain, ""},
-		"默认总上限为 0":       {GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions()}, plain, "LONG_OUTPUT_MAX_TOKENS=0"},
-		"客户端上限不超过单轮":     {GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), LongOutputDefaultTokens: 262144, Config: GenerationConfig{MaxOutputTokens: value(100)}}, plain, "总上限 100 不超过模型单轮上限 100"},
-		"官网续写总量不超过一轮":    {GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), Config: GenerationConfig{MaxOutputTokens: value(32768)}}, argon, "总上限 32768 不超过官网续写的单轮上限 32768"},
 		"Interaction 模型": {GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), LongOutputDefaultTokens: 262144}, interaction, "Interaction"},
 		"图片模型":           {GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), LongOutputDefaultTokens: 262144}, image, "图片模型"},
 		"语音请求":           {GenerateRequest{LongOutput: true, AntiTruncation: legacyOptions(), LongOutputDefaultTokens: 262144, Config: GenerationConfig{SpeechConfig: &SpeechConfig{VoiceName: "Zephyr"}}}, plain, "语音"},
@@ -523,6 +555,11 @@ func TestLegacyNewLongOutputPlan(t *testing.T) {
 		plan, reason := newLegacyLongPlan(test.request, test.defaults, "plan-test")
 		if plan != nil || test.reason == "" && reason != "" || test.reason != "" && !strings.Contains(reason, test.reason) {
 			t.Fatalf("%s: 不应续写，得到 %+v，原因 %q（期望含 %q）", name, plan, reason, test.reason)
+		}
+		request := test.request
+		request.Config.MaxOutputTokens, request.MinOutputTokens = clientMax(16), 60000
+		if single := legacySingleRequest(request, test.defaults); *single.Config.MaxOutputTokens != 16 || single.MinOutputTokens != 60000 {
+			t.Fatalf("%s: 应照普通请求发送客户端的值，得到 %+v", name, single.Config)
 		}
 	}
 	// 原样以模型轮结尾与客户端预填充共用 prefill.go 的名单与拒绝记忆：名单内、近期没被拒过的模型原生预填充，被拒过的直接补用户消息
@@ -625,7 +662,7 @@ func TestLegacySimulatedContinuationStructuredOutput(t *testing.T) {
 		longStream(longTextFrame(`{"items":["c"]}`, false), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	request.Config.ResponseMIMEType, request.Config.ResponseSchema = "application/json", schema
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 1 || summary.text != `{"items":["a","b",` || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" {
@@ -663,7 +700,7 @@ func TestLegacySimulatedContinuationGrounding(t *testing.T) {
 		longStream(longTextFrame("不应发送", false), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	_, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if ends := roundEnds(progress); len(calls) != 1 || len(ends) != 1 || !strings.Contains(ends[0].Stop, "本轮有搜索来源") {
 		t.Fatalf("调用=%d 进度=%+v，期望有搜索来源的一轮之后不续写", len(calls), ends)
@@ -736,7 +773,7 @@ func TestLegacySimulatedContinuationOtherOutputStops(t *testing.T) {
 		longStream(longTextFrame("不应发送", false), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	ends := roundEnds(progress)
 	if len(calls) != 1 || len(ends) != 1 || ends[0].Next || ends[0].Stop != "本轮有代码执行或媒体输出，不续写" ||
@@ -769,7 +806,7 @@ func TestLegacyLongOutputRoundInterrupted(t *testing.T) {
 		},
 	}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	var mu sync.Mutex
 	var progress []ContinuationProgress
 	interrupt := make(chan func(error), 1)
@@ -937,7 +974,7 @@ func TestLegacyContinuationPrefillSharedWithClientPrefill(t *testing.T) {
 	client := longClient(t, upstream, model, defaults)
 	notes := &noteRecorder{}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	summary, calls, progress := runLong(t, client, upstream, notes.context(context.Background()), request)
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 {
 		t.Fatalf("调用=%d 正文=%q 错误=%v", len(calls), summary.text, summary.errs)
@@ -974,7 +1011,7 @@ func TestLegacyContinuationPrefillSharedWithClientPrefill(t *testing.T) {
 	}
 	client = longClient(t, upstream, model, defaults)
 	request = clientPrefillRequest(model.ID)
-	request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 300, legacyOptions()
+	request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 356, legacyOptions()
 	summary, calls, progress = runLong(t, client, upstream, context.Background(), request)
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 {
 		t.Fatalf("调用=%d 正文=%q 错误=%v", len(calls), summary.text, summary.errs)
@@ -1000,7 +1037,7 @@ func TestLegacyContinuationPrefillTrailerRejection(t *testing.T) {
 		},
 	}
 	request := legacyRequest(model.ID, true)
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	summary, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 3 || summary.text != "第一段第二段" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
 		t.Fatalf("调用=%d 正文=%q 错误=%v 结束=%v", len(calls), summary.text, summary.errs, summary.finishes)
@@ -1032,7 +1069,7 @@ func TestLegacyLongOutputFirstRoundPrefillRetryError(t *testing.T) {
 		gate: recorder.send,
 	}
 	request := clientPrefillRequest(model.ID)
-	request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 300, legacyOptions()
+	request.LongOutput, request.LongOutputDefaultTokens, request.AntiTruncation = true, 356, legacyOptions()
 	_, err := longClient(t, upstream, model, defaults).Generate(ContextWithAccountLease(context.Background(), lease), request)
 	var retry *PrefillRetryError
 	if !errors.As(err, &retry) || !strings.Contains(retry.Denied, "每分钟名额 1/1") {
@@ -1621,7 +1658,7 @@ func TestLegacyPrefillRejectedResendWaitsWindow(t *testing.T) {
 		client := longClient(t, upstream, model, defaults)
 		ctx, progress := observeProgress(ContextWithAccountLease(context.Background(), lease), nil)
 		request := legacyRequest(model.ID, true)
-		request.LongOutputDefaultTokens = 300
+		request.LongOutputDefaultTokens = 356
 		summary := runLongWith(t, client, ctx, request)
 		if summary.text != "第一段第二段" || len(summary.errs) != 0 {
 			t.Fatalf("正文=%q 错误=%v", summary.text, summary.errs)
@@ -1776,11 +1813,9 @@ func TestLegacyContinuationShortCooldownWait(t *testing.T) {
 // TestLegacyLongOutputSkippedReason 为第 2 步之前（27251b9 的 continuation_admission_test.go）的 TestLongOutputSkippedReason 原样搬来、按抗截断关闭的 long- 请求跑：long- 请求不续写时报告一次原因（按普通请求发送）；续写的请求不报告
 func TestLegacyLongOutputSkippedReason(t *testing.T) {
 	model, defaults := longPlainModel("plain-test")
-	limit := int64(80)
 	upstream := &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 80, 90))}}
 	request := legacyRequest(model.ID, true)
-	request.Config.MaxOutputTokens = &limit
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 80
 	_, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 1 || len(progress) != 1 || progress[0].Stage != ContinuationSkipped ||
 		!strings.Contains(progress[0].Stop, "总上限 80 不超过模型单轮上限 100") {
@@ -1793,7 +1828,7 @@ func TestLegacyLongOutputSkippedReason(t *testing.T) {
 	}
 }
 
-// TestLegacyLongOutputPolicyFrameNoExtend 为与第 2 步之前逐字节相同的唯一例外（安全边界，判定表第 21 行）：抗截断关闭的 long- 本轮最后一个带内容的
+// TestLegacyLongOutputPolicyFrameNoExtend 为续写判断上与第 2 步之前不同的唯一一处（安全边界，判定表第 21 行）：抗截断关闭的 long- 本轮最后一个带内容的
 // 帧形态异常（策略提示帧嫌疑）时，即使本轮以 max_tokens 结束（模拟续写）或上游要求官网续写（22 带续写 token），也不发延长轮，只发 1 次上游请求，
 // 结束事件照上游原样（max_tokens，不附 provider_finish_reason）；形态正常时照第 2 步之前续写（对照）
 func TestLegacyLongOutputPolicyFrameNoExtend(t *testing.T) {
@@ -1815,7 +1850,7 @@ func TestLegacyLongOutputPolicyFrameNoExtend(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := legacyRequest(test.model.ID, true)
-			request.LongOutputDefaultTokens = 300
+			request.LongOutputDefaultTokens = 10 * test.defaults.MaxOutputTokens
 			upstream := &longUpstream{streams: []string{longStream(append(slices.Clone(policyFrames), test.finish)...), test.next}}
 			events, calls, progress := rescueRunRequest(t, longClient(t, upstream, test.model, test.defaults), upstream, context.Background(), request)
 			summary := summarizeLong(events)
@@ -1872,7 +1907,7 @@ func TestLegacyLongOutputPolicyFrameStopUnchanged(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			request := legacyRequest(test.model.ID, true)
-			request.LongOutputDefaultTokens = 300
+			request.LongOutputDefaultTokens = 10 * test.defaults.MaxOutputTokens
 			upstream := &longUpstream{streams: test.streams}
 			events, calls, progress := rescueRunRequest(t, longClient(t, upstream, test.model, test.defaults), upstream, context.Background(), request)
 			summary := summarizeLong(events)
@@ -1887,6 +1922,81 @@ func TestLegacyLongOutputPolicyFrameStopUnchanged(t *testing.T) {
 			for i, end := range ends {
 				if end.Stop != test.stops[i] || end.Next != (i < len(test.stops)-1) {
 					t.Fatalf("第 %d 轮进度 = %+v，期望原因 %q", i+1, end, test.stops[i])
+				}
+			}
+		})
+	}
+}
+
+// TestLegacyOfficialMissingRoundUsage 抗截断关闭的 long- 官网续写第二轮起上游没有给出用量（中途出错，或正常写完却没带用量、用量读不出）：这一轮只有本地估算的
+// 输出，按模拟方式并入，合并后的输入与总量基准保留之前各轮的（原先按官网方式合并，交给客户端与账本的输入变成 0）；这一轮给出过用量时照官网方式，输入取
+// 这一轮的。parity 的各例另与抗截断开着的 long- 在同样的上游下比较（两份续写循环的合并用量相同；流尾 429 在那边同样以这一轮结束，不发救援轮）
+func TestLegacyOfficialMissingRoundUsage(t *testing.T) {
+	const quota = `[8,"Resource has been exhausted (e.g. check quota)."]`
+	first := longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 100, 32000, 32100))
+	partial := longTextFrame("写到一半的第二段", false)
+	model, defaults := longArgonModel()
+	run := func(t *testing.T, request GenerateRequest, streams []string, finish string) Usage {
+		t.Helper()
+		upstream := &longUpstream{streams: streams}
+		summary, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
+		if len(calls) != len(streams) || len(summary.errs) != 0 || len(summary.usages) != 1 || len(summary.finishes) != 1 || summary.finishes[0] != finish {
+			t.Fatalf("调用=%d %+v，期望 %d 轮、合并用量一次、以 %s 结束", len(calls), summary, len(streams), finish)
+		}
+		return summary.usages[0]
+	}
+	for _, test := range []struct {
+		name    string
+		streams []string
+		// input、output 为合并后的输入与上游给出的正文之和；estimated 为正文里另有本地估算的部分（大于 0，数值不写死）
+		input, output int64
+		estimated     bool
+		parity        bool
+		finish        string
+	}{
+		{name: "一发出就流尾报错", streams: []string{first, regenStream(quota)}, input: 100, output: 32000, parity: true, finish: "max_tokens"},
+		{name: "有正文之后流尾报错", streams: []string{first, regenStream(quota, partial)}, input: 100, output: 32000, estimated: true, parity: true, finish: "max_tokens"},
+		{name: "有正文之后断流", streams: []string{first, `[[` + partial}, input: 100, output: 32000, estimated: true, finish: "max_tokens"},
+		{
+			name:    "第三轮中途出错保留前两轮合并后的输入",
+			streams: []string{first, longStream(partial, longFinishFrame(22, "tok-2", 110, 32768, 32878)), regenStream(quota, partial)},
+			input:   110, output: 32000 + 32768, estimated: true, parity: true, finish: "max_tokens",
+		},
+		{
+			name:    "出错之前给出过用量",
+			streams: []string{first, regenStream(quota, partial, longFinishFrame(22, "tok-2", 120, 30, 150))},
+			input:   120, output: 32030, parity: true, finish: "max_tokens",
+		},
+		{
+			name:    "正常写完",
+			streams: []string{first, longStream(partial, longFinishFrame(1, "", 120, 30, 150))},
+			input:   120, output: 32030, parity: true, finish: "stop",
+		},
+		{
+			name:    "正常写完但没有给出用量",
+			streams: []string{first, longStream(partial, longFinishFrame(1, ""))},
+			input:   100, output: 32000, estimated: true, parity: true, finish: "stop",
+		},
+		{
+			name:    "正常写完但用量读不出",
+			streams: []string{first, longStream(partial, `[[[null,1]],null,"x"]`)},
+			input:   100, output: 32000, estimated: true, parity: true, finish: "stop",
+		},
+		{
+			name:    "要求续写的第二轮没有给出用量，第三轮给出了",
+			streams: []string{first, longStream(partial, longFinishFrame(22, "tok-2")), longStream(partial, longFinishFrame(1, "", 130, 30, 160))},
+			input:   130, output: 32030, estimated: true, parity: true, finish: "stop",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			usage := run(t, legacyRequest(model.ID, true), test.streams, test.finish)
+			estimate := usage.OutputTokens - test.output
+			if usage.InputTokens != test.input || (estimate > 0) != test.estimated || estimate < 0 || usage.TotalTokens != usage.InputTokens+usage.OutputTokens {
+				t.Fatalf("合并用量 = %+v，期望输入 %d、正文 %d（另有估算=%v）、总量为两者之和", usage, test.input, test.output, test.estimated)
+			}
+			if test.parity {
+				if other := run(t, longRequest(model.ID, true), test.streams, test.finish); other != usage {
+					t.Fatalf("抗截断关闭 %+v，抗截断开着 %+v，期望合并用量相同", usage, other)
 				}
 			}
 		})

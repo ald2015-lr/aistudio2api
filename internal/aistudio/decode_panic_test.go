@@ -120,7 +120,7 @@ func TestToolContractForwardPanic(t *testing.T) {
 	close(source)
 	var kinds []EventKind
 	var failure error
-	for event := range contract.forward(context.Background(), source) {
+	for event := range contract.forward(context.Background(), source, nil) {
 		kinds = append(kinds, event.Kind)
 		if event.Kind == EventError {
 			failure = event.Err

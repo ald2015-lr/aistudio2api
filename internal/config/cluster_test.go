@@ -330,6 +330,14 @@ func clusterSaveSampleConfigs() map[string]Config {
 	changed.OmniImageBinding = !changed.OmniImageBinding
 	changed.LongOutputEnabled = !changed.LongOutputEnabled
 	changed.LongOutputMaxTokens = 0
+	changed.AntiTruncationEnabled = !changed.AntiTruncationEnabled
+	changed.AntiTruncationMaxRounds = 0
+	changed.AntiTruncationNonstreamFailure = AntiTruncationFailureError
+	changed.AntiTruncationBlockRetries = 0
+	changed.AntiTruncationBlockSwitch = !changed.AntiTruncationBlockSwitch
+	changed.AntiTruncationTailCheck = AntiTruncationTailCheckOff
+	changed.FullOutputWrap = !changed.FullOutputWrap
+	changed.AutoBuiltinTools = AutoBuiltinToolsOff
 	changed.DowngradeGuard.Enabled = !changed.DowngradeGuard.Enabled
 	changed.DowngradeGuard.Models = []string{"gemini-d"}
 	changed.WAABackend = WAABackendGo

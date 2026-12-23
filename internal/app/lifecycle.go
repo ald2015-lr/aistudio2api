@@ -1032,9 +1032,11 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	if value.LongOutputMaxTokens != nil {
 		saved.LongOutputMaxTokens = *value.LongOutputMaxTokens
 	}
-	// 抗截断：提交时省略（旧版页面）按生效值比较，写出方式按规范写法比较
+	// 抗截断：提交时省略（旧版页面）按生效值比较，写出方式与结尾核对类别按规范写法比较
 	saved.AntiTruncationEnabled, saved.AntiTruncationMaxRounds = active.AntiTruncationEnabled, active.AntiTruncationMaxRounds
 	saved.AntiTruncationNonstreamFailure, saved.FullOutputWrap = active.AntiTruncationNonstreamFailure, active.FullOutputWrap
+	saved.AntiTruncationBlockRetries, saved.AntiTruncationBlockSwitch = active.AntiTruncationBlockRetries, active.AntiTruncationBlockSwitch
+	saved.AntiTruncationTailCheck = active.AntiTruncationTailCheck
 	if value.AntiTruncationEnabled != nil {
 		saved.AntiTruncationEnabled = *value.AntiTruncationEnabled
 	}
@@ -1043,6 +1045,15 @@ func sameDataConfig(value api.RuntimeConfig, active config.Config, overrides dat
 	}
 	if value.AntiTruncationNonstreamFailure != nil {
 		saved.AntiTruncationNonstreamFailure = *value.AntiTruncationNonstreamFailure
+	}
+	if value.AntiTruncationBlockRetries != nil {
+		saved.AntiTruncationBlockRetries = *value.AntiTruncationBlockRetries
+	}
+	if value.AntiTruncationBlockSwitch != nil {
+		saved.AntiTruncationBlockSwitch = *value.AntiTruncationBlockSwitch
+	}
+	if value.AntiTruncationTailCheck != nil {
+		saved.AntiTruncationTailCheck = *value.AntiTruncationTailCheck
 	}
 	if value.FullOutputWrap != nil {
 		saved.FullOutputWrap = *value.FullOutputWrap

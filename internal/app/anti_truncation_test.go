@@ -36,7 +36,7 @@ func rescueRuntimeService(t *testing.T, upstream *longRuntimeUpstream) *trackedS
 		client.PrimeAccountCatalog(account, aistudio.BenefitTierFree, data)
 	}
 	service, _ := firstEventTestService(t, client, 0, accounts...)
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 8192)
 	return service
 }
 
@@ -254,8 +254,7 @@ func TestRuntimeFirstRoundIdleRescue(t *testing.T) {
 		states := watchRequestStates(t, service)
 		gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 10*time.Second)
 		request := deadlineRequest("req-first-idle")
-		limit := int64(8192)
-		request.Config.MaxOutputTokens = &limit
+		request.LongOutputDefaultTokens = 8192
 		request.LongOutput = true
 		result := runDeadlineRequest(t, service, states, request, gc)
 		outcome := summarizeLongRound(result)
@@ -284,8 +283,7 @@ func TestRuntimeCompletedTrailer(t *testing.T) {
 	states := watchRequestStates(t, service)
 	gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request := deadlineRequest("req-completed-trailer")
-	limit := int64(8192)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 8192
 	request.LongOutput = true
 	result := runDeadlineRequest(t, service, states, request, gc)
 	if outcome := summarizeLongRound(result); result.err != nil || result.errEvents != 0 || result.state != "completed" || outcome.finish != "stop" {
@@ -301,7 +299,7 @@ func TestRuntimeCompletedTrailer(t *testing.T) {
 	states = watchRequestStates(t, service)
 	gc = newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request = deadlineRequest("req-completed-trailer-429")
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 8192
 	request.LongOutput = true
 	result = runDeadlineRequest(t, service, states, request, gc)
 	if outcome := summarizeLongRound(result); result.err != nil || result.errEvents != 0 || result.state != "completed" || outcome.finish != "stop" {
@@ -377,13 +375,13 @@ func TestAccessLogCompletedTrailerFinish(t *testing.T) {
 // TestPrepareAntiTruncation 选号前给 long- 请求填上抗截断参数（没有应用过配置时为默认值：每请求最多救援 5 轮、救不回交出已写内容）；普通请求不填
 func TestPrepareAntiTruncation(t *testing.T) {
 	service, _ := firstEventTestService(t, &pacedService{}, 0, "alice@example.com")
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 356)
 	request := deadlineRequest("req-prepare")
 	request.LongOutput = true
 	service.prepareAntiTruncation(&request)
 	if options := request.AntiTruncation; options == nil || options.MaxRounds != aistudio.AntiTruncationDefaultRounds || options.FailureError ||
-		request.LongOutputDefaultTokens != 300 {
-		t.Fatalf("抗截断参数 = %+v，默认总上限 %d", request.AntiTruncation, request.LongOutputDefaultTokens)
+		request.LongOutputDefaultTokens != 356 {
+		t.Fatalf("抗截断参数 = %+v，总上限 %d", request.AntiTruncation, request.LongOutputDefaultTokens)
 	}
 	plain := deadlineRequest("req-plain")
 	service.prepareAntiTruncation(&plain)

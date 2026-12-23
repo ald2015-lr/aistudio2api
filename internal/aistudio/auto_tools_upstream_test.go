@@ -661,7 +661,7 @@ func TestAutoToolUpstreamAfterBlock(t *testing.T) {
 // （前面没有思考，客户端还没收到任何内容）、之后流尾为 400 或能认出的搜索额度 429：读不出的结束原因可能是没认出的拦截原因，之后的流尾错误不走 5.8 的退路
 // （上游只发 1 次）、不停用自动工具，客户端事件、中断记录与说明和 off 相同，不写 L7/L8/L10、不补 auto_off。流尾报错时 DecodeGenerateStream 不放出待定的
 // 结束事件（Generate 的 finish 为 nil），所以另按解码器的 pendingFinish 排除。流式与非流式各一；抗截断关闭的 long-（legacy，不提前开）用兜底打开搜索的
-// 那次发送同样核对一遍（带了工具的发送不建 legacy 续写计划，走普通解码）
+// 那次发送同样核对一遍：没有官网续写能力的模型带了工具就不建模拟续写计划，走普通解码；能力码 91 的模型照样按官网续写编码，由 legacy 的第一轮解码
 func TestAutoToolUpstreamAfterUnreadable(t *testing.T) {
 	unreadable := `[[[null,{"x":1}]],null,[10,5,15]]`
 	for _, trailer := range []string{`[3,"Request contains an invalid argument."]`, `[8,"Quota exceeded for Grounding with Google Search requests."]`} {
@@ -700,20 +700,45 @@ func TestAutoToolUpstreamAfterUnreadable(t *testing.T) {
 				t.Fatalf("%s：不应记忆、不应停用，下一个请求照常提前开：错误 %v，上游 %d 次", name, next.err, len(next.calls))
 			}
 		}
-		// legacy long-：第 1 次无思考 10 + call:google_search → 兜底打开搜索；第 2 次只有读不出的结束原因、之后流尾报错 → 不走退路（不发第 3 次）
-		legacy := autoToolRequest("auto-test", "最新新闻")
-		legacy.LongOutput = true
-		legacy.LongOutputDefaultTokens = 100000
-		legacy.AntiTruncation = &AntiTruncationOptions{Disabled: true}
-		raw := regenStream(trailer, unreadable)
-		setup := autoFallbackSetup{prepare: func(upstream *autoFallbackUpstream) { upstream.raw = map[int]string{1: raw} }}
-		got := autoFallbackRun2(t, legacy, setup, autoRound(autoSearchFinish), parityRound{}, autoAnswer("不应", "发出"))
-		_, notes := autoAutoLines(got)
-		if got.err != nil || len(got.calls) != 2 || autoWire6(t, got.calls[1]) != autoSearchWire || got.record.requestFlags() != "no_tools,regen_search" ||
-			slices.ContainsFunc(notes, func(line string) bool { return strings.Contains(line, "上游拒绝了带自动工具的请求") }) ||
-			!slices.ContainsFunc(got.events, func(event Event) bool { return event.Kind == EventError }) {
-			t.Fatalf("legacy 流尾 %s：读不出的结束原因之后的流尾错误不应走退路：错误 %v，上游 %d 次，标志 %s，WARN %q，事件 %s", trailer, got.err, len(got.calls),
-				got.record.requestFlags(), notes, autoEventDigest(got.events))
+		// legacy long-：第 1 次无思考 10 + call:google_search → 兜底打开搜索；第 2 次只有读不出的结束原因、之后流尾报错 → 不走退路（不发第 3 次）。
+		// 对照（同一模型、第 2 次没有读不出的结束原因）：照常走退路，第 3 次去掉搜索
+		for _, official := range []bool{false, true} {
+			setup, model := autoFallbackSetup{}, "auto-test"
+			if official {
+				setup = autoOfficialSetup()
+				model = setup.model.ID
+			}
+			legacy := autoToolRequest(model, "最新新闻")
+			legacy.LongOutput = true
+			legacy.LongOutputDefaultTokens = 100000
+			legacy.AntiTruncation = &AntiTruncationOptions{Disabled: true}
+			for _, blocked := range []bool{true, false} {
+				name := fmt.Sprintf("legacy 流尾 %s/官网续写=%v/读不出的结束原因=%v", trailer, official, blocked)
+				raw := regenStream(trailer)
+				if blocked {
+					raw = regenStream(trailer, unreadable)
+				}
+				setup.prepare = func(upstream *autoFallbackUpstream) { upstream.raw = map[int]string{1: raw} }
+				got := autoFallbackRun2(t, legacy, setup, autoRound(autoSearchFinish), parityRound{}, autoAnswer("重发", "得到的回答"))
+				_, notes := autoAutoLines(got)
+				rejected := slices.ContainsFunc(notes, func(line string) bool { return strings.Contains(line, "上游拒绝了带自动工具的请求") })
+				failed := slices.ContainsFunc(got.events, func(event Event) bool { return event.Kind == EventError })
+				if got.err != nil || len(got.calls) < 2 || autoWire6(t, got.calls[1]) != autoSearchWire {
+					t.Fatalf("%s：第 2 次发送应由兜底打开搜索：错误 %v，上游 %d 次", name, got.err, len(got.calls))
+				}
+				if config := wireConfig(t, got.calls[1].body); (len(config) > 45 && config[45] == float64(1)) != official {
+					t.Fatalf("%s：第 2 次发送的编码不对：%v", name, config)
+				}
+				if blocked && (len(got.calls) != 2 || got.record.requestFlags() != "no_tools,regen_search" || rejected || !failed) {
+					t.Fatalf("%s：读不出的结束原因之后的流尾错误不应走退路：上游 %d 次，标志 %s，WARN %q，事件 %s", name, len(got.calls),
+						got.record.requestFlags(), notes, autoEventDigest(got.events))
+				}
+				if !blocked && (len(got.calls) != 3 || !autoNoTools(t, got.calls[2]) || got.record.requestFlags() != "no_tools,regen_search,auto_off" ||
+					!rejected || failed) {
+					t.Fatalf("%s：没有读不出的结束原因时应走退路：上游 %d 次，标志 %s，WARN %q，事件 %s", name, len(got.calls),
+						got.record.requestFlags(), notes, autoEventDigest(got.events))
+				}
+			}
 		}
 	}
 	// 对照：同样的流尾错误、之前没有读不出的结束原因时照常走退路，去掉自动工具同账号重发一次
@@ -722,6 +747,49 @@ func TestAutoToolUpstreamAfterUnreadable(t *testing.T) {
 	got := autoFallbackRun2(t, autoToolRequest("auto-test", "网络搜索最新新闻"), setup, parityRound{}, autoAnswer("重发", "得到的回答"))
 	if got.err != nil || len(got.calls) != 2 || !autoNoTools(t, got.calls[1]) || got.record.requestFlags() != "no_tools,auto_search,auto_off" {
 		t.Fatalf("对照：没有读不出的结束原因时应走退路：错误 %v，上游 %d 次，标志 %s", got.err, len(got.calls), got.record.requestFlags())
+	}
+}
+
+// TestAutoToolUpstreamAfterUnreadableSegment 见 docs/auto-tools.md 附录 A28：不带前缀、最大输出超过 32768 的请求按官网分段，提前开了搜索，第一段只有不返回的思考、
+// 以续写 token 结束，第二段只有读不出的结束原因、之后流尾 500（客户端还没收到任何内容，错误交回 Generate、清掉续写标记）：与只发一段时相同，不走 5.8 的
+// 退路、不停用自动工具，同账号原样重发。对照：第二段没有读不出的结束原因时照常走退路，去掉搜索重发
+func TestAutoToolUpstreamAfterUnreadableSegment(t *testing.T) {
+	const trailer = `[13,"Internal error encountered."]`
+	unreadable := `[[[null,{"x":1}]],null,[10,5,15]]`
+	answer := longStream(longTextFrame("重发得到的回答", false), longFinishFrame(1, "", 100, 100, 200))
+	for _, test := range []struct {
+		name     string
+		segments int
+		blocked  bool
+	}{{"一段，读不出", 1, true}, {"两段，读不出", 2, true}, {"一段，对照", 1, false}, {"两段，对照", 2, false}} {
+		failed := regenStream(trailer)
+		if test.blocked {
+			failed = regenStream(trailer, unreadable)
+		}
+		setup := autoOfficialSetup()
+		setup.prepare = func(upstream *autoFallbackUpstream) {
+			upstream.raw = map[int]string{0: failed, 1: answer}
+			if test.segments == 2 {
+				upstream.raw = map[int]string{0: longStream(longTextFrame("想一想", true), longFinishFrame(22, "tok-1", 100, 32000, 32100)), 1: failed, 2: answer}
+			}
+		}
+		request := autoToolRequest(setup.model.ID, "网络搜索最新新闻")
+		limit := int64(60000)
+		request.Config.MaxOutputTokens = &limit
+		request.Config.HideThinking = true
+		state := NewAutoToolState()
+		got := autoFallbackRun2(t, request, autoWithState(setup, state))
+		if got.err != nil || len(got.calls) != test.segments+1 || !strings.Contains(summarizeLong(got.events).text, "重发得到的回答") {
+			t.Fatalf("%s：错误 %v，上游 %d 次，事件 %s", test.name, got.err, len(got.calls), autoEventDigest(got.events))
+		}
+		_, notes := autoAutoLines(got)
+		resent, flags := got.calls[test.segments], got.record.requestFlags()
+		if test.blocked && (autoWire6(t, resent) != autoSearchWire || flags != "no_tools,auto_search" || state.isDisabled() || len(notes) != 0) {
+			t.Fatalf("%s：读不出的结束原因之后不应走退路：标志 %s，停用 %v，WARN %q", test.name, flags, state.isDisabled(), notes)
+		}
+		if !test.blocked && (!autoNoTools(t, resent) || flags != "no_tools,auto_search,auto_off" || !state.isDisabled()) {
+			t.Fatalf("%s：没有读不出的结束原因时应走退路：标志 %s，停用 %v，WARN %q", test.name, flags, state.isDisabled(), notes)
+		}
 	}
 }
 
@@ -742,7 +810,7 @@ func TestAutoToolUpstreamAfterSecondRound(t *testing.T) {
 			}
 		}
 		request := autoToolRequest(setup.model.ID, "网络搜索最新新闻")
-		request.FullOutput, request.ResumeSwitch = true, true
+		request.FullOutput, request.ResumeSwitch, request.LongOutputDefaultTokens = true, true, 65536
 		request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, WrapDisabled: true}
 		state := NewAutoToolState()
 		gotSetup, gotProgress := autoCaptureProgress(autoWithState(setup, state))

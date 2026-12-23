@@ -76,6 +76,9 @@ func trailingNullCases() []trailingNullCase {
 	long := func(request GenerateRequest, defaults GenerationDefaults, round int) func() ([]byte, error) {
 		return func() ([]byte, error) {
 			request.LongOutput = true
+			if defaults.ContinuedOutputTokens > 0 {
+				request.LongOutputDefaultTokens = defaults.ContinuedOutputTokens
+			}
 			plan, skip := newContinuationPlan(request, defaults, trailingNullModel)
 			if plan == nil {
 				return nil, fmt.Errorf("没有续写计划：%s", skip)

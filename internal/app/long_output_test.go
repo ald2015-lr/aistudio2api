@@ -138,7 +138,7 @@ func longRuntimeService(t *testing.T, upstream *longRuntimeUpstream, firstEventT
 		client.PrimeAccountCatalog(account, aistudio.BenefitTierFree, data)
 	}
 	service, pool := firstEventTestService(t, client, firstEventTimeout, accounts...)
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 356)
 	return service, pool
 }
 
@@ -180,7 +180,7 @@ func TestLongOutputRuntimeRounds(t *testing.T) {
 		// 首事件前期限与首事件后空闲期限 300ms，总时长上限 800ms：整段正好 900ms（第二轮等窗口 700ms、上游 200ms）
 		gc := newGenerateContext(service.lifecycle, time.Now(), 300*time.Millisecond, 800*time.Millisecond)
 		request := deadlineRequest("req-long-runtime")
-		request.LongOutput, request.LongOutputDefaultTokens = true, 300
+		request.LongOutput, request.LongOutputDefaultTokens = true, 356
 		result := runDeadlineRequest(t, service, states, request, gc)
 		if result.err != nil || result.state != "completed" {
 			t.Fatalf("err=%v state=%s，期望两轮完整结束", result.err, result.state)
@@ -213,8 +213,8 @@ func TestLongOutputRuntimeRounds(t *testing.T) {
 		}
 		// 后续轮次的准备 WAA proof、等响应头只算上游有进展，不再逐阶段写（第一轮照常各写一行）
 		for _, line := range []string{
-			"自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=max_tokens | 本轮输入=20 | 本轮输出=100 | 累计输出=100 | 总上限=300 | 下一步=第 2 轮（补用户消息）",
-			"自动续写 | 第 2 轮结束 | 方式=模拟续写 | 本轮结束原因=stop | 本轮输入=150 | 本轮输出=30 | 累计输出=130 | 总上限=300 | 下一步=结束（上游结束）",
+			"自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=max_tokens | 本轮输入=20 | 本轮输出=100 | 累计输出=100 | 总上限=356 | 下一步=第 2 轮（补用户消息）",
+			"自动续写 | 第 2 轮结束 | 方式=模拟续写 | 本轮结束原因=stop | 本轮输入=150 | 本轮输出=30 | 累计输出=130 | 总上限=356 | 下一步=结束（上游结束）",
 			"收到上游首个事件", "WAA proof 完成", "上游已返回响应头",
 		} {
 			if count := progressCount(service, line); count != 1 {
@@ -233,7 +233,7 @@ func TestLongOutputRuntimeRounds(t *testing.T) {
 }
 
 // TestPrepareLongOutput 开关关闭时清除续写标记并写一行说明（long- 前缀照常解析、按普通请求处理）；Interaction 模型同样不续写；
-// 开启时填上默认总上限（热更新后新请求立即按新值）
+// 开启时填上总上限（热更新后新请求立即按新值）
 func TestPrepareLongOutput(t *testing.T) {
 	service, pool := firstEventTestService(t, &pacedService{}, 0, "alice@example.com")
 	if err := pool.SetCatalog("alice@example.com", aistudio.BenefitTierFree, []aistudio.Model{
@@ -261,7 +261,7 @@ func TestPrepareLongOutput(t *testing.T) {
 	service.prepareAntiTruncation(&request)
 	if !request.LongOutput || request.LongOutputDefaultTokens != 4096 || !progressLogged(service, "模型名带 long- 前缀已识别，发送时按模型目录决定是否自动续写") ||
 		progressLogged(service, "开启自动续写") {
-		t.Fatalf("开启时应填上默认总上限: %+v", request)
+		t.Fatalf("开启时应填上总上限: %+v", request)
 	}
 	plain := deadlineRequest("req-plain")
 	service.prepareAntiTruncation(&plain)
@@ -285,7 +285,7 @@ func TestLongOutputRuntimeRoundFailure(t *testing.T) {
 	states := watchRequestStates(t, service)
 	gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request := deadlineRequest("req-long-failure")
-	request.LongOutput, request.LongOutputDefaultTokens = true, 300
+	request.LongOutput, request.LongOutputDefaultTokens = true, 356
 	request.AccountID = "alice@example.com"
 	result := runDeadlineRequest(t, service, states, request, gc)
 	if result.err != nil || result.errEvents != 0 || result.state != "completed" {
@@ -351,7 +351,7 @@ func TestLongOutputRuntimeRoundClientError(t *testing.T) {
 			states := watchRequestStates(t, service)
 			gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 			request := deadlineRequest("req-long-client-error")
-			request.LongOutput, request.LongOutputDefaultTokens = true, 300
+			request.LongOutput, request.LongOutputDefaultTokens = true, 356
 			result := runDeadlineRequest(t, service, states, request, gc)
 			if result.err != nil || result.errEvents != 0 || result.state != "completed" {
 				t.Fatalf("err=%v 错误事件=%d state=%s，期望按 max_tokens 正常结束", result.err, result.errEvents, result.state)
@@ -387,7 +387,7 @@ func TestLongOutputRuntimeRoundClientError(t *testing.T) {
 	}
 }
 
-// TestLongOutputRuntimeSkipped long- 请求的客户端上限不超过单轮上限：建“只救援”的计划（抗截断照常工作），不写不续写的原因；
+// TestLongOutputRuntimeSkipped long- 请求的总上限不超过单轮上限：建“只救援”的计划（抗截断照常工作），不写不续写的原因；
 // 第一轮正常结束时与普通请求一样，时间线里不多一行“第 1 轮结束”
 func TestLongOutputRuntimeSkipped(t *testing.T) {
 	upstream := &longRuntimeUpstream{streams: []string{longFrames("一轮就够。", 2, [3]int64{20, 80, 100})}}
@@ -395,9 +395,7 @@ func TestLongOutputRuntimeSkipped(t *testing.T) {
 	states := watchRequestStates(t, service)
 	gc := newGenerateContext(service.lifecycle, time.Now(), 5*time.Second, time.Minute)
 	request := deadlineRequest("req-long-skipped")
-	limit := int64(80)
-	request.Config.MaxOutputTokens = &limit
-	request.LongOutput, request.LongOutputDefaultTokens = true, 300
+	request.LongOutput, request.LongOutputDefaultTokens = true, 80
 	result := runDeadlineRequest(t, service, states, request, gc)
 	if result.err != nil || result.state != "completed" || len(upstream.accounts()) != 1 {
 		t.Fatalf("err=%v state=%s 调用=%v", result.err, result.state, upstream.accounts())

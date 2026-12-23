@@ -29,8 +29,9 @@ import (
 //     保存设置、设置接口每次写了 .env 都换成新的（settingsChanged，热生效：节点容量、“容量太小”告警与下发的 nice 都按新的算），2 秒内
 //     没有再保存时同步一次到全部节点（D48）。同步本身每次按 .env 读主控的配置（syncConfig，与装机写节点 .env 的来源相同）；
 //   - 同步在 JSON 层合并（overlaySettings，N20）：经节点的 API 连接池 GET 节点的 /api/config，主控的同一个对象去掉节点专属、只读与容量
-//     字段覆盖上去，容量字段按这台节点的容量缩放（D34），有改了的键才 PUT（没有要改的不重写节点的 .env）。节点的管理令牌被拒（401、403）
-//     时经分发器重新读一次（read-admin-token，校验之后存进节点秘密；装机的 connect 一步里先登记进这次装机的打码器）再试一次；
+//     字段覆盖上去（节点没有的键不带），容量字段按这台节点的容量缩放（D34），有改了的键才 PUT（没有要改的不重写节点的 .env）。节点的
+//     管理令牌被拒（401、403）时经分发器重新读一次（read-admin-token，校验之后存进节点秘密；装机的 connect 一步里先登记进这次装机的
+//     打码器）再试一次；
 //   - 触发：主控保存（防抖 2 秒）、容量覆盖值（这一台，立即）、装机的 connect 一步（第一次，只警告）、节点进程重启与重新连上（每台每 30 秒
 //     至多一次）、POST /api/cluster/settings/sync（全部，同步进行）。装机中、删除中的节点不同步；自动同步另跳过没有连着的（重新连上时
 //     同步）、还没有读到管理令牌的（装机重试到 connect 一步时同步）与节点 ID 还没有核对过的节点（还没有收到状态，或最近一次状态报的节点
@@ -495,9 +496,10 @@ func syncCapacityFields(limits cluster.WorkerLimits) map[string]int {
 }
 
 // overlaySettings 在 JSON 层合并主控与节点的设置（N20）：节点对象去掉只读字段，主控对象去掉节点专属、只读与容量字段之后覆盖上去，再写入
-// 算好的容量字段（capacity）；主控有而节点没有的键照样带上（节点不认识的键忽略），节点有而主控没有的键留着。比较之前两边的试用档两项
-// 没有时按默认值补上（/api/config 在 learn、7 时不返回它们：不补的话主控改回默认值之后节点永远改不回来，补了两边都是默认值时也不算改了）。
-// 返回要 PUT 的对象与改了的键名（按名字排序；取值按 reflect.DeepEqual 比较，数字为 json.Number，按原文比较）
+// 算好的容量字段（capacity）；节点没有的键不带、不算改了（节点的程序比主控旧，还没有这一项：带上它也只会忽略，却每次同步都算改了、
+// 重写节点的 .env），节点有而主控没有的键留着。比较之前两边的试用档两项没有时按默认值补上（/api/config 在 learn、7 时不返回它们：不补的话
+// 主控改了时当成节点没有这一项、不同步，主控改回默认值时节点也改不回来）。返回要 PUT 的对象与改了的键名（按名字排序；取值按
+// reflect.DeepEqual 比较，数字为 json.Number，按原文比较）
 func overlaySettings(controller, node map[string]any, capacity map[string]int) (body map[string]any, changed []string) {
 	current := maps.Clone(node)
 	if current == nil {
@@ -509,7 +511,11 @@ func overlaySettings(controller, node map[string]any, capacity map[string]int) (
 		source = make(map[string]any)
 	}
 	normalizeTrialPlan(source)
-	body = make(map[string]any, len(current)+len(source))
+	known := func(key string) bool {
+		_, ok := current[key]
+		return ok
+	}
+	body = make(map[string]any, len(current))
 	for key, value := range current {
 		if !slices.Contains(syncReadOnlyKeys, key) {
 			body[key] = value
@@ -519,15 +525,17 @@ func overlaySettings(controller, node map[string]any, capacity map[string]int) (
 		if slices.Contains(syncNodeOnlyKeys, key) || slices.Contains(syncReadOnlyKeys, key) || slices.Contains(syncCapacityKeys, key) {
 			continue
 		}
-		body[key] = value
+		if known(key) {
+			body[key] = value
+		}
 	}
 	for _, key := range syncCapacityKeys {
-		if value, ok := capacity[key]; ok {
+		if value, ok := capacity[key]; ok && known(key) {
 			body[key] = json.Number(strconv.Itoa(value))
 		}
 	}
 	for key, value := range body {
-		if previous, ok := current[key]; !ok || !reflect.DeepEqual(previous, value) {
+		if !reflect.DeepEqual(current[key], value) {
 			changed = append(changed, key)
 		}
 	}

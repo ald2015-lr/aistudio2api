@@ -28,7 +28,7 @@ func wrapModel() (Model, GenerationDefaults) {
 	return model, GenerationDefaults{MaxOutputTokens: 8192}
 }
 
-// wrapRequest 为能包裹的 full- 请求（“只救援”计划：客户端给出的上限 8192 一轮就够）
+// wrapRequest 为能包裹的 full- 请求（“只救援”计划：总上限 8192 一轮就够）
 func wrapRequest(model string) GenerateRequest {
 	return fullRequest(model)
 }
@@ -334,8 +334,8 @@ func TestWrapSkipReasons(t *testing.T) {
 			model.Capabilities = map[string]bool{"chat_model": true}
 			return nil
 		}},
-		{name: "建不出计划", reason: "建不出续写计划（模型目录没有单轮输出上限）", edit: func(_ *GenerateRequest, _ *Model, defaults *GenerationDefaults) context.Context {
-			defaults.MaxOutputTokens = 0
+		{name: "建不出计划", reason: "建不出续写计划（模型目录没有单轮输出上限）", edit: func(request *GenerateRequest, _ *Model, defaults *GenerationDefaults) context.Context {
+			defaults.MaxOutputTokens, request.Config.MaxOutputTokens = 0, clientMax(8192)
 			return nil
 		}},
 		{name: "tool_choice=none", reason: "tool_choice=none（客户端明确不要工具）", marker: true, edit: func(request *GenerateRequest, _ *Model, _ *GenerationDefaults) context.Context {
@@ -372,8 +372,7 @@ func TestWrapSkipReasons(t *testing.T) {
 			model.Capabilities["output_continuation"] = true
 			defaults.ContinuedOutputTokens = 1048576
 			defaults.MaxOutputTokens = 65536
-			limit := int64(100000)
-			request.Config.MaxOutputTokens = &limit
+			request.LongOutputDefaultTokens = 100000
 			return nil
 		}},
 	} {
@@ -806,7 +805,7 @@ func TestWrapJudgeMatrix(t *testing.T) {
 			upstream := &longUpstream{streams: append(test.streams, "不应再发")}
 			request := wrapRequest(model.ID)
 			if test.limit > 0 {
-				request.Config.MaxOutputTokens = &test.limit
+				request.LongOutputDefaultTokens = test.limit
 			}
 			observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			summary, finish := summarizeLong(observation.events), rescueFinish(observation.events)
@@ -862,7 +861,7 @@ func TestWrapRoundsLimit(t *testing.T) {
 
 // TestWrapReceiptRequest 回执续接的请求结构（安全必测第 7 条的一部分）：每批一条模型轮（有效 final 调用，参数与签名原样；没有签名的编码时补跳过值）
 // 加一条工具结果轮（每个调用一条 functionResponse，名字 final），前面各批回执只写状态，最新一批最后一条回执带指令；以用户角色结尾；思考降到最低；
-// 输出上限为 min(单轮上限, 总上限 − 已输出)；safetySettings、tools、toolConfig 与第一轮逐字节相同
+// 输出上限为 min(单轮上限, 总上限 − 已计入的输出)；safetySettings、tools、toolConfig 与第一轮逐字节相同
 func TestWrapReceiptRequest(t *testing.T) {
 	model, defaults := wrapModel()
 	first := strings.Repeat("第一段正文", 5)
@@ -1289,7 +1288,7 @@ func TestWrapPolicyFrame(t *testing.T) {
 			ctx, budget := regenerationTestBudget(context.Background())
 			request := wrapRequest(model.ID)
 			if test.limit > 0 {
-				request.Config.MaxOutputTokens = &test.limit
+				request.LongOutputDefaultTokens = test.limit
 			}
 			observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, ctx, request)
 			summary, finish := summarizeLong(observation.events), rescueFinish(observation.events)
@@ -1453,7 +1452,7 @@ func TestWrapToolFinishTrailer(t *testing.T) {
 
 // TestWrapThoughtOnlyAfterRescue 3.6.5 的 W11 在已有正文之后（S>0）：续写轮（W5、W4、W3 之后）一个有效调用、绕过的正文都没有，只有思考就结束时
 // 不按 stop 交出半截回复：思考耗尽重发（每请求 1 次，占救援轮数），回到上一批的回执（历史与指令同上一轮），思考降到最低，输出上限照常
-// （min(单轮上限, 总上限 − 已输出)）；以 other 结束、只有思考就写到单轮上限同样；再出现就按“没写完”结束。续写轮什么都没有（空 stop）同样不按 stop
+// （min(单轮上限, 总上限 − 已计入的输出)，只有思考的那一轮不计入）；以 other 结束、只有思考就写到单轮上限同样；再出现就按“没写完”结束。续写轮什么都没有（空 stop）同样不按 stop
 // 结束，由“无进展”护栏体面结束（核对轮什么都没回见 TestWrapCheckRoundNothing）
 func TestWrapThoughtOnlyAfterRescue(t *testing.T) {
 	model, defaults := wrapModel()
@@ -1471,9 +1470,9 @@ func TestWrapThoughtOnlyAfterRescue(t *testing.T) {
 		thirdLimit                             int64
 	}{
 		{name: "W5 之后只有思考 stop", streams: []string{moreTrue, longStream(thought, wrapStop), done}, calls: 3, text: "一。\n\n二。", finish: "stop",
-			recovery: "recovered:more,thought_only", receipt: normal, thirdLimit: 8192 - 10},
+			recovery: "recovered:more,thought_only", receipt: normal, thirdLimit: 8192 - 5},
 		{name: "W5 之后只有思考 other", streams: []string{moreTrue, longStream(thought, longFinishFrame(5, "", 10, 5, 15)), done}, calls: 3,
-			text: "一。\n\n二。", finish: "stop", recovery: "recovered:more,thought_only", receipt: normal, thirdLimit: 8192 - 10},
+			text: "一。\n\n二。", finish: "stop", recovery: "recovered:more,thought_only", receipt: normal, thirdLimit: 8192 - 5},
 		{name: "W5 之后只有思考写到单轮上限", limit: 20000, streams: []string{moreTrue, longStream(thought, longFinishFrame(2, "", 10, 0, 8192, 8192)), done},
 			calls: 3, text: "一。\n\n二。", finish: "stop", recovery: "recovered:more,thought_only", receipt: normal, thirdLimit: 8192},
 		{name: "W4 断流之后只有思考 stop", streams: []string{longStream(wrapFinalFrame("一。", true)), longStream(thought, wrapStop), done}, calls: 3,
@@ -1492,7 +1491,7 @@ func TestWrapThoughtOnlyAfterRescue(t *testing.T) {
 			request := wrapRequest(model.ID)
 			request.Config.ReasoningEffort = "high"
 			if test.limit > 0 {
-				request.Config.MaxOutputTokens = &test.limit
+				request.LongOutputDefaultTokens = test.limit
 			}
 			observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			summary, finish := summarizeLong(observation.events), rescueFinish(observation.events)
@@ -1545,7 +1544,7 @@ func TestWrapCheckRoundNothing(t *testing.T) {
 			request := wrapRequest(model.ID)
 			request.Config.ReasoningEffort = "high"
 			if test.limit > 0 {
-				request.Config.MaxOutputTokens = &test.limit
+				request.LongOutputDefaultTokens = test.limit
 			}
 			observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			summary, finish := summarizeLong(observation.events), rescueFinish(observation.events)
@@ -1666,8 +1665,7 @@ func TestWrapLostSegmentRepeat(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &longUpstream{streams: append(test.streams, "不应再发")}
 			request := wrapRequest(model.ID)
-			limit := int64(65536)
-			request.Config.MaxOutputTokens = &limit
+			request.LongOutputDefaultTokens = 65536
 			observation := observeWrap(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			summary, finish := summarizeLong(observation.events), rescueFinish(observation.events)
 			if len(observation.calls) != test.calls || summary.text != test.text || finish.FinishReason != test.finish ||

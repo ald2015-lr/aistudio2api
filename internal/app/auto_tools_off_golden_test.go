@@ -26,7 +26,10 @@ import (
 //
 // 怎么做到“关闭”：这个文件只用 505ba73 已有的接口，直接写 trackedService{…} 字面量构造服务（firstEventTestService），不经过配置加载与启动应用；
 // 没有应用过自动工具设置的服务即为 off（docs/auto-tools.md 2.2）。所以同一个文件在 505ba73 的基准副本里用 -update 生成金样（同一组场景跑两遍、
-// 逐字节相同才写入），回到新代码直接比对。prepare 给新代码另加的检查（显式 off、early 的敏感性检查）一个设置服务的入口，金样测试本身传 nil
+// 逐字节相同才写入），回到新代码直接比对。prepare 给新代码另加的检查（显式 off、early 的敏感性检查）一个设置服务的入口，金样测试本身传 nil。
+// 访问日志 api.AccessLog 没有 JSON 标签、整条写进金样：结尾形态加 TailKind（docs/anti-truncation.md 3.17）时在新代码上 -update 重新生成，
+// 核对过与原金样只差每条访问记录 Tail 之后的那一项 TailKind；总上限改为固定取 LONG_OUTPUT_MAX_TOKENS（所有者 12-23）时同样重新生成，只差“前缀已识别”
+// 那一行的写法与测试服务的总上限（300 改为 8192，不小于测试模型的单轮上限）
 
 const autoToolsOffGoldenFile = "auto_tools_off_golden.json"
 
@@ -81,7 +84,7 @@ func autoToolsGoldenService(t *testing.T, upstream *autoToolsGoldenUpstream) *tr
 		client.PrimeAccountCatalog(account, aistudio.BenefitTierFree, data)
 	}
 	service, _ := firstEventTestService(t, client, 0, accounts...)
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 8192)
 	// 与默认配置相同：给提示加随机后缀（REPEAT_PROMPT_NONCE），因结束原因重新生成时换后缀（金样里归一为 <nonce>）
 	service.repeatNonce.Store(true)
 	service.state.Store(serviceRunning)
@@ -186,8 +189,10 @@ func autoGoldenCases() []autoGoldenCase {
 			streams: repeat(autoGoldenStream(autoGoldenThought, autoGoldenPhantom, autoGoldenStop), 4)},
 		autoGoldenCase{key: "普通/思考+safety", path: chat.path, body: fill(chat.body, testRuntimeModel, "网络搜索最新新闻"),
 			streams: []string{autoGoldenStream(autoGoldenThought, autoGoldenSafety)}},
+		// 协议层悄悄丢掉的 Gemini 工具写法：起初用 snake_case 的 google_search，它现在照 camelCase 映射、真的发送搜索，改用同样被丢掉的
+		// file_search（本服务不支持的工具）。在 505ba73 里两者都是认不出的键、请求逐字节相同，金样这一项不变
 		autoGoldenCase{key: "Gemini snake_case 工具", path: "/v1beta/models/" + testRuntimeModel + ":generateContent",
-			body:    `{"contents":[{"role":"user","parts":[{"text":"网络搜索最新新闻"}]}],"tools":[{"google_search":{}}]}`,
+			body:    `{"contents":[{"role":"user","parts":[{"text":"网络搜索最新新闻"}]}],"tools":[{"file_search":{}}]}`,
 			streams: []string{autoGoldenStream(autoGoldenText, autoGoldenStop)}},
 		autoGoldenCase{key: "OpenAI 旧版 functions", path: chat.path,
 			body:    `{"model":"` + testRuntimeModel + `","messages":[{"role":"user","content":"网络搜索最新新闻"}],"functions":[{"name":"lookup","parameters":{"type":"object"}}]}`,
