@@ -249,6 +249,8 @@ curl http://127.0.0.1:2048/v1/chat/completions \
 
 Read model names from `GET /v1/models` or `GET /v1beta/models`.
 
+In `generationConfig` on the native Gemini API, parameter names may be camelCase (`maxOutputTokens`) or snake_case (`max_output_tokens`), mixed freely, including inside nested objects such as `thinkingConfig`, `speechConfig` and `imageConfig`; the official API accepts both spellings too. Behavior change: snake_case used to work only when the whole object was written as `generation_config`; `max_output_tokens`, `top_p`, `top_k`, `stop_sequences`, `response_mime_type`, `response_schema` and so on inside `generationConfig` were silently dropped (this is what LiteLLM's Gemini provider sends) and the model defaults were used. They now take effect, and a wrong value returns 400 just like the camelCase spelling. When a parameter appears in both spellings, camelCase wins; when both `generationConfig` and `generation_config` are present, they are merged parameter by parameter and `generationConfig` wins for a parameter present in both. Property names inside a structured output schema are yours and are left as they are. This covers `generationConfig` only: `function_declarations` in `tools`, and `function_call` and `function_response` in messages, are still read only in camelCase.
+
 Text chat models accept name suffixes, combinable in any order (for example `gemini-3.1-pro-preview-128-nothinking-online` or `gemini-4-argon-low-nothinking`); the model lists include these aliases:
 
 | Suffix | Effect |

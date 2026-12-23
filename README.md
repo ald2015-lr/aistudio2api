@@ -327,6 +327,8 @@ curl http://127.0.0.1:2048/v1/chat/completions \
 
 模型名称从 `GET /v1/models` 或 `GET /v1beta/models` 读取。
 
+Gemini 原生接口的 `generationConfig` 里，参数名写 camelCase（`maxOutputTokens`）或 snake_case（`max_output_tokens`）都接受，可以混写，`thinkingConfig`、`speechConfig`、`imageConfig` 等嵌套对象里也一样，与官方接口接受两种键名的规则一致。行为变化：原先只有整个对象写成 `generation_config` 时才认 snake_case，写在 `generationConfig` 里的 `max_output_tokens`、`top_p`、`top_k`、`stop_sequences`、`response_mime_type`、`response_schema` 等被悄悄丢掉（LiteLLM 的 Gemini 渠道就是这样发的），按模型默认值生成；现在照客户端写的发送，值写错时也与 camelCase 写法一样返回 400。同一个参数两种写法都有时以 camelCase 为准；`generationConfig` 与 `generation_config` 都写时逐个参数合并，同一个参数以 `generationConfig` 的为准。结构化输出 Schema 里由用户定义的属性名原样保留。这条只管 `generationConfig`：`tools` 里的 `function_declarations`、消息里的 `function_call` 与 `function_response` 仍只认 camelCase 写法。
+
 文本对话模型支持在模型名后加后缀，可组合、顺序不限（例如 `gemini-3.1-pro-preview-128-nothinking-online`、`gemini-4-argon-low-nothinking`），`/v1/models` 与 `/v1beta/models` 会同时列出这些别名：
 
 | 写法 | 效果 |

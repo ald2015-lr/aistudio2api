@@ -2218,7 +2218,7 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 
 | 协议 | 写法 |
 | --- | --- |
-| Gemini GenerateContent | `generationConfig.responseFormat`（单个对象或数组）的 `video:{aspectRatio,duration,resolution,frameRate,fps}`；扩展字段 `generationConfig.videoConfig:{task,aspectRatio,durationSeconds,duration,resolution,frameRate,fps}`，同一项以 `videoConfig` 为准；整个 `generation_config` 用 snake_case 时同样接受 |
+| Gemini GenerateContent | `generationConfig.responseFormat`（单个对象或数组）的 `video:{aspectRatio,duration,resolution,frameRate,fps}`；扩展字段 `generationConfig.videoConfig:{task,aspectRatio,durationSeconds,duration,resolution,frameRate,fps}`，同一项以 `videoConfig` 为准；snake_case 键名同样接受 |
 | OpenAI Chat Completions、OpenAI Responses、Anthropic Messages | 顶层 `video_config:{aspect_ratio,duration_seconds,duration,resolution,frame_rate,fps,task}`（OpenAI SDK 的 `extra_body` 会合并到顶层）；`duration_seconds` 与 `duration` 同时出现时以前者为准 |
 | Gemini Interactions | `response_format` 的 `{type:"video",aspect_ratio,duration,resolution,frame_rate,fps,mime_type?:"video/mp4"}` 与 `generation_config.video_config:{task,aspect_ratio,duration_seconds,duration,resolution,frame_rate,fps}`，同一项以 `video_config` 为准 |
 | 模型名后缀 | `-16x9`、`-9x16`（宽高比），`-360p`、`-720p`、`-1080p`、`-4k`（分辨率），`-<N>s`（时长，1–3 位数字，如 `-8s`），`-t2v`、`-i2v`、`-r2v`、`-edit`、`-extend`（任务）；优先于以上参数；目录 ID 与 Omni 的目录别名都可以带 |
@@ -2247,7 +2247,7 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 
 | 协议 | 写法 |
 | --- | --- |
-| Gemini GenerateContent | `generationConfig.imageConfig:{aspectRatio,imageSize,background,task,outputMimeType,outputCompressionQuality,imageOutputOptions:{mimeType,compressionQuality}}`；`generationConfig.responseFormat`（单个对象或数组）的 `image:{aspectRatio,imageSize,background,mimeType}`；整个 `generation_config` 用 snake_case 时同样接受。规则见 [Gemini GenerateContent](#gemini-generatecontent) 的 image 一行与 NB3 背景与任务、输出格式两段；用户消息里图片的参考图角色 `contents[].parts[].imageMetadata.referenceType` 见同一节的“NB3 范围的参考图角色” |
+| Gemini GenerateContent | `generationConfig.imageConfig:{aspectRatio,imageSize,background,task,outputMimeType,outputCompressionQuality,imageOutputOptions:{mimeType,compressionQuality}}`；`generationConfig.responseFormat`（单个对象或数组）的 `image:{aspectRatio,imageSize,background,mimeType}`；snake_case 键名同样接受。规则见 [Gemini GenerateContent](#gemini-generatecontent) 的 image 一行与 NB3 背景与任务、输出格式两段；用户消息里图片的参考图角色 `contents[].parts[].imageMetadata.referenceType` 见同一节的“NB3 范围的参考图角色” |
 | OpenAI Chat Completions | 顶层 `image_config:{aspect_ratio,image_size,background,task,output_format,output_compression}`（本服务的扩展字段，OpenAI SDK 的 `extra_body` 会合并到顶层）；输出格式见下文“本机输出格式转换” |
 
 Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录（各账户目录合并的结果；模型名按目录 ID 及后缀、`long-`/`full-` 前缀的写法解析，解析不到时再按目录别名查，与 Gemini 相同）分三种处理：
@@ -2699,7 +2699,7 @@ NB3 范围的参考图角色（原项目 v0.4.1）：用户消息（不是 model
 | 类别 | 字段 |
 | --- | --- |
 | sampling | `temperature`、`topP`、`topK`、`seed`；`frequencyPenalty`、`presencePenalty` 接受任意值并忽略 |
-| media | `mediaResolution`（或 `media_resolution`）：`MEDIA_RESOLUTION_LOW`、`MEDIA_RESOLUTION_MEDIUM`、`MEDIA_RESOLUTION_HIGH`，不区分大小写；其他值在选号前返回 400 |
+| media | `mediaResolution`：`MEDIA_RESOLUTION_LOW`、`MEDIA_RESOLUTION_MEDIUM`、`MEDIA_RESOLUTION_HIGH`，不区分大小写；其他值在选号前返回 400 |
 | output limits | `candidateCount`、`maxOutputTokens`、`stopSequences` |
 | log probabilities | `responseLogprobs`、`logprobs` 接受任意值并忽略 |
 | structured output | `responseMimeType`、`responseSchema`、`responseJsonSchema`；`responseFormat` 的 `text:{mimeType,schema}` 与之等价（`APPLICATION_JSON`、`TEXT_PLAIN` 换成 MIME） |
@@ -2709,6 +2709,16 @@ NB3 范围的参考图角色（原项目 v0.4.1）：用户消息（不是 model
 | thinking | `thinkingConfig:{thinkingBudget,thinkingLevel,includeThoughts}`；`thinkingBudget:-1`（动态思考）按未设置处理，使用模型默认强度；`includeThoughts:false` 照常思考但不返回思考正文（保留签名），未设置时返回思考 |
 | transcription | `transcriptionConfig:{languageCodes,customVocabulary,wordTimestamps,speakerLabels,smartTranscription}` |
 | speech | `speechConfig` |
+
+上表的键名（含各层嵌套对象与数组里的对象）都可以写成 snake_case，并可与 camelCase 混写：官方接口按 proto3 JSON 的规则，每个字段的 camelCase 名与 proto 原名都接受。LiteLLM 的 Gemini 渠道就是混着发的：`{"generationConfig":{"max_output_tokens":1000,"top_p":0.8,"stop_sequences":["END"],"thinkingConfig":{"includeThoughts":true}}}`。`internal/api/gemini_config_keys.go` 在解码前把键名统一成 camelCase（`generateContentRequest` 与 `requests` 包装里的也统一），规则：
+
+- **没有 snake_case 键时原文不动**：解码结果与类型不对时的 400 文案都和原先相同；请求体里 `generationConfig` 与其他字段同时有类型错误时，先报其他字段的（原先按出现的先后）。
+- **Schema 不动**：`responseSchema`、`responseJsonSchema` 与 `responseFormat.text.schema`（及它们的 snake_case 写法）里是用户定义的属性名，内容与属性的先后顺序原样保留。
+- **同一个字段两种写法都有**：以 camelCase 为准，与书写顺序无关；camelCase 写成 `null` 或空字符串算没写，用 snake_case 的；两边都是对象时（`thinkingConfig` 与 `thinking_config`）逐个字段合并，数组与 Schema 整个以 camelCase 的为准。
+- **`generationConfig` 与 `generation_config` 都写**：按同一规则逐个字段合并，以 `generationConfig` 为准（原先整个丢掉 `generation_config`，只有 `generationConfig` 没写任何认识的字段时才用它）。`generation_config` 不是对象时忽略。
+- **只写 `generation_config`**：照旧（Schema 重新序列化一遍，属性名不改，先后按名字排序）；里面同一个字段两种写法都有时也以 camelCase 为准（原先取哪个是随机的）。带下划线的 `_responseJsonSchema` 里用户定义的属性名也原样保留（原先会被改成 camelCase）。
+
+官方遇到两种写法都有时怎么处理没有核实过，以上是本服务的约定。原先写在 `generationConfig` 里的 snake_case 键除 `media_resolution` 外都被丢掉，不报错；现在与 camelCase 写法同样校验，例如 `candidate_count:2` 返回 400。`tools`、`toolConfig` 与 part 里的字段不在此列（`inline_data`、`file_data` 等已另外支持的除外）：`function_declarations`、`function_call`、`function_response` 仍不认。
 
 `responseModalities` 接受 `TEXT`、`IMAGE` 与 `AUDIO`，`AUDIO` 与其他模态互斥；枚举零值 `MODALITY_UNSPECIFIED`（SDK 序列化未赋值的枚举时会带上）忽略，只有它时与省略 `responseModalities` 相同，其他值返回 400。图像模型省略模态或仅请求 `IMAGE` 时发送 `[IMAGE,TEXT]`；`imageConfig` 保留显式宽高比与尺寸，支持输出分辨率的模型省略图片配置时使用 `1K`。NB3 范围（见 [ListModels](#listmodels)）省略尺寸时（不写 `imageConfig`、或只写宽高比）用所选账户目录的默认分辨率（field 91，NB3 为 `2K`；目录没有给出时 `1K`），`imageSize` 为 `auto`（不分大小写）时不发尺寸、由模型决定（只写了 `auto` 时不发 image config）；其他尺寸（含 `8K`）原样发送。Build 通道相同。
 

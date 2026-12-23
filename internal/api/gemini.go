@@ -19,11 +19,13 @@ import (
 )
 
 type geminiRequest struct {
-	Contents          []geminiContent        `json:"contents"`
-	SystemInstruction *geminiContent         `json:"systemInstruction"`
-	GenerationConfig  geminiGenerationConfig `json:"generationConfig"`
-	Tools             []geminiToolGroup      `json:"tools"`
-	ToolConfig        geminiToolConfig       `json:"toolConfig"`
+	Contents          []geminiContent `json:"contents"`
+	SystemInstruction *geminiContent  `json:"systemInstruction"`
+	// GenerationConfig 由 normalizeVariants 从 GenerationConfigRaw 解码：里面可以混用 snake_case 键名，见 gemini_config_keys.go
+	GenerationConfig    geminiGenerationConfig `json:"-"`
+	GenerationConfigRaw json.RawMessage        `json:"generationConfig"`
+	Tools               []geminiToolGroup      `json:"tools"`
+	ToolConfig          geminiToolConfig       `json:"toolConfig"`
 	// SafetySettings 的名称原样交给协议核心，无法识别的类别或阈值在选号前跳过并记 WARN
 	SafetySettings []aistudio.SafetySetting `json:"safetySettings"`
 	// 兼容写法：snake_case 字段名（Gemini 官方文档的 curl 示例就用 system_instruction，官方接口两种写法都接受），
@@ -172,8 +174,6 @@ type geminiGenerationConfig struct {
 		ThinkingLevel   string `json:"thinkingLevel"`
 		IncludeThoughts *bool  `json:"includeThoughts"`
 	} `json:"thinkingConfig"`
-	// MediaResolutionSnake 为 generationConfig 内的 snake_case 写法；整个 generation_config 用 snake_case 时已统一转换为 camelCase
-	MediaResolutionSnake string `json:"media_resolution"`
 }
 
 type geminiTranscriptionConfig struct {
@@ -619,7 +619,7 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		StopSequences:    normalizeStopSequences(request.GenerationConfig.StopSequences),
 		ResponseMIMEType: request.GenerationConfig.ResponseMIMEType,
 		Seed:             request.GenerationConfig.Seed,
-		MediaResolution:  request.GenerationConfig.mediaResolution(),
+		MediaResolution:  request.GenerationConfig.MediaResolution,
 	}
 	// 媒体分辨率只接受 Gemini API 枚举名，写错时在选号前返回 400
 	if err := aistudio.ValidateMediaResolution(config.MediaResolution); err != nil {
@@ -685,14 +685,6 @@ func (request geminiRequest) toGenerateRequest(id string, model string) (aistudi
 		ID: id, Model: model, System: system, Contents: contents, Config: config, Tools: tools,
 		SafetySettings: append([]aistudio.SafetySetting(nil), request.SafetySettings...),
 	}, nil
-}
-
-// mediaResolution 返回输入媒体分辨率，两种写法同时出现时以 camelCase 为准
-func (config geminiGenerationConfig) mediaResolution() string {
-	if config.MediaResolution != "" {
-		return config.MediaResolution
-	}
-	return config.MediaResolutionSnake
 }
 
 // imageOptions 收集 NB3 范围才生效的图片参数原文（见 image_options.go）：背景依次为 imageConfig.background、各项 responseFormat.image.background
@@ -2025,9 +2017,12 @@ func nonEmptyGeminiParts(parts []geminiPart) []geminiPart {
 // geminiSmallBodyLimit 以内的请求体先读进内存，便于在出错时列出顶层字段
 const geminiSmallBodyLimit = 64 << 10
 
-// normalizeVariants 把兼容写法合并到标准字段：countTokens 的 generateContentRequest 包装、snake_case 字段名。
-// 两种写法同时出现时以 camelCase 为准
+// normalizeVariants 解码 generationConfig，并把兼容写法合并到标准字段：countTokens 的 generateContentRequest 包装、snake_case 字段名。
+// 两种写法同时出现时以 camelCase 为准；generationConfig 与 generation_config 都写时逐个字段合并（见 mergeConfig）
 func (request *geminiRequest) normalizeVariants() error {
+	if err := request.decodeGenerationConfig(); err != nil {
+		return err
+	}
 	// 包装写法可能嵌套（如 requests 里再包 generateContentRequest），最多解开几层
 	for depth := 0; depth < 3 && len(request.Contents) == 0 && request.SystemInstruction == nil &&
 		request.SystemInstructionSnake == nil; depth++ {
@@ -2055,11 +2050,16 @@ func (request *geminiRequest) normalizeVariants() error {
 		request.SafetySettings = request.SafetySettingsSnake
 	}
 	request.SafetySettingsSnake = nil
-	if geminiRawObjectPresent(request.GenerationConfigSnake) && reflect.ValueOf(request.GenerationConfig).IsZero() {
-		if err := decodeSnakeJSON(request.GenerationConfigSnake, &request.GenerationConfig); err != nil {
+	if geminiRawObjectPresent(request.GenerationConfigSnake) {
+		if !reflect.ValueOf(request.GenerationConfig).IsZero() {
+			if err := request.mergeGenerationConfigSnake(); err != nil {
+				return err
+			}
+		} else if err := decodeSnakeJSON(request.GenerationConfigSnake, &request.GenerationConfig); err != nil {
 			return fmt.Errorf("generation_config: %w", err)
 		}
 	}
+	request.GenerationConfigRaw, request.GenerationConfigSnake = nil, nil
 	if geminiRawObjectPresent(request.ToolConfigSnake) && reflect.ValueOf(request.ToolConfig).IsZero() {
 		if err := decodeSnakeJSON(request.ToolConfigSnake, &request.ToolConfig); err != nil {
 			return fmt.Errorf("tool_config: %w", err)
@@ -2069,8 +2069,12 @@ func (request *geminiRequest) normalizeVariants() error {
 }
 
 // decodeSnakeJSON 把对象里的 snake_case 键名转成 camelCase 后解码；只用于 generation_config 这类小对象。
-// 结构化输出的 schema（response_schema 等）里是用户自己定义的属性名，原样保留
+// 结构化输出的 schema（response_schema 等）里是用户自己定义的属性名，原样保留；两种写法都有的字段先由 camelizeConfig 按同一规则合并
 func decodeSnakeJSON(raw json.RawMessage, target any) error {
+	raw, err := camelizeConfig(raw)
+	if err != nil {
+		return err
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
@@ -2091,7 +2095,7 @@ func camelizeKeys(value any) any {
 		for key, item := range typed {
 			name := snakeToCamel(key)
 			// responseFormat.text.schema 同样是用户定义的 Schema，原样保留
-			if name == "responseSchema" || name == "responseJsonSchema" || name == "schema" {
+			if userSchemaKey(name) {
 				result[name] = item
 				continue
 			}

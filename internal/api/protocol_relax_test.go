@@ -53,11 +53,17 @@ func TestGeminiIgnoresPenaltyAndLogprobs(t *testing.T) {
 	var request geminiRequest
 	decodeInto(t, `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"frequencyPenalty":0.5,
 		"presencePenalty":-0.5,"responseLogprobs":true,"logprobs":5,"candidateCount":1}}`, &request)
+	if err := request.normalizeVariants(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := request.toGenerateRequest("id", "gemini-x"); err != nil {
 		t.Fatalf("penalty 与 logprobs 应被忽略: %v", err)
 	}
 	var multiple geminiRequest
 	decodeInto(t, `{"contents":[{"role":"user","parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":2}}`, &multiple)
+	if err := multiple.normalizeVariants(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := multiple.toGenerateRequest("id", "gemini-x"); err == nil || !strings.Contains(err.Error(), "candidateCount") {
 		t.Fatalf("candidateCount=2 仍应返回错误，得到 %v", err)
 	}
@@ -378,6 +384,9 @@ func TestGeminiUnspecifiedEnumsAndRetrieval(t *testing.T) {
 		"generationConfig":{"responseModalities":["MODALITY_UNSPECIFIED"]},
 		"tools":[{"googleSearchRetrieval":{"dynamicRetrievalConfig":{"mode":"MODE_DYNAMIC","dynamicThreshold":0.7}}}],
 		"toolConfig":{"functionCallingConfig":{"mode":"MODE_UNSPECIFIED"}}}`, &request)
+	if err := request.normalizeVariants(); err != nil {
+		t.Fatal(err)
+	}
 	generate, err := request.toGenerateRequest("id", "gemini-x")
 	if err != nil {
 		t.Fatalf("枚举默认值与 dynamicRetrievalConfig 应被接受: %v", err)

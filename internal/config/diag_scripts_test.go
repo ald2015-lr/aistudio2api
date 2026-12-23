@@ -79,3 +79,40 @@ func TestDiagRegenSameInput(t *testing.T) {
 		})
 	}
 }
+
+// TestDiag403GeminiMaxOutput tools/diag_403.sh 从账本正文读出的最大输出与服务写进运行日志的相同：generationConfig 里 camelCase 与 snake_case 键名都认（camelCase
+// 为准，null 算没写），再看 generation_config；读成“默认”会把一条很短的真实请求判成渠道测试
+func TestDiag403GeminiMaxOutput(t *testing.T) {
+	// 只取脚本里解析正文的那一段函数来跑，不读日志与账本
+	const program = `
+import json, re, sys
+source = open(sys.argv[1], encoding="utf-8").read()
+exec(source[source.index("SYSTEM_REMINDER_CHARS = "):source.index("def shape_counts(")])
+for line in sys.stdin:
+    print(body_shape("gemini", json.loads(line))["tokens"])
+`
+	script := diagScriptPath(t, "diag_403.sh")
+	tests := []struct{ config, want string }{
+		{`"generationConfig":{"maxOutputTokens":4096}`, "4096"},
+		{`"generationConfig":{"max_output_tokens":4096}`, "4096"},
+		{`"generationConfig":{"maxOutputTokens":4096,"max_output_tokens":1}`, "4096"},
+		{`"generationConfig":{"maxOutputTokens":null,"max_output_tokens":4096}`, "4096"},
+		{`"generation_config":{"max_output_tokens":4096}`, "4096"},
+		{`"generation_config":{"maxOutputTokens":4096,"max_output_tokens":1}`, "4096"},
+		{`"generationConfig":{"max_output_tokens":4096},"generation_config":{"maxOutputTokens":1}`, "4096"},
+		{`"generationConfig":{"topP":0.5},"generation_config":{"max_output_tokens":4096}`, "4096"},
+		{`"generationConfig":{"topP":0.5}`, "默认"},
+		{`"temperature":1`, "默认"},
+	}
+	var input, want strings.Builder
+	for _, test := range tests {
+		input.WriteString(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}],` + test.config + "}\n")
+		want.WriteString(test.want + "\n")
+	}
+	command := exec.Command("python3", "-I", "-c", program, script)
+	command.Stdin = strings.NewReader(input.String())
+	output, err := command.CombinedOutput()
+	if err != nil || string(output) != want.String() {
+		t.Fatalf("最大输出 = %q（%v），期望 %q", output, err, want.String())
+	}
+}

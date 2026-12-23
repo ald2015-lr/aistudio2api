@@ -1128,10 +1128,11 @@ def body_shape(protocol, body):
             shape["messages"] += 1
             if as_dict(content).get("role") in (None, "", "user"):
                 shape["last_user"] = chars
-        value = as_dict(request.get("generationConfig")).get("maxOutputTokens")
-        if value is None:
-            snake = as_dict(request.get("generation_config"))
-            value = snake.get("max_output_tokens", snake.get("maxOutputTokens"))
+        # generationConfig 与 generation_config 逐个字段合并，前者为准；每个对象里 camelCase 与 snake_case 键名都认，camelCase 为准，写成 null 算没写
+        # （与 internal/api/gemini_config_keys.go 相同）
+        configs = [as_dict(request.get(name)) for name in ("generationConfig", "generation_config")]
+        values = [config.get(key) for config in configs for key in ("maxOutputTokens", "max_output_tokens")]
+        value = next((item for item in values if item is not None), None)
         shape["tokens_name"], shape["tokens"] = "maxOutputTokens", token_param(value)
     elif protocol == "interactions":
         raw = body.get("input")
