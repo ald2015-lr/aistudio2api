@@ -57,6 +57,8 @@ type accessLogMetadata struct {
 	topK            string
 	thinking        string
 	maxOutputTokens string
+	// maxOutputRaised 为最近一次尝试发送时最大输出被下限提高到的实际值，没有提高时为 0（见 SetAccessLogMaxOutputRaised）
+	maxOutputRaised int64
 	seed            string
 	requestID       string
 	// fallbackFrom 为额度用完改用其他模型（MODEL_FALLBACKS）前的模型，model 为改用后实际使用的模型；没有改用时为空
@@ -316,7 +318,7 @@ func (metadata *accessLogMetadata) start(force bool) {
 		Method: metadata.method, Path: metadata.path, Pool: metadata.pool, Model: metadata.model, Account: metadata.account, Channel: metadata.channel,
 		Extra:       metadata.extra,
 		Temperature: metadata.temperature, TopP: metadata.topP, TopK: metadata.topK, Thinking: metadata.thinking,
-		MaxOutputTokens: metadata.maxOutputTokens, Seed: metadata.seed, Generation: metadata.generation, RequestID: metadata.requestID,
+		MaxOutputTokens: metadata.maxOutputLocked(), Seed: metadata.seed, Generation: metadata.generation, RequestID: metadata.requestID,
 		InputMessages: metadata.inputMessages, InputTextChars: metadata.inputTextChars,
 		InputMedia: metadata.inputMedia, InputMediaBytes: metadata.inputMediaBytes, InputFiles: metadata.inputFiles,
 	}
@@ -423,15 +425,24 @@ func AccessLogTarget(ctx context.Context) (string, string) {
 	return "", ""
 }
 
-// RestoreAccessLogSource 把请求日志与用量账本的模型恢复为源模型 model、清除改用标记（fallback_from），账户与通道恢复为 account、channel
-// （可以为空）：额度用完改用其他模型、所有目标也都不可用而按源模型的错误结束时，恢复为源模型运行结束时的值（源模型候选全部冷却、一次也没有
-// 发出时为空），不记成目标模型最后用过的账户与通道。四项在同一把锁内写入：访问日志随时可能取快照（例如客户端断开 499 时立即取），
-// 不会记下模型已是源模型、没有 fallback_from，账户与通道却还是目标模型的一半状态
-func RestoreAccessLogSource(ctx context.Context, model string, account string, channel string) {
+// AccessLogSource 为额度用完改用其他模型之前、源模型运行结束时请求日志记下的值（见 RestoreAccessLogSource）：账户与通道可以为空（源模型候选全部冷却、
+// 一次也没有发出），Config 为源模型的生成参数，MaxOutputRaised 为最大输出被下限提高到的实际值（没有提高、没有发出时为 0）
+type AccessLogSource struct {
+	Model, Account, Channel string
+	Config                  aistudio.GenerationConfig
+	MaxOutputRaised         int64
+}
+
+// RestoreAccessLogSource 把请求日志与用量账本的模型恢复为源模型、清除改用标记（fallback_from），账户、通道与生成参数恢复为 source 里的值：
+// 额度用完改用其他模型、所有目标也都不可用而按源模型的错误结束时，恢复为源模型运行结束时的值，不记成目标模型最后用过的账户、通道与参数（seed 改用时
+// 没有改，不用恢复）。各项在同一把锁内写入：访问日志随时可能取快照（例如客户端断开 499 时立即取），不会记下模型已是源模型、没有 fallback_from，
+// 账户与通道却还是目标模型的一半状态
+func RestoreAccessLogSource(ctx context.Context, source AccessLogSource) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
-		metadata.model, metadata.fallbackFrom = strings.TrimPrefix(strings.TrimSpace(model), "models/"), ""
-		metadata.account, metadata.channel = strings.TrimSpace(account), strings.TrimSpace(channel)
+		metadata.model, metadata.fallbackFrom = strings.TrimPrefix(strings.TrimSpace(source.Model), "models/"), ""
+		metadata.account, metadata.channel = strings.TrimSpace(source.Account), strings.TrimSpace(source.Channel)
+		metadata.setModelConfigLocked(source.Config, source.MaxOutputRaised)
 		metadata.mu.Unlock()
 	}
 }
@@ -488,20 +499,56 @@ func (metadata *accessLogMetadata) setGenerationResult(
 func (metadata *accessLogMetadata) setGenerationConfig(config aistudio.GenerationConfig) {
 	metadata.mu.Lock()
 	metadata.generation = true
+	metadata.setModelConfigLocked(config, 0)
+	metadata.seed = formatLogInt(config.Seed)
+	metadata.mu.Unlock()
+}
+
+// setModelConfigLocked 写入 seed 以外的生成参数，raised 为最大输出被下限提高到的实际值（没有提高、还没发送时为 0）；调用方持有 metadata.mu
+func (metadata *accessLogMetadata) setModelConfigLocked(config aistudio.GenerationConfig, raised int64) {
 	metadata.temperature = formatLogFloat(config.Temperature)
 	metadata.topP = formatLogFloat(config.TopP)
 	metadata.topK = formatLogTopK(config.TopK)
 	metadata.thinking = formatLogThinking(config)
 	metadata.maxOutputTokens = formatLogInt(config.MaxOutputTokens)
-	metadata.seed = formatLogInt(config.Seed)
-	metadata.mu.Unlock()
+	metadata.maxOutputRaised = raised
 }
 
-// MarkAccessLogMaxOutputRaised 记下最大输出被提高到下限（实际值不超过模型上限）
-func MarkAccessLogMaxOutputRaised(ctx context.Context, floor int64) {
+// maxOutputLocked 返回最大输出一栏：客户端的值（没给时为“默认”），发送时被下限提高时追加“，已提高到 N”（tools/diag_truncation.sh 按这个写法取实际值）；
+// 调用方持有 metadata.mu
+func (metadata *accessLogMetadata) maxOutputLocked() string {
+	if metadata.maxOutputRaised <= 0 {
+		return metadata.maxOutputTokens
+	}
+	return metadata.maxOutputTokens + "，已提高到 " + strconv.FormatInt(metadata.maxOutputRaised, 10)
+}
+
+// SetAccessLogMaxOutputRaised 记下这次尝试发送时最大输出被下限（MIN_OUTPUT_TOKENS）提高到的实际值 raised（不超过所选账户的模型上限），没有提高时为 0：
+// 每次尝试都写，请求日志以最后一次尝试为准。还没有发送过时不写（request.started 只有客户端的值）
+func SetAccessLogMaxOutputRaised(ctx context.Context, raised int64) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
-		metadata.maxOutputTokens += "，已提高到 " + strconv.FormatInt(floor, 10)
+		metadata.maxOutputRaised = raised
+		metadata.mu.Unlock()
+	}
+}
+
+// AccessLogMaxOutputRaised 返回请求日志当前记下的最大输出提高到的值（额度用完改用其他模型时记下源模型运行结束时的值，见 RestoreAccessLogSource）
+func AccessLogMaxOutputRaised(ctx context.Context) int64 {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		defer metadata.mu.Unlock()
+		return metadata.maxOutputRaised
+	}
+	return 0
+}
+
+// SetAccessLogFallbackConfig 额度用完改用其他模型时改记按目标模型整理过的生成参数（思考强度按目标模型重新映射）。seed 不随模型变，保留原来的值与
+// 已追加的说明（“（已忽略）”“已加随机后缀”，见 MarkAccessLogSeedIgnored、MarkAccessLogSeedNote）；最大输出的“已提高到”等目标模型发送时再写
+func SetAccessLogFallbackConfig(ctx context.Context, config aistudio.GenerationConfig) {
+	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
+		metadata.mu.Lock()
+		metadata.setModelConfigLocked(config, 0)
 		metadata.mu.Unlock()
 	}
 }
@@ -603,7 +650,7 @@ func (metadata *accessLogMetadata) snapshot() accessLogSnapshot {
 		inputMessages: metadata.inputMessages, inputTextChars: metadata.inputTextChars,
 		inputMedia: metadata.inputMedia, inputMediaBytes: metadata.inputMediaBytes, inputFiles: metadata.inputFiles,
 		temperature: metadata.temperature, topP: metadata.topP, topK: metadata.topK,
-		thinking: metadata.thinking, maxOutputTokens: metadata.maxOutputTokens, seed: metadata.seed, requestID: metadata.requestID,
+		thinking: metadata.thinking, maxOutputTokens: metadata.maxOutputLocked(), seed: metadata.seed, requestID: metadata.requestID,
 		queueWait: metadata.queueWait, proof: metadata.proof,
 		attempts: slices.Clone(metadata.attempts), authorized: metadata.authorized, warmup: metadata.warmup, disconnect: metadata.disconnect,
 		truncation: metadata.truncation,

@@ -310,6 +310,8 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"回答已完整之后上游流尾报错，写回账号状态失败 | 原因=", "app/runtime.go"},
 	{"回答已完整后上游流尾报错（已按正常完成交给客户端）: ", "app/request_logging.go"},
 	{"回答已完整，之后读流中断，按正常完成", "aistudio/stream_break.go"},
+	// 不分段、不延长的请求被截到单轮上限（docs/logging.md “API 请求”一节）
+	{"（官网分段只在 Playground、能力码 91 的模型上进行）", "aistudio/output_limit.go"},
 	// 用量账本的加列
 	{"请求账本已加入抗截断观测列 | 列=", "requestdb/migrate.go"},
 }

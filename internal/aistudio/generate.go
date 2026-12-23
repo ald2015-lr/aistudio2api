@@ -867,6 +867,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		request = applyEndMarker(ctx, request, plan, planSkip, interaction, sameCause)
 	}
 	reportSentInput(ctx, channel, request)
+	if resume == nil {
+		// 这次发送采用的最大输出（被下限提高到的值、截到单轮上限，见 output_limit.go）。换号接着写时总上限照续写状态，已在第一次 Generate 报告过
+		reportOutputLimit(ctx, request, entry, channel, interaction, plan, sameCause)
+	}
 	// contract 为需要在事件流上核对的工具约束（见 prepareToolRequest）：Interaction 与 Build 通道照旧经 forward 核对；
 	// Playground 通道在下面的解码循环里核对，必须调用时扣住事件，违约且还没交出事件时同账号重新生成（见 tool_guard.go）
 	contract := request.toolContract

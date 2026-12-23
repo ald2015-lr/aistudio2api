@@ -62,7 +62,7 @@ type SameCauseGuard struct {
 	streak    int
 	// wrapDegraded 为本请求的 full- 工具包裹已降级为不包裹（之后的各次尝试不再包裹，docs/anti-truncation.md 3.6.2 第 11 条）
 	wrapDegraded bool
-	// noted 为每请求最多写一行的日志（结束标记加了没加、正文中间出现结束标记等，按整句去重）
+	// noted 为每请求最多写一行的日志（结束标记加了没加、正文中间出现结束标记、最大输出截到单轮上限等，按整句去重；普通请求也用它去重）
 	noted map[string]bool
 	// blockRung 为拦截救援阶梯在当前断点已发到第几级（1–4，0 为还没有阶梯判定或已有一轮写出明显进展，docs/anti-truncation.md 3.14.6）：决定发阶梯轮时
 	// 写入这一轮的级；任何一轮写出 rescueProgressBytes 以上的新正文时清零（新断点）；中间夹着的其他救援轮与第 17 行的重发不改它。请求级，换号后接着算

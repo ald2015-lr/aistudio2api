@@ -5344,13 +5344,10 @@ func (service *trackedService) startGenerate(
 	// 模型目录别名换成正式 ID（只查内存索引；发送前同样用它，见下）：客户端用 Nano Banana 3 不含 nano-banana-3 的目录别名请求时，
 	// 最大输出下限与随机后缀同样按正式 ID 排除
 	canonical := service.canonicalModelFor(ctx, request.Model)
-	// 最大输出下限：客户端设得太小时提高（编码时生效，不超过模型上限）；图片、语音等模型不调整
+	// 最大输出下限：客户端设得太小时提高（编码时生效，不超过模型上限）；图片、语音等模型不调整。有没有提高、提高到多少要到选中账户后才知道
+	// （按它的模型目录；Omni 不套下限），由生成服务发送前报告，访问日志按报告的值写“已提高到”（见 generateWithRetry）
 	if floor := service.minOutputTokens.Load(); floor > 0 && randomSeedApplicable(request.Model, request.Config) && !nanoBananaV3Name(canonical) {
 		request.MinOutputTokens = floor
-		if request.Config.MaxOutputTokens != nil && *request.Config.MaxOutputTokens < floor {
-			api.MarkAccessLogMaxOutputRaised(ctx, floor)
-			trace.Note(fmt.Sprintf("客户端设置的最大输出 %d 低于下限，发送时已提高到 %d（不超过模型上限）", *request.Config.MaxOutputTokens, floor))
-		}
 	}
 	// 输入统计按客户端原始提示词记录，随机后缀不计入
 	api.SetAccessLogGenerationInput(ctx, request)
@@ -5542,8 +5539,13 @@ func (service *trackedService) generateWithRetry(
 	})
 	requestCtx = aistudio.ContextWithInterruptRecord(requestCtx, record)
 	// 抗截断的同因护栏（同样的原因反复出现就停、是否加过工具说明，见 aistudio/same_cause.go）每个请求一份，在这里建：generateForModel
-	// 每次运行（MODEL_FALLBACKS 改用的目标模型等）都会再进一次，放在那里会各自从头计。只有抗截断范围内的请求读写它，普通请求不受影响
+	// 每次运行（MODEL_FALLBACKS 改用的目标模型等）都会再进一次，放在那里会各自从头计。护栏只对抗截断范围内的请求起作用；普通请求只用它给
+	// 每请求一行的日志去重（最大输出截到单轮上限，见 aistudio/output_limit.go）
 	requestCtx = aistudio.ContextWithSameCauseGuard(requestCtx, aistudio.NewSameCauseGuard())
+	// 每次尝试发送前报告最大输出被下限提高到的实际值（没有提高时为 0），访问日志按最后一次尝试写“已提高到”
+	requestCtx = aistudio.ContextWithRaisedOutputObserver(requestCtx, func(raised int64) {
+		api.SetAccessLogMaxOutputRaised(accessCtx, raised)
+	})
 	// 自动打开内置工具的每请求状态（兜底打开过的工具、每请求一行的日志、停用，见 aistudio/auto_tools.go）同样每个请求一份，换号与改用其他模型共用；
 	// 只有 request.AutoTools 不为 nil（AUTO_BUILTIN_TOOLS 不是 off）的请求读写它
 	requestCtx = aistudio.ContextWithAutoToolState(requestCtx, aistudio.NewAutoToolState())
