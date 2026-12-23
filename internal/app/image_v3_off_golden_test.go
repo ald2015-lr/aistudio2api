@@ -131,8 +131,13 @@ func (imageV3GoldenClient) UploadInlineMediaToLease(
 	return contents, aistudio.NewDriveStorageFullCopiesForTest(), nil
 }
 
+// imageV3GoldenUpstream 为金样场景生成请求的假上游（autoToolsGoldenUpstream 等）
+type imageV3GoldenUpstream interface {
+	protected() aistudio.ProtectedTransport
+}
+
 // imageV3GoldenService 返回金样场景的生成服务：两个账号，编码层与协议层用同一份目录原文的解析结果
-func imageV3GoldenService(t *testing.T, upstream *autoToolsGoldenUpstream, transport *imageV3GoldenTransport) *trackedService {
+func imageV3GoldenService(t *testing.T, upstream imageV3GoldenUpstream, transport *imageV3GoldenTransport) *trackedService {
 	t.Helper()
 	client, err := aistudio.NewClient(aistudio.ClientOptions{Transport: transport, Protected: upstream.protected()})
 	if err != nil {

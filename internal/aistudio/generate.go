@@ -775,6 +775,13 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if err != nil {
 		return nil, err
 	}
+	// 图片模型按这次选中账户的目录行去掉接不了的工具（见 image_tools.go）：原先在下面的校验里本地返回 400；tool_choice 随之整理，
+	// 系统指令里为去掉的工具追加的要求一并撤回，说明在下面的本地校验都通过之后才写进该请求的管理日志（换号时每个账户各记各的）。
+	// 其他模型原样返回
+	imageToolNotes, err := prepareImageTools(&request, entry)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
 	if err := validateRequestedTools(request.Tools, entry.model); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
@@ -786,6 +793,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}
 	if err := ValidateMediaResolution(request.Config.MediaResolution); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+	// prepareImageTools 的说明：本地返回 400 的请求（不认识的 Google 工具名、停止序列写错等）不发上游，不写“已忽略、照常发送”
+	for _, note := range imageToolNotes {
+		ReportRequestNote(ctx, note)
 	}
 	channel := ChannelPlayground
 	if build {

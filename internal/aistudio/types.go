@@ -205,7 +205,7 @@ type Tools struct {
 	ToolConfig   ToolConfig            `json:"tool_config,omitempty"`
 	// Dropped 为客户端用某种写法声明了工具、协议层映射时却悄悄丢掉（Anthropic 的工具搜索、MCP toolset 与 mcp_servers，Gemini 的 snake_case 工具字段与
 	// 本服务不支持的工具，OpenAI 旧版 functions/function_call，见 docs/auto-tools.md 3.1）：只多记一个不输出的字段，不改原有映射。自动打开内置工具
-	// 据此把请求当作“客户端声明过工具”、不动手
+	// 据此把请求当作“客户端声明过工具”、不动手。生成服务按所选账户的目录行给图片模型去掉接不了的工具时同样置真（见 image_tools.go）
 	Dropped bool `json:"-"`
 }
 

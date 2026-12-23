@@ -969,7 +969,7 @@ WARN  account@example.com  视频模型忽略系统提示：已去掉 28 字的�
 WARN  service  回传历史里本服务的媒体链接没能恢复为媒体输入，按链接文本发送 | 不在媒体目录（已清理或不是本服务的链接）=1（3f9a0c1d2e4b….mp4）
 ```
 
-图片模型按所选账户的目录行发送时偏离客户端要求的地方（Nano Banana 3 一代，判定见 [protocol.md](protocol.md) 的 ListModels 一节“NB3 范围”），在选中账户之后、发送之前写一条进度（WARN，来源为该账户；换号时各记各的）：
+图片模型按所选账户的目录行发送时偏离客户端要求的地方（Nano Banana 3 一代，判定见 [protocol.md](protocol.md) 的 ListModels 一节“NB3 范围”），在选中账户之后、发送之前写一条进度（WARN，来源为该账户；换号时各记各的；请求在本地校验不过而返回 400、不发上游时不写）：
 
 | 消息 | 含义 |
 | --- | --- |
@@ -980,9 +980,12 @@ WARN  service  回传历史里本服务的媒体链接没能恢复为媒体输�
 | `所选账户的模型目录没有背景选项（能力码 102），background 未发送` | 协议层按各账户合并后的目录收下了背景，这次选中账户的目录行却没有能力码 102：不发背景，其余照发 |
 | `所选账户的模型目录不在 Nano Banana 3 范围，<字段> 未发送` | 这次选中账户的目录行不在 NB3 范围（例如这个账户的目录还没有 NB3 的新字段）：`task` 不发；`background` 只在目录行带能力码 102 却不是图片模型（或带视频码 20）时这样写，否则写上一行。不在范围的账户发出的请求与没写这些字段时相同 |
 | `所选账户的模型目录不在 Nano Banana 3 范围，image_size auto 未发送（按没写处理）` | OpenAI Chat 的 `image_config.image_size` 为 `auto`，协议层按合并目录判为 NB3 范围收下，这次选中账户的目录行却不在 NB3 范围：不把 `auto` 字样发给不认它的模型，按没写尺寸处理（Chat 写的各项都清掉时与没写 `image_config` 相同，例如旧编码器默认 `[null,"1K"]`）。Gemini 原生写的 `imageSize:"auto"` 照旧原样发送，不写这一行 |
+| `模型目录没有给图片模型 <模型> 列出这些工具，已忽略、不发给上游：<清单>[；tool_choice <取值> 一并忽略][；照常发送：<保留清单>]` | 图片模型（能力码 21、没有视频码 20，NB3 与旧图片模型都算）的请求带了这次选中账户的目录行没有列出的工具（new-api、Cherry Studio 等自动附带的 `save_memory` 等函数、联网搜索、代码执行、读网页）：这些工具不发给上游，请求照常出图。原先在本地返回通用的 400 `Request contains an invalid argument.`、不发上游，访问日志错误列为 `AI Studio 请求参数无效: 模型 "<模型>" 不支持 function declarations`（或 `google_search`、`code_execution`、`url_context` 等）。`<清单>` 各项以“、”连接，按函数、搜索（网页、图片）、其余 Google 工具（按请求顺序）排列，写法为 `<N> 个函数声明（能力码 10）`、`google_search（能力码 12）`、`image_search（能力码 54）`、`code_execution（能力码 9）`、`url_context（能力码 13）`、`google_maps（能力码 58）`，同一工具只列一次。去掉了函数或什么都不剩时，客户端的 tool_choice 一并忽略，写成 `tool_choice required`、`tool_choice validated` 或 `tool_choice 指定的函数 <函数名>、…`（auto 与 `parallel_tool_calls` 不写），系统指令里为这些工具追加的要求一并撤回。还有工具照常发送时列在 `照常发送：` 之后（`<N> 个函数声明`、`google_search`、`image_search` 与其余 Google 工具名）。访问日志的工具统计、请求形态标志与排查记录的参数快照照旧按客户端原样记；countTokens 不去掉工具，不写这一行。Google Maps 与 Code Execution、URL Context 同时使用是与目录无关的写法冲突，在去掉之前按客户端原来的工具判断，照旧本地返回 400（错误列 `AI Studio 请求参数无效: google_maps 不能与 code_execution 或 url_context 同时使用`），不写这一行。文本、Omni、视频、语音模型目录缺能力时照旧返回 400，不写这一行 |
 
 ```text
 WARN  account@example.com  模型目录不设输出上限（没有能力码 64），客户端的最大输出未发送
+WARN  account@example.com  模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）；tool_choice required 一并忽略
+WARN  account@example.com  模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：code_execution（能力码 9）、url_context（能力码 13）；照常发送：google_search
 ```
 
 Nano Banana 3（模型名含 `nano-banana-3`，或用它的目录别名请求）不加零宽随机后缀（`REPEAT_PROMPT_NONCE`），也不按 `MIN_OUTPUT_TOKENS` 提高最大输出，与模型名含 `image` 的图片模型相同；`nano-banana-2.1` 等名字不含 `image` 的图片模型照旧：请求没有图片设置、输出模态只有文字时照常加随机后缀、按 `MIN_OUTPUT_TOKENS` 提高最大输出。

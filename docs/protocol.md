@@ -369,6 +369,8 @@ field 57 alias 可以是 `["models/<ALIAS>"]`，也可以是 repeated row；row 
 | function / Google tools | `[model, null, generate]` | `$[2][6]` |
 | inline data、external media、Drive、function call/result、code result | `[model, null, generate]` | `$[2][1]` |
 
+工具照客户端原样计入：图片模型接不了、生成时会去掉的工具（见[函数与 Google 工具](#函数与-google-工具)）在 countTokens 里不去掉，计数会多算这些工具声明（计数不校验工具，不会因此报错）。
+
 包含 system 与函数声明的完整计数请求：
 
 ```json
@@ -1041,6 +1043,22 @@ Anthropic 接受的具体 server tool type 为：
 
 根 field 7 按请求声明逐项编码，函数声明和各类 Google 工具按上表对应的 Tool entry 编码。模型的工具范围取自实时能力码。根 field 14 为 ToolConfig；请求同时携带函数声明与 Google 工具时，其 field 3 `include_server_side_tool_invocations` 为 `true`，由上游在同一轮内执行 Google 工具并返回函数调用。
 
+图片模型（能力码 21、没有视频码 20，不是 Interaction 模型；NB3 与旧图片模型都算）带了模型目录没列出的工具时不按目录报错，而是在发送前按这次选中账户的目录行逐项去掉（生成服务在校验工具之前做，Playground 与 Build 两个通道相同）。new-api、Cherry Studio 等客户端与中转给每个请求自动附带的函数（`save_memory` 等）、联网搜索、代码执行，原先让这类请求在本地返回通用的 400 `Request contains an invalid argument.`、不发上游：
+
+| 请求里的工具 | 去掉的条件 |
+| --- | --- |
+| 函数声明 | 目录没有码 10，整组去掉 |
+| Google Search 的网页搜索（网页、图片两项都没写时按网页） | 没有码 12 |
+| Google Search 的图片搜索 | 没有码 54 |
+| `code_execution`、`google_search`、`url_context`、`image_search`、`google_maps` | 对应的码 9、12、13、54、58 没有列出，逐个去掉 |
+
+- 去掉了函数、或去掉后什么都不剩时，tool_choice 按 auto 处理：`required`、`validated`、指定函数与 `parallel_tool_calls` 都不再生效，不转嫁给剩下的搜索。函数保留（目录有码 10）、只去掉部分 Google 工具时 tool_choice 不动。tool_choice 为 `none` 时本来不发工具，不处理。
+- 目录列出的工具照常发送，例如 `-online` 追加的联网搜索（合并目录有码 12、这个账户的目录行没有时同样去掉并记一行，不再按账户返回 400）。
+- 系统指令里为去掉的工具追加的要求（必须调用、单次调用，见“工具选择”）与核对契约一并撤回，再按剩下的工具重新整理：保留的搜索照旧带搜索偏好。
+- 请求照常出图，请求日志记一行 WARN（原文见 [logging.md](logging.md)）。访问日志的工具统计、请求形态标志与排查记录的参数快照照旧按客户端原样记。换号时下一个账户按自己的目录行重新判断；额度用完改用其他模型（`MODEL_FALLBACKS`）时，目标拿到的仍是客户端原来的工具。
+- 与目录无关的写法冲突照旧返回 400：Google Maps 与 Code Execution、URL Context 同时使用，或不认识的 Google 工具名。前者在去掉工具之前按客户端原来的工具判断，不随这次选中账户的目录行变：目录两边都列、只列出其中一边或都没列时都是同一个 400（tool_choice 为 `none` 时不发工具，不算冲突）。本地返回 400 的请求不发上游，请求日志不写上面说的说明。
+- 文本、Omni、视频、语音模型不在范围，目录缺能力时照旧返回 400 参数错误。countTokens 不去掉工具（见 [CountTokens](#counttokens)）。
+
 编码器将全部函数声明合并为一个 Tool entry；Google Search 与 Image Search 合并为一个 search entry 并分别占用 `searchTypes` 索引 `0/1`；Code Execution、URL Context 与 Maps 各占一个 entry。Google Maps 与 Code Execution/URL Context 构成互斥工具组，每个请求选择其中一组。
 
 函数名最长 63 字节（ASCII 名字即 63 个字符；与上游 Mag1cFall/AIStudio2API c57d06e 相同；声明里有更长的名字时上游拒绝整个请求，Codex 的 namespace、MCP 与 apps 工具拼成的 `命名空间.函数名`、Claude Code 的 `mcp__<server>__<tool>` 常超过）。更长的名称在 Playground `GenerateContent` 与 `CountTokens` 的函数声明、历史函数调用与函数结果中统一编码为原名的前 50 个字节、`_` 与原名 SHA-256 前 6 字节的十六进制，共 63 字节（截取处落在多字节字符中间时退到这个字符之前，截短名始终是合法 UTF-8：切开的字符在请求体里会变成 U+FFFD，上游按它调用时就换不回原名；ASCII 名字与上游逐字节相同）；Build 通道（Gemini API 的函数名同样有长度上限）的 `functionDeclarations`、`functionCallingConfig.allowedFunctionNames`、历史 `functionCall` 与 `functionResponse` 用同一个名字；必须调用、指定函数时写进系统指令与最后一条用户消息的工具要求（见“工具选择”）也写这个名字，与声明一致（工具要求在选通道之前写成，两个通道用同一个名字才对得上）。上游返回的函数调用在交给生成链路之前换回声明的原名（普通请求与 `long-` 续写的各轮都换），本地调用 ID、工具约束核对、停止序列匹配、公开协议与思考签名登记看到的都是原名；上游万一按原名调用，对不上截短名，原样交出。不超过 63 字节的名称原样发送（请求逐字节不变）；有名称被截短时，每次尝试在请求日志写一行 INFO 截短名与原名的对照（见 [logging.md](logging.md)），上游结束说明、重新生成说明与排查记录里引用的截短名据此对应；Live 会话（BidiGenerateContent）的函数名参与它的 WAA binding，照旧按原名发送。函数名不参与 GenerateContent 的 WAA binding（只拼正文、内联数据与文件 ID），binding 不变。
@@ -1250,7 +1268,7 @@ OpenAI 文件入口接收 `multipart/form-data` 的 `file` 与 `purpose`，单�
 
 2026-11 起 Google 逐个账户给 `gemini-4-argon`、`gemini-4-neon` 等普通文本模型的目录加上 field 79 `[null,null,1,2]`（类型为模型、field 3 为 1）：按 field 3 算作后台任务，不经 CreateInteractionStream，照常经 GenerateContent 生成，也不算 Interaction 模型（不标 `interactions_api`，照常接模型名后缀、`long-` 续写、Build 通道与额度用完改用）。
 
-图片模型（能力码 21、没有视频码 20）的目录行带 field 79、且这项配置原本会让它算作 Interaction 模型（类型 `1` 的 agent，或与 Omni 相同的 `[null,null,false,2]`）时，本服务不让它生效：不标 `interactions_api`、不经 CreateInteractionStream，照常按 GenerateContent 图片模型发送（工具照常校验与发送、媒体照 GenerateContent 上传、可走 Build），请求日志写一行 `模型目录给这个图片模型标了 Interaction 配置（field 79），本服务按 GenerateContent 发送`。官网图片模型都经 GenerateContent 生成，按现有资料没有这种目录行；保护放在目录解析，免得 NB3 一类模型哪天带上这项配置后整个发不对。这种行少了 `interactions_api`，模型对象的 JSON 随之变化：目录里有这种行的账户，账户目录指纹与目录内容键都会变，升级后启动时算作指纹不一致、后台尽快重新同步一次目录（每个这样的账户一次 ListModels，见 [logging.md](logging.md#模型目录缓存与后台同步)），按现有资料不会发生。连带的行为变化：这类模型带函数声明的请求原先由服务替客户端去掉工具，现在按目录能力校验，目录没有函数声明能力（码 10）时返回 400 参数错误。Omni（能力码 1、25、52、59，没有 21）与 `[null,null,1,2]` 的文本模型不受影响。
+图片模型（能力码 21、没有视频码 20）的目录行带 field 79、且这项配置原本会让它算作 Interaction 模型（类型 `1` 的 agent，或与 Omni 相同的 `[null,null,false,2]`）时，本服务不让它生效：不标 `interactions_api`、不经 CreateInteractionStream，照常按 GenerateContent 图片模型发送（工具按图片模型的规则处理、媒体照 GenerateContent 上传、可走 Build），请求日志写一行 `模型目录给这个图片模型标了 Interaction 配置（field 79），本服务按 GenerateContent 发送`。官网图片模型都经 GenerateContent 生成，按现有资料没有这种目录行；保护放在目录解析，免得 NB3 一类模型哪天带上这项配置后整个发不对。这种行少了 `interactions_api`，模型对象的 JSON 随之变化：目录里有这种行的账户，账户目录指纹与目录内容键都会变，升级后启动时算作指纹不一致、后台尽快重新同步一次目录（每个这样的账户一次 ListModels，见 [logging.md](logging.md#模型目录缓存与后台同步)），按现有资料不会发生。连带的行为变化：这类模型带函数声明的请求原先由服务替客户端去掉工具，现在按目录能力处理，目录没有函数声明能力（码 10）时去掉函数并记一行说明（见[函数与 Google 工具](#函数与-google-工具)），照常按 GenerateContent 发送。Omni（能力码 1、25、52、59，没有 21）与 `[null,null,1,2]` 的文本模型不受影响。
 
 模型目录 field 79 类型为 `2` 且不是后台任务的模型（`gemini-omni-1.1-flash`、`gemini-omni-flash-preview`）不接受 `GenerateContent`，四套公开生成接口对这类模型改用 `CreateInteractionStream`，账户选择、Worker 与 WAA 与 GenerateContent 相同，WAA proof 位于 field 5，binding 为发送的全部文本以空格连接：
 
@@ -2223,7 +2241,7 @@ Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录�
 | `-1x1`、`-16x9`、`-9x16`、`-3x4`、`-4x3`、`-3x2`、`-2x3`、`-5x4`、`-4x5`、`-21x9`、`-9x21`、`-1x4`、`-4x1`、`-1x8`、`-8x1` | 宽高比（模型目录宽高比表的全部取值，`:` 写成 `x`；模型支不支持由上游决定，与请求参数相同） |
 | `-minimal`、`-low`、`-medium`、`-high`、`-xhigh`、`-128` | 思考等级，优先于客户端的思考参数，编码时按模型目录的等级就近换算（只支持思考预算的换算为预算）；合并目录没有给模型列出思考等级与思考预算时不生效，请求日志记一行说明 |
 | `-nothinking` | 模型会思考时不返回思维链（与文本模型相同） |
-| `-online` | 合并目录给模型列出联网能力（能力码 12）时开启 Google 搜索（`tool_choice` 为 `none` 时不加）；没有列出时不生效，请求日志记一行说明 |
+| `-online` | 合并目录给模型列出联网能力（能力码 12）时开启 Google 搜索（`tool_choice` 为 `none` 时不加）；没有列出时不生效，请求日志记一行说明。合并目录列出、这次选中账户的目录行没有码 12 时不发搜索，请求日志记一行（原先 400，见[函数与 Google 工具](#函数与-google-工具)） |
 
 - 可以组合，顺序不限、不分大小写，同一项出现多次以最靠后的为准；可带 `models/` 前缀与末尾的 `[1m]`。`long-`、`full-` 前缀照常识别，但对图片模型不适用（请求日志记一行“不是能经 Playground 调用的文本对话模型”），不续写、不扣住整篇，请求形态标志不带 `long`、`full`，也不取抗截断设置。
 - 只在名称真的带了后缀时改写请求：交给生成服务的模型名为目录 ID，响应里的 `model`、`modelVersion` 为去掉后缀的目录 ID（与文本模型带后缀时相同）。不带后缀（含 `models/` 前缀、目录别名、只带 `long-`/`full-` 前缀）时与原先完全相同：不改写模型名、不设后缀选项，响应里的模型名照旧（只带前缀时照旧报告去掉前缀的名称）。

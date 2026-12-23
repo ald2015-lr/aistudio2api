@@ -1,0 +1,624 @@
+package aistudio
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// 图片模型按所选账户的目录行去掉接不了的工具（image_tools.go）的测试
+
+// imageToolsTestModel 返回图片模型（能力码 21）的目录行，另带 caps 列出的能力
+func imageToolsTestModel(caps ...string) Model {
+	capabilities := map[string]bool{"image_route": true}
+	for _, capability := range caps {
+		capabilities[capability] = true
+	}
+	return Model{ID: nb3TestID, Capabilities: capabilities}
+}
+
+// cloneTestTools 深拷贝 Tools（核对调用方的切片与指针没有被改）
+func cloneTestTools(tools Tools) Tools {
+	cloned := tools
+	cloned.Functions = slices.Clone(tools.Functions)
+	cloned.Google = slices.Clone(tools.Google)
+	if tools.GoogleSearch != nil {
+		search := *tools.GoogleSearch
+		search.AllowedDomains = slices.Clone(search.AllowedDomains)
+		cloned.GoogleSearch = &search
+	}
+	cloned.ToolConfig.AllowedFunctionNames = slices.Clone(tools.ToolConfig.AllowedFunctionNames)
+	if tools.ToolConfig.ParallelCalls != nil {
+		parallel := *tools.ToolConfig.ParallelCalls
+		cloned.ToolConfig.ParallelCalls = &parallel
+	}
+	return cloned
+}
+
+// TestDropImageTools 逐项去掉目录没列出的工具（U1）：每行核对返回的 Tools、去掉的清单、一并忽略的 tool_choice 与照常发送的清单；
+// 写了说明的行整理后都能过 validateRequestedTools 与 ValidateToolChoice；调用方的 Google 切片与 GoogleSearch 指针内容不变（U1-m）
+func TestDropImageTools(t *testing.T) {
+	no := false
+	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object"}`)}
+	remove := FunctionDeclaration{Name: "delete_memory", Parameters: json.RawMessage(`{"type":"object"}`)}
+	for _, test := range []struct {
+		name    string
+		tools   Tools
+		caps    []string
+		want    Tools
+		dropped []string
+		choice  string
+		kept    []string
+		// invalid 为整理后 validateRequestedTools 照旧报的错（与目录无关的写法冲突）
+		invalid string
+	}{
+		{
+			name: "a 函数，无码 10", tools: Tools{Functions: []FunctionDeclaration{save}},
+			want: Tools{Dropped: true}, dropped: []string{"1 个函数声明（能力码 10）"},
+		},
+		{
+			name: "b 函数，有码 10", tools: Tools{Functions: []FunctionDeclaration{save}}, caps: []string{"function_declarations"},
+			want: Tools{Functions: []FunctionDeclaration{save}},
+		},
+		{
+			name: "c 函数 + required", tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "required"}},
+			want: Tools{Dropped: true}, dropped: []string{"1 个函数声明（能力码 10）"}, choice: "tool_choice required",
+		},
+		{
+			name: "c' 函数 + validated", tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "validated"}},
+			want: Tools{Dropped: true}, dropped: []string{"1 个函数声明（能力码 10）"}, choice: "tool_choice validated",
+		},
+		{
+			name: "d 两个函数 + 指定其一 + 不并行",
+			tools: Tools{Functions: []FunctionDeclaration{save, remove}, ToolConfig: ToolConfig{
+				Mode: "required", AllowedFunctionNames: []string{"save_memory"}, ParallelCalls: &no,
+			}},
+			want: Tools{Dropped: true}, dropped: []string{"2 个函数声明（能力码 10）"}, choice: "tool_choice 指定的函数 save_memory",
+		},
+		{
+			name: "e 函数 + 搜索（有码 12）+ required", caps: []string{"google_search"},
+			tools: Tools{Functions: []FunctionDeclaration{save}, GoogleSearch: &GoogleSearchOptions{}, ToolConfig: ToolConfig{Mode: "required"}},
+			want:  Tools{GoogleSearch: &GoogleSearchOptions{}, Dropped: true}, dropped: []string{"1 个函数声明（能力码 10）"},
+			choice: "tool_choice required", kept: []string{"google_search"},
+		},
+		{
+			name: "f 函数（有码 10）+ code_execution（无码 9）+ required", caps: []string{"function_declarations"},
+			tools:   Tools{Functions: []FunctionDeclaration{save}, Google: []string{"code_execution"}, ToolConfig: ToolConfig{Mode: "required", ParallelCalls: &no}},
+			want:    Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "required", ParallelCalls: &no}, Dropped: true},
+			dropped: []string{"code_execution（能力码 9）"}, kept: []string{"1 个函数声明"},
+		},
+		{
+			name: "g 网页与图片搜索，只有码 54", caps: []string{"image_search"},
+			tools:   Tools{GoogleSearch: &GoogleSearchOptions{WebSearch: true, ImageSearch: true, ContextSize: "high"}},
+			want:    Tools{GoogleSearch: &GoogleSearchOptions{ImageSearch: true, ContextSize: "high"}, Dropped: true},
+			dropped: []string{"google_search（能力码 12）"}, kept: []string{"image_search"},
+		},
+		{
+			name: "h 搜索，无码 12，required", tools: Tools{GoogleSearch: &GoogleSearchOptions{}, ToolConfig: ToolConfig{Mode: "required"}},
+			want: Tools{Dropped: true}, dropped: []string{"google_search（能力码 12）"}, choice: "tool_choice required",
+		},
+		{
+			name: "i code_execution、url_context、google_search，只有码 12", caps: []string{"google_search"},
+			tools:   Tools{Google: []string{"code_execution", "url_context", "google_search"}},
+			want:    Tools{Google: []string{"google_search"}, Dropped: true},
+			dropped: []string{"code_execution（能力码 9）", "url_context（能力码 13）"}, kept: []string{"google_search"},
+		},
+		{
+			name: "j tool_choice none", tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "none"}},
+			want: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "none"}},
+		},
+		{
+			name: "l 地图 + 代码执行，能力都有；不认识的工具", caps: []string{"google_maps", "code_execution"},
+			tools: Tools{Google: []string{"google_maps", "code_execution", "file_search"}},
+			want:  Tools{Google: []string{"google_maps", "code_execution", "file_search"}}, invalid: "未知 Google tool",
+		},
+		{
+			name:  "n web_search_options 同时写 GoogleSearch 与 google_search，无码 12：清单只列一次",
+			tools: Tools{GoogleSearch: &GoogleSearchOptions{ContextSize: "low"}, Google: []string{"google_search", "url_context"}},
+			caps:  []string{"browse"}, want: Tools{Google: []string{"url_context"}, Dropped: true},
+			dropped: []string{"google_search（能力码 12）"}, kept: []string{"url_context"},
+		},
+		{
+			name:    "o image_search 与 google_maps，什么都不剩",
+			tools:   Tools{Google: []string{"image_search", "google_maps"}, ToolConfig: ToolConfig{Mode: "required"}},
+			want:    Tools{Dropped: true},
+			dropped: []string{"image_search（能力码 54）", "google_maps（能力码 58）"}, choice: "tool_choice required",
+		},
+		{
+			name: "p 函数（有码 10）+ 网页搜索（有码 12）+ 图片搜索（无码 54）+ 指定函数",
+			caps: []string{"function_declarations", "google_search"},
+			tools: Tools{Functions: []FunctionDeclaration{save, remove}, GoogleSearch: &GoogleSearchOptions{WebSearch: true, ImageSearch: true},
+				Google: []string{"google_search"}, ToolConfig: ToolConfig{Mode: "required", AllowedFunctionNames: []string{"delete_memory"}}},
+			want: Tools{Functions: []FunctionDeclaration{save, remove}, GoogleSearch: &GoogleSearchOptions{WebSearch: true},
+				Google: []string{"google_search"}, ToolConfig: ToolConfig{Mode: "required", AllowedFunctionNames: []string{"delete_memory"}}, Dropped: true},
+			dropped: []string{"image_search（能力码 54）"}, kept: []string{"2 个函数声明", "google_search"},
+		},
+		{
+			// 没有函数、只去掉部分 Google 工具、还剩工具：required 留给剩下的搜索（客户端本来就要求调用工具），tool_choice 不动
+			name: "q 搜索 + 代码执行（只有码 12）+ required", caps: []string{"google_search"},
+			tools:   Tools{Google: []string{"google_search", "code_execution"}, ToolConfig: ToolConfig{Mode: "required"}},
+			want:    Tools{Google: []string{"google_search"}, ToolConfig: ToolConfig{Mode: "required"}, Dropped: true},
+			dropped: []string{"code_execution（能力码 9）"}, kept: []string{"google_search"},
+		},
+		{
+			name: "r 网页与图片搜索（只有码 12）+ required", caps: []string{"google_search"},
+			tools:   Tools{GoogleSearch: &GoogleSearchOptions{WebSearch: true, ImageSearch: true}, ToolConfig: ToolConfig{Mode: "required"}},
+			want:    Tools{GoogleSearch: &GoogleSearchOptions{WebSearch: true}, ToolConfig: ToolConfig{Mode: "required"}, Dropped: true},
+			dropped: []string{"image_search（能力码 54）"}, kept: []string{"google_search"},
+		},
+		{
+			name: "s image_search 按码 54 判断（只有码 12）", caps: []string{"google_search"},
+			tools: Tools{Google: []string{"image_search"}}, want: Tools{Dropped: true}, dropped: []string{"image_search（能力码 54）"},
+		},
+		{
+			name: "s' image_search（有码 54）", caps: []string{"image_search"},
+			tools: Tools{Google: []string{"image_search"}}, want: Tools{Google: []string{"image_search"}},
+		},
+		{
+			name: "t google_maps 按码 58 判断（只有码 9）", caps: []string{"code_execution"},
+			tools: Tools{Google: []string{"google_maps"}}, want: Tools{Dropped: true}, dropped: []string{"google_maps（能力码 58）"},
+		},
+		{
+			name: "t' google_maps（有码 58）", caps: []string{"google_maps"},
+			tools: Tools{Google: []string{"google_maps"}}, want: Tools{Google: []string{"google_maps"}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			model := imageToolsTestModel(test.caps...)
+			before := cloneTestTools(test.tools)
+			got, drop := dropImageTools(test.tools, model)
+			if !reflect.DeepEqual(test.tools, before) {
+				t.Fatalf("调用方的工具被改了：%+v，原先 %+v", test.tools, before)
+			}
+			if !reflect.DeepEqual(got, test.want) {
+				t.Fatalf("工具 = %+v（搜索 %+v），期望 %+v（搜索 %+v）", got, got.GoogleSearch, test.want, test.want.GoogleSearch)
+			}
+			if !slices.Equal(drop.dropped, test.dropped) || drop.choice != test.choice || !slices.Equal(drop.kept, test.kept) {
+				t.Fatalf("去掉 %q、tool_choice %q、照常发送 %q；期望 %q、%q、%q", drop.dropped, drop.choice, drop.kept, test.dropped, test.choice, test.kept)
+			}
+			err := validateRequestedTools(got, model)
+			if test.invalid != "" {
+				if err == nil || !strings.Contains(err.Error(), test.invalid) {
+					t.Fatalf("validateRequestedTools = %v，期望照旧报 %q", err, test.invalid)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("整理后 validateRequestedTools = %v", err)
+			}
+			if err := ValidateToolChoice(got); err != nil {
+				t.Fatalf("整理后 ValidateToolChoice = %v", err)
+			}
+		})
+	}
+}
+
+// TestDropImageToolsMatchesValidation dropImageTools 与 validateRequestedTools 的能力对应一一相同：目录行只列一种能力时，每种 Google 工具
+// （Google[] 里的 5 种与 GoogleSearch 的网页、图片搜索）保留与否，与 validateRequestedTools 对只带它的请求是否通过一致。对应错了时，
+// 该去掉的留下来照旧本地 400，不该去掉的被悄悄去掉
+func TestDropImageToolsMatchesValidation(t *testing.T) {
+	tools := map[string]Tools{
+		"code_execution": {Google: []string{"code_execution"}},
+		"google_search":  {Google: []string{"google_search"}},
+		"url_context":    {Google: []string{"url_context"}},
+		"image_search":   {Google: []string{"image_search"}},
+		"google_maps":    {Google: []string{"google_maps"}},
+		"搜索选项（网页）":       {GoogleSearch: &GoogleSearchOptions{WebSearch: true}},
+		"搜索选项（图片）":       {GoogleSearch: &GoogleSearchOptions{ImageSearch: true}},
+		"搜索选项（都没写，按网页）":  {GoogleSearch: &GoogleSearchOptions{}},
+	}
+	for name, request := range tools {
+		for _, capability := range []string{"code_execution", "google_search", "browse", "image_search", "google_maps", "function_declarations"} {
+			model := imageToolsTestModel(capability)
+			got, drop := dropImageTools(request, model)
+			valid := validateRequestedTools(request, model) == nil
+			if kept := len(drop.dropped) == 0; kept != valid {
+				t.Errorf("%s，目录只有 %s：保留=%v（去掉 %q），validateRequestedTools 通过=%v", name, capability, kept, drop.dropped, valid)
+			}
+			if err := validateRequestedTools(got, model); err != nil {
+				t.Errorf("%s，目录只有 %s：整理后 validateRequestedTools = %v", name, capability, err)
+			}
+		}
+	}
+}
+
+// TestGenerateImageToolsConflict 与目录无关的写法冲突（U4）：图片模型的 Google Maps 与 Code Execution、URL Context 同时使用时，不论这次选中
+// 账户的目录行列出哪一边（两边都列、只列地图、都不列），都在去掉工具之前按参数错误返回、错误文字相同、上游 0 次、不写说明；原先目录缺一边时
+// 那一边被去掉，冲突看不到，同一请求按所选账户时而 400、时而照常发送并写“照常发送：google_maps”。tool_choice none 时不发工具，照常发送。
+// 其他本地校验不过（不认识的 Google 工具名、停止序列太长）的请求同样不写“已忽略、照常发送”的说明。文本模型照旧按目录报错
+func TestGenerateImageToolsConflict(t *testing.T) {
+	nb3Edit := func(row []any) { row[75], row[76], row[90] = []int{1, 3}, []int{1, 2, 3, 4, 5}, 2 }
+	catalog := nb3Catalog(t, nb3TestRow(), nb3TextRow(),
+		nb3Row("nb3-maps-code", []int{9, 21, 47, 49, 58, 102}, nb3Edit), nb3Row("nb3-maps", []int{21, 47, 49, 58, 102}, nb3Edit))
+	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object","properties":{"m":{"type":"string"}}}`)}
+	request := func(model string, tools Tools) GenerateRequest {
+		t.Helper()
+		request := regenRequest(model)
+		request.Tools = tools
+		prepared, _, err := prepareToolRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return prepared
+	}
+	const conflict = "google_maps 不能与 code_execution 或 url_context 同时使用"
+	if err := validateRequestedTools(Tools{Google: []string{"google_maps", "code_execution"}},
+		imageToolsTestModel("google_maps", "code_execution")); err == nil || err.Error() != conflict {
+		t.Fatalf("前提：validateRequestedTools 的冲突文字 = %v", err)
+	}
+	for _, model := range []string{"nb3-maps-code", "nb3-maps", nb3TestID} {
+		for _, tools := range []Tools{
+			{Google: []string{"google_maps", "code_execution"}},
+			{Google: []string{"google_maps", "url_context", "code_execution"}},
+			{Functions: []FunctionDeclaration{save}, Google: []string{"url_context", "google_maps"}, ToolConfig: ToolConfig{Mode: "required"}},
+		} {
+			bodies, notes, err := runImageToolsGenerate(t, catalog, request(model, tools), false)
+			if !errors.Is(err, ErrInvalidArgument) || !strings.HasSuffix(err.Error(), ": "+conflict) || len(bodies) != 0 || len(notes) != 0 {
+				t.Errorf("%s %+v：错误 %v、请求体 %d 个、说明 %q，期望冲突的参数错误、不发送、不写说明", model, tools, err, len(bodies), notes)
+			}
+		}
+		bodies, notes, err := runImageToolsGenerate(t, catalog, request(model, Tools{
+			Google: []string{"google_maps", "code_execution"}, ToolConfig: ToolConfig{Mode: "none"},
+		}), false)
+		if err != nil || len(bodies) != 1 || len(notes) != 0 {
+			t.Errorf("%s none：错误 %v、请求体 %d 个、说明 %q，期望照常发送", model, err, len(bodies), notes)
+		}
+	}
+
+	// 其他本地校验不过：不认识的工具名（原先先写“code_execution（能力码 9）；照常发送：file_search”再 400）、停止序列太长
+	bodies, notes, err := runImageToolsGenerate(t, catalog, request(nb3TestID, Tools{Google: []string{"code_execution", "file_search"}}), false)
+	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "未知 Google tool") || len(bodies) != 0 || len(notes) != 0 {
+		t.Errorf("不认识的工具名：错误 %v、请求体 %d 个、说明 %q，期望参数错误、不写说明", err, len(bodies), notes)
+	}
+	stops := request(nb3TestID, Tools{Functions: []FunctionDeclaration{save}})
+	stops.Config.StopSequences = []string{strings.Repeat("x", maxStopSequenceBytes+1)}
+	bodies, notes, err = runImageToolsGenerate(t, catalog, stops, false)
+	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "stop sequence") || len(bodies) != 0 || len(notes) != 0 {
+		t.Errorf("停止序列太长：错误 %v、请求体 %d 个、说明 %q，期望参数错误、不写说明", err, len(bodies), notes)
+	}
+	// 文本模型不在范围：照旧按目录先报缺能力（目录没有码 58）
+	bodies, notes, err = runImageToolsGenerate(t, catalog, request("golden-text", Tools{Google: []string{"google_maps", "code_execution"}}), false)
+	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "不支持 google_maps") || len(bodies) != 0 || len(notes) != 0 {
+		t.Errorf("文本模型：错误 %v、请求体 %d 个、说明 %q，期望照旧报不支持 google_maps", err, len(bodies), notes)
+	}
+}
+
+// TestImageToolsNote 说明原文：清单以“、”连接，tool_choice 与照常发送各跟一段
+func TestImageToolsNote(t *testing.T) {
+	for _, test := range []struct {
+		drop imageToolsDrop
+		want string
+	}{
+		{imageToolsDrop{dropped: []string{"1 个函数声明（能力码 10）"}},
+			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）"},
+		{imageToolsDrop{dropped: []string{"1 个函数声明（能力码 10）"}, choice: "tool_choice 指定的函数 save_memory、delete_memory"},
+			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）；tool_choice 指定的函数 save_memory、delete_memory 一并忽略"},
+		{imageToolsDrop{dropped: []string{"code_execution（能力码 9）", "url_context（能力码 13）"}, kept: []string{"google_search"}},
+			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：code_execution（能力码 9）、url_context（能力码 13）；照常发送：google_search"},
+		{imageToolsDrop{dropped: []string{"google_search（能力码 12）"}, choice: "tool_choice required", kept: []string{"2 个函数声明"}},
+			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：google_search（能力码 12）；tool_choice required 一并忽略；照常发送：2 个函数声明"},
+	} {
+		if got := imageToolsNote(nb3TestID, test.drop); got != test.want {
+			t.Errorf("说明 = %q\n期望 %q", got, test.want)
+		}
+	}
+}
+
+// TestImageToolModel 范围（U2）：图片模型为真；图片 + 视频、带 interactions_api、文本、语音、Omni 为假
+func TestImageToolModel(t *testing.T) {
+	for _, test := range []struct {
+		caps []string
+		want bool
+	}{
+		{[]string{"image_route", "aspect_ratio", "output_resolution"}, true},
+		{[]string{"image_route", "capability_code_102"}, true},
+		{[]string{"image_route", "video_route"}, false},
+		{[]string{"image_route", "interactions_api"}, false},
+		{[]string{"chat_model", "function_declarations", "google_search"}, false},
+		{[]string{"speech_route"}, false},
+		{[]string{"chat_model", "thinking", "interactions_api"}, false},
+		{nil, false},
+	} {
+		capabilities := map[string]bool{}
+		for _, capability := range test.caps {
+			capabilities[capability] = true
+		}
+		if got := imageToolModel(Model{ID: "m", Capabilities: capabilities}); got != test.want {
+			t.Errorf("imageToolModel(%v) = %v，期望 %v", test.caps, got, test.want)
+		}
+	}
+	// 目录解析出的行：NB3 与旧图片模型在范围内，文本模型、视频图片行与带 field 79 的 Omni 不在
+	catalog := nb3Catalog(t, nb3TestRow(), nb3OldImageRow("golden-banana", nil), nb3TextRow(),
+		nb3Row("video-image", []int{20, 21}, nil),
+		nb3Row("golden-omni", []int{1, 25, 52, 59}, func(row []any) { row[6], row[78] = 65536, []any{nil, nil, false, 2} }))
+	for id, want := range map[string]bool{nb3TestID: true, "golden-banana": true, "golden-text": false, "video-image": false, "golden-omni": false} {
+		if got := imageToolModel(catalog.entries[id].model); got != want {
+			t.Errorf("目录行 %s：imageToolModel = %v，期望 %v（能力 %v）", id, got, want, catalog.entries[id].model.Capabilities)
+		}
+	}
+}
+
+// TestPrepareImageToolsUndoRedo 先 prepareToolRequest（PooledService.Generate 的做法）再 prepareImageTools（U3）：
+// (1) 函数 + required + 系统提示：系统提示恢复为客户端原文、契约为 nil；
+// (2) 函数 + 搜索（有码 12，带搜索深度、域名限制）+ 不并行：搜索偏好保留，“Call at most one function” 去掉；
+// (3) 函数（有码 10）+ code_execution（无码 9）+ required：重新整理后的必须调用要求只写函数，不再写 code_execution，契约仍要求调用；
+// (4) none、有码 10、文本模型时请求原样不动、没有说明
+func TestPrepareImageToolsUndoRedo(t *testing.T) {
+	no := false
+	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object","properties":{"m":{"type":"string"}}}`)}
+	entry := func(caps ...string) modelEntry { return modelEntry{model: imageToolsTestModel(caps...)} }
+	prepare := func(t *testing.T, request GenerateRequest) GenerateRequest {
+		t.Helper()
+		prepared, _, err := prepareToolRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return prepared
+	}
+
+	t.Run("撤回系统指令与契约", func(t *testing.T) {
+		request := prepare(t, GenerateRequest{System: "你是画师", Tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "required"}}})
+		if request.System == "你是画师" || request.toolContract == nil {
+			t.Fatalf("前提：prepareToolRequest 应写要求并建契约：%q %v", request.System, request.toolContract)
+		}
+		notes, err := prepareImageTools(&request, entry())
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）；tool_choice required 一并忽略"
+		if !slices.Equal(notes, []string{want}) {
+			t.Fatalf("说明 = %q", notes)
+		}
+		if request.System != "你是画师" || request.toolContract != nil || request.clientSystem != "" || request.toolHints != "" {
+			t.Fatalf("系统提示 %q、契约 %v、clientSystem %q、toolHints %q，期望恢复客户端原文、没有契约", request.System, request.toolContract,
+				request.clientSystem, request.toolHints)
+		}
+		if !reflect.DeepEqual(request.Tools, Tools{Dropped: true}) {
+			t.Fatalf("工具 = %+v", request.Tools)
+		}
+	})
+
+	t.Run("保留的搜索留下搜索偏好", func(t *testing.T) {
+		request := prepare(t, GenerateRequest{System: "你是画师", Tools: Tools{
+			Functions:    []FunctionDeclaration{save},
+			GoogleSearch: &GoogleSearchOptions{ContextSize: "high", AllowedDomains: []string{"example.com"}},
+			ToolConfig:   ToolConfig{ParallelCalls: &no},
+		}})
+		if !strings.Contains(request.System, toolSingleHint) || request.toolContract == nil {
+			t.Fatalf("前提：应写单次调用要求并建契约：%q", request.System)
+		}
+		notes, err := prepareImageTools(&request, entry("google_search"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）；照常发送：google_search"
+		if !slices.Equal(notes, []string{want}) {
+			t.Fatalf("说明 = %q", notes)
+		}
+		hints := "Use high search context depth.\nRestrict web searches to these domains using site: queries: example.com"
+		if request.System != "你是画师\n"+hints || request.clientSystem != "你是画师" || request.toolHints != hints {
+			t.Fatalf("系统提示 %q（clientSystem %q、toolHints %q），期望只留搜索偏好", request.System, request.clientSystem, request.toolHints)
+		}
+		if request.toolContract != nil || request.Tools.GoogleSearch == nil || len(request.Tools.Functions) != 0 || request.Tools.ToolConfig.ParallelCalls != nil {
+			t.Fatalf("契约 %v、工具 %+v", request.toolContract, request.Tools)
+		}
+	})
+
+	t.Run("函数保留时按剩下的工具重写必须调用的要求", func(t *testing.T) {
+		request := prepare(t, GenerateRequest{System: "你是画师", Tools: Tools{
+			Functions: []FunctionDeclaration{save}, Google: []string{"code_execution"}, ToolConfig: ToolConfig{Mode: "required"},
+		}})
+		if !strings.Contains(request.System, "code_execution") {
+			t.Fatalf("前提：必须调用的要求应列出 code_execution：%q", request.System)
+		}
+		notes, err := prepareImageTools(&request, entry("function_declarations"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：code_execution（能力码 9）；照常发送：1 个函数声明"
+		if !slices.Equal(notes, []string{want}) {
+			t.Fatalf("说明 = %q", notes)
+		}
+		if strings.Contains(request.System, "code_execution") || !strings.Contains(request.System, "save_memory") || !strings.HasPrefix(request.System, "你是画师\n") {
+			t.Fatalf("系统提示 = %q，期望只要求调用 save_memory", request.System)
+		}
+		if request.toolContract == nil || !request.toolContract.required || request.toolContract.serverSide ||
+			!slices.Equal(request.toolContract.toolNames, []string{"save_memory"}) || request.Tools.ToolConfig.Mode != "required" {
+			t.Fatalf("契约 %+v、tool_choice %+v", request.toolContract, request.Tools.ToolConfig)
+		}
+	})
+
+	t.Run("不动的情形", func(t *testing.T) {
+		for _, test := range []struct {
+			name    string
+			request GenerateRequest
+			entry   modelEntry
+		}{
+			{"none", GenerateRequest{System: "s", Tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "none"}}}, entry()},
+			{"有码 10", GenerateRequest{System: "s", Tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "required"}}},
+				entry("function_declarations")},
+			{"文本模型", GenerateRequest{System: "s", Tools: Tools{GoogleSearch: &GoogleSearchOptions{ContextSize: "high"}}},
+				modelEntry{model: Model{ID: "golden-text", Capabilities: map[string]bool{"chat_model": true}}}},
+		} {
+			request := prepare(t, test.request)
+			before := request
+			notes, err := prepareImageTools(&request, test.entry)
+			if err != nil || notes != nil || !reflect.DeepEqual(request, before) {
+				t.Fatalf("%s：说明 %q、错误 %v、请求改了=%v", test.name, notes, err, !reflect.DeepEqual(request, before))
+			}
+		}
+	})
+}
+
+// imageToolsStream 为一段正文帧与完成帧（Playground GenerateContent 的写法）
+const imageToolsStream = "[[" + `[[[[[[null,"好的"]],"model"]]]]` + "," + `[[[null,1]],null,[10,5,15]]` + "]]"
+
+// runImageToolsGenerate 经 Client.Generate 发一次请求（账户目录为 catalog；build 为挂 Build 租约），返回各次发送的请求体与请求说明；
+// 出错时返回错误
+func runImageToolsGenerate(t *testing.T, catalog modelCatalog, request GenerateRequest, build bool) ([]string, []string, error) {
+	t.Helper()
+	response := streamResponse(imageToolsStream)
+	if build {
+		response = streamResponse("[[" + buildPlainItems(buildPlainChunk(`{"text":"好的"}`, "STOP")) + "]]")
+	}
+	upstream := &regenUpstream{responses: []func() (*RPCResponse, error){response}}
+	client := regenClient(t, "test", upstream)
+	client.catalogs["alice@example.com"] = catalog
+	notes := &noteRecorder{}
+	ctx := notes.context(context.Background())
+	if build {
+		ctx = buildTestContext(ctx)
+	}
+	events, err := client.Generate(ctx, request)
+	if err == nil {
+		if got := collectEvents(t, events); joinedText(got) != "好的" {
+			t.Fatalf("事件 %+v", got)
+		}
+	}
+	upstream.mu.Lock()
+	bodies := append([]string(nil), upstream.bodies...)
+	upstream.mu.Unlock()
+	notes.mu.Lock()
+	defer notes.mu.Unlock()
+	return bodies, append([]string(nil), notes.notes...), err
+}
+
+// TestGenerateImageToolsPerAccount 经 Client.Generate（U4）：
+// (1) NB3 行带函数：上游 1 次，请求体与不带工具时逐字节相同（根 field 7 为默认扩展槽），说明一行 N1；
+// (2) 这个账户的目录行没有码 12（合并目录有码 12 时 -online 追加的搜索）：去掉、写 N1，不再按账户返回 400；
+// (3) Build 租约：请求体没有 tools、toolConfig，与不带工具时相同；
+// (4) 文本模型 {1,9,10,12,13} 带 image_search（无码 54）：照旧参数错误、不发送；
+// (5) 目录列出码 10、12 的图片模型：工具照发，没有说明
+func TestGenerateImageToolsPerAccount(t *testing.T) {
+	catalog := nb3Catalog(t, nb3TestRow(), nb3TextRow(),
+		nb3Row("nb3-tools", []int{10, 12, 21, 47, 49, 102}, func(row []any) { row[75], row[76], row[90] = []int{1, 3}, []int{1, 2, 3, 4, 5}, 2 }))
+	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object","properties":{"m":{"type":"string"}}}`)}
+	withTools := func(model string, tools Tools) GenerateRequest {
+		request := regenRequest(model)
+		request.Tools = tools
+		return request
+	}
+	prepared := func(t *testing.T, request GenerateRequest) GenerateRequest {
+		t.Helper()
+		request, _, err := prepareToolRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return request
+	}
+	plainPlayground, _, err := runImageToolsGenerate(t, catalog, regenRequest(nb3TestID), false)
+	if err != nil || len(plainPlayground) != 1 {
+		t.Fatalf("不带工具：%v %v", plainPlayground, err)
+	}
+	var root []any
+	if err := json.Unmarshal([]byte(plainPlayground[0]), &root); err != nil || len(root) < 7 || root[6] == nil {
+		t.Fatalf("不带工具的请求体应带默认扩展槽：%s", plainPlayground[0])
+	}
+
+	t.Run("NB3 带函数", func(t *testing.T) {
+		bodies, notes, err := runImageToolsGenerate(t, catalog, prepared(t, withTools(nb3TestID, Tools{
+			Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "required"},
+		})), false)
+		if err != nil || len(bodies) != 1 || bodies[0] != plainPlayground[0] {
+			t.Fatalf("错误 %v；请求体 %q，期望与不带工具时相同 %s", err, bodies, plainPlayground[0])
+		}
+		want := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）；tool_choice required 一并忽略"
+		if !slices.Equal(notes, []string{want}) {
+			t.Fatalf("说明 = %q", notes)
+		}
+	})
+
+	t.Run("账户没有码 12 的搜索", func(t *testing.T) {
+		bodies, notes, err := runImageToolsGenerate(t, catalog, prepared(t, withTools(nb3TestID, Tools{Google: []string{"google_search"}})), false)
+		if err != nil || len(bodies) != 1 || bodies[0] != plainPlayground[0] {
+			t.Fatalf("错误 %v；请求体 %q", err, bodies)
+		}
+		if want := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：google_search（能力码 12）"; !slices.Equal(notes, []string{want}) {
+			t.Fatalf("说明 = %q", notes)
+		}
+	})
+
+	t.Run("Build 通道", func(t *testing.T) {
+		plain, _, err := runImageToolsGenerate(t, catalog, regenRequest(nb3TestID), true)
+		if err != nil || len(plain) != 1 || !strings.Contains(plain[0], "generationConfig") {
+			t.Fatalf("Build 不带工具：%v %v", plain, err)
+		}
+		bodies, notes, err := runImageToolsGenerate(t, catalog, prepared(t, withTools(nb3TestID, Tools{
+			Functions: []FunctionDeclaration{save}, Google: []string{"code_execution"}, ToolConfig: ToolConfig{Mode: "required"},
+		})), true)
+		if err != nil || len(bodies) != 1 || bodies[0] != plain[0] || strings.Contains(bodies[0], "tools") || strings.Contains(bodies[0], "toolConfig") {
+			t.Fatalf("错误 %v；Build 请求体 %q，期望没有 tools、toolConfig，与不带工具时相同 %s", err, bodies, plain[0])
+		}
+		want := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）、code_execution（能力码 9）；tool_choice required 一并忽略"
+		if !slices.Equal(notes, []string{want}) {
+			t.Fatalf("说明 = %q", notes)
+		}
+	})
+
+	t.Run("文本模型照旧 400", func(t *testing.T) {
+		bodies, notes, err := runImageToolsGenerate(t, catalog, prepared(t, withTools("golden-text", Tools{Google: []string{"image_search"}})), false)
+		if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "不支持 image_search") || len(bodies) != 0 || len(notes) != 0 {
+			t.Fatalf("错误 %v、请求体 %d 个、说明 %q，期望照旧参数错误、不发送", err, len(bodies), notes)
+		}
+	})
+
+	t.Run("经号池（先追加工具要求再选号发送）", func(t *testing.T) {
+		// PooledService.Generate 先按工具设置追加系统指令里的要求再交给 Client.Generate：去掉函数后要求一并撤回，与不带工具时逐字节相同
+		pooled := func(request GenerateRequest) ([]string, []string) {
+			t.Helper()
+			upstream := &regenUpstream{responses: []func() (*RPCResponse, error){streamResponse(imageToolsStream)}}
+			client := regenClient(t, "test", upstream)
+			client.catalogs["alice@example.com"] = catalog
+			pool := testPoolWithAccount(t, "alice@example.com")
+			if err := pool.SetCatalog("alice@example.com", BenefitTierFree, catalog.models); err != nil {
+				t.Fatal(err)
+			}
+			service, err := NewPooledService(pool, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := pool.AcquireFor(context.Background(), AccountSelection{AccountID: "alice@example.com"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lease.Release()
+			notes := &noteRecorder{}
+			events, err := service.Generate(notes.context(ContextWithAccountLease(context.Background(), lease)), request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			collectEvents(t, events)
+			upstream.mu.Lock()
+			defer upstream.mu.Unlock()
+			notes.mu.Lock()
+			defer notes.mu.Unlock()
+			return append([]string(nil), upstream.bodies...), append([]string(nil), notes.notes...)
+		}
+		plain := regenRequest(nb3TestID)
+		plain.System = "你是画师"
+		baseline, _ := pooled(plain)
+		request := withTools(nb3TestID, Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "required"}})
+		request.System = "你是画师"
+		bodies, notes := pooled(request)
+		if len(baseline) != 1 || len(bodies) != 1 || bodies[0] != baseline[0] || strings.Contains(bodies[0], "save_memory") {
+			t.Fatalf("请求体 %q，期望与不带工具时相同 %q", bodies, baseline)
+		}
+		want := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）；tool_choice required 一并忽略"
+		if !slices.Equal(notes, []string{want}) {
+			t.Fatalf("说明 = %q", notes)
+		}
+	})
+
+	t.Run("目录列出的工具照发", func(t *testing.T) {
+		bodies, notes, err := runImageToolsGenerate(t, catalog, prepared(t, withTools("nb3-tools", Tools{
+			Functions: []FunctionDeclaration{save}, Google: []string{"google_search"},
+		})), false)
+		if err != nil || len(bodies) != 1 || !strings.Contains(bodies[0], `"save_memory"`) || len(notes) != 0 {
+			t.Fatalf("错误 %v、请求体 %q、说明 %q，期望工具照发、没有说明", err, bodies, notes)
+		}
+	})
+}

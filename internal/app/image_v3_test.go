@@ -174,8 +174,8 @@ func TestNanoBananaV3Name(t *testing.T) {
 }
 
 // TestNB3InteractionGuardApp NB3 的目录行带 [null,null,false,2]（与 Omni 相同的 field 79）：不当成 Interaction 模型，带函数声明的请求
-// 不被去掉工具，编码成 GenerateContent，请求日志写 field 79 的说明；目录行不带函数声明能力（码 10）时按参数错误返回 400（原先替客户端去掉
-// 工具、经 CreateInteractionStream 发送）
+// 不被去掉工具，编码成 GenerateContent，请求日志写 field 79 的说明；目录行不带函数声明能力（码 10）时按图片模型的规则去掉函数、照常按
+// GenerateContent 发送并写一行说明（不经 CreateInteractionStream，不写 Omni 的“不带工具”说明；在去掉工具之前曾按参数错误返回 400）
 func TestNB3InteractionGuardApp(t *testing.T) {
 	interaction := func(row []any) { row[78] = []any{nil, nil, false, 2} }
 	body := `{"model":"` + nb3AppID + `","messages":[{"role":"user","content":"画一只猫"}],` +
@@ -200,8 +200,16 @@ func TestNB3InteractionGuardApp(t *testing.T) {
 
 	service, upstream = nb3AppService(t, [][]any{nb3AppRow([]int{21, 47, 49, 102}, interaction)}, stream)
 	recorder, _ = nb3AppPost(t, service, "/v1/chat/completions", body)
-	if recorder.Code != http.StatusBadRequest || len(upstream.sent()) != 0 {
-		t.Fatalf("目录没有函数声明能力时应 400、不发送：状态 %d，上游 %d 次：%s", recorder.Code, len(upstream.sent()), recorder.Body.String())
+	sent = upstream.sent()
+	if recorder.Code != http.StatusOK || len(sent) != 1 {
+		t.Fatalf("目录没有函数声明能力时应去掉函数照常发送：状态 %d，上游 %d 次：%s", recorder.Code, len(sent), recorder.Body.String())
+	}
+	if root, _ := nb3AppConfig(t, sent[0]); root[0] != "models/"+nb3AppID || strings.Contains(sent[0], `"lookup"`) {
+		t.Fatalf("应编码成不带函数声明的 GenerateContent：%s", sent[0])
+	}
+	note := "模型目录没有给图片模型 " + nb3AppID + " 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）"
+	if progressCountAll(service, note) != 1 || !progressLogged(service, nb3AppInteractionNote) || progressLogged(service, "CreateInteractionStream 不带工具") {
+		t.Fatal("请求日志应写一行去掉函数的说明与 field 79 的说明、不应写 Omni 的不带工具说明")
 	}
 }
 
