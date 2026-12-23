@@ -359,13 +359,13 @@ func nb3BuildService(t *testing.T, upstream *longRuntimeUpstream, rows ...[]any)
 	return service
 }
 
-// TestNB3ImageOptionsApp 经 Gemini 入口发给 NB3 的背景与任务：Playground 上所选账户有码 102 时 GenerationConfig 第 27 项为 [null,"2K",2,1]、不写说明
+// TestNB3ImageOptionsApp 经 Gemini 入口发给 NB3 的背景与任务：Playground 上所选账户有码 102 时 GenerationConfig 第 27 项为 [null,"2K",2,2]、不写说明
 // （用不含原名的目录别名请求时同样如此）；账户没有码 102（靠 field 91=2 在范围内）时只发任务、写一行；分层 SVG 为 [null,"2K",null,2]，上游的 SVG 与 PNG 预览两段 inlineData 原样返回；经 Build 通道发送时 imageConfig 只有尺寸、不带背景与任务，写一行说明；
 // 旧图片模型写同样的值时上游请求体与不带这些字段时逐字节相同，写一行协议层说明
 func TestNB3ImageOptionsApp(t *testing.T) {
 	stream := autoGoldenStream(autoGoldenText, autoGoldenStop)
 	path := "/v1beta/models/" + nb3AppID + ":generateContent"
-	body := `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],"generationConfig":{"imageConfig":{"background":"TRANSPARENT","task":"UPSCALE"}}}`
+	body := `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],"generationConfig":{"imageConfig":{"background":"TRANSPARENT","task":"SVG_LAYERING"}}}`
 
 	for _, test := range []struct {
 		name  string
@@ -374,10 +374,10 @@ func TestNB3ImageOptionsApp(t *testing.T) {
 		image []any
 		note  string
 	}{
-		{"有码 102", []int{21, 47, 49, 102}, path, []any{nil, "2K", float64(2), float64(1)}, ""},
-		{"没有码 102", []int{21, 47, 49}, path, []any{nil, "2K", nil, float64(1)}, nb3AppNoBackgroundNote},
+		{"有码 102", []int{21, 47, 49, 102}, path, []any{nil, "2K", float64(2), float64(2)}, ""},
+		{"没有码 102", []int{21, 47, 49}, path, []any{nil, "2K", nil, float64(2)}, nb3AppNoBackgroundNote},
 		// 用不含原名的目录别名请求：生成服务换成正式 ID 按 NB3 生成，协议层同样认出 NB3，背景与任务照发、没有“不在范围”的说明
-		{"目录别名", []int{21, 47, 49, 102}, "/v1beta/models/golden-painter-latest:generateContent", []any{nil, "2K", float64(2), float64(1)}, ""},
+		{"目录别名", []int{21, 47, 49, 102}, "/v1beta/models/golden-painter-latest:generateContent", []any{nil, "2K", float64(2), float64(2)}, ""},
 	} {
 		service, upstream := nb3AppService(t, [][]any{nb3AppRow(test.codes, nb3AppAlias("golden-painter-latest"))}, stream)
 		recorder, _ := nb3AppPost(t, service, test.path, body)
@@ -440,7 +440,7 @@ func TestNB3ImageOptionsApp(t *testing.T) {
 	if recorder.Code != http.StatusOK || len(sent) != 1 || !strings.Contains(sent[0], ":generateContent") && !strings.Contains(sent[0], ":streamGenerateContent") {
 		t.Fatalf("Build：状态 %d，上游 %d 次：%s %v", recorder.Code, len(sent), recorder.Body.String(), sent)
 	}
-	if !strings.Contains(sent[0], `\"imageConfig\":{\"imageSize\":\"2K\"}`) || strings.Contains(sent[0], "background") || strings.Contains(sent[0], "upscale") ||
+	if !strings.Contains(sent[0], `\"imageConfig\":{\"imageSize\":\"2K\"}`) || strings.Contains(sent[0], "background") || strings.Contains(sent[0], "svg") ||
 		strings.Contains(sent[0], "maxOutputTokens") {
 		t.Fatalf("Build 的请求体应只带尺寸：%s", sent[0])
 	}
@@ -449,8 +449,8 @@ func TestNB3ImageOptionsApp(t *testing.T) {
 	}
 
 	// 旧图片模型：上游请求体与不带这些字段时相同，写一行协议层说明
-	oldBody := strings.Replace(body, `"background":"TRANSPARENT","task":"UPSCALE"`, `"aspectRatio":"16:9","background":"TRANSPARENT","task":"UPSCALE"`, 1)
-	plainBody := strings.Replace(body, `"background":"TRANSPARENT","task":"UPSCALE"`, `"aspectRatio":"16:9"`, 1)
+	oldBody := strings.Replace(body, `"background":"TRANSPARENT","task":"SVG_LAYERING"`, `"aspectRatio":"16:9","background":"TRANSPARENT","task":"SVG_LAYERING"`, 1)
+	plainBody := strings.Replace(body, `"background":"TRANSPARENT","task":"SVG_LAYERING"`, `"aspectRatio":"16:9"`, 1)
 	oldPath := "/v1beta/models/" + imageV3GoldenImage + ":generateContent"
 	old := imageV3GoldenRow(imageV3GoldenImage, []int{21, 47, 49}, 32768)
 	old[75], old[76] = []int{1, 3}, []int{1, 2, 3, 4}

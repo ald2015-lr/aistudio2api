@@ -225,7 +225,8 @@ const (
 
 // ImageConfig 表示图片生成参数。Background、Task 为 NB3 范围（见 ImageV3Model）的背景与任务，取值已规范化（auto、transparent、opaque；
 // upscale、svg_layering）：协议层只在合并目录判为 NB3 范围时写入，编码层再按所选账户的目录决定是否发送（见 prepareImageConfigForAccount）；
-// 任务真的发送时整组工具不发（见 image_tools.go 的 prepareImageTools）。omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
+// 任务真的发送时整组工具不发（见 image_tools.go 的 prepareImageTools），对话、系统指令与图片设置里这种任务不收的内容也去掉（见 image_task.go）。
+// omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
 type ImageConfig struct {
 	AspectRatio string `json:"aspect_ratio,omitempty"`
 	ImageSize   string `json:"image_size,omitempty"`
@@ -238,6 +239,12 @@ type ImageConfig struct {
 	// NB3 范围的模型这样写）：所选账户的目录行不在 NB3 范围时不发送（按没写处理，见 prepareImageConfigForAccount）；Gemini 写的 imageSize auto
 	// 照旧原样交给编码层。不进序列化
 	ChatSizeAuto bool `json:"-"`
+	// UpscaleSmallInput 为放大到 8K 时太小的输入图片的宽高（如 1024x1024，几张以“、”连接），没有时为空：由协议层量出（发送前图片可能已经上传成
+	// 文件，那时读不到内容），任务真的发送时写一行说明，不改尺寸（见 prepareImageTask）。不进序列化
+	UpscaleSmallInput string `json:"-"`
+	// UnsignedHistory 为要求了分层 SVG、模型历史里又有还原不到签名的图片时先不写的说明，其他情形为空：这种任务真的发送时不发历史，说明不成立；
+	// 任务没有发送（Build 通道、账户的目录行不在 NB3 范围）时历史照发，由 prepareImageConfigForAccount 写。不进序列化
+	UnsignedHistory string `json:"-"`
 }
 
 // VideoConfig 表示 Omni 视频输出设置，对应官网 Run settings 的 Aspect ratio、Video duration、Resolution、Frame rate 与 Video task；

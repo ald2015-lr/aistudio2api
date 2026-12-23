@@ -714,7 +714,7 @@ Nano Banana 3 另外支持：
 - **`output_format:"svg"`**：生成可编辑的分层 SVG，`data` 里先是 SVG、后是 PNG 预览；模型偶尔不给 SVG，这时只有预览，响应的 `output_format` 为 `png`。
 - 4K、8K 与 SVG 可能要几分钟，客户端超时建议 300 秒以上。
 
-Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Interactions 与 Chat 的 `image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。
+Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Interactions 与 Chat 的 `image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。放大任务（`task: "upscale"`）例外：最小只能放大到 2K，写了 512 不生效，按默认的 2K 放大，同样记一行。
 
 #### 聊天接口的图片设置
 
@@ -734,6 +734,10 @@ curl http://127.0.0.1:2048/v1/chat/completions \
 - **字段**：`aspect_ratio`、`image_size`（`1K` 到 `8K`，或 `auto`）、`background`、`task`（`upscale` 放大，`svg_layering` 分层 SVG）、`output_format`（`png`、`jpeg`，在本机转换）、`output_compression`。Nano Banana 3 以外的图片模型只认前两个，文本模型都不认；不认的忽略，请求日志记一行。
 - **经 new-api 的 OpenAI 渠道**：它不转发 `image_config`，把字段名换成 `imageConfig` 即可，例如 `"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}`；写成 `"extra_body": {"google": {"image_config": {...}}}` 也可以，或者在渠道里打开“透传请求体”。
 - 几处都写时，每一项按 `image_config`、`imageConfig`、`extra_body` 的顺序取；写得不同时请求日志记一行。
+- **放大（`task: "upscale"`）**：放大最后一条消息里的图片，没有图片时放大对话里最近的一张，例如先出图、再发“放大到 4K”。目标为 `2K`（默认）、`4K`、`8K`；放大到 `8K` 需要约 2K 的输入图，更小的先放大到 `2K` 再放大。官方说明放大不能带提示词、宽高比、背景与系统提示，带了的不发给上游，请求日志每样记一行。对话里没有图片时返回 400。
+- **分层 SVG（`task: "svg_layering"`）**：官方说明只支持单轮，只发最后一条用户消息；里面没有图片时带上对话里最近的一张（“把刚才那张图分层”），请求日志记一行。Google Cloud 的公开 API 文档写明这个任务不能带底图与遮罩：遮罩图片不发，请求日志记一行；`/v1/images/edits` 带 `mask` 又要 `svg` 时一样。只有遮罩、没有别的内容时返回 400。
+
+以上两条对 Gemini 原生接口的 `imageConfig.task` 与 Interactions 的 `image_config.task` 同样适用。
 
 #### Responses 的图片生成工具
 

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"reflect"
@@ -35,7 +36,7 @@ func imageToolsRows() [][]any {
 	return [][]any{nb3AppRow([]int{21, 47, 49, 102}, nil), old, nb3AppTextRow(nil)}
 }
 
-// imageToolsNotes 返回请求日志里本功能的说明（按写入顺序；含 NB3 图片任务整组不带工具的一行）
+// imageToolsNotes 返回请求日志里本功能的说明（按写入顺序；含 NB3 图片任务的说明：整组不带工具的一行与 image_task_test.go 核对的几行）
 func imageToolsNotes(service *trackedService) []string {
 	service.requests.mu.Lock()
 	defer service.requests.mu.Unlock()
@@ -847,13 +848,24 @@ func imageToolsTaskNote(task, list string) string {
 // （历史另记的一行在后）；对照：同样的工具不带任务时照发、没有说明。旧图片模型不在 NB3 范围，任务在协议层就不收，工具照旧按目录去掉
 func TestImageToolsTask(t *testing.T) {
 	rows := [][]any{nb3AppRow([]int{9, 10, 12, 21, 47, 49, 102}, nil)}
+	// 放大的这一轮只有图片（带文字时另有说明，见 image_task_test.go）
+	picture := base64.StdEncoding.EncodeToString(imageV3GoldenPicture(t, "png"))
+	chatPicture := `[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + picture + `"}}]`
 	chat := func(model, extra string) string {
-		return `{"model":"` + model + `","messages":[{"role":"user","content":"画一只猫"}]` + extra + `}`
+		content := `"画一只猫"`
+		if strings.Contains(extra, `"task":"upscale"`) {
+			content = chatPicture
+		}
+		return `{"model":"` + model + `","messages":[{"role":"user","content":` + content + `}]` + extra + `}`
 	}
 	fn := `{"type":"function","function":{"name":"save_memory","parameters":` + imageToolsSchema + `}}`
 	geminiTools := `[{"functionDeclarations":[{"name":"save_memory","parameters":` + imageToolsSchema + `}]},{"googleSearch":{}},{"codeExecution":{}}]`
 	gemini := func(tools, task string) string {
-		body := `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}]`
+		part := `{"text":"画一只猫"}`
+		if task == "UPSCALE" {
+			part = `{"inlineData":{"mimeType":"image/png","data":"` + picture + `"}}`
+		}
+		body := `{"contents":[{"role":"user","parts":[` + part + `]}]`
 		if tools != "" {
 			body += `,"tools":` + tools + `,"toolConfig":{"functionCallingConfig":{"mode":"ANY"}}`
 		}
@@ -906,9 +918,12 @@ func TestImageToolsTask(t *testing.T) {
 
 	t.Run("任务 + 历史：任务的一行在前", func(t *testing.T) {
 		history := imageToolsHistoryCases()[0]
+		last := func(body string) string {
+			return strings.Replace(body, `"content":"画一只猫"`, `"content":`+chatPicture, 1)
+		}
 		// 目录没有码 10：历史改为文本
-		_, want, _, _ := imageToolsPost(t, imageToolsRows(), history.path, history.text(nb3AppID, upscale), nil)
-		status, sent, errText, service := imageToolsPost(t, imageToolsRows(), history.path, history.history(nb3AppID, `,"tools":[`+fn+`]`+upscale), nil)
+		_, want, _, _ := imageToolsPost(t, imageToolsRows(), history.path, last(history.text(nb3AppID, upscale)), nil)
+		status, sent, errText, service := imageToolsPost(t, imageToolsRows(), history.path, last(history.history(nb3AppID, `,"tools":[`+fn+`]`+upscale)), nil)
 		if status != http.StatusOK || len(sent) != 1 || errText != "" || len(want) != 1 || sent[0] != want[0] {
 			t.Fatalf("状态 %d，上游 %d 次，错误列 %q，请求体应与写成文字、不带工具时相同：\n%v\n对照 %v", status, len(sent), errText, sent, want)
 		}

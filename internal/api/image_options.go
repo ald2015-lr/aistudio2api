@@ -224,7 +224,7 @@ func imageOutputDecision(request *aistudio.GenerateRequest, format outputImageFo
 		request.Notes = append(request.Notes, imageOutputGIFNote)
 	case format.MIME == "image/jpeg" && background == "transparent":
 		request.Notes = append(request.Notes, imageOutputTransparentJPEGNote)
-	case strings.EqualFold(size, "8K") || size == "IMAGE_SIZE_EIGHT_K":
+	case eightKImageSize(size):
 		request.Notes = append(request.Notes, imageOutputEightKNote)
 	default:
 		return &format
@@ -432,9 +432,38 @@ func applyImageOptionsFor(request *aistudio.GenerateRequest, options imageReques
 		if task != "" {
 			image.Task = task
 		}
+		image.UpscaleSmallInput = upscaleSmallInput(image, request.Contents)
 		request.Config.ImageConfig = &image
+		holdImageSignatureNote(request)
 	}
 	return imageOutputDecision(request, format), nil
+}
+
+// upscaleMinPixels、upscaleMinLongSide 为放大到 8K 时输入图片的下限（官方说明：超过 2048 个 32×32 的块，约 210 万像素；或长边不小于 4096）
+const (
+	upscaleMinPixels   = 2048 * 32 * 32
+	upscaleMinLongSide = 4096
+)
+
+// upscaleSmallInput 量出放大到 8K 时太小的输入图片（官方说明没有从 1K 直接放大到 8K 的办法，返回 400），返回它们的宽高，没有时为空串：发送时写一行
+// 说明，不替客户端换尺寸（见 aistudio.ImageConfig.UpscaleSmallInput）。读不出大小的（文件 ID、地址、HEIC 等）不算
+func upscaleSmallInput(image aistudio.ImageConfig, contents []aistudio.Content) string {
+	if image.Task != "upscale" || !eightKImageSize(image.ImageSize) {
+		return ""
+	}
+	var small []string
+	for _, part := range aistudio.UpscaleImages(contents) {
+		if size, ok := inlineImageSize(part); ok && size.X*size.Y <= upscaleMinPixels && max(size.X, size.Y) < upscaleMinLongSide {
+			small = append(small, fmt.Sprintf("%dx%d", size.X, size.Y))
+		}
+	}
+	return strings.Join(small, "、")
+}
+
+// eightKImageSize 判断客户端写的分辨率是 8K（含 Gemini 的枚举名）
+func eightKImageSize(size string) bool {
+	size = strings.TrimSpace(size)
+	return strings.EqualFold(size, "8K") || size == "IMAGE_SIZE_EIGHT_K"
 }
 
 // chatImageSource 为 OpenAI Chat 请求里图片设置的一处写法：field 为字段全名（报错与说明用），raw 为原文
@@ -772,7 +801,9 @@ func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.Gen
 			image.Task = task
 		}
 		image.FromChat = true
+		image.UpscaleSmallInput = upscaleSmallInput(image, request.Contents)
 		request.Config.ImageConfig = &image
+		holdImageSignatureNote(request)
 	}
 	return imageOutputDecision(request, format), nil
 }
@@ -820,10 +851,12 @@ const (
 // "for the base image"（与原项目相同，见 imageMaskInstruction）。/v1/images/edits 的遮罩：NB3 范围按角色，其他图片模型用这一句原文
 const imageEditMaskInstruction = "The previous image is an edit mask for the first image: white pixels mark the area to edit and black pixels mark the area to keep. Apply the following edit only inside the white area and keep everything else unchanged."
 
-// imageBaseInstruction、imageMaskInstruction 为 NB3 范围在参考图角色为 base_image、mask 的图片后紧跟的说明（原项目 v0.4.1 原文）
-const imageBaseInstruction = "The previous image is the base image to edit."
-
-var imageMaskInstruction = strings.Replace(imageEditMaskInstruction, "for the first image", "for the base image", 1)
+// imageBaseInstruction、imageMaskInstruction 为 NB3 范围在参考图角色为 base_image、mask 的图片后紧跟的说明（原项目 v0.4.1 原文）。放大任务真的发送时
+// 生成服务按原文认出它们、不发角色与遮罩（见 aistudio 的 prepareImageTask）
+const (
+	imageBaseInstruction = aistudio.ImageBaseReferenceText
+	imageMaskInstruction = aistudio.ImageMaskReferenceText
+)
 
 // imageReferenceField 为一个入口里参考图角色的字段名：block 为图片上的字段（报错用，接在图片的位置后面），role 为角色（说明用）
 type imageReferenceField struct{ block, role string }

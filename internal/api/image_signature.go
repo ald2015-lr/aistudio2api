@@ -306,7 +306,25 @@ func (s *server) restoreImageSignatures(ctx context.Context, request *aistudio.G
 		request.InfoNotes = append(request.InfoNotes, note)
 	default:
 		request.Notes = append(request.Notes, note)
+		holdImageSignatureNote(request)
 	}
+}
+
+// holdImageSignatureNote 在请求要求分层 SVG 时把“没有带回思考签名、照原样发送”的说明移进图片设置（见 aistudio.ImageConfig.UnsignedHistory）：任务真的
+// 发送时只发最后一轮用户消息，模型历史不发，写了反而把失败的原因指错；会不会发送要等选中账户，没有发送时由生成服务补写。图片设置在还原签名之前
+// （Responses 的 image_generation）或之后（Gemini、Chat、Interactions）才有，两处各调用一次；这时它刚建好，只属于这个请求，直接改
+func holdImageSignatureNote(request *aistudio.GenerateRequest) {
+	image := request.Config.ImageConfig
+	if image == nil || image.Task != imageTaskSVG {
+		return
+	}
+	request.Notes = slices.DeleteFunc(request.Notes, func(note string) bool {
+		held := strings.HasPrefix(note, imageSignatureMissingNote)
+		if held {
+			image.UnsignedHistory = note
+		}
+		return held
+	})
 }
 
 // Restore 按作用域还原 contents 里模型消息的图片签名与图片前文字的签名。改到的消息先复制 Parts 再改，不改动调用方持有的 part

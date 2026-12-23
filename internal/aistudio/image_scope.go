@@ -114,10 +114,11 @@ func imageOptionOutOfScopeNote(field string) string {
 // 收下，这里按这次选中的账户再定），返回丢掉或改写时要写进管理日志的说明（Client.Generate 在选中账户、确定通道之后逐条报告，换号时各记各的）：
 //   - Chat 写的与图片编辑定的 image_size auto（ChatSizeAuto）只在账户目录行属于 NB3 范围时保留（由编码层省略尺寸），否则按没写尺寸处理；
 //     Gemini 写的 imageSize auto 不看（照旧原样交给编码层）；
-//   - 512 分辨率在账户目录行属于 NB3 范围时改为 1K（不分通道与入口，见 ImageV3Size512Note）；不在范围的照旧原样发送；
+//   - 512 分辨率在账户目录行属于 NB3 范围时改为 1K（不分通道与入口，见 ImageV3Size512Note）；不在范围的照旧原样发送。放大任务真的发送时已由
+//     prepareImageTask 去掉 512 与背景，到这里没有；
 //   - Build 通道背景与任务都不带（Gemini API 的 imageConfig 只写宽高比与尺寸，与原项目相同）；
 //   - 背景只在账户目录行属于 NB3 范围且有能力码 102 时保留；
-//   - 任务只在账户目录行属于 NB3 范围时保留。
+//   - 任务只在账户目录行属于 NB3 范围时保留。分层 SVG 没有保留时历史照发，补写协议层先留下的说明（ImageConfig.UnsignedHistory）。
 //
 // 要改时先复制 ImageConfig 再改（指针在换号的各次尝试之间共用，下一个账户要看到客户端原来的要求）；清空后四项都为空时：Chat 写的（FromChat）
 // 整个去掉（与 Chat 没写 image_config 时相同，自动工具等按没有图片设置判断），其余照旧保留非 nil 的空 ImageConfig（与 Gemini 写了空
@@ -162,6 +163,10 @@ func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, bu
 			copied.Task = ""
 			notes = append(notes, imageOptionOutOfScopeNote("task"))
 		}
+	}
+	if copied.Task == "" && copied.UnsignedHistory != "" {
+		notes = append(notes, copied.UnsignedHistory)
+		copied.UnsignedHistory = ""
 	}
 	if len(notes) == 0 {
 		return nil

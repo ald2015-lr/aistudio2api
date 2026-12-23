@@ -776,8 +776,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if err != nil {
 		return nil, err
 	}
+	// NB3 的 upscale、svg_layering 任务真的发送时（Playground、账户属于 NB3 范围）去掉对话、系统指令与图片设置里这种任务不收的内容（见
+	// image_task.go），要放大而对话里没有图片时按参数错误返回。先于工具：下面的历史改写只算真的发送的那几条消息。说明与下面的一起写
+	imageTaskNotes, imageTaskInfo, err := prepareImageTask(&request, entry, build)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
 	// 图片模型按这次选中账户的目录行去掉接不了的工具（见 image_tools.go）：原先在下面的校验里本地返回 400；tool_choice 随之整理，
-	// 系统指令里为去掉的工具追加的要求一并撤回；NB3 的 upscale、svg_layering 任务真的发送时（Playground、账户属于 NB3 范围）整组工具不发；
+	// 系统指令里为去掉的工具追加的要求一并撤回；NB3 的这两种任务真的发送时整组工具不发；
 	// 目录行没有函数声明能力（码 10）时对话历史里的函数调用、结果与代码执行改为文本。说明在下面的本地校验都通过之后才写进该请求的管理日志
 	// （换号时每个账户各记各的）。其他模型原样返回
 	imageToolNotes, err := prepareImageTools(&request, entry, build)
@@ -796,9 +802,12 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if err := ValidateMediaResolution(request.Config.MediaResolution); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	// prepareImageTools 的说明：本地返回 400 的请求（不认识的 Google 工具名、停止序列写错等）不发上游，不写“已忽略、照常发送”
-	for _, note := range imageToolNotes {
+	// prepareImageTools 与 prepareImageTask 的说明：本地返回 400 的请求（不认识的 Google 工具名、停止序列写错等）不发上游，不写“已忽略、照常发送”
+	for _, note := range append(imageToolNotes, imageTaskNotes...) {
 		ReportRequestNote(ctx, note)
+	}
+	if imageTaskInfo != "" {
+		ReportRequestInfo(ctx, imageTaskInfo)
 	}
 	channel := ChannelPlayground
 	if build {

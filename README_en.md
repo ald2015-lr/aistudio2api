@@ -656,7 +656,7 @@ Nano Banana 3 supports more:
 - **`output_format: "svg"`**: generates an editable layered SVG. `data` holds the SVG first and a PNG preview second. The model sometimes returns no SVG; then only the preview is returned and the response's `output_format` is `png`.
 - 4K, 8K and SVG can take several minutes; set the client timeout to 300 seconds or more.
 
-Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, `image_size` in Interactions and Chat, the model name suffix `-512` and so on), is sent as 1K and the request log records one line.
+Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, `image_size` in Interactions and Chat, the model name suffix `-512` and so on), is sent as 1K and the request log records one line. The upscale task (`task: "upscale"`) is the exception: its smallest target is 2K, so 512 has no effect, the image is upscaled to the default 2K, and the request log also records one line.
 
 #### Image Settings in Chat Completions
 
@@ -676,6 +676,10 @@ curl http://127.0.0.1:2048/v1/chat/completions \
 - **Fields**: `aspect_ratio`, `image_size` (`1K` to `8K`, or `auto`), `background`, `task` (`upscale` to enlarge, `svg_layering` for a layered SVG), `output_format` (`png` or `jpeg`, converted locally) and `output_compression`. Image models other than Nano Banana 3 use only the first two, and text models use none of them; the rest are ignored and the request log records one line.
 - **Through a new-api OpenAI channel**: new-api does not forward `image_config`. Rename the field to `imageConfig`, for example `"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}`. `"extra_body": {"google": {"image_config": {...}}}` also works, and so does turning on request body pass-through ("Pass Through Body") for the channel.
 - When the settings appear in several places, each one is taken from `image_config`, then `imageConfig`, then `extra_body`. If the values differ, the request log records one line.
+- **Upscale (`task: "upscale"`)**: enlarges the images in the last message, or the most recent image in the conversation when the last message has none, for example when you generate an image and then send "upscale it to 4K". The target is `2K` (default), `4K` or `8K`; `8K` needs an input of about 2K, so upscale a smaller image to `2K` first. The official guidance says an upscale takes no prompt text, aspect ratio, background or system prompt: whatever the request carries is not sent, with one line per item in the request log. A conversation without any image returns 400.
+- **Layered SVG (`task: "svg_layering"`)**: the official guidance allows a single turn only, so just the last user message is sent. If it has no image, the most recent image in the conversation goes with it ("split that image into layers"), and the request log records one line. Google Cloud's public API docs say this task cannot take a base image or a mask: the mask image is not sent and the request log records one line. The same applies to `/v1/images/edits` with both `mask` and `svg`. A request with nothing but a mask returns 400.
+
+Both also apply to `imageConfig.task` in the native Gemini API and to `image_config.task` in Interactions.
 
 #### Image Generation Tool in Responses
 

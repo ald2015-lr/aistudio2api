@@ -428,11 +428,11 @@ func TestGenerateImageOptionsPerAccount(t *testing.T) {
 		defer upstream.mu.Unlock()
 		return upstream.bodies[0], notes.notes
 	}
-	full := func() *ImageConfig { return &ImageConfig{Background: "transparent", Task: "upscale"} }
+	full := func() *ImageConfig { return &ImageConfig{Background: "transparent", Task: "svg_layering"} }
 
 	config := full()
 	body, notes := send(nb3TestID, config)
-	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", float64(2), float64(1)}) || len(notes) != 0 {
+	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", float64(2), float64(2)}) || len(notes) != 0 {
 		t.Fatalf("NB3：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), notes)
 	}
 	if *config != *full() {
@@ -441,7 +441,7 @@ func TestGenerateImageOptionsPerAccount(t *testing.T) {
 
 	config = full()
 	body, notes = send("nb3-no-background", config)
-	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", nil, float64(1)}) ||
+	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", nil, float64(2)}) ||
 		!slices.Equal(notes, []string{imageBackgroundUnsupportedNote}) {
 		t.Fatalf("没有码 102：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), notes)
 	}
@@ -475,7 +475,7 @@ func TestGenerateImageOptionsPerAccount(t *testing.T) {
 	upstream.mu.Lock()
 	sent := upstream.bodies[0]
 	upstream.mu.Unlock()
-	if !strings.Contains(sent, `\"imageConfig\":{\"imageSize\":\"2K\"}`) || strings.Contains(sent, "background") || strings.Contains(sent, "upscale") ||
+	if !strings.Contains(sent, `\"imageConfig\":{\"imageSize\":\"2K\"}`) || strings.Contains(sent, "background") || strings.Contains(sent, "svg") ||
 		!slices.Equal(recorder.notes, []string{imageOptionsBuildNote}) {
 		t.Fatalf("Build：请求体 %s，说明 %q", sent, recorder.notes)
 	}
