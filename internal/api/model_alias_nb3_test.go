@@ -415,11 +415,11 @@ func TestNB3ImageAliasOtherEntriesUnchanged(t *testing.T) {
 	}
 	// OpenAI Images 的图片选项：带图片后缀的名称照旧取不到（原名转发）
 	s := &server{service: modelListService{models: nb3AliasModels()}}
-	if options := s.imageModelOptions(context.Background(), "gemini-nano-banana-3-4k"); options != nil {
-		t.Fatalf("Images 不认图片后缀：%v", options)
+	if model, ok := s.openAIImageModel(context.Background(), "gemini-nano-banana-3-4k"); ok {
+		t.Fatalf("Images 不认图片后缀：%v", model.ID)
 	}
-	if options := s.imageModelOptions(context.Background(), nb3AliasID); len(options["image_aspect_ratios"]) == 0 {
-		t.Fatalf("不带后缀的 NB3 照常取图片选项：%v", options)
+	if model, ok := s.openAIImageModel(context.Background(), nb3AliasID); !ok || len(model.CapabilityOptions["image_aspect_ratios"]) == 0 {
+		t.Fatalf("不带后缀的 NB3 照常取图片选项：%v %v", ok, model.CapabilityOptions)
 	}
 	// Anthropic count_tokens（连带）：解析为 NB3
 	openedService.counted = nil

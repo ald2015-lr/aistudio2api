@@ -16,7 +16,8 @@ import (
 )
 
 // 本机图片格式转换：只对 NB3 范围、客户端明确要求了输出格式（Gemini 的 outputMimeType、imageOutputOptions、responseFormat.image.mimeType，
-// Chat 的 image_config.output_format、output_compression，见 image_options.go）的请求，把模型输出的图片转成要求的 PNG 或 JPEG。
+// Chat 的 image_config.output_format、output_compression，OpenAI Images 的 output_format、output_compression，见 image_options.go、
+// openai_images.go）的请求，把模型输出的图片转成要求的 PNG 或 JPEG。
 // 只用 Go 标准库（image/png、image/jpeg、image/draw），不引入第三方库：不编码 webp（协议层已按不转换处理），解码用 image.Decode 认得的格式
 // （PNG、JPEG，以及本进程里已注册的 GIF；webp 等解不出的按转码失败原样返回），不缩放、不裁切。SVG 与不是图片的媒体原样；转换失败或超过
 // 像素上限时这一张原样返回，写进该请求的请求日志（error 列；客户端照常收到 200，这一行请求日志与用量账本按失败记）、排查记录与运行日志
@@ -84,9 +85,9 @@ func imageBaseMIME(mimeType string) string {
 	return strings.ToLower(strings.TrimSpace(base))
 }
 
-// convertImageEvent 按 format 转换一张图片：已是目标格式且（目标为 PNG 或没给压缩质量）时原样；只给了压缩质量时只重新压缩 JPEG；宽×高超过
-// imageConvertMaxPixels 时原样并记下；客户端已断开（ctx 取消，开始前、等名额时或抢到名额时）原样、不记，不占用转换；解码或编码失败原样
-// 并记下。转换后的事件换成新的 Media（不改上游给的那一份），MIME 为目标格式
+// convertImageEvent 按 format 转换一张图片：已是目标格式且（目标为 PNG、没给压缩质量，或 KeepFullQuality 时压缩质量为 100）时原样；只给了压缩
+// 质量时只重新压缩 JPEG；宽×高超过 imageConvertMaxPixels 时原样并记下；客户端已断开（ctx 取消，开始前、等名额时或抢到名额时）原样、不记，不占用
+// 转换；解码或编码失败原样并记下。转换后的事件换成新的 Media（不改上游给的那一份），MIME 为目标格式
 func convertImageEvent(ctx context.Context, event aistudio.Event, format outputImageFormat) aistudio.Event {
 	if ctx.Err() != nil {
 		return event
@@ -101,7 +102,7 @@ func convertImageEvent(ctx context.Context, event aistudio.Event, format outputI
 		}
 		target = "image/jpeg"
 	}
-	if source == target && (target == "image/png" || format.Compression == nil) {
+	if source == target && (target == "image/png" || format.Compression == nil || format.KeepFullQuality && *format.Compression == 100) {
 		return event
 	}
 	config, _, err := image.DecodeConfig(bytes.NewReader(media.Data))

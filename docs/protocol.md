@@ -340,7 +340,7 @@ field 57 alias 可以是 `["models/<ALIAS>"]`，也可以是 repeated row；row 
 **NB3 范围（gemini-nano-banana-3 这一代图片模型）**：图片模型（能力码 21、没有视频码 20）满足以下任一条时算在 NB3 范围（`aistudio.ImageV3Model`）：field 91 的默认分辨率在 2K 及以上，或带能力码 102（能指定背景）。默认 1K 的图片模型带了 field 91 也不算（与原先的默认分辨率相同），例如带 field 91=1 的 nano-banana-2.1 照旧。编码层按所选账户自己的目录行判断，协议层按各账户合并后的目录判断（能力码取或、默认分辨率取较大的一档）。只对 NB3 范围的行记下的几项：
 
 - field 91（默认分辨率）：`1=1K`、`2=2K`、`3=4K`、`4=512`、`5=8K`；不是整数（字符串、对象、数组）或不在表里时当没有，不让整份目录失败；
-- field 77 的码 `5`（8K）：只记下，`image_output_resolutions` 照旧不列（8K 暂不对外）；
+- field 77 的码 `5`（8K）：`image_output_resolutions` 照旧不列（8K 暂不对外），`/v1/images/generations` 按它决定能不能选到 8K（见 [NB3 的图片请求](#nb3-的图片请求)）；
 - 能力码 102：能指定背景。所选账户的目录行属于 NB3 范围且带码 102 时，才发送 GenerationConfig field 27 的背景，否则不发并写一行请求说明（见 [GenerateContent](#generatecontent) 的 field 27 与 [Gemini GenerateContent](#gemini-generatecontent) 的 NB3 背景与任务一段）；
 - 能力码 64：可以发送最大输出（GenerationConfig field 4）。NB3 范围的行没有码 64 时不发最大输出，与官网相同（见 [GenerateContent](#generatecontent)）。
 
@@ -2270,6 +2270,10 @@ Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录�
 
 `image_size` 去掉首尾空白，`512`、`1k`、`2k`、`4k`、`8k` 不分大小写换成 `512`、`1K`、`2K`、`4K`、`8K`，其他写法（如 `768x512`）原样发送，是否接受由上游决定（与 Gemini 的 `imageSize` 相同）；`aspect_ratio` 去掉首尾空白后原样发送。NB3 的 `image_size:"auto"` 不发尺寸、由模型决定（只写了 `auto` 时不发 field 27）；合并目录判为 NB3 而这次所选账户的目录行不在 NB3 范围时，`auto` 不发送（按没写处理，例如旧编码器默认 `[null,"1K"]`），请求日志写一行说明（Gemini 写的 `imageSize:"auto"` 不受这条影响，照旧原样交给编码层）。背景与任务发送前同样按所选账户的目录行与通道再定（Build 不带、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务，见 Gemini 一节）；任务真的发送时请求不带工具（官方说明这两种任务不带工具，含 `-online` 追加的联网搜索），请求日志记一行（见[函数与 Google 工具](#函数与-google-工具)）；Chat 写的各项都被清掉时与没写 `image_config` 相同。例如 NB3（账户有码 102）收到 `image_config:{aspect_ratio:"16:9",image_size:"4k",background:"transparent"}` 时 field 27 为 `["16:9","4K",2]`，`{task:"svg_layering"}` 为 `[null,"2K",null,2]`，回复里是 SVG 与 PNG 预览两张 Markdown 图片。流式与非流式相同；错误在选号前返回（OpenAI 格式，`invalid_request_error`）。Anthropic Messages、Responses 等其他格式没有这个字段（写了照旧忽略）。中转（new-api 等）可能不转发顶层扩展字段，这时需直连。
 
+NB3 不支持 512 分辨率：官方分辨率一节点名 NB3 不支持，没有写收到时怎么报错；说的是公开 API，AI Studio 网页协议是否同样不收没有证实。所选账户的目录行属于 NB3 范围时，各入口（Gemini、Chat、模型名后缀 `-512`、Interactions）写的 `512`（去掉首尾空白，含 `IMAGE_SIZE_FIVE_TWELVE`）改按最小的 `1K` 发送，Playground 与 Build 相同，不管目录的分辨率列表有没有 512，请求日志写一行说明；目录行不在范围的账户与旧图片模型照旧原样发送。
+
+OpenAI Images（`/v1/images/generations`）的 `size`、`quality`、`background`、`output_format`、`output_compression` 对 NB3 的映射见 [NB3 的图片请求](#nb3-的图片请求)。
+
 本机输出格式转换（只对 NB3 范围，原项目 v0.4.1；只用 Go 标准库，不引入第三方库）：客户端明确要求 PNG 或 JPEG、模型给的是另一种时，本服务在返回前把图片转成要求的格式；输出格式不发给上游。
 
 | 项 | 规则 |
@@ -2289,7 +2293,7 @@ Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录�
 
 | 后缀 | 含义 |
 | --- | --- |
-| `-512`、`-1k`、`-2k`、`-4k`、`-8k` | 分辨率 `512`、`1K`、`2K`、`4K`、`8K`（GenerationConfig field 27 的第 2 项） |
+| `-512`、`-1k`、`-2k`、`-4k`、`-8k` | 分辨率 `512`、`1K`、`2K`、`4K`、`8K`（GenerationConfig field 27 的第 2 项）；NB3 不支持 512，`-512` 改按 `1K` 发送，见[图片设置](#图片设置nb3) |
 | `-1x1`、`-16x9`、`-9x16`、`-3x4`、`-4x3`、`-3x2`、`-2x3`、`-5x4`、`-4x5`、`-21x9`、`-9x21`、`-1x4`、`-4x1`、`-1x8`、`-8x1` | 宽高比（模型目录宽高比表的全部取值，`:` 写成 `x`；模型支不支持由上游决定，与请求参数相同） |
 | `-minimal`、`-low`、`-medium`、`-high`、`-xhigh`、`-128` | 思考等级，优先于客户端的思考参数，编码时按模型目录的等级就近换算（只支持思考预算的换算为预算）；合并目录没有给模型列出思考等级与思考预算时不生效，请求日志记一行说明 |
 | `-nothinking` | 模型会思考时不返回思维链（与文本模型相同） |
@@ -2732,7 +2736,7 @@ NB3 范围的参考图角色（原项目 v0.4.1）：用户消息（不是 model
 
 官方遇到两种写法都有时怎么处理没有核实过，以上是本服务的约定。原先写在 `generationConfig` 里的 snake_case 键除 `media_resolution` 外都被丢掉，不报错；现在与 camelCase 写法同样校验，例如 `candidate_count:2` 返回 400。`tools`、`toolConfig` 与 part 里的字段不在此列（`inline_data`、`file_data` 等已另外支持的除外）：`function_declarations`、`function_call`、`function_response` 仍不认。
 
-`responseModalities` 接受 `TEXT`、`IMAGE` 与 `AUDIO`，`AUDIO` 与其他模态互斥；枚举零值 `MODALITY_UNSPECIFIED`（SDK 序列化未赋值的枚举时会带上）忽略，只有它时与省略 `responseModalities` 相同，其他值返回 400。图像模型省略模态或仅请求 `IMAGE` 时发送 `[IMAGE,TEXT]`；`imageConfig` 保留显式宽高比与尺寸，支持输出分辨率的模型省略图片配置时使用 `1K`。NB3 范围（见 [ListModels](#listmodels)）省略尺寸时（不写 `imageConfig`、或只写宽高比）用所选账户目录的默认分辨率（field 91，NB3 为 `2K`；目录没有给出时 `1K`），`imageSize` 为 `auto`（不分大小写）时不发尺寸、由模型决定（只写了 `auto` 时不发 image config）；其他尺寸（含 `8K`）原样发送。Build 通道相同。
+`responseModalities` 接受 `TEXT`、`IMAGE` 与 `AUDIO`，`AUDIO` 与其他模态互斥；枚举零值 `MODALITY_UNSPECIFIED`（SDK 序列化未赋值的枚举时会带上）忽略，只有它时与省略 `responseModalities` 相同，其他值返回 400。图像模型省略模态或仅请求 `IMAGE` 时发送 `[IMAGE,TEXT]`；`imageConfig` 保留显式宽高比与尺寸，支持输出分辨率的模型省略图片配置时使用 `1K`。NB3 范围（见 [ListModels](#listmodels)）省略尺寸时（不写 `imageConfig`、或只写宽高比）用所选账户目录的默认分辨率（field 91，NB3 为 `2K`；目录没有给出时 `1K`），`imageSize` 为 `auto`（不分大小写）时不发尺寸、由模型决定（只写了 `auto` 时不发 image config）；`512`（含 `IMAGE_SIZE_FIVE_TWELVE`）改按 `1K` 发送并写一行请求说明（见 [图片设置（NB3）](#图片设置nb3)）；其他尺寸（含 `8K`）原样发送。Build 通道相同。
 
 NB3 范围的背景与任务（原项目 v0.4.1）：`imageConfig.background` 与 `responseFormat.image.background` 取 `auto`、`opaque`、`transparent`（不分大小写，可带 `BACKGROUND_` 前缀，`BACKGROUND_UNSPECIFIED` 按没写）；`imageConfig.task` 取 `upscale`（放大客户端带的图片）或 `svg_layering`（分层 SVG：响应为 `image/svg+xml` 与 PNG 预览两段 `inlineData`，原样返回）（不分大小写，`TASK_UNSPECIFIED` 按没写）；`null` 与省略为没写。背景按出现顺序合并，`responseFormat.image` 里写的优先，没写时保留 `imageConfig` 的；宽高比与尺寸照旧由 `responseFormat.image` 整个替换 `imageConfig` 的；`responseFormat.image` 不认 `task`。只对合并目录（各账户目录合并的结果）判为 NB3 范围的模型解析与校验（模型名先按目录 ID 及后缀、`long-`/`full-` 前缀的写法解析，解析不到时再按目录别名 `capability_options.aliases` 查：用不含原名的目录别名请求 NB3 时同样生效，与生成时把别名换成正式 ID 一致；别名后面再带后缀或前面带前缀时不认）：取值不对或不是字符串时返回 400，`generationConfig.imageConfig: background must be auto, opaque or transparent`（写在 `responseFormat.image` 里时前缀为 `generationConfig.responseFormat.image:`）、`generationConfig.imageConfig: task must be upscale or svg_layering`，文案不带客户端写的值；其他模型（含合并目录里查不到时）不解析、不报错，发出的请求与没写这些字段时相同，请求日志写一行说明。发送前按所选账户的目录行再定（GenerationConfig field 27 的第 3、4 项）：背景只在账户目录行属于 NB3 范围且有能力码 102 时发送，任务只在账户目录行属于 NB3 范围时发送；Build 通道两项都不发（Gemini API 的 `imageConfig` 只写宽高比与尺寸，与原项目相同）；没发的各写一行说明（见 [logging.md](logging.md) 的 API 请求一节）。任务真的发送时（Playground、账户目录行属于 NB3 范围）请求不带工具：函数声明、联网搜索、代码执行等整组不发，不看目录（官方说明这两种任务不带工具），请求日志记一行（见[函数与 Google 工具](#函数与-google-工具)）。例如 NB3（账户有码 102、默认 2K）收到 `imageConfig:{background:"TRANSPARENT"}` 时 field 27 为 `[null,"2K",2]`，`imageConfig:{task:"UPSCALE",imageSize:"4K"}` 为 `[null,"4K",null,1]`。流式与非流式相同，snake_case 写法（`generation_config.image_config.background` 等）同样生效；countTokens 不看这几项（与其他 generationConfig 字段一样），写错也照常计数。
 
@@ -2884,19 +2888,35 @@ File object：
 
 `verbose_json` 与 `diarized_json` 使用同一详细对象形状。`language` 是规范化后的请求语言；`detect` / `auto` 时为空并省略。`segments` 来自 response Part field 23；单词数与 timestamp span 数一致时生成 `words`。
 
-`POST /v1/images/generations`：
+`POST /v1/images/generations`（下表是不在 NB3 范围的模型，NB3 不同的地方见[下文](#nb3-的图片请求)）：
 
 | 字段 | 取值与处理 |
 | --- | --- |
 | `model`、`prompt` | 必需 |
 | `n` | 默认与唯一值 `1` |
 | `size` | `auto`、`1024x1024`、`1536x1024`、`1024x1536` 照原样（只写宽高比 1:1、3:2、2:3）；其他 `WIDTHxHEIGHT`（宽高 1–16384，如 gpt-image、DALL·E 的 `1024x1792`、`1792x1024`、`512x512`）按宽高比取模型目录 `image_aspect_ratios` 里最接近的一种（目录没有列出时取 Gemini 通用的 1:1、2:3、3:2、3:4、4:3、4:5、5:4、9:16、16:9、21:9，按比值的对数比较），分辨率按面积取目录 `image_output_resolutions` 里最接近的一档（512、1K、2K、4K；1K 是模型默认、不写；目录没有分辨率选项时不写）。只换成最接近的档位，不缩放、不裁切、不转码，返回的图片是模型这一档的实际尺寸；宽高比不是精确对应、或按 size 写了分辨率时请求日志记一行说明。写法不对的 size 返回 400 |
-| `quality` | `auto`；`low/standard=1K`、`medium/hd=2K`、`high=4K`；写了时优先于按 size 推断的分辨率 |
+| `quality` | `auto`；`low/standard=1K`、`medium/hd=2K`、`high=4K`；写了时优先于按 size 推断的分辨率；其他值返回 400（`xhigh`、`max` 只有 NB3 接受） |
 | `response_format` | 省略时每张图同时带 `b64_json` 与 `url`（data URL，同一份数据）；`b64_json` 只给 Base64；`url` 与其他值只给 data URL |
 | `output_format` | gpt-image 的 `png`、`jpeg`、`webp`：不转码，按模型输出的格式原样返回，响应顶层 `output_format` 为实际格式；不是 `png` 时请求日志记一行说明 |
 | `output_compression`、`background`、`moderation`、`style`、`user` 等 | 接受并忽略 |
 
 响应为 `{"created":<UNIX>,"data":[{"b64_json":"...","url":"data:<MIME>;base64,...","revised_prompt":"..."}],"usage":{...}}`（`response_format` 明确要求时只有其中一个字段）。gpt-image 客户端默认读 `b64_json`，旧的 DALL·E 写法读 `url`，同时带两个字段时两类客户端都能用（原先省略 `response_format` 时只有 `url`）。图片总是以 Base64 内联返回，不存成本服务链接。`usage` 为 gpt-image 写法 `{"input_tokens","output_tokens","total_tokens","input_tokens_details":{"text_tokens","image_tokens":0}}`（输入只有文字提示词，输出为图片与思考的 token），上游没有给用量时省略。`revised_prompt` 只在上游同时返回文本时出现。上游未返回最终图片时返回 HTTP 502 `upstream_error`，结束原因不是正常结束时写入错误消息，例如 `image_recitation`。
+
+#### NB3 的图片请求
+
+合并目录判为 NB3 范围（见 [ListModels](#listmodels)）的模型，`/v1/images/generations` 另按下表处理；模型名按目录 ID 与目录别名认，不认图片后缀（`-4k` 等，原名转发）。没列出的字段与上文相同。`size`、`quality` 为 `auto` 或不写、又没写其他字段时，发出的请求与原先相同（分辨率由所选账户的目录给出，NB3 为 `2K`）。
+
+| 字段 | NB3 的处理 |
+| --- | --- |
+| `size` | 宽高比同上文。分辨率按面积取最接近的一档，选到 1K 时也明确写 `1K`，含 `1024x1024`、`1536x1024`、`1024x1536`：NB3 不写尺寸时按目录默认的 2K 出图，原先这几种实际得到 2K 图。模型目录的分辨率列表含 8K（field 77 的码 `5`）时可以选到 `8K`；更接近 512 的（如 `512x512`）按 `1K` 发送并写一行说明（NB3 不支持 512，见[图片设置](#图片设置nb3)）；目录没有列出分辨率时按官方说明的 1K、2K、4K 选 |
+| `quality` | `low/standard=1K`、`medium/hd=2K`、`high/xhigh=4K`、`max=8K`（目录没有列出 8K 时 `4K`，写一行说明），优先于 `size`；其他值返回 400 `quality must be auto, low, medium, high, xhigh or max`。`xhigh` 与 `high` 相同：4K 之上只有 8K，留给 `max` |
+| `background` | `auto`、`opaque`、`transparent`（写法同 `image_config.background`），写进 field 27 的第 3 项；没有能力码 102 的账户与 Build 通道不发、写一行说明。写错返回 400 `background must be auto, opaque or transparent` |
+| `output_format` | `png`、`jpeg`（也收 `jpg`）：在本机转换，不发给上游，规则与上限见[图片设置](#图片设置nb3)的“本机输出格式转换”。`svg`：按分层 SVG 任务发送（field 27 的第 4 项为 `2`）。`webp`、`gif`：模型不输出、本机也不转换，按模型原样返回并写一行说明；透明背景要 `jpeg`（官方说明这样组合返回 400）、尺寸为 8K 时同样按模型原样返回并写一行说明。其他值返回 400 `output_format must be png, jpeg, webp, gif or svg` |
+| `output_compression` | 0～100 的整数，只用于 JPEG，规则同 `image_config.output_compression`（没写 `output_format` 时只重新压缩模型给的 JPEG）；为 `100`（OpenAI 的默认值）时已经是 JPEG 的图片原样返回，不重新压缩。`svg` 不用它。写错返回 400 `output_compression must be between 0 and 100` |
+
+例如 NB3 收到 `{"size":"1024x1024","background":"transparent","output_format":"png"}` 时 field 27 为 `["1:1","1K",2]`，`{"output_format":"svg"}` 为 `[null,"2K",null,2]`。客户端写了 `output_format` 时响应顶层的 `output_format` 为第一张图片的实际格式。
+
+分层 SVG 的响应：官方说明先给自带图层的 SVG、再给 PNG 预览，SVG 有时没有。`data` 里 SVG 总排在最前，其余图片按模型给的顺序在后，`output_format` 为 `svg`；没有 SVG 时只有预览，`output_format` 为 `png`，运行日志与排查记录写一行。官方说明分辨率为 4K、8K 时只放大 PNG 预览，SVG 里的图层最高 2K。官方建议 4K、8K 与分层 SVG 的客户端超时不短于 300 秒。以上官方说明都出自公开 API，AI Studio 网页协议是否一样没有证实。
 
 `POST /v1/audio/speech`：
 

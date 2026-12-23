@@ -119,6 +119,8 @@ func TestConvertImageEventsFormats(t *testing.T) {
 		{"JPEG 转 PNG", outputImageFormat{MIME: pngType}, aistudio.Media{MIME: jpegType, Data: jpegData}, pngType},
 		{"JPEG 转 PNG（MIME 带参数与大写）", outputImageFormat{MIME: pngType}, aistudio.Media{MIME: "Image/JPEG; q=1", Data: jpegData}, pngType},
 		{"JPEG 按质量重新压缩", outputImageFormat{MIME: jpegType, Compression: convertTestQuality(10)}, aistudio.Media{MIME: jpegType, Data: jpegData}, jpegType},
+		{"JPEG 按质量 100 重新压缩（Gemini、Chat）", outputImageFormat{MIME: jpegType, Compression: convertTestQuality(100)}, aistudio.Media{MIME: jpegType, Data: jpegData}, jpegType},
+		{"质量 100 时保留原图（OpenAI Images）", outputImageFormat{MIME: jpegType, Compression: convertTestQuality(100), KeepFullQuality: true}, aistudio.Media{MIME: jpegType, Data: jpegData}, ""},
 		{"只给质量：JPEG 重新压缩", outputImageFormat{Compression: convertTestQuality(10)}, aistudio.Media{MIME: jpegType, Data: jpegData}, jpegType},
 		{"只给质量：PNG 原样", outputImageFormat{Compression: convertTestQuality(10)}, aistudio.Media{MIME: pngType, Data: pngData}, ""},
 		{"已是 JPEG、没给质量", outputImageFormat{MIME: jpegType}, aistudio.Media{MIME: jpegType, Data: jpegData}, ""},

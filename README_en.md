@@ -619,6 +619,17 @@ curl http://127.0.0.1:2048/v1/images/generations \
 
 `size` accepts any `WIDTHxHEIGHT` (such as `1024x1792`, `1792x1024` or `512x512` from gpt-image and DALL·E clients) and is sent as the closest aspect ratio and resolution tier (1K, 2K, 4K and so on) in the model catalog, without scaling, cropping or transcoding, so the image comes back at that tier's actual size; `1024x1024`, `1536x1024`, `1024x1536` and `auto` behave as before. Without `response_format` every image carries both `b64_json` and `url` (a data URI); with `b64_json` or `url` only that one is returned, and the response includes `usage`. `output_format` (`png`, `jpeg`, `webp`) is not transcoded; the response's `output_format` reports the actual format. `output_compression`, `background` and other gpt-image fields are accepted and ignored.
 
+Nano Banana 3 supports more:
+
+- **Size**: a `size` closest to 1K produces a 1K image (the resolution used to be left out, so `1024x1024` came back as a 2K image). With neither `size` nor `quality` the image is still 2K, the default on the official site. When the model catalog lists 8K, a `size` such as `8192x8192` selects 8K.
+- **`quality`**: `low` is 1K, `medium` is 2K, `high` and `xhigh` are 4K, and `max` is 8K (4K when the catalog does not list 8K). It takes precedence over `size`.
+- **`background`**: `transparent`, `opaque` or `auto`.
+- **`output_format`**: `png` and `jpeg` are converted locally, with `output_compression` as the JPEG quality. Opaque images usually come from the model as JPEG, so converting them to PNG makes the file larger, not sharper. A transparent image cannot become JPEG, 8K images are not converted locally, and the model does not support `webp` or `gif`: in these cases the image keeps the model's format and the request log records one line.
+- **`output_format: "svg"`**: generates an editable layered SVG. `data` holds the SVG first and a PNG preview second. The model sometimes returns no SVG; then only the preview is returned and the response's `output_format` is `png`.
+- 4K, 8K and SVG can take several minutes; set the client timeout to 300 seconds or more.
+
+Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, Chat `image_config.image_size`, the model name suffix `-512` and so on), is sent as 1K and the request log records one line.
+
 ### Video Generation (Veo)
 
 ```bash

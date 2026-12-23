@@ -677,6 +677,17 @@ curl http://127.0.0.1:2048/v1/images/generations \
 
 `size` 接受任意 `宽x高`（如 gpt-image、DALL·E 的 `1024x1792`、`1792x1024`、`512x512`），按模型目录取最接近的宽高比与分辨率档（1K、2K、4K 等）发送，不缩放、不裁切、不转码，返回的图片是模型这一档的实际尺寸；`1024x1024`、`1536x1024`、`1024x1536` 与 `auto` 与原先相同。不写 `response_format` 时每张图同时带 `b64_json` 与 `url`（data URI），写了 `b64_json` 或 `url` 时只给那一种；响应带 `usage`。`output_format`（`png`、`jpeg`、`webp`）不转码，响应的 `output_format` 写实际格式；`output_compression`、`background` 等其他 gpt-image 字段接受并忽略。
 
+Nano Banana 3 另外支持：
+
+- **尺寸**：`size` 最接近 1K 时按 1K 出图（原先没有写明分辨率，`1024x1024` 实际出 2K 图）；`size`、`quality` 都不写时照旧为官网默认的 2K。模型目录列出 8K 时，`8192x8192` 一类的 `size` 可以选到 8K。
+- **`quality`**：`low` 为 1K，`medium` 为 2K，`high`、`xhigh` 为 4K，`max` 为 8K（目录没有列出 8K 时为 4K）；写了时优先于 `size`。
+- **`background`**：`transparent`、`opaque`、`auto`。
+- **`output_format`**：`png`、`jpeg` 在本机转换，`output_compression` 为 JPEG 质量；不透明的图模型多半给 JPEG，转成 PNG 不会更清晰、文件更大。透明背景不能转 JPEG，8K 图不在本机转换，`webp`、`gif` 模型不支持，这几种按模型的格式返回，请求日志记一行。
+- **`output_format:"svg"`**：生成可编辑的分层 SVG，`data` 里先是 SVG、后是 PNG 预览；模型偶尔不给 SVG，这时只有预览，响应的 `output_format` 为 `png`。
+- 4K、8K 与 SVG 可能要几分钟，客户端超时建议 300 秒以上。
+
+Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Chat `image_config.image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。
+
 ### 视频生成 (Veo)
 
 ```bash

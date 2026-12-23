@@ -32,10 +32,11 @@ import (
 // Gemini 的背景、任务与输出格式只对合并目录判为 NB3 范围的模型解析与校验，写错时 400（文案不回显客户端的值）；其他模型不解析、不报错，写一行
 // 请求说明，发出的请求与没写时相同、响应按模型原样返回。Chat 的 image_config 按合并目录分三种：不是图片模型（含目录取不到、查不到）时不解析、
 // 整个丢掉，发出的请求与没写时相同（图片设置非 nil 会关掉自动工具、包裹、续写、额度用完改用与随机后缀，所以必须在这里丢掉）；不在 NB3 范围的
-// 图片模型只取宽高比与分辨率（类型不对的不取、auto 按没写），背景、任务与输出格式丢掉，不报错；NB3 范围全部校验，写错时 400。收下的值写进
+// 图片模型只取宽高比与分辨率（类型不对的不取、auto 按没写），背景、任务与输出格式丢掉，不报错；NB3 范围全部校验，写错时 400。
+// OpenAI Images 的 background、output_format 等共用这里的取值与 imageOutputDecision，映射见 openai_images.go。收下的值写进
 // Config.ImageConfig，发送前再按所选账户的目录与通道决定发不发（Build 不带背景与任务、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务与
-// Chat 的 image_size auto，见 aistudio.prepareImageConfigForAccount）。输出格式不发给上游，只在协议层决定本机转不转换（见 image_convert.go）：
-// 要求 webp（不引入新库）、透明背景要 JPEG、尺寸为 8K 时不转换，写一行说明，按模型原样返回。countTokens 不看这些字段（计数不看 generationConfig）
+// Chat 的 image_size auto、NB3 的 512 改为 1K，见 aistudio.prepareImageConfigForAccount）。输出格式不发给上游，只在协议层决定本机转不转换（见 image_convert.go）：
+// 要求 webp（不引入新库）或 gif、透明背景要 JPEG、尺寸为 8K 时不转换，写一行说明，按模型原样返回。countTokens 不看这些字段（计数不看 generationConfig）
 //
 // 另有 Gemini 用户消息里图片的参考图角色 contents[].parts[].imageMetadata.referenceType（或 image_metadata.reference_type）：BASE_IMAGE、MASK
 // （不分大小写，REFERENCE_TYPE_UNSPECIFIED 按没写），只对 NB3 范围在该图片后紧跟一段英文说明，写错时 400；生成与 countTokens 经同样的两个函数处理
@@ -91,12 +92,17 @@ func (item imageOutputRaw) written() bool {
 type outputImageFormat struct {
 	MIME        string
 	Compression *int
+	// KeepFullQuality 表示压缩质量为 100 时，已经是 JPEG 的图片原样返回、不重新压缩：100 是 OpenAI Images 的 output_compression 默认值，客户端把
+	// 默认值写出来时不该换来一张更大又重新压缩过的图。只有 OpenAI Images 入口设；Gemini 与 Chat 照旧按 100 重新压缩
+	KeepFullQuality bool
 }
 
 // 不在本机转换输出格式时写进请求日志的说明（docs/logging.md “API 请求”一节）
 const (
 	// imageOutputWebPNote：NB3 要求 webp（只用 Go 标准库，没有 webp 编码）
 	imageOutputWebPNote = "webp 不在本机转换（不引入新库），按模型原样返回"
+	// imageOutputGIFNote：NB3 要求 gif（只有 OpenAI Images 的 output_format 有这个取值，指动图）
+	imageOutputGIFNote = "gif 不在本机转换（模型只输出单张图片），按模型原样返回"
 	// imageOutputTransparentJPEGNote：NB3 要求透明背景又要 JPEG（JPEG 没有透明通道，与原项目 v0.4.1 相同）
 	imageOutputTransparentJPEGNote = "透明背景不转成 JPEG，按模型原样返回"
 	// imageOutputEightKNote：NB3 要求 8K（图片可能几十 MB，转换占内存过多）
@@ -182,7 +188,7 @@ func parseImageCompression(raw json.RawMessage, field string) (*int, error) {
 	return &value, nil
 }
 
-// imageOutputDecision 按 NB3 范围收下的输出格式与图片设置决定本机转不转换：没要求格式时为 nil；要求 webp、透明背景要 JPEG、尺寸为 8K 时
+// imageOutputDecision 按 NB3 范围收下的输出格式与图片设置决定本机转不转换：没要求格式时为 nil；要求 webp、gif、透明背景要 JPEG、尺寸为 8K 时
 // 不转换，写一行说明并返回 nil；其他返回要转换的格式
 func imageOutputDecision(request *aistudio.GenerateRequest, format outputImageFormat) *outputImageFormat {
 	if format.MIME == "" && format.Compression == nil {
@@ -195,6 +201,8 @@ func imageOutputDecision(request *aistudio.GenerateRequest, format outputImageFo
 	switch {
 	case format.MIME == "image/webp":
 		request.Notes = append(request.Notes, imageOutputWebPNote)
+	case format.MIME == imageMIMEGIF:
+		request.Notes = append(request.Notes, imageOutputGIFNote)
 	case format.MIME == "image/jpeg" && background == "transparent":
 		request.Notes = append(request.Notes, imageOutputTransparentJPEGNote)
 	case strings.EqualFold(size, "8K") || size == "IMAGE_SIZE_EIGHT_K":
@@ -383,21 +391,28 @@ func chatImageSize(size string) string {
 	return size
 }
 
-// chatImageOutputFormat 解析 Chat 的 output_format、output_compression（NB3 范围才调用）：output_format 取 png、jpeg、jpg、webp（不分大小写，
-// 去掉首尾空白），省略、null 与空串为没写；output_compression 同 Gemini 的压缩质量。写错返回英文参数错误（不回显客户端的值）
+// imageOutputFormatName 把 OpenAI 写法的输出格式 png、jpeg、jpg、webp（不分大小写，去掉首尾空白）换成 MIME 类型，空串为没写；其他写法 ok 为假
+func imageOutputFormatName(name string) (mimeType string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "":
+		return "", true
+	case "png":
+		return "image/png", true
+	case "jpeg", "jpg":
+		return "image/jpeg", true
+	case "webp":
+		return "image/webp", true
+	}
+	return "", false
+}
+
+// chatImageOutputFormat 解析 Chat 的 output_format、output_compression（NB3 范围才调用）：output_format 取 png、jpeg、jpg、webp（见
+// imageOutputFormatName），省略、null 与空串为没写；output_compression 同 Gemini 的压缩质量。写错返回英文参数错误（不回显客户端的值）
 func chatImageOutputFormat(fields chatImageConfig) (outputImageFormat, error) {
 	var format outputImageFormat
 	text, valid := chatImageText(fields.OutputFormat)
-	switch strings.ToLower(text) {
-	case "":
-	case "png":
-		format.MIME = "image/png"
-	case "jpeg", "jpg":
-		format.MIME = "image/jpeg"
-	case "webp":
-		format.MIME = "image/webp"
-	default:
-		valid = false
+	if valid {
+		format.MIME, valid = imageOutputFormatName(text)
 	}
 	if !valid {
 		return outputImageFormat{}, fmt.Errorf("%s.output_format must be png, jpeg or webp", chatImageConfigField)
@@ -517,7 +532,7 @@ func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.Gen
 // 解析不到时再按目录别名（capability_options.aliases，见 catalogAliasModel）查：NB3 若有不含原名的目录别名，客户端用别名请求时生成服务按
 // 别名换成正式 ID（aistudio.AccountPool.CanonicalModelIDIn）照常按 NB3 生成，这里也要认出来，背景与任务才生效、写错才报错。
 // 目录取不到或都查不到时 ok 为假（按“不在 NB3 范围”处理）。aliasCatalogFor 在 applyModelAlias 里刚调过，这里命中同一份快照。
-// 调用方只有 Gemini 原生与 OpenAI Chat 入口，NB3 带图片后缀的名称在这两个入口按 NB3 生成，这里同样认出（不像 media.go、anthropic.go 那样排除
+// 调用方只有 Gemini 原生与 OpenAI Chat 入口，NB3 带图片后缀的名称在这两个入口按 NB3 生成，这里同样认出（不像 openai_images.go、anthropic.go 那样排除
 // alias.imageSuffixed()），参考图角色、背景与任务才与生成一致
 func (s *server) requestCatalogModel(ctx context.Context, name string) (aistudio.Model, bool) {
 	models, err := s.aliasCatalogFor(ctx, name)

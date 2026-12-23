@@ -578,7 +578,7 @@ func TestImageSignatureConverted(t *testing.T) {
 	}
 }
 
-// TestImageSignatureImages OpenAI Images 接口输出的图片同样登记：客户端把它放进聊天历史接着改时还原签名，写一行 INFO；
+// TestImageSignatureImages OpenAI Images 接口（含在本机转换过格式的）输出的图片同样登记：客户端把它放进聊天历史接着改时还原签名，写一行 INFO；
 // 旧图片模型照旧没有签名、没有说明
 func TestImageSignatureImages(t *testing.T) {
 	picture := convertTestPNG(t, 8)
@@ -590,6 +590,7 @@ func TestImageSignatureImages(t *testing.T) {
 	service.models = imageOptionsModels()
 	for _, test := range []struct{ name, path, fields string }{
 		{"图片生成", "/v1/images/generations", ``},
+		{"图片生成，转换过格式", "/v1/images/generations", `,"output_format":"jpeg"`},
 	} {
 		for _, model := range []string{imageOptionsNB3, imageOptionsOld} {
 			handler := NewHandler(service, Config{APIKey: "sk-test"})
