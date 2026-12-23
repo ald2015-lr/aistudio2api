@@ -35,6 +35,9 @@ func officialPlainScenarios() []officialPlainScenario {
 	limit := func(value int64) func(*GenerateRequest) {
 		return func(request *GenerateRequest) { request.Config.MaxOutputTokens = &value }
 	}
+	total := func(value int64) func(*GenerateRequest) {
+		return func(request *GenerateRequest) { request.LongOutputDefaultTokens = value }
+	}
 	plain := func(request *GenerateRequest) { request.LongOutput = false }
 	full := func(request *GenerateRequest) { request.LongOutput, request.FullOutput = false, true }
 	segmented := func(request *GenerateRequest) {
@@ -42,18 +45,20 @@ func officialPlainScenarios() []officialPlainScenario {
 		limit(60000)(request)
 		request.MinOutputTokens = 60000
 	}
-	legacyLong := func(request *GenerateRequest) { request.LongOutput, request.AntiTruncation = true, legacyOptions() }
+	legacyLong := func(request *GenerateRequest) {
+		request.LongOutput, request.AntiTruncation, request.LongOutputDefaultTokens = true, legacyOptions(), 60000
+	}
 	return []officialPlainScenario{
 		{name: "官网续写三轮", streams: []string{
 			longStream(`[[[[[`+longPart("第一段", false)+`],"model"],null,null,null,null,null,null,null,"tok-early"]]]`, longFinishFrame(22, "tok-1", 100, 32000, 32100)),
 			longStream(longTextFrame("第二段", false), longFinishFrame(2, "tok-2", 100, 32768, 32868)),
 			longStream(longTextFrame("第三段", false), longFinishFrame(1, "", 100, 100, 200)),
 		}},
-		{name: "官网续写到客户端总上限", request: limit(40000), streams: []string{
+		{name: "官网续写到客户端总上限", request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
 			longStream(longTextFrame("后", false), longFinishFrame(2, "tok-2", 10, 7232, 7242)),
 		}},
-		{name: "官网续写累计输出已达总上限", request: limit(40000), streams: []string{
+		{name: "官网续写累计输出已达总上限", request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(22, "tok-1", 10, 32768, 40778, 8000)),
 		}},
 		{name: "官网续写 22 没有续写 token", streams: []string{longStream(longTextFrame("只有一轮", false), longFinishFrame(22, "", 10, 5, 15))}},
@@ -78,7 +83,7 @@ func officialPlainScenarios() []officialPlainScenario {
 			longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 100, 32768, 32868)),
 			`[[` + longTextFrame("第二段半截", false) + `,`,
 		}},
-		{name: "官网续写模型总上限不超过一轮", request: limit(20000), streams: []string{longStream(longTextFrame("短", false), longFinishFrame(1, "", 10, 5, 15))}},
+		{name: "官网续写模型总上限不超过一轮", request: total(20000), streams: []string{longStream(longTextFrame("短", false), longFinishFrame(1, "", 10, 5, 15))}},
 	}
 }
 

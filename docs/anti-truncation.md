@@ -146,7 +146,7 @@
 | 4 | 非流式救不回怎么结束 | A：默认返回已写内容、标“没写完”；留开关可改回“返回错误”。（new-api 开了失败重试，5–7 个渠道，重试 10 次） | 开关 `ANTI_TRUNCATION_NONSTREAM_FAILURE`（`partial` 默认 / `error`）管：全部 `full-` 请求（客户端要求流式也管，因为 `full-` 是一次性交付）与 `long-` 的非流式请求；`long-` 的流式请求固定按第 3 条。选 `error` 时 new-api 会换渠道重来，但已写内容丢掉；默认 `partial` 时 new-api 不重试。策略提示帧嫌疑、`MALFORMED_RESPONSE` 第二次出现不受这个开关影响，始终交出已写内容；上游拦截续写救不回时与其他原因一样受这个开关影响（3.16，与代码相同）。`full-` 扣住期间还没得到可见正文时的失败照现状处理（重新生成、换号、HTTP 错误），救援中的 429/401 换号接着写（第 7 步起），这两种也不经这个开关（3.7.1）。第 8 步之前固定 `partial` |
 | 5 | 带函数声明的请求 | B：也自动接着写 | 正文写到一半断了照样续写，续写轮里出现的函数调用照常交出；**本轮出现函数调用后不再续写**（调用交出后这一回合该由客户端去执行工具）。`tool_choice` 为“必须调用”或指定函数时，由现有的工具约束在交出前处理，不涉及交出后续写。`full-` 带函数声明时不包裹（1.2 第 2 条） |
 | 6 | 带 Google 自带工具（联网搜索、读网页、代码执行、`-online`） | B：也接着写 | 去掉续写对内置工具的限制，合并多轮的搜索来源并改写编号，救援轮保留原工具（3.10）。以 `TOO_MANY_TOOL_CALLS` 结束的第一期是否续写待确认（1.2 第 5 条）；不续写时也标“没写完”（判定表第 16a 行）。`full-` 带内置工具时不包裹（1.2 第 2 条） |
-| 7 | 写到长度上限要不要接着写 | B：自动接着写（在 `long-`、`full-` 范围内） | `long-` 照现有规则。`full-` 采用与 `long-` 相同的长度规则：总上限 = 客户端给的最大输出（先套 `MIN_OUTPUT_TOKENS` 下限），没给时按 `LONG_OUTPUT_MAX_TOKENS`（默认 262144）；某一轮写到单轮上限、总上限还没到就接着写（延长轮，不占 5 轮）；写满总上限本身时如实返回 `length`，这是客户端或运营者给的总预算。普通请求不续写 |
+| 7 | 写到长度上限要不要接着写 | B：自动接着写（在 `long-`、`full-` 范围内） | `long-` 与 `full-` 用同一套长度规则：某一轮写到单轮上限、总上限还没到就接着写（延长轮，不占 5 轮）；写满总上限本身时如实返回 `length`。**12-23 改**（所有者：“抗截断请求的输出最高为65536，为单次API请求的最高输出，而不是无止境的104万”）：总上限对所有模型固定取 `LONG_OUTPUT_MAX_TOKENS`（默认由 262144 改为 65536），客户端给的最大输出不论大小都不改变它，也不让单轮发给上游的上限变小；能力码 91 的模型不再按官网续写总量（约 104 万）；白耗的输出不计入总上限，正文不会因此提前停下（3.4“每个请求的总上限”）。原先总上限 = 客户端给的最大输出（先套 `MIN_OUTPUT_TOKENS` 下限），没给时才取 `LONG_OUTPUT_MAX_TOKENS`。普通请求不续写（能力码 91 的模型照官网分段，最多 65536，见 3.3） |
 | 8 | 思考耗尽降思考重发，对外用量可能超过客户端上限 | A：接受，用量如实合并；经过 new-api 时按这个用量计费 | 第一轮的思考加第二轮的输出合并报出（3.4 第 3 行） |
 | 9 | 504、页面卡住要不要在同一账号接着写 | A：超时不接着写，交出已写内容、标“没写完”；页面卡住最多接着写 1 次。**12-18 改**：所有者要求“模型输出了就最大程度完整输出”，504 改为接着写 1 次 | 浏览器无回应时这个 Worker 已被标为不可用，接着写要等它重建（通常几十秒）。504：交出后续写 1 轮，这一轮输出上限减半（不低于 4096 token），写到减半的上限照样延长；再次 504 体面结束（3.4 第 12 行） |
 | 10 | 被救的请求最长持续多久 | A：和普通请求一样，从开始算最长 1 小时，救援不往后延（`long-` 照现有规则）；到点交出已写内容 | `full-` 的救援轮不重算总时长；`long-` 每轮重算、绝对上限 6 倍；两个前缀叠加时按 `long-`。第 2 步起第一轮到期也能交出已写内容 |
@@ -175,7 +175,7 @@
 结尾核对（第 25 条）的 9 个待拍板项所有者已按推荐拍板，不再列在下面：`ANTI_TRUNCATION_TAIL_CHECK` 默认 `fence,tag`（“保持默认关闭”指的是 `ANTI_TRUNCATION_BLOCK_SWITCH`）；改 3.5.2（例外 3）；每请求最多 2 轮核对；P2 的收口检查与失败退回；标签的成对证据与裸 `~~~` 不触发；账本加 `tail_kind` 列；官网续写计划上的结尾核对与 open 子类试点、统一三套栅栏规则这一批不做；HTML 容器不算。
 
 1. **模型名同时带两个前缀（例如 `long-full-<模型>`）怎么办？** 推荐：**接受，谁在前都行**；按 `full-` 的方式交付（写完才一次性给出），最长时长按 `long-` 算（最长 6 小时）。这种写法不放进模型列表，免得列表翻倍。备选：当作“模型不存在”报错。
-2. **下面几种情形不加工具包裹或不加结束标记，可以吗？** ①② `full-` 请求带了客户端函数或 Google 内置工具（含 `-online`）时不包裹，改用结束标记 `[[END]]` + 核对。③ **自带官方续写的模型（如 gemini-4-argon）写长文时，`long-` 和 `full-` 第一期都既不包裹、也不加 `[[END]]`**：这和你第 12 条“加 long-/full- 就打开结束标记”不同。`LONG_OUTPUT_MAX_TOKENS` 默认 262144，大于 32768，几乎所有 `long-gemini-4-argon` 请求都属于这种情形。这类请求只靠第一层（断了、停早了接着写）和第 6 步的断点续写，“看似写完其实没写完”第一期发现不了。推荐：**可以**。理由：①客户端工具和 `final` 在同一轮里互相冲突，编码助手类客户端也最怕行为变化；②官方文档只说组合功能是预览、没提“必须调用”，指定函数可能挡住内置工具，搜索来源的位置也会对不上；③官网续写由上游把同一次生成分成多段，结束标记该出现在哪一段、一个函数调用跨分段边界会怎样都没有任何证据。实测（第 6 节）之后再看能不能放开。
+2. **下面几种情形不加工具包裹或不加结束标记，可以吗？** ①② `full-` 请求带了客户端函数或 Google 内置工具（含 `-online`）时不包裹，改用结束标记 `[[END]]` + 核对。③ **自带官方续写的模型（如 gemini-4-argon）写长文时，`long-` 和 `full-` 第一期都既不包裹、也不加 `[[END]]`**：这和你第 12 条“加 long-/full- 就打开结束标记”不同。`LONG_OUTPUT_MAX_TOKENS` 默认 65536（12-23 前为 262144），大于 32768，几乎所有 `long-gemini-4-argon` 请求都属于这种情形。这类请求只靠第一层（断了、停早了接着写）和第 6 步的断点续写，“看似写完其实没写完”第一期发现不了。推荐：**可以**。理由：①客户端工具和 `final` 在同一轮里互相冲突，编码助手类客户端也最怕行为变化；②官方文档只说组合功能是预览、没提“必须调用”，指定函数可能挡住内置工具，搜索来源的位置也会对不上；③官网续写由上游把同一次生成分成多段，结束标记该出现在哪一段、一个函数调用跨分段边界会怎样都没有任何证据。实测（第 6 节）之后再看能不能放开。
 3. **救援时换号，每个请求最多换几次？** 推荐：**最多 2 次**；2 次用完仍是 429/401，或者没有可换的已启动账号，就交出已写内容、标“没写完”。只换已经启动的 Worker（不在回答中途等浏览器冷启动）。指定账号、带已上传文件、借自补充池的请求不能换号，照旧交出已写内容。备选：只换 1 次（更省额度）；或不设次数、只受 5 轮上限约束。
 4. **用 Interactions 接口格式（少数客户端才用）发来的 `full-` 流式请求怎么办？** 这种格式在等待期间发的“保活信号”会被 new-api 丢掉，等整篇写完的这段时间里 new-api 后面的连接一直没有数据，容易在 60～100 秒后被 nginx 或 Cloudflare 掐断。推荐：**这类请求改为边写边发**（效果等于 `long-`，抗截断照常），日志写一行说明。备选：照样等写完再一次性给出，由运营者自己调大超时。其他四种格式不受影响。
 5. **带联网搜索等内置工具的请求以 `TOO_MANY_TOOL_CALLS`（上游的工具循环次数用完、还没给出最终答案）结束时，要不要接着写？** 它不是拦截理由。推荐：**第一期不接着写，但按“没写完”结束**（附原因 `too_many_tool_calls`），不显示正常结束（判定表第 16a 行），并计数（账本 `recovery` 记为 `partial:too_many_tool_calls`，7.1 的诊断命令单列一类），看频率再定。备选：接着写 1 轮，并在系统指令末尾说明“不要再调工具，用已有结果把回答写完”。你在第 6 条选了带内置工具也接着写，备选（接着写 1 轮）更贴近那条选择。
@@ -373,7 +373,7 @@ v2 的规则：
 
 | 配置 | 取值 | 默认 | 说明 |
 |---|---|---|---|
-| `ANTI_TRUNCATION_ENABLED` | true / false | true | `long-`、`full-` 抗截断的总开关。`false`：`long-` 回到现在的行为（只在写到单轮上限时续写），`full-` 去掉前缀按普通请求处理并写一行说明。普通请求不受影响 |
+| `ANTI_TRUNCATION_ENABLED` | true / false | true | `long-`、`full-` 抗截断的总开关。`false`：`long-` 回到现在的行为（只在写到单轮上限时续写；总上限同样固定取 `LONG_OUTPUT_MAX_TOKENS`，12-23 改），`full-` 去掉前缀按普通请求处理并写一行说明。普通请求不受影响 |
 | `ANTI_TRUNCATION_MAX_ROUNDS` | 0–8 | 5 | 每个请求最多的救援轮数（第 15 条）。延长轮不算；写出 1KB 以上新正文的救援轮不占名额，合计每请求最多 16 轮。`0`：不发救援轮，但仍做交出前的“空回复”“只有思考”重新生成、救不回时保留内容并标“没写完”、完成帧后误报按完成 |
 | `ANTI_TRUNCATION_NONSTREAM_FAILURE` | `partial` / `error` | `partial` | 救不回时：`partial` 交出已写内容、标”没写完”；`error` 丢掉已写内容、返回错误（响应头还没发出时为 HTTP 502，new-api 会换渠道重试；本服务内不换号重来，3.7.4）。管全部 `full-` 请求与 `long-` 的非流式请求；`long-` 的流式请求固定 `partial`（第 3、4 条）。策略提示帧嫌疑、`MALFORMED_RESPONSE` 第二次出现不受这个开关影响，始终交出已写内容（3.16） |
 | `ANTI_TRUNCATION_BLOCK_RETRIES` | 0–3 | 3 | 已输出后被上游内容拦截（safety、recitation、blocklist、prohibited_content、spii）时，同一断点在原样续写之后最多再换几种写法：1 用自己的话、一般读者可读；2 再加“只写概要”；3 再加“略过这一段”（3.14.6）。阶梯期间被拦那一轮还没交出的半句丢掉，从上一个完整句子接着写（3.9.1）。写出 1KB 以上新正文算新断点。每一轮仍占 `ANTI_TRUNCATION_MAX_ROUNDS`。还没输出就被内容拦截时，思考能降低就降低思考重新生成 1 次（3.14.6 的第 0 轮）。`0`：按原规则，同一拦截原因连续 2 次就停，不换写法、不回退，交出前也不重新生成，与加入阶梯之前逐字节相同 |
@@ -385,7 +385,7 @@ v2 的规则：
 - `ANTI_TRUNCATION_BLOCK_RETRIES` 写法无效或超出 0 到 3 时按默认值启动并记入无效项（`ANTI_TRUNCATION_BLOCK_RETRIES 必须是 0 到 3 的整数（0 表示按原规则：同一拦截原因连续 2 次就停）`），管理页保存时拒绝；热更新沿用每请求快照（`antiTruncationSettings → options()`：0 为 `BlockLegacy`，1–3 为 `BlockRetries`），进行中的请求用开始时那一份。设置更新日志的这一项接在 `FULL_OUTPUT_WRAP` 之后（后加的项接在末尾）。
 - `ANTI_TRUNCATION_BLOCK_SWITCH` 只认 true/false，写错时按默认值启动并记入无效项（`ANTI_TRUNCATION_BLOCK_SWITCH 必须是 true 或 false`）；热更新同样走每请求快照（`options()` 的 `BlockSwitch`），设置更新日志的这一项接在 `ANTI_TRUNCATION_BLOCK_RETRIES` 之后。
 - `ANTI_TRUNCATION_TAIL_CHECK` 不分大小写，各项去空白、去重、顺序不限，空项跳过，按 `fence,tag` 的顺序保存规范写法（`off`、`fence`、`tag`、`fence,tag`）；`off` 与类别同时出现、不认识的名称（open 的子类这一批不认）、只有逗号时按默认值启动并记入无效项（`ANTI_TRUNCATION_TAIL_CHECK 必须是 off，或 fence、tag 中的一个或两个（逗号分隔）`），管理页保存时拒绝。配置包只存规范写法、用自己的小名单校验，不依赖 internal/replytail；生成服务按 `replytail.ParseClasses` 转成位集，经每请求快照填进 `AntiTruncationOptions.TailCheckOff`、`TailChecks`（类别零值按默认 `fence,tag`）。设置更新日志的这一项接在 `ANTI_TRUNCATION_BLOCK_SWITCH` 之后。
-- `LONG_OUTPUT_ENABLED`、`LONG_OUTPUT_MAX_TOKENS` 照旧：前者决定认不认 `long-`；后者是 `long-`、`full-` 在客户端没给最大输出时的默认总上限。
+- `LONG_OUTPUT_ENABLED` 照旧，决定认不认 `long-`；`LONG_OUTPUT_MAX_TOKENS` 为 `long-`、`full-` 的总上限（12-23 改：对所有模型固定按它、不随客户端给的最大输出变，默认 65536；`0` 不延长。原先只是客户端没给最大输出时的默认总上限）。
 - 第 1 节第 12 条说先看数据再决定要不要把结束标记全局打开，所以本期不加“全局标记模式”。
 - 要同步的地方（第 8 步）：internal/config（加载、校验、默认值、`.env` 往返），app/hot_config.go（热更新，仿 :338 的 `setLongOutput`），app/admin.go（`UpdateRuntimeConfig` :1474，仿 :1567-1569；`runtimeConfigDTO` :2348，仿 :2395），app/lifecycle.go（`sameDataConfig` :867，仿 :997-1003、:1065），api/admin.go 的 `RuntimeConfig`（:802，指针字段，旧版页面不带字段时沿用现值，仿 :869-872），app/runtime.go（启动时应用，:193 旁），管理页（SettingsPanel.vue、web/src/types.ts、web/src/i18n.ts），README.md、README_en.md、.env.example，集群关闭金样（app/cluster_off_golden_test.go:58 的 `clusterOffConfigKeys` 与 internal/app/testdata）。除 api/admin.go 与 SettingsPanel.vue 外都在会话 A 的避让清单里（4.3）。
 
@@ -440,14 +440,14 @@ v2 的规则：
 | 1 | 完成帧 `stop` | 有 S 或 T；并且满足其一：这个请求不加标记（3.5.1 的跳过情形）、标记在结尾、本轮以函数调用结尾、本请求已核对过（核对后仍缺标记按 `stop` 结束并记一行）。包裹时以 3.6.5 为准（结尾未闭合时先按第 1a 行） | 结束（`stop`） | — |
 | 1a | 完成帧 `stop` 且标记在结尾（含 3.5.2 例外 3），或包裹 W2 的 `stop` | 结尾的代码块或有成对证据的自定义标签没闭合（3.5.5 的检测口径），本请求还没发过结尾核对，`ANTI_TRUNCATION_TAIL_CHECK` 开着这一类，3.5.5 的其余条件 | **结尾核对轮**（3.5.5，提示见 3.8.7），占救援轮数；不经下面的护栏，只看救援轮数、剩余额度与 64 轮，发不出就照 `stop` 结束 | `tail_fence` / `tail_tag` |
 | 2 | 完成帧 `stop` | 加了标记，S>0，缺标记，没有 T，本请求还没核对过 | **标记核对轮**（3.5.3），占救援轮数；结尾结构没闭合时改发结尾核对（3.5.5，提示见 3.8.7），标志 `tail_merged` | `marker`（合并时为 `tail_fence` / `tail_tag`） |
-| 3 | `max_tokens` / `stop` / `other` / `unspecified` | S=0，没有 T，R>0，D=是（思考已交出） | **思考耗尽重发**（在续写循环里）：不带模型轮、不加提示，思考降到最低；每请求 1 次，占救援轮数；不受剩余额度护栏限制 | `thought_only` |
+| 3 | `max_tokens` / `stop` / `other` / `unspecified` | S=0，没有 T，R>0，D=是（思考已交出） | **思考耗尽重发**（在续写循环里）：不带模型轮、不加提示，思考降到最低；每请求 1 次，占救援轮数；第一轮作废、不占总上限 | `thought_only` |
 | 4 | 同上 | S=0，没有 T，R>0，D=否 | 交给 Generate 的重新生成，新原因“只有思考”，思考降到最低（请求已改变，不要求随机后缀）；首事件计时按重新生成的规则重新起算；共用每请求 2 次 | （重新生成） |
 | 5 | `stop` / `other` / `unspecified` | S=0，没有 T，R=0，D=否 | 交给 Generate 同号重新生成，新原因“空回复”；与现有规则一样需要随机后缀，没有时不重新生成，按上游结果结束并写一行说明；共用 2 次 | （重新生成） |
 | 6 | `malformed_*` / `unexpected_tool_call` | D=否 | 现有：换后缀同号重新生成。工具类原因（`malformed_function_call`、`unexpected_tool_call`）第 1 次重新生成同时加工具说明（3.14.1；输入已变，不要求随机后缀），仍是工具类原因就不发第 2 次 | （重新生成） |
 | 7 | `other` / `unspecified` / `malformed_function_call` / `unexpected_tool_call` | S>0，没有 T，本请求还没因同一类原因做过异常结束续写（工具类与 `other`/`unspecified` 各 1 轮，分开计数，与 3.14.2 一致） | **异常结束续写**（每类每请求最多 1 轮）。工具类原因加工具说明。包裹的 `full-` 由包裹引起的工具类中断另有例外：续写 1 轮，再出现就降级为不包裹、再续写 1 轮，之后同因再现就停（共 2 轮，都占 5 轮，3.6.8）。S=0、D=是（只交出了思考）时工具类原因不发救援轮，按 3.16 体面结束（`length` 加 `provider_finish_reason`=原结束原因） | `other` / `unspecified` / `malformed` |
 | 7a | `malformed_response` | D=是 | **续写 1 轮**（每请求最多 1 轮，只数交出后的救援轮），续写轮不加任何说明、不做任何改写。本请求交出前已因它重新生成过（现有规则，最多 2 次，不占这 1 轮）的，交出后再出现视为“再次出现”，不续写。救援轮再次以它结束：交出已写内容、标“没写完”，`provider_finish_reason=malformed_response`，不再续写、不重来、不换号，不受非流式失败开关影响（3.16） | `malformed_response` |
 | 8 | `max_tokens` / 22 | 写到单轮上限，请求总上限还没到 | **延长轮**（`long-` 现有的模拟续写或官网续写；`full-` 同样）。不占救援轮数，全部轮数上限 64（continuation.go:54）。本轮有策略提示帧嫌疑时按第 21 行结束，不发延长轮 | `extend` |
-| 9 | `max_tokens` | 写满请求总上限 | 如实 `length`（这是客户端或运营者给的总预算） | — |
+| 9 | `max_tokens` | 写满请求总上限（剩余额度不足 256 token 也算） | 如实 `length`（总上限为 `LONG_OUTPUT_MAX_TOKENS`，是运营者给的总预算） | — |
 | 10 | 流中断：没有完成帧、JSON 中途 EOF、非 EOF 读流错误、流尾 5xx（504 见第 12 行） | D=是，没有 T | **断点续写**。S=0（只交出了思考）时按原思考配置重发 1 次（断流不是预算问题，不降思考） | `interrupted` |
 | 11 | 浏览器无回应（带 DeadlineExceeded、请求本身未到期的 ProtocolEvidenceError） | D=是，没有 T | 断点续写，**每请求最多 1 轮**；再次无回应时体面结束。这个 Worker 已被标为不可用（camoufoxnative/protected.go:499-500），救援轮在同一租约内发送前要等浏览器重建（通常几十秒；出口冷启动暂停时按发送失败体面结束），实现前先用测试确认走哪条路 | `stall` |
 | 12 | 流尾 504（DEADLINE_EXCEEDED） | D=是 | **断点续写，每请求最多 1 轮**（12-18 改，原为体面结束）：这一轮的输出上限减半（min(单轮上限, 剩余额度) 的一半，不低于 4096 token），生成短一些、在上游期限内写完；写到减半的上限而总上限还没到时照样延长（只救援、不延长的计划也是）。再次 504 体面结束。写到单轮上限（`max_tokens`）而还要延长时之后的流尾 504 同样续写这 1 轮；其他完成帧之后的流尾 504、交出前（D=否）的 504 照旧（不在刚超时的账号上续写或重新生成） | `timeout`（例：`recovered:timeout`、`partial:timeout,timeout;same_cause`） |
@@ -480,19 +480,30 @@ v2 的规则：
 - 同因重复：按 3.14.2 的表（异常结束续写的工具类与 `other`/`unspecified` 各 1 轮，`MALFORMED_RESPONSE` 每请求 1 轮；工具类原因加了说明后再现就停；同一类断流连续 2 次、第 2 次那一轮没有明显进展（新增正文不到 1024 字节）就停，有明显进展不算连续；`other`/`unspecified` 同样：再次出现时这一轮有明显进展就再续写；流尾 504 每请求 1 轮；非内容类拦截原因、第 17 行与 `ANTI_TRUNCATION_BLOCK_RETRIES=0` 时同一上游拦截原因连续 2 次就停（不看进展），内容类按 3.14.6；包裹的 `full-` 先降级再续写 1 轮，3.6.8）。
 - 同一位置反复断：任何原因，救援轮新增正文不到 64 字节又以同一原因结束，立即停（包裹降级的那一次与内容类拦截的阶梯轮除外，见上面“无进展”一条）。
 - 从头重写：3.9 规则 4。
-- 剩余输出额度不足 256 token（本请求总上限减去已输出；12-18 前为 1024）。思考耗尽重发（第 3 行）不受这一条限制。
+- 剩余输出额度不足 256 token（本请求总上限减去已计入的输出，见下文“每个请求的总上限”；12-18 前为 1024）。还没有正文、从头写的救援轮（思考耗尽重发、只交出了思考就断流等）之前各轮作废，可用的是整个总上限。
 - 剩余总时长不到一个首事件后空闲期限（3.13）。
 - 换号次数达到 2 次（3.12）。
 - 过载：本轮以模型过载结束（`aistudio.ModelOverloadFailure`：流尾码 14 或 503 high demand），且挂了过载策略、`AllowSameAccountResend()` 为假（收紧、刹车或试探中）：不发救援轮，体面结束。其他原因的中断不看这个策略，与现有重新生成的用法相同（generate.go:977-979）。这个函数在响应头已提前写出（`StreamStartHold.Committed`）或排查、指定账号时恒为真（overload_run.go:310-316），过载功能关闭时策略不挂（runtime.go:6547-6551）。过载不触发换号。
 - v1 的“非流式请求已超过 100 秒就不再救援”删除（第 11 条）。
 - 结尾核对（第 1a 行）不经上面这些护栏：只看救援轮数、剩余输出额度（256）与 64 轮，发不出就照 `stop` 结束；结尾核对轮新正文不到 1KB 就失败时按核对前的 `stop` 结束（3.5.5 的失败退回）。与标记核对、包裹 W7 合并的那一轮照常经这些护栏。
 
-**每个请求的总上限**（正文与思考都计入；continuation.go:551）：
+**每个请求的总上限**（正文与思考都计入；continuation.go 的 `longOutputTotal`、`decodeRounds` 的 `spent`）。**12-23 按所有者第 7 条改写**：
 
-- `long-` 与 `full-` 相同（第 7 条）：客户端给的最大输出先套 `MIN_OUTPUT_TOKENS` 下限（不超过模型单轮上限，aistudio/generate.go:1232 的 `applyOutputFloor`），作为总上限；客户端没给时取 `LONG_OUTPUT_MAX_TOKENS`。官网续写计划照现有规则（continuation.go:220-229）。
-- 总上限不超过单轮上限时，现在 `newLongOutputPlan` 不建计划（continuation.go:242-244）；v2 照样建一个“只救援、不延长”的计划，让抗截断照常工作。
-- 救援轮的上限为 min(单轮上限, 总上限 − 已输出)。
-- 思考耗尽重发的例外：这一轮的输出上限等于第一轮实际发送的上限；重发后总上限改为“已输出 + 第一轮上限”，相当于作废第一轮的配额。合并后的对外用量可能超过客户端的 `max_tokens`（第 8 条）。
+- `long-` 与 `full-` 相同，抗截断开着与关闭（legacy_long.go）也相同：总上限固定取 `LONG_OUTPUT_MAX_TOKENS`（默认 65536，即官网单次请求最多的输出），客户端给的最大输出不论大小都不改变它，`MIN_OUTPUT_TOKENS` 对这类请求不起作用。能力码 91 的模型同样受它约束：超过 32768 时照官网分段，不超过官网对这个模型的续写总量（`inputTokenLimit`）。
+- 单轮发给上游的上限为 min(单轮上限, 总上限)，同样不看客户端的值（原先客户端给 1000 就只发 1000）。结构化输出只写这一轮（能力码 91 的模型除外：照官网分段写到总上限，见上一条）；建不出计划、按普通请求处理的（Interaction、图片、语音、转写、非文本输出、目录没有单轮上限，以及抗截断关闭的 `long-` 经 Build 发送的）照普通请求用客户端的值。
+- `LONG_OUTPUT_MAX_TOKENS=0` 为不延长：总上限为模型的单轮上限，能力码 91 的模型也不分段，写到单轮上限就结束，被掐断时照样救援。
+- 总上限不超过单轮上限时建“只救援、不延长”的计划（抗截断之前不建计划），让抗截断照常工作；默认值下单轮 65536 的模型就是这种计划。
+- 延长轮与救援轮的上限为 min(单轮上限, 总上限 − 已计入的输出)。剩余额度不足 256 token（`rescueMinBudget`，与救援轮、结尾核对的护栏相同）就算写满总上限，不再延长，如实 `length`：上游报告的用量可能比单轮上限少几个 token，为这几个 token 再发一轮要把已写的几万 token 全部发回去，它遇到 429 时写满的回复还会被标成没写完。官网续写同样：最后一段（累计上限就是总上限）以 22 加续写 token 结束、只差几个 token 时不再发一段；这一段没写满（还差 256 以上）时照样接着写。抗截断关闭的 `long-` 相同；不带前缀按官网分段的请求照客户端给的值分段，只在最后一段这样算（给 33000 时照样发第二段）。
+- **白耗的输出不计入总上限**（默认值降到 65536 之后，照原来的口径全部计入会让正文提前停下：例如只有思考的第一轮用掉 40000 后断流，重发的一轮只剩 25536；思考用掉 65400 时剩余额度不足 256，直接交出空回复）。按轮计：
+  - 还没有正文就从头写的（思考耗尽重发、只交出了思考就断流、只交出了思考就换号，包裹的那段整段丢失后重写）：之前各轮全部作废，重写的一轮从整个总上限算起，它自己的思考照计。原先思考耗尽重发把总上限改成“已输出 + 第一轮上限”，单轮 8192 的模型之后只能再写 8192；现在总上限全程不变。
+  - 接着已有正文写的救援轮（断点续写、异常结束续写、拦截救援阶梯、标记核对、结尾核对、包裹续写等）：思考不交给客户端、不计；什么都没交出的整轮不计；交出的正文照计。
+  - 包裹的轮：写到上限或断流时丢掉的半截调用、重发的段等客户端没有收到的部分，达到 256 token 且不低于这一轮正文（交出的加丢掉的）的八分之一时，按真正交出的部分（本地分词）计。其中写到上限的轮（之后发延长轮，不占救援轮数）丢掉的部分，一个请求合计最多一个总上限不计入，超出的照计；还没有正文就从头写时这个合计重新算起，换号接着写时照带。
+  - 其余照官网单次请求的算法全部计入：第一轮、官网续写各段与延长轮的思考与正文。不包裹的救援轮在接缝去掉的重叠、退回的残句（3.9.1）每轮不超过 1KB，也照计。
+  - 救援轮或包裹轮写到上限，而剩余额度因为有白耗的部分仍不少于 256：没有写满总上限，照样发延长轮补足（`LONG_OUTPUT_MAX_TOKENS=0` 时除外）。
+  - 交出前的重新生成各从头算，被放弃的那次不占总上限；抗截断关闭的 `long-` 没有救援轮，第二轮起失败就结束，不存在白耗。
+  - 多花的用量有界：救援轮最多 5 轮（退还名额的合计 16 轮）、没有新正文的救援轮之后就停；延长轮不占救援轮数，它的界是上面的“合计最多一个总上限”与整段丢失后只放行连续 1 次延长：包裹写到上限的各轮输出合计不超过总上限的 2 倍，另加从头写之前作废的一轮（模型每轮只写完一小段、接着写一个装不下的调用时，单轮 65536 的模型发 2 轮、8192 的约 16 轮就按 `length` 结束；只丢掉一半以内时正文照样写到总上限）。全部轮数 64。
+- 思考耗尽重发的输出上限等于第一轮实际发送的上限（官网续写中断之后仍为 32768），写到它而总上限还没到时照样延长。
+- 对外用量照实合并，含白耗的部分，可能超过总上限（第 8 条）；每轮进度写明多少不计入（3.17 第 3 条）。
 
 **轮末报告**：`long-` 照现在每轮报告；只带 `full-` 的请求只在决定发下一轮或已经是第 2 轮起时报告“这一轮结束”，没有截断的请求时间线里不会多一行。
 
@@ -583,7 +594,7 @@ Completion marker: when your entire reply is finished, end it with [[END]] on it
 - **P2（写完之后，3.4 第 1a 行）**：判定为照上游结束，本轮完成帧为 `stop`（读得出、没有错误；之后流尾报不可续写的错误时不核对），标记在结尾（含例外 3 删掉的）或包裹 W2（最后一个有效 `final` 为 `more=false`），结构没闭合时另发一轮。挂在护栏、拦截换号与尾部扣住的去留之后，**不经 3.4 的护栏**（会把写完了的回复改成 `partial`），只看三条：救援轮数没用完、剩余输出额度不少于 256、不到 64 轮；还要本轮没有函数调用与媒体、没有策略提示帧嫌疑、有可见正文、已交出或不是第一轮、不是官网续写计划、不是结构化输出、不是必须调用、本请求没出现过 `MALFORMED_RESPONSE`。发不出就照原来的 `stop` 结束，写一行 `抗截断 | 结尾未闭合，不核对：<原因>`（每请求最多一行；结构闭合、配置关掉或救援轮数配成 0 时不写，本请求已发过结尾核对时也不写）。“核对后仍缺标记”“包裹核对后仍未表态”不算写完了的信号。
 - **收口检查与失败退回**（只用于 P2 轮）：见下。
 
-**次数与预算**：每请求 1 次（同因护栏 `sameCauseShape`，换号与改用其他模型共用），发出时同时记一次核对（`sameCauseCheck`：之后不再发标记核对或包裹核对），所以一个请求最多 2 轮核对（先一轮标记核对或包裹核对、当时结构闭合，再一轮 P2；缺标记而结构没闭合的常见情形已合成 1 轮）。占 `ANTI_TRUNCATION_MAX_ROUNDS` 与硬上限 16，写出 ≥1KB 新正文的照常退还。思考降到最低，输出上限 `min(单轮上限, 总上限 − 已输出)`；P2 不加工具说明，P1 照标记核对的规则。拦截救援阶梯每个断点最多用 4 轮，默认 5 轮时可能发不出，P2 照 `stop` 结束。
+**次数与预算**：每请求 1 次（同因护栏 `sameCauseShape`，换号与改用其他模型共用），发出时同时记一次核对（`sameCauseCheck`：之后不再发标记核对或包裹核对），所以一个请求最多 2 轮核对（先一轮标记核对或包裹核对、当时结构闭合，再一轮 P2；缺标记而结构没闭合的常见情形已合成 1 轮）。占 `ANTI_TRUNCATION_MAX_ROUNDS` 与硬上限 16，写出 ≥1KB 新正文的照常退还。思考降到最低，输出上限 `min(单轮上限, 总上限 − 已计入的输出)`；P2 不加工具说明，P1 照标记核对的规则。拦截救援阶梯每个断点最多用 4 轮，默认 5 轮时可能发不出，P2 照 `stop` 结束。
 
 **构造**：不包裹时一律补用户消息（原生预填充名单内的模型也补），提示原文与槽位见 3.8.7；包裹仍在时回执续接，最新一批最后一条回执带 3.8.7 的指令（P2 以 `wrapTailLeadDelivered` 开头）。上一段停在写到一半的标签头里时，包裹核对轮的第一段直接接上，不补段间分隔（补 `\n\n` 会把标签头拆开）；停在没闭合的代码块里（新口径）时，第一段前面要补分隔就只补一个 `\n`。核对轮（P1、P2）的接缝按发出时的结尾形态（新口径）认代码块：第一行按新口径的规则闭合它（引用里的要带同样层数的 `>`，缩进不限），而上文停在行中、最后一行接上它还凑不成闭合栅栏时补 `\n`（3.9 规则 6）；按新口径在代码块里时不补空格（规则 5）。停在写到一半的标签头里时规则 5 也不补空格：核对提示请模型“从停下的地方接着写”，接着写的字母是同一个标签名、属性名或属性值，补空格会把标签头拆坏、收口检查还会因为后面出现了 `>` 当它写完了；模型把整个词重写一遍时照规则 3 去掉重复。
 
@@ -748,7 +759,7 @@ api 层五种格式都不用改：客户端看不到任何 `final`，不会出�
 |---|---|---|
 | W1 | 结束原因读不出（3.4“`unspecified` 的口径”）；策略提示帧嫌疑（第 21 行） | 照 3.4 结束：读不出的如实结束，策略提示帧按第 21 行，优先于 W2–W12；之前各轮还原出的正文照样交出。上游拦截类结束原因（第 16 行）不在这里：最后一个有效调用 `more=false` 时按 W2 写完了，其余断点续写（回执续接；内容类按 3.14.6 的阶梯，第 2–4 级在回执指令后面接 3.8.6 的写法句，非内容类同一拦截原因连续 2 次就停）；救援轮的请求被 promptFeedback 拦截照第 17 行续写（回执指令与被拦的那次相同）。拆包在 Generate 之前，还原出的正文不置 `calledFunction`（它只在客户端函数调用事件时置真，3.4 的 D），包裹请求没有客户端函数，`calledFunction` 一直为假，trailing.go 不会把结束改成 `stop`（必测，第 5 节） |
 | W2 | M=false（stop、上游拦截类原因或其他原因；读不出的除外） | 写完了，按 `stop` 结束。最后一个调用之后又来一段 `more=true`：以最后一个为准。本轮有策略提示帧嫌疑时按 W1（`policy_frame`），不按 `stop`。本轮完成帧为 `stop` 而还原出的正文结尾的代码块或自定义标签没闭合时，先按 3.5.5 发一轮结尾核对（回执续接，指令见 3.8.7，以 `wrapTailLeadDelivered` 开头）；完成帧不是 `stop`（被拦截、other 等）时不核对 |
-| W3 | `max_tokens`（被切断的那段已整段丢失） | 写到单轮上限、总上限未到：延长轮（第 8 行）；写满总上限：如实 `length`。本轮有策略提示帧嫌疑时按 W1，不发延长轮 |
+| W3 | `max_tokens`（被切断的那段已整段丢失） | 写到单轮上限、总上限未到：延长轮（第 8 行；丢失的部分不计入总上限，合计最多一个总上限（3.4“每个请求的总上限”），所以总上限等于单轮上限时也能再写一轮）；写满总上限：如实 `length`。本轮有策略提示帧嫌疑时按 W1，不发延长轮 |
 | W4 | 流中断、没有完成帧、流尾 5xx（504 见第 12 行）、浏览器无回应、上游静默 90 秒 | 续写（第 10、11、13 行）。504 续写 1 轮、这一轮上限减半（第 12 行） |
 | W5 | `stop`，M=true | **直接续写**，不发核对轮，占救援轮数，触发码 `more`。这就是包裹要抓的“看似写完其实没写完”。**例外“发一段就停”**（所有者 12-13 拍板）：本轮有效 `final` 恰好 1 个（C=1）且 M=true、G=0（幽灵调用与参数不符照 W8）、不是 W1 时，不发回执续接，本请求立即**降级**为不包裹再续写 1 轮（3.6.8），见表下说明；C≥2 的 W5 照常回执续接。结尾核对轮（3.5.5）除外：核对轮回一段 `more=true` 是模型明说没写完，照 W5 回执续接，不降级、不计入包裹暂停记忆 |
 | W6 | `stop`，C=0，B>0（绕过：模型直接写了文字） | 本请求还没核对过：发 1 次核对轮（第 13 条，与标记核对共用）。核对过的情形（包括核对轮仍是绕过）：按 `stop` 结束，不降级、不再发送（所有者第 13 条：每请求最多核对 1 次） |
@@ -787,7 +798,7 @@ W4、W9、W12 在 S=0（只交出了思考、还没有有效 `final`）时按 3.
 - **绕过的那一轮**（W6）：追加一条模型轮 `{text: 那段普通正文}`，再加一条用户轮：`Your previous message was delivered as plain text. If it is already complete, call final once with content "" and more=false. Otherwise continue it from exactly where it stops through final calls, without repeating anything, and set more=false only on the chunk that completes the entire reply.`（意思：上一条以普通文字送达；已写完就调用一次空的 `final`、`more=false`，否则通过 `final` 从停下处接着写，不重复。）
 - **最新一轮一个有效调用都没有**（整段丢失、只有思考）：历史不加东西，回到上一批的回执；上一批也没有，就是 W11 的重发。
 - **思考**：第二轮起降到最低（`lowerContinuationThinking`，continuation.go:337-348），后续轮的思考事件丢弃。
-- **输出上限**：min(单轮上限, 总上限 − 已输出)。
+- **输出上限**：min(单轮上限, 总上限 − 已计入的输出)（3.4“每个请求的总上限”）。
 
 选回执续接、不选“纯文本模型轮 + 续写提示”的理由：这就是模型见惯的“函数调用 → 函数结果 → 下一次调用”结构，与“继续用 `final` 交付”的要求一致（纯文本模型轮等于告诉模型“上一轮你直接写了文字”，更容易诱发绕过）；模型能看到哪些段落确实送达，丢失的段落自然从历史里消失；回执只有固定状态、不复述正文，正文在请求里只出现一次；WAA binding 的组成规则不变（函数调用与函数结果在 binding 里只占一个空位加分隔空格，探针 4：`"写一个很长的故事    "`，与客户端日常回放工具对话相同；service.go 的 bindingPrompt 不动）；原项目 v0.3.15–0.3.17 线上用的就是这种写法。纯文本写法只用于绕过的那一轮和降级之后。
 
@@ -878,7 +889,7 @@ contents:
                                                          ← 历史原本以 model 结尾时并入那一条（现有 simulatedRound 的做法）
   user:  <续写提示>                                       ← 原生预填充方式时没有这一条（标记核对与拦截阶梯第 2–4 级除外，一律补）
 generationConfig: 与原请求相同，除了：
-  maxOutputTokens = min(单轮上限, 总上限 − 已输出)
+  maxOutputTokens = min(单轮上限, 总上限 − 已计入的输出)
   思考强度降到最低，只降不升（现有 lowerContinuationThinking）
   停止序列照旧在本地匹配，不发上游
 随机后缀（REPEAT_PROMPT_NONCE）：沿用第一轮实际发送时的那一个（拦截阶梯也沿用，不换）
@@ -1180,7 +1191,7 @@ The last chunk did not state whether the reply is finished, and the reply ends w
 | 10 | continuation.go:702-705 | 第一轮交出后的失败同样进入救援 |
 | 11 | plan.mode()、prefillMode()（:277-295）与日志 | 方式写成“模拟续写（官网续写中断后）”，账本 recovery 加标志 `official_break` |
 | 12 | 结构化输出 | 官网计划原本允许，切成模拟后仍不能救（第二轮会从头再出一个 JSON）：交出已写内容、标“没写完” |
-| 13 | 输入上限 | 官网续写的默认总上限是 `inputTokenLimit`（docs/protocol.md:817），已写正文可能有几十万 token；模拟救援要把它们全部作为输入发回上游，超过账号输入上限时按 `InputTokenLimitError` 停止（continuation.go:837-838 已有），体面结束 |
+| 13 | 输入上限 | 官网续写的总上限为 `LONG_OUTPUT_MAX_TOKENS`（12-23 前默认为 `inputTokenLimit`），调大之后已写正文可能有几十万 token；模拟救援要把它们全部作为输入发回上游，超过账号输入上限时按 `InputTokenLimitError` 停止（continuation.go:837-838 已有），体面结束 |
 | 14 | 测试 | TestOfficialContinuationRounds、TestOfficialContinuationStops（continuation_test.go:341、:381）补“中途断流后切模拟”的用例 |
 
 另外记下中间帧是否带过续写凭证（只记“有/无”与帧序号）。如果实测证明中间帧也给凭证，以后再研究“带最近凭证重发”的官网断点续写；第一期不依赖它。
@@ -1201,7 +1212,7 @@ The last chunk did not state whether the reply is finished, and the reply ends w
 
 **共同部分（aistudio）**：
 
-1. 新类型 `ResumeState`：已写正文与可见片段（`generatedOutputParts.visible`，aistudio/usage.go:18-41，含代码执行片段）、之前各轮的来源事件（带轮次，3.10.3）、合并用量（continuation.go:544-562 的 `merged`）、累计输出、已用救援轮数与各类“每请求最多 1 次”的计数（异常结束续写的工具类与 `other`/`unspecified`、`MALFORMED_RESPONSE`、核对、浏览器无回应、思考耗尽重发）、同因护栏状态（与 ctx 上每请求一份的那个对象相同，3.14.2）、已换号次数、计划方式（是否已从官网续写转成模拟）、包裹状态（3.6.5 W12）。另加错误类型 `*ResumableError{State, Cause}`。
+1. 新类型 `ResumeState`：已写正文与可见片段（`generatedOutputParts.visible`，aistudio/usage.go:18-41，含代码执行片段）、之前各轮的来源事件（带轮次，3.10.3）、合并用量（continuation.go:544-562 的 `merged`）、累计输出与其中计入总上限的部分、已用救援轮数与各类“每请求最多 1 次”的计数（异常结束续写的工具类与 `other`/`unspecified`、`MALFORMED_RESPONSE`、核对、浏览器无回应、思考耗尽重发）、同因护栏状态（与 ctx 上每请求一份的那个对象相同，3.14.2）、已换号次数、计划方式（是否已从官网续写转成模拟）、包裹状态（3.6.5 W12）。另加错误类型 `*ResumableError{State, Cause}`。
 2. 在 continuation.go:702-727（一轮输出中途失败）和 :808-815（发送失败）两处判断：原因是上游 429（额度类，按 `applyQuotaCooldown` 的同一套判断）、401（`DefinitiveAuthenticationFailure`），或发出前被由 429 写入的额度类冷却拦下（第 14a 行的条件），并且这个请求允许换号、换号次数没用完时，不走 `finishFailedRound`：先报告一次“本轮因账号失败、准备换号”的进度，**这个进度只写日志，不处理账号状态**；然后关闭这一轮的响应体（`closePrevious`，:516-527），交出 `*ResumableError`。这一轮及以前的用量、结束事件都不发出，留在状态里。**拦截类原因（3.14.6 阶梯第 4 级的内容类拦截换号除外，Cause 为 `BlockedSwitchError`，见下）、策略提示帧嫌疑、504、过载（码 14 或 503 high demand）、403、由 403 写入的冷却、`MALFORMED_RESPONSE` 一律不走这条路。**
    - **拦截换号**（`ANTI_TRUNCATION_BLOCK_SWITCH`，默认 false，3.14.6）：内容类拦截救援阶梯决定发第 4 级（略过这一段，也是最高级，即 `ANTI_TRUNCATION_BLOCK_RETRIES=3`），而这个请求允许换号、2 次救援换号与 1 次拦截换号（`blockMaxSwitches`）都没用完、这个账号出过字、不是结构化输出时，在护栏与 64 轮检查放行之后改为交出续写状态：触发码 `switch`，原因 `上游拦截（<原因>）`，标志 `block_switch`，`ResumableError.Cause` 为 `*BlockedSwitchError{Reason}`（不是 nil，也不是上游错误），被扣住的残句先按 3.9.1 丢掉；续写状态的下一轮就是第 4 级（补用户轮），新账号上再被拦、写不到 1KB 时级数到 5，按阶梯用完停，不第二次换号。被护栏拦下时不改，不记 `switch` 与 `block_switch`（管理页不会误显示“换号未成功”）。`BLOCK_RETRIES` 为 1、2 时阶梯到不了第 4 级，不因拦截换号。
    - **生成服务对 `BlockedSwitchError` 的处理**：它不是账号失败。换号循环认它可以换号（`retryableGenerateAccountError` 认 `aistudio.BlockedSwitch`；不认时按“非 RPCError 不换号”结束，`full-` 就换不了号），旧账号按“正常响应”记成功侧（`ResumableError.Output` 为真）；错误链上没有上游错误，所以不冷却、不复核、不记 4xx 证据；另外显式不计连续失败（`countsHard` 加 `!blockedSwitch`，因此也不退避）、不计出口的其他失败（`egressCountsOther` 对它为假，`full-` 本来已因“已有上游输出”不计）；下一次选号只用已启动的 Worker（回答中途等不起冷启动，与 `long-` 的续写运行相同）；运行日志不写“账号切换”、请求日志不写“换号重试”，`救援换号 | … | 原因=上游拦截（<原因>） | … | 新账号=…` 照常在新账号选到后写；“准备换号”一行写 `第 N 轮被上游拦截，准备换号接着写`（不写错误）。`long-` 的转发收到它时不经 `settleStreamError`（它对这个错误本来什么都不做，只是兜底）；续写运行开始时 `countRelayedSwitch` 对它返回两个假（不计登录失效与额度换号），`relaySwitchStop` 的文本带着它的原因。
@@ -1530,7 +1541,7 @@ Only the final function is available; do not call or invent any other function. 
 2. `抗截断 | 不加结束标记：<原因>`（INFO，3.5.1 第 4 条）
 3. 轮末进度行，沿用现有格式（long_output.go:193 的 `continuationRoundMessage`），“方式”增加取值：
    `自动续写 | 第 1 轮结束 | 方式=断点续写 | 本轮结束原因=流中断（流结束前没有完成帧） | 本轮输入=18234 | 本轮输出=2310 | 累计输出=2310 | 总上限=65536 | 下一步=第 2 轮（补用户消息）`
-   方式取值：官网续写、模拟续写（现有）、断点续写、异常结束续写、思考耗尽重发、标记核对、结尾核对（3.5.5，含与标记核对、包裹 W7 合并的那一轮）、包裹续写、包裹核对、换号续写、模拟续写（官网续写中断后）。包裹续写、包裹核对只用于仍包裹的回执续接轮；包裹降级之后的第一轮（3.6.8）已不包裹：W8 第 2 次的记异常结束续写，“发一段就停”的记模拟续写，接续方式都是补用户消息。
+   方式取值：官网续写、模拟续写（现有）、断点续写、异常结束续写、思考耗尽重发、标记核对、结尾核对（3.5.5，含与标记核对、包裹 W7 合并的那一轮）、包裹续写、包裹核对、换号续写、模拟续写（官网续写中断后）。包裹续写、包裹核对只用于仍包裹的回执续接轮；包裹降级之后的第一轮（3.6.8）已不包裹：W8 第 2 次的记异常结束续写，“发一段就停”的记模拟续写，接续方式都是补用户消息。有不计入总上限的输出时（12-23 加，3.4“每个请求的总上限”）累计输出写成 `累计输出=42310（其中 40000 不计入总上限）`，换号与失败的那几行相同。
 4. `自动续写 | 第 2 轮接缝处理 | 规则=重写半句 | 去掉=18 字节`（INFO；规则取值：末尾重叠、重写半句、词中断开、补空格、段间分隔、栅栏换行、去掉前言；补空格、段间分隔与栅栏换行写 `补上=N 字节`（栅栏换行恒为 1 字节，不记 recovery 标志），段间分隔只出现在“发一段就停”的降级轮，3.6.7；去掉前言只出现在结尾核对轮的收口检查，写 `去掉=N 字节`，3.5.5）
 5. `自动续写 | 第 2 轮开头疑似前言（未删除）`（INFO）
 6. 最终结果，每个触发过救援的请求写一行：
@@ -1616,7 +1627,7 @@ docs/logging.md 要登记这些新日志行。它在避让清单里，第 8 步�
 | 额度冷却与换号 | 首事件前的换号不变；救援中的 429/401 第 7 步起换号接着写，并照常写回冷却或登录失效（只由接手的一方处理一次、不升档，3.12.2） |
 | StreamStartHold | `long-` 的救援都在首事件之后，不受影响；`full-` 扣住期间仍在首事件前，沿用它的 50 秒上限与提交规则 |
 | 心跳 | 不变，自动覆盖 `long-` 的轮间空档与 `full-` 的扣住期间（Interactions 例外，1.2 第 4 条） |
-| `MIN_OUTPUT_TOKENS` | 默认值由 60000 改为 0（所有者 2026-12-23 改：普通请求与官网相同，客户端给的最大输出原样生效）；运营者调高时照旧是“思考吃光预算”的第一道防线，也参与 `long-`、`full-` 的总上限（3.4） |
+| `MIN_OUTPUT_TOKENS` | 默认值由 60000 改为 0（所有者 2026-12-23 改：普通请求与官网相同，客户端给的最大输出原样生效）；运营者调高时照旧是“思考吃光预算”的第一道防线，只对普通请求起作用，`long-`、`full-` 的总上限固定取 `LONG_OUTPUT_MAX_TOKENS`（3.4） |
 | `REPEAT_PROMPT_NONCE` | 空回复的重新生成需要随机后缀；“只有思考”与加了工具说明的重新生成输入已变，不要求；救援轮沿用第一轮的后缀 |
 | 预填充记忆（prefill.go） | 救援轮共用同一份名单与拒绝记忆 |
 | 账本与请求日志 | 一个请求一条记录，新增 9 列；用量按合并后的一份 |
@@ -1686,7 +1697,7 @@ docs/logging.md 要登记这些新日志行。它在避让清单里，第 8 步�
 
 | 文件 | 位置 | 改什么 |
 |---|---|---|
-| internal/aistudio/continuation.go | `newLongOutputPlan`（:196-248）→`newContinuationPlan`：总上限不超过单轮上限、或 `LONG_OUTPUT_MAX_TOKENS=0` 且客户端没给上限（:239-240）时建“只救援”计划；结构化输出（:230-232）建“不续写、只体面结束”计划；去掉 :233-235 的 Google 工具排除 | 计划 |
+| internal/aistudio/continuation.go | `newLongOutputPlan`（:196-248）→`newContinuationPlan`：总上限不超过单轮上限、或 `LONG_OUTPUT_MAX_TOKENS=0`（:239-240）时建“只救援”计划；结构化输出（:230-232）建“不续写、只体面结束”计划；去掉 :233-235 的 Google 工具排除 | 计划 |
 | 同上 | `decodeLongRounds`→`decodeRounds`：判定表 `roundVerdict`、护栏、救援轮在丢弃思考之前统计 R、只在 Next 或 round>0 时报告 RoundEnd（不带 `long-` 时）；:745-750 的停止规则拆分（函数调用与媒体照旧停，代码执行与搜索来源不停）；来源事件带轮次（`Event.Round`，不改 `ChunkIndices`，3.10.3）；`simulatedRound`（:313-332）按片段构造模型轮、提示换成 `ContinuationPrompt`、空正文不追加模型轮（3.4 表前）；第一轮也建 roundCtx 并报告带 `Interrupt` 的进度（:120、:531、:771-774） | 核心循环 |
 | 同上 | `finishFailedRound`（:826-849）：结果 partial、failed、blocked，`ProviderReason`；新增 `continuableRoundError`、`RoundDeadlineError`；`ContinuationProgress`（:94，加 Trigger、结果）；`seamGuard`、`seamOverlap`（规则 2–5、空白剥离、前言观测）；`mayRegenerate`（接收本轮输出） | 收尾与接缝 |
 | internal/aistudio/types.go | `GenerateRequest`（:320-326 旁）：抗截断参数（轮数、非流式失败方式、开始时间）；`Event`：`ProviderReason`、`FinishUnreadable`、`Round`（`json:"-"`）；新错误类型 `AntiTruncationFailedError`（`error` 开关，3.7.4）；每请求一份的同因护栏状态与 ctx 存取（照 regenerate.go:52-60） | 字段 |
@@ -1889,14 +1900,14 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 
 **第 2 步（aistudio，`long-` 核心）**：
 
-1. 第一轮正文后无完成帧：第 2 轮请求的 contents 末尾是 model（逐字等于已写正文）加 user（`ContinuationPrompt` 原文）；思考已降到最低；输出上限 = 总上限 − 已输出；合并后的事件顺序正确；用量与结束事件只出现一次；第 2 轮的思考不输出。
+1. 第一轮正文后无完成帧：第 2 轮请求的 contents 末尾是 model（逐字等于已写正文）加 user（`ContinuationPrompt` 原文）；思考已降到最低；输出上限 = 总上限 − 已计入的输出；合并后的事件顺序正确；用量与结束事件只出现一次；第 2 轮的思考不输出。
 2. 读流出错、流尾 500：断点续写。流尾 504：续写 1 轮、这一轮输出上限减半（不低于 4096），写完为 `recovered:timeout`；写到减半的上限照样延长；再次 504 按 `max_tokens` 结束，`ProviderReason=interrupted`，结果 `partial:timeout,timeout;same_cause`。浏览器无回应：续写 1 轮；第 2 轮再次无回应时体面结束。流尾 14（模型过载）且过载策略不允许同号重发：不续写、体面结束；同样的过载在 Committed 时照旧同号救援；非过载原因的断流不看这个策略。
 3. `other`、`unspecified`、`malformed_function_call`、`unexpected_tool_call` 在正文之后出现：异常结束续写（每请求 1 轮）；后两种的续写轮系统指令末尾带工具说明原文。交出前出现时重新生成测试全部不改、全部通过（范围外）；范围内工具类原因第 1 次重新生成带工具说明，仍是工具类原因就不发第 2 次；没有随机后缀的请求加了说明后可以重新生成 1 次。工具类与 `other`/`unspecified` 分开计数：先以 `other` 续写过 1 轮、之后又以工具类原因结束时，工具类还能续写 1 轮。
-4. 思考耗尽（D=是）：分别以 `max_tokens`、`stop`、`unspecified` 结束且只有思考 → 确实发出重发（不被剩余额度护栏拦下），请求里不带模型轮与提示，思考降到最低，输出上限等于第一轮上限；合并用量 = 第一轮思考 + 第二轮输出；重发后仍只有思考 → 不再重发。带 `no_tools+ask_search` 时重发同时带工具说明。
+4. 思考耗尽（D=是）：分别以 `max_tokens`、`stop`、`unspecified` 结束且只有思考 → 确实发出重发（不被剩余额度护栏拦下），请求里不带模型轮与提示，思考降到最低，输出上限等于第一轮上限；总上限不变、第一轮作废，之后照样能写到总上限；合并用量 = 第一轮思考 + 第二轮输出；重发后仍只有思考 → 不再重发。带 `no_tools+ask_search` 时重发同时带工具说明。
 5. 思考耗尽（D=否，隐藏思维链）：走 Generate 的重新生成，原因“只有思考”，首事件计时重新起算，占 2 次预算。
 6. 断流且只交出了思考：按原思考配置重发 1 次（不降思考）。另测“只交出思考后各类中断”：浏览器无回应、空闲期限到期、`malformed_response`、429（第 7 步）在 S=0、D=是时都改为不带模型轮的重发，请求的 contents 里没有空正文的模型轮、编码不报错，占同一个计数；`simulatedRound` 收到空正文不追加模型轮。
 7. 交出前空回复：`stop` 且没有任何 part → 换随机后缀同号重新生成；没有随机后缀时不重新生成（写原因）。`ABNORMAL_FINISH_ERROR` 开启时，重新生成用完后的空 `stop` 仍按空回复返回，不变成 502。
-8. 写到单轮上限、总上限未到：延长轮，不占救援轮数；本轮最后一个带内容的帧形态异常（策略提示帧嫌疑）时不发延长轮，按 `max_tokens` + `policy_frame` 结束（安全必测第 3 条）；写满总上限：如实 `length`，不附 `provider_finish_reason`；总上限不超过单轮上限时仍建“只救援”计划，断流照样续写。
+8. 写到单轮上限、总上限未到：延长轮，不占救援轮数；本轮最后一个带内容的帧形态异常（策略提示帧嫌疑）时不发延长轮，按 `max_tokens` + `policy_frame` 结束（安全必测第 3 条）；写满总上限：如实 `length`，不附 `provider_finish_reason`；总上限不超过单轮上限时仍建“只救援”计划，断流照样续写。总上限不随客户端的最大输出变，白耗的输出不计入（aistudio 的 `output_budget_test.go`）。
 9. **第一层不改请求**：第一轮编码出的请求体与现在逐字节相同（金样比对，结束标记注入另测）。
 10. 护栏：连续断流、每轮都不到 1024 字节 → 第 5 轮救援之后体面结束；每轮都写出 1024 字节以上 → 名额退还，一直续写到写完或 16 轮硬上限；第 1 轮 `other`、救援轮写出不到 1024 字节新正文后又以 `other` 结束 → 不发下一轮（写出 1024 字节以上时再续写）；同一上游拦截原因连续 2 次 → 停（有进展也停）；救援轮只吐出 `"\n\n"` → 无进展；救援轮新增不到 64 字节又以同一原因结束 → 停；剩余额度不足 256 → 停；第 2 轮开头 64 字节以上与回复开头相同 → 从头重写并放弃；客户端在第 2 轮中途取消 → 不发第 3 轮；非流式请求超过 100 秒照样救援（v1 的预算已删）。
 11. 期限：空闲期限到期（第一轮与救援轮各一次）→ 断点续写；总时长到期（第一轮与救援轮各一次）→ 体面结束、保留内容；两者按 `RoundDeadlineError` 的 Stage 区分，不比对文字（扣住期间到期的两种阶段各测一次）；只带 `full-` 的救援轮不重算总时长；只有救援的请求不标记租约为 long-（`LongOutputActive` 为假，排空超时不变）。第一轮被本服务结束（`*ContinuationInterruptedError`）而 D=否（只扣住了思考）时不重新生成，按原期限规则结束。
@@ -2089,7 +2100,7 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 - 第 1 步上线后，同一条命令自动改用新列：按 `delivered` 判断交出后失败、按 `stream` 区分流式，并多出“结尾不完整”、请求形态、救援结果与“反复中断”的统计。第 1 步之前写入的旧记录（新列为 -1）仍按旧口径统计，也不算进“反复中断”，新旧记录混在统计窗口里不会错分。
 - 只有带 `long-`、`full-` 的请求会被救，账本的模型列又不带前缀：每组下面另打一行“其中带 long-/full- 的请求”（第 1 步之后才有）。
 - 自动打开内置工具（`AUTO_BUILTIN_TOOLS`，[auto-tools.md](auto-tools.md) 7.3）上线后，有 `auto_*`、`regen_*`、`want_*`、`auto_off` 标志的组另打一行“自动打开内置工具：提前打开 N（其中用上 M），兜底打开 K（即兜底额外发送 K 次），想调没打开 J，因上游报错停用 E”；“反复中断”一行的“要求联网但没开工具”不计提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）的记录，与日志那一行、管理页标签同一口径（[auto-tools.md](auto-tools.md) 4.6）。tools/diag_truncation.sh 里的 Python 与下面这段逐字相同（internal/config 的文档测试核对）。
-- “写到客户端上限（有正文）”单列为“上限”，按设计如实返回 `length`，不算在“疑似没写完”里；不带前缀、思考写满客户端给的上限而没有正文的，交出函数调用之后写满的，同样单列；交出后（有正文）以 `malformed_response` 结束的，v2 按所有者选择也续写，所以计入“疑似:异常结束(malformed_response)”；没有正文的归入“失败:没有输出”。
+- “写到长度上限（有正文）”单列为“上限”（不带前缀的为客户端给的最大输出，带前缀的为 `LONG_OUTPUT_MAX_TOKENS`），按设计如实返回 `length`，不算在“疑似没写完”里；不带前缀、思考写满客户端给的上限而没有正文的，交出函数调用之后写满的，同样单列；交出后（有正文）以 `malformed_response` 结束的，v2 按所有者选择也续写，所以计入“疑似:异常结束(malformed_response)”；没有正文的归入“失败:没有输出”。
 - `max_output_tokens` 被 `MIN_OUTPUT_TOKENS` 提高时（“300，已提高到 60000”）按提高后的值算“顶到上限”，不带前缀的请求按官网分段被封顶时（“100000，已封顶到 65536”）按封顶后的值算；客户端没给上限时记为“无法判断”。
 - 结尾不完整（第 1 步之后的“疑似:正常结束但结尾不完整(tail=…)”）每组另打至多三行，只在有数据时打印，各项按个数从多到少排列：
   - “结尾不完整（按前缀/形态）：long/open N，full+wrap/fence N，…”：账本的模型列不带前缀，按 `req_flags` 分桶：有 `wrap` 记 `full+wrap`，否则有 `full` 记 `full`，否则有 `long` 记 `long`，都没有记“无前缀”；形态即账本的 `tail`（open、fence、tag）。
@@ -2190,32 +2201,43 @@ if lookup and {row[1] for row in con.execute("PRAGMA table_info(bodies)")} >= {"
 con.close()
 if WORK:
     shutil.rmtree(WORK, ignore_errors=True)
-finish, maxout, own = {}, {}, {}
+finish, maxout, own, clipped = {}, {}, {}, {}
 def limit_of(text):
-    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”，不带前缀按官网分段时超过总上限为“100000，已封顶到 65536”
-    # （两种都取后面实际采用的值）；客户端没给时为“默认”（无法判断）
+    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”，不带前缀按官网分段时超过总上限为“100000，已封顶到 65536”；
+    # 带 long-、full- 的请求总上限固定为 LONG_OUTPUT_MAX_TOKENS，与客户端的值不同时同样写成这两种之一（两种都取后面实际采用的值）；
+    # 客户端没给时为“默认”（无法判断）
     text = str(text or "")
     match = re.search(r"已(?:提高|封顶)到\s*(\d+)", text) or re.match(r"\s*(\d+)", text)
     return int(match.group(1)) if match else 0
 def own_limit(text):
     # 上限就是客户端给出的值：没给、被提高或被封顶的都不是
     return re.fullmatch(r"\s*0*[1-9]\d*\s*", str(text or "")) is not None
+# 客户端的值超过模型单轮上限又不分段时，最大输出一栏仍是客户端的值，另有这一行进度：实际的上限是后一个数，不算客户端给的
+CUT_NOTE = re.compile(r"客户端最大输出 (\d+) 超过模型单轮上限 (\d+)")
 for path in (LOG + ".1", LOG):                     # 旧文件在前，同一请求以新文件为准
     if not os.path.isfile(path):
         continue
     with open(path, "rb") as handle:
         for line in handle:
-            if b'"request.finished"' not in line:
+            if b'"request.finished"' not in line and "超过模型单轮上限".encode() not in line:
                 continue
             try:
-                req = json.loads(line).get("request") or {}
+                entry = json.loads(line)
+                req = entry.get("request") or {}
             except (ValueError, AttributeError):
                 continue
             rid = req.get("id") if isinstance(req, dict) else None
-            if rid in want:
+            if rid in want and entry.get("event") != "request.finished":
+                lowered = CUT_NOTE.match(str(entry.get("msg") or ""))
+                if lowered:
+                    clipped[rid] = (int(lowered.group(1)), int(lowered.group(2)))
+            elif rid in want:
                 finish[rid] = str(req.get("finish_reason") or "").lower()
                 asked = (req.get("parameters") or {}).get("max_output_tokens")
                 maxout[rid], own[rid] = limit_of(asked), own_limit(asked)
+for rid, (asked, limit) in clipped.items():
+    if own.get(rid) and maxout[rid] == asked:
+        maxout[rid], own[rid] = limit, False
 HARD = {"prohibited_content", "spii", "blocklist"}
 POLICY = {"safety", "recitation", "language"}
 SAVABLE = {"other", "unspecified", "malformed_function_call", "unexpected_tool_call"}
@@ -2245,7 +2267,7 @@ def classify(r):
         if (r["tools"] or 0) > 0: return "上限:写到长度上限(只有函数调用,按设计如实length)"
         if "req_flags" in r and not {"long", "full"} & set(str(r["req_flags"] or "").split(",")) and own.get(r["id"], True):
             return "上限:写到客户端给的上限(没有正文,按设计如实length)"
-    if state == "limited": return "上限:写到客户端上限(有正文,按设计如实length)" if reply > 0 else "疑似:达到上限(只有思考)"
+    if state == "limited": return "上限:写到长度上限(有正文,按设计如实length)" if reply > 0 else "疑似:达到上限(只有思考)"
     if state == "failed":
         if err.startswith("AI Studio 异常结束生成且没有输出"): return "失败:异常结束且没有输出(ABNORMAL_FINISH_ERROR)"
         # 第 1 步之后按 delivered 列（已向客户端交出正文、思考或调用）；之前的旧记录（-1）与没有这一列时只能按“收到过上游首个事件”近似
@@ -2284,15 +2306,19 @@ for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
     kind = classify(r)
     groups[key][kind] += 1
-    if kind in ("正常", "上限:写到客户端上限(有正文,按设计如实length)"):
+    if kind in ("正常", "上限:写到长度上限(有正文,按设计如实length)"):
         lengths[key].append(r["reply"] or 0)
+    flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
     m = maxout.get(r["id"], 0)
     if m:
-        if (r["reply"] or 0) + (r["reasoning"] or 0) >= 0.95 * m:
-            capped[key] += 1
+        # 带 long-、full- 的用量含不计入总上限的白耗部分（救援轮的思考、丢掉的正文、作废的各轮），正常写完的也可能接近或超过总上限：另要求这个请求
+        # 确实以写到长度上限结束，不是救援没救回
+        full = (r["reply"] or 0) + (r["reasoning"] or 0) >= 0.95 * m
+        if "long" in flags or "full" in flags:
+            full = full and r["state"] == "limited" and not str(r.get("recovery") or "").startswith(("partial", "failed"))
+        capped[key] += full
     else:
         unknown_cap[key] += 1
-    flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
     # 网关提前打开过内置工具（auto_search、auto_url、auto_code：发出去的请求已带工具）或兜底打开过搜索（regen_search）：“要求联网但没开工具”一项不计
     # 这样的记录（no_tools、ask_search 描述的是客户端的请求）；只兜底打开了读网页或代码执行、只有 auto_used 或 auto_off 时照常计，与日志那一行、管理页标签同一口径
     auto_handled = any(f in flags for f in ("auto_search", "auto_url", "auto_code", "regen_search"))
@@ -2410,14 +2436,14 @@ if note:
     print("账本：" + note)
 print("账本已有抗截断观测列：" + (", ".join(EXTRA) if EXTRA else "没有（第 1 步之前，按旧口径统计；流式与否只能从 Gemini 路径或已保存的请求原文判断）"))
 print("“疑似”= 可能没写完、属于抗截断能处理的类型（含交出后被上游拦截；只有带 long-/full- 的请求会被救）；“如实”= 还没输出就被上游拦截，没有可续写的内容，按设计如实返回；"
-      "“上限”= 写到客户端给的长度上限，按设计如实返回（需要更长时用 long- 或 full-），不算在“疑似没写完”里；“待查”= 原因不明，不计入“疑似”；“失败:没有输出”不算截断。")
+      "“上限”= 写到长度上限，按设计如实返回（不带前缀的为客户端给的最大输出，带 long-/full- 的为 LONG_OUTPUT_MAX_TOKENS），不算在“疑似没写完”里；“待查”= 原因不明，不计入“疑似”；“失败:没有输出”不算截断。")
 for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
     n = sum(counter.values())
     suspect = sum(v for k, v in counter.items() if k.startswith("疑似"))
     print("\n%s [%s]  请求=%d  疑似没写完=%d（%.1f%%）" % (key[0], key[1], n, suspect, suspect * 100.0 / n))
     print("  " + "，".join("%s %d" % kv for kv in counter.most_common()))
     v = lengths[key]
-    print("  可见正文 token：P50=%s P90=%s P99=%s 最大=%s；输出(正文+思考)顶到客户端上限 95%% 以上=%d（上限无法判断的 %d 个）"
+    print("  可见正文 token：P50=%s P90=%s P99=%s 最大=%s；输出(正文+思考)顶到上限 95%% 以上=%d（上限无法判断的 %d 个）"
           % (pct(v, .5), pct(v, .9), pct(v, .99), max(v) if v else "-", capped[key], unknown_cap[key]))
     if trial[key]:
         t = trial[key]
@@ -2468,7 +2494,7 @@ PY
 - “疑似:首事件后失败”“疑似:交出内容后失败”“疑似:异常结束(other/unspecified/malformed_function_call/malformed_response 等)”多：抗截断的收益最大，建议这些用户用 `long-` 或 `full-`。其中“非流式,内容丢弃”是今天连半截都拿不到的；“流式与否未知”在第 1 步之前无法再细分。
 - “疑似:只有思考没有正文”“疑似:达到上限(只有思考)”多：思考耗尽重发有用（只对带 `long-`、`full-` 的请求做）；也可以检查客户端是否恒发最高思考强度。
 - “上限:写到客户端给的上限(没有正文,按设计如实length)”：不带前缀的请求，思考把客户端给的最大输出用完（渠道测试、标题生成一类常给 16 到几百），与官网相同，不算疑似没写完。多而用户抱怨空回复时，让客户端调大最大输出或不设，或在管理页调高 `MIN_OUTPUT_TOKENS`。“上限:写到长度上限(只有函数调用,…)”是交出函数调用之后写满，同样按设计。
-- “上限:写到客户端上限(有正文,按设计如实length)”多，并且“顶到上限”多：建议这些用户用 `long-`、`full-`，或调大最大输出。
+- “上限:写到长度上限(有正文,按设计如实length)”多，并且“顶到上限”多（带前缀的请求只数确实以写到长度上限结束的：它们的用量含不计入总上限的白耗部分，正常写完的也可能超过总上限）：不带前缀的请求多时，建议这些用户调大最大输出或不设，单轮上限低于 65536 的模型改用 `long-`、`full-`；带前缀的请求多时，考虑调大 `LONG_OUTPUT_MAX_TOKENS`。
 - “疑似:交出后被上游拦截(…)”：已经输出之后被上游以拦截理由掐断，抗截断会从断开处接着写（内容类按拦截救援阶梯换写法，其他同一拦截原因连续 2 次就停，3.14.6），只有带 `long-`、`full-` 的请求会被救。阶梯上线前后各跑一次对照：拦截请求里 `partial` 的占比、`block_rewrite`、`block_skip`、`preamble` 的出现率、每个拦截请求的平均轮数与拦截按账号的分布。
 - “如实:硬性拦截”“如实:内容策略或语言”“如实:其他结束”：还没输出就被拦截，没有可续写的内容，按设计如实返回，只供了解占比。
 - “如实:策略提示帧嫌疑(不救)”（第 2 步之后）：本轮最后一个带内容的帧形态异常，按判定表第 21 行不续写、不发延长轮，交出已写内容、标“没写完”。它多时先在运行日志里搜 `断流前最后一帧` 看是不是误判（7.3），不要当成“救援没救回”。

@@ -259,7 +259,7 @@ func TestLongOutputObserverRecovery(t *testing.T) {
 		}, rounds: 2, recovery: "extended:extend"},
 		{name: "第 2 轮输出中断", progress: []aistudio.ContinuationProgress{
 			{Stage: aistudio.ContinuationRoundEnd, Round: 1, Next: true},
-			{Stage: aistudio.ContinuationFailed, Round: 2, Mode: aistudio.ContinuationSimulated, Output: 120, Total: 300, FrameShape: shape,
+			{Stage: aistudio.ContinuationFailed, Round: 2, Mode: aistudio.ContinuationSimulated, Output: 120, Total: 300, Uncounted: 20, FrameShape: shape,
 				Stop: "续写第 2 轮输出中断，按 max_tokens 结束（已输出的内容完整返回）"},
 		}, rounds: 2, recovery: "extended:extend"},
 		// 抗截断的最终结果覆盖 RoundEnd 按延长轮写的 extended（救援轮救回时账本记 recovered，不是 extended:extend）
@@ -300,9 +300,9 @@ func TestLongOutputObserverRecovery(t *testing.T) {
 				}
 				if test.name == "第 2 轮输出中断" {
 					want := "自动续写 | 续写第 2 轮输出中断，按 max_tokens 结束（已输出的内容完整返回） | 方式=" + aistudio.ContinuationSimulated +
-						" | 累计输出=120 | 总上限=300 | 原因= | " + shape
+						" | 累计输出=120（其中 20 不计入总上限） | 总上限=300 | 原因= | " + shape
 					if progressCount(service, want) != 1 {
-						t.Fatalf("续写失败的日志行应附帧形态：%v", serviceLogMessages(service.requests))
+						t.Fatalf("续写失败的日志行应写明不计入总上限的输出、附帧形态：%v", serviceLogMessages(service.requests))
 					}
 				}
 			})
@@ -339,7 +339,7 @@ func TestTruncationDeliveryBeforeErrorEvent(t *testing.T) {
 type longOutputService struct{ *trackedService }
 
 func (service longOutputService) Generate(ctx context.Context, request aistudio.GenerateRequest) (<-chan aistudio.Event, error) {
-	request.LongOutput, request.LongOutputDefaultTokens = true, 300
+	request.LongOutput, request.LongOutputDefaultTokens = true, 356
 	return service.trackedService.Generate(ctx, request)
 }
 

@@ -115,7 +115,7 @@ func requestProgressLogs(service *trackedService, id string) []string {
 // requiresRebuild 为假），生效配置比较包含它们，旧版页面不带时按生效值比较
 func TestAntiTruncationHotConfig(t *testing.T) {
 	service, _ := runningGenerateService(t, &pacedService{}, context.Background(), time.Minute, "alice@example.com")
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 356)
 	manager, path := antiTruncationHotManager(t, service)
 	if value := runtimeConfigDTO(config.Default()); value.AntiTruncationEnabled == nil || !*value.AntiTruncationEnabled ||
 		value.AntiTruncationMaxRounds == nil || *value.AntiTruncationMaxRounds != 5 || value.AntiTruncationNonstreamFailure == nil ||

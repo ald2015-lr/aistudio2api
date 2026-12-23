@@ -394,7 +394,7 @@ func (upstream *parityUpstream) snapshot() []parityCall {
 // parityChannels 为三个通道：Playground、Build 流式、Build 单次调用
 var parityChannels = []string{"playground", "build", "build-unary"}
 
-// parityModel 返回情形用的模型：单轮上限 8192（extend 时为 100，配合总上限 300 发延长轮），支持函数调用；单次调用时为只限付费权益的模型
+// parityModel 返回情形用的模型：单轮上限 8192（extend 时为 100，配合总上限 356 发延长轮），支持函数调用；单次调用时为只限付费权益的模型
 func parityModel(channel string, extend bool) (Model, GenerationDefaults) {
 	limit := int64(8192)
 	if extend {
@@ -432,10 +432,9 @@ func parityRun(t *testing.T, channel string, rounds []parityRound, literal, exte
 	client.catalogs[longTestAccount] = modelCatalog{models: []Model{model}, entries: map[string]modelEntry{model.ID: {model: model, defaults: defaults}}}
 	request := longRequest(model.ID, true)
 	if extend {
-		request.LongOutputDefaultTokens = 300
+		request.LongOutputDefaultTokens = 356
 	} else {
-		limit := int64(8192)
-		request.Config.MaxOutputTokens = &limit
+		request.LongOutputDefaultTokens = 8192
 	}
 	if modify != nil {
 		modify(&request)
@@ -479,7 +478,7 @@ type parityExpect struct {
 }
 
 // parityCase 为一个情形：rounds 为各次发送的上游响应；literal 为照原样返回（不模拟听话的模型写结束标记）；extend 为可延长的计划（单轮上限 100、
-// 总上限 300）；noUnary 为单次调用不适用（流尾状态、帧形态比较需要多个 chunk）；check 另外核对各轮请求
+// 总上限 356）；noUnary 为单次调用不适用（流尾状态、帧形态比较需要多个 chunk）；check 另外核对各轮请求
 type parityCase struct {
 	name            string
 	rounds          []parityRound
@@ -788,6 +787,7 @@ func TestBuildRescueParityAfterDrop(t *testing.T) {
 		return parityRound{chunks: []parityChunk{{text: text, usage: [3]int64{10, 20, 30}}, {finish: "STOP", usage: [3]int64{10, 20, 30}}}}
 	}
 	bigBudget := func(request *GenerateRequest) { request.LongOutputDefaultTokens = 100000 }
+	noRescue := func(request *GenerateRequest) { request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 0} }
 	runParityCases(t, []parityCase{
 		{name: "max_tokens 总上限已到后断开", rounds: []parityRound{
 			{chunks: []parityChunk{pText("第一段"), pFinish("MAX_TOKENS")}, end: "drop"}, {chunks: []parityChunk{pText("不应发出"), pFinish("STOP")}},
@@ -797,11 +797,11 @@ func TestBuildRescueParityAfterDrop(t *testing.T) {
 		// 单次调用的 "eof" 是响应写到一半就结束（另一种情形），这里只看流式
 		{name: "max_tokens 总上限未到后干净结束发延长轮", extend: true, noUnary: true, rounds: []parityRound{limitRound("第一轮", "eof"), stopRound("第二轮"), stopRound("不应发出")},
 			want: parityExpect{calls: 2, text: "第一轮第二轮", finish: "stop", recovery: "extended:extend", breaks: 1}},
-		// 完成 chunk 之后下一块读到一半才断开（不是两个值之间）：三个通道都不按完成处理（只有 stop 才按完成），写到上限之后按断流续写，这里剩余额度不足
-		// 256 就体面结束
-		{name: "max_tokens 后下一块读到一半断开不按完成", extend: true, noUnary: true, rounds: []parityRound{limitRound("第一轮", "cut"), stopRound("不应发出")},
+		// 完成 chunk 之后下一块读到一半才断开（不是两个值之间）：三个通道都不按完成处理（只有 stop 才按完成），写到上限之后按断流续写，这里不许发救援轮
+		// 就体面结束
+		{name: "max_tokens 后下一块读到一半断开不按完成", extend: true, noUnary: true, modify: noRescue, rounds: []parityRound{limitRound("第一轮", "cut"), stopRound("不应发出")},
 			want: parityExpect{calls: 1, text: "第一轮", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:interrupted",
-				stop: "剩余输出额度不足 256"}},
+				stop: "救援轮数已用完（0）"}},
 		{name: "大预算下连续 max_tokens 后断开", extend: true, modify: bigBudget, rounds: []parityRound{
 			limitRound("第一轮", "drop"), limitRound("第二轮", "drop"), limitRound("第三轮", "drop"), stopRound("第四轮"), stopRound("不应发出"),
 		}, want: parityExpect{calls: 4, text: "第一轮第二轮第三轮第四轮", finish: "stop", recovery: "extended:extend,extend,extend", breaks: 3}},
@@ -1124,8 +1124,7 @@ func TestBuildPrefillRejectedRemembered(t *testing.T) {
 		}
 		client.catalogs[longTestAccount] = modelCatalog{models: []Model{model}, entries: map[string]modelEntry{model.ID: {model: model, defaults: defaults}}}
 		request := longRequest(native, true)
-		limit := int64(8192)
-		request.Config.MaxOutputTokens = &limit
+		request.LongOutputDefaultTokens = 8192
 		notes := &noteRecorder{}
 		ctx := variantContext(ContextWithRegenerationBudget(notes.context(context.Background()), NewRegenerationBudget()))
 		ctx = ContextWithAccountLease(ctx, &AccountLease{channel: ChannelBuild, account: &Account{ID: longTestAccount}})
@@ -1257,8 +1256,7 @@ func TestBuildFrameShapeLog(t *testing.T) {
 		}
 		client.catalogs[longTestAccount] = modelCatalog{models: []Model{model}, entries: map[string]modelEntry{model.ID: {model: model, defaults: defaults}}}
 		request := longRequest(model.ID, true)
-		limit := int64(8192)
-		request.Config.MaxOutputTokens = &limit
+		request.LongOutputDefaultTokens = 8192
 		infos, notes := &infoRecorder{}, &noteRecorder{}
 		record := NewInterruptRecord("long", nil)
 		ctx := ContextWithInterruptRecord(notes.context(infos.context(context.Background())), record)

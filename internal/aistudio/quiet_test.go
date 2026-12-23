@@ -143,8 +143,7 @@ func quietRun(t *testing.T, channel string, rounds []quietRound, modify func(*Ge
 	}
 	client.catalogs[longTestAccount] = modelCatalog{models: []Model{model}, entries: map[string]modelEntry{model.ID: {model: model, defaults: defaults}}}
 	request := longRequest(model.ID, true)
-	limit := int64(8192)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 8192
 	if modify != nil {
 		modify(&request)
 	}

@@ -45,7 +45,7 @@ import (
 // aistudio.FallbackTargetUnsupported 检查方法、文本对话路由、Interaction 与工具：-online 让协议层追加的 google_search 在整理时按目标的
 // 能力重新决定，不算客户端要求的工具）、在降级判定里（DOWNGRADE_GUARD_MODELS：判定在 startGenerate 按源模型建立，改用后没有判定，
 // 直接请求目标会被判定或拦截）时跳过并记一行原因；目标不递归套用它自己的规则（不会成环）。按目标模型重新整理：思考等级与预算、
-// -online 联网搜索、long- 续写与原生续写名单（api.RetargetGenerateRequest）、最大输出下限（MIN_OUTPUT_TOKENS）与 long- 默认总上限
+// -online 联网搜索、long- 续写与原生续写名单（api.RetargetGenerateRequest）、最大输出下限（MIN_OUTPUT_TOKENS）与 long- 总上限
 // （prepareAntiTruncation）；输出上限、long- 续写方式（能力码 91）与工具校验在发送时按目标模型的目录进行。
 //
 // 思考签名（签名是签发模型在那一轮的加密思考上下文，另一个模型可能以 MISSING/INVALID thought signature 400 拒绝）：
@@ -590,7 +590,7 @@ func (service *trackedService) switchModelFallback(
 	for _, extra := range notes {
 		service.requests.logRequestProgress(request.ID, "service", "WARN", extra)
 	}
-	// long- 前缀按目标模型重新判断后，开关与 Interaction 的检查、默认总上限与 startGenerate 相同
+	// long- 前缀按目标模型重新判断后，开关与 Interaction 的检查、总上限与 startGenerate 相同
 	if request.Alias != nil {
 		service.prepareAntiTruncation(&request)
 	}

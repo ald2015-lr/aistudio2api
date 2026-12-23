@@ -248,8 +248,7 @@ func TestBlockRollbackReleaseOnStop(t *testing.T) {
 	model, defaults := rescueModel()
 	plainModel, plainDefaults := longPlainModel("plain-rollback")
 	extendRequest := longRequest(plainModel.ID, true)
-	huge := int64(1000000)
-	extendRequest.Config.MaxOutputTokens = &huge
+	extendRequest.LongOutputDefaultTokens = 1000000
 	extendFrame := longFinishFrame(2, "", 10, 100, 110)
 	var extended []string
 	extended = append(extended, ladderRound("S1。", ladderBlocked))
@@ -260,8 +259,7 @@ func TestBlockRollbackReleaseOnStop(t *testing.T) {
 	budget := rescueRequest(model.ID)
 	budget.AntiTruncation = &AntiTruncationOptions{MaxRounds: 1}
 	remaining := rescueRequest(model.ID)
-	limit := int64(265)
-	remaining.Config.MaxOutputTokens = &limit
+	remaining.LongOutputDefaultTokens = 265
 	for _, test := range []struct {
 		name            string
 		model           Model
@@ -882,8 +880,7 @@ func TestTailHoldClientGone(t *testing.T) {
 	frames = append(frames, longTextFrame("Y前", false), ladderBlocked)
 	upstream := &longUpstream{streams: []string{ladderRound("S1。", ladderBlocked), longStream(frames...), "不应再发"}}
 	request := rescueRequest(model.ID)
-	limit := int64(265)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 265
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	var mu sync.Mutex

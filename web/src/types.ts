@@ -1389,8 +1389,8 @@ export interface ServiceConfig {
   abnormal_finish_error: boolean
   // min_output_tokens 为最大输出 token 的下限（MIN_OUTPUT_TOKENS，默认 0：客户端给出的值原样生效），保存后立即生效
   min_output_tokens: number
-  // long_output_enabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），long_output_max_tokens 为没有官网续写能力的模型
-  // 在客户端没有给出输出上限时的输出总上限（LONG_OUTPUT_MAX_TOKENS，0 表示不延长，被掐断时照样救援）；都保存后立即生效。
+  // long_output_enabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），long_output_max_tokens 为 long-、full- 请求的输出总上限
+  // （LONG_OUTPUT_MAX_TOKENS，默认 65536，不随客户端给出的最大输出变；0 表示不延长，被掐断时照样救援）；都保存后立即生效。
   // 服务端总是返回这两个字段，因此这里不是可选字段
   long_output_enabled: boolean
   long_output_max_tokens: number

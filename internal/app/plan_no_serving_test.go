@@ -211,7 +211,7 @@ func TestPlanEntryPrefixedNames(t *testing.T) {
 	upstream := &fallbackUpstream{}
 	service, pool := planEntryService(t, upstream, trials, nil, nil, true)
 	// long- 按抗截断处理（自动续写开着），与线上默认相同
-	service.setLongOutput(true, 300)
+	service.setLongOutput(true, 356)
 	proCtx := aistudio.ContextWithPoolScope(service.lifecycle, aistudio.PoolScopePro)
 	models, _ := service.Models(proCtx)
 	aliased, err := service.AliasModels(proCtx)

@@ -220,8 +220,7 @@ func TestBlockLadderRecoversAtRung(t *testing.T) {
 func TestBlockLadderProgressResets(t *testing.T) {
 	model, defaults := rescueModel()
 	request := rescueRequest(model.ID)
-	limit := int64(1000000)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 1000000
 	request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 2}
 	observation := observeLadder(t, model, defaults, []string{
 		ladderRound("S1。", ladderBlocked), ladderRound("X。", ladderBlocked), ladderRound(progressSegment(1), ladderBlocked),
@@ -474,8 +473,7 @@ func TestBlockLadderWrapBypass(t *testing.T) {
 	// 输出上限足够大：各级的单轮上限相同，请求只差最后一条用户轮
 	model.OutputTokenLimit = 65536
 	request := wrapRequest(model.ID)
-	limit := int64(65536)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 65536
 	streams := []string{
 		longStream(longTextFrame("直接写的文字。", false), ladderBlocked),
 		longStream(ladderBlocked), longStream(ladderBlocked), longStream(ladderBlocked),
@@ -686,8 +684,7 @@ func TestBlockLadderHardCap(t *testing.T) {
 		streams = append(streams, ladderRound(progressSegment(index), ladderBlocked))
 	}
 	request := rescueRequest(model.ID)
-	limit := int64(1000000)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 1000000
 	observation := observeLadder(t, model, defaults, streams, request)
 	result := observation.result()
 	if len(observation.calls) != rescueHardCap+1 || result.Stop != fmt.Sprintf("救援轮数达到硬上限（%d）", rescueHardCap) ||
@@ -807,7 +804,7 @@ func TestRescuePromptFeedbackIdentical(t *testing.T) {
 					t.Fatalf("被拦的那次的输出上限 = %v", limit)
 				}
 			}, legacy: func(t *testing.T, sent GenerateRequest) {
-				// 不减半：min(单轮上限, 总上限 − 已输出)
+				// 不减半：min(单轮上限, 总上限 − 已计入的输出)
 				if limit := sent.Config.MaxOutputTokens; limit == nil || *limit != 8189 {
 					t.Fatalf("BlockLegacy 的重发的输出上限 = %v", limit)
 				}

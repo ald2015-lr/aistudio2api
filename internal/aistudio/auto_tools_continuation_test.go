@@ -17,12 +17,10 @@ import (
 // off 时相同；工具包裹的 full- 由包裹轮的摘要认出调用、兜底时去掉包裹改用结束标记；交出之后只记不动，救援轮、核对轮、延长轮与换号续写轮的工具与第一轮
 // 逐字节相同。E 组的流式用例默认用命中 4.8、不命中提前开词表的提示“最新新闻”。假上游，不联网
 
-// autoLongRequest 返回“只救援”计划的 long- 请求（客户端给出的上限 8192 一轮就够，建出续写计划，加结束标记）
+// autoLongRequest 返回“只救援”计划的 long- 请求（总上限 8192 一轮就够，建出续写计划，加结束标记）
 func autoLongRequest(prompt string) GenerateRequest {
 	request := autoToolRequest("auto-test", prompt)
-	limit := int64(8192)
-	request.Config.MaxOutputTokens = &limit
-	request.LongOutput = true
+	request.LongOutput, request.LongOutputDefaultTokens = true, 8192
 	return request
 }
 
@@ -518,6 +516,8 @@ func TestAutoToolContinuationNoPlan(t *testing.T) {
 	request := func(stream bool) GenerateRequest {
 		// 客户端给出单轮上限（目录没有时请求按它编码），续写计划仍因目录没有单轮输出上限建不出（continuation.go 的 newContinuationPlanFor）
 		request := autoFullRequest("最新新闻", true)
+		limit := int64(8192)
+		request.Config.MaxOutputTokens = &limit
 		request.Stream = stream
 		return request
 	}
@@ -641,7 +641,7 @@ func TestAutoToolContinuationOfficial(t *testing.T) {
 		}
 	}
 	request := autoToolRequest(setup.model.ID, "网络搜索最新新闻")
-	request.LongOutput = true
+	request.LongOutput, request.LongOutputDefaultTokens = true, 65536
 	result := autoFallbackRun(t, request, setup)
 	if len(result.calls) != 2 || summarizeLong(result.events).text != "第一段第二段" || len(summarizeLong(result.events).errs) != 0 {
 		t.Fatalf("上游 %d 次，事件 %s", len(result.calls), autoEventDigest(result.events))
@@ -733,7 +733,7 @@ func TestAutoToolContinuationSecondRound(t *testing.T) {
 				}
 			}
 			request := autoToolRequest(setup.model.ID, "最新新闻")
-			request.Stream = stream
+			request.Stream, request.LongOutputDefaultTokens = stream, 65536
 			if full {
 				request.FullOutput = true
 				request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, WrapDisabled: true}
@@ -764,7 +764,7 @@ func TestAutoToolContinuationExtendExcluded(t *testing.T) {
 			limit int64
 			raw   []string
 		}{
-			"官网续写 22": {autoOfficialSetup, 0, []string{longStream(ghost, longFinishFrame(22, "tok-1", 100, 32000, 32100)),
+			"官网续写 22": {autoOfficialSetup, 65536, []string{longStream(ghost, longFinishFrame(22, "tok-1", 100, 32000, 32100)),
 				longStream(longTextFrame("第二段", false), longFinishFrame(1, "", 100, 100, 200))}},
 			"延长计划 max_tokens": {func() autoFallbackSetup { return autoFallbackSetup{} }, 20000, []string{longStream(ghost, longFinishFrame(2, "", 10, 5, 15)),
 				longStream(longTextFrame("第二段", false), longFinishFrame(1, "", 10, 5, 15))}},
@@ -780,9 +780,7 @@ func TestAutoToolContinuationExtendExcluded(t *testing.T) {
 				model = setup.model.ID
 			}
 			request := autoToolRequest(model, "最新新闻")
-			if test.limit > 0 {
-				request.Config.MaxOutputTokens = &test.limit
-			}
+			request.LongOutputDefaultTokens = test.limit
 			if full {
 				request.FullOutput = true
 				request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, WrapDisabled: true}

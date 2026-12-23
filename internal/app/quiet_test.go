@@ -35,11 +35,10 @@ func quietLogLine(round int) string {
 // quietThoughtFrame 为只带一段思考的流帧（不带结束）
 const quietThoughtFrame = `[[[[[[null,"想一想",null,null,null,null,null,null,null,null,null,null,true]],"model"]]]]`
 
-// quietRequest 返回 long- 或 full- 请求（客户端上限 8192，“只救援”计划）
+// quietRequest 返回 long- 或 full- 请求（总上限 8192，“只救援”计划）
 func quietRequest(id string, full bool) aistudio.GenerateRequest {
 	request := deadlineRequest(id)
-	limit := int64(8192)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 8192
 	request.LongOutput, request.FullOutput = !full, full
 	return request
 }

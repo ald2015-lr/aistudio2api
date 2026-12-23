@@ -25,11 +25,10 @@ func rescueModel() (Model, GenerationDefaults) {
 	return model, GenerationDefaults{MaxOutputTokens: 8192}
 }
 
-// rescueRequest 为"只救援"计划的 long- 请求：客户端给出的上限 8192 一轮就够，不延长
+// rescueRequest 为"只救援"计划的 long- 请求：总上限 8192（LONG_OUTPUT_MAX_TOKENS）一轮就够，不延长
 func rescueRequest(model string) GenerateRequest {
 	request := longRequest(model, true)
-	limit := int64(8192)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 8192
 	return request
 }
 
@@ -137,7 +136,7 @@ func (body *gateBody) Close() error {
 }
 
 // TestRescueBreakContinues 第一轮正文后没有完成帧（第 10 行）：第 2 轮请求的 contents 末尾是逐字等于已写正文的模型轮加 ContinuationPrompt 原文；
-// 思考降到最低，输出上限 = 总上限 − 已输出；合并后的事件顺序正确，用量与结束事件只出现一次，第 2 轮的思考不输出
+// 思考降到最低，输出上限 = 总上限 − 已计入的输出；合并后的事件顺序正确，用量与结束事件只出现一次，第 2 轮的思考不输出
 func TestRescueBreakContinues(t *testing.T) {
 	model, defaults := rescueModel()
 	upstream := &longUpstream{streams: []string{
@@ -369,7 +368,7 @@ func TestRescueThoughtOnlyResend(t *testing.T) {
 				longStream(longTextFrame("正文", false), longFinishFrame(1, "", 10, 30, 50, 10)),
 			}}
 			request := longRequest(model.ID, true)
-			request.Config.MaxOutputTokens = &limit
+			request.LongOutputDefaultTokens = limit
 			request.Config.ReasoningEffort = "high"
 			events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			if len(calls) != 2 {
@@ -396,7 +395,7 @@ func TestRescueThoughtOnlyResend(t *testing.T) {
 		longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15)),
 	}}
 	request := longRequest(model.ID, true)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = limit
 	events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if finish := rescueFinish(events); len(calls) != 2 || finish.FinishReason != "max_tokens" || finish.ProviderReason != ProviderReasonInterrupted {
 		t.Fatalf("重发后仍只有思考：调用=%d 结束=%+v", len(calls), finish)
@@ -560,7 +559,7 @@ func TestRescueExtendAndPolicyFrame(t *testing.T) {
 	}
 	limit := int64(500)
 	full := longRequest(model.ID, true)
-	full.Config.MaxOutputTokens = &limit
+	full.LongOutputDefaultTokens = limit
 	upstream = &longUpstream{streams: []string{longStream(longTextFrame("写满了", false), longFinishFrame(2, "", 10, 500, 510)), stop}}
 	events, calls, _ = rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), full)
 	if finish := rescueFinish(events); len(calls) != 1 || finish.FinishReason != "max_tokens" || finish.ProviderReason != "" {
@@ -831,13 +830,16 @@ func TestRescueFinalReportClearsRound(t *testing.T) {
 	}
 }
 
-// TestRescueFirstRoundRequestUnchanged 第一层不改请求：只救援的计划（客户端上限一轮就够、LONG_OUTPUT_MAX_TOKENS=0 且没给上限）与结构化输出的
-// 只体面结束计划，第一轮编码出的请求体与不带 long- 的请求逐字节相同
+// TestRescueFirstRoundRequestUnchanged 第一层不改请求：只救援的计划（总上限一轮就够、LONG_OUTPUT_MAX_TOKENS=0）与结构化输出的只体面结束计划，第一轮
+// 编码出的请求体与最大输出相同的普通请求逐字节相同
 func TestRescueFirstRoundRequestUnchanged(t *testing.T) {
 	model, defaults := rescueModel()
 	limit := int64(4096)
 	for name, change := range map[string]func(*GenerateRequest){
-		"客户端上限一轮就够":                func(request *GenerateRequest) { request.Config.MaxOutputTokens = &limit },
+		"总上限小于单轮上限": func(request *GenerateRequest) {
+			request.Config.MaxOutputTokens, request.LongOutputDefaultTokens = &limit, limit
+		},
+		"总上限等于单轮上限":                func(request *GenerateRequest) { request.LongOutputDefaultTokens = 8192 },
 		"LONG_OUTPUT_MAX_TOKENS=0": func(request *GenerateRequest) {},
 		"结构化输出": func(request *GenerateRequest) {
 			request.Config.ResponseMIMEType = "application/json"
@@ -922,7 +924,7 @@ func TestRescueGuards(t *testing.T) {
 			upstream := &longUpstream{streams: test.streams}
 			request := rescueRequest(model.ID)
 			if test.limit > 0 {
-				request.Config.MaxOutputTokens = &test.limit
+				request.LongOutputDefaultTokens = test.limit
 			}
 			events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			summary, finish := summarizeLong(events), rescueFinish(events)

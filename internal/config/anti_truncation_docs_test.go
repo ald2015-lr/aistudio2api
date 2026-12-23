@@ -71,7 +71,7 @@ func TestAntiTruncationDocsDefaults(t *testing.T) {
 	want := map[string]string{
 		"ANTI_TRUNCATION_ENABLED": "true", "ANTI_TRUNCATION_MAX_ROUNDS": "5", "ANTI_TRUNCATION_NONSTREAM_FAILURE": "partial",
 		"ANTI_TRUNCATION_BLOCK_RETRIES": "3", "ANTI_TRUNCATION_BLOCK_SWITCH": "false", "ANTI_TRUNCATION_TAIL_CHECK": "fence,tag",
-		"FULL_OUTPUT_WRAP": "true", "LONG_OUTPUT_ENABLED": "true", "LONG_OUTPUT_MAX_TOKENS": "262144",
+		"FULL_OUTPUT_WRAP": "true", "LONG_OUTPUT_ENABLED": "true", "LONG_OUTPUT_MAX_TOKENS": "65536",
 	}
 	for key, value := range want {
 		if values[key] != value {
@@ -126,7 +126,9 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"前缀，本次经 Build 通道发送：自动续写与抗截断照常进行（各轮按 Gemini API 格式发送）", "app/long_output.go"},
 	{"模型名带 long- 前缀，但本次经 Build 通道发送：自动续写只在 Playground 通道进行，按普通请求处理", "app/long_output.go"},
 	{"前缀已识别，发送时按模型目录决定是否自动续写 | 客户端输出上限=", "app/long_output.go"},
-	{"未给出（能力码 91 的模型按官网续写总量，其他模型按 LONG_OUTPUT_MAX_TOKENS）", "app/long_output.go"},
+	{"（不改变总上限）", "app/long_output.go"},
+	{"（不改变总上限，经 Build 发送时除外）", "app/long_output.go"},
+	{" 不计入总上限）", "app/long_output.go"},
 	{" 前缀，但该模型经 Interaction 通道生成：自动续写只在 Playground GenerateContent 进行，按普通请求处理", "app/long_output.go"},
 	{"，仍扣住输出、写完一次性交付", "app/long_output.go"},
 	{"模型名带 full- 前缀，但 Interactions 入口的流式请求改为边写边发（按 long- 抗截断）：", "api/model_alias.go"},
@@ -230,7 +232,7 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{" 不超过官网续写的单轮上限 ", "aistudio/legacy_long.go"},
 	{"结构化输出（JSON Schema 或 JSON 模式）不能模拟续写", "aistudio/legacy_long.go"},
 	{"请求带 Google 内置工具（联网搜索、URL Context、地图、代码执行），来源与引用位置按单轮给出，不能模拟续写", "aistudio/legacy_long.go"},
-	{"客户端没有给出最大输出且 LONG_OUTPUT_MAX_TOKENS=0（不模拟续写）", "aistudio/legacy_long.go"},
+	{"LONG_OUTPUT_MAX_TOKENS=0（不延长）", "aistudio/legacy_long.go"},
 	{" 不超过模型单轮上限 ", "aistudio/legacy_long.go"},
 	{"本轮有工具调用，不续写", "aistudio/legacy_long.go"},
 	{"本轮有代码执行或媒体输出，不续写", "aistudio/legacy_long.go"},

@@ -266,12 +266,12 @@ func antiTruncationFieldsEqual(saved config.Config, active config.Config) bool {
 		saved.FullOutputWrap == active.FullOutputWrap
 }
 
-// longOutputSummary 为热更新日志里的 long- 自动续写设置：关闭时写“关闭”，开启时带默认总上限
+// longOutputSummary 为热更新日志里的 long- 自动续写设置：关闭时写“关闭”，开启时带总上限
 func longOutputSummary(enabled bool, maxTokens int) string {
 	if !enabled {
 		return "关闭"
 	}
-	return fmt.Sprintf("开启（默认总上限 %d）", maxTokens)
+	return fmt.Sprintf("开启（总上限 %d）", maxTokens)
 }
 
 // rpmLimitSummary 为热更新日志里的单账户每分钟上限：0 为关闭

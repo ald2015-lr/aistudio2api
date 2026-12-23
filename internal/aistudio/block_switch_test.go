@@ -390,11 +390,9 @@ func TestBlockSwitchGuarded(t *testing.T) {
 	budget.AntiTruncation.MaxRounds = 3
 	// 剩余额度：每轮输出 5 token，级 3 决定时（已输出 15）还剩 260，级 4 决定时（已输出 20）只剩 255
 	remaining := blockSwitchRequest(model.ID, true)
-	limit := int64(275)
-	remaining.Config.MaxOutputTokens = &limit
+	remaining.LongOutputDefaultTokens = 275
 	extend := longRequest(plainModel.ID, true)
-	huge := int64(1000000)
-	extend.Config.MaxOutputTokens = &huge
+	extend.LongOutputDefaultTokens = 1000000
 	extend.ResumeSwitch, extend.AntiTruncation = true, blockSwitchOptions()
 	var extended []string
 	for range longOutputMaxRounds - 4 {

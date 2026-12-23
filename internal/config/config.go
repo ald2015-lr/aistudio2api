@@ -400,10 +400,9 @@ type Config struct {
 	// LongOutputEnabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED，默认开启，保存后立即生效）：关闭时 long- 前缀照常解析，
 	// 按普通请求处理（不续写、不抗截断）；full- 不看这一项（由 AntiTruncationEnabled 决定）
 	LongOutputEnabled bool `json:"long_output_enabled"`
-	// LongOutputMaxTokens 为 long- 请求没有给出输出上限时、没有官网续写能力（能力码 91）的模型模拟续写的输出总上限
-	// （LONG_OUTPUT_MAX_TOKENS，默认 262144，即常见单轮上限 65536 的 4 倍；轮数约为它除以模型单轮上限，单轮更小的模型轮数更多，
-	// 一个请求最多 64 轮；0 表示不模拟续写，保存后立即生效）。
-	// 能力码 91 的模型按官网续写总量（模型目录的 inputTokenLimit），客户端给出输出上限时以客户端为准
+	// LongOutputMaxTokens 为 long-、full- 请求的输出总上限（正文与思考合计，LONG_OUTPUT_MAX_TOKENS，默认 65536，即官网单次请求最多的输出，保存后
+	// 立即生效）：对所有模型都固定按它（含能力码 91 的官网续写），客户端给出的最大输出不论大小都不改变它；轮数约为它除以模型单轮上限（一个请求最多
+	// 64 轮），0 表示不延长（写到模型单轮上限就结束，被掐断时照样救援）
 	LongOutputMaxTokens int `json:"long_output_max_tokens"`
 	// AntiTruncationEnabled 为 long-、full- 抗截断的总开关（ANTI_TRUNCATION_ENABLED，默认开启，保存后对新请求立即生效，docs/anti-truncation.md 3.2.3）：
 	// 关闭时 long- 回到只在写到单轮上限时续写（抗截断之前的规则），full- 去掉前缀按普通请求处理；普通请求不受影响。
@@ -2190,11 +2189,10 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 // defaultMinOutputTokens 为最大输出 token 下限的默认值：0 为不调整，客户端给出的最大输出原样生效，与官网相同（原先为 60000；.env 里明确写着的值照旧生效）
 const defaultMinOutputTokens = 0
 
-// defaultLongOutputMaxTokens 为 LONG_OUTPUT_MAX_TOKENS 的默认值：常见单轮上限 65536 的 4 倍（单轮 65536 的模型最多约 4 轮，即多占 3 次
-// 请求额度；单轮更小的模型轮数约为它除以单轮上限，一个请求最多 64 轮）；
+// defaultLongOutputMaxTokens 为 LONG_OUTPUT_MAX_TOKENS 的默认值：65536，即官网单次请求最多的输出（原先为 262144；.env 里明确写着的值照旧生效）；
 // maxLongOutputMaxTokens 为允许配置的最大值，与官网自动续写的总量（1048576）相同
 const (
-	defaultLongOutputMaxTokens = 262144
+	defaultLongOutputMaxTokens = 65536
 	maxLongOutputMaxTokens     = 1048576
 )
 

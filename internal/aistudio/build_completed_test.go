@@ -210,12 +210,12 @@ func buildBreakRun(t *testing.T, unary bool, request GenerateRequest, responses 
 	return collectEvents(t, events), notes, upstream.calls()
 }
 
-// buildBreakRequest 为经 Build 发送的请求：prefix 为 long-、full- 或空（普通请求）。客户端给出的上限 8192 一轮就够（只救援的计划）
+// buildBreakRequest 为经 Build 发送的请求：prefix 为 long-、full- 或空（普通请求，客户端给出的上限 8192）。总上限 8192 一轮就够（只救援的计划）
 func buildBreakRequest(prefix string) GenerateRequest {
 	request := regenRequest("test")
 	limit := int64(8192)
 	request.Config.MaxOutputTokens = &limit
-	request.LongOutput, request.FullOutput = prefix == "long-", prefix == "full-"
+	request.LongOutput, request.FullOutput, request.LongOutputDefaultTokens = prefix == "long-", prefix == "full-", 8192
 	return request
 }
 

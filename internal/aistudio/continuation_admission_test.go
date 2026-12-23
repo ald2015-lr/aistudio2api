@@ -315,7 +315,7 @@ func TestPrefillRejectedResendWaitsWindow(t *testing.T) {
 		client := longClient(t, upstream, model, defaults)
 		ctx, progress := observeProgress(ContextWithAccountLease(context.Background(), lease), nil)
 		request := longRequest(model.ID, true)
-		request.LongOutputDefaultTokens = 300
+		request.LongOutputDefaultTokens = 356
 		summary := runLongWith(t, client, ctx, request)
 		if summary.text != "第一段第二段" || len(summary.errs) != 0 {
 			t.Fatalf("正文=%q 错误=%v", summary.text, summary.errs)
@@ -520,18 +520,16 @@ func TestLongOutputSkippedReason(t *testing.T) {
 	upstream := &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(1, "", 10, 80, 90))}}
 	request := longRequest(model.ID, true)
 	request.Config.ResponseModalities = []ResponseModality{ResponseModalityText, ResponseModalityImage}
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 356
 	_, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 1 || len(progress) != 1 || progress[0].Stage != ContinuationSkipped || !strings.Contains(progress[0].Stop, "非文本输出") {
 		t.Fatalf("调用=%d 进度=%+v，期望报告一次建不出计划的原因", len(calls), progress)
 	}
-	// 客户端上限不超过单轮上限：建只救援的计划（不报告不续写），第一轮正常结束时只有第一轮开始的进度与一个空的最终结果（生成服务据此清除
+	// 总上限不超过单轮上限：建只救援的计划（不报告不续写），第一轮正常结束时只有第一轮开始的进度与一个空的最终结果（生成服务据此清除
 	// 第一轮登记的结束函数，不写日志），不多一行“第 1 轮结束”
-	limit := int64(80)
 	upstream = &longUpstream{streams: []string{longStream(longTextFrame("一", false), longFinishFrame(2, "", 10, 80, 90))}}
 	request = longRequest(model.ID, true)
-	request.Config.MaxOutputTokens = &limit
-	request.LongOutputDefaultTokens = 300
+	request.LongOutputDefaultTokens = 80
 	_, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	if len(calls) != 1 || len(progress) != 2 || progress[0].Stage != ContinuationFirstRound || progress[0].Interrupt == nil ||
 		progress[1].Stage != ContinuationResult || progress[1].Result != "" || progress[1].Recovery != "" || progress[1].Stop != "" {

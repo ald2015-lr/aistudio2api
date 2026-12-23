@@ -810,7 +810,7 @@ func TestAutoToolUpstreamAfterSecondRound(t *testing.T) {
 			}
 		}
 		request := autoToolRequest(setup.model.ID, "网络搜索最新新闻")
-		request.FullOutput, request.ResumeSwitch = true, true
+		request.FullOutput, request.ResumeSwitch, request.LongOutputDefaultTokens = true, true, 65536
 		request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, WrapDisabled: true}
 		state := NewAutoToolState()
 		gotSetup, gotProgress := autoCaptureProgress(autoWithState(setup, state))

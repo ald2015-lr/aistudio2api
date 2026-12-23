@@ -17,10 +17,17 @@ import (
 // 抗截断第 3 步 at3a（full- 一次性交付，docs/anti-truncation.md 3.7 与第 5 节第 3 步第 2、3 条，含 3a）的 aistudio 测试：假上游按调用顺序返回
 // 预先写好的 GenerateContent 流，Generate 扣住内容事件、写完或救不回时一次放出，扣住即算已交出（D），错误出口的三种处理与失败方式
 
-// fullRequest 为“只救援”计划的 full- 请求（客户端给出的上限 8192 一轮就够）
+// fullRequest 为“只救援”计划的 full- 请求（总上限 8192 一轮就够）
 func fullRequest(model string) GenerateRequest {
 	request := rescueRequest(model)
 	request.LongOutput, request.FullOutput = false, true
+	return request
+}
+
+// planlessFullRequest 为模型目录没有单轮上限、建不出续写计划的 full- 请求：按普通请求发送，最大输出为客户端给出的 8192
+func planlessFullRequest(model string) GenerateRequest {
+	request := fullRequest(model)
+	request.Config.MaxOutputTokens = clientMax(8192)
 	return request
 }
 
@@ -155,7 +162,7 @@ func TestFullOutputPlanlessBreak(t *testing.T) {
 		return map[int]io.ReadCloser{0: &interruptedBody{data: strings.NewReader("[[" + longTextFrame("第一段", false))}}
 	}
 	upstream := &longUpstream{streams: []string{"", "不应重发"}, bodies: body()}
-	events, calls, progress := fullObserved(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), fullRequest(model.ID))
+	events, calls, progress := fullObserved(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), planlessFullRequest(model.ID))
 	summary, finish := summarizeLong(events), rescueFinish(events)
 	if len(calls) != 1 || calls[0].request.endMarker || summary.text != "第一段" || len(summary.errs) != 0 || finish.FinishReason != "max_tokens" ||
 		finish.ProviderReason != ProviderReasonInterrupted || finish.ContinuationErr == nil || len(summary.usages) != 1 {
@@ -178,7 +185,7 @@ func TestFullOutputPlanlessBreak(t *testing.T) {
 	// 失败方式 error：扣住的内容丢掉，交出 *AntiTruncationFailedError（原因 interrupted，包着原错误）；失败进度同样处理账号状态（错误作为首个
 	// 事件交给生成服务，生成服务对它不再按首事件错误处理），失败与结果各报告一次
 	upstream = &longUpstream{streams: []string{"", "不应重发"}, bodies: body()}
-	request := fullRequest(model.ID)
+	request := planlessFullRequest(model.ID)
 	request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 5, FailureError: true}
 	events, calls, progress = fullObserved(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), request)
 	var antiFailed *AntiTruncationFailedError
@@ -194,7 +201,7 @@ func TestFullOutputPlanlessBreak(t *testing.T) {
 	}
 	// 不带 full- 的同样请求：与现在相同（交出正文后流内报错，不重发）
 	upstream = &longUpstream{streams: []string{"", "不应重发"}, bodies: body()}
-	plain := fullRequest(model.ID)
+	plain := planlessFullRequest(model.ID)
 	plain.FullOutput = false
 	events, calls, progress = fullObserved(t, longClient(t, upstream, model, defaults), upstream, variantContext(context.Background()), plain)
 	if summary := summarizeLong(events); len(calls) != 1 || summary.text != "第一段" || len(summary.errs) != 1 || len(summary.finishes) != 0 || len(progress) != 0 {
@@ -481,7 +488,7 @@ func TestFullOutputPlanlessInterruptHeld(t *testing.T) {
 					}()
 				}
 			})
-			request := fullRequest(model.ID)
+			request := planlessFullRequest(model.ID)
 			request.AntiTruncation = &AntiTruncationOptions{MaxRounds: 5, FailureError: test.failure}
 			events, err := longClient(t, upstream, model, GenerationDefaults{}).Generate(ctx, request)
 			if err != nil {
@@ -553,7 +560,7 @@ func TestFullOutputPlanlessEndBeforeRelease(t *testing.T) {
 		mu.Unlock()
 		close(ended)
 	})
-	events, err := longClient(t, upstream, model, GenerationDefaults{}).Generate(ctx, fullRequest(model.ID))
+	events, err := longClient(t, upstream, model, GenerationDefaults{}).Generate(ctx, planlessFullRequest(model.ID))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -592,8 +599,7 @@ func TestFullOutputRoundEndReport(t *testing.T) {
 		upstream := &longUpstream{streams: []string{longStream(longTextFrame("写完了。", false), longFinishFrame(1, "", 10, 5, 15))}}
 		request := longRequest(model.ID, test.long)
 		request.FullOutput = test.full
-		limit := int64(1000)
-		request.Config.MaxOutputTokens = &limit
+		request.LongOutputDefaultTokens = 1000
 		events, _, progress := fullObserved(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 		if summary := summarizeLong(events); summary.text != "写完了。" || len(roundEnds(progress)) != test.ends {
 			t.Fatalf("%s：汇总=%+v 轮末进度=%+v", test.name, summary, roundEnds(progress))

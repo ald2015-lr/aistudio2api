@@ -77,6 +77,9 @@ func TestClientLimitRequiredTool(t *testing.T) {
 		{name: "建不出续写计划的full-", client: 16, first: cut, unlimited: true, change: func(r *GenerateRequest) { r.FullOutput = true },
 			want: "reasoning(thinking) text(plain answer) usage finish(max_tokens)"},
 		{name: "抗截断关闭的long-", client: 16, first: cut, change: func(r *GenerateRequest) { r.LongOutput, r.AntiTruncation = true, legacyOptions() }},
+		{name: "建不出续写计划的抗截断关闭的long-", client: 16, first: cut, unlimited: true,
+			change: func(r *GenerateRequest) { r.LongOutput, r.AntiTruncation = true, legacyOptions() },
+			want:   "reasoning(thinking) text(plain answer) usage finish(max_tokens)"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &regenUpstream{responses: []func() (*RPCResponse, error){

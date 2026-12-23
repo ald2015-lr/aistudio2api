@@ -362,8 +362,8 @@ type GenerateRequest struct {
 	// 结束标记与判定表相同）；总时长不随续写重新计算、租约不标记 long-（只带 full- 时）。与 LongOutput 可以同时为真（两个前缀叠加：
 	// 交付按 full-，总时长与账号排空按 long-）。Interaction 通道按普通请求处理
 	FullOutput bool `json:"-"`
-	// LongOutputDefaultTokens 为 long- 请求没有给出输出上限时、模型目录没有官网续写能力（能力码 91）的模型的输出总上限
-	// （LONG_OUTPUT_MAX_TOKENS，由生成服务填写）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
+	// LongOutputDefaultTokens 为 long-、full- 请求的输出总上限（LONG_OUTPUT_MAX_TOKENS，由生成服务填写）：对所有模型都固定按它，客户端给出的输出上限
+	// 不改变它（见 longOutputTotal）；0 表示按模型单轮上限，不延长（截断时仍按抗截断救援，见 continuation.go）
 	LongOutputDefaultTokens int64 `json:"-"`
 	// AntiTruncation 为抗截断参数（long-、full- 请求由生成服务按 ANTI_TRUNCATION_*、FULL_OUTPUT_WRAP 在请求开始时填写，见 app/long_output.go 的
 	// prepareAntiTruncation）；为 nil 时按默认值（每请求最多救援 AntiTruncationDefaultRounds 轮、救不回时交出已写内容、full- 用工具包裹），不参与编码

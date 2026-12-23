@@ -1608,7 +1608,7 @@ func (admin *runtimeAdmin) UpdateRuntimeConfig(_ context.Context, value api.Runt
 	if value.AbnormalFinishError != nil {
 		abnormalFinishError = *value.AbnormalFinishError
 	}
-	// 自动续写：旧版页面保存时不带这些字段，沿用现值（默认总上限可以为 0，不能用零值判断是否缺省）
+	// 自动续写：旧版页面保存时不带这些字段，沿用现值（总上限可以为 0，不能用零值判断是否缺省）
 	longOutputEnabled, longOutputMaxTokens := saved.LongOutputEnabled, saved.LongOutputMaxTokens
 	if value.LongOutputEnabled != nil {
 		longOutputEnabled = *value.LongOutputEnabled

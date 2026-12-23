@@ -320,7 +320,8 @@ func TestPlainOfficialPrefixDisabled(t *testing.T) {
 			plainOfficialFrames("第一段的正文，", 2, "tok-1", 32768), plainOfficialFrames("第二段写到上限", 2, "tok-2", 27232),
 		}}
 		service := plainOfficialService(t, upstream)
-		service.setLongOutput(long, 262144)
+		// 抗截断关闭的 long- 按总上限（LONG_OUTPUT_MAX_TOKENS）写，设成与客户端的值相同才与普通请求发同样的请求
+		service.setLongOutput(long, 60000)
 		service.setAntiTruncation(antiTruncationSettings{enabled: antiTruncation, maxRounds: aistudio.AntiTruncationDefaultRounds, wrap: true})
 		body := strings.Replace(plainOfficialEndpoints[0].body(`,"max_tokens":60000`), plainOfficialModelID, prefix+plainOfficialModelID, 1)
 		status, reply, entry := plainOfficialPost(t, service, plainOfficialEndpoints[0].path, body)

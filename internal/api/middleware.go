@@ -518,7 +518,8 @@ func (metadata *accessLogMetadata) setModelConfigLocked(config aistudio.Generati
 	metadata.maxOutputAdjusted = adjusted
 }
 
-// maxOutputLocked 返回最大输出一栏：客户端的值（没给时为“默认”），发送时被下限提高时追加“，已提高到 N”，按官网分段时被封顶追加“，已封顶到 N”
+// maxOutputLocked 返回最大输出一栏：客户端的值（没给时为“默认”），发送时被下限提高时追加“，已提高到 N”，按官网分段时被封顶追加“，已封顶到 N”，
+// long-、full- 请求按总上限（LONG_OUTPUT_MAX_TOKENS）发送时照两者的大小写其中一种
 // （tools/diag_truncation.sh 按这两种写法取实际值，tools/diag_regen.sh 去掉它们只留客户端的值）；调用方持有 metadata.mu
 func (metadata *accessLogMetadata) maxOutputLocked() string {
 	if metadata.maxOutputAdjusted <= 0 {
@@ -531,8 +532,9 @@ func (metadata *accessLogMetadata) maxOutputLocked() string {
 	return metadata.maxOutputTokens + verb + strconv.FormatInt(metadata.maxOutputAdjusted, 10)
 }
 
-// SetAccessLogMaxOutputAdjusted 记下这次尝试发送时采用的最大输出 adjusted：被下限（MIN_OUTPUT_TOKENS）提高到的值（不超过所选账户的模型上限），或不带前缀的
-// 请求按官网分段时封顶到的总上限，两样都没有时为 0。每次尝试都写，请求日志以最后一次尝试为准。还没有发送过时不写（request.started 只有客户端的值）
+// SetAccessLogMaxOutputAdjusted 记下这次尝试发送时采用的最大输出 adjusted：被下限（MIN_OUTPUT_TOKENS）提高到的值（不超过所选账户的模型上限），不带前缀的
+// 请求按官网分段时封顶到的总上限，或 long-、full- 请求的总上限（与客户端的值不同时），都没有时为 0。每次尝试都写，请求日志以最后一次尝试
+// 为准。还没有发送过时不写（request.started 只有客户端的值）
 func SetAccessLogMaxOutputAdjusted(ctx context.Context, adjusted int64) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()

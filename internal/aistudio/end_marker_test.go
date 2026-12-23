@@ -686,9 +686,11 @@ func TestEndMarkerScope(t *testing.T) {
 		{name: "结构化输出", prepare: func(request *GenerateRequest) { request.Config.ResponseMIMEType = "application/json" },
 			stream: longStream(longTextFrame(`{"a":1}`, false), longFinishFrame(1, "", 10, 5, 15)), skip: "结构化输出"},
 		{name: "官网续写计划", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
-			request.Model, request.Config.MaxOutputTokens = argon.ID, nil
+			request.Model, request.LongOutputDefaultTokens = argon.ID, 65536
 		}, skip: "官网续写计划"},
-		{name: "目录没有单轮上限", defaults: &GenerationDefaults{}, skip: "建不出续写计划（模型目录没有单轮输出上限）"},
+		{name: "目录没有单轮上限", defaults: &GenerationDefaults{}, prepare: func(request *GenerateRequest) {
+			request.Config.MaxOutputTokens = clientMax(8192)
+		}, skip: "建不出续写计划（模型目录没有单轮输出上限）"},
 		{name: "要求非文本输出", prepare: func(request *GenerateRequest) {
 			request.Config.ResponseModalities = []ResponseModality{ResponseModalityAudio}
 		}, skip: "建不出续写计划（请求要求非文本输出）"},
@@ -698,9 +700,7 @@ func TestEndMarkerScope(t *testing.T) {
 		{name: "tool_choice=none", prepare: prepareTools(Tools{Functions: lookup, ToolConfig: ToolConfig{Mode: "none"}})},
 		{name: "历史里有函数调用", prepare: func(request *GenerateRequest) { request.Contents = markerHistory() }, history: 1},
 		{name: "停止序列", prepare: func(request *GenerateRequest) { request.Config.StopSequences = []string{"不会出现"} }},
-		{name: "LONG_OUTPUT_MAX_TOKENS=0 且客户端没给上限", prepare: func(request *GenerateRequest) {
-			request.Config.MaxOutputTokens, request.LongOutputDefaultTokens = nil, 0
-		}},
+		{name: "LONG_OUTPUT_MAX_TOKENS=0", prepare: func(request *GenerateRequest) { request.LongOutputDefaultTokens = 0 }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			model, defaults := toolRescueModel()
@@ -1202,7 +1202,7 @@ func TestEndMarkerFenceAcrossRounds(t *testing.T) {
 			upstream := &longUpstream{streams: test.streams, literal: true}
 			request := rescueRequest(model.ID)
 			if test.limit > 0 {
-				request.Config.MaxOutputTokens = &test.limit
+				request.LongOutputDefaultTokens = test.limit
 			}
 			if test.prefill != "" {
 				request.Contents = append(request.Contents, Content{Role: RoleAssistant, Parts: []Part{{Text: test.prefill}}})
@@ -1269,7 +1269,7 @@ func TestEndMarkerBreakInsideMarker(t *testing.T) {
 			upstream := &longUpstream{streams: test.streams, literal: true}
 			request := rescueRequest(model.ID)
 			if test.limit > 0 {
-				request.Config.MaxOutputTokens = &test.limit
+				request.LongOutputDefaultTokens = test.limit
 			}
 			events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 			summary := summarizeLong(events)
@@ -1332,9 +1332,11 @@ func TestEndMarkerUnmarkedKeepsLiteral(t *testing.T) {
 			request.Tools = prepared.Tools
 		}, stream: longStream(longTextFrame("查一下。\n[[END]]", false), guardCallFrame, stop), text: "查一下。\n[[END]]"},
 		{name: "官网续写计划", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
-			request.Model, request.Config.MaxOutputTokens = argon.ID, nil
+			request.Model, request.LongOutputDefaultTokens = argon.ID, 65536
 		}, stream: longStream(longTextFrame("回答。\n[[END]]", false), stop), text: "回答。\n[[END]]"},
-		{name: "目录没有单轮上限", defaults: &GenerationDefaults{}, stream: longStream(longTextFrame("回答。\n[[END]]", false), stop), text: "回答。\n[[END]]"},
+		{name: "目录没有单轮上限", defaults: &GenerationDefaults{}, prepare: func(request *GenerateRequest) {
+			request.Config.MaxOutputTokens = clientMax(8192)
+		}, stream: longStream(longTextFrame("回答。\n[[END]]", false), stop), text: "回答。\n[[END]]"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			model, defaults := toolRescueModel()

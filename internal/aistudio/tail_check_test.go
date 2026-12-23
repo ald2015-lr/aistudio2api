@@ -1198,8 +1198,8 @@ func TestTailCheckTildeDivider(t *testing.T) {
 func TestTailCheckExcluded(t *testing.T) {
 	stop := longFinishFrame(1, "", 10, 5, 15)
 	open := "示例：\n```go\nx := 1"
-	// noLimit 去掉客户端的输出上限：官网续写按目录的总量（超过 32768 才建官网续写计划）
-	noLimit := func(request *GenerateRequest) { request.Config.MaxOutputTokens = nil }
+	// official 把总上限设到 32768 以上：能力码 91 的模型建官网续写计划
+	official := func(request *GenerateRequest) { request.LongOutputDefaultTokens = 65536 }
 	tools := func(mode string) func(*GenerateRequest) {
 		return func(request *GenerateRequest) {
 			request.Tools = Tools{Functions: []FunctionDeclaration{{Name: "lookup", Parameters: []byte(`{"type":"object"}`)}}}
@@ -1215,10 +1215,10 @@ func TestTailCheckExcluded(t *testing.T) {
 		skip    []string
 	}{
 		{name: "官网续写计划", model: longArgonModel, streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,
-			modify: noLimit},
+			modify: official},
 		{name: "官网续写中途断开之后", model: longArgonModel, streams: []string{
 			longStream(longTextFrame(open, false)), longStream(longTextFrame("\ny := 2", false), stop),
-		}, calls: 2, modify: noLimit},
+		}, calls: 2, modify: official},
 		{name: "结构化输出", streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,
 			modify: func(request *GenerateRequest) { request.Config.ResponseMIMEType = "application/json" }},
 		{name: "必须调用", model: toolRescueModel, streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,

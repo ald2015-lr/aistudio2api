@@ -410,6 +410,16 @@ type wrapRun struct {
 	instruction string
 	// lost 为上一次还原出正文以来，写到单轮上限、被切断的那段整段丢失的轮数（W3 的延长只放行连续 1 次，见 decodeRounds 的 wrapLost）
 	lost int
+	// waived 为写到上限的各轮里丢掉、没有计入总上限的正文 token 合计（见 waive）；还没有正文就从头写时清零（之前各轮作废），换号接着写时照带
+	waived int64
+}
+
+// waive 记下写到上限的一轮丢掉的正文 token（lost），返回其中仍要计入总上限的部分：一个请求这样不计入的合计最多一个总上限 total，超出的照计。
+// 丢得不太多时正文照样写到总上限，每轮都丢掉大半时请求也一定收敛：包裹轮写到上限的输出合计不超过总上限的 2 倍（从头写之前作废的一轮另算）
+func (run *wrapRun) waive(lost, total int64) int64 {
+	allowed := min(lost, max(total-run.waived, 0))
+	run.waived += allowed
+	return lost - allowed
 }
 
 // newWrapRun 为第一轮发出的请求用了包裹的 Generate 建立跨轮状态（ctx 为续写循环的上下文），没有包裹时返回 nil
@@ -1030,7 +1040,7 @@ func (run *rescueRun) judgeWrap(plan *longOutputPlan, outcome roundOutcome, wrap
 
 // wrapThoughtVerdict 为 3.6.5 的 W11 在已有正文之后（S>0）：续写轮只有思考。思考耗尽重发（每请求 1 次，占救援轮数，由同因护栏检查），回到上一批的
 // 回执（docs/anti-truncation.md 3.6.6：历史不加东西，最新一批最后一条回执的指令与上一轮相同，见 decodeRounds），思考降到最低。plain 为假：输出上限
-// 与其他救援轮相同（min(单轮上限, 总上限 − 已输出)，不像还没有正文时那样作废第一轮的配额），剩余输出额度护栏照常
+// 与其他救援轮相同（min(单轮上限, 总上限 − 已计入的输出)，不像还没有正文时那样作废之前各轮；只有思考的这一轮不计入），剩余输出额度护栏照常
 func (run *rescueRun) wrapThoughtVerdict(plan *longOutputPlan, reason string) roundVerdict {
 	verdict := run.thoughtVerdict(plan, reason)
 	verdict.plain = false

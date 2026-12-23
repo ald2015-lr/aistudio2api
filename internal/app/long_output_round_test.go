@@ -131,7 +131,9 @@ func TestLongOutputRuntimeRoundDeadlines(t *testing.T) {
 				states := watchRequestStates(t, service)
 				gc := newGenerateContext(service.lifecycle, time.Now(), test.idle, test.total)
 				request := deadlineRequest("req-long-deadline")
-				request.LongOutput, request.LongOutputDefaultTokens = true, 300
+				request.LongOutput, request.LongOutputDefaultTokens = true, 356
+				// 不发救援轮：到期的这一轮之后就结束
+				request.AntiTruncation = &aistudio.AntiTruncationOptions{MaxRounds: 0}
 				result := runDeadlineRequest(t, service, states, request, gc)
 				if result.err != nil || result.errEvents != 0 || result.state != "completed" {
 					t.Fatalf("err=%v 错误事件=%d state=%s，期望第二轮被结束后按 max_tokens 正常完成: %v",
@@ -253,7 +255,7 @@ func longChannelService(t *testing.T, accounts ...string) (*trackedService, *ais
 func runLongChannelRequest(t *testing.T, service *trackedService, recorder *channelRecorder, id string) []string {
 	t.Helper()
 	request := aistudio.GenerateRequest{
-		ID: id, Model: streamTestModel, LongOutput: true, LongOutputDefaultTokens: 300,
+		ID: id, Model: streamTestModel, LongOutput: true, LongOutputDefaultTokens: 356,
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
 	}
 	before := len(recorder.called())
@@ -313,7 +315,7 @@ func TestLongOutputNotUsedAsBuildProbe(t *testing.T) {
 	*now = now.Add(buildPauseInterval + time.Minute + buildProbeRelax)
 	upstream.recovered.Store(true)
 	request := aistudio.GenerateRequest{
-		ID: "req-long-probe", Model: buildOffShared, LongOutput: true, LongOutputDefaultTokens: 300,
+		ID: "req-long-probe", Model: buildOffShared, LongOutput: true, LongOutputDefaultTokens: 356,
 		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}},
 	}
 	requestCtx, requestCancel := context.WithTimeout(service.lifecycle, 20*time.Second)

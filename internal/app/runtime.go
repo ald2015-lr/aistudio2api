@@ -3260,8 +3260,8 @@ type trackedService struct {
 	cooldownsPublishPending   atomic.Bool
 	// minOutputTokens 为最大输出 token 的下限（MIN_OUTPUT_TOKENS，可热更新）
 	minOutputTokens atomic.Int64
-	// longOutputEnabled 为模型名带 long- 前缀时是否自动续写（LONG_OUTPUT_ENABLED，可热更新）；longOutputMaxTokens 为没有官网续写能力的
-	// 模型在客户端没有给出输出上限时的输出总上限（LONG_OUTPUT_MAX_TOKENS，可热更新），见 long_output.go
+	// longOutputEnabled 为模型名带 long- 前缀时是否自动续写（LONG_OUTPUT_ENABLED，可热更新）；longOutputMaxTokens 为 long-、full-
+	// 请求的输出总上限（LONG_OUTPUT_MAX_TOKENS，可热更新；对所有模型固定按它，不随客户端给出的最大输出变），见 long_output.go
 	longOutputEnabled   atomic.Bool
 	longOutputMaxTokens atomic.Int64
 	// antiTruncation 为抗截断的 7 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
@@ -5542,7 +5542,7 @@ func (service *trackedService) generateWithRetry(
 	// 每次运行（MODEL_FALLBACKS 改用的目标模型等）都会再进一次，放在那里会各自从头计。护栏只对抗截断范围内的请求起作用；普通请求只用它给
 	// 每请求一行的日志去重（最大输出截到单轮上限，见 aistudio/output_limit.go）
 	requestCtx = aistudio.ContextWithSameCauseGuard(requestCtx, aistudio.NewSameCauseGuard())
-	// 每次尝试发送前报告最大输出采用的实际值（被下限提高，或按官网分段时被封顶；都没有时为 0），访问日志按最后一次尝试写“已提高到”“已封顶到”
+	// 每次尝试发送前报告最大输出采用的实际值（被下限提高，按官网分段时被封顶，或 long-、full- 请求的总上限；都没有时为 0），访问日志按最后一次尝试写“已提高到”“已封顶到”
 	requestCtx = aistudio.ContextWithAdjustedOutputObserver(requestCtx, func(adjusted int64) {
 		api.SetAccessLogMaxOutputAdjusted(accessCtx, adjusted)
 	})

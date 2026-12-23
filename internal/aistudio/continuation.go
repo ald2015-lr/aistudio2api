@@ -14,7 +14,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/replytail"
 )
 
-// 模型名带 long- 前缀的请求的自动续写与抗截断（long- 前缀的解析见 api 包 model_alias.go，开关与默认总上限见 LONG_OUTPUT_*；
+// 模型名带 long- 前缀的请求的自动续写与抗截断（long- 前缀的解析见 api 包 model_alias.go，开关与总上限见 LONG_OUTPUT_*；
 // 抗截断的判定见 rescue.go 与 docs/anti-truncation.md）。
 //
 // 在 Playground GenerateContent 与 Build（Gemini API 经代理，第 4 步起，各轮按 Gemini API 格式编码，见 build.go 的 buildRoundWire）通道进行
@@ -31,7 +31,7 @@ import (
 //     单轮上限按模型目录的单轮上限，用量、接缝、停止规则与预填充都按模拟续写，结束标记与工具包裹照官网计划的原样（都不加）；
 //   - 模拟续写：其他模型（或能力码 91 的模型总上限不超过 32768）。总上限超过单轮上限时，本轮以 max_tokens 结束（达到单轮上限、总输出还没到
 //     总上限）、有新的正文且没有客户端函数调用与媒体输出时发延长轮（代码执行与搜索来源不再停止续写）；总上限不超过单轮上限时为“只救援”
-//     的计划（不延长，第一轮请求与普通请求逐字节相同）。上游断流、空闲期限到期、以 other/unspecified/工具类原因或 MALFORMED_RESPONSE 半截
+//     的计划（不延长，第一轮请求与没给最大输出的普通请求逐字节相同，总上限更小时只有最大输出不同）。上游断流、空闲期限到期、以 other/unspecified/工具类原因或 MALFORMED_RESPONSE 半截
 //     结束、只交出了思考等情形按判定表发救援轮（每请求最多 ANTI_TRUNCATION_MAX_ROUNDS 轮，默认 5，0 到 8，见 rescue.go）。延长轮与救援轮都把已输出的正文
 //     （与代码执行片段，按片段，去掉签名）作为模型轮放在历史末尾（只交出了思考、还没有正文时不带模型轮），是否原样以模型轮结尾与客户端预填充
 //     共用 prefill.go 的同一套规则：名单与判断函数
@@ -129,8 +129,9 @@ type ContinuationProgress struct {
 	// RoundFinish 为刚结束这一轮的上游结束原因（22 为 continuation）
 	RoundFinish string
 	// RoundInput 为这一轮上游报告的输入 token（模拟续写的后续轮次含发回上游的已输出正文）；RoundOutput 为这一轮的输出 token
-	// （正文与思考），Output 为到这一轮为止各轮累计，Total 为输出总上限
-	RoundInput, RoundOutput, Output, Total int64
+	// （正文与思考），Output 为到这一轮为止各轮累计，Total 为输出总上限；Uncounted 为累计里不计入总上限的部分（救援轮的思考、没有交给客户端的
+	// 正文，与从头重写之前的各轮，见 decodeRounds 的 spent），没有时为 0
+	RoundInput, RoundOutput, Output, Total, Uncounted int64
 	// Next 为接着发下一轮；Stop 为不再续写的原因（Next 为假时）
 	Next bool
 	Stop string
@@ -233,15 +234,17 @@ type longOutputPlan struct {
 	// full 为 full- 请求（一次性交付，Generate 扣住整篇回复，见 full_output.go）：只带 full- 时第一轮就结束不报告这一轮结束（时间线不多一行，
 	// 见 decodeRounds），延长轮不标记租约服务 long- 请求
 	full bool
-	// extend 为允许延长轮（总上限超过单轮上限；官网续写恒为真）；为假时是“只救援”的计划（或结构化输出的“只体面结束”计划），
-	// 第一轮请求不改（与普通请求逐字节相同）
+	// extend 为允许延长轮（总上限超过单轮上限；官网续写恒为真）；为假时是“只救援”的计划（或结构化输出的“只体面结束”计划），一轮就能写到总上限
 	extend bool
+	// refill 为“只救援”的计划里，这一轮有白耗的输出（没有计入总上限）时写到本轮上限仍可再写一轮，补足到总上限（见 decodeRounds 的 fullRound）；
+	// LONG_OUTPUT_MAX_TOKENS=0（不延长）时为假
+	refill bool
 	// structured 为结构化输出的“只体面结束”计划：不延长、不发救援轮，需要救援时按 3.16 体面结束
 	structured bool
 	// model 为目录模型 ID（原生续写的名单、拒绝记忆与准入的冷却范围都按它）
 	model string
-	// total 为输出总上限（正文与思考合计；不延长的计划为第一轮实际发送的上限）；roundLimit 为单轮上限（官网续写为 32768，模拟续写为
-	// 模型目录的输出上限）；catalogLimit 为模型目录的单轮输出上限（官网续写计划记下，中途断开改用模拟续写之后按它，见 afterOfficialBreak）
+	// total 为输出总上限（正文与思考合计，见 longOutputTotal；不延长的计划为 min(总上限, 单轮上限)，即第一轮发送的上限）；roundLimit 为单轮上限
+	// （官网续写为 32768，模拟续写为模型目录的输出上限）；catalogLimit 为模型目录的单轮输出上限（官网续写计划记下，中途断开改用模拟续写之后按它，见 afterOfficialBreak）
 	total, roundLimit, catalogLimit int64
 	// prefill 为模拟续写下一轮原样以模型轮结尾（能原生预填充的模型；上游拒绝后改为假）
 	prefill bool
@@ -249,20 +252,58 @@ type longOutputPlan struct {
 	broken bool
 }
 
+// longOutputTotal 返回 long-、full- 请求的输出总上限（正文与思考合计）：对所有模型都固定取 LONG_OUTPUT_MAX_TOKENS（默认 65536，即官网单次请求最多的
+// 输出），客户端给出的最大输出不论大小都不改变它，也不改变单轮发给上游的上限；0 为不延长，按模型的单轮上限（所有者 12-23，docs/anti-truncation.md
+// 3.4“每个请求的总上限”）
+func longOutputTotal(request GenerateRequest, defaults GenerationDefaults) int64 {
+	if request.LongOutputDefaultTokens > 0 {
+		return request.LongOutputDefaultTokens
+	}
+	return defaults.MaxOutputTokens
+}
+
+// officialOutputTotal 返回 long-、full- 请求在有官网续写能力（能力码 91）的模型上的总上限（longOutputTotal，不超过官网对这个模型的续写总量）：超过官网
+// 每段的 32768 时按官网分段。模型没有官网续写能力，或 LONG_OUTPUT_MAX_TOKENS=0（不延长）时为 0
+func officialOutputTotal(request GenerateRequest, defaults GenerationDefaults) int64 {
+	if defaults.ContinuedOutputTokens <= 0 || request.LongOutputDefaultTokens <= 0 {
+		return 0
+	}
+	return min(longOutputTotal(request, defaults), max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens))
+}
+
+// longOutputUnsupported 返回 long-、full- 请求建不出续写计划的原因（按普通请求发送，客户端的最大输出照普通请求的规则），能建时为空串：模型经 Interaction
+// 生成，图片、语音、转写请求或要求非文本输出，模型目录没有单轮上限
+func longOutputUnsupported(config GenerationConfig, defaults GenerationDefaults) string {
+	switch {
+	case defaults.InteractionStream:
+		return "该模型经 Interaction 通道生成"
+	case defaults.ImageRoute:
+		return "该模型是图片模型"
+	case defaults.MaxOutputTokens <= 0:
+		return "模型目录没有单轮输出上限"
+	case config.SpeechConfig != nil || config.TranscriptionConfig != nil || config.ImageConfig != nil:
+		return "语音、转写或图片请求"
+	}
+	for _, modality := range config.ResponseModalities {
+		if modality != ResponseModalityText {
+			return "请求要求非文本输出"
+		}
+	}
+	return ""
+}
+
 // newContinuationPlan 按请求与模型目录生成续写计划（modelID 为目录模型 ID）；建不出时返回 nil 与原因（按普通请求发送，与不带前缀的请求
-// 逐字节相同；full- 请求照样扣住、一次性交付，见 full_output.go）：不是 long-、full- 请求（原因为空），模型经 Interaction 生成，图片、
-// 语音、转写请求或要求非文本输出，模型目录没有单轮上限。
+// 逐字节相同；full- 请求照样扣住、一次性交付，见 full_output.go）：不是 long-、full- 请求（原因为空），或见 longOutputUnsupported。
 // 带函数声明与 Google 内置工具（联网搜索、URL Context、地图、代码执行、-online）的请求照常建计划（所有者第 5、6 条，方案 3.10）：
 // 来源按轮次交出、在协议层合并，代码执行片段进入救援轮的模型轮。
 //
-// 官网续写按官网的分段方式：总上限超过 32768 就分轮（官网 Output length 超过 32768 时同样分多段续写），不按目录的单轮上限
-// （如 65536）先发一个普通请求：普通请求一轮能否写到 32768 以上没有证实，客户端给出的上限被 MIN_OUTPUT_TOKENS 提高到 60000 时
-// 改发普通请求，单轮实际写不到 32768 以上的话续写就失去作用；代价只在输出确实超过 32768 时多一轮。
+// 总上限见 longOutputTotal，与客户端给出的最大输出无关。官网续写按官网的分段方式：总上限超过 32768 就分轮（官网 Output length 超过 32768 时同样
+// 分多段续写），不按目录的单轮上限（如 65536）先发一个普通请求：普通请求一轮能否写到 32768 以上没有证实，单轮实际写不到 32768 以上的话续写就
+// 失去作用；代价只在输出确实超过 32768 时多一轮。
 //
 // 其余按模拟续写：结构化输出（JSON 模式或 response schema：上游按约束解码要求回复从头就是一个完整的 JSON，第二轮不会接着写半截的 JSON）建
-// “只体面结束”的计划；总上限超过单轮上限时建可延长的计划；否则（客户端给出的上限一轮就够、LONG_OUTPUT_MAX_TOKENS 为 0 或不超过单轮上限）
-// 建“只救援”的计划。不延长的计划第一轮请求不改，总上限取第一轮实际发送的上限（客户端上限套用 MIN_OUTPUT_TOKENS 下限、不超过单轮上限；
-// 客户端没给时为单轮上限）
+// “只体面结束”的计划；总上限超过单轮上限时建可延长的计划；否则（LONG_OUTPUT_MAX_TOKENS 为 0 或不超过单轮上限）建“只救援”的计划。不延长的计划
+// 总上限为第一轮发送的上限 min(总上限, 单轮上限)
 func newContinuationPlan(request GenerateRequest, defaults GenerationDefaults, modelID string) (*longOutputPlan, string) {
 	return newContinuationPlanFor(request, defaults, modelID, ChannelPlayground)
 }
@@ -277,58 +318,29 @@ func newContinuationPlanFor(request GenerateRequest, defaults GenerationDefaults
 		// 抗截断关闭的 long- 请求不建抗截断的续写计划（按抗截断之前的规则，见 legacy_long.go）
 		return nil, ""
 	}
-	switch {
-	case defaults.InteractionStream:
-		return nil, "该模型经 Interaction 通道生成"
-	case defaults.ImageRoute:
-		return nil, "该模型是图片模型"
-	case defaults.MaxOutputTokens <= 0:
-		return nil, "模型目录没有单轮输出上限"
+	if skip := longOutputUnsupported(request.Config, defaults); skip != "" {
+		return nil, skip
 	}
-	config := request.Config
-	if config.SpeechConfig != nil || config.TranscriptionConfig != nil || config.ImageConfig != nil {
-		return nil, "语音、转写或图片请求"
-	}
-	for _, modality := range config.ResponseModalities {
-		if modality != ResponseModalityText {
-			return nil, "请求要求非文本输出"
-		}
-	}
-	// 客户端给出的输出上限按普通请求的规则先套用最大输出下限（MIN_OUTPUT_TOKENS，不超过模型单轮上限），再作为总上限
-	config = applyOutputFloor(config, request.MinOutputTokens, defaults.MaxOutputTokens)
-	clientLimit := config.MaxOutputTokens != nil && *config.MaxOutputTokens > 0
-	structured := structuredOutput(config)
-	if defaults.ContinuedOutputTokens > 0 {
-		total := defaults.ContinuedOutputTokens
-		if clientLimit {
-			total = min(*config.MaxOutputTokens, max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens))
-		}
-		if total > continuationRoundTokens {
-			return &longOutputPlan{
-				official: true, full: request.FullOutput, extend: true, structured: structured, model: modelID, total: total,
-				roundLimit: continuationRoundTokens, catalogLimit: defaults.MaxOutputTokens,
-			}, ""
-		}
-		// 总上限一轮就够：不分轮，按下面的模拟续写计划（只救援，或结构化输出的只体面结束）
-	}
-	// first 为第一轮按普通请求编码时实际发送的输出上限（编码时客户端上限超过单轮上限按单轮上限，没给时按单轮上限）
-	first := defaults.MaxOutputTokens
-	if clientLimit {
-		first = min(*config.MaxOutputTokens, defaults.MaxOutputTokens)
+	structured := structuredOutput(request.Config)
+	if total := officialOutputTotal(request, defaults); total > continuationRoundTokens {
+		return &longOutputPlan{
+			official: true, full: request.FullOutput, extend: true, structured: structured, model: modelID, total: total,
+			roundLimit: continuationRoundTokens, catalogLimit: defaults.MaxOutputTokens,
+		}, ""
 	}
 	// 原样以模型轮结尾与客户端预填充共用名单与拒绝记忆（prefill.go）：近期在这个通道被拒过的模型直接补用户消息
 	prefill := NativePrefillModel(modelID) && !prefillRecentlyRejected(channel, modelID, time.Now())
-	plan := &longOutputPlan{model: modelID, full: request.FullOutput, total: first, roundLimit: defaults.MaxOutputTokens, prefill: prefill}
-	if structured {
+	total := longOutputTotal(request, defaults)
+	plan := &longOutputPlan{
+		model: modelID, full: request.FullOutput, total: min(total, defaults.MaxOutputTokens), roundLimit: defaults.MaxOutputTokens, prefill: prefill,
+	}
+	switch {
+	case structured:
 		plan.structured = true
-		return plan, ""
-	}
-	total := request.LongOutputDefaultTokens
-	if clientLimit {
-		total = *config.MaxOutputTokens
-	}
-	if total > defaults.MaxOutputTokens {
+	case total > defaults.MaxOutputTokens:
 		plan.total, plan.extend = total, true
+	default:
+		plan.refill = request.LongOutputDefaultTokens > 0
 	}
 	return plan, ""
 }
@@ -438,14 +450,11 @@ func (plan *longOutputPlan) prefillMode() string {
 	return ContinuationPrefillPrompt
 }
 
-// firstRequest 返回第一轮的请求：官网续写按第 0 轮编码；可延长的模拟续写第一轮的输出上限为 min(单轮上限, 总上限)（与普通请求按模型上限
-// 发送相同）；不延长的计划不改（与普通请求逐字节相同）
+// firstRequest 返回第一轮的请求：官网续写按第 0 轮编码；其余第一轮的输出上限为 min(单轮上限, 总上限)，不看客户端给出的最大输出（总上限不低于单轮上限
+// 时与没给最大输出的普通请求逐字节相同）
 func (plan *longOutputPlan) firstRequest(request GenerateRequest) GenerateRequest {
 	if plan.official {
 		request.continuation = &officialContinuation{total: plan.total}
-		return request
-	}
-	if !plan.extend {
 		return request
 	}
 	limit := min(plan.roundLimit, plan.total)
@@ -505,7 +514,8 @@ type nextRound struct {
 	kind rescueKind
 	// plain 为不带模型轮、不加提示（只交出了思考、还没有正文）；keepThinking 为保留原思考配置（断流类的这种重发）
 	plain, keepThinking bool
-	// limit 为这一轮的输出上限（模拟续写）；shrunk 为流尾 504 之后减半了的上限（写到它照样延长，不按“达到输出总上限”结束）；
+	// limit 为这一轮的输出上限（模拟续写）；shrunk 为它比单轮上限与剩余额度都小（流尾 504 之后减半了的上限，官网续写中断后的思考耗尽重发照第一轮的
+	// 上限），写到它照样延长，不按“达到输出总上限”结束；
 	// official、token 为官网续写的轮次（从 0 计）与续写 token
 	limit    int64
 	shrunk   bool
@@ -688,6 +698,33 @@ func (round *longRound) usageOrEstimate(request GenerateRequest, first bool) Usa
 		estimate.TotalTokens = estimate.OutputTokens + estimate.ReasoningTokens
 	}
 	return *estimate
+}
+
+// countedOutput 返回这一轮计入输出总上限的 token（usage 为这一轮的用量，见 decodeRounds 的 spent）。rescued 为救援轮，plain 为它从头写（还没有正文），
+// wrapped 为这一轮用了工具包裹：
+//   - 思考：第一轮、官网续写各轮与延长轮照官网单次请求的算法计入；救援轮的不计（不交给客户端，单次请求也不会再想一遍），从头写的除外（就是这条
+//     回复自己的思考）；
+//   - 正文：救援轮与包裹轮什么都没交给客户端时不计。包裹轮里整段丢失的 final 调用、重发的段等客户端没有收到的部分达到 rescueMinBudget、且不低于这一轮
+//     正文的八分之一时，按真正交出的部分（本地分词）计；更小的差别（分词差异、调用本身的几个 token）照上游的数目。不包裹的救援轮丢掉的正文（接缝的重叠、
+//     退回的残句）每轮不超过 1KB，照上游的数目
+//
+// lost 为其中没有计入的正文（包裹的轮写到上限时另有合计的限度，见 wrapRun.waive）
+func (round *longRound) countedOutput(usage Usage, rescued, plain, wrapped bool) (counted, lost int64) {
+	counted = usage.OutputTokens
+	switch {
+	case (rescued || wrapped) && len(round.parts.visible) == 0:
+		counted = 0
+	case wrapped:
+		delivered := localPartsTokens(round.parts.visible)
+		if counted-delivered >= max(rescueMinBudget, counted/8) {
+			counted = delivered
+		}
+	}
+	lost = usage.OutputTokens - counted
+	if !rescued || plain {
+		counted += usage.ReasoningTokens
+	}
+	return counted, lost
 }
 
 // longOutputRounds 记录一次 Generate 里 long- 请求的续写是否已决定发第二轮：之后 Generate 不再重新生成（重新生成只在第一轮、
@@ -966,8 +1003,10 @@ func (c *Client) decodeRounds(
 	called := false
 	// replyStart 为第一轮之前本条回复已有的正文（客户端预填充或“继续”的那条模型消息）：结束标记过滤器据此与之前各轮放行的正文接上代码栅栏状态
 	replyStart := prefillText(request.Contents)
-	// output 为之前各轮的输出 token（正文与思考），计入总上限；total 为本请求的输出总上限（思考耗尽重发后改为“已输出 + 第一轮上限”）
-	var output int64
+	// output 为各轮累计的输出 token（正文与思考，写日志）；spent 为其中计入总上限的部分：白耗的输出不计入，不让前几轮白耗的输出把回复提前截断
+	// （docs/anti-truncation.md 3.4“每个请求的总上限”）——救援轮的思考（不交给客户端）、没有交给客户端的正文（见 countedOutput）不计；还没有正文就
+	// 从头重写时，之前各轮（只有思考，或整段丢失）全部作废。total 为本请求的输出总上限，全程不变
+	var output, spent int64
 	total := plan.total
 	firstLimit := min(plan.roundLimit, plan.total)
 	roundLimit := firstLimit
@@ -993,7 +1032,7 @@ func (c *Client) decodeRounds(
 		text.WriteString(resume.text)
 		history = resume.history.clone()
 		visible, called = resume.visible, resume.called
-		output, total, firstLimit = resume.output, resume.total, resume.firstLimit
+		output, spent, total, firstLimit = resume.output, resume.spent, resume.total, resume.firstLimit
 		upcoming := resume.next
 		if upcoming.rung >= 4 {
 			// 拦截换号交出的第 4 级（略过这一段，3.14.6）在这个账号上才真正发出：block_skip 记在这里，换不成号时（GiveUp）recovery 不带它。
@@ -1004,7 +1043,11 @@ func (c *Client) decodeRounds(
 			// 交出时还是官网续写（官网续写的延长轮在发送阶段就因账号失败结束）：换号后没有续写凭证，从这一轮起改用模拟续写（与官网续写中途断开
 			// 同一条路径，3.11；计划已由 Generate 按 planFor 换成模拟续写）
 			upcoming.official, upcoming.token, upcoming.switched = 0, "", true
-			upcoming.limit = min(plan.roundLimit, max(total-output, 0))
+			if visible == 0 {
+				// 还没有正文：改用模拟续写之后从头写，之前各段的思考作废
+				spent = 0
+			}
+			upcoming.limit = min(plan.roundLimit, max(total-spent, 0))
 			run.addFlag("official_break")
 			// 与这一轮输出中途断开时相同，写一行改用模拟续写的说明（docs/anti-truncation.md 3.17 第 17 条；已有输出之后换号的在交出前写过，交出时计划已改成
 			// 模拟续写，不到这里）。写在真正接着写的这次：换不成号时不写
@@ -1134,8 +1177,8 @@ func (c *Client) decodeRounds(
 	handoff := func(upcoming nextRound, nextIndex int, failed int, err error, cause string, progress ContinuationProgress) error {
 		reportContinuation(ctx, ContinuationProgress{
 			Stage: ContinuationSwitching, Mode: progress.Mode, Round: failed + 1, RoundFinish: progress.RoundFinish,
-			RoundInput: progress.RoundInput, RoundOutput: progress.RoundOutput, Output: output, Total: total, Stop: cause, Err: err,
-			VisibleBytes: visible, Unary: progress.Unary,
+			RoundInput: progress.RoundInput, RoundOutput: progress.RoundOutput, Output: output, Total: total, Uncounted: output - spent,
+			Stop: cause, Err: err, VisibleBytes: visible, Unary: progress.Unary,
 		})
 		trail.settle(ctx, "换号接着写（"+cause+"）")
 		closePrevious()
@@ -1147,7 +1190,7 @@ func (c *Client) decodeRounds(
 		snapshot := *plan
 		state := &ResumeState{
 			plan: &snapshot, run: run, wrap: wrap, merged: merged, text: text.String(), history: history, visible: visible, called: called,
-			output: output, total: total, firstLimit: firstLimit, next: upcoming, round: nextIndex, endMarker: request.endMarker,
+			output: output, spent: spent, total: total, firstLimit: firstLimit, next: upcoming, round: nextIndex, endMarker: request.endMarker,
 			autoTools: slices.Clone(request.autoTools), autoSearchHandled: request.autoSearchHandled,
 		}
 		return &ResumableError{State: state, Cause: err, Reason: cause, Round: failed + 1, Bytes: visible, Output: run.ownOutput}
@@ -1581,31 +1624,46 @@ func (c *Client) decodeRounds(
 			usage = mergeRound(state, decoder, round == 0, roundOfficial)
 		}
 		roundOutput := usage.OutputTokens + usage.ReasoningTokens
+		// counted 为这一轮计入总上限的部分，wasted 为这一轮白耗的部分（见 countedOutput）
+		counted, lost := state.countedOutput(
+			usage, next != nil && next.kind != 0, next != nil && next.plain, wrapRound != nil && wrapRound.active,
+		)
+		if wrapRound != nil && wrapRound.active && state.finish != nil && state.finish.FinishReason == "max_tokens" {
+			// 包裹轮写到上限丢掉的部分合计最多一个总上限不计入，之后照计：延长轮不占救援轮数，模型每轮只写完一小段、接着写一个装不下的调用时，全都不计入
+			// 的话会一轮接一轮地延长到最多轮数
+			counted += wrap.waive(lost, total)
+		}
+		spent += counted
+		wasted := roundOutput - counted
+		// exhausted 为总上限已经写满：剩余额度不足 rescueMinBudget 就算，与救援轮、结尾核对的护栏相同。上游报告的用量可能比发送的上限少几个 token，为这几个
+		// token 再发一轮只会白付一次请求，它失败时写满的回复还会被标成没写完；官网续写的最后一段（累计上限就是总上限）以 22 加续写 token 结束时同样不再发
+		exhausted := total-spent < rescueMinBudget
 		// wrapLost 为包裹轮写到单轮上限、被切断的那段调用整段丢失（有正文 token 却没有还原出正文，docs/anti-truncation.md 3.6.5 的 W3）：照常延长，
 		// 但只放行连续 1 次——上一次还原出正文以来已经整段丢失过一次时不再延长，按 3.16 体面结束（wrapLostAgainStop）。延长轮不受“无进展”护栏约束、
 		// 不占救援轮数，不然模型每轮都写一个超过单轮上限的调用时会一轮接一轮地延长到输出总上限，最后按 length 交出空回复
 		wrapLost := wrapRound != nil && wrapRound.active && state.textBytes == 0 && usage.OutputTokens > 0 &&
 			state.finish != nil && state.finish.FinishReason == "max_tokens"
 		// extendStop 为写到单轮上限（max_tokens，官网续写为 22）时不发延长轮的原因：模拟续写要有新的正文、总上限还没到（本轮有函数调用或
-		// 媒体输出时判定表第 18 行先不续写；代码执行与搜索来源不再停止续写，方案 3.10.3）；官网续写要有续写 token、累计输出（正文与思考）
-		// 还没到总上限（上游在累计输出已达总上限时仍可能给出 22 与续写 token）；都不超过最多轮数。空为可以延长
+		// 媒体输出时判定表第 18 行先不续写；代码执行与搜索来源不再停止续写，方案 3.10.3）；官网续写要有续写 token、总上限还没写满（上游在累计输出
+		// 已达总上限时仍可能给出 22 与续写 token）；都不超过最多轮数。空为可以延长
 		finished := decoder.finishState()
-		// fullRound 为这一轮按单轮上限发送（写到上限就是写满了这一轮、不是写满了总上限）：流尾 504 之后减半了上限的一轮（shrunk）同样算，
-		// 写到减半的上限而总上限还没到时照样延长（只救援、不延长的计划也是）
+		// fullRound 为这一轮按单轮上限发送（写到上限就是写满了这一轮、不是写满了总上限）：流尾 504 之后减半了上限等上限另外减小的一轮（shrunk）同样算，
+		// 写到减小了的上限而总上限还没到时照样延长（只救援、不延长的计划也是）；这一轮有白耗的输出时，写到按剩余额度发送的上限也不等于写满总上限
+		// （LONG_OUTPUT_MAX_TOKENS=0 不延长时除外）。各处都另看总上限写满没有（exhausted）
 		shrunk := next != nil && next.shrunk
-		fullRound := plan.extend && roundLimit >= plan.roundLimit || shrunk
+		fullRound := plan.extend && roundLimit >= plan.roundLimit || shrunk || (plan.extend || plan.refill) && wasted > 0
 		extendStop := ""
 		switch {
 		case plan.official && finished.token == "":
 			extendStop = "上游要求续写但没有续写 token，按 max_tokens 结束"
-		case plan.official && output >= total:
+		case plan.official && exhausted:
 			extendStop = "达到输出总上限"
 		case plan.official:
-		case wrapLost && wrap.lost > 0 && fullRound && output < total:
+		case wrapLost && wrap.lost > 0 && fullRound && !exhausted:
 			extendStop = wrapLostAgainStop
 		case state.textBytes == 0 && !wrapLost:
 			extendStop = "本轮没有新的正文（思考占满单轮上限），不续写"
-		case !fullRound, output >= total:
+		case !fullRound, exhausted:
 			extendStop = "达到输出总上限"
 		}
 		if extendStop == "" && round+1 >= longOutputMaxRounds {
@@ -1620,8 +1678,8 @@ func (c *Client) decodeRounds(
 				wrap.lost++
 			}
 		}
-		// thoughtCapped 为这一轮只有思考就写到单轮上限、输出总上限还没到（包裹的 W11 在已有正文之后据此发思考耗尽重发，见 wrap.go）
-		thoughtCapped := !plan.official && fullRound && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 && output < total
+		// thoughtCapped 为这一轮只有思考就写到单轮上限、输出总上限还没写满（包裹的 W11 在已有正文之后据此发思考耗尽重发，见 wrap.go）
+		thoughtCapped := !plan.official && fullRound && state.textBytes == 0 && state.reasoning && usage.OutputTokens == 0 && !exhausted
 		// autoExcluded 为自动打开内置工具在抗截断范围另有的三条排除条件（docs/auto-tools.md 5.1 第 3 条）：本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，
 		// 判定表第 21 行；钩子在判定之前，结束事件上还没有 policy_frame）、本轮只出现过读不出的结束原因（第 16 行）、写到单轮上限或上游要求续写（判定会走
 		// 延长，不交回 Generate）。第一轮的钩子与每轮末的观测共用
@@ -1796,7 +1854,12 @@ func (c *Client) decodeRounds(
 			})
 		}
 		if verdict.action == actionRescue {
-			guarded := run.guard(ctx, verdict, outcome, total-output)
+			remaining := total - spent
+			if verdict.plain {
+				// 还没有正文、从头重写：之前各轮作废（见下面的 spent），可用的是整个总上限
+				remaining = total
+			}
+			guarded := run.guard(ctx, verdict, outcome, remaining)
 			if guarded.action == actionRescue && round+1 >= longOutputMaxRounds {
 				guarded.action, guarded.stop = actionGraceful, "达到最多轮数"
 			}
@@ -1833,7 +1896,7 @@ func (c *Client) decodeRounds(
 		// 看到的 text 是完整的），不经 guard：只看救援轮数、剩余输出额度与 64 轮，发不出就照 stop 结束并写 LT2
 		if wrapJudged := wrapRound.judgement(); verdict.action == actionEnd && run.shapeClasses != 0 && run.maxRounds > 0 &&
 			(outcome.marker && outcome.markerAtEnd || verdict.complete && wrapJudged.active && wrapJudged.calls > 0 && wrapJudged.more == wrapMoreFalse) {
-			if check, skip := run.shapeVerdict(plan, request, outcome, total-output, round, rounds.autoPending()); check != nil {
+			if check, skip := run.shapeVerdict(plan, request, outcome, total-spent, round, rounds.autoPending()); check != nil {
 				verdict = roundVerdict{
 					action: actionRescue, kind: rescueShape, trigger: check.trigger(), label: check.label(), reason: ProviderReasonInterrupted,
 					shape: check, flags: slices.Clone(verdict.flags),
@@ -1868,8 +1931,8 @@ func (c *Client) decodeRounds(
 		}
 		progress := ContinuationProgress{
 			Stage: ContinuationRoundEnd, Mode: plan.mode(), Round: round + 1, RoundFinish: finishReason,
-			RoundInput: usage.InputTokens, RoundOutput: roundOutput, Output: output, Total: total, Trigger: verdict.trigger,
-			Unary: !wire.streamed(),
+			RoundInput: usage.InputTokens, RoundOutput: roundOutput, Output: output, Total: total, Uncounted: output - spent,
+			Trigger: verdict.trigger, Unary: !wire.streamed(),
 		}
 		if next != nil && (next.kind != 0 || next.wrap) {
 			progress.Mode = next.mode(plan)
@@ -1880,7 +1943,7 @@ func (c *Client) decodeRounds(
 			return err
 		case actionGraceful:
 			current := gracefulRound{
-				round: round, sending: sendErr != nil, err: err, merged: merged, output: output, total: total,
+				round: round, sending: sendErr != nil, err: err, merged: merged, output: output, total: total, uncounted: output - spent,
 				shape: trail.breakShape(), progress: progress, report: round > 0 || plan.extend && !fullOnly, rewrite: verdict.recordCause == "rewrite",
 			}
 			if err == nil && state.finish != nil {
@@ -1894,6 +1957,13 @@ func (c *Client) decodeRounds(
 		case actionExtend, actionRescue:
 			// 决定发第二轮起：本次 Generate 不再重新生成（见 longOutputRounds）
 			rounds.continued.Store(true)
+			if visible == 0 && (verdict.action == actionRescue || !roundOfficial) {
+				// 还没有正文（只有思考，或包裹的那段整段丢失）：下一轮从头写，之前各轮作废，不占总上限；官网续写的下一段接着同一次生成写，照计
+				spent = 0
+				if wrap != nil {
+					wrap.waived = 0
+				}
+			}
 			upcoming := nextRound{
 				kind: verdict.kind, plain: verdict.plain, keepThinking: verdict.keepThinking, rung: verdict.rung, blockReason: verdict.blockReason,
 				shape: verdict.shape,
@@ -1985,13 +2055,11 @@ func (c *Client) decodeRounds(
 					run.addFlag("hint")
 					run.same.markHinted(verdict.kind == rescueAbnormal && verdict.trigger == "malformed")
 				}
-				if verdict.kind == rescueThought && verdict.plain {
-					// 思考耗尽重发：这一轮的输出上限等于第一轮实际发送的上限，总上限改为“已输出 + 第一轮上限”（相当于作废第一轮的配额）。包裹在已有
-					// 正文之后的思考耗尽重发（回到上一批的回执）与其他救援轮相同
-					total = output + firstLimit
-					roundLimit = firstLimit
-				} else {
-					roundLimit = min(plan.roundLimit, total-output)
+				roundLimit = min(plan.roundLimit, total-spent)
+				if verdict.kind == rescueThought && verdict.plain && firstLimit < roundLimit {
+					// 思考耗尽重发的输出上限等于第一轮实际发送的上限（官网续写中断后仍为 32768）：写到它时总上限还没到，照样延长。包裹在已有正文之后的
+					// 思考耗尽重发（回到上一批的回执）与其他救援轮相同
+					roundLimit, upcoming.shrunk = firstLimit, true
 				}
 				if verdict.timeout {
 					// 流尾 504 之后的断点续写：这一轮的输出上限减半（不低于 timeoutRoundFloor），生成短一些、在上游期限内写完；写到这个上限照样延长
@@ -2003,7 +2071,7 @@ func (c *Client) decodeRounds(
 				}
 			} else {
 				run.extensions++
-				roundLimit = min(plan.roundLimit, total-output)
+				roundLimit = min(plan.roundLimit, total-spent)
 				upcoming.official, upcoming.token = round+1, finished.token
 			}
 			upcoming.limit = roundLimit
@@ -2067,7 +2135,7 @@ func (c *Client) decodeRounds(
 				}
 				return handoff(upcoming, round+1, round, cause, verdict.label, progress)
 			}
-			progress.Next, progress.Prefill, progress.Total = true, upcoming.prefill(plan), total
+			progress.Next, progress.Prefill, progress.Uncounted = true, upcoming.prefill(plan), output-spent
 			progress.Mode = upcoming.mode(plan)
 			// 下一轮的上下文：上一轮已经读完，结束它的上下文（关闭它的响应体）
 			cancelRound(nil)
@@ -2229,9 +2297,9 @@ type gracefulRound struct {
 	sending bool
 	err     error
 	merged  *Usage
-	// output 为累计输出，total 为输出总上限；shape 为读流中断时这一轮最后一个带内容的帧的形态摘要
-	output, total int64
-	shape         string
+	// output 为累计输出，total 为输出总上限，uncounted 为累计里不计入总上限的部分；shape 为读流中断时这一轮最后一个带内容的帧的形态摘要
+	output, total, uncounted int64
+	shape                    string
 	// progress 为这一轮结束的进度（没有错误时报告），report 为这一轮结束要报告（第二轮起或可延长的计划）
 	progress ContinuationProgress
 	report   bool
@@ -2292,8 +2360,9 @@ func (run *rescueRun) finishGraceful(ctx context.Context, plan *longOutputPlan, 
 			stop = name + "发送失败，" + ending
 		}
 		reportContinuation(ctx, ContinuationProgress{
-			Stage: ContinuationFailed, Mode: current.progress.Mode, Round: round, Output: current.output, Total: current.total, Stop: stop,
-			Sending: current.sending, Err: cause, FrameShape: current.shape, LogOnly: failure && !run.held, NoOwnOutput: !run.ownOutput,
+			Stage: ContinuationFailed, Mode: current.progress.Mode, Round: round, Output: current.output, Total: current.total,
+			Uncounted: current.uncounted, Stop: stop, Sending: current.sending, Err: cause, FrameShape: current.shape,
+			LogOnly: failure && !run.held, NoOwnOutput: !run.ownOutput,
 		})
 	} else if current.report {
 		progress := current.progress

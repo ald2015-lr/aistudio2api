@@ -126,7 +126,7 @@ func outputLimitService(t *testing.T, upstream *outputLimitUpstream, rows map[st
 		}
 		service.replaceModelSnapshot(models)
 	}
-	service.setLongOutput(true, 262144)
+	service.setLongOutput(true, 65536)
 	service.setModelFallbacks(outputLimitLarge+"="+outputLimitSmall, config.ModelFallbackScopeAll)
 	service.minOutputTokens.Store(60000)
 	service.repeatNonce.Store(true)
@@ -201,7 +201,11 @@ func TestAccessLogMaxOutput(t *testing.T) {
 		{name: "Omni", model: imageV3GoldenOmni, client: 1000, floor: 60000, logged: "1000", sent: 1000.0},
 		{name: "Omni超过模型上限", model: imageV3GoldenOmni, client: 100000, floor: 60000, logged: "100000", sent: 65536.0, truncated: true},
 		{name: "NB3", model: nb3AppID, client: 1000, floor: 60000, logged: "1000"},
-		{name: "long-延长", model: "long-" + outputLimitSmall, client: 20000, floor: 60000, logged: "20000", sent: 8192.0},
+		{name: "long-客户端给得小", model: "long-" + outputLimitSmall, client: 16, logged: "16，已提高到 65536", sent: 8192.0},
+		{name: "long-客户端给得小、有下限", model: "long-" + outputLimitLarge, client: 1000, floor: 60000, logged: "1000，已提高到 65536", sent: 65536.0},
+		{name: "long-客户端给得大", model: "long-" + outputLimitSmall, client: 100000, logged: "100000，已封顶到 65536", sent: 8192.0},
+		{name: "full-客户端给得小", model: "full-" + outputLimitLarge, client: 16, logged: "16，已提高到 65536", sent: 65536.0},
+		{name: "long-没给", model: "long-" + outputLimitSmall, logged: "默认", sent: 8192.0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			upstream := &outputLimitUpstream{}

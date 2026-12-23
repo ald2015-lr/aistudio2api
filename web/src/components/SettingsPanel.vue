@@ -383,7 +383,7 @@ const form = reactive<ServiceConfig>({
   abnormal_finish_error: false,
   min_output_tokens: 0,
   long_output_enabled: true,
-  long_output_max_tokens: 262144,
+  long_output_max_tokens: 65536,
   ...antiTruncationFormFields({}),
   auto_builtin_tools: autoBuiltinToolsDefault,
   downgrade_guard: defaultDowngradeGuard(),
@@ -882,7 +882,7 @@ function validate(value: ServiceConfig): string {
   if (typeof floor !== 'number' || !Number.isInteger(floor) || floor < 0) {
     return tf('settings.invalidNumber', { field: label('settings.minOutputTokens') })
   }
-  // 自动续写的默认总上限可以为 0（不模拟续写），最大 1048576（与官网自动续写的总量相同）
+  // long-、full- 的总上限可以为 0（不延长），最大 1048576（与官网自动续写的总量相同）
   const longTotal = value.long_output_max_tokens
   if (
     typeof longTotal !== 'number' ||

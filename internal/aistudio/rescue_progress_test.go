@@ -69,8 +69,7 @@ func TestRescueProgressSameCause(t *testing.T) {
 			upstream := &longUpstream{streams: test.streams}
 			request := rescueRequest(model.ID)
 			// 有进展的轮次写得多：总上限放大，免得剩余额度护栏先到
-			limit := int64(1000000)
-			request.Config.MaxOutputTokens = &limit
+			request.LongOutputDefaultTokens = 1000000
 			if test.rounds != 0 {
 				request.AntiTruncation = &AntiTruncationOptions{MaxRounds: max(test.rounds, 0)}
 			}
@@ -95,8 +94,7 @@ func TestRescueHardCap(t *testing.T) {
 	}
 	upstream := &longUpstream{streams: streams}
 	request := rescueRequest(model.ID)
-	limit := int64(1000000)
-	request.Config.MaxOutputTokens = &limit
+	request.LongOutputDefaultTokens = 1000000
 	events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 	result := rescueResult(progress)
 	wantStop := fmt.Sprintf("救援轮数达到硬上限（%d）", rescueHardCap)

@@ -80,8 +80,8 @@ type ResumeState struct {
 	history roundHistory
 	visible int
 	called  bool
-	// output 为累计输出 token，total 为输出总上限（思考耗尽重发后改过），firstLimit 为第一轮实际发送的上限
-	output, total, firstLimit int64
+	// output 为累计输出 token，spent 为其中计入总上限的部分（见 decodeRounds），total 为输出总上限，firstLimit 为第一轮实际发送的上限
+	output, spent, total, firstLimit int64
 	// next 为接着发的那一轮（换号后的第 0 轮），round 为它的轮次（从 0 计）
 	next  nextRound
 	round int

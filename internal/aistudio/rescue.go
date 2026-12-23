@@ -39,7 +39,7 @@ const (
 	// AntiTruncationDefaultRounds 为每请求最多的救援轮数的默认值（ANTI_TRUNCATION_MAX_ROUNDS 的默认值，docs/anti-truncation.md 1.1 第 15 条）：
 	// 请求没有带抗截断参数（AntiTruncation 为 nil）时按它
 	AntiTruncationDefaultRounds = 5
-	// rescueMinBudget 为发救援轮至少要剩下的输出额度（token，本请求总上限减去已输出）：思考耗尽重发不受它限制
+	// rescueMinBudget 为发救援轮至少要剩下的输出额度（token，本请求总上限减去已计入的输出，见 decodeRounds 的 spent）：思考耗尽重发不受它限制
 	rescueMinBudget = 256
 	// rescueSamePlaceBytes 为“同一位置反复断”的新增正文字节数：救援轮新增不到这么多又以同一原因结束时立即停
 	rescueSamePlaceBytes = 64
@@ -895,7 +895,8 @@ func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) 
 // rescueHardCap）、拦截救援阶梯用完（超过最高级，3.14.6）、无进展、同因重复（3.14.2，见 sameCause）、同一位置反复断、剩余输出额度不足、过载收紧。
 // 任何一条触发都改为体面结束并写明原因（同因重复与阶梯用完另记 recovery 标志 same_cause）。
 // 例外：标记核对轮只回了标记时核对通过，按 stop 结束，不算无进展；拦截救援阶梯的轮次不受无进展、同因重复、同一位置反复断限制（每一级的输入
-// 都不同，V=0 的再次拦截正是要换写法的时候）。remaining 为本请求剩余的输出额度（总上限减去已输出）
+// 都不同，V=0 的再次拦截正是要换写法的时候）。remaining 为本请求剩余的输出额度（总上限减去已计入的
+// 输出；还没有正文、从头写时为整个总上限）
 func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome roundOutcome, remaining int64) roundVerdict {
 	if outcome.checkRound && outcome.markerAtEnd && !outcome.progress && !outcome.tools {
 		// 无进展的例外：标记核对轮只回了标记（去掉后没有正文）是核对通过，按 stop 结束，不算无进展，也不再发下一轮（docs/anti-truncation.md 3.4、3.5.3）
@@ -923,7 +924,7 @@ func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome r
 		// 救援换号（第 7 步）不算“同一位置反复断”：429/401 是账号的问题、与断在哪里无关，每次都换到新账号；次数由每请求 2 次的换号上限管
 		return stopVerdict(verdict, fmt.Sprintf("同一位置反复断（救援轮新增 %d 字节又以同一原因结束）", outcome.roundText))
 	case (verdict.kind != rescueThought || !verdict.plain) && remaining < rescueMinBudget:
-		// 思考耗尽重发（不带模型轮，作废第一轮的配额）不受这一条限制；包裹在已有正文之后的思考耗尽重发（回到上一批的回执）照常
+		// 思考耗尽重发（不带模型轮，第一轮作废）不受这一条限制；包裹在已有正文之后的思考耗尽重发（回到上一批的回执）照常
 		return stopVerdict(verdict, fmt.Sprintf("剩余输出额度不足 %d", rescueMinBudget))
 	case ModelOverloadFailure(outcome.err) && overloadDeniesResend(ctx):
 		return stopVerdict(verdict, "过载收紧中不在同账号重发")

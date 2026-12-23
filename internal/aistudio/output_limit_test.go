@@ -69,14 +69,19 @@ func outputLimitLines(infos []string, trace *Trace) (truncated []string, raised 
 }
 
 // TestOutputLimitReport 每次尝试发送前报告一次采用的最大输出：被下限提高时为 min(下限, 所选账户的模型上限)，与请求体一致；普通请求按官网分段而超过总上限
-// （65536，单轮上限更高的模型为单轮上限）时为总上限，另写一行；都没有时为 0。客户端的值超过单轮上限、又不分段续写时写一行说明，分段的（官网分段、可延长
-// 的 long-）与没有超过的不写
+// （65536，单轮上限更高的模型为单轮上限）时为总上限，另写一行；都没有时为 0。客户端的值超过单轮上限、又不分段续写时写一行说明，分段的与没有超过的不写。
+// long-、full- 请求不论客户端给多少都按 LONG_OUTPUT_MAX_TOKENS（这里为 65536）发送，与客户端的值不同时报告总上限、只写进排查记录；照普通请求处理的
+// （语音等建不出计划的，抗截断关闭的 long- 经 Build）除外
 func TestOutputLimitReport(t *testing.T) {
-	long := func(request *GenerateRequest) { request.LongOutput = true }
-	jsonMode := func(request *GenerateRequest) {
-		request.LongOutput, request.Config.ResponseMIMEType = true, "application/json"
+	long := func(request *GenerateRequest) { request.LongOutput, request.LongOutputDefaultTokens = true, 65536 }
+	off := func(request *GenerateRequest) { request.LongOutput = true }
+	full := func(request *GenerateRequest) { long(request); request.LongOutput, request.FullOutput = false, true }
+	jsonMode := func(request *GenerateRequest) { long(request); request.Config.ResponseMIMEType = "application/json" }
+	longSpeech := func(request *GenerateRequest) {
+		long(request)
+		request.Config.SpeechConfig = &SpeechConfig{VoiceName: "Zephyr"}
 	}
-	legacy := func(request *GenerateRequest) { request.LongOutput, request.AntiTruncation = true, legacyOptions() }
+	legacy := func(request *GenerateRequest) { long(request); request.AntiTruncation = legacyOptions() }
 	legacyJSON := func(request *GenerateRequest) { legacy(request); request.Config.ResponseMIMEType = "application/json" }
 	speech := func(request *GenerateRequest) { request.Config.SpeechConfig = &SpeechConfig{VoiceName: "Zephyr"} }
 	for _, test := range []struct {
@@ -89,8 +94,8 @@ func TestOutputLimitReport(t *testing.T) {
 		raised        int64
 		sent          int64
 		truncated     bool
-		// capped 为普通请求按官网分段时封顶到的总上限
-		capped int64
+		// capped 为普通请求按官网分段时封顶到的总上限；total 为 long-、full- 请求的总上限（与客户端的值不同时报告）
+		capped, total int64
 	}{
 		{name: "下限比模型上限小", client: 1000, floor: 60000, limit: 65536, raised: 60000, sent: 60000},
 		{name: "下限超过模型上限", client: 1000, floor: 60000, limit: 8192, raised: 8192, sent: 8192},
@@ -113,15 +118,28 @@ func TestOutputLimitReport(t *testing.T) {
 		{name: "没有能力码91超过65536", client: 100000, limit: 65536, sent: 65536, truncated: true},
 		{name: "Build超过65536", client: 100000, limit: 65536, continued: true, channel: "build", sent: 65536, truncated: true},
 		{name: "能力码91不分段", client: 60000, floor: 60000, limit: 32768, continued: true, change: speech, sent: 32768, truncated: true},
-		{name: "long-延长", client: 60000, floor: 60000, limit: 32768, change: long, sent: 32768},
-		{name: "long-延长经Build", client: 60000, floor: 60000, limit: 32768, change: long, channel: "build", sent: 32768},
-		{name: "long-提高", client: 1000, floor: 60000, limit: 8192, change: long, raised: 8192, sent: 8192},
-		{name: "long-结构化输出不延长", client: 60000, floor: 60000, limit: 32768, change: jsonMode, sent: 32768, truncated: true},
-		{name: "long-不按普通请求封顶", client: 100000, limit: 32768, continued: true, change: long, sent: 32768},
-		{name: "抗截断关闭的long-不按普通请求封顶", client: 100000, limit: 32768, continued: true, change: legacy, sent: 32768},
-		{name: "抗截断关闭的long-", client: 60000, floor: 60000, limit: 32768, change: legacy, sent: 32768},
-		{name: "抗截断关闭的long-经Build", client: 60000, floor: 60000, limit: 32768, change: legacy, channel: "build", sent: 32768, truncated: true},
-		{name: "抗截断关闭的long-不续写", client: 60000, floor: 60000, limit: 32768, change: legacyJSON, sent: 32768, truncated: true},
+		{name: "long-客户端给得小", client: 16, limit: 32768, change: long, sent: 32768, total: 65536},
+		{name: "long-客户端给得小、有下限", client: 1000, floor: 60000, limit: 8192, change: long, sent: 8192, total: 65536},
+		{name: "long-客户端给得大", client: 100000, limit: 32768, change: long, sent: 32768, total: 65536},
+		{name: "long-客户端恰好为总上限", client: 65536, limit: 32768, change: long, sent: 32768},
+		{name: "long-客户端没给", limit: 32768, change: long, sent: 32768},
+		{name: "long-一轮就够", client: 16, limit: 65536, change: long, sent: 65536, total: 65536},
+		{name: "long-单轮上限更高", client: 100000, limit: 131072, change: long, sent: 65536, total: 65536},
+		{name: "long-经Build", client: 16, limit: 32768, change: long, channel: "build", sent: 32768, total: 65536},
+		{name: "long-官网分段", client: 16, limit: 65536, continued: true, change: long, sent: 32768, total: 65536},
+		{name: "long-官网分段、客户端给得大", client: 1048576, limit: 65536, continued: true, change: long, sent: 32768, total: 65536},
+		{name: "long-结构化输出只发一轮", client: 16, limit: 32768, change: jsonMode, sent: 32768, total: 32768},
+		{name: "long-不延长", client: 16, limit: 32768, change: off, sent: 32768, total: 32768},
+		{name: "long-语音照普通请求", client: 60000, limit: 32768, change: longSpeech, sent: 32768, truncated: true},
+		{name: "full-客户端给得小", client: 16, limit: 32768, change: full, sent: 32768, total: 65536},
+		{name: "full-客户端给得大", client: 100000, limit: 65536, change: full, sent: 65536, total: 65536},
+		{name: "抗截断关闭的long-客户端给得小", client: 16, limit: 32768, change: legacy, sent: 32768, total: 65536},
+		{name: "抗截断关闭的long-客户端给得大", client: 100000, limit: 32768, change: legacy, sent: 32768, total: 65536},
+		{name: "抗截断关闭的long-一轮就够", client: 16, limit: 65536, change: legacy, sent: 65536, total: 65536},
+		{name: "抗截断关闭的long-官网分段", client: 16, limit: 65536, continued: true, change: legacy, sent: 32768, total: 65536},
+		{name: "抗截断关闭的long-不续写", client: 16, limit: 32768, change: legacyJSON, sent: 32768, total: 32768},
+		{name: "抗截断关闭的long-经Build", client: 60000, limit: 32768, change: legacy, channel: "build", sent: 32768, truncated: true},
+		{name: "抗截断关闭的long-经Build、客户端给得小", client: 16, limit: 32768, change: legacy, channel: "build", sent: 16},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			model, defaults := plainOfficialModel(test.limit, test.continued)
@@ -134,8 +152,8 @@ func TestOutputLimitReport(t *testing.T) {
 				test.change(&request)
 			}
 			run := outputLimitGenerate(t, request, model, defaults, test.channel, nil)
-			if len(run.adjusted) != 1 || run.adjusted[0] != test.raised+test.capped || run.sent != float64(test.sent) {
-				t.Fatalf("报告 %v、上游收到 %v，期望提高到 %d、封顶到 %d、发送 %d", run.adjusted, run.sent, test.raised, test.capped, test.sent)
+			if len(run.adjusted) != 1 || run.adjusted[0] != test.raised+test.capped+test.total || run.sent != float64(test.sent) {
+				t.Fatalf("报告 %v、上游收到 %v，期望提高到 %d、封顶到 %d、总上限 %d、发送 %d", run.adjusted, run.sent, test.raised, test.capped, test.total, test.sent)
 			}
 			var infos, notes []string
 			if test.truncated {
@@ -146,6 +164,9 @@ func TestOutputLimitReport(t *testing.T) {
 			}
 			if test.raised > 0 {
 				notes = []string{fmt.Sprintf("客户端设置的最大输出 %d 低于下限，发送时已提高到 %d（不超过模型上限）", test.client, test.raised)}
+			}
+			if test.total > 0 {
+				notes = []string{fmt.Sprintf("客户端设置的最大输出 %d 不改变 long-、full- 请求的总上限，按 %d 发送", test.client, test.total)}
 			}
 			if fmt.Sprint(run.infos) != fmt.Sprint(infos) || fmt.Sprint(run.notes) != fmt.Sprint(notes) {
 				t.Fatalf("截断或封顶说明 %q，期望 %q；排查记录 %q，期望 %q", run.infos, infos, run.notes, notes)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # AIStudio2API 抗截断诊断（docs/anti-truncation.md 7.1 的只读命令）：按“模型 × 通道”统计文本生成请求里疑似没写完的回复
-# （首事件或交出内容后失败、异常结束、交出后被上游拦截、只有思考、结尾不完整等）、写到客户端上限的回复与还没输出就被拦截（按设计如实返回），抗截断第 1 步之后另有
+# （首事件或交出内容后失败、异常结束、交出后被上游拦截、只有思考、结尾不完整等）、写到长度上限的回复与还没输出就被拦截（按设计如实返回），抗截断第 1 步之后另有
 # 请求形态（req_flags）、救援结果（recovery）与“反复中断”（interrupts）的统计，以及自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 7.3）
 # 的提前打开、兜底打开（即兜底额外发送的次数）、想调没打开与停用的次数；第 1 步之前写入的旧记录（stream、delivered 为 -1）按旧口径统计，
 # 新旧记录混在统计窗口里不会错分。结尾不完整的回复另按模型名前缀（long-、full-、full- 的工具包裹）、救援触发码与有无函数调用交叉统计，
@@ -116,32 +116,43 @@ if lookup and {row[1] for row in con.execute("PRAGMA table_info(bodies)")} >= {"
 con.close()
 if WORK:
     shutil.rmtree(WORK, ignore_errors=True)
-finish, maxout, own = {}, {}, {}
+finish, maxout, own, clipped = {}, {}, {}, {}
 def limit_of(text):
-    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”，不带前缀按官网分段时超过总上限为“100000，已封顶到 65536”
-    # （两种都取后面实际采用的值）；客户端没给时为“默认”（无法判断）
+    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”，不带前缀按官网分段时超过总上限为“100000，已封顶到 65536”；
+    # 带 long-、full- 的请求总上限固定为 LONG_OUTPUT_MAX_TOKENS，与客户端的值不同时同样写成这两种之一（两种都取后面实际采用的值）；
+    # 客户端没给时为“默认”（无法判断）
     text = str(text or "")
     match = re.search(r"已(?:提高|封顶)到\s*(\d+)", text) or re.match(r"\s*(\d+)", text)
     return int(match.group(1)) if match else 0
 def own_limit(text):
     # 上限就是客户端给出的值：没给、被提高或被封顶的都不是
     return re.fullmatch(r"\s*0*[1-9]\d*\s*", str(text or "")) is not None
+# 客户端的值超过模型单轮上限又不分段时，最大输出一栏仍是客户端的值，另有这一行进度：实际的上限是后一个数，不算客户端给的
+CUT_NOTE = re.compile(r"客户端最大输出 (\d+) 超过模型单轮上限 (\d+)")
 for path in (LOG + ".1", LOG):                     # 旧文件在前，同一请求以新文件为准
     if not os.path.isfile(path):
         continue
     with open(path, "rb") as handle:
         for line in handle:
-            if b'"request.finished"' not in line:
+            if b'"request.finished"' not in line and "超过模型单轮上限".encode() not in line:
                 continue
             try:
-                req = json.loads(line).get("request") or {}
+                entry = json.loads(line)
+                req = entry.get("request") or {}
             except (ValueError, AttributeError):
                 continue
             rid = req.get("id") if isinstance(req, dict) else None
-            if rid in want:
+            if rid in want and entry.get("event") != "request.finished":
+                lowered = CUT_NOTE.match(str(entry.get("msg") or ""))
+                if lowered:
+                    clipped[rid] = (int(lowered.group(1)), int(lowered.group(2)))
+            elif rid in want:
                 finish[rid] = str(req.get("finish_reason") or "").lower()
                 asked = (req.get("parameters") or {}).get("max_output_tokens")
                 maxout[rid], own[rid] = limit_of(asked), own_limit(asked)
+for rid, (asked, limit) in clipped.items():
+    if own.get(rid) and maxout[rid] == asked:
+        maxout[rid], own[rid] = limit, False
 HARD = {"prohibited_content", "spii", "blocklist"}
 POLICY = {"safety", "recitation", "language"}
 SAVABLE = {"other", "unspecified", "malformed_function_call", "unexpected_tool_call"}
@@ -171,7 +182,7 @@ def classify(r):
         if (r["tools"] or 0) > 0: return "上限:写到长度上限(只有函数调用,按设计如实length)"
         if "req_flags" in r and not {"long", "full"} & set(str(r["req_flags"] or "").split(",")) and own.get(r["id"], True):
             return "上限:写到客户端给的上限(没有正文,按设计如实length)"
-    if state == "limited": return "上限:写到客户端上限(有正文,按设计如实length)" if reply > 0 else "疑似:达到上限(只有思考)"
+    if state == "limited": return "上限:写到长度上限(有正文,按设计如实length)" if reply > 0 else "疑似:达到上限(只有思考)"
     if state == "failed":
         if err.startswith("AI Studio 异常结束生成且没有输出"): return "失败:异常结束且没有输出(ABNORMAL_FINISH_ERROR)"
         # 第 1 步之后按 delivered 列（已向客户端交出正文、思考或调用）；之前的旧记录（-1）与没有这一列时只能按“收到过上游首个事件”近似
@@ -210,15 +221,19 @@ for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
     kind = classify(r)
     groups[key][kind] += 1
-    if kind in ("正常", "上限:写到客户端上限(有正文,按设计如实length)"):
+    if kind in ("正常", "上限:写到长度上限(有正文,按设计如实length)"):
         lengths[key].append(r["reply"] or 0)
+    flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
     m = maxout.get(r["id"], 0)
     if m:
-        if (r["reply"] or 0) + (r["reasoning"] or 0) >= 0.95 * m:
-            capped[key] += 1
+        # 带 long-、full- 的用量含不计入总上限的白耗部分（救援轮的思考、丢掉的正文、作废的各轮），正常写完的也可能接近或超过总上限：另要求这个请求
+        # 确实以写到长度上限结束，不是救援没救回
+        full = (r["reply"] or 0) + (r["reasoning"] or 0) >= 0.95 * m
+        if "long" in flags or "full" in flags:
+            full = full and r["state"] == "limited" and not str(r.get("recovery") or "").startswith(("partial", "failed"))
+        capped[key] += full
     else:
         unknown_cap[key] += 1
-    flags = [f for f in str(r.get("req_flags") or "").split(",") if f]
     # 网关提前打开过内置工具（auto_search、auto_url、auto_code：发出去的请求已带工具）或兜底打开过搜索（regen_search）：“要求联网但没开工具”一项不计
     # 这样的记录（no_tools、ask_search 描述的是客户端的请求）；只兜底打开了读网页或代码执行、只有 auto_used 或 auto_off 时照常计，与日志那一行、管理页标签同一口径
     auto_handled = any(f in flags for f in ("auto_search", "auto_url", "auto_code", "regen_search"))
@@ -336,14 +351,14 @@ if note:
     print("账本：" + note)
 print("账本已有抗截断观测列：" + (", ".join(EXTRA) if EXTRA else "没有（第 1 步之前，按旧口径统计；流式与否只能从 Gemini 路径或已保存的请求原文判断）"))
 print("“疑似”= 可能没写完、属于抗截断能处理的类型（含交出后被上游拦截；只有带 long-/full- 的请求会被救）；“如实”= 还没输出就被上游拦截，没有可续写的内容，按设计如实返回；"
-      "“上限”= 写到客户端给的长度上限，按设计如实返回（需要更长时用 long- 或 full-），不算在“疑似没写完”里；“待查”= 原因不明，不计入“疑似”；“失败:没有输出”不算截断。")
+      "“上限”= 写到长度上限，按设计如实返回（不带前缀的为客户端给的最大输出，带 long-/full- 的为 LONG_OUTPUT_MAX_TOKENS），不算在“疑似没写完”里；“待查”= 原因不明，不计入“疑似”；“失败:没有输出”不算截断。")
 for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
     n = sum(counter.values())
     suspect = sum(v for k, v in counter.items() if k.startswith("疑似"))
     print("\n%s [%s]  请求=%d  疑似没写完=%d（%.1f%%）" % (key[0], key[1], n, suspect, suspect * 100.0 / n))
     print("  " + "，".join("%s %d" % kv for kv in counter.most_common()))
     v = lengths[key]
-    print("  可见正文 token：P50=%s P90=%s P99=%s 最大=%s；输出(正文+思考)顶到客户端上限 95%% 以上=%d（上限无法判断的 %d 个）"
+    print("  可见正文 token：P50=%s P90=%s P99=%s 最大=%s；输出(正文+思考)顶到上限 95%% 以上=%d（上限无法判断的 %d 个）"
           % (pct(v, .5), pct(v, .9), pct(v, .99), max(v) if v else "-", capped[key], unknown_cap[key]))
     if trial[key]:
         t = trial[key]

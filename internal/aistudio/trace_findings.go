@@ -219,7 +219,7 @@ func (t *Trace) analyzeLocked() {
 		}
 		for _, note := range data.Notes {
 			if strings.Contains(note, "最大输出") {
-				limit += "，发送时已按下限调整（见 notes）"
+				limit += "，发送时已调整（见 notes）"
 				break
 			}
 		}

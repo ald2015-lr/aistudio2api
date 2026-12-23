@@ -24,12 +24,12 @@ func handbackModel() (Model, GenerationDefaults) {
 	return model, defaults
 }
 
-// handbackRequest 返回最大输出 60000、必须调用 guardFunction 的请求；long 为抗截断关闭的 long-
+// handbackRequest 返回最大输出 60000（long- 为总上限 60000）、必须调用 guardFunction 的请求；long 为抗截断关闭的 long-
 func handbackRequest(t *testing.T, model string, long bool, change func(*GenerateRequest)) GenerateRequest {
 	t.Helper()
 	request := longRequest(model, long)
 	if long {
-		request.AntiTruncation = legacyOptions()
+		request.AntiTruncation, request.LongOutputDefaultTokens = legacyOptions(), 60000
 	}
 	request.Config.MaxOutputTokens, request.Tools = plainOfficialMax(60000), guardTools("required", guardFunction, false)
 	if change != nil {
@@ -275,7 +275,7 @@ func TestLegacyOfficialGroundingRounds(t *testing.T) {
 		request := longRequest(model.ID, long)
 		request.Config.MaxOutputTokens = plainOfficialMax(60000)
 		if long {
-			request.AntiTruncation = legacyOptions()
+			request.AntiTruncation, request.LongOutputDefaultTokens = legacyOptions(), 60000
 		}
 		var rounds []int
 		for _, event := range runLongEvents(t, longClient(t, upstream, model, defaults), context.Background(), request, nil) {

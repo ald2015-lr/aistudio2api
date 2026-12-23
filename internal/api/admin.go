@@ -944,8 +944,8 @@ type RuntimeConfig struct {
 	// AbnormalFinishError 为重新生成用完仍异常结束且没有输出时按 502 结束（ABNORMAL_FINISH_ERROR，默认关闭，保存后立即生效）；
 	// 读取时总是返回，保存时没有该字段（旧版页面）则沿用现值
 	AbnormalFinishError *bool `json:"abnormal_finish_error,omitempty"`
-	// LongOutputEnabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），LongOutputMaxTokens 为没有官网续写能力的模型的默认输出
-	// 总上限（LONG_OUTPUT_MAX_TOKENS，0 表示不模拟续写）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
+	// LongOutputEnabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED），LongOutputMaxTokens 为 long-、full- 请求的输出总上限
+	// （LONG_OUTPUT_MAX_TOKENS，0 表示不延长）；都保存后立即生效，读取时总是返回，保存时没有这些字段（旧版页面）则沿用现值
 	LongOutputEnabled   *bool `json:"long_output_enabled,omitempty"`
 	LongOutputMaxTokens *int  `json:"long_output_max_tokens,omitempty"`
 	// AntiTruncationEnabled 为 long-、full- 抗截断的总开关（ANTI_TRUNCATION_ENABLED），AntiTruncationMaxRounds 为每个请求最多的救援轮数

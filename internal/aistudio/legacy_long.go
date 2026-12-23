@@ -19,6 +19,9 @@ import (
 //   - 官网续写（能力码 91）照官网分段；模拟续写只在本轮以 max_tokens 结束、有新的正文且没有工具调用、代码执行、媒体与搜索来源时把已输出的正文
 //     作为模型轮再发一轮（补用户消息方式补 PrefillContinuationPrompt），新一轮开头与已输出正文末尾重复的部分去掉（legacySeamGuard）；
 //     结构化输出、带 Google 内置工具、总上限不超过单轮上限时不续写（按普通请求发送，报告一次原因）；
+//   - 总上限与抗截断开着时相同（longOutputTotal：固定取 LONG_OUTPUT_MAX_TOKENS，客户端给出的最大输出不改变它；所有者 12-23 改，抗截断之前以客户端
+//     的值为准）：不续写、只发一轮时同样按它发送，不按客户端的值（见 legacySingleRequest）。这里没有救援轮，也就没有白耗的输出：第二轮起失败就结束，
+//     客户端还没收到内容时整个请求重来、总上限从头算；
 //   - 第一轮失败与普通请求相同；第二轮起发送失败或输出中途失败时不报错，交出已输出的内容，按 max_tokens 结束（不附 provider_finish_reason）。
 //     客户端还没收到任何内容时例外（必须调用工具而扣着的内容不交出、只写了不返回的思考）：没有内容可交，把错误交回 Generate，照第一轮失败处理（同账号
 //     重新生成，或由生成服务冷却、换号、报错，见 legacyHandBackRound；抗截断之前这时按 max_tokens 结束，必须调用工具的请求因此变成 502）；
@@ -78,45 +81,35 @@ type legacyLongPlan struct {
 	prefill bool
 }
 
-// newLegacyLongPlan 按请求与模型目录生成续写计划（modelID 为目录模型 ID）；不续写时返回 nil 与原因（按普通请求发送，与不带 long- 的请求逐字节相同）：
-// 不是抗截断关闭的 long- 请求、也不是按官网分段的普通请求（原因为空），模型经 Interaction 生成，图片、语音、转写请求或要求非文本输出，以及总上限
-// 不超过单轮上限（客户端给出的输出上限本来一轮就够，或模拟续写没有可用的默认总上限）。模拟续写另外不用于结构化输出（JSON 模式或 response schema：
+// newLegacyLongPlan 按请求与模型目录生成续写计划（modelID 为目录模型 ID）；不续写时返回 nil 与原因（按普通请求发送，long- 的最大输出另见
+// legacySingleRequest）：不是抗截断关闭的 long- 请求、也不是按官网分段的普通请求（原因为空），见 longOutputUnsupported，以及总上限不超过单轮上限
+// （LONG_OUTPUT_MAX_TOKENS 为 0 或不超过单轮上限）。模拟续写另外不用于结构化输出（JSON 模式或 response schema：
 // 上游按约束解码要求回复从头就是一个完整的 JSON，第二轮不会接着写半截的 JSON）与带 Google 内置工具的请求（来源列表、引用位置与工具结果
-// 按单轮给出）；官网续写由上游接着同一次生成往下写，不受这两条影响。官网续写总上限超过 32768 就分轮（与官网 Output length 超过 32768 时相同）；
-// 按官网分段的普通请求总上限另封顶在 plainOfficialTotalTokens（单轮上限更高的模型为单轮上限）
+// 按单轮给出）；官网续写由上游接着同一次生成往下写，不受这两条影响。官网续写总上限超过 32768 就分轮（与官网 Output length 超过 32768 时相同）。
+// long- 的总上限见 longOutputTotal，与客户端给出的最大输出无关；按官网分段的普通请求总上限为客户端的值，封顶在 plainOfficialTotalTokens（单轮上限更高
+// 的模型为单轮上限）
 func newLegacyLongPlan(request GenerateRequest, defaults GenerationDefaults, modelID string) (*legacyLongPlan, string) {
 	if !legacyLongRequest(request) && !plainOfficialRequest(request, defaults) {
 		return nil, ""
 	}
-	switch {
-	case defaults.InteractionStream:
-		return nil, "该模型经 Interaction 通道生成"
-	case defaults.ImageRoute:
-		return nil, "该模型是图片模型"
-	case defaults.MaxOutputTokens <= 0:
-		return nil, "模型目录没有单轮输出上限"
-	}
 	config := request.Config
-	if config.SpeechConfig != nil || config.TranscriptionConfig != nil || config.ImageConfig != nil {
-		return nil, "语音、转写或图片请求"
+	if skip := longOutputUnsupported(config, defaults); skip != "" {
+		return nil, skip
 	}
-	for _, modality := range config.ResponseModalities {
-		if modality != ResponseModalityText {
-			return nil, "请求要求非文本输出"
+	if !legacyLongRequest(request) {
+		// 客户端给出的最大输出按普通请求的规则先套用最大输出下限（MIN_OUTPUT_TOKENS，不超过模型单轮上限），再封顶
+		config = applyOutputFloor(config, request.MinOutputTokens, defaults.MaxOutputTokens)
+		total := min(*config.MaxOutputTokens, max(defaults.MaxOutputTokens, min(defaults.ContinuedOutputTokens, plainOfficialTotalTokens)))
+		if total <= continuationRoundTokens {
+			return nil, fmt.Sprintf("总上限 %d 不超过官网续写的单轮上限 %d", total, continuationRoundTokens)
 		}
+		return &legacyLongPlan{official: true, model: modelID, total: total, roundLimit: continuationRoundTokens}, ""
 	}
-	// 客户端给出的输出上限按普通请求的规则先套用最大输出下限（MIN_OUTPUT_TOKENS，不超过模型单轮上限），再作为总上限
-	config = applyOutputFloor(config, request.MinOutputTokens, defaults.MaxOutputTokens)
-	clientLimit := config.MaxOutputTokens != nil && *config.MaxOutputTokens > 0
+	if request.LongOutputDefaultTokens <= 0 {
+		return nil, "LONG_OUTPUT_MAX_TOKENS=0（不延长）"
+	}
 	if defaults.ContinuedOutputTokens > 0 {
-		total := defaults.ContinuedOutputTokens
-		if clientLimit {
-			ceiling := defaults.ContinuedOutputTokens
-			if !legacyLongRequest(request) {
-				ceiling = min(ceiling, plainOfficialTotalTokens)
-			}
-			total = min(*config.MaxOutputTokens, max(defaults.MaxOutputTokens, ceiling))
-		}
+		total := officialOutputTotal(request, defaults)
 		if total <= continuationRoundTokens {
 			return nil, fmt.Sprintf("总上限 %d 不超过官网续写的单轮上限 %d", total, continuationRoundTokens)
 		}
@@ -128,18 +121,31 @@ func newLegacyLongPlan(request GenerateRequest, defaults GenerationDefaults, mod
 	if len(request.Tools.Google) > 0 || request.Tools.GoogleSearch != nil {
 		return nil, "请求带 Google 内置工具（联网搜索、URL Context、地图、代码执行），来源与引用位置按单轮给出，不能模拟续写"
 	}
-	total := request.LongOutputDefaultTokens
-	if clientLimit {
-		total = *config.MaxOutputTokens
-	} else if total <= 0 {
-		return nil, "客户端没有给出最大输出且 LONG_OUTPUT_MAX_TOKENS=0（不模拟续写）"
-	}
+	total := longOutputTotal(request, defaults)
 	if total <= defaults.MaxOutputTokens {
 		return nil, fmt.Sprintf("总上限 %d 不超过模型单轮上限 %d", total, defaults.MaxOutputTokens)
 	}
 	// 原样以模型轮结尾与客户端预填充共用名单与拒绝记忆（prefill.go）：近期在 Playground 被拒过的模型直接补用户消息
 	prefill := NativePrefillModel(modelID) && !prefillRecentlyRejected(ChannelPlayground, modelID, time.Now())
 	return &legacyLongPlan{model: modelID, total: total, roundLimit: defaults.MaxOutputTokens, prefill: prefill}, ""
+}
+
+// legacySingleLimit 返回抗截断关闭的 long- 请求建不出续写计划、只发一轮时的最大输出：min(单轮上限, 总上限)，与客户端给出的最大输出无关；
+// longOutputUnsupported 的情形照普通请求（客户端的值），为 0
+func legacySingleLimit(request GenerateRequest, defaults GenerationDefaults) int64 {
+	if !legacyLongRequest(request) || longOutputUnsupported(request.Config, defaults) != "" {
+		return 0
+	}
+	return min(longOutputTotal(request, defaults), defaults.MaxOutputTokens)
+}
+
+// legacySingleRequest 返回抗截断关闭的 long- 请求只发一轮时的请求：最大输出改为 legacySingleLimit，其余与普通请求相同
+func legacySingleRequest(request GenerateRequest, defaults GenerationDefaults) GenerateRequest {
+	if limit := legacySingleLimit(request, defaults); limit > 0 {
+		request.Config.MaxOutputTokens = &limit
+		request.MinOutputTokens = 0
+	}
+	return request
 }
 
 // mode 返回续写方式
@@ -587,6 +593,10 @@ func (c *Client) decodeLegacyLongRounds(
 		} else if decoder.continuationRequired {
 			finishReason = decodeFinishReason(decoder.finishCode)
 		}
+		// lastSegment 为官网续写的这一段已是最后一段（累计上限就是总上限）。exhausted 为总上限已经写满：剩余额度不足 rescueMinBudget 就算（上游报告的用量
+		// 可能比发送的上限少几个 token，不为它再发一轮，见 decodeRounds）；按官网分段的普通请求照客户端给的值分段，还没到最后一段时剩得再少也接着写
+		lastSegment := plan.official && int64(round+1)*continuationRoundTokens >= plan.total
+		exhausted := output >= plan.total || plan.total-output < rescueMinBudget && (!plain || lastSegment)
 		next, stop := false, ""
 		switch {
 		case plan.official && !decoder.continuationRequired:
@@ -603,7 +613,7 @@ func (c *Client) decodeLegacyLongRounds(
 			stop = "本轮有搜索来源（groundingMetadata），不续写"
 		case !plan.official && state.textBytes == 0:
 			stop = "本轮没有新的正文（思考占满单轮上限），不续写"
-		case !plan.official && roundLimit < plan.roundLimit, output >= plan.total:
+		case !plan.official && roundLimit < plan.roundLimit, exhausted:
 			stop = "达到输出总上限"
 		case round+1 >= longOutputMaxRounds:
 			stop = "达到最多轮数"
@@ -648,7 +658,7 @@ func (c *Client) decodeLegacyLongRounds(
 			trail.settle(ctx, "结束（"+stop+"）")
 		}
 		if !next {
-			rounds.finalSegment = plan.official && int64(round+1)*continuationRoundTokens >= plan.total
+			rounds.finalSegment = lastSegment
 			if merged != nil && (round > 0 || state.usage != nil) {
 				if err := emit(Event{Kind: EventUsage, Usage: merged}); err != nil {
 					return err

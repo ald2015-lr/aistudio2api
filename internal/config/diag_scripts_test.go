@@ -110,8 +110,9 @@ for line in sys.stdin:
 
 // diagTruncationRow 为合成账本里的一条记录；maxOutput 为运行日志里最大输出一栏的写法，空为日志里查不到这个请求（已轮转掉）
 type diagTruncationRow struct {
-	name, state, finish, flags, recovery, maxOutput string
-	reply, reasoning, tools                         int
+	// note 为这个请求在运行日志里的一行进度（request.progress），写在结束那一行之前
+	name, state, finish, flags, recovery, maxOutput, note string
+	reply, reasoning, tools                               int
 }
 
 // runDiagTruncation 用 rows 写一份合成的账本与运行日志，运行 tools/diag_truncation.sh，返回输出
@@ -148,6 +149,13 @@ con.commit()
 			"id": id, "time": now.Add(-time.Hour).UnixMilli(), "state": row.state, "reply": row.reply, "reasoning": row.reasoning, "tools": row.tools,
 			"finish": row.finish, "recovery": row.recovery, "flags": row.flags,
 		})
+		if row.note != "" {
+			line, err := json.Marshal(map[string]any{"event": "request.progress", "msg": row.note, "request": map[string]any{"id": id}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, string(line))
+		}
 		if row.maxOutput != "" {
 			line, err := json.Marshal(map[string]any{"event": "request.finished", "request": map[string]any{
 				"id": id, "finish_reason": row.finish, "parameters": map[string]string{"max_output_tokens": row.maxOutput},
@@ -209,6 +217,13 @@ func TestDiagTruncationClientLimit(t *testing.T) {
 		{with("给0等于没给", func(row *diagTruncationRow) { row.maxOutput = "0" }), suspect},
 		{with("被下限提高", func(row *diagTruncationRow) { row.maxOutput = "16，已提高到 60000" }), suspect},
 		{with("被封顶", func(row *diagTruncationRow) { row.maxOutput = "100000，已封顶到 65536" }), suspect},
+		{with("截到模型单轮上限", func(row *diagTruncationRow) {
+			row.maxOutput, row.reasoning = "100000", 65536
+			row.note = "客户端最大输出 100000 超过模型单轮上限 65536，按 65536 发送（官网分段只在 Playground、能力码 91 的模型上进行）"
+		}), suspect},
+		{with("截断的一行不是这次的值", func(row *diagTruncationRow) {
+			row.note = "客户端最大输出 100000 超过模型单轮上限 65536，按 65536 发送（官网分段只在 Playground、能力码 91 的模型上进行）"
+		}), client},
 		{with("long-", func(row *diagTruncationRow) { row.flags = "long,no_tools" }), suspect},
 		{with("full-", func(row *diagTruncationRow) { row.flags = "no_tools,full" }), suspect},
 		{with("long-没救回", func(row *diagTruncationRow) { row.flags, row.recovery = "long", "partial:interrupted" }), partial},
@@ -221,6 +236,101 @@ func TestDiagTruncationClientLimit(t *testing.T) {
 			}
 			if !strings.Contains(output, rate+"\n  "+test.want+" 1\n") {
 				t.Fatalf("输出里没有 %q 与 %q：\n%s", rate, test.want, output)
+			}
+		})
+	}
+}
+
+// TestDiagTruncationCapped tools/diag_truncation.sh 的“顶到上限 95% 以上”：不带前缀的按正文加思考与上限比；带 long-、full- 的用量含不计入总上限的白耗部分，
+// 只在确实以写到长度上限结束时才算
+func TestDiagTruncationCapped(t *testing.T) {
+	const raised = "16，已提高到 65536"
+	for _, test := range []struct {
+		row  diagTruncationRow
+		want int
+	}{
+		{diagTruncationRow{name: "long-白耗之后正常写完", state: "completed", finish: "stop", flags: "long", recovery: "rescued:stream", maxOutput: raised, reply: 1000, reasoning: 64000}, 0},
+		{diagTruncationRow{name: "full-白耗之后正常写完", state: "completed", finish: "stop", flags: "full,wrap", maxOutput: raised, reply: 9000, reasoning: 70000}, 0},
+		{diagTruncationRow{name: "long-没救回", state: "limited", finish: "max_tokens", flags: "long", recovery: "partial:interrupted", maxOutput: raised, reply: 1000, reasoning: 64000}, 0},
+		{diagTruncationRow{name: "long-写满", state: "limited", finish: "max_tokens", flags: "long", recovery: "extended:extend", maxOutput: raised, reply: 65000, reasoning: 536}, 1},
+		{diagTruncationRow{name: "full-救回之后写满", state: "limited", finish: "max_tokens", flags: "functions,full", recovery: "recovered:interrupted", maxOutput: "65536", reply: 65536}, 1},
+		{diagTruncationRow{name: "long-以长度结束而用量不到", state: "limited", finish: "max_tokens", flags: "long", maxOutput: raised, reply: 32768}, 0},
+		{diagTruncationRow{name: "不带前缀接近上限时写完", state: "completed", finish: "stop", maxOutput: "1000", reply: 960}, 1},
+		{diagTruncationRow{name: "截到模型单轮上限后写满", state: "limited", finish: "max_tokens", maxOutput: "100000", reply: 60000, reasoning: 5536,
+			note: "客户端最大输出 100000 超过模型单轮上限 65536，按 65536 发送（官网分段只在 Playground、能力码 91 的模型上进行）"}, 1},
+		{diagTruncationRow{name: "不带前缀离上限还远", state: "completed", finish: "stop", maxOutput: "1000", reply: 940}, 0},
+	} {
+		t.Run(test.row.name, func(t *testing.T) {
+			if output, want := runDiagTruncation(t, []diagTruncationRow{test.row}), fmt.Sprintf("顶到上限 95%% 以上=%d（上限无法判断的 0 个）", test.want); !strings.Contains(output, want) {
+				t.Fatalf("输出里没有 %q：\n%s", want, output)
+			}
+		})
+	}
+}
+
+// TestDiagSlowLimit tools/diag_slow.sh 的截断分析不把 long-、full- 请求写满总上限归到客户端：最大输出一栏只有一个数的才是客户端给的上限，“默认”“已提高到”“已封顶到”的
+// 由模型或本服务的设置决定；一栏是一个数、另有一行说明截到了模型单轮上限的，是模型的上限
+func TestDiagSlowLimit(t *testing.T) {
+	// 只取脚本里分析日志的一段 Python 来跑，不看系统状态
+	source, err := os.ReadFile(diagScriptPath(t, "diag_slow.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, program, found := strings.Cut(string(source), "analyze.py\" <<'PY'\n")
+	program, _, closed := strings.Cut(program, "\nPY\n")
+	if !found || !closed {
+		t.Fatal("diag_slow.sh 里没有找到 analyze.py 一段")
+	}
+	type row struct{ maxOutput, note string }
+	const cut = "客户端最大输出 100000 超过模型单轮上限 65536，按 65536 发送（官网分段只在 Playground、能力码 91 的模型上进行）"
+	for _, test := range []struct {
+		name string
+		rows []row
+		want []string
+	}{
+		{name: "都是客户端的值", rows: []row{{maxOutput: "16"}, {maxOutput: "16"}}, want: []string{
+			"客户端 2 个，模型或本服务的上限 0 个：写到长度上限：常见设置 16（2 次）；", "合计：官方 0%，客户端 100%，本服务/网络 0%\n"}},
+		{name: "带前缀与没给", rows: []row{{maxOutput: "16"}, {maxOutput: "16，已提高到 65536"}, {maxOutput: "100000，已封顶到 65536"}, {maxOutput: "默认"}}, want: []string{
+			"客户端 1 个，模型或本服务的上限 3 个：", "16，已提高到 65536（1 次）", "固定为 LONG_OUTPUT_MAX_TOKENS，客户端调大不起作用",
+			"合计：官方 0%，客户端 25%，本服务/网络 0%，模型或本服务的输出上限 75%\n",
+		}},
+		{name: "截到模型单轮上限", rows: []row{{maxOutput: "16"}, {maxOutput: "100000", note: cut}}, want: []string{
+			"客户端 1 个，模型或本服务的上限 1 个：", "合计：官方 0%，客户端 50%，本服务/网络 0%，模型或本服务的输出上限 50%\n",
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var log strings.Builder
+			encoder := json.NewEncoder(&log)
+			write := func(event, message, id string, request map[string]any) {
+				request["id"] = id
+				if err := encoder.Encode(map[string]any{"time": "2026-12-20T08:00:00Z", "level": "INFO", "msg": message, "event": event, "request": request}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for index, row := range test.rows {
+				id := fmt.Sprintf("req-%d", index)
+				write("request.started", "", id, map[string]any{"model": "chat-test-model"})
+				if row.note != "" {
+					write("request.progress", row.note, id, map[string]any{})
+				}
+				write("request.finished", "", id, map[string]any{
+					"model": "chat-test-model", "state": "limited", "finish_reason": "max_tokens", "first_event_ms": 1000, "duration_ms": 2000,
+					"parameters": map[string]string{"max_output_tokens": row.maxOutput}, "usage": map[string]int{"reasoning_tokens": 13},
+				})
+			}
+			command := exec.Command("python3", "-I", "-c", program)
+			command.Stdin = strings.NewReader(log.String())
+			output, err := command.CombinedOutput()
+			if err != nil {
+				t.Fatalf("运行日志分析：%v\n%s", err, output)
+			}
+			for _, want := range test.want {
+				if !strings.Contains(string(output), want) {
+					t.Fatalf("输出里没有 %q：\n%s", want, output)
+				}
+			}
+			if strings.Contains(string(output), "客户端设置的最大输出长度不够") {
+				t.Fatalf("不应断言客户端的设置不够：\n%s", output)
 			}
 		})
 	}

@@ -47,9 +47,10 @@ func runOfficial(t *testing.T, client *Client, upstream *longUpstream, ctx conte
 	return officialRun{events: events, calls: calls, progress: progress, notes: notes, record: record}
 }
 
-// officialRequest 为能力码 91 的模型上不带客户端输出上限的 long- 请求（full 为真时只带 full-）：按官网续写计划发送（总上限为 inputTokenLimit）
+// officialRequest 为能力码 91 的模型上的 long- 请求（full 为真时只带 full-）：按官网续写计划发送（总上限 1048576，与 inputTokenLimit 相同）
 func officialRequest(model string, full bool) GenerateRequest {
 	request := longRequest(model, true)
+	request.LongOutputDefaultTokens = 1048576
 	if full {
 		request.LongOutput, request.FullOutput = false, true
 	}
@@ -676,7 +677,7 @@ func TestOfficialBreakFullHeld(t *testing.T) {
 
 // TestOfficialBreakSwitchedExtend 切换后的延长轮（3.11.2 表第 8 行，按模拟续写的停止与延长规则；之后不再切回）：切换后的救援轮以 max_tokens 写满目录单轮
 // 上限（65536），下一轮是模拟续写的延长轮：模拟编码（不写 field 46、恢复根 field 11、不带续写 token），历史末尾是之前全部已写正文的模型轮加续写提示，输出上限为
-// min(目录单轮上限, 总上限 − 已输出)，方式为“模拟续写（官网续写中断后）”；完成帧候选 field 9 带续写 token 时同样不读（不按官网续写转入下一轮）。用量按模拟方式
+// min(目录单轮上限, 总上限 − 已计入的输出)，方式为“模拟续写（官网续写中断后）”；完成帧候选 field 9 带续写 token 时同样不读（不按官网续写转入下一轮）。用量按模拟方式
 // 合并（输入取官网续写第一轮的基准）
 func TestOfficialBreakSwitchedExtend(t *testing.T) {
 	for _, token := range []string{"", "tok-x"} {
@@ -696,7 +697,7 @@ func TestOfficialBreakSwitchedExtend(t *testing.T) {
 			assertSimulatedWire(t, run.calls[2], "切换后的延长轮")
 			assertContinuationContents(t, run.calls[2], "第一段第二段", "切换后的延长轮")
 			if limit := wireConfig(t, run.calls[2].body)[3]; limit != float64(65536) {
-				t.Fatalf("延长轮的输出上限 = %v，期望 min(65536, 总上限 − 已输出) = 65536", limit)
+				t.Fatalf("延长轮的输出上限 = %v，期望 min(65536, 总上限 − 已计入的输出) = 65536", limit)
 			}
 			summary := summarizeLong(run.events)
 			if summary.text != "第一段第二段第三段。" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
@@ -812,7 +813,7 @@ func TestOfficialBreakNonContinuableError(t *testing.T) {
 			if test.plain {
 				model, defaults = longPlainModel("plain-test")
 				request = longRequest(model.ID, true)
-				request.LongOutputDefaultTokens = 300
+				request.LongOutputDefaultTokens = 356
 			}
 			upstream := &longUpstream{streams: []string{test.first, longStream(longTextFrame("不应发出", false), longFinishFrame(1, "", 10, 5, 15))}}
 			run := runOfficial(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)

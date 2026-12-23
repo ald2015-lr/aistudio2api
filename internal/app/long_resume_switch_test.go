@@ -1205,7 +1205,7 @@ func TestLongResumeSwitchFlagWiring(t *testing.T) {
 	t.Run("不固定账号与指定账号", func(t *testing.T) {
 		upstream := &resumeFlagUpstream{}
 		service, _ := firstEventTestService(t, upstream, 0, resumeTestAlice)
-		service.setLongOutput(true, 300)
+		service.setLongOutput(true, 356)
 		if err := runLongOutput(t, service, service.lifecycle, testRuntimeModel, "", ""); err != nil {
 			t.Fatal(err)
 		}
@@ -1219,7 +1219,7 @@ func TestLongResumeSwitchFlagWiring(t *testing.T) {
 	t.Run("带已上传文件", func(t *testing.T) {
 		upstream := &resumeFlagUpstream{}
 		service, pool := firstEventTestService(t, resumeFlagFileUpstream{upstream}, 0, resumeTestAlice, resumeTestBob)
-		service.setLongOutput(true, 300)
+		service.setLongOutput(true, 356)
 		const resourceID = "files/long-resume-flag"
 		if err := pool.BindResource(resourceID, resumeTestAlice); err != nil {
 			t.Fatal(err)
@@ -1243,7 +1243,7 @@ func TestLongResumeSwitchFlagWiring(t *testing.T) {
 			inputLimitA: {tier: aistudio.BenefitTierFree, playground: true, build: true},
 		})
 		service.service = upstream
-		service.setLongOutput(true, 300)
+		service.setLongOutput(true, 356)
 		if err := runLongOutput(t, service, service.lifecycle, streamTestModel, "", ""); err != nil {
 			t.Fatalf("应在 Build 上完成: %v", err)
 		}
@@ -1255,7 +1255,7 @@ func TestLongResumeSwitchFlagWiring(t *testing.T) {
 	t.Run("借自补充池", func(t *testing.T) {
 		normal, lent := "flag-normal@example.com", "flag-pro@example.com"
 		env := newBorrowEnv(t, []string{normal}, nil, []string{lent}, 1, 1)
-		env.service.setLongOutput(true, 300)
+		env.service.setLongOutput(true, 356)
 		env.cool(t, lent)
 		env.promote(t, normal)
 		env.lend(t, lent)

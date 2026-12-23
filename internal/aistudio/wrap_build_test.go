@@ -491,8 +491,7 @@ func TestWrapBuildParityFinishMessage(t *testing.T) {
 				client, upstream := wrapBuildClient(t, model, defaults)
 				request := longRequest(model.ID, false)
 				request.FullOutput = true
-				limit := int64(8192)
-				request.Config.MaxOutputTokens = &limit
+				request.LongOutputDefaultTokens = 8192
 				again := wrapBuildSend(t, ContextWithInterruptRecord(context.Background(), record), client, upstream, channel, request, afterDelivered...)
 				lines := interruptLines(again.notes)
 				if len(lines) != 1 || !strings.Contains(lines[0], fmt.Sprintf("工具调用片段=结束说明里的调用 default_api.final（结束说明共 %d 字）", utf8.RuneCountInString(message))) {
@@ -653,7 +652,7 @@ func TestWrapBuildParityPolicyFrame(t *testing.T) {
 // TestWrapBuildReceiptRequest 回执续接的请求结构逐字段（安全必测第 7 条的 Build 写法，三个通道的规范请求相同，Build 流式与单次调用另核对请求体）：
 // 每批一条 role=model 的 content（有效 final 的 functionCall，参数、签名与上游给的调用 ID 原样，没有签名的照 Build 现有规则补跳过值）加一条 role=user
 // 的 content（每个调用一条 functionResponse，name=final，带同一个调用 ID，前面各批只写 {"status":"delivered"}、最新一批最后一条带指令）；思考降到
-// 最低、输出上限 min(单轮上限, 总上限 − 已输出)；safetySettings、tools、toolConfig（ANY + ["final"]）与第一轮逐字节相同（这个情形没有想调工具的迹象，
+// 最低、输出上限 min(单轮上限, 总上限 − 已计入的输出)；safetySettings、tools、toolConfig（ANY + ["final"]）与第一轮逐字节相同（这个情形没有想调工具的迹象，
 // 系统指令也与第一轮逐字节相同；有迹象时的重发见 TestWrapBuildParityJudge）；客户端的系统提示与历史不改
 func TestWrapBuildReceiptRequest(t *testing.T) {
 	first := strings.Repeat("第一段正文", 5)
@@ -910,8 +909,7 @@ func TestWrapBuildNotWrapped(t *testing.T) {
 				client, upstream := wrapBuildClient(t, model, defaults)
 				request := longRequest(model.ID, test.long)
 				request.FullOutput = !test.long
-				limit := int64(8192)
-				request.Config.MaxOutputTokens = &limit
+				request.LongOutputDefaultTokens = 8192
 				if test.edit != nil {
 					test.edit(&request)
 				}
@@ -1009,8 +1007,7 @@ func TestWrapBuildPauseKey(t *testing.T) {
 			request := func() GenerateRequest {
 				request := longRequest(model.ID, false)
 				request.FullOutput = true
-				limit := int64(8192)
-				request.Config.MaxOutputTokens = &limit
+				request.LongOutputDefaultTokens = 8192
 				return request
 			}
 			build := wrapPauseKey{model: model.ID, channel: ChannelBuild}

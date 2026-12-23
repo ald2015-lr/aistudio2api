@@ -453,7 +453,7 @@ func TestPlainOfficialSameAsLegacyLong(t *testing.T) {
 					model.Capabilities["function_declarations"], model.Capabilities["google_search"] = true, true
 				}, request: func(request *GenerateRequest) {
 					if request.LongOutput = long; long {
-						request.AntiTruncation = legacyOptions()
+						request.AntiTruncation, request.LongOutputDefaultTokens = legacyOptions(), 60000
 					}
 					request.Config.MaxOutputTokens, request.MinOutputTokens = plainOfficialMax(60000), 60000
 					if test.request != nil {
@@ -483,7 +483,7 @@ func TestPlainOfficialSkipNotReported(t *testing.T) {
 	for _, long := range []bool{false, true} {
 		upstream := &longUpstream{literal: true, streams: []string{longStream(longTextFrame("答", false), longFinishFrame(1, "", 10, 5, 15))}}
 		request := longRequest(model.ID, long)
-		request.AntiTruncation = legacyOptions()
+		request.AntiTruncation, request.LongOutputDefaultTokens = legacyOptions(), 60000
 		request.Config.MaxOutputTokens = plainOfficialMax(60000)
 		_, calls, progress := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
 		if want := (plainOfficialWire{max: float64(32768), root: 11, field11: float64(1)}); len(calls) != 1 || plainOfficialWireOf(t, calls[0]) != want {
@@ -656,7 +656,7 @@ func TestPlainOfficialPlan(t *testing.T) {
 			defaults: GenerationDefaults{MaxOutputTokens: 100000, ContinuedOutputTokens: 1048576}},
 		{name: "续写总量低于65536时为续写总量", request: request(2000000, nil), candidate: true, total: 40000,
 			defaults: excluded(func(d *GenerationDefaults) { d.ContinuedOutputTokens = 40000 })},
-		{name: "默认总上限不影响普通请求", request: request(2000000, func(r *GenerateRequest) { r.LongOutputDefaultTokens = 262144 }),
+		{name: "long- 的总上限不影响普通请求", request: request(2000000, func(r *GenerateRequest) { r.LongOutputDefaultTokens = 262144 }),
 			defaults: single32768, candidate: true, total: 65536},
 		{name: "客户端32768", request: request(32768, nil), defaults: single32768},
 		{name: "小值由下限抬到60000", request: request(1000, nil), defaults: single65536},
@@ -680,8 +680,8 @@ func TestPlainOfficialPlan(t *testing.T) {
 			defaults: single32768, candidate: true, total: 60000},
 		{name: "被开关去掉前缀的请求带着抗截断参数", request: request(60000, func(r *GenerateRequest) { r.AntiTruncation = legacyOptions() }),
 			defaults: single32768, candidate: true, total: 60000},
-		{name: "抗截断开着的long-", request: request(60000, func(r *GenerateRequest) { r.LongOutput = true }), defaults: single32768},
-		{name: "full-", request: request(60000, func(r *GenerateRequest) { r.FullOutput = true }), defaults: single32768},
+		{name: "抗截断开着的long-", request: request(60000, func(r *GenerateRequest) { r.LongOutput, r.LongOutputDefaultTokens = true, 65536 }), defaults: single32768},
+		{name: "full-", request: request(60000, func(r *GenerateRequest) { r.FullOutput, r.LongOutputDefaultTokens = true, 65536 }), defaults: single32768},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if got := PlainOfficialCandidate(test.request); got != test.candidate {

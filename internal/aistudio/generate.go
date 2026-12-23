@@ -1865,8 +1865,8 @@ func (c *Client) sendPlayground(
 	if plan != nil {
 		request = plan.firstRequest(request)
 	}
-	// 抗截断关闭的 long- 请求按抗截断之前的规则续写（见 legacy_long.go）：每次发送按这次的线格式请求生成计划，不续写时报告一次原因、与普通请求
-	// 完全相同。不带前缀的请求在模型有官网续写能力、客户端给出的最大输出超过 32768 时复用同一个计划的官网分支（与官网 Output length 超过 32768 时
+	// 抗截断关闭的 long- 请求按抗截断之前的规则续写（见 legacy_long.go）：每次发送按这次的线格式请求生成计划，不续写时报告一次原因、除最大输出外与
+	// 普通请求完全相同（见 legacySingleRequest）。不带前缀的请求在模型有官网续写能力、客户端给出的最大输出超过 32768 时复用同一个计划的官网分支（与官网 Output length 超过 32768 时
 	// 相同），建不出计划时不报告原因、照普通请求发送
 	var legacy *legacyLongPlan
 	if plan == nil && (legacyLongRequest(request) || plainOfficialRequest(request, entry.defaults)) {
@@ -1875,6 +1875,7 @@ func (c *Client) sendPlayground(
 			request = legacy.firstRequest(request)
 		} else if legacyLongRequest(request) {
 			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: skip})
+			request = legacySingleRequest(request, entry.defaults)
 		}
 	}
 	if plan != nil && request.Resume != nil {
