@@ -295,7 +295,8 @@ type roundOutcome struct {
 	// unreadable 为本轮只出现过读不出的结束原因、因出错没有补成 unspecified（流正常结束时由 flushPendingFinish 补，见 FrameDecoder.pendingFinish）：
 	// 如实结束（与 FinishUnreadable 相同）
 	unreadable bool
-	// extendStop 为这一轮写到单轮上限时不发延长轮的原因（达到输出总上限、没有续写 token、本轮没有新的正文等，见 decodeRounds），空为可以延长
+	// extendStop 为这一轮写到单轮上限时不发延长轮的原因（达到输出总上限、没有续写 token 又不能改用模拟续写、本轮没有新的正文等，见 decodeRounds），
+	// 空为可以延长
 	extendStop string
 	// thoughtCapped 为这一轮只有思考就写到单轮上限（没有正文与正文 token）、模拟续写的输出总上限还没到：用了工具包裹的 full- 在已有正文之后
 	// 据此发思考耗尽重发（3.6.5 的 W11，见 wrap.go 的 judgeWrap）
@@ -308,6 +309,8 @@ type roundOutcome struct {
 	called bool
 	// continued 为模型有官网续写能力（longOutputPlan.continued）：核对轮被上游拦截时不进拦截救援阶梯、不重发（见 guard）
 	continued bool
+	// tokenLost 为官网续写的这一段写到了本段上限、总上限还没写满，上游却没有给续写凭证，模拟续写又接得下去（见 decodeRounds）
+	tokenLost bool
 	// recorded 为这一轮有代码执行片段或包裹的批次记进了下一轮的请求（正文另看 roundText）：同一轮再发时请求已经不同，不能原样再发（见 emptyRetry）
 	recorded bool
 	// shape 为这一轮结束时本条回复（接上客户端预填充）的结尾形态（新口径，replytail.Classify；只在结尾核对开着、本轮以完成帧 stop 结束或这一轮是
@@ -342,6 +345,9 @@ type roundVerdict struct {
 	retryEmpty bool
 	// timeout 为流尾 504 之后的断点续写（每请求最多 1 轮）：这一轮的输出上限减半（不低于 timeoutRoundFloor），让生成在上游期限内写完
 	timeout bool
+	// tokenLost 为官网续写的这一段写到上限却没有续写凭证，下一轮改用模拟续写（延长轮，或还没有正文时的思考耗尽重发；写到上限之后流尾又出错的照断开
+	// 处理，不设）
+	tokenLost bool
 	// recordCause 为写进中断记录的原因（覆盖解码结果，策略提示帧嫌疑时为 policy_frame），空为不覆盖
 	recordCause string
 	// flags 为写进账本 recovery 的标志（official_break 等）
@@ -653,6 +659,17 @@ func (run *rescueRun) judge(plan *longOutputPlan, outcome roundOutcome) roundVer
 		if outcome.policy {
 			return run.policyVerdict(reason)
 		}
+		switch {
+		case !outcome.tokenLost:
+		case outcome.visible > 0:
+			// 没有续写凭证，官网续写接不下去：改发模拟续写的延长轮（第 8 行）
+			return roundVerdict{action: actionExtend, trigger: "extend", label: "写到单轮上限", tokenLost: true}
+		case outcome.reasoning && (outcome.delivered || outcome.round > 0):
+			// 还没有正文：照第 3 行思考耗尽重发。这一段没有断开，不记 official_break
+			verdict := run.thoughtVerdict(plan, reason)
+			verdict.flags, verdict.tokenLost = nil, true
+			return verdict
+		}
 		return run.extendVerdict(plan, outcome)
 	case outcome.tools:
 		// 第 18 行：本轮有函数调用或媒体输出，不再续写（调用交出后这一回合该由客户端去执行工具）
@@ -839,7 +856,7 @@ func (run *rescueRun) errorGraceful(plan *longOutputPlan, class roundErrorClass,
 }
 
 // judgeAfterLimit 判定写到上限（完成帧 max_tokens，官网续写为 22）之后才出错的一轮：没有错误时本来也不再延长（达到输出总上限、没有续写
-// token、本轮没有新的正文等，或照上游结束）的，照上游结束（判定表第 9 行如实 length，不附 ProviderReason），错误挂在结束事件上交给生成服务
+// token 又不能改用模拟续写、本轮没有新的正文等，或照上游结束）的，照上游结束（判定表第 9 行如实 length，不附 ProviderReason），错误挂在结束事件上交给生成服务
 // 处理账号状态（见 decodeRounds）；还要延长的照原来按错误判定（可续写的错误断点续写，流尾 4xx、504 等体面结束并处理账号状态：不在刚报
 // 额度用完的账号上再发延长轮）。第一轮还没向下游交出内容、还没有可见正文（只有思考或空回复，回答谈不上写满）时同样按错误判定；策略提示帧
 // 嫌疑时 judge 给出的是第 21 行的体面结束（不是照上游结束或延长），同样回到按错误判定，由 judgeError 按第 21 行结束（压住第 9 行）

@@ -488,6 +488,15 @@ export function requestTruncationTags(request: TruncationFields): TruncationTag[
           },
     )
   }
+  // token_lost 为官网续写的一段写到上限却没有续写凭证、改用了模拟续写（docs/anti-truncation.md 3.11.2）：真的改用时才记，与 official_break 不会同时出现
+  if (recovery?.flags.includes('token_lost')) {
+    tags.push({
+      key: 'logs.truncTokenLost',
+      tone: 'info',
+      values: {},
+      help: 'logs.truncTokenLostHelp',
+    })
+  }
   // break_retry 为救援轮因断流、上游静默等没写出正文、同一轮原样再发过（docs/anti-truncation.md 3.4 的“无进展”）
   if (recovery?.flags.includes('break_retry')) {
     tags.push({

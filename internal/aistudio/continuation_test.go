@@ -470,7 +470,7 @@ func TestOfficialContinuationRounds(t *testing.T) {
 }
 
 // TestOfficialContinuationStops 官网续写到客户端给出的总上限（40000）时第二轮按 max_tokens 照常结束；终止原因 22 没有续写 token 时
-// 不报错，按 max_tokens 结束；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）。
+// 不报错，改用模拟续写接着写（各种情形见 token_lost_test.go）；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）。
 // 中途断流后切模拟（第 6 步）：救援轮的输出上限仍受“总上限 − 已计入的输出”约束（不超过目录单轮上限）；剩余输出额度不足 256 时不发救援轮，体面结束
 // （recovery 带 official_break）；结构化输出时不改用模拟续写，保留已写内容按 max_tokens 结束
 func TestOfficialContinuationStops(t *testing.T) {
@@ -498,12 +498,16 @@ func TestOfficialContinuationStops(t *testing.T) {
 		t.Fatalf("累计输出已达总上限：调用=%d %+v 进度=%+v", len(calls), summary, ends)
 	}
 
-	upstream = &longUpstream{streams: []string{longStream(longTextFrame("只有一轮", false), longFinishFrame(22, "", 10, 5, 15))}}
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("第一轮", false), longFinishFrame(22, "", 10, 5, 15)),
+		longStream(longTextFrame("，写完。", false), longFinishFrame(1, "", 10, 5, 15)),
+	}}
 	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
-	if len(calls) != 1 || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" ||
-		len(roundEnds(progress)) != 1 || !strings.Contains(roundEnds(progress)[0].Stop, "没有续写 token") {
+	if len(calls) != 2 || summary.text != "第一轮，写完。" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" ||
+		len(roundEnds(progress)) != 2 || rescueResult(progress).Recovery != "extended:extend;token_lost" {
 		t.Fatalf("22 没有 token: 调用=%d %+v %+v", len(calls), summary, progress)
 	}
+	assertSimulatedWire(t, calls[1], "22 没有 token 之后的第 2 轮")
 
 	// 第二轮（官网续写）中途断流：第三轮改用模拟续写，输出上限 = 40000 − 已输出（32768 + 1000）
 	upstream = &longUpstream{streams: []string{

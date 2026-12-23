@@ -731,6 +731,36 @@ describe('requestTruncationTags', () => {
       ['未救回，按 length 返回（prohibited_content、上游静默）'],
     )
   })
+  test('没有续写凭证：只按 recovery 的 token_lost 显示，排在断流后重发之前', () => {
+    const tags = requestTruncationTags({
+      rounds: 4,
+      recovery: 'recovered:extend,interrupted;token_lost,break_retry',
+    })
+    assert.deepEqual(texts(tags), {
+      zh: ['已续写 3 轮（写到单轮上限、断流）', '没有续写凭证，改用模拟续写', '断流后重发同一轮'],
+      en: [
+        'Continued 3 round(s) (per-round limit, stream break)',
+        'No continuation token, simulated continuation used',
+        'Round resent after a break',
+      ],
+    })
+    assert.equal(tags[1]!.tone, 'info')
+    assert.equal(tags[1]!.help, 'logs.truncTokenLostHelp')
+    assert.deepEqual(
+      texts(requestTruncationTags({ rounds: 2, recovery: 'extended:extend;token_lost' })).zh,
+      ['已续写 1 轮（写到单轮上限）', '没有续写凭证，改用模拟续写'],
+    )
+    assert.deepEqual(
+      texts(
+        requestTruncationTags({
+          rounds: 2,
+          recovery: 'extended:extend',
+          req_flags: 'long,token_lost',
+        }),
+      ).zh,
+      ['已续写 1 轮（写到单轮上限）'],
+    )
+  })
   test('核对没问成：只按 recovery 的 check_failed 显示，排在断流后重发之后、工具说明之前', () => {
     const tags = requestTruncationTags({
       rounds: 4,

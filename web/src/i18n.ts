@@ -204,6 +204,9 @@ const zhCN = {
   'logs.truncOfficialBreakOnly': '官网续写中途断开',
   'logs.truncOfficialBreakOnlyHelp':
     '官网续写模型（能力码 91，如 gemini-4-argon）写到一半断开，但这次没有改用模拟续写（结构化输出、之前已交出函数调用或媒体输出、救援轮数为 0 或已用完、不能换号的 429/401 等），按救不回处理',
+  'logs.truncTokenLost': '没有续写凭证，改用模拟续写',
+  'logs.truncTokenLostHelp':
+    '官网续写模型（能力码 91，如 gemini-4-argon）写满一段（32768 token）、总上限还没到，上游却没有给接着写要用的续写凭证，之后各轮把已写正文发回上游接着写；写满的这一段没有断开',
   'logs.truncBreakRetry': '断流后重发同一轮',
   'logs.truncBreakRetryHelp':
     '续写轮因断流、上游静默、5xx 或浏览器无回应而一个字都没写出来，把同一轮原样再发了一次（最多连续 2 次，每次照占一轮救援名额；同一种断流连续 2 次就停）',
@@ -2748,6 +2751,9 @@ const en: Record<TranslationKey, string> = {
   'logs.truncOfficialBreakOnly': 'Official continuation broke off',
   'logs.truncOfficialBreakOnlyHelp':
     'A model with official continuation (capability 91, such as gemini-4-argon) broke off mid-reply, but this time it did not switch to simulated continuation (structured output, a function call or media output already delivered, rescue rounds set to 0 or used up, a 429/401 without an account switch, and so on), so the reply was treated as not recovered',
+  'logs.truncTokenLost': 'No continuation token, simulated continuation used',
+  'logs.truncTokenLostHelp':
+    'A model with official continuation (capability 91, such as gemini-4-argon) filled a segment (32768 tokens) before the total limit was reached, but upstream gave no token to continue with; later rounds sent the text written so far back upstream to continue. That segment did not break off',
   'logs.truncBreakRetry': 'Round resent after a break',
   'logs.truncBreakRetryHelp':
     'A continuation round wrote nothing because of a stream break, upstream silence, a 5xx or an unresponsive browser, so the same round was sent again unchanged (at most twice in a row, each one taking a rescue round; the same kind of break twice in a row stops the rescue)',

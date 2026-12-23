@@ -217,6 +217,7 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"自动续写失败后写回账号冷却失败 | 原因=", "app/long_output.go"},
 	{"自动续写 | 官网续写第 ", "aistudio/continuation.go"},
 	{" 轮中途断开，之后改用模拟续写 | 已写=", "aistudio/continuation.go"},
+	{" 轮写到上限却没有续写凭证，之后改用模拟续写", "aistudio/continuation.go"},
 	{" 轮接缝处理 | 规则=", "aistudio/continuation.go"},
 	{"栅栏换行", "aistudio/seam.go"},
 	{" 轮开头疑似前言（未删除）", "aistudio/continuation.go"},

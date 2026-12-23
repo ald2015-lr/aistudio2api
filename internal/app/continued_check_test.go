@@ -2,6 +2,7 @@ package app
 
 import (
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,5 +114,55 @@ func TestContinuedCheckTrailer(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestTokenLostLedger 官网续写的一段写到上限却没有续写凭证（docs/anti-truncation.md 3.11.2）：改用模拟续写接着写，客户端收到一条连续的回复，请求日志写一行 WARN，
+// 账本的 recovery 带 token_lost、轮数为 2；只写了思考时按思考耗尽重发。不带前缀的同一请求照官网在这一段结束，不受影响
+func TestTokenLostLedger(t *testing.T) {
+	const note = "自动续写 | 官网续写第 1 轮写到上限却没有续写凭证，之后改用模拟续写"
+	thought := `[[[[[[[[null,"想一想",null,null,null,null,null,null,null,null,null,null,true]],"model"]]]],[[[null,22]],null,[100,0,32868,null,null,null,null,null,null,32768]]]]`
+	last := plainOfficialFrames("下半。\n[[END]]", 1, "", 40)
+	for _, test := range []struct {
+		name, prefix  string
+		streams       []string
+		text, finish  string
+		recovery, end string
+	}{
+		{name: "有正文", prefix: "long-", streams: []string{plainOfficialFrames("上半。", 22, "", 32768), last}, text: "上半。下半。", finish: "stop",
+			recovery: "extended:extend;token_lost", end: "自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=continuation | 本轮输入=100 | 本轮输出=32768"},
+		{name: "有正文", prefix: "full-", streams: []string{plainOfficialFrames("上半。", 2, "", 32768), last}, text: "上半。下半。", finish: "stop",
+			recovery: "extended:extend;token_lost", end: "自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=max_tokens | 本轮输入=100 | 本轮输出=32768"},
+		{name: "只有思考", prefix: "long-", streams: []string{thought, last}, text: "下半。", finish: "stop",
+			recovery: "recovered:thought_only;token_lost", end: "自动续写 | 第 1 轮结束 | 方式=思考耗尽重发 | 本轮结束原因=continuation"},
+		{name: "不带前缀", streams: []string{plainOfficialFrames("上半。", 22, "", 32768)}, text: "上半。", finish: "length",
+			end: "下一步=结束（上游要求续写但没有续写 token，按 max_tokens 结束）"},
+	} {
+		t.Run(test.name+"/"+test.prefix, func(t *testing.T) {
+			upstream := &longRuntimeUpstream{streams: append(test.streams, "不应再发")}
+			service := plainOfficialService(t, upstream)
+			body := `{"model":"` + test.prefix + plainOfficialModelID + `","stream":true,"stream_options":{"include_usage":true},"max_tokens":60000,` +
+				`"messages":[{"role":"user","content":"hi"}]}`
+			code, reply, entry := plainOfficialPost(t, service, "/v1/chat/completions", body)
+			if code != http.StatusOK || protocolText(t, "chat-stream", reply) != test.text || strings.Count(reply, `"finish_reason":"`+test.finish+`"`) != 1 ||
+				strings.Contains(reply, "provider_finish_reason") {
+				t.Fatalf("状态 %d: %s: %v", code, reply, serviceLogMessages(service.requests))
+			}
+			singleReply(t, "chat-stream", reply)
+			if len(upstream.accounts()) != len(test.streams) || entry.Recovery != test.recovery || entry.Rounds != len(test.streams) || !progressLogged(service, test.end) {
+				t.Fatalf("上游调用 %v 访问日志 = %+v: %v", upstream.accounts(), entry, serviceLogMessages(service.requests))
+			}
+			var levels []string
+			service.requests.mu.Lock()
+			for _, item := range service.requests.logs {
+				if strings.Contains(item.Message, "没有续写凭证") {
+					levels = append(levels, item.Level+" "+item.Message)
+				}
+			}
+			service.requests.mu.Unlock()
+			if want := []string{"WARN " + note}; test.prefix != "" && !slices.Equal(levels, want) || test.prefix == "" && len(levels) != 0 {
+				t.Fatalf("说明 = %q", levels)
+			}
+		})
 	}
 }

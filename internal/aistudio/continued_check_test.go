@@ -1023,7 +1023,7 @@ func TestContinuedSegmentEnds(t *testing.T) {
 
 // TestContinuedSegments 官网续写的几段：第二段早停而缺标记时发一轮核对（模拟续写，不算中途断开：不记 official_break、不写切换说明，之后写满单轮上限的延长轮
 // 方式写“模拟续写”）；像标记的字分在两段之间原样到达；标记本身被切在两段之间时原样留在正文里、多发一轮核对；第二段的标记在结尾时照常删掉；前一段交出过函数调用或
-// 媒体时，之后以 stop 结束不核对；最后一段写满总上限、或没有续写凭证时不再接着写，结尾写到一半的标记照旧丢掉
+// 媒体时，之后以 stop 结束不核对；最后一段写满总上限时不再接着写，没有续写凭证时改用模拟续写（见 token_lost_test.go），结尾写到一半的标记都照旧丢掉
 func TestContinuedSegments(t *testing.T) {
 	stopFrame := longFinishFrame(1, "", 10, 40, 50)
 	media := `[[[[[[null,null,["image/png","aGVsbG8="]]],"model"]]]]`
@@ -1065,8 +1065,8 @@ func TestContinuedSegments(t *testing.T) {
 		{name: "最后一段写满总上限", streams: []string{continuedSegment("上半。"), longStream(longTextFrame("下半。\n[[EN", false), longFinishFrame(2, "tok-2", 10, 32768, 32778)), "不应再发"},
 			prompts: "首轮 首轮", official: 2, text: "上半。下半。", recovery: "extended:extend", modes: []string{ContinuationOfficial}, limited: true,
 			modify: func(request *GenerateRequest) { request.LongOutputDefaultTokens = 65536 }},
-		{name: "22 而没有续写凭证", streams: []string{longStream(longTextFrame("上半。\n[[EN", false), longFinishFrame(22, "", 10, 32768, 32778)), "不应再发"},
-			prompts: "首轮", official: 1, text: "上半。", limited: true},
+		{name: "22 而没有续写凭证", streams: []string{longStream(longTextFrame("上半。\n[[EN", false), longFinishFrame(22, "", 10, 32768, 32778)), continuedRound("下半。"+continuedEnd, 1)},
+			prompts: "首轮 续写", official: 1, text: "上半。下半。", recovery: "extended:extend;token_lost", modes: []string{ContinuationSimulated}},
 		{name: "前一段交出过调用", streams: called(guardCallFrame), prompts: "首轮 首轮", official: 2, text: continuedOpen, recovery: "extended:extend",
 			modes: []string{ContinuationOfficial}, modify: func(request *GenerateRequest) { request.Tools = guardTools("auto", "", false) }},
 		{name: "前一段交出过媒体", streams: called(media), prompts: "首轮 首轮", official: 2, text: continuedOpen, recovery: "extended:extend",

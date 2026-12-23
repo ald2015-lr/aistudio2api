@@ -633,12 +633,12 @@ func TestRescueLimitThenTrailer(t *testing.T) {
 			}
 		})
 	}
-	// 官网续写：22 之后流尾 429，累计输出已达总上限或没有续写 token（本来也不再发 22 号延长轮）时同样照上游按 max_tokens 结束；还要延长时
-	// 体面结束见 TestContinuationTrailerError
+	// 官网续写：22 之后流尾 429，累计输出已达总上限（本来也不再发 22 号延长轮）时同样照上游按 max_tokens 结束，不论带不带续写 token；还要延长时
+	// 体面结束见 TestContinuationTrailerError，没有续写 token 而还要延长（改用模拟续写）时见 TestTokenLost
 	argon, argonDefaults := longArgonModel()
 	for name, frame := range map[string]string{
-		"累计输出已达总上限":  longFinishFrame(22, "tok-1", 10, 1048576, 1048586),
-		"没有续写 token": longFinishFrame(22, "", 10, 100, 110),
+		"累计输出已达总上限":            longFinishFrame(22, "tok-1", 10, 1048576, 1048586),
+		"累计输出已达总上限、没有续写 token": longFinishFrame(22, "", 10, 1048576, 1048586),
 	} {
 		upstream := &longUpstream{streams: []string{regenStream(quota, longTextFrame("第一轮", false), frame), stop}}
 		events, calls, progress := rescueRunRequest(t, longClient(t, upstream, argon, argonDefaults), upstream, context.Background(), longRequest(argon.ID, true))

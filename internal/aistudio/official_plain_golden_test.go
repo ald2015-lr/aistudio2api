@@ -15,8 +15,10 @@ import (
 // 官网续写模型（能力码 91）的请求在第 6 步（官网续写中途断开后改用模拟续写）之后逐字节、逐事件不变：官网续写正常走完（没有中断）的 long-、full-
 // 请求与不带前缀的普通请求，各次发送的请求体、交给下游的事件、续写进度与请求日志说明对照第 6 步之前的代码跑出的金样
 // （testdata/official_plain_golden.json，由同一组情形在第 6 步之前的提交上生成）。中途断开改用模拟续写的情形见 official_break_test.go。
-// 带前缀而按官网分段的 6 个情形（marked）后来也加了结束标记（docs/anti-truncation.md 1.1 第 12 条）：金样仍是加标记之前的，不重新生成，比较前只在
-// 金样上做两处替换（系统指令末尾接标记规则、“不加结束标记”那一行说明，见 markedOfficialGolden），其余逐字节相同；普通请求直接对照原金样
+// 带前缀而按官网分段的 5 个情形（marked）后来也加了结束标记（docs/anti-truncation.md 1.1 第 12 条）：金样仍是加标记之前的，不重新生成，比较前只在
+// 金样上做两处替换（系统指令末尾接标记规则、“不加结束标记”那一行说明，见 markedOfficialGolden），其余逐字节相同；普通请求直接对照原金样。
+// 官网续写的一段写到上限却没有续写凭证时，这一类请求后来改用模拟续写（见 token_lost_test.go），原来的一例随之去掉；换成不受影响的四例（结构化输出、
+// 必须调用函数），金样在那项改动之前的提交上生成。
 // 普通请求按官网分段的情形（客户端最大输出超过 32768，见 legacy_long.go 的 PlainOfficialCandidate）对照的是抗截断关闭的 long- 同一请求在这项改动
 // 之前的提交上跑出的金样（情形的 golden）
 
@@ -51,6 +53,9 @@ func officialPlainScenarios() []officialPlainScenario {
 	legacyLong := func(request *GenerateRequest) {
 		request.LongOutput, request.AntiTruncation, request.LongOutputDefaultTokens = true, legacyOptions(), 60000
 	}
+	jsonOutput := func(request *GenerateRequest) { request.Config.ResponseMIMEType = "application/json" }
+	required := func(request *GenerateRequest) { request.Tools = guardTools("required", "", false) }
+	withFunctions := func(model *Model) { model.Capabilities["function_declarations"] = true }
 	return []officialPlainScenario{
 		{name: "官网续写三轮", marked: true, streams: []string{
 			longStream(`[[[[[`+longPart("第一段", false)+`],"model"],null,null,null,null,null,null,null,"tok-early"]]]`, longFinishFrame(22, "tok-1", 100, 32000, 32100)),
@@ -64,7 +69,10 @@ func officialPlainScenarios() []officialPlainScenario {
 		{name: "官网续写累计输出已达总上限", marked: true, request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(22, "tok-1", 10, 32768, 40778, 8000)),
 		}},
-		{name: "官网续写 22 没有续写 token", marked: true, streams: []string{longStream(longTextFrame("只有一轮", false), longFinishFrame(22, "", 10, 5, 15))}},
+		{name: "结构化输出 22 没有续写 token", request: jsonOutput, streams: []string{longStream(longTextFrame(`{"a":`, false), longFinishFrame(22, "", 10, 32768, 32778)), "不应再发"}},
+		{name: "结构化输出 max_tokens 没有续写 token", request: jsonOutput, streams: []string{longStream(longTextFrame(`{"a":`, false), longFinishFrame(2, "", 10, 32768, 32778)), "不应再发"}},
+		{name: "必须调用函数 22 没有续写 token", request: required, model: withFunctions, streams: []string{longStream(longTextFrame("还没调用", false), longFinishFrame(22, "", 10, 32768, 32778)), "不应再发"}},
+		{name: "必须调用函数 max_tokens 没有续写 token", request: required, model: withFunctions, streams: []string{longStream(longTextFrame("还没调用", false), longFinishFrame(2, "", 10, 32768, 32778)), "不应再发"}},
 		{name: "官网续写带思考与搜索来源", marked: true, streams: []string{
 			longStream(longTextFrame("想一想", true), longTextFrame("甲", false), longFinishFrame(22, "tok-1", 10, 32768, 32800, 22)),
 			longStream(longTextFrame("再想想", true), longTextFrame("乙", false), longGroundingFrame(0, 3), longFinishFrame(1, "", 10, 5, 15)),
@@ -184,8 +192,8 @@ func officialPlainDump(t *testing.T, scenario officialPlainScenario) ([]string, 
 	return bodies, officialPlainElapsed.ReplaceAllString(dump, "耗时=X"), got
 }
 
-// TestOfficialPlainGolden 官网续写正常走完（没有中断）的 long-、full- 请求（三轮、到客户端总上限、累计输出已达总上限、22 没有续写 token、带思考与
-// 搜索来源）与官网续写模型的普通请求（正常结束、断流、22、交出后 other、流尾 500）以及总上限不超过一轮的 long- 请求：各次发送的请求体、事件、
+// TestOfficialPlainGolden 官网续写正常走完（没有中断）的 long-、full- 请求（三轮、到客户端总上限、累计输出已达总上限、带思考与搜索来源）、
+// 没有续写 token 而不改用模拟续写的结构化输出与必须调用函数的请求与官网续写模型的普通请求（正常结束、断流、22、交出后 other、流尾 500）以及总上限不超过一轮的 long- 请求：各次发送的请求体、事件、
 // 续写进度、请求日志说明与中断记录与第 6 步之前的金样逐字节相同（官网续写的 long-、full- 除结束标记规则与它的那行说明，见 markedOfficialGolden）；
 // 普通请求 60000 按官网分段的两例与抗截断关闭的 long- 的金样相同
 func TestOfficialPlainGolden(t *testing.T) {

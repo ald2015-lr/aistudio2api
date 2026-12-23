@@ -411,7 +411,7 @@ v2 的规则：
 |---|---|---|---|---|---|
 | `tool_choice` 为“必须调用”或指定函数 | 不适用：toolGuard 扣住到第一个合规调用（扣住期间不算交出，交给现有核对与重来），之后以调用结尾；交出调用之后出错按 trailing.go 的 `stop`。不做结尾核对 | ✘ | ✘ | ✔（现有） | 不适用 |
 | 结构化输出（JSON 模式或 Schema） | ✘（第二轮会从头再出一个 JSON，continuation.go:230-232 的理由）。现在 continuation.go:230-232 返回 nil、建不出计划，出错后没有“交出已写内容”的路径；v2 改为建一个“不续写、只体面结束”的计划（救援轮数为 0、不延长，3.4）。不做结尾核对（JSON 里的 ```` ``` ```` 是字符串内容） | ✘ | ✘ | ✔ | ✔（标“没写完”，在第 17 条的范围内） |
-| 官网续写模型（能力码 91，经 Playground 发送；总上限超过 32768 时按官网分段） | ✔：第 6 步起断点后改用模拟方式；之前体面结束。12-24 起同样发标记核对与结尾核对：`stop` 没有续写凭证，核对轮按模拟续写发，不记 `official_break`；之前的分段交出过函数调用或媒体时不核对 | ✔（12-24 起，从第一段起就加；之前 `long-`、`full-` 都不加，1.2 第 2 条 ③） | ✘（1.2 第 2 条 ③，不论这次分不分段；经 Build 发送时照样包裹） | ✔ | ✔ |
+| 官网续写模型（能力码 91，经 Playground 发送；总上限超过 32768 时按官网分段） | ✔：第 6 步起断点后改用模拟方式；之前体面结束。12-24 起同样发标记核对与结尾核对：`stop` 没有续写凭证，核对轮按模拟续写发，不记 `official_break`；之前的分段交出过函数调用或媒体时不核对。某一段写到上限却没有续写凭证时改用模拟续写接着写（12-24 起，3.11.2） | ✔（12-24 起，从第一段起就加；之前 `long-`、`full-` 都不加，1.2 第 2 条 ③） | ✘（1.2 第 2 条 ③，不论这次分不分段；经 Build 发送时照样包裹） | ✔ | ✔ |
 | 带 Google 内置工具（含 `-online`） | ✔（v2 放开，3.10.3） | ✔ | ✘（1.2 第 2 条） | ✔ | ✔ |
 | `tool_choice=none`（不论带不带函数声明：Mode 为 none 时编码器一个工具都不发，tools.go:20-22；请求标志 `no_tools`） | ✔ | ✔ | ✘（3.6.2 第 4 条：加进去的 `final` 也会被编码器丢掉，改用 `[[END]]`） | ✔ | ✔ |
 | 带函数声明（实际发往上游的；`tool_choice=none` 时函数不发往上游，不算，见上一行） | ✔（正文半截时；本轮出现调用后不再续写） | ✔（以调用结尾不要求标记） | ✘（1.2 第 2 条） | ✔ | ✔（本轮还没交出调用时） |
@@ -447,7 +447,7 @@ v2 的规则：
 | 6 | `malformed_*` / `unexpected_tool_call` | D=否 | 现有：换后缀同号重新生成。工具类原因（`malformed_function_call`、`unexpected_tool_call`）第 1 次重新生成同时加工具说明（3.14.1；输入已变，不要求随机后缀），仍是工具类原因就不发第 2 次 | （重新生成） |
 | 7 | `other` / `unspecified` / `malformed_function_call` / `unexpected_tool_call` | S>0，没有 T，本请求还没因同一类原因做过异常结束续写（工具类与 `other`/`unspecified` 各 1 轮，分开计数，与 3.14.2 一致） | **异常结束续写**（每类每请求最多 1 轮）。工具类原因加工具说明。包裹的 `full-` 由包裹引起的工具类中断另有例外：续写 1 轮，再出现就降级为不包裹、再续写 1 轮，之后同因再现就停（共 2 轮，都占 5 轮，3.6.8）。S=0、D=是（只交出了思考）时工具类原因不发救援轮，按 3.16 体面结束（`length` 加 `provider_finish_reason`=原结束原因） | `other` / `unspecified` / `malformed` |
 | 7a | `malformed_response` | D=是 | **续写 1 轮**（每请求最多 1 轮，只数交出后的救援轮），续写轮不加任何说明、不做任何改写。本请求交出前已因它重新生成过（现有规则，最多 2 次，不占这 1 轮）的，交出后再出现视为“再次出现”，不续写。救援轮再次以它结束：交出已写内容、标“没写完”，`provider_finish_reason=malformed_response`，不再续写、不重来、不换号，不受非流式失败开关影响（3.16） | `malformed_response` |
-| 8 | `max_tokens` / 22 | 写到单轮上限，请求总上限还没到 | **延长轮**（`long-` 现有的模拟续写或官网续写；`full-` 同样）。不占救援轮数，全部轮数上限 64（continuation.go:54）。本轮有策略提示帧嫌疑时按第 21 行结束，不发延长轮 | `extend` |
+| 8 | `max_tokens` / 22 | 写到单轮上限，请求总上限还没到 | **延长轮**（`long-` 现有的模拟续写或官网续写；`full-` 同样）。不占救援轮数，全部轮数上限 64（continuation.go:54）。本轮有策略提示帧嫌疑时按第 21 行结束，不发延长轮。官网续写的一段没有给续写凭证时，延长轮改按模拟续写发（12-24 起，之前就此结束）；还没有正文（只有思考）时照第 3 行重发（3.11.2） | `extend`；没有凭证时附加标志 `token_lost`（例：`extended:extend;token_lost`、`recovered:thought_only;token_lost`） |
 | 9 | `max_tokens` | 写满请求总上限（剩余额度不足 256 token 也算） | 如实 `length`（总上限为 `LONG_OUTPUT_MAX_TOKENS`，是运营者给的总预算） | — |
 | 10 | 流中断：没有完成帧、JSON 中途 EOF、非 EOF 读流错误、流尾 5xx（504 见第 12 行） | D=是，没有 T | **断点续写**。S=0（只交出了思考）时按原思考配置重发 1 次（断流不是预算问题，不降思考）。第二轮起在发送时网络就断了（页面 `NetworkError`、连接重置、浏览器断开等，见下面“可续写的错误”）同样算这一行，延长轮也算。救援轮因此没写出正文时，同一轮原样再发（见护栏“无进展”） | `interrupted`（例：`recovered:prohibited_content,interrupted;break_retry`） |
 | 11 | 浏览器无回应（带 DeadlineExceeded、请求本身未到期的 ProtocolEvidenceError） | D=是，没有 T | 断点续写，**每请求最多 1 轮**（发送时无回应也算；救援轮没写出正文时，原样再发的那一轮就是这 1 轮）；再次无回应时体面结束。这个 Worker 已被标为不可用（camoufoxnative/protected.go:499-500），救援轮在同一租约内发送前要等浏览器重建（通常几十秒；出口冷启动暂停时按发送失败体面结束），实现前先用测试确认走哪条路 | `stall` |
@@ -1237,6 +1237,17 @@ The last chunk did not state whether the reply is finished, and the reply ends w
 
 **核对轮也走这里（12-24）**：某一段以 `stop` 结束而缺标记、或结尾没闭合（第 1a、2 行）时，`stop` 没有续写凭证，核对轮同样经 `afterOfficialBreak` 改用模拟续写，之后不再切回官网续写。那一段已经写完、没有断开，所以 `broken` 改回假：不记 `official_break`，不写切换说明，方式写“标记核对”“结尾核对”，之后的延长轮写“模拟续写”。`longOutputPlan.continued` 记下模型有官网续写能力，切换与换号之后照样带着，核对的规则（3.5.3、3.5.5）按它。
 
+**写到上限却没有续写凭证（12-24）**：某一段写到本段上限、总上限还没写满（剩余不少于 256 token），上游却没有给续写 token 时，下一段发不出。原来就此按 `max_tokens` 结束，65536 的总上限只用了一半。现在从下一轮起改用模拟续写接着写，每个请求最多切换一次，之后不再切回。
+
+- 怎样算（`decodeRounds` 的 `tokenLost`）：以 22 结束而一直没有给过 token；或以 `max_tokens` 结束、完成帧没有带 token，而本段的累计上限低于总上限。最后一段（累计上限就是总上限）以 `max_tokens` 结束时写满的是总上限，带不带 token 都照第 9 行结束。
+- 已有正文：发延长轮，已写正文作为模型轮发回，输出上限为 min(目录单轮上限, 总上限 − 已计入的输出)，不占救援轮数，`ANTI_TRUNCATION_MAX_ROUNDS=0` 时照样发。之前几段已有正文、这一段只有思考时同样发延长轮（模拟续写的思考降到最低）。
+- 还没有正文、只有思考：照第 3 行思考耗尽重发（每请求 1 次，占救援轮数）。思考还没有交出（`full-` 扣住时的第一轮）时照第 4 行由 Generate 重新生成，仍按官网续写。
+- 那一段写到了上限、没有断开：标志记 `token_lost`，不记 `official_break`；`broken` 改回假，方式写“模拟续写”；另写一行 WARN（3.17 第 27 条）。标志与那一行只在真的改用模拟续写时才有。
+- 写到上限之后流尾又出错的，照出错处理（与带凭证时相同）：流尾 5xx 断点续写、记 `official_break`；流尾 429、401 换号或体面结束。
+- 不变的：之前或这一段交出过函数调用、媒体输出（模拟续写的模型轮放不进去），结构化输出，必须调用函数的请求，策略提示帧嫌疑，已经写满总上限或 64 轮的，都照旧结束。不带前缀的请求与抗截断关闭的 `long-` 照官网，不改。
+- 丢掉的只有思考：带凭证续写时思考由上游接着，模拟续写只把正文发回去。
+- 线上还没有见过这种情形（目录单轮上限 32768 的一类里只有一个模型有数据，它的抗截断请求最长写到 25448）；上线后按 `token_lost` 与带凭证接着写的轮数看凭证给不给。
+
 ### 3.12 救援时换号（第 7 步，第 22 条）
 
 #### 3.12.1 现状
@@ -1539,7 +1550,7 @@ Only the final function is available; do not call or invent any other function. 
 |---|---|---|
 | `finish_reason` | TEXT `''` | 最终的内部结束原因（stop、max_tokens、other、prohibited_content …）。现在只在运行日志里有，轮转后就查不到 |
 | `rounds` | INTEGER 1 | 合并进这条回复的上游生成轮数（1 表示没有续写；被放弃的重新生成不算） |
-| `recovery` | TEXT `''` | `<结果>:<触发码,…>[;标志,…]`。结果：`recovered`（救回）、`partial`（救不回，返回已写内容）、`failed`（救不回，按 `error` 返回错误）、`blocked`（救援轮的结束原因读不出，如实结束）、`extended`（只有延长轮）。触发码：`interrupted`、`stall`、`idle`、`quiet`、`timeout`、`deadline`、`4xx`、`switch`、`other`、`unspecified`、`malformed`、`malformed_response`、`thought_only`、`marker`、`more`、`extend`、`policy_frame`、`tail_fence`、`tail_tag`（结尾核对，代码块没闭合、自定义标签没闭合或停在标签头里，3.5.5）、上游拦截原因名（判定表第 16、17 行，按中断记录的写法：`safety`、`prohibited_content`、`provider_20`、`prompt_safety` 等）、`too_many_tool_calls`、`missing_thought_signature`（后两个是判定表第 16a 行“第一期不续写、只标没写完”的记录，例 `partial:too_many_tool_calls`；第一轮就以它结束时没有发过救援轮，在救援轮里遇到时前面还有别的触发码，例 `partial:interrupted,too_many_tool_calls`）。标志：`preamble`、`seam_space`、`same_cause`、`hint`（加过工具说明）、`official_break`、`wrap_degraded`、`one_chunk`（包裹因“发一段就停”降级，与 `wrap_degraded` 同时出现，例 `recovered:more;wrap_degraded,one_chunk`）、`bypass`、`block_rewrite`（拦截救援阶梯发过换写法的一级，第 2–4 级，3.14.6）、`block_skip`（发过第 4 级“略过这一段”）、`block_switch`（第 4 级改在新账号上发，同时记触发码 `switch`，3.12）；三个阶梯标志只记真发出的级；`rollback`（阶梯期间被拦那一轮还没交出的残句丢掉过，3.9.1）；`break_retry`（救援轮因传输失败没写出正文、同一轮原样再发过，3.4“无进展”，例 `recovered:prohibited_content,quiet;break_retry`）；`check_failed`（官网续写模型的标记核对没问成，照核对前的 `stop` 结束，3.5.3，例 `recovered:marker;check_failed`；没有发出的没有触发码 `marker`，例 `recovered:interrupted;check_failed`）；结尾核对的标志（3.5.5）：`tail_merged`（这一轮代替了标记核对或包裹 W7 核对）、`tail_kept`（核对轮没有新的可见正文）、`tail_closed`（新正文只有闭合写法与空白）、`tail_more`（有闭合以外的内容）、`tail_short`（与 `tail_more` 同现，闭合以外的内容不到 64 字节）、`tail_dropped`（收口检查丢掉了回复，或核对轮从头重写）、`tail_failed`（核对轮新正文不到 1KB 就失败，按核对前的 `stop` 结束）、`tail_unclosed`（发过结尾核对的请求结束时仍有结构没闭合），每次核对恰好一个内容标志（kept、closed、more、dropped），顺序为 `tail_merged` → 内容标志 → `tail_short` → `tail_failed` → `tail_unclosed`。例：`recovered:tail_fence;tail_closed`、`recovered:tail_tag;tail_kept,tail_unclosed`、`recovered:tail_fence;tail_merged,tail_more`、`recovered:tail_fence;tail_dropped,tail_unclosed`、`recovered:interrupted`、`partial:interrupted,interrupted;same_cause`、`recovered:safety`、`partial:language,language;same_cause`、`recovered:prohibited_content,prohibited_content;block_rewrite`、`recovered:prohibited_content,prohibited_content;rollback,block_rewrite`、`partial:prohibited_content,prohibited_content,prohibited_content,prohibited_content,prohibited_content;rollback,block_rewrite,block_skip,same_cause` |
+| `recovery` | TEXT `''` | `<结果>:<触发码,…>[;标志,…]`。结果：`recovered`（救回）、`partial`（救不回，返回已写内容）、`failed`（救不回，按 `error` 返回错误）、`blocked`（救援轮的结束原因读不出，如实结束）、`extended`（只有延长轮）。触发码：`interrupted`、`stall`、`idle`、`quiet`、`timeout`、`deadline`、`4xx`、`switch`、`other`、`unspecified`、`malformed`、`malformed_response`、`thought_only`、`marker`、`more`、`extend`、`policy_frame`、`tail_fence`、`tail_tag`（结尾核对，代码块没闭合、自定义标签没闭合或停在标签头里，3.5.5）、上游拦截原因名（判定表第 16、17 行，按中断记录的写法：`safety`、`prohibited_content`、`provider_20`、`prompt_safety` 等）、`too_many_tool_calls`、`missing_thought_signature`（后两个是判定表第 16a 行“第一期不续写、只标没写完”的记录，例 `partial:too_many_tool_calls`；第一轮就以它结束时没有发过救援轮，在救援轮里遇到时前面还有别的触发码，例 `partial:interrupted,too_many_tool_calls`）。标志：`preamble`、`seam_space`、`same_cause`、`hint`（加过工具说明）、`official_break`、`token_lost`（官网续写的一段写到上限却没有续写凭证，改用了模拟续写，3.11.2，例 `extended:extend;token_lost`）、`wrap_degraded`、`one_chunk`（包裹因“发一段就停”降级，与 `wrap_degraded` 同时出现，例 `recovered:more;wrap_degraded,one_chunk`）、`bypass`、`block_rewrite`（拦截救援阶梯发过换写法的一级，第 2–4 级，3.14.6）、`block_skip`（发过第 4 级“略过这一段”）、`block_switch`（第 4 级改在新账号上发，同时记触发码 `switch`，3.12）；三个阶梯标志只记真发出的级；`rollback`（阶梯期间被拦那一轮还没交出的残句丢掉过，3.9.1）；`break_retry`（救援轮因传输失败没写出正文、同一轮原样再发过，3.4“无进展”，例 `recovered:prohibited_content,quiet;break_retry`）；`check_failed`（官网续写模型的标记核对没问成，照核对前的 `stop` 结束，3.5.3，例 `recovered:marker;check_failed`；没有发出的没有触发码 `marker`，例 `recovered:interrupted;check_failed`）；结尾核对的标志（3.5.5）：`tail_merged`（这一轮代替了标记核对或包裹 W7 核对）、`tail_kept`（核对轮没有新的可见正文）、`tail_closed`（新正文只有闭合写法与空白）、`tail_more`（有闭合以外的内容）、`tail_short`（与 `tail_more` 同现，闭合以外的内容不到 64 字节）、`tail_dropped`（收口检查丢掉了回复，或核对轮从头重写）、`tail_failed`（核对轮新正文不到 1KB 就失败，按核对前的 `stop` 结束）、`tail_unclosed`（发过结尾核对的请求结束时仍有结构没闭合），每次核对恰好一个内容标志（kept、closed、more、dropped），顺序为 `tail_merged` → 内容标志 → `tail_short` → `tail_failed` → `tail_unclosed`。例：`recovered:tail_fence;tail_closed`、`recovered:tail_tag;tail_kept,tail_unclosed`、`recovered:tail_fence;tail_merged,tail_more`、`recovered:tail_fence;tail_dropped,tail_unclosed`、`recovered:interrupted`、`partial:interrupted,interrupted;same_cause`、`recovered:safety`、`partial:language,language;same_cause`、`recovered:prohibited_content,prohibited_content;block_rewrite`、`recovered:prohibited_content,prohibited_content;rollback,block_rewrite`、`partial:prohibited_content,prohibited_content,prohibited_content,prohibited_content,prohibited_content;rollback,block_rewrite,block_skip,same_cause` |
 | `tail` | TEXT `''` | 最终可见正文的结尾形态，不存内容（见下） |
 | `stream` | INTEGER `-1` | 客户端要求流式为 1，否则为 0；第 1 步之前的旧记录为 -1（未知）。现在账本与 request.finished 都没有这个字段：流式提交 200 之后出错，访问日志的状态码会被改成失败码（middleware.go:336-339、:876-877） |
 | `delivered` | INTEGER `-1` | 已向客户端交出过正文、思考或调用（forwardEvents 的 `deliversContent`）为 1，否则为 0；旧记录为 -1。失败请求没有用量事件，不能用 reply_tokens 判断“输出后失败” |
@@ -1617,6 +1628,7 @@ Only the final function is available; do not call or invent any other function. 
 24. `抗截断 | 结尾未闭合，不核对：<原因>`（INFO，LT2，每请求最多一行，3.5.5）：模型表示写完而结尾结构没闭合、却不发结尾核对。原因：`救援轮数已用完（<N>）`、`救援轮数达到硬上限（16）`、`剩余输出额度不足 256`、`达到最多轮数`、`完成帧 stop 之后流尾报错`、`malformed_response 之后不核对`、`标签没有成对写法`、`裸 ~~~ 栅栏`、`闭合写法无法点名`。结构闭合、`ANTI_TRUNCATION_TAIL_CHECK=off` 或该类不在列表里、`ANTI_TRUNCATION_MAX_ROUNDS=0`、本请求已发过结尾核对时不写；只记原因，不记标签名与正文
 25. `抗截断 | 结尾核对轮的回复没有收住结构，已丢弃（<N> 字节）`（INFO，LT3）：结尾核对轮（P2）的回复整轮落在接缝窗口里、没有收住任何核对前没闭合的结构，收口检查把它丢掉（只记字节数）
 26. `抗截断 | 第 <N> 轮没有写出正文（<原因>），同一轮再发一次 | 连续第 <k> 次`（INFO，写在这一轮的进度行之后）：救援轮因断流、上游静默或浏览器无回应没写出正文，同一轮原样再发（3.4“无进展”，标志 `break_retry`）。`<N>` 为没写出正文的这一轮，`<原因>` 与进度行的结束原因相同（如 `流中断（连接重置）`、`流尾 HTTP 503`、`正文开始后上游静默`），k 为 1 或 2；只记轮次、原因与次数
+27. `自动续写 | 官网续写第 <N> 轮写到上限却没有续写凭证，之后改用模拟续写`（WARN，写在这一轮的进度行之后）：官网续写的一段写到上限、总上限还没写满，上游没有给续写凭证（3.11.2，标志 `token_lost`）。每请求最多一行，只记轮次；这一段没有断开，不写第 17 条
 
 **时间线示例**（`long-` 流式请求在第一轮中途断流）：
 
@@ -1639,7 +1651,7 @@ docs/logging.md 要登记这些新日志行。它在避让清单里，第 8 步�
 ### 3.18 管理页（第 8 步）
 
 - **设置页**（web/src/components/SettingsPanel.vue）：在“自动续写（long-）”旁新增“抗截断（long- / full-）”分组：总开关、每个请求最多救援轮数（0–8）、“非流式救不回时”（交出已写内容 / 返回错误）、“内容拦截后最多再换几种写法”（0–3，默认 3，`ANTI_TRUNCATION_BLOCK_RETRIES`，帮助写明三级写法、0 为原规则、只换本服务自己写的续写提示）、“略过这一段时换一个账号发”（开关，默认关，`ANTI_TRUNCATION_BLOCK_SWITCH`，帮助写明只在第 4 级、每请求 1 次、计入 2 次换号、换号不提高救回率、被换下的账号不冷却）、“写完了但结尾没闭合时核对一轮”（文本框，默认 `fence,tag`，`ANTI_TRUNCATION_TAIL_CHECK`，保存前按服务端同一规则校验写法，帮助写明 `fence`、`tag`、`off` 的意思、只认写过闭合形式的自定义标签、HTML 标签不算、每请求 1 次占一个救援轮数、缺标记时与标记核对合成一轮、发不出或失败时按原来的结果交出、裸 `~~~` 不核对）、“full- 用工具包裹”。帮助文字写明：只对带 `long-`、`full-` 的请求生效；`long-` 是流式抗截断、`full-` 是非流抗截断；包括上游拦截在内的所有截断均尝试续写；救援轮消耗账号额度；轮数 0 与关闭的区别；酒馆不显示结束原因。
-- **请求详情卡**（RequestLogCard.vue）：在“结束原因”旁显示标签：“已续写 N 轮（断流）”“未救回，按 length 返回”“救援轮结束原因读不出”“换号 N 次”“拦截后换写法续写”（`block_rewrite`）“拦截后略过一段”（`block_skip`）“拦截后退回上一句”（`rollback`）“拦截后换号”（`block_switch`）“断流后重发同一轮”（`break_retry`）“核对没问成”（`check_failed`）“工具包裹（降级）”“中断 3 次：unexpected_tool_call ×3（同因，已停止）”“要求联网但没开工具”“已加工具说明”，以及结尾形态（句中断开、代码块没闭合、标签没闭合）。结尾核对的两个触发码按显示名列进“已续写 N 轮（…）”的原因：`tail_fence` 为“结尾代码块没闭合”，`tail_tag` 为“结尾标签没闭合”（`triggerKeys`）；`tail_*` 标志与 `tail_kind` 这一批不在卡片上显示，先在账本与诊断里用。数据取自 request.finished 的新字段。
+- **请求详情卡**（RequestLogCard.vue）：在“结束原因”旁显示标签：“已续写 N 轮（断流）”“未救回，按 length 返回”“救援轮结束原因读不出”“换号 N 次”“拦截后换写法续写”（`block_rewrite`）“拦截后略过一段”（`block_skip`）“拦截后退回上一句”（`rollback`）“拦截后换号”（`block_switch`）“没有续写凭证，改用模拟续写”（`token_lost`）“断流后重发同一轮”（`break_retry`）“核对没问成”（`check_failed`）“工具包裹（降级）”“中断 3 次：unexpected_tool_call ×3（同因，已停止）”“要求联网但没开工具”“已加工具说明”，以及结尾形态（句中断开、代码块没闭合、标签没闭合）。结尾核对的两个触发码按显示名列进“已续写 N 轮（…）”的原因：`tail_fence` 为“结尾代码块没闭合”，`tail_tag` 为“结尾标签没闭合”（`triggerKeys`）；`tail_*` 标志与 `tail_kind` 这一批不在卡片上显示，先在账本与诊断里用。数据取自 request.finished 的新字段。
 - 这两处都要改 web/src/types.ts 与 web/src/i18n.ts（中英两份），会话 A 的 C3 本地分支也在改这两个文件，必须协调先后（4.3）。所以 v1 放在第 1 步的请求卡片标签，v2 挪到第 8 步。
 - **用量页**（UsagePanel.vue）的“抗截断：救回 x / 未救回 y / 读不出 z”：可选，第一期不做。
 
@@ -2066,6 +2078,13 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 8. 不变的：普通请求的金样（`TestOfficialPlainGolden`，金样文件没有改），结构化输出、必须调用、救援轮数为 0 不加标记（`TestEndMarkerScope`），经 Build 发送时照样包裹、核对被拦照旧进阶梯（`TestContinuedBuild`）。
 9. 生成服务（app 的 `TestContinuedCheckLedger`、`TestContinuedCheckTrailer`）：经公开协议入口走一遍，客户端、账本 recovery、结尾形态与结果行；结尾核对的回复被丢掉、或核对轮的结束原因读不出，之后流尾 429、401 → 照样写冷却、标需要登录。
 
+**官网续写的一段没有续写凭证（12-24，3.11.2）**（aistudio/token_lost_test.go，app/continued_check_test.go）：
+
+1. 各种情形（`TestTokenLost`）：目录单轮上限 32768 与 65536、`long-` 与 `full-` 各一遍，发送次数、每次的编码、提示、输出上限与思考、正文、结束、recovery、方式与说明都写死。22 与 `max_tokens`；第一段与第二段；token 只在中间帧出现过；只有思考；之后又写满、缺标记、标签开着、核对被拦、被内容拦截、断开、429；剩余 256 与 255；最后一段 `max_tokens`（带与不带 token）；这一段或前一段交出过调用、媒体；策略提示帧嫌疑；流尾 500、429。
+2. 轮末进度与用量（`TestTokenLostProgress`）、原生预填充（`TestTokenLostNativePrefill`）、`full-` 扣住的思考仍由 Generate 重新生成（`TestTokenLostHeldThoughts`）、救援轮数为 0（`TestTokenLostNoRescueRounds`）、第 64 轮（`TestTokenLostLastRound`）、延长轮遇 429 换号后原样重发（`TestTokenLostSwitch`）。
+3. 不变的：结构化输出与必须调用函数的请求，22 与 `max_tokens` 各一例，请求体、事件与进度对照改动之前的金样（`TestOfficialPlainGolden`）；不带前缀（`TestPlainOfficialStops`）与抗截断关闭（`TestLegacyOfficialContinuationStops`）的测试没有改。
+4. 生成服务（app 的 `TestTokenLostLedger`）：经公开协议入口走一遍，客户端、账本 recovery 与轮数、WARN 一行；不带前缀的同一请求照旧在这一段结束。
+
 ---
 
 ## 6. 风险与待实测
@@ -2137,7 +2156,7 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 6. 质量：带代码块、表格、Markdown 的回复，检查拼接处和转义；与不包裹的 `full-` 比较回复长度。
 7. 并行调用上限：逐步加大目标长度，看是否出现 `too_many_tool_calls` 或 malformed。
 8. 续写轮带不带被截断那轮的思考签名：签名类报错与续写质量（不以 `malformed_response` 是否变少作为取舍依据，0.6）。
-9. 官网续写的中间帧是否带续写凭证（只记有无）。
+9. 官网续写的中间帧是否带续写凭证（只记有无）；写满一段时上游给不给续写凭证（不给时改用模拟续写，标志 `token_lost`，3.11.2）。
 10. `-online` 请求的 `TOO_MANY_TOOL_CALLS` 频率（决定 1.2 第 5 条）。
 11. 幽灵函数调用在 Playground 是否出现（观测期计数）。
 12. `ask_search` 关键词的误报率：人工抽查 50 条带标志的请求。
@@ -2446,7 +2465,7 @@ for r in rows:
         for k in (key, None):
             unchecked[k][prefix] += 1
     if r.get("recovery"):
-        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip、rollback、block_switch、break_retry、check_failed，不计入这两行；结尾核对的 tail_* 另见上面）
+        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip、rollback、block_switch、break_retry、check_failed、token_lost，不计入这两行；结尾核对的 tail_* 另见上面）
         codes = [t for t in triggers.split(",") if t]
         if "policy_frame" in codes:                 # 策略提示帧嫌疑按设计不救：单列，不算进 partial（未救回率）
             outcome = "如实(policy_frame)"
