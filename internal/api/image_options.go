@@ -702,7 +702,7 @@ func (source chatImageSource) outputFormat(fields chatImageConfig) (outputImageF
 //
 // 写在几处时每一项分别取排在最前、写了值的那一处；后面的写得不同时写一行说明（列出各项以哪一处为准）。
 // 模型名带了 NB3 图片后缀（request.Alias 的 ImageAspectRatio、ImageSize，见 applyImageV3Alias）时后缀优先：各处的宽高比、分辨率照常校验，
-// 但不覆盖后缀给的那一项（与 Omni 视频后缀优先于 video_config 相同），写得不同也不写说明。
+// 但不覆盖后缀给的那一项（与 Omni 视频后缀优先于 video_config 相同），写得不同也不写说明；宽高比记在 Alias.RequestAspectRatio。
 // 取到的值都为空时不建图片设置（NB3 由编码层补默认分辨率）；写进的图片设置标上 FromChat（发送前清空后整个去掉）。返回要在本机转换的输出格式
 // （只对 NB3 范围，没要求或不转换时为 nil，见 imageOutputDecision）
 func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.GenerateRequest, sources []chatImageSource) (*outputImageFormat, error) {
@@ -746,8 +746,12 @@ func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.Gen
 	if ignoredOutput {
 		request.Notes = append(request.Notes, imageOutputIgnoredNote(model.ID))
 	}
-	// 模型名的图片后缀优先：后缀给了的那一项不取请求里的（后缀只对 NB3 范围，见 applyImageV3Alias）
+	// 模型名的图片后缀优先：后缀给了的那一项不取请求里的（后缀只对 NB3 范围，见 applyImageV3Alias），宽高比另外留下，所选账户没有列出后缀的宽高比时用
 	if alias := request.Alias; alias != nil {
+		if alias.ImageAspectRatio != "" {
+			first, _ := chatImagePick(values, func(item chatImageValues) string { return item.aspect })
+			alias.RequestAspectRatio = first.aspect
+		}
 		for index := range values {
 			if alias.ImageAspectRatio != "" {
 				values[index].aspect = ""

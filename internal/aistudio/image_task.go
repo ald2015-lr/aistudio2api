@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"mime"
 	"path"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -39,9 +38,6 @@ var (
 	// errLayeringOnlyMask：要分层，最后一轮只有遮罩，前面也没有图片可带
 	errLayeringOnlyMask = errors.New("the svg_layering task does not accept masks, and the last turn contains nothing else")
 )
-
-// upscaleCustomSize 为像素尺寸写法（如 768x512）
-var upscaleCustomSize = regexp.MustCompile(`^(?i)\s*\d+\s*x\s*\d+\s*$`)
 
 // 放大任务去掉图片设置与系统指令时的说明（docs/logging.md “API 请求”一节）
 const (
@@ -113,7 +109,7 @@ func prepareImageTask(request *GenerateRequest, entry modelEntry, build bool) (n
 		config.Background = ""
 		notes = append(notes, upscaleBackgroundNote)
 	}
-	if size := strings.TrimSpace(config.ImageSize); imageSize512(size) || strings.EqualFold(size, "1K") || size == "IMAGE_SIZE_ONE_K" || upscaleCustomSize.MatchString(size) {
+	if size := strings.TrimSpace(config.ImageSize); imageSize512(size) || strings.EqualFold(size, "1K") || size == "IMAGE_SIZE_ONE_K" || imageCustomSize.MatchString(size) {
 		config.ImageSize = ""
 		notes = append(notes, upscaleSizeNote)
 	}

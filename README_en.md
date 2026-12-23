@@ -658,6 +658,11 @@ Nano Banana 3 supports more:
 
 Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, `image_size` in Interactions and Chat, the model name suffix `-512` and so on), is sent as 1K and the request log records one line. The upscale task (`task: "upscale"`) is the exception: its smallest target is 2K, so 512 has no effect, the image is upscaled to the default 2K, and the request log also records one line.
 
+Two limits apply to aspect ratios on Nano Banana 3. In both cases the request is still sent and the request log records one line:
+
+- **Model name suffixes** (native Gemini and Chat, such as `gemini-nano-banana-3-16x9`) work only for the aspect ratios listed in the model catalog. Others have no effect, for example `-9x21`: the official docs list 14 ratios and 9:21 is not one of them, so describe such a shape in the prompt instead.
+- **Pixel sizes** (Gemini `imageSize`, or `image_size` in Interactions and Chat, written like `768x512`) are not sent together with an aspect ratio; when a request has both, only the pixel size is sent. Google Cloud's public API docs say that sending both returns 400. Whether the AI Studio site accepts pixel sizes at all is unconfirmed, so prefer an aspect ratio with `1K` to `8K`.
+
 Nano Banana 3 does not support structured output either: when the client turns on JSON mode or sends a JSON Schema (`response_format` in Chat and Interactions, `text.format` in Responses, `output_config.format` in Messages, `responseMimeType` and `responseSchema` in Gemini), these settings are not sent upstream. The rest of the request is sent as usual, the request log records one line, and the reply is not guaranteed to be JSON. Google Cloud's public API docs say these settings return 400; whether the AI Studio site does the same is unconfirmed. Use a text model when you need JSON.
 
 #### Image Settings in Chat Completions

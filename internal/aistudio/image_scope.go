@@ -2,6 +2,8 @@ package aistudio
 
 import (
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -43,7 +45,7 @@ func largerImageSize(left string, right string) string {
 }
 
 // CatalogAspectRatio 判断 ratio（如 16:9）是模型目录宽高比编号表（图片 field 76 与视频选项共用，见 aspectRatios）里的取值：协议层按它认
-// NB3 图片模型名的宽高比后缀（-16x9、-21x9、-1x8 等，见 api 的 stripImageSuffix）
+// NB3 图片模型名的宽高比后缀（-16x9、-21x9、-1x8 等，见 api 的 stripImageSuffix）。认出来的后缀生不生效另看 ImageV3AspectRatio
 func CatalogAspectRatio(ratio string) bool {
 	for _, known := range aspectRatios {
 		if known == ratio {
@@ -51,6 +53,27 @@ func CatalogAspectRatio(ratio string) bool {
 		}
 	}
 	return false
+}
+
+// imageV3AspectRatios 为官方 API 参考列出的 14 种宽高比（目录编号表里只有 9:21 不在内）
+var imageV3AspectRatios = []string{
+	"1:1", "1:4", "4:1", "1:8", "8:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9",
+}
+
+// ImageV3AspectRatio 判断模型名后缀给的宽高比 ratio 能不能给 NB3 范围的 model 用：目录行列出了宽高比（image_aspect_ratios，field 76）时按目录，
+// 没有列出时按官方说明的 14 种。官方说明（Google Cloud 的公开 API 文档）没有列出的宽高比返回 400、可以写在提示词里；AI Studio 网页协议是否同样
+// 拒绝没有证实。只管后缀：客户端在请求参数里写的宽高比照旧原样发送
+func ImageV3AspectRatio(model Model, ratio string) bool {
+	ratios := model.CapabilityOptions["image_aspect_ratios"]
+	if len(ratios) == 0 {
+		ratios = imageV3AspectRatios
+	}
+	return slices.Contains(ratios, ratio)
+}
+
+// ImageAspectSuffix 返回宽高比在模型名里的后缀写法（16:9 为 -16x9），说明用
+func ImageAspectSuffix(ratio string) string {
+	return "-" + strings.Replace(ratio, ":", "x", 1)
 }
 
 // 选中账户的目录行让本次发送偏离客户端要求时写进该请求管理日志的说明（docs/logging.md “API 请求”一节）
@@ -94,6 +117,24 @@ func imageSize512(size string) bool {
 	return size == "512" || size == "IMAGE_SIZE_FIVE_TWELVE"
 }
 
+// imageCustomSize 为像素尺寸写法（如 768x512）
+var imageCustomSize = regexp.MustCompile(`^(?i)\s*\d+\s*x\s*\d+\s*$`)
+
+// imageCustomSizeAspectNote 为 NB3 范围的请求既写了像素尺寸又有宽高比时的说明（docs/logging.md “API 请求”一节）。官方说明（只有 Google Cloud 的公开
+// API 文档写了像素尺寸）两样不能一起写，否则返回 400；像素尺寸已经定下了宽高比，所以留像素尺寸、不发宽高比，宽高比出自模型名后缀时也一样。
+// AI Studio 网页协议收不收像素尺寸、两样一起写时是否同样拒绝都没有证实，单独写的像素尺寸照旧原样发送
+const imageCustomSizeAspectNote = "Nano Banana 3 的像素尺寸与宽高比不能一起写（官方说明），按像素尺寸发送，宽高比未发送"
+
+// imageAspectSuffixAccountNote 为模型名后缀给的宽高比在各账户合并后的目录里有、这次选中账户的目录行却没有列出时的说明，replaced 为改发请求参数里写的宽高比
+// （不写它的值：客户端可以写成任何文字）
+func imageAspectSuffixAccountNote(ratio string, replaced bool) string {
+	note := fmt.Sprintf("所选账户的模型目录没有列出宽高比 %s，模型名后缀 %s 的宽高比未发送", ratio, ImageAspectSuffix(ratio))
+	if replaced {
+		note += "，按请求参数里的宽高比发送"
+	}
+	return note
+}
+
 // 图片背景与任务按所选账户的目录与通道没有发送时写进该请求管理日志的说明（docs/logging.md “API 请求”一节）
 const (
 	// imageOptionsBuildNote：Build 通道（Gemini API generateContent）不带图片背景与任务，与原项目相同
@@ -110,12 +151,14 @@ func imageOptionOutOfScopeNote(field string) string {
 	return fmt.Sprintf("所选账户的模型目录不在 Nano Banana 3 范围，%s 未发送", field)
 }
 
-// prepareImageConfigForAccount 按所选账户的目录行与通道整理图片背景、任务、Chat 的 image_size auto 与 512 分辨率（协议层按各账户合并后的目录
+// prepareImageConfigForAccount 按所选账户的目录行与通道整理图片背景、任务、Chat 的 image_size auto、512 分辨率与宽高比（协议层按各账户合并后的目录
 // 收下，这里按这次选中的账户再定），返回丢掉或改写时要写进管理日志的说明（Client.Generate 在选中账户、确定通道之后逐条报告，换号时各记各的）：
 //   - Chat 写的与图片编辑定的 image_size auto（ChatSizeAuto）只在账户目录行属于 NB3 范围时保留（由编码层省略尺寸），否则按没写尺寸处理；
 //     Gemini 写的 imageSize auto 不看（照旧原样交给编码层）；
 //   - 512 分辨率在账户目录行属于 NB3 范围时改为 1K（不分通道与入口，见 ImageV3Size512Note）；不在范围的照旧原样发送。放大任务真的发送时已由
-//     prepareImageTask 去掉 512 与背景，到这里没有；
+//     prepareImageTask 去掉 512、背景与宽高比，到这里没有；
+//   - 账户目录行属于 NB3 范围时宽高比不与像素尺寸一起发（见 imageCustomSizeAspectNote），模型名后缀给的宽高比不在这一行列出的里面时也不发（见
+//     ImageV3AspectRatio），改发请求参数里写的（没有写时不发），不分通道与入口；请求参数写的宽高比不看目录。不在范围的照旧原样发送；
 //   - Build 通道背景与任务都不带（Gemini API 的 imageConfig 只写宽高比与尺寸，与原项目相同）；
 //   - 背景只在账户目录行属于 NB3 范围且有能力码 102 时保留；
 //   - 任务只在账户目录行属于 NB3 范围时保留。分层 SVG 没有保留时历史照发，补写协议层先留下的说明（ImageConfig.UnsignedHistory）。
@@ -131,7 +174,8 @@ func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, bu
 	defaults := entry.defaults
 	dropAuto := config.ChatSizeAuto && !defaults.ImageV3
 	raise512 := defaults.ImageV3 && imageSize512(config.ImageSize)
-	if config.Background == "" && config.Task == "" && !dropAuto && !raise512 {
+	aspect, aspectNote := imageAspectReplacement(*request, entry)
+	if config.Background == "" && config.Task == "" && !dropAuto && !raise512 && aspectNote == "" {
 		return nil
 	}
 	copied := *config
@@ -143,6 +187,10 @@ func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, bu
 	if raise512 {
 		copied.ImageSize = "1K"
 		notes = append(notes, ImageV3Size512Note)
+	}
+	if aspectNote != "" {
+		copied.AspectRatio = aspect
+		notes = append(notes, aspectNote)
 	}
 	if build {
 		if copied.Background != "" || copied.Task != "" {
@@ -178,6 +226,22 @@ func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, bu
 		request.Config.ImageConfig = &copied
 	}
 	return notes
+}
+
+// imageAspectReplacement 返回账户目录行属于 NB3 范围、这次不能照发宽高比时的说明与改发的宽高比（aspect 为空表示不发）；照发或本来就没有宽高比时说明为空串。
+// 两种情形，都占时只算前一种：写了像素尺寸，不发宽高比；宽高比出自模型名后缀（协议层记在 Alias，后缀优先于请求参数）而这一行没有列出它，改发请求参数里
+// 写的，与名称没有带这个后缀时相同，所以两处写得一样时照发、没有说明
+func imageAspectReplacement(request GenerateRequest, entry modelEntry) (aspect string, note string) {
+	config, alias := request.Config.ImageConfig, request.Alias
+	switch {
+	case !entry.defaults.ImageV3 || strings.TrimSpace(config.AspectRatio) == "":
+	case imageCustomSize.MatchString(config.ImageSize):
+		return "", imageCustomSizeAspectNote
+	case alias == nil || alias.ImageAspectRatio == "" || alias.RequestAspectRatio == alias.ImageAspectRatio:
+	case !ImageV3AspectRatio(entry.model, alias.ImageAspectRatio):
+		return alias.RequestAspectRatio, imageAspectSuffixAccountNote(alias.ImageAspectRatio, alias.RequestAspectRatio != "")
+	}
+	return "", ""
 }
 
 // imageTextFormatInfo 为 NB3 范围的请求只写了纯文本的 responseMimeType（text/plain）、没有要求结构化输出时的说明（INFO：纯文本本来就是默认值，

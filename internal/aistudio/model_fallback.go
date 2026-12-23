@@ -30,9 +30,12 @@ type RequestAlias struct {
 	// 改用其他模型时同样按 long- 重新判断；Full 仍记名称带的前缀
 	FullStreamed bool
 	// ImageAspectRatio、ImageSize 为 NB3 图片模型名后缀指定的宽高比与分辨率（-16x9、-4k 等，只在 Gemini 原生与 OpenAI Chat 入口生效），
-	// 没有时为空：Chat 的 image_config 不覆盖它们（后缀优先）
+	// 没有时（含目录没有列出、已忽略的宽高比）为空：Chat 的 image_config 不覆盖它们（后缀优先）；发送前再按所选账户的目录行看一次宽高比
+	// （见 imageAspectReplacement）
 	ImageAspectRatio string
 	ImageSize        string
+	// RequestAspectRatio 为客户端在请求参数里写的、被后缀盖掉的宽高比，没有写时为空：所选账户的目录行没有列出后缀的宽高比时改发它
+	RequestAspectRatio string
 }
 
 // ModelSwitch 记录生成服务把请求改用了哪个模型（额度用完改用其他模型）：协议层在每个公开 API 请求的 context 上挂一份

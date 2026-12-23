@@ -57,7 +57,8 @@ func nb3AliasAppPost(t *testing.T, probe *nb3AliasProbe, path string, body strin
 // GenerationConfig 第 27 项为后缀给的分辨率与宽高比，不带等级后缀时不发 high；响应里的模型名去掉后缀；访问日志的请求形态标志不带 long、full，
 // 生成服务不取抗截断设置（AntiTruncation 为 nil）
 func TestNB3ImageAliasApp(t *testing.T) {
-	thinking := func(row []any) { row[71] = []any{nil, nil, nil, nil, nil, 1, []int{1, 3}} }
+	// 有思考等级；宽高比列出 1:1、9:16、16:9（后缀只认列出的）
+	thinking := func(row []any) { row[71], row[75] = []any{nil, nil, nil, nil, nil, 1, []int{1, 3}}, []int{1, 2, 3} }
 	rows := [][]any{nb3AppRow([]int{21, 47, 49, 102, 12, 25, 52}, thinking), nb3AppTextRow(nil)}
 	stream := autoGoldenStream(autoGoldenText, autoGoldenStop)
 	gemini := func(model string, config string) [2]string {

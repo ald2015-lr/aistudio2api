@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -31,10 +33,10 @@ func TestBuildOnlyLevelModelNB3(t *testing.T) {
 // 名称真的带了后缀时改写请求
 
 const (
-	// nb3AliasID 为 NB3（能力码 102、默认 2K、有思考等级与联网），nb3AliasLatest 为它的目录别名
+	// nb3AliasID 为 NB3（能力码 102、默认 2K、有思考等级与联网，宽高比为官方说明的 14 种、没有 9:21），nb3AliasLatest 为它的目录别名
 	nb3AliasID     = "gemini-nano-banana-3"
 	nb3AliasLatest = "golden-painter-latest"
-	// nb3AliasPlain 为只靠默认分辨率 2K 在 NB3 范围内、目录没有思考与联网能力的图片模型
+	// nb3AliasPlain 为只靠默认分辨率 2K 在 NB3 范围内、目录没有思考与联网能力、也没有列出宽高比的图片模型
 	nb3AliasPlain = "golden-painter-plain"
 )
 
@@ -46,7 +48,8 @@ func nb3AliasModels() []aistudio.Model {
 			ID: nb3AliasID, Name: "Nano Banana 3", Methods: methods, ImageDefaultSize: "2K",
 			Capabilities: map[string]bool{"image_route": true, "capability_code_102": true, "thinking": true, "thinking_level": true, "google_search": true},
 			CapabilityOptions: map[string][]string{
-				"aliases": {nb3AliasLatest}, "image_aspect_ratios": {"1:1", "16:9"}, "image_output_resolutions": {"1K", "2K", "4K"},
+				"aliases": {nb3AliasLatest}, "image_output_resolutions": {"1K", "2K", "4K"},
+				"image_aspect_ratios": {"16:9", "1:1", "1:4", "1:8", "21:9", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16"},
 			},
 		},
 		aistudio.Model{ID: nb3AliasPlain, Name: "Plain Painter", Methods: methods, ImageDefaultSize: "2K", Capabilities: map[string]bool{"image_route": true}},
@@ -60,7 +63,8 @@ func nb3AliasModelsWithout() []aistudio.Model {
 	})
 }
 
-// TestResolveNB3ImageSuffixes 图片后缀只对 NB3 范围解析：分辨率与宽高比（目录宽高比表的全部取值）可与思考等级、-nothinking、-online、-128 组合，
+// TestResolveNB3ImageSuffixes 图片后缀只对 NB3 范围解析：分辨率与宽高比（目录宽高比表的全部取值；这个模型的目录没有列出的解析后才忽略，见
+// TestNB3ImageAliasPrepare）可与思考等级、-nothinking、-online、-128 组合，
 // 顺序不限、不分大小写，同一项出现多次以最靠后的为准；-4k、-16x9 对 Omni 是视频后缀、对 NB3 是图片后缀；旧图片模型、文本模型带图片后缀与
 // 未知后缀解析不到；不带后缀的 NB3 名称不算带后缀
 func TestResolveNB3ImageSuffixes(t *testing.T) {
@@ -83,6 +87,7 @@ func TestResolveNB3ImageSuffixes(t *testing.T) {
 		"gemini-nano-banana-3-8k-1x8":                          {id: nb3AliasID, image: aistudio.ImageConfig{AspectRatio: "1:8", ImageSize: "8K"}, suffixed: true},
 		"gemini-nano-banana-3-16x9":                            {id: nb3AliasID, image: aistudio.ImageConfig{AspectRatio: "16:9"}, suffixed: true},
 		"gemini-nano-banana-3-21x9-2k":                         {id: nb3AliasID, image: aistudio.ImageConfig{AspectRatio: "21:9", ImageSize: "2K"}, suffixed: true},
+		"gemini-nano-banana-3-9x21":                            {id: nb3AliasID, image: aistudio.ImageConfig{AspectRatio: "9:21"}, suffixed: true},
 		"gemini-nano-banana-3-16x9-2k-high":                    {id: nb3AliasID, image: aistudio.ImageConfig{AspectRatio: "16:9", ImageSize: "2K"}, level: "high", suffixed: true},
 		"gemini-nano-banana-3-HIGH-2K-16X9":                    {id: nb3AliasID, image: aistudio.ImageConfig{AspectRatio: "16:9", ImageSize: "2K"}, level: "high", suffixed: true},
 		" models/gemini-nano-banana-3-9x16 ":                   {id: nb3AliasID, image: aistudio.ImageConfig{AspectRatio: "9:16"}, suffixed: true},
@@ -189,6 +194,7 @@ func nb3AliasAntiTruncationFree(t *testing.T, name string, request aistudio.Gene
 }
 
 // TestNB3ImageAliasPrepare Gemini 原生与 OpenAI Chat 入口（imageAlias）整理带后缀的 NB3 请求：换成目录 ID；图片后缀覆盖请求里的宽高比与分辨率；
+// 模型目录没有列出的宽高比后缀（-9x21）当作没带、请求里写的宽高比照常生效，写一行说明；
 // 思考等级只在带等级后缀时设置（不强制 high，客户端的值保留）；-online 按目录能力追加 google_search 或写说明；-nothinking 按模型会不会思考；
 // long-、full- 前缀写“不适用”说明、不设续写标记，Alias 的 Long、Full 为假，请求形态标志不带 long、full
 func TestNB3ImageAliasPrepare(t *testing.T) {
@@ -200,6 +206,7 @@ func TestNB3ImageAliasPrepare(t *testing.T) {
 		return func(request *aistudio.GenerateRequest) { request.Config.ReasoningEffort = value }
 	}
 	budget := int64(2048)
+	ignored := func(model string) string { return imageAspectSuffixIgnoredNote(model, "9:21") }
 	for _, test := range []struct {
 		name    string
 		edit    func(*aistudio.GenerateRequest)
@@ -225,7 +232,7 @@ func TestNB3ImageAliasPrepare(t *testing.T) {
 		},
 		{
 			name: "gemini-nano-banana-3-16x9-2k-high", edit: clientImage, image: &aistudio.ImageConfig{AspectRatio: "16:9", ImageSize: "2K", Background: "transparent"},
-			effort: "high", alias: aistudio.RequestAlias{Level: "high", ImageAspectRatio: "16:9", ImageSize: "2K"},
+			effort: "high", alias: aistudio.RequestAlias{Level: "high", ImageAspectRatio: "16:9", ImageSize: "2K", RequestAspectRatio: "1:1"},
 		},
 		{
 			name: " models/gemini-nano-banana-3-LOW-9X16 ", edit: effort("high"), image: &aistudio.ImageConfig{AspectRatio: "9:16"}, effort: "low",
@@ -262,6 +269,15 @@ func TestNB3ImageAliasPrepare(t *testing.T) {
 			name: "full-LONG-gemini-nano-banana-3-21x9-high", image: &aistudio.ImageConfig{AspectRatio: "21:9"}, effort: "high",
 			notes: []string{prefixNotApplicableNote(true, true, nb3AliasID)}, alias: aistudio.RequestAlias{Level: "high", ImageAspectRatio: "21:9"},
 		},
+		{name: "gemini-nano-banana-3-9x21", notes: []string{ignored(nb3AliasID)}, alias: aistudio.RequestAlias{}},
+		{
+			name: "gemini-nano-banana-3-9x21-4k-low", edit: clientImage, image: &aistudio.ImageConfig{AspectRatio: "1:1", ImageSize: "4K", Background: "transparent"}, effort: "low",
+			notes: []string{ignored(nb3AliasID)}, alias: aistudio.RequestAlias{Level: "low", ImageSize: "4K"},
+		},
+		{name: "gemini-nano-banana-3-9x21-16X9", image: &aistudio.ImageConfig{AspectRatio: "16:9"}, alias: aistudio.RequestAlias{ImageAspectRatio: "16:9"}},
+		{name: "gemini-nano-banana-3-1x8", image: &aistudio.ImageConfig{AspectRatio: "1:8"}, alias: aistudio.RequestAlias{ImageAspectRatio: "1:8"}},
+		{name: "golden-painter-plain-8x1", image: &aistudio.ImageConfig{AspectRatio: "8:1"}, alias: aistudio.RequestAlias{ImageAspectRatio: "8:1"}},
+		{name: "golden-painter-plain-9X21", notes: []string{ignored(nb3AliasPlain)}, alias: aistudio.RequestAlias{}},
 		{name: "gemini-nano-banana-3-4k[1m]", image: &aistudio.ImageConfig{ImageSize: "4K"}, info: 1, alias: aistudio.RequestAlias{ImageSize: "4K"}},
 	} {
 		for _, entry := range []string{"Gemini", "Chat"} {
@@ -448,12 +464,14 @@ func TestNB3ImageAliasGeminiChatHTTP(t *testing.T) {
 		image                   *aistudio.ImageConfig
 		effort                  string
 		response                string
+		// asked 为后缀盖掉的、请求参数里写的宽高比（RequestAlias.RequestAspectRatio）
+		asked string
 	}{
 		{
 			name: "Gemini 非流式", path: "/v1beta/models/gemini-nano-banana-3-16x9-high:generateContent",
 			body:  geminiBody(`,"generationConfig":{"imageConfig":{"aspectRatio":"1:1","imageSize":"1K","background":"TRANSPARENT"}}`),
 			model: nb3AliasID, image: &aistudio.ImageConfig{AspectRatio: "16:9", ImageSize: "1K", Background: "transparent"}, effort: "high",
-			response: `"modelVersion":"gemini-nano-banana-3"`,
+			response: `"modelVersion":"gemini-nano-banana-3"`, asked: "1:1",
 		},
 		{
 			name: "Gemini 流式 snake_case", path: "/v1beta/models/gemini-nano-banana-3-4k:streamGenerateContent?alt=sse",
@@ -478,7 +496,22 @@ func TestNB3ImageAliasGeminiChatHTTP(t *testing.T) {
 			name: "Chat 宽高比后缀与 image_size auto", path: "/v1/chat/completions",
 			body:  chatBody("gemini-nano-banana-3-16x9", true, `,"image_config":{"aspect_ratio":"1:1","image_size":"auto"}`),
 			model: nb3AliasID, image: &aistudio.ImageConfig{AspectRatio: "16:9", ImageSize: "auto", FromChat: true, ChatSizeAuto: true},
-			response: `"model":"gemini-nano-banana-3"`,
+			response: `"model":"gemini-nano-banana-3"`, asked: "1:1",
+		},
+		{
+			name: "Chat 宽高比后缀与几处写法：留下排在最前的", path: "/v1/chat/completions",
+			body:  chatBody("gemini-nano-banana-3-16x9", false, `,"image_config":{"image_size":"4K"},"imageConfig":{"aspectRatio":" 4:5 "},"extra_body":{"google":{"image_config":{"aspect_ratio":"1:1"}}}`),
+			model: nb3AliasID, image: &aistudio.ImageConfig{AspectRatio: "16:9", ImageSize: "4K", FromChat: true}, response: `"model":"gemini-nano-banana-3"`, asked: "4:5",
+		},
+		{
+			name: "Chat 没有列出的宽高比后缀与 image_config", path: "/v1/chat/completions",
+			body:  chatBody("gemini-nano-banana-3-9x21", false, `,"image_config":{"aspect_ratio":"1:1","image_size":"1K"}`),
+			model: nb3AliasID, image: &aistudio.ImageConfig{AspectRatio: "1:1", ImageSize: "1K", FromChat: true}, response: `"model":"gemini-nano-banana-3"`,
+		},
+		{
+			name: "Gemini 没有列出的宽高比后缀", path: "/v1beta/models/gemini-nano-banana-3-9x21:generateContent",
+			body:  geminiBody(`,"generationConfig":{"imageConfig":{"aspectRatio":"3:4"}}`),
+			model: nb3AliasID, image: &aistudio.ImageConfig{AspectRatio: "3:4"}, response: `"modelVersion":"gemini-nano-banana-3"`,
 		},
 		{
 			name: "Chat 分辨率后缀与 image_size auto", path: "/v1/chat/completions",
@@ -499,6 +532,13 @@ func TestNB3ImageAliasGeminiChatHTTP(t *testing.T) {
 			t.Fatalf("%s：model=%q image=%+v effort=%q，期望 %q %+v %q", test.name, request.Model, request.Config.ImageConfig,
 				request.Config.ReasoningEffort, test.model, test.image, test.effort)
 		}
+		asked := ""
+		if request.Alias != nil {
+			asked = request.Alias.RequestAspectRatio
+		}
+		if asked != test.asked {
+			t.Fatalf("%s：留下的宽高比 %q，期望 %q", test.name, asked, test.asked)
+		}
 		recorder := postJSON(t, handler, test.path, test.body, nil)
 		if !strings.Contains(recorder.Body.String(), test.response) {
 			t.Fatalf("%s：响应应含 %s：%s", test.name, test.response, recorder.Body.String())
@@ -513,6 +553,7 @@ func TestNB3ImageAliasGeminiChatHTTP(t *testing.T) {
 	for name, want := range map[string]string{
 		"gemini-nano-banana-3-16x9-high": nb3AliasID, "long-gemini-nano-banana-3-4k": nb3AliasID, "gemini-nano-banana-3": nb3AliasID,
 		"image-model-4k": "image-model-4k", "gemini-omni-1.1-flash-4k": "gemini-omni-1.1-flash", "gemini-nano-banana-3-foo": "gemini-nano-banana-3-foo",
+		"gemini-nano-banana-3-9x21": nb3AliasID,
 	} {
 		service.counted = nil
 		if recorder := postJSON(t, handler, "/v1beta/models/"+name+":countTokens", geminiBody(""), nil); recorder.Code != http.StatusOK || service.counted == nil {
@@ -649,5 +690,16 @@ func TestNB3ImageAliasModelLookup(t *testing.T) {
 		if code, body := getModel(t, handler, "/v1/models/"+name, false); code != http.StatusOK || body["id"] != name {
 			t.Fatalf("OpenAI 查询 %s：%d %v", name, code, body)
 		}
+	}
+}
+
+// TestNB3AspectSuffixNoteDocumented docs/logging.md 登记了忽略宽高比后缀的说明
+func TestNB3AspectSuffixNoteDocumented(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "logging.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row := "| `" + imageAspectSuffixIgnoredNote("<模型>", "<宽>:<高>") + "` |"; !strings.Contains(string(data), row) {
+		t.Fatalf("docs/logging.md 没有 %q", row)
 	}
 }
