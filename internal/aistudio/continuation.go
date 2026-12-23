@@ -1165,10 +1165,13 @@ func (c *Client) decodeRounds(
 		var seam *seamGuard
 		// roundBase 为之前各轮放行的正文字节数（模拟续写的后续轮次据此换算搜索来源里正文片段的位置）
 		roundBase := text.Len()
+		// roundFence 为这一轮开始时本条回复已有正文（客户端预填充与之前各轮放行的正文）结束时仍打开的代码栅栏：接缝、结束标记过滤器与尾部扣住共用
+		roundFence := openFence(replyStart + text.String())
 		if followUp {
 			// 补用户消息方式（规则 3、5 只在这种方式下）：不能原生预填充，或这一轮是标记核对轮、拦截救援阶梯第 2–4 级（一律补用户消息）；这一轮加了
 			// 结束标记时比对不看结尾的标记
-			// 包裹的回执续接轮按原生续写处理（段间另有分隔，规则 3、5 不适用），降级之后的第一轮补用户消息
+			// 包裹的回执续接轮按原生续写处理（段间另有分隔，规则 3、5 不适用），降级之后的第一轮补用户消息。栅栏状态接上客户端预填充（规则 5 在预填充
+			// 打开的代码块里同样不补空格，规则 6 在它里面同样补换行）
 			prompt := !plan.prefill || next.kind == rescueMarker || next.rung >= 2
 			switch {
 			case next.wrap:
@@ -1176,11 +1179,11 @@ func (c *Client) decodeRounds(
 			case next.degrade:
 				prompt = true
 			}
-			seam = newSeamGuard(text.String(), prompt, sentRequest.endMarker)
+			seam = newSeamGuard(text.String(), roundFence, prompt, sentRequest.endMarker)
 			if next.degrade && next.kind == rescueWrapMore {
 				// “发一段就停”的降级轮（docs/anti-truncation.md 3.6.7、3.6.8）：之前各轮的正文都是包裹交出的整段（有效 final 或绕过的正文），结尾正是
-				// 段的边界；接缝规则 1–4 都没命中、开头没有空白时照包裹的段间分隔另起一段（栅栏外 \n\n、栅栏内 \n），与回执续接时相同。W8 第 2 次的
-				// 降级轮照接缝规则 1–5
+				// 段的边界；接缝规则 1–4、6 都没命中、开头没有空白时照包裹的段间分隔另起一段（栅栏外 \n\n、栅栏内 \n），与回执续接时相同。W8 第 2 次的
+				// 降级轮照接缝规则 1–6
 				seam.separator = wrap.separator("")
 			}
 		}
@@ -1189,12 +1192,12 @@ func (c *Client) decodeRounds(
 		// 正文（上一段停在没闭合的代码块里时，这一轮的闭合栅栏不会被当成打开）
 		var marker *roundMarker
 		if sentRequest.endMarker {
-			marker = newRoundMarker(openFence(replyStart + text.String()))
+			marker = newRoundMarker(roundFence)
 		}
 		// tail 为这一轮的尾部扣住（拦截救援阶梯期间的回退，docs/anti-truncation.md 3.9.1，见 rollback.go）：在结束标记过滤器之后、pass 之前扣住最后
 		// 一个句子边界之后的残句，这一轮被内容拦截、判定按阶梯续写时丢掉。启用条件见 tailHoldWanted
 		tailOn := tailHoldWanted(run, plan, request, rounds, round, startRound, roundOfficial, wrapRound != nil && wrapRound.active)
-		tail := newTailHold(tailOn, openFence(replyStart+text.String()), text.String())
+		tail := newTailHold(tailOn, roundFence, text.String())
 		state := &longRound{}
 		var tap *generationTap
 		// emitFailed 为 emit 本身返回了错误（客户端已断开、命中停止序列）：这时原样返回，不按续写失败处理
@@ -1540,6 +1543,10 @@ func (c *Client) decodeRounds(
 		if marker != nil && marker.text.middle() {
 			// 放行的正文里出现过结束标记（正文中间、不独占一行或在代码栅栏内）：原样保留，每请求最多写一行
 			noteEndMarker(ctx, run.same, endMarkerMiddleInfo)
+		}
+		if marker != nil && marker.text.fencedEnd {
+			// 本轮以 stop 结束、结尾是没闭合的代码块里独占一行的标记：已按结尾删掉（3.5.2 例外 3），每请求最多写一行
+			noteEndMarker(ctx, run.same, endMarkerFencedEndInfo)
 		}
 		// 这一轮是救援轮、写出了明显进展：退还它占的救援名额（在判定与护栏之前）
 		run.noteRoundProgress(outcome)
@@ -2035,7 +2042,7 @@ func noteSeam(ctx context.Context, run *rescueRun, round int, seam *seamGuard) {
 	case seam.rule == seamRuleSpace:
 		run.addFlag("seam_space")
 		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 补上=%d 字节", round, seam.rule, seam.added))
-	case seam.rule == seamRuleSeparator:
+	case seam.rule == seamRuleSeparator, seam.rule == seamRuleFenceBreak:
 		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 补上=%d 字节", round, seam.rule, seam.added))
 	case seam.rule != "":
 		ReportRequestInfo(ctx, fmt.Sprintf("自动续写 | 第 %d 轮接缝处理 | 规则=%s | 去掉=%d 字节", round, seam.rule, seam.trimmed))

@@ -140,10 +140,11 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	// 拦截后的回退（3.9.1，L2）
 	{"抗截断 | 第 ", "aistudio/continuation.go"},
 	{" 轮被上游拦截，退回到上一个完整句子 | 丢掉未交出的 ", "aistudio/continuation.go"},
-	// 结束标记与工具包裹（3.17 第 1、2、9、14 条，at3c 的暂停与降级）
+	// 结束标记与工具包裹（3.17 第 1、2、9、14、23 条，at3c 的暂停与降级）
 	{"抗截断 | 已加结束标记 [[END]] | 历史补标记=", "aistudio/end_marker.go"},
 	{"抗截断 | 不加结束标记：", "aistudio/end_marker.go"},
 	{"抗截断 | 正文中间出现结束标记，原样保留", "aistudio/end_marker.go"},
+	{"抗截断 | 结束标记写在没闭合的代码块里，已按结尾删除", "aistudio/end_marker.go"},
 	{"ANTI_TRUNCATION_MAX_ROUNDS=0（不发核对轮）", "aistudio/end_marker.go"},
 	{"工具包裹 | 已启用 | 声明=", "aistudio/wrap.go"},
 	{"工具包裹 | 不包裹：", "aistudio/wrap.go"},
@@ -182,6 +183,7 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"自动续写 | 官网续写第 ", "aistudio/continuation.go"},
 	{" 轮中途断开，之后改用模拟续写 | 已写=", "aistudio/continuation.go"},
 	{" 轮接缝处理 | 规则=", "aistudio/continuation.go"},
+	{"栅栏换行", "aistudio/seam.go"},
 	{" 轮开头疑似前言（未删除）", "aistudio/continuation.go"},
 	{"模拟续写（官网续写中断后）", "aistudio/continuation.go"},
 	{"上游不接受以模型轮结尾的请求，改回在末尾补用户消息重试一次 | 模型=", "aistudio/prefill.go"},

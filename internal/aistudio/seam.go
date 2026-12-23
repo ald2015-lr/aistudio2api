@@ -8,7 +8,7 @@ import (
 
 // 续写各轮的接缝处理（docs/anti-truncation.md 3.9）
 //
-// 第一轮原样输出。模拟续写的第 2 轮起（延长轮与救援轮）扣住开头最多 seamWindow 字节，凑够或本轮结束时按 1→5 的顺序处理；比对前先剥掉
+// 第一轮原样输出。模拟续写的第 2 轮起（延长轮与救援轮）扣住开头最多 seamWindow 字节，凑够或本轮结束时按 1→4、6、5 的顺序处理；比对前先剥掉
 // 新一轮开头的空白，某条规则命中时剥掉的空白与被去掉的部分一起丢弃，没有规则命中时新一轮按原样放行（开头的空白保留）：
 //  1. 末尾重叠：新一轮开头与已输出正文末尾相同、且至少 seamMinOverlap 字节，去掉重叠部分（新一轮一字不差地把全部已写正文重写一遍再接着写，
 //     已写正文不超过比对窗口时由这一条去掉重复，接着写的部分放行）
@@ -17,12 +17,15 @@ import (
 //     字母时去掉这串字母（续写提示要求停在词中间时把整个词重写一遍）
 //  4. 从头重写：规则 1–3 都没命中，新一轮开头（去掉空白后）至少 min(64, 已输出长度) 字节、且不少于 20 字节与本条回复的开头相同（先重写开头、
 //     后面又写得不一样）：丢弃这一轮，停止续写，按 3.16 结束（只比对回复开头，表格分隔行、代码、状态栏模板、叠句等正常重复不会误判）
-//  5. 补空格（只在补用户消息方式下）：规则 1–4 都没命中，已输出正文以 ASCII 字母结尾、新一轮以 ASCII 字母开头且开头没有空白、
-//     已输出正文不在未闭合的代码栅栏内时，在两者之间补一个空格
+//  5. 补空格（只在补用户消息方式下）：规则 1–4、6 都没命中，已输出正文以 ASCII 字母结尾、新一轮以 ASCII 字母开头且开头没有空白、
+//     已输出正文不在未闭合的代码栅栏内（栅栏状态接上客户端预填充，见 newSeamGuard）时，在两者之间补一个空格
+//  6. 栅栏换行（所有续写轮，原生预填充方式也算；在规则 4 之后、段间分隔与规则 5 之前判断）：已输出正文停在没闭合的代码块里的一行中间（不以换行
+//     结尾，最后一行去掉空白后不为空、也不只是一串栅栏字符），新一轮第一行（去掉行首空格与制表符）就是闭合这个代码块的栅栏时，先补一个 "\n"，
+//     免得闭合栅栏粘在上一行末尾、实际没闭合。包裹的回执续接轮的正文已由段间分隔补过换行，不会命中
 //
 // 包裹的“发一段就停”降级轮（docs/anti-truncation.md 3.6.7、3.6.8）另有一条段间分隔：已输出正文正好结束在包裹交出的完整一段上（按交付规则就是
-// 自然段的边界），规则 1–4 都没命中、新一轮开头没有空白时，照包裹的段间分隔在两者之间补 "\n\n"（代码栅栏内补 "\n"），代替规则 5（不补空格），
-// 与回执续接时下一段前面补的分隔相同。W8 第 2 次的降级轮不补（照上面 1→5）
+// 自然段的边界），规则 1–4、6 都没命中、新一轮开头没有空白时，照包裹的段间分隔在两者之间补 "\n\n"（代码栅栏内补 "\n"），代替规则 5（不补空格），
+// 与回执续接时下一段前面补的分隔相同（规则 6 命中时补的也是栅栏内的 "\n"，结果相同）。W8 第 2 次的降级轮不补（照上面 1→6）
 //
 // 另做前言观测（只记，不删）：新一轮开头第一行不超过 40 个字、以冒号或换行结尾、以常见致意词开头。不用模糊匹配：宁可偶尔留下几个字的重复。
 //
@@ -51,6 +54,8 @@ const (
 	seamRuleSpace    = "补空格"
 	// seamRuleSeparator 为“发一段就停”降级轮补的段间分隔（见文件开头）
 	seamRuleSeparator = "段间分隔"
+	// seamRuleFenceBreak 为规则 6：闭合栅栏前补的换行（见文件开头）
+	seamRuleFenceBreak = "栅栏换行"
 )
 
 // seamPreambleWords 为前言观测认的常见致意词（新一轮第一行以它们开头，英文不分大小写）
@@ -63,11 +68,14 @@ type seamGuard struct {
 	whole bool
 	// head 为本条回复的开头（去掉开头空白，最多 seamRewriteBytes 字节）；不到 seamRewriteMin 字节时不判断从头重写
 	head string
-	// prompt 为补用户消息方式（规则 3、5 只在这种方式下）；fenced 为已输出正文停在未闭合的代码栅栏内（规则 5 不补）；marker 为这一轮加了
-	// 结束标记（比对时不看结尾的标记）
+	// prompt 为补用户消息方式（规则 3、5 只在这种方式下）；fenced 为已输出正文（接上客户端预填充）停在未闭合的代码栅栏内（规则 5 不补）；
+	// marker 为这一轮加了结束标记（比对时不看结尾的标记）
 	prompt, fenced, marker bool
-	// separator 为“发一段就停”降级轮接在包裹交出的完整一段之后时的段间分隔（栅栏外 "\n\n"、栅栏内 "\n"，见 wrapRun.separator）：规则 1–4 都没命中、
-	// 新一轮开头没有空白时补上，代替规则 5；其他轮次为空
+	// fence 为已输出正文（接上客户端预填充）结束时仍打开的代码栅栏（打开它的那串 ``` 或 ~~~，没有时为空，规则见 end_marker.go 的 openFence、
+	// nextFence，与结束标记过滤器共用）：规则 6 据此补换行
+	fence string
+	// separator 为“发一段就停”降级轮接在包裹交出的完整一段之后时的段间分隔（栅栏外 "\n\n"、栅栏内 "\n"，见 wrapRun.separator）：规则 1–4、6 都没
+	// 命中、新一轮开头没有空白时补上，代替规则 5；其他轮次为空
 	separator string
 	pending   strings.Builder
 	// held 为最后一个被扣住的正文事件（放行时沿用它的模型名与累计正文数）
@@ -80,16 +88,18 @@ type seamGuard struct {
 	rewrite, preamble bool
 }
 
-// newSeamGuard 以已输出正文 text 建立接缝处理：prompt 为补用户消息方式，marker 为这一轮加了结束标记。text 为空时不扣住
-func newSeamGuard(text string, prompt, marker bool) *seamGuard {
-	seam := &seamGuard{tail: text, whole: len(text) <= seamWindow, prompt: prompt, marker: marker, active: text != ""}
+// newSeamGuard 以已输出正文 text 建立接缝处理：fence 为本条回复已有正文（客户端预填充加上 text）结束时仍打开的代码栅栏（调用处传
+// openFence(replyStart + text)：预填充打开的代码块同样算，规则 5、6 据此判断），prompt 为补用户消息方式，marker 为这一轮加了结束标记。
+// text 为空时不扣住
+func newSeamGuard(text, fence string, prompt, marker bool) *seamGuard {
+	seam := &seamGuard{tail: text, whole: len(text) <= seamWindow, prompt: prompt, marker: marker, active: text != "", fence: fence}
 	if !seam.whole {
 		seam.tail = text[len(text)-seamWindow:]
 	}
 	if head := strings.TrimLeftFunc(text, unicode.IsSpace); len(head) >= seamRewriteMin {
 		seam.head = head[:min(len(head), seamRewriteBytes)]
 	}
-	seam.fenced = fenceOpen(text)
+	seam.fenced = fence != ""
 	return seam
 }
 
@@ -136,7 +146,7 @@ func (seam *seamGuard) apply(text string) string {
 	return body + trailer
 }
 
-// rules 按规则 1→5 处理扣住的正文（不为空），返回放行的正文
+// rules 按规则 1→4、6、5 处理扣住的正文（不为空），返回放行的正文
 func (seam *seamGuard) rules(text string) string {
 	stripped := strings.TrimLeftFunc(text, unicode.IsSpace)
 	lead := len(text) - len(stripped)
@@ -159,6 +169,12 @@ func (seam *seamGuard) rules(text string) string {
 	if seam.head != "" && strings.HasPrefix(stripped, seam.head) {
 		seam.rewrite = true
 		return ""
+	}
+	if head, _, _ := strings.Cut(text, "\n"); seam.fence != "" && seam.tail != "" && !strings.HasSuffix(seam.tail, "\n") &&
+		nextFence(strings.TrimLeft(head, " \t"), seam.fence) == "" && !fenceRunOnly(lastLine(seam.tail), seam.fence[0]) {
+		// 栅栏换行（规则 6）：上文停在没闭合的代码块里的一行中间，新一轮第一行就是闭合栅栏：先补一个换行，免得闭合栅栏粘在上一行末尾、实际没闭合
+		seam.added, seam.rule = 1, seamRuleFenceBreak
+		return "\n" + text
 	}
 	if seam.separator != "" && lead == 0 {
 		// “发一段就停”的降级轮：已输出正文结束在完整的一段上，照段间分隔另起一段（不按规则 5 补空格，也不把两段直接粘在一起）
@@ -258,10 +274,14 @@ func asciiLetter(value byte) bool {
 	return value >= 'a' && value <= 'z' || value >= 'A' && value <= 'Z'
 }
 
-// fenceOpen 判断 text 停在未闭合的代码栅栏内（``` 或 ~~~ 开头的行，前面最多 3 个空格；闭合栅栏与打开的同一种字符、不短于它）：规则与结束标记
-// 过滤器共用（见 end_marker.go 的 openFence、nextFence）
-func fenceOpen(text string) bool {
-	return openFence(text) != ""
+// lastLine 返回 text 最后一个换行之后的部分（没有换行时为整个 text）
+func lastLine(text string) string {
+	return text[strings.LastIndexByte(text, '\n')+1:]
+}
+
+// fenceRunOnly 判断一行去掉空白后为空，或者只由栅栏字符 char 组成（写到一半的栅栏，如两个反引号）：规则 6 不补换行，新一轮的栅栏接上它正好凑成整行
+func fenceRunOnly(line string, char byte) bool {
+	return strings.Trim(strings.TrimSpace(line), string(char)) == ""
 }
 
 // preambleLike 判断新一轮开头疑似前言：第一行不超过 seamPreambleRunes 个字、以冒号或换行结尾、以常见致意词开头

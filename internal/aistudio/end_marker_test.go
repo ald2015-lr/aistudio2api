@@ -94,8 +94,8 @@ func TestMatchMarker(t *testing.T) {
 }
 
 // TestEndMarkerFilter 一轮正文的过滤器（docs/anti-truncation.md 3.5.2）：只在结尾删（标记独占一行、之后只剩空白，连同前面紧挨的空白一起删），
-// "栅栏内只有标记"的代码块与"标记是最后一个代码块的最后一行"按结尾删，中间、不独占一行、栅栏内的标记原样放行（记下出现过）；
-// 每一个字节位置切开（两段、三段、逐字节）结果都相同
+// "栅栏内只有标记"的代码块与"标记是最后一个代码块的最后一行"按结尾删，以 stop 结束时没闭合的代码块里独占一行、之后只剩空白的标记同样按结尾删
+// （例外 3），中间、不独占一行、栅栏内其余位置的标记原样放行（记下出现过）；每一个字节位置切开（两段、三段、逐字节）结果都相同
 func TestEndMarkerFilter(t *testing.T) {
 	for _, test := range []struct {
 		text, want    string
@@ -131,6 +131,12 @@ func TestEndMarkerFilter(t *testing.T) {
 		{text: "答案。\n```\n**[[END]]**.\n```\n", want: "答案。", atEnd: true},
 		// 代码块闭合之后单独一行的标记
 		{text: "```\ncode\n```\n[[END]]", want: "```\ncode\n```", atEnd: true},
+		// 3.5.2 例外 3：本轮以 stop 结束、结尾是没闭合的代码块里独占一行的标记、之后只剩空白：按结尾删（连同前面紧挨着的空白），代码块仍没闭合
+		{text: "```\ncode\n[[END]]", want: "```\ncode", atEnd: true},
+		{text: "答案。\n```go\nx := 1\n\n  **[[END]]**.  \n\n", want: "答案。\n```go\nx := 1", atEnd: true},
+		{text: "~~~\ncode\n[［end］]\n", want: "~~~\ncode", atEnd: true},
+		{text: "示例：\n```go\n[[END]]", want: "示例：\n```go", atEnd: true},
+		{text: "````\nx\n```\n[[END]]", want: "````\nx\n```", atEnd: true},
 		// 两个标记：只删结尾的那个，前一个原样保留
 		{text: "[[END]]\n[[END]]", want: "[[END]]", atEnd: true, middle: true},
 		// 中间出现、不独占一行、wiki 链接、栅栏内：原样放行
@@ -141,7 +147,10 @@ func TestEndMarkerFilter(t *testing.T) {
 		{text: "[[END]] 完", want: "[[END]] 完", middle: true},
 		{text: "答案。\n**[[END]]", want: "答案。\n**[[END]]", middle: true},
 		{text: "```\ncode\n[[END]]\nmore\n```\n", want: "```\ncode\n[[END]]\nmore\n```\n", middle: true},
-		{text: "```\ncode\n[[END]]", want: "```\ncode\n[[END]]", middle: true},
+		// 没闭合的代码块里的标记不独占一行、或之后还有非空白：仍原样放行（例外 3 只管独占一行、之后只剩空白的）
+		{text: "```\ncode [[END]]", want: "```\ncode [[END]]", middle: true},
+		{text: "```\ncode\n[[END]]\nmore", want: "```\ncode\n[[END]]\nmore", middle: true},
+		{text: "```\ncode\n[[END]] 完", want: "```\ncode\n[[END]] 完", middle: true},
 		{text: "答案。\n```\n[[END]]\n~~~", want: "答案。\n```\n[[END]]\n~~~", middle: true},
 		{text: "```\n[[END]]\n```\nmore", want: "```\n[[END]]\n```\nmore", middle: true},
 		// 没有标记：原样放行（结尾的空白照样交出）
@@ -188,7 +197,8 @@ func TestEndMarkerFilterHolds(t *testing.T) {
 
 // TestEndMarkerFilterInheritedFence 代码栅栏的开闭跨轮接上（docs/anti-truncation.md 3.5.2）：上一段停在没闭合的代码块里时，这一轮的闭合栅栏
 // 不会被当成打开，之后单独一行的标记按结尾删；标记是继承来的代码块的最后一行时只删标记那一行；本轮还没放行过正文、整轮只是空白与一个标记时
-// 不论栅栏状态都按结尾删（核对轮只回了标记）；每一个字节位置切开结果相同
+// 不论栅栏状态都按结尾删（核对轮只回了标记）；本轮以 stop 结束时仍在（继承来的或本轮打开的）代码块里、独占一行的结尾标记按例外 3 删掉，
+// 代码块仍没闭合；每一个字节位置切开结果相同
 func TestEndMarkerFilterInheritedFence(t *testing.T) {
 	for _, test := range []struct {
 		fence, text, want string
@@ -201,12 +211,13 @@ func TestEndMarkerFilterInheritedFence(t *testing.T) {
 		{fence: "```", text: "[[END]]", want: "", atEnd: true},
 		{fence: "```", text: "\n\n［［END］］。\n", want: "", atEnd: true},
 		{fence: "```", text: "\n[[END]]\n```", want: "\n```", atEnd: true},
-		// 仍在继承来的代码块里：原样放行
-		{fence: "```", text: "print(2)\n[[END]]", want: "print(2)\n[[END]]", middle: true},
-		{fence: "````", text: "x\n```\n[[END]]", want: "x\n```\n[[END]]", middle: true},
-		{fence: "```", text: "x\n```\n```\n[[END]]", want: "x\n```\n```\n[[END]]", middle: true},
-		// 没有继承来的栅栏：与单轮相同
-		{fence: "", text: "print(2)\n```\n[[END]]", want: "print(2)\n```\n[[END]]", middle: true},
+		// 仍在继承来的代码块里（``` 关不上 ````；关上之后又打开一个）：以 stop 结束时按例外 3 删掉标记，代码块仍没闭合
+		{fence: "```", text: "print(2)\n[[END]]", want: "print(2)", atEnd: true},
+		{fence: "````", text: "x\n```\n[[END]]", want: "x\n```", atEnd: true},
+		{fence: "```", text: "x\n```\n```\n[[END]]", want: "x\n```\n```", atEnd: true},
+		{fence: "```", text: "print(2)\n[[END]]\nprint(3)", want: "print(2)\n[[END]]\nprint(3)", middle: true},
+		// 没有继承来的栅栏：与单轮相同（本轮打开的代码块里的结尾标记同样按例外 3 删）
+		{fence: "", text: "print(2)\n```\n[[END]]", want: "print(2)\n```", atEnd: true},
 	} {
 		for _, chunks := range byteSplits(test.text) {
 			got, atEnd, middle := endFilterRunFrom(test.fence, false, chunks)
@@ -222,9 +233,6 @@ func TestEndMarkerFilterInheritedFence(t *testing.T) {
 	} {
 		if got := openFence(text); got != want {
 			t.Fatalf("openFence(%q) = %q，期望 %q", text, got, want)
-		}
-		if fenceOpen(text) != (want != "") {
-			t.Fatalf("fenceOpen(%q) 应与 openFence 一致", text)
 		}
 	}
 }
@@ -265,6 +273,104 @@ func TestEndMarkerFilterBroken(t *testing.T) {
 	if got, atEnd, middle := endFilterRunFrom("", false, []string{"答案。\n[[EN"}); got != "答案。\n[[EN" || atEnd || middle {
 		t.Fatalf("以 stop 结束：放行 %q（结尾=%v，中间=%v）", got, atEnd, middle)
 	}
+}
+
+// TestEndMarkerFencedEndKept 3.5.2 例外 3 只在轮末（flush）且本轮以完成帧 stop 结束时适用：例外 3 删掉时记 fencedEnd（栅栏外按结尾删、标记是代码块
+// 最后一行、核对轮只回标记这几种不记）；broken（断流、出错、写到单轮上限）时照旧，完整或写到一半的标记都按写到一半的标记丢掉，不记结尾；标记之后
+// 还有非空白内容时原样放行；函数调用、代码执行、媒体到来时（cut）不适用，没闭合的代码块里的标记原样放行、记“正文中间出现”。每一个字节位置切开结果相同
+func TestEndMarkerFencedEndKept(t *testing.T) {
+	for _, test := range []struct {
+		fence, text, want        string
+		broken                   bool
+		atEnd, fencedEnd, middle bool
+	}{
+		{text: "```\ncode\n[[END]]", want: "```\ncode", atEnd: true, fencedEnd: true},
+		{fence: "```", text: "x\n\n[[END]]\n", want: "x", atEnd: true, fencedEnd: true},
+		{text: "答案。\n[[END]]", want: "答案。", atEnd: true},
+		{text: "```\ncode\n[[END]]\n```", want: "```\ncode\n```", atEnd: true},
+		{text: "答案。\n```\n[[END]]\n```", want: "答案。", atEnd: true},
+		{fence: "```", text: "\n[[END]]", want: "", atEnd: true},
+		// broken：与加入例外 3 之前相同
+		{text: "```\ncode\n[[END]]", want: "```\ncode", broken: true},
+		{text: "```\ncode\n[[EN", want: "```\ncode", broken: true},
+		{fence: "```", text: "x\n**[[END]]**", want: "x", broken: true},
+		// 之后还有非空白内容；包裹符号没闭合（标记不在行首）
+		{text: "```\ncode\n[[END]]\nmore", want: "```\ncode\n[[END]]\nmore", middle: true},
+		{text: "```\ncode\n**[[END]]", want: "```\ncode\n**[[END]]", middle: true},
+	} {
+		for _, chunks := range byteSplits(test.text) {
+			filter := &newRoundMarker(test.fence).text
+			var out strings.Builder
+			for _, chunk := range chunks {
+				out.WriteString(filter.write(chunk))
+			}
+			out.WriteString(filter.flush(test.broken))
+			if out.String() != test.want || filter.atEnd != test.atEnd || filter.fencedEnd != test.fencedEnd || filter.middle() != test.middle {
+				t.Fatalf("栅栏 %q、%q 切成 %q（broken=%v）：放行 %q（结尾=%v，例外 3=%v，中间=%v），期望 %q（%v，%v，%v）", test.fence, test.text, chunks,
+					test.broken, out.String(), filter.atEnd, filter.fencedEnd, filter.middle(), test.want, test.atEnd, test.fencedEnd, test.middle)
+			}
+		}
+	}
+	// cut：函数调用、代码执行、媒体之前的结尾标记在没闭合的代码块里，原样放行
+	for _, cut := range []Event{
+		{Kind: EventToolCall, ToolCall: &FunctionCall{Name: "lookup"}},
+		{Kind: EventExecutableCode, ExecutableCode: &ExecutableCode{Language: "PYTHON", Code: "print(1)"}},
+		{Kind: EventMedia},
+	} {
+		for _, test := range []struct{ fence, text string }{{text: "```\ncode\n[[END]]"}, {fence: "```", text: "x\n[[END]]\n"}} {
+			marker := newRoundMarker(test.fence)
+			var text strings.Builder
+			kinds := []EventKind{}
+			deliver := func(event Event) error {
+				kinds = append(kinds, event.Kind)
+				text.WriteString(event.Text)
+				return nil
+			}
+			for _, event := range []Event{{Kind: EventText, Text: test.text}, cut} {
+				if err := marker.forward(event, deliver); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := marker.finish(deliver, false); err != nil {
+				t.Fatal(err)
+			}
+			if text.String() != test.text || kinds[len(kinds)-1] != cut.Kind || marker.text.atEnd || marker.text.fencedEnd || !marker.text.middle() {
+				t.Fatalf("%v 之前的 %q（栅栏 %q）：放行 %q，事件 %v（结尾=%v，例外 3=%v，中间=%v）", cut.Kind, test.text, test.fence, text.String(), kinds,
+					marker.text.atEnd, marker.text.fencedEnd, marker.text.middle())
+			}
+		}
+	}
+}
+
+// TestEndMarkerFencedEndRound 结束标记写在没闭合的代码块最后一行、本轮以 stop 结束（端到端，Playground、Build 流式与单次调用）：按 3.5.2 例外 3
+// 删掉，客户端任何事件里都没有 [[END]]，不发标记核对轮（加入例外 3 之前原样交出标记、再发一轮核对，共 2 次），recovery 为空；写一行“结束标记写在
+// 没闭合的代码块里，已按结尾删除”，不写“正文中间出现结束标记”。标记与前面的换行分块到达、续写轮把标记写在继承来的代码块里时相同
+func TestEndMarkerFencedEndRound(t *testing.T) {
+	text := "示例：\n```go\nfunc main() {}"
+	check := func(t *testing.T, channel string, result parityRunResult) {
+		for _, event := range result.events {
+			if strings.Contains(event.Text, endMarkerText) {
+				t.Fatalf("客户端事件里出现了标记：%+v", event)
+			}
+		}
+		if lines := result.infos.matching("没闭合的代码块里"); !slices.Equal(lines, []string{endMarkerFencedEndInfo}) {
+			t.Fatalf("例外 3 的日志 = %q", lines)
+		}
+		if lines := result.infos.matching("正文中间出现结束标记"); len(lines) != 0 {
+			t.Fatalf("不应写正文中间出现结束标记：%q", lines)
+		}
+	}
+	runParityCases(t, []parityCase{
+		{name: "一块到达", literal: true, rounds: []parityRound{{chunks: []parityChunk{pText(text + "\n" + endMarkerText), pFinish("STOP")}}},
+			want: parityExpect{calls: 1, text: text, finish: "stop"}, check: check},
+		{name: "分块到达", literal: true, rounds: []parityRound{
+			{chunks: []parityChunk{pText(text), pText("\n"), pText("[["), pText("END]]\n"), pFinish("STOP")}},
+		}, want: parityExpect{calls: 1, text: text, finish: "stop"}, check: check},
+		{name: "续写轮写在继承来的代码块里", literal: true, rounds: []parityRound{
+			{chunks: []parityChunk{pText("示例：\n```go\n")}},
+			{chunks: []parityChunk{pText("func main() {}\n\n" + endMarkerText), pFinish("STOP")}},
+		}, want: parityExpect{calls: 2, text: text, finish: "stop", recovery: "recovered:interrupted"}, check: check},
+	})
 }
 
 // TestMarkerScannerThought 思考用同一个识别器只删标记字面量（不管位置、不做判定），每一个字节位置切开结果相同
@@ -1272,7 +1378,7 @@ func TestSplitEndMarker(t *testing.T) {
 // 整轮扣在接缝里，结尾的标记不被当成开头的残句、重叠或前言的一部分）；没加标记时照旧，标记按普通正文参与比对。每个情形在每个字节位置切开结果相同
 func TestSeamIgnoresEndMarker(t *testing.T) {
 	run := func(tail string, prompt bool, next string, cut int, marker bool) (string, *seamGuard) {
-		seam := newSeamGuard(tail, prompt, marker)
+		seam := newSeamGuard(tail, openFence(tail), prompt, marker)
 		chunks := []string{next}
 		if cut > 0 && cut < len(next) {
 			chunks = []string{next[:cut], next[cut:]}

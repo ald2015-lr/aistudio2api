@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -12,7 +13,7 @@ import (
 
 // seamResult 把 next 按 cut 切成两块交给接缝处理（cut 为 0 时整块），返回放行的正文与处理结果
 func seamResult(tail string, prompt bool, next string, cut int) (string, *seamGuard) {
-	seam := newSeamGuard(tail, prompt, false)
+	seam := newSeamGuard(tail, openFence(tail), prompt, false)
 	chunks := []string{next}
 	if cut > 0 && cut < len(next) {
 		chunks = []string{next[:cut], next[cut:]}
@@ -100,7 +101,7 @@ func TestSeamRules(t *testing.T) {
 		})
 	}
 	// 已输出正文超过比对窗口：末尾窗口里找不到句子的开头时不认残句
-	if fragment := newSeamGuard(strings.Repeat("字", seamWindow), true, false).fragment(); fragment != "" {
+	if fragment := newSeamGuard(strings.Repeat("字", seamWindow), "", true, false).fragment(); fragment != "" {
 		t.Fatalf("末尾窗口没有句末符号时不应认残句，得到 %q", fragment)
 	}
 }
@@ -175,6 +176,133 @@ func TestSeamRewriteKeepsRoundError(t *testing.T) {
 			}
 			if result := rescueResult(progress); result.Recovery != "partial:interrupted" || result.Stop != "续写轮从头重写，已放弃" || result.Err == nil {
 				t.Fatalf("结果 = %+v", result)
+			}
+		})
+	}
+}
+
+// TestSeamFenceBreak 接缝规则 6“栅栏换行”（docs/anti-truncation.md 3.9）：已输出正文停在没闭合的代码块里的一行中间、新一轮第一行就是闭合栅栏时先补
+// 一个换行（补用户消息与原生预填充方式都补，加了结束标记时结尾的标记照样接回去）；上文以换行结尾、最后一行是空白或写到一半的栅栏、新一轮以换行开头、
+// 换了栅栏字符或更短、栅栏后面还有文字、栅栏没打开时不补；规则 1–4 先于它（重写半句去掉之后已经以换行开头）；包裹回执轮的正文开头已有段间分隔的换行，
+// 不命中；“发一段就停”的降级轮先走它，交出的正文与只走段间分隔时相同；栅栏由客户端预填充打开时同样补，规则 5 不再补空格。每个字节位置切开结果相同
+func TestSeamFenceBreak(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// fence 为接上客户端预填充之后仍打开的代码栅栏（为空时按 openFence(tail)）；separator 为降级轮的段间分隔
+		tail, fence, separator string
+		prompt, marker         bool
+		next, want, rule       string
+	}{
+		{name: "补用户消息", tail: "```python\nprint(1)", prompt: true, next: "```", want: "\n```", rule: seamRuleFenceBreak},
+		{name: "原生预填充", tail: "```python\nprint(1)", next: "```\n后文", want: "\n```\n后文", rule: seamRuleFenceBreak},
+		{name: "带结束标记", tail: "```python\nprint(1)", prompt: true, marker: true, next: "```\n[[END]]", want: "\n```\n[[END]]", rule: seamRuleFenceBreak},
+		{name: "闭合栅栏前有缩进", tail: "~~~~\ncode", next: "  ~~~~~ \nok", want: "\n  ~~~~~ \nok", rule: seamRuleFenceBreak},
+		// 新一轮第一行行首的空格与制表符不限（粘在上一行末尾时无论如何关不上）；栅栏是否打开仍按过滤器的规则（缩进超过 3 格的打开栅栏不算）
+		{name: "闭合栅栏前缩进 4 格", tail: "```sh\nls", next: "    ```", want: "\n    ```", rule: seamRuleFenceBreak},
+		{name: "缩进 4 格打开的不算栅栏", tail: "- 步骤：\n    ```sh\n    ls", next: "    ```", want: "    ```"},
+		{name: "闭合栅栏前是制表符", tail: "```python\nprint(1)", next: "\t```\n后文", want: "\n\t```\n后文", rule: seamRuleFenceBreak},
+		{name: "预填充打开的栅栏", tail: "ab", fence: "```", prompt: true, next: "```", want: "\n```", rule: seamRuleFenceBreak},
+		{name: "上文以换行结尾", tail: "```python\nprint(1)\n", prompt: true, next: "```", want: "```"},
+		{name: "上文最后一行是空白", tail: "```python\nprint(1)\n  ", next: "```", want: "```"},
+		{name: "上文最后一行是写到一半的栅栏", tail: "```python\nprint(1)\n``", next: "`\n后文", want: "`\n后文"},
+		{name: "上文最后一行是一串栅栏字符", tail: "````\nx\n```", next: "````", want: "````"},
+		{name: "新一轮以换行开头", tail: "```python\nprint(1)", next: "\n```", want: "\n```"},
+		{name: "换了栅栏字符", tail: "```python\nprint(1)", next: "~~~", want: "~~~"},
+		{name: "栅栏更短", tail: "````\nprint(1)", next: "```", want: "```"},
+		{name: "栅栏后面还有文字", tail: "```python\nprint(1)", next: "``` python", want: "``` python"},
+		{name: "栅栏没打开", tail: "代码在上面。\n```\nx\n```\n结尾", next: "```", want: "```"},
+		{name: "重写半句先于栅栏换行", tail: "```go\nfunc main() {}", prompt: true, next: "func main() {}\n```", want: "\n```", rule: seamRuleFragment},
+		{name: "包裹回执轮", tail: "```python\nprint(1)", next: "\n```", want: "\n```"},
+		{name: "降级轮先走栅栏换行", tail: "```python\nprint(1)", separator: "\n", prompt: true, next: "```", want: "\n```", rule: seamRuleFenceBreak},
+		{name: "降级轮其余照段间分隔", tail: "```python\nprint(1)", separator: "\n", prompt: true, next: "print(2)", want: "\nprint(2)", rule: seamRuleSeparator},
+		{name: "预填充打开的栅栏里不补空格", tail: "ab", fence: "```", prompt: true, next: "cd", want: "cd"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fence := test.fence
+			if fence == "" {
+				fence = openFence(test.tail)
+			}
+			for cut := 0; cut < len(test.next); cut++ {
+				seam := newSeamGuard(test.tail, fence, test.prompt, test.marker)
+				seam.separator = test.separator
+				chunks := []string{test.next}
+				if cut > 0 {
+					chunks = []string{test.next[:cut], test.next[cut:]}
+				}
+				for _, chunk := range chunks {
+					seam.hold(Event{Kind: EventText, Text: chunk})
+				}
+				event, _ := seam.release()
+				added := map[bool]int{true: 1}[test.rule == seamRuleFenceBreak || test.rule == seamRuleSeparator]
+				if event.Text != test.want || seam.rule != test.rule || seam.rule != seamRuleFragment && seam.added != added || seam.rewrite {
+					t.Fatalf("切在 %d：放行 %q（规则 %q，补上 %d），期望 %q（规则 %q）", cut, event.Text, seam.rule, seam.added, test.want, test.rule)
+				}
+			}
+		})
+	}
+	// 降级轮：先走栅栏换行与只走段间分隔交出的正文相同（栅栏内的段间分隔就是一个换行）
+	tail := "```python\nprint(1)"
+	if separator := (&wrapRun{joined: true, fence: "```", line: "print(1)"}).separator(""); separator != "\n" {
+		t.Fatalf("栅栏内的段间分隔 = %q", separator)
+	}
+	with := newSeamGuard(tail, openFence(tail), true, false)
+	with.separator = "\n"
+	with.hold(Event{Kind: EventText, Text: "```"})
+	event, _ := with.release()
+	if event.Text != with.separator+"```" {
+		t.Fatalf("降级轮先走栅栏换行：放行 %q，期望与段间分隔相同 %q", event.Text, with.separator+"```")
+	}
+}
+
+// TestSeamFenceBreakRound 端到端（Playground、Build 流式与单次调用）：第 1 轮停在没闭合的代码块里的一行中间断流，续写轮第一行就是闭合栅栏并写标记：
+// 接缝补一个换行，代码块闭合，标记照删；接缝日志写“规则=栅栏换行 | 补上=1 字节”，recovery 不加标志
+func TestSeamFenceBreakRound(t *testing.T) {
+	runParityCases(t, []parityCase{
+		{name: "续写轮以闭合栅栏开头", literal: true, rounds: []parityRound{
+			{chunks: []parityChunk{pText("```python\nprint(1)")}},
+			{chunks: []parityChunk{pText("```\n[[END]]"), pFinish("STOP")}},
+		}, want: parityExpect{calls: 2, text: "```python\nprint(1)\n```", finish: "stop", recovery: "recovered:interrupted"},
+			check: func(t *testing.T, channel string, result parityRunResult) {
+				if lines := result.infos.matching("接缝处理"); !slices.Equal(lines, []string{"自动续写 | 第 2 轮接缝处理 | 规则=栅栏换行 | 补上=1 字节"}) {
+					t.Fatalf("接缝日志 = %q", lines)
+				}
+				if got := lastContents(result.calls[1].request, 2); got[0] != "assistant:```python\nprint(1)" {
+					t.Fatalf("第 2 轮的模型轮 = %q", got)
+				}
+			}},
+	})
+}
+
+// TestSeamSpacePrefillFence 接缝规则 5 的栅栏状态接上客户端预填充（端到端，补用户消息方式）：预填充打开了代码块、第 1 轮在代码块里以字母结尾断流、
+// 续写轮以字母开头时不补空格（加入之前只看已输出正文，会补成 "ab cd"）；没有预填充时照常补
+func TestSeamSpacePrefillFence(t *testing.T) {
+	model, defaults := rescueModel()
+	for _, test := range []struct {
+		name, prefill, text, recovery string
+		space                         bool
+	}{
+		{name: "预填充打开了代码块", prefill: "```text\n", text: "abcd", recovery: "recovered:interrupted"},
+		{name: "没有预填充", text: "ab cd", recovery: "recovered:interrupted;seam_space", space: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			upstream := &longUpstream{streams: []string{
+				longStream(longTextFrame("ab", false)),
+				longStream(longTextFrame("cd", false), markerFrame, longFinishFrame(1, "", 10, 5, 15)),
+			}, literal: true}
+			request := rescueRequest(model.ID)
+			if test.prefill != "" {
+				request.Contents = append(request.Contents, Content{Role: RoleAssistant, Parts: []Part{{Text: test.prefill}}})
+			}
+			infos := &infoRecorder{}
+			events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, infos.context(context.Background()), request)
+			if text := summarizeLong(events).text; len(calls) != 2 || text != test.text {
+				t.Fatalf("调用=%d 正文=%q，期望 %q", len(calls), text, test.text)
+			}
+			if lines := infos.matching("规则=补空格"); (len(lines) == 1) != test.space {
+				t.Fatalf("补空格日志 = %q", lines)
+			}
+			if result := rescueResult(progress); result.Recovery != test.recovery {
+				t.Fatalf("结果 = %+v，期望 %q", result, test.recovery)
 			}
 		})
 	}
