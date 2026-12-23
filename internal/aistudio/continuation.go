@@ -642,8 +642,8 @@ func completeOutputTokens(usage Usage) Usage {
 // mergeContinuedUsage 合并续写前后两轮的用量：正文、思考与工具用量逐轮累加。官网续写以新一轮为基础（与上游一致：输入取新一轮，
 // 总量为新一轮总量加之前各轮的这三项）；模拟续写以第一轮为基础：后续轮次的输入含已输出的正文（作为模型轮发回上游），
 // 不是客户端的输入，输入取第一轮，总量为之前的总量加新一轮的这三项（各轮实际的输入写在请求日志的每轮进度里）。official 按新一轮的编码：
-// 官网续写中途断开之后改用模拟续写的各轮按模拟方式，输入取之前（官网续写各轮合并后）的基准；官网续写编码而中途出错、上游没有给出用量的
-// 一轮同样按模拟方式（见 decodeRounds 的 mergeRound）
+// 官网续写中途断开之后改用模拟续写的各轮按模拟方式，输入取之前（官网续写各轮合并后）的基准；官网续写编码而上游没有给出用量的一轮
+// 同样按模拟方式（见 decodeRounds 与 decodeLegacyLongRounds 的 mergeRound）
 func mergeContinuedUsage(previous Usage, next Usage, official bool) Usage {
 	previous = completeOutputTokens(previous)
 	next = completeOutputTokens(next)
@@ -713,18 +713,19 @@ type longOutputRounds struct {
 	// auto 为这次 Generate 的自动打开内置工具观察器（见 auto_tools_watch.go，没有时为 nil）：Generate 在解码 goroutine 里挂上，只在那里读（续写循环在
 	// 同一个 goroutine 里运行：第一轮的钩子 settleAuto、判定后核对与每轮末观测都经它）
 	auto *autoToolWatch
-	// unreadableTail 为普通请求这次发送的解码以错误结束、而之前只出现过读不出的结束原因（还没补成 unspecified，见 FrameDecoder.pendingFinish）：
-	// 流尾报错时 DecodeGenerateStream 不放出待定的结束事件，Generate 的 finish 为 nil，hintExcludedFinish 排除不掉，自动打开内置工具的 5.8 退路据此
-	// 不走（docs/auto-tools.md 附录 A28：读不出的结束原因可能是没认出的拦截原因，之后的流尾错误不重来）。只在解码 goroutine 里读写，每次发送的解码
-	// 结束时重写；off 时没有读者（autoErrorFallback 只在这次发送带自动工具时动作）。抗截断关闭的 long-（legacy）遇 Google 工具不建续写计划，带自动
-	// 工具的发送一定走普通解码；抗截断范围由续写循环按 outcome.unreadable 判定
+	// unreadableTail 为普通请求（或抗截断关闭的 long- 的第一轮，见 legacy_long.go）这次发送的解码以错误结束、而之前只出现过读不出的结束原因（还没补成
+	// unspecified，见 FrameDecoder.pendingFinish）：流尾报错时 DecodeGenerateStream 不放出待定的结束事件，Generate 的 finish 为 nil，
+	// hintExcludedFinish 排除不掉，自动打开内置工具的 5.8 退路据此不走（docs/auto-tools.md 附录 A28：读不出的结束原因可能是没认出的拦截原因，之后的
+	// 流尾错误不重来）。只在解码 goroutine 里读写，每次发送的解码（legacy 为第一轮的解码）结束时重写；off 时没有读者（autoErrorFallback 只在这次发送
+	// 带自动工具时动作）。legacy 遇 Google 工具只是不建模拟续写计划、走普通解码；能力码 91 的模型照样建官网续写计划，由 decodeLegacyLongRounds 记下。
+	// 抗截断范围由续写循环按 outcome.unreadable 判定
 	unreadableTail bool
 	// stopSequences 为客户端请求带停止序列（Playground 的停止序列由 Generate 在本地匹配、不发往上游，续写循环拿到的请求里没有它）：尾部扣住不启用
 	// （判定之后再放出时可能命中停止序列这条出口，见 tailHoldWanted）
 	stopSequences bool
 }
 
-// noteUnreadableTail 在普通请求的解码结束时记下 unreadableTail（见该字段）。nil 安全
+// noteUnreadableTail 在普通请求的解码、legacy 的第一轮结束时记下 unreadableTail（见该字段）。nil 安全
 func (rounds *longOutputRounds) noteUnreadableTail(err error, decoder *FrameDecoder) {
 	if rounds == nil {
 		return
@@ -1046,10 +1047,10 @@ func (c *Client) decodeRounds(
 		return err
 	}
 	// mergeRound 把一轮的用量并入合并用量与累计输出，返回这一轮的用量。official 为这一轮按官网续写编码（roundOfficial）：官网续写中途断开之后
-	// 改用模拟续写的各轮按模拟方式合并（输入取之前的基准，docs/anti-truncation.md 3.11.2）。broke 为这一轮以错误结束：官网续写编码的这一轮
-	// 中途出错、上游没有给出任何用量（如一发出就流尾报错、第一帧之前断开）时，本地估算只有输出、没有输入，同样按模拟方式并入，保留之前的输入与
-	// 总量基准（不然合并后的输入变成 0，切换后各轮又以它为基准，一路带到交给客户端与账本的用量里）；没有出错的官网续写各轮照原来合并
-	mergeRound := func(state *longRound, decoder roundDecoder, first, official, broke bool) Usage {
+	// 改用模拟续写的各轮按模拟方式合并（输入取之前的基准，docs/anti-truncation.md 3.11.2）。官网续写编码的这一轮上游没有给出读得出的用量（中途
+	// 出错，或正常写完却没带用量、用量解不出）时，本地估算只有输出、没有输入，同样按模拟方式并入，保留之前的输入与总量基准（不然合并后的输入变成
+	// 0，切换后各轮又以它为基准，一路带到交给客户端与账本的用量里）；给出了用量的官网续写各轮照原来合并
+	mergeRound := func(state *longRound, decoder roundDecoder, first, official bool) Usage {
 		if retained := decoder.retainedUsage(); state.usage == nil && retained != nil {
 			// 官网续写转入下一轮的这一轮不发用量事件，用量留在解码器里
 			usage := *retained
@@ -1060,7 +1061,7 @@ func (c *Client) decodeRounds(
 		output += usage.OutputTokens + usage.ReasoningTokens
 		switch {
 		case merged != nil:
-			value := mergeContinuedUsage(*merged, usage, official && !(broke && estimated))
+			value := mergeContinuedUsage(*merged, usage, official && !estimated)
 			merged = &value
 		case state.usage != nil:
 			value := *state.usage
@@ -1571,7 +1572,7 @@ func (c *Client) decodeRounds(
 		// 第一轮的用量估算输入，之后各轮只估算输出；发送阶段就失败的这一轮没有输出
 		var usage Usage
 		if sendErr == nil {
-			usage = mergeRound(state, decoder, round == 0, roundOfficial, err != nil)
+			usage = mergeRound(state, decoder, round == 0, roundOfficial)
 		}
 		roundOutput := usage.OutputTokens + usage.ReasoningTokens
 		// wrapLost 为包裹轮写到单轮上限、被切断的那段调用整段丢失（有正文 token 却没有还原出正文，docs/anti-truncation.md 3.6.5 的 W3）：照常延长，

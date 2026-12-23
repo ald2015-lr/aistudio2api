@@ -618,7 +618,7 @@ func (c *Client) applyInitial(ctx context.Context, request GenerateRequest, entr
 		for _, hit := range autoTriggers(lastUserText(request.Contents)) {
 			reason, silent := plan.toolReason(hit.tool, model)
 			if reason == "" && !silent && legacy {
-				// 第 12 条：抗截断关闭的 long- 只做失败兜底（legacy 计划遇 Google 工具不续写）
+				// 第 12 条：抗截断关闭的 long- 只做失败兜底（legacy 的模拟续写遇 Google 工具不续写）
 				reason = autoReasonLegacy
 			}
 			switch {

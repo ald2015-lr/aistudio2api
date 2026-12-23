@@ -21,14 +21,16 @@ import (
 //   - 第一轮失败与普通请求相同；第二轮起发送失败或输出中途失败时不报错，交出已输出的内容，按 max_tokens 结束（不附 provider_finish_reason）；
 //   - 不加结束标记、不包裹、不发救援轮、不加工具说明、不按空回复或只有思考重新生成、完成帧之后的流尾报错照普通请求处理，都与普通请求相同
 //     （Generate 对这样的请求不建续写计划，longOutputRounds.antiTruncation 为假，见 generate.go）；
-//   - 唯一例外是安全边界：本来要发延长轮而本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，见 frame_shape.go）时不发（见 legacyPolicyFrameStop），
-//     本来就不续写的轮次原因照抗截断之前写。
-//     明确拦截的结束原因（SAFETY 等）本来就不是 max_tokens，不续写，与那时相同。
+//   - 续写判断上唯一的例外是安全边界：本来要发延长轮而本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，见 frame_shape.go）时不发（见
+//     legacyPolicyFrameStop），本来就不续写的轮次原因照抗截断之前写。
+//     明确拦截的结束原因（SAFETY 等）本来就不是 max_tokens，不续写，与那时相同；
+//   - 用量上唯一的例外是官网续写第二轮起上游没有给出用量的一轮（中途出错或正常写完）：按模拟方式并入，合并后保留之前各轮的输入（那时输入变成 0，见
+//     decodeLegacyLongRounds 的 mergeRound）。
 //
 // 抗截断开着时（默认）long- 走 continuation.go 的续写循环；full- 请求在抗截断关闭时由生成服务去掉标记，不会走到这里
 
 // legacyPolicyFrameStop 为抗截断关闭的 long- 本来要发延长轮、而本轮最后一个带内容的帧形态异常（策略提示帧嫌疑）时不续写的原因（写进每轮进度
-// 与中断记录的下一步）。抗截断关闭时的安全边界：明确拦截不续写、策略提示帧嫌疑不发延长轮，这是与抗截断之前逐字节相同的唯一例外（抗截断之前只按
+// 与中断记录的下一步）。抗截断关闭时的安全边界：明确拦截不续写、策略提示帧嫌疑不发延长轮，这是续写判断上与抗截断之前不同的唯一一处（抗截断之前只按
 // 结束原因判断，以 max_tokens 结束时照样续写）；本来就不续写的轮次（stop 写完、工具调用、达到总上限等）原因照抗截断之前写
 const legacyPolicyFrameStop = "本轮最后一个带内容的帧形态异常（策略提示帧嫌疑），不续写"
 
@@ -309,18 +311,21 @@ func (c *Client) decodeLegacyLongRounds(
 		}
 		return err
 	}
-	// mergeRound 把一轮的用量并入合并用量与累计输出，返回这一轮的用量
+	// mergeRound 把一轮的用量并入合并用量与累计输出，返回这一轮的用量。官网续写的这一轮上游没有给出读得出的用量（中途出错，或正常写完却没带用量、
+	// 用量解不出）时，本地估算只有输出、没有输入，按模拟方式并入，保留之前各轮的输入与总量基准（不然合并后的输入变成 0，交给客户端与账本），与续写
+	// 循环相同（见 decodeRounds 的 mergeRound）；给出了用量的官网续写各轮照抗截断之前合并
 	mergeRound := func(state *legacyRound, decoder *FrameDecoder, first bool) Usage {
 		if state.usage == nil && decoder.usage != nil {
 			// 官网续写转入下一轮的这一轮不发用量事件，用量留在解码器里
 			usage := *decoder.usage
 			state.usage = &usage
 		}
+		estimated := state.usage == nil
 		usage := state.usageOrEstimate(request, first)
 		output += usage.OutputTokens + usage.ReasoningTokens
 		switch {
 		case merged != nil:
-			value := mergeContinuedUsage(*merged, usage, plan.official)
+			value := mergeContinuedUsage(*merged, usage, plan.official && !estimated)
 			merged = &value
 		case state.usage != nil:
 			value := *state.usage
@@ -471,6 +476,11 @@ func (c *Client) decodeLegacyLongRounds(
 			// 这一轮被生成服务结束或请求已结束时交回原错误，照下面这一轮失败的规则处理
 			err = settleStreamBreak(roundCtx, decoder.streamBreak, round+1)
 		}
+		if round == 0 {
+			// 自动打开内置工具（docs/auto-tools.md 附录 A28）：第一轮只出现过读不出的结束原因、之后以错误结束时记下，5.8 的退路不走，与普通请求的解码
+			// 闭包相同（官网续写计划不看 Google 工具，兜底打开工具后的那次发送也在这里解码）。第二轮起已经续写，本来就不走退路，不用记
+			rounds.noteUnreadableTail(err, decoder)
+		}
 		// 中断记录：第二轮起被生成服务结束的这一轮按结束的原因记
 		if round > 0 {
 			trail.end(roundCtx, tap, legacyRoundDecoder{decoder}, roundError(err), "")
@@ -538,7 +548,7 @@ func (c *Client) decodeLegacyLongRounds(
 			stop = "达到最多轮数"
 		case decoder.shapes().anomalous():
 			// 安全边界（docs/anti-truncation.md 判定表第 21 行）：本来要发延长轮（官网续写带续写 token、模拟续写满足上面全部条件）而本轮最后一个
-			// 带内容的帧形态异常（策略提示帧嫌疑）时不发，结束事件照上游原样（不附 provider_finish_reason）。这是与抗截断之前逐字节相同的唯一例外；
+			// 带内容的帧形态异常（策略提示帧嫌疑）时不发，结束事件照上游原样（不附 provider_finish_reason）。这是续写判断上与抗截断之前不同的唯一一处；
 			// 本来就不续写的轮次排在前面，原因照抗截断之前写
 			stop = legacyPolicyFrameStop
 		default:

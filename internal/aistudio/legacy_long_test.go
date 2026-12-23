@@ -20,7 +20,8 @@ import (
 // 抗截断关闭（ANTI_TRUNCATION_ENABLED=false，AntiTruncationOptions.Disabled）时 long- 与第 2 步之前逐字节相同的对照测试（docs/anti-truncation.md
 // 3.2.3、第 5 节第 8 步）：下面的 TestLegacy* 是第 2 步之前（第 1 步提交 27251b9）的 continuation_test.go、continuation_merge_test.go、
 // continuation_admission_test.go 里的 long- 测试原样搬来（只把请求换成抗截断关闭的 long- 请求、把计划与接缝换成冻结的 legacy 实现），
-// 断言的正文、上游请求体、进度与结束事件都是那时的。另有几项补充（legacy 不加结束标记、不发救援轮、经 Build 按普通请求、完成帧后流尾报错照普通请求）
+// 断言的正文、上游请求体、进度与结束事件都是那时的。另有几项补充（legacy 不加结束标记、不发救援轮、经 Build 按普通请求、完成帧后流尾报错照普通请求），
+// 以及与那时不同的两处（策略提示帧嫌疑不发延长轮，官网续写中途出错、没有用量的一轮保留输入）
 
 // legacyOptions 为抗截断关闭时生成服务填写的抗截断参数
 func legacyOptions() *AntiTruncationOptions {
@@ -1793,7 +1794,7 @@ func TestLegacyLongOutputSkippedReason(t *testing.T) {
 	}
 }
 
-// TestLegacyLongOutputPolicyFrameNoExtend 为与第 2 步之前逐字节相同的唯一例外（安全边界，判定表第 21 行）：抗截断关闭的 long- 本轮最后一个带内容的
+// TestLegacyLongOutputPolicyFrameNoExtend 为续写判断上与第 2 步之前不同的唯一一处（安全边界，判定表第 21 行）：抗截断关闭的 long- 本轮最后一个带内容的
 // 帧形态异常（策略提示帧嫌疑）时，即使本轮以 max_tokens 结束（模拟续写）或上游要求官网续写（22 带续写 token），也不发延长轮，只发 1 次上游请求，
 // 结束事件照上游原样（max_tokens，不附 provider_finish_reason）；形态正常时照第 2 步之前续写（对照）
 func TestLegacyLongOutputPolicyFrameNoExtend(t *testing.T) {
@@ -1887,6 +1888,81 @@ func TestLegacyLongOutputPolicyFrameStopUnchanged(t *testing.T) {
 			for i, end := range ends {
 				if end.Stop != test.stops[i] || end.Next != (i < len(test.stops)-1) {
 					t.Fatalf("第 %d 轮进度 = %+v，期望原因 %q", i+1, end, test.stops[i])
+				}
+			}
+		})
+	}
+}
+
+// TestLegacyOfficialMissingRoundUsage 抗截断关闭的 long- 官网续写第二轮起上游没有给出用量（中途出错，或正常写完却没带用量、用量读不出）：这一轮只有本地估算的
+// 输出，按模拟方式并入，合并后的输入与总量基准保留之前各轮的（原先按官网方式合并，交给客户端与账本的输入变成 0）；这一轮给出过用量时照官网方式，输入取
+// 这一轮的。parity 的各例另与抗截断开着的 long- 在同样的上游下比较（两份续写循环的合并用量相同；流尾 429 在那边同样以这一轮结束，不发救援轮）
+func TestLegacyOfficialMissingRoundUsage(t *testing.T) {
+	const quota = `[8,"Resource has been exhausted (e.g. check quota)."]`
+	first := longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 100, 32000, 32100))
+	partial := longTextFrame("写到一半的第二段", false)
+	model, defaults := longArgonModel()
+	run := func(t *testing.T, request GenerateRequest, streams []string, finish string) Usage {
+		t.Helper()
+		upstream := &longUpstream{streams: streams}
+		summary, calls, _ := runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), request)
+		if len(calls) != len(streams) || len(summary.errs) != 0 || len(summary.usages) != 1 || len(summary.finishes) != 1 || summary.finishes[0] != finish {
+			t.Fatalf("调用=%d %+v，期望 %d 轮、合并用量一次、以 %s 结束", len(calls), summary, len(streams), finish)
+		}
+		return summary.usages[0]
+	}
+	for _, test := range []struct {
+		name    string
+		streams []string
+		// input、output 为合并后的输入与上游给出的正文之和；estimated 为正文里另有本地估算的部分（大于 0，数值不写死）
+		input, output int64
+		estimated     bool
+		parity        bool
+		finish        string
+	}{
+		{name: "一发出就流尾报错", streams: []string{first, regenStream(quota)}, input: 100, output: 32000, parity: true, finish: "max_tokens"},
+		{name: "有正文之后流尾报错", streams: []string{first, regenStream(quota, partial)}, input: 100, output: 32000, estimated: true, parity: true, finish: "max_tokens"},
+		{name: "有正文之后断流", streams: []string{first, `[[` + partial}, input: 100, output: 32000, estimated: true, finish: "max_tokens"},
+		{
+			name:    "第三轮中途出错保留前两轮合并后的输入",
+			streams: []string{first, longStream(partial, longFinishFrame(22, "tok-2", 110, 32768, 32878)), regenStream(quota, partial)},
+			input:   110, output: 32000 + 32768, estimated: true, parity: true, finish: "max_tokens",
+		},
+		{
+			name:    "出错之前给出过用量",
+			streams: []string{first, regenStream(quota, partial, longFinishFrame(22, "tok-2", 120, 30, 150))},
+			input:   120, output: 32030, parity: true, finish: "max_tokens",
+		},
+		{
+			name:    "正常写完",
+			streams: []string{first, longStream(partial, longFinishFrame(1, "", 120, 30, 150))},
+			input:   120, output: 32030, parity: true, finish: "stop",
+		},
+		{
+			name:    "正常写完但没有给出用量",
+			streams: []string{first, longStream(partial, longFinishFrame(1, ""))},
+			input:   100, output: 32000, estimated: true, parity: true, finish: "stop",
+		},
+		{
+			name:    "正常写完但用量读不出",
+			streams: []string{first, longStream(partial, `[[[null,1]],null,"x"]`)},
+			input:   100, output: 32000, estimated: true, parity: true, finish: "stop",
+		},
+		{
+			name:    "要求续写的第二轮没有给出用量，第三轮给出了",
+			streams: []string{first, longStream(partial, longFinishFrame(22, "tok-2")), longStream(partial, longFinishFrame(1, "", 130, 30, 160))},
+			input:   130, output: 32030, estimated: true, parity: true, finish: "stop",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			usage := run(t, legacyRequest(model.ID, true), test.streams, test.finish)
+			estimate := usage.OutputTokens - test.output
+			if usage.InputTokens != test.input || (estimate > 0) != test.estimated || estimate < 0 || usage.TotalTokens != usage.InputTokens+usage.OutputTokens {
+				t.Fatalf("合并用量 = %+v，期望输入 %d、正文 %d（另有估算=%v）、总量为两者之和", usage, test.input, test.output, test.estimated)
+			}
+			if test.parity {
+				if other := run(t, longRequest(model.ID, true), test.streams, test.finish); other != usage {
+					t.Fatalf("抗截断关闭 %+v，抗截断开着 %+v，期望合并用量相同", usage, other)
 				}
 			}
 		})
