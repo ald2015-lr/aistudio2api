@@ -369,7 +369,7 @@ field 57 alias 可以是 `["models/<ALIAS>"]`，也可以是 repeated row；row 
 | function / Google tools | `[model, null, generate]` | `$[2][6]` |
 | inline data、external media、Drive、function call/result、code result | `[model, null, generate]` | `$[2][1]` |
 
-工具照客户端原样计入：图片模型接不了、生成时会去掉的工具（见[函数与 Google 工具](#函数与-google-工具)）在 countTokens 里不去掉，计数会多算这些工具声明（计数不校验工具，不会因此报错）。
+工具照客户端原样计入：图片模型接不了、生成时会去掉的工具（见[函数与 Google 工具](#函数与-google-工具)）在 countTokens 里不去掉，计数会多算这些工具声明（计数不校验工具，不会因此报错）。对话历史里的函数调用、函数结果与代码执行同样照原样计入，不像生成请求那样为目录没有码 10 的图片模型改为文本。
 
 包含 system 与函数声明的完整计数请求：
 
@@ -1061,6 +1061,7 @@ Anthropic 接受的具体 server tool type 为：
 - 目录列出的工具照常发送，例如 `-online` 追加的联网搜索（合并目录有码 12、这个账户的目录行没有时同样去掉并记一行，不再按账户返回 400）。
 - 系统指令里为去掉的工具追加的要求（必须调用、单次调用，见“工具选择”）与核对契约一并撤回，再按剩下的工具重新整理：保留的搜索照旧带搜索偏好。
 - 请求照常出图，请求日志记一行 WARN（原文见 [logging.md](logging.md)）。访问日志的工具统计、请求形态标志与排查记录的参数快照照旧按客户端原样记。换号时下一个账户按自己的目录行重新判断；额度用完改用其他模型（`MODEL_FALLBACKS`）时，目标拿到的仍是客户端原来的工具。
+- 目录行没有函数声明能力（码 10）时，对话历史里的函数调用、函数结果与代码执行改为文本发送，写法与 Omni 相同（见 [Omni Interaction](#omni-interaction)）：`Tool call <名称>: <参数 JSON>`、`Tool result <名称>: <结果 JSON>`（结果没有名称时按调用 ID 取调用的名称）、`Executable code (<语言>):` 与 `Code execution result (<结果>):`；tool 消息改为用户消息并与相邻的用户消息合并，函数调用上的思考签名随之不发。同一段对话先用文本模型调用过 `save_memory` 等函数、再切到图片模型时历史里就有这些内容，原先原样发给没有函数能力的图片模型。与请求带不带工具、tool_choice 是否为 `none` 无关；请求日志另记一行（同时去掉了工具时写在去掉工具的一行之后），排查记录的参数快照照旧是客户端原来的历史。目录列出码 10 的图片模型照旧原样发送。
 - 与目录无关的写法冲突照旧返回 400：Google Maps 与 Code Execution、URL Context 同时使用，或不认识的 Google 工具名。前者在去掉工具之前按客户端原来的工具判断，不随这次选中账户的目录行变：目录两边都列、只列出其中一边或都没列时都是同一个 400（tool_choice 为 `none` 时不发工具，不算冲突）。本地返回 400 的请求不发上游，请求日志不写上面说的说明。
 - Gemini 的 snake_case 工具键与 new-api 的伪函数名（见上文）映射成对应的工具后同样按这张表处理。例如 SillyTavern 的 `[{function_declarations:[…]},{google_search:{}}]`，在目录有码 12、没有码 10 时去掉函数，照常发送搜索。
 - 文本、Omni、视频、语音模型不在范围，目录缺能力时照旧返回 400 参数错误。countTokens 不去掉工具（见 [CountTokens](#counttokens)）。

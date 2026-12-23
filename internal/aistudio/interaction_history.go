@@ -14,7 +14,8 @@ import (
 // “Tool result <名称>: <结果 JSON>”，代码执行为 “Executable code (<语言>):” 与 “Code execution result (<结果>):”。
 // 结果没有名称时（OpenAI 的 tool 消息只带 tool_call_id）按调用 ID 取前面调用的名称，取不到时写调用 ID。
 // 函数结果所在的 tool 消息改为用户消息，与相邻的同角色消息合并（不出现连续两条用户消息）；思考签名随调用丢掉（Omni 用不上）。
-// 不改动传入的切片；没有这类 part 时原样返回。返回改写后的对话与改写的 part 数
+// 不改动传入的切片；没有这类 part 时原样返回。返回改写后的对话与改写的 part 数。
+// 图片模型的目录行没有函数声明能力（码 10）时生成服务同样用它改写历史（见 image_tools.go 的 prepareImageTools）
 func InteractionToolHistoryAsText(contents []Content) ([]Content, int) {
 	if !interactionToolHistory(contents) {
 		return contents, 0

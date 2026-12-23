@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -334,9 +335,13 @@ func TestImageToolsAutoToolsSilent(t *testing.T) {
 
 // TestImageToolsCountTokensUnchanged countTokens 不去掉工具（A10）：Gemini countTokens 与 Anthropic count_tokens 带函数时，CountTokens
 // 请求体照旧带函数声明、没有说明（计数不产生本地 400，与 Omni 相同不改）；snake_case 的 function_declarations 现在同样映射、照样计数
-// （原先悄悄丢掉、不计）
+// （原先悄悄丢掉、不计）。历史里的函数调用与结果同样照原样计数，不改为文本（C2 只改生成请求）
 func TestImageToolsCountTokensUnchanged(t *testing.T) {
 	for _, test := range []struct{ name, path, body string }{
+		{"gemini 历史", "/v1beta/models/" + nb3AppID + ":countTokens", `{"contents":[{"role":"user","parts":[{"text":"记住我喜欢猫"}]},` +
+			`{"role":"model","parts":[{"functionCall":{"name":"save_memory","args":{"content":"喜欢猫"}}}]},` +
+			`{"role":"user","parts":[{"functionResponse":{"name":"save_memory","response":{"result":"saved"}}}]},` +
+			`{"role":"user","parts":[{"text":"画一只猫"}]}]}`},
 		{"gemini", "/v1beta/models/" + nb3AppID + ":countTokens", `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],` +
 			`"tools":[{"functionDeclarations":[{"name":"save_memory","parameters":` + imageToolsSchema + `}]}]}`},
 		{"gemini snake_case", "/v1beta/models/" + nb3AppID + ":countTokens", `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],` +
@@ -351,8 +356,8 @@ func TestImageToolsCountTokensUnchanged(t *testing.T) {
 		for _, call := range transport.sent() {
 			if strings.HasPrefix(call, "CountTokens ") {
 				counted = true
-				if !strings.Contains(call, `"save_memory"`) {
-					t.Fatalf("%s：CountTokens 请求体应照旧带函数声明：%s", test.name, call)
+				if !strings.Contains(call, `"save_memory"`) || strings.Contains(call, "Tool call") {
+					t.Fatalf("%s：CountTokens 请求体应照旧带函数声明（历史里的函数调用照原样）：%s", test.name, call)
 				}
 			}
 		}
@@ -606,5 +611,224 @@ func TestImageToolsOtherFormsTextModel(t *testing.T) {
 		if status != http.StatusBadRequest || len(sent) != 0 || !strings.Contains(errText, "不支持 google_search") {
 			t.Fatalf("目录没有码 12：状态 %d，上游 %d 次，错误列 %q，期望 400、不发送：%s", status, len(sent), errText, body)
 		}
+	}
+}
+
+// 对话历史里的工具痕迹（C2）：同一段对话先用文本模型调用过 save_memory 等函数、再切到图片模型时，图片模型的目录行没有函数声明能力（码 10）
+// 就把历史里的函数调用、函数结果与代码执行改为文本发送（与 Omni 同一写法），请求日志记一行；原先原样发给没有函数能力的图片模型
+
+// imageToolsHistoryNote 为历史改为文本时的说明（按模型 ID 与改写的 part 数拼）
+func imageToolsHistoryNote(model string, count int) string {
+	return "模型目录没有给图片模型 " + model + " 列出函数声明能力（能力码 10）：对话历史里的 " + strconv.Itoa(count) + " 个函数调用、函数结果与代码执行已改为文本发送"
+}
+
+// 改写后的文字（JSON 字符串里的写法）
+const (
+	imageToolsCallText   = `Tool call save_memory: {\"content\":\"喜欢猫\"}`
+	imageToolsResultText = `Tool result save_memory: {\"result\":\"saved\"}`
+)
+
+// imageToolsHistoryCase 为一种入口的带工具痕迹的历史：history 与 text 按模型名拼出请求体（extra 为其后的顶层字段，可为空），text 为客户端把
+// 同样的内容直接写成文字；count 为改写的 part 数。noNonce 为最后一条用户消息带着工具结果：旧图片模型的零宽随机后缀在协议层按客户端原样的
+// 最后一条消息决定，带工具结果的消息不加（原有规则，不变），所以这一例只有写成文字的请求带随机后缀
+type imageToolsHistoryCase struct {
+	name, path    string
+	history, text func(model, extra string) string
+	count         int
+	noNonce       bool
+}
+
+func imageToolsHistoryCases() []imageToolsHistoryCase {
+	chat := func(messages string) func(model, extra string) string {
+		return func(model, extra string) string {
+			return `{"model":"` + model + `","messages":[{"role":"user","content":"记住我喜欢猫"},` + messages +
+				`{"role":"assistant","content":"好的，记住了"},{"role":"user","content":"画一只猫"}]` + extra + `}`
+		}
+	}
+	responses := func(items string) func(model, extra string) string {
+		return func(model, extra string) string {
+			return `{"model":"` + model + `","input":[{"role":"user","content":"记住我喜欢猫"},` + items +
+				`{"role":"assistant","content":"好的，记住了"},{"role":"user","content":"画一只猫"}]` + extra + `}`
+		}
+	}
+	anthropic := func(messages string) func(model, extra string) string {
+		return func(model, extra string) string {
+			return `{"model":"` + model + `","max_tokens":1024,"messages":[{"role":"user","content":"记住我喜欢猫"},` + messages + `]` + extra + `}`
+		}
+	}
+	gemini := func(contents string) func(model, extra string) string {
+		return func(_, extra string) string { return `{"contents":[` + contents + `]` + extra + `}` }
+	}
+	return []imageToolsHistoryCase{
+		{
+			name: "Chat tool_calls 与 role=tool", path: "/v1/chat/completions", count: 2,
+			history: chat(`{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"save_memory",` +
+				`"arguments":"{\"content\":\"喜欢猫\"}"}}]},{"role":"tool","tool_call_id":"call_1","content":"saved"},`),
+			text: chat(`{"role":"assistant","content":"` + imageToolsCallText + `"},{"role":"user","content":"` + imageToolsResultText + `"},`),
+		},
+		{
+			name: "Responses function_call 与 function_call_output", path: "/v1/responses", count: 2,
+			history: responses(`{"type":"function_call","call_id":"call_1","name":"save_memory","arguments":"{\"content\":\"喜欢猫\"}"},` +
+				`{"type":"function_call_output","call_id":"call_1","output":"saved"},`),
+			text: responses(`{"role":"assistant","content":"` + imageToolsCallText + `"},{"role":"user","content":"` + imageToolsResultText + `"},`),
+		},
+		{
+			name: "Anthropic tool_use 与 tool_result", path: "/v1/messages", count: 2,
+			history: anthropic(`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"save_memory","input":{"content":"喜欢猫"}}]},` +
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"saved"}]},` +
+				`{"role":"assistant","content":"好的，记住了"},{"role":"user","content":"画一只猫"}`),
+			text: anthropic(`{"role":"assistant","content":"` + imageToolsCallText + `"},{"role":"user","content":"` + imageToolsResultText + `"},` +
+				`{"role":"assistant","content":"好的，记住了"},{"role":"user","content":"画一只猫"}`),
+		},
+		{
+			// 工具结果与新的提问在同一条用户消息里：改写后合并成一条用户消息
+			name: "Anthropic tool_result 与文字同一条消息", path: "/v1/messages", count: 2, noNonce: true,
+			history: anthropic(`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"save_memory","input":{"content":"喜欢猫"}}]},` +
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"saved"},{"type":"text","text":"画一只猫"}]}`),
+			text: anthropic(`{"role":"assistant","content":"` + imageToolsCallText + `"},` +
+				`{"role":"user","content":[{"type":"text","text":"` + imageToolsResultText + `"},{"type":"text","text":"画一只猫"}]}`),
+		},
+		{
+			name: "Gemini functionCall 与 functionResponse", path: "/v1beta/models/{model}:generateContent", count: 2,
+			history: gemini(`{"role":"user","parts":[{"text":"记住我喜欢猫"}]},` +
+				`{"role":"model","parts":[{"functionCall":{"name":"save_memory","args":{"content":"喜欢猫"}}}]},` +
+				`{"role":"user","parts":[{"functionResponse":{"name":"save_memory","response":{"result":"saved"}}}]},` +
+				`{"role":"model","parts":[{"text":"好的，记住了"}]},{"role":"user","parts":[{"text":"画一只猫"}]}`),
+			text: gemini(`{"role":"user","parts":[{"text":"记住我喜欢猫"}]},{"role":"model","parts":[{"text":"` + imageToolsCallText + `"}]},` +
+				`{"role":"user","parts":[{"text":"` + imageToolsResultText + `"}]},` +
+				`{"role":"model","parts":[{"text":"好的，记住了"}]},{"role":"user","parts":[{"text":"画一只猫"}]}`),
+		},
+		{
+			name: "Gemini 流式 executableCode 与 codeExecutionResult", path: "/v1beta/models/{model}:streamGenerateContent?alt=sse", count: 2,
+			history: gemini(`{"role":"user","parts":[{"text":"算一下 1+1"}]},{"role":"model","parts":[` +
+				`{"executableCode":{"language":"PYTHON","code":"print(1+1)"}},{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"2"}},` +
+				`{"text":"结果是 2"}]},{"role":"user","parts":[{"text":"画一只猫"}]}`),
+			text: gemini(`{"role":"user","parts":[{"text":"算一下 1+1"}]},{"role":"model","parts":[` +
+				`{"text":"Executable code (PYTHON):\nprint(1+1)"},{"text":"Code execution result (OUTCOME_OK):\n2"},` +
+				`{"text":"结果是 2"}]},{"role":"user","parts":[{"text":"画一只猫"}]}`),
+		},
+	}
+}
+
+// TestImageToolsHistory NB3 与旧图片模型（都没有码 10）× Chat、Responses、Anthropic（含工具结果与文字同一条消息）、Gemini 非流式与流式
+// （含代码执行）的工具痕迹（A11）：200，上游 1 次，请求体与客户端把同样的内容直接写成文字时逐字节相同，请求日志只有一行说明且原文精确；
+// 客户端照常附带函数时去掉工具的一行在前；tool_choice 为 none 时工具照旧不发、历史照样改写
+func TestImageToolsHistory(t *testing.T) {
+	rows := imageToolsRows()
+	for _, test := range imageToolsHistoryCases() {
+		for _, model := range []string{nb3AppID, imageToolsOldImage} {
+			t.Run(test.name+"/"+model, func(t *testing.T) {
+				path := strings.ReplaceAll(test.path, "{model}", model)
+				_, want, _, control := imageToolsPost(t, rows, path, test.text(model, ""), nil)
+				if len(want) != 1 || len(imageToolsNotes(control)) != 0 {
+					t.Fatalf("对照（写成文字）：上游 %d 次，说明 %q", len(want), imageToolsNotes(control))
+				}
+				status, sent, errText, service := imageToolsPost(t, rows, path, test.history(model, ""), nil)
+				if status != http.StatusOK || len(sent) != 1 || errText != "" {
+					t.Fatalf("状态 %d，上游 %d 次，错误列 %q，期望 200、上游 1 次、错误列为空", status, len(sent), errText)
+				}
+				if test.noNonce && model == imageToolsOldImage {
+					if strings.Contains(sent[0], "<nonce>") || !strings.Contains(want[0], "<nonce>") {
+						t.Fatalf("前提：只有写成文字的请求带随机后缀：\n工具痕迹 %s\n写成文字 %s", sent[0], want[0])
+					}
+					want[0] = strings.Replace(want[0], "<nonce>", "", 1)
+				}
+				if sent[0] != want[0] {
+					t.Fatalf("请求体与客户端写成文字时不同：\n工具痕迹 %s\n写成文字 %s", sent[0], want[0])
+				}
+				if notes := imageToolsNotes(service); !slices.Equal(notes, []string{imageToolsHistoryNote(model, test.count)}) {
+					t.Fatalf("说明 = %q", notes)
+				}
+			})
+		}
+	}
+
+	chat := imageToolsHistoryCases()[0]
+	fn := `,"tools":[{"type":"function","function":{"name":"save_memory","parameters":` + imageToolsSchema + `}}]`
+	for _, test := range []struct {
+		name, extra, textExtra string
+		notes                  []string
+	}{
+		// new-api 等每一轮都附带函数：去掉函数的一行在前，请求体与写成文字、不带工具时相同
+		{"照常附带函数", fn, "", []string{imageToolsNotePrefix(nb3AppID) + "1 个函数声明（能力码 10）", imageToolsHistoryNote(nb3AppID, 2)}},
+		{"tool_choice none", fn + `,"tool_choice":"none"`, fn + `,"tool_choice":"none"`, []string{imageToolsHistoryNote(nb3AppID, 2)}},
+	} {
+		_, want, _, _ := imageToolsPost(t, rows, chat.path, chat.text(nb3AppID, test.textExtra), nil)
+		status, sent, errText, service := imageToolsPost(t, rows, chat.path, chat.history(nb3AppID, test.extra), nil)
+		if status != http.StatusOK || len(sent) != 1 || errText != "" || len(want) != 1 || sent[0] != want[0] {
+			t.Fatalf("%s：状态 %d，上游 %d 次，错误列 %q，请求体应与写成文字时相同：\n%v\n对照 %v", test.name, status, len(sent), errText, sent, want)
+		}
+		if notes := imageToolsNotes(service); !slices.Equal(notes, test.notes) {
+			t.Fatalf("%s：说明 = %q，期望 %q", test.name, notes, test.notes)
+		}
+	}
+}
+
+// TestImageToolsHistoryUnchanged 不改写的情形（A11 的对照）：目录给图片模型列出码 10，以及文本模型（目录有码 10，或没有码 10 也不带工具），
+// 历史里的函数调用照旧原样发送（带跳过签名校验的占位值），没有说明
+func TestImageToolsHistoryUnchanged(t *testing.T) {
+	listed := imageV3GoldenRow("golden-banana-tools", []int{9, 10, 12, 13, 21, 47, 49}, 32768)
+	listed[75], listed[76] = []int{1, 3}, []int{1, 2, 3, 4}
+	noFunctions := func(row []any) { row[64] = []int{1, 9, 12, 13} }
+	cases := imageToolsHistoryCases()
+	for _, test := range []struct {
+		name  string
+		rows  [][]any
+		model string
+	}{
+		{"图片模型、目录有码 10", [][]any{listed}, "golden-banana-tools"},
+		{"文本模型、目录有码 10", [][]any{nb3AppTextRow(nil)}, imageV3GoldenText},
+		{"文本模型、目录没有码 10", [][]any{nb3AppTextRow(noFunctions)}, imageV3GoldenText},
+	} {
+		for _, entry := range []imageToolsHistoryCase{cases[0], cases[4]} {
+			path := strings.ReplaceAll(entry.path, "{model}", test.model)
+			status, sent, errText, service := imageToolsPost(t, test.rows, path, entry.history(test.model, ""), nil)
+			if status != http.StatusOK || len(sent) != 1 || errText != "" {
+				t.Fatalf("%s %s：状态 %d，上游 %d 次，错误列 %q", test.name, entry.name, status, len(sent), errText)
+			}
+			if strings.Contains(sent[0], "Tool call") || !strings.Contains(sent[0], `["save_memory",`) || !strings.Contains(sent[0], "skip_thought_signature_validator") {
+				t.Fatalf("%s %s：历史里的函数调用应照旧原样发送：%s", test.name, entry.name, sent[0])
+			}
+			if notes := imageToolsNotes(service); len(notes) != 0 {
+				t.Fatalf("%s %s：不应有说明：%q", test.name, entry.name, notes)
+			}
+		}
+	}
+}
+
+// TestImageToolsHistoryModelFallback 旧图片模型（没有码 10）的历史带函数调用、额度用完、MODEL_FALLBACKS 配了文本目标：发给图片模型的请求
+// 历史改为文本（每次各记一行说明），改用后发给文本模型的请求照旧是客户端原来的历史（改写只改单次尝试的副本，不写回调用方的对话）
+func TestImageToolsHistoryModelFallback(t *testing.T) {
+	upstream := &imageToolsQuotaUpstream{}
+	service := imageV3GoldenService(t, upstream, &imageV3GoldenTransport{catalog: catalogTestRaw(t, imageToolsRows()...)})
+	service.quotaJitter = func() time.Duration { return 0 }
+	service.setModelFallbacks(imageToolsOldImage+"="+imageV3GoldenText, config.ModelFallbackScopeAll)
+	recorder, entries := nb3AppPost(t, service, "/v1/chat/completions", imageToolsHistoryCases()[0].history(imageToolsOldImage, ""))
+	if recorder.Code != http.StatusOK || len(entries) == 0 || entries[len(entries)-1].Error != "" {
+		t.Fatalf("状态 %d，访问日志 %+v：%s", recorder.Code, entries, recorder.Body.String())
+	}
+	upstream.mu.Lock()
+	bodies := append([]string(nil), upstream.bodies...)
+	upstream.mu.Unlock()
+	source, target := 0, 0
+	for _, body := range bodies {
+		switch {
+		case strings.Contains(body, `"models/`+imageToolsOldImage+`"`):
+			source++
+			if !strings.Contains(body, imageToolsCallText) || strings.Contains(body, "skip_thought_signature_validator") {
+				t.Fatalf("发给图片模型的请求历史应改为文本：%s", body)
+			}
+		case strings.Contains(body, `"models/`+imageV3GoldenText+`"`):
+			target++
+			if strings.Contains(body, "Tool call") || !strings.Contains(body, `["save_memory",`) || !strings.Contains(body, "skip_thought_signature_validator") {
+				t.Fatalf("改用后发给文本模型的请求应照旧是客户端原来的历史：%s", body)
+			}
+		}
+	}
+	if source == 0 || target != 1 || !progressLogged(service, "按 MODEL_FALLBACKS 改用 "+imageV3GoldenText) {
+		t.Fatalf("图片模型 %d 次、文本模型 %d 次，期望先发图片模型、额度用完后改用文本模型一次", source, target)
+	}
+	if notes := imageToolsNotes(service); len(notes) != source || notes[0] != imageToolsHistoryNote(imageToolsOldImage, 2) {
+		t.Fatalf("每次发给图片模型都应记一行说明：%q（%d 次）", notes, source)
 	}
 }

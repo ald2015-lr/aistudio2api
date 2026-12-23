@@ -10,7 +10,8 @@ import (
 // 函数（save_memory 等）、联网搜索、代码执行，原先在 validateRequestedTools 按这次选中账户的目录行校验，图片模型的目录没有列出对应能力时
 // 本地返回 400 参数错误（对外为通用的 “Request contains an invalid argument.”），请求不发上游。现在发送前按同一份目录行逐项去掉图片模型接不了
 // 的工具，tool_choice 随之整理，prepareToolRequest 为它们写进系统指令的要求与核对契约一并撤回后按剩下的工具重新整理，请求照常出图，请求日志
-// 记一行说明；目录列出的工具（如 -online 的联网搜索）照常发送。文本、Omni、视频、语音等模型不在范围，目录缺能力时照旧返回 400
+// 记一行说明；目录列出的工具（如 -online 的联网搜索）照常发送。文本、Omni、视频、语音等模型不在范围，目录缺能力时照旧返回 400。
+// 目录行没有函数声明能力（码 10）时，对话历史里的函数调用、函数结果与代码执行另改为文本发送（与 Omni 同一写法，见 prepareImageTools）
 
 // imageToolModel 判断目录行是图片生成模型：能力码 21（image_route），没有视频码 20，也不是 Interaction 模型（图片模型的 field 79 不生效，
 // 不会带 interactions_api，这里只是保险）。与 image_scope.go、models.go 的“图片模型”口径相同，覆盖 NB3 与旧图片模型
@@ -158,14 +159,27 @@ func imageToolsNote(modelID string, drop imageToolsDrop) string {
 	return note
 }
 
-// prepareImageTools 在 Client.Generate 取到这次尝试的目录行之后、validateRequestedTools 之前调用：模型是图片模型时按 dropImageTools
-// 去掉目录没列出的工具，返回要写进请求日志的说明。去掉了工具时先撤回 prepareToolRequest 的结果（系统指令恢复为客户端原文，清掉工具要求
+// imageToolHistoryNote 为图片模型的目录行没有函数声明能力（码 10）、对话历史里的工具痕迹已改为文本时写进请求日志的说明（WARN，来源为该账户，
+// 换号时各记各的）
+func imageToolHistoryNote(modelID string, count int) string {
+	return fmt.Sprintf("模型目录没有给图片模型 %s 列出函数声明能力（能力码 10）：对话历史里的 %d 个函数调用、函数结果与代码执行已改为文本发送", modelID, count)
+}
+
+// prepareImageTools 在 Client.Generate 取到这次尝试的目录行之后、validateRequestedTools 之前调用，模型是图片模型时按这份目录行整理请求，
+// 返回要写进请求日志的说明（去掉工具的一行在前，历史改为文本的一行在后）；其他模型原样返回、没有说明。
+//
+// 工具：按 dropImageTools 去掉目录没列出的工具。去掉了工具时先撤回 prepareToolRequest 的结果（系统指令恢复为客户端原文，清掉工具要求
 // 与核对契约），换上剩下的工具再整理一次：剩下的工具照常写要求、建契约（例如保留的搜索的搜索偏好），什么都不剩时为空操作。重新整理
 // 按构造不会失败（剩下的工具选择已经整理过，函数重名在选号前已报 400）；万一失败，按参数错误返回，不静默继续。
 // 地图与代码执行、url_context 同时使用的写法冲突在去掉之前按客户端原来的工具检查（imageToolsConflict），按参数错误返回、不写说明，
 // 不随所选账户的目录行变。
 //
-// request 为这次尝试的副本（Client.Generate 按值接收），工具的切片与指针都新建或复制，不影响换号后的下一个账户
+// 历史：目录行没有码 10 时，对话历史里的函数调用、函数结果与代码执行按 InteractionToolHistoryAsText 改为文本（与 Omni 同一写法：
+// “Tool call <名称>: <参数 JSON>”“Tool result <名称>: <结果 JSON>” 等，tool 消息改为用户消息）。同一段对话先用文本模型调用过 save_memory
+// 等函数、再切到图片模型时历史里就有这些 part，原先原样发给没有函数能力的图片模型。与请求带不带工具、tool_choice 是否为 none 无关；
+// 不按码 9 细分（目录有码 9 而没有码 10 的图片模型现实里没有）。没有要改写的 part 时请求原样不动。
+//
+// request 为这次尝试的副本（Client.Generate 按值接收）：工具的切片与指针都新建或复制，对话改写为新切片，不影响换号后的下一个账户
 func prepareImageTools(request *GenerateRequest, entry modelEntry) ([]string, error) {
 	model := entry.model
 	if !imageToolModel(model) {
@@ -174,19 +188,26 @@ func prepareImageTools(request *GenerateRequest, entry modelEntry) ([]string, er
 	if err := imageToolsConflict(request.Tools); err != nil {
 		return nil, err
 	}
-	tools, drop := dropImageTools(request.Tools, model)
-	if len(drop.dropped) == 0 {
-		return nil, nil
+	var notes []string
+	if tools, drop := dropImageTools(request.Tools, model); len(drop.dropped) > 0 {
+		if request.toolHints != "" {
+			request.System = request.clientSystem
+		}
+		request.clientSystem, request.toolHints, request.toolContract = "", "", nil
+		request.Tools = tools
+		prepared, _, err := prepareToolRequest(*request)
+		if err != nil {
+			return nil, err
+		}
+		*request = prepared
+		notes = append(notes, imageToolsNote(model.ID, drop))
 	}
-	if request.toolHints != "" {
-		request.System = request.clientSystem
+	if !model.Capabilities["function_declarations"] {
+		// 只有真的改写了 part 才换上新对话：没有函数调用、结果与代码执行 part 时，tool 消息不单独改角色、不合并，请求字节不变
+		if contents, converted := InteractionToolHistoryAsText(request.Contents); converted > 0 {
+			request.Contents = contents
+			notes = append(notes, imageToolHistoryNote(model.ID, converted))
+		}
 	}
-	request.clientSystem, request.toolHints, request.toolContract = "", "", nil
-	request.Tools = tools
-	prepared, _, err := prepareToolRequest(*request)
-	if err != nil {
-		return nil, err
-	}
-	*request = prepared
-	return []string{imageToolsNote(model.ID, drop)}, nil
+	return notes, nil
 }

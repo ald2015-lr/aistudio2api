@@ -622,3 +622,144 @@ func TestGenerateImageToolsPerAccount(t *testing.T) {
 		}
 	})
 }
+
+// 对话历史里的工具痕迹（C2）：图片模型的目录行没有函数声明能力（码 10）时，历史里的函数调用、函数结果与代码执行改为文本发送
+
+// imageToolHistoryNote4 为改写 4 个 part 时的说明原文
+const imageToolHistoryNote4 = "模型目录没有给图片模型 gemini-nano-banana-3 列出函数声明能力（能力码 10）：对话历史里的 4 个函数调用、函数结果与代码执行已改为文本发送"
+
+// imageToolHistoryContents 返回带工具痕迹的对话：函数调用（带思考签名）、代码执行与结果，只带调用 ID 的函数结果所在的 tool 消息，
+// 以及 tool 消息之后的用户消息（改写后与它合并）；共 4 个要改写的 part
+func imageToolHistoryContents() []Content {
+	return []Content{
+		{Role: RoleUser, Parts: []Part{{Text: "记住我喜欢猫，再算一下 1+1"}}},
+		{Role: RoleAssistant, Parts: []Part{
+			{FunctionCall: &FunctionCall{ID: "call_1", Name: "save_memory", Arguments: json.RawMessage(`{"content":"喜欢猫"}`), ThoughtSignature: "sig-1"},
+				ThoughtSignature: "sig-1"},
+			{ExecutableCode: &ExecutableCode{Language: "PYTHON", Code: "print(1+1)"}},
+			{CodeExecutionResult: &CodeExecutionResult{Outcome: "OUTCOME_OK", Output: "2"}},
+		}},
+		{Role: RoleTool, Parts: []Part{{FunctionResult: &FunctionResult{ID: "call_1", Content: json.RawMessage(`{"result":"saved"}`)}}}},
+		{Role: RoleUser, Parts: []Part{{Text: "画一只猫"}}},
+	}
+}
+
+// imageToolHistoryText 为 imageToolHistoryContents 由客户端直接写成文字时的对话（与 InteractionToolHistoryAsText 的写法相同）
+func imageToolHistoryText() []Content {
+	return []Content{
+		{Role: RoleUser, Parts: []Part{{Text: "记住我喜欢猫，再算一下 1+1"}}},
+		{Role: RoleAssistant, Parts: []Part{
+			{Text: `Tool call save_memory: {"content":"喜欢猫"}`}, {Text: "Executable code (PYTHON):\nprint(1+1)"}, {Text: "Code execution result (OUTCOME_OK):\n2"},
+		}},
+		{Role: RoleUser, Parts: []Part{{Text: `Tool result save_memory: {"result":"saved"}`}, {Text: "画一只猫"}}},
+	}
+}
+
+// TestPrepareImageToolsHistory 历史里的工具痕迹（U5）：图片模型的目录行没有码 10 时，函数调用、函数结果与代码执行改为文本（与
+// InteractionToolHistoryAsText 的输出相同，tool 消息改为用户消息并与随后的用户消息合并），写一行说明；与请求带不带工具、tool_choice 是否为
+// none 无关，目录有码 9 时代码执行照样改写；同时去掉了工具时去掉工具的一行在前。目录有码 10、文本模型（即使没有码 10）、没有工具痕迹时原样不动。
+// 调用方的对话不被改（换号时下一个账户拿到的仍是客户端原来的对话），对改写后的请求再调用一次不再改写
+func TestPrepareImageToolsHistory(t *testing.T) {
+	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object","properties":{"m":{"type":"string"}}}`)}
+	image := func(caps ...string) modelEntry { return modelEntry{model: imageToolsTestModel(caps...)} }
+	text := modelEntry{model: Model{ID: "golden-text", Capabilities: map[string]bool{"chat_model": true, "google_search": true}}}
+	converted, count := InteractionToolHistoryAsText(imageToolHistoryContents())
+	if count != 4 || !reflect.DeepEqual(converted, imageToolHistoryText()) {
+		t.Fatalf("前提：InteractionToolHistoryAsText 改写 %d 个 part：%+v", count, converted)
+	}
+	toolsNote := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）"
+	none := Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "none"}}
+	for _, test := range []struct {
+		name      string
+		tools     Tools
+		entry     modelEntry
+		convert   bool
+		notes     []string
+		wantTools Tools
+	}{
+		{"没有码 10、不带工具", Tools{}, image(), true, []string{imageToolHistoryNote4}, Tools{}},
+		{"有码 9 也照样改写代码执行", Tools{}, image("code_execution", "google_search"), true, []string{imageToolHistoryNote4}, Tools{}},
+		{"tool_choice none：工具不动，历史照样改写", none, image(), true, []string{imageToolHistoryNote4}, none},
+		{"同时去掉工具：去掉工具的一行在前", Tools{Functions: []FunctionDeclaration{save}}, image(), true, []string{toolsNote, imageToolHistoryNote4},
+			Tools{Dropped: true}},
+		{"有码 10", Tools{Functions: []FunctionDeclaration{save}}, image("function_declarations"), false, nil,
+			Tools{Functions: []FunctionDeclaration{save}}},
+		{"文本模型（没有码 10）", Tools{GoogleSearch: &GoogleSearchOptions{}}, text, false, nil, Tools{GoogleSearch: &GoogleSearchOptions{}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			original := imageToolHistoryContents()
+			snapshot, err := json.Marshal(original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := GenerateRequest{Model: test.entry.model.ID, Contents: original, Tools: test.tools}
+			notes, err := prepareImageTools(&request, test.entry)
+			if err != nil || !slices.Equal(notes, test.notes) {
+				t.Fatalf("说明 %q、错误 %v，期望 %q", notes, err, test.notes)
+			}
+			if after, _ := json.Marshal(original); string(after) != string(snapshot) {
+				t.Fatalf("调用方的对话被改了：\n%s\n原来 %s", after, snapshot)
+			}
+			if !reflect.DeepEqual(request.Tools, test.wantTools) {
+				t.Fatalf("工具 = %+v，期望 %+v", request.Tools, test.wantTools)
+			}
+			if !test.convert {
+				if len(request.Contents) != len(original) || &request.Contents[0] != &original[0] {
+					t.Fatalf("对话应原样不动：%+v", request.Contents)
+				}
+				return
+			}
+			if !reflect.DeepEqual(request.Contents, imageToolHistoryText()) {
+				t.Fatalf("改写后的对话 = %+v", request.Contents)
+			}
+			again := request
+			if notes, err := prepareImageTools(&again, test.entry); err != nil || len(slices.DeleteFunc(notes, func(note string) bool {
+				return note == toolsNote
+			})) != 0 || !reflect.DeepEqual(again.Contents, request.Contents) {
+				t.Fatalf("再调用一次不应再改写：说明 %q、错误 %v", notes, err)
+			}
+		})
+	}
+
+	// 没有要改写的 part：纯文字对话，以及只带文字的 tool 消息（不单独改角色、不合并），对话原样不动、没有说明
+	for name, contents := range map[string][]Content{
+		"纯文字对话": {{Role: RoleUser, Parts: []Part{{Text: "画一只猫"}}}, {Role: RoleAssistant, Parts: []Part{{Text: "好的"}}},
+			{Role: RoleUser, Parts: []Part{{Text: "再画一只"}}}},
+		"只带文字的 tool 消息": {{Role: RoleUser, Parts: []Part{{Text: "画一只猫"}}}, {Role: RoleTool, Parts: []Part{{Text: "saved"}}},
+			{Role: RoleUser, Parts: []Part{{Text: "再画一只"}}}},
+	} {
+		request := GenerateRequest{Model: nb3TestID, Contents: contents}
+		notes, err := prepareImageTools(&request, image())
+		if err != nil || notes != nil || len(request.Contents) != len(contents) || &request.Contents[0] != &contents[0] || request.Contents[1].Role != contents[1].Role {
+			t.Fatalf("%s：说明 %q、错误 %v、对话 %+v，期望原样不动", name, notes, err, request.Contents)
+		}
+	}
+}
+
+// TestGenerateImageToolHistory 经 Client.Generate（U5 的发送路径）：NB3 行（没有码 10）的历史带函数调用、结果与代码执行时，Playground 与 Build
+// 的请求体都与客户端直接写成同样文字时逐字节相同，说明一行；目录列出码 10 的图片模型与文本模型照旧原样发送函数调用与结果，没有说明
+func TestGenerateImageToolHistory(t *testing.T) {
+	catalog := nb3Catalog(t, nb3TestRow(), nb3TextRow(),
+		nb3Row("nb3-tools", []int{10, 12, 21, 47, 49, 102}, func(row []any) { row[75], row[76], row[90] = []int{1, 3}, []int{1, 2, 3, 4, 5}, 2 }))
+	for _, build := range []bool{false, true} {
+		channel := map[bool]string{false: "Playground", true: "Build"}[build]
+		want, _, err := runImageToolsGenerate(t, catalog, regenRequest(nb3TestID, imageToolHistoryText()...), build)
+		if err != nil || len(want) != 1 {
+			t.Fatalf("%s 文字写法：%v %v", channel, want, err)
+		}
+		bodies, notes, err := runImageToolsGenerate(t, catalog, regenRequest(nb3TestID, imageToolHistoryContents()...), build)
+		if err != nil || len(bodies) != 1 || bodies[0] != want[0] {
+			t.Fatalf("%s：错误 %v；请求体 %q，期望与客户端写成文字时相同 %s", channel, err, bodies, want[0])
+		}
+		if !slices.Equal(notes, []string{imageToolHistoryNote4}) {
+			t.Fatalf("%s：说明 = %q", channel, notes)
+		}
+	}
+	for _, model := range []string{"nb3-tools", "golden-text"} {
+		bodies, notes, err := runImageToolsGenerate(t, catalog, regenRequest(model, imageToolHistoryContents()...), false)
+		if err != nil || len(bodies) != 1 || len(notes) != 0 || strings.Contains(bodies[0], "Tool call") ||
+			!strings.Contains(bodies[0], `["save_memory",`) || !strings.Contains(bodies[0], `"sig-1"`) {
+			t.Fatalf("%s：错误 %v、说明 %q、请求体 %q，期望照旧原样发送函数调用（带思考签名）与结果", model, err, notes, bodies)
+		}
+	}
+}
