@@ -11,8 +11,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/cluster"
 )
 
-// 主控服务器页的节点接口（C3）：探测主机密钥、添加服务器、重试装机、节点列表与详情、重启节点进程、删除节点、显示直连管理地址与容量
-// 覆盖值。只在多服务器管理接口另外实现 ClusterFleet 时注册（见 clusterControl），集群模式关闭时与没有这些路由逐字节相同。
+// 主控服务器页的节点接口（C3）：探测主机密钥、添加服务器、重试装机、节点列表与详情、重启节点进程、删除节点、显示直连管理地址、容量
+// 覆盖值与把设置同步到全部节点（POST /api/cluster/settings/sync）。只在多服务器管理接口另外实现 ClusterFleet 时注册（见 clusterControl），集群模式关闭时与没有这些路由逐字节相同。
 // 带 root 或 sudo 密码的请求（添加、重试）由 readClusterSecretBody 读：正文读进一个一次分配好的缓冲，json.Unmarshal 之后立即清零，
 // 密码只进 cluster.SecretBytes（§0.9 第 1 项）；处理函数返回之前清掉请求里没有被拿走的密码。显示直连管理地址的回答带完整的节点管理
 // 令牌（D22，唯一的例外）：不缓存（Cache-Control: no-store 与 Pragma: no-cache），由应用写审计
@@ -174,6 +174,8 @@ type ClusterNodeRow struct {
 	Alerts           []ClusterAlert          `json:"alerts"`
 	AutoAssign       bool                    `json:"auto_assign"`
 	PortReports      int                     `json:"port_reports"`
+	// RestartRequired 为最近一次设置同步说节点要重启进程才生效、之后节点进程还没有重启过（页面据此提示逐台重启）
+	RestartRequired bool `json:"restart_required"`
 }
 
 // ClusterControllerRow 为服务器页“本机”一行（D42，只作参考：C3 不改主控自己的上限）：主控的机器指标与本机号池的账户、Worker 计数，
@@ -240,6 +242,29 @@ type ClusterNodeDetail struct {
 	AddedAt             time.Time                `json:"added_at"`
 	RestrictFrom        bool                     `json:"restrict_from"`
 	FingerprintVerified bool                     `json:"fingerprint_verified"`
+	// LastSync 为这台节点最近一次设置同步的结果（主控这次运行以来还没有同步过时为 null）
+	LastSync *ClusterSyncNode `json:"last_sync"`
+}
+
+// ClusterSyncNode 为一台节点的设置同步结果（D48）：OK 为同步成功（含不用改的）；RestartRequired 为节点回答要重启进程才生效（节点的
+// service_restart_required 或 management_restart_required）；Changed 为改了的设置的键名（只有键名，没有取值；没有改时为 []）；Error 与
+// Code 为失败的说明与错误码（cluster_node_unreachable 等；成功时为空）；Reason 为这次同步的起因（save、manual、capacity、connect、
+// boot、reconnect）；Time 为同步结束的时刻
+type ClusterSyncNode struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	OK              bool      `json:"ok"`
+	RestartRequired bool      `json:"restart_required"`
+	Changed         []string  `json:"changed"`
+	Error           string    `json:"error"`
+	Code            string    `json:"code"`
+	Reason          string    `json:"reason"`
+	Time            time.Time `json:"time"`
+}
+
+// ClusterSyncResult 为 POST /api/cluster/settings/sync 的回答：每台节点一项（装机中与删除中的节点不同步、不列出；没有节点时为 []）
+type ClusterSyncResult struct {
+	Nodes []ClusterSyncNode `json:"nodes"`
 }
 
 // clusterNodeRoutes 为节点接口（主控、多服务器管理接口实现了 ClusterFleet 时注册）
@@ -261,6 +286,7 @@ func clusterNodeRoutes(routes *http.ServeMux, fleet ClusterFleet) {
 	routes.HandleFunc("PUT /api/cluster/nodes/{id}/capacity", func(w http.ResponseWriter, r *http.Request) {
 		handleClusterSetCapacity(fleet, w, r)
 	})
+	routes.HandleFunc("POST /api/cluster/settings/sync", func(w http.ResponseWriter, r *http.Request) { handleClusterSyncSettings(fleet, w, r) })
 }
 
 // handleClusterProbe 探测节点的主机密钥（同步；只做密钥交换）
@@ -405,6 +431,35 @@ func handleClusterSetCapacity(fleet ClusterFleet, w http.ResponseWriter, r *http
 	writeJSON(w, http.StatusOK, normalizeClusterNodeRow(row))
 }
 
+// handleClusterSyncSettings 把主控的设置同步到全部节点（同步：每台至多 30 秒、各台并行，D27），回答每台节点的结果
+func handleClusterSyncSettings(fleet ClusterFleet, w http.ResponseWriter, r *http.Request) {
+	result, err := fleet.ClusterSyncSettings(r.Context(), clusterRequestMeta(r))
+	if err != nil {
+		writeAdminUpstreamError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, normalizeClusterSyncResult(result))
+}
+
+// normalizeClusterSyncResult 让同步结果里没有内容的列表写 []
+func normalizeClusterSyncResult(result ClusterSyncResult) ClusterSyncResult {
+	if result.Nodes == nil {
+		result.Nodes = []ClusterSyncNode{}
+	}
+	for index := range result.Nodes {
+		result.Nodes[index] = normalizeClusterSyncNode(result.Nodes[index])
+	}
+	return result
+}
+
+// normalizeClusterSyncNode 让一台节点的同步结果里改了的键名没有时写 []
+func normalizeClusterSyncNode(node ClusterSyncNode) ClusterSyncNode {
+	if node.Changed == nil {
+		node.Changed = []string{}
+	}
+	return node
+}
+
 // normalizeClusterNodes 让节点列表里没有内容的列表写 []（不为 null）
 func normalizeClusterNodes(nodes ClusterNodesDTO) ClusterNodesDTO {
 	if nodes.Nodes == nil {
@@ -432,6 +487,10 @@ func normalizeClusterNodeDetail(detail ClusterNodeDetail) ClusterNodeDetail {
 	detail.ClusterNodeRow = normalizeClusterNodeRow(detail.ClusterNodeRow)
 	if detail.Parity == nil {
 		detail.Parity = []string{}
+	}
+	if detail.LastSync != nil {
+		last := normalizeClusterSyncNode(*detail.LastSync)
+		detail.LastSync = &last
 	}
 	if detail.Provision.Steps == nil {
 		detail.Provision.Steps = []ClusterProvisionStep{}
@@ -504,4 +563,6 @@ type clusterFleetMethods interface {
 	// ClusterRevealAdmin 返回带完整节点管理令牌的直连地址（应用写审计）
 	ClusterRevealAdmin(ctx context.Context, id string, meta ClusterRequestMeta) (ClusterRevealResult, error)
 	ClusterSetCapacity(ctx context.Context, id string, override int, meta ClusterRequestMeta) (ClusterNodeRow, error)
+	// ClusterSyncSettings 把主控的设置同步到全部节点（同步进行，应用写审计 settings.sync）
+	ClusterSyncSettings(ctx context.Context, meta ClusterRequestMeta) (ClusterSyncResult, error)
 }

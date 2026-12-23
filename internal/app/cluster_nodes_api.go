@@ -25,7 +25,8 @@ import (
 )
 
 // 主控服务器页的节点接口（api.ClusterFleet 的节点部分，C3 提交 6）：探测主机密钥、添加服务器与重试装机（含主机密钥变了、主控密钥被
-// 拒绝时的重新授权，D63），节点列表与详情、重启节点进程（D27、D61）、删除节点（D26）、显示直连管理地址（D22）与容量覆盖值（D33）。
+// 拒绝时的重新授权，D63），节点列表与详情、重启节点进程（D27、D61）、删除节点（D26）、显示直连管理地址（D22）、容量覆盖值（D33）与
+// 手动同步设置（提交 7，见 cluster_sync.go）。
 //
 // 重启与删除是后台操作（接口回 202）：与装机、重试共用节点的操作锁（D27，同时只有一个；锁着时 409 cluster_node_busy），进度在节点行的
 // op 与 cluster 事件里。分发器命令经轮询协程连着的那条连接执行（没有时另建一条，用完关闭）。显示直连管理地址的回答带完整的节点管理
@@ -133,15 +134,20 @@ func clusterNodeExistsError(name string) error {
 	return &adminOperationError{status: http.StatusConflict, code: "cluster_node_exists", message: "这台服务器已经添加过（" + name + "）"}
 }
 
-// clusterNodeBusyError 返回 409 cluster_node_busy（节点上有别的长操作在跑，D27）
+// clusterNodeBusyError 返回 409 cluster_node_busy（节点上有别的长操作在跑，D27）：op 为占着操作锁的操作（fleetNode.busyOp；不知道时为
+// nil，说明写“进行别的操作”）
 func clusterNodeBusyError(name string, op *clusterNodeOp) error {
-	doing := "装机"
+	doing := "进行别的操作"
 	if op != nil {
 		switch op.name {
+		case clusterOpProvision:
+			doing = "装机"
 		case clusterOpRestart:
 			doing = "重启"
 		case clusterOpDelete:
 			doing = "删除"
+		case clusterOpSync:
+			doing = "同步设置"
 		}
 	}
 	return &adminOperationError{status: http.StatusConflict, code: "cluster_node_busy",
@@ -655,7 +661,7 @@ func (f *clusterFleet) addNode(parent context.Context, input *api.ClusterAddNode
 	node.secrets.Store(&secrets)
 	if !node.op.TryLock() {
 		undo()
-		return api.ClusterAddNodeResult{}, clusterNodeBusyError(plan.name, node.opState.Load())
+		return api.ClusterAddNodeResult{}, clusterNodeBusyError(plan.name, node.busyOp())
 	}
 	secret := takeSecret(&input.Password)
 	f.auditRequest(meta, "node.add", id, "", fleet.Entry{})
@@ -758,7 +764,7 @@ func (f *clusterFleet) retryProvision(ctx context.Context, id string, input *api
 	}
 	node := f.node(id)
 	if !node.op.TryLock() {
-		return clusterNodeBusyError(record.Name, node.opState.Load())
+		return clusterNodeBusyError(record.Name, node.busyOp())
 	}
 	locked := true
 	defer func() {
@@ -992,6 +998,15 @@ func (service clusterAdminService) ClusterSetCapacity(ctx context.Context, id st
 	return f.setCapacity(ctx, id, override, meta)
 }
 
+// ClusterSyncSettings 把主控的设置同步到全部节点（api.ClusterFleet；同步进行，见 cluster_sync.go 的 syncManual）
+func (service clusterAdminService) ClusterSyncSettings(ctx context.Context, meta api.ClusterRequestMeta) (api.ClusterSyncResult, error) {
+	f, err := service.fleet()
+	if err != nil {
+		return api.ClusterSyncResult{}, err
+	}
+	return f.syncManual(ctx, meta)
+}
+
 // 节点列表里由装机进度推出的告警（其余告警由轮询协程算，见 cluster_poll.go）
 const (
 	clusterAlertControllerWarning      = "controller_warning"
@@ -1053,6 +1068,9 @@ func (f *clusterFleet) nodeDetail(id string) (api.ClusterNodeDetail, error) {
 		Parity: []string{}, LoginUser: record.LoginUser, AddedAt: record.AddedAt, RestrictFrom: record.RestrictFrom,
 		FingerprintVerified: record.FingerprintVerified,
 	}
+	if node, ok := f.lookup(id); ok {
+		detail.LastSync = node.syncNodeDTO()
+	}
 	if progress != nil {
 		detail.Provision.Updated = progress.Updated
 		for _, step := range progress.Steps {
@@ -1099,6 +1117,7 @@ func (f *clusterFleet) nodeRow(id string, record cluster.NodeRecord, progress *f
 		ID: id, Name: record.Name, Host: record.Host, SSHPort: record.SSHPort, InstallDir: record.InstallDir, NodePort: record.NodePort,
 		KeyType: record.KeyType, Fingerprint: record.Fingerprint, CapacityOverride: record.CapacityOverride, AutoAssign: record.AutoAssign,
 		PortReports: snapshot.PortReports, LastError: snapshot.LastError, Alerts: []api.ClusterAlert{},
+		RestartRequired: snapshot.RestartRequired,
 	}
 	row.State = clusterRowState(record, snapshot.State, now)
 	if status := snapshot.Status; status != nil {
@@ -1246,7 +1265,7 @@ func (f *clusterFleet) lockNodeOp(id string) (*fleetNode, cluster.NodeRecord, er
 	}
 	node := f.node(id)
 	if !node.op.TryLock() {
-		return nil, cluster.NodeRecord{}, clusterNodeBusyError(record.Name, node.opState.Load())
+		return nil, cluster.NodeRecord{}, clusterNodeBusyError(record.Name, node.busyOp())
 	}
 	if hook := f.opLockHook; hook != nil {
 		hook(id)
@@ -1647,7 +1666,7 @@ func (f *clusterFleet) revealAdmin(id string, meta api.ClusterRequestMeta) (api.
 }
 
 // setCapacity 改节点的容量覆盖值（D33）：0 到 512（400 cluster_node_input），记进节点记录，审计 node.capacity，叫醒轮询协程重新算告警
-// （容量太小），发 cluster 事件，回答改过的节点行。下发给节点（缩放 Worker 上限）在提交 7
+// （容量太小），立即同步这台节点的设置（各号池的 Worker 上限按新的容量缩放，requestSync），发 cluster 事件，回答改过的节点行
 func (f *clusterFleet) setCapacity(parent context.Context, id string, override int, meta api.ClusterRequestMeta) (api.ClusterNodeRow, error) {
 	if override < 0 || override > cluster.MaxCapacityOverride {
 		return api.ClusterNodeRow{}, errClusterCapacityRange
@@ -1681,6 +1700,8 @@ func (f *clusterFleet) setCapacity(parent context.Context, id string, override i
 	if node, ok := f.lookup(id); ok {
 		node.wake()
 	}
+	// 新的容量立即同步到这台节点（各号池的 Worker 上限按它缩放，D33、D48）：装机中、没有连着的节点在 connect 或重新连上时同步
+	f.requestSync(id, clusterSyncReasonCapacity)
 	f.publishNodeEvent(id, "state")
 	record, _ = f.controller.nodeRecord(id)
 	return f.nodeRow(id, record, f.readProgress(id), f.currentSettings(), f.now()), nil

@@ -92,6 +92,11 @@ type pollTestEnv struct {
 	logs     []string
 	levels   []string
 	admin    []api.AdminEvent
+	// nice 为节点记下的浏览器 nice（node-settings 收到的，状态里回显；nil 为还没收到），niceSends 为收到的 node-settings；holdNice 为真时
+	// 只记下收到的、不改回显（节点没有应用）
+	nice      *int
+	niceSends []int
+	holdNice  bool
 }
 
 // newPollTestEnv 在气泡里建好主控的运行状态与一台节点（record），连接换成假的；节点管理已经“启动”（有 ctx，没有起本机采样），
@@ -285,6 +290,9 @@ func (conn *pollTestConn) RoundTrip(request *http.Request) (*http.Response, erro
 	if err != nil {
 		return nil, err
 	}
+	if request.URL.Path == clusterNodeSettingsPath {
+		return env.nodeSettings(request, data), nil
+	}
 	var body cluster.StatusRequest
 	if err := json.Unmarshal(data, &body); err != nil {
 		env.t.Errorf("状态查询的正文不对：%q", data)
@@ -303,6 +311,10 @@ func (conn *pollTestConn) RoundTrip(request *http.Request) (*http.Response, erro
 	payload := env.body
 	if payload == nil {
 		status := env.status
+		if env.nice != nil {
+			nice := *env.nice
+			status.BrowserNice = &nice
+		}
 		now := time.Now()
 		status.Time = now.Add(env.skew)
 		status.BootMS = now.Sub(env.boot).Milliseconds()
@@ -319,6 +331,28 @@ func (conn *pollTestConn) RoundTrip(request *http.Request) (*http.Response, erro
 		StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}},
 		Body: io.NopCloser(bytes.NewReader(payload)), Request: request,
 	}, nil
+}
+
+// nodeSettings 为假节点的 node-settings：令牌对、取值合规时记下并回显（之后的状态带它），回答 200
+func (env *pollTestEnv) nodeSettings(request *http.Request, data []byte) *http.Response {
+	var settings cluster.NodeSettings
+	code := http.StatusOK
+	if request.Method != http.MethodPost || request.Header.Get(api.ClusterTokenHeader) != env.token || json.Unmarshal(data, &settings) != nil ||
+		settings.Validate() != nil {
+		env.t.Errorf("node-settings 不对：%s %q", request.Method, data)
+		code = http.StatusBadRequest
+	}
+	env.mu.Lock()
+	if code == http.StatusOK {
+		nice := *settings.BrowserNice
+		if !env.holdNice {
+			env.nice = &nice
+		}
+		env.niceSends = append(env.niceSends, nice)
+	}
+	env.mu.Unlock()
+	return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{"applied":true}`)), Request: request}
 }
 
 func (conn *pollTestConn) Health() fleet.ConnHealth {

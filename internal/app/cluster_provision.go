@@ -1034,8 +1034,9 @@ func (run *provisionRun) stepReadAdminToken(ctx context.Context, sc *fleet.StepC
 	return nil
 }
 
-// stepConnect 为第 14 步（提交 6 的部分）：经连接池查询一次状态（主控 ID、协议版本，带节点令牌），要求节点 ID 相符、惰性且等认领、
-// 协议主版本为 1；时钟偏差超过 2 秒时警告（D46）；之后交给轮询协程（还没有时启动，在等重新授权时叫它重新连接）
+// stepConnect 为第 14 步：经连接池查询一次状态（主控 ID、协议版本，带节点令牌），要求节点 ID 相符、惰性且等认领、协议主版本为 1；时钟
+// 偏差超过 2 秒时警告（D46）；下发浏览器 nice（node-settings，D10）并同步一次设置（cluster_sync.go；装完之后的第一次同步，节点的 .env
+// 就是按主控的配置写的，正常时没有要改的），这两件失败只记为这一步的警告；之后交给轮询协程（还没有时启动，在等重新授权时叫它重新连接）
 func (run *provisionRun) stepConnect(ctx context.Context, sc *fleet.StepContext) error {
 	f := run.fleet
 	if _, err := run.nodeSecrets(); err != nil {
@@ -1055,7 +1056,7 @@ func (run *provisionRun) stepConnect(ctx context.Context, sc *fleet.StepContext)
 	}
 	switch {
 	case status.NodeID != run.id:
-		return &fleet.StepError{Category: fleet.CategoryNodeStatus, Text: "节点报的节点 ID 与登记的不同"}
+		return &fleet.StepError{Category: fleet.CategoryNodeStatus, Text: clusterNodeIDMismatchText}
 	case !cluster.ProtoCompatible(status.ClusterProto):
 		return &fleet.StepError{Category: fleet.CategoryNodeStatus, Text: "节点的协议主版本不同（节点 " + status.ClusterProto + "，主控 " +
 			cluster.ProtoVersion() + "）"}
@@ -1067,6 +1068,29 @@ func (run *provisionRun) stepConnect(ctx context.Context, sc *fleet.StepContext)
 	fmt.Fprintf(sc.Output, "节点已连上：惰性、等待认领，时钟偏差 %d ms\n", skew.Milliseconds())
 	if absDuration(skew) > clusterSkewWarn {
 		sc.Warn(fmt.Sprintf("节点时钟偏差 %d 秒", skewSeconds(skew)))
+	}
+	record, err := run.record()
+	if err != nil {
+		return err
+	}
+	transport := clusterFleetConn{conn: conn}
+	nice := f.currentSettings().nice
+	if err := f.deliverNice(ctx, run.node, record, transport, nice); err != nil {
+		sc.Warn(err.Error())
+	} else {
+		fmt.Fprintf(sc.Output, "已下发浏览器优先级：nice=%d\n", nice)
+	}
+	synced := f.syncOne(ctx, run.node, record, transport, clusterSyncReasonConnect, run)
+	switch {
+	case !synced.OK:
+		sc.Warn("设置同步失败：" + synced.Error)
+	case len(synced.Changed) > 0:
+		fmt.Fprintln(sc.Output, "已同步设置："+strings.Join(synced.Changed, "、"))
+	default:
+		fmt.Fprintln(sc.Output, "设置与主控一致，不用同步")
+	}
+	if synced.RestartRequired {
+		sc.Warn("同步的设置要重启节点进程才生效")
 	}
 	f.resumePolling(run.node)
 	return nil

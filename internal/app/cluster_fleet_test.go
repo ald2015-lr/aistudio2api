@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,10 @@ type fleetTestNode struct {
 	statuses atomic.Int64
 	// status 为假的节点内部接口回答之前改状态的函数（nil 为不改）
 	status atomic.Pointer[func(*cluster.NodeStatus)]
+	// nice 为 node-settings 记下的 nice 加 1（0 为还没收到）；config 为 /api/config 记下的设置（configMu 保护）
+	nice     atomic.Int64
+	configMu sync.Mutex
+	config   []byte
 }
 
 // writeFleetTestState 把 state 写进 dir/state.json（dir 不存在时建成 0700）
@@ -71,7 +76,7 @@ func fleetTestState(t *testing.T, dir string) cluster.ControllerState {
 
 // seedFleetNode 在 dir（runtime/cluster）里登记一台装好了的节点：主控身份（state.json）、主控密钥、节点秘密（令牌运行时生成）、
 // known_hosts 钉住 sshtest 的主机密钥、节点记录（root 装机脚本已跑完）；sshtest 的 aistudio 用户只认主控密钥，转发只放行假的节点内部
-// 接口（回答“惰性、等认领”、号池为空的状态；测试可以设 status 在每次回答之前改状态）
+// 接口（回答“惰性、等认领”、号池为空的状态；测试可以设 status 在每次回答之前改状态）与设置同步要用的 /api/config、node-settings
 func seedFleetNode(t *testing.T, dir string) *fleetTestNode {
 	t.Helper()
 	state := fleetTestState(t, dir)
@@ -86,6 +91,33 @@ func seedFleetNode(t *testing.T, dir string) *fleetTestNode {
 	node := &fleetTestNode{}
 	started := time.Now()
 	statusServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 设置同步（提交 7）：/api/config 认任何非空的管理令牌，GET 回答记下的对象（开始为 {}），PUT 记下正文；node-settings 记下 nice，
+		// 之后的状态回显它
+		switch {
+		case r.URL.Path == clusterConfigPath && r.Header.Get("X-Admin-Token") != "":
+			node.configMu.Lock()
+			defer node.configMu.Unlock()
+			if r.Method == http.MethodPut {
+				if data, err := io.ReadAll(r.Body); err == nil {
+					node.config = data
+				}
+			}
+			if node.config == nil {
+				node.config = []byte("{}")
+			}
+			_, _ = w.Write(node.config)
+			return
+		case r.Method == http.MethodPost && r.URL.Path == clusterNodeSettingsPath && r.Header.Get(api.ClusterTokenHeader) == token:
+			var settings cluster.NodeSettings
+			if json.NewDecoder(r.Body).Decode(&settings) != nil || settings.Validate() != nil {
+				http.Error(w, "bad request", http.StatusBadRequest)
+				return
+			}
+			nice := int64(*settings.BrowserNice) + 1
+			node.nice.Store(nice)
+			_, _ = w.Write([]byte(`{"applied":true}`))
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != clusterStatusPath || r.Header.Get(api.ClusterTokenHeader) != token {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -96,6 +128,10 @@ func seedFleetNode(t *testing.T, dir string) *fleetTestNode {
 			NodeID: fleetTestNodeID, ClusterProto: cluster.ProtoVersion(), State: cluster.NodeStateInert,
 			InertReason: cluster.InertUnclaimed, Service: "stopped", Time: time.Now(), BootMS: time.Since(started).Milliseconds(),
 			Host: &cluster.HostStats{CPUs: 8, MemTotalMB: 32 << 10}, ListenLoopback: &loopback, Accounts: &cluster.AccountCounts{},
+		}
+		if stored := node.nice.Load(); stored > 0 {
+			nice := int(stored - 1)
+			status.BrowserNice = &nice
 		}
 		if mutate := node.status.Load(); mutate != nil {
 			(*mutate)(&status)
@@ -457,8 +493,8 @@ func TestFleetMarksInterruptedAtStart(t *testing.T) {
 			t.Fatalf("%s 的轮询协程应为 %v：协程 %v、连接 %d 次", id, want, hasPoller, dials)
 		}
 	}
-	if running := f.running.Load(); running != int64(len(polled))+1 {
-		t.Fatalf("应只有本机采样与 %d 个轮询协程：%d 个", len(polled), running)
+	if running := f.running.Load(); running != int64(len(polled))+2 {
+		t.Fatalf("应只有本机采样、设置同步与 %d 个轮询协程：%d 个", len(polled), running)
 	}
 	warning := "集群：节点 n6 的秘密文件读不出来，不查询它的状态"
 	if summary := env.controller.summary(); !slices.Contains(summary.Warnings, warning) {
@@ -669,7 +705,7 @@ func TestControllerRestartReconnects(t *testing.T) {
 	restarted.close()
 }
 
-// TestFleetSettingsFromEnv 节点管理的容量与 nice 参数按 .env 读（config.Load 加命令行覆盖，与保存设置时同一个来源），不按 startup 收到
+// TestFleetSettingsFromEnv 节点管理的容量与 nice 参数按 .env 读（config.Load，与保存设置时同一个来源），不按 startup 收到
 // 的生成服务配置：单机运行时 .env 里另写上 CLUSTER_BROWSER_MEM_GB=8、CLUSTER_BROWSER_NICE=12（当前实例的配置里没有，管理页保存设置时
 // 保留原行）再热开启主控模式，节点管理用的是 .env 的值，不是默认的 0.9 GB 与 5
 func TestFleetSettingsFromEnv(t *testing.T) {

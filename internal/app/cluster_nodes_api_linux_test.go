@@ -41,11 +41,12 @@ func expectKeys(t *testing.T, name string, value any, want ...string) {
 // nodeRowKeys 为节点行的键
 var nodeRowKeys = []string{"id", "name", "host", "ssh_port", "state", "install_dir", "node_port", "key_type", "fingerprint", "version",
 	"host_stats", "accounts", "workers", "capacity", "capacity_override", "rtt_ms", "clock_skew_ms", "browser_nice", "last_error",
-	"provision", "op", "alerts", "auto_assign", "port_reports"}
+	"provision", "op", "alerts", "auto_assign", "port_reports", "restart_required"}
 
 // TestNodesListShape 节点列表与详情的形状（规格测试 22）：装好一台节点之后 GET /api/cluster/nodes 的键（controller、nodes、alerts、
-// public_key、fingerprint；本机一行、节点一行、装机概况各自的键），列表没有内容时为 []；节点就绪、版本没有不同、容量与机器指标来自状态，
-// 环境比对的警告成为 env_parity 告警（也在总的告警里，带节点 ID）；公钥行与 .pub 相同。详情另有 16 步的装机进度、预检信息与环境比对。
+// public_key、fingerprint；本机一行、节点一行（提交 7 加 restart_required）、装机概况各自的键），列表没有内容时为 []；节点就绪、版本没有不同、容量与机器指标来自状态，
+// 环境比对的警告成为 env_parity 告警（也在总的告警里，带节点 ID）；公钥行与 .pub 相同。详情另有 16 步的装机进度、预检信息、环境比对与
+// 最近一次设置同步（last_sync，装机的 connect 一步同步过）。
 // 回答、state.json、cluster 事件与运行日志里都没有节点令牌、API Key、管理令牌与 root 密码
 func TestNodesListShape(t *testing.T) {
 	env := newProvisionEnv(t, provisionEnvOptions{})
@@ -104,7 +105,8 @@ func TestNodesListShape(t *testing.T) {
 		t.Fatalf("节点详情：%d %s", detail.Code, detail.Body.String())
 	}
 	expectKeys(t, "节点详情", raw, append(slices.Clone(nodeRowKeys), "preflight", "parity", "login_user", "added_at", "restrict_from",
-		"fingerprint_verified")...)
+		"fingerprint_verified", "last_sync")...)
+	expectKeys(t, "最近一次同步", raw["last_sync"], "id", "name", "ok", "restart_required", "changed", "error", "code", "reason", "time")
 	expectKeys(t, "详情的装机进度", raw["provision"], "state", "step", "failed_step", "need_root", "steps", "updated")
 	expectKeys(t, "预检信息", raw["preflight"], "arch", "os", "glibc", "cpus", "mem_total_mb", "authorized_keys", "controller_ip")
 	var parsed api.ClusterNodeDetail
@@ -323,12 +325,16 @@ func TestDeleteAfterPartialRootSetup(t *testing.T) {
 	}
 }
 
-// TestReadAdminTokenValidated read-admin-token 读到的管理令牌按 D53 校验（规格测试 27a）：分发器输出 31 位十六进制、或一行带 | 的内容时，
-// 第 13 步失败（dispatcher，节点的管理令牌格式不对），节点秘密里没有管理令牌、显示直连管理地址 409；输出改对之后不带密码重试从这一步
-// 续跑、装好，令牌存进节点秘密
+// TestReadAdminTokenValidated read-admin-token 读到的管理令牌按 D53 校验（规格测试 27a）：分发器输出 31 位十六进制、一行带 | 的内容（33
+// 个字符：这两种是奇数长度，偶数长度的检查就拦下了），或偶数长度而只有正则（32 到 128 位十六进制）拦得下的 30 位（太短）、130 位
+// （太长）、32 位的 g（不是十六进制）与 2 位时，第 13 步失败（dispatcher，节点的管理令牌格式不对），节点秘密里没有管理令牌、显示直连
+// 管理地址 409；输出改对之后不带密码重试从这一步续跑、装好，令牌存进节点秘密
 func TestReadAdminTokenValidated(t *testing.T) {
 	env := newProvisionEnv(t, provisionEnvOptions{})
-	for index, output := range []string{strings.Repeat("a", 31), strings.Repeat("b", 16) + "|" + strings.Repeat("c", 16)} {
+	for index, output := range []string{
+		strings.Repeat("a", 31), strings.Repeat("b", 16) + "|" + strings.Repeat("c", 16), // 奇数长度
+		strings.Repeat("a", 30), strings.Repeat("a", 130), strings.Repeat("g", 32), "aa", // 偶数长度，只有正则拦得下
+	} {
 		env.adminTokenOutput.Store(&output)
 		var id string
 		if index == 0 {
@@ -341,12 +347,13 @@ func TestReadAdminTokenValidated(t *testing.T) {
 			}
 		}
 		failed := env.waitFailed(id, fleet.StepReadAdminToken, fleet.CategoryDispatcher)
-		if failed.Error != "节点的管理令牌格式不对" || strings.Contains(strings.Join(failed.Output, "\n"), output) {
-			t.Fatalf("第 13 步：%+v", failed)
+		// 2 位的输出太短，别的输出里本来就可能有，不查它进没进输出
+		if failed.Error != "节点的管理令牌格式不对" || len(output) > 2 && strings.Contains(strings.Join(failed.Output, "\n"), output) {
+			t.Fatalf("第 13 步（%d 个字符）：%+v", len(output), failed)
 		}
 		var secrets cluster.NodeSecrets
 		if exists, err := cluster.ReadJSON(env.f.secretsPath(id), &secrets); err != nil || !exists || secrets.AdminToken() != "" {
-			t.Fatalf("格式不对的管理令牌不应存进节点秘密（%v）", err)
+			t.Fatalf("格式不对的管理令牌（%d 个字符）不应存进节点秘密（%v）", len(output), err)
 		}
 		expectError(t, "还没有管理令牌", env.request(http.MethodPost, "/api/cluster/nodes/"+id+"/reveal-admin", nil, nil),
 			http.StatusConflict, "cluster_node_not_ready")

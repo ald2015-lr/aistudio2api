@@ -45,6 +45,8 @@ type nodeTestOptions struct {
 	authOverride string
 	// before 在写好 .env、账户与 node.json 之后、启动判定之前调用（dir 为 runtime/cluster，相对工作目录；cacheDir 为模型目录缓存）
 	before func(t *testing.T, dir, cacheDir string)
+	// envFile 不为 nil 时原样写成 .env（主控装机写的节点 .env），不按上面几项生成
+	envFile []byte
 }
 
 // nodeTestEnv 为节点测试的运行环境
@@ -94,7 +96,11 @@ func newNodeTestEnv(t *testing.T, options nodeTestOptions) *nodeTestEnv {
 	if options.pool != nil {
 		cfg.ProxyPool = *options.pool
 	}
-	if err := cfg.Save(".env"); err != nil {
+	if options.envFile != nil {
+		if err := os.WriteFile(".env", options.envFile, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := cfg.Save(".env"); err != nil {
 		t.Fatal(err)
 	}
 	loaded, err := config.Load(".env")

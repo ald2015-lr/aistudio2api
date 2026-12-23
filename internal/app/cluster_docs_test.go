@@ -44,7 +44,8 @@ func assertClusterLogPathless(t *testing.T, line string, roots ...string) {
 // 真实的场景；几种失败的收尾在测试里造不出来，按源文件里的格式串填值对照，见 c1SourceLine）；C3 节点的 L50（node-settings 改了 nice）、
 // L51（调整浏览器优先级失败）与 L54（节点模式的登录提示，替代带令牌的登录地址）；C3 主控的节点管理与状态查询的 L34（装机的一步失败，
 // 含启动时把停下的装机标为中断）、L36～L42、L52、L55；装机的 L32（生成主控密钥）、L33（开始装机）、L35（装机完成）、
-// L48（审计日志写入失败）与 L53（重新确认了主机密钥）；节点接口的 L45（删除节点，四种清理的情形）、L46（强制删除）与 L47（重启节点进程）。
+// L48（审计日志写入失败）与 L53（重新确认了主机密钥）；节点接口的 L45（删除节点，四种清理的情形）、L46（强制删除）与 L47（重启节点进程）；
+// 设置同步的 L43（一次同步结束）与 L44（一台节点同步失败）。
 //
 // 最后对照“## 多服务器”一节的模板行：这一节的每一行都要是这里对照过的模板（文案函数的与 clusterDocCapturedPrefixes 列的 C1 日志），
 // 行数与这些模板去重之后的个数相同：文档多出一行没有对照的模板、或留着已经不写的日志的模板时失败（handoff §4 第 6 项）
@@ -101,6 +102,11 @@ func TestClusterLogLinesDocumented(t *testing.T) {
 		}},
 		{"集群：强制删除了连不上的节点", []string{clusterLogNodeForceDeleted("n1", "n-0a1b2c3d")}},
 		{"集群：已重启节点进程", []string{clusterLogNodeRestarted("n1"), clusterLogNodeRestarted("香港-1")}},
+		{"集群：设置已同步到节点", []string{clusterLogSettingsSynced(1, 1, 0), clusterLogSettingsSynced(12, 0, 3)}},
+		{"集群：节点 <名称> 设置同步失败", []string{
+			clusterLogNodeSyncFailed("n2", "现在连不上"), clusterLogNodeSyncFailed("香港-1", "改节点的设置失败：节点回答 HTTP 400（invalid_config）"),
+			clusterLogNodeSyncFailed("n1", clusterSyncNoAdminTokenText),
+		}},
 		{"集群：节点 <名称> 疑似失联", []string{
 			clusterLogNodeSuspect("n1", clusterSuspectKeepalive), clusterLogNodeSuspect("n1", clusterSuspectStatus),
 			clusterLogNodeSuspect("香港-1", clusterSuspectClosed),

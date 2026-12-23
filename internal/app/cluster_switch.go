@@ -19,7 +19,8 @@ import (
 // applyClusterConfig，按 .env 里的 CLUSTER_MODE 切换：
 //   - 单机 → 主控：开启主控模式（enableController，与以主控启动相同地打开 state.json 与归属表、收编或补登记，接上入口守卫与登记协程）；
 //   - 主控 → 单机：关闭主控模式（disableController：去掉入口守卫，登记协程最后写一次，state.json 记下关闭的时刻）；有属于节点的账户时不关；
-//   - 主控 → 主控：唤醒登记协程（端口段、固定分配改了时 ports.json 跟着改）；
+//   - 主控 → 主控：唤醒登记协程（端口段、固定分配改了时 ports.json 跟着改），节点管理换上新的设置并在 2 秒后同步到各节点（提交 7，
+//     settingsChanged；.env 里的模式写错了、改成 node、或因节点持有账户不能关闭而主控照常运行时同样）；
 //   - 改成 node：不切换（节点只能由主控装机写入），每个进程按当前模式只提示一次；
 //   - 节点：不切换（节点的模式在进程里不变），.env 里改成别的值（不是 node、也不是启动时的值）时每个进程按取值只提示一次（L11）；
 //   - 单机 → 单机：除了读一次 .env 什么也不做（集群模式关闭时与加入多服务器之前逐字节相同）。
@@ -78,11 +79,15 @@ func (manager *runtimeManager) applyClusterConfigLocked() {
 	if err != nil {
 		return
 	}
+	snapshot := manager.cluster.snapshot()
 	if slices.ContainsFunc(saved.Invalid, func(item config.InvalidValue) bool { return item.Key == "CLUSTER_MODE" }) {
+		// 模式写错了不切换；主控因 state.json 照常运行时保存的设置照样同步到节点（模式本身不动）
+		if snapshot.mode == clusterController {
+			snapshot.controller.settingsChanged(saved)
+		}
 		return
 	}
 	want := saved.Cluster.EffectiveMode()
-	snapshot := manager.cluster.snapshot()
 	switch {
 	case snapshot.mode == clusterNode:
 		// 节点的模式不随 .env 改变：改成别的值时每个进程按取值提示一次（L11；启动时的值不算修改，见 clusterStartup.nodeModeAtStart）
@@ -91,18 +96,25 @@ func (manager *runtimeManager) applyClusterConfigLocked() {
 		}
 	case want == config.ClusterModeNode:
 		manager.cluster.noteNodeRequest(manager.requests, snapshot.mode)
+		if snapshot.mode == clusterController {
+			// 不切换：主控照常运行，保存的设置照样同步到节点
+			snapshot.controller.settingsChanged(saved)
+		}
 	case snapshot.mode == clusterOff && want == config.ClusterModeController:
 		manager.effectiveOverrides().Apply(&saved)
 		manager.enableController(saved)
 	case snapshot.mode == clusterController && want == config.ClusterModeOff:
 		if snapshot.controller.nodesHoldAccounts() {
 			manager.requests.logDurable("service", "WARN", clusterLogNodesHoldAccounts())
+			snapshot.controller.settingsChanged(saved)
 			return
 		}
 		manager.disableController(snapshot.controller)
 	case snapshot.mode == clusterController:
-		// 主控保存设置：端口段、固定分配改了时登记协程照抄进 ports.json
+		// 主控保存设置：端口段、固定分配改了时登记协程照抄进 ports.json；节点管理换上新的设置（四个容量与 nice 的键热生效），2 秒后同步到
+		// 各节点（settingsChanged：只记下与安排，不做 I/O）
 		manager.cluster.kickController()
+		snapshot.controller.settingsChanged(saved)
 	}
 }
 

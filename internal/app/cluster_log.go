@@ -334,3 +334,15 @@ func clusterLogNodeForceDeleted(name, id string) string {
 func clusterLogNodeRestarted(name string) string {
 	return "集群：已重启节点进程 | 节点=" + name
 }
+
+// clusterLogSettingsSynced 为 L43：一次设置同步（管理页保存之后、容量变了、节点重启或重新连上、手动同步）结束：ok 为同步成功的节点数（含
+// 不用改的），failed 为失败的，restart 为成功而要重启节点进程才生效的。改了至少一台、失败了至少一台或手动同步时才写（只读、没有要改的
+// 不写）；不写键名与取值
+func clusterLogSettingsSynced(ok, failed, restart int) string {
+	return fmt.Sprintf("集群：设置已同步到节点 | 成功=%d | 失败=%d | 需要重启=%d", ok, failed, restart)
+}
+
+// clusterLogNodeSyncFailed 为 L44：一台节点的设置同步失败（reason 由主控写，不带节点回答的原文、取值、地址与令牌）
+func clusterLogNodeSyncFailed(name, reason string) string {
+	return "集群：节点 " + name + " 设置同步失败 | 原因=" + reason
+}

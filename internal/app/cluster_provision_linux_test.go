@@ -47,8 +47,9 @@ import (
 //   - aistudio 用户的公钥会话一律交给真的分发器（ctlscript/cluster-ctl.sh 的副本，同目录一份临时的 cluster-ctl.conf：安装目录在临时
 //     目录里，NODE_USER 为当前用户，TEST_PATH_PREFIX 指向 check-deps 用的桩）；aistudio 认的公钥在 verify-key 之前按假根里 root 装机
 //     脚本写好的 authorized_keys 换上（与真实的 sshd 一样只认装上的那一行）；
-//   - 转发只放行 127.0.0.1 上的假节点 HTTP 服务（/health、/internal/cluster/v1/status、/api/config、/api/proxy/test；状态查询按
-//     分发器写好的 node.json 核对节点令牌与主控 ID）；
+//   - 转发只放行 127.0.0.1 上的假节点 HTTP 服务（/health、/internal/cluster/v1/status、node-settings、/api/config、/api/proxy/test；
+//     状态查询与 node-settings 按分发器写好的 node.json 核对节点令牌，状态查询另核对主控 ID；/api/config 没有 PUT 过时按分发器写好的
+//     节点 .env 现算，见 serveConfig）；
 //   - 程序包的程序是 /bin/sleep 的副本、不压缩；包里的 start.sh 为桩：start 时以后台的 ./aistudio2api 300（就是 sleep）当节点
 //     程序、写 pid 文件与 .admin-token，测试结束时杀掉（provisionEnv.killNode）。
 //
@@ -253,6 +254,14 @@ type provisionEnv struct {
 	adminTokenOutput atomic.Pointer[string]
 	// failures 为下一次要失败的分发器命令（命令的第一个词 → 写进 stderr 的一行；failVerb 设置，用一次）
 	failures sync.Map
+	// acceptedAdmin 不为 nil 时假节点服务只认这个管理令牌（换了节点的管理令牌；nil 为 adminToken）
+	acceptedAdmin atomic.Pointer[string]
+	// nodeConfig 为假节点服务的 /api/config（nil 时 GET 按分发器写好的节点 .env 现算，像真的节点一样；PUT 记下正文，之后 GET 回答它）；
+	// configPuts 为收到的 PUT 正文；nice 为 node-settings 记下的 nice 加 1（0 为还没收到，状态里回显），niceSends 为收到的 node-settings
+	nodeConfig []byte
+	configPuts [][]byte
+	nice       atomic.Int64
+	niceSends  []int
 }
 
 // provisionPathPattern 为脚本路径允许的字符（与 fleet 的规则相同：临时目录的路径要能渲染进脚本）
@@ -471,15 +480,22 @@ func (env *provisionEnv) startNodeHTTP() {
 				return
 			}
 			loopback := true
-			_ = json.NewEncoder(w).Encode(cluster.NodeStatus{
+			status := cluster.NodeStatus{
 				NodeID: identity.NodeID, ClusterProto: cluster.ProtoVersion(), State: cluster.NodeStateInert,
 				InertReason: cluster.InertUnclaimed, Service: "stopped", Time: time.Now(), BootMS: time.Since(*env.boot.Load()).Milliseconds(),
 				Host: &cluster.HostStats{CPUs: 8, MemTotalMB: 32 << 10}, ListenLoopback: &loopback, Accounts: &cluster.AccountCounts{},
-			})
-		case r.Header.Get("X-Admin-Token") != env.adminToken:
+			}
+			if stored := env.nice.Load(); stored > 0 {
+				nice := int(stored - 1)
+				status.BrowserNice = &nice
+			}
+			_ = json.NewEncoder(w).Encode(status)
+		case r.Method == http.MethodPost && r.URL.Path == clusterNodeSettingsPath:
+			env.nodeSettings(w, r)
+		case r.Header.Get("X-Admin-Token") != env.acceptedAdminToken():
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 		case r.URL.Path == "/api/config":
-			_, _ = w.Write([]byte("{}"))
+			env.serveConfig(w, r)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/proxy/test":
 			var input api.ProxyTestInput
 			_ = json.NewDecoder(r.Body).Decode(&input)
@@ -499,6 +515,61 @@ func (env *provisionEnv) startNodeHTTP() {
 		env.t.Fatal(err)
 	}
 	env.nodePort, _ = strconv.Atoi(port)
+}
+
+// acceptedAdminToken 返回假节点服务此刻认的管理令牌
+func (env *provisionEnv) acceptedAdminToken() string {
+	if accepted := env.acceptedAdmin.Load(); accepted != nil {
+		return *accepted
+	}
+	return env.adminToken
+}
+
+// nodeSettings 为假节点的 node-settings（D10）：节点令牌对、取值合规时记下 nice（之后的状态回显它），回答 200
+func (env *provisionEnv) nodeSettings(w http.ResponseWriter, r *http.Request) {
+	identity, ok := env.nodeIdentity()
+	var settings cluster.NodeSettings
+	if !ok || r.Header.Get(api.ClusterTokenHeader) != identity.NodeToken || json.NewDecoder(r.Body).Decode(&settings) != nil ||
+		settings.Validate() != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	env.nice.Store(int64(*settings.BrowserNice) + 1)
+	env.mu.Lock()
+	env.niceSends = append(env.niceSends, *settings.BrowserNice)
+	env.mu.Unlock()
+	_, _ = w.Write([]byte(`{"applied":true}`))
+}
+
+// serveConfig 为假节点的 /api/config（管理令牌已核对）：GET 回答记下的设置，还没有 PUT 过时与真的节点一样按节点的 .env（分发器
+// write-env 写的）现算；PUT 记下正文并原样回答（两个要重启的标志都为假）
+func (env *provisionEnv) serveConfig(w http.ResponseWriter, r *http.Request) {
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	if r.Method == http.MethodPut {
+		data, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		env.nodeConfig = data
+		env.configPuts = append(env.configPuts, data)
+	}
+	if env.nodeConfig == nil {
+		cfg, err := config.Load(filepath.Join(env.install, ".env"))
+		if err != nil {
+			http.Error(w, "config", http.StatusInternalServerError)
+			return
+		}
+		data, err := json.Marshal(runtimeConfigDTO(cfg))
+		if err != nil {
+			http.Error(w, "config", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(data)
+		return
+	}
+	_, _ = w.Write(env.nodeConfig)
 }
 
 // startSSH 起 sshtest：密码用户（root 或 ops）与 aistudio（公钥会话交给分发器的副本）
@@ -922,8 +993,20 @@ func TestProvisionHappyPath(t *testing.T) {
 	// run.secret 的指针不算）
 	var secretAtBundle atomic.Int32
 	var original atomic.Pointer[cluster.SecretBytes]
+	// connect 一步（提交 7）之后、装机结束之前（记录还是装机中，轮询协程不下发 nice、不自动同步）：nice 与第一次同步都已经在 connect 里做完
+	var connectDone atomic.Pointer[string]
 	env.setHook(func(_ context.Context, run *provisionRun, step string) {
 		switch step {
+		case fleet.StepProxyCheck:
+			env.mu.Lock()
+			sends := slices.Clone(env.niceSends)
+			env.mu.Unlock()
+			last := run.node.syncNodeDTO()
+			text := fmt.Sprintf("nice %v, 同步 %+v", sends, last)
+			if slices.Equal(sends, []int{5}) && last != nil && last.Reason == clusterSyncReasonConnect && last.OK {
+				text = "ok"
+			}
+			connectDone.Store(&text)
 		case fleet.StepVerifyKey:
 			if saved := *run.secret; !saved.Empty() {
 				original.Store(&saved)
@@ -1059,6 +1142,41 @@ func TestProvisionHappyPath(t *testing.T) {
 	waitFleetState(t, env.f, id, cluster.NodeStateReady)
 	if env.server.Counters.PtyReq.Load() != 0 || env.server.Counters.PasswordLineExecuted.Load() != 0 {
 		t.Fatal("root 会话不应要 PTY、密码行不应交给 bash")
+	}
+
+	// 提交 7：connect 一步下发浏览器 nice（默认 5）并同步一次设置。节点的 .env 就是按主控的配置写的（假节点的 /api/config 按它现算，
+	// 与真的节点相同）：没有要改的，不 PUT；之后状态里回显 5，不再下发。轮询协程连上之后再同步一次（重新连上，D48）：容量按状态里的
+	// 机器指标（假节点报 8 核）算，与预检读到的核数（测试机的 nproc）相同时同样不 PUT，不同时只改各号池的上限
+	if done := connectDone.Load(); done == nil || *done != "ok" {
+		t.Fatalf("connect 一步之后应已下发 nice 5、同步过一次：%v", done)
+	}
+	connect := progress.Steps[provisionStepIndex(fleet.StepConnect)]
+	output := strings.Join(connect.Output, "\n")
+	if !strings.Contains(output, "已下发浏览器优先级：nice=5") || !strings.Contains(output, "设置与主控一致，不用同步") ||
+		len(connect.Warnings) != 0 {
+		t.Fatalf("connect 一步：%q %q", connect.Output, connect.Warnings)
+	}
+	fleetNode := lookupNode(t, env.f, id)
+	if !waitUntil(10*time.Second, func() bool {
+		last := fleetNode.syncNodeDTO()
+		return last != nil && last.Reason == clusterSyncReasonReconnect
+	}) {
+		t.Fatalf("轮询协程连上之后应同步一次：%+v", fleetNode.syncNodeDTO())
+	}
+	env.mu.Lock()
+	niceSends, puts := slices.Clone(env.niceSends), len(env.configPuts)
+	env.mu.Unlock()
+	last := fleetNode.syncNodeDTO()
+	switch {
+	case !slices.Equal(niceSends, []int{5}):
+		t.Fatalf("nice 应只下发一次 5：%v", niceSends)
+	case !last.OK || last.RestartRequired:
+		t.Fatalf("重新连上之后的同步：%+v", last)
+	case record.CPUs == 8 && (puts != 0 || len(last.Changed) != 0):
+		t.Fatalf("核数相同时不应 PUT：%d 次，%q", puts, last.Changed)
+	case record.CPUs != 8 && (puts != 1 || len(last.Changed) == 0 ||
+		slices.ContainsFunc(last.Changed, func(key string) bool { return !slices.Contains(syncCapacityKeys, key) })):
+		t.Fatalf("核数不同时只应改各号池的上限：%d 次，%q", puts, last.Changed)
 	}
 }
 

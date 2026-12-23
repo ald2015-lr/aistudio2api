@@ -50,6 +50,8 @@ const (
 	clusterOpProvision = "provision"
 	clusterOpRestart   = "restart"
 	clusterOpDelete    = "delete"
+	// clusterOpSync 只用于 409 cluster_node_busy 的说明：设置同步重新读管理令牌时拿着节点的操作锁，不记进 opState（busyOp）
+	clusterOpSync = "sync"
 
 	clusterOpRunning = "running"
 	clusterOpDone    = "done"
@@ -59,10 +61,13 @@ const (
 // clusterFleetStarts 为进程里启动过的节点管理数（只给测试读：集群模式关闭时为 0，每次以主控启动或热开启加 1）
 var clusterFleetStarts atomic.Int64
 
-// clusterFleetSettings 为节点管理用的主控设置：容量公式的参数与主控的 Worker 上限（算节点容量与“容量太小”），下发给节点的浏览器 nice
+// clusterFleetSettings 为节点管理用的主控设置：容量公式的参数与主控的 Worker 上限（算节点容量、“容量太小”与缩放的基数），下发给节点的
+// 浏览器 nice，与读到这些时的 config.Load(.env)（saved：不含命令行覆盖；读不出 .env 时为 nil；没有接上管理器时为设置同步的来源，见
+// syncConfig）。启动时按 .env 读，之后每次保存设置换成新的（settingsChanged，见 cluster_sync.go）
 type clusterFleetSettings struct {
 	capacity clusterCapacityParams
 	nice     int
+	saved    *config.Config
 }
 
 // clusterFleet 为主控的节点管理（见本文件开头）
@@ -88,6 +93,12 @@ type clusterFleet struct {
 
 	// settings 为主控设置（启动时按 .env 读，之后由保存设置更新）
 	settings atomic.Pointer[clusterFleetSettings]
+	// syncKick 让同步协程在防抖之后同步全部节点（保存设置，容量 1）；syncNow 让它立即处理 syncPending 里要求同步的节点（节点 ID → 起因，
+	// syncMu 保护）。见 cluster_sync.go
+	syncKick    chan struct{}
+	syncNow     chan struct{}
+	syncMu      sync.Mutex
+	syncPending map[string]string
 
 	// mu 为叶子锁：只保护 nodes 与各节点的轮询句柄，不跨 I/O、不在持有时拿别的锁
 	mu    sync.Mutex
@@ -137,6 +148,10 @@ type clusterFleet struct {
 	retryHook func(input *api.ClusterRetryInput)
 	// opLockHook 在重启与删除拿到节点的操作锁之后、重新读记录之前调用（模拟读记录与拿锁之间装机改了记录并放锁）
 	opLockHook func(id string)
+	// syncDebounce 为保存设置之后等多久同步（0 为 clusterSyncDebounce；不在气泡里的测试改短）
+	syncDebounce time.Duration
+	// syncReloadHook 在手动同步按 .env 重新读了主控设置、换上之前调用（这时持有 clusterSwitchMu：测试在读与换之间插一次保存）
+	syncReloadHook func()
 }
 
 // fleetNode 为一台登记的节点在主控内存里的运行状态（记录本身在 state.json，见 clusterControllerRuntime.nodeRecord）
@@ -163,6 +178,26 @@ type fleetNode struct {
 
 	// poller 为这台节点在跑的轮询协程（没有时为 nil；由 clusterFleet.mu 保护）
 	poller *clusterPollHandle
+
+	// transport 为轮询协程此刻连着的 API 连接（设置同步与 nice 用；没有连着时为 nil）；lastSync 为最近一次设置同步的结果；syncMu 让同一台
+	// 节点同时只有一次同步；syncRefreshing 为设置同步正拿着 op 重新读管理令牌（opState 不变，op 被占着时的 409 说“正在同步设置”，见
+	// cluster_sync.go）
+	transport      atomic.Pointer[clusterTransport]
+	lastSync       atomic.Pointer[api.ClusterSyncNode]
+	syncMu         sync.Mutex
+	syncRefreshing atomic.Bool
+}
+
+// busyOp 返回节点的操作锁被占着时占着它的操作（409 cluster_node_busy 的说明用）：设置同步在重新读管理令牌时为同步设置，否则为在跑的
+// 装机、重启或删除；都不是（操作刚结束、还没放锁）时为 nil
+func (node *fleetNode) busyOp() *clusterNodeOp {
+	if node.syncRefreshing.Load() {
+		return &clusterNodeOp{name: clusterOpSync, state: clusterOpRunning}
+	}
+	if op := node.opState.Load(); op != nil && op.state == clusterOpRunning {
+		return op
+	}
+	return nil
 }
 
 // clusterPollHandle 为一个轮询协程的句柄：cancel 停止它，done 在协程退出（清掉自己的句柄）之后关闭
@@ -199,6 +234,7 @@ func newClusterFleet(controller *clusterControllerRuntime) *clusterFleet {
 		audit:      &fleet.Audit{Path: filepath.Join(controller.dir, fleet.AuditFile), Now: now},
 		knownHosts: fleet.OpenKnownHosts(filepath.Join(controller.dir, clusterKnownHostsFile)),
 		nodes:      make(map[string]*fleetNode),
+		syncKick:   make(chan struct{}, 1), syncNow: make(chan struct{}, 1),
 	}
 }
 
@@ -213,12 +249,12 @@ func (f *clusterFleet) interval() time.Duration {
 // start 启动节点管理（clusterControllerRuntime.startup 在登记协程之后调用；只启动一次，停止之后不再启动）：
 //  1. 检查 runtime/cluster 下已有的节点管理目录与文件的权限（D45：secrets/、secrets/nodes/、主控密钥、节点秘密、known_hosts、nodes/ 与
 //     各节点的 provision.json、bundles/、audit.jsonl 与旧的 audit.jsonl.1），宽了改回，C1 的提示写进日志与摘要的提示；没有的不建；
-//  2. 容量与 nice 的参数按 .env（config.Load 加命令行覆盖，与保存设置时的来源相同）读，不用 cfg（以主控启动时为装配时的配置、热开启
-//     时为当前实例的配置，可能早于之后对这四个键的修改）；.env 读不出来时才用 cfg；
+//  2. 容量与 nice 的参数、设置同步的来源按 .env（config.Load，与保存设置时的来源相同）读，不用 cfg（以主控启动时为装配时的配置、热开启
+//     时为当前实例的配置，可能早于之后对这四个键的修改）；.env 读不出来时参数才用 cfg（这时没有同步的来源）；
 //  3. 读已有的主控密钥（没有时不生成）；
 //  4. 每条节点记录：读 provision.json 并把停下的步骤标为中断（Progress.MarkInterrupted，改了就写回），记录为装机中的改成装机失败并写
 //     L34；root 装机脚本跑完了（root_setup_done）、秘密读得出来的启动连接与状态查询协程；
-//  5. 启动“本机”一行的采样协程；之后添加与重试接口才能预约（begin：第 4 步处理记录时不会有装机在跑）。
+//  5. 启动“本机”一行的采样协程与设置同步的协程（cluster_sync.go）；之后添加与重试接口才能预约（begin：第 4 步处理记录时不会有装机在跑）。
 //
 // 协程都随 ctx 与 stop 结束
 func (f *clusterFleet) start(parent context.Context, cfg config.Config) {
@@ -256,6 +292,7 @@ func (f *clusterFleet) start(parent context.Context, cfg config.Config) {
 		f.startPolling(node)
 	}
 	f.startLocalSampler()
+	f.startSyncLoop()
 	f.runMu.Lock()
 	f.serving = !f.stopped
 	f.runMu.Unlock()
@@ -494,26 +531,25 @@ func (f *clusterFleet) loadSecrets(node *fleetNode) bool {
 	return true
 }
 
-// loadSettings 返回启动时的主控设置：按 .env（config.Load 加命令行与节点的覆盖，与保存设置时同一个来源）；没有接上管理器或 .env 读不
-// 出来时按 fallback
+// loadSettings 返回启动时的主控设置：按 .env（config.Load，与保存设置时同一个来源；容量参数与 nice 不受命令行覆盖影响）；.env 读不出来时
+// 按 fallback（saved 为 nil）。没有接上管理器时（测试直接构造的主控）全按 fallback
 func (f *clusterFleet) loadSettings(fallback config.Config) *clusterFleetSettings {
-	cfg := fallback
-	if manager := f.controller.manager; manager != nil {
-		if saved, err := config.Load(manager.configPath); err == nil {
-			manager.effectiveOverrides().Apply(&saved)
-			cfg = saved
-		}
+	manager := f.controller.manager
+	if manager == nil {
+		return clusterSettingsOf(fallback, &fallback)
 	}
-	return &clusterFleetSettings{capacity: capacityParamsOf(cfg), nice: cfg.Cluster.BrowserNiceValue()}
+	if saved, err := config.Load(manager.configPath); err == nil {
+		return clusterSettingsOf(saved, &saved)
+	}
+	return clusterSettingsOf(fallback, nil)
 }
 
-// currentSettings 返回主控设置（还没有启动时按默认配置）
+// currentSettings 返回主控设置（还没有启动时按默认配置，没有同步的来源）
 func (f *clusterFleet) currentSettings() clusterFleetSettings {
 	if settings := f.settings.Load(); settings != nil {
 		return *settings
 	}
-	cfg := config.Default()
-	return clusterFleetSettings{capacity: capacityParamsOf(cfg), nice: cfg.Cluster.BrowserNiceValue()}
+	return *clusterSettingsOf(config.Default(), nil)
 }
 
 // loadKey 读已有的主控密钥（没有时不生成、不建目录）。读不出来时加一条摘要的提示：节点连不上，状态查询照常记失败

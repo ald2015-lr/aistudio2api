@@ -28,7 +28,10 @@ import (
 //   - 状态查询：每 5 秒经连接池 POST /internal/cluster/v1/status（主控 ID、协议版本、ack_seq 为已经记下的端口变化的最大序号），5 秒超时，
 //     回答至多 1 MiB（D53：超过时算失败、什么也不解析）。回答先经 cluster.ValidateNodeStatusStrings 校验（不合规的字段清掉，告警
 //     node_bad_status），之后才读。协议主版本不同的节点对带 cluster_proto 的查询回 409 proto_mismatch（clusterCheckPeer）：算联系上了、
-//     协议不兼容（不计失败，节点的版本取自说明并按 D53 校验）；
+//     协议不兼容（不计失败，节点的版本取自说明并按 D53 校验）；节点身份里登记的主控 ID 与本机不同时回 409 controller_mismatch：算一次
+//     失败，最近的错误写明。两种拒绝都不给状态，原因记进 refusal（设置同步不能核对节点 ID 时写明）。状态里的 node_id 与登记的不同
+//     （节点端口上回答的不是这台节点）时这次状态不用：算一次失败、告警 node_bad_status，之后才同步设置、下发 nice（cluster_sync.go）——
+//     只是弱的身份核对，节点 ID 不是秘密；
 //   - 派生状态：cluster.DeriveNodeState（重启操作在跑时为重启中，期间不计失败，D61），进入疑似失联、失联、恢复、主机密钥变了、协议不兼容、
 //     惰性、主控密钥被拒绝时写 L36～L40、L52、L55；告警（版本 D17、时钟偏差 D46、协议、永久惰性、管理监听不在回环、程序太旧、状态不合规、
 //     容量太小等）随每次状态更新；派生状态或告警变了时发 cluster 事件（D40）；
@@ -155,10 +158,17 @@ type clusterNodeLive struct {
 	badFields []string
 	// lastError 为最近一次连接或状态查询失败的原因（不带地址与绝对路径）
 	lastError string
+	// idMismatch 为最近一次状态查询的回答报的 node_id 与登记的不同（节点端口上回答的不是这台节点：那次状态不用，算失败）；之后 node_id
+	// 相符的状态清掉。为真时不同步设置、不下发 nice（cluster_sync.go）
+	idMismatch bool
 	// protoRefused 为最近一次状态查询节点回了 409 proto_mismatch（协议主版本不同，不给状态）；refusedProto 为从说明里取出、校验过的
 	// 节点的协议版本（取不到或不合规时为空）。之后成功的状态查询、轮询协程开始连接与重新授权时清掉
 	protoRefused bool
 	refusedProto string
+	// refusal 为节点最近一次拒绝状态查询的原因（409 proto_mismatch 为 clusterProtoRefusedText，409 controller_mismatch 为
+	// clusterControllerRefusedText），空为没有拒绝过。没有状态时设置同步按它写不能同步的原因（nodeIdentityProblem：节点 ID 同样没有
+	// 核对）。与 protoRefused 一起清掉：之后成功的状态查询、轮询协程开始连接与重新授权时
+	refusal string
 	// alerts 为告警（按代码排序）
 	alerts []clusterNodeAlert
 	// 日志的“每次进入写一次”：时钟偏差已越过 2 秒（带迟滞，见 clusterSkewHysteresis；skewNoAssign 为已越过 30 秒）、版本已不同、已写过惰性
@@ -168,6 +178,13 @@ type clusterNodeLive struct {
 	versionMismatch    bool
 	inertLogged        string
 	incompatibleLogged string
+	// niceSent 为最近一次状态之后已经下发过 nice（每次状态至多一次，D10）；syncDue 为节点进程重启或重新连上之后要同步一次（起因，空为
+	// 不要），lastAutoSync 为上一次这样的同步（每台每 30 秒至多一次，D48）；restartRequired 为最近一次同步说要重启进程才生效、之后
+	// 还没有看到节点进程重启（见 cluster_sync.go）
+	niceSent        bool
+	syncDue         string
+	lastAutoSync    time.Time
+	restartRequired bool
 }
 
 // clusterNodeSnapshot 为一台节点的状态查询结果的快照（服务器页与测试读）
@@ -186,6 +203,8 @@ type clusterNodeSnapshot struct {
 	PortReports    int
 	LastError      string
 	Alerts         []clusterNodeAlert
+	// RestartRequired 为最近一次设置同步说要重启节点进程、之后还没有重启过
+	RestartRequired bool
 }
 
 // snapshot 返回节点状态查询结果的快照（状态与告警都是副本）
@@ -196,7 +215,7 @@ func (live *clusterNodeLive) snapshot() clusterNodeSnapshot {
 		State: live.state, StatusAt: live.statusAt, LastSuccess: live.lastSuccess, StatusFailures: live.statusFailures,
 		Successes: live.successes, Connected: live.connected, RTT: live.rtt, Skew: live.skew, HasSkew: live.hasSkew,
 		AckSeq: live.ackSeq, PortReports: len(live.excludedNew) + len(live.autoMoves), LastError: live.lastError,
-		Alerts: slices.Clone(live.alerts),
+		Alerts: slices.Clone(live.alerts), RestartRequired: live.restartRequired,
 	}
 	if live.status != nil {
 		status := *live.status
@@ -222,7 +241,7 @@ func (f *clusterFleet) poll(ctx context.Context, node *fleetNode) {
 	node.live.mu.Lock()
 	node.live.lastSuccess = f.now()
 	node.live.status, node.live.statusFailures, node.live.successes = nil, 0, 0
-	node.live.protoRefused, node.live.refusedProto = false, ""
+	node.live.protoRefused, node.live.refusedProto, node.live.refusal = false, "", ""
 	node.live.mu.Unlock()
 	p.evaluate()
 
@@ -271,6 +290,8 @@ func (f *clusterFleet) poll(ctx context.Context, node *fleetNode) {
 				stopTicker()
 			}
 			p.evaluate()
+			// 改了 CLUSTER_BROWSER_NICE 时（settingsChanged 叫醒）立即下发，不等下一次状态
+			p.maybeDeliverNice(ctx)
 		case <-node.reauth:
 			stopRetry()
 			stopTicker()
@@ -280,7 +301,7 @@ func (f *clusterFleet) poll(ctx context.Context, node *fleetNode) {
 			node.live.hostKeyChanged, node.live.keyRefused, node.live.repinned = false, false, ""
 			node.live.lastSuccess = f.now()
 			node.live.status, node.live.statusFailures, node.live.successes = nil, 0, 0
-			node.live.protoRefused, node.live.refusedProto = false, ""
+			node.live.protoRefused, node.live.refusedProto, node.live.refusal = false, "", ""
 			node.live.mu.Unlock()
 			p.evaluate()
 			dialNow = true
@@ -303,6 +324,7 @@ func (p *clusterPoller) dropConn() {
 	if fleetConn, ok := p.conn.(clusterFleetConn); ok {
 		p.node.conn.CompareAndSwap(fleetConn.conn, nil)
 	}
+	p.node.transport.Store(nil)
 	_ = p.conn.Close()
 	p.conn = nil
 	p.node.live.mu.Lock()
@@ -342,8 +364,11 @@ func (p *clusterPoller) dial(ctx context.Context) bool {
 	if fleetConn, ok := conn.(clusterFleetConn); ok {
 		p.node.conn.Store(fleetConn.conn)
 	}
+	p.node.transport.Store(&clusterTransport{conn: conn})
 	p.node.live.mu.Lock()
 	p.node.live.connected, p.node.live.keepaliveSuspect = true, false
+	// 连上（主控启动、重新开启主控模式、断开之后重连）之后同步一次设置：连不上期间保存的设置没有同步到这台（D48）
+	p.node.live.markSyncDueLocked(clusterSyncReasonReconnect)
 	p.node.live.mu.Unlock()
 	p.evaluate()
 	return true
@@ -409,6 +434,7 @@ func (p *clusterPoller) handleEvents() (dropped bool) {
 			live.connected, live.keepaliveSuspect, live.successes = false, false, 0
 		case fleet.ConnReconnected:
 			live.connected, live.keepaliveSuspect = true, false
+			live.markSyncDueLocked(clusterSyncReasonReconnect)
 		case fleet.ConnHostKeyChanged:
 			live.hostKeyChanged, live.repinned = true, ""
 		case fleet.ConnKeyRefused:
@@ -445,6 +471,7 @@ func (p *clusterPoller) pollOnce(ctx context.Context) {
 	}
 	live := &p.node.live
 	var refused *clusterProtoRefusedError
+	recorded := false
 	switch {
 	case errors.As(err, &refused):
 		p.recordProtoRefused(refused.version, received)
@@ -452,12 +479,32 @@ func (p *clusterPoller) pollOnce(ctx context.Context) {
 		live.mu.Lock()
 		p.countFailureLocked()
 		live.lastError = err.Error()
+		if errors.Is(err, errClusterControllerRefused) {
+			live.refusal = clusterControllerRefusedText
+		}
+		live.mu.Unlock()
+	case status.NodeID != p.node.id:
+		// 节点端口上回答的不是这台节点（别的进程占了端口，或记录与节点对不上）：这次状态不用，算一次失败，不同步设置、不下发 nice
+		// （不然管理令牌、代理凭据与 nice 会发给它）
+		live.mu.Lock()
+		p.countFailureLocked()
+		live.idMismatch = true
+		live.lastError = clusterNodeIDMismatchText
 		live.mu.Unlock()
 	default:
 		p.recordStatus(status, sent, received)
+		recorded = true
 	}
 	p.evaluate()
+	if recorded {
+		// 有了新的状态（node_id 相符）：回显的 nice 与期望不同时下发（D10），节点进程重启或重新连上之后同步设置（D48，cluster_sync.go）
+		p.maybeDeliverNice(ctx)
+		p.maybeRequestSync()
+	}
 }
+
+// clusterNodeIDMismatchText 为状态里的 node_id 与登记的不同时的说明（最近的错误、装机 connect 一步的失败与设置同步失败的原因）
+const clusterNodeIDMismatchText = "节点报的节点 ID 与登记的不同"
 
 // clusterProtoRefusedError 为节点对状态查询回了 409 proto_mismatch（协议主版本不同，clusterCheckPeer）：version 为从说明里取出、
 // 校验过的节点的协议版本（取不到或不合规时为空）
@@ -469,6 +516,13 @@ type clusterProtoRefusedError struct {
 const clusterProtoRefusedText = "节点的协议主版本不同，拒绝了状态查询"
 
 func (e *clusterProtoRefusedError) Error() string { return clusterProtoRefusedText }
+
+// clusterControllerRefusedText 为节点对状态查询回了 409 controller_mismatch 时的说明（最近的错误与设置同步的原因）：节点身份里登记的
+// 主控 ID 与本机不同（clusterCheckPeer）
+const clusterControllerRefusedText = "节点登记的主控 ID 与本机不同，拒绝了状态查询"
+
+// errClusterControllerRefused 为节点对状态查询回了 409 controller_mismatch：与别的失败一样算一次失败（不给状态），只是说明写明原因
+var errClusterControllerRefused = errors.New(clusterControllerRefusedText)
 
 // clusterProtoRefusal 判断 409 的回答是不是节点的 proto_mismatch（{"error":{"code","message"}}，C2 节点的 clusterProtoMismatchError）：
 // 是时返回节点的协议版本——说明“集群：协议主版本不同（本机 <版本>）”里的版本，按 D53 的写法校验，不合规、取不到或竟与主控兼容时为空
@@ -502,7 +556,7 @@ func (p *clusterPoller) recordProtoRefused(version string, received time.Time) {
 	live := &p.node.live
 	live.mu.Lock()
 	defer live.mu.Unlock()
-	live.protoRefused, live.refusedProto = true, version
+	live.protoRefused, live.refusedProto, live.refusal = true, version, clusterProtoRefusedText
 	live.status, live.badFields, live.hasSkew = nil, nil, false
 	live.lastSuccess = received
 	live.statusFailures = 0
@@ -559,6 +613,9 @@ func (p *clusterPoller) fetchStatus(ctx context.Context) (*cluster.NodeStatus, t
 		if version, ok := clusterProtoRefusal(data); ok {
 			return nil, sent, received, &clusterProtoRefusedError{version: version}
 		}
+		if nodeErrorCode(data) == "controller_mismatch" {
+			return nil, time.Time{}, time.Time{}, errClusterControllerRefused
+		}
 		return nil, time.Time{}, time.Time{}, fmt.Errorf("状态查询失败：节点回答 HTTP %d", response.StatusCode)
 	case response.StatusCode != http.StatusOK:
 		return nil, time.Time{}, time.Time{}, fmt.Errorf("状态查询失败：节点回答 HTTP %d", response.StatusCode)
@@ -585,8 +642,12 @@ func (p *clusterPoller) recordStatus(status *cluster.NodeStatus, sent, received 
 		p.node.finishRestart(op)
 	}
 	if cluster.Restarted(live.boot, boot) {
+		// 节点进程重启了：记下的端口变化序号作废；之前同步说的“要重启”已经做到；再同步一次设置（D48）
 		live.ackSeq = 0
+		live.restartRequired = false
+		live.markSyncDueLocked(clusterSyncReasonBoot)
 	}
+	live.niceSent = false
 	live.boot = boot
 	if p.recordPortReportsLocked(status.Ports) {
 		bad = append(bad, "ports.auto_moves.account")
@@ -594,7 +655,8 @@ func (p *clusterPoller) recordStatus(status *cluster.NodeStatus, sent, received 
 	live.rtt, live.skew, live.hasSkew = rtt, skew, true
 	live.badFields = bad
 	live.status, live.statusAt, live.lastSuccess = status, received, received
-	live.protoRefused, live.refusedProto = false, ""
+	live.protoRefused, live.refusedProto, live.refusal = false, "", ""
+	live.idMismatch = false
 	live.statusFailures = 0
 	live.successes++
 	live.lastError = ""
@@ -842,7 +904,7 @@ func (p *clusterPoller) alerts(record cluster.NodeRecord, settings clusterFleetS
 		if record.State == cluster.NodeRecordProvisionFailed {
 			add(clusterAlertProvisionIncomplete, "装机未完成")
 		}
-		if len(live.badFields) > 0 {
+		if len(live.badFields) > 0 && !live.idMismatch {
 			add(clusterAlertNodeBadStatus, "节点状态里有不合规的字段，已忽略："+strings.Join(live.badFields, "、"))
 		}
 		if status.State != cluster.NodeStateClaimed && (status.State != cluster.NodeStateInert || status.InertReason != cluster.InertUnclaimed) {
@@ -858,6 +920,9 @@ func (p *clusterPoller) alerts(record cluster.NodeRecord, settings clusterFleetS
 			add(clusterAlertVersionMismatch, "节点运行的程序与下发的不同（节点 "+shortSHA(status.Version.SHA256)+"，下发 "+
 				shortSHA(record.BinarySHA256)+"）")
 		}
+	}
+	if live.idMismatch {
+		add(clusterAlertNodeBadStatus, clusterNodeIDMismatchText+"：这次的状态没有用，不同步设置、不下发浏览器优先级")
 	}
 	if live.protoRefused || (live.status != nil && !cluster.ProtoCompatible(live.status.ClusterProto)) {
 		add(clusterAlertProtoMismatch, "节点的协议主版本不同，不再对接（节点 "+p.peerProtoLocked()+"，主控 "+cluster.ProtoVersion()+"）")

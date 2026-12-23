@@ -110,6 +110,11 @@ func (fleet *fakeClusterFleet) ClusterSetCapacity(_ context.Context, id string, 
 	return ClusterNodeRow{ID: id, CapacityOverride: override}, fleet.err
 }
 
+func (fleet *fakeClusterFleet) ClusterSyncSettings(context.Context, ClusterRequestMeta) (ClusterSyncResult, error) {
+	fleet.record("sync")
+	return ClusterSyncResult{Nodes: []ClusterSyncNode{{ID: "n-0a1b2c3d", Name: "n1", OK: true}}}, fleet.err
+}
+
 // randomPassword 返回运行时生成的测试密码（带空格、引号、反斜杠与非 ASCII）
 func randomPassword(t *testing.T) string {
 	t.Helper()
@@ -281,12 +286,13 @@ func clusterNodeRouteRequests() [][3]string {
 		{http.MethodDelete, "/api/cluster/nodes/n-0a1b?wipe=1", ""},
 		{http.MethodPost, "/api/cluster/nodes/n-0a1b/reveal-admin", ""},
 		{http.MethodPut, "/api/cluster/nodes/n-0a1b/capacity", `{"override":12}`},
+		{http.MethodPost, "/api/cluster/settings/sync", ""},
 	}
 }
 
 // TestClusterNodesRoutesNeedFleet 多服务器管理接口没有另外实现 ClusterFleet 时（C2 的替身）不注册节点接口（规格测试 33）：主控模式下
-// 每个节点接口与原路由的回答逐字节相同（404 page not found），不调用任何方法；实现了时按方法与路径交给对应的方法，路径里的 {id}、
-// wipe 与 force 照传，不认的 wipe、force 取值 400、不调用
+// 每个节点接口（含提交 7 的 POST /api/cluster/settings/sync）与原路由的回答逐字节相同（404 page not found），不调用任何方法；实现了时
+// 按方法与路径交给对应的方法，路径里的 {id}、wipe 与 force 照传，不认的 wipe、force 取值 400、不调用
 func TestClusterNodesRoutesNeedFleet(t *testing.T) {
 	control := clusterTestControl()
 	c2 := &fakeClusterAdmin{mode: "controller"}
@@ -306,14 +312,14 @@ func TestClusterNodesRoutesNeedFleet(t *testing.T) {
 	fleet.nodeCalls().take = true
 	handler = clusterControl(fleet, control)
 	statuses := []int{http.StatusOK, http.StatusAccepted, http.StatusOK, http.StatusOK, http.StatusAccepted, http.StatusAccepted,
-		http.StatusAccepted, http.StatusOK, http.StatusOK}
+		http.StatusAccepted, http.StatusOK, http.StatusOK, http.StatusOK}
 	for index, request := range clusterNodeRouteRequests() {
 		if got := clusterServe(handler, request[0], request[1], request[2], nil); got.status != statuses[index] {
 			t.Fatalf("%s %s：%d %q", request[0], request[1], got.status, got.body)
 		}
 	}
 	want := []string{"probe", "add", "nodes", "node n-0a1b", "retry", "restart n-0a1b", "delete n-0a1b wipe=true force=false",
-		"reveal n-0a1b", "capacity n-0a1b 12"}
+		"reveal n-0a1b", "capacity n-0a1b 12", "sync"}
 	if calls := fleet.called(); !slices.Equal(calls, want) {
 		t.Fatalf("调用 = %q，期望 %q", calls, want)
 	}
@@ -359,8 +365,14 @@ func TestClusterNodesRoutesNeedFleet(t *testing.T) {
 		t.Fatalf("节点列表的列表应写 []：%q", got.body)
 	}
 	if got := clusterServe(handler, http.MethodGet, "/api/cluster/nodes/n-0a1b", "", nil); !strings.Contains(string(got.body),
-		`"output":[],"warnings":[]`) || !strings.Contains(string(got.body), `"parity":[]`) {
-		t.Fatalf("节点详情的列表应写 []：%q", got.body)
+		`"output":[],"warnings":[]`) || !strings.Contains(string(got.body), `"parity":[]`) ||
+		!strings.Contains(string(got.body), `"last_sync":null`) || !strings.Contains(string(got.body), `"restart_required":false`) {
+		t.Fatalf("节点详情的列表应写 []、没有同步过时 last_sync 为 null：%q", got.body)
+	}
+	if got := clusterServe(handler, http.MethodPost, "/api/cluster/settings/sync", "", nil); string(got.body) !=
+		`{"nodes":[{"id":"n-0a1b2c3d","name":"n1","ok":true,"restart_required":false,"changed":[],"error":"","code":"","reason":"",`+
+			`"time":"0001-01-01T00:00:00Z"}]}`+"\n" {
+		t.Fatalf("同步的回答（changed 没有时写 []）：%q", got.body)
 	}
 	fleet.err = clusterTestError{}
 	if got := clusterServe(handler, http.MethodPost, "/api/cluster/nodes/n-0a1b/reveal-admin", "", nil); got.status != http.StatusConflict ||

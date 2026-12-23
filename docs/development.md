@@ -1021,6 +1021,10 @@ C2 接上多服务器的模式、身份与认领闸门：配置项 `CLUSTER_MODE
   15. 规格的第 14 条（迁出排空期间持有 `startMu`、启动回 409 `cluster_migrating`）随提交 7 推迟到 C4，C2 没有 `cluster_migrating`。
 - **留到以后**：C3：SSH 通道、装机与 `node.json` 的写入、状态轮询、主机指标、设置同步（含 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE`）、`browser_nice` 的应用、服务器页签（含“主控曾被手改为 off”与节点监听不在回环地址的页面提示）、`NodeStatus` 的 `accounts`/`workers` 等字段与 `excluded_new`/`auto_moves` 的确认。C4：迁出、取包、迁入接口（规格的提交 7）、`accounts/staged/*`、`accounts/auth-update`、`owner`、转发与快速失败、`X-Cluster-Retryable` 的其他取值、分配（算 `Group`/`Direct`）、主控在第一个节点分到端口时 `setClusterPorts`、主控的迁移日志与 `.incoming` 恢复、运行中迁出 `unowned` 的账户、墓碑、`X-Cluster-Token` 进排查记录请求头的黑名单、节点上的删除改为转发（解除 D9 的拒绝）、热开启与进行中的装配串行或换上时暂存（`refreshGateLocked` 的限制）、有账户没端口的固定节点不要认领。C5：脱离集群时改回或删掉 `auth-files.json.cluster-hold`。逐条见交接文档第 4 节第 6 条。
 
+### 多服务器：主控核对节点的身份（C3）
+
+主控经 SSH 隧道连到节点的 `127.0.0.1:<节点端口>`，只按状态查询回答里的 `node_id` 核对回答的是不是登记的那台节点：节点 ID 不同时轮询协程不用这次状态（算一次失败、最近的错误为“节点报的节点 ID 与登记的不同”、告警 `node_bad_status`），不下发 nice、不同步设置；同步之前另要求最近一次状态的节点 ID 相符、之后没有收到不同的（`internal/app/cluster_sync.go` 的 `nodeIdentityProblem`；装机的 `connect` 一步自己核对）。这只是弱的核对：节点 ID 不是秘密，节点进程停着时占了这个端口的本机别的用户照抄节点 ID 就能拿到设置同步的管理令牌与 `PROXY`、`PROXY_POOL_URL` 里的代理凭据（每次状态查询本来就带节点令牌）。更强的做法是主控发一个随机挑战、节点用节点令牌算 HMAC 回答，主控核对之后才发管理令牌与设置，要改节点内部接口，留到以后。
+
 ## 4. Go 协议层、公开端点与 Vue 管理端
 
 公开端点统一读取同一份实时模型目录和规范事件：
