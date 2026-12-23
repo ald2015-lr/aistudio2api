@@ -433,6 +433,7 @@ APP_DIR=/path/to/app bash tools/diag_truncation.sh   # 指定程序目录（含 
 - **工具调用经中转**：Gemini 原生入口与 OpenAI Chat 一样记下本服务签发的函数调用思考签名；客户端或中转带回的调用签名为空、`context_engineering_is_the_way_to_go`（new-api 的占位值）或 `skip_thought_signature_validator` 时，按调用 ID 与函数名还原同一模型、号池、API key 下本服务签发的真签名，Gemini 3 才能接上前几步的思考；并行调用的第二个及以后本来就没有签名，保持缺失。不带调用 ID 的调用不还原（照原样发送占位值或跳过校验值）：经中转时所有终端用户共用本服务的同一把 API key，按函数名与参数还原会把别的对话里同名同参调用的签名套上来。`functionResponse` 没有名称时按调用 ID、唯一待返回或同名的调用补名，`functionCall.args` 为 `null` 按 `{}` 处理，历史中任何位置没有对应调用的工具结果改写成 `Tool result <名称>: <结果>` 文字说明，不再返回 400。
 - **图片模型不带接不了的工具**：new-api、Cherry Studio 等自动附带的函数（`save_memory` 等）、联网搜索、代码执行与读网页，模型目录没有给图片模型（Nano Banana 3 与旧图片模型）列出对应能力时不发送，tool_choice 随之按 auto 处理，请求照常出图，请求日志记一行；原先这类请求在本地返回通用的 400 `Request contains an invalid argument.`。目录列出的（如 `-online` 的联网搜索）照常发送，只有 Nano Banana 3 的放大（`upscale`）与分层 SVG（`svg_layering`）任务真的发送时一个工具都不带（官方说明这两种任务不带工具），请求日志记一行；按这次选中账户的模型目录判断，文本模型与 Omni 不变。目录没有函数能力时，对话历史里的函数调用、函数结果与代码执行（同一段对话先用文本模型调用过 `save_memory` 等再切到图片模型）也改为文本发送（`Tool call <名称>: <参数>`、`Tool result <名称>: <结果>`，与 Omni 相同），请求日志记一行；原先原样发给没有函数能力的图片模型。
 - **Nano Banana 3 多轮改图的思考签名**：官方要求多轮改图时把上一轮图片（以及图片前第一段文字）的思考签名原样带回，公开 API 缺了可能返回 400；AI Studio 是否同样拒绝没有证实。OpenAI Chat、Messages、Responses 的图片没有放签名的地方，经中转转成 Markdown 的 Gemini 回复也会丢掉它，原先第二轮带回的图片都没有签名。现在本服务按图片内容记住自己输出的每张图片的签名，同一模型、号池、API key 的请求带回同一张图片时补上，客户端不用改；客户端自己带回的签名优先。还原不到时（图片被客户端或中转重新压缩过、服务重启过、24 小时没有用到，或不是这个模型经本服务生成的）图片照原样发送，请求日志记一行。登记只在内存里，最多占 256 MiB、2048 张图片，超过时从最久没用的淘汰。Interactions 的回复另在图片之前返回带签名的 `thought` 步骤（官方写法），`store:false` 的客户端把全部步骤原样放回 `input` 即可，服务重启后也不丢。
+- **Responses 在图片模型上的出图写法**：图片模型认 `image_generation` 工具与指定它的 `tool_choice`（原先返回 400），并把 `input` 里带回的 `image_generation_call` 还原成图片给模型看（原先跳过，模型看不到上一张图）。文本模型照旧返回 400，用法见 [Responses 的图片生成工具](#responses-的图片生成工具)。
 - **Gemini snake_case 工具与 new-api 伪函数**：Gemini 原生入口的 snake_case 工具写法（`function_declarations`、`google_search`（含 `search_types`）、`code_execution`、`url_context` 等，SillyTavern 的 Google 源、one-api 的 Gemini 渠道就这样发）与 camelCase 写法同样生效，原先被悄悄丢掉：联网不生效，文本模型上的函数调用也失效。OpenAI Chat 里名为 `googleSearch`、`codeExecution`、`urlContext` 而且没有参数的函数（new-api 约定的开关写法）按联网搜索、代码执行、读网页处理，原先当作普通函数声明发送；`tool_choice` 指定这三个名字时按必须使用对应的内置工具处理（与 Anthropic 指定 server tool 相同）。模型目录没有对应能力时与其他写法相同：文本模型返回 400，图片模型按上一条去掉并记一行。
 
 以 Cherry Studio 为例：
@@ -733,6 +734,32 @@ curl http://127.0.0.1:2048/v1/chat/completions \
 - **字段**：`aspect_ratio`、`image_size`（`1K` 到 `8K`，或 `auto`）、`background`、`task`（`upscale` 放大，`svg_layering` 分层 SVG）、`output_format`（`png`、`jpeg`，在本机转换）、`output_compression`。Nano Banana 3 以外的图片模型只认前两个，文本模型都不认；不认的忽略，请求日志记一行。
 - **经 new-api 的 OpenAI 渠道**：它不转发 `image_config`，把字段名换成 `imageConfig` 即可，例如 `"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}`；写成 `"extra_body": {"google": {"image_config": {...}}}` 也可以，或者在渠道里打开“透传请求体”。
 - 几处都写时，每一项按 `image_config`、`imageConfig`、`extra_body` 的顺序取；写得不同时请求日志记一行。
+
+#### Responses 的图片生成工具
+
+用图片模型调用 `/v1/responses` 时，可以照 OpenAI 的写法带 `image_generation` 工具：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="123", base_url="http://127.0.0.1:2048/v1")
+tools = [{"type": "image_generation", "size": "1024x1024", "background": "transparent", "output_format": "png"}]
+first = client.responses.create(model="gemini-nano-banana-3", input="A cute cat wearing a tiny hat", tools=tools)
+image = next(item for item in first.output if item.type == "image_generation_call")  # image.result 为 Base64
+second = client.responses.create(
+    model="gemini-nano-banana-3",
+    input=[
+        {"role": "user", "content": "Make the hat red"},
+        {"type": "image_generation_call", "id": image.id},
+    ],
+    tools=tools,
+)
+```
+
+- **工具**：`size`、`quality`、`background`、`output_format`、`output_compression` 与上面的图片生成相同。`input_image_mask` 不支持，请求日志记一行，只改一部分请用[图片编辑](#图片编辑-nano-banana)；`model`、`partial_images` 等忽略。不带这个工具也会出图，只是用默认设置。
+- **继续改图**：带 `previous_response_id`，像上面那样只写图片的 `id`，或者把上一轮的 `output` 原样放回 `input`，三种都可以。前两种用的是本服务保存的回复（最近 256 个响应；只写 `id` 的，之后接着它的响应还在时也有效）；`store: false` 的请求没有保存，只能用最后一种。带 `previous_response_id` 时，历史里已有的图片一般不再放一次；要改的不是最近的一张（例如更早的一张，或之后又上传过照片），就在这次的要求旁边只写要改的那张图片的 `id`。
+- 写了 `output_format` 时，图片输出项另带 `output_format`，为实际格式。
+- 文本模型不会出图，带这个工具照旧返回 400。
 
 ### 图片编辑 (Nano Banana)
 
@@ -1520,7 +1547,7 @@ Go 负责编码、调度、流式解码与公开协议；受 WAA 保护的 `Gene
 
 - **客户端管理历史**: Chat、Anthropic 和 Gemini 请求由客户端提交完整对话上下文
 - **AI Studio 历史**: API 请求不保存到官网历史；`TEMPORARY_CHAT=true` 还会关闭 WAA 预热页的自动保存
-- **Responses 与 Interactions 会话**: `previous_response_id` 与 `previous_interaction_id` 指向的最近 256 个响应节点写进 `runtime/requests.db` 的 `response_states` 表，服务重启后仍可续接；表里是明文的对话内容（含 4 MiB 以内的内联附件），与 `REQUEST_BODY_LOG` 无关、默认保存，请求带 `store: false` 时不保存；最坏约 1 GiB，文件不会自动缩小（清空方法见[环境变量配置](#环境变量配置)后的用量账本说明）。单个节点超过 4 MiB（带大图片、视频等内联附件，或并入了很长的上文）时只保留在内存，重启后不能从它及以它为续接起点的节点续接；请求账本打开失败时只在当前进程内保存
+- **Responses 与 Interactions 会话**: `previous_response_id` 与 `previous_interaction_id` 指向的最近 256 个响应节点写进 `runtime/requests.db` 的 `response_states` 表，服务重启后仍可续接；表里是明文的对话内容（含 4 MiB 以内的内联附件），与 `REQUEST_BODY_LOG` 无关、默认保存，请求带 `store: false` 时不保存；最坏约 1 GiB，另加客户端放回 Responses `input` 的图片最多约 1 GiB，文件不会自动缩小（清空方法见[环境变量配置](#环境变量配置)后的用量账本说明）。单个节点超过 4 MiB（带大图片、视频等内联附件，或并入了很长的上文）时只保留在内存，重启后不能从它及以它为续接起点的节点续接；放回的图片不算进这 4 MiB，单张超过 4 MiB 的重启后不再带上；请求账本打开失败时只在当前进程内保存
 - **认证有效期**: Chrome 导入账户保留 DBSC 续签材料；隔离登录账户失效后在账户页重新登录
 
 ## 故障排除

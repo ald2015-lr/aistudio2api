@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -50,6 +51,8 @@ type responsesTool struct {
 	Tools             []responsesTool `json:"tools,omitempty"`
 	// SearchTypes 为 Interactions 的 google_search 的 search_types（见 applyInteractionSearchTypes）；Responses 不认，也不写进回显的 tools
 	SearchTypes inputOnlyJSON `json:"search_types,omitzero"`
+	// responsesImageTool 为 image_generation 工具的图片设置（见 responses_image.go）；Interactions 不认
+	responsesImageTool
 }
 
 // inputOnlyJSON 为只读进来、不写出去的 JSON 原文：omitzero 按 IsZero 判断，编码时总是省略
@@ -76,12 +79,25 @@ type responsesInputItem struct {
 	EncryptedContent string          `json:"encrypted_content"`
 	// Status 为输入项的状态（in_progress、completed、incomplete）；只有 function_call_output 的 incomplete 改变发给上游的内容
 	Status string `json:"status"`
+	// ID、Result 只有图片模型还原 image_generation_call 时才看（见 responsesImages.history）：按原文收下，类型不对也不报错
+	ID     json.RawMessage `json:"id"`
+	Result json.RawMessage `json:"result"`
 }
 
 type responseState struct {
 	ParentID           string
 	Contents           []aistudio.Content
 	InlineInstructions []string
+	// Replayed 为 Contents 里由客户端放回 input 的图片，各节点共用一份（见 response_state_pictures.go）
+	Replayed []replayedPicture
+	// Merged 为并入 Contents 的续接起点里带图片的各次回复（见 evictOldest）：起点淘汰之后仍能按图片输出项的 id 找到它们（见 responseState.output）
+	Merged []mergedOutput
+}
+
+// mergedOutput 为并入节点的一次回复：ID 为那次的响应 ID，Content 为回复在 Contents 里的下标（按先后排列）
+type mergedOutput struct {
+	ID      string
+	Content int
 }
 
 const responseStateCapacity = 256
@@ -90,6 +106,9 @@ type responseStateStore struct {
 	mu     sync.Mutex
 	states map[string]responseState
 	order  []string
+	// pictures 为各节点共用的放回图片，pictureLimit 为它们写进状态库的合计字节数上限（见 response_state_pictures.go）
+	pictures     map[pictureKey]*sharedPicture
+	pictureLimit int
 	// persist 非空时把节点的变化写进状态库（见 response_state_persist.go），服务重启后读回；为 nil 时只在内存里保存
 	persist ResponseStatePersister
 	// unpersisted 为不写进状态库的节点：超过单个节点的上限或编码失败的，以及续接起点在其中的（见 markUnpersisted）。
@@ -98,7 +117,10 @@ type responseStateStore struct {
 }
 
 func newResponseStateStore() *responseStateStore {
-	return &responseStateStore{states: make(map[string]responseState, responseStateCapacity)}
+	return &responseStateStore{
+		states:   make(map[string]responseState, responseStateCapacity),
+		pictures: make(map[pictureKey]*sharedPicture), pictureLimit: responsePicturesPersistLimit,
+	}
 }
 
 func (store *responseStateStore) Load(id string) ([]aistudio.Content, []string, bool) {
@@ -122,12 +144,15 @@ func (store *responseStateStore) Load(id string) ([]aistudio.Content, []string, 
 	return contents, instructions, true
 }
 
+// Store 保存一个节点。state.Replayed 只需写明放回的图片各在第几条消息，图片的摘要在这里算（在锁外）
 func (store *responseStateStore) Store(id string, state responseState) {
-	store.mu.Lock()
-	defer store.mu.Unlock()
 	state.Contents = cloneResponseContents(state.Contents)
 	dropSourceGIF(state.Contents)
 	state.InlineInstructions = append([]string(nil), state.InlineInstructions...)
+	state.Replayed = keyedPictures(state)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	store.sharePictures(state)
 	store.states[id] = state
 	store.order = append(store.order, id)
 	if store.persist != nil {
@@ -141,14 +166,15 @@ func (store *responseStateStore) Store(id string, state responseState) {
 	touched, removed := []string{id}, []string(nil)
 	for len(store.order) > responseStateCapacity {
 		evicted, children := store.evictOldest()
-		removed = append(removed, evicted)
+		removed = append(removed, evicted...)
 		touched = append(touched, children...)
 	}
 	store.persistLocked(touched, removed)
 }
 
-// evictOldest 淘汰最早保存的节点，把它的上下文并入以它为续接起点的子节点；返回淘汰的节点与改动过的子节点
-func (store *responseStateStore) evictOldest() (string, []string) {
+// evictOldest 淘汰最早保存的节点，把它的上下文并入以它为续接起点的子节点；返回要从状态库删除的 ID（淘汰的节点，与不再有节点引用的放回图片）与
+// 改动过的子节点
+func (store *responseStateStore) evictOldest() ([]string, []string) {
 	id := store.order[0]
 	store.order = store.order[1:]
 	parent := store.states[id]
@@ -158,14 +184,28 @@ func (store *responseStateStore) evictOldest() (string, []string) {
 			continue
 		}
 		child.ParentID = parent.ParentID
+		child.Merged = parent.inheritOutputs(id, child.Merged)
 		child.Contents = append(cloneResponseContents(parent.Contents), child.Contents...)
 		child.InlineInstructions = append(append([]string(nil), parent.InlineInstructions...), child.InlineInstructions...)
+		child.Replayed = store.inheritPictures(parent, child.Replayed)
 		store.states[childID] = child
 		children = append(children, childID)
 	}
 	delete(store.states, id)
 	delete(store.unpersisted, id)
-	return id, children
+	return append([]string{id}, store.releasePictures(parent)...), children
+}
+
+// inheritOutputs 返回子节点并入续接起点（这个节点，ID 为 id）的上下文之后，其中各次带图片的回复：起点已并入的、起点自己的，与子节点原有的（往后移）
+func (state responseState) inheritOutputs(id string, outputs []mergedOutput) []mergedOutput {
+	merged := slices.Clone(state.Merged)
+	if last := len(state.Contents) - 1; len(state.outputPictures(last)) > 0 {
+		merged = append(merged, mergedOutput{id, last})
+	}
+	for _, output := range outputs {
+		merged = append(merged, mergedOutput{output.ID, len(state.Contents) + output.Content})
+	}
+	return merged
 }
 
 // dropSourceGIF 去掉协议层把 GIF 转成 PNG 时留下的原 GIF（Blob.SourceGIF，只用于本次请求计 Interaction 模型的转换额度）：
@@ -204,7 +244,14 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	responseID := newID("resp")
-	generateRequest, inlineInstructions, err := request.toGenerateRequest(responseID)
+	// 图片模型认 image_generation 工具，并把 input 里的 image_generation_call 还原成图片（见 responses_image.go）；其他模型照旧
+	images := s.responsesImages(r.Context(), request)
+	generateRequest, inlineInstructions, err := request.toGenerateRequest(responseID, images)
+	var format *outputImageFormat
+	if err == nil {
+		// format 为要在本机转换的输出格式（没要求或不转换时为 nil）
+		format, err = images.apply(&generateRequest)
+	}
 	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return
@@ -213,11 +260,12 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	// （流式写出器整份持有 request）
 	request.Input = nil
 	// 本轮输入只在保存续接状态时才复制：不保存（store:false，Codex 的默认写法）时不留副本，副本引用的 Part 与内联媒体不必常驻到流结束
-	var currentContents []aistudio.Content
-	var currentInlineInstructions []string
+	var current responseState
 	if storesResponse(request.Store) {
-		currentContents = cloneResponseContents(generateRequest.Contents)
-		currentInlineInstructions = append([]string(nil), inlineInstructions...)
+		current = responseState{
+			ParentID: request.PreviousResponseID, Contents: cloneResponseContents(generateRequest.Contents),
+			InlineInstructions: append([]string(nil), inlineInstructions...), Replayed: images.replayed(generateRequest.Contents),
+		}
 	}
 	if request.PreviousResponseID != "" {
 		previousContents, previousInstructions, ok := s.responseStates.Load(request.PreviousResponseID)
@@ -233,6 +281,10 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 		instructions = append(instructions, inlineInstructions...)
 		generateRequest.System = strings.Join(instructions, "\n")
+	}
+	if images.used() {
+		// 用了图片写法的请求把模型历史里的 SVG（上一轮的分层 SVG）改为源码文字，与 Chat、Gemini 原生相同；没用的照旧由整理分轮去掉
+		convertSVGHistory(&generateRequest)
 	}
 	// 整理客户端的系统提示（含续接带上的系统指令）：删除计费行、按 OMNI_IGNORE_SYSTEM_PROMPT 去掉发给 Omni 视频模型的系统提示
 	// （见 omni_system.go）；续接用的状态已在上面存下原样的系统指令，每次续接都重新整理
@@ -253,13 +305,30 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	events = withHiddenReasoning(r.Context(), events, hideThought)
+	// image_generation 工具要求了输出格式（NB3）时在本机转换图片（见 image_convert.go），续接状态保存转换之前的图片；没要求时原样返回同一个 channel
+	var converted *convertedImages
+	if storesResponse(request.Store) {
+		converted = &convertedImages{}
+	}
+	events = convertImageEventsKeeping(r.Context(), events, format, converted)
+	// finished 在回复正常结束时调用：要求了 SVG 而没有时写一行，保存续接状态。不引用 generateRequest，免得整段对话与媒体常驻到流结束
+	svg := openAIImageSVGRequested(generateRequest)
+	finished := func(result generationResult) {
+		if svg && len(result.media) > 0 && !slices.ContainsFunc(result.media, svgMedia) {
+			reportImageSVGMissing(r.Context())
+		}
+		if storesResponse(request.Store) {
+			result.events = converted.restore(result.events)
+			s.storeResponseState(responseID, current, result)
+		}
+	}
 	// NB3 输出图片的思考签名在本进程登记，下一轮带回同一张图时还原（见 image_signature.go）；其他模型原样返回同一个 channel
 	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), generateRequest.Model))
 	created := time.Now().Unix()
 	if request.Stream {
 		// 额度用完改用了其他模型时报告实际使用的模型（见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)
-		s.streamResponses(w, r, request, currentContents, currentInlineInstructions, responseID, created, events)
+		s.streamResponses(w, r, request, finished, responseID, created, events)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events, nil)
@@ -275,9 +344,7 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIRequestError(w, err)
 		return
 	}
-	if storesResponse(request.Store) {
-		s.storeResponseState(responseID, request.PreviousResponseID, currentContents, currentInlineInstructions, result)
-	}
+	finished(result)
 	writeJSON(w, http.StatusOK, response)
 }
 
@@ -286,15 +353,12 @@ func storesResponse(store *bool) bool {
 	return store == nil || *store
 }
 
-func (s *server) storeResponseState(id string, parentID string, contents []aistudio.Content, inlineInstructions []string, result generationResult) {
+// storeResponseState 保存续接节点：state 为这次请求自己的输入，回复接在它后面
+func (s *server) storeResponseState(id string, state responseState, result generationResult) {
 	if output := responseHistoryOutput(result); len(output.Parts) > 0 {
-		contents = append(contents, output)
+		state.Contents = append(state.Contents, output)
 	}
-	s.responseStates.Store(id, responseState{
-		ParentID:           parentID,
-		Contents:           contents,
-		InlineInstructions: append([]string(nil), inlineInstructions...),
-	})
+	s.responseStates.Store(id, state)
 }
 
 func responseHistoryOutput(result generationResult) aistudio.Content {
@@ -325,13 +389,14 @@ func responseHistoryOutput(result generationResult) aistudio.Content {
 	return output
 }
 
-func (request responsesRequest) toGenerateRequest(id string) (aistudio.GenerateRequest, []string, error) {
+// toGenerateRequest 转换请求；images 为图片模型的出图写法（见 responses_image.go），为 nil 时不认，与文本模型相同
+func (request responsesRequest) toGenerateRequest(id string, images *responsesImages) (aistudio.GenerateRequest, []string, error) {
 	switch request.Truncation {
 	case "", "disabled", "auto":
 	default:
 		return aistudio.GenerateRequest{}, nil, fmt.Errorf("unsupported truncation %q", request.Truncation)
 	}
-	contents, inlineInstructions, err := responsesContents(request.Input)
+	contents, inlineInstructions, err := responsesContents(request.Input, images)
 	if err != nil {
 		return aistudio.GenerateRequest{}, nil, err
 	}
@@ -340,7 +405,7 @@ func (request responsesRequest) toGenerateRequest(id string) (aistudio.GenerateR
 		instructions = append(instructions, request.Instructions)
 	}
 	instructions = append(instructions, inlineInstructions...)
-	tools, err := mapResponsesTools(request.Tools, request.ToolChoice)
+	tools, err := mapResponsesTools(images.takeTool(request.Tools, request.ToolChoice))
 	if err != nil {
 		return aistudio.GenerateRequest{}, nil, err
 	}
@@ -397,7 +462,8 @@ func (request responsesRequest) toGenerateRequest(id string) (aistudio.GenerateR
 	}, inlineInstructions, nil
 }
 
-func responsesContents(raw json.RawMessage) ([]aistudio.Content, []string, error) {
+// responsesContents 把 input 转成对话与其中的系统指令；images 见 toGenerateRequest
+func responsesContents(raw json.RawMessage, images *responsesImages) ([]aistudio.Content, []string, error) {
 	var text string
 	if err := json.Unmarshal(raw, &text); err == nil {
 		return []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: text}}}}, nil, nil
@@ -483,12 +549,16 @@ func responsesContents(raw json.RawMessage) ([]aistudio.Content, []string, error
 			}
 		case "web_search_call", "code_interpreter_call", "image_generation_call", "item_reference":
 			// 本服务自己输出的内置工具调用项（以及引用之前输出项的 item_reference）：无状态客户端会把上一轮的
-			// output 原样放回 input，原先返回 400。这些调用在上游执行，结果已体现在随后的助手消息里，跳过即可
+			// output 原样放回 input，原先返回 400。这些调用在上游执行，结果已体现在随后的助手消息里，跳过即可。
+			// 图片不在随后的消息里：图片模型把它还原成模型消息里的图片（每张单独一条），其他模型照旧跳过
+			if picture, ok := images.history(item, len(contents)); ok {
+				contents = append(contents, picture)
+			}
 		default:
 			return nil, nil, fmt.Errorf("unsupported input item type %q", item.Type)
 		}
 	}
-	return contents, instructions, nil
+	return images.arrange(contents), instructions, nil
 }
 
 // agentMessageParts 把 Codex 智能体间消息（agent_message）的 content 转为文本片段：input_text 取 text，encrypted_content 取
@@ -631,7 +701,7 @@ func buildResponsesObject(id string, created int64, request responsesRequest, re
 		output = append(output, responseFunctionCall(call, request.Tools))
 	}
 	for index, media := range result.media {
-		item, err := responseImageGenerationItem(id, index, media)
+		item, err := responseImageGenerationItem(id, index, media, request.Tools)
 		if err != nil {
 			return nil, err
 		}
@@ -682,10 +752,6 @@ func responseShell(id string, created int64, status string, request responsesReq
 	text := rawJSONValue(request.Text, map[string]any{"format": map[string]string{"type": "text"}})
 	reasoning := rawJSONValue(request.Reasoning, nil)
 	toolChoice := rawJSONValue(request.ToolChoice, "auto")
-	tools := request.Tools
-	if tools == nil {
-		tools = []responsesTool{}
-	}
 	var previousResponseID any
 	if request.PreviousResponseID != "" {
 		previousResponseID = request.PreviousResponseID
@@ -709,7 +775,7 @@ func responseShell(id string, created int64, status string, request responsesReq
 		"temperature":          request.Temperature,
 		"text":                 text,
 		"tool_choice":          toolChoice,
-		"tools":                tools,
+		"tools":                responsesToolsEcho(request.Tools),
 		"top_p":                request.TopP,
 		"truncation":           truncation,
 		"max_output_tokens":    request.MaxOutputTokens,
@@ -824,16 +890,22 @@ func responseCodeInterpreterItems(responseID string, events []aistudio.Event) []
 	return items
 }
 
-func responseImageGenerationItem(responseID string, index int, media aistudio.Media) (map[string]any, error) {
+// responseImageGenerationItem 返回一张图片的输出项；id 的写法由 responseStateStore.outputImage 反过来解析。请求的 image_generation 工具写了
+// output_format 时另带实际格式的 output_format
+func responseImageGenerationItem(responseID string, index int, media aistudio.Media, tools []responsesTool) (map[string]any, error) {
 	if !strings.HasPrefix(media.MIME, "image/") || len(media.Data) == 0 {
 		return nil, fmt.Errorf("Responses API cannot represent media %q without inline image data", media.MIME)
 	}
-	return map[string]any{
+	item := map[string]any{
 		"id":     fmt.Sprintf("ig_%s_%d", responseID, index),
 		"type":   "image_generation_call",
 		"status": "completed",
 		"result": base64.StdEncoding.EncodeToString(media.Data),
-	}, nil
+	}
+	if responsesImageFormatRequested(tools) {
+		item["output_format"] = strings.TrimSuffix(imageOutputFormat(media.MIME), "+xml")
+	}
+	return item, nil
 }
 
 func responsesCitations(citations []aistudio.Citation) []map[string]any {
@@ -918,7 +990,8 @@ type responsesPendingCode struct {
 	code  string
 }
 
-func (s *server) streamResponses(w http.ResponseWriter, r *http.Request, request responsesRequest, contents []aistudio.Content, inlineInstructions []string, id string, created int64, events <-chan aistudio.Event) {
+// streamResponses 按 SSE 写出回复，正常结束时在写最后一个事件之前调用 finished（保存续接状态等，见 handleResponses）
+func (s *server) streamResponses(w http.ResponseWriter, r *http.Request, request responsesRequest, finished func(generationResult), id string, created int64, events <-chan aistudio.Event) {
 	if err := streamHeaders(w); err != nil {
 		return
 	}
@@ -966,9 +1039,7 @@ func (s *server) streamResponses(w http.ResponseWriter, r *http.Request, request
 		_ = writer.failed(err)
 		return
 	}
-	if storesResponse(request.Store) {
-		s.storeResponseState(id, request.PreviousResponseID, contents, inlineInstructions, result)
-	}
+	finished(result)
 	if err := writer.finish(result, response); err != nil {
 		_ = writer.failed(err)
 	}
@@ -1157,7 +1228,7 @@ func (writer *responsesStreamWriter) emitToolCall(call aistudio.FunctionCall) er
 }
 
 func (writer *responsesStreamWriter) emitMedia(media aistudio.Media) error {
-	completed, err := responseImageGenerationItem(writer.id, writer.mediaCount, media)
+	completed, err := responseImageGenerationItem(writer.id, writer.mediaCount, media, writer.request.Tools)
 	if err != nil {
 		return err
 	}

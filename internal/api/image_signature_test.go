@@ -338,7 +338,18 @@ func signatureTestEntries() []signatureTestEntry {
 	responses := func(model string, history string) string {
 		return `{"model":"` + model + `","store":false,"input":[{"role":"user","content":"画"}` + history + `,{"role":"user","content":"改"}]}`
 	}
-	// Responses 的 image_generation_call 目前不还原成图片，客户端自己放进 assistant 消息
+	// responsesItems 把 output 各项原样放回 input，responsesReply 为自己把图片放进 assistant 消息的客户端
+	responsesItems := func(t *testing.T, output []any) string {
+		var history strings.Builder
+		for _, item := range output {
+			history.WriteString("," + mustJSONText(t, item))
+		}
+		return history.String()
+	}
+	responsesStreamOutput := func(t *testing.T, response string) []any {
+		events := sseData(t, response)
+		return list(entry(events[len(events)-1]["response"])["output"])
+	}
 	responsesReply := func(t *testing.T, output []any) string {
 		var content []any
 		for _, raw := range output {
@@ -416,11 +427,13 @@ func signatureTestEntries() []signatureTestEntry {
 			return assistant(t, content)
 		}},
 		{name: "Responses", path: "/v1/responses", body: responses, reply: func(t *testing.T, response string) string {
-			return responsesReply(t, list(object(t, response)["output"]))
+			return responsesItems(t, list(object(t, response)["output"]))
 		}},
 		{name: "Responses 流式", path: "/v1/responses", body: signatureTestStream(responses), reply: func(t *testing.T, response string) string {
-			events := sseData(t, response)
-			return responsesReply(t, list(entry(events[len(events)-1]["response"])["output"]))
+			return responsesItems(t, responsesStreamOutput(t, response))
+		}},
+		{name: "Responses 放进 assistant 消息", path: "/v1/responses", body: responses, reply: func(t *testing.T, response string) string {
+			return responsesReply(t, list(object(t, response)["output"]))
 		}},
 		{name: "Interactions 丢掉 thought", path: "/v1beta/interactions", body: interactions, reply: func(t *testing.T, response string) string {
 			return interactionReply(t, list(object(t, response)["steps"]), "model_output")
@@ -649,7 +662,7 @@ func TestImageSignatureEndsWithImage(t *testing.T) {
 	}
 }
 
-// TestImageSignatureSVG 分层 SVG：Chat 与 Gemini 原生入口把历史里的 SVG 改成源码文字，签名还原到这段文字上（与客户端自己带回签名时相同），PNG 预览
+// TestImageSignatureSVG 分层 SVG：Chat、Gemini 原生与 Responses 入口把历史里的 SVG 改成源码文字，签名还原到这段文字上（与客户端自己带回签名时相同），PNG 预览
 // 照常；另外几个入口的 SVG 照旧（Messages 留在文字里，Interactions 为 text/plain 内联，后者按内容认得出）
 func TestImageSignatureSVG(t *testing.T) {
 	service := &imageEventsService{events: []aistudio.Event{
@@ -665,7 +678,7 @@ func TestImageSignatureSVG(t *testing.T) {
 	for _, entry := range signatureTestEntries() {
 		want, note := fence, " | 还原的图片=2 | 还原的图片前文字=1"
 		switch {
-		case strings.HasPrefix(entry.name, "Responses"):
+		case strings.HasPrefix(entry.name, "Responses 放进"):
 			continue
 		case strings.HasPrefix(entry.name, "Messages"):
 			want, note = "assistant[text:分好层了|text:![media]("+signatureTestDataURI("image/svg+xml", []byte(svgHistorySample))+")|"+png+"]", " | 还原的图片=1"

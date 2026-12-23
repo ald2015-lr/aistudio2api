@@ -17,8 +17,9 @@ import (
 )
 
 // 本机图片格式转换：只对 NB3 范围、客户端明确要求了输出格式（Gemini 的 outputMimeType、imageOutputOptions、responseFormat.image.mimeType，
-// Interactions 的 response_format.mime_type，Chat 的 image_config.output_format、output_compression，OpenAI Images 的 output_format、
-// output_compression，见 image_options.go、interaction_image.go、openai_images.go）的请求，把模型输出的图片转成要求的 PNG 或 JPEG。
+// Interactions 的 response_format.mime_type，Chat 的 image_config.output_format、output_compression，OpenAI Images 与 Responses 的
+// image_generation 工具的 output_format、output_compression，见 image_options.go、interaction_image.go、openai_images.go、responses_image.go）
+// 的请求，把模型输出的图片转成要求的 PNG 或 JPEG。
 // 只用 Go 标准库（image/png、image/jpeg、image/draw），不引入第三方库：不编码 webp（协议层已按不转换处理），解码用 image.Decode 认得的格式
 // （PNG、JPEG，以及本进程里已注册的 GIF；webp 等解不出的按转码失败原样返回），不缩放、不裁切。SVG 与不是图片的媒体原样；转换失败或超过
 // 像素上限时这一张原样返回，写进该请求的请求日志（error 列；客户端照常收到 200，这一行请求日志与用量账本按失败记）、排查记录与运行日志
@@ -44,7 +45,7 @@ func convertImageEvents(ctx context.Context, events <-chan aistudio.Event, forma
 	return convertImageEventsKeeping(ctx, events, format, nil)
 }
 
-// convertedImages 按顺序记下一次回复里各张图片（convertibleImage 的事件）在转换格式之前的内容。续接状态由本服务保存的入口（Interactions）据此保存
+// convertedImages 按顺序记下一次回复里各张图片（convertibleImage 的事件）在转换格式之前的内容。续接状态由本服务保存的入口（Interactions、Responses）据此保存
 // 模型原来的输出：PNG 往往比 JPEG 大几倍，存转换后的图更容易超过续接状态落盘的上限；转成 JPEG 的图再作为下一轮的底图则多一次有损压缩
 type convertedImages struct {
 	originals []*aistudio.Media

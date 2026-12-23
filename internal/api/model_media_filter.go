@@ -29,8 +29,8 @@ import (
 // 去掉后不再按预填充补续写提示，前后的模型消息照常合并）。用户消息与工具结果里的媒体不动。生成请求在请求日志写一行 WARN（个数与类型，
 // 见 modelMediaDroppedNote）。原项目在 CountTokens 里还按原位置补零还原逐轮计数，本服务的计数只回总数，没有这一步。
 //
-// Gemini 原生与 OpenAI Chat 入口（含 Gemini countTokens）在此之前已把模型历史里的 SVG 改为源码文字（svg_history.go），这里看到的是文字 part；
-// 规则本身不变，Messages、Responses、Interactions 入口的 SVG 照旧按上面的规则处理
+// Gemini 原生与 OpenAI Chat 入口（含 Gemini countTokens）与用了出图写法的 Responses 请求在此之前已把模型历史里的 SVG 改为源码文字
+// （svg_history.go），这里看到的是文字 part；规则本身不变，其余入口与请求的 SVG 照旧按上面的规则处理
 
 // modelHistoryMediaMIME 为上游 GenerateContent（含 Drive 上传）直接接受的非 text/* 模型历史内联媒体类型，取自原项目 92c47fb 的表；
 // 图片在这里只是兜底（按文件头认得出的图片与 GIF 不查这张表）

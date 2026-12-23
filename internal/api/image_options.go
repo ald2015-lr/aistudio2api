@@ -108,7 +108,7 @@ type outputImageFormat struct {
 	MIME        string
 	Compression *int
 	// KeepFullQuality 表示压缩质量为 100 时，已经是 JPEG 的图片原样返回、不重新压缩：100 是 OpenAI Images 的 output_compression 默认值，客户端把
-	// 默认值写出来时不该换来一张更大又重新压缩过的图。只有 OpenAI Images 入口设；Gemini 与 Chat 照旧按 100 重新压缩
+	// 默认值写出来时不该换来一张更大又重新压缩过的图。只有 OpenAI Images 与 Responses 的 image_generation 工具设；Gemini 与 Chat 照旧按 100 重新压缩
 	KeepFullQuality bool
 }
 
@@ -329,6 +329,11 @@ type imageModelLookup func() (model aistudio.Model, ok bool)
 func (lookup imageModelLookup) v3() bool {
 	model, ok := lookup()
 	return ok && aistudio.ImageV3Model(model)
+}
+
+// imageOutputModel 判断目录行是图片模型：能力码 21，没有视频码 20（NB3 与旧图片模型都算，Omni 与视频模型不算）
+func imageOutputModel(model aistudio.Model) bool {
+	return model.Capabilities["image_route"] && !model.Capabilities["video_route"]
 }
 
 // noteModelName 返回说明里写的模型名（model、ok 为查到的目录行）：目录 ID；查不到时为请求的名称，末尾的 [1m] 按 applyModelAlias 的去法去掉，
@@ -676,7 +681,7 @@ func (s *server) applyChatImageConfig(ctx context.Context, request *aistudio.Gen
 		return nil, nil
 	}
 	model, ok := s.requestCatalogModel(ctx, request.Model)
-	if !ok || !model.Capabilities["image_route"] || model.Capabilities["video_route"] {
+	if !ok || !imageOutputModel(model) {
 		name := strings.TrimSpace(request.Model)
 		if ok {
 			name = model.ID

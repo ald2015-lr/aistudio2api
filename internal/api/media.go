@@ -252,7 +252,8 @@ func applyOpenAIImageModelOptions(
 	if format := strings.ToLower(strings.TrimSpace(fields.outputFormat)); format != "" && format != "png" {
 		notes = append(notes, fmt.Sprintf("图片 output_format=%s：本服务不转码，按模型输出的格式原样返回（响应的 output_format 为实际格式）", format))
 	}
-	request.Config.ImageConfig, request.Notes = image, notes
+	request.Config.ImageConfig = image
+	request.Notes = append(request.Notes, notes...)
 	return nil, nil
 }
 

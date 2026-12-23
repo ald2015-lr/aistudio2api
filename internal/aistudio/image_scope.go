@@ -84,8 +84,8 @@ func nb3Notes(request GenerateRequest, entry modelEntry) []string {
 
 // ImageV3Size512Note 为 NB3 范围的请求要求 512 分辨率、改按 1K 发送时写进请求日志的说明（docs/logging.md “API 请求”一节）：官方说明
 // Nano Banana 3 不支持 512，最小为 1K。说的是公开 API，没有写明会怎么报错；AI Studio 网页协议是否同样不收没有证实，所以改成能收的一档照常发送。
-// 目录行的分辨率列表里有 512 时同样改，以官方说明为准。各入口在选中账户之后由 prepareImageConfigForAccount 统一改；/v1/images/generations
-// 按 size 选档时在协议层就改（见 api 的 openAIImageV3Config）
+// 目录行的分辨率列表里有 512 时同样改，以官方说明为准。各入口在选中账户之后由 prepareImageConfigForAccount 统一改；OpenAI Images 与 Responses 的
+// image_generation 工具按 size 选档时在协议层就改（见 api 的 openAIImageV3Config）
 const ImageV3Size512Note = "Nano Banana 3 不支持 512 分辨率（官方说明），按最小的 1K 发送"
 
 // imageSize512 判断客户端写的分辨率是 512：取值 512，或 Gemini 的枚举名（imageConfig 的 imageSize 不换枚举名，原样到这里）

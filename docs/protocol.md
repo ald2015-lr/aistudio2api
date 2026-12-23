@@ -660,10 +660,10 @@ OpenAI Chat 与 Gemini GenerateContent 共用一份本进程签发的函数调�
 图片模型的思考签名（`internal/api/image_signature.go`，只对 NB3 范围的图片模型）：公开 API 的官方说明里，回复中每张图片都带签名，图片之前有文字时思考之后的第一段文字也带签名，多轮改图时要原样带回；Google Cloud 一侧写明 Nano Banana 3 缺了返回 400，Gemini Developer API 一侧只说可能失败。AI Studio 网页协议缺签名时是否拒绝、甲账户签发的签名由乙账户带回时是否接受都没有证实（没有公开资料，也没有实测）。签名只有 Gemini 原生与 Interactions 能交给客户端，OpenAI Chat、Messages、Responses 的图片没有放签名的地方，中转把 Gemini 回复转成 Markdown 时也会丢掉，所以本服务另做登记与还原：
 
 - 登记：五个生成入口（流式与非流式）与 `/v1/images/generations`、`/v1/images/edits`（先出图、再到聊天接口里接着改的客户端）在图片交给客户端之前，按作用域（同上：目录模型名、号池、API key 摘要）加图片内容的 SHA-256 登记它的签名，内容为客户端收到的字节（在本机转换过格式的登记转换之后的）。同一次回复里第一张图片之前的文字，签名记在这张图片的记录里，不单独按文字登记：作用域分不出对话，“这是图片”这类短句单按文字还原会套上别的对话的签名。上游没有给签名的图片也记下“没有签名”；没有图片的回复不登记。
-- 还原：整理分轮、解析模型名之后（五个生成入口共用的 `prepareGenerate`），给 assistant（model）消息里没有签名或只有占位值的图片补回；它前面的文字与登记时相同（不计首尾空白；客户端拆成几段带回时连起来比较）而没有签名的同样补回。客户端带回的真实签名不动。Gemini 原生与 OpenAI Chat 入口把历史里的 SVG 改成源码文字，签名补在这段文字上，与客户端自己带回签名时相同。`countTokens` 不还原。
+- 还原：整理分轮、解析模型名之后（五个生成入口共用的 `prepareGenerate`），给 assistant（model）消息里没有签名或只有占位值的图片补回；它前面的文字与登记时相同（不计首尾空白；客户端拆成几段带回时连起来比较）而没有签名的同样补回。客户端带回的真实签名不动。Gemini 原生与 OpenAI Chat 入口（以及用了出图写法的 Responses 请求）把历史里的 SVG 改成源码文字，签名补在这段文字上，与客户端自己带回签名时相同。`countTokens` 不还原。
 - 还原不到时图片照原样发送，请求日志写一行 WARN（见 [logging.md](logging.md)）。不写 `skip_thought_signature_validator`：官方只给函数调用写了这个用法。也不改成用户消息里的参考图。
 - 存储：只在本进程的内存里，与函数调用的签名分开，签名合计最多 256 MiB、最多 2048 张图片，超过时从最久没用的淘汰，24 小时没有用到的删除；单条超过 256 MiB 的不登记。官方说明 2K PNG 的签名可以超过 2000 万字符，所以按字节限制。
-- Responses 无状态多轮里的 `image_generation_call` 目前不还原成图片（见 [OpenAI Responses](#openai-responses)）；客户端自己把图片放进 assistant 消息的照上面的规则还原。带 `previous_response_id`、`previous_interaction_id` 的续接由本服务保存历史，签名本来就在。
+- Responses 无状态多轮里的 `image_generation_call` 在图片模型上还原成模型消息里的图片（见 [Responses 的出图写法](#responses-的出图写法)），签名照上面的规则补回；客户端自己把图片放进 assistant 消息的同样。带 `previous_response_id`、`previous_interaction_id` 的续接，以及只带 `id` 引用的图片（带了内容而与保存的完全相同的也算），由本服务保存的历史给出，签名本来就在。
 
 Anthropic redacted thinking block 以 `data` 承载同一份不透明状态；适配器在输入与输出两侧保留该值。正文块打开时单独到达的签名（流式与非流式）先暂存，正文块结束后按到达顺序输出为 `redacted_thinking`，与上一个相同的签名只输出一次，正文不会被切成多个文本块；随后是不带签名的工具调用时排在该调用之后输出（紧挨在 `tool_use` 前的 `redacted_thinking` 回传时会成为该调用的签名）。正文分片自带的签名不输出。
 
@@ -2083,7 +2083,7 @@ Anthropic assistant prefill 以最后一条 `assistant` message 表示。AI Stud
 
 模型历史里上游不接受的内联媒体：五个生成入口与两个计数入口整理分轮的第一步（`normalizeTurnSplits`，在恢复本服务媒体链接之后，在预填充判断、Drive 上传与 WAA binding 之前）检查 assistant（model）消息里的内联媒体，参照上游 Mag1cFall/AIStudio2API e4e958b、92c47fb，按本服务的情况改写：按文件头认得出的图片（PNG、JPEG、WebP、HEIC、HEIF、BMP、TIFF）保留，MIME 改成标准写法（`image/jpg`、`application/octet-stream` 等标错类型的图片原先每轮都被拒）；GIF 原样保留（Omni 在选号前转成 PNG，其他模型原样发送）；其余按上游的类型表处理：`text/*`，JSON、ipynb、PDF、zip、HWP、Office 与 ODF 文档，AAC、AIFF、A-law、FLAC、L16、M4A、MP3、MP4、MPEG、μ-law、OGG、Opus、PCM、S16LE、WAV（含 `audio/wave`、`audio/x-wav`）、WebM 音频，MP4、MPEG、MOV、QuickTime、AVI（`video/avi`）、FLV、MPG、WebM、WMV（`video/wmv`）、3GPP 视频，PNG、JPEG、WebP、HEIC、HEIF 图片；按去掉参数的基础类型判断（AVI、WMV 的另一种写法 `video/x-msvideo`、`video/x-ms-wmv` 按表里的 `video/avi`、`video/wmv` 算：本服务媒体目录提供 `.avi`、`.wmv` 时用这两种写法，Omni 回传自己生成的这类视频链接恢复出的就是它们），发出的 MIME 原样不改（如 `audio/L16;codec=pcm;rate=24000`），在表里且数据不为空的保留，其余（`application/octet-stream` 的二进制、AVIF、7z、Matroska、`audio/x-m4a` 等）去掉。去掉的 part 带思考签名时留一个只带签名的 part；从本服务媒体链接恢复的换回恢复前的链接文本，与恢复时拆开的前后文本合并回一段；去掉后没有内容的 assistant 消息整条不发（前后的 assistant 消息照常合并，末尾的这种消息去掉后不再按预填充补续写提示）。用户消息与工具结果里的媒体不动。原先这类媒体原样发出、上游返回 400，客户端每轮都回传同一段历史，整段会话从此每轮 400，Playground 上每次尝试还先把它上传 Drive。生成请求去掉了媒体时在请求日志写一行 WARN `模型历史里有 <N> 个上游不接受的内联媒体，已去掉、不发给上游（…） | 类型=<基础类型> <个数>、…`，只写个数与去掉参数的类型，不写媒体内容；Gemini `countTokens` 与 Anthropic `count_tokens` 计数的内容与生成请求发出的相同（只回总数，不像上游那样按原位置还原逐轮计数）。上游对 assistant 消息里的 BMP、TIFF、GIF 收不收没有核实，这三种维持原样。
 
-模型历史里的 SVG（只在 Gemini 原生与 OpenAI Chat 入口，含 Gemini `countTokens`，计数与实际发送的内容一致）：assistant（model）消息里模型生成过的 SVG（Nano Banana 3 的分层 SVG 等）在恢复本服务媒体链接之后（从链接恢复出的也算）、整理分轮之前改成一段 ```` ```svg ```` 源码文字 part（`svg_history.go`），模型读到的是源码，能接着改。三种写法都改：Gemini 原生 model 轮的 `inlineData`、Chat assistant 消息里结构化的 `image_url` data URI（这两种解析时声明的类型不是文本、内容却是文本，已按 `text/plain` 内联，原先在 Playground 上每次尝试先上传 Drive；内容判不成文本、仍为 `image/svg+xml` 的原先由上一段的整理去掉并写 WARN），以及正文里的 Markdown 图片 `![…](data:image/svg+xml;base64,…)`（原先整段 Base64 当文字发回，见下文 Markdown 图片的拆分）。判断：去掉参数的类型为 `image/svg+xml` 或 `text/plain`，数据是合法 UTF-8，去掉 BOM 与前后空白后以 `<svg` 或 `<?xml` 开头，且第一个元素是 `svg`（跳过 XML 声明、处理指令、注释与 DOCTYPE，`<svg` 后紧跟空白、`>` 或 `/`），不超过 256 KiB（约 6～8 万 token）；超过上限的、声明为 SVG 而数据是 PNG 等图片的、根元素不是 `svg` 的 XML 文档（draw.io 的 `mxfile`、XHTML 等）不改，照旧按上一段与 Markdown 图片的规则处理；Markdown 写在围栏代码或行内代码里的同样不拆。带思考签名的保留签名。换成文字 part 而不是上游原项目的 `text/plain` 内联块：内联块在 Playground 上要先上传 Drive，文字 part 不涉及上传。用户消息与工具结果里的 SVG 不动，照原先的规则发送。改了内联数据形式的 SVG 时生成请求在请求日志写一行 INFO `模型历史里有 <N> 个 SVG 改为源码文字发送`（Markdown 形式在解析请求时改写，不计入）。SVG 源码作为文字进入 WAA binding 原文（`bindingPrompt` 本身不变）：原先内联数据形式的这段 SVG 作为附件进入（上传 Drive 后为文件 ID，没有 Drive 授权时为原字节的 Base64），Markdown 写法整段 Base64 文字进入，现在都是源码文字。Messages、Responses、Interactions 入口不做这一步，发往上游的内容与原先相同（内容是文本的 SVG 照旧按 `text/plain` 内联，判不成文本的照旧去掉并写 WARN，Messages 正文里的 Markdown SVG 照旧当文字发送）。
+模型历史里的 SVG（Gemini 原生与 OpenAI Chat 入口，含 Gemini `countTokens`，计数与实际发送的内容一致；另有 Responses 里用了[出图写法](#responses-的出图写法)的请求）：assistant（model）消息里模型生成过的 SVG（Nano Banana 3 的分层 SVG 等）在恢复本服务媒体链接之后（从链接恢复出的也算）、整理分轮之前改成一段 ```` ```svg ```` 源码文字 part（`svg_history.go`），模型读到的是源码，能接着改。三种写法都改：Gemini 原生 model 轮的 `inlineData`、Chat assistant 消息里结构化的 `image_url` data URI（这两种解析时声明的类型不是文本、内容却是文本，已按 `text/plain` 内联，原先在 Playground 上每次尝试先上传 Drive；内容判不成文本、仍为 `image/svg+xml` 的原先由上一段的整理去掉并写 WARN），以及正文里的 Markdown 图片 `![…](data:image/svg+xml;base64,…)`（原先整段 Base64 当文字发回，见下文 Markdown 图片的拆分）。判断：去掉参数的类型为 `image/svg+xml` 或 `text/plain`，数据是合法 UTF-8，去掉 BOM 与前后空白后以 `<svg` 或 `<?xml` 开头，且第一个元素是 `svg`（跳过 XML 声明、处理指令、注释与 DOCTYPE，`<svg` 后紧跟空白、`>` 或 `/`），不超过 256 KiB（约 6～8 万 token）；超过上限的、声明为 SVG 而数据是 PNG 等图片的、根元素不是 `svg` 的 XML 文档（draw.io 的 `mxfile`、XHTML 等）不改，照旧按上一段与 Markdown 图片的规则处理；Markdown 写在围栏代码或行内代码里的同样不拆。带思考签名的保留签名。换成文字 part 而不是上游原项目的 `text/plain` 内联块：内联块在 Playground 上要先上传 Drive，文字 part 不涉及上传。用户消息与工具结果里的 SVG 不动，照原先的规则发送。改了内联数据形式的 SVG 时生成请求在请求日志写一行 INFO `模型历史里有 <N> 个 SVG 改为源码文字发送`（Markdown 形式在解析请求时改写，不计入）。SVG 源码作为文字进入 WAA binding 原文（`bindingPrompt` 本身不变）：原先内联数据形式的这段 SVG 作为附件进入（上传 Drive 后为文件 ID，没有 Drive 授权时为原字节的 Base64），Markdown 写法整段 Base64 文字进入，现在都是源码文字。Messages、Interactions 入口与没有用出图写法的 Responses 请求不做这一步，发往上游的内容与原先相同（内容是文本的 SVG 照旧按 `text/plain` 内联，判不成文本的照旧去掉并写 WARN，Messages 正文里的 Markdown SVG 照旧当文字发送）。
 
 流式请求在写出响应头前最多等待首个事件 10 秒（主用模型为对应列表的排队上限加 5 秒与 10 秒中的较大者，按请求的号池取：`/ultra` 与 `/pro` 上的 `ULTRA_PRIMARY_MODELS` 为 `ULTRA_PRIMARY_QUEUE_WAIT`，普通路径上的 `PRIMARY_MODELS` 为 `PRIMARY_QUEUE_WAIT`，`ULTRA_EXCLUSIVE=false` 时普通路径上只在 Ultra 列表里的模型为 `ULTRA_PRIMARY_QUEUE_WAIT`；其他模型为 `OTHER_QUEUE_WAIT` 与出口限流时的出口排队上限中较长者加 5 秒，默认 35 秒，两者都没有时 10 秒）：首个事件之前出现的参数错误、无可用账号、全部冷却、号池繁忙、Ultra 主用模型额度不足、降级拒绝等错误按非流式返回 HTTP 状态与官方格式的错误对象；等待期内没有事件时照常开始推流，之后的错误仍在流内返回（号池繁忙的 429 以 HTTP 状态返回同样是尽力而为：排队预算整个请求共用一份，主用模型的换号重试与退避都计入，通常早于这个等待；其他模型的预算只计选号时的排队，失败的尝试、换号退避与出口排队不计、截止时间随之延后：出口排队结束时这段等待同步延长同样的时长，取得账号之后到回到排队之前（尝试本身、失败处理与换号退避）不按这段等待写出响应头、回到排队时按那段时长延长（`StreamStartHold.BeginAway`、`EndAway`），尝试跨过原来写出响应头的时刻、失败后再排队超限同样以 HTTP 状态返回，代价是首个事件来得慢的请求要到首个事件才写出响应头（合计仍不超过 50 秒）；Ultra 主用模型的请求自己现场冷启动时，等待按启动时长延后（启动期间不开始推流；合计不超过 `INIT_TIMEOUT`，且从调用生成服务算起扣住响应头合计不超过 50 秒，主用模型的等待本身超过 50 秒时也按 50 秒，见本节后面的“首个事件之前扣住响应头”），冷启动后才遇到的额度不足通常同样以 HTTP 状态返回；普通号池的主用模型在请求自己现场冷启动或候选冷却延后了截止时间而晚于这个等待时，在流内返回）。既没有系统提示也没有对话内容的请求在选择账户前返回 400。
 
@@ -2261,6 +2261,7 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 | Gemini GenerateContent | `generationConfig.imageConfig:{aspectRatio,imageSize,background,task,outputMimeType,outputCompressionQuality,imageOutputOptions:{mimeType,compressionQuality}}`；`generationConfig.responseFormat`（单个对象或数组）的 `image:{aspectRatio,imageSize,background,mimeType}`；snake_case 键名同样接受。规则见 [Gemini GenerateContent](#gemini-generatecontent) 的 image 一行与 NB3 背景与任务、输出格式两段；用户消息里图片的参考图角色 `contents[].parts[].imageMetadata.referenceType` 见同一节的“NB3 范围的参考图角色” |
 | Gemini Interactions | `response_format` 里 `type` 为 `image` 的一项 `{aspect_ratio,image_size,background,mime_type}`，`generation_config.image_config:{task,aspect_ratio,image_size}`；图片的参考图角色写在 `annotations` 里。规则见 [Gemini Interactions](#gemini-interactions) |
 | OpenAI Chat Completions | 顶层 `image_config:{aspect_ratio,image_size,background,task,output_format,output_compression}`（本服务的扩展字段，OpenAI SDK 的 `extra_body` 会合并到顶层）；别名为顶层 `imageConfig` 与 `extra_body.google.image_config`，见下文“Chat 的三种写法”；输出格式见下文“本机输出格式转换” |
+| OpenAI Responses | `image_generation` 工具的 `size`、`quality`、`background`、`output_format`、`output_compression`，见 [Responses 的出图写法](#responses-的出图写法) |
 
 Chat 的图片设置按原文收下，模型名解析之后按合并目录（各账户目录合并的结果；模型名按目录 ID 及后缀、`long-`/`full-` 前缀的写法解析，解析不到时再按目录别名查，与 Gemini 相同）分三种处理（下表以 `image_config` 为例，别名相同，报错与说明写客户端用的字段名）：
 
@@ -2282,11 +2283,11 @@ Chat 的图片设置按原文收下，模型名解析之后按合并目录（各
 - **校验**：NB3 对每一处都校验，写错返回 400，例如 `imageConfig.imageSize must be a string`、`extra_body.google.image_config.background must be auto, opaque or transparent`。
 - **旧图片模型**：两种别名与 `image_config` 一样，宽高比、分辨率生效（原先忽略）。
 
-`image_size` 去掉首尾空白，`512`、`1k`、`2k`、`4k`、`8k` 不分大小写换成 `512`、`1K`、`2K`、`4K`、`8K`，其他写法（如 `768x512`）原样发送，是否接受由上游决定（与 Gemini 的 `imageSize` 相同）；`aspect_ratio` 去掉首尾空白后原样发送。NB3 的 `image_size:"auto"` 不发尺寸、由模型决定（只写了 `auto` 时不发 field 27）；合并目录判为 NB3 而这次所选账户的目录行不在 NB3 范围时，`auto` 不发送（按没写处理，例如旧编码器默认 `[null,"1K"]`），请求日志写一行说明（Gemini 写的 `imageSize:"auto"` 不受这条影响，照旧原样交给编码层）。背景与任务发送前同样按所选账户的目录行与通道再定（Build 不带、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务，见 Gemini 一节）；任务真的发送时请求不带工具（官方说明这两种任务不带工具，含 `-online` 追加的联网搜索），请求日志记一行（见[函数与 Google 工具](#函数与-google-工具)）；Chat 写的各项都被清掉时与没写 `image_config` 相同。例如 NB3（账户有码 102）收到 `image_config:{aspect_ratio:"16:9",image_size:"4k",background:"transparent"}` 时 field 27 为 `["16:9","4K",2]`，`{task:"svg_layering"}` 为 `[null,"2K",null,2]`，回复里是 SVG 与 PNG 预览两张 Markdown 图片。流式与非流式相同；错误在选号前返回（OpenAI 格式，`invalid_request_error`）。Anthropic Messages、Responses 等其他格式没有这些字段（写了照旧忽略）。经 new-api 时用 `imageConfig` 或 `extra_body.google.image_config`（见上文），其他中转两种都不转发时需直连，或把设置写进[模型名后缀](#图片模型名后缀nb3)。
+`image_size` 去掉首尾空白，`512`、`1k`、`2k`、`4k`、`8k` 不分大小写换成 `512`、`1K`、`2K`、`4K`、`8K`，其他写法（如 `768x512`）原样发送，是否接受由上游决定（与 Gemini 的 `imageSize` 相同）；`aspect_ratio` 去掉首尾空白后原样发送。NB3 的 `image_size:"auto"` 不发尺寸、由模型决定（只写了 `auto` 时不发 field 27）；合并目录判为 NB3 而这次所选账户的目录行不在 NB3 范围时，`auto` 不发送（按没写处理，例如旧编码器默认 `[null,"1K"]`），请求日志写一行说明（Gemini 写的 `imageSize:"auto"` 不受这条影响，照旧原样交给编码层）。背景与任务发送前同样按所选账户的目录行与通道再定（Build 不带、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务，见 Gemini 一节）；任务真的发送时请求不带工具（官方说明这两种任务不带工具，含 `-online` 追加的联网搜索），请求日志记一行（见[函数与 Google 工具](#函数与-google-工具)）；Chat 写的各项都被清掉时与没写 `image_config` 相同。例如 NB3（账户有码 102）收到 `image_config:{aspect_ratio:"16:9",image_size:"4k",background:"transparent"}` 时 field 27 为 `["16:9","4K",2]`，`{task:"svg_layering"}` 为 `[null,"2K",null,2]`，回复里是 SVG 与 PNG 预览两张 Markdown 图片。流式与非流式相同；错误在选号前返回（OpenAI 格式，`invalid_request_error`）。Anthropic Messages、Responses 没有这些字段（写了照旧忽略），Responses 的写法是 `image_generation` 工具。经 new-api 时用 `imageConfig` 或 `extra_body.google.image_config`（见上文），其他中转两种都不转发时需直连，或把设置写进[模型名后缀](#图片模型名后缀nb3)。
 
 NB3 不支持 512 分辨率：官方分辨率一节点名 NB3 不支持，没有写收到时怎么报错；说的是公开 API，AI Studio 网页协议是否同样不收没有证实。所选账户的目录行属于 NB3 范围时，各入口（Gemini、Chat、模型名后缀 `-512`、Interactions）写的 `512`（去掉首尾空白，含 `IMAGE_SIZE_FIVE_TWELVE`）改按最小的 `1K` 发送，Playground 与 Build 相同，不管目录的分辨率列表有没有 512，请求日志写一行说明；目录行不在范围的账户与旧图片模型照旧原样发送。
 
-OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）的 `size`、`quality`、`background`、`output_format`、`output_compression` 对 NB3 的映射见 [NB3 的图片请求](#nb3-的图片请求)。
+OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）与 Responses 的 `image_generation` 工具的 `size`、`quality`、`background`、`output_format`、`output_compression` 对 NB3 的映射见 [NB3 的图片请求](#nb3-的图片请求)。
 
 本机输出格式转换（只对 NB3 范围，原项目 v0.4.1；只用 Go 标准库，不引入第三方库）：客户端明确要求 PNG 或 JPEG、模型给的是另一种时，本服务在返回前把图片转成要求的格式；输出格式不发给上游。
 
@@ -2436,7 +2437,7 @@ Chat SSE 顺序：
 | `input` | string 或 input item 数组 |
 | `instructions` | 顶层 system instruction |
 | `stream` | boolean |
-| `tools`、`tool_choice` | function、namespace 与 Google tools；namespace 内的 function 以 `命名空间.函数名` 的全名发给上游（不同命名空间可以有同名函数），调用结果还原为原函数名并以 `namespace` 字段标明所属命名空间，全名重复时返回 400；名为 `functions` 的命名空间是默认命名空间，其中的函数与顶层函数相同、按原名发送（与上游 Mag1cFall/AIStudio2API a68acad 相同，原先拼成 `functions.<名>`）；choice 为 auto/none/required/指定函数 |
+| `tools`、`tool_choice` | function、namespace 与 Google tools；namespace 内的 function 以 `命名空间.函数名` 的全名发给上游（不同命名空间可以有同名函数），调用结果还原为原函数名并以 `namespace` 字段标明所属命名空间，全名重复时返回 400；名为 `functions` 的命名空间是默认命名空间，其中的函数与顶层函数相同、按原名发送（与上游 Mag1cFall/AIStudio2API a68acad 相同，原先拼成 `functions.<名>`）；choice 为 auto/none/required/指定函数。图片模型另认 `image_generation`，见[下文](#responses-的出图写法) |
 | `temperature`、`top_p`、`max_output_tokens` | 生成参数 |
 | `top_k` | 扩展字段，与 Chat 相同；响应对象不回显 |
 | `reasoning` | `{"effort":"..."}` |
@@ -2448,7 +2449,7 @@ Chat SSE 顺序：
 | `store` | 省略/`true` 保存续接节点（写进状态库 `response_states`，重启后仍可续接，表里是明文对话，见下文“续接状态”）；`false` 只返回本次结果，也不写库 |
 | `video_config` | Omni 视频设置扩展字段，与 Chat 相同 |
 
-input item 字段为 `type`、`role`、`content`、`call_id`、`name`、`namespace`、`arguments`、`output`、`encrypted_content`、`status`。`reasoning` 项的 `encrypted_content` 作为随后 `function_call` 的思考签名；没有 `encrypted_content` 的 `reasoning`（只带摘要）不清掉之前待用的签名（原先清掉，随后的调用丢了签名）。`function_call_output` 的 `status` 为 `incomplete` 时结果包成 `{"status":"incomplete","output":<结果>}` 发送，让模型知道结果不完整，其他 `status` 不影响内容（这两条与上游 Mag1cFall/AIStudio2API 529043e 相同）。`function_call` 的 `namespace` 与声明相同换算：为空或 `functions`（Codex 给顶层函数的调用记这个默认命名空间）时用原名，其余为 `命名空间.函数名`，历史调用名与声明一致。支持 message、`function_call`、`function_call_output`、reasoning 与 `agent_message` item（Codex 多智能体会话里智能体之间的消息，按 user 轮发送：`content` 中 `input_text` 的 `text` 与 `encrypted_content` 的 `encrypted_content` 依次作为文本 Part，空文本与普通 message 一样省略（全部为空时这一轮不发送），其他类型返回 400；与上游 Mag1cFall/AIStudio2API 42fa603 相同，原先整个请求返回 400）；`function_call.arguments` 为空时按 `{}`，不是 JSON object 时与 Chat 相同包成 `{"_raw":"<原文>"}`，不返回 400；无状态客户端把上一轮输出放回 input 时，`web_search_call`、`code_interpreter_call`、`image_generation_call` 与 `item_reference` 按已在上游执行的调用跳过。message content Part：
+input item 字段为 `type`、`role`、`content`、`call_id`、`name`、`namespace`、`arguments`、`output`、`encrypted_content`、`status`，以及 `image_generation_call` 的 `id`、`result`。`reasoning` 项的 `encrypted_content` 作为随后 `function_call` 的思考签名；没有 `encrypted_content` 的 `reasoning`（只带摘要）不清掉之前待用的签名（原先清掉，随后的调用丢了签名）。`function_call_output` 的 `status` 为 `incomplete` 时结果包成 `{"status":"incomplete","output":<结果>}` 发送，让模型知道结果不完整，其他 `status` 不影响内容（这两条与上游 Mag1cFall/AIStudio2API 529043e 相同）。`function_call` 的 `namespace` 与声明相同换算：为空或 `functions`（Codex 给顶层函数的调用记这个默认命名空间）时用原名，其余为 `命名空间.函数名`，历史调用名与声明一致。支持 message、`function_call`、`function_call_output`、reasoning 与 `agent_message` item（Codex 多智能体会话里智能体之间的消息，按 user 轮发送：`content` 中 `input_text` 的 `text` 与 `encrypted_content` 的 `encrypted_content` 依次作为文本 Part，空文本与普通 message 一样省略（全部为空时这一轮不发送），其他类型返回 400；与上游 Mag1cFall/AIStudio2API 42fa603 相同，原先整个请求返回 400）；`function_call.arguments` 为空时按 `{}`，不是 JSON object 时与 Chat 相同包成 `{"_raw":"<原文>"}`，不返回 400；无状态客户端把上一轮输出放回 input 时，`web_search_call`、`code_interpreter_call`、`image_generation_call` 与 `item_reference` 按已在上游执行的调用跳过（图片模型把其中的图片还原出来，见[下文](#responses-的出图写法)）。message content Part：
 
 | type | 字段 |
 | --- | --- |
@@ -2468,6 +2469,7 @@ Responses tool 字段：
 | `web_search`、`web_search_2025_08_26`、`web_search_preview`、`web_search_preview_2025_03_11` | `search_context_size`、`user_location`、`filters.allowed_domains` 以系统指令提示传给上游（软约束） |
 | `image_search`、`url_context`、`google_maps` | `type` |
 | `code_interpreter` | `container` 可省略、为 `"auto"`，或为 `{"type":"auto","file_ids":[]}`；非空 `file_ids` 返回 400 |
+| `image_generation` | 只有图片模型认，见下文；其他模型返回 400 `unsupported tool type "image_generation"` |
 
 响应 shell 的字段始终存在：
 
@@ -2509,7 +2511,7 @@ output item 联合类型：
 | `message` | `id`、`status`、`role:"assistant"`、`content:[{type:"output_text",text,annotations}]` |
 | `function_call` | `id`、`status`、`call_id`、`name`、`arguments` |
 | `code_interpreter_call` | `id`、`status`、`code`、`container_id:"aistudio"`、`outputs:[{type:"logs",logs}]` |
-| `image_generation_call` | `id`、`status`、Base64 `result` |
+| `image_generation_call` | `id`（`ig_<响应 ID>_<序号>`）、`status`、Base64 `result`；请求的 `image_generation` 工具写了 `output_format` 时另有 `output_format` |
 | `web_search_call` | `id`、`status`、`action` |
 
 `web_search_call.action` 为 `{"type":"search","query":"...","sources":[{"type":"url","url":"..."}]}`，query 按首次出现去重，sources 按 URI 去重。`code_interpreter_call.status` 在没有结果时为 `incomplete`，成功结果为 `completed`，非 `OUTCOME_OK` 结果为 `failed`；stdout 写入 `outputs[].logs`，失败文本加 `stderr:` 前缀。流式 `output_item.added` 使用 `in_progress`，对应 `output_item.done` 使用最终状态。
@@ -2549,6 +2551,31 @@ Responses usage：
 | `response.completed`、`response.incomplete`、`response.failed` | 完整 `response` |
 
 web search 发生时，search call item 排在 message 前；无 grounding query 时只输出 message。已产生的 delta 在 `response.failed` 前保持原顺序。
+
+#### Responses 的出图写法
+
+图片模型（能力码 21、没有视频码 20，NB3 与旧图片模型都算）认 OpenAI 的图片生成写法（`internal/api/responses_image.go`）。模型按合并目录判断，认目录 ID 与目录别名，不认图片后缀（`-4k` 等，原名转发）。文本模型、Omni、目录里查不到或目录取不到时照旧：工具与指定它的 `tool_choice` 返回 400，`image_generation_call` 跳过。Interactions 没有这种写法，照旧返回 400。
+
+| 写法 | 处理 |
+| --- | --- |
+| `tools` 里的 `{"type":"image_generation"}` | 图片模型本来就会出图，这个工具不发给上游，其余工具照常。`size`、`quality`、`background`、`output_format`、`output_compression` 与 `/v1/images/generations` 同一套映射（NB3 见 [NB3 的图片请求](#nb3-的图片请求)，旧图片模型只认 `size` 与 `quality`）；都没写时 NB3 发往上游的请求与没有这个工具时相同。带了它就是图片请求，旧图片模型与 `/v1/images/generations` 一样不加零宽随机后缀、不提高最大输出，额度用完不按 `MODEL_FALLBACKS` 改用文本模型。写错返回 400，文案前面加 `image_generation tool: `。声明了几个时取最后一个 |
+| `input_image_mask` | 不支持，忽略，请求日志记一行；只改一部分用 [`/v1/images/edits`](#图片编辑) |
+| `action`、`model`、`moderation`、`input_fidelity`、`partial_images` 等 | 忽略 |
+| `tool_choice` | `{"type":"image_generation"}`（没有声明工具也认）、列出它的 `{"type":"allowed_tools"}`，以及声明了它时的 `required`，都按 `auto` 发送；`allowed_tools` 没有列出的其他工具不发。`auto`、`none` 与指定函数照原来的规则。没有列出它的 `allowed_tools` 照旧返回 400 |
+
+响应：`tools` 与 `tool_choice` 照客户端写的回显（工具只回显上面映射的五个字段）。写了 `output_format` 时，每个 `image_generation_call` 输出项另带 `output_format`，值为这张图片的实际格式（OpenAI 的输出项也有这个字段）；没写时没有。要求 `svg` 时按分层 SVG 任务发送，SVG 与 PNG 预览各是一个输出项，顺序照模型给的；有图片而没有 SVG 时运行日志与排查记录写一行。不发 `partial_image` 事件。
+
+多轮改图时，`input` 里的 `image_generation_call` 还原成模型消息里的图片，思考签名照上文“图片模型的思考签名”的规则补回。原先这一项整个跳过，不用 `previous_response_id` 的客户端说“把刚才那张图改成……”时模型看不到图。
+
+| 写法 | 处理 |
+| --- | --- |
+| 带 `result` | Base64（标准与 URL 安全的字母表，有没有填充都收）或 data URL，类型按内容认。`store:false` 的客户端把上一轮 `output` 原样放回 `input` 就是这种。与本服务保存的那次回复里的图片完全相同时用保存的那一份，签名也在，服务重启之后同样 |
+| 只有 `id`，或 `{"type":"item_reference","id":"ig_…"}` | 从本服务保存的那次回复（`store` 不为 `false`，见“续接状态”）里取出图片：模型原来的输出，不是转换过格式的。前一种是 OpenAI 官方示例的写法，后一种是 AI SDK 默认的写法。那次回复已经淘汰时，只要还保存着接着它的响应（上下文并入了那里），`id` 就仍然有效。同一张图片引用几次只放一次；又写在这次的要求旁边、中间隔着别的图片时按下一行再放一次 |
+| `previous_response_id` 的历史里已经有的图片（以上几种写法） | 一般不再放。模型多半去改离这次的要求（最后一条用户消息）最近的图片，所以看紧挨着要求写的最后一张：它本来就最近时不放；离得更近的是别的图片时（更晚的输出、用户后来上传的照片、以前再放过的，或这次 `input` 里排在前面的），把要求旁边的几张在原位置再放一次。不在要求旁边的（例如把整段历史又放回 `input`）不放；这时离要求最近的不是 `input` 引用的图片，请求日志就记一行（INFO） |
+| 写在这次的要求之后（官方示例的顺序） | 最后一条用户消息排到这些图片之后，否则对话以模型消息结尾，会被当成续写 |
+| 没有内容又查不到，或内容不是图片 | 跳过，请求日志记一行 |
+
+续接状态里保存的是模型原来的图片：要求了格式转换时，下一轮带 `previous_response_id` 发回上游的仍是转换之前的，与 Interactions 相同。客户端放回 `input` 的图片随这一轮保存，同样的图片各轮共用一份，不影响这一轮能不能落盘（见“续接状态”）。用了上面任何一种写法的请求还把历史里的 SVG 改成源码文字（见上文“模型历史里的 SVG”），模型可以接着改；没有用的照旧去掉 SVG、只留预览。旧图片模型同样还原图片，没有签名。
 
 ### Anthropic Messages
 
@@ -3233,7 +3260,7 @@ Gemini：每个媒体输出两个 Part，先是链接文本（前面的正文没
 
 用户文本中的 `youtu.be/<ID>`、`youtube.com/watch?v=<ID>`、`/shorts/<ID>`、`/live/<ID>` 和 `/embed/<ID>` 会转换为 `video/*` 外部媒体 part，并从用户 text part 中移除；重复 URL 合并为一个附件。链接只由 ASCII URL 字符组成（字母、数字与 ``-._~:/?#[]@!$&()*+,;=%``），遇到空白、引号、尖括号、反引号与非 ASCII 字符（汉字、全角标点）结束：“看下https://youtu.be/<ID>讲了什么”只取到 ID 为止，后面的汉字留在正文里（原先按“非空白、非引号尖括号”匹配，汉字、全角括号、反引号会被吞进链接，视频 ID 无效，这段汉字又随链接一起删掉）。只有视频 ID 恰好 11 位（`[A-Za-z0-9_-]`）的链接才转换，`VIDEO_ID`、`${videoId}` 这类示例占位与太短的 ID 原样保留为文本。请求编码与 WAA binding（`bindingPrompt`）调用同一个函数，发送的正文与 binding 按同一份结果一起变化，binding 的组成规则不变。OpenAI `video_url`/`input_video`、Anthropic URL source 与 Gemini `fileData.fileUri` 使用相同的外部媒体编码。
 
-OpenAI Responses 的 `previous_response_id` 与 Gemini Interactions 的 `previous_interaction_id` 共用最多 256 个响应节点并重建完整 contents（续接状态）。节点按保存顺序淘汰，淘汰时把上下文并入以它为续接起点的子节点；存入前去掉 GIF 转 PNG 留下的原 GIF。节点的每次变化写进请求账本的 SQLite（`runtime/requests.db` 的 `response_states` 表：`seq` 保存顺序、`id` 响应 ID、`data` 为 gob 编码的节点，含 JSON 不序列化的 `FromSystem`、`FromToolResult`、`RestoredLink` 标记，内联数据按原字节保存），经账本的写入协程排队、与用量记录合并成事务，不阻塞请求；服务启动创建处理器时按保存顺序读回，`start.sh` 自动拉起或崩溃自愈后仍能续接。表里是明文的对话内容（含 4 MiB 以内的内联附件），与 `REQUEST_BODY_LOG` 无关、默认保存；`store: false` 的请求不保存节点，也不写库。单个节点超过 4 MiB（通常是带大图片、视频等内联附件，或被并入了很长的上文；编码前先按文本与内联数据的字节数粗估，粗估已超限的不编码）时不写入，它与它当时的后代一起从状态库删除，之后以它们为续接起点保存的节点也不写库（重启后都接不上），只留在内存，重启后从它们续接返回 not found；每条续接链只记一行日志。读回时先解码所有行，再按整条续接链判定：编码读不出、续接链上有节点不在库里的节点丢弃并从库里删除（续接起点在库里但排在子节点之后的不算），超过 256 个时照常淘汰；排队的续接状态超过 64 MiB 时丢弃这一次改动（状态库停在之前的一致状态）。总量最坏约 256 × 4 MiB ≈ 1 GiB，SQLite 复用删除留下的空闲页，文件不会自动缩小（清空方法见 [logging.md](logging.md)）。只新建表、不改动已有的表：回滚到旧版本时旧版本不认识这张表，原样留着、不报错，再升级回来时读回。账本打开失败时续接状态只在内存里保存（与原先相同）。Drive 与 Veo 资源绑定持久化到磁盘。
+OpenAI Responses 的 `previous_response_id` 与 Gemini Interactions 的 `previous_interaction_id` 共用最多 256 个响应节点并重建完整 contents（续接状态）。节点按保存顺序淘汰，淘汰时把上下文并入以它为续接起点的子节点，并记下其中带图片的回复原来的响应 ID（按图片输出项的 `id` 仍找得到）；存入前去掉 GIF 转 PNG 留下的原 GIF。客户端放回 `input` 的图片（见 [Responses 的出图写法](#responses-的出图写法)）类型、内容与思考签名都相同的，各节点共用一份，最后一个引用它的节点淘汰时放掉：每一轮都放回全部图片的客户端，占用的内存仍随轮数线性增长。节点的每次变化写进请求账本的 SQLite（`runtime/requests.db` 的 `response_states` 表：`seq` 保存顺序、`id` 响应 ID、`data` 为 gob 编码的节点，含 JSON 不序列化的 `FromSystem`、`FromToolResult`、`RestoredLink` 标记，内联数据按原字节保存），经账本的写入协程排队、与用量记录合并成事务，不阻塞请求；服务启动创建处理器时按保存顺序读回，`start.sh` 自动拉起或崩溃自愈后仍能续接。表里是明文的对话内容（含 4 MiB 以内的内联附件），与 `REQUEST_BODY_LOG` 无关、默认保存；`store: false` 的请求不保存节点，也不写库。单个节点超过 4 MiB（通常是带大图片、视频等内联附件，或被并入了很长的上文；编码前先按文本与内联数据的字节数粗估，粗估已超限的不编码）时不写入，它与它当时的后代一起从状态库删除，之后以它们为续接起点保存的节点也不写库（重启后都接不上），只留在内存，重启后从它们续接返回 not found；每条续接链只记一行日志。读回时先解码所有行，再按整条续接链判定：编码读不出、续接链上有节点不在库里的节点丢弃并从库里删除（续接起点在库里但排在子节点之后的不算），超过 256 个时照常淘汰；排队的续接状态超过 64 MiB 时丢弃这一次改动（状态库停在之前的一致状态）。放回的图片在库里每张单独一行（`id` 为 `pic_` 加摘要，写在引用它的节点之后），节点只记引用，不算进上面的 4 MiB：节点能不能落盘与客户端没有放回图片时相同。单张连同签名超过 4 MiB、合计超过 1 GiB、或排队已满而丢弃的不在库里，重启后从引用它的节点续接时没有这一张，其余照常；没有节点引用的图片行在淘汰时与读回时删除。引用了图片的节点与图片行用新的编码版本，回滚到旧版本时按读不出丢弃（其他节点新旧版本都读得懂）。总量最坏约 256 × 4 MiB ≈ 1 GiB，另加放回的图片最多约 1 GiB，SQLite 复用删除留下的空闲页，文件不会自动缩小（清空方法见 [logging.md](logging.md)）。只新建表、不改动已有的表：回滚到旧版本时旧版本不认识这张表，原样留着、不报错，再升级回来时读回。账本打开失败时续接状态只在内存里保存（与原先相同）。Drive 与 Veo 资源绑定持久化到磁盘。
 
 `store` 省略或为 `true` 时建立响应节点（同时写进状态库）；`store=false` 返回当前响应并保持既有续接链，这次的对话不保存、也不写库。
 

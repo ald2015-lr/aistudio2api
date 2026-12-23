@@ -13,8 +13,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// OpenAI Images（/v1/images/generations 与 /v1/images/edits）的图片设置在 NB3 范围（aistudio.ImageV3Model）的映射。其他模型照旧由
-// openAIImageConfig 处理，background、output_compression 等字段忽略，发出的请求不变：
+// OpenAI Images（/v1/images/generations 与 /v1/images/edits）与 Responses 的 image_generation 工具（见 responses_image.go）的图片设置在 NB3 范围
+// （aistudio.ImageV3Model）的映射。其他模型照旧由 openAIImageConfig 处理，background、output_compression 等字段忽略，发出的请求不变：
 //
 //	size                宽高比与其他模型相同；分辨率按面积取最接近的一档，选到 1K 时也明确写 1K（NB3 不写尺寸时按目录默认的 2K 出图），目录列出
 //	                    8K 时可以选到 8K，更接近 512 时按 1K 并写一行说明（NB3 不支持 512，见 aistudio.ImageV3Size512Note）；auto 与省略不指定
@@ -51,19 +51,25 @@ const imageQualityMaxNote = "图片 quality max 对应 8K，模型目录没有�
 // 官方说明 SVG 可能缺，这时仍有 PNG 预览；任务按所选账户与通道没有发送时（另有说明）同样没有 SVG
 const imageSVGMissingNote = "要求了 output_format svg，回复里没有 SVG，按模型给的图片返回（响应的 output_format 为实际格式）"
 
-// openAIImageModel 按合并目录解析 OpenAI Images 与 Interactions 请求的模型：目录取不到或没有这个模型时 ok 为假。只按 NB3 图片后缀才解析得到的名称
-// 按没有这个模型（这两个入口不认图片后缀，名称原样转发）；目录别名只认 NB3 范围的（生成服务会换成正式 ID，见 requestCatalogModel），其他模型的别名照旧按
+// openAIImageModel 按合并目录解析 OpenAI Images 与 Interactions 请求的模型（见 openAICatalogModel），目录别名只认 NB3 范围的：其他模型的别名照旧按
 // 没有这个模型处理，发出的请求不变
 func (s *server) openAIImageModel(ctx context.Context, name string) (aistudio.Model, bool) {
+	model, alias, ok := s.openAICatalogModel(ctx, name)
+	return model, ok && (!alias || aistudio.ImageV3Model(model))
+}
+
+// openAICatalogModel 按合并目录解析不认图片后缀的入口（OpenAI Images、Interactions、Responses）的模型，alias 为真表示名称是目录别名（生成服务会
+// 换成正式 ID，见 requestCatalogModel）。目录取不到或没有这个模型时 ok 为假；只按 NB3 图片后缀才解析得到的名称同样（这几个入口原样转发这类名称）
+func (s *server) openAICatalogModel(ctx context.Context, name string) (model aistudio.Model, alias bool, ok bool) {
 	models, err := s.aliasCatalogFor(ctx, name)
 	if err != nil {
-		return aistudio.Model{}, false
+		return aistudio.Model{}, false, false
 	}
-	if model, alias, _, _, ok := resolveLongRequestModel(models, name); ok {
-		return model, !alias.imageSuffixed()
+	if model, options, _, _, ok := resolveLongRequestModel(models, name); ok {
+		return model, false, !options.imageSuffixed()
 	}
-	model, ok := catalogAliasModel(models, name)
-	return model, ok && aistudio.ImageV3Model(model)
+	model, ok = catalogAliasModel(models, name)
+	return model, true, ok
 }
 
 // applyOpenAIImageV3 把 OpenAI Images 的图片设置写进 NB3 范围模型的请求（图片设置与请求说明，见文件开头），返回要在本机转换的输出格式（没要求、
@@ -197,12 +203,17 @@ func openAIImageSVGRequested(request aistudio.GenerateRequest) bool {
 	return image != nil && image.Task == imageTaskSVG
 }
 
+// svgMedia 判断一项输出是 SVG
+func svgMedia(media aistudio.Media) bool {
+	return imageBaseMIME(media.MIME) == imageMIMESVG
+}
+
 // svgMediaFirst 把 SVG 排到前面、其余保持顺序，不改动传入的切片：官方说明分层 SVG 的回复先 SVG、后 PNG 预览，网页协议的顺序没有证实；只读第一张
 // 图片的客户端据此拿到 SVG
 func svgMediaFirst(media []aistudio.Media) []aistudio.Media {
 	var svg, others []aistudio.Media
 	for _, item := range media {
-		if imageBaseMIME(item.MIME) == imageMIMESVG {
+		if svgMedia(item) {
 			svg = append(svg, item)
 		} else {
 			others = append(others, item)

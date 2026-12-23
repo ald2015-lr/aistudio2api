@@ -180,7 +180,7 @@ func (s *server) storeInteractionState(id string, parentID string, current []ais
 		events = append(events, event)
 	}
 	result.events = events
-	s.storeResponseState(id, parentID, current, nil, result)
+	s.storeResponseState(id, responseState{ParentID: parentID, Contents: current}, result)
 }
 
 // validateInteractionResult 确认请求音频时已收到可用音频内容

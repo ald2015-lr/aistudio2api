@@ -231,7 +231,7 @@ func TestOrphanResultsResponsesEmptyUserMessage(t *testing.T) {
 	} {
 		input := `[{"type":"message","role":"user","content":"hi"},{"type":"function_call","call_id":"c1","name":"lookup","arguments":"{}"},` +
 			empty + `,{"type":"function_call_output","call_id":"c1","output":"ok"}]`
-		contents, _, err := responsesContents(json.RawMessage(input))
+		contents, _, err := responsesContents(json.RawMessage(input), nil)
 		if err != nil {
 			t.Fatal(err)
 		}

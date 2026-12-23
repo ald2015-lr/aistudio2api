@@ -88,7 +88,7 @@ func TestResponsesReplayOwnOutputItems(t *testing.T) {
 		{"type":"item_reference","id":"msg_1"},
 		{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]},
 		{"type":"message","role":"user","content":"thanks"}
-	]`))
+	]`), nil)
 	if err != nil || len(contents) != 3 {
 		t.Fatalf("contents=%+v err=%v", contents, err)
 	}

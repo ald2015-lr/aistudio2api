@@ -110,7 +110,7 @@ func TestHistoryToolCallTruncatedArguments(t *testing.T) {
 	decodeInto(t, `{"model":"m","input":[{"type":"message","role":"user","content":"edit"},
 		{"type":"function_call","call_id":"c1","name":"write_file","arguments":"[\"a.go\"]"},
 		{"type":"function_call_output","call_id":"c1","output":"ok"}]}`, &responses)
-	generate, _, err = responses.toGenerateRequest("id")
+	generate, _, err = responses.toGenerateRequest("id", nil)
 	if err != nil {
 		t.Fatalf("Responses 不是 object 的历史参数应被接受: %v", err)
 	}

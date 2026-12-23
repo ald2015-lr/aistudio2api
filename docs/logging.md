@@ -900,7 +900,7 @@ INFO  service  已删除系统提示里 Claude Code 的计费行（x-anthropic-b
 INFO  service  模型名 gemini-4-argon-xhigh[1m] 末尾的 [1m]（Claude Code 1M 上下文模式的标记）已去掉，按 gemini-4-argon-xhigh 处理
 ```
 
-Gemini 原生与 OpenAI Chat 入口把模型历史里内联数据形式的 SVG（Gemini 原生 model 轮的 `inlineData`、Chat assistant 消息里的 `image_url` data URI）改成 ```` ```svg ```` 源码文字发送时（规则见 [protocol.md](protocol.md) 的“模型历史里的 SVG”），在选号前写一条进度 `模型历史里有 <N> 个 SVG 改为源码文字发送`（INFO，来源 `service`，进入排查记录的 `timeline`，不写 SVG 内容）。模型读到的是同一段源码，不是偏离客户端要求的调整，按 INFO 写，不按 WARN 淹没告警。正文里的 Markdown 图片形式在解析请求时改写，不计入 `<N>`；超过 256 KiB 的不改、不计入。Gemini `countTokens` 同样改写、不记这一行；Messages、Responses、Interactions 入口不改写、不记这一行。
+Gemini 原生与 OpenAI Chat 入口（以及 Responses 里用了 `image_generation` 工具或带回 `image_generation_call` 的图片模型请求）把模型历史里内联数据形式的 SVG（Gemini 原生 model 轮的 `inlineData`、Chat assistant 消息里的 `image_url` data URI、Responses 的 `image_generation_call` 与续接历史）改成 ```` ```svg ```` 源码文字发送时（规则见 [protocol.md](protocol.md) 的“模型历史里的 SVG”），在选号前写一条进度 `模型历史里有 <N> 个 SVG 改为源码文字发送`（INFO，来源 `service`，进入排查记录的 `timeline`，不写 SVG 内容）。模型读到的是同一段源码，不是偏离客户端要求的调整，按 INFO 写，不按 WARN 淹没告警。正文里的 Markdown 图片形式在解析请求时改写，不计入 `<N>`；超过 256 KiB 的不改、不计入。Gemini `countTokens` 同样改写、不记这一行；Messages、Interactions 入口与其他 Responses 请求不改写、不记这一行。
 
 ```text
 INFO  service  模型历史里有 1 个 SVG 改为源码文字发送
@@ -916,7 +916,7 @@ NB3 的多轮改图里，客户端带回的上一轮图片没有思考签名、�
 INFO  service  已给模型历史里的图片还原本服务登记的思考签名 | 还原的图片=2 | 还原的图片前文字=1
 ```
 
-协议层整理请求时留下的其他说明同样在选号前写一条进度（WARN，来源 `service`），进入排查记录的 `timeline`，不影响响应（不写提示原文）。这些说明表示请求按与客户端要求不同的方式发送（例如图片尺寸按最接近的一档），所以按 WARN 写。`/v1/images/edits` 的图片设置与 `/v1/images/generations` 共用一套映射，本节写着 `/v1/images/generations` 的各行对它同样适用：
+协议层整理请求时留下的其他说明同样在选号前写一条进度（WARN，来源 `service`），进入排查记录的 `timeline`，不影响响应（不写提示原文）。这些说明表示请求按与客户端要求不同的方式发送（例如图片尺寸按最接近的一档），所以按 WARN 写。`/v1/images/edits` 与 Responses 的 `image_generation` 工具的图片设置与 `/v1/images/generations` 共用一套映射，本节写着 `/v1/images/generations` 的各行对它们同样适用：
 
 | 消息 | 含义 |
 | --- | --- |
@@ -925,6 +925,9 @@ INFO  service  已给模型历史里的图片还原本服务登记的思考签�
 | `Nano Banana 3 不支持 512 分辨率（官方说明），按最小的 1K 发送` | NB3 的 `/v1/images/generations` 请求没写 `quality`（或为 `auto`），`size` 更接近 512（如 `512x512`、`256x256`）：按 1K 发送，不写上一行。其他入口写 512 时同一行由选中的账户记，见下文图片模型按所选账户的目录行发送的一节 |
 | `图片 quality max 对应 8K，模型目录没有列出 8K，按 4K 发送` | NB3 的 `/v1/images/generations` 请求的 `quality` 为 `max`，合并目录没有给这个模型列出 8K |
 | `/v1/images/edits 的 markup（画在图上的标记）不支持，已忽略；图片、mask 与提示词照常发送` | 图片编辑请求带了 OpenAI 的 `markup`（盖在第一张图上的标记层）：模型没有对应的输入，不发送。要圈出位置时用 `mask`，或把标记直接画在图片上再传 |
+| `image_generation 工具的 input_image_mask 不支持，已忽略，遮罩之外也可能改动；只改一部分请用 /v1/images/edits` | 图片模型的 Responses 请求在 `image_generation` 工具里写了 `input_image_mask`：不发送，其余设置照常生效 |
+| `input 里的 image_generation_call 没有可用的图片内容，本服务也没有保存那次回复，已跳过，模型看不到这几张图片：<张数> 张` | 图片模型的 Responses 请求在 `input` 里放回了上一轮的图片（`image_generation_call`，或引用它的 `item_reference`），却还原不到：没有 `result`、内容不是图片，按 `id` 也查不到（那次请求写了 `store:false`，那次回复与接着它的响应都已淘汰，或不是本服务的 ID）。客户端要么带上 `result`，要么去掉 `store:false`。规则见 [protocol.md](protocol.md#responses-的出图写法) |
+| `input 引用的较早的图片在 previous_response_id 的历史里已经有了，没有再放一次（要改较早的一张时，只把它写在这次的要求旁边）：<张数> 张` | 级别为 INFO。图片模型的 Responses 请求带 `previous_response_id`，又在 `input` 里引用了历史里的图片，图片却不紧挨着最后一条用户消息，可能是把整段历史又放回了 `input`：不再放一次。模型仍看得到它们，只是离这次的要求最近的是没有引用的另一张（更晚的输出，或用户上传的照片）。引用写在要求旁边时会按需要再放一次，没有这一行；离要求最近的就是引用过的图片时也没有 |
 | `<字段> 只对 Nano Banana 3 这类图片模型生效（<模型> 不在范围内），已忽略` | Gemini 原生请求写了 NB3 范围才生效的图片背景或任务（`<字段>` 为写了值的 `generationConfig.imageConfig.background`、`generationConfig.imageConfig.task`、`generationConfig.responseFormat.image.background`，以“、”分隔），或 Interactions 请求写了 `generation_config.image_config`（列出其中写了值的 `aspect_ratio`、`image_size`、`task`，不是对象时只写它本身）、`response_format.background`，而模型不在 NB3 范围（合并目录里查不到或目录取不到时同样；`<模型>` 为解析到的目录 ID，用目录别名请求时也写正式 ID，查不到时为请求的名称）：不解析、不报错（写错的值也一样），发出的请求与没写这些字段时相同。规则见 [protocol.md](protocol.md) 的 Gemini GenerateContent 与 Gemini Interactions 两节 |
 | `google_search.search_types 只对 Nano Banana 3 这类图片模型生效（<模型> 不在范围内），已忽略` | Interactions 的 `google_search` 写了网页搜索以外的 `search_types`（例如 `image_search`，含写错的值），而模型不在 NB3 范围（`<模型>` 的写法同上一行）：照旧只搜网页，发出的请求与没写时相同。只写 `web_search` 时不写这一行 |
 | `google_search.search_types 只支持 web_search 与 image_search，其他取值已忽略` | NB3 的 Interactions 请求，`search_types` 里有别的取值（例如 `enterprise_web_search`）：忽略这一个，其余照常；没有剩下的时搜网页 |
@@ -953,14 +956,14 @@ WARN  service  模型历史里有图片或图片前的文字没有带回思考�
 WARN  service  模型历史里有 2 个上游不接受的内联媒体，已去掉、不发给上游（原样发送会被拒绝；带思考签名的留下签名，从本服务链接恢复的换回链接文本） | 类型=image/avif 1、application/x-7z-compressed 1
 ```
 
-NB3 的本机输出格式转换（见 [protocol.md](protocol.md#图片设置nb3)，含 `/v1/images/generations` 的 `output_format`）在事件开始返回之后才进行，不能再写请求说明：一张图片没有转换时按模型原样返回，客户端照常收到 200；原因写进该请求在请求日志里的错误列（已有错误时不覆盖），错误列非空，所以这一行请求日志按“请求失败”（ERROR，`state=failed`）记，用量账本同样记为失败（与“媒体保存失败，本次改为内联输出”相同；超过像素上限不是出错，也这样记），排查记录与运行日志（WARN，带 `request_id`）写同一句。客户端已断开（转换前或等转换名额时）的不转换、不写：
+NB3 的本机输出格式转换（见 [protocol.md](protocol.md#图片设置nb3)，含 `/v1/images/generations` 与 Responses 的 `image_generation` 工具的 `output_format`）在事件开始返回之后才进行，不能再写请求说明：一张图片没有转换时按模型原样返回，客户端照常收到 200；原因写进该请求在请求日志里的错误列（已有错误时不覆盖），错误列非空，所以这一行请求日志按“请求失败”（ERROR，`state=failed`）记，用量账本同样记为失败（与“媒体保存失败，本次改为内联输出”相同；超过像素上限不是出错，也这样记），排查记录与运行日志（WARN，带 `request_id`）写同一句。客户端已断开（转换前或等转换名额时）的不转换、不写：
 
 | 错误列 | 含义 |
 | --- | --- |
 | `图片转码失败，本次按模型原样返回: <原因>` | 解码或编码失败（例如模型给了 webp 或内容残缺的图片），`<原因>` 为读取尺寸、解码或编码的错误 |
 | `图片超过本机转换像素上限，本次按模型原样返回` | 图片宽×高超过 2000 万像素，不在本机转换 |
 
-NB3 的 `/v1/images/generations` 要求 `output_format` 为 `svg`（分层 SVG 任务），模型回了图片却没有 SVG 时（官方说明可能只有 PNG 预览；这次的账户或通道没有发送任务时也一样，另有说明），排查记录与运行日志（WARN，带 `request_id`）写一行 `要求了 output_format svg，回复里没有 SVG，按模型给的图片返回（响应的 output_format 为实际格式）`。请求照常成功，不写错误列、不按失败记。
+NB3 的 `/v1/images/generations`、`/v1/images/edits` 或 Responses 的 `image_generation` 工具要求 `output_format` 为 `svg`（分层 SVG 任务），模型回了图片却没有 SVG 时（官方说明可能只有 PNG 预览；这次的账户或通道没有发送任务时也一样，另有说明），排查记录与运行日志（WARN，带 `request_id`）写一行 `要求了 output_format svg，回复里没有 SVG，按模型给的图片返回（响应的 output_format 为实际格式）`。请求照常成功，不写错误列、不按失败记。
 
 Anthropic `max_tokens` 为 `0` 的预热请求不调用上游、不进入生成服务，没有请求进度；请求结果写一行 INFO `预热完成（max_tokens 为 0，未调用上游，不计入用量账本）`（带模型、没有账户，状态 `completed`；模型不存在的 404 照常记“请求失败”），预热请求（含这类 404）都不写入用量账本，开启 `REQUEST_BODY_LOG` 时也不保存正文；排查记录（`/trace/`）的时间线写一行 `max_tokens 为 0：只做提示缓存预热，不调用上游，返回空内容、stop_reason 为 max_tokens（input_tokens 为本地估算）`。
 
@@ -1000,10 +1003,10 @@ WARN  service  回传历史里本服务的媒体链接没能恢复为媒体输�
 | `模型目录不设输出上限（没有能力码 64），客户端的最大输出未发送` | NB3 范围的模型目录没有能力码 64：与官网一样不发最大输出（GenerationConfig field 4）。客户端给了最大输出（OpenAI `max_tokens`、Gemini `maxOutputTokens` 等）时写这一行；请求日志的“最大输出”一列照旧记客户端的值；`MIN_OUTPUT_TOKENS` 不起作用，不写“已提高到”（不发最大输出） |
 | `模型目录没有输出上限也没有能力码 64，客户端也没给最大输出，最大输出未发送（原先在本地报错）` | 不在 NB3 范围的图片模型（能力码 21、没有视频码 20）目录既没有输出上限也没有能力码 64，客户端也没给正数的最大输出：原先在本地报“模型目录缺少有效 output token limit”（对外 500），现在不发最大输出、照常生成。客户端给了最大输出时照旧发送，不写这一行 |
 | `模型目录给这个图片模型标了 Interaction 配置（field 79），本服务按 GenerateContent 发送` | 图片模型的目录行带 field 79（agent，或与 Omni 相同的 `[null,null,false,2]`）：不当成 Interaction 模型，照常按 GenerateContent 图片模型发送（见 [protocol.md](protocol.md) 的 Omni Interaction 一节） |
-| `Build 通道不带图片背景与任务（与原项目相同），background、task 未发送` | NB3 的请求带了背景或任务（Gemini 原生 `imageConfig.background`、`imageConfig.task`、`responseFormat.image.background`，Interactions 的 `response_format.background`、`generation_config.image_config.task`，OpenAI Chat 的 `image_config.background`、`image_config.task` 与别名里的同名项），这次经 Build 通道发送：Build 的 `imageConfig` 只写宽高比与尺寸，两项都不发 |
+| `Build 通道不带图片背景与任务（与原项目相同），background、task 未发送` | NB3 的请求带了背景或任务（Gemini 原生 `imageConfig.background`、`imageConfig.task`、`responseFormat.image.background`，Interactions 的 `response_format.background`、`generation_config.image_config.task`，OpenAI Chat 的 `image_config.background`、`image_config.task` 与别名里的同名项，OpenAI Images 与 Responses 的 `image_generation` 工具的 `background`、`output_format:"svg"`），这次经 Build 通道发送：Build 的 `imageConfig` 只写宽高比与尺寸，两项都不发 |
 | `所选账户的模型目录没有背景选项（能力码 102），background 未发送` | 协议层按各账户合并后的目录收下了背景，这次选中账户的目录行却没有能力码 102：不发背景，其余照发 |
 | `所选账户的模型目录不在 Nano Banana 3 范围，<字段> 未发送` | 这次选中账户的目录行不在 NB3 范围（例如这个账户的目录还没有 NB3 的新字段）：`task` 不发；`background` 只在目录行带能力码 102 却不是图片模型（或带视频码 20）时这样写，否则写上一行。不在范围的账户发出的请求与没写这些字段时相同 |
-| `Nano Banana 3 不支持 512 分辨率（官方说明），按最小的 1K 发送` | NB3 的请求写了 512（Gemini 的 `imageConfig.imageSize`、`responseFormat.image.imageSize`，含枚举名 `IMAGE_SIZE_FIVE_TWELVE`；OpenAI Chat 的 `image_config.image_size` 与别名里的同一项；模型名后缀 `-512`；Interactions 的 `response_format.image_size`、`generation_config.image_config.image_size`），这次选中账户的目录行属于 NB3 范围：Playground 与 Build 都改发 1K，不管目录列没列 512。官方只说明公开 API 不支持，网页协议是否同样不收没有证实。目录行不在 NB3 范围的账户与旧图片模型照旧发送 512，不写这一行；`/v1/images/generations` 在选号前已经改好（见上文） |
+| `Nano Banana 3 不支持 512 分辨率（官方说明），按最小的 1K 发送` | NB3 的请求写了 512（Gemini 的 `imageConfig.imageSize`、`responseFormat.image.imageSize`，含枚举名 `IMAGE_SIZE_FIVE_TWELVE`；OpenAI Chat 的 `image_config.image_size` 与别名里的同一项；模型名后缀 `-512`；Interactions 的 `response_format.image_size`、`generation_config.image_config.image_size`），这次选中账户的目录行属于 NB3 范围：Playground 与 Build 都改发 1K，不管目录列没列 512。官方只说明公开 API 不支持，网页协议是否同样不收没有证实。目录行不在 NB3 范围的账户与旧图片模型照旧发送 512，不写这一行；`/v1/images/generations`、`/v1/images/edits` 与 Responses 的 `image_generation` 工具在选号前已经改好（见上文） |
 | `所选账户的模型目录不在 Nano Banana 3 范围，image_size auto 未发送（按没写处理）` | OpenAI Chat 的 `image_config.image_size`（或别名里的同一项）为 `auto`，或 `/v1/images/edits` 没写尺寸、输入图片都在 1K 以内（按 `auto` 处理），协议层按合并目录判为 NB3 范围，这次选中账户的目录行却不在 NB3 范围：不把 `auto` 字样发给不认它的模型，按没写尺寸处理（Chat 写的各项都清掉时与没写 `image_config` 相同，例如旧编码器默认 `[null,"1K"]`）。Gemini 原生写的 `imageSize:"auto"` 照旧原样发送，不写这一行 |
 | `模型目录没有给图片模型 <模型> 列出这些工具，已忽略、不发给上游：<清单>[；tool_choice <取值> 一并忽略][；照常发送：<保留清单>]` | 图片模型（能力码 21、没有视频码 20，NB3 与旧图片模型都算）的请求带了这次选中账户的目录行没有列出的工具（new-api、Cherry Studio 等自动附带的 `save_memory` 等函数、联网搜索、代码执行、读网页）：这些工具不发给上游，请求照常出图。原先在本地返回通用的 400 `Request contains an invalid argument.`、不发上游，访问日志错误列为 `AI Studio 请求参数无效: 模型 "<模型>" 不支持 function declarations`（或 `google_search`、`code_execution`、`url_context` 等）。`<清单>` 各项以“、”连接，按函数、搜索（网页、图片）、其余 Google 工具（按请求顺序）排列，写法为 `<N> 个函数声明（能力码 10）`、`google_search（能力码 12）`、`image_search（能力码 54）`、`code_execution（能力码 9）`、`url_context（能力码 13）`、`google_maps（能力码 58）`，同一工具只列一次；Gemini 的 snake_case 工具键与 new-api 的伪函数名 `googleSearch`、`codeExecution`、`urlContext` 按映射后的工具列（伪函数列作 `google_search` 等，不算函数声明；tool_choice 指定伪函数名时按 `required` 写，见 [protocol.md](protocol.md#函数与-google-工具)）。去掉了函数或什么都不剩时，客户端的 tool_choice 一并忽略，写成 `tool_choice required`、`tool_choice validated` 或 `tool_choice 指定的函数 <函数名>、…`（auto 与 `parallel_tool_calls` 不写），系统指令里为这些工具追加的要求一并撤回。还有工具照常发送时列在 `照常发送：` 之后（`<N> 个函数声明`、`google_search`、`image_search` 与其余 Google 工具名）。访问日志的工具统计、请求形态标志与排查记录的参数快照照旧按客户端原样记；countTokens 不去掉工具，不写这一行。Google Maps 与 Code Execution、URL Context 同时使用是与目录无关的写法冲突，在去掉之前按客户端原来的工具判断，照旧本地返回 400（错误列 `AI Studio 请求参数无效: google_maps 不能与 code_execution 或 url_context 同时使用`），不写这一行。文本、Omni、视频、语音模型目录缺能力时照旧返回 400，不写这一行 |
 | `模型目录没有给图片模型 <模型> 列出函数声明能力（能力码 10）：对话历史里的 <N> 个函数调用、函数结果与代码执行已改为文本发送` | 图片模型（同上）这次选中账户的目录行没有函数声明能力，对话历史里却有函数调用、函数结果或代码执行（同一段对话先用文本模型调用过 `save_memory` 等函数、再切到图片模型；OpenAI Chat 为 `tool_calls` 与 `role=tool` 的消息，Responses 为 `function_call` 与 `function_call_output`，Anthropic 为 `tool_use` 与 `tool_result`，Gemini 为 `functionCall`、`functionResponse`、`executableCode` 与 `codeExecutionResult`）：发送前改为文本，写法与 Omni 相同（`Tool call <名称>: <参数 JSON>`、`Tool result <名称>: <结果 JSON>`，结果没有名称时按调用 ID 取调用的名称；代码执行为 `Executable code (<语言>):` 与 `Code execution result (<结果>):`），tool 消息改为用户消息，保留上下文。`<N>` 为改写的个数。原先原样发给没有函数能力的图片模型。与请求带不带工具无关；同时去掉了工具时写在上一行（NB3 图片任务时为下一行）之后。countTokens 不改写，不写这一行；目录列出码 10 的图片模型与文本、视频等其他模型照旧原样发送（Omni 另有一行，见上文） |
@@ -2110,13 +2113,15 @@ ERROR service  请求账本清理失败 | 错误=<ERROR>
 
 - 表里是明文的对话内容（提示词、回复、函数调用与结果、4 MiB 以内的内联图片与文件原字节），按 gob 编码保存；与 `REQUEST_BODY_LOG` 无关，默认就保存。多人共用 key 的中转部署里，库里留着最近 256 个节点的终端用户对话，拷贝、备份 `requests.db` 时会一起带走。
 - 请求带 `store: false`（Responses 与 Interactions 都支持）时不保存节点，也就不写库。
-- 总量受 256 个节点与单个节点 4 MiB 限制，最坏约 256 × 4 MiB ≈ 1 GiB（内存里同一批节点没有单个上限，只会更大）。删除的节点留下的空闲页由 SQLite 复用，文件不会自动缩小；要清空并回收空间，先停止服务，再执行 `sqlite3 runtime/requests.db "DELETE FROM response_states; VACUUM;"`（之后这些响应不能再续接）。
+- 客户端放回 Responses `input` 的图片每张单独一行（`id` 以 `pic_` 开头），节点只记引用，不算进节点的 4 MiB；没有节点引用时删除。
+- 总量受 256 个节点与单个节点 4 MiB 限制，最坏约 256 × 4 MiB ≈ 1 GiB，另加放回的图片最多约 1 GiB（内存里同一批节点没有单个上限，只会更大）。删除的节点留下的空闲页由 SQLite 复用，文件不会自动缩小；要清空并回收空间，先停止服务，再执行 `sqlite3 runtime/requests.db "DELETE FROM response_states; VACUUM;"`（之后这些响应不能再续接）。
 
 日志只写节点 ID、个数与字节数，不写提示词与回复：
 
 ```text
 INFO  service  已读回 Responses 与 Interactions 的续接状态（状态库以明文保存这些节点的对话内容）| 节点=<COUNT>
 INFO  service  已读回 Responses 与 Interactions 的续接状态（状态库以明文保存这些节点的对话内容）| 节点=<COUNT> | 丢弃读不出的节点=<COUNT> | 丢弃续接起点已不在的节点=<COUNT>
+INFO  service  已读回 Responses 与 Interactions 的续接状态（状态库以明文保存这些节点的对话内容）| 节点=<COUNT> | 没有保存下来的放回图片=<COUNT>
 WARN  service  读取续接状态失败，本次运行从空状态开始，previous_response_id 与 previous_interaction_id 指向重启前的响应时返回 not found | 错误=<ERROR>
 INFO  service  续接状态节点内容至少 <BYTES> 字节，超过 4 MiB，不写入状态库（只留在内存，重启后不能从它续接）| 节点=<ID>
 INFO  service  续接状态节点编码后 <BYTES> 字节，超过 4 MiB，不写入状态库（只留在内存，重启后不能从它续接）| 节点=<ID> | 一并从状态库删除以它为续接起点的节点=<COUNT>
@@ -2124,7 +2129,9 @@ WARN  service  续接状态节点编码失败（<ERROR>），不写入状态库�
 WARN  service  续接状态写入排队已满，丢弃 <COUNT> 次改动（状态库停在之前的状态，重启后从这些响应续接可能返回 not found）
 ```
 
-读回时丢弃的节点：编码读不出（版本不认识或数据损坏），或续接链上有节点已不在库里（续接起点超过 4 MiB 没有写入、或那次写入被丢弃）；它们同时从库里删除。续接起点只要在库里就不丢，不论它排在子节点前面还是后面（起点的首次写入被丢弃、之后在淘汰时重新写入的，排在子节点之后）。
+读回时丢弃的节点：编码读不出（版本不认识或数据损坏），或续接链上有节点已不在库里（续接起点超过 4 MiB 没有写入、或那次写入被丢弃）；它们同时从库里删除。续接起点只要在库里就不丢，不论它排在子节点前面还是后面（起点的首次写入被丢弃、之后在淘汰时重新写入的，排在子节点之后）。读不出的放回图片也算在“丢弃读不出的节点”里。
+
+`没有保存下来的放回图片` 为各节点引用、却不在库里的图片张数（同一张被几个节点引用算几次）：单张连同签名超过 4 MiB、放回的图片合计超过 1 GiB，或那次写入被丢弃。节点照常读回，从它们续接时模型看不到这几张。
 
 超过 4 MiB 的节点通常带大图片、视频等内联附件，或在淘汰最早的节点时被并入了很长的上文。这是常规情形，按 INFO 记，每条续接链只记一行：节点与它当时的后代一起从库里删除（重启后都接不上，`一并从状态库删除以它为续接起点的节点` 为后代个数，没有后代时不写这一段），之后以它们为续接起点保存的节点不再写库、不再记日志。编码前先按文本与内联数据的字节数粗估，粗估已超限的不编码（记 `内容至少 <BYTES> 字节`），不在持锁时为注定丢弃的节点编码几 MiB。编码失败不该发生，按 WARN 记。排队的续接状态合计超过 64 MiB 时丢弃新的改动（落盘后释放排队字节）。账本打开失败时续接状态只在内存里保存，与原先相同。
 
