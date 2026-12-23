@@ -102,6 +102,7 @@ runtime/camoufox/        Release 使用的 Camoufox 运行时
 runtime/requests.db      用量账本（SQLite，纯 Go 驱动），保留 90 天
 runtime/media/           MEDIA_OUTPUT=url 时按内容命名保存的生成媒体，由 /media/ 提供，按 MEDIA_RETENTION 与 MEDIA_MAX_SIZE 清理
 internal/requestdb/      用量账本的写入、汇总与查询（由补充池服务的请求另有延迟建立的附表 extra_served）
+internal/replytail/      回复可见正文的结尾形态（账本 tail 列）：只记类别、不存正文，叶子包，只用标准库
 internal/vault/          账号资料与家庭组：解析、合并、家庭组规则、TOTP、加锁持久化（只用于查看与复制，不接入调度）
 runtime/account-vault/   账号资料与家庭组（profiles.json、families.json、.bak、snapshots/、.lock），删除账户与任何清理都不碰
 ```
@@ -118,6 +119,7 @@ cmd/aistudio2api
        -> internal/config
        -> internal/webui
        -> internal/vault（叶子包，只被 app 与 api 引用）
+       -> internal/replytail（叶子包，只用标准库，现在只被 app 引用；aistudio 不能 import app，续写循环要用结尾形态时也引用它）
 
 internal/setup
   -> internal/aistudio
@@ -734,7 +736,7 @@ Interaction（`CreateInteractionStream`）交给 `DoProtected` 的 binding 由 `
 - **官网续写断点**（`continuation.go`）：能力码 91 的计划某一轮中途断开、又允许救援时，`plan.afterOfficialBreak` 换成模拟续写的副本（单轮上限取目录的 `catalogLimit`，`roundWithPrompt` 置 `request.continuation = nil`），之后不切回，recovery 记 `official_break`；结构化输出与已交出过函数调用或媒体的不切换，按救不回结束。
 - **救援换号**（`aistudio/resume.go`，app 的 `resume_switch.go`、`quota_switch.go`、`runtime.go`）：`resumeSwitchCause` 只认 429（额度类）、401 与由 429 写入的额度类冷却（`VerifyParked` 与 403 写入的冷却不算），`switchVerdict` 交出 `*ResumableError{State: *ResumeState}`（已写片段、来源、合并用量、各类计数、同因护栏、换号次数、计划与包裹状态、停止序列暂存的正文）。`full-` 在扣住阶段以它作为首个事件回到 `generateForModel` 的换号循环，下一次尝试带 `request.Resume` 接着写；`long-` 已交出，`forwardEvents` 收到它时返回 `relayCarry`，`generateForModel` 以续写运行（`longRelay`）递归调用自己，只试一个新账号、不调 `holdStreamStart`、过载刹车照常过一次。账号状态只由接手的一方处理一次（`applyQuotaCooldown` 的 `escalate` 为假，出过字的账号不升档），换不成时 `finishResumeState` 按失败方式交出。次数：每请求 2 次（只数出过字之后的），与救援轮数、8 个账号上限、循环原有的额度与登录失效换号上限同时生效；先释放旧租约再选新的，不会两个租约同时占着（`-race` 测试守着）。不能换号的请求见 `resumeSwitchAllowed`（指定账号、文件绑定、Interaction 带图、借自补充池的跨号池账号）与 `buildOnly`。换号等待期间的期限由 `generateContext.resumeSwitchWait`（`full-`）与 `watchRelayIdle`（`long-` 续写运行）看守。
 - **准入与排空**（`aistudio/resend_admission.go`）：每一轮发送前经 `waitNextRound` → `ReserveContinuation(markLongOutput)` 预占名额并等准入（与重新生成共用 `reserveResendLocked`）；只有 `long-` 的延长轮标记租约为 long-（排空超时按续写的绝对总时长），救援轮与 `full-` 不标记。轮与轮之间等准入的时间不算空闲（`activity.pause()`）。
-- **观测**：中断记录 `InterruptRecord`（`interrupt_record.go`，每请求一份，挂在请求上下文上）与结尾形态、请求标志由生成服务写进访问日志的 `rounds`、`recovery`、`tail`、`stream`、`delivered`、`req_flags`、`interrupts`（`api/middleware.go` 的 `SetAccessLog*`，`omitempty`、零值不写）与账本 9 列（`requestdb` 的 `truncationColumns`，旧账本由 `migrate` 补列）；管理页请求卡片按这些字段显示标签（`web/src/antiTruncation.ts`，测试在 `antiTruncation.test.ts`）。`tools/diag_truncation.sh` 只读账本与运行日志统计。
+- **观测**：中断记录 `InterruptRecord`（`interrupt_record.go`，每请求一份，挂在请求上下文上）与结尾形态（`internal/replytail` 的 `Shape`，`app/reply_tail.go` 的 `replyOutcome` 只是薄包装，`forwardEvents` 与 `finishResumeState` 交出正文时逐段写入；`LegacyTail` 是账本 `tail` 列的口径，测试 `TestReplyTailLegacy*`）、请求标志由生成服务写进访问日志的 `rounds`、`recovery`、`tail`、`stream`、`delivered`、`req_flags`、`interrupts`（`api/middleware.go` 的 `SetAccessLog*`，`omitempty`、零值不写）与账本 9 列（`requestdb` 的 `truncationColumns`，旧账本由 `migrate` 补列）；管理页请求卡片按这些字段显示标签（`web/src/antiTruncation.ts`，测试在 `antiTruncation.test.ts`）。`tools/diag_truncation.sh` 只读账本与运行日志统计。
 
 ### 自动打开内置工具（AUTO_BUILTIN_TOOLS）
 
