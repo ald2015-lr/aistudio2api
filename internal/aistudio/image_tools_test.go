@@ -40,7 +40,8 @@ func cloneTestTools(tools Tools) Tools {
 }
 
 // TestDropImageTools 逐项去掉目录没列出的工具（U1）：每行核对返回的 Tools、去掉的清单、一并忽略的 tool_choice 与照常发送的清单；
-// 写了说明的行整理后都能过 validateRequestedTools 与 ValidateToolChoice；调用方的 Google 切片与 GoogleSearch 指针内容不变（U1-m）
+// 写了说明的行整理后都能过 validateRequestedTools 与 ValidateToolChoice；调用方的 Google 切片与 GoogleSearch 指针内容不变（U1-m）。
+// all 的行（k 起，NB3 图片任务真的发送）不看目录，目录列出的工具也一律去掉，清单不带能力码
 func TestDropImageTools(t *testing.T) {
 	no := false
 	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object"}`)}
@@ -55,6 +56,8 @@ func TestDropImageTools(t *testing.T) {
 		kept    []string
 		// invalid 为整理后 validateRequestedTools 照旧报的错（与目录无关的写法冲突）
 		invalid string
+		// all 为 NB3 图片任务真的发送（整组工具不发）
+		all bool
 	}{
 		{
 			name: "a 函数，无码 10", tools: Tools{Functions: []FunctionDeclaration{save}},
@@ -166,11 +169,40 @@ func TestDropImageTools(t *testing.T) {
 			name: "t' google_maps（有码 58）", caps: []string{"google_maps"},
 			tools: Tools{Google: []string{"google_maps"}}, want: Tools{Google: []string{"google_maps"}},
 		},
+		{
+			name: "k 图片任务：目录列出的工具也全去，清单不带能力码", all: true,
+			caps: []string{"function_declarations", "google_search", "image_search", "code_execution", "browse"},
+			tools: Tools{Functions: []FunctionDeclaration{save, remove}, GoogleSearch: &GoogleSearchOptions{WebSearch: true, ImageSearch: true, ContextSize: "high"},
+				Google: []string{"google_search", "code_execution", "url_context"}, ToolConfig: ToolConfig{Mode: "required", ParallelCalls: &no}},
+			want:    Tools{Dropped: true},
+			dropped: []string{"2 个函数声明", "google_search", "image_search", "code_execution", "url_context"}, choice: "tool_choice required",
+		},
+		{
+			name: "k2 图片任务 + 指定函数", all: true, caps: []string{"function_declarations"},
+			tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "required", AllowedFunctionNames: []string{"save_memory"}}},
+			want:  Tools{Dropped: true}, dropped: []string{"1 个函数声明"}, choice: "tool_choice 指定的函数 save_memory",
+		},
+		{
+			name: "k3 图片任务：地图 + 代码执行一并去掉，不再有写法冲突", all: true, caps: []string{"google_maps", "code_execution"},
+			tools: Tools{Google: []string{"google_maps", "code_execution"}}, want: Tools{Dropped: true},
+			dropped: []string{"google_maps", "code_execution"},
+		},
+		{
+			name: "k4 图片任务：不认识的工具名不动", all: true, caps: []string{"google_search"},
+			tools: Tools{Google: []string{"google_search", "file_search"}}, want: Tools{Google: []string{"file_search"}, Dropped: true},
+			dropped: []string{"google_search"}, kept: []string{"file_search"}, invalid: "未知 Google tool",
+		},
+		{
+			name: "k5 图片任务 + tool_choice none", all: true,
+			tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "none"}},
+			want:  Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "none"}},
+		},
+		{name: "k6 图片任务、不带工具", all: true, caps: []string{"google_search"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			model := imageToolsTestModel(test.caps...)
 			before := cloneTestTools(test.tools)
-			got, drop := dropImageTools(test.tools, model)
+			got, drop := dropImageTools(test.tools, model, test.all)
 			if !reflect.DeepEqual(test.tools, before) {
 				t.Fatalf("调用方的工具被改了：%+v，原先 %+v", test.tools, before)
 			}
@@ -214,7 +246,7 @@ func TestDropImageToolsMatchesValidation(t *testing.T) {
 	for name, request := range tools {
 		for _, capability := range []string{"code_execution", "google_search", "browse", "image_search", "google_maps", "function_declarations"} {
 			model := imageToolsTestModel(capability)
-			got, drop := dropImageTools(request, model)
+			got, drop := dropImageTools(request, model, false)
 			valid := validateRequestedTools(request, model) == nil
 			if kept := len(drop.dropped) == 0; kept != valid {
 				t.Errorf("%s，目录只有 %s：保留=%v（去掉 %q），validateRequestedTools 通过=%v", name, capability, kept, drop.dropped, valid)
@@ -287,22 +319,26 @@ func TestGenerateImageToolsConflict(t *testing.T) {
 	}
 }
 
-// TestImageToolsNote 说明原文：清单以“、”连接，tool_choice 与照常发送各跟一段
+// TestImageToolsNote 说明原文：清单以“、”连接，tool_choice 与照常发送各跟一段；NB3 图片任务真的发送时换成任务的一行（N3）
 func TestImageToolsNote(t *testing.T) {
 	for _, test := range []struct {
 		drop imageToolsDrop
 		want string
+		task string
 	}{
 		{imageToolsDrop{dropped: []string{"1 个函数声明（能力码 10）"}},
-			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）"},
+			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）", ""},
 		{imageToolsDrop{dropped: []string{"1 个函数声明（能力码 10）"}, choice: "tool_choice 指定的函数 save_memory、delete_memory"},
-			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）；tool_choice 指定的函数 save_memory、delete_memory 一并忽略"},
+			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：1 个函数声明（能力码 10）；tool_choice 指定的函数 save_memory、delete_memory 一并忽略", ""},
 		{imageToolsDrop{dropped: []string{"code_execution（能力码 9）", "url_context（能力码 13）"}, kept: []string{"google_search"}},
-			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：code_execution（能力码 9）、url_context（能力码 13）；照常发送：google_search"},
+			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：code_execution（能力码 9）、url_context（能力码 13）；照常发送：google_search", ""},
 		{imageToolsDrop{dropped: []string{"google_search（能力码 12）"}, choice: "tool_choice required", kept: []string{"2 个函数声明"}},
-			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：google_search（能力码 12）；tool_choice required 一并忽略；照常发送：2 个函数声明"},
+			"模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：google_search（能力码 12）；tool_choice required 一并忽略；照常发送：2 个函数声明", ""},
+		{imageToolsDrop{dropped: []string{"google_search"}}, "图片任务 upscale 不带工具（与官方说明一致），已忽略、不发给上游：google_search", "upscale"},
+		{imageToolsDrop{dropped: []string{"1 个函数声明", "code_execution"}, choice: "tool_choice required"},
+			"图片任务 svg_layering 不带工具（与官方说明一致），已忽略、不发给上游：1 个函数声明、code_execution；tool_choice required 一并忽略", "svg_layering"},
 	} {
-		if got := imageToolsNote(nb3TestID, test.drop); got != test.want {
+		if got := imageToolsNote(nb3TestID, test.task, test.drop); got != test.want {
 			t.Errorf("说明 = %q\n期望 %q", got, test.want)
 		}
 	}
@@ -365,7 +401,7 @@ func TestPrepareImageToolsUndoRedo(t *testing.T) {
 		if request.System == "你是画师" || request.toolContract == nil {
 			t.Fatalf("前提：prepareToolRequest 应写要求并建契约：%q %v", request.System, request.toolContract)
 		}
-		notes, err := prepareImageTools(&request, entry())
+		notes, err := prepareImageTools(&request, entry(), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -391,7 +427,7 @@ func TestPrepareImageToolsUndoRedo(t *testing.T) {
 		if !strings.Contains(request.System, toolSingleHint) || request.toolContract == nil {
 			t.Fatalf("前提：应写单次调用要求并建契约：%q", request.System)
 		}
-		notes, err := prepareImageTools(&request, entry("google_search"))
+		notes, err := prepareImageTools(&request, entry("google_search"), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -415,7 +451,7 @@ func TestPrepareImageToolsUndoRedo(t *testing.T) {
 		if !strings.Contains(request.System, "code_execution") {
 			t.Fatalf("前提：必须调用的要求应列出 code_execution：%q", request.System)
 		}
-		notes, err := prepareImageTools(&request, entry("function_declarations"))
+		notes, err := prepareImageTools(&request, entry("function_declarations"), false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -446,7 +482,7 @@ func TestPrepareImageToolsUndoRedo(t *testing.T) {
 		} {
 			request := prepare(t, test.request)
 			before := request
-			notes, err := prepareImageTools(&request, test.entry)
+			notes, err := prepareImageTools(&request, test.entry, false)
 			if err != nil || notes != nil || !reflect.DeepEqual(request, before) {
 				t.Fatalf("%s：说明 %q、错误 %v、请求改了=%v", test.name, notes, err, !reflect.DeepEqual(request, before))
 			}
@@ -693,7 +729,7 @@ func TestPrepareImageToolsHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			request := GenerateRequest{Model: test.entry.model.ID, Contents: original, Tools: test.tools}
-			notes, err := prepareImageTools(&request, test.entry)
+			notes, err := prepareImageTools(&request, test.entry, false)
 			if err != nil || !slices.Equal(notes, test.notes) {
 				t.Fatalf("说明 %q、错误 %v，期望 %q", notes, err, test.notes)
 			}
@@ -713,7 +749,7 @@ func TestPrepareImageToolsHistory(t *testing.T) {
 				t.Fatalf("改写后的对话 = %+v", request.Contents)
 			}
 			again := request
-			if notes, err := prepareImageTools(&again, test.entry); err != nil || len(slices.DeleteFunc(notes, func(note string) bool {
+			if notes, err := prepareImageTools(&again, test.entry, false); err != nil || len(slices.DeleteFunc(notes, func(note string) bool {
 				return note == toolsNote
 			})) != 0 || !reflect.DeepEqual(again.Contents, request.Contents) {
 				t.Fatalf("再调用一次不应再改写：说明 %q、错误 %v", notes, err)
@@ -729,7 +765,7 @@ func TestPrepareImageToolsHistory(t *testing.T) {
 			{Role: RoleUser, Parts: []Part{{Text: "再画一只"}}}},
 	} {
 		request := GenerateRequest{Model: nb3TestID, Contents: contents}
-		notes, err := prepareImageTools(&request, image())
+		notes, err := prepareImageTools(&request, image(), false)
 		if err != nil || notes != nil || len(request.Contents) != len(contents) || &request.Contents[0] != &contents[0] || request.Contents[1].Role != contents[1].Role {
 			t.Fatalf("%s：说明 %q、错误 %v、对话 %+v，期望原样不动", name, notes, err, request.Contents)
 		}
@@ -761,5 +797,175 @@ func TestGenerateImageToolHistory(t *testing.T) {
 			!strings.Contains(bodies[0], `["save_memory",`) || !strings.Contains(bodies[0], `"sig-1"`) {
 			t.Fatalf("%s：错误 %v、说明 %q、请求体 %q，期望照旧原样发送函数调用（带思考签名）与结果", model, err, notes, bodies)
 		}
+	}
+}
+
+// NB3 图片任务不带工具（C3）：放大（upscale）与分层 SVG（svg_layering）任务真的发送时（Playground 通道、所选账户的目录行属于 NB3 范围）
+// 整组工具不发，不看目录
+
+// imageTaskToolsNote 为任务整组不带工具时的说明原文（list 为不带能力码的清单）
+func imageTaskToolsNote(task, list string) string {
+	return "图片任务 " + task + " 不带工具（与官方说明一致），已忽略、不发给上游：" + list
+}
+
+// TestPrepareImageToolsTask 任务真的发送（U6）：NB3 范围的账户 + upscale 或 svg_layering + Playground 时，目录列出的工具也全去，只写任务的一行
+// （不写按目录去掉的一行），系统指令里的工具要求与核对契约一并撤回，任务本身不动；历史里的工具痕迹照旧按码 10 另记一行，写在后面。Build 通道、
+// 账户不在 NB3 范围、没有任务、不认识的任务名时工具照常按目录处理；tool_choice none 时不动。调用方的工具与图片设置不变。地图与代码执行
+// 同时使用的写法冲突不论任务发不发送都按参数错误返回
+func TestPrepareImageToolsTask(t *testing.T) {
+	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object","properties":{"m":{"type":"string"}}}`)}
+	listed := []string{"function_declarations", "google_search", "code_execution"}
+	nb3 := func(caps ...string) modelEntry {
+		return modelEntry{model: imageToolsTestModel(caps...), defaults: GenerationDefaults{ImageV3: true}}
+	}
+	old := func(caps ...string) modelEntry { return modelEntry{model: imageToolsTestModel(caps...)} }
+	full := Tools{Functions: []FunctionDeclaration{save}, GoogleSearch: &GoogleSearchOptions{ContextSize: "high"}, Google: []string{"google_search", "code_execution"},
+		ToolConfig: ToolConfig{Mode: "required"}}
+	search := Tools{Google: []string{"google_search"}}
+	byCatalog := "模型目录没有给图片模型 gemini-nano-banana-3 列出这些工具，已忽略、不发给上游：google_search（能力码 12）"
+	for _, test := range []struct {
+		name      string
+		task      string
+		tools     Tools
+		history   bool
+		entry     modelEntry
+		build     bool
+		notes     []string
+		wantTools Tools
+		// keepSystem 为系统提示应保留工具要求（工具照发）
+		keepSystem bool
+	}{
+		{name: "upscale：目录列出的函数、搜索、代码执行全去", task: "upscale", tools: full, entry: nb3(listed...),
+			notes: []string{imageTaskToolsNote("upscale", "1 个函数声明、google_search、code_execution；tool_choice required 一并忽略")}, wantTools: Tools{Dropped: true}},
+		{name: "svg_layering：目录没列出的也只写任务的一行", task: "svg_layering", tools: search, entry: nb3(),
+			notes: []string{imageTaskToolsNote("svg_layering", "google_search")}, wantTools: Tools{Dropped: true}},
+		{name: "任务 + 历史（没有码 10）：任务的一行在前", task: "upscale", tools: search, history: true, entry: nb3("google_search"),
+			notes: []string{imageTaskToolsNote("upscale", "google_search"), imageToolHistoryNote4}, wantTools: Tools{Dropped: true}},
+		{name: "Build 通道：工具照发", task: "upscale", tools: full, entry: nb3(listed...), build: true, wantTools: full, keepSystem: true},
+		{name: "Build 通道：照旧按目录去掉", task: "upscale", tools: search, entry: nb3(), build: true, notes: []string{byCatalog},
+			wantTools: Tools{Dropped: true}},
+		{name: "账户不在 NB3 范围：工具照发", task: "svg_layering", tools: full, entry: old(listed...), wantTools: full, keepSystem: true},
+		{name: "账户不在 NB3 范围：照旧按目录去掉", task: "upscale", tools: search, entry: old(), notes: []string{byCatalog}, wantTools: Tools{Dropped: true}},
+		{name: "没有任务：工具照发", tools: full, entry: nb3(listed...), wantTools: full, keepSystem: true},
+		{name: "不认识的任务名：工具照发", task: "TASK_UNSPECIFIED", tools: full, entry: nb3(listed...), wantTools: full, keepSystem: true},
+		{name: "tool_choice none：不动", task: "upscale", tools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "none"}},
+			entry: nb3(), wantTools: Tools{Functions: []FunctionDeclaration{save}, ToolConfig: ToolConfig{Mode: "none"}}, keepSystem: true},
+		{name: "任务、不带工具：没有说明", task: "upscale", entry: nb3(listed...)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := &ImageConfig{AspectRatio: "1:1", Task: test.task}
+			request := GenerateRequest{Model: nb3TestID, System: "你是画师", Tools: test.tools, Config: GenerationConfig{ImageConfig: config}}
+			if test.history {
+				request.Contents = imageToolHistoryContents()
+			}
+			request, _, err := prepareToolRequest(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			toolSystem := request.System
+			before := cloneTestTools(test.tools)
+			notes, err := prepareImageTools(&request, test.entry, test.build)
+			if err != nil || !slices.Equal(notes, test.notes) {
+				t.Fatalf("说明 %q、错误 %v，期望 %q", notes, err, test.notes)
+			}
+			if !reflect.DeepEqual(test.tools, before) || *config != (ImageConfig{AspectRatio: "1:1", Task: test.task}) || request.Config.ImageConfig != config {
+				t.Fatalf("调用方的工具或图片设置被改了：%+v、%+v", test.tools, *config)
+			}
+			if !reflect.DeepEqual(request.Tools, test.wantTools) {
+				t.Fatalf("工具 = %+v，期望 %+v", request.Tools, test.wantTools)
+			}
+			if test.keepSystem {
+				if request.System != toolSystem {
+					t.Fatalf("工具照发时系统提示应不变：%q，原先 %q", request.System, toolSystem)
+				}
+				return
+			}
+			if request.System != "你是画师" || request.toolContract != nil || request.toolHints != "" {
+				t.Fatalf("系统提示 %q、契约 %v，期望恢复客户端原文、没有契约", request.System, request.toolContract)
+			}
+		})
+	}
+
+	// 地图与代码执行的写法冲突：任务真的发送、不发送（Build 通道、账户不在 NB3 范围、没有任务）都在去掉之前按参数错误返回，不写说明；
+	// 号池里同一请求不会按选中的账户与通道时而 400、时而照常发送
+	for _, test := range []struct {
+		name  string
+		task  string
+		entry modelEntry
+		build bool
+	}{
+		{"任务真的发送", "upscale", nb3("google_maps", "code_execution"), false}, {"任务真的发送、目录都没列", "svg_layering", nb3(), false},
+		{"Build 通道", "upscale", nb3(), true}, {"账户不在 NB3 范围", "upscale", old(), false}, {"没有任务", "", nb3(), false},
+	} {
+		request := GenerateRequest{Model: nb3TestID, Tools: Tools{Google: []string{"google_maps", "code_execution"}},
+			Config: GenerationConfig{ImageConfig: &ImageConfig{Task: test.task}}}
+		notes, err := prepareImageTools(&request, test.entry, test.build)
+		if err == nil || err.Error() != "google_maps 不能与 code_execution 或 url_context 同时使用" || notes != nil {
+			t.Errorf("%s：说明 %q、错误 %v，期望写法冲突", test.name, notes, err)
+		}
+	}
+}
+
+// TestGenerateImageToolsTask 经 Client.Generate（U6 的发送路径）：NB3 行（列出码 10、12）带函数与搜索、任务为 upscale 时，Playground 请求体与同一任务
+// 不带工具时逐字节相同（field 27 照旧带任务），只写任务的一行；Build 通道不发任务、工具照发；地图与代码执行同时使用时两个通道都是参数错误、不发送；
+// 账户的目录行不在 NB3 范围时不发任务、工具照发
+func TestGenerateImageToolsTask(t *testing.T) {
+	catalog := nb3Catalog(t,
+		nb3Row("nb3-tools", []int{10, 12, 21, 47, 49, 102}, func(row []any) { row[75], row[76], row[90] = []int{1, 3}, []int{1, 2, 3, 4, 5}, 2 }),
+		nb3OldImageRow("old-tools", func(row []any) { row[64] = []int{10, 12, 21, 47, 49} }))
+	if !catalog.entries["nb3-tools"].defaults.ImageV3 || catalog.entries["old-tools"].defaults.ImageV3 ||
+		!catalog.entries["old-tools"].model.Capabilities["function_declarations"] {
+		t.Fatalf("前提：nb3-tools 属于 NB3 范围、old-tools 不属于且列出码 10")
+	}
+	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object","properties":{"m":{"type":"string"}}}`)}
+	request := func(model string, tools Tools) GenerateRequest {
+		request := regenRequest(model)
+		request.Config.ImageConfig = &ImageConfig{Task: "upscale"}
+		request.Tools = tools
+		prepared, _, err := prepareToolRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return prepared
+	}
+	tools := Tools{Functions: []FunctionDeclaration{save}, Google: []string{"google_search"}}
+	note := imageTaskToolsNote("upscale", "1 个函数声明、google_search")
+
+	plain, _, err := runImageToolsGenerate(t, catalog, request("nb3-tools", Tools{}), false)
+	if err != nil || len(plain) != 1 || !strings.Contains(plain[0], `[null,"2K",null,1]`) {
+		t.Fatalf("前提：不带工具时 field 27 带任务：%v %q", err, plain)
+	}
+	bodies, notes, err := runImageToolsGenerate(t, catalog, request("nb3-tools", tools), false)
+	if err != nil || len(bodies) != 1 || bodies[0] != plain[0] {
+		t.Fatalf("Playground：错误 %v；请求体 %q，期望与同一任务不带工具时相同 %s", err, bodies, plain[0])
+	}
+	if !slices.Equal(notes, []string{note}) {
+		t.Fatalf("Playground：说明 = %q", notes)
+	}
+
+	// 地图与代码执行：任务发不发送（Playground、Build）都是同一个参数错误，不发送、不写说明
+	for _, build := range []bool{false, true} {
+		bodies, notes, err = runImageToolsGenerate(t, catalog, request("nb3-tools", Tools{Google: []string{"google_maps", "code_execution"}}), build)
+		if !errors.Is(err, ErrInvalidArgument) || !strings.HasSuffix(err.Error(), ": google_maps 不能与 code_execution 或 url_context 同时使用") ||
+			len(bodies) != 0 || len(notes) != 0 {
+			t.Fatalf("地图与代码执行（Build=%v）：错误 %v；请求体 %q；说明 %q，期望写法冲突的参数错误", build, err, bodies, notes)
+		}
+	}
+
+	bodies, notes, err = runImageToolsGenerate(t, catalog, request("nb3-tools", tools), true)
+	if err != nil || len(bodies) != 1 || !strings.Contains(bodies[0], "save_memory") || !strings.Contains(bodies[0], "googleSearch") ||
+		strings.Contains(bodies[0], "upscale") {
+		t.Fatalf("Build：错误 %v；请求体 %q，期望工具照发", err, bodies)
+	}
+	if !slices.Equal(notes, []string{imageOptionsBuildNote}) {
+		t.Fatalf("Build：说明 = %q，期望只有 Build 不带任务的一行", notes)
+	}
+
+	bodies, notes, err = runImageToolsGenerate(t, catalog, request("old-tools", tools), false)
+	if err != nil || len(bodies) != 1 || !strings.Contains(bodies[0], `"save_memory"`) {
+		t.Fatalf("不在 NB3 范围：错误 %v；请求体 %q，期望工具照发", err, bodies)
+	}
+	if !slices.Equal(notes, []string{imageOptionOutOfScopeNote("task")}) {
+		t.Fatalf("不在 NB3 范围：说明 = %q，期望只有不发任务的一行", notes)
 	}
 }

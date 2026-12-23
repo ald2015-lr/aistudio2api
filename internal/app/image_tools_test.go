@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,13 +35,13 @@ func imageToolsRows() [][]any {
 	return [][]any{nb3AppRow([]int{21, 47, 49, 102}, nil), old, nb3AppTextRow(nil)}
 }
 
-// imageToolsNotes 返回请求日志里本功能的说明（按写入顺序）
+// imageToolsNotes 返回请求日志里本功能的说明（按写入顺序；含 NB3 图片任务整组不带工具的一行）
 func imageToolsNotes(service *trackedService) []string {
 	service.requests.mu.Lock()
 	defer service.requests.mu.Unlock()
 	var notes []string
 	for _, entry := range service.requests.logs {
-		if entry.Event == "request.progress" && strings.HasPrefix(entry.Message, "模型目录没有给图片模型 ") {
+		if entry.Event == "request.progress" && (strings.HasPrefix(entry.Message, "模型目录没有给图片模型 ") || strings.HasPrefix(entry.Message, "图片任务 ")) {
 			notes = append(notes, entry.Message)
 		}
 	}
@@ -831,4 +832,112 @@ func TestImageToolsHistoryModelFallback(t *testing.T) {
 	if notes := imageToolsNotes(service); len(notes) != source || notes[0] != imageToolsHistoryNote(imageToolsOldImage, 2) {
 		t.Fatalf("每次发给图片模型都应记一行说明：%q（%d 次）", notes, source)
 	}
+}
+
+// NB3 图片任务不带工具（C3）：放大（upscale）与分层 SVG（svg_layering）任务真的发送时整组工具不发，不看目录（官方说明这两种任务不带工具），
+// 请求日志写任务的一行，不写按目录去掉的一行
+
+// imageToolsTaskNote 为任务整组不带工具时的说明原文（list 为不带能力码的清单）
+func imageToolsTaskNote(task, list string) string {
+	return "图片任务 " + task + " 不带工具（与官方说明一致），已忽略、不发给上游：" + list
+}
+
+// TestImageToolsTask NB3（目录列出码 9、10、12）的放大与分层 SVG 任务 × OpenAI Chat（image_config、-online、函数 + required、历史）与 Gemini 非流式、
+// 流式（函数 + 搜索 + 代码执行 + ANY）：200，上游 1 次，请求体与同一任务不带工具时逐字节相同（field 27 照旧带任务），请求日志只有任务的一行
+// （历史另记的一行在后）；对照：同样的工具不带任务时照发、没有说明。旧图片模型不在 NB3 范围，任务在协议层就不收，工具照旧按目录去掉
+func TestImageToolsTask(t *testing.T) {
+	rows := [][]any{nb3AppRow([]int{9, 10, 12, 21, 47, 49, 102}, nil)}
+	chat := func(model, extra string) string {
+		return `{"model":"` + model + `","messages":[{"role":"user","content":"画一只猫"}]` + extra + `}`
+	}
+	fn := `{"type":"function","function":{"name":"save_memory","parameters":` + imageToolsSchema + `}}`
+	geminiTools := `[{"functionDeclarations":[{"name":"save_memory","parameters":` + imageToolsSchema + `}]},{"googleSearch":{}},{"codeExecution":{}}]`
+	gemini := func(tools, task string) string {
+		body := `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}]`
+		if tools != "" {
+			body += `,"tools":` + tools + `,"toolConfig":{"functionCallingConfig":{"mode":"ANY"}}`
+		}
+		if task != "" {
+			body += `,"generationConfig":{"imageConfig":{"task":"` + task + `"}}`
+		}
+		return body + `}`
+	}
+	geminiPath := "/v1beta/models/" + nb3AppID + ":generateContent"
+	streamPath := "/v1beta/models/" + nb3AppID + ":streamGenerateContent?alt=sse"
+	upscale, svg := `,"image_config":{"task":"upscale"}`, `,"image_config":{"task":"svg_layering"}`
+	for _, test := range []struct {
+		name, path, body, plain string
+		// field27 为 GenerationConfig 第 27 项（核对任务照发）
+		field27 []any
+		note    string
+	}{
+		{"Chat -online + upscale", "/v1/chat/completions", chat(nb3AppID+"-online", upscale), chat(nb3AppID, upscale),
+			[]any{nil, "2K", nil, float64(1)}, imageToolsTaskNote("upscale", "google_search")},
+		{"Chat 函数 + required + svg_layering", "/v1/chat/completions", chat(nb3AppID, `,"tools":[`+fn+`],"tool_choice":"required"`+svg), chat(nb3AppID, svg),
+			[]any{nil, "2K", nil, float64(2)}, imageToolsTaskNote("svg_layering", "1 个函数声明；tool_choice required 一并忽略")},
+		{"Chat web_search_options + 代码执行 + upscale", "/v1/chat/completions",
+			chat(nb3AppID, `,"web_search_options":{},"tools":[{"type":"code_interpreter"}]`+upscale), chat(nb3AppID, upscale),
+			[]any{nil, "2K", nil, float64(1)}, imageToolsTaskNote("upscale", "google_search、code_execution")},
+		{"Gemini 函数 + 搜索 + 代码执行 + ANY + UPSCALE", geminiPath, gemini(geminiTools, "UPSCALE"), gemini("", "UPSCALE"),
+			[]any{nil, "2K", nil, float64(1)}, imageToolsTaskNote("upscale", "1 个函数声明、google_search、code_execution；tool_choice required 一并忽略")},
+		{"Gemini 流式 snake_case 搜索 + ANY + svg_layering", streamPath, gemini(`[{"google_search":{}}]`, "svg_layering"), gemini("", "svg_layering"),
+			[]any{nil, "2K", nil, float64(2)}, imageToolsTaskNote("svg_layering", "google_search；tool_choice required 一并忽略")},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, plain, _, control := imageToolsPost(t, rows, test.path, test.plain, nil)
+			if len(plain) != 1 || len(imageToolsNotes(control)) != 0 {
+				t.Fatalf("对照（同一任务不带工具）：上游 %d 次，说明 %q", len(plain), imageToolsNotes(control))
+			}
+			status, sent, errText, service := imageToolsPost(t, rows, test.path, test.body, nil)
+			if status != http.StatusOK || len(sent) != 1 || errText != "" {
+				t.Fatalf("状态 %d，上游 %d 次，错误列 %q，期望 200、上游 1 次、错误列为空", status, len(sent), errText)
+			}
+			if sent[0] != plain[0] {
+				t.Fatalf("请求体与同一任务不带工具时不同：\n带工具   %s\n不带工具 %s", sent[0], plain[0])
+			}
+			if _, config := nb3AppConfig(t, sent[0]); len(config) <= 26 || !reflect.DeepEqual(config[26], test.field27) {
+				t.Fatalf("GenerationConfig = %v，期望第 27 项 %v（任务照发）", config, test.field27)
+			}
+			if notes := imageToolsNotes(service); !slices.Equal(notes, []string{test.note}) {
+				t.Fatalf("说明 = %q\n期望一行 %q", notes, test.note)
+			}
+		})
+	}
+
+	t.Run("任务 + 历史：任务的一行在前", func(t *testing.T) {
+		history := imageToolsHistoryCases()[0]
+		// 目录没有码 10：历史改为文本
+		_, want, _, _ := imageToolsPost(t, imageToolsRows(), history.path, history.text(nb3AppID, upscale), nil)
+		status, sent, errText, service := imageToolsPost(t, imageToolsRows(), history.path, history.history(nb3AppID, `,"tools":[`+fn+`]`+upscale), nil)
+		if status != http.StatusOK || len(sent) != 1 || errText != "" || len(want) != 1 || sent[0] != want[0] {
+			t.Fatalf("状态 %d，上游 %d 次，错误列 %q，请求体应与写成文字、不带工具时相同：\n%v\n对照 %v", status, len(sent), errText, sent, want)
+		}
+		notes := []string{imageToolsTaskNote("upscale", "1 个函数声明"), imageToolsHistoryNote(nb3AppID, 2)}
+		if got := imageToolsNotes(service); !slices.Equal(got, notes) {
+			t.Fatalf("说明 = %q，期望 %q", got, notes)
+		}
+	})
+
+	t.Run("对照：不带任务时目录列出的工具照发", func(t *testing.T) {
+		_, plain, _, _ := imageToolsPost(t, rows, geminiPath, gemini("", ""), nil)
+		status, sent, errText, service := imageToolsPost(t, rows, geminiPath, gemini(geminiTools, ""), nil)
+		if status != http.StatusOK || len(sent) != 1 || errText != "" || len(plain) != 1 || sent[0] == plain[0] || !strings.Contains(sent[0], `"save_memory"`) {
+			t.Fatalf("状态 %d，上游 %d 次，错误列 %q，期望工具照发：%v", status, len(sent), errText, sent)
+		}
+		if notes := imageToolsNotes(service); len(notes) != 0 {
+			t.Fatalf("不应有说明：%q", notes)
+		}
+	})
+
+	t.Run("旧图片模型：任务不收，工具照旧按目录去掉", func(t *testing.T) {
+		path := "/v1beta/models/" + imageToolsOldImage + ":generateContent"
+		body := `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],"tools":[{"googleSearch":{}}],"generationConfig":{"imageConfig":{"task":"upscale"}}}`
+		status, sent, errText, service := imageToolsPost(t, imageToolsRows(), path, body, nil)
+		if status != http.StatusOK || len(sent) != 1 || errText != "" {
+			t.Fatalf("状态 %d，上游 %d 次，错误列 %q", status, len(sent), errText)
+		}
+		if notes := imageToolsNotes(service); !slices.Equal(notes, []string{imageToolsNotePrefix(imageToolsOldImage) + "google_search（能力码 12）"}) {
+			t.Fatalf("说明 = %q，期望只有按目录去掉的一行", notes)
+		}
+	})
 }

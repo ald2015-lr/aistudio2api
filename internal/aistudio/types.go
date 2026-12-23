@@ -205,8 +205,8 @@ type Tools struct {
 	ToolConfig   ToolConfig            `json:"tool_config,omitempty"`
 	// Dropped 为客户端用某种写法声明了工具、协议层映射时却悄悄丢掉（Anthropic 的工具搜索、MCP toolset 与 mcp_servers，Gemini 里本服务不支持的工具
 	// （snake_case 的函数声明与内置工具照常映射，不算），OpenAI 旧版 functions/function_call，见 docs/auto-tools.md 3.1）：只多记一个不输出的字段，
-	// 不改原有映射。自动打开内置工具据此把请求当作“客户端声明过工具”、不动手。生成服务按所选账户的目录行给图片模型去掉接不了的工具时同样置真
-	// （见 image_tools.go）
+	// 不改原有映射。自动打开内置工具据此把请求当作“客户端声明过工具”、不动手。生成服务按所选账户的目录行给图片模型去掉接不了的工具、NB3 图片任务
+	// 真的发送而整组工具不发时同样置真（见 image_tools.go）
 	Dropped bool `json:"-"`
 }
 
@@ -223,8 +223,8 @@ const (
 )
 
 // ImageConfig 表示图片生成参数。Background、Task 为 NB3 范围（见 ImageV3Model）的背景与任务，取值已规范化（auto、transparent、opaque；
-// upscale、svg_layering）：协议层只在合并目录判为 NB3 范围时写入，编码层再按所选账户的目录决定是否发送（见 prepareImageConfigForAccount）。
-// omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
+// upscale、svg_layering）：协议层只在合并目录判为 NB3 范围时写入，编码层再按所选账户的目录决定是否发送（见 prepareImageConfigForAccount）；
+// 任务真的发送时整组工具不发（见 image_tools.go 的 prepareImageTools）。omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
 type ImageConfig struct {
 	AspectRatio string `json:"aspect_ratio,omitempty"`
 	ImageSize   string `json:"image_size,omitempty"`
