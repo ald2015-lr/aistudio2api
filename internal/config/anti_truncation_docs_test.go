@@ -243,6 +243,9 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"，正文为空）", "aistudio/regenerate.go"},
 	{"客户端还没收到内容，已加工具说明重新生成后仍是 ", "aistudio/generate.go"},
 	{"，同因重复，不再重新生成 | ", "aistudio/generate.go"},
+	// 交出前被上游内容拦截（3.14.6 的第 0 轮，L7）
+	{"（交出前被上游拦截）", "aistudio/regenerate.go"},
+	{"客户端还没收到内容，被上游拦截而思考已是最低，不重新生成（拦截不换随机后缀）", "aistudio/regenerate.go"},
 	{"抗截断 | 已加工具说明 | 原因=上一次 ", "aistudio/tool_unavailable_hint.go"},
 	{"抗截断 | 提示里要求联网搜索，但请求没有开启搜索工具（模型名加 -online 可开启）| 依据=联网/搜索类词语 | 本请求在抗截断范围内：截断后的重试会加工具说明", "aistudio/tool_unavailable_hint.go"},
 	{"只能用声明的工具", "aistudio/tool_unavailable_hint.go"},

@@ -47,7 +47,7 @@ import (
 //
 // 与客户端还没收到内容时的重新生成（regenerate.go）的嵌套：重新生成只在还没向下游交出任何事件时发生，只可能落在第一轮；续写计划在 Generate 里
 // 按请求算一次（每次重发复用），官网续写的编码（config[45]、省略根 field 11）照旧，各轮的合并用量在每次发送的解码里从头计，被放弃那次的
-// 用量不会并进来；第一轮还没交出事件就以可重新生成的原因结束（regenerableFinish、空回复、只有思考）时不报告这一轮结束（这次结果可能被放弃，
+// 用量不会并进来；第一轮还没交出事件就以可重新生成的原因结束（regenerableFinish、空回复、只有思考、内容拦截）时不报告这一轮结束（这次结果可能被放弃，
 // 见 longOutputRounds.mayRegenerate）。续写决定发第二轮之后（longOutputRounds）不再重新生成，失败按判定表结束；重新生成次数与续写轮数各算各的。
 // 续写的后续轮次在 Generate 的原始上下文上发送（不用重发的上下文）：首事件计时不因续写的各轮重新起算。
 //
@@ -689,6 +689,9 @@ type longOutputRounds struct {
 	holdsTools bool
 	// antiTruncation 为这次 Generate 建出了续写计划（抗截断范围内，见 newContinuationPlan）：交出前另按空回复、只有思考重新生成
 	antiTruncation bool
+	// blockRegenerate 为交出前被上游内容拦截（拦截救援阶梯的 5 个原因，ladderReason）时降低思考重新生成（docs/anti-truncation.md 3.14.6 的第 0 轮）：
+	// 抗截断范围内且 ANTI_TRUNCATION_BLOCK_RETRIES 不为 0（BlockLegacy 时为假，与之前逐字节相同）
+	blockRegenerate bool
 	// same 为请求的同因护栏状态（换号的各次尝试与改用其他模型共用，见 same_cause.go）：本请求交出前已因 MALFORMED_RESPONSE 重新生成过时，
 	// 交出后再出现视为“再次出现”，不续写（判定表第 7a 行）
 	same *SameCauseGuard
@@ -761,7 +764,7 @@ func (rounds *longOutputRounds) markDelivered() {
 }
 
 // mayRegenerate 判断只有一轮就结束的第一轮可能被 Generate 重新生成放弃：还没向下游交出任何事件，结束原因又是 Generate 因之重新生成的
-// （regenerableFinish：函数调用格式错误、意外的工具调用、响应格式异常；抗截断范围内另有空回复、只有思考），或工具约束要求必须调用
+// （regenerableFinish：函数调用格式错误、意外的工具调用、响应格式异常；抗截断范围内另有空回复、只有思考与内容拦截，见 outputRegeneration），或工具约束要求必须调用
 // （扣住事件时还没交出事件就是还没有调用），或第一轮的钩子保留了自动打开内置工具的兜底信号（Generate 一定打开工具重新生成，docs/auto-tools.md 5.5）
 func (rounds *longOutputRounds) mayRegenerate(finish *Event, parts generatedOutputParts) bool {
 	if rounds == nil || rounds.delivered.Load() {
@@ -773,7 +776,7 @@ func (rounds *longOutputRounds) mayRegenerate(finish *Event, parts generatedOutp
 	if finish == nil {
 		return false
 	}
-	return regenerableFinish(finish.FinishReason) || rounds.antiTruncation && outputRegeneration(finish, &parts) != regenerateNone
+	return regenerableFinish(finish.FinishReason) || rounds.antiTruncation && outputRegeneration(finish, &parts, rounds.blockRegenerate) != regenerateNone
 }
 
 // roundWire 为续写循环各轮的编码、发送与解码方式：Playground 为 GenerateContent 帧（playgroundRoundWire），Build 为 Gemini API 经代理

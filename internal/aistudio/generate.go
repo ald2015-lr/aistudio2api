@@ -909,9 +909,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	// 必须调用工具时第一轮的事件先扣住，还没调用就结束的第一轮可能被重新生成放弃（见 longOutputRounds.mayRegenerate）
 	// regenerations 为本请求的重新生成次数（换号重试的各次尝试共用，见 regenerate.go）
 	regenerations := regenerationBudgetFrom(ctx)
-	// stopSequences 为请求带停止序列（在本地匹配）：续写循环不尾部扣住（见 tailHoldWanted）
+	// stopSequences 为请求带停止序列（在本地匹配）：续写循环不尾部扣住（见 tailHoldWanted）。blockRegenerate 为交出前被上游内容拦截时降低思考
+	// 重新生成（抗截断范围内，ANTI_TRUNCATION_BLOCK_RETRIES=0 时不做，见 regenerate.go）
 	rounds := &longOutputRounds{
 		holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause, stopSequences: len(request.Config.StopSequences) > 0,
+		blockRegenerate: plan != nil && (request.AntiTruncation == nil || !request.AntiTruncation.BlockLegacy),
 	}
 	// askSearchPending 为“要求联网但没开工具”留到这次 Generate 结束时再决定写不写的那一行（见 noteAskSearchAtExit）
 	var askSearchPending *GenerateRequest
@@ -1449,7 +1451,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				}
 				resend = "改回补用户消息重发"
 			} else {
-				reason, kind := regenerationReason(err, reader.err, finish, regenerationScope{antiTruncation: rounds.antiTruncation, output: &output})
+				reason, kind := regenerationReason(err, reader.err, finish, regenerationScope{
+					antiTruncation: rounds.antiTruncation, output: &output, blocked: rounds.blockRegenerate,
+				})
 				if reason == "" {
 					break
 				}
@@ -1466,10 +1470,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// 抗截断范围内的工具说明（3.14.1、3.14.2）：被放弃的这次表现出想调工具（工具类结束原因、幽灵调用、没开工具又要求联网时的只有思考
 				// 或空回复等）时，这次重新生成在系统指令末尾加说明（输入已经变了，不要求随机后缀）；这次本身已经加了说明、仍是工具类原因就不发
 				// 第 2 次（同因重复）。工具类原因按结束原因判断（判定表第 6 行）：有想调工具的迹象，或结束原因为 unexpected_tool_call、
-				// malformed_function_call（带了工具时调用声明过的函数却格式坏了，不加说明，但同样算）。流中断原样重发，不重新决定。普通请求不变
+				// malformed_function_call（带了工具时调用声明过的函数却格式坏了，不加说明，但同样算）。流中断原样重发，不重新决定。交出前被上游
+				// 内容拦截的重新生成只降低思考，不加说明（docs/anti-truncation.md 3.14.6 的第 0 轮）。普通请求不变
 				hint, hintSign := "", ""
 				toolClass := false
-				if rounds.antiTruncation && err == nil && kind != regenerateStream {
+				if rounds.antiTruncation && err == nil && kind != regenerateStream && kind != regenerateBlocked {
 					if source.wrap != nil {
 						// 包裹的 full-：只加包裹专用说明，不加“本次没有可用工具”那三段（docs/anti-truncation.md 3.14.1、3.6.5 的 W11）；幽灵调用与
 						// final 参数不符没有交给这里，按续写循环记下的本轮摘要判断
@@ -1507,13 +1512,22 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					break
 				}
 				// 因结束原因重新生成要换一个输入（重新加随机后缀）：原样重发多半还是同一个错误调用。只有思考（抗截断范围内）改为把思考降到
-				// 最低，请求已经变了，不要求随机后缀；客户端本来就是最低思考时同样换随机后缀
+				// 最低，请求已经变了，不要求随机后缀；客户端本来就是最低思考时同样换随机后缀。交出前被上游内容拦截只降低思考：思考已是最低、
+				// 或降低思考不改变发往上游的请求时不重新生成，一律不调用换输入函数（拦截之后不换随机后缀，docs/anti-truncation.md 3.14.6）
 				varied, variedOK := source, false
 				lowered := source.Config
 				thinking := false
-				if kind == regenerateThought {
+				switch kind {
+				case regenerateThought:
 					lowered = lowerContinuationThinking(source.Config)
 					thinking = thinkingLowered(source.Config, lowered)
+				case regenerateBlocked:
+					lowered = lowerContinuationThinking(source.Config)
+					thinking = thinkingLoweredOnWire(source.Config, lowered, entry.defaults)
+				}
+				if kind == regenerateBlocked && !thinking {
+					note(blockedNoLowerNote + " | " + reason)
+					break
 				}
 				if err == nil && !thinking {
 					// 加工具说明时输入已经变了：有随机后缀照样换一个，没有也重新生成
@@ -1547,9 +1561,11 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				if thinking {
 					source.Config, changed = lowered, append(changed, "思考降到最低")
 				}
-				// 因结束原因重新生成时工具说明按这次重新决定（不加时去掉上一次的）；流中断原样重发保留
-				hintChanged := kind != regenerateStream && hint != toolHint
-				if kind != regenerateStream {
+				// 因结束原因重新生成时工具说明按这次重新决定（不加时去掉上一次的）；流中断原样重发与交出前被上游内容拦截的重新生成保留（后者只降低
+				// 思考：同一请求里之前的重新生成加过的说明照样带着，系统指令不变，docs/anti-truncation.md 3.14.6 的第 0 轮）
+				keepHint := kind == regenerateStream || kind == regenerateBlocked
+				hintChanged := !keepHint && hint != toolHint
+				if !keepHint {
 					toolHint = hint
 				}
 				if hint != "" {

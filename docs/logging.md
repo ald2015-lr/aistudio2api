@@ -1181,7 +1181,11 @@ WARN  account@example.com  客户端还没收到内容，同账号重新生成 |
 WARN  account@example.com  客户端还没收到内容，同账号重新生成 | 第 1/2 次 | 结束原因=只有思考（max_tokens，正文为空） | 本次耗时=31.0s | 输入=思考降到最低
 WARN  account@example.com  客户端还没收到内容，同账号重新生成 | 第 1/2 次 | 结束原因=unexpected_tool_call | 本次耗时=9.2s | 输入=已换随机后缀，已加工具说明
 WARN  account@example.com  客户端还没收到内容，已加工具说明重新生成后仍是 unexpected_tool_call，同因重复，不再重新生成 | 结束原因=unexpected_tool_call | 本次耗时=8.7s
+WARN  account@example.com  客户端还没收到内容，同账号重新生成 | 第 1/2 次 | 结束原因=prohibited_content（交出前被上游拦截） | 本次耗时=6.3s | 输入=思考降到最低
+WARN  account@example.com  客户端还没收到内容，被上游拦截而思考已是最低，不重新生成（拦截不换随机后缀） | 结束原因=prohibited_content（交出前被上游拦截） | 本次耗时=5.9s
 ```
+
+交出前被上游内容拦截（结束原因为 `safety`、`recitation`、`blocklist`、`prohibited_content`、`spii`，没有任何可见输出，`full-` 只扣住了思考也算；`ANTI_TRUNCATION_BLOCK_RETRIES` 不为 0）时，原因写 `结束原因=<原因>（交出前被上游拦截）`，只把思考降到最低重新生成（`输入=思考降到最低`），不换随机后缀、不加工具说明，与其他交出前重新生成共用每请求 2 次。客户端思考已是最低或关闭、或模型不支持调节思考（降低思考后发往上游的请求不变）时不重新生成，写 `客户端还没收到内容，被上游拦截而思考已是最低，不重新生成（拦截不换随机后缀） | 结束原因=<原因>（交出前被上游拦截） | 本次耗时=<DURATION>`，按上游结果结束；重新生成的那次再被拦截时同样写这一行（每请求实际最多重新生成 1 次）。`language`、`image_*`、`provider_N`、未知名称、完成帧之后流尾另有错误、`ANTI_TRUNCATION_BLOCK_RETRIES=0` 时不写这两行，照上游结果结束（[anti-truncation.md](anti-truncation.md) 3.14.6 的第 0 轮）。
 
 | 进度 | 级别 | 含义 |
 | --- | --- | --- |

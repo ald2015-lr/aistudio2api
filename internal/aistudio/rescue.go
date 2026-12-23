@@ -576,6 +576,7 @@ func (run *rescueRun) judge(plan *longOutputPlan, outcome roundOutcome) roundVer
 		return roundVerdict{action: actionBlocked, reason: reason, stop: "结束原因读不出"}
 	case blockedFinish(reason):
 		// 第 16 行：上游以拦截类原因结束，交出后断点续写（优先于第 21 行；内容类原因按拦截救援阶梯，见 ladderVerdict）；第一轮还没交出内容时照上游结束
+		// （内容类原因由 Generate 降低思考重新生成 1 次，见 regenerate.go 的 regenerateBlocked）
 		if !outcome.delivered && outcome.round == 0 {
 			return roundVerdict{action: actionEnd}
 		}

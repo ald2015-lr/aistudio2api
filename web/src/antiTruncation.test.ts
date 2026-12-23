@@ -777,6 +777,16 @@ describe('中英两份文字', () => {
       help('settings.antiTruncationHelp', 'en'),
       /retried with a different way of writing/,
     )
+    // 还没输出就被内容拦截时降低思考重新生成 1 次（第 0 轮），不再写“如实返回”一概而论
+    assert.match(
+      help('settings.antiTruncationHelp', 'zh'),
+      /内容类拦截在思考还能降低时把思考降到最低重新生成 1 次/,
+    )
+    assert.match(
+      help('settings.antiTruncationHelp', 'en'),
+      /a content block is regenerated once with thinking lowered to the minimum/,
+    )
+    assert.doesNotMatch(help('settings.antiTruncationHelp', 'en'), /continue and is returned as is/)
     assert.match(help('settings.antiTruncationBlockRetriesHelp', 'zh'), /^0 到 3，默认 3/)
     assert.match(help('settings.antiTruncationBlockRetriesHelp', 'en'), /^0 to 3, default 3/)
     assert.match(

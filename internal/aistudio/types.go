@@ -412,7 +412,7 @@ type AntiTruncationOptions struct {
 	// 带 full- 时不看它
 	Disabled bool
 	// BlockLegacy 为 ANTI_TRUNCATION_BLOCK_RETRIES=0：上游内容拦截按原规则（同一拦截原因连续 2 次就停），不进拦截救援阶梯（docs/anti-truncation.md
-	// 3.14.6），与之前逐字节相同
+	// 3.14.6），交出前被内容拦截也不降低思考重新生成（第 0 轮），与之前逐字节相同
 	BlockLegacy bool
 	// BlockRetries 为同一断点在原样续写之后最多再换几种写法（1–3）；0 按默认 3（零值即默认，结构体仍可用 == 比较）
 	BlockRetries int

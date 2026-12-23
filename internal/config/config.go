@@ -49,7 +49,7 @@ const (
 	maxAntiTruncationMaxRounds     = 8
 	// defaultAntiTruncationBlockRetries 为已输出后被上游内容拦截时同一断点在原样续写之后最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，
 	// docs/anti-truncation.md 3.14.6）的默认值，maxAntiTruncationBlockRetries 为它的上限（换写法的提示只有 3 种）；0 表示按原规则：同一拦截原因
-	// 连续 2 次就停，不换写法
+	// 连续 2 次就停，不换写法，交出前被内容拦截也不降低思考重新生成
 	defaultAntiTruncationBlockRetries = 3
 	maxAntiTruncationBlockRetries     = 3
 	// defaultUltraWarmWorkerLimit 与 defaultUltraMaxActiveWorkers 为 Ultra 分区的常驻与峰值 Worker 数
@@ -358,8 +358,8 @@ type Config struct {
 	AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
 	// AntiTruncationBlockRetries 为已输出后被上游以内容类原因（safety、recitation、blocklist、prohibited_content、spii）拦截时，同一断点在原样续写之后
 	// 最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，默认 3，0 到 3，保存后对新请求立即生效，docs/anti-truncation.md 3.14.6）：1 用自己的话、
-	// 一般读者可读，2 再加“只写概要”，3 再加“略过这一段”；每一轮仍占救援轮数。0 表示按原规则：同一拦截原因连续 2 次就停，不换写法（与加入这一项
-	// 之前逐字节相同）。Config{} 字面量为 0
+	// 一般读者可读，2 再加“只写概要”，3 再加“略过这一段”；每一轮仍占救援轮数。不为 0 时还没输出就被内容拦截的请求在思考能降低时降低思考重新生成 1 次
+	// （3.14.6 的第 0 轮）。0 表示按原规则：同一拦截原因连续 2 次就停，不换写法、交出前不重新生成（与加入这一项之前逐字节相同）。Config{} 字面量为 0
 	AntiTruncationBlockRetries int `json:"anti_truncation_block_retries"`
 	// AntiTruncationBlockSwitch 为上述阶梯的第 4 级（略过这一段，ANTI_TRUNCATION_BLOCK_RETRIES=3 时才有）是否改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH，
 	// 默认 false，保存后对新请求立即生效，docs/anti-truncation.md 3.12、3.14.6）：每请求最多 1 次，计入每请求 2 次救援换号；被换下的账号不冷却。
