@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -167,12 +169,13 @@ func diagScript(t *testing.T) string {
 	return script
 }
 
-// runDiag 在程序目录 dir 上运行诊断脚本，返回输出；运行前后程序目录的文件清单与校验和必须相同（-shm 除外）
-func runDiag(t *testing.T, script string, dir string) string {
+// runDiag 在程序目录 dir 上运行诊断脚本，返回输出；env 为另加的环境变量（如 DIAG_NOW，同名时后者为准）；运行前后程序目录的文件清单与校验和
+// 必须相同（-shm 除外）
+func runDiag(t *testing.T, script string, dir string, env ...string) string {
 	t.Helper()
 	before := treeDigest(t, dir)
 	command := exec.Command("bash", script)
-	command.Env = append(os.Environ(), "APP_DIR="+dir, "HOURS=72")
+	command.Env = append(append(os.Environ(), "APP_DIR="+dir, "HOURS=72", "DIAG_NOW="), env...)
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("诊断脚本失败：%v\n%s", err, output)
@@ -208,7 +211,10 @@ func treeDigest(t *testing.T, dir string) string {
 
 // TestDiagTruncationScript 诊断脚本在没有新列的旧库、加列前后记录混在窗口里的库、只有新记录的库上各跑一次：不报错；旧库按旧口径统计；
 // 混合库里旧记录（stream、delivered 为 -1）仍按旧口径、不算进“反复中断”；上游拦截已有正文时算疑似、还没输出时算如实；recovery 带 policy_frame 的与第 16a 行的各归自己的类别、
-// 不算进“救援未救回”与结果=partial；输出里没有请求 ID、账号与错误原文
+// 不算进“救援未救回”与结果=partial；输出里没有请求 ID、账号与错误原文。另用一个合成账本核对结尾不完整的交叉统计（docs/anti-truncation.md 7.1）：
+// 每组的“结尾不完整（按前缀/形态）”“结尾不完整与救援记录”“其中 tail=open”三行与末尾的“合计（带 long-/full- 的请求）”一段逐项相符，
+// DIAG_NOW 设在两批记录之间时窗口为 [DIAG_NOW - HOURS, DIAG_NOW)（起点含、终点不含，带时差的写法按 UTC 换算），不给时照旧统计到现在；
+// DIAG_NOW 写错时退出并提示；没有新列的旧库不出这些行
 func TestDiagTruncationScript(t *testing.T) {
 	script := diagScript(t)
 	at := time.Now().Add(-time.Hour)
@@ -237,7 +243,8 @@ func TestDiagTruncationScript(t *testing.T) {
 	output := runDiag(t, script, dir)
 	checkPrivate(output)
 	if !strings.Contains(output, "账本已有抗截断观测列：没有") || !strings.Contains(output, "疑似:首事件后失败(流式与否未知)") ||
-		strings.Contains(output, "反复中断") {
+		strings.Contains(output, "反复中断") || strings.Contains(output, "结尾不完整（") || strings.Contains(output, "合计（") ||
+		!strings.Contains(output, "统计窗口：最近 72 小时") {
 		t.Fatalf("旧库应按旧口径统计：\n%s", output)
 	}
 
@@ -291,6 +298,8 @@ func TestDiagTruncationScript(t *testing.T) {
 		"反复中断（第 1 步之后的记录 10 个）", "要求联网但没开工具 3（其中出现工具类中断 3）",
 		"自动打开内置工具：提前打开 1（其中用上 0），兜底打开 2（即兜底额外发送 2 次），想调没打开 0，因上游报错停用 2",
 		"最常见的中断序列：unexpected_tool_call>malformed_function_call 1", "其中带 long-/full- 的请求：请求=1",
+		"  结尾不完整（按前缀/形态）：long/open 1\n", "  结尾不完整与救援记录：open/无 1\n", "  其中 tail=open：有函数调用 0，没有 1\n",
+		"\n合计（带 long-/full- 的请求）：请求=1 疑似没写完=1（100.0%） 结尾不完整=1\n  long：请求=1 疑似没写完=1（100.0%） 结尾不完整=1\n",
 	} {
 		if !strings.Contains(output, want) {
 			t.Fatalf("混合库的统计缺少 %q：\n%s", want, output)
@@ -309,7 +318,147 @@ func TestDiagTruncationScript(t *testing.T) {
 	}
 	output = runDiag(t, script, dir)
 	checkPrivate(output)
-	if !strings.Contains(output, "正常 1") || !strings.Contains(output, "反复中断（第 1 步之后的记录 1 个）：中断 0 次 1") {
+	if !strings.Contains(output, "正常 1") || !strings.Contains(output, "反复中断（第 1 步之后的记录 1 个）：中断 0 次 1") ||
+		strings.Contains(output, "结尾不完整（") || strings.Contains(output, "合计（") {
 		t.Fatalf("新库应按新口径统计：\n%s", output)
 	}
+
+	// 合成账本：结尾不完整按前缀（用了包裹记 full+wrap，否则 full、long，都没有记无前缀）、救援记录（含 marker 记 marker，否则含 more 记 more，
+	// 有别的触发码记其他，没有记无）与有无函数调用交叉统计；第一批在 DIAG_NOW 之前 1 小时，第二批在之后 1 小时，另有两条正好落在窗口起点与终点上
+	dir = t.TempDir()
+	store = openTestStore(t, filepath.Join(dir, "runtime", "requests.db"))
+	end := time.Now().Add(-5 * time.Hour).Truncate(time.Second).UTC()
+	shaped := func(id, flags, tail, recovery string, tools int, extra func(*Row)) {
+		newRow(id, "completed", true, func(row *Row) {
+			row.Time, row.FinishReason, row.ReqFlags, row.Tail, row.Recovery, row.ToolCalls = end.Add(-time.Hour), "stop", flags, tail, recovery, tools
+			if extra != nil {
+				extra(row)
+			}
+		})
+	}
+	shaped("long-open", "long,no_tools", "open", "", 0, nil)
+	shaped("long-open-call", "functions,long", "open", "", 2, nil)
+	shaped("wrap-fence", "full,wrap,no_tools", "fence", "", 0, nil)
+	shaped("full-fence-marker", "full,no_tools", "fence", "recovered:marker", 0, nil)
+	shaped("wrap-tag-more", "full,wrap,no_tools", "tag", "recovered:more;wrap_degraded", 0, nil)
+	shaped("long-tag-both", "long,no_tools", "tag", "recovered:marker,more", 0, nil)
+	shaped("full-open-other", "full,no_tools", "open", "recovered:interrupted;seam_space", 0, nil)
+	shaped("plain-open", "no_tools", "open", "", 0, nil) // 无前缀：每组照计，不进合计
+	shaped("long-end", "long,no_tools", "end", "", 0, nil)
+	shaped("full-cut", "full,no_tools", "", "", 0, func(row *Row) { row.State, row.Status, row.ReplyTokens, row.FinishReason = "failed", 500, 0, "" })
+	shaped("build-wrap-fence", "full,wrap,no_tools", "fence", "", 0, func(row *Row) { row.Channel = "build" })
+	shaped("edge-start", "long,no_tools", "end", "", 0, func(row *Row) { row.Model, row.Time = "edge-model", end.Add(-72*time.Hour) })
+	shaped("edge-end", "no_tools", "end", "", 0, func(row *Row) { row.Model, row.Time = "late-model", end })
+	shaped("late", "full,wrap,no_tools", "fence", "", 0, func(row *Row) { row.Model, row.Time = "late-model", end.Add(time.Hour) })
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// DIAG_NOW 用 +08:00 的写法：按 UTC 换算错了时，窗口起点与终点上的两条记录会落到错的一边
+	output = runDiag(t, script, dir, "DIAG_NOW="+end.In(time.FixedZone("", 8*3600)).Format(time.RFC3339))
+	checkPrivate(output)
+	if want := "统计窗口：截至 " + end.Format("2006-01-02T15:04:05Z") + "（不含）的 72 小时；"; !strings.Contains(output, want) ||
+		!strings.Contains(output, "\nedge-model [playground]  请求=1 ") || strings.Contains(output, "late-model") {
+		t.Fatalf("DIAG_NOW 之前 72 小时（含起点、不含终点）之外的记录不应统计，窗口应写 %q：\n%s", want, output)
+	}
+	playground := diagSection(t, output, "chat-test-model [playground]  ")
+	build := diagSection(t, output, "chat-test-model [build]  ")
+	total := diagSection(t, output, "合计（带 long-/full- 的请求）：")
+	for _, check := range []struct {
+		name, section, label string
+		want                 map[string]int
+	}{
+		{"每组", playground, "结尾不完整（按前缀/形态）", map[string]int{"long/open": 2, "full+wrap/fence": 1, "full/fence": 1, "full+wrap/tag": 1,
+			"long/tag": 1, "full/open": 1, "无前缀/open": 1}},
+		{"每组", playground, "结尾不完整与救援记录", map[string]int{"open/无": 3, "fence/无": 1, "fence/marker": 1, "tag/more": 1, "tag/marker": 1,
+			"open/其他": 1}},
+		{"每组", playground, "其中 tail=open", map[string]int{"有函数调用": 1, "没有": 3}},
+		{"另一个通道", build, "结尾不完整（按前缀/形态）", map[string]int{"full+wrap/fence": 1}},
+		{"另一个通道", build, "结尾不完整与救援记录", map[string]int{"fence/无": 1}},
+		{"另一个通道", build, "其中 tail=open", nil},
+		{"合计", total, "结尾不完整（按前缀/形态）", map[string]int{"long/open": 2, "full+wrap/fence": 2, "full/fence": 1, "full+wrap/tag": 1,
+			"long/tag": 1, "full/open": 1}},
+		{"合计", total, "结尾不完整与救援记录", map[string]int{"open/无": 2, "fence/无": 2, "fence/marker": 1, "tag/more": 1, "tag/marker": 1,
+			"open/其他": 1}},
+		{"合计", total, "其中 tail=open", map[string]int{"有函数调用": 1, "没有": 2}},
+		{"合计", total, "结尾不完整（按前缀/形态/救援记录）", map[string]int{"long/open/无": 2, "full+wrap/fence/无": 2, "full/fence/marker": 1,
+			"full+wrap/tag/more": 1, "long/tag/marker": 1, "full/open/其他": 1}},
+	} {
+		if got := diagCounts(check.section, check.label); !maps.Equal(got, check.want) || (got == nil) != (check.want == nil) {
+			t.Errorf("%s的“%s”一行 = %v，期望 %v：\n%s", check.name, check.label, got, check.want, check.section)
+		}
+	}
+	for _, want := range []string{
+		"合计（带 long-/full- 的请求）：请求=11 疑似没写完=9（81.8%） 结尾不完整=8\n",
+		"  full+wrap：请求=3 疑似没写完=3（100.0%） 结尾不完整=3\n  full：请求=3 疑似没写完=3（100.0%） 结尾不完整=2\n" +
+			"  long：请求=5 疑似没写完=3（60.0%） 结尾不完整=3\n",
+	} {
+		if !strings.Contains(total+"\n", want) {
+			t.Errorf("合计一段缺少 %q：\n%s", want, total)
+		}
+	}
+	if !strings.Contains(playground, "\n  结尾不完整（按前缀/形态）：long/open 2，") {
+		t.Errorf("每组的结尾不完整应按个数从多到少排列：\n%s", playground)
+	}
+
+	// 不给 DIAG_NOW：照旧统计最近 72 小时（窗口起点上的那条已在 72 小时之外，终点上的与第二批都在窗口里）
+	output = runDiag(t, script, dir)
+	checkPrivate(output)
+	total = diagSection(t, output, "合计（带 long-/full- 的请求）：")
+	if !strings.Contains(output, "统计窗口：最近 72 小时；") || strings.Contains(output, "edge-model") ||
+		!strings.Contains(output, "\nlate-model [playground]  请求=2 ") ||
+		!strings.Contains(total, "合计（带 long-/full- 的请求）：请求=11 疑似没写完=10（90.9%） 结尾不完整=9\n  full+wrap：请求=4 疑似没写完=4（100.0%） 结尾不完整=4\n") {
+		t.Fatalf("不给 DIAG_NOW 时应统计到现在：\n%s", output)
+	}
+
+	// DIAG_NOW 写错（没有时差、日期不存在）：退出码非零并提示写法，不出统计
+	for _, wrong := range []string{"2026-12-20T00:00:00", "2026-02-30T00:00:00Z", "yesterday"} {
+		command := exec.Command("bash", script)
+		command.Env = append(os.Environ(), "APP_DIR="+dir, "HOURS=72", "DIAG_NOW="+wrong)
+		raw, err := command.CombinedOutput()
+		if err == nil || !strings.Contains(string(raw), "DIAG_NOW 必须是带 Z 或时差的 RFC 3339 时间") || strings.Contains(string(raw), "统计窗口") {
+			t.Errorf("DIAG_NOW=%s 应退出并提示写法（%v）：\n%s", wrong, err, raw)
+		}
+	}
+}
+
+// diagSection 返回诊断输出里以 header 开头的一行及其后缩进两格的各行
+func diagSection(t *testing.T, output, header string) string {
+	t.Helper()
+	lines := strings.Split(output, "\n")
+	for index, line := range lines {
+		if !strings.HasPrefix(line, header) {
+			continue
+		}
+		end := index + 1
+		for end < len(lines) && strings.HasPrefix(lines[end], "  ") {
+			end++
+		}
+		return strings.Join(lines[index:end], "\n")
+	}
+	t.Fatalf("诊断输出里没有以 %q 开头的一段：\n%s", header, output)
+	return ""
+}
+
+// diagCounts 把 section 里“  label：项 个数，项 个数，…”一行拆成 项 → 个数；没有这一行时返回 nil
+func diagCounts(section, label string) map[string]int {
+	for _, line := range strings.Split(section, "\n") {
+		rest, ok := strings.CutPrefix(line, "  "+label+"：")
+		if !ok {
+			continue
+		}
+		counts := map[string]int{}
+		for _, item := range strings.Split(rest, "，") {
+			space := strings.LastIndex(item, " ")
+			if space < 0 {
+				return map[string]int{"无法解析：" + item: -1}
+			}
+			value, err := strconv.Atoi(item[space+1:])
+			if err != nil {
+				return map[string]int{"无法解析：" + item: -1}
+			}
+			counts[item[:space]] += value
+		}
+		return counts
+	}
+	return nil
 }

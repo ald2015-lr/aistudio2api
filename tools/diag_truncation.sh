@@ -3,7 +3,8 @@
 # （首事件或交出内容后失败、异常结束、交出后被上游拦截、只有思考、结尾不完整等）、写到客户端上限的回复与还没输出就被拦截（按设计如实返回），抗截断第 1 步之后另有
 # 请求形态（req_flags）、救援结果（recovery）与“反复中断”（interrupts）的统计，以及自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 7.3）
 # 的提前打开、兜底打开（即兜底额外发送的次数）、想调没打开与停用的次数；第 1 步之前写入的旧记录（stream、delivered 为 -1）按旧口径统计，
-# 新旧记录混在统计窗口里不会错分。
+# 新旧记录混在统计窗口里不会错分。结尾不完整的回复另按模型名前缀（long-、full-、full- 的工具包裹）、救援触发码与有无函数调用交叉统计，
+# 末尾另有带 long-/full- 的请求跨组合计。
 # 只读：账本以只读方式打开（服务运行时按只读读者打开，没有 -wal 时加 immutable=1；有 -wal 而没有 -shm 或只读打开失败时复制到系统临时
 # 目录再读，用后删除，程序目录不动），运行日志只读；不联网、不访问管理接口、不改任何配置或文件。只输出聚合数字，不输出正文、请求 ID、
 # 账号或错误原文；中断记录只取原因码，不取标志里的函数名。
@@ -11,6 +12,7 @@
 # 用法（放在程序目录的 tools/ 下运行，或用 APP_DIR 指定程序目录）：
 #   bash tools/diag_truncation.sh                   最近 72 小时
 #   HOURS=24 bash tools/diag_truncation.sh          统计窗口（小时，默认 72）
+#   DIAG_NOW=2026-12-20T00:00:00Z bash tools/diag_truncation.sh   统计终点（RFC 3339，带 Z 或时差，默认现在）：统计终点之前 HOURS 小时，不含终点
 #   APP_DIR=/path/to/app bash tools/diag_truncation.sh   指定程序目录（含 runtime/requests.db 与 logs/ 的目录）
 set -u
 script_dir="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
@@ -26,11 +28,23 @@ HOURS="${HOURS:-72}"
 case "$HOURS" in "" | *[!0-9.]* | *.*.*) echo "HOURS 必须是正数"; exit 1 ;; esac
 # 下面的 Python 按程序目录的相对路径读 runtime/requests.db 与 logs/aistudio2api.log（与 7.1 节整段复制运行时相同）
 cd "$APP_DIR" 2>/dev/null || { echo "进不了程序目录 $APP_DIR：用 APP_DIR 指定（含 runtime/requests.db 与 logs/ 的目录）"; exit 1; }
-export HOURS
+export HOURS DIAG_NOW
 exec python3 -I - <<'PY'
-import atexit, collections, json, os, re, shutil, sqlite3, sys, tempfile, time, urllib.parse
+import atexit, collections, datetime, json, os, re, shutil, sqlite3, sys, tempfile, time, urllib.parse
 DB, LOG = "runtime/requests.db", "logs/aistudio2api.log"
 HOURS = float(os.environ.get("HOURS", "72"))
+NOW = os.environ.get("DIAG_NOW", "").strip()
+def parse_now(text):
+    # DIAG_NOW：统计终点，RFC 3339，必须带 Z 或时差（2026-12-20T00:00:00Z、2026-12-20T08:00:00+08:00）；窗口为 [终点 - HOURS, 终点)
+    match = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)[Tt ](\d\d):(\d\d):(\d\d)(\.\d+)?([Zz]|[+-]\d\d:\d\d)", text)
+    try:
+        moment = datetime.datetime(*map(int, match.groups()[:6]), tzinfo=datetime.timezone.utc)
+    except (AttributeError, ValueError):
+        sys.exit("DIAG_NOW 必须是带 Z 或时差的 RFC 3339 时间，例如 2026-12-20T00:00:00Z")
+    zone = match.group(8)
+    offset = 0 if zone in ("Z", "z") else (1 if zone[0] == "+" else -1) * (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60)
+    return moment.timestamp() + float(match.group(7) or 0) - offset
+UNTIL = parse_now(NOW) if NOW else time.time()
 try:
     open(DB, "rb").close()
 except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
@@ -67,12 +81,12 @@ con, note = open_db()
 cols = {row[1] for row in con.execute("PRAGMA table_info(requests)")}
 # 抗截断第 1 步之后才有的列：没有时按旧口径统计
 EXTRA = [c for c in ("finish_reason", "rounds", "recovery", "tail", "stream", "delivered", "out_bytes", "req_flags", "interrupts") if c in cols]
-since = int((time.time() - HOURS * 3600) * 1000)
+since, until = int((UNTIL - HOURS * 3600) * 1000), int(UNTIL * 1000)
 rows = con.execute(
     "SELECT id, model, channel, protocol, path, status, state, first_event_ms, reply_tokens, reasoning_tokens, tool_calls, error"
-    + "".join(", " + c for c in EXTRA) + " FROM requests WHERE time >= ? AND state <> 'overload_paused'"
+    + "".join(", " + c for c in EXTRA) + " FROM requests WHERE time >= ? AND time < ? AND state <> 'overload_paused'"
     " AND protocol IN ('openai-chat','openai-responses','anthropic','gemini','interactions')"
-    " AND (protocol <> 'gemini' OR path LIKE '%enerateContent%')", (since,)).fetchall()
+    " AND (protocol <> 'gemini' OR path LIKE '%enerateContent%')", (since, until)).fetchall()
 NON_TEXT = ("image", "banana", "imagen", "veo", "omni", "tts", "audio", "lyria", "live", "embedding")
 rows = [dict(zip(["id", "model", "channel", "protocol", "path", "status", "state", "first", "reply", "reasoning", "tools", "err"] + EXTRA, r))
         for r in rows]
@@ -168,6 +182,8 @@ outcomes, triggered = collections.defaultdict(collections.Counter), collections.
 trial = collections.defaultdict(collections.Counter)
 inter, seqs = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
 auto = collections.defaultdict(collections.Counter)
+cut_shape, cut_rescue, cut_open = (collections.defaultdict(collections.Counter) for _ in range(3))
+cut_all, by_prefix = collections.Counter(), collections.defaultdict(collections.Counter)
 for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
     kind = classify(r)
@@ -199,6 +215,25 @@ for r in rows:
     if "long" in flags or "full" in flags:       # 试用期只有带 long-、full- 的请求会被救：单独计数，便于前后对比
         trial[key]["n"] += 1
         trial[key]["suspect"] += kind.startswith("疑似")
+    # 结尾不完整（tail=open/fence/tag）按模型名前缀与救援记录交叉统计。前缀按请求形态标志分桶（账本的模型列不带前缀）：用了工具包裹记 full+wrap，
+    # 否则带 full 记 full、带 long 记 long，都没有记“无前缀”；救援记录按触发码：含 marker 记 marker，否则含 more 记 more，有别的触发码记“其他”，
+    # 没有记“无”。带 long-/full- 的请求另计入末尾的合计（键为 None）
+    prefix = "full+wrap" if "wrap" in flags else "full" if "full" in flags else "long" if "long" in flags else "无前缀"
+    cut = kind.startswith("疑似:正常结束但结尾不完整")
+    if prefix != "无前缀":
+        by_prefix[prefix]["n"] += 1
+        by_prefix[prefix]["suspect"] += kind.startswith("疑似")
+        by_prefix[prefix]["cut"] += cut
+    if cut:
+        tail_codes = {t for t in str(r.get("recovery") or "").split(";")[0].partition(":")[2].split(",") if t}
+        rescue = "marker" if "marker" in tail_codes else "more" if "more" in tail_codes else "其他" if tail_codes else "无"
+        for k in ((key, None) if prefix != "无前缀" else (key,)):
+            cut_shape[k][prefix + "/" + r["tail"]] += 1
+            cut_rescue[k][r["tail"] + "/" + rescue] += 1
+            if r["tail"] == "open":
+                cut_open[k]["有函数调用" if (r["tools"] or 0) > 0 else "没有"] += 1
+        if prefix != "无前缀":
+            cut_all[prefix + "/" + r["tail"] + "/" + rescue] += 1
     if r.get("recovery"):
         outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip、rollback、block_switch，不计入统计）
         codes = [t for t in triggers.split(",") if t]
@@ -223,9 +258,19 @@ for r in rows:
 def pct(values, p):
     values = sorted(values)
     return values[min(len(values) - 1, int(round((len(values) - 1) * p)))] if values else "-"
+def ranked(counter):
+    return "，".join("%s %d" % kv for kv in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
+def show_cuts(k):
+    # 结尾不完整的三行，只在有数据时打印：前缀 × 形态、形态 × 救援记录、tail=open 里有没有函数调用（tool_calls > 0）
+    if cut_shape[k]:
+        print("  结尾不完整（按前缀/形态）：" + ranked(cut_shape[k]))
+        print("  结尾不完整与救援记录：" + ranked(cut_rescue[k]))
+    if cut_open[k]:
+        print("  其中 tail=open：有函数调用 %d，没有 %d" % (cut_open[k]["有函数调用"], cut_open[k]["没有"]))
 total = sum(sum(c.values()) for c in groups.values())
-print("统计窗口：最近 %g 小时；文本生成请求 %d 个（不含图片、语音、视频、Omni 模型与过载刹车拒绝）；运行日志里查到结束原因的 %d 个%s"
-      % (HOURS, total, len(finish), "" if finish or "finish_reason" in EXTRA else "（运行日志里没有这些请求，异常结束只能按状态粗分）"))
+window = "截至 %s（不含）的 %g 小时" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(UNTIL)), HOURS) if NOW else "最近 %g 小时" % HOURS
+print("统计窗口：%s；文本生成请求 %d 个（不含图片、语音、视频、Omni 模型与过载刹车拒绝）；运行日志里查到结束原因的 %d 个%s"
+      % (window, total, len(finish), "" if finish or "finish_reason" in EXTRA else "（运行日志里没有这些请求，异常结束只能按状态粗分）"))
 if note:
     print("账本：" + note)
 print("账本已有抗截断观测列：" + (", ".join(EXTRA) if EXTRA else "没有（第 1 步之前，按旧口径统计；流式与否只能从 Gemini 路径或已保存的请求原文判断）"))
@@ -247,6 +292,7 @@ for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
     if outcomes[key]:
         print("  抗截断处理（按请求）：" + "，".join("%s %d" % kv for kv in outcomes[key].most_common())
               + ("；触发原因（按次数）：" + "，".join("%s %d" % kv for kv in triggered[key].most_common()) if triggered[key] else ""))
+    show_cuts(key)
     if auto[key]:
         a = auto[key]
         print("  自动打开内置工具：提前打开 %d（其中用上 %d），兜底打开 %d（即兜底额外发送 %d 次），想调没打开 %d，因上游报错停用 %d"
@@ -256,4 +302,16 @@ for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
         print("  反复中断（第 1 步之后的记录 %d 个）：中断 0 次 %d，1 次 %d，2 次 %d，3 次及以上 %d；同因连续 2 次以上 %d；要求联网但没开工具 %d（其中出现工具类中断 %d）"
               % (i["n"], i["中断0次"], i["中断1次"], i["中断2次"], i["中断3次"], i["同因连续"], i["联网"], i["联网且工具类"])
               + ("；最常见的中断序列：" + "，".join("%s %d" % kv for kv in seqs[key].most_common(3)) if seqs[key] else ""))
+# 带 long-/full- 的请求跨组合计：各前缀的请求数、疑似数、结尾不完整数，上面三行的合计，以及结尾不完整按“前缀/形态/救援记录”三项交叉
+# （看 full+wrap 而救援记录为空的 fence、tag 有多少）
+if by_prefix:
+    n, suspect, cut = (sum(c[f] for c in by_prefix.values()) for f in ("n", "suspect", "cut"))
+    print("\n合计（带 long-/full- 的请求）：请求=%d 疑似没写完=%d（%.1f%%） 结尾不完整=%d" % (n, suspect, suspect * 100.0 / n, cut))
+    for prefix in ("full+wrap", "full", "long"):
+        c = by_prefix.get(prefix)
+        if c:
+            print("  %s：请求=%d 疑似没写完=%d（%.1f%%） 结尾不完整=%d" % (prefix, c["n"], c["suspect"], c["suspect"] * 100.0 / c["n"], c["cut"]))
+    show_cuts(None)
+    if cut_all:
+        print("  结尾不完整（按前缀/形态/救援记录）：" + ranked(cut_all))
 PY

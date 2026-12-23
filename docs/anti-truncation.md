@@ -1403,6 +1403,7 @@ docs/logging.md 要登记这些新日志行。它在避让清单里，第 8 步�
 - 第 1 步观测判定表第 21 行：记下本轮最后一个带内容的帧（包裹时含带 `final` 调用的帧）的形态，不论本轮随后以断流、`stop`、`max_tokens`、`other`、流尾 5xx/429/401 哪种方式结束；流中断时附在现有“流中断”日志行末尾，其他结束方式下形态异常时另写一行同样格式的 INFO（日志里都叫“断流前最后一帧”，3.17 第 11 条）。7.1 的诊断命令不统计它：上线后在管理页运行日志里搜 `断流前最后一帧`，看形态异常的有多少、集中在哪些模型，用来确认 AI Studio 上是否存在“策略提示帧”。Playground 的帧是数组编码，形态与社区报告的 JSON 帧不同，所以与本轮前面带内容的帧比较，而不按社区的字段名判断。第 4 步起 Build 通道同样比较：本轮最后一个带内容的 chunk（包裹时含带 `final` 调用的 chunk）与本轮前面带内容的 chunk 比 content.role、usageMetadata、finishReason，不论随后以断流、`stop`、`max_tokens`、`other`、5xx/429/401 哪种方式结束。
 - 中断记录（3.17）与 7.1 的“反复中断”一行：每请求中断次数分布、同因连续、最常见的中断序列、“要求联网但没开工具”的请求里出现工具类中断的比例。
 - 7.2 的只读命令不用改程序，现在就能从运行日志看个大概（看不到“只有思考”和交出后的中断，第 1 步之后才完整）。
+- 结尾不完整的交叉统计（7.1）：每组按“前缀 × 形态”“形态 × 救援触发码”与 tail=open 有无函数调用各打一行，末尾“合计（带 long-/full- 的请求）”跨组相加，另给各前缀的请求数、疑似数、结尾不完整数与“前缀/形态/救援记录”三项交叉；`DIAG_NOW` 指定统计终点，前后两段时间可以对比。用来回答结尾不完整的回复落在 long-、full- 包裹还是不包裹，与救援记录是什么关系，tail=open 里有多少后接函数调用。只读账本，不改程序，不需要新列。
 - 包裹的观测：各段字数、段间最长间隔（校准分段字数与 90 秒阈值）、绕过率（按对话轮次统计）、W5（`stop` 但 `more=true`）出现率——这正是第 12 条要看的“看似写完其实没写完有多常见”的直接数据（账本 `原因=more`）。
 
 ### 3.20 与现有机制的关系
@@ -1846,18 +1847,37 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 - 运行日志只读。账本 bodies 表开着保存时，只从请求原文里取 `"stream"` 这一个布尔值判断流式，不输出任何原文。
 - 只输出按“模型 × 通道”的聚合数字，不输出正文、请求 ID、账号或错误原文；中断记录只取原因码，不取标志里的函数名。
 - `HOURS` 可改统计窗口，默认 72 小时。
+- `DIAG_NOW` 可指定统计终点（RFC 3339，必须带 `Z` 或时差，如 `2026-12-20T00:00:00Z`、`2026-12-20T08:00:00+08:00`）：窗口为终点之前 `HOURS` 小时，含起点、不含终点；不给时统计到现在，与原来相同。脚本写成 `DIAG_NOW=2026-12-20T00:00:00Z bash tools/diag_truncation.sh`，整段复制运行时把下面第一行写成 `DIAG_NOW=2026-12-20T00:00:00Z HOURS=72 python3 -I - <<'PY'`。写错（没有时差、日期不存在等）时退出并提示写法，不出统计。要比较两段时间（例如某次上线前后），用同样的 `HOURS`、不同的 `DIAG_NOW` 各跑一次。
 - 第 1 步之前：账本没有结束原因列，从运行日志 logs/aistudio2api.log 与轮转出的 .1 里的 `request.finished` 补查；日志已轮转掉的请求只能按状态粗分。“输出后失败”只能按“收到过上游首个事件”近似，流式与否只能从 Gemini 原生路径或已保存的请求原文判断，其余记为“流式与否未知”。`ABNORMAL_FINISH_ERROR` 换成的 502 单独列出，不算“输出后失败”。
 - 第 1 步上线后，同一条命令自动改用新列：按 `delivered` 判断交出后失败、按 `stream` 区分流式，并多出“结尾不完整”、请求形态、救援结果与“反复中断”的统计。第 1 步之前写入的旧记录（新列为 -1）仍按旧口径统计，也不算进“反复中断”，新旧记录混在统计窗口里不会错分。
 - 只有带 `long-`、`full-` 的请求会被救，账本的模型列又不带前缀：每组下面另打一行“其中带 long-/full- 的请求”（第 1 步之后才有）。
 - 自动打开内置工具（`AUTO_BUILTIN_TOOLS`，[auto-tools.md](auto-tools.md) 7.3）上线后，有 `auto_*`、`regen_*`、`want_*`、`auto_off` 标志的组另打一行“自动打开内置工具：提前打开 N（其中用上 M），兜底打开 K（即兜底额外发送 K 次），想调没打开 J，因上游报错停用 E”；“反复中断”一行的“要求联网但没开工具”不计提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）的记录，与日志那一行、管理页标签同一口径（[auto-tools.md](auto-tools.md) 4.6）。tools/diag_truncation.sh 里的 Python 与下面这段逐字相同（internal/config 的文档测试核对）。
 - “写到客户端上限（有正文）”单列为“上限”，按设计如实返回 `length`，不算在“疑似没写完”里；交出后（有正文）以 `malformed_response` 结束的，v2 按所有者选择也续写，所以计入“疑似:异常结束(malformed_response)”；没有正文的归入“失败:没有输出”。
 - `max_output_tokens` 被 `MIN_OUTPUT_TOKENS` 提高时（“300，已提高到 60000”）按提高后的值算“顶到上限”；客户端没给上限时记为“无法判断”。
+- 结尾不完整（第 1 步之后的“疑似:正常结束但结尾不完整(tail=…)”）每组另打至多三行，只在有数据时打印，各项按个数从多到少排列：
+  - “结尾不完整（按前缀/形态）：long/open N，full+wrap/fence N，…”：账本的模型列不带前缀，按 `req_flags` 分桶：有 `wrap` 记 `full+wrap`，否则有 `full` 记 `full`，否则有 `long` 记 `long`，都没有记“无前缀”；形态即账本的 `tail`（open、fence、tag）。
+  - “结尾不完整与救援记录：fence/marker N，fence/无 N，tag/more N，…”：按 `recovery` 分号前的触发码：含 `marker` 记 marker，否则含 `more` 记 more，有别的触发码记“其他”，没有记“无”。
+  - “其中 tail=open：有函数调用 N，没有 N”：按 `tool_calls` 是否大于 0。
+- 末尾的“合计（带 long-/full- 的请求）”一段只算带 `long` 或 `full` 标志的请求，跨所有组相加：请求数、疑似数与结尾不完整数（总数一行，`full+wrap`、`full`、`long` 各一行），上面三行的合计，以及多出的“结尾不完整（按前缀/形态/救援记录）”三项交叉（看 `full+wrap` 而救援记录为“无”的 fence、tag 有多少）。窗口里没有带 long-/full- 的请求（含第 1 步之前的旧账本）时不打这一段。
+- 只看带 long-/full- 的请求时，可以用 sed 在 `rows = [r for r in rows if not any(… NON_TEXT)]` 这一行之后插一行按 `req_flags` 过滤的语句再运行；改脚本时这一行保持逐字不动、只出现一次，新增的统计都写在它之后（internal/config 的 `TestDiagTruncationScriptMatchesDoc` 核对脚本里与它逐字相同的行恰好一行；internal/requestdb 的 `TestDiagTruncationScriptFilterAnchor` 照这个做法在它之后插一行过滤再运行，之后的统计只剩带 long-/full- 的请求）。
 
 ```bash
 HOURS=72 python3 -I - <<'PY'
-import atexit, collections, json, os, re, shutil, sqlite3, sys, tempfile, time, urllib.parse
+import atexit, collections, datetime, json, os, re, shutil, sqlite3, sys, tempfile, time, urllib.parse
 DB, LOG = "runtime/requests.db", "logs/aistudio2api.log"
 HOURS = float(os.environ.get("HOURS", "72"))
+NOW = os.environ.get("DIAG_NOW", "").strip()
+def parse_now(text):
+    # DIAG_NOW：统计终点，RFC 3339，必须带 Z 或时差（2026-12-20T00:00:00Z、2026-12-20T08:00:00+08:00）；窗口为 [终点 - HOURS, 终点)
+    match = re.fullmatch(r"(\d{4})-(\d\d)-(\d\d)[Tt ](\d\d):(\d\d):(\d\d)(\.\d+)?([Zz]|[+-]\d\d:\d\d)", text)
+    try:
+        moment = datetime.datetime(*map(int, match.groups()[:6]), tzinfo=datetime.timezone.utc)
+    except (AttributeError, ValueError):
+        sys.exit("DIAG_NOW 必须是带 Z 或时差的 RFC 3339 时间，例如 2026-12-20T00:00:00Z")
+    zone = match.group(8)
+    offset = 0 if zone in ("Z", "z") else (1 if zone[0] == "+" else -1) * (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60)
+    return moment.timestamp() + float(match.group(7) or 0) - offset
+UNTIL = parse_now(NOW) if NOW else time.time()
 try:
     open(DB, "rb").close()
 except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
@@ -1894,12 +1914,12 @@ con, note = open_db()
 cols = {row[1] for row in con.execute("PRAGMA table_info(requests)")}
 # 抗截断第 1 步之后才有的列：没有时按旧口径统计
 EXTRA = [c for c in ("finish_reason", "rounds", "recovery", "tail", "stream", "delivered", "out_bytes", "req_flags", "interrupts") if c in cols]
-since = int((time.time() - HOURS * 3600) * 1000)
+since, until = int((UNTIL - HOURS * 3600) * 1000), int(UNTIL * 1000)
 rows = con.execute(
     "SELECT id, model, channel, protocol, path, status, state, first_event_ms, reply_tokens, reasoning_tokens, tool_calls, error"
-    + "".join(", " + c for c in EXTRA) + " FROM requests WHERE time >= ? AND state <> 'overload_paused'"
+    + "".join(", " + c for c in EXTRA) + " FROM requests WHERE time >= ? AND time < ? AND state <> 'overload_paused'"
     " AND protocol IN ('openai-chat','openai-responses','anthropic','gemini','interactions')"
-    " AND (protocol <> 'gemini' OR path LIKE '%enerateContent%')", (since,)).fetchall()
+    " AND (protocol <> 'gemini' OR path LIKE '%enerateContent%')", (since, until)).fetchall()
 NON_TEXT = ("image", "banana", "imagen", "veo", "omni", "tts", "audio", "lyria", "live", "embedding")
 rows = [dict(zip(["id", "model", "channel", "protocol", "path", "status", "state", "first", "reply", "reasoning", "tools", "err"] + EXTRA, r))
         for r in rows]
@@ -1995,6 +2015,8 @@ outcomes, triggered = collections.defaultdict(collections.Counter), collections.
 trial = collections.defaultdict(collections.Counter)
 inter, seqs = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
 auto = collections.defaultdict(collections.Counter)
+cut_shape, cut_rescue, cut_open = (collections.defaultdict(collections.Counter) for _ in range(3))
+cut_all, by_prefix = collections.Counter(), collections.defaultdict(collections.Counter)
 for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
     kind = classify(r)
@@ -2026,6 +2048,25 @@ for r in rows:
     if "long" in flags or "full" in flags:       # 试用期只有带 long-、full- 的请求会被救：单独计数，便于前后对比
         trial[key]["n"] += 1
         trial[key]["suspect"] += kind.startswith("疑似")
+    # 结尾不完整（tail=open/fence/tag）按模型名前缀与救援记录交叉统计。前缀按请求形态标志分桶（账本的模型列不带前缀）：用了工具包裹记 full+wrap，
+    # 否则带 full 记 full、带 long 记 long，都没有记“无前缀”；救援记录按触发码：含 marker 记 marker，否则含 more 记 more，有别的触发码记“其他”，
+    # 没有记“无”。带 long-/full- 的请求另计入末尾的合计（键为 None）
+    prefix = "full+wrap" if "wrap" in flags else "full" if "full" in flags else "long" if "long" in flags else "无前缀"
+    cut = kind.startswith("疑似:正常结束但结尾不完整")
+    if prefix != "无前缀":
+        by_prefix[prefix]["n"] += 1
+        by_prefix[prefix]["suspect"] += kind.startswith("疑似")
+        by_prefix[prefix]["cut"] += cut
+    if cut:
+        tail_codes = {t for t in str(r.get("recovery") or "").split(";")[0].partition(":")[2].split(",") if t}
+        rescue = "marker" if "marker" in tail_codes else "more" if "more" in tail_codes else "其他" if tail_codes else "无"
+        for k in ((key, None) if prefix != "无前缀" else (key,)):
+            cut_shape[k][prefix + "/" + r["tail"]] += 1
+            cut_rescue[k][r["tail"] + "/" + rescue] += 1
+            if r["tail"] == "open":
+                cut_open[k]["有函数调用" if (r["tools"] or 0) > 0 else "没有"] += 1
+        if prefix != "无前缀":
+            cut_all[prefix + "/" + r["tail"] + "/" + rescue] += 1
     if r.get("recovery"):
         outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip、rollback、block_switch，不计入统计）
         codes = [t for t in triggers.split(",") if t]
@@ -2050,9 +2091,19 @@ for r in rows:
 def pct(values, p):
     values = sorted(values)
     return values[min(len(values) - 1, int(round((len(values) - 1) * p)))] if values else "-"
+def ranked(counter):
+    return "，".join("%s %d" % kv for kv in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
+def show_cuts(k):
+    # 结尾不完整的三行，只在有数据时打印：前缀 × 形态、形态 × 救援记录、tail=open 里有没有函数调用（tool_calls > 0）
+    if cut_shape[k]:
+        print("  结尾不完整（按前缀/形态）：" + ranked(cut_shape[k]))
+        print("  结尾不完整与救援记录：" + ranked(cut_rescue[k]))
+    if cut_open[k]:
+        print("  其中 tail=open：有函数调用 %d，没有 %d" % (cut_open[k]["有函数调用"], cut_open[k]["没有"]))
 total = sum(sum(c.values()) for c in groups.values())
-print("统计窗口：最近 %g 小时；文本生成请求 %d 个（不含图片、语音、视频、Omni 模型与过载刹车拒绝）；运行日志里查到结束原因的 %d 个%s"
-      % (HOURS, total, len(finish), "" if finish or "finish_reason" in EXTRA else "（运行日志里没有这些请求，异常结束只能按状态粗分）"))
+window = "截至 %s（不含）的 %g 小时" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(UNTIL)), HOURS) if NOW else "最近 %g 小时" % HOURS
+print("统计窗口：%s；文本生成请求 %d 个（不含图片、语音、视频、Omni 模型与过载刹车拒绝）；运行日志里查到结束原因的 %d 个%s"
+      % (window, total, len(finish), "" if finish or "finish_reason" in EXTRA else "（运行日志里没有这些请求，异常结束只能按状态粗分）"))
 if note:
     print("账本：" + note)
 print("账本已有抗截断观测列：" + (", ".join(EXTRA) if EXTRA else "没有（第 1 步之前，按旧口径统计；流式与否只能从 Gemini 路径或已保存的请求原文判断）"))
@@ -2074,6 +2125,7 @@ for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
     if outcomes[key]:
         print("  抗截断处理（按请求）：" + "，".join("%s %d" % kv for kv in outcomes[key].most_common())
               + ("；触发原因（按次数）：" + "，".join("%s %d" % kv for kv in triggered[key].most_common()) if triggered[key] else ""))
+    show_cuts(key)
     if auto[key]:
         a = auto[key]
         print("  自动打开内置工具：提前打开 %d（其中用上 %d），兜底打开 %d（即兜底额外发送 %d 次），想调没打开 %d，因上游报错停用 %d"
@@ -2083,10 +2135,22 @@ for key, counter in sorted(groups.items(), key=lambda kv: -sum(kv[1].values())):
         print("  反复中断（第 1 步之后的记录 %d 个）：中断 0 次 %d，1 次 %d，2 次 %d，3 次及以上 %d；同因连续 2 次以上 %d；要求联网但没开工具 %d（其中出现工具类中断 %d）"
               % (i["n"], i["中断0次"], i["中断1次"], i["中断2次"], i["中断3次"], i["同因连续"], i["联网"], i["联网且工具类"])
               + ("；最常见的中断序列：" + "，".join("%s %d" % kv for kv in seqs[key].most_common(3)) if seqs[key] else ""))
+# 带 long-/full- 的请求跨组合计：各前缀的请求数、疑似数、结尾不完整数，上面三行的合计，以及结尾不完整按“前缀/形态/救援记录”三项交叉
+# （看 full+wrap 而救援记录为空的 fence、tag 有多少）
+if by_prefix:
+    n, suspect, cut = (sum(c[f] for c in by_prefix.values()) for f in ("n", "suspect", "cut"))
+    print("\n合计（带 long-/full- 的请求）：请求=%d 疑似没写完=%d（%.1f%%） 结尾不完整=%d" % (n, suspect, suspect * 100.0 / n, cut))
+    for prefix in ("full+wrap", "full", "long"):
+        c = by_prefix.get(prefix)
+        if c:
+            print("  %s：请求=%d 疑似没写完=%d（%.1f%%） 结尾不完整=%d" % (prefix, c["n"], c["suspect"], c["suspect"] * 100.0 / c["n"], c["cut"]))
+    show_cuts(None)
+    if cut_all:
+        print("  结尾不完整（按前缀/形态/救援记录）：" + ranked(cut_all))
 PY
 ```
 
-这条命令（v2 版）已用按 requests 表真实结构（取自 internal/requestdb/requestdb.go 的建表语句）建的夹具账本与夹具运行日志跑通：第 1 步新列（含 `interrupts`）不存在与存在两种情况；加列前后的记录混在统计窗口里（旧记录的 `stream`、`delivered` 为 -1，不算进“反复中断”）；服务运行中（写者持有连接，`-wal`、`-shm` 都在）；有 `-wal` 而没有 `-shm`（改读临时副本、临时目录用后删除）；找不到账本（退出码 1，提示在程序目录运行）；`max_output_tokens` 为“300，已提高到 4000”与“默认”；`recovery` 带 `;标志`；`req_flags` 带 long、full、wrap、no_tools、ask_search；`interrupts` 带工具类原因、`ghost` 标志与同因连续；交出后的 `malformed_response`；`recovery` 带 `policy_frame`；第 16a 行的两种（第 2 步之后的 `partial:too_many_tool_calls` 与第 2 步之前以 `too_many_tool_calls`、`missing_thought_signature` 结束的旧记录，有正文与没有正文各一）。每种情形运行前后，程序目录的文件清单与校验和一致（`-shm` 除外），临时目录不留文件；输出里没有夹具的请求 ID、账号、错误原文与函数名。与 v1 版相比改了八处：①读 `interrupts` 列并多打一行“反复中断”；②交出后的 `malformed_response` 从“待查”改为“疑似”；③说明文字里“疑似”的定义；④“上限”的建议改为“用 long- 或 full-”；⑤ `recovery` 带 `policy_frame` 的单列为“如实:策略提示帧嫌疑(不救)”，不算“救援未救回”；⑥第 16a 行的两种单列为“疑似:不续写的未完成(…)”（没有正文时为“失败:没有输出(…)”），不算“救援未救回”，也不再算“如实:其他结束”；⑦“抗截断处理”一行里这两种的结果单列为 `结果=如实(policy_frame)`、`结果=不续写(…)`，不算进 `结果=partial`；⑧（上游拦截改为也救之后）上游拦截类结束原因在已有正文时从“如实”改为“疑似:交出后被上游拦截(…)”，“如实”只剩还没输出就被拦截的（夹具里已有正文与没有正文各一条）。自动打开内置工具（auto-tools.md 7.3）另加了“自动打开内置工具”一行与“要求联网但没开工具”的排除条件，夹具见 internal/requestdb/auto_tools_diag_test.go（提前打开用上与没用上、兜底打开、只有 `regen_*` 的兜底、想调没打开、停用、没有这些标志的旧库）。
+这条命令（v2 版）已用按 requests 表真实结构（取自 internal/requestdb/requestdb.go 的建表语句）建的夹具账本与夹具运行日志跑通：第 1 步新列（含 `interrupts`）不存在与存在两种情况；加列前后的记录混在统计窗口里（旧记录的 `stream`、`delivered` 为 -1，不算进“反复中断”）；服务运行中（写者持有连接，`-wal`、`-shm` 都在）；有 `-wal` 而没有 `-shm`（改读临时副本、临时目录用后删除）；找不到账本（退出码 1，提示在程序目录运行）；`max_output_tokens` 为“300，已提高到 4000”与“默认”；`recovery` 带 `;标志`；`req_flags` 带 long、full、wrap、no_tools、ask_search；`interrupts` 带工具类原因、`ghost` 标志与同因连续；交出后的 `malformed_response`；`recovery` 带 `policy_frame`；第 16a 行的两种（第 2 步之后的 `partial:too_many_tool_calls` 与第 2 步之前以 `too_many_tool_calls`、`missing_thought_signature` 结束的旧记录，有正文与没有正文各一）。每种情形运行前后，程序目录的文件清单与校验和一致（`-shm` 除外），临时目录不留文件；输出里没有夹具的请求 ID、账号、错误原文与函数名。与 v1 版相比改了八处：①读 `interrupts` 列并多打一行“反复中断”；②交出后的 `malformed_response` 从“待查”改为“疑似”；③说明文字里“疑似”的定义；④“上限”的建议改为“用 long- 或 full-”；⑤ `recovery` 带 `policy_frame` 的单列为“如实:策略提示帧嫌疑(不救)”，不算“救援未救回”；⑥第 16a 行的两种单列为“疑似:不续写的未完成(…)”（没有正文时为“失败:没有输出(…)”），不算“救援未救回”，也不再算“如实:其他结束”；⑦“抗截断处理”一行里这两种的结果单列为 `结果=如实(policy_frame)`、`结果=不续写(…)`，不算进 `结果=partial`；⑧（上游拦截改为也救之后）上游拦截类结束原因在已有正文时从“如实”改为“疑似:交出后被上游拦截(…)”，“如实”只剩还没输出就被拦截的（夹具里已有正文与没有正文各一条）。自动打开内置工具（auto-tools.md 7.3）另加了“自动打开内置工具”一行与“要求联网但没开工具”的排除条件，夹具见 internal/requestdb/auto_tools_diag_test.go（提前打开用上与没用上、兜底打开、只有 `regen_*` 的兜底、想调没打开、停用、没有这些标志的旧库）。结尾不完整的交叉统计、“合计”一段与 `DIAG_NOW` 的夹具见 internal/requestdb/truncation_columns_test.go 的 `TestDiagTruncationScript`（各前缀的 open、fence、tag，带与不带 `marker`、`more` 的 `recovery`，同时含两者的记 marker，有函数调用的 open，无前缀的不进合计，另一个通道的组；`DIAG_NOW` 设在两批记录之间、窗口起点与终点上各一条、带 `+08:00` 的写法与三种写错的写法；没有这些列的旧库不打这些行）。
 
 **怎么读**：
 
@@ -2103,6 +2167,7 @@ PY
 - “其中带 long-/full- 的请求”（第 1 步之后）：只有这些请求会被救，看这一行的前后变化，整体比例基本不会变。
 - “抗截断处理”（第 2 步之后）：前半段按请求计，`结果=partial`（加上按配置报错的 `结果=failed`）的占比是“未救回率”；`结果=如实(policy_frame)`（策略提示帧嫌疑）与 `结果=不续写(…)`（第 16a 行，只在触发码全是第 16a 行那两种时才这样记）按设计不救，已单列，不算在未救回率里；救援轮里才遇到第 16a 行的（前面还有别的触发码）仍按 `partial` 计入未救回率；后半段“触发原因”按次数计，`原因=marker`、`原因=more` 的占比就是“看似写完其实没写完”的数据（第 12 条）。
 - “反复中断”（第 1 步之后）：“中断 2 次”“3 次及以上”与“同因连续 2 次以上”多，说明续写也不断中断；“最常见的中断序列”看是哪类原因在重复；“要求联网但没开工具 n（其中出现工具类中断 m）”的 m/n 高，就是所有者说的“没开工具却要联网搜索、一直中断”。这一项不计提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）的记录（`no_tools`、`ask_search` 描述客户端的请求；只兜底打开了读网页、代码执行或只有 `auto_off` 的照计）；`AUTO_BUILTIN_TOOLS` 开着时它还多，多半是模型不支持、流式请求没扣思考或已交出内容，看同组的“想调没打开”。
+- “结尾不完整（按前缀/形态）”“结尾不完整与救援记录”“其中 tail=open”与末尾的“合计”：看结尾不完整落在哪种请求上、与救援记录是什么关系。fence、tag 里救援记录含 `marker` 的，发过标记核对（结束标记缺失，或写在没闭合的代码块里不算结尾），结尾仍没闭合；`full+wrap` 而救援记录为“无”的（合计里的三项交叉），多是包裹以 `more=false` 表示写完、没有触发救援；其余为“无”的，无前缀的请求本来不救，带前缀的多是结尾形态口径的误报、完成帧之后流尾报错或按设计不救的模式。tail=open 里有函数调用的，多是“我来查一下：”一类后接调用，不一定没写完。
 - “自动打开内置工具”（`AUTO_BUILTIN_TOOLS` 不是 `off`，按请求计）：N 为提前打开过工具的请求（`auto_*`），M 为其中打开的工具确实用上的（`auto_used`；M/N 低说明提前打开了却没用上的多，词表可能误开，可以考虑 `fallback`）；K 为 `regen_*` 标志个数之和，每个即兜底额外发送了一次（与请求日志的 L3 行数相同）；J 为模型想调没打开的请求（`want_*`，原因见请求日志的 L2、L4）；E 为因上游报错停用了自动工具的请求（`auto_off`，E 多时在请求日志搜 `自动打开内置工具 | 上游拒绝了` 与 `分不清是否由自动工具引起`，看是 400 还是 429）。
 
 ### 7.2 现在就能跑的反复中断统计（只读运行日志）
