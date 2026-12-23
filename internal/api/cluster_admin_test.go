@@ -103,7 +103,7 @@ func clusterTestRequests() [][3]string {
 func TestClusterControlOffPassthrough(t *testing.T) {
 	admin := &fakeClusterAdmin{mode: "off", summary: ClusterControllerSummary{Mode: "controller"}, settings: ClusterSettingsDTO{Mode: "controller"}}
 	control := clusterTestControl()
-	wrapped := clusterControl(admin, control)
+	wrapped := clusterControl(admin, control, nil)
 	for _, request := range clusterTestRequests() {
 		got := clusterServe(wrapped, request[0], request[1], request[2], nil)
 		want := clusterServe(control, request[0], request[1], request[2], nil)
@@ -221,7 +221,7 @@ func TestClusterControlRoutesByMode(t *testing.T) {
 			summary:  ClusterControllerSummary{Mode: "controller", ControllerID: "c-0123456789abcdef", Nodes: 2, LocalAccounts: 3},
 			settings: ClusterSettingsDTO{Mode: "controller"},
 		}
-		handler := clusterControl(admin, control)
+		handler := clusterControl(admin, control, nil)
 		summary := clusterServe(handler, http.MethodGet, "/api/cluster/summary", "", nil)
 		if summary.status != http.StatusOK || summary.header.Get("Content-Type") != "application/json" ||
 			strings.TrimSpace(string(summary.body)) !=
@@ -266,7 +266,7 @@ func TestClusterControlRoutesByMode(t *testing.T) {
 			mode:    "node",
 			summary: ClusterNodeSummary{Mode: "node", NodeID: "n-0a1b", ControllerID: "c-0123456789abcdef", InertReason: "unclaimed"},
 		}
-		handler := clusterControl(admin, control)
+		handler := clusterControl(admin, control, nil)
 		summary := clusterServe(handler, http.MethodGet, "/api/cluster/summary", "", nil)
 		if summary.status != http.StatusOK || strings.TrimSpace(string(summary.body)) !=
 			`{"mode":"node","node_id":"n-0a1b","controller_id":"c-0123456789abcdef","claimed":false,"inert_reason":"unclaimed"}` {
@@ -291,6 +291,8 @@ type fakeClusterFleet struct {
 	result  any
 	partial []ClusterSettingsUpdate
 	metas   []ClusterRequestMeta
+	// view 为查看节点的替身（cluster_nodeview_test.go）
+	view fakeNodeView
 }
 
 func (fleet *fakeClusterFleet) ClusterSettingsFull(context.Context) (ClusterSettingsFull, error) {
@@ -352,7 +354,7 @@ func TestClusterRequestMetaSecure(t *testing.T) {
 func TestClusterSettingsFleetOptional(t *testing.T) {
 	control := clusterTestControl()
 	c2 := &fakeClusterAdmin{mode: "controller", settings: ClusterSettingsDTO{Mode: "controller"}}
-	handler := clusterControl(c2, control)
+	handler := clusterControl(c2, control, nil)
 	if got := clusterServe(handler, http.MethodGet, "/api/cluster/settings", "", nil); got.status != http.StatusOK ||
 		string(got.body) != `{"mode":"controller"}`+"\n" {
 		t.Fatalf("C2 的读设置：%d %q", got.status, got.body)
@@ -366,7 +368,7 @@ func TestClusterSettingsFleetOptional(t *testing.T) {
 		fakeClusterAdmin: &fakeClusterAdmin{mode: "controller"},
 		full:             ClusterSettingsFull{Mode: "controller", BrowsersPerCore: 3, BrowserMemGB: 0.9, MemReserveGB: 6, BrowserNice: 5},
 	}
-	handler = clusterControl(fleet, control)
+	handler = clusterControl(fleet, control, nil)
 	want := `{"mode":"controller","browsers_per_core":3,"browser_mem_gb":0.9,"mem_reserve_gb":6,"browser_nice":5,"from_environment":[],` +
 		`"public_key":"","fingerprint":"","mode_invalid_in_file":false}` + "\n"
 	if got := clusterServe(handler, http.MethodGet, "/api/cluster/settings", "", nil); got.status != http.StatusOK || string(got.body) != want {
@@ -406,7 +408,7 @@ func TestClusterSettingsFleetOptional(t *testing.T) {
 
 	fleet.mode, fleet.err = "off", nil
 	for _, request := range clusterTestRequests() {
-		got := clusterServe(clusterControl(fleet, control), request[0], request[1], request[2], nil)
+		got := clusterServe(clusterControl(fleet, control, nil), request[0], request[1], request[2], nil)
 		if want := clusterServe(control, request[0], request[1], request[2], nil); !got.equal(want) {
 			t.Fatalf("集群模式关闭时 %s %s 应纯透传：%d %q", request[0], request[1], got.status, got.body)
 		}

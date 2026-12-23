@@ -29,7 +29,7 @@ const (
 	DefaultKeepaliveInterval = 10 * time.Second
 	// DefaultSuspectAfter 为控制连接的保活连续失败多少次算疑似失联
 	DefaultSuspectAfter = 3
-	// DefaultIdleClose 为保活失败之后，连接两个方向都没有字节流动多久才关闭重连
+	// DefaultIdleClose 为保活失败之后，连接多久没有字节流动才关闭重连（控制连接两个方向都算，池连接只算节点发来的）
 	DefaultIdleClose = 60 * time.Second
 	// DefaultCaptureLimit 为 ExecCapture 收下的标准输出上限（要解析的输出，D53）
 	DefaultCaptureLimit = 64 << 10
@@ -128,7 +128,8 @@ type ConnOptions struct {
 	KeepaliveInterval time.Duration
 	// SuspectAfter 为控制连接的保活连续失败多少次算疑似失联（3）
 	SuspectAfter int
-	// IdleClose 为保活失败之后两个方向都没有字节流动多久才关闭重连（60s）：长时间的上传从不因保活断开
+	// IdleClose 为保活失败之后多久没有字节流动才关闭重连（60s）。控制连接两个方向都算：长时间的上传从不因保活断开；池连接只算节点发来的
+	// （主控每 5 秒的状态查询总在往里写，两个方向都算的话网络断了时关不掉，上面的转发请求一直等）
 	IdleClose time.Duration
 	// Dialer 建 TCP 连接；为 nil 时用 net.Dialer
 	Dialer Dialer
@@ -365,7 +366,7 @@ func (c *NodeConn) startLinkLocked(link *sshLink, control bool) {
 	}()
 	go func() {
 		defer c.wg.Done()
-		c.keepalive(link)
+		c.keepalive(link, control)
 	}()
 }
 
@@ -415,8 +416,9 @@ func (c *NodeConn) update(change func() []ConnEventKind) {
 }
 
 // keepalive 为一条连接的保活：每个间隔一次；上一次的请求还没有回应时记一次失败、不再发（单飞，D59），否则在一个 goroutine 里
-// 发 keepalive@openssh.com。失败达到 SuspectAfter 次且两个方向都有 IdleClose 没有字节流动时关闭这条连接（维护 goroutine 重连）
-func (c *NodeConn) keepalive(link *sshLink) {
+// 发 keepalive@openssh.com。失败达到 SuspectAfter 次且有 IdleClose 没有字节流动时关闭这条连接（维护 goroutine 重连；control 为控制
+// 连接，见 keepaliveFailed）
+func (c *NodeConn) keepalive(link *sshLink, control bool) {
 	ticker := time.NewTicker(c.opts.KeepaliveInterval)
 	defer ticker.Stop()
 	for {
@@ -431,12 +433,14 @@ func (c *NodeConn) keepalive(link *sshLink) {
 		if sent {
 			continue
 		}
-		c.keepaliveFailed(link, failures)
+		c.keepaliveFailed(link, control, failures)
 	}
 }
 
-// keepaliveFailed 记下一次保活失败：控制连接达到 SuspectAfter 次时进入疑似失联（只报一次）；失败达到次数且空闲够久时关闭连接
-func (c *NodeConn) keepaliveFailed(link *sshLink, failures int) {
+// keepaliveFailed 记下一次保活失败：控制连接达到 SuspectAfter 次时进入疑似失联（只报一次）；失败达到次数且空闲够久时关闭连接。控制连接
+// 的空闲两个方向都算；池连接只看节点发来的字节：主控自己写进去的（每次状态查询开一条通道）说明不了节点还在，而活着的节点总有字节发来
+// （保活的回应，收着大的请求正文时还有窗口调整），大的上传同样不会被断开
+func (c *NodeConn) keepaliveFailed(link *sshLink, control bool, failures int) {
 	c.update(func() []ConnEventKind {
 		if c.control == link && failures >= c.opts.SuspectAfter && !c.suspect && !c.closed {
 			c.suspect = true
@@ -444,7 +448,12 @@ func (c *NodeConn) keepaliveFailed(link *sshLink, failures int) {
 		}
 		return nil
 	})
-	if failures >= c.opts.SuspectAfter && link.bytes.idle(time.Now()) >= c.opts.IdleClose {
+	now := time.Now()
+	idle := link.bytes.idle(now)
+	if !control {
+		idle = link.bytes.silent(now)
+	}
+	if failures >= c.opts.SuspectAfter && idle >= c.opts.IdleClose {
 		link.client.Close()
 	}
 }
@@ -1215,23 +1224,28 @@ func (k *keeper) rtt(ctx context.Context, n int) (time.Duration, error) {
 	return (samples[n/2-1] + samples[n/2]) / 2, nil
 }
 
-// countingConn 记下最后一次读写到字节的时刻（两个方向都算），保活据此判断连接是否空闲
+// countingConn 记下最后一次读写到字节的时刻（last 两个方向都算，received 只算读到的），保活据此判断连接是否空闲
 type countingConn struct {
 	net.Conn
-	// last 为最后一次有字节的时刻（UnixNano）
-	last atomic.Int64
+	// last 为最后一次有字节的时刻，received 为最后一次读到字节的时刻（UnixNano）
+	last     atomic.Int64
+	received atomic.Int64
 }
 
 func newCountingConn(conn net.Conn) *countingConn {
 	counted := &countingConn{Conn: conn}
-	counted.last.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	counted.last.Store(now)
+	counted.received.Store(now)
 	return counted
 }
 
 func (conn *countingConn) Read(p []byte) (int, error) {
 	n, err := conn.Conn.Read(p)
 	if n > 0 {
-		conn.last.Store(time.Now().UnixNano())
+		now := time.Now().UnixNano()
+		conn.last.Store(now)
+		conn.received.Store(now)
 	}
 	return n, err
 }
@@ -1247,4 +1261,9 @@ func (conn *countingConn) Write(p []byte) (int, error) {
 // idle 返回到 now 为止两个方向都没有字节的时长
 func (conn *countingConn) idle(now time.Time) time.Duration {
 	return now.Sub(time.Unix(0, conn.last.Load()))
+}
+
+// silent 返回到 now 为止对方没有发来字节的时长
+func (conn *countingConn) silent(now time.Time) time.Duration {
+	return now.Sub(time.Unix(0, conn.received.Load()))
 }

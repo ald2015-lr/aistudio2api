@@ -168,7 +168,7 @@ func TestAddBodyReader(t *testing.T) {
 	control := clusterTestControl()
 	newHandler := func() (*fakeClusterFleet, http.Handler) {
 		fleet := &fakeClusterFleet{fakeClusterAdmin: &fakeClusterAdmin{mode: "controller"}}
-		return fleet, clusterControl(fleet, control)
+		return fleet, clusterControl(fleet, control, nil)
 	}
 	password := randomPassword(t)
 	quoted := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(password)
@@ -242,7 +242,7 @@ func TestAddBodyReader(t *testing.T) {
 	}
 	// C2 的替身（没有实现 ClusterFleet）：节点接口没有注册，交给原路由
 	c2 := &fakeClusterAdmin{mode: "controller"}
-	if recorder := post(clusterControl(c2, control), "/api/cluster/nodes", `{"password":"x"}`); recorder.Code != http.StatusNotFound ||
+	if recorder := post(clusterControl(c2, control, nil), "/api/cluster/nodes", `{"password":"x"}`); recorder.Code != http.StatusNotFound ||
 		len(c2.called()) != 0 {
 		t.Fatalf("C2 的替身：%d %v", recorder.Code, c2.called())
 	}
@@ -296,7 +296,7 @@ func clusterNodeRouteRequests() [][3]string {
 func TestClusterNodesRoutesNeedFleet(t *testing.T) {
 	control := clusterTestControl()
 	c2 := &fakeClusterAdmin{mode: "controller"}
-	handler := clusterControl(c2, control)
+	handler := clusterControl(c2, control, nil)
 	for _, request := range clusterNodeRouteRequests() {
 		got := clusterServe(handler, request[0], request[1], request[2], nil)
 		want := clusterServe(control, request[0], request[1], request[2], nil)
@@ -310,7 +310,7 @@ func TestClusterNodesRoutesNeedFleet(t *testing.T) {
 
 	fleet := &fakeClusterFleet{fakeClusterAdmin: &fakeClusterAdmin{mode: "controller"}}
 	fleet.nodeCalls().take = true
-	handler = clusterControl(fleet, control)
+	handler = clusterControl(fleet, control, nil)
 	statuses := []int{http.StatusOK, http.StatusAccepted, http.StatusOK, http.StatusOK, http.StatusAccepted, http.StatusAccepted,
 		http.StatusAccepted, http.StatusOK, http.StatusOK, http.StatusOK}
 	for index, request := range clusterNodeRouteRequests() {

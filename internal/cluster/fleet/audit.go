@@ -38,7 +38,7 @@ type Entry struct {
 	At time.Time `json:"at"`
 	// From 为请求的来源 IP（RemoteAddr；经宝塔的 nginx 时为 127.0.0.1），装机这类后台动作为空
 	From string `json:"from,omitempty"`
-	// Action 为 node.add、node.provision、node.delete、node.repin、settings.update、nodeview.<method> 等
+	// Action 为 node.add、node.provision、node.delete、node.repin、settings.update、nodeview.<method> 等（不常见的方法为 nodeview.OTHER）
 	Action string `json:"action"`
 	// Node 为节点 ID（与节点无关的动作为空）
 	Node string `json:"node,omitempty"`
@@ -49,9 +49,9 @@ type Entry struct {
 	// Via 为 From 是回环地址（前面有 nginx）时请求头 X-Real-IP 里的 IP，没有时取 X-Forwarded-For 的第一个 IP（不是 IP 的丢掉）。
 	// 这是客户端自己带的头，不可信，只供参考（D39）
 	Via string `json:"via,omitempty"`
-	// Route 为 nodeview.<method> 匹配到的附录 D 路由模式（例如 POST /api/studio-keys/{id}/export）
+	// Route 为 nodeview.<method> 匹配到的附录 D 路由模式（例如 POST /api/studio-keys/{id}/reveal；没有列出的接口为空）
 	Route string `json:"route,omitempty"`
-	// Status 为 nodeview.<method> 的响应状态码（转发的与拒绝的都写；其余动作为 0，不写）
+	// Status 为 nodeview.<method> 的响应状态码（转发的与拒绝的都写；请求在回答之前断开的与其余动作为 0，不写）
 	Status int `json:"status,omitempty"`
 	// OldFingerprint、NewFingerprint 为 node.repin 换掉的与换上的主机密钥指纹（SHA256:…，D63）
 	OldFingerprint string `json:"old_fingerprint,omitempty"`

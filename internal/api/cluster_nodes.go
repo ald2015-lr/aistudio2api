@@ -565,4 +565,10 @@ type clusterFleetMethods interface {
 	ClusterSetCapacity(ctx context.Context, id string, override int, meta ClusterRequestMeta) (ClusterNodeRow, error)
 	// ClusterSyncSettings 把主控的设置同步到全部节点（同步进行，应用写审计 settings.sync）
 	ClusterSyncSettings(ctx context.Context, meta ClusterRequestMeta) (ClusterSyncResult, error)
+	// ClusterNodeViewTarget 返回查看节点时转发的目标（cluster_nodeview.go）：没有这个节点时 404 cluster_node_unknown，现在连不上时 503
+	// cluster_node_unreachable
+	ClusterNodeViewTarget(id string) (ClusterNodeTarget, error)
+	// ClusterNodeViewAuditor 返回写查看节点审计的函数（nodeview.<方法>；GET 与 HEAD 之外的请求，转发的与拒绝的都写一条）：请求开始时要、
+	// 结束时调用，这期间关闭主控模式时照样写得进去。主控模式已经关闭时返回错误
+	ClusterNodeViewAuditor() (func(entry ClusterNodeViewEntry, meta ClusterRequestMeta), error)
 }

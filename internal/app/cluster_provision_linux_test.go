@@ -262,6 +262,8 @@ type provisionEnv struct {
 	configPuts [][]byte
 	nice       atomic.Int64
 	niceSends  []int
+	// intercept 不为 nil 时假节点服务的每个请求先交给它，返回真时已经处理完（查看节点的测试让节点不回答）
+	intercept atomic.Pointer[func(w http.ResponseWriter, r *http.Request) bool]
 }
 
 // provisionPathPattern 为脚本路径允许的字符（与 fleet 的规则相同：临时目录的路径要能渲染进脚本）
@@ -459,6 +461,9 @@ func (env *provisionEnv) startNodeHTTP() {
 		env.mu.Lock()
 		env.nodeRequests = append(env.nodeRequests, r.Method+" "+r.URL.Path)
 		env.mu.Unlock()
+		if intercept := env.intercept.Load(); intercept != nil && (*intercept)(w, r) {
+			return
+		}
 		switch {
 		case r.URL.Path == "/health":
 			_, _ = w.Write([]byte("ok"))

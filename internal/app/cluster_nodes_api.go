@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,8 +26,8 @@ import (
 )
 
 // 主控服务器页的节点接口（api.ClusterFleet 的节点部分，C3 提交 6）：探测主机密钥、添加服务器与重试装机（含主机密钥变了、主控密钥被
-// 拒绝时的重新授权，D63），节点列表与详情、重启节点进程（D27、D61）、删除节点（D26）、显示直连管理地址（D22）、容量覆盖值（D33）与
-// 手动同步设置（提交 7，见 cluster_sync.go）。
+// 拒绝时的重新授权，D63），节点列表与详情、重启节点进程（D27、D61）、删除节点（D26）、显示直连管理地址（D22）、容量覆盖值（D33）、
+// 手动同步设置（提交 7，见 cluster_sync.go）与查看节点时转发的目标和审计（提交 8，转发本身见 api/cluster_nodeview.go）。
 //
 // 重启与删除是后台操作（接口回 202）：与装机、重试共用节点的操作锁（D27，同时只有一个；锁着时 409 cluster_node_busy），进度在节点行的
 // op 与 cluster 事件里。分发器命令经轮询协程连着的那条连接执行（没有时另建一条，用完关闭）。显示直连管理地址的回答带完整的节点管理
@@ -148,10 +149,26 @@ func clusterNodeBusyError(name string, op *clusterNodeOp) error {
 			doing = "删除"
 		case clusterOpSync:
 			doing = "同步设置"
+		case clusterOpAdminToken:
+			doing = "重新读取管理令牌"
 		}
 	}
 	return &adminOperationError{status: http.StatusConflict, code: "cluster_node_busy",
 		message: "集群：节点 " + name + " 正在" + doing + "，稍后再试"}
+}
+
+// clusterNodeUnreachableText 为连不上节点的说明（手动同步的结果与查看节点的 503）
+func clusterNodeUnreachableText(name string) string {
+	return "集群：节点 " + name + " 现在连不上"
+}
+
+// clusterNodeUnreachableError 返回 503 cluster_node_unreachable（reason 不为空时写在说明后面）
+func clusterNodeUnreachableError(name, reason string) error {
+	message := clusterNodeUnreachableText(name)
+	if reason != "" {
+		message += "：" + reason
+	}
+	return &adminOperationError{status: http.StatusServiceUnavailable, code: clusterNodeUnreachableCode, message: message}
 }
 
 // clusterKeyFailedError 返回 500 cluster_key_failed（主控密钥生成或读取失败；原因不带绝对路径）
@@ -1007,6 +1024,25 @@ func (service clusterAdminService) ClusterSyncSettings(ctx context.Context, meta
 	return f.syncManual(ctx, meta)
 }
 
+// ClusterNodeViewTarget 返回查看节点时转发的目标（api.ClusterFleet，见 nodeViewTarget）
+func (service clusterAdminService) ClusterNodeViewTarget(id string) (api.ClusterNodeTarget, error) {
+	f, err := service.fleet()
+	if err != nil {
+		return api.ClusterNodeTarget{}, err
+	}
+	return f.nodeViewTarget(id)
+}
+
+// ClusterNodeViewAuditor 返回写查看节点审计的函数（api.ClusterFleet，见 auditNodeView）：记的是此刻的节点管理，请求处理期间关闭了主控
+// 模式时照样写（审计日志只按路径追加，节点管理停下之后也能写）
+func (service clusterAdminService) ClusterNodeViewAuditor() (func(api.ClusterNodeViewEntry, api.ClusterRequestMeta), error) {
+	f, err := service.fleet()
+	if err != nil {
+		return nil, err
+	}
+	return f.auditNodeView, nil
+}
+
 // 节点列表里由装机进度推出的告警（其余告警由轮询协程算，见 cluster_poll.go）
 const (
 	clusterAlertControllerWarning      = "controller_warning"
@@ -1705,4 +1741,126 @@ func (f *clusterFleet) setCapacity(parent context.Context, id string, override i
 	f.publishNodeEvent(id, "state")
 	record, _ = f.controller.nodeRecord(id)
 	return f.nodeRow(id, record, f.readProgress(id), f.currentSettings(), f.now()), nil
+}
+
+// clusterViewRefreshInterval 为查看节点要求重新读管理令牌的最小间隔（每台）
+const clusterViewRefreshInterval = time.Minute
+
+// nodeViewTarget 返回查看节点 id 时转发的目标（D29）：没有这个节点 404 cluster_node_unknown。其余不能转发的都是 503
+// cluster_node_unreachable，说明写出原因：记录不是就绪、也不是做完了 connect 一步的装机失败（装机中、删除中、还没有连上过）；轮询协程
+// 没有连着，或连接都断了（只有控制连接在重连、连接池还在时照常）；最近的状态核对不了节点 ID（nodeIdentityProblem，与设置同步相同：节点
+// 端口上回答的不一定是这台节点，管理令牌不能发过去）；失联（90 秒没有成功回答过状态查询：网络断了时连接池的连接要过一阵才发现）；还没有
+// 读到节点的管理令牌。目标的 Lost 在这台节点之后失联时关闭（轮询协程的 evaluate），进行中的转发随之中断
+func (f *clusterFleet) nodeViewTarget(id string) (api.ClusterNodeTarget, error) {
+	record, ok := f.controller.nodeRecord(id)
+	if !ok {
+		return api.ClusterNodeTarget{}, errClusterNodeUnknown
+	}
+	fail := func(reason string) (api.ClusterNodeTarget, error) {
+		return api.ClusterNodeTarget{}, clusterNodeUnreachableError(record.Name, reason)
+	}
+	switch record.State {
+	case cluster.NodeRecordReady:
+	case cluster.NodeRecordProvisionFailed:
+		if progress := f.readProgress(id); progress == nil ||
+			progress.Steps[provisionStepIndex(fleet.StepConnect)].State != fleet.StepDone {
+			return fail("装机没有完成，还没有连上过节点")
+		}
+	case cluster.NodeRecordDeleting:
+		return fail("正在删除")
+	default:
+		return fail("正在装机")
+	}
+	node, ok := f.lookup(id)
+	if !ok {
+		return fail("")
+	}
+	transport := node.transport.Load()
+	if transport == nil {
+		return fail("")
+	}
+	if health := transport.conn.Health(); !health.Connected && health.PoolSize == 0 {
+		return fail("")
+	}
+	if problem := nodeIdentityProblem(node); problem != "" {
+		return fail(problem)
+	}
+	if !nodeHasAdminToken(node) {
+		return fail(clusterSyncNoAdminTokenText)
+	}
+	// 判断失联与取 Lost 在同一次加锁里：之后失联时关闭的一定是这一个
+	live := &node.live
+	live.mu.Lock()
+	silence, lost := live.unansweredLocked(f.now())
+	if !lost && live.viewLost == nil {
+		live.viewLost = make(chan struct{})
+	}
+	viewLost := live.viewLost
+	live.mu.Unlock()
+	if lost {
+		return fail(fmt.Sprintf("已 %d 秒没有回应", int(silence/time.Second)))
+	}
+	token := node.secrets.Load().AdminToken()
+	return api.ClusterNodeTarget{
+		Name:       record.Name,
+		BaseURL:    &url.URL{Scheme: "http", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(record.NodePort))},
+		Transport:  transport.conn,
+		AdminToken: token,
+		Lost:       viewLost,
+		OnAuthFailure: func() {
+			f.scheduleTokenRefresh(node, record, token)
+		},
+	}, nil
+}
+
+// scheduleTokenRefresh 在后台经分发器重新读一次节点的管理令牌（查看节点时节点回了 401、403；refreshAdminToken：校验之后存进节点秘密，
+// 至多 30 秒）。不阻塞，每台同时只有一次、每分钟至多读一次（从真的开始读算起：操作锁被重启等操作占着、没有读成的不算，下一次查看再试）；
+// 被拒的 used 已经不是现在存着的令牌时不用再读（同步或另一个请求刚换过）。读不出来时不写日志：下一次查看照样 502，手动同步的结果写明原因
+func (f *clusterFleet) scheduleTokenRefresh(node *fleetNode, record cluster.NodeRecord, used string) {
+	node.viewRefreshMu.Lock()
+	due := !node.viewRefreshing && (node.viewRefreshAt.IsZero() || f.now().Sub(node.viewRefreshAt) >= clusterViewRefreshInterval)
+	if due {
+		node.viewRefreshing = true
+	}
+	node.viewRefreshMu.Unlock()
+	if !due {
+		return
+	}
+	finish := func() {
+		node.viewRefreshMu.Lock()
+		node.viewRefreshing = false
+		node.viewRefreshMu.Unlock()
+	}
+	if !f.goFleet(nil, func(ctx context.Context) {
+		defer finish()
+		refreshCtx, cancel := context.WithTimeout(ctx, clusterSyncNodeTimeout)
+		defer cancel()
+		_ = f.refreshAdminToken(refreshCtx, node, record, nil, clusterOpAdminToken, used)
+	}) {
+		finish()
+	}
+}
+
+// nodeViewAuditMethods 为审计里照写的方法；请求可以带任意长、任意写法的方法名，别的都写成 OTHER（审计日志有大小上限，不能让请求带来的
+// 内容把别的行挤掉）
+var nodeViewAuditMethods = []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions,
+	http.MethodTrace, http.MethodConnect}
+
+// auditNodeView 写一条查看节点的审计（D39）：动作 nodeview.<方法>，带匹配到的路由模式与回答的状态码；状态码 400 以上、主控自己拒绝或
+// 转发失败（带错误码）、请求在回答之前断开（没有状态码）时为 error。方法与节点 ID 是请求带来的：不是常见的方法写成 nodeview.OTHER，
+// 节点 ID 写法不对的不写
+func (f *clusterFleet) auditNodeView(view api.ClusterNodeViewEntry, meta api.ClusterRequestMeta) {
+	method := view.Method
+	if !slices.Contains(nodeViewAuditMethods, method) {
+		method = "OTHER"
+	}
+	entry := fleet.Entry{From: meta.From, Via: meta.Via, Action: "nodeview." + method, Result: "ok", Code: view.Code,
+		Route: view.Route, Status: view.Status}
+	if cluster.ValidNodeID(view.Node) == nil {
+		entry.Node = view.Node
+	}
+	if view.Status == 0 || view.Status >= http.StatusBadRequest || view.Code != "" {
+		entry.Result = "error"
+	}
+	f.appendAudit(entry)
 }

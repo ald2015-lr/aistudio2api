@@ -253,7 +253,7 @@ func TestCapacityIntoNodeEnv(t *testing.T) {
 }
 
 // syncFakeNode 为设置同步测试的假节点（不经 SSH）：回答状态查询（节点令牌；node_id 为 reportID，空时为 id；refuseStatus 不为空时回 409
-// 与这个正文，不给状态）、node-settings（记下 nice，
+// 与这个正文，不给状态；failStatus 为真时回 500，同样不给状态）、node-settings（记下 nice，
 // 之后的状态回显它；holdNice 时不改回显）与 /api/config（管理令牌；GET 回答记下的设置，getCode 不为 0 时回答这个状态码；PUT 记下正文，
 // putCode 不为 0 时回答这个状态码与 putError，否则回答正文与 restart 给的 service_restart_required）
 type syncFakeNode struct {
@@ -278,7 +278,10 @@ type syncFakeNode struct {
 	unreachable  bool
 	reportID     string
 	refuseStatus string
+	failStatus   bool
 	events       func(fleet.ConnEvent)
+	// other 回答其余的管理接口（查看节点的测试；nil 时这样的请求算测试失败）
+	other func(request *http.Request, body []byte) (int, string)
 }
 
 // newSyncFakeNode 返回一台装好了的假节点：设置为主控配置经 nodeConfigFor 换算的（与装机写的节点 .env 相同）
@@ -361,12 +364,18 @@ func (conn syncFakeConn) RoundTrip(request *http.Request) (*http.Response, error
 			return answer(http.StatusUnauthorized, `{"error":{"code":"unauthorized","message":"管理令牌不对"}}`)
 		}
 	default:
+		if node.other != nil {
+			return answer(node.other(request, data))
+		}
 		node.t.Errorf("假节点不认的请求：%s %s", request.Method, request.URL.Path)
 		return answer(http.StatusNotFound, `{}`)
 	}
 	switch {
 	case request.URL.Path == clusterStatusPath:
 		node.statuses++
+		if node.failStatus {
+			return answer(http.StatusInternalServerError, `{}`)
+		}
 		if node.refuseStatus != "" {
 			return answer(http.StatusConflict, node.refuseStatus)
 		}
@@ -1457,7 +1466,9 @@ func hasAlert(snapshot clusterNodeSnapshot, code, message string) bool {
 //   - 轮询协程连上了、还没有收到状态时同样不同步（节点 ID 没有核对）；
 //   - 节点拒绝了状态查询（409 proto_mismatch：协议主版本不同；409 controller_mismatch：节点登记的主控 ID 与本机不同）、没有状态时
 //     同样不同步：自动同步跳过、不写 L44，手动同步与同步本身的原因写明是哪一种拒绝（不是“还没有收到节点的状态”），带“节点 ID 没有
-//     核对”；节点不再拒绝、状态回来之后按重新连上同步一次
+//     核对”；节点不再拒绝、状态回来之后按重新连上同步一次；
+//   - 拒绝之后重新授权（signalReauthorized）或轮询协程重新启动、节点又一直不给状态：先前的拒绝不再作数，原因回到“还没有收到节点的状态”，
+//     派生状态与告警不再是协议不兼容
 func TestSyncRefusesNodeWithWrongID(t *testing.T) {
 	alertText := clusterNodeIDMismatchText + "：这次的状态没有用，不同步设置、不下发浏览器优先级"
 	t.Run("节点 ID 不同", func(t *testing.T) {
@@ -1545,12 +1556,13 @@ func TestSyncRefusesNodeWithWrongID(t *testing.T) {
 			}
 		})
 	})
-	for _, refusal := range []struct {
+	refusals := []struct {
 		name, body, reason string
 	}{
 		{"协议主版本不同", `{"error":{"code":"proto_mismatch","message":"集群：协议主版本不同（本机 2.0）"}}`, clusterProtoRefusedText},
 		{"主控 ID 不同", `{"error":{"code":"controller_mismatch","message":"集群：认领来自另一个主控"}}`, clusterControllerRefusedText},
-	} {
+	}
+	for _, refusal := range refusals {
 		t.Run("拒绝状态查询："+refusal.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				env := newClusterSyncEnv(t, syncTestControllerConfig(), 1, func(nodes []*syncFakeNode) {
@@ -1601,6 +1613,61 @@ func TestSyncRefusesNodeWithWrongID(t *testing.T) {
 				}
 			})
 		})
+	}
+	for _, reset := range []struct {
+		name string
+		do   func(env *clusterSyncEnv, node *fleetNode)
+	}{
+		{"重新授权", func(_ *clusterSyncEnv, node *fleetNode) { node.signalReauthorized() }},
+		{"轮询协程重新启动", func(env *clusterSyncEnv, node *fleetNode) {
+			if !env.fleet.stopPolling(node) || !env.fleet.startPolling(node) {
+				env.t.Fatal("轮询协程应停下再启动")
+			}
+		}},
+	} {
+		for _, refusal := range refusals {
+			t.Run(reset.name+"之后还没有状态："+refusal.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					env := newClusterSyncEnv(t, syncTestControllerConfig(), 1, func(nodes []*syncFakeNode) {
+						nodes[0].refuseStatus = refusal.body
+					})
+					fake, node := env.nodes[0], env.fleetNode(0)
+					record, _ := env.controller.nodeRecord(fake.id)
+					reasons := func(want string) {
+						t.Helper()
+						result, err := env.fleet.syncManual(context.Background(), api.ClusterRequestMeta{From: "127.0.0.1"})
+						if err != nil || len(result.Nodes) != 1 || result.Nodes[0].OK || result.Nodes[0].Error != want {
+							t.Fatalf("手动同步的原因应为 %q：%+v %v", want, result.Nodes, err)
+						}
+						direct := env.fleet.syncOne(context.Background(), node, record, syncFakeConn{node: fake}, clusterSyncReasonManual, nil)
+						if direct.OK || direct.Error != want {
+							t.Fatalf("同步本身的原因应为 %q：%+v", want, direct)
+						}
+					}
+					fake.set(func(node *syncFakeNode) { node.failStatus = true })
+					reasons(refusal.reason + "（节点 ID 没有核对）")
+					if refused := refusal.reason == clusterProtoRefusedText; node.live.refused() != refused ||
+						(node.live.snapshot().State == cluster.NodeStateIncompatible) != refused {
+						t.Fatalf("测试前提：派生状态 %s", node.live.snapshot().State)
+					}
+
+					reset.do(env, node)
+					synctest.Wait()
+					if snapshot := node.live.snapshot(); !snapshot.Connected || snapshot.Status != nil ||
+						snapshot.LastError != "状态查询失败：节点回答 HTTP 500" {
+						t.Fatalf("测试前提：重新连上了、没有状态：%+v", snapshot)
+					}
+					reasons("还没有收到节点的状态（节点 ID 没有核对）")
+					if state := node.live.snapshot().State; node.live.refused() || state != cluster.NodeStateConnecting ||
+						slices.Contains(alertCodes(node.live.snapshot().Alerts), clusterAlertProtoMismatch) {
+						t.Fatalf("先前的协议不兼容应清掉：派生状态 %s，告警 %v", state, node.live.snapshot().Alerts)
+					}
+					if gets, puts := fake.counts(); gets != 0 || puts != 0 || len(fake.sentNice()) != 0 {
+						t.Fatalf("没有状态时不应同步、下发：GET %d、PUT %d、nice %v", gets, puts, fake.sentNice())
+					}
+				})
+			})
+		}
 	}
 	t.Run("还没有状态", func(t *testing.T) {
 		env := newSyncNodeEnv(t, syncTestControllerConfig(), syncTestControllerConfig())
@@ -1824,7 +1891,8 @@ func TestDeletingNodeNotSynced(t *testing.T) {
 }
 
 // TestRefreshAdminTokenInterlocks 重新读管理令牌与节点上的长操作互斥（删除会删掉节点秘密，重新读的不能再写回去）：别的操作拿着操作锁时
-// 不读（管理令牌被拒的同步写明“节点上正在进行别的操作”）；没有操作锁、记录已改为删除中时同样不读（不连节点）
+// 不读（管理令牌被拒的同步写明“节点上正在进行别的操作”）；没有操作锁、记录已改为删除中时同样不读（不连节点）。拿着操作锁的是另一方（查看
+// 节点）的重新读时等它读完，存着的令牌已经不是被拒的那个时不读
 func TestRefreshAdminTokenInterlocks(t *testing.T) {
 	t.Run("操作锁被占着", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -1855,15 +1923,109 @@ func TestRefreshAdminTokenInterlocks(t *testing.T) {
 				t.Fatal(err)
 			}
 			record, _ := env.controller.nodeRecord(node.id)
-			if err := env.fleet.refreshAdminToken(context.Background(), node, record, nil); err == nil || err.Error() != "节点记录不在了" {
+			if err := env.fleet.refreshAdminToken(context.Background(), node, record, nil, clusterOpSync,
+				node.secrets.Load().AdminToken()); err == nil || err.Error() != "节点记录不在了" {
 				t.Fatalf("删除中的记录不应重新读管理令牌：%v", err)
+			}
+			assertOpLockFree(t, "删除中", node)
+		})
+	})
+
+	// 查看节点引起的重新读正在进行时（拿着操作锁），管理令牌被拒的同步等它读完：读到新的就用新的再试，没有读到的自己再读，等到这一次同步的
+	// 期限为止
+	waiting := func(t *testing.T) (env *clusterSyncEnv, node *fleetNode, right *cluster.NodeSecrets, release func(), done chan api.ClusterSyncNode) {
+		t.Helper()
+		env = newClusterSyncEnv(t, syncTestControllerConfig(), 1, nil)
+		node = env.fleetNode(0)
+		right = node.secrets.Load()
+		wrong := cluster.NewNodeSecrets(right.NodeToken(), right.APIKey(), strings.Repeat("ab", 16))
+		node.secrets.Store(&wrong)
+		release, err := node.beginTokenRefresh(context.Background(), clusterOpAdminToken, wrong.AdminToken())
+		if err != nil || release == nil {
+			t.Fatalf("操作锁空着时应拿得到：%v", err)
+		}
+		done = make(chan api.ClusterSyncNode, 1)
+		go func() {
+			result, err := env.fleet.syncManual(context.Background(), api.ClusterRequestMeta{From: "127.0.0.1"})
+			if err != nil || len(result.Nodes) != 1 {
+				t.Errorf("手动同步：%+v %v", result, err)
+				close(done)
+				return
+			}
+			done <- result.Nodes[0]
+		}()
+		step(10 * time.Second)
+		select {
+		case result := <-done:
+			t.Fatalf("另一方还在读，同步应等着：%+v", result)
+		default:
+		}
+		return env, node, right, release, done
+	}
+	t.Run("等另一方读到新的", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, node, right, release, done := waiting(t)
+			node.secrets.Store(right)
+			release()
+			if result := <-done; !result.OK {
+				t.Fatalf("读到新的令牌之后应同步成功：%+v", result)
+			}
+			if node.tokenRefresh.Load() != nil {
+				t.Fatal("读完之后不应再占着")
+			}
+			assertOpLockFree(t, "读完之后", node)
+		})
+	})
+	t.Run("另一方没有读到", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, node, _, release, done := waiting(t)
+			release()
+			// 自己再读一次（这里没有主控密钥，读不出来）：不是“正在进行别的操作”
+			if result := <-done; result.OK || !strings.HasPrefix(result.Error, "节点的管理令牌不符，重新读取失败：连不上节点：") {
+				t.Fatalf("另一方没有读到时应自己再读：%+v", result)
+			}
+			node.viewRefreshMu.Lock()
+			defer node.viewRefreshMu.Unlock()
+			if !node.viewRefreshAt.IsZero() {
+				t.Fatal("设置同步去读的不占查看节点每分钟的那一次")
+			}
+			if node.tokenRefresh.Load() != nil {
+				t.Fatal("读完之后不应再占着")
+			}
+			assertOpLockFree(t, "读完之后", node)
+		})
+	})
+	t.Run("等到期限", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			_, _, _, release, done := waiting(t)
+			defer release()
+			step(clusterSyncNodeTimeout - 10*time.Second)
+			select {
+			case result := <-done:
+				if result.OK || result.Error != "同步超过 30 秒没有完成" {
+					t.Fatalf("等到期限：%+v", result)
+				}
+			default:
+				t.Fatal("同步不应等过自己的期限")
+			}
+		})
+	})
+	t.Run("被拒的令牌已经换掉", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := newClusterSyncEnv(t, syncTestControllerConfig(), 1, nil)
+			node := env.fleetNode(0)
+			node.op.Lock()
+			defer node.op.Unlock()
+			record, _ := env.controller.nodeRecord(node.id)
+			if err := env.fleet.refreshAdminToken(context.Background(), node, record, nil, clusterOpSync, strings.Repeat("cd", 16)); err != nil {
+				t.Fatalf("存着的已经是新的令牌时不用读，也不用等操作锁：%v", err)
 			}
 		})
 	})
 }
 
-// TestNodeBusyText 409 cluster_node_busy 说明里的操作（D27）：在跑的装机、重启、删除按名字；设置同步重新读管理令牌时为“同步设置”（不改
-// opState：节点行仍显示上一次操作）；操作已经结束（还没放锁）或没有记录时为“进行别的操作”，不把结束了的装机说成正在装机
+// TestNodeBusyText 409 cluster_node_busy 说明里的操作（D27）：在跑的装机、重启、删除按名字；重新读管理令牌时，设置同步的为“同步设置”、
+// 查看节点的为“重新读取管理令牌”（都不改 opState：节点行仍显示上一次操作）；操作已经结束（还没放锁）或没有记录时为“进行别的操作”，不把结束了的装机说成正在装机
 func TestNodeBusyText(t *testing.T) {
 	text := func(node *fleetNode) string {
 		var operation *adminOperationError
@@ -1875,19 +2037,22 @@ func TestNodeBusyText(t *testing.T) {
 	for _, row := range []struct {
 		name       string
 		op         *clusterNodeOp
-		refreshing bool
+		refreshing string
 		want       string
 	}{
-		{"装机中", &clusterNodeOp{name: clusterOpProvision, state: clusterOpRunning}, false, "集群：节点 n1 正在装机，稍后再试"},
-		{"重启中", &clusterNodeOp{name: clusterOpRestart, state: clusterOpRunning}, false, "集群：节点 n1 正在重启，稍后再试"},
-		{"删除中", &clusterNodeOp{name: clusterOpDelete, state: clusterOpRunning}, false, "集群：节点 n1 正在删除，稍后再试"},
-		{"装机已结束", &clusterNodeOp{name: clusterOpProvision, state: clusterOpDone}, false, "集群：节点 n1 正在进行别的操作，稍后再试"},
-		{"没有记录", nil, false, "集群：节点 n1 正在进行别的操作，稍后再试"},
-		{"同步设置", &clusterNodeOp{name: clusterOpProvision, state: clusterOpDone}, true, "集群：节点 n1 正在同步设置，稍后再试"},
+		{"装机中", &clusterNodeOp{name: clusterOpProvision, state: clusterOpRunning}, "", "集群：节点 n1 正在装机，稍后再试"},
+		{"重启中", &clusterNodeOp{name: clusterOpRestart, state: clusterOpRunning}, "", "集群：节点 n1 正在重启，稍后再试"},
+		{"删除中", &clusterNodeOp{name: clusterOpDelete, state: clusterOpRunning}, "", "集群：节点 n1 正在删除，稍后再试"},
+		{"装机已结束", &clusterNodeOp{name: clusterOpProvision, state: clusterOpDone}, "", "集群：节点 n1 正在进行别的操作，稍后再试"},
+		{"没有记录", nil, "", "集群：节点 n1 正在进行别的操作，稍后再试"},
+		{"同步设置", &clusterNodeOp{name: clusterOpProvision, state: clusterOpDone}, clusterOpSync, "集群：节点 n1 正在同步设置，稍后再试"},
+		{"查看节点", nil, clusterOpAdminToken, "集群：节点 n1 正在重新读取管理令牌，稍后再试"},
 	} {
 		node := &fleetNode{id: "n-00000001"}
 		node.opState.Store(row.op)
-		node.syncRefreshing.Store(row.refreshing)
+		if row.refreshing != "" {
+			node.tokenRefresh.Store(&clusterTokenRefresh{op: &clusterNodeOp{name: row.refreshing, state: clusterOpRunning}})
+		}
 		if got := text(node); got != row.want {
 			t.Errorf("%s：%q，应为 %q", row.name, got, row.want)
 		}

@@ -171,7 +171,7 @@ func TestBusyWhileSyncRefreshesToken(t *testing.T) {
 	}
 	release()
 	result := <-done
-	if len(result.Nodes) != 1 || !result.Nodes[0].OK || node.syncRefreshing.Load() {
+	if len(result.Nodes) != 1 || !result.Nodes[0].OK || node.tokenRefresh.Load() != nil {
 		t.Fatalf("重新读完之后同步成功、不再占着：%+v", result.Nodes)
 	}
 }

@@ -50,8 +50,10 @@ const (
 	clusterOpProvision = "provision"
 	clusterOpRestart   = "restart"
 	clusterOpDelete    = "delete"
-	// clusterOpSync 只用于 409 cluster_node_busy 的说明：设置同步重新读管理令牌时拿着节点的操作锁，不记进 opState（busyOp）
-	clusterOpSync = "sync"
+	// clusterOpSync、clusterOpAdminToken 只用于 409 cluster_node_busy 的说明：设置同步、查看节点（节点说管理令牌不符时）重新读管理令牌时
+	// 拿着节点的操作锁，不记进 opState（busyOp）
+	clusterOpSync       = "sync"
+	clusterOpAdminToken = "admin-token"
 
 	clusterOpRunning = "running"
 	clusterOpDone    = "done"
@@ -180,19 +182,32 @@ type fleetNode struct {
 	poller *clusterPollHandle
 
 	// transport 为轮询协程此刻连着的 API 连接（设置同步与 nice 用；没有连着时为 nil）；lastSync 为最近一次设置同步的结果；syncMu 让同一台
-	// 节点同时只有一次同步；syncRefreshing 为设置同步正拿着 op 重新读管理令牌（opState 不变，op 被占着时的 409 说“正在同步设置”，见
-	// cluster_sync.go）
-	transport      atomic.Pointer[clusterTransport]
-	lastSync       atomic.Pointer[api.ClusterSyncNode]
-	syncMu         sync.Mutex
-	syncRefreshing atomic.Bool
+	// 节点同时只有一次同步；tokenRefresh 不为 nil 时为正拿着 op 重新读管理令牌的那一次（设置同步或查看节点；opState 不变，op 被占着时的 409
+	// 说“正在同步设置”或“正在重新读取管理令牌”，见 refreshAdminToken），refreshMu 让它与拿、放 op 一起变（在锁里看到 op 被占着而
+	// tokenRefresh 为 nil 时，占着的一定是别的操作）
+	transport    atomic.Pointer[clusterTransport]
+	lastSync     atomic.Pointer[api.ClusterSyncNode]
+	syncMu       sync.Mutex
+	refreshMu    sync.Mutex
+	tokenRefresh atomic.Pointer[clusterTokenRefresh]
+	// viewRefreshing 为查看节点要求的重新读管理令牌还没有结束（同时只有一次），viewRefreshAt 为最近一次真的开始读的时刻（每分钟至多读
+	// 一次），都由 viewRefreshMu 保护，见 scheduleTokenRefresh
+	viewRefreshMu  sync.Mutex
+	viewRefreshing bool
+	viewRefreshAt  time.Time
 }
 
-// busyOp 返回节点的操作锁被占着时占着它的操作（409 cluster_node_busy 的说明用）：设置同步在重新读管理令牌时为同步设置，否则为在跑的
-// 装机、重启或删除；都不是（操作刚结束、还没放锁）时为 nil
+// clusterTokenRefresh 为一次正在进行的重新读管理令牌：op 为 409 说明用的操作，done 在读完（操作锁已经放开）时关闭
+type clusterTokenRefresh struct {
+	op   *clusterNodeOp
+	done chan struct{}
+}
+
+// busyOp 返回节点的操作锁被占着时占着它的操作（409 cluster_node_busy 的说明用）：设置同步或查看节点在重新读管理令牌时为那一个，否则为
+// 在跑的装机、重启或删除；都不是（操作刚结束、还没放锁）时为 nil
 func (node *fleetNode) busyOp() *clusterNodeOp {
-	if node.syncRefreshing.Load() {
-		return &clusterNodeOp{name: clusterOpSync, state: clusterOpRunning}
+	if refresh := node.tokenRefresh.Load(); refresh != nil {
+		return refresh.op
 	}
 	if op := node.opState.Load(); op != nil && op.state == clusterOpRunning {
 		return op

@@ -132,18 +132,23 @@ type ClusterNodeSummary struct {
 const clusterPathPrefix = "/api/cluster/"
 
 // clusterControl 在管理接口的路由（control）外加多服务器的接口：集群模式关闭时一律原样交给 control（与没有这一层逐字节相同，
-// 未注册的 /api/cluster/* 照旧 404）；主控有摘要与设置（实现了 ClusterFleet 时另有节点接口，见 cluster_nodes.go），节点只有摘要。
-// 方法不对与没有的路径同样交给 control
-func clusterControl(admin ClusterAdmin, control http.Handler) http.Handler {
+// 未注册的 /api/cluster/* 照旧 404）；主控有摘要与设置（实现了 ClusterFleet 时另有节点接口，见 cluster_nodes.go；其余接口带着要查看的
+// 节点时按白名单转发到节点，见 cluster_nodeview.go），节点只有摘要。方法不对与没有的路径同样交给 control。stopping 在服务开始退出时关闭
+// （Config.Stopping）
+func clusterControl(admin ClusterAdmin, control http.Handler, stopping <-chan struct{}) http.Handler {
 	routes := http.NewServeMux()
 	routes.HandleFunc("GET /api/cluster/summary", func(w http.ResponseWriter, r *http.Request) { handleClusterSummary(admin, w, r) })
 	routes.HandleFunc("GET /api/cluster/settings", func(w http.ResponseWriter, r *http.Request) { handleClusterSettings(admin, w, r) })
 	routes.HandleFunc("PUT /api/cluster/settings", func(w http.ResponseWriter, r *http.Request) { handleUpdateClusterSettings(admin, w, r) })
-	if fleet, ok := admin.(ClusterFleet); ok {
+	fleet, hasFleet := admin.(ClusterFleet)
+	if hasFleet {
 		clusterNodeRoutes(routes, fleet)
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mode := admin.ClusterMode()
+		if mode == "controller" && hasFleet && serveSelectedNode(fleet, stopping, w, r) {
+			return
+		}
 		if mode == "off" || !strings.HasPrefix(r.URL.Path, clusterPathPrefix) ||
 			(mode == "node" && r.URL.Path != "/api/cluster/summary") {
 			control.ServeHTTP(w, r)

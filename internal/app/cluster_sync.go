@@ -57,7 +57,7 @@ const (
 	clusterNiceBodyLimit = 64 << 10
 	// clusterSyncFailedCode 为手动同步有节点失败时审计 settings.sync 的错误码
 	clusterSyncFailedCode = "cluster_sync_failed"
-	// clusterNodeUnreachableCode 为手动同步时连不上的节点的错误码（§0.8 的表）
+	// clusterNodeUnreachableCode 为手动同步与查看节点时连不上的节点的错误码（§0.8 的表）
 	clusterNodeUnreachableCode = "cluster_node_unreachable"
 )
 
@@ -267,7 +267,7 @@ func (f *clusterFleet) syncRun(ctx context.Context, only map[string]string, reas
 		switch {
 		case conn == nil:
 			failure = &api.ClusterSyncNode{ID: id, Name: record.Name, Reason: why, Code: clusterNodeUnreachableCode,
-				Error: "集群：节点 " + record.Name + " 现在连不上"}
+				Error: clusterNodeUnreachableText(record.Name)}
 		case !nodeHasAdminToken(node):
 			failure = &api.ClusterSyncNode{ID: id, Name: record.Name, Reason: why, Error: clusterSyncNoAdminTokenText}
 		default:
@@ -579,6 +579,8 @@ type clusterConfigRequest struct {
 	conn      clusterNodeConn
 	run       *provisionRun
 	refreshed bool
+	// token 为最近一次请求带的管理令牌（被拒时按它判断要不要重新读）
+	token string
 }
 
 // do 发一次请求（GET 或带 body 的 PUT），回答至多 4 MiB（D53），解成对象。错误为中文一句（action 开头；只带 HTTP 状态码与节点的错误码，
@@ -594,7 +596,7 @@ func (request *clusterConfigRequest) do(ctx context.Context, method string, body
 				return nil, errors.New("节点的管理令牌不符（已重新读取，仍被拒绝）")
 			}
 			request.refreshed = true
-			if err := request.fleet.refreshAdminToken(ctx, request.node, request.record, request.run); err != nil {
+			if err := request.fleet.refreshAdminToken(ctx, request.node, request.record, request.run, clusterOpSync, request.token); err != nil {
 				return nil, errors.New("节点的管理令牌不符，重新读取失败：" + err.Error())
 			}
 			continue
@@ -632,7 +634,8 @@ func (request *clusterConfigRequest) send(ctx context.Context, method string, bo
 	if body != nil {
 		httpRequest.Header.Set("Content-Type", "application/json")
 	}
-	httpRequest.Header.Set("X-Admin-Token", secrets.AdminToken())
+	request.token = secrets.AdminToken()
+	httpRequest.Header.Set("X-Admin-Token", request.token)
 	response, err := request.conn.RoundTrip(httpRequest)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -667,22 +670,28 @@ func nodeErrorCode(data []byte) string {
 }
 
 // refreshAdminToken 经分发器重新读节点的管理令牌（read-admin-token，D53 的校验：32 到 128 位、偶数长度的十六进制）并存进节点秘密
-// （secrets/nodes/<id>.json）。节点上有别的长操作（删除等）时不读：删除会删掉节点秘密，这里不能再写回去。拿着操作锁的这段时间里重启、
-// 删除与装机重试回 409“正在同步设置”（syncRefreshing，见 fleetNode.busyOp）。run 不为 nil 时为装机的 connect 一步：调用方已持有操作锁，
+// （secrets/nodes/<id>.json）。used 为被节点拒绝的令牌：设置同步与查看节点可能同时要读，另一方正在读时等它读完，存着的已经不是 used 时
+// 不再读。节点上有别的长操作（删除等）时不读：删除会删掉节点秘密，这里不能再写回去。拿着操作锁的这段时间里重启、
+// 删除与装机重试回 409，说明按 op 写（clusterOpSync 为“正在同步设置”，clusterOpAdminToken 为“正在重新读取管理令牌”，见
+// fleetNode.busyOp）。run 不为 nil 时为装机的 connect 一步：调用方已持有操作锁，
 // 读到的令牌先登记进这次装机的打码器再存（之后几步的输出与失败原因照样打掉它）。错误不带令牌与绝对路径
-func (f *clusterFleet) refreshAdminToken(ctx context.Context, node *fleetNode, record cluster.NodeRecord, run *provisionRun) error {
+func (f *clusterFleet) refreshAdminToken(ctx context.Context, node *fleetNode, record cluster.NodeRecord, run *provisionRun,
+	op, used string) error {
 	if run == nil {
-		if !node.op.TryLock() {
-			return errors.New("节点上正在进行别的操作")
+		release, err := node.beginTokenRefresh(ctx, op, used)
+		if err != nil || release == nil {
+			return err
 		}
-		node.syncRefreshing.Store(true)
-		defer func() {
-			node.syncRefreshing.Store(false)
-			node.op.Unlock()
-		}()
+		defer release()
 		current, ok := f.controller.nodeRecord(node.id)
 		if !ok || current.State == cluster.NodeRecordDeleting {
 			return errors.New("节点记录不在了")
+		}
+		if op == clusterOpAdminToken {
+			// 查看节点的每分钟一次从这里起算：操作锁被占着、没有去读的不算
+			node.viewRefreshMu.Lock()
+			node.viewRefreshAt = f.now()
+			node.viewRefreshMu.Unlock()
 		}
 	}
 	conn, release, err := f.opConn(ctx, node, record)
@@ -715,6 +724,41 @@ func (f *clusterFleet) refreshAdminToken(ctx context.Context, node *fleetNode, r
 	}
 	node.secrets.Store(&updated)
 	return nil
+}
+
+// beginTokenRefresh 拿节点的操作锁准备重新读管理令牌，返回放开它的 release。另一方（设置同步或查看节点）正在读时等它读完；存着的令牌已经
+// 不是被拒的 used 时不用读，release 为 nil。操作锁被别的操作占着、等到 ctx 结束时返回错误
+func (node *fleetNode) beginTokenRefresh(ctx context.Context, op, used string) (release func(), err error) {
+	for {
+		if secrets := node.secrets.Load(); secrets != nil && secrets.AdminToken() != used {
+			return nil, nil
+		}
+		refresh := &clusterTokenRefresh{op: &clusterNodeOp{name: op, state: clusterOpRunning}, done: make(chan struct{})}
+		node.refreshMu.Lock()
+		locked := node.op.TryLock()
+		if locked {
+			node.tokenRefresh.Store(refresh)
+		}
+		pending := node.tokenRefresh.Load()
+		node.refreshMu.Unlock()
+		if locked {
+			return func() {
+				node.refreshMu.Lock()
+				node.tokenRefresh.Store(nil)
+				node.op.Unlock()
+				node.refreshMu.Unlock()
+				close(refresh.done)
+			}, nil
+		}
+		if pending == nil {
+			return nil, errors.New("节点上正在进行别的操作")
+		}
+		select {
+		case <-pending.done:
+		case <-ctx.Done():
+			return nil, errors.New("超时或被中断")
+		}
+	}
 }
 
 // deliverNice 经 conn 给节点发 node-settings {"browser_nice":nice}（D10；节点令牌，5 秒超时）。节点只记在内存里并在状态里回显，主控按

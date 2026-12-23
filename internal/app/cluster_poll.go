@@ -171,6 +171,9 @@ type clusterNodeLive struct {
 	refusal string
 	// alerts 为告警（按代码排序）
 	alerts []clusterNodeAlert
+	// viewLost 在节点失联时关闭（查看节点进行中的转发随之中断，见 nodeViewTarget）：第一次查看节点时建，关闭之后清掉，恢复之后再查看时
+	// 建新的
+	viewLost chan struct{}
 	// 日志的“每次进入写一次”：时钟偏差已越过 2 秒（带迟滞，见 clusterSkewHysteresis；skewNoAssign 为已越过 30 秒）、版本已不同、已写过惰性
 	// （原因）与协议不兼容（节点的版本）的 L52、L40
 	skewHigh           bool
@@ -185,6 +188,16 @@ type clusterNodeLive struct {
 	syncDue         string
 	lastAutoSync    time.Time
 	restartRequired bool
+}
+
+// unansweredLocked 返回节点多久没有成功回答过状态查询，lost 为已经到了失联的 90 秒（cluster.LostAfter，与 DeriveNodeState 同一个
+// 判断；重启操作在跑时派生状态为重启中，这里照样算）。调用方持有 mu
+func (live *clusterNodeLive) unansweredLocked(now time.Time) (silence time.Duration, lost bool) {
+	if live.lastSuccess.IsZero() {
+		return 0, false
+	}
+	silence = now.Sub(live.lastSuccess)
+	return silence, silence >= cluster.LostAfter
 }
 
 // clusterNodeSnapshot 为一台节点的状态查询结果的快照（服务器页与测试读）
@@ -753,6 +766,11 @@ func (p *clusterPoller) evaluate() {
 		live.lastSuccess = now
 	}
 	live.restarting = restarting
+	if _, lost := live.unansweredLocked(now); lost && live.viewLost != nil {
+		// 失联：查看节点进行中的转发等不到回答了（见 nodeViewTarget）
+		close(live.viewLost)
+		live.viewLost = nil
+	}
 	keepalive := 0
 	if live.keepaliveSuspect {
 		keepalive = cluster.SuspectFailures

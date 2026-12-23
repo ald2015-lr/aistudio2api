@@ -36,7 +36,8 @@ func clusterOffC3Requests() []clusterOffC3Request {
 // 与读设置（带管理令牌）的状态码、响应头与正文都与 GET /api/cluster/does-not-exist 相同；节点内部接口 node-settings（带不带令牌）与
 // /internal/cluster/v1/does-not-exist 相同；GET /api/config、PUT /api/config（取 GET 的回答原样写回）、POST /api/proxy/test（金样场景
 // 开着 IP 池，正文 {} 会测池里的出口，改用写法不对的代理：400，不连任何地址）带 X-Cluster-Node: n-0a1b 与不带相同，
-// GET /api/usage/records.csv?cluster_node=n-0a1b 与不带这个参数相同；之后没有 runtime/cluster
+// GET /api/usage/records.csv?cluster_node=n-0a1b 与不带这个参数相同，主控查看节点时会拒绝或不看节点的几类接口两种写法都与不带相同
+// （规格测试 8.11）；之后没有 runtime/cluster
 func TestClusterOffC3Surfaces(t *testing.T) {
 	env := newClusterOffEnv(t)
 	missing := env.request(http.MethodGet, "/api/cluster/does-not-exist", true, false, nil, "")
@@ -89,6 +90,17 @@ func TestClusterOffC3Surfaces(t *testing.T) {
 	same("POST /api/proxy/test", proxy, env.request(http.MethodPost, "/api/proxy/test", true, false, selector, badProxy))
 	same("GET /api/usage/records.csv", env.request(http.MethodGet, "/api/usage/records.csv", true, false, nil, ""),
 		env.request(http.MethodGet, "/api/usage/records.csv?cluster_node=n-0a1b", true, false, nil, ""))
+
+	// 查看节点（提交 8）时会在主控上拒绝或不看节点的几类：节点上添加、删除账户，没有列出的路径，资料库
+	for _, request := range []clusterOffC3Request{
+		{http.MethodPost, "/api/accounts/bulk-delete", "{"}, {http.MethodPost, "/api/accounts/import/chrome", "{"},
+		{http.MethodGet, "/api/nothing", ""}, {http.MethodGet, "/api/vault", ""}, {http.MethodGet, "/api/onboarding", ""},
+	} {
+		without := env.request(request.method, request.target, true, false, nil, request.body)
+		same(request.method+" "+request.target, without, env.request(request.method, request.target, true, false, selector, request.body))
+		same(request.method+" "+request.target+"（查询参数）", without,
+			env.request(request.method, request.target+"?cluster_node=n-0a1b", true, false, nil, request.body))
+	}
 
 	if _, err := os.Lstat(filepath.Join("runtime", "cluster")); !os.IsNotExist(err) {
 		t.Fatalf("集群模式关闭时不应有 runtime/cluster：%v", err)

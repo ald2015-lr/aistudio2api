@@ -1117,6 +1117,138 @@ func TestSSHKeepaliveDuringUpload(t *testing.T) {
 	})
 }
 
+// TestSSHPoolClosedWhenSilent 网络断开之后主控照样每 5 秒开一条通道（状态查询，5 秒超时）：池连接只看节点发来的字节，保活失败、60 秒没有
+// 收到字节时关闭，上面等着的读随之结束；控制连接同样断开。主控自己写进去的字节不算节点还在（算的话池连接一直关不掉，转发的请求等到内核
+// 放弃为止）。网络恢复之后按退避重新连上
+func TestSSHPoolClosedWhenSilent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		node := newBubbleNode(t, 2222, sshtest.Options{KeepaliveOK: true})
+		network := &freezer{inner: node.pipes}
+		defer node.pipes.closeAll()
+		opts := node.options(t, 2048)
+		opts.Dialer = network
+		conn, err := Dial(context.Background(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		pool := conn.livePool()
+
+		// 连着的时候节点照常回保活：几分钟都不关
+		time.Sleep(3*time.Minute + time.Second)
+		synctest.Wait()
+		if current := conn.livePool(); !slices.Equal(current, pool) {
+			t.Fatal("活着的节点上的池连接不应关闭")
+		}
+
+		network.frozen.Store(true)
+		start := time.Now()
+		waiting := make(chan struct{})
+		go func() {
+			// 与等着回答的转发请求一样，等到池连接断开才返回
+			pool[0].client.Wait()
+			close(waiting)
+		}()
+		poll := func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if forwarded, err := conn.Transport().DialContext(ctx, "tcp", "x:1"); err == nil {
+				forwarded.Close()
+				t.Error("网络断开之后开不出通道")
+			}
+			time.Sleep(time.Until(start.Add(time.Since(start).Truncate(5*time.Second) + 5*time.Second)))
+			synctest.Wait()
+		}
+		for time.Since(start) < 50*time.Second {
+			poll()
+		}
+		if health := conn.Health(); health.PoolSize != len(pool) || !health.Connected {
+			t.Fatalf("不到 60 秒不应关闭：%+v", health)
+		}
+		for time.Since(start) < 75*time.Second {
+			poll()
+		}
+		if health := conn.Health(); health.PoolSize != 0 || health.Connected || health.InFlight != 0 {
+			t.Fatalf("75 秒没有收到字节之后应都关闭：%+v", health)
+		}
+		select {
+		case <-waiting:
+		default:
+			t.Fatal("池连接关闭之后等着的应返回")
+		}
+
+		network.frozen.Store(false)
+		time.Sleep(redialBackoffMax + dialTimeout + time.Second)
+		synctest.Wait()
+		if health := conn.Health(); health.PoolSize != len(pool) || !health.Connected {
+			t.Fatalf("网络恢复之后应重新连上：%+v", health)
+		}
+	})
+}
+
+// pacedUpload 每秒交出 128 KiB，交完 n 次之后阻塞到 release 关闭
+type pacedUpload struct {
+	n       int
+	rest    int
+	release chan struct{}
+}
+
+func (u *pacedUpload) Read(p []byte) (int, error) {
+	if u.rest == 0 {
+		if u.n == 0 {
+			<-u.release
+			return 0, io.EOF
+		}
+		time.Sleep(time.Second)
+		u.n, u.rest = u.n-1, 128<<10
+	}
+	n := min(len(p), u.rest)
+	u.rest -= n
+	return n, nil
+}
+
+// TestSSHPoolKeptDuringUpload 池连接上的大上传同样不因保活断开：节点收着上传就会不断发回窗口调整，主控收得到字节（节点一直不回保活，
+// 上传 120 秒）；上传停下 60 秒之后才关闭
+func TestSSHPoolKeptDuringUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		node := newBubbleNode(t, 2222, sshtest.Options{Forced: func(s *sshtest.Session, _ string) int {
+			io.Copy(io.Discard, s.Stdin)
+			return 0
+		}})
+		node.server.IgnoreKeepalive.Store(true)
+		conn, err := Dial(context.Background(), node.options(t, 2048))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		start := time.Now()
+		pooled := conn.livePool()[0]
+		session, err := pooled.client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		upload := &pacedUpload{n: 120, release: make(chan struct{})}
+		defer close(upload.release)
+		session.Stdin = upload
+		done := make(chan error, 1)
+		go func() { done <- session.Run("upload") }()
+
+		time.Sleep(time.Until(start.Add(175 * time.Second)))
+		synctest.Wait()
+		if failures := pooled.keeper.failureCount(); failures < DefaultSuspectAfter || !slices.Contains(conn.livePool(), pooled) {
+			t.Fatalf("上传中（保活连续 %d 次没有回应）与停下不到 60 秒时不应关闭池连接", failures)
+		}
+		time.Sleep(time.Until(start.Add(195 * time.Second)))
+		synctest.Wait()
+		if slices.Contains(conn.livePool(), pooled) {
+			t.Fatal("上传停下 60 秒之后应关闭")
+		}
+		if err := receiveWithin(t, done, time.Second); err == nil {
+			t.Fatal("连接被关闭时上传应报错")
+		}
+	})
+}
+
 func TestSSHForwardRestricted(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, "ok %s", r.URL.Path)
