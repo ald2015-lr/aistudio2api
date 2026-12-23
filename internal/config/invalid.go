@@ -182,6 +182,8 @@ func (c *Config) resetKey(key string) {
 		c.AntiTruncationNonstreamFailure = defaults.AntiTruncationNonstreamFailure
 	case "ANTI_TRUNCATION_BLOCK_RETRIES":
 		c.AntiTruncationBlockRetries = defaults.AntiTruncationBlockRetries
+	case "ANTI_TRUNCATION_TAIL_CHECK":
+		c.AntiTruncationTailCheck = defaults.AntiTruncationTailCheck
 	case "AUTO_BUILTIN_TOOLS":
 		c.AutoBuiltinTools = defaults.AutoBuiltinTools
 	case "ROUTING_STRATEGY":
@@ -412,7 +414,7 @@ var configChecks = []configCheck{
 		return nil
 	}},
 	// 抗截断（docs/anti-truncation.md 3.2.3）：每请求最多救援轮数为 0 到 8 的整数，救不回时的写出方式为 partial 或 error，内容拦截后最多再换几种写法
-	// 为 0 到 3 的整数；不成立时按默认值启动、记入无效项，管理页保存时拒绝
+	// 为 0 到 3 的整数，结尾核对类别为 off 或 fence、tag 的组合；不成立时按默认值启动、记入无效项，管理页保存时拒绝
 	{keys: []string{"ANTI_TRUNCATION_MAX_ROUNDS"}, check: func(c Config) error {
 		return validateAntiTruncationMaxRounds(c.AntiTruncationMaxRounds)
 	}},
@@ -421,6 +423,9 @@ var configChecks = []configCheck{
 	}},
 	{keys: []string{"ANTI_TRUNCATION_BLOCK_RETRIES"}, check: func(c Config) error {
 		return validateAntiTruncationBlockRetries(c.AntiTruncationBlockRetries)
+	}},
+	{keys: []string{"ANTI_TRUNCATION_TAIL_CHECK"}, check: func(c Config) error {
+		return validateAntiTruncationTailCheck(AntiTruncationTailCheckOrDefault(c.AntiTruncationTailCheck))
 	}},
 	// 自动打开内置工具（docs/auto-tools.md 2.1）：off、fallback 或 early，不成立时按默认值启动、记入无效项，管理页保存时拒绝
 	{keys: []string{"AUTO_BUILTIN_TOOLS"}, check: func(c Config) error {

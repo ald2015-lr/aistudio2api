@@ -11,13 +11,14 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 	"github.com/Mag1cFall/AIStudio2API/internal/api"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
+	"github.com/Mag1cFall/AIStudio2API/internal/replytail"
 )
 
 // 模型名带 long-、full- 前缀的自动续写与抗截断（续写与判定见 aistudio/continuation.go、rescue.go，full- 的一次性交付见 aistudio/full_output.go，
 // 前缀解析见 api/model_alias.go，方案见 docs/anti-truncation.md）。生成服务这一侧负责：
 //   - 开关、默认总上限与抗截断设置（LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS 与 ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、
-//     ANTI_TRUNCATION_NONSTREAM_FAILURE、ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、FULL_OUTPUT_WRAP，都可热更新、每个请求开始时取一份）：
-//     LONG_OUTPUT_ENABLED=false 时 long- 按普通请求处理，
+//     ANTI_TRUNCATION_NONSTREAM_FAILURE、ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、ANTI_TRUNCATION_TAIL_CHECK、FULL_OUTPUT_WRAP，
+//     都可热更新、每个请求开始时取一份）：LONG_OUTPUT_ENABLED=false 时 long- 按普通请求处理，
 //     ANTI_TRUNCATION_ENABLED=false 时 full- 按普通请求处理、long- 回到抗截断之前的规则（见 aistudio/legacy_long.go）；其余照设置给请求填上抗截断参数
 //     （见 prepareAntiTruncation）；
 //   - 在 Playground GenerateContent 与 Build 通道续写（第 4 步起 Build 也挂续写计划，各轮按 Gemini API 格式发送，见 aistudio/build.go）：
@@ -83,35 +84,57 @@ func (service *trackedService) setLongOutput(enabled bool, maxTokens int) {
 	service.longOutputMaxTokens.Store(int64(maxTokens))
 }
 
-// antiTruncationSettings 为抗截断的 6 项设置（docs/anti-truncation.md 3.2.3）：enabled 为总开关（ANTI_TRUNCATION_ENABLED），maxRounds 为每个请求
+// antiTruncationSettings 为抗截断的 7 项设置（docs/anti-truncation.md 3.2.3）：enabled 为总开关（ANTI_TRUNCATION_ENABLED），maxRounds 为每个请求
 // 最多的救援轮数（ANTI_TRUNCATION_MAX_ROUNDS，0 到 8），failureError 为救不回时返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error），blockRetries 为
 // 内容拦截后同一断点最多再换几种写法（ANTI_TRUNCATION_BLOCK_RETRIES，0 到 3，0 按原规则，3.14.6），blockSwitch 为拦截救援阶梯第 4 级改在新账号上发
-// （ANTI_TRUNCATION_BLOCK_SWITCH，默认 false，3.12），wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）。结束标记、上游静默 90 秒与换号 2 次是代码常量，
-// 不在这里
+// （ANTI_TRUNCATION_BLOCK_SWITCH，默认 false，3.12），tailCheckOff、tailChecks 为结尾核对关闭与开着的类别（ANTI_TRUNCATION_TAIL_CHECK，默认 fence,tag，
+// 3.5.5；off 时 tailChecks 为 0，类别为 0 而没有关闭时按默认），wrap 为 full- 用工具包裹（FULL_OUTPUT_WRAP）。结束标记、上游静默 90 秒与换号 2 次
+// 是代码常量，不在这里。结构体保持可用 == 比较（setAntiTruncation 据此判断有没有变化）
 type antiTruncationSettings struct {
 	enabled      bool
 	maxRounds    int
 	failureError bool
 	blockRetries int
 	blockSwitch  bool
+	tailCheckOff bool
+	tailChecks   replytail.Classes
 	wrap         bool
 }
 
-// defaultAntiTruncationSettings 为没有应用过配置时的设置（与 config.Default 相同：开启、5 轮、partial、换写法 3 种、拦截不换号、包裹）
+// defaultAntiTruncationSettings 为没有应用过配置时的设置（与 config.Default 相同：开启、5 轮、partial、换写法 3 种、拦截不换号、结尾核对 fence,tag、
+// 包裹）
 var defaultAntiTruncationSettings = antiTruncationSettings{
-	enabled: true, maxRounds: aistudio.AntiTruncationDefaultRounds, blockRetries: aistudio.AntiTruncationDefaultBlockRetries, wrap: true,
+	enabled: true, maxRounds: aistudio.AntiTruncationDefaultRounds, blockRetries: aistudio.AntiTruncationDefaultBlockRetries,
+	tailChecks: replytail.DefaultClasses, wrap: true,
 }
 
-// antiTruncationSettingsOf 返回配置里的抗截断设置
+// antiTruncationSettingsOf 返回配置里的抗截断设置。结尾核对类别按 replytail.ParseClasses 转成位集（配置包只存校验过的规范写法；万一解析不了按默认）
 func antiTruncationSettingsOf(cfg config.Config) antiTruncationSettings {
+	tailChecks, tailCheckOff, ok := replytail.ParseClasses(config.AntiTruncationTailCheckOrDefault(cfg.AntiTruncationTailCheck))
+	if !ok {
+		tailChecks, tailCheckOff = replytail.DefaultClasses, false
+	}
 	return antiTruncationSettings{
 		enabled:      cfg.AntiTruncationEnabled,
 		maxRounds:    cfg.AntiTruncationMaxRounds,
 		failureError: config.AntiTruncationFailureOrDefault(cfg.AntiTruncationNonstreamFailure) == config.AntiTruncationFailureError,
 		blockRetries: cfg.AntiTruncationBlockRetries,
 		blockSwitch:  cfg.AntiTruncationBlockSwitch,
+		tailCheckOff: tailCheckOff,
+		tailChecks:   tailChecks,
 		wrap:         cfg.FullOutputWrap,
 	}
+}
+
+// tailCheck 返回结尾核对类别的规范写法（off、fence、tag 或 fence,tag；类别为 0 而没有关闭时按默认 fence,tag，与 aistudio 的零值约定相同）
+func (settings antiTruncationSettings) tailCheck() string {
+	switch {
+	case settings.tailCheckOff:
+		return config.AntiTruncationTailCheckOff
+	case settings.tailChecks == 0:
+		return replytail.DefaultClasses.String()
+	}
+	return settings.tailChecks.String()
 }
 
 // summary 为设置更新日志里的写法（键=值，与 .env 的写法相同；后加的项接在末尾，前面各项的写法不变）
@@ -121,16 +144,17 @@ func (settings antiTruncationSettings) summary() string {
 		failure = config.AntiTruncationFailureError
 	}
 	return fmt.Sprintf("ANTI_TRUNCATION_ENABLED=%t | ANTI_TRUNCATION_MAX_ROUNDS=%d | ANTI_TRUNCATION_NONSTREAM_FAILURE=%s | FULL_OUTPUT_WRAP=%t"+
-		" | ANTI_TRUNCATION_BLOCK_RETRIES=%d | ANTI_TRUNCATION_BLOCK_SWITCH=%t", settings.enabled, settings.maxRounds, failure, settings.wrap,
-		settings.blockRetries, settings.blockSwitch)
+		" | ANTI_TRUNCATION_BLOCK_RETRIES=%d | ANTI_TRUNCATION_BLOCK_SWITCH=%t | ANTI_TRUNCATION_TAIL_CHECK=%s", settings.enabled, settings.maxRounds,
+		failure, settings.wrap, settings.blockRetries, settings.blockSwitch, settings.tailCheck())
 }
 
 // options 返回按这份设置填写的请求抗截断参数（ANTI_TRUNCATION_BLOCK_RETRIES=0 为 BlockLegacy：上游内容拦截按原规则，与加入拦截救援阶梯之前逐字节相同；
-// ANTI_TRUNCATION_BLOCK_SWITCH 为 BlockSwitch）
+// ANTI_TRUNCATION_BLOCK_SWITCH 为 BlockSwitch；ANTI_TRUNCATION_TAIL_CHECK 为 TailCheckOff 与 TailChecks）
 func (settings antiTruncationSettings) options() aistudio.AntiTruncationOptions {
 	return aistudio.AntiTruncationOptions{
 		MaxRounds: settings.maxRounds, FailureError: settings.failureError, WrapDisabled: !settings.wrap, Disabled: !settings.enabled,
 		BlockLegacy: settings.blockRetries == 0, BlockRetries: settings.blockRetries, BlockSwitch: settings.blockSwitch,
+		TailCheckOff: settings.tailCheckOff, TailChecks: settings.tailChecks,
 	}
 }
 

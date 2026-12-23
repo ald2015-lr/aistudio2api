@@ -49,6 +49,13 @@ func (fence Fence) Closer() string {
 	return strings.Repeat("> ", fence.Quote) + strings.Repeat(string(fence.Char), fence.Run)
 }
 
+// ClosedBy 判断 line 这一行（不含换行）闭合这个代码块：去掉同样层数的引用标记之后，是同种字符、不短于打开的长度、后面只有空白的一串（缩进不限，
+// 与状态机里的闭合规则相同）。结尾核对轮的接缝据此判断新一轮第一行是不是闭合栅栏
+func (fence Fence) ClosedBy(line string) bool {
+	rest, depth := stripQuotes(strings.TrimSuffix(line, "\r"), fence.Quote)
+	return fence.Char != 0 && depth == fence.Quote && closesFence(rest, fence.Char, fence.Run)
+}
+
 // Result 为一条回复（接上客户端预填充）的结尾形态，新口径，只有类别与结构，不含正文
 type Result struct {
 	// Kind 为 ""（没有正文）、fence、tag、end 或 open
@@ -488,6 +495,12 @@ func Classify(prefill, text string) Result {
 // ClosersOnly 判断 added 去掉闭合 before 的栅栏行（只认第一行，之后同样的一行会另开代码块）、闭合 before 里没闭合标签的 </name>
 // （不分大小写）与空白之后为空：内容本来就写完，只差闭合
 func ClosersOnly(added string, before Result) bool {
+	return StripClosers(added, before) == ""
+}
+
+// StripClosers 返回 added 去掉闭合 before 的栅栏行与 </name>（规则同 ClosersOnly）之后、再去掉首尾空白剩下的部分：闭合以外的内容
+// （结尾核对按它的字节数记 tail_short）
+func StripClosers(added string, before Result) string {
 	fence := before.Fence.Char != 0
 	var rest strings.Builder
 	for line := range strings.SplitSeq(added, "\n") {
@@ -512,7 +525,7 @@ func ClosersOnly(added string, before Result) bool {
 		}
 		return tag
 	})
-	return strings.TrimSpace(remaining) == ""
+	return strings.TrimSpace(remaining)
 }
 
 // ClosedAfter 返回 prefill+base 结束时没闭合的结构里，有几个在接着写入 added 的过程中被收住：栅栏被闭合（或随引用块结束）、标签被结束标签

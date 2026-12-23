@@ -3264,9 +3264,9 @@ type trackedService struct {
 	// 模型在客户端没有给出输出上限时的输出总上限（LONG_OUTPUT_MAX_TOKENS，可热更新），见 long_output.go
 	longOutputEnabled   atomic.Bool
 	longOutputMaxTokens atomic.Int64
-	// antiTruncation 为抗截断的 6 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
-	// ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、FULL_OUTPUT_WRAP，可热更新），每个请求开始时取一份（见 long_output.go 的
-	// prepareAntiTruncation）；没有应用过配置时为 nil，按默认值
+	// antiTruncation 为抗截断的 7 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
+	// ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、ANTI_TRUNCATION_TAIL_CHECK、FULL_OUTPUT_WRAP，可热更新），每个请求开始时取一份
+	// （见 long_output.go 的 prepareAntiTruncation）；没有应用过配置时为 nil，按默认值
 	antiTruncation atomic.Pointer[antiTruncationSettings]
 	// autoBuiltinTools 为自动打开内置工具的方式（AUTO_BUILTIN_TOOLS：off、fallback、early，可热更新），每个请求开始时取一份（见 auto_tools.go 的
 	// prepareAutoTools）；没有应用过配置时为 nil，按 off（与 antiTruncation 不同，docs/auto-tools.md 2.2）

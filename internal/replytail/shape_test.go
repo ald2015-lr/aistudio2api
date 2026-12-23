@@ -376,6 +376,28 @@ func TestReplyTailClosersOnly(t *testing.T) {
 	}
 }
 
+// TestReplyTailStripClosers 返回闭合以外的内容（去掉闭合 before 的栅栏行与 </name>、再去掉首尾空白），规则与 ClosersOnly 相同：只剩闭合时为空
+func TestReplyTailStripClosers(t *testing.T) {
+	fence := Classify("", "示例：\n```go\nfunc main() {}\n")
+	tag := Classify("", "<status>\nHP 10\n")
+	for _, test := range []struct {
+		name, added string
+		before      Result
+		want        string
+	}{
+		{name: "只有闭合", added: "\n```\n", before: fence, want: ""},
+		{name: "内容加闭合", added: "\n// done\n```", before: fence, want: "// done"},
+		{name: "第二个同样的栅栏行另开代码块", added: "```\n```", before: fence, want: "```"},
+		{name: "闭合标签之后另开", added: "</status>\n<note>\n补充", before: tag, want: "<note>\n补充"},
+		{name: "闭合别的标签", added: "</other>", before: tag, want: "</other>"},
+	} {
+		got := StripClosers(test.added, test.before)
+		if got != test.want || ClosersOnly(test.added, test.before) != (test.want == "") {
+			t.Errorf("%s：StripClosers(%q) = %q，期望 %q", test.name, test.added, got, test.want)
+		}
+	}
+}
+
 // TestReplyTailClosedAfter 数 prefill+base 结束时没闭合的结构里有几个在写入 added 的过程中被收住：栅栏被闭合或随引用结束、标签被弹出
 // （闭合外层时内层一起算）、标签头写完；之后另开的结构不抵消；base 最后一行没有换行时打开的标签同样认得出
 func TestReplyTailClosedAfter(t *testing.T) {
@@ -404,6 +426,42 @@ func TestReplyTailClosedAfter(t *testing.T) {
 	} {
 		if got := ClosedAfter(test.prefill, test.base, test.added); got != test.want {
 			t.Errorf("%s：ClosedAfter = %d，期望 %d", test.name, got, test.want)
+		}
+	}
+}
+
+// TestReplyTailFenceClosedBy 闭合判断（结尾核对轮的接缝用）：同种字符、不短于打开的长度、后面只有空白，缩进不限；引用块里的代码块要带同样层数的
+// 引用标记（少了不算，多出的一层算内容）；列表标记不去掉；行尾的 \r 不影响
+func TestReplyTailFenceClosedBy(t *testing.T) {
+	plain := Fence{Char: '`', Run: 3}
+	quoted := Fence{Char: '`', Run: 3, Quote: 1}
+	tilde := Fence{Char: '~', Run: 4}
+	for _, test := range []struct {
+		name  string
+		fence Fence
+		line  string
+		want  bool
+	}{
+		{name: "闭合栅栏", fence: plain, line: "```", want: true},
+		{name: "更长的闭合栅栏", fence: plain, line: "`````", want: true},
+		{name: "缩进 4 格", fence: plain, line: "    ```", want: true},
+		{name: "Tab 缩进、行尾空白与 \\r", fence: plain, line: "\t``` \r", want: true},
+		{name: "后面跟了文字", fence: plain, line: "``` done", want: false},
+		{name: "太短", fence: plain, line: "``", want: false},
+		{name: "换了字符", fence: plain, line: "~~~", want: false},
+		{name: "带列表标记", fence: plain, line: "- ```", want: false},
+		{name: "粘在代码后面", fence: plain, line: "npm i```", want: false},
+		{name: "空行", fence: plain, line: "", want: false},
+		{name: "引用里的闭合栅栏", fence: quoted, line: "> ```", want: true},
+		{name: "引用标记前后有空白", fence: quoted, line: "  >   ```", want: true},
+		{name: "少了引用标记", fence: quoted, line: "```", want: false},
+		{name: "多了一层引用", fence: quoted, line: "> > ```", want: false},
+		{name: "~~~~ 被 ~~~ 关不上", fence: tilde, line: "~~~", want: false},
+		{name: "~~~~ 被 ~~~~~ 关", fence: tilde, line: "~~~~~", want: true},
+		{name: "零值", fence: Fence{}, line: "```", want: false},
+	} {
+		if got := test.fence.ClosedBy(test.line); got != test.want {
+			t.Errorf("%s：%+v.ClosedBy(%q) = %t，期望 %t", test.name, test.fence, test.line, got, test.want)
 		}
 	}
 }

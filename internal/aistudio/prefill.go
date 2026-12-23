@@ -88,6 +88,24 @@ const MarkerCheckPrompt = "Your previous message ended without the completion ma
 	"without repeating, summarizing or restarting anything, without any preamble, and in the same language and formatting; end with " +
 	"[[END]] on its own line when the whole reply is finished."
 
+// TailCheck*Prompt 为结尾核对轮补在最后的用户消息（docs/anti-truncation.md 3.8.7，原文不改）：上一轮以“写完了”结束（结尾有 [[END]]）而代码块
+// 没闭合（TailCheckFencePrompt）、自定义标签没闭合（TailCheckTagPrompt）或停在写到一半的标签头里（TailCheckHeadPrompt）时，点名没闭合的结构，
+// 请模型只补闭合，或者接着写完。%[1]s 等由 shapeCheckPrompt 按没闭合的结构填写（见 tail_check.go），加了结束标记时后面接 endMarkerContinuationSentence。
+// 一律补用户消息（原生预填充名单内的模型也补）。只描述文字状态，不提过滤器、拦截或“检测到”
+const (
+	TailCheckFencePrompt = "Your previous message ended inside a code block that was never closed. If the message is otherwise complete, write only " +
+		"the closing line %[1]s to finish it. Otherwise continue it from the exact point where it stops: output only the text that comes next, " +
+		"without repeating, summarizing or restarting anything, and without any preamble, comment or explanation; keep the same language and " +
+		"formatting, and close the code block with the line %[1]s as soon as its content is complete."
+	TailCheckTagPrompt = "Your previous message ended while %[1]s still open. If the message is otherwise complete, write only %[2]s to finish it. " +
+		"Otherwise continue it from the exact point where it stops: output only the text that comes next, without repeating, summarizing or " +
+		"restarting anything, and without any preamble, comment or explanation; keep the same language and formatting, and write %[2]s as soon as " +
+		"the content inside is complete."
+	TailCheckHeadPrompt = "Your previous message stopped in the middle of a markup tag. Continue it from the exact point where it stops: finish that " +
+		"tag first, then output only the text that comes next, without repeating, summarizing or restarting anything, and without any preamble, " +
+		"comment or explanation; keep the same language and formatting."
+)
+
 // prefillRejectionTTL 为名单内模型被上游拒绝原生续写后，同模型同通道直接补用户消息的时长
 const prefillRejectionTTL = time.Hour
 

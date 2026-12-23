@@ -4,7 +4,9 @@
 # 请求形态（req_flags）、救援结果（recovery）与“反复中断”（interrupts）的统计，以及自动打开内置工具（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 7.3）
 # 的提前打开、兜底打开（即兜底额外发送的次数）、想调没打开与停用的次数；第 1 步之前写入的旧记录（stream、delivered 为 -1）按旧口径统计，
 # 新旧记录混在统计窗口里不会错分。结尾不完整的回复另按模型名前缀（long-、full-、full- 的工具包裹）、救援触发码与有无函数调用交叉统计，
-# 末尾另有带 long-/full- 的请求跨组合计。
+# 结尾核对（tail_fence、tail_tag）按 recovery 分号后的结局标志计数，另数带前缀、正常结束、新口径结尾没闭合却没有核对的请求（不核对的原因只在运行日志里：
+# grep -h "结尾未闭合，不核对" logs/aistudio2api.log.1 logs/aistudio2api.log | sed 's/.*不核对：//' | sort | uniq -c）；
+# 末尾另有带 long-/full- 的请求跨组合计与结尾核对的比率。
 # 只读：账本以只读方式打开（服务运行时按只读读者打开，没有 -wal 时加 immutable=1；有 -wal 而没有 -shm 或只读打开失败时复制到系统临时
 # 目录再读，用后删除，程序目录不动），运行日志只读；不联网、不访问管理接口、不改任何配置或文件。只输出聚合数字，不输出正文、请求 ID、
 # 账号或错误原文；中断记录只取原因码，不取标志里的函数名。
@@ -187,6 +189,12 @@ cut_shape, cut_rescue, cut_open = (collections.defaultdict(collections.Counter) 
 cut_kind, shape_shift = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
 STRUCT = ("fence", "fence_tilde", "tag", "tag_head")      # tail_kind（新口径）的结构类；其余取值为 end 与 open 的 19 个细分
 cut_all, by_prefix = collections.Counter(), collections.defaultdict(collections.Counter)
+# 结尾核对（docs/anti-truncation.md 3.5.5）：触发码与结局标志（每次核对恰好一个内容标志 kept、closed、more、dropped，另可带 failed、unclosed、short、
+# merged）；范围内而没核对按前缀计数
+TAIL_TRIGGERS = ("tail_fence", "tail_tag")
+TAIL_FLAGS = ("kept", "closed", "more", "dropped", "failed", "unclosed", "short", "merged")
+tail_checks = collections.defaultdict(lambda: collections.defaultdict(collections.Counter))
+unchecked = collections.defaultdict(collections.Counter)
 for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
     kind = classify(r)
@@ -219,8 +227,8 @@ for r in rows:
         trial[key]["n"] += 1
         trial[key]["suspect"] += kind.startswith("疑似")
     # 结尾不完整（tail=open/fence/tag）按模型名前缀与救援记录交叉统计。前缀按请求形态标志分桶（账本的模型列不带前缀）：用了工具包裹记 full+wrap，
-    # 否则带 full 记 full、带 long 记 long，都没有记“无前缀”；救援记录按触发码：含 marker 记 marker，否则含 more 记 more，有别的触发码记“其他”，
-    # 没有记“无”。带 long-/full- 的请求另计入末尾的合计（键为 None）
+    # 否则带 full 记 full、带 long 记 long，都没有记“无前缀”；救援记录按触发码：含 marker 记 marker，否则含 more 记 more，否则含结尾核对的
+    # tail_fence、tail_tag 记 tail，有别的触发码记“其他”，没有记“无”。带 long-/full- 的请求另计入末尾的合计（键为 None）
     prefix = "full+wrap" if "wrap" in flags else "full" if "full" in flags else "long" if "long" in flags else "无前缀"
     cut = kind.startswith("疑似:正常结束但结尾不完整")
     if prefix != "无前缀":
@@ -229,7 +237,8 @@ for r in rows:
         by_prefix[prefix]["cut"] += cut
     if cut:
         tail_codes = {t for t in str(r.get("recovery") or "").split(";")[0].partition(":")[2].split(",") if t}
-        rescue = "marker" if "marker" in tail_codes else "more" if "more" in tail_codes else "其他" if tail_codes else "无"
+        rescue = ("marker" if "marker" in tail_codes else "more" if "more" in tail_codes else
+                  "tail" if tail_codes & set(TAIL_TRIGGERS) else "其他" if tail_codes else "无")
         for k in ((key, None) if prefix != "无前缀" else (key,)):
             cut_shape[k][prefix + "/" + r["tail"]] += 1
             cut_rescue[k][r["tail"] + "/" + rescue] += 1
@@ -245,8 +254,25 @@ for r in rows:
         shift = (r.get("tail") or "空") + "→" + (kind_v2 if kind_v2 in STRUCT + ("end",) else "open:" + kind_v2)
         for k in ((key, None) if prefix != "无前缀" else (key,)):
             shape_shift[k][shift] += 1
+    # 结尾核对：recovery 的触发码有 tail_fence 或 tail_tag（每请求最多 1 次）时按分号后的 tail_* 标志计数；没有而新口径结尾（tail_kind）是代码块、
+    # 标签或标签头没闭合（不含信息串不是单个语言名的 ~~~，它按设计不核对）、按完成帧正常结束（分类为“正常”或“疑似:正常结束但结尾不完整”）的带前缀
+    # 请求记“范围内而没核对”（截断、写到上限、失败、被拦截、取消与救援未救回的请求没有表示写完，本来就不核对；没有 tail_kind 列的账本不计）
+    recovery_head, _, recovery_flags = str(r.get("recovery") or "").partition(";")
+    checked = [t for t in recovery_head.partition(":")[2].split(",") if t in TAIL_TRIGGERS]
+    marks = {f[len("tail_"):] for f in recovery_flags.split(",") if f.startswith("tail_")}
+    if checked:
+        for k in ((key, None) if prefix != "无前缀" else (key,)):
+            c = tail_checks[k][checked[0]]
+            c["n"] += 1
+            for flag in TAIL_FLAGS:
+                c[flag] += flag in marks
+            c["more_unclosed"] += {"more", "unclosed"} <= marks
+            c["kept_ok"] += "kept" in marks and "failed" not in marks
+    elif prefix != "无前缀" and (kind == "正常" or cut) and (r.get("tail_kind") or "") in ("fence", "tag", "tag_head"):
+        for k in (key, None):
+            unchecked[k][prefix] += 1
     if r.get("recovery"):
-        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip、rollback、block_switch，不计入统计）
+        outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip、rollback、block_switch，不计入这两行；结尾核对的 tail_* 另见上面）
         codes = [t for t in triggers.split(",") if t]
         if "policy_frame" in codes:                 # 策略提示帧嫌疑按设计不救：单列，不算进 partial（未救回率）
             outcome = "如实(policy_frame)"
@@ -271,9 +297,11 @@ def pct(values, p):
     return values[min(len(values) - 1, int(round((len(values) - 1) * p)))] if values else "-"
 def ranked(counter):
     return "，".join("%s %d" % kv for kv in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
+def rate(part, n):
+    return "%d（%.1f%%）" % (part, part * 100.0 / n)
 def show_cuts(k):
     # 结尾不完整的几行，只在有数据时打印：前缀 × 形态、形态 × 救援记录、tail=open 里有没有函数调用（tool_calls > 0）；有 tail_kind 列时
-    # 另打 tail=open 按新口径的细分与结尾形态 v1→v2 的对照
+    # 另打 tail=open 按新口径的细分与结尾形态 v1→v2 的对照；有结尾核对时打各触发码的结局标志，有范围内而没核对的请求时按前缀打它的个数
     if cut_shape[k]:
         print("  结尾不完整（按前缀/形态）：" + ranked(cut_shape[k]))
         print("  结尾不完整与救援记录：" + ranked(cut_rescue[k]))
@@ -283,6 +311,12 @@ def show_cuts(k):
         print("  其中 tail=open 的细分：" + ranked(cut_kind[k]))
     if shape_shift[k]:
         print("  结尾形态 v1→v2：" + ranked(shape_shift[k]))
+    if tail_checks[k]:
+        print("  结尾核对：" + "，".join(
+            "%s %d（kept %d，closed %d，more %d，dropped %d；failed %d，unclosed %d，short %d，merged %d）"
+            % ((code,) + tuple(tail_checks[k][code][f] for f in ("n",) + TAIL_FLAGS)) for code in TAIL_TRIGGERS if code in tail_checks[k]))
+    if unchecked[k]:
+        print("  范围内而没核对：" + ranked(unchecked[k]))
 total = sum(sum(c.values()) for c in groups.values())
 window = "截至 %s（不含）的 %g 小时" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(UNTIL)), HOURS) if NOW else "最近 %g 小时" % HOURS
 print("统计窗口：%s；文本生成请求 %d 个（不含图片、语音、视频、Omni 模型与过载刹车拒绝）；运行日志里查到结束原因的 %d 个%s"
@@ -330,4 +364,13 @@ if by_prefix:
     show_cuts(None)
     if cut_all:
         print("  结尾不完整（按前缀/形态/救援记录）：" + ranked(cut_all))
+    # 结尾核对的比率（N 为核对次数）：结构修好 =（closed + more − 同时 unclosed 的 more）/N，内容确实没写完 = more/N，模型确认原样完整 = kept 且没有
+    # failed/N，回复不合要求 = dropped/N，核对轮失败 = failed/N
+    checks = tail_checks[None].values()
+    n = sum(c["n"] for c in checks)
+    if n:
+        s = lambda flag: sum(c[flag] for c in checks)
+        print("  结尾核对的比率（%d 次）：结构修好 %s，内容确实没写完 %s，模型确认原样完整 %s，回复不合要求 %s，核对轮失败 %s"
+              % (n, rate(s("closed") + s("more") - s("more_unclosed"), n), rate(s("more"), n), rate(s("kept_ok"), n), rate(s("dropped"), n),
+                 rate(s("failed"), n)))
 PY

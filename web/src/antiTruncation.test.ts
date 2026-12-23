@@ -10,7 +10,10 @@ import {
   antiTruncationRoundsDefault,
   antiTruncationRoundsMax,
   antiTruncationRoundsValid,
+  antiTruncationTailCheckDefault,
+  antiTruncationTailCheckValid,
   interruptedSegments,
+  normalizeAntiTruncationTailCheck,
   parseInterrupts,
   parseRecovery,
   requestTruncationTags,
@@ -20,7 +23,8 @@ import {
 } from './antiTruncation.ts'
 
 // 抗截断在管理页的显示规则（npm test）：设置页“每个请求最多救援轮数”的取值范围（与服务端 ANTI_TRUNCATION_MAX_ROUNDS 一致：0 到 8 的整数）与
-// “内容拦截后最多再换几种写法”的取值范围（与服务端 ANTI_TRUNCATION_BLOCK_RETRIES 一致：0 到 3 的整数）；
+// “内容拦截后最多再换几种写法”的取值范围（与服务端 ANTI_TRUNCATION_BLOCK_RETRIES 一致：0 到 3 的整数）、“写完了但结尾没闭合时核对一轮”的写法
+// （与服务端 ANTI_TRUNCATION_TAIL_CHECK 一致：off，或 fence、tag 中的一个或两个）；
 // 请求卡片“结束原因”旁的标签只按 request.finished 已有的字段显示、旧记录不显示；标签与设置项的文字中英两份都有（读 i18n.ts 原文核对，
 // i18n.ts 引用 vue 与路径别名，不能在 node 里直接导入）
 
@@ -119,8 +123,51 @@ describe('antiTruncationBlockRetriesValid', () => {
   })
 })
 
+describe('normalizeAntiTruncationTailCheck 与 antiTruncationTailCheckValid', () => {
+  test('与服务端同一规则：不分大小写、去空白、去重、顺序不限、空项跳过，规范写法按 fence,tag 的顺序', () => {
+    const cases: [string, string][] = [
+      ['fence,tag', 'fence,tag'],
+      ['TAG , fence', 'fence,tag'],
+      ['fence,fence', 'fence'],
+      [' tag ', 'tag'],
+      ['fence,', 'fence'],
+      ['off', 'off'],
+      ['OFF', 'off'],
+      ['off,off', 'off'],
+    ]
+    for (const [value, want] of cases) {
+      assert.equal(normalizeAntiTruncationTailCheck(value), want, value)
+      assert.equal(antiTruncationTailCheckValid(value), true, value)
+    }
+    assert.equal(antiTruncationTailCheckDefault, 'fence,tag')
+  })
+  test('空值、只有逗号、off 与类别同时出现、不认识的名称（open 的子类在试点之前也不认）不能保存', () => {
+    for (const value of [
+      '',
+      '  ',
+      ',',
+      ' , ',
+      'off,fence',
+      'tag,off',
+      'colon',
+      'fence,colon',
+      'fences',
+      'true',
+    ]) {
+      assert.equal(normalizeAntiTruncationTailCheck(value), null, value)
+      assert.equal(antiTruncationTailCheckValid(value), false, value)
+    }
+    for (const value of [null, 0, false, ['fence']]) {
+      assert.equal(antiTruncationTailCheckValid(value), false, String(value))
+    }
+  })
+  test('旧版服务端不返回时不校验', () => {
+    assert.equal(antiTruncationTailCheckValid(undefined), true)
+  })
+})
+
 describe('antiTruncationFormFields', () => {
-  test('服务端返回的值照搬（关掉的开关、0 轮、error、0 种换写法、打开的拦截换号不能被默认值盖掉）', () => {
+  test('服务端返回的值照搬（关掉的开关、0 轮、error、0 种换写法、打开的拦截换号、关掉的结尾核对不能被默认值盖掉）', () => {
     assert.deepEqual(
       antiTruncationFormFields({
         anti_truncation_enabled: false,
@@ -128,6 +175,7 @@ describe('antiTruncationFormFields', () => {
         anti_truncation_nonstream_failure: 'error',
         anti_truncation_block_retries: 0,
         anti_truncation_block_switch: true,
+        anti_truncation_tail_check: 'off',
         full_output_wrap: false,
       }),
       {
@@ -136,17 +184,23 @@ describe('antiTruncationFormFields', () => {
         anti_truncation_nonstream_failure: 'error',
         anti_truncation_block_retries: 0,
         anti_truncation_block_switch: true,
+        anti_truncation_tail_check: 'off',
         full_output_wrap: false,
       },
     )
+    assert.equal(
+      antiTruncationFormFields({ anti_truncation_tail_check: 'tag' }).anti_truncation_tail_check,
+      'tag',
+    )
   })
-  test('旧版服务端缺字段时按服务端默认值：开启、5 轮、partial、换写法 3 种、拦截不换号、包裹', () => {
+  test('旧版服务端缺字段时按服务端默认值：开启、5 轮、partial、换写法 3 种、拦截不换号、结尾核对 fence,tag、包裹', () => {
     assert.deepEqual(antiTruncationFormFields({}), {
       anti_truncation_enabled: true,
       anti_truncation_max_rounds: 5,
       anti_truncation_nonstream_failure: 'partial',
       anti_truncation_block_retries: 3,
       anti_truncation_block_switch: false,
+      anti_truncation_tail_check: 'fence,tag',
       full_output_wrap: true,
     })
   })
@@ -652,6 +706,28 @@ describe('requestTruncationTags', () => {
       ['中断 1 次：other'],
     )
   })
+  test('结尾核对：触发码 tail_fence、tail_tag 按显示名列进原因，标志不另显示', () => {
+    assert.deepEqual(
+      texts(requestTruncationTags({ rounds: 2, recovery: 'recovered:tail_fence;tail_closed' })),
+      {
+        zh: ['已续写 1 轮（结尾代码块没闭合）'],
+        en: ['Continued 1 round(s) (unclosed code block at the end)'],
+      },
+    )
+    assert.deepEqual(
+      texts(
+        requestTruncationTags({
+          rounds: 3,
+          recovery: 'recovered:marker,tail_tag;tail_more,tail_short,tail_unclosed',
+          tail: 'tag',
+        }),
+      ),
+      {
+        zh: ['已续写 2 轮（核对、结尾标签没闭合）', '标签没闭合'],
+        en: ['Continued 2 round(s) (marker check, unclosed tag at the end)', 'Unclosed tag'],
+      },
+    )
+  })
   test('结尾形态：句中断开、代码块没闭合、标签没闭合；正常结尾不显示', () => {
     assert.deepEqual(texts(requestTruncationTags({ tail: 'open' })), {
       zh: ['句中断开'],
@@ -722,10 +798,13 @@ describe('中英两份文字', () => {
       'settings.antiTruncationMaxRoundsHelp',
       'settings.antiTruncationNonstreamFailure',
       'settings.antiTruncationNonstreamFailureHelp',
+      'settings.antiTruncationTailCheck',
+      'settings.antiTruncationTailCheckHelp',
       'settings.fullOutputWrap',
       'settings.fullOutputWrapHelp',
       'settings.invalidAntiTruncationBlockRetries',
       'settings.invalidAntiTruncationMaxRounds',
+      'settings.invalidAntiTruncationTailCheck',
     ])
     for (const key of settingsKeys) {
       const zhText = dictionaries.zh.get(key)
@@ -816,6 +895,19 @@ describe('中英两份文字', () => {
       help('settings.antiTruncationBlockSwitchHelp', 'en'),
       /does not raise the rescue rate/,
     )
+    assert.match(help('settings.antiTruncationTailCheckHelp', 'zh'), /^默认 fence,tag/)
+    assert.match(help('settings.antiTruncationTailCheckHelp', 'en'), /^Default fence,tag/)
+    assert.match(
+      help('settings.antiTruncationTailCheckHelp', 'zh'),
+      /每个请求最多 1 次，占一个救援轮数/,
+    )
+    assert.match(help('settings.antiTruncationTailCheckHelp', 'zh'), /不会因此变成“没写完”/)
+    assert.match(help('settings.antiTruncationTailCheckHelp', 'zh'), /<details> 等 HTML 标签不算/)
+    assert.match(
+      help('settings.antiTruncationTailCheckHelp', 'en'),
+      /At most once per request, using one rescue round/,
+    )
+    assert.match(help('settings.antiTruncationMaxRoundsHelp', 'zh'), /结尾核对/)
     assert.match(help('logs.truncSwitchesHelp', 'zh'), /ANTI_TRUNCATION_BLOCK_SWITCH/)
     assert.match(help('logs.truncSwitchesHelp', 'en'), /ANTI_TRUNCATION_BLOCK_SWITCH/)
     assert.match(
@@ -835,6 +927,7 @@ describe('中英两份文字', () => {
       ['settings.antiTruncationNonstreamFailureHelp', 'ANTI_TRUNCATION_NONSTREAM_FAILURE'],
       ['settings.antiTruncationBlockRetriesHelp', 'ANTI_TRUNCATION_BLOCK_RETRIES'],
       ['settings.antiTruncationBlockSwitchHelp', 'ANTI_TRUNCATION_BLOCK_SWITCH'],
+      ['settings.antiTruncationTailCheckHelp', 'ANTI_TRUNCATION_TAIL_CHECK'],
       ['settings.fullOutputWrapHelp', 'FULL_OUTPUT_WRAP'],
     ]
     for (const [key, name] of configKeys) {
@@ -845,8 +938,8 @@ describe('中英两份文字', () => {
 })
 
 describe('设置页与请求卡片的接线', () => {
-  // 读 SettingsPanel.vue、RequestLogCard.vue 原文核对（.vue 不能在 node 里直接导入）：6 项读入表单（旧版服务端缺字段时按默认值）、
-  // 放进可保存的字段、保存前校验轮数；请求卡片按 requestTruncationTags 渲染标签
+  // 读 SettingsPanel.vue、RequestLogCard.vue 原文核对（.vue 不能在 node 里直接导入）：7 项读入表单（旧版服务端缺字段时按默认值）、
+  // 放进可保存的字段、保存前校验轮数、换写法种数与结尾核对的写法；请求卡片按 requestTruncationTags 渲染标签
   const panel = readFileSync(new URL('./components/SettingsPanel.vue', import.meta.url), 'utf8')
   const card = readFileSync(new URL('./components/RequestLogCard.vue', import.meta.url), 'utf8')
   const keys = [
@@ -855,10 +948,11 @@ describe('设置页与请求卡片的接线', () => {
     'anti_truncation_nonstream_failure',
     'anti_truncation_block_retries',
     'anti_truncation_block_switch',
+    'anti_truncation_tail_check',
     'full_output_wrap',
   ]
 
-  test('6 项都在可保存的字段里，且都有输入框', () => {
+  test('7 项都在可保存的字段里，且都有输入框', () => {
     const declaration = 'const EDITABLE_KEYS: readonly EditableKey[] = ['
     const start = panel.indexOf(declaration)
     const end = panel.indexOf(']', start + declaration.length)
@@ -872,6 +966,7 @@ describe('设置页与请求卡片的接线', () => {
     assert.match(panel, /v-model="antiTruncationFailure"/)
     assert.match(panel, /v-model\.number="form\.anti_truncation_block_retries"/)
     assert.match(panel, /v-model="form\.anti_truncation_block_switch"/)
+    assert.match(panel, /v-model\.trim="form\.anti_truncation_tail_check"/)
     assert.match(panel, /v-model="form\.full_output_wrap"/)
   })
   test('读入服务配置时经 antiTruncationFormFields 写进表单，默认值也取自它', () => {
@@ -881,13 +976,14 @@ describe('设置页与请求卡片的接线', () => {
     assert.ok(watch.includes('Object.assign(form, antiTruncationFormFields(config))'))
     assert.ok(panel.includes('...antiTruncationFormFields({}),'))
   })
-  test('保存前校验救援轮数与换写法种数的范围', () => {
+  test('保存前校验救援轮数与换写法种数的范围、结尾核对的写法', () => {
     assert.ok(panel.includes('antiTruncationRoundsValid(value.anti_truncation_max_rounds)'))
     assert.ok(panel.includes(':max="antiTruncationRoundsMax"'))
     assert.ok(
       panel.includes('antiTruncationBlockRetriesValid(value.anti_truncation_block_retries)'),
     )
     assert.ok(panel.includes(':max="antiTruncationBlockRetriesMax"'))
+    assert.ok(panel.includes('antiTruncationTailCheckValid(value.anti_truncation_tail_check)'))
   })
   test('请求卡片按 requestTruncationTags 渲染标签', () => {
     assert.ok(card.includes('requestTruncationTags(request.value)'))

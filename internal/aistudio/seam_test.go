@@ -3,10 +3,13 @@ package aistudio
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/replytail"
 )
 
 // 接缝处理（seam.go，docs/anti-truncation.md 3.9）的测试：每个情形都把新一轮开头在每一个字节位置切成两块，结果都应相同
@@ -254,6 +257,128 @@ func TestSeamFenceBreak(t *testing.T) {
 	}
 }
 
+// TestSeamShapeFence 结尾核对轮的接缝（useShapeFence、tagHead、gated，docs/anti-truncation.md 3.5.5）：代码块按发出时的新口径（replytail）判断：
+// 列表里、引用里与缩进 4 格以上的栅栏 openFence 认不出，核对轮第一行是闭合它的栅栏（引用里的要带同样层数的 ">"）而上文停在行中时照样补换行
+// （规则 6），上文最后一行接上它已经凑成闭合栅栏时（只有缩进、写到一半的栅栏）不补；按新口径在代码块里时规则 5 不补空格。停在写到一半的标签头里时
+// 规则 5 不补空格，规则 3（重写整个词）照常。结尾核对轮（P2）的窗口见 TestSeamGatedWindow
+func TestSeamShapeFence(t *testing.T) {
+	for _, test := range []struct {
+		name, tail, next, want, rule string
+		tagHead                      bool
+	}{
+		{name: "列表里的栅栏", tail: "步骤：\n- ```bash\nnpm i", next: "```\n[[END]]", want: "\n```\n[[END]]", rule: seamRuleFenceBreak},
+		{name: "引用里的栅栏", tail: "引用：\n> ```python\n> x = 1", next: "> ```", want: "\n> ```", rule: seamRuleFenceBreak},
+		{name: "缩进 4 格的栅栏", tail: "1. 安装\n\n    ```bash\n    npm i", next: "```", want: "\n```", rule: seamRuleFenceBreak},
+		{name: "缩进 3 格的栅栏", tail: "1. 安装\n\n   ```bash\n   npm i", next: "   ```", want: "\n   ```", rule: seamRuleFenceBreak},
+		{name: "引用里少了引用标记", tail: "引用：\n> ```python\n> x = 1", next: "```", want: "```"},
+		{name: "上文最后一行只有缩进", tail: "- ```bash\n  npm i\n  ", next: "```", want: "```"},
+		{name: "上文最后一行是写到一半的栅栏", tail: "- ```bash\n  npm i\n  ``", next: "```", want: "```"},
+		{name: "写到一半的栅栏、新一轮补上后半", tail: "- ```bash\n  npm i\n  ``", next: "`", want: "`"},
+		{name: "引用里的空行", tail: "> ```python\n> x = 1\n> ", next: "> ```", want: "\n> ```", rule: seamRuleFenceBreak},
+		{name: "上文以换行结尾", tail: "- ```bash\nnpm i\n", next: "```", want: "```"},
+		{name: "按新口径在代码块里不补空格", tail: "- ```bash\nnpm install", next: "abc", want: "abc"},
+		{name: "标签头里不补空格", tail: "正文。\n<span style=\"col", next: "or:red\">完</span>", want: "or:red\">完</span>", tagHead: true},
+		{name: "标签头里重写整个词", tail: "正文。\n<span style=\"col", next: "color:red\">完</span>", want: "or:red\">完</span>", rule: seamRuleWord,
+			tagHead: true},
+		{name: "标签外照常补空格", tail: "<status>\nHP 10 and more", next: "text</status>", want: " text</status>", rule: seamRuleSpace},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			before := replytail.Classify("", test.tail)
+			for cut := 0; cut < len(test.next); cut++ {
+				seam := newSeamGuard(test.tail, openFence(test.tail), true, strings.Contains(test.next, endMarkerText))
+				if before.Kind == "fence" {
+					seam.useShapeFence(before.Fence)
+				}
+				seam.tagHead = test.tagHead
+				chunks := []string{test.next}
+				if cut > 0 {
+					chunks = []string{test.next[:cut], test.next[cut:]}
+				}
+				for _, chunk := range chunks {
+					seam.hold(Event{Kind: EventText, Text: chunk})
+				}
+				event, _ := seam.release()
+				if event.Text != test.want || seam.rule != test.rule || seam.rewrite {
+					t.Fatalf("切在 %d：放行 %q（规则 %q），期望 %q（规则 %q）", cut, event.Text, seam.rule, test.want, test.rule)
+				}
+			}
+		})
+	}
+}
+
+// TestSeamGatedWindow 结尾核对轮（P2，gated）的窗口按规则实际去掉的部分算（gatedFull）：扣住的正文去掉开头空白之后长过 tail、规则 1–4 的结论不再变时
+// 试算一遍，去掉的部分之外仍有 seamWindow 字节才放行，门槛为 max(tail 长度, seamWindow + 实际去掉的字节)。没有重叠时凑够 seamWindow（tail 为整整
+// 1024 字节时再多 1 字节）就放行，与其他轮次相同；重写了上文一段时要在 seamWindow 之外再多凑重写的那么长；结尾独占一行的标记不算；从头重写也算凑满
+// （放行时照样丢弃这一轮）。试算不改接缝的状态：放行时的结果与一次扣完相同
+func TestSeamGatedWindow(t *testing.T) {
+	var line strings.Builder
+	for index := 0; line.Len() < 3*seamWindow; index++ {
+		fmt.Fprintf(&line, "    value_%04d = compute(%d)\n", index, index)
+	}
+	long := "示例：\n```python\n" + line.String()
+	short := long[:600]
+	fresh := strings.Repeat("y", 3*seamWindow)
+	for _, test := range []struct {
+		name, tail, next string
+		marker           bool
+		// at 为凑到多少字节时放行（之前的每个字节都不放行）
+		at      int
+		rewrite bool
+	}{
+		{name: "短 tail 不重叠", tail: short, next: "  " + fresh, at: seamWindow},
+		{name: "长 tail 不重叠", tail: long, next: fresh, at: seamWindow + 1},
+		{name: "长 tail 不重叠、开头有空白", tail: long, next: "\n" + fresh, at: seamWindow + 2},
+		{name: "重写上文 1000 字节", tail: long, next: long[len(long)-1000:] + fresh, at: 1000 + seamWindow},
+		{name: "重写整个 tail", tail: long, next: long[len(long)-seamWindow:] + fresh, at: 2 * seamWindow},
+		{name: "短 tail 重写 300 字节", tail: short, next: short[300:] + fresh, at: 300 + seamWindow},
+		{name: "结尾的标记不算", tail: short, next: fresh[:seamWindow-4] + "\n" + endMarkerText, marker: true, at: -1},
+		{name: "从头重写", tail: short, next: short[:200] + fresh, at: len(short) + 1, rewrite: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			// 逐字节扣住；结尾的标记整段到达
+			body, trailer := test.next, ""
+			if test.marker {
+				body, trailer = splitEndMarker(test.next)
+			}
+			pieces := strings.Split(body, "")
+			if trailer != "" {
+				pieces = append(pieces, trailer)
+			}
+			at, held := -1, 0
+			seam := newSeamGuard(test.tail, "", true, test.marker)
+			seam.gated = true
+			for _, piece := range pieces {
+				held += len(piece)
+				if seam.hold(Event{Kind: EventText, Text: piece}) {
+					at = held
+					break
+				}
+			}
+			if at != test.at {
+				t.Fatalf("凑到 %d 字节放行，期望 %d", at, test.at)
+			}
+			if seam.trimmed != 0 || seam.added != 0 || seam.rule != "" || seam.rewrite || seam.preamble {
+				t.Fatalf("试算不应改接缝的状态：%+v", seam)
+			}
+			once := newSeamGuard(test.tail, "", true, test.marker)
+			once.hold(Event{Kind: EventText, Text: test.next[:held]})
+			want, wantOK := once.release()
+			got, ok := seam.release()
+			if got.Text != want.Text || ok != wantOK || seam.rewrite != test.rewrite || seam.trimmed != once.trimmed {
+				t.Fatalf("放行 %q（%v，重写 %v），期望 %q（%v，重写 %v）", got.Text, ok, seam.rewrite, want.Text, wantOK, test.rewrite)
+			}
+			if at > 0 && !test.rewrite && held-seam.trimmed < seamWindow {
+				t.Fatalf("放行时去掉 %d 字节之后只剩 %d 字节", seam.trimmed, held-seam.trimmed)
+			}
+		})
+	}
+	// 其他轮次凑够 seamWindow 就放行（不试算）
+	plain := newSeamGuard(long, "", true, false)
+	if plain.hold(Event{Kind: EventText, Text: long[len(long)-seamWindow+1:]}) || !plain.hold(Event{Kind: EventText, Text: "y"}) {
+		t.Fatal("其他轮次凑够 seamWindow 就放行")
+	}
+}
+
 // TestSeamFenceBreakRound 端到端（Playground、Build 流式与单次调用）：第 1 轮停在没闭合的代码块里的一行中间断流，续写轮第一行就是闭合栅栏并写标记：
 // 接缝补一个换行，代码块闭合，标记照删；接缝日志写“规则=栅栏换行 | 补上=1 字节”，recovery 不加标志
 func TestSeamFenceBreakRound(t *testing.T) {
@@ -292,6 +417,8 @@ func TestSeamSpacePrefillFence(t *testing.T) {
 			request := rescueRequest(model.ID)
 			if test.prefill != "" {
 				request.Contents = append(request.Contents, Content{Role: RoleAssistant, Parts: []Part{{Text: test.prefill}}})
+				// 预填充打开的代码块到结尾仍没闭合：默认会接着发一轮结尾核对（docs/anti-truncation.md 3.5.5，见 tail_check_test.go）。这里只看补空格，关掉它
+				request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, TailCheckOff: true}
 			}
 			infos := &infoRecorder{}
 			events, calls, progress := rescueRunRequest(t, longClient(t, upstream, model, defaults), upstream, infos.context(context.Background()), request)

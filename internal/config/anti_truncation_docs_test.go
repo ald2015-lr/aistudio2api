@@ -22,7 +22,7 @@ func repoFile(t *testing.T, path string) string {
 	return string(data)
 }
 
-// antiTruncationDocKeys 为文档里要写明默认值的配置键：抗截断的 6 项与第 8 步改了说明的 LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS
+// antiTruncationDocKeys 为文档里要写明默认值的配置键：抗截断的 7 项与第 8 步改了说明的 LONG_OUTPUT_ENABLED、LONG_OUTPUT_MAX_TOKENS
 var antiTruncationDocKeys = []string{
 	"LONG_OUTPUT_ENABLED",
 	"LONG_OUTPUT_MAX_TOKENS",
@@ -31,10 +31,11 @@ var antiTruncationDocKeys = []string{
 	"ANTI_TRUNCATION_NONSTREAM_FAILURE",
 	"ANTI_TRUNCATION_BLOCK_RETRIES",
 	"ANTI_TRUNCATION_BLOCK_SWITCH",
+	"ANTI_TRUNCATION_TAIL_CHECK",
 	"FULL_OUTPUT_WRAP",
 }
 
-// TestAntiTruncationDocsDefaults 核对 .env.example 与两份 README 的配置表里 6 个抗截断配置与两个自动续写配置的键名与默认值：.env.example
+// TestAntiTruncationDocsDefaults 核对 .env.example 与两份 README 的配置表里 7 个抗截断配置与两个自动续写配置的键名与默认值：.env.example
 // 有一行 KEY=默认值（与 Default() 保存进 .env 的写法相同，键的先后与 configKeys 相同），README 的配置表有一行 | `KEY` | `默认值` |
 func TestAntiTruncationDocsDefaults(t *testing.T) {
 	values := Default().saveValues(nil)
@@ -66,11 +67,11 @@ func TestAntiTruncationDocsDefaults(t *testing.T) {
 			}
 		}
 	}
-	// 默认值本身（方案 3.2.3）：开启、5 轮、partial、换写法 3 种、拦截不换号、包裹
+	// 默认值本身（方案 3.2.3）：开启、5 轮、partial、换写法 3 种、拦截不换号、结尾核对 fence,tag、包裹
 	want := map[string]string{
 		"ANTI_TRUNCATION_ENABLED": "true", "ANTI_TRUNCATION_MAX_ROUNDS": "5", "ANTI_TRUNCATION_NONSTREAM_FAILURE": "partial",
-		"ANTI_TRUNCATION_BLOCK_RETRIES": "3", "ANTI_TRUNCATION_BLOCK_SWITCH": "false", "FULL_OUTPUT_WRAP": "true", "LONG_OUTPUT_ENABLED": "true",
-		"LONG_OUTPUT_MAX_TOKENS": "262144",
+		"ANTI_TRUNCATION_BLOCK_RETRIES": "3", "ANTI_TRUNCATION_BLOCK_SWITCH": "false", "ANTI_TRUNCATION_TAIL_CHECK": "fence,tag",
+		"FULL_OUTPUT_WRAP": "true", "LONG_OUTPUT_ENABLED": "true", "LONG_OUTPUT_MAX_TOKENS": "262144",
 	}
 	for key, value := range want {
 		if values[key] != value {
@@ -95,6 +96,15 @@ func TestAntiTruncationDocsDefaults(t *testing.T) {
 		for _, mode := range []string{AntiTruncationFailurePartial, AntiTruncationFailureError} {
 			if !regexp.MustCompile(`(^|[^A-Za-z_])` + mode + `([^A-Za-z_]|$)`).MatchString(text) {
 				t.Errorf("%s 没有写明 ANTI_TRUNCATION_NONSTREAM_FAILURE 的取值 %s", name, mode)
+			}
+		}
+		// 结尾核对的取值（3.5.5）：三处都写明 off 与 fence、tag 两个类别
+		for _, mode := range []string{"`" + AntiTruncationTailCheckOff + "`", "`" + AntiTruncationTailCheckFence + "`", "`" + AntiTruncationTailCheckTag + "`"} {
+			if name == ".env.example" {
+				mode = strings.Trim(mode, "`")
+			}
+			if !strings.Contains(text, mode) {
+				t.Errorf("%s 没有写明 ANTI_TRUNCATION_TAIL_CHECK 的取值 %s", name, mode)
 			}
 		}
 	}
@@ -128,6 +138,22 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{" | FULL_OUTPUT_WRAP=", "app/long_output.go"},
 	{" | ANTI_TRUNCATION_BLOCK_RETRIES=", "app/long_output.go"},
 	{" | ANTI_TRUNCATION_BLOCK_SWITCH=", "app/long_output.go"},
+	{" | ANTI_TRUNCATION_TAIL_CHECK=", "app/long_output.go"},
+	// 结尾核对（3.5.5，LT1–LT4、LT6）：方式、不核对的原因、收口检查丢弃、不续写的原因、触发的中文原因、收口检查的接缝规则
+	{"结尾核对", "aistudio/rescue.go"},
+	{"抗截断 | 结尾未闭合，不核对：", "aistudio/tail_check.go"},
+	{"标签没有成对写法", "aistudio/tail_check.go"},
+	{"裸 ~~~ 栅栏", "aistudio/tail_check.go"},
+	{"闭合写法无法点名", "aistudio/tail_check.go"},
+	{"抗截断 | 结尾核对轮的回复没有收住结构，已丢弃（", "aistudio/tail_check.go"},
+	{"结尾核对后仍没闭合", "aistudio/tail_check.go"},
+	{"结尾核对轮的回复没有收住结构，已丢弃，按核对前的 stop 结束", "aistudio/tail_check.go"},
+	{"结尾核对轮从头重写，已丢弃，按核对前的 stop 结束", "aistudio/tail_check.go"},
+	{"，按核对前的 stop 结束", "aistudio/tail_check.go"},
+	{"结尾代码块没闭合", "aistudio/tail_check.go"},
+	{"结尾标签没闭合", "aistudio/tail_check.go"},
+	{"结尾停在标签中间", "aistudio/tail_check.go"},
+	{"去掉前言", "aistudio/tail_check.go"},
 	// 上游内容拦截救援阶梯（3.14.6，L1、L3）
 	{"抗截断 | 上游拦截后换写法续写 | 第 ", "aistudio/continuation.go"},
 	{" 轮 | 写法=", "aistudio/continuation.go"},
@@ -359,6 +385,9 @@ func TestAntiTruncationResultLinesDocumented(t *testing.T) {
 	for _, graceful := range []string{
 		"`结构化输出`", "`官网续写中途断开，之前的轮次已交出函数调用或媒体输出，不改用模拟续写`", "`完成帧 stop 之后流尾报错，不在同一账号上续写`",
 		"`包裹轮写到单轮上限、被切断的那段连续整段丢失，不再延长`", "`核对后仍缺标记`", "`包裹核对后仍未表态`",
+		// 结尾核对（docs/anti-truncation.md 3.5.5）的不续写原因：照上游结束时改写的停止原因与失败退回，都经 noteStop 写进这一行
+		"`结尾核对后仍没闭合`", "`结尾核对轮的回复没有收住结构，已丢弃，按核对前的 stop 结束`", "`结尾核对轮从头重写，已丢弃，按核对前的 stop 结束`",
+		"`结尾核对轮<原因>，按核对前的 stop 结束`",
 	} {
 		if !strings.Contains(row, graceful) {
 			t.Errorf("“不续写”一行应列 %s", graceful)

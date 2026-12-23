@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/replytail"
 )
 
 // 抗截断的判定（docs/anti-truncation.md 3.4 判定表与护栏；续写循环见 continuation.go 的 decodeRounds）
@@ -27,7 +29,9 @@ import (
 // 带函数声明与 Google 内置工具（联网搜索、URL Context、代码执行、-online）的请求同样续写：本轮有客户端函数调用或媒体输出照旧停（第 18 行），
 // 代码执行与搜索来源不再停止续写（方案 3.10）。模型已经表现出想调工具之后，重新生成与救援轮在系统指令末尾加工具说明（tool_unavailable_hint.go）；
 // 同样的原因反复出现就停（同因护栏，same_cause.go）。加了结束标记的请求（end_marker.go）以 stop 结束却缺标记时发一轮标记核对（第 2 行，
-// 每请求 1 次）。full- 请求的判定与 long- 相同，交付由 Generate 扣住、一次放出（full_output.go）；用了工具包裹的 full- 另按判定增量 W1–W11
+// 每请求 1 次）。模型已表示写完（标记在结尾，或包裹 more=false）而结尾的代码块或自定义标签没闭合时，在护栏之后另发一轮结尾核对（第 1a 行，
+// 每请求 1 次，不经 guard、发不出就照 stop，见 tail_check.go）；缺标记、包裹 W7 而结构没闭合时标记核对、包裹核对改发结尾核对（合并成一轮）。
+// full- 请求的判定与 long- 相同，交付由 Generate 扣住、一次放出（full_output.go）；用了工具包裹的 full- 另按判定增量 W1–W11
 // （wrap.go 的 judgeWrap）判定。long-、full- 已得到可见正文后的 429（额度类）、401 与由 429 写入的额度类冷却换号接着写（第 7 步，判定表第 14a 行，见
 // resume.go 的 switchVerdict）：full- 在扣住阶段回到换号循环，long- 已交出后由生成服务另开续写运行
 
@@ -69,6 +73,8 @@ const (
 	ContinuationRescueAbnormal = "异常结束续写"
 	ContinuationRescueThought  = "思考耗尽重发"
 	ContinuationRescueMarker   = "标记核对"
+	// ContinuationRescueShape 为结尾核对（docs/anti-truncation.md 3.5.5）：结尾的代码块或自定义标签没闭合时请模型补上闭合或接着写
+	ContinuationRescueShape = "结尾核对"
 )
 
 // ContinuationPrefillPlain 为救援轮不带模型轮、不加提示的重发（只交出了思考、还没有正文时，docs/anti-truncation.md 3.4 表前）
@@ -206,6 +212,7 @@ const (
 	rescueMarker                          // 标记核对轮（第 2 行，每请求 1 次，与包裹核对共用）
 	rescueWrapMore                        // 包裹的 stop 而 more=true：直接续写（3.6.5 的 W5，不占核对次数）
 	rescueWrapCheck                       // 包裹核对轮（3.6.5 的 W6 绕过、W7 未表态，与标记核对共用每请求 1 次）
+	rescueShape                           // 结尾核对轮（第 1a 行与第 2 行、W7 的合并，3.5.5，每请求 1 次，同时算一次核对）
 )
 
 // mode 返回救援轮写进日志的方式
@@ -221,6 +228,8 @@ func (kind rescueKind) mode() string {
 		return ContinuationWrapContinue
 	case rescueWrapCheck:
 		return ContinuationWrapCheck
+	case rescueShape:
+		return ContinuationRescueShape
 	default:
 		return ContinuationRescueAbnormal
 	}
@@ -256,6 +265,13 @@ type roundOutcome struct {
 	marker, markerAtEnd, checkRound bool
 	// received 为这一轮收到过用量与结束之外的事件（救援换号时没有任何输出的这一轮换号后原样重发，见 switchVerdict）
 	received bool
+	// shape 为这一轮结束时本条回复（接上客户端预填充）的结尾形态（新口径，replytail.Classify；只在结尾核对开着、本轮以完成帧 stop 结束或这一轮是
+	// 结尾核对轮时算）；shapeCand 为按触发口径要核对的结构（没有时为 nil），shapeSkip 为结构没闭合、却被触发口径的附加规则拦下的原因（写 LT2）；
+	// shapeRound 为这一轮是结尾核对轮（docs/anti-truncation.md 3.5.5，见 tail_check.go）
+	shape      replytail.Result
+	shapeCand  *shapeCheck
+	shapeSkip  string
+	shapeRound bool
 }
 
 // roundVerdict 为一轮的判定结果
@@ -309,6 +325,8 @@ type roundVerdict struct {
 	rung        int
 	blockReason string
 	blockSwitch bool
+	// shape 为结尾核对轮要点名的结构（kind 为 rescueShape 时不为 nil，docs/anti-truncation.md 3.5.5）
+	shape *shapeCheck
 }
 
 // rescueRun 为一次 Generate 里抗截断的计数与记录（救援轮数、触发码；每请求 1 次的各类续写与同一类断流记在请求的同因护栏上）。
@@ -350,13 +368,22 @@ type rescueRun struct {
 	// blockMaxSwitches 次，同时计入 switches；随续写状态交出、接着算）
 	blockSwitchOn bool
 	blockSwitches int
+	// shapeClasses 为结尾核对开着的类别（ANTI_TRUNCATION_TAIL_CHECK，0 为关闭，docs/anti-truncation.md 3.5.5）；shapeSent 为本请求发过结尾核对
+	// （随续写状态交出、接着算：请求结束时据此记 tail_unclosed）；shapeBase 为发结尾核对时已写正文的字节数（核对轮新正文按它算），shapeBefore
+	// 为那时的结尾形态（收口检查与内容标志按它判断）；tagNames、tagScanned 为成对证据的缓存（见 tagEvidence）
+	shapeClasses replytail.Classes
+	shapeSent    bool
+	shapeBase    int
+	shapeBefore  replytail.Result
+	tagNames     map[string]bool
+	tagScanned   bool
 }
 
 // newRescueRun 按请求的抗截断参数建立这一次 Generate 的计数
 func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun {
 	run := &rescueRun{
 		maxRounds: AntiTruncationDefaultRounds, held: request.FullOutput, switchAllowed: resumeSwitchAllowed(request), ownOutput: true,
-		ladderOn: true, blockRetries: AntiTruncationDefaultBlockRetries,
+		ladderOn: true, blockRetries: AntiTruncationDefaultBlockRetries, shapeClasses: replytail.DefaultClasses,
 	}
 	if options := request.AntiTruncation; options != nil {
 		run.maxRounds = min(max(options.MaxRounds, 0), 8)
@@ -369,6 +396,13 @@ func newRescueRun(request GenerateRequest, rounds *longOutputRounds) *rescueRun 
 			run.blockRetries = options.BlockRetries
 		}
 		run.blockSwitchOn = options.BlockSwitch
+		// 结尾核对（3.5.5）：off 时为 0；类别零值按默认 fence,tag
+		switch {
+		case options.TailCheckOff:
+			run.shapeClasses = 0
+		case options.TailChecks != 0:
+			run.shapeClasses = options.TailChecks & replytail.DefaultClasses
+		}
 	}
 	if rounds != nil {
 		run.same = rounds.same
@@ -814,9 +848,10 @@ func (run *rescueRun) markerVerdict(plan *longOutputPlan, outcome roundOutcome) 
 		// 安全边界：MALFORMED_RESPONSE 交出后每请求最多续写 1 轮（交出前已因它重新生成过的同样算出现过），之后不再为缺标记多发一轮
 		return roundVerdict{action: actionEnd, stop: markerAfterMalformedStop}
 	}
-	return run.rescueVerdict(plan, roundVerdict{
-		action: actionRescue, kind: rescueMarker, trigger: "marker", label: "缺结束标记", reason: ProviderReasonInterrupted,
-	})
+	// 结尾的代码块或自定义标签没闭合、本请求还没发过结尾核对时，这一轮换成结尾核对（P1 合并，docs/anti-truncation.md 3.5.5：结构提示加标记句，
+	// 一轮顶两轮，标志 tail_merged），失败语义与标记核对相同（照常经 guard）
+	verdict := roundVerdict{action: actionRescue, kind: rescueMarker, trigger: "marker", label: "缺结束标记", reason: ProviderReasonInterrupted}
+	return run.rescueVerdict(plan, run.mergeShape(verdict, outcome.shapeCand))
 }
 
 // thoughtVerdict 为只交出了思考、没有正文就结束（判定表第 3 行）：思考耗尽重发，每请求 1 次。救不回时的真实原因：other、unspecified 为原结束原因，
@@ -864,7 +899,7 @@ func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) 
 func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome roundOutcome, remaining int64) roundVerdict {
 	if outcome.checkRound && outcome.markerAtEnd && !outcome.progress && !outcome.tools {
 		// 无进展的例外：标记核对轮只回了标记（去掉后没有正文）是核对通过，按 stop 结束，不算无进展，也不再发下一轮（docs/anti-truncation.md 3.4、3.5.3）
-		return roundVerdict{action: actionEnd, stop: "标记核对通过", checkPassed: true}
+		return roundVerdict{action: actionEnd, stop: markerCheckPassedStop, checkPassed: true}
 	}
 	if stop := run.budgetStop(); stop != "" {
 		return stopVerdict(verdict, stop)
@@ -895,6 +930,9 @@ func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome r
 	}
 	return verdict
 }
+
+// markerCheckPassedStop 为核对轮只回了标记、之后断流或异常结束时按核对通过结束的原因（见 guard）
+const markerCheckPassedStop = "标记核对通过"
 
 // stopVerdict 把救援的判定改为体面结束，stop 为写进日志的原因
 func stopVerdict(verdict roundVerdict, stop string) roundVerdict {
@@ -985,6 +1023,11 @@ func (run *rescueRun) take(verdict roundVerdict) {
 		}
 	case rescueMarker, rescueWrapCheck:
 		run.same.take(sameCauseCheck)
+	case rescueShape:
+		// 结尾核对每请求 1 次，同时算一次核对：之后不再发标记核对或包裹核对（docs/anti-truncation.md 3.5.5）
+		run.same.take(sameCauseShape)
+		run.same.take(sameCauseCheck)
+		run.shapeSent = true
 	}
 }
 

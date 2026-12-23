@@ -249,6 +249,8 @@ const zhCN = {
   'logs.truncCauseMore': '包裹没写完',
   'logs.truncCauseExtend': '写到单轮上限',
   'logs.truncCausePolicyFrame': '策略提示帧嫌疑',
+  'logs.truncCauseTailFence': '结尾代码块没闭合',
+  'logs.truncCauseTailTag': '结尾标签没闭合',
   'logs.all': '全部',
   'logs.info': '信息',
   'logs.warn': '警告',
@@ -545,7 +547,7 @@ const zhCN = {
     '关闭后 long- 回到原来的自动续写：只在写到单轮上限时接着写，断流、异常结束不救，不加结束标记、不换号；full- 去掉前缀按普通请求处理。与“救援轮数设为 0”不同：0 时仍做交出前的重新生成（空回复、只有思考）、救不回时保留已写内容并标“没写完”、完成帧之后的流尾报错按正常完成，只是不发救援轮、不加结束标记。对应 ANTI_TRUNCATION_ENABLED。',
   'settings.antiTruncationMaxRounds': '每个请求最多救援轮数',
   'settings.antiTruncationMaxRoundsHelp':
-    '0 到 8，默认 5。回复被掐断后从断开处接着写的轮数上限：断点续写、异常结束续写、结束标记核对、换号后的续写等都算；写到单轮上限后的延长轮不算；写出 1KB 以上新正文的救援轮不占名额（合计每请求最多 16 轮），长回复中途多断几次也能一直接着写。每轮是一次新的生成请求，占一次请求额度并计入每账号每分钟上限。0：不发救援轮，也不加结束标记（核对轮发不出），但仍做交出前的重新生成、救不回时保留已写内容并标“没写完”、完成帧之后的误报按正常完成。对应 ANTI_TRUNCATION_MAX_ROUNDS。',
+    '0 到 8，默认 5。回复被掐断后从断开处接着写的轮数上限：断点续写、异常结束续写、结束标记核对、结尾核对、换号后的续写等都算；写到单轮上限后的延长轮不算；写出 1KB 以上新正文的救援轮不占名额（合计每请求最多 16 轮），长回复中途多断几次也能一直接着写。每轮是一次新的生成请求，占一次请求额度并计入每账号每分钟上限。0：不发救援轮，也不加结束标记（核对轮发不出），但仍做交出前的重新生成、救不回时保留已写内容并标“没写完”、完成帧之后的误报按正常完成。对应 ANTI_TRUNCATION_MAX_ROUNDS。',
   'settings.antiTruncationNonstreamFailure': '非流式救不回时',
   'settings.antiTruncationFailurePartial': '交出已写内容（标没写完）',
   'settings.antiTruncationFailureError': '返回错误',
@@ -557,11 +559,16 @@ const zhCN = {
   'settings.antiTruncationBlockSwitch': '略过这一段时换一个账号发',
   'settings.antiTruncationBlockSwitchHelp':
     '默认关闭。换写法到最后一级（略过下一段，内容拦截后最多再换几种写法为 3 时才有）时，这一轮改在另一个账号上发：每个请求最多 1 次，计入每请求 2 次换号，只用已经启动的账号，换不到时交出已写内容。上游对同样的输入给出同样的回复，换号不提高救回率，只是把这一轮放到另一个账号上；被换下的账号不冷却、不复核、不计失败。只对上面 5 个内容类原因，账号被限制类与本服务不认识的拦截原因一律不换号。请求卡片标“拦截后换号”。对应 ANTI_TRUNCATION_BLOCK_SWITCH。',
+  'settings.antiTruncationTailCheck': '写完了但结尾没闭合时核对一轮',
+  'settings.antiTruncationTailCheckHelp':
+    '默认 fence,tag。回复以“写完了”结束（结尾有结束标记 [[END]]，或工具包裹标明写完），最后的代码块或自定义标签却没有闭合时，再发一轮核对，请模型只补上闭合，或者接着写完：fence 为代码块，tag 为自定义标签（只认系统提示、对话或回复里写过闭合形式的，例如状态栏 <status>…</status>；<details> 等 HTML 标签不算），也可以只写其中一个，逗号分隔；off 关闭。每个请求最多 1 次，占一个救援轮数；缺结束标记时与结束标记核对合成一轮；救援轮数用完等发不出、或这一轮失败时按原来的结果交出，不会因此变成“没写完”。没有语言名的 ~~~ 常被当作分隔线，不核对。请求卡片的原因写“结尾代码块没闭合”“结尾标签没闭合”。对应 ANTI_TRUNCATION_TAIL_CHECK。',
   'settings.fullOutputWrap': 'full- 用工具包裹',
   'settings.fullOutputWrapHelp':
     '开启（默认）时，能包裹的 full- 请求让模型通过内部函数 final 分段交付、写完的那一段标明写完，网关据此判断有没有写完并还原成普通文字，客户端看不到函数调用。只包模型输出：客户端写的用户消息、系统提示与历史原文一字不改，只在系统指令末尾追加一段交付格式说明；降级后的续写轮去掉 final。带函数声明、Google 内置工具（含 -online）、结构化输出、tool_choice=none、历史里有函数调用或以模型轮结尾、官网续写模型的请求不包裹（能加结束标记的改用结束标记）；模型不配合（发一段就停等）时本请求自动降级为结束标记，同一模型连续 3 次发一段就停时暂停包裹 30 分钟。关闭后 full- 一律改用结束标记 [[END]]，缺标记时发一轮核对。对应 FULL_OUTPUT_WRAP。',
   'settings.invalidAntiTruncationMaxRounds': '每个请求最多救援轮数应为 0 到 8 的整数',
   'settings.invalidAntiTruncationBlockRetries': '内容拦截后最多再换几种写法应为 0 到 3 的整数',
+  'settings.invalidAntiTruncationTailCheck':
+    '写完了但结尾没闭合时核对一轮应为 off，或 fence、tag 中的一个或两个（逗号分隔）',
   'settings.autoBuiltinTools': '自动打开内置工具（搜索 / 读网页 / 代码执行）',
   'settings.autoBuiltinToolsEarly': '提前开 + 失败兜底（默认）',
   'settings.autoBuiltinToolsFallback': '失败后才开',
@@ -2780,6 +2787,8 @@ const en: Record<TranslationKey, string> = {
   'logs.truncCauseMore': 'wrap unfinished',
   'logs.truncCauseExtend': 'per-round limit',
   'logs.truncCausePolicyFrame': 'suspected policy frame',
+  'logs.truncCauseTailFence': 'unclosed code block at the end',
+  'logs.truncCauseTailTag': 'unclosed tag at the end',
   'logs.all': 'ALL',
   'logs.info': 'INFO',
   'logs.warn': 'WARN',
@@ -3089,7 +3098,7 @@ const en: Record<TranslationKey, string> = {
     'When off, long- goes back to the original automatic continuation: it only continues when the per-round limit is reached, stream breaks and abnormal endings are not rescued, and no end marker or account switch is used; full- has its prefix removed and is handled as a normal request. This differs from setting the rescue rounds to 0: with 0 the regeneration before delivery (empty reply, thinking only) still happens, unrescued replies still keep the text written so far and are marked unfinished, and a trailing error after the finish frame is still treated as a normal finish; only rescue rounds and the end marker are dropped. Same as ANTI_TRUNCATION_ENABLED.',
   'settings.antiTruncationMaxRounds': 'Rescue rounds per request',
   'settings.antiTruncationMaxRoundsHelp':
-    '0 to 8, default 5. The most rounds used to continue a cut-off reply from where it stopped: resuming after a break, continuing after an abnormal ending, end-marker checks and continuing after an account switch all count; extension rounds after reaching the per-round limit do not; a rescue round that writes more than 1 KB of new text gives its slot back (up to 16 rounds per request in total), so a long reply that breaks several times keeps going. Each round is a new generation request that uses one request of quota and counts toward the per-account per-minute limit. 0: no rescue rounds and no end marker (the check round could not be sent), but regeneration before delivery, keeping the text written so far and marking it unfinished, and treating a trailing error after the finish frame as a normal finish still apply. Same as ANTI_TRUNCATION_MAX_ROUNDS.',
+    '0 to 8, default 5. The most rounds used to continue a cut-off reply from where it stopped: resuming after a break, continuing after an abnormal ending, end-marker checks, ending checks and continuing after an account switch all count; extension rounds after reaching the per-round limit do not; a rescue round that writes more than 1 KB of new text gives its slot back (up to 16 rounds per request in total), so a long reply that breaks several times keeps going. Each round is a new generation request that uses one request of quota and counts toward the per-account per-minute limit. 0: no rescue rounds and no end marker (the check round could not be sent), but regeneration before delivery, keeping the text written so far and marking it unfinished, and treating a trailing error after the finish frame as a normal finish still apply. Same as ANTI_TRUNCATION_MAX_ROUNDS.',
   'settings.antiTruncationNonstreamFailure': 'When a non-streaming reply cannot be rescued',
   'settings.antiTruncationFailurePartial': 'Return what was written (marked unfinished)',
   'settings.antiTruncationFailureError': 'Return an error',
@@ -3101,6 +3110,9 @@ const en: Record<TranslationKey, string> = {
   'settings.antiTruncationBlockSwitch': 'Switch accounts for the skip step',
   'settings.antiTruncationBlockSwitchHelp':
     'Off by default. When the rewriting reaches its last step (leaving the next passage out, which only exists with 3 rewrites after a content block), that round is sent from another account: at most once per request, counted in the 2 account switches per request, only already started accounts are used, and when none is available the text written so far is returned. The upstream gives the same reply to the same input, so switching does not raise the rescue rate; it only moves that round to another account. The account switched away from is not cooled down, rechecked or counted as a failure. Only for the 5 content reasons above; account restrictions and block reasons this service does not know never switch accounts. Request cards show "Switched account after a block". Same as ANTI_TRUNCATION_BLOCK_SWITCH.',
+  'settings.antiTruncationTailCheck': 'Check unclosed endings of finished replies',
+  'settings.antiTruncationTailCheckHelp':
+    'Default fence,tag. When a reply ends as finished (with the end marker [[END]], or marked finished through tool wrapping) but its last code block or custom tag was never closed, one more check round asks the model to only add the closing, or to continue and finish: fence is code blocks, tag is custom tags (only those whose closing form appears in the system prompt, the conversation or the reply, such as a status bar <status>...</status>; HTML tags such as <details> do not count); either one alone also works, separated by commas; off turns it off. At most once per request, using one rescue round; when the end marker is missing it is merged with the end-marker check into one round; when it cannot be sent (for example the rescue rounds are used up) or that round fails, the reply is returned as it was and is not turned into an unfinished one. A ~~~ line without a language name is often used as a divider and is not checked. Request cards show "unclosed code block at the end" or "unclosed tag at the end" as the cause. Same as ANTI_TRUNCATION_TAIL_CHECK.',
   'settings.fullOutputWrap': 'Tool wrapping for full-',
   'settings.fullOutputWrapHelp':
     "When on (default), full- requests that can be wrapped have the model deliver the reply in chunks through the internal function final and mark the chunk that finishes the reply; the gateway uses this to tell whether the reply is finished and turns it back into plain text, so the client never sees the function call. Only the model output is wrapped: the client's user messages, system prompt and history are left as written, and only a delivery-format note is appended to the system instruction; after a fallback, continuation rounds drop final. Requests with function declarations, Google built-in tools (including -online), structured output, tool_choice=none, function calls in the history or a trailing model turn, and models with official continuation are not wrapped (they use the end marker where it applies). When the model does not cooperate (for example stops after one chunk) the request falls back to the end marker, and a model that stops after one chunk 3 times in a row is not wrapped for 30 minutes. When off, full- always uses the end marker [[END]] with one check round when it is missing. Same as FULL_OUTPUT_WRAP.",
@@ -3108,6 +3120,8 @@ const en: Record<TranslationKey, string> = {
     'Rescue rounds per request must be an integer from 0 to 8',
   'settings.invalidAntiTruncationBlockRetries':
     'Rewrites after a content block must be an integer from 0 to 3',
+  'settings.invalidAntiTruncationTailCheck':
+    'Check unclosed endings must be off, or one or both of fence and tag (separated by commas)',
   'settings.autoBuiltinTools': 'Auto-enable built-in tools (Search / URL context / Code execution)',
   'settings.autoBuiltinToolsEarly': 'Early + fallback (default)',
   'settings.autoBuiltinToolsFallback': 'Only after a failed call',

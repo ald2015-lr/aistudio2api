@@ -254,13 +254,15 @@ func (manager *runtimeManager) applyLiveConfig() {
 	admin.syncModelCache()
 }
 
-// antiTruncationFieldsEqual 判断抗截断的 6 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
-// ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、FULL_OUTPUT_WRAP）一致：写出方式按规范写法比较（空值按默认 partial）
+// antiTruncationFieldsEqual 判断抗截断的 7 项设置（ANTI_TRUNCATION_ENABLED、ANTI_TRUNCATION_MAX_ROUNDS、ANTI_TRUNCATION_NONSTREAM_FAILURE、
+// ANTI_TRUNCATION_BLOCK_RETRIES、ANTI_TRUNCATION_BLOCK_SWITCH、ANTI_TRUNCATION_TAIL_CHECK、FULL_OUTPUT_WRAP）一致：写出方式与结尾核对类别按规范写法
+// 比较（空值按默认 partial、fence,tag）
 func antiTruncationFieldsEqual(saved config.Config, active config.Config) bool {
 	return saved.AntiTruncationEnabled == active.AntiTruncationEnabled && saved.AntiTruncationMaxRounds == active.AntiTruncationMaxRounds &&
 		config.AntiTruncationFailureOrDefault(saved.AntiTruncationNonstreamFailure) ==
 			config.AntiTruncationFailureOrDefault(active.AntiTruncationNonstreamFailure) &&
 		saved.AntiTruncationBlockRetries == active.AntiTruncationBlockRetries && saved.AntiTruncationBlockSwitch == active.AntiTruncationBlockSwitch &&
+		config.AntiTruncationTailCheckOrDefault(saved.AntiTruncationTailCheck) == config.AntiTruncationTailCheckOrDefault(active.AntiTruncationTailCheck) &&
 		saved.FullOutputWrap == active.FullOutputWrap
 }
 

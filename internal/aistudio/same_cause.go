@@ -20,7 +20,9 @@ import (
 //   - 上游拦截：内容类原因（safety、recitation、blocklist、prohibited_content、spii）按拦截救援阶梯换写法续写，同一断点最多
 //     1+ANTI_TRUNCATION_BLOCK_RETRIES 轮（3.14.6，级数记在 blockRung 上），出现过阶梯判定之后（blockSeen）被拦那一轮还没交出的残句退回到上一个
 //     完整句子（3.9.1）；其他拦截原因与 ANTI_TRUNCATION_BLOCK_RETRIES=0 时同一拦截原因连续 2 次就停，不看进展；
-//   - 思考耗尽重发每请求 1 次。
+//   - 思考耗尽重发每请求 1 次；
+//   - 标记核对与包裹核对（W6、W7）合起来每请求 1 次；结尾核对（结尾的代码块或自定义标签没闭合，docs/anti-truncation.md 3.5.5）另计每请求 1 次，
+//     发出时同时记一次核对（之后不再发标记核对或包裹核对），所以一个请求最多 2 轮核对。
 //
 // 护栏的先后（3.4）：救援轮数用完、无进展、同因重复、同一位置反复断、剩余额度、过载（见 rescue.go 的 guard）。
 // 交出前“加了工具说明仍是工具类原因就不发第 2 次”按那一次发送本身判断，见 generate.go。
@@ -36,6 +38,8 @@ const (
 	sameCauseThought   = "thought"
 	// sameCauseCheck 为核对轮（标记核对，判定表第 2 行；包裹核对 W6、W7 共用，所有者第 13 条）：每请求最多 1 次
 	sameCauseCheck = "check"
+	// sameCauseShape 为结尾核对轮（判定表第 1a 行与第 2 行、W7 的合并，docs/anti-truncation.md 3.5.5）：每请求最多 1 次，发出时同时记 sameCauseCheck
+	sameCauseShape = "shape"
 )
 
 // SameCauseGuard 为一个请求的同因护栏状态。方法都 nil 安全（为 nil 时不记、不拦；续写循环在没有挂状态时另建一份，不靠这一点放行，

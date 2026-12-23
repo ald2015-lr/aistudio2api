@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/replytail"
 )
 
 // Role 表示规范消息角色
@@ -419,6 +421,10 @@ type AntiTruncationOptions struct {
 	// BlockSwitch 为拦截救援阶梯第 4 级（略过这一段）改在新账号上发（ANTI_TRUNCATION_BLOCK_SWITCH，默认 false；每请求最多 1 次，计入每请求 2 次
 	// 救援换号，见 resume.go 的 BlockedSwitchError 与 docs/anti-truncation.md 3.12、3.14.6）
 	BlockSwitch bool
+	// TailCheckOff 为不发结尾核对（ANTI_TRUNCATION_TAIL_CHECK=off，docs/anti-truncation.md 3.5.5）；TailChecks 为结尾核对开着的类别（fence、tag 的组合），
+	// 零值按默认 fence,tag（结构体仍可用 == 比较）。结束标记的例外 3、栅栏换行与账本 tail_kind 与它无关
+	TailCheckOff bool
+	TailChecks   replytail.Classes
 }
 
 // AntiTruncationFailedError 为抗截断救不回、按配置返回错误（ANTI_TRUNCATION_NONSTREAM_FAILURE=error，见 docs/anti-truncation.md 3.7.4）：

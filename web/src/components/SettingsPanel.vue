@@ -53,6 +53,7 @@ import {
   antiTruncationFormFields,
   antiTruncationRoundsMax,
   antiTruncationRoundsValid,
+  antiTruncationTailCheckValid,
 } from '@/antiTruncation'
 import {
   autoBuiltinToolsDefault,
@@ -142,6 +143,7 @@ type EditableKey =
   | 'anti_truncation_nonstream_failure'
   | 'anti_truncation_block_retries'
   | 'anti_truncation_block_switch'
+  | 'anti_truncation_tail_check'
   | 'full_output_wrap'
   | 'auto_builtin_tools'
   | 'downgrade_guard'
@@ -213,6 +215,7 @@ const EDITABLE_KEYS: readonly EditableKey[] = [
   'anti_truncation_nonstream_failure',
   'anti_truncation_block_retries',
   'anti_truncation_block_switch',
+  'anti_truncation_tail_check',
   'full_output_wrap',
   'auto_builtin_tools',
   'downgrade_guard',
@@ -897,6 +900,10 @@ function validate(value: ServiceConfig): string {
   if (!antiTruncationBlockRetriesValid(value.anti_truncation_block_retries)) {
     return t('settings.invalidAntiTruncationBlockRetries')
   }
+  // 结尾核对为 off，或 fence、tag 中的一个或两个（旧版服务端不返回时没有这一项），与服务端 ANTI_TRUNCATION_TAIL_CHECK 的校验一致
+  if (!antiTruncationTailCheckValid(value.anti_truncation_tail_check)) {
+    return t('settings.invalidAntiTruncationTailCheck')
+  }
   // 自动打开内置工具为 off、fallback 或 early（旧版服务端不返回时没有这一项），与服务端 AUTO_BUILTIN_TOOLS 的校验一致
   if (!autoBuiltinToolsValid(value.auto_builtin_tools)) {
     return t('settings.invalidAutoBuiltinTools')
@@ -1385,7 +1392,7 @@ watch(
       form.overload_pause = config.overload_pause ?? '15s'
       // 额度试探并发数：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这个字段）
       form.quota_probe_limit = config.quota_probe_limit ?? 1
-      // 抗截断的 6 项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这几个字段；新版服务端总是返回）
+      // 抗截断的 7 项：旧版服务端不返回时按默认值显示（保存时旧版服务端忽略这几个字段；新版服务端总是返回）
       Object.assign(form, antiTruncationFormFields(config))
       // 自动打开内置工具：旧版服务端不返回时按默认 early 显示（保存时旧版服务端忽略这个字段；新版服务端总是返回）
       form.auto_builtin_tools = autoBuiltinToolsFormField(config)
@@ -2816,6 +2823,26 @@ onBeforeUnmount(() => {
                   :text="t('settings.antiTruncationBlockSwitchHelp')"
                 />
               </span>
+            </label>
+          </HelpField>
+          <HelpField>
+            <label class="block">
+              <span class="mb-2 block text-sm font-medium text-gray-300">{{
+                t('settings.antiTruncationTailCheck')
+              }}</span>
+              <input
+                v-model.trim="form.anti_truncation_tail_check"
+                class="w-full rounded border border-[#30363d] bg-[#0d1117] px-3 py-2 text-white transition focus:border-blue-500 focus:outline-none"
+                type="text"
+                autocomplete="off"
+                spellcheck="false"
+                placeholder="fence,tag"
+                data-testid="settings-anti-truncation-tail-check"
+              />
+              <HelpText
+                class="mt-2 block text-xs text-gray-500"
+                :text="t('settings.antiTruncationTailCheckHelp')"
+              />
             </label>
           </HelpField>
           <HelpField>

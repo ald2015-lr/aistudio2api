@@ -344,9 +344,13 @@ func TestEndMarkerFencedEndKept(t *testing.T) {
 
 // TestEndMarkerFencedEndRound 结束标记写在没闭合的代码块最后一行、本轮以 stop 结束（端到端，Playground、Build 流式与单次调用）：按 3.5.2 例外 3
 // 删掉，客户端任何事件里都没有 [[END]]，不发标记核对轮（加入例外 3 之前原样交出标记、再发一轮核对，共 2 次），recovery 为空；写一行“结束标记写在
-// 没闭合的代码块里，已按结尾删除”，不写“正文中间出现结束标记”。标记与前面的换行分块到达、续写轮把标记写在继承来的代码块里时相同
+// 没闭合的代码块里，已按结尾删除”，不写“正文中间出现结束标记”。标记与前面的换行分块到达、续写轮把标记写在继承来的代码块里时相同。
+// 关掉结尾核对（ANTI_TRUNCATION_TAIL_CHECK=off）只看例外 3 本身：默认开着时代码块仍没闭合，接着发一轮结尾核对（见 tail_check_test.go）
 func TestEndMarkerFencedEndRound(t *testing.T) {
 	text := "示例：\n```go\nfunc main() {}"
+	tailOff := func(request *GenerateRequest) {
+		request.AntiTruncation = &AntiTruncationOptions{MaxRounds: AntiTruncationDefaultRounds, TailCheckOff: true}
+	}
 	check := func(t *testing.T, channel string, result parityRunResult) {
 		for _, event := range result.events {
 			if strings.Contains(event.Text, endMarkerText) {
@@ -361,12 +365,12 @@ func TestEndMarkerFencedEndRound(t *testing.T) {
 		}
 	}
 	runParityCases(t, []parityCase{
-		{name: "一块到达", literal: true, rounds: []parityRound{{chunks: []parityChunk{pText(text + "\n" + endMarkerText), pFinish("STOP")}}},
+		{name: "一块到达", literal: true, modify: tailOff, rounds: []parityRound{{chunks: []parityChunk{pText(text + "\n" + endMarkerText), pFinish("STOP")}}},
 			want: parityExpect{calls: 1, text: text, finish: "stop"}, check: check},
-		{name: "分块到达", literal: true, rounds: []parityRound{
+		{name: "分块到达", literal: true, modify: tailOff, rounds: []parityRound{
 			{chunks: []parityChunk{pText(text), pText("\n"), pText("[["), pText("END]]\n"), pFinish("STOP")}},
 		}, want: parityExpect{calls: 1, text: text, finish: "stop"}, check: check},
-		{name: "续写轮写在继承来的代码块里", literal: true, rounds: []parityRound{
+		{name: "续写轮写在继承来的代码块里", literal: true, modify: tailOff, rounds: []parityRound{
 			{chunks: []parityChunk{pText("示例：\n```go\n")}},
 			{chunks: []parityChunk{pText("func main() {}\n\n" + endMarkerText), pFinish("STOP")}},
 		}, want: parityExpect{calls: 2, text: text, finish: "stop", recovery: "recovered:interrupted"}, check: check},
@@ -1136,7 +1140,9 @@ func TestEndMarkerThoughtLiteral(t *testing.T) {
 // TestEndMarkerFenceAcrossRounds 代码栅栏的开闭跨轮接上（端到端）：上一段（断流、写到单轮上限、缺标记的 stop、客户端预填充）停在没闭合的代码块里，
 // 这一轮闭合代码块后单独一行写标记 → 照删，客户端收不到 [[END]]，不多发核对轮，不写"正文中间出现结束标记"；标记是继承来的代码块的最后一行时只删
 // 标记那一行；栅栏没闭合时核对轮只回 [[END]] 仍算核对通过。续写轮或核对轮先把上一段结尾（含栅栏行）重写一遍、被接缝规则 1 去掉时，过滤器只看
-// 接缝之后客户端收到的正文，被去掉的栅栏行不会再计入一次
+// 接缝之后客户端收到的正文，被去掉的栅栏行不会再计入一次。缺标记的 stop 停在没闭合的代码块里时，标记核对改发结尾核对（P1 合并，提示换成
+// 结尾核对的提示，触发码 tail_fence、标志 tail_merged，docs/anti-truncation.md 3.5.5）；核对轮只回标记时请求结束仍没闭合，记 tail_unclosed，
+// 停止原因为“结尾核对后仍没闭合”
 func TestEndMarkerFenceAcrossRounds(t *testing.T) {
 	model, defaults := rescueModel()
 	stop := longFinishFrame(1, "", 10, 5, 15)
@@ -1148,8 +1154,10 @@ func TestEndMarkerFenceAcrossRounds(t *testing.T) {
 		limit   int64
 		calls   int
 		text    string
-		// recovery 为最终结果的 Recovery（只有一轮、不报告时为空）
-		recovery string
+		// recovery、stop 为最终结果的 Recovery（只有一轮、不报告时为空）与 Stop
+		recovery, stop string
+		// tailPrompt 为第 2 轮补的是结尾核对的提示（代码块，加了结束标记）
+		tailPrompt bool
 		// overlap 为第 2 轮开头的重写被接缝规则 1（末尾重叠）去掉
 		overlap bool
 	}{
@@ -1164,7 +1172,7 @@ func TestEndMarkerFenceAcrossRounds(t *testing.T) {
 		{name: "stop 停在代码块中间、核对轮闭合再写标记", streams: []string{
 			longStream(longTextFrame("```python\nprint(1)\n", false), stop),
 			longStream(longTextFrame("print(2)\n```\n\n[[END]]", false), stop),
-		}, calls: 2, text: "```python\nprint(1)\nprint(2)\n```", recovery: "recovered:marker"},
+		}, calls: 2, text: "```python\nprint(1)\nprint(2)\n```", recovery: "recovered:tail_fence;tail_merged,tail_more,tail_short", tailPrompt: true},
 		{name: "预填充停在打开的栅栏里", prefill: "```json\n", streams: []string{
 			longStream(longTextFrame("{\"a\":1}\n```\n", false), markerFrame, stop),
 		}, calls: 1, text: "{\"a\":1}\n```"},
@@ -1175,7 +1183,8 @@ func TestEndMarkerFenceAcrossRounds(t *testing.T) {
 		{name: "栅栏没闭合时核对轮只回标记", streams: []string{
 			longStream(longTextFrame("```python\nprint(1)\n", false), stop),
 			longStream(longTextFrame("[[END]]", false), longFinishFrame(1, "", 10, 2, 12)),
-		}, calls: 2, text: "```python\nprint(1)\n", recovery: "recovered:marker"},
+		}, calls: 2, text: "```python\nprint(1)\n", recovery: "recovered:tail_fence;tail_merged,tail_kept,tail_unclosed", stop: shapeStillOpenStop,
+			tailPrompt: true},
 		{name: "续写轮重写上一段结尾（含开头栅栏）再闭合写标记", streams: []string{
 			longStream(longTextFrame("代码如下：\n```\nprint(1)\nprint(2)\n", false)),
 			longStream(longTextFrame("```\nprint(1)\nprint(2)\nprint(3)\n```\n", false), markerFrame, stop),
@@ -1204,8 +1213,21 @@ func TestEndMarkerFenceAcrossRounds(t *testing.T) {
 			if len(calls) != test.calls || summary.text != test.text || len(summary.finishes) != 1 || summary.finishes[0] != "stop" || len(summary.errs) != 0 {
 				t.Fatalf("调用=%d 汇总=%+v", len(calls), summary)
 			}
-			if result := rescueResult(progress); result.Recovery != test.recovery || result.Stop != "" {
-				t.Fatalf("结果 = %+v，期望 %q", result, test.recovery)
+			if result := rescueResult(progress); result.Recovery != test.recovery || result.Stop != test.stop {
+				t.Fatalf("结果 = %+v，期望 %q（%q）", result, test.recovery, test.stop)
+			}
+			if len(calls) == 2 {
+				prompt := lastContents(calls[1].request, 1)[0]
+				want := "user:" + markedContinuationPrompt
+				switch {
+				case test.tailPrompt:
+					want = "user:" + fmt.Sprintf(TailCheckFencePrompt, "```") + " " + endMarkerContinuationSentence
+				case strings.HasPrefix(test.recovery, "recovered:marker"):
+					want = "user:" + MarkerCheckPrompt
+				}
+				if prompt != want {
+					t.Fatalf("第 2 轮最后一条用户轮 = %q，期望 %q", prompt, want)
+				}
 			}
 			if lines := infos.matching("正文中间出现结束标记"); len(lines) != 0 {
 				t.Fatalf("不应写正文中间出现结束标记：%q", lines)

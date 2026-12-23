@@ -288,7 +288,9 @@ func treeDigest(t *testing.T, dir string) string {
 // 每组的“结尾不完整（按前缀/形态）”“结尾不完整与救援记录”“其中 tail=open”三行、有 tail_kind 列时的“其中 tail=open 的细分”（加列之前
 // 写入的记为“未记”）与“结尾形态 v1→v2”（只算 tail 或 tail_kind 是结构类的记录）两行，以及末尾的“合计（带 long-/full- 的请求）”一段逐项相符，
 // DIAG_NOW 设在两批记录之间时窗口为 [DIAG_NOW - HOURS, DIAG_NOW)（起点含、终点不含，带时差的写法按 UTC 换算），不给时照旧统计到现在；
-// DIAG_NOW 写错时退出并提示；没有新列的旧库不出这些行
+// DIAG_NOW 写错时退出并提示；没有新列的旧库不出这些行。最后用一个合成账本核对结尾核对（docs/anti-truncation.md 3.5.5）的几行：每组与合计的
+// “结尾核对”（按触发码 tail_fence、tail_tag 数分号后的 tail_* 标志）、合计的比率、“范围内而没核对”（带前缀、按完成帧正常结束、tail_kind 是 fence、
+// tag、tag_head 而 recovery 没有 tail_ 触发码；fence_tilde、无前缀，以及写到上限、救援未救回、失败、被拦截、取消的不算）与救援记录的 tail 一桶
 func TestDiagTruncationScript(t *testing.T) {
 	script := diagScript(t)
 	at := time.Now().Add(-time.Hour)
@@ -425,7 +427,8 @@ func TestDiagTruncationScript(t *testing.T) {
 	checkPrivate(output)
 	if !strings.Contains(output, "账本已有抗截断观测列：finish_reason, rounds, recovery, tail, stream, delivered, out_bytes, req_flags, interrupts\n") ||
 		!strings.Contains(output, "  结尾不完整（按前缀/形态）：long/fence 1，long/open 1\n") ||
-		!strings.Contains(output, "  其中 tail=open：有函数调用 0，没有 1\n") || strings.Contains(output, "的细分") || strings.Contains(output, "v1→v2") {
+		!strings.Contains(output, "  其中 tail=open：有函数调用 0，没有 1\n") || strings.Contains(output, "的细分") || strings.Contains(output, "v1→v2") ||
+		strings.Contains(output, "范围内而没核对") || strings.Contains(output, "结尾核对") {
 		t.Fatalf("只有 9 列的账本应照旧统计、不出 tail_kind 的两行：\n%s", output)
 	}
 
@@ -539,6 +542,77 @@ func TestDiagTruncationScript(t *testing.T) {
 		if err == nil || !strings.Contains(string(raw), "DIAG_NOW 必须是带 Z 或时差的 RFC 3339 时间") || strings.Contains(string(raw), "统计窗口") {
 			t.Errorf("DIAG_NOW=%s 应退出并提示写法（%v）：\n%s", wrong, err, raw)
 		}
+	}
+
+	// 结尾核对：带前缀的 10 次核对（tail_fence 6 次、tail_tag 4 次，结局标志的各种组合）、一次无前缀的核对（每组照计，不进合计），以及范围内而没核对的
+	// 几种（带前缀、按完成帧正常结束而 tail_kind 是 fence、tag_head、tag 且 recovery 没有 tail_ 触发码的算；fence_tilde、无前缀与没有表示写完的不算）
+	dir = t.TempDir()
+	store = openTestStore(t, filepath.Join(dir, "runtime", "requests.db"))
+	checked := func(id, flags, tail, tailKind, recovery string) {
+		newRow(id, "completed", true, func(row *Row) {
+			row.FinishReason, row.ReqFlags, row.Tail, row.TailKind, row.Recovery = "stop", flags, tail, tailKind, recovery
+		})
+	}
+	checked("tc-a", "long,no_tools", "end", "end", "recovered:tail_fence;tail_closed")
+	checked("tc-b", "long,no_tools", "end", "end", "recovered:tail_fence;tail_closed")
+	checked("tc-c", "long,no_tools", "end", "end", "recovered:tail_tag;tail_closed,tail_failed")
+	checked("tc-d", "full,wrap,no_tools", "fence", "fence", "recovered:tail_fence;tail_more,tail_short,tail_unclosed")
+	checked("tc-e", "full,no_tools", "end", "end", "recovered:interrupted,tail_tag;seam_space,tail_more")
+	checked("tc-f", "full,no_tools", "fence", "fence", "recovered:tail_fence;tail_merged,tail_kept,tail_failed,tail_unclosed")
+	checked("tc-g", "long,no_tools", "end", "end", "recovered:tail_tag;tail_kept")
+	checked("tc-h", "long,no_tools", "fence", "fence", "recovered:tail_fence;tail_dropped,tail_failed,tail_unclosed")
+	checked("tc-i", "long,no_tools", "tag", "tag", "recovered:marker,tail_tag;tail_dropped,tail_failed,tail_unclosed")
+	checked("tc-j", "full,wrap,no_tools", "fence", "fence", "recovered:tail_fence;tail_dropped,tail_failed,tail_unclosed")
+	checked("tc-plain", "no_tools", "end", "end", "recovered:tail_fence;tail_closed")
+	checked("tc-u1", "long,no_tools", "fence", "fence", "")
+	checked("tc-u2", "full,wrap,no_tools", "tag", "tag_head", "")
+	checked("tc-u3", "long,no_tools", "end", "fence_tilde", "")
+	checked("tc-u4", "no_tools", "fence", "fence", "")
+	checked("tc-u5", "long,no_tools", "tag", "tag", "recovered:interrupted")
+	checked("tc-u6", "long,no_tools", "end", "fence", "") // v1 判 end、新口径判 fence：分类为“正常”，照样算
+	// 没有表示写完的请求不在核对范围里：写到上限、救援未救回（partial:、failed:）、失败、交出后被拦截、取消，tail_kind 是结构类也不算
+	unfinished := func(id, flags, state, tailKind, finish, recovery string) {
+		newRow(id, state, true, func(row *Row) {
+			row.FinishReason, row.ReqFlags, row.Tail, row.TailKind, row.Recovery = finish, flags, "fence", tailKind, recovery
+			if state == "failed" {
+				row.Status, row.Error = 500, "secret-error-text"
+			}
+		})
+	}
+	unfinished("tc-x1", "long,no_tools", "limited", "fence", "max_tokens", "")
+	unfinished("tc-x2", "long,no_tools", "completed", "fence", "stop", "partial:more")
+	unfinished("tc-x3", "full,no_tools", "failed", "tag", "", "")
+	unfinished("tc-x4", "long,no_tools", "blocked", "fence", "safety", "")
+	unfinished("tc-x5", "long,no_tools", "cancelled", "tag_head", "", "")
+	unfinished("tc-x6", "full,wrap,no_tools", "completed", "fence", "stop", "failed:interrupted")
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output = runDiag(t, script, dir)
+	checkPrivate(output)
+	playground = diagSection(t, output, "chat-test-model [playground]  ")
+	total = diagSection(t, output, "合计（带 long-/full- 的请求）：")
+	for _, check := range []struct{ name, section, want string }{
+		{"每组", playground, "\n  结尾核对：tail_fence 7（kept 1，closed 3，more 1，dropped 2；failed 3，unclosed 4，short 1，merged 1），" +
+			"tail_tag 4（kept 1，closed 1，more 1，dropped 1；failed 2，unclosed 1，short 0，merged 0）\n"},
+		{"每组", playground, "\n  范围内而没核对：long 3，full+wrap 1\n"},
+		{"合计", total, "\n  结尾核对：tail_fence 6（kept 1，closed 2，more 1，dropped 2；failed 3，unclosed 4，short 1，merged 1），" +
+			"tail_tag 4（kept 1，closed 1，more 1，dropped 1；failed 2，unclosed 1，short 0，merged 0）\n"},
+		{"合计", total, "\n  范围内而没核对：long 3，full+wrap 1\n"},
+		// 结构修好 =（closed 3 + more 2 − 同时 unclosed 的 more 1）= 4，模型确认原样完整只算没有 failed 的 kept（tc-g）
+		{"合计", total, "\n  结尾核对的比率（10 次）：结构修好 4（40.0%），内容确实没写完 2（20.0%），模型确认原样完整 1（10.0%），" +
+			"回复不合要求 3（30.0%），核对轮失败 5（50.0%）"},
+	} {
+		if !strings.Contains(check.section+"\n", check.want) {
+			t.Errorf("%s缺少 %q：\n%s", check.name, check.want, check.section)
+		}
+	}
+	if strings.Contains(playground, "结尾核对的比率") {
+		t.Errorf("比率只在合计里打：\n%s", playground)
+	}
+	if got, want := diagCounts(playground, "结尾不完整与救援记录"), map[string]int{"fence/tail": 4, "fence/无": 2, "tag/marker": 1, "tag/无": 1,
+		"tag/其他": 1}; !maps.Equal(got, want) {
+		t.Errorf("救援记录含 tail_fence、tail_tag（没有 marker、more）的记 tail：%v，期望 %v\n%s", got, want, playground)
 	}
 }
 

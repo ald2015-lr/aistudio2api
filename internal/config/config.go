@@ -152,6 +152,7 @@ var configKeys = [...]string{
 	"ANTI_TRUNCATION_NONSTREAM_FAILURE",
 	"ANTI_TRUNCATION_BLOCK_RETRIES",
 	"ANTI_TRUNCATION_BLOCK_SWITCH",
+	"ANTI_TRUNCATION_TAIL_CHECK",
 	"FULL_OUTPUT_WRAP",
 	"AUTO_BUILTIN_TOOLS",
 	"DOWNGRADE_GUARD",
@@ -203,6 +204,65 @@ func AntiTruncationFailureOrDefault(value string) string {
 		return mode
 	}
 	return AntiTruncationFailurePartial
+}
+
+// 结尾核对开着的类别（ANTI_TRUNCATION_TAIL_CHECK，docs/anti-truncation.md 3.2.3、3.5.5）：off 为关闭，否则为 fence（代码块没闭合）、tag（自定义
+// 标签没闭合或停在标签头里）中的一个或两个，规范写法按 fence,tag 的顺序、逗号分隔。本包只存规范写法、用这份小名单校验（不依赖 internal/replytail），
+// 生成服务按 replytail.ParseClasses 转成位集
+const (
+	AntiTruncationTailCheckOff   = "off"
+	AntiTruncationTailCheckFence = "fence"
+	AntiTruncationTailCheckTag   = "tag"
+	// AntiTruncationTailCheckDefault 为默认值：两类都核对
+	AntiTruncationTailCheckDefault = AntiTruncationTailCheckFence + "," + AntiTruncationTailCheckTag
+)
+
+// AntiTruncationTailCheckInvalidMessage 为结尾核对类别写法无效时的报错（.env 校验、启动时的无效项与管理页保存共用）
+const AntiTruncationTailCheckInvalidMessage = "ANTI_TRUNCATION_TAIL_CHECK 必须是 off，或 fence、tag 中的一个或两个（逗号分隔）"
+
+// NormalizeAntiTruncationTailCheck 规范结尾核对类别的写法：不分大小写，各项去空白、去重、顺序不限，空项跳过，返回 off、fence、tag 或 fence,tag；
+// 去空白后为空时返回空（按默认）。不认识的名称、off 与类别同时出现、只有空项时原样返回去空白的小写写法，由校验报错
+func NormalizeAntiTruncationTailCheck(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if value == "" {
+		return ""
+	}
+	items := 0
+	var off, fence, tag bool
+	for item := range strings.SplitSeq(value, ",") {
+		switch strings.TrimSpace(item) {
+		case "":
+			continue
+		case AntiTruncationTailCheckOff:
+			off = true
+		case AntiTruncationTailCheckFence:
+			fence = true
+		case AntiTruncationTailCheckTag:
+			tag = true
+		default:
+			return value
+		}
+		items++
+	}
+	switch {
+	case items == 0 || off && (fence || tag):
+		return value
+	case off:
+		return AntiTruncationTailCheckOff
+	case fence && tag:
+		return AntiTruncationTailCheckDefault
+	case fence:
+		return AntiTruncationTailCheckFence
+	}
+	return AntiTruncationTailCheckTag
+}
+
+// AntiTruncationTailCheckOrDefault 返回结尾核对类别的规范写法，空值按默认 fence,tag（没有写这一项的 Config{} 字面量与默认值相同）
+func AntiTruncationTailCheckOrDefault(value string) string {
+	if mode := NormalizeAntiTruncationTailCheck(value); mode != "" {
+		return mode
+	}
+	return AntiTruncationTailCheckDefault
 }
 
 // 自动打开内置工具的方式（AUTO_BUILTIN_TOOLS，docs/auto-tools.md 2.1）：off 为关闭（请求、响应、日志与原先逐字节相同），fallback 为只在模型去调
@@ -365,6 +425,11 @@ type Config struct {
 	// 默认 false，保存后对新请求立即生效，docs/anti-truncation.md 3.12、3.14.6）：每请求最多 1 次，计入每请求 2 次救援换号；被换下的账号不冷却。
 	// 上游对同样的输入给出同样的回复，换号不提高救回率，只是把这一轮放到另一个账号上；账号级原因一律不换号。Config{} 字面量为 false（即默认）
 	AntiTruncationBlockSwitch bool `json:"anti_truncation_block_switch"`
+	// AntiTruncationTailCheck 为结尾核对开着的类别（ANTI_TRUNCATION_TAIL_CHECK：off，或 fence、tag 中的一个或两个，默认 fence,tag，保存后对新请求
+	// 立即生效，docs/anti-truncation.md 3.5.5）：long-、full- 的回复以“写完了”结束（结尾有 [[END]]，或工具包裹 more=false），代码块或有闭合写法的
+	// 自定义标签却没闭合时，发一轮结尾核对请模型补上闭合或接着写（每请求最多 1 次，占 ANTI_TRUNCATION_MAX_ROUNDS；缺 [[END]] 时与标记核对合成一轮；
+	// 发不出或核对失败时按原来的 stop 交出）。off 时结束标记的例外 3、栅栏换行与账本 tail_kind 照常。按规范写法保存，空值按默认 fence,tag
+	AntiTruncationTailCheck string `json:"anti_truncation_tail_check"`
 	// FullOutputWrap 为 full- 请求是否用工具包裹（FULL_OUTPUT_WRAP，默认开启，保存后对新请求立即生效）：关闭时 full- 一律改用结束标记
 	// [[END]] 加核对（docs/anti-truncation.md 3.6.2 第 1 条；ANTI_TRUNCATION_MAX_ROUNDS=0 时不加标记，见 docs/protocol.md 的结束标记一节）
 	FullOutputWrap bool `json:"full_output_wrap"`
@@ -524,11 +589,12 @@ func Default() Config {
 		// 坏 IP 自动换的上限（config.Config{} 字面量为 0，即不自动换）
 		ProxyPoolFixedAutoReplace: DefaultProxyPoolFixedAutoReplace,
 		// 抗截断（docs/anti-truncation.md 3.2.3）：总开关开启、每请求最多救援 5 轮、救不回时交出已写内容、内容拦截后最多再换 3 种写法、
-		// 阶梯第 4 级不换号（AntiTruncationBlockSwitch 零值）、full- 用工具包裹
+		// 阶梯第 4 级不换号（AntiTruncationBlockSwitch 零值）、结尾核对代码块与自定义标签、full- 用工具包裹
 		AntiTruncationEnabled:          true,
 		AntiTruncationMaxRounds:        defaultAntiTruncationMaxRounds,
 		AntiTruncationNonstreamFailure: AntiTruncationFailurePartial,
 		AntiTruncationBlockRetries:     defaultAntiTruncationBlockRetries,
+		AntiTruncationTailCheck:        AntiTruncationTailCheckDefault,
 		FullOutputWrap:                 true,
 		// 自动打开内置工具（docs/auto-tools.md 2.1）：提前开 + 失败兜底
 		AutoBuiltinTools: AutoBuiltinToolsEarly,
@@ -731,8 +797,8 @@ func Load(path string) (Config, error) {
 		cfg.LongOutputMaxTokens = parsed
 		return nil
 	})
-	// 抗截断：空值沿用默认（开启、5 轮、partial、换写法 3 种、拦截不换号、包裹）；写法无效时按默认值启动并记入无效项（管理页顶部列出），
-	// 轮数超出 0 到 8、换写法超出 0 到 3 由联动校验改回默认值并记入无效项
+	// 抗截断：空值沿用默认（开启、5 轮、partial、换写法 3 种、拦截不换号、结尾核对 fence,tag、包裹）；写法无效时按默认值启动并记入无效项
+	// （管理页顶部列出），轮数超出 0 到 8、换写法超出 0 到 3 由联动校验改回默认值并记入无效项
 	boolean("ANTI_TRUNCATION_ENABLED", true, &cfg.AntiTruncationEnabled)
 	integer("ANTI_TRUNCATION_MAX_ROUNDS", true, parseNonNegativeInt, &cfg.AntiTruncationMaxRounds)
 	_ = loader.field("ANTI_TRUNCATION_NONSTREAM_FAILURE", true, func(value string) error {
@@ -745,6 +811,14 @@ func Load(path string) (Config, error) {
 	})
 	integer("ANTI_TRUNCATION_BLOCK_RETRIES", true, parseAntiTruncationBlockRetries, &cfg.AntiTruncationBlockRetries)
 	boolean("ANTI_TRUNCATION_BLOCK_SWITCH", true, &cfg.AntiTruncationBlockSwitch)
+	_ = loader.field("ANTI_TRUNCATION_TAIL_CHECK", true, func(value string) error {
+		mode := NormalizeAntiTruncationTailCheck(value)
+		if err := validateAntiTruncationTailCheck(mode); err != nil {
+			return err
+		}
+		cfg.AntiTruncationTailCheck = mode
+		return nil
+	})
 	boolean("FULL_OUTPUT_WRAP", true, &cfg.FullOutputWrap)
 	// 自动打开内置工具：不分大小写、去首尾空白，空值沿用默认 early；false、0、no、none、disable、disabled 按 off，true、1、yes、on、enable、enabled
 	// 按 early；其他写法无效时按默认值启动并记入无效项（管理页顶部列出）
@@ -916,12 +990,13 @@ func (c Config) saveValues(kept map[string]string) map[string]string {
 	values["PROXY_POOL_FIXED_AUTO_REPLACE"] = strconv.Itoa(c.ProxyPoolFixedAutoReplace)
 	values["OMNI_IGNORE_SYSTEM_PROMPT"] = strconv.FormatBool(c.OmniIgnoreSystemPrompt)
 	values["OMNI_IMAGE_BINDING"] = strconv.FormatBool(c.OmniImageBinding)
-	// 抗截断（写出方式按规范写法，小写）
+	// 抗截断（写出方式与结尾核对类别按规范写法，小写；空值写默认）
 	values["ANTI_TRUNCATION_ENABLED"] = strconv.FormatBool(c.AntiTruncationEnabled)
 	values["ANTI_TRUNCATION_MAX_ROUNDS"] = strconv.Itoa(c.AntiTruncationMaxRounds)
 	values["ANTI_TRUNCATION_NONSTREAM_FAILURE"] = AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure)
 	values["ANTI_TRUNCATION_BLOCK_RETRIES"] = strconv.Itoa(c.AntiTruncationBlockRetries)
 	values["ANTI_TRUNCATION_BLOCK_SWITCH"] = strconv.FormatBool(c.AntiTruncationBlockSwitch)
+	values["ANTI_TRUNCATION_TAIL_CHECK"] = AntiTruncationTailCheckOrDefault(c.AntiTruncationTailCheck)
 	values["FULL_OUTPUT_WRAP"] = strconv.FormatBool(c.FullOutputWrap)
 	// 自动打开内置工具（按规范写法，小写；空值写默认 early）
 	values["AUTO_BUILTIN_TOOLS"] = AutoBuiltinToolsOrDefault(c.AutoBuiltinTools)
@@ -1021,6 +1096,16 @@ func validateAntiTruncationFailure(mode string) error {
 		return fmt.Errorf("ANTI_TRUNCATION_NONSTREAM_FAILURE 必须是 partial 或 error")
 	}
 	return nil
+}
+
+// validateAntiTruncationTailCheck 校验结尾核对开着的类别（ANTI_TRUNCATION_TAIL_CHECK，已规范写法；空值按默认 fence,tag 的由调用方先换掉）：
+// off、fence、tag 或 fence,tag
+func validateAntiTruncationTailCheck(mode string) error {
+	switch mode {
+	case AntiTruncationTailCheckOff, AntiTruncationTailCheckFence, AntiTruncationTailCheckTag, AntiTruncationTailCheckDefault:
+		return nil
+	}
+	return errors.New(AntiTruncationTailCheckInvalidMessage)
 }
 
 // validateAutoBuiltinTools 校验自动打开内置工具的方式（AUTO_BUILTIN_TOOLS，已规范写法、开关式写法已换掉；空值按默认 early 的由调用方先换掉）：
@@ -1146,6 +1231,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
 		AntiTruncationBlockRetries     int    `json:"anti_truncation_block_retries"`
 		AntiTruncationBlockSwitch      bool   `json:"anti_truncation_block_switch"`
+		AntiTruncationTailCheck        string `json:"anti_truncation_tail_check"`
 		FullOutputWrap                 bool   `json:"full_output_wrap"`
 		// 自动打开内置工具（docs/auto-tools.md 2.1）
 		AutoBuiltinTools string `json:"auto_builtin_tools"`
@@ -1218,6 +1304,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		AntiTruncationNonstreamFailure: AntiTruncationFailureOrDefault(c.AntiTruncationNonstreamFailure),
 		AntiTruncationBlockRetries:     c.AntiTruncationBlockRetries,
 		AntiTruncationBlockSwitch:      c.AntiTruncationBlockSwitch,
+		AntiTruncationTailCheck:        AntiTruncationTailCheckOrDefault(c.AntiTruncationTailCheck),
 		FullOutputWrap:                 c.FullOutputWrap,
 		// 自动打开内置工具
 		AutoBuiltinTools: AutoBuiltinToolsOrDefault(c.AutoBuiltinTools),
@@ -1288,12 +1375,13 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		Media                  *mediaSettingsJSON `json:"media"`
 		// 固定分配下坏 IP 自动换的上限：旧数据没有这一项时为默认 10
 		ProxyPoolFixedAutoReplace *int `json:"proxy_pool_fixed_auto_replace"`
-		// 抗截断：旧数据没有这些字段时为默认值（开启、5 轮、partial、换写法 3 种、拦截不换号、包裹）
+		// 抗截断：旧数据没有这些字段时为默认值（开启、5 轮、partial、换写法 3 种、拦截不换号、结尾核对 fence,tag、包裹）
 		AntiTruncationEnabled          *bool  `json:"anti_truncation_enabled"`
 		AntiTruncationMaxRounds        *int   `json:"anti_truncation_max_rounds"`
 		AntiTruncationNonstreamFailure string `json:"anti_truncation_nonstream_failure"`
 		AntiTruncationBlockRetries     *int   `json:"anti_truncation_block_retries"`
 		AntiTruncationBlockSwitch      bool   `json:"anti_truncation_block_switch"`
+		AntiTruncationTailCheck        string `json:"anti_truncation_tail_check"`
 		FullOutputWrap                 *bool  `json:"full_output_wrap"`
 		// 自动打开内置工具：旧数据没有这一项时为默认 early
 		AutoBuiltinTools string `json:"auto_builtin_tools"`
@@ -1448,6 +1536,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		AntiTruncationNonstreamFailure: antiTruncationFailure,
 		AntiTruncationBlockRetries:     intOrDefault(value.AntiTruncationBlockRetries, defaultAntiTruncationBlockRetries),
 		AntiTruncationBlockSwitch:      value.AntiTruncationBlockSwitch,
+		AntiTruncationTailCheck:        AntiTruncationTailCheckOrDefault(value.AntiTruncationTailCheck),
 		FullOutputWrap:                 value.FullOutputWrap == nil || *value.FullOutputWrap,
 		// 自动打开内置工具：旧数据没有这一项时为默认 early
 		AutoBuiltinTools: AutoBuiltinToolsOrDefault(value.AutoBuiltinTools),
