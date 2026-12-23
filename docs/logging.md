@@ -1000,6 +1000,12 @@ Nano Banana 3（模型名含 `nano-banana-3`，或用它的目录别名请求）
 INFO  account@example.com  客户端最大输出 70000 超过模型单轮上限 65536，按 65536 发送（官网分段只在 Playground、能力码 91 的模型上进行）
 ```
 
+OpenAI Chat 与 Responses 请求里的 `top_k` 不是可用的非负整数时按没写处理，选号前写一条进度（INFO，来源为 `service`），访问日志的 `top_k` 为 `默认`。原因为 `<值> 不是可用的非负整数`、`不是数字`（不写客户端给的内容）或 `超出范围`：
+
+```text
+INFO  service  请求里的 top_k -1 不是可用的非负整数，已忽略，按模型目录的默认值
+```
+
 Omni（Interaction 模型）的 PNG、JPEG、WebP、HEIC、HEIF、BMP、TIFF 图片按官网直接内联发送（GIF 转为 PNG），不需要 Drive；带视频、音频、文档（及不能内联的图片）的请求按 Drive 授权选号（规则见 [protocol.md](protocol.md#omni-interaction)）。请求时间线另有这些进度，不进运行日志、也不逐个请求写 `账号切换`：
 
 | 进度 | 级别 | 含义 |

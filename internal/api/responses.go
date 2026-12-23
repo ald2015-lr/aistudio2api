@@ -24,6 +24,7 @@ type responsesRequest struct {
 	ToolChoice         json.RawMessage   `json:"tool_choice"`
 	Temperature        *float64          `json:"temperature"`
 	TopP               *float64          `json:"top_p"`
+	TopK               openAITopK        `json:"top_k"`
 	MaxOutputTokens    *int64            `json:"max_output_tokens"`
 	Reasoning          json.RawMessage   `json:"reasoning"`
 	Text               json.RawMessage   `json:"text"`
@@ -331,6 +332,7 @@ func (request responsesRequest) toGenerateRequest(id string) (aistudio.GenerateR
 	config := aistudio.GenerationConfig{
 		Temperature:     request.Temperature,
 		TopP:            request.TopP,
+		TopK:            request.TopK.value,
 		MaxOutputTokens: request.MaxOutputTokens,
 		VideoConfig:     request.VideoConfig.videoConfig(),
 	}
@@ -374,6 +376,8 @@ func (request responsesRequest) toGenerateRequest(id string) (aistudio.GenerateR
 		Config:   config,
 		Tools:    tools,
 		Truncate: request.Truncation == "auto",
+
+		InfoNotes: request.TopK.notes(),
 	}, inlineInstructions, nil
 }
 

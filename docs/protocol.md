@@ -2309,6 +2309,7 @@ Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录�
 | `tool_choice` | 省略/`auto`/`none`/`required`/指定函数 |
 | `web_search_options` | 对象，开启 Google Search；`search_context_size`（low/medium/high）与 `user_location` 以系统指令提示传给上游（软约束） |
 | `temperature`、`top_p` | 可选采样值 |
+| `top_k` | 扩展字段（OpenAI 没有这个参数，OpenAI SDK 的 `extra_body` 会合并到顶层）：非负整数，映射与 Anthropic 的 `top_k`、Gemini 的 `topK` 相同（generation config field 7），`0` 原样发送，值为整数的小数（`40.0`）按整数发送；省略或 `null` 时用模型目录的默认值；其他值（负数、带小数的数、大于 2147483647 的数、字符串等）按没写处理、请求日志写一行说明，不返回 400（Anthropic、Gemini、Interactions 照旧返回 400）。原先一律忽略 |
 | `max_tokens`、`max_completion_tokens` | 后者优先 |
 | `frequency_penalty`、`presence_penalty` | 接受任意值，忽略 |
 | `n` | 省略或 `1` |
@@ -2408,6 +2409,7 @@ Chat SSE 顺序：
 | `stream` | boolean |
 | `tools`、`tool_choice` | function、namespace 与 Google tools；namespace 内的 function 以 `命名空间.函数名` 的全名发给上游（不同命名空间可以有同名函数），调用结果还原为原函数名并以 `namespace` 字段标明所属命名空间，全名重复时返回 400；名为 `functions` 的命名空间是默认命名空间，其中的函数与顶层函数相同、按原名发送（与上游 Mag1cFall/AIStudio2API a68acad 相同，原先拼成 `functions.<名>`）；choice 为 auto/none/required/指定函数 |
 | `temperature`、`top_p`、`max_output_tokens` | 生成参数 |
+| `top_k` | 扩展字段，与 Chat 相同；响应对象不回显 |
 | `reasoning` | `{"effort":"..."}` |
 | `text` | `{"format":{"type":"text|json_object|json_schema","schema":...}}` |
 | `previous_response_id` | 已保存的前一响应 ID（节点写进状态库，服务重启后仍可续接，见下文“续接状态”） |

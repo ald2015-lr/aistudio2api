@@ -23,6 +23,7 @@ type chatRequest struct {
 	ToolChoice          json.RawMessage   `json:"tool_choice"`
 	Temperature         *float64          `json:"temperature"`
 	TopP                *float64          `json:"top_p"`
+	TopK                openAITopK        `json:"top_k"`
 	MaxTokens           *int64            `json:"max_tokens"`
 	MaxCompletionTokens *int64            `json:"max_completion_tokens"`
 	N                   *int64            `json:"n"`
@@ -297,6 +298,8 @@ func (request chatRequest) toGenerateRequest(id string) (aistudio.GenerateReques
 		Contents: contents,
 		Config:   config,
 		Tools:    tools,
+
+		InfoNotes: request.TopK.notes(),
 	}, nil
 }
 
@@ -1083,9 +1086,11 @@ func (request chatRequest) generationConfig() (aistudio.GenerationConfig, error)
 	}
 	// frequency_penalty、presence_penalty、logprobs、top_logprobs、logit_bias 上游没有对应参数，忽略：
 	// SillyTavern、LobeChat 等客户端常带非 0 的 penalty，经 new-api 原样转发，原先整个请求返回 400
+	// top_k 不是 OpenAI 的参数，但上游有：与 Anthropic、Gemini 入口一样发给上游，写得不对时忽略（见 openAITopK，Responses 同样）
 	config := aistudio.GenerationConfig{
 		Temperature:     request.Temperature,
 		TopP:            request.TopP,
+		TopK:            request.TopK.value,
 		ReasoningEffort: request.ReasoningEffort,
 		Seed:            request.Seed,
 		VideoConfig:     request.VideoConfig.videoConfig(),

@@ -417,6 +417,7 @@ APP_DIR=/path/to/app bash tools/diag_truncation.sh   # 指定程序目录（含 
 协议兼容（各项细节见 [Google AI Studio 协议规范](docs/protocol.md)）：
 
 - **忽略上游没有的参数**：OpenAI Chat 的 `frequency_penalty`、`presence_penalty`、`logprobs`、`logit_bias` 与 Gemini 的 `frequencyPenalty`、`presencePenalty`、`responseLogprobs`、`logprobs` 直接忽略，不再返回 400（SillyTavern、LobeChat、Open WebUI、Dify 常带非 0 的 penalty）；Chat 非流式响应的 `logprobs` 为 `null`。`n` 与 `candidateCount` 仍只接受 1。
+- **Chat 与 Responses 的 `top_k`**：OpenAI 没有这个参数，本服务作为扩展字段接受：写在请求体顶层（OpenAI SDK 放在 `extra_body`），与 Anthropic 的 `top_k`、Gemini 的 `topK` 一样发给上游，`0` 也原样发送，`40.0` 按 40 发送；不写或写 `null` 时用模型目录里的默认值。不是非负整数的值（例如有的客户端用 `-1` 表示不限）按没写处理，不返回 400，请求日志写一行 `请求里的 top_k …，已忽略`。行为变化：原先这一项一律被忽略，现在会生效。
 - **历史工具调用参数容错**：Chat `tool_calls` 与 Responses `function_call` 的 `arguments` 不是 JSON object（例如一次被截断的调用）时包成 `{"_raw":"<原文>"}` 发送，Cline、Roo、OpenCode 等客户端回放后会话不再每轮 400。
 - **Anthropic 服务端工具**：`web_search_*`、`web_fetch_*`、`code_execution_*` 按前缀识别任何日期版本；`tool_search_tool_*` 与 MCP toolset 定义直接忽略。`web_fetch` 的 `allowed_domains`、`blocked_domains` 仍返回 400。
 - **Anthropic 历史**：更换 API key、或会话从别的 Claude 渠道切过来时，web_search 历史按文本保留标题与 URL（摘要只从本服务签发的来源恢复），调用与结果缺一半、搜索失败结果，以及 web_fetch、code_execution、tool_search 等其他服务端工具的历史也都转成文本，不再返回 400；`document` 支持 `text`、`content` 与 `file`（`file_id`）来源，`image` 支持 `file` 来源。
