@@ -381,7 +381,7 @@ function autoToolTags(flags: Set<string>): TruncationTag[] {
   return tags
 }
 
-// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、拦截后换写法、略过一段、退回上一句与拦截后换号、工具包裹、官网续写中断、断流后重发、工具说明、
+// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、拦截后换写法、略过一段、退回上一句与拦截后换号、工具包裹、官网续写中断、断流后重发、核对没问成、工具说明、
 // 自动打开内置工具、联网识别、中断、结尾形态的顺序）。
 // 没有任何抗截断字段（旧记录、旧版服务端、不是生成请求）时为空
 export function requestTruncationTags(request: TruncationFields): TruncationTag[] {
@@ -495,6 +495,16 @@ export function requestTruncationTags(request: TruncationFields): TruncationTag[
       tone: 'info',
       values: {},
       help: 'logs.truncBreakRetryHelp',
+    })
+  }
+  // check_failed 为标记核对被上游拦截、断流或出错而没问成，或被护栏拦下、没有发出，按核对前的 stop 结束（能力码 91 的模型，docs/anti-truncation.md
+  // 3.5.3）；没问成而按没写完结束的不带它（结果标签已写明）
+  if (recovery?.flags.includes('check_failed')) {
+    tags.push({
+      key: 'logs.truncCheckFailed',
+      tone: 'info',
+      values: {},
+      help: 'logs.truncCheckFailedHelp',
     })
   }
   if (

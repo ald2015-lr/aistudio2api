@@ -368,11 +368,24 @@ func TestWrapSkipReasons(t *testing.T) {
 			request.Contents = append(request.Contents, Content{Role: RoleAssistant, Parts: []Part{{Text: "开头已经写了"}}})
 			return nil
 		}},
-		{name: "官网续写", reason: "官网续写计划", edit: func(request *GenerateRequest, model *Model, defaults *GenerationDefaults) context.Context {
+		{name: "官网续写", reason: "有官网续写能力的模型", marker: true, edit: func(request *GenerateRequest, model *Model, defaults *GenerationDefaults) context.Context {
 			model.Capabilities["output_continuation"] = true
 			defaults.ContinuedOutputTokens = 1048576
 			defaults.MaxOutputTokens = 65536
 			request.LongOutputDefaultTokens = 100000
+			return nil
+		}},
+		{name: "官网续写的模型，总上限不超过一段", reason: "有官网续写能力的模型", marker: true, edit: func(request *GenerateRequest, model *Model, defaults *GenerationDefaults) context.Context {
+			model.Capabilities["output_continuation"] = true
+			defaults.ContinuedOutputTokens = 1048576
+			defaults.MaxOutputTokens = 65536
+			request.LongOutputDefaultTokens = 32768
+			return nil
+		}},
+		{name: "官网续写的模型，不延长", reason: "有官网续写能力的模型", marker: true, edit: func(request *GenerateRequest, model *Model, defaults *GenerationDefaults) context.Context {
+			model.Capabilities["output_continuation"] = true
+			defaults.ContinuedOutputTokens = 1048576
+			request.LongOutputDefaultTokens = 0
 			return nil
 		}},
 	} {

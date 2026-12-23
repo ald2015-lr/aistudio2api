@@ -653,9 +653,9 @@ func TestEndMarkerInjection(t *testing.T) {
 	}
 }
 
-// TestEndMarkerScope 加不加（3.3 表、3.5.1）：必须调用或指定函数、结构化输出、官网续写计划、建不出计划（目录没有单轮上限、要求非文本输出）时
-// 请求体里没有标记规则，写一行"不加结束标记：<原因>"；带函数声明、Google 内置工具（含 -online 的联网搜索）、tool_choice=none、历史里有函数调用、
-// 停止序列，以及 LONG_OUTPUT_MAX_TOKENS=0 且客户端没给上限（只救援计划）的请求照常加、照常删
+// TestEndMarkerScope 加不加（3.3 表、3.5.1）：必须调用或指定函数、结构化输出、建不出计划（目录没有单轮上限、要求非文本输出）时请求体里没有标记规则，
+// 写一行"不加结束标记：<原因>"，官网续写计划上的前两种与救援轮数为 0 时同样不加；官网续写计划、带函数声明、Google 内置工具（含 -online 的联网搜索）、
+// tool_choice=none、历史里有函数调用、停止序列，以及 LONG_OUTPUT_MAX_TOKENS=0 且客户端没给上限（只救援计划）的请求照常加、照常删
 func TestEndMarkerScope(t *testing.T) {
 	argon, argonDefaults := longArgonModel()
 	stop := longStream(longTextFrame("回答。", false), longFinishFrame(1, "", 10, 5, 15))
@@ -671,6 +671,9 @@ func TestEndMarkerScope(t *testing.T) {
 			*request = prepared
 		}
 	}
+	// official 把总上限设到 32768 以上：能力码 91 的模型建官网续写计划
+	official := func(request *GenerateRequest) { request.Model, request.LongOutputDefaultTokens = argon.ID, 65536 }
+	argon.Capabilities["function_declarations"] = true
 	for _, test := range []struct {
 		name     string
 		model    *Model
@@ -685,9 +688,23 @@ func TestEndMarkerScope(t *testing.T) {
 		{name: "指定函数", prepare: prepareTools(guardTools("required", guardFunction, false)), stream: called, skip: "必须调用或指定函数"},
 		{name: "结构化输出", prepare: func(request *GenerateRequest) { request.Config.ResponseMIMEType = "application/json" },
 			stream: longStream(longTextFrame(`{"a":1}`, false), longFinishFrame(1, "", 10, 5, 15)), skip: "结构化输出"},
-		{name: "官网续写计划", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
-			request.Model, request.LongOutputDefaultTokens = argon.ID, 65536
-		}, skip: "官网续写计划"},
+		{name: "官网续写计划", model: &argon, defaults: &argonDefaults, prepare: official},
+		{name: "官网续写计划，历史里有函数调用", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
+			official(request)
+			request.Contents = markerHistory()
+		}, history: 1},
+		{name: "官网续写计划，结构化输出", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
+			official(request)
+			request.Config.ResponseMIMEType = "application/json"
+		}, skip: "结构化输出"},
+		{name: "官网续写计划，必须调用", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
+			official(request)
+			prepareTools(guardTools("required", "", false))(request)
+		}, stream: called, skip: "必须调用或指定函数"},
+		{name: "官网续写计划，救援轮数为 0", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
+			official(request)
+			request.AntiTruncation = &AntiTruncationOptions{}
+		}, skip: endMarkerNoRoundsSkip},
 		{name: "目录没有单轮上限", defaults: &GenerationDefaults{}, prepare: func(request *GenerateRequest) {
 			request.Config.MaxOutputTokens = clientMax(8192)
 		}, skip: "建不出续写计划（模型目录没有单轮输出上限）"},
@@ -1309,7 +1326,7 @@ func TestEndMarkerBeforeToolCall(t *testing.T) {
 	}
 }
 
-// TestEndMarkerUnmarkedKeepsLiteral 范围内但不加标记的 long- 请求（结构化输出、必须调用、官网续写计划、建不出计划）不改模型输出：过滤器只挂在
+// TestEndMarkerUnmarkedKeepsLiteral 范围内但不加标记的 long- 请求（结构化输出、必须调用、建不出计划、官网续写计划而救援轮数为 0）不改模型输出：过滤器只挂在
 // 加了标记的轮上，模型自己在结尾写的 [[END]] 原样交给客户端，以 stop 结束、不发核对轮
 func TestEndMarkerUnmarkedKeepsLiteral(t *testing.T) {
 	argon, argonDefaults := longArgonModel()
@@ -1331,8 +1348,9 @@ func TestEndMarkerUnmarkedKeepsLiteral(t *testing.T) {
 			}
 			request.Tools = prepared.Tools
 		}, stream: longStream(longTextFrame("查一下。\n[[END]]", false), guardCallFrame, stop), text: "查一下。\n[[END]]"},
-		{name: "官网续写计划", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
+		{name: "官网续写计划，救援轮数为 0", model: &argon, defaults: &argonDefaults, prepare: func(request *GenerateRequest) {
 			request.Model, request.LongOutputDefaultTokens = argon.ID, 65536
+			request.AntiTruncation = &AntiTruncationOptions{}
 		}, stream: longStream(longTextFrame("回答。\n[[END]]", false), stop), text: "回答。\n[[END]]"},
 		{name: "目录没有单轮上限", defaults: &GenerationDefaults{}, prepare: func(request *GenerateRequest) {
 			request.Config.MaxOutputTokens = clientMax(8192)

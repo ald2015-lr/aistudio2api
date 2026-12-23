@@ -731,6 +731,32 @@ describe('requestTruncationTags', () => {
       ['未救回，按 length 返回（prohibited_content、上游静默）'],
     )
   })
+  test('核对没问成：只按 recovery 的 check_failed 显示，排在断流后重发之后、工具说明之前', () => {
+    const tags = requestTruncationTags({
+      rounds: 4,
+      recovery: 'recovered:marker,interrupted;break_retry,check_failed,hint',
+    })
+    assert.deepEqual(texts(tags), {
+      zh: ['已续写 3 轮（核对、断流）', '断流后重发同一轮', '核对没问成', '已加工具说明'],
+      en: [
+        'Continued 3 round(s) (marker check, stream break)',
+        'Round resent after a break',
+        'Check got no answer',
+        'Tool notice added',
+      ],
+    })
+    assert.equal(tags[2]!.tone, 'info')
+    assert.equal(tags[2]!.help, 'logs.truncCheckFailedHelp')
+    assert.deepEqual(
+      texts(
+        requestTruncationTags({
+          recovery: 'partial:marker,prohibited_content',
+          req_flags: 'long,check_failed',
+        }),
+      ).zh,
+      ['未救回，按 length 返回（核对、prohibited_content）'],
+    )
+  })
   test('只输出了图片的最后一段不算中断（记录里看不到媒体）', () => {
     assert.deepEqual(
       texts(requestTruncationTags({ interrupts: '1.f=other,v0,t0;2.g=stop,v0,t0' })).zh,

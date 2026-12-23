@@ -852,7 +852,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	sameCause := sameCauseGuardFrom(ctx)
 	// plan 为 long-、full- 请求的续写计划（经 Playground 与 Build 发送时建，第 4 步起 Build 也建；按第一次发送的线格式请求算一次，重新生成与
 	// 改回补用户消息的重发复用，见 newContinuationPlanFor）：建出计划即在抗截断范围内；建不出时与普通请求完全相同，并报告一次原因。在结束标记
-	// 注入之前算：只有建出允许续写的模拟续写计划（续写循环里才有删标记的过滤器）时才加标记（docs/anti-truncation.md 3.5.1）。Build 不建官网续写计划
+	// 注入之前算：只有建出允许续写的计划（官网续写或模拟续写，续写循环里才有删标记的过滤器）时才加标记（docs/anti-truncation.md 3.5.1）。Build 不建
+	// 官网续写计划
 	var plan *longOutputPlan
 	planSkip := ""
 	// legacy 为抗截断关闭的 long- 请求（ANTI_TRUNCATION_ENABLED=false，见 legacy_long.go）：按抗截断之前的规则，不建续写计划、不包裹、不加结束标记，
@@ -1646,6 +1647,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					// 交出前已因 MALFORMED_RESPONSE 重新生成过：交出后再出现视为“再次出现”，不续写（判定表第 7a 行）。记在请求级的
 					// 同因护栏上：换号之后的尝试与额度用完改用其他模型同样算（重新生成次数每次 generateForModel 运行各建一份，不能记在那里）
 					sameCause.noteMalformedRegeneration()
+				}
+				if kind == regenerateBlocked {
+					// 交出前已被上游内容拦截过一次：之后的核对没问成时不能照核对前的 stop 结束（docs/anti-truncation.md 3.5.3）。同样记在请求级的同因护栏上
+					sameCause.noteBlockRegeneration()
 				}
 				note(fmt.Sprintf("客户端还没收到内容，同账号重新生成 | 第 %d/%d 次 | %s | 输入=%s", sequence, regenerationLimit, reason, input))
 				if hint != "" {

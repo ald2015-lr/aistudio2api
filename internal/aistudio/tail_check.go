@@ -23,6 +23,10 @@ import (
 //     窗口要凑到去掉重叠之后仍有 1KB 才放行（seamGuard.gated），接缝扣着开头时到达的非正文事件也先扣着（decodeRounds 的 deferred），按到达顺序插回
 //     放行的正文，本轮结束时只跟着收口检查真放行、以完成帧 stop 结束的回复交出，不绕过收口检查。
 //
+// 有官网续写能力的模型（能力码 91，经 Playground 发送，longOutputPlan.continued）另有两条（docs/anti-truncation.md 3.5.5）：核对轮被上游拦截时不进拦截
+// 救援阶梯、不重发，回复就此结束（guard）；本请求之前被内容拦截过、P2 轮又失败、结构还开着时不退回核对前的 stop，写出的字照交（shapeGate.keep），
+// 断开的照普通救援轮接着续写，其余按没写完结束（length）。标记核对与 P1 轮没问成时怎样结束见 checkEnding。
+//
 // 核对轮（P1、P2）的接缝按发出时的结尾形态（rescueRun.shapeBefore，新口径）认代码块（seamGuard.useShapeFence：结束标记过滤器的 nextFence 认不出列表里、
 // 引用里与缩进 4 格以上的栅栏），包裹时第一段前面只补一个换行（wrapRound.lineBreak）；停在标签头里时接缝不补空格（seamGuard.tagHead）。
 //
@@ -272,10 +276,10 @@ func wrapShapeInstruction(check shapeCheck) string {
 
 // shapeVerdict 判断照上游结束的这一轮要不要另发结尾核对（P2，判定表第 1a 行，docs/anti-truncation.md 3.5.5）：调用方已判定为 actionEnd 且模型表示写完
 // （标记在结尾，或包裹 W2）、结尾核对开着、救援轮数不为 0。返回要点名的结构；不发时为 nil，skip 为要写 LT2 的原因（空为不写）。先判这一轮的内容
-// 与请求形态（本轮有调用或媒体、策略提示帧嫌疑、读不出的结束原因、没有可见正文、还可能被重新生成、官网续写、结构化输出、必须调用）与结构是否
-// 没闭合，不满足时不写日志；被触发口径的附加规则拦下的写那条原因；然后依次判本请求已核对过结尾（不写日志：请求结束时一定记 tail_unclosed）、完成帧
-// stop（之后流尾报不可续写的错误时写 LT2）、出现过 MALFORMED_RESPONSE 与三条小护栏（救援轮数、剩余输出额度、64 轮）。不经 guard：guard 会把
-// 写完了的回复改成 partial
+// 与请求形态（本轮有调用或媒体、策略提示帧嫌疑、读不出的结束原因、没有可见正文、还可能被重新生成、官网续写的前几段交出过调用或媒体、结构化输出、
+// 必须调用）与结构是否没闭合，不满足时不写日志；被触发口径的附加规则拦下的写那条原因；然后依次判本请求已核对过结尾（不写日志：请求结束时一定记
+// tail_unclosed）、完成帧 stop（之后流尾报不可续写的错误时写 LT2）、出现过 MALFORMED_RESPONSE 与三条小护栏（救援轮数、剩余输出额度、64 轮）。
+// 不经 guard：guard 会把写完了的回复改成 partial
 func (run *rescueRun) shapeVerdict(
 	plan *longOutputPlan, request GenerateRequest, outcome roundOutcome, remaining int64, round int, autoPending bool,
 ) (*shapeCheck, string) {
@@ -283,7 +287,7 @@ func (run *rescueRun) shapeVerdict(
 	switch {
 	case outcome.tools, outcome.policy, outcome.unreadable, outcome.visible == 0, !outcome.delivered && outcome.round == 0, autoPending:
 		return nil, ""
-	case plan.official, plan.structured, request.Tools.ToolConfig.Mode == "required":
+	case outcome.called, plan.structured, request.Tools.ToolConfig.Mode == "required":
 		return nil, ""
 	case outcome.shapeCand == nil && outcome.shapeSkip == "":
 		return nil, ""
@@ -445,7 +449,8 @@ func shapeStopRewritable(stop string) bool {
 // shapeGate 为结尾核对轮（P2）的收口检查（docs/anti-truncation.md 3.5.5）：这一轮的回复整轮落在接缝窗口里时，在接缝处理之后、结束标记过滤之前看一遍。
 // prefill、base 为客户端预填充与核对前已写的正文，before 为核对前的结尾形态，marker 为这一轮加了结束标记；dropped 为丢掉的字节数，trimmed 为去掉的
 // 前言字节数；passed 为真放行了回复（第 2 条的包裹 more=true，或第 4 条收住了结构）：接缝扣着的非正文事件只跟着这样的回复交出（见 decodeRounds
-// 的 deferred），空白、只回标记或被丢掉的回复不带它们
+// 的 deferred），空白、只回标记或被丢掉的回复不带它们。keep 为这一轮没有以完成帧 stop 结束时，本来要丢掉的回复照样放行：有官网续写能力的模型、本请求
+// 之前被内容拦截过时，这样的回复不按核对前的 stop 结束，已写的字不能丢
 type shapeGate struct {
 	prefill, base string
 	before        replytail.Result
@@ -453,6 +458,7 @@ type shapeGate struct {
 	dropped       int
 	trimmed       int
 	passed        bool
+	keep          bool
 }
 
 // apply 处理接缝放行的这一轮正文，返回要放行的部分：
@@ -461,7 +467,7 @@ type shapeGate struct {
 //  3. body 第一行像前言（preambleLike）、其余只有闭合写法时去掉第一行（保留它后面的换行；核对前的正文以换行结尾时连换行一起去掉）；
 //  4. 本轮以完成帧 stop 结束（complete）时至少收住一个核对前没闭合的结构就放行（之后另开的新结构不影响，请求结束时记 tail_unclosed）；没有以 stop
 //     结束时只有闭合写法、并且真收住了至少一个结构才放行（补上的闭合是安全的，写到一半的正文不是；粘在上一行末尾、实际没闭合的栅栏也不是）；
-//  5. 其余只放行结尾的标记（过滤器照样删掉、记“标记在结尾”），body 丢掉
+//  5. 其余只放行结尾的标记（过滤器照样删掉、记“标记在结尾”），body 丢掉；keep 而本轮没有以 stop 结束时原样放行（含前言）
 func (gate *shapeGate) apply(text string, complete, moreTrue bool) string {
 	body, trailer := text, ""
 	if gate.marker {
@@ -488,7 +494,11 @@ func (gate *shapeGate) apply(text string, complete, moreTrue bool) string {
 		gate.passed = true
 		return body + trailer
 	}
-	gate.dropped, gate.trimmed = len(body), 0
+	gate.trimmed = 0
+	if gate.keep && !complete {
+		return text
+	}
+	gate.dropped = len(body)
 	return trailer
 }
 

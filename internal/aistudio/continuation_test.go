@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -384,7 +385,8 @@ func TestFrameDecoderContinuation(t *testing.T) {
 	}
 }
 
-// TestOfficialContinuationRounds 官网续写在同一账号上连发三轮：第二、三轮带上一轮最近的续写 token、累计上限递增、省略根 field 11；
+// TestOfficialContinuationRounds 官网续写在同一账号上连发三轮：第二、三轮带上一轮最近的续写 token、累计上限递增、省略根 field 11，其余（含系统指令里的
+// 结束标记规则）与第一轮逐字节相同；
 // 各轮正文接成一条流，用量与结束事件只在最后发一次（输入取最后一轮，正文累加，总量为最后一轮总量加之前各轮的输出）。
 // 第二轮（官网续写的延长轮）中途断流（第 6 步，判定表第 10、22 行）：第三轮起改用模拟续写（不带续写 token、恢复根 field 11、不写 field 46），
 // 模型轮为前两轮的全部正文；第三轮再断一次（流尾 500）第四轮仍是模拟续写（不再切回）；用量前两轮按官网方式、之后按模拟方式合并
@@ -409,8 +411,12 @@ func TestOfficialContinuationRounds(t *testing.T) {
 		if len(body) > 10 && body[10] != nil || config[45] != float64(1) || config[3] != want.limit || calls[index].account != longTestAccount {
 			t.Fatalf("第 %d 轮请求不对: %v", index+1, body)
 		}
-		if want.token == "" && len(body) != 5 || want.token != "" && (len(body) != 17 || body[16] != want.token) {
+		if want.token == "" && len(body) != 6 || want.token != "" && (len(body) != 17 || body[16] != want.token) {
 			t.Fatalf("第 %d 轮续写 token 不对: %v", index+1, body)
+		}
+		config[3] = float64(32768)
+		if !reflect.DeepEqual(body[:6], calls[0].body[:6]) || !strings.Contains(fmt.Sprint(body[5]), endMarkerInstruction) {
+			t.Fatalf("第 %d 轮除输出上限与续写 token 外应与第一轮相同: %v", index+1, body)
 		}
 	}
 	if len(summary.usages) != 1 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {

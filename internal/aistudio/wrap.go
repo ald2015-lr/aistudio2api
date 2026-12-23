@@ -20,8 +20,9 @@ import (
 // 适用条件（wrapEligible，3.6.2 的 12 条）：带 full-、包裹开着（FULL_OUTPUT_WRAP，默认开，经 AntiTruncationOptions.WrapDisabled 传入）、本次经
 // Playground 或 Build 发送（第 4 步 at4b 起 Build 也包裹，3.6.9；模型经 Interaction 通道生成时不包裹）、模型目录有 function_declarations 能力且建得起
 // 续写计划、客户端没有函数声明且 tool_choice 不是 none、没有 Google 内置工具（Build 上同样不包裹，不会写出 ANY + googleSearch）、不是结构化输出、
-// 纯文本、历史里没有函数调用或函数结果、历史不以模型轮结尾、不是官网续写计划、本请求还没有降级、本模型（按通道）没有因连续 3 次“发一段就停”暂停
-// 包裹（进程内记忆，见 wrap_pause.go）。
+// 纯文本、历史里没有函数调用或函数结果、历史不以模型轮结尾、模型在 Playground 上没有官网续写能力（能力码 91：一次 final 调用整段到达，被拦截切断时
+// 整段都没了，普通正文能留到断处；经 Build 发送时照样包裹）、本请求还没有降级、本模型（按通道）没有因连续 3 次“发一段就停”暂停包裹（进程内记忆，
+// 见 wrap_pause.go）。
 // 不满足时照常加结束标记（第一层）并写一次 `工具包裹 | 不包裹：<原因>`，满足时写 `工具包裹 | 已启用 | 声明=final`。
 //
 // Build 上的包裹（3.6.9）：注入、拆包、判定、回执续接、拼接去重与降级都与 Playground 相同（续写循环两个通道共用，见 continuation.go 的 roundWire）；
@@ -283,8 +284,8 @@ func wrapEligible(
 		return "历史里有函数调用或函数结果", true
 	case prefillMessageIndex(request.Contents) >= 0:
 		return "历史以模型轮结尾（客户端预填充或“继续”）", true
-	case plan.official:
-		return "官网续写计划", true
+	case plan.continued:
+		return "有官网续写能力的模型", true
 	case !paused.IsZero():
 		return wrapPausedReason(paused), true
 	}

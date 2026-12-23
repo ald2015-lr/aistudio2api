@@ -205,8 +205,13 @@ func TestPlainOfficialGroundingAcrossRounds(t *testing.T) {
 	}
 	replies := map[string]string{}
 	for _, prefix := range []string{"", "long-"} {
+		second := "第二段"
+		if prefix != "" {
+			// long- 请求加了结束标记：听话的模型写在结尾（网关删掉），不另发核对
+			second += "\n[[END]]"
+		}
 		upstream := &longRuntimeUpstream{streams: []string{
-			round("第一段", "https://example.com/a", 2, "tok-1"), round("第二段", "https://example.com/b", 1, ""),
+			round("第一段", "https://example.com/a", 2, "tok-1"), round(second, "https://example.com/b", 1, ""),
 		}}
 		service := plainOfficialService(t, upstream)
 		status, body, _ := plainOfficialPost(t, service, "/v1beta/models/"+prefix+plainOfficialModelID+":generateContent",

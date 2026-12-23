@@ -86,13 +86,14 @@ func assertSimulatedWire(t *testing.T, call longCall, label string) {
 	}
 }
 
-// assertContinuationContents 断言模拟续写的这一轮历史末尾是逐字等于已写正文的模型轮加 ContinuationPrompt 原文
+// assertContinuationContents 断言模拟续写的这一轮历史末尾是逐字等于已写正文的模型轮加续写提示（ContinuationPrompt 原文与结束标记那一句：官网续写计划
+// 从第一段起就加了标记）
 func assertContinuationContents(t *testing.T, call longCall, written string, label string) {
 	t.Helper()
 	contents := call.request.Contents
 	count := len(contents)
 	if count < 3 || contents[count-2].Role != RoleAssistant || len(contents[count-2].Parts) != 1 || contents[count-2].Parts[0].Text != written ||
-		contents[count-1].Role != RoleUser || contents[count-1].Parts[0].Text != ContinuationPrompt {
+		contents[count-1].Role != RoleUser || contents[count-1].Parts[0].Text != markedContinuationPrompt {
 		t.Fatalf("%s的历史末尾应是已写正文 %q 的模型轮加续写提示: %+v", label, written, contents)
 	}
 }
@@ -189,7 +190,7 @@ func TestOfficialBreakSwitchesToSimulated(t *testing.T) {
 				!strings.Contains(lines[0], "下一步="+ContinuationSimulatedAfterOfficial+"第 2 轮") || strings.Contains(lines[0], "tok-mid") {
 				t.Fatalf("中断记录日志行 = %v", lines)
 			}
-			if text := run.record.String(); text != "1.f=no_finish_frame,d,v9,t0;2.r=stop,d,v12,t0" {
+			if text := run.record.String(); text != "1.f=no_finish_frame,d,v9,t0;2.r=stop,d,v20,t0" {
 				t.Fatalf("中断记录 = %q", text)
 			}
 		})
@@ -525,7 +526,7 @@ func TestOfficialBreakSafetyRules(t *testing.T) {
 				name: "官网续写的这一轮被拦截改为也救", streams: []string{
 					longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 10, 100, 110)),
 					longStream(longTextFrame("第二段", false), longFinishFrame(3, "", 10, 5, 15)),
-					longStream(longTextFrame("第三段。", false), longFinishFrame(1, "", 10, 5, 15)),
+					longStream(longTextFrame("第三段。\n[[END]]", false), longFinishFrame(1, "", 10, 5, 15)),
 				},
 				calls: 3, text: "第一段第二段第三段。", finish: "stop", result: "recovered", recovery: "recovered:extend,safety;official_break",
 				switched: true, officialRounds: 2,
@@ -533,7 +534,7 @@ func TestOfficialBreakSafetyRules(t *testing.T) {
 			{
 				name: "官网续写第一轮被拦截改为也救", streams: []string{
 					longStream(longTextFrame("第一段", false), longFinishFrame(8, "", 10, 5, 15)),
-					longStream(longTextFrame("第二段。", false), longFinishFrame(1, "", 10, 5, 15)),
+					longStream(longTextFrame("第二段。\n[[END]]", false), longFinishFrame(1, "", 10, 5, 15)),
 				},
 				calls: 2, text: "第一段第二段。", finish: "stop", result: "recovered", recovery: "recovered:prohibited_content;official_break",
 				switched: true,
@@ -545,7 +546,7 @@ func TestOfficialBreakSafetyRules(t *testing.T) {
 			{
 				name: "切换后的救援轮被拦截改为也救", streams: []string{broken,
 					longStream(longTextFrame("第二段", false), longFinishFrame(3, "", 10, 5, 15)),
-					longStream(longTextFrame("第三段。", false), longFinishFrame(1, "", 10, 5, 15)),
+					longStream(longTextFrame("第三段。\n[[END]]", false), longFinishFrame(1, "", 10, 5, 15)),
 				},
 				calls: 3, text: "第一段第二段第三段。", finish: "stop", result: "recovered", recovery: "recovered:interrupted,safety;official_break", switched: true,
 			},
@@ -562,7 +563,7 @@ func TestOfficialBreakSafetyRules(t *testing.T) {
 			{
 				name: "切换后第一次 MALFORMED_RESPONSE", streams: []string{
 					broken, longStream(longTextFrame("第二段", false), longFinishFrame(19, "", 10, 5, 15)),
-					longStream(longTextFrame("第三段。", false), longFinishFrame(1, "", 10, 5, 15)),
+					longStream(longTextFrame("第三段。\n[[END]]", false), longFinishFrame(1, "", 10, 5, 15)),
 				},
 				calls: 3, text: "第一段第二段第三段。", finish: "stop", result: "recovered", recovery: "recovered:interrupted,malformed_response;official_break",
 				switched: true,
@@ -766,7 +767,7 @@ func TestOfficialBreakCodeExecutionHistory(t *testing.T) {
 	}
 	assertSimulatedWire(t, run.calls[1], "切换后的救援轮")
 	contents := run.calls[1].request.Contents
-	if len(contents) != 3 || contents[1].Role != RoleAssistant || contents[2].Role != RoleUser || contents[2].Parts[0].Text != ContinuationPrompt {
+	if len(contents) != 3 || contents[1].Role != RoleAssistant || contents[2].Role != RoleUser || contents[2].Parts[0].Text != markedContinuationPrompt {
 		t.Fatalf("救援轮的对话 = %+v", contents)
 	}
 	parts := contents[1].Parts

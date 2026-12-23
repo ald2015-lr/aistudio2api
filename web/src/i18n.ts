@@ -207,6 +207,9 @@ const zhCN = {
   'logs.truncBreakRetry': '断流后重发同一轮',
   'logs.truncBreakRetryHelp':
     '续写轮因断流、上游静默、5xx 或浏览器无回应而一个字都没写出来，把同一轮原样再发了一次（最多连续 2 次，每次照占一轮救援名额；同一种断流连续 2 次就停）',
+  'logs.truncCheckFailed': '核对没问成',
+  'logs.truncCheckFailedHelp':
+    '回复以 stop 结束却缺结束标记，多问一句“写完没有”的核对轮被上游拦截、断流或出错，或因救援轮数用完、剩余额度不足等没有发出，没有得到回答；核对前已写的内容不变，照核对前的 stop 结束（能力码 91 的模型，如 gemini-4-argon）',
   'logs.truncHint': '已加工具说明',
   'logs.truncHintHelp':
     '模型想调用工具（没开工具却要求联网等）而中断，重新生成或续写时告诉它本次没有可用工具',
@@ -567,7 +570,7 @@ const zhCN = {
     '默认 fence,tag。回复以“写完了”结束（结尾有结束标记 [[END]]，或工具包裹标明写完），最后的代码块或自定义标签却没有闭合时，再发一轮核对，请模型只补上闭合，或者接着写完：fence 为代码块，tag 为自定义标签（只认系统提示、对话或回复里写过闭合形式的，例如状态栏 <status>…</status>；<details> 等 HTML 标签不算），也可以只写其中一个，逗号分隔；off 关闭。每个请求最多 1 次，占一个救援轮数；缺结束标记时与结束标记核对合成一轮；救援轮数用完等发不出、或这一轮失败时按原来的结果交出，不会因此变成“没写完”。没有语言名的 ~~~ 常被当作分隔线，不核对。请求卡片的原因写“结尾代码块没闭合”“结尾标签没闭合”。对应 ANTI_TRUNCATION_TAIL_CHECK。',
   'settings.fullOutputWrap': 'full- 用工具包裹',
   'settings.fullOutputWrapHelp':
-    '开启（默认）时，能包裹的 full- 请求让模型通过内部函数 final 分段交付、写完的那一段标明写完，网关据此判断有没有写完并还原成普通文字，客户端看不到函数调用。只包模型输出：客户端写的用户消息、系统提示与历史原文一字不改，只在系统指令末尾追加一段交付格式说明；降级后的续写轮去掉 final。带函数声明、Google 内置工具（含 -online）、结构化输出、tool_choice=none、历史里有函数调用或以模型轮结尾、官网续写模型的请求不包裹（能加结束标记的改用结束标记）；模型不配合（发一段就停等）时本请求自动降级为结束标记，同一模型连续 3 次发一段就停时暂停包裹 30 分钟。关闭后 full- 一律改用结束标记 [[END]]，缺标记时发一轮核对。对应 FULL_OUTPUT_WRAP。',
+    '开启（默认）时，能包裹的 full- 请求让模型通过内部函数 final 分段交付、写完的那一段标明写完，网关据此判断有没有写完并还原成普通文字，客户端看不到函数调用。只包模型输出：客户端写的用户消息、系统提示与历史原文一字不改，只在系统指令末尾追加一段交付格式说明；降级后的续写轮去掉 final。带函数声明、Google 内置工具（含 -online）、结构化输出、tool_choice=none、历史里有函数调用或以模型轮结尾的请求，以及经 Playground 发给官网续写模型（能力码 91）的请求不包裹（能加结束标记的改用结束标记）；模型不配合（发一段就停等）时本请求自动降级为结束标记，同一模型连续 3 次发一段就停时暂停包裹 30 分钟。关闭后 full- 一律改用结束标记 [[END]]，缺标记时发一轮核对。对应 FULL_OUTPUT_WRAP。',
   'settings.invalidAntiTruncationMaxRounds': '每个请求最多救援轮数应为 0 到 8 的整数',
   'settings.invalidAntiTruncationBlockRetries': '内容拦截后最多再换几种写法应为 0 到 3 的整数',
   'settings.invalidAntiTruncationTailCheck':
@@ -2748,6 +2751,9 @@ const en: Record<TranslationKey, string> = {
   'logs.truncBreakRetry': 'Round resent after a break',
   'logs.truncBreakRetryHelp':
     'A continuation round wrote nothing because of a stream break, upstream silence, a 5xx or an unresponsive browser, so the same round was sent again unchanged (at most twice in a row, each one taking a rescue round; the same kind of break twice in a row stops the rescue)',
+  'logs.truncCheckFailed': 'Check got no answer',
+  'logs.truncCheckFailedHelp':
+    'The reply ended with stop but without the completion marker, and the extra round asking whether it was finished was blocked upstream, broke off, failed or could not be sent (rescue rounds used up, too little output budget left and so on), so there was no answer; what was already written stays as it is and the reply ends with the earlier stop (models with capability 91, such as gemini-4-argon)',
   'logs.truncHint': 'Tool notice added',
   'logs.truncHintHelp':
     'The model broke off while trying to call a tool (for example asked to go online without tools), so regeneration or continuation told it that no tools are available this time',
@@ -3121,7 +3127,7 @@ const en: Record<TranslationKey, string> = {
     'Default fence,tag. When a reply ends as finished (with the end marker [[END]], or marked finished through tool wrapping) but its last code block or custom tag was never closed, one more check round asks the model to only add the closing, or to continue and finish: fence is code blocks, tag is custom tags (only those whose closing form appears in the system prompt, the conversation or the reply, such as a status bar <status>...</status>; HTML tags such as <details> do not count); either one alone also works, separated by commas; off turns it off. At most once per request, using one rescue round; when the end marker is missing it is merged with the end-marker check into one round; when it cannot be sent (for example the rescue rounds are used up) or that round fails, the reply is returned as it was and is not turned into an unfinished one. A ~~~ line without a language name is often used as a divider and is not checked. Request cards show "unclosed code block at the end" or "unclosed tag at the end" as the cause. Same as ANTI_TRUNCATION_TAIL_CHECK.',
   'settings.fullOutputWrap': 'Tool wrapping for full-',
   'settings.fullOutputWrapHelp':
-    "When on (default), full- requests that can be wrapped have the model deliver the reply in chunks through the internal function final and mark the chunk that finishes the reply; the gateway uses this to tell whether the reply is finished and turns it back into plain text, so the client never sees the function call. Only the model output is wrapped: the client's user messages, system prompt and history are left as written, and only a delivery-format note is appended to the system instruction; after a fallback, continuation rounds drop final. Requests with function declarations, Google built-in tools (including -online), structured output, tool_choice=none, function calls in the history or a trailing model turn, and models with official continuation are not wrapped (they use the end marker where it applies). When the model does not cooperate (for example stops after one chunk) the request falls back to the end marker, and a model that stops after one chunk 3 times in a row is not wrapped for 30 minutes. When off, full- always uses the end marker [[END]] with one check round when it is missing. Same as FULL_OUTPUT_WRAP.",
+    "When on (default), full- requests that can be wrapped have the model deliver the reply in chunks through the internal function final and mark the chunk that finishes the reply; the gateway uses this to tell whether the reply is finished and turns it back into plain text, so the client never sees the function call. Only the model output is wrapped: the client's user messages, system prompt and history are left as written, and only a delivery-format note is appended to the system instruction; after a fallback, continuation rounds drop final. Requests with function declarations, Google built-in tools (including -online), structured output, tool_choice=none, function calls in the history or a trailing model turn, and requests sent through Playground to models with official continuation (capability 91), are not wrapped (they use the end marker where it applies). When the model does not cooperate (for example stops after one chunk) the request falls back to the end marker, and a model that stops after one chunk 3 times in a row is not wrapped for 30 minutes. When off, full- always uses the end marker [[END]] with one check round when it is missing. Same as FULL_OUTPUT_WRAP.",
   'settings.invalidAntiTruncationMaxRounds':
     'Rescue rounds per request must be an integer from 0 to 8',
   'settings.invalidAntiTruncationBlockRetries':

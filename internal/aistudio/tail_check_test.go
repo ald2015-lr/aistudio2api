@@ -751,7 +751,10 @@ func TestTailCheckVerdict(t *testing.T) {
 		{name: "读不出的结束原因", modify: func(o *roundOutcome, _ *rescueRun, _ *longOutputPlan, _ *GenerateRequest) { o.unreadable = true }, left: 1000},
 		{name: "没有可见正文", modify: func(o *roundOutcome, _ *rescueRun, _ *longOutputPlan, _ *GenerateRequest) { o.visible = 0 }, left: 1000},
 		{name: "兜底信号还没消费", left: 1000, pending: true},
-		{name: "官网续写", modify: func(_ *roundOutcome, _ *rescueRun, p *longOutputPlan, _ *GenerateRequest) { p.official = true }, left: 1000},
+		{name: "官网续写", modify: func(_ *roundOutcome, _ *rescueRun, p *longOutputPlan, _ *GenerateRequest) { p.official = true }, left: 1000, sent: true},
+		{name: "官网续写的前几段交出过调用", modify: func(o *roundOutcome, _ *rescueRun, p *longOutputPlan, _ *GenerateRequest) {
+			p.official, o.called = true, true
+		}, left: 1000},
 		{name: "结构化输出", modify: func(_ *roundOutcome, _ *rescueRun, p *longOutputPlan, _ *GenerateRequest) { p.structured = true }, left: 1000},
 		{name: "必须调用", modify: func(_ *roundOutcome, _ *rescueRun, _ *longOutputPlan, r *GenerateRequest) {
 			r.Tools.ToolConfig.Mode = "required"
@@ -884,8 +887,10 @@ func TestTailCheckGate(t *testing.T) {
 		name, base, text   string
 		complete, moreTrue bool
 		noMarker           bool
-		want               string
-		dropped, trimmed   int
+		// keep 为 shapeGate.keep，kept 为因它照样放行（不算收住了结构，passed 为假）
+		keep, kept       bool
+		want             string
+		dropped, trimmed int
 	}{
 		{name: "闭合加标记", text: "\n```\n[[END]]", complete: true, want: "\n```\n[[END]]"},
 		{name: "只回标记", text: "\n[[END]]", complete: true, want: "\n[[END]]"},
@@ -907,13 +912,18 @@ func TestTailCheckGate(t *testing.T) {
 		{name: "粘在行末的闭合栅栏（stop）", base: "步骤：\n- ```bash\nnpm i", text: "```\n[[END]]", complete: true, want: "\n[[END]]",
 			dropped: len("```")},
 		{name: "列表里的栅栏补了换行（没以 stop 结束）", base: "步骤：\n- ```bash\nnpm i", text: "\n```", want: "\n```"},
+		{name: "照样放行：没以 stop 结束写到一半", keep: true, kept: true, text: "\n// x\n```\n补充：", want: "\n// x\n```\n补充："},
+		{name: "照样放行：前言但没收住", keep: true, kept: true, text: "好的：\n旁白", want: "好的：\n旁白"},
+		{name: "照样放行：只有闭合照旧", keep: true, text: "\n```", want: "\n```"},
+		{name: "照样放行：前言照旧去掉", keep: true, text: "好的：\n```", want: "\n```", trimmed: len("好的：")},
+		{name: "照样放行只管没以 stop 结束的", keep: true, text: "旁白。\n[[END]]", complete: true, want: "\n[[END]]", dropped: len("旁白。")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			base := test.base
 			if base == "" {
 				base = tailU
 			}
-			gate := &shapeGate{base: base, before: replytail.Classify("", base), marker: !test.noMarker}
+			gate := &shapeGate{base: base, before: replytail.Classify("", base), marker: !test.noMarker, keep: test.keep}
 			if test.base == "" {
 				gate.before = before
 			}
@@ -921,8 +931,8 @@ func TestTailCheckGate(t *testing.T) {
 			if got != test.want || gate.dropped != test.dropped || gate.trimmed != test.trimmed || gate.changed() != (test.dropped > 0 || test.trimmed > 0) {
 				t.Fatalf("放行 %q（丢 %d、去前言 %d），期望 %q（%d、%d）", got, gate.dropped, gate.trimmed, test.want, test.dropped, test.trimmed)
 			}
-			// passed：真放行了回复（收住了结构，或包裹 more=true），接缝扣着的非正文事件只跟着这样的回复交出；空白、只回标记、被丢掉的回复不算
-			if passed := test.dropped == 0 && strings.TrimSpace(strings.ReplaceAll(test.want, endMarkerText, "")) != ""; gate.passed != passed {
+			// passed：真放行了回复（收住了结构，或包裹 more=true），接缝扣着的非正文事件只跟着这样的回复交出；空白、只回标记、被丢掉与因 keep 放行的回复不算
+			if passed := test.dropped == 0 && !test.kept && strings.TrimSpace(strings.ReplaceAll(test.want, endMarkerText, "")) != ""; gate.passed != passed {
 				t.Fatalf("passed = %v，期望 %v", gate.passed, passed)
 			}
 		})
@@ -1200,14 +1210,19 @@ func TestTailCheckTildeDivider(t *testing.T) {
 	runParityCases(t, cases)
 }
 
-// TestTailCheckExcluded 回归：排除的模式与默认关掉结尾核对时逐字节相同（调用次数、每次请求、客户端正文、结束与 recovery 都一样）：官网续写计划、官网续写
-// 中途断开之后、结构化输出、tool_choice=required、正文开了栅栏后接函数调用、命中停止序列、出现过 MALFORMED_RESPONSE（另写 LT2）、策略提示帧嫌疑、
+// TestTailCheckExcluded 回归：排除的模式与默认关掉结尾核对时逐字节相同（调用次数、每次请求、客户端正文、结束与 recovery 都一样）：官网续写的前一段交出过
+// 调用、结构化输出（含官网续写计划）、tool_choice=required、正文开了栅栏后接函数调用、命中停止序列、出现过 MALFORMED_RESPONSE（另写 LT2）、策略提示帧嫌疑、
 // ANTI_TRUNCATION_MAX_ROUNDS=0（包裹的 W2 也不写 LT2）、抗截断关闭的 long-
 func TestTailCheckExcluded(t *testing.T) {
 	stop := longFinishFrame(1, "", 10, 5, 15)
 	open := "示例：\n```go\nx := 1"
 	// official 把总上限设到 32768 以上：能力码 91 的模型建官网续写计划
 	official := func(request *GenerateRequest) { request.LongOutputDefaultTokens = 65536 }
+	argonTools := func() (Model, GenerationDefaults) {
+		model, defaults := longArgonModel()
+		model.Capabilities["function_declarations"] = true
+		return model, defaults
+	}
 	tools := func(mode string) func(*GenerateRequest) {
 		return func(request *GenerateRequest) {
 			request.Tools = Tools{Functions: []FunctionDeclaration{{Name: "lookup", Parameters: []byte(`{"type":"object"}`)}}}
@@ -1222,11 +1237,17 @@ func TestTailCheckExcluded(t *testing.T) {
 		calls   int
 		skip    []string
 	}{
-		{name: "官网续写计划", model: longArgonModel, streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,
-			modify: official},
-		{name: "官网续写中途断开之后", model: longArgonModel, streams: []string{
-			longStream(longTextFrame(open, false)), longStream(longTextFrame("\ny := 2", false), stop),
-		}, calls: 2, modify: official},
+		{name: "官网续写的前一段交出过调用", model: argonTools, streams: []string{
+			longStream(guardCallFrame, longFinishFrame(22, "tok-1", 100, 50, 150)), longStream(longTextFrame(open+"\n"+endMarkerText, false), stop),
+		}, calls: 2, modify: func(request *GenerateRequest) {
+			official(request)
+			request.Tools = guardTools("auto", "", false)
+		}},
+		{name: "官网续写计划，结构化输出", model: longArgonModel, streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,
+			modify: func(request *GenerateRequest) {
+				official(request)
+				request.Config.ResponseMIMEType = "application/json"
+			}},
 		{name: "结构化输出", streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,
 			modify: func(request *GenerateRequest) { request.Config.ResponseMIMEType = "application/json" }},
 		{name: "必须调用", model: toolRescueModel, streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,

@@ -57,6 +57,9 @@ type SameCauseGuard struct {
 	// malformedRegenerated 为本请求交出前已因 MALFORMED_RESPONSE 重新生成过（换号之前的尝试与改用其他模型之前的运行都算）：交出后再出现
 	// 视为“再次出现”，不续写（判定表第 7a 行）
 	malformedRegenerated bool
+	// blockRegenerated 为本请求交出前已因上游内容拦截降低思考重新生成过（换号之前的尝试与改用其他模型之前的运行都算）：那次拦截没有触发码，“本请求之前
+	// 被内容拦截过”要靠它认出（见 rescueRun.blockedBefore）。一旦记下不再清除
+	blockRegenerated bool
 	// lastClass 为上一次生成的同因类别（见 sameCauseClass，空为不算同因），streak 为它连续出现的次数
 	lastClass string
 	streak    int
@@ -258,6 +261,26 @@ func (guard *SameCauseGuard) malformedRegeneratedBefore() bool {
 	guard.mu.Lock()
 	defer guard.mu.Unlock()
 	return guard.malformedRegenerated
+}
+
+// noteBlockRegeneration 记下本请求交出前因上游内容拦截重新生成过
+func (guard *SameCauseGuard) noteBlockRegeneration() {
+	if guard == nil {
+		return
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	guard.blockRegenerated = true
+}
+
+// blockRegeneratedBefore 判断本请求（各次尝试与改用其他模型的各次运行合起来）交出前已因上游内容拦截重新生成过
+func (guard *SameCauseGuard) blockRegeneratedBefore() bool {
+	if guard == nil {
+		return false
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	return guard.blockRegenerated
 }
 
 // markWrapDegraded 记下本请求的工具包裹已降级为不包裹

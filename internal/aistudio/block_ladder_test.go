@@ -547,7 +547,7 @@ func TestBlockLadderWrapDegraded(t *testing.T) {
 	}
 }
 
-// TestBlockLadderOfficial 官网续写计划被拦截：记 official_break，改用模拟续写之后照阶梯（官网续写计划不加结束标记）
+// TestBlockLadderOfficial 官网续写计划被拦截：记 official_break，改用模拟续写之后照阶梯（第一段就加了结束标记，续写提示照样带着那一句）
 func TestBlockLadderOfficial(t *testing.T) {
 	model, defaults := longArgonModel()
 	observation := observeLadder(t, model, defaults, []string{
@@ -557,7 +557,7 @@ func TestBlockLadderOfficial(t *testing.T) {
 	if len(calls) != 3 || calls[1].request.continuation != nil || result.Recovery != "recovered:prohibited_content,prohibited_content;official_break,block_rewrite" {
 		t.Fatalf("调用=%d 结果=%+v", len(calls), result)
 	}
-	if tailUserText(calls[1].request) != ladderPrompt(1, false) || tailUserText(calls[2].request) != ladderPrompt(2, false) {
+	if tailUserText(calls[1].request) != ladderPrompt(1, true) || tailUserText(calls[2].request) != ladderPrompt(2, true) {
 		t.Fatalf("续写轮: %q / %q", tailUserText(calls[1].request), tailUserText(calls[2].request))
 	}
 }

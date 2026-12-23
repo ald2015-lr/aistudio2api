@@ -15,6 +15,8 @@ import (
 // 官网续写模型（能力码 91）的请求在第 6 步（官网续写中途断开后改用模拟续写）之后逐字节、逐事件不变：官网续写正常走完（没有中断）的 long-、full-
 // 请求与不带前缀的普通请求，各次发送的请求体、交给下游的事件、续写进度与请求日志说明对照第 6 步之前的代码跑出的金样
 // （testdata/official_plain_golden.json，由同一组情形在第 6 步之前的提交上生成）。中途断开改用模拟续写的情形见 official_break_test.go。
+// 带前缀而按官网分段的 6 个情形（marked）后来也加了结束标记（docs/anti-truncation.md 1.1 第 12 条）：金样仍是加标记之前的，不重新生成，比较前只在
+// 金样上做两处替换（系统指令末尾接标记规则、“不加结束标记”那一行说明，见 markedOfficialGolden），其余逐字节相同；普通请求直接对照原金样
 // 普通请求按官网分段的情形（客户端最大输出超过 32768，见 legacy_long.go 的 PlainOfficialCandidate）对照的是抗截断关闭的 long- 同一请求在这项改动
 // 之前的提交上跑出的金样（情形的 golden）
 
@@ -22,13 +24,14 @@ import (
 var updateOfficialGolden = flag.Bool("update-official-golden", false, "重新生成 testdata/official_plain_golden.json")
 
 // officialPlainScenario 为一个情形：streams 为假上游按调用顺序返回的流，request 改动请求，model 改动模型目录行；golden 为生成金样时再对请求做的改动
-// （金样来自另一种请求时用，nil 为没有）
+// （金样来自另一种请求时用，nil 为没有）；marked 为金样之后加了结束标记的请求（见文件开头）
 type officialPlainScenario struct {
 	name    string
 	streams []string
 	request func(*GenerateRequest)
 	model   func(*Model)
 	golden  func(*GenerateRequest)
+	marked  bool
 }
 
 func officialPlainScenarios() []officialPlainScenario {
@@ -49,24 +52,24 @@ func officialPlainScenarios() []officialPlainScenario {
 		request.LongOutput, request.AntiTruncation, request.LongOutputDefaultTokens = true, legacyOptions(), 60000
 	}
 	return []officialPlainScenario{
-		{name: "官网续写三轮", streams: []string{
+		{name: "官网续写三轮", marked: true, streams: []string{
 			longStream(`[[[[[`+longPart("第一段", false)+`],"model"],null,null,null,null,null,null,null,"tok-early"]]]`, longFinishFrame(22, "tok-1", 100, 32000, 32100)),
 			longStream(longTextFrame("第二段", false), longFinishFrame(2, "tok-2", 100, 32768, 32868)),
 			longStream(longTextFrame("第三段", false), longFinishFrame(1, "", 100, 100, 200)),
 		}},
-		{name: "官网续写到客户端总上限", request: total(40000), streams: []string{
+		{name: "官网续写到客户端总上限", marked: true, request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
 			longStream(longTextFrame("后", false), longFinishFrame(2, "tok-2", 10, 7232, 7242)),
 		}},
-		{name: "官网续写累计输出已达总上限", request: total(40000), streams: []string{
+		{name: "官网续写累计输出已达总上限", marked: true, request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(22, "tok-1", 10, 32768, 40778, 8000)),
 		}},
-		{name: "官网续写 22 没有续写 token", streams: []string{longStream(longTextFrame("只有一轮", false), longFinishFrame(22, "", 10, 5, 15))}},
-		{name: "官网续写带思考与搜索来源", streams: []string{
+		{name: "官网续写 22 没有续写 token", marked: true, streams: []string{longStream(longTextFrame("只有一轮", false), longFinishFrame(22, "", 10, 5, 15))}},
+		{name: "官网续写带思考与搜索来源", marked: true, streams: []string{
 			longStream(longTextFrame("想一想", true), longTextFrame("甲", false), longFinishFrame(22, "tok-1", 10, 32768, 32800, 22)),
 			longStream(longTextFrame("再想想", true), longTextFrame("乙", false), longGroundingFrame(0, 3), longFinishFrame(1, "", 10, 5, 15)),
 		}},
-		{name: "full- 官网续写两轮", request: full, streams: []string{
+		{name: "full- 官网续写两轮", marked: true, request: full, streams: []string{
 			longStream(longTextFrame("第一段", false), longFinishFrame(22, "tok-1", 100, 32000, 32100)),
 			longStream(longTextFrame("第二段", false), longFinishFrame(1, "", 100, 100, 200)),
 		}},
@@ -85,6 +88,27 @@ func officialPlainScenarios() []officialPlainScenario {
 		}},
 		{name: "官网续写模型总上限不超过一轮", request: total(20000), streams: []string{longStream(longTextFrame("短", false), longFinishFrame(1, "", 10, 5, 15))}},
 	}
+}
+
+// markedOfficialGolden 把加结束标记之前的金样换成加了标记之后应有的样子：每次发送的系统指令 "be helpful" 后面另起一段接标记规则，请求日志里“不加结束标记：
+// 官网续写计划”改为“已加结束标记”；每处恰好出现一次，其余字节不动
+func markedOfficialGolden(t *testing.T, bodies []string, events string) ([]string, string) {
+	t.Helper()
+	replaceOnce := func(text, old, new string) string {
+		if count := strings.Count(text, old); count != 1 {
+			t.Fatalf("金样里 %q 出现 %d 次，期望 1 次:\n%s", old, count, text)
+		}
+		return strings.Replace(text, old, new, 1)
+	}
+	system, err := json.Marshal(joinEndMarker("be helpful"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	marked := make([]string, len(bodies))
+	for index, body := range bodies {
+		marked[index] = replaceOnce(body, `"be helpful"`, string(system))
+	}
+	return marked, replaceOnce(events, endMarkerSkippedInfo+"官网续写计划", fmt.Sprintf(endMarkerAddedInfo, 0))
 }
 
 // officialRawUpstream 记下每次发送的原始请求体，再交给 longUpstream 按顺序返回流
@@ -162,7 +186,8 @@ func officialPlainDump(t *testing.T, scenario officialPlainScenario) ([]string, 
 
 // TestOfficialPlainGolden 官网续写正常走完（没有中断）的 long-、full- 请求（三轮、到客户端总上限、累计输出已达总上限、22 没有续写 token、带思考与
 // 搜索来源）与官网续写模型的普通请求（正常结束、断流、22、交出后 other、流尾 500）以及总上限不超过一轮的 long- 请求：各次发送的请求体、事件、
-// 续写进度、请求日志说明与中断记录与第 6 步之前的金样逐字节相同；普通请求 60000 按官网分段的两例与抗截断关闭的 long- 的金样相同
+// 续写进度、请求日志说明与中断记录与第 6 步之前的金样逐字节相同（官网续写的 long-、full- 除结束标记规则与它的那行说明，见 markedOfficialGolden）；
+// 普通请求 60000 按官网分段的两例与抗截断关闭的 long- 的金样相同
 func TestOfficialPlainGolden(t *testing.T) {
 	scenarios := officialPlainScenarios()
 	if *updateOfficialGolden {
@@ -209,6 +234,9 @@ func TestOfficialPlainGolden(t *testing.T) {
 			want, ok := golden[scenario.name]
 			if !ok {
 				t.Fatal("金样里没有这个情形")
+			}
+			if scenario.marked {
+				want.Bodies, want.Events = markedOfficialGolden(t, want.Bodies, want.Events)
 			}
 			bodies, events, _ := officialPlainDump(t, scenario)
 			if strings.Join(bodies, "\n") != strings.Join(want.Bodies, "\n") {

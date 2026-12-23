@@ -12,8 +12,9 @@ import (
 // 抗截断的结束标记（第二层，docs/anti-truncation.md 3.5）：请模型在整条回复写完后单独一行写 [[END]]，网关在每一轮的输出里把结尾的标记删掉。
 // 上游给出 stop 却缺标记时发一轮标记核对（判定表第 2 行，见 rescue.go），用来认出“看似写完、其实没写完”的回复。
 //
-// 哪些请求加（见 endMarkerSkipReason）：本次经 Playground 或 Build 发送（第 4 步起 Build 也挂续写循环与过滤器）、建出了允许续写的模拟续写计划
-// （不是官网续写计划，也不是结构化输出的“只体面结束”计划）、不是必须调用或指定函数、救援轮数（ANTI_TRUNCATION_MAX_ROUNDS）不为 0 的 long- 请求。删标记的过滤器只挂在续写循环里，所以模型经
+// 哪些请求加（见 endMarkerSkipReason）：本次经 Playground 或 Build 发送（第 4 步起 Build 也挂续写循环与过滤器）、建出了允许续写的计划（不是结构化
+// 输出的“只体面结束”计划）、不是必须调用或指定函数、救援轮数（ANTI_TRUNCATION_MAX_ROUNDS）不为 0 的 long- 请求。官网续写计划（能力码 91）同样从第一段
+// 起加（docs/anti-truncation.md 1.1 第 12 条），之后各段带着相同的注入，不在中途改系统指令。删标记的过滤器只挂在续写循环里，所以模型经
 // Interaction 通道生成、建不出计划（目录没有单轮上限、图片、语音、转写、非文本输出）时请求体里一律没有标记规则。第 3 步起不能包裹、关了包裹或
 // 包裹降级的 full- 也走同一注入与过滤：注入按 endMarkerWanted 判断范围，过滤器按每一轮实际发出的请求（GenerateRequest.endMarker）挂，包裹降级时
 // 从下一轮起加。Build 上的 full- 自第 4 步 at4b 起与 Playground 一样能包裹就包裹（见 wrap.go 的 wrapEligible），不能包裹的照常加标记。
@@ -100,8 +101,6 @@ func endMarkerSkipReason(request GenerateRequest, plan *longOutputPlan, planSkip
 		return "必须调用或指定函数", true
 	case plan.structured:
 		return "结构化输出", true
-	case plan.official:
-		return "官网续写计划", true
 	case noRescueRounds(request):
 		// 标记只用来在缺标记时发核对轮，核对轮占救援轮数：轮数为 0 时发不出，加了标记反而把漏写标记的完整回复按“救援轮数已用完”标成没写完
 		return endMarkerNoRoundsSkip, true
@@ -1039,6 +1038,16 @@ func (marker *roundMarker) flushThought(deliver func(Event) error) error {
 		return deliver(Event{Kind: EventThoughtSignature, ThoughtSignature: signature, ProviderModel: marker.thoughtModel})
 	}
 	return nil
+}
+
+// endSegment 在官网续写的一段带着续写凭证结束时放行扣住的全部思考与正文：同一次生成接着写，扣住的不是整条回复的结尾，不删标记；也不留给下一段的
+// 过滤器，下一段发不出时已写的正文一个字都不少。标记正好被切在两段之间时因此会原样交给客户端，并多发一轮标记核对（要整条回复正好在这一段的上限
+// 附近写完才会遇到）
+func (marker *roundMarker) endSegment(deliver func(Event) error) error {
+	if err := marker.flushThought(deliver); err != nil {
+		return err
+	}
+	return marker.releaseText(deliver, marker.text.releaseAll())
 }
 
 // finish 在本轮结束时放行扣住的思考与正文（结尾的标记删掉；broken 为本轮不是以完成帧 stop 结束，写到一半的标记丢掉，见 endMarkerFilter.flush）

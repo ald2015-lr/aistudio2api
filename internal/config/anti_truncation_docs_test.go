@@ -156,6 +156,12 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"结尾标签没闭合", "aistudio/tail_check.go"},
 	{"结尾停在标签中间", "aistudio/tail_check.go"},
 	{"去掉前言", "aistudio/tail_check.go"},
+	// 官网续写模型（能力码 91）的核对没问成（3.5.3、3.5.5）
+	{"核对轮被上游拦截，不再续写", "aistudio/rescue.go"},
+	{"标记核对轮", "aistudio/rescue.go"},
+	{"，按核对前的 stop 结束", "aistudio/rescue.go"},
+	{"从头重写，已丢弃", "aistudio/rescue.go"},
+	{"换号没有成功（", "aistudio/resume.go"},
 	// 上游内容拦截救援阶梯（3.14.6，L1、L3）
 	{"抗截断 | 上游拦截后换写法续写 | 第 ", "aistudio/continuation.go"},
 	{" 轮 | 写法=", "aistudio/continuation.go"},
@@ -186,6 +192,7 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"FULL_OUTPUT_WRAP 已关闭", "aistudio/wrap.go"},
 	{"tool_choice=none（客户端明确不要工具）", "aistudio/wrap.go"},
 	{"历史以模型轮结尾（客户端预填充或“继续”）", "aistudio/wrap.go"},
+	{"有官网续写能力的模型", "aistudio/wrap.go"},
 	{"模型目录没有 function_declarations 能力", "aistudio/wrap.go"},
 	{"发一段就停（疑似在等回执）", "aistudio/wrap.go"},
 	{"包裹轮因上游静默被判断流连续第 2 次", "aistudio/wrap.go"},
@@ -398,7 +405,7 @@ func TestAntiTruncationResultLinesDocumented(t *testing.T) {
 		"`包裹轮写到单轮上限、被切断的那段连续整段丢失，不再延长`", "`核对后仍缺标记`", "`包裹核对后仍未表态`",
 		// 结尾核对（docs/anti-truncation.md 3.5.5）的不续写原因：照上游结束时改写的停止原因与失败退回，都经 noteStop 写进这一行
 		"`结尾核对后仍没闭合`", "`结尾核对轮的回复没有收住结构，已丢弃，按核对前的 stop 结束`", "`结尾核对轮从头重写，已丢弃，按核对前的 stop 结束`",
-		"`结尾核对轮<原因>，按核对前的 stop 结束`",
+		"`结尾核对轮<原因>，按核对前的 stop 结束`", "`标记核对轮<原因>，按核对前的 stop 结束`",
 	} {
 		if !strings.Contains(row, graceful) {
 			t.Errorf("“不续写”一行应列 %s", graceful)

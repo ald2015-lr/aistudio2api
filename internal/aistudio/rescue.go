@@ -29,7 +29,8 @@ import (
 // 带函数声明与 Google 内置工具（联网搜索、URL Context、代码执行、-online）的请求同样续写：本轮有客户端函数调用或媒体输出照旧停（第 18 行），
 // 代码执行与搜索来源不再停止续写（方案 3.10）。模型已经表现出想调工具之后，重新生成与救援轮在系统指令末尾加工具说明（tool_unavailable_hint.go）；
 // 同样的原因反复出现就停（同因护栏，same_cause.go）；救援轮因断流、静默等传输失败没写出正文时先把同一轮原样再发，连续最多 2 次
-// （emptyRetry）。加了结束标记的请求（end_marker.go）以 stop 结束却缺标记时发一轮标记核对（第 2 行，每请求 1 次）。模型已表示写完
+// （emptyRetry）。加了结束标记的请求（end_marker.go）以 stop 结束却缺标记时发一轮标记核对（第 2 行，每请求 1 次；有官网续写能力的模型上核对没问成
+// 或没有发出时怎样结束见 checkEnding、checkUnsent）。模型已表示写完
 // （标记在结尾，或包裹 more=false）而结尾的代码块或自定义标签没闭合时，在护栏之后另发一轮结尾核对（第 1a 行，每请求 1 次，不经 guard、发不出就照
 // stop，见 tail_check.go）；缺标记、包裹 W7 而结构没闭合时标记核对、包裹核对改发结尾核对（合并成一轮）。
 // full- 请求的判定与 long- 相同，交付由 Generate 扣住、一次放出（full_output.go）；用了工具包裹的 full- 另按判定增量 W1–W11
@@ -303,6 +304,10 @@ type roundOutcome struct {
 	marker, markerAtEnd, checkRound bool
 	// received 为这一轮收到过用量与结束之外的事件（救援换号时没有任何输出的这一轮换号后原样重发，见 switchVerdict）
 	received bool
+	// called 为之前各轮交出过客户端函数调用或媒体输出（只有官网续写的各段会在调用之后接着写）：最后一段以 stop 结束时不核对，调用由客户端去执行
+	called bool
+	// continued 为模型有官网续写能力（longOutputPlan.continued）：核对轮被上游拦截时不进拦截救援阶梯、不重发（见 guard）
+	continued bool
 	// recorded 为这一轮有代码执行片段或包裹的批次记进了下一轮的请求（正文另看 roundText）：同一轮再发时请求已经不同，不能原样再发（见 emptyRetry）
 	recorded bool
 	// shape 为这一轮结束时本条回复（接上客户端预填充）的结尾形态（新口径，replytail.Classify；只在结尾核对开着、本轮以完成帧 stop 结束或这一轮是
@@ -877,14 +882,15 @@ func (run *rescueRun) policyVerdict(reason string) roundVerdict {
 	}
 }
 
-// markerVerdict 为以完成帧 stop 结束、有正文的一轮（判定表第 1、2 行）：加了结束标记而结尾缺标记（本轮没有函数调用与媒体输出，调用方已排除）时
+// markerVerdict 为以完成帧 stop 结束、有正文的一轮（判定表第 1、2 行）：加了结束标记而结尾缺标记（本轮没有函数调用与媒体输出，调用方已排除；官网续写的
+// 前几段也没有交出过，outcome.called）时
 // 发标记核对轮（每请求最多 1 次，计数在请求的同因护栏上，换号与改用其他模型共享，第 3 步的包裹核对共用），占救援轮数；本请求已核对过时按 stop
 // 结束并写明“核对后仍缺标记”。不加标记、标记在结尾、还没有正文（第 3、5 行另有处理）时照上游结束。完成帧之后流尾又报错（第 15 行，按正常完成）
 // 而错误不可续写（流尾 4xx、504 等）时不核对，不在刚报错的账号上再发一轮；可续写（流尾 5xx、读到一半断开）时照常核对。本请求出现过 MALFORMED_RESPONSE（交出后续写过，或交出前因它重新生成过）时不核对，按 stop 结束（安全边界：
 // 交出后续写每请求最多 1 轮）
 func (run *rescueRun) markerVerdict(plan *longOutputPlan, outcome roundOutcome) roundVerdict {
 	finish := outcome.finish
-	if !outcome.marker || outcome.markerAtEnd || outcome.visible == 0 || finish == nil ||
+	if !outcome.marker || outcome.markerAtEnd || outcome.visible == 0 || outcome.called || finish == nil ||
 		finish.CompletedTrailer != nil && !continuableRoundError(finish.CompletedTrailer) {
 		return roundVerdict{action: actionEnd}
 	}
@@ -926,10 +932,11 @@ func (run *rescueRun) extendVerdict(plan *longOutputPlan, outcome roundOutcome) 
 }
 
 // rescueVerdict 按计划修正救援的判定：官网续写计划要发救援轮（中途断开，判定表第 22 行）时记 recovery 标志 official_break，救援轮由续写循环
-// 改用模拟续写发送（第 6 步，见 continuation.go 的 afterOfficialBreak 与 docs/anti-truncation.md 3.11）；结构化输出的“只体面结束”计划不发救援轮，
+// 改用模拟续写发送（第 6 步，见 continuation.go 的 afterOfficialBreak 与 docs/anti-truncation.md 3.11）；核对轮同样改用模拟续写，但那一段已以 stop
+// 写完、没有断开，不记；结构化输出的“只体面结束”计划不发救援轮，
 // 按 3.16 体面结束（官网续写计划原本允许结构化输出，中途断开后改成模拟续写同样救不了：第二轮会从头再出一个 JSON）
 func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) roundVerdict {
-	if plan.official {
+	if plan.official && verdict.kind != rescueMarker && verdict.kind != rescueShape {
 		verdict.flags = append(slices.Clone(verdict.flags), "official_break")
 	}
 	if plan.structured {
@@ -941,13 +948,17 @@ func (run *rescueRun) rescueVerdict(plan *longOutputPlan, verdict roundVerdict) 
 // guard 检查发救援轮之前的护栏（docs/anti-truncation.md 3.4，按方案的先后）：救援轮数用完（写出明显进展的救援轮已退还名额，合计不超过
 // rescueHardCap）、拦截救援阶梯用完（超过最高级，3.14.6）、无进展、同因重复（3.14.2，见 sameCause）、同一位置反复断、剩余输出额度不足、过载收紧。
 // 任何一条触发都改为体面结束并写明原因（同因重复与阶梯用完另记 recovery 标志 same_cause）。
-// 例外：标记核对轮只回了标记时核对通过，按 stop 结束，不算无进展；救援轮因传输失败没写出正文、可以原样再发时（emptyRetry）不算无进展与同一位置
-// 反复断；拦截救援阶梯的轮次不受无进展、同因重复、同一位置反复断限制（每一级的输入都不同，V=0 的再次拦截正是要换写法的时候）。remaining 为本请求剩余的输出额度（总上限减去已计入的
-// 输出；还没有正文、从头写时为整个总上限）
+// 例外：标记核对轮只回了标记时核对通过，按 stop 结束，不算无进展；有官网续写能力的模型上核对轮被上游拦截时就此结束（核对只是问一句写完没有，不是
+// 接着写被拦的内容，不进阶梯、不重发）；救援轮因传输失败没写出正文、可以原样再发时（emptyRetry）不算无进展与同一位置反复断；拦截救援阶梯的轮次不受
+// 无进展、同因重复、同一位置反复断限制（每一级的输入都不同，V=0 的再次拦截正是要换写法的时候）。remaining 为本请求剩余的输出额度（总上限减去
+// 已计入的输出；还没有正文、从头写时为整个总上限）
 func (run *rescueRun) guard(ctx context.Context, verdict roundVerdict, outcome roundOutcome, remaining int64) roundVerdict {
 	if outcome.checkRound && outcome.markerAtEnd && !outcome.progress && !outcome.tools {
 		// 无进展的例外：标记核对轮只回了标记（去掉后没有正文）是核对通过，按 stop 结束，不算无进展，也不再发下一轮（docs/anti-truncation.md 3.4、3.5.3）
 		return roundVerdict{action: actionEnd, stop: markerCheckPassedStop, checkPassed: true}
+	}
+	if outcome.continued && outcome.checkRound && blockedBreak(verdict.breakKind) {
+		return stopVerdict(verdict, checkBlockedStop)
 	}
 	if stop := run.budgetStop(); stop != "" {
 		return stopVerdict(verdict, stop)
@@ -999,6 +1010,85 @@ func (run *rescueRun) emptyRetry(verdict roundVerdict, outcome roundOutcome) boo
 
 // markerCheckPassedStop 为核对轮只回了标记、之后断流或异常结束时按核对通过结束的原因（见 guard）
 const markerCheckPassedStop = "标记核对通过"
+
+// 有官网续写能力的模型上核对没问成时的停止原因：checkBlockedStop 为核对轮被上游拦截（见 guard），checkFailedStop 为标记核对（含 P1）没问成、核对前的
+// stop 仍然成立（%s 为没问成的原因，见 checkEnding），checkUnsentReason 为其中要发的核对没有发出（%s 为护栏的停止原因，见 checkUnsent）
+const (
+	checkBlockedStop  = "核对轮被上游拦截，不再续写"
+	checkFailedStop   = "标记核对轮%s，按核对前的 stop 结束"
+	checkUnsentReason = "没有发出：%s"
+)
+
+// blockedBefore 判断本请求之前有一轮被内容类原因拦截过：触发码（含救援轮的请求被 promptFeedback 拦截的 prompt_<原因>），或交出前被拦截、由 Generate
+// 降低思考重新生成过（没有触发码，记在同因护栏上）。看触发码而不看 blockSeen：ANTI_TRUNCATION_BLOCK_RETRIES=0 时没有阶梯，同样要认得出
+func (run *rescueRun) blockedBefore() bool {
+	return run.same.blockRegeneratedBefore() ||
+		slices.ContainsFunc(run.triggers, func(trigger string) bool { return ladderReason(strings.TrimPrefix(trigger, "prompt_")) })
+}
+
+// checkClosed 判断结尾核对轮已经收住了结构、没写别的（added 为这一轮放行的正文）：新正文只有闭合写法，之后没有要点名的结构还开着
+func (run *rescueRun) checkClosed(outcome roundOutcome, added string) bool {
+	return outcome.shapeRound && outcome.shapeCand == nil && visibleProgress(added) && replytail.ClosersOnly(added, run.shapeBefore)
+}
+
+// checkStands 判断标记核对没问成时核对前的 stop 仍然成立（docs/anti-truncation.md 3.5.3、3.5.5）：标记核对轮没写出正文、本请求之前没有被内容拦截过；
+// 与结尾核对合并的（P1）已经收住了结构。其余——写了别的又没写完、结构还开着、之前已被拦截过——不能说成写完了
+func (run *rescueRun) checkStands(outcome roundOutcome, added string) bool {
+	if outcome.shapeRound {
+		return run.checkClosed(outcome, added)
+	}
+	return !outcome.progress && !run.blockedBefore()
+}
+
+// checkEnding 给出有官网续写能力的模型上核对没问成（被上游拦截，或因断流、出错等失败而不再续写）时怎样结束，其他判定原样返回（docs/anti-truncation.md
+// 3.5.3、3.5.5）。写完之后的结尾核对（P2）按核对前的 stop 结束的情形已由 shapeAfter 判定，到这里的都不成立；added 为这一轮放行的正文：
+//   - 标记核对（含 P1）而核对前的 stop 仍然成立（checkStands）：照核对前的 stop 结束，记 check_failed；这一轮的错误与 checkPassed 一样挂在结束事件上，
+//     冷却与登录复核照常；
+//   - 其余按没写完体面结束。读不出的结束原因同样如此，不把核对轮的结束原因当成整条回复的；
+//   - 都不受失败方式开关影响：不能因为多问了一句，把已写的回复变成错误。
+//
+// 写到上限而没有写出正文（只有思考）同样算没问成；写出了别的正文才写满的，照上游的 max_tokens 结束。只回了标记之后才写到上限或出错的是已经回答了，算核对
+// 通过（与 guard 的例外相同）
+func (run *rescueRun) checkEnding(verdict roundVerdict, outcome roundOutcome, added string) roundVerdict {
+	switch {
+	case verdict.action == actionGraceful:
+	case verdict.action == actionBlocked:
+		verdict = roundVerdict{action: actionGraceful, reason: ProviderReasonInterrupted, stop: verdict.stop, recordCause: verdict.recordCause}
+	case verdict.action == actionEnd && outcome.extendStop != "" && verdict.stop == outcome.extendStop &&
+		(!outcome.progress || run.checkStands(outcome, added)):
+		verdict = roundVerdict{action: actionGraceful, reason: ProviderReasonInterrupted, stop: verdict.stop}
+	default:
+		return verdict
+	}
+	if outcome.markerAtEnd && !outcome.progress && !outcome.tools && !outcome.policy {
+		return roundVerdict{action: actionEnd, stop: markerCheckPassedStop, checkPassed: true}
+	}
+	if !outcome.policy && run.checkStands(outcome, added) {
+		reason := shapeFailReason(outcome, outcome.roundText)
+		if verdict.recordCause == "rewrite" {
+			reason = "从头重写，已丢弃"
+		}
+		return roundVerdict{
+			action: actionEnd, checkPassed: true, noteStop: true, stop: fmt.Sprintf(checkFailedStop, reason), recordCause: verdict.recordCause,
+			flags: []string{"check_failed"},
+		}
+	}
+	verdict.exempt = true
+	return verdict
+}
+
+// checkUnsent 给出有官网续写能力的模型上要发的标记核对（含 P1）没有发出（被护栏或 64 轮检查拦下）时怎样结束，verdict 为拦下之后的体面结束。与发出而没问成
+// 同一规则（见 checkEnding）：没有结构开着、本请求之前没有被内容拦截过时，照这一轮的 stop 结束，记 check_failed，触发码不记（没有发出）；其余按没写完结束，
+// 不受失败方式开关影响
+func (run *rescueRun) checkUnsent(verdict roundVerdict) roundVerdict {
+	if verdict.kind == rescueMarker && !run.blockedBefore() {
+		return roundVerdict{
+			action: actionEnd, noteStop: true, stop: fmt.Sprintf(checkFailedStop, fmt.Sprintf(checkUnsentReason, verdict.stop)), flags: []string{"check_failed"},
+		}
+	}
+	verdict.exempt = true
+	return verdict
+}
 
 // stopVerdict 把救援的判定改为体面结束，stop 为写进日志的原因
 func stopVerdict(verdict roundVerdict, stop string) roundVerdict {
