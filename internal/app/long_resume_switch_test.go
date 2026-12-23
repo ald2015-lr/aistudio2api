@@ -434,7 +434,8 @@ func TestLongResumeSwitchDowngradeGuard(t *testing.T) {
 // TestLongResumeSwitchGivesUp 续写运行换不成（第 5 节第 7 步第 2 条）：号池里只剩 Build 能接（带续写状态的选号只在 Playground 上）、选号失败（号池里只有
 // 原账号）、过载刹车拒绝（续写运行重新过一次刹车）、新账号没有已启动的 Worker（续写运行不等冷启动）时都不按错误结束：交出已写内容、标“没写完”
 // （200 + length + provider_finish_reason=interrupted，流已开始，HTTP 状态不变），写 `救援换号 | 未换成：<原因>，交出已写内容` 与未救回的结果行；
-// 账本目标账号为最后一个出过字的账号、recovery 为 partial 且含 switch；旧账号的状态只处理一次
+// 账本目标账号为最后一个出过字的账号、recovery 为 partial 且含 switch，两个结尾形态按整条回复写（tail 为 open、tail_kind 为 comma）；
+// 旧账号的状态只处理一次
 func TestLongResumeSwitchGivesUp(t *testing.T) {
 	for _, test := range []string{"只有 Build 能接", "选号失败", "过载刹车拒绝", "不等冷启动"} {
 		t.Run(test, func(t *testing.T) {
@@ -512,7 +513,7 @@ func TestLongResumeSwitchGivesUp(t *testing.T) {
 			}
 			if entry.Account != resumeTestAlice || entry.Recovery != "partial:interrupted,switch" || entry.FinishReason != "max_tokens" || !entry.Delivered ||
 				entry.OutBytes != int64(len("第一段，第二段，")) || entry.Usage == nil || len(entry.ReplyHash) != 12 || entry.Status != http.StatusOK ||
-				len(entry.Attempts) != 1 || entry.Attempts[0].Account != resumeTestAlice {
+				len(entry.Attempts) != 1 || entry.Attempts[0].Account != resumeTestAlice || entry.Tail != "open" || entry.TailKind != "comma" {
 				t.Fatalf("访问日志 = %+v", entry)
 			}
 		})

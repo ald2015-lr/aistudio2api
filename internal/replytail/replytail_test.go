@@ -49,7 +49,7 @@ var legacyCases = []struct {
 // TestReplyTailLegacyUnchanged 原有用例整体搬到叶子包：LegacyTail 的结论逐条不变，只保留末尾 2 KB 的长回复照旧
 func TestReplyTailLegacyUnchanged(t *testing.T) {
 	for _, test := range legacyCases {
-		shape := New()
+		shape := New("")
 		for _, chunk := range test.chunks {
 			shape.Write(chunk)
 		}
@@ -58,7 +58,7 @@ func TestReplyTailLegacyUnchanged(t *testing.T) {
 		}
 	}
 	// 只保留末尾 2 KB：很长的回复前面开过代码块又闭合、末尾的自定义标签没闭合
-	shape := New()
+	shape := New("")
 	shape.Write("```\n" + strings.Repeat("代码行\n", 2000) + "```\n")
 	shape.Write(strings.Repeat("正文。", 1000) + "<status>")
 	if window, trimmed := shape.tailWindow(); shape.LegacyTail() != "tag" || len(window) > legacyWindow || !trimmed ||
@@ -86,7 +86,7 @@ func TestReplyTailLegacyChunking(t *testing.T) {
 	}
 	for _, test := range texts {
 		for _, size := range []int{1, 5, 7, len(test.text)} {
-			shape := New()
+			shape := New("")
 			for start := 0; start < len(test.text); start += size {
 				shape.Write(test.text[start:min(start+size, len(test.text))])
 			}
@@ -114,7 +114,7 @@ func TestReplyTailLegacyWindow(t *testing.T) {
 		{name: "丢弃之后标签在窗口第一个字节", chunks: []string{strings.Repeat("y", legacyWindow+1), opened(legacyWindow - 9)}, want: "tag"},
 		{name: "丢弃之后标签在窗口前一个字节", chunks: []string{strings.Repeat("y", legacyWindow+1), opened(legacyWindow - 8)}, want: "open"},
 	} {
-		shape := New()
+		shape := New("")
 		for _, chunk := range test.chunks {
 			shape.Write(chunk)
 		}
@@ -133,7 +133,7 @@ func TestReplyTailLegacyTagStack(t *testing.T) {
 		{text: "<Status>\nHP 100\n</STATUS>", want: "end"},
 		{text: "<status>\nHP 100\n</other>", want: "tag"},
 	} {
-		shape := New()
+		shape := New("")
 		shape.Write(test.text)
 		if got := shape.LegacyTail(); got != test.want {
 			t.Errorf("%q：结尾形态 = %q，期望 %q", test.text, got, test.want)
@@ -152,7 +152,7 @@ func TestReplyTailLegacyEdges(t *testing.T) {
 		{name: "数字键帽", text: "第1\ufe0f\u20e3", want: "open"},
 		{name: "窗口起点在字符中间", text: "好" + strings.Repeat(" ", legacyWindow-1), want: ""},
 	} {
-		shape := New()
+		shape := New("")
 		shape.Write(test.text)
 		if got := shape.LegacyTail(); got != test.want {
 			t.Errorf("%s：结尾形态 = %q，期望 %q", test.name, got, test.want)

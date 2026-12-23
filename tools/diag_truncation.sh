@@ -80,7 +80,8 @@ def open_db():
 con, note = open_db()
 cols = {row[1] for row in con.execute("PRAGMA table_info(requests)")}
 # 抗截断第 1 步之后才有的列：没有时按旧口径统计
-EXTRA = [c for c in ("finish_reason", "rounds", "recovery", "tail", "stream", "delivered", "out_bytes", "req_flags", "interrupts") if c in cols]
+EXTRA = [c for c in ("finish_reason", "rounds", "recovery", "tail", "stream", "delivered", "out_bytes", "req_flags", "interrupts", "tail_kind")
+         if c in cols]
 since, until = int((UNTIL - HOURS * 3600) * 1000), int(UNTIL * 1000)
 rows = con.execute(
     "SELECT id, model, channel, protocol, path, status, state, first_event_ms, reply_tokens, reasoning_tokens, tool_calls, error"
@@ -183,6 +184,8 @@ trial = collections.defaultdict(collections.Counter)
 inter, seqs = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
 auto = collections.defaultdict(collections.Counter)
 cut_shape, cut_rescue, cut_open = (collections.defaultdict(collections.Counter) for _ in range(3))
+cut_kind, shape_shift = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+STRUCT = ("fence", "fence_tilde", "tag", "tag_head")      # tail_kind（新口径）的结构类；其余取值为 end 与 open 的 19 个细分
 cut_all, by_prefix = collections.Counter(), collections.defaultdict(collections.Counter)
 for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
@@ -232,8 +235,16 @@ for r in rows:
             cut_rescue[k][r["tail"] + "/" + rescue] += 1
             if r["tail"] == "open":
                 cut_open[k]["有函数调用" if (r["tools"] or 0) > 0 else "没有"] += 1
+                if "tail_kind" in r:                # 有 tail_kind 列时按新口径细分（加列之前写入的记录为空，记“未记”）
+                    cut_kind[k][r["tail_kind"] or "未记"] += 1
         if prefix != "无前缀":
             cut_all[prefix + "/" + r["tail"] + "/" + rescue] += 1
+    # 结尾形态 v1→v2：只统计 tail 或 tail_kind 是结构类（fence、tag 等）的记录，不论疑似与否；tail_kind 为空（加列之前写入、或没有正文）的不计
+    kind_v2 = r.get("tail_kind") or ""
+    if kind_v2 and (r.get("tail") in ("fence", "tag") or kind_v2 in STRUCT):
+        shift = (r.get("tail") or "空") + "→" + (kind_v2 if kind_v2 in STRUCT + ("end",) else "open:" + kind_v2)
+        for k in ((key, None) if prefix != "无前缀" else (key,)):
+            shape_shift[k][shift] += 1
     if r.get("recovery"):
         outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip、rollback、block_switch，不计入统计）
         codes = [t for t in triggers.split(",") if t]
@@ -261,12 +272,17 @@ def pct(values, p):
 def ranked(counter):
     return "，".join("%s %d" % kv for kv in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
 def show_cuts(k):
-    # 结尾不完整的三行，只在有数据时打印：前缀 × 形态、形态 × 救援记录、tail=open 里有没有函数调用（tool_calls > 0）
+    # 结尾不完整的几行，只在有数据时打印：前缀 × 形态、形态 × 救援记录、tail=open 里有没有函数调用（tool_calls > 0）；有 tail_kind 列时
+    # 另打 tail=open 按新口径的细分与结尾形态 v1→v2 的对照
     if cut_shape[k]:
         print("  结尾不完整（按前缀/形态）：" + ranked(cut_shape[k]))
         print("  结尾不完整与救援记录：" + ranked(cut_rescue[k]))
     if cut_open[k]:
         print("  其中 tail=open：有函数调用 %d，没有 %d" % (cut_open[k]["有函数调用"], cut_open[k]["没有"]))
+    if cut_kind[k]:
+        print("  其中 tail=open 的细分：" + ranked(cut_kind[k]))
+    if shape_shift[k]:
+        print("  结尾形态 v1→v2：" + ranked(shape_shift[k]))
 total = sum(sum(c.values()) for c in groups.values())
 window = "截至 %s（不含）的 %g 小时" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(UNTIL)), HOURS) if NOW else "最近 %g 小时" % HOURS
 print("统计窗口：%s；文本生成请求 %d 个（不含图片、语音、视频、Omni 模型与过载刹车拒绝）；运行日志里查到结束原因的 %d 个%s"

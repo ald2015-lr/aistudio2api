@@ -176,7 +176,7 @@ type downgradeGate struct {
 	inputChars int64
 	hasMedia   bool
 	// passedContent、passedText 为判定 goroutine 已经放给协议层正文、思考或调用（见 deliversContent）与可见正文：判定为降级时缓存的内容
-	// 整段丢弃，访问日志的交出观测（delivered、out_bytes、tail，forwardEvents 按交给本判定的事件统计）据此改写，见 publishDelivery
+	// 整段丢弃，访问日志的交出观测（delivered、out_bytes、tail、tail_kind，forwardEvents 按交给本判定的事件统计）据此改写，见 publishDelivery
 	passedContent bool
 	passedText    bool
 	// discarded 为没有判定为降级、缓存的内容却被丢弃（判定前上游出错，或判定 goroutine panic）：交出观测与判定为降级时同样改写
@@ -280,7 +280,7 @@ func (gate *downgradeGate) setDiscarded() {
 func (gate *downgradeGate) rewriteDelivery() {
 	if !gate.passedText {
 		api.SetAccessLogDelivery(gate.clientCtx, gate.passedContent, 0)
-		api.SetAccessLogTail(gate.clientCtx, "")
+		api.SetAccessLogTail(gate.clientCtx, "", "")
 	}
 }
 
@@ -296,18 +296,19 @@ func (gate *downgradeGate) markPassed(event aistudio.Event) {
 }
 
 // publishDelivery 把 forwardEvents 统计的交出观测写进访问日志（gate 为 nil 时原样写）：判定为降级或缓存被丢弃（见 setDiscarded）、又没有
-// 放出过正文时（缓存的正文整段丢弃），已交出按是否放出过思考或调用写（快速模式、严格模式到了最长延后时限会先放出思考），正文字节数与结尾形态按没有正文写。
-// 非流式放行后结束时复核为降级的，正文已经放给协议层（与不开降级判定的非流式失败请求同一口径），照 forwardEvents 的统计写
-func (gate *downgradeGate) publishDelivery(ctx context.Context, delivered bool, outBytes int64, tail string) {
+// 放出过正文时（缓存的正文整段丢弃），已交出按是否放出过思考或调用写（快速模式、严格模式到了最长延后时限会先放出思考），正文字节数与两个
+// 结尾形态（tail、tail_kind）按没有正文写。非流式放行后结束时复核为降级的，正文已经放给协议层（与不开降级判定的非流式失败请求同一口径），
+// 照 forwardEvents 的统计写
+func (gate *downgradeGate) publishDelivery(ctx context.Context, delivered bool, outBytes int64, tail string, kind string) {
 	if gate != nil {
 		gate.mu.Lock()
 		defer gate.mu.Unlock()
 		if (gate.rejected != nil || gate.discarded) && !gate.passedText {
-			delivered, outBytes, tail = gate.passedContent, 0, ""
+			delivered, outBytes, tail, kind = gate.passedContent, 0, "", ""
 		}
 	}
 	api.SetAccessLogDelivery(ctx, delivered, outBytes)
-	api.SetAccessLogTail(ctx, tail)
+	api.SetAccessLogTail(ctx, tail, kind)
 }
 
 func (gate *downgradeGate) countTarget() (*aistudio.AccountLease, context.Context) {

@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// 抗截断观测的 9 列（docs/anti-truncation.md 3.17）：迁移、写入与 tools/diag_truncation.sh 在旧库、新库、混合库上的统计
+// 抗截断观测的 10 列（docs/anti-truncation.md 3.17）：迁移、写入与 tools/diag_truncation.sh 在旧库、新库、混合库上的统计
 
 // preTruncationSchema 是加入抗截断观测列之前（有号池列）的账本结构
 func preTruncationSchema() string {
@@ -44,7 +44,7 @@ func writePreTruncationLedger(t *testing.T, path string, at time.Time, rows [][4
 	}
 }
 
-// truncationValues 读一条记录的 9 列
+// truncationValues 读一条记录的 10 列
 func truncationValues(t *testing.T, db *sql.DB, id string) []any {
 	t.Helper()
 	values := make([]any, len(truncationColumns))
@@ -64,7 +64,7 @@ func truncationValues(t *testing.T, db *sql.DB, id string) []any {
 	return values
 }
 
-// TestLedgerTruncationColumns 旧账本打开后自动追加 9 列（旧记录 stream、delivered 为 -1，rounds 为 1，其余为空或 0），再次打开不再迁移；
+// TestLedgerTruncationColumns 旧账本打开后自动追加 10 列（旧记录 stream、delivered 为 -1，rounds 为 1，其余为空或 0），再次打开不再迁移；
 // 新记录按 Row 写入，Stream、Delivered 为 nil 时写 -1，Rounds 小于 1 时写 1；新建的账本与迁移后的账本默认值相同
 func TestLedgerTruncationColumns(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "requests.db")
@@ -72,13 +72,13 @@ func TestLedgerTruncationColumns(t *testing.T) {
 	writePreTruncationLedger(t, path, at, [][4]any{{"legacy", "completed", 100, ""}})
 	logs := &loggedStore{}
 	store := logs.open(t, path)
-	if !logs.contains("请求账本已加入抗截断观测列 | 列=finish_reason,rounds,recovery,tail,stream,delivered,out_bytes,req_flags,interrupts") {
+	if !logs.contains("请求账本已加入抗截断观测列 | 列=finish_reason,rounds,recovery,tail,stream,delivered,out_bytes,req_flags,interrupts,tail_kind") {
 		t.Fatalf("旧账本打开时应加列并记录日志：%v", logs.messages)
 	}
 	yes, no := true, false
 	store.Record(Row{ID: "full", Time: at.Add(time.Minute), Protocol: "openai-chat", Model: "chat-test-model", State: "limited",
 		FinishReason: "max_tokens", Rounds: 3, Recovery: "extended:extend,extend", Tail: "open", Stream: &yes, Delivered: &no,
-		OutBytes: 2310, ReqFlags: "long,no_tools", Interrupts: "1.f=max_tokens,d,v12,t0;2.e=conn_reset,d,v9,t0"})
+		OutBytes: 2310, ReqFlags: "long,no_tools", Interrupts: "1.f=max_tokens,d,v12,t0;2.e=conn_reset,d,v9,t0", TailKind: "colon"})
 	store.Record(Row{ID: "plain", Time: at.Add(2 * time.Minute), Protocol: "images", Model: "image-model", State: "completed"})
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -89,13 +89,13 @@ func TestLedgerTruncationColumns(t *testing.T) {
 		t.Fatal("再次打开不应再迁移")
 	}
 	for id, want := range map[string][]any{
-		"legacy": {"", int64(1), "", "", int64(-1), int64(-1), int64(0), "", ""},
+		"legacy": {"", int64(1), "", "", int64(-1), int64(-1), int64(0), "", "", ""},
 		"full": {"max_tokens", int64(3), "extended:extend,extend", "open", int64(1), int64(0), int64(2310), "long,no_tools",
-			"1.f=max_tokens,d,v12,t0;2.e=conn_reset,d,v9,t0"},
-		"plain": {"", int64(1), "", "", int64(-1), int64(-1), int64(0), "", ""},
+			"1.f=max_tokens,d,v12,t0;2.e=conn_reset,d,v9,t0", "colon"},
+		"plain": {"", int64(1), "", "", int64(-1), int64(-1), int64(0), "", "", ""},
 	} {
 		if got := truncationValues(t, store.db, id); !equalValues(got, want) {
-			t.Errorf("%s：9 列 = %#v，期望 %#v", id, got, want)
+			t.Errorf("%s：10 列 = %#v，期望 %#v", id, got, want)
 		}
 	}
 	if err := store.Close(); err != nil {
@@ -111,6 +111,78 @@ func TestLedgerTruncationColumns(t *testing.T) {
 	}
 }
 
+// nineColumnFields 是加 tail_kind 之前（抗截断观测 9 列）的程序写入原始记录时写明的列，按那时的 requestFields
+const nineColumnFields = `id, time, protocol, path, model, account, channel, status, state,
+ duration_ms, first_event_ms, queue_ms, input_tokens, reasoning_tokens, reply_tokens, total_tokens, tool_calls,
+ error, attempts, served_model, downgrade, reply_hash, duplicate, pool,
+ finish_reason, rounds, recovery, tail, stream, delivered, out_bytes, req_flags, interrupts`
+
+// TestLedgerTailKindColumn 已有 9 列（加 tail_kind 之前）的账本打开时只补 tail_kind 一列（日志 列=tail_kind），旧记录为空串；新程序按 Row
+// 写入 TailKind；回滚到旧程序时它的 INSERT 写明了 33 列，在加过列的账本上照常写入、tail_kind 取默认的空串（迁移只加列，回滚安全）；
+// 新建账本的列定义与迁移追加的相同
+func TestLedgerTailKindColumn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requests.db")
+	at := time.Now().Add(-2 * time.Hour)
+	db, err := sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	nine := strings.Replace(schema, ", tail_kind TEXT NOT NULL DEFAULT ''", "", 1)
+	if nine == schema {
+		t.Fatal("建表语句里没有 tail_kind 列")
+	}
+	if _, err := db.Exec(nine); err != nil {
+		t.Fatal(err)
+	}
+	insertOld := func(db *sql.DB, id string) {
+		t.Helper()
+		if _, err := db.Exec(`INSERT INTO requests (`+nineColumnFields+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id, at.UnixMilli(), "openai-chat", "/v1/chat/completions", "chat-test-model", "owner@example.com", "playground", 200, "completed",
+			1000, 100, 0, 10, 0, 5, 15, 0, "", "[]", "", "", "", false, "", "stop", 1, "", "open", 1, 1, 12, "long", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertOld(db, "before")
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	logs := &loggedStore{}
+	store := logs.open(t, path)
+	if !logs.contains("请求账本已加入抗截断观测列 | 列=tail_kind") || logs.contains("列=finish_reason") {
+		t.Fatalf("只有 9 列的账本应只补 tail_kind：%v", logs.messages)
+	}
+	store.Record(Row{ID: "after", Time: at.Add(time.Minute), Protocol: "openai-chat", Model: "chat-test-model", State: "completed",
+		FinishReason: "stop", Tail: "open", TailKind: "list"})
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 回滚：旧程序的 INSERT 写明列名，加过列的账本照常写入
+	db, err = sql.Open("sqlite", "file:"+filepath.ToSlash(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertOld(db, "rollback")
+	for id, want := range map[string]string{"before": "", "after": "list", "rollback": ""} {
+		var kind, tail string
+		if err := db.QueryRow(`SELECT tail_kind, tail FROM requests WHERE id = ?`, id).Scan(&kind, &tail); err != nil {
+			t.Fatal(err)
+		}
+		if kind != want || tail != "open" {
+			t.Errorf("%s：tail_kind = %q、tail = %q，期望 %q、open", id, kind, tail, want)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fresh := openTestStore(t, filepath.Join(t.TempDir(), "fresh.db"))
+	defer fresh.Close()
+	migrated := openTestStore(t, path)
+	defer migrated.Close()
+	if got, want := columnDefaults(t, fresh.db), columnDefaults(t, migrated.db); got != want || !strings.Contains(got, "tail_kind TEXT ''") {
+		t.Fatalf("新建账本的列 %s，迁移后的列 %s，期望相同且有 tail_kind TEXT ''", got, want)
+	}
+}
+
 func equalValues(got []any, want []any) bool {
 	if len(got) != len(want) {
 		return false
@@ -123,7 +195,7 @@ func equalValues(got []any, want []any) bool {
 	return true
 }
 
-// columnDefaults 返回 9 列的类型、非空与默认值
+// columnDefaults 返回 10 列的类型、非空与默认值
 func columnDefaults(t *testing.T, db *sql.DB) string {
 	t.Helper()
 	rows, err := db.Query(`SELECT name, type, "notnull", dflt_value FROM pragma_table_info('requests')`)
@@ -209,10 +281,12 @@ func treeDigest(t *testing.T, dir string) string {
 	return strings.Join(lines, ", ")
 }
 
-// TestDiagTruncationScript 诊断脚本在没有新列的旧库、加列前后记录混在窗口里的库、只有新记录的库上各跑一次：不报错；旧库按旧口径统计；
+// TestDiagTruncationScript 诊断脚本在没有新列的旧库、加列前后记录混在窗口里的库、只有新记录的库、只有 9 列（加 tail_kind 之前）的库上各跑一次：
+// 不报错；旧库按旧口径统计；9 列的库照旧统计、不出 tail_kind 的两行；
 // 混合库里旧记录（stream、delivered 为 -1）仍按旧口径、不算进“反复中断”；上游拦截已有正文时算疑似、还没输出时算如实；recovery 带 policy_frame 的与第 16a 行的各归自己的类别、
 // 不算进“救援未救回”与结果=partial；输出里没有请求 ID、账号与错误原文。另用一个合成账本核对结尾不完整的交叉统计（docs/anti-truncation.md 7.1）：
-// 每组的“结尾不完整（按前缀/形态）”“结尾不完整与救援记录”“其中 tail=open”三行与末尾的“合计（带 long-/full- 的请求）”一段逐项相符，
+// 每组的“结尾不完整（按前缀/形态）”“结尾不完整与救援记录”“其中 tail=open”三行、有 tail_kind 列时的“其中 tail=open 的细分”（加列之前
+// 写入的记为“未记”）与“结尾形态 v1→v2”（只算 tail 或 tail_kind 是结构类的记录）两行，以及末尾的“合计（带 long-/full- 的请求）”一段逐项相符，
 // DIAG_NOW 设在两批记录之间时窗口为 [DIAG_NOW - HOURS, DIAG_NOW)（起点含、终点不含，带时差的写法按 UTC 换算），不给时照旧统计到现在；
 // DIAG_NOW 写错时退出并提示；没有新列的旧库不出这些行
 func TestDiagTruncationScript(t *testing.T) {
@@ -244,7 +318,7 @@ func TestDiagTruncationScript(t *testing.T) {
 	checkPrivate(output)
 	if !strings.Contains(output, "账本已有抗截断观测列：没有") || !strings.Contains(output, "疑似:首事件后失败(流式与否未知)") ||
 		strings.Contains(output, "反复中断") || strings.Contains(output, "结尾不完整（") || strings.Contains(output, "合计（") ||
-		!strings.Contains(output, "统计窗口：最近 72 小时") {
+		strings.Contains(output, "的细分") || strings.Contains(output, "v1→v2") || !strings.Contains(output, "统计窗口：最近 72 小时") {
 		t.Fatalf("旧库应按旧口径统计：\n%s", output)
 	}
 
@@ -299,6 +373,7 @@ func TestDiagTruncationScript(t *testing.T) {
 		"自动打开内置工具：提前打开 1（其中用上 0），兜底打开 2（即兜底额外发送 2 次），想调没打开 0，因上游报错停用 2",
 		"最常见的中断序列：unexpected_tool_call>malformed_function_call 1", "其中带 long-/full- 的请求：请求=1",
 		"  结尾不完整（按前缀/形态）：long/open 1\n", "  结尾不完整与救援记录：open/无 1\n", "  其中 tail=open：有函数调用 0，没有 1\n",
+		"  其中 tail=open 的细分：未记 1\n",
 		"\n合计（带 long-/full- 的请求）：请求=1 疑似没写完=1（100.0%） 结尾不完整=1\n  long：请求=1 疑似没写完=1（100.0%） 结尾不完整=1\n",
 	} {
 		if !strings.Contains(output, want) {
@@ -323,6 +398,37 @@ func TestDiagTruncationScript(t *testing.T) {
 		t.Fatalf("新库应按新口径统计：\n%s", output)
 	}
 
+	// 只有 9 列（加 tail_kind 之前）的账本：照旧统计，不出 tail_kind 的两行
+	dir = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "runtime"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nine, err := sql.Open("sqlite", "file:"+filepath.ToSlash(filepath.Join(dir, "runtime", "requests.db")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nine.Exec(strings.Replace(schema, ", tail_kind TEXT NOT NULL DEFAULT ''", "", 1)); err != nil {
+		t.Fatal(err)
+	}
+	for index, tail := range []string{"open", "fence"} {
+		if _, err := nine.Exec(`INSERT INTO requests (`+nineColumnFields+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			"req-new-nine-"+tail, at.UnixMilli(), "openai-chat", "/v1/chat/completions", "chat-test-model", "new-owner@example.com",
+			"playground", 200, "completed", 1000, 100, 0, 10, 0, 5, 15, 0, "", "[]", "", "", "", false, "", "stop", 1, "", tail, 1, 1,
+			12+index, "long,no_tools", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nine.Close(); err != nil {
+		t.Fatal(err)
+	}
+	output = runDiag(t, script, dir)
+	checkPrivate(output)
+	if !strings.Contains(output, "账本已有抗截断观测列：finish_reason, rounds, recovery, tail, stream, delivered, out_bytes, req_flags, interrupts\n") ||
+		!strings.Contains(output, "  结尾不完整（按前缀/形态）：long/fence 1，long/open 1\n") ||
+		!strings.Contains(output, "  其中 tail=open：有函数调用 0，没有 1\n") || strings.Contains(output, "的细分") || strings.Contains(output, "v1→v2") {
+		t.Fatalf("只有 9 列的账本应照旧统计、不出 tail_kind 的两行：\n%s", output)
+	}
+
 	// 合成账本：结尾不完整按前缀（用了包裹记 full+wrap，否则 full、long，都没有记无前缀）、救援记录（含 marker 记 marker，否则含 more 记 more，
 	// 有别的触发码记其他，没有记无）与有无函数调用交叉统计；第一批在 DIAG_NOW 之前 1 小时，第二批在之后 1 小时，另有两条正好落在窗口起点与终点上
 	dir = t.TempDir()
@@ -336,18 +442,23 @@ func TestDiagTruncationScript(t *testing.T) {
 			}
 		})
 	}
-	shaped("long-open", "long,no_tools", "open", "", 0, nil)
-	shaped("long-open-call", "functions,long", "open", "", 2, nil)
-	shaped("wrap-fence", "full,wrap,no_tools", "fence", "", 0, nil)
-	shaped("full-fence-marker", "full,no_tools", "fence", "recovered:marker", 0, nil)
-	shaped("wrap-tag-more", "full,wrap,no_tools", "tag", "recovered:more;wrap_degraded", 0, nil)
-	shaped("long-tag-both", "long,no_tools", "tag", "recovered:marker,more", 0, nil)
-	shaped("full-open-other", "full,no_tools", "open", "recovered:interrupted;seam_space", 0, nil)
-	shaped("plain-open", "no_tools", "open", "", 0, nil) // 无前缀：每组照计，不进合计
-	shaped("long-end", "long,no_tools", "end", "", 0, nil)
-	shaped("full-cut", "full,no_tools", "", "", 0, func(row *Row) { row.State, row.Status, row.ReplyTokens, row.FinishReason = "failed", 500, 0, "" })
-	shaped("build-wrap-fence", "full,wrap,no_tools", "fence", "", 0, func(row *Row) { row.Channel = "build" })
-	shaped("edge-start", "long,no_tools", "end", "", 0, func(row *Row) { row.Model, row.Time = "edge-model", end.Add(-72*time.Hour) })
+	// tail_kind（新口径）：tail=open 的按它细分（没有的记“未记”，见上面的混合库）；v1→v2 只算 tail 或 tail_kind 是结构类的，tail 为空写“空”
+	kind := func(value string) func(*Row) { return func(row *Row) { row.TailKind = value } }
+	shaped("long-open", "long,no_tools", "open", "", 0, kind("colon"))
+	shaped("long-open-call", "functions,long", "open", "", 2, kind("call"))
+	shaped("wrap-fence", "full,wrap,no_tools", "fence", "", 0, kind("fence"))
+	shaped("full-fence-marker", "full,no_tools", "fence", "recovered:marker", 0, kind("end"))
+	shaped("wrap-tag-more", "full,wrap,no_tools", "tag", "recovered:more;wrap_degraded", 0, kind("tag"))
+	shaped("long-tag-both", "long,no_tools", "tag", "recovered:marker,more", 0, kind("list"))
+	shaped("full-open-other", "full,no_tools", "open", "recovered:interrupted;seam_space", 0, kind("list"))
+	shaped("plain-open", "no_tools", "open", "", 0, kind("fence")) // 无前缀：每组照计，不进合计
+	shaped("long-end", "long,no_tools", "end", "", 0, kind("fence_tilde"))
+	shaped("full-cut", "full,no_tools", "", "", 0, func(row *Row) {
+		row.State, row.Status, row.ReplyTokens, row.FinishReason, row.TailKind = "failed", 500, 0, "", "tag"
+	})
+	shaped("build-wrap-fence", "full,wrap,no_tools", "fence", "", 0, func(row *Row) { row.Channel, row.TailKind = "build", "fence" })
+	// tail 与 tail_kind 都不是结构类：不进 v1→v2
+	shaped("edge-start", "long,no_tools", "end", "", 0, func(row *Row) { row.Model, row.Time, row.TailKind = "edge-model", end.Add(-72*time.Hour), "end" })
 	shaped("edge-end", "no_tools", "end", "", 0, func(row *Row) { row.Model, row.Time = "late-model", end })
 	shaped("late", "full,wrap,no_tools", "fence", "", 0, func(row *Row) { row.Model, row.Time = "late-model", end.Add(time.Hour) })
 	if err := store.Close(); err != nil {
@@ -363,6 +474,7 @@ func TestDiagTruncationScript(t *testing.T) {
 	playground := diagSection(t, output, "chat-test-model [playground]  ")
 	build := diagSection(t, output, "chat-test-model [build]  ")
 	total := diagSection(t, output, "合计（带 long-/full- 的请求）：")
+	edge := diagSection(t, output, "edge-model [playground]  ")
 	for _, check := range []struct {
 		name, section, label string
 		want                 map[string]int
@@ -372,14 +484,23 @@ func TestDiagTruncationScript(t *testing.T) {
 		{"每组", playground, "结尾不完整与救援记录", map[string]int{"open/无": 3, "fence/无": 1, "fence/marker": 1, "tag/more": 1, "tag/marker": 1,
 			"open/其他": 1}},
 		{"每组", playground, "其中 tail=open", map[string]int{"有函数调用": 1, "没有": 3}},
+		{"每组", playground, "其中 tail=open 的细分", map[string]int{"colon": 1, "call": 1, "list": 1, "fence": 1}},
+		{"每组", playground, "结尾形态 v1→v2", map[string]int{"fence→fence": 1, "fence→end": 1, "tag→tag": 1, "tag→open:list": 1,
+			"end→fence_tilde": 1, "open→fence": 1, "空→tag": 1}},
 		{"另一个通道", build, "结尾不完整（按前缀/形态）", map[string]int{"full+wrap/fence": 1}},
 		{"另一个通道", build, "结尾不完整与救援记录", map[string]int{"fence/无": 1}},
 		{"另一个通道", build, "其中 tail=open", nil},
+		{"另一个通道", build, "其中 tail=open 的细分", nil},
+		{"另一个通道", build, "结尾形态 v1→v2", map[string]int{"fence→fence": 1}},
+		{"窗口起点上的一组", edge, "结尾形态 v1→v2", nil},
 		{"合计", total, "结尾不完整（按前缀/形态）", map[string]int{"long/open": 2, "full+wrap/fence": 2, "full/fence": 1, "full+wrap/tag": 1,
 			"long/tag": 1, "full/open": 1}},
 		{"合计", total, "结尾不完整与救援记录", map[string]int{"open/无": 2, "fence/无": 2, "fence/marker": 1, "tag/more": 1, "tag/marker": 1,
 			"open/其他": 1}},
 		{"合计", total, "其中 tail=open", map[string]int{"有函数调用": 1, "没有": 2}},
+		{"合计", total, "其中 tail=open 的细分", map[string]int{"colon": 1, "call": 1, "list": 1}},
+		{"合计", total, "结尾形态 v1→v2", map[string]int{"fence→fence": 2, "fence→end": 1, "tag→tag": 1, "tag→open:list": 1,
+			"end→fence_tilde": 1, "空→tag": 1}},
 		{"合计", total, "结尾不完整（按前缀/形态/救援记录）", map[string]int{"long/open/无": 2, "full+wrap/fence/无": 2, "full/fence/marker": 1,
 			"full+wrap/tag/more": 1, "long/tag/marker": 1, "full/open/其他": 1}},
 	} {

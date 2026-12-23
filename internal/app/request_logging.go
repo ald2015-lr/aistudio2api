@@ -69,7 +69,8 @@ func requestLogData(entry api.AccessLog) *api.RequestLog {
 		// 抗截断观测（见 docs/anti-truncation.md 3.17）：只在生成服务观测过的请求上投影（音频转写等不经过生成服务的不写），
 		// 零值一律不写（字段都是 omitempty），轮数只在大于 1 时写
 		if entry.TruncationObserved {
-			data.Recovery, data.Tail, data.Stream, data.Delivered = entry.Recovery, entry.Tail, entry.Stream, entry.Delivered
+			data.Recovery, data.Tail, data.TailKind = entry.Recovery, entry.Tail, entry.TailKind
+			data.Stream, data.Delivered = entry.Stream, entry.Delivered
 			data.RequestFlags, data.Interrupts = entry.RequestFlags, entry.Interrupts
 			if entry.Rounds > 1 {
 				data.Rounds = entry.Rounds
@@ -272,7 +273,8 @@ func requestRow(entry api.AccessLog, finished time.Time) requestdb.Row {
 	}
 	// 抗截断观测（见 docs/anti-truncation.md 3.17）：stream、delivered 只在生成服务观测过的请求上写 0 或 1，其余请求（包括同样写了生成参数、
 	// 却不经过生成服务的音频转写）写 -1（未知）
-	row.FinishReason, row.Rounds, row.Recovery, row.Tail = entry.FinishReason, entry.Rounds, entry.Recovery, entry.Tail
+	row.FinishReason, row.Rounds, row.Recovery = entry.FinishReason, entry.Rounds, entry.Recovery
+	row.Tail, row.TailKind = entry.Tail, entry.TailKind
 	row.OutBytes, row.ReqFlags, row.Interrupts = entry.OutBytes, entry.RequestFlags, entry.Interrupts
 	if entry.TruncationObserved {
 		stream, delivered := entry.Stream, entry.Delivered

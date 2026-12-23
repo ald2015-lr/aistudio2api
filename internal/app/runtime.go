@@ -8702,14 +8702,15 @@ func (service *trackedService) forwardEvents(
 			api.SetAccessLogFirstOutput(requestCtx, time.Time{})
 		}
 	}
-	// outcome 为交给下游的回复的抗截断观测（见 reply_tail.go）：是否交出过正文、思考或调用，可见正文字节数与结尾形态，失败的请求也写。
+	// outcome 为交给下游的回复的抗截断观测（见 reply_tail.go）：是否交出过正文、思考或调用，可见正文字节数与结尾形态（tail 与接上客户端
+	// 预填充的 tail_kind），失败的请求也写。
 	// 开了降级判定时下游是判定闸门：判定为降级时按闸门实际放给协议层的内容改写（见 downgradeGate.publishDelivery）
-	outcome := newReplyOutcome()
+	outcome := newReplyOutcome(diag.replyPrefill())
 	if carry != nil {
 		outcome = carry.outcome
 	}
 	publishOutcome := func() {
-		guard.publishDelivery(requestCtx, outcome.delivered, outcome.bytes, outcome.tail())
+		guard.publishDelivery(requestCtx, outcome.delivered, outcome.bytes, outcome.tail(), outcome.kind())
 	}
 	// 清理与 panic 恢复最先注册：之后任何一步（含下面取账号、接上降级判定、核对服务模型等前置步骤）panic 都转成错误事件结束本请求，
 	// 照常释放租约、记录结果并关闭事件流，不让进程退出。原先注册在约百行前置步骤之后，前置步骤 panic 时 generateWithRetry 的恢复
@@ -9070,6 +9071,7 @@ func (service *trackedService) forwardEvents(
 		case aistudio.EventToolCall:
 			if event.ToolCall != nil {
 				toolCalls++
+				outcome.noteCall()
 			}
 		}
 		noteServedModel(event.ProviderModel)

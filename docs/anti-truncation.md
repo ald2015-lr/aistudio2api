@@ -1321,6 +1321,7 @@ Only the final function is available; do not call or invent any other function. 
 | `out_bytes` | INTEGER 0 | 已交给客户端的可见正文字节数（forwardEvents 已有的 `replyBytes`，失败时也有值） |
 | `req_flags` | TEXT `''` | 请求形态，逗号分隔：`functions`（实际发往上游的函数声明）、`required`（必须调用或指定函数）、`google`（Google 内置工具）、`schema`（结构化输出）、`long`、`full`（请求带的前缀；账本的 model 列不带前缀）、`wrap`（用了工具包裹）、`no_tools`、`ask_search`、`ask_url`、`tool_history`（3.14.3） |
 | `interrupts` | TEXT `''` | 本请求的中断记录（见下），每次上游生成一段，用 `;` 连接，最长 1 KB |
+| `tail_kind` | TEXT `''` | 最终可见正文的结尾形态，新口径（按全文、接上客户端预填充，open 细分 19 类），只记类别，不存内容（见下）。后加的一列：旧账本打开时补上，加列之前写入的记录为空串；SQLite 加带常量默认值的列不重写表，旧版本程序的 INSERT 写明了列名，回滚之后照常写入、这一列取空串 |
 
 **中断记录**（排查“续写也不断中断”的依据）：
 
@@ -1329,9 +1330,25 @@ Only the final function is available; do not call or invent any other function. 
 - 例：`1.f=unexpected_tool_call,v0,t812;2.g=malformed_function_call,call:default_api.google_search,hint,v0,t640`。
 - 管理日志里对应一行 `中断记录 | 第 N 次 | 阶段=… | 原因=… | 已交出=… | 本次正文=… 字节 | 本次思考=… 字节 | 工具调用片段=… | 帧形态=… | 请求标志=… | 耗时=… | 下一步=…`（WARN），见下面第 13 条。
 
-**结尾形态 `tail`**（在 forwardEvents 里与 reply_hash 一起算：保留末尾 2 KB，再记栅栏行的奇偶）：`''` 没有正文；`fence` 栅栏没闭合；`tag` 停在未闭合的标签里（最后一个 `<` 在最后一个 `>` 之后，或末尾 2 KB 内最后一个打开的自定义标签没有闭合，空元素与自闭合标签不算）；`end` 最后一个非空白字符是句末符号（`。！？!?….`）、右括号或右引号（`)]}」』】》）"'”’`）、`*`、`~`、`>`、`—`、反引号或 emoji；`open` 其他（停在句中）。这个指标会偏高（以普通词结尾的诗句、列表项），用它决定任何事之前先按模型输出分布并人工抽查。
+**结尾形态 `tail`**（v1 口径，口径不变；在 forwardEvents 里与 reply_hash 一起算：保留末尾 2 KB，再记栅栏行的奇偶，看不到客户端预填充）：`''` 没有正文；`fence` 栅栏没闭合；`tag` 停在未闭合的标签里（最后一个 `<` 在最后一个 `>` 之后，或末尾 2 KB 内最后一个打开的自定义标签没有闭合，空元素与自闭合标签不算）；`end` 最后一个非空白字符是句末符号（`。！？!?….`）、右括号或右引号（`)]}」』】》）"'”’`）、`*`、`~`、`>`、`—`、反引号或 emoji；`open` 其他（停在句中）。这个指标会偏高（以普通词结尾的诗句、列表项），用它决定任何事之前先按模型输出分布并人工抽查。
 
-运行日志 `request.finished` 的 request 对象同步增加 `rounds`、`recovery`、`tail`、`stream`、`delivered`、`req_flags`、`interrupts`（api/admin.go 的 `RequestLog` :445；访问日志 `AccessLog` :533）。这些字段一律 `omitempty`、零值不写，只在生成请求上赋值（`rounds` 只在大于 1 时写），保证 internal/app/testdata 下的金样不变（避让清单）；若必须变，按避让流程协调。
+**结尾形态 `tail_kind`**（新口径，与 `tail` 并存、同时写；叶子包 internal/replytail 的 `Shape.Kind`，forwardEvents 与换号交出时逐段写入，`Classify` 是同一套实现的整段版本，之后的结尾核对用它）。只记当前行、栅栏状态、行首自定义标签栈（最多 16 层）、去掉代码之后正文的末尾 4 KB 与最后一个非空行，不保存全文；先写客户端预填充（`aistudio.PrefillText`，与续写循环的 `replyStart` 同一口径）再写回复正文，代码块、标签与当前行的状态都从预填充算起，预填充本身不算正文（回复没有非空白字符时为空串）。规则（`\r\n` 按 `\n` 算，逐行处理）：
+
+- 栅栏：认 ```` ``` ```` 与 `~~~`，长度 ≥3；反引号栅栏的信息串里不能有反引号（```` ```npm i``` ```` 不是栅栏）；判断打开之前先去掉行首的引用标记 `>`（记下层数）与列表标记（`-`、`*`、`+`、`1.`、`1)`），缩进不限。在代码块里时，只有同种字符、不短于打开的长度、后面只有空白的行（去掉同样层数的 `>` 之后）才算闭合，其余行一律是内容（`~~~` 块里的 ```` ``` ```` 行、```` ```` ```` 块里的 ```` ``` ```` 行不再翻转状态）；引用层数少于打开时代码块随之结束。`~~~` 栅栏的信息串不是单个语言名（只有 ASCII 字母、数字与 `_+#.-`，前面可以有空格，如 `python`、`c++`）时记为 `fence_tilde`：没有信息串，或者像 `~~~ 次日 ~~~`、`~~~啦啦啦~~~`、`~~~～～～`、`~~~ The End` 那样带空格、波浪号或非 ASCII 字符，中文角色扮演常把这样的行当分隔线或唱词。按 CommonMark 它们照样打开代码块，所以照样按栅栏跟踪，只是另记一类、不触发结尾核对。
+- 标签：先去掉代码（代码块内容、栅栏行；行内代码按等长反引号串配对去掉）。停在标签头里：最后一个前面不是 `[A-Za-z0-9_]`、后面跟字母、`/` 或 `!` 的 `<`，从它到正文末尾正好是一个写到一半的标签头（名称加属性语法，属性值可以写到一半），或者是没有 `-->` 的 `<!--`（`a<b`、`Vec<T` 不算；只看去掉代码之后正文的末尾 4 KB）。没闭合的自定义标签：跳过 HTML 元素（`<details>` 这样的 HTML 容器也不算）与自闭合标签，打开标签前一个字符不能是标识符字符，并且要么位于行首（前面只有空白和 `>`），要么是这一行的最后一样东西（正文里提到的 `<status>`、占位符 `<branch-name>`、泛型 `Vec<String>` 不算）；结束标签弹到同名那一层（不分大小写）；全文维护，不受窗口限制；标签不跨行匹配。HTML 注释（`<!-- … -->`，可以跨行）里的开始与结束标签都不算（读者看不到；角色扮演预设常把状态栏藏在注释里），注释换成一个空格，前后同一行的标签照常按行首、行末判断；没闭合的 `<!--` 之后的部分同样不算，停在标签头里的判断照旧看注释。
+- end 与 open 的分界与 `tail` 相同；open 再按最后一个非空行与它的最后一个字符细分，按顺序取第一条命中的规则。
+
+取值（24 种非空取值，只记类别）：结构类 `fence`、`fence_tilde`（没闭合的是信息串不是单个语言名的 `~~~`：没有信息串，或 `~~~ 次日 ~~~` 一类分隔线、唱词写法，中文角色扮演常这样用）、`tag`、`tag_head`（停在标签头或注释里）；`end`；open 的 19 个细分，按先验分三组：
+
+| 先验 | 细分 |
+|---|---|
+| 多为真截断 | `colon`（冒号结尾）、`comma`（逗号、顿号、分号）、`connector`（左括号、左引号、`<`、`-`、`=`、`+`、`/`、`\`、`&`、`\|`）、`heading`（最后一行是标题）、`table_cut`（表格行写到一半）；其次 `cjk_prose`（汉字、假名、谚文结尾，超过 20 字或中间有逗号、冒号）、`ascii_func`（以英文虚词结尾） |
+| 多为良性 | `call`（正文之后交出了客户端函数调用，之后再有非空白正文就不算）、`list`（列表项）、`cjk_short`（短句、诗句、署名）、`soft_end`（`～`、`^` 等）、`url`、`rule`（分隔线）、`table`（完整的表格行）、`quote`（引用行） |
+| 两可 | `digit`（数字结尾）、`ascii_prose`（6 个词以上的英文）、`ascii_short`、`other` |
+
+与 `tail` 的差别：按全文判断（标签不受末尾 2 KB 限制）；接上客户端预填充（预填充打开、模型闭合的代码块不再误判为 fence）；栅栏按 CommonMark 的同种字符与长度判断（`~~~` 也认，列表栅栏、行首的三反引号行内代码不再误判）；标签只认行首或行末的打开标签（句中的泛型、占位符不再误判）。用 107 条自拟语料（internal/replytail 的 `TestReplyTailV2Corpus`）核对：fence 判 15 条、对 12 条、召回 12/12（v1 判 16 条、对 9 条、召回 9/12）；tag 判 9 条、对 8 条、召回 8/10（v1 判 17 条、对 8 条）。已知误报：```` ```` ```` 被较短的 ```` ``` ```` 关（CommonMark 认为没闭合）、闭合栅栏后同一行跟了说明、4 空格缩进代码里的 ```` ``` ````、行首的占位符 `<name>`；已知漏报：`<details>` 一类 HTML 容器没闭合（HTML 容器按所有者决定不算）、打开标签接在正文后面而同一行还有内容。这些都写在语料表里。`tail` 保持 v1 口径不变，诊断的“疑似”仍按 `tail`，前后可比；`tail_kind` 先用于测量（7.1 的“其中 tail=open 的细分”“结尾形态 v1→v2”），上线 72 小时后再按各细分的条数决定哪些值得核对。
+
+运行日志 `request.finished` 的 request 对象同步增加 `rounds`、`recovery`、`tail`、`tail_kind`、`stream`、`delivered`、`req_flags`、`interrupts`（api/admin.go 的 `RequestLog`）。这些字段一律 `omitempty`、零值不写，只在生成请求上赋值（`rounds` 只在大于 1 时写），保证 internal/app/testdata 下各金样里的 request.finished 不变（避让清单）；若必须变，按避让流程协调。访问日志 `AccessLog`（账本行的来源，由 `SetAccessLogTail(ctx, tail, kind)` 同时写两个结尾形态）不一样：它没有 JSON 标签，加 `tail_kind` 时多了一个 `TailKind` 字段；自动打开内置工具关闭的金样（testdata/auto_tools_off_golden.json）把每条访问记录整条序列化，于是每条访问记录在 `Tail` 之后多一项 `TailKind`（36 条为空、34 条为 `end`、8 条为 `cjk_short`）。这份金样按 `-update` 重新生成，核对过与原金样只差这一项，其余字节不变。
 
 **请求时间线的新日志行**（都写进该请求的管理日志，不含正文、提示词与用户输入）：
 
@@ -1382,7 +1399,7 @@ WARN 中断记录 | 第 1 次 | 阶段=首轮 | 原因=流结束前没有完成�
 自动续写 | 第 2 轮接缝处理 | 规则=末尾重叠 | 去掉=42 字节
 自动续写 | 第 2 轮结束 | 方式=断点续写 | 本轮结束原因=stop | … | 下一步=结束（上游结束）
 抗截断 | 已救回 | 轮数=2 | 原因=流中断 | 最终结束原因=stop
-请求完成 …（state=completed，rounds=2，recovery=recovered:interrupted，tail=end）
+请求完成 …（state=completed，rounds=2，recovery=recovered:interrupted，tail=end，tail_kind=end）
 ```
 
 **账本状态**（`requestOutcome` 不改，request_logging.go:83）：救回的按最终原因记 `completed`；救不回的记 `limited`（`error` 时记 `failed`）；拦截记 `blocked`。区别全靠 `recovery` 列。另在 `finishReasonAdvice`（request_logging.go:121）给 `other`、`unspecified` 加一行原因与建议，写法同 `malformed_response`。
@@ -1404,6 +1421,7 @@ docs/logging.md 要登记这些新日志行。它在避让清单里，第 8 步�
 - 中断记录（3.17）与 7.1 的“反复中断”一行：每请求中断次数分布、同因连续、最常见的中断序列、“要求联网但没开工具”的请求里出现工具类中断的比例。
 - 7.2 的只读命令不用改程序，现在就能从运行日志看个大概（看不到“只有思考”和交出后的中断，第 1 步之后才完整）。
 - 结尾不完整的交叉统计（7.1）：每组按“前缀 × 形态”“形态 × 救援触发码”与 tail=open 有无函数调用各打一行，末尾“合计（带 long-/full- 的请求）”跨组相加，另给各前缀的请求数、疑似数、结尾不完整数与“前缀/形态/救援记录”三项交叉；`DIAG_NOW` 指定统计终点，前后两段时间可以对比。用来回答结尾不完整的回复落在 long-、full- 包裹还是不包裹，与救援记录是什么关系，tail=open 里有多少后接函数调用。只读账本，不改程序，不需要新列。
+- 账本有 `tail_kind` 列（3.17）之后，同一处另打两行：“其中 tail=open 的细分”（v1 判为 open 的结尾不完整记录按新口径的取值计数，加列之前写入的记“未记”）与“结尾形态 v1→v2”（`tail` 或 `tail_kind` 是结构类的记录按“v1→v2”计数，v2 是 open 的写成 `open:<细分>`）。前者给出 open 各细分的条数（3.10 的取证门槛），后者给出 v1 fence、tag 误报的下限（v1 判 fence、tag 而 v2 判 end 的）与 v1 漏掉的结构（v1 判 end、open 而 v2 判 fence、tag 的）。没有这一列的账本不打这两行。
 - 包裹的观测：各段字数、段间最长间隔（校准分段字数与 90 秒阈值）、绕过率（按对话轮次统计）、W5（`stop` 但 `more=true`）出现率——这正是第 12 条要看的“看似写完其实没写完有多常见”的直接数据（账本 `原因=more`）。
 
 ### 3.20 与现有机制的关系
@@ -1858,7 +1876,9 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
   - “结尾不完整（按前缀/形态）：long/open N，full+wrap/fence N，…”：账本的模型列不带前缀，按 `req_flags` 分桶：有 `wrap` 记 `full+wrap`，否则有 `full` 记 `full`，否则有 `long` 记 `long`，都没有记“无前缀”；形态即账本的 `tail`（open、fence、tag）。
   - “结尾不完整与救援记录：fence/marker N，fence/无 N，tag/more N，…”：按 `recovery` 分号前的触发码：含 `marker` 记 marker，否则含 `more` 记 more，有别的触发码记“其他”，没有记“无”。
   - “其中 tail=open：有函数调用 N，没有 N”：按 `tool_calls` 是否大于 0。
-- 末尾的“合计（带 long-/full- 的请求）”一段只算带 `long` 或 `full` 标志的请求，跨所有组相加：请求数、疑似数与结尾不完整数（总数一行，`full+wrap`、`full`、`long` 各一行），上面三行的合计，以及多出的“结尾不完整（按前缀/形态/救援记录）”三项交叉（看 `full+wrap` 而救援记录为“无”的 fence、tag 有多少）。窗口里没有带 long-/full- 的请求（含第 1 步之前的旧账本）时不打这一段。
+  - “其中 tail=open 的细分：colon N，list N，…”（账本有 `tail_kind` 列时才有）：上一行那些 tail=open 的记录按 `tail_kind`（新口径，3.17）计数，加列之前写入的记录没有这一列的值，记“未记”。
+  - “结尾形态 v1→v2：fence→fence N，fence→end N，tag→tag N，tag→open:list N，…”（账本有 `tail_kind` 列时才有）：不限于疑似的记录，`tail` 是 fence、tag 或 `tail_kind` 是结构类（fence、fence_tilde、tag、tag_head）的都算，按“`tail`→`tail_kind`”计数，`tail_kind` 是 open 的细分时写成 `open:<细分>`，`tail` 为空时写“空”；`tail_kind` 为空（加列之前写入）的不计。
+- 末尾的“合计（带 long-/full- 的请求）”一段只算带 `long` 或 `full` 标志的请求，跨所有组相加：请求数、疑似数与结尾不完整数（总数一行，`full+wrap`、`full`、`long` 各一行），上面几行的合计，以及多出的“结尾不完整（按前缀/形态/救援记录）”三项交叉（看 `full+wrap` 而救援记录为“无”的 fence、tag 有多少）。窗口里没有带 long-/full- 的请求（含第 1 步之前的旧账本）时不打这一段。
 - 只看带 long-/full- 的请求时，可以用 sed 在 `rows = [r for r in rows if not any(… NON_TEXT)]` 这一行之后插一行按 `req_flags` 过滤的语句再运行；改脚本时这一行保持逐字不动、只出现一次，新增的统计都写在它之后（internal/config 的 `TestDiagTruncationScriptMatchesDoc` 核对脚本里与它逐字相同的行恰好一行；internal/requestdb 的 `TestDiagTruncationScriptFilterAnchor` 照这个做法在它之后插一行过滤再运行，之后的统计只剩带 long-/full- 的请求）。
 
 ```bash
@@ -1913,7 +1933,8 @@ def open_db():
 con, note = open_db()
 cols = {row[1] for row in con.execute("PRAGMA table_info(requests)")}
 # 抗截断第 1 步之后才有的列：没有时按旧口径统计
-EXTRA = [c for c in ("finish_reason", "rounds", "recovery", "tail", "stream", "delivered", "out_bytes", "req_flags", "interrupts") if c in cols]
+EXTRA = [c for c in ("finish_reason", "rounds", "recovery", "tail", "stream", "delivered", "out_bytes", "req_flags", "interrupts", "tail_kind")
+         if c in cols]
 since, until = int((UNTIL - HOURS * 3600) * 1000), int(UNTIL * 1000)
 rows = con.execute(
     "SELECT id, model, channel, protocol, path, status, state, first_event_ms, reply_tokens, reasoning_tokens, tool_calls, error"
@@ -2016,6 +2037,8 @@ trial = collections.defaultdict(collections.Counter)
 inter, seqs = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
 auto = collections.defaultdict(collections.Counter)
 cut_shape, cut_rescue, cut_open = (collections.defaultdict(collections.Counter) for _ in range(3))
+cut_kind, shape_shift = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+STRUCT = ("fence", "fence_tilde", "tag", "tag_head")      # tail_kind（新口径）的结构类；其余取值为 end 与 open 的 19 个细分
 cut_all, by_prefix = collections.Counter(), collections.defaultdict(collections.Counter)
 for r in rows:
     key = (r["model"] or "?", r["channel"] or "-")
@@ -2065,8 +2088,16 @@ for r in rows:
             cut_rescue[k][r["tail"] + "/" + rescue] += 1
             if r["tail"] == "open":
                 cut_open[k]["有函数调用" if (r["tools"] or 0) > 0 else "没有"] += 1
+                if "tail_kind" in r:                # 有 tail_kind 列时按新口径细分（加列之前写入的记录为空，记“未记”）
+                    cut_kind[k][r["tail_kind"] or "未记"] += 1
         if prefix != "无前缀":
             cut_all[prefix + "/" + r["tail"] + "/" + rescue] += 1
+    # 结尾形态 v1→v2：只统计 tail 或 tail_kind 是结构类（fence、tag 等）的记录，不论疑似与否；tail_kind 为空（加列之前写入、或没有正文）的不计
+    kind_v2 = r.get("tail_kind") or ""
+    if kind_v2 and (r.get("tail") in ("fence", "tag") or kind_v2 in STRUCT):
+        shift = (r.get("tail") or "空") + "→" + (kind_v2 if kind_v2 in STRUCT + ("end",) else "open:" + kind_v2)
+        for k in ((key, None) if prefix != "无前缀" else (key,)):
+            shape_shift[k][shift] += 1
     if r.get("recovery"):
         outcome, _, triggers = str(r["recovery"]).split(";")[0].partition(":")   # 去掉“;标志”（preamble、seam_space、same_cause、hint、official_break、wrap_degraded、one_chunk、bypass、block_rewrite、block_skip、rollback、block_switch，不计入统计）
         codes = [t for t in triggers.split(",") if t]
@@ -2094,12 +2125,17 @@ def pct(values, p):
 def ranked(counter):
     return "，".join("%s %d" % kv for kv in sorted(counter.items(), key=lambda kv: (-kv[1], kv[0])))
 def show_cuts(k):
-    # 结尾不完整的三行，只在有数据时打印：前缀 × 形态、形态 × 救援记录、tail=open 里有没有函数调用（tool_calls > 0）
+    # 结尾不完整的几行，只在有数据时打印：前缀 × 形态、形态 × 救援记录、tail=open 里有没有函数调用（tool_calls > 0）；有 tail_kind 列时
+    # 另打 tail=open 按新口径的细分与结尾形态 v1→v2 的对照
     if cut_shape[k]:
         print("  结尾不完整（按前缀/形态）：" + ranked(cut_shape[k]))
         print("  结尾不完整与救援记录：" + ranked(cut_rescue[k]))
     if cut_open[k]:
         print("  其中 tail=open：有函数调用 %d，没有 %d" % (cut_open[k]["有函数调用"], cut_open[k]["没有"]))
+    if cut_kind[k]:
+        print("  其中 tail=open 的细分：" + ranked(cut_kind[k]))
+    if shape_shift[k]:
+        print("  结尾形态 v1→v2：" + ranked(shape_shift[k]))
 total = sum(sum(c.values()) for c in groups.values())
 window = "截至 %s（不含）的 %g 小时" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(UNTIL)), HOURS) if NOW else "最近 %g 小时" % HOURS
 print("统计窗口：%s；文本生成请求 %d 个（不含图片、语音、视频、Omni 模型与过载刹车拒绝）；运行日志里查到结束原因的 %d 个%s"
@@ -2150,7 +2186,7 @@ if by_prefix:
 PY
 ```
 
-这条命令（v2 版）已用按 requests 表真实结构（取自 internal/requestdb/requestdb.go 的建表语句）建的夹具账本与夹具运行日志跑通：第 1 步新列（含 `interrupts`）不存在与存在两种情况；加列前后的记录混在统计窗口里（旧记录的 `stream`、`delivered` 为 -1，不算进“反复中断”）；服务运行中（写者持有连接，`-wal`、`-shm` 都在）；有 `-wal` 而没有 `-shm`（改读临时副本、临时目录用后删除）；找不到账本（退出码 1，提示在程序目录运行）；`max_output_tokens` 为“300，已提高到 4000”与“默认”；`recovery` 带 `;标志`；`req_flags` 带 long、full、wrap、no_tools、ask_search；`interrupts` 带工具类原因、`ghost` 标志与同因连续；交出后的 `malformed_response`；`recovery` 带 `policy_frame`；第 16a 行的两种（第 2 步之后的 `partial:too_many_tool_calls` 与第 2 步之前以 `too_many_tool_calls`、`missing_thought_signature` 结束的旧记录，有正文与没有正文各一）。每种情形运行前后，程序目录的文件清单与校验和一致（`-shm` 除外），临时目录不留文件；输出里没有夹具的请求 ID、账号、错误原文与函数名。与 v1 版相比改了八处：①读 `interrupts` 列并多打一行“反复中断”；②交出后的 `malformed_response` 从“待查”改为“疑似”；③说明文字里“疑似”的定义；④“上限”的建议改为“用 long- 或 full-”；⑤ `recovery` 带 `policy_frame` 的单列为“如实:策略提示帧嫌疑(不救)”，不算“救援未救回”；⑥第 16a 行的两种单列为“疑似:不续写的未完成(…)”（没有正文时为“失败:没有输出(…)”），不算“救援未救回”，也不再算“如实:其他结束”；⑦“抗截断处理”一行里这两种的结果单列为 `结果=如实(policy_frame)`、`结果=不续写(…)`，不算进 `结果=partial`；⑧（上游拦截改为也救之后）上游拦截类结束原因在已有正文时从“如实”改为“疑似:交出后被上游拦截(…)”，“如实”只剩还没输出就被拦截的（夹具里已有正文与没有正文各一条）。自动打开内置工具（auto-tools.md 7.3）另加了“自动打开内置工具”一行与“要求联网但没开工具”的排除条件，夹具见 internal/requestdb/auto_tools_diag_test.go（提前打开用上与没用上、兜底打开、只有 `regen_*` 的兜底、想调没打开、停用、没有这些标志的旧库）。结尾不完整的交叉统计、“合计”一段与 `DIAG_NOW` 的夹具见 internal/requestdb/truncation_columns_test.go 的 `TestDiagTruncationScript`（各前缀的 open、fence、tag，带与不带 `marker`、`more` 的 `recovery`，同时含两者的记 marker，有函数调用的 open，无前缀的不进合计，另一个通道的组；`DIAG_NOW` 设在两批记录之间、窗口起点与终点上各一条、带 `+08:00` 的写法与三种写错的写法；没有这些列的旧库不打这些行）。
+这条命令（v2 版）已用按 requests 表真实结构（取自 internal/requestdb/requestdb.go 的建表语句）建的夹具账本与夹具运行日志跑通：第 1 步新列（含 `interrupts`）不存在与存在两种情况；加列前后的记录混在统计窗口里（旧记录的 `stream`、`delivered` 为 -1，不算进“反复中断”）；服务运行中（写者持有连接，`-wal`、`-shm` 都在）；有 `-wal` 而没有 `-shm`（改读临时副本、临时目录用后删除）；找不到账本（退出码 1，提示在程序目录运行）；`max_output_tokens` 为“300，已提高到 4000”与“默认”；`recovery` 带 `;标志`；`req_flags` 带 long、full、wrap、no_tools、ask_search；`interrupts` 带工具类原因、`ghost` 标志与同因连续；交出后的 `malformed_response`；`recovery` 带 `policy_frame`；第 16a 行的两种（第 2 步之后的 `partial:too_many_tool_calls` 与第 2 步之前以 `too_many_tool_calls`、`missing_thought_signature` 结束的旧记录，有正文与没有正文各一）。每种情形运行前后，程序目录的文件清单与校验和一致（`-shm` 除外），临时目录不留文件；输出里没有夹具的请求 ID、账号、错误原文与函数名。与 v1 版相比改了八处：①读 `interrupts` 列并多打一行“反复中断”；②交出后的 `malformed_response` 从“待查”改为“疑似”；③说明文字里“疑似”的定义；④“上限”的建议改为“用 long- 或 full-”；⑤ `recovery` 带 `policy_frame` 的单列为“如实:策略提示帧嫌疑(不救)”，不算“救援未救回”；⑥第 16a 行的两种单列为“疑似:不续写的未完成(…)”（没有正文时为“失败:没有输出(…)”），不算“救援未救回”，也不再算“如实:其他结束”；⑦“抗截断处理”一行里这两种的结果单列为 `结果=如实(policy_frame)`、`结果=不续写(…)`，不算进 `结果=partial`；⑧（上游拦截改为也救之后）上游拦截类结束原因在已有正文时从“如实”改为“疑似:交出后被上游拦截(…)”，“如实”只剩还没输出就被拦截的（夹具里已有正文与没有正文各一条）。自动打开内置工具（auto-tools.md 7.3）另加了“自动打开内置工具”一行与“要求联网但没开工具”的排除条件，夹具见 internal/requestdb/auto_tools_diag_test.go（提前打开用上与没用上、兜底打开、只有 `regen_*` 的兜底、想调没打开、停用、没有这些标志的旧库）。结尾不完整的交叉统计、“合计”一段与 `DIAG_NOW` 的夹具见 internal/requestdb/truncation_columns_test.go 的 `TestDiagTruncationScript`（各前缀的 open、fence、tag，带与不带 `marker`、`more` 的 `recovery`，同时含两者的记 marker，有函数调用的 open，无前缀的不进合计，另一个通道的组；`DIAG_NOW` 设在两批记录之间、窗口起点与终点上各一条、带 `+08:00` 的写法与三种写错的写法；没有这些列的旧库不打这些行）；“其中 tail=open 的细分”与“结尾形态 v1→v2”的夹具在同一个测试里（有与没有 `tail_kind` 的 open 记录，v1、v2 各种组合的结构类记录，`tail` 与 `tail_kind` 都不是结构类的不计，只有 9 列的账本不打这两行）。
 
 **怎么读**：
 
@@ -2168,6 +2204,7 @@ PY
 - “抗截断处理”（第 2 步之后）：前半段按请求计，`结果=partial`（加上按配置报错的 `结果=failed`）的占比是“未救回率”；`结果=如实(policy_frame)`（策略提示帧嫌疑）与 `结果=不续写(…)`（第 16a 行，只在触发码全是第 16a 行那两种时才这样记）按设计不救，已单列，不算在未救回率里；救援轮里才遇到第 16a 行的（前面还有别的触发码）仍按 `partial` 计入未救回率；后半段“触发原因”按次数计，`原因=marker`、`原因=more` 的占比就是“看似写完其实没写完”的数据（第 12 条）。
 - “反复中断”（第 1 步之后）：“中断 2 次”“3 次及以上”与“同因连续 2 次以上”多，说明续写也不断中断；“最常见的中断序列”看是哪类原因在重复；“要求联网但没开工具 n（其中出现工具类中断 m）”的 m/n 高，就是所有者说的“没开工具却要联网搜索、一直中断”。这一项不计提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）的记录（`no_tools`、`ask_search` 描述客户端的请求；只兜底打开了读网页、代码执行或只有 `auto_off` 的照计）；`AUTO_BUILTIN_TOOLS` 开着时它还多，多半是模型不支持、流式请求没扣思考或已交出内容，看同组的“想调没打开”。
 - “结尾不完整（按前缀/形态）”“结尾不完整与救援记录”“其中 tail=open”与末尾的“合计”：看结尾不完整落在哪种请求上、与救援记录是什么关系。fence、tag 里救援记录含 `marker` 的，发过标记核对（结束标记缺失，或写在没闭合的代码块里不算结尾），结尾仍没闭合；`full+wrap` 而救援记录为“无”的（合计里的三项交叉），多是包裹以 `more=false` 表示写完、没有触发救援；其余为“无”的，无前缀的请求本来不救，带前缀的多是结尾形态口径的误报、完成帧之后流尾报错或按设计不救的模式。tail=open 里有函数调用的，多是“我来查一下：”一类后接调用，不一定没写完。
+- “其中 tail=open 的细分”（账本有 `tail_kind` 之后）：`colon`、`comma`、`connector`、`heading`、`table_cut`（其次 `cjk_prose`、`ascii_func`）多为真截断，`call`、`list`、`cjk_short`、`soft_end`、`url`、`rule`、`table`、`quote` 多为良性，`digit`、`ascii_prose`、`ascii_short`、`other` 两可；上线 72 小时后按 3.10 的门槛（某细分 n ≥ 10、先验多为真截断、只在加了标记或仍包裹的请求上）决定哪些值得核对。“结尾形态 v1→v2”里 `fence→end`、`tag→end`、`tag→open:…` 是 v1 的误报（下限），`end→fence`、`open:…` 反过来的是 v1 漏掉的结构；“疑似”仍按 v1 的 `tail` 统计，前后可比。
 - “自动打开内置工具”（`AUTO_BUILTIN_TOOLS` 不是 `off`，按请求计）：N 为提前打开过工具的请求（`auto_*`），M 为其中打开的工具确实用上的（`auto_used`；M/N 低说明提前打开了却没用上的多，词表可能误开，可以考虑 `fallback`）；K 为 `regen_*` 标志个数之和，每个即兜底额外发送了一次（与请求日志的 L3 行数相同）；J 为模型想调没打开的请求（`want_*`，原因见请求日志的 L2、L4）；E 为因上游报错停用了自动工具的请求（`auto_off`，E 多时在请求日志搜 `自动打开内置工具 | 上游拒绝了` 与 `分不清是否由自动工具引起`，看是 400 还是 429）。
 
 ### 7.2 现在就能跑的反复中断统计（只读运行日志）

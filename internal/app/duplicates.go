@@ -54,6 +54,16 @@ type generationDiagnostics struct {
 	firstHeldAt    time.Time
 	// requestFlags 为请求形态标志（逗号分隔，见 aistudio.RequestFlags），startGenerate 写入，generateWithRetry 建中断记录时带上
 	requestFlags string
+	// replyStart 为客户端预填充（或“继续”）的那条模型消息的正文（aistudio.PrefillText），没有时为空：结尾形态的新口径（tail_kind）从它算起
+	replyStart string
+}
+
+// replyPrefill 返回客户端预填充的正文（diag 为 nil 时为空）
+func (diag *generationDiagnostics) replyPrefill() string {
+	if diag == nil {
+		return ""
+	}
+	return diag.replyStart
 }
 
 // hiddenThinkingTokens 判断这次回复有没有返回给客户端、也没经过 forwardEvents 的思考 token：请求不返回思考正文，用量却带思考 token。
@@ -137,7 +147,7 @@ func newGenerationDiagnostics(request aistudio.GenerateRequest, seed string) *ge
 	config := request.Config
 	diag := &generationDiagnostics{
 		seed: seed, temperature: "默认", topP: "默认", topK: "默认", thinking: "默认",
-		promptHash: promptFingerprint(request), hiddenThinking: config.HideThinking,
+		promptHash: promptFingerprint(request), hiddenThinking: config.HideThinking, replyStart: aistudio.PrefillText(request.Contents),
 	}
 	if config.Temperature != nil {
 		diag.temperature = fmt.Sprintf("%g", *config.Temperature)

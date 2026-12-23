@@ -1,16 +1,19 @@
-// Package replytail 判断回复可见正文的结尾形态（抗截断的观测：账本 tail 列与 request.finished 的 tail，见 docs/anti-truncation.md 3.17）。
+// Package replytail 判断回复可见正文的结尾形态（抗截断的观测：账本 tail、tail_kind 列与 request.finished 的同名字段，见
+// docs/anti-truncation.md 3.17）。
 //
 // 叶子包，只依赖标准库：生成服务（internal/app 的 forwardEvents）用它，之后续写循环（internal/aistudio）也要用，而 aistudio 不能
 // import app。只记类别，不保存正文。
 //
-// Shape 在转发时逐段记下可见正文：只保留末尾 2 KB 与栅栏行（```）的奇偶。LegacyTail 的取值：
-//   - 空串：没有正文
-//   - fence：代码块栅栏没有闭合
-//   - tag：停在未闭合的标签里（最后一个 "<" 在最后一个 ">" 之后，或末尾 2 KB 内打开的自定义标签没有闭合；HTML 元素与自闭合标签不算）
-//   - end：最后一个非空白字符是句末符号、右括号或右引号、*、~、>、—、反引号或 emoji
-//   - open：其他（停在句中）
+// 两个口径并存：
+//   - LegacyTail（账本 tail 列，v1，口径不变，不看预填充）：只保留末尾 2 KB 与栅栏行（```）的奇偶。空串为没有正文；fence 为代码块栅栏没有
+//     闭合；tag 为停在未闭合的标签里（最后一个 "<" 在最后一个 ">" 之后，或末尾 2 KB 内打开的自定义标签没有闭合；HTML 元素与自闭合标签
+//     不算）；end 为最后一个非空白字符是句末符号、右括号或右引号、*、~、>、—、反引号或 emoji；open 为其他（停在句中）。
+//   - Kind（账本 tail_kind 列，新口径，规则见 shape.go）：按全文、接上客户端预填充判断栅栏与标签，open 再细分 19 类（openkind.go）。
+//     取值：空串、fence、fence_tilde、tag、tag_head、end，以及 open 的细分 call、heading、rule、table、table_cut、colon、comma、
+//     connector、list、quote、url、digit、soft_end、cjk_prose、cjk_short、ascii_func、ascii_prose、ascii_short、other。
 //
-// 这个指标会偏高（以普通词结尾的诗句、列表项也算 open），用它决定任何事之前先按模型输出分布人工抽查
+// 两个口径都会偏高（以普通词结尾的诗句、列表项也算 open），用它决定任何事之前先按模型输出分布人工抽查。Classify 是同一套新口径的
+// 整段版本（续写循环手里有全文），Classes、ParseClasses 为结尾核对开着的类别（ANTI_TRUNCATION_TAIL_CHECK）
 package replytail
 
 import (
@@ -47,9 +50,9 @@ circle rect line polyline polygon ellipse text math`)
 	return set
 }()
 
-// Shape 为一条回复可见正文的结尾形态观测：逐段 Write，随时可取 LegacyTail，不保存全文；不并发安全
+// Shape 为一条回复可见正文的结尾形态观测：逐段 Write，随时可取 LegacyTail 与 Kind，不保存全文；不并发安全
 type Shape struct {
-	// bytes 为已写入的可见正文字节数
+	// bytes 为已写入的可见正文字节数（不含预填充）
 	bytes int64
 	// window 为可见正文的末尾：超过 2 倍 legacyWindow 时才丢掉前面的部分（免得每段正文都整段复制），判断时只看最后 legacyWindow 字节
 	window []byte
@@ -58,11 +61,24 @@ type Shape struct {
 	fenceOpen  bool
 	line       []byte
 	lineIndent bool
+
+	// 以下为新口径（Kind）：state 为已经结束的各行的状态，current 为当前这一行（预填充之后接着写的正文与预填充的最后一行接在一起）；
+	// solid 为回复正文（不含预填充）里最后一个非空白字符之后的位置，carry 为切在多字节字符中间留下的几个字节；
+	// called 为正文之后交出过客户端函数调用，callAt 为那时的回复正文字节数
+	state   shapeState
+	current []byte
+	solid   int64
+	carry   []byte
+	called  bool
+	callAt  int64
 }
 
-// New 创建一个空的观测
-func New() *Shape {
-	return &Shape{lineIndent: true}
+// New 创建一个观测：prefill 为客户端预填充（或“继续”）的那条模型消息的正文，本条回复接在它后面写，没有时为空。预填充只用于新口径
+// （代码块、标签与当前行的状态从它算起），不算回复正文；LegacyTail 不看它
+func New(prefill string) *Shape {
+	shape := &Shape{lineIndent: true}
+	shape.feed(prefill)
+	return shape
 }
 
 // Write 记下一段可见正文（可以在任意字节处切开，结论与整段写入相同）
@@ -71,6 +87,8 @@ func (shape *Shape) Write(text string) {
 		return
 	}
 	shape.bytes += int64(len(text))
+	shape.noteSolid(text)
+	shape.feed(text)
 	for index := 0; index < len(text); index++ {
 		switch char := text[index]; {
 		case char == '\n':
@@ -90,6 +108,16 @@ func (shape *Shape) Write(text string) {
 	if len(shape.window) > 2*legacyWindow {
 		shape.window = append(shape.window[:0], shape.window[len(shape.window)-legacyWindow:]...)
 	}
+}
+
+// NoteCall 记下正文之后交出了客户端函数调用（新口径 open 的细分 call）；之后再有非空白的正文时不再算
+func (shape *Shape) NoteCall() {
+	shape.called, shape.callAt = true, shape.bytes
+}
+
+// Kind 返回新口径的结尾形态（账本 tail_kind 列的取值，见包注释），没有正文时为空串
+func (shape *Shape) Kind() string {
+	return shape.result().Sub
 }
 
 // tailWindow 返回可见正文的末尾（最多 legacyWindow 字节，从字符边界开始），以及前面的正文是否已被丢掉（这时第一行可能不完整）

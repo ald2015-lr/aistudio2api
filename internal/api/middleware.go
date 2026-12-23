@@ -93,7 +93,8 @@ type accessLogMetadata struct {
 // accessTruncation 为一次生成请求的抗截断观测：observed 为生成服务观测过这次请求（SetAccessLogStream 置真，只有生成服务的 startGenerate
 // 调它；音频转写等也写生成参数、却不经过它的请求为假）；stream 为客户端要求流式；delivered 为已向客户端交出过正文、思考或调用，outBytes 为
 // 已交给客户端的可见正文字节数（失败的请求也有值）；rounds 为合并进回复的上游生成轮数（0 与 1 都表示没有续写），recovery 为续写与救援的
-// 结果与触发码；tail 为最终可见正文的结尾形态；flags 为请求形态标志；interrupts 为中断记录（一次中断都没有时为空）。都不含正文
+// 结果与触发码；tail 为最终可见正文的结尾形态（v1 口径），tailKind 为新口径的结尾形态；flags 为请求形态标志；interrupts 为中断记录
+// （一次中断都没有时为空）。都不含正文
 type accessTruncation struct {
 	observed   bool
 	stream     bool
@@ -102,6 +103,7 @@ type accessTruncation struct {
 	rounds     int
 	recovery   string
 	tail       string
+	tailKind   string
 	flags      string
 	interrupts string
 }
@@ -878,9 +880,10 @@ func SetAccessLogRecovery(ctx context.Context, rounds int, recovery string) {
 	})
 }
 
-// SetAccessLogTail 写入最终可见正文的结尾形态（空串为没有正文，其余为 fence、tag、end、open，不含内容）
-func SetAccessLogTail(ctx context.Context, tail string) {
-	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.tail = tail })
+// SetAccessLogTail 写入最终可见正文的两个结尾形态（不含内容）：tail 为 v1 口径（空串为没有正文，其余为 fence、tag、end、open），
+// kind 为新口径（账本 tail_kind，取值见 internal/replytail 的包注释）
+func SetAccessLogTail(ctx context.Context, tail string, kind string) {
+	updateTruncation(ctx, func(truncation *accessTruncation) { truncation.tail, truncation.tailKind = tail, kind })
 }
 
 // SetAccessLogRequestFlags 写入请求形态标志（逗号分隔，只有标志，不含命中的文字）
@@ -983,7 +986,7 @@ func requestLoggingMiddleware(admin AdminService, next http.Handler) http.Handle
 				TruncationObserved: snapshot.truncation.observed, Stream: snapshot.truncation.stream,
 				Delivered: snapshot.truncation.delivered, OutBytes: snapshot.truncation.outBytes,
 				Rounds: snapshot.truncation.rounds, Recovery: snapshot.truncation.recovery, Tail: snapshot.truncation.tail,
-				RequestFlags: snapshot.truncation.flags, Interrupts: snapshot.truncation.interrupts,
+				TailKind: snapshot.truncation.tailKind, RequestFlags: snapshot.truncation.flags, Interrupts: snapshot.truncation.interrupts,
 			})
 		}
 		if aborted {

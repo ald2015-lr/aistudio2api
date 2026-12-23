@@ -26,7 +26,9 @@ import (
 //
 // 怎么做到“关闭”：这个文件只用 505ba73 已有的接口，直接写 trackedService{…} 字面量构造服务（firstEventTestService），不经过配置加载与启动应用；
 // 没有应用过自动工具设置的服务即为 off（docs/auto-tools.md 2.2）。所以同一个文件在 505ba73 的基准副本里用 -update 生成金样（同一组场景跑两遍、
-// 逐字节相同才写入），回到新代码直接比对。prepare 给新代码另加的检查（显式 off、early 的敏感性检查）一个设置服务的入口，金样测试本身传 nil
+// 逐字节相同才写入），回到新代码直接比对。prepare 给新代码另加的检查（显式 off、early 的敏感性检查）一个设置服务的入口，金样测试本身传 nil。
+// 访问日志 api.AccessLog 没有 JSON 标签、整条写进金样：结尾形态加 TailKind（docs/anti-truncation.md 3.17）时在新代码上 -update 重新生成，
+// 核对过与原金样只差每条访问记录 Tail 之后的那一项 TailKind
 
 const autoToolsOffGoldenFile = "auto_tools_off_golden.json"
 

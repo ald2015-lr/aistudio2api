@@ -163,7 +163,7 @@ func (service *trackedService) finishResumeState(
 		// 用量全记在最后一个出过字的账号名下（之前的账号在 attempts 里）
 		api.SetAccessLogTarget(requestCtx, modelID, outputLabel)
 	}
-	outcome := newReplyOutcome()
+	outcome := newReplyOutcome(diag.replyPrefill())
 	guard := diag.guard()
 	var usage *aistudio.Usage
 	// replyDigest 对回复正文计算指纹（与 forwardEvents 相同，不保存内容本身）
@@ -189,6 +189,10 @@ func (service *trackedService) finishResumeState(
 			replyDigest.Write([]byte(event.Text))
 			replyBytes += len(event.Text)
 			outcome.write(event.Text)
+		case aistudio.EventToolCall:
+			if event.ToolCall != nil {
+				outcome.noteCall()
+			}
 		case aistudio.EventUsage:
 			usage = event.Usage
 		case aistudio.EventFinish:
@@ -214,6 +218,6 @@ func (service *trackedService) finishResumeState(
 	} else {
 		api.SetAccessLogFirstOutput(requestCtx, time.Time{})
 	}
-	guard.publishDelivery(requestCtx, outcome.delivered, outcome.bytes, outcome.tail())
+	guard.publishDelivery(requestCtx, outcome.delivered, outcome.bytes, outcome.tail(), outcome.kind())
 	return true, guard.rejection(), nil
 }
