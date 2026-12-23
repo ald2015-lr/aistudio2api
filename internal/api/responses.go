@@ -239,6 +239,8 @@ func (s *server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	events = withHiddenReasoning(r.Context(), events, hideThought)
+	// NB3 输出图片的思考签名在本进程登记，下一轮带回同一张图时还原（见 image_signature.go）；其他模型原样返回同一个 channel
+	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), generateRequest.Model))
 	created := time.Now().Unix()
 	if request.Stream {
 		// 额度用完改用了其他模型时报告实际使用的模型（见 servedModel）

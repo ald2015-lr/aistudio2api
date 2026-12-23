@@ -152,10 +152,12 @@ func upstreamFinishLog(reason string, message string) (string, string) {
 func finishReasonAdvice(reason string) string {
 	switch strings.ToLower(strings.TrimSpace(reason)) {
 	case "missing_thought_signature":
-		return "上游以缺少思考签名结束（MISSING_THOUGHT_SIGNATURE） | 原因=历史里的函数调用没有带回上一轮的思考签名" +
-			"（中转丢掉了签名、客户端改写了调用，或服务重启后本服务记的签名已不在）" +
-			" | 建议=让客户端或中转原样回传 functionCall 的 thoughtSignature（OpenAI 格式为 extra_content.google.thought_signature）；" +
-			"经 new-api 时保留调用 ID 原样回传，本服务按调用 ID 还原本进程签发的签名（服务重启后还原不到）"
+		// 官方对这个结束原因的定义是请求里至少缺一个思考签名，不限于函数调用
+		return "上游以缺少思考签名结束（MISSING_THOUGHT_SIGNATURE） | 原因=历史里的函数调用，或图片模型生成的图片与图片前的文字，没有带回生成时的思考签名" +
+			"（中转丢掉了签名、客户端改写了内容，或服务重启后本服务记的签名已不在）" +
+			" | 建议=让客户端或中转原样回传签名：函数调用与图片都是所在 part 的 thoughtSignature（OpenAI 格式的函数调用为 " +
+			"extra_content.google.thought_signature，Interactions 为前面的 thought 步骤）；不能回传时保留调用 ID、不要改动图片，" +
+			"本服务按调用 ID 与图片内容还原本进程登记的签名（服务重启后还原不到）"
 	case "malformed_response":
 		return "上游以响应格式异常结束（MALFORMED_RESPONSE，AI Studio 页面显示 Content blocked） | 原因=上游生成的响应格式异常，通常没有正文；" +
 			"不算内容拦截，客户端还没收到内容时本服务会换随机后缀同账号重新生成（每请求最多 2 次，是否重新生成与原因见上面的请求说明）" +

@@ -78,11 +78,14 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	events = withHiddenReasoning(r.Context(), withLocalCallIDs(r.Context(), events), hideThought)
+	// NB3 输出图片的思考签名：在本进程登记（见 image_signature.go），并在图片之前作为 thought 步骤交给客户端（见 interactionStepEvents）
+	imageScope := s.imageSignatureScope(r.Context(), generate.Model)
+	events = s.rememberImageSignatures(r.Context(), events, imageScope)
 	created := time.Now().UTC().Format(time.RFC3339)
 	if request.Stream {
 		// 额度用完改用了其他模型时交互资源报告实际使用的模型（见 servedModel）
 		model = servedModel(r.Context(), model)
-		s.streamInteraction(w, r, request, generate, model, current, created, events)
+		s.streamInteraction(w, r, request, generate, model, current, created, imageScope != "", events)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events, nil)
@@ -92,7 +95,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	}
 	var steps []map[string]any
 	if err == nil {
-		steps, err = interactionSteps(result, request.audioFormat(), request.Generation.ThinkingSummaries != "none")
+		steps, err = interactionSteps(result, request.audioFormat(), request.Generation.ThinkingSummaries != "none", imageScope != "")
 	}
 	if err != nil {
 		if shouldWriteRequestError(r, err) {

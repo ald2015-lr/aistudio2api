@@ -216,6 +216,8 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	events = withHiddenReasoning(r.Context(), events, hideThought)
 	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
 	events = convertImageEvents(r.Context(), events, format)
+	// NB3 输出图片的思考签名在本进程登记，下一轮带回同一张图时还原（见 image_signature.go）；其他模型原样返回同一个 channel
+	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), generateRequest.Model))
 	created := time.Now().Unix()
 	if request.Stream {
 		// 额度用完改用了其他模型时报告实际使用的模型（流式收到首个事件后才确定，流内各块另按它更新，见 servedModel）

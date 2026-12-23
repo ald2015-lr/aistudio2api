@@ -125,7 +125,9 @@ func PlaceholderThoughtSignature(signature string) bool {
 // 另一个模型校验时可能以 MISSING/INVALID thought signature 拒绝。keep 判断一个签名能不能原样发给这次的模型（为 nil 时都不能），
 // 不能的按部分处理：函数调用的签名（Part 与 FunctionCall 上的）换成跳过校验的占位值，与本服务还原不到签名时的做法相同；
 // 只有签名、没有其他内容的部分（Anthropic 的 thinking 块、Responses 的 reasoning 项、Gemini 原生只带签名的部分）整个去掉，
-// 只清掉签名会留下空部分，编码时报“part 必须且只能设置一种内容”；其余部分（文字、思考、媒体等）只去掉签名（这些部分不要求签名）。
+// 只清掉签名会留下空部分，编码时报“part 必须且只能设置一种内容”；其余部分（文字、思考、媒体等）只去掉签名：文本模型不要求这些部分带签名。
+// 图片模型不同：官方说明 Nano Banana 3 多轮改图要带回图片与图片之前第一段文字的签名（见 api 包 image_signature.go）。它不受影响：改用的目标
+// 只能是文本对话模型，Nano Banana 3 也不作源模型，它签发的签名不会当成“别的模型签发的”从它自己的请求里去掉。
 // 去掉部分后没有内容的消息一起去掉。已经是占位值的签名（PlaceholderThoughtSignature）不计数。不改动传入的切片
 func ReplaceThoughtSignatures(contents []Content, keep func(signature string) bool) ([]Content, int) {
 	replaced := 0

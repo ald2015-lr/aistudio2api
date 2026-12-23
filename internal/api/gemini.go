@@ -1332,6 +1332,8 @@ func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, re
 	events = withHiddenReasoning(r.Context(), events, hideThought)
 	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
 	events = convertImageEvents(r.Context(), events, format)
+	// 签名随图片交给客户端，这里另在本进程登记（NB3）：经中转转成 Markdown 的回复丢了签名，下一轮带回同一张图时还原（见 image_signature.go）
+	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), request.Model))
 	if stream {
 		// 额度用完改用了其他模型时 modelVersion 报告实际使用的模型（流式收到首个事件后才确定，流内各块另按它更新，见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)

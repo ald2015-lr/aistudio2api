@@ -80,6 +80,8 @@ func (s *server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	// NB3 输出图片的思考签名在本进程登记，客户端之后在聊天接口里接着改这张图时还原（见 image_signature.go）；其他模型原样返回同一个 channel
+	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), request.Model))
 	result, err := consumeEvents(r.Context(), events, nil)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {

@@ -648,6 +648,7 @@ Part 文本带 `part[12]=true` 时属于 reasoning summary，普通文本属于�
 | OpenAI Responses | `reasoning.encrypted_content` 紧邻后续 `function_call` | reasoning item 的 `encrypted_content` |
 | Anthropic | `thinking` 或 `redacted_thinking` block 的 `signature` | thinking block 的 `signature` |
 | Gemini | 数据 Part 或独立 Part 的 `thoughtSignature` | Part 的 `thoughtSignature` |
+| Gemini Interactions | `thought` 步骤的 `signature`，挂到随后的 `model_output` 或 `function_call` 上 | 函数调用、NB3 图片与图片之前的文字携带的签名，在它们之前作为 `thought` 步骤 |
 
 OpenAI Chat 与 Gemini GenerateContent 共用一份本进程签发的函数调用签名（流式与非流式输出函数调用时登记，保留最近 4096 条）。每条都带作用域：请求的目录模型名（带后缀的别名解析为目录模型名）、号池与本服务 API key 的摘要，三者都相同才还原，另一个模型的签名可能被上游拒绝。作用域分不出对话：经 new-api 等中转时所有终端用户共用本服务的同一把 API key，所以只按调用 ID 还原。下一轮带回的调用签名缺失、为 new-api 的占位值 `context_engineering_is_the_way_to_go`（new-api 回程丢掉 `thoughtSignature`，下一轮给每条 assistant 消息的第一个 `functionCall` 写它）或 `skip_thought_signature_validator` 时补回真签名，同时改写 Part 与函数调用上的签名（编码时 Part 上的签名优先）：
 
@@ -655,6 +656,14 @@ OpenAI Chat 与 Gemini GenerateContent 共用一份本进程签发的函数调�
 - 不带 ID 的调用不还原，照原样发送占位值或跳过校验值。不按“函数名 + 参数”去找：不同用户问同一件事、同一段对话里重复检索同一关键词时，同名同参的调用很常见，按它还原会把别的对话、别的轮次的签名套上来（上游拒绝，或把另一位用户那一轮的思考上下文带进本对话）。new-api 原样带回本服务输出的调用 ID，主场景不受影响。
 
 客户端带回的真实签名不动，还原不到时保持原样（占位值照原样发送，缺失时写 `skip_thought_signature_validator`）。还原的个数写进排查记录。上游对“签名无效”没有已确认的错误形状，不做退回占位值的重试。
+
+图片模型的思考签名（`internal/api/image_signature.go`，只对 NB3 范围的图片模型）：公开 API 的官方说明里，回复中每张图片都带签名，图片之前有文字时思考之后的第一段文字也带签名，多轮改图时要原样带回；Google Cloud 一侧写明 Nano Banana 3 缺了返回 400，Gemini Developer API 一侧只说可能失败。AI Studio 网页协议缺签名时是否拒绝、甲账户签发的签名由乙账户带回时是否接受都没有证实（没有公开资料，也没有实测）。签名只有 Gemini 原生与 Interactions 能交给客户端，OpenAI Chat、Messages、Responses 的图片没有放签名的地方，中转把 Gemini 回复转成 Markdown 时也会丢掉，所以本服务另做登记与还原：
+
+- 登记：五个生成入口（流式与非流式）与 `/v1/images/generations`（先出图、再到聊天接口里接着改的客户端）在图片交给客户端之前，按作用域（同上：目录模型名、号池、API key 摘要）加图片内容的 SHA-256 登记它的签名，内容为客户端收到的字节（在本机转换过格式的登记转换之后的）。同一次回复里第一张图片之前的文字，签名记在这张图片的记录里，不单独按文字登记：作用域分不出对话，“这是图片”这类短句单按文字还原会套上别的对话的签名。上游没有给签名的图片也记下“没有签名”；没有图片的回复不登记。
+- 还原：整理分轮、解析模型名之后（五个生成入口共用的 `prepareGenerate`），给 assistant（model）消息里没有签名或只有占位值的图片补回；它前面的文字与登记时相同（不计首尾空白；客户端拆成几段带回时连起来比较）而没有签名的同样补回。客户端带回的真实签名不动。Gemini 原生与 OpenAI Chat 入口把历史里的 SVG 改成源码文字，签名补在这段文字上，与客户端自己带回签名时相同。`countTokens` 不还原。
+- 还原不到时图片照原样发送，请求日志写一行 WARN（见 [logging.md](logging.md)）。不写 `skip_thought_signature_validator`：官方只给函数调用写了这个用法。也不改成用户消息里的参考图。
+- 存储：只在本进程的内存里，与函数调用的签名分开，签名合计最多 256 MiB、最多 2048 张图片，超过时从最久没用的淘汰，24 小时没有用到的删除；单条超过 256 MiB 的不登记。官方说明 2K PNG 的签名可以超过 2000 万字符，所以按字节限制。
+- Responses 无状态多轮里的 `image_generation_call` 目前不还原成图片（见 [OpenAI Responses](#openai-responses)）；客户端自己把图片放进 assistant 消息的照上面的规则还原。带 `previous_response_id`、`previous_interaction_id` 的续接由本服务保存历史，签名本来就在。
 
 Anthropic redacted thinking block 以 `data` 承载同一份不透明状态；适配器在输入与输出两侧保留该值。正文块打开时单独到达的签名（流式与非流式）先暂存，正文块结束后按到达顺序输出为 `redacted_thinking`，与上一个相同的签名只输出一次，正文不会被切成多个文本块；随后是不带签名的工具调用时排在该调用之后输出（紧挨在 `tool_use` 前的 `redacted_thinking` 回传时会成为该调用的签名）。正文分片自带的签名不输出。
 
@@ -2658,9 +2667,9 @@ delta 联合类型为 `text_delta{text}`、`thinking_delta{thinking}`、`signatu
 
 音频输出为 24 kHz、16-bit 小端、单声道。非流式默认 `audio/wav`，流式默认 `audio/l16`；显式 WAV 流在音频汇总完成后发送一个有效 WAV 块。`sample_rate` 可省略或设为 `24000`，`delivery` 可省略或设为 `inline`。创建请求在当前连接内执行，`background` 可省略或设为 `false`。
 
-非流式响应包含 `id`、`object:"interaction"`、`model`、`created`、`updated`、`status`、`steps`、`usage`，续接请求另有 `previous_interaction_id`。`steps` 的 `model_output.content` 保存文本或媒体，音频位于 `{type:"audio",data,mime_type,sample_rate,channels}`。函数调用作为 `function_call` 步骤返回，`id` 一定非空：上游没有给调用 ID 时为 `call_local_` 开头的本地 ID，客户端原样回传即可对应结果，发回上游时去掉；调用携带的思考签名在调用之前作为 `thought` 步骤返回。有函数调用时状态为 `requires_action`；输出上限与内容拦截为 `incomplete`；停止序列、`malformed_function_call` 等其他结束原因与其他协议一样为 `completed`。
+非流式响应包含 `id`、`object:"interaction"`、`model`、`created`、`updated`、`status`、`steps`、`usage`，续接请求另有 `previous_interaction_id`。`steps` 的 `model_output.content` 保存文本或媒体，音频位于 `{type:"audio",data,mime_type,sample_rate,channels}`。函数调用作为 `function_call` 步骤返回，`id` 一定非空：上游没有给调用 ID 时为 `call_local_` 开头的本地 ID，客户端原样回传即可对应结果，发回上游时去掉；调用携带的思考签名在调用之前作为 `thought` 步骤返回。NB3 范围的图片模型同样：每张图片携带的签名在图片之前作为 `thought` 步骤返回，图片因此各在自己的 `model_output` 步骤里（原先一次回复的文字与图片都在同一个步骤里，不返回签名），第一张图片之前的文字携带的签名在文字之前返回；`store:false` 的客户端把全部步骤原样放回 `input` 即可（官方要求如此）。其他模型的步骤不变。有函数调用时状态为 `requires_action`；输出上限与内容拦截为 `incomplete`；停止序列、`malformed_function_call` 等其他结束原因与其他协议一样为 `completed`。
 
-SSE 使用相同的事件名与 JSON `event_type`：`interaction.created` → `step.start` → `step.delta` → `step.stop` → `interaction.completed`。步骤以 `index` 对应，思考的增量为 `thought_summary` 与 `thought_signature`，已带签名的思考再遇到签名时另起一步；`model_output` 进行中到达的只带签名的思考（流式与非流式）暂存到这段正文结束后再作为 thought 步骤输出，与上一个相同的签名只输出一次，正文保持一个步骤；随后是不带签名的函数调用或不带签名的思考摘要时排在它们之后，回传时不会成为不带签名的调用的签名；音频增量为 `{type:"audio",data,mime_type,sample_rate,channels}`。与其他流式入口一样，写出响应头前等待首个事件（默认 10 秒，主用模型与 `OTHER_QUEUE_WAIT` 开启时的其他模型更长，见上文“流式请求在写出响应头前最多等待首个事件”一段），首个事件就是错误时返回 Gemini HTTP 错误对象；开始推流后，10 秒无语义事件时发送 `: ping`，上游错误或缺失终态发送 `error` 事件 `{"event_type":"error","error":{"code":"<RPC 状态名>","message":"..."}}` 并结束，消息与 HTTP 错误一样按官方措辞脱敏；客户端断开会取消上游生成。
+SSE 使用相同的事件名与 JSON `event_type`：`interaction.created` → `step.start` → `step.delta` → `step.stop` → `interaction.completed`。步骤以 `index` 对应，思考的增量为 `thought_summary` 与 `thought_signature`，已带签名的思考再遇到签名时另起一步；`model_output` 进行中到达的只带签名的思考（流式与非流式）暂存到这段正文结束后再作为 thought 步骤输出，与上一个相同的签名只输出一次，正文保持一个步骤；随后是不带签名的函数调用或不带签名的思考摘要时排在它们之后，回传时不会成为不带签名的调用的签名；NB3 图片自己的签名不暂存，结束当前的 `model_output` 后紧接着输出，图片另起一步；音频增量为 `{type:"audio",data,mime_type,sample_rate,channels}`。与其他流式入口一样，写出响应头前等待首个事件（默认 10 秒，主用模型与 `OTHER_QUEUE_WAIT` 开启时的其他模型更长，见上文“流式请求在写出响应头前最多等待首个事件”一段），首个事件就是错误时返回 Gemini HTTP 错误对象；开始推流后，10 秒无语义事件时发送 `: ping`，上游错误或缺失终态发送 `error` 事件 `{"event_type":"error","error":{"code":"<RPC 状态名>","message":"..."}}` 并结束，消息与 HTTP 错误一样按官方措辞脱敏；客户端断开会取消上游生成。
 
 ### Gemini GenerateContent
 

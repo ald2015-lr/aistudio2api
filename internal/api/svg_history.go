@@ -110,9 +110,12 @@ func svgDoctypeEnd(rest []byte) int {
 	return -1
 }
 
+// svgHistoryFence 为 SVG 源码改成的文字的开头
+const svgHistoryFence = "```svg\n"
+
 // svgHistoryText 返回 SVG 源码改成的文字：```svg 围栏代码块
 func svgHistoryText(source string) string {
-	return "```svg\n" + source + "\n```"
+	return svgHistoryFence + source + "\n```"
 }
 
 // svgHistoryPartSource 判断模型消息里的一个 part 是可以改成源码文字的 SVG 内联数据（含从本服务链接恢复出来的），是时返回源码；

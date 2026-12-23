@@ -392,8 +392,13 @@ func (s *server) prepareGenerate(ctx context.Context, request *aistudio.Generate
 		request.Notes = append(request.Notes, note)
 	}
 	hide, err := s.applyModelAlias(ctx, request, entry)
-	if err != nil || !aistudio.EndsWithModelText(request.Contents) {
+	if err != nil {
 		return hide, err
+	}
+	// NB3 范围：模型历史里没有签名的图片按内容还原本进程登记的思考签名（见 image_signature.go）
+	s.restoreImageSignatures(ctx, request)
+	if !aistudio.EndsWithModelText(request.Contents) {
+		return hide, nil
 	}
 	if aistudio.NativePrefillModel(request.Model) {
 		request.PrefillTail = true

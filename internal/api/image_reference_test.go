@@ -661,7 +661,9 @@ func TestImageReferencesModelTurn(t *testing.T) {
 			t.Fatalf("%s：%d %s\n%s\n期望\n%s", path, status, response, describeContents(contents), want)
 		}
 		referenceCheckCleared(t, path, contents)
-		if !strings.Contains(path, ":countTokens") && !slices.Equal(notes, []string{"imageMetadata.referenceType 只对用户消息里的图片生效，model 消息里的已忽略"}) {
+		// model 消息里的两张图片没有带签名，另有一行还原不到签名的说明（见 image_signature.go）
+		missing, _ := imageSignatureNote(imageSignatureRestore{unknown: 2})
+		if !strings.Contains(path, ":countTokens") && !slices.Equal(notes, []string{"imageMetadata.referenceType 只对用户消息里的图片生效，model 消息里的已忽略", missing}) {
 			t.Fatalf("%s：说明 %q", path, notes)
 		}
 	}
