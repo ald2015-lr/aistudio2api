@@ -41,12 +41,12 @@ import (
 // OpenAI Images 的 background、output_format 等共用这里的取值与 imageOutputDecision，映射见 openai_images.go。收下的值写进
 // Config.ImageConfig，发送前再按所选账户的目录与通道决定发不发（Build 不带背景与任务、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务与
 // Chat 的 image_size auto、NB3 的 512 改为 1K，见 aistudio.prepareImageConfigForAccount）。输出格式不发给上游，只在协议层决定本机转不转换（见 image_convert.go）：
-// 要求 webp（不引入新库）或 gif、透明背景要 JPEG、尺寸为 8K 时不转换，写一行说明，按模型原样返回。countTokens 不看这些字段（计数不看 generationConfig）
+// 要求 webp（不引入新库）或 gif、透明背景要 JPEG、尺寸为 8K 时不转换，写一行说明，按模型原样返回。countTokens 不看这些字段（计数不看 generationConfig），只有下面角色的张数要看有没有任务
 //
 // 另有 Gemini 用户消息里图片的参考图角色 contents[].parts[].imageMetadata.referenceType（或 image_metadata.reference_type）：BASE_IMAGE、MASK
-// （不分大小写，REFERENCE_TYPE_UNSPECIFIED 按没写），只对 NB3 范围在该图片后紧跟一段英文说明，写错时 400；生成与 countTokens 经同样的两个函数处理
-// （applyImageReferences 在恢复媒体链接之前按客户端写的原样决定报错与说明，insertImageReferences 在整理分轮之后插说明）。Interactions 写在图片
-// 内容块的 annotations 里，规则相同。Chat 的图片块没有对应字段
+// （不分大小写，REFERENCE_TYPE_UNSPECIFIED 按没写），只对 NB3 范围在该图片后紧跟一段英文说明，写错或张数不对（见 checkTurn）时 400；生成与 countTokens
+// 经同样的两个函数处理（applyImageReferences 在恢复媒体链接之前按客户端写的原样决定报错与说明，insertImageReferences 在整理分轮之后插说明）。
+// Interactions 写在图片内容块的 annotations 里，规则相同。Chat 的图片块没有对应字段
 
 // 报错与说明里的字段前缀
 const (
@@ -236,6 +236,12 @@ func imageOutputDecision(request *aistudio.GenerateRequest, format outputImageFo
 func imageOptionPresent(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
 	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+// imageTask 判断客户端要求了放大或分层 SVG（写错的不算，由 applyImageOptionsFor 报错）
+func (options imageRequestOptions) imageTask() bool {
+	task, _ := imageTaskValue(options.task)
+	return task != ""
 }
 
 // writtenFields 返回写了值的字段（说明用，按 imageConfig 里的宽高比、分辨率（只有 Interactions）、背景、任务与 responseFormat.image.background
@@ -866,8 +872,8 @@ const (
 // "for the base image"（与原项目相同，见 imageMaskInstruction）。/v1/images/edits 的遮罩：NB3 范围按角色，其他图片模型用这一句原文
 const imageEditMaskInstruction = "The previous image is an edit mask for the first image: white pixels mark the area to edit and black pixels mark the area to keep. Apply the following edit only inside the white area and keep everything else unchanged."
 
-// imageBaseInstruction、imageMaskInstruction 为 NB3 范围在参考图角色为 base_image、mask 的图片后紧跟的说明（原项目 v0.4.1 原文）。放大任务真的发送时
-// 生成服务按原文认出它们、不发角色与遮罩（见 aistudio 的 prepareImageTask）
+// imageBaseInstruction、imageMaskInstruction 为 NB3 范围在参考图角色为 base_image、mask 的图片后紧跟的说明（原项目 v0.4.1 原文）。放大与分层 SVG
+// 任务真的发送时生成服务按原文认出它们、不发角色与遮罩（见 aistudio 的 prepareImageTask）
 const (
 	imageBaseInstruction = aistudio.ImageBaseReferenceText
 	imageMaskInstruction = aistudio.ImageMaskReferenceText
@@ -885,6 +891,54 @@ var (
 // modelTurnNote 为 NB3 范围的请求在 model 消息里的图片写了参考图角色时的说明（docs/logging.md “API 请求”一节）
 func (field imageReferenceField) modelTurnNote() string {
 	return field.role + " 只对用户消息里的图片生效，model 消息里的已忽略"
+}
+
+// baseOnlyNote 为 NB3 范围的请求有一轮只标了底图、没有标遮罩时的说明（docs/logging.md “API 请求”一节）
+func (field imageReferenceField) baseOnlyNote() string {
+	return field.role + " 有一轮只标了底图、没有标遮罩：官方说明这样返回 400，本服务只用一句文字说明底图，照原样发送"
+}
+
+// checkTurn 按官方说明核对一轮用户消息（contents 的一项）里参考图角色的张数，不对时返回英文参数错误：底图、遮罩各最多一张；有遮罩、另有两张以上
+// 图片时要标出底图，否则看不出遮罩是哪一张的。baseOnly 为只标了底图、没有标遮罩：官方说明返回 400，但这里的角色只是图片后的一句说明（发往上游的
+// 请求里没有角色字段），照发也能用，由调用方写一行说明。
+//
+// 官方说明出自公开 API，AI Studio 网页协议有没有角色字段没有证实。只有遮罩、另外最多一张图片时不用标底图（没有别的图片时改的是上一轮的图）。
+// 工具结果里取出的图片与看不出类型的文件不算另外的图片：宁可照发，不误拒
+func (field imageReferenceField) checkTurn(content aistudio.Content) (baseOnly bool, err error) {
+	marked := make(map[string]string, 2)
+	others := 0
+	for _, part := range content.Parts {
+		reference := part.ImageReferenceType
+		if reference == "" {
+			if imageInputPart(part) && !part.FromToolResult {
+				others++
+			}
+			continue
+		}
+		if first, ok := marked[reference]; ok {
+			return false, fmt.Errorf("%s.%s: only one %s is allowed per turn, and %s is already marked as %s",
+				part.ImageReferencePath, field.block, reference, first, reference)
+		}
+		marked[reference] = part.ImageReferencePath
+	}
+	mask, base := marked[imageReferenceMask], marked[imageReferenceBase]
+	if mask != "" && base == "" && others >= 2 {
+		return false, fmt.Errorf("%s.%s: when a turn has a mask and two or more other images, one of those images must be marked as %s",
+			mask, field.block, imageReferenceBase)
+	}
+	return base != "" && mask == "", nil
+}
+
+// imageInputPart 判断一个输入 part 是图片（内联或文件，按类型看）；没写类型、看不出来的文件不算，外部地址只有 YouTube 视频
+func imageInputPart(part aistudio.Part) bool {
+	mimeType := ""
+	switch {
+	case part.InlineData != nil:
+		mimeType = part.InlineData.MIME
+	case part.File != nil:
+		mimeType = part.File.MIME
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/")
 }
 
 // imageReferenceType 读取 Gemini part 的参考图角色原文：imageMetadata（没写或为 null 时看 image_metadata）里的 referenceType（没写或为 null 时看
@@ -948,8 +1002,8 @@ func contentHasImageReference(content aistudio.Content) bool {
 
 // applyImageReferences 按合并目录决定 Gemini 原生请求里图片的参考图角色（见 applyImageReferencesFor）。在模型名解析（prepareGenerate）之前查：
 // 末尾的 [1m]、long-、full- 前缀与目录别名由 requestCatalogModel 解析，与生成时看到的是同一个模型
-func (s *server) applyImageReferences(ctx context.Context, request *aistudio.GenerateRequest) error {
-	return applyImageReferencesFor(request, geminiImageReference, func() (aistudio.Model, bool) { return s.requestCatalogModel(ctx, request.Model) })
+func (s *server) applyImageReferences(ctx context.Context, request *aistudio.GenerateRequest, task bool) error {
+	return applyImageReferencesFor(request, geminiImageReference, task, func() (aistudio.Model, bool) { return s.requestCatalogModel(ctx, request.Model) })
 }
 
 // applyImageReferencesFor 按合并目录决定请求里图片的参考图角色（Part.ImageReferenceType，见 mapGeminiParts），field 为入口里的字段名，lookup 按入口的
@@ -958,19 +1012,21 @@ func (s *server) applyImageReferences(ctx context.Context, request *aistudio.Gen
 // 影响；Interactions 在 handleInteraction 里调用。没有任何图片写了角色时直接返回（不查目录、不改请求）。
 //   - NB3 范围：用户消息（不是 model 消息；带函数结果、整理后为 tool 角色的同样算）里写错的返回英文参数错误
 //     contents[I].parts[J].imageMetadata: reference_type must be base_image or mask（Interactions 为 input[I].content[J].annotations: …；I、J 为
-//     客户端请求里的下标，不回显客户端的值），调用方按 400 返回、请求不变；写对的（base_image、mask）留在 part 上，随恢复媒体链接与整理分轮带到
-//     最终的图片上，由 insertImageReferences 在图片后插说明；model 消息里的不插、不报错，写一行请求说明；
+//     客户端请求里的下标，不回显客户端的值），调用方按 400 返回、请求不变；都写对时再逐轮核对张数（checkTurn，历史里的轮次同样），不对的同样 400，
+//     只标了底图的写一行请求说明；写对的（base_image、mask）留在 part 上，随恢复媒体链接与整理分轮带到最终的图片上，由 insertImageReferences 在
+//     图片后插说明；model 消息里的不插、不报错，写一行请求说明；
+//   - task 为客户端要求放大或分层 SVG：不核对张数、不写只标了底图的说明，这两种任务真的发送时角色与遮罩本来就不发（见 aistudio 的 prepareImageTask）；
 //   - 不在 NB3 范围（含合并目录取不到、查不到这个模型）：不插、不报错（写错的也一样），写一行请求说明，发出的请求与没写时相同。
 //
 // 改写时复制 Contents 与消息的 Parts，不改调用方持有的切片；返回 nil 时只剩 NB3 范围用户消息里写对的角色与位置
-func applyImageReferencesFor(request *aistudio.GenerateRequest, field imageReferenceField, lookup imageModelLookup) error {
+func applyImageReferencesFor(request *aistudio.GenerateRequest, field imageReferenceField, task bool, lookup imageModelLookup) error {
 	if !slices.ContainsFunc(request.Contents, contentHasImageReference) {
 		return nil
 	}
 	model, ok := lookup()
 	v3 := ok && aistudio.ImageV3Model(model)
 	contents := slices.Clone(request.Contents)
-	modelTurn := false
+	modelTurn, baseOnly := false, false
 	for index, content := range contents {
 		if !contentHasImageReference(content) {
 			continue
@@ -992,11 +1048,24 @@ func applyImageReferencesFor(request *aistudio.GenerateRequest, field imageRefer
 		}
 		contents[index].Parts = parts
 	}
-	switch {
-	case !v3:
+	if !task {
+		// 到这里只剩 NB3 范围用户消息里写对的角色
+		for _, content := range contents {
+			only, err := field.checkTurn(content)
+			if err != nil {
+				return err
+			}
+			baseOnly = baseOnly || only
+		}
+	}
+	if !v3 {
 		request.Notes = append(request.Notes, imageOptionsIgnoredNote([]string{field.role}, noteModelName(model, ok, request.Model)))
-	case modelTurn:
+	}
+	if modelTurn {
 		request.Notes = append(request.Notes, field.modelTurnNote())
+	}
+	if baseOnly {
+		request.Notes = append(request.Notes, field.baseOnlyNote())
 	}
 	request.Contents = contents
 	return nil

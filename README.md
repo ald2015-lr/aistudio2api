@@ -645,7 +645,7 @@ interaction = client.interactions.create(
 
 - **`response_format`**：`aspect_ratio`、`image_size`（`1K` 到 `8K`）、`background`（`auto`、`opaque`、`transparent`）、`mime_type`（`image/png`、`image/jpeg`，在本机转换）。透明背景要 JPEG、8K 图不转换，按模型的格式返回，请求日志记一行。
 - **`generation_config.image_config.task`**：`upscale` 放大图片，`svg_layering` 生成分层 SVG（回复里是 SVG 与 PNG 预览）。`image_config` 里的 `aspect_ratio`、`image_size` 只在 `response_format` 没写时用。
-- **参考图**：`annotations` 标出要改的底图（`base_image`）与遮罩（`mask`，白色处要改、黑色处保留）。遮罩是很强的提示，不保证遮罩之外一点不变。
+- **参考图**：`annotations` 标出要改的底图（`base_image`）与遮罩（`mask`，白色处要改、黑色处保留）。遮罩是很强的提示，不保证遮罩之外一点不变。一轮消息里底图、遮罩各最多一张；带遮罩、另有两张以上图片时要标出底图，否则返回 400 并指出是哪一张。只标底图不带遮罩照常发送。Gemini 原生接口的 `imageMetadata.referenceType` 规则相同。
 - **图片搜索**：`tools=[{"type": "google_search", "search_types": ["web_search", "image_search"]}]`。
 - 带 `previous_interaction_id` 继续改图时，发回模型的是它原来的输出，不是转换过格式的图。
 - 其他模型不认这几项：图片的 `mime_type` 照旧返回 400，其余忽略，请求日志记一行。

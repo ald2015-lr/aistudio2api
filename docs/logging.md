@@ -935,8 +935,10 @@ INFO  service  已给模型历史里的图片还原本服务登记的思考签�
 | `response_format 与 generation_config.image_config 写了不同的 <字段>，按 response_format 的发送` | NB3 的 Interactions 请求在两处都写了宽高比或分辨率，而且不一样（`<字段>` 为 `aspect_ratio`、`image_size`，以“、”分隔）：官方说明两处的字段不重叠时才能一起写，按现行写法 `response_format` 的发送。写得一样时不写这一行 |
 | `annotations.reference_type 只对 Nano Banana 3 这类图片模型生效（<模型> 不在范围内），已忽略` | Interactions 请求的图片带了参考图角色（`annotations` 里 `type` 为 `image_metadata` 的 `reference_type`，含写错的值），而模型不在 NB3 范围（`<模型>` 的写法同上）：不插说明、不报错，发出的请求与没写时相同 |
 | `annotations.reference_type 只对用户消息里的图片生效，model 消息里的已忽略` | NB3 的 Interactions 请求在 `model_output` 的图片上写了参考图角色（含写错的值）：不插说明、不报错；用户消息里的照常插入 |
+| `annotations.reference_type 有一轮只标了底图、没有标遮罩：官方说明这样返回 400，本服务只用一句文字说明底图，照原样发送` | NB3 的 Interactions 请求里，有一轮用户消息标了底图（`base_image`）而没有遮罩（`mask`）：官方说明公开 API 会返回 400，本服务的角色只是图片后面的一句英文说明，照发也有用，请求内容不变。只想改图、没有遮罩时可以不标底图。一次请求最多一行；`task` 为 `upscale`、`svg_layering` 时不写。张数不对（底图或遮罩多于一张等）不写说明，直接返回 400，见 [protocol.md](protocol.md) 的 Gemini GenerateContent 一节 |
 | `imageMetadata.referenceType 只对 Nano Banana 3 这类图片模型生效（<模型> 不在范围内），已忽略` | Gemini 原生请求里图片 part 写了参考图角色（`imageMetadata.referenceType` 或 `image_metadata.reference_type`，null 不算，含写错的值），而模型不在 NB3 范围（合并目录里查不到或目录取不到时同样；`<模型>` 的写法同上一行）：不插说明、不报错，发出的请求与没写时相同。按客户端写的原样判断（这张图之后被改成链接文本、源码文字或去掉的也算）。一次请求最多一行。规则见 [protocol.md](protocol.md) 的 Gemini GenerateContent 一节“NB3 范围的参考图角色” |
 | `imageMetadata.referenceType 只对用户消息里的图片生效，model 消息里的已忽略` | NB3 范围的 Gemini 原生请求在 model 消息里的图片上写了参考图角色（含写错的值）：不插说明、不报错；用户消息里的照常插入。这张图之后被改成链接文本、源码文字或去掉的也算。一次请求最多一行 |
+| `imageMetadata.referenceType 有一轮只标了底图、没有标遮罩：官方说明这样返回 400，本服务只用一句文字说明底图，照原样发送` | 同 `annotations.reference_type` 的那一行，Gemini 原生请求里的写法：有一条用户消息标了 `BASE_IMAGE` 而没有 `MASK` |
 | `模型名后缀指定的思考等级 <等级> 对 <模型> 不生效：模型目录没有思考等级与思考预算，已忽略后缀` | Gemini 原生或 OpenAI Chat 请求的 NB3 范围图片模型名带思考等级后缀（`-low`、`-high`、`-128` 等，见 [protocol.md](protocol.md#图片模型名后缀nb3)），而合并目录没有给这个模型列出思考等级与思考预算：不改思考参数，名称里的分辨率、宽高比等其他后缀照常生效 |
 | `模型目录没有给 <模型> 列出联网能力（能力码 12），-online 已忽略` | 同上，名称带 `-online` 而合并目录没有给这个模型列出联网搜索：不追加 Google 搜索，其他后缀照常生效 |
 | `模型目录没有给 <模型> 列出宽高比 <宽>:<高>，-<宽>x<高> 已忽略` | 同上，名称带宽高比后缀，而合并目录没有给这个模型列出这种宽高比（例如 `-9x21`；目录一种都没有列出时按官方说明的 14 种判断）：当作没带这个后缀，其他后缀与请求参数里写的宽高比照常生效。原先原样发给上游 |

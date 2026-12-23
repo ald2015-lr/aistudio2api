@@ -208,7 +208,7 @@ func TestInteractionImageOptionsOutsideScope(t *testing.T) {
 			err = applyInteractionSearchTypes(&generate, request.Tools, lookup)
 		}
 		if err == nil {
-			err = applyImageReferencesFor(&generate, interactionImageReference, lookup)
+			err = applyImageReferencesFor(&generate, interactionImageReference, false, lookup)
 		}
 		if err == nil {
 			_, err = applyImageOptionsFor(&generate, request.imageOptions(), lookup)
@@ -404,7 +404,7 @@ func TestInteractionImageReferences(t *testing.T) {
 		{"内容块", []any{image(testImage, metadata("base_image")), image(referenceTestMask, metadata("mask")), text("把白色区域改成蓝天")}, edited, nil},
 		{"步骤", []any{step("user_input", image(testImage, metadata(" BASE_IMAGE ")), image(referenceTestMask, metadata("Mask")), text("把白色区域改成蓝天"))}, edited, nil},
 		{"多个注解取最后一个写了角色的", []any{image(testImage, metadata("mask"), map[string]any{"type": "url_citation", "reference_type": "x"}, metadata("base_image"), metadata(nil)), text("改")},
-			"user[" + base + "|text:" + referenceTestBaseText + "|text:改]", nil},
+			"user[" + base + "|text:" + referenceTestBaseText + "|text:改]", []string{interactionImageReference.baseOnlyNote()}},
 		{"没写角色", []any{image(testImage, map[string]any{"type": "image_metadata"}, metadata("REFERENCE_TYPE_UNSPECIFIED")), text("改")}, "user[" + base + "|text:改]", nil},
 		{"写在文字上不算", []any{map[string]any{"type": "text", "text": "改", "annotations": []any{metadata("bogus")}}}, "user[text:改]", nil},
 		{"model 消息里的忽略", []any{step("user_input", text("画")), step("model_output", image(testImage, metadata("bogus"))), step("user_input", text("改"))},

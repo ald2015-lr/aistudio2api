@@ -380,7 +380,7 @@ func TestImageReferencesClientPartIndex(t *testing.T) {
 }
 
 // TestImageReferencesToolResultTurn 带函数结果的用户消息（整理后为 tool 角色）里的图片按用户消息处理：NB3 写错时生成与 countTokens 都返回 400
-// （客户端写的下标），写对时说明紧跟在图片后面（仍在这条 tool 消息里），生成与 countTokens 的历史相同，没有请求说明
+// （客户端写的下标），写对时说明紧跟在图片后面（仍在这条 tool 消息里），生成与 countTokens 的历史相同；只标了底图的写一行请求说明
 func TestImageReferencesToolResultTurn(t *testing.T) {
 	service := &mediaFilterService{}
 	service.models = imageOptionsModels()
@@ -406,11 +406,12 @@ func TestImageReferencesToolResultTurn(t *testing.T) {
 		name  string
 		image map[string]any
 		want  []string
+		notes []string
 	}{
 		{"BASE_IMAGE", referenceInline(testImage, "imageMetadata", referenceType("BASE_IMAGE")),
-			[]string{referenceInlineHash(testImage), "text:" + referenceTestBaseText}},
+			[]string{referenceInlineHash(testImage), "text:" + referenceTestBaseText}, []string{geminiImageReference.baseOnlyNote()}},
 		{"mask", referenceInline(referenceTestMask, "image_metadata", map[string]any{"reference_type": "mask"}),
-			[]string{referenceInlineHash(referenceTestMask), "text:" + referenceTestMaskText}},
+			[]string{referenceInlineHash(referenceTestMask), "text:" + referenceTestMaskText}, nil},
 	} {
 		var generated []aistudio.Content
 		for _, path := range referencePaths(imageOptionsNB3) {
@@ -423,8 +424,8 @@ func TestImageReferencesToolResultTurn(t *testing.T) {
 				!slices.Equal(describeParts(tool.Parts[1:]), test.want) {
 				t.Fatalf("%s %s：工具结果消息 %s\n期望 tool[|%s]", test.name, path, describeContents(contents[2:]), strings.Join(test.want, "|"))
 			}
-			if len(notes) != 0 {
-				t.Fatalf("%s %s：不应有请求说明：%q", test.name, path, notes)
+			if !strings.Contains(path, ":countTokens") && !slices.Equal(notes, test.notes) {
+				t.Fatalf("%s %s：请求说明 %q，期望 %q", test.name, path, notes, test.notes)
 			}
 			referenceCheckCleared(t, test.name+" "+path, contents)
 			if strings.Contains(path, ":countTokens") {
@@ -639,7 +640,7 @@ func TestImageReferencesOutsideScope(t *testing.T) {
 	}
 }
 
-// TestImageReferencesModelTurn NB3：model 消息里图片的参考图角色（含写错的）不插说明、不报错，写一行说明；同一请求里用户消息的照常插入
+// TestImageReferencesModelTurn NB3：model 消息里图片的参考图角色（含写错的）不插说明、不报错，写一行说明；同一请求里用户消息的照常插入（只标了底图，另写一行）
 func TestImageReferencesModelTurn(t *testing.T) {
 	service := &mediaFilterService{}
 	service.models = imageOptionsModels()
@@ -663,7 +664,7 @@ func TestImageReferencesModelTurn(t *testing.T) {
 		referenceCheckCleared(t, path, contents)
 		// model 消息里的两张图片没有带签名，另有一行还原不到签名的说明（见 image_signature.go）
 		missing, _ := imageSignatureNote(imageSignatureRestore{unknown: 2})
-		if !strings.Contains(path, ":countTokens") && !slices.Equal(notes, []string{"imageMetadata.referenceType 只对用户消息里的图片生效，model 消息里的已忽略", missing}) {
+		if !strings.Contains(path, ":countTokens") && !slices.Equal(notes, []string{"imageMetadata.referenceType 只对用户消息里的图片生效，model 消息里的已忽略", geminiImageReference.baseOnlyNote(), missing}) {
 			t.Fatalf("%s：说明 %q", path, notes)
 		}
 	}
@@ -671,7 +672,7 @@ func TestImageReferencesModelTurn(t *testing.T) {
 
 // TestApplyImageReferencesKeepsCallerContents applyImageReferences 与 insertImageReferences 不改调用方持有的历史（清空与插入都在复制上进行）：
 // NB3 范围只留下用户消息里写对的角色，model 消息里的清空并写一行说明，insertImageReferences 再在媒体 part（外部地址同样是媒体）后插说明、不是媒体的
-// 不插；不在范围的全部清空、写一行说明；写错时请求原样不变、不写说明；没有任何图片写了角色时不查目录、不改请求，insertImageReferences 原样返回
+// 不插；不在范围的全部清空、写一行说明；写错或张数不对时请求原样不变、不写说明；没有任何图片写了角色时不查目录、不改请求，insertImageReferences 原样返回
 func TestApplyImageReferencesKeepsCallerContents(t *testing.T) {
 	service := &imageOptionsCatalogService{}
 	service.models = imageOptionsModels()
@@ -682,33 +683,38 @@ func TestApplyImageReferencesKeepsCallerContents(t *testing.T) {
 			{Role: aistudio.RoleUser, Parts: []aistudio.Part{
 				{InlineData: &aistudio.Blob{MIME: "image/png", Data: testImage}, ImageReferenceType: "base_image", ImageReferencePath: "contents[0].parts[0]"},
 				{InlineData: &aistudio.Blob{MIME: "image/png", Data: referenceTestMask}, ImageReferenceType: mask, ImageReferencePath: "contents[0].parts[1]"},
-				{ExternalMedia: external, ImageReferenceType: "base_image", ImageReferencePath: "contents[0].parts[2]"},
 				{Text: "改"},
 			}},
 			{Role: aistudio.RoleAssistant, Parts: []aistudio.Part{
 				{InlineData: &aistudio.Blob{MIME: "image/png", Data: modelMediaPNG}, ImageReferenceType: "invalid", ImageReferencePath: "contents[1].parts[0]"},
 				{Text: "好"},
 			}},
+			{Role: aistudio.RoleUser, Parts: []aistudio.Part{
+				{ExternalMedia: external, ImageReferenceType: "base_image", ImageReferencePath: "contents[2].parts[0]"},
+				{Text: "再改"},
+			}},
 		}}
 	}
 	for _, test := range []struct {
 		model, mask string
 		kept        []string // applyImageReferences 之后还带着角色的 part（类型|位置）
-		want        []string // insertImageReferences 之后的用户消息
+		want, last  []string // insertImageReferences 之后的两条用户消息
 		notes       []string
 	}{
-		{imageOptionsNB3, "mask", []string{"base_image|contents[0].parts[0]", "mask|contents[0].parts[1]", "base_image|contents[0].parts[2]"},
+		{imageOptionsNB3, "mask", []string{"base_image|contents[0].parts[0]", "mask|contents[0].parts[1]", "base_image|contents[2].parts[0]"},
 			[]string{referenceInlineHash(testImage), "text:" + referenceTestBaseText, referenceInlineHash(referenceTestMask),
-				"text:" + referenceTestMaskText, "external:" + external.URL, "text:" + referenceTestBaseText, "text:改"},
-			[]string{geminiImageReference.modelTurnNote()}},
+				"text:" + referenceTestMaskText, "text:改"},
+			[]string{"external:" + external.URL, "text:" + referenceTestBaseText, "text:再改"},
+			[]string{geminiImageReference.modelTurnNote(), geminiImageReference.baseOnlyNote()}},
 		{imageOptionsOld, "invalid", nil,
-			[]string{referenceInlineHash(testImage), referenceInlineHash(referenceTestMask), "external:" + external.URL, "text:改"},
+			[]string{referenceInlineHash(testImage), referenceInlineHash(referenceTestMask), "text:改"},
+			[]string{"external:" + external.URL, "text:再改"},
 			[]string{"imageMetadata.referenceType 只对 Nano Banana 3 这类图片模型生效（" + imageOptionsOld + " 不在范围内），已忽略"}},
 	} {
 		request := build(test.model, test.mask)
 		original := request.Contents
 		snapshot := cloneContentsDeep(original)
-		if err := s.applyImageReferences(context.Background(), &request); err != nil {
+		if err := s.applyImageReferences(context.Background(), &request, false); err != nil {
 			t.Fatalf("%s：%v", test.model, err)
 		}
 		if !reflect.DeepEqual(original, snapshot) {
@@ -735,21 +741,26 @@ func TestApplyImageReferencesKeepsCallerContents(t *testing.T) {
 			t.Fatalf("%s：没有要插的说明时应原样返回传入的历史", test.model)
 		}
 		if got := describeParts(inserted[0].Parts); !slices.Equal(got, test.want) ||
-			!slices.Equal(describeParts(inserted[1].Parts), []string{referenceInlineHash(modelMediaPNG), "text:好"}) {
+			!slices.Equal(describeParts(inserted[1].Parts), []string{referenceInlineHash(modelMediaPNG), "text:好"}) ||
+			!slices.Equal(describeParts(inserted[2].Parts), test.last) {
 			t.Fatalf("%s：%s", test.model, describeContents(inserted))
 		}
 		referenceCheckCleared(t, test.model, inserted)
 	}
 
-	request := build(imageOptionsNB3, "invalid")
-	original := request.Contents
-	snapshot := cloneContentsDeep(original)
-	err := s.applyImageReferences(context.Background(), &request)
-	if err == nil || err.Error() != referenceError("contents[0].parts[1]") {
-		t.Fatalf("写错：%v", err)
-	}
-	if &request.Contents[0] != &original[0] || !reflect.DeepEqual(request.Contents, snapshot) || len(request.Notes) != 0 {
-		t.Fatalf("写错时请求应原样不变：%s %q", describeContents(request.Contents), request.Notes)
+	for _, test := range []struct{ mask, want string }{
+		{"invalid", referenceError("contents[0].parts[1]")},
+		{"base_image", referenceTwiceError("contents[0].parts[1].imageMetadata", "base_image", "contents[0].parts[0]")},
+	} {
+		request := build(imageOptionsNB3, test.mask)
+		original := request.Contents
+		snapshot := cloneContentsDeep(original)
+		if err := s.applyImageReferences(context.Background(), &request, false); err == nil || err.Error() != test.want {
+			t.Fatalf("写错：%v，期望 %s", err, test.want)
+		}
+		if &request.Contents[0] != &original[0] || !reflect.DeepEqual(request.Contents, snapshot) || len(request.Notes) != 0 {
+			t.Fatalf("写错时请求应原样不变：%s %q", describeContents(request.Contents), request.Notes)
+		}
 	}
 
 	// 插说明只看 part 是不是媒体与所在消息的角色：不是媒体的（链接文本）与 model 消息里的不插，角色照样清空
@@ -766,7 +777,7 @@ func TestApplyImageReferencesKeepsCallerContents(t *testing.T) {
 	reads := service.reads.Load()
 	plain := aistudio.GenerateRequest{Model: imageOptionsNB3, Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "画"}}}}}
 	contents := plain.Contents
-	if err := s.applyImageReferences(context.Background(), &plain); err != nil || &plain.Contents[0] != &contents[0] || len(plain.Notes) != 0 ||
+	if err := s.applyImageReferences(context.Background(), &plain, false); err != nil || &plain.Contents[0] != &contents[0] || len(plain.Notes) != 0 ||
 		service.reads.Load() != reads {
 		t.Fatalf("没写角色时不应查目录或改请求：%v %q，目录读取 %d 次", err, plain.Notes, service.reads.Load()-reads)
 	}

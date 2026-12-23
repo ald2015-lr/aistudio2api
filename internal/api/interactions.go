@@ -63,7 +63,8 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	// NB3 用户消息里图片的参考图角色（annotations 的 image_metadata）：规则同 Gemini 原生（见 applyImageReferencesFor），这里直接插好说明。
 	// 说明随这一轮存进续接状态，下一轮带 previous_interaction_id 时照样在图片后面；其他入口要等恢复媒体链接、整理分轮之后再插，这里没有
 	// 恢复链接的一步，工具结果里取出的图片也不带角色，先插后插结果相同
-	if err := applyImageReferencesFor(&generate, interactionImageReference, imageModel); err != nil {
+	imageOptions := request.imageOptions()
+	if err := applyImageReferencesFor(&generate, interactionImageReference, imageOptions.imageTask(), imageModel); err != nil {
 		writeGeminiInvalid(w, err)
 		return
 	}
@@ -78,7 +79,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	}
 	// NB3 的背景、任务、image_config 的宽高比与分辨率、输出格式：校验并写进图片设置（写错时 400），其他模型忽略并写一行说明；format 为要在本机
 	// 转换的输出格式（没要求或不转换时为 nil）
-	format, err := applyImageOptionsFor(&generate, request.imageOptions(), imageModel)
+	format, err := applyImageOptionsFor(&generate, imageOptions, imageModel)
 	if err != nil {
 		writeGeminiInvalid(w, err)
 		return

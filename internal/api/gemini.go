@@ -513,14 +513,14 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 	}
 	// 转换之后不再读原始 contents 与系统指令（之后只用 generateRequest）：放掉它们，之后在这里再读 request 时也不会让原文常驻
 	request.Contents, request.SystemInstruction, request.SystemInstructionSnake = nil, nil, nil
+	// NB3 范围才生效的图片参数（背景、任务与输出格式）：生成时按合并目录决定是否生效、要不要在本机转换格式（见 applyImageOptions）；countTokens 只看有没有任务
+	imageOptions := request.GenerationConfig.imageOptions()
 	// 用户消息里图片的参考图角色（imageMetadata.referenceType）在恢复媒体链接、模型历史 SVG 改写与整理分轮之前按客户端写的原样决定（countTokens
-	// 同样）：NB3 范围写错时 400，其他模型与 model 消息里的写一行说明；写对的留到整理分轮之后在图片后插说明（见 insertImageReferences）
-	if err := s.applyImageReferences(r.Context(), &generateRequest); err != nil {
+	// 同样）：NB3 范围写错或张数不对时 400，其他模型与 model 消息里的写一行说明；写对的留到整理分轮之后在图片后插说明（见 insertImageReferences）
+	if err := s.applyImageReferences(r.Context(), &generateRequest, imageOptions.imageTask()); err != nil {
 		writeGeminiInvalid(w, err)
 		return
 	}
-	// NB3 范围才生效的图片参数（背景、任务与输出格式）：生成时按合并目录决定是否生效、要不要在本机转换格式（见 applyImageOptions）；countTokens 不用（计数不看 generationConfig）
-	imageOptions := request.GenerationConfig.imageOptions()
 	// 历史函数调用的签名缺失或为占位值（new-api 回程丢掉真签名，下一轮写 context_engineering_is_the_way_to_go）时，
 	// 按调用 ID（new-api 原样带回本服务输出的 call_local_*）补回本进程在同一模型、号池签发过的真实签名，Gemini 3 才能拿到前几步的思考上下文（见 thoughtSignatureStore）
 	if restored := s.thoughtSignatures.Restore(s.thoughtSignatureScope(r.Context(), generateRequest.Model), generateRequest.Contents); restored > 0 {

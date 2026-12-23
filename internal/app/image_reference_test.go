@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
 // imageReferenceAppParts 把 GenerateContent 请求体（根数组下标 1 为 contents）或 CountTokens 请求体（根数组下标 2 为内嵌的 GenerateContent 请求，
@@ -110,5 +112,110 @@ func TestNB3ImageReferenceApp(t *testing.T) {
 	}
 	if !progressLogged(service, ignored+"（"+imageV3GoldenImage+" 不在范围内），已忽略") {
 		t.Fatalf("旧图片模型应写一行“已忽略”：%v", serviceLogMessages(service.requests))
+	}
+}
+
+// TestNB3ImageReferenceTurnApp 一轮里参考图角色的张数（完整 HTTP 到假上游）：底图或遮罩多于一张、有遮罩另有两张图片又没标底图时，生成（流式与非流式）、
+// countTokens 与 Interactions 在 Playground 与 Build 上都返回 400、不发上游；只标了底图的照发、说明照插，请求日志只有一行说明；要求放大、分层 SVG 时不核对
+// （分层 SVG 的历史里张数不对也照发最后一轮），Playground 上去掉角色与遮罩（见 image_task_test.go），Build 上照发
+func TestNB3ImageReferenceTurnApp(t *testing.T) {
+	const (
+		interactions = "/v1beta/interactions"
+		baseText     = "The previous image is the base image to edit."
+		geminiNote   = "imageMetadata.referenceType 有一轮只标了底图、没有标遮罩：官方说明这样返回 400，本服务只用一句文字说明底图，照原样发送"
+		blockNote    = "annotations.reference_type 有一轮只标了底图、没有标遮罩：官方说明这样返回 400，本服务只用一句文字说明底图，照原样发送"
+	)
+	generate := "/v1beta/models/" + nb3AppID + ":generateContent"
+	row := nb3AppRow([]int{21, 47, 49, 102}, nil)
+	picture := base64.StdEncoding.EncodeToString(imageV3GoldenPicture(t, "png"))
+	// 角色为 b（底图）、m（遮罩）、.（没标）
+	gemini := func(roles, config string) string {
+		var parts []string
+		for _, role := range roles {
+			part := `{"inlineData":{"mimeType":"image/png","data":"` + picture + `"}`
+			if kind := map[rune]string{'b': "BASE_IMAGE", 'm': "MASK"}[role]; kind != "" {
+				part += `,"imageMetadata":{"referenceType":"` + kind + `"}`
+			}
+			parts = append(parts, part+`}`)
+		}
+		return `{"contents":[{"role":"user","parts":[` + strings.Join(parts, ",") + `,{"text":"换成蓝天"}]}]` + config + `}`
+	}
+	blocks := func(roles string) string {
+		var input []string
+		for _, role := range roles {
+			input = append(input, interactionImageAppImage(picture, map[rune]string{'b': "base_image", 'm': "mask"}[role]))
+		}
+		return `{"model":"` + nb3AppID + `","input":[` + strings.Join(input, ",") + `,{"type":"text","text":"换成蓝天"}]}`
+	}
+	// post 经一个通道发一次，返回状态、响应、上游收到的请求体与服务
+	post := func(build bool, path, body string) (int, string, []string, *trackedService) {
+		t.Helper()
+		if !build {
+			service, upstream := nb3AppService(t, [][]any{row}, autoGoldenStream(autoGoldenText, autoGoldenStop))
+			recorder, _ := nb3AppPost(t, service, path, body)
+			return recorder.Code, recorder.Body.String(), upstream.sent(), service
+		}
+		upstream := &longRuntimeUpstream{streams: []string{buildStreamOf([]string{"好的"}, "STOP", "", false)}}
+		service := nb3BuildService(t, upstream, row)
+		service.service = imageV3GoldenClient{service.service.(*aistudio.Client)}
+		recorder, _ := nb3AppPost(t, service, path, body)
+		return recorder.Code, recorder.Body.String(), upstream.sentBodies(), service
+	}
+	twice := func(kind string) string {
+		return ": only one " + kind + " is allowed per turn, and "
+	}
+	const untagged = ": when a turn has a mask and two or more other images, one of those images must be marked as base_image"
+	for _, build := range []bool{false, true} {
+		for _, test := range []struct{ name, path, body, want string }{
+			{"两张底图", generate, gemini("bmb", ""), "contents[0].parts[2].imageMetadata" + twice("base_image") + "contents[0].parts[0] is already marked as base_image"},
+			{"流式两张遮罩", strings.Replace(generate, ":generateContent", ":streamGenerateContent?alt=sse", 1), gemini("bmm", ""),
+				"contents[0].parts[2].imageMetadata" + twice("mask") + "contents[0].parts[1] is already marked as mask"},
+			{"没标底图", generate, gemini("..m", ""), "contents[0].parts[2].imageMetadata" + untagged},
+			{"计数", strings.Replace(generate, ":generateContent", ":countTokens", 1), gemini("m..", ""), "contents[0].parts[0].imageMetadata" + untagged},
+			{"Interactions 两张遮罩", interactions, blocks("mm"), "input[1].annotations" + twice("mask") + "input[0] is already marked as mask"},
+			{"Interactions 没标底图", interactions, blocks(".m."), "input[1].annotations" + untagged},
+		} {
+			status, response, sent, service := post(build, test.path, test.body)
+			if want := `{"error":{"code":400,"message":"` + test.want + `","status":"INVALID_ARGUMENT"}}`; status != http.StatusBadRequest || strings.TrimSpace(response) != want || len(sent) != 0 ||
+				progressLogged(service, "只标了底图") {
+				t.Fatalf("%s（Build %v）：%d %s，上游 %d 次\n期望 %s", test.name, build, status, response, len(sent), want)
+			}
+		}
+		for _, test := range []struct{ name, path, body, note string }{
+			{"只标了底图", generate, gemini("b", ""), geminiNote},
+			{"Interactions 只标了底图", interactions, blocks("b"), blockNote},
+			{"底图与遮罩另有两张", generate, gemini("bm..", ""), ""},
+			{"Interactions 遮罩与一张图片", interactions, blocks(".m"), ""},
+		} {
+			status, response, sent, service := post(build, test.path, test.body)
+			if status != http.StatusOK || len(sent) != 1 {
+				t.Fatalf("%s（Build %v）：%d %s，上游 %d 次", test.name, build, status, response, len(sent))
+			}
+			if count := strings.Count(sent[0], baseText); count != strings.Count(strings.ToLower(test.body), `"base_image"`) || !strings.Contains(sent[0], "换成蓝天") {
+				t.Fatalf("%s（Build %v）：发往上游的底图说明 %d 段：%s", test.name, build, count, sent[0])
+			}
+			var notes []string
+			for _, message := range serviceLogMessages(service.requests) {
+				if strings.Contains(message, "只标了底图") {
+					notes = append(notes, message)
+				}
+			}
+			if test.note == "" && len(notes) != 0 || test.note != "" && (len(notes) != 1 || !strings.Contains(notes[0], test.note)) {
+				t.Fatalf("%s（Build %v）：说明 %q，期望 %q", test.name, build, notes, test.note)
+			}
+		}
+		for _, task := range []string{"upscale", "svg_layering"} {
+			status, response, sent, service := post(build, generate, gemini("bbmm", `,"generationConfig":{"imageConfig":{"task":"`+task+`"}}`))
+			dropped := progressLogged(service, "图片任务 "+task+" 不收参考图角色（官方说明），4 个角色的说明未发送，其中 2 张遮罩图片一并未发送")
+			if status != http.StatusOK || len(sent) != 1 || strings.Contains(sent[0], baseText) != build || dropped == build || progressLogged(service, "只标了底图") {
+				t.Fatalf("%s（Build %v）：%d %s，上游 %q，说明 %q", task, build, status, response, sent, serviceLogMessages(service.requests))
+			}
+		}
+		history := strings.Replace(gemini("bb", `,"generationConfig":{"imageConfig":{"task":"SVG_LAYERING"}}`), `]}],"generationConfig"`,
+			`]},{"role":"model","parts":[{"text":"好的"}]},{"role":"user","parts":[{"text":"分层"}]}],"generationConfig"`, 1)
+		status, response, sent, service := post(build, generate, history)
+		if status != http.StatusOK || len(sent) != 1 || strings.Contains(sent[0], baseText) != build || !strings.Contains(sent[0], "分层") || progressLogged(service, "参考图角色") {
+			t.Fatalf("分层 SVG 的历史（Build %v）：%d %s，上游 %q，说明 %q", build, status, response, sent, serviceLogMessages(service.requests))
+		}
 	}
 }
