@@ -687,6 +687,8 @@ grounding metadata 字段：
 
 索引 `4`、`5` 按槽位与元素顺序合并并去重。
 
+图片搜索词、图片来源里图片自己的地址，以及用量的按模态明细在公开 API 里都有（`imageSearchQueries`、`image.imageUri`、`promptTokensDetails` 等），Playground 网页协议把它们放在哪个槽位没有抓帧确认，本服务只在 Build 通道解码（见 [build.md](build.md)）；图片搜索词若放在索引 `5`，现在会并进网页搜索词。
+
 `oneof` 表示同组字段中最多选择一种值。
 
 grounding chunk 的 oneof 索引 `0/1/2` 分别为 web、图片来源（image）、maps；web 与 maps 的内部字段依次为 URI、title、text、place ID，图片来源依次为 source URI（图片所在网页）与 domain（按上游 Mag1cFall/AIStudio2API bd6c40f 的现场确认，原先把索引 1 当作 retrieved context）。来源为空、只有未知索引（3 及以上）或不是数组的 chunk 换成 `unknown` 占位项，保持 support 的 chunk 索引对齐（见[解码容错规则](#解码容错规则)）。support 为 `[segment, chunkIndices, confidenceScores]`，segment 为 `[partIndex,startIndex,endIndex,text]`。candidate citations 的 entries 位于 metadata 索引 0，每项 URL 在索引 2、title 在索引 3。
@@ -819,6 +821,7 @@ frame 0 为 null（或候选为空数组）且带 prompt feedback 时表示上�
 | field 1 为 `null`（`[null,[code,message]]`） | 报“field 1 不是 repeated 数组” | 照常读取流尾 |
 | Build 代理流尾为 `null`、`[]`、`[null]`、`[null,"OK"]`；多个候选 | 报“流尾状态无效”“期望整数”“候选数量不是 1” | 按 0（成功）；取第一个 |
 | Build 的 grounding chunk 没有能读的来源；同时有多个来源 | 跳过该 chunk（后面的索引整体错位）；每个来源各算一个 chunk | `unknown` 占位项；取第一个。`image` 来源按 `sourceUri`、`domain` |
+| Build 的图片搜索词（`imageSearchQueries`）、图片来源的图片地址（`imageUri`）、按模态的用量明细（`promptTokensDetails` 等）类型不对，只对 NB3 范围解码 | 不读这几项 | 只忽略读不出的那一项（搜索词、明细各按一个元素），其余照常；搜索词与图片地址的日志只写类型，不写原文 |
 | Interaction 流尾为 `null`、`[]` 或状态码为 `null`；没见过的 content delta 字段；没有 content 的 delta；空文本 delta（content field 1 为 `[]`，TextContent 全为缺省值）；正文为数字或布尔值；引用字段不足或缺少网址 | 报“流尾状态无效”“未识别的 content delta 字段”“content delta 字段不足”“文本 delta 无效”“期望字符串”“引用缺少网址”等 | 按 0（成功）；跳过该字段；跳过；跳过；按原文转成文本；跳过该条目 |
 | Interaction 媒体的 MIME 枚举不在表中、带小数（`7.0`、`"7.0"`）、写成 MIME 字符串、写成名称等其他写法 | 表外整数取缺省 MIME 但不写日志；不是整数时报“期望整数”，整次生成中止（媒体已生成、额度已扣，与这次的线上事故相同） | 取该类的缺省 MIME；按编号；按字符串（只认表里有的 MIME）；取缺省 MIME。都写一行容错日志（整数写成的数字字符串 `"7"` 与原先一样直接按整数读）。`null` 与 `0`（未设置，官网现有的视频即为 `[null,<数据>]`）照旧取缺省 MIME、不写日志，免得每个正常的视频请求都写一行 |
 | Interaction 用量各数带小数（`5.0`、`"16.0"`）；总数缺位或为 0；用量不是数组、某个数读不出、各数全为 0 | 前两种报“期望整数”“缺少 total tokens”，整次生成中止 | 按整数换算；按输入、输出、思考三项之和；按已交出的正文与思考做本地估算（与 Playground 相同；视频本身不计 token，至少保住输入数与正文数，用量账本不记 0）。上游完全没有带用量时与原先相同（不估算） |
@@ -2556,6 +2559,8 @@ Responses usage：
 
 web search 发生时，search call item 排在 message 前；无 grounding query 时只输出 message。已产生的 delta 在 `response.failed` 前保持原顺序。
 
+NB3 范围的图片搜索：客户端声明了 `image_search` 时，图片搜索词（只有 Build 通道有）同样写成 `web_search_call`，`action.query` 为搜索词、`action.sources` 为来源网页；流式里在上游给出来源时写出，图片多半已经先写出。来源另写进正文的 `annotations`；模型只回图片、没有正文时，补一条正文为空串的 `message` 承载 `annotations`（流式在最后）。客户端把它原样放回 `input` 时按没有内容跳过。
+
 #### Responses 的出图写法
 
 图片模型（能力码 21、没有视频码 20，NB3 与旧图片模型都算）认 OpenAI 的图片生成写法（`internal/api/responses_image.go`）。模型按合并目录判断，认目录 ID 与目录别名，不认图片后缀（`-4k` 等，原名转发）。文本模型、Omni、目录里查不到或目录取不到时照旧：工具与指定它的 `tool_choice` 返回 400，`image_generation_call` 跳过。Interactions 没有这种写法，照旧返回 400。
@@ -2745,6 +2750,18 @@ NB3 范围的图片设置（`internal/api/interaction_image.go`），写法照�
 
 官方说明与示例说的都是公开 API；AI Studio 网页协议对背景、任务与遮罩的处理是否相同没有证实。
 
+图片搜索的来源（只对 NB3 范围，为什么要给见 [NB3 图片搜索的来源](#nb3-图片搜索的来源)）照官方的写法放在内容的 `annotations` 里，图片与文字都可以带：
+
+```json
+{"type":"image","mime_type":"image/jpeg","data":"...","annotations":[{"type":"url_citation","url":"https://example.com/bird","title":"Blue magpie","image_url":"https://example.com/bird.jpg"}]}
+```
+
+- `url` 为图片所在的网页，`image_url` 为图片自己的地址（只有 Build 通道有），上游没给的 `title`、`image_url` 不写。
+- 挂在来源到达时正在输出的内容上，多半是刚生成的图片；来源先到时挂在下一个内容上。上游没有说明哪个来源对应哪张图。
+- 流式另发一次 `step.delta`，`delta` 为 `{type:"image_annotation_delta",annotations:[...]}`，挂在文字上时为 `text_annotation_delta`。
+- 最后一步不是图片或文字、没有内容可挂时，另起一步输出列出来源的文字（`Sources:` 列表），并带同样的 `annotations`。
+- 客户端把步骤原样放回 `input` 时，`url_citation` 忽略，不影响续接。
+
 非流式响应包含 `id`、`object:"interaction"`、`model`、`created`、`updated`、`status`、`steps`、`usage`，续接请求另有 `previous_interaction_id`。`steps` 的 `model_output.content` 保存文本或媒体，音频位于 `{type:"audio",data,mime_type,sample_rate,channels}`。函数调用作为 `function_call` 步骤返回，`id` 一定非空：上游没有给调用 ID 时为 `call_local_` 开头的本地 ID，客户端原样回传即可对应结果，发回上游时去掉；调用携带的思考签名在调用之前作为 `thought` 步骤返回。NB3 范围的图片模型同样：每张图片携带的签名在图片之前作为 `thought` 步骤返回，图片因此各在自己的 `model_output` 步骤里（原先一次回复的文字与图片都在同一个步骤里，不返回签名），第一张图片之前的文字携带的签名在文字之前返回；`store:false` 的客户端把全部步骤原样放回 `input` 即可（官方要求如此）。其他模型的步骤不变。有函数调用时状态为 `requires_action`；输出上限与内容拦截为 `incomplete`；停止序列、`malformed_function_call` 等其他结束原因与其他协议一样为 `completed`。
 
 SSE 使用相同的事件名与 JSON `event_type`：`interaction.created` → `step.start` → `step.delta` → `step.stop` → `interaction.completed`。步骤以 `index` 对应，思考的增量为 `thought_summary` 与 `thought_signature`，已带签名的思考再遇到签名时另起一步；`model_output` 进行中到达的只带签名的思考（流式与非流式）暂存到这段正文结束后再作为 thought 步骤输出，与上一个相同的签名只输出一次，正文保持一个步骤；随后是不带签名的函数调用或不带签名的思考摘要时排在它们之后，回传时不会成为不带签名的调用的签名；NB3 图片自己的签名不暂存，结束当前的 `model_output` 后紧接着输出，图片另起一步；音频增量为 `{type:"audio",data,mime_type,sample_rate,channels}`。与其他流式入口一样，写出响应头前等待首个事件（默认 10 秒，主用模型与 `OTHER_QUEUE_WAIT` 开启时的其他模型更长，见上文“流式请求在写出响应头前最多等待首个事件”一段），首个事件就是错误时返回 Gemini HTTP 错误对象；开始推流后，10 秒无语义事件时发送 `: ping`，上游错误或缺失终态发送 `error` 事件 `{"event_type":"error","error":{"code":"<RPC 状态名>","message":"..."}}` 并结束，消息与 HTTP 错误一样按官方措辞脱敏；客户端断开会取消上游生成。
@@ -2913,6 +2930,8 @@ snake_case 与 camelCase 两种写法映射结果相同，同一工具组里两�
 }
 ```
 
+NB3 范围的图片模型经 Build 通道生成、上游给了按模态的明细时，`usageMetadata` 另带 `promptTokensDetails`、`candidatesTokensDetails`、`toolUsePromptTokensDetails`，元素为 `{modality,tokenCount}`，字段名、模态名与数值都照上游，没给的一项不写。Playground 通道与其他模型没有这几项（文本等模型的响应保持不变），其他入口的 `usage`、请求日志与用量账本也不带。
+
 输出 Part 使用与输入相同的 `text`、`thought`、`thoughtSignature`、`inlineData`、`fileData`、`functionCall`、`executableCode`、`codeExecutionResult`。转录文本可以携带：
 
 ```json
@@ -2928,7 +2947,7 @@ snake_case 与 camelCase 两种写法映射结果相同，同一工具组里两�
 }
 ```
 
-`groundingMetadata` 字段为 `searchEntryPoint`、`groundingChunks`、`groundingSupports`、`retrievalMetadata`、`webSearchQueries`、`googleMapsWidgetContextToken`。`searchEntryPoint` 包含 `renderedContent`、`sdkBlob`；`groundingChunks` 元素的 oneof 为 `web:{uri,title}`、`image:{sourceUri,title?,domain?}`、`retrievedContext:{uri,title,text}`（Build 通道）或 `maps:{uri,title,text,placeId}`，读不出来源的占位项输出为空对象 `{}`，`groundingChunkIndices` 照常对齐；`groundingSupports` 元素包含 `segment:{partIndex,startIndex,endIndex,text}`、`groundingChunkIndices` 和可选 `confidenceScores`，没有来源下标（上游没给或给了空数组）时与官方 API 一样省略 `groundingChunkIndices`（旧版本输出 `null` 或 `[]`）；`retrievalMetadata` 包含 `googleSearchDynamicRetrievalScore`。`citationMetadata.citationSources` 的元素包含 `uri`、`title`、`startIndex`、`endIndex`。
+`groundingMetadata` 字段为 `searchEntryPoint`、`groundingChunks`、`groundingSupports`、`retrievalMetadata`、`webSearchQueries`、`googleMapsWidgetContextToken`，NB3 范围经 Build 通道另有 `imageSearchQueries`。`searchEntryPoint` 包含 `renderedContent`、`sdkBlob`；`groundingChunks` 元素的 oneof 为 `web:{uri,title}`、`image:{sourceUri,title?,domain?,imageUri?}`（`sourceUri` 为图片所在网页，`imageUri` 为图片自己的地址、只有 NB3 范围经 Build 通道才有）、`retrievedContext:{uri,title,text}`（Build 通道）或 `maps:{uri,title,text,placeId}`，读不出来源的占位项输出为空对象 `{}`，`groundingChunkIndices` 照常对齐；`groundingSupports` 元素包含 `segment:{partIndex,startIndex,endIndex,text}`、`groundingChunkIndices` 和可选 `confidenceScores`，没有来源下标（上游没给或给了空数组）时与官方 API 一样省略 `groundingChunkIndices`（旧版本输出 `null` 或 `[]`）；`retrievalMetadata` 包含 `googleSearchDynamicRetrievalScore`。`citationMetadata.citationSources` 的元素包含 `uri`、`title`、`startIndex`、`endIndex`。
 
 非流式响应把相邻的同类正文或思考片段合并为一个 Part，不论片段是否带签名；同一段里出现多个签名时保留最后一个（gemini-4 等模型给许多正文分片都带签名，按签名拆开时 new-api、SillyTavern 拼接多个 Part 会在句子中间断行）。工具调用、媒体与带转录元数据的 Part 保持独立；引用、搜索来源与用量不产生 Part，也不打断合并。正文或思考中途单独到达的签名挂到正在合并的 Part 上；输出开头的单个签名在合并完成后挂到随后的第一个 Part 上，该 Part 合并后已带签名时前置签名单独成 Part，不因前置签名拆开连续正文。其余无处可挂的独立签名（工具调用、媒体之后，以及流式响应中的独立签名）以 `{"text":"","thought":true,"thoughtSignature":"..."}` 承载，作为输入回传时还原为纯签名 Part。
 
@@ -3282,6 +3301,22 @@ Responses 的 `web_search_call` 由实际 grounding query 触发。搜索发生�
 | usage | prompt/completion/total | input/output/total | input/output | prompt/candidates/thoughts/total |
 
 Responses 媒体使用 image generation item；Anthropic 媒体使用 text block 中的 Markdown（data URL 或 `/media/` 链接）。Anthropic 来源在 text block 末尾使用 `Sources:` Markdown 列表。
+
+#### NB3 图片搜索的来源
+
+官方把展示来源列为图片搜索的使用条件：必须给出图片所在网页的链接（Gemini Developer API 图片搜索一节原文 “You must provide a link to the webpage containing the source image”）。这里说的是公开 API，AI Studio 网页是否另有规定没有证实，本服务按同样的要求把来源都交给客户端（`internal/api/image_sources.go`），展示由客户端负责。只对所选账户的目录行属于 NB3 范围的请求，两个通道都一样：
+
+| 入口 | 图片来源 |
+| --- | --- |
+| Gemini 原生 | `groundingMetadata.groundingChunks` 的 `image:{sourceUri,imageUri?,title?,domain?}` 与 `imageSearchQueries`（`imageUri` 与搜索词只有 Build 通道有） |
+| OpenAI Chat | `annotations` 的 `url_citation`，与网页来源相同 |
+| Responses | 正文的 `annotations`，没有正文时补一条正文为空的 `message`；声明了 `image_search` 时搜索词另写成 `web_search_call` |
+| Anthropic | 正文末尾的 `Sources:` 列表；同时搜了网页时在 `web_search_tool_result` 里。图片搜索词不算 `web_search_requests` |
+| Interactions | 图片或文字内容的 `annotations`，见 [Gemini Interactions](#gemini-interactions)。网页来源这个入口照旧不输出 |
+
+- 链接是图片所在的网页（`sourceUri`），不是图片自己的地址；没有网页地址的来源给不出链接，只在 Gemini 原生响应里看得到。
+- 上游给了正文片段（`groundingSupports`）时，引用原先只列片段指到的来源。片段没有指到的图片来源现在也列出，起止位置为 0；同一个网页已经列出时不重复。
+- 其他图片模型与文本模型用图片搜索时，响应与原先相同：没有 `imageSearchQueries` 与 `imageUri`，片段没有指到的图片来源只在 Gemini 原生响应里有。
 
 OpenAI Chat 使用 Markdown data URL 承载生成图片；客户端把 assistant `message.content`（字符串，或数组里的 text 块）回传下一轮时，适配器将其中的图片恢复为 inline data Part，保留图片多轮上下文。图片 Base64 支持标准与 URL-safe 字母表、可选填充及 CR/LF 换行；图片前后的文本保持原顺序。Messages 的 assistant 文本（字符串或 text 块，本服务的图片就以这种 Markdown 写在 text 块里）与 Gemini 原生的 model 轮文本 part（new-api 等中转把 `inlineData` 转成 `![image](data:…)` 交给客户端，下一轮作为 model 文本回传）按同样规则拆回 inline data Part，思考签名留在拆出的第一个 Part 上（三个入口共用 `restoreAssistantInlineImages`）。原先这两个入口把整段 Base64 当作文本发给上游，多轮改图时输入 token 暴涨、模型也看不到原图。只拆上游能收的图片：Base64 解码得出、按文件头识别为 PNG、JPEG、WebP、HEIC、HEIF、BMP 或 TIFF 的（GIF 先转成 PNG，判断与 Omni 直接内联的图片相同，`aistudio.InteractionInlineImage`），拆出的 Part 按识别出的格式写标准 MIME（`aistudio.InteractionInlineImageMIME`：声明为 `image/svg+xml`、`image/jpg` 等而数据是 PNG、JPEG 的，Playground/Build 会把声明的类型原样发给上游）；解码不出、SVG 等声明为图片而数据不是这些格式的（SVG 只在 Messages 入口如此；Gemini 原生与 OpenAI Chat 入口把不超过 256 KiB 的拆成 ```` ```svg ```` 源码文字 Part，见上文“模型历史里的 SVG”），以及落在 ``` 或 `~~~` 围栏代码块（含写在列表项标记之后的，如 `- ```go`，按列表项的内容列判断闭合与结束）、成对反引号的行内代码里的（模型写给用户看的 Markdown 源码）留在原文本里照样发送，同一段文本里能拆的照拆。代码按 CommonMark 判断：行内代码只在同一段落里配对，空行、ATX 标题、分隔线与 setext 下划线结束段落，列表项与引用的开头另起一段；紧挨在奇数个反斜杠之后的反引号已被转义，不作为起点。段落边界宁多勿少：多算只会少认一段行内代码，少算会把正常显示的图片当成代码、几 MB 的 Base64 每轮按文本回传。这段历史每轮都会回传：拆成上游不收的图片（Omni 没有 Drive 授权账号时 400、Playground/Build 不收 SVG 或坏图）会让整段会话从此每轮失败，所以三个入口都不因此返回 400（Chat 入口原先对解码不出的 data URI 返回 400，同样改为按文本发送）。用户消息里的同样文本不拆。
 

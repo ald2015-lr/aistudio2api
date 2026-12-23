@@ -1607,6 +1607,10 @@ func geminiGroundingMetadata(metadata aistudio.GroundingMetadata) map[string]any
 				if chunk.Domain != "" {
 					image["domain"] = chunk.Domain
 				}
+				// 图片自己的地址只在 Build 通道、NB3 范围有
+				if chunk.ImageURI != "" {
+					image["imageUri"] = chunk.ImageURI
+				}
 				chunks = append(chunks, map[string]any{"image": image})
 			default:
 				// 读不出来源的占位项（unknown）与没见过的来源：写空对象占住位置，groundingChunkIndices 照常对齐
@@ -1643,6 +1647,9 @@ func geminiGroundingMetadata(metadata aistudio.GroundingMetadata) map[string]any
 	}
 	if len(metadata.WebSearchQueries) > 0 {
 		output["webSearchQueries"] = metadata.WebSearchQueries
+	}
+	if len(metadata.ImageSearchQueries) > 0 {
+		output["imageSearchQueries"] = metadata.ImageSearchQueries
 	}
 	if metadata.MapsWidgetContextToken != "" {
 		output["googleMapsWidgetContextToken"] = metadata.MapsWidgetContextToken
@@ -1754,14 +1761,33 @@ func upstreamFinishMessage(events []aistudio.Event) string {
 	return ""
 }
 
+// geminiUsage 输出 usageMetadata。上游给了按模态的明细时（只有 Build 通道、NB3 范围，见 aistudio.Usage.Details）按官方的字段名原样带上，
+// 没给的一项不写
 func geminiUsage(usage *aistudio.Usage) map[string]any {
-	return map[string]any{
+	output := map[string]any{
 		"promptTokenCount":        usage.InputTokens,
 		"candidatesTokenCount":    usage.OutputTokens,
 		"thoughtsTokenCount":      usage.ReasoningTokens,
 		"toolUsePromptTokenCount": usage.ToolTokens,
 		"totalTokenCount":         usage.TotalTokens,
 	}
+	if usage.Details == nil {
+		return output
+	}
+	for field, tokens := range map[string][]aistudio.ModalityTokens{
+		"promptTokensDetails": usage.Details.Input, "candidatesTokensDetails": usage.Details.Output,
+		"toolUsePromptTokensDetails": usage.Details.Tool,
+	} {
+		if len(tokens) == 0 {
+			continue
+		}
+		details := make([]map[string]any, 0, len(tokens))
+		for _, count := range tokens {
+			details = append(details, map[string]any{"modality": count.Modality, "tokenCount": count.Tokens})
+		}
+		output[field] = details
+	}
+	return output
 }
 
 // geminiChunkWriter 输出 streamGenerateContent 的分块：带 alt=sse 时为 SSE；

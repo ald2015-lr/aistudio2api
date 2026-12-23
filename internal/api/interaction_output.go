@@ -185,6 +185,7 @@ func interactionSteps(result generationResult, audioFormat string, summaries boo
 	steps := make([]map[string]any, 0)
 	audioWritten := false
 	images := &interactionImageSignatures{enabled: imageSignatures}
+	sources := &interactionImageSources{}
 	var pending deferredSignatures
 	appendStep := func(step map[string]any) {
 		if len(steps) == 0 {
@@ -224,6 +225,7 @@ func interactionSteps(result generationResult, audioFormat string, summaries boo
 		}
 	}
 	for _, source := range result.events {
+		sources.add(source)
 		for _, event := range interactionStepEvents(source, summaries, images) {
 			if event.Kind == aistudio.EventMedia && event.Media != nil && strings.HasPrefix(event.Media.MIME, "audio/") {
 				if audioWritten {
@@ -253,8 +255,17 @@ func interactionSteps(result generationResult, audioFormat string, summaries boo
 			}
 			appendStep(step)
 		}
+		sources.annotate(steps)
 	}
 	flush()
+	if event, ok := sources.rest(); ok {
+		step, _, err := interactionStep(event, audioFormat)
+		if err != nil {
+			return nil, err
+		}
+		appendStep(step)
+		sources.annotate(steps)
+	}
 	return steps, nil
 }
 
@@ -278,6 +289,8 @@ func (s *server) streamInteraction(
 	summaries := request.Generation.ThinkingSummaries != "none"
 	index := -1
 	active := ""
+	// activeContent 为最近一个增量的类型，在 model_output 里就是正在输出的内容的类型，图片搜索的来源挂在它上面
+	activeContent := ""
 	activeSigned := false
 	closeStep := func() error {
 		if active == "" {
@@ -313,6 +326,7 @@ func (s *server) streamInteraction(
 		}
 		activeSigned = activeSigned || signed
 		for _, delta := range deltas {
+			activeContent, _ = delta["type"].(string)
 			if err := send("step.delta", map[string]any{"index": index, "delta": delta}); err != nil {
 				return err
 			}
@@ -322,6 +336,18 @@ func (s *server) streamInteraction(
 	// pending 暂存 model_output 进行中到达的只带签名的 thought 步骤，正文步骤结束后再输出（见 signatureOnlyStep）
 	var pending deferredSignatures
 	images := &interactionImageSignatures{enabled: imageSignatures}
+	sources := &interactionImageSources{}
+	// annotate 把待挂的图片来源挂到正在输出的内容上，没有能挂的内容时留着
+	annotate := func() error {
+		if active != "model_output" {
+			return nil
+		}
+		annotations, kind := sources.take(activeContent)
+		if len(annotations) == 0 {
+			return nil
+		}
+		return send("step.delta", map[string]any{"index": index, "delta": map[string]any{"type": kind, "annotations": annotations}})
+	}
 	flush := func() error {
 		for _, signature := range pending.take() {
 			if err := write(signatureStep(signature)); err != nil {
@@ -331,6 +357,7 @@ func (s *server) streamInteraction(
 		return nil
 	}
 	emit := func(source aistudio.Event) error {
+		sources.add(source)
 		for _, event := range interactionStepEvents(source, summaries, images) {
 			step, deltas, err := interactionStep(event, audioFormat)
 			if err != nil {
@@ -352,7 +379,7 @@ func (s *server) streamInteraction(
 				return err
 			}
 		}
-		return nil
+		return annotate()
 	}
 	bufferWAV := audioFormat == "wav"
 	// 心跳仍为 SSE 注释（不受 STREAM_DATA_HEARTBEAT 影响）：Interactions 的事件（interaction.*、step.*）都有官方语义，没有客户端会忽略的
@@ -389,6 +416,11 @@ func (s *server) streamInteraction(
 	}
 	if err := flush(); err != nil {
 		return
+	}
+	if event, ok := sources.rest(); ok {
+		if err := emit(event); err != nil {
+			return
+		}
 	}
 	if err := closeStep(); err != nil {
 		return

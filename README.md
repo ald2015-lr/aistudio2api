@@ -646,7 +646,7 @@ interaction = client.interactions.create(
 - **`response_format`**：`aspect_ratio`、`image_size`（`1K` 到 `8K`）、`background`（`auto`、`opaque`、`transparent`）、`mime_type`（`image/png`、`image/jpeg`，在本机转换）。透明背景要 JPEG、8K 图不转换，按模型的格式返回，请求日志记一行。
 - **`generation_config.image_config.task`**：`upscale` 放大图片，`svg_layering` 生成分层 SVG（回复里是 SVG 与 PNG 预览）。`image_config` 里的 `aspect_ratio`、`image_size` 只在 `response_format` 没写时用。
 - **参考图**：`annotations` 标出要改的底图（`base_image`）与遮罩（`mask`，白色处要改、黑色处保留）。遮罩是很强的提示，不保证遮罩之外一点不变。一轮消息里底图、遮罩各最多一张；带遮罩、另有两张以上图片时要标出底图，否则返回 400 并指出是哪一张。只标底图不带遮罩照常发送。Gemini 原生接口的 `imageMetadata.referenceType` 规则相同。
-- **图片搜索**：`tools=[{"type": "google_search", "search_types": ["web_search", "image_search"]}]`。
+- **图片搜索**：`tools=[{"type": "google_search", "search_types": ["web_search", "image_search"]}]`。图片来源写在回复里图片（或文字）的 `annotations`，见[图片搜索的来源](#图片搜索的来源)。
 - 带 `previous_interaction_id` 继续改图时，发回模型的是它原来的输出，不是转换过格式的图。
 - 其他模型不认这几项：图片的 `mime_type` 照旧返回 400，其余忽略，请求日志记一行。
 
@@ -725,6 +725,22 @@ Nano Banana 3 的宽高比有两条限制，遇到时请求照常发送，请求
 - **像素尺寸**（Gemini `imageSize`、Interactions 与 Chat 的 `image_size` 写成 `768x512` 这样）不和宽高比一起发，两样都写时只发像素尺寸。Google Cloud 的公开 API 文档写明两样都写会返回 400；AI Studio 网页收不收像素尺寸没有证实，建议写宽高比加 `1K` 到 `8K`。
 
 Nano Banana 3 也不支持结构化输出：客户端开了 JSON 模式或给了 JSON Schema（Chat 与 Interactions 的 `response_format`、Responses 的 `text.format`、Messages 的 `output_config.format`、Gemini 的 `responseMimeType` 与 `responseSchema`）时，这几项不发给上游，请求照常发送，请求日志记一行，回复不一定是 JSON。Google Cloud 的公开 API 文档写明这样会返回 400，AI Studio 网页是否一样没有证实。要 JSON 结果请换文本模型。
+
+#### 图片搜索的来源
+
+Nano Banana 3 可以先搜图片再画（Chat 与 Responses 的 `{"type":"image_search"}`，Gemini 的 `googleSearch.searchTypes.imageSearch`，Interactions 的 `search_types`）。Google 的 API 文档要求展示来源：必须给出图片所在网页的链接。本服务把上游给出的图片来源都交给客户端，请在界面上显示出来：
+
+| 接口 | 来源在哪里 |
+| --- | --- |
+| Gemini 原生 | `groundingMetadata`：`groundingChunks` 里 `image` 的 `sourceUri` 是网页，`imageUri` 是图片自己的地址；`imageSearchQueries` 是搜索词 |
+| OpenAI Chat | `message.annotations` 的 `url_citation`，与联网搜索相同；流式在末尾的 `delta.annotations` |
+| Responses | 正文的 `annotations`；只有图片、没有正文时，多一条正文为空的 `message` 放它 |
+| Anthropic Messages | 正文末尾的 `Sources:` 列表；同时搜了网页时在搜索结果块里 |
+| Interactions | 图片或文字内容的 `annotations`（`url_citation`，`url` 是网页，`image_url` 是图片自己的地址） |
+
+图片自己的地址与图片搜索词只有经 Build 通道生成时才有：AI Studio 网页的响应里它们在哪里还没有确认。
+
+Gemini 原生响应的 `usageMetadata` 在经 Build 通道生成 Nano Banana 3 图片时，另带按文字、图片分开的用量 `promptTokensDetails`、`candidatesTokensDetails`（上游给了才有），按模态计费的客户端与中转可以直接读。
 
 #### 聊天接口的图片设置
 

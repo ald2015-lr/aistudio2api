@@ -1291,6 +1291,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 					// 这次发送的 google_search 是自动加的：Anthropic 入口据此不输出搜索块、不报搜索次数（docs/auto-tools.md 7.1）
 					event.AutoSearch = true
 				}
+				if event.Kind == EventGrounding && entry.defaults.ImageV3 {
+					// NB3 的图片搜索：展示图片来源是官方的使用条件，协议层据此把每个图片来源都交给客户端（Playground 与 Build 都在这里标）
+					event.ImageSources = true
+				}
 				autoUsed = autoUsed || autoToolUsed(request, event)
 				output.observe(event)
 				if request.Config.HideThinking && event.Kind == EventReasoning {

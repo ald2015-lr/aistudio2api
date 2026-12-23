@@ -89,6 +89,8 @@ type GroundingChunk struct {
 	PlaceID string `json:"place_id,omitempty"`
 	// Domain 为图片来源所在网站的域名
 	Domain string `json:"domain,omitempty"`
+	// ImageURI 为图片来源里图片自己的地址（URI 是它所在的网页）：只在 Build 通道、NB3 范围有（见 decodeBuildGrounding）
+	ImageURI string `json:"image_uri,omitempty"`
 }
 
 // GroundingSegment 表示正文中由来源支撑的片段
@@ -114,6 +116,8 @@ type GroundingMetadata struct {
 	DynamicRetrievalScore  *float64           `json:"dynamic_retrieval_score,omitempty"`
 	WebSearchQueries       []string           `json:"web_search_queries,omitempty"`
 	MapsWidgetContextToken string             `json:"maps_widget_context_token,omitempty"`
+	// ImageSearchQueries 为图片搜索词：只在 Build 通道、NB3 范围有（见 decodeBuildGrounding）；Playground 的槽位没有抓帧确认，不解码
+	ImageSearchQueries []string `json:"image_search_queries,omitempty"`
 }
 
 // Part 表示规范消息中的一个内容块
@@ -519,6 +523,20 @@ type Usage struct {
 	ToolTokens          int64 `json:"tool_tokens,omitempty"`
 	TotalTokens         int64 `json:"total_tokens"`
 	OutputTokensMissing bool  `json:"-"`
+	// Details 为上游给的按模态明细（只在 Build 通道、NB3 范围有，见 decodeBuildUsageDetails），没有时为 nil。只供 Gemini 原生响应的
+	// usageMetadata 输出，不写进请求日志与用量账本
+	Details *UsageDetails `json:"-"`
+}
+
+// UsageDetails 为输入、输出与工具三项用量各自的按模态明细，上游没给的一项为空
+type UsageDetails struct {
+	Input, Output, Tool []ModalityTokens
+}
+
+// ModalityTokens 为一种模态的 token 数，Modality 为上游的枚举名（TEXT、IMAGE 等）原样
+type ModalityTokens struct {
+	Modality string
+	Tokens   int64
 }
 
 // Citation 表示模型返回的来源
@@ -641,6 +659,9 @@ type Event struct {
 	// AutoSearch 只出现在来源事件（EventGrounding）上：这次发送的 google_search 是本服务自动加的（AUTO_BUILTIN_TOOLS，不是客户端声明、也不是 -online，
 	// docs/auto-tools.md 7.1）。Anthropic 入口据此不输出搜索块、不报搜索次数，来源以 Sources: 列表追加在正文末尾；其他入口不看它
 	AutoSearch bool `json:"-"`
+	// ImageSources 只出现在来源事件（EventGrounding）上：所选账户的目录行属于 NB3 范围。官方把展示图片来源列为图片搜索的使用条件（必须给出图片
+	// 所在网页的链接），协议层据此保证每个图片来源都交给客户端（见 api 的 addImageSources）；其他模型的来源照旧
+	ImageSources bool `json:"-"`
 }
 
 // Service 定义公开协议适配器依赖的最小能力

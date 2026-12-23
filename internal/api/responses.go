@@ -678,10 +678,9 @@ func buildResponsesObject(id string, created int64, request responsesRequest, re
 		})
 	}
 	output = append(output, responseCodeInterpreterItems(id, result.events)...)
-	if responsesUsesWebSearch(request.Tools) {
-		output = append(output, responseWebSearchItems(id, result.events)...)
-	}
-	if result.text.Len() > 0 {
+	output = append(output, responseWebSearchItems(id, request.Tools, result.events)...)
+	// 图片搜索的来源要交给客户端（见 image_sources.go）：NB3 常常只回图片，没有正文时用正文为空的 message 承载 annotations
+	if result.text.Len() > 0 || len(result.imageSources) > 0 {
 		output = append(output, map[string]any{
 			"id":     "msg_" + id,
 			"type":   "message",
@@ -1330,6 +1329,12 @@ func (writer *responsesStreamWriter) finish(result generationResult, response ma
 	}
 	if err := writer.flushPendingText(); err != nil {
 		return err
+	}
+	if len(result.imageSources) > 0 {
+		// 没有正文时也开一条 message 承载图片搜索的来源，与非流式相同（见 buildResponsesObject）
+		if _, err := writer.ensureText(); err != nil {
+			return err
+		}
 	}
 	if writer.textOpen {
 		id := "msg_" + writer.id

@@ -588,7 +588,7 @@ interaction = client.interactions.create(
 - **`response_format`**: `aspect_ratio`, `image_size` (`1K` to `8K`), `background` (`auto`, `opaque` or `transparent`) and `mime_type` (`image/png` or `image/jpeg`, converted locally). A transparent image requested as JPEG and 8K images are not converted: they keep the model's format and the request log records one line.
 - **`generation_config.image_config.task`**: `upscale` enlarges an image, and `svg_layering` produces a layered SVG (the reply holds the SVG and a PNG preview). `aspect_ratio` and `image_size` inside `image_config` are used only when `response_format` does not set them.
 - **Reference images**: `annotations` mark the image to edit (`base_image`) and the mask (`mask`: white areas are edited, black areas are kept). The mask is a strong hint and does not guarantee that everything outside it stays identical. A turn can have at most one base image and one mask, and when a mask comes with two or more other images, one of them must be marked as the base image. Otherwise the request returns 400 and says which image is wrong. A base image without a mask is sent as usual. The same rules apply to `imageMetadata.referenceType` in the Gemini native API.
-- **Image search**: `tools=[{"type": "google_search", "search_types": ["web_search", "image_search"]}]`.
+- **Image search**: `tools=[{"type": "google_search", "search_types": ["web_search", "image_search"]}]`. The image sources are in the `annotations` of the image (or text) in the reply; see [Image Search Sources](#image-search-sources).
 - When you continue with `previous_interaction_id`, the model gets its original output back, not the locally converted image.
 - Other models do not support these fields: `mime_type` for images still returns 400, and the rest are ignored with one line in the request log.
 
@@ -667,6 +667,22 @@ Two limits apply to aspect ratios on Nano Banana 3. In both cases the request is
 - **Pixel sizes** (Gemini `imageSize`, or `image_size` in Interactions and Chat, written like `768x512`) are not sent together with an aspect ratio; when a request has both, only the pixel size is sent. Google Cloud's public API docs say that sending both returns 400. Whether the AI Studio site accepts pixel sizes at all is unconfirmed, so prefer an aspect ratio with `1K` to `8K`.
 
 Nano Banana 3 does not support structured output either: when the client turns on JSON mode or sends a JSON Schema (`response_format` in Chat and Interactions, `text.format` in Responses, `output_config.format` in Messages, `responseMimeType` and `responseSchema` in Gemini), these settings are not sent upstream. The rest of the request is sent as usual, the request log records one line, and the reply is not guaranteed to be JSON. Google Cloud's public API docs say these settings return 400; whether the AI Studio site does the same is unconfirmed. Use a text model when you need JSON.
+
+#### Image Search Sources
+
+Nano Banana 3 can search for images before it draws (`{"type":"image_search"}` in Chat and Responses, `googleSearch.searchTypes.imageSearch` in Gemini, `search_types` in Interactions). Google's API docs require you to show the sources: you must link to the webpage that contains the source image. The service passes on every image source the upstream returns, so please show them in your interface:
+
+| API | Where the sources are |
+| --- | --- |
+| Native Gemini | `groundingMetadata`: for each `image` in `groundingChunks`, `sourceUri` is the webpage and `imageUri` is the image itself; `imageSearchQueries` holds the search queries |
+| OpenAI Chat | `url_citation` entries in `message.annotations`, as with web search; when streaming, in `delta.annotations` near the end |
+| Responses | `annotations` of the output text; when the reply has only images, an extra `message` with empty text carries them |
+| Anthropic Messages | The `Sources:` list at the end of the text, or the search result blocks when the web was searched too |
+| Interactions | `annotations` of the image or text (`url_citation`: `url` is the webpage and `image_url` is the image itself) |
+
+The address of the image itself and the image search queries are available only when the reply comes through the Build channel. Where the AI Studio site puts them in its responses is not confirmed yet.
+
+For Nano Banana 3 images generated through the Build channel, `usageMetadata` in native Gemini responses also breaks usage down into text and image tokens in `promptTokensDetails` and `candidatesTokensDetails` (when the upstream returns them), so clients and relays that bill by modality can read them directly.
 
 #### Image Settings in Chat Completions
 

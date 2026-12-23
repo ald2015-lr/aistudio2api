@@ -73,6 +73,8 @@ type generationResult struct {
 	// multiRoundSources 为出现过第 1 轮起的来源或引用事件（long- 续写合并了多轮）：citations 去掉完全相同的重复项（普通请求与只有一轮的
 	// 请求照原先逐事件追加，不去重）
 	multiRoundSources bool
+	// imageSources 为 NB3 图片搜索的来源（去重，见 addImageSources），其他模型与没有图片来源时为空
+	imageSources []aistudio.GroundingChunk
 }
 
 func (result *generationResult) apply(event aistudio.Event) error {
@@ -111,6 +113,9 @@ func (result *generationResult) apply(event aistudio.Event) error {
 			grounding := *event.Grounding
 			result.addGrounding(event.Round, grounding)
 			result.addCitations(event.Round, groundingCitations(grounding))
+			if event.ImageSources {
+				result.addImageSources(event.Round, grounding)
+			}
 		}
 	case aistudio.EventCitation:
 		if event.Citation != nil {
@@ -182,7 +187,7 @@ func (result *generationResult) addCitations(round int, citations []aistudio.Cit
 }
 
 // mergeRoundGrounding 把后一轮的搜索来源并入之前各轮的合并结果（base 为 nil 时原样返回 next）：Chunks 依次追加，后一轮的 ChunkIndices
-// 加上之前各轮的 Chunks 数（片段位置在续写循环里已换算到合并后的正文），WebSearchQueries 去重，SearchEntryPoint、MapsWidgetContextToken 与
+// 加上之前各轮的 Chunks 数（片段位置在续写循环里已换算到合并后的正文），WebSearchQueries 与 ImageSearchQueries 去重，SearchEntryPoint、MapsWidgetContextToken 与
 // 动态检索分数取后一轮的（后一轮没有时保留之前的）
 func mergeRoundGrounding(base *aistudio.GroundingMetadata, next aistudio.GroundingMetadata) aistudio.GroundingMetadata {
 	if base == nil {
@@ -217,6 +222,11 @@ func mergeRoundGrounding(base *aistudio.GroundingMetadata, next aistudio.Groundi
 	for _, query := range append(slices.Clone(base.WebSearchQueries), next.WebSearchQueries...) {
 		if !slices.Contains(merged.WebSearchQueries, query) {
 			merged.WebSearchQueries = append(merged.WebSearchQueries, query)
+		}
+	}
+	for _, query := range append(slices.Clone(base.ImageSearchQueries), next.ImageSearchQueries...) {
+		if !slices.Contains(merged.ImageSearchQueries, query) {
+			merged.ImageSearchQueries = append(merged.ImageSearchQueries, query)
 		}
 	}
 	return merged
