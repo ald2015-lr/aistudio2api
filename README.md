@@ -716,6 +716,8 @@ Nano Banana 3 另外支持：
 
 Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Interactions 与 Chat 的 `image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。放大任务（`task: "upscale"`）例外：最小只能放大到 2K，写了 512 不生效，按默认的 2K 放大，同样记一行。
 
+Nano Banana 3 也不支持结构化输出：客户端开了 JSON 模式或给了 JSON Schema（Chat 与 Interactions 的 `response_format`、Responses 的 `text.format`、Messages 的 `output_config.format`、Gemini 的 `responseMimeType` 与 `responseSchema`）时，这几项不发给上游，请求照常发送，请求日志记一行，回复不一定是 JSON。Google Cloud 的公开 API 文档写明这样会返回 400，AI Studio 网页是否一样没有证实。要 JSON 结果请换文本模型。
+
 #### 聊天接口的图片设置
 
 `/v1/chat/completions` 出图时，图片设置写在顶层的 `image_config`：

@@ -7,7 +7,7 @@ import (
 
 // ImageV3Model 判断模型属于“NB3 范围”（gemini-nano-banana-3 这一代图片模型）：图片模型（能力码 21，且不带视频码 20），并且目录给出的
 // 默认分辨率（field 91）在 2K 及以上，或能指定背景（能力码 102）。新的默认分辨率、auto 省略、背景、任务、本机格式转换、参考图角色、
-// 图片模型名后缀、“不带能力码 64 时不发最大输出”只对这类模型生效。
+// 图片模型名后缀、“不带能力码 64 时不发最大输出”、不发结构化输出只对这类模型生效。
 // 默认 1K 的图片模型即使带了 field 91，默认分辨率与原先相同，不算在内（例如 nano-banana-2.1 带 field 91=1 也不受影响）；
 // 判断只看目录：编码层按选中账户自己的目录行，协议层按各账户合并后的目录（能力码取或、默认分辨率取较大档）
 func ImageV3Model(model Model) bool {
@@ -178,4 +178,44 @@ func prepareImageConfigForAccount(request *GenerateRequest, entry modelEntry, bu
 		request.Config.ImageConfig = &copied
 	}
 	return notes
+}
+
+// imageTextFormatInfo 为 NB3 范围的请求只写了纯文本的 responseMimeType（text/plain）、没有要求结构化输出时的说明（INFO：纯文本本来就是默认值，
+// 不发与没写相同，客户端的要求没有少）
+const imageTextFormatInfo = "Nano Banana 3 不收 responseMimeType（官方说明），纯文本格式未发送（与没写相同）"
+
+// imageStructuredOutputNote 为 NB3 范围的请求要求结构化输出、没有发送时的说明，fields 为去掉的字段（Gemini 的字段名，各入口的写法见
+// docs/logging.md）；不写客户端给的格式与 Schema
+func imageStructuredOutputNote(fields []string) string {
+	return "Nano Banana 3 不支持结构化输出（官方说明），" + strings.Join(fields, "、") + " 未发送，其余照常发送，回复不一定是 JSON"
+}
+
+// prepareImageStructuredOutput 在所选账户的目录行属于 NB3 范围时去掉 responseMimeType 与 Schema，返回要写进请求日志的说明（note 为 WARN，info 为
+// INFO；没有去掉时都为空串）。原先 JSON 模式与 Schema 原样发送。各入口（Chat 与 Responses 的 json_object、json_schema，Messages 的
+// output_config.format、output_format，Gemini 的 responseMimeType、responseSchema、responseJsonSchema、responseFormat.text，Interactions 的
+// response_format）都落到 GenerationConfig 的这两项，Playground 与 Build 都从它编码，只在这里去掉一次；报告实际输入时附在 Schema 说明里的字数也不再算。
+//
+// 官方说明（公开 API）：两套文档的模型页都把结构化输出列为不支持；写明“设置 responseMimeType、responseSchema、responseJsonSchema 返回 400”的只有
+// Google Cloud 一套。AI Studio 网页协议是否同样拒绝没有证实，按不收处理。原文说的是设置 responseMimeType 而不只是设置成 JSON，所以 text/plain 也不发。
+//
+// request 为这次尝试的副本：换号后的下一个账户仍看到客户端原来的要求，目录行不在范围的账户与其他图片模型照旧发送
+func prepareImageStructuredOutput(request *GenerateRequest, entry modelEntry) (note string, info string) {
+	config := &request.Config
+	if !entry.defaults.ImageV3 || config.ResponseMIMEType == "" && len(config.ResponseSchema) == 0 {
+		return "", ""
+	}
+	if structuredOutput(*config) {
+		var fields []string
+		if config.ResponseMIMEType != "" {
+			fields = append(fields, "responseMimeType")
+		}
+		if len(config.ResponseSchema) > 0 {
+			fields = append(fields, "responseSchema")
+		}
+		note = imageStructuredOutputNote(fields)
+	} else {
+		info = imageTextFormatInfo
+	}
+	config.ResponseMIMEType, config.ResponseSchema = "", nil
+	return note, info
 }

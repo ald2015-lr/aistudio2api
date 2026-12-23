@@ -658,6 +658,8 @@ Nano Banana 3 supports more:
 
 Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, `image_size` in Interactions and Chat, the model name suffix `-512` and so on), is sent as 1K and the request log records one line. The upscale task (`task: "upscale"`) is the exception: its smallest target is 2K, so 512 has no effect, the image is upscaled to the default 2K, and the request log also records one line.
 
+Nano Banana 3 does not support structured output either: when the client turns on JSON mode or sends a JSON Schema (`response_format` in Chat and Interactions, `text.format` in Responses, `output_config.format` in Messages, `responseMimeType` and `responseSchema` in Gemini), these settings are not sent upstream. The rest of the request is sent as usual, the request log records one line, and the reply is not guaranteed to be JSON. Google Cloud's public API docs say these settings return 400; whether the AI Studio site does the same is unconfirmed. Use a text model when you need JSON.
+
 #### Image Settings in Chat Completions
 
 For images from `/v1/chat/completions`, put the settings in a top-level `image_config`:

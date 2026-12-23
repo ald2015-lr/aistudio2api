@@ -823,6 +823,12 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	for _, note := range prepareImageConfigForAccount(&request, entry, build) {
 		ReportRequestNote(ctx, note)
 	}
+	// NB3 不支持结构化输出：JSON 模式与 Schema 不发给上游（各入口、Playground 与 Build 都在这里去掉，见 prepareImageStructuredOutput）
+	if note, info := prepareImageStructuredOutput(&request, entry); note != "" {
+		ReportRequestNote(ctx, note)
+	} else if info != "" {
+		ReportRequestInfo(ctx, info)
+	}
 	interaction := entry.defaults.InteractionStream && !build
 	// 自动打开内置工具（AUTO_BUILTIN_TOOLS，见 auto_tools.go；docs/auto-tools.md 3.3）：按这次尝试的模型目录与通道判断，在截断、续写计划、包裹判断与
 	// reportSentInput 之前加上，它们都看到带工具的请求；救援换号接着写时照续写状态原样加回。request.AutoTools 为 nil（off）时原样返回、autoPlan 为 nil。

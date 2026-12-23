@@ -1226,7 +1226,7 @@ Schema 归一化规则：
 
 `required` 补齐在 Playground 编码、Build `parametersJsonSchema` 与 `strict` 参数核对三处一致（核对用补齐后的 Schema，`additionalProperties:false` 时这些必填属性才可能满足，缺少必填属性的调用仍判为不符合）。大小与嵌套检查在前：超过 1 MiB 的 Schema 原样交给原有处理（Playground 返回 400，Build 原样发送）；已处于嵌套上限的节点不补，补齐不会让原本合规的 Schema 超过嵌套上限。不需要补齐时原样发送原始字节；补齐后重新编码，数值保留原写法，键顺序与空白可能变化。
 
-结构化输出（`response_format` / `text.format` / `responseSchema` / Anthropic `output_config.format`）在 Playground 上按同样规则编码与降级（整数与 `TYPE_UNSPECIFIED` 规则同样适用，不做 `required` 补齐，`$ref` 内联与七个字段同上），完整 Schema 以 `The response must follow this JSON Schema: ...` 附在根节点说明，何时附上与原先相同；根节点本身是 `$ref` 时根说明现在取被引用定义的说明（原先降级后没有），附上时多一个连接的换行。Build 通道原样发送 `responseJsonSchema`。
+结构化输出（`response_format` / `text.format` / `responseSchema` / Anthropic `output_config.format`）在 Playground 上按同样规则编码与降级（整数与 `TYPE_UNSPECIFIED` 规则同样适用，不做 `required` 补齐，`$ref` 内联与七个字段同上），完整 Schema 以 `The response must follow this JSON Schema: ...` 附在根节点说明，何时附上与原先相同；根节点本身是 `$ref` 时根说明现在取被引用定义的说明（原先降级后没有），附上时多一个连接的换行。Build 通道原样发送 `responseJsonSchema`。NB3 范围的图片模型例外：两个通道都不发输出格式与 Schema，见 [Gemini GenerateContent](#gemini-generatecontent) 一节“NB3 不支持结构化输出”。
 
 AI Studio 网页协议使用自动函数调用：auto 请求只携带根 field 7 的函数声明，由模型决定是否调用；none 省略 tools。Playground 没有工具选择字段，必须调用、指定函数与单次调用以系统指令写明要求，再由生成链路核对上游实际返回的调用（必须调用时第一次发送就写 `You must call the function <name> in this response with arguments that match its schema. Do not reply with plain text.`，多个工具与只要求内置工具时的写法见下文；原先第一次发送的 `Use one of these tools in this response: …. Use the tool before answering.` gemini-4 等走 Playground 时常不照做。单次调用写 `Call at most one function in this response.`）；Build 通道写入原生 `toolConfig.functionCallingConfig`（必须调用为 `ANY`，指定函数写入 `allowedFunctionNames`，`validated` 或任一函数 `strict` 时为 `VALIDATED`；`full-` 的工具包裹另写 `ANY` + `["final"]`，客户端的工具选择不变，见“工具包裹（full-）”）。客户端工具选择映射如下：
 
@@ -2788,7 +2788,7 @@ NB3 范围的参考图角色（原项目 v0.4.1）：用户消息（不是 model
 | media | `mediaResolution`：`MEDIA_RESOLUTION_LOW`、`MEDIA_RESOLUTION_MEDIUM`、`MEDIA_RESOLUTION_HIGH`，不区分大小写；其他值在选号前返回 400 |
 | output limits | `candidateCount`、`maxOutputTokens`、`stopSequences` |
 | log probabilities | `responseLogprobs`、`logprobs` 接受任意值并忽略 |
-| structured output | `responseMimeType`、`responseSchema`、`responseJsonSchema`；`responseFormat` 的 `text:{mimeType,schema}` 与之等价（`APPLICATION_JSON`、`TEXT_PLAIN` 换成 MIME） |
+| structured output | `responseMimeType`、`responseSchema`、`responseJsonSchema`；`responseFormat` 的 `text:{mimeType,schema}` 与之等价（`APPLICATION_JSON`、`TEXT_PLAIN` 换成 MIME）；NB3 范围不发给上游，见下文 |
 | modalities | `responseModalities` |
 | image | `imageConfig:{aspectRatio,imageSize,background,task,outputMimeType,outputCompressionQuality,imageOutputOptions}`；`responseFormat` 的 `image:{aspectRatio,imageSize,background,mimeType}` 与之等价（`ASPECT_RATIO_*`、`IMAGE_SIZE_*` 枚举名换成取值）；`background`、`task` 与输出格式只对 NB3 范围生效，见下文 |
 | video | Omni：`responseFormat` 的 `video:{aspectRatio,duration,resolution,frameRate,fps}` 与扩展字段 `videoConfig:{task,aspectRatio,durationSeconds,resolution,frameRate,fps}`，见 [Omni 视频设置与模型名后缀](#omni-视频设置与模型名后缀)；`responseFormat` 可以是单个对象或数组，`null` 为未设置 |
@@ -2825,6 +2825,8 @@ NB3 的放大与分层 SVG 任务只发官方说明收的内容：任务真的�
 - 要放大而整段对话里没有图片（只有遮罩也算没有）时返回 400 `the upscale task needs an image to upscale, but the conversation contains no image`，不发上游。要分层而最后一轮只有遮罩、前面也没有图片时返回 400 `the svg_layering task does not accept masks, and the last turn contains nothing else`。
 - 模型历史里有还原不到签名的图片时，分层 SVG 不写“没有带回思考签名、照原样发送”的说明（历史不发，见 [logging.md](logging.md)）；任务没有发送、历史照发时才写。
 - Build 通道与不在 NB3 范围的账户不发任务，上面这些内容照原样发送；换号时下一个账户按客户端原来的请求重新判断。官方说明放大一次最多 14 张图片，超过时照发。countTokens 不看任务，按原来的对话计数。
+
+NB3 不支持结构化输出：所选账户的目录行属于 NB3 范围时，不发 GenerationConfig field 8（response MIME type）与 field 9（response schema），Build 不发 `responseMimeType` 与 `responseJsonSchema`；请求其余部分照常发送，回复不一定是 JSON，请求日志写一行（原文见 [logging.md](logging.md) 的 API 请求一节）。只在 `Client.Generate` 选中账户之后去掉一次（`prepareImageStructuredOutput`），各入口的写法都覆盖：Chat 的 `response_format`、Responses 的 `text.format`、Messages 的 `output_config.format` 与 `output_format`、Gemini 的 `responseMimeType`、`responseSchema`、`responseJsonSchema` 与 `responseFormat.text`、Interactions 的 `response_format`；各入口自己的校验（例如不认识的 `type` 返回 400）不变，输出模态也不变（Interactions 只写 `type:"text"` 时照旧只要文字）。官方的两套公开文档都把结构化输出列为不支持，其中只有 Google Cloud 一套写明设置 `responseMimeType`、`responseSchema`、`responseJsonSchema` 返回 400；AI Studio 网页协议是否同样拒绝没有证实。原文说的是设置 `responseMimeType`，没有限定取值，所以只写 `text/plain` 时也不发，它与没写相同，只记一行 INFO。旧图片模型与目录行不在 NB3 范围的账户照旧发送。
 
 NB3 范围的输出格式（原项目 v0.4.1）：`imageConfig.outputMimeType`、`imageConfig.outputCompressionQuality`、`imageConfig.imageOutputOptions:{mimeType,compressionQuality}` 与 `responseFormat.image.mimeType` 要求 PNG 或 JPEG 时，本服务在返回前把模型给的图片在本机转成要求的格式（`inlineData.mimeType` 随之改变），输出格式不发给上游；写法、优先级、错误文案、不转换的情形（webp、透明背景要 JPEG、8K）、像素上限与并发数见 [图片设置（NB3）](#图片设置nb3) 的“本机输出格式转换”。只对合并目录判为 NB3 范围的模型解析与校验；其他模型不解析、不报错、不转换，请求日志写一行说明。例如 NB3 收到 `imageConfig:{outputMimeType:"image/jpeg",outputCompressionQuality:85}`、模型给 PNG 时，响应的 `inlineData` 为质量 85 的 `image/jpeg`；`responseFormat.image.mimeType:"IMAGE_WEBP"` 返回 400 `generationConfig.responseFormat.image.mimeType must be IMAGE_PNG or IMAGE_JPEG`。流式与非流式相同，snake_case 写法（`generation_config.image_config.output_mime_type` 等）同样生效；countTokens 不看这几项。
 
