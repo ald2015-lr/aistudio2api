@@ -791,11 +791,16 @@ func normalizeFunctionResultContent(raw json.RawMessage) (json.RawMessage, error
 	return json.RawMessage(`{"result":` + trimmed + `}`), nil
 }
 
-func renderMediaMarkdown(media aistudio.Media) string {
-	url := media.URL
+// mediaURL 返回生成媒体的地址：带内容时为 data URI，否则为上游给的地址
+func mediaURL(media aistudio.Media) string {
 	if len(media.Data) > 0 {
-		url = "data:" + media.MIME + ";base64," + base64.StdEncoding.EncodeToString(media.Data)
+		return "data:" + media.MIME + ";base64," + base64.StdEncoding.EncodeToString(media.Data)
 	}
+	return media.URL
+}
+
+func renderMediaMarkdown(media aistudio.Media) string {
+	url := mediaURL(media)
 	label := media.Name
 	if label == "" {
 		label = "media"

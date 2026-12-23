@@ -760,6 +760,8 @@ curl http://127.0.0.1:2048/v1/chat/completions \
 - **字段**：`aspect_ratio`、`image_size`（`1K` 到 `8K`，或 `auto`）、`background`、`task`（`upscale` 放大，`svg_layering` 分层 SVG）、`output_format`（`png`、`jpeg`，在本机转换）、`output_compression`。Nano Banana 3 以外的图片模型只认前两个，文本模型都不认；不认的忽略，请求日志记一行。
 - **经 new-api 的 OpenAI 渠道**：它不转发 `image_config`，把字段名换成 `imageConfig` 即可，例如 `"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}`；写成 `"extra_body": {"google": {"image_config": {...}}}` 也可以，或者在渠道里打开“透传请求体”。
 - 几处都写时，每一项按 `image_config`、`imageConfig`、`extra_body` 的顺序取；写得不同时请求日志记一行。
+- **图片另外放进 `images` 字段**：回复里的图片默认写在正文里，是 Markdown 的 data URI。有的客户端（例如 OpenRouter 的 AI SDK）只从 `images` 取图，这时在请求里加 `"modalities": ["image", "text"]`，图片就另外放进 `message.images`（流式为 `delta.images`），每项为 `{"type": "image_url", "image_url": {"url": "data:image/..."}, "index": 0}`。所有图片模型都支持。正文里的图片仍然保留，所以响应大约大一倍，两处都显示的客户端会看到两张相同的图。
+- **LobeChat 的 `:image` 生图模式**同样从 `message.images` 取图，但它的请求不带 `modalities`。经 new-api 使用时，可以在渠道的“参数覆盖”里加上 `{"modalities": ["image", "text"]}`。
 - **放大（`task: "upscale"`）**：放大最后一条消息里的图片，没有图片时放大对话里最近的一张，例如先出图、再发“放大到 4K”。目标为 `2K`（默认）、`4K`、`8K`；放大到 `8K` 需要约 2K 的输入图，更小的先放大到 `2K` 再放大。官方说明放大不能带提示词、宽高比、背景与系统提示，带了的不发给上游，请求日志每样记一行。对话里没有图片时返回 400。
 - **分层 SVG（`task: "svg_layering"`）**：官方说明只支持单轮，只发最后一条用户消息；里面没有图片时带上对话里最近的一张（“把刚才那张图分层”），请求日志记一行。Google Cloud 的公开 API 文档写明这个任务不能带底图与遮罩：遮罩图片不发，请求日志记一行；`/v1/images/edits` 带 `mask` 又要 `svg` 时一样。只有遮罩、没有别的内容时返回 400。
 

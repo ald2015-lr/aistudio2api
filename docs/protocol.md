@@ -2360,6 +2360,7 @@ OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）与 Responses �
 | `video_config` | Omni 视频设置扩展字段，见 [Omni 视频设置与模型名后缀](#omni-视频设置与模型名后缀) |
 | `image_config` | 图片设置扩展字段 `{aspect_ratio,image_size,background,task,output_format,output_compression}`，宽高比与分辨率对图片模型生效，背景、任务与本机输出格式转换只对 NB3 范围；不是图片模型时丢掉，见 [图片设置（NB3）](#图片设置nb3) |
 | `imageConfig`、`extra_body.google.image_config` | `image_config` 的别名（new-api 会转发的写法），三处都写时每一项按这个先后取，`image_config` 最优先；`extra_body` 里的其他内容忽略 |
+| `modalities` | string 数组，含 `image`（不分大小写）时图片模型的回复另带 `images` 字段，见[下文](#chat-的-images-字段)；只影响响应写法，不发给上游。其他取值与写法不对的（不是数组等）忽略，不返回 400 |
 
 message 字段为 `role`、`content`、可选 `name`、`tool_call_id`、`tool_calls`。assistant tool call：
 
@@ -2421,18 +2422,36 @@ function tool 使用 `{"type":"function","function":{"name","description","param
 }
 ```
 
-`provider_model`、`provider_finish_reason`、`reasoning_content`、`tool_calls`、`annotations` 和 `usage` 仅在有对应数据时出现；`logprobs` 与官方一致始终出现且为 `null`（请求里的 `logprobs` 被忽略）。annotation 形状为 `{"type":"url_citation","url_citation":{"url","title","start_index","end_index"}}`。
+`provider_model`、`provider_finish_reason`、`reasoning_content`、`tool_calls`、`annotations` 和 `usage` 仅在有对应数据时出现，`images` 另要请求的 `modalities` 含 `image`；`logprobs` 与官方一致始终出现且为 `null`（请求里的 `logprobs` 被忽略）。annotation 形状为 `{"type":"url_citation","url_citation":{"url","title","start_index","end_index"}}`。
 
 Chat SSE 顺序：
 
 1. role chunk：`delta={"role":"assistant","content":""}`
-2. 正文 `delta.content`、思考 `delta.reasoning_content`、工具 `delta.tool_calls`、媒体或代码渲染 `delta.content`
+2. 正文 `delta.content`、思考 `delta.reasoning_content`、工具 `delta.tool_calls`、媒体或代码渲染 `delta.content`；要求了 `images` 时每张图片的正文之后另有一块 `delta.images`
 3. 引用 `delta.annotations`
 4. finish chunk：`finish_reason`，可选 `provider_finish_reason`
 5. `include_usage=true` 且上游有 usage 时发送 `choices:[]` 的 usage-only chunk
 6. `data: [DONE]`
 
 每个普通 chunk 为 `{id,object:"chat.completion.chunk",created,model,choices:[{index,delta,finish_reason}],usage?}`。响应头已发送后的失败为 `data: {"error":{"message","type","code"}}`。
+
+#### Chat 的 images 字段
+
+OpenAI Chat 没有放生成图片的字段，本服务把图片写成 `content` 里的 Markdown（`![media](data:<MIME>;base64,…)`）。请求的 `modalities` 含 `image` 时，图片另外按 OpenRouter 的写法放进 `images`：
+
+```json
+{"role":"assistant","content":"画好了\n![media](data:image/png;base64,…)","images":[{"type":"image_url","image_url":{"url":"data:image/png;base64,…"},"index":0}]}
+```
+
+| 项目 | 规则 |
+| --- | --- |
+| 模型 | 合并目录里的图片模型（能力码 21，没有视频码 20），NB3 与旧图片模型都算；只在 Build 目录里的模型没有能力码，按名称认（含 `image` 或 `nano-banana`，与 [`/v1/images`](#没有图片与多张图片) 相同）；文本模型经代码执行画出的图仍只在正文里，Omni 等其他模型的响应不变 |
+| 内容 | 回复里全部 `image/*` 媒体，含 SVG；`url` 与正文里的那一份相同，要求了输出格式（`image_config.output_format`）时为转换后的图片。`index` 在整个回复里从 0 连续编号。没有出图时不带这个字段 |
+| 流式 | 每张图片先照常写一块正文，紧接着单独一块 `delta={"images":[…]}`，每块一张。不合在同一块：一张图有几 MB 到几十 MB，合在一起会让最长的一行翻倍，而中转对单行长度有上限（new-api v0.9.0 为 10MB），超过时整个流中断 |
+| 正文 | Markdown 照旧保留，多轮改图时从正文还原上一张图；请求消息里的 `images` 不读，把整条 assistant 消息原样带回来不会重复 |
+| 没写 `modalities` | 响应逐字节不变，也不多查目录 |
+
+按客户端源码核对过的用法（2026-12）：OpenRouter 的 AI SDK 只从 `images` 取图；LobeChat 的 OpenRouter 渠道对图片模型会带 `modalities`，流式里正文与 `images` 都认，同一张图会出现两次；LobeChat 的 `:image` 生图模式只读 `message.images[0]`，但请求不带 `modalities`，要由中转补上（new-api 渠道的“参数覆盖”会并进转发的请求体）。new-api（v0.9.0）的 OpenAI 渠道转发 `modalities`，响应按原文转发；渠道打开“强制格式化”时会按它自己的字段重写，`images` 在那里丢掉。
 
 ### OpenAI Responses
 
