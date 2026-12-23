@@ -568,7 +568,7 @@ const (
 )
 
 // imageEditMaskInstruction 为原项目 v0.4.1 图片编辑接口里遮罩的说明（原文照搬）；参考图角色为 mask 时把其中的 "for the first image" 换成
-// "for the base image"（与原项目相同，见 imageMaskInstruction）
+// "for the base image"（与原项目相同，见 imageMaskInstruction）。/v1/images/edits 的遮罩：NB3 范围按角色，其他图片模型用这一句原文
 const imageEditMaskInstruction = "The previous image is an edit mask for the first image: white pixels mark the area to edit and black pixels mark the area to keep. Apply the following edit only inside the white area and keep everything else unchanged."
 
 // imageBaseInstruction、imageMaskInstruction 为 NB3 范围在参考图角色为 base_image、mask 的图片后紧跟的说明（原项目 v0.4.1 原文）

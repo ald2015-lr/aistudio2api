@@ -92,6 +92,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	public.HandleFunc("GET /v1/files/{file}/content", s.handleOpenAIFileContent)
 	public.HandleFunc("DELETE /v1/files/{file}", s.handleOpenAIFileDelete)
 	public.HandleFunc("POST /v1/images/generations", s.handleOpenAIImages)
+	public.HandleFunc("POST /v1/images/edits", s.handleOpenAIImageEdits)
 	public.HandleFunc("POST /v1/audio/speech", s.handleOpenAISpeech)
 	public.HandleFunc("POST /v1/audio/transcriptions", s.handleOpenAITranscription)
 	public.HandleFunc("GET /v1/live", s.handleGeminiLive)

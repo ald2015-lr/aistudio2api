@@ -100,8 +100,8 @@ const (
 	imageOptionsBuildNote = "Build 通道不带图片背景与任务（与原项目相同），background、task 未发送"
 	// imageBackgroundUnsupportedNote：所选账户的目录行没有能力码 102（不能指定背景）
 	imageBackgroundUnsupportedNote = "所选账户的模型目录没有背景选项（能力码 102），background 未发送"
-	// imageChatSizeAutoNote：Chat 的 image_config.image_size 为 auto（协议层按合并目录判为 NB3 范围收下），所选账户的目录行却不在 NB3 范围：
-	// 不把 auto 字样发给不认它的模型，按没写尺寸处理
+	// imageChatSizeAutoNote：Chat 的 image_config.image_size 为 auto，或图片编辑的输入图片都在 1K 以内、协议层定为 auto（见 ChatSizeAuto；都按
+	// 合并目录判为 NB3 范围），所选账户的目录行却不在 NB3 范围：不把 auto 字样发给不认它的模型，按没写尺寸处理
 	imageChatSizeAutoNote = "所选账户的模型目录不在 Nano Banana 3 范围，image_size auto 未发送（按没写处理）"
 )
 
@@ -112,8 +112,8 @@ func imageOptionOutOfScopeNote(field string) string {
 
 // prepareImageConfigForAccount 按所选账户的目录行与通道整理图片背景、任务、Chat 的 image_size auto 与 512 分辨率（协议层按各账户合并后的目录
 // 收下，这里按这次选中的账户再定），返回丢掉或改写时要写进管理日志的说明（Client.Generate 在选中账户、确定通道之后逐条报告，换号时各记各的）：
-//   - Chat 写的 image_size auto（ChatSizeAuto）只在账户目录行属于 NB3 范围时保留（由编码层省略尺寸），否则按没写尺寸处理；Gemini 写的
-//     imageSize auto 不看（照旧原样交给编码层）；
+//   - Chat 写的与图片编辑定的 image_size auto（ChatSizeAuto）只在账户目录行属于 NB3 范围时保留（由编码层省略尺寸），否则按没写尺寸处理；
+//     Gemini 写的 imageSize auto 不看（照旧原样交给编码层）；
 //   - 512 分辨率在账户目录行属于 NB3 范围时改为 1K（不分通道与入口，见 ImageV3Size512Note）；不在范围的照旧原样发送；
 //   - Build 通道背景与任务都不带（Gemini API 的 imageConfig 只写宽高比与尺寸，与原项目相同）；
 //   - 背景只在账户目录行属于 NB3 范围且有能力码 102 时保留；

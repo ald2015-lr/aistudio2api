@@ -433,7 +433,7 @@ Main endpoints:
 | Files | `POST /v1/files`, `GET /v1/files/{id}`, `GET /v1/files/{id}/content`, `DELETE /v1/files/{id}` |
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 | Gemini | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens` |
-| Images | `POST /v1/images/generations` |
+| Images | `POST /v1/images/generations`, `POST /v1/images/edits` |
 | Speech | `POST /v1/audio/speech` |
 | Transcription | `POST /v1/audio/transcriptions` |
 | Music | Gemini `generateContent` with `responseModalities: ["AUDIO"]` |
@@ -629,6 +629,22 @@ Nano Banana 3 supports more:
 - 4K, 8K and SVG can take several minutes; set the client timeout to 300 seconds or more.
 
 Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, Chat `image_config.image_size`, the model name suffix `-512` and so on), is sent as 1K and the request log records one line.
+
+### Image Editing (Nano Banana)
+
+```bash
+curl http://127.0.0.1:2048/v1/images/edits \
+  -H "Authorization: Bearer 123" \
+  -F model=gemini-nano-banana-3 \
+  -F "image[]=@photo.png" \
+  -F "mask=@mask.png" \
+  -F "prompt=Replace the sky with a sunset"
+```
+
+- **Images**: in multipart requests, upload them as `image` or `image[]`, repeated as needed. Put the image to edit first; the others are references (Google recommends at most 14 images). In JSON, write `"images":[{"image_url":"data:image/png;base64,..."}]`; `image_url` can also be an https URL, and `{"file_id":"..."}` refers to a file uploaded through `/v1/files`. PNG, JPEG, WebP and HEIC are supported, and a GIF is reduced to its first frame.
+- **`mask`**: optional. As in the OpenAI API, it is a PNG whose fully transparent pixels mark the area to edit, with the same size as the first image. The service turns it into a black and white image and sends it with an instruction. A PNG without transparent pixels, such as a black and white mask, returns 400. **The mask is a strong hint, not a pixel-exact limit**: small changes outside it are possible. If the rest must stay identical, paste the original pixels back in the client. The mask is read locally, so https URLs are not accepted for it.
+- **Other fields**: `size`, `quality`, `background`, `output_format`, `output_compression` and `response_format` work as in image generation above. `n` must be 1 and `stream` is not supported. `markup` is ignored and the request log records one line.
+- **Nano Banana 3 output size**: with neither `size` nor `quality` (or with `auto`), no resolution is sent when all input images are within 1K (about the area of 1024×1024); Google says the output then keeps the original size (this describes the public API, and whether the AI Studio site does the same is unconfirmed). A larger image, or one whose size cannot be read (an https URL, a `file_id` or HEIC), produces a 2K image. Set `size` or `quality` for a larger result.
 
 ### Video Generation (Veo)
 

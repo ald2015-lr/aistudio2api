@@ -491,7 +491,7 @@ providers:
 | Files | `POST /v1/files`、`GET /v1/files/{id}`、`GET /v1/files/{id}/content`、`DELETE /v1/files/{id}` |
 | Anthropic | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
 | Gemini | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens` |
-| 图片 | `POST /v1/images/generations` |
+| 图片 | `POST /v1/images/generations`、`POST /v1/images/edits` |
 | 语音 | `POST /v1/audio/speech` |
 | 转录 | `POST /v1/audio/transcriptions` |
 | 音乐 | Gemini `generateContent` + `responseModalities: ["AUDIO"]` |
@@ -687,6 +687,22 @@ Nano Banana 3 另外支持：
 - 4K、8K 与 SVG 可能要几分钟，客户端超时建议 300 秒以上。
 
 Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Chat `image_config.image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。
+
+### 图片编辑 (Nano Banana)
+
+```bash
+curl http://127.0.0.1:2048/v1/images/edits \
+  -H "Authorization: Bearer 123" \
+  -F model=gemini-nano-banana-3 \
+  -F "image[]=@photo.png" \
+  -F "mask=@mask.png" \
+  -F "prompt=Replace the sky with a sunset"
+```
+
+- **图片**：multipart 用 `image` 或 `image[]` 上传，可以重复，要改的图放第一张，其余作参考（官方建议不超过 14 张）。JSON 写成 `"images":[{"image_url":"data:image/png;base64,..."}]`，`image_url` 也可以是 https 地址，或者用 `{"file_id":"..."}` 引用 `/v1/files` 上传的文件。支持 PNG、JPEG、WebP、HEIC，GIF 取第一帧。
+- **遮罩 `mask`**：可以不写。照 OpenAI 的写法，PNG 里完全透明的地方是要改的，大小与第一张图片相同；本服务把它换成黑白图、配上说明一起发给模型。没有透明部分的 PNG（例如黑白遮罩）返回 400。**遮罩是很强的提示，不保证精确到像素**：遮罩之外也可能有细小变化，要求一点不变时，请在客户端把遮罩外的部分换回原图。遮罩要在本机读取，所以不收 https 地址。
+- **其他字段**：`size`、`quality`、`background`、`output_format`、`output_compression`、`response_format` 与上面的图片生成相同，`n` 只能是 1，不支持 `stream`；`markup` 忽略，请求日志记一行。
+- **Nano Banana 3 的尺寸**：`size` 与 `quality` 都不写（或为 `auto`）时，输入图片都在 1K（约 1024×1024 的面积）以内就不指定分辨率，官方说明这时按原图的大小出图（说的是公开 API，AI Studio 网页是否一样没有证实）；有更大的图，或看不出大小的图（https 地址、`file_id`、HEIC）时按 2K 出图。要更大的结果就写明 `size` 或 `quality`。
 
 ### 视频生成 (Veo)
 

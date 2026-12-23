@@ -23,7 +23,7 @@ import (
 // 像素上限时这一张原样返回，写进该请求的请求日志（error 列；客户端照常收到 200，这一行请求日志与用量账本按失败记）、排查记录与运行日志
 // （事件已开始返回，不能再写请求说明，与媒体保存失败的先例相同，见 mediaOutput.link）
 
-// imageConvertConcurrency 为整个进程同时转换的图片张数上限（不是配置项）：一张 4K（4096×4096）图 PNG 转 JPEG 约占 70 MB、约 1 秒，
+// imageConvertConcurrency 为整个进程同时转换的图片张数上限（不是配置项，图片编辑的遮罩转换也占用，见 editMaskPNG）：一张 4K（4096×4096）图 PNG 转 JPEG 约占 70 MB、约 1 秒，
 // JPEG 转 PNG 约占 130 MB（解出的 YCbCr 再换成 RGBA，加上编码输出）、约 1.5 秒，两张同时最多约 260 MB（耗时为 4 核机器上的实测）
 const imageConvertConcurrency = 2
 

@@ -13,8 +13,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// OpenAI Images（/v1/images/generations）的图片设置在 NB3 范围（aistudio.ImageV3Model）的映射。其他模型照旧由 openAIImageConfig 处理，
-// background、output_compression 等字段忽略，发出的请求不变：
+// OpenAI Images（/v1/images/generations 与 /v1/images/edits）的图片设置在 NB3 范围（aistudio.ImageV3Model）的映射。其他模型照旧由
+// openAIImageConfig 处理，background、output_compression 等字段忽略，发出的请求不变：
 //
 //	size                宽高比与其他模型相同；分辨率按面积取最接近的一档，选到 1K 时也明确写 1K（NB3 不写尺寸时按目录默认的 2K 出图），目录列出
 //	                    8K 时可以选到 8K，更接近 512 时按 1K 并写一行说明（NB3 不支持 512，见 aistudio.ImageV3Size512Note）；auto 与省略不指定
@@ -32,6 +32,8 @@ type openAIImageFields struct {
 	background        json.RawMessage
 	outputFormat      string
 	outputCompression json.RawMessage
+	// smallInputs 只有图片编辑设：输入图片都在 1K 以内，没写 size 与 quality 时不指定分辨率（见 openai_image_edits.go）
+	smallInputs bool
 }
 
 const (
@@ -82,7 +84,11 @@ func applyOpenAIImageV3(request *aistudio.GenerateRequest, model aistudio.Model,
 	image.Background = background
 	svg := format.MIME == imageMIMESVG
 	if svg {
+		// 分层 SVG 的预览照旧按默认分辨率：官方说明这个任务省略尺寸时是 2K，不随输入图片的大小
 		image.Task = imageTaskSVG
+	} else if fields.smallInputs && image.ImageSize == "" {
+		// 所选账户的目录行不在 NB3 范围时不把 auto 字样发出去，见 prepareImageConfigForAccount
+		image.ImageSize, image.ChatSizeAuto = "auto", true
 	}
 	if image != (aistudio.ImageConfig{}) {
 		request.Config.ImageConfig = &image

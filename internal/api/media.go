@@ -43,41 +43,61 @@ type openAISpeechRequest struct {
 	Instructions   string  `json:"instructions"`
 }
 
+// handleOpenAIImages 处理 POST /v1/images/generations；图片编辑（/v1/images/edits）见 openai_image_edits.go，两处共用校验、图片设置的映射与响应
 func (s *server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	var request openAIImageRequest
 	if err := decodeJSON(r, &request); err != nil {
 		writeOpenAIInvalid(w, err)
 		return
 	}
-	if request.Model == "" || strings.TrimSpace(request.Prompt) == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "model and prompt are required")
+	if message := request.invalid(); message != "" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", message)
 		return
 	}
-	if request.N == 0 {
-		request.N = 1
-	}
-	if request.N != 1 {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "AI Studio image models generate one image per request")
-		return
-	}
-	generateRequest := aistudio.GenerateRequest{
-		ID:    newID("image"),
-		Model: request.Model,
-		Contents: []aistudio.Content{{
-			Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: request.Prompt}},
-		}},
-		Config: aistudio.GenerationConfig{
-			ResponseModalities: []aistudio.ResponseModality{aistudio.ResponseModalityImage},
-		},
-	}
-	convert, err := s.applyOpenAIImageOptions(r.Context(), &generateRequest, openAIImageFields{
-		size: request.Size, quality: request.Quality, background: request.Background,
-		outputFormat: request.OutputFormat, outputCompression: request.OutputCompression,
-	})
+	generateRequest := request.generateRequest([]aistudio.Part{{Text: request.Prompt}})
+	convert, err := s.applyOpenAIImageOptions(r.Context(), &generateRequest, request.imageFields())
 	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return
 	}
+	s.respondOpenAIImages(w, r, request, generateRequest, convert)
+}
+
+// invalid 检查 model、prompt 与 n，返回英文错误说明，没有错误时为空串
+func (request openAIImageRequest) invalid() string {
+	if request.Model == "" || strings.TrimSpace(request.Prompt) == "" {
+		return "model and prompt are required"
+	}
+	if request.N != 0 && request.N != 1 {
+		return "AI Studio image models generate one image per request"
+	}
+	return ""
+}
+
+// imageFields 返回请求里的图片设置
+func (request openAIImageRequest) imageFields() openAIImageFields {
+	return openAIImageFields{
+		size: request.Size, quality: request.Quality, background: request.Background,
+		outputFormat: request.OutputFormat, outputCompression: request.OutputCompression,
+	}
+}
+
+// generateRequest 返回以 parts 为唯一一条用户消息、只要图片的生成请求（还没写图片设置）
+func (request openAIImageRequest) generateRequest(parts []aistudio.Part) aistudio.GenerateRequest {
+	return aistudio.GenerateRequest{
+		ID:       newID("image"),
+		Model:    request.Model,
+		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: parts}},
+		Config: aistudio.GenerationConfig{
+			ResponseModalities: []aistudio.ResponseModality{aistudio.ResponseModalityImage},
+		},
+	}
+}
+
+// respondOpenAIImages 发送整理好的生成请求，把结果写成 OpenAI Images 的响应；convert 为要在本机转换的输出格式（没有时为 nil）
+func (s *server) respondOpenAIImages(
+	w http.ResponseWriter, r *http.Request, request openAIImageRequest, generateRequest aistudio.GenerateRequest, convert *outputImageFormat,
+) {
 	events, err := s.service.Generate(r.Context(), generateRequest)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
@@ -144,7 +164,7 @@ func (s *server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(request.OutputFormat) != "" && actualFormat != "" {
 		response["output_format"] = actualFormat
 	}
-	if usage := openAIImageUsage(result.usage); usage != nil {
+	if usage := openAIImageUsage(result.usage, generateRequest.Contents); usage != nil {
 		response["usage"] = usage
 	}
 	writeJSON(w, http.StatusOK, response)
@@ -159,9 +179,9 @@ func imageOutputFormat(mimeType string) string {
 	return strings.TrimPrefix(mediaType, "image/")
 }
 
-// openAIImageUsage 按 gpt-image 的写法返回用量：输入只有文字提示词（input_tokens_details 的 image_tokens 为 0），输出为图片
-// （含思考）的 token；上游没有给用量时返回 nil，响应不带 usage
-func openAIImageUsage(usage *aistudio.Usage) map[string]any {
+// openAIImageUsage 按 gpt-image 的写法返回用量：输出为图片（含思考）的 token；上游没有给用量时返回 nil，响应不带 usage。input_tokens_details：
+// 只有文字提示词时全部算文字；contents 带图片（图片编辑）时上游只给合计，文字按本地分词估算（不超过合计），其余算图片
+func openAIImageUsage(usage *aistudio.Usage, contents []aistudio.Content) map[string]any {
 	if usage == nil {
 		return nil
 	}
@@ -170,10 +190,30 @@ func openAIImageUsage(usage *aistudio.Usage) map[string]any {
 	if total <= 0 {
 		total = input + output
 	}
+	text := input
+	if words, media := textOnlyContents(contents); media {
+		text = min(aistudio.EstimatedInputTokens(aistudio.GenerateRequest{Contents: words}), input)
+	}
 	return map[string]any{
 		"input_tokens": input, "output_tokens": output, "total_tokens": total,
-		"input_tokens_details": map[string]int64{"text_tokens": input, "image_tokens": 0},
+		"input_tokens_details": map[string]int64{"text_tokens": text, "image_tokens": input - text},
 	}
+}
+
+// textOnlyContents 返回只留文字 part 的消息（不改传入的切片），media 为真表示去掉了别的 part
+func textOnlyContents(contents []aistudio.Content) (words []aistudio.Content, media bool) {
+	for _, content := range contents {
+		parts := make([]aistudio.Part, 0, len(content.Parts))
+		for _, part := range content.Parts {
+			if part.Text != "" {
+				parts = append(parts, part)
+			} else {
+				media = true
+			}
+		}
+		words = append(words, aistudio.Content{Role: content.Role, Parts: parts})
+	}
+	return words, media
 }
 
 // legacyImageSizes 为原先就接受的三种 size 与宽高比：照原样发送（只写宽高比、不写分辨率），与改动之前逐字节相同
@@ -191,6 +231,13 @@ var imageResolutionEdges = map[string]float64{"512": 512, "1K": 1024, "2K": 2048
 // 写一行说明，其余忽略。写错时返回英文参数错误
 func (s *server) applyOpenAIImageOptions(ctx context.Context, request *aistudio.GenerateRequest, fields openAIImageFields) (*outputImageFormat, error) {
 	model, ok := s.openAIImageModel(ctx, request.Model)
+	return applyOpenAIImageModelOptions(request, model, ok, fields)
+}
+
+// applyOpenAIImageModelOptions 同 applyOpenAIImageOptions，model、ok 为已经解析好的模型（见 openAIImageModel）
+func applyOpenAIImageModelOptions(
+	request *aistudio.GenerateRequest, model aistudio.Model, ok bool, fields openAIImageFields,
+) (*outputImageFormat, error) {
 	if ok && aistudio.ImageV3Model(model) {
 		return applyOpenAIImageV3(request, model, fields)
 	}

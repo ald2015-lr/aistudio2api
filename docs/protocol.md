@@ -659,7 +659,7 @@ OpenAI Chat 与 Gemini GenerateContent 共用一份本进程签发的函数调�
 
 图片模型的思考签名（`internal/api/image_signature.go`，只对 NB3 范围的图片模型）：公开 API 的官方说明里，回复中每张图片都带签名，图片之前有文字时思考之后的第一段文字也带签名，多轮改图时要原样带回；Google Cloud 一侧写明 Nano Banana 3 缺了返回 400，Gemini Developer API 一侧只说可能失败。AI Studio 网页协议缺签名时是否拒绝、甲账户签发的签名由乙账户带回时是否接受都没有证实（没有公开资料，也没有实测）。签名只有 Gemini 原生与 Interactions 能交给客户端，OpenAI Chat、Messages、Responses 的图片没有放签名的地方，中转把 Gemini 回复转成 Markdown 时也会丢掉，所以本服务另做登记与还原：
 
-- 登记：五个生成入口（流式与非流式）与 `/v1/images/generations`（先出图、再到聊天接口里接着改的客户端）在图片交给客户端之前，按作用域（同上：目录模型名、号池、API key 摘要）加图片内容的 SHA-256 登记它的签名，内容为客户端收到的字节（在本机转换过格式的登记转换之后的）。同一次回复里第一张图片之前的文字，签名记在这张图片的记录里，不单独按文字登记：作用域分不出对话，“这是图片”这类短句单按文字还原会套上别的对话的签名。上游没有给签名的图片也记下“没有签名”；没有图片的回复不登记。
+- 登记：五个生成入口（流式与非流式）与 `/v1/images/generations`、`/v1/images/edits`（先出图、再到聊天接口里接着改的客户端）在图片交给客户端之前，按作用域（同上：目录模型名、号池、API key 摘要）加图片内容的 SHA-256 登记它的签名，内容为客户端收到的字节（在本机转换过格式的登记转换之后的）。同一次回复里第一张图片之前的文字，签名记在这张图片的记录里，不单独按文字登记：作用域分不出对话，“这是图片”这类短句单按文字还原会套上别的对话的签名。上游没有给签名的图片也记下“没有签名”；没有图片的回复不登记。
 - 还原：整理分轮、解析模型名之后（五个生成入口共用的 `prepareGenerate`），给 assistant（model）消息里没有签名或只有占位值的图片补回；它前面的文字与登记时相同（不计首尾空白；客户端拆成几段带回时连起来比较）而没有签名的同样补回。客户端带回的真实签名不动。Gemini 原生与 OpenAI Chat 入口把历史里的 SVG 改成源码文字，签名补在这段文字上，与客户端自己带回签名时相同。`countTokens` 不还原。
 - 还原不到时图片照原样发送，请求日志写一行 WARN（见 [logging.md](logging.md)）。不写 `skip_thought_signature_validator`：官方只给函数调用写了这个用法。也不改成用户消息里的参考图。
 - 存储：只在本进程的内存里，与函数调用的签名分开，签名合计最多 256 MiB、最多 2048 张图片，超过时从最久没用的淘汰，24 小时没有用到的删除；单条超过 256 MiB 的不登记。官方说明 2K PNG 的签名可以超过 2000 万字符，所以按字节限制。
@@ -1555,7 +1555,7 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | OpenAI Chat | `GET /v1/models`、`GET /v1/models/{model}`、`POST /v1/chat/completions` |
 | OpenAI Responses | `POST /v1/responses` |
 | Gemini Interactions | `POST /v1beta/interactions`、`POST /v1/interactions` |
-| OpenAI 媒体 | `POST /v1/images/generations`、`POST /v1/audio/speech`、`POST /v1/videos`、`GET /v1/videos/{id}`、`GET /v1/videos/{id}/content` |
+| OpenAI 媒体 | `POST /v1/images/generations`、`POST /v1/images/edits`、`POST /v1/audio/speech`、`POST /v1/videos`、`GET /v1/videos/{id}`、`GET /v1/videos/{id}/content` |
 | Anthropic | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
 | Gemini | `GET /v1beta/models`、`GET /v1beta/models/{model}`、`POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens`、`:predictLongRunning`、`GET /v1beta/operations/{id}` |
 
@@ -2074,6 +2074,7 @@ Gemini `GET /v1beta/models` 返回 `{"models":[...]}`，单模型路由直接返
 | `/v1/messages` | `model`、非空 `messages`、`max_tokens`（`0` 只做预热、不调用上游） | Anthropic message 或 message 事件 |
 | `:generateContent` / `:streamGenerateContent` | 非空 `contents` | Gemini candidates、usage 与 grounding metadata |
 | `/v1/images/generations` | `model`、`prompt`、固定 `n=1` | 默认同时带 `b64_json` 与 data URL，`response_format` 明确要求时只给一种 |
+| `/v1/images/edits` | multipart 或 JSON：`model`、`prompt`、至少一张图片，固定 `n=1` | 同上 |
 | `/v1/audio/speech` | `model`、`input` | WAV、PCM 或 MP3 body |
 | `/v1/audio/transcriptions` | multipart `file`；`model` 默认 `gemini-3.5-transcribe` | 文本或转录 JSON |
 | `/v1/videos` | `model`、`prompt` | 长任务对象，随后轮询并下载内容 |
@@ -2272,7 +2273,7 @@ Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录�
 
 NB3 不支持 512 分辨率：官方分辨率一节点名 NB3 不支持，没有写收到时怎么报错；说的是公开 API，AI Studio 网页协议是否同样不收没有证实。所选账户的目录行属于 NB3 范围时，各入口（Gemini、Chat、模型名后缀 `-512`、Interactions）写的 `512`（去掉首尾空白，含 `IMAGE_SIZE_FIVE_TWELVE`）改按最小的 `1K` 发送，Playground 与 Build 相同，不管目录的分辨率列表有没有 512，请求日志写一行说明；目录行不在范围的账户与旧图片模型照旧原样发送。
 
-OpenAI Images（`/v1/images/generations`）的 `size`、`quality`、`background`、`output_format`、`output_compression` 对 NB3 的映射见 [NB3 的图片请求](#nb3-的图片请求)。
+OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）的 `size`、`quality`、`background`、`output_format`、`output_compression` 对 NB3 的映射见 [NB3 的图片请求](#nb3-的图片请求)。
 
 本机输出格式转换（只对 NB3 范围，原项目 v0.4.1；只用 Go 标准库，不引入第三方库）：客户端明确要求 PNG 或 JPEG、模型给的是另一种时，本服务在返回前把图片转成要求的格式；输出格式不发给上游。
 
@@ -2283,7 +2284,7 @@ OpenAI Images（`/v1/images/generations`）的 `size`、`quality`、`background`
 | 校验 | 只对合并目录判为 NB3 范围的模型（模型名解析与背景、任务相同）：写错或类型不对时 400，`generationConfig.imageConfig.outputMimeType must be image/png, image/jpeg or image/webp`（`imageOutputOptions.mimeType` 同样写法）、`generationConfig.responseFormat.image.mimeType must be IMAGE_PNG or IMAGE_JPEG`、`generationConfig.imageConfig.outputCompressionQuality must be between 0 and 100`（`imageOutputOptions.compressionQuality` 同样写法）、`imageOutputOptions` 写了值但不是对象时 `generationConfig.imageConfig.imageOutputOptions must be an object`；Chat 见上表。背景与任务写错时先报它们。文案不带客户端写的值。其他模型（旧图片模型、文本模型、合并目录里查不到）不解析、不报错、不转换，按模型原样返回，请求日志写一行说明；Chat 发给不是图片模型时整个 `image_config` 丢掉（见上表） |
 | 不转换 | 要求 `webp`（不引入 webp 编码库）、透明背景（`background` 为 `transparent`）又要 JPEG（JPEG 没有透明通道）、尺寸为 `8K`（含 `IMAGE_SIZE_EIGHT_K`）时不转换，按模型原样返回，请求日志写一行说明 |
 | 转换 | 只转带内容的图片（`image/*`，`image/svg+xml` 不转：分层 SVG 的 SVG 原样、PNG 预览照常转换）；已是目标格式且目标为 PNG 或没给压缩质量时原样；只给压缩质量、没给格式时只把 JPEG 按它重新压缩。转 JPEG 时有不是完全不透明的像素先画到白底。不缩放、不裁切，尺寸不变。Gemini 的 `inlineData.mimeType`、Chat 的 data URI 类型随之是目标格式 |
-| 上限 | 宽×高超过 2000 万像素的不转换；整个服务同时最多转换 2 张，其余等名额（客户端已断开时不再转换、不再等，原样放行）。一张 4K（4096×4096）图 PNG 转 JPEG 约占 70 MB、约 1 秒，JPEG 转 PNG 约占 130 MB、约 1.5 秒（PNG 用标准库编码器的最快压缩级别，文件比默认级别约大 40%），两张同时最多约 260 MB |
+| 上限 | 宽×高超过 2000 万像素的不转换；整个服务同时最多转换 2 张，其余等名额（客户端已断开时不再转换、不再等，原样放行）；`/v1/images/edits` 的遮罩换成黑白图也占用这两个名额，两张都在转换时，带遮罩的编辑请求在选号之前等。一张 4K（4096×4096）图 PNG 转 JPEG 约占 70 MB、约 1 秒，JPEG 转 PNG 约占 130 MB、约 1.5 秒（PNG 用标准库编码器的最快压缩级别，文件比默认级别约大 40%），两张同时最多约 260 MB |
 | 失败 | 解码或编码失败（例如模型给了 webp）、超过像素上限时这一张按模型原样返回，客户端照常收到 200；请求日志的错误列写 `图片转码失败，本次按模型原样返回: <原因>` 或 `图片超过本机转换像素上限，本次按模型原样返回`（已有错误时不覆盖），所以这一行请求日志按“请求失败”记，用量账本同样记为失败（与媒体保存失败相同），排查记录与运行日志（WARN，带请求 ID）写同一句 |
 | 流式 | 转换在交付这张图片之前完成，这张图会晚一点到，其他事件顺序不变；要求了格式的流式请求在首个事件到达前提交响应头时照样写一块心跳（与隐藏思维链时相同）。不写输出格式的请求不经过转换，响应与原先逐字节相同 |
 
@@ -2917,6 +2918,40 @@ File object：
 例如 NB3 收到 `{"size":"1024x1024","background":"transparent","output_format":"png"}` 时 field 27 为 `["1:1","1K",2]`，`{"output_format":"svg"}` 为 `[null,"2K",null,2]`。客户端写了 `output_format` 时响应顶层的 `output_format` 为第一张图片的实际格式。
 
 分层 SVG 的响应：官方说明先给自带图层的 SVG、再给 PNG 预览，SVG 有时没有。`data` 里 SVG 总排在最前，其余图片按模型给的顺序在后，`output_format` 为 `svg`；没有 SVG 时只有预览，`output_format` 为 `png`，运行日志与排查记录写一行。官方说明分辨率为 4K、8K 时只放大 PNG 预览，SVG 里的图层最高 2K。官方建议 4K、8K 与分层 SVG 的客户端超时不短于 300 秒。以上官方说明都出自公开 API，AI Studio 网页协议是否一样没有证实。
+
+#### 图片编辑
+
+`POST /v1/images/edits` 收 `multipart/form-data` 与 JSON 两种请求体（`Content-Type` 不是 `multipart/form-data` 的一律按 JSON 读）。请求体上限、密钥校验、请求日志（协议归为 `images`）、`size` 等字段的映射、响应与报错都与 `/v1/images/generations` 共用，旧图片模型与 NB3 都可以用。下表只列与生成不同的：
+
+| 字段 | 取值与处理 |
+| --- | --- |
+| 图片 | 必需，按出现的顺序排列，第一张是要改的图。multipart：`image`、`image[]`、`image[0]` 等（也认 `images`），可以重复；没有文件名的 part 可以是地址、data URL 或文件 ID。JSON：`images`（也认 `image`），数组或单个，每项为 `{"image_url":"<地址或 data URL>"}`（`image_url` 也可以是 `{"url"}`）、`{"file_id"}`、`{"url"}` 或字符串。格式按文件头认，标错的 MIME 改正后发送：PNG、JPEG、WebP、HEIC、HEIF、BMP、TIFF，GIF 取首帧转成 PNG；其他内容（含 SVG）返回 400。https 地址交给上游读取，文件 ID 为 `/v1/files` 上传的文件 |
+| `mask` | 可选，一个，写法与图片相同，但不收 https 地址（遮罩要在本机转换，本服务不替客户端下载），文件 ID 由本服务下载。见下文 |
+| `n` | 只能为 `1`（multipart 里为文字），其他返回 400 |
+| `markup` | 忽略，写一行说明 |
+| `stream`、`input_fidelity`、`moderation`、`svg`、`previous_request_id` 等 | 接受并忽略；响应总是一次返回的 JSON |
+| `usage` | `input_tokens_details` 按本地分词估算文字（含本服务加的说明），其余算图片：上游只给输入合计，没有按模态的明细 |
+
+发给模型的是一条用户消息，依次为图片、遮罩、提示词。
+
+遮罩：OpenAI 用完全透明的像素（alpha 为 0）标出要改的地方；Google 官方的硬遮罩是同样大小的黑白 PNG，白色（大于 127）为要改的地方，并且说明不支持只有透明度的遮罩。所以本服务先把遮罩换成同样大小的 8 位灰度 PNG，完全透明的像素为白，半透明与不透明的为黑，再配上英文说明：
+
+- NB3：复用[参考图角色](#gemini-generatecontent)的两句，第一张图片后为 `The previous image is the base image to edit.`，遮罩后为 `The previous image is an edit mask for the base image: white pixels mark the area to edit …`；
+- 其他图片模型：遮罩后为原项目图片编辑接口的同一句（写作 `for the first image`）。
+
+AI Studio 网页协议有没有硬遮罩字段没有证实，本服务不发，Build 通道也一样，所以遮罩只是很强的提示，**不保证遮罩之外逐像素不变**（官方对硬遮罩也写明不保证，OpenAI 同样说明遮罩只起引导作用）。遮罩没有完全透明的像素（没有透明通道的 PNG、JPEG、黑白遮罩）或解不开时返回 400 `mask must be a PNG image whose fully transparent pixels mark the area to edit`：各家黑白遮罩的约定有正有反，不去猜。宽高比与第一张图片不同（取对数相差超过 0.02）时返回 400 `mask must have the same dimensions as the first image`；同比例而大小不同的照样发送；第一张图片读不出大小时不核对。第一张图片按 EXIF 方向（5 到 8，读 JPEG、WebP 与 PNG 里的）要转 90° 显示时，例如手机竖拍的照片，存储的宽高与看到的横竖相反：遮罩照看到的方向画（官方说明的要求）或照存储的方向画都收。其他图片横竖对调的遮罩同样返回 400。遮罩的转换与图片格式转换共用两个名额（见[图片设置](#图片设置nb3)的“上限”），超过 2000 万像素，或按文件 ID 下载的超过 64 MB 时返回 400。文件 ID 不存在返回 404 `file_not_found`。
+
+没写尺寸（`size` 与 `quality` 都没写或为 `auto`）时，NB3 按输入图片的大小决定：
+
+| 输入图片 | 发送 |
+| --- | --- |
+| 都在 1K 以内（宽×高不超过 1024×1024 的 1.13 倍，包括上一代图片模型输出的 1K 图，其中最大的是 1:8 与 8:1 的 384×3072、3072×384） | 不发分辨率（`imageSize` 按 `auto`，编码时省略），由模型按原图的大小出图 |
+| 有更大的，或有读不出大小的（https 地址、文件 ID、HEIC、HEIF、BMP、TIFF） | 与生成相同，按所选账户的目录发 `2K` |
+| `output_format` 为 `svg` | 与生成相同，按目录发 `2K`（官方说明分层任务省略尺寸时就是 2K） |
+
+官方说明编辑图片时省略尺寸按输入的大小、最高 1K 出图：小图固定发 2K 会被放大，大图不发会缩到 1K。这条说的是公开 API 上没有遮罩的编辑，网页协议省略尺寸时是否一样没有证实。宽高比只在写了 `size` 时发送，不写时由模型沿用原图的。所选账户的目录行不在 NB3 范围时按没写尺寸处理，写一行说明。其他图片模型没写尺寸时照旧不发。
+
+经中转时：new-api 的 OpenAI 渠道按 multipart 或 JSON 原样转发这个接口；one-api 自己没有实现（返回“未实现”，请求到不了本服务），要直连本服务。
 
 `POST /v1/audio/speech`：
 

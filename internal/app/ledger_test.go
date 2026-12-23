@@ -34,6 +34,7 @@ func TestRequestProtocol(t *testing.T) {
 		"/trace/v1beta/interactions":                          "interactions",
 		"/trace/v1/interactions":                              "interactions",
 		"/v1/images/generations":                              "images",
+		"/v1/images/edits":                                    "images",
 		"/v1/audio/speech":                                    "audio",
 		"/v1/videos":                                          "videos",
 		"/v1/files":                                           "files",
@@ -224,6 +225,7 @@ func TestUltraLedgerRows(t *testing.T) {
 		"/ultra/v1beta/models/gemini-x:countTokens":           "count_tokens",
 		"/ultra/v1beta/interactions":                          "interactions",
 		"/ultra/v1/images/generations":                        "images",
+		"/ultra/v1/images/edits":                              "images",
 		"/ultra/v1/files":                                     "files",
 	} {
 		if got := requestProtocol(path); got != want {
