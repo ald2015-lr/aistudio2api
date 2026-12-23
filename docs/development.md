@@ -166,7 +166,7 @@ Camoufox 由 Go 通过 WebDriver BiDi 直接管理。启动数据面时，服务
 | `PROXY_POOL_FIXED_AUTO_REPLACE` | 固定分配下坏 IP 自动换的上限（`config.Config.ProxyPoolFixedAutoReplace`，顶层字段、不放进 `config.ProxyPool`：只改它不应让 IP 池版本 +1、全量重推，零值也分不清“没写”与 0；`strconv.Atoi`，0 到 5000，写错时启动即报错、在 `fatalConfigKeys` 里，`Validate` 同样校验）：30 分钟内最多自动换几个坏 IP（动态固定会话下为坏会话），0 为不自动换。`config.Config{}` 字面量为 0，`Default()` 为 10；IP 池内部没设置过时为 0。可热更新（`setFixedAutoReplace`，`liveFieldsEqual` 比较、`requiresRebuild` 不含），见[IP 池](#ip-池)的“坏 IP 自动换” | `10` |
 | `INIT_TIMEOUT` | 单账户初始化超时 | `2m` |
 | `REQUEST_TIMEOUT` | 生成请求在首个上游事件之前的总期限（排队、冷启动、WAA proof、文件复制与附件上传、等首字与首事件前的换号都计入，到时 504）；开始输出后改为空闲上限（上游连续这么久既没有事件也没有网络字节才以 504 结束）；整条生成请求最长 `max(1h, REQUEST_TIMEOUT)`。三段都在请求开始时取值，可热更新、只影响新请求，见下文[长生成与中转重试](#长生成与中转重试)。计数、视频、转写等其他请求整段受它限制 | `5m` |
-| `FIRST_EVENT_TIMEOUT` | 每次尝试从向上游发送起（WAA proof 之后）等待首个上游事件的上限（同账号重新生成与续写回退的重发每次重新起算，见 [protocol.md](protocol.md)）：超时只取消这一次尝试的上下文、读完其事件流后释放租约，按可重试的上游超时换号（不额外冷却账号），不能再换号时返回 504；`0` 关闭，开启时必须小于 `REQUEST_TIMEOUT`，可热更新 | `0` |
+| `FIRST_EVENT_TIMEOUT` | 每次尝试从向上游发送起（WAA proof 之后）等待首个上游事件的上限（同账号重新生成与续写回退的重发每次重新起算，见 [protocol.md](protocol.md)）：超时只取消这一次尝试的上下文、读完其事件流后释放租约，按可重试的上游超时换号（不额外冷却账号），不能再换号时返回 504；`0` 关闭，开启时必须小于 `REQUEST_TIMEOUT`，可热更新。出图慢的 NB3 大图会因此重复生成，见 [protocol.md](protocol.md#图片格式分辨率与超时nb3) | `0` |
 | `WARM_WORKER_LIMIT` | 普通分区（不属于 Ultra 号池的账户）的常驻预热账户数，可热更新 | `5` |
 | `MAX_ACTIVE_WORKERS` | 普通分区的活动 Worker 容量上限，必须不小于热池目标，可热更新；浏览器总数最多为普通、Ultra、Pro 三个分区上限之和，开启 `EXTRA_POOL` 时再加补充池的上限 | `10` |
 | `ULTRA_EXCLUSIVE` | `true` 时 Ultra 号池的账户只服务 `/ultra` 前缀的请求，普通路径只用其余账户；`false` 时普通路径也可以用 Ultra 号池的账户，`/ultra` 仍只用 Ultra 号池的账户；保存后立即生效，手动改 `.env` 后停止再启动生成服务时按重新读取的值生效（进程环境变量优先） | `true` |

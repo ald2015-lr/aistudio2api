@@ -2302,10 +2302,40 @@ OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）与 Responses �
 | 优先级 | Gemini 按 `outputMimeType`、`outputCompressionQuality`、`imageOutputOptions`、各项 `responseFormat.image.mimeType`（数组按出现顺序）的顺序，后写的优先（`MIME_TYPE_UNSPECIFIED` 不覆盖前面的）。Chat 写在几处时按 `image_config`、`imageConfig`、`extra_body` 的顺序，格式与压缩质量分别取（见上文“Chat 的三种写法”） |
 | 校验 | 只对合并目录判为 NB3 范围的模型（模型名解析与背景、任务相同）：写错或类型不对时 400，`generationConfig.imageConfig.outputMimeType must be image/png, image/jpeg or image/webp`（`imageOutputOptions.mimeType` 同样写法）、`generationConfig.responseFormat.image.mimeType must be IMAGE_PNG or IMAGE_JPEG`、`generationConfig.imageConfig.outputCompressionQuality must be between 0 and 100`（`imageOutputOptions.compressionQuality` 同样写法）、`imageOutputOptions` 写了值但不是对象时 `generationConfig.imageConfig.imageOutputOptions must be an object`；Interactions 为 `response_format.mime_type must be image/png or image/jpeg`；Chat 见上表。背景与任务写错时先报它们。文案不带客户端写的值。其他模型（旧图片模型、文本模型、合并目录里查不到）不解析、不报错、不转换，按模型原样返回，请求日志写一行说明；Chat 发给不是图片模型时图片设置整个丢掉（见上表），Interactions 的 `mime_type` 发给 NB3 以外的模型时照旧返回 400 |
 | 不转换 | 要求 `webp`（不引入 webp 编码库）、透明背景（`background` 为 `transparent`）又要 JPEG（JPEG 没有透明通道）、尺寸为 `8K`（含 `IMAGE_SIZE_EIGHT_K`）时不转换，按模型原样返回，请求日志写一行说明 |
-| 转换 | 只转带内容的图片（`image/*`，`image/svg+xml` 不转：分层 SVG 的 SVG 原样、PNG 预览照常转换）；已是目标格式且目标为 PNG 或没给压缩质量时原样；只给压缩质量、没给格式时只把 JPEG 按它重新压缩。转 JPEG 时有不是完全不透明的像素先画到白底。不缩放、不裁切，尺寸不变。Gemini 的 `inlineData.mimeType`、Chat 的 data URI 类型随之是目标格式 |
+| 转换 | 只转带内容的图片（`image/*`，`image/svg+xml` 不转：分层 SVG 的 SVG 原样、PNG 预览照常转换）；已是目标格式且目标为 PNG 或没给压缩质量时原样；只给压缩质量、没给格式时只把 JPEG 按它重新压缩。转 JPEG 时有不是完全不透明的像素先画到白底。不缩放、不裁切，尺寸不变；图片文件里的元数据（C2PA、EXIF、XMP、色彩配置）不保留，见[图片格式、分辨率与超时](#图片格式分辨率与超时nb3)。Gemini 的 `inlineData.mimeType`、Chat 的 data URI 类型随之是目标格式 |
 | 上限 | 宽×高超过 2000 万像素的不转换；整个服务同时最多转换 2 张，其余等名额（客户端已断开时不再转换、不再等，原样放行）；`/v1/images/edits` 的遮罩换成黑白图也占用这两个名额，两张都在转换时，带遮罩的编辑请求在选号之前等。一张 4K（4096×4096）图 PNG 转 JPEG 约占 70 MB、约 1 秒，JPEG 转 PNG 约占 130 MB、约 1.5 秒（PNG 用标准库编码器的最快压缩级别，文件比默认级别约大 40%），两张同时最多约 260 MB |
 | 失败 | 解码或编码失败（例如模型给了 webp）、超过像素上限时这一张按模型原样返回，客户端照常收到 200；请求日志的错误列写 `图片转码失败，本次按模型原样返回: <原因>` 或 `图片超过本机转换像素上限，本次按模型原样返回`（已有错误时不覆盖），所以这一行请求日志按“请求失败”记，用量账本同样记为失败（与媒体保存失败相同），排查记录与运行日志（WARN，带请求 ID）写同一句 |
 | 流式 | 转换在交付这张图片之前完成，这张图会晚一点到，其他事件顺序不变；要求了格式的流式请求在首个事件到达前提交响应头时照样写一块心跳（与隐藏思维链时相同）。不写输出格式的请求不经过转换，响应与原先逐字节相同 |
+
+### 图片格式、分辨率与超时（NB3）
+
+官方对 NB3 输出格式、默认分辨率与耗时的说法都出自公开 API 的两套文档：Gemini API（[图片生成](https://aistudio.google.com/docs/image-generation?generate-content=true)、[模型页](https://aistudio.google.com/docs/models/gemini-nano-banana-3)）与 Google Cloud（[运行限制](https://docs.cloud.google.com/gemini/platform/models/capabilities/gemini-image-generation-limitations)、[模型页](https://docs.cloud.google.com/gemini/platform/models/gemini/nano-banana-3)、[内容凭证](https://docs.cloud.google.com/gemini/platform/models/safety/content-credentials)、[分层 SVG](https://docs.cloud.google.com/gemini/platform/models/capabilities/svg-layering)），原文于 2026-12-23 核对。**没有一页说明 AI Studio 网页协议是否一样**，下表第一列因此都要按“公开 API 这样说”来读；最后一列是本服务的做法。
+
+| 官方说法 | 出处与原文 | 本服务 |
+| --- | --- | --- |
+| 不透明的图为 JPEG，透明的图为 PNG | Gemini API：“the API returns `image/png` when `background` is `"TRANSPARENT"` (or when `"AUTO"` produces a transparent image) and `image/jpeg` for opaque outputs” | 没要求输出格式时原样返回，类型按上游给的写。文档与示例不要假定是 PNG |
+| 不透明的图也可以要无损 PNG | Gemini API：“When you need lossless PNG output for opaque images, set `response_format.mime_type` to `"image/png"` on the Interactions API” | 做不到：网页协议有没有这一项没有证实，不发给上游。`mime_type`、`output_format` 等要求的 PNG 由本机转换，源头仍是 JPEG |
+| 图片带 C2PA 内容凭证 | Google Cloud 的内容凭证页把 `gemini-nano-banana-3` 列为支持：“All images or videos created or modified using the listed models are automatically digitally signed by Google LLC”；“Any modification to a C2PA-compliant media file using a non-C2PA tool is considered tampering” | 原样返回时不动；本机转换后没有了，见下文 |
+| 图片带 SynthID 水印 | Gemini API：“All generated images include a SynthID watermark” | 在像素里，本服务不处理；本机转换（JPEG 会再压缩一次）之后还能不能识别没有测过 |
+| 不写分辨率时为 1K，放大与分层 SVG 为 2K | Gemini API 模型页：“`1K` (default), `2K`, `4K`, and `8K` output resolutions”；放大：“When you omit `imageSize`, the API defaults to `"2K"`”。Google Cloud：分层 SVG “Defaults to 2K”；其他任务 “Omitting `imageConfig.imageSize` defaults to a 1K ceiling (preserving the input resolution up to 1K on unmasked edits …)” | 按所选账户目录行的 field 91 发送，NB3 为 2K（网页的默认，见 [ListModels](#listmodels)），是有意选择。写 `1K` 得到 1K；`auto` 不发尺寸，由上游决定；`/v1/images/edits` 的小图自动不发尺寸，见[图片编辑](#图片编辑) |
+| 每张图的输出 token | Gemini API：1K 1120、2K 1680、4K 3780、8K 11340，各宽高比相同 | 用量照上游给的写，不按这张表推算 |
+| 不写宽高比 | 两套不一致。Gemini API：“defaults to matching the output image size to that of your input image, or otherwise generates 1:1 squares”；Google Cloud：“the model selects an aspect ratio from the prompt (falling back to `16:9` if unspecified)” | 没写就不发，由上游决定 |
+| 客户端超时不短于 300 秒 | Gemini API 对 4K、8K 输出与放大、分层 SVG、拆图层都写了 “Configure a client timeout of 300 seconds or higher”；Google Cloud：“with at least a 300-second timeout for 4K and 8K images”，分层 SVG 同样 | 不替客户端设超时；本服务自己的两个期限见下文 |
+| 8K 很大 | Google Cloud：“Full 8K RGBA PNG outputs can reach 80 MB to 155 MB and take several minutes, so unary `generateContent` calls can encounter HTTP 503 timeouts” | 不限制大小、不转换 8K 图；整张图以 Base64 放在响应里，再大三分之一 |
+| 4K、8K 用流式，分层 SVG 用非流式 | Google Cloud：4K、8K “Use direct Cloud Storage output or `streamGenerateContent`”，分层 SVG “use unary `generateContent`” | 对本服务不适用：客户端用不用流式，发往上游的请求都一样。客户端用流式的好处是等待时有心跳 |
+| 放大小图到 4K 不一定得到 4K | Gemini API：“`512x512` outputs `2048x2048`” | 照发，不补放大 |
+| 参考图张数 | Google Cloud：“14 recommended (hard limit of 14 for direct upsampling and in the console)” | 不限制，多了照发 |
+| 图片搜索不能搜人 | Gemini API：“Grounding with Google Search for images can't be used to search for people” | 照发 |
+| 在提示词里要求拆成几张图层时不要设透明背景 | Gemini API：“Setting `"background": "TRANSPARENT"` forces transparency on every returned image, including the base background layer” | 照发；这不是 `svg_layering` 任务 |
+
+本机转换与元数据：转换是解码后重新编码（`image_convert.go` 的 `transcodeImage`），只留下画面，图片文件里的 C2PA、EXIF、XMP、ICC 色彩配置都不带过去。按压缩质量重新压缩 JPEG（`output_compression` 等）也是重新编码。没写输出格式、模型给的已经是要求的格式又没写压缩质量，以及“不转换”与“失败”两种情形（见[图片设置](#图片设置nb3)的“本机输出格式转换”）时一个字节都不改，元数据都在（`TestConvertImageEventsMetadata`）。Interactions 与 Responses 的续接状态保存转换前的图，下一轮发回上游的仍是模型原来的文件。
+
+本服务的两个期限对大图的影响（`TestNB3FirstEventTimeoutRepeatsImage`）：
+
+- 上游在图片完成之前给不给事件（例如思考）没有真实帧可以确认，按可能不给来设。客户端不要思考正文（Gemini `includeThoughts:false`、Anthropic `thinking.type=disabled`）时，思考被丢掉、不算首个事件。
+- `REQUEST_TIMEOUT`（默认 `5m`）是首个事件之前的总期限，含排队、冷启动、附件上传、出图与换号，到期返回 504，请求日志的错误为 `本服务首事件前期限 <期限> 到期…`。`n` 大于 1 时每次生成各算各的。
+- `FIRST_EVENT_TIMEOUT`（默认 `0`，关闭）从每次向上游发送起算，到期只放弃这一次、换号把同样的请求体再发一次，请求日志每次写一行 `上游首事件超时`。它比出图时间短时，每次都在图片完成之前放弃：同一张图重复生成，直到没有账号可换或 `REQUEST_TIMEOUT` 到期，返回 504。被放弃的那次上游多半已经开始生成，会不会退回额度没有证实。
+- 中转另有自己的期限与上限，例如 new-api（按源码核对，2026-12）：流式读上游时两次数据之间最长等 `STREAMING_TIMEOUT`（默认 300 秒，本服务的心跳会让它重新计时），单行上限 `STREAM_SCANNER_MAX_BUFFER_MB`（默认 128 MB；旧版 v0.9.0 为 10 MB，4K、8K 图容易超过，见 [Chat 的 images 字段](#chat-的-images-字段)）。
 
 ### 图片模型名后缀（NB3）
 
@@ -3085,7 +3115,7 @@ File object：
 
 例如 NB3 收到 `{"size":"1024x1024","background":"transparent","output_format":"png"}` 时 field 27 为 `["1:1","1K",2]`，`{"output_format":"svg"}` 为 `[null,"2K",null,2]`。客户端写了 `output_format` 时响应顶层的 `output_format` 为第一张图片的实际格式。
 
-分层 SVG 的响应：官方说明先给自带图层的 SVG、再给 PNG 预览，SVG 有时没有。`data` 里 SVG 总排在最前，其余图片按模型给的顺序在后，`output_format` 为 `svg`；没有 SVG 时只有预览，`output_format` 为 `png`，运行日志与排查记录写一行。官方说明分辨率为 4K、8K 时只放大 PNG 预览，SVG 里的图层最高 2K。官方建议 4K、8K 与分层 SVG 的客户端超时不短于 300 秒。以上官方说明都出自公开 API，AI Studio 网页协议是否一样没有证实。
+分层 SVG 的响应：官方说明先给自带图层的 SVG、再给 PNG 预览，SVG 有时没有。`data` 里 SVG 总排在最前，其余图片按模型给的顺序在后，`output_format` 为 `svg`；没有 SVG 时只有预览，`output_format` 为 `png`，运行日志与排查记录写一行。官方说明分辨率为 4K、8K 时只放大 PNG 预览，SVG 里的图层最高 2K。官方建议 4K、8K 与分层 SVG 的客户端超时不短于 300 秒，见[图片格式、分辨率与超时](#图片格式分辨率与超时nb3)。以上官方说明都出自公开 API，AI Studio 网页协议是否一样没有证实。
 
 #### 图片编辑
 
