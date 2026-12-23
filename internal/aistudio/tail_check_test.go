@@ -1216,10 +1216,10 @@ func TestTailCheckTildeDivider(t *testing.T) {
 func TestTailCheckExcluded(t *testing.T) {
 	stop := longFinishFrame(1, "", 10, 5, 15)
 	open := "示例：\n```go\nx := 1"
-	// official 把总上限设到 32768 以上：能力码 91 的模型建官网续写计划
+	// official 把总上限设到 32768 以上：能力码 91、单轮上限 32768 的模型建官网续写计划，结构化输出不论单轮上限都建
 	official := func(request *GenerateRequest) { request.LongOutputDefaultTokens = 65536 }
 	argonTools := func() (Model, GenerationDefaults) {
-		model, defaults := longArgonModel()
+		model, defaults := continuedModel(32768, true)
 		model.Capabilities["function_declarations"] = true
 		return model, defaults
 	}

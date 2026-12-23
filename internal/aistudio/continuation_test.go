@@ -474,7 +474,7 @@ func TestOfficialContinuationRounds(t *testing.T) {
 // 中途断流后切模拟（第 6 步）：救援轮的输出上限仍受“总上限 − 已计入的输出”约束（不超过目录单轮上限）；剩余输出额度不足 256 时不发救援轮，体面结束
 // （recovery 带 official_break）；结构化输出时不改用模拟续写，保留已写内容按 max_tokens 结束
 func TestOfficialContinuationStops(t *testing.T) {
-	model, defaults := longArgonModel()
+	model, defaults := continuedModel(32768, true)
 	upstream := &longUpstream{streams: []string{
 		longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
 		longStream(longTextFrame("后", false), longFinishFrame(2, "tok-2", 10, 7232, 7242)),
@@ -899,8 +899,8 @@ func TestNewLongOutputPlan(t *testing.T) {
 	_, argon := longArgonModel()
 	_, plain := longPlainModel("plain-test")
 	single := func(limit int64) GenerationDefaults { return GenerationDefaults{MaxOutputTokens: limit} }
-	short := argon
-	short.ContinuedOutputTokens = 40000
+	short, segmented := argon, argon
+	short.ContinuedOutputTokens, segmented.MaxOutputTokens = 40000, 32768
 	for _, test := range []struct {
 		name     string
 		total    int64
@@ -910,9 +910,10 @@ func TestNewLongOutputPlan(t *testing.T) {
 		want, first    int64
 		extend, refill bool
 	}{
-		{name: "能力码 91 默认", total: 65536, defaults: argon, official: true, want: 65536, first: 32768, extend: true},
+		{name: "能力码 91、单轮 32768 默认", total: 65536, defaults: segmented, official: true, want: 65536, first: 32768, extend: true},
+		{name: "能力码 91、单轮 65536 默认", total: 65536, defaults: argon, want: 65536, first: 65536, refill: true},
 		{name: "能力码 91 设得更大", total: 262144, defaults: argon, official: true, want: 262144, first: 32768, extend: true},
-		{name: "能力码 91 不超过官网续写总量", total: 1048576, defaults: short, official: true, want: 65536, first: 32768, extend: true},
+		{name: "能力码 91 不超过官网续写总量", total: 1048576, defaults: short, want: 65536, first: 65536, refill: true},
 		{name: "能力码 91 一段就够", total: 32768, defaults: argon, want: 32768, first: 32768, refill: true},
 		{name: "能力码 91 不延长", total: 0, defaults: argon, want: 65536, first: 65536},
 		{name: "单轮 65536 默认", total: 65536, defaults: single(65536), want: 65536, first: 65536, refill: true},

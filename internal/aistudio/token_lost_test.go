@@ -29,7 +29,8 @@ func tokenlessThought(code int, token string) string {
 	return longStream(longTextFrame("想一想", true), longFinishFrame(code, token, 10, 0, 32778, 32768))
 }
 
-// TestTokenLost 各种情形，目录单轮上限 32768 与 65536、long- 与 full- 各一遍：发送次数、各次的编码、提示与输出上限、正文、结束、recovery、方式与说明都写死
+// TestTokenLost 各种情形，long- 与 full- 各一遍，总上限超过 65536 的另用目录单轮上限 65536 跑一遍（不超过时只发一轮普通请求，不分段）：发送次数、各次的编码、
+// 提示与输出上限、正文、结束、recovery、方式与说明都写死
 func TestTokenLost(t *testing.T) {
 	last := continuedRound("下半。"+continuedEnd, 1)
 	media := `[[[[[[null,null,["image/png","aGVsbG8="]]],"model"]]]]`
@@ -173,6 +174,9 @@ func TestTokenLost(t *testing.T) {
 				continue
 			}
 			for _, limit := range []int64{32768, 65536} {
+				if limit == 65536 && test.total <= limit {
+					continue
+				}
 				t.Run(fmt.Sprintf("%s/%s/%d", test.name, prefix.name, limit), func(t *testing.T) {
 					model, defaults := continuedModel(limit, true)
 					model.Capabilities["function_declarations"] = true

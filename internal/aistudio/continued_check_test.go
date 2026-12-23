@@ -118,8 +118,14 @@ func blockedTimes(count int) string {
 	return strings.TrimSuffix(strings.Repeat(continuedReason+",", count), ",")
 }
 
-// TestContinuedCheckRows 拦截、断流之后与首轮早停的各种先后，long- 与 full- 各一遍：有能力码 91 的模型（单轮上限 32768 与 65536）按新规则，每个情形的发送次数
-// 与各次的提示都写死；没有能力码 91 的模型与这项改动之前完全相同（plain）。resent 为与上一次逐字节相同的那几次（从 0 计）
+// oneRoundRecovery 返回单轮上限 65536 的模型上同一情形的 recovery：第一轮是普通编码（见 newContinuationPlan），没有官网续写可断，不记 official_break，其余相同
+func oneRoundRecovery(recovery string) string {
+	return strings.TrimSuffix(strings.Replace(recovery, "official_break,", "", 1), ";official_break")
+}
+
+// TestContinuedCheckRows 拦截、断流之后与首轮早停的各种先后，long- 与 full- 各一遍：有能力码 91 的模型按新规则，每个情形的发送次数与各次的提示都写死，单轮上限
+// 32768（第一轮按官网分段）与 65536（第一轮就是普通编码）只差 official_break；没有能力码 91 的模型与这项改动之前完全相同（plain）。resent 为与上一次逐字节相同
+// 的那几次（从 0 计）
 func TestContinuedCheckRows(t *testing.T) {
 	blocked := func(first ...string) []string {
 		return append(first, slices.Repeat([]string{continuedRound("", 8)}, 8)...)
@@ -332,6 +338,10 @@ func TestContinuedCheckRows(t *testing.T) {
 						resent = test.plainResent
 					}
 				}
+				segmented := capable && limit == 32768
+				if capable && !segmented {
+					want.recovery = oneRoundRecovery(want.recovery)
+				}
 				t.Run(fmt.Sprintf("%s/%s/%d/%v", test.name, prefix.name, limit, capable), func(t *testing.T) {
 					model, defaults := continuedModel(limit, capable)
 					upstream := &longUpstream{streams: test.streams, errs: test.errs, literal: true}
@@ -346,7 +356,7 @@ func TestContinuedCheckRows(t *testing.T) {
 						t.Fatalf("轮数 = %d，期望 %d", result.Round, rounds)
 					}
 					for index, call := range run.calls {
-						if capable && index == 0 {
+						if segmented && index == 0 {
 							assertOfficialWire(t, call, "第 1 次")
 						} else {
 							assertSimulatedWire(t, call, fmt.Sprintf("第 %d 次", index+1))
@@ -453,6 +463,9 @@ func TestContinuedProductionCuts(t *testing.T) {
 								recovery += "tail_merged,"
 							}
 							recovery += "tail_more,tail_short"
+						}
+						if limit == 65536 {
+							recovery = oneRoundRecovery(recovery)
 						}
 						if len(run.calls) != len(streams) || summary.text != open(test.first)+test.written+continuedClose || finish.FinishReason != "stop" ||
 							finish.CompletedTrailer != nil || result.Recovery != recovery || result.Stop != "" {
@@ -619,6 +632,9 @@ func TestContinuedCheckUnsent(t *testing.T) {
 							return
 						}
 						finish, provider, recovery, stop := "stop", test.provider, test.recovery, fmt.Sprintf(unsent, test.reason)
+						if capable && limit == 65536 {
+							recovery = oneRoundRecovery(recovery)
+						}
 						if !capable {
 							provider, recovery = ProviderReasonInterrupted, "partial:"+test.plainRecovery
 						}
@@ -707,6 +723,9 @@ func TestContinuedBlockedBeforeDelivery(t *testing.T) {
 					recovery, want := test.recovery, "max_tokens"
 					if test.long != "" && !prefix.full {
 						recovery = test.long
+						if limit == 65536 {
+							recovery = oneRoundRecovery(recovery)
+						}
 					}
 					if test.provider == "" {
 						want = "stop"

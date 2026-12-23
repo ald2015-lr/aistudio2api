@@ -23,8 +23,10 @@ import (
 // （每分钟窗口含其他租约的预占、出口令牌桶、账号短冷却，与重新生成共用同一套准入，见 resend_admission.go）。续写计划按模型能力与请求三选一：
 //
 //   - 官网续写（只在 Playground：Build 的编码没有这两个字段，经 Build 发送时按模拟续写，见 newContinuationPlanFor）：模型目录有能力码 91
-//     （output_continuation，如 gemini-4-argon）且总上限超过 32768 时照官网发送：generation config field 46 为 1、
-//     根 field 11 省略，第 N 轮（从 0 计）的输出上限为 min(总上限, (N+1)×32768)；上游以终止原因 22 结束，或以 max_tokens 结束且同一帧带续写
+//     （output_continuation，如 gemini-4-argon），总上限超过 32768、也超过目录的单轮上限（结构化输出与必须调用函数的请求不看后一条，见
+//     officialSegmentsOnly）时照官网发送。目录的单轮上限不低于总上限的（如 gemini-4-neon）一轮普通请求就写得到总上限，按下面的模拟续写建计划。
+//     编码为 generation config field 46 写 1、根 field 11 省略，第 N 轮（从 0 计）的输出上限为 min(总上限, (N+1)×32768)；上游以终止原因 22 结束，
+//     或以 max_tokens 结束且同一帧带续写
 //     token（候选 field 9）而本轮上限低于总上限时，下一轮复制原请求、根 field 17 写入最近的续写 token。某一轮中途断开（断流、异常结束等需要
 //     救援的情形，判定表第 22 行）、又允许救援时，本请求从下一轮起永久改用模拟续写的编码与规则（中途断开时没有续写凭证，官网续写接不下去，
 //     不再切回；见 afterOfficialBreak 与 docs/anti-truncation.md 3.11）：救援轮不写 field 46、恢复根 field 11，已写正文作为模型轮发回，
@@ -33,9 +35,10 @@ import (
 //     结束而缺标记、或结尾结构没闭合时，核对轮同样是模拟续写的一轮（stop 没有续写凭证），之后不再切回，但不算中途断开；某一段写到上限、总上限还没写满，
 //     上游却没有给续写 token 时同样改用模拟续写接着写（延长轮，还没有正文时为思考耗尽重发），也不算中途断开（recovery 标志 token_lost，见
 //     decodeRounds 的 tokenLost）；工具包裹都不加（一次调用整段到达，被切断时整段都没了，见 wrap.go）；
-//   - 模拟续写：其他模型（或能力码 91 的模型总上限不超过 32768）。总上限超过单轮上限时，本轮以 max_tokens 结束（达到单轮上限、总输出还没到
-//     总上限）、有新的正文且没有客户端函数调用与媒体输出时发延长轮（代码执行与搜索来源不再停止续写）；总上限不超过单轮上限时为“只救援”
-//     的计划（不延长，第一轮请求与没给最大输出的普通请求逐字节相同，总上限更小时只有最大输出不同）。上游断流、空闲期限到期、以 other/unspecified/工具类原因或 MALFORMED_RESPONSE 半截
+//   - 模拟续写：其他模型（或能力码 91 的模型总上限不超过 32768 或目录的单轮上限）。总上限超过单轮上限时，本轮以 max_tokens 结束（达到单轮上限、
+//     总输出还没到总上限）、有新的正文且没有客户端函数调用与媒体输出时发延长轮（代码执行与搜索来源不再停止续写）；总上限不超过单轮上限时为“只救援”
+//     的计划（不延长，第一轮请求与没给最大输出的普通请求逐字节相同，总上限更小时只有最大输出不同；能力码 91 的模型一轮停在 32768 附近、没写到发送的
+//     上限时例外，照样延长，见 decodeRounds 的 stepped）。上游断流、空闲期限到期、以 other/unspecified/工具类原因或 MALFORMED_RESPONSE 半截
 //     结束、只交出了思考等情形按判定表发救援轮（每请求最多 ANTI_TRUNCATION_MAX_ROUNDS 轮，默认 5，0 到 8，见 rescue.go）；续写的一轮在发送时网络就断了
 //     同样按断流，救援轮因断流、静默等没写出正文时把同一轮原样再发（见 emptyRetry）。延长轮与救援轮都把已输出的正文
 //     （与代码执行片段，按片段，去掉签名）作为模型轮放在历史末尾（只交出了思考、还没有正文时不带模型轮），是否原样以模型轮结尾与客户端预填充
@@ -241,8 +244,8 @@ type longOutputPlan struct {
 	full bool
 	// extend 为允许延长轮（总上限超过单轮上限；官网续写恒为真）；为假时是“只救援”的计划（或结构化输出的“只体面结束”计划），一轮就能写到总上限
 	extend bool
-	// refill 为“只救援”的计划里，这一轮有白耗的输出（没有计入总上限）时写到本轮上限仍可再写一轮，补足到总上限（见 decodeRounds 的 fullRound）；
-	// LONG_OUTPUT_MAX_TOKENS=0（不延长）时为假
+	// refill 为“只救援”的计划里，这一轮有白耗的输出（没有计入总上限）时写到本轮上限仍可再写一轮，补足到总上限；有官网续写能力的模型没写到本轮上限就停
+	// 在 32768 附近时同样（见 decodeRounds 的 fullRound）。LONG_OUTPUT_MAX_TOKENS=0（不延长）时为假
 	refill bool
 	// structured 为结构化输出的“只体面结束”计划：不延长、不发救援轮，需要救援时按 3.16 体面结束
 	structured bool
@@ -270,8 +273,9 @@ func longOutputTotal(request GenerateRequest, defaults GenerationDefaults) int64
 	return defaults.MaxOutputTokens
 }
 
-// officialOutputTotal 返回 long-、full- 请求在有官网续写能力（能力码 91）的模型上的总上限（longOutputTotal，不超过官网对这个模型的续写总量）：超过官网
-// 每段的 32768 时按官网分段。模型没有官网续写能力，或 LONG_OUTPUT_MAX_TOKENS=0（不延长）时为 0
+// officialOutputTotal 返回 long-、full- 请求在有官网续写能力（能力码 91）的模型上的总上限（longOutputTotal，不超过官网对这个模型的续写总量）：抗截断
+// 关闭的 long- 超过官网每段的 32768 就按官网分段，其余另看目录的单轮上限（见 newContinuationPlan）。模型没有官网续写能力，或
+// LONG_OUTPUT_MAX_TOKENS=0（不延长）时为 0
 func officialOutputTotal(request GenerateRequest, defaults GenerationDefaults) int64 {
 	if defaults.ContinuedOutputTokens <= 0 || request.LongOutputDefaultTokens <= 0 {
 		return 0
@@ -305,9 +309,13 @@ func longOutputUnsupported(config GenerationConfig, defaults GenerationDefaults)
 // 带函数声明与 Google 内置工具（联网搜索、URL Context、地图、代码执行、-online）的请求照常建计划（所有者第 5、6 条，方案 3.10）：
 // 来源按轮次交出、在协议层合并，代码执行片段进入救援轮的模型轮。
 //
-// 总上限见 longOutputTotal，与客户端给出的最大输出无关。官网续写按官网的分段方式：总上限超过 32768 就分轮（官网 Output length 超过 32768 时同样
-// 分多段续写），不按目录的单轮上限（如 65536）先发一个普通请求：普通请求一轮能否写到 32768 以上没有证实，单轮实际写不到 32768 以上的话续写就
-// 失去作用；代价只在输出确实超过 32768 时多一轮。
+// 总上限见 longOutputTotal，与客户端给出的最大输出无关。有官网续写能力的模型分两类：
+//   - 目录的单轮上限不低于总上限（如 gemini-4-neon，65536）：只发一轮普通请求，不分段。这一类的各个模型都有普通请求一轮写到 32768 以上的线上记录
+//     （docs/anti-truncation.md 3.11.1）；不分段就不依赖续写 token。目录的上限写高了、一轮实际只写到 32768 时照样延长（见 decodeRounds 的 stepped）；
+//   - 单轮上限低于总上限（如 gemini-4-argon，32768；LONG_OUTPUT_MAX_TOKENS 配得比目录高时同样）：总上限超过 32768 就按官网的分段方式分轮（官网
+//     Output length 超过 32768 时同样分多段续写），思考由上游接着，不像模拟续写那样丢掉。
+//
+// 结构化输出与必须调用函数的请求不看目录的单轮上限，超过 32768 就分段（见 officialSegmentsOnly）。
 //
 // 其余按模拟续写：结构化输出（JSON 模式或 response schema：上游按约束解码要求回复从头就是一个完整的 JSON，第二轮不会接着写半截的 JSON）建
 // “只体面结束”的计划；总上限超过单轮上限时建可延长的计划；否则（LONG_OUTPUT_MAX_TOKENS 为 0 或不超过单轮上限）建“只救援”的计划。不延长的计划
@@ -330,15 +338,24 @@ func newContinuationPlanFor(request GenerateRequest, defaults GenerationDefaults
 		return nil, skip
 	}
 	structured := structuredOutput(request.Config)
-	if total := officialOutputTotal(request, defaults); total > continuationRoundTokens {
+	// oneRound 为不分段时一轮写得到的输出：总上限不超过它就只发一轮普通请求。不低于 32768：目录写得更低的模型，总上限不超过 32768 时照旧不分段
+	oneRound := max(continuationRoundTokens, defaults.MaxOutputTokens)
+	if officialSegmentsOnly(request) {
+		oneRound = continuationRoundTokens
+	}
+	total := longOutputTotal(request, defaults)
+	switch official := officialOutputTotal(request, defaults); {
+	case official > oneRound:
 		return &longOutputPlan{
-			official: true, full: request.FullOutput, extend: true, structured: structured, model: modelID, total: total,
+			official: true, full: request.FullOutput, extend: true, structured: structured, model: modelID, total: official,
 			roundLimit: continuationRoundTokens, catalogLimit: defaults.MaxOutputTokens, continued: true,
 		}, ""
+	case official > continuationRoundTokens:
+		// 只是改成一轮，总上限与分段时相同
+		total = official
 	}
 	// 原样以模型轮结尾与客户端预填充共用名单与拒绝记忆（prefill.go）：近期在这个通道被拒过的模型直接补用户消息
 	prefill := NativePrefillModel(modelID) && !prefillRecentlyRejected(channel, modelID, time.Now())
-	total := longOutputTotal(request, defaults)
 	plan := &longOutputPlan{
 		model: modelID, full: request.FullOutput, total: min(total, defaults.MaxOutputTokens), roundLimit: defaults.MaxOutputTokens, prefill: prefill,
 		continued: defaults.ContinuedOutputTokens > 0,
@@ -352,6 +369,12 @@ func newContinuationPlanFor(request GenerateRequest, defaults GenerationDefaults
 		plan.refill = request.LongOutputDefaultTokens > 0
 	}
 	return plan, ""
+}
+
+// officialSegmentsOnly 判断请求写到单轮上限之后只有官网分段能接着写：结构化输出（第二轮会从头再出一个 JSON）与必须调用函数的请求不加结束标记，也不能
+// 模拟续写，在有官网续写能力的模型上总上限超过 32768 就照官网分段，不看目录的单轮上限（一轮普通请求停在 32768 附近时就没有别的接法了）
+func officialSegmentsOnly(request GenerateRequest) bool {
+	return structuredOutput(request.Config) || request.Tools.ToolConfig.Mode == "required"
 }
 
 // structuredOutput 判断请求要求结构化输出：带 response schema，或输出 MIME 类型不是普通文本（application/json、text/x.enum 等）
@@ -1679,14 +1702,18 @@ func (c *Client) decodeRounds(
 		finished := decoder.finishState()
 		// fullRound 为这一轮按单轮上限发送（写到上限就是写满了这一轮、不是写满了总上限）：流尾 504 之后减半了上限等上限另外减小的一轮（shrunk）同样算，
 		// 写到减小了的上限而总上限还没到时照样延长（只救援、不延长的计划也是）；这一轮有白耗的输出时，写到按剩余额度发送的上限也不等于写满总上限
-		// （LONG_OUTPUT_MAX_TOKENS=0 不延长时除外）。各处都另看总上限写满没有（exhausted）
+		// （LONG_OUTPUT_MAX_TOKENS=0 不延长时除外）。各处都另看总上限写满没有（exhausted）。
+		// stepped 为有官网续写能力的模型按普通编码发的一轮至少写到了 32768 附近（官网每段的长度，差不到 rescueMinBudget 就算；官网分段的一轮上限就是它，算不到
+		// 这里），离这一轮发送的上限却还差 rescueMinBudget 以上：这样的一轮以 max_tokens 结束，说明目录写的单轮上限比实际给的高，写满的只是这一轮，照样延长。
+		// 只看上游报告的用量，估算的不准；只能官网分段的请求（见 officialSegmentsOnly）中途断开之后仍照原来的规则
 		shrunk := next != nil && next.shrunk
-		fullRound := plan.extend && roundLimit >= plan.roundLimit || shrunk || (plan.extend || plan.refill) && wasted > 0
+		stepped := plan.continued && !officialSegmentsOnly(request) && state.usage != nil &&
+			roundOutput >= continuationRoundTokens-rescueMinBudget && roundOutput < roundLimit-rescueMinBudget
+		fullRound := plan.extend && roundLimit >= plan.roundLimit || shrunk || (plan.extend || plan.refill) && (wasted > 0 || stepped)
 		// tokenLost 为官网续写的这一段写到了本段上限、总上限还没写满，上游却没有给续写凭证（以 22 结束，或以 max_tokens 结束而本段的累计上限低于总上限）：
 		// 改用模拟续写接着写（见 judge）。最后一段（累计上限就是总上限）以 max_tokens 结束时写满的是总上限，有没有凭证都不算。模拟续写接不了的也不算，照旧
 		// 按 max_tokens 结束：结构化输出、必须调用函数的请求，以及之前或这一轮交出过函数调用、媒体输出的。最后一行的两个条件都只在按官网续写编码的一轮才成立
-		tokenLost := finished.token == "" && !exhausted && !plan.structured && request.Tools.ToolConfig.Mode != "required" &&
-			!called && !state.tools && !state.media &&
+		tokenLost := finished.token == "" && !exhausted && !officialSegmentsOnly(request) && !called && !state.tools && !state.media &&
 			(finished.continuationRequired || setup.continueAtMaxTokens && state.finish != nil && state.finish.FinishReason == "max_tokens")
 		extendStop := ""
 		switch {

@@ -28,13 +28,19 @@ var plainOfficialAccounts = []string{"alice@example.com", "bob@example.com"}
 // 60000（原来的默认值，运营者自己调高时照样生效）。与正式运行一样经 PooledService 发送（在那里建立工具约束等）
 func plainOfficialService(t *testing.T, upstream *longRuntimeUpstream) *trackedService {
 	t.Helper()
+	return plainOfficialServiceSingle(t, upstream, 32768)
+}
+
+// plainOfficialServiceSingle 同 plainOfficialService，目录的单轮上限为 single
+func plainOfficialServiceSingle(t *testing.T, upstream *longRuntimeUpstream, single int) *trackedService {
+	t.Helper()
 	upstream.literal = true
 	client, err := aistudio.NewClient(aistudio.ClientOptions{Transport: &catalogRPCTransport{}, Protected: upstream.protected()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	row := catalogTestRow(plainOfficialModelID, 0.7)
-	row[6], row[64], row[82] = 32768, []int{1, 10, 12, 25, 52, 91}, nil
+	row[6], row[64], row[82] = single, []int{1, 10, 12, 25, 52, 91}, nil
 	data, err := aistudio.ParseModelCatalogRaw([]byte(catalogTestRaw(t, row)))
 	if err != nil {
 		t.Fatal(err)

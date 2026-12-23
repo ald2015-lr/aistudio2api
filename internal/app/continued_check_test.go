@@ -166,3 +166,71 @@ func TestTokenLostLedger(t *testing.T) {
 		})
 	}
 }
+
+// TestOneRoundLedger 目录单轮上限 65536（不低于默认的总上限）的能力码 91 模型：long-、full- 只发一轮普通请求，不按官网分段，写完时账本只有一轮、请求日志没有续写；上游写到
+// 32768 就停（目录写的单轮上限比实际高）时照样接着写，客户端收到一条连续的回复，没有 WARN。结构化输出与不带前缀的请求照旧分段（docs/anti-truncation.md 3.11.1）
+func TestOneRoundLedger(t *testing.T) {
+	ordinary := func(max float64) plainOfficialSent { return plainOfficialSent{max: max, field11: 1.0} }
+	segments := func(total float64) []plainOfficialSent {
+		return []plainOfficialSent{{max: 32768.0, field46: 1.0}, {max: total, field46: 1.0, token: "tok-1"}}
+	}
+	last := plainOfficialFrames("下半。\n[[END]]", 1, "", 40)
+	twoSegments := []string{plainOfficialFrames("上半。", 22, "tok-1", 32768), plainOfficialFrames("下半。", 1, "", 40)}
+	for _, test := range []struct {
+		name     string
+		prefixes []string
+		extra    string
+		streams  []string
+		want     []plainOfficialSent
+		text     string
+		recovery string
+		// lines 为请求日志里应有的几行
+		lines []string
+	}{
+		{name: "一轮写完", prefixes: []string{"long-", "full-"}, streams: []string{plainOfficialFrames("很长的一篇。\n[[END]]", 1, "", 50000)}, want: []plainOfficialSent{ordinary(65536)},
+			text: "很长的一篇。"},
+		{name: "停在 32768", prefixes: []string{"long-", "full-"}, streams: []string{plainOfficialFrames("上半。", 2, "", 32768), last},
+			want: []plainOfficialSent{ordinary(65536), ordinary(32768)}, text: "上半。下半。", recovery: "extended:extend", lines: []string{
+				"自动续写 | 第 1 轮结束 | 方式=模拟续写 | 本轮结束原因=max_tokens | 本轮输入=100 | 本轮输出=32768 | 累计输出=32768 | 总上限=65536 | 下一步=第 2 轮（补用户消息）",
+			}},
+		{name: "结构化输出", prefixes: []string{"long-", "full-"}, extra: `"response_format":{"type":"json_object"},`, streams: twoSegments, want: segments(65536), text: "上半。下半。",
+			recovery: "extended:extend", lines: []string{"自动续写 | 第 1 轮结束 | 方式=官网续写"}},
+		{name: "不带前缀", prefixes: []string{""}, extra: `"max_tokens":60000,`, streams: twoSegments, want: segments(60000), text: "上半。下半。",
+			recovery: "extended:extend", lines: []string{"自动续写 | 第 1 轮结束 | 方式=官网续写"}},
+	} {
+		for _, prefix := range test.prefixes {
+			t.Run(test.name+"/"+prefix, func(t *testing.T) {
+				upstream := &longRuntimeUpstream{streams: append(slices.Clone(test.streams), "不应再发")}
+				service := plainOfficialServiceSingle(t, upstream, 65536)
+				service.setLongOutput(true, 65536)
+				body := `{"model":"` + prefix + plainOfficialModelID + `","stream":true,"stream_options":{"include_usage":true},` + test.extra +
+					`"messages":[{"role":"user","content":"hi"}]}`
+				code, reply, entry := plainOfficialPost(t, service, "/v1/chat/completions", body)
+				if code != http.StatusOK || protocolText(t, "chat-stream", reply) != test.text || strings.Count(reply, `"finish_reason":"stop"`) != 1 ||
+					strings.Contains(reply, "provider_finish_reason") {
+					t.Fatalf("状态 %d: %s: %v", code, reply, serviceLogMessages(service.requests))
+				}
+				singleReply(t, "chat-stream", reply)
+				if sends := plainOfficialSends(t, upstream); !samePlainOfficialSends(sends, test.want) {
+					t.Fatalf("各次发送 = %v，期望 %v", sends, test.want)
+				}
+				if entry.Recovery != test.recovery || max(entry.Rounds, 1) != len(test.want) {
+					t.Fatalf("访问日志 = %+v: %v", entry, serviceLogMessages(service.requests))
+				}
+				for _, line := range test.lines {
+					if !progressLogged(service, line) {
+						t.Fatalf("请求日志没有 %q：%v", line, serviceLogMessages(service.requests))
+					}
+				}
+				segmented := test.want[0].field46 != nil
+				service.requests.mu.Lock()
+				defer service.requests.mu.Unlock()
+				for _, item := range service.requests.logs {
+					if item.Level == "WARN" || !segmented && strings.Contains(item.Message, "方式=官网续写") || len(test.want) == 1 && strings.Contains(item.Message, "轮结束") {
+						t.Fatalf("不应有这一行：%s %s", item.Level, item.Message)
+					}
+				}
+			})
+		}
+	}
+}

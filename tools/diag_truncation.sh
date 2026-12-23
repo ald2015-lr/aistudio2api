@@ -293,7 +293,10 @@ for r in rows:
             for flag in TAIL_FLAGS:
                 c[flag] += flag in marks
             c["more_unclosed"] += {"more", "unclosed"} <= marks
-            c["kept_ok"] += "kept" in marks and "failed" not in marks
+            # 核对没有得到回答：退回核对前的 stop（failed），或什么都没写而整条按没写完、失败结束（能力码 91 的模型核对被拦截等，不记 failed）
+            lost = "failed" in marks or "kept" in marks and recovery_head.startswith(("partial", "failed"))
+            c["lost"] += lost
+            c["kept_ok"] += "kept" in marks and not lost
     elif prefix != "无前缀" and (kind == "正常" or cut) and (r.get("tail_kind") or "") in ("fence", "tag", "tag_head"):
         for k in (key, None):
             unchecked[k][prefix] += 1
@@ -390,13 +393,13 @@ if by_prefix:
     show_cuts(None)
     if cut_all:
         print("  结尾不完整（按前缀/形态/救援记录）：" + ranked(cut_all))
-    # 结尾核对的比率（N 为核对次数）：结构修好 =（closed + more − 同时 unclosed 的 more）/N，内容确实没写完 = more/N，模型确认原样完整 = kept 且没有
-    # failed/N，回复不合要求 = dropped/N，核对轮失败 = failed/N
+    # 结尾核对的比率（N 为核对次数）：结构修好 =（closed + more − 同时 unclosed 的 more）/N，内容确实没写完 = more/N，回复不合要求 = dropped/N，
+    # 核对轮失败 = failed，加上 kept 而结果为 partial、failed 的（核对没有得到回答），/N，模型确认原样完整 = 其余的 kept/N
     checks = tail_checks[None].values()
     n = sum(c["n"] for c in checks)
     if n:
         s = lambda flag: sum(c[flag] for c in checks)
         print("  结尾核对的比率（%d 次）：结构修好 %s，内容确实没写完 %s，模型确认原样完整 %s，回复不合要求 %s，核对轮失败 %s"
               % (n, rate(s("closed") + s("more") - s("more_unclosed"), n), rate(s("more"), n), rate(s("kept_ok"), n), rate(s("dropped"), n),
-                 rate(s("failed"), n)))
+                 rate(s("lost"), n)))
 PY

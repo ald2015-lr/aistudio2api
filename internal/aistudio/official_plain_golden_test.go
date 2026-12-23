@@ -19,6 +19,8 @@ import (
 // 金样上做两处替换（系统指令末尾接标记规则、“不加结束标记”那一行说明，见 markedOfficialGolden），其余逐字节相同；普通请求直接对照原金样。
 // 官网续写的一段写到上限却没有续写凭证时，这一类请求后来改用模拟续写（见 token_lost_test.go），原来的一例随之去掉；换成不受影响的四例（结构化输出、
 // 必须调用函数），金样在那项改动之前的提交上生成。
+// 目录的单轮上限不低于总上限时，其他请求后来改为只发一轮普通请求（见 one_round_test.go）：总上限 40000 的两例改用单轮上限 32768 的模型（single），金样不变；
+// 结构化输出与必须调用函数的请求照旧分段，另加总上限 65536、单轮上限 65536 的四例，金样在那项改动之前的提交上生成。
 // 普通请求按官网分段的情形（客户端最大输出超过 32768，见 legacy_long.go 的 PlainOfficialCandidate）对照的是抗截断关闭的 long- 同一请求在这项改动
 // 之前的提交上跑出的金样（情形的 golden）
 
@@ -26,7 +28,7 @@ import (
 var updateOfficialGolden = flag.Bool("update-official-golden", false, "重新生成 testdata/official_plain_golden.json")
 
 // officialPlainScenario 为一个情形：streams 为假上游按调用顺序返回的流，request 改动请求，model 改动模型目录行；golden 为生成金样时再对请求做的改动
-// （金样来自另一种请求时用，nil 为没有）；marked 为金样之后加了结束标记的请求（见文件开头）
+// （金样来自另一种请求时用，nil 为没有）；marked 为金样之后加了结束标记的请求（见文件开头）；single 为模型目录的单轮上限，0 为 65536
 type officialPlainScenario struct {
 	name    string
 	streams []string
@@ -34,6 +36,7 @@ type officialPlainScenario struct {
 	model   func(*Model)
 	golden  func(*GenerateRequest)
 	marked  bool
+	single  int64
 }
 
 func officialPlainScenarios() []officialPlainScenario {
@@ -62,17 +65,28 @@ func officialPlainScenarios() []officialPlainScenario {
 			longStream(longTextFrame("第二段", false), longFinishFrame(2, "tok-2", 100, 32768, 32868)),
 			longStream(longTextFrame("第三段", false), longFinishFrame(1, "", 100, 100, 200)),
 		}},
-		{name: "官网续写到客户端总上限", marked: true, request: total(40000), streams: []string{
+		{name: "官网续写到客户端总上限", marked: true, single: 32768, request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
 			longStream(longTextFrame("后", false), longFinishFrame(2, "tok-2", 10, 7232, 7242)),
 		}},
-		{name: "官网续写累计输出已达总上限", marked: true, request: total(40000), streams: []string{
+		{name: "官网续写累计输出已达总上限", marked: true, single: 32768, request: total(40000), streams: []string{
 			longStream(longTextFrame("前", false), longFinishFrame(22, "tok-1", 10, 32768, 40778, 8000)),
 		}},
 		{name: "结构化输出 22 没有续写 token", request: jsonOutput, streams: []string{longStream(longTextFrame(`{"a":`, false), longFinishFrame(22, "", 10, 32768, 32778)), "不应再发"}},
 		{name: "结构化输出 max_tokens 没有续写 token", request: jsonOutput, streams: []string{longStream(longTextFrame(`{"a":`, false), longFinishFrame(2, "", 10, 32768, 32778)), "不应再发"}},
 		{name: "必须调用函数 22 没有续写 token", request: required, model: withFunctions, streams: []string{longStream(longTextFrame("还没调用", false), longFinishFrame(22, "", 10, 32768, 32778)), "不应再发"}},
 		{name: "必须调用函数 max_tokens 没有续写 token", request: required, model: withFunctions, streams: []string{longStream(longTextFrame("还没调用", false), longFinishFrame(2, "", 10, 32768, 32778)), "不应再发"}},
+		{name: "结构化输出总上限 65536 两段", request: chained(jsonOutput, total(65536)), streams: []string{
+			longStream(longTextFrame(`{"a":"甲`, false), longFinishFrame(22, "tok-1", 10, 32768, 32778)), longStream(longTextFrame(`乙"}`, false), longFinishFrame(1, "", 10, 5, 15)),
+		}},
+		{name: "结构化输出总上限 65536 第一段断开", request: chained(jsonOutput, total(65536)), streams: []string{longStream(longTextFrame(`{"a":`, false)), "不应再发"}},
+		{name: "必须调用函数总上限 65536 两段", request: chained(required, total(65536)), model: withFunctions, streams: []string{
+			longStream(longTextFrame("想一想", true), longFinishFrame(22, "tok-1", 10, 0, 32778, 32768)), longStream(guardCallFrame, longFinishFrame(1, "", 10, 5, 15)),
+		}},
+		{name: "必须调用函数总上限 65536 断开之后停在 32768", request: chained(required, total(65536)), model: withFunctions, streams: []string{
+			longStream(longTextFrame("想一想", true), usageTextFrame("先说一句，", 10, 1000)),
+			longStream(longTextFrame("还没调用", false), longFinishFrame(2, "", 10, 32768, 32778)), "不应再发",
+		}},
 		{name: "官网续写带思考与搜索来源", marked: true, streams: []string{
 			longStream(longTextFrame("想一想", true), longTextFrame("甲", false), longFinishFrame(22, "tok-1", 10, 32768, 32800, 22)),
 			longStream(longTextFrame("再想想", true), longTextFrame("乙", false), longGroundingFrame(0, 3), longFinishFrame(1, "", 10, 5, 15)),
@@ -140,6 +154,9 @@ var officialPlainElapsed = regexp.MustCompile(`((本次)?耗时|首个上游事�
 func officialPlainDump(t *testing.T, scenario officialPlainScenario) ([]string, string, []Event) {
 	t.Helper()
 	model, defaults := longArgonModel()
+	if scenario.single > 0 {
+		model.OutputTokenLimit, defaults.MaxOutputTokens = scenario.single, scenario.single
+	}
 	if scenario.model != nil {
 		scenario.model(&model)
 	}
