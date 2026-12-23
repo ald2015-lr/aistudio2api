@@ -5542,9 +5542,9 @@ func (service *trackedService) generateWithRetry(
 	// 每次运行（MODEL_FALLBACKS 改用的目标模型等）都会再进一次，放在那里会各自从头计。护栏只对抗截断范围内的请求起作用；普通请求只用它给
 	// 每请求一行的日志去重（最大输出截到单轮上限，见 aistudio/output_limit.go）
 	requestCtx = aistudio.ContextWithSameCauseGuard(requestCtx, aistudio.NewSameCauseGuard())
-	// 每次尝试发送前报告最大输出被下限提高到的实际值（没有提高时为 0），访问日志按最后一次尝试写“已提高到”
-	requestCtx = aistudio.ContextWithRaisedOutputObserver(requestCtx, func(raised int64) {
-		api.SetAccessLogMaxOutputRaised(accessCtx, raised)
+	// 每次尝试发送前报告最大输出采用的实际值（被下限提高，或按官网分段时被封顶；都没有时为 0），访问日志按最后一次尝试写“已提高到”“已封顶到”
+	requestCtx = aistudio.ContextWithAdjustedOutputObserver(requestCtx, func(adjusted int64) {
+		api.SetAccessLogMaxOutputAdjusted(accessCtx, adjusted)
 	})
 	// 自动打开内置工具的每请求状态（兜底打开过的工具、每请求一行的日志、停用，见 aistudio/auto_tools.go）同样每个请求一份，换号与改用其他模型共用；
 	// 只有 request.AutoTools 不为 nil（AUTO_BUILTIN_TOOLS 不是 off）的请求读写它

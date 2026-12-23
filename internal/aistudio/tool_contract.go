@@ -407,8 +407,9 @@ func validationSchema(value any, depth int) any {
 }
 
 // forward 在工具调用交给客户端前核对契约：调用了未选择的函数、strict 参数不符、必须调用却没有调用时
-// 以 ToolContractError 结束事件流；要求单次调用时只保留第一个函数调用
-func (contract *toolContract) forward(ctx context.Context, source <-chan Event) <-chan Event {
+// 以 ToolContractError 结束事件流；要求单次调用时只保留第一个函数调用。limited 判断结束事件是不是被客户端给出的最大输出截断
+// （nil 为不判断）：是的话必须调用却没有调用不算违约，照上游的结束原因结束
+func (contract *toolContract) forward(ctx context.Context, source <-chan Event, limited func(finish *Event) bool) <-chan Event {
 	if contract == nil {
 		return source
 	}
@@ -450,7 +451,8 @@ func (contract *toolContract) forward(ctx context.Context, source <-chan Event) 
 				}
 				violation = contract.check(*event.ToolCall)
 			}
-			if event.Kind == EventFinish && contract.required && calls == 0 && !(contract.serverSide && serverSideUsed) {
+			if event.Kind == EventFinish && contract.required && calls == 0 && !(contract.serverSide && serverSideUsed) &&
+				(limited == nil || !limited(&event)) {
 				violation = contract.missingCall("")
 			}
 			if violation != nil {

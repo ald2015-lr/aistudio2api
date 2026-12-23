@@ -381,7 +381,7 @@ const form = reactive<ServiceConfig>({
   ignore_client_seed: false,
   repeat_prompt_nonce: true,
   abnormal_finish_error: false,
-  min_output_tokens: 60000,
+  min_output_tokens: 0,
   long_output_enabled: true,
   long_output_max_tokens: 262144,
   ...antiTruncationFormFields({}),

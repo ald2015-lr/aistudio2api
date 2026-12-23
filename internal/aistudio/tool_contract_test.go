@@ -27,7 +27,7 @@ func runContract(t *testing.T, contract *toolContract, events ...Event) []Event 
 	}
 	close(source)
 	var result []Event
-	for event := range contract.forward(context.Background(), source) {
+	for event := range contract.forward(context.Background(), source, nil) {
 		result = append(result, event)
 	}
 	return result

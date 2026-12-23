@@ -635,7 +635,7 @@ func TestToolGuardBuildForward(t *testing.T) {
 	source <- Event{Kind: EventFinish, FinishReason: "stop"}
 	close(source)
 	var got []Event
-	for event := range request.toolContract.forward(context.Background(), source) {
+	for event := range request.toolContract.forward(context.Background(), source, nil) {
 		got = append(got, event)
 	}
 	if len(got) != 2 || got[0].Kind != EventText || guardContractError(got) == nil || guardContractError(got).Kind != ToolContractMissingCall {

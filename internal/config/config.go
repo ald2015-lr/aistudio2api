@@ -394,7 +394,8 @@ type Config struct {
 	// 上游以 MALFORMED_FUNCTION_CALL、UNEXPECTED_TOOL_CALL 或 MALFORMED_RESPONSE 结束、客户端没收到任何内容时返回 502，
 	// 不再交出空回复；Gemini 原生接口照旧以该结束原因结束（见 app/abnormal_finish.go）
 	AbnormalFinishError bool `json:"abnormal_finish_error"`
-	// MinOutputTokens 为最大输出 token 的下限：客户端设置的更小值会提高到它（不超过模型上限）；0 表示不调整
+	// MinOutputTokens 为最大输出 token 的下限（MIN_OUTPUT_TOKENS，默认 0，保存后立即生效）：客户端设置的更小值会提高到它（不超过模型上限）；
+	// 0 表示不调整，客户端给出的值原样生效（与官网相同）
 	MinOutputTokens int `json:"min_output_tokens"`
 	// LongOutputEnabled 为模型名带 long- 前缀时自动续写（LONG_OUTPUT_ENABLED，默认开启，保存后立即生效）：关闭时 long- 前缀照常解析，
 	// 按普通请求处理（不续写、不抗截断）；full- 不看这一项（由 AntiTruncationEnabled 决定）
@@ -2186,8 +2187,8 @@ func atomicWrite(path string, data []byte, mode os.FileMode) error {
 	return nil
 }
 
-// defaultMinOutputTokens 为最大输出 token 下限的默认值
-const defaultMinOutputTokens = 60000
+// defaultMinOutputTokens 为最大输出 token 下限的默认值：0 为不调整，客户端给出的最大输出原样生效，与官网相同（原先为 60000；.env 里明确写着的值照旧生效）
+const defaultMinOutputTokens = 0
 
 // defaultLongOutputMaxTokens 为 LONG_OUTPUT_MAX_TOKENS 的默认值：常见单轮上限 65536 的 4 倍（单轮 65536 的模型最多约 4 轮，即多占 3 次
 // 请求额度；单轮更小的模型轮数约为它除以单轮上限，一个请求最多 64 轮）；

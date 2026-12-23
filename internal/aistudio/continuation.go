@@ -722,6 +722,10 @@ type longOutputRounds struct {
 	// （autoErrorFallback 只在这次发送带自动工具时动作）。legacy 遇 Google 工具只是不建模拟续写计划、走普通解码；能力码 91 的模型照样建官网续写
 	// 计划，由 decodeLegacyLongRounds 记下。抗截断范围由续写循环按 outcome.unreadable 判定
 	unreadableTail bool
+	// finalSegment 为按官网分段的普通请求最近一次发送结束在最后一段（这一段的累计上限已是总上限，见 decodeLegacyLongRounds）：以 max_tokens 结束时就是
+	// 写到了总上限。要求必须调用工具而没有调用时，Generate 据此判断是不是被客户端给出的最大输出截断的（clientLimitReached）。只在解码 goroutine 里写，
+	// 每次发送开始解码时清掉
+	finalSegment bool
 	// stopSequences 为客户端请求带停止序列（Playground 的停止序列由 Generate 在本地匹配、不发往上游，续写循环拿到的请求里没有它）：尾部扣住不启用
 	// （判定之后再放出时可能命中停止序列这条出口，见 tailHoldWanted）
 	stopSequences bool

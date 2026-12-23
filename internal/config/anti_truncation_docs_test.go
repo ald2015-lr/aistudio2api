@@ -312,6 +312,11 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{"回答已完整，之后读流中断，按正常完成", "aistudio/stream_break.go"},
 	// 不分段、不延长的请求被截到单轮上限（docs/logging.md “API 请求”一节）
 	{"（官网分段只在 Playground、能力码 91 的模型上进行）", "aistudio/output_limit.go"},
+	// 不带前缀按官网分段的请求被封顶到总上限；要求调用工具的请求写到客户端给出的最大输出仍没有调用
+	{" 超过普通请求的总上限 ", "aistudio/output_limit.go"},
+	{" 分段发送", "aistudio/output_limit.go"},
+	{"，回复写到客户端给出的最大输出 ", "aistudio/tool_guard.go"},
+	{" 仍没有调用，按 max_tokens 结束，不重新生成", "aistudio/tool_guard.go"},
 	// 用量账本的加列
 	{"请求账本已加入抗截断观测列 | 列=", "requestdb/migrate.go"},
 }

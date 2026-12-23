@@ -57,10 +57,11 @@ type accessLogMetadata struct {
 	topK            string
 	thinking        string
 	maxOutputTokens string
-	// maxOutputRaised 为最近一次尝试发送时最大输出被下限提高到的实际值，没有提高时为 0（见 SetAccessLogMaxOutputRaised）
-	maxOutputRaised int64
-	seed            string
-	requestID       string
+	// maxOutputClient 为客户端给出的最大输出（没给时为 0），maxOutputAdjusted 为最近一次尝试发送时采用的、与它不同的值（被下限提高，或按官网分段时被
+	// 封顶；没有时为 0，见 SetAccessLogMaxOutputAdjusted）
+	maxOutputClient, maxOutputAdjusted int64
+	seed                               string
+	requestID                          string
 	// fallbackFrom 为额度用完改用其他模型（MODEL_FALLBACKS）前的模型，model 为改用后实际使用的模型；没有改用时为空
 	fallbackFrom string
 	// stopTrailer 为完成帧之后的流尾错误（请求仍按结束事件记录，见 SetAccessLogCompletedTrailer），stopTrailerFinish 为那个完成帧的结束原因
@@ -426,11 +427,11 @@ func AccessLogTarget(ctx context.Context) (string, string) {
 }
 
 // AccessLogSource 为额度用完改用其他模型之前、源模型运行结束时请求日志记下的值（见 RestoreAccessLogSource）：账户与通道可以为空（源模型候选全部冷却、
-// 一次也没有发出），Config 为源模型的生成参数，MaxOutputRaised 为最大输出被下限提高到的实际值（没有提高、没有发出时为 0）
+// 一次也没有发出），Config 为源模型的生成参数，MaxOutputAdjusted 为最大输出采用的、与客户端的值不同的值（没有不同、没有发出时为 0）
 type AccessLogSource struct {
 	Model, Account, Channel string
 	Config                  aistudio.GenerationConfig
-	MaxOutputRaised         int64
+	MaxOutputAdjusted       int64
 }
 
 // RestoreAccessLogSource 把请求日志与用量账本的模型恢复为源模型、清除改用标记（fallback_from），账户、通道与生成参数恢复为 source 里的值：
@@ -442,7 +443,7 @@ func RestoreAccessLogSource(ctx context.Context, source AccessLogSource) {
 		metadata.mu.Lock()
 		metadata.model, metadata.fallbackFrom = strings.TrimPrefix(strings.TrimSpace(source.Model), "models/"), ""
 		metadata.account, metadata.channel = strings.TrimSpace(source.Account), strings.TrimSpace(source.Channel)
-		metadata.setModelConfigLocked(source.Config, source.MaxOutputRaised)
+		metadata.setModelConfigLocked(source.Config, source.MaxOutputAdjusted)
 		metadata.mu.Unlock()
 	}
 }
@@ -504,47 +505,54 @@ func (metadata *accessLogMetadata) setGenerationConfig(config aistudio.Generatio
 	metadata.mu.Unlock()
 }
 
-// setModelConfigLocked 写入 seed 以外的生成参数，raised 为最大输出被下限提高到的实际值（没有提高、还没发送时为 0）；调用方持有 metadata.mu
-func (metadata *accessLogMetadata) setModelConfigLocked(config aistudio.GenerationConfig, raised int64) {
+// setModelConfigLocked 写入 seed 以外的生成参数，adjusted 为最大输出采用的、与客户端的值不同的值（没有不同、还没发送时为 0）；调用方持有 metadata.mu
+func (metadata *accessLogMetadata) setModelConfigLocked(config aistudio.GenerationConfig, adjusted int64) {
 	metadata.temperature = formatLogFloat(config.Temperature)
 	metadata.topP = formatLogFloat(config.TopP)
 	metadata.topK = formatLogTopK(config.TopK)
 	metadata.thinking = formatLogThinking(config)
-	metadata.maxOutputTokens = formatLogInt(config.MaxOutputTokens)
-	metadata.maxOutputRaised = raised
+	metadata.maxOutputTokens, metadata.maxOutputClient = formatLogInt(config.MaxOutputTokens), 0
+	if config.MaxOutputTokens != nil {
+		metadata.maxOutputClient = *config.MaxOutputTokens
+	}
+	metadata.maxOutputAdjusted = adjusted
 }
 
-// maxOutputLocked 返回最大输出一栏：客户端的值（没给时为“默认”），发送时被下限提高时追加“，已提高到 N”（tools/diag_truncation.sh 按这个写法取实际值）；
-// 调用方持有 metadata.mu
+// maxOutputLocked 返回最大输出一栏：客户端的值（没给时为“默认”），发送时被下限提高时追加“，已提高到 N”，按官网分段时被封顶追加“，已封顶到 N”
+// （tools/diag_truncation.sh 按这两种写法取实际值，tools/diag_regen.sh 去掉它们只留客户端的值）；调用方持有 metadata.mu
 func (metadata *accessLogMetadata) maxOutputLocked() string {
-	if metadata.maxOutputRaised <= 0 {
+	if metadata.maxOutputAdjusted <= 0 {
 		return metadata.maxOutputTokens
 	}
-	return metadata.maxOutputTokens + "，已提高到 " + strconv.FormatInt(metadata.maxOutputRaised, 10)
+	verb := "，已提高到 "
+	if metadata.maxOutputAdjusted < metadata.maxOutputClient {
+		verb = "，已封顶到 "
+	}
+	return metadata.maxOutputTokens + verb + strconv.FormatInt(metadata.maxOutputAdjusted, 10)
 }
 
-// SetAccessLogMaxOutputRaised 记下这次尝试发送时最大输出被下限（MIN_OUTPUT_TOKENS）提高到的实际值 raised（不超过所选账户的模型上限），没有提高时为 0：
-// 每次尝试都写，请求日志以最后一次尝试为准。还没有发送过时不写（request.started 只有客户端的值）
-func SetAccessLogMaxOutputRaised(ctx context.Context, raised int64) {
+// SetAccessLogMaxOutputAdjusted 记下这次尝试发送时采用的最大输出 adjusted：被下限（MIN_OUTPUT_TOKENS）提高到的值（不超过所选账户的模型上限），或不带前缀的
+// 请求按官网分段时封顶到的总上限，两样都没有时为 0。每次尝试都写，请求日志以最后一次尝试为准。还没有发送过时不写（request.started 只有客户端的值）
+func SetAccessLogMaxOutputAdjusted(ctx context.Context, adjusted int64) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
-		metadata.maxOutputRaised = raised
+		metadata.maxOutputAdjusted = adjusted
 		metadata.mu.Unlock()
 	}
 }
 
-// AccessLogMaxOutputRaised 返回请求日志当前记下的最大输出提高到的值（额度用完改用其他模型时记下源模型运行结束时的值，见 RestoreAccessLogSource）
-func AccessLogMaxOutputRaised(ctx context.Context) int64 {
+// AccessLogMaxOutputAdjusted 返回请求日志当前记下的 SetAccessLogMaxOutputAdjusted 的值（额度用完改用其他模型时记下源模型运行结束时的值，见 RestoreAccessLogSource）
+func AccessLogMaxOutputAdjusted(ctx context.Context) int64 {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()
 		defer metadata.mu.Unlock()
-		return metadata.maxOutputRaised
+		return metadata.maxOutputAdjusted
 	}
 	return 0
 }
 
 // SetAccessLogFallbackConfig 额度用完改用其他模型时改记按目标模型整理过的生成参数（思考强度按目标模型重新映射）。seed 不随模型变，保留原来的值与
-// 已追加的说明（“（已忽略）”“已加随机后缀”，见 MarkAccessLogSeedIgnored、MarkAccessLogSeedNote）；最大输出的“已提高到”等目标模型发送时再写
+// 已追加的说明（“（已忽略）”“已加随机后缀”，见 MarkAccessLogSeedIgnored、MarkAccessLogSeedNote）；最大输出的“已提高到”“已封顶到”等目标模型发送时再写
 func SetAccessLogFallbackConfig(ctx context.Context, config aistudio.GenerationConfig) {
 	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
 		metadata.mu.Lock()

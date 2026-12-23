@@ -99,25 +99,25 @@ func TestPlainOfficialRequiredTool(t *testing.T) {
 	}
 }
 
-// TestPlainOfficialVoidedRounds 作废的几段不留在访问日志的轮数里：两个账号都写到第三段才 429，请求按 429 失败；写了两段没有调用、重新生成的两次都只写一段就结束，
+// TestPlainOfficialVoidedRounds 作废的几段不留在访问日志的轮数里：两个账号都在第二段 429，请求按 429 失败；写了两段没有调用、重新生成的两次都只写一段就结束，
 // 请求按 502 失败
 func TestPlainOfficialVoidedRounds(t *testing.T) {
-	first, second := plainOfficialFrames("第一段", 22, "tok-1", 32768), plainOfficialFrames("第二段", 22, "tok-2", 32768)
+	first := plainOfficialFrames("第一段", 22, "tok-1", 32768)
 	silent := plainOfficialFrames("只说不调", 1, "", 20)
 	for _, test := range []struct {
 		name     string
 		upstream *longRuntimeUpstream
 		status   int
 	}{
-		{name: "第三段都 429", status: http.StatusTooManyRequests, upstream: &longRuntimeUpstream{
-			streams: []string{first, second, "", first, second}, errs: map[int]error{2: plainOfficialQuotaError(), 5: plainOfficialQuotaError()},
+		{name: "第二段都 429", status: http.StatusTooManyRequests, upstream: &longRuntimeUpstream{
+			streams: []string{first, "", first}, errs: map[int]error{1: plainOfficialQuotaError(), 3: plainOfficialQuotaError()},
 		}},
 		{name: "重新生成后只写一段", status: http.StatusBadGateway, upstream: &longRuntimeUpstream{streams: []string{first, silent, silent, silent}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			service := plainOfficialService(t, test.upstream)
 			service.repeatNonce.Store(true)
-			calls := max(len(test.upstream.streams), len(test.upstream.errs)*3)
+			calls := max(len(test.upstream.streams), len(test.upstream.errs)*2)
 			status, body, entry := plainOfficialPost(t, service, plainOfficialEndpoints[0].path, plainOfficialEndpoints[0].body(`,"max_tokens":100000`+plainOfficialTool))
 			if status != test.status || len(test.upstream.accounts()) != calls {
 				t.Fatalf("状态 %d，上游 %v: %s\n%v", status, test.upstream.accounts(), body, serviceLogMessages(service.requests))

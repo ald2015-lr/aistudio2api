@@ -77,7 +77,7 @@ func (record *InterruptRecord) add(segment interruptSegment) int {
 	return sequence
 }
 
-// setDelivered 改第 sequence 段（从 1 计）的“已交出”，再以新的序列化结果调用 publish（见 generationTrail.undeliverPending）
+// setDelivered 改第 sequence 段（从 1 计）的“已交出”，再以新的序列化结果调用 publish（见 generationTrail.undeliverPending、deliverPending）
 func (record *InterruptRecord) setDelivered(sequence int, delivered bool) {
 	if record == nil || sequence <= 0 {
 		return
@@ -785,6 +785,16 @@ func (trail *generationTrail) undeliverPending() {
 	}
 	trail.pending.delivered = false
 	trail.record.setDelivered(trail.sequence, false)
+}
+
+// deliverPending 把还没写下一步的那一段改为已交出：工具约束扣住的事件在这次生成结束时按未交出记，回复被客户端给出的最大输出截断、不再等调用时随后原样
+// 交出（见 toolGuard.yield）。没有待定的段时什么也不做
+func (trail *generationTrail) deliverPending() {
+	if trail == nil || trail.pending == nil || trail.pending.delivered {
+		return
+	}
+	trail.pending.delivered = true
+	trail.record.setDelivered(trail.sequence, true)
 }
 
 // markSameCauseTool 把还没写下一步的那一段的同因类别改为工具类：结束原因不是工具类、但这一段有想调工具的迹象时（续写循环在每段结束时、

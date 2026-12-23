@@ -28,8 +28,8 @@ func diagScriptPath(t *testing.T, name string) string {
 	return path
 }
 
-// TestDiagRegenSameInput tools/diag_regen.sh 按输入指纹认出“断开后用相同输入新发的请求”：最大输出一栏的“，已提高到 <N>”要到发送时才写、N 随账号的模型上限变，
-// 不算输入变了；客户端给的值不同时仍是不同的输入
+// TestDiagRegenSameInput tools/diag_regen.sh 按输入指纹认出“断开后用相同输入新发的请求”：最大输出一栏的“，已提高到 <N>”“，已封顶到 <N>”要到发送时才写、N 随账号的模型
+// 上限变，不算输入变了；客户端给的值不同时仍是不同的输入
 func TestDiagRegenSameInput(t *testing.T) {
 	script := diagScriptPath(t, "diag_regen.sh")
 	now := time.Date(2026, 10, 22, 8, 0, 0, 0, time.UTC)
@@ -40,8 +40,10 @@ func TestDiagRegenSameInput(t *testing.T) {
 	}{
 		{name: "没发送就断开，重发时提高", first: "8192", second: "8192，已提高到 60000", same: true},
 		{name: "两次提高到的值不同", first: "8192，已提高到 32768", second: "8192，已提高到 60000", same: true},
+		{name: "没发送就断开，重发时封顶", first: "100000", second: "100000，已封顶到 65536", same: true},
 		{name: "都没给", first: "默认", second: "默认", same: true},
 		{name: "客户端的值不同", first: "8192，已提高到 60000", second: "4096，已提高到 60000"},
+		{name: "客户端的值不同，都封顶", first: "100000，已封顶到 65536", second: "200000，已封顶到 65536"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var lines []string
@@ -75,6 +77,150 @@ func TestDiagRegenSameInput(t *testing.T) {
 			pair := strings.Contains(string(output), "相同输入的相邻请求对：1") && strings.Contains(string(output), "用相同输入新发请求")
 			if pair != test.same || strings.Contains(string(output), "没有找到相同输入的相邻请求") == test.same {
 				t.Fatalf("认出相同输入 = %v，期望 %v：\n%s", pair, test.same, output)
+			}
+		})
+	}
+}
+
+// TestDiagTruncationLimit tools/diag_truncation.sh 从运行日志的最大输出一栏取实际采用的值（据此算“顶到上限”）：提高与封顶都取后面的值，客户端没给时无法判断
+func TestDiagTruncationLimit(t *testing.T) {
+	// 只取脚本里的 limit_of 来跑，不读日志与账本
+	const program = `
+import re, sys
+source = open(sys.argv[1], encoding="utf-8").read()
+exec(source[source.index("def limit_of("):source.index('for path in (LOG + ".1", LOG)')])
+for line in sys.stdin:
+    print(limit_of(line.rstrip("\n")))
+`
+	tests := []struct{ text, want string }{
+		{"65536", "65536"}, {"300，已提高到 60000", "60000"}, {"100000，已封顶到 65536", "65536"}, {"0，已提高到 8192", "8192"}, {"默认", "0"}, {"", "0"},
+	}
+	var input, want strings.Builder
+	for _, test := range tests {
+		input.WriteString(test.text + "\n")
+		want.WriteString(test.want + "\n")
+	}
+	command := exec.Command("python3", "-I", "-c", program, diagScriptPath(t, "diag_truncation.sh"))
+	command.Stdin = strings.NewReader(input.String())
+	output, err := command.CombinedOutput()
+	if err != nil || string(output) != want.String() {
+		t.Fatalf("取出的上限 = %q（%v），期望 %q", output, err, want.String())
+	}
+}
+
+// diagTruncationRow 为合成账本里的一条记录；maxOutput 为运行日志里最大输出一栏的写法，空为日志里查不到这个请求（已轮转掉）
+type diagTruncationRow struct {
+	name, state, finish, flags, recovery, maxOutput string
+	reply, reasoning, tools                         int
+}
+
+// runDiagTruncation 用 rows 写一份合成的账本与运行日志，运行 tools/diag_truncation.sh，返回输出
+func runDiagTruncation(t *testing.T, rows []diagTruncationRow) string {
+	t.Helper()
+	script := diagScriptPath(t, "diag_truncation.sh")
+	if err := exec.Command("python3", "-I", "-c", "import sqlite3").Run(); err != nil {
+		t.Skip("python3 没有 sqlite3 模块，跳过诊断脚本的测试")
+	}
+	const schema = `
+import json, sqlite3, sys
+con = sqlite3.connect("runtime/requests.db")
+con.execute("CREATE TABLE requests (id TEXT, time INTEGER, model TEXT, channel TEXT, protocol TEXT, path TEXT, status INTEGER, state TEXT,"
+            " first_event_ms INTEGER, reply_tokens INTEGER, reasoning_tokens INTEGER, tool_calls INTEGER, error TEXT, finish_reason TEXT, rounds INTEGER,"
+            " recovery TEXT, tail TEXT, stream INTEGER, delivered INTEGER, out_bytes INTEGER, req_flags TEXT, interrupts TEXT, tail_kind TEXT)")
+for r in json.load(sys.stdin):
+    con.execute("INSERT INTO requests VALUES (?, ?, 'chat-test-model', 'playground', 'openai-chat', '/v1/chat/completions', 200, ?, 1000, ?, ?, ?, '',"
+                " ?, 1, ?, 'end', 1, 1, 0, ?, '', 'end')",
+                (r["id"], r["time"], r["state"], r["reply"], r["reasoning"], r["tools"], r["finish"], r["recovery"], r["flags"]))
+con.commit()
+`
+	dir := t.TempDir()
+	for _, name := range []string{"runtime", "logs"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	var records []map[string]any
+	var lines []string
+	for index, row := range rows {
+		id := fmt.Sprintf("req-%d", index)
+		records = append(records, map[string]any{
+			"id": id, "time": now.Add(-time.Hour).UnixMilli(), "state": row.state, "reply": row.reply, "reasoning": row.reasoning, "tools": row.tools,
+			"finish": row.finish, "recovery": row.recovery, "flags": row.flags,
+		})
+		if row.maxOutput != "" {
+			line, err := json.Marshal(map[string]any{"event": "request.finished", "request": map[string]any{
+				"id": id, "finish_reason": row.finish, "parameters": map[string]string{"max_output_tokens": row.maxOutput},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, string(line))
+		}
+	}
+	input, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "logs", "aistudio2api.log"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	create := exec.Command("python3", "-I", "-c", schema)
+	create.Dir, create.Stdin = dir, strings.NewReader(string(input))
+	if output, err := create.CombinedOutput(); err != nil {
+		t.Fatalf("写合成账本：%v\n%s", err, output)
+	}
+	command := exec.Command("bash", script)
+	command.Env = append(os.Environ(), "APP_DIR="+dir, "HOURS=24", "DIAG_NOW="+now.Format(time.RFC3339))
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("运行 diag_truncation.sh：%v\n%s", err, output)
+	}
+	return string(output)
+}
+
+// TestDiagTruncationClientLimit tools/diag_truncation.sh 不把写满客户端上限、没有正文的回复算成疑似没写完：不带前缀的请求思考把客户端给的最大输出用完是
+// 按设计如实返回；带 long-、full- 的，以及上限不是客户端给的（没给、被 MIN_OUTPUT_TOKENS 提高、被封顶）照旧算疑似；交出过函数调用的不叫“只有思考”
+func TestDiagTruncationClientLimit(t *testing.T) {
+	const (
+		client  = "上限:写到客户端给的上限(没有正文,按设计如实length)"
+		calls   = "上限:写到长度上限(只有函数调用,按设计如实length)"
+		suspect = "疑似:达到上限(只有思考)"
+		partial = "疑似:救援未救回(保留内容按length)"
+	)
+	limited := diagTruncationRow{state: "limited", finish: "max_tokens", maxOutput: "16", reasoning: 13}
+	with := func(name string, change func(*diagTruncationRow)) diagTruncationRow {
+		row := limited
+		row.name = name
+		change(&row)
+		return row
+	}
+	for _, test := range []struct {
+		row  diagTruncationRow
+		want string
+	}{
+		{with("只有思考", func(*diagTruncationRow) {}), client},
+		{with("什么都没有", func(row *diagTruncationRow) { row.reasoning = 0 }), client},
+		{with("带其他形态标志", func(row *diagTruncationRow) { row.flags = "functions,no_tools" }), client},
+		{with("日志已轮转", func(row *diagTruncationRow) { row.maxOutput = "" }), client},
+		{with("有函数调用", func(row *diagTruncationRow) { row.tools = 1 }), calls},
+		{with("long-有函数调用", func(row *diagTruncationRow) { row.tools, row.flags = 1, "long,functions" }), calls},
+		{with("没给上限", func(row *diagTruncationRow) { row.maxOutput = "默认" }), suspect},
+		{with("给0等于没给", func(row *diagTruncationRow) { row.maxOutput = "0" }), suspect},
+		{with("被下限提高", func(row *diagTruncationRow) { row.maxOutput = "16，已提高到 60000" }), suspect},
+		{with("被封顶", func(row *diagTruncationRow) { row.maxOutput = "100000，已封顶到 65536" }), suspect},
+		{with("long-", func(row *diagTruncationRow) { row.flags = "long,no_tools" }), suspect},
+		{with("full-", func(row *diagTruncationRow) { row.flags = "no_tools,full" }), suspect},
+		{with("long-没救回", func(row *diagTruncationRow) { row.flags, row.recovery = "long", "partial:interrupted" }), partial},
+	} {
+		t.Run(test.row.name, func(t *testing.T) {
+			output := runDiagTruncation(t, []diagTruncationRow{test.row})
+			rate := "请求=1  疑似没写完=0（0.0%）"
+			if strings.HasPrefix(test.want, "疑似") {
+				rate = "请求=1  疑似没写完=1（100.0%）"
+			}
+			if !strings.Contains(output, rate+"\n  "+test.want+" 1\n") {
+				t.Fatalf("输出里没有 %q 与 %q：\n%s", rate, test.want, output)
 			}
 		})
 	}

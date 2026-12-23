@@ -33,8 +33,9 @@ import (
 //
 // 不带前缀、客户端最大输出超过 32768 的请求在能力码 91 的模型上也走这里的官网续写分支（与官网 Output length 超过 32768 时相同，见
 // PlainOfficialCandidate、plainOfficialRequest）：编码、续写判断、第二轮起失败的处理与用量合并都与抗截断关闭的 long- 相同，与两个开关
-// （LONG_OUTPUT_ENABLED、ANTI_TRUNCATION_ENABLED）无关；不同的只有两处：建不出计划时不报告原因，按普通请求发送；写了几段之后客户端仍没收到任何
-// 内容时（必须调用工具却一直没有调用等），与只发一段的普通请求一样照常判断要不要重新生成，long- 则按续写已发第二轮不再重新生成
+// （LONG_OUTPUT_ENABLED、ANTI_TRUNCATION_ENABLED）无关；不同的只有三处：总上限封顶在 plainOfficialTotalTokens（客户端给得再大也一样，见
+// newLegacyLongPlan）；建不出计划时不报告原因，按普通请求发送；写了几段之后客户端仍没收到任何内容时（必须调用工具却一直没有调用等），与只发一段的
+// 普通请求一样照常判断要不要重新生成，long- 则按续写已发第二轮不再重新生成
 //
 // 抗截断开着时（默认）long- 走 continuation.go 的续写循环；full- 请求在抗截断关闭时由生成服务去掉标记，不会走到这里
 
@@ -62,6 +63,10 @@ func plainOfficialRequest(request GenerateRequest, defaults GenerationDefaults) 
 	return PlainOfficialCandidate(request) && defaults.ContinuedOutputTokens > 0
 }
 
+// plainOfficialTotalTokens 为按官网分段的普通请求的输出总上限：客户端给得再大也只写到这里（单轮上限本身更高的模型按单轮上限，见
+// newLegacyLongPlan）。固定值，不随 LONG_OUTPUT_MAX_TOKENS 变
+const plainOfficialTotalTokens int64 = 65536
+
 // legacyLongPlan 为抗截断关闭的 long- 请求与按官网分段的普通请求（见 plainOfficialRequest，official 恒为真）的续写计划
 type legacyLongPlan struct {
 	official bool
@@ -77,7 +82,8 @@ type legacyLongPlan struct {
 // 不是抗截断关闭的 long- 请求、也不是按官网分段的普通请求（原因为空），模型经 Interaction 生成，图片、语音、转写请求或要求非文本输出，以及总上限
 // 不超过单轮上限（客户端给出的输出上限本来一轮就够，或模拟续写没有可用的默认总上限）。模拟续写另外不用于结构化输出（JSON 模式或 response schema：
 // 上游按约束解码要求回复从头就是一个完整的 JSON，第二轮不会接着写半截的 JSON）与带 Google 内置工具的请求（来源列表、引用位置与工具结果
-// 按单轮给出）；官网续写由上游接着同一次生成往下写，不受这两条影响。官网续写总上限超过 32768 就分轮（与官网 Output length 超过 32768 时相同）
+// 按单轮给出）；官网续写由上游接着同一次生成往下写，不受这两条影响。官网续写总上限超过 32768 就分轮（与官网 Output length 超过 32768 时相同）；
+// 按官网分段的普通请求总上限另封顶在 plainOfficialTotalTokens（单轮上限更高的模型为单轮上限）
 func newLegacyLongPlan(request GenerateRequest, defaults GenerationDefaults, modelID string) (*legacyLongPlan, string) {
 	if !legacyLongRequest(request) && !plainOfficialRequest(request, defaults) {
 		return nil, ""
@@ -105,7 +111,11 @@ func newLegacyLongPlan(request GenerateRequest, defaults GenerationDefaults, mod
 	if defaults.ContinuedOutputTokens > 0 {
 		total := defaults.ContinuedOutputTokens
 		if clientLimit {
-			total = min(*config.MaxOutputTokens, max(defaults.MaxOutputTokens, defaults.ContinuedOutputTokens))
+			ceiling := defaults.ContinuedOutputTokens
+			if !legacyLongRequest(request) {
+				ceiling = min(ceiling, plainOfficialTotalTokens)
+			}
+			total = min(*config.MaxOutputTokens, max(defaults.MaxOutputTokens, ceiling))
 		}
 		if total <= continuationRoundTokens {
 			return nil, fmt.Sprintf("总上限 %d 不超过官网续写的单轮上限 %d", total, continuationRoundTokens)
@@ -305,6 +315,7 @@ func (c *Client) decodeLegacyLongRounds(
 	// 不算）
 	plain := !legacyLongRequest(request)
 	unseen := func() bool { return !rounds.deliveredOrHeld() }
+	rounds.finalSegment = false
 	defer func() {
 		if attached != nil {
 			_ = attached.Close()
@@ -637,6 +648,7 @@ func (c *Client) decodeLegacyLongRounds(
 			trail.settle(ctx, "结束（"+stop+"）")
 		}
 		if !next {
+			rounds.finalSegment = plan.official && int64(round+1)*continuationRoundTokens >= plan.total
 			if merged != nil && (round > 0 || state.usage != nil) {
 				if err := emit(Event{Kind: EventUsage, Usage: merged}); err != nil {
 					return err

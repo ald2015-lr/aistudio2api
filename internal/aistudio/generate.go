@@ -879,7 +879,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		if err != nil {
 			return nil, err
 		}
-		return contract.forward(ctx, events), nil
+		return contract.forward(ctx, events, nil), nil
 	}
 	// 超过 63 字节的函数名按截短名发往上游（Playground 与 Build 通道相同，见 wireFunctionName）：每次尝试（换号时每个账号各一行）写一行
 	// 截短名与原名的对照（INFO），上游结束说明、重新生成说明与排查记录里引用的截短名据此对应到客户端的函数
@@ -931,6 +931,15 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	rounds := &longOutputRounds{
 		holdsTools: guard.holds(), antiTruncation: plan != nil, same: sameCause, stopSequences: len(request.Config.StopSequences) > 0,
 		blockRegenerate: plan != nil && (request.AntiTruncation == nil || !request.AntiTruncation.BlockLegacy),
+	}
+	// limited 判断要求必须调用、却没有调用就结束的回复就是被客户端给出的最大输出截断的：不算违约，写一行说明，照官网如实按 max_tokens 结束
+	limitedRequest := request
+	limited := func(finish *Event) bool {
+		if !clientLimitReached(limitedRequest, entry, channel, plan, finish, rounds.finalSegment) {
+			return false
+		}
+		ReportRequestInfo(ctx, toolLimitReachedInfo(contract, *limitedRequest.Config.MaxOutputTokens))
+		return true
 	}
 	// askSearchPending 为“要求联网但没开工具”留到这次 Generate 结束时再决定写不写的那一行（见 noteAskSearchAtExit）
 	var askSearchPending *GenerateRequest
@@ -1375,7 +1384,20 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// 本账号不准入时 err 换成 *AutoToolRetryError（照下面的原有分支交出，app 层换号再试）
 				autoRetry, err = autoErrorFallback(err)
 			}
-			if violation := guard.violation(err, finish); violation != nil {
+			violation := guard.violation(err, finish)
+			if violation != nil && err == nil && limited(finish) {
+				// 扣住的内容交出、照上游的 max_tokens 结束
+				for _, event := range guard.yield() {
+					if err = deliverOne(event); err != nil {
+						break
+					}
+				}
+				if delivered {
+					trail.deliverPending()
+				}
+				break
+			}
+			if violation != nil {
 				// 工具约束未满足：还没交出事件时同账号重新生成（工具要求写得更明确），否则以 *ToolContractError 结束（扣住的事件不交出）
 				err = violation
 				if rounds.antiTruncation && violation.Kind == ToolContractMissingCall && violation.Blocked == "" && finish != nil &&
@@ -1806,7 +1828,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	}()
 	if build {
 		// Build 通道按 functionCallingConfig 原生执行，照旧在事件流上核对，不扣住、不重新生成
-		return contract.forward(ctx, events), nil
+		return contract.forward(ctx, events, limited), nil
 	}
 	return events, nil
 }

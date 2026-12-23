@@ -116,12 +116,16 @@ if lookup and {row[1] for row in con.execute("PRAGMA table_info(bodies)")} >= {"
 con.close()
 if WORK:
     shutil.rmtree(WORK, ignore_errors=True)
-finish, maxout = {}, {}
+finish, maxout, own = {}, {}, {}
 def limit_of(text):
-    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”（取提高后的值）；客户端没给时为“默认”（无法判断）
+    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”，不带前缀按官网分段时超过总上限为“100000，已封顶到 65536”
+    # （两种都取后面实际采用的值）；客户端没给时为“默认”（无法判断）
     text = str(text or "")
-    match = re.search(r"已提高到\s*(\d+)", text) or re.match(r"\s*(\d+)", text)
+    match = re.search(r"已(?:提高|封顶)到\s*(\d+)", text) or re.match(r"\s*(\d+)", text)
     return int(match.group(1)) if match else 0
+def own_limit(text):
+    # 上限就是客户端给出的值：没给、被提高或被封顶的都不是
+    return re.fullmatch(r"\s*0*[1-9]\d*\s*", str(text or "")) is not None
 for path in (LOG + ".1", LOG):                     # 旧文件在前，同一请求以新文件为准
     if not os.path.isfile(path):
         continue
@@ -136,7 +140,8 @@ for path in (LOG + ".1", LOG):                     # 旧文件在前，同一请
             rid = req.get("id") if isinstance(req, dict) else None
             if rid in want:
                 finish[rid] = str(req.get("finish_reason") or "").lower()
-                maxout[rid] = limit_of((req.get("parameters") or {}).get("max_output_tokens"))
+                asked = (req.get("parameters") or {}).get("max_output_tokens")
+                maxout[rid], own[rid] = limit_of(asked), own_limit(asked)
 HARD = {"prohibited_content", "spii", "blocklist"}
 POLICY = {"safety", "recitation", "language"}
 SAVABLE = {"other", "unspecified", "malformed_function_call", "unexpected_tool_call"}
@@ -160,6 +165,12 @@ def classify(r):
             return ("疑似:不续写的未完成(%s)" if reply > 0 else "失败:没有输出(%s)") % code
     if str(r.get("recovery") or "").startswith("partial"): return "疑似:救援未救回(保留内容按length)"
     if str(r.get("recovery") or "").startswith("failed"): return "疑似:救援未救回(按配置返回错误)"
+    if state == "limited" and reply == 0:
+        # 没有正文就写到上限：有函数调用时回复不是空的；不带前缀、上限就是客户端给的（日志已轮转掉、查不到的也算）时，思考与正文合计、写满就结束，
+        # 是按设计的结果（官网相同），思考耗尽重发也只对带 long-、full- 的请求做。其余的（带前缀，或模型自己的上限）才是疑似没写完
+        if (r["tools"] or 0) > 0: return "上限:写到长度上限(只有函数调用,按设计如实length)"
+        if "req_flags" in r and not {"long", "full"} & set(str(r["req_flags"] or "").split(",")) and own.get(r["id"], True):
+            return "上限:写到客户端给的上限(没有正文,按设计如实length)"
     if state == "limited": return "上限:写到客户端上限(有正文,按设计如实length)" if reply > 0 else "疑似:达到上限(只有思考)"
     if state == "failed":
         if err.startswith("AI Studio 异常结束生成且没有输出"): return "失败:异常结束且没有输出(ABNORMAL_FINISH_ERROR)"

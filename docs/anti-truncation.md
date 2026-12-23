@@ -16,7 +16,7 @@
 
 - **`long-`：流式抗截断。** 边写边发，打字机效果照旧，首字时间和普通请求一样。上游断了、停早了，网关在同一条回复里自动接着写，用户只会看到中途停顿几秒后继续出字。
 - **`full-`：非流抗截断。** 网关把整篇回复扣在手里，确认写完（或者确实救不回）才一次性交出；中途断了、停早了都在后台补好，客户端看不到半截。代价是要等整篇写完才有内容，等待时间较长。它额外用“把回答包进工具调用”（下称**工具包裹**）作为“写完没写完”的信号。
-- **普通请求（不带前缀）**：不加提示词、不多发请求、不改结束原因，和现在逐字节相同。能力码 91 的模型收到最大输出超过 32768 的普通请求时照官网分段写，那是官网本来的长度行为，不属于抗截断（见 3.3）。
+- **普通请求（不带前缀）**：不加提示词、不多发请求、不改结束原因，和现在逐字节相同。能力码 91 的模型收到最大输出超过 32768 的普通请求时照官网分段写（最多 65536），那是官网本来的长度行为，不属于抗截断（见 3.3）。
 
 ### 0.2 两个前缀怎么选
 
@@ -402,7 +402,7 @@ v2 的规则：
 
 **模型与通道**：能经 Playground GenerateContent 调用的文本对话模型；第 2、3 步只在本次租约经 Playground 发送时生效（Generate 在 Build、Interaction 分叉之前就能看到请求，判断要看实际通道）；第 4 步加 Build 通道；不做 Interaction（Omni）、图片、语音、转写、视频。`long-`、`full-` 选号时先在所有账号的 Playground 里选（`PlaygroundFirst`，runtime.go:5884），不拿来做 Build 试探（runtime.go:5993）；没有可用的 Playground 账号、仍落到 Build 时，第 4 步之前按普通请求处理并写一行说明（与 `long-` 现状相同，runtime.go:6328-6336）。
 
-**普通请求的官网分段不在抗截断范围**：能力码 91 的模型经 Playground 收到不带前缀、客户端最大输出超过 32768 的请求时，照官网每 32768 token 一段续写（[protocol.md](protocol.md#不带前缀的官网分段能力码-91)）。它只在写满一段时接着写，走抗截断关闭的 `long-` 那条路径（legacy_long.go），不进判定表，不加标记、不包裹、不救援，结束原因照上游；第 17 条对它照样适用。
+**普通请求的官网分段不在抗截断范围**：能力码 91 的模型经 Playground 收到不带前缀、客户端最大输出超过 32768 的请求时，照官网每 32768 token 一段续写，总共最多 65536（[protocol.md](protocol.md#不带前缀的官网分段能力码-91)）。它只在写满一段时接着写，走抗截断关闭的 `long-` 那条路径（legacy_long.go），不进判定表，不加标记、不包裹、不救援，结束原因照上游；第 17 条对它照样适用。
 
 **按请求形态**（自上而下，先命中的一行优先；只说 `long-`、`full-` 请求）：
 
@@ -1616,7 +1616,7 @@ docs/logging.md 要登记这些新日志行。它在避让清单里，第 8 步�
 | 额度冷却与换号 | 首事件前的换号不变；救援中的 429/401 第 7 步起换号接着写，并照常写回冷却或登录失效（只由接手的一方处理一次、不升档，3.12.2） |
 | StreamStartHold | `long-` 的救援都在首事件之后，不受影响；`full-` 扣住期间仍在首事件前，沿用它的 50 秒上限与提交规则 |
 | 心跳 | 不变，自动覆盖 `long-` 的轮间空档与 `full-` 的扣住期间（Interactions 例外，1.2 第 4 条） |
-| `MIN_OUTPUT_TOKENS` | 不变，是“思考吃光预算”的第一道防线，也决定 `long-`、`full-` 的总上限（3.4） |
+| `MIN_OUTPUT_TOKENS` | 默认值由 60000 改为 0（所有者 2026-12-23 改：普通请求与官网相同，客户端给的最大输出原样生效）；运营者调高时照旧是“思考吃光预算”的第一道防线，也参与 `long-`、`full-` 的总上限（3.4） |
 | `REPEAT_PROMPT_NONCE` | 空回复的重新生成需要随机后缀；“只有思考”与加了工具说明的重新生成输入已变，不要求；救援轮沿用第一轮的后缀 |
 | 预填充记忆（prefill.go） | 救援轮共用同一份名单与拒绝记忆 |
 | 账本与请求日志 | 一个请求一条记录，新增 9 列；用量按合并后的一份 |
@@ -2089,8 +2089,8 @@ go.mod 不需要改；api/router.go（避让）不需要改：API 层不读新�
 - 第 1 步上线后，同一条命令自动改用新列：按 `delivered` 判断交出后失败、按 `stream` 区分流式，并多出“结尾不完整”、请求形态、救援结果与“反复中断”的统计。第 1 步之前写入的旧记录（新列为 -1）仍按旧口径统计，也不算进“反复中断”，新旧记录混在统计窗口里不会错分。
 - 只有带 `long-`、`full-` 的请求会被救，账本的模型列又不带前缀：每组下面另打一行“其中带 long-/full- 的请求”（第 1 步之后才有）。
 - 自动打开内置工具（`AUTO_BUILTIN_TOOLS`，[auto-tools.md](auto-tools.md) 7.3）上线后，有 `auto_*`、`regen_*`、`want_*`、`auto_off` 标志的组另打一行“自动打开内置工具：提前打开 N（其中用上 M），兜底打开 K（即兜底额外发送 K 次），想调没打开 J，因上游报错停用 E”；“反复中断”一行的“要求联网但没开工具”不计提前打开过任何工具（`auto_search`、`auto_url`、`auto_code`：发出去的请求已带工具）或兜底打开过搜索（`regen_search`）的记录，与日志那一行、管理页标签同一口径（[auto-tools.md](auto-tools.md) 4.6）。tools/diag_truncation.sh 里的 Python 与下面这段逐字相同（internal/config 的文档测试核对）。
-- “写到客户端上限（有正文）”单列为“上限”，按设计如实返回 `length`，不算在“疑似没写完”里；交出后（有正文）以 `malformed_response` 结束的，v2 按所有者选择也续写，所以计入“疑似:异常结束(malformed_response)”；没有正文的归入“失败:没有输出”。
-- `max_output_tokens` 被 `MIN_OUTPUT_TOKENS` 提高时（“300，已提高到 60000”）按提高后的值算“顶到上限”；客户端没给上限时记为“无法判断”。
+- “写到客户端上限（有正文）”单列为“上限”，按设计如实返回 `length`，不算在“疑似没写完”里；不带前缀、思考写满客户端给的上限而没有正文的，交出函数调用之后写满的，同样单列；交出后（有正文）以 `malformed_response` 结束的，v2 按所有者选择也续写，所以计入“疑似:异常结束(malformed_response)”；没有正文的归入“失败:没有输出”。
+- `max_output_tokens` 被 `MIN_OUTPUT_TOKENS` 提高时（“300，已提高到 60000”）按提高后的值算“顶到上限”，不带前缀的请求按官网分段被封顶时（“100000，已封顶到 65536”）按封顶后的值算；客户端没给上限时记为“无法判断”。
 - 结尾不完整（第 1 步之后的“疑似:正常结束但结尾不完整(tail=…)”）每组另打至多三行，只在有数据时打印，各项按个数从多到少排列：
   - “结尾不完整（按前缀/形态）：long/open N，full+wrap/fence N，…”：账本的模型列不带前缀，按 `req_flags` 分桶：有 `wrap` 记 `full+wrap`，否则有 `full` 记 `full`，否则有 `long` 记 `long`，都没有记“无前缀”；形态即账本的 `tail`（open、fence、tag）。
   - “结尾不完整与救援记录：fence/marker N，fence/无 N，tag/more N，…”：按 `recovery` 分号前的触发码：含 `marker` 记 marker，否则含 `more` 记 more，否则含结尾核对的 `tail_fence`、`tail_tag` 记 tail，有别的触发码记“其他”，没有记“无”。
@@ -2190,12 +2190,16 @@ if lookup and {row[1] for row in con.execute("PRAGMA table_info(bodies)")} >= {"
 con.close()
 if WORK:
     shutil.rmtree(WORK, ignore_errors=True)
-finish, maxout = {}, {}
+finish, maxout, own = {}, {}, {}
 def limit_of(text):
-    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”（取提高后的值）；客户端没给时为“默认”（无法判断）
+    # parameters.max_output_tokens：数字；被 MIN_OUTPUT_TOKENS 提高时为“300，已提高到 60000”，不带前缀按官网分段时超过总上限为“100000，已封顶到 65536”
+    # （两种都取后面实际采用的值）；客户端没给时为“默认”（无法判断）
     text = str(text or "")
-    match = re.search(r"已提高到\s*(\d+)", text) or re.match(r"\s*(\d+)", text)
+    match = re.search(r"已(?:提高|封顶)到\s*(\d+)", text) or re.match(r"\s*(\d+)", text)
     return int(match.group(1)) if match else 0
+def own_limit(text):
+    # 上限就是客户端给出的值：没给、被提高或被封顶的都不是
+    return re.fullmatch(r"\s*0*[1-9]\d*\s*", str(text or "")) is not None
 for path in (LOG + ".1", LOG):                     # 旧文件在前，同一请求以新文件为准
     if not os.path.isfile(path):
         continue
@@ -2210,7 +2214,8 @@ for path in (LOG + ".1", LOG):                     # 旧文件在前，同一请
             rid = req.get("id") if isinstance(req, dict) else None
             if rid in want:
                 finish[rid] = str(req.get("finish_reason") or "").lower()
-                maxout[rid] = limit_of((req.get("parameters") or {}).get("max_output_tokens"))
+                asked = (req.get("parameters") or {}).get("max_output_tokens")
+                maxout[rid], own[rid] = limit_of(asked), own_limit(asked)
 HARD = {"prohibited_content", "spii", "blocklist"}
 POLICY = {"safety", "recitation", "language"}
 SAVABLE = {"other", "unspecified", "malformed_function_call", "unexpected_tool_call"}
@@ -2234,6 +2239,12 @@ def classify(r):
             return ("疑似:不续写的未完成(%s)" if reply > 0 else "失败:没有输出(%s)") % code
     if str(r.get("recovery") or "").startswith("partial"): return "疑似:救援未救回(保留内容按length)"
     if str(r.get("recovery") or "").startswith("failed"): return "疑似:救援未救回(按配置返回错误)"
+    if state == "limited" and reply == 0:
+        # 没有正文就写到上限：有函数调用时回复不是空的；不带前缀、上限就是客户端给的（日志已轮转掉、查不到的也算）时，思考与正文合计、写满就结束，
+        # 是按设计的结果（官网相同），思考耗尽重发也只对带 long-、full- 的请求做。其余的（带前缀，或模型自己的上限）才是疑似没写完
+        if (r["tools"] or 0) > 0: return "上限:写到长度上限(只有函数调用,按设计如实length)"
+        if "req_flags" in r and not {"long", "full"} & set(str(r["req_flags"] or "").split(",")) and own.get(r["id"], True):
+            return "上限:写到客户端给的上限(没有正文,按设计如实length)"
     if state == "limited": return "上限:写到客户端上限(有正文,按设计如实length)" if reply > 0 else "疑似:达到上限(只有思考)"
     if state == "failed":
         if err.startswith("AI Studio 异常结束生成且没有输出"): return "失败:异常结束且没有输出(ABNORMAL_FINISH_ERROR)"
@@ -2455,7 +2466,8 @@ PY
 **怎么读**：
 
 - “疑似:首事件后失败”“疑似:交出内容后失败”“疑似:异常结束(other/unspecified/malformed_function_call/malformed_response 等)”多：抗截断的收益最大，建议这些用户用 `long-` 或 `full-`。其中“非流式,内容丢弃”是今天连半截都拿不到的；“流式与否未知”在第 1 步之前无法再细分。
-- “疑似:只有思考没有正文”“疑似:达到上限(只有思考)”多：思考耗尽重发有用；也可以检查客户端是否恒发最高思考强度。
+- “疑似:只有思考没有正文”“疑似:达到上限(只有思考)”多：思考耗尽重发有用（只对带 `long-`、`full-` 的请求做）；也可以检查客户端是否恒发最高思考强度。
+- “上限:写到客户端给的上限(没有正文,按设计如实length)”：不带前缀的请求，思考把客户端给的最大输出用完（渠道测试、标题生成一类常给 16 到几百），与官网相同，不算疑似没写完。多而用户抱怨空回复时，让客户端调大最大输出或不设，或在管理页调高 `MIN_OUTPUT_TOKENS`。“上限:写到长度上限(只有函数调用,…)”是交出函数调用之后写满，同样按设计。
 - “上限:写到客户端上限(有正文,按设计如实length)”多，并且“顶到上限”多：建议这些用户用 `long-`、`full-`，或调大最大输出。
 - “疑似:交出后被上游拦截(…)”：已经输出之后被上游以拦截理由掐断，抗截断会从断开处接着写（内容类按拦截救援阶梯换写法，其他同一拦截原因连续 2 次就停，3.14.6），只有带 `long-`、`full-` 的请求会被救。阶梯上线前后各跑一次对照：拦截请求里 `partial` 的占比、`block_rewrite`、`block_skip`、`preamble` 的出现率、每个拦截请求的平均轮数与拦截按账号的分布。
 - “如实:硬性拦截”“如实:内容策略或语言”“如实:其他结束”：还没输出就被拦截，没有可续写的内容，按设计如实返回，只供了解占比。

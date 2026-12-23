@@ -18,7 +18,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
-// 访问日志的“最大输出”一栏写真正发送的值（见 aistudio/output_limit.go、api.SetAccessLogMaxOutputRaised）：真实的 aistudio.Client 接在假上游上，经公开协议入口
+// 访问日志的“最大输出”一栏写真正发送的值（见 aistudio/output_limit.go、api.SetAccessLogMaxOutputAdjusted；按官网分段时封顶见 plain_official_test.go）：真实的 aistudio.Client 接在假上游上，经公开协议入口
 // 发请求，把访问日志与上游收到的请求体核对
 
 // 测试目录里的模型：单轮上限 8192、65536 的文本模型，Omni（Interaction）与不发最大输出的 NB3
@@ -98,7 +98,7 @@ func outputLimitOmniRow(t *testing.T) []any {
 	return catalog[0][len(catalog[0])-1]
 }
 
-// outputLimitService 返回各账号目录为 rows（账号 → 目录行）的生成服务：MIN_OUTPUT_TOKENS 为默认的 60000，随机后缀打开（与默认配置相同），
+// outputLimitService 返回各账号目录为 rows（账号 → 目录行）的生成服务：MIN_OUTPUT_TOKENS 为 60000（原来的默认值），随机后缀打开（与默认配置相同），
 // 额度用完按 outputLimitLarge → outputLimitSmall 改用
 func outputLimitService(t *testing.T, upstream *outputLimitUpstream, rows map[string][][]any) (*trackedService, *aistudio.AccountPool) {
 	t.Helper()
@@ -167,7 +167,7 @@ func outputLimitPost(t *testing.T, service *trackedService, model, extra string)
 
 // outputLimitDiag 照 tools/diag_truncation.sh 的 limit_of 从“最大输出”一栏取值，取不出时为 0
 func outputLimitDiag(text string) int {
-	match := regexp.MustCompile(`已提高到\s*(\d+)`).FindStringSubmatch(text)
+	match := regexp.MustCompile(`已(?:提高|封顶)到\s*(\d+)`).FindStringSubmatch(text)
 	if match == nil {
 		match = regexp.MustCompile(`^\s*(\d+)`).FindStringSubmatch(text)
 	}

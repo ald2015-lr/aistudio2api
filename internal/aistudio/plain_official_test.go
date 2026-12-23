@@ -140,7 +140,7 @@ func TestPlainOfficialNoCapability(t *testing.T) {
 
 // TestPlainOfficialContinues 客户端最大输出超过 32768 时按官网分段：第 0 轮上限 32768、field 46 为 1、省略 field 11（根数组到 field 5 为止），第 1 轮
 // 按累计上限、带续写 token（根数组 17 项）；正文接成一条流，用量合并一次，照上游的结束原因结束、不带真实原因。阈值按客户端原值与 32768 比，
-// 与目录单轮上限无关；总上限先套用最大输出下限（不超过目录单轮上限），再截到续写总量
+// 与目录单轮上限无关；总上限先套用最大输出下限（不超过目录单轮上限），再封顶到 65536（目录单轮上限更高的为单轮上限）
 func TestPlainOfficialContinues(t *testing.T) {
 	for _, test := range []struct {
 		name                     string
@@ -156,7 +156,12 @@ func TestPlainOfficialContinues(t *testing.T) {
 		{name: "目录65536客户端40000由下限抬到60000", single: 65536, clientMax: 40000, floor: 60000, code: 2, second: 60000, total: 60000},
 		{name: "下限关闭客户端40000", single: 65536, clientMax: 40000, floor: 0, code: 2, second: 40000, total: 40000},
 		{name: "下限关闭刚过阈值", single: 32768, clientMax: 32769, floor: 0, code: 2, second: 32769, total: 32769},
-		{name: "客户端2000000截到续写总量", single: 32768, clientMax: 2000000, floor: 60000, code: 2, second: 65536, total: 1048576},
+		{name: "客户端恰好65536", single: 32768, clientMax: 65536, code: 2, second: 65536, total: 65536},
+		{name: "客户端65537封顶到65536", single: 32768, clientMax: 65537, code: 2, second: 65536, total: 65536},
+		{name: "客户端2000000封顶到65536", single: 32768, clientMax: 2000000, floor: 60000, code: 2, second: 65536, total: 65536},
+		{name: "目录65536客户端2000000封顶到65536", single: 65536, clientMax: 2000000, code: 2, second: 65536, total: 65536},
+		{name: "目录131072客户端100000不封顶", single: 131072, clientMax: 100000, code: 2, second: 65536, total: 100000},
+		{name: "目录131072客户端2000000截到单轮上限", single: 131072, clientMax: 2000000, code: 2, second: 65536, total: 131072},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got := plainOfficialGenerate(t, test.single, true, &test.clientMax, test.floor, &longUpstream{streams: plainOfficialTwoRounds(test.code)})
@@ -616,7 +621,7 @@ func TestPlainOfficialBuildUnchanged(t *testing.T) {
 	}
 }
 
-// TestPlainOfficialPlan 续写计划表：不带前缀的请求只在模型有能力码 91、客户端原值超过 32768 时建官网计划（总上限套用下限、截到续写总量），排除条件与抗截断关闭的
+// TestPlainOfficialPlan 续写计划表：不带前缀的请求只在模型有能力码 91、客户端原值超过 32768 时建官网计划（总上限套用下限、封顶到 65536），排除条件与抗截断关闭的
 // long- 相同；带前缀的请求与 PlainOfficialCandidate 为假的请求不建
 func TestPlainOfficialPlan(t *testing.T) {
 	single32768 := GenerationDefaults{MaxOutputTokens: 32768, ContinuedOutputTokens: 1048576}
@@ -646,7 +651,13 @@ func TestPlainOfficialPlan(t *testing.T) {
 	}{
 		{name: "目录32768客户端60000", request: request(60000, nil), defaults: single32768, candidate: true, total: 60000},
 		{name: "目录65536客户端32769由下限抬到60000", request: request(32769, nil), defaults: single65536, candidate: true, total: 60000},
-		{name: "客户端超过续写总量", request: request(2000000, nil), defaults: single32768, candidate: true, total: 1048576},
+		{name: "客户端超过65536", request: request(2000000, nil), defaults: single32768, candidate: true, total: 65536},
+		{name: "单轮上限高于65536时为单轮上限", request: request(2000000, nil), candidate: true, total: 100000,
+			defaults: GenerationDefaults{MaxOutputTokens: 100000, ContinuedOutputTokens: 1048576}},
+		{name: "续写总量低于65536时为续写总量", request: request(2000000, nil), candidate: true, total: 40000,
+			defaults: excluded(func(d *GenerationDefaults) { d.ContinuedOutputTokens = 40000 })},
+		{name: "默认总上限不影响普通请求", request: request(2000000, func(r *GenerateRequest) { r.LongOutputDefaultTokens = 262144 }),
+			defaults: single32768, candidate: true, total: 65536},
 		{name: "客户端32768", request: request(32768, nil), defaults: single32768},
 		{name: "小值由下限抬到60000", request: request(1000, nil), defaults: single65536},
 		{name: "没给", request: request(0, nil), defaults: single32768},

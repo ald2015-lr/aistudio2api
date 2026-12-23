@@ -25,7 +25,7 @@ const plainOfficialModelID = "plain-official-test"
 var plainOfficialAccounts = []string{"alice@example.com", "bob@example.com"}
 
 // plainOfficialService 返回接在 upstream（按调用顺序返回响应）上的生成服务：两个账号，目录里只有 plainOfficialModelID（支持函数声明），MIN_OUTPUT_TOKENS 为
-// 默认的 60000。与正式运行一样经 PooledService 发送（在那里建立工具约束等）
+// 60000（原来的默认值，运营者自己调高时照样生效）。与正式运行一样经 PooledService 发送（在那里建立工具约束等）
 func plainOfficialService(t *testing.T, upstream *longRuntimeUpstream) *trackedService {
 	t.Helper()
 	upstream.literal = true
@@ -245,6 +245,51 @@ func TestPlainOfficialEndpoints(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// TestPlainOfficialTotalCap 客户端最大输出超过 65536 时按 65536 分两段发送：上游还要求续写也不再发，客户端按长度结束；请求日志在发送前写一行，访问日志写实际的
+// 总上限（request.started 在选号之前写，只有客户端的值），诊断脚本从这一栏取出的就是总上限。恰好 65536 时不写。LONG_OUTPUT_MAX_TOKENS 不影响普通请求
+func TestPlainOfficialTotalCap(t *testing.T) {
+	const note = "INFO 客户端最大输出 %s 超过普通请求的总上限 65536，按 65536 分段发送"
+	want := []plainOfficialSent{{max: float64(32768), field46: float64(1)}, {max: float64(65536), field46: float64(1), token: "tok-1"}}
+	for _, endpoint := range plainOfficialEndpoints {
+		for _, limit := range []string{"65536", "65537", "1048576"} {
+			for _, longTotal := range []int{0, 262144} {
+				t.Run(fmt.Sprintf("%s/%s/%d", endpoint.name, limit, longTotal), func(t *testing.T) {
+					upstream := &longRuntimeUpstream{streams: []string{
+						plainOfficialFrames("第一段的正文，", 22, "tok-1", 32768), plainOfficialFrames("第二段写到上限", 22, "tok-2", 32768),
+						plainOfficialFrames("不应再发", 1, "", 20),
+					}}
+					service := plainOfficialService(t, upstream)
+					service.setLongOutput(true, longTotal)
+					admin := &outputLimitAdmin{}
+					recorder, entries := postFallbackTo(t, api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin}), &admin.accessLogCapture,
+						endpoint.path, endpoint.body(fmt.Sprintf(`,%q:%s`, endpoint.key, limit)))
+					if recorder.Code != http.StatusOK || len(entries) != 1 || len(admin.started) != 1 {
+						t.Fatalf("状态 %d，访问日志 %d 条: %s", recorder.Code, len(entries), recorder.Body)
+					}
+					if sends := plainOfficialSends(t, upstream); !samePlainOfficialSends(sends, want) {
+						t.Fatalf("上游 %+v，期望 %+v", sends, want)
+					}
+					checkPlainOfficialReply(t, endpoint.name, recorder.Body.String(), "第一段的正文，第二段写到上限", 65536)
+					logged, notes := limit, []string(nil)
+					if limit != "65536" {
+						logged, notes = limit+"，已封顶到 65536", []string{fmt.Sprintf(note, limit)}
+					}
+					entry := entries[0]
+					if entry.MaxOutputTokens != logged || admin.started[0].MaxOutputTokens != limit || outputLimitDiag(entry.MaxOutputTokens) != 65536 {
+						t.Fatalf("最大输出一栏 = %q（开始 %q），期望 %q（开始 %q）", entry.MaxOutputTokens, admin.started[0].MaxOutputTokens, logged, limit)
+					}
+					if lines := progressMessages(service, "客户端最大输出"); fmt.Sprint(lines) != fmt.Sprint(notes) {
+						t.Fatalf("请求日志 = %q，期望 %q", lines, notes)
+					}
+					if entry.Rounds != 2 || entry.FinishReason != "max_tokens" || !progressLogged(service, "总上限=65536 | 下一步=结束（达到输出总上限）") {
+						t.Fatalf("访问日志 轮数=%d 结束=%q: %v", entry.Rounds, entry.FinishReason, serviceLogMessages(service.requests))
+					}
+				})
+			}
 		}
 	}
 }
