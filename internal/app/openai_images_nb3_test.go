@@ -84,12 +84,12 @@ func TestNB3OpenAIImagesApp(t *testing.T) {
 		}
 	}
 
-	// Build：背景与任务都不带，只有宽高比与尺寸，写一行说明（假上游只回文字，响应照旧 502）
+	// Build：背景与任务都不带，只有宽高比与尺寸，写一行说明（假上游只回文字，响应为 400）
 	upstream := &longRuntimeUpstream{streams: []string{buildStreamOf([]string{"好的"}, "STOP", "", false)}}
 	service := nb3BuildService(t, upstream, nb3AppRow(full, nil))
 	recorder, _ := nb3AppPost(t, service, path, openAIImagesAppBody(nb3AppID, `,"size":"1024x1024","background":"opaque","output_format":"svg"`))
 	sent := upstream.sentBodies()
-	if recorder.Code != http.StatusBadGateway || len(sent) != 1 || strings.Contains(sent[0], "opaque") || strings.Contains(sent[0], "svg") ||
+	if recorder.Code != http.StatusBadRequest || len(sent) != 1 || strings.Contains(sent[0], "opaque") || strings.Contains(sent[0], "svg") ||
 		!strings.Contains(sent[0], `\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"1K\"}`) || !progressLogged(service, nb3AppBuildImageNote) {
 		t.Fatalf("Build：状态 %d，请求体 %v，说明 %v", recorder.Code, sent, serviceLogMessages(service.requests))
 	}

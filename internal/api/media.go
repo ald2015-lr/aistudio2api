@@ -50,7 +50,7 @@ func (s *server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIInvalid(w, err)
 		return
 	}
-	if message := request.invalid(); message != "" {
+	if message := s.openAIImagesInvalid(r.Context(), request); message != "" {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", message)
 		return
 	}
@@ -63,13 +63,17 @@ func (s *server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	s.respondOpenAIImages(w, r, request, generateRequest, convert)
 }
 
-// invalid 检查 model、prompt 与 n，返回英文错误说明，没有错误时为空串
-func (request openAIImageRequest) invalid() string {
-	if request.Model == "" || strings.TrimSpace(request.Prompt) == "" {
+// openAIImagesInvalid 检查 model、prompt 与 n，返回英文错误说明，没有错误时为空串。目录里列出、却不是图片模型的，n 仍只能是 1，错误文字与原先相同
+func (s *server) openAIImagesInvalid(ctx context.Context, request openAIImageRequest) string {
+	switch {
+	case request.Model == "" || strings.TrimSpace(request.Prompt) == "":
 		return "model and prompt are required"
-	}
-	if request.N != 0 && request.N != 1 {
+	case request.N == 0 || request.N == 1:
+		return ""
+	case !s.openAIImagesModel(ctx, request.Model):
 		return "AI Studio image models generate one image per request"
+	case request.N < 0 || request.N > openAIImageMaxCount:
+		return fmt.Sprintf("n must be between 1 and %d", openAIImageMaxCount)
 	}
 	return ""
 }
@@ -94,80 +98,43 @@ func (request openAIImageRequest) generateRequest(parts []aistudio.Part) aistudi
 	}
 }
 
-// respondOpenAIImages 发送整理好的生成请求，把结果写成 OpenAI Images 的响应；convert 为要在本机转换的输出格式（没有时为 nil）
+// respondOpenAIImages 发送整理好的生成请求（n 大于 1 时依次发几次再合并，见 openai_image_result.go），把结果写成 OpenAI Images 的响应；convert 为要在
+// 本机转换的输出格式（没有时为 nil）
 func (s *server) respondOpenAIImages(
 	w http.ResponseWriter, r *http.Request, request openAIImageRequest, generateRequest aistudio.GenerateRequest, convert *outputImageFormat,
 ) {
-	events, err := s.service.Generate(r.Context(), generateRequest)
+	imageModel := s.openAIImagesModel(r.Context(), request.Model)
+	result, err := s.generateOpenAIImages(r.Context(), generateRequest, max(request.N, 1), convert, imageModel)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
 			writeOpenAIRequestError(w, err)
 		}
 		return
 	}
-	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
-	events = convertImageEvents(r.Context(), events, convert)
-	// NB3 输出图片的思考签名在本进程登记，客户端之后在聊天接口里接着改这张图时还原（见 image_signature.go）；其他模型原样返回同一个 channel
-	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), request.Model))
-	result, err := consumeEvents(r.Context(), events, nil)
-	if err != nil {
-		if shouldWriteRequestError(r, err) {
-			writeOpenAIRequestError(w, err)
-		}
-		return
+	if result.missingSVG {
+		reportImageSVGMissing(r.Context())
 	}
 	// 每张图同时带 b64_json 与 url（data URI，图片总是内联返回、不存成本服务链接）：gpt-image 客户端默认读 b64_json，
 	// 旧的 DALL·E 写法读 url；response_format 明确要求其中一种时只给那一种（其他取值与原先一样只给 url）
 	format := strings.ToLower(strings.TrimSpace(request.ResponseFormat))
-	images := result.media
 	svg := openAIImageSVGRequested(generateRequest)
-	if svg {
-		images = svgMediaFirst(images)
-	}
-	data := make([]map[string]any, 0, len(images))
 	actualFormat := ""
-	for _, media := range images {
-		if !strings.HasPrefix(media.MIME, "image/") || len(media.Data) == 0 {
-			continue
-		}
-		encoded := base64.StdEncoding.EncodeToString(media.Data)
-		item := map[string]any{}
-		if format == "" || format == "b64_json" {
-			item["b64_json"] = encoded
-		}
-		if format != "b64_json" {
-			item["url"] = "data:" + media.MIME + ";base64," + encoded
-		}
-		if result.text.Len() > 0 {
-			item["revised_prompt"] = result.text.String()
-		}
+	for _, picture := range result.images {
 		if actualFormat == "" {
-			actualFormat = imageOutputFormat(media.MIME)
+			actualFormat = imageOutputFormat(picture.MIME)
 			if svg && actualFormat == "svg+xml" {
 				actualFormat = "svg"
 			}
 		}
-		data = append(data, item)
 	}
-	if len(data) == 0 {
-		message := "The model did not return an image"
-		if reason := result.finishReason; reason != "" && reason != "stop" {
-			message += ": finish reason " + reason
-		}
-		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", message)
-		return
+	if strings.TrimSpace(request.OutputFormat) == "" {
+		actualFormat = ""
 	}
-	if svg && actualFormat != "svg" {
-		reportImageSVGMissing(r.Context())
+	body := openAIImagesBody{
+		created: time.Now().Unix(), images: result.images, b64: format == "" || format == "b64_json", url: format != "b64_json",
+		outputFormat: actualFormat, usage: openAIImageUsage(result.usages, generateRequest.Contents),
 	}
-	response := map[string]any{"created": time.Now().Unix(), "data": data}
-	if strings.TrimSpace(request.OutputFormat) != "" && actualFormat != "" {
-		response["output_format"] = actualFormat
-	}
-	if usage := openAIImageUsage(result.usage, generateRequest.Contents); usage != nil {
-		response["usage"] = usage
-	}
-	writeJSON(w, http.StatusOK, response)
+	body.write(w)
 }
 
 // imageOutputFormat 返回图片 MIME 对应的 gpt-image output_format 写法（png、jpeg、webp 等，即 image/ 之后的子类型）
@@ -179,20 +146,31 @@ func imageOutputFormat(mimeType string) string {
 	return strings.TrimPrefix(mediaType, "image/")
 }
 
-// openAIImageUsage 按 gpt-image 的写法返回用量：输出为图片（含思考）的 token；上游没有给用量时返回 nil，响应不带 usage。input_tokens_details：
-// 只有文字提示词时全部算文字；contents 带图片（图片编辑）时上游只给合计，文字按本地分词估算（不超过合计），其余算图片
-func openAIImageUsage(usage *aistudio.Usage, contents []aistudio.Content) map[string]any {
-	if usage == nil {
+// openAIImageUsage 按 gpt-image 的写法返回各次生成合计的用量：输出为图片（含思考）的 token；上游没有给用量时返回 nil，响应不带 usage。
+// input_tokens_details：只有文字提示词时全部算文字；contents 带图片（图片编辑）时上游只给合计，文字按本地分词估算（不超过合计），其余算图片
+func openAIImageUsage(usages []*aistudio.Usage, contents []aistudio.Content) map[string]any {
+	if len(usages) == 0 {
 		return nil
 	}
-	input, output := inputTokens(usage), outputTokens(usage)
-	total := usage.TotalTokens
-	if total <= 0 {
-		total = input + output
+	words, media := textOnlyContents(contents)
+	estimated := int64(0)
+	if media {
+		estimated = aistudio.EstimatedInputTokens(aistudio.GenerateRequest{Contents: words})
 	}
-	text := input
-	if words, media := textOnlyContents(contents); media {
-		text = min(aistudio.EstimatedInputTokens(aistudio.GenerateRequest{Contents: words}), input)
+	var input, output, total, text int64
+	for _, usage := range usages {
+		spent, produced := inputTokens(usage), outputTokens(usage)
+		input, output = input+spent, output+produced
+		if usage.TotalTokens > 0 {
+			total += usage.TotalTokens
+		} else {
+			total += spent + produced
+		}
+		if media {
+			text += min(estimated, spent)
+		} else {
+			text += spent
+		}
 	}
 	return map[string]any{
 		"input_tokens": input, "output_tokens": output, "total_tokens": total,

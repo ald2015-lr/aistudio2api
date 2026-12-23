@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"slices"
 	"strings"
@@ -208,29 +207,9 @@ func svgMedia(media aistudio.Media) bool {
 	return imageBaseMIME(media.MIME) == imageMIMESVG
 }
 
-// svgMediaFirst 把 SVG 排到前面、其余保持顺序，不改动传入的切片：官方说明分层 SVG 的回复先 SVG、后 PNG 预览，网页协议的顺序没有证实；只读第一张
-// 图片的客户端据此拿到 SVG
-func svgMediaFirst(media []aistudio.Media) []aistudio.Media {
-	var svg, others []aistudio.Media
-	for _, item := range media {
-		if svgMedia(item) {
-			svg = append(svg, item)
-		} else {
-			others = append(others, item)
-		}
-	}
-	return append(svg, others...)
-}
-
-// reportImageSVGMissing 把“要求了 SVG、回复里没有”写进排查记录与运行日志（WARN，带请求 ID）。事件已经读完，不能再写请求说明；请求照常成功，
-// 不写请求日志的错误列（那会按失败记）
+// reportImageSVGMissing 把“要求了 SVG、回复里没有”写进排查记录与运行日志（见 reportImageNote）
 func reportImageSVGMissing(ctx context.Context) {
-	requestID := ""
-	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
-		requestID = metadata.id()
-	}
-	aistudio.TraceFromContext(ctx).Note(imageSVGMissingNote)
-	slog.Warn(imageSVGMissingNote, "request_id", requestID)
+	reportImageNote(ctx, imageSVGMissingNote)
 }
 
 // 按 size 换成最接近的宽高比、分辨率时写进请求日志的说明（docs/logging.md “API 请求”一节），所有模型共用

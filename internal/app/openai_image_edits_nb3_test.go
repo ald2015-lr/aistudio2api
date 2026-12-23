@@ -191,7 +191,7 @@ func TestImageEditsChannelsApp(t *testing.T) {
 	// 图片原样内联（假上游不支持 Drive）
 	service.service = imageV3GoldenClient{service.service.(*aistudio.Client)}
 	recorder, _ := nb3AppPost(t, service, path, imageEditAppBody(nb3AppID, mask, small))
-	if sent := build.sentBodies(); recorder.Code != http.StatusBadGateway || len(sent) != 1 || strings.Contains(sent[0], "imageSize") || strings.Contains(sent[0], "auto") ||
+	if sent := build.sentBodies(); recorder.Code != http.StatusBadRequest || len(sent) != 1 || strings.Contains(sent[0], "imageSize") || strings.Contains(sent[0], "auto") ||
 		!strings.Contains(sent[0], base64.StdEncoding.EncodeToString(small)) || !strings.Contains(sent[0], "edit mask for the base image") {
 		t.Fatalf("Build：状态 %d，请求体 %v", recorder.Code, sent)
 	}

@@ -924,6 +924,7 @@ INFO  service  已给模型历史里的图片还原本服务登记的思考签�
 | `图片 size <WxH> 按最接近的分辨率 <512/2K/4K/8K> 发送` | 同上，按面积推断出的分辨率不是 1K（客户端写了 `quality` 时以 `quality` 为准，不记这一行）。8K 只有 NB3 且模型目录列出 8K 时才选得到 |
 | `Nano Banana 3 不支持 512 分辨率（官方说明），按最小的 1K 发送` | NB3 的 `/v1/images/generations` 请求没写 `quality`（或为 `auto`），`size` 更接近 512（如 `512x512`、`256x256`）：按 1K 发送，不写上一行。其他入口写 512 时同一行由选中的账户记，见下文图片模型按所选账户的目录行发送的一节 |
 | `图片 quality max 对应 8K，模型目录没有列出 8K，按 4K 发送` | NB3 的 `/v1/images/generations` 请求的 `quality` 为 `max`，合并目录没有给这个模型列出 8K |
+| `图片 n=<N>，依次生成后合并成一个响应：第 <K> 次` | 级别为 INFO。`/v1/images/generations`、`/v1/images/edits` 的 `n` 大于 1：本服务依次生成 `n` 次，每次开始时写一行，都在同一个请求 ID 下（规则见 [protocol.md](protocol.md#没有图片与多张图片)）。上面与下面这些协议层的说明只在第一次写；按所选账户写的说明（见下文）每次生成各写各的 |
 | `/v1/images/edits 的 markup（画在图上的标记）不支持，已忽略；图片、mask 与提示词照常发送` | 图片编辑请求带了 OpenAI 的 `markup`（盖在第一张图上的标记层）：模型没有对应的输入，不发送。要圈出位置时用 `mask`，或把标记直接画在图片上再传 |
 | `image_generation 工具的 input_image_mask 不支持，已忽略，遮罩之外也可能改动；只改一部分请用 /v1/images/edits` | 图片模型的 Responses 请求在 `image_generation` 工具里写了 `input_image_mask`：不发送，其余设置照常生效 |
 | `input 里的 image_generation_call 没有可用的图片内容，本服务也没有保存那次回复，已跳过，模型看不到这几张图片：<张数> 张` | 图片模型的 Responses 请求在 `input` 里放回了上一轮的图片（`image_generation_call`，或引用它的 `item_reference`），却还原不到：没有 `result`、内容不是图片，按 `id` 也查不到（那次请求写了 `store:false`，那次回复与接着它的响应都已淘汰，或不是本服务的 ID）。客户端要么带上 `result`，要么去掉 `store:false`。规则见 [protocol.md](protocol.md#responses-的出图写法) |
@@ -964,7 +965,15 @@ NB3 的本机输出格式转换（见 [protocol.md](protocol.md#图片设置nb3)
 | `图片转码失败，本次按模型原样返回: <原因>` | 解码或编码失败（例如模型给了 webp 或内容残缺的图片），`<原因>` 为读取尺寸、解码或编码的错误 |
 | `图片超过本机转换像素上限，本次按模型原样返回` | 图片宽×高超过 2000 万像素，不在本机转换 |
 
-NB3 的 `/v1/images/generations`、`/v1/images/edits` 或 Responses 的 `image_generation` 工具要求 `output_format` 为 `svg`（分层 SVG 任务），模型回了图片却没有 SVG 时（官方说明可能只有 PNG 预览；这次的账户或通道没有发送任务时也一样，另有说明），排查记录与运行日志（WARN，带 `request_id`）写一行 `要求了 output_format svg，回复里没有 SVG，按模型给的图片返回（响应的 output_format 为实际格式）`。请求照常成功，不写错误列、不按失败记。
+NB3 的 `/v1/images/generations`、`/v1/images/edits` 或 Responses 的 `image_generation` 工具要求 `output_format` 为 `svg`（分层 SVG 任务），模型回了图片却没有 SVG 时（官方说明可能只有 PNG 预览；这次的账户或通道没有发送任务时也一样，另有说明），排查记录与运行日志（WARN，带 `request_id`）写一行 `要求了 output_format svg，回复里没有 SVG，按模型给的图片返回（响应的 output_format 为实际格式）`。请求照常成功，不写错误列、不按失败记。`n` 大于 1 时有任何一次缺 SVG 就写，仍只写一行。
+
+`/v1/images/generations`、`/v1/images/edits` 的 `n` 大于 1，第一次出了图、之后有几次没成功时，已生成的图片照常返回（200），排查记录与运行日志（WARN，带 `request_id`）写一行 `图片 n 次生成没有全部成功，已生成的照常返回（响应的 data 比 n 少）`，后面接 `n` 与各次的原因：没有图片的为 `第 <K> 次上游没有给图片（…）`（跳过、接着生成），出错的为 `第 <K> 次出错，不再继续: <错误>`（错误最多 300 字）。请求按成功记，不写错误列；用量含没有出图的那几次。
+
+```text
+WARN  图片 n 次生成没有全部成功，已生成的照常返回（响应的 data 比 n 少） | n=4 | 第 2 次上游没有给图片（结束原因 image_safety） | 第 3 次上游没有给图片（结束原因 stop），模型写了 44 字
+```
+
+这两个接口没有得到图片、按 400（内容拦截，或模型只回了文字）或 502 返回时，请求日志与用量账本的错误列写 `上游没有给图片（结束原因 <原因>）`，模型写了文字时加 `，模型写了 <N> 字`。只写字数，不写模型的原话（客户端收到的错误里有）；上游的结束说明另有一行“上游结束说明”。
 
 Anthropic `max_tokens` 为 `0` 的预热请求不调用上游、不进入生成服务，没有请求进度；请求结果写一行 INFO `预热完成（max_tokens 为 0，未调用上游，不计入用量账本）`（带模型、没有账户，状态 `completed`；模型不存在的 404 照常记“请求失败”），预热请求（含这类 404）都不写入用量账本，开启 `REQUEST_BODY_LOG` 时也不保存正文；排查记录（`/trace/`）的时间线写一行 `max_tokens 为 0：只做提示缓存预热，不调用上游，返回空内容、stop_reason 为 max_tokens（input_tokens 为本地估算）`。
 

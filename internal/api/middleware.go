@@ -23,7 +23,9 @@ import (
 type accessLogContextKey struct{}
 
 type accessLogMetadata struct {
-	mu           sync.Mutex
+	mu sync.Mutex
+	// parent 只在一个请求里再发的生成自己的那一份上有（见 childAccessLog），为请求的那一份；建立后不再改
+	parent       *accessLogMetadata
 	admin        AdminService
 	method       string
 	path         string
@@ -174,6 +176,67 @@ type accessLogSnapshot struct {
 	warmup          bool
 	disconnect      *accessDisconnect
 	truncation      accessTruncation
+}
+
+// accessLogOf 返回 context 上的请求日志数据，没有时为 nil
+func accessLogOf(ctx context.Context) *accessLogMetadata {
+	metadata, _ := ctx.Value(accessLogContextKey{}).(*accessLogMetadata)
+	return metadata
+}
+
+// childAccessLog 给同一个请求里再发的一次生成（OpenAI Images 的 n 大于 1）单独一份请求日志数据，读完它的结果后由 absorb 并入请求的那一份。生成服务
+// 按“一个请求一次生成”写用量、错误与账户，后一次会盖掉前一次；以错误结束的那次还会在协议层读到错误之后再写一次错误，共用一份时已经成功的请求会
+// 被记成失败。请求 ID 相同，不再写 request.started。没有请求日志时返回原来的 context 与 nil
+func childAccessLog(ctx context.Context) (context.Context, *accessLogMetadata) {
+	parent := accessLogOf(ctx)
+	if parent == nil {
+		return ctx, nil
+	}
+	parent.mu.Lock()
+	child := &accessLogMetadata{
+		parent: parent, started: true, startedAt: time.Now(), startedModel: parent.startedModel, requestID: parent.requestID,
+		method: parent.method, path: parent.path, pool: parent.pool, authorized: parent.authorized,
+	}
+	parent.mu.Unlock()
+	return context.WithValue(ctx, accessLogContextKey{}, child), child
+}
+
+// absorb 把再发的一次生成的记录并入请求的那一份：用量、上游字节、排队与 proof 时间相加，未成功的上游尝试接在后面；这次生成成功时账户、通道、模型与
+// 结束原因改记这一次的，还没有错误时补上它的（图片没有转换格式等，请求照常成功）。生成了几次的请求测不出生成速度，不写
+func (metadata *accessLogMetadata) absorb(child *accessLogMetadata, succeeded bool) {
+	round := child.snapshot()
+	metadata.mu.Lock()
+	defer metadata.mu.Unlock()
+	metadata.firstOutput = 0
+	metadata.upstreamBytes += round.upstreamBytes
+	metadata.queueWait += round.queueWait
+	metadata.proof += round.proof
+	metadata.truncation.outBytes += round.truncation.outBytes
+	metadata.attempts = append(metadata.attempts, round.attempts...)
+	if round.usage != nil {
+		var total aistudio.Usage
+		if metadata.usage != nil {
+			total = *metadata.usage
+		}
+		total.InputTokens += round.usage.InputTokens
+		total.OutputTokens += round.usage.OutputTokens
+		total.ReasoningTokens += round.usage.ReasoningTokens
+		total.ToolTokens += round.usage.ToolTokens
+		total.TotalTokens += round.usage.TotalTokens
+		metadata.usage = &total
+	}
+	if !succeeded {
+		return
+	}
+	metadata.model, metadata.fallbackFrom = round.model, round.fallbackFrom
+	metadata.account, metadata.channel, metadata.extra = round.account, round.channel, round.extra
+	metadata.finishReason = round.finishReason
+	if round.servedModel != "" {
+		metadata.servedModel = round.servedModel
+	}
+	if metadata.err == "" {
+		metadata.err = round.requestErr
+	}
 }
 
 type accessLogResponseWriter struct {
@@ -745,8 +808,9 @@ func AddAccessLogProof(ctx context.Context, duration time.Duration) {
 
 // MarkAccessLogUpstreamEvent 记下上游最近一次事件的时刻（生成服务每转发一个上游事件调用一次）：客户端断开时据此写出断开前上游静默了多久
 func MarkAccessLogUpstreamEvent(ctx context.Context) {
-	if metadata, ok := ctx.Value(accessLogContextKey{}).(*accessLogMetadata); ok {
-		metadata.lastUpstreamEvent.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	for metadata := accessLogOf(ctx); metadata != nil; metadata = metadata.parent {
+		metadata.lastUpstreamEvent.Store(now)
 	}
 }
 

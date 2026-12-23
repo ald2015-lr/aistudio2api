@@ -336,6 +336,17 @@ func imageOutputModel(model aistudio.Model) bool {
 	return model.Capabilities["image_route"] && !model.Capabilities["video_route"]
 }
 
+// imageReplyModel 判断目录行的模型是不是用图片回复，只用来决定响应怎么写、/v1/images 能不能一次要几张：imageOutputModel 的都算；只在 Build 通道可用的
+// 模型目录行没有路由能力（见 aistudio.ParseBuildModels），看起来与文本模型一样，图片模型按名称认（含 image 或 nano-banana，与 buildOnlyLevelModel 排除
+// 图片模型同样只能看名称），其余按不是图片模型，文本模型的响应因此不变。图片设置与工具照旧只看 imageOutputModel：没有目录信息时不知道该怎么换算
+func imageReplyModel(model aistudio.Model) bool {
+	if imageOutputModel(model) {
+		return true
+	}
+	name := strings.ToLower(model.ID)
+	return buildOnlyModel(model) && isTextChatModel(model) && (strings.Contains(name, "image") || strings.Contains(name, "nano-banana"))
+}
+
 // noteModelName 返回说明里写的模型名（model、ok 为查到的目录行）：目录 ID；查不到时为请求的名称，末尾的 [1m] 按 applyModelAlias 的去法去掉，
 // 模型名解析前后写的说明一致
 func noteModelName(model aistudio.Model, ok bool, requested string) string {

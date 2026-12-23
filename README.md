@@ -705,6 +705,9 @@ curl http://127.0.0.1:2048/v1/images/generations \
 
 `size` 接受任意 `宽x高`（如 gpt-image、DALL·E 的 `1024x1792`、`1792x1024`、`512x512`），按模型目录取最接近的宽高比与分辨率档（1K、2K、4K 等）发送，不缩放、不裁切、不转码，返回的图片是模型这一档的实际尺寸；`1024x1024`、`1536x1024`、`1024x1536` 与 `auto` 与原先相同。不写 `response_format` 时每张图同时带 `b64_json` 与 `url`（data URI），写了 `b64_json` 或 `url` 时只给那一种；响应带 `usage`。`output_format`（`png`、`jpeg`、`webp`）不转码，响应的 `output_format` 写实际格式；`output_compression`、`background` 等其他 gpt-image 字段接受并忽略。
 
+- **一次要几张**：`n` 可以是 1 到 4。上游一次只给一个结果，所以由本服务依次生成、再合并成一个响应，耗时与用量是几次的合计，客户端的超时要按 `n` 加长。第一次就没有成功时返回错误，不再生成；之后某一次没有出图就跳过，遇到额度用完、超时等错误就停下，这两种情况都返回 200 和已经生成的图片，`data` 比 `n` 少，运行日志记一行。已经生成的图片在全部生成完之前都留在内存里，服务器内存小时，8K 透明图这类几十到一百多 MB 的大图不要一次要几张。
+- **没有出图**：提示词或图片被内容策略拦截，或者模型只回了文字（多半是拒绝）时返回 400，`code` 为 `content_policy_violation`，`message` 里有上游给的原因或模型的原话。同样的提示词重试多半没用，请改写提示词；原先返回 502，中转会反复重试。既没有图片也没有说明原因时仍返回 502，可以重试。
+
 Nano Banana 3 另外支持：
 
 - **尺寸**：`size` 最接近 1K 时按 1K 出图（原先没有写明分辨率，`1024x1024` 实际出 2K 图）；`size`、`quality` 都不写时照旧为官网默认的 2K。模型目录列出 8K 时，`8192x8192` 一类的 `size` 可以选到 8K。
@@ -785,7 +788,7 @@ curl http://127.0.0.1:2048/v1/images/edits \
 
 - **图片**：multipart 用 `image` 或 `image[]` 上传，可以重复，要改的图放第一张，其余作参考（官方建议不超过 14 张）。JSON 写成 `"images":[{"image_url":"data:image/png;base64,..."}]`，`image_url` 也可以是 https 地址，或者用 `{"file_id":"..."}` 引用 `/v1/files` 上传的文件。支持 PNG、JPEG、WebP、HEIC，GIF 取第一帧。
 - **遮罩 `mask`**：可以不写。照 OpenAI 的写法，PNG 里完全透明的地方是要改的，大小与第一张图片相同；本服务把它换成黑白图、配上说明一起发给模型。没有透明部分的 PNG（例如黑白遮罩）返回 400。**遮罩是很强的提示，不保证精确到像素**：遮罩之外也可能有细小变化，要求一点不变时，请在客户端把遮罩外的部分换回原图。遮罩要在本机读取，所以不收 https 地址。
-- **其他字段**：`size`、`quality`、`background`、`output_format`、`output_compression`、`response_format` 与上面的图片生成相同，`n` 只能是 1，不支持 `stream`；`markup` 忽略，请求日志记一行。
+- **其他字段**：`size`、`quality`、`background`、`output_format`、`output_compression`、`response_format`、`n` 与上面的图片生成相同，没有出图时的错误也相同；不支持 `stream`；`markup` 忽略，请求日志记一行。
 - **Nano Banana 3 的尺寸**：`size` 与 `quality` 都不写（或为 `auto`）时，输入图片都在 1K（约 1024×1024 的面积）以内就不指定分辨率，官方说明这时按原图的大小出图（说的是公开 API，AI Studio 网页是否一样没有证实）；有更大的图，或看不出大小的图（https 地址、`file_id`、HEIC）时按 2K 出图。要更大的结果就写明 `size` 或 `quality`。
 
 ### 视频生成 (Veo)
@@ -1786,6 +1789,7 @@ MINUTES=180 MODEL=gemini-3.8-flash bash tools/diag_cancel.sh
 | 输入超过模型 token 上限（提示词过长）等参数错误 | 400 | 谷歌原文（去掉 `[original: …]`、`(qos=…)` 等内部标记）；OpenAI 附 `code: context_length_exceeded`，Anthropic 以 `prompt is too long:` 开头 |
 | 输入超过账号的输入上限（部分账号的 Playground 与 Build 另有上限，如 131072 token，上游文案为 `The input token count exceeds the maximum number of tokens allowed 131072`） | 400 | 与安全拦截相同：`Prompt was blocked due to prohibited content. (blockReason: PROHIBITED_CONTENT)`，OpenAI 附 `code: content_policy_violation`，不向客户端暴露账号上限；上游按 429 返回时同样按 400 返回，不冷却账号，只改走 Build、改用更高权益账号各再试一次；管理日志仍记录“输入超过模型上限（提示词过长）” |
 | 输入被安全策略拦截 | 400 | 如 `Prompt was blocked due to prohibited content. (blockReason: PROHIBITED_CONTENT)` |
+| `/v1/images/generations`、`/v1/images/edits` 没有出图：图片被内容策略拦截，或模型只回了文字 | 400 | 如 `The generated image was blocked due to safety reasons. (finishReason: IMAGE_SAFETY)`（后面附上游的说明），或 `The model replied with text instead of an image: <模型的原话>`；`code: content_policy_violation`。既没有图片也没有说明原因时为 502 `The model did not return an image` |
 | 路径不存在或方法不对（如 `GET /v1/chat/completions`） | 404 | `Invalid URL (GET /v1/chat/completions)`，按路径所属协议的错误结构返回 |
 | `PRO_POOL=false` 时请求 `/pro` 或 `/trace/pro`（密钥校验之后） | 404 | `Invalid URL (POST /pro/v1/chat/completions): the /pro endpoints are disabled on this server.`，按路径所属协议的错误结构返回 |
 | 模型不存在（号池的模型目录里没有它） | 404 | `models/<模型> is not found for API version v1beta, …`；`PRO_POOL=true` 时默认地址请求的模型只有 Pro 或 Ultra 号池能服务的，末尾加 `This model is available through the /pro or /ultra endpoints.`（只写能服务它的入口，下一行同） |

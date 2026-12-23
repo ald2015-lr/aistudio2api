@@ -87,7 +87,7 @@ func (s *server) handleOpenAIImageEdits(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	request := edit.request
-	message := request.invalid()
+	message := s.openAIImagesInvalid(r.Context(), request)
 	switch {
 	case message != "":
 	case len(edit.images) == 0:

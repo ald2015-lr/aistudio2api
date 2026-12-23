@@ -376,7 +376,7 @@ func TestOpenAIImagesSVGHTTP(t *testing.T) {
 	}
 	// 一张图都没有：502，不写“没有 SVG”
 	logs.Reset()
-	service.events = []aistudio.Event{{Kind: aistudio.EventText, Text: "no"}, finish}
+	service.events = []aistudio.Event{finish}
 	recorder := postJSON(t, handler, "/v1/images/generations", `{"model":"`+imageOptionsNB3+`","prompt":"draw","output_format":"svg"}`, nil)
 	if recorder.Code != http.StatusBadGateway || strings.Contains(logs.String(), imageSVGMissingNote) {
 		t.Fatalf("没有图片：%d %s", recorder.Code, logs.String())

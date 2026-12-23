@@ -2073,8 +2073,8 @@ Gemini `GET /v1beta/models` 返回 `{"models":[...]}`，单模型路由直接返
 | `/v1/files` | multipart `file`、`purpose` | OpenAI file object |
 | `/v1/messages` | `model`、非空 `messages`、`max_tokens`（`0` 只做预热、不调用上游） | Anthropic message 或 message 事件 |
 | `:generateContent` / `:streamGenerateContent` | 非空 `contents` | Gemini candidates、usage 与 grounding metadata |
-| `/v1/images/generations` | `model`、`prompt`、固定 `n=1` | 默认同时带 `b64_json` 与 data URL，`response_format` 明确要求时只给一种 |
-| `/v1/images/edits` | multipart 或 JSON：`model`、`prompt`、至少一张图片，固定 `n=1` | 同上 |
+| `/v1/images/generations` | `model`、`prompt`，`n` 为 1～4 | 默认同时带 `b64_json` 与 data URL，`response_format` 明确要求时只给一种 |
+| `/v1/images/edits` | multipart 或 JSON：`model`、`prompt`、至少一张图片，`n` 为 1～4 | 同上 |
 | `/v1/audio/speech` | `model`、`input` | WAV、PCM 或 MP3 body |
 | `/v1/audio/transcriptions` | multipart `file`；`model` 默认 `gemini-3.5-transcribe` | 文本或转录 JSON |
 | `/v1/videos` | `model`、`prompt` | 长任务对象，随后轮询并下载内容 |
@@ -2985,14 +2985,40 @@ File object：
 | 字段 | 取值与处理 |
 | --- | --- |
 | `model`、`prompt` | 必需 |
-| `n` | 默认与唯一值 `1` |
+| `n` | `1`～`4`，省略、`null` 与 `0` 都按 1；大于 1 时依次生成再合并，见[没有图片与多张图片](#没有图片与多张图片)；负数与大于 4 的返回 400 `n must be between 1 and 4`。模型目录里列出、却不是图片模型的，不是 `0` 或 `1` 就返回 400 `AI Studio image models generate one image per request` |
 | `size` | `auto`、`1024x1024`、`1536x1024`、`1024x1536` 照原样（只写宽高比 1:1、3:2、2:3）；其他 `WIDTHxHEIGHT`（宽高 1–16384，如 gpt-image、DALL·E 的 `1024x1792`、`1792x1024`、`512x512`）按宽高比取模型目录 `image_aspect_ratios` 里最接近的一种（目录没有列出时取 Gemini 通用的 1:1、2:3、3:2、3:4、4:3、4:5、5:4、9:16、16:9、21:9，按比值的对数比较），分辨率按面积取目录 `image_output_resolutions` 里最接近的一档（512、1K、2K、4K；1K 是模型默认、不写；目录没有分辨率选项时不写）。只换成最接近的档位，不缩放、不裁切、不转码，返回的图片是模型这一档的实际尺寸；宽高比不是精确对应、或按 size 写了分辨率时请求日志记一行说明。写法不对的 size 返回 400 |
 | `quality` | `auto`；`low/standard=1K`、`medium/hd=2K`、`high=4K`；写了时优先于按 size 推断的分辨率；其他值返回 400（`xhigh`、`max` 只有 NB3 接受） |
 | `response_format` | 省略时每张图同时带 `b64_json` 与 `url`（data URL，同一份数据）；`b64_json` 只给 Base64；`url` 与其他值只给 data URL |
 | `output_format` | gpt-image 的 `png`、`jpeg`、`webp`：不转码，按模型输出的格式原样返回，响应顶层 `output_format` 为实际格式；不是 `png` 时请求日志记一行说明 |
 | `output_compression`、`background`、`moderation`、`style`、`user` 等 | 接受并忽略 |
 
-响应为 `{"created":<UNIX>,"data":[{"b64_json":"...","url":"data:<MIME>;base64,...","revised_prompt":"..."}],"usage":{...}}`（`response_format` 明确要求时只有其中一个字段）。gpt-image 客户端默认读 `b64_json`，旧的 DALL·E 写法读 `url`，同时带两个字段时两类客户端都能用（原先省略 `response_format` 时只有 `url`）。图片总是以 Base64 内联返回，不存成本服务链接。`usage` 为 gpt-image 写法 `{"input_tokens","output_tokens","total_tokens","input_tokens_details":{"text_tokens","image_tokens":0}}`（输入只有文字提示词，输出为图片与思考的 token），上游没有给用量时省略。`revised_prompt` 只在上游同时返回文本时出现。上游未返回最终图片时返回 HTTP 502 `upstream_error`，结束原因不是正常结束时写入错误消息，例如 `image_recitation`。
+响应为 `{"created":<UNIX>,"data":[{"b64_json":"...","url":"data:<MIME>;base64,...","revised_prompt":"..."}],"usage":{...}}`（`response_format` 明确要求时只有其中一个字段）。gpt-image 客户端默认读 `b64_json`，旧的 DALL·E 写法读 `url`，同时带两个字段时两类客户端都能用（原先省略 `response_format` 时只有 `url`）。图片总是以 Base64 内联返回，不存成本服务链接。`usage` 为 gpt-image 写法 `{"input_tokens","output_tokens","total_tokens","input_tokens_details":{"text_tokens","image_tokens":0}}`（输入只有文字提示词，输出为图片与思考的 token），上游没有给用量时省略。`revised_prompt` 只在上游同时返回文本时出现。
+
+#### 没有图片与多张图片
+
+`/v1/images/generations` 与 `/v1/images/edits` 相同，所有图片模型都一样。上游结束了生成却没有给图片时：
+
+| 情况 | HTTP | OpenAI `code` | 消息 |
+| --- | ---: | --- | --- |
+| 结束原因为内容拦截：`SAFETY`、`RECITATION`、`BLOCKLIST`、`PROHIBITED_CONTENT`、`SPII`、`IMAGE_SAFETY`、`IMAGE_PROHIBITED_CONTENT`、`IMAGE_RECITATION` | 400 | `content_policy_violation` | 按原因的一句说明加 `(finishReason: <原因>)`，后面附上游的结束说明（`finishMessage`），没有时附模型写的文字（`The model replied: …`） |
+| 结束原因为 `STOP` 或 `NO_IMAGE`，没有图片、只有文字 | 400 | `content_policy_violation` | `The model replied with text instead of an image: <模型的原话>` |
+| 其他：`STOP`、`NO_IMAGE` 而什么都没有，`IMAGE_OTHER`、`OTHER`、`MAX_TOKENS` 等 | 502 | null | `The model did not return an image`，不是 `STOP` 时加 `: finish reason <原因>` |
+
+整条提示词被拦（`promptFeedback`）照旧返回 400 `content_policy_violation`，消息为 `Prompt was blocked … (blockReason: …)`。只有文字也按 400：官方说明安全拒绝可能只给文字、结束原因是 `STOP`（“for text-only safety refusals, `FinishReason` can be `STOP`”，出自公开 API，AI Studio 网页协议是否一样没有证实）；模型反问、闲聊也会落到这里，看附上的原话就能分辨。原先这几种都是 502，new-api、AI SDK 把 5xx 当成可以重试，被拦的提示词会反复生成。附上的文字最多 500 字，含中转自动禁用关键词（`permission`、`quota`、`not allowed` 等，见 `aistudio.RelaySafeText`）的句子换成 `[...]`，全被去掉时不附；请求日志只写结束原因与字数，不写模型的原话。模型目录里列出、却不是图片模型的，一律为 502。
+
+图片模型按合并目录的能力码 21（没有视频码 20）认。只在 Build 目录里的模型没有能力码（Gemini API 的模型列表不给），按名称认：含 `image` 或 `nano-banana` 的算图片模型，其余按不是图片模型。
+
+`n` 为 2～4：上游一次只给一个候选（官方说明 NB3 的 `candidateCount` 只能为 1），本服务依次发 `n` 次同样的请求（同一个请求 ID，上游请求体相同），每次照常选号、排队、换号，再合并成一个响应：
+
+- `data` 按生成的顺序排列，`revised_prompt` 为同一次生成里的文字；`output_format` 为 `svg` 时各次的 SVG 排在最前，其余在后。`usage` 为各次之和，没有出图的那次也算。
+- 第一次就没有成功：与 `n` 为 1 时一样返回错误，不再生成。
+- 之后某一次没有图片（上表的任何一种）：跳过，接着生成余下的。同样的提示词已经出过图，这一次被拦多半只是偶然。
+- 之后某一次出错（额度用完、过载、超时、整条提示词被拦、管理端取消等）：停下，不再生成。
+- 后两种返回 200 与已经生成的图片，`data` 比 `n` 少，运行日志写一行（见 [logging.md](logging.md)）。不返回错误：那会丢掉已经用掉额度的图片，中转还会从头再生成 `n` 张。客户端断开时不再生成。
+- 不并发：一个请求同时占几个账户会挤掉别的请求。耗时是各次之和，响应在全部生成完之后一次返回，客户端与中转的超时要按 `n` 加长。
+- 内存：各次的图片在全部生成完之前都留在内存里（按图片文件的大小，Google Cloud 的公开 API 文档说 8K 的透明 PNG 一张可达 80～155 MB）。写响应时边编码 Base64 边写出，写完一张放掉一张，不另占几倍的内存。
+
+请求日志与用量账本仍是一个请求一条：用量、上游字节、排队与 WAA proof 时间为各次之和，未成功的上游尝试依次列出，账户、通道与结束原因为最后一次出图的，不写生成速度。
 
 #### NB3 的图片请求
 
@@ -3018,7 +3044,7 @@ File object：
 | --- | --- |
 | 图片 | 必需，按出现的顺序排列，第一张是要改的图。multipart：`image`、`image[]`、`image[0]` 等（也认 `images`），可以重复；没有文件名的 part 可以是地址、data URL 或文件 ID。JSON：`images`（也认 `image`），数组或单个，每项为 `{"image_url":"<地址或 data URL>"}`（`image_url` 也可以是 `{"url"}`）、`{"file_id"}`、`{"url"}` 或字符串。格式按文件头认，标错的 MIME 改正后发送：PNG、JPEG、WebP、HEIC、HEIF、BMP、TIFF，GIF 取首帧转成 PNG；其他内容（含 SVG）返回 400。https 地址交给上游读取，文件 ID 为 `/v1/files` 上传的文件 |
 | `mask` | 可选，一个，写法与图片相同，但不收 https 地址（遮罩要在本机转换，本服务不替客户端下载），文件 ID 由本服务下载。见下文 |
-| `n` | 只能为 `1`（multipart 里为文字），其他返回 400 |
+| `n` | 同生成，multipart 里为文字，不是整数时返回 400 |
 | `markup` | 忽略，写一行说明 |
 | `stream`、`input_fidelity`、`moderation`、`svg`、`previous_request_id` 等 | 接受并忽略；响应总是一次返回的 JSON |
 | `usage` | `input_tokens_details` 按本地分词估算文字（含本服务加的说明），其余算图片：上游只给输入合计，没有按模态的明细 |
@@ -3295,6 +3321,7 @@ OpenAI Responses 的 `previous_response_id` 与 Gemini Interactions 的 `previou
 | 参数、Schema、tool choice 无效 | 400 | `invalid_request` | `invalid_request_error` | `INVALID_ARGUMENT` |
 | 输入超过模型本身的 token 上限（带计数的谷歌原文） | 400 | `context_length_exceeded` | `invalid_request_error`（消息以 `prompt is too long:` 开头） | `INVALID_ARGUMENT` |
 | 输入超过账号的输入上限（`… allowed 131072`；上游以 400 或 429 返回都算，不冷却账号）：文案与安全拦截相同 | 400 | `content_policy_violation` | `invalid_request_error` | `INVALID_ARGUMENT` |
+| `/v1/images/generations`、`/v1/images/edits` 没有图片，原因是内容拦截，或模型只回了文字（`openAIImageMissingError`），见[没有图片与多张图片](#没有图片与多张图片) | 400 | `content_policy_violation` | — | — |
 | 输入超过 Playground 的输入上限、而官网停用了 Build 通道的生成（`BuildGenerationUnavailableError`，`Reason` 为输入超限）：消息写明上限与原因，如 `The input token count exceeds the maximum number of tokens allowed (131072) on the AI Studio Playground channel, and longer inputs cannot be processed because AI Studio has disabled generation through the Build channel.` | 400 | `context_length_exceeded` | `invalid_request_error`（消息以 `prompt is too long:` 开头） | `INVALID_ARGUMENT` |
 | 官网停用了 Build 通道的生成，而请求只能经 Build 处理（`BuildGenerationUnavailableError`：只能经 Build 调用的模型，消息为 `Model <模型> is only available through the AI Studio Build channel, …`；只启用 Build 或 Playground 接不了）；Build 的 `PROXY_GENERATION_DISABLED` 原样落到 API 层时同样按这一行，消息为 `The service is currently unavailable: AI Studio has disabled generation through the Build channel. Please try again later.` | 503 | `null` | `api_error` | `UNAVAILABLE` |
 | 没有符合条件的账户 | 400 | `account_required` | `invalid_request_error` | `INVALID_ARGUMENT` |

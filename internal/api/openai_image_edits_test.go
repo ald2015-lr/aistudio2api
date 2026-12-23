@@ -705,9 +705,13 @@ func TestOpenAIImageEditsResponse(t *testing.T) {
 	if err := json.Unmarshal(body, &response); err != nil || !reflect.DeepEqual(response.Usage.Details, map[string]int64{"text_tokens": 1, "image_tokens": 0}) {
 		t.Fatalf("用量 %+v %v", response.Usage, err)
 	}
-	// 没有图片：与生成相同的 502
+	// 没有图片：与生成相同，内容拦截 400，其余 502（各种原因见 openai_image_result_test.go）
 	service.events = []aistudio.Event{{Kind: aistudio.EventFinish, FinishReason: "image_safety"}}
-	if status, body = editTestPost(t, handler, fields...); status != http.StatusBadGateway || !strings.Contains(string(body), "did not return an image: finish reason image_safety") {
+	if status, body = editTestPost(t, handler, fields...); status != http.StatusBadRequest || !strings.Contains(string(body), "(finishReason: IMAGE_SAFETY)") {
+		t.Fatalf("内容拦截：%d %s", status, body)
+	}
+	service.events = []aistudio.Event{{Kind: aistudio.EventFinish, FinishReason: "image_other"}}
+	if status, body = editTestPost(t, handler, fields...); status != http.StatusBadGateway || !strings.Contains(string(body), "did not return an image: finish reason image_other") {
 		t.Fatalf("没有图片：%d %s", status, body)
 	}
 }
@@ -796,7 +800,7 @@ func TestOpenAIImageEditsMask(t *testing.T) {
 	}
 }
 
-// TestOpenAIImageEditsErrors 与生成相同的校验与报错：缺 model、prompt，n 不是 1，图片设置写错，请求体超过上限，生成服务报错；另要图片。经公开入口时
+// TestOpenAIImageEditsErrors 与生成相同的校验与报错：缺 model、prompt，n 超过上限，图片设置写错，请求体超过上限，生成服务报错；另要图片。经公开入口时
 // 没有密钥 401、GET 404，请求日志记下这条路径与错误
 func TestOpenAIImageEditsErrors(t *testing.T) {
 	service := newImageEditService(t)
@@ -814,7 +818,7 @@ func TestOpenAIImageEditsErrors(t *testing.T) {
 		return response.Error.Message
 	}
 	for _, body := range []string{
-		`"prompt":"draw"`, `"model":"` + imageOptionsNB3 + `","prompt":" "`, `"model":"` + imageOptionsNB3 + `","prompt":"draw","n":2`,
+		`"prompt":"draw"`, `"model":"` + imageOptionsNB3 + `","prompt":" "`, `"model":"` + imageOptionsNB3 + `","prompt":"draw","n":5`,
 		`"model":"` + imageOptionsNB3 + `","prompt":"draw","size":"x"`, `"model":"` + imageOptionsNB3 + `","prompt":"draw","background":"glass"`,
 		`"model":"` + imageOptionsOld + `","prompt":"draw","quality":"max"`,
 	} {

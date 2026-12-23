@@ -439,7 +439,7 @@ func buildOnlyLevelModel(model aistudio.Model) bool {
 	if model.Capabilities["thinking_level"] || model.Capabilities["thinking_budget"] || !model.Capabilities["thinking"] {
 		return false
 	}
-	if len(model.Channels) == 0 || slices.Contains(model.Channels, string(aistudio.ChannelPlayground)) {
+	if !buildOnlyModel(model) {
 		return false
 	}
 	// Build 目录没有图片、语音、实时等路由字段，按 ID 排除这类模型，不给它们发思考等级
@@ -450,6 +450,11 @@ func buildOnlyLevelModel(model aistudio.Model) bool {
 		}
 	}
 	return geminiMajorVersion(model.ID) >= 3
+}
+
+// buildOnlyModel 判断模型只在 Build 通道可用（目录里没有写通道的不算）
+func buildOnlyModel(model aistudio.Model) bool {
+	return len(model.Channels) > 0 && !slices.Contains(model.Channels, string(aistudio.ChannelPlayground))
 }
 
 // geminiMajorVersion 返回 gemini-<主版本>[.<次版本>]-... 形式模型 ID 的主版本号，不是这种形式时返回 0
