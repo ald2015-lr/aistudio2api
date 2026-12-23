@@ -1030,6 +1030,11 @@ Search tool 的 index `3` 是 `[timeRange?,searchTypes]`。timeRange 为 `[start
 | Code Execution | `code_interpreter` | `code_execution*` | `codeExecution` |
 | Google Maps | `google_maps` | `google_maps*` | `googleMaps` |
 
+另有两种写法与上表照同一规则映射，之后按同样的规则校验（文本等模型目录缺能力时 400，图片模型按目录去掉，见下文）：
+
+- **Gemini 的 snake_case 工具键**：官方 REST 两种写法都接受，SillyTavern 的 Google 源、one-api 的 Gemini 渠道就发 `function_declarations` 与 `google_search`。`function_declarations`、`google_search`、`google_search_retrieval`、`url_context`、`code_execution`、`google_maps`、`image_search` 与对应的 camelCase 键相同，写法细节见 [Gemini GenerateContent](#gemini-generatecontent) 的 tool group 字段。原先这些键被悄悄丢掉（只算“客户端声明过工具”，见 [auto-tools.md](auto-tools.md) 3.1）：联网不生效，文本模型上的函数调用也失效。
+- **new-api 的伪函数名**：OpenAI Chat 里名为 `googleSearch`、`codeExecution`、`urlContext`（区分大小写）而且没有声明参数的函数，分别按 Google Search、Code Execution、URL Context 映射。这是 new-api 的约定：它的 Gemini 渠道把这三个名字的函数认作内置工具，经它的 OpenAI 渠道转发到本服务时仍是普通函数。“没有声明参数”指 `parameters` 省略、为 `null`，或为只含这些键的对象：`type` 为 `"object"`、`properties` 为空对象或 `null`、`required` 为空数组或 `null`，以及 `additionalProperties`、`$schema`、`title`、`description`。带了参数的同名函数是客户端自己的函数，照常声明。原先这三个名字一律当作函数声明发送。`tool_choice` 指定这三个名字之一（客户端没有声明同名的真函数）时与 Anthropic 指定 server tool 相同：仍为必须调用，本次只开启它对应的内置工具，真函数与其余内置工具不发（`web_search_options` 只在指定的是 `googleSearch` 时生效），请求与只带这个内置工具、`tool_choice` 为 `required` 时相同。原先这样写在文本模型上是强制调用名为 `googleSearch` 等的函数；这三个名字已不是函数，不这样改写就会按引用了未声明的函数在选号前返回 400。
+
 Anthropic 接受的具体 server tool type 为：
 
 | AI Studio 工具 | Anthropic type |
@@ -1057,6 +1062,7 @@ Anthropic 接受的具体 server tool type 为：
 - 系统指令里为去掉的工具追加的要求（必须调用、单次调用，见“工具选择”）与核对契约一并撤回，再按剩下的工具重新整理：保留的搜索照旧带搜索偏好。
 - 请求照常出图，请求日志记一行 WARN（原文见 [logging.md](logging.md)）。访问日志的工具统计、请求形态标志与排查记录的参数快照照旧按客户端原样记。换号时下一个账户按自己的目录行重新判断；额度用完改用其他模型（`MODEL_FALLBACKS`）时，目标拿到的仍是客户端原来的工具。
 - 与目录无关的写法冲突照旧返回 400：Google Maps 与 Code Execution、URL Context 同时使用，或不认识的 Google 工具名。前者在去掉工具之前按客户端原来的工具判断，不随这次选中账户的目录行变：目录两边都列、只列出其中一边或都没列时都是同一个 400（tool_choice 为 `none` 时不发工具，不算冲突）。本地返回 400 的请求不发上游，请求日志不写上面说的说明。
+- Gemini 的 snake_case 工具键与 new-api 的伪函数名（见上文）映射成对应的工具后同样按这张表处理。例如 SillyTavern 的 `[{function_declarations:[…]},{google_search:{}}]`，在目录有码 12、没有码 10 时去掉函数，照常发送搜索。
 - 文本、Omni、视频、语音模型不在范围，目录缺能力时照旧返回 400 参数错误。countTokens 不去掉工具（见 [CountTokens](#counttokens)）。
 
 编码器将全部函数声明合并为一个 Tool entry；Google Search 与 Image Search 合并为一个 search entry 并分别占用 `searchTypes` 索引 `0/1`；Code Execution、URL Context 与 Maps 各占一个 entry。Google Maps 与 Code Execution/URL Context 构成互斥工具组，每个请求选择其中一组。
@@ -2082,6 +2088,8 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 | Gemini `candidateCount` | 仅接受省略或 `1` |
 | Gemini `responseLogprobs` / `logprobs` | 上游没有对应参数，任何取值都忽略，响应不含 `logprobsResult` |
 | Gemini `googleSearchRetrieval` | 接受任意对象，映射为 Google Search；`dynamicRetrievalConfig`（旧版动态检索阈值）没有对应参数，忽略 |
+| Gemini snake_case 工具键 | `function_declarations`、`google_search`（含 `search_types`）、`google_search_retrieval`、`url_context`、`code_execution`、`google_maps`、`image_search` 与 camelCase 写法相同（见上文函数与 Google 工具）；原先悄悄丢掉 |
+| OpenAI Chat 函数 `googleSearch` / `codeExecution` / `urlContext` | 没有声明参数时按 new-api 的约定映射为 Google Search、Code Execution、URL Context（见上文函数与 Google 工具）；原先当作函数声明 |
 | Anthropic `thinking` | `enabled` 携带 `budget_tokens`，支持 thinking budget 的模型直接写入预算，只支持 thinking level 的模型按 0、1024、8192 以内与更大预算分别使用 minimal、low、medium、high；`adaptive` 使用模型默认思考 |
 | Anthropic thinking capability | 模型既不支持 thinking budget 也不支持 thinking level 时形成 `invalid_request_error`；非流式返回 HTTP 400，流式返回 Anthropic error event |
 | Anthropic thinking type | `disabled` 按最低思考强度（minimal）生成，不返回思考正文（保留思考签名），优先于 `output_config.effort`；未知 type 返回 `400 invalid_request_error` |
@@ -2308,7 +2316,7 @@ OpenAI `image_url` / `input_image` 值为 Base64 data URL 时形成 inline data�
 
 文本类附件按内容以 `text/plain` 发送：OpenAI `file_data`（data URL 与不带前缀的 Base64）与其他 data URL、Anthropic base64 source、Gemini `inlineData` 与 `/v1/files` 上传，内容是文本（开头 512 字节为不含二进制控制字符的 UTF-8，`http.DetectContentType` 判为 `text/*`；截断处不完整的多字节字符不计，以 PDF 文件头 `%PDF` 开头的不算）而声明的类型不是 `text/*`、`application/json`、`application/x-ipynb+json` 时，MIME 改为 `text/plain`。编码客户端常把代码文件标成 `application/octet-stream`、`application/x-sh`，`.ts` 按 Debian 系的 MIME 表会被认成 `video/mp2t`，推断不出类型的 `file_data` 默认 `application/pdf`，AI Studio 对这些类型拒收或按二进制误判。只改 MIME，附件字节不变（WAA binding 按内联数据的 base64 计算，不受影响）；图片、PDF、音视频等二进制内容与已经是文本类型的附件原样发送。
 
-function tool 使用 `{"type":"function","function":{"name","description","parameters","strict"}}`。`strict:true` 时核对上游返回的参数。Google tool type 为 `web_search`、`web_search_preview`、`image_search`、`url_context`、`code_interpreter`、`google_maps`。
+function tool 使用 `{"type":"function","function":{"name","description","parameters","strict"}}`。`strict:true` 时核对上游返回的参数。Google tool type 为 `web_search`、`web_search_preview`、`image_search`、`url_context`、`code_interpreter`、`google_maps`。名为 `googleSearch`、`codeExecution`、`urlContext` 且没有声明参数的函数（new-api 的伪函数名）分别按 `web_search`、`code_interpreter`、`url_context` 处理，不作为函数声明发送，判断规则见 [函数与 Google 工具](#函数与-google-工具) 一节。
 
 非流式响应：
 
@@ -2699,14 +2707,16 @@ tool group 字段：
 
 | 工具 | 字段 |
 | --- | --- |
-| functions | `functionDeclarations:[{name,description,parameters,parametersJsonSchema}]` |
-| search | `googleSearch` 或 `googleSearchRetrieval` |
-| URL | `urlContext` |
-| code | `codeExecution` |
-| maps | `googleMaps` |
-| image search | `imageSearch` |
+| functions | `functionDeclarations:[{name,description,parameters,parametersJsonSchema}]`，或 `function_declarations`（`parametersJsonSchema` 也可写 `parameters_json_schema`） |
+| search | `googleSearch` 或 `googleSearchRetrieval`，或 `google_search`、`google_search_retrieval` |
+| URL | `urlContext` 或 `url_context` |
+| code | `codeExecution` 或 `code_execution` |
+| maps | `googleMaps` 或 `google_maps` |
+| image search | `imageSearch` 或 `image_search` |
 
-`googleSearch.searchTypes` 可以包含 `webSearch` 与 `imageSearch` 空对象；未提供或两项均未启用时默认 web search。`timeRangeFilter.startTime/endTime` 使用 RFC 3339 Nano。`googleSearchRetrieval` 接受任意对象并映射为 Google Search，`dynamicRetrievalConfig`（旧版动态检索阈值）没有对应参数，忽略。tool choice 位于 `toolConfig.functionCallingConfig:{mode,allowedFunctionNames}`，接受 `AUTO`、`NONE`、`ANY` 与 `VALIDATED`，枚举零值 `MODE_UNSPECIFIED` 与省略相同（按 `AUTO`）；`allowedFunctionNames` 限定可调用的函数（见上文工具选择）。
+snake_case 与 camelCase 两种写法映射结果相同，同一工具组里两种写法都写了时一并映射（函数 camelCase 的在前）；写错时的错误文字带客户端写的键名，如 `google_search must be an object`、`function_declarations must be an array of function declarations`。`fileSearch`、`computerUse`、`mcpServers`、`enterpriseWebSearch`、`retrieval` 等本服务不支持的工具（两种写法）仍不发送。
+
+`googleSearch.searchTypes` 可以包含 `webSearch` 与 `imageSearch` 空对象；未提供或两项均未启用时默认 web search。`timeRangeFilter.startTime/endTime` 使用 RFC 3339 Nano。`googleSearch` 与 `google_search` 里的键同样两种写法都认（`search_types`、`web_search`、`image_search`、`time_range_filter`、`start_time`、`end_time`），同一项两种写法都写了时以 camelCase 为准。`googleSearchRetrieval` 接受任意对象并映射为 Google Search，`dynamicRetrievalConfig`（旧版动态检索阈值）没有对应参数，忽略。tool choice 位于 `toolConfig.functionCallingConfig:{mode,allowedFunctionNames}`，接受 `AUTO`、`NONE`、`ANY` 与 `VALIDATED`，枚举零值 `MODE_UNSPECIFIED` 与省略相同（按 `AUTO`）；`allowedFunctionNames` 限定可调用的函数（见上文工具选择）。
 
 `:countTokens` 返回：
 

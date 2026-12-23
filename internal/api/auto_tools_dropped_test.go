@@ -10,7 +10,9 @@ import (
 )
 
 // 协议层悄悄丢掉的工具写法（docs/auto-tools.md 3.1、10.C3b）：映射照旧，只多记一个不输出的 Tools.Dropped，自动打开内置工具据此把请求当作“客户端
-// 声明过工具”；解码出错时的错误文字与 505ba73 逐字节相同（这段文字经访问日志与账本记录，加 json.RawMessage 字段的写法不改变它）
+// 声明过工具”；解码出错时的错误文字与 505ba73 逐字节相同（这段文字经访问日志与账本记录，加 json.RawMessage 字段的写法不改变它）。
+// Gemini 的 snake_case 函数声明与内置工具起初也在这里，现在与 camelCase 照同一规则映射（tool_forms_test.go），不再置 Dropped，
+// 映射出的工具本身就让请求算“客户端声明过工具”
 
 // droppedGemini 解码并映射一个 Gemini 请求
 func droppedGemini(t *testing.T, body string) (aistudio.GenerateRequest, error) {
@@ -33,30 +35,34 @@ func TestAutoToolDroppedDecode(t *testing.T) {
 		dropped    bool
 		functions  int
 		google     string
+		search     bool
 	}{
-		{"snake_case 搜索", `{` + user + `,"tools":[{"google_search":{}}]}`, true, 0, "[]"},
-		{"snake_case 函数", `{` + user + `,"tools":[{"function_declarations":[{"name":"f"}]}]}`, true, 0, "[]"},
-		{"snake_case 代码执行", `{` + user + `,"tools":[{"code_execution":{}}]}`, true, 0, "[]"},
-		{"snake_case 读网页", `{` + user + `,"tools":[{"url_context":{}}]}`, true, 0, "[]"},
-		{"snake_case 旧版检索", `{` + user + `,"tools":[{"google_search_retrieval":{}}]}`, true, 0, "[]"},
-		{"snake_case 地图与图片搜索", `{` + user + `,"tools":[{"google_maps":{}},{"image_search":{}}]}`, true, 0, "[]"},
-		{"不支持的 fileSearch", `{` + user + `,"tools":[{"fileSearch":{"x":1}}]}`, true, 0, "[]"},
-		{"不支持的 file_search", `{` + user + `,"tools":[{"file_search":{}}]}`, true, 0, "[]"},
-		{"不支持的 computerUse", `{` + user + `,"tools":[{"computerUse":{}}]}`, true, 0, "[]"},
-		{"不支持的 computer_use", `{` + user + `,"tools":[{"computer_use":{}}]}`, true, 0, "[]"},
-		{"不支持的 mcpServers", `{` + user + `,"tools":[{"mcpServers":[{"name":"x"}]}]}`, true, 0, "[]"},
-		{"不支持的 mcp_servers", `{` + user + `,"tools":[{"mcp_servers":[{"name":"x"}]}]}`, true, 0, "[]"},
-		{"不支持的 enterpriseWebSearch", `{` + user + `,"tools":[{"enterpriseWebSearch":{}}]}`, true, 0, "[]"},
-		{"不支持的 enterprise_web_search", `{` + user + `,"tools":[{"enterprise_web_search":{}}]}`, true, 0, "[]"},
-		{"不支持的 retrieval", `{` + user + `,"tools":[{"retrieval":{"vertexAiSearch":{}}}]}`, true, 0, "[]"},
-		{"第二个工具组里的 snake_case", `{` + user + `,"tools":[{"codeExecution":{}},{"google_search":{}}]}`, true, 0, "[code_execution]"},
-		{"批量写法里的 snake_case", `{"requests":[{` + user + `,"tools":[{"google_search":{}}]}]}`, true, 0, "[]"},
-		{"空的 functionDeclarations（空声明，可开）", `{` + user + `,"tools":[{"functionDeclarations":[]}]}`, false, 0, "[]"},
-		{"空的 function_declarations（空声明，可开）", `{` + user + `,"tools":[{"function_declarations":[]}]}`, false, 0, "[]"},
-		{"空的工具组（可开）", `{` + user + `,"tools":[{}]}`, false, 0, "[]"},
-		{"null 的 snake_case 字段（可开）", `{` + user + `,"tools":[{"google_search":null}]}`, false, 0, "[]"},
-		{"没有工具（可开）", `{` + user + `}`, false, 0, "[]"},
-		{"camelCase 照旧映射", `{` + user + `,"tools":[{"codeExecution":{}}]}`, false, 0, "[code_execution]"},
+		// snake_case 写法与 camelCase 照同一规则映射（原先 Dropped=true、工具本身丢掉），映射出的工具让请求算“客户端声明过工具”
+		{"snake_case 搜索（照常映射）", `{` + user + `,"tools":[{"google_search":{}}]}`, false, 0, "[]", true},
+		{"snake_case 函数（照常映射）", `{` + user + `,"tools":[{"function_declarations":[{"name":"f"}]}]}`, false, 1, "[]", false},
+		{"snake_case 代码执行（照常映射）", `{` + user + `,"tools":[{"code_execution":{}}]}`, false, 0, "[code_execution]", false},
+		{"snake_case 读网页（照常映射）", `{` + user + `,"tools":[{"url_context":{}}]}`, false, 0, "[url_context]", false},
+		{"snake_case 旧版检索（照常映射）", `{` + user + `,"tools":[{"google_search_retrieval":{}}]}`, false, 0, "[google_search]", false},
+		{"snake_case 地图与图片搜索（照常映射）", `{` + user + `,"tools":[{"google_maps":{}},{"image_search":{}}]}`, false, 0, "[google_maps image_search]", false},
+		{"不支持的 fileSearch", `{` + user + `,"tools":[{"fileSearch":{"x":1}}]}`, true, 0, "[]", false},
+		{"不支持的 file_search", `{` + user + `,"tools":[{"file_search":{}}]}`, true, 0, "[]", false},
+		{"不支持的 computerUse", `{` + user + `,"tools":[{"computerUse":{}}]}`, true, 0, "[]", false},
+		{"不支持的 computer_use", `{` + user + `,"tools":[{"computer_use":{}}]}`, true, 0, "[]", false},
+		{"不支持的 mcpServers", `{` + user + `,"tools":[{"mcpServers":[{"name":"x"}]}]}`, true, 0, "[]", false},
+		{"不支持的 mcp_servers", `{` + user + `,"tools":[{"mcp_servers":[{"name":"x"}]}]}`, true, 0, "[]", false},
+		{"不支持的 enterpriseWebSearch", `{` + user + `,"tools":[{"enterpriseWebSearch":{}}]}`, true, 0, "[]", false},
+		{"不支持的 enterprise_web_search", `{` + user + `,"tools":[{"enterprise_web_search":{}}]}`, true, 0, "[]", false},
+		{"不支持的 retrieval", `{` + user + `,"tools":[{"retrieval":{"vertexAiSearch":{}}}]}`, true, 0, "[]", false},
+		{"第二个工具组里的不支持工具", `{` + user + `,"tools":[{"codeExecution":{}},{"file_search":{}}]}`, true, 0, "[code_execution]", false},
+		{"批量写法里的不支持工具", `{"requests":[{` + user + `,"tools":[{"computer_use":{}}]}]}`, true, 0, "[]", false},
+		{"第二个工具组里的 snake_case（照常映射）", `{` + user + `,"tools":[{"codeExecution":{}},{"google_search":{}}]}`, false, 0, "[code_execution]", true},
+		{"批量写法里的 snake_case（照常映射）", `{"requests":[{` + user + `,"tools":[{"google_search":{}}]}]}`, false, 0, "[]", true},
+		{"空的 functionDeclarations（空声明，可开）", `{` + user + `,"tools":[{"functionDeclarations":[]}]}`, false, 0, "[]", false},
+		{"空的 function_declarations（空声明，可开）", `{` + user + `,"tools":[{"function_declarations":[]}]}`, false, 0, "[]", false},
+		{"空的工具组（可开）", `{` + user + `,"tools":[{}]}`, false, 0, "[]", false},
+		{"null 的 snake_case 字段（可开）", `{` + user + `,"tools":[{"google_search":null,"function_declarations":null}]}`, false, 0, "[]", false},
+		{"没有工具（可开）", `{` + user + `}`, false, 0, "[]", false},
+		{"camelCase 照旧映射", `{` + user + `,"tools":[{"codeExecution":{}}]}`, false, 0, "[code_execution]", false},
 	} {
 		t.Run("gemini/"+test.name, func(t *testing.T) {
 			request, err := droppedGemini(t, test.body)
@@ -65,9 +71,9 @@ func TestAutoToolDroppedDecode(t *testing.T) {
 			}
 			google := fmt.Sprint(request.Tools.Google)
 			if request.Tools.Dropped != test.dropped || len(request.Tools.Functions) != test.functions || google != test.google ||
-				request.Tools.GoogleSearch != nil {
-				t.Fatalf("Dropped=%t 函数=%d Google=%s 搜索=%v，期望 %t %d %s", request.Tools.Dropped, len(request.Tools.Functions), google,
-					request.Tools.GoogleSearch, test.dropped, test.functions, test.google)
+				(request.Tools.GoogleSearch != nil) != test.search {
+				t.Fatalf("Dropped=%t 函数=%d Google=%s 搜索=%v，期望 %t %d %s 搜索=%t", request.Tools.Dropped, len(request.Tools.Functions), google,
+					request.Tools.GoogleSearch, test.dropped, test.functions, test.google, test.search)
 			}
 		})
 	}

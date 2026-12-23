@@ -104,8 +104,10 @@ func TestAutoToolsDeclaredAskSearchSame(t *testing.T) {
 		// skip 为 early 下按设计多出的一行（L2），比较前从 early 的日志里去掉；为空时要求逐字节相同
 		skip string
 	}{
+		// 协议层悄悄丢掉的写法用 file_search（本服务不支持的工具）：snake_case 的 google_search 现在照 camelCase 映射、真的发送搜索，
+		// 不再写“要求联网但没开工具”
 		{autoGoldenCase: autoGoldenCase{key: "Gemini long- snake_case 工具", path: "/v1beta/models/long-" + model + ":generateContent",
-			body: `{"contents":[{"role":"user","parts":[{"text":"` + prompt + `"}]}],"tools":[{"google_search":{}}]}`}},
+			body: `{"contents":[{"role":"user","parts":[{"text":"` + prompt + `"}]}],"tools":[{"file_search":{}}]}`}},
 		{autoGoldenCase: autoGoldenCase{key: "OpenAI long- 旧版 functions", path: "/v1/chat/completions",
 			body: chat("long-"+model, `,"functions":[{"name":"lookup","parameters":{"type":"object"}}]`)}},
 		{autoGoldenCase: autoGoldenCase{key: "OpenAI long- tool_choice=none", path: "/v1/chat/completions", body: chat("long-"+model, `,"tool_choice":"none"`)}},

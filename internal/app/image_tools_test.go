@@ -333,11 +333,14 @@ func TestImageToolsAutoToolsSilent(t *testing.T) {
 }
 
 // TestImageToolsCountTokensUnchanged countTokens 不去掉工具（A10）：Gemini countTokens 与 Anthropic count_tokens 带函数时，CountTokens
-// 请求体照旧带函数声明、没有说明（计数不产生本地 400，与 Omni 相同不改）
+// 请求体照旧带函数声明、没有说明（计数不产生本地 400，与 Omni 相同不改）；snake_case 的 function_declarations 现在同样映射、照样计数
+// （原先悄悄丢掉、不计）
 func TestImageToolsCountTokensUnchanged(t *testing.T) {
 	for _, test := range []struct{ name, path, body string }{
 		{"gemini", "/v1beta/models/" + nb3AppID + ":countTokens", `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],` +
 			`"tools":[{"functionDeclarations":[{"name":"save_memory","parameters":` + imageToolsSchema + `}]}]}`},
+		{"gemini snake_case", "/v1beta/models/" + nb3AppID + ":countTokens", `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}],` +
+			`"tools":[{"function_declarations":[{"name":"save_memory","parameters":` + imageToolsSchema + `}]}]}`},
 		{"anthropic", "/v1/messages/count_tokens", `{"model":"` + nb3AppID + `","messages":[{"role":"user","content":"画一只猫"}],` +
 			`"tools":[{"name":"save_memory","input_schema":` + imageToolsSchema + `}]}`},
 	} {
@@ -419,5 +422,189 @@ func TestImageToolsModelFallbackKeepsTools(t *testing.T) {
 	}
 	if notes := imageToolsNotes(service); len(notes) != source {
 		t.Fatalf("每次发给图片模型都应记一行说明：%q（%d 次）", notes, source)
+	}
+}
+
+// 工具的其他写法（C1b）：Gemini 原生的 snake_case 工具键（SillyTavern 的 Google 源、one-api 的 Gemini 渠道）与 new-api 的伪函数名
+// googleSearch、codeExecution、urlContext 映射成对应的工具后，与其他写法一样按目录逐项去掉，请求日志的清单按映射后的工具写
+
+// imageToolsGemini 拼 Gemini 请求体（tools 为工具组数组，extra 为其后的顶层字段，都可为空）
+func imageToolsGemini(tools, extra string) string {
+	body := `{"contents":[{"role":"user","parts":[{"text":"画一只猫"}]}]`
+	if tools != "" {
+		body += `,"tools":` + tools
+	}
+	return body + extra + `}`
+}
+
+// imageToolsChatBody 拼 Chat 请求体（tools 为工具数组的内容，可为空）
+func imageToolsChatBody(model, tools string) string {
+	body := `{"model":"` + model + `","messages":[{"role":"user","content":"画一只猫"}]`
+	if tools != "" {
+		body += `,"tools":[` + tools + `]`
+	}
+	return body + `}`
+}
+
+// imageToolsChatNamed 拼 Chat 请求体：tools 同 imageToolsChatBody，tool_choice 为 choice（JSON）
+func imageToolsChatNamed(model, tools, choice string) string {
+	return strings.TrimSuffix(imageToolsChatBody(model, tools), "}") + `,"tool_choice":` + choice + `}`
+}
+
+// imageToolsChoice 为 tool_choice 指定名为 name 的函数
+func imageToolsChoice(name string) string {
+	return `{"type":"function","function":{"name":"` + name + `"}}`
+}
+
+// imageToolsPseudo 为 new-api 的伪函数（没有参数）
+func imageToolsPseudo(name string) string {
+	return `{"type":"function","function":{"name":"` + name + `","parameters":{"type":"object","properties":{}}}}`
+}
+
+// TestImageToolsOtherForms 图片模型：snake_case 的函数声明与搜索、new-api 的伪函数按目录去掉，清单按映射后的工具写；目录有码 12 时 snake_case
+// 的搜索与伪函数 googleSearch 照常发送，请求体与 camelCase googleSearch、Chat web_search 逐字节相同（原先 snake_case 的搜索悄悄丢掉、没有说明；
+// snake_case 函数加 ANY 时本地 400；伪函数被当成函数声明）。tool_choice 指定伪函数名时只开启它对应的内置工具、必须调用，目录有码 12 时
+// 与 web_search 加 required 逐字节相同
+func TestImageToolsOtherForms(t *testing.T) {
+	snakeFn := `{"function_declarations":[{"name":"save_memory","parameters":` + imageToolsSchema + `}]}`
+	chatFn := `{"type":"function","function":{"name":"save_memory","parameters":` + imageToolsSchema + `}}`
+	geminiPaths := []string{"/v1beta/models/" + nb3AppID + ":generateContent", "/v1beta/models/" + nb3AppID + ":streamGenerateContent?alt=sse"}
+	chatPath := "/v1/chat/completions"
+	type formCase struct{ name, path, body, note string }
+	var cases []formCase
+	for _, path := range geminiPaths {
+		cases = append(cases,
+			formCase{"snake 函数", path, imageToolsGemini(`[`+snakeFn+`]`, ""), "1 个函数声明（能力码 10）"},
+			formCase{"snake 函数 + ANY 指定函数", path, imageToolsGemini(`[`+snakeFn+`]`,
+				`,"tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["save_memory"]}}`),
+				"1 个函数声明（能力码 10）；tool_choice 指定的函数 save_memory 一并忽略"},
+			formCase{"snake 搜索", path, imageToolsGemini(`[{"google_search":{}}]`, ""), "google_search（能力码 12）"},
+			formCase{"snake 搜索（search_types 网页与图片）", path, imageToolsGemini(`[{"google_search":{"search_types":{"web_search":{},"image_search":{}}}}]`, ""),
+				"google_search（能力码 12）、image_search（能力码 54）"},
+			formCase{"SillyTavern 的 Google 源", path, imageToolsGemini(`[`+snakeFn+`,{"google_search":{}}]`, `,"tool_config":{"function_calling_config":{"mode":"AUTO"}}`),
+				"1 个函数声明（能力码 10）、google_search（能力码 12）"},
+			formCase{"snake 代码执行与读网页", path, imageToolsGemini(`[{"code_execution":{}},{"url_context":{}}]`, ""), "code_execution（能力码 9）、url_context（能力码 13）"},
+		)
+	}
+	cases = append(cases,
+		formCase{"伪函数 googleSearch", chatPath, imageToolsChatBody(nb3AppID, imageToolsPseudo("googleSearch")), "google_search（能力码 12）"},
+		formCase{"伪函数 codeExecution、urlContext", chatPath, imageToolsChatBody(nb3AppID, imageToolsPseudo("codeExecution")+","+imageToolsPseudo("urlContext")),
+			"code_execution（能力码 9）、url_context（能力码 13）"},
+		formCase{"伪函数 googleSearch 与真函数", chatPath, imageToolsChatBody(nb3AppID, chatFn+","+imageToolsPseudo("googleSearch")),
+			"1 个函数声明（能力码 10）、google_search（能力码 12）"},
+		// tool_choice 指定伪函数名：只开启它对应的内置工具、必须调用（原先按引用了未声明函数在选号前 400）
+		formCase{"指定伪函数 googleSearch", chatPath, imageToolsChatNamed(nb3AppID, imageToolsPseudo("googleSearch"), imageToolsChoice("googleSearch")),
+			"google_search（能力码 12）；tool_choice required 一并忽略"},
+		formCase{"真函数与伪函数、指定 codeExecution", chatPath, imageToolsChatNamed(nb3AppID,
+			chatFn+","+imageToolsPseudo("googleSearch")+","+imageToolsPseudo("codeExecution"), imageToolsChoice("codeExecution")),
+			"code_execution（能力码 9）；tool_choice required 一并忽略"},
+	)
+	rows := imageToolsRows()
+	plain := map[string]string{}
+	for _, path := range append(geminiPaths, chatPath) {
+		body := imageToolsGemini("", "")
+		if path == chatPath {
+			body = imageToolsChatBody(nb3AppID, "")
+		}
+		status, sent, _, _ := imageToolsPost(t, rows, path, body, nil)
+		if status != http.StatusOK || len(sent) != 1 {
+			t.Fatalf("%s 不带工具：状态 %d，上游 %d 次", path, status, len(sent))
+		}
+		plain[path] = sent[0]
+	}
+	for _, test := range cases {
+		t.Run(strings.TrimPrefix(test.path, "/v1beta/models/"+nb3AppID)+"/"+test.name, func(t *testing.T) {
+			status, sent, errText, service := imageToolsPost(t, rows, test.path, test.body, nil)
+			if status != http.StatusOK || len(sent) != 1 || errText != "" {
+				t.Fatalf("状态 %d，上游 %d 次，错误列 %q，期望 200、上游 1 次", status, len(sent), errText)
+			}
+			if sent[0] != plain[test.path] {
+				t.Fatalf("请求体与不带工具时不同：\n带工具   %s\n不带工具 %s", sent[0], plain[test.path])
+			}
+			want := imageToolsNotePrefix(nb3AppID) + test.note
+			if notes := imageToolsNotes(service); !slices.Equal(notes, []string{want}) {
+				t.Fatalf("说明 = %q\n期望一行 %q", notes, want)
+			}
+		})
+	}
+
+	// 目录有码 12：snake_case 的搜索、伪函数 googleSearch 照常发送，与 camelCase googleSearch、Chat web_search 的请求体逐字节相同
+	searchRows := [][]any{nb3AppRow([]int{12, 21, 47, 49, 102}, nil)}
+	for _, test := range []struct{ name, path, body, same, note string }{
+		{"snake 搜索", geminiPaths[0], imageToolsGemini(`[{"google_search":{}}]`, ""), imageToolsGemini(`[{"googleSearch":{}}]`, ""), ""},
+		{"SillyTavern 的 Google 源", geminiPaths[1], imageToolsGemini(`[`+snakeFn+`,{"google_search":{}}]`, ""), imageToolsGemini(`[{"googleSearch":{}}]`, ""),
+			"1 个函数声明（能力码 10）；照常发送：google_search"},
+		{"伪函数 googleSearch", chatPath, imageToolsChatBody(nb3AppID, imageToolsPseudo("googleSearch")), imageToolsChatBody(nb3AppID, `{"type":"web_search"}`), ""},
+		{"伪函数 googleSearch 与真函数", chatPath, imageToolsChatBody(nb3AppID, chatFn+","+imageToolsPseudo("googleSearch")),
+			imageToolsChatBody(nb3AppID, `{"type":"web_search"}`), "1 个函数声明（能力码 10）；照常发送：google_search"},
+		{"指定伪函数 googleSearch", chatPath, imageToolsChatNamed(nb3AppID, chatFn+","+imageToolsPseudo("googleSearch"), imageToolsChoice("googleSearch")),
+			imageToolsChatNamed(nb3AppID, `{"type":"web_search"}`, `"required"`), ""},
+	} {
+		_, same, _, _ := imageToolsPost(t, searchRows, test.path, test.same, nil)
+		status, sent, errText, service := imageToolsPost(t, searchRows, test.path, test.body, nil)
+		if status != http.StatusOK || len(sent) != 1 || errText != "" || len(same) != 1 || sent[0] != same[0] || !strings.Contains(sent[0], "[[null,null,null,[") {
+			t.Fatalf("目录有码 12，%s：状态 %d，上游 %d 次，错误列 %q，请求体应照发搜索：\n%v\n对照 %v", test.name, status, len(sent), errText, sent, same)
+		}
+		var want []string
+		if test.note != "" {
+			want = []string{imageToolsNotePrefix(nb3AppID) + test.note}
+		}
+		if notes := imageToolsNotes(service); !slices.Equal(notes, want) {
+			t.Fatalf("目录有码 12，%s：说明 = %q，期望 %q", test.name, notes, want)
+		}
+	}
+}
+
+// TestImageToolsOtherFormsTextModel 文本模型（C1b 的行为变化）：snake_case 的函数声明与搜索、new-api 的伪函数原先悄悄丢掉或当成函数声明，
+// 现在与 camelCase、web_search、code_interpreter 写法的请求体逐字节相同（tool_choice 指定伪函数名时与对应写法加 required 相同）；
+// 目录没有对应能力时与 camelCase 写法一样本地 400、上游 0 次
+func TestImageToolsOtherFormsTextModel(t *testing.T) {
+	rows := [][]any{nb3AppTextRow(nil)}
+	geminiPath := "/v1beta/models/" + imageV3GoldenText + ":generateContent"
+	chatPath := "/v1/chat/completions"
+	fnSchema := `[{"name":"save_memory","parameters":` + imageToolsSchema + `}]`
+	for _, test := range []struct{ name, path, body, same, marker string }{
+		{"snake 函数", geminiPath, imageToolsGemini(`[{"function_declarations":`+fnSchema+`}]`, ""), imageToolsGemini(`[{"functionDeclarations":`+fnSchema+`}]`, ""),
+			`"save_memory"`},
+		{"snake 函数 + ANY", geminiPath, imageToolsGemini(`[{"function_declarations":`+fnSchema+`}]`, `,"tool_config":{"function_calling_config":{"mode":"ANY"}}`),
+			imageToolsGemini(`[{"functionDeclarations":`+fnSchema+`}]`, `,"toolConfig":{"functionCallingConfig":{"mode":"ANY"}}`), `"save_memory"`},
+		{"snake 搜索", geminiPath, imageToolsGemini(`[{"google_search":{}}]`, ""), imageToolsGemini(`[{"googleSearch":{}}]`, ""), "[[null,null,null,["},
+		{"伪函数 googleSearch", chatPath, imageToolsChatBody(imageV3GoldenText, imageToolsPseudo("googleSearch")),
+			imageToolsChatBody(imageV3GoldenText, `{"type":"web_search"}`), "[[null,null,null,["},
+		{"伪函数 codeExecution", chatPath, imageToolsChatBody(imageV3GoldenText, imageToolsPseudo("codeExecution")),
+			imageToolsChatBody(imageV3GoldenText, `{"type":"code_interpreter"}`), ""},
+		// tool_choice 指定伪函数名：与 web_search 加 required 逐字节相同（只开启搜索、必须调用；原先强制调用名为 googleSearch 的函数）
+		{"指定伪函数 googleSearch", chatPath, imageToolsChatNamed(imageV3GoldenText, imageToolsPseudo("googleSearch"), imageToolsChoice("googleSearch")),
+			imageToolsChatNamed(imageV3GoldenText, `{"type":"web_search"}`, `"required"`), "[[null,null,null,["},
+		{"真函数与伪函数、指定 urlContext", chatPath, imageToolsChatNamed(imageV3GoldenText,
+			`{"type":"function","function":{"name":"save_memory","parameters":`+imageToolsSchema+`}},`+imageToolsPseudo("codeExecution")+","+
+				imageToolsPseudo("urlContext"), imageToolsChoice("urlContext")),
+			imageToolsChatNamed(imageV3GoldenText, `{"type":"url_context"}`, `"required"`), ""},
+	} {
+		plainBody := imageToolsGemini("", "")
+		if test.path == chatPath {
+			plainBody = imageToolsChatBody(imageV3GoldenText, "")
+		}
+		_, plainSent, _, _ := imageToolsPost(t, rows, test.path, plainBody, nil)
+		_, same, _, _ := imageToolsPost(t, rows, test.path, test.same, nil)
+		status, sent, errText, service := imageToolsPost(t, rows, test.path, test.body, nil)
+		if status != http.StatusOK || len(sent) != 1 || errText != "" || len(same) != 1 || sent[0] != same[0] {
+			t.Fatalf("%s：状态 %d，上游 %d 次，错误列 %q，请求体应与对照写法相同：\n%v\n对照 %v", test.name, status, len(sent), errText, sent, same)
+		}
+		if len(plainSent) != 1 || sent[0] == plainSent[0] || !strings.Contains(sent[0], test.marker) || strings.Contains(sent[0], "googleSearch") ||
+			strings.Contains(sent[0], "codeExecution") {
+			t.Fatalf("%s：工具应照发（不是函数声明）：%s", test.name, sent[0])
+		}
+		if notes := imageToolsNotes(service); len(notes) != 0 {
+			t.Fatalf("%s：文本模型不应有说明：%q", test.name, notes)
+		}
+	}
+	// 目录没有码 12 的文本模型：snake_case 的搜索与 camelCase 一样本地 400（原先悄悄丢掉、200）
+	noSearch := [][]any{nb3AppTextRow(func(row []any) { row[64] = []int{1, 9, 10, 13} })}
+	for _, body := range []string{imageToolsGemini(`[{"google_search":{}}]`, ""), imageToolsGemini(`[{"googleSearch":{}}]`, "")} {
+		status, sent, errText, _ := imageToolsPost(t, noSearch, geminiPath, body, nil)
+		if status != http.StatusBadRequest || len(sent) != 0 || !strings.Contains(errText, "不支持 google_search") {
+			t.Fatalf("目录没有码 12：状态 %d，上游 %d 次，错误列 %q，期望 400、不发送：%s", status, len(sent), errText, body)
+		}
 	}
 }

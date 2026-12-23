@@ -188,8 +188,10 @@ func autoGoldenCases() []autoGoldenCase {
 			streams: repeat(autoGoldenStream(autoGoldenThought, autoGoldenPhantom, autoGoldenStop), 4)},
 		autoGoldenCase{key: "普通/思考+safety", path: chat.path, body: fill(chat.body, testRuntimeModel, "网络搜索最新新闻"),
 			streams: []string{autoGoldenStream(autoGoldenThought, autoGoldenSafety)}},
+		// 协议层悄悄丢掉的 Gemini 工具写法：起初用 snake_case 的 google_search，它现在照 camelCase 映射、真的发送搜索，改用同样被丢掉的
+		// file_search（本服务不支持的工具）。在 505ba73 里两者都是认不出的键、请求逐字节相同，金样这一项不变
 		autoGoldenCase{key: "Gemini snake_case 工具", path: "/v1beta/models/" + testRuntimeModel + ":generateContent",
-			body:    `{"contents":[{"role":"user","parts":[{"text":"网络搜索最新新闻"}]}],"tools":[{"google_search":{}}]}`,
+			body:    `{"contents":[{"role":"user","parts":[{"text":"网络搜索最新新闻"}]}],"tools":[{"file_search":{}}]}`,
 			streams: []string{autoGoldenStream(autoGoldenText, autoGoldenStop)}},
 		autoGoldenCase{key: "OpenAI 旧版 functions", path: chat.path,
 			body:    `{"model":"` + testRuntimeModel + `","messages":[{"role":"user","content":"网络搜索最新新闻"}],"functions":[{"name":"lookup","parameters":{"type":"object"}}]}`,
