@@ -888,10 +888,17 @@ func TestTailHoldClientGone(t *testing.T) {
 	defer cancel()
 	var mu sync.Mutex
 	var progress []ContinuationProgress
+	ended := make(chan struct{}, 1)
 	ctx = ContextWithContinuationObserver(ctx, func(item ContinuationProgress) {
 		mu.Lock()
 		progress = append(progress, item)
 		mu.Unlock()
+		if item.Stage == ContinuationResult {
+			select {
+			case ended <- struct{}{}:
+			default:
+			}
+		}
 	})
 	var channel atomic.Value
 	full := make(chan bool, 1)
@@ -925,6 +932,12 @@ func TestTailHoldClientGone(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		cancel()
 		t.Fatal("判定钩子没有被调用（事件缓冲提前满了？）")
+	}
+	// 放出残句的发送失败、报告了最终结果之后才开始读：读得早会腾出缓冲的空位，取消之后的发送两边都就绪，残句有时仍会交出去
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("客户端断开之后没有报告最终结果")
 	}
 	got := longCollect(t, events)
 	mu.Lock()
