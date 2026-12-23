@@ -657,6 +657,25 @@ Nano Banana 3 supports more:
 
 Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, `image_size` in Interactions and Chat, the model name suffix `-512` and so on), is sent as 1K and the request log records one line.
 
+#### Image Settings in Chat Completions
+
+For images from `/v1/chat/completions`, put the settings in a top-level `image_config`:
+
+```bash
+curl http://127.0.0.1:2048/v1/chat/completions \
+  -H "Authorization: Bearer 123" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-nano-banana-3",
+    "messages": [{"role": "user", "content": "A cute cat wearing a tiny hat"}],
+    "image_config": {"aspect_ratio": "16:9", "image_size": "4K", "background": "transparent"}
+  }'
+```
+
+- **Fields**: `aspect_ratio`, `image_size` (`1K` to `8K`, or `auto`), `background`, `task` (`upscale` to enlarge, `svg_layering` for a layered SVG), `output_format` (`png` or `jpeg`, converted locally) and `output_compression`. Image models other than Nano Banana 3 use only the first two, and text models use none of them; the rest are ignored and the request log records one line.
+- **Through a new-api OpenAI channel**: new-api does not forward `image_config`. Rename the field to `imageConfig`, for example `"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}`. `"extra_body": {"google": {"image_config": {...}}}` also works, and so does turning on request body pass-through ("Pass Through Body") for the channel.
+- When the settings appear in several places, each one is taken from `image_config`, then `imageConfig`, then `extra_body`. If the values differ, the request log records one line.
+
 ### Image Editing (Nano Banana)
 
 ```bash

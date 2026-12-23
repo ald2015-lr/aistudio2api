@@ -2260,9 +2260,9 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 | --- | --- |
 | Gemini GenerateContent | `generationConfig.imageConfig:{aspectRatio,imageSize,background,task,outputMimeType,outputCompressionQuality,imageOutputOptions:{mimeType,compressionQuality}}`；`generationConfig.responseFormat`（单个对象或数组）的 `image:{aspectRatio,imageSize,background,mimeType}`；snake_case 键名同样接受。规则见 [Gemini GenerateContent](#gemini-generatecontent) 的 image 一行与 NB3 背景与任务、输出格式两段；用户消息里图片的参考图角色 `contents[].parts[].imageMetadata.referenceType` 见同一节的“NB3 范围的参考图角色” |
 | Gemini Interactions | `response_format` 里 `type` 为 `image` 的一项 `{aspect_ratio,image_size,background,mime_type}`，`generation_config.image_config:{task,aspect_ratio,image_size}`；图片的参考图角色写在 `annotations` 里。规则见 [Gemini Interactions](#gemini-interactions) |
-| OpenAI Chat Completions | 顶层 `image_config:{aspect_ratio,image_size,background,task,output_format,output_compression}`（本服务的扩展字段，OpenAI SDK 的 `extra_body` 会合并到顶层）；输出格式见下文“本机输出格式转换” |
+| OpenAI Chat Completions | 顶层 `image_config:{aspect_ratio,image_size,background,task,output_format,output_compression}`（本服务的扩展字段，OpenAI SDK 的 `extra_body` 会合并到顶层）；别名为顶层 `imageConfig` 与 `extra_body.google.image_config`，见下文“Chat 的三种写法”；输出格式见下文“本机输出格式转换” |
 
-Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录（各账户目录合并的结果；模型名按目录 ID 及后缀、`long-`/`full-` 前缀的写法解析，解析不到时再按目录别名查，与 Gemini 相同）分三种处理：
+Chat 的图片设置按原文收下，模型名解析之后按合并目录（各账户目录合并的结果；模型名按目录 ID 及后缀、`long-`/`full-` 前缀的写法解析，解析不到时再按目录别名查，与 Gemini 相同）分三种处理（下表以 `image_config` 为例，别名相同，报错与说明写客户端用的字段名）：
 
 | 模型 | 处理 |
 | --- | --- |
@@ -2270,7 +2270,19 @@ Chat 的 `image_config` 按原文收下，模型名解析之后按合并目录�
 | 不在 NB3 范围的图片模型 | 只取 `aspect_ratio`、`image_size`（不是字符串或为空串时不取，`image_size` 为 `auto` 时按没写；`image_config` 不是对象时什么也不取），不报错；`background`、`task` 不发送，写了值时请求日志写一行说明；`output_format`、`output_compression` 不校验、不转换，写了值时另写一行说明。例如 `{aspect_ratio:"16:9",background:"transparent"}` 的 GenerationConfig field 27 为 `["16:9"]`（与 Gemini 只写宽高比时相同）。取到了宽高比或分辨率时按图片请求处理，与 Gemini 写了 `imageConfig` 时相同：不加零宽随机后缀、不按 `MIN_OUTPUT_TOKENS` 提高最大输出、额度用完不按 `MODEL_FALLBACKS` 改用（名字不含 `image` 的旧图片模型不写 `image_config` 时照旧） |
 | NB3 范围 | 全部校验：`image_config` 不是对象时 400 `image_config must be an object`；宽高比、分辨率不是字符串时 400 `image_config.aspect_ratio must be a string`、`image_config.image_size must be a string`；`background` 取 `auto`、`opaque`、`transparent`，`task` 取 `upscale`、`svg_layering`（写法同 Gemini：不分大小写，背景可带 `BACKGROUND_` 前缀，`BACKGROUND_UNSPECIFIED`、`TASK_UNSPECIFIED`、空串与 `null` 按没写），写错时 400 `image_config.background must be auto, opaque or transparent`、`image_config.task must be upscale or svg_layering`；`output_format` 取 `png`、`jpeg`、`jpg`、`webp`（不分大小写，空串与 `null` 按没写），写错时 400 `image_config.output_format must be png, jpeg or webp`，`output_compression` 为 0～100 的整数，写错时 400 `image_config.output_compression must be between 0 and 100`（文案不带客户端写的值）。都没写时与没写 `image_config` 相同（默认分辨率由所选账户目录给出，NB3 为 `2K`）；只写了 `output_format`、`output_compression` 时也是这样，输出格式不发给上游、只在本机转换 |
 
-`image_size` 去掉首尾空白，`512`、`1k`、`2k`、`4k`、`8k` 不分大小写换成 `512`、`1K`、`2K`、`4K`、`8K`，其他写法（如 `768x512`）原样发送，是否接受由上游决定（与 Gemini 的 `imageSize` 相同）；`aspect_ratio` 去掉首尾空白后原样发送。NB3 的 `image_size:"auto"` 不发尺寸、由模型决定（只写了 `auto` 时不发 field 27）；合并目录判为 NB3 而这次所选账户的目录行不在 NB3 范围时，`auto` 不发送（按没写处理，例如旧编码器默认 `[null,"1K"]`），请求日志写一行说明（Gemini 写的 `imageSize:"auto"` 不受这条影响，照旧原样交给编码层）。背景与任务发送前同样按所选账户的目录行与通道再定（Build 不带、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务，见 Gemini 一节）；任务真的发送时请求不带工具（官方说明这两种任务不带工具，含 `-online` 追加的联网搜索），请求日志记一行（见[函数与 Google 工具](#函数与-google-工具)）；Chat 写的各项都被清掉时与没写 `image_config` 相同。例如 NB3（账户有码 102）收到 `image_config:{aspect_ratio:"16:9",image_size:"4k",background:"transparent"}` 时 field 27 为 `["16:9","4K",2]`，`{task:"svg_layering"}` 为 `[null,"2K",null,2]`，回复里是 SVG 与 PNG 预览两张 Markdown 图片。流式与非流式相同；错误在选号前返回（OpenAI 格式，`invalid_request_error`）。Anthropic Messages、Responses 等其他格式没有这个字段（写了照旧忽略）。中转（new-api 等）可能不转发顶层扩展字段，这时需直连。
+**Chat 的三种写法**：new-api 的 OpenAI 渠道没打开“透传请求体”时按自己的字段重新拼请求，顶层 `image_config` 在那里就丢了，`imageConfig` 与 `extra_body` 则原样转发，所以这两种当作 `image_config` 的别名：
+
+| 写法 | 键名 |
+| --- | --- |
+| `image_config` | 只认 snake_case（与原先相同） |
+| `imageConfig` | camelCase 与 snake_case 都认：`aspectRatio`、`imageSize`、`background`、`task`、`outputFormat`、`outputCompression`；它也是 Gemini 的字段名，所以另认 Gemini 写法的 `outputMimeType`、`outputCompressionQuality`、`imageOutputOptions`（取值与规则见下文“本机输出格式转换”，同一处两种都写时以 `outputFormat`、`outputCompression` 为准） |
+| `extra_body.google.image_config` | 同 `imageConfig`。这里的 `extra_body` 是请求体里真有这个键（Google 的 OpenAI 兼容接口就是这样写），不是 OpenAI SDK 的 `extra_body` 参数。`extra_body` 里的其他内容不读；`extra_body` 或 `google` 不是对象时当没写，不报错 |
+
+- **优先级**：`image_config`、`imageConfig`、`extra_body.google.image_config`，每一项分别取排在最前、写了值的那一处（`null`、空串与 `BACKGROUND_UNSPECIFIED` 一类不算写了），例如只在前一处写宽高比、后一处写分辨率时两项都生效。几处写得不同时请求日志记一行，列出各项以哪一处为准（模型名后缀已经定下的一项不记）。new-api 的 Gemini 渠道转换时反过来，以 `extra_body` 为准。
+- **校验**：NB3 对每一处都校验，写错返回 400，例如 `imageConfig.imageSize must be a string`、`extra_body.google.image_config.background must be auto, opaque or transparent`。
+- **旧图片模型**：两种别名与 `image_config` 一样，宽高比、分辨率生效（原先忽略）。
+
+`image_size` 去掉首尾空白，`512`、`1k`、`2k`、`4k`、`8k` 不分大小写换成 `512`、`1K`、`2K`、`4K`、`8K`，其他写法（如 `768x512`）原样发送，是否接受由上游决定（与 Gemini 的 `imageSize` 相同）；`aspect_ratio` 去掉首尾空白后原样发送。NB3 的 `image_size:"auto"` 不发尺寸、由模型决定（只写了 `auto` 时不发 field 27）；合并目录判为 NB3 而这次所选账户的目录行不在 NB3 范围时，`auto` 不发送（按没写处理，例如旧编码器默认 `[null,"1K"]`），请求日志写一行说明（Gemini 写的 `imageSize:"auto"` 不受这条影响，照旧原样交给编码层）。背景与任务发送前同样按所选账户的目录行与通道再定（Build 不带、账户没有能力码 102 不带背景、账户不在 NB3 范围不带任务，见 Gemini 一节）；任务真的发送时请求不带工具（官方说明这两种任务不带工具，含 `-online` 追加的联网搜索），请求日志记一行（见[函数与 Google 工具](#函数与-google-工具)）；Chat 写的各项都被清掉时与没写 `image_config` 相同。例如 NB3（账户有码 102）收到 `image_config:{aspect_ratio:"16:9",image_size:"4k",background:"transparent"}` 时 field 27 为 `["16:9","4K",2]`，`{task:"svg_layering"}` 为 `[null,"2K",null,2]`，回复里是 SVG 与 PNG 预览两张 Markdown 图片。流式与非流式相同；错误在选号前返回（OpenAI 格式，`invalid_request_error`）。Anthropic Messages、Responses 等其他格式没有这些字段（写了照旧忽略）。经 new-api 时用 `imageConfig` 或 `extra_body.google.image_config`（见上文），其他中转两种都不转发时需直连，或把设置写进[模型名后缀](#图片模型名后缀nb3)。
 
 NB3 不支持 512 分辨率：官方分辨率一节点名 NB3 不支持，没有写收到时怎么报错；说的是公开 API，AI Studio 网页协议是否同样不收没有证实。所选账户的目录行属于 NB3 范围时，各入口（Gemini、Chat、模型名后缀 `-512`、Interactions）写的 `512`（去掉首尾空白，含 `IMAGE_SIZE_FIVE_TWELVE`）改按最小的 `1K` 发送，Playground 与 Build 相同，不管目录的分辨率列表有没有 512，请求日志写一行说明；目录行不在范围的账户与旧图片模型照旧原样发送。
 
@@ -2280,9 +2292,9 @@ OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）的 `size`、`qu
 
 | 项 | 规则 |
 | --- | --- |
-| 写法 | Gemini：`imageConfig.outputMimeType`、`imageConfig.imageOutputOptions.mimeType` 取 `IMAGE_PNG`、`IMAGE_JPEG`、`IMAGE_WEBP` 或 `image/png`、`image/jpeg`、`image/webp`（不分大小写，`MIME_TYPE_UNSPECIFIED`、空串与 `null` 按没写），`responseFormat.image.mimeType` 只取 PNG 与 JPEG 两种；压缩质量为 `imageConfig.outputCompressionQuality`、`imageConfig.imageOutputOptions.compressionQuality`。Interactions：`response_format.mime_type` 取 `image/png`、`image/jpeg`，没有压缩质量。Chat：`image_config.output_format` 取 `png`、`jpeg`、`jpg`、`webp`，压缩质量为 `image_config.output_compression`。压缩质量为 0～100 的整数（`85.0` 这样整数值的数字也收），只用于 JPEG，0 按 1，没写时按 Go 的默认质量 75 |
-| 优先级 | Gemini 按 `outputMimeType`、`outputCompressionQuality`、`imageOutputOptions`、各项 `responseFormat.image.mimeType`（数组按出现顺序）的顺序，后写的优先（`MIME_TYPE_UNSPECIFIED` 不覆盖前面的） |
-| 校验 | 只对合并目录判为 NB3 范围的模型（模型名解析与背景、任务相同）：写错或类型不对时 400，`generationConfig.imageConfig.outputMimeType must be image/png, image/jpeg or image/webp`（`imageOutputOptions.mimeType` 同样写法）、`generationConfig.responseFormat.image.mimeType must be IMAGE_PNG or IMAGE_JPEG`、`generationConfig.imageConfig.outputCompressionQuality must be between 0 and 100`（`imageOutputOptions.compressionQuality` 同样写法）、`imageOutputOptions` 写了值但不是对象时 `generationConfig.imageConfig.imageOutputOptions must be an object`；Interactions 为 `response_format.mime_type must be image/png or image/jpeg`；Chat 见上表。背景与任务写错时先报它们。文案不带客户端写的值。其他模型（旧图片模型、文本模型、合并目录里查不到）不解析、不报错、不转换，按模型原样返回，请求日志写一行说明；Chat 发给不是图片模型时整个 `image_config` 丢掉（见上表），Interactions 的 `mime_type` 发给 NB3 以外的模型时照旧返回 400 |
+| 写法 | Gemini：`imageConfig.outputMimeType`、`imageConfig.imageOutputOptions.mimeType` 取 `IMAGE_PNG`、`IMAGE_JPEG`、`IMAGE_WEBP` 或 `image/png`、`image/jpeg`、`image/webp`（不分大小写，`MIME_TYPE_UNSPECIFIED`、空串与 `null` 按没写），`responseFormat.image.mimeType` 只取 PNG 与 JPEG 两种；压缩质量为 `imageConfig.outputCompressionQuality`、`imageConfig.imageOutputOptions.compressionQuality`。Interactions：`response_format.mime_type` 取 `image/png`、`image/jpeg`，没有压缩质量。Chat：`image_config.output_format` 取 `png`、`jpeg`、`jpg`、`webp`，压缩质量为 `image_config.output_compression`；两种别名里另认 Gemini 的三种写法。压缩质量为 0～100 的整数（`85.0` 这样整数值的数字也收），只用于 JPEG，0 按 1，没写时按 Go 的默认质量 75 |
+| 优先级 | Gemini 按 `outputMimeType`、`outputCompressionQuality`、`imageOutputOptions`、各项 `responseFormat.image.mimeType`（数组按出现顺序）的顺序，后写的优先（`MIME_TYPE_UNSPECIFIED` 不覆盖前面的）。Chat 写在几处时按 `image_config`、`imageConfig`、`extra_body` 的顺序，格式与压缩质量分别取（见上文“Chat 的三种写法”） |
+| 校验 | 只对合并目录判为 NB3 范围的模型（模型名解析与背景、任务相同）：写错或类型不对时 400，`generationConfig.imageConfig.outputMimeType must be image/png, image/jpeg or image/webp`（`imageOutputOptions.mimeType` 同样写法）、`generationConfig.responseFormat.image.mimeType must be IMAGE_PNG or IMAGE_JPEG`、`generationConfig.imageConfig.outputCompressionQuality must be between 0 and 100`（`imageOutputOptions.compressionQuality` 同样写法）、`imageOutputOptions` 写了值但不是对象时 `generationConfig.imageConfig.imageOutputOptions must be an object`；Interactions 为 `response_format.mime_type must be image/png or image/jpeg`；Chat 见上表。背景与任务写错时先报它们。文案不带客户端写的值。其他模型（旧图片模型、文本模型、合并目录里查不到）不解析、不报错、不转换，按模型原样返回，请求日志写一行说明；Chat 发给不是图片模型时图片设置整个丢掉（见上表），Interactions 的 `mime_type` 发给 NB3 以外的模型时照旧返回 400 |
 | 不转换 | 要求 `webp`（不引入 webp 编码库）、透明背景（`background` 为 `transparent`）又要 JPEG（JPEG 没有透明通道）、尺寸为 `8K`（含 `IMAGE_SIZE_EIGHT_K`）时不转换，按模型原样返回，请求日志写一行说明 |
 | 转换 | 只转带内容的图片（`image/*`，`image/svg+xml` 不转：分层 SVG 的 SVG 原样、PNG 预览照常转换）；已是目标格式且目标为 PNG 或没给压缩质量时原样；只给压缩质量、没给格式时只把 JPEG 按它重新压缩。转 JPEG 时有不是完全不透明的像素先画到白底。不缩放、不裁切，尺寸不变。Gemini 的 `inlineData.mimeType`、Chat 的 data URI 类型随之是目标格式 |
 | 上限 | 宽×高超过 2000 万像素的不转换；整个服务同时最多转换 2 张，其余等名额（客户端已断开时不再转换、不再等，原样放行）；`/v1/images/edits` 的遮罩换成黑白图也占用这两个名额，两张都在转换时，带遮罩的编辑请求在选号之前等。一张 4K（4096×4096）图 PNG 转 JPEG 约占 70 MB、约 1 秒，JPEG 转 PNG 约占 130 MB、约 1.5 秒（PNG 用标准库编码器的最快压缩级别，文件比默认级别约大 40%），两张同时最多约 260 MB |
@@ -2291,7 +2303,7 @@ OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）的 `size`、`qu
 
 ### 图片模型名后缀（NB3）
 
-不能传额外参数的客户端（经 new-api 等中转只能改模型名）可以用模型名给 Nano Banana 3 一代图片模型（NB3 范围，判定见 [ListModels](#listmodels)）选分辨率、宽高比、思考等级与联网，例如 `gemini-nano-banana-3-4k`、`gemini-nano-banana-3-16x9-2k-high`、`gemini-nano-banana-3-online`。只在 Gemini 原生（路径里的模型名：`generateContent`、`streamGenerateContent`、`countTokens`）与 OpenAI Chat Completions（`model` 字段，流式与非流式）生效。
+不能传额外参数的客户端（界面上只能选模型，或经过会丢掉扩展字段的中转）可以用模型名给 Nano Banana 3 一代图片模型（NB3 范围，判定见 [ListModels](#listmodels)）选分辨率、宽高比、思考等级与联网，例如 `gemini-nano-banana-3-4k`、`gemini-nano-banana-3-16x9-2k-high`、`gemini-nano-banana-3-online`。只在 Gemini 原生（路径里的模型名：`generateContent`、`streamGenerateContent`、`countTokens`）与 OpenAI Chat Completions（`model` 字段，流式与非流式）生效。
 
 | 后缀 | 含义 |
 | --- | --- |
@@ -2304,7 +2316,7 @@ OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）的 `size`、`qu
 - 可以组合，顺序不限、不分大小写，同一项出现多次以最靠后的为准；可带 `models/` 前缀与末尾的 `[1m]`。`long-`、`full-` 前缀照常识别，但对图片模型不适用（请求日志记一行“不是能经 Playground 调用的文本对话模型”），不续写、不扣住整篇，请求形态标志不带 `long`、`full`，也不取抗截断设置。
 - 只在名称真的带了后缀时改写请求：交给生成服务的模型名为目录 ID，响应里的 `model`、`modelVersion` 为去掉后缀的目录 ID（与文本模型带后缀时相同）。不带后缀（含 `models/` 前缀、目录别名、只带 `long-`/`full-` 前缀）时与原先完全相同：不改写模型名、不设后缀选项，响应里的模型名照旧（只带前缀时照旧报告去掉前缀的名称）。
 - 不带等级后缀时不改思考参数（沿用客户端的参数与模型默认等级，不像文本模型那样设为 HIGH）。
-- 分辨率与宽高比后缀优先于请求参数：Gemini 的 `imageConfig`、`responseFormat.image` 与 Chat 的 `image_config` 里同一项不生效（照常校验，写错照常 400），其他项（宽高比或分辨率中后缀没给的一项、背景、任务、输出格式）照常生效。例如 `gemini-nano-banana-3-4k` 加 Chat `image_config:{image_size:"1K",background:"transparent"}` 时 field 27 为 `[null,"4K",2]`。
+- 分辨率与宽高比后缀优先于请求参数：Gemini 的 `imageConfig`、`responseFormat.image` 与 Chat 的图片设置（`image_config` 与两种别名）里同一项不生效（照常校验，写错照常 400），其他项（宽高比或分辨率中后缀没给的一项、背景、任务、输出格式）照常生效。例如 `gemini-nano-banana-3-4k` 加 Chat `image_config:{image_size:"1K",background:"transparent"}` 时 field 27 为 `[null,"4K",2]`。
 - 与 Omni 视频后缀同名的 `-4k`、`-16x9`、`-9x16` 按模型类型分开认：能输出视频的 Omni 只认视频后缀（`-4k` 为视频 4k），NB3 只认图片后缀（`-4k` 为图片 4K）。解析先按文本后缀，再按 Omni 视频后缀，最后按图片后缀，结果必须是 NB3 范围的模型。
 - 不在 NB3 范围的图片模型、文本模型带图片后缀，以及未知后缀（`gemini-nano-banana-3-foo`）照旧原名转发，按模型不存在返回 404；NB3 的目录别名后面加图片后缀同样不解析。
 - Anthropic Messages、OpenAI Responses、Gemini Interactions 与 OpenAI Images 不认图片后缀：生成请求带这类名称时原名转发（与原先相同），Messages 的 `max_tokens:0` 预热照旧返回模型不存在，携带 `Anthropic-Version` 的单模型查询同样查不到（NB3 带后缀的名称都返回 404 `not_found_error`）。Gemini `countTokens` 与生成按同一个模型计数；Anthropic `count_tokens` 与思考签名的作用域共用同一套解析，同样把带图片后缀的名称解析为 NB3（只影响计数与作用域用的模型名）。
@@ -2339,6 +2351,7 @@ OpenAI Images（`/v1/images/generations`、`/v1/images/edits`）的 `size`、`qu
 | `seed` | 64 位整数 |
 | `video_config` | Omni 视频设置扩展字段，见 [Omni 视频设置与模型名后缀](#omni-视频设置与模型名后缀) |
 | `image_config` | 图片设置扩展字段 `{aspect_ratio,image_size,background,task,output_format,output_compression}`，宽高比与分辨率对图片模型生效，背景、任务与本机输出格式转换只对 NB3 范围；不是图片模型时丢掉，见 [图片设置（NB3）](#图片设置nb3) |
+| `imageConfig`、`extra_body.google.image_config` | `image_config` 的别名（new-api 会转发的写法），三处都写时每一项按这个先后取，`image_config` 最优先；`extra_body` 里的其他内容忽略 |
 
 message 字段为 `role`、`content`、可选 `name`、`tool_call_id`、`tool_calls`。assistant tool call：
 

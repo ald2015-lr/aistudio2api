@@ -715,6 +715,25 @@ Nano Banana 3 另外支持：
 
 Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Interactions 与 Chat 的 `image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。
 
+#### 聊天接口的图片设置
+
+`/v1/chat/completions` 出图时，图片设置写在顶层的 `image_config`：
+
+```bash
+curl http://127.0.0.1:2048/v1/chat/completions \
+  -H "Authorization: Bearer 123" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-nano-banana-3",
+    "messages": [{"role": "user", "content": "A cute cat wearing a tiny hat"}],
+    "image_config": {"aspect_ratio": "16:9", "image_size": "4K", "background": "transparent"}
+  }'
+```
+
+- **字段**：`aspect_ratio`、`image_size`（`1K` 到 `8K`，或 `auto`）、`background`、`task`（`upscale` 放大，`svg_layering` 分层 SVG）、`output_format`（`png`、`jpeg`，在本机转换）、`output_compression`。Nano Banana 3 以外的图片模型只认前两个，文本模型都不认；不认的忽略，请求日志记一行。
+- **经 new-api 的 OpenAI 渠道**：它不转发 `image_config`，把字段名换成 `imageConfig` 即可，例如 `"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}`；写成 `"extra_body": {"google": {"image_config": {...}}}` 也可以，或者在渠道里打开“透传请求体”。
+- 几处都写时，每一项按 `image_config`、`imageConfig`、`extra_body` 的顺序取；写得不同时请求日志记一行。
+
 ### 图片编辑 (Nano Banana)
 
 ```bash

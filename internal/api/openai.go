@@ -39,6 +39,10 @@ type chatRequest struct {
 	// ImageConfig 为图片设置扩展字段（OpenAI SDK 的 extra_body 会合并到顶层），见 image_options.go：按原文收下（类型不对的值对文字模型等
 	// 不报错），模型名解析之后按合并目录决定是否生效
 	ImageConfig json.RawMessage `json:"image_config"`
+	// ImageConfigCamel、ExtraBody 为图片设置的另两种写法：顶层 imageConfig 与 extra_body.google.image_config（见 imageSources）。extra_body 里的
+	// 其他内容不读
+	ImageConfigCamel json.RawMessage `json:"imageConfig"`
+	ExtraBody        json.RawMessage `json:"extra_body"`
 	// Functions、FunctionCall 为旧版的函数声明与调用要求（functions、function_call）：协议层不映射，只用来把映射结果标成“客户端声明过工具”
 	// （Tools.Dropped，自动打开内置工具据此不动手，docs/auto-tools.md 3.1）：functions 为非空数组或 function_call 为非 null 的任何值（含 "none"）即算
 	Functions    json.RawMessage `json:"functions,omitempty"`
@@ -195,9 +199,9 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIInvalid(w, err)
 		return
 	}
-	// 顶层 image_config 在模型名解析之后按合并目录决定（见 applyChatImageConfig）：不是图片模型时丢掉（发出的请求与没写时相同），不在 NB3 范围的
+	// 图片设置（image_config 与两种别名）在模型名解析之后按合并目录决定（见 applyChatImageConfig）：不是图片模型时丢掉（发出的请求与没写时相同），不在 NB3 范围的
 	// 图片模型只取宽高比与分辨率，NB3 范围全部校验（写错时 400）；format 为要在本机转换的输出格式（没要求或不转换时为 nil）
-	format, err := s.applyImageOptions(r.Context(), &generateRequest, imageRequestOptions{field: chatImageConfigField, chat: request.ImageConfig})
+	format, err := s.applyImageOptions(r.Context(), &generateRequest, imageRequestOptions{field: chatImageConfigField, chat: request.imageSources()})
 	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return

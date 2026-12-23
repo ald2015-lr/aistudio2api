@@ -231,7 +231,7 @@ type ImageConfig struct {
 	ImageSize   string `json:"image_size,omitempty"`
 	Background  string `json:"background,omitempty"`
 	Task        string `json:"task,omitempty"`
-	// FromChat 表示由 OpenAI Chat 顶层 image_config 写入：发送前按所选账户清掉不发送的项后都空了时整个去掉（与 Chat 没写 image_config 时
+	// FromChat 表示由 OpenAI Chat 的图片设置（image_config 或它的别名）写入：发送前按所选账户清掉不发送的项后都空了时整个去掉（与 Chat 没写 image_config 时
 	// 相同）；Gemini 写的空 imageConfig 照旧保留非 nil。不进序列化，请求日志参数与排查记录与原先相同
 	FromChat bool `json:"-"`
 	// ChatSizeAuto 表示 Chat 的 image_config.image_size 为 auto，或 /v1/images/edits 没写尺寸、输入图片都在 1K 以内（协议层只对合并目录判为

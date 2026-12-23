@@ -696,11 +696,8 @@ func (config geminiGenerationConfig) imageOptions() imageRequestOptions {
 	if image := config.ImageConfig; image != nil {
 		options.background = append(options.background, imageOptionRaw{field: geminiImageConfigField, raw: image.Background})
 		options.task = image.Task
-		options.output = append(options.output, imageOutputRaw{
-			mimeField: geminiImageConfigField + ".outputMimeType", mime: image.OutputMIMEType, allowWebP: true,
-			compressionField: geminiImageConfigField + ".outputCompressionQuality", compression: image.OutputCompressionQuality,
-		})
-		options.output = append(options.output, geminiImageOutputOptions(image.ImageOutputOptions))
+		key := func(name string) string { return geminiImageConfigField + "." + snakeToCamel(name) }
+		options.output = imageConfigOutputs(key, image.OutputMIMEType, image.OutputCompressionQuality, image.ImageOutputOptions)
 	}
 	for _, format := range config.ResponseFormat {
 		if image := format.Image; image != nil {
@@ -711,11 +708,20 @@ func (config geminiGenerationConfig) imageOptions() imageRequestOptions {
 	return options
 }
 
-// geminiImageOutputOptions 读取 imageConfig.imageOutputOptions 原文（{mimeType, compressionQuality}）：省略与 null 为没写；写了值但不是对象时
-// 记下（NB3 范围按写错 400，其他模型只写说明）
-func geminiImageOutputOptions(raw json.RawMessage) imageOutputRaw {
-	field := geminiImageConfigField + ".imageOutputOptions"
-	item := imageOutputRaw{mimeField: field + ".mimeType", compressionField: field + ".compressionQuality", allowWebP: true}
+// imageConfigOutputs 返回 Gemini 写法的 imageConfig 里两处输出格式，后一处优先：outputMimeType 与 outputCompressionQuality，imageOutputOptions
+// {mimeType, compressionQuality}。key 按 snake_case 名给出字段全名（报错用）；Chat 的 imageConfig 等别名也认这种写法
+func imageConfigOutputs(key func(name string) string, mime, compression, options json.RawMessage) []imageOutputRaw {
+	return []imageOutputRaw{{
+		mimeField: key("output_mime_type"), mime: mime, allowWebP: true,
+		compressionField: key("output_compression_quality"), compression: compression,
+	}, imageOutputOptions(key, options)}
+}
+
+// imageOutputOptions 读取 imageOutputOptions 原文：省略与 null 为没写；写了值但不是对象时记下（NB3 范围按写错 400，其他模型只写说明）
+func imageOutputOptions(key func(name string) string, raw json.RawMessage) imageOutputRaw {
+	item := imageOutputRaw{
+		mimeField: key("image_output_options.mime_type"), compressionField: key("image_output_options.compression_quality"), allowWebP: true,
+	}
 	if !imageOptionPresent(raw) {
 		return item
 	}
@@ -724,7 +730,7 @@ func geminiImageOutputOptions(raw json.RawMessage) imageOutputRaw {
 		CompressionQuality json.RawMessage `json:"compressionQuality"`
 	}
 	if json.Unmarshal(raw, &nested) != nil {
-		item.notObject = field
+		item.notObject = key("image_output_options")
 		return item
 	}
 	item.mime, item.compression = nested.MIMEType, nested.CompressionQuality

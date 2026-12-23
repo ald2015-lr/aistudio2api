@@ -61,7 +61,7 @@ func chatImageApplyFormat(t *testing.T, s *server, model string, config string) 
 	if err != nil {
 		t.Fatalf("%s：%v", config, err)
 	}
-	format, err := s.applyImageOptions(context.Background(), &request, imageRequestOptions{field: chatImageConfigField, chat: input.ImageConfig})
+	format, err := s.applyImageOptions(context.Background(), &request, imageRequestOptions{field: chatImageConfigField, chat: input.imageSources()})
 	return request, format, err
 }
 
@@ -159,7 +159,7 @@ func TestChatImageConfigOldImage(t *testing.T) {
 		want   *aistudio.ImageConfig
 		notes  []string
 	}{
-		{`{"aspect_ratio":"16:9","background":"transparent"}`, chatImage("16:9", "", "", ""), []string{chatImageOptionsIgnoredNote}},
+		{`{"aspect_ratio":"16:9","background":"transparent"}`, chatImage("16:9", "", "", ""), []string{chatImageOptionsIgnoredNote(chatImageConfigField)}},
 		{`{"aspect_ratio":"16:9","image_size":"4k"}`, chatImage("16:9", "4K", "", ""), nil},
 		{`{"image_size":"768x512"}`, chatImage("", "768x512", "", ""), nil},
 		{`{"image_size":"auto"}`, nil, nil},
@@ -170,8 +170,8 @@ func TestChatImageConfigOldImage(t *testing.T) {
 		{`"x"`, nil, nil},
 		{`[1]`, nil, nil},
 		{`{}`, nil, nil},
-		{`{"background":"glass","task":7}`, nil, []string{chatImageOptionsIgnoredNote}},
-		{`{"task":"upscale"}`, nil, []string{chatImageOptionsIgnoredNote}},
+		{`{"background":"glass","task":7}`, nil, []string{chatImageOptionsIgnoredNote(chatImageConfigField)}},
+		{`{"task":"upscale"}`, nil, []string{chatImageOptionsIgnoredNote(chatImageConfigField)}},
 		{`{"background":null,"task":null}`, nil, nil},
 		{`{"output_format":"jpeg","output_compression":300}`, nil, []string{imageOutputIgnoredNote(imageOptionsOld)}},
 		{`{"output_format":"jpeg"}`, nil, []string{imageOutputIgnoredNote(imageOptionsOld)}},
@@ -180,7 +180,7 @@ func TestChatImageConfigOldImage(t *testing.T) {
 		{`{"output_compression":"high"}`, nil, []string{imageOutputIgnoredNote(imageOptionsOld)}},
 		{`{"output_format":null,"output_compression":null}`, nil, nil},
 		{`{"aspect_ratio":"16:9","background":"forbidden","task":"svg_layering","output_format":"quota"}`, chatImage("16:9", "", "", ""),
-			[]string{chatImageOptionsIgnoredNote, imageOutputIgnoredNote(imageOptionsOld)}},
+			[]string{chatImageOptionsIgnoredNote(chatImageConfigField), imageOutputIgnoredNote(imageOptionsOld)}},
 	} {
 		request, format, err := chatImageApplyFormat(t, s, imageOptionsOld, test.config)
 		if format != nil {
@@ -199,9 +199,9 @@ func TestChatImageConfigOldImage(t *testing.T) {
 			t.Fatalf("%s：说明 %q，期望 %q", test.config, request.Notes, test.notes)
 		}
 	}
-	if chatImageOptionsIgnoredNote != "image_config.background、task 只对 Nano Banana 3 这类图片模型生效，已忽略；宽高比与分辨率照常生效" ||
+	if chatImageOptionsIgnoredNote(chatImageConfigField) != "image_config.background、task 只对 Nano Banana 3 这类图片模型生效，已忽略；宽高比与分辨率照常生效" ||
 		imageOutputIgnoredNote(imageOptionsOld) != "输出格式只对 Nano Banana 3 这类图片模型在本机转换（golden-banana 不在范围内），按模型原样返回" {
-		t.Fatalf("说明原文：%q %q", chatImageOptionsIgnoredNote, imageOutputIgnoredNote(imageOptionsOld))
+		t.Fatalf("说明原文：%q %q", chatImageOptionsIgnoredNote(chatImageConfigField), imageOutputIgnoredNote(imageOptionsOld))
 	}
 }
 
@@ -261,7 +261,7 @@ func TestChatImageConfigNotImage(t *testing.T) {
 			}
 			for _, config := range chatImageNotImageConfigs {
 				with := send(test.model, stream, config)
-				want := chatImageConfigNotImageNote(test.label)
+				want := chatImageConfigNotImageNote(test.label, chatImageConfigField)
 				if len(with.Notes) != 1 || with.Notes[0] != want {
 					t.Fatalf("%s %s：说明 %q，期望一行 %q", test.model, config, with.Notes, want)
 				}
@@ -272,7 +272,7 @@ func TestChatImageConfigNotImage(t *testing.T) {
 			}
 		}
 	}
-	if note := chatImageConfigNotImageNote(imageOptionsText); note != "image_config 只对图片模型生效（golden-text 不是图片模型），已忽略，发出的请求与没写时相同" {
+	if note := chatImageConfigNotImageNote(imageOptionsText, chatImageConfigField); note != "image_config 只对图片模型生效（golden-text 不是图片模型），已忽略，发出的请求与没写时相同" {
 		t.Fatalf("说明原文 = %q", note)
 	}
 }
@@ -286,7 +286,7 @@ func TestChatImageConfigCatalog(t *testing.T) {
 		plain, _ := chatImageApply(t, s, model, "")
 		for _, config := range append([]string{`{"background":"glass","task":7}`, `{"aspect_ratio":"16:9","image_size":"4K"}`}, chatImageNotImageConfigs...) {
 			request, err := chatImageApply(t, s, model, config)
-			want := chatImageConfigNotImageNote(model)
+			want := chatImageConfigNotImageNote(model, chatImageConfigField)
 			if err != nil || len(request.Notes) != 1 || request.Notes[0] != want {
 				t.Fatalf("%s %s：目录取不到时应按不是图片模型处理：%v %q", model, config, err, request.Notes)
 			}
@@ -311,7 +311,7 @@ func TestChatImageConfigCatalog(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := request
-			if format, err := s.applyImageOptions(context.Background(), &request, imageRequestOptions{field: chatImageConfigField, chat: input.ImageConfig}); err != nil ||
+			if format, err := s.applyImageOptions(context.Background(), &request, imageRequestOptions{field: chatImageConfigField, chat: input.imageSources()}); err != nil ||
 				format != nil || !reflect.DeepEqual(request, before) {
 				t.Fatalf("%s %q：没写 image_config 时请求应不变：%v %+v", model, config, err, request)
 			}
@@ -380,7 +380,7 @@ func TestChatImageConfigHTTP(t *testing.T) {
 	recorder := postJSON(t, handler, "/v1/chat/completions",
 		body(imageOptionsOld, false, `{"aspect_ratio":"16:9","image_size":4,"background":"forbidden","task":7}`), nil)
 	if recorder.Code != http.StatusOK || service.last == nil || !reflect.DeepEqual(service.last.Config.ImageConfig, chatImage("16:9", "", "", "")) ||
-		!slices.Equal(service.last.Notes, []string{chatImageOptionsIgnoredNote}) {
+		!slices.Equal(service.last.Notes, []string{chatImageOptionsIgnoredNote(chatImageConfigField)}) {
 		t.Fatalf("旧图片模型：%d %s %+v", recorder.Code, recorder.Body.String(), service.last)
 	}
 }
@@ -491,7 +491,7 @@ func TestChatImageOutputFormat(t *testing.T) {
 	for _, model := range []string{imageOptionsText, chatImageSpeech, chatImageOmni} {
 		for _, config := range []string{`{"output_format":"jpeg","output_compression":85}`, `{"output_format":"quota","output_compression":300}`} {
 			request, got, err := chatImageApplyFormat(t, s, model, config)
-			if err != nil || got != nil || request.Config.ImageConfig != nil || !slices.Equal(request.Notes, []string{chatImageConfigNotImageNote(model)}) {
+			if err != nil || got != nil || request.Config.ImageConfig != nil || !slices.Equal(request.Notes, []string{chatImageConfigNotImageNote(model, chatImageConfigField)}) {
 				t.Fatalf("%s %s：不是图片模型应整个丢掉：%v %+v %+v %q", model, config, err, got, request.Config.ImageConfig, request.Notes)
 			}
 		}
