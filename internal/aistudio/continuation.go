@@ -156,7 +156,8 @@ type ContinuationProgress struct {
 	// 一次返回、生成期间没有任何上游字节。生成服务据此不按正文开始后上游静默判断（第 5 步，docs/anti-truncation.md 3.13），这些轮次仍按首事件后
 	// 空闲期限（REQUEST_TIMEOUT）
 	Unary bool
-	// LogOnly 为 ContinuationFailed 只写日志、不处理账号状态（long- 请求按配置返回错误时：错误另作为流内错误交给生成服务处理一次）。
+	// LogOnly 为 ContinuationFailed 只写日志、不处理账号状态（long- 请求按配置返回错误时：错误另作为流内错误交给生成服务处理一次；抗截断关闭的 long- 与
+	// 按官网分段的请求在客户端还没收到任何内容时把错误交回 Generate 时同样，见 legacyHandBackRound）。
 	// full- 请求恒为假：按配置返回错误时错误作为首个事件交给生成服务，账号状态只在这里按流内错误的规则处理一次（生成服务对这个错误不再按
 	// 首事件错误处理，见 app 包 generateForModel）
 	LogOnly bool
@@ -692,7 +693,8 @@ func (round *longRound) usageOrEstimate(request GenerateRequest, first bool) Usa
 // longOutputRounds 记录一次 Generate 里 long- 请求的续写是否已决定发第二轮：之后 Generate 不再重新生成（重新生成只在第一轮、
 // 还没向下游交出任何事件时发生），也不再按原生续写被拒改回补用户消息（续写轮内自己处理，见 decodeRounds）。
 // delivered 为 Generate 已经向下游交出过事件（与它判断能否重新生成的标记相同：隐藏的思考、停止序列暂存的正文不算）。
-// 每次 Generate 一个，重新生成的各次发送共用
+// 每次 Generate 一个，重新生成的各次发送共用。例外：按官网分段的请求（与抗截断关闭的 long- 的断流）续写几轮之后客户端仍没收到任何内容时清掉
+// continued，Generate 照第一轮判断要不要重新生成（见 decodeLegacyLongRounds、legacyHandBackRound）
 type longOutputRounds struct {
 	continued atomic.Bool
 	delivered atomic.Bool
@@ -713,19 +715,19 @@ type longOutputRounds struct {
 	// auto 为这次 Generate 的自动打开内置工具观察器（见 auto_tools_watch.go，没有时为 nil）：Generate 在解码 goroutine 里挂上，只在那里读（续写循环在
 	// 同一个 goroutine 里运行：第一轮的钩子 settleAuto、判定后核对与每轮末观测都经它）
 	auto *autoToolWatch
-	// unreadableTail 为普通请求（或抗截断关闭的 long- 的第一轮，见 legacy_long.go）这次发送的解码以错误结束、而之前只出现过读不出的结束原因（还没补成
-	// unspecified，见 FrameDecoder.pendingFinish）：流尾报错时 DecodeGenerateStream 不放出待定的结束事件，Generate 的 finish 为 nil，
-	// hintExcludedFinish 排除不掉，自动打开内置工具的 5.8 退路据此不走（docs/auto-tools.md 附录 A28：读不出的结束原因可能是没认出的拦截原因，之后的
-	// 流尾错误不重来）。只在解码 goroutine 里读写，每次发送的解码（legacy 为第一轮的解码）结束时重写；off 时没有读者（autoErrorFallback 只在这次发送
-	// 带自动工具时动作）。legacy 遇 Google 工具只是不建模拟续写计划、走普通解码；能力码 91 的模型照样建官网续写计划，由 decodeLegacyLongRounds 记下。
-	// 抗截断范围由续写循环按 outcome.unreadable 判定
+	// unreadableTail 为普通请求（或抗截断关闭的 long-、不带前缀按官网分段的请求最近的一轮，见 legacy_long.go）这次发送的解码以错误结束、而之前
+	// 只出现过读不出的结束原因（还没补成 unspecified，见 FrameDecoder.pendingFinish）：流尾报错时 DecodeGenerateStream 不放出待定的结束事件，
+	// Generate 的 finish 为 nil，hintExcludedFinish 排除不掉，自动打开内置工具的 5.8 退路据此不走（docs/auto-tools.md 附录 A28：读不出的结束原因
+	// 可能是没认出的拦截原因，之后的流尾错误不重来）。只在解码 goroutine 里读写，每次发送的解码（legacy 为每一轮的解码）结束时重写；off 时没有读者
+	// （autoErrorFallback 只在这次发送带自动工具时动作）。legacy 遇 Google 工具只是不建模拟续写计划、走普通解码；能力码 91 的模型照样建官网续写
+	// 计划，由 decodeLegacyLongRounds 记下。抗截断范围由续写循环按 outcome.unreadable 判定
 	unreadableTail bool
 	// stopSequences 为客户端请求带停止序列（Playground 的停止序列由 Generate 在本地匹配、不发往上游，续写循环拿到的请求里没有它）：尾部扣住不启用
 	// （判定之后再放出时可能命中停止序列这条出口，见 tailHoldWanted）
 	stopSequences bool
 }
 
-// noteUnreadableTail 在普通请求的解码、legacy 的第一轮结束时记下 unreadableTail（见该字段）。nil 安全
+// noteUnreadableTail 在普通请求的解码、legacy 的每一轮结束时记下 unreadableTail（见该字段）。nil 安全
 func (rounds *longOutputRounds) noteUnreadableTail(err error, decoder *FrameDecoder) {
 	if rounds == nil {
 		return

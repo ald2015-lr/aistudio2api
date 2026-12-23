@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -18,14 +19,22 @@ import (
 //   - 官网续写（能力码 91）照官网分段；模拟续写只在本轮以 max_tokens 结束、有新的正文且没有工具调用、代码执行、媒体与搜索来源时把已输出的正文
 //     作为模型轮再发一轮（补用户消息方式补 PrefillContinuationPrompt），新一轮开头与已输出正文末尾重复的部分去掉（legacySeamGuard）；
 //     结构化输出、带 Google 内置工具、总上限不超过单轮上限时不续写（按普通请求发送，报告一次原因）；
-//   - 第一轮失败与普通请求相同；第二轮起发送失败或输出中途失败时不报错，交出已输出的内容，按 max_tokens 结束（不附 provider_finish_reason）；
+//   - 第一轮失败与普通请求相同；第二轮起发送失败或输出中途失败时不报错，交出已输出的内容，按 max_tokens 结束（不附 provider_finish_reason）。
+//     客户端还没收到任何内容时例外（必须调用工具而扣着的内容不交出、只写了不返回的思考）：没有内容可交，把错误交回 Generate，照第一轮失败处理（同账号
+//     重新生成，或由生成服务冷却、换号、报错，见 legacyHandBackRound；抗截断之前这时按 max_tokens 结束，必须调用工具的请求因此变成 502）；
 //   - 不加结束标记、不包裹、不发救援轮、不加工具说明、不按空回复或只有思考重新生成、完成帧之后的流尾报错照普通请求处理，都与普通请求相同
 //     （Generate 对这样的请求不建续写计划，longOutputRounds.antiTruncation 为假，见 generate.go）；
 //   - 续写判断上唯一的例外是安全边界：本来要发延长轮而本轮最后一个带内容的帧形态异常（策略提示帧嫌疑，见 frame_shape.go）时不发（见
 //     legacyPolicyFrameStop），本来就不续写的轮次原因照抗截断之前写。
 //     明确拦截的结束原因（SAFETY 等）本来就不是 max_tokens，不续写，与那时相同；
 //   - 用量上唯一的例外是官网续写第二轮起上游没有给出用量的一轮（中途出错或正常写完）：按模拟方式并入，合并后保留之前各轮的输入（那时输入变成 0，见
-//     decodeLegacyLongRounds 的 mergeRound）。
+//     decodeLegacyLongRounds 的 mergeRound）；
+//   - 官网续写各轮的搜索来源与引用带轮次，非流式的 Gemini 回复合并各轮的来源（那时只留最后一轮的），与续写循环相同。
+//
+// 不带前缀、客户端最大输出超过 32768 的请求在能力码 91 的模型上也走这里的官网续写分支（与官网 Output length 超过 32768 时相同，见
+// PlainOfficialCandidate、plainOfficialRequest）：编码、续写判断、第二轮起失败的处理与用量合并都与抗截断关闭的 long- 相同，与两个开关
+// （LONG_OUTPUT_ENABLED、ANTI_TRUNCATION_ENABLED）无关；不同的只有两处：建不出计划时不报告原因，按普通请求发送；写了几段之后客户端仍没收到任何
+// 内容时（必须调用工具却一直没有调用等），与只发一段的普通请求一样照常判断要不要重新生成，long- 则按续写已发第二轮不再重新生成
 //
 // 抗截断开着时（默认）long- 走 continuation.go 的续写循环；full- 请求在抗截断关闭时由生成服务去掉标记，不会走到这里
 
@@ -39,7 +48,21 @@ func legacyLongRequest(request GenerateRequest) bool {
 	return request.LongOutput && !request.FullOutput && request.AntiTruncation != nil && request.AntiTruncation.Disabled
 }
 
-// legacyLongPlan 为抗截断关闭时 long- 请求的续写计划
+// PlainOfficialCandidate 判断请求可能按官网分段续写（不看模型目录，生成服务据此决定挂不挂续写进度的接收方）：不带 long-、full-（含被开关去掉前缀、
+// 按普通请求处理的），客户端给出的最大输出（套用最大输出下限之前的原值）超过官网每段的 32768。是否真的分段还要看发送的通道与模型目录
+// （见 plainOfficialRequest、newLegacyLongPlan）
+func PlainOfficialCandidate(request GenerateRequest) bool {
+	return !request.LongOutput && !request.FullOutput && request.Config.MaxOutputTokens != nil &&
+		*request.Config.MaxOutputTokens > continuationRoundTokens
+}
+
+// plainOfficialRequest 判断不带前缀的请求按官网分段续写：PlainOfficialCandidate 且模型有官网续写能力（能力码 91）。只在 Playground 发送时判断（见
+// sendPlayground）：Build 的编码没有 field 46 与续写 token，照旧截到模型目录的单轮上限、只发一轮
+func plainOfficialRequest(request GenerateRequest, defaults GenerationDefaults) bool {
+	return PlainOfficialCandidate(request) && defaults.ContinuedOutputTokens > 0
+}
+
+// legacyLongPlan 为抗截断关闭的 long- 请求与按官网分段的普通请求（见 plainOfficialRequest，official 恒为真）的续写计划
 type legacyLongPlan struct {
 	official bool
 	// model 为目录模型 ID（原生续写的名单、拒绝记忆与准入的冷却范围都按它）
@@ -51,12 +74,12 @@ type legacyLongPlan struct {
 }
 
 // newLegacyLongPlan 按请求与模型目录生成续写计划（modelID 为目录模型 ID）；不续写时返回 nil 与原因（按普通请求发送，与不带 long- 的请求逐字节相同）：
-// 不是抗截断关闭的 long- 请求（原因为空），模型经 Interaction 生成，图片、语音、转写请求或要求非文本输出，以及总上限不超过单轮上限
-// （客户端给出的输出上限本来一轮就够，或模拟续写没有可用的默认总上限）。模拟续写另外不用于结构化输出（JSON 模式或 response schema：
+// 不是抗截断关闭的 long- 请求、也不是按官网分段的普通请求（原因为空），模型经 Interaction 生成，图片、语音、转写请求或要求非文本输出，以及总上限
+// 不超过单轮上限（客户端给出的输出上限本来一轮就够，或模拟续写没有可用的默认总上限）。模拟续写另外不用于结构化输出（JSON 模式或 response schema：
 // 上游按约束解码要求回复从头就是一个完整的 JSON，第二轮不会接着写半截的 JSON）与带 Google 内置工具的请求（来源列表、引用位置与工具结果
 // 按单轮给出）；官网续写由上游接着同一次生成往下写，不受这两条影响。官网续写总上限超过 32768 就分轮（与官网 Output length 超过 32768 时相同）
 func newLegacyLongPlan(request GenerateRequest, defaults GenerationDefaults, modelID string) (*legacyLongPlan, string) {
-	if !legacyLongRequest(request) {
+	if !legacyLongRequest(request) && !plainOfficialRequest(request, defaults) {
 		return nil, ""
 	}
 	switch {
@@ -265,9 +288,9 @@ func (d legacyRoundDecoder) finishState() roundFinishState {
 	return state
 }
 
-// decodeLegacyLongRounds 解码抗截断关闭时 long- 请求的第一轮并按计划续写（见文件开头说明），各轮输出依次交给 emit；用量与结束事件只在最后发出一次。
-// ctx 为 Generate 的原始上下文（续写的后续轮次在它上面发送），rounds 为本次 Generate 的续写记录；first 为第一轮的响应体（source 读的就是它，
-// Generate 持有，可以为 nil；sendPlayground 已换成只关一次的包装）：发送第二轮之前先关闭它
+// decodeLegacyLongRounds 解码抗截断关闭的 long- 请求（或按官网分段的普通请求）的第一轮并按计划续写（见文件开头说明），各轮输出依次交给 emit；
+// 用量与结束事件只在最后发出一次。ctx 为 Generate 的原始上下文（续写的后续轮次在它上面发送），rounds 为本次 Generate 的续写记录；first 为第一轮的
+// 响应体（source 读的就是它，Generate 持有，可以为 nil；sendPlayground 已换成只关一次的包装）：发送第二轮之前先关闭它
 func (c *Client) decodeLegacyLongRounds(
 	ctx context.Context, plan *legacyLongPlan, request GenerateRequest, defaults GenerationDefaults, runtime RequestContext,
 	source io.Reader, first io.Closer, emit func(Event) error, rounds *longOutputRounds, firstSent time.Time,
@@ -275,8 +298,13 @@ func (c *Client) decodeLegacyLongRounds(
 	// trail 为本次 Generate 的中断记录登记（见 interrupt_record.go）：每一轮解码结束时记一段；roundSent 为当前这一轮的发送时刻
 	trail := generationTrailFrom(ctx)
 	roundSent := firstSent
-	// attached 为第二轮起正在读的这一轮的响应体（关闭时一并注销取消时关闭的登记），请求结束时关闭
+	// attached 为第二轮起正在读的这一轮的响应体（关闭时一并注销取消时关闭的登记），请求结束时关闭；reading 记它的读流错误
 	var attached io.Closer
+	var reading *streamReadFailure
+	// plain 为按官网分段的普通请求（不是抗截断关闭的 long-）；unseen 判断客户端还没收到任何内容（自动打开内置工具的观察器扣着的思考随后会放出，
+	// 不算）
+	plain := !legacyLongRequest(request)
+	unseen := func() bool { return !rounds.deliveredOrHeld() }
 	defer func() {
 		if attached != nil {
 			_ = attached.Close()
@@ -310,6 +338,11 @@ func (c *Client) decodeLegacyLongRounds(
 			return interrupted
 		}
 		return err
+	}
+	// handsBack 判断续写的后续轮次以 err 失败时把错误交回 Generate（见 legacyHandBackRound）：客户端还没收到任何内容。这一轮被生成服务结束（本服务的
+	// 期限）、续写后的输入超过账号输入上限（请求本身没有超限，不能照输入超限报错）时除外，照旧按 max_tokens 结束
+	handsBack := func(err error) bool {
+		return unseen() && roundCtx.Err() == nil && !InputTokenLimitError(err)
 	}
 	// mergeRound 把一轮的用量并入合并用量与累计输出，返回这一轮的用量。官网续写的这一轮上游没有给出读得出的用量（中途出错，或正常写完却没带用量、
 	// 用量解不出）时，本地估算只有输出、没有输入，按模拟方式并入，保留之前各轮的输入与总量基准（不然合并后的输入变成 0，交给客户端与账本），与续写
@@ -364,7 +397,8 @@ func (c *Client) decodeLegacyLongRounds(
 			stopClose()
 			return body.Close()
 		})
-		source = streamSource(roundCtx, body)
+		reading = &streamReadFailure{source: streamSource(roundCtx, body)}
+		source = reading
 	}
 	for round := 0; ; round++ {
 		decoder := NewFrameDecoder()
@@ -423,6 +457,10 @@ func (c *Client) decodeLegacyLongRounds(
 		}
 		forward := func(event Event) error {
 			tap.observe(event)
+			if plan.official && (event.Kind == EventGrounding || event.Kind == EventCitation) {
+				// 来源与引用带轮次，协议层的非流式累积按轮次合并（见 Event.Round），与续写循环相同。上游每一段只给本段的来源还是累计，没有抓包核实
+				event.Round = round
+			}
 			switch event.Kind {
 			case EventUsage:
 				if event.Usage != nil {
@@ -476,11 +514,10 @@ func (c *Client) decodeLegacyLongRounds(
 			// 这一轮被生成服务结束或请求已结束时交回原错误，照下面这一轮失败的规则处理
 			err = settleStreamBreak(roundCtx, decoder.streamBreak, round+1)
 		}
-		if round == 0 {
-			// 自动打开内置工具（docs/auto-tools.md 附录 A28）：第一轮只出现过读不出的结束原因、之后以错误结束时记下，5.8 的退路不走，与普通请求的解码
-			// 闭包相同（官网续写计划不看 Google 工具，兜底打开工具后的那次发送也在这里解码）。第二轮起已经续写，本来就不走退路，不用记
-			rounds.noteUnreadableTail(err, decoder)
-		}
+		// 自动打开内置工具（docs/auto-tools.md 附录 A28）：这一轮只出现过读不出的结束原因、之后以错误结束时记下，5.8 的退路不走，与普通请求的解码
+		// 闭包相同（官网续写计划不看 Google 工具，兜底打开工具后的那次发送也在这里解码）。第二轮起同样要记：不带前缀按官网分段的请求在客户端还没收到
+		// 任何内容时把错误交回 Generate 并清掉续写标记（见 legacyHandBackRound），之后会走到退路的判断
+		rounds.noteUnreadableTail(err, decoder)
 		// 中断记录：第二轮起被生成服务结束的这一轮按结束的原因记
 		if round > 0 {
 			trail.end(roundCtx, tap, legacyRoundDecoder{decoder}, roundError(err), "")
@@ -489,7 +526,10 @@ func (c *Client) decodeLegacyLongRounds(
 		}
 		if err != nil {
 			if round == 0 || emitFailed || ctx.Err() != nil {
-				// 第一轮失败与普通请求相同；客户端断开、命中停止序列或请求已结束时原样返回
+				// 第一轮失败与普通请求相同；客户端断开、命中停止序列、工具约束违约或请求已结束时原样返回
+				if round > 0 && plain && unseen() {
+					rounds.continued.Store(false)
+				}
 				return err
 			}
 			if !plan.official && plan.prefill && !state.received && roundCtx.Err() == nil && prefillRejectedError(err) {
@@ -500,14 +540,15 @@ func (c *Client) decodeLegacyLongRounds(
 					if ctx.Err() != nil {
 						return sendErr
 					}
+					if handsBack(sendErr) {
+						return legacyHandBackRound(ctx, plan, round+1, true, sendErr, output, "", rounds)
+					}
 					return legacyFinishFailedRound(ctx, plan, round+1, true, roundError(sendErr), merged, output, emit, "")
 				}
 				attach(response)
 				round--
 				continue
 			}
-			// 生成服务结束了这一轮（本服务的期限到期）时按结束的原因报告
-			err = roundError(err)
 			// 续写的后续轮次输出中途失败：先交出扣住待比对接缝的正文，再按 max_tokens 结束，这一轮的用量按已收到的输出估算
 			if releaseErr := releaseSeam(); releaseErr != nil {
 				return releaseErr
@@ -515,6 +556,15 @@ func (c *Client) decodeLegacyLongRounds(
 			mergeRound(state, decoder, false)
 			// 读流中断时附上这一轮最后一个带内容的帧的形态（见 frame_shape.go）
 			shape := trail.breakShape()
+			if handsBack(err) {
+				// 中断记录的下一步由 Generate 写（重新生成或交出错误）
+				if reading.err != nil {
+					err = &laterRoundReadError{err: err}
+				}
+				return legacyHandBackRound(ctx, plan, round+1, false, err, output, shape, rounds)
+			}
+			// 生成服务结束了这一轮（本服务的期限到期）时按结束的原因报告
+			err = roundError(err)
 			trail.settle(ctx, "结束（按 max_tokens 返回已写内容）")
 			return legacyFinishFailedRound(ctx, plan, round+1, false, err, merged, output, emit, shape)
 		}
@@ -579,6 +629,10 @@ func (c *Client) decodeLegacyLongRounds(
 		switch {
 		case next:
 			trail.settle(ctx, fmt.Sprintf("续写第 %d 轮", round+2))
+		case round > 0 && plain && unseen():
+			// 不带前缀的请求写了几段、客户端仍没收到任何内容：与只发一段时一样由 Generate 判断要不要重新生成（工具约束违约、函数调用格式错误等），
+			// 下一步同样由它写
+			rounds.continued.Store(false)
 		case round > 0:
 			trail.settle(ctx, "结束（"+stop+"）")
 		}
@@ -612,6 +666,9 @@ func (c *Client) decodeLegacyLongRounds(
 		if err != nil {
 			if ctx.Err() != nil {
 				return err
+			}
+			if handsBack(err) {
+				return legacyHandBackRound(ctx, plan, round+2, true, err, output, "", rounds)
 			}
 			// 等号池准入或发送时失败，或这一轮被生成服务结束（本服务的期限到期）
 			return legacyFinishFailedRound(ctx, plan, round+2, true, roundError(err), merged, output, emit, "")
@@ -650,6 +707,37 @@ func legacyFinishFailedRound(
 	}
 	return emit(Event{Kind: EventFinish, FinishReason: "max_tokens", ContinuationErr: err})
 }
+
+// legacyHandBackRound 在续写的第 round 轮（从 1 计，至少第 2 轮）发送失败（sending）或输出中途失败、而客户端还没收到任何内容时代替
+// legacyFinishFailedRound：没有已写的内容可交（必须调用工具时扣着的内容不交出），把原错误交回，整个请求与第一轮失败时一样处理。报告的
+// ContinuationFailed 只写日志（LogOnly）：账号状态由生成服务处理这个首事件错误时处理一次。输出中途断流或流尾 5xx 时另清掉“已续写”
+// （rounds.continued），Generate 照第一轮同账号重新生成；发送失败与流尾 4xx 不清，直接交给生成服务（冷却、换号或报错）：前者与第一次发送失败相同，后者免得
+// 把后续轮的 400 当成上游拒绝原生续写或自动工具
+func legacyHandBackRound(
+	ctx context.Context, plan *legacyLongPlan, round int, sending bool, err error, output int64, shape string, rounds *longOutputRounds,
+) error {
+	action := "输出中断"
+	if sending {
+		action = "发送失败"
+	}
+	reportContinuation(ctx, ContinuationProgress{
+		Stage: ContinuationFailed, Mode: plan.mode(), Round: round, Output: output, Total: plan.total, Sending: sending, Err: err, FrameShape: shape,
+		LogOnly: true, Stop: fmt.Sprintf("续写第 %d 轮%s，客户端还没收到任何内容，整个请求按失败处理（重新生成、换号或报错）", round, action),
+	})
+	var rpcError *RPCError
+	if !sending && (!errors.As(err, &rpcError) || rpcError.StatusCode >= http.StatusInternalServerError) {
+		rounds.continued.Store(false)
+	}
+	return err
+}
+
+// laterRoundReadError 标明错误来自续写后续轮次的响应体读流失败（连接重置等，文字与错误链不变）：Generate 的 streamReadFailure 只包着第一轮的响应体，
+// 交回这样的错误时 regenerationReason 据此按流中断处理
+type laterRoundReadError struct{ err error }
+
+func (e *laterRoundReadError) Error() string { return e.err.Error() }
+
+func (e *laterRoundReadError) Unwrap() error { return e.err }
 
 // legacyWaitNextRound 在发送续写的第 round 轮之前为租约重新预占（并标记租约服务 long- 请求）、等号池准入（与重新生成共用的准入，见
 // resend_admission.go）：等待中每 continuationWaitStep 报告一次进度。没有租约（测试替身）时不等。ctx（这一轮的上下文）已经结束时返回它的错误

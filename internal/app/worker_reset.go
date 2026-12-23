@@ -348,7 +348,8 @@ func (manager *accountWorkerManager) workerResetLimit() time.Duration {
 }
 
 // workerResetLimitFor 返回账号后台关闭等待独占租约的上限：账号上还有服务 long- 自动续写请求的租约时按账号的排空超时
-// （续写的绝对总时长上限加体面结束的等待再加 30 秒，见 drainTimeoutFor），否则同 workerResetLimit。登记关闭后账号不再发出新租约，之后不会有新的续写租约
+// （续写的绝对总时长上限加体面结束的等待再加 30 秒，见 drainTimeoutFor），否则同 workerResetLimit。登记关闭后账号不再发出新租约，之后不会有新的 long- 租约；
+// 不带前缀、按官网分段的请求从决定发第二轮起才标记，登记之后才标记的不重算，等不到时照常放弃这次关闭（见 logWorkerResetExpired）
 func (manager *accountWorkerManager) workerResetLimitFor(accountID string) time.Duration {
 	if limit := time.Duration(manager.resetLimit.Load()); limit > 0 {
 		return limit

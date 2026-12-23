@@ -303,9 +303,9 @@ type continuationAttempt struct {
 	deniedRequest func() *permissionDeniedRequest
 	// signals 为续写失败交给换号循环的标记（见 continuationSignals）；为 nil 时不记
 	signals *continuationSignals
-	// legacy 为抗截断关闭的 long- 请求（见 legacyLongOutput）：续写各轮按抗截断之前的做法登记结束函数（generateContext.beginLegacyLongRound：
-	// 不开正文开始后上游静默的计时），本服务的期限结束这一轮时把 aistudio.RoundDeadlineError 换成同样文字的普通错误再交给生成服务（中断记录按
-	// “本服务期限到期”记，与那时相同）
+	// legacy 为抗截断关闭的 long- 请求（见 legacyLongOutput），或不带前缀、可能按官网分段的请求（见 aistudio.PlainOfficialCandidate）：续写各轮按
+	// 抗截断之前的做法登记结束函数（generateContext.beginLegacyLongRound：不开正文开始后上游静默的计时），本服务的期限结束这一轮时把
+	// aistudio.RoundDeadlineError 换成同样文字的普通错误再交给生成服务（中断记录按“本服务期限到期”记，与那时相同）
 	legacy bool
 }
 
@@ -319,8 +319,8 @@ type continuationSignals struct {
 	noOwnOutput, authFailed atomic.Bool
 }
 
-// longOutputRecovery 把 long- 合并进回复的上游生成轮数与结果写进访问日志：轮数大于 1（发过写到单轮上限之后的延长轮）时结果为
-// extended，触发码为每个延长轮一个 extend（如 3 轮为 extended:extend,extend）；只有一轮时结果为空
+// longOutputRecovery 把续写（long- 或不带前缀的官网分段）合并进回复的上游生成轮数与结果写进访问日志：轮数大于 1（发过写到单轮上限之后的延长轮）
+// 时结果为 extended，触发码为每个延长轮一个 extend（如 3 轮为 extended:extend,extend）；只有一轮时结果为空，0 为清掉（之前各轮作废）
 func longOutputRecovery(ctx context.Context, rounds int) {
 	if ctx == nil {
 		return
@@ -454,10 +454,14 @@ func (service *trackedService) continuationObserver(attempt continuationAttempt)
 				// 处理（按配置返回错误时错误作为首个事件到达，换号循环不再按首事件错误处理，见 generateForModel 的 antiTruncationFailed）
 				service.continuationFailureState(attempt, progress.Round, progress.Err, progress.NoOwnOutput)
 			}
-			// 发送阶段失败的这一轮没有输出，输出中途失败的这一轮已输出的部分合并进了回复
-			if progress.Sending {
+			switch {
+			case progress.LogOnly && attempt.legacy:
+				// 客户端还没收到任何内容，错误交回生成服务（重新生成、换号或报错）：之前各轮都不在回复里，已写的轮数清掉
+				longOutputRecovery(attempt.ctx, 0)
+			case progress.Sending:
+				// 发送阶段失败的这一轮没有输出，输出中途失败的这一轮已输出的部分合并进了回复
 				longOutputRecovery(attempt.ctx, progress.Round-1)
-			} else {
+			default:
 				longOutputRecovery(attempt.ctx, progress.Round)
 			}
 		}

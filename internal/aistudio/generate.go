@@ -42,7 +42,8 @@ func EncodeGenerateContentRequest(request GenerateRequest, defaults GenerationDe
 	}
 	official := request.continuation
 	if official != nil {
-		// long- 请求的官网自动续写（能力码 91，见 continuation.go）：与官网一致开启续写，输出上限按本轮的累计上限
+		// 官网自动续写（能力码 91；long- 请求见 continuation.go，不带前缀、最大输出超过 32768 的请求见 legacy_long.go）：与官网一致开启续写，
+		// 输出上限按本轮的累计上限
 		config = continueGenerationConfig(config, official.round, official.total)
 	}
 	serverSideTools := explicitTools && len(request.Tools.Functions) > 0 && (len(request.Tools.Google) > 0 || request.Tools.GoogleSearch != nil)
@@ -1839,13 +1840,14 @@ func (c *Client) sendPlayground(
 		request = plan.firstRequest(request)
 	}
 	// 抗截断关闭的 long- 请求按抗截断之前的规则续写（见 legacy_long.go）：每次发送按这次的线格式请求生成计划，不续写时报告一次原因、与普通请求
-	// 完全相同
+	// 完全相同。不带前缀的请求在模型有官网续写能力、客户端给出的最大输出超过 32768 时复用同一个计划的官网分支（与官网 Output length 超过 32768 时
+	// 相同），建不出计划时不报告原因、照普通请求发送
 	var legacy *legacyLongPlan
-	if plan == nil && legacyLongRequest(request) {
+	if plan == nil && (legacyLongRequest(request) || plainOfficialRequest(request, entry.defaults)) {
 		var skip string
 		if legacy, skip = newLegacyLongPlan(request, entry.defaults, entry.model.ID); legacy != nil {
 			request = legacy.firstRequest(request)
-		} else {
+		} else if legacyLongRequest(request) {
 			reportContinuation(ctx, ContinuationProgress{Stage: ContinuationSkipped, Stop: skip})
 		}
 	}
@@ -1880,7 +1882,7 @@ func (c *Client) sendPlayground(
 		}, nil
 	}
 	if legacy != nil {
-		// 抗截断关闭的 long- 请求：第一轮的响应体同样换成只关一次的包装（decodeLegacyLongRounds 在发送第二轮之前关闭）
+		// 抗截断关闭的 long- 请求与按官网分段的普通请求：第一轮的响应体同样换成只关一次的包装（decodeLegacyLongRounds 在发送第二轮之前关闭）
 		response.Body = newOnceCloseBody(response.Body)
 		first := response.Body
 		return response, func(source io.Reader, emit func(Event) error) error {

@@ -270,9 +270,9 @@ func resendEgressDenial(rate *egressRate) string {
 	return fmt.Sprintf("出口 %s（%s通道）限速 %d 次/分钟，令牌未到", label, lane, rate.limit)
 }
 
-// MarkLongOutput 标记租约服务 long- 自动续写请求（app 层在 Playground 取得 long- 请求的租约后调用，续写预占时也会标记）：
-// 租约释放前，账号的排空超时与后台关闭等待上限按续写的绝对总时长上限计算（见 LongOutputActive）。租约已释放、账户已不在池中或
-// 已标记时不做任何事
+// MarkLongOutput 标记租约服务 long- 自动续写请求（app 层在 Playground 取得 long- 请求的租约后调用；续写预占时也会标记，不带前缀的请求按官网分段
+// 时从决定发第二轮起标记）：租约释放前，账号的排空超时与后台关闭等待上限按续写的绝对总时长上限计算（见 LongOutputActive）。租约已释放、账户已不在
+// 池中或已标记时不做任何事
 func (l *AccountLease) MarkLongOutput() {
 	if l == nil || l.pool == nil || l.account == nil {
 		return

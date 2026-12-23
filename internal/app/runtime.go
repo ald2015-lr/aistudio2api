@@ -6684,6 +6684,16 @@ func (service *trackedService) generateForModel(
 				hold.RestartWait(restartWait)
 			}
 		}
+		// 不带前缀、客户端最大输出超过 32768 的请求可能按官网分段（aistudio 在 Playground 发送时按模型目录决定，见 aistudio.PlainOfficialCandidate），
+		// 生成服务这一侧照抗截断关闭的 long- 的做法（legacyRounds）。同一尝试内重发时之前那次发送写过的几轮作废：清掉登记的结束函数与访问日志里的轮数
+		legacyRounds := legacyLongOutput(request) || aistudio.PlainOfficialCandidate(request)
+		if restart := onRestart; legacyRounds {
+			onRestart = func() {
+				restart()
+				phase.endLongRound()
+				longOutputRecovery(requestCtx, 0)
+			}
+		}
 		firstEvent.observeHold(func() { phase.holdUpstream(attemptActivity.quietFor) }, onRestart)
 		// full- 扣住缓冲里有了第一个可见正文：扣住期间另按正文开始后上游静默阈值判断（第 5 步，见 generateContext.markHeldContent）
 		firstEvent.observeHeldContent(phase.markHeldContent)
@@ -6748,12 +6758,13 @@ func (service *trackedService) generateForModel(
 		}
 		// signals 为这次尝试的续写失败交给下面的标记（换号接着写的新账号没有任何上游输出、续写失败是登录失效，见 continuationSignals）
 		signals := &continuationSignals{}
-		if request.LongOutput || request.FullOutput {
+		// 可能按官网分段的请求同样挂接收方：写每轮进度、重新计算总时长上限、处理第二轮起失败时的账号状态。没有分段时 aistudio 不报告任何进度
+		if request.LongOutput || request.FullOutput || legacyRounds {
 			attemptCtx = aistudio.ContextWithContinuationObserver(attemptCtx, service.continuationObserver(continuationAttempt{
 				requestID: request.ID, accountLabel: accountLabel, modelID: modelID, pool: aistudio.PoolScopeFromContext(requestCtx),
 				lease: lease, phase: phase, activity: activity, notes: longNotes, rounds: streamed, ctx: requestCtx,
 				prefix: antiTruncationPrefix(request), full: request.FullOutput, fullOnly: request.FullOutput && !request.LongOutput,
-				scope: attemptScope, signals: signals, legacy: legacyLongOutput(request),
+				scope: attemptScope, signals: signals, legacy: legacyRounds,
 				deniedRequest: func() *permissionDeniedRequest { return permissionDeniedRequestOf(requestCtx, entry, modelID) },
 			}))
 		}

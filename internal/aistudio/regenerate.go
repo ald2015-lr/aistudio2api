@@ -41,6 +41,7 @@ import (
 //     与 long- 续写的下一轮共用同一套预占、判断与退还（见 resend_admission.go）
 //   - long- 自动续写（continuation.go）：重新生成只可能落在第一轮（还没交出事件），重发经 sendPlayground 按同一份请求重新生成续写计划，
 //     官网续写的编码照旧；续写决定发第二轮之后不再重新生成（longOutputRounds），第二轮起的失败按续写规则体面结束。
+//     例外：按官网分段的请求与抗截断关闭的 long- 在客户端仍没收到任何内容时照第一轮判断（见 legacy_long.go 的 legacyHandBackRound）。
 //     重新生成次数与续写轮数互不占用
 //   - 只交出最后一次的用量（前面几次的用量与结束事件丢弃），用量账本与访问日志只记一次；降级判定的计时从第一块正文开始，
 //     重新生成发生在任何正文之前，不受影响
@@ -281,7 +282,8 @@ type regenerationScope struct {
 	blocked        bool
 }
 
-// regenerationReason 返回可以在同一账号重新生成的原因（写进请求说明）与类别，不能重新生成时为空。readErr 为读取上游响应时的非 EOF 错误。
+// regenerationReason 返回可以在同一账号重新生成的原因（写进请求说明）与类别，不能重新生成时为空。readErr 为读取上游响应时的非 EOF 错误（按官网
+// 分段的请求在后续轮次读流出错、客户端还没收到内容时，错误链上带 *laterRoundReadError，同样算）。
 // 抗截断范围内另按空回复、只有思考重新生成（只看这次的输出，不改 regenerableFinish：ABNORMAL_FINISH_ERROR 仍只管异常结束原因）；
 // 第一轮被本服务结束（*ContinuationInterruptedError，本服务自己的期限）时不重新生成，按原期限规则结束（关闭响应体会留下一个读流错误，
 // 不能当成流中断在同账号重发、绕过期限，docs/anti-truncation.md 3.13）
@@ -315,7 +317,8 @@ func regenerationReason(err error, readErr error, finish *Event, scope regenerat
 		}
 		return "", regenerateNone
 	}
-	if readErr != nil || StreamInterrupted(err) {
+	var later *laterRoundReadError
+	if readErr != nil || errors.As(err, &later) || StreamInterrupted(err) {
 		return "流中断", regenerateStream
 	}
 	return "", regenerateNone

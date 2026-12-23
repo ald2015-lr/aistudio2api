@@ -603,7 +603,8 @@ type Event struct {
 	// UpstreamPromptTokens 为上游在这一块报告的输入 token（0 表示这一块没有），只供降级判定校准"字数 → token"的比例
 	UpstreamPromptTokens int64 `json:"-"`
 	Err                  error `json:"-"`
-	// ContinuationErr 只出现在 long- 自动续写失败后体面结束的结束事件上（见 continuation.go 的 finishGraceful），为失败的原因：
+	// ContinuationErr 只出现在自动续写（long- 请求，或不带前缀按官网分段的请求）失败后体面结束的结束事件上（见 continuation.go 的 finishGraceful、
+	// legacy_long.go 的 legacyFinishFailedRound），为失败的原因：
 	// 生成服务不把这次结束当作模型资格验证成功（否则会清掉刚为这次失败写回的冷却）；协议层照常按结束原因处理
 	ContinuationErr error `json:"-"`
 	// ProviderReason 只出现在抗截断救不回、按 max_tokens 体面结束的结束事件上（见 docs/anti-truncation.md 3.15）：真实原因

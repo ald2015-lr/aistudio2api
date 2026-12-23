@@ -156,7 +156,7 @@ const zhCN = {
   'logs.downgrade': '降级判定',
   'logs.truncContinued': '已续写 {count} 轮（{causes}）',
   'logs.truncContinuedHelp':
-    '抗截断：合并了 {rounds} 轮上游生成，客户端收到的是一条连续的回复 | 记录={value}',
+    '合并了 {rounds} 轮上游生成，客户端收到的是一条连续的回复 | 记录={value}',
   'logs.truncRecovered': '已救回（{causes}）',
   'logs.truncRecoveryHelp': '抗截断记录：{value}',
   'logs.truncPartial': '未救回，按 length 返回（{causes}）',
@@ -2693,7 +2693,7 @@ const en: Record<TranslationKey, string> = {
   'logs.downgrade': 'Downgrade check',
   'logs.truncContinued': 'Continued {count} round(s) ({causes})',
   'logs.truncContinuedHelp':
-    'Anti-truncation: {rounds} upstream generations were merged and the client received one continuous reply | record={value}',
+    '{rounds} upstream generations were merged and the client received one continuous reply | record={value}',
   'logs.truncRecovered': 'Recovered ({causes})',
   'logs.truncRecoveryHelp': 'Anti-truncation record: {value}',
   'logs.truncPartial': 'Not recovered, returned as length ({causes})',

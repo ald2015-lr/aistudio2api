@@ -617,7 +617,7 @@ func TestToolGuardLongOutput(t *testing.T) {
 		if len(calls) != 2 || summary.text != "" || len(summary.errs) != 1 || !errors.As(summary.errs[0], &violation) || budget.Used() != 0 {
 			t.Fatalf("调用=%d 正文=%q 错误=%v 重新生成=%d，期望第二轮之后按违约结束", len(calls), summary.text, summary.errs, budget.Used())
 		}
-		if recorder.count("工具约束未满足，long- 续写已发第二轮，不重新生成") != 1 {
+		if recorder.count("工具约束未满足，续写已发第二轮，不重新生成") != 1 {
 			t.Fatalf("请求说明 = %v", recorder.notes)
 		}
 	})

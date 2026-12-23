@@ -479,7 +479,7 @@ func decodeFinishReason(code int64) string {
 		// Content blocked，通常没有正文；不算内容拦截，客户端还没收到内容时可以重新生成（见 regenerate.go）。原先为 provider_19
 		return "malformed_response"
 	case 22:
-		// 官网自动续写要求下一轮（只在 long- 请求按续写编码时出现）；续写循环不再续写时按 max_tokens 结束，协议层同样按长度截断映射
+		// 官网自动续写要求下一轮（只在按官网续写编码时出现：long- 请求，或不带前缀按官网分段的请求）；续写循环不再续写时按 max_tokens 结束，协议层同样按长度截断映射
 		return "continuation"
 	default:
 		return fmt.Sprintf("provider_%d", code)

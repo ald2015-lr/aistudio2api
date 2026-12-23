@@ -369,6 +369,12 @@ describe('请求卡片：自动打开内置工具的标签（10.J2）', () => {
       '',
     )
   })
+  test('只续写过的请求，悬停说明不提抗截断：不带前缀按官网分段的请求也用这个标签', () => {
+    const [tag] = requestTruncationTags({ rounds: 2, recovery: 'extended:extend' })
+    assert.equal(truncationTagText(tag!, zh, '、').startsWith('已续写 1 轮'), true)
+    assert.doesNotMatch(truncationTagHelp(tag!, zh, '、'), /抗截断/)
+    assert.doesNotMatch(truncationTagHelp(tag!, en, ', '), /anti-truncation/i)
+  })
   test('标签与说明的每个键中英两份都有，中文是中文、英文不含中文', () => {
     const moduleSource = readFileSync(new URL('./antiTruncation.ts', import.meta.url), 'utf8')
     const keys = [

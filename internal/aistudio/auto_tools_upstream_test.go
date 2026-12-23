@@ -750,6 +750,49 @@ func TestAutoToolUpstreamAfterUnreadable(t *testing.T) {
 	}
 }
 
+// TestAutoToolUpstreamAfterUnreadableSegment 见 docs/auto-tools.md 附录 A28：不带前缀、最大输出超过 32768 的请求按官网分段，提前开了搜索，第一段只有不返回的思考、
+// 以续写 token 结束，第二段只有读不出的结束原因、之后流尾 500（客户端还没收到任何内容，错误交回 Generate、清掉续写标记）：与只发一段时相同，不走 5.8 的
+// 退路、不停用自动工具，同账号原样重发。对照：第二段没有读不出的结束原因时照常走退路，去掉搜索重发
+func TestAutoToolUpstreamAfterUnreadableSegment(t *testing.T) {
+	const trailer = `[13,"Internal error encountered."]`
+	unreadable := `[[[null,{"x":1}]],null,[10,5,15]]`
+	answer := longStream(longTextFrame("重发得到的回答", false), longFinishFrame(1, "", 100, 100, 200))
+	for _, test := range []struct {
+		name     string
+		segments int
+		blocked  bool
+	}{{"一段，读不出", 1, true}, {"两段，读不出", 2, true}, {"一段，对照", 1, false}, {"两段，对照", 2, false}} {
+		failed := regenStream(trailer)
+		if test.blocked {
+			failed = regenStream(trailer, unreadable)
+		}
+		setup := autoOfficialSetup()
+		setup.prepare = func(upstream *autoFallbackUpstream) {
+			upstream.raw = map[int]string{0: failed, 1: answer}
+			if test.segments == 2 {
+				upstream.raw = map[int]string{0: longStream(longTextFrame("想一想", true), longFinishFrame(22, "tok-1", 100, 32000, 32100)), 1: failed, 2: answer}
+			}
+		}
+		request := autoToolRequest(setup.model.ID, "网络搜索最新新闻")
+		limit := int64(60000)
+		request.Config.MaxOutputTokens = &limit
+		request.Config.HideThinking = true
+		state := NewAutoToolState()
+		got := autoFallbackRun2(t, request, autoWithState(setup, state))
+		if got.err != nil || len(got.calls) != test.segments+1 || !strings.Contains(summarizeLong(got.events).text, "重发得到的回答") {
+			t.Fatalf("%s：错误 %v，上游 %d 次，事件 %s", test.name, got.err, len(got.calls), autoEventDigest(got.events))
+		}
+		_, notes := autoAutoLines(got)
+		resent, flags := got.calls[test.segments], got.record.requestFlags()
+		if test.blocked && (autoWire6(t, resent) != autoSearchWire || flags != "no_tools,auto_search" || state.isDisabled() || len(notes) != 0) {
+			t.Fatalf("%s：读不出的结束原因之后不应走退路：标志 %s，停用 %v，WARN %q", test.name, flags, state.isDisabled(), notes)
+		}
+		if !test.blocked && (!autoNoTools(t, resent) || flags != "no_tools,auto_search,auto_off" || !state.isDisabled()) {
+			t.Fatalf("%s：没有读不出的结束原因时应走退路：标志 %s，停用 %v，WARN %q", test.name, flags, state.isDisabled(), notes)
+		}
+	}
+}
+
 // TestAutoToolUpstreamAfterSecondRound 见 docs/auto-tools.md 5.8 前提、5.5（续写发了第二轮之后不再动工具）：提前开搜索、允许换号的不包裹 full- 走官网续写，
 // 第一轮只有思考就写到上限（结束原因 continuation，思考不算交出，客户端还没收到可见内容），续写已发第二轮；第二轮流尾报 429、400、500：不走退路、不停用
 // 自动工具（不写 L7/L10、不补 auto_off，AutoToolState 没有停用），上游发送次数、客户端事件与续写进度和 off 下同样输入相同（429 交出续写状态由生成服务

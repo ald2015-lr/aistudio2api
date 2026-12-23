@@ -33,7 +33,8 @@ import (
 //     第二次再加一句。没有随机后缀的请求同样重新生成；要求已是第 2 级（必须调用时的第二次重新生成）而没有随机后缀可换时，这次发送会与
 //     上一次逐字节相同，上游对完全相同的输入返回完全相同的回复（见 regenerate.go），与批次 B 遇到确定性结果时一样不再重新生成，写一行说明
 //     后按 502 结束，不占次数与准入（见 toolRegeneration）。WAA binding 的组成规则不变，内容本身的变化照常参与
-//   - 已经交出过事件（auto 模式的 strict 违约发生在正文之后等）、long- 续写已决定发第二轮、次数用完或不准入时不重新生成，按 502 结束
+//   - 已经交出过事件（auto 模式的 strict 违约发生在正文之后等）、long- 续写已决定发第二轮（不带前缀按官网分段的请求不算，写了几段仍没有调用时
+//     照常重新生成，见 legacy_long.go）、次数用完或不准入时不重新生成，按 502 结束
 //     （*ToolContractError，PublicMessage 写明是哪种违约与共生成了几次），请求说明写明原因。要求必须调用而上游以内容拦截类原因结束
 //     （safety、recitation、prohibited_content 等，加强工具要求对它基本没有作用）时同样不重新生成、不占次数，说明写出结束原因；
 //     max_tokens 等其他结束原因照常重新生成，请求说明里的原因带着结束原因
@@ -308,7 +309,7 @@ type toolRegenerationInput struct {
 	finish            *Event
 	elapsed           time.Duration
 	firstEventElapsed time.Duration
-	// delivered 为已经向下游交出过事件，continued 为 long- 续写已决定发第二轮
+	// delivered 为已经向下游交出过事件，continued 为续写已决定发第二轮（longOutputRounds.started）
 	delivered, continued bool
 	// unchanged 为这次重新生成的输入会与上一次发送逐字节相同：没有随机后缀可换（调用方已调用过一次换后缀的函数，结果留着重新生成时用），
 	// 工具要求也已是第 2 级（toolGuard.canStrengthen 为假）
@@ -330,7 +331,7 @@ func toolRegeneration(ctx context.Context, input toolRegenerationInput) (int, bo
 		ReportRequestNote(ctx, "工具约束未满足，已向客户端交出内容，不重新生成 | "+reason)
 		return 0, false
 	case input.continued:
-		ReportRequestNote(ctx, "工具约束未满足，long- 续写已发第二轮，不重新生成 | "+reason)
+		ReportRequestNote(ctx, "工具约束未满足，续写已发第二轮，不重新生成 | "+reason)
 		return 0, false
 	case input.violation.Blocked != "":
 		ReportRequestNote(ctx, "工具约束未满足，上游以内容拦截结束（结束原因="+input.violation.Blocked+
