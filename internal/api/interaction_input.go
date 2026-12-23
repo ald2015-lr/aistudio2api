@@ -32,6 +32,8 @@ type interactionRequest struct {
 		ToolChoice        json.RawMessage `json:"tool_choice"`
 		// Video 为 Omni 视频设置：task 与官方 video_config.task 相同，另接受与 response_format 视频格式相同的几项（以这里为准）
 		Video *videoConfigRequest `json:"video_config"`
+		// Image 为 NB3 的图片任务与宽高比、分辨率（见 interaction_image.go）：按原文收下，其他模型写成任何值都不报错
+		Image json.RawMessage `json:"image_config"`
 	} `json:"generation_config"`
 }
 
@@ -45,6 +47,8 @@ type interactionFormat struct {
 	Delivery    string          `json:"delivery"`
 	AspectRatio string          `json:"aspect_ratio"`
 	ImageSize   string          `json:"image_size"`
+	// Background 为 NB3 图片的背景：按原文收下，其他模型写成任何值都不报错
+	Background json.RawMessage `json:"background"`
 	// Duration、Resolution 与 FrameRate 为视频格式（type=video）的时长（"8s" 或秒数）、分辨率与帧率（也接受 fps，以 frame_rate 为准）
 	Duration   videoSeconds   `json:"duration"`
 	Resolution string         `json:"resolution"`
@@ -71,6 +75,8 @@ type interactionInput struct {
 		Type    string `json:"type"`
 		Speaker string `json:"speaker"`
 		Style   string `json:"style"`
+		// ReferenceType 为图片（type 为 image_metadata）的参考图角色：按原文收下，只对 NB3 校验
+		ReferenceType json.RawMessage `json:"reference_type"`
 	} `json:"annotations"`
 }
 
@@ -93,8 +99,9 @@ func interactionList[T any](raw json.RawMessage) ([]T, error) {
 }
 
 // toGenerateRequest 映射模型、结构化输入、生成参数与函数声明。
-// 只要求模型：没有输入时由处理函数结合系统指令与续接历史判断是否为空请求
-func (request interactionRequest) toGenerateRequest(id string) (aistudio.GenerateRequest, error) {
+// 只要求模型：没有输入时由处理函数结合系统指令与续接历史判断是否为空请求。
+// NB3 才认的图片参数在这之后按合并目录决定（见 interaction_image.go），这里只有图片的 mime_type 要先看模型（images）：其他模型照旧在这里报错
+func (request interactionRequest) toGenerateRequest(id string, images imageModelLookup) (aistudio.GenerateRequest, error) {
 	generate := aistudio.GenerateRequest{ID: id, Model: strings.TrimPrefix(strings.TrimSpace(request.Model), "models/"), System: request.System}
 	if generate.Model == "" {
 		return generate, fmt.Errorf("model is required")
@@ -151,7 +158,7 @@ func (request interactionRequest) toGenerateRequest(id string) (aistudio.Generat
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityAudio)
 		case "image":
-			if format.MIME != "" {
+			if format.MIME != "" && !images.v3() {
 				return generate, fmt.Errorf("image mime_type is selected by the model")
 			}
 			generate.Config.ResponseModalities = append(generate.Config.ResponseModalities, aistudio.ResponseModalityImage)
@@ -208,7 +215,7 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 	}
 	var contents []aistudio.Content
 	pendingSignature := ""
-	for _, item := range items {
+	for index, item := range items {
 		role := aistudio.RoleUser
 		var parts []aistudio.Part
 		switch item.Type {
@@ -216,11 +223,12 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 			if item.Type == "model_output" {
 				role = aistudio.RoleAssistant
 			}
-			for _, content := range item.Content {
+			for contentIndex, content := range item.Content {
 				mapped, mapErr := content.parts()
 				if mapErr != nil {
 					return nil, mapErr
 				}
+				markImageReference(mapped, index, contentIndex)
 				parts = append(parts, mapped...)
 			}
 		case "function_call":
@@ -268,6 +276,7 @@ func interactionContents(raw json.RawMessage) ([]aistudio.Content, error) {
 			if err != nil {
 				return nil, err
 			}
+			markImageReference(parts, index, -1)
 		}
 		if len(parts) == 0 {
 			continue
@@ -319,6 +328,9 @@ func (content interactionInput) parts() ([]aistudio.Part, error) {
 			part.InlineData = &geminiBlobPart{MIMEType: content.MIME, Data: content.Data}
 		} else {
 			part.FileData = &geminiFilePart{MIMEType: content.MIME, FileURI: content.URI}
+		}
+		if content.Type == "image" {
+			part.ImageMetadataSnake = content.imageReference()
 		}
 	default:
 		return nil, fmt.Errorf("unsupported input type %q", content.Type)

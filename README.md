@@ -622,6 +622,33 @@ for event in stream:
 
 流式音频默认为 Base64 编码的 24 kHz、16-bit 小端、单声道 PCM；非流式默认为完整 WAV，`response_format.mime_type` 可显式选择 `audio/l16` 或 `audio/wav`。模型名后缀、函数调用（`id` 一定非空，原样回传即可对应结果）与 `previous_interaction_id` 续接均可用；续接与 Responses 共用最多 256 个响应节点（写进 `runtime/requests.db` 的 `response_states` 表，服务重启后仍可续接，`store: false` 时不保存），不接受 `resp_` 开头的 Responses ID，语音输出不保存。字段与事件见 [Interactions 协议](docs/protocol.md#gemini-interactions)。
 
+Nano Banana 3 出图可以直接用官方示例的写法：
+
+```python
+import base64
+
+image = base64.b64encode(open("car.png", "rb").read()).decode()
+mask = base64.b64encode(open("mask.png", "rb").read()).decode()
+interaction = client.interactions.create(
+    model="gemini-nano-banana-3",
+    input=[
+        {"type": "image", "mime_type": "image/png", "data": image,
+         "annotations": [{"type": "image_metadata", "reference_type": "base_image"}]},
+        {"type": "image", "mime_type": "image/png", "data": mask,
+         "annotations": [{"type": "image_metadata", "reference_type": "mask"}]},
+        {"type": "text", "text": "Replace the car with a red convertible"},
+    ],
+    response_format={"type": "image", "mime_type": "image/png", "image_size": "2K"},
+)
+```
+
+- **`response_format`**：`aspect_ratio`、`image_size`（`1K` 到 `8K`）、`background`（`auto`、`opaque`、`transparent`）、`mime_type`（`image/png`、`image/jpeg`，在本机转换）。透明背景要 JPEG、8K 图不转换，按模型的格式返回，请求日志记一行。
+- **`generation_config.image_config.task`**：`upscale` 放大图片，`svg_layering` 生成分层 SVG（回复里是 SVG 与 PNG 预览）。`image_config` 里的 `aspect_ratio`、`image_size` 只在 `response_format` 没写时用。
+- **参考图**：`annotations` 标出要改的底图（`base_image`）与遮罩（`mask`，白色处要改、黑色处保留）。遮罩是很强的提示，不保证遮罩之外一点不变。
+- **图片搜索**：`tools=[{"type": "google_search", "search_types": ["web_search", "image_search"]}]`。
+- 带 `previous_interaction_id` 继续改图时，发回模型的是它原来的输出，不是转换过格式的图。
+- 其他模型不认这几项：图片的 `mime_type` 照旧返回 400，其余忽略，请求日志记一行。
+
 ### TTS 语音生成
 
 ```bash
@@ -686,7 +713,7 @@ Nano Banana 3 另外支持：
 - **`output_format:"svg"`**：生成可编辑的分层 SVG，`data` 里先是 SVG、后是 PNG 预览；模型偶尔不给 SVG，这时只有预览，响应的 `output_format` 为 `png`。
 - 4K、8K 与 SVG 可能要几分钟，客户端超时建议 300 秒以上。
 
-Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Chat `image_config.image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。
+Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Interactions 与 Chat 的 `image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。
 
 ### 图片编辑 (Nano Banana)
 

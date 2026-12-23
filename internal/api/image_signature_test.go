@@ -559,15 +559,19 @@ func TestImageSignatureConverted(t *testing.T) {
 		{Kind: aistudio.EventFinish, FinishReason: "stop"},
 	}}
 	service.models = imageOptionsModels()
-	handler := NewHandler(service, Config{APIKey: "sk-test"})
 	entries := signatureTestEntries()
-	for _, name := range []string{"Chat", "Chat 流式", "Gemini 去掉签名"} {
+	for _, name := range []string{"Chat", "Chat 流式", "Gemini 去掉签名", "Interactions 丢掉 thought", "Interactions 流式丢掉 thought"} {
+		// 各用新的进程：转换出的 JPEG 逐字节相同，共用时查到的可能是前一个入口登记的
+		handler := NewHandler(service, Config{APIKey: "sk-test"})
 		entry := entries[slices.IndexFunc(entries, func(entry signatureTestEntry) bool { return entry.name == name })]
 		body := entry.body
 		entry.body = func(model string, history string) string {
 			extra := `,"image_config":{"output_format":"jpeg"}}`
-			if strings.HasPrefix(name, "Gemini") {
+			switch {
+			case strings.HasPrefix(name, "Gemini"):
 				extra = `,"generationConfig":{"imageConfig":{"outputMimeType":"image/jpeg"}}}`
+			case strings.HasPrefix(name, "Interactions"):
+				extra = `,"response_format":{"type":"image","mime_type":"image/jpeg"}}`
 			}
 			return strings.TrimSuffix(body(model, history), "}") + extra
 		}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -18,7 +19,12 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		writeGeminiInvalid(w, err)
 		return
 	}
-	generate, err := request.toGenerateRequest(newID("int"))
+	// 请求写了 NB3 才认的图片参数时按合并目录看模型（见 interaction_image.go）：用到时才查，一个请求只查一次
+	imageModel := imageModelLookup(sync.OnceValues(func() (aistudio.Model, bool) { return s.openAIImageModel(r.Context(), request.Model) }))
+	generate, err := request.toGenerateRequest(newID("int"), imageModel)
+	if err == nil {
+		err = applyInteractionSearchTypes(&generate, request.Tools, imageModel)
+	}
 	if err != nil {
 		writeGeminiInvalid(w, err)
 		return
@@ -53,11 +59,26 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		writeGeminiInvalid(w, err)
 		return
 	}
-	current := cloneResponseContents(contents[start:])
 	generate.Contents = contents
+	// NB3 用户消息里图片的参考图角色（annotations 的 image_metadata）：规则同 Gemini 原生（见 applyImageReferencesFor），这里直接插好说明。
+	// 说明随这一轮存进续接状态，下一轮带 previous_interaction_id 时照样在图片后面；其他入口要等恢复媒体链接、整理分轮之后再插，这里没有
+	// 恢复链接的一步，工具结果里取出的图片也不带角色，先插后插结果相同
+	if err := applyImageReferencesFor(&generate, interactionImageReference, imageModel); err != nil {
+		writeGeminiInvalid(w, err)
+		return
+	}
+	generate.Contents = insertImageReferences(generate.Contents)
+	current := cloneResponseContents(generate.Contents[start:])
 	// 整理客户端的系统提示：删除计费行、按 OMNI_IGNORE_SYSTEM_PROMPT 去掉发给 Omni 视频模型的系统提示（见 omni_system.go）
 	s.prepareClientSystem(r.Context(), &generate)
 	hideThought, err := s.prepareGenerate(r.Context(), &generate, generateEntry{})
+	if err != nil {
+		writeGeminiInvalid(w, err)
+		return
+	}
+	// NB3 的背景、任务、image_config 的宽高比与分辨率、输出格式：校验并写进图片设置（写错时 400），其他模型忽略并写一行说明；format 为要在本机
+	// 转换的输出格式（没要求或不转换时为 nil）
+	format, err := applyImageOptionsFor(&generate, request.imageOptions(), imageModel)
 	if err != nil {
 		writeGeminiInvalid(w, err)
 		return
@@ -78,6 +99,20 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	events = withHiddenReasoning(r.Context(), withLocalCallIDs(r.Context(), events), hideThought)
+	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；续接状态保存转换之前的图片
+	var converted *convertedImages
+	stored := request.Store == nil || *request.Store
+	if stored {
+		converted = &convertedImages{}
+	}
+	events = convertImageEventsKeeping(r.Context(), events, format, converted)
+	store := func(result generationResult) {
+		if !stored {
+			return
+		}
+		result.events = converted.restore(result.events)
+		s.storeInteractionState(generate.ID, request.PreviousID, current, result)
+	}
 	// NB3 输出图片的思考签名：在本进程登记（见 image_signature.go），并在图片之前作为 thought 步骤交给客户端（见 interactionStepEvents）
 	imageScope := s.imageSignatureScope(r.Context(), generate.Model)
 	events = s.rememberImageSignatures(r.Context(), events, imageScope)
@@ -85,7 +120,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 	if request.Stream {
 		// 额度用完改用了其他模型时交互资源报告实际使用的模型（见 servedModel）
 		model = servedModel(r.Context(), model)
-		s.streamInteraction(w, r, request, generate, model, current, created, imageScope != "", events)
+		s.streamInteraction(w, r, request, generate, model, store, created, imageScope != "", events)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events, nil)
@@ -103,9 +138,7 @@ func (s *server) handleInteraction(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if request.Store == nil || *request.Store {
-		s.storeInteractionState(generate.ID, request.PreviousID, current, result)
-	}
+	store(result)
 	response := interactionObject(generate.ID, request.PreviousID, model, created, interactionStatus(result), result.usage)
 	response["steps"] = steps
 	writeJSON(w, http.StatusOK, response)

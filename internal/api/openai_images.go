@@ -51,8 +51,8 @@ const imageQualityMaxNote = "图片 quality max 对应 8K，模型目录没有�
 // 官方说明 SVG 可能缺，这时仍有 PNG 预览；任务按所选账户与通道没有发送时（另有说明）同样没有 SVG
 const imageSVGMissingNote = "要求了 output_format svg，回复里没有 SVG，按模型给的图片返回（响应的 output_format 为实际格式）"
 
-// openAIImageModel 按合并目录解析 OpenAI Images 请求的模型：目录取不到或没有这个模型时 ok 为假。只按 NB3 图片后缀才解析得到的名称按没有这个模型
-// （OpenAI Images 不认图片后缀，名称原样转发）；目录别名只认 NB3 范围的（生成服务会换成正式 ID，见 requestCatalogModel），其他模型的别名照旧按
+// openAIImageModel 按合并目录解析 OpenAI Images 与 Interactions 请求的模型：目录取不到或没有这个模型时 ok 为假。只按 NB3 图片后缀才解析得到的名称
+// 按没有这个模型（这两个入口不认图片后缀，名称原样转发）；目录别名只认 NB3 范围的（生成服务会换成正式 ID，见 requestCatalogModel），其他模型的别名照旧按
 // 没有这个模型处理，发出的请求不变
 func (s *server) openAIImageModel(ctx context.Context, name string) (aistudio.Model, bool) {
 	models, err := s.aliasCatalogFor(ctx, name)

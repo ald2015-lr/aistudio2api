@@ -564,6 +564,33 @@ for event in stream:
 
 Streaming audio defaults to Base64-encoded 24 kHz, 16-bit little-endian mono PCM; non-streaming defaults to a complete WAV file. Set `response_format.mime_type` to `audio/l16` or `audio/wav` to choose explicitly. Model name suffixes, function calls (the `id` is always non-empty; send it back unchanged to match results), and `previous_interaction_id` all work. Continuation shares up to 256 response nodes with Responses (stored in the `response_states` table of `runtime/requests.db`, so it survives a restart; not saved with `store: false`), rejects `resp_` Responses IDs, and does not store speech output. See the [Interactions protocol](docs/protocol.md#gemini-interactions) for fields and events.
 
+Nano Banana 3 images work with the syntax of Google's own examples:
+
+```python
+import base64
+
+image = base64.b64encode(open("car.png", "rb").read()).decode()
+mask = base64.b64encode(open("mask.png", "rb").read()).decode()
+interaction = client.interactions.create(
+    model="gemini-nano-banana-3",
+    input=[
+        {"type": "image", "mime_type": "image/png", "data": image,
+         "annotations": [{"type": "image_metadata", "reference_type": "base_image"}]},
+        {"type": "image", "mime_type": "image/png", "data": mask,
+         "annotations": [{"type": "image_metadata", "reference_type": "mask"}]},
+        {"type": "text", "text": "Replace the car with a red convertible"},
+    ],
+    response_format={"type": "image", "mime_type": "image/png", "image_size": "2K"},
+)
+```
+
+- **`response_format`**: `aspect_ratio`, `image_size` (`1K` to `8K`), `background` (`auto`, `opaque` or `transparent`) and `mime_type` (`image/png` or `image/jpeg`, converted locally). A transparent image requested as JPEG and 8K images are not converted: they keep the model's format and the request log records one line.
+- **`generation_config.image_config.task`**: `upscale` enlarges an image, and `svg_layering` produces a layered SVG (the reply holds the SVG and a PNG preview). `aspect_ratio` and `image_size` inside `image_config` are used only when `response_format` does not set them.
+- **Reference images**: `annotations` mark the image to edit (`base_image`) and the mask (`mask`: white areas are edited, black areas are kept). The mask is a strong hint and does not guarantee that everything outside it stays identical.
+- **Image search**: `tools=[{"type": "google_search", "search_types": ["web_search", "image_search"]}]`.
+- When you continue with `previous_interaction_id`, the model gets its original output back, not the locally converted image.
+- Other models do not support these fields: `mime_type` for images still returns 400, and the rest are ignored with one line in the request log.
+
 ### TTS Speech Generation
 
 ```bash
@@ -628,7 +655,7 @@ Nano Banana 3 supports more:
 - **`output_format: "svg"`**: generates an editable layered SVG. `data` holds the SVG first and a PNG preview second. The model sometimes returns no SVG; then only the preview is returned and the response's `output_format` is `png`.
 - 4K, 8K and SVG can take several minutes; set the client timeout to 300 seconds or more.
 
-Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, Chat `image_config.image_size`, the model name suffix `-512` and so on), is sent as 1K and the request log records one line.
+Nano Banana 3 does not support 512: a `size` of `512x512`, or `512` in the other entry points (Gemini `imageSize`, `image_size` in Interactions and Chat, the model name suffix `-512` and so on), is sent as 1K and the request log records one line.
 
 ### Image Editing (Nano Banana)
 

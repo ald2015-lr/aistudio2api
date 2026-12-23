@@ -48,6 +48,20 @@ type responsesTool struct {
 	Container         json.RawMessage `json:"container,omitempty"`
 	Strict            *bool           `json:"strict,omitempty"`
 	Tools             []responsesTool `json:"tools,omitempty"`
+	// SearchTypes 为 Interactions 的 google_search 的 search_types（见 applyInteractionSearchTypes）；Responses 不认，也不写进回显的 tools
+	SearchTypes inputOnlyJSON `json:"search_types,omitzero"`
+}
+
+// inputOnlyJSON 为只读进来、不写出去的 JSON 原文：omitzero 按 IsZero 判断，编码时总是省略
+type inputOnlyJSON json.RawMessage
+
+func (raw *inputOnlyJSON) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(raw).UnmarshalJSON(data)
+}
+
+// IsZero 总为真，让 omitzero 省略这个字段
+func (inputOnlyJSON) IsZero() bool {
+	return true
 }
 
 type responsesInputItem struct {

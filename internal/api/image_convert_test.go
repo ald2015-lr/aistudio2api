@@ -13,6 +13,7 @@ import (
 	"image/png"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -287,6 +288,43 @@ func TestConvertImageEventsNilFormat(t *testing.T) {
 	source := make(chan aistudio.Event, 1)
 	if got := convertImageEvents(context.Background(), source, nil); got != (<-chan aistudio.Event)(source) {
 		t.Fatal("format 为 nil 时应返回同一个 channel")
+	}
+}
+
+// TestConvertedImagesRestore 转换时按顺序记下各张图片原来的内容（没有转换的也记，SVG 不算），换回时对号入座、不改传入的切片；没有要求格式时不记
+func TestConvertedImagesRestore(t *testing.T) {
+	media := func(mimeType string, data []byte) aistudio.Event {
+		return aistudio.Event{Kind: aistudio.EventMedia, Media: &aistudio.Media{MIME: mimeType, Data: data}, ThoughtSignature: mimeType}
+	}
+	pngData, jpegData := convertTestPNG(t, 4), convertTestJPEG(t, 4)
+	source := []aistudio.Event{
+		{Kind: aistudio.EventText, Text: "a"}, media("image/svg+xml", []byte("<svg/>")), media("image/png", pngData), media("image/jpeg", jpegData),
+		media("image/png", []byte("坏的")),
+	}
+	run := func(format *outputImageFormat, images *convertedImages) []aistudio.Event {
+		events := make(chan aistudio.Event, len(source))
+		for _, event := range source {
+			events <- event
+		}
+		close(events)
+		var got []aistudio.Event
+		for event := range convertImageEventsKeeping(context.Background(), events, format, images) {
+			got = append(got, event)
+		}
+		return got
+	}
+	images := &convertedImages{}
+	converted := run(&outputImageFormat{MIME: "image/png"}, images)
+	if converted[3].Media.MIME != "image/png" || len(images.originals) != 3 {
+		t.Fatalf("转换后 %+v，记下 %d 张", converted[3].Media, len(images.originals))
+	}
+	before := slices.Clone(converted)
+	if restored := images.restore(converted); !reflect.DeepEqual(restored, source) || !reflect.DeepEqual(converted, before) {
+		t.Fatalf("换回后 %+v；传入的切片 %+v", restored, converted)
+	}
+	images = &convertedImages{}
+	if plain := run(nil, images); len(images.originals) != 0 || &images.restore(plain)[0] != &plain[0] || &(*convertedImages)(nil).restore(plain)[0] != &plain[0] {
+		t.Fatalf("没有转换时不应记下图片：%d", len(images.originals))
 	}
 }
 

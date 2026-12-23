@@ -700,7 +700,7 @@ func TestApplyImageReferencesKeepsCallerContents(t *testing.T) {
 		{imageOptionsNB3, "mask", []string{"base_image|contents[0].parts[0]", "mask|contents[0].parts[1]", "base_image|contents[0].parts[2]"},
 			[]string{referenceInlineHash(testImage), "text:" + referenceTestBaseText, referenceInlineHash(referenceTestMask),
 				"text:" + referenceTestMaskText, "external:" + external.URL, "text:" + referenceTestBaseText, "text:改"},
-			[]string{imageReferenceModelTurnNote}},
+			[]string{geminiImageReference.modelTurnNote()}},
 		{imageOptionsOld, "invalid", nil,
 			[]string{referenceInlineHash(testImage), referenceInlineHash(referenceTestMask), "external:" + external.URL, "text:改"},
 			[]string{"imageMetadata.referenceType 只对 Nano Banana 3 这类图片模型生效（" + imageOptionsOld + " 不在范围内），已忽略"}},
@@ -775,8 +775,8 @@ func TestApplyImageReferencesKeepsCallerContents(t *testing.T) {
 	}
 }
 
-// TestImageReferencesInteractionsUnchanged Interactions 入口的图片内容块带同名的键（imageMetadata、image_metadata、reference_type 注解）时，发给生成
-// 服务的请求与不带时相同（Interactions 不做参考图角色）
+// TestImageReferencesInteractionsUnchanged Interactions 入口的图片内容块带 Gemini 的键（imageMetadata、image_metadata）或别的类型的注解时，发给生成
+// 服务的请求与不带时相同：参考图角色只认官方的 image_metadata 注解（见 TestInteractionImageReferences）
 func TestImageReferencesInteractionsUnchanged(t *testing.T) {
 	service := &mediaFilterService{}
 	service.models = imageOptionsModels()
@@ -961,7 +961,7 @@ func TestImageReferencesDecidedBeforeRewrite(t *testing.T) {
 	}{
 		{imageOptionsOld, ignored, "BOGUS", userCases},
 		{imageOptionsOld, ignored, "MASK", modelCases},
-		{imageOptionsNB3, imageReferenceModelTurnNote, "BOGUS", modelCases},
+		{imageOptionsNB3, geminiImageReference.modelTurnNote(), "BOGUS", modelCases},
 	} {
 		for _, body := range test.cases {
 			for _, path := range referencePaths(test.model) {
