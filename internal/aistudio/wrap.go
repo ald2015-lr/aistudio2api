@@ -414,6 +414,14 @@ type wrapRun struct {
 	waived int64
 }
 
+// batches 返回回执续接历史的项数（没有包裹时为 0）。nil 安全
+func (run *wrapRun) batches() int {
+	if run == nil {
+		return 0
+	}
+	return len(run.history)
+}
+
 // waive 记下写到上限的一轮丢掉的正文 token（lost），返回其中仍要计入总上限的部分：一个请求这样不计入的合计最多一个总上限 total，超出的照计。
 // 丢得不太多时正文照样写到总上限，每轮都丢掉大半时请求也一定收敛：包裹轮写到上限的输出合计不超过总上限的 2 倍（从头写之前作废的一轮另算）
 func (run *wrapRun) waive(lost, total int64) int64 {

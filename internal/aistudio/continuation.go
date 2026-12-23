@@ -32,7 +32,8 @@ import (
 //   - 模拟续写：其他模型（或能力码 91 的模型总上限不超过 32768）。总上限超过单轮上限时，本轮以 max_tokens 结束（达到单轮上限、总输出还没到
 //     总上限）、有新的正文且没有客户端函数调用与媒体输出时发延长轮（代码执行与搜索来源不再停止续写）；总上限不超过单轮上限时为“只救援”
 //     的计划（不延长，第一轮请求与没给最大输出的普通请求逐字节相同，总上限更小时只有最大输出不同）。上游断流、空闲期限到期、以 other/unspecified/工具类原因或 MALFORMED_RESPONSE 半截
-//     结束、只交出了思考等情形按判定表发救援轮（每请求最多 ANTI_TRUNCATION_MAX_ROUNDS 轮，默认 5，0 到 8，见 rescue.go）。延长轮与救援轮都把已输出的正文
+//     结束、只交出了思考等情形按判定表发救援轮（每请求最多 ANTI_TRUNCATION_MAX_ROUNDS 轮，默认 5，0 到 8，见 rescue.go）；续写的一轮在发送时网络就断了
+//     同样按断流，救援轮因断流、静默等没写出正文时把同一轮原样再发（见 emptyRetry）。延长轮与救援轮都把已输出的正文
 //     （与代码执行片段，按片段，去掉签名）作为模型轮放在历史末尾（只交出了思考、还没有正文时不带模型轮），是否原样以模型轮结尾与客户端预填充
 //     共用 prefill.go 的同一套规则：名单与判断函数
 //     （NativePrefillModel）、拒绝的识别（prefillRejectedError）与按“模型 + 通道”记 prefillRejectionTTL 的记忆。能原生预填充、近期没被拒过的
@@ -1227,6 +1228,8 @@ func (c *Client) decodeRounds(
 		var seam *seamGuard
 		// roundBase 为之前各轮放行的正文字节数（模拟续写的后续轮次据此换算搜索来源里正文片段的位置）
 		roundBase := text.Len()
+		// roundEntries 为这一轮开始时下一轮的请求要带的已写内容的项数（模型轮的片段与包裹的批次）
+		roundEntries := len(history.parts) + wrap.batches()
 		// roundFence 为这一轮开始时本条回复已有正文（客户端预填充与之前各轮放行的正文）结束时仍打开的代码栅栏：接缝、结束标记过滤器与尾部扣住共用
 		roundFence := openFence(replyStart + text.String())
 		if followUp {
@@ -1711,6 +1714,7 @@ func (c *Client) decodeRounds(
 			marker: marker != nil, markerAtEnd: marker != nil && marker.text.atEnd,
 			checkRound: next != nil && (next.kind == rescueMarker || next.kind == rescueWrapCheck || next.kind == rescueShape),
 			received:   state.received,
+			recorded:   len(history.parts)+wrap.batches() > roundEntries,
 			shapeRound: next != nil && next.kind == rescueShape,
 		}
 		if run.shapeClasses != 0 && state.finish != nil && state.finish.FinishReason == "stop" && (marker != nil || wrapRound != nil && wrapRound.active) ||
@@ -1761,7 +1765,15 @@ func (c *Client) decodeRounds(
 		}
 		// shapeState 为这一轮结尾核对的结局（内容标志与失败退回，见 noteShapeOutcome）；接缝判为从头重写的结尾核对轮按回复被丢掉算
 		shapeState := shapeRoundState{dropped: shapeRewrite}
-		if outcome.shapeRound && !next.shape.merged {
+		// shapeRetry 为结尾核对轮（P2）因传输失败没写出正文、同一轮可以原样再发：先不退回核对前的 stop，照常走下面的护栏（护栏不写状态，这里先问一次）。
+		// 收口检查丢掉了回复的不算没写出正文
+		shapeRetry := false
+		if outcome.shapeRound && !next.shape.merged && verdict.action == actionRescue && (gate == nil || gate.dropped == 0) &&
+			round+1 < longOutputMaxRounds {
+			guarded := run.guard(ctx, verdict, outcome, total-spent)
+			shapeRetry = guarded.action == actionRescue && guarded.retryEmpty
+		}
+		if outcome.shapeRound && !next.shape.merged && !shapeRetry {
 			// 结尾核对轮（P2）的失败退回（docs/anti-truncation.md 3.5.5）：新正文不到 1KB 就失败、或回复被丢掉时按核对前的 stop 结束。在换号重发、护栏与
 			// 拦截救援阶梯的状态写入之前：这一轮遇到 429 不换号，被拦截不进阶梯
 			verdict, shapeState = shapeAfter(verdict, outcome, text.Len()-run.shapeBase, ungated, gate != nil && gate.dropped > 0, shapeRewrite,
@@ -1790,7 +1802,10 @@ func (c *Client) decodeRounds(
 			}
 		}
 		class := roundErrorClass{}
-		if err != nil {
+		switch {
+		case sendErr != nil:
+			class = classifyRound(outcome)
+		case err != nil:
 			class = classifyRoundError(err)
 		}
 		finishReason := ""
@@ -1910,9 +1925,13 @@ func (c *Client) decodeRounds(
 			// 救援轮、核对轮、延长轮的工具不变。工具包裹的 full- 按这一轮的包裹摘要认出包裹轮里的调用（5.1 第 3 项）
 			rounds.auto.noteAfterDelivery(state.finish, state.parts, wrapRound.info(), autoExcluded)
 		}
-		if outcome.shapeRound && !(verdict.action == actionRescue && verdict.retryBlocked && run.ladderOn && !roundOfficial) {
+		// resendSame 为下一轮原样重发这一轮（请求逐字节相同）：第 17 行（救援轮的请求被 promptFeedback 拦截，拦截救援阶梯打开时；
+		// ANTI_TRUNCATION_BLOCK_RETRIES=0 时照原规则），或救援轮因传输失败没写出正文（emptyRetry）。这一轮按官网续写编码时改用模拟续写（3.11），
+		// 谈不上逐字节相同，照原规则
+		resendSame := verdict.action == actionRescue && next != nil && !roundOfficial && (verdict.retryBlocked && run.ladderOn || verdict.retryEmpty)
+		if outcome.shapeRound && !resendSame {
 			// 结尾核对轮结束：内容标志（kept、closed、more、dropped 四选一，more 另可带 short）与 P2 的失败退回 tail_failed（docs/anti-truncation.md 3.17）。
-			// 请求被 promptFeedback 拦截、要原样重发同一轮核对的（第 17 行，见 resendBlocked）不记：重发的那一轮才是这次核对的结局
+			// 要原样重发同一轮核对的（见 resendSame）不记：重发的那一轮才是这次核对的结局
 			run.noteShapeOutcome(text.String()[roundBase:], shapeState)
 		}
 		trail.end(roundCtx, tap, decoder, err, verdict.recordCause)
@@ -1968,20 +1987,27 @@ func (c *Client) decodeRounds(
 				kind: verdict.kind, plain: verdict.plain, keepThinking: verdict.keepThinking, rung: verdict.rung, blockReason: verdict.blockReason,
 				shape: verdict.shape,
 			}
-			// resendBlocked 为第 17 行（救援轮的请求被 promptFeedback 拦截）的重发：拦截救援阶梯打开时与被拦的那次逐字节相同（沿用级别与续写提示、
-			// 标记核对提示、带不带模型轮、思考配置、输出上限、工具说明、包裹的回执指令，以及被拦的那次是不是包裹降级之后的第一轮；不进阶梯、不改级，
-			// docs/anti-truncation.md 3.14.6）。被拦的那次按官网续写编码时改用模拟续写（3.11），谈不上逐字节相同，照原规则；
-			// ANTI_TRUNCATION_BLOCK_RETRIES=0 时照原规则
-			resendBlocked := run.ladderOn && verdict.retryBlocked && next != nil && !roundOfficial
-			if resendBlocked {
+			if resendSame {
+				// 沿用这一轮的级别与续写提示、标记核对提示、带不带模型轮、思考配置、输出上限、工具说明、包裹的回执指令，以及它是不是包裹降级之后的
+				// 第一轮；不进阶梯、不改级（docs/anti-truncation.md 3.14.6）
 				upcoming.rung, upcoming.blockReason = next.rung, next.blockReason
 				upcoming.plain, upcoming.keepThinking = next.plain, next.keepThinking
-				// 被拦的是包裹降级之后的第一轮（3.6.8）：重发照样按降级轮构造（补续写提示的用户轮；原样按 plan.roundRequest 构造时原生预填充名单内的
-				// 模型以模型轮结尾，与被拦的那次不同）。“发一段就停”的降级轮另沿用种类，接缝照样按包裹的段间分隔另起一段
+				// 这一轮是包裹降级之后的第一轮（3.6.8）：重发照样按降级轮构造（补续写提示的用户轮；原样按 plan.roundRequest 构造时原生预填充名单内的
+				// 模型以模型轮结尾，与这一轮不同）。“发一段就停”的降级轮另沿用种类，接缝照样按包裹的段间分隔另起一段
 				upcoming.degrade = next.degrade
 				if next.kind == rescueMarker || next.kind == rescueShape || next.degrade && next.kind == rescueWrapMore {
 					upcoming.kind, upcoming.shape = next.kind, next.shape
 				}
+			}
+			if verdict.retryEmpty {
+				// 没写出正文的重发是同一件事再做一次：种类（日志的方式、包裹核对等）与官网续写中断后的写法都沿用。换号后重发的延长轮（种类为 0，已占一轮救援）
+				// 照断点续写记
+				if next.kind != 0 {
+					upcoming.kind = next.kind
+				}
+				upcoming.switched = next.switched
+				run.emptyRetries++
+				run.addFlag("break_retry")
 			}
 			if verdict.ladder {
 				// 拦截救援阶梯（3.14.6）：记下这一断点已发到的级（之后有一轮写出明显进展时清零，见 noteRoundProgress）；标志只记真发出的级
@@ -2046,8 +2072,8 @@ func (c *Client) decodeRounds(
 					// 交出前的重新生成同样另接第二段
 					upcoming.hint, hintSign = toolHintFor(request, state.finish, &state.parts, state.reasoning, verdict.plain)
 				}
-				if resendBlocked {
-					// 第 17 行的重发：工具说明与被拦的那次相同（这一轮没有输出，按它算不出迹象）
+				if resendSame {
+					// 原样重发：工具说明与这一轮相同（这一轮没有输出，按它算不出迹象）
 					upcoming.hint, hintSign = next.hint, next.hintSign
 				}
 				upcoming.hintSign = hintSign
@@ -2065,8 +2091,8 @@ func (c *Client) decodeRounds(
 					// 流尾 504 之后的断点续写：这一轮的输出上限减半（不低于 timeoutRoundFloor），生成短一些、在上游期限内写完；写到这个上限照样延长
 					roundLimit, upcoming.shrunk = max(roundLimit/2, min(timeoutRoundFloor, roundLimit)), true
 				}
-				if resendBlocked {
-					// 第 17 行的重发：输出上限与被拦的那次相同（这一轮没有输出，已输出不变）
+				if resendSame {
+					// 原样重发：输出上限与这一轮相同（这一轮没有输出，已输出不变）
 					roundLimit, upcoming.shrunk = next.limit, next.shrunk
 				}
 			} else {
@@ -2099,8 +2125,8 @@ func (c *Client) decodeRounds(
 					if verdict.kind == rescueThought && wrap.instruction != "" {
 						upcoming.instruction = wrap.instruction
 					}
-					if resendBlocked && next.wrap {
-						// 第 17 行的重发：回执指令与被拦的那次相同（含拦截救援阶梯的写法句）
+					if resendSame && next.wrap {
+						// 原样重发：回执指令与这一轮相同（含拦截救援阶梯的写法句）
 						upcoming.instruction = next.instruction
 					}
 					if !upcoming.plain {
@@ -2146,6 +2172,9 @@ func (c *Client) decodeRounds(
 				cancel(&ContinuationInterruptedError{Cause: cause})
 			}
 			reportContinuation(ctx, progress)
+			if verdict.retryEmpty {
+				ReportRequestInfo(ctx, fmt.Sprintf(rescueEmptyRetryInfo, round+1, verdict.label, run.emptyRetries))
+			}
 			if verdict.ladder && verdict.rung >= 2 {
 				// 拦截救援阶梯换写法的一轮（L1，INFO）：只记轮次、写法、原因码与级，不记正文
 				ReportRequestInfo(ctx, ladderInfo(round+2, verdict.rung, verdict.blockReason, false))
@@ -2253,6 +2282,10 @@ func tailHoldWanted(
 	return run.ladderOn && run.maxRounds > 0 && round > startRound && run.same.blockSeenBefore() && !official && !plan.structured &&
 		!stopSequences && !wrapActive
 }
+
+// rescueEmptyRetryInfo 为救援轮因传输失败没写出正文、同一轮原样再发时写进请求日志的说明（INFO，docs/anti-truncation.md 3.17）：没写出正文的这一轮
+// （从 1 计）、原因与连续第几次
+const rescueEmptyRetryInfo = "抗截断 | 第 %d 轮没有写出正文（%s），同一轮再发一次 | 连续第 %d 次"
 
 // blockRollbackInfo 为尾部扣住的残句在判定按阶梯续写之后丢掉时写进请求日志的说明（INFO，L2，docs/anti-truncation.md 3.9.1、3.17）：被拦的这一轮
 // （从 1 计）与丢掉的字节数，不记正文

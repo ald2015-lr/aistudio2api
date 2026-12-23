@@ -700,6 +700,37 @@ describe('requestTruncationTags', () => {
       '官网续写中途断开',
     ])
   })
+  test('断流后重发同一轮：只按 recovery 的 break_retry 显示，排在官网续写中断之后、工具说明之前', () => {
+    const tags = requestTruncationTags({
+      rounds: 4,
+      recovery: 'recovered:prohibited_content,quiet;official_break,break_retry,hint',
+    })
+    assert.deepEqual(texts(tags), {
+      zh: [
+        '已续写 3 轮（prohibited_content、上游静默）',
+        '官网续写中断后改用模拟续写',
+        '断流后重发同一轮',
+        '已加工具说明',
+      ],
+      en: [
+        'Continued 3 round(s) (prohibited_content, upstream silence)',
+        'Simulated continuation after official continuation broke',
+        'Round resent after a break',
+        'Tool notice added',
+      ],
+    })
+    assert.equal(tags[2]!.tone, 'info')
+    assert.equal(tags[2]!.help, 'logs.truncBreakRetryHelp')
+    assert.deepEqual(
+      texts(
+        requestTruncationTags({
+          recovery: 'partial:prohibited_content,quiet',
+          req_flags: 'long,break_retry',
+        }),
+      ).zh,
+      ['未救回，按 length 返回（prohibited_content、上游静默）'],
+    )
+  })
   test('只输出了图片的最后一段不算中断（记录里看不到媒体）', () => {
     assert.deepEqual(
       texts(requestTruncationTags({ interrupts: '1.f=other,v0,t0;2.g=stop,v0,t0' })).zh,

@@ -77,11 +77,12 @@ func (call parityFunc) buildPart() map[string]any {
 // "trailer:<码>" 帧之后是 google.rpc 流尾状态（单次调用不适用）；"feedback:<原因>" 整个响应只有 promptFeedback 拦截（Gemini API 的 blockReason
 // 枚举名），"feedback-drop:<原因>" 为写完这个拦截之后连接重置（流式的列表没有闭合，单次调用为整段响应读完之后才重置）；"empty:reset"、
 // "empty:stall"、"empty:eof" 为响应体零字节就连接重置、浏览器无回应（等待首个响应块超时）、干净结束（三个通道相同）。build 不为空时 Build 两个
-// 通道照原样返回这一个 Gemini API 响应 JSON（流式为只有这一项的响应列表），只用于 Build 的情形
+// 通道照原样返回这一个 Gemini API 响应 JSON（流式为只有这一项的响应列表），只用于 Build 的情形。fail 不为空时这次发送以该错误失败（请求照记）
 type parityRound struct {
 	chunks []parityChunk
 	end    string
 	build  string
+	fail   error
 }
 
 // pText、pThought、pFinish 为带用量的正文、思考与完成 chunk
@@ -329,10 +330,11 @@ func (round parityRound) buildUnary() io.ReadCloser {
 	return io.NopCloser(strings.NewReader(body))
 }
 
-// parityCall 为假上游收到的一次请求：request 为发往上游的规范请求，build 为 Build 代理请求体里的 Gemini API 请求（Playground 为 nil）
+// parityCall 为假上游收到的一次请求：request 为发往上游的规范请求，raw 为整个请求体，build 为 Build 代理请求体里的 Gemini API 请求（Playground 为 nil）
 type parityCall struct {
 	request GenerateRequest
 	method  string
+	raw     string
 	build   map[string]json.RawMessage
 }
 
@@ -349,7 +351,7 @@ type parityUpstream struct {
 func (upstream *parityUpstream) DoProtected(_ context.Context, request GenerateRequest, rpc RPCRequest) (*RPCResponse, error) {
 	upstream.mu.Lock()
 	defer upstream.mu.Unlock()
-	call := parityCall{request: request, method: rpc.Method}
+	call := parityCall{request: request, method: rpc.Method, raw: string(rpc.Body)}
 	if rpc.Method != "GenerateContent" {
 		var wire []any
 		if err := json.Unmarshal(rpc.Body, &wire); err != nil {
@@ -369,6 +371,9 @@ func (upstream *parityUpstream) DoProtected(_ context.Context, request GenerateR
 		return nil, fmt.Errorf("测试上游没有第 %d 次的响应", index+1)
 	}
 	round := upstream.rounds[index]
+	if round.fail != nil {
+		return nil, round.fail
+	}
 	if !upstream.literal && strings.Contains(string(rpc.Body), "Completion marker:") {
 		round = round.obeyed()
 	}
@@ -630,8 +635,8 @@ func TestBuildRescueParity(t *testing.T) {
 			{chunks: []parityChunk{pText("第一段")}}, {chunks: []parityChunk{pText(longSecond)}, end: "reset"}, {chunks: []parityChunk{pText("第三段"), pFinish("STOP")}},
 		},
 			want: parityExpect{calls: 3, text: "第一段" + longSecond + "第三段", finish: "stop", recovery: "recovered:interrupted,interrupted"},
-			// 单次调用的响应读到一半时这一轮什么都没交出：救援轮没有新的正文（无进展），按 max_tokens + interrupted 交出已写内容
-			unary: &parityExpect{calls: 2, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:interrupted,interrupted"}},
+			// 单次调用的响应读到一半时这一轮什么都没交出：救援轮没有写出正文，同一轮原样再发一次（标志 break_retry）
+			unary: &parityExpect{calls: 3, text: "第一段第三段", finish: "stop", recovery: "recovered:interrupted,interrupted;break_retry"}},
 		{name: "流尾 500 续写", noUnary: true, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}, end: "trailer:13"}, {chunks: []parityChunk{pText("第二段"), pFinish("STOP")}}},
 			want: parityExpect{calls: 2, text: "第一段第二段", finish: "stop", recovery: "recovered:interrupted"}, check: breakCheck},
 		{name: "流尾 504 续写 1 轮", noUnary: true, rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}, end: "trailer:4"}, {chunks: []parityChunk{pText("第二段"), pFinish("STOP")}}},
@@ -832,7 +837,8 @@ func TestBuildRescueParityAfterDrop(t *testing.T) {
 // TestBuildRescueParityStartBreak 一轮的响应体零字节就断开（连接重置、浏览器无回应即等待首个响应块超时、干净结束）：三个通道相同。Build 流式原先在开头的
 // 左括号读流出错时报不带原错误的“根值不是数组”，续写循环判为“协议解析错误”、不续写：延长轮不受“无进展”护栏约束，零字节断开就按 max_tokens +
 // interrupted 交出半截；现在与 Playground 读根括号出错一样带原错误，按连接重置（interrupted）、浏览器无回应（stall，每请求最多 1 轮）断点续写。救援轮
-// 零字节断开三个通道都按“无进展”结束，触发码照原错误写。第一轮零字节（还没交出内容）三个通道都交回 Generate 同账号重发
+// 零字节断开三个通道都把同一轮原样再发（标志 break_retry），再以同一类断流结束时按“无进展”结束，触发码照原错误写。
+// 第一轮零字节（还没交出内容）三个通道都交回 Generate 同账号重发
 func TestBuildRescueParityStartBreak(t *testing.T) {
 	limitRound := parityRound{chunks: []parityChunk{{text: "第一轮", usage: [3]int64{10, 100, 110}}, {finish: "MAX_TOKENS", usage: [3]int64{10, 100, 110}}}}
 	stopRound := func(text string) parityRound {
@@ -847,12 +853,18 @@ func TestBuildRescueParityStartBreak(t *testing.T) {
 			want: parityExpect{calls: 3, text: "第一轮第二轮", finish: "stop", recovery: "recovered:extend,stall"}},
 		{name: "延长轮零字节干净结束", extend: true, modify: bigBudget, rounds: []parityRound{limitRound, {end: "empty:eof"}, stopRound("第二轮"), stopRound("不应发出")},
 			want: parityExpect{calls: 3, text: "第一轮第二轮", finish: "stop", recovery: "recovered:extend,interrupted"}},
-		{name: "救援轮零字节连接重置", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "empty:reset"}, stopRound("不应发出")},
-			want: parityExpect{calls: 2, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:interrupted,interrupted", stop: noProgress}},
-		{name: "救援轮零字节浏览器无回应", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "empty:stall"}, stopRound("不应发出")},
-			want: parityExpect{calls: 2, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:interrupted,stall", stop: noProgress}},
-		{name: "救援轮零字节干净结束", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "empty:eof"}, stopRound("不应发出")},
-			want: parityExpect{calls: 2, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted, recovery: "partial:interrupted,interrupted", stop: noProgress}},
+		{name: "救援轮零字节连接重置", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "empty:reset"}, stopRound("第二段"), stopRound("不应发出")},
+			want: parityExpect{calls: 3, text: "第一段第二段", finish: "stop", recovery: "recovered:interrupted,interrupted;break_retry"}},
+		{name: "救援轮零字节浏览器无回应", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "empty:stall"}, stopRound("第二段"), stopRound("不应发出")},
+			want: parityExpect{calls: 3, text: "第一段第二段", finish: "stop", recovery: "recovered:interrupted,stall;break_retry"}},
+		{name: "救援轮零字节干净结束", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "empty:eof"}, stopRound("第二段"), stopRound("不应发出")},
+			want: parityExpect{calls: 3, text: "第一段第二段", finish: "stop", recovery: "recovered:interrupted,interrupted;break_retry"}},
+		{name: "救援轮零字节连接重置 2 次", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "empty:reset"}, {end: "empty:reset"}, stopRound("不应发出")},
+			want: parityExpect{calls: 3, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted,
+				recovery: "partial:interrupted,interrupted,interrupted;break_retry", stop: noProgress}},
+		{name: "救援轮零字节浏览器无回应 2 次", rounds: []parityRound{{chunks: []parityChunk{pText("第一段")}}, {end: "empty:stall"}, {end: "empty:stall"}, stopRound("不应发出")},
+			want: parityExpect{calls: 3, text: "第一段", finish: "max_tokens", provider: ProviderReasonInterrupted,
+				recovery: "partial:interrupted,stall,stall;break_retry", stop: noProgress}},
 		{name: "第一轮零字节连接重置", rounds: []parityRound{{end: "empty:reset"}, stopRound("第一段"), stopRound("不应发出")},
 			want: parityExpect{calls: 2, text: "第一段", finish: "stop"}},
 		{name: "第一轮零字节干净结束", rounds: []parityRound{{end: "empty:eof"}, stopRound("第一段"), stopRound("不应发出")},

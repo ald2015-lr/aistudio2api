@@ -204,6 +204,9 @@ const zhCN = {
   'logs.truncOfficialBreakOnly': '官网续写中途断开',
   'logs.truncOfficialBreakOnlyHelp':
     '官网续写模型（能力码 91，如 gemini-4-argon）写到一半断开，但这次没有改用模拟续写（结构化输出、之前已交出函数调用或媒体输出、救援轮数为 0 或已用完、不能换号的 429/401 等），按救不回处理',
+  'logs.truncBreakRetry': '断流后重发同一轮',
+  'logs.truncBreakRetryHelp':
+    '续写轮因断流、上游静默、5xx 或浏览器无回应而一个字都没写出来，把同一轮原样再发了一次（最多连续 2 次，每次照占一轮救援名额；同一种断流连续 2 次就停）',
   'logs.truncHint': '已加工具说明',
   'logs.truncHintHelp':
     '模型想调用工具（没开工具却要求联网等）而中断，重新生成或续写时告诉它本次没有可用工具',
@@ -2742,6 +2745,9 @@ const en: Record<TranslationKey, string> = {
   'logs.truncOfficialBreakOnly': 'Official continuation broke off',
   'logs.truncOfficialBreakOnlyHelp':
     'A model with official continuation (capability 91, such as gemini-4-argon) broke off mid-reply, but this time it did not switch to simulated continuation (structured output, a function call or media output already delivered, rescue rounds set to 0 or used up, a 429/401 without an account switch, and so on), so the reply was treated as not recovered',
+  'logs.truncBreakRetry': 'Round resent after a break',
+  'logs.truncBreakRetryHelp':
+    'A continuation round wrote nothing because of a stream break, upstream silence, a 5xx or an unresponsive browser, so the same round was sent again unchanged (at most twice in a row, each one taking a rescue round; the same kind of break twice in a row stops the rescue)',
   'logs.truncHint': 'Tool notice added',
   'logs.truncHintHelp':
     'The model broke off while trying to call a tool (for example asked to go online without tools), so regeneration or continuation told it that no tools are available this time',

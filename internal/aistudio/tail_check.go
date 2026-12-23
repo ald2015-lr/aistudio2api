@@ -373,7 +373,7 @@ func shapeFailReason(outcome roundOutcome, fresh int) string {
 	case outcome.unreadable || finish != nil && finish.FinishUnreadable:
 		return "结束原因读不出"
 	case outcome.err != nil:
-		class := classifyRoundError(outcome.err)
+		class := classifyRound(outcome)
 		label := class.label
 		if name, ok := breakCauses[class.cause]; ok {
 			label = name

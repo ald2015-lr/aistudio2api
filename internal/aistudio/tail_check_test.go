@@ -266,10 +266,10 @@ func tailRun(t *testing.T, upstream *longUpstream, request GenerateRequest) ([]E
 	return events, calls, progress, infos
 }
 
-// TestTailCheckFailsEmpty 失败退回（docs/anti-truncation.md 3.5.5）：核对轮什么都没写就发送失败（HTTP 500）、只有思考就写到单轮上限、以
+// TestTailCheckFailsEmpty 失败退回（docs/anti-truncation.md 3.5.5）：核对轮什么都没写就发送失败（HTTP 500、页面 NetworkError，同一轮原样再发一次后再失败）、只有思考就写到单轮上限、以
 // PROHIBITED_CONTENT 结束而没有正文、请求被 promptFeedback 拦截、发送时 429（允许救援换号）——都按核对前的 stop 结束（只有思考那一例也不是 max_tokens），
-// recovery 为 tail_kept,tail_failed,tail_unclosed，调用 2 次：不交出 ResumableError、不换号、不重发、不进拦截阶梯（没有 block_rewrite）；有错误的结束事件
-// 带原错误（CompletedTrailer）。long- 与 full-（加 FailureError：救不回时本来会返回错误）结果相同：结尾核对不会把模型表示写完的 stop 变成 partial 或错误
+// recovery 为 tail_kept,tail_failed,tail_unclosed，调用 2 次（前两种为 3 次，多一个标志 break_retry）：不交出 ResumableError、不换号、其他情形不重发、
+// 不进拦截阶梯（没有 block_rewrite）；有错误的结束事件带原错误（CompletedTrailer）。long- 与 full-（加 FailureError：救不回时本来会返回错误）结果相同：结尾核对不会把模型表示写完的 stop 变成 partial 或错误
 func TestTailCheckFailsEmpty(t *testing.T) {
 	quota := &RPCError{Method: "GenerateContent", StatusCode: http.StatusTooManyRequests, Code: 8, Message: "Resource has been exhausted (e.g. check quota)."}
 	internal := &RPCError{Method: "GenerateContent", StatusCode: http.StatusInternalServerError, Code: 13, Message: "internal error"}
@@ -280,8 +280,11 @@ func TestTailCheckFailsEmpty(t *testing.T) {
 		trailer bool
 		// reason 为停止原因里“结尾核对轮”与“，按核对前的 stop 结束”之间的部分（空为只核对前后缀）
 		reason string
+		// resent 为核对轮因传输失败没写出正文、同一轮原样再发了一次（以同一类断流再失败才退回）
+		resent bool
 	}{
-		{name: "HTTP 500 无帧", err: internal, trailer: true},
+		{name: "HTTP 500 无帧", err: internal, trailer: true, reason: "中途断开（流尾 HTTP 500）", resent: true},
+		{name: "发送时页面 NetworkError", err: sendNetwork, trailer: true, reason: "中途断开（页面读流报错）", resent: true},
 		{name: "只有思考就写到单轮上限", second: longStream(longTextFrame("想一想", true), longFinishFrame(2, "", 10, 0, 8197, 8187)), reason: "只有思考"},
 		{name: "PROHIBITED_CONTENT 无正文", second: longStream(longFinishFrame(8, "", 10, 0, 10)), reason: "被上游拦截（prohibited_content）"},
 		{name: "promptFeedback", second: longStream(`[null,[2]]`), trailer: true, reason: "被上游拦截（prompt_other）"},
@@ -297,6 +300,11 @@ func TestTailCheckFailsEmpty(t *testing.T) {
 				if test.err != nil {
 					upstream.errs = map[int]error{1: test.err}
 				}
+				wantCalls, recovery := 2, "recovered:tail_fence;tail_kept,tail_failed,tail_unclosed"
+				if test.resent {
+					upstream.errs[2] = test.err
+					wantCalls, recovery = 3, "recovered:tail_fence,interrupted;break_retry,tail_kept,tail_failed,tail_unclosed"
+				}
 				request := rescueRequest("")
 				if full {
 					request = fullRequest("")
@@ -305,11 +313,11 @@ func TestTailCheckFailsEmpty(t *testing.T) {
 				request.ResumeSwitch = true
 				events, calls, progress, _ := tailRun(t, upstream, request)
 				summary, finish, result := summarizeLong(events), rescueFinish(events), rescueResult(progress)
-				if len(calls) != 2 || summary.text != tailU || len(summary.errs) != 0 || len(summary.finishes) != 1 || finish.FinishReason != "stop" ||
+				if len(calls) != wantCalls || summary.text != tailU || len(summary.errs) != 0 || len(summary.finishes) != 1 || finish.FinishReason != "stop" ||
 					finish.ProviderReason != "" || len(summary.usages) != 1 {
 					t.Fatalf("调用=%d 汇总=%+v 结束=%+v", len(calls), summary, finish)
 				}
-				if result.Recovery != "recovered:tail_fence;tail_kept,tail_failed,tail_unclosed" || result.Result != "recovered" ||
+				if result.Recovery != recovery || result.Result != "recovered" ||
 					!strings.HasPrefix(result.Stop, "结尾核对轮"+test.reason) || !strings.HasSuffix(result.Stop, "，按核对前的 stop 结束") {
 					t.Fatalf("结果 = %+v", result)
 				}

@@ -249,6 +249,8 @@ var antiTruncationLogLines = []struct{ fragment, source string }{
 	{" | 最后错误=", "app/long_output.go"},
 	{"本轮最后一个带内容的帧形态异常（策略提示帧嫌疑）", "aistudio/rescue.go"},
 	{"无进展（救援轮没有新的正文）", "aistudio/rescue.go"},
+	{" 轮没有写出正文（", "aistudio/continuation.go"},
+	{"），同一轮再发一次 | 连续第 ", "aistudio/continuation.go"},
 	{"malformed_response 已续写过一次", "aistudio/rescue.go"},
 	{"思考耗尽重发已用过一次", "aistudio/rescue.go"},
 	{"浏览器无回应已续写过一次", "aistudio/rescue.go"},

@@ -69,10 +69,11 @@ func longStream(frames ...string) string {
 	return `[[` + strings.Join(frames, ",") + `]]`
 }
 
-// longCall 为假上游收到的一次请求
+// longCall 为假上游收到的一次请求：body 为解码后的请求体，raw 为原文
 type longCall struct {
 	request GenerateRequest
 	body    []any
+	raw     string
 	account string
 }
 
@@ -130,7 +131,7 @@ func (upstream *longUpstream) DoProtected(ctx context.Context, request GenerateR
 	}
 	upstream.mu.Lock()
 	index := len(upstream.calls)
-	upstream.calls = append(upstream.calls, longCall{request: request, body: body, account: account})
+	upstream.calls = append(upstream.calls, longCall{request: request, body: body, raw: string(rpc.Body), account: account})
 	upstream.mu.Unlock()
 	if upstream.send != nil {
 		upstream.send(ctx)

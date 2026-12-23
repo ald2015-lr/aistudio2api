@@ -999,8 +999,8 @@ func TestLongResumeSwitchSameCauseCarries(t *testing.T) {
 
 // TestLongResumeSwitchQuietCarries 续写运行里上游静默照常接续（第 5 步）：本请求早已有正文，新账号的第 0 轮写出一段后停住时，续写模式的转发同样按 90 秒
 // （这里调成 200ms）的静默只结束这一轮、在新账号上断点续写写完。第 0 轮只来了一段思考就停住时，续写轮的思考不交给客户端（后续轮次丢掉思考），新账号还没有
-// 首个事件，由续写运行的首事件看守（watchRelayIdle）按上游活动同样满一个静默阈值就结束这一轮（不等首事件后空闲期限），这一轮没有新正文，按护栏交出已写内容。
-// 都不等 REQUEST_TIMEOUT；用时正好一个静默阈值（其余各轮在同一假时刻完成），静默写第 3 轮。
+// 首个事件，由续写运行的首事件看守（watchRelayIdle）按上游活动同样满一个静默阈值就结束这一轮（不等首事件后空闲期限），这一轮没有写出正文，在新账号上把
+// 同一轮原样再发一次写完。都不等 REQUEST_TIMEOUT；用时正好一个静默阈值（其余各轮在同一假时刻完成），静默写第 3 轮。
 // 续写模式的转发从进入时起就查静默（不等这次转发的第一个正文事件）：续写运行交给转发的首个事件来自续写轮（思考已丢掉、开头经接缝处理），实际上是正文、
 // 调用或结束事件，与从第一个正文事件起查结果相同，这里不另构造
 func TestLongResumeSwitchQuietCarries(t *testing.T) {
@@ -1009,7 +1009,7 @@ func TestLongResumeSwitchQuietCarries(t *testing.T) {
 		accounts                    int
 	}{
 		{"正文后停住", `[[` + longTextOnlyFrame("第三段，") + `,`, "第一段，第二段，第三段，接着写完。", "stop", 4},
-		{"只交出思考后停住", `[[` + quietThoughtFrame + `,`, "第一段，第二段，", "max_tokens", 3},
+		{"只交出思考后停住", `[[` + quietThoughtFrame + `,`, "第一段，第二段，接着写完。", "stop", 4},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1041,39 +1041,57 @@ func TestLongResumeSwitchQuietCarries(t *testing.T) {
 }
 
 // TestLongResumeSwitchWaitIdle 续写运行在新账号交出首个事件之前同样看守空闲（generateContext.watchRelayIdle）：换号的选号等了 3 个首事件后空闲期限，不算
-// 空闲；新账号这一轮发出后一直没有响应时，本请求早已有正文，按上游静默阈值只结束这一轮（第 0 轮照常登记了结束函数），不等总时长上限；这一轮没有新的正文，
-// 按护栏（无进展）交出已写内容、标“没写完”。用时正好是选号的等待加一个静默阈值
+// 空闲；新账号这一轮发出后一直没有响应时，本请求早已有正文，按上游静默阈值只结束这一轮（第 0 轮照常登记了结束函数），不等总时长上限；这一轮没有写出正文，
+// 在新账号上把同一轮原样再发一次：写得出就写完；仍没有响应时同样满一个阈值就结束这一轮（看守只结束这一轮，不结束这次尝试），静默连续 2 次按护栏（无进展）
+// 交出已写内容、标“没写完”。用时正好是选号的等待加每一轮一个静默阈值
 func TestLongResumeSwitchWaitIdle(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		upstream := &longRuntimeUpstream{
-			streams: []string{`[[` + longTextOnlyFrame("第一段，") + `]]`, `[[` + longTextOnlyFrame("第二段，") + `],` + resumeQuotaTrailer + `]`},
-			delays:  map[int]time.Duration{2: time.Hour},
-		}
-		service := rescueRuntimeService(t, upstream)
-		resumeSelections(t, func(index int, selection aistudio.AccountSelection) error {
-			if index == 1 {
-				time.Sleep(3 * quietTestIdle)
-			}
-			return nil
+	for _, test := range []struct {
+		name, text, finish string
+		delays             map[int]time.Duration
+		// quiet 为没有响应、按静默结束的轮数
+		quiet  int
+		logged string
+	}{
+		{"再发一次写完", "第一段，第二段，接着写完。", "stop", map[int]time.Duration{2: time.Hour}, 1, "抗截断 | 已救回"},
+		{"再发仍没有响应", "第一段，第二段，", "max_tokens", map[int]time.Duration{2: time.Hour, 3: time.Hour}, 2, "抗截断 | 未救回"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				upstream := &longRuntimeUpstream{
+					streams: []string{`[[` + longTextOnlyFrame("第一段，") + `]]`, `[[` + longTextOnlyFrame("第二段，") + `],` + resumeQuotaTrailer + `]`, "",
+						longFrames("接着写完。", 1, [3]int64{40, 20, 60})},
+					delays: test.delays,
+				}
+				service := rescueRuntimeService(t, upstream)
+				resumeSelections(t, func(index int, selection aistudio.AccountSelection) error {
+					if index == 1 {
+						time.Sleep(3 * quietTestIdle)
+					}
+					return nil
+				})
+				states := watchRequestStates(t, service)
+				gc := quietContext(service, 10*time.Second)
+				result := runDeadlineRequest(t, service, states, quietRequest("req-relay-wait", false), gc)
+				outcome := summarizeLongRound(result)
+				if result.err != nil || result.state != "completed" || outcome.text != test.text || outcome.finish != test.finish {
+					t.Fatalf("err=%v state=%s 结果=%+v: %v", result.err, result.state, outcome, serviceLogMessages(service.requests))
+				}
+				if elapsed := result.endedAt.Sub(result.startedAt); elapsed != 3*quietTestIdle+time.Duration(test.quiet)*quietTestLimit {
+					t.Fatalf("用时 %s，期望选号等待 %s 加 %d 个静默阈值 %s", elapsed, 3*quietTestIdle, test.quiet, quietTestLimit)
+				}
+				if accounts := upstream.accounts(); len(accounts) != 4 || accounts[1] == accounts[2] || accounts[2] != accounts[3] {
+					t.Fatalf("各轮账号 = %v", accounts)
+				}
+				if progressLevelCount(service, "WARN", quietLogLine(3)) != 1 || progressLevelCount(service, "WARN", quietLogLine(4)) != test.quiet-1 {
+					t.Fatalf("第 3、4 轮的静默: %v", serviceLogMessages(service.requests))
+				}
+				if progressLogged(service, "本服务期限截断") || progressLogged(service, "救援换号的新账号没有交出首个事件") ||
+					!progressLogged(service, "第 3 轮没有写出正文（正文开始后上游静默），同一轮再发一次 | 连续第 1 次") || !progressLogged(service, test.logged) {
+					t.Fatalf("进度日志: %v", serviceLogMessages(service.requests))
+				}
+			})
 		})
-		states := watchRequestStates(t, service)
-		gc := quietContext(service, 10*time.Second)
-		result := runDeadlineRequest(t, service, states, quietRequest("req-relay-wait", false), gc)
-		outcome := summarizeLongRound(result)
-		if result.err != nil || result.state != "completed" || outcome.text != "第一段，第二段，" || outcome.finish != "max_tokens" {
-			t.Fatalf("err=%v state=%s 结果=%+v: %v", result.err, result.state, outcome, serviceLogMessages(service.requests))
-		}
-		if elapsed := result.endedAt.Sub(result.startedAt); elapsed != 3*quietTestIdle+quietTestLimit {
-			t.Fatalf("用时 %s，期望选号等待 %s 加一个静默阈值 %s", elapsed, 3*quietTestIdle, quietTestLimit)
-		}
-		if accounts := upstream.accounts(); len(accounts) != 3 || accounts[1] == accounts[2] {
-			t.Fatalf("各轮账号 = %v", accounts)
-		}
-		if progressLevelCount(service, "WARN", quietLogLine(3)) != 1 || progressLogged(service, "本服务期限截断") ||
-			progressLogged(service, "救援换号的新账号没有交出首个事件") || !progressLogged(service, "抗截断 | 未救回") {
-			t.Fatalf("进度日志: %v", serviceLogMessages(service.requests))
-		}
-	})
+	}
 }
 
 // TestRelayIdleWatch 续写运行的空闲看守（generateContext.watchRelayIdle）：暂停计时期间不到期；恢复后静默满阈值只结束登记的这一轮，再过一个阈值仍没有

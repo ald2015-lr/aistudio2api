@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 )
 
 // 中断记录（抗截断第 1 步的观测，见 docs/anti-truncation.md 3.17）：排查“续写也不断中断”的依据。
@@ -528,7 +530,23 @@ var browserFetchFailure = regexp.MustCompile(`^(页面表达式异常|浏览器�
 // 浏览器取数出错、浏览器无回应、连接重置，都不是时为 read_error。先看第一行：Camoufox 退出时的“BiDi 连接已断开”带着最近输出，
 // 里面常有 TypeError，不能按全文先匹配
 func readFailureCause(err error) string {
-	low := strings.ToLower(strings.TrimSpace(err.Error()))
+	return failureCause(err, err.Error())
+}
+
+// sendFailureCause 按同一口径给发送阶段的错误分类：错误外面包着“发送 AI Studio GenerateContent: ”等说明，浏览器控制连接的几种按“BiDi ”开头认，
+// 先去掉第一行里它前面的说明；准备 WAA proof 失败时附的页面快照是页面上的文字，不拿来分类
+func sendFailureCause(err error) string {
+	text := camoufoxnative.StripPageSnapshots(err.Error())
+	head, _, _ := strings.Cut(text, "\n")
+	if start := strings.Index(head, "BiDi "); start > 0 {
+		text = text[start:]
+	}
+	return failureCause(err, text)
+}
+
+// failureCause 为 readFailureCause 与 sendFailureCause 共用的分类，text 为错误文字
+func failureCause(err error, text string) string {
+	low := strings.ToLower(strings.TrimSpace(text))
 	head, _, _ := strings.Cut(low, "\n")
 	bidi := strings.HasPrefix(head, "bidi ")
 	switch {
