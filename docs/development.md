@@ -960,9 +960,9 @@ Worker 与登录驱动经 `aistudio.acquireProxyRelay` 申请：中转解析不�
 
 ### 多服务器模式与认领闸门（C2）
 
-C2 接上多服务器的模式、身份与认领闸门：配置项 `CLUSTER_MODE`、身份文件（节点 `runtime/cluster/node.json`、主控 `runtime/cluster/state.json`）、启动时的模式判定、主控（收编、入口守卫、登记协程、删除登记、服务器页摘要与多服务器设置接口、单机与主控之间的热切换）、节点（惰性实例、启动闸门、公开 API 的 503、节点上的限制、`start.sh` 认得惰性节点）与认领（节点内部接口的 `status` 与 `claim`、`switchGeneration`）。还没有节点的装机与主控的调用方：节点只在测试里出现。规格的提交 7（节点内部接口的迁出、取包、迁入）按用户 12-11 的决定推迟到 C4、与主控的迁移调用方一起写：这些路径在节点上回 404，迁移的协议类型（`DetachRequest` 等）也没有加。接口见 [protocol.md](protocol.md#多服务器管理接口与节点内部接口)，日志见 [logging.md](logging.md#多服务器)，用法见 README“多服务器（预览）”。
+C2 接上多服务器的模式、身份与认领闸门：配置项 `CLUSTER_MODE`、身份文件（节点 `runtime/cluster/node.json`、主控 `runtime/cluster/state.json`）、启动时的模式判定、主控（收编、入口守卫、登记协程、删除登记、服务器页摘要与多服务器设置接口、单机与主控之间的热切换）、节点（惰性实例、启动闸门、公开 API 的 503、节点上的限制、`start.sh` 认得惰性节点）与认领（节点内部接口的 `status` 与 `claim`、`switchGeneration`）。这一批还没有节点的装机与主控的调用方（C3 加上，见下一节）。规格的提交 7（节点内部接口的迁出、取包、迁入）按用户 12-11 的决定推迟到 C4、与主控的迁移调用方一起写：这些路径在节点上回 404，迁移的协议类型（`DetachRequest` 等）也没有加。接口见 [protocol.md](protocol.md#多服务器管理接口与节点内部接口)，日志见 [logging.md](logging.md#多服务器)，用法见 README“多服务器（预览）”。
 
-- **代码位置**：`internal/config/cluster.go`（`ClusterSettings`、`ClusterConfigKeys`、`SaveClusterSettings`）；`internal/cluster/identity.go`（`NodeIdentity`、`ControllerState` 的读写与校验，`TokenMatches` 按常数时间比较）、`proto.go`（`Claim`、`ClaimResult`、`NodeStatus`，列表一律编码为 `[]`）；`internal/app/cluster_mode.go`（判定、`clusterRuntime`、`gateFor`、各钩子）、`cluster_controller.go`（主控，`clusterControllerRuntime`）、`cluster_switch.go`（热切换、设置接口、`refreshGateLocked`）、`cluster_node.go`（节点，`clusterNodeRuntime`）、`cluster_claim.go`（认领、`switchGeneration`、状态）、`cluster_log.go`（每种日志一个文案函数，`TestClusterLogLinesDocumented` 把每个文案函数的输出与认领时写的 C1 日志对照 logging.md 的模板；它不数 logging.md“多服务器”一节的行数，多出或过时的行不会让它失败，见交接文档第 4 节第 6 条）；`internal/api/cluster_admin.go`（`clusterControl`）、`cluster_public.go`（`clusterNodeGate`）、`cluster_internal.go`（`ClusterInternalHandler`）。两个运行状态的类型不叫 `clusterController`、`clusterNode`：那是模式常量。
+- **代码位置**：`internal/config/cluster.go`（`ClusterSettings`、`ClusterConfigKeys`、`SaveClusterSettings`）；`internal/cluster/identity.go`（`NodeIdentity`、`ControllerState` 的读写与校验，`TokenMatches` 按常数时间比较）、`proto.go`（`Claim`、`ClaimResult`、`NodeStatus`，列表一律编码为 `[]`）；`internal/app/cluster_mode.go`（判定、`clusterRuntime`、`gateFor`、各钩子）、`cluster_controller.go`（主控，`clusterControllerRuntime`）、`cluster_switch.go`（热切换、设置接口、`refreshGateLocked`）、`cluster_node.go`（节点，`clusterNodeRuntime`）、`cluster_claim.go`（认领、`switchGeneration`、状态）、`cluster_log.go`（每种日志一个文案函数，`TestClusterLogLinesDocumented` 把每个文案函数的输出与认领时写的 C1 日志对照 logging.md 的模板；C3 起另断言那一节的模板行数等于对照的模板数，多出或过时的行也会让它失败）；`internal/api/cluster_admin.go`（`clusterControl`）、`cluster_public.go`（`clusterNodeGate`）、`cluster_internal.go`（`ClusterInternalHandler`）。两个运行状态的类型不叫 `clusterController`、`clusterNode`：那是模式常量。
 - **模式判定**（`resolveClusterMode`，`runCommand` 在 `parseFlags` 之后经 `prepareClusterStartup` 判定一次，再 `newRuntimeManagerWith`，写完无效配置项之后 `startCluster`）：
 
   | `node.json` | `CLUSTER_MODE` | 结果 |
@@ -1009,8 +1009,8 @@ C2 接上多服务器的模式、身份与认领闸门：配置项 `CLUSTER_MODE
   1. 运行中重新认领不停止不再分配给本机的账户（D5，用户 12-11 选“只报告”）：它们一直运行到节点重启或 C4 的主控迁出；网络分区加上 C5 的强制迁移时会两边都跑，直到有失联恢复的处理。
   2. 在主控上删除账户会删掉它的记录、丢掉 epoch 历史，之后再加入从 epoch 1 起。C4 第一次迁移之前要定墓碑。
   3. 目录被手动删掉的本机记录留着，`local_accounts` 可能大于载入的账户数。
-  4. `NodeStatus` 不报 `excluded_new`、`auto_moves`（状态查询不取走），C3 加上带确认收到的机制。
-  5. 认领是同步的：第一次认领的回答要等装配做完（大节点几秒，要下载 Camoufox 时几分钟），`AUTO_START=true` 时还要等生成服务启动完（`switchGeneration` 在 `startMu` 内同步调用 `StartService`：准备模型目录，没有目录缓存时等第一个账户读取目录，要联系上游）。C3 的客户端的超时要盖住这两段并重试；客户端离开节点也会做完。
+  4. C2 的 `NodeStatus` 不报 `excluded_new`、`auto_moves`（状态查询不取走）；C3 已加上带确认收到的机制。
+  5. 认领是同步的：第一次认领的回答要等装配做完（大节点几秒，要下载 Camoufox 时几分钟），`AUTO_START=true` 时还要等生成服务启动完（`switchGeneration` 在 `startMu` 内同步调用 `StartService`：准备模型目录，没有目录缓存时等第一个账户读取目录，要联系上游）。主控一侧的客户端（C4；C3 的主控不认领）的超时要盖住这两段并重试；客户端离开节点也会做完。
   6. 惰性实例可能在 `empty-auth/` 里留下点开头的文件（停用记录、登记表）：无害，账户目录会被启动时的清扫移走。
   7. `runCommand`/`runServer` 的集群接线由只在 Linux 上跑的子进程测试（单机 `TestOffModeChildProcess`，节点的 `start.sh` 与两进程测试）、纯函数测试与经 `serverHandler` 的金样覆盖；Windows 与 macOS 只编译（集群模式在那里拒绝启动）。
   8. 以后“脱离集群”（C5）之后永久惰性的节点留着 `auth-files.json.cluster-hold`，单机不改回它，第一次以单机启动不对照一次重新上传。
@@ -1021,7 +1021,74 @@ C2 接上多服务器的模式、身份与认领闸门：配置项 `CLUSTER_MODE
   13. 节点上的模型目录缓存回收：索引由比认证记录标记更旧的版本写下时（这种降级之后的第一次启动），惰性实例的缓存是脏的，它的 flush 按空账户池回收 7 天以上的目录条目（catalog_cache.go 的回收），这些账户下次服务时重新拉一次模型列表。
   14. 节点上受主控管理的键（监听地址、公开 API 密钥、账户目录）按 `.env` 里的值比较，不按 `--auth` 命令行覆盖（装机从不传 `--auth`）。
   15. 规格的第 14 条（迁出排空期间持有 `startMu`、启动回 409 `cluster_migrating`）随提交 7 推迟到 C4，C2 没有 `cluster_migrating`。
-- **留到以后**：C3：SSH 通道、装机与 `node.json` 的写入、状态轮询、主机指标、设置同步（含 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE`）、`browser_nice` 的应用、服务器页签（含“主控曾被手改为 off”与节点监听不在回环地址的页面提示）、`NodeStatus` 的 `accounts`/`workers` 等字段与 `excluded_new`/`auto_moves` 的确认。C4：迁出、取包、迁入接口（规格的提交 7）、`accounts/staged/*`、`accounts/auth-update`、`owner`、转发与快速失败、`X-Cluster-Retryable` 的其他取值、分配（算 `Group`/`Direct`）、主控在第一个节点分到端口时 `setClusterPorts`、主控的迁移日志与 `.incoming` 恢复、运行中迁出 `unowned` 的账户、墓碑、`X-Cluster-Token` 进排查记录请求头的黑名单、节点上的删除改为转发（解除 D9 的拒绝）、热开启与进行中的装配串行或换上时暂存（`refreshGateLocked` 的限制）、有账户没端口的固定节点不要认领。C5：脱离集群时改回或删掉 `auth-files.json.cluster-hold`。逐条见交接文档第 4 节第 6 条。
+- **留到以后**：原来列给 C3 的都已做完，见下一节（“主控曾被手改为 off”仍只写日志）。C4：迁出、取包、迁入接口（规格的提交 7）、`accounts/staged/*`、`accounts/auth-update`、`owner`、转发与快速失败、`X-Cluster-Retryable` 的其他取值、分配（算 `Group`/`Direct`）、主控在第一个节点分到端口时 `setClusterPorts`、主控的迁移日志与 `.incoming` 恢复、运行中迁出 `unowned` 的账户、墓碑、`X-Cluster-Token` 进排查记录请求头的黑名单、节点上的删除改为转发（解除 D9 的拒绝）、热开启与进行中的装配串行或换上时暂存（`refreshGateLocked` 的限制）、有账户没端口的固定节点不要认领。C5：脱离集群时改回或删掉 `auth-files.json.cluster-hold`。逐条见交接文档第 4 节第 6 条。
+
+### 多服务器 SSH 通道、装机与节点查看（C3）
+
+C3 接上主控的调用方：主控以 SSH 把一台新的 Ubuntu 22.04 服务器装成节点、每 5 秒查询它的状态、把设置与各号池上限同步过去、按白名单查看节点自己的管理接口，管理页多一个“服务器”页签。C3 的节点保持惰性、0 个账户，主控不认领它（D1，见下面的“与计划、设计不同的地方”）；分配、转发与迁移在 C4。接口见 [protocol.md](protocol.md#多服务器管理接口与节点内部接口)，日志见 [logging.md](logging.md#多服务器)，用法见 README“多服务器（预览）”。
+
+- **代码位置**：
+  - `internal/cluster`（两边共用的格式与纯函数）：`nodes.go`（节点记录 `NodeRecord`、节点秘密 `NodeSecrets`、各项输入的校验）、`secret.go`（只在内存里的密码 `SecretBytes`）、`redact.go`（打码器 `Redactor` 与按整行打码的 `LineWriter`）、`capacity.go`（容量公式与上限的缩放）、`status.go`（派生状态、重启的判断、节点字符串的校验）、`hoststat*.go` 与 `procscan*.go`（读 `/proc`）、`proto.go`（状态追加的字段、`node-settings`）。
+  - `internal/cluster/fleet`（主控一侧，节点的代码从不导入）：`keys.go`（主控密钥与 `authorized_keys` 里受限的那一行）、`hostkey.go`（指纹探测与严格的 `known_hosts`）、`sshconn.go`（控制连接与 API 连接池、保活、重连）、`ctl.go`（分发器命令与输出的解析）、`setup.go`、`preflight.go`、`rootsession.go`（root 装机脚本、预检、密码登录与 sudo）、`program.go`、`glibc.go`（程序包）、`provision.go`（步骤的执行与 `provision.json`）、`audit.go`；脚本在 `ctlscript/`（分发器 `cluster-ctl.sh`、`root-setup.sh.tmpl`、`preflight.sh`、`parity.sh`），都嵌入程序。`fleet/sshtest` 是进程内的 SSH 服务器，只给测试。
+  - `internal/app`：`cluster_fleet.go`（节点管理 `clusterFleet`：启停、协程、本机一行的采样）、`cluster_poll.go`（每台一个轮询协程）、`cluster_provision.go`（装机的 16 步）、`cluster_nodes_api.go`（服务器页的接口、查看节点的目标与审计）、`cluster_sync.go`（设置同步与 nice）、`cluster_capacity.go`；节点一侧为 `cluster_node_settings.go`（状态追加的字段、`node-settings`）与 `cluster_renice_linux.go`。
+  - `internal/api`：`cluster_nodes.go`（节点接口与 DTO、带密码的正文）、`cluster_nodeview.go`（查看节点）。`web/src`：`cluster.ts`、`clusterView.ts`、`clusterStore.ts`、`nodeGuard.ts`、`nodeSettings.ts`、`adminWire.ts`、`i18n-cluster.ts` 与 `components/` 下的 `ServersPanel.vue` 等。
+- **包的依赖**（D2）：`internal/cluster` 只用标准库；`fleet` 只依赖 `internal/cluster`、`golang.org/x/crypto/ssh` 与标准库，不依赖 `app`、`api`、`config`、`aistudio`（由应用把配置换算成它的参数），也不写服务日志。
+- **启停与锁序**：节点管理由主控的运行状态（`clusterControllerRuntime`）持有：`startup` 先起登记协程再起节点管理，`stop` 先停节点管理（取消协程、关闭到节点的连接、等它们退出）再停登记协程，所以关闭主控模式记下 `disabled_at` 之后不会再有节点记录写进 `state.json`。添加、重试、重启、删除这些接口在整个处理期间预约节点管理的生命周期（`begin`），停止时等它们返回。锁：
+  - C2 的 `clusterSwitchMu → envSaveMu → mu` 不变；手动同步重新读 `.env` 时在 `clusterSwitchMu` 内读与换（`reloadSettings`），在 `begin` 之前放开：关闭主控模式在这把锁里等节点管理的协程退出。
+  - `stateWriteMu → controller.mu`：`state.json` 的写入（节点记录的增删改与 `markDisabled`）逐次进行，内存在 `mu` 内改、文件在 `mu` 之外写。
+  - `fleetNode.op`（只用 `TryLock`，锁着时 409 `cluster_node_busy`）让一台节点上的装机、重试、重启、删除与重新读管理令牌互斥；持有它时可以取 `stateWriteMu`。拿与放 `op` 在重新读管理令牌时另在 `refreshMu` 内，和“谁在读”的记号一起变。
+  - `fleetNode.syncMu`：同一台节点同时只有一次设置同步，持有期间有网络 I/O（至多 30 秒）。与 `op` 两个方向都有：装机的 `connect` 一步持有 `op` 时等它（`op → syncMu`），同步里重新读管理令牌时反过来拿 `op`（`syncMu → op`）；后者只用 `TryLock` 才不会死锁，不能改成等着拿。
+  - `addMu → stateWriteMu`：同一个地址只登记一次。`clusterFleet.mu`（节点表）是叶子锁，不跨 I/O。
+  - `fleetNode.live.mu`（状态查询的结果）持有时不做网络与文件 I/O，但不是叶子锁：轮询协程定派生状态（`evaluate`）时持有它写运行日志、发 `cluster` 事件，两者都要拿管理日志的锁（`live.mu → requestRegistry.mu`；退出阶段日志还直接写控制台）。所以持有 `requestRegistry.mu` 时不能取它。
+- **密码的一生**：添加与重试的正文由 `readClusterSecretBody` 读进一次分配好的缓冲，解析后立即清零；密码进 `SecretBytes`（`fmt`、JSON、`slog` 都只印 `[redacted]`），由装机的协程独占，`verify-key` 成功之后、任何失败或取消时清零，不需要密码的重试在回答之前清零。sudo 用户的密码先交给 `sudo -S`，后面另有一行随机串，bash 读到随机串才执行脚本，密码行从不会被当成命令。只能尽力：SSH 库与 HTTP 服务器自己的缓冲清不掉。
+- **打码**：步骤的输出与错误、写进日志的节点文字，先拼成整行，再逐字替换已知的秘密（密码、节点的三个秘密、主控配置里代理的账号密码，各种转义与 base64 的写法都算）、按模式打掉代理认证与 `admin_token=`、单独的 64 位十六进制，最后才截到 1000 个字符。要解析的内容（状态、`check-deps`）解析之后再打码。
+- **装机**：`provisionRun` 依次跑 16 步（`fleet.Steps`），每次状态变化都原子写 `nodes/<节点 ID>/provision.json` 再发 `cluster` 事件。前 5 步要 root 密码、都可以重跑：失败在这几步时重试从 `login` 重来，之后的步骤从失败的那一步续跑。主控退出或关闭主控模式时停在半路的步骤，下次启动记为 `interrupted`。`start` 至多等 35 分钟（第一次启动要下载 Camoufox，下载自己的期限是 30 分钟），连续 3 次查不到进程就提前失败。主机密钥变了、主控密钥被拒绝时从 `login` 重新授权，只重跑 root 的 4 步与 `connect`。
+  - root 只写 root 所有的位置，安装目录里面的一律以节点用户写：节点用户放的符号链接不会让 root 写到别处（D49、D50）。
+  - 程序包（D24）只含正在运行的程序、`start.sh`、`tools/` 与 `.env.example`，同样的内容逐字节相同，缓存在 `bundles/`、只留最近用过的 3 个；`install-bundle` 的上传速度写在这一步的说明里。主控的程序需要的 glibc 比节点的新时预检失败，说明里写出用 `CGO_ENABLED=0` 编一份 `aistudio2api-node` 放在程序目录：它静态、与正在运行的程序同一提交且没有未提交的改动时就用它装。
+- **状态查询**：每台节点一个轮询协程，每 5 秒经连接池查询一次。连续 3 次失败（保活或查询）或控制连接断开为疑似失联，90 秒没有成功的查询为失联，之后连续 2 次成功才恢复；重启操作在跑时（至多 10 分钟）不计失败。节点进程重启按启动时刻（`time − boot_ms`）前移超过 2 秒判断。连接失败按 1、2、4 … 30 秒退避重试，主机密钥变了与主控密钥被拒绝时不再重试，等重新授权。时钟偏差超过 2 秒告警（回到 1.5 秒以内才算恢复），超过 30 秒另标不分配。节点报来的字符串先校验再用（D53），回答各有上限：状态 1 MiB，设置 4 MiB，要解析的分发器输出 64 KiB。
+- **SSH 连接**：控制连接一条（执行分发器命令），API 连接池 2～8 条（每条 400 个通道满了才另开）。每条连接每 10 秒保活一次，上一次还没有回应时不再发、只计一次失败；保活失败之后 60 秒没有字节才关闭重连：控制连接两个方向都算，长时间的上传不会因此断开；连接池只算节点发来的，因为主控的状态查询总在往里写，两个方向都算的话网络断了也关不掉。
+- **设置同步**（`cluster_sync.go`）：在 JSON 层把主控的 `/api/config` 覆盖到节点的上（节点专属的键、只读字段除外，各号池上限换成按节点容量缩放的），有改了的键才 `PUT`；节点的回答里没有的键不发、不算改了。触发：主控保存之后 2 秒（再保存时从最后一次重新算）、改容量覆盖值（那一台，立即）、装机的 `connect` 一步、节点进程重启与重新连上（每台每 30 秒至多一次）、手动。浏览器的 nice 另经 `node-settings`：每次状态的回显没有或不同时发一次。以后新加的设置要放进哪一类，见本节末的检查表。
+- **调整浏览器优先级**（D11）：节点每 30 秒（收到新值时立即）扫一遍自己的子孙进程里 `argv[0]` 在 `runtime/camoufox/` 下的，逐个线程调：Linux 的 nice 按线程算，内容进程（`Web Content` 等）是 `camoufox-bin` 的子进程，不是节点程序的直接子进程。只调高、不调低。浏览器与节点程序在同一个 autogroup 里，所以 nice 让浏览器排在节点程序后面；sshd 等别的会话是另外的 autogroup，它们之间的份额不受影响。
+- **查看节点**（`cluster_nodeview.go`）：白名单 `nodeViewRoutes` 要列出管理接口的每一条路由（`TestNodeViewMatrixCoversAllRoutes`）。节点的回答只当数据送给浏览器，节点的管理令牌只发给核对过节点 ID 的回答者；页面靠回答的 `Content-Security-Policy` 认出它确实来自节点（`web/src/nodeGuard.ts`），因为集群模式关闭的服务端不看 `X-Cluster-Node`（单机逐字节不变），主控模式在别处关闭之后，页面发给节点的操作会落在这台自己身上。
+- **审计**（`runtime/cluster/audit.jsonl`，超过 5 MiB 改名为 `audit.jsonl.1`）：一行一个 JSON，字段为 `at`、`from`、`via`、`action`、`node`、`result`（`ok` 或 `error`）、`code`，查看节点另有 `route` 与 `status`，重新确认指纹另有新旧两个指纹；不带正文、密码与令牌。动作：`node.add`、`node.fingerprint-unverified`、`node.from-unrestricted`、`node.provision`（装机结束）、`node.retry`、`node.reauthorize`、`node.repin`、`node.restart`、`node.capacity`、`node.reveal-admin`、`node.delete`、`settings.update`、`settings.sync` 与 `nodeview.<方法>`。写不进去时操作照常进行。
+- **节点的登录**（D60）：节点的登录地址那一行不带令牌，登录 Cookie 名为 `aistudio2api_admin_<节点 ID>`；直连管理地址用 `<节点 ID>.localhost`。Cookie 不按端口区分，不这样做时在同一个主机名上打开节点，会把主控的令牌发给节点、并覆盖主控的登录。
+- **集群模式关闭时逐字节不变**：没有主控的运行状态就没有节点管理，一个协程也不起、不建 `runtime/cluster`；新接口不注册，`X-Cluster-Node` 不起作用；四个容量键没有设置时不写进 `.env`；节点的登录提示与 Cookie 名只在节点上。C2 的四层验证照旧（基准换成合并时的 main），第 4 层的禁改路径去掉 `web/`，加上 `SettingsPanel.vue`、`start.sh`、`tools/`、`internal/app/admin.go` 与 `lifecycle.go`；另有 `TestClusterOffC3Surfaces`（每个新接口与请求头的回答都与没有它们时相同）、`TestRunCommandOffNoClusterSideEffects`（节点管理启动计数为 0）、`TestOffModeChildProcess`（真实子进程的登录地址那一行、没有 `runtime/cluster`）与 `web/src/app.test.ts`。管理页打开时多一个 `GET /api/cluster/summary`（404）。
+- **测试**：
+  - SSH、root 会话与装机脚本对着 `fleet/sshtest`：它不监听真实网卡，气泡里经 `sshtest.Pipe` 连（不用 `net.Pipe`：SSH 两端都先写版本行，没有缓冲会互相等）。它有几样不像真的 sshd 与 sudo：不实现 `permitopen`、`from=` 等密钥选项（只放行一个转发地址），假 sudo 只有三种 sudoers 写法与 `env_reset`；真的那一面由 `TestRealSSHDIntegration` 测（本机有 `/usr/sbin/sshd` 时，密钥行、强制命令与转发限制）。以 root 跑测试时，装机与预检脚本一律经 `setpriv` 降为 65534 执行。
+  - 装机流程的测试（`cluster_provision_linux_test.go`）下发 `/bin/sleep` 的副本、节点是假的 HTTP 服务；`TestClusterProvisionTwoProcess`（`cluster_provision_e2e_linux_test.go`）装的是测试二进制本身：主控停在第 6 步之后重试，后 11 步、设置同步、查看节点、重启与删除都由生产代码对着真的节点进程跑完，并在两边的工作目录、HOME 与临时目录里的全部文件、主控写到控制台的、日志、事件与接口回答（含响应头）里找节点的三个秘密（只露出一段也算），只许在各自该在的文件里。节点由 `start.sh` 的桩拉起、自成一个会话，测试失败时按进程组强杀，测试进程自己被强杀时节点从一条管道读到文件末尾、自行退出。
+  - 改动这些文件后至少跑下面几条（测试名从文件里取，以后加的测试不会漏）；改了页面时在 `web/` 里跑 `npm run lint`、`npm test`、`npm run build`。
+
+    ```bash
+    names() { grep -hoE '^func Test[A-Za-z0-9_]+' "$@" | cut -c6- | paste -sd'|' -; }
+    go test -race ./internal/cluster/...
+    go test -race -run "^($(names internal/api/cluster_*_test.go internal/api/admin_cookie_test.go))\$" ./internal/api
+    go test -race -timeout 20m -run "^($(names internal/app/*cluster*_test.go))\$" ./internal/app
+    ```
+
+  - 用时（4 核的开发机，`-race`，机器上同时有别的测试在跑）：`internal/app` 整包 544.8 秒（C2 期间 340～370 秒，所以整包要带 `-timeout 20m`），上面最后一条约 100 秒，`internal/cluster/fleet` 26.6 秒。`TestClusterProvisionTwoProcess` 单独跑 14～19 秒，钉在一个占满的核上 23～26 秒；它装的程序包是测试二进制本身，127.3 MiB 不压缩，一次要在临时目录里写几百 MB，`-short` 时跳过。测试进程被强杀时节点自己退出，临时目录留着、要手动删。
+- **已知限制**：
+  1. 主控不认领节点（D1）：节点上没有账户与浏览器，同步过去的各号池上限与 nice 要到 C4 才真正起作用；earlyoom 配置里的进程名只在有浏览器的机器上核对得了。
+  2. 主控密钥等于在每台节点上以 `aistudio` 执行任意代码（能装任何程序、读到账户 Cookie 与代理凭据），但不是 root；没有轮换密钥的办法（C5）。`from=` 限制能用它的来源，从主控自己的地址用一份偷来的副本仍然有效。
+  3. 页面是不是明文打开按浏览器的 `Origin` 判断；经宝塔的 nginx 时审计的来源总是 127.0.0.1，`via` 是客户端自己带的头，不可信。
+  4. 只支持 Ubuntu 22.04、与主控相同的架构；安装目录只能在 `/opt`、`/srv`、`/data`、`/www/wwwroot` 下面，上级目录都要属于 root。
+  5. 删除节点不动 root 装的东西，也留下安装目录里的程序文件与 `.ssh/`；没有装上主控密钥的节点只在本机删除，root 脚本已经做的留在节点上。
+  6. 带宽只从程序包的上传量出来，往返时间取自 SSH 保活与状态查询。环境比对只看系统层面（字体、Camoufox 文件、图形库），浏览器层面的指纹要自己核对。
+  7. 状态里的账户数是号池成员数，不是 Free、Pro、Ultra 的权益档位。
+  8. 没有确认收到的端口变化与已应用的 nice 只在节点的内存里：节点重启后前者丢掉（C3 的节点没有端口），后者由下一次状态查询补发。
+  9. 每台节点每 5 秒算一次管理端的状态（`AdminStatus`，含试用档的 `PlanClassCounts`），主控的“本机”一行同样每 5 秒一次。0 个账户时可以忽略，C4 分到账户之后要重新测。
+  10. 查看节点：不转发 `/media/` 链接，API 试用不显示，设置只读，添加、导入、删除账户要等 C4。
+  11. 经分发器重启时控制连接上的会话最长占约 7 分钟（`start.sh` 等停止与启动）；会话断了 `start.sh` 照样跑完，操作记为失败。
+  12. 重启节点进程的那几秒里恰好到点的设置同步会失败一次、写一行“设置同步失败”；节点起来之后按“节点进程重启”再同步（距上一次自动同步不到 30 秒时等到 30 秒）。
+  13. 有节点时也可以关闭主控模式：节点照常惰性运行、没有人管，重新开启主控模式之后接着管。
+  14. “本机”一行的容量只作参考，C3 不改主控自己的上限，也不调主控上浏览器的优先级。
+  15. Camoufox 由节点自己从 GitHub 下载，节点连不上时装机停在 `start`。
+  16. 主控的公网 IP 变了之后，每台节点都显示“主控密钥被拒绝”，要逐台用 root 密码重新授权（添加时勾“主控的公网 IP 会变”可以避免，代价是没有 `from=`）。主机密钥变了时只能用服务商控制台里看到的新指纹重新确认，没有“照样接受”的办法。
+  17. 直连管理地址 `n-….localhost` 要浏览器把 `*.localhost` 解析到本机（Chrome、Edge、Firefox 都会，Safari 要另加 hosts 行）。
+  18. 主控核对节点身份只靠节点 ID，见下一节。
+  19. 跨进程的测试只在 Linux 上跑；2000 个通道的连接池压测与 sshd 的文件描述符上限留到 C4。
+  20. 节点上分发器的日志 `run/ctl-<命令>.log`（0600）是 `start.sh` 的原始输出、不打码，打码的是回给主控的那一份。节点进程已经在运行时再执行 `start`，`start.sh` 印出的登录地址带着节点的管理令牌，会留在这个文件里；C4 要处理（交接文档第 4 节第 6 条）。
+- **与计划、设计不同的地方**（编号为 C3 规格的决定；[cluster-plan.md](cluster-plan.md) 开头有对照）：D1 不认领；D2 SSH 的代码放在 `fleet` 子包；D9、D10 容量走设置同步、nice 走 `node-settings`（计划附录 A 是一起下发）；D11 逐线程调子孙进程；D12 协议仍为 1.0，字段只加不改；D14 端口变化带序号确认；D16、D61 状态的阈值与“重启中”；D18 `read-admin-token` 排在 `start` 之后；D21 按 `Origin` 判断明文；D22、D60 直连地址与 Cookie 各用节点自己的名字；D23 glibc 不够时手动编静态程序；D26 查不到账户数不当作 0；D29、D30 查看节点只留白名单里的头；D31～D33 设置在服务器页改，`SettingsPanel.vue` 不动，容量只有一个覆盖值；D37、D38 earlyoom 与 sshd 配置的核对；D49～D63 复查时加的安全规则（root 不碰安装目录、`from=`、sudo 不让密码进 bash、重新确认指纹要控制台里的指纹）。
+- **加新东西时**：新的 `/api/` 路由要写进 `nodeViewRoutes`；新的设置默认会同步到节点，属于节点自己的加进 `syncNodeOnlyKeys`，只读的加进 `syncReadOnlyKeys`，取默认值时接口不返回的照 `normalizeTrialPlan` 补上，标签加进 `web/src/nodeSettings.ts`；新的多服务器日志在 `cluster_log.go` 加文案函数，并在 logging.md 的“多服务器”一节与 `TestClusterLogLinesDocumented` 各加一行。
 
 ### 多服务器：主控核对节点的身份（C3）
 

@@ -234,10 +234,15 @@ func (a *rootAuth) keyboard(_, _ string, questions []string, echos []bool) ([]st
 	return answers, err
 }
 
+// keyboardNotAsked 为 x/crypto 在服务器一个问题都没问就拒绝键盘交互时的错误文本（等提问 60、收到认证失败 51；错误类型没有导出，只能看
+// 文本）：sshd 开着 KbdInteractiveAuthentication、没有 PAM（UsePAM no）等能提问的后端时就是这样。键盘交互排在最后，握手报的就是它而
+// 不是 unable to authenticate
+const keyboardNotAsked = "ssh: unexpected message type 51 (expected 60)"
+
 // classify 把握手的错误归类：主机密钥的哨兵错误照传；主机密钥通过之后认证没有通过（x/crypto 报 unable to authenticate、键盘
-// 交互被拒答，或者密码发出之后服务器主动断开：认证失败次数到了 MaxAuthTries）时，密码被部分接受（服务器还要验证码、公钥等）为
-// “服务器不接受密码登录”，否则密码发出过（密码认证试过，或键盘交互答过且没有拒绝过问题）为“认证失败”，再否则为“服务器不接受
-// 密码登录”；其余（主机密钥之前的错误、连接被重置或断开等网络问题）去掉地址照原样返回（类别为空）
+// 交互被拒答、服务器没有提问就拒绝键盘交互，或者密码发出之后服务器主动断开：认证失败次数到了 MaxAuthTries）时，密码被部分接受
+// （服务器还要验证码、公钥等）为“服务器不接受密码登录”，否则密码发出过（密码认证试过，或键盘交互答过且没有拒绝过问题）为
+// “认证失败”，再否则为“服务器不接受密码登录”；其余（主机密钥之前的错误、连接被重置或断开等网络问题）去掉地址照原样返回（类别为空）
 func (a *rootAuth) classify(err error, hostKeyAccepted bool, addr string) error {
 	switch {
 	case errors.Is(err, ErrHostKeyChanged):
@@ -248,7 +253,8 @@ func (a *rootAuth) classify(err error, hostKeyAccepted bool, addr string) error 
 		return withoutAddr(fmt.Errorf("登录节点: %w", err), addr)
 	}
 	text := err.Error()
-	refused := errors.Is(err, errKeyboardRefused) || strings.Contains(text, "unable to authenticate")
+	refused := errors.Is(err, errKeyboardRefused) || strings.Contains(text, "unable to authenticate") ||
+		strings.Contains(text, keyboardNotAsked)
 	// 服务器发来的断开消息（x/crypto 的 disconnectMsg 没有导出，只能看文本）；连接被重置、读到 EOF 不算
 	disconnected := strings.Contains(text, "ssh: disconnect, reason ")
 	a.mu.Lock()

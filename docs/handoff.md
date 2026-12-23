@@ -13,7 +13,8 @@
 - **跨太平洋零点的测试（`cd98f1a`，只改测试）、原项目 v0.3.18/v0.3.19 评估的 T1（`5b561f1`）与测试修复 `a3adaae` 12-10 已快进进 main（`a3adaae`，CI 绿，run 48605131087）。**
 - **同一评估的 T3（`46bdb69`，Camoufox 少开辅助进程，用户选的方案 B）与测试修复 `06d14e1` 12-10 已快进进 main（`06d14e1`，CI 绿，run 48614793429）。**
 - **同一评估的批 5（`9a79fe2` 1a 本地分词缓存、`2417f3c` Set-Cookie 合并 ②③④ 与 go 模式的写回、`467c349` Schema 本地 `$ref` 内联与七个字段、`8e26d1e` 系统提示数组换行拼接、`d3c8356` 转录 404）与对应的本文档更新 12-11 已快进进 main（`6893ec9`，CI 绿，run 48692612893）。** 要点、留待以后的事与 L6 见第 5 节第 6 项。
-- **开发分支 `claude/affectionate-hawking-7bf2l3` = main（`6893ec9`）+ 多服务器 C2（`256f310` `CLUSTER_MODE` 配置键、`a89664b` 身份与协议类型、`6b83e86` 模式接线、`5342a2f` 主控启动、`2771dc7` 单机与主控之间的热切换与设置接口、`bebfae2` 节点惰性启动、`2728936` 认领，加一个文档提交（含本文档更新）；规格的提交 7 推迟到 C4）。** 新配置项 `CLUSTER_MODE` 已同步 README.md、README_en.md 与 `.env.example`，管理页没有它的控件、不改前端（用户 12-11 的 Q3）；集群模式关闭（没有设置这一项）时与 `6893ec9` 逐字节相同：`/api/status` 与 AdminStatus 不变，第 3.4 节的金样测试（另加 `TestProxyPoolFixedDormantNoEffect`）通过，`internal/app/testdata` 不变；不碰 waa、chromeauth、proxydial*、proxyrelay、camoufoxnative、setup、`internal/aistudio` 与 `web/`。第 3.2～3.4 节的全部门禁与金样通过后按 3.6 快进进 main，看 CI。要点见第 5 节第 7 项，留给 C3～C5 的事见第 4 节第 6 条。
+- **（12-11 的状态，这些提交之后已随 `85bbd87` 进 main）开发分支 `claude/affectionate-hawking-7bf2l3` = main（`6893ec9`）+ 多服务器 C2（`256f310` `CLUSTER_MODE` 配置键、`a89664b` 身份与协议类型、`6b83e86` 模式接线、`5342a2f` 主控启动、`2771dc7` 单机与主控之间的热切换与设置接口、`bebfae2` 节点惰性启动、`2728936` 认领，加一个文档提交（含本文档更新）；规格的提交 7 推迟到 C4）。** 新配置项 `CLUSTER_MODE` 已同步 README.md、README_en.md 与 `.env.example`，管理页没有它的控件、不改前端（用户 12-11 的 Q3）；集群模式关闭（没有设置这一项）时与 `6893ec9` 逐字节相同：`/api/status` 与 AdminStatus 不变，第 3.4 节的金样测试（另加 `TestProxyPoolFixedDormantNoEffect`）通过，`internal/app/testdata` 不变；不碰 waa、chromeauth、proxydial*、proxyrelay、camoufoxnative、setup、`internal/aistudio` 与 `web/`。第 3.2～3.4 节的全部门禁与金样通过后按 3.6 快进进 main，看 CI。要点见第 5 节第 7 项，留给 C3～C5 的事见第 4 节第 6 条。
+- **多服务器 C3（12-24 更新）**：C2 已随 `85bbd87` 进 main。C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签）的 10 个提交在开发分支 `claude/affectionate-hawking-7bf2l3` 上做完，期间四次把 main 合并进来（`2d3672a`、`715e230`、`8a30cba`、`458be89`，最后一次到 main `d48ac36`），见第 1.3 节；main 之后又前进了（图片模型第二组等），并进 main 之前还要再合并一次、跑第 3 节的全部门禁。四个新配置键（`CLUSTER_BROWSERS_PER_CORE` 等）在服务器页改，已同步 README.md、README_en.md 与 `.env.example`；集群模式关闭时与 `d48ac36` 逐字节相同。**还没有在真机上装过节点**：真机验收见第 6 节。
 - CI（`.github/workflows/build.yml`）只在推送 main、打 `v*` 标签、PR 和手动触发时运行，**推送开发分支不会跑 CI**。
 - 用户 12-08 决定：服务器等这一轮工作全部做完后统一更新（更新命令与批 4 之后第一次更新的说明见第 7 节）。
 - 运维脚本 `tools/split-migrate.sh` 只在分支 `claude/split-migrate`（`17fdc70`），不进 main，见第 9 节。
@@ -48,7 +49,7 @@
 
 ### 1.2 开发分支上 main 之后的提交
 
-开发分支 = main（`6893ec9`）+ 多服务器 C2（见第 0 节）：
+多服务器 C2（见第 0 节），从 main `6893ec9` 起，已随 `85bbd87` 进 main；之后的见第 1.3 节：
 
 | 提交 | 内容 |
 |---|---|
@@ -59,9 +60,25 @@
 | `2771dc7` | 提交 4b：单机与主控之间的热切换与多服务器设置接口 |
 | `bebfae2` | 提交 5：节点惰性启动（启动闸门、公开 API 的 503、`start.sh` 认得惰性节点） |
 | `2728936` | 提交 6：节点内部接口（状态与认领）与认领 |
-| 文档提交 | 提交 8：protocol.md、development.md、cluster.md、cluster-plan.md 与本文档（规格的提交 7 推迟到 C4） |
+| `85bbd87` | 提交 8：protocol.md、development.md、cluster.md、cluster-plan.md 与本文档（规格的提交 7 推迟到 C4） |
 
 每个提交都经过复查与修复，细节以提交说明为准。原来列在这里的墙钟测试加固（`a9d8c75`～`8914f9d`、`cbd440e`～`278e5c1`）已在 main（`26f3b9b`），见第 0 节。
+
+### 1.3 多服务器 C3 的提交（开发分支）
+
+| 提交 | 内容 |
+|---|---|
+| `653d5d8` | 提交 1：容量与优先级的四个键，多服务器设置接口逐项修改 |
+| `687ee83` | 提交 2：两边共用的格式（节点记录、秘密类型、打码器、容量公式、派生状态、读 `/proc`） |
+| `df981fa` | 提交 3：节点侧（状态字段、端口变化的确认、`node-settings`、renice、不带令牌的登录提示） |
+| `3e5eb59`、`a7cecc5` | 提交 4：SSH 通道与测试用的 SSH 服务器；分发器 `cluster-ctl` |
+| `794a9c9`、`0643c38`、`d27f55a` | 提交 5：程序包与装机进度；root 装机脚本；预检与 root 会话 |
+| `51c6492`、`1529728`、`9919a5e` | 提交 6：节点管理与状态查询；添加与重试；列表、重启、删除、直连地址、容量 |
+| `47359b1` | 补测试断言，测试地址改用文档地址段 |
+| `5707bc6` | 提交 7：容量下发、设置同步、浏览器优先级 |
+| `b143648` | 提交 8：查看节点 |
+| `7686f0f` | 提交 9：服务器页签 |
+| 本文档所在的提交 | 提交 10：两进程的装机端到端测试、protocol.md、development.md、cluster.md、cluster-plan.md 与本文档；另修一处：sshd 开着键盘交互、没有 PAM 时，root 密码不对被报成网络错误 |
 
 ## 2. 各项任务状态
 
@@ -86,8 +103,9 @@
 | 评估的 T1（请求正文与生成配置末尾不发 null） | 完成，在 main（`5b561f1`，CI 绿）；规则见 docs/protocol.md 的 GenerateContent 一节 |
 | 评估的 T3（Camoufox 少开辅助进程） | 完成，在 main（`46bdb69`，CI 绿）：用户选方案 B，只加 6 项启动首选项（见 `docs/upstream-port.md` 3.7）；上线前后的检查见第 7 节 |
 | 评估的批 5（1a、2 ②③④、4、5、6） | 完成，在 main（`6893ec9`，CI 绿）：本地分词缓存、Set-Cookie 合并修正（含 go 模式写回认证文件时丢掉运行时改存后留下的不带点旧条目）、Schema 本地 `$ref` 内联与七个字段、OpenAI 系统提示数组换行拼接、转录清理 404 按已删除处理。没有新配置键；第 3.4 节的金样测试通过，`internal/app/testdata` 不变。要点、留待以后的事与 L6 见第 5 节第 6 项；规则见 docs/protocol.md，设计见 docs/development.md“本地分词缓存”与 Schema 一段 |
-| 多服务器 C2（模式、节点身份与认领闸门） | 完成（7 个代码提交与文档，规格的提交 7 推迟到 C4），在开发分支，全部门禁通过后并进 main。用户 12-11 对规格的 6 个问题回“按推荐”，见第 5 节第 7 项；设计、锁序与已知限制见 docs/development.md“多服务器模式与认领闸门（C2）”，与计划不同的地方见 `docs/cluster-plan.md` 开头的进度说明 |
-| 多服务器 C3～C5 | 没开始。计划见 `docs/cluster-plan.md` §7～§9；C3 必须做的事见第 4 节第 6 条 |
+| 多服务器 C2（模式、节点身份与认领闸门） | 完成（7 个代码提交与文档，规格的提交 7 推迟到 C4），在 main（`85bbd87`）。用户 12-11 对规格的 6 个问题回“按推荐”，见第 5 节第 7 项；设计、锁序与已知限制见 docs/development.md“多服务器模式与认领闸门（C2）”，与计划不同的地方见 `docs/cluster-plan.md` 开头的进度说明 |
+| 多服务器 C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签） | 代码与文档做完，在开发分支（第 1.3 节）；待合并新的 main、跑全部门禁、并进 main、真机验收（第 6 节）。设计、锁序与已知限制见 docs/development.md“多服务器 SSH 通道、装机与节点查看（C3）”，与计划不同的地方见 `docs/cluster-plan.md` 开头的进度说明 |
+| 多服务器 C4、C5 | 没开始。计划见 `docs/cluster-plan.md` §8、§9；要做的事见第 4 节第 6 条 |
 | 多服务器 1b、2、3 | 没开始 |
 
 ## 3. 还没跑的检查与命令
@@ -131,7 +149,7 @@ sudo unshare -n sh -c 'ip link set lo up; cd internal/app && /tmp/app.test -test
 ```
 
 - 只有回环网卡，任何外呼都会失败。更严格的做法是在命名空间里起一个假 DNS 与假 Google（自签 CA、经 `SSL_CERT_FILE` 信任，一律回 HTTP 401 与 `[16,"Request is missing required authentication credential…"]`），模拟 CI 能连外网的情形；`87b2321` 与 `6d7c082` 的门禁都按这个做过。
-- 对 `internal/aistudio`、`internal/api`、`internal/cluster` 同样各跑一次。
+- 对 `internal/aistudio`、`internal/api`、`internal/cluster`、`internal/cluster/fleet`（C3 起）同样各跑一次。
 
 ### 3.4 负载下复跑与金样（本批另跑的）
 
@@ -146,6 +164,8 @@ kill %1
 ```
 
 `ba4137d`、`ac66176` 原来列在这里的复查与门禁步骤 12-08 已做完，见本文件的 git 历史。
+
+C3 起另跑：`internal/cluster/fleet` 的 `TestSSHKeepaliveSuspect`、`TestSSHKeepaliveDuringUpload` 与 `internal/app` 的 `TestStatusPollerTransitions`、`TestProvisionHappyPath` 同样各 100 次；`TestClusterProvisionTwoProcess` 装的是一百多 MiB 的测试二进制，只跑 5 次（`-test.count=5`）。`TestRealSSHDIntegration` 要本机有 `/usr/sbin/sshd`（`apt-get install openssh-server`，服务不用开），没有时跳过。单机模式的检查把基准换成合并进来的 main，禁改路径去掉 `web/`，加上 `web/src/components/SettingsPanel.vue`、`start.sh`、`tools/`、`internal/app/admin.go`、`lifecycle.go`。
 
 ### 3.6 并进 main 的做法
 
@@ -173,13 +193,25 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 3. **集群关闭金样随基准变化**：`cluster_off_golden.json` 记录了 `GET/PUT /api/config` 正文、保存后 `.env` 的全部字节和 `AdminStatus`。以后 P2 加配置键、P3 加状态字段时金样会变，这不是集群代码的回归。必须在**不含集群代码**的基准副本里只放金样测试、用 `-update` 重新生成，再回到带集群代码的树上验证逐字节一致；不得在带集群代码的树上 `-update`。新增配置键要补进测试里的 `clusterOffConfigKeys`。详见 `docs/cluster-plan.md` §4.2。
 4. **类型重名**：过载刹车的 `probe_gate.go` 用了 `gateDecision`、`gateState` 等名字，C1 的入口守卫因此改名为 `entryDecision`、`entryAllow` 等。集群代码不要再用 `gate*` 前缀。
 5. **账户包带登录 Cookie 与账户自带代理**：这是迁移本身的目的，设计（`docs/cluster.md` §6.5）已写明按机密对待：文件 0600、目录 0700，只经 SSH 传输，日志、错误与界面不出现原文。如要包内也不出现原文，C3 有了节点令牌后可以加一层由它派生密钥的 AES-GCM（可选）。
-6. **C3 必须做的事**（多服务器 C2 留下的；C4、C5 的也列在这里）。原来这一条“C2 必须做的事”（C1 规格留下的）都已做完，见第 5 节第 7 项；其中“`newRuntimeManager` 只在集群模式关闭时记下 boot（惰性实例与主控的初始实例都不记）”按 C2 规格 D3 改了，用户 12-11 确认（Q5）：主控与单机一样记下 boot（AUTO_START 直接启动进程启动时装配的实例，只装配一遍），单机与主控之间每次热切换都在 `mu` 内清掉；节点照旧不记（惰性实例的 gate 也是 nil，判断用的是模式，不是 gate==nil）。其余照做：409 闸门在 `startServiceWith` 开头、置 `intent.running` 之前；`switchGeneration` 装好真实实例后直接启动，不经 `StartService`/`autoStartService`；读配置的覆盖改为 `effectiveOverrides()`，原有的读取实际是三处（`loadServiceConfig`、`applyLiveFields`、`decorateRuntimeConfig`），不是一处，热开启主控检查账户目录时另加了第四处（`applyClusterConfigLocked`，只在单机时，`clusterAuth` 为 nil）；`releaseStaledEgress` 已在 `reconcileAssignment` 里调用，认领时不再另调；auth-files.json 的暂存在惰性实例装配之前、放回在真实实例装配之前，惰性实例在真实实例装配之后才关闭。
-   - **C3 依赖的**：认领之前启动回 409 `cluster_unclaimed`；重启惰性节点就是重启进程；`node.json` 的格式与校验（`cluster.NodeIdentity`：节点 ID 为 `n-` 加 4～32 位小写十六进制，主控 ID 为 `c-` 加 16 位，令牌 64 位小写十六进制，文件 0600、目录 0700）；`state.json` 的 `nodes` 是 `map[string]json.RawMessage`（值的类型由 C3 定，C2 原样保留但会重新编码）；认领接受 `browser_nice`（只校验、不用）与 `settings_digest`（忽略）；`NodeStatus` 要加主机指标与带确认收到的 `excluded_new`、`auto_moves`；“主控被手改为 off”（C2 只写日志 L25）与节点监听不在回环地址（C2 只写日志 L10）的页面提示属于服务器页签。
-   - **C3 另外**：服务器表格要的 `accounts`、`workers` 计数（计划 §7.6 的列与 §7.5 “只限 0 账户”的删除）加进 `NodeStatus`（只加 JSON 字段）；分配摘要的约定：节点持有的账户为 epoch 表里 active、账户目录也在的，有 `missing`、`ahead` 时两边的摘要不同，主控重发认领；认领进行中再来的认领回 409 `node_busy`，要重试；公开 API 503 的头是 `X-Cluster-Retryable: unclaimed` 或 `inert`；认领是同步的（第一次认领的回答要等装配做完，大节点几秒，要下载 Camoufox 时几分钟；`AUTO_START=true` 时还要等生成服务启动完，没有模型目录缓存时等第一个账户从上游读取目录），客户端的超时要盖住这两段并重试；设置同步要决定是否同步 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE`（第 7 条）。
-   - **测试的缺口**：C2 规格要 `TestClusterLogLinesDocumented` 另外断言 logging.md“多服务器”一节的模板行数等于它对照的模板数，C2 没有加（这个测试只从每个文案函数与 C1 日志出发找文档里的模板，那一节多出或过时的行不会让它失败）；C2 的文档提交只改文档，用脚本核对过：49 行，每行都对得上一个对照的模板。以后加多服务器日志的提交（C3 起）把这条断言补上。
+6. **C4、C5 必须做的事**（多服务器 C2、C3 留下的；C3 的已做完，见下面两条末尾的说明）。原来这一条“C2 必须做的事”（C1 规格留下的）都已做完，见第 5 节第 7 项；其中“`newRuntimeManager` 只在集群模式关闭时记下 boot（惰性实例与主控的初始实例都不记）”按 C2 规格 D3 改了，用户 12-11 确认（Q5）：主控与单机一样记下 boot（AUTO_START 直接启动进程启动时装配的实例，只装配一遍），单机与主控之间每次热切换都在 `mu` 内清掉；节点照旧不记（惰性实例的 gate 也是 nil，判断用的是模式，不是 gate==nil）。其余照做：409 闸门在 `startServiceWith` 开头、置 `intent.running` 之前；`switchGeneration` 装好真实实例后直接启动，不经 `StartService`/`autoStartService`；读配置的覆盖改为 `effectiveOverrides()`，原有的读取实际是三处（`loadServiceConfig`、`applyLiveFields`、`decorateRuntimeConfig`），不是一处，热开启主控检查账户目录时另加了第四处（`applyClusterConfigLocked`，只在单机时，`clusterAuth` 为 nil）；`releaseStaledEgress` 已在 `reconcileAssignment` 里调用，认领时不再另调；auth-files.json 的暂存在惰性实例装配之前、放回在真实实例装配之前，惰性实例在真实实例装配之后才关闭。
+   - **C3 依赖的（已做完）**：认领之前启动回 409 `cluster_unclaimed`；重启惰性节点就是重启进程；`node.json` 的格式与校验（`cluster.NodeIdentity`：节点 ID 为 `n-` 加 4～32 位小写十六进制，主控 ID 为 `c-` 加 16 位，令牌 64 位小写十六进制，文件 0600、目录 0700）；`state.json` 的 `nodes` 是 `map[string]json.RawMessage`（值的类型由 C3 定，C2 原样保留但会重新编码）；认领接受 `browser_nice`（只校验、不用）与 `settings_digest`（忽略）；`NodeStatus` 要加主机指标与带确认收到的 `excluded_new`、`auto_moves`；“主控被手改为 off”（C2 只写日志 L25）与节点监听不在回环地址（C2 只写日志 L10）的页面提示属于服务器页签。C3 的做法：重启惰性节点即重启进程、以启动时刻前移判断做完（D61）；节点记录存在 `state.json` 的 `nodes` 里（D15），`node.json` 由装机的 `write-node-json` 写；机器指标与带序号确认的端口变化（D13、D14）；节点监听不在回环地址为告警 `listen_not_loopback`；“主控被手改为 off”仍只写日志（单机的页面不能多出提示）。
+   - **C3 另外（已做完的除认领以外）**：服务器表格要的 `accounts`、`workers` 计数（计划 §7.6 的列与 §7.5 “只限 0 账户”的删除）加进 `NodeStatus`（只加 JSON 字段）；分配摘要的约定：节点持有的账户为 epoch 表里 active、账户目录也在的，有 `missing`、`ahead` 时两边的摘要不同，主控重发认领；认领进行中再来的认领回 409 `node_busy`，要重试；公开 API 503 的头是 `X-Cluster-Retryable: unclaimed` 或 `inert`；认领是同步的（第一次认领的回答要等装配做完，大节点几秒，要下载 Camoufox 时几分钟；`AUTO_START=true` 时还要等生成服务启动完，没有模型目录缓存时等第一个账户从上游读取目录），客户端的超时要盖住这两段并重试；设置同步要决定是否同步 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE`（第 7 条）。C3 的做法：`accounts`、`workers` 已加（号池成员数，D13）；过载与额度试探的三个键整个集群一个值、照常同步；**C3 不认领节点（D1），所以认领的客户端、`node_busy` 重试、超时与按摘要重发认领都留给 C4**（见下）。
+   - **测试的缺口**：C2 规格要 `TestClusterLogLinesDocumented` 另外断言 logging.md“多服务器”一节的模板行数等于它对照的模板数，C2 没有加（这个测试只从每个文案函数与 C1 日志出发找文档里的模板，那一节多出或过时的行不会让它失败）；C2 的文档提交只改文档，用脚本核对过：49 行，每行都对得上一个对照的模板。以后加多服务器日志的提交（C3 起）把这条断言补上。C3 提交 3 已补上，之后每加一行日志都要同时改文档与测试的模板表。
    - **C4 依赖与要做的**：主控的入口守卫把属于节点的 ID 暂存；`Direct`、`Group` 为零，分配之前要算；`X-Cluster-Retryable` 只有 `unclaimed`、`inert`；暂存的提交与丢弃、认证更新、`owner`，以及 C2 推迟的迁出、取包、迁入接口（连同迁移的协议类型与迁移期间启动回 409 `cluster_migrating`）都还没有；第一个节点分到端口时主控要 `setClusterPorts`（C2 的主控 `pool.cluster` 为 nil）；主控的迁移日志与 `.incoming` 恢复；运行中迁出 `unowned` 的账户；墓碑（在主控上删除账户会丢掉 epoch 历史，之后再加入从 epoch 1 起）；`X-Cluster-Token` 进排查记录请求头的黑名单（`internal/api/trace.go`）；解除节点上的删除拒绝（计划 §8.1：先转发给所属节点，再删记录）；换上实例时才接上主控守卫的实例没有经过装配前的暂存（`refreshGateLocked` 的限制），有了属于节点的记录之后要让热开启与进行中的装配串行，或在换上时暂存；节点一个端口都没有时不逐个写固定条目的暂停行，分配时不要认领有账户却没有端口的固定节点。
-   - **C5**：不再分配的账户只在节点重启之后的认领才移进 stale（计划 §9.1 第 2 条与 §9.5 “节点复活后认领把这些账户移进 stale”因此成立：复活的节点会重启）；“脱离集群”之后节点留着 `auth-files.json.cluster-hold`，单机不改回它，C5 的脱离要改回或删掉。
-7. **C3/C4 的提醒**：设置同步要决定是否同步 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE`；C4 判断节点能否服务时，读节点上按（分区，模型）的过载刹车状态（`probe_gate` 的 `Snapshot`），P2 之后再读额度试探闸门。
+   - **C4 另外要做的（C3 留下的）**：
+     - 认领的客户端：从空的节点到第一次真正的分配；409 `node_busy` 重试；超时盖住装配、Camoufox 下载与 `AUTO_START` 的启动；`assign_digest` 与 `Tables.Digest` 不同时重发认领。认领里的 `browser_nice` 不用（两次认领之间仍走 `node-settings`）；`settings_digest` 要么用起来、要么去掉，留着的话要把试用档的两个键（`trial_plan_mode`、`trial_plan_recheck_days`：取默认值时接口不返回）算进去。
+     - 状态里的 `waiting_claim` 与 `running` 这时才会出现；处理并确认 `excluded_new`、`auto_moves`（C3 只在内存里记条数、照样确认）；“装完自动分配”生效；服务器页的端口一列现在固定为 0。
+     - 不给这些节点分配账户：主机密钥变了、主控密钥被拒绝、重启中、告警 `node_bad_status` 或 `clock_skew_no_assign` 的；没有核对过指纹（`fingerprint_verified` 为假）的要用户再确认一次，才能把账户 Cookie 发过去。
+     - 查看节点：添加、导入、删除账户改为集群流程（现在 409 `cluster_feature_pending`）；API 试用注明“经主控分发”后重新显示；`/media/` 链接；节点上 IP 池的操作在只读设置页里还没有入口。节点回 401、403 现在一律显示为“管理令牌不符”（502 `cluster_node_auth`），节点上有账户之后，管理操作自己的 403（例如启动服务时每个账户都没有权限）也会这样显示：要按节点回答的错误码 `admin_token_required` 区分。会移动账户的操作与现在的查看节点一样写审计。
+     - 迁移的账户包要带 403 登记：目标节点迁入时按它补种试用档记录（`applyImportedAccount` 已经调用 `seedPlanLimits`）。每个账户的试用档记录不随设置同步。
+     - 服务器表格要按 Free、Pro、Ultra 权益显示账户数时要另加字段（试用档的计数可以用 `AdminStatus.trial_plan` 的）。
+     - 有账户之后重新测状态查询的开销：每台每 5 秒一次 `AdminStatus`，其中有试用档的 `PlanClassCounts`；主控“本机”一行的采样同样每 5 秒一次。连接池 2000 个通道的压测与 sshd 的文件描述符上限也在这时做。
+     - 要不要给主控自己的浏览器也调优先级；节点连不上 GitHub 时由主控把 Camoufox 传过去；请求转发、快速失败与 `X-Cluster-Retryable` 的新取值（计划 §8）。
+     - 节点上分发器的日志不打码：`run/ctl-<命令>.log`（0600）是 `start.sh` 的原始输出，只有回给主控的那一份把 `admin_token=` 打码。C3 的节点是惰性的，新起的进程等到“等待主控分配”就返回、不印登录地址（进程已经在运行时再执行 `start` 会印）；C4 的节点进入 RUNNING 之后每次 `start`、`restart` 都会印，完整的管理令牌就多了 `.admin-token` 之外的一处。节点开始跑生成服务之前，让分发器把文件也打码（经同一条 `sed`），或者让 `start.sh` 在节点上不印令牌。
+     - 主控核对节点身份现在只看节点 ID，不是秘密：账户 Cookie 要经这条通道走之前，改成随机挑战加节点令牌的 HMAC（见 docs/development.md“多服务器：主控核对节点的身份（C3）”）。
+   - **C5**：不再分配的账户只在节点重启之后的认领才移进 stale（计划 §9.1 第 2 条与 §9.5 “节点复活后认领把这些账户移进 stale”因此成立：复活的节点会重启）；“脱离集群”之后节点留着 `auth-files.json.cluster-hold`，单机不改回它，C5 的脱离要改回或删掉。C3 留下的：在运行中的节点上单台更新与回滚（分发器的 `install-bundle`、`rollback` 已有，更新时要保留密钥行的 `from=`、`permitlisten` 与“root 不写安装目录”的规则）；轮换主控密钥（分发器要加一个写密钥行的命令）；`pull-account`；按号池分别覆盖容量（现在只有一个数）；从集群脱离；强制迁移。
+   - **再以后**：Ubuntu 24.04（`libasound2t64`）与其他发行版；浏览器层面的环境比对。
+7. **C3/C4 的提醒**：设置同步要决定是否同步 `OVERLOAD_RETRY`、`OVERLOAD_PAUSE`（C3 已定：同步）；C4 判断节点能否服务时，读节点上按（分区，模型）的过载刹车状态（`probe_gate` 的 `Snapshot`），P2 之后再读额度试探闸门。
 8. **生产上的小偏差（已知、未改）**：补充池 `extraStart` 已记入启动中、但还没打补充池标记的极短时间里，`extraTarget` 会暂时少 1；如果对账恰好落在这段时间，接力可能少补一个，下一轮 keepWarm（5 秒内）补回。
 9. **模型过载的已知边界**：neon 在 `/ultra` 上流量太低，不会成立刹车；高流量下过载比例在 0.85～0.88 附近时会间歇成立。上线前可在服务器上用 `HOURS=72 HOURLY=1 bash tools/diag_overload.sh` 回放，按 `/pro`、`/ultra` 看代价，再决定是否把 `OVERLOAD_PAUSE` 设为 0（只收紧、不拒绝）。
 10. **重启修复第一次升级的表现**：启动日志 `启动时恢复需要登录记录` 里 `需要重新登录=0` 是正常的（旧版本没写过这份记录，旧标记按“旧版本记录迁入”停放）；后台浏览器复核在服务运行满 10 分钟、首轮预热出结果后才开始。
@@ -192,7 +224,7 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
 
 ## 5. 下一步
 
-1. 本批（多服务器 C2＋本文档，第 7 项）全部门禁通过后快进进 main，看 CI。
+1. ~~多服务器 C2＋本文档（第 7 项）快进进 main~~：已完成（`85bbd87`）。
 2. ~~“上游 429”标签~~：已完成（`24eddf9`）。原写的新原因是“代理连不通”，实现时改为“出口连不通”：直连（没有代理）时同样的拨号失败说明连不上上游，“出口”两种情况都对，也与已有的“出口限流”、IP 池日志的“出口连不通”同一套用词。SOCKS5 代理连不上（外层 `socks connect`）与 HTTP CONNECT 非 200 原本就不算全局暂停，这次照旧。
 3. ~~额度 P2~~：已完成（`f60b437`、`5bbd61c`）。实现比原计划多了唤醒规则（释放的名额按到达顺序交给等待最久的一个请求；成功、暂停、改设置等状态变化唤醒被冷启动拒绝的等待者；调度系统来的唤醒照旧沿队伍转交，P2 自己的唤醒不沿队伍转交），这是为了同时避免同一时刻的空转重试与对有热 Worker 可用的请求的不公平，细节与对照测试见 docs/development.md。
 4. ~~额度 P3＋号池额度一览~~：已完成（`691b4b5`、`02904ee`、`b00317f`）。
@@ -226,13 +258,16 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
    - 用户 12-11 对规格的 6 个问题都回“按推荐”：Q1 节点的迁出、取包、迁入接口（提交 7）推迟到 C4，与主控的迁移调用方一起写；Q2 运行中重新认领时不再分配给本机的账户只报告（`unowned`）、照常运行，节点重启之后的认领才移进 stale；Q3 不改前端，`CLUSTER_MODE` 没有管理页控件，取值无效时出现在已有的无效配置提示里；Q4 除提交 7 外全做；Q5 主控与单机一样记下启动实例（改了第 4 节第 6 条原来的说法）；Q6 `CLUSTER_MODE` 取值无效时只在 `state.json` 读得出来、没有关闭过主控模式时按主控。
    - 现在能用的：`CLUSTER_MODE=controller` 时本机照常按单机服务，同时把账户与端口段登记进 `runtime/cluster/` 的归属表（为加入节点做准备），单机与主控之间保存设置即热切换，`PUT /api/cluster/settings {"mode":"off"}` 可以关闭；节点（只由主控装机写入，C3 才有装机）以空账户目录惰性启动，经节点内部接口的 `claim` 认领之后换上真实账户目录。节点只在测试里出现，请求不转发。
    - 与规格、计划不同的地方（以代码为准）见 `docs/cluster-plan.md` 开头的 C2 进度说明；设计、锁序（`clusterSwitchMu → envSaveMu → mu`、`node.mu → startMu → mu`）与 15 条已知限制见 docs/development.md“多服务器模式与认领闸门（C2）”；接口见 docs/protocol.md，日志见 docs/logging.md“多服务器”。
-8. **下一步：多服务器 C3**：SSH 通道、分发器、装机、状态与设置同步、服务器页签第一版（`docs/cluster-plan.md` §7），连同第 4 节第 6 条；**需要用户准备一台 Ubuntu 22.04 新服务器实测**，root 密码只在装机时用一次、不保存。之后 **C4**：请求转发、快速失败、分配与计划内迁移（§8，含 C2 推迟的迁出、取包、迁入接口，读过载刹车与额度试探的状态）；**C5**：运维闭环（§9）。再之后是多服务器 1b（合并账本与诊断）、2（自动故障迁移与滚动更新）、3（体验与自动化）。
+8. ~~多服务器 C3~~：代码与文档已完成（第 1.3 节）。用户 12-12 对规格的问题的答复：老服务器当主控（前提是合并已经跑完、不再回滚，验收之前要确认）；允许“显示直连管理地址”在页面上显示一次节点的完整管理令牌；全量做。两台机器的环境（系统版本、能不能下载 Camoufox）没有另外问，由验收指南的第 2 步检查。剩下的：合并新的 main → 全部门禁 → 快进进 main → **用户按验收指南在一台 Ubuntu 22.04 新服务器上实测**（第 6 节）→ 按结果修。
+9. **下一步：C4**（C3 验收之后）：请求转发、快速失败、分配与计划内迁移（计划 §8，含 C2 推迟的迁出、取包、迁入接口，读过载刹车与额度试探的状态，连同第 4 节第 6 条的 C4 各条）；**C5**：运维闭环（§9）。再之后是多服务器 1b（合并账本与诊断）、2（自动故障迁移与滚动更新）、3（体验与自动化）。
 
 12-09 告诉用户的顺序就是 2～7（第 8 项是第 7 项的后续；用户 12-10 定了批 5 排在多服务器 C2 之前）。C2 并进 main 之后接 C3。
 
 每一批的做法：独立规格 → 实现 → 两轮独立复查 → 第 3 节的全部门禁 → 快进推 main → 看 CI。
 
 ## 6. 等用户回复的事项
+
+- **多服务器 C3 的真机验收**：验收指南（中文，逐条命令、应该看到什么、发回什么）在仓库外交给用户；主控为老服务器，节点为一台全新的 Ubuntu 22.04，装机之前先拍快照。验收之前要做的：代理商后台把节点的出口 IP 加进白名单、安全组放行主控到节点 SSH 端口、宝塔的备份排除程序目录下的 `runtime/`。结果还没有，收到之后记在这里（步骤号与通过与否，不写地址）。
 
 - 号池额度一览要不要加“按账户展开”（每个账户哪些模型用尽、几点恢复，数据在各账户的冷却记录里）：12-09 先不加，P3 没有做，用户想要时再加。
 - 额度上限表与估算剩余次数（用户 12-10 给了按权益 Free/Pro/Ultra 的每账号各模型额度表，表本身不进仓库）：建议在管理页做可修改的“额度上限表”，号池额度一览按账户权益估算今天剩余次数与总容量。待用户回复 3 个问题：这些数是否为每账户每天的请求数、按太平洋时间零点重置；同一账户的 Playground 与 Build 是各一份还是共用；要不要做、排在第 5 节哪一项之前（原问的是排在“模型目录按内容只存一份”之前，用户回复之前那一项已按顺序做完）。用户 12-10 说晚点回复，在那之前按第 5 节的顺序做。另建议用户在两台服务器把 `PAID_ONLY_MODELS` 补上表里 Free 不能用的文本模型（画图模型等用户给模型 ID）。

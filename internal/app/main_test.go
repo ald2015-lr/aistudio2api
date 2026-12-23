@@ -3,9 +3,11 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -42,16 +44,37 @@ func runAppMode() {
 	if nonce == "" || len(nonce) != appChildNonceLength || os.Getenv(appChildNonceEnv) != nonce {
 		return
 	}
+	exitWithTestProcess(os.Getenv(appChildParentPipeEnv))
 	var transport aistudio.RPCTransport = markedOfflineRPCTransport{}
 	newRuntimeHooks.rpcTransport.Store(&transport)
 	os.Exit(Run(os.Args[1:]))
 }
 
-// 子进程当作程序运行的两个环境变量与 nonce 的长度（16 个随机字节的十六进制）
+// exitWithTestProcess 让当作程序运行的子进程随测试进程一起结束：path 为测试进程打开着写端的命名管道（空为没有设，什么也不做），写端
+// 关闭（测试进程退出，被强杀或超时也算）时立即退出。给不是测试进程直接拉起、自己成为一个会话的子进程用（经分发器与 start.sh 桩起的
+// 节点，见 startNodeViaStub）：测试被强杀时 t.Cleanup 不会执行，没有它就会一直留在机器上。以不阻塞的方式打开：写端已经关闭时读到
+// 文件末尾、同样退出
+func exitWithTestProcess(path string) {
+	if path == "" {
+		return
+	}
+	pipe, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "打开测试进程的管道:", err)
+		os.Exit(1)
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, pipe)
+		os.Exit(1)
+	}()
+}
+
+// 子进程当作程序运行的两个环境变量与 nonce 的长度（16 个随机字节的十六进制），与可选的测试进程管道（见 exitWithTestProcess）
 const (
-	appChildRunEnv      = "AISTUDIO2API_TEST_RUN_APP"
-	appChildNonceEnv    = "AISTUDIO2API_TEST_RUN_APP_NONCE"
-	appChildNonceLength = 32
+	appChildRunEnv        = "AISTUDIO2API_TEST_RUN_APP"
+	appChildNonceEnv      = "AISTUDIO2API_TEST_RUN_APP_NONCE"
+	appChildParentPipeEnv = "AISTUDIO2API_TEST_PARENT_PIPE"
+	appChildNonceLength   = 32
 	// appChildUpstreamMarker 为子进程每次调用普通 RPC 时写在 stderr 的标记
 	appChildUpstreamMarker = "AISTUDIO2API-TEST-UPSTREAM-CALL"
 )

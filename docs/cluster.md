@@ -1,6 +1,6 @@
 # 多服务器（主控 + 节点）
 
-> **状态（2026-12-11）**：设计已定，正在分批实施（实施计划见 [cluster-plan.md](cluster-plan.md)）。C1（归属内核）与 C2（模式、身份与认领闸门）已完成：`CLUSTER_MODE` 可用（预览），主控只做第一步（收编本机账户与端口段、入口守卫、单机与主控之间的热切换，服务与单机相同），节点有惰性启动与节点内部接口的 `status`、`claim`，节点只在测试里出现（还没有装机）。管理页“服务器”页签、SSH 与装机（C3）、转发、分配与迁移（C4）、运维闭环（C5）还没有做，以 README 与 `.env.example` 为准。C2 与本文不同的地方见下文 §2.2、§7.3 与 [cluster-plan.md](cluster-plan.md) 开头的进度说明；没有设置 `CLUSTER_MODE` 时程序只有单机模式，行为不受本文影响。
+> **状态（2026-12-24）**：设计已定，正在分批实施（实施计划见 [cluster-plan.md](cluster-plan.md)）。C1（归属内核）、C2（模式、身份与认领闸门）与 C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签）已完成：`CLUSTER_MODE` 可用（预览），主控能在服务器页装好一台 Ubuntu 22.04 节点、查看与管理它。装好的节点保持惰性、0 个账户，主控不认领它；分配账户、转发请求与迁移（C4）、运维闭环（C5）还没有做，以 README 与 `.env.example` 为准。实现与本文不同的地方，C2 的见 §2.2、§7.3，C3 的写在 §3.3、§3.4、§4、§6.2、§9、§11 里，理由见 [cluster-plan.md](cluster-plan.md) 开头的进度说明；没有设置 `CLUSTER_MODE` 时程序只有单机模式，行为不受本文影响。
 
 本文面向维护者，说明多服务器部署的架构、数据流、文件格式、安全边界、失败模式与分批计划。使用说明见 README 的“多服务器”小节；配置项见 `.env.example`。
 
@@ -57,8 +57,8 @@ new-api ──HTTPS（nginx）──► 主控（CLUSTER_MODE=controller）
 
 | 文件 | 所在 | 内容 |
 |---|---|---|
-| `runtime/cluster/state.json` | 主控 | 主控 ID、第一次开启与最近一次收编的时刻、关闭主控模式的时刻（`disabled_at`，开着时为 null）、节点登记（不含秘密，C3 起）；不含分配版本（分配版本在 `accounts.json` 与 `ports.json` 里） |
-| `runtime/cluster/node.json` | 节点 | 节点 ID、节点令牌、绑定的主控 ID、写入时刻；由主控经分发器从标准输入写入（C3 起，C2 只有测试写它） |
+| `runtime/cluster/state.json` | 主控 | 主控 ID、第一次开启与最近一次收编的时刻、关闭主控模式的时刻（`disabled_at`，开着时为 null）、节点登记（不含秘密）；不含分配版本（分配版本在 `accounts.json` 与 `ports.json` 里） |
+| `runtime/cluster/node.json` | 节点 | 节点 ID、节点令牌、绑定的主控 ID、写入时刻；由主控装机时经分发器从标准输入写入 |
 
 节点身份不是可调配置，不放在 `.env` 里。
 
@@ -103,7 +103,7 @@ new-api ──HTTPS（nginx）──► 主控（CLUSTER_MODE=controller）
 
 ### 3.1 连接
 
-- 每台节点一条**控制连接**，用于状态、账户包、分发器命令和下发程序。
+- 每台节点一条**控制连接**，用于分发器命令和下发程序（C4 起还有账户包）；状态查询与其他 HTTP 请求走下面的 API 连接池。
 - 另有一个 **API 连接池**：默认 2 条连接，单条上的在途通道超过 400 个时再开，最多 8 条。
 - `http.Transport` 的 `DialContext` 返回 `ssh.Client.Dial("tcp", "127.0.0.1:<节点端口>")`，只用 HTTP/1.1。
 - 开连接池而不改 sshd 配置的原因：sshd 每条连接是一个独立子进程，每个通道占它一个 fd，软限制一般是 1024。
@@ -115,21 +115,24 @@ new-api ──HTTPS（nginx）──► 主控（CLUSTER_MODE=controller）
 
 ### 3.3 主机密钥
 
-1. 第一次连接只做密钥交换：主机密钥回调记下密钥后中止，**不发送任何凭据**。
-2. 页面显示 `ED25519 SHA256:…`，用户可与云厂商控制台核对；填了“预期指纹”就自动比对。
-3. 用户确认后才发送密码。
-4. 之后严格比对 `runtime/cluster/known_hosts`。指纹变了就拒绝连接，必须重新确认并输入密码。
+1. 第一次连接只做密钥交换：主机密钥回调记下密钥后中止，**不发送任何凭据**。要的算法按 ed25519、ecdsa、rsa 的顺序，服务器有 ed25519 时显示的就是它。
+2. 页面显示 `ED25519 SHA256:…`，用户从云厂商控制台（`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`）复制指纹粘贴进“预期指纹”，页面当场比对，不一致时不能继续；实在核对不了要勾“无法核对指纹，接受风险”（写审计、节点带告警）。
+3. 用户确认后，先把主机密钥写进 `runtime/cluster/known_hosts`，再用密码登录：密码登录同样严格比对，不会把密码发给换了密钥的机器。
+4. 之后每条连接都严格比对，并且只用登记的那种密钥类型（否则服务器换一种类型出示时，看起来就像密钥变了）。指纹变了就拒绝连接；恢复要对这台节点重新获取指纹、填写控制台里看到的新指纹（不接受“无法核对”）并输入密码。
+5. 主控自己的地址（回环、链路本地、网卡上的地址，或主机密钥与主控本机的相同）一律拒绝，免得把主控装成节点。
 
 ### 3.4 节点上的受限密钥
 
 装在 `aistudio` 用户下，不装在 root 下：
 
 ```text
-command="/usr/local/lib/aistudio2api/cluster-ctl",restrict,port-forwarding,permitopen="127.0.0.1:2048" ssh-ed25519 AAAA… aistudio2api-controller-<主控ID>
+command="/usr/local/lib/aistudio2api/cluster-ctl",restrict,port-forwarding,permitopen="127.0.0.1:2048",permitlisten="127.0.0.1:1",from="<主控 IP>" ssh-ed25519 AAAA… aistudio2api-controller-<主控ID>
 ```
 
 - `command=` 把所有会话强制交给分发器，不影响 direct-tcpip 转发。
-- `permitopen` 把转发目标限定为节点服务端口。
+- `permitopen` 把转发目标限定为节点服务端口。`port-forwarding` 同时放开了远程转发，`permitlisten` 把它限定为 1 号端口：sshd 不给普通用户绑定，等于不能用。
+- `from=` 只认主控登录时节点看到的那个地址：备份里泄露的私钥在别处不能用。主控的公网 IP 会变时可以在添加时不要它（写审计）；否则 IP 变了之后节点状态为“主控密钥被拒绝”，要用 root 密码重新授权。
+- 一台节点只留一个主控的密钥行，装机时删掉其他主控的（节点详情里有提示）。
 - `aistudio` 的登录 shell 必须是 `/bin/bash`：sshd 通过登录 shell 执行强制命令，用 nologin 时分发器根本跑不起来。
 
 ### 3.5 凭据一览
@@ -138,7 +141,7 @@ command="/usr/local/lib/aistudio2api/cluster-ctl",restrict,port-forwarding,permi
 |---|---|---|
 | 主控私钥（ed25519，OpenSSH 格式） | 主控 `runtime/cluster/secrets/controller_ed25519`（0600，目录 0700） | 登录各节点的 aistudio 用户。页面只显示公钥与指纹，不提供导出 |
 | 节点令牌 | 节点 node.json；主控 `secrets/nodes/<id>.json` | `/internal/cluster/v1/*` 的鉴权（请求头 `X-Cluster-Token`，常量时间比较） |
-| 节点 API key | 节点 `.env` 的 `PROXY_API_KEY`；主控 secrets | 转发时替换客户端的密钥 |
+| 节点 API key | 节点 `.env` 的 `PROXY_API_KEY`；主控 secrets | 转发时替换客户端的密钥（C4 起） |
 | 节点管理令牌 | 节点 `.admin-token`；装机时读一次存进主控 secrets | 查看节点时由主控代为调用节点的 `/api/*` |
 
 内部接口还要求来源是回环地址，但这只是纵深防御：经 SSH 隧道进来的流量本来就是回环来源，真正的防线是节点令牌。
@@ -149,27 +152,27 @@ command="/usr/local/lib/aistudio2api/cluster-ctl",restrict,port-forwarding,permi
 
 ### 4.1 步骤
 
-每一步都幂等，进度落盘到 `runtime/cluster/nodes/<id>/provision.json`。
+每一步都幂等，进度落盘到 `runtime/cluster/nodes/<id>/provision.json`。下表是设计时的编号；C3 按这个顺序拆成 16 步（第二列括号里的名字，页面与 `provision.json` 用它）。第 1～3 步要 root 密码：失败时重试从登录重来；之后的步骤从失败的那一步续跑，不要密码。C3 做到第 10 步，第 11 步在 C4。
 
 | # | 步骤 | 要点 |
 |---|---|---|
-| 0 | 表单 | 必填：IP、SSH 端口、用户名（默认 root）、密码。可选：名称、预期指纹、安装目录（默认 `/opt/aistudio2api`）、容量覆盖、装完自动分配（默认勾选）、装完关闭 root 密码登录（默认不勾）、防火墙只放行主控（默认不勾）。管理页既不是 HTTPS、也不是回环访问时，必须勾选“已知密码会明文经过网络”才能提交 |
-| 1 | 取指纹 | 见 §3.3 |
-| 2 | 登录与预检 | 先用密码登录，被拒时改用 keyboard-interactive。预检项：架构与主控一致、系统版本、核数、内存、磁盘（10 GB + 计划账户数 × 主控实测的平均缓存）、glibc、NTP、端口占用、该用户的 sshd 生效配置（`sshd -T -C user=aistudio,…`）、earlyoom 能否安装、字体与 locale。另由主控测量 RTT 与带宽 |
-| 3 | root 装机脚本 | 内嵌模板经标准输入交给 `bash -s`：apt 依赖、earlyoom、sysstat、locale、专用用户、安装目录、分发器、受限公钥。随后**另开一条连接用密钥登录**并跑通 `cluster-ctl status`，然后清零内存里的密码。从此主控不再持有任何 root 凭据 |
-| 4 | 下发程序 | 程序包：二进制、`start.sh`、`tools/`、`.env.example`，按 sha256 缓存。节点校验后原子换入，旧版保留为 `.prev` |
-| 5 | 写配置 | 用 config 包的写入器生成节点 `.env`（值里有换行就拒绝）：`CLUSTER_MODE=node`、`LISTEN_ADDR=127.0.0.1:<端口>`、随机 `PROXY_API_KEY`、`AUTO_START=true`、`REQUEST_BODY_LOG=false`、全局设置、按容量算出的 Worker 上限；再写 node.json；`LANG`、`TZ` 写进 `run/watchdog.conf` |
-| 6 | 自启与守护 | `cluster-ctl enable`，即以 aistudio 身份执行 `./start.sh enable`，写的是 aistudio 自己的 crontab |
-| 7 | 首次启动 | `cluster-ctl start`。节点以惰性实例起来；第一次运行从 GitHub 下载固定版本的 Camoufox 并按内置 SHA-256 校验；之后用 ldd 检查系统库 |
-| 8 | 接入 | 建立控制连接和 API 连接池，第一次状态查询，读取管理令牌，比对时钟：偏差超过 2 s 警告，超过 30 s 不分配 |
-| 9 | 抽测代理 | 用节点自己的“测试代理”抽测 3 个将要分给它的端口 |
-| 10 | 环境一致性 | 系统层面比对：字体包与 `fc-list` 哈希、Camoufox 发行包 SHA、Mesa/GL 库版本。不一致时先补装，不分配账号 |
+| 0 | 表单 | 必填：IP、SSH 端口、用户名（默认 root）、密码。可选：名称、预期指纹、安装目录（默认 `/opt/aistudio2api`）、容量覆盖、装完自动分配（C4 起，C3 不能勾）、装完关闭 root 密码登录（默认不勾）、防火墙只放行主控（默认不勾）、主控的公网 IP 会变（默认不勾）。管理页既不是 HTTPS、也不是回环访问时（按浏览器地址栏的来源判断），必须勾选确认密码会明文经过网络才能提交 |
+| 1 | 取指纹（`probe`） | 见 §3.3 |
+| 2 | 登录与预检（`login`、`preflight`） | 先用密码登录，被拒时改用 keyboard-interactive。预检只读，以 root 执行；检查：架构与主控一致、系统是 Ubuntu 22.04、磁盘剩余不少于 10 GB、glibc、NTP（只警告）、端口占用（2048 被占用时在 2049～2099 里另选）、该用户的 sshd 生效配置（`sshd -T -C user=aistudio,…`）、有没有启用 `universe` 仓库（earlyoom 在里面）、安装目录（只能在 `/opt`、`/srv`、`/data`、`/www/wwwroot` 下面，每一级上级目录都属于 root）、已有的 `aistudio` 用户没有附加组与 sudo 权限。另由主控测 RTT；带宽从第 4 步的上传量出来 |
+| 3 | root 装机脚本（`root-setup`、`verify-key`） | 内嵌模板经标准输入交给 `bash -s`：apt 依赖、earlyoom、sysstat、locale、专用用户、安装目录、分发器、受限公钥。随后**另开一条连接用密钥登录**并跑通 `cluster-ctl status`，然后清零内存里的密码。从此主控不再持有任何 root 凭据。root 只写 root 所有的位置，安装目录里面的（`.ssh`、`authorized_keys`）都以 aistudio 的身份写 |
+| 4 | 下发程序（`bundle`） | 程序包：二进制、`start.sh`、`tools/`、`.env.example`，按 sha256 缓存。节点校验后原子换入，旧版保留为 `.prev` |
+| 5 | 写配置（`write-env`、`write-node-json`、`write-launch-env`） | 用 config 包的写入器生成节点 `.env`（值里有换行就拒绝）：`CLUSTER_MODE=node`、`LISTEN_ADDR=127.0.0.1:<端口>`、随机 `PROXY_API_KEY`、`AUTO_START=true`、`REQUEST_BODY_LOG=false`、全局设置、按容量算出的 Worker 上限；再写 node.json；主控进程的 `LANG`、`LC_ALL`、`TZ` 写进 `run/watchdog.conf` |
+| 6 | 自启与守护（`enable`） | `cluster-ctl enable`，即以 aistudio 身份执行 `./start.sh enable`，写的是 aistudio 自己的 crontab |
+| 7 | 首次启动（`start`、`check-deps`） | `cluster-ctl start`。节点以惰性实例起来；第一次运行从 GitHub 下载固定版本的 Camoufox 并按内置 SHA-256 校验，所以这一步至多等 35 分钟（进程连续 3 次查不到时提前失败）；之后用 ldd 检查系统库 |
+| 8 | 接入（`read-admin-token`、`connect`） | 先读管理令牌（节点启动之后才有这个文件），再建立控制连接和 API 连接池、第一次状态查询、下发浏览器优先级、同步一次设置，比对时钟：偏差超过 2 s 警告，超过 30 s 不分配 |
+| 9 | 抽测代理（`proxy-check`） | 用节点自己的“测试代理”抽测 IP 池的 3 个端口（段的开头、中间与末尾；还没有分配端口），或 `PROXY`；都没有设时跳过 |
+| 10 | 环境一致性（`env-parity`） | 系统层面比对：字体包与 `fc-list` 哈希、`camoufox-bin` 与 `libxul.so` 的 SHA、Mesa/GL 库版本。主控有而节点没有的字体包在第 3 步已经补装；这一步不同的只警告（节点带告警），不算装机失败 |
 | 11 | 分配 | 勾选了“装完自动分配”时，把端口组从主控挪过来（见 §6） |
 
 ### 4.2 程序下发与 glibc
 
 - 主控用 `debug/elf` 读自己二进制需要的最高 `GLIBC_x.y`，和节点的 `ldd --version` 比较。
-- 不兼容时，主控用 `CGO_ENABLED=0 go build -trimpath` 另编一份节点包。
+- 不兼容时预检失败，说明里写出要在主控的程序目录执行的命令：`CGO_ENABLED=0 go build -trimpath -o aistudio2api-node ./cmd/aistudio2api`，编好之后重试。主控不自己编译：生产机上编译要占几分钟 CPU。程序目录里有 `aistudio2api-node`、它是静态的、与正在运行的程序同一提交且没有未提交的改动时就下发它（步骤的输出里写出 sha256）。
 - 只有本机 `./start.sh build` 的产物可能动态链接，CI 发布包本来就是静态的。
 - `CGO_ENABLED=0` 只改变节点本地解析主机名的方式。发往 Google 的流量由 Camoufox 经代理发出，不受影响。
 
@@ -199,9 +202,10 @@ EARLYOOM_ARGS="-m 8 -s 50 -r 3600 --prefer ^(Web.Content|camoufox-bin|Isolated.W
 
 ### 4.6 非 root 用户
 
-- 先试 `sudo -n true`：能过就用 `sudo -n bash -s`，标准输入只放脚本。
-- 否则用 `sudo -k -S -p '' bash -s`，标准输入先放密码行再放脚本。
-- 这样做的原因：免密 sudo 时 sudo 不读密码，密码行会被当成脚本的第一行执行。
+- 先试 `sudo -n -- bash -c 'exit 0'`（与之后真正执行的写法相同，不用 `sudo -n true`：sudoers 可能只对其中一种免密）：能过就用 `sudo -n bash -s`，标准输入只放脚本，不发密码。
+- 否则用 `sudo -k -S -p '' -- bash -c '<包装>' <随机串>`，标准输入依次为密码行、随机串行、脚本。包装读掉一行或两行，直到等于随机串，再 `exec bash -s`。
+- 这样做的原因：sudo 没有问密码时不会读密码行，密码行会被当成脚本的第一行以 root 执行；有了包装，它只会被读进变量丢掉。
+- 主控在节点上看到的地址在 sudo 之前以登录用户读出（sudo 的 `env_reset` 会去掉 `SSH_CONNECTION`）。
 
 ---
 
@@ -274,8 +278,10 @@ C = min(核数 × CLUSTER_BROWSERS_PER_CORE, ⌊(内存GB × 0.85 − CLUSTER_ME
 ```
 
 - 默认 3、6、0.9。例：32 核 125 GB → 96；16 核 64 GB → 48；8 核 32 GB → 23。
-- 节点各号池峰值 Worker 上限之和取 C − 4，做法是把主控现有配置按比例缩放，再经节点的 `PUT /api/config` 热更新下发。每台都可以手动覆盖。
-- 节点对 Camoufox 子进程 renice（`CLUSTER_BROWSER_NICE`，默认 5），让状态查询、转发不被浏览器饿死。
+- 节点各号池峰值 Worker 上限之和取 C − 4，做法是把主控现有配置按比例缩放，再经节点的 `PUT /api/config` 热更新下发。每台可以填一个覆盖值代替 C（0～512，0 为按公式）。
+- 缩放（`cluster.ScaleLimits`）：在用的分区为普通、Ultra，`PRO_POOL`、`EXTRA_POOL` 开着时加 Pro 与补充池。各分区的峰值按主控的比例分到合计恰好 C − 4（先取整数部分，余下的按小数部分从大到小各加 1，每个至少 1）；常驻按同样的比例取整、不超过峰值，普通分区至少 1，其余在主控的常驻大于 0 时至少 1；`WARM_STARTUP_CONCURRENCY` 夹在 1 与普通分区的常驻之间。主控的上限比 C − 4 小时照样放大，比例不变。
+- C − 4 比在用的分区数还小时（例如 4 核 8 GB 算出 C = 0），每个分区的峰值都为 1，节点带“容量太小”告警。
+- 节点对 Camoufox 子进程 renice（`CLUSTER_BROWSER_NICE`，默认 5），让状态查询、转发不被浏览器饿死。每 30 秒扫一遍自己的子孙进程、逐个线程调（内容进程是 `camoufox-bin` 的子进程；Linux 的 nice 按线程算），只调高、不调低。
 
 ### 6.3 计划内迁移（端口组 G：A → B）
 
@@ -351,7 +357,7 @@ tar.gz 格式：
 
 ### 7.2 认领
 
-主控连上节点后，下发全量期望状态：主控 ID、协议版本、账户与 epoch、owned 端口、备用端口、renice 值。节点逐个比对：
+主控连上节点后，下发全量期望状态：主控 ID、协议版本、账户与 epoch、owned 端口、备用端口（C3 的主控还不认领；renice 值不随认领，见 §9.1）。节点逐个比对：
 
 | 情况 | 处理 |
 |---|---|
@@ -453,27 +459,33 @@ tar.gz 格式：
 | 类别 | 键 | 处理 |
 |---|---|---|
 | 节点专属 | `LISTEN_ADDR`、`PROXY_API_KEY`、`ADMIN_PASSWORD`、`AISTUDIO_AUTH_STATES`、`AUTO_START`、`REQUEST_BODY_LOG`、`CLUSTER_MODE` | 只在装机或写配置时写；节点上的 `PUT /api/config` 拒绝修改 |
-| 容量 | 各号池 WARM/MAX、`WARM_STARTUP_CONCURRENCY`、renice | 主控计算，加上覆盖值，经节点的 `PUT /api/config` 下发；renice 随认领下发 |
-| 全局 | 其余全部 | 主控保存成功后，在 JSON 层合并：取主控的完整配置对象，去掉节点专属与只读字段，对每台执行“读 → 覆盖 → 写”。新增的全局键不用改同步代码；旧节点忽略不认识的字段 |
+| 容量 | 各号池 WARM/MAX、`WARM_STARTUP_CONCURRENCY` | 主控按节点的容量缩放（§6.2），经节点的 `PUT /api/config` 下发，写进节点的 `.env` |
+| 浏览器优先级 | `CLUSTER_BROWSER_NICE` | 经节点内部接口 `node-settings` 下发，节点只记在内存里、在状态里回显；连上时、回显没有（节点重启之后）或不同时再发 |
+| 只在主控 | `CLUSTER_BROWSERS_PER_CORE`、`CLUSTER_BROWSER_MEM_GB`、`CLUSTER_MEM_RESERVE_GB`、`CLUSTER_BROWSER_NICE` | 不写进节点的 `.env` |
+| 全局 | 其余全部 | 主控保存成功后，在 JSON 层合并：取主控的完整配置对象，去掉节点专属与只读字段，对每台执行“读 → 覆盖 → 写”。有改了的才写。新增的全局键不用改同步代码；程序比主控旧的节点没有的键不发给它、也不算改了 |
 
 - 需要重启的项按现有规则提示，逐台执行。
-- 代理凭据只经 SSH 传输，同步日志只写键名。
+- 什么时候同步：主控保存设置之后 2 秒（这期间再保存从最后一次重新算）、改了某台的容量覆盖值（那一台，立即）、装机接入时、节点进程重启与重新连上（每台每 30 秒至多一次）、在服务器页点“同步设置到全部节点”。同步之前要核对过节点 ID：最近一次状态报的与登记的相同。
+- 代理凭据只经 SSH 传输，同步日志只写节点名称、个数与原因。
 
 ### 9.2 查看某个节点（白名单代理）
 
 - 顶栏选择“查看：本机 / n1 …”。选中节点后，管理请求带 `X-Cluster-Node`，事件流用 `?cluster_node=`。
-- 主控换上节点的管理令牌经隧道转发，并去掉浏览器的 Cookie、Origin、Referer、Authorization。
+- 主控换上节点的管理令牌经隧道转发，请求头只留 `Content-Type`、`Accept`、`Last-Event-ID`；浏览器的 Cookie、管理令牌等都不到节点。
+- 节点的回答只当数据：响应头只留类型（四种之一）、`Retry-After` 与 CSV 的下载头，另带 `Content-Security-Policy: sandbox`，被攻破的节点也不能在主控的页面里运行脚本；日志里的 `admin_token=` 打码。GET 之外的操作都写审计。
 - 只放行白名单里的路径：
   - 只读查询；
   - 账户操作；
   - IP 池操作（只在本机端口内）；
+  - 用量、额度总览、排查记录、需要登录与无权限记录的查看与清除；
   - Studio Key（取出和导出保持 no-store）；
   - 启停（未认领时拒绝启动）。
 - `GET /api/config` 在主控侧打码。
-- `PUT /api/config` 只接受容量键，作为这台的覆盖值。
-- 添加、删除账户改写为集群流程。
+- `PUT /api/config` 拒绝（409）：节点的设置由主控同步，容量在服务器页改（`PUT /api/cluster/nodes/<id>/capacity`）。查看节点时页面的“服务配置”换成只读的一页。
+- 添加、从 Chrome 导入、删除账户在 C3 拒绝（409），C4 改写为集群流程。
 - 资料与家庭组、集群接口永远由主控自己处理，不代理。其余一律 404。
-- 试用面板请求的是公开 API，测的是整个集群。
+- 试用面板请求的是公开 API，C3 查看节点时不显示；C4 转发做好之后测的是整个集群。
+- 页面靠回答里的 `Content-Security-Policy` 认出它确实来自节点：主控模式在别处关闭、或前面的反向代理没有转发 `X-Cluster-Node` 时，请求会落在主控自己身上，页面发现之后不采用回答、不再发操作。
 
 ---
 
@@ -505,12 +517,12 @@ tar.gz 格式：
 | `state.json` | 主控 ID、开启与收编的时刻、`disabled_at`、节点登记（不含秘密）；分配版本在 `accounts.json`、`ports.json` 里 |
 | `accounts.json`、`ports.json`、`journal.jsonl` | 归属与迁移日志（§5、§6） |
 | `known_hosts` | 节点主机密钥（OpenSSH 格式） |
-| `secrets/controller_ed25519`、`secrets/nodes/<id>.json` | 主控私钥、节点凭据 |
+| `secrets/controller_ed25519`（与 `.pub`）、`secrets/nodes/<id>.json` | 主控密钥（第一次添加服务器时生成）、节点凭据（节点令牌、API key、管理令牌） |
 | `nodes/<id>/provision.json` | 装机步骤与打码后的输出 |
 | `mirror/<id>/<epoch>.tar.gz` | 账户包镜像（机密） |
 | `detached/`、`stale/`、`forwarded/` | 迁出的包与目录、认领时移走的目录、转成认证更新的暂存目录（保留 7 天） |
 | `bundles/<sha256>.tar.gz` | 程序包缓存（保留最近 3 个） |
-| `audit.jsonl` | 审计：时间、来源 IP、动作、节点、结果、错误代码，不含秘密；超过 5 MB 轮转 |
+| `audit.jsonl` | 审计：时间、来源 IP、动作、节点、结果、错误代码，不含秘密；超过 5 MiB 改名为 `audit.jsonl.1`（只留一个旧的） |
 
 ### 11.2 节点
 
@@ -522,9 +534,12 @@ tar.gz 格式：
 | `runtime/cluster/detached/`、`stale/` | 迁出与认领移走的目录（可认领的节点启动时与每天一次清理 7 天以前的，永久惰性的节点不清理） |
 | `runtime/model-catalogs/auth-files.json.cluster-hold` | 惰性期间暂存的认证文件状态记录（惰性实例装配之前改名暂存，认领装配真实实例之前改回） |
 | `auth/.incoming/`、`auth/.staging/` | 迁入中的目录、暂存目录 |
-| 安装目录 | 0750，属主 aistudio |
+| 安装目录 | 0750，属主 aistudio；里面是 `aistudio2api`、`start.sh`、`tools/`、`.env.example`（更新过的另有 `.prev`）与 `auth/`、`runtime/`、`logs/`、`run/` |
+| `.ssh/authorized_keys` | 主控的那一行（§3.4）；目录 0700、文件 0600 |
+| `run/watchdog.conf`、`run/ctl-<命令>.log` | 主控带来的 `LANG`、`LC_ALL`、`TZ`；分发器执行 `start.sh` 的输出（0600，原样、不打码：`start.sh` 印出登录地址时里面有节点的管理令牌，不要发给别人） |
 | `.env`、`.admin-token` | 0600 |
-| `/usr/local/lib/aistudio2api/cluster-ctl` | 分发器，root 所有，0755 |
+| `/usr/local/lib/aistudio2api/cluster-ctl`、`cluster-ctl.conf` | 分发器与它的配置，root 所有，0755、0644 |
+| `/etc/default/earlyoom`；勾选时另有 `/etc/ssh/sshd_config.d/00-aistudio2api.conf` 与一条 ufw 规则 | root 装机脚本写的（删除节点时不动） |
 
 ---
 
@@ -539,13 +554,13 @@ tar.gz 格式：
 ### 12.2 命令注入
 
 - 主控从不拼接远端 shell 命令：日常操作只用分发器的固定动词，参数在主控和分发器两边都用正则校验。
-- root 会话只执行内嵌的脚本模板，变量只经 `printf %q` 转义后代入。
+- root 会话只执行内嵌的脚本模板，变量先按白名单校验、再写成单引号字符串代入。脚本整个包在一个函数里、标准输入接 `/dev/null`，`apt` 等子进程读不到脚本的剩余部分。
 - 凭据永不出现在命令行参数里，一律走标准输入。
 
 ### 12.3 输出打码
 
 装机每一步的输出先打码再保存：
-1. 先用已知秘密精确替换，包括它们的 URL 编码形式；
+1. 先拼成整行，用已知秘密精确替换，包括它们的 URL 编码、JSON 与 shell 转义、base64 形式；
 2. 再做通用的 `user:pass@` 打码；
 3. 最后打码各种鉴权头。
 
@@ -638,7 +653,7 @@ tar.gz 格式：
 
 - 同一进程里不能起两个实例：停用原因、模型目录缓存目录等是包级状态。
 - 端到端测试让测试二进制自我重入：子进程以节点模式起完整的管理器与 HTTP 监听，生成服务用假工厂、不联网；父进程扮演主控。
-- 通道先用回环 HTTP；从 C3 起改走进程内 SSH 测试服务端，它模拟 sshd：
+- 从 C3 起通道走进程内 SSH 测试服务端（`TestClusterProvisionTwoProcess`：装机的后 11 步、设置同步、查看节点、重启、删除都对着真的节点进程），它模拟 sshd：
   - 支持密码、键盘交互、公钥三种认证；
   - exec 时用 bash 执行真实的分发器脚本；
   - direct-tcpip 只放行一个目标。
@@ -660,14 +675,14 @@ tar.gz 格式：
 
 | 动词 | 作用 |
 |---|---|
-| `status` | 进程、版本、健康检查 |
+| `status` | 进程、程序的 sha256、健康检查、有没有 `node.json` |
 | `start`、`stop`、`restart`、`enable`、`disable`、`disk`、`clean-cache` | 以 aistudio 身份执行对应的 `./start.sh` 命令 |
 | `install-bundle <sha256>`、`rollback` | 下发程序、回滚到上一版 |
 | `write-env`、`write-node-json`、`write-launch-env` | 都从标准输入写入，0600 |
 | `read-admin-token` | 读取管理令牌 |
-| `pull-account <id>` | 强制迁移时拉取账户文件 |
-| `check-deps` | 检查 Camoufox 系统库 |
-| `wipe`、`revoke-self <主控ID>` | 清盘、删除本主控的公钥行 |
+| `pull-account <id>`（C5，现在的分发器没有） | 强制迁移时拉取账户文件 |
+| `check-deps` | 检查 Camoufox 系统库，并输出与主控比对的环境 |
+| `wipe`、`revoke-self <主控ID>` | 清掉账户、运行数据、日志与 `.env`；删除本主控的公钥行 |
 
 其他任何输入都直接拒绝。
 

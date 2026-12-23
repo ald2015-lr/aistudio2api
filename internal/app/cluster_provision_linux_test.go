@@ -646,9 +646,15 @@ func (env *provisionEnv) failVerb(verb fleet.Verb, line string) {
 func (env *provisionEnv) runDispatcher(session *sshtest.Session, original string) int {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, env.ctlScript)
-	command.Env = []string{"SSH_ORIGINAL_COMMAND=" + original, "PATH=/usr/bin:/bin"}
-	command.Dir = env.install
+	return runDispatcherCopy(ctx, session, env.ctlScript, env.install, original, "PATH=/usr/bin:/bin")
+}
+
+// runDispatcherCopy 在 dir 里跑分发器的副本 script：环境只有 SSH_ORIGINAL_COMMAND 与 environ，stdin、stdout、stderr 接会话，ctx 结束时
+// 强制结束；返回退出码（跑不起来或被信号结束时为 70）
+func runDispatcherCopy(ctx context.Context, session *sshtest.Session, script, dir, original string, environ ...string) int {
+	command := exec.CommandContext(ctx, script)
+	command.Env = append([]string{"SSH_ORIGINAL_COMMAND=" + original}, environ...)
+	command.Dir = dir
 	command.Stdin = session.Stdin
 	command.Stdout = session.Stdout
 	command.Stderr = session.Stderr

@@ -29,6 +29,25 @@
 > - **与 §6.3 草案不同的实现细节**：运行状态的类型叫 `clusterControllerRuntime`、`clusterNodeRuntime`（`clusterController`、`clusterNode` 是模式常量）；`switchGeneration(stops, claimed)` 不带 ctx（装配跟 `manager.lifecycle`），“已认领”那一行在换上真实实例的那一刻写；`resolveClusterMode` 只判定，`prepareClusterStartup` 打开主控的文件或准备节点；`internal/api` 的 `ClusterNodeService` 只有 `ClusterStatus`、`ClusterClaim`；`proxy_pool_store.go` 在节点账户池为空时不按账户池修剪 IP 池记录；节点目录建不出来、惰性账户目录里的账户目录移不走各多一行 WARN（没有编号）。没改的 C1 行为：有段外条目时 `fixedReconcileLocked` 总标记改动，节点每次惰性启动重写一次固定表（`saved_at` 变，条目不变）。
 > - **留给 C3、C4、C5 的**：见交接文档第 4 节第 6 条。
 
+> **进度（2026-12-24）**：**C3 已完成**（提交 1 容量与优先级的四个键、2 共用的格式与容量公式、3 节点侧、4 SSH 通道与分发器、5 装机用的库、6 节点管理与服务器页的接口、7 设置同步、8 查看节点、9 服务器页签、10 两进程的装机测试与文档；4、5、6 各拆成两三次提交）。集群模式关闭时与合并进来的 main 逐字节相同。设计、锁序与已知限制见 [development.md](development.md) 的“多服务器 SSH 通道、装机与节点查看（C3）”，接口见 [protocol.md](protocol.md) 的“多服务器：管理接口与节点内部接口”，日志见 [logging.md](logging.md) 的“多服务器”，真机验收按仓库外的验收指南做。C4、C5 未开始。C3 的规格（仓库外，D1～D63；需要用户定的 Q1、Q8、Q14 都按推荐：老服务器当主控、允许显示一次节点的管理令牌、全量做）与本计划 §7、§11 不同的地方（以代码为准）：
+>
+> - **不认领**（D1）：C3 的节点装好后保持惰性、等待认领，主控只查询状态。认领一个 0 账户、`AUTO_START=true` 的节点，生成服务会因没有账户反复启动失败；认领的客户端、`node_busy` 重试与按摘要重发认领都到 C4。
+> - **包的划分**（D2）：SSH 与装机的代码在新的子包 `internal/cluster/fleet`，`internal/cluster` 仍只用标准库；§7.2 把它们都放在 `internal/cluster`。
+> - **容量与优先级各走一条路**（D9、D10，X10）：各号池上限写进节点的 `.env`（装机时生成，之后经设置同步），浏览器 nice 经 `node-settings` 下发、节点只记在内存里并在状态里回显。附录 A 原写 `node-settings` 同时带 `browser_nice` 与 `capacity`，设计 §9.1 原写 renice 随认领下发。
+> - **renice 的对象**（D11）：节点程序的全部 Camoufox 子孙进程、逐个线程，只调高；§7.2 写的“父进程是自己的进程”会漏掉 `camoufox-bin` 起的内容进程。
+> - **上报的确认**（D14）：新停用的端口与自动换的搬动带序号，主控下一次状态查询用 `ack_seq` 确认；协议仍为 1.0，字段只加不改（D12）。状态里的账户数是号池成员数，不是权益档位（D13）。
+> - **状态与重启**（D16、D61）：加了连接中、主机密钥变了、主控密钥被拒绝、重启中等派生状态与阈值（3 次、90 秒、连续 2 次成功恢复）；重启按启动时刻前移判断，期间不报失联。
+> - **装机步骤**（D18，X2、X13、X14）：16 步；`read-admin-token` 排在 `start` 之后（这个文件由节点进程启动时生成，§11.3 排在前面）；`start` 至多等 35 分钟；重试时要 root 的几步从登录重来，其余从失败的那一步续跑。
+> - **程序包**（D23、D24、X15、X42）：glibc 不够时预检失败、让用户手动编一份静态的 `aistudio2api-node`，主控不自己编译；带宽从 `install-bundle` 的上传量出来，没有单独的测速。
+> - **明文提示按 `Origin` 判断**（D21，X8）：宝塔的 nginx 在前面时每个请求都来自 127.0.0.1，按来源地址判断不出来。
+> - **直连管理地址**（D22、D60，X40）：用 `<节点 ID>.localhost` 与节点自己的 Cookie 名；节点的启动日志不再写带令牌的登录地址。
+> - **查看节点**（D29～D32，X6、X19～X21）：请求头与响应头都改为白名单，节点的回答只当数据；`PUT /api/config` 一律拒绝，容量在服务器页改（`PUT /api/cluster/nodes/{id}/capacity`，一个数，D33；这是 §9.4 C5 的接口提前）；查看节点时不显示 API 试用；白名单加上计划写成之后新增的接口。
+> - **设置在服务器页改**（D31）：四个键、主控公钥与关闭主控模式在服务器页，`SettingsPanel.vue` 不动。
+> - **earlyoom 与 sshd**（D37、D38，X30、X31）：预检查 `universe` 仓库、`apt-get update` 之后再核对候选版本；关闭 root 密码登录写 `00-aistudio2api.conf`（sshd 只认第一次出现的取值，§11.2 的 `60-` 会被云镜像的 `50-cloud-init.conf` 盖过），用 `sshd -T` 核对，没有生效就撤回。
+> - **复查时加的安全规则**（D49～D63）：root 不写安装目录里面的东西；安装目录用白名单、上级目录都要属于 root；已有的 `aistudio` 用户不能有附加组与 sudo；sudo 的密码不会进 bash；主控密钥带 `from=` 与 `permitlisten`，一台节点只留一个主控的密钥；预期指纹为常规做法，主机密钥变了时只能用控制台里的新指纹重新确认；不能把主控自己添加为节点；节点给的数据都有上限、先校验再用。
+> - **删除**（D26，X17、X33）：节点上有账户，或安装目录里可能有数据而还查不到账户数时都拒绝（查不到不当作 0）；`wipe` 另删 `run/` 与 `.admin-token`。
+> - **留给 C4、C5 的**：见交接文档第 4 节第 6 条。
+
 - 读码基线：origin/main b19c2bc（只读副本 /home/user/aistudio2api）。本任务没有改动任何已跟踪文件；为验证 SSH 前提写过一个未跟踪探针 `internal/mediastore/zz_probe_plan-cluster_ssh_test.go`，已删除，`git status` 干净。
 - 依据：最终设计 final_design.md、复核 verify.md、额度方案（P1/P2/P3）。
 - 把握分大、中、小；依据标【读码】【探针】【推理】。
@@ -1456,6 +1475,8 @@ sshd 的 fd 上限（ssh.service 默认软限制 1024）不改 sshd 配置，靠
 
 ## 附录 A　节点内部接口（`/internal/cluster/v1/`；只在 node 模式注册；`X-Cluster-Token`；来源须为回环）
 
+> C3 之后有的是 `status`、`claim`（主控还不调用）与 `node-settings`。`NodeStatus` 在 C3 加了 `host`、`accounts`（`total`、`ready`、`pro`、`ultra` 四项，没有下面示例里的 `free`）、`workers`、`inflight`、`browser_nice`、`listen_loopback` 与 `ports` 里的 `report_seq`、`excluded_new`、`auto_moves`（后两个每条带 `seq`），`status` 的请求加了 `ack_seq`；`models` 到 C4。
+
 > C2 实际有的只是 `status`（GET 与 POST）与 `claim`，下表“子批次”一列按 C2 的结果改过（迁出、取包、迁入与暂存、认证更新、`owner` 都在 C4）；字段以 [protocol.md](protocol.md) 的“多服务器：管理接口与节点内部接口”为准（例如认领的回答另有 `assign_digest`、`ahead`、`recovered`、`discarded`、`unowned`，C2 的 NodeStatus 只有 `node_id`、`cluster_proto`、`version`、`state`、`inert_reason`、`service`、`assign_version`、`assign_digest`、`ports`（`owned`、`releasing`、`counts`）、`staged`、`time`、`boot_ms`）。
 
 | 方法 | 路径 | 子批次 | 请求 | 响应 |
@@ -1468,7 +1489,7 @@ sshd 的 fd 上限（ssh.service 默认软限制 1024）不改 sshd 配置，靠
 | POST | `/accounts/staged/commit`、`/accounts/staged/discard` | C4（原计划 C2） | `{"ids":[…],"epoch":1}` | `{"done":[…]}` |
 | POST | `/accounts/auth-update?id=` | C4（原计划 C2） | `application/x-tar`（只含 storage-state.json） | `{"queued":true}` |
 | POST | `/owner` | C4（原计划 C2） | `{"kind":"response|file|video|operation|media","ids":[…]}` | `{"owned":[…]}` |
-| POST | `/node-settings` | C3 | `{"browser_nice":5,"capacity":{…}}` | `{"applied":true}` |
+| POST | `/node-settings` | C3 | `{"browser_nice":5}`（原计划另带 `capacity`；容量改走设置同步） | `{"applied":true,"browser_nice":5}` |
 | GET | `/models?pool=` | C4 | — | 该号池的模型目录加 `digest` |
 
 `accounts/detach` 的 `missing` 为号池里没有、本机磁盘上也没有（账户目录与这个 epoch 的包都没有）的账户，节点同时删掉它在本机 epoch 表里的 active 记录；本机 epoch 表仍是 active、账户目录还在（载入失败）的不报 missing，按号池外迁出（C1 的 `detachUnloaded`）。
@@ -1489,6 +1510,8 @@ NodeStatus（C2 起，逐批补字段）：
 ```
 
 ## 附录 B　分发器 `cluster-ctl`（bash；`set -euo pipefail`；不用 eval；参数正则；所有路径来自 root 所有的 cluster-ctl.conf）
+
+> C3 已实现（`internal/cluster/fleet/ctlscript/cluster-ctl.sh`），命令、格式与退出码以 [protocol.md](protocol.md) 的“节点上的分发器 cluster-ctl（C3）”为准。与下表不同的：没有 `pull-account`（C5）；程序包不收 `VERSION`；`write-node-json` 的上限为 64 KB、`write-launch-env` 为 4 KB；`check-deps` 另输出与主控比对的环境；`wipe` 另删 `run/` 与 `.admin-token`；`start` 一族以 cron 那样的环境在自己的会话里跑 `start.sh`，不带进分发器与 SSH 会话的语言变量。
 
 | 动词 | 参数与正则 | 行为 |
 |---|---|---|

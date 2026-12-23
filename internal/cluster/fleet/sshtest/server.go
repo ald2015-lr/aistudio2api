@@ -91,6 +91,8 @@ type Options struct {
 	AuthMethods []string
 	// KeyboardRounds 为键盘交互依次问的各轮；空为一轮、一个不回显的 "Password: "。每个问题的回答都等于用户的密码才通过
 	KeyboardRounds []KeyboardRound
+	// KeyboardNotAsked 为真时提供键盘交互、但一个问题都不问就拒绝（模拟 KbdInteractiveAuthentication yes 加 UsePAM no 的 sshd）
+	KeyboardNotAsked bool
 	// AfterPassword 为密码对了之后还要的认证（模拟 AuthenticationMethods password,<方法>：密码认证只算部分成功）：
 	// "keyboard-interactive" 按 KeyboardRounds 问，"publickey" 只认用户的公钥；空为密码对了就通过
 	AfterPassword string
@@ -360,9 +362,12 @@ func (s *Server) serverConfig() *ssh.ServerConfig {
 	return config
 }
 
-// keyboard 为键盘交互的认证：按 Options.KeyboardRounds 依次问，每个问题的回答都等于用户的密码才通过
+// keyboard 为键盘交互的认证：按 Options.KeyboardRounds 依次问，每个问题的回答都等于用户的密码才通过；Options.KeyboardNotAsked 时不问就拒绝
 func (s *Server) keyboard(meta ssh.ConnMetadata, client ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
 	s.Counters.Keyboard.Add(1)
+	if s.opts.KeyboardNotAsked {
+		return nil, errors.New("没有能提问的认证后端")
+	}
 	user, ok := s.user(meta.User())
 	if !ok || user.Password == "" {
 		return nil, errors.New("不允许键盘交互")

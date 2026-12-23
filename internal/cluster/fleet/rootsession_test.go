@@ -120,7 +120,7 @@ func TestDialRootPassword(t *testing.T) {
 }
 
 // TestDialRootKeyboardInteractive 服务器只提供键盘交互：答一轮不回显的“密码”提示（英文或中文，前面可以有只带说明的一轮）；
-// 第二轮、问的不是密码、回显的提示都不答，错误为“服务器不接受密码登录”；只提供公钥时也是
+// 第二轮、问的不是密码、回显的提示都不答，错误为“服务器不接受密码登录”；服务器不提问就拒绝、只提供公钥时也是（密码没有发出过）
 func TestDialRootKeyboardInteractive(t *testing.T) {
 	password := testPassword(t, "kbd")
 	users := map[string]sshtest.User{"root": {Password: password}}
@@ -154,7 +154,8 @@ func TestDialRootKeyboardInteractive(t *testing.T) {
 		"回显的提示":  {AuthMethods: keyboard, KeyboardRounds: []sshtest.KeyboardRound{{Prompts: []string{"Password: "}, Echos: []bool{true}}}},
 		"密码之外还问别的": {AuthMethods: keyboard, KeyboardRounds: []sshtest.KeyboardRound{
 			{Prompts: []string{"Password: ", "Token: "}}}},
-		"只提供公钥": {AuthMethods: []string{"publickey"}},
+		"不提问就拒绝": {AuthMethods: keyboard, KeyboardNotAsked: true},
+		"只提供公钥":  {AuthMethods: []string{"publickey"}},
 	}
 	for name, opts := range refused {
 		t.Run(name, func(t *testing.T) {
@@ -176,8 +177,8 @@ func TestDialRootKeyboardInteractive(t *testing.T) {
 }
 
 // TestDialRootWrongPassword 密码不对：错误全文为“认证失败”（类别 auth_failed），不带密码。服务器同时提供两种方法时两种都试过；
-// 认证失败次数到了上限（MaxAuthTries）、服务器发来断开消息时也是“认证失败”；密码不对之后键盘交互问的不是密码（验证码）时，
-// 密码已经被拒过，仍是“认证失败”
+// 认证失败次数到了上限（MaxAuthTries）、服务器发来断开消息时也是“认证失败”；密码不对之后键盘交互问的不是密码（验证码），或者不提问就
+// 拒绝（sshd 开着键盘交互、没有 PAM）时，密码已经被拒过，仍是“认证失败”
 func TestDialRootWrongPassword(t *testing.T) {
 	password, wrong := testPassword(t, "right"), testPassword(t, "wrong")
 	verification := []sshtest.KeyboardRound{{Prompts: []string{"Verification code: "}}}
@@ -186,6 +187,7 @@ func TestDialRootWrongPassword(t *testing.T) {
 		methods            []string
 		maxTries           int
 		rounds             []sshtest.KeyboardRound
+		notAsked           bool
 		password, keyboard int64
 	}{
 		{name: "两种都提供", password: 1, keyboard: 1},
@@ -196,10 +198,11 @@ func TestDialRootWrongPassword(t *testing.T) {
 		{name: "只有密码、失败一次就断开", methods: []string{"password"}, maxTries: 1, password: 1},
 		{name: "只有键盘交互、失败一次就断开", methods: []string{"keyboard-interactive"}, maxTries: 1, keyboard: 1},
 		{name: "密码不对之后键盘交互问验证码", rounds: verification, password: 1, keyboard: 1},
+		{name: "密码不对之后键盘交互不提问就拒绝", notAsked: true, password: 1, keyboard: 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			node := newRootNode(t, sshtest.Options{AuthMethods: c.methods, MaxAuthTries: c.maxTries, KeyboardRounds: c.rounds,
-				Users: map[string]sshtest.User{"root": {Password: password}}})
+				KeyboardNotAsked: c.notAsked, Users: map[string]sshtest.User{"root": {Password: password}}})
 			session, err := node.dial(t, "root", wrong)
 			if err == nil {
 				session.Close()
@@ -243,6 +246,7 @@ func TestDialRootSecondFactor(t *testing.T) {
 			KeyboardRounds: []sshtest.KeyboardRound{{Prompts: []string{"Verification code: "}}}},
 		"再问两轮": {AuthMethods: passwordOnly, AfterPassword: "keyboard-interactive",
 			KeyboardRounds: []sshtest.KeyboardRound{{Prompts: []string{"Password: "}}, {Prompts: []string{"Password: "}}}},
+		"再要键盘交互、不提问就拒绝": {AuthMethods: passwordOnly, AfterPassword: "keyboard-interactive", KeyboardNotAsked: true},
 		"再要公钥": {AuthMethods: passwordOnly, AfterPassword: "publickey"},
 	} {
 		t.Run(name, func(t *testing.T) {

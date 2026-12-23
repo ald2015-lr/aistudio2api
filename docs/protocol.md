@@ -1577,7 +1577,7 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | IP 池固定分配 | `POST /api/proxy/pool/fixed/rebalance`、`POST /api/proxy/pool/fixed/ports/{port}/reassign`、`POST /api/proxy/pool/fixed/ports/{port}/restore`、`POST /api/proxy/pool/fixed/auto/resume`、`POST /api/proxy/pool/fixed/accounts/{id}/rotate` |
 | 冷却与请求 | `GET /api/cooldowns`、`GET /api/requests`、`POST /api/requests/{id}/cancel` |
 | 号池额度一览 | `GET /api/quota/overview`（管理服务没有实现时 404） |
-| 多服务器 | `GET /api/cluster/summary`、`GET /api/cluster/settings`、`PUT /api/cluster/settings`（主控有这三个，节点只有 `summary`；集群模式关闭时与其他没有注册的路径一样 404，见下文“多服务器：管理接口与节点内部接口”） |
+| 多服务器 | `GET /api/cluster/summary`、`GET /api/cluster/settings`、`PUT /api/cluster/settings`、`POST /api/cluster/settings/sync`、`POST /api/cluster/nodes/probe`、`GET /api/cluster/nodes`、`POST /api/cluster/nodes`、`GET /api/cluster/nodes/{id}`、`DELETE /api/cluster/nodes/{id}`、`POST /api/cluster/nodes/{id}/provision/retry`、`POST /api/cluster/nodes/{id}/restart`、`POST /api/cluster/nodes/{id}/reveal-admin`、`PUT /api/cluster/nodes/{id}/capacity`（主控有这些，节点只有 `summary`；集群模式关闭时与其他没有注册的路径一样 404，见下文“多服务器：管理接口与节点内部接口”）；主控上其余接口带 `X-Cluster-Node` 时转发到节点，见下文“查看节点” |
 | 403 无权限账户与组织停用账户 | `GET /api/accounts/permission-denied`、`POST /api/accounts/permission-denied/clear`、`POST /api/accounts/org-disabled/clear` |
 | 需要登录记录 | `GET /api/accounts/auth-records`、`POST /api/accounts/auth-records/clear`（管理服务没有实现时 404） |
 | 出口限流判定 | `POST /api/egress/{id}/withdraw`、`POST /api/egress/{id}/resume` |
@@ -1613,7 +1613,8 @@ server content 的 index `0/1/2/4/5/6` 分别为 model content、turn complete�
 | `GET /api/cooldowns` | 200 | `{"cooldowns":[AdminCooldown,...],"seq"?:N}`，`seq` 同 `GET /api/accounts` |
 | `GET /api/quota/overview` | 200 | `AdminQuotaOverview`；读 keepWarm 约每 30 秒统计一次的缓存（与 `primary_supply` 同一周期），不在请求里扫描账户；生成服务没有运行时为 `{"running":false,"pools":[]}`，运行中还没有统计结果时 `pools` 为空数组 |
 | `GET /api/cluster/summary` | 200 | 主控为 `{"mode":"controller","controller_id":"c-…","nodes":N,"local_accounts":N,"warnings":[…]}`，节点为 `{"mode":"node","node_id":"n-…","controller_id":"c-…","claimed":bool,"inert_reason":"…"}`，见下文“多服务器：管理接口与节点内部接口” |
-| `GET /api/cluster/settings`、`PUT /api/cluster/settings` | 200 | `{"mode":"controller"}`（只有主控）；`PUT` 的请求为 `{"mode":"off"}`，返回热切换之后的设置，见下文“多服务器：管理接口与节点内部接口” |
+| `GET /api/cluster/settings`、`PUT /api/cluster/settings` | 200 | 主控的全部多服务器设置（模式、四个容量键、主控公钥等）；`PUT` 只改请求里写了的项，关闭主控模式之后为 `{"mode":"off"}`，见下文“多服务器：管理接口与节点内部接口” |
+| `/api/cluster/nodes*`、`POST /api/cluster/settings/sync` | 200 或 202 | 服务器页的节点接口（只有主控），见下文“服务器页的节点接口” |
 | `GET /api/accounts/permission-denied` | 200 | `{"accounts":[AdminPermissionDenied,...],"org_disabled":[AdminOrgDisabled,...]}`，`accounts` 按最近一次 403 从新到旧；`org_disabled` 为组织停用 AI Studio 的账户（见下文“组织停用 AI Studio 的账户”） |
 | `POST /api/egress/{id}/withdraw`、`resume` | 200 | `AdminStatus`（动作后的最新状态）；`{id}` 为 `AdminEgress.id`。`withdraw` 撤销该出口的判定，30 分钟内不再判定（交回逐级冷却），`resume` 取消撤销、回到 `normal`；只改内存，不落盘、不是配置项。没有这个出口或管理端不支持时 404 |
 | `POST /api/accounts/org-disabled/clear` | 200 | 请求体同下一行；清除组织停用状态、立即恢复调度，返回 `{"cleared":<清除的账户数>}` |
@@ -1880,7 +1881,7 @@ Chrome 导入列表按 `Preferences.account_info` 中的 Gaia ID 与邮箱逐个
 | 409 | `account_busy`、`account_exists`、`account_directory_leftover` |
 | 上游状态或 502 | `upstream_error` |
 
-多服务器的管理错误码（`cluster_unclaimed`、`cluster_node_inert`、`cluster_node_managed`、`cluster_node_key_managed`、`cluster_node_mode_managed`、`cluster_nodes_hold_accounts`、`cluster_mode_from_environment`，以及这些接口用到的 `invalid_config`、`config_unreadable`）见下文“多服务器：管理接口与节点内部接口”。
+多服务器的管理错误码（`cluster_unclaimed`、`cluster_node_inert`、`cluster_node_managed`、`cluster_node_key_managed`、`cluster_node_mode_managed`、`cluster_nodes_hold_accounts`、`cluster_mode_from_environment`，以及这些接口用到的 `invalid_config`、`config_unreadable`）与服务器页、查看节点的错误码见下文“多服务器：管理接口与节点内部接口”。
 
 运行状态机如下。目录缓存为 `runtime/model-catalogs/` 下的写盘缓存，后台同步只低速刷新缺失、不一致、失败待重试与过期的账户：
 
@@ -2132,27 +2133,30 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 
 ### 多服务器：管理接口与节点内部接口
 
-多服务器（`CLUSTER_MODE`，见 README“多服务器（预览）”、[cluster.md](cluster.md)、[development.md](development.md#多服务器模式与认领闸门c2)）在 C2 有两组接口：管理接口 `/api/cluster/*`（与其他管理接口同一条处理链：同源检查 → 管理令牌或密码 → 控制面中间件（`no-store`、正文上限），`clusterControl` 包在原路由外面）与节点内部接口 `/internal/cluster/v1/*`（只在节点上注册，主控经本机隧道调用；主控的这一侧与装机在 C3、C4）。集群模式关闭时 `clusterControl` 原样交给原路由（`/api/cluster/*` 与其他没有注册的路径一样 404），不注册 `/internal/cluster/v1/`（请求照旧落到管理页），公开 API 的处理链也没有惰性节点那一层：与加入多服务器之前逐字节相同。
+多服务器（`CLUSTER_MODE`，见 README“多服务器（预览）”、[cluster.md](cluster.md)、[development.md](development.md#多服务器模式与认领闸门c2)）有两组接口：管理接口 `/api/cluster/*`（与其他管理接口同一条处理链：同源检查 → 管理令牌或密码 → 控制面中间件（`no-store`、正文上限），`clusterControl` 包在原路由外面）与节点内部接口 `/internal/cluster/v1/*`（只在节点上注册，主控经 SSH 隧道调用）。C2 有摘要、设置、状态与认领，C3 加服务器页的节点接口、查看节点、`node-settings` 与节点上的分发器（各在下面单独的一小节）；认领的调用方、账户迁移与请求转发在 C4。集群模式关闭时 `clusterControl` 原样交给原路由（`/api/cluster/*` 与其他没有注册的路径一样 404），不注册 `/internal/cluster/v1/`（请求照旧落到管理页），公开 API 的处理链也没有惰性节点那一层：与加入多服务器之前逐字节相同。
 
 管理接口：
 
 | 方法与路径 | 模式 | 成功时 |
 | --- | --- | --- |
-| `GET /api/cluster/summary` | 主控、节点 | 主控：`{"mode":"controller","controller_id":"c-…","nodes":0,"local_accounts":N,"warnings":[]}`。`nodes` 为 `state.json` 里登记的节点数（C3 起才有），`local_accounts` 为归属表里属于本机的账户数（含目录已被手动删掉、记录还在的），`warnings` 为以主控启动或热开启时的权限修正提示、归属表上次没写完（已重新写好）与 IP 池为静态不固定的提示（相同的只列一次，没有时为 `[]`）。节点：`{"mode":"node","node_id":"n-…","controller_id":"c-…","claimed":false,"inert_reason":"unclaimed"}`。`inert_reason` 为 `unclaimed`（等主控认领）或永久惰性的原因 `mode_mismatch`、`identity_missing`、`identity_invalid`、`epochs_invalid`，认领之后为空串；身份缺失或无效时两个 ID 为空串 |
-| `GET /api/cluster/settings` | 主控 | `{"mode":"controller"}` |
-| `PUT /api/cluster/settings` | 主控 | 请求 `{"mode":"off"}`：在写 `.env` 的锁内只把 `CLUSTER_MODE` 改为 `off`（`config.SaveClusterSettings`：其余配置键按文件里原有的值写回，不并入进程环境变量、不补写文件里没有的键；与管理页保存一样按配置键的顺序整体重写，注释与程序不认识的键去掉），写一行 `多服务器设置已保存`，放开锁之后热切换（关闭主控模式），返回热切换之后的设置 `{"mode":"off"}`。`{"mode":"controller"}` 不写文件，返回当前设置。请求里不认识的字段忽略 |
+| `GET /api/cluster/summary` | 主控、节点 | 主控：`{"mode":"controller","controller_id":"c-…","nodes":0,"local_accounts":N,"warnings":[]}`。`nodes` 为 `state.json` 里登记的节点数，`local_accounts` 为归属表里属于本机的账户数（含目录已被手动删掉、记录还在的），`warnings` 为以主控启动或热开启时的权限修正提示、归属表上次没写完（已重新写好）与 IP 池为静态不固定的提示，另有节点管理的提示（权限修正、某台节点的秘密文件读不出来、删除节点时本机的文件没有删干净；相同的只列一次，没有时为 `[]`）。节点：`{"mode":"node","node_id":"n-…","controller_id":"c-…","claimed":false,"inert_reason":"unclaimed"}`。`inert_reason` 为 `unclaimed`（等主控认领）或永久惰性的原因 `mode_mismatch`、`identity_missing`、`identity_invalid`、`epochs_invalid`，认领之后为空串；身份缺失或无效时两个 ID 为空串 |
+| `GET /api/cluster/settings` | 主控 | 全部设置：`{"mode":"controller","browsers_per_core":3,"browser_mem_gb":0.9,"mem_reserve_gb":6,"browser_nice":5,"from_environment":[],"public_key":"ssh-ed25519 … aistudio2api-controller-c-…","fingerprint":"SHA256:…","mode_invalid_in_file":false}`。四个容量键为生效值（`.env` 与进程环境变量；没有设置或写错时为默认值 3、0.9、6、5）；`from_environment` 为进程环境变量里设了（去掉首尾空白后不为空）、不能在线修改的多服务器键名（按名字排序）；`public_key`、`fingerprint` 为主控公钥行与指纹，第一次添加服务器之前为空串；`mode_invalid_in_file` 为 `.env` 里的 `CLUSTER_MODE` 写错了（主控因 `state.json` 照常运行）。只读：不建目录、不改权限 |
+| `PUT /api/cluster/settings` | 主控 | 只改请求里写了的项：`mode`、`browsers_per_core`（1～16 的整数）、`browser_mem_gb`（0.2～8）、`mem_reserve_gb`（0～64）、`browser_nice`（0～19 的整数），一项都没写时 400。在写 `.env` 的锁内读文件里的多服务器设置、只改要改的键再整体写回（`config.SaveClusterSettings`：其余配置键与没写的多服务器键按文件里原有的值写回，不并入进程环境变量、不补写文件里没有的键；与管理页保存一样按配置键的顺序整体重写，注释与程序不认识的键去掉）；取值与文件里的相同时不写。每个改了的键写一行 `多服务器设置已保存 | <键>=<值>`，写了文件时审计 `settings.update`，放开锁之后热切换。返回热切换之后的全部设置（同 `GET`）；`{"mode":"off"}` 关闭主控模式，返回 `{"mode":"off"}`。`{"mode":"controller"}` 只在 `.env` 里的模式写错了时写进文件。请求里不认识的字段忽略 |
 
-节点上的 `/api/cluster/settings`、两个接口方法不对与其他 `/api/cluster/` 路径都交给原路由（404）。错误为管理接口的 `{"error":{"code","message"}}`（中文文案，不带服务器上的绝对路径）：
+节点上除 `summary` 以外的 `/api/cluster/` 路径、主控上方法不对与没有的路径都交给原路由（404）。错误为管理接口的 `{"error":{"code","message"}}`（中文文案，不带服务器上的绝对路径）：
 
 | HTTP | code | message | 出现在 |
 | ---: | --- | --- | --- |
 | 400 | `invalid_request` | 解析错误 | `PUT /api/cluster/settings` 的请求体不是合法 JSON |
-| 400 | `invalid_config` | `CLUSTER_MODE 必须是 off、controller 或 node` | `PUT /api/cluster/settings` 的 `mode` 为空或不认识 |
+| 400 | `invalid_config` | `CLUSTER_MODE 必须是 off、controller 或 node` | `PUT /api/cluster/settings` 的 `mode` 为空或不认识，或五项都没写 |
+| 400 | `invalid_config` | 键与范围，如 `CLUSTER_BROWSER_NICE 必须是 0 到 19 的整数` | `PUT /api/cluster/settings` 的容量键取值不对（不回显取值） |
 | 400 | `invalid_config` | 账户目录的要求，如 `集群模式要求账户目录（AISTUDIO_AUTH_STATES）是单个目录，不能是逗号分隔的多个路径` | 主控的 `PUT /api/config` 把 `auth_states` 改成多个路径、单个认证文件或某个账户目录本身（`.env` 不改） |
 | 409 | `cluster_node_mode_managed` | `节点模式只能由主控装机写入` | `PUT /api/cluster/settings {"mode":"node"}` |
 | 409 | `cluster_mode_from_environment` | `CLUSTER_MODE 由进程环境变量设置，要在启动环境里修改` | `{"mode":"off"}`，而进程环境变量的 `CLUSTER_MODE` 去掉首尾空白后不为空 |
-| 409 | `cluster_nodes_hold_accounts` | `还有节点持有账户，不能关闭主控模式` | `{"mode":"off"}`，而归属表里有属于节点的账户（C2 还没有节点，不会出现） |
-| 409 | `config_unreadable` | `现有配置文件读取失败，未保存（请先修正 .env）: <错误>` | `{"mode":"off"}`，而现有 `.env` 读不出来 |
+| 409 | `cluster_setting_from_environment` | `<键> 由进程环境变量设置，要在启动环境里修改` | `PUT /api/cluster/settings` 要改的容量键在进程环境变量里设了 |
+| 409 | `cluster_mode_invalid_in_file` | `.env 里的 CLUSTER_MODE 写错了：请同时选择模式一起保存，或先改正 .env` | `PUT /api/cluster/settings` 没有写 `mode`，而文件里的模式写错了（不写文件） |
+| 409 | `cluster_nodes_hold_accounts` | `还有节点持有账户，不能关闭主控模式` | `{"mode":"off"}`，而归属表里有属于节点的账户（账户从 C4 起才分给节点，C3 不会出现）。只登记了节点、节点上没有账户时可以关闭 |
+| 409 | `config_unreadable` | `现有配置文件读取失败，未保存（请先修正 .env）: <错误>` | `PUT /api/cluster/settings`，而现有 `.env` 读不出来（`GET` 为 `现有配置文件读取失败（请先修正 .env）: <错误>`） |
 | 409 | `cluster_unclaimed` | `集群节点：等待主控分配，认领之后按 AUTO_START 启动` | 认领之前的节点上 `POST /api/control/start`（在设置“期望运行”之前拒绝；进程启动时节点不自动启动） |
 | 409 | `cluster_node_inert` | `集群节点：节点保持惰性，不会启动生成服务 \| 原因=<中文原因>` | 永久惰性的节点上启动生成服务 |
 | 409 | `cluster_node_managed` | `集群节点：账户由主控管理，不能在节点上添加、导入或删除` | 节点上 `POST /api/accounts`、`POST /api/accounts/import/chrome`、`DELETE /api/accounts/{id}`、`POST /api/accounts/bulk-delete` |
@@ -2169,7 +2173,8 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 | 方法与路径 | 请求 | 成功时 |
 | --- | --- | --- |
 | `GET /internal/cluster/v1/status` | — | 200 `NodeStatus` |
-| `POST /internal/cluster/v1/status` | 正文可选（64 KiB 以内）：`{"controller_id":"c-…","cluster_proto":"1.0"}`，写了的字段由节点校验（不对时与认领相同的 409） | 200 `NodeStatus` |
+| `POST /internal/cluster/v1/status` | 正文可选（64 KiB 以内）：`{"controller_id":"c-…","cluster_proto":"1.0","ack_seq":12}`，前两项写了的由节点校验（不对时与认领相同的 409）；`ack_seq` 见下面“端口变化的确认收到” | 200 `NodeStatus` |
+| `POST /internal/cluster/v1/node-settings` | `{"browser_nice":5}`（必填，64 KiB 以内；C3） | 200 `{"applied":true,"browser_nice":5}` |
 | `POST /internal/cluster/v1/claim` | `Claim`（16 MiB 以内） | 200 `ClaimResult` |
 
 其余路径与方法回 404 `not_found`（`集群：没有这个节点内部接口`），包括计划附录 A 里的 `accounts/detach`、`accounts/bundle`、`accounts/attach`、`accounts/staged/commit`、`accounts/staged/discard`、`accounts/auth-update` 与 `owner`（C4）。正文超过上限 413 `request_too_large`，读不出来或不是 JSON 400 `invalid_request`，不认识的字段忽略。每个响应带 `Cache-Control: no-store`；错误为 `{"error":{"code","message"}}`（中文文案，不带服务器上的绝对路径，令牌从不回显），状态码与代码取错误本身，没有时 500 `internal`。回答里的列表一律写成 `[]`、端口计数写成 `{}`，不写 `null`。协议版本 `cluster_proto` 为 `主版本.次版本`（本机 `1.0`）：主版本不同的两端不对接，次版本只增加对端可以忽略的字段。
@@ -2182,7 +2187,7 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
  "browser_nice":5,"settings_digest":"sha256:<sha256>"}
 ```
 
-- 校验（400 `invalid_request`，文案只回显账户 ID 与端口）：`assign_version` 至少为 1；账户不超过 100000 个，ID 合规、epoch 至少为 1、不重复；`owned_ports`、`spare_ports` 都在 1～65535、各自不重复（同一个端口可以同时出现在两边，本机拥有的端口为两者的并集）；`browser_nice` 可选，-20～19（C3 起应用，C2 只校验）；`settings_digest` 可选，C2 忽略。
+- 校验（400 `invalid_request`，文案只回显账户 ID 与端口）：`assign_version` 至少为 1；账户不超过 100000 个，ID 合规、epoch 至少为 1、不重复；`owned_ports`、`spare_ports` 都在 1～65535、各自不重复（同一个端口可以同时出现在两边，本机拥有的端口为两者的并集）；`browser_nice` 可选，-20～19（只校验、不应用：节点上浏览器的 nice 经 `node-settings` 下发）；`settings_digest` 可选，C2 忽略。
 - 之后依次：永久惰性的节点 409 `node_inert`（`集群节点：节点保持惰性（<中文原因>），不接受认领`）；`controller_id` 与 `node.json` 里的不同 409 `controller_mismatch`（`集群：认领来自另一个主控`）；`cluster_proto` 写法不对或主版本不同 409 `proto_mismatch`（`集群：协议主版本不同（本机 1.0）`）；另一个认领正在进行时 409 `node_busy`（`集群节点：正在认领或迁移，稍后重试`，不排队）。
 - 第一次认领（节点还是惰性实例）：对账（不归本机或本机 epoch 比认领的小的账户目录移进 `runtime/cluster/stale/`，不联系上游）→ 按认领设好本机拥有的端口 → 装配真实账户目录的实例并换上 → 按 `AUTO_START` 启动。对账或装配失败时 500 `claim_failed`（`集群节点：认领失败：<原因>`），节点保持惰性，可以再发。认领不随请求取消（主控断开、超时时节点照样做完，之后查询状态或重发），只有进程退出打断装配；认领期间在节点的管理页按了停止的，认领照常完成、不按 `AUTO_START` 启动。回答在这些步骤都做完之后才返回：`AUTO_START=true` 时包括生成服务启动（准备模型目录，没有目录缓存时等第一个账户读取目录），启动失败只写日志、认领照常成功。
 - 已认领的节点再收到认领：`assign_version` 比已认领的小时 409 `assign_version_older`（`集群：分配版本比本机已认领的旧`）；扫描不了账户目录时 500 `claim_failed`、什么都不改；否则只重设本机端口、按 epoch 表与账户目录对照差异，不移动文件、不重新装配（不再分配给本机的账户照常运行，在 `unowned` 里报告）。
@@ -2209,9 +2214,184 @@ OpenAI Chat 与 Anthropic 省略转换后没有 parts 的空历史消息；纯�
 
 - `state` 为 `inert`（另带 `inert_reason`）或 `claimed`（不写 `inert_reason`）；`service` 为生成服务的状态（与管理接口的相同）；`assign_version`、`assign_digest` 只在已认领时有值（惰性时为 0 与空串）。
 - `assign_digest` 为 `sha256:` 加 sha256（按 ID 排序的 `a <账户> <epoch>\n`，再接按端口排序、去重的 `p <端口>\n`）的十六进制（`cluster.AssignmentDigest`）。节点按它持有的账户（epoch 表里 active、账户目录里也在）与本机拥有的端口计算，主控按归属表里这个节点 active 的账户与没有停用的已分配、备用端口计算（`Tables.Digest`）：两者相同当且仅当节点按认领持有账户与端口，有 `missing`、`ahead` 的账户时不同，主控据此重发认领。扫描不了账户目录时为空串（与主控的一定不同）。
-- `ports` 为本机拥有与正在交出的端口（升序）与各端口上的固定账户数（键为十进制端口号）；只读，不取走待上报的端口变化（新停用的端口与自动换的搬动要主控确认收到之后才能清空，C3 加）。
+- `ports` 为本机拥有与正在交出的端口（升序）与各端口上的固定账户数（键为十进制端口号）；只读，不取走待上报的端口变化（新停用的端口与自动换的搬动要主控确认收到之后才清掉，见下面“端口变化的确认收到”）。
 - `version` 为可执行文件的 sha256（读不出来时为空串）、构建信息里的提交与是否有未提交的改动（进程里只算一次）；`time` 为节点的当前时刻（UTC），`boot_ms` 为进程启动以来的毫秒数。
-- 状态查询不取认领的锁，认领装配期间照常回答；已认领时每次查询为分配摘要列一次账户目录。主机指标、账户与 Worker 计数、模型表等字段 C3、C4 起追加。
+- 状态查询不取认领的锁，认领装配期间照常回答；已认领时每次查询为分配摘要列一次账户目录。C3 追加的字段见下面一小节，模型表等 C4 起追加。
+
+#### 服务器页的节点接口（C3）
+
+只在主控上、与管理接口同一条处理链；设计见 [development.md](development.md#多服务器-ssh-通道装机与节点查看c3)，页面上的用法见 README“多服务器（预览）”。节点 ID 为 `n-` 加 8 位小写十六进制。列表没有内容时写 `[]`，回答里没有密码、节点令牌、API Key 与管理令牌（显示直连管理地址除外）。
+
+| 方法与路径 | 请求 | 成功时 |
+| --- | --- | --- |
+| `POST /api/cluster/nodes/probe` | `{"host":"…","ssh_port":22}` | 200 `ClusterProbeResult`。只做 SSH 的密钥交换（15 秒），不发用户名与任何凭据 |
+| `POST /api/cluster/nodes` | `ClusterAddNodeInput` | 202 `{"node_id":"n-…","state":"provisioning"}`，装机在后台进行 |
+| `POST /api/cluster/nodes/{id}/provision/retry` | `ClusterRetryInput` | 202，同上 |
+| `GET /api/cluster/nodes` | — | 200 `ClusterNodesDTO`：本机一行、各节点一行（按添加的时刻）、告警与主控公钥 |
+| `GET /api/cluster/nodes/{id}` | — | 200 `ClusterNodeDetail`：节点行加 16 步的进度与输出、预检信息、环境比对、最近一次设置同步 |
+| `POST /api/cluster/nodes/{id}/restart` | 无正文 | 202 `{"node_id":"n-…","op":"restart"}`，重启节点进程（不是机器） |
+| `DELETE /api/cluster/nodes/{id}` | `?wipe=1`（默认）删掉节点上的账户、运行数据、日志、`.env` 与 `.admin-token`，`?wipe=0` 保留；`?force=1` 不连节点、只删本机的记录。取值只认 `0`、`1`、`false`、`true` | 202 `{"node_id":"n-…","op":"delete"}` |
+| `POST /api/cluster/nodes/{id}/reveal-admin` | 无正文 | 200 `{"local_url":"http://n-….localhost:22048/?admin_token=<节点的管理令牌>","ssh_hint":"ssh -N -L 22048:127.0.0.1:2048 -p 22 root@…","local_port":22048}`。带完整的节点管理令牌，是“密钥只显示后 4 位”的唯一例外：回答另带 `Pragma: no-cache`，写审计，不写日志、不发事件。`local_port` 为 20000 + 节点端口 % 10000 |
+| `PUT /api/cluster/nodes/{id}/capacity` | `{"override":N}`，0～512，0 为按公式 | 200 改过的节点行；随即把新的 Worker 上限同步到这台节点 |
+| `POST /api/cluster/settings/sync` | 无正文 | 200 `{"nodes":[ClusterSyncNode,…]}`。先按 `.env` 重新读主控的设置，再同步全部节点，等都做完才回答（各台并行，每台至多 30 秒）；装机中与删除中的节点不列出 |
+
+重启、删除、装机的进度在节点行的 `op`（`{"name":"provision|restart|delete","state":"running|done|failed","error":"…","started":"…"}`）与管理事件流的 `cluster` 事件里：`{"type":"cluster","data":{"node_id":"n-…","kind":"state|provision|op|removed"}}`，只有主控发，页面收到后重新读节点列表。每台节点同时只有一个这样的操作。
+
+探测（`ClusterProbeResult`）：
+
+```json
+{"probe_id":"p-…","addr":"node1.example.com:22","key_type":"ssh-ed25519","fingerprint":"SHA256:…",
+ "known":false,"changed":false,"known_node":"","same_key_as":"","expires_in":600}
+```
+
+`probe_id` 在 `expires_in` 秒内用一次，主控内存里至多留 32 个。`known`、`changed` 为 `known_hosts` 里登记着同一把、不同的主机密钥；`known_node` 为同一地址已添加的节点名称；`same_key_as` 为主机密钥与它相同的另一台节点（多半是同一镜像克隆的）。
+
+添加（`ClusterAddNodeInput`；正文至多 64 KiB）：
+
+```json
+{"probe_id":"p-…","fingerprint_confirmed":"SHA256:…","expected_fingerprint":"SHA256:…",
+ "user":"root","password":"…","name":"","install_dir":"/opt/aistudio2api","capacity_override":0,
+ "auto_assign":false,"disable_root_password_login":false,"ufw_controller_only":false,
+ "plaintext_ack":false,"fingerprint_unverified_ack":false,"controller_ip_changes":false}
+```
+
+- `user` 空为 `root`，`install_dir` 空为 `/opt/aistudio2api`（只能在 `/opt`、`/srv`、`/data`、`/www/wwwroot` 下面），`name` 空为 `n<k>`（1～32 个汉字、字母、数字与 `._-`，不能重复）。`auto_assign` 只记下，C3 不起作用。
+- `fingerprint_confirmed` 为页面上确认的、探测到的指纹；`expected_fingerprint` 为从服务商控制台看到的指纹，不填时要 `fingerprint_unverified_ack` 为真。
+- 页面不是经 HTTPS 或本机打开时要 `plaintext_ack` 为真。按浏览器的 `Origin` 判断：协议为 `https`，或主机为 `127.0.0.1`、`::1`、`localhost`；没有 `Origin`（不是浏览器）时看这一跳有没有 TLS、是不是来自回环地址。
+- `controller_ip_changes` 为真时节点上的主控密钥不限制来源（不写 `from=`）。
+- `password` 只用一次：读进内存之后正文的缓冲立即清零，装机的第 5 步（`verify-key`）成功之后、任何失败或取消时清零；不写日志、不写文件、没有接口返回它。
+
+重试（`ClusterRetryInput`）：`{"password":"…","probe_id":"…","fingerprint_confirmed":"…","expected_fingerprint":"…","plaintext_ack":false}`，都可以不写。有三种用法：
+
+- 装机的某一步失败（`provision_failed`，或就绪之后又重新装机时失败）：失败的步骤要用 root 时（节点行的 `provision.need_root` 为真）要 `password`，从第 2 步（`login`）重来；否则从失败的那一步继续，不要密码（带了的密码在回答之前清零）。
+- 主控密钥被拒绝（`key_refused`）：要 `password`。
+- 主机密钥变了（`host_key_changed`）：另要对这台节点地址的新探测、`fingerprint_confirmed` 与 `expected_fingerprint`（不接受“无法核对”）；换上新的主机密钥之后，再重试只要密码。
+
+后两种都从第 2 步重来，重跑要 root 的 4 步与 `connect`，已经做完的其他步骤不动；预检沿用原来的节点端口。
+
+节点行（`ClusterNodeRow`）：
+
+```json
+{"id":"n-0a1b2c3d","name":"n1","host":"node1.example.com","ssh_port":22,"state":"ready",
+ "install_dir":"/opt/aistudio2api","node_port":2048,"key_type":"ssh-ed25519","fingerprint":"SHA256:…",
+ "version":{"sha256":"<sha256>","revision":"<提交>","modified":false,"shipped_sha256":"<sha256>",
+            "match":true,"controller_newer":false},
+ "host_stats":{"cpus":8,"load1":0.2,"cpu_busy":0.01,"mem_total_mb":15998,"mem_avail_mb":14802,
+               "disk_free_mb":70211,"camoufox_procs":0},
+ "accounts":{"total":0,"ready":0,"pro":0,"ultra":0},"workers":{"warm":0,"busy":0,"limit":4},
+ "capacity":8,"capacity_override":0,"rtt_ms":31,"clock_skew_ms":-4,"browser_nice":5,"last_error":"",
+ "provision":{"state":"done","step":"","failed_step":"","need_root":false},
+ "op":{"name":"provision","state":"done","error":"","started":"2026-12-24T08:00:00Z"},
+ "alerts":[],"auto_assign":false,"port_reports":0,"restart_required":false}
+```
+
+- `state` 为派生状态，按这个顺序第一个成立的为准：`deleting` 删除中、`provisioning` 装机中、`provision_failed` 装机失败（还没有连上过；连上之后才失败的按下面的状态，另带告警 `provision_incomplete`）、`host_key_changed` 主机密钥变了、`key_refused` 主控密钥被拒绝、`restarting` 重启中、`connecting` 连接中、`lost` 失联（90 秒没有成功的状态查询）、`suspect` 疑似失联（保活或状态查询连续失败 3 次，或控制连接断开；之后连续成功 2 次才恢复）、`incompatible` 协议不兼容、`running` 运行、`waiting_claim` 等待认领、`ready` 就绪、`inert` 惰性。`running` 与 `waiting_claim` 要节点上有账户，C3 不会出现。
+- `version`、`host_stats`、`accounts`、`workers`、`rtt_ms`、`clock_skew_ms`、`browser_nice` 在还没有成功的状态查询（或节点没有报）时为 `null`；`op` 在主控这次运行以来还没有操作时为 `null`。`accounts` 为号池成员数，不是权益档位；`match` 为节点运行的程序与装机时下发的相同，`controller_newer` 为主控自己的程序已经与下发的不同。
+- `capacity` 为节点的容量（覆盖值优先，否则按公式），`last_error` 为最近一次状态查询失败的原因，`port_reports` 为记下的端口变化条数，`restart_required` 为同步过去的设置要重启节点进程才生效。
+- `provision.state` 为 `pending`、`running`、`failed` 或 `done`。
+- `alerts` 的元素为 `{"code":"…","node":"n-…","message":"…"}`，`code` 有：`capacity_too_small`、`clock_skew`（偏差超过 2 秒）、`clock_skew_no_assign`（超过 30 秒）、`controller_newer`、`env_parity`、`fingerprint_unverified`、`host_key_changed`、`key_refused`、`listen_not_loopback`、`node_bad_status`、`node_inert`、`node_too_old`、`other_controller_removed`、`proto_mismatch`、`provision_incomplete`、`version_mismatch`；节点列表总的 `alerts` 另有 `controller_warning`（主控自己的提示，`node` 为空串）。
+
+节点列表为 `{"controller":{"controller_id","version","host_stats","accounts","workers","capacity"},"nodes":[…],"alerts":[…],"public_key":"…","fingerprint":"…"}`：`controller` 为“本机”一行，容量只作参考（C3 不改主控自己的上限）。
+
+节点详情在节点行之外：
+
+- `provision` 另带 `steps` 与 `updated`。`steps` 为 16 步，每步 `{"name","state","category","error","started","finished","output","warnings","note","need_root"}`，`state` 为 `pending`、`running`、`done`、`failed` 或 `skipped`；`output` 为打过码的末尾 200 行，每行至多 1000 个字符。步骤依次为 `probe`、`login`、`preflight`、`root-setup`、`verify-key`（这 5 步的 `need_root` 为真）、`bundle`、`write-env`、`write-node-json`、`write-launch-env`、`enable`、`start`、`check-deps`、`read-admin-token`、`connect`、`proxy-check`、`env-parity`。
+- 失败的类别 `category`：`auth_failed`、`host_key_changed`、`host_key_unknown`、`key_refused`、`network`、`preflight`、`root_script`、`dispatcher`、`bundle`、`env_render`、`start_timeout`、`start_failed`、`deps_missing`、`node_status`、`proxy_check`、`interrupted`、`internal`。
+- `preflight` 为 `{"arch","os","glibc","cpus","mem_total_mb","authorized_keys","controller_ip"}`（还没有预检过时为 `null`），`parity` 为环境比对的警告；另有 `login_user`、`added_at`、`restrict_from`、`fingerprint_verified`。
+- `last_sync` 为最近一次设置同步的结果（`ClusterSyncNode`，主控这次运行以来还没有同步过时为 `null`）：`{"id","name","ok","restart_required","changed","error","code","reason","time"}`。`changed` 只有设置的键名；`code` 只有连不上时为 `cluster_node_unreachable`，其余失败为空串；`reason` 为起因：`save`、`manual`、`capacity`、`connect`、`boot`、`reconnect`。
+
+节点接口的错误（`{"error":{"code","message"}}`）：
+
+| HTTP | code | message | 出现在 |
+| ---: | --- | --- | --- |
+| 400 | `invalid_request` | `请求格式不对` | 添加、重试的正文太长、读不出或格式不对（不回显正文） |
+| 400 | `invalid_request` | 解析错误；`wipe 只能是 0、1、true 或 false`（`force` 同样） | 探测、改容量的正文；删除的查询参数 |
+| 400 | `cluster_node_input` | 字段与规则，如 `容量覆盖值必须是 0 到 512 的整数（0 为按公式）`（不回显取值） | 探测、添加、改容量 |
+| 400 | `cluster_target_local` | `不能把主控自己添加为节点`（主机密钥与主控本机的相同时另写原因） | 探测、添加：回环、未指定、链路本地地址与主控网卡上的地址，或经 NAT 连回了主控 |
+| 400 | `cluster_plaintext_ack_required` | `管理页不是经 HTTPS 或本机打开的：密码会明文经过网络，请勾选确认后再提交` | 添加；要密码的重试 |
+| 400 | `cluster_fingerprint_unverified` | `没有填写预期指纹：请从服务商控制台核对后填写，或勾选“无法核对指纹，接受风险”` | 添加 |
+| 404 | `cluster_node_unknown` | `集群：没有这个节点` | 带 `{id}` 的接口、查看节点 |
+| 409 | `cluster_probe_expired` | `指纹已过期或不存在，请重新获取指纹` | 添加、重新确认指纹 |
+| 409 | `cluster_fingerprint_mismatch` | `确认的指纹与获取到的不一致，请重新获取` | 同上 |
+| 409 | `cluster_expected_fingerprint_mismatch` | `获取到的指纹与填写的预期指纹不一致，可能连到了别的机器` | 同上 |
+| 409 | `cluster_expected_fingerprint_required` | `主机密钥变了：要粘贴从服务商控制台看到的指纹才能重新确认` | 重新确认指纹 |
+| 409 | `cluster_probe_wrong_host` | `获取的指纹不是这台节点的地址，请对这台节点重新获取` | 重新确认指纹 |
+| 409 | `cluster_host_key_changed` | `节点的主机密钥变了：请重新获取并核对指纹` | 主机密钥变了的节点重试而没有带探测 |
+| 409 | `cluster_node_exists` | `这台服务器已经添加过（<名称>）` | 添加已有的地址与端口 |
+| 409 | `cluster_password_required` | `这一步要用 root 密码，请重新输入` | 重试要密码而没有带 |
+| 409 | `cluster_retry_not_failed` | `这台节点没有失败的装机步骤` | 重试 |
+| 409 | `cluster_node_busy` | `集群：节点 <名称> 正在<操作>，稍后再试`，操作为装机、重启、删除、同步设置、重新读取管理令牌或进行别的操作 | 重试、重启、删除；删除中的节点改容量、显示直连管理地址 |
+| 409 | `cluster_node_not_ready` | `节点还没有装好（读不到管理令牌）`；重启另有三种说明（root 装机脚本没有跑完、协议主版本不同、秘密文件读不出来） | 显示直连管理地址、重启 |
+| 409 | `cluster_node_has_accounts` | `节点上还有账户，C3 只能删除没有账户的节点` | 删除 |
+| 409 | `cluster_node_accounts_unknown` | `还没有查到节点上的账户数，删除会清掉节点上的数据：等节点回答了状态再删，或带 ?wipe=0 保留节点上的数据`；主控查询不了状态时写出原因、改为提示 `?wipe=0` 与 `?force=1` | 删除要清掉节点上的数据，而那里可能有数据、账户数又没有查到（不当作 0） |
+| 500 | `cluster_key_failed` | `集群：生成主控密钥失败：<原因>` | 添加、重试 |
+| 404 | `cluster_off` | `集群模式没有开启` | 请求处理到一半时主控模式被关闭了（关闭之后再来的请求按没有注册的路径回 404，不带错误码） |
+| 500 | `cluster_internal` | `集群：<原因>` | 主控本机的文件写不进去、读不出主控网卡的地址 |
+| 502 | `cluster_probe_failed` | `获取主机密钥失败：<原因>` | 探测；添加时主机名解析不了 |
+| 503 | `cluster_fleet_unavailable` | `集群：节点管理正在启动或停止，稍后再试` | 添加、重试、重启、删除、改容量、手动同步，恰在开启或关闭主控模式的一瞬间 |
+
+#### 查看节点（C3）
+
+主控的管理接口带请求头 `X-Cluster-Node: <节点 ID>` 时，按白名单把请求经 SSH 隧道转发给那台节点自己的管理接口；事件流与下载链接带不了请求头，用查询参数 `cluster_node=<节点 ID>`（请求头优先）。空或 `local` 为本机。写了几个不同的值、查询参数的写法不对，都按没有这个节点回 404 `cluster_node_unknown`，不当成本机。集群模式关闭与节点上这两样不起作用。
+
+| 接口 | 处理 |
+| --- | --- |
+| `GET`：`/api/status`、`/api/models`、`/api/accounts`、`/api/accounts/permission-denied`、`/api/accounts/auth-records`、`/api/studio-keys`、`/api/onboarding`、`/api/cooldowns`、`/api/requests`、`/api/requests/{id}/body`、`/api/usage`、`/api/usage/records`、`/api/usage/records.csv`、`/api/quota/overview`、`/api/events`、`/api/debug/perf`、`/api/debug/duplicates`、`/api/debug/traces`、`/api/debug/traces/{name}`、`/api/debug/goroutines` | 转发 |
+| `GET /api/config` | 转发，回答打码（见下） |
+| 账户与请求：`PUT /api/accounts/{id}`、`POST /api/accounts/{id}/login`、`…/verify`、`POST /api/accounts/bulk-enable`、`…/permission-denied/clear`、`…/org-disabled/clear`、`…/plan-limits/clear`、`…/auth-records/clear`、`…/proxy/follow-default`、`PUT /api/onboarding`、`POST /api/onboarding/queue-disabled`、`POST /api/requests/{id}/cancel`、`DELETE /api/logs`、`DELETE /api/debug/traces` | 转发 |
+| 出口与 IP 池：`POST /api/egress/{id}/withdraw`、`…/resume`、`POST /api/proxy/test`、`POST /api/proxy/pool/check`、`POST /api/proxy/pool/fixed/rebalance`、`…/auto/resume`、`…/ports/{port}/reassign`、`…/ports/{port}/restore`、`…/accounts/{id}/rotate` | 转发 |
+| `POST /api/studio-keys/fetch`、`…/stop`、`…/clear`、`…/{id}/reveal`、`…/export` | 转发 |
+| `POST /api/control/start`、`…/stop`、`…/restart` | 转发（还没有认领的节点对启动回 409 `cluster_unclaimed`） |
+| `PUT /api/config` | 409 `cluster_node_view_readonly`（`集群：节点的设置由主控同步，请在本机修改；容量在服务器页修改`），不转发 |
+| `POST /api/accounts`、`GET` 与 `POST /api/accounts/import/chrome`、`DELETE /api/accounts/{id}`、`POST /api/accounts/bulk-delete` | 409 `cluster_feature_pending`（`集群：这个操作在之后的版本开放（节点上的账户由主控分配）`），不转发 |
+| `/api/cluster/*`、`/api/vault*` | 不看节点，总由主控处理 |
+| 其余 | 404 `cluster_node_view_unsupported`（`集群：查看节点时不支持这个接口`） |
+
+- 请求：只带 `Content-Type`、`Accept`、`Last-Event-ID` 三个头，`X-Admin-Token` 换成节点的管理令牌，查询参数去掉 `cluster_node` 与 `admin_token`；主控的 Cookie、令牌与 `X-Forwarded-*` 等都不到节点。正文上限与管理接口相同（8 MiB，超过 400 `invalid_request`）。
+- 回答只当数据：`Content-Type` 只认 `application/json`、`text/event-stream`、`text/csv`、`text/plain`（带字符集），其余为 `application/octet-stream`；另外只留 `Retry-After`，与用量 CSV 的 `Content-Disposition`（一律 `attachment`）；`Content-Security-Policy` 换成 `sandbox; default-src 'none'`，`Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff` 照旧，事件流另带 `X-Accel-Buffering: no`。节点的 1xx 回答与 trailer 不转发。正文里的 `admin_token=<十六进制>` 换成 `admin_token=[已打码]`。页面按这个 `Content-Security-Policy` 认出回答确实来自节点（见 README“服务器页”）。
+- `GET /api/config`：`proxy_api_key`、`active_proxy_api_key` 为 `****` 加后 4 位（不到 8 个字符的只写 `****`），`proxy` 与 `proxy_pool.url` 有账号密码时只留协议、主机与端口（认不出的为 `<已隐藏>`），`media_base_url` 去掉账号密码；其余成员逐字节不变，回答至多 4 MiB。
+- 能转发的节点：记录为就绪，或装机失败但做完了 `connect` 一步；主控连着它、最近一次状态的节点 ID 相符、90 秒之内回答过状态查询、读到过管理令牌。否则 503 `cluster_node_unreachable`（`集群：节点 <名称> 现在连不上`，能写出原因时接在后面）。转发期间节点失联时，还没有回答的回 502，已经在写正文的断开。
+- 节点回 401、403 时回 502 `cluster_node_auth`（`集群：节点的管理令牌不符，已重新读取，请重试`），并在后台经分发器重新读一次管理令牌（每台每分钟至多一次）；其余转发失败为 502 `cluster_node_bad_gateway`（`集群：节点没有回应：<原因>`）。
+- `GET` 与 `HEAD` 之外的请求，转发的与拒绝的都写审计 `nodeview.<方法>`（不常见的方法为 `nodeview.OTHER`），带路由、节点与状态码。
+
+#### 节点内部接口的 C3 部分
+
+- **`node-settings`**：`browser_nice` 必填，0～19，不对时 400 `invalid_request`（`browser_nice 必须是 0 到 19 的整数`，没写时为 `node-settings 没有要改的设置（至少要写 browser_nice）`）。节点只记在内存里，在状态的 `browser_nice` 里回显，值变了时写一行 `集群节点：浏览器优先级已更新`；节点进程重启之后没有这个值，主控看到回显没有或不同时再发。
+- **`NodeStatus` 追加的字段**（没有值时不写，C2 的编码不变，协议仍为 1.0）：
+
+  ```json
+  {"host":{"cpus":8,"load1":0.2,"cpu_busy":0.01,"mem_total_mb":15998,"mem_avail_mb":14802,
+           "disk_free_mb":70211,"camoufox_procs":0},
+   "accounts":{"total":0,"ready":0,"pro":0,"ultra":0},"workers":{"warm":0,"busy":0,"limit":4},"inflight":0,
+   "browser_nice":5,"listen_loopback":true,
+   "ports":{"owned":[10001],"releasing":[],"counts":{"10001":4},"report_seq":12,
+            "excluded_new":[{"seq":11,"port":10002,"at":"2026-12-24T08:00:00Z","auto":true}],
+            "auto_moves":[{"seq":12,"account":"a@example.com","from":10002,"to":10001,"at":"2026-12-24T08:00:00Z"}]}}
+  ```
+
+  `host` 为机器指标（`cpu_busy` 为两次查询之间 CPU 忙的比例，两次隔不到 1 秒时没有；`disk_free_mb` 为程序目录所在的文件系统）；`accounts` 为全部、可用、Pro 池与 Ultra 池的账户数（号池成员，不是权益档位）；`workers` 为各分区与补充池的常驻、占用之和与配置的峰值之和；`listen_loopback` 为管理监听是否在回环地址。
+- **端口变化的确认收到**：节点上新停用的端口（`excluded_new`）与自动换 IP 的搬动（`auto_moves`）各带一个递增的序号，`report_seq` 为其中最大的，状态查询照读、不清掉。主控记下之后在下一次状态查询带 `ack_seq`，节点先删掉序号不大于它的，再回答；比本进程记过的最大序号还大的确认（节点重启之前的序号）一条也不删。序号只在内存里、节点重启后从 1 重新数，所以主控看到节点进程重启（启动时刻 `time − boot_ms` 前移超过 2 秒）时把 `ack_seq` 清零。C3 的节点没有端口，这几项都不出现；主控只记条数（每台每种至多 1024 条），C4 起处理。
+- 主控每 5 秒查询一次（5 秒超时，回答至多 1 MiB），`node_id` 与登记的不同的回答不采用；`cluster_proto`、`version` 与 `inert_reason` 的写法不合规时不用那一项，告警 `node_bad_status`。
+
+#### 节点上的分发器 cluster-ctl（C3）
+
+主控密钥在节点 `aistudio` 用户的 `authorized_keys` 里只有一行：`command="/usr/local/lib/aistudio2api/cluster-ctl",restrict,port-forwarding,permitopen="127.0.0.1:<节点端口>",permitlisten="127.0.0.1:1",from="<主控 IP>" ssh-ed25519 … aistudio2api-controller-<主控 ID>`（勾了“主控的公网 IP 会变”时没有 `from=`）。每次会话都执行分发器，命令只取自 `SSH_ORIGINAL_COMMAND`：整条先按 `^[a-z-]+( [a-z0-9-]+)?$` 匹配，再按命令校验参数；秘密与文件内容都走 stdin，不在命令行里。
+
+| 命令 | stdin | 做什么 | 退出码 |
+| --- | --- | --- | --- |
+| `status` | — | 一行 JSON：`{"ctl_version":1,"pid":N或null,"alive":bool,"starting":bool,"health":bool,"node_json":bool,"binary_sha256":"…","camoufox_procs":N}` | 0 |
+| `start`、`stop`、`restart`、`enable`、`disable`、`disk`、`clean-cache` | — | 以 cron 那样的环境、在自己的会话里跑 `./start.sh <命令>`，SSH 断了也跑完；输出原样留在 `run/ctl-<命令>.log`（0600，不打码，可能带节点的管理令牌），跑完再把 `admin_token=` 打码的一份回给主控 | `start.sh` 的 |
+| `install-bundle <sha256>` | 程序包 | 核对大小（至多 512 MiB）、sha256 与每个条目之后换上，旧的改名为 `.prev` | 0、65 |
+| `rollback` | — | 与 `.prev` 互换；没有时 66 | 0、66 |
+| `write-env` | `.env`（至多 256 KiB） | 必须有 `CLUSTER_MODE=node` 与 `LISTEN_ADDR=127.0.0.1:<端口>` | 0、65 |
+| `write-node-json` | `node.json`（至多 64 KiB） | 恰好五个字段，`controller_id` 与分发器配置里的相同 | 0、65 |
+| `write-launch-env` | `LANG`、`LC_ALL`、`TZ`（至多 4 KiB） | 换掉 `run/watchdog.conf` 里的这三项 | 0、65 |
+| `read-admin-token` | — | 输出 `.admin-token`；还没有时 66 | 0、65、66 |
+| `check-deps` | — | 一行 JSON：Camoufox 缺的库与符号版本，和与主控比对的环境（Camoufox 文件与 `fc-list` 的 sha256、字体与 Mesa/GL 包、语言环境） | 0 |
+| `wipe` | — | 删掉安装目录里的 `auth`、`runtime`、`logs`、`run`、`.env`、`.admin-token`，不动 `.ssh` 与程序文件 | 0 |
+| `revoke-self <主控 ID>` | — | 删掉 `authorized_keys` 里这个主控的那一行 | 0 |
+
+退出码 64 为不认识的命令或参数不对（`bash`、`sftp` 等都是），65 数据不对，66 前提不满足，70 内部错误或配置文件不对，77 不是节点用户。出错时标准错误恰好一行 `cluster-ctl: <说明>`，不回显 stdin 的内容。C3 的主控用到其中的 `status`、`install-bundle`、三个 `write-*`、`enable`、`start`、`check-deps`、`read-admin-token`、`restart`、`stop`、`disable`、`wipe` 与 `revoke-self`；`rollback`、`disk`、`clean-cache` 留给以后。
 
 ### Omni 视频设置与模型名后缀
 
