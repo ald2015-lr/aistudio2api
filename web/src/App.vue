@@ -11,6 +11,7 @@ import {
   toRaw,
   useId,
   watch,
+  type Component,
 } from 'vue'
 import {
   acceptFetched,
@@ -24,7 +25,22 @@ import {
   type ListVersion,
 } from '@/adminFeed'
 import { api, openAdminEvents, type EventConnection, type EventsState } from '@/api'
-import { assetReloadBlocked, recoverFromAssetError, useUnsavedGuard } from '@/assetRecovery'
+import {
+  assetReloadBlocked,
+  recoverFromAssetError,
+  useUnsavedGuard,
+  waitPendingWrites,
+} from '@/assetRecovery'
+import { useCluster } from '@/clusterStore'
+import {
+  getClusterNode,
+  isCurrentView,
+  setClusterNode,
+  tabOrFallback,
+  viewEpoch,
+  visibleTabs,
+} from '@/clusterView'
+import { settleConfirm } from '@/confirm'
 import { useI18n, type TranslationKey } from '@/i18n'
 import type {
   Account,
@@ -46,8 +62,10 @@ import type {
   WorkerPartition,
 } from '@/types'
 import AccountsPanel from '@/components/AccountsPanel.vue'
+import ClusterBanner from '@/components/ClusterBanner.vue'
 import LogsPanel from '@/components/LogsPanel.vue'
 import ModelsTable from '@/components/ModelsTable.vue'
+import NodeSelector from '@/components/NodeSelector.vue'
 import PlaygroundPanel from '@/components/PlaygroundPanel.vue'
 import RequestsPanel from '@/components/RequestsPanel.vue'
 import SettingsPanel from '@/components/SettingsPanel.vue'
@@ -60,7 +78,14 @@ import {
   proxyPoolFixedActive,
   proxyPoolPauseReasonKey,
 } from '@/proxyPool'
-import { elapsedSecondsSince, serverTime, syncServerClock, useSecondClock } from '@/serverClock'
+import {
+  elapsedSecondsSince,
+  resetServerClock,
+  serverTime,
+  syncServerClock,
+  useSecondClock,
+} from '@/serverClock'
+import { requireController } from '@/nodeGuard'
 import { overloadLabelKey, overloadPauseAwaiting, overloadPauseRemaining } from '@/overloadStatus'
 import {
   quotaProbeAwaiting,
@@ -104,13 +129,17 @@ const UsagePanel = defineAsyncComponent({
 })
 // 资料与家庭组页按需加载（导入、预览、家庭组卡片等只在打开这一页时下载）；资料编辑框是单独的块，账户页与资料页都经 vault.ts 打开它。
 // 载入失败的恢复同用量页
-function lazyPanel(loader: () => Promise<unknown>, loadingKey: TranslationKey, failedKey: TranslationKey) {
+function lazyPanel<T extends Component>(
+  loader: () => Promise<{ default: T }>,
+  loadingKey: TranslationKey,
+  failedKey: TranslationKey,
+) {
   return defineAsyncComponent({
     loader: () =>
       loader().catch((error: unknown) => {
         void recoverFromAssetError()
         throw error
-      }) as never,
+      }),
     loadingComponent: {
       render: () => h('p', { class: 'p-8 text-sm text-gray-500', role: 'status' }, t(loadingKey)),
     },
@@ -132,6 +161,17 @@ const ProfileEditor = defineAsyncComponent({
       throw error
     }),
 })
+// 服务器页与查看节点时的设置页按需加载：只有主控用得到
+const ServersPanel = lazyPanel(
+  () => import('@/components/ServersPanel.vue'),
+  'common.loading',
+  'common.error',
+)
+const NodeSettingsPanel = lazyPanel(
+  () => import('@/components/NodeSettingsPanel.vue'),
+  'common.loading',
+  'common.error',
+)
 // 前端最多保留的日志条数；日志面板按可视区域渲染，这里只限制内存占用
 const LOG_LIMIT = 1500
 // 前端最多保留的请求条数；超出时先丢弃最早的已结束请求，进行中的请求始终保留
@@ -146,6 +186,7 @@ const validTabs: TabID[] = [
   'settings',
   'playground',
   'vault',
+  'servers',
 ]
 const savedTab = readStorage(TAB_STORAGE_KEY) as TabID | null
 const currentTab = ref<TabID>(savedTab && validTabs.includes(savedTab) ? savedTab : 'logs')
@@ -183,16 +224,48 @@ const noticeBodyID = useId()
 const noticeExpanded = ref(false)
 const noticeClipped = ref(false)
 
-const navigation: { id: TabID; label: TranslationKey; icon: IconName }[] = [
-  { id: 'logs', label: 'nav.logs', icon: 'dashboard' },
-  { id: 'accounts', label: 'nav.accounts', icon: 'key' },
-  { id: 'vault', label: 'nav.vault', icon: 'users' },
-  { id: 'models', label: 'nav.models', icon: 'dashboard' },
-  { id: 'requests', label: 'nav.requests', icon: 'info' },
-  { id: 'usage', label: 'nav.usage', icon: 'usage' },
-  { id: 'settings', label: 'nav.settings', icon: 'settings' },
-  { id: 'playground', label: 'nav.playground', icon: 'chat' },
-]
+const tabItems: Record<TabID, { label: TranslationKey; icon: IconName }> = {
+  logs: { label: 'nav.logs', icon: 'dashboard' },
+  accounts: { label: 'nav.accounts', icon: 'key' },
+  vault: { label: 'nav.vault', icon: 'users' },
+  models: { label: 'nav.models', icon: 'dashboard' },
+  requests: { label: 'nav.requests', icon: 'info' },
+  usage: { label: 'nav.usage', icon: 'usage' },
+  servers: { label: 'nav.servers', icon: 'link' },
+  settings: { label: 'nav.settings', icon: 'settings' },
+  playground: { label: 'nav.playground', icon: 'chat' },
+}
+// 多服务器（见 clusterStore.ts、clusterView.ts）：单机没有服务器页、节点选择与横幅。nodeView 为正在查看的节点 ID（空为本机），
+// 查看节点时下面的状态、列表、日志与设置都是那台节点的；viewHidden 为正在切换、面板已经卸载，viewBusy 为正在切换（含等在途的写操作）
+const {
+  summary: clusterSummary,
+  mode: clusterMode,
+  resolved: clusterResolved,
+  nodes: clusterNodes,
+  error: clusterError,
+  load: loadCluster,
+  refresh: refreshCluster,
+  onEvent: onClusterEvent,
+  turnedOff: clusterTurnedOff,
+} = useCluster((here) => {
+  if (nodeView.value !== '' && !here) showNotice(t('nodeView.modeOff'), 'error')
+  void switchNodeView('', true)
+})
+const nodeView = ref(getClusterNode())
+const viewHidden = ref(false)
+const viewBusy = ref(false)
+const viewedNode = computed(
+  () => clusterNodes.value?.nodes.find((node) => node.id === nodeView.value) ?? null,
+)
+const navigation = computed(() =>
+  visibleTabs(clusterMode.value, nodeView.value).map((id) => ({ id, ...tabItems[id] })),
+)
+// 现在看不到的页签换成日志：单机上记着的服务器页、切到节点时停在资料页或 API 试用。摘要回答之前先不动
+watch([clusterResolved, clusterMode, nodeView], () => {
+  if (clusterResolved.value) {
+    currentTab.value = tabOrFallback(currentTab.value, clusterMode.value, nodeView.value)
+  }
+})
 
 // stopSteps 为生成服务的停止步骤：停止期间状态已是 STOPPED，启动失败的清理期间仍是 LAUNCHING，有这些步骤时都显示为 STOPPING
 const stopSteps = new Set<ServiceTransition>([
@@ -534,7 +607,8 @@ const PRO_NOTICE_STORAGE_KEY = 'aistudio2api_pro_pool_notice_dismissed'
 const proNoticeDismissed = ref(readStorage(PRO_NOTICE_STORAGE_KEY) ?? '')
 const proPoolNotice = computed(() => {
   const notice = status.value?.pro_pool_notice
-  if (notice === undefined) return null
+  // 查看节点时不提示：节点的上限由主控按容量缩放下发
+  if (notice === undefined || nodeView.value !== '') return null
   // 来源分区为 Ultra（升级前 ULTRA_INCLUDE_PRO=true，Pro 账户在 Ultra 分区）时建议减 ULTRA_*，普通分区不变
   const fromUltra = notice.source === 'ultra'
   const sourceWarm = fromUltra
@@ -1069,12 +1143,17 @@ function egressDetail(egress: EgressStatus): string {
 // toggleEgress 撤销（限流中）或恢复（已撤销）出口的判定，按返回的最新状态刷新侧栏
 async function toggleEgress(egress: EgressStatus): Promise<void> {
   egressPending.value = egress.id
+  const view = viewEpoch()
   try {
-    status.value = await api.egressAction(egress.id, egress.mode === 'rejected' ? 'resume' : 'withdraw')
+    const next = await api.egressAction(
+      egress.id,
+      egress.mode === 'rejected' ? 'resume' : 'withdraw',
+    )
+    if (isCurrentView(view)) status.value = next
   } catch (error) {
-    showNotice(messageOf(error), 'error')
+    if (isCurrentView(view)) showNotice(messageOf(error), 'error')
   } finally {
-    egressPending.value = ''
+    if (isCurrentView(view)) egressPending.value = ''
   }
 }
 
@@ -1163,28 +1242,38 @@ let statusTimer: number | undefined
 // pollStatus 定时刷新状态（Worker 数量变化不会单独推送事件）；失败时保留上一次状态并提示连接异常
 let statusPolling = false
 const statusUnreachable = ref(false)
+// statusReason 为查看节点时没有读到状态的原因（看不出回答来自节点、节点连不上等）；本机与连不上这台服务时为空
+const statusReason = ref('')
 const eventsState = ref<EventsState>('open')
 
 async function pollStatus(): Promise<void> {
   // 上一次还没返回时跳过本次，避免服务繁忙时请求越积越多
   if (document.visibilityState !== 'visible' || statusPolling) return
   statusPolling = true
+  const view = viewEpoch()
   try {
-    status.value = await api.status()
+    const next = await api.status()
+    if (!isCurrentView(view)) return
+    status.value = next
     statusUnreachable.value = false
-  } catch {
+  } catch (error) {
     // 网络抖动时保持现有显示，同时提示显示的是上一次的状态
+    if (!isCurrentView(view)) return
     statusUnreachable.value = true
+    statusReason.value = nodeView.value === '' || error instanceof TypeError ? '' : messageOf(error)
   } finally {
-    statusPolling = false
+    if (isCurrentView(view)) statusPolling = false
   }
 }
 
+// 下面各个读取（与启动、停止）都先记下视图序号，结果回来时已经切到别的服务器就丢掉（见 clusterView.ts 的 isCurrentView）
 async function loadStatus(): Promise<void> {
+  const view = viewEpoch()
   try {
-    status.value = await api.status()
+    const next = await api.status()
+    if (isCurrentView(view)) status.value = next
   } catch {
-    status.value = null
+    if (isCurrentView(view)) status.value = null
   }
 }
 
@@ -1193,16 +1282,18 @@ async function loadAccounts(): Promise<boolean> {
   loading.accounts = accounts.value.length === 0
   errors.accounts = ''
   const epoch = accountsVersion.epoch
+  const view = viewEpoch()
   try {
     const { list, seq } = await api.accounts()
+    if (!isCurrentView(view)) return false
     // 比本地这份旧的（推送已经更新）或事件流在读取期间重新连接过的结果不采用
     if (acceptFetched(accountsVersion, seq, epoch)) accounts.value = list
     return true
   } catch (error) {
-    errors.accounts = messageOf(error)
+    if (isCurrentView(view)) errors.accounts = messageOf(error)
     return false
   } finally {
-    loading.accounts = false
+    if (isCurrentView(view)) loading.accounts = false
   }
 }
 
@@ -1213,12 +1304,14 @@ async function loadAccountData(): Promise<void> {
 async function loadModels(): Promise<void> {
   loading.models = models.value.length === 0
   errors.models = ''
+  const view = viewEpoch()
   try {
-    models.value = await api.models()
+    const list = await api.models()
+    if (isCurrentView(view)) models.value = list
   } catch (error) {
-    errors.models = messageOf(error)
+    if (isCurrentView(view)) errors.models = messageOf(error)
   } finally {
-    loading.models = false
+    if (isCurrentView(view)) loading.models = false
   }
 }
 
@@ -1227,15 +1320,17 @@ async function loadCooldowns(): Promise<boolean> {
   loading.cooldowns = cooldowns.value.length === 0
   errors.cooldowns = ''
   const epoch = cooldownsVersion.epoch
+  const view = viewEpoch()
   try {
     const { list, seq } = await api.cooldowns()
+    if (!isCurrentView(view)) return false
     if (acceptFetched(cooldownsVersion, seq, epoch)) cooldowns.value = list
     return true
   } catch (error) {
-    errors.cooldowns = messageOf(error)
+    if (isCurrentView(view)) errors.cooldowns = messageOf(error)
     return false
   } finally {
-    loading.cooldowns = false
+    if (isCurrentView(view)) loading.cooldowns = false
   }
 }
 
@@ -1274,12 +1369,14 @@ function receiveCooldowns(seq: number, delta: CooldownsDelta): void {
 async function loadRequests(): Promise<void> {
   loading.requests = requests.value.length === 0
   errors.requests = ''
+  const view = viewEpoch()
   try {
-    requests.value = await api.requests()
+    const list = await api.requests()
+    if (isCurrentView(view)) requests.value = list
   } catch (error) {
-    errors.requests = messageOf(error)
+    if (isCurrentView(view)) errors.requests = messageOf(error)
   } finally {
-    loading.requests = false
+    if (isCurrentView(view)) loading.requests = false
   }
 }
 
@@ -1290,12 +1387,14 @@ async function loadRequestData(): Promise<void> {
 async function loadConfig(): Promise<void> {
   loading.config = config.value === null
   errors.config = ''
+  const view = viewEpoch()
   try {
-    config.value = await api.config()
+    const next = await api.config()
+    if (isCurrentView(view)) config.value = next
   } catch (error) {
-    errors.config = messageOf(error)
+    if (isCurrentView(view)) errors.config = messageOf(error)
   } finally {
-    loading.config = false
+    if (isCurrentView(view)) loading.config = false
   }
 }
 
@@ -1313,31 +1412,39 @@ async function refreshAll(): Promise<void> {
 async function startService(): Promise<void> {
   startPending.value = true
   launchCancellationRequested.value = false
+  const view = viewEpoch()
   try {
-    status.value = await api.startService()
+    const next = await api.startService()
+    if (!isCurrentView(view)) return
+    status.value = next
     if (launchCancellationRequested.value || status.value.state !== 'RUNNING') return
     showNotice(t('app.start'), 'success')
     await Promise.all([loadAccounts(), loadModels(), loadCooldowns()])
   } catch (error) {
+    if (!isCurrentView(view)) return
     if (!launchCancellationRequested.value) showNotice(messageOf(error), 'error')
     await loadStatus()
   } finally {
-    startPending.value = false
+    if (isCurrentView(view)) startPending.value = false
   }
 }
 
 async function stopService(): Promise<void> {
   launchCancellationRequested.value = serviceState.value === 'launching'
   stopPending.value = true
+  const view = viewEpoch()
   try {
-    status.value = await api.stopService()
+    const next = await api.stopService()
+    if (!isCurrentView(view)) return
+    status.value = next
     showNotice(t('app.stop'), 'success')
     await Promise.all([loadAccounts(), loadModels(), loadCooldowns(), loadRequests()])
   } catch (error) {
+    if (!isCurrentView(view)) return
     showNotice(messageOf(error), 'error')
     await loadStatus()
   } finally {
-    stopPending.value = false
+    if (isCurrentView(view)) stopPending.value = false
   }
 }
 
@@ -1352,17 +1459,23 @@ function flushLogs(): void {
   if (logs.value.length > LOG_LIMIT) logs.value.splice(0, logs.value.length - LOG_LIMIT)
 }
 
+// dropLogs 清空页面上的日志（含还没刷出来的）
+function dropLogs(): void {
+  pendingLogs = []
+  if (logFlushTimer !== undefined) {
+    window.clearTimeout(logFlushTimer)
+    logFlushTimer = undefined
+  }
+  logs.value = []
+}
+
 async function clearLogs(): Promise<void> {
+  const view = viewEpoch()
   try {
     await api.clearLogs()
-    pendingLogs = []
-    if (logFlushTimer !== undefined) {
-      window.clearTimeout(logFlushTimer)
-      logFlushTimer = undefined
-    }
-    logs.value = []
+    if (isCurrentView(view)) dropLogs()
   } catch (error) {
-    showNotice(messageOf(error), 'error')
+    if (isCurrentView(view)) showNotice(messageOf(error), 'error')
   }
 }
 
@@ -1412,6 +1525,10 @@ function handleAdminEvent(event: AdminEvent): void {
     receiveCooldowns(event.seq, event.data)
     return
   }
+  if (event.type === 'cluster') {
+    onClusterEvent()
+    return
+  }
   replaceByID(requests.value, event.data)
   trimRequests(requests.value)
 }
@@ -1420,10 +1537,15 @@ function handleAdminEvent(event: AdminEvent): void {
 // 有没导入的草稿或资料编辑框开着时，页面文件更新后不自动刷新（草稿只在内存，刷新就丢）
 watch(
   () => vaultNav.tab,
-  (tab) => {
+  async (tab) => {
     if (tab === null) return
-    currentTab.value = tab
     vaultNav.tab = null
+    if (tab === 'vault' && nodeView.value !== '') {
+      // 资料与家庭组只在主控上：先回到本机
+      await switchNodeView('')
+      if (nodeView.value !== '') return
+    }
+    currentTab.value = tab
   },
 )
 setVaultNoticeHandler(showNotice)
@@ -1442,6 +1564,8 @@ const appFamilyStatus = useFamilyStatus(
 )
 const familySummary = computed(() => attentionSummary(appFamilyStatus.value))
 const familyBanner = computed(() => {
+  // 查看节点时不提示：家庭组资料是主控的，而这时的账户列表是节点的，按它算出来的权益与到期都不对
+  if (nodeView.value !== '') return null
   const summary = familySummary.value
   if (!bannerVisible(summary, familyBannerDismissed.value, familyToday.value)) return null
   const parts: string[] = []
@@ -1465,29 +1589,148 @@ function openFamilyAttention(): void {
 }
 let stopVaultBackground: (() => void) | undefined
 
+// resetFeed 清掉由事件流累积的内容：新连接的第一份账户列表与冷却列表一定是整份，清空版本号（服务重启后版本号重新起算，
+// 换了服务器更是另一套）
+function resetFeed(): void {
+  resetListVersion(accountsVersion)
+  resetListVersion(cooldownsVersion)
+  dropLogs()
+  requests.value = []
+}
+
+// connectEvents 按当前视图（重新）建立事件流，原来的先关闭。本机照旧由浏览器自己重连。查看节点时一断开就关掉，每 EVENTS_RETRY_MS
+// 重新建立一次，建立之前先确认这台仍是主控（requireController，不是时随即回到本机）：主控模式在别处关闭之后，浏览器自己重连上的是
+// 本机的事件流，而页面看不到事件流的响应头，分不出来
+const EVENTS_RETRY_MS = 5000
+let eventsRetryTimer: number | undefined
+function closeEvents(): void {
+  window.clearTimeout(eventsRetryTimer)
+  eventConnection?.close()
+  eventConnection = undefined
+}
+async function connectEvents(): Promise<void> {
+  closeEvents()
+  const view = viewEpoch()
+  if (nodeView.value !== '') {
+    try {
+      await requireController()
+    } catch {
+      if (isCurrentView(view)) retryEvents()
+      return
+    }
+    if (!isCurrentView(view)) return
+  }
+  eventConnection = openAdminEvents(
+    (event) => {
+      if (isCurrentView(view)) handleAdminEvent(event)
+    },
+    () => {
+      if (isCurrentView(view)) resetFeed()
+    },
+    (state) => {
+      if (!isCurrentView(view)) return
+      if (state === 'open' || nodeView.value === '') {
+        eventsState.value = state
+        return
+      }
+      retryEvents()
+      // 断开多半是节点断线，也可能是主控模式关闭了：马上确认一次，不等下一次重连
+      void requireController().catch(() => {})
+    },
+  )
+}
+function retryEvents(): void {
+  closeEvents()
+  eventsState.value = 'reconnecting'
+  eventsRetryTimer = window.setTimeout(() => void connectEvents(), EVENTS_RETRY_MS)
+}
+
+// resetView 把页面上的数据清回刚打开时的样子（换了服务器，原来的都不是这一台的）；之前发出的请求的结果由视图序号挡掉
+function resetView(): void {
+  resetFeed()
+  resetServerClock()
+  status.value = null
+  accounts.value = []
+  models.value = []
+  cooldowns.value = []
+  config.value = null
+  Object.assign(loading, {
+    accounts: true,
+    models: true,
+    requests: true,
+    cooldowns: true,
+    config: true,
+  })
+  Object.assign(errors, { accounts: '', models: '', requests: '', cooldowns: '', config: '' })
+  startPending.value = false
+  stopPending.value = false
+  launchCancellationRequested.value = false
+  egressPending.value = ''
+  statusPolling = false
+  statusUnreachable.value = false
+  eventsState.value = 'open'
+}
+
+// switchNodeView 换要查看的服务器（id 为空是本机）。请求发给哪台在发出时才定，所以先等在途的写操作做完：批量操作剩下的账户、
+// 卸载面板时补发的自动保存，换了之后再发就到了另一台服务器上；几秒内没做完就不换。面板在切换之间卸载（KeepAlive 里的
+// API 试用除外），之后按新的服务器重新读取。force 为主控模式已经关闭：服务端不再认节点，回到本机（正在进行的切换让给它），没有
+// 做完的写操作至多等 5 秒，剩下的由 bulk.ts 与 requireCurrentView 停下
+let switchRun = 0
+async function switchNodeView(id: string, force = false): Promise<void> {
+  if (id === nodeView.value || (viewBusy.value && !force)) return
+  const run = ++switchRun
+  viewBusy.value = true
+  try {
+    const idle = force || (await waitPendingWrites())
+    if (run !== switchRun) return
+    if (!idle) {
+      showNotice(t('nodeView.switchBlocked'), 'error')
+      return
+    }
+    settleConfirm(false)
+    viewHidden.value = true
+    await nextTick()
+    const settled = await waitPendingWrites()
+    if (run !== switchRun) return
+    if (!settled && !force) {
+      showNotice(t('nodeView.switchBlocked'), 'error')
+      return
+    }
+    // 等的时候主控模式关闭了：没有节点可看
+    if (id !== '' && clusterMode.value !== 'controller') return
+    // 等的时候到的试算结果可能又打开了确认框，内容是原来那台的
+    settleConfirm(false)
+    closeEvents()
+    setClusterNode(id)
+    nodeView.value = id
+    resetView()
+  } finally {
+    if (run === switchRun) {
+      viewHidden.value = false
+      viewBusy.value = false
+    }
+  }
+  const view = viewEpoch()
+  await refreshAll()
+  if (isCurrentView(view)) await connectEvents()
+}
+
+// 正在查看的节点从列表里没有了（在别处删掉了）：回到本机
+watch(clusterNodes, async (value) => {
+  if (nodeView.value === '' || value === null) return
+  if (value.nodes.some((node) => node.id === nodeView.value)) return
+  await switchNodeView('')
+  if (nodeView.value === '') showNotice(t('nodeView.gone'), 'error')
+})
+
 onMounted(async () => {
   document.title = t('app.title')
   stopVaultBackground = startVaultBackgroundRefresh()
   statusTimer = window.setInterval(() => void pollStatus(), 3000)
+  void loadCluster()
+  const view = viewEpoch()
   await refreshAll()
-  eventConnection = openAdminEvents(
-    handleAdminEvent,
-    () => {
-      // 新连接的第一份账户列表与冷却列表一定是整份：清空版本号（服务重启后版本号重新起算）
-      resetListVersion(accountsVersion)
-      resetListVersion(cooldownsVersion)
-      pendingLogs = []
-      if (logFlushTimer !== undefined) {
-        window.clearTimeout(logFlushTimer)
-        logFlushTimer = undefined
-      }
-      logs.value = []
-      requests.value = []
-    },
-    (state) => {
-      eventsState.value = state
-    },
-  )
+  if (isCurrentView(view)) await connectEvents()
 })
 
 watch(locale, () => {
@@ -1496,7 +1739,7 @@ watch(locale, () => {
 
 onUnmounted(() => {
   stopVaultBackground?.()
-  eventConnection?.close()
+  closeEvents()
   if (statusTimer !== undefined) window.clearInterval(statusTimer)
   if (logFlushTimer !== undefined) window.clearTimeout(logFlushTimer)
   clearNoticeTimer()
@@ -1586,6 +1829,7 @@ onUnmounted(() => {
           <p class="font-bold break-words">
             {{ proxyPoolAutoNotice.text }}
             <button
+              v-if="nodeView === ''"
               type="button"
               class="whitespace-nowrap font-normal text-red-100 underline underline-offset-2 hover:text-white"
               data-testid="proxy-pool-auto-halted-open"
@@ -2087,6 +2331,21 @@ onUnmounted(() => {
     </aside>
 
     <main class="flex min-w-0 flex-1 flex-col bg-[#0d1117]">
+      <!-- 多服务器：主控上为节点选择与“正在查看节点”，节点自己的管理页为一行说明；单机什么都没有 -->
+      <NodeSelector
+        v-if="clusterMode === 'controller'"
+        :nodes="clusterNodes?.nodes ?? []"
+        :current="nodeView"
+        :busy="viewBusy"
+        @switch="switchNodeView"
+      />
+      <ClusterBanner
+        v-if="clusterSummary.mode === 'node' || nodeView !== ''"
+        :node-page="clusterSummary.mode === 'node'"
+        :node="clusterSummary.mode === 'node' ? clusterSummary.nodeID : (viewedNode?.name ?? nodeView)"
+        :busy="viewBusy"
+        @back="switchNodeView('')"
+      />
       <div
         v-if="eventsState !== 'open' || statusUnreachable"
         class="flex items-center gap-2 border-b border-yellow-700/60 bg-yellow-900/30 px-4 py-2 text-sm text-yellow-200"
@@ -2095,11 +2354,19 @@ onUnmounted(() => {
         <UiIcon :name="eventsState === 'reconnecting' ? 'spinner' : 'info'" :size="14" />
         <span v-if="eventsState === 'closed'">{{ t('app.eventsClosed') }}</span>
         <span v-else-if="eventsState === 'reconnecting'">{{ t('app.eventsReconnecting') }}</span>
-        <span v-else>{{ t('app.statusUnreachable') }}</span>
+        <span v-else>{{ statusReason || t('app.statusUnreachable') }}</span>
       </div>
-      <!-- API 试用页切走后保留组件：进行中的请求不中止，回来时结果仍在；其他面板照旧卸载 -->
+      <!-- API 试用页切走后保留组件：进行中的请求不中止，回来时结果仍在；其他面板照旧卸载。
+           切换要查看的服务器时都卸载，服务器页除外：它的数据与操作总是主控自己的，开着的添加服务器向导不能丢 -->
       <KeepAlive include="PlaygroundPanel">
-        <LogsPanel v-if="currentTab === 'logs'" :logs="logs" @clear="clearLogs" />
+        <p
+          v-if="viewHidden && currentTab !== 'servers'"
+          class="p-8 text-sm text-gray-500"
+          role="status"
+        >
+          {{ t('nodeView.switching') }}
+        </p>
+        <LogsPanel v-else-if="currentTab === 'logs'" :logs="logs" @clear="clearLogs" />
         <AccountsPanel
           v-else-if="currentTab === 'accounts'"
           :accounts="accounts"
@@ -2138,6 +2405,29 @@ onUnmounted(() => {
         <UsagePanel
           v-else-if="currentTab === 'usage'"
           :extra-pool="status?.extra_pool !== undefined"
+        />
+        <NodeSettingsPanel
+          v-else-if="currentTab === 'settings' && nodeView !== ''"
+          :config="config"
+          :loading="loading.config"
+          :error="errors.config"
+          :node="viewedNode"
+          :name="viewedNode?.name ?? nodeView"
+          @refresh="refreshCluster"
+          @reload="loadConfig"
+          @notice="showNotice"
+        />
+        <ServersPanel
+          v-else-if="currentTab === 'servers'"
+          :data="clusterNodes"
+          :error="clusterError"
+          :ready="clusterResolved"
+          :current="nodeView"
+          :view-busy="viewBusy"
+          @refresh="refreshCluster"
+          @view="switchNodeView"
+          @mode-off="clusterTurnedOff"
+          @notice="showNotice"
         />
         <SettingsPanel
           v-else-if="currentTab === 'settings'"

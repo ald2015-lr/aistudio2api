@@ -6,30 +6,58 @@ import { onScopeDispose, ref, watch, type Ref } from 'vue'
 
 // OFFSET_SAMPLES 为参与估计的最近状态份数（状态每 3 秒轮询一次，另有推送，约覆盖最近半分钟）
 const OFFSET_SAMPLES = 10
-const offsets: number[] = []
+
+// ServerClock 为一台服务器的时钟差：sync 记一个样本（服务端时刻的毫秒数，不是数时不变），offset 为服务端减本机（没有样本时为 0）
+interface ServerClock {
+  sync: (server: number) => void
+  offset: () => number
+  reset: () => void
+}
+
+function newClock(): ServerClock {
+  const offsets: number[] = []
+  return {
+    sync: (server) => {
+      if (Number.isNaN(server)) return
+      offsets.push(server - Date.now())
+      if (offsets.length > OFFSET_SAMPLES) offsets.splice(0, offsets.length - OFFSET_SAMPLES)
+    },
+    offset: () => (offsets.length === 0 ? 0 : Math.max(...offsets)),
+    reset: () => {
+      offsets.length = 0
+    },
+  }
+}
+
+// viewed 为正在查看的服务器（平时就是本机，主控的管理页上可以是一台节点）的时钟，下面的函数都用它；controllerClock 总是主控自己的
+// （多服务器接口每次回答的 Date 响应头，见 cluster.ts）：装机进度的时刻是主控的，查看节点时也要按主控的时钟算
+const viewed = newClock()
+export const controllerClock: ServerClock = newClock()
 
 // syncServerClock 以一份状态的服务端时刻 time 校准时钟差；旧版服务端没有 time 时不变（没有样本时按本机时钟）
 export function syncServerClock(time: string | undefined): void {
-  if (time === undefined) return
-  const server = Date.parse(time)
-  if (Number.isNaN(server)) return
-  offsets.push(server - Date.now())
-  if (offsets.length > OFFSET_SAMPLES) offsets.splice(0, offsets.length - OFFSET_SAMPLES)
+  if (time !== undefined) viewed.sync(Date.parse(time))
+}
+
+// resetServerClock 在换了要查看的服务器时去掉原来那台的样本：取的是最近几份里最大的，留着的话要等新的样本把它们全部挤掉才对
+export function resetServerClock(): void {
+  viewed.reset()
 }
 
 // serverTime 把服务端时刻换算成本机时钟的毫秒时刻
 export function serverTime(time: string): number {
-  return Date.parse(time) - (offsets.length === 0 ? 0 : Math.max(...offsets))
+  return Date.parse(time) - viewed.offset()
 }
 
 // serverNow 返回按时钟差换算的服务端当前毫秒时刻（没有样本时按本机时钟）：按服务端时间筛选的条件（如“最近 N 小时”）用它
 export function serverNow(): number {
-  return Date.now() + (offsets.length === 0 ? 0 : Math.max(...offsets))
+  return Date.now() + viewed.offset()
 }
 
-// elapsedSecondsSince 返回从服务端时刻 since 到本机时刻 now 的已用整秒数，since 晚于 now（时钟差估计偏小）时为 0
-export function elapsedSecondsSince(since: string, now: number): number {
-  const start = serverTime(since)
+// elapsedSecondsSince 返回从服务端时刻 since 到本机时刻 now 的已用整秒数，since 晚于 now（时钟差估计偏小）时为 0；clock 为 since 是
+// 哪台服务器的时刻（默认正在查看的）
+export function elapsedSecondsSince(since: string, now: number, clock = viewed): number {
+  const start = Date.parse(since) - clock.offset()
   return Number.isNaN(start) ? 0 : Math.floor(Math.max(0, now - start) / 1000)
 }
 

@@ -56,6 +56,9 @@ import type {
   VaultStartEmptyResult,
   VaultView,
 } from '@/types'
+import { adminEventsURL, parseAdminEvent, usageExportURL } from '@/adminWire'
+import { clusterHeaders, getClusterNode, requireCurrentView, viewEpoch } from '@/clusterView'
+import { adminFetch } from '@/nodeGuard'
 import { readStorage } from '@/storage'
 
 // AccountsResponse、CooldownsResponse 的 seq 为管理事件流集中推送的版本号：有管理页连接时服务端返回推送里当前的那一份并带上它，
@@ -248,32 +251,46 @@ async function adminResponseError(response: Response, withCode: boolean): Promis
   return new ApiError(message, response.status, { code })
 }
 
-// requestJSON 执行管理端 JSON 请求并保留服务端错误语义；withCode 见 adminResponseError
-async function requestJSON<T>(path: string, init?: RequestInit, withCode = false): Promise<T> {
+// adminHeaders 返回管理请求的请求头：查看节点时另带 X-Cluster-Node（clusterHeaders；只在主控的管理页上切到节点之后才有）
+function adminHeaders(path: string, init?: RequestInit): Headers {
   const headers = new Headers(init?.headers)
+  for (const [name, value] of Object.entries(clusterHeaders(path))) headers.set(name, value)
+  return headers
+}
+
+// requestJSON 执行管理端 JSON 请求并保留服务端错误语义；withCode 见 adminResponseError。等回答的时候换过要查看的服务器时抛错
+// （requireCurrentView）：回答是另一台的，分几步的操作也不能接着往新的一台上发；requestCommand 相同。查看节点时发出前后的检查见
+// nodeGuard.ts 的 adminFetch
+async function requestJSON<T>(path: string, init?: RequestInit, withCode = false): Promise<T> {
+  const headers = adminHeaders(path, init)
+  const view = viewEpoch()
   if (init?.body !== undefined) {
     headers.set('Content-Type', 'application/json')
   }
 
-  const response = await fetch(path, { ...init, headers })
+  const response = await adminFetch(path, { ...init, headers })
   if (!response.ok) {
     throw await adminResponseError(response, withCode)
   }
 
-  return (await response.json()) as T
+  const value = (await response.json()) as T
+  requireCurrentView(view)
+  return value
 }
 
 // requestCommand 执行无需响应体的管理写操作；withCode 见 adminResponseError
 async function requestCommand(path: string, init: RequestInit, withCode = false): Promise<void> {
-  const headers = new Headers(init.headers)
+  const headers = adminHeaders(path, init)
+  const view = viewEpoch()
   if (init.body !== undefined) {
     headers.set('Content-Type', 'application/json')
   }
 
-  const response = await fetch(path, { ...init, headers })
+  const response = await adminFetch(path, { ...init, headers })
   if (!response.ok) {
     throw await adminResponseError(response, withCode)
   }
+  requireCurrentView(view)
 }
 
 // VaultApiError 为账号资料与家庭组接口的错误：code 为错误码（vault_conflict、vault_unreadable 等）；preview 为确认时数据在预览之后
@@ -313,43 +330,6 @@ async function vaultRequest<T>(path: string, init: RequestInit = {}): Promise<T>
 
 function vaultPost<T>(path: string, body: unknown, method = 'POST'): Promise<T> {
   return vaultRequest<T>(path, { method, body: JSON.stringify(body) })
-}
-
-// parseAdminEvent 校验单一事件流的事件外壳
-function parseAdminEvent(raw: string): AdminEvent | undefined {
-  const value: unknown = JSON.parse(raw)
-  if (typeof value !== 'object' || value === null || !('type' in value) || !('data' in value)) {
-    return undefined
-  }
-
-  const type = value.type
-  if (type === 'accounts_delta' || type === 'cooldowns_delta') {
-    // 增量事件必须带版本号与起点版本号，缺了无法按版本合并
-    const data = value.data
-    if (
-      !('seq' in value) ||
-      typeof value.seq !== 'number' ||
-      typeof data !== 'object' ||
-      data === null ||
-      !('base' in data) ||
-      typeof data.base !== 'number'
-    ) {
-      return undefined
-    }
-    return value as AdminEvent
-  }
-  if (
-    type !== 'status' &&
-    type !== 'log' &&
-    type !== 'accounts' &&
-    type !== 'models' &&
-    type !== 'cooldowns' &&
-    type !== 'request'
-  ) {
-    return undefined
-  }
-
-  return value as AdminEvent
 }
 
 export const api = {
@@ -585,7 +565,7 @@ export const api = {
       signal: signal ?? null,
     }),
   // usageExportURL 返回 CSV 下载地址：同源链接自动携带管理令牌 Cookie
-  usageExportURL: (query: URLSearchParams) => `/api/usage/records.csv?${query.toString()}`,
+  usageExportURL: (query: URLSearchParams) => usageExportURL(query, getClusterNode()),
   requestBody: (id: string) =>
     requestJSON<RequestBody>(`/api/requests/${encodeURIComponent(id)}/body`),
   // 账号资料与家庭组：邮箱只放在请求体里、不进 URL；取出与导出的结果不保存在页面状态里（复制后即丢弃）
@@ -631,18 +611,15 @@ export type EventsState = 'open' | 'reconnecting' | 'closed'
 // 不用改服务端；刷新页面后生效）
 const EVENTS_DELTA_STORAGE_KEY = 'aistudio2api_events_delta'
 
-// adminEventsURL 返回管理事件流的地址：默认带 delta=1，账户列表与冷却列表在第一份整份之后改收增量（旧版服务忽略这个参数，照常推整份）
-function adminEventsURL(): string {
-  return readStorage(EVENTS_DELTA_STORAGE_KEY) === '0' ? '/api/events' : '/api/events?delta=1'
-}
-
-// openAdminEvents 建立唯一的管理状态 SSE 连接
+// openAdminEvents 建立唯一的管理状态 SSE 连接（查看节点时为节点的事件流，经主控转发）
 export function openAdminEvents(
   onEvent: (event: AdminEvent) => void,
   onOpen: () => void,
   onState: (state: EventsState) => void = () => {},
 ): EventConnection {
-  const source = new EventSource(adminEventsURL())
+  const source = new EventSource(
+    adminEventsURL(readStorage(EVENTS_DELTA_STORAGE_KEY) !== '0', getClusterNode()),
+  )
   source.onopen = () => {
     onState('open')
     onOpen()

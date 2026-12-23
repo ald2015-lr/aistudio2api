@@ -9,6 +9,7 @@ export type TabID =
   | 'settings'
   | 'playground'
   | 'vault'
+  | 'servers'
 
 // org_disabled 为账号所属组织停用了 AI Studio（不参与任何调度，认证文件更新、管理员清除或长间隔复查通过后恢复）；
 // proxy_paused 为 IP 池固定分配下账户的固定端口暂停使用（端口冷却中或被其他进程占用；不参与调度，端口恢复后自动恢复，message 为原因）
@@ -1506,7 +1507,7 @@ export interface CooldownsDelta {
 }
 
 // AdminEvent 为管理事件流的事件。seq 为集中推送的版本号（status、accounts、cooldowns 与两种增量事件；旧版服务与步骤变化时即时推送的
-// status 没有）
+// status 没有）。cluster 只有主控推送：一台节点有变化（kind 为 state、provision、op 或 removed），页面重新读节点列表
 export type AdminEvent =
   | { type: 'status'; seq?: number; data: ServiceStatus }
   | { type: 'log'; data: AdminLog }
@@ -1516,6 +1517,7 @@ export type AdminEvent =
   | { type: 'accounts_delta'; seq: number; data: AccountsDelta }
   | { type: 'cooldowns_delta'; seq: number; data: CooldownsDelta }
   | { type: 'request'; data: RequestSummary }
+  | { type: 'cluster'; data: { node_id: string; kind: string } }
 
 export type PlaygroundProtocol = 'openai-chat' | 'openai-responses' | 'anthropic' | 'gemini'
 

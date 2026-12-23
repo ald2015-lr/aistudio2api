@@ -12,10 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -2022,6 +2024,65 @@ func TestRefreshAdminTokenInterlocks(t *testing.T) {
 			}
 		})
 	})
+}
+
+// TestTokenRefreshLockIsOneStep 拿操作锁与公布 tokenRefresh（放开时同样）在 refreshMu 里是一步：别的协程看到操作锁被占着时一定也看得到是谁在读，
+// 会等它读完；分成两步的话，夹在中间的一方看到锁被占着、却没有人在读，误报“节点上正在进行别的操作”，查看节点与设置同步都会因此少读
+// 一次令牌
+func TestTokenRefreshLockIsOneStep(t *testing.T) {
+	node := &fleetNode{id: "n-0a1b2c3d"}
+	secrets := cluster.NewNodeSecrets("node", "api", "used")
+	node.secrets.Store(&secrets)
+	// 期限只防卡死：两步分开时，读完的一方留下的 tokenRefresh 可能永远没有人关，别的协程会一直等
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	var holders, torn, busy atomic.Int64
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() {
+			for range 4000 {
+				release, err := node.beginTokenRefresh(ctx, clusterOpSync, "used")
+				if err != nil || release == nil {
+					busy.Add(1)
+					continue
+				}
+				if holders.Add(1) != 1 {
+					t.Error("同时有两方拿着操作锁")
+				}
+				holders.Add(-1)
+				release()
+			}
+		})
+	}
+	finished := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		for {
+			node.refreshMu.Lock()
+			free := node.op.TryLock()
+			if free != (node.tokenRefresh.Load() == nil) {
+				torn.Add(1)
+			}
+			if free {
+				node.op.Unlock()
+			}
+			node.refreshMu.Unlock()
+			select {
+			case <-finished:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	}()
+	workers.Wait()
+	close(finished)
+	<-watched
+	if busy.Load() != 0 || torn.Load() != 0 {
+		t.Fatalf("没有拿到（误报正在进行别的操作，或一直等不到）%d 次，操作锁与 tokenRefresh 对不上 %d 次", busy.Load(), torn.Load())
+	}
+	assertOpLockFree(t, "都放开之后", node)
 }
 
 // TestNodeBusyText 409 cluster_node_busy 说明里的操作（D27）：在跑的装机、重启、删除按名字；重新读管理令牌时，设置同步的为“同步设置”、

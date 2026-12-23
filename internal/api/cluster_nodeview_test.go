@@ -1216,6 +1216,48 @@ func TestNodeViewConfigRedacted(t *testing.T) {
 	}
 }
 
+// nodeViewCountingBody 为节点给的 left 个字节的正文，记下读走了多少、有没有关
+type nodeViewCountingBody struct {
+	left, read int64
+	closed     bool
+}
+
+func (body *nodeViewCountingBody) Read(p []byte) (int, error) {
+	if body.left == 0 {
+		return 0, io.EOF
+	}
+	n := int(min(int64(len(p)), body.left))
+	for index := range p[:n] {
+		p[index] = ' '
+	}
+	body.left -= int64(n)
+	body.read += int64(n)
+	return n, nil
+}
+
+func (body *nodeViewCountingBody) Close() error {
+	body.closed = true
+	return nil
+}
+
+// TestNodeViewConfigReadBounded 节点的设置要整个读进内存再打码（D30）：至多读 nodeViewConfigLimit+1 个字节（多的一个用来判断过长），节点给
+// 多少都不会把主控的内存占满（D53）
+func TestNodeViewConfigReadBounded(t *testing.T) {
+	env := newNodeViewEnv(t)
+	handler := clusterControl(env.fleet, localControl(), nil)
+	body := &nodeViewCountingBody{left: 8 * nodeViewConfigLimit}
+	env.setTransport(nodeViewRoundTrip(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Request: r, Body: body}, nil
+	}))
+	got := clusterServe(handler, http.MethodGet, "/api/config", "", viewHeader())
+	if _, message := responseCode(t, got); got.status != http.StatusBadGateway || !strings.Contains(message, "节点的回答过长") {
+		t.Fatalf("%d %q", got.status, got.body[:min(len(got.body), 200)])
+	}
+	if body.read != nodeViewConfigLimit+1 || !body.closed {
+		t.Fatalf("应读 %d 个字节之后关掉正文：读了 %d，关了没有 %v", nodeViewConfigLimit+1, body.read, body.closed)
+	}
+}
+
 // TestNodeViewConfigFieldsClassified 设置里名字像凭据或地址的字段都已经想过：在 redactNodeConfig 里打码，或列在这里说明不含凭据。以后
 // 加了这样的字段而没有处理时失败
 func TestNodeViewConfigFieldsClassified(t *testing.T) {
@@ -1262,6 +1304,27 @@ func TestNodeViewNodeAuthFailure(t *testing.T) {
 	env.respond(nil)
 	if got := clusterServe(handler, http.MethodGet, "/api/status", "", viewHeader()); got.status != http.StatusOK || env.authFailures != 2 {
 		t.Fatalf("令牌对时不应再读：%d，%d 次", got.status, env.authFailures)
+	}
+}
+
+// TestNodeViewAuthFailureOnlyForRefusals 只有节点回 401、403 时才要求重新读管理令牌：连不上、节点自己的其他错误都不要求（每次重新读都要占着节点
+// 的操作锁）
+func TestNodeViewAuthFailureOnlyForRefusals(t *testing.T) {
+	env := newNodeViewEnv(t)
+	handler := clusterControl(env.fleet, localControl(), nil)
+	for _, status := range []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError,
+		http.StatusServiceUnavailable} {
+		env.respond(func(w http.ResponseWriter, _ *http.Request) {
+			writeAdminError(w, status, "some_code", "节点自己的错误")
+		})
+		if got := clusterServe(handler, http.MethodGet, "/api/status", "", viewHeader()); got.status != status || env.authFailures != 0 {
+			t.Fatalf("节点回 %d：%d，要求重新读 %d 次", status, got.status, env.authFailures)
+		}
+	}
+	env.setTransport(nodeViewRoundTrip(func(*http.Request) (*http.Response, error) { return nil, errors.New("连接失败") }))
+	got := clusterServe(handler, http.MethodGet, "/api/status", "", viewHeader())
+	if code, _ := responseCode(t, got); got.status != http.StatusBadGateway || code != "cluster_node_bad_gateway" || env.authFailures != 0 {
+		t.Fatalf("连不上节点：%d %q，要求重新读 %d 次", got.status, got.body, env.authFailures)
 	}
 }
 

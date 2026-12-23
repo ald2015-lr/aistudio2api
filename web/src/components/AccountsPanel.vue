@@ -15,6 +15,7 @@ import {
 } from '@/bulk'
 import { stateDotClass, stateKeys, stateTextClass } from '@/accountState'
 import { copyText } from '@/clipboard'
+import { isCurrentView, requireCurrentView, viewEpoch } from '@/clusterView'
 import { confirmAction } from '@/confirm'
 import { channelLabelKey, useI18n, type TranslationKey } from '@/i18n'
 import { vOverlayClose } from '@/overlay'
@@ -727,6 +728,7 @@ function afterClear(progress: ClearProgress): void {
 async function clearPermissionDenied(): Promise<void> {
   const confirmed = permissionDeniedListed.value.map((account) => account.id)
   if (confirmed.length === 0 || clearBusy()) return
+  const view = viewEpoch()
   const verify = verifyRequiredAccounts.value.length + verifyModelAccounts.value.length
   // 有“订阅不含此模型”条目的账户：服务端清 403 登记时连同对应的试用档记录一起清（被挡的模型重新派给它们），确认框写明
   const plan = planDeniedAccounts(confirmed, permissionDeniedViews.value)
@@ -743,11 +745,15 @@ async function clearPermissionDenied(): Promise<void> {
     const listed = new Set(permissionDeniedListed.value.map((account) => account.id))
     return ids.filter((id) => listed.has(id))
   }
-  try {
+  // clearStillListed 重新读取列表之后清除。重读的错误不抛出，所以另看一次是不是还在查看确认时的那台服务器
+  const clearStillListed = async (): Promise<void> => {
     await readPermissionDeniedNow()
-    await trackPendingWrite(
-      clearPermissionDeniedInChunks(listedNow(confirmed), progress, listedNow),
-    )
+    requireCurrentView(view)
+    await clearPermissionDeniedInChunks(listedNow(confirmed), progress, listedNow)
+  }
+  try {
+    // 整段登记为在途：切换查看的服务器时等它做完，不会读的是一台、清的是另一台
+    await trackPendingWrite(clearStillListed())
     emit(
       'notice',
       tf('accounts.permissionDeniedCleared', { count: progress.cleared }) + liftedNotice(progress),
@@ -2935,6 +2941,7 @@ async function deleteOrgDisabled(): Promise<void> {
 async function deleteListed(kind: ListedKind): Promise<void> {
   const deleting = kind === 'permissionDenied' ? permissionDeniedDeleting : orgDisabledDeleting
   const listed = listedAccounts(kind)
+  const view = viewEpoch()
   // 只有“订阅不含此模型”（有试用档记录）的账户同陈旧的一样不删除：它们是试用档，其余模型照常能用
   const planSkipped = kind === 'permissionDenied' ? permissionDeniedPlanOnlyCount.value : 0
   const confirmed = (
@@ -2974,49 +2981,54 @@ async function deleteListed(kind: ListedKind): Promise<void> {
   // removed 为已删除或号池里已经没有的账户，服务端已清除它们的记录
   const removed = new Set<string>()
   let failures: BulkFailure[] = []
-  try {
+  // deleteStillListed 重新读取列表之后删除。重读的错误不抛出，所以另看一次是不是还在查看确认时的那台服务器
+  const deleteStillListed = async (): Promise<void> => {
     await readPermissionDeniedNow()
+    if (!isCurrentView(view)) return
     const targets = stillListed(kind, confirmed)
     totals.skipped = confirmed.length - targets.length
     if (targets.length > 0) {
       bulkPanelOpen.value = true
-      await trackPendingWrite(
-        runChunkedBulk(bulk, 'delete', targets, PERMISSION_DENIED_DELETE_CHUNK, async (chunk) => {
-          // 前面几批删除期间列表可能又刷新过
-          const listed = stillListed(kind, chunk)
-          totals.skipped += chunk.length - listed.length
-          if (listed.length === 0) return { succeeded: 0, failures: [] }
-          const result = await api.bulkDeleteAccounts(listed.map((account) => account.id))
-          const failed = result.failed ?? []
-          totals.deleted += result.deleted
-          totals.missing += result.missing
-          totals.remaining += result.remaining
-          // 有本次没有处理的账户时不知道是哪几个，这一批只靠重新读取列表；账户 ID 按不区分大小写对照
-          if (result.remaining === 0) {
-            const failedIDs = new Set(failed.map((failure) => failure.id.toLowerCase()))
-            for (const account of listed) {
-              if (!failedIDs.has(account.id.toLowerCase())) removed.add(account.id)
-            }
+      await runChunkedBulk(bulk, 'delete', targets, PERMISSION_DENIED_DELETE_CHUNK, async (chunk) => {
+        // 前面几批删除期间列表可能又刷新过
+        const listed = stillListed(kind, chunk)
+        totals.skipped += chunk.length - listed.length
+        if (listed.length === 0) return { succeeded: 0, failures: [] }
+        const result = await api.bulkDeleteAccounts(listed.map((account) => account.id))
+        const failed = result.failed ?? []
+        totals.deleted += result.deleted
+        totals.missing += result.missing
+        totals.remaining += result.remaining
+        // 有本次没有处理的账户时不知道是哪几个，这一批只靠重新读取列表；账户 ID 按不区分大小写对照
+        if (result.remaining === 0) {
+          const failedIDs = new Set(failed.map((failure) => failure.id.toLowerCase()))
+          for (const account of listed) {
+            if (!failedIDs.has(account.id.toLowerCase())) removed.add(account.id)
           }
-          const labels = new Map(listed.map((account) => [account.id.toLowerCase(), account.label]))
-          return {
-            succeeded: result.deleted + result.missing,
-            failures: failed.map((failure) => ({
-              id: failure.id,
-              label: labels.get(failure.id.toLowerCase()) ?? failure.id,
-              message:
-                failure.code === 'account_busy'
-                  ? t('accounts.permissionDeniedDeleteBusy')
-                  : failure.message,
-            })),
-          }
-        }),
-      )
+        }
+        const labels = new Map(listed.map((account) => [account.id.toLowerCase(), account.label]))
+        return {
+          succeeded: result.deleted + result.missing,
+          failures: failed.map((failure) => ({
+            id: failure.id,
+            label: labels.get(failure.id.toLowerCase()) ?? failure.id,
+            message:
+              failure.code === 'account_busy'
+                ? t('accounts.permissionDeniedDeleteBusy')
+                : failure.message,
+          })),
+        }
+      })
       failures = bulk.failures
     }
+  }
+  try {
+    // 整段登记为在途：切换查看的服务器时等它做完，不会读的是一台、删的是另一台
+    await trackPendingWrite(deleteStillListed())
   } finally {
     deleting.value = false
   }
+  if (!isCurrentView(view)) return
   // 删除前发出、删除后才返回的读取结果不再覆盖列表；先移除已删除的账户，再重新读取
   permissionDeniedVersion += 1
   permissionDenied.value = permissionDenied.value.filter((account) => !removed.has(account.id))

@@ -1,9 +1,11 @@
 import { readonly, ref } from 'vue'
+import { clusterEn, clusterZhCN } from '@/i18n-cluster'
 import { legacyLocales } from '@/legacy-locales'
 import type { Locale, UpstreamChannel } from '@/types'
 import { readStorage, writeStorage } from '@/storage'
 
 const zhCN = {
+  ...clusterZhCN,
   'app.title': 'AI Studio 控制台',
   'app.console': '控制台',
   'app.gateway': '协议网关',
@@ -2510,6 +2512,7 @@ const zhCN = {
 export type TranslationKey = keyof typeof zhCN
 
 const en: Record<TranslationKey, string> = {
+  ...clusterEn,
   'app.title': 'AI Studio Console',
   'app.console': 'Console',
   'app.gateway': 'Protocol gateway',

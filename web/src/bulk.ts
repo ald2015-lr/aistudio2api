@@ -1,3 +1,4 @@
+import { isCurrentView, viewEpoch } from '@/clusterView'
 import type { Account } from '@/types'
 
 export type BulkAction = 'enable' | 'disable' | 'verify' | 'delete'
@@ -48,7 +49,8 @@ export function emptyBulkState(): BulkState {
   }
 }
 
-// runBulk 以固定并发依次处理账户；cancelled 置位后不再领取新账户，已开始的操作会等待完成
+// runBulk 以固定并发依次处理账户；cancelled 置位后不再领取新账户，已开始的操作会等待完成。换了要查看的服务器之后同样不再领取：
+// 剩下的账户是原来那台的（平时切换之前会先等批量操作做完，主控模式在别处关闭时不等）；runChunkedBulk 相同
 export async function runBulk(
   state: BulkState,
   action: BulkAction,
@@ -58,10 +60,11 @@ export async function runBulk(
 ): Promise<void> {
   const queue = [...accounts]
   Object.assign(state, emptyBulkState(), { action, running: true, total: queue.length })
+  const view = viewEpoch()
   let cursor = 0
 
   const worker = async (): Promise<void> => {
-    while (!state.cancelled) {
+    while (!state.cancelled && isCurrentView(view)) {
       const account = queue[cursor]
       cursor += 1
       if (account === undefined) return
@@ -131,8 +134,10 @@ export async function runChunkedBulk<T extends BulkTarget>(
   const queue = [...accounts]
   Object.assign(state, emptyBulkState(), { action, running: true, total: queue.length })
   const size = Math.max(1, Math.floor(chunkSize))
+  const view = viewEpoch()
   try {
     for (let start = 0; start < queue.length && !state.cancelled; start += size) {
+      if (!isCurrentView(view)) break
       const chunk = queue.slice(start, start + size)
       const first = chunk[0]
       if (first === undefined) break

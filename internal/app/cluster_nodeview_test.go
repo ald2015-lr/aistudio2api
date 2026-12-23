@@ -537,3 +537,36 @@ func TestNodeViewRefreshLimited(t *testing.T) {
 		}
 	})
 }
+
+// TestNodeViewRefreshDeadline 查看节点引起的重新读管理令牌至多 30 秒（clusterSyncNodeTimeout）：设置同步一直占着时等到期限就放弃，不留下
+// 一个一直等着的协程，“正在读”的记号也清掉，之后的查看可以再要求
+func TestNodeViewRefreshDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newClusterSyncEnv(t, syncTestControllerConfig(), 1, nil)
+		node := env.fleetNode(0)
+		target, err := env.fleet.nodeViewTarget(node.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, err := node.beginTokenRefresh(context.Background(), clusterOpSync, target.AdminToken)
+		if err != nil || release == nil {
+			t.Fatalf("操作锁空着时应拿得到：%v", err)
+		}
+		defer release()
+		refreshing := func() bool {
+			node.viewRefreshMu.Lock()
+			defer node.viewRefreshMu.Unlock()
+			return node.viewRefreshing
+		}
+		running := env.fleet.running.Load()
+		target.OnAuthFailure()
+		step(30*time.Second - time.Millisecond)
+		if !refreshing() || env.fleet.running.Load() != running+1 {
+			t.Fatal("不到 30 秒应还在等设置同步读完")
+		}
+		step(2 * time.Millisecond)
+		if refreshing() || env.fleet.running.Load() != running {
+			t.Fatal("等到 30 秒应放弃")
+		}
+	})
+}

@@ -46,8 +46,8 @@ export function trackPendingWrite<T>(work: Promise<T>): Promise<T> {
 }
 
 // waitPendingWrites 等在途的写操作全部结束，最多等 PENDING_WRITE_WAIT；等待期间又有新的写操作（例如串行保存的下一次）时一并等。
-// 全部结束时返回 true，到时仍有没结束的返回 false
-async function waitPendingWrites(): Promise<boolean> {
+// 全部结束时返回 true，到时仍有没结束的返回 false。切换查看的节点之前同样等（App.vue 的 switchNodeView）
+export async function waitPendingWrites(): Promise<boolean> {
   const deadline = performance.now() + PENDING_WRITE_WAIT
   while (pendingWrites.size > 0) {
     const left = deadline - performance.now()
