@@ -594,8 +594,41 @@ func ownSessionID(t testing.TB) string {
 	return fields[3]
 }
 
+// inheritedFDs 返回测试进程从启动它的程序那里继承来、又会照样传给子进程的 fd（没有 close-on-exec 标志的，标准的三个除外）：
+// GitHub Actions 的执行器会留几个这样的 fd（例如 142、145），与分发器无关。Go 自己打开的文件都带 close-on-exec
+func inheritedFDs(t testing.TB) map[string]bool {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inherited := map[string]bool{}
+	for _, entry := range entries {
+		// 读目录用的 fd 这时已经关闭，读不到 fdinfo 的跳过
+		info, err := os.ReadFile("/proc/self/fdinfo/" + entry.Name())
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(info), "\n") {
+			value, ok := strings.CutPrefix(line, "flags:")
+			if !ok {
+				continue
+			}
+			flags, err := strconv.ParseInt(strings.TrimSpace(value), 8, 64)
+			if err != nil {
+				t.Fatalf("fd %s 的 flags %q：%v", entry.Name(), value, err)
+			}
+			if flags&syscall.O_CLOEXEC == 0 {
+				inherited[entry.Name()] = true
+			}
+		}
+	}
+	return inherited
+}
+
 func TestDispatcherStartPassThrough(t *testing.T) {
 	e := newCtlEnv(t)
+	inherited := inheritedFDs(t)
 	verbs := []Verb{VerbStart, VerbStop, VerbRestart, VerbEnable, VerbDisable, VerbDisk, VerbCleanCache}
 	if len(verbs) != len(startFamily) {
 		t.Fatalf("start 一族有 %d 个", len(startFamily))
@@ -650,11 +683,12 @@ func TestDispatcherStartPassThrough(t *testing.T) {
 		if len(fields) != 2 || fields[0] != fields[1] || fields[0] == ownSession {
 			t.Fatalf("%s：start.sh 的会话 %q（测试进程的会话 %s）", name, sid, ownSession)
 		}
-		// 只有 stdin、stdout、stderr（与 bash 读脚本的 fd 255）：分发器的 fd 3（SSH 会话的 stderr）没有带进来
+		// 只有 stdin、stdout、stderr（与 bash 读脚本的 fd 255）：分发器的 fd 3（SSH 会话的 stderr）没有带进来。测试进程自己继承来的不算，
+		// fd 3 除外：分发器会先占用它，start.sh 那里必须已经关掉
 		fds, _ := readTestFile(t, filepath.Join(e.records, "start-"+name+".fds"))
 		for _, fd := range strings.Fields(fds) {
-			if fd != "0" && fd != "1" && fd != "2" && fd != "255" {
-				t.Fatalf("%s：start.sh 打开的 fd %q", name, fds)
+			if fd != "0" && fd != "1" && fd != "2" && fd != "255" && (fd == "3" || !inherited[fd]) {
+				t.Fatalf("%s：start.sh 打开的 fd %q（测试进程继承来的 %v）", name, fds, inherited)
 			}
 		}
 		if mode := fileMode(t, e.path("run/ctl-"+name+".log")); mode != 0o600 {
