@@ -5,14 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -119,6 +122,8 @@ func TestConvertImageEventsFormats(t *testing.T) {
 		{"JPEG 转 PNG", outputImageFormat{MIME: pngType}, aistudio.Media{MIME: jpegType, Data: jpegData}, pngType},
 		{"JPEG 转 PNG（MIME 带参数与大写）", outputImageFormat{MIME: pngType}, aistudio.Media{MIME: "Image/JPEG; q=1", Data: jpegData}, pngType},
 		{"JPEG 按质量重新压缩", outputImageFormat{MIME: jpegType, Compression: convertTestQuality(10)}, aistudio.Media{MIME: jpegType, Data: jpegData}, jpegType},
+		{"JPEG 按质量 100 重新压缩（Gemini、Chat）", outputImageFormat{MIME: jpegType, Compression: convertTestQuality(100)}, aistudio.Media{MIME: jpegType, Data: jpegData}, jpegType},
+		{"质量 100 时保留原图（OpenAI Images）", outputImageFormat{MIME: jpegType, Compression: convertTestQuality(100), KeepFullQuality: true}, aistudio.Media{MIME: jpegType, Data: jpegData}, ""},
 		{"只给质量：JPEG 重新压缩", outputImageFormat{Compression: convertTestQuality(10)}, aistudio.Media{MIME: jpegType, Data: jpegData}, jpegType},
 		{"只给质量：PNG 原样", outputImageFormat{Compression: convertTestQuality(10)}, aistudio.Media{MIME: pngType, Data: pngData}, ""},
 		{"已是 JPEG、没给质量", outputImageFormat{MIME: jpegType}, aistudio.Media{MIME: jpegType, Data: jpegData}, ""},
@@ -224,6 +229,76 @@ func TestConvertImageEventsFormats(t *testing.T) {
 	}
 }
 
+// convertTestMetadata 为 convertTestTagged 写进图片的几种元数据的内容，按写入的顺序
+var convertTestMetadata = []string{"c2pa-content-credentials", "exif-camera", "icc-display-p3", "xmp-creator"}
+
+// convertTestTagged 给 PNG 或 JPEG 加上文件里的元数据：C2PA 内容凭证（JPEG 的 APP11 段、PNG 的 caBX 块）、EXIF（APP1、eXIf）、色彩配置（APP2、iCCP）与
+// XMP（APP1、iTXt）。写在图像数据之前，画面不变
+func convertTestTagged(t testing.TB, mimeType string, data []byte) []byte {
+	t.Helper()
+	var tags bytes.Buffer
+	if mimeType == "image/jpeg" {
+		for index, header := range []string{"\xebJP\x00\x01\x00\x00\x00\x01", "\xe1Exif\x00\x00", "\xe2ICC_PROFILE\x00\x01\x01", "\xe1http://ns.adobe.com/xap/1.0/\x00"} {
+			payload := header[1:] + convertTestMetadata[index]
+			tags.Write([]byte{0xff, header[0]})
+			tags.Write(binary.BigEndian.AppendUint16(nil, uint16(len(payload)+2)))
+			tags.WriteString(payload)
+		}
+		return slices.Concat(data[:2], tags.Bytes(), data[2:]) // SOI 之后
+	}
+	for index, header := range []string{"caBX", "eXIf", "iCCPicc\x00\x00", "iTXtXML:com.adobe.xmp\x00\x00\x00\x00\x00"} {
+		chunk := []byte(header + convertTestMetadata[index])
+		tags.Write(binary.BigEndian.AppendUint32(nil, uint32(len(chunk)-4)))
+		tags.Write(chunk)
+		tags.Write(binary.BigEndian.AppendUint32(nil, crc32.ChecksumIEEE(chunk)))
+	}
+	const header = 8 + 4 + 4 + 13 + 4 // 文件头与 IHDR 块
+	return slices.Concat(data[:header], tags.Bytes(), data[header:])
+}
+
+// TestConvertImageEventsMetadata 钉住两份 README 与 docs/protocol.md 的“格式、分辨率与超时”写的元数据规则：本机转换（换格式，或按压缩质量重新压缩 JPEG）后
+// 图片文件里的 C2PA 内容凭证、EXIF、色彩配置与 XMP 都没有了；没写输出格式、已是要求的格式又没写压缩质量时一个字节都不改，元数据都在
+func TestConvertImageEventsMetadata(t *testing.T) {
+	jpegType, pngType := "image/jpeg", "image/png"
+	sources := map[string][]byte{
+		jpegType: convertTestTagged(t, jpegType, convertTestJPEG(t, 16)),
+		pngType:  convertTestTagged(t, pngType, convertTestPNG(t, 16)),
+	}
+	for _, test := range []struct {
+		name    string
+		format  *outputImageFormat
+		source  string
+		dropped bool
+	}{
+		{"JPEG 转 PNG", &outputImageFormat{MIME: pngType}, jpegType, true},
+		{"PNG 转 JPEG", &outputImageFormat{MIME: jpegType}, pngType, true},
+		{"JPEG 按质量重新压缩", &outputImageFormat{MIME: jpegType, Compression: convertTestQuality(90)}, jpegType, true},
+		{"没写输出格式：JPEG", nil, jpegType, false},
+		{"没写输出格式：PNG", nil, pngType, false},
+		{"已是 JPEG", &outputImageFormat{MIME: jpegType}, jpegType, false},
+		{"已是 PNG", &outputImageFormat{MIME: pngType}, pngType, false},
+	} {
+		source := sources[test.source]
+		ctx, metadata, _ := convertTestContext()
+		out := convertTestRun(ctx, test.format, aistudio.Event{Kind: aistudio.EventMedia, Media: &aistudio.Media{MIME: test.source, Data: source}})
+		if len(out) != 1 || metadata.err != "" {
+			t.Fatalf("%s：事件 %+v，错误列 %q", test.name, out, metadata.err)
+		}
+		got := out[0].Media.Data
+		if bytes.Equal(got, source) == test.dropped {
+			t.Errorf("%s：图片字节与原来相同=%v", test.name, !test.dropped)
+		}
+		for _, tag := range convertTestMetadata {
+			if !bytes.Contains(source, []byte(tag)) || bytes.Contains(got, []byte(tag)) == test.dropped {
+				t.Errorf("%s：元数据 %s 应去掉=%v", test.name, tag, test.dropped)
+			}
+		}
+		if _, _, err := image.Decode(bytes.NewReader(got)); err != nil {
+			t.Errorf("%s：解不回图片：%v", test.name, err)
+		}
+	}
+}
+
 // TestOpaqueImage 编 JPEG 前画到白底：带透明通道的 NRGBA 就地混合（黑色 alpha 128 为 127，完全透明为白色，不透明的不变），结果完全不透明；
 // 全不透明的 NRGBA 同样按共用像素的 RGBA 交给 JPEG 编码器（快速路径，编码结果与按 NRGBA 编码相同）；调色板等其他类型画到新的白底上；其他类型
 // 已经完全不透明的原样返回
@@ -285,6 +360,43 @@ func TestConvertImageEventsNilFormat(t *testing.T) {
 	source := make(chan aistudio.Event, 1)
 	if got := convertImageEvents(context.Background(), source, nil); got != (<-chan aistudio.Event)(source) {
 		t.Fatal("format 为 nil 时应返回同一个 channel")
+	}
+}
+
+// TestConvertedImagesRestore 转换时按顺序记下各张图片原来的内容（没有转换的也记，SVG 不算），换回时对号入座、不改传入的切片；没有要求格式时不记
+func TestConvertedImagesRestore(t *testing.T) {
+	media := func(mimeType string, data []byte) aistudio.Event {
+		return aistudio.Event{Kind: aistudio.EventMedia, Media: &aistudio.Media{MIME: mimeType, Data: data}, ThoughtSignature: mimeType}
+	}
+	pngData, jpegData := convertTestPNG(t, 4), convertTestJPEG(t, 4)
+	source := []aistudio.Event{
+		{Kind: aistudio.EventText, Text: "a"}, media("image/svg+xml", []byte("<svg/>")), media("image/png", pngData), media("image/jpeg", jpegData),
+		media("image/png", []byte("坏的")),
+	}
+	run := func(format *outputImageFormat, images *convertedImages) []aistudio.Event {
+		events := make(chan aistudio.Event, len(source))
+		for _, event := range source {
+			events <- event
+		}
+		close(events)
+		var got []aistudio.Event
+		for event := range convertImageEventsKeeping(context.Background(), events, format, images) {
+			got = append(got, event)
+		}
+		return got
+	}
+	images := &convertedImages{}
+	converted := run(&outputImageFormat{MIME: "image/png"}, images)
+	if converted[3].Media.MIME != "image/png" || len(images.originals) != 3 {
+		t.Fatalf("转换后 %+v，记下 %d 张", converted[3].Media, len(images.originals))
+	}
+	before := slices.Clone(converted)
+	if restored := images.restore(converted); !reflect.DeepEqual(restored, source) || !reflect.DeepEqual(converted, before) {
+		t.Fatalf("换回后 %+v；传入的切片 %+v", restored, converted)
+	}
+	images = &convertedImages{}
+	if plain := run(nil, images); len(images.originals) != 0 || &images.restore(plain)[0] != &plain[0] || &(*convertedImages)(nil).restore(plain)[0] != &plain[0] {
+		t.Fatalf("没有转换时不应记下图片：%d", len(images.originals))
 	}
 }
 

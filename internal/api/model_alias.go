@@ -29,7 +29,8 @@ import (
 // 能输出视频的 Omni 模型另有视频后缀（-16x9、-720p、-8s、-i2v 等，见 omni_video.go），可与思考等级、-nothinking 组合，
 // 例如 gemini-omni-1.1-flash-9x16-720p-8s-low；Omni 不带等级后缀时沿用模型默认等级，不强制 high。
 // Nano Banana 3 一代图片模型（NB3 范围，见 aistudio.ImageV3Model）另有图片后缀（见 stripImageSuffix）：分辨率 -512、-1k、-2k、-4k、-8k，
-// 宽高比 -1x1、-16x9、-9x16、-21x9、-1x8 等（模型目录宽高比表的全部取值，: 写成 x），可与思考等级、-nothinking、-online、-128 组合，
+// 宽高比 -1x1、-16x9、-9x16、-21x9、-1x8 等（: 写成 x；只有模型目录给这个模型列出的才生效，没有列出的如 -9x21 忽略并记一行说明，见
+// aistudio.ImageV3AspectRatio），可与思考等级、-nothinking、-online、-128 组合，
 // 例如 gemini-nano-banana-3-16x9-2k-high。-4k、-16x9、-9x16 与 Omni 视频后缀同名：解析时按模型类型分开认，Omni 只认视频后缀、NB3 只认图片后缀，
 // 旧图片模型两种都不认（名称原样转发）。图片后缀只在 Gemini 原生与 OpenAI Chat 入口、名称真的带了后缀时改写请求（generateEntry.imageAlias，
 // 见 applyImageV3Alias）：不带等级后缀时不强制 high，不设 long-、full- 标记；Anthropic、Responses、Interactions 的生成请求带这类名称时
@@ -297,7 +298,7 @@ var imageSizeSuffixes = map[string]string{"512": "512", "1k": "1K", "2k": "2K", 
 
 // stripImageSuffix 从 alias.base 末尾剥离一个 NB3 图片后缀（分辨率 -512、-1k、-2k、-4k、-8k，宽高比为模型目录宽高比表的全部取值把 : 写成 x，
 // 如 -1x1、-16x9、-9x16、-21x9、-1x8，不分大小写）并记到 alias.image；同一项出现多次时以最靠后的为准（先剥离的先记，与 stripVideoSuffix 相同）。
-// 没有可剥离的后缀时返回 false
+// 没有可剥离的后缀时返回 false。这时还不知道是哪个模型，这个模型的目录没有列出的宽高比也剥离，到 applyImageV3Alias 才忽略
 func stripImageSuffix(alias *modelAlias) bool {
 	index := strings.LastIndex(alias.base, "-")
 	if index <= 0 {
@@ -438,7 +439,7 @@ func buildOnlyLevelModel(model aistudio.Model) bool {
 	if model.Capabilities["thinking_level"] || model.Capabilities["thinking_budget"] || !model.Capabilities["thinking"] {
 		return false
 	}
-	if len(model.Channels) == 0 || slices.Contains(model.Channels, string(aistudio.ChannelPlayground)) {
+	if !buildOnlyModel(model) {
 		return false
 	}
 	// Build 目录没有图片、语音、实时等路由字段，按 ID 排除这类模型，不给它们发思考等级
@@ -449,6 +450,11 @@ func buildOnlyLevelModel(model aistudio.Model) bool {
 		}
 	}
 	return geminiMajorVersion(model.ID) >= 3
+}
+
+// buildOnlyModel 判断模型只在 Build 通道可用（目录里没有写通道的不算）
+func buildOnlyModel(model aistudio.Model) bool {
+	return len(model.Channels) > 0 && !slices.Contains(model.Channels, string(aistudio.ChannelPlayground))
 }
 
 // geminiMajorVersion 返回 gemini-<主版本>[.<次版本>]-... 形式模型 ID 的主版本号，不是这种形式时返回 0
@@ -775,11 +781,18 @@ func imageOnlineIgnoredNote(modelID string) string {
 	return fmt.Sprintf("模型目录没有给 %s 列出联网能力（能力码 12），-online 已忽略", modelID)
 }
 
+// imageAspectSuffixIgnoredNote 为 NB3 图片模型名后缀给的宽高比不在模型目录列出的里面时写进请求日志的说明
+func imageAspectSuffixIgnoredNote(modelID string, ratio string) string {
+	return fmt.Sprintf("模型目录没有给 %s 列出宽高比 %s，%s 已忽略", modelID, ratio, aistudio.ImageAspectSuffix(ratio))
+}
+
 // applyImageV3Alias 按名称后缀改写 NB3 范围图片模型的请求（只在 Gemini 原生与 OpenAI Chat 入口、名称真的带了后缀时调用，见 applyModelAlias）：
 //   - 换成目录模型名（响应里的模型名随之去掉后缀）；
 //   - 思考等级只在名称带等级后缀（含 -128）时设置，优先于客户端的思考参数（编码时按模型支持的等级就近换算，只支持预算的换算为预算），
 //     不像文本模型那样不带后缀时强制 high；模型目录没有思考等级与思考预算时不改思考参数，写一行说明；
 //   - 图片后缀的宽高比与分辨率覆盖请求里的（复制或新建 Config.ImageConfig；OpenAI Chat 的 image_config 之后也不覆盖它们，见 applyChatImageConfig）；
+//     请求里写的宽高比留在 RequestAlias，所选账户没有列出后缀的宽高比时改发它；
+//     目录没有给模型列出的宽高比（如 -9x21，见 aistudio.ImageV3AspectRatio）当作没带这个后缀，请求里写的宽高比照常生效，写一行说明；
 //   - -online：模型目录列出联网能力（google_search）且客户端没有 tool_choice=none 时与文本模型一样追加 google_search，目录没有列出时写一行说明；
 //   - -nothinking 与文本模型相同（模型会思考时隐藏思维链）。
 //
@@ -787,6 +800,10 @@ func imageOnlineIgnoredNote(modelID string) string {
 // Long、Full 不设：请求形态标志不带 long、full，也不取抗截断设置。返回是否需要隐藏思维链
 func applyImageV3Alias(request *aistudio.GenerateRequest, model aistudio.Model, alias modelAlias) bool {
 	request.Model = model.ID
+	if ratio := alias.image.AspectRatio; ratio != "" && !aistudio.ImageV3AspectRatio(model, ratio) {
+		alias.image.AspectRatio = ""
+		request.Notes = append(request.Notes, imageAspectSuffixIgnoredNote(model.ID, ratio))
+	}
 	plan := &aistudio.RequestAlias{
 		ReasoningEffort: request.Config.ReasoningEffort, ThinkingBudget: cloneInt64(request.Config.ThinkingBudget),
 		Level: alias.level, Online: alias.online,
@@ -806,6 +823,7 @@ func applyImageV3Alias(request *aistudio.GenerateRequest, model aistudio.Model, 
 			image = *request.Config.ImageConfig
 		}
 		if alias.image.AspectRatio != "" {
+			plan.RequestAspectRatio = strings.TrimSpace(image.AspectRatio)
 			image.AspectRatio = alias.image.AspectRatio
 		}
 		if alias.image.ImageSize != "" {

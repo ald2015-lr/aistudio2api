@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -45,6 +46,10 @@ func TestClusterNodeGate503(t *testing.T) {
 				{method: http.MethodGet, path: "/v1/models", header: map[string]string{"Anthropic-Version": "2023-06-01"}, protocol: "anthropic"},
 				{method: http.MethodPost, path: "/v1beta/models/x:generateContent", body: `{"contents":[{"parts":[{"text":"hi"}]}]}`, protocol: "gemini"},
 				{method: http.MethodPost, path: "/v1/interactions", body: `{"model":"m","input":"hi"}`, protocol: "gemini"},
+				{method: http.MethodPost, path: "/v1/images/generations", body: `{"model":"m","prompt":"hi"}`, protocol: "openai"},
+				{method: http.MethodPost, path: "/v1/images/edits", body: `{"model":"m","prompt":"hi","images":["https://example.com/a.png"]}`, protocol: "openai"},
+				{method: http.MethodPost, path: "/v1/images/edits", header: map[string]string{"Content-Type": "multipart/form-data; boundary=b"},
+					body: "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n--b--\r\n", protocol: "openai"},
 				{method: http.MethodGet, path: "/ultra/v1/models", protocol: "openai"},
 				{method: http.MethodGet, path: "/pro/v1/models", protocol: "openai"},
 				{method: http.MethodPost, path: "/pro/v1beta/models/x:generateContent", body: `{"contents":[{"parts":[{"text":"hi"}]}]}`, protocol: "gemini"},
@@ -103,5 +108,51 @@ func TestClusterNodeGate503(t *testing.T) {
 				t.Fatalf("判定为空时应照常服务：%d %s", served.Code, served.Body.String())
 			}
 		})
+	}
+}
+
+// TestMissingStateByReference 单机上引用的内容已经不在时，两类引用的结果不同（docs/cluster.md §8.6 的归属规则照它定）：previous_response_id 与
+// previous_interaction_id 返回 400、不调用生成服务；input 里只写 id 的图片照常 200，只跳过查不到的那几张、写一行说明，查得到的照样在。两者都写时按续接返回 400
+func TestMissingStateByReference(t *testing.T) {
+	service, handler := responsesImagesService(t)
+	saved := responsesImagePost(t, handler, responsesImageBody(imageOptionsNB3, "")).ID
+	picture := "assistant[inline:image/jpeg:" + mediaHash(service.events[0].Media.Data) + "+sig:sig-image]"
+	const edit = `{"role":"user","content":"改"}`
+	byID := func(response string) string { return `{"type":"image_generation_call","id":"ig_` + response + `_0"}` }
+	reference := func(response string) string { return `{"type":"item_reference","id":"ig_` + response + `_0"}` }
+	responses := func(fields string, items ...string) string {
+		return `{"model":"` + imageOptionsNB3 + `","store":false` + fields + `,"input":[` + strings.Join(items, ",") + `]}`
+	}
+	missing := func(count string) []string { return []string{responsesImageMissingNote + "：" + count + " 张"} }
+	for _, test := range []struct {
+		name, path, body string
+		refused          string // 400 的文案，空串为照常 200
+		contents         string
+		notes            []string
+	}{
+		{name: "previous_response_id", path: "/v1/responses", body: responses(`,"previous_response_id":"resp_gone"`, edit), refused: `previous response \"resp_gone\" was not found`},
+		{name: "previous_interaction_id", path: "/v1/interactions", body: `{"model":"` + imageOptionsNB3 + `","previous_interaction_id":"int_gone","input":"改"}`,
+			refused: "previous_interaction_id was not found"},
+		{name: "image_generation_call", path: "/v1/responses", body: responses("", byID("resp_gone"), edit), contents: "user[text:改]", notes: missing("1")},
+		{name: "item_reference", path: "/v1/responses", body: responses("", reference("resp_gone"), edit), contents: "user[text:改]", notes: missing("1")},
+		{name: "只有一部分查得到", path: "/v1/responses", body: responses("", reference("resp_gone"), byID("resp_lost"), reference(saved), edit),
+			contents: picture + " user[text:改]", notes: missing("2")},
+		{name: "续接与图片都查不到", path: "/v1/responses", body: responses(`,"previous_response_id":"resp_gone"`, reference("resp_gone"), edit),
+			refused: `previous response \"resp_gone\" was not found`},
+	} {
+		status, response, request := responsesImageSend(t, handler, service, test.path, test.body)
+		if test.refused != "" {
+			if status != http.StatusBadRequest || !strings.Contains(response, test.refused) || request != nil {
+				t.Errorf("%s：应返回 400、不调用生成服务：%d %s", test.name, status, response)
+			}
+			continue
+		}
+		if status != http.StatusOK || request == nil {
+			t.Errorf("%s：应照常服务：%d %s", test.name, status, response)
+			continue
+		}
+		if got := describeContents(request.Contents); got != test.contents || !slices.Equal(request.Notes, test.notes) {
+			t.Errorf("%s：\n%s %q\n期望\n%s %q", test.name, got, request.Notes, test.contents, test.notes)
+		}
 	}
 }

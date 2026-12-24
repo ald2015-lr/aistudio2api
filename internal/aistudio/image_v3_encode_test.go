@@ -337,7 +337,8 @@ func TestEncodeImageV3BackgroundTask(t *testing.T) {
 }
 
 // TestPrepareImageConfigForAccount 按所选账户的目录行与通道整理背景与任务：Build 两项都不带；账户没有码 102 不带背景；账户不在 NB3 范围不带任务
-// （旧图片模型两项都丢、各写一行）；带码 102 却不在范围的文本行不带背景。要改时换成新的 ImageConfig，原指针指向的内容不变（换号的各次尝试共用）；
+// （旧图片模型两项都丢、各写一行）；带码 102 却不在范围的文本行不带背景；NB3 范围的 512（含 Gemini 的枚举名）不分通道改为 1K、写一行，其他分辨率与
+// 不在范围的账户照旧。要改时换成新的 ImageConfig，原指针指向的内容不变（换号的各次尝试共用）；
 // 清空后照旧是非 nil 的 ImageConfig；没有背景与任务、没有 ImageConfig 时原样返回、没有说明
 func TestPrepareImageConfigForAccount(t *testing.T) {
 	catalog := nb3Catalog(t, nb3TestRow(),
@@ -366,6 +367,15 @@ func TestPrepareImageConfigForAccount(t *testing.T) {
 		{"旧图片模型只有任务", "golden-banana", false, &ImageConfig{Task: "upscale"}, &ImageConfig{}, []string{outOfScope("task")}},
 		{"带码 102 的文本行", "text-background", false, &ImageConfig{Background: "auto"}, &ImageConfig{}, []string{outOfScope("background")}},
 		{"没有背景与任务", "golden-banana", true, &ImageConfig{AspectRatio: "16:9", ImageSize: "auto"}, nil, nil},
+		{"512", nb3TestID, false, &ImageConfig{AspectRatio: "16:9", ImageSize: "512"}, &ImageConfig{AspectRatio: "16:9", ImageSize: "1K"}, []string{ImageV3Size512Note}},
+		{"512 经 Build", nb3TestID, true, &ImageConfig{ImageSize: " 512 ", Background: "auto"}, &ImageConfig{ImageSize: "1K"},
+			[]string{ImageV3Size512Note, imageOptionsBuildNote}},
+		{"512 的枚举名、没有码 102", "nb3-no-background", false, &ImageConfig{ImageSize: "IMAGE_SIZE_FIVE_TWELVE", FromChat: true},
+			&ImageConfig{ImageSize: "1K", FromChat: true}, []string{ImageV3Size512Note}},
+		{"512 与背景", nb3TestID, false, &ImageConfig{ImageSize: "512", Background: "opaque"}, &ImageConfig{ImageSize: "1K", Background: "opaque"},
+			[]string{ImageV3Size512Note}},
+		{"像素尺寸不动", nb3TestID, false, &ImageConfig{ImageSize: "512x512"}, nil, nil},
+		{"旧图片模型的 512", "golden-banana", false, &ImageConfig{ImageSize: "512"}, nil, nil},
 	} {
 		original := test.config
 		snapshot := *original
@@ -418,11 +428,11 @@ func TestGenerateImageOptionsPerAccount(t *testing.T) {
 		defer upstream.mu.Unlock()
 		return upstream.bodies[0], notes.notes
 	}
-	full := func() *ImageConfig { return &ImageConfig{Background: "transparent", Task: "upscale"} }
+	full := func() *ImageConfig { return &ImageConfig{Background: "transparent", Task: "svg_layering"} }
 
 	config := full()
 	body, notes := send(nb3TestID, config)
-	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", float64(2), float64(1)}) || len(notes) != 0 {
+	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", float64(2), float64(2)}) || len(notes) != 0 {
 		t.Fatalf("NB3：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), notes)
 	}
 	if *config != *full() {
@@ -431,7 +441,7 @@ func TestGenerateImageOptionsPerAccount(t *testing.T) {
 
 	config = full()
 	body, notes = send("nb3-no-background", config)
-	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", nil, float64(1)}) ||
+	if _, generation := nb3GenerateRoot(t, body); !reflect.DeepEqual(nb3ConfigAt(generation, 26), []any{nil, "2K", nil, float64(2)}) ||
 		!slices.Equal(notes, []string{imageBackgroundUnsupportedNote}) {
 		t.Fatalf("没有码 102：[26] = %v，说明 %q", nb3ConfigAt(generation, 26), notes)
 	}
@@ -465,7 +475,7 @@ func TestGenerateImageOptionsPerAccount(t *testing.T) {
 	upstream.mu.Lock()
 	sent := upstream.bodies[0]
 	upstream.mu.Unlock()
-	if !strings.Contains(sent, `\"imageConfig\":{\"imageSize\":\"2K\"}`) || strings.Contains(sent, "background") || strings.Contains(sent, "upscale") ||
+	if !strings.Contains(sent, `\"imageConfig\":{\"imageSize\":\"2K\"}`) || strings.Contains(sent, "background") || strings.Contains(sent, "svg") ||
 		!slices.Equal(recorder.notes, []string{imageOptionsBuildNote}) {
 		t.Fatalf("Build：请求体 %s，说明 %q", sent, recorder.notes)
 	}

@@ -919,7 +919,7 @@ func TestGenerateImageToolsTask(t *testing.T) {
 	}
 	save := FunctionDeclaration{Name: "save_memory", Parameters: json.RawMessage(`{"type":"object","properties":{"m":{"type":"string"}}}`)}
 	request := func(model string, tools Tools) GenerateRequest {
-		request := regenRequest(model)
+		request := regenRequest(model, Content{Role: RoleUser, Parts: []Part{{InlineData: &Blob{MIME: "image/png", Data: []byte("image")}}}})
 		request.Config.ImageConfig = &ImageConfig{Task: "upscale"}
 		request.Tools = tools
 		prepared, _, err := prepareToolRequest(request)

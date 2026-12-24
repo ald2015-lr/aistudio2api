@@ -143,6 +143,7 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		events = withHiddenReasoning(r.Context(), events, hideThought)
+		events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), generateRequest.Model))
 		// 额度用完改用了其他模型时 message_start 报告实际使用的模型（见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)
 		if err := streamHeaders(w); err != nil {
@@ -168,6 +169,8 @@ func (s *server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	events = withHiddenReasoning(r.Context(), events, hideThought)
+	// NB3 输出图片的思考签名在本进程登记，下一轮带回同一张图时还原（见 image_signature.go）；其他模型原样返回同一个 channel，流式同样
+	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), generateRequest.Model))
 	result, err := consumeEvents(r.Context(), events, nil)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {

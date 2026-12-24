@@ -276,8 +276,9 @@ Playground 私有字段在 Build 请求中不发送：账户时区、GenerateCon
 
 - Part 的 `thoughtSignature` 附在该 Part 产生的事件上
 - 带 `thought: true` 的 `inlineData` 是图片模型思考过程中的草图，不作为输出媒体
-- `groundingMetadata` 读取 `webSearchQueries`、`searchEntryPoint {renderedContent, sdkBlob}`、`groundingChunks` 的 `web`、`retrievedContext`、`maps`（`uri`、`title`、`text`、`placeId`）与 `image`（`sourceUri`、`domain`）：每个 chunk 取第一个能读的来源，一个都没有时换成 `unknown` 占位项（原先跳过，后面 chunk 的索引整体错位）；`groundingSupports`（segment 的 `partIndex`、`startIndex`、`endIndex`、`text`，`groundingChunkIndices`，`confidenceScores`）与 `googleMapsWidgetContextToken`
+- `groundingMetadata` 读取 `webSearchQueries`、`searchEntryPoint {renderedContent, sdkBlob}`、`groundingChunks` 的 `web`、`retrievedContext`、`maps`（`uri`、`title`、`text`、`placeId`）与 `image`（`sourceUri`、`title`、`domain`）：每个 chunk 取第一个能读的来源，一个都没有时换成 `unknown` 占位项（原先跳过，后面 chunk 的索引整体错位）；`groundingSupports`（segment 的 `partIndex`、`startIndex`、`endIndex`、`text`，`groundingChunkIndices`，`confidenceScores`）与 `googleMapsWidgetContextToken`
 - `usageMetadata` 的 `totalTokenCount` 大于 0 时记录：`promptTokenCount` 为输入，`candidatesTokenCount` 为输出，`thoughtsTokenCount` 为思考，`toolUsePromptTokenCount` 为工具；缺少 `candidatesTokenCount` 时输出为总数减去其余三项
+- 只对 NB3 范围（所选账户的目录行，见 [protocol.md](protocol.md#listmodels)）另外读取 `groundingMetadata.imageSearchQueries`、`groundingChunks` 里 `image` 的 `imageUri`，以及 `usageMetadata` 的 `promptTokensDetails`、`candidatesTokensDetails`、`toolUsePromptTokensDetails`（`{modality,tokenCount}`，proto3 省略的 `tokenCount` 按 0、`modality` 按 `MODALITY_UNSPECIFIED`）。它们写得不对时只忽略读不出的那一项、写一行容错日志，不影响这一块的其余内容。其他模型不读，响应与原先相同。各入口怎样输出见 [NB3 图片搜索的来源](protocol.md#nb3-图片搜索的来源)与 [Gemini GenerateContent](protocol.md#gemini-generatecontent)
 - 第一次出现 `finishReason` 时先发出最近的 usage，再发出 finish；终止原因为去掉 `FINISH_REASON_` 前缀后的小写枚举名，与 Playground 的规范终止原因一致，`UNSPECIFIED` 为 `unspecified`
 - 没有 candidate 且带 `promptFeedback.blockReason` 时返回 prompt feedback 错误，原因为去掉 `BLOCK_REASON_` 前缀的小写枚举名；`promptFeedback.blockReasonMessage` 作为拦截说明附在内部错误与管理日志里，公开错误消息不含这段原文
 - candidate 的 `finishMessage`（上游对结束原因的说明）去掉首尾空白后随 finish 事件保留：写进管理日志的 `上游结束说明`，并作为 Gemini 响应的 `finishMessage` 返回

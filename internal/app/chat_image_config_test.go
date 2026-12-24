@@ -264,3 +264,99 @@ func TestChatImageSizeAutoOutOfScopeAccountApp(t *testing.T) {
 		t.Fatalf("Gemini 的 auto 应照旧原样发送：%v", generation)
 	}
 }
+
+// chatImageAppRelayBody 返回经 new-api 的 OpenAI 渠道（没打开“透传请求体”）转发来的 Chat 请求体：它按自己的字段重新拼请求，顶层 image_config 不在
+// 里面，图片设置只剩 imageConfig（config）与 extra_body.google.image_config（extra），空串为不写
+func chatImageAppRelayBody(model string, config string, extra string) string {
+	body := `{"model":"` + model + `","messages":[{"role":"user","content":"画一只猫"}],"stream":true,"stream_options":{"include_usage":true},"temperature":0.7`
+	if extra != "" {
+		body += `,"extra_body":{"google":{"image_config":` + extra + `}}`
+	}
+	if config != "" {
+		body += `,"imageConfig":` + config
+	}
+	return body + `}`
+}
+
+// TestNB3ChatImageRelayApp new-api 转发来的两种图片设置：NB3 发往 Playground 的第 27 项、发往 Build 的 imageConfig 都照写的来，两处都写时每一项先取
+// imageConfig 的，写得不同时记一行；输出格式在本机转换；旧图片模型只取宽高比与分辨率，背景记一行。文本模型发往上游的请求体与没写时逐字节相同
+// （随机后缀除外），记一行
+func TestNB3ChatImageRelayApp(t *testing.T) {
+	const (
+		conflictNote = "图片设置在几处写得不同："
+		ignoredNote  = "imageConfig.background、task 只对 Nano Banana 3 这类图片模型生效，已忽略；宽高比与分辨率照常生效"
+		textNote     = "imageConfig、extra_body.google.image_config 只对图片模型生效（" + imageV3GoldenText + " 不是图片模型），已忽略，发出的请求与没写时相同"
+	)
+	old := imageV3GoldenRow(imageV3GoldenImage, []int{21, 47, 49}, 32768)
+	old[75], old[76] = []int{1, 3}, []int{1, 2, 3, 4}
+	nb3 := nb3AppRow([]int{21, 47, 49, 102}, nil)
+	frames := imageV3GoldenFrames(t)
+	for _, test := range []struct {
+		name, model, config, extra, frame string
+		image                             []any
+		// build 为发往 Build 的 imageConfig 片段，空串为不查
+		build    string
+		notes    []string
+		markdown []string
+	}{
+		{"imageConfig", nb3AppID, `{"aspectRatio":"16:9","imageSize":"4K","background":"TRANSPARENT"}`, "", "png",
+			[]any{"16:9", "4K", float64(2)}, `\"imageConfig\":{\"aspectRatio\":\"16:9\",\"imageSize\":\"4K\"}`, nil, []string{"image/png"}},
+		{"extra_body", nb3AppID, "", `{"aspect_ratio":"16:9","image_size":"1K"}`, "jpeg",
+			[]any{"16:9", "1K"}, `\"imageConfig\":{\"aspectRatio\":\"16:9\",\"imageSize\":\"1K\"}`, nil, []string{"image/jpeg"}},
+		{"两处各写几项", nb3AppID, `{"task":"SVG_LAYERING"}`, `{"aspect_ratio":"3:4"}`, "svg",
+			[]any{"3:4", "2K", nil, float64(2)}, "", nil, []string{"image/svg+xml", "image/png"}},
+		{"两处写得不同", nb3AppID, `{"imageSize":"1K","aspectRatio":"1:1"}`, `{"image_size":"4K","aspect_ratio":"1:1"}`, "png",
+			[]any{"1:1", "1K"}, `\"imageConfig\":{\"aspectRatio\":\"1:1\",\"imageSize\":\"1K\"}`,
+			[]string{conflictNote + "image_size 以 imageConfig 为准"}, []string{"image/png"}},
+		{"输出格式", nb3AppID, `{"imageOutputOptions":{"mimeType":"IMAGE_JPEG","compressionQuality":80}}`, "", "png",
+			[]any{nil, "2K"}, "", nil, []string{"image/jpeg"}},
+		{"旧图片模型", imageV3GoldenImage, `{"aspectRatio":"16:9","background":"OPAQUE"}`, "", "png",
+			[]any{"16:9"}, "", []string{ignoredNote}, []string{"image/png"}},
+	} {
+		service, upstream := nb3AppService(t, [][]any{nb3, old}, frames[test.frame])
+		recorder, _ := nb3AppPost(t, service, "/v1/chat/completions", chatImageAppRelayBody(test.model, test.config, test.extra))
+		sent := upstream.sent()
+		if recorder.Code != http.StatusOK || len(sent) != 1 {
+			t.Fatalf("%s：状态 %d，上游 %d 次：%s", test.name, recorder.Code, len(sent), recorder.Body.String())
+		}
+		if _, generation := nb3AppConfig(t, sent[0]); len(generation) < 27 || !reflect.DeepEqual(generation[26], any(test.image)) {
+			t.Fatalf("%s：GenerationConfig = %v，期望第 27 项 %v", test.name, generation, test.image)
+		}
+		if mimes := chatImageAppMarkdown(recorder.Body.String()); !reflect.DeepEqual(mimes, test.markdown) {
+			t.Fatalf("%s：回复里的 Markdown 图片 %v，期望 %v", test.name, mimes, test.markdown)
+		}
+		for _, note := range test.notes {
+			if !progressLogged(service, note) {
+				t.Fatalf("%s：没有说明 %q：%v", test.name, note, serviceLogMessages(service.requests))
+			}
+		}
+		if logged := progressLogged(service, conflictNote) || progressLogged(service, "已忽略"); logged != (len(test.notes) > 0) {
+			t.Fatalf("%s：说明 %v", test.name, serviceLogMessages(service.requests))
+		}
+		if test.build == "" {
+			continue
+		}
+		build := &longRuntimeUpstream{streams: []string{buildStreamOf([]string{"好的"}, "STOP", "", false)}}
+		service = nb3BuildService(t, build, nb3)
+		recorder, _ = nb3AppPost(t, service, "/v1/chat/completions", chatImageAppRelayBody(test.model, test.config, test.extra))
+		if bodies := build.sentBodies(); recorder.Code != http.StatusOK || len(bodies) != 1 || !strings.Contains(bodies[0], test.build) {
+			t.Fatalf("%s 经 Build：状态 %d，上游 %v：%s", test.name, recorder.Code, bodies, recorder.Body.String())
+		}
+	}
+
+	text := func(config, extra string) (string, *trackedService) {
+		t.Helper()
+		service, upstream := nb3AppService(t, [][]any{nb3AppTextRow(nil), nb3}, autoGoldenStream(autoGoldenText, autoGoldenStop))
+		recorder, _ := nb3AppPost(t, service, "/v1/chat/completions", chatImageAppRelayBody(imageV3GoldenText, config, extra))
+		sent := upstream.sent()
+		if recorder.Code != http.StatusOK || len(sent) != 1 || !autoGoldenNoncePattern.MatchString(sent[0]) {
+			t.Fatalf("文本模型：状态 %d，上游 %v：%s", recorder.Code, sent, recorder.Body.String())
+		}
+		return autoGoldenNoncePattern.ReplaceAllString(sent[0], "<nonce>"), service
+	}
+	plain, _ := text("", "")
+	with, service := text(`{"aspectRatio":"16:9","imageSize":"4K","task":7}`, `"x"`)
+	if with != plain || !progressLogged(service, textNote) {
+		t.Fatalf("文本模型：上游请求体应与没写时相同，并记一行：%v\n%s\n%s", serviceLogMessages(service.requests), with, plain)
+	}
+}

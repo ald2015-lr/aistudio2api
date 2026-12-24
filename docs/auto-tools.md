@@ -707,7 +707,7 @@ resend = "同账号重新生成（输入=" + input + "）"
 | Responses | 只有 `annotations`（responses.go:603、1246-1254）；**不发** `web_search_call` 项（客户端没声明 web_search，responses.go:591、907 与 responses_google_tools.go:91-93 以客户端声明为门） | `code_interpreter_call` 项照发（不看声明，responses.go:590） | 同上 |
 | Gemini | `groundingMetadata`（gemini.go:1152-1156、1728-1733） | 原生 `executableCode`/`codeExecutionResult` part | 同上 |
 | Anthropic | **自动打开的搜索**（所有者 12-14 确认，12.Q1）：不输出 `server_tool_use`/`web_search_tool_result` 块、不报 `usage.server_tool_use.web_search_requests`；有来源时走现有“没有搜索查询”的写法，`Sources:\n- [标题](链接)` 追加在正文末尾（anthropic.go:975-981、1282-1290 的 `renderCitationsMarkdown`），会进入聊天记录。客户端自己声明了 `web_search` 或用 `-online` 时照旧（anthropic.go:835、1278 的 `anthropicSearchBlocks`，:863、1320 报次数） | Markdown 进正文（anthropic.go:963-973、1156），会进入聊天记录 | 同上 |
-| Interactions（非 Omni） | 不输出来源（interaction_output.go 没有 grounding 处理） | Markdown（interaction_output.go:96） | 同上 |
+| Interactions（非 Omni） | 不输出来源（只有 NB3 图片搜索的图片来源例外，见 [protocol.md](protocol.md#nb3-图片搜索的来源)，自动打开的搜索只搜网页） | Markdown（interaction_output.go:96） | 同上 |
 
 结束原因、用量的写法与 `-online` 相同；兜底时只交出最后一次的用量（原规则）。
 

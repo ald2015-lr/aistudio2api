@@ -132,6 +132,15 @@ func AppendPrefillContinuation(contents []Content) []Content {
 	return append(slices.Clip(contents), Content{Role: RoleUser, Parts: []Part{{Text: PrefillContinuationPrompt}}})
 }
 
+// trimPrefillContinuation 去掉末尾由 AppendPrefillContinuation 补的用户消息（客户端自己写了同样一句时也算），ok 为是否去掉了；不改动传入的切片
+func trimPrefillContinuation(contents []Content) (trimmed []Content, ok bool) {
+	last := len(contents) - 1
+	if last < 0 || contents[last].Role != RoleUser || len(contents[last].Parts) != 1 || contents[last].Parts[0].Text != PrefillContinuationPrompt {
+		return contents, false
+	}
+	return contents[:last:last], true
+}
+
 // prefillRejections 记录上游拒绝过原生续写的模型与通道（键为 通道|模型，值为记下的时刻）
 var prefillRejections sync.Map
 

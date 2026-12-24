@@ -776,8 +776,14 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if err != nil {
 		return nil, err
 	}
+	// NB3 的 upscale、svg_layering 任务真的发送时（Playground、账户属于 NB3 范围）去掉对话、系统指令与图片设置里这种任务不收的内容（见
+	// image_task.go），要放大而对话里没有图片时按参数错误返回。先于工具：下面的历史改写只算真的发送的那几条消息。说明与下面的一起写
+	imageTaskNotes, imageTaskInfo, err := prepareImageTask(&request, entry, build)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
 	// 图片模型按这次选中账户的目录行去掉接不了的工具（见 image_tools.go）：原先在下面的校验里本地返回 400；tool_choice 随之整理，
-	// 系统指令里为去掉的工具追加的要求一并撤回；NB3 的 upscale、svg_layering 任务真的发送时（Playground、账户属于 NB3 范围）整组工具不发；
+	// 系统指令里为去掉的工具追加的要求一并撤回；NB3 的这两种任务真的发送时整组工具不发；
 	// 目录行没有函数声明能力（码 10）时对话历史里的函数调用、结果与代码执行改为文本。说明在下面的本地校验都通过之后才写进该请求的管理日志
 	// （换号时每个账户各记各的）。其他模型原样返回
 	imageToolNotes, err := prepareImageTools(&request, entry, build)
@@ -796,9 +802,12 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	if err := ValidateMediaResolution(request.Config.MediaResolution); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
 	}
-	// prepareImageTools 的说明：本地返回 400 的请求（不认识的 Google 工具名、停止序列写错等）不发上游，不写“已忽略、照常发送”
-	for _, note := range imageToolNotes {
+	// prepareImageTools 与 prepareImageTask 的说明：本地返回 400 的请求（不认识的 Google 工具名、停止序列写错等）不发上游，不写“已忽略、照常发送”
+	for _, note := range append(imageToolNotes, imageTaskNotes...) {
 		ReportRequestNote(ctx, note)
+	}
+	if imageTaskInfo != "" {
+		ReportRequestInfo(ctx, imageTaskInfo)
 	}
 	channel := ChannelPlayground
 	if build {
@@ -810,9 +819,15 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		ReportRequestNote(ctx, note)
 	}
 	// 图片背景与任务按所选账户的目录与通道决定发不发（Build 不带、账户没有码 102 不带背景、账户不在 NB3 范围不带任务；Chat 的 image_size auto
-	// 账户不在 NB3 范围时不发），丢掉的写进管理日志
+	// 账户不在 NB3 范围时不发；NB3 范围的 512 改为 1K），丢掉与改写的写进管理日志
 	for _, note := range prepareImageConfigForAccount(&request, entry, build) {
 		ReportRequestNote(ctx, note)
+	}
+	// NB3 不支持结构化输出：JSON 模式与 Schema 不发给上游（各入口、Playground 与 Build 都在这里去掉，见 prepareImageStructuredOutput）
+	if note, info := prepareImageStructuredOutput(&request, entry); note != "" {
+		ReportRequestNote(ctx, note)
+	} else if info != "" {
+		ReportRequestInfo(ctx, info)
 	}
 	interaction := entry.defaults.InteractionStream && !build
 	// 自动打开内置工具（AUTO_BUILTIN_TOOLS，见 auto_tools.go；docs/auto-tools.md 3.3）：按这次尝试的模型目录与通道判断，在截断、续写计划、包裹判断与
@@ -1275,6 +1290,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				if event.Kind == EventGrounding && autoSearchSent(request) {
 					// 这次发送的 google_search 是自动加的：Anthropic 入口据此不输出搜索块、不报搜索次数（docs/auto-tools.md 7.1）
 					event.AutoSearch = true
+				}
+				if event.Kind == EventGrounding && entry.defaults.ImageV3 {
+					// NB3 的图片搜索：展示图片来源是官方的使用条件，协议层据此把每个图片来源都交给客户端（Playground 与 Build 都在这里标）
+					event.ImageSources = true
 				}
 				autoUsed = autoUsed || autoToolUsed(request, event)
 				output.observe(event)

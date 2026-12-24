@@ -39,6 +39,12 @@ type chatRequest struct {
 	// ImageConfig 为图片设置扩展字段（OpenAI SDK 的 extra_body 会合并到顶层），见 image_options.go：按原文收下（类型不对的值对文字模型等
 	// 不报错），模型名解析之后按合并目录决定是否生效
 	ImageConfig json.RawMessage `json:"image_config"`
+	// ImageConfigCamel、ExtraBody 为图片设置的另两种写法：顶层 imageConfig 与 extra_body.google.image_config（见 imageSources）。extra_body 里的
+	// 其他内容不读
+	ImageConfigCamel json.RawMessage `json:"imageConfig"`
+	ExtraBody        json.RawMessage `json:"extra_body"`
+	// Modalities 含 image 时回复里的图片另外写进 images 字段（见 chat_images.go），只影响响应；按原文收下，写法不对时不报错
+	Modalities json.RawMessage `json:"modalities"`
 	// Functions、FunctionCall 为旧版的函数声明与调用要求（functions、function_call）：协议层不映射，只用来把映射结果标成“客户端声明过工具”
 	// （Tools.Dropped，自动打开内置工具据此不动手，docs/auto-tools.md 3.1）：functions 为非空数组或 function_call 为非 null 的任何值（含 "none"）即算
 	Functions    json.RawMessage `json:"functions,omitempty"`
@@ -195,13 +201,14 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIInvalid(w, err)
 		return
 	}
-	// 顶层 image_config 在模型名解析之后按合并目录决定（见 applyChatImageConfig）：不是图片模型时丢掉（发出的请求与没写时相同），不在 NB3 范围的
+	// 图片设置（image_config 与两种别名）在模型名解析之后按合并目录决定（见 applyChatImageConfig）：不是图片模型时丢掉（发出的请求与没写时相同），不在 NB3 范围的
 	// 图片模型只取宽高比与分辨率，NB3 范围全部校验（写错时 400）；format 为要在本机转换的输出格式（没要求或不转换时为 nil）
-	format, err := s.applyImageOptions(r.Context(), &generateRequest, imageRequestOptions{field: chatImageConfigField, chat: request.ImageConfig})
+	format, err := s.applyImageOptions(r.Context(), &generateRequest, imageRequestOptions{field: chatImageConfigField, chat: request.imageSources()})
 	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return
 	}
+	images := s.chatImagesFor(r.Context(), request, generateRequest.Model)
 	// 响应里的 model 报告去掉后缀的目录模型名（见 responseModel）
 	request.Model = responseModel(generateRequest)
 	generateRequest.Stream = request.Stream
@@ -216,13 +223,15 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	events = withHiddenReasoning(r.Context(), events, hideThought)
 	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
 	events = convertImageEvents(r.Context(), events, format)
+	// NB3 输出图片的思考签名在本进程登记，下一轮带回同一张图时还原（见 image_signature.go）；其他模型原样返回同一个 channel
+	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), generateRequest.Model))
 	created := time.Now().Unix()
 	if request.Stream {
 		// 额度用完改用了其他模型时报告实际使用的模型（流式收到首个事件后才确定，流内各块另按它更新，见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)
 		// 隐藏思维链时首个事件（思考）在过滤中被丢掉、转换图片格式时首个事件要经过转换的过滤：按首个事件没到处理，提交时照样写一块心跳
 		// （见 handleGeminiGenerate）
-		s.streamChatCompletion(w, r, request, requestID, created, events, eventReady && !hideThought && format == nil)
+		s.streamChatCompletion(w, r, request, requestID, created, events, eventReady && !hideThought && format == nil, images)
 		return
 	}
 	result, err := consumeEvents(r.Context(), events, nil)
@@ -235,7 +244,7 @@ func (s *server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 额度用完改用了其他模型时：响应报告实际使用的模型，函数调用的签名登记在目标模型的作用域下
 	request.Model = servedModel(r.Context(), request.Model)
 	s.thoughtSignatures.Remember(s.thoughtSignatureScope(r.Context(), servedModel(r.Context(), generateRequest.Model)), result.toolCalls)
-	writeJSON(w, http.StatusOK, buildChatCompletion(requestID, created, request.Model, result, s.mediaOutputFor(r)))
+	writeJSON(w, http.StatusOK, buildChatCompletion(requestID, created, request.Model, result, s.mediaOutputFor(r), images))
 }
 
 func (request chatRequest) toGenerateRequest(id string) (aistudio.GenerateRequest, error) {
@@ -1169,13 +1178,19 @@ func normalizeStopSequences(values []string) []string {
 	return normalized
 }
 
-func buildChatCompletion(id string, created int64, model string, result generationResult, media mediaOutput) map[string]any {
+// buildChatCompletion 生成 OpenAI Chat 非流式响应；images 为真时图片另外写进 message.images（见 chat_images.go）
+func buildChatCompletion(id string, created int64, model string, result generationResult, media mediaOutput, images bool) map[string]any {
 	rendered := renderedContent(result.events, media)
 	content := any(rendered)
 	if rendered == "" && len(result.toolCalls) > 0 {
 		content = nil
 	}
 	message := map[string]any{"role": "assistant", "content": content}
+	if images {
+		if items := chatImages(result.events, 0); len(items) > 0 {
+			message["images"] = items
+		}
+	}
 	if result.reasoning.Len() > 0 {
 		message["reasoning_content"] = result.reasoning.String()
 	}
@@ -1211,9 +1226,11 @@ func buildChatCompletion(id string, created int64, model string, result generati
 	return response
 }
 
-// streamChatCompletion 输出 OpenAI Chat 流式响应；eventReady 为写出响应头前已收到首个事件（见 generateStream）
+// streamChatCompletion 输出 OpenAI Chat 流式响应；eventReady 为写出响应头前已收到首个事件（见 generateStream），images 为真时每张图片在正文之后
+// 另写一块 delta.images（见 chat_images.go）
 func (s *server) streamChatCompletion(
 	w http.ResponseWriter, r *http.Request, request chatRequest, id string, created int64, events <-chan aistudio.Event, eventReady bool,
+	images bool,
 ) {
 	if err := streamHeaders(w); err != nil {
 		return
@@ -1245,6 +1262,7 @@ func (s *server) streamChatCompletion(
 		}
 	}
 	toolIndex := 0
+	imageIndex := 0
 	hasContent := false
 	contentEndsWithNewline := false
 	media := s.mediaOutputFor(r)
@@ -1288,7 +1306,15 @@ func (s *server) streamChatCompletion(
 			}
 			hasContent = true
 			contentEndsWithNewline = false
-			return writeChatChunk(w, id, created, request.Model, map[string]any{"content": content}, nil, request.StreamOptions.IncludeUsage)
+			if err := writeChatChunk(w, id, created, request.Model, map[string]any{"content": content}, nil, request.StreamOptions.IncludeUsage); err != nil || !images {
+				return err
+			}
+			items := chatImages([]aistudio.Event{event}, imageIndex)
+			if len(items) == 0 {
+				return nil
+			}
+			imageIndex += len(items)
+			return writeChatChunk(w, id, created, request.Model, map[string]any{"images": items}, nil, request.StreamOptions.IncludeUsage)
 		case aistudio.EventExecutableCode, aistudio.EventCodeExecutionResult:
 			content := renderCodeExecution(event)
 			if content == "" {

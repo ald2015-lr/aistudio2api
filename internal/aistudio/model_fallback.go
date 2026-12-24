@@ -30,9 +30,12 @@ type RequestAlias struct {
 	// 改用其他模型时同样按 long- 重新判断；Full 仍记名称带的前缀
 	FullStreamed bool
 	// ImageAspectRatio、ImageSize 为 NB3 图片模型名后缀指定的宽高比与分辨率（-16x9、-4k 等，只在 Gemini 原生与 OpenAI Chat 入口生效），
-	// 没有时为空：Chat 的 image_config 不覆盖它们（后缀优先）
+	// 没有时（含目录没有列出、已忽略的宽高比）为空：Chat 的 image_config 不覆盖它们（后缀优先）；发送前再按所选账户的目录行看一次宽高比
+	// （见 imageAspectReplacement）
 	ImageAspectRatio string
 	ImageSize        string
+	// RequestAspectRatio 为客户端在请求参数里写的、被后缀盖掉的宽高比，没有写时为空：所选账户的目录行没有列出后缀的宽高比时改发它
+	RequestAspectRatio string
 }
 
 // ModelSwitch 记录生成服务把请求改用了哪个模型（额度用完改用其他模型）：协议层在每个公开 API 请求的 context 上挂一份
@@ -125,7 +128,9 @@ func PlaceholderThoughtSignature(signature string) bool {
 // 另一个模型校验时可能以 MISSING/INVALID thought signature 拒绝。keep 判断一个签名能不能原样发给这次的模型（为 nil 时都不能），
 // 不能的按部分处理：函数调用的签名（Part 与 FunctionCall 上的）换成跳过校验的占位值，与本服务还原不到签名时的做法相同；
 // 只有签名、没有其他内容的部分（Anthropic 的 thinking 块、Responses 的 reasoning 项、Gemini 原生只带签名的部分）整个去掉，
-// 只清掉签名会留下空部分，编码时报“part 必须且只能设置一种内容”；其余部分（文字、思考、媒体等）只去掉签名（这些部分不要求签名）。
+// 只清掉签名会留下空部分，编码时报“part 必须且只能设置一种内容”；其余部分（文字、思考、媒体等）只去掉签名：文本模型不要求这些部分带签名。
+// 图片模型不同：官方说明 Nano Banana 3 多轮改图要带回图片与图片之前第一段文字的签名（见 api 包 image_signature.go）。它不受影响：改用的目标
+// 只能是文本对话模型，Nano Banana 3 也不作源模型，它签发的签名不会当成“别的模型签发的”从它自己的请求里去掉。
 // 去掉部分后没有内容的消息一起去掉。已经是占位值的签名（PlaceholderThoughtSignature）不计数。不改动传入的切片
 func ReplaceThoughtSignatures(contents []Content, keep func(signature string) bool) ([]Content, int) {
 	replaced := 0

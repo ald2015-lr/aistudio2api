@@ -51,9 +51,9 @@ func TestOpenAISystemArraysJoinedInRequests(t *testing.T) {
 	if err != nil || request.System != "Rule 1\nRule 2\nRule 3" {
 		t.Fatalf("Chat 系统提示 %q，err=%v", request.System, err)
 	}
-	_, instructions, err := responsesContents(json.RawMessage(`[` +
-		`{"role":"developer","content":[{"type":"input_text","text":"Rule 1"},{"type":"input_text","text":"Rule 2"}]},` +
-		`{"role":"user","content":"hi"}]`))
+	_, instructions, err := responsesContents(json.RawMessage(`[`+
+		`{"role":"developer","content":[{"type":"input_text","text":"Rule 1"},{"type":"input_text","text":"Rule 2"}]},`+
+		`{"role":"user","content":"hi"}]`), nil)
 	if err != nil || len(instructions) != 1 || instructions[0] != "Rule 1\nRule 2" {
 		t.Fatalf("Responses developer 消息 %q，err=%v", instructions, err)
 	}

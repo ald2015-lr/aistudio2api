@@ -185,10 +185,9 @@ func imageToolHistoryNote(modelID string, count int) string {
 // 地图与代码执行、url_context 同时使用的写法冲突在去掉之前按客户端原来的工具检查（imageToolsConflict），按参数错误返回、不写说明，
 // 不随所选账户的目录行、通道与是否发送图片任务变。
 //
-// 图片任务：NB3 的放大（upscale）与分层 SVG（svg_layering）任务真的发送时（Playground 通道、所选账户的目录行属于 NB3 范围，与
-// prepareImageConfigForAccount 保留任务、encodeImageV3Config 发送任务的条件相同），整组工具不发，不看目录（官方说明这两种任务不带工具），
-// 写的说明换成任务的一行，不再写按目录去掉的一行；撤回与重新整理同上，tool_choice 按“什么都不剩”整理。Build 通道与不在 NB3 范围的账户
-// 不发任务，工具照常按目录处理。
+// 图片任务：NB3 的放大（upscale）与分层 SVG（svg_layering）任务真的发送时（见 sentImageTask），整组工具不发，不看目录（官方说明这两种任务不带
+// 工具；对话、系统指令与图片设置里不收的内容已由 prepareImageTask 去掉）。写的说明换成任务的一行，不再写按目录去掉的一行；撤回与重新整理
+// 同上，tool_choice 按“什么都不剩”整理。Build 通道与不在 NB3 范围的账户不发任务，工具照常按目录处理。
 //
 // 历史：目录行没有码 10 时，对话历史里的函数调用、函数结果与代码执行按 InteractionToolHistoryAsText 改为文本（与 Omni 同一写法：
 // “Tool call <名称>: <参数 JSON>”“Tool result <名称>: <结果 JSON>” 等，tool 消息改为用户消息）。同一段对话先用文本模型调用过 save_memory
@@ -204,12 +203,7 @@ func prepareImageTools(request *GenerateRequest, entry modelEntry, build bool) (
 	if err := imageToolsConflict(request.Tools); err != nil {
 		return nil, err
 	}
-	task := ""
-	if config := request.Config.ImageConfig; config != nil && !build && entry.defaults.ImageV3 {
-		if _, ok := imageTasks[config.Task]; ok {
-			task = config.Task
-		}
-	}
+	task := sentImageTask(*request, entry, build)
 	var notes []string
 	if tools, drop := dropImageTools(request.Tools, model, task != ""); len(drop.dropped) > 0 {
 		if request.toolHints != "" {

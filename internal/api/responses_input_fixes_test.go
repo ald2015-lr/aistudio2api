@@ -24,7 +24,7 @@ func TestResponsesReasoningWithoutEncryptedContentKeepsSignature(t *testing.T) {
 		{"type":"reasoning","encrypted_content":"sig-d"},
 		{"type":"message","role":"user","content":"more"},
 		{"type":"reasoning"},
-		{"type":"function_call","call_id":"c3","name":"lookup","arguments":"{}"}]`))
+		{"type":"function_call","call_id":"c3","name":"lookup","arguments":"{}"}]`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestResponsesReasoningWithoutEncryptedContentKeepsSignature(t *testing.T) {
 func TestResponsesIncompleteFunctionOutput(t *testing.T) {
 	results := func(raw string) []string {
 		t.Helper()
-		contents, _, err := responsesContents(json.RawMessage(raw))
+		contents, _, err := responsesContents(json.RawMessage(raw), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -104,7 +104,7 @@ func TestSingleMediaBlockFunctionResult(t *testing.T) {
 	// Responses 的 function_call_output 输出为单个 input_image 对象时，图片随后作为用户消息里的附件发送
 	contents, _, err := responsesContents(json.RawMessage(`[
 		{"type":"function_call","call_id":"c1","name":"screenshot","arguments":"{}"},
-		{"type":"function_call_output","call_id":"c1","output":{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}}]`))
+		{"type":"function_call_output","call_id":"c1","output":{"type":"input_image","image_url":"data:image/png;base64,iVBORw0KGgo="}}]`), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

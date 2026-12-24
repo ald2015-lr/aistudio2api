@@ -60,6 +60,8 @@ type server struct {
 	config            Config
 	responseStates    *responseStateStore
 	thoughtSignatures *thoughtSignatureStore
+	// imageSignatures 为 NB3 范围图片模型输出图片的思考签名（见 image_signature.go）
+	imageSignatures *imageSignatureStore
 	// aliasCaches 按号池缓存模型后缀解析用的模型目录（下标为 aistudio.PoolScope），避免每个请求都在账户池锁内重算；
 	// /ultra 只看 Ultra 号池账户的目录，/pro 只看 Pro 号池，普通路径按 ULTRA_EXCLUSIVE 与 PRO_POOL 看普通号池、普通号池与 Ultra 号池或全部账户。
 	// 按号池取值个数定长，每个号池都有自己的缓存，不会落到不限号池的缓存（见 aliasCache）
@@ -74,7 +76,8 @@ var idSequence atomic.Uint64
 
 // NewHandler 创建公开 API 路由
 func NewHandler(service aistudio.Service, config Config) http.Handler {
-	s := &server{service: service, config: config, responseStates: newResponseStateStore(), thoughtSignatures: newThoughtSignatureStore(), traces: newTraceStore(config.TraceDir)}
+	s := &server{service: service, config: config, responseStates: newResponseStateStore(), thoughtSignatures: newThoughtSignatureStore(),
+		imageSignatures: newImageSignatureStore(), traces: newTraceStore(config.TraceDir)}
 	if config.MediaDir != "" {
 		s.mediaStore = mediastore.New(config.MediaDir)
 	}
@@ -93,6 +96,7 @@ func NewHandler(service aistudio.Service, config Config) http.Handler {
 	public.HandleFunc("GET /v1/files/{file}/content", s.handleOpenAIFileContent)
 	public.HandleFunc("DELETE /v1/files/{file}", s.handleOpenAIFileDelete)
 	public.HandleFunc("POST /v1/images/generations", s.handleOpenAIImages)
+	public.HandleFunc("POST /v1/images/edits", s.handleOpenAIImageEdits)
 	public.HandleFunc("POST /v1/audio/speech", s.handleOpenAISpeech)
 	public.HandleFunc("POST /v1/audio/transcriptions", s.handleOpenAITranscription)
 	public.HandleFunc("GET /v1/live", s.handleGeminiLive)

@@ -459,7 +459,7 @@ func TestInteractionSignatureSteps(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	steps, err := interactionSteps(result, "wav", true)
+	steps, err := interactionSteps(result, "wav", true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,7 +581,7 @@ func TestInteractionDeferredSignatureSkipsUnsignedCall(t *testing.T) {
 		{Kind: aistudio.EventToolCall, ToolCall: &aistudio.FunctionCall{ID: "c3", Name: "lookup", Arguments: json.RawMessage(`{}`), ThoughtSignature: "s3"}, ThoughtSignature: "s3"},
 		{Kind: aistudio.EventFinish, FinishReason: "stop"},
 	}
-	steps, err := interactionSteps(generationResult{events: events}, "", true)
+	steps, err := interactionSteps(generationResult{events: events}, "", true, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -676,7 +676,7 @@ func TestInteractionDeferredSignatureSkipsUnsignedThought(t *testing.T) {
 			}
 			return signatures
 		}
-		steps, err := interactionSteps(generationResult{events: events}, "", true)
+		steps, err := interactionSteps(generationResult{events: events}, "", true, false)
 		if err != nil {
 			t.Fatal(err)
 		}

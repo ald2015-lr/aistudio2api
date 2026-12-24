@@ -432,6 +432,8 @@ APP_DIR=/path/to/app bash tools/diag_truncation.sh   # 指定程序目录（含 
 - **流式心跳**：10 秒没有新内容时写一次心跳。默认开启数据型心跳（`STREAM_DATA_HEARTBEAT=true`）：Gemini SSE 每次心跳都写一块空候选块，首个事件还没到就提交响应头时提交时也写一块（`responseId`、`modelVersion` 与本流其他块一致，part 为空文本 `{"text":""}`，上一块是思考时为空思考 `{"text":"","thought":true}`，不带 `finishReason` 与 `usageMetadata`），OpenAI Chat 写与本流 `id`、`model`、`created` 一致的空 delta 块（`choices[0].delta` 为 `{}`，`finish_reason` 为 `null`；首个事件还没到就提交响应头时 role 块之后也写一块）；首个事件已到时提交响应头不写心跳块，快速返回的流里没有多余的块。官方 SDK 直连（`x-goog-api-client` 带 `google-genai-sdk/`、`genai-py/`、`genai-js/` 或 `gl-python/`）时 Gemini SSE 退回只写换行（直连不经过中转，换行就能保活，也不再多写一种 SDK 判为无效的块：google-genai Python 1.55 及以前的 chats 把空文本块判为无效；不过本服务 Gemini SSE 的结束块没有 `content`，官方 SDK chats 流式的这一轮本来就不写进对话历史，与心跳无关；经 new-api 的 Gemini 原生格式中转时，中转后面的官方 SDK 同样会收到空心跳块）。new-api 等中转只转发 data 行，原先的空行与 `: ping` 传不到它后面的客户端，见[经 new-api 中转时连接被中止](#经-new-api-中转时连接被中止或工具调用后续请求失败)。Gemini 的 JSON 数组模式（不带 `alt=sse`）仍写一个换行；Responses 与 Interactions 没有官方客户端会忽略的空数据事件，仍发送 `: ping`（响应头提交时已有 `response.created` 或 `interaction.created` 等数据），Responses 流连续 30 秒没有写出事件时那一次心跳改发 `response.in_progress`（Codex 只按事件计空闲，5 分钟就断开）；Anthropic 发送官方 `event: ping`。关闭时 Gemini SSE 写一个空行（google-genai Python SDK 会把 `: ping` 当作 JSON 解析而报错）、OpenAI Chat 写 `: ping`，与原先完全一致。
 - **工具调用经中转**：Gemini 原生入口与 OpenAI Chat 一样记下本服务签发的函数调用思考签名；客户端或中转带回的调用签名为空、`context_engineering_is_the_way_to_go`（new-api 的占位值）或 `skip_thought_signature_validator` 时，按调用 ID 与函数名还原同一模型、号池、API key 下本服务签发的真签名，Gemini 3 才能接上前几步的思考；并行调用的第二个及以后本来就没有签名，保持缺失。不带调用 ID 的调用不还原（照原样发送占位值或跳过校验值）：经中转时所有终端用户共用本服务的同一把 API key，按函数名与参数还原会把别的对话里同名同参调用的签名套上来。`functionResponse` 没有名称时按调用 ID、唯一待返回或同名的调用补名，`functionCall.args` 为 `null` 按 `{}` 处理，历史中任何位置没有对应调用的工具结果改写成 `Tool result <名称>: <结果>` 文字说明，不再返回 400。
 - **图片模型不带接不了的工具**：new-api、Cherry Studio 等自动附带的函数（`save_memory` 等）、联网搜索、代码执行与读网页，模型目录没有给图片模型（Nano Banana 3 与旧图片模型）列出对应能力时不发送，tool_choice 随之按 auto 处理，请求照常出图，请求日志记一行；原先这类请求在本地返回通用的 400 `Request contains an invalid argument.`。目录列出的（如 `-online` 的联网搜索）照常发送，只有 Nano Banana 3 的放大（`upscale`）与分层 SVG（`svg_layering`）任务真的发送时一个工具都不带（官方说明这两种任务不带工具），请求日志记一行；按这次选中账户的模型目录判断，文本模型与 Omni 不变。目录没有函数能力时，对话历史里的函数调用、函数结果与代码执行（同一段对话先用文本模型调用过 `save_memory` 等再切到图片模型）也改为文本发送（`Tool call <名称>: <参数>`、`Tool result <名称>: <结果>`，与 Omni 相同），请求日志记一行；原先原样发给没有函数能力的图片模型。
+- **Nano Banana 3 多轮改图的思考签名**：官方要求多轮改图时把上一轮图片（以及图片前第一段文字）的思考签名原样带回，公开 API 缺了可能返回 400；AI Studio 是否同样拒绝没有证实。OpenAI Chat、Messages、Responses 的图片没有放签名的地方，经中转转成 Markdown 的 Gemini 回复也会丢掉它，原先第二轮带回的图片都没有签名。现在本服务按图片内容记住自己输出的每张图片的签名，同一模型、号池、API key 的请求带回同一张图片时补上，客户端不用改；客户端自己带回的签名优先。还原不到时（图片被客户端或中转重新压缩过、服务重启过、24 小时没有用到，或不是这个模型经本服务生成的）图片照原样发送，请求日志记一行。登记只在内存里，最多占 256 MiB、2048 张图片，超过时从最久没用的淘汰。Interactions 的回复另在图片之前返回带签名的 `thought` 步骤（官方写法），`store:false` 的客户端把全部步骤原样放回 `input` 即可，服务重启后也不丢。
+- **Responses 在图片模型上的出图写法**：图片模型认 `image_generation` 工具与指定它的 `tool_choice`（原先返回 400），并把 `input` 里带回的 `image_generation_call` 还原成图片给模型看（原先跳过，模型看不到上一张图）。文本模型照旧返回 400，用法见 [Responses 的图片生成工具](#responses-的图片生成工具)。
 - **Gemini snake_case 工具与 new-api 伪函数**：Gemini 原生入口的 snake_case 工具写法（`function_declarations`、`google_search`（含 `search_types`）、`code_execution`、`url_context` 等，SillyTavern 的 Google 源、one-api 的 Gemini 渠道就这样发）与 camelCase 写法同样生效，原先被悄悄丢掉：联网不生效，文本模型上的函数调用也失效。OpenAI Chat 里名为 `googleSearch`、`codeExecution`、`urlContext` 而且没有参数的函数（new-api 约定的开关写法）按联网搜索、代码执行、读网页处理，原先当作普通函数声明发送；`tool_choice` 指定这三个名字时按必须使用对应的内置工具处理（与 Anthropic 指定 server tool 相同）。模型目录没有对应能力时与其他写法相同：文本模型返回 400，图片模型按上一条去掉并记一行。
 
 以 Cherry Studio 为例：
@@ -490,7 +492,7 @@ providers:
 | Files | `POST /v1/files`、`GET /v1/files/{id}`、`GET /v1/files/{id}/content`、`DELETE /v1/files/{id}` |
 | Anthropic | `POST /v1/messages`、`POST /v1/messages/count_tokens` |
 | Gemini | `POST /v1beta/models/{model}:generateContent`、`:streamGenerateContent`、`:countTokens` |
-| 图片 | `POST /v1/images/generations` |
+| 图片 | `POST /v1/images/generations`、`POST /v1/images/edits` |
 | 语音 | `POST /v1/audio/speech` |
 | 转录 | `POST /v1/audio/transcriptions` |
 | 音乐 | Gemini `generateContent` + `responseModalities: ["AUDIO"]` |
@@ -621,6 +623,33 @@ for event in stream:
 
 流式音频默认为 Base64 编码的 24 kHz、16-bit 小端、单声道 PCM；非流式默认为完整 WAV，`response_format.mime_type` 可显式选择 `audio/l16` 或 `audio/wav`。模型名后缀、函数调用（`id` 一定非空，原样回传即可对应结果）与 `previous_interaction_id` 续接均可用；续接与 Responses 共用最多 256 个响应节点（写进 `runtime/requests.db` 的 `response_states` 表，服务重启后仍可续接，`store: false` 时不保存），不接受 `resp_` 开头的 Responses ID，语音输出不保存。字段与事件见 [Interactions 协议](docs/protocol.md#gemini-interactions)。
 
+Nano Banana 3 出图可以直接用官方示例的写法：
+
+```python
+import base64
+
+image = base64.b64encode(open("car.png", "rb").read()).decode()
+mask = base64.b64encode(open("mask.png", "rb").read()).decode()
+interaction = client.interactions.create(
+    model="gemini-nano-banana-3",
+    input=[
+        {"type": "image", "mime_type": "image/png", "data": image,
+         "annotations": [{"type": "image_metadata", "reference_type": "base_image"}]},
+        {"type": "image", "mime_type": "image/png", "data": mask,
+         "annotations": [{"type": "image_metadata", "reference_type": "mask"}]},
+        {"type": "text", "text": "Replace the car with a red convertible"},
+    ],
+    response_format={"type": "image", "mime_type": "image/png", "image_size": "2K"},
+)
+```
+
+- **`response_format`**：`aspect_ratio`、`image_size`（`1K` 到 `8K`）、`background`（`auto`、`opaque`、`transparent`）、`mime_type`（`image/png`、`image/jpeg`，在本机转换）。透明背景要 JPEG、8K 图不转换，按模型的格式返回，请求日志记一行。默认的格式与分辨率、大图的超时见[图片格式、分辨率与超时](#图片格式分辨率与超时)。
+- **`generation_config.image_config.task`**：`upscale` 放大图片，`svg_layering` 生成分层 SVG（回复里是 SVG 与 PNG 预览）。`image_config` 里的 `aspect_ratio`、`image_size` 只在 `response_format` 没写时用。
+- **参考图**：`annotations` 标出要改的底图（`base_image`）与遮罩（`mask`，白色处要改、黑色处保留）。遮罩是很强的提示，不保证遮罩之外一点不变。一轮消息里底图、遮罩各最多一张；带遮罩、另有两张以上图片时要标出底图，否则返回 400 并指出是哪一张。只标底图不带遮罩照常发送。Gemini 原生接口的 `imageMetadata.referenceType` 规则相同。
+- **图片搜索**：`tools=[{"type": "google_search", "search_types": ["web_search", "image_search"]}]`。图片来源写在回复里图片（或文字）的 `annotations`，见[图片搜索的来源](#图片搜索的来源)。
+- 带 `previous_interaction_id` 继续改图时，发回模型的是它原来的输出，不是转换过格式的图。
+- 其他模型不认这几项：图片的 `mime_type` 照旧返回 400，其余忽略，请求日志记一行。
+
 ### TTS 语音生成
 
 ```bash
@@ -675,6 +704,145 @@ curl http://127.0.0.1:2048/v1/images/generations \
 ```
 
 `size` 接受任意 `宽x高`（如 gpt-image、DALL·E 的 `1024x1792`、`1792x1024`、`512x512`），按模型目录取最接近的宽高比与分辨率档（1K、2K、4K 等）发送，不缩放、不裁切、不转码，返回的图片是模型这一档的实际尺寸；`1024x1024`、`1536x1024`、`1024x1536` 与 `auto` 与原先相同。不写 `response_format` 时每张图同时带 `b64_json` 与 `url`（data URI），写了 `b64_json` 或 `url` 时只给那一种；响应带 `usage`。`output_format`（`png`、`jpeg`、`webp`）不转码，响应的 `output_format` 写实际格式；`output_compression`、`background` 等其他 gpt-image 字段接受并忽略。
+
+- **一次要几张**：`n` 可以是 1 到 4。上游一次只给一个结果，所以由本服务依次生成、再合并成一个响应，耗时与用量是几次的合计，客户端的超时要按 `n` 加长。第一次就没有成功时返回错误，不再生成；之后某一次没有出图就跳过，遇到额度用完、超时等错误就停下，这两种情况都返回 200 和已经生成的图片，`data` 比 `n` 少，运行日志记一行。已经生成的图片在全部生成完之前都留在内存里，服务器内存小时，8K 透明图这类几十到一百多 MB 的大图不要一次要几张。
+- **没有出图**：提示词或图片被内容策略拦截，或者模型只回了文字（多半是拒绝）时返回 400，`code` 为 `content_policy_violation`，`message` 里有上游给的原因或模型的原话。同样的提示词重试多半没用，请改写提示词；原先返回 502，中转会反复重试。既没有图片也没有说明原因时仍返回 502，可以重试。
+
+Nano Banana 3 另外支持：
+
+- **尺寸**：`size` 最接近 1K 时按 1K 出图（原先没有写明分辨率，`1024x1024` 实际出 2K 图）；`size`、`quality` 都不写时照旧为官网默认的 2K。模型目录列出 8K 时，`8192x8192` 一类的 `size` 可以选到 8K。
+- **`quality`**：`low` 为 1K，`medium` 为 2K，`high`、`xhigh` 为 4K，`max` 为 8K（目录没有列出 8K 时为 4K）；写了时优先于 `size`。
+- **`background`**：`transparent`、`opaque`、`auto`。
+- **`output_format`**：`png`、`jpeg` 在本机转换，`output_compression` 为 JPEG 质量；不透明的图模型多半给 JPEG，转成 PNG 不会更清晰、文件更大；转换会去掉 C2PA 等元数据，见[图片格式、分辨率与超时](#图片格式分辨率与超时)。透明背景不能转 JPEG，8K 图不在本机转换，`webp`、`gif` 模型不支持，这几种按模型的格式返回，请求日志记一行。
+- **`output_format:"svg"`**：生成可编辑的分层 SVG，`data` 里先是 SVG、后是 PNG 预览；模型偶尔不给 SVG，这时只有预览，响应的 `output_format` 为 `png`。
+- **耗时**：4K、8K 与 SVG 可能要几分钟，客户端超时设 300 秒以上，见[图片格式、分辨率与超时](#图片格式分辨率与超时)。
+
+Nano Banana 3 不支持 512：`size` 为 `512x512`，或其他入口写 `512`（Gemini `imageSize`、Interactions 与 Chat 的 `image_size`、模型名后缀 `-512` 等）时都按 1K 发送，请求日志记一行。放大任务（`task: "upscale"`）例外：最小只能放大到 2K，写了 512 不生效，按默认的 2K 放大，同样记一行。
+
+Nano Banana 3 的宽高比有两条限制，遇到时请求照常发送，请求日志记一行：
+
+- **模型名后缀**（Gemini 原生与 Chat，如 `gemini-nano-banana-3-16x9`）只认模型目录列出的宽高比。目录没有列出的不生效，例如 `-9x21`：官方只列出 14 种，没有 9:21，要这类画幅请写在提示词里。
+- **像素尺寸**（Gemini `imageSize`、Interactions 与 Chat 的 `image_size` 写成 `768x512` 这样）不和宽高比一起发，两样都写时只发像素尺寸。Google Cloud 的公开 API 文档写明两样都写会返回 400；AI Studio 网页收不收像素尺寸没有证实，建议写宽高比加 `1K` 到 `8K`。
+
+Nano Banana 3 也不支持结构化输出：客户端开了 JSON 模式或给了 JSON Schema（Chat 与 Interactions 的 `response_format`、Responses 的 `text.format`、Messages 的 `output_config.format`、Gemini 的 `responseMimeType` 与 `responseSchema`）时，这几项不发给上游，请求照常发送，请求日志记一行，回复不一定是 JSON。Google Cloud 的公开 API 文档写明这样会返回 400，AI Studio 网页是否一样没有证实。要 JSON 结果请换文本模型。
+
+#### 图片格式、分辨率与超时
+
+本节说的是 Nano Banana 3，各入口相同。写着“Gemini API 文档”或“Google Cloud 文档”的内容出自 Google 公开 API 的官方说明（[Gemini API](https://ai.google.dev/gemini-api/docs/image-generation)、[Google Cloud](https://docs.cloud.google.com/gemini/platform/models/capabilities/gemini-image-generation-limitations)）；本服务走的是 AI Studio 网页，是否一样没有证实。没有写出处的是本服务自己的行为。各条原文见 [docs/protocol.md](docs/protocol.md#图片格式分辨率与超时nb3)。
+
+**格式**
+
+- **不透明的图通常是 JPEG，透明背景的图是 PNG**（Gemini API 文档）。没写输出格式时本服务原样返回，保存文件时请按响应里的类型定扩展名，不要写死 `.png`：Gemini 看 `mimeType`，Interactions 看 `mime_type`，Chat 与 Images 看 data URI 的开头。只拿到 Base64 时（Responses，或 Images 只取 `b64_json`），写明 `output_format`，响应里就会带实际格式。
+- **要 `png` 不会变成无损**：转换在本机做，不透明的图模型给的仍是 JPEG，转成 PNG 只是文件更大，压缩痕迹还在。公开 API 的 Interactions 可以直接要无损 PNG（Gemini API 文档）；AI Studio 网页有没有这个选项没有证实，本服务不发。
+- **本机转换会去掉图片文件里的元数据**：包括 C2PA 内容凭证（Google Cloud 文档：Nano Banana 3 的图片会自动带上 Google 的签名）、EXIF、XMP 与色彩配置。要保留这些，就不要写输出格式与压缩质量。模型给的已经是要求的格式、又没写压缩质量时不重新编码，元数据都在。SynthID 水印（Gemini API 文档：所有生成的图片都带）在画面里，不属于元数据；转换之后还能不能识别没有测过。
+
+**分辨率与画幅**
+
+- **不写尺寸时出 2K，公开 API 是 1K**（Gemini API 文档）：本服务照 AI Studio 网页的默认值。从公开 API 换过来时，同样的请求图更大、等得更久，输出 token 也更多（Gemini API 文档：1K 为 1120，2K 为 1680，4K 为 3780，8K 为 11340）。要 1K 请写明 `1K`。放大与分层 SVG 两边都默认 2K。
+- **小图只改一点时，尺寸写 `auto`**：Gemini、Interactions 与 Chat 的尺寸写 `auto` 时不指定分辨率，公开 API 这时保留原图的大小、最高 1K（Google Cloud 文档）；不写时照样出 2K。`/v1/images/edits` 已经自动这样处理。
+- **要固定画幅就写明宽高比**：不写时两份官方文档的说法不同，一份说跟随输入图片、没有输入图片时为 1:1（Gemini API 文档），另一份说按提示词选、看不出时为 16:9（Google Cloud 文档）。
+
+**超时**
+
+4K、8K、放大与分层 SVG 可能要几分钟，官方建议客户端超时不短于 300 秒（两份文档都有）。经本服务还要加上排队的时间，下面几处都要放宽：
+
+| 位置 | 怎么设 |
+| --- | --- |
+| 客户端 | 300 秒以上，并且比 `REQUEST_TIMEOUT` 长；`n` 大于 1 时再按张数加长。不少客户端超时后会自动重试，图片就从头再生成一次 |
+| 反向代理与中转 | 读超时同样 300 秒以上，nginx 的 `proxy_read_timeout` 默认只有 60 秒。`/v1/images/generations`、`/v1/images/edits` 与其他接口的非流式请求，在图片完成之前不返回任何字节；流式请求等待时有心跳 |
+| `REQUEST_TIMEOUT` | 默认 5 分钟。上游可能到图片完成才给第一个事件，这之前的排队、冷启动、附件上传、出图与换号都算在内。大图常常返回 504、请求日志的错误以“本服务首事件前期限”开头时，调到 `10m` 左右 |
+| `FIRST_EVENT_TIMEOUT` | 保持 `0`（默认，关闭）。开启后，到时还没有收到上游事件就放弃这次生成，换一个账号把同样的请求再发一次：同一张图会重复生成，每次都可能占用额度；出图总比它慢时，最后仍然是 504。一定要开时设到 300 秒以上，`REQUEST_TIMEOUT` 再设得更长。请求日志里每有一行“上游首事件超时”，就有一次生成被放弃 |
+
+8K 的透明 PNG 可达 80～155 MB（Google Cloud 文档），换成 Base64 再大三分之一，代理与中转的响应大小上限也要够。
+
+**其他官方限制**
+
+- 参考图：普通出图建议不超过 14 张，放大最多 14 张（Google Cloud 文档）。
+- 图片搜索不能用来搜人（Gemini API 文档）。
+- 在提示词里让模型把图片拆成几张图层时（不是 `svg_layering` 任务），不要写透明背景，否则最底下的背景层也变成透明（Gemini API 文档）。
+
+#### 图片搜索的来源
+
+Nano Banana 3 可以先搜图片再画（Chat 与 Responses 的 `{"type":"image_search"}`，Gemini 的 `googleSearch.searchTypes.imageSearch`，Interactions 的 `search_types`）。Google 的 API 文档要求展示来源：必须给出图片所在网页的链接。本服务把上游给出的图片来源都交给客户端，请在界面上显示出来：
+
+| 接口 | 来源在哪里 |
+| --- | --- |
+| Gemini 原生 | `groundingMetadata`：`groundingChunks` 里 `image` 的 `sourceUri` 是网页，`imageUri` 是图片自己的地址；`imageSearchQueries` 是搜索词 |
+| OpenAI Chat | `message.annotations` 的 `url_citation`，与联网搜索相同；流式在末尾的 `delta.annotations` |
+| Responses | 正文的 `annotations`；只有图片、没有正文时，多一条正文为空的 `message` 放它 |
+| Anthropic Messages | 正文末尾的 `Sources:` 列表；同时搜了网页时在搜索结果块里 |
+| Interactions | 图片或文字内容的 `annotations`（`url_citation`，`url` 是网页，`image_url` 是图片自己的地址） |
+
+图片自己的地址与图片搜索词只有经 Build 通道生成时才有：AI Studio 网页的响应里它们在哪里还没有确认。
+
+Gemini 原生响应的 `usageMetadata` 在经 Build 通道生成 Nano Banana 3 图片时，另带按文字、图片分开的用量 `promptTokensDetails`、`candidatesTokensDetails`（上游给了才有），按模态计费的客户端与中转可以直接读。
+
+#### 聊天接口的图片设置
+
+`/v1/chat/completions` 出图时，图片设置写在顶层的 `image_config`：
+
+```bash
+curl http://127.0.0.1:2048/v1/chat/completions \
+  -H "Authorization: Bearer 123" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-nano-banana-3",
+    "messages": [{"role": "user", "content": "A cute cat wearing a tiny hat"}],
+    "image_config": {"aspect_ratio": "16:9", "image_size": "4K", "background": "transparent"}
+  }'
+```
+
+- **字段**：`aspect_ratio`、`image_size`（`1K` 到 `8K`，或 `auto`）、`background`、`task`（`upscale` 放大，`svg_layering` 分层 SVG）、`output_format`（`png`、`jpeg`，在本机转换）、`output_compression`。Nano Banana 3 以外的图片模型只认前两个，文本模型都不认；不认的忽略，请求日志记一行。默认的格式与分辨率、大图的超时见[图片格式、分辨率与超时](#图片格式分辨率与超时)。
+- **经 new-api 的 OpenAI 渠道**：它不转发 `image_config`，把字段名换成 `imageConfig` 即可，例如 `"imageConfig": {"aspectRatio": "16:9", "imageSize": "4K"}`；写成 `"extra_body": {"google": {"image_config": {...}}}` 也可以，或者在渠道里打开“透传请求体”。
+- 几处都写时，每一项按 `image_config`、`imageConfig`、`extra_body` 的顺序取；写得不同时请求日志记一行。
+- **图片另外放进 `images` 字段**：回复里的图片默认写在正文里，是 Markdown 的 data URI。有的客户端（例如 OpenRouter 的 AI SDK）只从 `images` 取图，这时在请求里加 `"modalities": ["image", "text"]`，图片就另外放进 `message.images`（流式为 `delta.images`），每项为 `{"type": "image_url", "image_url": {"url": "data:image/..."}, "index": 0}`。所有图片模型都支持。正文里的图片仍然保留，所以响应大约大一倍，两处都显示的客户端会看到两张相同的图。
+- **LobeChat 的 `:image` 生图模式**同样从 `message.images` 取图，但它的请求不带 `modalities`。经 new-api 使用时，可以在渠道的“参数覆盖”里加上 `{"modalities": ["image", "text"]}`。
+- **放大（`task: "upscale"`）**：放大最后一条消息里的图片，没有图片时放大对话里最近的一张，例如先出图、再发“放大到 4K”。目标为 `2K`（默认）、`4K`、`8K`；放大到 `8K` 需要约 2K 的输入图，更小的先放大到 `2K` 再放大。官方说明放大不能带提示词、宽高比、背景与系统提示，带了的不发给上游，请求日志每样记一行。对话里没有图片时返回 400。
+- **分层 SVG（`task: "svg_layering"`）**：官方说明只支持单轮，只发最后一条用户消息；里面没有图片时带上对话里最近的一张（“把刚才那张图分层”），请求日志记一行。Google Cloud 的公开 API 文档写明这个任务不能带底图与遮罩：遮罩图片不发，请求日志记一行；`/v1/images/edits` 带 `mask` 又要 `svg` 时一样。只有遮罩、没有别的内容时返回 400。
+
+以上两条对 Gemini 原生接口的 `imageConfig.task` 与 Interactions 的 `image_config.task` 同样适用。
+
+#### Responses 的图片生成工具
+
+用图片模型调用 `/v1/responses` 时，可以照 OpenAI 的写法带 `image_generation` 工具：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(api_key="123", base_url="http://127.0.0.1:2048/v1")
+tools = [{"type": "image_generation", "size": "1024x1024", "background": "transparent", "output_format": "png"}]
+first = client.responses.create(model="gemini-nano-banana-3", input="A cute cat wearing a tiny hat", tools=tools)
+image = next(item for item in first.output if item.type == "image_generation_call")  # image.result 为 Base64
+second = client.responses.create(
+    model="gemini-nano-banana-3",
+    input=[
+        {"role": "user", "content": "Make the hat red"},
+        {"type": "image_generation_call", "id": image.id},
+    ],
+    tools=tools,
+)
+```
+
+- **工具**：`size`、`quality`、`background`、`output_format`、`output_compression` 与上面的图片生成相同。`input_image_mask` 不支持，请求日志记一行，只改一部分请用[图片编辑](#图片编辑-nano-banana)；`model`、`partial_images` 等忽略。不带这个工具也会出图，只是用默认设置。
+- **继续改图**：带 `previous_response_id`，像上面那样只写图片的 `id`，或者把上一轮的 `output` 原样放回 `input`，三种都可以。前两种用的是本服务保存的回复（最近 256 个响应；只写 `id` 的，之后接着它的响应还在时也有效）；`store: false` 的请求没有保存，只能用最后一种。带 `previous_response_id` 时，历史里已有的图片一般不再放一次；要改的不是最近的一张（例如更早的一张，或之后又上传过照片），就在这次的要求旁边只写要改的那张图片的 `id`。
+- 写了 `output_format` 时，图片输出项另带 `output_format`，为实际格式。
+- 文本模型不会出图，带这个工具照旧返回 400。
+
+### 图片编辑 (Nano Banana)
+
+```bash
+curl http://127.0.0.1:2048/v1/images/edits \
+  -H "Authorization: Bearer 123" \
+  -F model=gemini-nano-banana-3 \
+  -F "image[]=@photo.png" \
+  -F "mask=@mask.png" \
+  -F "prompt=Replace the sky with a sunset"
+```
+
+- **图片**：multipart 用 `image` 或 `image[]` 上传，可以重复，要改的图放第一张，其余作参考（官方建议不超过 14 张）。JSON 写成 `"images":[{"image_url":"data:image/png;base64,..."}]`，`image_url` 也可以是 https 地址，或者用 `{"file_id":"..."}` 引用 `/v1/files` 上传的文件。支持 PNG、JPEG、WebP、HEIC，GIF 取第一帧。
+- **遮罩 `mask`**：可以不写。照 OpenAI 的写法，PNG 里完全透明的地方是要改的，大小与第一张图片相同；本服务把它换成黑白图、配上说明一起发给模型。没有透明部分的 PNG（例如黑白遮罩）返回 400。**遮罩是很强的提示，不保证精确到像素**：遮罩之外也可能有细小变化，要求一点不变时，请在客户端把遮罩外的部分换回原图。遮罩要在本机读取，所以不收 https 地址。
+- **其他字段**：`size`、`quality`、`background`、`output_format`、`output_compression`、`response_format`、`n` 与上面的图片生成相同，没有出图时的错误也相同；不支持 `stream`；`markup` 忽略，请求日志记一行。
+- **Nano Banana 3 的尺寸**：`size` 与 `quality` 都不写（或为 `auto`）时，输入图片都在 1K（约 1024×1024 的面积）以内就不指定分辨率，官方说明这时按原图的大小出图（说的是公开 API，AI Studio 网页是否一样没有证实）；有更大的图，或看不出大小的图（https 地址、`file_id`、HEIC）时按 2K 出图。要更大的结果就写明 `size` 或 `quality`。
 
 ### 视频生成 (Veo)
 
@@ -908,7 +1076,7 @@ cp .env.example .env
 | `PROXY_POOL_FIXED_AUTO_REPLACE` | `10` | 固定分配下坏 IP 自动换的上限（0 到 5000 的整数，写错时启动即报错）：30 分钟内最多自动换几个坏 IP（端口冷却时把这个端口上的账户挪到其他账户最少的端口、坏端口停用）；超过时停止自动换，之后坏掉的端口暂停、等你在管理页手动换 IP，处理后点“恢复自动换 IP”；像代理商整体出了问题时（换过去的新 IP 30 分钟内又坏了、IP 坏掉的账户超过一半、静态下再换会让端口段里能用的端口不到一半）不到上限也停止。`dynamic` 固定会话下为 30 分钟内最多自动换几个坏会话（换出的新会话又连不通、会话连不通的账户超过一半时同样停止）。`0` 为不自动换（坏了就暂停）。只在 `PROXY_POOL_FIXED=true` 时有意义，保存后立即生效，见 [坏 IP 自动换](#固定分配账户固定一个-ipproxy_pool_fixed) |
 | `INIT_TIMEOUT` | `2m` | 单账户 WAA 初始化超时 |
 | `REQUEST_TIMEOUT` | `5m` | 生成请求在首个上游事件之前的总期限：排队、冷启动、WAA proof、附件上传、等首字与首事件前的换号都计入，到时返回 504（强制调用工具时生成服务扣住上游事件的那段时间不计入，改按空闲判断，见上文“强制调用工具时扣住并重新生成”）。开始输出后改为空闲上限：上游连续这么久既没有事件也没有网络字节才以 504 结束；整条生成请求最长 1 小时（本项更长时按本项；`long-` 与[按官网分段的请求](#输出长度output-length与官网分段)每一轮重新计算）。计数、视频与转写等其他请求整段受它限制；获取 AI Studio API Key 的整次运行也受它限制，但不少于 5 分钟。修改只影响新请求，见[长回复中途截断或重新生成](#长回复中途截断或重新生成)。上游 Mag1cFall/AIStudio2API 的同名项（默认 `30m`）是上游连续没有数据的上限，含义与这里不同：照抄 `30m` 会让首字之前的失败要等 30 分钟才报错 |
-| `FIRST_EVENT_TIMEOUT` | `0`（关闭） | 每次尝试从向上游发送起等待首个上游事件的上限（客户端还没收到内容时的同账号重新生成每次发送重新起算；强制调用工具时扣住上游事件期间暂停）；超时只放弃这一次尝试并换号重试，不能再换号时返回 504。可写 `0` 或 `off`（关闭）、整数秒（`60` 即 60 秒，与上游 Mag1cFall/AIStudio2API 的写法相同）或时长（`90s`、`2m`），启动加载与管理页保存都认这几种写法（原先只认时长，`off` 与 `60` 按无效值退回关闭）。必须小于 `REQUEST_TIMEOUT`；思考很长的模型可能很久才有第一个事件，开启时要留足余量 |
+| `FIRST_EVENT_TIMEOUT` | `0`（关闭） | 每次尝试从向上游发送起等待首个上游事件的上限（客户端还没收到内容时的同账号重新生成每次发送重新起算；强制调用工具时扣住上游事件期间暂停）；超时只放弃这一次尝试并换号重试，不能再换号时返回 504。可写 `0` 或 `off`（关闭）、整数秒（`60` 即 60 秒，与上游 Mag1cFall/AIStudio2API 的写法相同）或时长（`90s`、`2m`），启动加载与管理页保存都认这几种写法（原先只认时长，`off` 与 `60` 按无效值退回关闭）。必须小于 `REQUEST_TIMEOUT`；思考很长的模型可能很久才有第一个事件，开启时要留足余量。Nano Banana 3 的 4K、8K、放大与分层 SVG 也可能几分钟才有第一个事件，开启后同一张图会重复生成，建议保持关闭，见[图片格式、分辨率与超时](#图片格式分辨率与超时) |
 | `STREAM_DATA_HEARTBEAT` | `true` | 数据型流式心跳：每 10 秒没有输出时写一块中转会按 data 转发的空数据（Gemini SSE 为空文本或空思考的候选块，OpenAI Chat 为空 delta 块），首个事件还没到就提交响应头时提交时也写一块，代替只写换行或 `: ping`，new-api 等中转后面的客户端在等首字、长思考时也能持续收到字节。官方 SDK 直连时 Gemini SSE 仍只写换行（直连不经过中转，不再多写一种 SDK 判为无效的块）；开启后 new-api 的首字时间与 TTFT 统计反映的是本服务写出第一块心跳的时刻，且 new-api 收到第一块心跳就当作已有上游响应：之后客户端断开或流被截断、没有 `usageMetadata` 时按估算的输入 token 计费（原先只有换行心跳时计 0），介意时关闭它、只依赖 new-api 的 ping。`false` 时与原先完全一致。管理页“服务配置”可改，保存后立即生效，只影响新请求，见[经 new-api 中转时连接被中止](#经-new-api-中转时连接被中止或工具调用后续请求失败) |
 | `WARM_WORKER_LIMIT` | `5` | 普通号池的常驻预热账户数（不含 Pro 号池与 Ultra 号池的账户）。应不小于希望常驻的 Worker 数：超出它的 Worker 空闲 5 分钟后被回收，预热也不会补齐超出部分空出的槽位，只能靠请求现场冷启动 |
 | `MAX_ACTIVE_WORKERS` | `10` | 普通号池高峰期最多同时运行的 Worker 数；浏览器总数最多为它与 `ULTRA_MAX_ACTIVE_WORKERS`、`PRO_MAX_ACTIVE_WORKERS`（开启 `PRO_POOL` 且有 Pro 账户时）、`EXTRA_MAX_ACTIVE_WORKERS`（开启 `EXTRA_POOL` 时）之和。淘汰仍在服务请求的冷却占位时替补先启动，排空期间每个分区最多再多 `min(WARM_STARTUP_CONCURRENCY×2, 峰值/4)` 个（至少 1 个） |
@@ -1474,7 +1642,7 @@ Go 负责编码、调度、流式解码与公开协议；受 WAA 保护的 `Gene
 
 - **客户端管理历史**: Chat、Anthropic 和 Gemini 请求由客户端提交完整对话上下文
 - **AI Studio 历史**: API 请求不保存到官网历史；`TEMPORARY_CHAT=true` 还会关闭 WAA 预热页的自动保存
-- **Responses 与 Interactions 会话**: `previous_response_id` 与 `previous_interaction_id` 指向的最近 256 个响应节点写进 `runtime/requests.db` 的 `response_states` 表，服务重启后仍可续接；表里是明文的对话内容（含 4 MiB 以内的内联附件），与 `REQUEST_BODY_LOG` 无关、默认保存，请求带 `store: false` 时不保存；最坏约 1 GiB，文件不会自动缩小（清空方法见[环境变量配置](#环境变量配置)后的用量账本说明）。单个节点超过 4 MiB（带大图片、视频等内联附件，或并入了很长的上文）时只保留在内存，重启后不能从它及以它为续接起点的节点续接；请求账本打开失败时只在当前进程内保存
+- **Responses 与 Interactions 会话**: `previous_response_id` 与 `previous_interaction_id` 指向的最近 256 个响应节点写进 `runtime/requests.db` 的 `response_states` 表，服务重启后仍可续接；表里是明文的对话内容（含 4 MiB 以内的内联附件），与 `REQUEST_BODY_LOG` 无关、默认保存，请求带 `store: false` 时不保存；最坏约 1 GiB，另加客户端放回 Responses `input` 的图片最多约 1 GiB，文件不会自动缩小（清空方法见[环境变量配置](#环境变量配置)后的用量账本说明）。单个节点超过 4 MiB（带大图片、视频等内联附件，或并入了很长的上文）时只保留在内存，重启后不能从它及以它为续接起点的节点续接；放回的图片不算进这 4 MiB，单张超过 4 MiB 的重启后不再带上；请求账本打开失败时只在当前进程内保存
 - **认证有效期**: Chrome 导入账户保留 DBSC 续签材料；隔离登录账户失效后在账户页重新登录
 
 ## 故障排除
@@ -1643,7 +1811,7 @@ localStorage 只在启动成功后写回：如果旧格式的设置本身就让�
 
 | `error` | 来源 | 处理 |
 | --- | --- | --- |
-| `本服务首事件前期限 <期限> 到期[（停在 <位置>）]: …` | 首字之前就到时：排队、现场冷启动，或隐藏思考（Anthropic `thinking.type=disabled`、Gemini `includeThoughts=false`：Build 通道上游不返回思考，Playground 通道上游返回但本服务丢弃）时的长思考。在某次尝试中到期时带 `（停在 …）`，文件资源刷新时到期带 `（停在 文件资源刷新）`；排队或回到原账号等待时到期为 `…到期: 排队 … 后请求超时（…）`、`…到期: 回到原账号等待 … 后请求超时（…）`；在换号退避中到期为 `…到期（停在 换号退避）: <上一次错误>`（限流换号前的短暂等待中为 `（停在 限流换号前等待）`），冒号后是上一次尝试的错误原文（可能是 `… 协议错误码 4: …`、5xx、429、断流或首事件超时）；客户端收到的照旧按上一次的错误，与没有前缀时相同：码 4 与首事件超时为 504 官方原句，上游 503 为 503、429 为 429，其他 5xx（如 500 INTERNAL）与断流为 500；其他不在尝试中到期的情形为 `…到期: <当时的错误>`。扣住过上游事件后换号再到期时，`（停在 …）` 前面另有 `（扣住上游事件的 <时长> 不计入）` | 调大 `REQUEST_TIMEOUT`，或排查排队（`bash tools/diag_busy.sh`）；停在换号退避且上一次为协议错误码 4 时，时间耗在 Google 侧期限上，要缩短思考或输出 |
+| `本服务首事件前期限 <期限> 到期[（停在 <位置>）]: …` | 首字之前就到时：排队、现场冷启动，或隐藏思考（Anthropic `thinking.type=disabled`、Gemini `includeThoughts=false`：Build 通道上游不返回思考，Playground 通道上游返回但本服务丢弃）时的长思考，或 Nano Banana 3 生成大图（见[图片格式、分辨率与超时](#图片格式分辨率与超时)）。在某次尝试中到期时带 `（停在 …）`，文件资源刷新时到期带 `（停在 文件资源刷新）`；排队或回到原账号等待时到期为 `…到期: 排队 … 后请求超时（…）`、`…到期: 回到原账号等待 … 后请求超时（…）`；在换号退避中到期为 `…到期（停在 换号退避）: <上一次错误>`（限流换号前的短暂等待中为 `（停在 限流换号前等待）`），冒号后是上一次尝试的错误原文（可能是 `… 协议错误码 4: …`、5xx、429、断流或首事件超时）；客户端收到的照旧按上一次的错误，与没有前缀时相同：码 4 与首事件超时为 504 官方原句，上游 503 为 503、429 为 429，其他 5xx（如 500 INTERNAL）与断流为 500；其他不在尝试中到期的情形为 `…到期: <当时的错误>`。扣住过上游事件后换号再到期时，`（停在 …）` 前面另有 `（扣住上游事件的 <时长> 不计入）` | 调大 `REQUEST_TIMEOUT`，或排查排队（`bash tools/diag_busy.sh`）；停在换号退避且上一次为协议错误码 4 时，时间耗在 Google 侧期限上，要缩短思考或输出 |
 | `本服务首事件后空闲期限 <期限> 到期（已输出 推理=N 正文=M）: …` | 开始输出后上游卡住：连续 `REQUEST_TIMEOUT` 没有事件也没有字节 | 看请求时间线里最后一次 `事件流停顿` |
 | `本服务扣住期间空闲期限 <期限> 到期（生成服务扣住上游事件等待工具调用，上游没有动静）: …` | 强制调用工具时，生成服务扣住上游事件等调用出现的期间上游卡住：连续 `REQUEST_TIMEOUT` 没有字节 | 看请求时间线里的 `工具约束要求必须调用：…` 与之后的网络字节 |
 | `本服务总时长上限 1h0m0s 到期（…）: …` | 整条请求超过总时长上限（`long-` 与按官网分段的请求每开始一轮从此刻重新计算，整段最长为它的 6 倍；只带 `full-` 时不重新计算；`long-`、`full-` 请求到期时只结束这一轮，保留已写内容按 `max_tokens` 结束并附 `provider_finish_reason`，不报这个错误；按官网分段的请求从第二段起相同，只是不附 `provider_finish_reason`） | 需要更长时调大 `REQUEST_TIMEOUT` |
@@ -1702,6 +1870,7 @@ MINUTES=180 MODEL=gemini-3.8-flash bash tools/diag_cancel.sh
 | 输入超过模型 token 上限（提示词过长）等参数错误 | 400 | 谷歌原文（去掉 `[original: …]`、`(qos=…)` 等内部标记）；OpenAI 附 `code: context_length_exceeded`，Anthropic 以 `prompt is too long:` 开头 |
 | 输入超过账号的输入上限（部分账号的 Playground 与 Build 另有上限，如 131072 token，上游文案为 `The input token count exceeds the maximum number of tokens allowed 131072`） | 400 | 与安全拦截相同：`Prompt was blocked due to prohibited content. (blockReason: PROHIBITED_CONTENT)`，OpenAI 附 `code: content_policy_violation`，不向客户端暴露账号上限；上游按 429 返回时同样按 400 返回，不冷却账号，只改走 Build、改用更高权益账号各再试一次；管理日志仍记录“输入超过模型上限（提示词过长）” |
 | 输入被安全策略拦截 | 400 | 如 `Prompt was blocked due to prohibited content. (blockReason: PROHIBITED_CONTENT)` |
+| `/v1/images/generations`、`/v1/images/edits` 没有出图：图片被内容策略拦截，或模型只回了文字 | 400 | 如 `The generated image was blocked due to safety reasons. (finishReason: IMAGE_SAFETY)`（后面附上游的说明），或 `The model replied with text instead of an image: <模型的原话>`；`code: content_policy_violation`。既没有图片也没有说明原因时为 502 `The model did not return an image` |
 | 路径不存在或方法不对（如 `GET /v1/chat/completions`） | 404 | `Invalid URL (GET /v1/chat/completions)`，按路径所属协议的错误结构返回 |
 | `PRO_POOL=false` 时请求 `/pro` 或 `/trace/pro`（密钥校验之后） | 404 | `Invalid URL (POST /pro/v1/chat/completions): the /pro endpoints are disabled on this server.`，按路径所属协议的错误结构返回 |
 | 模型不存在（号池的模型目录里没有它） | 404 | `models/<模型> is not found for API version v1beta, …`；`PRO_POOL=true` 时默认地址请求的模型只有 Pro 或 Ultra 号池能服务的，末尾加 `This model is available through the /pro or /ultra endpoints.`（只写能服务它的入口，下一行同） |

@@ -104,18 +104,44 @@ func interactionStep(event aistudio.Event, audioFormat string) (map[string]any, 
 }
 
 // interactionStepEvents 把一个规范事件展开为按输出顺序排列的步骤事件：函数调用携带的签名在调用之前作为 thought
-// 步骤输出（客户端回传时挂回调用）；不返回思考摘要时思考只保留签名
-func interactionStepEvents(event aistudio.Event, summaries bool) []aistudio.Event {
+// 步骤输出（客户端回传时挂回调用）；不返回思考摘要时思考只保留签名；images 要输出的签名同样排在它的内容之前
+func interactionStepEvents(event aistudio.Event, summaries bool, images *interactionImageSignatures) []aistudio.Event {
 	if event.Kind == aistudio.EventReasoning && !summaries {
 		if event.ThoughtSignature == "" {
 			return nil
 		}
 		event = aistudio.Event{Kind: aistudio.EventThoughtSignature, ThoughtSignature: event.ThoughtSignature}
 	}
-	if signature := interactionCallSignature(event); signature != "" {
+	if signature := firstNonEmpty(interactionCallSignature(event), images.take(event)); signature != "" {
 		return []aistudio.Event{{Kind: aistudio.EventThoughtSignature, ThoughtSignature: signature}, event}
 	}
 	return []aistudio.Event{event}
+}
+
+// interactionImageSignatures 决定一次回复里图片与图片之前的文字携带的签名要不要作为 thought 步骤输出。官方的 Interactions 只在 thought 步骤与
+// 内置工具步骤里放签名，要求无状态的客户端原样带回；输入端把它挂到随后的 model_output 上（见 interactionContents）
+type interactionImageSignatures struct {
+	// enabled 为模型在 NB3 范围，其他模型的回复不变
+	enabled bool
+	// opened 为已经输出过图片：之后的文字官方没有说明带签名，与原先一样不输出
+	opened bool
+	// text 为上一段文字的签名：上游给连续的分片重复同一个签名时只输出一次
+	text string
+}
+
+// take 返回事件要作为 thought 步骤输出的签名，没有时为空串
+func (images *interactionImageSignatures) take(event aistudio.Event) string {
+	signature := event.ThoughtSignature
+	switch {
+	case !images.enabled:
+	case event.Kind == aistudio.EventMedia:
+		images.opened = true
+		return signature
+	case event.Kind == aistudio.EventText && !images.opened && signature != "" && signature != images.text:
+		images.text = signature
+		return signature
+	}
+	return ""
 }
 
 // signedThoughtStep 判断步骤是否为带签名的 thought
@@ -126,7 +152,8 @@ func signedThoughtStep(step map[string]any) bool {
 
 // signatureOnlyStep 判断步骤是否为只带签名、没有思考摘要的 thought。
 // 正文进行中到达的这类步骤暂存到正文结束后再输出：gemini-4 等模型在正文分片之间夹带只有签名的分片，
-// 立即输出会把一段正文切成许多个 model_output 步骤，按步骤分段显示的客户端会在句子中间断行
+// 立即输出会把一段正文切成许多个 model_output 步骤，按步骤分段显示的客户端会在句子中间断行。
+// 图片自己的签名（来源事件为 EventMedia）不暂存：结束当前的 model_output，签名排在图片之前，图片另起一步
 func signatureOnlyStep(step map[string]any) bool {
 	_, summary := step["summary"]
 	return signedThoughtStep(step) && !summary
@@ -153,10 +180,12 @@ func signatureStep(signature string) (map[string]any, []map[string]any) {
 
 // interactionSteps 汇总完整内容并将所有 PCM 分块封装为一段音频。
 // 相邻的同类步骤合并；两个都带签名的 thought 步骤不合并，避免后一个签名覆盖前一个；
-// 正文中途只带签名的 thought 步骤排到这段正文之后（见 signatureOnlyStep）
-func interactionSteps(result generationResult, audioFormat string, summaries bool) ([]map[string]any, error) {
+// 正文中途只带签名的 thought 步骤排到这段正文之后（见 signatureOnlyStep）；imageSignatures 与 streamInteraction 相同
+func interactionSteps(result generationResult, audioFormat string, summaries bool, imageSignatures bool) ([]map[string]any, error) {
 	steps := make([]map[string]any, 0)
 	audioWritten := false
+	images := &interactionImageSignatures{enabled: imageSignatures}
+	sources := &interactionImageSources{}
 	var pending deferredSignatures
 	appendStep := func(step map[string]any) {
 		if len(steps) == 0 {
@@ -196,7 +225,8 @@ func interactionSteps(result generationResult, audioFormat string, summaries boo
 		}
 	}
 	for _, source := range result.events {
-		for _, event := range interactionStepEvents(source, summaries) {
+		sources.add(source)
+		for _, event := range interactionStepEvents(source, summaries, images) {
 			if event.Kind == aistudio.EventMedia && event.Media != nil && strings.HasPrefix(event.Media.MIME, "audio/") {
 				if audioWritten {
 					continue
@@ -216,7 +246,7 @@ func interactionSteps(result generationResult, audioFormat string, summaries boo
 				continue
 			}
 			activeOutput := len(steps) > 0 && steps[len(steps)-1]["type"] == "model_output"
-			if signatureOnlyStep(step) && activeOutput {
+			if signatureOnlyStep(step) && activeOutput && source.Kind != aistudio.EventMedia {
 				pending.add(step["signature"].(string))
 				continue
 			}
@@ -225,13 +255,26 @@ func interactionSteps(result generationResult, audioFormat string, summaries boo
 			}
 			appendStep(step)
 		}
+		sources.annotate(steps)
 	}
 	flush()
+	if event, ok := sources.rest(); ok {
+		step, _, err := interactionStep(event, audioFormat)
+		if err != nil {
+			return nil, err
+		}
+		appendStep(step)
+		sources.annotate(steps)
+	}
 	return steps, nil
 }
 
-// streamInteraction 输出创建、步骤增量、步骤结束与交互终态
-func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, request interactionRequest, generate aistudio.GenerateRequest, model string, current []aistudio.Content, created string, events <-chan aistudio.Event) {
+// streamInteraction 输出创建、步骤增量、步骤结束与交互终态，成功时用 store 保存续接状态；imageSignatures 为模型在 NB3 范围，图片的签名作为 thought 步骤输出
+// （见 interactionImageSignatures）
+func (s *server) streamInteraction(
+	w http.ResponseWriter, r *http.Request, request interactionRequest, generate aistudio.GenerateRequest, model string,
+	store func(generationResult), created string, imageSignatures bool, events <-chan aistudio.Event,
+) {
 	if err := streamHeaders(w); err != nil {
 		return
 	}
@@ -246,6 +289,8 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 	summaries := request.Generation.ThinkingSummaries != "none"
 	index := -1
 	active := ""
+	// activeContent 为最近一个增量的类型，在 model_output 里就是正在输出的内容的类型，图片搜索的来源挂在它上面
+	activeContent := ""
 	activeSigned := false
 	closeStep := func() error {
 		if active == "" {
@@ -281,6 +326,7 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 		}
 		activeSigned = activeSigned || signed
 		for _, delta := range deltas {
+			activeContent, _ = delta["type"].(string)
 			if err := send("step.delta", map[string]any{"index": index, "delta": delta}); err != nil {
 				return err
 			}
@@ -289,6 +335,19 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 	}
 	// pending 暂存 model_output 进行中到达的只带签名的 thought 步骤，正文步骤结束后再输出（见 signatureOnlyStep）
 	var pending deferredSignatures
+	images := &interactionImageSignatures{enabled: imageSignatures}
+	sources := &interactionImageSources{}
+	// annotate 把待挂的图片来源挂到正在输出的内容上，没有能挂的内容时留着
+	annotate := func() error {
+		if active != "model_output" {
+			return nil
+		}
+		annotations, kind := sources.take(activeContent)
+		if len(annotations) == 0 {
+			return nil
+		}
+		return send("step.delta", map[string]any{"index": index, "delta": map[string]any{"type": kind, "annotations": annotations}})
+	}
 	flush := func() error {
 		for _, signature := range pending.take() {
 			if err := write(signatureStep(signature)); err != nil {
@@ -298,7 +357,8 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 		return nil
 	}
 	emit := func(source aistudio.Event) error {
-		for _, event := range interactionStepEvents(source, summaries) {
+		sources.add(source)
+		for _, event := range interactionStepEvents(source, summaries, images) {
 			step, deltas, err := interactionStep(event, audioFormat)
 			if err != nil {
 				return err
@@ -306,7 +366,7 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 			if step == nil {
 				continue
 			}
-			if active == "model_output" && signatureOnlyStep(step) {
+			if active == "model_output" && signatureOnlyStep(step) && source.Kind != aistudio.EventMedia {
 				pending.add(step["signature"].(string))
 				continue
 			}
@@ -319,7 +379,7 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 				return err
 			}
 		}
-		return nil
+		return annotate()
 	}
 	bufferWAV := audioFormat == "wav"
 	// 心跳仍为 SSE 注释（不受 STREAM_DATA_HEARTBEAT 影响）：Interactions 的事件（interaction.*、step.*）都有官方语义，没有客户端会忽略的
@@ -357,12 +417,15 @@ func (s *server) streamInteraction(w http.ResponseWriter, r *http.Request, reque
 	if err := flush(); err != nil {
 		return
 	}
+	if event, ok := sources.rest(); ok {
+		if err := emit(event); err != nil {
+			return
+		}
+	}
 	if err := closeStep(); err != nil {
 		return
 	}
-	if request.Store == nil || *request.Store {
-		s.storeInteractionState(generate.ID, request.PreviousID, current, result)
-	}
+	store(result)
 	// 提交响应头之后才决定改用其他模型（额度用完）时，interaction.completed 按实际使用的模型（见 servedModel）；已写出的 interaction.created 保留请求的模型
 	model = servedModel(r.Context(), model)
 	if err := send("interaction.completed", map[string]any{"interaction": interactionObject(generate.ID, request.PreviousID, model, created, interactionStatus(result), result.usage)}); err != nil {

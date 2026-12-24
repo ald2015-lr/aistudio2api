@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/dlclark/regexp2/v2"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -117,19 +118,81 @@ var relayDisableWords = []string{
 // publicToolName 返回可以写进对外说明的工具名：客户端声明的函数名可以是任意单词（check_quota、get_balance、insufficient_stock_alert 等），
 // 原样写进 502 的说明会让中转把整个渠道禁掉；名字里含 relayDisableWords 中的单词时返回空串，调用方改用不带名字的写法
 func publicToolName(name string) string {
+	if relayDisabling(name) {
+		return ""
+	}
+	return name
+}
+
+// relayDisabling 判断文字里含 relayDisableWords 中的单词
+func relayDisabling(text string) bool {
 	var compact strings.Builder
-	for _, r := range strings.ToLower(name) {
+	for _, r := range strings.ToLower(text) {
 		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			compact.WriteRune(r)
 		}
 	}
 	folded := compact.String()
-	for _, word := range relayDisableWords {
-		if strings.Contains(folded, word) {
-			return ""
+	return slices.ContainsFunc(relayDisableWords, func(word string) bool { return strings.Contains(folded, word) })
+}
+
+// omittedSentence 为 RelaySafeText 去掉的句子留下的记号
+const omittedSentence = "[...]"
+
+// RelaySafeText 返回可以写进对外错误说明的一段话（模型的回复、上游的结束说明）：连续的空白并成一个空格，含 relayDisableWords 中单词的句子换成
+// [...]，超过 limit 个字时截断。没有剩下别的句子，或余下的连起来仍含这些单词时返回空串，调用方改用不带这段话的写法
+func RelaySafeText(text string, limit int) string {
+	var safe strings.Builder
+	kept, omitted, gap := false, false, false
+	for _, raw := range splitSentences(text) {
+		sentence := strings.Join(strings.Fields(raw), " ")
+		if sentence == "" {
+			gap = gap || raw != ""
+			continue
 		}
+		if relayDisabling(sentence) {
+			if omitted {
+				continue
+			}
+			sentence, omitted = omittedSentence, true
+		} else {
+			kept, omitted = true, false
+		}
+		if safe.Len() > 0 && (gap || strings.TrimLeftFunc(raw, unicode.IsSpace) != raw) {
+			safe.WriteByte(' ')
+		}
+		safe.WriteString(sentence)
+		gap = strings.TrimRightFunc(raw, unicode.IsSpace) != raw
 	}
-	return name
+	joined := safe.String()
+	if !kept || relayDisabling(joined) {
+		return ""
+	}
+	if runes := []rune(joined); len(runes) > limit {
+		joined = string(runes[:limit]) + "…"
+	}
+	return joined
+}
+
+// splitSentences 按句末标点与换行切开一段话，标点留在前一句；半角的句点、问号、叹号后面是空白或结尾时才算句末（网址与小数不切开）
+func splitSentences(text string) []string {
+	var sentences []string
+	start := 0
+	for index, r := range text {
+		end := index + utf8.RuneLen(r)
+		switch r {
+		case '\n', '。', '！', '？':
+		case '.', '!', '?':
+			if next, size := utf8.DecodeRuneInString(text[end:]); size > 0 && !unicode.IsSpace(next) {
+				continue
+			}
+		default:
+			continue
+		}
+		sentences = append(sentences, text[start:end])
+		start = end
+	}
+	return append(sentences, text[start:])
 }
 
 // publicFinishName 返回可以写进对外说明的结束原因：只认结束原因表里的名称（safety、language、unspecified 等）与 provider_<N>，

@@ -14,7 +14,7 @@
 - **同一评估的 T3（`46bdb69`，Camoufox 少开辅助进程，用户选的方案 B）与测试修复 `06d14e1` 12-10 已快进进 main（`06d14e1`，CI 绿，run 48614793429）。**
 - **同一评估的批 5（`9a79fe2` 1a 本地分词缓存、`2417f3c` Set-Cookie 合并 ②③④ 与 go 模式的写回、`467c349` Schema 本地 `$ref` 内联与七个字段、`8e26d1e` 系统提示数组换行拼接、`d3c8356` 转录 404）与对应的本文档更新 12-11 已快进进 main（`6893ec9`，CI 绿，run 48692612893）。** 要点、留待以后的事与 L6 见第 5 节第 6 项。
 - **（12-11 的状态，这些提交之后已随 `85bbd87` 进 main）开发分支 `claude/affectionate-hawking-7bf2l3` = main（`6893ec9`）+ 多服务器 C2（`256f310` `CLUSTER_MODE` 配置键、`a89664b` 身份与协议类型、`6b83e86` 模式接线、`5342a2f` 主控启动、`2771dc7` 单机与主控之间的热切换与设置接口、`bebfae2` 节点惰性启动、`2728936` 认领，加一个文档提交（含本文档更新）；规格的提交 7 推迟到 C4）。** 新配置项 `CLUSTER_MODE` 已同步 README.md、README_en.md 与 `.env.example`，管理页没有它的控件、不改前端（用户 12-11 的 Q3）；集群模式关闭（没有设置这一项）时与 `6893ec9` 逐字节相同：`/api/status` 与 AdminStatus 不变，第 3.4 节的金样测试（另加 `TestProxyPoolFixedDormantNoEffect`）通过，`internal/app/testdata` 不变；不碰 waa、chromeauth、proxydial*、proxyrelay、camoufoxnative、setup、`internal/aistudio` 与 `web/`。第 3.2～3.4 节的全部门禁与金样通过后按 3.6 快进进 main，看 CI。要点见第 5 节第 7 项，留给 C3～C5 的事见第 4 节第 6 条。
-- **多服务器 C3（12-24 更新）**：C2 已随 `85bbd87` 进 main。C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签）的 10 个提交在开发分支 `claude/affectionate-hawking-7bf2l3` 上做完，期间四次把 main 合并进来（`2d3672a`、`715e230`、`8a30cba`、`458be89`，最后一次到 main `d48ac36`），见第 1.3 节；main 之后又前进了（图片模型第二组等），并进 main 之前还要再合并一次、跑第 3 节的全部门禁。四个新配置键（`CLUSTER_BROWSERS_PER_CORE` 等）在服务器页改，已同步 README.md、README_en.md 与 `.env.example`；集群模式关闭时与 `d48ac36` 逐字节相同。**还没有在真机上装过节点**：真机验收见第 6 节。
+- **多服务器 C3（12-24 更新）**：C2 已随 `85bbd87` 进 main。C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签）的 10 个提交在开发分支 `claude/affectionate-hawking-7bf2l3` 上做完，期间五次把 main 合并进来（`2d3672a`、`715e230`、`8a30cba`、`458be89`，提交 10 之后的一次到 main `45e1fb6`，带进图片模型第二、三组），见第 1.3 节；并进 main 之前 main 又前进了的话还要再合并一次，然后跑第 3 节的全部门禁。四个新配置键（`CLUSTER_BROWSERS_PER_CORE` 等）在服务器页改，已同步 README.md、README_en.md 与 `.env.example`；集群模式关闭时与 `45e1fb6` 逐字节相同。**还没有在真机上装过节点**：真机验收见第 6 节。
 - CI（`.github/workflows/build.yml`）只在推送 main、打 `v*` 标签、PR 和手动触发时运行，**推送开发分支不会跑 CI**。
 - 用户 12-08 决定：服务器等这一轮工作全部做完后统一更新（更新命令与批 4 之后第一次更新的说明见第 7 节）。
 - 运维脚本 `tools/split-migrate.sh` 只在分支 `claude/split-migrate`（`17fdc70`），不进 main，见第 9 节。
@@ -78,7 +78,7 @@
 | `5707bc6` | 提交 7：容量下发、设置同步、浏览器优先级 |
 | `b143648` | 提交 8：查看节点 |
 | `7686f0f` | 提交 9：服务器页签 |
-| 本文档所在的提交 | 提交 10：两进程的装机端到端测试、protocol.md、development.md、cluster.md、cluster-plan.md 与本文档；另修一处：sshd 开着键盘交互、没有 PAM 时，root 密码不对被报成网络错误 |
+| `78ae9be` | 提交 10：两进程的装机端到端测试、protocol.md、development.md、cluster.md、cluster-plan.md 与本文档；另修一处：sshd 开着键盘交互、没有 PAM 时，root 密码不对被报成网络错误 |
 
 ## 2. 各项任务状态
 
@@ -104,7 +104,7 @@
 | 评估的 T3（Camoufox 少开辅助进程） | 完成，在 main（`46bdb69`，CI 绿）：用户选方案 B，只加 6 项启动首选项（见 `docs/upstream-port.md` 3.7）；上线前后的检查见第 7 节 |
 | 评估的批 5（1a、2 ②③④、4、5、6） | 完成，在 main（`6893ec9`，CI 绿）：本地分词缓存、Set-Cookie 合并修正（含 go 模式写回认证文件时丢掉运行时改存后留下的不带点旧条目）、Schema 本地 `$ref` 内联与七个字段、OpenAI 系统提示数组换行拼接、转录清理 404 按已删除处理。没有新配置键；第 3.4 节的金样测试通过，`internal/app/testdata` 不变。要点、留待以后的事与 L6 见第 5 节第 6 项；规则见 docs/protocol.md，设计见 docs/development.md“本地分词缓存”与 Schema 一段 |
 | 多服务器 C2（模式、节点身份与认领闸门） | 完成（7 个代码提交与文档，规格的提交 7 推迟到 C4），在 main（`85bbd87`）。用户 12-11 对规格的 6 个问题回“按推荐”，见第 5 节第 7 项；设计、锁序与已知限制见 docs/development.md“多服务器模式与认领闸门（C2）”，与计划不同的地方见 `docs/cluster-plan.md` 开头的进度说明 |
-| 多服务器 C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签） | 代码与文档做完，在开发分支（第 1.3 节）；待合并新的 main、跑全部门禁、并进 main、真机验收（第 6 节）。设计、锁序与已知限制见 docs/development.md“多服务器 SSH 通道、装机与节点查看（C3）”，与计划不同的地方见 `docs/cluster-plan.md` 开头的进度说明 |
+| 多服务器 C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签） | 代码与文档做完，在开发分支（第 1.3 节），已合并到 main `45e1fb6`；待跑全部门禁、并进 main、真机验收（第 6 节）。设计、锁序与已知限制见 docs/development.md“多服务器 SSH 通道、装机与节点查看（C3）”，与计划不同的地方见 `docs/cluster-plan.md` 开头的进度说明 |
 | 多服务器 C4、C5 | 没开始。计划见 `docs/cluster-plan.md` §8、§9；要做的事见第 4 节第 6 条 |
 | 多服务器 1b、2、3 | 没开始 |
 
@@ -206,6 +206,7 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
      - 迁移的账户包要带 403 登记：目标节点迁入时按它补种试用档记录（`applyImportedAccount` 已经调用 `seedPlanLimits`）。每个账户的试用档记录不随设置同步。
      - 服务器表格要按 Free、Pro、Ultra 权益显示账户数时要另加字段（试用档的计数可以用 `AdminStatus.trial_plan` 的）。
      - 有账户之后重新测状态查询的开销：每台每 5 秒一次 `AdminStatus`，其中有试用档的 `PlanClassCounts`；主控“本机”一行的采样同样每 5 秒一次。连接池 2000 个通道的压测与 sshd 的文件描述符上限也在这时做。
+     - 转发图片请求（计划 §8 写好之后 main 才加的接口与写法）：`POST /v1/images/edits` 的请求体有 multipart 与 JSON 两种，取模型名与 `/v1/files` 的文件 ID 时两种都要认，用了文件 ID 的按文件的归属转发；Responses 可以不带 `previous_response_id`、只在 `input` 里用 `image_generation_call` 的 `id`（或 `item_reference`）引用之前的图片，图片取自保存那次回复的节点，转到别的节点时不报错、只在请求日志里写一行，模型看不到那张图：这种 `id` 也要查归属，但不照续接返回 400，查不到归属（保存它的回复都已淘汰、节点已删除）或归属节点不可用时照常按负载转发，与单机一样只跳过那张图（设计见 `docs/cluster.md` §8.6，单机上两者的差别由 `TestMissingStateByReference` 固定；几个 `id` 分属不同节点时转给哪一台还没有定，C4 要定）；图片的思考签名（`internal/api/image_signature.go`）按图片内容登记在生成它的节点的内存里，Chat 等带回的图片没有 ID，软亲和要按图片内容查。
      - 要不要给主控自己的浏览器也调优先级；节点连不上 GitHub 时由主控把 Camoufox 传过去；请求转发、快速失败与 `X-Cluster-Retryable` 的新取值（计划 §8）。
      - 节点上分发器的日志不打码：`run/ctl-<命令>.log`（0600）是 `start.sh` 的原始输出，只有回给主控的那一份把 `admin_token=` 打码。C3 的节点是惰性的，新起的进程等到“等待主控分配”就返回、不印登录地址（进程已经在运行时再执行 `start` 会印）；C4 的节点进入 RUNNING 之后每次 `start`、`restart` 都会印，完整的管理令牌就多了 `.admin-token` 之外的一处。节点开始跑生成服务之前，让分发器把文件也打码（经同一条 `sed`），或者让 `start.sh` 在节点上不印令牌。
      - 主控核对节点身份现在只看节点 ID，不是秘密：账户 Cookie 要经这条通道走之前，改成随机挑战加节点令牌的 HMAC（见 docs/development.md“多服务器：主控核对节点的身份（C3）”）。
@@ -258,7 +259,7 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
    - 用户 12-11 对规格的 6 个问题都回“按推荐”：Q1 节点的迁出、取包、迁入接口（提交 7）推迟到 C4，与主控的迁移调用方一起写；Q2 运行中重新认领时不再分配给本机的账户只报告（`unowned`）、照常运行，节点重启之后的认领才移进 stale；Q3 不改前端，`CLUSTER_MODE` 没有管理页控件，取值无效时出现在已有的无效配置提示里；Q4 除提交 7 外全做；Q5 主控与单机一样记下启动实例（改了第 4 节第 6 条原来的说法）；Q6 `CLUSTER_MODE` 取值无效时只在 `state.json` 读得出来、没有关闭过主控模式时按主控。
    - 现在能用的：`CLUSTER_MODE=controller` 时本机照常按单机服务，同时把账户与端口段登记进 `runtime/cluster/` 的归属表（为加入节点做准备），单机与主控之间保存设置即热切换，`PUT /api/cluster/settings {"mode":"off"}` 可以关闭；节点（只由主控装机写入，C3 才有装机）以空账户目录惰性启动，经节点内部接口的 `claim` 认领之后换上真实账户目录。节点只在测试里出现，请求不转发。
    - 与规格、计划不同的地方（以代码为准）见 `docs/cluster-plan.md` 开头的 C2 进度说明；设计、锁序（`clusterSwitchMu → envSaveMu → mu`、`node.mu → startMu → mu`）与 15 条已知限制见 docs/development.md“多服务器模式与认领闸门（C2）”；接口见 docs/protocol.md，日志见 docs/logging.md“多服务器”。
-8. ~~多服务器 C3~~：代码与文档已完成（第 1.3 节）。用户 12-12 对规格的问题的答复：老服务器当主控（前提是合并已经跑完、不再回滚，验收之前要确认）；允许“显示直连管理地址”在页面上显示一次节点的完整管理令牌；全量做。两台机器的环境（系统版本、能不能下载 Camoufox）没有另外问，由验收指南的第 2 步检查。剩下的：合并新的 main → 全部门禁 → 快进进 main → **用户按验收指南在一台 Ubuntu 22.04 新服务器上实测**（第 6 节）→ 按结果修。
+8. ~~多服务器 C3~~：代码与文档已完成（第 1.3 节）。用户 12-12 对规格的问题的答复：老服务器当主控（前提是合并已经跑完、不再回滚，验收之前要确认）；允许“显示直连管理地址”在页面上显示一次节点的完整管理令牌；全量做。两台机器的环境（系统版本、能不能下载 Camoufox）没有另外问，由验收指南的第 2 步检查。剩下的：全部门禁 → 快进进 main（main 在 `45e1fb6` 之后又前进了的话先再合并一次）→ **用户按验收指南在一台 Ubuntu 22.04 新服务器上实测**（第 6 节）→ 按结果修。
 9. **下一步：C4**（C3 验收之后）：请求转发、快速失败、分配与计划内迁移（计划 §8，含 C2 推迟的迁出、取包、迁入接口，读过载刹车与额度试探的状态，连同第 4 节第 6 条的 C4 各条）；**C5**：运维闭环（§9）。再之后是多服务器 1b（合并账本与诊断）、2（自动故障迁移与滚动更新）、3（体验与自动化）。
 
 12-09 告诉用户的顺序就是 2～7（第 8 项是第 7 项的后续；用户 12-10 定了批 5 排在多服务器 C2 之前）。C2 并进 main 之后接 C3。

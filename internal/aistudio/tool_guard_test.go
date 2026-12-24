@@ -752,6 +752,41 @@ func TestToolGuardInteractionChannelGenerate(t *testing.T) {
 	guardSingleSend(t, upstream, notes)
 }
 
+// TestRelaySafeText 写进对外错误说明的一段话：含中转禁用词的句子换成 [...]，相邻的只留一个，其余照原样；网址与小数里的句点不算句末；余下的连起来仍含
+// 禁用词、或没有剩下别的句子时返回空串；过长的截断
+func TestRelaySafeText(t *testing.T) {
+	for _, test := range []struct{ text, want string }{
+		{"", ""},
+		{" \n ", ""},
+		{"I can't draw that.", "I can't draw that."},
+		{"  我不能画真人。\n\n请换一个角色！  ", "我不能画真人。 请换一个角色！"},
+		{"我不能画真人。请换一个角色。", "我不能画真人。请换一个角色。"},
+		{"First. This is restricted. Not allowed! Last.", "First. [...] Last."},
+		{"This is restricted. Last?", "[...] Last?"},
+		{"好的。账户欠费。再见。", "好的。[...]再见。"},
+		{"First\nYour CREDIT  BALANCE is too low\nLast", "First [...] Last"},
+		{"See https://example.com/a.b?c=1.5 and api_key", ""},
+		{"See https://example.com/a.b?c=1.5 now. Permission denied", "See https://example.com/a.b?c=1.5 now. [...]"},
+		{"Version 3.5 is not\nallowed", ""},
+		{"Permission denied.", ""},
+		{"Forbidden. Unauthorized.", ""},
+		{"一二三四五六七八九十", "一二三四五六七八九十"},
+		{"一二三四五六七八九十。", "一二三四五六七八九十…"},
+	} {
+		limit := 200
+		if strings.HasPrefix(test.text, "一二三") {
+			limit = 10
+		}
+		got := RelaySafeText(test.text, limit)
+		if got != test.want {
+			t.Fatalf("%q = %q，期望 %q", test.text, got, test.want)
+		}
+		if relayDisabling(got) {
+			t.Fatalf("%q 含中转禁用词", got)
+		}
+	}
+}
+
 // TestToolContractPublicMessages 对外说明写明违约种类，不含会让中转自动禁用渠道的字样
 func TestToolContractPublicMessages(t *testing.T) {
 	for _, err := range []*ToolContractError{

@@ -22,7 +22,7 @@ func TestResponsesAgentMessage(t *testing.T) {
 			{"type":"encrypted_content","encrypted_content":"model wrote this"}
 		]},
 		{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"}
-	]`))
+	]`), nil)
 	if err != nil || len(instructions) != 0 {
 		t.Fatalf("contents=%+v instructions=%v err=%v", contents, instructions, err)
 	}
@@ -46,7 +46,7 @@ func TestResponsesAgentMessage(t *testing.T) {
 			{"type":"encrypted_content","encrypted_content":""}
 		]},
 		{"type":"agent_message","content":[{"type":"input_text","text":""}]}
-	]`))
+	]`), nil)
 	if err != nil || len(contents) != 3 {
 		t.Fatalf("contents=%+v err=%v", contents, err)
 	}
@@ -62,7 +62,7 @@ func TestResponsesAgentMessage(t *testing.T) {
 		`[{"type":"agent_message","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]`,
 		`[{"type":"agent_message","content":"plain string"}]`,
 	} {
-		if _, _, err := responsesContents(json.RawMessage(input)); err == nil || !strings.HasPrefix(err.Error(), "agent_message: ") {
+		if _, _, err := responsesContents(json.RawMessage(input), nil); err == nil || !strings.HasPrefix(err.Error(), "agent_message: ") {
 			t.Fatalf("%s：err=%v，期望 agent_message 的英文错误", input, err)
 		}
 	}

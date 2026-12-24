@@ -479,6 +479,7 @@ type buildResponse struct {
 		TotalTokenCount         int64  `json:"totalTokenCount"`
 		ThoughtsTokenCount      int64  `json:"thoughtsTokenCount"`
 		ToolUsePromptTokenCount int64  `json:"toolUsePromptTokenCount"`
+		buildUsageDetails
 	} `json:"usageMetadata"`
 	// ModelVersion 为上游报告的实际服务模型
 	ModelVersion string `json:"modelVersion"`
@@ -504,9 +505,18 @@ type buildResponsePart struct {
 	} `json:"functionCall"`
 }
 
+// buildUsageDetails 为 usageMetadata 里按模态的明细：留原文，只对 NB3 范围解码（见 decodeBuildUsageDetails），写得不对时不影响整块的解码
+type buildUsageDetails struct {
+	PromptTokensDetails        json.RawMessage `json:"promptTokensDetails"`
+	CandidatesTokensDetails    json.RawMessage `json:"candidatesTokensDetails"`
+	ToolUsePromptTokensDetails json.RawMessage `json:"toolUsePromptTokensDetails"`
+}
+
 type buildGrounding struct {
 	WebSearchQueries []string `json:"webSearchQueries"`
-	SearchEntryPoint *struct {
+	// ImageSearchQueries 为图片搜索词：留原文，只对 NB3 范围解码
+	ImageSearchQueries json.RawMessage `json:"imageSearchQueries"`
+	SearchEntryPoint   *struct {
 		RenderedContent string `json:"renderedContent"`
 		SDKBlob         string `json:"sdkBlob"`
 	} `json:"searchEntryPoint"`
@@ -531,6 +541,9 @@ var buildChunkSources = map[string]string{"web": "web", "image": "image", "retri
 type BuildStreamDecoder struct {
 	usage    *Usage
 	finished bool
+	// imageV3 为所选账户的目录行属于 NB3 范围：另外解码图片搜索词、图片来源的图片地址与按模态的用量明细。其他模型上游就算给了也不解码，
+	// 响应与原先相同
+	imageV3 bool
 	// modelVersion 为上游报告的实际服务模型
 	modelVersion string
 	// tolerance 为本请求的解码容错记录（见 decode_tolerance.go）；没有设置时第一次容错时新建
@@ -618,6 +631,9 @@ func (d *BuildStreamDecoder) decodeChunk(raw []byte) ([]Event, error) {
 		} else {
 			usage.OutputTokens = max(0, usage.TotalTokens-usage.InputTokens-usage.ReasoningTokens-usage.ToolTokens)
 		}
+		if d.imageV3 {
+			usage.Details = decodeBuildUsageDetails(metadata.buildUsageDetails, d.tol())
+		}
 		d.usage = &usage
 	}
 	if len(response.Candidates) == 0 {
@@ -680,7 +696,7 @@ func (d *BuildStreamDecoder) decodeChunk(raw []byte) ([]Event, error) {
 		}
 	}
 	if grounding := candidate.GroundingMetadata; grounding != nil {
-		events = append(events, Event{Kind: EventGrounding, Grounding: decodeBuildGrounding(*grounding, d.tol())})
+		events = append(events, Event{Kind: EventGrounding, Grounding: decodeBuildGrounding(*grounding, d.imageV3, d.tol())})
 	}
 	if hasFinish && !d.finished {
 		if d.usage != nil {
@@ -877,10 +893,13 @@ func decodeBuildPart(part buildResponsePart, index int, raw []byte, tolerance *d
 
 // decodeBuildGrounding 转换 Gemini API 的 groundingMetadata。每个 chunk 都留一个位置，support 的 chunk 索引照常对齐：取 web、image、
 // retrievedContext、maps 里第一个能读的来源（同时设置多个时取第一个），一个都没有或读不出时换成 unknown 占位项（原先跳过，后面 chunk 的
-// 索引整体错位）
-func decodeBuildGrounding(value buildGrounding, tolerance *decodeTolerance) *GroundingMetadata {
+// 索引整体错位）。imageV3 为 NB3 范围：另取图片搜索词（imageSearchQueries）与图片来源的图片地址（image 的 imageUri）
+func decodeBuildGrounding(value buildGrounding, imageV3 bool, tolerance *decodeTolerance) *GroundingMetadata {
 	metadata := &GroundingMetadata{
 		WebSearchQueries: value.WebSearchQueries, MapsWidgetContextToken: value.GoogleMapsWidgetContextToken,
+	}
+	if imageV3 {
+		metadata.ImageSearchQueries = decodeBuildImageQueries(value.ImageSearchQueries, tolerance)
 	}
 	if value.SearchEntryPoint != nil {
 		metadata.SearchEntryPoint = &SearchEntryPoint{RenderedContent: value.SearchEntryPoint.RenderedContent, SDKBlob: value.SearchEntryPoint.SDKBlob}
@@ -900,6 +919,8 @@ func decodeBuildGrounding(value buildGrounding, tolerance *decodeTolerance) *Gro
 				Text      string `json:"text"`
 				PlaceID   string `json:"placeId"`
 				Domain    string `json:"domain"`
+				// ImageURI 留原文：不是字符串时只忽略这一项，不让整个来源读不出
+				ImageURI json.RawMessage `json:"imageUri"`
 			}
 			if json.Unmarshal(raw, &fields) != nil {
 				continue
@@ -914,6 +935,10 @@ func decodeBuildGrounding(value buildGrounding, tolerance *decodeTolerance) *Gro
 			if key == "image" {
 				// Gemini API 的 GroundingChunk.Image：sourceUri 为图片所在网页，与 Playground 的图片来源一致
 				decoded.URI, decoded.Domain = fields.SourceURI, fields.Domain
+				if imageV3 && !isJSONNull(fields.ImageURI) && json.Unmarshal(fields.ImageURI, &decoded.ImageURI) != nil {
+					tolerance.note(buildProxyStreamedMethod, fmt.Sprintf("$chunk.groundingMetadata.groundingChunks[%d].image.imageUri", index),
+						"图片来源的图片地址不是字符串，已忽略", toleranceText("类型=%s", jsonKind(fields.ImageURI)))
+				}
 			}
 		}
 		path := fmt.Sprintf("$chunk.groundingMetadata.groundingChunks[%d]", index)
@@ -936,6 +961,77 @@ func decodeBuildGrounding(value buildGrounding, tolerance *decodeTolerance) *Gro
 		})
 	}
 	return metadata
+}
+
+// decodeBuildImageQueries 解码图片搜索词：不是数组时忽略，某一个不是字符串时只忽略这一个。搜索词由提示词得来，容错日志只写类型、不写原文
+func decodeBuildImageQueries(raw json.RawMessage, tolerance *decodeTolerance) []string {
+	const path = "$chunk.groundingMetadata.imageSearchQueries"
+	if isJSONNull(raw) {
+		return nil
+	}
+	var values []json.RawMessage
+	if json.Unmarshal(raw, &values) != nil {
+		tolerance.note(buildProxyStreamedMethod, path, "图片搜索词列表不是数组，已忽略", toleranceText("类型=%s", jsonKind(raw)))
+		return nil
+	}
+	var queries []string
+	for index, value := range values {
+		var query string
+		if isJSONNull(value) || json.Unmarshal(value, &query) != nil {
+			tolerance.note(buildProxyStreamedMethod, fmt.Sprintf("%s[%d]", path, index), "图片搜索词不是字符串，已忽略", toleranceText("类型=%s", jsonKind(value)))
+			continue
+		}
+		queries = append(queries, query)
+	}
+	return queries
+}
+
+// decodeBuildUsageDetails 解码 usageMetadata 里输入、输出与工具用量的按模态明细，上游都没给（或都读不出）时为 nil
+func decodeBuildUsageDetails(value buildUsageDetails, tolerance *decodeTolerance) *UsageDetails {
+	details := UsageDetails{
+		Input:  decodeBuildModalityTokens(value.PromptTokensDetails, "promptTokensDetails", tolerance),
+		Output: decodeBuildModalityTokens(value.CandidatesTokensDetails, "candidatesTokensDetails", tolerance),
+		Tool:   decodeBuildModalityTokens(value.ToolUsePromptTokensDetails, "toolUsePromptTokensDetails", tolerance),
+	}
+	if len(details.Input)+len(details.Output)+len(details.Tool) == 0 {
+		return nil
+	}
+	return &details
+}
+
+// decodeBuildModalityTokens 解码一组 [{modality, tokenCount}]。proto3 的 JSON 省略零值：没有 tokenCount 为 0，没有 modality 为
+// MODALITY_UNSPECIFIED；不是数组时忽略这一组，某一项读不出时只忽略这一项
+func decodeBuildModalityTokens(raw json.RawMessage, field string, tolerance *decodeTolerance) []ModalityTokens {
+	path := "$chunk.usageMetadata." + field
+	if isJSONNull(raw) {
+		return nil
+	}
+	var values []json.RawMessage
+	if json.Unmarshal(raw, &values) != nil {
+		tolerance.note(buildProxyStreamedMethod, path, "按模态的用量明细不是数组，已忽略", raw)
+		return nil
+	}
+	var tokens []ModalityTokens
+	for index, value := range values {
+		var fields struct {
+			Modality   string          `json:"modality"`
+			TokenCount json.RawMessage `json:"tokenCount"`
+		}
+		ok := !isJSONNull(value) && json.Unmarshal(value, &fields) == nil
+		var count int64
+		if ok && !isJSONNull(fields.TokenCount) {
+			count, ok = lenientInt64(fields.TokenCount)
+		}
+		if !ok {
+			tolerance.note(buildProxyStreamedMethod, fmt.Sprintf("%s[%d]", path, index), "按模态的用量明细有一项读不出，已忽略", value)
+			continue
+		}
+		if fields.Modality == "" {
+			fields.Modality = "MODALITY_UNSPECIFIED"
+		}
+		tokens = append(tokens, ModalityTokens{Modality: fields.Modality, Tokens: count})
+	}
+	return tokens
 }
 
 // DecodeBuildStream 解码 ProxyStreamedCall 响应：field 1 为 [["<JSON>"]...]，其后可带 google.rpc 状态
@@ -1178,7 +1274,7 @@ func (c *Client) sendBuild(
 			return c.decodeRounds(longCtx, plan, request, wire, source, first, restoreFunctionNames(functions, emit), rounds, sendStarted)
 		}, nil
 	}
-	decoder := &BuildStreamDecoder{tolerance: decodeToleranceFrom(ctx)}
+	decoder := &BuildStreamDecoder{tolerance: decodeToleranceFrom(ctx), imageV3: entry.defaults.ImageV3}
 	return response, func(source io.Reader, emit func(Event) error) error {
 		// content 为这次发送交出过可见正文、函数调用或媒体（完成 chunk stop 之后流尾报错时据此判断回答是否已经交出，见 settleBuildStreamBreak）
 		content := false

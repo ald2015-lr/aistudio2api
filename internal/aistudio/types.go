@@ -89,6 +89,8 @@ type GroundingChunk struct {
 	PlaceID string `json:"place_id,omitempty"`
 	// Domain 为图片来源所在网站的域名
 	Domain string `json:"domain,omitempty"`
+	// ImageURI 为图片来源里图片自己的地址（URI 是它所在的网页）：只在 Build 通道、NB3 范围有（见 decodeBuildGrounding）
+	ImageURI string `json:"image_uri,omitempty"`
 }
 
 // GroundingSegment 表示正文中由来源支撑的片段
@@ -114,6 +116,8 @@ type GroundingMetadata struct {
 	DynamicRetrievalScore  *float64           `json:"dynamic_retrieval_score,omitempty"`
 	WebSearchQueries       []string           `json:"web_search_queries,omitempty"`
 	MapsWidgetContextToken string             `json:"maps_widget_context_token,omitempty"`
+	// ImageSearchQueries 为图片搜索词：只在 Build 通道、NB3 范围有（见 decodeBuildGrounding）；Playground 的槽位没有抓帧确认，不解码
+	ImageSearchQueries []string `json:"image_search_queries,omitempty"`
 }
 
 // Part 表示规范消息中的一个内容块
@@ -137,9 +141,10 @@ type Part struct {
 	// 恢复媒体、号池又没有可用的 Drive 授权账号时，换回链接文本发送（与恢复之前相同），不让请求失败
 	RestoredLink bool   `json:"-"`
 	RestoredText string `json:"-"`
-	// ImageReferenceType 为 Gemini 原生请求里图片的参考图角色（imageMetadata.referenceType，见 api 层 applyImageReferences）：base_image、mask，
-	// 不是字符串或不认识的值为 invalid，没写与 REFERENCE_TYPE_UNSPECIFIED 为空；ImageReferencePath 为这张图片在客户端请求里的位置
-	// contents[I].parts[J]（报错用，只在 ImageReferenceType 非空时写）。只在协议层使用，交给生成服务之前清空；不参与编码与序列化
+	// ImageReferenceType 为 Gemini 原生请求里图片的参考图角色（imageMetadata.referenceType，见 api 层 applyImageReferences；Interactions 为
+	// annotations 的 image_metadata）：base_image、mask，不是字符串或不认识的值为 invalid，没写与 REFERENCE_TYPE_UNSPECIFIED 为空；
+	// ImageReferencePath 为这张图片在客户端请求里的位置 contents[I].parts[J]（Interactions 为 input[I].content[J]；报错用，只在 ImageReferenceType
+	// 非空时写）。只在协议层使用，交给生成服务之前清空；不参与编码与序列化
 	ImageReferenceType string `json:"-"`
 	ImageReferencePath string `json:"-"`
 }
@@ -224,18 +229,26 @@ const (
 
 // ImageConfig 表示图片生成参数。Background、Task 为 NB3 范围（见 ImageV3Model）的背景与任务，取值已规范化（auto、transparent、opaque；
 // upscale、svg_layering）：协议层只在合并目录判为 NB3 范围时写入，编码层再按所选账户的目录决定是否发送（见 prepareImageConfigForAccount）；
-// 任务真的发送时整组工具不发（见 image_tools.go 的 prepareImageTools）。omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
+// 任务真的发送时整组工具不发（见 image_tools.go 的 prepareImageTools），对话、系统指令与图片设置里这种任务不收的内容也去掉（见 image_task.go）。
+// omitempty 让不带这两项的请求序列化（排查记录、请求日志参数）与原先相同
 type ImageConfig struct {
 	AspectRatio string `json:"aspect_ratio,omitempty"`
 	ImageSize   string `json:"image_size,omitempty"`
 	Background  string `json:"background,omitempty"`
 	Task        string `json:"task,omitempty"`
-	// FromChat 表示由 OpenAI Chat 顶层 image_config 写入：发送前按所选账户清掉不发送的项后都空了时整个去掉（与 Chat 没写 image_config 时
+	// FromChat 表示由 OpenAI Chat 的图片设置（image_config 或它的别名）写入：发送前按所选账户清掉不发送的项后都空了时整个去掉（与 Chat 没写 image_config 时
 	// 相同）；Gemini 写的空 imageConfig 照旧保留非 nil。不进序列化，请求日志参数与排查记录与原先相同
 	FromChat bool `json:"-"`
-	// ChatSizeAuto 表示 Chat 的 image_config.image_size 为 auto（协议层只对合并目录判为 NB3 范围的模型这样收下）：所选账户的目录行不在
-	// NB3 范围时不发送（按没写处理，见 prepareImageConfigForAccount）；Gemini 写的 imageSize auto 照旧原样交给编码层。不进序列化
+	// ChatSizeAuto 表示 Chat 的 image_config.image_size 为 auto，或 /v1/images/edits 没写尺寸、输入图片都在 1K 以内（协议层只对合并目录判为
+	// NB3 范围的模型这样写）：所选账户的目录行不在 NB3 范围时不发送（按没写处理，见 prepareImageConfigForAccount）；Gemini 写的 imageSize auto
+	// 照旧原样交给编码层。不进序列化
 	ChatSizeAuto bool `json:"-"`
+	// UpscaleSmallInput 为放大到 8K 时太小的输入图片的宽高（如 1024x1024，几张以“、”连接），没有时为空：由协议层量出（发送前图片可能已经上传成
+	// 文件，那时读不到内容），任务真的发送时写一行说明，不改尺寸（见 prepareImageTask）。不进序列化
+	UpscaleSmallInput string `json:"-"`
+	// UnsignedHistory 为要求了分层 SVG、模型历史里又有还原不到签名的图片时先不写的说明，其他情形为空：这种任务真的发送时不发历史，说明不成立；
+	// 任务没有发送（Build 通道、账户的目录行不在 NB3 范围）时历史照发，由 prepareImageConfigForAccount 写。不进序列化
+	UnsignedHistory string `json:"-"`
 }
 
 // VideoConfig 表示 Omni 视频输出设置，对应官网 Run settings 的 Aspect ratio、Video duration、Resolution、Frame rate 与 Video task；
@@ -486,7 +499,8 @@ type Model struct {
 	// 写盘缓存保存 ListModels 原文、恢复时重新解析，这一项照样得到。多个账户的目录合并时取或（见 mergeModelInto）
 	ExtraHighThinking bool `json:"-"`
 	// ImageEightK 表示 Playground 目录的分辨率列表（field 77）含码 5（8K），且这一行属于 NB3 范围（见 ImageV3Model；不在范围的行总为假）：
-	// 只记下，暂不对外列出。ImageDefaultSize 为目录 field 91 换算后的默认分辨率（1K、2K、4K、512、8K），只在这一行属于 NB3 范围时有值。
+	// 不对外列出，OpenAI Images 按它决定 size、quality 能不能选到 8K（见 api 的 openAIImageV3Config）。ImageDefaultSize 为目录 field 91
+	// 换算后的默认分辨率（1K、2K、4K、512、8K），只在这一行属于 NB3 范围时有值。
 	// 两项都不写进 JSON，理由与 ExtraHighThinking 相同：账户目录指纹按目录的 JSON 计算，写进去会让升级后全部账户的指纹变化、目录按过期
 	// 重新同步；写盘缓存保存 ListModels 原文、恢复时重新解析，这两项照样得到。多个账户的目录合并时 8K 取或、默认分辨率取较大的一档
 	// （见 mergeModelInto）
@@ -509,6 +523,20 @@ type Usage struct {
 	ToolTokens          int64 `json:"tool_tokens,omitempty"`
 	TotalTokens         int64 `json:"total_tokens"`
 	OutputTokensMissing bool  `json:"-"`
+	// Details 为上游给的按模态明细（只在 Build 通道、NB3 范围有，见 decodeBuildUsageDetails），没有时为 nil。只供 Gemini 原生响应的
+	// usageMetadata 输出，不写进请求日志与用量账本
+	Details *UsageDetails `json:"-"`
+}
+
+// UsageDetails 为输入、输出与工具三项用量各自的按模态明细，上游没给的一项为空
+type UsageDetails struct {
+	Input, Output, Tool []ModalityTokens
+}
+
+// ModalityTokens 为一种模态的 token 数，Modality 为上游的枚举名（TEXT、IMAGE 等）原样
+type ModalityTokens struct {
+	Modality string
+	Tokens   int64
 }
 
 // Citation 表示模型返回的来源
@@ -631,6 +659,9 @@ type Event struct {
 	// AutoSearch 只出现在来源事件（EventGrounding）上：这次发送的 google_search 是本服务自动加的（AUTO_BUILTIN_TOOLS，不是客户端声明、也不是 -online，
 	// docs/auto-tools.md 7.1）。Anthropic 入口据此不输出搜索块、不报搜索次数，来源以 Sources: 列表追加在正文末尾；其他入口不看它
 	AutoSearch bool `json:"-"`
+	// ImageSources 只出现在来源事件（EventGrounding）上：所选账户的目录行属于 NB3 范围。官方把展示图片来源列为图片搜索的使用条件（必须给出图片
+	// 所在网页的链接），协议层据此保证每个图片来源都交给客户端（见 api 的 addImageSources）；其他模型的来源照旧
+	ImageSources bool `json:"-"`
 }
 
 // Service 定义公开协议适配器依赖的最小能力

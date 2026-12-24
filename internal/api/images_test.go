@@ -20,6 +20,7 @@ func TestOpenAIImageConfigSizes(t *testing.T) {
 		"image_output_resolutions": {"512", "1K", "2K", "4K"},
 	}
 	narrow := map[string][]string{"image_aspect_ratios": {"1:1", "16:9", "9:16"}}
+	large := map[string][]string{"image_output_resolutions": {"2K", "4K"}}
 	for _, test := range []struct {
 		name, size, quality string
 		options             map[string][]string
@@ -31,6 +32,7 @@ func TestOpenAIImageConfigSizes(t *testing.T) {
 		{name: "原先的 1024x1024", size: "1024x1024", options: catalog, ratio: "1:1"},
 		{name: "原先的 1536x1024 不受目录影响", size: "1536x1024", options: narrow, ratio: "3:2"},
 		{name: "原先的 1024x1536", size: "1024X1536", ratio: "2:3"},
+		{name: "原先的 1024x1024 不按目录选分辨率", size: "1024x1024", options: large, ratio: "1:1"},
 		{name: "DALL·E 竖图没有目录", size: "1024x1792", ratio: "9:16",
 			notes: []string{"图片 size 1024x1792 按最接近的宽高比 9:16 发送（不缩放、不裁切）"}},
 		{name: "DALL·E 横图 1K 不写", size: "1792x1024", options: catalog, ratio: "16:9",

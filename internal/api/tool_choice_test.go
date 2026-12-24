@@ -58,7 +58,7 @@ func TestResponsesNamespaceAndOptions(t *testing.T) {
 		"tools":[{"type":"namespace","name":"docs","tools":[{"type":"function","name":"search","strict":true}]},
 			{"type":"namespace","name":"code","tools":[{"type":"function","name":"search"}]},
 			{"type":"web_search","search_context_size":"high","filters":{"allowed_domains":["go.dev"]}}]}`, &request)
-	generate, _, err := request.toGenerateRequest("id")
+	generate, _, err := request.toGenerateRequest("id", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +77,7 @@ func TestResponsesNamespaceAndOptions(t *testing.T) {
 	}
 	var unnamed responsesRequest
 	decodeInto(t, `{"model":"m","input":"hi","tools":[{"type":"namespace","name":"docs","tools":[{"type":"function","name":""}]}]}`, &unnamed)
-	if _, _, err := unnamed.toGenerateRequest("id"); err == nil {
+	if _, _, err := unnamed.toGenerateRequest("id", nil); err == nil {
 		t.Fatal("命名空间内缺少函数名应返回错误")
 	}
 	item := responseFunctionCall(aistudio.FunctionCall{ID: "c2", Name: "docs.search", Arguments: json.RawMessage(`{}`)}, request.Tools)
@@ -103,7 +103,7 @@ func TestResponsesDefaultNamespace(t *testing.T) {
 			{"type":"namespace","name":"functions","tools":[{"type":"function","name":"apply_patch"}]},
 			{"type":"namespace","name":"mcp__docs","tools":[{"type":"function","name":"search"}]}],
 		"tool_choice":{"type":"function","name":"apply_patch","namespace":"functions"}}`, &request)
-	generate, _, err := request.toGenerateRequest("id")
+	generate, _, err := request.toGenerateRequest("id", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -15,6 +16,19 @@ func responsesUsesWebSearch(tools []responsesTool) bool {
 		}
 	}
 	return false
+}
+
+// responsesSearchQueries 返回一份来源里要写成 web_search_call 的搜索词：客户端声明了 web_search 时为网页搜索词，声明了 image_search 时另有图片
+// 搜索词（只在 Build 通道、NB3 范围有）；没有声明的不写
+func responsesSearchQueries(tools []responsesTool, metadata aistudio.GroundingMetadata) []string {
+	var queries []string
+	if responsesUsesWebSearch(tools) {
+		queries = slices.Clone(metadata.WebSearchQueries)
+	}
+	if slices.ContainsFunc(tools, func(tool responsesTool) bool { return tool.Type == "image_search" }) {
+		queries = append(queries, metadata.ImageSearchQueries...)
+	}
+	return queries
 }
 
 func validateResponsesCodeContainer(raw json.RawMessage) error {
@@ -41,7 +55,7 @@ func validateResponsesCodeContainer(raw json.RawMessage) error {
 	return nil
 }
 
-func responseWebSearchItems(responseID string, events []aistudio.Event) []any {
+func responseWebSearchItems(responseID string, tools []responsesTool, events []aistudio.Event) []any {
 	items := make([]any, 0)
 	seen := make(map[string]struct{})
 	index := 0
@@ -49,7 +63,7 @@ func responseWebSearchItems(responseID string, events []aistudio.Event) []any {
 		if event.Kind != aistudio.EventGrounding || event.Grounding == nil {
 			continue
 		}
-		for _, query := range event.Grounding.WebSearchQueries {
+		for _, query := range responsesSearchQueries(tools, *event.Grounding) {
 			if _, exists := seen[query]; exists {
 				continue
 			}
@@ -89,14 +103,11 @@ func responseWebSearchSources(metadata aistudio.GroundingMetadata) []map[string]
 }
 
 func (writer *responsesStreamWriter) emitGrounding(metadata aistudio.GroundingMetadata) (bool, error) {
-	if !responsesUsesWebSearch(writer.request.Tools) {
-		return false, nil
-	}
 	if writer.searchQueries == nil {
 		writer.searchQueries = make(map[string]struct{})
 	}
 	emitted := false
-	for _, query := range metadata.WebSearchQueries {
+	for _, query := range responsesSearchQueries(writer.request.Tools, metadata) {
 		if _, exists := writer.searchQueries[query]; exists {
 			continue
 		}

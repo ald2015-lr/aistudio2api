@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"mime"
@@ -23,9 +25,13 @@ type openAIImageRequest struct {
 	Size           string `json:"size"`
 	Quality        string `json:"quality"`
 	ResponseFormat string `json:"response_format"`
-	// OutputFormat 为 gpt-image 的输出格式（png、jpeg、webp）：本服务不转码，按模型输出的原样返回，客户端写了这个字段时响应的
-	// output_format 写实际格式。output_compression、background、moderation、style、user 等其他 gpt-image 字段接受并忽略
+	// OutputFormat 为 gpt-image 的输出格式（png、jpeg、webp、gif、svg），客户端写了这个字段时响应的 output_format 写实际格式。
+	// 只对 NB3 范围生效（png、jpeg 本机转换，svg 按分层 SVG 任务发送，见 openai_images.go），其他模型不转码，按模型输出的原样返回
 	OutputFormat string `json:"output_format"`
+	// Background、OutputCompression 只对 NB3 范围生效：按原文收下，其他模型照旧忽略，写了类型不对的值也不报错。
+	// moderation、style、user 等其他 gpt-image 字段接受并忽略
+	Background        json.RawMessage `json:"background"`
+	OutputCompression json.RawMessage `json:"output_compression"`
 }
 
 type openAISpeechRequest struct {
@@ -37,97 +43,98 @@ type openAISpeechRequest struct {
 	Instructions   string  `json:"instructions"`
 }
 
+// handleOpenAIImages 处理 POST /v1/images/generations；图片编辑（/v1/images/edits）见 openai_image_edits.go，两处共用校验、图片设置的映射与响应
 func (s *server) handleOpenAIImages(w http.ResponseWriter, r *http.Request) {
 	var request openAIImageRequest
 	if err := decodeJSON(r, &request); err != nil {
 		writeOpenAIInvalid(w, err)
 		return
 	}
-	if request.Model == "" || strings.TrimSpace(request.Prompt) == "" {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "model and prompt are required")
+	if message := s.openAIImagesInvalid(r.Context(), request); message != "" {
+		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", message)
 		return
 	}
-	if request.N == 0 {
-		request.N = 1
-	}
-	if request.N != 1 {
-		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "AI Studio image models generate one image per request")
-		return
-	}
-	imageConfig, notes, err := openAIImageConfig(request.Size, request.Quality, s.imageModelOptions(r.Context(), request.Model))
+	generateRequest := request.generateRequest([]aistudio.Part{{Text: request.Prompt}})
+	convert, err := s.applyOpenAIImageOptions(r.Context(), &generateRequest, request.imageFields())
 	if err != nil {
 		writeOpenAIInvalid(w, err)
 		return
 	}
-	if format := strings.ToLower(strings.TrimSpace(request.OutputFormat)); format != "" && format != "png" {
-		notes = append(notes, fmt.Sprintf("图片 output_format=%s：本服务不转码，按模型输出的格式原样返回（响应的 output_format 为实际格式）", format))
+	s.respondOpenAIImages(w, r, request, generateRequest, convert)
+}
+
+// openAIImagesInvalid 检查 model、prompt 与 n，返回英文错误说明，没有错误时为空串。目录里列出、却不是图片模型的，n 仍只能是 1，错误文字与原先相同
+func (s *server) openAIImagesInvalid(ctx context.Context, request openAIImageRequest) string {
+	switch {
+	case request.Model == "" || strings.TrimSpace(request.Prompt) == "":
+		return "model and prompt are required"
+	case request.N == 0 || request.N == 1:
+		return ""
+	case !s.openAIImagesModel(ctx, request.Model):
+		return "AI Studio image models generate one image per request"
+	case request.N < 0 || request.N > openAIImageMaxCount:
+		return fmt.Sprintf("n must be between 1 and %d", openAIImageMaxCount)
 	}
-	events, err := s.service.Generate(r.Context(), aistudio.GenerateRequest{
-		ID:    newID("image"),
-		Model: request.Model,
-		Contents: []aistudio.Content{{
-			Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: request.Prompt}},
-		}},
+	return ""
+}
+
+// imageFields 返回请求里的图片设置
+func (request openAIImageRequest) imageFields() openAIImageFields {
+	return openAIImageFields{
+		size: request.Size, quality: request.Quality, background: request.Background,
+		outputFormat: request.OutputFormat, outputCompression: request.OutputCompression,
+	}
+}
+
+// generateRequest 返回以 parts 为唯一一条用户消息、只要图片的生成请求（还没写图片设置）
+func (request openAIImageRequest) generateRequest(parts []aistudio.Part) aistudio.GenerateRequest {
+	return aistudio.GenerateRequest{
+		ID:       newID("image"),
+		Model:    request.Model,
+		Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: parts}},
 		Config: aistudio.GenerationConfig{
 			ResponseModalities: []aistudio.ResponseModality{aistudio.ResponseModalityImage},
-			ImageConfig:        imageConfig,
 		},
-		Notes: notes,
-	})
+	}
+}
+
+// respondOpenAIImages 发送整理好的生成请求（n 大于 1 时依次发几次再合并，见 openai_image_result.go），把结果写成 OpenAI Images 的响应；convert 为要在
+// 本机转换的输出格式（没有时为 nil）
+func (s *server) respondOpenAIImages(
+	w http.ResponseWriter, r *http.Request, request openAIImageRequest, generateRequest aistudio.GenerateRequest, convert *outputImageFormat,
+) {
+	imageModel := s.openAIImagesModel(r.Context(), request.Model)
+	result, err := s.generateOpenAIImages(r.Context(), generateRequest, max(request.N, 1), convert, imageModel)
 	if err != nil {
 		if shouldWriteRequestError(r, err) {
 			writeOpenAIRequestError(w, err)
 		}
 		return
 	}
-	result, err := consumeEvents(r.Context(), events, nil)
-	if err != nil {
-		if shouldWriteRequestError(r, err) {
-			writeOpenAIRequestError(w, err)
-		}
-		return
+	if result.missingSVG {
+		reportImageSVGMissing(r.Context())
 	}
 	// 每张图同时带 b64_json 与 url（data URI，图片总是内联返回、不存成本服务链接）：gpt-image 客户端默认读 b64_json，
 	// 旧的 DALL·E 写法读 url；response_format 明确要求其中一种时只给那一种（其他取值与原先一样只给 url）
 	format := strings.ToLower(strings.TrimSpace(request.ResponseFormat))
-	data := make([]map[string]any, 0, len(result.media))
+	svg := openAIImageSVGRequested(generateRequest)
 	actualFormat := ""
-	for _, media := range result.media {
-		if !strings.HasPrefix(media.MIME, "image/") || len(media.Data) == 0 {
-			continue
-		}
-		encoded := base64.StdEncoding.EncodeToString(media.Data)
-		item := map[string]any{}
-		if format == "" || format == "b64_json" {
-			item["b64_json"] = encoded
-		}
-		if format != "b64_json" {
-			item["url"] = "data:" + media.MIME + ";base64," + encoded
-		}
-		if result.text.Len() > 0 {
-			item["revised_prompt"] = result.text.String()
-		}
+	for _, picture := range result.images {
 		if actualFormat == "" {
-			actualFormat = imageOutputFormat(media.MIME)
+			actualFormat = imageOutputFormat(picture.MIME)
+			if svg && actualFormat == "svg+xml" {
+				actualFormat = "svg"
+			}
 		}
-		data = append(data, item)
 	}
-	if len(data) == 0 {
-		message := "The model did not return an image"
-		if reason := result.finishReason; reason != "" && reason != "stop" {
-			message += ": finish reason " + reason
-		}
-		writeOpenAIError(w, http.StatusBadGateway, "upstream_error", message)
-		return
+	if strings.TrimSpace(request.OutputFormat) == "" {
+		actualFormat = ""
 	}
-	response := map[string]any{"created": time.Now().Unix(), "data": data}
-	if strings.TrimSpace(request.OutputFormat) != "" && actualFormat != "" {
-		response["output_format"] = actualFormat
+	body := openAIImagesBody{
+		created: time.Now().Unix(), images: result.images, b64: format == "" || format == "b64_json", url: format != "b64_json",
+		outputFormat: actualFormat, usage: openAIImageUsage(result.usages, generateRequest.Contents),
 	}
-	if usage := openAIImageUsage(result.usage); usage != nil {
-		response["usage"] = usage
-	}
-	writeJSON(w, http.StatusOK, response)
+	body.write(w)
 }
 
 // imageOutputFormat 返回图片 MIME 对应的 gpt-image output_format 写法（png、jpeg、webp 等，即 image/ 之后的子类型）
@@ -139,21 +146,52 @@ func imageOutputFormat(mimeType string) string {
 	return strings.TrimPrefix(mediaType, "image/")
 }
 
-// openAIImageUsage 按 gpt-image 的写法返回用量：输入只有文字提示词（input_tokens_details 的 image_tokens 为 0），输出为图片
-// （含思考）的 token；上游没有给用量时返回 nil，响应不带 usage
-func openAIImageUsage(usage *aistudio.Usage) map[string]any {
-	if usage == nil {
+// openAIImageUsage 按 gpt-image 的写法返回各次生成合计的用量：输出为图片（含思考）的 token；上游没有给用量时返回 nil，响应不带 usage。
+// input_tokens_details：只有文字提示词时全部算文字；contents 带图片（图片编辑）时上游只给合计，文字按本地分词估算（不超过合计），其余算图片
+func openAIImageUsage(usages []*aistudio.Usage, contents []aistudio.Content) map[string]any {
+	if len(usages) == 0 {
 		return nil
 	}
-	input, output := inputTokens(usage), outputTokens(usage)
-	total := usage.TotalTokens
-	if total <= 0 {
-		total = input + output
+	words, media := textOnlyContents(contents)
+	estimated := int64(0)
+	if media {
+		estimated = aistudio.EstimatedInputTokens(aistudio.GenerateRequest{Contents: words})
+	}
+	var input, output, total, text int64
+	for _, usage := range usages {
+		spent, produced := inputTokens(usage), outputTokens(usage)
+		input, output = input+spent, output+produced
+		if usage.TotalTokens > 0 {
+			total += usage.TotalTokens
+		} else {
+			total += spent + produced
+		}
+		if media {
+			text += min(estimated, spent)
+		} else {
+			text += spent
+		}
 	}
 	return map[string]any{
 		"input_tokens": input, "output_tokens": output, "total_tokens": total,
-		"input_tokens_details": map[string]int64{"text_tokens": input, "image_tokens": 0},
+		"input_tokens_details": map[string]int64{"text_tokens": text, "image_tokens": input - text},
 	}
+}
+
+// textOnlyContents 返回只留文字 part 的消息（不改传入的切片），media 为真表示去掉了别的 part
+func textOnlyContents(contents []aistudio.Content) (words []aistudio.Content, media bool) {
+	for _, content := range contents {
+		parts := make([]aistudio.Part, 0, len(content.Parts))
+		for _, part := range content.Parts {
+			if part.Text != "" {
+				parts = append(parts, part)
+			} else {
+				media = true
+			}
+		}
+		words = append(words, aistudio.Content{Role: content.Role, Parts: parts})
+	}
+	return words, media
 }
 
 // legacyImageSizes 为原先就接受的三种 size 与宽高比：照原样发送（只写宽高比、不写分辨率），与改动之前逐字节相同
@@ -162,20 +200,39 @@ var legacyImageSizes = map[string]string{"1024x1024": "1:1", "1536x1024": "3:2",
 // geminiImageAspectRatios 为模型目录没有列出宽高比选项（或取不到目录）时可选的宽高比，即 Gemini 图片模型通用的 10 种
 var geminiImageAspectRatios = []string{"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"}
 
-// imageResolutionEdges 为图片分辨率档的标称边长（1:1 时的像素），按面积比较远近
-var imageResolutionEdges = map[string]float64{"512": 512, "1K": 1024, "2K": 2048, "4K": 4096}
+// imageResolutionEdges 为图片分辨率档的标称边长（1:1 时的像素），按面积比较远近。8K 只在 NB3 范围的候选里（见 imageV3Resolutions），
+// 模型目录的 image_output_resolutions 不列 8K
+var imageResolutionEdges = map[string]float64{"512": 512, "1K": 1024, "2K": 2048, "4K": 4096, "8K": 8192}
 
-// imageModelOptions 返回请求模型在别名目录里的图片选项（image_aspect_ratios、image_output_resolutions）；目录取不到或没有这个模型时为 nil。
-// 只按 NB3 图片后缀才解析得到的名称按没有这个模型（OpenAI Images 不认图片后缀，名称原样转发，与原先相同）
-func (s *server) imageModelOptions(ctx context.Context, name string) map[string][]string {
-	models, err := s.aliasCatalogFor(ctx, name)
+// applyOpenAIImageOptions 按合并目录把 OpenAI Images 的图片设置写进请求（图片设置与请求说明），返回要在本机转换的输出格式（没有时为 nil）：
+// NB3 范围见 applyOpenAIImageV3；其他模型（含目录取不到、没有这个模型）只认 size 与 quality（见 openAIImageConfig），output_format 不是 png 时
+// 写一行说明，其余忽略。写错时返回英文参数错误
+func (s *server) applyOpenAIImageOptions(ctx context.Context, request *aistudio.GenerateRequest, fields openAIImageFields) (*outputImageFormat, error) {
+	model, ok := s.openAIImageModel(ctx, request.Model)
+	return applyOpenAIImageModelOptions(request, model, ok, fields)
+}
+
+// applyOpenAIImageModelOptions 同 applyOpenAIImageOptions，model、ok 为已经解析好的模型（见 openAIImageModel）
+func applyOpenAIImageModelOptions(
+	request *aistudio.GenerateRequest, model aistudio.Model, ok bool, fields openAIImageFields,
+) (*outputImageFormat, error) {
+	if ok && aistudio.ImageV3Model(model) {
+		return applyOpenAIImageV3(request, model, fields)
+	}
+	var options map[string][]string
+	if ok {
+		options = model.CapabilityOptions
+	}
+	image, notes, err := openAIImageConfig(fields.size, fields.quality, options)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	if model, alias, _, _, ok := resolveLongRequestModel(models, name); ok && !alias.imageSuffixed() {
-		return model.CapabilityOptions
+	if format := strings.ToLower(strings.TrimSpace(fields.outputFormat)); format != "" && format != "png" {
+		notes = append(notes, fmt.Sprintf("图片 output_format=%s：本服务不转码，按模型输出的格式原样返回（响应的 output_format 为实际格式）", format))
 	}
-	return nil
+	request.Config.ImageConfig = image
+	request.Notes = append(request.Notes, notes...)
+	return nil, nil
 }
 
 // parseImageSize 解析 WIDTHxHEIGHT 写法的 size（不区分 x 的大小写），宽高都要在 1–16384 之间
@@ -189,7 +246,30 @@ func parseImageSize(size string) (int, int, bool) {
 	return width, height, true
 }
 
-// openAIImageConfig 把 OpenAI 图片请求的 size 与 quality 换成 AI Studio 的图片设置，返回要写进请求日志的说明。
+// errOpenAIImageSize 为 size 写错时的参数错误
+var errOpenAIImageSize = errors.New("size must be auto or WIDTHxHEIGHT, for example 1024x1024, 1536x1024 or 1024x1792")
+
+// openAIImageRatio 返回 size（已转小写、去掉首尾空白）对应的宽高比：原先就接受的三种照原样，其他按宽高比取 options 里最接近的一种（目录没有列出或
+// 都读不出时取 geminiImageAspectRatios）；exact 为假表示不是精确对应，要写说明
+func openAIImageRatio(size string, width int, height int, options map[string][]string) (ratio string, exact bool) {
+	if ratio, ok := legacyImageSizes[size]; ok {
+		return ratio, true
+	}
+	ratios := options["image_aspect_ratios"]
+	if len(ratios) == 0 {
+		ratios = geminiImageAspectRatios
+	}
+	target := math.Log(float64(width)) - math.Log(float64(height))
+	ratio = aistudio.NearestOption(target, ratios, aistudio.AspectRatioLog)
+	if ratio == "" {
+		ratio = aistudio.NearestOption(target, geminiImageAspectRatios, aistudio.AspectRatioLog)
+	}
+	divisor := gcd(width, height)
+	return ratio, ratio == fmt.Sprintf("%d:%d", width/divisor, height/divisor)
+}
+
+// openAIImageConfig 把 OpenAI 图片请求的 size 与 quality 换成 AI Studio 的图片设置，返回要写进请求日志的说明。只用于不在 NB3 范围的模型
+// （NB3 见 openAIImageV3Config）。
 // size：auto 与空不指定；1024x1024、1536x1024、1024x1536 照原样只写宽高比；其他 WIDTHxHEIGHT（gpt-image、DALL·E 的 1792x1024、
 // 1024x1792、512x512 等）按宽高比取模型目录里最接近的一种（目录没有列出时取 Gemini 通用的 10 种，按比值的对数比较），分辨率按面积取
 // 目录 image_output_resolutions 里最接近的一档（512、1K、2K、4K；1K 是模型默认，不写；目录没有列出分辨率时不写）。只换成最接近的
@@ -200,35 +280,17 @@ func openAIImageConfig(size string, quality string, options map[string][]string)
 	sized := false
 	var notes []string
 	size = strings.ToLower(strings.TrimSpace(size))
-	if ratio, ok := legacyImageSizes[size]; ok {
-		config.AspectRatio = ratio
-	} else if size != "" && size != "auto" {
+	if size != "" && size != "auto" {
 		width, height, ok := parseImageSize(size)
 		if !ok {
-			return nil, nil, fmt.Errorf("size must be auto or WIDTHxHEIGHT, for example 1024x1024, 1536x1024 or 1024x1792")
+			return nil, nil, errOpenAIImageSize
 		}
-		ratios := options["image_aspect_ratios"]
-		if len(ratios) == 0 {
-			ratios = geminiImageAspectRatios
+		ratio, exact := openAIImageRatio(size, width, height, options)
+		if config.AspectRatio = ratio; !exact {
+			notes = append(notes, imageSizeRatioNote(size, ratio))
 		}
-		divisor := gcd(width, height)
-		exact := fmt.Sprintf("%d:%d", width/divisor, height/divisor)
-		target := math.Log(float64(width)) - math.Log(float64(height))
-		config.AspectRatio = aistudio.NearestOption(target, ratios, aistudio.AspectRatioLog)
-		if config.AspectRatio == "" {
-			// 目录列出的宽高比都读不出时按通用的 10 种
-			config.AspectRatio = aistudio.NearestOption(target, geminiImageAspectRatios, aistudio.AspectRatioLog)
-		}
-		if config.AspectRatio != exact {
-			notes = append(notes, fmt.Sprintf("图片 size %s 按最接近的宽高比 %s 发送（不缩放、不裁切）", size, config.AspectRatio))
-		}
-		if resolutions := options["image_output_resolutions"]; len(resolutions) > 0 {
-			area := math.Log(float64(width) * float64(height))
-			nearest := aistudio.NearestOption(area, resolutions, func(option string) (float64, bool) {
-				edge, ok := imageResolutionEdges[option]
-				return math.Log(edge * edge), ok
-			})
-			if nearest != "" && nearest != "1K" {
+		if _, legacy := legacyImageSizes[size]; !legacy {
+			if nearest := nearestImageResolution(width, height, options["image_output_resolutions"]); nearest != "" && nearest != "1K" {
 				config.ImageSize, sized = nearest, true
 			}
 		}
@@ -236,7 +298,7 @@ func openAIImageConfig(size string, quality string, options map[string][]string)
 	switch strings.ToLower(strings.TrimSpace(quality)) {
 	case "", "auto":
 		if sized {
-			notes = append(notes, fmt.Sprintf("图片 size %s 按最接近的分辨率 %s 发送", size, config.ImageSize))
+			notes = append(notes, imageSizeResolutionNote(size, config.ImageSize))
 		}
 	case "low", "standard":
 		config.ImageSize = "1K"

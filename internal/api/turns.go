@@ -382,7 +382,8 @@ type generateEntry struct {
 //
 // 历史以模型的文字消息结尾（预填充、续写）时按解析后的模型处理：接受以模型轮结尾的模型（aistudio.NativePrefillModel，
 // 3.5 以前的模型与 gemma-）原样发送、靠模型原生续写（标记 PrefillTail，上游仍拒绝时生成服务改回补用户消息重试一次），
-// 其余模型在末尾补一条请模型从这里接着写的用户消息。
+// 其余模型在末尾补一条请模型从这里接着写的用户消息。这里在选号之前，不知道 NB3 的图片任务会不会真的发送：真的发送时由生成服务去掉补的这条
+// （官方放大上一张图的写法就是历史停在模型消息，见 aistudio 的 prepareImageTask）。
 // 模型消息里去掉了上游不接受的内联媒体时在请求日志写一行 WARN（个数与类型，见 dropModelHistoryMedia）。
 // entry 为入口带来的开关（零值为原有行为）：Gemini 原生与 OpenAI Chat 打开 imageAlias，Anthropic、Responses、Interactions 传零值
 func (s *server) prepareGenerate(ctx context.Context, request *aistudio.GenerateRequest, entry generateEntry) (bool, error) {
@@ -392,8 +393,13 @@ func (s *server) prepareGenerate(ctx context.Context, request *aistudio.Generate
 		request.Notes = append(request.Notes, note)
 	}
 	hide, err := s.applyModelAlias(ctx, request, entry)
-	if err != nil || !aistudio.EndsWithModelText(request.Contents) {
+	if err != nil {
 		return hide, err
+	}
+	// NB3 范围：模型历史里没有签名的图片按内容还原本进程登记的思考签名（见 image_signature.go）
+	s.restoreImageSignatures(ctx, request)
+	if !aistudio.EndsWithModelText(request.Contents) {
+		return hide, nil
 	}
 	if aistudio.NativePrefillModel(request.Model) {
 		request.PrefillTail = true

@@ -513,14 +513,14 @@ func (s *server) handleGeminiAction(w http.ResponseWriter, r *http.Request) {
 	}
 	// 转换之后不再读原始 contents 与系统指令（之后只用 generateRequest）：放掉它们，之后在这里再读 request 时也不会让原文常驻
 	request.Contents, request.SystemInstruction, request.SystemInstructionSnake = nil, nil, nil
+	// NB3 范围才生效的图片参数（背景、任务与输出格式）：生成时按合并目录决定是否生效、要不要在本机转换格式（见 applyImageOptions）；countTokens 只看有没有任务
+	imageOptions := request.GenerationConfig.imageOptions()
 	// 用户消息里图片的参考图角色（imageMetadata.referenceType）在恢复媒体链接、模型历史 SVG 改写与整理分轮之前按客户端写的原样决定（countTokens
-	// 同样）：NB3 范围写错时 400，其他模型与 model 消息里的写一行说明；写对的留到整理分轮之后在图片后插说明（见 insertImageReferences）
-	if err := s.applyImageReferences(r.Context(), &generateRequest); err != nil {
+	// 同样）：NB3 范围写错或张数不对时 400，其他模型与 model 消息里的写一行说明；写对的留到整理分轮之后在图片后插说明（见 insertImageReferences）
+	if err := s.applyImageReferences(r.Context(), &generateRequest, imageOptions.imageTask()); err != nil {
 		writeGeminiInvalid(w, err)
 		return
 	}
-	// NB3 范围才生效的图片参数（背景、任务与输出格式）：生成时按合并目录决定是否生效、要不要在本机转换格式（见 applyImageOptions）；countTokens 不用（计数不看 generationConfig）
-	imageOptions := request.GenerationConfig.imageOptions()
 	// 历史函数调用的签名缺失或为占位值（new-api 回程丢掉真签名，下一轮写 context_engineering_is_the_way_to_go）时，
 	// 按调用 ID（new-api 原样带回本服务输出的 call_local_*）补回本进程在同一模型、号池签发过的真实签名，Gemini 3 才能拿到前几步的思考上下文（见 thoughtSignatureStore）
 	if restored := s.thoughtSignatures.Restore(s.thoughtSignatureScope(r.Context(), generateRequest.Model), generateRequest.Contents); restored > 0 {
@@ -696,11 +696,8 @@ func (config geminiGenerationConfig) imageOptions() imageRequestOptions {
 	if image := config.ImageConfig; image != nil {
 		options.background = append(options.background, imageOptionRaw{field: geminiImageConfigField, raw: image.Background})
 		options.task = image.Task
-		options.output = append(options.output, imageOutputRaw{
-			mimeField: geminiImageConfigField + ".outputMimeType", mime: image.OutputMIMEType, allowWebP: true,
-			compressionField: geminiImageConfigField + ".outputCompressionQuality", compression: image.OutputCompressionQuality,
-		})
-		options.output = append(options.output, geminiImageOutputOptions(image.ImageOutputOptions))
+		key := func(name string) string { return geminiImageConfigField + "." + snakeToCamel(name) }
+		options.output = imageConfigOutputs(key, image.OutputMIMEType, image.OutputCompressionQuality, image.ImageOutputOptions)
 	}
 	for _, format := range config.ResponseFormat {
 		if image := format.Image; image != nil {
@@ -711,11 +708,20 @@ func (config geminiGenerationConfig) imageOptions() imageRequestOptions {
 	return options
 }
 
-// geminiImageOutputOptions 读取 imageConfig.imageOutputOptions 原文（{mimeType, compressionQuality}）：省略与 null 为没写；写了值但不是对象时
-// 记下（NB3 范围按写错 400，其他模型只写说明）
-func geminiImageOutputOptions(raw json.RawMessage) imageOutputRaw {
-	field := geminiImageConfigField + ".imageOutputOptions"
-	item := imageOutputRaw{mimeField: field + ".mimeType", compressionField: field + ".compressionQuality", allowWebP: true}
+// imageConfigOutputs 返回 Gemini 写法的 imageConfig 里两处输出格式，后一处优先：outputMimeType 与 outputCompressionQuality，imageOutputOptions
+// {mimeType, compressionQuality}。key 按 snake_case 名给出字段全名（报错用）；Chat 的 imageConfig 等别名也认这种写法
+func imageConfigOutputs(key func(name string) string, mime, compression, options json.RawMessage) []imageOutputRaw {
+	return []imageOutputRaw{{
+		mimeField: key("output_mime_type"), mime: mime, allowWebP: true,
+		compressionField: key("output_compression_quality"), compression: compression,
+	}, imageOutputOptions(key, options)}
+}
+
+// imageOutputOptions 读取 imageOutputOptions 原文：省略与 null 为没写；写了值但不是对象时记下（NB3 范围按写错 400，其他模型只写说明）
+func imageOutputOptions(key func(name string) string, raw json.RawMessage) imageOutputRaw {
+	item := imageOutputRaw{
+		mimeField: key("image_output_options.mime_type"), compressionField: key("image_output_options.compression_quality"), allowWebP: true,
+	}
 	if !imageOptionPresent(raw) {
 		return item
 	}
@@ -724,7 +730,7 @@ func geminiImageOutputOptions(raw json.RawMessage) imageOutputRaw {
 		CompressionQuality json.RawMessage `json:"compressionQuality"`
 	}
 	if json.Unmarshal(raw, &nested) != nil {
-		item.notObject = field
+		item.notObject = key("image_output_options")
 		return item
 	}
 	item.mime, item.compression = nested.MIMEType, nested.CompressionQuality
@@ -1332,6 +1338,8 @@ func (s *server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, re
 	events = withHiddenReasoning(r.Context(), events, hideThought)
 	// 客户端要求了输出格式（NB3）时在本机转换图片（见 image_convert.go）；没要求时原样返回同一个 channel
 	events = convertImageEvents(r.Context(), events, format)
+	// 签名随图片交给客户端，这里另在本进程登记（NB3）：经中转转成 Markdown 的回复丢了签名，下一轮带回同一张图时还原（见 image_signature.go）
+	events = s.rememberImageSignatures(r.Context(), events, s.imageSignatureScope(r.Context(), request.Model))
 	if stream {
 		// 额度用完改用了其他模型时 modelVersion 报告实际使用的模型（流式收到首个事件后才确定，流内各块另按它更新，见 servedModel）
 		request.Model = servedModel(r.Context(), request.Model)
@@ -1599,6 +1607,10 @@ func geminiGroundingMetadata(metadata aistudio.GroundingMetadata) map[string]any
 				if chunk.Domain != "" {
 					image["domain"] = chunk.Domain
 				}
+				// 图片自己的地址只在 Build 通道、NB3 范围有
+				if chunk.ImageURI != "" {
+					image["imageUri"] = chunk.ImageURI
+				}
 				chunks = append(chunks, map[string]any{"image": image})
 			default:
 				// 读不出来源的占位项（unknown）与没见过的来源：写空对象占住位置，groundingChunkIndices 照常对齐
@@ -1635,6 +1647,9 @@ func geminiGroundingMetadata(metadata aistudio.GroundingMetadata) map[string]any
 	}
 	if len(metadata.WebSearchQueries) > 0 {
 		output["webSearchQueries"] = metadata.WebSearchQueries
+	}
+	if len(metadata.ImageSearchQueries) > 0 {
+		output["imageSearchQueries"] = metadata.ImageSearchQueries
 	}
 	if metadata.MapsWidgetContextToken != "" {
 		output["googleMapsWidgetContextToken"] = metadata.MapsWidgetContextToken
@@ -1746,14 +1761,33 @@ func upstreamFinishMessage(events []aistudio.Event) string {
 	return ""
 }
 
+// geminiUsage 输出 usageMetadata。上游给了按模态的明细时（只有 Build 通道、NB3 范围，见 aistudio.Usage.Details）按官方的字段名原样带上，
+// 没给的一项不写
 func geminiUsage(usage *aistudio.Usage) map[string]any {
-	return map[string]any{
+	output := map[string]any{
 		"promptTokenCount":        usage.InputTokens,
 		"candidatesTokenCount":    usage.OutputTokens,
 		"thoughtsTokenCount":      usage.ReasoningTokens,
 		"toolUsePromptTokenCount": usage.ToolTokens,
 		"totalTokenCount":         usage.TotalTokens,
 	}
+	if usage.Details == nil {
+		return output
+	}
+	for field, tokens := range map[string][]aistudio.ModalityTokens{
+		"promptTokensDetails": usage.Details.Input, "candidatesTokensDetails": usage.Details.Output,
+		"toolUsePromptTokensDetails": usage.Details.Tool,
+	} {
+		if len(tokens) == 0 {
+			continue
+		}
+		details := make([]map[string]any, 0, len(tokens))
+		for _, count := range tokens {
+			details = append(details, map[string]any{"modality": count.Modality, "tokenCount": count.Tokens})
+		}
+		output[field] = details
+	}
+	return output
 }
 
 // geminiChunkWriter 输出 streamGenerateContent 的分块：带 alt=sse 时为 SSE；

@@ -112,7 +112,7 @@ func truncationColumnsDDL() string {
 const responseStateQueueBytes = 64 << 20
 
 // responseStatesSchema 是 Responses 与 Interactions 续接状态的表（见 api 的 response_state_persist.go）：seq 为保存顺序，
-// id 为响应 ID，data 为 api 编码的节点。只新建表、不改动已有的表：旧版本打开同一个数据库时不认识这张表，原样留着，不报错也不丢数据
+// id 为响应 ID，data 为 api 编码的节点；客户端放回 input 的图片也各占一行（id 以 pic_ 开头）。只新建表、不改动已有的表：旧版本打开同一个数据库时不认识这张表，原样留着，不报错也不丢数据
 const responseStatesSchema = `
 CREATE TABLE IF NOT EXISTS response_states (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, data BLOB NOT NULL);`

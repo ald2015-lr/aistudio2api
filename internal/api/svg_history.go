@@ -10,8 +10,8 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// 对话历史里模型生成过的 SVG（Nano Banana 3 的分层 SVG 等）改为 SVG 源码文字发回上游，模型能接着改（只在 Gemini 原生与 OpenAI Chat 两个
-// 入口，Anthropic Messages、Responses、Interactions 照旧）。
+// 对话历史里模型生成过的 SVG（Nano Banana 3 的分层 SVG 等）改为 SVG 源码文字发回上游，模型能接着改（Gemini 原生与 OpenAI Chat 两个入口，以及
+// Responses 里用了出图写法的请求，见 responses_image.go；Anthropic Messages、Interactions 与其他 Responses 请求照旧）。
 //
 // 客户端把上一轮的 SVG 带回来有三种写法：Gemini 原生 model 轮的 inlineData、Chat assistant 消息里结构化的 image_url data URI，以及
 // assistant 正文（Gemini 原生为中转转成的 model 文本）里的 Markdown 图片 ![…](data:image/svg+xml;base64,…)。前两种解析时声明的类型
@@ -25,7 +25,7 @@ import (
 // 是 SVG 的判断见 svgHistorySource：类型为 image/svg+xml 或 text/plain（attachmentMIME 改写出的就是它），内容是 SVG 源码（第一个元素
 // 是 svg），且不超过 svgHistoryTextLimit。超过上限、不是 SVG（含声明为 SVG 而数据是 PNG 的、根元素不是 svg 的 XML 文档）一律不动，交给
 // 之后的共用过滤照旧处理。用户消息与工具结果里的 SVG 不动。不改整理分轮的共用过滤（normalizeTurnSplits 五个生成入口与两个计数入口共用），
-// 其余三个入口发往上游的内容与原先相同
+// 不改写的入口与请求发往上游的内容与原先相同
 
 // svgHistoryTextLimit 为改成源码文字的 SVG 最多的字节数（约 6～8 万 token）；超过的不改，交给之后的共用过滤照旧处理
 const svgHistoryTextLimit = 256 << 10
@@ -110,9 +110,12 @@ func svgDoctypeEnd(rest []byte) int {
 	return -1
 }
 
+// svgHistoryFence 为 SVG 源码改成的文字的开头
+const svgHistoryFence = "```svg\n"
+
 // svgHistoryText 返回 SVG 源码改成的文字：```svg 围栏代码块
 func svgHistoryText(source string) string {
-	return "```svg\n" + source + "\n```"
+	return svgHistoryFence + source + "\n```"
 }
 
 // svgHistoryPartSource 判断模型消息里的一个 part 是可以改成源码文字的 SVG 内联数据（含从本服务链接恢复出来的），是时返回源码；
@@ -178,7 +181,7 @@ func svgHistoryNote(count int) string {
 	return fmt.Sprintf("模型历史里有 %d 个 SVG 改为源码文字发送", count)
 }
 
-// convertSVGHistory 在 Gemini 原生与 OpenAI Chat 入口把请求里模型历史的 SVG 改为源码文字（svgHistoryAsText），改了时写一行 INFO 请求说明
+// convertSVGHistory 把请求里模型历史的 SVG 改为源码文字（svgHistoryAsText，用在哪些入口见文件开头），改了时写一行 INFO 请求说明
 // （计数请求不写请求日志）
 func convertSVGHistory(request *aistudio.GenerateRequest) {
 	contents, converted := svgHistoryAsText(request.Contents)
