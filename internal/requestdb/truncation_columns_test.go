@@ -544,7 +544,7 @@ func TestDiagTruncationScript(t *testing.T) {
 		}
 	}
 
-	// 结尾核对：带前缀的 10 次核对（tail_fence 6 次、tail_tag 4 次，结局标志的各种组合）、一次无前缀的核对（每组照计，不进合计），以及范围内而没核对的
+	// 结尾核对：带前缀的 12 次核对（tail_fence、tail_tag 各 6 次，结局标志的各种组合）、一次无前缀的核对（每组照计，不进合计），以及范围内而没核对的
 	// 几种（带前缀、按完成帧正常结束而 tail_kind 是 fence、tag_head、tag 且 recovery 没有 tail_ 触发码的算；fence_tilde、无前缀与没有表示写完的不算）
 	dir = t.TempDir()
 	store = openTestStore(t, filepath.Join(dir, "runtime", "requests.db"))
@@ -563,6 +563,12 @@ func TestDiagTruncationScript(t *testing.T) {
 	checked("tc-h", "long,no_tools", "fence", "fence", "recovered:tail_fence;tail_dropped,tail_failed,tail_unclosed")
 	checked("tc-i", "long,no_tools", "tag", "tag", "recovered:marker,tail_tag;tail_dropped,tail_failed,tail_unclosed")
 	checked("tc-j", "full,wrap,no_tools", "fence", "fence", "recovered:tail_fence;tail_dropped,tail_failed,tail_unclosed")
+	// 能力码 91 的模型：核对被拦截而按没写完结束时没有 tail_failed，同样算核对轮失败；补上闭合之后才被拦的算结构修好
+	newRow("tc-k", "limited", true, func(row *Row) {
+		row.FinishReason, row.ReqFlags, row.Tail, row.TailKind = "max_tokens", "long,no_tools", "tag", "tag"
+		row.Recovery = "partial:prohibited_content,tail_tag,prohibited_content;official_break,tail_kept,tail_unclosed"
+	})
+	checked("tc-l", "full,no_tools", "end", "end", "recovered:prohibited_content,tail_tag;tail_merged,tail_closed,check_failed")
 	checked("tc-plain", "no_tools", "end", "end", "recovered:tail_fence;tail_closed")
 	checked("tc-u1", "long,no_tools", "fence", "fence", "")
 	checked("tc-u2", "full,wrap,no_tools", "tag", "tag_head", "")
@@ -594,14 +600,15 @@ func TestDiagTruncationScript(t *testing.T) {
 	total = diagSection(t, output, "合计（带 long-/full- 的请求）：")
 	for _, check := range []struct{ name, section, want string }{
 		{"每组", playground, "\n  结尾核对：tail_fence 7（kept 1，closed 3，more 1，dropped 2；failed 3，unclosed 4，short 1，merged 1），" +
-			"tail_tag 4（kept 1，closed 1，more 1，dropped 1；failed 2，unclosed 1，short 0，merged 0）\n"},
+			"tail_tag 6（kept 2，closed 2，more 1，dropped 1；failed 2，unclosed 2，short 0，merged 1）\n"},
 		{"每组", playground, "\n  范围内而没核对：long 3，full+wrap 1\n"},
 		{"合计", total, "\n  结尾核对：tail_fence 6（kept 1，closed 2，more 1，dropped 2；failed 3，unclosed 4，short 1，merged 1），" +
-			"tail_tag 4（kept 1，closed 1，more 1，dropped 1；failed 2，unclosed 1，short 0，merged 0）\n"},
+			"tail_tag 6（kept 2，closed 2，more 1，dropped 1；failed 2，unclosed 2，short 0，merged 1）\n"},
 		{"合计", total, "\n  范围内而没核对：long 3，full+wrap 1\n"},
-		// 结构修好 =（closed 3 + more 2 − 同时 unclosed 的 more 1）= 4，模型确认原样完整只算没有 failed 的 kept（tc-g）
-		{"合计", total, "\n  结尾核对的比率（10 次）：结构修好 4（40.0%），内容确实没写完 2（20.0%），模型确认原样完整 1（10.0%），" +
-			"回复不合要求 3（30.0%），核对轮失败 5（50.0%）"},
+		// 结构修好 =（closed 4 + more 2 − 同时 unclosed 的 more 1）= 5；核对轮失败为带 failed 的 5 次加上 kept 而结果为 partial 的一次（tc-k），模型确认原样
+		// 完整只算其余的 kept（tc-g）
+		{"合计", total, "\n  结尾核对的比率（12 次）：结构修好 5（41.7%），内容确实没写完 2（16.7%），模型确认原样完整 1（8.3%），" +
+			"回复不合要求 3（25.0%），核对轮失败 6（50.0%）"},
 	} {
 		if !strings.Contains(check.section+"\n", check.want) {
 			t.Errorf("%s缺少 %q：\n%s", check.name, check.want, check.section)

@@ -86,7 +86,7 @@ func (upstream *quietUpstream) quiet(index int) {
 
 func (upstream *quietUpstream) DoProtected(_ context.Context, request GenerateRequest, rpc RPCRequest) (*RPCResponse, error) {
 	upstream.mu.Lock()
-	call := parityCall{request: request, method: rpc.Method}
+	call := parityCall{request: request, method: rpc.Method, raw: string(rpc.Body)}
 	if rpc.Method != "GenerateContent" {
 		var wire []any
 		if err := json.Unmarshal(rpc.Body, &wire); err != nil {
@@ -106,6 +106,9 @@ func (upstream *quietUpstream) DoProtected(_ context.Context, request GenerateRe
 		return nil, fmt.Errorf("测试上游没有第 %d 次的响应", index+1)
 	}
 	round := upstream.rounds[index]
+	if round.fail != nil {
+		return nil, round.fail
+	}
 	render := round.parityRound
 	if strings.Contains(string(rpc.Body), "Completion marker:") {
 		render = render.obeyed()

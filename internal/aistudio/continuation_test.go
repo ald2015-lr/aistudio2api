@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -69,10 +70,11 @@ func longStream(frames ...string) string {
 	return `[[` + strings.Join(frames, ",") + `]]`
 }
 
-// longCall 为假上游收到的一次请求
+// longCall 为假上游收到的一次请求：body 为解码后的请求体，raw 为原文
 type longCall struct {
 	request GenerateRequest
 	body    []any
+	raw     string
 	account string
 }
 
@@ -130,7 +132,7 @@ func (upstream *longUpstream) DoProtected(ctx context.Context, request GenerateR
 	}
 	upstream.mu.Lock()
 	index := len(upstream.calls)
-	upstream.calls = append(upstream.calls, longCall{request: request, body: body, account: account})
+	upstream.calls = append(upstream.calls, longCall{request: request, body: body, raw: string(rpc.Body), account: account})
 	upstream.mu.Unlock()
 	if upstream.send != nil {
 		upstream.send(ctx)
@@ -383,7 +385,8 @@ func TestFrameDecoderContinuation(t *testing.T) {
 	}
 }
 
-// TestOfficialContinuationRounds 官网续写在同一账号上连发三轮：第二、三轮带上一轮最近的续写 token、累计上限递增、省略根 field 11；
+// TestOfficialContinuationRounds 官网续写在同一账号上连发三轮：第二、三轮带上一轮最近的续写 token、累计上限递增、省略根 field 11，其余（含系统指令里的
+// 结束标记规则）与第一轮逐字节相同；
 // 各轮正文接成一条流，用量与结束事件只在最后发一次（输入取最后一轮，正文累加，总量为最后一轮总量加之前各轮的输出）。
 // 第二轮（官网续写的延长轮）中途断流（第 6 步，判定表第 10、22 行）：第三轮起改用模拟续写（不带续写 token、恢复根 field 11、不写 field 46），
 // 模型轮为前两轮的全部正文；第三轮再断一次（流尾 500）第四轮仍是模拟续写（不再切回）；用量前两轮按官网方式、之后按模拟方式合并
@@ -408,8 +411,12 @@ func TestOfficialContinuationRounds(t *testing.T) {
 		if len(body) > 10 && body[10] != nil || config[45] != float64(1) || config[3] != want.limit || calls[index].account != longTestAccount {
 			t.Fatalf("第 %d 轮请求不对: %v", index+1, body)
 		}
-		if want.token == "" && len(body) != 5 || want.token != "" && (len(body) != 17 || body[16] != want.token) {
+		if want.token == "" && len(body) != 6 || want.token != "" && (len(body) != 17 || body[16] != want.token) {
 			t.Fatalf("第 %d 轮续写 token 不对: %v", index+1, body)
+		}
+		config[3] = float64(32768)
+		if !reflect.DeepEqual(body[:6], calls[0].body[:6]) || !strings.Contains(fmt.Sprint(body[5]), endMarkerInstruction) {
+			t.Fatalf("第 %d 轮除输出上限与续写 token 外应与第一轮相同: %v", index+1, body)
 		}
 	}
 	if len(summary.usages) != 1 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" {
@@ -463,11 +470,11 @@ func TestOfficialContinuationRounds(t *testing.T) {
 }
 
 // TestOfficialContinuationStops 官网续写到客户端给出的总上限（40000）时第二轮按 max_tokens 照常结束；终止原因 22 没有续写 token 时
-// 不报错，按 max_tokens 结束；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）。
+// 不报错，改用模拟续写接着写（各种情形见 token_lost_test.go）；总上限不超过 32768 时按普通请求发送（与不带 long- 逐字节相同）。
 // 中途断流后切模拟（第 6 步）：救援轮的输出上限仍受“总上限 − 已计入的输出”约束（不超过目录单轮上限）；剩余输出额度不足 256 时不发救援轮，体面结束
 // （recovery 带 official_break）；结构化输出时不改用模拟续写，保留已写内容按 max_tokens 结束
 func TestOfficialContinuationStops(t *testing.T) {
-	model, defaults := longArgonModel()
+	model, defaults := continuedModel(32768, true)
 	upstream := &longUpstream{streams: []string{
 		longStream(longTextFrame("前", false), longFinishFrame(2, "tok-1", 10, 32768, 32778)),
 		longStream(longTextFrame("后", false), longFinishFrame(2, "tok-2", 10, 7232, 7242)),
@@ -491,12 +498,16 @@ func TestOfficialContinuationStops(t *testing.T) {
 		t.Fatalf("累计输出已达总上限：调用=%d %+v 进度=%+v", len(calls), summary, ends)
 	}
 
-	upstream = &longUpstream{streams: []string{longStream(longTextFrame("只有一轮", false), longFinishFrame(22, "", 10, 5, 15))}}
+	upstream = &longUpstream{streams: []string{
+		longStream(longTextFrame("第一轮", false), longFinishFrame(22, "", 10, 5, 15)),
+		longStream(longTextFrame("，写完。", false), longFinishFrame(1, "", 10, 5, 15)),
+	}}
 	summary, calls, progress = runLong(t, longClient(t, upstream, model, defaults), upstream, context.Background(), longRequest(model.ID, true))
-	if len(calls) != 1 || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "max_tokens" ||
-		len(roundEnds(progress)) != 1 || !strings.Contains(roundEnds(progress)[0].Stop, "没有续写 token") {
+	if len(calls) != 2 || summary.text != "第一轮，写完。" || len(summary.errs) != 0 || len(summary.finishes) != 1 || summary.finishes[0] != "stop" ||
+		len(roundEnds(progress)) != 2 || rescueResult(progress).Recovery != "extended:extend;token_lost" {
 		t.Fatalf("22 没有 token: 调用=%d %+v %+v", len(calls), summary, progress)
 	}
+	assertSimulatedWire(t, calls[1], "22 没有 token 之后的第 2 轮")
 
 	// 第二轮（官网续写）中途断流：第三轮改用模拟续写，输出上限 = 40000 − 已输出（32768 + 1000）
 	upstream = &longUpstream{streams: []string{
@@ -888,8 +899,8 @@ func TestNewLongOutputPlan(t *testing.T) {
 	_, argon := longArgonModel()
 	_, plain := longPlainModel("plain-test")
 	single := func(limit int64) GenerationDefaults { return GenerationDefaults{MaxOutputTokens: limit} }
-	short := argon
-	short.ContinuedOutputTokens = 40000
+	short, segmented := argon, argon
+	short.ContinuedOutputTokens, segmented.MaxOutputTokens = 40000, 32768
 	for _, test := range []struct {
 		name     string
 		total    int64
@@ -899,9 +910,10 @@ func TestNewLongOutputPlan(t *testing.T) {
 		want, first    int64
 		extend, refill bool
 	}{
-		{name: "能力码 91 默认", total: 65536, defaults: argon, official: true, want: 65536, first: 32768, extend: true},
+		{name: "能力码 91、单轮 32768 默认", total: 65536, defaults: segmented, official: true, want: 65536, first: 32768, extend: true},
+		{name: "能力码 91、单轮 65536 默认", total: 65536, defaults: argon, want: 65536, first: 65536, refill: true},
 		{name: "能力码 91 设得更大", total: 262144, defaults: argon, official: true, want: 262144, first: 32768, extend: true},
-		{name: "能力码 91 不超过官网续写总量", total: 1048576, defaults: short, official: true, want: 65536, first: 32768, extend: true},
+		{name: "能力码 91 不超过官网续写总量", total: 1048576, defaults: short, want: 65536, first: 65536, refill: true},
 		{name: "能力码 91 一段就够", total: 32768, defaults: argon, want: 32768, first: 32768, refill: true},
 		{name: "能力码 91 不延长", total: 0, defaults: argon, want: 65536, first: 65536},
 		{name: "单轮 65536 默认", total: 65536, defaults: single(65536), want: 65536, first: 65536, refill: true},

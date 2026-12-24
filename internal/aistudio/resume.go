@@ -85,6 +85,9 @@ type ResumeState struct {
 	// next 为接着发的那一轮（换号后的第 0 轮），round 为它的轮次（从 0 计）
 	next  nextRound
 	round int
+	// checkRound 为出错的这一轮是有官网续写能力的模型的核对轮，checkStands 为核对前的 stop 仍然成立（见 rescueRun.checkStands）：换不成号就是核对没问成，
+	// 按 checkEnding 的规则结束（见 GiveUp）
+	checkRound, checkStands bool
 	// endMarker 为原请求加了结束标记（接手的 Generate 照样加，系统指令与历史补的标记与之前各轮相同）
 	endMarker bool
 	// autoTools 为原请求自动打开的内置工具（AUTO_BUILTIN_TOOLS，按加入顺序，见 auto_tools.go）：接手的 Generate 在 restoreInjection 之前按原顺序原样加回，
@@ -265,19 +268,25 @@ func (state *ResumeState) Round() int {
 
 // GiveUp 在生成服务换不成号（没有可换的账号、换号上限用完等，docs/anti-truncation.md 3.12.2 full- 第 3 条）时按续写状态结束：失败方式 partial 时返回
 // 要交给下游的事件（之前各轮扣住的内容、合并用量与 max_tokens 结束，ProviderReason=interrupted）；失败方式 error 时返回 *AntiTruncationFailedError
-// （已写内容丢掉）。progress 为抗截断的最终结果（ContinuationResult：生成服务写结果行与账本 recovery；结果为 partial 或 failed，触发码含 switch）。
+// （已写内容丢掉）。出错的这一轮是有官网续写能力的模型的核对轮时同 checkEnding：核对前的 stop 仍然成立就按 stop 结束（结果 recovered，标志
+// check_failed），不成立时也不返回错误。progress 为抗截断的最终结果（ContinuationResult：生成服务写结果行与账本 recovery；触发码含 switch）。
 // reason 为换不成的原因（写进结果行），cause 为最后的错误。ctx 为请求的上下文：partial 交出的扣住内容用上了原请求自动打开的工具时据此补 auto_used
 // （docs/auto-tools.md 7.3，见 heldAutoUsed）
 func (state *ResumeState) GiveUp(ctx context.Context, reason string, cause error) ([]Event, ContinuationProgress, error) {
 	run := state.run
-	failure := run.failureError
-	result := "partial"
-	if failure {
+	failure := run.failureError && !state.checkRound
+	result, stop := "partial", "换号没有成功（"+reason+"）"
+	finish := Event{Kind: EventFinish, FinishReason: "max_tokens", ProviderReason: ProviderReasonInterrupted}
+	switch {
+	case state.checkStands:
+		run.addFlag("check_failed")
+		result, stop, finish = "recovered", fmt.Sprintf(checkFailedStop, stop), Event{Kind: EventFinish, FinishReason: "stop"}
+	case failure:
 		result = "failed"
 	}
 	progress := ContinuationProgress{
 		Stage: ContinuationResult, Mode: state.plan.mode(), Round: state.round, Result: result, Recovery: run.recovery(result),
-		Triggers: slices.Clone(run.labels), Rescues: run.rescues, Finish: "max_tokens", Stop: "换号没有成功（" + reason + "）", Err: cause,
+		Triggers: slices.Clone(run.labels), Rescues: run.rescues, Finish: finish.FinishReason, Stop: stop, Err: cause,
 	}
 	run.reported = true
 	if failure {
@@ -297,6 +306,5 @@ func (state *ResumeState) GiveUp(ctx context.Context, reason string, cause error
 		usage := *state.merged
 		events = append(events, Event{Kind: EventUsage, Usage: &usage})
 	}
-	events = append(events, Event{Kind: EventFinish, FinishReason: "max_tokens", ProviderReason: ProviderReasonInterrupted})
-	return events, progress, nil
+	return append(events, finish), progress, nil
 }

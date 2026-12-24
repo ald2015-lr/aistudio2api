@@ -188,11 +188,11 @@ func TestInterleavedGenerationsMarkerShapes(t *testing.T) {
 }
 
 // TestInterleavedGenerationsPerContinuationRound long- 自动续写每一轮新建解码器：各轮的生成标记互不影响（第二轮是新的一次 GenerateContent，
-// 生成 id 与第一轮不同，不能按第一轮的 id 丢掉），每一轮里交错的另一条生成照样丢弃
+// 生成 id 与第一轮不同，不能按第一轮的 id 丢掉），每一轮里交错的另一条生成照样丢弃（它写的结束标记也不算）
 func TestInterleavedGenerationsPerContinuationRound(t *testing.T) {
 	captureToleranceLog(t)
 	model, defaults := longArgonModel()
-	upstream := &longUpstream{streams: []string{
+	upstream := &longUpstream{literal: true, streams: []string{
 		longStream(
 			markFrame(longTextFrame("第一段", false), `["round1-a",1]`),
 			markFrame(longTextFrame("第一段", false), `["round1-b",1]`),
@@ -202,6 +202,8 @@ func TestInterleavedGenerationsPerContinuationRound(t *testing.T) {
 		longStream(
 			markFrame(longTextFrame("第二段", false), `["round2-a",1]`),
 			markFrame(longTextFrame("第二段", false), `["round2-b",1]`),
+			markFrame(markerFrame, `["round2-a",2]`),
+			markFrame(markerFrame, `["round2-b",2]`),
 			markFrame(longFinishFrame(1, "", 100, 100, 200), `["round2-a",2]`),
 			markFrame(longFinishFrame(1, "", 100, 100, 200), `["round2-b",2]`),
 		),

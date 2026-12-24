@@ -381,7 +381,7 @@ function autoToolTags(flags: Set<string>): TruncationTag[] {
   return tags
 }
 
-// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、拦截后换写法、略过一段、退回上一句与拦截后换号、工具包裹、官网续写中断、工具说明、
+// requestTruncationTags 返回请求卡片“结束原因”旁的抗截断标签（按结果、换号、换号未成功、拦截后换写法、略过一段、退回上一句与拦截后换号、工具包裹、官网续写中断、断流后重发、核对没问成、工具说明、
 // 自动打开内置工具、联网识别、中断、结尾形态的顺序）。
 // 没有任何抗截断字段（旧记录、旧版服务端、不是生成请求）时为空
 export function requestTruncationTags(request: TruncationFields): TruncationTag[] {
@@ -487,6 +487,34 @@ export function requestTruncationTags(request: TruncationFields): TruncationTag[
             help: 'logs.truncOfficialBreakOnlyHelp',
           },
     )
+  }
+  // token_lost 为官网续写的一段写到上限却没有续写凭证、改用了模拟续写（docs/anti-truncation.md 3.11.2）：真的改用时才记，与 official_break 不会同时出现
+  if (recovery?.flags.includes('token_lost')) {
+    tags.push({
+      key: 'logs.truncTokenLost',
+      tone: 'info',
+      values: {},
+      help: 'logs.truncTokenLostHelp',
+    })
+  }
+  // break_retry 为救援轮因断流、上游静默等没写出正文、同一轮原样再发过（docs/anti-truncation.md 3.4 的“无进展”）
+  if (recovery?.flags.includes('break_retry')) {
+    tags.push({
+      key: 'logs.truncBreakRetry',
+      tone: 'info',
+      values: {},
+      help: 'logs.truncBreakRetryHelp',
+    })
+  }
+  // check_failed 为标记核对被上游拦截、断流或出错而没问成，或被护栏拦下、没有发出，按核对前的 stop 结束（能力码 91 的模型，docs/anti-truncation.md
+  // 3.5.3）；没问成而按没写完结束的不带它（结果标签已写明）
+  if (recovery?.flags.includes('check_failed')) {
+    tags.push({
+      key: 'logs.truncCheckFailed',
+      tone: 'info',
+      values: {},
+      help: 'logs.truncCheckFailedHelp',
+    })
   }
   if (
     recovery?.flags.includes('hint') ||

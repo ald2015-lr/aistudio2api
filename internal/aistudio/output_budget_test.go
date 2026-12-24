@@ -63,21 +63,28 @@ func TestLongOutputTotalFixed(t *testing.T) {
 		official bool
 		streams  []string
 		want     []int64
+		// segmented 为抗截断关闭的 long- 照旧按官网分段（不看目录的单轮上限）
+		segmented bool
 	}{
 		{name: "单轮 8192", single: 8192, streams: endless(8192), want: repeat(8192, 8)},
 		{name: "单轮 32768", single: 32768, streams: endless(32768), want: repeat(32768, 2)},
 		{name: "单轮 65536", single: 65536, streams: endless(65536), want: repeat(65536, 1)},
-		{name: "能力码 91", single: 65536, official: true, streams: segments, want: []int64{32768, 65536}},
+		{name: "能力码 91、单轮 32768", single: 32768, official: true, streams: segments, want: []int64{32768, 65536}},
+		{name: "能力码 91、单轮 65536", single: 65536, official: true, streams: endless(65536), want: repeat(65536, 1), segmented: true},
 	} {
 		for prefix, change := range map[string]func(*GenerateRequest){
 			"long-":        func(*GenerateRequest) {},
 			"full-":        func(request *GenerateRequest) { request.LongOutput, request.FullOutput = false, true },
 			"抗截断关闭的 long-": func(request *GenerateRequest) { request.AntiTruncation = legacyOptions() },
 		} {
+			streams, want := test.streams, test.want
+			if test.segmented && prefix == "抗截断关闭的 long-" {
+				streams, want = segments, []int64{32768, 65536}
+			}
 			for _, client := range []int64{0, 16, 40000, 65536, 5000000} {
 				for _, floor := range []int64{0, 60000} {
 					name := fmt.Sprintf("%s/%s/客户端 %d/下限 %d", test.name, prefix, client, floor)
-					events, limits, _ := budgetRun(t, test.single, test.official, test.streams, func(request *GenerateRequest) {
+					events, limits, _ := budgetRun(t, test.single, test.official, streams, func(request *GenerateRequest) {
 						change(request)
 						request.MinOutputTokens = floor
 						if request.FullOutput {
@@ -89,9 +96,9 @@ func TestLongOutputTotalFixed(t *testing.T) {
 						}
 					})
 					summary := summarizeLong(events)
-					if !slices.Equal(limits, test.want) || summary.text != strings.Repeat("一段。", len(test.want)) ||
+					if !slices.Equal(limits, want) || summary.text != strings.Repeat("一段。", len(want)) ||
 						!slices.Equal(summary.finishes, []string{"max_tokens"}) || summary.usages[0].OutputTokens != 65536 {
-						t.Fatalf("%s：各轮上限 %v，期望 %v；%+v", name, limits, test.want, summary)
+						t.Fatalf("%s：各轮上限 %v，期望 %v；%+v", name, limits, want, summary)
 					}
 					if finish := rescueFinish(events); finish.ProviderReason != "" {
 						t.Fatalf("%s：写满总上限应如实结束：%+v", name, finish)
@@ -212,22 +219,22 @@ func TestLongOutputWastedRounds(t *testing.T) {
 		{name: "剩余额度差一点到256", single: 65536, streams: []string{
 			longStream(usageTextFrame("开头，", 10, 1000)), longStream(thought, longTextFrame(text, false), longFinishFrame(2, "", 10, 64281, 64546, 255)), "不应再发",
 		}, limits: []int64{65536, 64536}, text: "开头，" + text, finish: "max_tokens", uncounted: 255},
-		// 官网续写第一段只有思考、第二段断流：改用模拟续写从头写，第一段作废
-		{name: "官网续写只有思考就断流", single: 65536, official: true, streams: []string{
+		// 官网续写（单轮上限 49152，低于总上限）第一段只有思考、第二段断流：改用模拟续写从头写，第一段作废
+		{name: "官网续写只有思考就断流", single: 49152, official: true, streams: []string{
 			longStream(thought, longFinishFrame(22, "tok-1", 10, 0, 32778, 32768)), longStream(withUsage(thought, 0, 20000)), done,
-		}, limits: []int64{32768, 65536, 65536}, text: "写完了。", finish: "stop", uncounted: 52768},
+		}, limits: []int64{32768, 65536, 49152}, text: "写完了。", finish: "stop", uncounted: 52768},
 		// 官网续写的下一段接着同一次生成写：第一段的思考照计，第二段写到累计 65536 就结束（上游仍给续写 token 也不再发）
-		{name: "官网续写第一段只有思考", single: 65536, official: true, streams: []string{
+		{name: "官网续写第一段只有思考", single: 49152, official: true, streams: []string{
 			longStream(thought, longFinishFrame(22, "tok-1", 10, 0, 32778, 32768)), longStream(longTextFrame("正文。", false), longFinishFrame(22, "tok-2", 10, 32768, 32778)),
 			"不应再发",
 		}, limits: []int64{32768, 65536}, text: "正文。", finish: "max_tokens"},
 		// 官网续写有正文之后断流：两段的正文与思考都交给了客户端，照计
-		{name: "官网续写有正文之后断流", single: 65536, official: true, streams: []string{
+		{name: "官网续写有正文之后断流", single: 49152, official: true, streams: []string{
 			longStream(thought, longTextFrame("前半，", false), longFinishFrame(22, "tok-1", 10, 30000, 32778, 2768)),
 			longStream(thought, withUsage(longTextFrame("中间，", false), 1000, 500)), done,
 		}, limits: []int64{32768, 65536, 65536 - 32768 - 1500}, text: "前半，中间，写完了。", finish: "stop"},
 		// 官网续写中断后的思考耗尽重发照第一轮的上限 32768 发，写到它时总上限还没到，照样延长
-		{name: "官网续写中断后的思考耗尽重发", single: 65536, official: true, streams: []string{
+		{name: "官网续写中断后的思考耗尽重发", single: 49152, official: true, streams: []string{
 			longStream(thought, longFinishFrame(1, "", 10, 0, 30010, 30000)),
 			longStream(longTextFrame("上半。", false), longFinishFrame(2, "", 10, 32768, 32778)), done,
 		}, limits: []int64{32768, 32768, 32768}, text: "上半。写完了。", finish: "stop", uncounted: 30000},
@@ -505,10 +512,15 @@ func TestLongOutputWastedResume(t *testing.T) {
 		}, limits: []int64{65536, 64536, 64036, 63336}},
 		{name: "只有思考就遇 429", uncounted: 40000, streams: []string{regenStream(resumeQuotaTrailer, withUsage(thought, 0, 40000)), done}, limits: []int64{65536, 65536}},
 		{name: "官网续写只有思考、第二段发送就遇 429", official: true, streams: []string{longStream(thought, longFinishFrame(22, "tok-1", 10, 0, 32778, 32768)), "", done},
-			limits: []int64{32768, 65536, 65536}},
+			limits: []int64{32768, 65536, 49152}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			model, defaults := plainOfficialModel(65536, test.official)
+			single := int64(65536)
+			if test.official {
+				// 低于总上限：按官网分段
+				single = 49152
+			}
+			model, defaults := plainOfficialModel(single, test.official)
 			upstream := &longUpstream{streams: test.streams}
 			if test.official {
 				upstream.errs = map[int]error{1: &RPCError{Method: gcMethod, StatusCode: 429, Code: 8, Message: "Resource has been exhausted (e.g. check quota)."}}

@@ -178,9 +178,9 @@ func regenerationTestBudget(ctx context.Context) (context.Context, *Regeneration
 }
 
 // TestLongOutputRegenerationKeepsOfficialPlan 官网续写的第一轮还没交出任何事件就以函数调用格式错误结束时照常重新生成（换随机后缀）：
-// 重发的第一轮仍按续写计划编码（generation config field 46 为 1、省略根 field 11，末尾的 null 不发、根数组到 field 5 为止；没开工具的请求
-// 以工具类原因结束，抗截断范围内这次重新生成另在系统指令末尾加工具说明，根数组到 field 6），之后照常续写（官网续写的延长轮复制原请求，
-// 工具说明随之保留）；合并用量只含交出的这几轮
+// 重发的第一轮仍按续写计划编码（generation config field 46 为 1、省略根 field 11，末尾的 null 不发，系统指令带结束标记规则、根数组到 field 6 为止；
+// 没开工具的请求以工具类原因结束，抗截断范围内这次重新生成另在标记规则后面加工具说明），之后照常续写（官网续写的延长轮复制原请求，工具说明随之
+// 保留）；合并用量只含交出的这几轮
 // （被放弃那次的 777 不并进来），重新生成只占一次次数，续写轮数不占重新生成次数；被放弃那次不报告“第 1 轮结束”，
 // 进度只有交出的三轮（从重新生成的那次算起第 1 轮）
 func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
@@ -200,12 +200,15 @@ func TestLongOutputRegenerationKeepsOfficialPlan(t *testing.T) {
 	}
 	for index, call := range calls[:2] {
 		config := wireConfig(t, call.body)
-		if len(config) != 46 || config[45] != float64(1) || len(call.body) != 5+index {
+		if len(config) != 46 || config[45] != float64(1) || len(call.body) != 6 || !strings.Contains(fmt.Sprint(call.body[5]), endMarkerInstruction) {
 			t.Fatalf("第 %d 次发送（重新生成前后的第一轮）应按官网续写编码: config=%v body=%v", index+1, config, call.body)
 		}
 	}
 	hint := toolUnavailableHint + "\n" + toolUnavailableAnswerHint
-	if system := fmt.Sprint(calls[1].body[5]); !strings.Contains(system, hint) || calls[1].request.System != "" {
+	if strings.Contains(fmt.Sprint(calls[0].body[5]), hint) {
+		t.Fatalf("第一次发送不应带工具说明: %v", calls[0].body[5])
+	}
+	if system := fmt.Sprint(calls[1].body[5]); !strings.Contains(system, endMarkerInstruction+"\n"+hint) || calls[1].request.System != "" {
 		t.Fatalf("重新生成应在系统指令（只在线格式）末尾加工具说明: %s", system)
 	}
 	if fmt.Sprint(calls[2].body[5]) != fmt.Sprint(calls[1].body[5]) {

@@ -266,10 +266,10 @@ func tailRun(t *testing.T, upstream *longUpstream, request GenerateRequest) ([]E
 	return events, calls, progress, infos
 }
 
-// TestTailCheckFailsEmpty 失败退回（docs/anti-truncation.md 3.5.5）：核对轮什么都没写就发送失败（HTTP 500）、只有思考就写到单轮上限、以
+// TestTailCheckFailsEmpty 失败退回（docs/anti-truncation.md 3.5.5）：核对轮什么都没写就发送失败（HTTP 500、页面 NetworkError，同一轮原样再发一次后再失败）、只有思考就写到单轮上限、以
 // PROHIBITED_CONTENT 结束而没有正文、请求被 promptFeedback 拦截、发送时 429（允许救援换号）——都按核对前的 stop 结束（只有思考那一例也不是 max_tokens），
-// recovery 为 tail_kept,tail_failed,tail_unclosed，调用 2 次：不交出 ResumableError、不换号、不重发、不进拦截阶梯（没有 block_rewrite）；有错误的结束事件
-// 带原错误（CompletedTrailer）。long- 与 full-（加 FailureError：救不回时本来会返回错误）结果相同：结尾核对不会把模型表示写完的 stop 变成 partial 或错误
+// recovery 为 tail_kept,tail_failed,tail_unclosed，调用 2 次（前两种为 3 次，多一个标志 break_retry）：不交出 ResumableError、不换号、其他情形不重发、
+// 不进拦截阶梯（没有 block_rewrite）；有错误的结束事件带原错误（CompletedTrailer）。long- 与 full-（加 FailureError：救不回时本来会返回错误）结果相同：结尾核对不会把模型表示写完的 stop 变成 partial 或错误
 func TestTailCheckFailsEmpty(t *testing.T) {
 	quota := &RPCError{Method: "GenerateContent", StatusCode: http.StatusTooManyRequests, Code: 8, Message: "Resource has been exhausted (e.g. check quota)."}
 	internal := &RPCError{Method: "GenerateContent", StatusCode: http.StatusInternalServerError, Code: 13, Message: "internal error"}
@@ -280,8 +280,11 @@ func TestTailCheckFailsEmpty(t *testing.T) {
 		trailer bool
 		// reason 为停止原因里“结尾核对轮”与“，按核对前的 stop 结束”之间的部分（空为只核对前后缀）
 		reason string
+		// resent 为核对轮因传输失败没写出正文、同一轮原样再发了一次（以同一类断流再失败才退回）
+		resent bool
 	}{
-		{name: "HTTP 500 无帧", err: internal, trailer: true},
+		{name: "HTTP 500 无帧", err: internal, trailer: true, reason: "中途断开（流尾 HTTP 500）", resent: true},
+		{name: "发送时页面 NetworkError", err: sendNetwork, trailer: true, reason: "中途断开（页面读流报错）", resent: true},
 		{name: "只有思考就写到单轮上限", second: longStream(longTextFrame("想一想", true), longFinishFrame(2, "", 10, 0, 8197, 8187)), reason: "只有思考"},
 		{name: "PROHIBITED_CONTENT 无正文", second: longStream(longFinishFrame(8, "", 10, 0, 10)), reason: "被上游拦截（prohibited_content）"},
 		{name: "promptFeedback", second: longStream(`[null,[2]]`), trailer: true, reason: "被上游拦截（prompt_other）"},
@@ -297,6 +300,11 @@ func TestTailCheckFailsEmpty(t *testing.T) {
 				if test.err != nil {
 					upstream.errs = map[int]error{1: test.err}
 				}
+				wantCalls, recovery := 2, "recovered:tail_fence;tail_kept,tail_failed,tail_unclosed"
+				if test.resent {
+					upstream.errs[2] = test.err
+					wantCalls, recovery = 3, "recovered:tail_fence,interrupted;break_retry,tail_kept,tail_failed,tail_unclosed"
+				}
 				request := rescueRequest("")
 				if full {
 					request = fullRequest("")
@@ -305,11 +313,11 @@ func TestTailCheckFailsEmpty(t *testing.T) {
 				request.ResumeSwitch = true
 				events, calls, progress, _ := tailRun(t, upstream, request)
 				summary, finish, result := summarizeLong(events), rescueFinish(events), rescueResult(progress)
-				if len(calls) != 2 || summary.text != tailU || len(summary.errs) != 0 || len(summary.finishes) != 1 || finish.FinishReason != "stop" ||
+				if len(calls) != wantCalls || summary.text != tailU || len(summary.errs) != 0 || len(summary.finishes) != 1 || finish.FinishReason != "stop" ||
 					finish.ProviderReason != "" || len(summary.usages) != 1 {
 					t.Fatalf("调用=%d 汇总=%+v 结束=%+v", len(calls), summary, finish)
 				}
-				if result.Recovery != "recovered:tail_fence;tail_kept,tail_failed,tail_unclosed" || result.Result != "recovered" ||
+				if result.Recovery != recovery || result.Result != "recovered" ||
 					!strings.HasPrefix(result.Stop, "结尾核对轮"+test.reason) || !strings.HasSuffix(result.Stop, "，按核对前的 stop 结束") {
 					t.Fatalf("结果 = %+v", result)
 				}
@@ -743,7 +751,10 @@ func TestTailCheckVerdict(t *testing.T) {
 		{name: "读不出的结束原因", modify: func(o *roundOutcome, _ *rescueRun, _ *longOutputPlan, _ *GenerateRequest) { o.unreadable = true }, left: 1000},
 		{name: "没有可见正文", modify: func(o *roundOutcome, _ *rescueRun, _ *longOutputPlan, _ *GenerateRequest) { o.visible = 0 }, left: 1000},
 		{name: "兜底信号还没消费", left: 1000, pending: true},
-		{name: "官网续写", modify: func(_ *roundOutcome, _ *rescueRun, p *longOutputPlan, _ *GenerateRequest) { p.official = true }, left: 1000},
+		{name: "官网续写", modify: func(_ *roundOutcome, _ *rescueRun, p *longOutputPlan, _ *GenerateRequest) { p.official = true }, left: 1000, sent: true},
+		{name: "官网续写的前几段交出过调用", modify: func(o *roundOutcome, _ *rescueRun, p *longOutputPlan, _ *GenerateRequest) {
+			p.official, o.called = true, true
+		}, left: 1000},
 		{name: "结构化输出", modify: func(_ *roundOutcome, _ *rescueRun, p *longOutputPlan, _ *GenerateRequest) { p.structured = true }, left: 1000},
 		{name: "必须调用", modify: func(_ *roundOutcome, _ *rescueRun, _ *longOutputPlan, r *GenerateRequest) {
 			r.Tools.ToolConfig.Mode = "required"
@@ -876,8 +887,10 @@ func TestTailCheckGate(t *testing.T) {
 		name, base, text   string
 		complete, moreTrue bool
 		noMarker           bool
-		want               string
-		dropped, trimmed   int
+		// keep 为 shapeGate.keep，kept 为因它照样放行（不算收住了结构，passed 为假）
+		keep, kept       bool
+		want             string
+		dropped, trimmed int
 	}{
 		{name: "闭合加标记", text: "\n```\n[[END]]", complete: true, want: "\n```\n[[END]]"},
 		{name: "只回标记", text: "\n[[END]]", complete: true, want: "\n[[END]]"},
@@ -899,13 +912,18 @@ func TestTailCheckGate(t *testing.T) {
 		{name: "粘在行末的闭合栅栏（stop）", base: "步骤：\n- ```bash\nnpm i", text: "```\n[[END]]", complete: true, want: "\n[[END]]",
 			dropped: len("```")},
 		{name: "列表里的栅栏补了换行（没以 stop 结束）", base: "步骤：\n- ```bash\nnpm i", text: "\n```", want: "\n```"},
+		{name: "照样放行：没以 stop 结束写到一半", keep: true, kept: true, text: "\n// x\n```\n补充：", want: "\n// x\n```\n补充："},
+		{name: "照样放行：前言但没收住", keep: true, kept: true, text: "好的：\n旁白", want: "好的：\n旁白"},
+		{name: "照样放行：只有闭合照旧", keep: true, text: "\n```", want: "\n```"},
+		{name: "照样放行：前言照旧去掉", keep: true, text: "好的：\n```", want: "\n```", trimmed: len("好的：")},
+		{name: "照样放行只管没以 stop 结束的", keep: true, text: "旁白。\n[[END]]", complete: true, want: "\n[[END]]", dropped: len("旁白。")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			base := test.base
 			if base == "" {
 				base = tailU
 			}
-			gate := &shapeGate{base: base, before: replytail.Classify("", base), marker: !test.noMarker}
+			gate := &shapeGate{base: base, before: replytail.Classify("", base), marker: !test.noMarker, keep: test.keep}
 			if test.base == "" {
 				gate.before = before
 			}
@@ -913,8 +931,8 @@ func TestTailCheckGate(t *testing.T) {
 			if got != test.want || gate.dropped != test.dropped || gate.trimmed != test.trimmed || gate.changed() != (test.dropped > 0 || test.trimmed > 0) {
 				t.Fatalf("放行 %q（丢 %d、去前言 %d），期望 %q（%d、%d）", got, gate.dropped, gate.trimmed, test.want, test.dropped, test.trimmed)
 			}
-			// passed：真放行了回复（收住了结构，或包裹 more=true），接缝扣着的非正文事件只跟着这样的回复交出；空白、只回标记、被丢掉的回复不算
-			if passed := test.dropped == 0 && strings.TrimSpace(strings.ReplaceAll(test.want, endMarkerText, "")) != ""; gate.passed != passed {
+			// passed：真放行了回复（收住了结构，或包裹 more=true），接缝扣着的非正文事件只跟着这样的回复交出；空白、只回标记、被丢掉与因 keep 放行的回复不算
+			if passed := test.dropped == 0 && !test.kept && strings.TrimSpace(strings.ReplaceAll(test.want, endMarkerText, "")) != ""; gate.passed != passed {
 				t.Fatalf("passed = %v，期望 %v", gate.passed, passed)
 			}
 		})
@@ -1192,14 +1210,19 @@ func TestTailCheckTildeDivider(t *testing.T) {
 	runParityCases(t, cases)
 }
 
-// TestTailCheckExcluded 回归：排除的模式与默认关掉结尾核对时逐字节相同（调用次数、每次请求、客户端正文、结束与 recovery 都一样）：官网续写计划、官网续写
-// 中途断开之后、结构化输出、tool_choice=required、正文开了栅栏后接函数调用、命中停止序列、出现过 MALFORMED_RESPONSE（另写 LT2）、策略提示帧嫌疑、
+// TestTailCheckExcluded 回归：排除的模式与默认关掉结尾核对时逐字节相同（调用次数、每次请求、客户端正文、结束与 recovery 都一样）：官网续写的前一段交出过
+// 调用、结构化输出（含官网续写计划）、tool_choice=required、正文开了栅栏后接函数调用、命中停止序列、出现过 MALFORMED_RESPONSE（另写 LT2）、策略提示帧嫌疑、
 // ANTI_TRUNCATION_MAX_ROUNDS=0（包裹的 W2 也不写 LT2）、抗截断关闭的 long-
 func TestTailCheckExcluded(t *testing.T) {
 	stop := longFinishFrame(1, "", 10, 5, 15)
 	open := "示例：\n```go\nx := 1"
-	// official 把总上限设到 32768 以上：能力码 91 的模型建官网续写计划
+	// official 把总上限设到 32768 以上：能力码 91、单轮上限 32768 的模型建官网续写计划，结构化输出不论单轮上限都建
 	official := func(request *GenerateRequest) { request.LongOutputDefaultTokens = 65536 }
+	argonTools := func() (Model, GenerationDefaults) {
+		model, defaults := continuedModel(32768, true)
+		model.Capabilities["function_declarations"] = true
+		return model, defaults
+	}
 	tools := func(mode string) func(*GenerateRequest) {
 		return func(request *GenerateRequest) {
 			request.Tools = Tools{Functions: []FunctionDeclaration{{Name: "lookup", Parameters: []byte(`{"type":"object"}`)}}}
@@ -1214,11 +1237,17 @@ func TestTailCheckExcluded(t *testing.T) {
 		calls   int
 		skip    []string
 	}{
-		{name: "官网续写计划", model: longArgonModel, streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,
-			modify: official},
-		{name: "官网续写中途断开之后", model: longArgonModel, streams: []string{
-			longStream(longTextFrame(open, false)), longStream(longTextFrame("\ny := 2", false), stop),
-		}, calls: 2, modify: official},
+		{name: "官网续写的前一段交出过调用", model: argonTools, streams: []string{
+			longStream(guardCallFrame, longFinishFrame(22, "tok-1", 100, 50, 150)), longStream(longTextFrame(open+"\n"+endMarkerText, false), stop),
+		}, calls: 2, modify: func(request *GenerateRequest) {
+			official(request)
+			request.Tools = guardTools("auto", "", false)
+		}},
+		{name: "官网续写计划，结构化输出", model: longArgonModel, streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,
+			modify: func(request *GenerateRequest) {
+				official(request)
+				request.Config.ResponseMIMEType = "application/json"
+			}},
 		{name: "结构化输出", streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,
 			modify: func(request *GenerateRequest) { request.Config.ResponseMIMEType = "application/json" }},
 		{name: "必须调用", model: toolRescueModel, streams: []string{longStream(longTextFrame(open+"\n"+endMarkerText, false), stop)}, calls: 1,

@@ -621,12 +621,12 @@ func TestAutoToolContinuationResume(t *testing.T) {
 	}
 }
 
-// autoOfficialSetup 返回有官网续写能力（能力码 91）且带三种内置工具能力的模型环境（单轮上限 65536，续写总上限 1048576）
+// autoOfficialSetup 返回有官网续写能力（能力码 91）且带三种内置工具能力的模型环境（单轮上限 32768：总上限更大时按官网分段；续写总上限 1048576）
 func autoOfficialSetup() autoFallbackSetup {
 	model, _ := autoToolModel("argon-auto")
-	model.OutputTokenLimit = 65536
+	model.OutputTokenLimit = 32768
 	model.Capabilities["output_continuation"] = true
-	defaults := GenerationDefaults{MaxOutputTokens: 65536, ContinuedOutputTokens: 1048576}
+	defaults := GenerationDefaults{MaxOutputTokens: 32768, ContinuedOutputTokens: 1048576}
 	return autoFallbackSetup{model: &model, defaults: &defaults}
 }
 
