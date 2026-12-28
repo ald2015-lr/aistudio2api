@@ -591,6 +591,38 @@ func (run *extraRun) shareFirst(ctx context.Context, groups aistudio.AccountCand
 	return run.take(ctx, "")
 }
 
+// startedCount 返回这一轮能服务该模型、已启动、没冷却的热 Worker 数，空闲与忙碌都算（占位数按它算，见 pool_wait.go）：idle、busy 为主分组的
+// 空闲与忙碌热 Worker。借用生效时能借的补充池 Worker 也算；忙碌的 L 留在主分组的 WarmBusy 里（见 strip），主号池的忙碌数改用不含它们的 mainBusy，
+// 每个 Worker 只算一次
+func (run *extraRun) startedCount(ctx context.Context, idle int, busy int) int {
+	if run == nil || !run.active {
+		return idle + busy
+	}
+	hot := run.hotGroups(ctx)
+	return idle + run.mainBusy + len(hot.WarmReady) + len(hot.WarmAvailable) + len(hot.WarmBusy)
+}
+
+// startedWithExcluded 与 startedCount 相同，换号时排除的账号（selection.ExcludedAccountIDs）也算：占位由整个号池共用，失败之后没有冷却的账号照样是
+// 槽位、别的请求用得上，只按这个请求还能用的账号算时，换过号的请求看到的上限偏小。去掉排除列表另分一次类，不动 ext 这一轮的状态；warm、failed 为这一轮
+// 已就绪的 Worker 与本次选号启动失败的账号
+func (service *trackedService) startedWithExcluded(
+	ctx context.Context, ext *extraRun, selection aistudio.AccountSelection, warm []string, failed map[string]struct{},
+) int {
+	selection.ExcludedAccountIDs = nil
+	// 分类出错（模型不在路由号池的目录里，只能由补充池服务）时主分组按空处理，与 acquireLease 相同
+	groups, _ := service.pool.ClassifyCandidates(ctx, selection, warm)
+	groups.WarmReady = excludeAccountIDs(groups.WarmReady, failed)
+	groups.WarmAvailable = excludeAccountIDs(groups.WarmAvailable, failed)
+	groups.WarmBusy = excludeAccountIDs(groups.WarmBusy, failed)
+	if ext != nil {
+		whole := *ext
+		whole.selection.ExcludedAccountIDs, whole.hot, whole.hotDone = nil, aistudio.AccountCandidateGroups{}, false
+		ext = &whole
+	}
+	ext.strip(&groups)
+	return ext.startedCount(ctx, len(groups.WarmReady)+len(groups.WarmAvailable), len(groups.WarmBusy))
+}
+
 // overflowReason 为 overflow 方式的触发条件（O1）：额度 429 之后只能用已启动的 Worker、主号池热 Worker 都在忙、主号池没有能立即用的
 // （全部冷却、没有候选、只剩忙碌的备用号），或本次选号已排队满门槛；返回写进进度的原因。主号池按不含 L 的主分组判断（忙碌的 L 虽留在
 // WarmBusy 里，也不算主号池的热 Worker）

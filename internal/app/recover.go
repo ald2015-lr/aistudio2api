@@ -53,5 +53,5 @@ func leaseAccountLabel(lease *aistudio.AccountLease) string {
 // forwardEventsPrologueHook 非空时 forwardEvents 在注册清理之后、前置步骤之前以请求 ID 调用它，只供测试在前置步骤注入 panic
 var forwardEventsPrologueHook atomic.Pointer[func(requestID string)]
 
-// startGeneratePanicHook 非空时 startGenerate 在登记请求之后以请求 ID 调用它，只供测试在这一段注入 panic
+// startGeneratePanicHook 非空时 startGenerate 在登记请求之后以请求 ID 调用它，只供测试在这一段注入 panic 或耗时
 var startGeneratePanicHook atomic.Pointer[func(requestID string)]

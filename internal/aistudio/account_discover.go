@@ -121,6 +121,16 @@ func (p *AccountPool) SetPerAccountConcurrency(limit int) {
 	p.mu.Unlock()
 }
 
+// PerAccountConcurrency 返回单账户并发上限（PER_ACCOUNT_CONCURRENCY）：调用方据此把账户数换算成槽位数
+func (p *AccountPool) PerAccountConcurrency() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.perAccountConcurrency
+}
+
 // ClassifyCandidatesCached 只按内存中的账户状态分类候选，不读磁盘、不等待运行态文件锁。
 // 供预热这类可以容忍状态稍旧的场景使用：启动阶段大量账户正在同步目录并持有锁，
 // 带刷新的 ClassifyCandidates 会被逐个拖住，导致预热长时间停滞

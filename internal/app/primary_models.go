@@ -38,8 +38,8 @@ import (
 //   - 每次额度失败后紧接着的那次选号只用已启动的 Worker（withoutColdStart）：不现场冷启动备用账号，只有备用账号时为其中一个发起
 //     后台扩容后立即返回；额度失败单独计数，不计入连续失败上限，也不退避；
 //   - 结束时按 PrimaryQuotaError 返回（对外 429 + Retry-After，规则见 primaryQuotaRetryAt）；
-//   - 流式请求在请求自己现场冷启动期间推迟写出响应头（最多推迟排队预算能抵扣的启动时长，且不超过开始等首个事件后 50 秒），
-//     启动后才遇到的额度不足通常同样以 HTTP 429 返回（见 holdStreamStart）。
+//   - 流式请求从开始就扣住响应头，直到首个事件或 50 秒（与其他带排队上限的请求相同，见 pool_wait.go），现场冷启动后才遇到的额度不足通常
+//     同样以 HTTP 429 返回；响应头已写出、还没有内容时以额度不足结束的，等一会儿用同一个模型再来一轮。
 // 第一次尝试照常可以现场冷启动一个备用账号（还不知道它有没有额度）；额度以外的失败与普通主用模型相同，换到的 Worker 因额度以外的
 // 原因失败后，下一次选号同样按普通规则（可能现场冷启动）。
 //
@@ -222,10 +222,11 @@ func (service *trackedService) primaryPolicyFor(pool aistudio.PoolScope, model s
 	}
 }
 
-// StreamStartWait 返回流式请求写出响应头前等待首个事件的下限：主用模型为所在号池列表的排队上限加余量。预算按请求计，失败的尝试
-// 与退避都计入截止时间，排队超限与 Ultra 主用模型额度不足的 429 在这之前以 HTTP 状态返回，不是 200 之后的流内错误。请求自己现场
-// 冷启动延后截止时间时，Ultra 主用模型另外通过 aistudio.StreamStartHold 推迟写出响应头（见 holdStreamStart）；普通号池的主用模型
-// 在现场冷启动或候选冷却而延后截止时间时仍可能是流内错误。号池取请求 context 里的号池（/ultra 与
+// StreamStartWait 返回流式请求写出响应头前等待首个事件的下限：主用模型为所在号池列表的排队上限加余量。带排队上限的请求从开始就扣住响应头、
+// 只受 API 层 50 秒的总上限约束（见 pool_wait.go 的 pin），这个下限只在没有扣住时起作用：排队上限为 0 的请求，以及 MODEL_FALLBACKS 改用的
+// 目标模型（从改用时刻起按它重新等）。目标模型的运行里，预算按请求计，失败的尝试与退避都计入截止时间，排队超限与 Ultra 主用模型额度不足的
+// 429 在这之前以 HTTP 状态返回，不是 200 之后的流内错误；请求自己现场冷启动延后截止时间时，Ultra 主用模型另外通过 aistudio.StreamStartHold
+// 推迟写出响应头（见 holdStreamStart）；普通号池的主用模型在现场冷启动或候选冷却而延后截止时间时仍可能是流内错误。号池取请求 context 里的号池（/ultra 与
 // 普通路径的标记，见 api.poolScopeMiddleware）；模型名是 API 层解析好的规范 ID，这里不再解析别名（那要在热路径上拿账户池锁）
 //
 // 其他模型（不在请求号池对应的列表里）按 其他模型排队上限（OTHER_QUEUE_WAIT）与出口限流判定成立期间的出口排队上限
@@ -343,6 +344,9 @@ type leaseWaitBudget struct {
 	// 请求自己现场冷启动时推迟写出响应头；streamHeld 为进行中的现场冷启动是否推迟了写出响应头（beginColdStart 设置，creditColdStart 清除）
 	streamHold *aistudio.StreamStartHold
 	streamHeld bool
+	// pw 为首个事件之前的等待状态（见 pool_wait.go）：响应头已写出的请求持有占位时截止时间延到最晚一轮，截止时间已过时先问它要不要占位；
+	// 不套用的请求（见 poolWait.attach）为 nil
+	pw *poolWait
 }
 
 type leaseWaitBudgetKey struct{}
@@ -361,9 +365,15 @@ func leaseWaitBudgetFromContext(ctx context.Context) *leaseWaitBudget {
 	return budget
 }
 
-// deadline 返回排队截止时间：其他模型的请求不在选号里时（awaySince 不为零）截止时间随时间延后，剩余的排队预算保持不变
+// deadline 返回排队截止时间：其他模型的请求不在选号里时（awaySince 不为零）截止时间随时间延后，剩余的排队预算保持不变；
+// 响应头已写出、持有占位的请求延到最晚一轮（见 pool_wait.go）
 func (budget *leaseWaitBudget) deadline() time.Time {
-	return budget.startedAt.Add(budget.limit + budget.coldStart + budget.cooling + budget.egress + budget.outside + budget.away())
+	return budget.pw.bound(budget.startedAt.Add(budget.limit + budget.credited()))
+}
+
+// credited 返回不计入排队上限的时长合计：现场冷启动抵扣、冷却等待，以及其他模型的出口排队与不在排队的时长
+func (budget *leaseWaitBudget) credited() time.Duration {
+	return budget.coldStart + budget.cooling + budget.egress + budget.outside + budget.away()
 }
 
 // away 返回进行中的这一段不在排队的时长（正在选号时为 0）
@@ -442,7 +452,8 @@ func (budget *leaseWaitBudget) beginAttempt() {
 	}
 }
 
-// holdStreamStart 让 Ultra 主用模型的流式请求在自己现场冷启动时推迟写出响应头（hold 来自请求 context，非流式请求为 nil）：
+// holdStreamStart 让 Ultra 主用模型的流式请求在自己现场冷启动时推迟写出响应头（hold 来自请求 context，非流式请求为 nil）。源模型的运行从开始就
+// 扣住响应头（见 pool_wait.go 的 pin），这里记下的延长只对 MODEL_FALLBACKS 改用的目标模型起决定作用：
 // API 层写出响应头前只等 StreamStartWait（排队上限加余量），第一次尝试现场冷启动备用账号要 10–30 秒以上，启动结束后才回的额度 429
 // 原先成了 200 之后的流内错误，客户端与中转拿不到 429 和 Retry-After。启动进行中写出响应头前的等待先延后这次启动还能抵扣的时长，
 // 启动结束后改为按抵扣的时长延后，与排队截止时间同步：截止时间之前的 429 都以 HTTP 状态返回。推迟的总时长不超过抵扣的上限
@@ -495,7 +506,8 @@ func (budget *leaseWaitBudget) creditColdStart(elapsed time.Duration, limit time
 
 // wait 在截止时间前等待调度信号、兜底复查或请求取消：没有预算时与 waitScheduling 相同；等待原因是冷却时同样不限时，
 // 等待的时间延后截止时间；截止时间已过时立即返回 CapacityBusyError；兜底复查计时器到期时刚好过了截止时间同样返回；
-// 被调度信号唤醒时返回 nil，让调用方再复查一次候选
+// 被调度信号唤醒时返回 nil，让调用方再复查一次候选。返回 CapacityBusyError 之前先问能不能占位（poolWait.stay：响应头已写出、还没有
+// 内容的请求），能时按新的截止时间继续等
 func (budget *leaseWaitBudget) wait(ctx context.Context, changed <-chan struct{}, delay time.Duration, reason string) error {
 	if budget == nil {
 		return waitScheduling(ctx, changed, delay)
@@ -521,7 +533,10 @@ func (budget *leaseWaitBudget) wait(ctx context.Context, changed <-chan struct{}
 	}
 	remaining := budget.remaining()
 	if remaining <= 0 {
-		return budget.exhausted(reason)
+		if !budget.pw.stay(reason) {
+			return budget.exhausted(reason)
+		}
+		remaining = budget.remaining()
 	}
 	timer := time.NewTimer(min(delay, remaining))
 	defer timer.Stop()
@@ -531,15 +546,15 @@ func (budget *leaseWaitBudget) wait(ctx context.Context, changed <-chan struct{}
 	case <-changed:
 		return nil
 	case <-timer.C:
-		if budget.expired() {
+		if budget.expired() && !budget.pw.stay(reason) {
 			return budget.exhausted(reason)
 		}
 		return nil
 	}
 }
 
-// exhausted 构造排队超限错误：已排队为总耗时减去现场冷启动、冷却等待与（其他模型的）出口排队和不在排队的时长，
-// 建议重试间隔为排队上限（为 0 时 5s），限定在 1s 到 30s
+// exhausted 构造排队超限错误：已排队为总耗时减去现场冷启动、冷却等待与（其他模型的）出口排队和不在排队的时长；上限为实际用的那个
+// （持有占位、等到了最晚一轮时为到那时为止的排队时长，否则为配置的排队上限）；建议重试间隔仍按配置的排队上限（为 0 时 5s），限定在 1s 到 30s
 func (budget *leaseWaitBudget) exhausted(reason string) error {
 	retry := budget.limit
 	if retry <= 0 {
@@ -547,10 +562,13 @@ func (budget *leaseWaitBudget) exhausted(reason string) error {
 	}
 	retry = min(max(retry, primaryRetryMin), primaryRetryMax)
 	now := time.Now()
-	elapsed := now.Sub(budget.startedAt)
+	elapsed, credited, limit := now.Sub(budget.startedAt), budget.credited(), budget.limit
+	if budget.pw.holding() {
+		limit = max(budget.deadline().Sub(budget.startedAt)-credited, 0).Round(time.Second)
+	}
 	return &aistudio.CapacityBusyError{
 		ModelID: budget.modelID, Pool: budget.pool, Reason: reason,
-		Waited: max(elapsed-budget.coldStart-budget.cooling-budget.egress-budget.outside-budget.away(), 0), Limit: budget.limit,
+		Waited: max(elapsed-credited, 0), Limit: limit,
 		Elapsed: elapsed, ColdStart: budget.coldStart - budget.expansion, Expansion: budget.expansion,
 		Attempt: budget.attempts, Until: now.Add(retry),
 	}
@@ -624,15 +642,24 @@ type primaryQuotaTracker struct {
 	// resume 为这次运行带着续写状态（救援换号：full- 交出续写状态之后、long- 的续写运行，docs/anti-truncation.md 3.12.2）：以额度不足等结束时
 	// 不对外返回这个错误，按失败方式结束（见 finishResumeState），结束日志不写“立即返回 429”，优先于 fallback
 	resume bool
+	// pw 为首个事件之前的等待状态（见 pool_wait.go）：响应头已写出的请求以这些原因结束后可能再来一轮，结束日志不写“立即返回 429”
+	pw *poolWait
 }
 
-// ending 返回这次运行以额度不足（及候选全部冷却、额度试探暂停、排队超限）结束选号时日志结尾的口径
+// ending 返回这次运行以额度不足（及候选全部冷却、额度试探暂停、等额度试探结果超限）结束选号时日志结尾的口径
 func (tracker *primaryQuotaTracker) ending() quotaEnding {
+	return tracker.endingFor(true)
+}
+
+// endingFor 与 ending 相同，fallbackApplies 为假时（出口限流、出口限速排队超限不交给 MODEL_FALLBACKS）不看 fallback
+func (tracker *primaryQuotaTracker) endingFor(fallbackApplies bool) quotaEnding {
 	switch {
 	case tracker.resume:
 		return quotaEndResume
-	case tracker.fallback:
+	case tracker.fallback && fallbackApplies:
 		return quotaEndFallback
+	case tracker.pw.waits(time.Now()):
+		return quotaEndRerun
 	}
 	return quotaEndReturn
 }
@@ -812,6 +839,10 @@ const modelFallbackEnding = "结束这个模型的选号，交给 MODEL_FALLBACK
 // 结尾（代替“立即返回 429/503”）：请求不按这个错误返回，结果看紧接着的 `救援换号 | 未换成：<原因>，交出已写内容`（失败方式 error 时为按配置返回错误）一行
 const resumeSwitchEnding = "救援换号换不成，按失败方式结束"
 
+// poolWaitEnding 为响应头已写出、还没有内容的请求（见 pool_wait.go）以额度不足、候选全部冷却、额度试探或出口原因结束选号时日志的结尾
+// （代替“立即返回 429”）：要不要再来一轮看紧接着的 `已回 200 还没有内容，…后再试` 一行，没有时按这个错误在流内返回
+const poolWaitEnding = "结束这次选号，可能稍后再试"
+
 // quotaEnding 为以额度不足（及候选全部冷却、额度试探暂停、排队超限）结束选号时日志结尾的口径
 type quotaEnding uint8
 
@@ -822,6 +853,8 @@ const (
 	quotaEndFallback
 	// quotaEndResume 为带着续写状态，按失败方式结束（resumeSwitchEnding）
 	quotaEndResume
+	// quotaEndRerun 为响应头已写出、还没有内容，可能用同一个模型再来一轮（poolWaitEnding）
+	quotaEndRerun
 )
 
 // text 返回结尾：direct 为对外直接返回时的写法；fallbackApplies 为假时（出口限流、排队超限等不交给 MODEL_FALLBACKS 的结束）交给 MODEL_FALLBACKS
@@ -832,6 +865,8 @@ func (ending quotaEnding) text(direct string, fallbackApplies bool) string {
 		return resumeSwitchEnding
 	case ending == quotaEndFallback && fallbackApplies:
 		return modelFallbackEnding
+	case ending == quotaEndRerun:
+		return poolWaitEnding
 	}
 	return direct
 }
@@ -893,6 +928,10 @@ func normalQuotaSwitchMessage(tracker *primaryQuotaTracker, kind string, sameAcc
 // ending 为结尾的口径（见 quotaEnding）
 func primaryAllCoolingMessage(cooling *aistudio.AllCoolingError, ending quotaEnding) string {
 	if cooling.Parked {
+		if ending == quotaEndRerun {
+			// 只能靠人工验证恢复，不再来一轮
+			ending = quotaEndReturn
+		}
 		return "Ultra 主用模型候选都在等人工验证账号（需要验证账号的暂停，不会自行恢复），" + ending.text("立即返回 503", true)
 	}
 	return "Ultra 主用模型候选全部冷却，" + ending.text("立即返回 429", true) + " | 最早恢复=" + retryAfterText(cooling.Until)

@@ -180,10 +180,10 @@ func TestOverloadLegacyPublic(t *testing.T) {
 	expectLegacyOff(t, env.guard)
 }
 
-// TestOverloadLegacyStream 现状追踪 B4–B7（两项都为 0，流式，每次约 2s 才回 503）：没有排队预算（B4、B7）与主用模型排队上限 1s（B6）时
-// 10s 先回 200 推流，之后的过载在流内返回，与旧版同样的错误事件（没有重试提示）；OTHER_QUEUE_WAIT=30s（B5）时尝试进行中一直扣住响应头，
-// 最后按 HTTP 503 返回旧版正文。访问日志都按 503 记。B8（每次 11s，50s 总上限先回 200）与 B5 同一机制，只是更慢，不另跑。
-// 每一行在 synctest 气泡里按假时钟走（t.Parallel 留在气泡外；公开 API 经内存管道，见 newOverloadBubbleEnv）：B4、B6、B7 的响应头正好在
+// TestOverloadLegacyStream 现状追踪 B4–B7（两项都为 0，流式，每次约 2s 才回 503）：没有排队预算（B4、B7）时 10s 先回 200 推流，之后的过载在流内
+// 返回，与旧版同样的错误事件（没有重试提示）；带排队上限的请求（OTHER_QUEUE_WAIT=30s 的 B5、主用模型排队上限 1s 的 B6）一直扣住响应头
+// （见 pool_wait.go），最后按 HTTP 503 返回旧版正文。访问日志都按 503 记。B8（每次 11s，50s 总上限先回 200）与 B5 同一机制，只是更慢，不另跑。
+// 每一行在 synctest 气泡里按假时钟走（t.Parallel 留在气泡外；公开 API 经内存管道，见 newOverloadBubbleEnv）：B4、B7 的响应头正好在
 // 10s 时写出，用时断言由 9.5s～11s 收紧为正好 10s。原先按墙钟计，10s 的写出定时器到期之后、或客户端收到响应头之后记下用时之前，一次 1s 的
 // 调度、GC 或写盘停顿就让用时超过 11s 而失败。B5 与它们共用同一段代码，一起放进气泡（上游每次 2s 的假耗时在假时钟下走完）
 func TestOverloadLegacyStream(t *testing.T) {
@@ -199,7 +199,7 @@ func TestOverloadLegacyStream(t *testing.T) {
 	}{
 		{name: "B4 Chat", protocol: "chat", latency: 2 * time.Second, stream: true, want: "data: " + overloadOldBodies["chat"]},
 		{name: "B5 Chat OTHER_QUEUE_WAIT=30s", protocol: "chat", latency: 2 * time.Second, other: 30 * time.Second, want: overloadOldBodies["chat"]},
-		{name: "B6 Chat 主用模型排队上限 1s", protocol: "chat", latency: 2200 * time.Millisecond, primary: time.Second, stream: true, want: "data: " + overloadOldBodies["chat"]},
+		{name: "B6 Chat 主用模型排队上限 1s", protocol: "chat", latency: 2200 * time.Millisecond, primary: time.Second, want: overloadOldBodies["chat"]},
 		{name: "B7 Messages", protocol: "messages", latency: 2 * time.Second, stream: true, want: "event: error\ndata: " + overloadOldBodies["messages"]},
 	} {
 		t.Run(test.name, func(t *testing.T) {

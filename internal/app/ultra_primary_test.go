@@ -1143,7 +1143,8 @@ func TestUltraPrimaryWarmOnlySelection(t *testing.T) {
 }
 
 // TestUltraPrimaryStreamHoldDuringColdStart Ultra 主用模型的流式请求第一次尝试现场冷启动备用账号：启动期间写出响应头前的等待一直保持
-// （API 层不写出响应头），启动结束后按启动时长延后，启动后才遇到的额度不足仍以 HTTP 429 返回；普通号池的主用模型不推迟（行为不变）
+// （API 层不写出响应头），启动结束后按启动时长延后，启动后才遇到的额度不足仍以 HTTP 429 返回；普通号池的主用模型不按冷启动延后，与其他带排队上限的
+// 请求一样从开始就扣住响应头、只受 API 层的总上限约束（见 pool_wait.go）
 func TestUltraPrimaryStreamHoldDuringColdStart(t *testing.T) {
 	const launch = 600 * time.Millisecond
 	// watchLaunch 统计冷启动开始时写出响应头前的等待保持着的次数（只有请求自己的现场冷启动会保持）
@@ -1193,12 +1194,10 @@ func TestUltraPrimaryStreamHoldDuringColdStart(t *testing.T) {
 			t.Fatalf("text=%q err=%v 用时 %s，期望现场冷启动 A 后完成", text, err, elapsed)
 		}
 		if extension, starting := hold.State(); held.Load() != 0 || extension != 0 || starting {
-			t.Fatalf("普通号池的主用模型不应推迟写出响应头：保持 %d 次，延长 %s，进行中=%v", held.Load(), extension, starting)
+			t.Fatalf("普通号池的主用模型不应按冷启动延后写出响应头：保持 %d 次，延长 %s，进行中=%v", held.Load(), extension, starting)
 		}
-		select {
-		case <-hold.Changed():
-			t.Fatal("普通号池的主用模型不应改动等待延长记录")
-		default:
+		if limit := hold.Limit(time.Now(), 0); limit < time.Hour {
+			t.Fatalf("写出响应头前的等待 = %s，期望扣住到 API 层的总上限", limit)
 		}
 	})
 }

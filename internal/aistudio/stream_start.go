@@ -14,7 +14,7 @@ import (
 // （见 api.awaitStreamStart）：推迟的总时长不超过排队预算能抵扣的启动时长（INIT_TIMEOUT），抵扣用完后的启动不再推迟；API 层另把
 // 推迟限制在开始等首个事件后 50 秒内（api.streamStartHoldMax），免得前面的反向代理按读超时断开。
 // 只有需要这样做的请求（Ultra 主用模型，见 app 包 primary_models.go；不在主用列表里的模型用 Extend 与 BeginAway/EndAway，
-// 见 other_queue.go；模型过载的试探、收紧与刹车中的请求用 Pin/Unpin，见 overload_run.go）由生成服务调用；API 层只为流式请求创建，
+// 见 other_queue.go；带排队上限的请求从开始就用 Pin 扣住，见 pool_wait.go，模型过载的试探、收紧与刹车中的请求同样，见 overload_run.go）由生成服务调用；API 层只为流式请求创建，
 // 同一时间只有一个等待方；API 层按等待到期写出响应头时经 CommitIfDue 记下，生成服务据 Committed 知道之后的错误只能放进流里。
 // nil 安全：方法都可以在 nil 上调用
 type StreamStartHold struct {
@@ -236,8 +236,8 @@ func (hold *StreamStartHold) CapRemaining(now time.Time) (time.Duration, bool) {
 }
 
 // Pin 扣住响应头（计数，与不在排队的一段、现场冷启动各自计数，Unpin 撤销一次）：扣住期间 API 层不按等待到期写出响应头，只受总上限
-// （streamStartHoldMax）约束。模型过载的试探、收紧中与刹车中继续换号或不再换号的请求用它保证 503 以 HTTP 状态返回，不是 200 之后的
-// 流内错误（见 app 包 overload_run.go）。响应头已经写出时不扣住、返回假（调用方按已写出处理）；nil 上返回假
+// （streamStartHoldMax）约束。带排队上限的请求从开始就扣住，号池侧的失败尽量以 HTTP 状态返回（见 app 包 pool_wait.go）；模型过载的试探、
+// 收紧中与刹车中继续换号或不再换号的请求用它保证 503 以 HTTP 状态返回，不是 200 之后的流内错误（见 app 包 overload_run.go）。响应头已经写出时不扣住、返回假（调用方按已写出处理）；nil 上返回假
 func (hold *StreamStartHold) Pin() bool {
 	if hold == nil {
 		return false

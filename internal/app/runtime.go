@@ -3326,6 +3326,10 @@ type trackedService struct {
 	quotaJitter func() time.Duration
 	// egressQueueWait 为非主用模型按“出口限速”累计排队的上限，0 为默认 egressQueueWaitMax（只给包内测试改小）
 	egressQueueWait time.Duration
+	// waitPlaces 为响应头已写出、还没有内容的请求继续排队的占位数（见 pool_wait.go），零值可用；waitJitter 为再来一轮之前的随机延后，
+	// nil 时为默认 0–500ms（只给包内测试改）
+	waitPlaces poolWaitPlaces
+	waitJitter func() time.Duration
 	// authNotes 为“账号需要登录”日志的去重状态（同账号 1 分钟最多一条，见 worker_unschedulable.go），零值可用
 	authNotes authRequiredNotes
 	// driveInlineNotes 为“Drive 未授权，附件改为内联”日志的去重状态（同账号 10 分钟最多一条，见 drive_inline.go），零值可用
@@ -4479,7 +4483,7 @@ func (service *trackedService) acquireLease(
 				if verdict := service.egress.verdict(egressKey, ultraLane, now); reason == waitReasonEgress && !verdict.RetryAt.IsZero() {
 					busy.Until = verdict.RetryAt
 				}
-				service.egress.noteLocalReject(egressKey, now)
+				service.noteLocalReject(poolWaitFrom(ctx), egressKey, now)
 			}
 			return err
 		}
@@ -4502,7 +4506,7 @@ func (service *trackedService) acquireLease(
 				return err
 			}
 		}
-		return service.egressQueueExceeded(selection, reason, egressKey, ultraLane, waited, limit)
+		return service.egressQueueExceeded(ctx, selection, reason, egressKey, ultraLane, waited, limit)
 	}
 	// 带排除列表的请求现场冷启动（及随后等容量）期间不看调度信号：开始前离开等待队列并把这次唤醒交给下一个请求，
 	// 否则号池变化只唤醒仍在队首的它，后面能用被它排除的账户的请求只能等兜底复查；之后还要等待时按到达序号重新排队
@@ -4596,6 +4600,17 @@ func (service *trackedService) acquireLease(
 			standby: len(groups.StandbyReady), standbyBusy: len(groups.StandbyBusy),
 			opening: opening, earliestCooldown: groups.EarliestCooldown, rateLimited: groups.RateLimited,
 			egressLimited: groups.EgressLimited,
+		}
+		if budget != nil && budget.pw != nil {
+			// 占位数按本轮的候选算，换号时排除的账号也算，要占位时才计算（见 pool_wait.go）
+			idle, busy := len(warmAvailable), len(groups.WarmBusy)
+			budget.pw.slots = func() int {
+				started := ext.startedCount(ctx, idle, busy)
+				if len(selection.ExcludedAccountIDs) > 0 {
+					started = service.startedWithExcluded(ctx, ext, selection, warm, failedWorkers)
+				}
+				return started * service.pool.PerAccountConcurrency()
+			}
 		}
 		// I3：一起分担时按两边空闲数成比例轮取，轮到补充池时先借
 		if lease := ext.shareFirst(ctx, groups); lease != nil {
@@ -5553,13 +5568,19 @@ func (service *trackedService) generateWithRetry(
 	if diag != nil {
 		diag.abnormalFinish = service.abnormalFinishError.Load() && !request.KeepAbnormalFinish
 	}
-	service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, request, resourceID, destination, diag, nil, nil)
+	// 首个事件之前的等待状态（响应头扣住、占位与再来一轮，见 pool_wait.go）每个请求一份；请求结束时归还占位
+	requestCtx, release := service.withPoolWait(requestCtx, clientCtx, request)
+	defer release()
+	for service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, request, resourceID, destination, diag, nil, nil) {
+		// 响应头已写出、还没有交出任何事件：等过之后用同一个模型再来一轮。在这里循环而不是在里面调用自己：轮数只受占位与期限限制时调用栈不加深
+	}
 }
 
 // generateForModel 按请求的模型选号、排队与换号重试，成功时交给 forwardEvents 转发事件流，失败时以错误结束请求。以额度类错误结束、
 // 还没有交出任何事件时可能改用其他模型（MODEL_FALLBACKS，见 model_fallback.go）：按目标模型的请求再调用一次自己，fallback 为改用进度
 // （源模型的运行为 nil）。long- 已交出后某一轮因 429/401 交出续写状态时同样再调用一次自己（续写运行，relay 为交给它的续写状态与计数，
-// 见 resume_switch.go；普通运行为 nil）
+// 见 resume_switch.go；普通运行为 nil）。返回真为响应头已写出、还没有交出任何事件，这一轮以号池侧的原因结束、等过之后按源模型的请求再来一轮
+// （见 pool_wait.go）：请求还没有结束，由 generateWithRetry 再调用一次；改用其他模型与续写运行的返回值原样传出
 func (service *trackedService) generateForModel(
 	clientCtx context.Context,
 	requestCtx context.Context,
@@ -5571,7 +5592,7 @@ func (service *trackedService) generateForModel(
 	diag *generationDiagnostics,
 	fallback *modelFallbackRun,
 	relay *longRelay,
-) {
+) (rerun bool) {
 	// entry 为这次运行入口时的请求：改用其他模型时按它整理目标模型的请求（下面的循环会改写 request 的内容与账户）
 	entry := request
 	trace := aistudio.TraceFromContext(requestCtx)
@@ -5852,7 +5873,23 @@ func (service *trackedService) generateForModel(
 	// 截止时间过后只接受立即可用的账号，否则按 429 结束（见 primary_models.go）；其他模型按 OTHER_QUEUE_WAIT 带一份预算
 	// （见 other_queue.go），同样整个请求共用，但只计选号里的排队：取得租约之后的尝试、失败处理与换号退避不计入（见 leaveQueue），
 	// 关闭（0）时为 nil，原样排队
-	budget := service.requestBudget(modelID, scope)
+	// 首个事件之前的等待状态 pw 整个请求一份（见 pool_wait.go）：源模型再来一轮时沿用第一轮的预算与到达序号；带排队上限的运行从开始就扣住流式
+	// 响应头，不是指定账号的再挂到预算上（占位与再来一轮）。改用的目标模型与 long- 的续写运行照各自的预算与到达序号，不套用
+	pw := poolWaitFrom(requestCtx)
+	createBudget := func() *leaseWaitBudget { return service.requestBudget(modelID, scope) }
+	sourceRun := fallback == nil && relay == nil
+	var budget *leaseWaitBudget
+	if sourceRun {
+		budget = pw.requestBudget(createBudget)
+		if budget != nil && budget.limit > 0 {
+			pw.pin()
+			if requestedAccountID == "" {
+				pw.attach(budget)
+			}
+		}
+	} else {
+		budget = createBudget()
+	}
 	// returnToDeferred 在请求不能再换号时（why 为原因，reason 为写进进度的错误）回到 deferredReset 的原账号：一直等后台关闭结束，
 	// 能重放时安排下一次尝试在原账号重放（replay）；请求在等待中超时或被取消时把 err 换成带等待原因的 ctx 错误（ended，504/499 映射不变，
 	// 原先丢掉 ctx 错误、按上次的 Code 5 失败对外 502）；没有要等的原账号、请求已结束、后台放弃或关闭出错时两者都为 false，按原来的错误结束
@@ -5912,9 +5949,11 @@ func (service *trackedService) generateForModel(
 	// 以额度用完结束后还会交给 MODEL_FALLBACKS 时（源模型可能改用、目标模型之后还有目标或按源模型的错误返回），选号日志不写“立即返回 429”。
 	// 续写运行不改用其他模型（回答中途不换模型）
 	// 续写运行带着续写状态：以额度不足等结束时按失败方式交出已写内容，选号日志不写“立即返回 429”
-	quota := primaryQuotaTracker{policy: policy, resume: relay != nil}
+	// 每个客户端请求最多按 MODEL_FALLBACKS 走一次：走过之后源模型再来的一轮不再改用（见 poolWait.fellBack）
+	fallbackSpent := sourceRun && pw != nil && pw.fellBack
+	quota := primaryQuotaTracker{policy: policy, resume: relay != nil, pw: pw}
 	if relay == nil {
-		quota.fallback = fallback != nil || service.modelFallbackPending(requestCtx, entry, resourceID, diag)
+		quota.fallback = fallback != nil || !fallbackSpent && service.modelFallbackPending(requestCtx, entry, resourceID, diag)
 	}
 	// warmOnlyNext：上一次尝试是额度失败，下一次选号只用已启动的 Worker（withoutColdStart），取得租约后清除；
 	// 标记只加在那次选号的 context 上，不进整个请求共用的 acquireCtx
@@ -5930,7 +5969,7 @@ func (service *trackedService) generateForModel(
 		// 带其他模型的排队预算时同样如此，出口排队不计入那份预算
 		baseCtx = withEgressWaitBudget(baseCtx)
 	}
-	acquireCtx := withQuotaProbeRun(withExtraPlan(withLeaseWaitProgress(withDispatchOrder(baseCtx), progress), borrowPlan), probe)
+	acquireCtx := withQuotaProbeRun(withExtraPlan(withLeaseWaitProgress(pw.withQueueOrder(baseCtx, sourceRun), progress), borrowPlan), probe)
 	// relayNext 为续写运行里新账号还没交出首个事件就又因账号失败交出的续写状态（这个账号已按首事件错误处理过一次），relayNextFrom、relayNextFromID
 	// 为它的账号：循环后再开一次续写运行；forwarded* 为交给 forwardEvents 的那次尝试（long- 需要续写时补一条失败的尝试记录、换号时排除它）
 	var relayNext *aistudio.ResumableError
@@ -6341,6 +6380,9 @@ func (service *trackedService) generateForModel(
 				} else if quota.resume {
 					// 带着续写状态：不按 429 返回，按失败方式交出已写内容（见循环后的 finishResumeState）
 					message = queueExceededMessageWith(capacityBusy, budget.primaryModel(), resumeSwitchEnding)
+				} else if poolWaitRequeues(capacityBusy.Reason) && quota.endingFor(false) == quotaEndRerun {
+					// 出口排队超限、响应头已写出：可能再来一轮（见 pool_wait.go）
+					message = queueExceededMessageWith(capacityBusy, budget.primaryModel(), poolWaitEnding)
 				} else {
 					message = queueExceededMessage(capacityBusy, budget.primaryModel())
 				}
@@ -6450,6 +6492,8 @@ func (service *trackedService) generateForModel(
 			break
 		}
 		lease = nextLease
+		// 归还占位，记下这一轮发往过上游（见 pool_wait.go）
+		pw.leased()
 		// 其他模型的请求取得租约即离开排队：这次尝试本身（复制文件、上传附件、准备 WAA proof、等上游直到失败）与随后的失败处理、
 		// 换号退避都不计入排队上限，到下一次选号开始时（beginAttempt）回到排队（见 leaveQueue）；主用模型不变（按墙钟计）
 		budget.leaveQueue()
@@ -7752,11 +7796,10 @@ func (service *trackedService) generateForModel(
 		if activity != nil {
 			carry.upstreamBytes += activity.bytes.Load()
 		}
-		service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, relayRequest(request, entry, originalContents), resourceID, destination, diag, fallback, &longRelay{
+		return service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, relayRequest(request, entry, originalContents), resourceID, destination, diag, fallback, &longRelay{
 			switched: relayNext, from: relayNextFrom, fromID: relayNextFromID, counted: true, label: resumeLabel, channel: resumeChannel,
 			tried: tried, authFailures: authFailures, quota: quota, carry: carry,
 		})
-		return
 	}
 	// 带内联图片的 Interaction 请求以上游 403 结束（到 imageDeniedLimit 个账户、指定账号或没有其他可换的账户）：按
 	// aistudio.InteractionImageRejectedError 对外返回 400 的英文说明（Omni 拒绝了带图请求、可以去掉图片重试），不按上游 403 映射成 503。
@@ -7872,13 +7915,16 @@ func (service *trackedService) generateForModel(
 				service.requests.finish(request.ID, state, rejected)
 				cancel()
 				close(destination)
-				return
+				return false
 			}
 			finalErr = failed
-		} else {
+		} else if !fallbackSpent {
 			// 额度用完、还没有交出任何事件：按 MODEL_FALLBACKS 改用其他模型（见 model_fallback.go），按目标模型重新走一遍；
 			// 不改用时 err 不变，改用过而所有目标都不可用时换成按源模型原来的错误、Retry-After 取最早恢复的包装
 			next, run, finalErr = service.continueWithModelFallback(requestCtx, entry, resourceID, diag, generationStartedAt, fallback, err)
+			if pw != nil && run != nil {
+				pw.fellBack = true
+			}
 		}
 		if next != nil {
 			// 源模型的排队预算到此为止：结束最后一次尝试开始的不在排队的一段（其他模型，见 leaveQueue），流式请求写出响应头前的等待恢复
@@ -7888,15 +7934,37 @@ func (service *trackedService) generateForModel(
 			// 试探请求改用其他模型：源模型这边没有过载证据就结束（额度不足等），解除刹车、不翻倍；撤销本运行对响应头的扣住，目标模型按自己的等待
 			overload.settle(overloadSettleWhy(err) + "，改用其他模型")
 			overload.unpin()
+			// 源模型的占位同样归还、扣住同样撤销（见 pool_wait.go）：目标模型的运行不占位，不带着它跑到结束
+			pw.unpin()
+			pw.release()
 			// 额度试探：源模型这次运行没有出结论的名额放开（目标模型另有自己的键）；原因只在真有名额要放开时求
 			if probe.holdsSlot() {
 				probe.settle(quotaProbeSettleWhy(err) + "，改用其他模型")
 			}
-			service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, *next, resourceID, destination, diag, run, nil)
-			return
+			return service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, *next, resourceID, destination, diag, run, nil)
+		}
+		if resume == nil && relay == nil && clientCtx.Err() == nil && requestCtx.Err() == nil {
+			// 响应头已写出、还没有交出任何事件，这一轮以号池侧的原因结束：等一会儿用源模型再来一轮（见 pool_wait.go）。过载与额度试探先照常出结论，
+			// 不在等待期间占着试探票与名额；等待中请求取消时按请求结束的错误结束
+			if at, again := pw.again(finalErr); again {
+				overload.settle(overloadSettleWhy(runErr))
+				if probe.holdsSlot() {
+					probe.settle(quotaProbeSettleWhy(runErr))
+				}
+				ended := pw.pause(requestCtx, at, finalErr)
+				if ended == nil {
+					if diag != nil {
+						// 改用过其他模型、都没有成功：再来的是源模型，它交出的思考签名不记成目标模型签发的
+						diag.fallbackModel = ""
+					}
+					return true
+				}
+				finalErr = ended
+			}
 		}
 		// 最终出口：生成服务停止或重启结束的请求按 serviceStoppedError 返回（换号循环与改用其他模型都已按原来的取消处理完）
 		err = endedRequestError(requestCtx, finalErr)
+		pw.countLocalReject()
 		var overloaded *aistudio.ModelOverloadedError
 		if errors.As(err, &overloaded) {
 			if overloaded.Kind == aistudio.ModelOverloadKindPaused {
@@ -7924,7 +7992,7 @@ func (service *trackedService) generateForModel(
 		}
 		cancel()
 		close(destination)
-		return
+		return false
 	}
 	// 试探票在票所属分区以外成功（多分区号池）时同样没有过载证据：解除，不翻倍
 	overload.settle(overloadSettleWhy(nil))
@@ -7946,7 +8014,7 @@ func (service *trackedService) generateForModel(
 		finishAttempt(nil)
 	}
 	if next == nil {
-		return
+		return false
 	}
 	// long- 已交出后某一轮因账号失败交出续写状态（docs/anti-truncation.md 3.12.2 long- 部分）：转发已处理旧账号一次、读完旧事件流并释放旧租约（先释放
 	// 再选新的，3.12.3），补一条失败的尝试记录（之前的账号在 attempts 里，账本与访问日志的目标账号是最后一个账号），按同一个 destination 与 requestCtx
@@ -7954,7 +8022,7 @@ func (service *trackedService) generateForModel(
 	forwardedAttempt.Error = next.switched.Error()
 	forwardedAttempt.DurationMS = time.Since(forwardedStartedAt).Milliseconds()
 	api.AddAccessLogAttempt(requestCtx, forwardedAttempt)
-	service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, relayRequest(request, entry, originalContents), resourceID, destination, diag, fallback, &longRelay{
+	return service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, relayRequest(request, entry, originalContents), resourceID, destination, diag, fallback, &longRelay{
 		switched: next.switched, from: forwardedAttempt.Account, fromID: forwardedAccountID, label: forwardedAttempt.Account, channel: forwardedAttempt.Channel,
 		tried: tried, authFailures: authFailures, quota: quota, carry: next,
 	})

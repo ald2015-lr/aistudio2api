@@ -11,8 +11,8 @@
 #   HOURS=72 bash tools/diag_overload.sh             回看的小时数（默认 24）
 #   MODELS=gemini-4-neon,gemini-4-argon bash tools/diag_overload.sh   只看这些模型
 #   RETRY=2 PAUSE=30s bash tools/diag_overload.sh    按指定设置回放（PAUSE 写时长，整数按秒）；RETRY=0 PAUSE=0 时回放结果与现网逐项相同
-#   COMMIT=35 bash tools/diag_overload.sh            假定流式请求开始后多少秒写出响应头（主用模型约为排队上限加 5 秒；账本没有流式标记，
-#                                                    默认 35，0 表示全部按非流式算）
+#   COMMIT=35 bash tools/diag_overload.sh            假定流式请求开始后多少秒写出响应头（默认 50：带排队上限的请求扣住响应头直到首个事件或 50 秒；
+#                                                    回看扣住不到 50 秒的旧版本的账本时写排队上限加 5 秒；账本没有流式标记，0 表示全部按非流式算）
 #   HOURLY=1 bash tools/diag_overload.sh             另按小时（UTC）输出请求数、现网与回放的失败率、其中立即拒绝的个数
 #   CHECK=1 bash tools/diag_overload.sh              另以 RETRY=0 PAUSE=0 回放一遍，核对与现网逐项相同（回放本身的自检）
 #   SELFTEST=1 bash tools/diag_overload.sh           用合成账本（/pro 与 /ultra 两个号池）跑一遍并做上面的核对，不读程序目录
@@ -153,7 +153,7 @@ def settings():
     elif (ENV.get("ENV_PAUSE") or "").strip():
         pause, note = env_pause(ENV.get("ENV_PAUSE"))
         pause_source = " .env" + note
-    params = dict(retry=retry, pause=pause, commit=parse_seconds("COMMIT", ENV.get("COMMIT"), 35.0))
+    params = dict(retry=retry, pause=pause, commit=parse_seconds("COMMIT", ENV.get("COMMIT"), 50.0))
     return params, "OVERLOAD_RETRY 取%s，OVERLOAD_PAUSE 取%s" % (retry_source, pause_source)
 
 

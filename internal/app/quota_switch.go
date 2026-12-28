@@ -176,16 +176,16 @@ func relaySwitchStop(tried int, authFailures int, auth bool, quotaFailure bool, 
 }
 
 // finishQuotaFailure 构造额度不足的 429 并写进请求进度：出口限流换号已达上限时另记一次本地返回的出口限速 429
-// （侧栏的“本地限速拒绝”，见 egress_guard.go）
+// （侧栏的“本地限速拒绝”，请求真正以它结束时才计入，见 noteLocalReject）
 func (service *trackedService) finishQuotaFailure(
 	requestID string, label string, tracker *primaryQuotaTracker, meta quotaFailureMeta,
 	reason string, cooling *aistudio.AllCoolingError, cause error,
 ) *aistudio.PrimaryQuotaError {
 	failure := tracker.failure(meta, reason, cooling, cause)
 	if failure.Reason == primaryQuotaReasonEgress {
-		service.egress.noteLocalReject(tracker.egressKey, time.Now())
+		service.noteLocalReject(tracker.pw, tracker.egressKey, time.Now())
 	}
-	service.requests.logRequestProgress(requestID, label, "WARN", primaryQuotaMessage(failure, tracker.ending()))
+	service.requests.logRequestProgress(requestID, label, "WARN", primaryQuotaMessage(failure, tracker.endingFor(failure.Reason != primaryQuotaReasonEgress)))
 	return failure
 }
 

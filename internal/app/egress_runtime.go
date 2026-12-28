@@ -77,16 +77,16 @@ func (service *trackedService) egressQueueState(key string, ultra bool) (int, ti
 }
 
 // egressQueueExceeded 为非主用模型按出口排队（出口限速、驻留账号该模型额度已用完）累计超过上限时的错误：对外 429，
-// 建议重试时间按出口的排队长度估计（判定器已限定在 5s–60s），并计入状态里的本地 429
+// 建议重试时间按出口的排队长度估计（判定器已限定在 5s–60s），并记下本地 429（请求真正以它结束时才计入，见 noteLocalReject）
 func (service *trackedService) egressQueueExceeded(
-	selection aistudio.AccountSelection, reason string, key string, ultra bool, waited time.Duration, limit time.Duration,
+	ctx context.Context, selection aistudio.AccountSelection, reason string, key string, ultra bool, waited time.Duration, limit time.Duration,
 ) error {
 	now := time.Now()
 	retryAt := service.egress.verdict(key, ultra, now).RetryAt
 	if retryAt.IsZero() {
 		retryAt = now.Add(egressRetryMin)
 	}
-	service.egress.noteLocalReject(key, now)
+	service.noteLocalReject(poolWaitFrom(ctx), key, now)
 	return &aistudio.CapacityBusyError{
 		ModelID: selection.ModelID, Pool: selection.Pool, Reason: reason,
 		Waited: waited, Limit: limit, Attempt: 1, Until: retryAt,
