@@ -354,7 +354,9 @@ describe('请求卡片：自动打开内置工具的标签（10.J2）', () => {
     assert.deepEqual(requestTruncationTags({}), [])
     assert.deepEqual(requestTruncationTags({ req_flags: 'no_tools,ask_search' }), [])
     assert.deepEqual(
-      requestTruncationTags({ req_flags: 'no_tools,ask_search,ask_url,tool_history' }),
+      requestTruncationTags({
+        req_flags: 'no_tools,ask_search,ask_url,tool_followup,tool_history',
+      }),
       [],
     )
     assert.deepEqual(texts(requestTruncationTags({ req_flags: 'long,no_tools,ask_search' })).zh, [

@@ -26,14 +26,14 @@ var askSearchPattern = regexp.MustCompile(`(?i)\b(search the web|web search|goog
 // askURLPattern 匹配 http(s) 链接
 var askURLPattern = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
 
-// RequestFlags 返回请求形态标志，按 functions、required、google、schema、long、full、wrap、no_tools、ask_search、ask_url、tool_history
-// 的顺序：
+// RequestFlags 返回请求形态标志，按 functions、required、google、schema、long、full、wrap、no_tools、ask_search、ask_url、tool_followup、
+// tool_history 的顺序：
 //   - functions：实际发往上游的函数声明（tool_choice=none 时编码器一个工具都不发，不算）；required：tool_choice 为必须调用或指定函数
 //   - google：带 Google 内置工具（联网搜索、读网页、地图、代码执行；tool_choice=none 时同样不发，不算）；schema：结构化输出
 //   - long、full：模型名带的前缀（账本的模型列不带前缀，靠这两个标志区分）；wrap：用了工具包裹
 //   - no_tools：发往上游的请求没有任何函数与 Google 内置工具（含 tool_choice=none）
 //   - ask_search：最后一条用户消息或系统提示含联网、搜索类词语；ask_url：最后一条用户消息带 http(s) 链接、又没开读网页（url_context）
-//   - tool_history：对话历史里有函数调用或函数结果
+//   - tool_followup：这次请求是工具续调（客户端把函数结果送回来接着生成，见 ToolFollowUp）；tool_history：对话历史里有函数调用或函数结果
 //
 // request 为协议转换后的请求（long-、full- 前缀已去掉，由 request.LongOutput 或 Alias.Long 表示；full 由调用方经 options.Full 给出）
 func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string {
@@ -59,6 +59,7 @@ func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string 
 	lastUser := lastUserText(request.Contents)
 	add("ask_search", askSearch(lastUser) || askSearch(request.System))
 	add("ask_url", askURLPattern.MatchString(lastUser) && !(google && hasGoogleTool(tools, "url_context")))
+	add("tool_followup", ToolFollowUp(request.Contents))
 	add("tool_history", toolHistory(request.Contents))
 	return flags
 }
@@ -66,7 +67,8 @@ func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string 
 // requestFlagOrder 为请求形态标志的顺序（与 RequestFlags 相同）；末尾是自动打开内置工具在 Generate 里补的 11 个（docs/auto-tools.md 7.3，经
 // InterruptRecord.addFlag 补上，RequestFlags 本身不返回它们）：auto_search、auto_url、auto_code 为提前打开，regen_* 为兜底打开，want_* 为模型想调但没打开，
 // auto_used 为自动工具确实用上了，auto_off 为本请求因上游报错停用了自动工具
-var requestFlagOrder = []string{"functions", "required", "google", "schema", "long", "full", "wrap", "no_tools", "ask_search", "ask_url", "tool_history",
+var requestFlagOrder = []string{"functions", "required", "google", "schema", "long", "full", "wrap", "no_tools", "ask_search", "ask_url",
+	"tool_followup", "tool_history",
 	"auto_search", "auto_url", "auto_code", "regen_search", "regen_url", "regen_code", "want_search", "want_url", "want_code", "auto_used", "auto_off"}
 
 // insertRequestFlag 按 requestFlagOrder 的顺序把 flag 插进逗号分隔的标志（已有时原样返回、changed 为假）
@@ -124,6 +126,22 @@ func lastUserText(contents []Content) string {
 func hasGoogleTool(tools Tools, name string) bool {
 	for _, tool := range tools.Google {
 		if tool == name {
+			return true
+		}
+	}
+	return false
+}
+
+// ToolFollowUp 判断请求是不是工具续调（客户端把函数结果送回来接着生成）：从最后一条内容往前看，先遇到函数结果、还没有遇到模型消息。
+// 只看最后一条会漏：从结果里取出的图片、末尾的系统消息、客户端接在结果后面的文字都单独成一条用户消息，排在结果之后。结果之后又有模型消息的不算，
+// 包括客户端预填充、协议层在末尾补了请模型接着写的用户消息的。contents 为协议层整理后的历史：调用被客户端裁掉的结果已改写成文字说明，
+// 不再是函数结果（tool_history 同样不算它）
+func ToolFollowUp(contents []Content) bool {
+	for _, content := range slices.Backward(contents) {
+		if content.Role == RoleAssistant {
+			return false
+		}
+		if slices.ContainsFunc(content.Parts, func(part Part) bool { return part.FunctionResult != nil }) {
 			return true
 		}
 	}

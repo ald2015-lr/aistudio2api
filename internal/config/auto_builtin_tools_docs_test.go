@@ -496,8 +496,8 @@ func TestAutoBuiltinToolsLogLinesDocumented(t *testing.T) {
 	}
 }
 
-// TestAutoBuiltinToolsFlagsDocumented 核对 docs/logging.md 的 req_flags 一行按 requestFlagOrder 的顺序登记自动打开内置工具在末尾追加的 11 个标志
-// （取自 aistudio/request_flags.go 的原文）
+// TestAutoBuiltinToolsFlagsDocumented 核对 docs/logging.md 的 req_flags 一行按 requestFlagOrder 的顺序登记自动打开内置工具在末尾追加的 11 个标志，
+// 以及它们前面按客户端的请求算出的标志（取自 aistudio/request_flags.go 的原文）
 func TestAutoBuiltinToolsFlagsDocumented(t *testing.T) {
 	source := repoFile(t, "internal/aistudio/request_flags.go")
 	declaration := regexp.MustCompile(`(?s)var requestFlagOrder = \[\]string\{(.*?)\}`).FindStringSubmatch(source)
@@ -519,12 +519,11 @@ func TestAutoBuiltinToolsFlagsDocumented(t *testing.T) {
 		t.Fatal("docs/logging.md 没有 req_flags 一行")
 	}
 	row := doc[start : start+strings.Index(doc[start:], "\n")]
-	listed := make([]string, len(want))
-	for index, flag := range want {
-		listed[index] = "`" + flag + "`"
-	}
-	if !strings.Contains(row, strings.Join(listed, "、")) {
-		t.Errorf("docs/logging.md 的 req_flags 一行应按顺序列出 %s", strings.Join(listed, "、"))
+	for _, flags := range [][]string{order[:len(order)-len(want)], want} {
+		listed := "`" + strings.Join(flags, "`、`") + "`"
+		if !strings.Contains(row, "按 "+listed+" 的顺序") {
+			t.Errorf("docs/logging.md 的 req_flags 一行应写“按 %s 的顺序”", listed)
+		}
 	}
 	if !strings.Contains(row, "`no_tools`、`google`、`ask_search`、`ask_url` 仍按客户端的请求算") {
 		t.Error("docs/logging.md 的 req_flags 一行应写明 no_tools 等仍按客户端的请求算")

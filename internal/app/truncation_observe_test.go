@@ -112,6 +112,26 @@ func TestTruncationObservationAccessLog(t *testing.T) {
 	}
 }
 
+// TestTruncationObservationToolFollowUp 工具续调的标志进访问日志、request.finished 与账本行；模型答完之后另问一句的只有 tool_history
+func TestTruncationObservationToolFollowUp(t *testing.T) {
+	const chain = `{"role":"user","content":"查一下"},{"role":"assistant","content":null,"tool_calls":[{"id":"a","type":"function",` +
+		`"function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"a","content":"ok"}`
+	for _, test := range []struct{ name, messages, flags string }{
+		{"工具续调", chain, "no_tools,tool_followup,tool_history"},
+		{"答完之后另问", chain + `,{"role":"assistant","content":"查到了"},{"role":"user","content":"谢谢"}`, "no_tools,tool_history"},
+	} {
+		service := observeService(t, longFrames("好的。", 1, [3]int64{10, 5, 15}))
+		entry := observeBody(t, service, `{"model":"`+testRuntimeModel+`","messages":[`+test.messages+`]}`)
+		if entry.Error != "" || entry.RequestFlags != test.flags {
+			t.Fatalf("%s：访问日志 error=%q flags=%q，期望 %q", test.name, entry.Error, entry.RequestFlags, test.flags)
+		}
+		data, _, _ := finishedRequestLog(entry)
+		if row := requestRow(entry, time.Now()); data.RequestFlags != test.flags || row.ReqFlags != test.flags {
+			t.Fatalf("%s：request.finished=%q 账本行=%q，期望 %q", test.name, data.RequestFlags, row.ReqFlags, test.flags)
+		}
+	}
+}
+
 // TestTruncationObservationTailKind 账本与 request.finished 的 tail_kind（新口径，接上客户端预填充，open 细分）与 tail（v1 口径）并存：
 // 正文以全角冒号结尾为 colon（tail 为 open）；“我来查一下：”之后交出函数调用为 call（tail 为 open）；客户端预填充了 ```json、模型写完并
 // 闭合为 end（tail 看不到预填充，按栅栏行的奇偶为 fence）。都只记类别，request.finished 里没有正文与提示词

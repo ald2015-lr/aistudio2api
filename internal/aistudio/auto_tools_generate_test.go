@@ -184,9 +184,9 @@ func TestAutoToolEarlyAntiTruncation(t *testing.T) {
 // 补 auto_used（并给来源事件置 AutoSearch），没有时不补；客户端自己开的搜索不置 AutoSearch、不补 auto_used
 func TestAutoToolEarlyFlags(t *testing.T) {
 	model, defaults := autoToolModel("auto-test")
-	if fmt.Sprint(requestFlagOrder[11:]) !=
+	if fmt.Sprint(requestFlagOrder[12:]) !=
 		"[auto_search auto_url auto_code regen_search regen_url regen_code want_search want_url want_code auto_used auto_off]" ||
-		requestFlagOrder[10] != "tool_history" {
+		requestFlagOrder[11] != "tool_history" {
 		t.Fatalf("标志顺序 = %v", requestFlagOrder)
 	}
 	if flags, _ := insertRequestFlag("no_tools,ask_search,tool_history", "auto_search"); flags != "no_tools,ask_search,tool_history,auto_search" {

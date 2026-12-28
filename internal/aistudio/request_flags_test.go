@@ -8,7 +8,7 @@ import (
 )
 
 // TestRequestFlags 请求形态标志（账本 req_flags）：按固定顺序给出 functions、required、google、schema、long、full、wrap、no_tools、
-// ask_search、ask_url、tool_history；tool_choice=none 时函数与 Google 工具都不发往上游，按 no_tools 记
+// ask_search、ask_url、tool_followup、tool_history；tool_choice=none 时函数与 Google 工具都不发往上游，按 no_tools 记
 func TestRequestFlags(t *testing.T) {
 	user := func(text string) []Content { return []Content{{Role: RoleUser, Parts: []Part{{Text: text}}}} }
 	lookup := []FunctionDeclaration{{Name: "lookup", Parameters: json.RawMessage(`{"type":"object"}`)}}
@@ -50,6 +50,13 @@ func TestRequestFlags(t *testing.T) {
 			{Role: RoleAssistant, Parts: []Part{{FunctionCall: &FunctionCall{Name: "lookup"}}}},
 			{Role: RoleTool, Parts: []Part{{FunctionResult: &FunctionResult{Name: "lookup"}}}},
 			{Role: RoleUser, Parts: []Part{{Text: "继续"}}},
+		}}, want: []string{"no_tools", "tool_followup", "tool_history"}},
+		{name: "工具已经用完、另问一句", request: GenerateRequest{Contents: []Content{
+			{Role: RoleUser, Parts: []Part{{Text: "查一下"}}},
+			{Role: RoleAssistant, Parts: []Part{{FunctionCall: &FunctionCall{Name: "lookup"}}}},
+			{Role: RoleTool, Parts: []Part{{FunctionResult: &FunctionResult{Name: "lookup"}}}},
+			{Role: RoleAssistant, Parts: []Part{{Text: "查到了"}}},
+			{Role: RoleUser, Parts: []Part{{Text: "谢谢"}}},
 		}}, want: []string{"no_tools", "tool_history"}},
 	} {
 		if got := RequestFlags(test.request, test.options); !reflect.DeepEqual(got, test.want) {
@@ -60,6 +67,42 @@ func TestRequestFlags(t *testing.T) {
 	for _, flag := range RequestFlags(GenerateRequest{Contents: user("请联网搜一下 https://example.com/secret")}, RequestFlagOptions{}) {
 		if strings.Contains(flag, "联网") || strings.Contains(flag, "example.com") {
 			t.Fatalf("标志里不应出现请求原文：%q", flag)
+		}
+	}
+}
+
+// TestToolFollowUp 工具续调的判断：从最后一条内容往前看，先遇到函数结果、还没有遇到模型消息。结果之后的图片、系统消息与用户文字不影响，
+// 结果与文字在同一条消息里也算；结果之后有模型消息（答完、预填充）、只有调用还没有结果、没有内容时不算
+func TestToolFollowUp(t *testing.T) {
+	text := func(role Role, value string) Content { return Content{Role: role, Parts: []Part{{Text: value}}} }
+	call := Content{Role: RoleAssistant, Parts: []Part{{FunctionCall: &FunctionCall{Name: "lookup"}}}}
+	result := Content{Role: RoleTool, Parts: []Part{{FunctionResult: &FunctionResult{Name: "lookup"}}}}
+	ask := text(RoleUser, "查一下")
+	for _, test := range []struct {
+		name     string
+		contents []Content
+		want     bool
+	}{
+		{name: "没有内容"},
+		{name: "只有用户消息", contents: []Content{ask}},
+		{name: "最后一条是结果", contents: []Content{ask, call, result}, want: true},
+		{name: "第二轮调用的结果", contents: []Content{ask, call, result, call, result}, want: true},
+		{name: "结果之后是从结果里取出的图片", contents: []Content{ask, call, result,
+			{Role: RoleUser, Parts: []Part{{Text: "图片"}, {InlineData: &Blob{MIME: "image/png", Data: []byte("png")}}}}}, want: true},
+		{name: "结果之后是系统消息、又是用户文字", contents: []Content{ask, call, result,
+			{Role: RoleUser, Parts: []Part{{Text: SystemReminderOpen + "简短" + SystemReminderClose}}, FromSystem: true}, text(RoleUser, "继续")}, want: true},
+		{name: "结果与文字在同一条用户消息里，结果在前", contents: []Content{ask, call,
+			{Role: RoleUser, Parts: []Part{{FunctionResult: &FunctionResult{Name: "lookup"}}, {Text: "继续"}}}}, want: true},
+		{name: "结果与文字在同一条用户消息里，文字在前", contents: []Content{ask, call,
+			{Role: RoleUser, Parts: []Part{{Text: "继续"}, {FunctionResult: &FunctionResult{Name: "lookup"}}}}}, want: true},
+		{name: "只有调用、还没有结果", contents: []Content{ask, call}},
+		{name: "调用之后没有给结果、另问一句", contents: []Content{ask, call, text(RoleUser, "算了")}},
+		{name: "结果之后模型已经答完", contents: []Content{ask, call, result, text(RoleAssistant, "查到了"), text(RoleUser, "谢谢")}},
+		{name: "结果之后客户端预填充", contents: []Content{ask, call, result, text(RoleAssistant, "结论是")}},
+		{name: "预填充后面补了请模型接着写的用户消息", contents: AppendPrefillContinuation([]Content{ask, call, result, text(RoleAssistant, "结论是")})},
+	} {
+		if got := ToolFollowUp(test.contents); got != test.want {
+			t.Errorf("%s：工具续调 = %t，期望 %t", test.name, got, test.want)
 		}
 	}
 }
