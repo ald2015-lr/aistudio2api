@@ -185,7 +185,11 @@ func (service *trackedService) finishQuotaFailure(
 	if failure.Reason == primaryQuotaReasonEgress {
 		service.noteLocalReject(tracker.pw, tracker.egressKey, time.Now())
 	}
-	service.requests.logRequestProgress(requestID, label, "WARN", primaryQuotaMessage(failure, tracker.endingFor(failure.Reason != primaryQuotaReasonEgress)))
+	ending := tracker.endingFor(failure.Reason != primaryQuotaReasonEgress)
+	if quotaCooled(failure.Reason) {
+		ending = tracker.endingCooled()
+	}
+	service.requests.logRequestProgress(requestID, label, "WARN", primaryQuotaMessage(failure, ending))
 	return failure
 }
 

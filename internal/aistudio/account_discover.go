@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -752,6 +753,17 @@ func (p *AccountPool) ServeableCounts(accountIDs []string, modelIDs []string, mi
 // 短冷却），口径与调度分类一致（候选集的恢复时间，见 candidateStateLocked）：分类时这些账户不进任何分组，主用模型供给的 warm 与
 // standby 都不计它们。不是候选（不在号池、目录或启用通道不支持、停用、未就绪）的账户不计。单次加锁，候选集已缓存时每个账户是常数时间
 func (p *AccountPool) CoolingCandidateCount(selection AccountSelection, accountIDs []string) int {
+	return p.countCoolingCandidates(selection, accountIDs, 0, math.MaxInt64)
+}
+
+// CoolingCandidatesEndingAt 返回 accountIDs 中有几个账户是选择条件的候选、正在冷却、并且在 at 前后 1 秒之内恢复：口径与 CoolingCandidateCount
+// 相同，恢复时间为各启用通道中最早的。at 取每日额度重置的时刻（NextQuotaDay）时即为重置时一起恢复的账户数，短冷却与更晚才恢复的不计
+func (p *AccountPool) CoolingCandidatesEndingAt(selection AccountSelection, accountIDs []string, at time.Time) int {
+	return p.countCoolingCandidates(selection, accountIDs, at.Add(-time.Second).UnixNano(), at.Add(time.Second).UnixNano())
+}
+
+// countCoolingCandidates 返回 accountIDs 中有几个账户是选择条件的候选、正在冷却、恢复时刻（UnixNano）在 from 到 to 之间
+func (p *AccountPool) countCoolingCandidates(selection AccountSelection, accountIDs []string, from int64, to int64) int {
 	if p == nil || len(accountIDs) == 0 {
 		return 0
 	}
@@ -768,9 +780,12 @@ func (p *AccountPool) CoolingCandidateCount(selection AccountSelection, accountI
 		if account == nil {
 			continue
 		}
+		position := account.position
+		if position < 0 || position >= len(set.until) || p.accounts[position] != account {
+			continue
+		}
 		// 候选集里 0 为非候选、-1 为可用、正数为冷却到期时刻
-		if position := account.position; position >= 0 && position < len(set.until) && p.accounts[position] == account &&
-			set.until[position] > nowNanos {
+		if until := set.until[position]; until > nowNanos && until >= from && until <= to {
 			count++
 		}
 	}

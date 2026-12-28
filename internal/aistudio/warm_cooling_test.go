@@ -1,6 +1,7 @@
 package aistudio
 
 import (
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -167,6 +168,86 @@ func TestCoolingCandidateCount(t *testing.T) {
 		time.Sleep(time.Until(short) + 20*time.Millisecond)
 		if got := pool.CoolingCandidateCount(selection, listed); got != 0 {
 			t.Fatalf("冷却到期后普通号池的冷却候选 = %d，期望 0", got)
+		}
+	})
+}
+
+// TestCoolingCandidatesEndingAt 只数恢复时间在给定时刻前后 1 秒之内的候选，口径与 CoolingCandidateCount 相同：短冷却、更晚才恢复、另一个通道还能用
+// 或更早恢复的、不在号池、目录不支持与停用的账户都不计；全局冷却到那时的计入。到了那时已恢复，不再计
+func TestCoolingCandidatesEndingAt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		model, other := warmCoolingModel(strikeModel), warmCoolingModel("other-model")
+		build := ChannelCooldownScope(ChannelBuild, strikeModel)
+		reset := NextQuotaDay(time.Now())
+		checkedAt := time.Now().Add(-time.Minute)
+		both := func(until time.Time) map[string]time.Time {
+			return map[string]time.Time{strikeModel: until, build: until}
+		}
+		rows := []struct {
+			name    string
+			tier    BenefitTier
+			catalog Model
+			until   map[string]time.Time
+			counted bool
+		}{
+			{"到重置", BenefitTierFree, model, both(reset), true},
+			{"早 1 秒", BenefitTierFree, model, both(reset.Add(-time.Second)), true},
+			{"晚 1 秒", BenefitTierFree, model, both(reset.Add(time.Second)), true},
+			{"早 1.001 秒", BenefitTierFree, model, both(reset.Add(-1001 * time.Millisecond)), false},
+			{"晚 1.001 秒", BenefitTierFree, model, both(reset.Add(1001 * time.Millisecond)), false},
+			{"短冷却", BenefitTierFree, model, both(time.Now().Add(30 * time.Second)), false},
+			{"全局冷却到重置", BenefitTierFree, model, map[string]time.Time{"": reset}, true},
+			{"只有一个通道冷却", BenefitTierFree, model, map[string]time.Time{strikeModel: reset}, false},
+			{"另一个通道更早恢复", BenefitTierFree, model, map[string]time.Time{strikeModel: reset, build: reset.Add(-time.Hour)}, false},
+			{"另一个通道更晚恢复", BenefitTierFree, model, map[string]time.Time{strikeModel: reset, build: reset.Add(time.Hour)}, true},
+			{"没有冷却", BenefitTierFree, model, nil, false},
+			{"别的号池", BenefitTierUltra, model, both(reset), false},
+			{"目录不支持", BenefitTierFree, other, map[string]time.Time{"": reset}, false},
+			{"停用", BenefitTierFree, model, both(reset), false},
+		}
+		var accounts []*Account
+		var ids []string
+		for index, row := range rows {
+			ids = append(ids, fmt.Sprintf("end-%02d@example.com", index))
+			accounts = append(accounts, indexTestAccount(ids[index], row.tier, []Model{row.catalog}))
+		}
+		pool := NewAccountPool(accounts, 2)
+		pool.SetUpstreamChannels([]Channel{ChannelPlayground, ChannelBuild})
+		for index, row := range rows {
+			if row.catalog.ID == model.ID {
+				if err := pool.SetBuildCatalog(ids[index], []Model{model}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for scope, until := range row.until {
+				markTestCooldown(t, pool, ids[index], scope, checkedAt, until)
+			}
+		}
+		if _, _, err := pool.SetEnabled(ids[len(ids)-1], false); err != nil {
+			t.Fatal(err)
+		}
+		selection := AccountSelection{ModelID: "models/" + strikeModel, Method: "generateContent", Pool: PoolScopeNormal}
+		total := 0
+		for index, row := range rows {
+			got := pool.CoolingCandidatesEndingAt(selection, ids[index:index+1], reset)
+			if want := map[bool]int{true: 1, false: 0}[row.counted]; got != want {
+				t.Errorf("%s：%d，期望 %d", row.name, got, want)
+			}
+			total += got
+		}
+		if got := pool.CoolingCandidatesEndingAt(selection, append(ids, "missing@example.com"), reset); got != total {
+			t.Errorf("一起数 = %d，期望 %d", got, total)
+		}
+		if got := pool.CoolingCandidatesEndingAt(selection, ids, reset.Add(time.Hour)); got != 0 {
+			t.Errorf("另一个时刻 = %d，期望 0", got)
+		}
+		var missing *AccountPool
+		if missing.CoolingCandidatesEndingAt(selection, ids, reset) != 0 || pool.CoolingCandidatesEndingAt(selection, nil, reset) != 0 {
+			t.Error("没有账户池或列表为空时应为 0")
+		}
+		time.Sleep(time.Until(reset))
+		if got := pool.CoolingCandidatesEndingAt(selection, ids, reset); got != 1 {
+			t.Errorf("重置那一刻 = %d，期望只剩晚 1 秒恢复的", got)
 		}
 	})
 }

@@ -687,6 +687,14 @@ func (tracker *primaryQuotaTracker) endingFor(fallbackApplies bool) quotaEnding 
 	return quotaEndReturn
 }
 
+// endingCooled 与 ending 相同，用在以候选全部冷却结束时：每日额度重置就在眼前的，新问题也可能等到那时再来一轮（见 poolWait.resetNear）
+func (tracker *primaryQuotaTracker) endingCooled() quotaEnding {
+	if ending := tracker.ending(); ending != quotaEndReturn || !tracker.pw.resetNear(time.Now()) {
+		return ending
+	}
+	return quotaEndRerun
+}
+
 // hits 返回两类额度失败的总次数
 func (tracker *primaryQuotaTracker) hits() int {
 	return tracker.daily + tracker.rate

@@ -3327,9 +3327,9 @@ type trackedService struct {
 	// egressQueueWait 为非主用模型按“出口限速”累计排队的上限，0 为默认 egressQueueWaitMax（只给包内测试改小）
 	egressQueueWait time.Duration
 	// waitPlaces 为工具续调与响应头已写出、还没有内容的请求过了截止时间继续排队的占位数（见 pool_wait.go），零值可用；waitJitter 为再来一轮之前的随机延后，
-	// nil 时为默认 0–500ms（只给包内测试改）
+	// 参数为它的上限，nil 时在上限之内随机（只给包内测试改）
 	waitPlaces poolWaitPlaces
-	waitJitter func() time.Duration
+	waitJitter func(spread time.Duration) time.Duration
 	// authNotes 为“账号需要登录”日志的去重状态（同账号 1 分钟最多一条，见 worker_unschedulable.go），零值可用
 	authNotes authRequiredNotes
 	// driveInlineNotes 为“Drive 未授权，附件改为内联”日志的去重状态（同账号 10 分钟最多一条，见 drive_inline.go），零值可用
@@ -4627,7 +4627,8 @@ func (service *trackedService) acquireLease(
 			egressLimited: groups.EgressLimited,
 		}
 		if pw != nil {
-			// 占位数按本轮的候选算，换号时排除的账号也算，要占位时才计算（见 pool_wait.go）
+			// 占位数与每日额度重置时恢复的槽位数按本轮的候选算，要占位或等重置时才计算（见 pool_wait.go），换号时排除的账号也算。固定账户与绑定文件的选号只能用
+			// 那一个账号，别的账号恢复了也用不上，不等重置；限定账号集合的只数集合里的
 			idle, busy := len(warmAvailable), len(groups.WarmBusy)
 			pw.slots = func() int {
 				started := ext.startedCount(ctx, idle, busy)
@@ -4635,6 +4636,16 @@ func (service *trackedService) acquireLease(
 					started = service.startedWithExcluded(ctx, ext, selection, warm, failedWorkers)
 				}
 				return started * service.pool.PerAccountConcurrency()
+			}
+			pw.recovering = func(reset time.Time) int {
+				if fixedAccount {
+					return 0
+				}
+				started := warm
+				if selection.AllowedAccountIDs != nil {
+					started = intersectAccountIDs(warm, selection.AllowedAccountIDs)
+				}
+				return service.pool.CoolingCandidatesEndingAt(selection, started, reset) * service.pool.PerAccountConcurrency()
 			}
 		}
 		// I3：一起分担时按两边空闲数成比例轮取，轮到补充池时先借
@@ -6514,7 +6525,7 @@ func (service *trackedService) generateForModel(
 			var cooling *aistudio.AllCoolingError
 			if failFast && errors.As(err, &cooling) {
 				// Ultra 主用模型候选全部冷却：不原地等恢复，立即按 429 返回（Retry-After 为最早恢复，见 acquireLease）
-				service.requests.logRequestProgress(request.ID, "service", "WARN", primaryAllCoolingMessage(cooling, quota.ending()))
+				service.requests.logRequestProgress(request.ID, "service", "WARN", primaryAllCoolingMessage(cooling, quota.endingCooled()))
 			}
 			break
 		}

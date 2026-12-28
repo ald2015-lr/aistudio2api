@@ -189,7 +189,7 @@ func newPoolWaitEnv(t *testing.T, kind poolWaitKind, reply func(poolWaitCall) (t
 	service.dataContext = service.lifecycle
 	service.timeout.Store(int64(poolWaitTimeout))
 	service.quotaJitter = func() time.Duration { return 0 }
-	service.waitJitter = func() time.Duration { return 0 }
+	service.waitJitter = func(time.Duration) time.Duration { return 0 }
 	env.setLimit(poolWaitLimit)
 	if kind == poolWaitUltra {
 		service.workers.setUltraCapacity(len(all), len(all))
@@ -474,7 +474,9 @@ type poolWaitRow struct {
 	launch     time.Duration
 	failLaunch []string
 	setup      func(t *testing.T, env *poolWaitEnv)
-	want       []poolWaitWant
+	// reset 不为 0 时请求在每日额度重置之前这么久开始（默认离重置 8 小时，见 bubbleEpoch）
+	reset time.Duration
+	want  []poolWaitWant
 	// logged 为请求进度里应有的片段
 	logged []string
 	// exact 为恰好落在某个上限上，晚一点开始就赶不上：不另跑晚 poolWaitLag 开始的一遍
@@ -493,6 +495,7 @@ func runPoolWaitRows(t *testing.T, rows []poolWaitRow) {
 			want := row.want[min(index, len(row.want)-1)]
 			run := func(t *testing.T, check func(*testing.T, *poolWaitEnv, poolWaitResult)) {
 				synctest.Test(t, func(t *testing.T) {
+					beforeReset(row.reset)
 					env := newPoolWaitEnv(t, kind, row.reply, row.warm, row.standby, row.launch, row.failLaunch...)
 					if row.setup != nil {
 						row.setup(t, env)
@@ -517,6 +520,18 @@ func runPoolWaitRows(t *testing.T, rows []poolWaitRow) {
 			}
 		}
 	}
+}
+
+// beforeReset 让假时钟走到下一次每日额度重置之前 lead（已经晚于那时的走到再下一次，0 为不动）
+func beforeReset(lead time.Duration) {
+	if lead == 0 {
+		return
+	}
+	reset := aistudio.NextQuotaDay(time.Now())
+	if time.Until(reset) < lead {
+		reset = aistudio.NextQuotaDay(reset)
+	}
+	time.Sleep(time.Until(reset) - lead)
 }
 
 func allBusy(accountIDs ...string) func(*testing.T, *poolWaitEnv) {
@@ -1008,15 +1023,22 @@ func TestPoolWaitProtocols(t *testing.T) {
 // TestPoolWaitPlaceLimit 占位数为到最晚一轮为止能轮到的请求数：槽位数 × 时间 ÷ 5 分钟，向上取整，限制在 2 到 100
 func TestPoolWaitPlaceLimit(t *testing.T) {
 	for _, test := range []struct {
-		slots int
-		span  time.Duration
-		want  int
+		slots, back int
+		span        time.Duration
+		want        int
 	}{
-		{15, 5 * time.Minute, 15}, {9, 5 * time.Minute, 9}, {16, 195 * time.Second, 11}, {15, 13 * time.Minute, 39}, {3, 195 * time.Second, 2}, {9, 195 * time.Second, 6},
-		{1, 12 * time.Minute, 3}, {0, 13 * time.Minute, 2}, {1, time.Second, 2}, {60, 13 * time.Minute, 100}, {3, -time.Second, 2},
+		{15, 0, 5 * time.Minute, 15}, {9, 0, 5 * time.Minute, 9}, {16, 0, 195 * time.Second, 11}, {15, 0, 13 * time.Minute, 39}, {3, 0, 195 * time.Second, 2},
+		{9, 0, 195 * time.Second, 6}, {1, 0, 12 * time.Minute, 3}, {0, 0, 13 * time.Minute, 2}, {1, 0, time.Second, 2}, {60, 0, 13 * time.Minute, 100},
+		{3, 0, -time.Second, 2}, {16, 8, 195 * time.Second, 19}, {0, 8, time.Minute, 8}, {0, 1, time.Minute, 2}, {1, 1, time.Second, 2}, {60, 60, 5 * time.Minute, 100},
 	} {
-		if got := poolWaitPlaceLimit(test.slots, test.span); got != test.want {
-			t.Errorf("%d 个槽位、%s = %d，期望 %d", test.slots, test.span, got, test.want)
+		if got := poolWaitPlaceLimit(test.slots, test.back, test.span); got != test.want {
+			t.Errorf("%d 个槽位、恢复 %d 个、%s = %d，期望 %d", test.slots, test.back, test.span, got, test.want)
+		}
+	}
+	// 等重置的新问题最多用恢复的槽位的三分之二
+	for back, want := range map[int]int{1: 1, 2: 1, 3: 2, 6: 4, 8: 5, 60: 40, 400: 100} {
+		if got := poolWaitResetLimit(back); got != want {
+			t.Errorf("恢复 %d 个槽位时新问题的占位上限 = %d，期望 %d", back, got, want)
 		}
 	}
 	// 能借的补充池 Worker 也算，主号池的忙碌数不含它们，只算一次；补充池没有生效时只算主号池
@@ -1213,7 +1235,9 @@ func TestPoolWaitCancel(t *testing.T) {
 		ctx, cancel := context.WithTimeoutCause(t.Context(), m, nil)
 		defer cancel()
 		startedAt := time.Now()
-		err := (&poolWait{}).pause(ctx, startedAt.Add(8*m), &aistudio.AllCoolingError{ModelID: testRuntimeModel, Until: startedAt.Add(8 * m)})
+		hold := aistudio.NewStreamStartHold()
+		hold.SetSchedule(startedAt, 0)
+		err := (&poolWait{hold: hold}).pause(ctx, startedAt.Add(8*m), &aistudio.AllCoolingError{ModelID: testRuntimeModel, Until: startedAt.Add(8 * m)})
 		if time.Since(startedAt) != m || !errors.Is(err, context.DeadlineExceeded) ||
 			!strings.HasPrefix(err.Error(), "已回 200，等待再试 1m0s 后请求结束（上一轮：模型 test-model 的可用账户均在冷却") {
 			t.Fatalf("用时 %s err=%v，期望请求结束时立即返回、写明上一轮的原因", time.Since(startedAt), err)
@@ -1455,9 +1479,10 @@ func TestPoolWaitAgainAt(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		hold := aistudio.NewStreamStartHold()
 		hold.SetSchedule(time.Now(), 0)
+		// 默认的随机延后上限为 0.5 秒；等每日额度重置的另见 TestPoolWaitResetJitter
 		jitter := time.Duration(0)
 		newWait := func() *poolWait {
-			return &poolWait{service: &trackedService{waitJitter: func() time.Duration { return jitter }}, hold: hold, attached: true, startedAt: time.Now(), lastTurn: time.Now().Add(14 * time.Minute), note: func(string) {}}
+			return &poolWait{service: &trackedService{waitJitter: func(spread time.Duration) time.Duration { return min(jitter, spread) }}, hold: hold, attached: true, startedAt: time.Now(), lastTurn: time.Now().Add(14 * time.Minute), note: func(string) {}}
 		}
 		now := time.Now()
 		past := &aistudio.AllCoolingError{Until: now.Add(-time.Second)}
@@ -1514,7 +1539,7 @@ func TestPoolWaitAgainAt(t *testing.T) {
 			}
 		}
 		for range 200 {
-			if delay := (&trackedService{}).poolWaitJitterDelay(); delay < 0 || delay >= poolWaitJitter {
+			if delay := (&trackedService{}).poolWaitJitterDelay(poolWaitJitter); delay < 0 || delay >= poolWaitJitter {
 				t.Fatalf("随机延后 = %s", delay)
 			}
 		}
