@@ -11,32 +11,43 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// 首个事件之前的等待：响应头扣到首个事件或 50 秒，响应头已写出（200 已发出）、还没有内容时继续等，不提前放弃。
+// 首个事件之前的等待：响应头扣到首个事件或 50 秒，响应头已写出（200 已发出）、还没有内容时继续等，不提前放弃；工具续调排在新问题前面，并且可以等得更久。
 //
 // 流式请求的响应头一旦写出，之后的错误只能放进流里：前面的中转已经收到 200，不会退款也不会重试，客户端那边整次对话中断。原先主用模型只扣到
 // 排队上限加 5 秒、其他模型只在尝试进行中扣住，尝试跨过这个时刻才失败、随后号池又忙时，错误就成了 200 之后的流内 429；而响应头写出之后，
-// 请求仍按原来的排队上限与换号上限立即结束，明明还有十几分钟的首事件前期限可用。现在：
+// 请求仍按原来的排队上限与换号上限立即结束，明明还有十几分钟的首事件前期限可用。另外，工具续调（客户端把函数结果送回来接着生成，
+// aistudio.ToolFollowUp）原先与新问题一起先到先得，等满排队上限就 429，整条工具链作废，前面几步白做。现在：
 //   - 带排队上限的运行从开始就扣住流式响应头（pin，见 aistudio.StreamStartHold.Pin），只受 API 层 50 秒的总上限约束：号池侧的失败尽量以
 //     HTTP 状态返回。首个事件来得慢的请求随之晚一些才收到响应头；
-//   - 响应头还没写出的请求，排队截止、换号上限与结束的时刻都不变；
-//   - 响应头已写出、还没有交出任何事件的请求到了排队截止时间时要一个占位（stay）：有占位就继续排队，最晚到首事件前期限之前 1 分钟（lastTurn），
-//     没有占位就照原来在流内报错；以额度不足、候选全部冷却、出口限速、等额度试探结果、租约账号发出前已冷却或模型过载结束时，等一会儿用同一个模型
-//     再来一轮（again，一轮为完整走一次 generateForModel）。
+//   - 新问题的响应头还没写出时，排队截止、换号上限与结束的时刻都不变；
+//   - 工具续调与响应头已写出的请求（受保护的）在等待队列里排在新问题前面（见 dispatch.go）；
+//   - 工具续调不按排队上限结束，排到分界线（line：响应头总上限与首事件前期限中较早的一个之前 5 秒，不早于配置的排队上限；一般为到达后 45 秒），
+//     那时要一个占位（stay）：有占位就继续排队，最晚到首事件前期限之前 1 分钟（lastTurn），没有占位就以 HTTP 429 结束。其他模型按出口限速
+//     排队时同样如此，不按出口排队自己的 30 秒上限结束。整个请求只有一条分界线，抵扣（现场冷启动等）不延后它；
+//   - 新问题的响应头已写出、还没有交出任何事件时，到了排队截止时间同样要一个占位，没有占位就照原来在流内报错；
+//   - 以额度不足、候选全部冷却、出口限速、等额度试探结果、租约账号发出前已冷却或模型过载结束时，等一会儿用同一个模型再来一轮（again，一轮为完整走一次
+//     generateForModel）：响应头已写出的请求都可以；工具续调在响应头写出之前也可以（过载除外），只要下一轮最晚在分界线前 10 秒开始，让它的结果多半
+//     还能是 HTTP 状态。
 //
-// 占位限制过了排队截止时间还在等的请求数：按（号池，模型）计数，取得租约或请求结束时归还。这些请求的钱已经花了，所以按“到最晚一轮为止能轮到多少个”
-// 给：槽位数 × 到最晚一轮的时间 ÷ 一个槽位平均多久接一个请求（poolWaitSlotTime），限制在 2 到 100。
+// 占位限制过了截止时间还在等的请求数：按（号池，模型）计数，取得租约或请求结束时归还。数量为槽位数 × 时间 ÷ 一个槽位平均多久接一个请求
+// （poolWaitSlotTime），限制在 2 到 100。响应头已写出的请求钱已经花了，按到最晚一轮为止能轮到多少个给；工具续调按 5 分钟内（poolWaitPlaceWait）能轮到
+// 多少个给：等得更久，用户多半会按停止，而那时停止照样扣费。
 //
-// 不套用占位与再来一轮的（只扣住响应头，或与原先完全相同）：指定账号的请求、long- 的续写运行、带着续写状态的运行、MODEL_FALLBACKS 改用的目标模型
-// 的运行（按它自己的排队上限）、没有排队上限（OTHER_QUEUE_WAIT=0）与不排队（主用模型的排队上限为 0）的请求，以及配置的排队上限本身大于 45 秒的
-// 请求（到配置的上限结束）。非流式请求没有先写出的响应头，同样与原先相同
+// 不套用优先、占位与再来一轮的（只扣住响应头，或与原先完全相同）：指定账号的请求、long- 的续写运行、带着续写状态的运行、MODEL_FALLBACKS 改用的目标模型
+// 的运行（按它自己的排队上限）、没有排队上限（OTHER_QUEUE_WAIT=0）与不排队（主用模型的排队上限为 0）的请求。配置的排队上限本身大于 45 秒的
+// 新问题到配置的上限结束，不占位。非流式请求没有先写出的响应头：新问题与原先相同，工具续调同样排到分界线、有占位就接着排，始终以 HTTP 状态结束
 
 const (
 	// poolWaitHeaderMax 为 API 层扣住流式响应头的总上限（api 包的 streamStartHoldMax），poolWaitLineMargin 为最后一次复查与写出错误要的时间：
-	// 配置的排队上限大于两者之差（45 秒）时，排队超限本来就晚于写出响应头，到配置的上限就结束
+	// 两者之差（45 秒）为工具续调的分界线；配置的排队上限比它大时，新问题的排队超限本来就晚于写出响应头，到配置的上限就结束
 	poolWaitHeaderMax  = 50 * time.Second
 	poolWaitLineMargin = primaryStreamStartGrace
 	// poolWaitTurnMargin 为首事件前期限（REQUEST_TIMEOUT）之前留给最后一次发送等首个事件的时间：再晚发出的请求等不到首个事件
 	poolWaitTurnMargin = time.Minute
+	// poolWaitRerunMargin 为响应头还没写出的工具续调再来一轮时，下一轮的开始最晚要早于分界线多久
+	poolWaitRerunMargin = 10 * time.Second
+	// poolWaitPlaceWait 为工具续调占位时预计多久之内能轮到
+	poolWaitPlaceWait = 5 * time.Minute
 	// poolWaitSlotTime 为一个槽位平均多久接一个请求（一次较长的生成，另加余量）
 	poolWaitSlotTime = 5 * time.Minute
 	// poolWaitPlacesMin、poolWaitPlacesMax 为占位数的下限与上限
@@ -45,7 +56,8 @@ const (
 	// poolWaitRounds 为发往过上游的一轮结束后最多再来的轮数，相邻两轮的间隔从 poolWaitRoundDelay 起每次加倍（5、10、20 秒）
 	poolWaitRounds     = 3
 	poolWaitRoundDelay = 5 * time.Second
-	// poolWaitRecoverMin 为等候选恢复的一轮至少等多久：冷却到期没有调度信号，恢复时刻已过时也不立即重来
+	// poolWaitRecoverMin 为等候选恢复的一轮至少等多久：冷却到期没有调度信号，恢复时刻已过时也不立即重来。排满出口排队上限、一次都没发出去的一轮
+	// 之后也只隔这么久
 	poolWaitRecoverMin = time.Second
 	// poolWaitJitter 为再来一轮之前的随机延后上限，错开同时结束的请求
 	poolWaitJitter = 500 * time.Millisecond
@@ -84,11 +96,15 @@ func (places *poolWaitPlaces) release(key string) {
 // nil 安全：没有它的调用（测试直接调用 generateForModel 等）与原先相同
 type poolWait struct {
 	service *trackedService
+	// followUp 为请求是工具续调
+	followUp bool
 	// hold 为流式请求写出响应头前的等待延长记录（非流式请求为 nil）
 	hold *aistudio.StreamStartHold
-	// key 为占位计数的键（号池与模型），startedAt 为请求到达的时刻，lastTurn 为最晚还能开始一次发送的时刻（首事件前期限之前 1 分钟；没有期限时为零值）
+	// key 为占位计数与等待队列分组的键（号池与模型），startedAt 为请求到达的时刻，line 为工具续调的分界线，lastTurn 为最晚还能开始一次发送的时刻
+	// （首事件前期限之前 1 分钟；没有期限时为零值）
 	key       string
 	startedAt time.Time
+	line      time.Time
 	lastTurn  time.Time
 	// budget 为源模型的排队预算，order 为请求的到达序号：第一轮创建，之后各轮沿用（整个请求只有一个到达时间，再来一轮排回原来的位置）
 	budget *leaseWaitBudget
@@ -121,15 +137,21 @@ func (service *trackedService) withPoolWait(
 	requestCtx context.Context, clientCtx context.Context, request aistudio.GenerateRequest,
 ) (context.Context, func()) {
 	trace := aistudio.TraceFromContext(requestCtx)
+	now := time.Now()
 	pw := &poolWait{
-		service: service, hold: aistudio.StreamStartHoldFromContext(clientCtx), startedAt: time.Now(),
+		service: service, followUp: aistudio.ToolFollowUp(request.Contents), hold: aistudio.StreamStartHoldFromContext(clientCtx),
+		startedAt: now, line: now.Add(poolWaitHeaderMax - poolWaitLineMargin),
 		key: aistudio.PoolScopeFromContext(requestCtx).String() + "\x00" + normalizeGuardModel(request.Model),
 		note: func(message string) {
 			trace.Note(message)
 			service.requests.logRequestProgress(request.ID, "service", "WARN", message)
 		},
 	}
+	if left, ok := pw.hold.CapRemaining(now); ok {
+		pw.line = now.Add(left - poolWaitLineMargin)
+	}
 	if deadline, ok := requestCtx.Deadline(); ok {
+		pw.line = earlierTime(pw.line, deadline.Add(-poolWaitLineMargin))
 		pw.lastTurn = deadline.Add(-poolWaitTurnMargin)
 	}
 	return context.WithValue(requestCtx, poolWaitKey{}, pw), pw.release
@@ -164,24 +186,38 @@ func (pw *poolWait) withQueueOrder(ctx context.Context, source bool) context.Con
 	return context.WithValue(ctx, dispatchOrderKey{}, pw.order)
 }
 
-// attach 让源模型的运行能占位与再来一轮（budget 有排队上限、不是指定账号的请求时调用）：配置的排队上限大于 45 秒的请求排队超限本来就晚于写出
-// 响应头，照配置的上限结束，不套用
+// attach 把等待状态挂到源模型的排队预算上（budget 有排队上限、不是指定账号的请求时调用）：请求编进等待队列的组，能占位与再来一轮；分界线不早于配置的
+// 排队上限。配置的排队上限大于 45 秒的新问题排队超限本来就晚于写出响应头，照配置的上限结束，只编进组
 func (pw *poolWait) attach(budget *leaseWaitBudget) {
-	if pw == nil || budget.limit > poolWaitHeaderMax-poolWaitLineMargin {
+	if pw == nil {
 		return
 	}
-	pw.attached = true
 	budget.pw = pw
+	pw.attached = pw.followUp || budget.limit <= poolWaitHeaderMax-poolWaitLineMargin
+	pw.line = laterTime(pw.line, pw.startedAt.Add(budget.limit))
 }
 
-// pin 扣住流式响应头，直到首个事件或 API 层的总上限（每个请求最多扣一次）；非流式请求与响应头已写出时不做任何事
+// group 返回请求在等待队列里的组（见 dispatch.go），不套用的为空串
+func (pw *poolWait) group() string {
+	if pw == nil {
+		return ""
+	}
+	return pw.key
+}
+
+// protected 判断请求排在新问题前面：工具续调，或响应头已写出
+func (pw *poolWait) protected() bool {
+	return pw != nil && (pw.followUp || pw.committed())
+}
+
+// pin 扣住流式响应头，直到首个事件或 API 层的总上限（已扣住时不重复扣）；非流式请求与响应头已写出时不做任何事
 func (pw *poolWait) pin() {
 	if pw != nil && !pw.pinned {
 		pw.pinned = pw.hold.Pin()
 	}
 }
 
-// unpin 撤销扣住（改用其他模型之前：目标模型按自己的等待写出响应头）
+// unpin 撤销扣住（改用其他模型之前：目标模型按自己的等待写出响应头）；目标没有成功、源模型再来一轮时重新扣住（见 again）
 func (pw *poolWait) unpin() {
 	if pw != nil && pw.pinned {
 		pw.pinned = false
@@ -202,17 +238,38 @@ func (pw *poolWait) committed() bool {
 	return scheduled && remaining <= 0
 }
 
-// waits 判断请求现在能要占位、再来一轮：响应头已写出，还没到最晚一轮
-func (pw *poolWait) waits(now time.Time) bool {
-	return pw != nil && pw.attached && now.Before(pw.lastTurn) && pw.committed()
+// open 判断请求还能占位与再来一轮：套用这些规则，还没到最晚一轮
+func (pw *poolWait) open(now time.Time) bool {
+	return pw != nil && pw.attached && now.Before(pw.lastTurn)
 }
 
-// bound 返回排队截止时间：持有占位时延到最晚一轮，否则为 base（见 leaseWaitBudget.deadline）
+// waits 判断这一轮结束之后可能再来一轮：响应头已写出，或工具续调离分界线还有 10 秒以上
+func (pw *poolWait) waits(now time.Time) bool {
+	return pw.open(now) && (pw.committed() || pw.followUp && pw.beforeRerunEnd(now))
+}
+
+// beforeRerunEnd 判断响应头还没写出时，at 开始的一轮离分界线还有 10 秒以上
+func (pw *poolWait) beforeRerunEnd(at time.Time) bool {
+	return !at.Add(poolWaitRerunMargin).After(pw.line)
+}
+
+// bound 返回排队截止时间，base 为按排队上限与抵扣算的（见 leaseWaitBudget.deadline）：持有占位时延到最晚一轮；工具续调为分界线，响应头已写出之后
+// 不早于 base（没有占位时不比原来更早放弃）；新问题为 base
 func (pw *poolWait) bound(base time.Time) time.Time {
-	if pw.holding() {
+	switch {
+	case pw.holding():
 		return laterTime(base, pw.lastTurn)
+	case pw == nil || !pw.followUp:
+		return base
+	case pw.committed():
+		return laterTime(base, pw.line)
 	}
-	return base
+	return pw.line
+}
+
+// rebound 判断排队截止时间不按配置的排队上限算（见 bound）：排队超限的错误随之写实际用的上限
+func (pw *poolWait) rebound() bool {
+	return pw.holding() || pw != nil && pw.followUp
 }
 
 // holding 判断请求持有占位
@@ -220,33 +277,74 @@ func (pw *poolWait) holding() bool {
 	return pw != nil && pw.place
 }
 
-// stay 在排队截止时间已过时问一次：响应头已写出的请求取一个占位、继续排队时为真（截止时间随之改为最晚一轮，见 bound）。等额度试探结果不占位：
-// 先照常结束，交给 MODEL_FALLBACKS 或再来一轮
+// stay 在排队截止时间已过时问一次：工具续调或响应头已写出的请求取一个占位、继续排队时为真（截止时间随之改为最晚一轮，见 bound）。等额度试探结果
+// 不占位：先照常结束，交给 MODEL_FALLBACKS 或再来一轮
 func (pw *poolWait) stay(reason string) bool {
-	if pw == nil || pw.place || reason == waitReasonQuotaProbe || !pw.waits(time.Now()) {
+	now := time.Now()
+	if pw.holding() || reason == waitReasonQuotaProbe || !pw.open(now) || !pw.protected() {
 		return false
 	}
-	places, ok := pw.take()
+	limit, until := pw.budget.limit, pw.lastTurn
+	if pw.followUp {
+		limit = pw.line.Sub(pw.startedAt).Round(time.Second)
+	}
+	if !pw.committed() {
+		until = earlierTime(now.Add(poolWaitPlaceWait), pw.lastTurn)
+	}
+	places, ok := pw.take(until)
 	if ok {
-		pw.note(fmt.Sprintf("排队超过 %s，继续等待 | 依据=已回 200 | 原因=%s | 占位=%s | 最晚=%s",
-			pw.budget.limit, reason, places, pw.lastTurn.Sub(pw.startedAt).Round(time.Second)))
+		pw.note(fmt.Sprintf("排队超过 %s，继续等待 | 依据=%s | 原因=%s | 占位=%s | 最晚=%s",
+			limit, pw.basis(), reason, places, pw.lastTurn.Sub(pw.startedAt).Round(time.Second)))
 	}
 	return ok
 }
 
-// take 取一个占位，返回“已用/上限”与是否取到
-func (pw *poolWait) take() (string, bool) {
+// basis 为进度里写的依据：响应头还没写出的工具续调，否则为已回 200
+func (pw *poolWait) basis() string {
+	if pw.followUp && !pw.committed() {
+		return "工具续调"
+	}
+	return "已回 200"
+}
+
+// take 取一个占位（数量按到 until 为止能轮到多少个请求算），返回“已用/上限”与是否取到
+func (pw *poolWait) take(until time.Time) (string, bool) {
 	slots := 0
 	if pw.slots != nil {
 		slots = pw.slots()
 	}
-	limit := poolWaitPlaceLimit(slots, time.Until(pw.lastTurn))
+	limit := poolWaitPlaceLimit(slots, time.Until(until))
 	used, ok := pw.service.waitPlaces.take(pw.key, limit)
 	places := fmt.Sprintf("%d/%d", used, limit)
 	if pw.place, pw.full = ok, ""; !ok {
 		pw.full = places
 	}
 	return places, ok
+}
+
+// lined 判断请求的等待现在受分界线限制：响应头还没写出、还没有占位的工具续调
+func (pw *poolWait) lined() bool {
+	return pw != nil && pw.followUp && !pw.place && !pw.committed()
+}
+
+// outlasts 判断其他模型的出口排队不按整个请求的上限（egressQueueWaitMax，30 秒）结束：响应头还没写出的工具续调排到分界线，持有占位的续调排到最晚一轮。
+// 新问题与响应头已写出、没有占位的续调仍按那个上限
+func (pw *poolWait) outlasts() bool {
+	return pw.lined() || pw.holding() && pw.followUp
+}
+
+// egressLeft 返回其他模型的请求还能按出口限速排多久（不大于 0 时结束），left 为整个请求的出口排队上限的剩余。出口排队不经过排队预算的截止时间，工具续调
+// 在这里排到分界线，那时取到占位的排到最晚一轮（见 outlasts）
+func (pw *poolWait) egressLeft(left time.Duration, reason string) time.Duration {
+	if pw.lined() {
+		if until := time.Until(pw.line); until > 0 || !pw.stay(reason) {
+			return until
+		}
+	}
+	if pw.outlasts() {
+		return max(left, time.Until(pw.lastTurn))
+	}
+	return left
 }
 
 // poolWaitPlaceLimit 返回占位数：slots 个槽位在 span 内能接多少个请求（向上取整），限制在 2 到 100
@@ -290,23 +388,32 @@ func (pw *poolWait) countLocalReject() {
 	}
 }
 
-// busyDetail 为排队超限一行末尾的占位：占位已满、没有取到时写“已用/上限”
+// busyDetail 为排队超限一行的末尾：工具续调写明，占位已满、没有取到时写“已用/上限”
 func (pw *poolWait) busyDetail() string {
-	if pw == nil || pw.full == "" {
+	if pw == nil {
 		return ""
 	}
-	return " | 占位=" + pw.full
+	text := ""
+	if pw.followUp {
+		text = " | 工具续调=是"
+	}
+	if pw.full != "" {
+		text += " | 占位=" + pw.full
+	}
+	return text
 }
 
-// again 判断以错误 err 结束的一轮（还没有交出任何事件）之后要不要用同一个模型再来一轮：要时写一行请求进度、取得占位（已有时沿用），返回下一轮开始的
-// 时刻，调用方结算过载与额度试探之后调用 pause 等到那时。取得过租约（发往过上游，见 sent）的一轮才计入 poolWaitRounds，一次都没发出去、
-// 只是等恢复的一轮不计，仍受占位与最晚一轮限制。不再来一轮的：账号要等人工验证、没有候选、请求本身或上游的错误、抗截断救不回
-// （AntiTruncationFailedError 可能包着冷却错误，先排除）
+// again 判断以错误 err 结束的一轮（还没有交出任何事件）之后要不要用同一个模型再来一轮：要时写一行请求进度，返回下一轮开始的时刻，调用方结算过载与
+// 额度试探之后调用 pause 等到那时。响应头已写出的请求要取得占位（已有时沿用）；还没写出的工具续调不占位，下一轮最晚在分界线前 10 秒开始（随机延后不算），
+// 不为恢复得更晚的冷却越过分界线：那时的限流多半就是当日额度用完，等到了照样失败，错误却只能放进流里。取得过租约的一轮（发往过上游，
+// 见 sent）才计入 poolWaitRounds，一次都没发出去、只是等恢复或排队的一轮不计，仍受分界线、占位与最晚一轮限制。不再来一轮的：账号要等人工验证、没有候选、
+// 请求本身或上游的错误、抗截断救不回（AntiTruncationFailedError 可能包着冷却错误，先排除），以及响应头还没写出时的模型过载（照常返回 HTTP 503）
 func (pw *poolWait) again(err error) (time.Time, bool) {
 	now := time.Now()
 	if err == nil || !pw.waits(now) || pw.sent && pw.rounds >= poolWaitRounds {
 		return time.Time{}, false
 	}
+	committed := pw.committed()
 	var failed *aistudio.AntiTruncationFailedError
 	var busy *aistudio.CapacityBusyError
 	var quota *aistudio.PrimaryQuotaError
@@ -323,6 +430,10 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 			return time.Time{}, false
 		}
 		reason = busy.Reason
+		if !pw.sent && reason != waitReasonQuotaProbe {
+			// 只是排满了出口排队的上限（30 秒），没有要退避的失败，接着排
+			at = now.Add(poolWaitRecoverMin)
+		}
 	case errors.As(err, &quota):
 		at, reason = laterTime(at, quota.Until), "额度不足："+quota.Reason
 	case errors.As(err, &cooling):
@@ -337,19 +448,22 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 		reason = "租约账号发出前已冷却"
 	case errors.As(err, &overloaded):
 		// 模型过载只再来一轮，不早于刹车给出的恢复时间
-		if pw.overloadRound {
+		if !committed || pw.overloadRound {
 			return time.Time{}, false
 		}
 		at, reason, overload = laterTime(at, overloaded.Until), "模型过载", true
 	default:
 		return time.Time{}, false
 	}
+	if !committed && !pw.beforeRerunEnd(at) {
+		return time.Time{}, false
+	}
 	at = at.Add(pw.service.poolWaitJitterDelay())
 	if at.After(pw.lastTurn) {
 		return time.Time{}, false
 	}
-	if !pw.place {
-		if places, ok := pw.take(); !ok {
+	if committed && !pw.place {
+		if places, ok := pw.take(pw.lastTurn); !ok {
 			pw.note(fmt.Sprintf("已回 200 还没有内容，占位已满，不再试 | 原因=%s | 占位=%s", reason, places))
 			return time.Time{}, false
 		}
@@ -361,7 +475,13 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 		round = fmt.Sprintf("第 %d/%d 轮", pw.rounds, poolWaitRounds)
 	}
 	pw.sent, pw.rejected = false, nil
-	pw.note(fmt.Sprintf("已回 200 还没有内容，%s 后再试（%s）| 原因=%s", at.Sub(now).Round(time.Second), round, reason))
+	// 改用其他模型时撤销过扣住（见 unpin）：等待期间与源模型的下一轮照样扣住，不按目标模型的等待先写出响应头。其余的本来就扣住，或已写出
+	pw.pin()
+	subject := "工具续调"
+	if committed {
+		subject = "已回 200 还没有内容"
+	}
+	pw.note(fmt.Sprintf("%s，%s 后再试（%s）| 原因=%s", subject, at.Sub(now).Round(time.Second), round, reason))
 	return at, true
 }
 
@@ -372,15 +492,15 @@ func poolWaitRequeues(reason string) bool {
 
 // pause 等到 at 再开始下一轮；请求在等待中取消（或到期）时返回带原因的 ctx 错误，请求按它结束
 func (pw *poolWait) pause(ctx context.Context, at time.Time, last error) error {
-	startedAt := time.Now()
+	startedAt, basis := time.Now(), pw.basis()
 	timer := time.NewTimer(time.Until(at))
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("已回 200，等待再试 %s 后请求结束（上一轮：%s）: %w",
-			time.Since(startedAt).Round(time.Millisecond), progressReason(last), ctx.Err())
+		return fmt.Errorf("%s，等待再试 %s 后请求结束（上一轮：%s）: %w",
+			basis, time.Since(startedAt).Round(time.Millisecond), progressReason(last), ctx.Err())
 	}
 }
 

@@ -3326,7 +3326,7 @@ type trackedService struct {
 	quotaJitter func() time.Duration
 	// egressQueueWait 为非主用模型按“出口限速”累计排队的上限，0 为默认 egressQueueWaitMax（只给包内测试改小）
 	egressQueueWait time.Duration
-	// waitPlaces 为响应头已写出、还没有内容的请求继续排队的占位数（见 pool_wait.go），零值可用；waitJitter 为再来一轮之前的随机延后，
+	// waitPlaces 为工具续调与响应头已写出、还没有内容的请求过了截止时间继续排队的占位数（见 pool_wait.go），零值可用；waitJitter 为再来一轮之前的随机延后，
 	// nil 时为默认 0–500ms（只给包内测试改）
 	waitPlaces poolWaitPlaces
 	waitJitter func() time.Duration
@@ -4383,7 +4383,7 @@ func (err *noImmediateLeaseError) Error() string {
 // 从不加入调度等待队列，取得的租约在启动 Worker 失败时照常释放。failures 为 nil 时只记在本次选号内
 func (service *trackedService) acquireLease(
 	ctx context.Context, selection aistudio.AccountSelection, immediate bool, failures *workerStartupFailures,
-) (*aistudio.AccountLease, error) {
+) (granted *aistudio.AccountLease, _ error) {
 	// 号池写进选择条件：分类、选号、等待队列与没有账户时的错误都只看请求的号池
 	selection = aistudio.ScopedSelection(ctx, selection)
 	fixedAccount := strings.TrimSpace(selection.AccountID) != "" || strings.TrimSpace(selection.ResourceID) != ""
@@ -4394,6 +4394,8 @@ func (service *trackedService) acquireLease(
 	// 生成请求的选号带排队预算（主用模型见 primary_models.go，其他模型的 OTHER_QUEUE_WAIT 见 other_queue.go）：容量原因的等待
 	// 累计超过上限时 wait 返回 CapacityBusyError，没有预算时不限时
 	budget := leaseWaitBudgetFromContext(ctx)
+	// pw 为首个事件之前的等待状态（优先、分界线与占位，见 pool_wait.go），不套用的选号为 nil
+	pw := budget.poolWait()
 	// 候选全部冷却时的排队累计（生成请求整个请求共用一份，见 cooling_wait.go）；没有时只按这次选号累计
 	cooled := coolingWaitFromContext(ctx)
 	if cooled == nil {
@@ -4419,19 +4421,21 @@ func (service *trackedService) acquireLease(
 	var egressWaitedHere time.Duration
 	// coveragePausedAt 为本次选号的补覆盖被冷启动闸门暂停的时刻：之后几秒内不再尝试，等待原因写驻留账号该模型额度已用完
 	var coveragePausedAt time.Time
-	// warmOnly：Ultra 主用模型每次额度失败后紧接着的那次选号只用已启动的 Worker（见 withoutColdStart）：不回收、不替换、不现场冷启动，
+	// warmOnly：Ultra 主用模型每次额度失败后紧接着的那次选号只用已启动的 Worker（见 withoutColdStartAfterQuota）：不回收、不替换、不现场冷启动，
 	// 也不排队等后台扩容；热 Worker 都忙时照常排队（受排队预算限制，其中有每分钟请求已满的另发起一次后台扩容、不等它），
 	// 没有热候选、只剩备用账号时发起一次后台扩容后立即返回（本次选号已发起、还没结束的扩容时不再发起）
-	warmOnly := coldStartBlocked(ctx)
+	warmOnly, warmUntilPlace := coldStartBlocked(ctx)
 	// 生成请求的选号带排队进度（见 queue_progress.go）：排队满宽限后写明原因，请求在排队中结束时错误带上最后的原因；没有时不写
 	progress := leaseWaitProgressFromContext(ctx)
 	// probe 为这次生成运行的额度试探状态（见下面的 gated），wait 里登记被拒的一轮的等待
 	probe := quotaProbeRunFrom(ctx)
-	var waiter *dispatchWaiter
-	// 选号结束时把这次排队的时间计入已等待：之后上游处理与退避的时间不算排队（见 queue_progress.go）
+	// waiter 为这次选号在等待队列里的等待者，yielded 为现场冷启动之前让出队列、还没有重新排队的那个（见 yieldQueue）
+	var waiter, yielded *dispatchWaiter
+	// 选号结束时把这次排队的时间计入已等待：之后上游处理与退避的时间不算排队（见 queue_progress.go）。取得租约的返回点有好几个（死槽位、空闲优先、
+	// 现场冷启动、补充池），给了哪一类请求都在这里统一计数（见 dispatchGroup.run）
 	defer func() {
 		progress.acquireEnded(time.Now())
-		service.workers.dispatch.leave(waiter)
+		service.workers.dispatch.leaveWith(cmp.Or(waiter, yielded), granted != nil)
 	}()
 	// snapshot 为本轮复查的候选计数，detail 只在真正写排队进度时调用（含同条件队列位置，队列内逐个查找）
 	var snapshot queueSnapshot
@@ -4450,15 +4454,21 @@ func (service *trackedService) acquireLease(
 		if immediate {
 			return &noImmediateLeaseError{reason: reason}
 		}
+		dispatch := service.workers.dispatch
 		if waiter == nil {
-			waiter = service.workers.dispatch.joinAt(dispatchKey(selection), dispatchOrderFromContext(ctx))
+			waiter = dispatch.joinClass(dispatchKey(selection), pw.group(), dispatchOrderFromContext(ctx), pw.protected(), len(selection.ExcludedAccountIDs) > 0)
+			yielded = nil
+		} else if dispatch.refresh(waiter, pw.protected()); dispatch.mixed(waiter) {
+			// 工具续调（或响应头已写出的请求）与新问题都在等：一次变化只唤醒了组里的一个，用不上时不论带不带排除账号都交给下一个（见 dispatch.go）。
+			// 只交调度系统的唤醒：额度试探唤醒登记的等待者与每秒复查不沿队列传（与下面 probe.forwards 的规则相同）
+			dispatch.passOnDispatched(waiter)
 		} else if len(selection.ExcludedAccountIDs) > 0 && probe.forwards(waiter) {
 			// 排除列表不进队列键，换号重试的请求与同模型的请求同队：复查后仍要等待时把唤醒交给下一个请求，
 			// 不让排除了刚空出槽位的账户的队首挡住后面能用它的请求。
 			// 额度试探：本轮键在学习期或刹车中时只交调度系统的唤醒（账号、Worker 或排队的变化，见 quotaProbeRun.forwards），不论本轮是否被拒：
 			// 空出的账号照常传到第一个用得上的请求；额度试探唤醒登记的等待者（空出名额的接力、状态变化时唤醒登记的）与每秒复查不沿队列传，
 			// 否则每次空出名额都会唤醒一串同一个键、多半同样被拒的请求，其中刚放开名额的选号再领、再放开
-			service.workers.dispatch.passOn(waiter)
+			dispatch.passOn(waiter)
 		}
 		// 额度试探：交来、本轮没有用上的空出名额交给下一个登记的；本轮被拒（试探进行中、暂停中，或后台扩容的名额被占着）时登记这次等待，
 		// 这个键空出名额时按到达先后唤醒、状态变化时唤醒（见 quotaProbeRun.park）
@@ -4488,12 +4498,13 @@ func (service *trackedService) acquireLease(
 			return err
 		}
 		// 非主用模型：原先没有排队预算、一直排到首事件前期限（线上“超时 504（排队中）”）；按出口排队整个请求累计不超过 egressQueueWaitFor。
-		// 带其他模型的排队预算（OTHER_QUEUE_WAIT）时出口排队不计入它（两个上限各管各的，见 creditEgress），这里的逻辑不变
+		// 带其他模型的排队预算（OTHER_QUEUE_WAIT）时出口排队不计入它（两个上限各管各的，见 creditEgress）；工具续调不按这个上限结束，与主用模型
+		// 一样排到分界线，那时取到占位才接着排（见 poolWait.egressLeft）
 		limit := service.egressQueueWaitFor()
 		waited := egressBudget.total() + egressWaitedHere
-		if waited < limit {
+		if left := pw.egressLeft(limit-waited, reason); left > 0 {
 			startedAt := time.Now()
-			err := service.waitQueued(ctx, progress, nil, waiter.wake, min(delay, limit-waited), reason, detail)
+			err := service.waitQueued(ctx, progress, nil, waiter.wake, min(delay, left), reason, detail)
 			elapsed := time.Since(startedAt)
 			budget.creditEgress(elapsed)
 			if egressBudget != nil {
@@ -4502,21 +4513,30 @@ func (service *trackedService) acquireLease(
 				egressWaitedHere += elapsed
 				waited = egressWaitedHere
 			}
-			if err != nil || waited < limit {
+			if err != nil || waited < limit || pw.outlasts() {
 				return err
 			}
 		}
-		return service.egressQueueExceeded(ctx, selection, reason, egressKey, ultraLane, waited, limit)
+		if pw.rebound() {
+			// 工具续调多半不是按这个上限结束的：上限写实际排的时长
+			limit = waited.Round(time.Second)
+		}
+		return service.egressQueueExceeded(ctx, selection, reason, egressKey, ultraLane, waited, limit, pw.busyDetail())
 	}
 	// 带排除列表的请求现场冷启动（及随后等容量）期间不看调度信号：开始前离开等待队列并把这次唤醒交给下一个请求，
-	// 否则号池变化只唤醒仍在队首的它，后面能用被它排除的账户的请求只能等兜底复查；之后还要等待时按到达序号重新排队
+	// 否则号池变化只唤醒仍在队首的它，后面能用被它排除的账户的请求只能等兜底复查；之后还要等待时按到达序号重新排队。
+	// 不带排除列表的留在队列里，在组里标记为不听唤醒：两类请求都在等时一次变化只唤醒组里的一个，不能落在它身上（见 dispatchQueue.stepAside）
 	yieldQueue := func() {
-		if waiter == nil || len(selection.ExcludedAccountIDs) == 0 {
+		if waiter == nil {
+			return
+		}
+		if len(selection.ExcludedAccountIDs) == 0 {
+			service.workers.dispatch.stepAside(waiter)
 			return
 		}
 		service.workers.dispatch.passOn(waiter)
 		service.workers.dispatch.leave(waiter)
-		waiter = nil
+		waiter, yielded = nil, waiter
 	}
 	// expanding 在这次选号发起的后台扩容结束时关闭：扩容还没结束时不再为同一次选号扩容别的账户，只等它。
 	// 原先每次复查（兜底计时与每次号池变化）都会再扩容一个，一个排队的请求能连着冷启动好几个浏览器，
@@ -4538,6 +4558,11 @@ func (service *trackedService) acquireLease(
 			return nil, progress.queueEnded(err)
 		}
 		probe.beginRound()
+		if warmUntilPlace && pw.holding() {
+			// 过了分界线、取到占位的请求可能再等好几分钟：额度失败之后的选号不再只等已启动的 Worker，照常用备用账号（后台扩容或现场冷启动）。
+			// 从不冷启动的选号（Build 试探等）不变：取不到时请求另按普通条件选号，不能让它等一次冷启动
+			warmOnly = false
+		}
 		// 首轮预热状态在已就绪 Worker 的快照之前读（见 firstWarmSnapshotNow），下面判断要不要等首轮预热时用它
 		firstWarmPending := service.workers.firstWarmSnapshotNow()
 		warm := service.workers.ReadyWarmAccountIDs()
@@ -4601,10 +4626,10 @@ func (service *trackedService) acquireLease(
 			opening: opening, earliestCooldown: groups.EarliestCooldown, rateLimited: groups.RateLimited,
 			egressLimited: groups.EgressLimited,
 		}
-		if budget != nil && budget.pw != nil {
+		if pw != nil {
 			// 占位数按本轮的候选算，换号时排除的账号也算，要占位时才计算（见 pool_wait.go）
 			idle, busy := len(warmAvailable), len(groups.WarmBusy)
-			budget.pw.slots = func() int {
+			pw.slots = func() int {
 				started := ext.startedCount(ctx, idle, busy)
 				if len(selection.ExcludedAccountIDs) > 0 {
 					started = service.startedWithExcluded(ctx, ext, selection, warm, failedWorkers)
@@ -5572,15 +5597,15 @@ func (service *trackedService) generateWithRetry(
 	requestCtx, release := service.withPoolWait(requestCtx, clientCtx, request)
 	defer release()
 	for service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, request, resourceID, destination, diag, nil, nil) {
-		// 响应头已写出、还没有交出任何事件：等过之后用同一个模型再来一轮。在这里循环而不是在里面调用自己：轮数只受占位与期限限制时调用栈不加深
+		// 工具续调，或响应头已写出、还没有交出任何事件：等过之后用同一个模型再来一轮。在这里循环而不是在里面调用自己：轮数只受占位与期限限制时调用栈不加深
 	}
 }
 
 // generateForModel 按请求的模型选号、排队与换号重试，成功时交给 forwardEvents 转发事件流，失败时以错误结束请求。以额度类错误结束、
 // 还没有交出任何事件时可能改用其他模型（MODEL_FALLBACKS，见 model_fallback.go）：按目标模型的请求再调用一次自己，fallback 为改用进度
 // （源模型的运行为 nil）。long- 已交出后某一轮因 429/401 交出续写状态时同样再调用一次自己（续写运行，relay 为交给它的续写状态与计数，
-// 见 resume_switch.go；普通运行为 nil）。返回真为响应头已写出、还没有交出任何事件，这一轮以号池侧的原因结束、等过之后按源模型的请求再来一轮
-// （见 pool_wait.go）：请求还没有结束，由 generateWithRetry 再调用一次；改用其他模型与续写运行的返回值原样传出
+// 见 resume_switch.go；普通运行为 nil）。返回真为还没有交出任何事件，这一轮以号池侧的原因结束，请求的响应头已写出或是工具续调，等过之后按源模型的
+// 请求再来一轮（见 pool_wait.go）：请求还没有结束，由 generateWithRetry 再调用一次；改用其他模型与续写运行的返回值原样传出
 func (service *trackedService) generateForModel(
 	clientCtx context.Context,
 	requestCtx context.Context,
@@ -5874,7 +5899,7 @@ func (service *trackedService) generateForModel(
 	// （见 other_queue.go），同样整个请求共用，但只计选号里的排队：取得租约之后的尝试、失败处理与换号退避不计入（见 leaveQueue），
 	// 关闭（0）时为 nil，原样排队
 	// 首个事件之前的等待状态 pw 整个请求一份（见 pool_wait.go）：源模型再来一轮时沿用第一轮的预算与到达序号；带排队上限的运行从开始就扣住流式
-	// 响应头，不是指定账号的再挂到预算上（占位与再来一轮）。改用的目标模型与 long- 的续写运行照各自的预算与到达序号，不套用
+	// 响应头，不是指定账号的再挂到预算上（优先、占位与再来一轮）。改用的目标模型与 long- 的续写运行照各自的预算与到达序号，不套用
 	pw := poolWaitFrom(requestCtx)
 	createBudget := func() *leaseWaitBudget { return service.requestBudget(modelID, scope) }
 	sourceRun := fallback == nil && relay == nil
@@ -5955,7 +5980,7 @@ func (service *trackedService) generateForModel(
 	if relay == nil {
 		quota.fallback = fallback != nil || !fallbackSpent && service.modelFallbackPending(requestCtx, entry, resourceID, diag)
 	}
-	// warmOnlyNext：上一次尝试是额度失败，下一次选号只用已启动的 Worker（withoutColdStart），取得租约后清除；
+	// warmOnlyNext：上一次尝试是额度失败，下一次选号只用已启动的 Worker（withoutColdStartAfterQuota），取得租约后清除；
 	// 标记只加在那次选号的 context 上，不进整个请求共用的 acquireCtx
 	warmOnlyNext := false
 	// sameAccountQuotaNext：上一次尝试是额度失败、在同账号另一通道再试（quotaSameAccount：不算换号，没有做限流类换号前的等待），
@@ -6143,9 +6168,11 @@ func (service *trackedService) generateForModel(
 		// 没等到关闭就换走的原账号在这次选号里仍被排除：选号排队时它的关闭结束、可以重放就提前结束（errWorkerResetReady），
 		// 随后不再排除它、重新选号，不只等其他账号空出槽位（一直排除时原账号关闭完成后也用不上，可能一直等到请求超时）
 		selectCtx := withWorkerResetWake(acquireCtx, deferredReset)
-		if warmOnlyNext || relay != nil {
+		if relay != nil {
 			// 续写运行只用已启动的 Worker（不现场冷启动、不替换空闲 Worker，回答中途等不起冷启动）
 			selectCtx = withoutColdStart(selectCtx)
+		} else if warmOnlyNext {
+			selectCtx = withoutColdStartAfterQuota(selectCtx)
 		}
 		if options, ok := replay.replayStart(); ok {
 			selectCtx = withExtraStart(selectCtx, options)
@@ -6381,7 +6408,7 @@ func (service *trackedService) generateForModel(
 					// 带着续写状态：不按 429 返回，按失败方式交出已写内容（见循环后的 finishResumeState）
 					message = queueExceededMessageWith(capacityBusy, budget.primaryModel(), resumeSwitchEnding)
 				} else if poolWaitRequeues(capacityBusy.Reason) && quota.endingFor(false) == quotaEndRerun {
-					// 出口排队超限、响应头已写出：可能再来一轮（见 pool_wait.go）
+					// 出口排队超限，响应头已写出：可能再来一轮（见 pool_wait.go）
 					message = queueExceededMessageWith(capacityBusy, budget.primaryModel(), poolWaitEnding)
 				} else {
 					message = queueExceededMessage(capacityBusy, budget.primaryModel())
@@ -7085,6 +7112,8 @@ func (service *trackedService) generateForModel(
 			// 带续写状态时循环以额度不足结束也不改用其他模型（见循环后的 finishResumeState），选号与额度失败的日志不写“交给 MODEL_FALLBACKS”，
 			// 也不写“立即返回 429”（按失败方式交出已写内容）
 			quota.fallback, quota.resume = false, true
+			// 之后的选号照原来的排队上限，不套用工具续调的优先、分界线与占位（见 pool_wait.go）：等不到账号就交出已写内容
+			budget.dropPoolWait()
 		}
 		trace.FinishAttempt(err)
 		failedAttempt := api.RequestAttempt{
@@ -7944,7 +7973,7 @@ func (service *trackedService) generateForModel(
 			return service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, *next, resourceID, destination, diag, run, nil)
 		}
 		if resume == nil && relay == nil && clientCtx.Err() == nil && requestCtx.Err() == nil {
-			// 响应头已写出、还没有交出任何事件，这一轮以号池侧的原因结束：等一会儿用源模型再来一轮（见 pool_wait.go）。过载与额度试探先照常出结论，
+			// 响应头已写出或是工具续调、还没有交出任何事件，这一轮以号池侧的原因结束：等一会儿用源模型再来一轮（见 pool_wait.go）。过载与额度试探先照常出结论，
 			// 不在等待期间占着试探票与名额；等待中请求取消时按请求结束的错误结束
 			if at, again := pw.again(finalErr); again {
 				overload.settle(overloadSettleWhy(runErr))

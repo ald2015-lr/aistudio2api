@@ -35,11 +35,11 @@ import (
 //     最多再换 primaryQuotaSwitchLimit 次账号；限流类（分钟限额、没有额度信息的限流）按账号计、一个账号用满不代表其他账号也满，
 //     最多再换 primaryRateLimitSwitchLimit 次。租约账号在发出前被同账号别的 429 连带拦下（ErrAccountCoolingDown，请求没有发到上游）
 //     只在拦下它的冷却剩余不少于 rotationMinRemaining 时记一次每日类，短冷却不计数；
-//   - 每次额度失败后紧接着的那次选号只用已启动的 Worker（withoutColdStart）：不现场冷启动备用账号，只有备用账号时为其中一个发起
+//   - 每次额度失败后紧接着的那次选号只用已启动的 Worker（withoutColdStartAfterQuota）：不现场冷启动备用账号，只有备用账号时为其中一个发起
 //     后台扩容后立即返回；额度失败单独计数，不计入连续失败上限，也不退避；
 //   - 结束时按 PrimaryQuotaError 返回（对外 429 + Retry-After，规则见 primaryQuotaRetryAt）；
 //   - 流式请求从开始就扣住响应头，直到首个事件或 50 秒（与其他带排队上限的请求相同，见 pool_wait.go），现场冷启动后才遇到的额度不足通常
-//     同样以 HTTP 429 返回；响应头已写出、还没有内容时以额度不足结束的，等一会儿用同一个模型再来一轮。
+//     同样以 HTTP 429 返回；响应头已写出、还没有内容的请求与工具续调以额度不足结束的，等一会儿用同一个模型再来一轮。
 // 第一次尝试照常可以现场冷启动一个备用账号（还不知道它有没有额度）；额度以外的失败与普通主用模型相同，换到的 Worker 因额度以外的
 // 原因失败后，下一次选号同样按普通规则（可能现场冷启动）。
 //
@@ -344,9 +344,24 @@ type leaseWaitBudget struct {
 	// 请求自己现场冷启动时推迟写出响应头；streamHeld 为进行中的现场冷启动是否推迟了写出响应头（beginColdStart 设置，creditColdStart 清除）
 	streamHold *aistudio.StreamStartHold
 	streamHeld bool
-	// pw 为首个事件之前的等待状态（见 pool_wait.go）：响应头已写出的请求持有占位时截止时间延到最晚一轮，截止时间已过时先问它要不要占位；
+	// pw 为首个事件之前的等待状态（见 pool_wait.go）：工具续调的截止时间改为分界线，持有占位的请求延到最晚一轮，截止时间已过时先问它要不要占位；
 	// 不套用的请求（见 poolWait.attach）为 nil
 	pw *poolWait
+}
+
+// poolWait 返回挂在预算上的首个事件之前的等待状态；没有预算或不套用时为 nil
+func (budget *leaseWaitBudget) poolWait() *poolWait {
+	if budget == nil {
+		return nil
+	}
+	return budget.pw
+}
+
+// dropPoolWait 从此不套用首个事件之前的等待规则（优先、分界线、占位与再来一轮）：这次运行带上了续写状态，之后的选号按原来的排队上限
+func (budget *leaseWaitBudget) dropPoolWait() {
+	if budget != nil {
+		budget.pw = nil
+	}
 }
 
 type leaseWaitBudgetKey struct{}
@@ -366,7 +381,7 @@ func leaseWaitBudgetFromContext(ctx context.Context) *leaseWaitBudget {
 }
 
 // deadline 返回排队截止时间：其他模型的请求不在选号里时（awaySince 不为零）截止时间随时间延后，剩余的排队预算保持不变；
-// 响应头已写出、持有占位的请求延到最晚一轮（见 pool_wait.go）
+// 工具续调为分界线，持有占位的请求延到最晚一轮（见 poolWait.bound）
 func (budget *leaseWaitBudget) deadline() time.Time {
 	return budget.pw.bound(budget.startedAt.Add(budget.limit + budget.credited()))
 }
@@ -506,8 +521,8 @@ func (budget *leaseWaitBudget) creditColdStart(elapsed time.Duration, limit time
 
 // wait 在截止时间前等待调度信号、兜底复查或请求取消：没有预算时与 waitScheduling 相同；等待原因是冷却时同样不限时，
 // 等待的时间延后截止时间；截止时间已过时立即返回 CapacityBusyError；兜底复查计时器到期时刚好过了截止时间同样返回；
-// 被调度信号唤醒时返回 nil，让调用方再复查一次候选。返回 CapacityBusyError 之前先问能不能占位（poolWait.stay：响应头已写出、还没有
-// 内容的请求），能时按新的截止时间继续等
+// 被调度信号唤醒时返回 nil，让调用方再复查一次候选。返回 CapacityBusyError 之前先问能不能占位（poolWait.stay：工具续调，或响应头已写出、
+// 还没有内容的请求），能时按新的截止时间继续等
 func (budget *leaseWaitBudget) wait(ctx context.Context, changed <-chan struct{}, delay time.Duration, reason string) error {
 	if budget == nil {
 		return waitScheduling(ctx, changed, delay)
@@ -554,7 +569,8 @@ func (budget *leaseWaitBudget) wait(ctx context.Context, changed <-chan struct{}
 }
 
 // exhausted 构造排队超限错误：已排队为总耗时减去现场冷启动、冷却等待与（其他模型的）出口排队和不在排队的时长；上限为实际用的那个
-// （持有占位、等到了最晚一轮时为到那时为止的排队时长，否则为配置的排队上限）；建议重试间隔仍按配置的排队上限（为 0 时 5s），限定在 1s 到 30s
+// （工具续调为到分界线为止、持有占位的为到最晚一轮为止的排队时长，否则为配置的排队上限）；建议重试间隔仍按配置的排队上限（为 0 时 5s），
+// 限定在 1s 到 30s
 func (budget *leaseWaitBudget) exhausted(reason string) error {
 	retry := budget.limit
 	if retry <= 0 {
@@ -563,7 +579,7 @@ func (budget *leaseWaitBudget) exhausted(reason string) error {
 	retry = min(max(retry, primaryRetryMin), primaryRetryMax)
 	now := time.Now()
 	elapsed, credited, limit := now.Sub(budget.startedAt), budget.credited(), budget.limit
-	if budget.pw.holding() {
+	if budget.pw.rebound() {
 		limit = max(budget.deadline().Sub(budget.startedAt)-credited, 0).Round(time.Second)
 	}
 	return &aistudio.CapacityBusyError{
@@ -586,21 +602,28 @@ func primaryListSummary(models []string, queueWait time.Duration) string {
 	return strings.Join(models, ",") + "（排队上限 " + queueWait.String() + "）"
 }
 
+// coldStartBlockedKey 的值为真时，标记在请求取到占位（见 pool_wait.go）之后解除
 type coldStartBlockedKey struct{}
 
-// withoutColdStart 标记 Ultra 主用模型每次额度失败后紧接着的那次选号只用已启动的 Worker（见 acquireLease）：不现场冷启动、不回收或替换
-// 空闲 Worker、不排队等后台扩容；热 Worker 都忙时照常排队（受排队预算限制），只剩备用账号时为其中一个发起后台扩容后立即返回
-// *noImmediateLeaseError。只加在那一次选号的 context 上（generateWithRetry 的 selectCtx），不进整个请求共用的选号 context。
+// withoutColdStart 标记选号只用已启动的 Worker（见 acquireLease）：不现场冷启动、不回收或替换空闲 Worker、不排队等后台扩容；热 Worker 都忙时
+// 照常排队（受排队预算限制），只剩备用账号时为其中一个发起后台扩容后立即返回 *noImmediateLeaseError。整次选号有效：Build 试探、从不冷启动的
+// Drive 选号与 long- 的续写运行用它
+func withoutColdStart(ctx context.Context) context.Context {
+	return context.WithValue(ctx, coldStartBlockedKey{}, false)
+}
+
+// withoutColdStartAfterQuota 与 withoutColdStart 相同，标记 Ultra 主用模型每次额度失败后紧接着的那次选号；请求取到占位之后可能再等好几分钟，从那时起
+// 照常用备用账号。只加在那一次选号的 context 上（generateForModel 的 selectCtx），不进整个请求共用的选号 context。
 // 没有复用不等待的选号（acquireWarmLeaseNow）：它在分区有空槽时会现场冷启动，热 Worker 都忙时也不等，额度以外的容量原因
 // （热 Worker 忙）会被当成没有额度提前返回
-func withoutColdStart(ctx context.Context) context.Context {
+func withoutColdStartAfterQuota(ctx context.Context) context.Context {
 	return context.WithValue(ctx, coldStartBlockedKey{}, true)
 }
 
-// coldStartBlocked 判断选号是否只用已启动的 Worker
-func coldStartBlocked(ctx context.Context) bool {
-	blocked, _ := ctx.Value(coldStartBlockedKey{}).(bool)
-	return blocked
+// coldStartBlocked 判断选号是否只用已启动的 Worker；untilPlace 为只到请求取到占位为止（见 withoutColdStartAfterQuota）
+func coldStartBlocked(ctx context.Context) (blocked bool, untilPlace bool) {
+	untilPlace, blocked = ctx.Value(coldStartBlockedKey{}).(bool)
+	return blocked, untilPlace
 }
 
 // primaryQuotaClass 为额度失败的类别，各有自己的换号上限（见 quotaSwitchPolicy）
@@ -642,7 +665,7 @@ type primaryQuotaTracker struct {
 	// resume 为这次运行带着续写状态（救援换号：full- 交出续写状态之后、long- 的续写运行，docs/anti-truncation.md 3.12.2）：以额度不足等结束时
 	// 不对外返回这个错误，按失败方式结束（见 finishResumeState），结束日志不写“立即返回 429”，优先于 fallback
 	resume bool
-	// pw 为首个事件之前的等待状态（见 pool_wait.go）：响应头已写出的请求以这些原因结束后可能再来一轮，结束日志不写“立即返回 429”
+	// pw 为首个事件之前的等待状态（见 pool_wait.go）：响应头已写出的请求与工具续调以这些原因结束后可能再来一轮，结束日志不写“立即返回 429”
 	pw *poolWait
 }
 
@@ -839,8 +862,8 @@ const modelFallbackEnding = "结束这个模型的选号，交给 MODEL_FALLBACK
 // 结尾（代替“立即返回 429/503”）：请求不按这个错误返回，结果看紧接着的 `救援换号 | 未换成：<原因>，交出已写内容`（失败方式 error 时为按配置返回错误）一行
 const resumeSwitchEnding = "救援换号换不成，按失败方式结束"
 
-// poolWaitEnding 为响应头已写出、还没有内容的请求（见 pool_wait.go）以额度不足、候选全部冷却、额度试探或出口原因结束选号时日志的结尾
-// （代替“立即返回 429”）：要不要再来一轮看紧接着的 `已回 200 还没有内容，…后再试` 一行，没有时按这个错误在流内返回
+// poolWaitEnding 为响应头已写出、还没有内容的请求与工具续调（见 pool_wait.go）以额度不足、候选全部冷却、额度试探或出口原因结束选号时日志的结尾
+// （代替“立即返回 429”）：要不要再来一轮看紧接着的 `已回 200 还没有内容，…后再试` 或 `工具续调，…后再试` 一行，没有时按这个错误返回
 const poolWaitEnding = "结束这次选号，可能稍后再试"
 
 // quotaEnding 为以额度不足（及候选全部冷却、额度试探暂停、排队超限）结束选号时日志结尾的口径
@@ -853,7 +876,7 @@ const (
 	quotaEndFallback
 	// quotaEndResume 为带着续写状态，按失败方式结束（resumeSwitchEnding）
 	quotaEndResume
-	// quotaEndRerun 为响应头已写出、还没有内容，可能用同一个模型再来一轮（poolWaitEnding）
+	// quotaEndRerun 为响应头已写出、还没有内容，或是工具续调，可能用同一个模型再来一轮（poolWaitEnding）
 	quotaEndRerun
 )
 

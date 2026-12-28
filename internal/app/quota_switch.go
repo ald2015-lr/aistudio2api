@@ -11,7 +11,7 @@ package app
 //     每日额度按账号计，号池里多数账号当天还有额度，换号就是正确做法：不退避，下一次选号照常可以现场冷启动；
 //     4 次封住“一批账号同时用完”的长尾（最多 5 次发送）；
 //   - 限流类（裸限流，以及分钟限额等剩余不到 rotationMinRemaining 的冷却）：超过 normalRateLimitSwitchLimit 次就结束，
-//     失败后紧接着的那次选号只用已启动的 Worker（同 Ultra 主用模型的 withoutColdStart）。诊断里裸限流之后同账号下一次尝试成功的只有 6%，
+//     失败后紧接着的那次选号只用已启动的 Worker（同 Ultra 主用模型的 withoutColdStartAfterQuota）。诊断里裸限流之后同账号下一次尝试成功的只有 6%，
 //     出口被限时第 3 次以后的换号只是在烧出口额度；2 次换号即每请求最多 3 次发送。裸限流（QuotaCooldown.Escalate）一律按限流类计，
 //     不按写入后的冷却时长归类：逐级冷却升到第 3 档（30 分钟）后按时长会被当成每日类，出口限流时这是错的；
 //   - 出口限流判定成立且限速生效时限流类仍换 2 次：每次换号都经出口令牌桶排队（取租约时占一个令牌），发送总量被限速封顶、不放大，
@@ -63,7 +63,7 @@ type quotaSwitchPolicy struct {
 	// dailyLimit 为每日类失败的账号数上限，rateLimit 为出口正常与限速生效时限流类失败的次数上限：超过就结束
 	dailyLimit int
 	rateLimit  int
-	// warmAfterDaily、warmAfterRate 为该类失败后紧接着的那次选号只用已启动的 Worker（withoutColdStart）
+	// warmAfterDaily、warmAfterRate 为该类失败后紧接着的那次选号只用已启动的 Worker（withoutColdStartAfterQuota）
 	warmAfterDaily, warmAfterRate bool
 	// jitter 为出口正常时第 2 次起的限流类换号前短暂等待
 	jitter bool

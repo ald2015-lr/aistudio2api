@@ -21,7 +21,8 @@ import (
 //   - 之后仍在等待的请求每个最多每 queueProgressInterval 写一条 WARN，全进程再经令牌桶限流（每秒补 queueProgressRate 条、
 //     最多攒 queueProgressBurst 条），被省略的条数在下一次放行时另写一条服务级日志，不挂到其他请求的时间线上：几千个请求同时排队时
 //     不会挤掉管理日志只保留的 1500 条记录，日志锁（requestRegistry.mu）也不会成为热点；
-//   - 主用模型容量原因的等待不写：它们受排队上限限制，超限时已有"主用模型排队超过…"一句；冷却等待不受上限限制，照常写；
+//   - 主用模型容量原因的等待不写：它们受排队上限限制，超限时已有"主用模型排队超过…"一句；冷却等待不受上限限制，照常写；过了上限、
+//     持有占位接着排的（见 pool_wait.go）同样照常写；
 //     其他模型带排队预算（OTHER_QUEUE_WAIT，见 other_queue.go）时照常写，超限时另有"其他模型排队超过…"一句；
 //   - 请求在排队中超时或被取消时，选号返回的 ctx 错误带上最后的等待原因与已等待时间（%w 包装，errors.Is 的 504/499 映射不变），
 //     原因随之写进 request.finished 与用量账本。
@@ -273,7 +274,7 @@ func (snapshot queueSnapshot) text(now time.Time) string {
 // 只在等待前按需写排队进度；请求在等待中超时或被取消时返回的 ctx 错误带上最后的等待原因。
 // 换号的选号带着没等到关闭就换走的原账号时另有一个唤醒：原账号关闭结束、可以重放时返回 errWorkerResetReady。
 // 排队超限（CapacityBusyError，主用模型与其他模型的排队预算都只经这里产生）时把这一刻的候选快照与主用模型供给里的驻留冷却数
-// 记进错误的 Detail，由“主用模型排队超过…”或“其他模型排队超过…”一句写进请求进度；响应头已写出、占位已满而结束时末尾另有占位（见 pool_wait.go）
+// 记进错误的 Detail，由“主用模型排队超过…”或“其他模型排队超过…”一句写进请求进度；末尾另写明是不是工具续调、占位已满时的占位（见 pool_wait.go）
 func (service *trackedService) waitQueued(
 	ctx context.Context, progress *leaseWaitProgress, budget *leaseWaitBudget, changed <-chan struct{},
 	delay time.Duration, reason string, detail func(time.Time) string,
@@ -289,9 +290,7 @@ func (service *trackedService) waitQueued(
 	var busy *aistudio.CapacityBusyError
 	if detail != nil && errors.As(err, &busy) {
 		busy.Detail = detail(time.Now()) + service.workers.supplyCoolingField(busy.Pool, busy.ModelID)
-		if budget != nil {
-			busy.Detail += budget.pw.busyDetail()
-		}
+		busy.Detail += budget.poolWait().busyDetail()
 	}
 	return err
 }
@@ -305,8 +304,9 @@ func (service *trackedService) noteQueueWait(
 	}
 	progress.track(now, reason)
 	// 主用模型容量原因的等待受排队上限限制，超限时由"主用模型排队超过…"一句写原因，这里不再写；冷却等待不受上限限制，照常写。
-	// 其他模型带的排队预算（OTHER_QUEUE_WAIT）不算：照常写排队进度，超限时另写“其他模型排队超过…”一句
-	if budget.primaryModel() && reason != waitReasonCooling {
+	// 其他模型带的排队预算（OTHER_QUEUE_WAIT）不算：照常写排队进度，超限时另写“其他模型排队超过…”一句。持有占位的（见 pool_wait.go）可能再等
+	// 十几分钟，照常写
+	if budget.primaryModel() && reason != waitReasonCooling && !budget.pw.holding() {
 		return
 	}
 	first, ok := progress.due(now)

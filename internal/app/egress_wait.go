@@ -7,7 +7,7 @@ import (
 )
 
 // egressQueueWaitMax 为非主用模型整个请求按“出口限速”累计排队的上限：没有上限时会一直排到首事件前期限（REQUEST_TIMEOUT），
-// 线上表现为“超时 504（排队中）”
+// 线上表现为“超时 504（排队中）”。工具续调不按它结束，排到分界线、有占位时排到最晚一轮（见 poolWait.egressLeft）
 const egressQueueWaitMax = 30 * time.Second
 
 // egressWaitBudget 为一个非主用模型生成请求按“出口限速”累计排队的时间（整个请求共用，换号重试不重新计时）

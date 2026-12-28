@@ -1136,7 +1136,8 @@ func TestUltraPrimaryWarmOnlySelection(t *testing.T) {
 			t.Fatalf("B 就绪后应取得 B：lease=%v err=%v", lease, err)
 		}
 		_ = lease.Release()
-		if coldStartBlocked(ctx) || coldStartBlocked(budgetCtx()) {
+		blocked, _ := coldStartBlocked(ctx)
+		if shared, _ := coldStartBlocked(budgetCtx()); blocked || shared {
 			t.Fatal("标记不应出现在没有加它的 context 上")
 		}
 	})

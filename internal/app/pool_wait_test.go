@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -62,6 +63,8 @@ type poolWaitUpstream struct {
 	// tail 非空时正常回复的文字之后以它给出的错误结束（已经转发过事件），signature 不为空时文字之前先交出这个思考签名
 	tail      func() error
 	signature string
+	// length 为正常回复从首个事件到结束的时长（这期间占着槽位），默认立即结束
+	length time.Duration
 }
 
 func (upstream *poolWaitUpstream) Models(context.Context) ([]aistudio.Model, error) { return nil, nil }
@@ -91,6 +94,17 @@ func (upstream *poolWaitUpstream) Generate(ctx context.Context, request aistudio
 		events <- aistudio.Event{Kind: aistudio.EventThoughtSignature, ThoughtSignature: upstream.signature}
 	}
 	events <- aistudio.Event{Kind: aistudio.EventText, Text: "hello"}
+	if upstream.length > 0 {
+		go func() {
+			defer close(events)
+			select {
+			case <-time.After(upstream.length):
+				events <- aistudio.Event{Kind: aistudio.EventFinish, FinishReason: "STOP"}
+			case <-ctx.Done():
+			}
+		}()
+		return events, nil
+	}
 	if upstream.tail != nil {
 		events <- aistudio.Event{Kind: aistudio.EventError, Err: upstream.tail()}
 	} else {
@@ -280,12 +294,13 @@ func (env *poolWaitEnv) postTo(t *testing.T, ctx context.Context, service aistud
 	t.Helper()
 	admin := &accessLogCapture{}
 	handler := api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin})
-	path := strings.Replace(poolWaitBodies[protocol][0], "/M:", "/"+env.model+":", 1)
+	target := cmp.Or(poolWaitBodies[protocol], poolWaitToolBodies[protocol], poolWaitLongBodies[protocol])
+	fill := strings.NewReplacer("/M:", "/"+env.model+":", `"M"`, `"`+env.model+`"`, `"long-M"`, `"long-`+env.model+`"`, `"full-M"`, `"full-`+env.model+`"`)
+	path := fill.Replace(target[0])
 	if env.kind == poolWaitUltra {
 		path = "/ultra" + path
 	}
-	body := strings.Replace(poolWaitBodies[protocol][1], `"M"`, `"`+env.model+`"`, 1)
-	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body)).WithContext(ctx)
+	request := httptest.NewRequest(http.MethodPost, path, strings.NewReader(fill.Replace(target[1]))).WithContext(ctx)
 	for _, name := range []string{"X-Api-Key", "X-Goog-Api-Key"} {
 		request.Header.Set(name, "sk-test")
 	}
@@ -448,9 +463,10 @@ func (want poolWaitWant) checkLagged(t *testing.T, env *poolWaitEnv, result pool
 	env.expectSettled(t)
 }
 
-// poolWaitRow 为一行用例：want 按三类模型给出（只给一个时三类相同），kinds 为空时三类都跑
+// poolWaitRow 为一行用例：protocol 为空时用 gemini 的新问题；want 按三类模型给出（只给一个时三类相同），kinds 为空时三类都跑
 type poolWaitRow struct {
 	name       string
+	protocol   string
 	kinds      []poolWaitKind
 	reply      func(poolWaitCall) (time.Duration, error)
 	warm       []string
@@ -481,7 +497,7 @@ func runPoolWaitRows(t *testing.T, rows []poolWaitRow) {
 					if row.setup != nil {
 						row.setup(t, env)
 					}
-					check(t, env, env.post(t, t.Context(), "gemini"))
+					check(t, env, env.post(t, t.Context(), cmp.Or(row.protocol, "gemini")))
 					if row.after != nil {
 						row.after(t, env)
 					}
@@ -568,19 +584,20 @@ func (env *poolWaitEnv) occupyProbe(t *testing.T, at time.Duration) {
 	guard.observeDaily(key)
 	run := guard.begin(key.partition, env.model, "req-other-probe", false, func(string, string) {})
 	run.beginSelection()
-	claim := func() {
+	occupy := func() {
 		if decision := run.claim(); decision.denied() {
 			t.Errorf("占用试探名额被拒：%+v", decision)
 		}
-	}
-	if at == 0 {
-		claim()
-	} else {
-		timer := time.AfterFunc(at, claim)
+		// 运行只在一个协程里用：占到之后才定下放开的时刻，两步有先后
+		timer := time.AfterFunc(time.Minute, func() { run.dropPending("测试放开名额") })
 		t.Cleanup(func() { timer.Stop() })
 	}
-	timer := time.AfterFunc(at+time.Minute, func() { run.dropPending("测试放开名额") })
-	t.Cleanup(func() { timer.Stop() })
+	if at == 0 {
+		occupy()
+	} else {
+		timer := time.AfterFunc(at, occupy)
+		t.Cleanup(func() { timer.Stop() })
+	}
 }
 
 // noSlot 让分区只有一个槽位、被 A 的 Worker 占着：A 在服务别的请求（不能回收或替换），备用的 B 没有槽位可用；freeAt 不为 0 时那个请求在
@@ -995,7 +1012,7 @@ func TestPoolWaitPlaceLimit(t *testing.T) {
 		span  time.Duration
 		want  int
 	}{
-		{15, 5 * time.Minute, 15}, {9, 5 * time.Minute, 9}, {15, 13 * time.Minute, 39}, {3, 195 * time.Second, 2}, {9, 195 * time.Second, 6},
+		{15, 5 * time.Minute, 15}, {9, 5 * time.Minute, 9}, {16, 195 * time.Second, 11}, {15, 13 * time.Minute, 39}, {3, 195 * time.Second, 2}, {9, 195 * time.Second, 6},
 		{1, 12 * time.Minute, 3}, {0, 13 * time.Minute, 2}, {1, time.Second, 2}, {60, 13 * time.Minute, 100}, {3, -time.Second, 2},
 	} {
 		if got := poolWaitPlaceLimit(test.slots, test.span); got != test.want {
@@ -1471,9 +1488,18 @@ func TestPoolWaitAgainAt(t *testing.T) {
 				t.Fatalf("第 %d 次：ok=%v 轮数=%d sent=%v，期望轮数 %d", index+1, ok, counted.rounds, counted.sent, want)
 			}
 		}
-		for _, reason := range []string{waitReasonEgress, waitReasonResidentExhausted, waitReasonQuotaProbe} {
-			if _, ok := newWait().again(&aistudio.CapacityBusyError{Reason: reason}); !ok {
-				t.Errorf("以%s结束的应再来一轮", reason)
+		// 排满出口排队上限、一次都没发出去的接着排；等额度试探结果的到了排队上限就不再等，照常退避
+		jitter = 0
+		for reason, delay := range map[string]time.Duration{waitReasonEgress: time.Second, waitReasonResidentExhausted: time.Second, waitReasonQuotaProbe: 5 * time.Second} {
+			for _, sent := range []bool{false, true} {
+				if sent {
+					delay = 5 * time.Second
+				}
+				pw := newWait()
+				pw.sent = sent
+				if at, ok := pw.again(&aistudio.CapacityBusyError{Reason: reason}); !ok || at.Sub(now) != delay {
+					t.Errorf("以%s结束（发往过上游=%v）：%s 后 %v，期望 %s 后再来一轮", reason, sent, at.Sub(now), ok, delay)
+				}
 			}
 		}
 		for name, err := range map[string]error{

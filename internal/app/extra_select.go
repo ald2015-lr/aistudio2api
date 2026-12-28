@@ -358,9 +358,10 @@ func (service *trackedService) extraRunFor(
 		selection.Pool != plan.scope {
 		return nil
 	}
+	warmOnly, _ := coldStartBlocked(ctx)
 	return &extraRun{
 		service: service, plan: plan, selection: selection, failed: failed, startedAt: time.Now(),
-		queueWait: extraOverflowWaitFrom(ctx), warmOnly: coldStartBlocked(ctx),
+		queueWait: extraOverflowWaitFrom(ctx), warmOnly: warmOnly,
 	}
 }
 

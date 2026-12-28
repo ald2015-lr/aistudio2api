@@ -1,0 +1,417 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"math/rand"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+)
+
+// 工具续调排在新问题前面（dispatch.go）的测试：真实的 API 处理与选号代码、假上游、假时钟。槽位空出的时刻都与每秒一次的复查错开：两者重合时，
+// 假时钟下新问题自己的复查可能碰巧先跑
+
+// arrival 为一个请求：name 写进取得槽位的先后，at 为到达的时刻
+type arrival struct {
+	name     string
+	protocol string
+	at       time.Duration
+}
+
+// serveOrder 让请求各自到达，返回以内容结束的先后；其余的必须以 HTTP 429 结束
+func (env *poolWaitEnv) serveOrder(t *testing.T, arrivals []arrival) []string {
+	t.Helper()
+	var mu sync.Mutex
+	var served []string
+	var group sync.WaitGroup
+	for _, request := range arrivals {
+		group.Go(func() {
+			time.Sleep(request.at)
+			result := env.postTo(t, t.Context(), env.service, request.protocol)
+			if long := slices.Contains(strings.Split(result.entry.RequestFlags, ","), "long"); long != strings.HasPrefix(request.protocol, "long") {
+				t.Errorf("%s 的标志 %q，long- 前缀没有按预期生效", request.name, result.entry.RequestFlags)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if result.served() {
+				served = append(served, request.name)
+			} else if result.status != http.StatusTooManyRequests {
+				t.Errorf("%s status=%d 结束=%s 错误=%q", request.name, result.status, result.endAt, result.entry.Error)
+			}
+		})
+	}
+	group.Wait()
+	return served
+}
+
+// TestFollowUpServedFirst 只有一个槽位、每 5.3 秒空出一次：先到的新问题与后到的工具续调一起排队时先给工具续调，同类按到达先后，不论它们是不是同一个
+// 队列键：同是流式请求（同键），新问题带 long-、续调不带或相反，以及模型在 STREAM_PLAYGROUND_MODELS 里、流式与非流式各一个键
+func TestFollowUpServedFirst(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		fresh, followUp string
+		listed          bool
+	}{
+		{"同键", "gemini", "gemini+tool", false}, {"long- 新问题", "long", "gemini+tool", false}, {"long- 续调", "gemini", "long+tool", false},
+		{"流式优先 Playground 的非流式新问题", "gemini-once", "gemini+tool", true}, {"流式优先 Playground 的非流式续调", "gemini", "gemini-once+tool", true},
+	} {
+		for _, kind := range poolWaitKinds {
+			t.Run(test.name+"/"+kind.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					env := newPoolWaitEnv(t, kind, replyEvery(5300*time.Millisecond, func() error { return nil }), []string{poolWaitA}, nil, 0)
+					env.service.replaceModelSnapshot([]aistudio.Model{{
+						ID: env.model, Name: env.model, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
+					}})
+					env.pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
+					if test.listed {
+						env.service.setStreamPlaygroundModels([]string{env.model})
+					}
+					env.free(t, poolWaitA, 10500*time.Millisecond)
+					served := env.serveOrder(t, []arrival{
+						{"新1", test.fresh, 0}, {"新2", test.fresh, 10 * time.Millisecond}, {"续1", test.followUp, 20 * time.Millisecond},
+						{"新3", test.fresh, 30 * time.Millisecond}, {"续2", test.followUp, 40 * time.Millisecond}, {"续3", test.followUp, 50 * time.Millisecond},
+					})
+					if got := strings.Join(served, ","); got != "续1,续2,续3,新1" {
+						t.Fatalf("取得槽位的先后 = %s，期望 续1,续2,续3,新1（其余的新问题排满 30 秒）", got)
+					}
+					env.expectSettled(t)
+				})
+			})
+		}
+	}
+}
+
+// TestFollowUpKeepsPosition 工具续调换号之后、再来一轮之后都排回原来的位置：后到的工具续调在它离开队列期间先排上，空出的槽位仍先给它
+func TestFollowUpKeepsPosition(t *testing.T) {
+	const s, ms = time.Second, time.Millisecond
+	arrivals := []arrival{{"续1", "gemini+tool", 0}, {"续2", "gemini+tool", 12 * s}, {"新1", "gemini", 13 * s}}
+	for name, test := range map[string]struct {
+		failures int
+		logged   string
+	}{"换号": {1, "限流失败=1/2"}, "再来一轮": {3, "工具续调，5s 后再试（第 1/3 轮）"}} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// 开头的几次发送都是续1 的，每次 3 秒后遇到限流：第 1 次之后换号，第 3 次（9 秒）时换号上限用完、14 秒时再来一轮；B 忙到 16.3 秒
+				env := newPoolWaitEnv(t, poolWaitNormal, func(call poolWaitCall) (time.Duration, error) {
+					if call.index < test.failures {
+						return 3 * s, bareRateFailure()
+					}
+					return 5300 * ms, nil
+				}, append(switchTestIDs(test.failures), poolWaitB), nil, 0)
+				env.free(t, poolWaitB, 16300*ms)
+				if served := env.serveOrder(t, arrivals); !slices.Equal(served, []string{"续1", "续2", "新1"}) {
+					t.Fatalf("取得槽位的先后 = %v，期望 续1、续2、新1", served)
+				}
+				expectProgress(t, env.service, test.logged)
+				env.expectSettled(t)
+			})
+		})
+	}
+}
+
+// TestCommittedServedFirst 排队期间响应头写出的新问题换到前一类：先到的非流式请求没有先写出的响应头，后到的流式请求 51 秒时写出，60.5 秒空出的槽位先给它
+func TestCommittedServedFirst(t *testing.T) {
+	const s = time.Second
+	synctest.Test(t, func(t *testing.T) {
+		env := newPoolWaitEnv(t, poolWaitOther, func(call poolWaitCall) (time.Duration, error) {
+			if call.index < 2 {
+				return 36 * s, forbiddenFailure()
+			}
+			return 3300 * time.Millisecond, nil
+		}, []string{poolWaitA, poolWaitB, poolWaitC}, nil, 0)
+		// 两个请求第一次尝试各在 A、B 上 36 秒后失败，那时 A、B 已停用，只剩忙到 60.5 秒的 C
+		env.free(t, poolWaitC, 60500*time.Millisecond)
+		noCandidate(35*s, poolWaitA)(t, env)
+		noCandidate(35*s, poolWaitB)(t, env)
+		if served := env.serveOrder(t, []arrival{{"非流式", "gemini-once", 0}, {"已回 200", "gemini", s}}); !slices.Equal(served, []string{"已回 200", "非流式"}) {
+			t.Fatalf("取得槽位的先后 = %v，期望 已回 200、非流式", served)
+		}
+		env.expectSettled(t)
+	})
+}
+
+// leaseCall 为一个直接选号的请求：followUp 为工具续调，selection 为它的选择条件（模型与号池由 env 补上）
+type leaseCall struct {
+	followUp  bool
+	selection aistudio.AccountSelection
+}
+
+// acquire 以生成请求的选号上下文（排队预算与首个事件之前的等待状态，见 generateForModel）取租约，返回账号与取得的时刻（从调用开始算）
+func (env *poolWaitEnv) acquire(t *testing.T, call leaseCall) (string, time.Duration) {
+	t.Helper()
+	scope := env.scope()
+	ctx, cancel := context.WithTimeout(aistudio.ContextWithPoolScope(env.service.lifecycle, scope), poolWaitTimeout)
+	defer cancel()
+	request := aistudio.GenerateRequest{Model: env.model}
+	if call.followUp {
+		request.Contents = []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{FunctionResult: &aistudio.FunctionResult{Name: "lookup"}}}}}
+	}
+	ctx, release := env.service.withPoolWait(ctx, ctx, request)
+	defer release()
+	pw := poolWaitFrom(ctx)
+	budget := pw.requestBudget(func() *leaseWaitBudget { return env.service.requestBudget(env.model, scope) })
+	pw.attach(budget)
+	call.selection.ModelID, call.selection.Method, call.selection.Pool = env.model, "generateContent", scope
+	startedAt := time.Now()
+	lease, err := env.service.acquireWarmLease(pw.withQueueOrder(withLeaseWaitBudget(ctx, budget), true), call.selection)
+	if err != nil {
+		t.Errorf("选号失败：%v", err)
+		return "", 0
+	}
+	defer lease.Release()
+	return lease.Account().ID, time.Since(startedAt)
+}
+
+// companion 往组里放一个一直等着、与用例里的请求同类的请求（另一个队列键，不挡别人），返回读出组的计数的函数：组不会因为别的请求离开而删掉
+func (env *poolWaitEnv) companion(t *testing.T, first bool, run int) func() int {
+	ctx, _ := env.service.withPoolWait(aistudio.ContextWithPoolScope(t.Context(), env.scope()), t.Context(), aistudio.GenerateRequest{Model: env.model})
+	queue, key := env.service.workers.dispatch, poolWaitFrom(ctx).key
+	waiter := queue.joinClass("companion", key, 0, first, true)
+	t.Cleanup(func() { queue.leave(waiter) })
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	queue.groups[key].run = run
+	return func() int {
+		queue.mu.Lock()
+		defer queue.mu.Unlock()
+		return queue.groups[key].run
+	}
+}
+
+// TestLeaseGrantsCounted 排队之后取得租约的每条路径都计入组的计数（见 dispatchGroup.run）：直接取热 Worker、主用模型的死槽位、现场冷启动
+// （不带排除账号的留在队列里、带的先让出队列）；没有取得的不计
+func TestLeaseGrantsCounted(t *testing.T) {
+	const freed = 10500 * time.Millisecond
+	slotAfter := func(t *testing.T, env *poolWaitEnv) {
+		// A 对这个模型冷却、忙到 10.5 秒，占着唯一的槽位：那时才能替换成备用的 B
+		noSlot(freed)(t, env)
+		env.cool(t, 3*time.Hour, poolWaitA)
+	}
+	for _, test := range []struct {
+		name          string
+		kind          poolWaitKind
+		warm, standby []string
+		setup         func(*testing.T, *poolWaitEnv)
+		selection     aistudio.AccountSelection
+		account       string
+		at            time.Duration
+	}{
+		{name: "热 Worker", warm: []string{poolWaitA}, setup: freeAt(freed, poolWaitA), account: poolWaitA, at: freed},
+		{name: "死槽位", kind: poolWaitOther, warm: []string{poolWaitA, poolWaitB}, setup: func(t *testing.T, env *poolWaitEnv) {
+			env.service.setPrimaryModels([]string{"other-primary-model"}, poolWaitLimit)
+			coolModelFor(t, env.pool, poolWaitB, "other-primary-model", 3*time.Hour)
+			first, second := holdLease(t, env.pool, poolWaitA), holdLease(t, env.pool, poolWaitB)
+			timer := time.AfterFunc(freed, func() {
+				second()
+				first()
+			})
+			t.Cleanup(func() { timer.Stop() })
+		}, account: poolWaitB, at: freed},
+		{name: "现场冷启动", warm: []string{poolWaitA}, standby: []string{poolWaitB}, setup: slotAfter, account: poolWaitB, at: freed + 2*time.Second},
+		{name: "现场冷启动，带排除账号", warm: []string{poolWaitA}, standby: []string{poolWaitB}, setup: slotAfter,
+			selection: aistudio.AccountSelection{ExcludedAccountIDs: []string{poolWaitA}}, account: poolWaitB, at: freed + 2*time.Second},
+	} {
+		for _, followUp := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/续调=%v", test.name, followUp), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					env := newPoolWaitEnv(t, test.kind, replyOK, test.warm, test.standby, 2*time.Second)
+					test.setup(t, env)
+					run := env.companion(t, followUp, 5)
+					account, at := env.acquire(t, leaseCall{followUp: followUp, selection: test.selection})
+					if account != test.account || at != test.at {
+						t.Fatalf("%s 时取得 %s，期望 %s 时取得 %s", at, account, test.at, test.account)
+					}
+					if want := map[bool]int{true: 6, false: 0}[followUp]; run() != want {
+						t.Fatalf("计数 = %d，期望 %d", run(), want)
+					}
+				})
+			})
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		env := newPoolWaitEnv(t, poolWaitUltra, replyOK, []string{poolWaitA}, nil, 0)
+		env.busy(t, poolWaitA)
+		run := env.companion(t, false, 5)
+		if result := env.post(t, t.Context(), "gemini"); result.status != http.StatusTooManyRequests || run() != 5 {
+			t.Fatalf("status=%d 计数=%d，排队超限的不应计数", result.status, run())
+		}
+	})
+}
+
+// TestFollowUpHandsOn 两类都在等时一次变化只唤醒组里的第一个，它用不上时同一时刻就交给下一个：
+//   - 工具续调只能用 A（绑定文件之类，另一个队列键，不带排除账号），空出的是 B：新问题在 B 空出的同一时刻取得
+//   - 排在最前的工具续调是换号重试，空出的 A 正好是它排除的：同键的下一个工具续调取得，不轮到新问题
+//   - 工具续调正在现场冷启动、不听唤醒：别的账号可用时新问题同样当时取得，不等它冷启动完，也不等每秒一次的复查
+//   - 每秒一次的复查不是号池变化：工具续调复查后仍要等待时不唤醒新问题
+func TestFollowUpHandsOn(t *testing.T) {
+	const s, ms = time.Second, time.Millisecond
+	run := func(t *testing.T, env *poolWaitEnv, followUp leaseCall, fresh leaseCall) (string, time.Duration, string, time.Duration) {
+		var first, second string
+		var firstAt, secondAt time.Duration
+		var group sync.WaitGroup
+		group.Go(func() { first, firstAt = env.acquire(t, followUp) })
+		group.Go(func() {
+			time.Sleep(10 * ms)
+			second, secondAt = env.acquire(t, fresh)
+			secondAt += 10 * ms
+		})
+		group.Wait()
+		return first, firstAt, second, secondAt
+	}
+	t.Run("用不上", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := newPoolWaitEnv(t, poolWaitUltra, replyOK, []string{poolWaitA, poolWaitB}, nil, 0)
+			env.free(t, poolWaitA, 20500*ms)
+			env.free(t, poolWaitB, 10500*ms)
+			first, firstAt, second, secondAt := run(t, env, leaseCall{followUp: true, selection: aistudio.AccountSelection{AllowedAccountIDs: []string{poolWaitA}}}, leaseCall{})
+			if first != poolWaitA || firstAt != 20500*ms || second != poolWaitB || secondAt != 10500*ms {
+				t.Fatalf("续调 %s 取得 %s，新问题 %s 取得 %s", firstAt, first, secondAt, second)
+			}
+		})
+	})
+	t.Run("排除了空出的账号", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := newPoolWaitEnv(t, poolWaitUltra, replyOK, []string{poolWaitA, poolWaitB}, nil, 0)
+			env.free(t, poolWaitA, 10500*ms)
+			env.free(t, poolWaitB, 20500*ms)
+			var group sync.WaitGroup
+			for index, want := range []struct {
+				call    leaseCall
+				account string
+				at      time.Duration
+			}{
+				{leaseCall{followUp: true, selection: aistudio.AccountSelection{ExcludedAccountIDs: []string{poolWaitA}}}, poolWaitB, 20500 * ms},
+				{leaseCall{followUp: true, selection: aistudio.AccountSelection{ExcludedAccountIDs: []string{poolWaitA}}}, poolWaitB, 20500 * ms},
+				{leaseCall{followUp: true}, poolWaitA, 10500 * ms},
+			} {
+				group.Go(func() {
+					time.Sleep(time.Duration(index) * 10 * ms)
+					account, at := env.acquire(t, want.call)
+					if at += time.Duration(index) * 10 * ms; account != want.account || at != want.at {
+						t.Errorf("第 %d 个续调 %s 取得 %s，期望 %s 取得 %s", index+1, at, account, want.at, want.account)
+					}
+				})
+			}
+			group.Go(func() {
+				time.Sleep(50 * ms)
+				_, _ = env.acquire(t, leaseCall{})
+			})
+			group.Wait()
+		})
+	})
+	t.Run("现场冷启动", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// 分区两个槽位：A 对这个模型冷却、忙到 10.5 秒，C 停用、忙到 15.8 秒；续调在 10.5 秒替换 A、冷启动 B 20 秒
+			env := newPoolWaitEnv(t, poolWaitUltra, replyOK, []string{poolWaitA, poolWaitC}, []string{poolWaitB}, 20*s)
+			env.service.workers.setUltraCapacity(2, 2)
+			env.free(t, poolWaitA, 10500*ms)
+			env.cool(t, 3*time.Hour, poolWaitA)
+			release := holdLease(t, env.pool, poolWaitC)
+			noCandidate(0, poolWaitC)(t, env)
+			timer := time.AfterFunc(15800*ms, func() {
+				release()
+				if _, _, err := env.pool.SetEnabled(poolWaitC, true); err != nil {
+					t.Error(err)
+				}
+			})
+			defer timer.Stop()
+			first, firstAt, second, secondAt := run(t, env, leaseCall{followUp: true}, leaseCall{selection: aistudio.AccountSelection{PreferPlayground: true}})
+			if first != poolWaitB || firstAt != 30500*ms || second != poolWaitC || secondAt != 15800*ms {
+				t.Fatalf("续调 %s 取得 %s，新问题 %s 取得 %s，期望 30.5 秒 B 与 15.8 秒 C", firstAt, first, secondAt, second)
+			}
+		})
+	})
+	t.Run("每秒复查", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := newPoolWaitEnv(t, poolWaitUltra, replyOK, []string{poolWaitA}, nil, 0)
+			env.free(t, poolWaitA, 10500*ms)
+			var group sync.WaitGroup
+			group.Go(func() { _, _ = env.acquire(t, leaseCall{followUp: true}) })
+			time.Sleep(300 * ms)
+			// 另一个键的新问题只登记、不复查：数它被唤醒几次
+			ctx, _ := env.service.withPoolWait(aistudio.ContextWithPoolScope(t.Context(), env.scope()), t.Context(), aistudio.GenerateRequest{Model: env.model})
+			queue := env.service.workers.dispatch
+			waiter := queue.joinClass("fresh", poolWaitFrom(ctx).key, 0, false, false)
+			defer queue.leave(waiter)
+			woken := 0
+			for step := range 60 {
+				time.Sleep(100 * ms)
+				synctest.Wait()
+				select {
+				case <-waiter.wake:
+					if step > 0 {
+						woken++
+					}
+				default:
+				}
+			}
+			if woken != 0 {
+				t.Fatalf("号池没有变化的 6 秒里新问题被唤醒 %d 次", woken)
+			}
+			group.Wait()
+		})
+	})
+}
+
+// TestFollowUpLoad 6 个账号各 2 个槽位，每次占 100 秒，10 分钟里按槽位数两倍的速度到达（随机间隔，固定的种子）：两成是工具续调时没有一个丢失，
+// 新问题的失败全是 HTTP 429，不论新问题里有多少是 long-（另一个队列键）、首个事件要 5 秒还是 60 秒；八成是工具续调（光续调就超过槽位数）时，
+// 新问题仍拿到不少于 8% 的槽位
+func TestFollowUpLoad(t *testing.T) {
+	const s = time.Second
+	for _, test := range []struct {
+		name            string
+		followUps, long float64
+		first           time.Duration
+	}{
+		{"两成续调", 0.2, 0, 5 * s}, {"新问题两成 long-", 0.2, 0.2, 5 * s}, {"新问题一半 long-", 0.2, 0.5, 5 * s},
+		{"首个事件 60 秒", 0.2, 0.2, 60 * s}, {"八成续调", 0.8, 0.2, 5 * s},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				random := rand.New(rand.NewSource(7))
+				env := newPoolWaitEnv(t, poolWaitUltra, func(poolWaitCall) (time.Duration, error) { return test.first, nil }, switchTestIDs(6), nil, 0)
+				env.pool.SetPerAccountConcurrency(2)
+				env.service.replaceModelSnapshot([]aistudio.Model{{
+					ID: env.model, Name: env.model, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
+				}})
+				env.upstream.length = 100*s - test.first
+				var mu sync.Mutex
+				served, lost := map[bool]int{}, map[bool]int{}
+				var group sync.WaitGroup
+				for at := time.Duration(0); at < 10*time.Minute; at += time.Duration(random.ExpFloat64() * float64(100*s/24)) {
+					protocol, followUp := "gemini", random.Float64() < test.followUps
+					if followUp {
+						protocol = "gemini+tool"
+					} else if random.Float64() < test.long {
+						protocol = "long"
+					}
+					group.Go(func() {
+						time.Sleep(at)
+						result := env.postTo(t, t.Context(), env.service, protocol)
+						mu.Lock()
+						defer mu.Unlock()
+						if result.served() {
+							served[followUp]++
+						} else if lost[followUp]++; result.status != http.StatusTooManyRequests {
+							t.Errorf("%s 在流内失败：结束=%s 错误=%q", protocol, result.endAt, result.entry.Error)
+						}
+					})
+				}
+				group.Wait()
+				share := float64(served[false]) / float64(served[true]+served[false])
+				t.Logf("续调 %d 个完成、%d 个失败，新问题 %d 个完成、%d 个失败，新问题占 %.0f%%", served[true], lost[true], served[false], lost[false], share*100)
+				if test.followUps < 0.5 && lost[true] != 0 || served[true] < 10 || served[false] < 5 || lost[false] < 10 || share < 0.08 {
+					t.Fatal("续调不应丢失，新问题应拿到不少于 8% 的槽位")
+				}
+				env.expectSettled(t)
+			})
+		})
+	}
+}
