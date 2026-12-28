@@ -154,6 +154,8 @@ func enableTestAdmin(t *testing.T, accountIDs ...string) (*runtimeAdmin, *enable
 		lifecycle: ctx, pool: pool, service: service, requests: requests, workers: workers, headers: headers,
 		store: aistudio.NewAccountStore(filepath.Dir(accounts[0].Directory)),
 	}
+	// 停用的收尾在后台取账户租约，会重建账户根目录下的 .leases：先取消并等它退出（与关闭生成服务时相同，在关闭 Worker 之前），再删除临时目录
+	t.Cleanup(admin.transitions.close)
 	return admin, catalog, accounts
 }
 
