@@ -29,7 +29,8 @@ import (
 //   - 以额度不足、候选全部冷却、出口限速、等额度试探结果、租约账号发出前已冷却或模型过载结束时，等一会儿用同一个模型再来一轮（again，一轮为完整走一次
 //     generateForModel；模型过载只再来一轮）：响应头已写出的请求都可以；工具续调在响应头写出之前也可以，下一轮最晚在分界线前 10 秒开始的不占位，
 //     结果多半还能是 HTTP 状态；更晚的要越过分界线（crossing），取一个占位、等到恢复，响应头在 50 秒时按 200 写出：工具链断了前几步的钱就白花了。
-//     越过只给一次机会、最多等 2 分钟，号池多半已经用完时（futile）与期限太短时（crossable）不越过，照原规则以 HTTP 429 结束；
+//     越过只给一次机会（crossed）、等恢复最多 2 分钟，之后与在分界线拿到占位的一样接着排到最晚一轮；号池多半已经用完时（futile）与期限太短时
+//     （crossable）不越过，照原规则以 HTTP 429 结束；
 //   - 每日额度重置（aistudio.NextQuotaDay）就在眼前、那时有已启动的候选一起恢复时，等到重置，不返回 429（nearReset）：新问题最多提前 3 分钟，
 //     在到了排队截止时间或遇到候选全部冷却时判断；工具续调最多提前 5 分钟，遇到候选全部冷却时判断（到分界线时本来就可以占位）。重置早于分界线
 //     5 秒以上的不占位，排到分界线为止，仍以 HTTP 状态结束；否则要一个占位。
@@ -180,10 +181,12 @@ type poolWait struct {
 	placedOnce bool
 	full       string
 	waitsReset bool
-	// rounds 为发往过上游的一轮结束后已再来的轮数，overloadRound 为已因模型过载再来过一轮，fellBack 为已按 MODEL_FALLBACKS 走过一次
+	// rounds 为发往过上游的一轮结束后已再来的轮数，overloadRound 为已因模型过载再来过一轮，fellBack 为已按 MODEL_FALLBACKS 走过一次，crossed 为已越过
+	// 一次分界线（不论那一轮发没发往上游，见 again）
 	rounds        int
 	overloadRound bool
 	fellBack      bool
+	crossed       bool
 	// sent 为上一次再来一轮之后取得过租约（发往过上游，改用的目标模型的运行同样算），rejected 不为 nil 时为那之后以出口原因在本地结束的选号所在的出口
 	// （见 noteLocalReject）：leased 与 again 更新
 	sent     bool
@@ -346,10 +349,11 @@ func (pw *poolWait) crossable() bool {
 
 // futile 判断以额度或冷却原因结束的这一轮说明号池对这个模型多半已经用完、越过分界线等下去多半白等（之后的失败在流内、照样计费），这时照原规则以
 // HTTP 429 结束：号池级裸限流成立（10 分钟内至少 5 个账号裸限流、没有成功，冷却一直停在 30 秒，看起来恢复得快，见 rateLimitGuard.systemicNow），
-// 这一轮的额度失败全是每日类、达到换号上限，或额度试探暂停中（冷启动出来的账号接连用完了每日额度）
+// 这一轮的额度失败全是每日类、达到换号上限，出口限流判定成立期间限流类失败达到换号上限（primaryQuotaReasonEgress：号池级裸限流在这时看不见，
+// 判定成立时裸 429 不进 rateLimits），或额度试探暂停中（冷启动出来的账号接连用完了每日额度）
 func (pw *poolWait) futile(err error) bool {
 	var quota *aistudio.PrimaryQuotaError
-	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause ||
+	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause || quota.Reason == primaryQuotaReasonEgress ||
 		quota.Reason == primaryQuotaReasonLimit && quota.RateHits == 0 && quota.QuotaHits > 0) {
 		return true
 	}
@@ -614,8 +618,8 @@ func (pw *poolWait) busyDetail() string {
 // again 判断以错误 err 结束的一轮（还没有交出任何事件）之后要不要用同一个模型再来一轮：要时写一行请求进度，返回下一轮开始的时刻，调用方结算过载与
 // 额度试探之后调用 pause 等到那时。响应头已写出的请求要取得占位（已有时沿用）。还没写出的工具续调下一轮在分界线前 10 秒之前开始时不占位
 // （随机延后不算）；更晚的要越过分界线（crossable），像已写出的一样取一个占位，之后响应头在 50 秒时按 200 写出：工具链断了，前几步的钱已经白花，
-// 能等到恢复就等。越过只给一次机会、最多等 2 分钟（poolWaitCrossWait），之前已经整轮失败再来过的、号池多半已经用完的（futile：号池级裸限流、
-// 这一轮全是每日类额度失败、额度试探暂停中）不越过，照原规则以 HTTP 429 结束，免得白等之后在流内失败、照样计费。候选全部冷却、每日额度重置就在眼前的另算（见 nearReset 与 awaitReset）：工具续调与新问题都等到重置，
+// 能等到恢复就等。越过只给一次机会（crossed，那一轮没发往上游也算）、等恢复最多 2 分钟（poolWaitCrossWait，只限这一次等恢复：之后占着位接着排，
+// 与在分界线拿到占位的相同），之前已经整轮失败再来过的、号池多半已经用完的（futile）不越过，照原规则以 HTTP 429 结束，免得白等之后在流内失败、照样计费。候选全部冷却、每日额度重置就在眼前的另算（见 nearReset 与 awaitReset）：工具续调与新问题都等到重置，
 // 即使其中有更早恢复的短冷却。取得过租约的一轮（发往过上游，见 sent）才计入 poolWaitRounds，一次都没发出去、只是等恢复或排队的一轮不计，
 // 仍受分界线、占位与最晚一轮限制。模型过载只再来一轮（响应头已写出，或工具续调）。不再来一轮的：账号要等人工验证、没有候选、请求本身或上游的错误、
 // 抗截断救不回（AntiTruncationFailedError 可能包着冷却错误，先排除），以及响应头还没写出的新问题遇到模型过载（照常返回 HTTP 503）
@@ -681,8 +685,9 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 			reset, back = pw.nearReset(now)
 		}
 		if back == 0 {
-			// 越过分界线只给一次机会：之前已经整轮发出去、失败、再来过的，再失败说明额度普遍不够，照原规则以 HTTP 429 结束
-			if !pw.followUp || pw.rounds > 0 || !pw.crossable() || exhausted && pw.futile(err) {
+			// 越过分界线只给一次机会：越过过一次（那一轮没发往上游也算），或之前已经整轮发出去、失败、再来过的，再失败说明额度普遍不够，照原规则以
+			// HTTP 429 结束
+			if !pw.followUp || pw.rounds > 0 || pw.crossed || !pw.crossable() || exhausted && pw.futile(err) {
 				return time.Time{}, false
 			}
 			crossing = true
@@ -718,6 +723,7 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	detail := ""
+	pw.crossed = pw.crossed || crossing
 	if crossing {
 		// 越过分界线等下去：写明占位（已持有时为“沿用”），与排队到分界线时继续等待的一行对应
 		if places == "" {

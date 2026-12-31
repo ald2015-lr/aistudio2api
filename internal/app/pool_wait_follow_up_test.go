@@ -155,6 +155,17 @@ func TestPoolWaitFollowUpUncommitted(t *testing.T) {
 					env.service.rateLimits.observe(env.scope(), accountID, env.model, time.Now())
 				}
 			}, want: []poolWaitWant{httpEnd(429, 33*s, primaryQuotaReasonRateLimit, 0, 11*s, 22*s)}},
+		{name: "出口限流判定成立，限流换号 33 秒用完，不越过", kinds: poolWaitKinds[1:], reply: replyEvery(11*s, bareRateFailure), warm: many,
+			setup: func(t *testing.T, env *poolWaitEnv) {
+				// 出口持续限流：这时的裸 429 不进号池级限流的统计，结束原因为上游出口限流，越过分界线等下去多半白等
+				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
+			}, want: []poolWaitWant{httpEnd(429, 33*s, "正在限流", 0, 11*s, 22*s)}},
+		{name: "越过一次之后候选又冷却，不再越过", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: func(t *testing.T, env *poolWaitEnv) {
+			// 36 秒恢复之前又冷却 60 秒：第二次一轮也没发出去，同样只给一次机会
+			env.cool(t, 36*s, poolWaitA)
+			timer := time.AfterFunc(35*s, func() { env.cool(t, time.Minute, poolWaitA) })
+			t.Cleanup(func() { timer.Stop() })
+		}, want: []poolWaitWant{httpEnd(429, 36*s, "可用账户均在冷却")}, logged: []string{"工具续调，越过分界线，36s 后再试（等恢复）"}},
 		{name: "换过号的请求占位照样按整个号池算", reply: failUntil(2, s, serverFailure), warm: many[:5], setup: func(t *testing.T, env *poolWaitEnv) {
 			// 五个槽位，别的请求已占 3 个：头两个账号返回 500（没有冷却）、15 秒起也被占着，60.5 秒时一起空出
 			env.usePlaces(t, 3)
