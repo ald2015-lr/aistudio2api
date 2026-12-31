@@ -33,8 +33,9 @@ var askURLPattern = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
 //   - long、full：模型名带的前缀（账本的模型列不带前缀，靠这两个标志区分）；wrap：用了工具包裹
 //   - no_tools：发往上游的请求没有任何函数与 Google 内置工具（含 tool_choice=none）
 //   - ask_search：最后一条用户消息或系统提示含联网、搜索类词语；ask_url：最后一条用户消息带 http(s) 链接、又没开读网页（url_context）
-//   - tool_followup：这次请求是工具续调（客户端把函数结果送回来接着生成，见 FollowUpRequest：含用文字协议调工具的客户端，与历史改写之前认出的；
-//     这两种的历史里没有函数调用或结果，不带 tool_history）；tool_history：对话历史里有函数调用或函数结果
+//   - tool_followup：这次请求是工具续调（客户端把函数结果送回来接着生成，见 FollowUpRequest：含用文字协议调工具的客户端，与历史改写之前认出的）；
+//     tool_history：对话历史里有函数调用或函数结果（改写之后看）。文字协议的续调不带 tool_history；改写之前认出的看改写之后还剩什么：Omni 模型整段
+//     改写成文字，不带，只裁掉了最后一组调用、之前几轮还在的带，所以账本里分不出这两种与原生的续调
 //
 // request 为协议转换后的请求（long-、full- 前缀已去掉，由 request.LongOutput 或 Alias.Long 表示；full 由调用方经 options.Full 给出）
 func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string {
@@ -148,16 +149,35 @@ func FollowUpRequest(request GenerateRequest) bool {
 	return request.ToolFollowUpHint || ToolFollowUp(request.Contents) || TextToolFollowUp(request.Contents)
 }
 
-// textToolResultPattern 匹配 Cline、Roo Code、Kilo Code 一类客户端（XML 文字协议）送回工具结果的开头：“[read_file for 'a.go'] Result:”，
-// 没有参数的写成“[attempt_completion] Result:”。第一个分组为工具名
-var textToolResultPattern = regexp.MustCompile(`^\[([A-Za-z_][A-Za-z0-9_-]*)(?: for '[^\n]*?')?\] Result:`)
+// textToolNamePattern 匹配 Cline、Roo Code、Kilo Code 一类客户端（XML 文字协议）送回工具结果的开头的工具名：“[read_file for 'a.go'] Result:”，
+// 没有参数的写成“[attempt_completion] Result:”。工具名之后的说明各家各版本写法不同（“[read_file for 5 files]”、“[apply_diff for 'a.go' and 2 more
+// files]”、“[switch_mode to 'code' because: …]”、“[new_task in Code mode: '…']”，Roo Code 单个文件的 read_file 还带一句提示，参数里可以有方括号
+// 与换行），只要求在开头 textToolHeaderMax 字节之内以“] Result:”结束（见 textToolResultName）。第一个分组为工具名
+var textToolNamePattern = regexp.MustCompile(`^\[([A-Za-z_][A-Za-z0-9_-]*)[\] ]`)
+
+// textToolHeaderMax 为工具结果开头的“[…] Result:”最长多少字节
+const textToolHeaderMax = 2048
+
+// textToolResultName 返回 text 开头工具结果的工具名（见 textToolNamePattern），不是这种开头时为空串
+func textToolResultName(text string) string {
+	match := textToolNamePattern.FindStringSubmatch(text)
+	if match == nil {
+		return ""
+	}
+	head := text[1+len(match[1]) : min(len(text), textToolHeaderMax)]
+	if !strings.Contains(head, "] Result:") {
+		return ""
+	}
+	return match[1]
+}
 
 // textToolNoUseText 为同一类客户端在模型没有调用工具时送回的提醒（照原文，只认开头）
 const textToolNoUseText = "[ERROR] You did not use a tool in your previous response!"
 
 // TextToolFollowUp 判断请求是用文字协议调工具的客户端送回的工具结果：模型把调用写成正文里的 XML 标签，客户端执行之后把结果作为普通用户消息送回，
 // 历史里没有函数调用与结果，ToolFollowUp 看不出来。只认两种写法，并要求最后一条模型消息里有对应的调用，普通对话不会误认：
-//   - Cline、Roo Code、Kilo Code：模型消息之后第一段用户文字以“[工具名 for '参数'] Result:”开头，模型消息里有 <工具名 标签；
+//   - Cline、Roo Code、Kilo Code：模型消息之后第一段用户文字以“[工具名 …] Result:”开头（见 textToolNamePattern），模型消息里有 <工具名 标签；
+//     客户端自己的提问工具（ask_followup_question、plan_mode_respond、attempt_completion 的反馈）送回的是用户的回答，同样算，与原生函数调用时相同；
 //     或者是客户端在模型没有调用工具时送回的“[ERROR] You did not use a tool in your previous response!”（照样是这条工具链的下一步）
 //   - Cherry Studio 一类按提示词调工具的写法：模型消息里有 <tool_use>，之后的用户文字里有 <tool_use_result>
 func TextToolFollowUp(contents []Content) bool {
@@ -183,8 +203,8 @@ func TextToolFollowUp(contents []Content) bool {
 		if strings.HasPrefix(text, textToolNoUseText) {
 			return true
 		}
-		if match := textToolResultPattern.FindStringSubmatch(text); match != nil {
-			return strings.Contains(reply, "<"+match[1])
+		if name := textToolResultName(text); name != "" {
+			return strings.Contains(reply, "<"+name)
 		}
 		return strings.Contains(reply, "<tool_use>") && strings.Contains(text, "<tool_use_result>")
 	}
