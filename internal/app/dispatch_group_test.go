@@ -506,3 +506,48 @@ func TestDispatchGroupNoLostWake(t *testing.T) {
 		t.Fatalf("两类都在等的时候只核对了 %d 次", mixed)
 	}
 }
+
+// TestDispatchGroupPressured 组里有同键、持有占位的受保护请求在等时算在压力下（新问题让路，见 poolWait.yields）：只有受保护的请求持有占位才算，新问题持有
+// 占位（等每日额度重置）不算；带排除账号、正在现场冷启动或键不同的不算（新问题能用的账号它未必能用）；离开或归还占位之后解除
+func TestDispatchGroupPressured(t *testing.T) {
+	queue := newDispatchQueue()
+	const group = "group"
+	fresh := queue.joinClass("key", group, 1, false, false)
+	followUp := queue.joinClass("key", group, 2, true, false)
+	excluded := queue.joinClass("key", group, 3, true, true)
+	otherKey := queue.joinClass("other", group, 4, true, false)
+	outside := queue.joinClass("key", "", 5, false, false)
+	if queue.pressured(group, "key") || queue.pressured("", "key") || queue.pressured("other", "key") {
+		t.Fatal("还没有持有占位的受保护请求，不应算在压力下")
+	}
+	for _, waiter := range []*dispatchWaiter{fresh, excluded, otherKey, outside} {
+		queue.place(waiter, true)
+	}
+	if queue.pressured(group, "key") {
+		t.Fatal("新问题持有占位、带排除账号的与别的键不算")
+	}
+	if !queue.pressured(group, "other") {
+		t.Fatal("别的键自己的受保护请求持有占位时，那个键应在压力下")
+	}
+	queue.place(followUp, true)
+	if !queue.pressured(group, "key") || queue.pressured("other-group", "key") {
+		t.Fatal("同键的受保护请求持有占位时应在压力下，别的组不受影响")
+	}
+	queue.stepAside(followUp)
+	if queue.pressured(group, "key") {
+		t.Fatal("正在现场冷启动的不算")
+	}
+	queue.refresh(followUp, true)
+	queue.place(followUp, false)
+	if queue.pressured(group, "key") {
+		t.Fatal("归还占位之后应解除")
+	}
+	queue.place(followUp, true)
+	queue.leave(followUp)
+	if queue.pressured(group, "key") {
+		t.Fatal("离开之后应解除")
+	}
+	for _, waiter := range []*dispatchWaiter{fresh, excluded, otherKey, outside} {
+		queue.leave(waiter)
+	}
+}

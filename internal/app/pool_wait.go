@@ -286,6 +286,12 @@ func (pw *poolWait) group() string {
 	return pw.key
 }
 
+// yields 判断队列键为 key 的新问题此刻要让路（见 dispatch.go 的 pressured）：同一个号池同一个模型里有同键、占着位等待的受保护请求。受保护的请求与
+// 不进组的选号不让
+func (pw *poolWait) yields(key string) bool {
+	return pw != nil && !pw.protected() && pw.service.workers.dispatch.pressured(pw.group(), key)
+}
+
 // protected 判断请求排在新问题前面：工具续调，或响应头已写出
 func (pw *poolWait) protected() bool {
 	return pw != nil && (pw.followUp || pw.committed())

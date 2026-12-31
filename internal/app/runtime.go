@@ -4455,14 +4455,22 @@ func (service *trackedService) acquireLease(
 			return &noImmediateLeaseError{reason: reason}
 		}
 		dispatch := service.workers.dispatch
-		if waiter == nil {
+		joined := waiter == nil
+		if joined {
 			waiter = dispatch.joinClass(dispatchKey(selection), pw.group(), dispatchOrderFromContext(ctx), pw.protected(), len(selection.ExcludedAccountIDs) > 0)
 			yielded = nil
-		} else if dispatch.refresh(waiter, pw.protected()); dispatch.mixed(waiter) {
+		} else {
+			dispatch.refresh(waiter, pw.protected())
+		}
+		// 持有占位的受保护请求在等时，组里的新问题让路（见 dispatch.go 的 pressured）
+		dispatch.place(waiter, pw.holding())
+		switch {
+		case joined:
+		case dispatch.mixed(waiter):
 			// 工具续调（或响应头已写出的请求）与新问题都在等：一次变化只唤醒了组里的一个，用不上时不论带不带排除账号都交给下一个（见 dispatch.go）。
 			// 只交调度系统的唤醒：额度试探唤醒登记的等待者与每秒复查不沿队列传（与下面 probe.forwards 的规则相同）
 			dispatch.passOnDispatched(waiter)
-		} else if len(selection.ExcludedAccountIDs) > 0 && probe.forwards(waiter) {
+		case len(selection.ExcludedAccountIDs) > 0 && probe.forwards(waiter):
 			// 排除列表不进队列键，换号重试的请求与同模型的请求同队：复查后仍要等待时把唤醒交给下一个请求，
 			// 不让排除了刚空出槽位的账户的队首挡住后面能用它的请求。
 			// 额度试探：本轮键在学习期或刹车中时只交调度系统的唤醒（账号、Worker 或排队的变化，见 quotaProbeRun.forwards），不论本轮是否被拒：
@@ -4647,6 +4655,14 @@ func (service *trackedService) acquireLease(
 				}
 				return service.pool.CoolingCandidatesEndingAt(selection, started, reset) * service.pool.PerAccountConcurrency()
 			}
+		}
+		// 新问题让路（见 poolWait.yields）：组里有占着位等待的受保护请求时，新问题不在到达时的第一次选号与每秒复查里抢先取槽位，只在调度把唤醒交到
+		// 它手上时才取（受保护的请求都问过、用不上；waiter.dispatched 由调度系统置位，再次等待时取走）
+		if pw.yields(dispatchKey(selection)) && (waiter == nil || !waiter.dispatched.Load()) {
+			if err := wait(schedulingRecheck, waitReasonYield); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		// I3：一起分担时按两边空闲数成比例轮取，轮到补充池时先借
 		if lease := ext.shareFirst(ctx, groups); lease != nil {

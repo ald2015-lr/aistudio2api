@@ -20,6 +20,9 @@ import (
 //   - 组里两类都在等时（mixed），一次变化只唤醒组里的第一个，它复查后仍要等待就把唤醒交给下一个（passOn），直到有人用上或到末尾，不回头。每个键只问
 //     一个，除非排在它前面的同键请求都带排除账号：选择条件相同，前一个用不上，后面的也用不上。
 //   - 连续 dispatchFollowUpRun 个槽位给了受保护的请求之后，下一个先问最早的新问题（dispatchGroup.run，从上一次给新问题起算，没有新问题在等时同样累计）。
+//   - 组里有同键、占着位等待的受保护请求时（placedFirst：过了截止时间、持有占位、不带排除账号、不在现场冷启动，见 pool_wait.go），新问题只在调度把唤醒
+//     交到它手上时才取槽位（上面那条照旧），不靠到达时的第一次选号与每秒复查抢先拿走刚空出的槽位（见 runtime.go 的 acquireLease 与 poolWait.yields）。
+//     只看同键的：新问题能用的账号它都能用，冷却到期这种没有调度信号的空出，它的每秒复查照样会取走，账号不会空着
 //   - 组里只有一类时没有先后可言，各键照原来的方式唤醒队首。
 //   - 不进组的请求（计数、转写等没有排队预算的选号，指定账号的请求，新问题改用的 MODEL_FALLBACKS 目标模型，long- 的续写运行）照原来的方式唤醒；与两类都在等的
 //     组同键时，它们自己按到达先后排（headLocked、passOn 跳过组里的），与组里的第一个同时被唤醒。
@@ -106,8 +109,8 @@ func servedBefore(left *dispatchWaiter, right *dispatchWaiter) bool {
 // dispatched 为调度系统（账户池或 Worker 状态变化的 wakeHeads、排队变化的 joinAt 与 leave、转交的 passOn）唤醒过它、还没被取走
 // （见 notify、takeDispatched）；额度试探（quota_probe.go）唤醒登记的等待者（空出名额的接力、状态变化）只经 signal，不置位。
 // 额度试探的状态变化另经 wakeHeads 广播（notifySchedulingIfAny），那一次与账户池的变化一样置位。
-// group 为所在的组（不进组时为 nil，创建后不变），first 为受保护的请求，excluded 为带排除账号的选号，aside 为正在现场冷启动、不听唤醒（见 stepAside）；
-// first 与 aside 持有队列的锁时读写
+// group 为所在的组（不进组时为 nil，创建后不变），first 为受保护的请求，excluded 为带排除账号的选号，aside 为正在现场冷启动、不听唤醒（见 stepAside），
+// placed 为持有占位（见 place）；first、aside 与 placed 持有队列的锁时读写
 type dispatchWaiter struct {
 	key        string
 	order      uint64
@@ -115,6 +118,7 @@ type dispatchWaiter struct {
 	first      bool
 	excluded   bool
 	aside      bool
+	placed     bool
 	wake       chan struct{}
 	dispatched atomic.Bool
 }
@@ -357,6 +361,34 @@ func (queue *dispatchQueue) refresh(waiter *dispatchWaiter, first bool) {
 		group.waiters = insertWaiter(group.waiters, waiter, servedBefore)
 	}
 	queue.askAgainLocked(group, mixed)
+}
+
+// place 记下 waiter 是否持有占位（每次等待之前调用，见 runtime.go 的 wait）：受保护的请求持有占位时组算在压力下（见 pressured）。不进组的不做任何事
+func (queue *dispatchQueue) place(waiter *dispatchWaiter, placed bool) {
+	if waiter == nil || waiter.group == nil {
+		return
+	}
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	waiter.placed = placed
+}
+
+// pressured 判断 group 组里有队列键为 key、占着位等待的受保护请求（见 placedFirst）：这时同键的新问题让路，只在调度把唤醒交到它手上时才取槽位
+func (queue *dispatchQueue) pressured(group string, key string) bool {
+	if group == "" {
+		return false
+	}
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	return queue.groups[group].placedFirst(key)
+}
+
+// placedFirst 判断组里有队列键为 key、占着位等待的受保护请求（已过截止时间、持有占位，多半已经等了很久；不带排除账号、不在现场冷启动）。nil 为假。
+// 调用方持有锁
+func (group *dispatchGroup) placedFirst(key string) bool {
+	return group != nil && slices.ContainsFunc(group.waiters, func(waiter *dispatchWaiter) bool {
+		return waiter.first && waiter.placed && !waiter.excluded && !waiter.aside && waiter.key == key
+	})
 }
 
 // passOnDispatched 在 waiter 上次取走记录之后被调度系统唤醒过时（takeDispatched，记录随之取走）把唤醒交给同队的下一个（passOn）。

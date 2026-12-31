@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net/http"
 	"slices"
@@ -414,4 +415,74 @@ func TestFollowUpLoad(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestFreshYieldsUnderPressure 同一个号池同一个模型里有占着位等待的工具续调时，新问题到达时看到空着的账号也不抢先取，排进队列、等调度把唤醒交到它手上：
+// 这里那个续调一被唤醒就用掉了空着的账号，新问题排满自己的上限以 HTTP 429 结束（原因为“工具续调优先”）。没有占着位的续调时照常立即取得
+func TestFreshYieldsUnderPressure(t *testing.T) {
+	const s = time.Second
+	for _, test := range []struct {
+		name   string
+		placed bool
+		want   poolWaitWant
+	}{
+		{name: "续调占着位等", placed: true, want: httpEnd(429, 30*s, "最后等待原因："+waitReasonYield)},
+		// 读队列键的那次试跑用掉了 1 秒：发送的时刻按整个测试算
+		{name: "续调没有占位", placed: false, want: servedAt(0, s)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA}, nil, 0)
+				dispatch := env.service.workers.dispatch
+				// 代替一个过了分界线、持有占位、在等账号的工具续调：被唤醒时用掉空着的账号
+				followUp := dispatch.joinClass(env.freshKey(t, "gemini"), env.placeKey(t), 1, true, false)
+				dispatch.place(followUp, test.placed)
+				// 加入时它是自己队列的队首、已被唤醒过一次：取走，只看新问题到达之后的唤醒
+				<-followUp.wake
+				followUp.takeDispatched()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					select {
+					case <-followUp.wake:
+						env.busy(t, poolWaitA)
+					case <-t.Context().Done():
+					}
+				}()
+				result := env.postTo(t, t.Context(), env.service, "gemini")
+				dispatch.leave(followUp)
+				test.want.check(t, env, result)
+				if test.placed {
+					<-done
+					expectProgress(t, env.service, "原因="+waitReasonYield)
+				}
+			})
+		})
+	}
+}
+
+// freshKey 返回这个环境里新问题（protocol）选号的队列键：让一个新问题在账号忙碌时排进队列，读出它的键，再取消它
+func (env *poolWaitEnv) freshKey(t *testing.T, protocol string) string {
+	t.Helper()
+	release := holdLease(t, env.pool, poolWaitA)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.postTo(t, ctx, env.service, protocol)
+	}()
+	time.Sleep(time.Second)
+	dispatch := env.service.workers.dispatch
+	dispatch.mu.Lock()
+	keys := slices.Collect(maps.Keys(dispatch.queues))
+	dispatch.mu.Unlock()
+	cancel()
+	<-done
+	release()
+	// 号池变化的广播在后台转发：等它发完，之后加入的等待者不会再被这次释放唤醒
+	synctest.Wait()
+	if len(keys) != 1 {
+		t.Fatalf("排队的新问题应只有一个队列键：%q", keys)
+	}
+	return keys[0]
 }
