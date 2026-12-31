@@ -146,6 +146,8 @@ func TestTextToolFollowUp(t *testing.T) {
 			text(RoleUser, "[execute_command for 'go vet\ngo test'] Result:\nok")}, want: true},
 		{name: "“] Result:”不在开头 2 KB 之内", contents: []Content{ask, readCall,
 			text(RoleUser, "[read_file for '"+strings.Repeat("a", textToolHeaderMax)+"'] Result:\nok")}},
+		{name: "工具名比开头上限还长", contents: []Content{ask, readCall,
+			text(RoleUser, "["+strings.Repeat("a", textToolHeaderMax+10)+"] Result:\nok")}},
 		{name: "方括号开头的普通提问", contents: []Content{ask, readCall, text(RoleUser, "[read_file] 这个工具是做什么的？")}},
 		{name: "模型消息里没有这个工具的标签", contents: []Content{ask, text(RoleAssistant, "好的"),
 			text(RoleUser, "[read_file for 'main.go'] Result:\nok")}},
@@ -186,6 +188,23 @@ func TestFollowUpRequest(t *testing.T) {
 		}
 		if got := RequestFlags(test.request, RequestFlagOptions{}); !reflect.DeepEqual(got, test.flags) {
 			t.Errorf("%s：标志 = %v，期望 %v", test.name, got, test.flags)
+		}
+	}
+}
+
+// TestTextToolResultNameBounds 开头的长度落在工具名上限、开头上限前后时不越界，只认上限之内的
+func TestTextToolResultNameBounds(t *testing.T) {
+	for _, nameLen := range []int{1, 127, 128, 129, textToolHeaderMax - 10, textToolHeaderMax - 1, textToolHeaderMax, textToolHeaderMax + 1, 3 * textToolHeaderMax} {
+		name := strings.Repeat("a", nameLen)
+		for _, text := range []string{"[" + name, "[" + name + "]", "[" + name + " ", "[" + name + "] Result:", "[" + name + " for 'x'] Result:\nok"} {
+			got := textToolResultName(text)
+			want := ""
+			if nameLen <= 128 && strings.Contains(text, "] Result:") {
+				want = name
+			}
+			if got != want {
+				t.Errorf("工具名 %d 个字符、开头 %d 字节：得到 %d 个字符的工具名，期望 %d 个", nameLen, len(text), len(got), len(want))
+			}
 		}
 	}
 }

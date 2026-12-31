@@ -152,8 +152,9 @@ func FollowUpRequest(request GenerateRequest) bool {
 // textToolNamePattern 匹配 Cline、Roo Code、Kilo Code 一类客户端（XML 文字协议）送回工具结果的开头的工具名：“[read_file for 'a.go'] Result:”，
 // 没有参数的写成“[attempt_completion] Result:”。工具名之后的说明各家各版本写法不同（“[read_file for 5 files]”、“[apply_diff for 'a.go' and 2 more
 // files]”、“[switch_mode to 'code' because: …]”、“[new_task in Code mode: '…']”，Roo Code 单个文件的 read_file 还带一句提示，参数里可以有方括号
-// 与换行），只要求在开头 textToolHeaderMax 字节之内以“] Result:”结束（见 textToolResultName）。第一个分组为工具名
-var textToolNamePattern = regexp.MustCompile(`^\[([A-Za-z_][A-Za-z0-9_-]*)[\] ]`)
+// 与换行），只要求在开头 textToolHeaderMax 字节之内以“] Result:”结束（见 textToolResultName）。第一个分组为工具名，最长 128 个字符（远小于
+// textToolHeaderMax：textToolResultName 按它切开头，工具名更长时切片越界）
+var textToolNamePattern = regexp.MustCompile(`^\[([A-Za-z_][A-Za-z0-9_-]{0,127})[\] ]`)
 
 // textToolHeaderMax 为工具结果开头的“[…] Result:”最长多少字节
 const textToolHeaderMax = 2048
