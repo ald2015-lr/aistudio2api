@@ -1097,7 +1097,7 @@ export interface RequestLog {
   // 结果为 recovered、partial、failed、blocked、extended）；tail 为最终可见正文的结尾形态（fence 代码块没闭合、tag 标签没闭合、
   // end 以句末符号等结尾、open 停在句中；没有正文时不写）；stream 为客户端要求流式；delivered 为已向客户端交出过正文、思考或调用；
   // req_flags 为请求形态标志（逗号分隔：functions、required、google、schema、long、full、wrap、no_tools、ask_search、ask_url、tool_followup、
-  // tool_history；tool_followup 为这次请求是工具续调，即客户端把函数结果送回来接着生成；
+  // tool_history；tool_followup 为这次请求是工具续调，即客户端把函数结果送回来接着生成（含用文字协议调工具的客户端，这类不带 tool_history）；
   // 其后是自动打开内置工具在生成时补的 auto_search、auto_url、auto_code、regen_*、want_*、auto_used、auto_off，见 docs/auto-tools.md 7.3，
   // AUTO_BUILTIN_TOOLS=off 时与旧记录没有；no_tools、google、ask_search、ask_url 仍按客户端的请求算）；
   // interrupts 为中断记录（每次上游生成一段 <序号>.<阶段>=<原因>[,标志…]，用 ; 连接，最长 1 KB，一次中断都没有时不写）

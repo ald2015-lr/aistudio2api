@@ -344,6 +344,10 @@ type GenerateRequest struct {
 	// 但按别名目录没有认出能输出视频的 Omni 模型（启动期间取不到、缓存还没刷新等）：生成服务按所选账户的目录判定为 Omni 时
 	// 在发送前按同一规则去掉并记说明（见 omni_system.go）。协议层已去掉或开关关闭时为假，不参与编码
 	IgnoreOmniSystemPrompt bool `json:"-"`
+	// ToolFollowUpHint 为协议层整理之前已经认出的工具续调（最后一段是函数结果，见 ToolFollowUp，api 包 prepareGenerate 设置）：之后协议层把对不上调用的
+	// 结果改写成文字说明（turns.go），生成服务给 Interaction 模型把工具历史改成文字（InteractionToolHistoryAsText），历史里就看不出来了。
+	// 判断用 FollowUpRequest，不参与编码
+	ToolFollowUpHint bool `json:"-"`
 	// clientSystem 与 toolHints 为 prepareToolRequest 追加工具要求时记下的客户端系统提示与追加的要求（以换行连接）；
 	// 没有追加时都为空，System 就是客户端的系统提示
 	clientSystem, toolHints string

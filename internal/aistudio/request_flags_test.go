@@ -106,3 +106,72 @@ func TestToolFollowUp(t *testing.T) {
 		}
 	}
 }
+
+// TestTextToolFollowUp 用文字协议调工具的客户端送回的结果：Cline、Roo Code、Kilo Code 的“[工具名 for '参数'] Result:”（要求最后一条模型消息里
+// 有这个工具的标签）与没有调用工具时的提醒，Cherry Studio 一类的 <tool_use> 与 <tool_use_result>。普通对话里出现相似的文字不算
+func TestTextToolFollowUp(t *testing.T) {
+	text := func(role Role, value string) Content { return Content{Role: role, Parts: []Part{{Text: value}}} }
+	ask := text(RoleUser, "<task>修一下 main.go</task>")
+	readCall := text(RoleAssistant, "先看文件。\n<read_file>\n<path>main.go</path>\n</read_file>")
+	readResult := Content{Role: RoleUser, Parts: []Part{{Text: "[read_file for 'main.go'] Result:"}, {Text: "package main"},
+		{Text: "<environment_details>\n# Current Time\n</environment_details>"}}}
+	for _, test := range []struct {
+		name     string
+		contents []Content
+		want     bool
+	}{
+		{name: "没有内容"},
+		{name: "第一轮提问", contents: []Content{ask}},
+		{name: "Cline 读文件的结果", contents: []Content{ask, readCall, readResult}, want: true},
+		{name: "参数里有方括号与引号", contents: []Content{ask, text(RoleAssistant, "<write_to_file>\n<path>a/[id].tsx</path>\n</write_to_file>"),
+			text(RoleUser, "[write_to_file for 'a/[id].tsx'] Result:\nThe content was successfully saved.")}, want: true},
+		{name: "没有参数的工具", contents: []Content{ask, text(RoleAssistant, "<attempt_completion>\n<result>好了</result>\n</attempt_completion>"),
+			text(RoleUser, "[attempt_completion] Result:\nThe user has provided feedback.")}, want: true},
+		{name: "结果之前有空行", contents: []Content{ask, readCall, text(RoleUser, "\n\n[read_file for 'main.go'] Result:\nok")}, want: true},
+		{name: "模型没有调用工具时的提醒", contents: []Content{ask, text(RoleAssistant, "我觉得应该这样改"),
+			text(RoleUser, "[ERROR] You did not use a tool in your previous response! Please retry with a tool use.")}, want: true},
+		{name: "Cherry Studio 的提示词调用", contents: []Content{ask,
+			text(RoleAssistant, "<tool_use>\n  <name>search</name>\n  <arguments>{}</arguments>\n</tool_use>"),
+			text(RoleUser, "<tool_use_result>\n  <name>search</name>\n  <result>ok</result>\n</tool_use_result>")}, want: true},
+		{name: "模型消息里没有这个工具的标签", contents: []Content{ask, text(RoleAssistant, "好的"),
+			text(RoleUser, "[read_file for 'main.go'] Result:\nok")}},
+		{name: "标签是别的工具", contents: []Content{ask, text(RoleAssistant, "<list_files>\n<path>.</path>\n</list_files>"),
+			text(RoleUser, "[read_file for 'main.go'] Result:\nok")}},
+		{name: "结果写在后面，不在开头", contents: []Content{ask, readCall, text(RoleUser, "看一下 [read_file for 'main.go'] Result: 是什么意思")}},
+		{name: "结果之后模型已经答完", contents: []Content{ask, readCall, readResult, text(RoleAssistant, "改好了"), text(RoleUser, "谢谢")}},
+		{name: "只有 <tool_use_result>，模型消息里没有调用", contents: []Content{ask, text(RoleAssistant, "好的"),
+			text(RoleUser, "<tool_use_result>ok</tool_use_result>")}},
+		{name: "思考里的标签不算", contents: []Content{ask, {Role: RoleAssistant, Parts: []Part{{Text: "<read_file>", Thought: true}, {Text: "好的"}}},
+			text(RoleUser, "[read_file for 'main.go'] Result:\nok")}},
+	} {
+		if got := TextToolFollowUp(test.contents); got != test.want {
+			t.Errorf("%s：文字协议的工具续调 = %t，期望 %t", test.name, got, test.want)
+		}
+	}
+}
+
+// TestFollowUpRequest 工具续调的三种来源：最后一段是函数结果、改写历史之前已认出（ToolFollowUpHint）、文字协议；请求标志 tool_followup 同样按它，
+// 后两种的历史里没有函数调用或结果，不带 tool_history
+func TestFollowUpRequest(t *testing.T) {
+	ask := []Content{{Role: RoleUser, Parts: []Part{{Text: "Tool result (lookup): ok"}}}}
+	textual := []Content{{Role: RoleUser, Parts: []Part{{Text: "hi"}}}, {Role: RoleAssistant, Parts: []Part{{Text: "<read_file>\n</read_file>"}}},
+		{Role: RoleUser, Parts: []Part{{Text: "[read_file for 'a'] Result:\nok"}}}}
+	for _, test := range []struct {
+		name    string
+		request GenerateRequest
+		want    bool
+		flags   []string
+	}{
+		{name: "普通提问", request: GenerateRequest{Contents: ask}, flags: []string{"no_tools"}},
+		{name: "改写之前已认出", request: GenerateRequest{Contents: ask, ToolFollowUpHint: true}, want: true,
+			flags: []string{"no_tools", "tool_followup"}},
+		{name: "文字协议", request: GenerateRequest{Contents: textual}, want: true, flags: []string{"no_tools", "tool_followup"}},
+	} {
+		if got := FollowUpRequest(test.request); got != test.want {
+			t.Errorf("%s：工具续调 = %t，期望 %t", test.name, got, test.want)
+		}
+		if got := RequestFlags(test.request, RequestFlagOptions{}); !reflect.DeepEqual(got, test.flags) {
+			t.Errorf("%s：标志 = %v，期望 %v", test.name, got, test.flags)
+		}
+	}
+}

@@ -33,7 +33,8 @@ var askURLPattern = regexp.MustCompile(`(?i)\bhttps?://[^\s<>"']+`)
 //   - long、full：模型名带的前缀（账本的模型列不带前缀，靠这两个标志区分）；wrap：用了工具包裹
 //   - no_tools：发往上游的请求没有任何函数与 Google 内置工具（含 tool_choice=none）
 //   - ask_search：最后一条用户消息或系统提示含联网、搜索类词语；ask_url：最后一条用户消息带 http(s) 链接、又没开读网页（url_context）
-//   - tool_followup：这次请求是工具续调（客户端把函数结果送回来接着生成，见 ToolFollowUp）；tool_history：对话历史里有函数调用或函数结果
+//   - tool_followup：这次请求是工具续调（客户端把函数结果送回来接着生成，见 FollowUpRequest：含用文字协议调工具的客户端，与历史改写之前认出的；
+//     这两种的历史里没有函数调用或结果，不带 tool_history）；tool_history：对话历史里有函数调用或函数结果
 //
 // request 为协议转换后的请求（long-、full- 前缀已去掉，由 request.LongOutput 或 Alias.Long 表示；full 由调用方经 options.Full 给出）
 func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string {
@@ -59,7 +60,7 @@ func RequestFlags(request GenerateRequest, options RequestFlagOptions) []string 
 	lastUser := lastUserText(request.Contents)
 	add("ask_search", askSearch(lastUser) || askSearch(request.System))
 	add("ask_url", askURLPattern.MatchString(lastUser) && !(google && hasGoogleTool(tools, "url_context")))
-	add("tool_followup", ToolFollowUp(request.Contents))
+	add("tool_followup", FollowUpRequest(request))
 	add("tool_history", toolHistory(request.Contents))
 	return flags
 }
@@ -108,16 +109,9 @@ func askSearch(text string) bool {
 // lastUserText 返回最后一条用户消息里的文字（不含思考），各段以换行连接；没有用户消息时为空串
 func lastUserText(contents []Content) string {
 	for index := len(contents) - 1; index >= 0; index-- {
-		if contents[index].Role != RoleUser {
-			continue
+		if contents[index].Role == RoleUser {
+			return contentText(contents[index])
 		}
-		var texts []string
-		for _, part := range contents[index].Parts {
-			if part.Text != "" && !part.Thought {
-				texts = append(texts, part.Text)
-			}
-		}
-		return strings.Join(texts, "\n")
 	}
 	return ""
 }
@@ -146,6 +140,66 @@ func ToolFollowUp(contents []Content) bool {
 		}
 	}
 	return false
+}
+
+// FollowUpRequest 判断请求是不是工具续调：最后一段是函数结果（ToolFollowUp），改写历史之前已经认出（request.ToolFollowUpHint），或者是用文字协议
+// 调工具的客户端送回的结果（TextToolFollowUp）。请求标志 tool_followup 与首个事件之前的等待（app 包 pool_wait.go）都用它
+func FollowUpRequest(request GenerateRequest) bool {
+	return request.ToolFollowUpHint || ToolFollowUp(request.Contents) || TextToolFollowUp(request.Contents)
+}
+
+// textToolResultPattern 匹配 Cline、Roo Code、Kilo Code 一类客户端（XML 文字协议）送回工具结果的开头：“[read_file for 'a.go'] Result:”，
+// 没有参数的写成“[attempt_completion] Result:”。第一个分组为工具名
+var textToolResultPattern = regexp.MustCompile(`^\[([A-Za-z_][A-Za-z0-9_-]*)(?: for '[^\n]*?')?\] Result:`)
+
+// textToolNoUseText 为同一类客户端在模型没有调用工具时送回的提醒（照原文，只认开头）
+const textToolNoUseText = "[ERROR] You did not use a tool in your previous response!"
+
+// TextToolFollowUp 判断请求是用文字协议调工具的客户端送回的工具结果：模型把调用写成正文里的 XML 标签，客户端执行之后把结果作为普通用户消息送回，
+// 历史里没有函数调用与结果，ToolFollowUp 看不出来。只认两种写法，并要求最后一条模型消息里有对应的调用，普通对话不会误认：
+//   - Cline、Roo Code、Kilo Code：模型消息之后第一段用户文字以“[工具名 for '参数'] Result:”开头，模型消息里有 <工具名 标签；
+//     或者是客户端在模型没有调用工具时送回的“[ERROR] You did not use a tool in your previous response!”（照样是这条工具链的下一步）
+//   - Cherry Studio 一类按提示词调工具的写法：模型消息里有 <tool_use>，之后的用户文字里有 <tool_use_result>
+func TextToolFollowUp(contents []Content) bool {
+	model := -1
+	for index := len(contents) - 1; index >= 0; index-- {
+		if contents[index].Role == RoleAssistant {
+			model = index
+			break
+		}
+	}
+	if model < 0 {
+		return false
+	}
+	reply := contentText(contents[model])
+	for _, content := range contents[model+1:] {
+		if content.Role != RoleUser {
+			continue
+		}
+		text := strings.TrimLeft(contentText(content), " \t\r\n")
+		if text == "" {
+			continue
+		}
+		if strings.HasPrefix(text, textToolNoUseText) {
+			return true
+		}
+		if match := textToolResultPattern.FindStringSubmatch(text); match != nil {
+			return strings.Contains(reply, "<"+match[1])
+		}
+		return strings.Contains(reply, "<tool_use>") && strings.Contains(text, "<tool_use_result>")
+	}
+	return false
+}
+
+// contentText 返回一条内容里的正文（不含思考），各段以换行连接
+func contentText(content Content) string {
+	var texts []string
+	for _, part := range content.Parts {
+		if part.Text != "" && !part.Thought {
+			texts = append(texts, part.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
 }
 
 // toolHistory 判断对话历史里有函数调用或函数结果

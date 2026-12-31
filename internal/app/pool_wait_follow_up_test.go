@@ -27,8 +27,12 @@ var poolWaitLongBodies = map[string][2]string{
 	"full+tool": {"/v1/chat/completions", strings.Replace(poolWaitToolBodies["chat+tool"][1], `"M"`, `"full-M"`, 1)},
 }
 
-// poolWaitToolBodies 为各入口的工具续调：历史里有一次函数调用，最后一条是它的结果
+// poolWaitToolBodies 为各入口的工具续调：历史里有一次函数调用，最后一条是它的结果；chat+text 为用文字协议调工具的客户端（Cline 一类），
+// 调用写在模型正文的 XML 标签里，结果作为普通用户消息送回
 var poolWaitToolBodies = map[string][2]string{
+	"chat+text": {"/v1/chat/completions", `{"model":"M","stream":true,"messages":[{"role":"user","content":"<task>hi</task>"},` +
+		`{"role":"assistant","content":"<read_file>\n<path>a.go</path>\n</read_file>"},` +
+		`{"role":"user","content":"[read_file for 'a.go'] Result:\npackage a"}]}`},
 	"gemini+tool":      {"/v1beta/models/M:streamGenerateContent?alt=sse", poolWaitGeminiTool},
 	"gemini-once+tool": {"/v1beta/models/M:generateContent", poolWaitGeminiTool},
 	"chat+tool": {"/v1/chat/completions", `{"model":"M","stream":true,"messages":[{"role":"user","content":"hi"},` +
@@ -303,7 +307,7 @@ func TestPoolWaitFollowUpRetryAfter(t *testing.T) {
 	}
 }
 
-// TestPoolWaitFollowUpProtocols 五种入口的工具续调规则相同：占位已满时 45 秒以 HTTP 429 结束，Retry-After 与原因头同新问题；有占位时等到 5 分钟空出的槽位。
+// TestPoolWaitFollowUpProtocols 五种入口的工具续调（含文字协议的）规则相同：占位已满时 45 秒以 HTTP 429 结束，Retry-After 与原因头同新问题；有占位时等到 5 分钟空出的槽位。
 // 非流式没有先写出的响应头，过了分界线同样要占位，一直没有槽位时到最晚一轮仍以 HTTP 429 结束
 func TestPoolWaitFollowUpProtocols(t *testing.T) {
 	const s, m = time.Second, time.Minute

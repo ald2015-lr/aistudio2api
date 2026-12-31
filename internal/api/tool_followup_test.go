@@ -11,7 +11,7 @@ import (
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
 
-// 请求标志 tool_followup（aistudio.ToolFollowUp）经五种协议入口的测试：生成服务收到的历史已由协议层整理过，标志在它上面算
+// 请求标志 tool_followup（aistudio.FollowUpRequest）经五种协议入口的测试：生成服务收到的历史已由协议层整理过，标志在它上面算（对不上调用的结果在整理之前先认）
 
 // followUpPNG 为工具结果里带的图片（只有 PNG 文件头）
 const followUpPNG = "iVBORw0KGgo="
@@ -193,10 +193,11 @@ func followUpHistoryFlags(request aistudio.GenerateRequest) string {
 }
 
 // TestToolFollowUpProtocols 五种入口的工具续调都带 tool_followup：只有结果、连续第二轮、结果里带图片（图片移到结果之后的用户消息里）、末尾另有系统消息、
-// 结果之后又有用户文字、更早一轮的调用被裁掉、并行调用里只有一个结果对不上。不带的：普通提问、模型答完之后另问、助手预填充（原样以模型轮发送的
-// 模型与末尾补一条用户消息的模型都不算）、最后这组结果的调用整条被裁掉（结果改写成文字，tool_history 也没有；Interactions 入口直接返回 400）
+// 结果之后又有用户文字、更早一轮的调用被裁掉、并行调用里只有一个结果对不上、最后这组结果的调用整条被裁掉（结果改写成文字，按整理之前认出的算，
+// 不带 tool_history；Interactions 入口直接返回 400）、用文字协议调工具的客户端（Cline 一类，同样不带 tool_history）。不带的：普通提问、
+// 模型答完之后另问、助手预填充（原样以模型轮发送的模型与末尾补一条用户消息的模型都不算）
 func TestToolFollowUpProtocols(t *testing.T) {
-	const both, history = "tool_followup,tool_history", "tool_history"
+	const both, history, followUp = "tool_followup,tool_history", "tool_history", "tool_followup"
 	const model, prefillModel = "gemini-3.8-flash", "gemini-3-flash-preview"
 	if aistudio.NativePrefillModel(model) || !aistudio.NativePrefillModel(prefillModel) {
 		t.Fatal("两个模型应分别为末尾补用户消息与原样以模型轮发送的")
@@ -213,7 +214,10 @@ func TestToolFollowUpProtocols(t *testing.T) {
 			{name: "预填充，末尾补用户消息", messages: []string{ask, entry.call("a"), entry.result("a"), entry.assistant("结论是")}, want: history},
 			{name: "预填充，原样发送", model: prefillModel, messages: []string{ask, entry.call("a"), entry.result("a"), entry.assistant("结论是")},
 				want: history},
-			{name: "最后一轮的调用被裁掉", messages: []string{ask, entry.result("x")}, orphan: true},
+			{name: "最后一轮的调用被裁掉", messages: []string{ask, entry.result("x")}, want: followUp, orphan: true},
+			{name: "文字协议的工具结果", messages: []string{ask, entry.assistant("<read_file>\n<path>a.go</path>\n</read_file>"),
+				entry.user("[read_file for 'a.go'] Result:\npackage a")}, want: followUp},
+			{name: "文字协议，模型消息里没有这个工具", messages: []string{ask, entry.assistant("好的"), entry.user("[read_file for 'a.go'] Result:\nx")}},
 			{name: "更早一轮的调用被裁掉", messages: []string{ask, entry.result("x"), entry.call("a"), entry.result("a")}, want: both, orphan: true},
 			{name: "并行调用里有一个结果对不上", messages: []string{ask, entry.call("a", "b"), entry.result("a"), entry.result("b"), entry.result("x")},
 				want: both, orphan: true},

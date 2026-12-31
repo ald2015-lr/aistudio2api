@@ -388,6 +388,8 @@ type generateEntry struct {
 // entry 为入口带来的开关（零值为原有行为）：Gemini 原生与 OpenAI Chat 打开 imageAlias，Anthropic、Responses、Interactions 传零值
 func (s *server) prepareGenerate(ctx context.Context, request *aistudio.GenerateRequest, entry generateEntry) (bool, error) {
 	var dropped []string
+	// 工具续调在整理之前认：对不上调用的结果会改写成文字说明，之后看不出来（见 aistudio.FollowUpRequest）
+	request.ToolFollowUpHint = request.ToolFollowUpHint || aistudio.ToolFollowUp(request.Contents)
 	request.Contents, _, dropped = normalizeTurnSplits(request.Contents)
 	if note := modelMediaDroppedNote(dropped); note != "" {
 		request.Notes = append(request.Notes, note)

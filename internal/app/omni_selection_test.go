@@ -707,3 +707,25 @@ func TestOmniVideoStillNeedsDriveInProduction(t *testing.T) {
 		t.Fatalf("Generate=%v，没有 Drive 授权的账号时不应发送", calls)
 	}
 }
+
+// TestOmniToolFollowUpBeforeRewrite 历史以函数结果结尾的请求发给 Omni：生成服务把历史里的调用与结果改成文字之后看不出工具续调，协议层整理之前已经认出
+// （ToolFollowUpHint），请求标志照样带 tool_followup（首个事件之前的等待同样按续调处理，见 aistudio.FollowUpRequest），不带 tool_history（历史里已没有函数结果）
+func TestOmniToolFollowUpBeforeRewrite(t *testing.T) {
+	state := newOmniProductionState(t, 8, []aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild}, omniProductionModel())
+	body := `{"model":"` + omniDriveModel + `","stream":true,"messages":[` +
+		`{"role":"user","content":"记住我喜欢猫"},` +
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"save_memory","arguments":"{}"}}]},` +
+		`{"role":"tool","tool_call_id":"call_1","content":"saved"}]}`
+	admin := &accessLogCapture{}
+	recorder, entries := postFallbackTo(t, api.NewHandler(state.service, api.Config{APIKey: "sk-test", Admin: admin}), admin, "/v1/chat/completions", body)
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("状态 %d: %.600s", recorder.Code, recorder.Body.String())
+	}
+	if got := state.progress("Omni 模型不调用工具：对话历史里的 2 个函数调用、函数结果与代码执行已改为文本发送"); len(got) != 1 {
+		t.Fatalf("应记一行历史改为文本: %q", got)
+	}
+	if len(entries) != 1 || !strings.Contains(","+entries[0].RequestFlags+",", ",tool_followup,") ||
+		strings.Contains(entries[0].RequestFlags, "tool_history") {
+		t.Fatalf("访问日志的请求标志 = %+v，期望带 tool_followup、不带 tool_history", entries)
+	}
+}

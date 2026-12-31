@@ -16,7 +16,7 @@ import (
 // 流式请求的响应头一旦写出，之后的错误只能放进流里：前面的中转已经收到 200，不会退款也不会重试，客户端那边整次对话中断。原先主用模型只扣到
 // 排队上限加 5 秒、其他模型只在尝试进行中扣住，尝试跨过这个时刻才失败、随后号池又忙时，错误就成了 200 之后的流内 429；而响应头写出之后，
 // 请求仍按原来的排队上限与换号上限立即结束，明明还有十几分钟的首事件前期限可用。另外，工具续调（客户端把函数结果送回来接着生成，
-// aistudio.ToolFollowUp）原先与新问题一起先到先得，等满排队上限就 429，整条工具链作废，前面几步白做。现在：
+// aistudio.FollowUpRequest，含用文字协议调工具的客户端）原先与新问题一起先到先得，等满排队上限就 429，整条工具链作废，前面几步白做。现在：
 //   - 带排队上限的运行从开始就扣住流式响应头（pin，见 aistudio.StreamStartHold.Pin），只受 API 层 50 秒的总上限约束：号池侧的失败尽量以
 //     HTTP 状态返回。首个事件来得慢的请求随之晚一些才收到响应头；
 //   - 新问题的响应头还没写出时，排队截止、换号上限与结束的时刻都不变，只有等每日额度重置时例外（见下）；
@@ -149,7 +149,7 @@ func (service *trackedService) withPoolWait(
 	trace := aistudio.TraceFromContext(requestCtx)
 	now := time.Now()
 	pw := &poolWait{
-		service: service, followUp: aistudio.ToolFollowUp(request.Contents), hold: aistudio.StreamStartHoldFromContext(clientCtx),
+		service: service, followUp: aistudio.FollowUpRequest(request), hold: aistudio.StreamStartHoldFromContext(clientCtx),
 		startedAt: now, line: now.Add(poolWaitHeaderMax - poolWaitLineMargin),
 		key: aistudio.PoolScopeFromContext(requestCtx).String() + "\x00" + normalizeGuardModel(request.Model),
 		note: func(message string) {
