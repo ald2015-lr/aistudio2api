@@ -497,7 +497,8 @@ func TestFreshYieldsOnlyForIdle(t *testing.T) {
 		var ended [2]time.Duration
 		for index, placed := range []bool{false, true} {
 			synctest.Test(t, func(t *testing.T) {
-				env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA}, []string{poolWaitB, poolWaitC}, 5*s)
+				// 扩容出来的 Worker 5.5 秒就绪，与每秒复查错开（同一时刻谁先看到要看协程的先后）
+				env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA}, []string{poolWaitB, poolWaitC}, 5*s+s/2)
 				env.busy(t, poolWaitA)
 				leave := env.standInFollowUp(t, pressureOf(env), pressureOf(env), placed, "")
 				result := env.postTo(t, t.Context(), env.service, "gemini")
@@ -513,7 +514,8 @@ func TestFreshYieldsOnlyForIdle(t *testing.T) {
 				env.mu.Unlock()
 			})
 		}
-		if launched[1] != launched[0] || ended[1] > ended[0]+poolWaitYieldMax {
+		// 占着位时新问题最晚在下一次复查看到它、再放 poolWaitYieldMax
+		if launched[1] != launched[0] || ended[1] > ended[0]+schedulingRecheck+poolWaitYieldMax {
 			t.Fatalf("续调占着位时 %s 发起扩容、%s 结束，没有占位时 %s、%s", launched[1], ended[1], launched[0], ended[0])
 		}
 	})
@@ -546,6 +548,103 @@ func TestFreshYieldsOnlyForIdle(t *testing.T) {
 		if outcome[0] != outcome[1] {
 			t.Fatalf("续调占着位时 %s，没有占位时 %s，应相同", outcome[1], outcome[0])
 		}
+	})
+}
+
+// TestFreshYieldsPerAccount 让路到期按账号算：账号一个接一个在没有调度信号时空出（冷却到期），每个都被占着位的续调在 1 秒内取走时，新问题不因为
+// 自己让了 2 秒就取走刚空出的那个；排除了账号的续调（中途 429 换过号）同样让新问题让路
+func TestFreshYieldsPerAccount(t *testing.T) {
+	const s = time.Second
+	t.Run("账号一个接一个空出", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const (
+				poolWaitD = "wait-d@example.com"
+				poolWaitE = "wait-e@example.com"
+				poolWaitG = "wait-g@example.com"
+			)
+			env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA, poolWaitB, poolWaitC, poolWaitD, poolWaitE, poolWaitG}, nil, 0)
+			env.upstream.length = 30 * s
+			env.busy(t, poolWaitA, poolWaitE, poolWaitG)
+			// 三个续调 0.4～0.6 秒到达、过了分界线占着位；B、C、D 依次在 60.9、61.9、62.9 秒冷却到期，新问题 60 秒到达
+			env.cool(t, 60*s+900*time.Millisecond, poolWaitB)
+			env.cool(t, 61*s+900*time.Millisecond, poolWaitC)
+			env.cool(t, 62*s+900*time.Millisecond, poolWaitD)
+			var group sync.WaitGroup
+			results := make([]poolWaitResult, 4)
+			for index, at := range []time.Duration{400 * time.Millisecond, 500 * time.Millisecond, 600 * time.Millisecond} {
+				group.Go(func() {
+					time.Sleep(at)
+					results[index] = env.postTo(t, t.Context(), env.service, "chat+tool")
+				})
+			}
+			group.Go(func() {
+				time.Sleep(60 * s)
+				results[3] = env.postTo(t, t.Context(), env.service, "gemini")
+			})
+			group.Wait()
+			for index, result := range results[:3] {
+				if !result.served() {
+					t.Fatalf("续调 %d 没有拿到内容：status=%d 结束=%s 错误=%q", index, result.status, result.endAt, result.entry.Error)
+				}
+			}
+			if fresh := results[3]; fresh.served() || fresh.status != http.StatusTooManyRequests {
+				t.Fatalf("新问题 status=%d 结束=%s，期望让给续调、排满上限以 HTTP 429 结束", fresh.status, fresh.endAt)
+			}
+			env.expectSettled(t)
+		})
+	})
+	for _, order := range []string{"空着够久的排在前面", "空着够久的排在后面"} {
+		t.Run("到期只取空着够久的账号/"+order, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// 占着位的续调用不上任何账号（被唤醒也不取）。新问题到达时只有 old 空着；fresh 在 1.9 秒冷却到期，2 秒时 old 已空了 2 秒、fresh 才 0.1 秒：
+				// 只取 old，fresh 留给续调
+				old, fresh := poolWaitA, poolWaitB
+				if order == "空着够久的排在后面" {
+					old, fresh = poolWaitB, poolWaitA
+				}
+				env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA, poolWaitB}, nil, 0)
+				env.cool(t, s+900*time.Millisecond, fresh)
+				pressure := dispatchPressureKey(aistudio.AccountSelection{ModelID: env.model, Method: "generateContent", Pool: env.scope()})
+				leave := env.standInFollowUp(t, pressure, pressure, true, "")
+				result := env.postTo(t, t.Context(), env.service, "gemini")
+				leave()
+				calls := env.upstream.times()
+				env.upstream.mu.Lock()
+				var used []string
+				for _, call := range env.upstream.calls {
+					used = append(used, call.account)
+				}
+				env.upstream.mu.Unlock()
+				if !result.served() || len(used) != 1 || used[0] != old {
+					t.Fatalf("status=%d 结束=%s 发送=%v 账号=%v，期望 2 秒时在空着够久的 %s 上拿到内容", result.status, result.endAt, calls, used, old)
+				}
+				env.expectSettled(t)
+			})
+		})
+	}
+	t.Run("续调排除了账号", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// 续调第一次在 A 上遇到每日额度 429、换号（之后的选号排除 A）；B 一直忙，C 60.2 秒冷却到期；新问题 60.3 秒到达
+			env := newPoolWaitEnv(t, poolWaitOther, replyFirst(0, dailyQuotaFailure), []string{poolWaitA, poolWaitB, poolWaitC}, nil, 0)
+			env.upstream.length = 30 * s
+			env.busy(t, poolWaitB)
+			env.cool(t, 60*s+200*time.Millisecond, poolWaitC)
+			var group sync.WaitGroup
+			results := make([]poolWaitResult, 2)
+			group.Go(func() { results[0] = env.postTo(t, t.Context(), env.service, "chat+tool") })
+			group.Go(func() {
+				time.Sleep(60*s + 300*time.Millisecond)
+				results[1] = env.postTo(t, t.Context(), env.service, "gemini")
+			})
+			group.Wait()
+			if followUp := results[0]; !followUp.served() || followUp.endAt > 62*s+30*s {
+				t.Fatalf("续调 status=%d 结束=%s 错误=%q，期望 C 空出后就拿到", followUp.status, followUp.endAt, followUp.entry.Error)
+			}
+			if fresh := results[1]; fresh.served() || fresh.status != http.StatusTooManyRequests {
+				t.Fatalf("新问题 status=%d 结束=%s，期望让给续调、以 HTTP 429 结束", fresh.status, fresh.endAt)
+			}
+			env.expectSettled(t)
+		})
 	})
 }
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
 )
@@ -20,10 +21,10 @@ import (
 //   - 组里两类都在等时（mixed），一次变化只唤醒组里的第一个，它复查后仍要等待就把唤醒交给下一个（passOn），直到有人用上或到末尾，不回头。每个键只问
 //     一个，除非排在它前面的同键请求都带排除账号：选择条件相同，前一个用不上，后面的也用不上。
 //   - 连续 dispatchFollowUpRun 个槽位给了受保护的请求之后，下一个先问最早的新问题（dispatchGroup.run，从上一次给新问题起算，没有新问题在等时同样累计）。
-//   - 组里有同条件（dispatchPressureKey）、占着位等待的受保护请求时（placedFirst：过了截止时间、持有占位、不带排除账号、不在现场冷启动、没有现场启动
-//     失败的账号，见 pool_wait.go），新问题看到空闲的热 Worker 也不在到达时的第一次选号与每秒复查里直接取，先等受保护的请求被唤醒取走（见 runtime.go
-//     的 acquireLease 与 poolWait.yields）；份额轮到它（上面那条照旧）时照常取，同一个空闲账号放了 poolWaitYieldMax 还没人取时也取。同键的新问题在
-//     next 里本来就不问（选择条件相同），所以压力期间调度只经份额交到它手上
+//   - 组里有同条件（dispatchPressureKey）、占着位等待的受保护请求时（placedFirst：过了截止时间、持有占位、不在现场冷启动，见 pool_wait.go），新问题
+//     看到空闲的热 Worker 也不在到达时的第一次选号与每秒复查里直接取，先等受保护的请求被唤醒取走（见 runtime.go 的 acquireLease 与 poolWait.yields）；
+//     份额轮到它（上面那条照旧）时照常取，同一个账号一直空着满 poolWaitYieldMax 还没人取时也取，只取这样的账号（idleAged）。同键的新问题在 next 里
+//     只在排在它前面的同键请求都带排除账号时才问，所以压力期间调度多半只经份额交到它手上
 //   - 组里只有一类时没有先后可言，各键照原来的方式唤醒队首。
 //   - 不进组的请求（计数、转写等没有排队预算的选号，指定账号的请求，新问题改用的 MODEL_FALLBACKS 目标模型，long- 的续写运行）照原来的方式唤醒；与两类都在等的
 //     组同键时，它们自己按到达先后排（headLocked、passOn 跳过组里的），与组里的第一个同时被唤醒。
@@ -48,7 +49,15 @@ type dispatchGroup struct {
 	key     string
 	waiters []*dispatchWaiter
 	run     int
+	// idle 为让路的新问题看到的空闲账号从什么时候起一直空着（见 idleAged），组里没有人等时随组一起丢掉
+	idle map[string]dispatchIdle
 }
+
+// dispatchIdle 为一个账号最早与最近一次被让路的新问题看到空着的时刻
+type dispatchIdle struct{ first, last time.Time }
+
+// dispatchIdleGap 为两次看到之间隔多久以内算一直空着：让路的新问题每秒复查一次（schedulingRecheck），留半次的余量
+const dispatchIdleGap = schedulingRecheck + schedulingRecheck/2
 
 // mixed 判断两类请求都在等；nil 为假
 func (group *dispatchGroup) mixed() bool {
@@ -393,12 +402,46 @@ func (queue *dispatchQueue) pressured(group string, key string) bool {
 	return queue.groups[group].placedFirst(key)
 }
 
-// placedFirst 判断组里有让路键为 key、占着位等待的受保护请求（已过截止时间、持有占位，多半已经等了很久；不带排除账号、不在现场冷启动）。nil 为假。
+// placedFirst 判断组里有让路键为 key、占着位等待的受保护请求（已过截止时间、持有占位，多半已经等了很久；不在现场冷启动）。nil 为假。带排除账号、
+// 这次选号里有账号现场启动失败的同样算：它们多半正是中途 429、换过号的续调；它们用不上的账号空着满 poolWaitYieldMax 之后新问题照常取（见 idleAged）。
 // 调用方持有锁
 func (group *dispatchGroup) placedFirst(key string) bool {
 	return group != nil && slices.ContainsFunc(group.waiters, func(waiter *dispatchWaiter) bool {
-		return waiter.first && waiter.placed && !waiter.excluded && !waiter.aside && waiter.pressure == key
+		return waiter.first && waiter.placed && !waiter.aside && waiter.pressure == key
 	})
+}
+
+// idleAged 记下让路的新问题这一次看到 group 组里空着的账号 accounts，返回其中已经一直空着满 poolWaitYieldMax 的（这么久还没有受保护的请求取走，
+// 多半是它们用不上）。一直空着按组里所有让路的新问题看到的算：两次看到之间隔了 dispatchIdleGap 以上的从这一次重新算；所以账号空出、被取走、
+// 又空出时都从空出算起，一个接一个空出的账号不会因为新问题让了很久就被它取走。没有这个组（不进组）时都算满
+func (queue *dispatchQueue) idleAged(group string, accounts []string, now time.Time) []string {
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	target := queue.groups[group]
+	if target == nil {
+		return accounts
+	}
+	if target.idle == nil {
+		target.idle = make(map[string]dispatchIdle, len(accounts))
+	}
+	for accountID, seen := range target.idle {
+		if now.Sub(seen.last) > dispatchIdleGap {
+			delete(target.idle, accountID)
+		}
+	}
+	var aged []string
+	for _, accountID := range accounts {
+		seen, ok := target.idle[accountID]
+		if !ok {
+			seen.first = now
+		}
+		seen.last = now
+		target.idle[accountID] = seen
+		if now.Sub(seen.first) >= poolWaitYieldMax {
+			aged = append(aged, accountID)
+		}
+	}
+	return aged
 }
 
 // passOnDispatched 在 waiter 上次取走记录之后被调度系统唤醒过时（takeDispatched，记录随之取走）把唤醒交给同队的下一个（passOn）。

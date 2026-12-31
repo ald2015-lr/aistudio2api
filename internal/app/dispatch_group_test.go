@@ -5,7 +5,9 @@ import (
 	"maps"
 	"math/rand"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 // 等待队列按（号池，模型）的组（dispatch.go 开头）的测试：只测队列本身，不起协程，唤醒逐个取走，随机用例用固定的种子
@@ -508,7 +510,7 @@ func TestDispatchGroupNoLostWake(t *testing.T) {
 }
 
 // TestDispatchGroupPressured 组里有同键、持有占位的受保护请求在等时算在压力下（新问题让路，见 poolWait.yields）：只有受保护的请求持有占位才算，新问题持有
-// 占位（等每日额度重置）不算；带排除账号、正在现场冷启动或键不同的不算（新问题能用的账号它未必能用）；离开或归还占位之后解除
+// 占位（等每日额度重置）不算；正在现场冷启动或键不同的不算；带排除账号的算（它用不上的账号由 idleAged 放行）；离开或归还占位之后解除
 func TestDispatchGroupPressured(t *testing.T) {
 	queue := newDispatchQueue()
 	const group = "group"
@@ -520,12 +522,17 @@ func TestDispatchGroupPressured(t *testing.T) {
 	if queue.pressured(group, "key") || queue.pressured("", "key") || queue.pressured("other", "key") {
 		t.Fatal("还没有持有占位的受保护请求，不应算在压力下")
 	}
-	for _, waiter := range []*dispatchWaiter{fresh, excluded, otherKey, outside} {
+	for _, waiter := range []*dispatchWaiter{fresh, otherKey, outside} {
 		queue.place(waiter, true, waiter.key)
 	}
 	if queue.pressured(group, "key") {
-		t.Fatal("新问题持有占位、带排除账号的与别的键不算")
+		t.Fatal("新问题持有占位与别的键不算")
 	}
+	queue.place(excluded, true, excluded.key)
+	if !queue.pressured(group, "key") {
+		t.Fatal("带排除账号的受保护请求持有占位时同样算")
+	}
+	queue.place(excluded, false, excluded.key)
 	if !queue.pressured(group, "other") {
 		t.Fatal("别的键自己的受保护请求持有占位时，那个键应在压力下")
 	}
@@ -549,5 +556,48 @@ func TestDispatchGroupPressured(t *testing.T) {
 	}
 	for _, waiter := range []*dispatchWaiter{fresh, excluded, otherKey, outside} {
 		queue.leave(waiter)
+	}
+}
+
+// TestDispatchIdleAged 让路到期按账号算：同一个账号被看到一直空着满 poolWaitYieldMax 才算到期，组里几个新问题看到的合起来算；中间隔了 dispatchIdleGap
+// 以上没看到的从头算（取走又空出、一个接一个空出的账号不会因为新问题让了很久就到期）；不进组时都算到期；组里没有人等之后随组丢掉
+func TestDispatchIdleAged(t *testing.T) {
+	queue := newDispatchQueue()
+	const group = "group"
+	first := queue.joinClass("key", group, 1, false, false)
+	second := queue.joinClass("key", group, 2, false, false)
+	start := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	at := func(offset time.Duration, accounts ...string) string {
+		return strings.Join(queue.idleAged(group, accounts, start.Add(offset)), ",")
+	}
+	steps := []struct {
+		offset   time.Duration
+		accounts []string
+		want     string
+	}{
+		{0, []string{"a"}, ""},
+		{time.Second, []string{"a", "b"}, ""},
+		{poolWaitYieldMax, []string{"a", "b"}, "a"},
+		// 一个接一个空出：c 在 b 之后才空出，d 隔了很久才又看到
+		{poolWaitYieldMax + time.Second, []string{"b", "c"}, "b"},
+		{poolWaitYieldMax + 2*time.Second, []string{"c"}, ""},
+		{poolWaitYieldMax + 2*time.Second + dispatchIdleGap + time.Millisecond, []string{"a", "c"}, ""},
+	}
+	for _, step := range steps {
+		if got := at(step.offset, step.accounts...); got != step.want {
+			t.Fatalf("%s 时看到 %v，到期 %q，期望 %q", step.offset, step.accounts, got, step.want)
+		}
+	}
+	if got := strings.Join(queue.idleAged("", []string{"a", "b"}, start), ","); got != "a,b" {
+		t.Fatalf("不进组时到期 %q，期望都到期", got)
+	}
+	queue.leave(first)
+	queue.leave(second)
+	if queue.groups[group] != nil {
+		t.Fatal("组里没有人等之后应丢掉")
+	}
+	queue.joinClass("key", group, 3, false, false)
+	if got := at(10*time.Second, "a"); got != "" {
+		t.Fatalf("组重建之后到期 %q，应从头算", got)
 	}
 }

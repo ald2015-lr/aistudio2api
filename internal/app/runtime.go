@@ -4391,9 +4391,8 @@ func (service *trackedService) acquireLease(
 		failures = newWorkerStartupFailures()
 	}
 	failedWorkers := failures.accounts
-	// pressureKey 为新问题让路时比较的键（见 dispatchPressureKey），yieldSince 为这次选号开始因让路放着空闲账号不取的时刻（见下面的让路）
+	// pressureKey 为新问题让路时比较的键（见 dispatchPressureKey）
 	pressureKey := dispatchPressureKey(selection)
-	var yieldSince time.Time
 	// 生成请求的选号带排队预算（主用模型见 primary_models.go，其他模型的 OTHER_QUEUE_WAIT 见 other_queue.go）：容量原因的等待
 	// 累计超过上限时 wait 返回 CapacityBusyError，没有预算时不限时
 	budget := leaseWaitBudgetFromContext(ctx)
@@ -4467,7 +4466,7 @@ func (service *trackedService) acquireLease(
 		}
 		// 持有占位的受保护请求在等时，组里同条件的新问题让路（见 dispatch.go 的 pressured）；这次选号里有账号现场启动失败、不再用它的不算：
 		// 它看不见的账号新问题看得见
-		dispatch.place(waiter, pw.holding() && len(failedWorkers) == 0, pressureKey)
+		dispatch.place(waiter, pw.holding(), pressureKey)
 		switch {
 		case joined:
 		case dispatch.mixed(waiter):
@@ -4662,35 +4661,39 @@ func (service *trackedService) acquireLease(
 		}
 		// 新问题让路（见 poolWait.yields）：同条件里有占着位等待的受保护请求、这一轮有空闲的热 Worker 时，新问题在到达时的第一次选号与每秒复查里
 		// 不直接取，先等它被唤醒取走（账号空出时调度先唤醒它，冷却到期这种没有调度信号的空出它的每秒复查也会取）。调度把唤醒交到新问题手上
-		// （1/9 的份额轮到它，waiter.dispatched）时照常取；同一个空闲账号放了 poolWaitYieldMax 还没人取（受保护的请求因为别的原因用不上）时也取，
-		// 不让账号空着。只在有空闲热 Worker 时让：没有时照常往下走（后台扩容、等额度试探、交给 MODEL_FALLBACKS 的结束原因都与原来相同）。
-		// 不等待的选号不让（调用方另有处理，流式优先 Playground 的那一次见 acquireStreamPlaygroundLease）
-		if len(warmAvailable) == 0 || immediate || waiter != nil && waiter.dispatched.Load() || !pw.yields(pressureKey) {
-			yieldSince = time.Time{}
-		} else if now := time.Now(); yieldSince.IsZero() || now.Sub(yieldSince) < poolWaitYieldMax {
-			if yieldSince.IsZero() {
-				yieldSince = now
+		// （1/9 的份额轮到它，waiter.dispatched）时照常取；有账号一直空着满 poolWaitYieldMax 还没人取（受保护的请求排除了它、它现场启动失败过等，
+		// 用不上）时只取这样的账号（aged），不让账号空着，也不取刚空出、受保护的请求马上就会取的。只在有空闲热 Worker 时让：没有时照常往下走
+		// （后台扩容、等额度试探、交给 MODEL_FALLBACKS 的结束原因都与原来相同）。不等待的选号不让（调用方另有处理，流式优先 Playground 的那一次见
+		// acquireStreamPlaygroundLease）
+		var aged []string
+		if len(warmAvailable) > 0 && !immediate && !(waiter != nil && waiter.dispatched.Load()) && pw.yields(pressureKey) {
+			if aged = pw.yieldAged(warmAvailable); len(aged) == 0 {
+				if err := wait(schedulingRecheck, waitReasonYield); err != nil {
+					return nil, err
+				}
+				continue
 			}
-			if err := wait(schedulingRecheck, waitReasonYield); err != nil {
-				return nil, err
-			}
-			continue
 		}
 		// I3：一起分担时按两边空闲数成比例轮取，轮到补充池时先借
 		if lease := ext.shareFirst(ctx, groups); lease != nil {
 			return lease, nil
 		}
 		if len(warmAvailable) > 0 {
+			// 让路到期时只在一直空着满 poolWaitYieldMax 的账号里取（见上）
+			pick, ready, available := warmAvailable, groups.WarmReady, groups.WarmAvailable
+			if aged != nil {
+				pick, ready, available = aged, intersectAccountIDs(ready, aged), intersectAccountIDs(available, aged)
+			}
 			// 平均调用（见 balanced.go）：不固定账户的选号先在没有进行中请求的热 Worker（WarmReady）里选，取不到再用全部热 Worker，
 			// 每一层内部仍按轮询；轮询只按账号 ID 轮转、不看进行中的请求数，会把新请求叠到已经有请求的号上。热 Worker 都空闲或都有请求时
 			// 两层相同，不多试一次
-			idleFirst := !fixedAccount && len(groups.WarmReady) > 0 && len(groups.WarmAvailable) > 0 && service.workers.balancedOn()
+			idleFirst := !fixedAccount && len(ready) > 0 && len(available) > 0 && service.workers.balancedOn()
 			// 不在主用与热门模型里的请求先用对这些模型是死槽位的热 Worker（它们本来就服务不了主用模型），
 			// 取不到再用其余热 Worker：还能服务主用模型的 Worker 的租约位留给主用模型
-			if dead := service.deadSlotWorkers(selection, fixedAccount, warmAvailable); len(dead) > 0 {
+			if dead := service.deadSlotWorkers(selection, fixedAccount, pick); len(dead) > 0 {
 				candidate := selection
 				if idleFirst {
-					if idle := intersectAccountIDs(dead, groups.WarmReady); len(idle) > 0 && len(idle) < len(dead) {
+					if idle := intersectAccountIDs(dead, ready); len(idle) > 0 && len(idle) < len(dead) {
 						candidate.AllowedAccountIDs = idle
 						if lease, _, _ := service.pool.TryAcquireFor(ctx, candidate); lease != nil {
 							return lease, nil
@@ -4704,13 +4707,13 @@ func (service *trackedService) acquireLease(
 			}
 			if idleFirst {
 				candidate := selection
-				candidate.AllowedAccountIDs = groups.WarmReady
+				candidate.AllowedAccountIDs = ready
 				if lease, _, _ := service.pool.TryAcquireFor(ctx, candidate); lease != nil {
 					return lease, nil
 				}
 			}
 			candidate := selection
-			candidate.AllowedAccountIDs = warmAvailable
+			candidate.AllowedAccountIDs = pick
 			lease, _, acquireErr := service.pool.TryAcquireFor(ctx, candidate)
 			if errors.Is(acquireErr, aistudio.ErrAccountNotFound) && !fixedAccount {
 				continue
