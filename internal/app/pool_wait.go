@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,8 +27,9 @@ import (
 //     排队时同样如此，不按出口排队自己的 30 秒上限结束。整个请求只有一条分界线，抵扣（现场冷启动等）不延后它；
 //   - 新问题的响应头已写出、还没有交出任何事件时，到了排队截止时间同样要一个占位，没有占位就照原来在流内报错；
 //   - 以额度不足、候选全部冷却、出口限速、等额度试探结果、租约账号发出前已冷却或模型过载结束时，等一会儿用同一个模型再来一轮（again，一轮为完整走一次
-//     generateForModel）：响应头已写出的请求都可以；工具续调在响应头写出之前也可以（过载除外），只要下一轮最晚在分界线前 10 秒开始，让它的结果多半
-//     还能是 HTTP 状态；
+//     generateForModel；模型过载只再来一轮）：响应头已写出的请求都可以；工具续调在响应头写出之前也可以，下一轮最晚在分界线前 10 秒开始的不占位，
+//     结果多半还能是 HTTP 状态；更晚的要越过分界线（crossing），取一个占位、等到恢复，响应头在 50 秒时按 200 写出：工具链断了前几步的钱就白花了。
+//     越过只给一次机会、最多等 2 分钟，号池多半已经用完时（futile）与期限太短时（crossable）不越过，照原规则以 HTTP 429 结束；
 //   - 每日额度重置（aistudio.NextQuotaDay）就在眼前、那时有已启动的候选一起恢复时，等到重置，不返回 429（nearReset）：新问题最多提前 3 分钟，
 //     在到了排队截止时间或遇到候选全部冷却时判断；工具续调最多提前 5 分钟，遇到候选全部冷却时判断（到分界线时本来就可以占位）。重置早于分界线
 //     5 秒以上的不占位，排到分界线为止，仍以 HTTP 状态结束；否则要一个占位。
@@ -48,8 +50,14 @@ const (
 	poolWaitLineMargin = primaryStreamStartGrace
 	// poolWaitTurnMargin 为首事件前期限（REQUEST_TIMEOUT）之前留给最后一次发送等首个事件的时间：再晚发出的请求等不到首个事件
 	poolWaitTurnMargin = time.Minute
-	// poolWaitRerunMargin 为响应头还没写出的工具续调再来一轮时，下一轮的开始最晚要早于分界线多久
+	// poolWaitRerunMargin 为响应头还没写出的工具续调不占位地再来一轮时，下一轮的开始最晚要早于分界线多久（更晚的要越过分界线，见 crossable）
 	poolWaitRerunMargin = 10 * time.Second
+	// poolWaitCrossMin 为响应头还没写出的工具续调越过分界线等下去（占位、50 秒时先回 200）的前提：最晚一轮比写出响应头至少晚这么久。
+	// 期限很短时只多等十来秒，却把可退款的 HTTP 429 换成照样计费的流内 429
+	poolWaitCrossMin = time.Minute
+	// poolWaitCrossWait 为越过分界线等恢复时最多等多久：短冷却（裸限流第一档 30 秒、分钟限额、出口限速）都在它之内；更久的（第二档 5 分钟起）
+	// 多半就是额度用完，等到了照样失败
+	poolWaitCrossWait = 2 * time.Minute
 	// poolWaitPlaceWait 为工具续调占位时预计多久之内能轮到
 	poolWaitPlaceWait = 5 * time.Minute
 	// poolWaitSlotTime 为一个槽位平均多久接一个请求（一次较长的生成，另加余量）
@@ -107,9 +115,11 @@ type poolWait struct {
 	followUp bool
 	// hold 为流式请求写出响应头前的等待延长记录（非流式请求为 nil）
 	hold *aistudio.StreamStartHold
-	// key 为占位计数与等待队列分组的键（号池与模型），startedAt 为请求到达的时刻，line 为工具续调的分界线，lastTurn 为最晚还能开始一次发送的时刻
-	// （首事件前期限之前 1 分钟；没有期限时为零值）
+	// key 为占位计数与等待队列分组的键（号池与模型），pool、model 为其中的号池与模型 ID（号池级限流按它们查，见 futile）；startedAt 为请求到达的时刻，
+	// line 为工具续调的分界线，lastTurn 为最晚还能开始一次发送的时刻（首事件前期限之前 1 分钟；没有期限时为零值）
 	key       string
+	pool      aistudio.PoolScope
+	model     string
 	startedAt time.Time
 	line      time.Time
 	lastTurn  time.Time
@@ -148,10 +158,12 @@ func (service *trackedService) withPoolWait(
 ) (context.Context, func()) {
 	trace := aistudio.TraceFromContext(requestCtx)
 	now := time.Now()
+	pool := aistudio.PoolScopeFromContext(requestCtx)
 	pw := &poolWait{
 		service: service, followUp: aistudio.FollowUpRequest(request), hold: aistudio.StreamStartHoldFromContext(clientCtx),
 		startedAt: now, line: now.Add(poolWaitHeaderMax - poolWaitLineMargin),
-		key: aistudio.PoolScopeFromContext(requestCtx).String() + "\x00" + normalizeGuardModel(request.Model),
+		key: pool.String() + "\x00" + normalizeGuardModel(request.Model), pool: pool,
+		model: strings.TrimPrefix(strings.TrimSpace(request.Model), "models/"),
 		note: func(message string) {
 			trace.Note(message)
 			service.requests.logRequestProgress(request.ID, "service", "WARN", message)
@@ -253,9 +265,27 @@ func (pw *poolWait) open(now time.Time) bool {
 	return pw != nil && pw.attached && now.Before(pw.lastTurn)
 }
 
-// waits 判断这一轮结束之后可能再来一轮：响应头已写出，或工具续调离分界线还有 10 秒以上（候选全部冷却的另见 resetNear）
+// waits 判断这一轮结束之后可能再来一轮：响应头已写出，或工具续调离分界线还有 10 秒以上、或者能越过分界线（候选全部冷却的另见 resetNear）
 func (pw *poolWait) waits(now time.Time) bool {
-	return pw.open(now) && (pw.committed() || pw.followUp && pw.beforeRerunEnd(now))
+	return pw.open(now) && (pw.committed() || pw.followUp && (pw.beforeRerunEnd(now) || pw.crossable()))
+}
+
+// crossable 判断响应头还没写出的工具续调能不能越过分界线等下去（占位，之后响应头在 50 秒时按 200 写出）：非流式没有先写出的响应头，一律可以；
+// 流式要求最晚一轮比写出响应头晚 poolWaitCrossMin 以上
+func (pw *poolWait) crossable() bool {
+	return pw.hold == nil || !pw.lastTurn.Before(pw.line.Add(poolWaitLineMargin+poolWaitCrossMin))
+}
+
+// futile 判断以额度或冷却原因结束的这一轮说明号池对这个模型多半已经用完、越过分界线等下去多半白等（之后的失败在流内、照样计费），这时照原规则以
+// HTTP 429 结束：号池级裸限流成立（10 分钟内至少 5 个账号裸限流、没有成功，冷却一直停在 30 秒，看起来恢复得快，见 rateLimitGuard.systemicNow），
+// 这一轮的额度失败全是每日类、达到换号上限，或额度试探暂停中（冷启动出来的账号接连用完了每日额度）
+func (pw *poolWait) futile(err error) bool {
+	var quota *aistudio.PrimaryQuotaError
+	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause ||
+		quota.Reason == primaryQuotaReasonLimit && quota.RateHits == 0 && quota.QuotaHits > 0) {
+		return true
+	}
+	return pw.service.rateLimits.systemicNow(pw.pool, pw.model, time.Now())
 }
 
 // beforeRerunEnd 判断响应头还没写出时，at 开始的一轮离分界线还有 10 秒以上
@@ -314,8 +344,9 @@ func (pw *poolWait) holding() bool {
 	return pw != nil && pw.place
 }
 
-// stay 在排队截止时间已过时问一次能不能继续排队，能时截止时间随之改变（见 bound）：工具续调与响应头已写出的请求取一个占位；新问题只在每日额度重置就在
-// 眼前时等（见 awaitReset）。等额度试探结果不占位：先照常结束，交给 MODEL_FALLBACKS 或再来一轮
+// stay 在排队截止时间已过时问一次能不能继续排队，能时截止时间随之改变（见 bound）：工具续调与响应头已写出的请求取一个占位（响应头还没写出、
+// 最晚一轮又离写出响应头太近的不取，见 crossable）；新问题只在每日额度重置就在眼前时等（见 awaitReset）。等额度试探结果不占位：先照常结束，
+// 交给 MODEL_FALLBACKS 或再来一轮
 func (pw *poolWait) stay(reason string) bool {
 	now := time.Now()
 	if pw.holding() || reason == waitReasonQuotaProbe || !pw.open(now) {
@@ -324,6 +355,9 @@ func (pw *poolWait) stay(reason string) bool {
 	limit, basis, end := pw.budget.limit, pw.basis(), pw.lastTurn
 	places, ok := "", false
 	if pw.protected() {
+		if !pw.committed() && !pw.crossable() {
+			return false
+		}
 		if pw.followUp {
 			limit = pw.line.Sub(pw.startedAt).Round(time.Second)
 		}
@@ -493,11 +527,13 @@ func (pw *poolWait) busyDetail() string {
 }
 
 // again 判断以错误 err 结束的一轮（还没有交出任何事件）之后要不要用同一个模型再来一轮：要时写一行请求进度，返回下一轮开始的时刻，调用方结算过载与
-// 额度试探之后调用 pause 等到那时。响应头已写出的请求要取得占位（已有时沿用）；还没写出的工具续调不占位，下一轮最晚在分界线前 10 秒开始（随机延后不算），
-// 不为恢复得更晚的冷却越过分界线：那时的限流多半就是当日额度用完，等到了照样失败，错误却只能放进流里。候选全部冷却、每日额度重置就在眼前的另算
-// （见 nearReset 与 awaitReset）：工具续调与新问题都等到重置，即使其中有更早恢复的短冷却。取得过租约的一轮（发往过上游，见 sent）
-// 才计入 poolWaitRounds，一次都没发出去、只是等恢复或排队的一轮不计，仍受分界线、占位与最晚一轮限制。不再来一轮的：账号要等人工验证、没有候选、
-// 请求本身或上游的错误、抗截断救不回（AntiTruncationFailedError 可能包着冷却错误，先排除），以及响应头还没写出时的模型过载（照常返回 HTTP 503）
+// 额度试探之后调用 pause 等到那时。响应头已写出的请求要取得占位（已有时沿用）。还没写出的工具续调下一轮在分界线前 10 秒之前开始时不占位
+// （随机延后不算）；更晚的要越过分界线（crossable），像已写出的一样取一个占位，之后响应头在 50 秒时按 200 写出：工具链断了，前几步的钱已经白花，
+// 能等到恢复就等。越过只给一次机会、最多等 2 分钟（poolWaitCrossWait），之前已经整轮失败再来过的、号池多半已经用完的（futile：号池级裸限流、
+// 这一轮全是每日类额度失败、额度试探暂停中）不越过，照原规则以 HTTP 429 结束，免得白等之后在流内失败、照样计费。候选全部冷却、每日额度重置就在眼前的另算（见 nearReset 与 awaitReset）：工具续调与新问题都等到重置，
+// 即使其中有更早恢复的短冷却。取得过租约的一轮（发往过上游，见 sent）才计入 poolWaitRounds，一次都没发出去、只是等恢复或排队的一轮不计，
+// 仍受分界线、占位与最晚一轮限制。模型过载只再来一轮（响应头已写出，或工具续调）。不再来一轮的：账号要等人工验证、没有候选、请求本身或上游的错误、
+// 抗截断救不回（AntiTruncationFailedError 可能包着冷却错误，先排除），以及响应头还没写出的新问题遇到模型过载（照常返回 HTTP 503）
 func (pw *poolWait) again(err error) (time.Time, bool) {
 	now := time.Now()
 	if err == nil || !pw.open(now) || pw.sent && pw.rounds >= poolWaitRounds {
@@ -512,7 +548,8 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 	var overloaded *aistudio.ModelOverloadedError
 	// 下一轮不早于 at，也不早于恢复时间 until（不知道时为零值）；cooled 为候选全部冷却（选号一开始就是，或额度 429 之后，见 quotaCooled）
 	at, until := now.Add(poolWaitRoundDelay<<min(pw.rounds, poolWaitRounds-1)), time.Time{}
-	reason, overload, cooled := "", false, false
+	// exhausted 为以额度或冷却原因结束（越过分界线之前先看号池是不是已经用完，见 futile）
+	reason, overload, cooled, exhausted := "", false, false, false
 	switch {
 	case errors.As(err, &failed):
 		return time.Time{}, false
@@ -527,20 +564,20 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 			at = now.Add(poolWaitRecoverMin)
 		}
 	case errors.As(err, &quota):
-		until, reason, cooled = quota.Until, "额度不足："+quota.Reason, quotaCooled(quota.Reason)
+		until, reason, cooled, exhausted = quota.Until, "额度不足："+quota.Reason, quotaCooled(quota.Reason), true
 	case errors.As(err, &cooling):
 		if cooling.Parked {
 			return time.Time{}, false
 		}
-		at, until, reason, cooled = now.Add(poolWaitRecoverMin), cooling.Until, "候选全部冷却", true
+		at, until, reason, cooled, exhausted = now.Add(poolWaitRecoverMin), cooling.Until, "候选全部冷却", true, true
 	case errors.Is(err, aistudio.ErrAccountCoolingDown):
 		if errors.As(err, &blocked) && blocked.VerifyParked() {
 			return time.Time{}, false
 		}
-		reason = "租约账号发出前已冷却"
+		reason, exhausted = "租约账号发出前已冷却", true
 	case errors.As(err, &overloaded):
-		// 模型过载只再来一轮，不早于刹车给出的恢复时间
-		if !committed || pw.overloadRound {
+		// 模型过载只再来一轮，不早于刹车给出的恢复时间：响应头已写出的请求与工具续调（新问题的响应头还没写出时照常 503）
+		if !committed && !pw.followUp || pw.overloadRound {
 			return time.Time{}, false
 		}
 		until, reason, overload = overloaded.Until, "模型过载", true
@@ -551,15 +588,22 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 	if committed {
 		subject = "已回 200 还没有内容"
 	}
-	// back 不为 0 时等每日额度重置：响应头还没写出，工具续调等不到分界线前 10 秒之内的恢复，新问题只有这一种等法
-	reset, back := aistudio.NextQuotaDay(now), 0
+	// back 不为 0 时等每日额度重置：响应头还没写出，工具续调等不到分界线前 10 秒之内的恢复，新问题只有这一种等法；crossing 为工具续调不等重置、
+	// 越过分界线等下去（要占位）
+	reset, back, crossing := aistudio.NextQuotaDay(now), 0, false
 	if !committed && !(pw.followUp && pw.beforeRerunEnd(laterTime(at, until))) {
 		if cooled {
 			reset, back = pw.nearReset(now)
 		}
 		if back == 0 {
-			return time.Time{}, false
+			// 越过分界线只给一次机会：之前已经整轮发出去、失败、再来过的，再失败说明额度普遍不够，照原规则以 HTTP 429 结束
+			if !pw.followUp || pw.rounds > 0 || !pw.crossable() || exhausted && pw.futile(err) {
+				return time.Time{}, false
+			}
+			crossing = true
 		}
+	}
+	if back > 0 {
 		// 恢复时间只差不到 1 秒的同样算在重置时恢复（见 CoolingCandidatesEndingAt），等到两者中较晚的；早得多或晚得多的都不看，只等重置
 		if until.Sub(reset).Abs() > time.Second {
 			until = reset
@@ -572,7 +616,7 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 		jitter = poolWaitResetJitter
 	}
 	start := at.Add(pw.service.poolWaitJitterDelay(jitter))
-	if start.After(pw.lastTurn) {
+	if start.After(pw.lastTurn) || crossing && start.Sub(now) > poolWaitCrossWait {
 		return time.Time{}, false
 	}
 	places, ok := "", true
@@ -581,10 +625,20 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 		places, ok = pw.awaitReset(at, back)
 	case committed && !pw.place:
 		places, ok = pw.take(pw.lastTurn)
+	case crossing && !pw.place:
+		places, ok = pw.take(earlierTime(now.Add(poolWaitPlaceWait), pw.lastTurn))
 	}
 	if !ok {
 		pw.note(fmt.Sprintf("%s，占位已满，不再试 | 原因=%s | 占位=%s", subject, reason, places))
 		return time.Time{}, false
+	}
+	detail := ""
+	if crossing {
+		// 越过分界线等下去：写明占位（已持有时为“沿用”），与排队到分界线时继续等待的一行对应
+		if places == "" {
+			places = "沿用"
+		}
+		subject, detail = "工具续调，越过分界线", " | 占位="+places
 	}
 	pw.overloadRound = pw.overloadRound || overload
 	round := "等恢复"
@@ -595,7 +649,7 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 	pw.sent, pw.rejected = false, nil
 	// 改用其他模型时撤销过扣住（见 unpin）：等待期间与源模型的下一轮照样扣住，不按目标模型的等待先写出响应头。其余的本来就扣住，或已写出
 	pw.pin()
-	pw.note(fmt.Sprintf("%s，%s 后再试（%s）| 原因=%s", subject, start.Sub(now).Round(time.Second), round, reason))
+	pw.note(fmt.Sprintf("%s，%s 后再试（%s）| 原因=%s%s", subject, start.Sub(now).Round(time.Second), round, reason, detail))
 	return start, true
 }
 

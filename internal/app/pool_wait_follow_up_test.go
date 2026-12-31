@@ -112,14 +112,23 @@ func TestPoolWaitFollowUpUncommitted(t *testing.T) {
 		{name: "出口限速", reply: replyOK, warm: []string{poolWaitA, poolWaitC}, setup: egressLimitedAt(0), want: []poolWaitWant{servedAt(60*s, 60*s)},
 			logged: []string{placed + waitReasonEgress}},
 		{name: "出口限速，占位已满", reply: replyOK, warm: []string{poolWaitA, poolWaitC}, setup: full(egressLimitedAt(0)),
-			want: []poolWaitWant{httpEnd(429, 45*s, "出口限速：")}, logged: []string{"立即返回 429 | 原因=" + waitReasonEgress, " | 工具续调=是 | 占位=100/2"}},
-		{name: "等额度试探结果，不占位", reply: replyOK, standby: two, launch: 2 * s, setup: probeBusyAt(0), want: []poolWaitWant{busy(waitReasonQuotaProbe)}},
+			want:   []poolWaitWant{httpEnd(429, 45*s, "出口限速：")},
+			logged: []string{"工具续调，占位已满，不再试 | 原因=" + waitReasonEgress, " | 工具续调=是 | 占位=100/2"}},
+		{name: "等额度试探结果，越过分界线再来一轮", reply: replyOK, standby: two, launch: 2 * s, setup: probeBusyAt(0), want: []poolWaitWant{servedAt(62*s, 62*s)},
+			logged: []string{"工具续调，越过分界线，5s 后再试（等恢复）| 原因=" + waitReasonQuotaProbe + " | 占位=1/2"}},
+		{name: "等额度试探结果，占位已满", reply: replyOK, standby: two, launch: 2 * s, setup: full(probeBusyAt(0)), want: []poolWaitWant{busy(waitReasonQuotaProbe)}},
 		{name: "额度试探暂停中", reply: replyOK, standby: []string{poolWaitA}, launch: s, setup: probePaused(0),
 			want: []poolWaitWant{httpEnd(429, 0, "额度试探暂停中")}},
 		{name: "候选全部冷却，35 秒恢复", reply: replyOK, warm: []string{poolWaitA}, setup: full(coolFor(35*s, poolWaitA)), want: []poolWaitWant{servedAt(35*s, 35*s)}},
 		{name: "候选全部冷却，30 秒恢复", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: coolFor(30*s, poolWaitA),
 			want: []poolWaitWant{servedAt(30*s, 30*s)}, logged: []string{"候选全部冷却，" + poolWaitEnding, "工具续调，30s 后再试（等恢复）| 原因=候选全部冷却"}},
-		{name: "候选全部冷却，36 秒恢复", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: coolFor(36*s, poolWaitA),
+		{name: "候选全部冷却，36 秒恢复，越过分界线", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: coolFor(36*s, poolWaitA),
+			want: []poolWaitWant{servedAt(36*s, 36*s)}, logged: []string{"工具续调，越过分界线，36s 后再试（等恢复）| 原因=候选全部冷却 | 占位=1/2"}},
+		{name: "候选全部冷却，36 秒恢复，占位已满", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: full(coolFor(36*s, poolWaitA)),
+			want: []poolWaitWant{httpEnd(429, 0, "可用账户均在冷却")}, logged: []string{"工具续调，占位已满，不再试 | 原因=候选全部冷却 | 占位=100/2"}},
+		{name: "候选全部冷却 2 分钟，越过分界线", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: coolFor(2*m, poolWaitA),
+			want: []poolWaitWant{servedAt(2*m, 2*m)}},
+		{name: "候选全部冷却 2 分 1 秒，等得太久", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: coolFor(2*m+s, poolWaitA),
 			want: []poolWaitWant{httpEnd(429, 0, "可用账户均在冷却")}},
 		{name: "候选全部冷却 30 秒，之后一直忙，占位已满", reply: replyOK, warm: []string{poolWaitA}, setup: full(func(t *testing.T, env *poolWaitEnv) {
 			env.busy(t, poolWaitA)
@@ -135,6 +144,17 @@ func TestPoolWaitFollowUpUncommitted(t *testing.T) {
 		{name: "每日额度换号用完，33 秒", kinds: poolWaitKinds[:1], reply: replyEvery(11*s, dailyQuotaFailure), warm: many,
 			want: []poolWaitWant{httpEnd(429, 33*s, primaryQuotaReasonLimit, 0, 11*s, 22*s)}},
 		{name: "限流换号用完", kinds: poolWaitKinds[1:], reply: failUntil(3, 3*s, bareRateFailure), warm: many, want: []poolWaitWant{servedAt(14*s, 0, 3*s, 6*s, 14*s)}},
+		{name: "限流换号 33 秒用完，越过分界线", kinds: poolWaitKinds[1:], reply: failUntil(3, 11*s, bareRateFailure), warm: many,
+			want:   []poolWaitWant{servedAt(38*s, 0, 11*s, 22*s, 38*s)},
+			logged: []string{"工具续调，越过分界线，5s 后再试（第 1/3 轮）| 原因=额度不足：" + primaryQuotaReasonRateLimit + " | 占位=1/"}},
+		{name: "限流换号 33 秒用完，号池级限流不越过", kinds: poolWaitKinds[1:], reply: failUntil(3, 11*s, bareRateFailure), warm: many,
+			setup: func(t *testing.T, env *poolWaitEnv) {
+				// 号池里已有 5 个账号裸限流、10 分钟内没有成功：冷却停在 30 秒，看起来恢复得快，其实多半是额度用完（测试环境默认不判定号池级限流）
+				env.service.rateLimits = newRateLimitGuard()
+				for _, accountID := range switchTestIDs(15)[10:] {
+					env.service.rateLimits.observe(env.scope(), accountID, env.model, time.Now())
+				}
+			}, want: []poolWaitWant{httpEnd(429, 33*s, primaryQuotaReasonRateLimit, 0, 11*s, 22*s)}},
 		{name: "换过号的请求占位照样按整个号池算", reply: failUntil(2, s, serverFailure), warm: many[:5], setup: func(t *testing.T, env *poolWaitEnv) {
 			// 五个槽位，别的请求已占 3 个：头两个账号返回 500（没有冷却）、15 秒起也被占着，60.5 秒时一起空出
 			env.usePlaces(t, 3)
@@ -147,8 +167,9 @@ func TestPoolWaitFollowUpUncommitted(t *testing.T) {
 		{name: "租约账号发出前已冷却", kinds: poolWaitKinds[1:], reply: failUntil(8, 2*s, cooledFailure(30*s)), warm: many,
 			want:   []poolWaitWant{servedAt(21*s, 0, 2*s, 4*s, 6*s, 8*s, 10*s, 12*s, 14*s, 21*s)},
 			logged: []string{"工具续调，5s 后再试（第 1/3 轮）| 原因=租约账号发出前已冷却"}},
-		{name: "模型过载，照常 503", reply: replyEvery(s, overloadedFailure), warm: many, setup: overloadGuarded, want: []poolWaitWant{
-			httpEnd(503, 8*s, "换号用尽仍过载", 0, 1200*ms, 2600*ms, 4400*ms, 7*s)}},
+		{name: "模型过载，再来一轮", reply: replyEvery(s, overloadedFailure), warm: many, setup: overloadGuarded, want: []poolWaitWant{
+			httpEnd(503, 21*s, "换号用尽仍过载", 0, 1200*ms, 2600*ms, 4400*ms, 7*s, 13*s, 14200*ms, 15600*ms, 17400*ms, 20*s)},
+			logged: []string{"工具续调，5s 后再试（第 1/3 轮）| 原因=模型过载"}},
 		{name: "上游 400", reply: replyEvery(3*s, badRequestFailure), warm: many, want: []poolWaitWant{httpEnd(400, 3*s, "HTTP 400", 0)}},
 		{name: "抗截断失败", reply: replyEvery(3*s, antiTruncationFailure), warm: many, want: []poolWaitWant{httpEnd(502, 3*s, "抗截断未能补全回复", 0)}},
 		{name: "等人工验证", reply: replyOK, warm: []string{poolWaitA}, setup: verifyParked(0, poolWaitA), want: []poolWaitWant{httpEnd(503, 0, "验证")}},
@@ -212,7 +233,10 @@ func TestPoolWaitFollowUpLine(t *testing.T) {
 			env.setLimit(18 * s)
 			timeout(20*s)(t, env)
 		}, want: []poolWaitWant{httpEnd(429, 18*s, "上限 18s")}},
-		{name: "REQUEST_TIMEOUT 2 分钟，最晚一轮为 1 分钟", reply: replyOK, warm: []string{poolWaitB}, setup: timeout(2 * m), want: []poolWaitWant{streamEnd(m, "上限 1m0s")}},
+		{name: "REQUEST_TIMEOUT 2 分钟，最晚一轮离写出响应头太近、不占位", reply: replyOK, warm: []string{poolWaitB}, setup: timeout(2 * m),
+			want: []poolWaitWant{httpEnd(429, 45*s, "上限 45s")}},
+		{name: "REQUEST_TIMEOUT 2 分 50 秒，最晚一轮比写出响应头晚 1 分钟", reply: replyOK, warm: []string{poolWaitB}, setup: timeout(2*m + 50*s),
+			want: []poolWaitWant{streamEnd(110*s, "上限 1m50s")}},
 	}))
 }
 
@@ -259,10 +283,11 @@ func TestPoolWaitEgressLine(t *testing.T) {
 			env.setLimit(m)
 			env.limitEgress(t, 10500*ms)
 		}, want: []poolWaitWant{servedAt(70500*ms, 0, 70500*ms)}, logged: []string{"其他模型排队超过 38s，", "已回 200 还没有内容，5s 后再试（第 1/3 轮）"}},
-		{name: "REQUEST_TIMEOUT 110 秒，最晚一轮为 50 秒，不早于 30 秒的上限", reply: replyFirst(40*s, forbiddenFailure), warm: two, setup: func(t *testing.T, env *poolWaitEnv) {
-			env.service.timeout.Store(int64(110 * s))
-			env.limitEgress(t, 30*s)
-		}, want: []poolWaitWant{streamEnd(70*s, "已排队 30s，上限 30s", 0)}, logged: []string{placed}},
+		{name: "REQUEST_TIMEOUT 110 秒，最晚一轮离写出响应头太近，到分界线以 HTTP 429 结束", reply: replyFirst(40*s, forbiddenFailure), warm: two,
+			setup: func(t *testing.T, env *poolWaitEnv) {
+				env.service.timeout.Store(int64(110 * s))
+				env.limitEgress(t, 30*s)
+			}, want: []poolWaitWant{httpEnd(429, 45*s, "已排队 5s，上限 5s", 0)}, logged: []string{"立即返回 429 | 原因=" + waitReasonEgress}},
 		{name: "已回 200，占位已满", reply: replyFirst(2*m, forbiddenFailure), warm: two, setup: full(egressLimitedAt(110 * s)),
 			want: []poolWaitWant{streamEnd(150*s, "上限 30s", 0)}},
 		{name: "已回 200，再来一轮取得占位", reply: replyFirst(2*m, forbiddenFailure), warm: append(two, poolWaitC), setup: delayed,

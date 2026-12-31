@@ -105,6 +105,24 @@ func (guard *rateLimitGuard) observe(pool aistudio.PoolScope, accountID string, 
 	return systemic, warn
 }
 
+// systemicNow 只读地判断此刻号池级限流是否成立（与 observe 同一口径：窗口内裸限流的不同账号达到 rateLimitSystemicAccounts 个，且这段时间没有成功），
+// 不记录、不告警。号池级限流成立时冷却一直停在 30 秒、看起来恢复得快，其实多半是额度用完：工具续调据此不越过分界线白等（见 poolWait.futile）
+func (guard *rateLimitGuard) systemicNow(pool aistudio.PoolScope, modelID string, now time.Time) bool {
+	if guard == nil {
+		return false
+	}
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	state := guard.scopes[rateLimitScopeKey{pool: pool, modelID: modelID}]
+	recent := 0
+	for _, failure := range state.failed {
+		if now.Sub(failure.at) <= rateLimitSystemicWindow {
+			recent++
+		}
+	}
+	return recent >= rateLimitSystemicAccounts && now.Sub(state.lastSuccess) > rateLimitSystemicWindow
+}
+
 // succeeded 号池内该模型请求成功：清空号池级限流的记录并记下成功时间
 func (guard *rateLimitGuard) succeeded(pool aistudio.PoolScope, modelID string, now time.Time) {
 	if guard == nil {
