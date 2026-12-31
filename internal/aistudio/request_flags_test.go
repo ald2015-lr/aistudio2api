@@ -144,8 +144,20 @@ func TestTextToolFollowUp(t *testing.T) {
 			text(RoleUser, "[new_task for creating a new task] Result:\nok")}, want: true},
 		{name: "参数里有换行", contents: []Content{ask, text(RoleAssistant, "<execute_command>\n<command>go vet\ngo test</command>\n</execute_command>"),
 			text(RoleUser, "[execute_command for 'go vet\ngo test'] Result:\nok")}, want: true},
-		{name: "“] Result:”不在开头 2 KB 之内", contents: []Content{ask, readCall,
+		{name: "参数很长、开头单独一段", contents: []Content{ask, text(RoleAssistant, "<execute_command>\n<command>python3 -c …</command>\n</execute_command>"),
+			{Role: RoleUser, Parts: []Part{{Text: "[execute_command for 'python3 -c \"" + strings.Repeat("x", 2*textToolHeaderMax) + "\"'] Result:"}, {Text: "ok"}}}}, want: true},
+		{name: "参数很长、开头与结果在同一段", contents: []Content{ask, readCall,
+			text(RoleUser, "[read_file for '"+strings.Repeat("a", 4096)+"'] Result:\nok")}, want: true},
+		{name: "开头与结果在同一段、“] Result:”不在开头 64 KB 之内", contents: []Content{ask, readCall,
 			text(RoleUser, "[read_file for '"+strings.Repeat("a", textToolHeaderMax)+"'] Result:\nok")}},
+		{name: "测试报告里的 <testcase 不是调用", contents: []Content{ask, text(RoleAssistant, "<testsuite>\n<testcase name=\"a\"/>\n</testsuite>"),
+			text(RoleUser, "[test 2/3] Result: FAILED")}},
+		{name: "表单里的 <input 不是调用", contents: []Content{ask, text(RoleAssistant, "<form><input type=\"text\"></form>"),
+			text(RoleUser, "[in progress] Result: 还是不行")}},
+		{name: "带属性的 <main 不是调用", contents: []Content{ask, text(RoleAssistant, "<main class=\"app\">…</main>"),
+			text(RoleUser, "[main] INFO starting\n[worker-1] Result: 42")}},
+		{name: "链接里的 <a 不是调用", contents: []Content{ask, text(RoleAssistant, "<a href=\"http://example.com\">x</a>"),
+			text(RoleUser, "[a](http://example.com) is broken. [b] Result: 404")}},
 		{name: "工具名比开头上限还长", contents: []Content{ask, readCall,
 			text(RoleUser, "["+strings.Repeat("a", textToolHeaderMax+10)+"] Result:\nok")}},
 		{name: "方括号开头的普通提问", contents: []Content{ask, readCall, text(RoleUser, "[read_file] 这个工具是做什么的？")}},
@@ -197,7 +209,7 @@ func TestTextToolResultNameBounds(t *testing.T) {
 	for _, nameLen := range []int{1, 127, 128, 129, textToolHeaderMax - 10, textToolHeaderMax - 1, textToolHeaderMax, textToolHeaderMax + 1, 3 * textToolHeaderMax} {
 		name := strings.Repeat("a", nameLen)
 		for _, text := range []string{"[" + name, "[" + name + "]", "[" + name + " ", "[" + name + "] Result:", "[" + name + " for 'x'] Result:\nok"} {
-			got := textToolResultName(text)
+			got := textToolResultName(Content{Role: RoleUser, Parts: []Part{{Text: text}}})
 			want := ""
 			if nameLen <= 128 && strings.Contains(text, "] Result:") {
 				want = name

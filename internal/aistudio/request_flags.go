@@ -151,25 +151,32 @@ func FollowUpRequest(request GenerateRequest) bool {
 
 // textToolNamePattern 匹配 Cline、Roo Code、Kilo Code 一类客户端（XML 文字协议）送回工具结果的开头的工具名：“[read_file for 'a.go'] Result:”，
 // 没有参数的写成“[attempt_completion] Result:”。工具名之后的说明各家各版本写法不同（“[read_file for 5 files]”、“[apply_diff for 'a.go' and 2 more
-// files]”、“[switch_mode to 'code' because: …]”、“[new_task in Code mode: '…']”，Roo Code 单个文件的 read_file 还带一句提示，参数里可以有方括号
-// 与换行），只要求在开头 textToolHeaderMax 字节之内以“] Result:”结束（见 textToolResultName）。第一个分组为工具名，最长 128 个字符（远小于
-// textToolHeaderMax：textToolResultName 按它切开头，工具名更长时切片越界）
+// files]”、“[switch_mode to 'code' because: …]”、“[new_task in Code mode: '…']”，Roo Code 单个文件的 read_file 还带一句提示，参数原样引用、可以有
+// 方括号与换行、可以很长），只要求以“] Result:”结束（见 textToolResultName）。第一个分组为工具名，最长 128 个字符（远小于 textToolHeaderMax：
+// textToolResultName 按它切开头，工具名更长时切片越界）
 var textToolNamePattern = regexp.MustCompile(`^\[([A-Za-z_][A-Za-z0-9_-]{0,127})[\] ]`)
 
-// textToolHeaderMax 为工具结果开头的“[…] Result:”最长多少字节
-const textToolHeaderMax = 2048
+// textToolHeaderMax 为开头与结果正文在同一段文字里时，“[…] Result:”最晚在第几个字节结束；这几个客户端把开头单独放一段，那时不限长
+const textToolHeaderMax = 64 << 10
 
-// textToolResultName 返回 text 开头工具结果的工具名（见 textToolNamePattern），不是这种开头时为空串
-func textToolResultName(text string) string {
-	match := textToolNamePattern.FindStringSubmatch(text)
-	if match == nil {
-		return ""
+// textToolResultName 返回一条用户内容开头工具结果的工具名（见 textToolNamePattern），不是这种开头时为空串：看第一段非空的正文，单独一段、以
+// “] Result:”结束的不限长，与结果连在一起的要在开头 textToolHeaderMax 字节之内有“] Result:”
+func textToolResultName(content Content) string {
+	var first string
+	for _, part := range content.Parts {
+		if text := strings.TrimSpace(part.Text); text != "" && !part.Thought {
+			first = text
+			break
+		}
 	}
-	head := text[1+len(match[1]) : min(len(text), textToolHeaderMax)]
-	if !strings.Contains(head, "] Result:") {
+	match := textToolNamePattern.FindStringSubmatch(first)
+	switch {
+	case match == nil:
 		return ""
+	case strings.HasSuffix(first, "] Result:"), strings.Contains(first[1+len(match[1]):min(len(first), textToolHeaderMax)], "] Result:"):
+		return match[1]
 	}
-	return match[1]
+	return ""
 }
 
 // textToolNoUseText 为同一类客户端在模型没有调用工具时送回的提醒（照原文，只认开头）
@@ -177,7 +184,7 @@ const textToolNoUseText = "[ERROR] You did not use a tool in your previous respo
 
 // TextToolFollowUp 判断请求是用文字协议调工具的客户端送回的工具结果：模型把调用写成正文里的 XML 标签，客户端执行之后把结果作为普通用户消息送回，
 // 历史里没有函数调用与结果，ToolFollowUp 看不出来。只认两种写法，并要求最后一条模型消息里有对应的调用，普通对话不会误认：
-//   - Cline、Roo Code、Kilo Code：模型消息之后第一段用户文字以“[工具名 …] Result:”开头（见 textToolNamePattern），模型消息里有 <工具名 标签；
+//   - Cline、Roo Code、Kilo Code：模型消息之后第一段用户文字以“[工具名 …] Result:”开头（见 textToolResultName），模型消息里有 <工具名> 标签；
 //     客户端自己的提问工具（ask_followup_question、plan_mode_respond、attempt_completion 的反馈）送回的是用户的回答，同样算，与原生函数调用时相同；
 //     或者是客户端在模型没有调用工具时送回的“[ERROR] You did not use a tool in your previous response!”（照样是这条工具链的下一步）
 //   - Cherry Studio 一类按提示词调工具的写法：模型消息里有 <tool_use>，之后的用户文字里有 <tool_use_result>
@@ -204,8 +211,9 @@ func TextToolFollowUp(contents []Content) bool {
 		if strings.HasPrefix(text, textToolNoUseText) {
 			return true
 		}
-		if name := textToolResultName(text); name != "" {
-			return strings.Contains(reply, "<"+name)
+		if name := textToolResultName(content); name != "" {
+			// 要求完整的开始标签：这几个客户端的调用标签不带属性，只比前缀会把 <testcase、<input 一类的普通标签当成调用
+			return strings.Contains(reply, "<"+name+">")
 		}
 		return strings.Contains(reply, "<tool_use>") && strings.Contains(text, "<tool_use_result>")
 	}
