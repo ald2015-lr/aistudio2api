@@ -40,8 +40,10 @@ import (
 // 给；工具续调按 5 分钟内（poolWaitPlaceWait）能轮到多少个给：等得更久，用户多半会按停止，而那时停止照样扣费。等重置的新问题只在用掉的占位不到恢复的
 // 槽位的三分之二时才给，其余留给工具续调。
 //
-// 不套用优先、占位与再来一轮的（只扣住响应头，或与原先完全相同）：指定账号的请求、long- 的续写运行、带着续写状态的运行、MODEL_FALLBACKS 改用的目标模型
-// 的运行（按它自己的排队上限）、没有排队上限（OTHER_QUEUE_WAIT=0）与不排队（主用模型的排队上限为 0）的请求。配置的排队上限本身大于 45 秒的
+// MODEL_FALLBACKS 改用的目标模型的运行：工具续调与响应头已写出的请求在目标模型上同样排在新问题前面、可以占位（forTarget，占位与组按目标模型计），
+// 响应头照样扣住；再来一轮、轮数与扣住还看源模型的那一份。新问题的目标模型运行按目标自己的排队上限。
+// 不套用优先、占位与再来一轮的（只扣住响应头，或与原先完全相同）：指定账号的请求、long- 的续写运行、带着续写状态的运行、没有排队上限
+// （OTHER_QUEUE_WAIT=0）与不排队（主用模型的排队上限为 0）的请求。配置的排队上限本身大于 45 秒的
 // 新问题到配置的上限结束，不占位。非流式请求没有先写出的响应头：新问题与原先相同，工具续调同样排到分界线、有占位就接着排，始终以 HTTP 状态结束
 
 const (
@@ -237,8 +239,8 @@ func (pw *poolWait) requestBudget(create func() *leaseWaitBudget) *leaseWaitBudg
 	return pw.budget
 }
 
-// withQueueOrder 给选号上下文挂上到达序号：源模型的运行（source）第一轮取一个，之后各轮沿用，再来一轮排回原来的位置；改用的目标模型与 long- 的
-// 续写运行照旧各取一个新的
+// withQueueOrder 给选号上下文挂上到达序号：源模型的运行（source）第一轮取一个，之后各轮沿用，再来一轮排回原来的位置；改用的目标模型有自己的
+// 等待状态时（forTarget）同样沿用源模型的到达序号，其余目标模型的运行与 long- 的续写运行照旧各取一个新的
 func (pw *poolWait) withQueueOrder(ctx context.Context, source bool) context.Context {
 	if pw == nil || !source {
 		return withDispatchOrder(ctx)
@@ -258,6 +260,22 @@ func (pw *poolWait) attach(budget *leaseWaitBudget) {
 	budget.pw = pw
 	pw.attached = pw.followUp || budget.limit <= poolWaitHeaderMax-poolWaitLineMargin
 	pw.line = laterTime(pw.line, pw.startedAt.Add(budget.limit))
+}
+
+// forTarget 返回 MODEL_FALLBACKS 改用的目标模型 model 那次运行的等待状态：工具续调与响应头已写出的请求（protected）在目标模型上同样排在新问题前面、
+// 可以占位，沿用到达时刻、到达序号、分界线与最晚一轮，占位与等待队列的组按目标模型另计；其余请求为 nil（照目标自己的排队上限）。只用于选号时的等待：
+// 再来一轮、扣住响应头与轮数都还看源模型的那一份
+func (pw *poolWait) forTarget(model string, budget *leaseWaitBudget) *poolWait {
+	if pw == nil || !pw.protected() || budget == nil || budget.limit <= 0 {
+		return nil
+	}
+	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
+	target := &poolWait{
+		service: pw.service, followUp: pw.followUp, hold: pw.hold, key: pw.pool.String() + "\x00" + normalizeGuardModel(model), pool: pw.pool, model: model,
+		startedAt: pw.startedAt, line: pw.line, lastTurn: pw.lastTurn, budget: budget, order: pw.order, note: pw.note,
+	}
+	target.attach(budget)
+	return target
 }
 
 // group 返回请求在等待队列里的组（见 dispatch.go），不套用的为空串
@@ -280,7 +298,7 @@ func (pw *poolWait) pin() {
 	}
 }
 
-// unpin 撤销扣住（改用其他模型之前：目标模型按自己的等待写出响应头）；目标没有成功、源模型再来一轮时重新扣住（见 again）
+// unpin 撤销扣住（新问题改用其他模型之前：目标模型按自己的等待写出响应头；受保护的请求改用时不撤销）；目标没有成功、源模型再来一轮时重新扣住（见 again）
 func (pw *poolWait) unpin() {
 	if pw != nil && pw.pinned {
 		pw.pinned = false

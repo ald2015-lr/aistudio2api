@@ -365,7 +365,8 @@ func TestPoolWaitFollowUpProtocols(t *testing.T) {
 	}
 }
 
-// TestPoolWaitFollowUpExcluded 不套用优先、分界线与占位的工具续调按原来的排队上限结束：指定账号的请求，MODEL_FALLBACKS 改用的目标模型
+// TestPoolWaitFollowUpExcluded 不套用优先、分界线与占位的工具续调按原来的排队上限结束：指定账号的请求。改用的目标模型照样套用（见
+// TestPoolWaitFollowUpFallbackTarget），目标没有成功时等恢复、用源模型再来一轮
 func TestPoolWaitFollowUpExcluded(t *testing.T) {
 	const s = time.Second
 	for _, kind := range poolWaitKinds {
@@ -377,19 +378,6 @@ func TestPoolWaitFollowUpExcluded(t *testing.T) {
 			})
 		})
 	}
-	t.Run("改用的目标模型", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			// 源模型候选全部冷却、立即改用；目标模型一直忙：从改用时刻起排满它自己的上限，返回源模型的错误，之后不再来一轮
-			env := poolWaitFallbackEnv(t, replyOK, poolWaitA)
-			env.cool(t, 3*time.Hour, poolWaitA)
-			env.busy(t, poolWaitA)
-			result := env.post(t, t.Context(), "gemini+tool")
-			if result.status != http.StatusTooManyRequests || result.endAt != 30*s || len(env.upstream.times()) != 0 {
-				t.Fatalf("status=%d 结束=%s 发送=%v 错误=%q，期望 30 秒时 HTTP 429", result.status, result.endAt, env.upstream.times(), result.entry.Error)
-			}
-			env.expectSettled(t)
-		})
-	})
 	t.Run("先改用再来一轮", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			// 源模型 20 秒后恢复：先照常交给 MODEL_FALLBACKS（目标返回 404），再等到恢复用源模型再来一轮，目标不再调用
@@ -406,6 +394,51 @@ func TestPoolWaitFollowUpExcluded(t *testing.T) {
 					env.upstream.count(fallbackTarget), env.upstream.count(fallbackSource), result.entry.Error)
 			}
 			env.expectSettled(t)
+		})
+	})
+}
+
+// TestPoolWaitFollowUpFallbackTarget MODEL_FALLBACKS 改用的目标模型照样保护工具续调：源模型候选全部冷却（3 小时）、立即改用，目标模型的账号忙碌。
+// 续调在目标模型上同样排到分界线、取得占位接着排（占位按目标模型计），响应头照样扣到首个事件或 50 秒，不在改用之后按目标模型的等待提前写出；
+// 目标模型的占位已满时在分界线以 HTTP 429 结束
+func TestPoolWaitFollowUpFallbackTarget(t *testing.T) {
+	const s, m = time.Second, time.Minute
+	for _, test := range []struct {
+		name  string
+		setup func(*testing.T, *poolWaitEnv)
+		want  poolWaitWant
+		log   string
+	}{
+		{name: "目标 40 秒空出，响应头不提前写出", setup: freeAt(40*s, poolWaitA), want: servedAt(40*s, 40*s)},
+		{name: "目标 2 分钟空出", setup: freeAt(2*m, poolWaitA), want: servedAt(2*m, 2*m),
+			log: "排队超过 45s，继续等待 | 依据=工具续调 | 原因=账号全部忙碌 | 占位=1/2"},
+		{name: "目标一直忙，排到最晚一轮", setup: allBusy(poolWaitA), want: streamEnd(14*m, "已按 MODEL_FALLBACKS 改用其他模型：gemini-4-carbon 不可用")},
+		{name: "目标的占位已满", setup: func(t *testing.T, env *poolWaitEnv) {
+			env.busy(t, poolWaitA)
+			env.occupyPlacesFor(t, fallbackTarget, poolWaitPlacesMax)
+		}, want: httpEnd(429, 45*s, "已按 MODEL_FALLBACKS 改用其他模型"), log: " | 工具续调=是 | 占位=100/2"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := poolWaitFallbackEnv(t, replyOK, poolWaitA)
+				env.cool(t, 3*time.Hour, poolWaitA)
+				test.setup(t, env)
+				test.want.check(t, env, env.post(t, t.Context(), "gemini+tool"))
+				if env.upstream.count(fallbackSource) != 0 {
+					t.Fatalf("源模型不应发往上游：%v", env.upstream.times())
+				}
+				if test.log != "" {
+					expectProgress(t, env.service, test.log)
+				}
+			})
+		})
+	}
+	t.Run("新问题照目标模型自己的排队上限", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := poolWaitFallbackEnv(t, replyOK, poolWaitA)
+			env.cool(t, 3*time.Hour, poolWaitA)
+			env.busy(t, poolWaitA)
+			httpEnd(429, 30*s, "已按 MODEL_FALLBACKS 改用其他模型").check(t, env, env.post(t, t.Context(), "gemini"))
 		})
 	})
 }

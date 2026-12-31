@@ -442,13 +442,23 @@ func (env *poolWaitEnv) usePlaces(t *testing.T, count int) {
 
 // placeKey 返回这个号池与模型的占位计数键
 func (env *poolWaitEnv) placeKey(t *testing.T) string {
-	ctx, _ := env.service.withPoolWait(aistudio.ContextWithPoolScope(t.Context(), env.scope()), t.Context(), aistudio.GenerateRequest{Model: env.model})
+	return env.placeKeyFor(t, env.model)
+}
+
+// placeKeyFor 返回这个号池与 model 的占位计数键
+func (env *poolWaitEnv) placeKeyFor(t *testing.T, model string) string {
+	ctx, _ := env.service.withPoolWait(aistudio.ContextWithPoolScope(t.Context(), env.scope()), t.Context(), aistudio.GenerateRequest{Model: model})
 	return poolWaitFrom(ctx).key
 }
 
 // occupyPlaces 让别的请求另外占着 count 个占位（请求开始之后也可以调用）
 func (env *poolWaitEnv) occupyPlaces(t *testing.T, count int) {
-	key := env.placeKey(t)
+	env.occupyPlacesFor(t, env.model, count)
+}
+
+// occupyPlacesFor 让别的请求另外占着 model 的 count 个占位
+func (env *poolWaitEnv) occupyPlacesFor(t *testing.T, model string, count int) {
+	key := env.placeKeyFor(t, model)
 	places := &env.service.waitPlaces
 	places.mu.Lock()
 	defer places.mu.Unlock()
