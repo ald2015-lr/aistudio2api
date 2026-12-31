@@ -314,6 +314,8 @@ type PrimaryQuotaError struct {
 	// Egress 为出口的脱敏标签，EgressLimit 为当时的出口限速（次/分钟，0 为不限或已停止限速），只在 Kind 为 QuotaFailEgress 时有值
 	Egress      string
 	EgressLimit int
+	// EgressLimited 为最近一次限流类失败时账户所在出口判定为限流（RateHits 为 0 时为假）：那时的裸 429 算在出口上，不进号池级限流的统计
+	EgressLimited bool
 }
 
 func (e *PrimaryQuotaError) Error() string {

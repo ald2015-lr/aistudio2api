@@ -768,7 +768,7 @@ func (tracker *primaryQuotaTracker) failure(meta quotaFailureMeta, reason string
 	failure := &aistudio.PrimaryQuotaError{
 		ModelID: meta.modelID, Pool: meta.pool, Reason: reason, QuotaHits: tracker.daily, RateHits: tracker.rate,
 		Elapsed: now.Sub(meta.startedAt), Until: primaryQuotaRetryAt(kind, reason, quotaUntil, cooling, now), Cause: cause,
-		Kind: kind, Accounts: meta.accounts,
+		Kind: kind, Accounts: meta.accounts, EgressLimited: tracker.rate > 0 && tracker.egress.Limited,
 	}
 	if kind == aistudio.QuotaFailEgress {
 		failure.Egress, failure.EgressLimit = tracker.egress.Label, tracker.egress.Limit

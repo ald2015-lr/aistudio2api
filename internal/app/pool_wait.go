@@ -173,8 +173,9 @@ type poolWait struct {
 	// budget 为源模型的排队预算，order 为请求的到达序号：第一轮创建，之后各轮沿用（整个请求只有一个到达时间，再来一轮排回原来的位置）
 	budget *leaseWaitBudget
 	order  uint64
-	// attached 为能占位与再来一轮（见 attach）
-	attached bool
+	// attached 为能占位与再来一轮（见 attach）；queued 为挂到了排队预算上（attach 调用过：预算有排队上限、不是指定账号的请求），上限大于 45 秒的
+	// 新问题 queued 为真、attached 为假
+	attached, queued bool
 	// pinned 为已扣住响应头（改用其他模型时撤销）
 	pinned bool
 	// place 为持有占位，placedOnce 为持有过占位（取得租约时归还，这次尝试失败、又要排队时重新取不看上限：等得最久、钱多半已经花了的请求不被后来的挤掉）；
@@ -268,6 +269,7 @@ func (pw *poolWait) attach(budget *leaseWaitBudget) {
 		return
 	}
 	budget.pw = pw
+	pw.queued = true
 	pw.attached = pw.followUp || budget.limit <= poolWaitHeaderMax-poolWaitLineMargin
 	pw.line = laterTime(pw.line, pw.startedAt.Add(budget.limit))
 }
@@ -276,8 +278,9 @@ func (pw *poolWait) attach(budget *leaseWaitBudget) {
 // 可以占位，沿用到达时刻、到达序号、分界线与最晚一轮，占位与等待队列的组按目标模型另计；其余请求为 nil（照目标自己的排队上限）。只用于选号时的等待：
 // 再来一轮、扣住响应头与轮数都还看源模型的那一份
 func (pw *poolWait) forTarget(model string, budget *leaseWaitBudget) *poolWait {
-	// 源模型没有挂上等待状态（不排队，主用模型的排队上限为 0；或上限大于 45 秒的新问题）时同样不套用：源模型本来就照原规则
-	if pw == nil || !pw.attached || !pw.protected() || budget == nil || budget.limit <= 0 {
+	// 源模型没有挂上排队预算（queued 为假：不排队，主用模型的排队上限为 0，没有扣住响应头）时同样不套用：源模型本来就照原规则。上限大于 45 秒的
+	// 新问题挂上了（扣住响应头、在源模型上写出响应头之后同样排在新问题前面），写出响应头之后改用时照样套用
+	if pw == nil || !pw.queued || !pw.protected() || budget == nil || budget.limit <= 0 {
 		return nil
 	}
 	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
@@ -360,11 +363,12 @@ func (pw *poolWait) crossable() bool {
 
 // futile 判断以额度或冷却原因结束的这一轮说明号池对这个模型多半已经用完、越过分界线等下去多半白等（之后的失败在流内、照样计费），这时照原规则以
 // HTTP 429 结束：号池级裸限流成立（10 分钟内至少 5 个账号裸限流、没有成功，冷却一直停在 30 秒，看起来恢复得快，见 rateLimitGuard.systemicNow），
-// 这一轮的额度失败全是每日类、达到换号上限，出口限流判定成立期间限流类失败达到换号上限（primaryQuotaReasonEgress：号池级裸限流在这时看不见，
-// 判定成立时裸 429 不进 rateLimits），或额度试探暂停中（冷启动出来的账号接连用完了每日额度）
+// 这一轮的额度失败全是每日类、达到换号上限，这一轮最近一次限流类失败时出口判定为限流（PrimaryQuotaError.EgressLimited，不论以限流换号用完、
+// 其余候选全部冷却还是没有其他可换的账号结束：号池级裸限流在这时看不见，判定成立时裸 429 不进 rateLimits），或额度试探暂停中（冷启动出来的账号
+// 接连用完了每日额度）
 func (pw *poolWait) futile(err error) bool {
 	var quota *aistudio.PrimaryQuotaError
-	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause || quota.Reason == primaryQuotaReasonEgress ||
+	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause || quota.EgressLimited ||
 		quota.Reason == primaryQuotaReasonLimit && quota.RateHits == 0 && quota.QuotaHits > 0) {
 		return true
 	}

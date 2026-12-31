@@ -160,6 +160,16 @@ func TestPoolWaitFollowUpUncommitted(t *testing.T) {
 				// 出口持续限流：这时的裸 429 不进号池级限流的统计，结束原因为上游出口限流，越过分界线等下去多半白等
 				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
 			}, want: []poolWaitWant{httpEnd(429, 33*s, "正在限流", 0, 11*s, 22*s)}},
+		{name: "出口限流判定成立，裸限流之后其余候选全部冷却，不越过", kinds: poolWaitKinds[1:], reply: replyEvery(36*s, bareRateFailure),
+			warm: switchTestIDs(6), setup: func(t *testing.T, env *poolWaitEnv) {
+				// 只有一个账号能用、36 秒才回裸 429，其余五个冷却半小时：结束原因是其余候选全部冷却，不是限流换号用完，同样多半白等
+				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
+				env.cool(t, 30*time.Minute, switchTestIDs(6)[1:]...)
+			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonCooling, 0)}},
+		{name: "出口限流判定成立，只有一个账号、裸限流之后没有其他可换的，不越过", kinds: poolWaitKinds[1:], reply: replyEvery(36*s, bareRateFailure),
+			warm: []string{poolWaitA}, setup: func(t *testing.T, env *poolWaitEnv) {
+				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
+			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonNoOther, 0)}},
 		{name: "越过一次之后候选又冷却，不再越过", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: func(t *testing.T, env *poolWaitEnv) {
 			// 36 秒恢复之前又冷却 60 秒：第二次一轮也没发出去，同样只给一次机会
 			env.cool(t, 36*s, poolWaitA)
@@ -520,6 +530,40 @@ func TestPoolWaitFollowUpFallbackTargetEdges(t *testing.T) {
 			t.Fatalf("本地限流拒绝计数 = %v，期望新问题与工具续调各 1", counts)
 		}
 	})
+}
+
+// TestPoolWaitForTargetQueued forTarget 看源模型挂没挂上排队预算：排队上限大于 45 秒的新问题挂上了（不能占位，attached 为假），响应头已写出之后
+// 改用时目标模型照样受保护；没挂上的（源模型不排队）与响应头还没写出的新问题不套用
+func TestPoolWaitForTargetQueued(t *testing.T) {
+	const s = time.Second
+	for _, test := range []struct {
+		name      string
+		limit     time.Duration
+		committed bool
+		want      bool
+	}{
+		{name: "上限 60 秒、响应头已写出", limit: 60 * s, committed: true, want: true},
+		{name: "上限 30 秒、响应头已写出", limit: 30 * s, committed: true, want: true},
+		{name: "上限 60 秒、响应头还没写出", limit: 60 * s},
+		{name: "源模型不排队", committed: true},
+	} {
+		hold := aistudio.NewStreamStartHold()
+		if test.committed {
+			hold.CommitIfDue(time.Now(), 0)
+		}
+		now := time.Now()
+		pw := &poolWait{service: &trackedService{}, hold: hold, startedAt: now, line: now.Add(poolWaitHeaderMax - poolWaitLineMargin), lastTurn: now.Add(14 * time.Minute), key: "k"}
+		if test.limit > 0 {
+			pw.attach(&leaseWaitBudget{limit: test.limit})
+		}
+		target := pw.forTarget(fallbackTarget, &leaseWaitBudget{limit: 30 * s})
+		if (target != nil) != test.want {
+			t.Errorf("%s：目标模型受保护 = %v，期望 %v", test.name, target != nil, test.want)
+		}
+		if target != nil && (target.source != pw || target.group() == pw.group()) {
+			t.Errorf("%s：目标那一份应指回源模型、按目标模型另编组", test.name)
+		}
+	}
 }
 
 // TestPoolWaitFallbackHoldsAgain 交给 MODEL_FALLBACKS 时撤销了扣住、目标没有成功：等源模型恢复期间与源模型的下一轮重新扣住响应头，不在目标模型自己的等待
