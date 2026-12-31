@@ -4391,6 +4391,9 @@ func (service *trackedService) acquireLease(
 		failures = newWorkerStartupFailures()
 	}
 	failedWorkers := failures.accounts
+	// pressureKey 为新问题让路时比较的键（见 dispatchPressureKey），yieldSince 为这次选号开始因让路放着空闲账号不取的时刻（见下面的让路）
+	pressureKey := dispatchPressureKey(selection)
+	var yieldSince time.Time
 	// 生成请求的选号带排队预算（主用模型见 primary_models.go，其他模型的 OTHER_QUEUE_WAIT 见 other_queue.go）：容量原因的等待
 	// 累计超过上限时 wait 返回 CapacityBusyError，没有预算时不限时
 	budget := leaseWaitBudgetFromContext(ctx)
@@ -4462,8 +4465,9 @@ func (service *trackedService) acquireLease(
 		} else {
 			dispatch.refresh(waiter, pw.protected())
 		}
-		// 持有占位的受保护请求在等时，组里的新问题让路（见 dispatch.go 的 pressured）
-		dispatch.place(waiter, pw.holding())
+		// 持有占位的受保护请求在等时，组里同条件的新问题让路（见 dispatch.go 的 pressured）；这次选号里有账号现场启动失败、不再用它的不算：
+		// 它看不见的账号新问题看得见
+		dispatch.place(waiter, pw.holding() && len(failedWorkers) == 0, pressureKey)
 		switch {
 		case joined:
 		case dispatch.mixed(waiter):
@@ -4656,9 +4660,17 @@ func (service *trackedService) acquireLease(
 				return service.pool.CoolingCandidatesEndingAt(selection, started, reset) * service.pool.PerAccountConcurrency()
 			}
 		}
-		// 新问题让路（见 poolWait.yields）：组里有占着位等待的受保护请求时，新问题不在到达时的第一次选号与每秒复查里抢先取槽位，只在调度把唤醒交到
-		// 它手上时才取（受保护的请求都问过、用不上；waiter.dispatched 由调度系统置位，再次等待时取走）
-		if pw.yields(dispatchKey(selection)) && (waiter == nil || !waiter.dispatched.Load()) {
+		// 新问题让路（见 poolWait.yields）：同条件里有占着位等待的受保护请求、这一轮有空闲的热 Worker 时，新问题在到达时的第一次选号与每秒复查里
+		// 不直接取，先等它被唤醒取走（账号空出时调度先唤醒它，冷却到期这种没有调度信号的空出它的每秒复查也会取）。调度把唤醒交到新问题手上
+		// （1/9 的份额轮到它，waiter.dispatched）时照常取；同一个空闲账号放了 poolWaitYieldMax 还没人取（受保护的请求因为别的原因用不上）时也取，
+		// 不让账号空着。只在有空闲热 Worker 时让：没有时照常往下走（后台扩容、等额度试探、交给 MODEL_FALLBACKS 的结束原因都与原来相同）。
+		// 不等待的选号不让（调用方另有处理，流式优先 Playground 的那一次见 acquireStreamPlaygroundLease）
+		if len(warmAvailable) == 0 || immediate || waiter != nil && waiter.dispatched.Load() || !pw.yields(pressureKey) {
+			yieldSince = time.Time{}
+		} else if now := time.Now(); yieldSince.IsZero() || now.Sub(yieldSince) < poolWaitYieldMax {
+			if yieldSince.IsZero() {
+				yieldSince = now
+			}
 			if err := wait(schedulingRecheck, waitReasonYield); err != nil {
 				return nil, err
 			}

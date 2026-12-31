@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
 // 工具续调排在新问题前面（dispatch.go）的测试：真实的 API 处理与选号代码、假上游、假时钟。槽位空出的时刻都与每秒一次的复查错开：两者重合时，
@@ -417,52 +418,139 @@ func TestFollowUpLoad(t *testing.T) {
 	}
 }
 
-// TestFreshYieldsUnderPressure 同一个号池同一个模型里有占着位等待的工具续调时，新问题到达时看到空着的账号也不抢先取，排进队列、等调度把唤醒交到它手上：
-// 这里那个续调一被唤醒就用掉了空着的账号，新问题排满自己的上限以 HTTP 429 结束（原因为“工具续调优先”）。没有占着位的续调时照常立即取得
+// standInFollowUp 代替一个过了分界线、在等账号的工具续调：以 key 排进组里，placed 为持有占位（让路键为 pressure）；takes 时被唤醒就用掉 takes
+// 这个账号，否则一直不取（用不上空着的账号）。返回离开队列的函数
+func (env *poolWaitEnv) standInFollowUp(t *testing.T, key, pressure string, placed bool, takes string) func() {
+	t.Helper()
+	dispatch := env.service.workers.dispatch
+	followUp := dispatch.joinClass(key, env.placeKey(t), 1, true, false)
+	dispatch.place(followUp, placed, pressure)
+	// 加入时它是自己队列的队首、已被唤醒过一次：取走，只看之后的唤醒
+	<-followUp.wake
+	followUp.takeDispatched()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-followUp.wake:
+				if takes != "" {
+					env.busy(t, takes)
+					return
+				}
+			case <-t.Context().Done():
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { <-done })
+	return func() { dispatch.leave(followUp) }
+}
+
+// TestFreshYieldsUnderPressure 同条件里有占着位等待的工具续调时，新问题看到空闲的热 Worker 也不直接取，先等续调被唤醒取走：续调取走时新问题排满自己
+// 的上限以 HTTP 429 结束（不让时到达就取得）；续调用不上时放 poolWaitYieldMax 之后照常取。续调没有占位时照常立即取得。流式优先 Playground 的模型
+// 同样让路（不等待的那次选号与排队时的键不同）
 func TestFreshYieldsUnderPressure(t *testing.T) {
 	const s = time.Second
 	for _, test := range []struct {
 		name   string
+		listed bool
 		placed bool
+		takes  string
 		want   poolWaitWant
 	}{
-		{name: "续调占着位等", placed: true, want: httpEnd(429, 30*s, "最后等待原因："+waitReasonYield)},
+		{name: "续调占着位等、被唤醒取走", placed: true, takes: poolWaitA, want: httpEnd(429, 30*s, "最后等待原因：账号全部忙碌")},
 		// 读队列键的那次试跑用掉了 1 秒：发送的时刻按整个测试算
-		{name: "续调没有占位", placed: false, want: servedAt(0, s)},
+		{name: "续调用不上空着的账号", placed: true, want: servedAt(poolWaitYieldMax, s+poolWaitYieldMax)},
+		{name: "续调没有占位", placed: false, takes: poolWaitA, want: servedAt(0, s)},
+		{name: "流式优先 Playground", listed: true, placed: true, takes: poolWaitA, want: httpEnd(429, 30*s, "最后等待原因：账号全部忙碌")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA}, nil, 0)
-				dispatch := env.service.workers.dispatch
-				// 代替一个过了分界线、持有占位、在等账号的工具续调：被唤醒时用掉空着的账号
-				followUp := dispatch.joinClass(env.freshKey(t, "gemini"), env.placeKey(t), 1, true, false)
-				dispatch.place(followUp, test.placed)
-				// 加入时它是自己队列的队首、已被唤醒过一次：取走，只看新问题到达之后的唤醒
-				<-followUp.wake
-				followUp.takeDispatched()
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					select {
-					case <-followUp.wake:
-						env.busy(t, poolWaitA)
-					case <-t.Context().Done():
-					}
-				}()
-				result := env.postTo(t, t.Context(), env.service, "gemini")
-				dispatch.leave(followUp)
-				test.want.check(t, env, result)
-				if test.placed {
-					<-done
-					expectProgress(t, env.service, "原因="+waitReasonYield)
+				if test.listed {
+					env.service.replaceModelSnapshot([]aistudio.Model{{
+						ID: env.model, Name: env.model, Methods: []string{"generateContent"}, Capabilities: map[string]bool{"chat_model": true},
+					}})
+					env.pool.SetUpstreamChannels([]aistudio.Channel{aistudio.ChannelPlayground, aistudio.ChannelBuild})
+					env.service.setStreamPlaygroundModels([]string{env.model})
 				}
+				key, pressure := env.freshKey(t, "gemini")
+				leave := env.standInFollowUp(t, key, pressure, test.placed, test.takes)
+				result := env.postTo(t, t.Context(), env.service, "gemini")
+				leave()
+				test.want.check(t, env, result)
 			})
 		})
 	}
 }
 
-// freshKey 返回这个环境里新问题（protocol）选号的队列键：让一个新问题在账号忙碌时排进队列，读出它的键，再取消它
-func (env *poolWaitEnv) freshKey(t *testing.T, protocol string) string {
+// TestFreshYieldsOnlyForIdle 新问题只在有空闲热 Worker 时让路：没有时照常往下走，后台扩容的发起时刻、等额度试探之后交给 MODEL_FALLBACKS 的时刻与续调
+// 没有占位时相同。扩容出来的 Worker 空闲时同样先让给占着位的续调（这里的续调用不上它，新问题最多晚 poolWaitYieldMax 拿到）
+func TestFreshYieldsOnlyForIdle(t *testing.T) {
+	const s = time.Second
+	pressureOf := func(env *poolWaitEnv) string {
+		return dispatchPressureKey(aistudio.AccountSelection{ModelID: env.model, Method: "generateContent", Pool: env.scope()})
+	}
+	t.Run("热 Worker 都忙时照常后台扩容", func(t *testing.T) {
+		var launched [2]time.Duration
+		var ended [2]time.Duration
+		for index, placed := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA}, []string{poolWaitB, poolWaitC}, 5*s)
+				env.busy(t, poolWaitA)
+				leave := env.standInFollowUp(t, pressureOf(env), pressureOf(env), placed, "")
+				result := env.postTo(t, t.Context(), env.service, "gemini")
+				leave()
+				env.mu.Lock()
+				launches := len(env.launches)
+				env.mu.Unlock()
+				if !result.served() || result.endAt > 10*s || launches == 0 {
+					t.Fatalf("续调占位=%v：status=%d 结束=%s 启动=%d 错误=%q，期望扩容出来的 Worker 10 秒内给了新问题", placed, result.status, result.endAt, launches, result.entry.Error)
+				}
+				env.mu.Lock()
+				launched[index], ended[index] = env.launches[0], result.endAt
+				env.mu.Unlock()
+			})
+		}
+		if launched[1] != launched[0] || ended[1] > ended[0]+poolWaitYieldMax {
+			t.Fatalf("续调占着位时 %s 发起扩容、%s 结束，没有占位时 %s、%s", launched[1], ended[1], launched[0], ended[0])
+		}
+	})
+	t.Run("等额度试探之后交给 MODEL_FALLBACKS", func(t *testing.T) {
+		var outcome [2]string
+		for index, placed := range []bool{false, true} {
+			synctest.Test(t, func(t *testing.T) {
+				env := newPoolWaitEnv(t, poolWaitUltra, replyOK, []string{poolWaitA}, []string{poolWaitB}, s)
+				env.model = fallbackSource
+				for _, accountID := range []string{poolWaitA, poolWaitB} {
+					if err := env.pool.SetCatalog(accountID, aistudio.BenefitTierUltra, fallbackCatalog()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				env.service.replaceModelSnapshot(fallbackCatalog())
+				setUltraPrimaryModels(env.service, []string{fallbackSource, fallbackTarget}, poolWaitLimit)
+				env.service.setModelFallbacks(fallbackSource+"="+fallbackTarget, config.ModelFallbackScopeUltra)
+				// A 的源模型额度用完；B 要冷启动，额度试探的名额被别的请求占着
+				env.cool(t, 3*time.Hour, poolWaitA)
+				env.occupyProbe(t, 0)
+				leave := env.standInFollowUp(t, pressureOf(env), pressureOf(env), placed, "")
+				result := env.postTo(t, t.Context(), env.service, "gemini")
+				leave()
+				if !result.served() || env.upstream.count(fallbackTarget) != 1 {
+					t.Fatalf("续调占位=%v：status=%d 结束=%s 目标=%d 错误=%q，期望改用目标模型拿到内容", placed, result.status, result.endAt, env.upstream.count(fallbackTarget), result.entry.Error)
+				}
+				outcome[index] = fmt.Sprint(result.headerAt, result.endAt, env.upstream.times())
+			})
+		}
+		if outcome[0] != outcome[1] {
+			t.Fatalf("续调占着位时 %s，没有占位时 %s，应相同", outcome[1], outcome[0])
+		}
+	})
+}
+
+// freshKey 返回这个环境里新问题（protocol）排队选号的队列键与让路键：让一个新问题在账号忙碌时排进队列，读出它的键，再取消它
+func (env *poolWaitEnv) freshKey(t *testing.T, protocol string) (string, string) {
 	t.Helper()
 	release := holdLease(t, env.pool, poolWaitA)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -475,6 +563,12 @@ func (env *poolWaitEnv) freshKey(t *testing.T, protocol string) string {
 	dispatch := env.service.workers.dispatch
 	dispatch.mu.Lock()
 	keys := slices.Collect(maps.Keys(dispatch.queues))
+	var pressure string
+	for _, waiters := range dispatch.queues {
+		for _, waiter := range waiters {
+			pressure = waiter.pressure
+		}
+	}
 	dispatch.mu.Unlock()
 	cancel()
 	<-done
@@ -489,5 +583,5 @@ func (env *poolWaitEnv) freshKey(t *testing.T, protocol string) string {
 	if len(keys) != 1 {
 		t.Fatalf("排队的新问题应只有一个队列键：%q", keys)
 	}
-	return keys[0]
+	return keys[0], pressure
 }

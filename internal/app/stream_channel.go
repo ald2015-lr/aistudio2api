@@ -60,6 +60,12 @@ func (service *trackedService) acquireStreamPlaygroundLease(
 	failures := newWorkerStartupFailures()
 	playground := selection
 	playground.PlaygroundFirst = true
+	if leaseWaitBudgetFromContext(ctx).poolWait().yields(dispatchPressureKey(aistudio.ScopedSelection(ctx, selection))) {
+		// 新问题让路（见 acquireLease）：不等待的这一次不让，就会在排队之前先取走空闲的 Playground；直接按不限通道排队选号，在那里让
+		fallback := selection
+		fallback.PreferPlayground = true
+		return service.acquireLease(ctx, fallback, false, failures)
+	}
 	lease, err := service.acquireWarmLeaseNow(ctx, playground, failures)
 	if err == nil {
 		return lease, nil

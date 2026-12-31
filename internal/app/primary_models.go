@@ -99,8 +99,8 @@ const (
 	// 原因（见 quota_probe.go）：按容量原因计入排队上限（主用模型与其他模型相同）；超限的 CapacityBusyError 是唯一交给 MODEL_FALLBACKS 的
 	// 号池繁忙（见 model_fallback.go 的 modelQuotaEnd）
 	waitReasonQuotaProbe = "等待额度试探结果"
-	// waitReasonYield 为新问题让路时的等待原因：同一个号池同一个模型里有占着位等待的工具续调（或响应头已写出的请求）时，新问题不抢先取空出的槽位，
-	// 只在调度把唤醒交到它手上时才取（见 dispatch.go 的 pressured 与 poolWait.yields）；按容量原因计入排队上限
+	// waitReasonYield 为新问题让路时的等待原因：同条件里有占着位等待的工具续调（或响应头已写出的请求）、又有空闲的热 Worker 时，新问题先让它取走，
+	// 份额轮到自己或空了 poolWaitYieldMax 还没人取时才取（见 runtime.go 的 acquireLease 与 poolWait.yields）；按容量原因计入排队上限
 	waitReasonYield = "工具续调优先"
 )
 

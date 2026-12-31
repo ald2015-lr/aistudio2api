@@ -61,6 +61,9 @@ const (
 	// poolWaitCrossWait 为越过分界线等恢复时最多等多久：短冷却（裸限流第一档 30 秒、分钟限额、出口限速）都在它之内；更久的（第二档 5 分钟起）
 	// 多半就是额度用完，等到了照样失败
 	poolWaitCrossWait = 2 * time.Minute
+	// poolWaitYieldMax 为新问题让路时，同一个空闲账号最多放着多久不取（见 runtime.go 的 acquireLease）：受保护的请求能用它时调度当即唤醒它，
+	// 没有调度信号的空出它的每秒复查也会在 1 秒内取走；过了这么久还空着，多半是它用不上（例如这次选号里现场启动失败过），新问题照常取
+	poolWaitYieldMax = 2 * time.Second
 	// poolWaitPlaceWait 为工具续调占位时预计多久之内能轮到
 	poolWaitPlaceWait = 5 * time.Minute
 	// poolWaitSlotTime 为一个槽位平均多久接一个请求（一次较长的生成，另加余量）
@@ -286,8 +289,8 @@ func (pw *poolWait) group() string {
 	return pw.key
 }
 
-// yields 判断队列键为 key 的新问题此刻要让路（见 dispatch.go 的 pressured）：同一个号池同一个模型里有同键、占着位等待的受保护请求。受保护的请求与
-// 不进组的选号不让
+// yields 判断让路键为 key 的新问题此刻要让路（见 dispatch.go 的 pressured 与 runtime.go 的 acquireLease）：同一个号池同一个模型里有同条件、占着位
+// 等待的受保护请求。受保护的请求与不进组的选号不让
 func (pw *poolWait) yields(key string) bool {
 	return pw != nil && !pw.protected() && pw.service.workers.dispatch.pressured(pw.group(), key)
 }
