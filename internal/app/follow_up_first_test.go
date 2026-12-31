@@ -478,6 +478,11 @@ func (env *poolWaitEnv) freshKey(t *testing.T, protocol string) string {
 	dispatch.mu.Unlock()
 	cancel()
 	<-done
+	// 生成在处理函数返回之后还可能在收尾：等它看到取消、离开队列，再放开账号，否则它可能抢在取消之前用掉空出的账号、发往上游
+	synctest.Wait()
+	if waiters := dispatchWaiters(env.service); waiters != 0 {
+		t.Fatalf("试跑的新问题取消后仍有 %d 个等待者", waiters)
+	}
 	release()
 	// 号池变化的广播在后台转发：等它发完，之后加入的等待者不会再被这次释放唤醒
 	synctest.Wait()
