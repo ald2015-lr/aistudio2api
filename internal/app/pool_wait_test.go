@@ -140,6 +140,16 @@ func replyFirst(delay time.Duration, failure func() error) func(poolWaitCall) (t
 	}
 }
 
+// replyAccount 发到 accountID 的调用都在 delay 之后以 failure 结束，其余账号立即成功
+func replyAccount(accountID string, delay time.Duration, failure func() error) func(poolWaitCall) (time.Duration, error) {
+	return func(call poolWaitCall) (time.Duration, error) {
+		if call.account == accountID {
+			return delay, failure()
+		}
+		return 0, nil
+	}
+}
+
 func replyOK(poolWaitCall) (time.Duration, error) { return 0, nil }
 
 // poolWaitEnv 为一个用例的环境：每个账号并发 1

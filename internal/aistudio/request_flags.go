@@ -159,14 +159,33 @@ var textToolNamePattern = regexp.MustCompile(`^\[([A-Za-z_][A-Za-z0-9_-]{0,127})
 // textToolHeaderMax 为开头与结果正文在同一段文字里时，“[…] Result:”最晚在第几个字节结束；这几个客户端把开头单独放一段，那时不限长
 const textToolHeaderMax = 64 << 10
 
-// textToolResultName 返回一条用户内容开头工具结果的工具名（见 textToolNamePattern），不是这种开头时为空串：看第一段非空的正文，单独一段、以
-// “] Result:”结束的不限长，与结果连在一起的要在开头 textToolHeaderMax 字节之内有“] Result:”
+// textToolFeedbackLead 为用户反馈说明里“<feedback>”最晚出现的位置：Cline 的“The user provided the following feedback:\n<feedback>”、
+// “The user denied this operation and provided the following feedback:\n<feedback>”一类说明都很短
+const textToolFeedbackLead = 256
+
+// skipToolFeedback 去掉开头的用户反馈：Cline 批准时用户另写了话（以及新版里拒绝时）先送反馈说明“…<feedback>…</feedback>”，工具结果的开头
+// 排在它后面（单独一段，或者与它连在同一段里）。不是这种开头时原样返回
+func skipToolFeedback(text string) string {
+	open := strings.Index(text[:min(len(text), textToolFeedbackLead)], "<feedback>")
+	if open < 0 {
+		return text
+	}
+	end := strings.Index(text[open:], "</feedback>")
+	if end < 0 {
+		return text
+	}
+	return strings.TrimSpace(text[open+end+len("</feedback>"):])
+}
+
+// textToolResultName 返回一条用户内容开头工具结果的工具名（见 textToolNamePattern），不是这种开头时为空串：看第一段非空的正文（开头的用户反馈
+// 不算，见 skipToolFeedback），单独一段、以“] Result:”结束的不限长，与结果连在一起的要在开头 textToolHeaderMax 字节之内有“] Result:”
 func textToolResultName(content Content) string {
 	var first string
 	for _, part := range content.Parts {
 		if text := strings.TrimSpace(part.Text); text != "" && !part.Thought {
-			first = text
-			break
+			if first = skipToolFeedback(text); first != "" {
+				break
+			}
 		}
 	}
 	match := textToolNamePattern.FindStringSubmatch(first)
@@ -183,8 +202,10 @@ func textToolResultName(content Content) string {
 const textToolNoUseText = "[ERROR] You did not use a tool in your previous response!"
 
 // TextToolFollowUp 判断请求是用文字协议调工具的客户端送回的工具结果：模型把调用写成正文里的 XML 标签，客户端执行之后把结果作为普通用户消息送回，
-// 历史里没有函数调用与结果，ToolFollowUp 看不出来。只认两种写法，并要求最后一条模型消息里有对应的调用，普通对话不会误认：
-//   - Cline、Roo Code、Kilo Code：模型消息之后第一段用户文字以“[工具名 …] Result:”开头（见 textToolResultName），模型消息里有 <工具名> 标签；
+// 历史里没有函数调用与结果，ToolFollowUp 看不出来。只认两种写法，并要求最后一条模型消息里有对应的调用（防误认靠这个：模型回复里恰好有不带属性、
+// 名字相同的普通标签，如 <main>、<p>，用户又以“[main] … ] Result:”一类开头时仍会认作续调，只影响这一次排队的先后）：
+//   - Cline、Roo Code、Kilo Code：模型消息之后第一段用户文字（开头的用户反馈不算）以“[工具名 …] Result:”开头（见 textToolResultName），
+//     模型消息里有完整的开始标签 <工具名>；
 //     客户端自己的提问工具（ask_followup_question、plan_mode_respond、attempt_completion 的反馈）送回的是用户的回答，同样算，与原生函数调用时相同；
 //     或者是客户端在模型没有调用工具时送回的“[ERROR] You did not use a tool in your previous response!”（照样是这条工具链的下一步）
 //   - Cherry Studio 一类按提示词调工具的写法：模型消息里有 <tool_use>，之后的用户文字里有 <tool_use_result>

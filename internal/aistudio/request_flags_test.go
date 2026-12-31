@@ -108,11 +108,12 @@ func TestToolFollowUp(t *testing.T) {
 }
 
 // TestTextToolFollowUp 用文字协议调工具的客户端送回的结果：Cline、Roo Code、Kilo Code 的“[工具名 for '参数'] Result:”（要求最后一条模型消息里
-// 有这个工具的标签）与没有调用工具时的提醒，Cherry Studio 一类的 <tool_use> 与 <tool_use_result>。普通对话里出现相似的文字不算
+// 有这个工具完整的开始标签；用户另写的反馈排在开头之前时跳过反馈）与没有调用工具时的提醒，Cherry Studio 一类的 <tool_use> 与 <tool_use_result>。普通对话里出现相似的文字不算
 func TestTextToolFollowUp(t *testing.T) {
 	text := func(role Role, value string) Content { return Content{Role: role, Parts: []Part{{Text: value}}} }
 	ask := text(RoleUser, "<task>修一下 main.go</task>")
 	readCall := text(RoleAssistant, "先看文件。\n<read_file>\n<path>main.go</path>\n</read_file>")
+	runCall := text(RoleAssistant, "<execute_command>\n<command>go test ./...</command>\n<requires_approval>false</requires_approval>\n</execute_command>")
 	readResult := Content{Role: RoleUser, Parts: []Part{{Text: "[read_file for 'main.go'] Result:"}, {Text: "package main"},
 		{Text: "<environment_details>\n# Current Time\n</environment_details>"}}}
 	for _, test := range []struct {
@@ -150,6 +151,19 @@ func TestTextToolFollowUp(t *testing.T) {
 			text(RoleUser, "[read_file for '"+strings.Repeat("a", 4096)+"'] Result:\nok")}, want: true},
 		{name: "开头与结果在同一段、“] Result:”不在开头 64 KB 之内", contents: []Content{ask, readCall,
 			text(RoleUser, "[read_file for '"+strings.Repeat("a", textToolHeaderMax)+"'] Result:\nok")}},
+		{name: "Cline 批准时另写了话：反馈单独一段排在结果开头之前", contents: []Content{ask, runCall, {Role: RoleUser, Parts: []Part{
+			{Text: "The user provided the following feedback:\n<feedback>\n先只跑这个包\n</feedback>"}, {InlineData: &Blob{MIME: "image/png", Data: []byte("png")}},
+			{Text: "[execute_command for 'go test ./...'] Result:"}, {Text: "Command executed."}}}}, want: true},
+		{name: "Cline 拒绝时另写了话（新版先送反馈）", contents: []Content{ask, runCall, {Role: RoleUser, Parts: []Part{
+			{Text: "The user denied this operation and provided the following feedback:\n<feedback>\n不要跑全部\n</feedback>"},
+			{Text: "[execute_command for 'go test ./...'] Result:"}, {Text: "The user denied this operation."}}}}, want: true},
+		{name: "反馈与结果开头连在同一段", contents: []Content{ask, runCall,
+			text(RoleUser, "The user provided the following feedback:\n<feedback>\nok\n</feedback>\n\n[execute_command for 'go test ./...'] Result:\nCommand executed.")}, want: true},
+		{name: "只有反馈、没有结果开头", contents: []Content{ask, runCall, text(RoleUser, "<feedback>\n先别改\n</feedback>\n谢谢")}},
+		{name: "“<feedback>”不在开头附近", contents: []Content{ask, runCall,
+			text(RoleUser, strings.Repeat("说明", 100)+"<feedback>x</feedback>\n[execute_command for 'go test ./...'] Result:\nok")}},
+		{name: "反馈之后的结果开头，模型消息里没有这个工具的标签", contents: []Content{ask, readCall,
+			text(RoleUser, "The user provided the following feedback:\n<feedback>\nok\n</feedback>\n[execute_command for 'go test ./...'] Result:\nok")}},
 		{name: "测试报告里的 <testcase 不是调用", contents: []Content{ask, text(RoleAssistant, "<testsuite>\n<testcase name=\"a\"/>\n</testsuite>"),
 			text(RoleUser, "[test 2/3] Result: FAILED")}},
 		{name: "表单里的 <input 不是调用", contents: []Content{ask, text(RoleAssistant, "<form><input type=\"text\"></form>"),

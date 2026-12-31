@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/camoufoxnative"
 	"github.com/Mag1cFall/AIStudio2API/internal/config"
 )
 
@@ -424,7 +425,7 @@ func (env *poolWaitEnv) standInFollowUp(t *testing.T, key, pressure string, plac
 	t.Helper()
 	dispatch := env.service.workers.dispatch
 	followUp := dispatch.joinClass(key, env.placeKey(t), 1, true, false)
-	dispatch.place(followUp, placed, pressure)
+	dispatch.place(followUp, placed, pressure, false)
 	// 加入时它是自己队列的队首、已被唤醒过一次：取走，只看之后的唤醒
 	<-followUp.wake
 	followUp.takeDispatched()
@@ -645,6 +646,74 @@ func TestFreshYieldsPerAccount(t *testing.T) {
 			}
 			env.expectSettled(t)
 		})
+	})
+}
+
+// TestFreshYieldsPastFailedStart 续调这次选号里现场启动 X 失败、不再用它，之后 X 由别的启动拉起、空着：续调照样算压力（多半是中途出过错的），
+// 第一个新问题让路到 X 空着满 2 秒，之后 X 每空出一次唤醒都接着交给同键的新问题，不再一次次重新等满 2 秒（原先唤醒停在续调身上、
+// 新问题在 58 秒空出的 X 上等到 1 分 0.6 秒）
+func TestFreshYieldsPastFailedStart(t *testing.T) {
+	const s = time.Second
+	synctest.Test(t, func(t *testing.T) {
+		const poolWaitX = "wait-x@example.com"
+		env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA}, []string{poolWaitX}, s)
+		var mu sync.Mutex
+		launches := 0
+		env.service.workers.launch = func(ctx context.Context, accountID string, _ camoufoxnative.Options) (*aistudio.NativeWorker, error) {
+			select {
+			case <-time.After(s):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			mu.Lock()
+			first := accountID == poolWaitX && launches == 0
+			if accountID == poolWaitX {
+				launches++
+			}
+			mu.Unlock()
+			if first {
+				return nil, fmt.Errorf("模拟浏览器启动失败")
+			}
+			worker, _ := aistudio.NewStubWorker(accountID, 0)
+			return worker, nil
+		}
+		env.upstream.length = s
+		// 续调只能用 A（先冷却 2 秒，现场启动 X 在 1 秒时失败，之后 A 一直忙），越过分界线占着位等
+		env.cool(t, 2*s, poolWaitA)
+		env.busy(t, poolWaitA)
+		ctx, cancel := context.WithCancel(t.Context())
+		var group sync.WaitGroup
+		group.Go(func() { env.postTo(t, ctx, env.service, "chat+tool") })
+		time.Sleep(50 * s)
+		env.service.workers.expandInBackground(poolWaitX, env.model)
+		results := make([]poolWaitResult, 3)
+		for index, at := range []time.Duration{55 * s, 55*s + 600*time.Millisecond, 55*s + 700*time.Millisecond} {
+			group.Go(func() {
+				time.Sleep(at - 50*s)
+				results[index] = env.postTo(t, t.Context(), env.service, "gemini")
+			})
+		}
+		time.Sleep(25 * s)
+		cancel()
+		group.Wait()
+		var sends []time.Duration
+		env.upstream.mu.Lock()
+		for _, call := range env.upstream.calls {
+			if call.account == poolWaitX {
+				sends = append(sends, call.at)
+			}
+		}
+		env.upstream.mu.Unlock()
+		for index, result := range results {
+			if !result.served() {
+				t.Fatalf("新问题 %d status=%d 错误=%q，期望用 X 完成", index+1, result.status, result.entry.Error)
+			}
+		}
+		// 第一个新问题让路到 X 空着满 2 秒（或续调把唤醒交给它时立即取），之后每个在 X 空出时就取
+		if len(sends) != 3 || sends[0] > 57*s || sends[1]-sends[0] != s || sends[2]-sends[1] != s {
+			t.Fatalf("X 上的发送 %v，期望 3 次、一个接一个（间隔 1 秒，等于上游用时）", sends)
+		}
+		env.expectSettled(t)
 	})
 }
 

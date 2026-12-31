@@ -4464,9 +4464,9 @@ func (service *trackedService) acquireLease(
 		} else {
 			dispatch.refresh(waiter, pw.protected())
 		}
-		// 持有占位的受保护请求在等时，组里同条件的新问题让路（见 dispatch.go 的 pressured）；这次选号里有账号现场启动失败、不再用它的不算：
-		// 它看不见的账号新问题看得见
-		dispatch.place(waiter, pw.holding(), pressureKey)
+		// 持有占位的受保护请求在等时，组里同条件的新问题让路（见 dispatch.go 的 pressured）；这次选号里有账号现场启动失败、不再用它的同样算
+		// （多半是中途出过错的续调），之后按带排除账号处理：它用不上的账号空出时的唤醒接着交给同键的新问题（见 dispatch.go 的 place）
+		dispatch.place(waiter, pw.holding(), pressureKey, len(failedWorkers) > 0)
 		switch {
 		case joined:
 		case dispatch.mixed(waiter):

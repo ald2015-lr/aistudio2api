@@ -46,7 +46,7 @@ import (
 // 响应头照样扣住；再来一轮、轮数与扣住还看源模型的那一份。新问题的目标模型运行按目标自己的排队上限。
 // 不套用优先、占位与再来一轮的（只扣住响应头，或与原先完全相同）：指定账号的请求、long- 的续写运行、带着续写状态的运行、没有排队上限
 // （OTHER_QUEUE_WAIT=0）与不排队（主用模型的排队上限为 0）的请求。配置的排队上限本身大于 45 秒的
-// 新问题到配置的上限结束，不占位。非流式请求没有先写出的响应头：新问题与原先相同，工具续调同样排到分界线、有占位就接着排，始终以 HTTP 状态结束
+// 新问题到配置的上限结束，不占位；响应头写出之后改用的目标模型按目标自己的上限算（target.attach），目标的上限不大于 45 秒时在那里照样占位。非流式请求没有先写出的响应头：新问题与原先相同，工具续调同样排到分界线、有占位就接着排，始终以 HTTP 状态结束
 
 const (
 	// poolWaitHeaderMax 为 API 层扣住流式响应头的总上限（api 包的 streamStartHoldMax），poolWaitLineMargin 为最后一次复查与写出错误要的时间：
@@ -364,15 +364,34 @@ func (pw *poolWait) crossable() bool {
 // futile 判断以额度或冷却原因结束的这一轮说明号池对这个模型多半已经用完、越过分界线等下去多半白等（之后的失败在流内、照样计费），这时照原规则以
 // HTTP 429 结束：号池级裸限流成立（10 分钟内至少 5 个账号裸限流、没有成功，冷却一直停在 30 秒，看起来恢复得快，见 rateLimitGuard.systemicNow），
 // 这一轮的额度失败全是每日类、达到换号上限，这一轮最近一次限流类失败时出口判定为限流（PrimaryQuotaError.EgressLimited，不论以限流换号用完、
-// 其余候选全部冷却还是没有其他可换的账号结束：号池级裸限流在这时看不见，判定成立时裸 429 不进 rateLimits），或额度试探暂停中（冷启动出来的账号
+// 其余候选全部冷却还是没有其他可换的账号结束：号池级裸限流在这时看不见，判定成立时裸 429 不进 rateLimits）、而且现在全部出口都判定为限流
+// （egressAllLimited；多出口时还有未受限的出口，要等的账号可能在那里，那里的裸 429 照样进统计），或额度试探暂停中（冷启动出来的账号
 // 接连用完了每日额度）
 func (pw *poolWait) futile(err error) bool {
 	var quota *aistudio.PrimaryQuotaError
-	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause || quota.EgressLimited ||
+	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause || quota.EgressLimited && pw.service.egressAllLimited() ||
 		quota.Reason == primaryQuotaReasonLimit && quota.RateHits == 0 && quota.QuotaHits > 0) {
 		return true
 	}
 	return pw.service.rateLimits.systemicNow(pw.pool, pw.model, time.Now())
+}
+
+// egressAllLimited 判断现在判定成立的出口覆盖了账户池列出的全部出口（有账户、限速、预占或窗口内有发送，见 EgressSnapshotFor）：单出口时就是
+// 那一个判定成立；判定已解除时为假。不分号池：别的号池独占的未受限出口同样算“还有未受限的出口”，这时照常越过（每个请求只有一次、最多 2 分钟）
+func (service *trackedService) egressAllLimited() bool {
+	limited := service.egress.limitedKeys()
+	if len(limited) == 0 {
+		return false
+	}
+	if service.pool == nil {
+		return true
+	}
+	keys := make([]string, 0, len(limited))
+	for key := range limited {
+		keys = append(keys, key)
+	}
+	statuses, total := service.pool.EgressSnapshotFor(keys)
+	return len(statuses) >= total
 }
 
 // beforeRerunEnd 判断响应头还没写出时，at 开始的一轮离分界线还有 10 秒以上

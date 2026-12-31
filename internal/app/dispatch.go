@@ -65,7 +65,7 @@ func (group *dispatchGroup) mixed() bool {
 }
 
 // next 返回 after 之后该唤醒的等待者（nil 表示从头），没有时返回 nil：服务顺序，连续给了 dispatchFollowUpRun 个受保护的之后最早的新问题排在最前；
-// 每个键只问一个，除非排在前面的同键等待者都带排除账号；跳过正在现场冷启动的。只在两类都在等时有意义
+// 每个键只问一个，除非排在前面的同键等待者都带排除账号（含这次选号里有账号现场启动失败的，见 place）；跳过正在现场冷启动的。只在两类都在等时有意义
 func (group *dispatchGroup) next(after *dispatchWaiter) *dispatchWaiter {
 	lead := 0
 	if group.run >= dispatchFollowUpRun {
@@ -119,8 +119,9 @@ func servedBefore(left *dispatchWaiter, right *dispatchWaiter) bool {
 // dispatched 为调度系统（账户池或 Worker 状态变化的 wakeHeads、排队变化的 joinAt 与 leave、转交的 passOn）唤醒过它、还没被取走
 // （见 notify、takeDispatched）；额度试探（quota_probe.go）唤醒登记的等待者（空出名额的接力、状态变化）只经 signal，不置位。
 // 额度试探的状态变化另经 wakeHeads 广播（notifySchedulingIfAny），那一次与账户池的变化一样置位。
-// group 为所在的组（不进组时为 nil，创建后不变），first 为受保护的请求，excluded 为带排除账号的选号，aside 为正在现场冷启动、不听唤醒（见 stepAside），
-// placed 为持有占位、pressure 为比较让路的键（见 place）；first、aside、placed 与 pressure 持有队列的锁时读写
+// group 为所在的组（不进组时为 nil，创建后不变），first 为受保护的请求，excluded 为带排除账号、或这次选号里有账号现场启动失败的选号（后者见 place），
+// aside 为正在现场冷启动、不听唤醒（见 stepAside），placed 为持有占位、pressure 为比较让路的键（见 place）；first、excluded、aside、placed 与 pressure
+// 持有队列的锁时读写
 type dispatchWaiter struct {
 	key        string
 	order      uint64
@@ -375,14 +376,16 @@ func (queue *dispatchQueue) refresh(waiter *dispatchWaiter, first bool) {
 }
 
 // place 记下 waiter 是否持有占位、比较让路的键（每次等待之前调用，见 runtime.go 的 wait）：受保护的请求持有占位时同条件的新问题让路（见
-// pressured）。不进组的不做任何事
-func (queue *dispatchQueue) place(waiter *dispatchWaiter, placed bool, pressure string) {
+// pressured）。failed 为这次选号里有账号现场启动失败、不再用它：之后按带排除账号处理（只置上、不清除），同键的新问题能用它用不上的账号，
+// 一次唤醒落到它身上时接着交给同键的下一个（见 next），否则账号每空出一次让路的新问题都要再等 poolWaitYieldMax。不进组的不做任何事
+func (queue *dispatchQueue) place(waiter *dispatchWaiter, placed bool, pressure string, failed bool) {
 	if waiter == nil || waiter.group == nil {
 		return
 	}
 	queue.mu.Lock()
 	defer queue.mu.Unlock()
 	waiter.placed, waiter.pressure = placed, pressure
+	waiter.excluded = waiter.excluded || failed
 }
 
 // dispatchPressureKey 为比较让路的键：dispatchKey 去掉流式优先 Playground 的两个标志。流式优先 Playground 的选号先以 PlaygroundFirst 不等待地选一次，

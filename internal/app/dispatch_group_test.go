@@ -523,20 +523,20 @@ func TestDispatchGroupPressured(t *testing.T) {
 		t.Fatal("还没有持有占位的受保护请求，不应算在压力下")
 	}
 	for _, waiter := range []*dispatchWaiter{fresh, otherKey, outside} {
-		queue.place(waiter, true, waiter.key)
+		queue.place(waiter, true, waiter.key, false)
 	}
 	if queue.pressured(group, "key") {
 		t.Fatal("新问题持有占位与别的键不算")
 	}
-	queue.place(excluded, true, excluded.key)
+	queue.place(excluded, true, excluded.key, false)
 	if !queue.pressured(group, "key") {
 		t.Fatal("带排除账号的受保护请求持有占位时同样算")
 	}
-	queue.place(excluded, false, excluded.key)
+	queue.place(excluded, false, excluded.key, false)
 	if !queue.pressured(group, "other") {
 		t.Fatal("别的键自己的受保护请求持有占位时，那个键应在压力下")
 	}
-	queue.place(followUp, true, followUp.key)
+	queue.place(followUp, true, followUp.key, false)
 	if !queue.pressured(group, "key") || queue.pressured("other-group", "key") {
 		t.Fatal("同键的受保护请求持有占位时应在压力下，别的组不受影响")
 	}
@@ -545,11 +545,11 @@ func TestDispatchGroupPressured(t *testing.T) {
 		t.Fatal("正在现场冷启动的不算")
 	}
 	queue.refresh(followUp, true)
-	queue.place(followUp, false, followUp.key)
+	queue.place(followUp, false, followUp.key, false)
 	if queue.pressured(group, "key") {
 		t.Fatal("归还占位之后应解除")
 	}
-	queue.place(followUp, true, followUp.key)
+	queue.place(followUp, true, followUp.key, false)
 	queue.leave(followUp)
 	if queue.pressured(group, "key") {
 		t.Fatal("离开之后应解除")
