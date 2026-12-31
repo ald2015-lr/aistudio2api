@@ -23,6 +23,8 @@ call npm run build
 if errorlevel 1 goto frontend_failed
 popd
 
+rem Build with the Go version on the go.mod toolchain line unless GOTOOLCHAIN is set explicitly
+for /f %%g in ('go env GOTOOLCHAIN') do if "%%g"=="auto" for /f "tokens=2" %%v in ('findstr /b /c:"toolchain " go.mod') do set "GOTOOLCHAIN=%%v"
 go build -o "%APP%" ./cmd/aistudio2api
 if errorlevel 1 goto failed
 

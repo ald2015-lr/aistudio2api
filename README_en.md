@@ -71,7 +71,7 @@
 
 - **Windows Release Runtime**: Windows 10 or later, `aistudio2api.exe`, and `start.bat`
 - **Linux Release Runtime**: Extract `linux-amd64.tar.gz` and run `./aistudio2api`; Camoufox needs the Firefox system libraries, on Debian/Ubuntu run `sudo apt install libgtk-3-0 libasound2 libnss3 libdbus-glib-1-2 libxtst6 libxrandr2 libgbm1 libxkbcommon0 libpango-1.0-0 libcairo2 libxcomposite1 libxdamage1 libxfixes3 fonts-liberation`
-- **Source Build**: Go 1.25.0+ (builds use at least Go 1.26.11 from the go.mod toolchain line; the go command downloads it automatically when the local Go is older and uses the local Go when it is newer), Node.js 22.13+ or 24+, and its bundled npm
+- **Source Build**: Go 1.25.0+ (`start.sh` and `start.bat` always build with Go 1.26.11 from the go.mod toolchain line and download it automatically when the local Go is a different version), Node.js 22.13+ or 24+, and its bundled npm
 - **Operating System**: Windows, macOS, Linux
 - **Memory**: 2GB+ available memory for one account; each resident prewarmed account adds about 0.6GB
 - **Network**: Stable internet connection to Google AI Studio
@@ -104,7 +104,7 @@ The first launch downloads Camoufox for the current platform to `runtime/camoufo
 
 #### 1. Install Dependencies
 
-- Go 1.25.0 or later. The go.mod toolchain line makes Go 1.26.11 the minimum for builds: with an older local Go, the first go command downloads it through GOPROXY and caches it; a newer local Go is used as is (set `GOTOOLCHAIN=go1.26.11` to build with exactly 1.26.11); with `GOTOOLCHAIN=local` the local Go is always used
+- Go 1.25.0 or later. Build with Go 1.26.11 from the go.mod toolchain line: with an older local Go, the first go command downloads it through GOPROXY and caches it; with a newer one (such as 1.27), `start.sh` and `start.bat` switch to 1.26.11, and plain `go build` or `go run` needs `GOTOOLCHAIN=go1.26.11` set first. A program built with Go 1.27 does not continue a reply after the upstream stream breaks, and may return 500 for a reply that was already complete; with `GOTOOLCHAIN=local` the local Go is always used
 - Node.js 22.13+ or 24+, with its bundled npm
 
 #### 2. Clone the Project
@@ -131,7 +131,7 @@ The first Linux or macOS launch also prepares the matching Camoufox build automa
 
 ### Method 3: Linux Server in the Background (start.sh)
 
-`start.sh` runs the service as a background process and builds it from source when the executable is missing (Go 1.25+, downloading Go 1.26.11 from the go.mod toolchain line when the local Go is older; Node.js 22.13+ or 24+); add `USE_CN_MIRROR=1` when the build network is slow (both the Go toolchain and modules then come from goproxy.cn):
+`start.sh` runs the service as a background process and builds it from source when the executable is missing (Go 1.25+, downloading Go 1.26.11 from the go.mod toolchain line when the local Go is a different version; Node.js 22.13+ or 24+); add `USE_CN_MIRROR=1` when the build network is slow (both the Go toolchain and modules then come from goproxy.cn):
 
 ```bash
 chmod +x start.sh

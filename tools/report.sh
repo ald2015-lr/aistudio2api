@@ -60,7 +60,7 @@ fi
 {
   ls -l --time-style=full-iso "$APP_DIR/aistudio2api" 2>/dev/null
   sha256sum "$APP_DIR/aistudio2api" 2>/dev/null
-  # 可执行文件实际用哪个 Go 版本编译（不一定是 go.mod 的 toolchain 行：本机 Go 更高时用本机版本，GOTOOLCHAIN=local 时可能更低），
+  # 可执行文件实际用哪个 Go 版本编译（不一定是 go.mod 的 toolchain 行：另外设了 GOTOOLCHAIN，或直接用 go build 编译时可能不同），
   # 以及本机安装的 Go 版本；GOTOOLCHAIN=local：只用本机的 go 命令读取，不按程序目录 go.mod 的 toolchain 行下载工具链
   GOTOOLCHAIN=local go version "$APP_DIR/aistudio2api" 2>/dev/null
   GOTOOLCHAIN=local go version 2>/dev/null

@@ -360,7 +360,7 @@ build() {
         have "$tool" || missing+=("$tool")
     done
     if ((${#missing[@]})); then
-        fail "源码构建需要 Go 1.25+（本机较低时自动下载 go.mod 指定的编译版本）、Node.js 22.13+ 或 24+、npm；缺少：${missing[*]}"
+        fail "源码构建需要 Go 1.25+（本机不是 go.mod 指定的编译版本时自动下载）、Node.js 22.13+ 或 24+、npm；缺少：${missing[*]}"
         return 1
     fi
     if [[ ! -f web/package-lock.json ]]; then
@@ -379,13 +379,17 @@ build() {
         info "使用国内镜像：GOPROXY=$GOPROXY，npm registry=registry.npmmirror.com"
     fi
 
-    # go.mod 的 go 行是能编译的最低版本，toolchain 行是 go 命令至少要用的编译版本：本机 Go 低于 toolchain 行、GOTOOLCHAIN
-    # 为默认的 auto 时，go 命令第一次运行就经 GOPROXY 下载该版本（存进 Go 模块缓存，以后复用），所以放在镜像设置之后、前端构建
-    # 之前；本机 Go 更高时直接用本机版本，不换成 toolchain 行的版本
+    # 固定用 go.mod toolchain 行的版本编译，与 CI 的测试、发布包相同。go 命令只把 toolchain 行当最低版本，本机 Go 更高时不会换，
+    # 而 Go 1.27 换了 encoding/json 的实现，上游断流后的续写与完成判断会失效（见 docs/development.md 第 6 节）。
+    # GOTOOLCHAIN 不是默认的 auto（环境变量、go env -w 或 Go 安装目录的 go.env 另外指定）时照指定的用，下面写警告。
+    # 本机不是这个版本时 go 命令第一次运行就经 GOPROXY 下载（存进 Go 模块缓存，以后复用），所以放在镜像设置之后、前端构建之前
     local go_line go_used go_want
     go_want="$(sed -n 's/^toolchain //p' go.mod)"
+    if [[ -n "$go_want" && "$(go env GOTOOLCHAIN 2>/dev/null)" == auto ]]; then
+        local -x GOTOOLCHAIN="$go_want"
+    fi
     if ! go_line="$(go version)"; then
-        fail "准备 Go 工具链失败${go_want:+（go.mod 指定 $go_want，本机 Go 较低时要下载）}；网络不通可尝试 USE_CN_MIRROR=1，或 GOTOOLCHAIN=local ./start.sh build 用本机 Go（不低于 1.25）编译"
+        fail "准备 Go 工具链失败${go_want:+（go.mod 指定 $go_want，本机不是这个版本时要下载）}；网络不通可尝试 USE_CN_MIRROR=1，或 GOTOOLCHAIN=local ./start.sh build 用本机 Go（1.25 或 1.26）编译"
         return 1
     fi
     info "$go_line"
@@ -394,7 +398,7 @@ build() {
         if [[ "$(printf '%s\n' "$go_used" "$go_want" | sort -V | head -n 1)" == "$go_used" ]]; then
             warn "本次用 $go_used 编译，低于 go.mod 指定的 $go_want：GOTOOLCHAIN=local（环境变量、go env -w 或 Go 安装目录的 go.env）时不会自动下载，去掉这项设置或安装 $go_want 后重新构建"
         else
-            info "本次用 $go_used 编译，高于 go.mod 指定的 $go_want（toolchain 行只是最低版本）；要固定用 $go_want 可设 GOTOOLCHAIN=$go_want ./start.sh build"
+            warn "本次用 $go_used 编译，高于 go.mod 指定的 $go_want：Go 1.27 起上游断流后的续写与完成判断会失效，去掉 GOTOOLCHAIN 的设置（环境变量、go env -w 或 Go 安装目录的 go.env）后重新构建"
         fi
     fi
 

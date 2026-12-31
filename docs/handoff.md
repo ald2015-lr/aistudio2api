@@ -129,18 +129,19 @@
 
 ```bash
 cd <仓库目录>
+export GOTOOLCHAIN=go1.26.11            # go.mod toolchain 行的版本；本机更高（如 1.27）时不设会有几十个测试失败
 export GOCACHE=<一个固定的缓存目录>
 export XDG_CACHE_HOME=$(mktemp -d)     # 每个 go test 进程一个，用完删除
 (cd web && npm ci && npm run build)     # go vet/build 需要 internal/webui/dist（已被 .gitignore 忽略）
 ```
 
-- go.mod 要求 go 1.25.0，`ba4137d` 用了 Go 1.25 才正式提供的 `testing/synctest`；批 4 起 go.mod 另有 `toolchain go1.26.11`。本机默认 go 低于 1.26.11（如 1.24、1.25.0）时会自动下载 go1.26.11 工具链，门禁就用它跑；toolchain 行只是最低版本，本机更高（如 1.27）时直接用本机版本，要按 1.26.11 跑就设 `GOTOOLCHAIN=go1.26.11`；不要设 `GOTOOLCHAIN=local`。最低版本另用 `GOTOOLCHAIN=go1.25.0` 检查（见 3.2，与 CI 的 Check Minimum Go Version 相同）。
+- go.mod 要求 go 1.25.0，`ba4137d` 用了 Go 1.25 才正式提供的 `testing/synctest`；批 4 起 go.mod 另有 `toolchain go1.26.11`。本机默认 go 低于 1.26.11（如 1.24、1.25.0）时会自动下载 go1.26.11 工具链；go 命令只把 toolchain 行当最低版本，本机更高（如 1.27）时直接用本机版本，所以上面显式设 `GOTOOLCHAIN=go1.26.11`（`./start.sh build`、`start.bat` 与 CI 的发布包已固定用它）；不要设 `GOTOOLCHAIN=local`。不能用 Go 1.27 的原因见 docs/development.md 第 6 节。最低版本另用 `GOTOOLCHAIN=go1.25.0` 检查（见 3.2，与 CI 的 Check Minimum Go Version 相同）。
 - 机器只有 4 核时，不要同时跑两个全量 `go test`。
 
 ### 3.2 全部门禁（每个提交都要跑，与 CI 一致）
 
 ```bash
-gofmt -l $(git ls-files '*.go')                      # 输出应为空
+"$(go env GOROOT)/bin/gofmt" -l $(git ls-files '*.go')   # 输出应为空；PATH 里的 gofmt 不随 GOTOOLCHAIN 切换
 go vet ./...
 go build -mod=readonly -o /tmp/aistudio2api ./cmd/aistudio2api
 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/aistudio2api
