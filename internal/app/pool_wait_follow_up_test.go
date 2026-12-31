@@ -557,6 +557,27 @@ func TestPoolWaitFollowUpPlaces(t *testing.T) {
 				freeAt(2*m, slices.Concat(ids, ids, ids, ids)...)(t, env)
 			}, want: []poolWaitWant{servedAt(2*m, 2*m)}, logged: []string{"依据=工具续调 | 原因=账号全部忙碌 | " + test.places}})
 	}
+	one := switchTestIDs(1)
+	rows = append(rows,
+		// 一步工具调用多半远短于 5 分钟：最近 2 分钟实际放行了 24 个，照这个速度到最晚一轮（195 秒）还能放行 39 个，比按槽位数算的 3 个多
+		poolWaitRow{name: "按实测放行速度给占位", kinds: poolWaitKinds[:1], reply: replyOK, warm: one, setup: func(t *testing.T, env *poolWaitEnv) {
+			env.service.timeout.Store(int64(5 * m))
+			env.pool.SetPerAccountConcurrency(4)
+			for range 24 {
+				env.service.waitPlaces.serve(env.placeKey(t), time.Now())
+			}
+			freeAt(2*m, slices.Concat(one, one, one, one)...)(t, env)
+		}, want: []poolWaitWant{servedAt(2*m, 2*m)}, logged: []string{"依据=工具续调 | 原因=账号全部忙碌 | 占位=1/39 | 最晚=4m0s"}},
+		// 持有过占位的请求取得账号后失败、又要排队：别的请求已把占位占满，它重新取时不看上限，不被后来的挤掉
+		poolWaitRow{name: "占过位的请求失败回来照样排", reply: failUntil(1, time.Second, serverFailure), warm: []string{poolWaitA, poolWaitB},
+			setup: func(t *testing.T, env *poolWaitEnv) {
+				freeAt(m, poolWaitA)(t, env)
+				freeAt(3*m, poolWaitB)(t, env)
+				timer := time.AfterFunc(55*time.Second, func() { env.occupyPlaces(t, poolWaitPlacesMax) })
+				t.Cleanup(func() { timer.Stop() })
+			}, want: []poolWaitWant{servedAt(3*m, m, 3*m)},
+			logged: []string{"依据=工具续调 | 原因=账号全部忙碌 | 占位=1/", "依据=已回 200 | 原因=账号全部忙碌 | 占位=101/"}},
+	)
 	runPoolWaitRows(t, followUpRows(rows))
 }
 
@@ -738,6 +759,30 @@ func TestPoolWaitLine(t *testing.T) {
 			if got := pw.line.Sub(now); got != test.want {
 				t.Errorf("%s：分界线 = %s，期望 %s", test.name, got, test.want)
 			}
+		}
+	})
+}
+
+// TestPoolWaitServedRecorded 请求拿到首个事件、开始转发时记一次放行（占位数按实测放行速度算，见 poolWaitRateLimit）；没有拿到内容就结束的不记
+func TestPoolWaitServedRecorded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := newPoolWaitEnv(t, poolWaitOther, replyOK, []string{poolWaitA}, nil, 0)
+		key := env.placeKey(t)
+		for index := range 3 {
+			if result := env.post(t, t.Context(), "gemini+tool"); !result.served() {
+				t.Fatalf("第 %d 次请求没有拿到内容：%+v", index+1, result)
+			}
+		}
+		if got := env.service.waitPlaces.recent(key, time.Now()); got != 3 {
+			t.Fatalf("放行记录 = %d，期望 3", got)
+		}
+		env.busy(t, poolWaitA)
+		env.service.otherQueueWait.Store(int64(time.Second))
+		if result := env.post(t, t.Context(), "gemini"); result.served() || result.status != http.StatusTooManyRequests {
+			t.Fatalf("账号忙碌的新问题应以 429 结束：status=%d", result.status)
+		}
+		if got := env.service.waitPlaces.recent(key, time.Now()); got != 3 {
+			t.Fatalf("没有拿到内容的请求不应记放行：%d", got)
 		}
 	})
 }

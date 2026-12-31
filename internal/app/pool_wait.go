@@ -35,7 +35,8 @@ import (
 //     5 秒以上的不占位，排到分界线为止，仍以 HTTP 状态结束；否则要一个占位。
 //
 // 占位限制过了截止时间还在等的请求数：按（号池，模型）计数，取得租约或请求结束时归还。数量为槽位数 × 时间 ÷ 一个槽位平均多久接一个请求
-// （poolWaitSlotTime），这段时间内每日额度重置的另加那时恢复的槽位数，限制在 2 到 100。响应头已写出的请求钱已经花了，按到最晚一轮为止能轮到多少个
+// （poolWaitSlotTime），与最近 2 分钟实际放行的速度 × 时间（poolWaitRateLimit）取较多的，这段时间内每日额度重置的另加那时恢复的槽位数，限制在 2 到 100。
+// 持有过占位的请求取得租约、这次尝试失败又要排队时，重新取不看上限（placedOnce）：等得最久、钱多半已经花了的请求不被后来的挤掉。响应头已写出的请求钱已经花了，按到最晚一轮为止能轮到多少个
 // 给；工具续调按 5 分钟内（poolWaitPlaceWait）能轮到多少个给：等得更久，用户多半会按停止，而那时停止照样扣费。等重置的新问题只在用掉的占位不到恢复的
 // 槽位的三分之二时才给，其余留给工具续调。
 //
@@ -67,6 +68,9 @@ const (
 	// poolWaitPlacesMin、poolWaitPlacesMax 为占位数的下限与上限
 	poolWaitPlacesMin = 2
 	poolWaitPlacesMax = 100
+	// poolWaitRateWindow 为按实测放行速度算占位数时看多久之内的放行（见 poolWaitRateLimit），poolWaitRateKeep 为每个（号池，模型）最多记多少次
+	poolWaitRateWindow = 2 * time.Minute
+	poolWaitRateKeep   = 512
 	// poolWaitRounds 为发往过上游的一轮结束后最多再来的轮数，相邻两轮的间隔从 poolWaitRoundDelay 起每次加倍（5、10、20 秒）
 	poolWaitRounds     = 3
 	poolWaitRoundDelay = 5 * time.Second
@@ -78,17 +82,20 @@ const (
 	poolWaitResetJitter = 2 * time.Second
 )
 
-// poolWaitPlaces 为各（号池，模型）正在使用的占位数（挂在 trackedService 上，零值可用）；减到 0 时删掉键
+// poolWaitPlaces 为各（号池，模型）正在使用的占位数（挂在 trackedService 上，零值可用）；减到 0 时删掉键。served 为最近放行（首个事件已到、开始转发）
+// 的时刻，按到达先后，只留 poolWaitRateWindow 之内的、最多 poolWaitRateKeep 个
 type poolWaitPlaces struct {
-	mu   sync.Mutex
-	used map[string]int
+	mu     sync.Mutex
+	used   map[string]int
+	served map[string][]time.Time
 }
 
-// take 在用掉的占位少于 limit 时取一个；used 为取到之后（没取到时为当前）用掉的占位数
-func (places *poolWaitPlaces) take(key string, limit int) (used int, ok bool) {
+// take 在用掉的占位少于 limit 时取一个（keep 为真时不看上限：已经持有过占位的请求失败回来重新排队，见 poolWait.placedOnce）；used 为取到之后
+// （没取到时为当前）用掉的占位数
+func (places *poolWaitPlaces) take(key string, limit int, keep bool) (used int, ok bool) {
 	places.mu.Lock()
 	defer places.mu.Unlock()
-	if places.used[key] >= limit {
+	if places.used[key] >= limit && !keep {
 		return places.used[key], false
 	}
 	if places.used == nil {
@@ -96,6 +103,38 @@ func (places *poolWaitPlaces) take(key string, limit int) (used int, ok bool) {
 	}
 	places.used[key]++
 	return places.used[key], true
+}
+
+// serve 记一次放行（首个事件已到、开始转发），占位数据此按实测放行速度算（见 poolWait.take）
+func (places *poolWaitPlaces) serve(key string, now time.Time) {
+	places.mu.Lock()
+	defer places.mu.Unlock()
+	times := places.served[key]
+	stale := 0
+	for stale < len(times) && now.Sub(times[stale]) > poolWaitRateWindow {
+		stale++
+	}
+	times = append(times[stale:], now)
+	if len(times) > poolWaitRateKeep {
+		times = times[len(times)-poolWaitRateKeep:]
+	}
+	if places.served == nil {
+		places.served = make(map[string][]time.Time)
+	}
+	places.served[key] = times
+}
+
+// recent 返回最近 poolWaitRateWindow 之内放行的个数
+func (places *poolWaitPlaces) recent(key string, now time.Time) int {
+	places.mu.Lock()
+	defer places.mu.Unlock()
+	count := 0
+	for _, at := range places.served[key] {
+		if now.Sub(at) <= poolWaitRateWindow {
+			count++
+		}
+	}
+	return count
 }
 
 // release 归还一个占位
@@ -130,8 +169,10 @@ type poolWait struct {
 	attached bool
 	// pinned 为已扣住响应头（改用其他模型时撤销）
 	pinned bool
-	// place 为持有占位；full 为最近一次没取到占位时的“已用/上限”（写进排队超限一行）；waitsReset 为不占位地等过每日额度重置：排队截止时间不早于分界线
+	// place 为持有占位，placedOnce 为持有过占位（取得租约时归还，这次尝试失败、又要排队时重新取不看上限：等得最久、钱多半已经花了的请求不被后来的挤掉）；
+	// full 为最近一次没取到占位时的“已用/上限”（写进排队超限一行）；waitsReset 为不占位地等过每日额度重置：排队截止时间不早于分界线
 	place      bool
+	placedOnce bool
 	full       string
 	waitsReset bool
 	// rounds 为发往过上游的一轮结束后已再来的轮数，overloadRound 为已因模型过载再来过一轮，fellBack 为已按 MODEL_FALLBACKS 走过一次
@@ -419,7 +460,7 @@ func (pw *poolWait) awaitReset(at time.Time, back int) (places string, ok bool) 
 	return pw.takeWithin(poolWaitResetLimit(back))
 }
 
-// take 取一个占位（数量按到 until 为止能轮到多少个请求算），返回“已用/上限”与是否取到
+// take 取一个占位（数量按到 until 为止能轮到多少个请求算：槽位数按每 5 分钟接一个，与最近 2 分钟实际放行的速度，取较多的），返回“已用/上限”与是否取到
 func (pw *poolWait) take(until time.Time) (string, bool) {
 	slots := 0
 	if pw.slots != nil {
@@ -427,16 +468,19 @@ func (pw *poolWait) take(until time.Time) (string, bool) {
 	}
 	now := time.Now()
 	_, back := pw.nextReset(now, until)
-	return pw.takeWithin(poolWaitPlaceLimit(slots, back, until.Sub(now)))
+	span := until.Sub(now)
+	limit := max(poolWaitPlaceLimit(slots, back, span), poolWaitRateLimit(pw.service.waitPlaces.recent(pw.key, now), back, span))
+	return pw.takeWithin(limit)
 }
 
-// takeWithin 在用掉的占位少于 limit 时取一个，返回“已用/上限”与是否取到
+// takeWithin 在用掉的占位少于 limit 时取一个（持有过占位的不看上限），返回“已用/上限”与是否取到
 func (pw *poolWait) takeWithin(limit int) (string, bool) {
-	used, ok := pw.service.waitPlaces.take(pw.key, limit)
+	used, ok := pw.service.waitPlaces.take(pw.key, limit, pw.placedOnce)
 	places := fmt.Sprintf("%d/%d", used, limit)
 	if pw.place, pw.full = ok, ""; !ok {
 		pw.full = places
 	}
+	pw.placedOnce = pw.placedOnce || ok
 	return places, ok
 }
 
@@ -471,6 +515,13 @@ func poolWaitPlaceLimit(slots int, back int, span time.Duration) int {
 	return min(max(int(turns)+back, poolWaitPlacesMin), poolWaitPlacesMax)
 }
 
+// poolWaitRateLimit 返回按实测放行速度算的占位数：最近 poolWaitRateWindow 之内放行了 served 个，照这个速度在 span 内还能放行多少个（向上取整），加上 span 内
+// 每日额度重置时恢复的 back 个槽位，限制在 2 到 100。一步工具调用多半远短于 5 分钟，只按槽位数算会把放行能力估低好几倍
+func poolWaitRateLimit(served int, back int, span time.Duration) int {
+	turns := (time.Duration(served)*max(span, 0) + poolWaitRateWindow - 1) / poolWaitRateWindow
+	return min(max(int(turns)+back, poolWaitPlacesMin), poolWaitPlacesMax)
+}
+
 // poolWaitResetLimit 返回等每日额度重置的新问题的占位上限：恢复的 back 个槽位的三分之二，至少 1 个，不超过 100
 func poolWaitResetLimit(back int) int {
 	return min(max(back*2/3, 1), poolWaitPlacesMax)
@@ -490,6 +541,13 @@ func (pw *poolWait) leased() {
 	if pw != nil {
 		pw.release()
 		pw.sent, pw.rejected = true, nil
+	}
+}
+
+// served 在首个事件已到、开始转发时调用：记一次放行（见 poolWaitPlaces.serve）
+func (pw *poolWait) served() {
+	if pw != nil {
+		pw.service.waitPlaces.serve(pw.key, time.Now())
 	}
 }
 

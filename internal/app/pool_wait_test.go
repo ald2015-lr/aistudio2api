@@ -440,6 +440,25 @@ func (env *poolWaitEnv) usePlaces(t *testing.T, count int) {
 	env.others = count
 }
 
+// placeKey 返回这个号池与模型的占位计数键
+func (env *poolWaitEnv) placeKey(t *testing.T) string {
+	ctx, _ := env.service.withPoolWait(aistudio.ContextWithPoolScope(t.Context(), env.scope()), t.Context(), aistudio.GenerateRequest{Model: env.model})
+	return poolWaitFrom(ctx).key
+}
+
+// occupyPlaces 让别的请求另外占着 count 个占位（请求开始之后也可以调用）
+func (env *poolWaitEnv) occupyPlaces(t *testing.T, count int) {
+	key := env.placeKey(t)
+	places := &env.service.waitPlaces
+	places.mu.Lock()
+	defer places.mu.Unlock()
+	if places.used == nil {
+		places.used = make(map[string]int)
+	}
+	places.used[key] += count
+	env.others += count
+}
+
 // poolWaitLag 为各行另跑一遍时从 API 层开始计时到开始选号的耗时：线上总有这么一点，假时钟下为 0，两个时刻恰好相等时看不出差一点就赶不上
 const poolWaitLag = time.Millisecond
 
@@ -1035,6 +1054,32 @@ func TestPoolWaitPlaceLimit(t *testing.T) {
 			t.Errorf("%d 个槽位、恢复 %d 个、%s = %d，期望 %d", test.slots, test.back, test.span, got, test.want)
 		}
 	}
+	// 按实测放行速度：最近 2 分钟放行 served 个，照这个速度在 span 内还能放行多少个，另加重置时恢复的槽位，限制在 2 到 100
+	for _, test := range []struct {
+		served, back int
+		span         time.Duration
+		want         int
+	}{
+		{0, 0, 3 * time.Minute, 2}, {1, 0, time.Second, 2}, {24, 0, 195 * time.Second, 39}, {12, 0, 2 * time.Minute, 12}, {12, 3, 2 * time.Minute, 15},
+		{512, 0, 4 * time.Minute, 100}, {5, 0, -time.Second, 2},
+	} {
+		if got := poolWaitRateLimit(test.served, test.back, test.span); got != test.want {
+			t.Errorf("放行 %d 个、恢复 %d 个、%s = %d，期望 %d", test.served, test.back, test.span, got, test.want)
+		}
+	}
+	// 放行记录只留 2 分钟之内的、最多 512 个
+	var places poolWaitPlaces
+	start := time.Unix(1700000000, 0)
+	for index := range 600 {
+		places.serve("k", start.Add(time.Duration(index)*time.Millisecond))
+	}
+	if got := places.recent("k", start.Add(time.Second)); got != poolWaitRateKeep {
+		t.Errorf("放行记录 = %d，期望最多 %d 个", got, poolWaitRateKeep)
+	}
+	places.serve("k", start.Add(3*time.Minute))
+	if got := places.recent("k", start.Add(3*time.Minute)); got != 1 || len(places.served["k"]) != 1 {
+		t.Errorf("2 分钟之前的放行应丢掉：最近 %d 个、记着 %d 个", got, len(places.served["k"]))
+	}
 	// 等重置的新问题最多用恢复的槽位的三分之二
 	for back, want := range map[int]int{1: 1, 2: 1, 3: 2, 6: 4, 8: 5, 60: 40, 400: 100} {
 		if got := poolWaitResetLimit(back); got != want {
@@ -1184,13 +1229,17 @@ func TestPoolWaitPlacesFull(t *testing.T) {
 		t.Fatal("占位应按号池与模型分别计")
 	}
 	var places poolWaitPlaces
-	if used, ok := places.take("a", 1); !ok || used != 1 {
+	if used, ok := places.take("a", 1, false); !ok || used != 1 {
 		t.Fatalf("取第一个占位 = %d %v", used, ok)
 	}
-	if used, ok := places.take("a", 1); ok || used != 1 {
+	if used, ok := places.take("a", 1, false); ok || used != 1 {
 		t.Fatalf("占位已满时 = %d %v", used, ok)
 	}
-	if used, ok := places.take("b", 1); !ok || used != 1 {
+	if used, ok := places.take("a", 1, true); !ok || used != 2 {
+		t.Fatalf("持有过占位的请求重新取时不看上限 = %d %v", used, ok)
+	}
+	places.release("a")
+	if used, ok := places.take("b", 1, false); !ok || used != 1 {
 		t.Fatalf("另一个键 = %d %v，期望各自计数", used, ok)
 	}
 	places.release("a")

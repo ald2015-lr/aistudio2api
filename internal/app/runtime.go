@@ -8037,6 +8037,10 @@ func (service *trackedService) generateForModel(
 	// 试探票在票所属分区以外成功（多分区号池）时同样没有过载证据：解除，不翻倍
 	overload.settle(overloadSettleWhy(nil))
 	probe.settle("请求成功")
+	if sourceRun {
+		// 记一次放行：占位数按实测放行速度算（见 pool_wait.go）。改用的目标模型的运行属于另一个模型，不记在源模型上
+		pw.served()
+	}
 	forwarding = true
 	var carry *relayCarry
 	if relay != nil {
