@@ -454,6 +454,74 @@ func TestPoolWaitFollowUpFallbackTarget(t *testing.T) {
 	})
 }
 
+// TestPoolWaitFollowUpFallbackTargetEdges 改用的目标模型保护续调的边界：源模型不排队时照原规则；目标模型都没有成功、等源模型恢复期间目标模型上的
+// 占位已归还；目标模型上出口原因的本地拒绝与新问题一样记进本地限流计数
+func TestPoolWaitFollowUpFallbackTargetEdges(t *testing.T) {
+	const s = time.Second
+	t.Run("源模型不排队时照原规则", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// 只有 argon 是 Ultra 主用模型、排队上限为 0（不排队，不扣住）；carbon 按其他模型排队 30 秒
+			env := poolWaitFallbackEnv(t, replyOK, poolWaitA)
+			setUltraPrimaryModels(env.service, []string{fallbackSource}, 0)
+			env.service.setOtherQueueWait(30 * s)
+			env.cool(t, 3*time.Hour, poolWaitA)
+			env.busy(t, poolWaitA)
+			httpEnd(429, 30*s, "已按 MODEL_FALLBACKS 改用其他模型").check(t, env, env.post(t, t.Context(), "gemini+tool"))
+		})
+	})
+	t.Run("等源模型恢复时归还目标模型的占位", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// argon 100 秒恢复；carbon 的账号忙到 60 秒，那时 carbon 冷却 3 小时：续调 45 秒在 carbon 上占位，60 秒起等 argon 恢复
+			env := poolWaitFallbackEnv(t, replyOK, poolWaitA)
+			env.cool(t, 100*s, poolWaitA)
+			release := holdLease(t, env.pool, poolWaitA)
+			timer := time.AfterFunc(60*s, func() {
+				coolModelFor(t, env.pool, poolWaitA, fallbackTarget, 3*time.Hour)
+				release()
+			})
+			t.Cleanup(func() { timer.Stop() })
+			targetKey, sourceKey := env.placeKeyFor(t, fallbackTarget), env.placeKey(t)
+			var during [2]int
+			probe := time.AfterFunc(80*s, func() {
+				env.service.waitPlaces.mu.Lock()
+				defer env.service.waitPlaces.mu.Unlock()
+				during = [2]int{env.service.waitPlaces.used[targetKey], env.service.waitPlaces.used[sourceKey]}
+			})
+			t.Cleanup(func() { probe.Stop() })
+			result := env.post(t, t.Context(), "gemini+tool")
+			if !result.served() || during != [2]int{0, 1} {
+				t.Fatalf("有内容=%v 结束=%s 错误=%q，80 秒时目标模型占位 %d、源模型 %d，期望拿到内容、0 与 1", result.served(), result.endAt, result.entry.Error, during[0], during[1])
+			}
+			env.expectSettled(t)
+		})
+	})
+	t.Run("目标模型上的本地限流拒绝照样计数", func(t *testing.T) {
+		counts := map[string]int{}
+		for _, protocol := range []string{"gemini", "gemini+tool"} {
+			synctest.Test(t, func(t *testing.T) {
+				ids := switchTestIDs(9)
+				env := poolWaitFallbackEnv(t, func(call poolWaitCall) (time.Duration, error) {
+					if call.model == fallbackTarget {
+						return s, bareRateFailure()
+					}
+					return 0, nil
+				}, ids...)
+				for _, id := range ids {
+					env.cool(t, 3*time.Hour, id)
+				}
+				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
+				if result := env.post(t, t.Context(), protocol); result.served() {
+					t.Fatalf("%s 不应拿到内容", protocol)
+				}
+				counts[protocol] = env.localRejects()
+			})
+		}
+		if counts["gemini"] != 1 || counts["gemini+tool"] != 1 {
+			t.Fatalf("本地限流拒绝计数 = %v，期望新问题与工具续调各 1", counts)
+		}
+	})
+}
+
 // TestPoolWaitFallbackHoldsAgain 交给 MODEL_FALLBACKS 时撤销了扣住、目标没有成功：等源模型恢复期间与源模型的下一轮重新扣住响应头，不在目标模型自己的等待
 // （排队上限 10 秒加 5 秒）到时先回 200，之后的号池繁忙仍是 HTTP 429
 func TestPoolWaitFallbackHoldsAgain(t *testing.T) {

@@ -226,8 +226,8 @@ func (service *trackedService) primaryPolicyFor(pool aistudio.PoolScope, model s
 }
 
 // StreamStartWait 返回流式请求写出响应头前等待首个事件的下限：主用模型为所在号池列表的排队上限加余量。带排队上限的请求从开始就扣住响应头、
-// 只受 API 层 50 秒的总上限约束（见 pool_wait.go 的 pin），这个下限只在没有扣住时起作用：排队上限为 0 的请求，以及 MODEL_FALLBACKS 改用的
-// 目标模型（从改用时刻起按它重新等）。目标模型的运行里，预算按请求计，失败的尝试与退避都计入截止时间，排队超限与 Ultra 主用模型额度不足的
+// 只受 API 层 50 秒的总上限约束（见 pool_wait.go 的 pin），这个下限只在没有扣住时起作用：排队上限为 0 的请求，以及新问题按 MODEL_FALLBACKS 改用的
+// 目标模型（从改用时刻起按它重新等；受保护的请求改用时不撤销扣住，见 poolWait.forTarget）。目标模型的运行里，预算按请求计，失败的尝试与退避都计入截止时间，排队超限与 Ultra 主用模型额度不足的
 // 429 在这之前以 HTTP 状态返回，不是 200 之后的流内错误；请求自己现场冷启动延后截止时间时，Ultra 主用模型另外通过 aistudio.StreamStartHold
 // 推迟写出响应头（见 holdStreamStart）；普通号池的主用模型在现场冷启动或候选冷却而延后截止时间时仍可能是流内错误。号池取请求 context 里的号池（/ultra 与
 // 普通路径的标记，见 api.poolScopeMiddleware）；模型名是 API 层解析好的规范 ID，这里不再解析别名（那要在热路径上拿账户池锁）

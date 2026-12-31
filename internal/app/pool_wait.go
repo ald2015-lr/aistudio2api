@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -191,6 +192,8 @@ type poolWait struct {
 	// （见 noteLocalReject）：leased 与 again 更新
 	sent     bool
 	rejected *string
+	// source 为改用的目标模型那一份的源模型等待状态（见 forTarget），源模型自己为 nil
+	source *poolWait
 	// slots 返回能服务该模型、已启动、没冷却的槽位数（选号每轮复查时更新，要占位时才计算）；没有选过号时为 nil
 	slots func() int
 	// recovering 返回每日额度重置（参数为重置的时刻）时恢复的槽位数：已启动、对该模型冷却到那时的候选；与 slots 同时更新，要等重置时才计算
@@ -272,13 +275,14 @@ func (pw *poolWait) attach(budget *leaseWaitBudget) {
 // 可以占位，沿用到达时刻、到达序号、分界线与最晚一轮，占位与等待队列的组按目标模型另计；其余请求为 nil（照目标自己的排队上限）。只用于选号时的等待：
 // 再来一轮、扣住响应头与轮数都还看源模型的那一份
 func (pw *poolWait) forTarget(model string, budget *leaseWaitBudget) *poolWait {
-	if pw == nil || !pw.protected() || budget == nil || budget.limit <= 0 {
+	// 源模型没有挂上等待状态（不排队，主用模型的排队上限为 0；或上限大于 45 秒的新问题）时同样不套用：源模型本来就照原规则
+	if pw == nil || !pw.attached || !pw.protected() || budget == nil || budget.limit <= 0 {
 		return nil
 	}
 	model = strings.TrimPrefix(strings.TrimSpace(model), "models/")
 	target := &poolWait{
 		service: pw.service, followUp: pw.followUp, hold: pw.hold, key: pw.pool.String() + "\x00" + normalizeGuardModel(model), pool: pw.pool, model: model,
-		startedAt: pw.startedAt, line: pw.line, lastTurn: pw.lastTurn, budget: budget, order: pw.order, note: pw.note,
+		startedAt: pw.startedAt, line: pw.line, lastTurn: pw.lastTurn, budget: budget, order: pw.order, note: pw.note, source: pw,
 	}
 	target.attach(budget)
 	return target
@@ -589,6 +593,8 @@ func (service *trackedService) noteLocalReject(pw *poolWait, key string, now tim
 		service.egress.noteLocalReject(key, now)
 		return
 	}
+	// 改用的目标模型的运行记在源模型那一份上：请求结束时只结算那一份（与新问题相同）
+	pw = cmp.Or(pw.source, pw)
 	pw.rejected = &key
 }
 

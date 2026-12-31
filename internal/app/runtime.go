@@ -5938,7 +5938,7 @@ func (service *trackedService) generateForModel(
 	// （见 other_queue.go），同样整个请求共用，但只计选号里的排队：取得租约之后的尝试、失败处理与换号退避不计入（见 leaveQueue），
 	// 关闭（0）时为 nil，原样排队
 	// 首个事件之前的等待状态 pw 整个请求一份（见 pool_wait.go）：源模型再来一轮时沿用第一轮的预算与到达序号；带排队上限的运行从开始就扣住流式
-	// 响应头，不是指定账号的再挂到预算上（优先、占位与再来一轮）。改用的目标模型与 long- 的续写运行照各自的预算与到达序号，不套用
+	// 响应头，不是指定账号的再挂到预算上（优先、占位与再来一轮）。新问题改用的目标模型与 long- 的续写运行照各自的预算与到达序号，不套用（受保护的请求改用时见 poolWait.forTarget）
 	pw := poolWaitFrom(requestCtx)
 	createBudget := func() *leaseWaitBudget { return service.requestBudget(modelID, scope) }
 	sourceRun := fallback == nil && relay == nil
@@ -8024,6 +8024,8 @@ func (service *trackedService) generateForModel(
 			}
 			return service.generateForModel(clientCtx, requestCtx, cancel, generationStartedAt, *next, resourceID, destination, diag, run, nil)
 		}
+		// 改用的目标模型都没有成功：目标模型上的占位现在就归还，不带着它等源模型恢复（再来一轮按源模型占位，见 again）
+		targetWait.release()
 		if resume == nil && relay == nil && clientCtx.Err() == nil && requestCtx.Err() == nil {
 			// 响应头已写出或是工具续调、还没有交出任何事件，这一轮以号池侧的原因结束：等一会儿用源模型再来一轮（见 pool_wait.go）。过载与额度试探先照常出结论，
 			// 不在等待期间占着试探票与名额；等待中请求取消时按请求结束的错误结束
