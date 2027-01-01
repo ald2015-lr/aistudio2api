@@ -304,7 +304,7 @@ func (env *poolWaitEnv) postTo(t *testing.T, ctx context.Context, service aistud
 	t.Helper()
 	admin := &accessLogCapture{}
 	handler := api.NewHandler(service, api.Config{APIKey: "sk-test", Admin: admin})
-	target := cmp.Or(poolWaitBodies[protocol], poolWaitToolBodies[protocol], poolWaitLongBodies[protocol])
+	target := cmp.Or(poolWaitBodies[protocol], poolWaitToolBodies[protocol], poolWaitLongBodies[protocol], poolWaitDriveBodies[protocol])
 	fill := strings.NewReplacer("/M:", "/"+env.model+":", `"M"`, `"`+env.model+`"`, `"long-M"`, `"long-`+env.model+`"`, `"full-M"`, `"full-`+env.model+`"`)
 	path := fill.Replace(target[0])
 	if env.kind == poolWaitUltra {

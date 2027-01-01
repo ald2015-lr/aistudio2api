@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -58,6 +59,10 @@ const (
 	proxyPoolAffinityTTL = 30 * 24 * time.Hour
 	// proxyPoolLockedRetry 为被其他进程锁住的端口再试的间隔
 	proxyPoolLockedRetry = time.Minute
+	// proxyPoolLockProbeFresh 为启动出口的预测检测到端口没被其他进程锁住之后，同一端口不再检测的时长（见 lockFreeLocked）
+	proxyPoolLockProbeFresh = 10 * time.Second
+	// proxyPoolStartChunk 为启动出口的预测每段持锁处理的账户数（见 startEgress）
+	proxyPoolStartChunk = 1024
 	// proxyPoolLockErrorRetry 为端口锁出错（打开文件数用满、锁目录暂时不可写等）后不再加锁、照常分配的时长，到期再试
 	proxyPoolLockErrorRetry = 5 * time.Minute
 	// proxyPoolRecheckSlack 为默认出口重新检查的定时器比到期时刻多等的时间（到期时刻本身仍在冷却或重试时间内）
@@ -168,12 +173,18 @@ type proxyPool struct {
 	// lockedElsewhere 为被其他进程锁住的端口 → 下次重试时间：重试时间之前不分配；默认出口在本进程真正锁到、或到期后检测到
 	// 锁已释放（只检测、不持有）之前一直避开它
 	lockedElsewhere map[int]time.Time
-	pinned          int // 自己的代理与 PROXY 规范值相同的账户数
-	pooledLeases    int // 池分配的活动租约数
-	stats           proxyPoolStats
-	check           *api.AdminProxyPoolCheck
-	checkRunning    bool
-	onPortCooled    func(proxyPoolCooling) // 端口开始冷却时的回调（生成服务接到 429 治理，见 proxy_pool_egress.go），nil 时不调用；在锁外调用
+	// lockProbed 为启动出口的预测检测过、当时没被其他进程锁住的端口 → 结果有效到的时刻（见 lockFreeLocked）：同一端口
+	// proxyPoolLockProbeFresh 内不再检测，出口限流期间每一轮选号都预测，检测次数按端口数而不是账户数算
+	lockProbed map[int]time.Time
+	// limitedEgress 为现在判定限流的出口键（生成服务装配成功后接到出口限流判定的 limitedKeys，原子读取、不加锁）：挑空闲端口时把
+	// 这些出口上的端口排在最后（见 pickFreeLocked）。nil 时不调用
+	limitedEgress func() map[string]struct{}
+	pinned        int // 自己的代理与 PROXY 规范值相同的账户数
+	pooledLeases  int // 池分配的活动租约数
+	stats         proxyPoolStats
+	check         *api.AdminProxyPoolCheck
+	checkRunning  bool
+	onPortCooled  func(proxyPoolCooling) // 端口开始冷却时的回调（生成服务接到 429 治理，见 proxy_pool_egress.go），nil 时不调用；在锁外调用
 
 	// onAccountsChanged 为固定分配改了账户页可见的状态（端口暂停与恢复、开启与关闭、对齐改了分配表）后的回调（生成服务接到账户列表的
 	// 合并推送），nil 时不调用；随固定分配日志在锁外调用（见 takeFixedLogsLocked）
@@ -201,14 +212,18 @@ type proxyPool struct {
 
 // proxyPoolSettings 为生效配置与预先算好的值
 type proxyPoolSettings struct {
-	initialized       bool
-	cfg               config.ProxyPool
-	global            string   // PROXY（规范值）：默认出口的兜底与外部占用扫描
-	endpoint          string   // 脱敏的 scheme://host
-	key               string   // static 的 EndpointKey（端口锁与端口记录用）；其他模式为空
-	urls              []string // 静态：下标 i 为端口 start+i 的 URL（同一端口每次都是同一个字符串）
-	capacity          int      // 可能同时运行的浏览器数（Σ 峰值 + 排空上限）
-	sessionTemplate   string   // 动态：规范化的地址（含 {session}），换会话号只做字符串替换
+	initialized bool
+	cfg         config.ProxyPool
+	global      string   // PROXY（规范值）：默认出口的兜底与外部占用扫描
+	endpoint    string   // 脱敏的 scheme://host
+	key         string   // static 的 EndpointKey（端口锁与端口记录用）；其他模式为空
+	urls        []string // 静态：下标 i 为端口 start+i 的 URL（同一端口每次都是同一个字符串）
+	// egressKeys 为静态下标 i 的端口的出口键（aistudio.EgressKey(urls[i])），globalKey 为 PROXY 的出口键（没有 PROXY 时为直连的空串）：
+	// 启动出口的预测与挑空闲端口在出口限流期间每一轮都按出口键比对，configure 时算好，不在锁内逐个账户解析 URL
+	egressKeys        []string
+	globalKey         string
+	capacity          int    // 可能同时运行的浏览器数（Σ 峰值 + 排空上限）
+	sessionTemplate   string // 动态：规范化的地址（含 {session}），换会话号只做字符串替换
 	sessionInPassword bool
 	// portStart、portEnd、size 为静态的端口段与端口数（configure 时算好，热路径不再经 cfg.Ports() 补默认值）；不是静态或算不出 URL 时
 	// size 为 0。steps 为与端口数互质的步长（默认出口的探测序列用，见 proxyPoolProbe）
@@ -432,7 +447,7 @@ func (pool *proxyPool) configure(cfg config.ProxyPool, globalProxy string, capac
 			pool.version++
 		}
 		pool.settings = proxyPoolSettings{
-			initialized: true, cfg: normalized, global: global, endpoint: normalized.Endpoint(), capacity: capacity,
+			initialized: true, cfg: normalized, global: global, globalKey: aistudio.EgressKey(global), endpoint: normalized.Endpoint(), capacity: capacity,
 		}
 		switch normalized.Mode {
 		case config.ProxyPoolStatic:
@@ -447,6 +462,10 @@ func (pool *proxyPool) configure(cfg config.ProxyPool, globalProxy string, capac
 				pool.settings.portStart, pool.settings.portEnd = normalized.Ports()
 				pool.settings.size = len(pool.settings.urls)
 				pool.settings.steps = proxyPoolSteps(pool.settings.size)
+				pool.settings.egressKeys = make([]string, len(pool.settings.urls))
+				for index, url := range pool.settings.urls {
+					pool.settings.egressKeys[index] = aistudio.EgressKey(url)
+				}
 			}
 		case config.ProxyPoolDynamic:
 			pool.settings.sessionTemplate = normalized.URL
@@ -608,6 +627,39 @@ func (pool *proxyPool) setPortCooledHook(hook func(proxyPoolCooling)) {
 	pool.mu.Lock()
 	pool.onPortCooled = hook
 	pool.mu.Unlock()
+}
+
+// setLimitedEgress 登记现在判定限流的出口键的来源（生成服务装配成功后接到出口限流判定，见 pickFreeLocked）：在锁内调用，
+// 只能是不加锁、不回调 IP 池的读取
+func (pool *proxyPool) setLimitedEgress(source func() map[string]struct{}) {
+	if pool == nil {
+		return
+	}
+	pool.mu.Lock()
+	pool.limitedEgress = source
+	pool.mu.Unlock()
+}
+
+// limitedEgressLocked 返回现在判定限流的出口键（没有来源或没有判定成立时为 nil）。调用方持有 pool.mu
+func (pool *proxyPool) limitedEgressLocked() map[string]struct{} {
+	if pool.limitedEgress == nil {
+		return nil
+	}
+	return pool.limitedEgress()
+}
+
+// limitedPortLocked 判断段内端口的出口现在判定为限流（见 setLimitedEgress）。调用方持有 pool.mu
+func (pool *proxyPool) limitedPortLocked(port int) bool {
+	limited := pool.limitedEgressLocked()
+	return len(limited) > 0 && hasKey(limited, pool.portEgressKeyLocked(port))
+}
+
+// portEgressKeyLocked 返回段内端口的出口键；0 为 PROXY 的（没有 PROXY 时为直连的空串）。调用方持有 pool.mu、保证端口为 0 或在段内
+func (pool *proxyPool) portEgressKeyLocked(port int) string {
+	if port == 0 {
+		return pool.settings.globalKey
+	}
+	return pool.settings.egressKeys[port-pool.settings.portStart]
 }
 
 // prime 给还没进入账户池的账户对象写默认出口（newRuntime 在 NewAccountPool 之前、workers.Add 在 AccountPool.Add 之前调用）：
@@ -781,8 +833,9 @@ func (pool *proxyPool) allocateStaticLocked(lease *proxyPoolLease, now time.Time
 	}
 	if port == 0 && lease.accountID != "" {
 		if affinity, ok := pool.affinity[lease.accountID]; ok {
+			// 出口判定为限流的亲和端口不回去（首个请求多半又是裸 429）：交给 pickFreeLocked，只剩它可分时照样分到它
 			if pool.ownsLocked(lease.accountID, affinity.port) && pool.allocatableLocked(affinity.port, now) &&
-				pool.lockPortLocked(affinity.port, now, &logs) {
+				!pool.limitedPortLocked(affinity.port) && pool.lockPortLocked(affinity.port, now, &logs) {
 				port, source = affinity.port, "亲和"
 				pool.stats.affinityHits++
 			} else {
@@ -946,16 +999,27 @@ func (pool *proxyPool) sameAccountLeaseLocked(lease *proxyPoolLease, now time.Ti
 }
 
 // pickFreeLocked 在可分配端口里按“从没分给过账号 > 孤儿（归属账号的亲和已不指向它）> 别人的归属”挑选，同档按最久未用（刚归还的
-// 端口不马上分给下一个账号），再按落在它上面的默认出口最少（占用后要挪走的账户最少，从零预热时各端口都没用过、靠它分散），再按端口号
+// 端口不马上分给下一个账号），再按落在它上面的默认出口最少（占用后要挪走的账户最少，从零预热时各端口都没用过、靠它分散），再按端口号；
+// 出口限流期间出口判定为限流的端口排在所有其他端口之后（启动出口的预测同样经这里，两边一致）
 func (pool *proxyPool) pickFreeLocked(now time.Time) int {
 	if pool.settings.size == 0 {
 		return 0
 	}
-	best, bestTier, bestUsers := 0, 0, 0
+	limited := pool.limitedEgressLocked()
+	best, bestTier, bestUsers, bestLimited := 0, 0, 0, false
 	var bestUsed time.Time
 	for port := pool.settings.portStart; port <= pool.settings.portEnd; port++ {
 		if !pool.allocatableLocked(port, now) {
 			continue
+		}
+		// 出口判定为限流的端口排在最后：新启动的 Worker 分到上面，首个请求多半又是裸 429；只剩它们时照常分
+		portLimited := len(limited) > 0 && hasKey(limited, pool.portEgressKeyLocked(port))
+		if best != 0 && portLimited != bestLimited {
+			if !portLimited {
+				best, bestLimited = 0, false
+			} else {
+				continue
+			}
 		}
 		tier, used := 0, time.Time{}
 		if state := pool.ports[port]; state != nil {
@@ -970,7 +1034,7 @@ func (pool *proxyPool) pickFreeLocked(now time.Time) int {
 		users := len(pool.defaultUsers[port])
 		if best == 0 || tier < bestTier ||
 			tier == bestTier && (used.Before(bestUsed) || used.Equal(bestUsed) && users < bestUsers) {
-			best, bestTier, bestUsers, bestUsed = port, tier, users, used
+			best, bestTier, bestUsers, bestUsed, bestLimited = port, tier, users, used, portLimited
 		}
 	}
 	return best
@@ -1874,50 +1938,62 @@ func (pool *proxyPool) pooledAccounts(ids []string) map[string]struct{} {
 	return pooled
 }
 
-// movableAccounts 预测 ids 里由 IP 池分配出口（poolsAccount 为真）的账户现在启动 Worker 时的出口（一次加锁；blocked 为出口键，与
-// aistudio.EgressKey 同一口径）：pooled 为由 IP 池分配出口的账户，movable 为其中启动时出口多半不在 blocked 里的。账户现在的默认出口
-// 说明不了启动时的出口（端口全被占用时退回的 PROXY、探测序列上的端口，启动时都另分），出口限流期间留不留备用账户（filterLimitedStandby）
-// 与越不越过分界线（egressOutside）都按这里判断。动态 IP 用账户自己的会话（每个会话是独立出口，凑不够出口判定的门槛），都算；
-// 静态 IP 按 allocateStaticLocked 的顺序看会分到的端口（staticStartPortLocked），它的出口不在 blocked 里才算，一个端口都分不到时
-// 看 PROXY（没有 PROXY 时为直连）：只有一个端口、正被受限出口上的 Worker 占着时启动出来与它共用，同样受限。
-// IP 池关闭、静态固定分配（出口就是固定端口，按现在的出口判断）或一个都没有时都为 nil。方法对 nil 安全
-func (pool *proxyPool) movableAccounts(ids []string, blocked map[string]struct{}) (movable, pooled map[string]struct{}) {
+// proxyPoolStart 为 startEgress 对一个账户启动 Worker 时出口的预测
+type proxyPoolStart uint8
+
+const (
+	// proxyPoolStartOwn 为不由 IP 池分配出口（自己的代理、没登记到 IP 池）：按现在的出口判断
+	proxyPoolStartOwn proxyPoolStart = iota
+	// proxyPoolStartLimited 为由 IP 池分配出口、启动时出口多半在 blocked 里
+	proxyPoolStartLimited
+	// proxyPoolStartOutside 为由 IP 池分配出口、启动时出口不在 blocked 里
+	proxyPoolStartOutside
+)
+
+// startEgress 预测 ids 里由 IP 池分配出口（poolsAccount 为真）的账户现在启动 Worker 时的出口（一次加锁；blocked 为出口键，与
+// aistudio.EgressKey 同一口径），结果与 ids 一一对应：账户现在的默认出口说明不了启动时的出口（端口全被占用时退回的 PROXY、探测序列上的端口，
+// 启动时都另分），出口限流期间留不留备用账户（filterLimitedStandby）与越不越过分界线（egressOutside）都按这里判断。动态 IP 用账户自己的会话
+// （每个会话是独立出口，凑不够出口判定的门槛），都算不受限；静态 IP 按 allocateStaticLocked 的顺序看会分到的端口（staticStartPortLocked），
+// 它的出口不在 blocked 里才算，一个端口都分不到时看 PROXY（没有 PROXY 时为直连）：只有一个端口、正被受限出口上的 Worker 占着时启动出来与它共用，
+// 同样受限。IP 池关闭、静态固定分配（出口就是固定端口，按现在的出口判断）或一个都没有时为 nil。出口限流期间每一轮选号都对全部备用账户调用
+// （上万个）、分段持有 pool.mu：出口键在 configure 时算好，没有租约的账户不找同账号的租约，结果只占每个账户一个字节。方法对 nil 安全
+func (pool *proxyPool) startEgress(ids []string, blocked map[string]struct{}) []proxyPoolStart {
 	if pool == nil || len(ids) == 0 {
-		return nil, nil
+		return nil
 	}
-	pool.mu.Lock()
-	defer pool.mu.Unlock()
-	if !pool.poolingLocked() || pool.fixedStaticLocked() {
-		return nil, nil
-	}
-	static := pool.settings.cfg.Mode == config.ProxyPoolStatic
-	now := pool.now()
 	var picks proxyPoolStartPicks
-	outside := func(port int) bool {
-		url := pool.settings.global
-		if port != 0 {
-			url = pool.staticURLLocked(port)
+	var starts []proxyPoolStart
+	// 每 proxyPoolStartChunk 个账户放一次锁：上万个账户一次要近 1 毫秒，首个事件、裸 429 的记账与 Worker 申请出口都要这把锁，
+	// 不让它们排在整个预测后面。两段之间设置变了时以后一段为准（预测本来就是近似的，缓存的空闲端口不可分配时重挑）
+	for begin := 0; begin < len(ids); begin += proxyPoolStartChunk {
+		end := min(begin+proxyPoolStartChunk, len(ids))
+		pool.mu.Lock()
+		if !pool.poolingLocked() || pool.fixedStaticLocked() {
+			pool.mu.Unlock()
+			return nil
 		}
-		_, limited := blocked[aistudio.EgressKey(url)]
-		return !limited
+		static := pool.settings.cfg.Mode == config.ProxyPoolStatic
+		now := pool.now()
+		for index := begin; index < end; index++ {
+			accountID := ids[index]
+			if accountID == "" || !pool.poolsAccountLocked(accountID) {
+				continue
+			}
+			if starts == nil {
+				starts = make([]proxyPoolStart, len(ids))
+			}
+			starts[index] = proxyPoolStartOutside
+			if static && hasKey(blocked, pool.portEgressKeyLocked(pool.staticStartPortLocked(accountID, now, &picks))) {
+				starts[index] = proxyPoolStartLimited
+			}
+		}
+		pool.mu.Unlock()
+		if end < len(ids) {
+			// 放锁后马上再加锁多半又是自己拿到（互斥锁正常模式下刚放锁的协程优先），等着的要到饥饿模式（1 毫秒）才轮到：先让出一次
+			runtime.Gosched()
+		}
 	}
-	for _, accountID := range ids {
-		if accountID == "" || !pool.poolsAccountLocked(accountID) {
-			continue
-		}
-		if pooled == nil {
-			pooled = make(map[string]struct{}, len(ids))
-		}
-		pooled[accountID] = struct{}{}
-		if static && !outside(pool.staticStartPortLocked(accountID, now, &picks)) {
-			continue
-		}
-		if movable == nil {
-			movable = make(map[string]struct{}, len(ids))
-		}
-		movable[accountID] = struct{}{}
-	}
-	return movable, pooled
+	return starts
 }
 
 // proxyPoolStartPicks 缓存一次预测里与账户无关的两步（空闲端口、共用端口），每步最多算一次
@@ -1926,19 +2002,31 @@ type proxyPoolStartPicks struct {
 	freeDone, sharedDone bool
 }
 
-// staticStartPortLocked 只读地预测账户现在启动 Worker 时分到的静态端口，顺序同 allocateStaticLocked：同一账户已有的端口（同账号）、
-// 自己的亲和端口（可分配时）、pickFreeLocked 选中的空闲端口、同一账户正在共用的端口、与别人共用的端口（pickSharedLocked 的三步）；
-// 都没有时为 0（改用 PROXY）。加跨进程锁失败之后另找的不预测。调用方持有 pool.mu
+// staticStartPortLocked 预测账户现在启动 Worker 时分到的静态端口（不分配、不持有），顺序同 allocateStaticLocked：同一账户已有的端口（同账号）、
+// 自己的亲和端口（可分配、出口没有判定为限流、锁得到时）、pickFreeLocked 选中的空闲端口（锁不到时另找，同 allocateStaticLocked）、同一账户正在共用的端口、
+// 与别人共用的端口（pickSharedLocked 的三步）；都没有时为 0（改用 PROXY）。会不会被其他进程锁住按 lockFreeLocked 检测（检测到时与真正分配一样记下）。
+// 调用方持有 pool.mu
 func (pool *proxyPool) staticStartPortLocked(accountID string, now time.Time, picks *proxyPoolStartPicks) int {
-	join, sharedFallback := pool.sameAccountLeaseLocked(&proxyPoolLease{key: accountID, accountID: accountID, kind: proxyPoolKindWorker}, now)
+	var join, sharedFallback *proxyPoolLease
+	if len(pool.byKey[accountID]) > 0 || len(pool.byAccount[accountID]) > 0 {
+		join, sharedFallback = pool.sameAccountLeaseLocked(&proxyPoolLease{key: accountID, accountID: accountID, kind: proxyPoolKindWorker}, now)
+	}
 	if join != nil {
 		return join.port
 	}
-	if affinity, ok := pool.affinity[accountID]; ok && pool.ownsLocked(accountID, affinity.port) && pool.allocatableLocked(affinity.port, now) {
+	if affinity, ok := pool.affinity[accountID]; ok && pool.ownsLocked(accountID, affinity.port) && pool.allocatableLocked(affinity.port, now) &&
+		!pool.limitedPortLocked(affinity.port) && pool.lockFreeLocked(affinity.port, now) {
 		return affinity.port
 	}
-	if !picks.freeDone {
-		picks.free, picks.freeDone = pool.pickFreeLocked(now), true
+	// 缓存的空闲端口可能在之后的账户检测亲和端口时记成被其他进程锁住：这时重挑
+	if !picks.freeDone || picks.free != 0 && !pool.allocatableLocked(picks.free, now) {
+		picks.freeDone = true
+		for {
+			// 锁不到的端口记下重试时间、不再可分配，下一次挑到别的
+			if picks.free = pool.pickFreeLocked(now); picks.free == 0 || pool.lockFreeLocked(picks.free, now) {
+				break
+			}
+		}
 	}
 	if picks.free != 0 {
 		return picks.free
@@ -1953,6 +2041,35 @@ func (pool *proxyPool) staticStartPortLocked(accountID string, now time.Time, pi
 		}
 	}
 	return picks.shared
+}
+
+// lockFreeLocked 预测 lockPortLocked 现在能不能锁到端口（不持有）：本进程已持有或锁着、不跨进程加锁（没有锁目录、出错后的退避期内）或
+// 检测出错（lockPortLocked 照常分配）时能；否则检测一次（加锁后立即释放，同 probeLockedElsewhereLocked 的只检测、不持有），没被锁住的
+// 结果按端口缓存 proxyPoolLockProbeFresh。被其他进程锁住时与 lockPortLocked 锁不到时一样记下重试时间、把默认出口落在上面的账户换走，返回假。
+// 不用于固定分配（它不预测启动出口）。调用方持有 pool.mu
+func (pool *proxyPool) lockFreeLocked(port int, now time.Time) bool {
+	if state := pool.ports[port]; state != nil && (len(state.holders) > 0 || state.lock != nil) || !pool.lockUsableLocked(now) {
+		return true
+	}
+	if until, ok := pool.lockProbed[port]; ok && now.Before(until) {
+		return true
+	}
+	lock, locked, err := pool.tryLock(pool.lockDir, pool.settings.key, port)
+	if err != nil {
+		return true
+	}
+	if locked {
+		_ = lock.Release()
+		if pool.lockProbed == nil {
+			pool.lockProbed = make(map[int]time.Time)
+		}
+		pool.lockProbed[port] = now.Add(proxyPoolLockProbeFresh)
+		return true
+	}
+	delete(pool.lockProbed, port)
+	pool.lockedElsewhere[port] = now.Add(proxyPoolLockedRetry)
+	pool.pushLocked(pool.defaultUsersOfLocked(port, "")...)
+	return false
 }
 
 // pickSharedAnyLocked 为 pickSharedLocked 第三步的只读版本：段内任意不是外部占用的端口里持有键最少的（并列取最久未用）；没有时为 0。
@@ -2847,6 +2964,7 @@ func (pool *proxyPool) resetPortRecordsLocked() {
 		state.coolRule = ""
 	}
 	pool.lockedElsewhere = make(map[int]time.Time)
+	pool.lockProbed = nil
 	pool.markDirtyLocked()
 }
 

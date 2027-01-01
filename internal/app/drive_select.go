@@ -125,6 +125,39 @@ type drivePlan struct {
 	// probe 为先不等待地试的状态未知、Worker 已就绪的账号（可为空），probeSelection 为对应的选择条件
 	probe          []string
 	probeSelection aistudio.AccountSelection
+	// ineligible 为 selection 以排除列表表达 Drive 条件时按 Drive 排除的账号（不含本请求换号时排除的）：出口限流期间越不越过分界线按下一轮的
+	// 候选判断时清空排除列表，这些账号照样不算（见 withDriveIneligible）；以限定列表表达时为 nil
+	ineligible map[string]struct{}
+}
+
+type driveIneligibleKey struct{}
+
+// withDriveIneligible 把 Drive 选号按 Drive 排除的账号（drivePlan.ineligible）带给 acquireLease：它判断下一轮的候选（poolWait.outside）时清空
+// 换号时的排除列表（换号排除的账号下一轮照样能用），Drive 条件却在同一个列表里，原先一起清掉、把没有 Drive 的账号算成接得上的候选而越过分界线，
+// 越过之后下一轮仍只能用受限出口上的 Drive 账号，失败在流内、照样计费
+func withDriveIneligible(ctx context.Context, ineligible map[string]struct{}) context.Context {
+	return context.WithValue(ctx, driveIneligibleKey{}, ineligible)
+}
+
+// driveIneligibleFrom 返回 withDriveIneligible 带来的账号；没有时为 nil
+func driveIneligibleFrom(ctx context.Context) map[string]struct{} {
+	ineligible, _ := ctx.Value(driveIneligibleKey{}).(map[string]struct{})
+	return ineligible
+}
+
+// driveIneligibleSet 返回几组账号的并集
+func driveIneligibleSet(groups ...[]string) map[string]struct{} {
+	size := 0
+	for _, group := range groups {
+		size += len(group)
+	}
+	set := make(map[string]struct{}, size)
+	for _, group := range groups {
+		for _, accountID := range group {
+			set[accountID] = struct{}{}
+		}
+	}
+	return set
 }
 
 // newDriveSelection 返回请求的 Drive 选号状态；source 为 nil 时（生成服务不报告 Drive 状态）不按 Drive 状态选号，
@@ -213,6 +246,7 @@ func (drive *driveSelection) plan(
 			plan.selection.AllowedAccountIDs = available
 		} else {
 			plan.selection.ExcludedAccountIDs = slices.Concat(selection.ExcludedAccountIDs, candidates.Unavailable, candidates.Unknown)
+			plan.ineligible = driveIneligibleSet(candidates.Unavailable, candidates.Unknown)
 		}
 		return plan
 	}
@@ -230,8 +264,10 @@ func (drive *driveSelection) plan(
 		return plan
 	}
 	plan.selection.ExcludedAccountIDs = slices.Concat(selection.ExcludedAccountIDs, candidates.Unavailable)
+	plan.ineligible = driveIneligibleSet(candidates.Unavailable)
 	if drive.skipAvailable {
 		plan.selection.ExcludedAccountIDs = append(plan.selection.ExcludedAccountIDs, candidates.Available...)
+		plan.ineligible = driveIneligibleSet(candidates.Unavailable, candidates.Available)
 	}
 	return plan
 }

@@ -323,10 +323,10 @@ func TestPoolWaitEgressOutsideLendableReturned(t *testing.T) {
 }
 
 // TestPoolWaitEgressMovableStandby 由 IP 池分配出口的备用账号 C 在出口限流期间留不留（filterLimitedStandby）、算不算越过的理由（egressOutside）
-// 看它现在启动时会分到的出口（movableAccounts，顺序同 allocateStaticLocked），不看现在的默认出口：
+// 看它现在启动时会分到的出口（proxyPool.startEgress，顺序同 allocateStaticLocked），不看现在的默认出口（IP 池像 newRuntime 一样接到出口限流判定）：
 //   - 静态 IP 只有一个端口、被受限出口上的 A 占着时只能共用它，剔除（配置了 PROXY、C 的默认出口退回不受限的 PROXY 时同样剔除）；
-//   - 另有空闲、未受限的端口时留下；默认出口是探测序列上不受限的端口、会分到的空闲端口却受限时剔除；
-//   - C 的亲和端口空着但受限时启动会回到它，剔除（受限的是别的端口时留下）；
+//   - 另有空闲、未受限的端口时留下；按原来的挑选次序首选的空闲端口受限、另有未受限的空闲端口时启动分到后者，留下；空闲端口都受限时剔除；
+//   - C 的亲和端口空着但受限时不回去、分到另一个未受限的空闲端口，留下；只剩它可分时照样回到它，剔除（受限的是别的端口时留下）；
 //   - 唯一的端口被其他进程锁住、本进程没有持有者时启动照样共用它：PROXY 受限、C 的默认出口是 PROXY 也留下；
 //   - C 的登录租约在受限端口上时 Worker 启动加入它（同账号），剔除；端口都被外部占用时启动改用 PROXY，PROXY 受限时剔除；
 //   - 动态 IP 用自己的会话，留下
@@ -369,13 +369,19 @@ func TestPoolWaitEgressMovableStandby(t *testing.T) {
 			setup: func(t *testing.T, env *poolWaitEnv, ipPool *proxyPool) []string {
 				return []string{holdA(t, env, ipPool, "")}
 			}},
-		{name: "默认出口不受限、会分到的空闲端口受限", cfg: staticProxyPool(10001, 10003), kept: false,
+		{name: "首选的空闲端口受限、另有未受限的空闲端口", cfg: staticProxyPool(10001, 10003), kept: true,
 			setup: func(t *testing.T, env *poolWaitEnv, ipPool *proxyPool) []string {
 				limited := []string{holdA(t, env, ipPool, "")}
 				own, _ := env.pool.EgressKeyOf(standby)
+				ipPool.mu.Lock()
+				first := ipPool.pickFreeLocked(ipPool.now())
+				ipPool.mu.Unlock()
 				for port := 10001; port <= 10003; port++ {
 					if key := portKey(ipPool, port); key != own && key != limited[0] {
 						limited = append(limited, key)
+						if port != first {
+							t.Fatalf("没有受限出口时首选 %d，期望受限的另一个空闲端口 %d", first, port)
+						}
 					}
 				}
 				if len(limited) != 2 || slices.Contains(limited, own) {
@@ -383,9 +389,23 @@ func TestPoolWaitEgressMovableStandby(t *testing.T) {
 				}
 				return limited
 			}},
-		{name: "亲和端口空着但受限", cfg: staticProxyPool(10001, 10003), kept: false,
+		{name: "空闲端口都受限", cfg: staticProxyPool(10001, 10003), kept: false,
+			setup: func(t *testing.T, env *poolWaitEnv, ipPool *proxyPool) []string {
+				holdA(t, env, ipPool, "")
+				return []string{portKey(ipPool, 10001), portKey(ipPool, 10002), portKey(ipPool, 10003)}
+			}},
+		{name: "亲和端口空着但受限、另有未受限的空闲端口", cfg: staticProxyPool(10001, 10003), kept: true,
 			setup: func(t *testing.T, env *poolWaitEnv, ipPool *proxyPool) []string {
 				ipPool.acquire(standby, standby, proxyPoolKindWorker, "standby", "").release()
+				holdA(t, env, ipPool, "")
+				return []string{portKey(ipPool, 10001)}
+			}},
+		{name: "亲和端口空着但受限、只剩它可分", cfg: staticProxyPool(10001, 10002), kept: false,
+			setup: func(t *testing.T, env *poolWaitEnv, ipPool *proxyPool) []string {
+				ipPool.acquire(standby, standby, proxyPoolKindWorker, "standby", "").release()
+				if affinity := ipPool.affinity[standby]; affinity.port != 10001 {
+					t.Fatalf("C 的亲和端口 = %d，期望 10001", affinity.port)
+				}
 				holdA(t, env, ipPool, "")
 				return []string{portKey(ipPool, 10001)}
 			}},
@@ -437,9 +457,13 @@ func TestPoolWaitEgressMovableStandby(t *testing.T) {
 				ipPool.attach(env.pool)
 				env.service.workers.proxyPool = ipPool
 				limited := make(map[string]struct{})
-				for _, key := range row.setup(t, env, ipPool) {
+				ipPool.setLimitedEgress(func() map[string]struct{} { return limited })
+				keys := row.setup(t, env, ipPool)
+				ipPool.mu.Lock()
+				for _, key := range keys {
 					limited[key] = struct{}{}
 				}
+				ipPool.mu.Unlock()
 				kept, _ := env.service.filterLimitedStandby([]string{standby}, limited)
 				own, _ := env.pool.EgressKeyOf(standby)
 				outside, inside := []string{standby}, []string(nil)

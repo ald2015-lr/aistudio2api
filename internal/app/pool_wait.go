@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -204,9 +205,10 @@ type poolWait struct {
 	slots func() int
 	// recovering 返回每日额度重置（参数为重置的时刻）时恢复的槽位数：已启动、对该模型冷却到那时的候选；与 slots 同时更新，要等重置时才计算
 	recovering func(reset time.Time) int
-	// outside 返回下一轮选号的候选里不在 blocked 出口上、现在可用或在 by 之前恢复、接得上的账号（各号池最多 egressOutsideLimit 个，见 egressBlocked
-	// 与 runtime.go 的 acquireLease）；与 slots 同时更新，Build 试探的选号不更新
-	outside func(blocked map[string]struct{}, by time.Time) []string
+	// outside 返回下一轮选号的候选里不在 blocked 出口上、现在可用或在 by 之前恢复、接得上的账号（只用来看有没有，见 egressUsable、egressBlocked
+	// 与 runtime.go 的 acquireLease）；与 slots 同时更新，Build 试探的选号不更新。fileBound 为这次选号绑定了文件（outside 恒为空：下一轮照样只能用那个账号）
+	outside   func(blocked map[string]struct{}, by time.Time) []string
+	fileBound bool
 	// avoid 为以出口限流结束的一轮之后再来了一轮、当时未受限的出口上有接得上的候选（见 again）：之后的选号只用这些候选（见 avoids）
 	avoid bool
 	// note 写一行请求进度（WARN，排查记录同样记下）
@@ -374,14 +376,35 @@ func (pw *poolWait) crossable() bool {
 // HTTP 429 结束：号池级裸限流成立（10 分钟内至少 5 个账号裸限流、没有成功，冷却一直停在 30 秒，看起来恢复得快，见 rateLimitGuard.systemicNow），
 // 这一轮的额度失败全是每日类、达到换号上限，这一轮最近一次限流类失败时出口判定为限流（PrimaryQuotaError.EgressLimited，不论以限流换号用完、
 // 其余候选全部冷却还是没有其他可换的账号结束：号池级裸限流在这时看不见，判定成立时裸 429 不进 rateLimits）、而且未受限的出口上没有接得上的
-// 候选（egressBlocked），或额度试探暂停中（冷启动出来的账号接连用完了每日额度）
+// 候选（egressBlocked），或额度试探暂停中（冷启动出来的账号接连用完了每日额度）；别的额度、冷却原因（候选全部冷却、租约账号发出前已冷却）同样按
+// crossFutile 看出口：出口限流期间下一轮的候选都在受限出口上时不越过（原先只在这一轮最近一次限流类失败时出口判定为限流才看，全部冷却的受限出口上的
+// 账号越过分界线等它恢复，恢复之后又是裸 429，失败在流内、照样计费）
 func (pw *poolWait) futile(err error) bool {
 	var quota *aistudio.PrimaryQuotaError
 	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause || quota.EgressLimited && pw.egressBlocked(time.Now()) ||
 		quota.Reason == primaryQuotaReasonLimit && quota.RateHits == 0 && quota.QuotaHits > 0) {
 		return true
 	}
-	return pw.service.rateLimits.systemicNow(pw.pool, pw.model, time.Now())
+	return pw.crossFutile(time.Now())
+}
+
+// crossFutile 判断还没结束一轮的等待（账号忙碌、出口限速时的 stay，全部冷却时原地等的 coolingBlocked）现在越过分界线多半白等，与一轮结束时的
+// futile 里不看这一轮失败的部分同一口径：号池级裸限流成立，或出口限流期间下一轮的候选里没有不在受限出口上、接得上的账号（egressBlocked）。
+// 等的是受限出口上的账号时，它空出或恢复之后多半又是裸 429，响应头已在等待中写出，失败在流内、照样计费；原先只在一轮结束时这样判断，
+// 等在一轮之内的直接越过。还没有选过号、只选过固定账户或 Build 试探（outside 为空）与绑定文件的选号（下一轮照样只能用那个账号，这里看不出它的出口）
+// 不按出口判断
+func (pw *poolWait) crossFutile(now time.Time) bool {
+	if pw.service.rateLimits.systemicNow(pw.pool, pw.model, now) {
+		return true
+	}
+	return pw.outside != nil && !pw.fileBound && pw.egressBlocked(now)
+}
+
+// coolingBlocked 判断响应头还没写出的工具续调（lined）原地等候选全部冷却、最早在 until 恢复时会越过分界线，而越过多半白等（crossFutile）：
+// 这时不等，调用方按全部冷却以 HTTP 429 在响应头之前结束。原地等冷却原先只受整个请求的冷却排队上限约束，等过写出响应头的时刻之后，
+// 恢复的账号在受限出口上又是裸 429，请求在流内失败、照样计费
+func (pw *poolWait) coolingBlocked(until time.Time) bool {
+	return pw.lined() && !until.Before(pw.line) && pw.crossFutile(time.Now())
 }
 
 // egressBlocked 判断出口限流使越过分界线多半白等：现在有判定成立的出口，这次选号的候选（号池、模型、限定的账号集合，见 outside）里又没有
@@ -402,25 +425,38 @@ func (pw *poolWait) avoids() bool {
 	return pw != nil && pw.avoid
 }
 
-// egressOutsideLimit 为只看有没有时从账户池取的候选数（不在受限出口上的、在上面的各最多这么多，见 aistudio.EgressCandidates）：
-// 有没有接得上的与取多少无关（取到的不在受限出口上的都算，除了没启动的坏号），只在全是没启动的坏号时少数一些；限定账号集合时取全
+// egressOutsideLimit 为只看有没有时先从账户池取的候选数（不在受限出口上的、在上面的各最多这么多，见 aistudio.EgressCandidates）：
+// 取到的都用不上（没启动的坏号、启动时会分到受限端口的备用账号、调用方筛掉的）又还有没取的时再取全看一次（见 egressUsable）；限定账号集合时取全
 const egressOutsideLimit = 256
 
 // egressUsable 返回选择条件 selection（allowed 不为 nil 时只看其中的账户，见 aistudio.EgressCandidates）的候选里下一轮接得上、
-// 不在 blocked 出口上的账号（现在能用或在 by 之前恢复，按 egressOutside 筛）。allowed 为 nil 时最多取 egressOutsideLimit 个，只用来看有没有
-func (service *trackedService) egressUsable(selection aistudio.AccountSelection, allowed []string, blocked map[string]struct{}, by time.Time) []string {
+// 不在 blocked 出口上的账号（现在能用或在 by 之前恢复，按 egressOutside 筛，keep 不为 nil 时再只留它为真的）。allowed 为 nil 时只用来看有没有：
+// 先最多取 egressOutsideLimit 个，取到的都用不上、又有一份取满了时再取全（候选上万、前面几百个都是启动时会与受限出口上的 Worker 共用端口的
+// 备用账号时，后面的热 Worker 原先看不到，误按下一轮只能用受限出口 429 结束）
+func (service *trackedService) egressUsable(
+	selection aistudio.AccountSelection, allowed []string, blocked map[string]struct{}, by time.Time, keep func(string) bool,
+) []string {
 	limit := egressOutsideLimit
 	if allowed != nil {
 		limit = len(allowed)
 	}
-	outside, inside := service.pool.EgressCandidates(selection, allowed, blocked, by, limit)
-	return service.egressOutside(outside, inside, blocked)
+	for {
+		outside, inside := service.pool.EgressCandidates(selection, allowed, blocked, by, limit)
+		usable := service.egressOutside(outside, inside, blocked)
+		if keep != nil {
+			usable = slices.DeleteFunc(usable, func(accountID string) bool { return !keep(accountID) })
+		}
+		if len(usable) > 0 || allowed != nil || limit == math.MaxInt || len(outside) < limit && len(inside) < limit {
+			return usable
+		}
+		limit = math.MaxInt
+	}
 }
 
 // egressOutside 返回 EgressCandidates 给出的候选里下一轮接得上、不在受限出口 blocked 上的账号：已启动 Worker 的账户（判断时的 WarmAccountIDs，
 // 含补充池的）出口就是现在挂着的，坏号照常算（选号照常用）；没启动的坏号（bad_accounts.go）不算：裸限流之后同一账号下一次仍有六成以上被拒，
 // 为它越过分界线多半又在流内失败计费（选号在备用账号全是坏号时照样会启动它，那是多出来的机会，不作为越过的理由）；没启动的账号由 IP 池
-// 分配出口时按启动时会分到的出口判断（movableAccounts，与 filterLimitedStandby 同一口径：现在的默认出口不在受限出口上、启动时却与受限出口
+// 分配出口时按启动时会分到的出口判断（proxyPool.startEgress，与 filterLimitedStandby 同一口径：现在的默认出口不在受限出口上、启动时却与受限出口
 // 上的 Worker 共用端口的不算，反过来的算），不由 IP 池分配出口的按现在的出口
 func (service *trackedService) egressOutside(outside []string, inside []string, blocked map[string]struct{}) []string {
 	if len(outside) == 0 && len(inside) == 0 {
@@ -432,26 +468,32 @@ func (service *trackedService) egressOutside(outside []string, inside []string, 
 		startedSet[accountID] = struct{}{}
 	}
 	memory := service.workers.badAccountMemory()
-	fresh := func(accountID string) bool { return !hasKey(startedSet, accountID) && !memory.bad(accountID) }
-	standby := make([]string, 0, len(outside)+len(inside))
-	for _, accountID := range slices.Concat(outside, inside) {
-		if fresh(accountID) {
+	all := slices.Concat(outside, inside)
+	fresh := make([]bool, len(all))
+	standby := make([]string, 0, len(all))
+	for index, accountID := range all {
+		if fresh[index] = !hasKey(startedSet, accountID) && !memory.bad(accountID); fresh[index] {
 			standby = append(standby, accountID)
 		}
 	}
-	movable, pooled := service.workers.ipPool().movableAccounts(standby, blocked)
+	// starts 与 standby 一一对应（nil 时都不由 IP 池分配出口），按 all 的顺序逐个对上
+	starts := service.workers.ipPool().startEgress(standby, blocked)
 	var usable []string
-	for _, accountID := range outside {
-		switch {
-		case hasKey(startedSet, accountID):
-			usable = append(usable, accountID)
-		case !fresh(accountID):
-		case !hasKey(pooled, accountID) || hasKey(movable, accountID):
-			usable = append(usable, accountID)
+	next := 0
+	for index, accountID := range all {
+		listed := index < len(outside)
+		if !fresh[index] {
+			if listed && hasKey(startedSet, accountID) {
+				usable = append(usable, accountID)
+			}
+			continue
 		}
-	}
-	for _, accountID := range inside {
-		if fresh(accountID) && hasKey(movable, accountID) {
+		start := proxyPoolStartOwn
+		if starts != nil {
+			start = starts[next]
+		}
+		next++
+		if listed && start != proxyPoolStartLimited || !listed && start == proxyPoolStartOutside {
 			usable = append(usable, accountID)
 		}
 	}
@@ -525,7 +567,7 @@ func (pw *poolWait) stay(reason string) bool {
 	limit, basis, end := pw.budget.limit, pw.basis(), pw.lastTurn
 	places, ok := "", false
 	if pw.protected() {
-		if !pw.committed() && !pw.crossable() {
+		if !pw.committed() && (!pw.crossable() || pw.crossFutile(now)) {
 			return false
 		}
 		if pw.followUp {

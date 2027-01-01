@@ -242,6 +242,8 @@ func newRuntime(
 	// 旧实例浏览器的归还按账户 ID 推给新账户池。端口冷却的回调同时换成新生成服务的（撤回误伤的逐级冷却、换端口重启 Worker，
 	// 见 proxy_pool_egress.go）
 	proxyPool.setPortCooledHook(service.proxyPortCooled)
+	// 挑空闲端口时把出口判定为限流的端口排在最后（见 proxyPool.pickFreeLocked）：新 Worker 不分到受限出口上，启动出口的预测与之一致
+	proxyPool.setLimitedEgress(service.egress.limitedKeys)
 	// 固定分配的端口暂停与恢复、开启与关闭改了账户页的状态与固定端口：合并推送账户列表（请求少时不必等下一次请求结束）
 	proxyPool.setAccountsChangedHook(service.publishModelAccess)
 	proxyPool.attach(pool)
@@ -4684,19 +4686,26 @@ func (service *trackedService) acquireLease(
 			// 一侧按借用通道现在能用的账户（extraRun.borrowable，调用时再读：尝试期间借出的 Worker 可能已归还）。固定账户的选号（Worker 重建后
 			// 的重放、回到原账号，借来的账户重放时号池是补充池）不更新，留着这次请求上一次不固定账户的选号设的；文件绑定的选号下一轮照样只能用
 			// 那个账号，不越过。Build 试探的选号同样不更新
+			// Drive 选号以排除列表表达的 Drive 条件（排除记着 Drive 不可用与状态未知的账号，见 driveIneligibleFrom）与换号时的排除在同一个列表里：
+			// 清空排除列表时这部分照样不算（账户池的 EgressCandidates 不看排除列表，由 keep 筛掉）
 			bound := strings.TrimSpace(selection.ResourceID) != ""
 			if !selection.BuildProbe && (!fixedAccount || bound) {
 				next := selection
 				next.PlaygroundFirst, next.PreferPlayground, next.ExcludedAccountIDs = false, false, nil
 				borrow, borrowIDs, borrowing := borrowRun.borrowable()
 				borrow.PlaygroundFirst, borrow.PreferPlayground, borrow.ExcludedAccountIDs = false, false, nil
+				var keep func(string) bool
+				if ineligible := driveIneligibleFrom(ctx); len(ineligible) > 0 {
+					keep = func(accountID string) bool { return !hasKey(ineligible, accountID) }
+				}
+				pw.fileBound = bound
 				pw.outside = func(blocked map[string]struct{}, by time.Time) []string {
 					if bound {
 						return nil
 					}
-					usable := service.egressUsable(next, next.AllowedAccountIDs, blocked, by)
+					usable := service.egressUsable(next, next.AllowedAccountIDs, blocked, by, keep)
 					if borrowing {
-						usable = append(usable, service.egressUsable(borrow, borrowIDs(), blocked, by)...)
+						usable = append(usable, service.egressUsable(borrow, borrowIDs(), blocked, by, keep)...)
 					}
 					return usable
 				}
@@ -4711,16 +4720,21 @@ func (service *trackedService) acquireLease(
 		avoiding := false
 		if pw.avoids() && len(limitedEgress) > 0 && !fixedAccount && !selection.BuildProbe && pw.outside != nil {
 			by := time.Now().Add(poolWaitCrossWait)
-			usable := func(accountIDs []string) []string {
-				return slices.DeleteFunc(accountIDs, func(accountID string) bool {
-					_, failed := failedWorkers[accountID]
-					return failed || slices.Contains(selection.ExcludedAccountIDs, accountID)
-				})
+			excluded := make(map[string]struct{}, len(selection.ExcludedAccountIDs))
+			for _, accountID := range selection.ExcludedAccountIDs {
+				excluded[accountID] = struct{}{}
 			}
-			here := usable(service.egressUsable(selection, selection.AllowedAccountIDs, limitedEgress, by))
+			keep := func(accountID string) bool {
+				_, failed := failedWorkers[accountID]
+				return !failed && !hasKey(excluded, accountID)
+			}
+			usable := func(accountIDs []string) []string {
+				return slices.DeleteFunc(accountIDs, func(accountID string) bool { return !keep(accountID) })
+			}
+			here := service.egressUsable(selection, selection.AllowedAccountIDs, limitedEgress, by, keep)
 			var lent map[string]struct{}
 			if borrow, borrowIDs, ok := borrowRun.borrowable(); ok {
-				ids := usable(service.egressUsable(borrow, borrowIDs(), limitedEgress, by))
+				ids := service.egressUsable(borrow, borrowIDs(), limitedEgress, by, keep)
 				lent = make(map[string]struct{}, len(ids))
 				for _, accountID := range ids {
 					lent[accountID] = struct{}{}
@@ -5165,7 +5179,7 @@ func (service *trackedService) acquireLease(
 		// 不按 404 返回，也不带改用入口的提示）
 		if ext.onlyExtra() {
 			if until := ext.earliest(ctx); !until.IsZero() {
-				if cooled.exceeded(ctx, until, time.Now()) || budget.failFastOnQuota() {
+				if cooled.exceeded(ctx, until, time.Now()) || budget.failFastOnQuota() || pw.coolingBlocked(until) {
 					return nil, service.pool.AllCoolingErrorFor(ext.borrowSelection(), until)
 				}
 				waitStartedAt := time.Now()
@@ -5191,7 +5205,9 @@ func (service *trackedService) acquireLease(
 			// 其他请求只在整个请求累计的冷却排队加上这次不超过 cooldownQueueLimit、且最早恢复不晚于请求期限时原地等（见 cooling_wait.go）
 			// 冷却中的候选全部只被需要验证账号的冷却挡住时为 Parked（503、不带重试秒数，见 aistudio.AllCoolingErrorFor）；
 			// 有会自行恢复的候选时 Retry-After 取其中最早的，不取 30 天的验证暂停
-			if cooled.exceeded(ctx, groups.EarliestCooldown, now) || budget.failFastOnQuota() {
+			// 响应头还没写出的工具续调等到恢复会越过分界线、越过又多半白等时（出口限流期间只剩受限出口上的账号、号池级裸限流，见 poolWait.coolingBlocked）
+			// 同样在响应头之前返回
+			if cooled.exceeded(ctx, groups.EarliestCooldown, now) || budget.failFastOnQuota() || pw.coolingBlocked(groups.EarliestCooldown) {
 				return nil, service.pool.AllCoolingErrorFor(aistudio.ScopedSelection(ctx, selection), groups.EarliestCooldown)
 			}
 			waitStartedAt := time.Now()
@@ -6237,6 +6253,7 @@ func (service *trackedService) generateForModel(
 		// 先回到没等到关闭的原账号（returnToDeferred：它可能是唯一有 Drive 的账号，等 Worker 恢复后重放），与换号没有可用账号时相同。
 		// 只因恢复出来的历史媒体需要 Drive 时不让请求失败，取不到就换回链接文本（fallBackToLinks）。只用于不固定账号、不限定资源的选号
 		var plan drivePlan
+		var driveIneligible map[string]struct{}
 		if driveRequired && drive.source != nil && selection.AccountID == "" && selection.ResourceID == "" {
 			plan = drive.plan(acquireCtx, selection, attempted, service.workers.ReadyWarmAccountIDs)
 			if plan.exhausted {
@@ -6290,7 +6307,7 @@ func (service *trackedService) generateForModel(
 				}
 				break
 			} else {
-				selection = plan.selection
+				selection, driveIneligible = plan.selection, plan.ineligible
 			}
 		}
 		useImmediate := immediateRetry
@@ -6298,6 +6315,9 @@ func (service *trackedService) generateForModel(
 		// 没等到关闭就换走的原账号在这次选号里仍被排除：选号排队时它的关闭结束、可以重放就提前结束（errWorkerResetReady），
 		// 随后不再排除它、重新选号，不只等其他账号空出槽位（一直排除时原账号关闭完成后也用不上，可能一直等到请求超时）
 		selectCtx := withWorkerResetWake(acquireCtx, deferredReset)
+		if driveIneligible != nil {
+			selectCtx = withDriveIneligible(selectCtx, driveIneligible)
+		}
 		if relay != nil {
 			// 续写运行只用已启动的 Worker（不现场冷启动、不替换空闲 Worker，回答中途等不起冷启动）
 			selectCtx = withoutColdStart(selectCtx)

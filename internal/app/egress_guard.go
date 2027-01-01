@@ -912,34 +912,49 @@ func (service *trackedService) withoutLimitedStandby(groups *aistudio.AccountCan
 }
 
 // filterLimitedStandby 剔除受限出口上的备用账户（aistudio.FilterAccountsByEgress，返回约定相同：没有剔除时 kept 就是 ids）。
-// 由 IP 池分配出口的账户按启动时会分到的出口判断（movableAccounts），不看现在的默认出口：默认出口可能是端口全被占用或冷却时退回的 PROXY、
+// 由 IP 池分配出口的账户按启动时会分到的出口判断（proxyPool.startEgress），不看现在的默认出口：默认出口可能是端口全被占用或冷却时退回的 PROXY、
 // 探测序列上的端口或与别人共用的端口，真正启动时池另分出口（静态独占一个空闲端口、动态用账户自己的会话）。会分到的出口不受限时留下
 // （默认出口受限也留），受限时剔除（默认出口不受限也剔：只有一个端口、正被受限出口上的 Worker 占着时启动出来与它共用，首个请求多半被拒）；
-// 冷启动闸门只看是否由 IP 池分配出口（egressColdStartGate）。先由账户池剔除，再问一次 IP 池（锁不嵌套）
+// 冷启动闸门只看是否由 IP 池分配出口（egressColdStartGate）。先由账户池剔除，再问一次 IP 池（锁不嵌套）。出口限流期间每一轮选号都对全部备用账户
+// 调用（上万个）：没有剔除时不另建切片
 func (service *trackedService) filterLimitedStandby(ids []string, limited map[string]struct{}) (kept []string, removed []string) {
 	kept, removed = service.pool.FilterAccountsByEgress(ids, limited)
-	movable, pooled := service.workers.ipPool().movableAccounts(ids, limited)
-	if len(pooled) == 0 {
+	starts := service.workers.ipPool().startEgress(ids, limited)
+	if starts == nil {
 		return kept, removed
 	}
-	out := make(map[string]struct{}, len(removed))
-	for _, accountID := range removed {
-		out[accountID] = struct{}{}
-	}
-	kept, removed = make([]string, 0, len(ids)), nil
-	for _, accountID := range ids {
-		drop := hasKey(out, accountID)
-		if hasKey(pooled, accountID) {
-			drop = !hasKey(movable, accountID)
+	var out map[string]struct{}
+	if len(removed) > 0 {
+		out = make(map[string]struct{}, len(removed))
+		for _, accountID := range removed {
+			out[accountID] = struct{}{}
 		}
-		if drop {
+	}
+	drop := func(index int) bool {
+		switch starts[index] {
+		case proxyPoolStartLimited:
+			return true
+		case proxyPoolStartOutside:
+			return false
+		}
+		return hasKey(out, ids[index])
+	}
+	dropped := 0
+	for index := range ids {
+		if drop(index) {
+			dropped++
+		}
+	}
+	if dropped == 0 {
+		return ids, nil
+	}
+	kept, removed = make([]string, 0, len(ids)-dropped), make([]string, 0, dropped)
+	for index, accountID := range ids {
+		if drop(index) {
 			removed = append(removed, accountID)
 		} else {
 			kept = append(kept, accountID)
 		}
-	}
-	if len(removed) == 0 {
-		return ids, nil
 	}
 	return kept, removed
 }
