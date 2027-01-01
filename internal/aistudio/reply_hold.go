@@ -46,8 +46,8 @@ func (hold *replyHold) holding() bool {
 	return hold != nil && !hold.released
 }
 
-// admit 把一个放行的事件放进缓冲：这次发送扣住第一个事件时暂停首事件计时，并交给 app 层一个 EventReplyHeld（交不出时返回那个错误：
-// 请求已结束，与直接交出失败时相同）
+// admit 把一个放行的事件放进缓冲：这次发送扣住第一个事件时暂停首事件计时、告诉过载策略（ObserveHeld），并交给 app 层一个 EventReplyHeld
+// （交不出时返回那个错误：请求已结束，与直接交出失败时相同）
 func (hold *replyHold) admit(ctx context.Context, event Event, attemptStarted time.Time, send func(Event) error) error {
 	now := time.Now()
 	event.ReceivedAt = now
@@ -59,6 +59,9 @@ func (hold *replyHold) admit(ctx context.Context, event Event, attemptStarted ti
 	hold.heldAfter = now.Sub(attemptStarted)
 	if clock := firstEventClockFrom(ctx); clock != nil {
 		clock.PauseFirstEvent()
+	}
+	if policy := OverloadPolicyFromContext(ctx); policy != nil {
+		policy.ObserveHeld()
 	}
 	return send(Event{Kind: EventReplyHeld, ReceivedAt: now})
 }

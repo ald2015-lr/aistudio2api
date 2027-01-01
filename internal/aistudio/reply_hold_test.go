@@ -151,9 +151,11 @@ func TestReplyHoldOverloadAfterTextResends(t *testing.T) {
 			if run.sends != 2 {
 				t.Fatalf("发送 %d 次，期望 2", run.sends)
 			}
-			// 两次发送各扣住一次、各交出一个 EventReplyHeld（app 层按收到首个上游事件记成功）；丢弃的那次告诉策略是输出中途的过载
-			if run.held != 2 || policy.discards != 1 || !slices.Equal(policy.midOutput, []bool{true}) {
-				t.Fatalf("扣住提示 %d 个，ObserveDiscard %d 次，ObserveResend 的输出中途 %v", run.held, policy.discards, policy.midOutput)
+			// 两次发送各扣住一次、各交出一个 EventReplyHeld（app 层按收到首个上游事件记成功）；丢弃的那次告诉策略是输出中途的过载。
+			// 每次扣住都先同步告诉策略（H），在这次发送的丢弃（D）与重发前的记录（R）之前：app 层据此让成功先于这次发送自己的过载记入判定
+			if run.held != 2 || policy.discards != 1 || !slices.Equal(policy.midOutput, []bool{true}) || policy.calls != "HDRH" {
+				t.Fatalf("扣住提示 %d 个，ObserveDiscard %d 次，ObserveResend 的输出中途 %v，调用顺序 %s（期望 HDRH）",
+					run.held, policy.discards, policy.midOutput, policy.calls)
 			}
 			got := shape(run.events)
 			want := []string{"text:hi", "usage:", "finish:finish=stop"}
@@ -665,9 +667,9 @@ func TestReplyHoldRoundsUndeliver(t *testing.T) {
 		strings.Contains(segments[0], ",d,") || strings.Contains(segments[1], ",d,") || !strings.Contains(segments[2], ",d,") {
 		t.Fatalf("发送 %d 次，事件 %s，中断记录 %s", upstream.calls(), replyShapes(got), record.String())
 	}
-	// 第 1 次是输出中途的过载，第 2 次是首事件之前的过载（记它时计入过载耗时的估计）
-	if !slices.Equal(policy.midOutput, []bool{true, false}) {
-		t.Fatalf("ObserveResend 的输出中途 %v，期望 [true false]", policy.midOutput)
+	// 第 1 次是输出中途的过载，第 2 次是首事件之前的过载（记它时计入过载耗时的估计）；第 2 次没有扣住任何事件，不调 ObserveHeld
+	if !slices.Equal(policy.midOutput, []bool{true, false}) || policy.calls != "HDRRH" {
+		t.Fatalf("ObserveResend 的输出中途 %v（期望 [true false]），调用顺序 %s（期望 HDRRH）", policy.midOutput, policy.calls)
 	}
 }
 

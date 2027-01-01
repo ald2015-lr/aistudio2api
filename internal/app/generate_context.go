@@ -257,7 +257,8 @@ type generateContext struct {
 	// autoTools 为这次运行里生成服务扣住上游事件只可能来自自动打开内置工具的观察器（见 setAutoToolsHold、autoToolsHolding）：扣住期间到期时错误
 	// 文本据此换掉“等待工具调用”的说法；long- 第一轮扣住期间到期时与 full- 一样只结束这一轮（扣住的思考先放出、断点续写，与 off 相同）
 	autoTools bool
-	// replyHold 为这次尝试可能由生成服务的非流式交出前扣住（见 aistudio/reply_hold.go、setReplyHold）：只改扣住期间期限到期时错误文本的说法
+	// replyHold 为这次尝试已收到 EventReplyHeld（生成服务的非流式交出前扣住了某次发送的第一个事件，见 aistudio/reply_hold.go、setReplyHold）：
+	// 尝试开始时清零、收到提示时置真，只改扣住期间期限到期时错误文本的说法
 	replyHold bool
 	// held 为首事件前生成服务扣住了上游已经返回的事件（见 holdUpstream）：期限（deadline）为总时长上限，计时器按上游活动判空闲；
 	// heldSince 为这次扣住的开始时刻，heldProgress 为最近一次新的发送（扣住开始、同一尝试内重新生成，见 touchHold），
@@ -866,7 +867,8 @@ func (c *generateContext) setFullOutput(full bool) {
 	c.mu.Unlock()
 }
 
-// setReplyHold 记下这次尝试可能由生成服务的非流式交出前扣住（每次尝试发送之前设置，只改扣住期间期限到期时错误文本的说法）。nil 安全
+// setReplyHold 记下这次尝试是否已由生成服务的非流式交出前扣住（尝试开始时置假，收到 EventReplyHeld 时置真；只改扣住期间期限到期时错误文本的
+// 说法）。nil 安全
 func (c *generateContext) setReplyHold(reply bool) {
 	if c == nil {
 		return

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -296,24 +297,31 @@ type overloadAttemptPolicy struct {
 	bypass     bool
 	probe      bool
 	tightened  bool
+	// started 为这次尝试的开始（第一次发送的开始，见 lastSend）
+	started time.Time
 	// resends 为这次尝试里同账号重发前被放弃的过载次数，resentAt 为最后一次重发的时刻（UnixNano，0 为没有）
 	resends  atomic.Int32
 	resentAt atomic.Int64
 	// discarded 为最近一次发送的过载发生在输出中途（生成服务丢弃了扣住的非流式输出，见 ObserveDiscard），由记它的 ObserveResend 或 app 层取走
 	discarded atomic.Bool
+	// heldPending 为生成服务扣住了一次发送的第一个事件（ObserveHeld）、这次发送在收到首个上游事件时的成功还没记进判定：app 层收到
+	// EventReplyHeld 时（heldSucceeded）或之后同账号重发前的 ObserveResend（先于它要记的过载）谁先拿到锁谁记。EventReplyHeld 经事件流交给
+	// app 层的协程，ObserveResend 在生成服务的协程里，没有这把锁时过载可能先记（刹车误成立、随即被这个成功解除）。resentAt 也在锁下更新
+	heldMu      sync.Mutex
+	heldPending bool
 }
 
 var _ aistudio.OverloadPolicy = (*overloadAttemptPolicy)(nil)
 
-// policy 返回这次尝试的同账号重发策略（partition 为租约账号的家分区）；功能关闭时为 nil（不挂，重发与原先相同）
-func (run *overloadRun) policy(partition aistudio.PoolScope, accountID string) *overloadAttemptPolicy {
+// policy 返回这次尝试的同账号重发策略（partition 为租约账号的家分区，started 为这次尝试的开始）；功能关闭时为 nil（不挂，重发与原先相同）
+func (run *overloadRun) policy(partition aistudio.PoolScope, accountID string, started time.Time) *overloadAttemptPolicy {
 	if run == nil {
 		return nil
 	}
 	return &overloadAttemptPolicy{
 		guard: run.guard, model: run.model, partitions: run.servable(), filtered: run.filtered, partition: overloadPartitionOf(partition),
 		accountID: accountID, requestID: run.requestID, hold: run.hold,
-		bypass: run.bypass, probe: run.ticket != nil, tightened: run.tightened,
+		bypass: run.bypass, probe: run.ticket != nil, tightened: run.tightened, started: started,
 	}
 }
 
@@ -334,8 +342,19 @@ func (policy *overloadAttemptPolicy) AllowSameAccountResend() bool {
 }
 
 // ObserveResend 记一次同账号重发前被放弃的过载（elapsed 为这次发送的耗时）：计入判定（可能就此成立刹车），次数与时刻留给 app 层。
-// 刚丢弃过扣住的非流式输出时按输出中途的过载记（不计入过载耗时的估计）
+// 刚丢弃过扣住的非流式输出时按输出中途的过载记（不计入过载耗时的估计）；这次发送扣住时的成功 app 层还没记时先在这里记（见 heldPending）。
+// 试探请求不在同账号重发（AllowSameAccountResend），不会走到这里；万一走到，成功留给 app 层记（试探票的结论只在 app 层的协程里改）
 func (policy *overloadAttemptPolicy) ObserveResend(rpc *aistudio.RPCError, elapsed time.Duration) {
+	policy.heldMu.Lock()
+	defer policy.heldMu.Unlock()
+	if policy.heldPending && !policy.probe {
+		policy.heldPending = false
+		origin := overloadOriginInflight
+		if policy.bypass {
+			origin = overloadOriginTrace
+		}
+		policy.guard.observeSuccess(policy.partition, policy.model, policy.accountID, policy.requestID, policy.lastSend(policy.started), origin)
+	}
 	now := policy.guard.clock()
 	policy.resends.Add(1)
 	policy.resentAt.Store(now.UnixNano())
@@ -347,6 +366,28 @@ func (policy *overloadAttemptPolicy) ObserveResend(rpc *aistudio.RPCError, elaps
 // 不计入过载耗时的估计
 func (policy *overloadAttemptPolicy) ObserveDiscard() {
 	policy.discarded.Store(true)
+}
+
+// ObserveHeld 记下生成服务扣住了一次发送的第一个事件（上游已响应）：这次发送的成功待记（见 heldPending）
+func (policy *overloadAttemptPolicy) ObserveHeld() {
+	policy.heldMu.Lock()
+	policy.heldPending = true
+	policy.heldMu.Unlock()
+}
+
+// heldSucceeded 在 app 层收到 EventReplyHeld 时调用：扣住的发送的成功还没记（ObserveResend 没有先记）时按最后一次发送的开始交给 record 记
+// （record 在锁内运行，之后的 ObserveResend 等它记完）。nil 上直接按 started 记
+func (policy *overloadAttemptPolicy) heldSucceeded(started time.Time, record func(time.Time)) {
+	if policy == nil {
+		record(started)
+		return
+	}
+	policy.heldMu.Lock()
+	defer policy.heldMu.Unlock()
+	if policy.heldPending {
+		policy.heldPending = false
+		record(policy.lastSend(started))
+	}
 }
 
 // takeDiscarded 取走“最近一次发送的过载发生在输出中途”（app 层记这次尝试最后的过载时用）。nil 上为假

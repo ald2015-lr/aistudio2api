@@ -6966,7 +6966,7 @@ func (service *trackedService) generateForModel(
 		})
 		attemptCtx = aistudio.ContextWithRegenerationBudget(attemptCtx, regenerations)
 		// 流尾的模型过载在同账号重发前按过载策略决定（过载收紧中、刹车中与试探时不重发，见 overload_run.go）；功能关闭时不挂，与原先相同
-		attemptPolicy := overload.policy(leasePartition, request.AccountID)
+		attemptPolicy := overload.policy(leasePartition, request.AccountID, attemptStartedAt)
 		if attemptPolicy != nil {
 			attemptCtx = aistudio.ContextWithOverloadPolicy(attemptCtx, attemptPolicy)
 		}
@@ -7086,10 +7086,13 @@ func (service *trackedService) generateForModel(
 				_ = firstEvent.stop()
 			}, func() {
 				// 生成服务的非流式交出前扣住了这次发送的第一个事件（上游已经响应，首事件计时已暂停）：过载判定与额度试探在这一刻按收到首个上游
-				// 事件记成功（刹车解除、试探出结论、判定样本的时刻与不扣住时相同；之后丢弃重发时那次过载另记），之后的说法按扣住写。每次发送各记一次
+				// 事件记成功（刹车解除、试探出结论、判定样本的时刻与不扣住时相同；之后丢弃重发时那次过载另记），之后的说法按扣住写。每次发送各记一次：
+				// 同账号重发前的 ObserveResend 先到时判定的成功已由它先于那次过载记下，这里不重复（见 overloadAttemptPolicy.heldPending）
 				replyHeld, heldResponded = true, true
 				phase.setReplyHold(true)
-				overload.succeeded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt))
+				attemptPolicy.heldSucceeded(attemptStartedAt, func(started time.Time) {
+					overload.succeeded(leasePartition, request.AccountID, started)
+				})
 				probe.succeeded()
 			})
 			if firstEventDelayed && err == nil {

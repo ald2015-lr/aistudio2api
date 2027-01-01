@@ -139,6 +139,10 @@ type OverloadPolicy interface {
 	// 之后记它（ObserveResend，或 app 层的换号规则）时只计入过载比例，不计入过载耗时的估计（那是流式请求判断扣住响应头的时间够不够再试一次用的，
 	// 输出中途的过载与它无关）
 	ObserveDiscard()
+	// ObserveHeld 在非流式交出前扣住一次发送的第一个事件时（见 reply_hold.go）、交出 EventReplyHeld 之前同步调用：上游已经响应，这次发送在收到
+	// 首个上游事件时的成功还没交给 app 层。app 层据此保证这次发送的成功先于它自己之后的过载（ObserveResend 与 EventReplyHeld 分处两个协程，
+	// 没有别的先后）记入判定
+	ObserveHeld()
 }
 
 type overloadPolicyKey struct{}

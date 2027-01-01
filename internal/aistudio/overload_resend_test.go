@@ -13,7 +13,7 @@ import (
 // 原样重发；允许时被放弃的那次交给 ObserveResend 计入判定；不允许时不重发、不占重新生成次数，写一行说明交出错误。没挂策略时与原先相同
 
 // fakeOverloadPolicy 为测试用的策略：allow 为是否允许同账号重发，observed 记下 ObserveResend 收到的错误码与耗时，discards 为 ObserveDiscard 的次数，
-// midOutput 为每次 ObserveResend 之前是否刚丢弃过扣住的输出
+// midOutput 为每次 ObserveResend 之前是否刚丢弃过扣住的输出，calls 为 ObserveHeld（H）、ObserveDiscard（D）、ObserveResend（R）的调用顺序
 type fakeOverloadPolicy struct {
 	mu        sync.Mutex
 	allow     bool
@@ -22,6 +22,7 @@ type fakeOverloadPolicy struct {
 	discards  int
 	pending   bool
 	midOutput []bool
+	calls     string
 }
 
 func (policy *fakeOverloadPolicy) ObserveDiscard() {
@@ -29,6 +30,13 @@ func (policy *fakeOverloadPolicy) ObserveDiscard() {
 	defer policy.mu.Unlock()
 	policy.discards++
 	policy.pending = true
+	policy.calls += "D"
+}
+
+func (policy *fakeOverloadPolicy) ObserveHeld() {
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	policy.calls += "H"
 }
 
 func (policy *fakeOverloadPolicy) AllowSameAccountResend() bool {
@@ -46,6 +54,7 @@ func (policy *fakeOverloadPolicy) ObserveResend(err *RPCError, elapsed time.Dura
 	policy.elapsed = append(policy.elapsed, elapsed)
 	policy.midOutput = append(policy.midOutput, policy.pending)
 	policy.pending = false
+	policy.calls += "R"
 }
 
 func (policy *fakeOverloadPolicy) observations() []int64 {

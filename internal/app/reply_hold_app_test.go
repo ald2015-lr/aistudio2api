@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -173,11 +174,17 @@ func (transport *heldTransport) snapshot() []overloadSend {
 // heldEnv 同 newOverloadBubbleEnv，上游换成 heldTransport（REQUEST_TIMEOUT=15m，FIRST_EVENT_TIMEOUT=0）
 func heldEnv(t *testing.T, transport *heldTransport, retry int, pause time.Duration, accounts ...string) *overloadEnv {
 	t.Helper()
+	return heldEnvWith(t, transport, catalogTestRow(testRuntimeModel, 0.7), retry, pause, accounts...)
+}
+
+// heldEnvWith 同 heldEnv，模型目录用 row
+func heldEnvWith(t *testing.T, transport *heldTransport, row []any, retry int, pause time.Duration, accounts ...string) *overloadEnv {
+	t.Helper()
 	client, err := aistudio.NewClient(aistudio.ClientOptions{Transport: &catalogRPCTransport{}, Protected: transport})
 	if err != nil {
 		t.Fatal(err)
 	}
-	catalog, err := aistudio.ParseModelCatalogRaw([]byte(catalogTestRaw(t, catalogTestRow(testRuntimeModel, 0.7))))
+	catalog, err := aistudio.ParseModelCatalogRaw([]byte(catalogTestRaw(t, row)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -581,4 +588,257 @@ func TestReplyHoldAppSuccessSampledAtArrival(t *testing.T) {
 			})
 		})
 	}
+}
+
+// 同一次发送的正文与流尾码 14 在同一次读取里到达：扣住第一个事件后生成服务不等 app 层就丢弃、同账号重发（ObserveResend 在生成服务的协程里，
+// EventReplyHeld 经事件流交给 app 层的协程）。判定样本仍是这次发送的成功在前、它自己的过载在后（overloadAttemptPolicy.heldPending），
+// 窗口里差一个过载就成立刹车时不因先后颠倒误成立、随即被这个成功解除。先后取决于调度，各重复 10 次
+func TestReplyHoldAppSuccessBeforeOwnOverload(t *testing.T) {
+	script := func(index int) []heldStep {
+		if index == 1 {
+			return []heldStep{{time.Second, "[[" + heldFirstFrame + "]," + heldTrailer14 + "]"}}
+		}
+		return []heldStep{{time.Second, "[[" + heldTextFrame + "," + heldStopFrame + "]]"}}
+	}
+	t.Run("样本顺序", func(t *testing.T) {
+		for run := range 10 {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &heldTransport{script: script}
+				env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+				response := env.chat(t, false)
+				sends := transport.snapshot()
+				if response.status != http.StatusOK || len(sends) != 2 || sends[0].account != sends[1].account {
+					t.Fatalf("status=%d 发送 %d 次 body=%s", response.status, len(sends), response.body)
+				}
+				order := ""
+				env.guard.mu.Lock()
+				if key := env.guard.keys[overloadKeyOf(aistudio.PoolScopeNormal)]; key != nil {
+					for index := 0; index < key.recentCount; index++ {
+						order += map[bool]string{true: "O", false: "S"}[key.recent[index].overload]
+					}
+				}
+				env.guard.mu.Unlock()
+				if order != "SOS" {
+					t.Fatalf("第 %d 次：判定样本顺序 %s，期望 SOS（第 1 次发送的成功、它的过载、第 2 次的成功）", run, order)
+				}
+			})
+		}
+	})
+	t.Run("不误成立刹车", func(t *testing.T) {
+		for run := range 10 {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &heldTransport{script: script}
+				env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+				now := time.Now()
+				for index := range 4 {
+					env.guard.observeOverload(aistudio.PoolScopeNormal, testRuntimeModel, fmt.Sprintf("seed-%d@example.com", index%2),
+						fmt.Sprintf("seed-req-%d", index%2), now.Add(-500*time.Millisecond), overloadRPC())
+				}
+				response := env.chat(t, false)
+				if response.status != http.StatusOK {
+					t.Fatalf("status=%d body=%s", response.status, response.body)
+				}
+				if tripped := overloadLogged(env.service, "模型过载，暂停新请求"); tripped != 0 {
+					t.Fatalf("第 %d 次：刹车成立 %d 次（按进行中的请求成功解除 %d 次）", run, tripped,
+						overloadLogged(env.service, "模型过载暂停解除", "进行中的请求成功"))
+				}
+			})
+		}
+	})
+}
+
+// FIRST_EVENT_TIMEOUT=30s：第 1 次发送 1s 出正文、41s 流尾码 14（丢弃），同账号重发照样重新起算首事件计时。EventReplyHeld 不是首事件，
+// 不停计时（停了之后 RestartFirstEvent 返回假，重发按取消处理、换号失败）
+func TestReplyHoldAppMarkerKeepsFirstEventClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(index int) []heldStep {
+			if index == 1 {
+				return []heldStep{{time.Second, "[[" + heldFirstFrame}, {40 * time.Second, "]," + heldTrailer14 + "]"}}
+			}
+			return []heldStep{{time.Second, "[[" + heldTextFrame + "," + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+		env.service.firstEventTimeout.Store(int64(30 * time.Second))
+		response := env.chat(t, false)
+		sends := transport.snapshot()
+		if response.status != http.StatusOK || len(sends) != 2 || sends[0].account != sends[1].account {
+			t.Fatalf("status=%d 发送 %d 次（应同账号重发 1 次）body=%s", response.status, len(sends), response.body)
+		}
+	})
+}
+
+// 额度试探学习期中，上游 2s 返回首个事件、60s 写完：非流式扣住时也在收到首个上游事件的那一刻按成功退出学习期（10s 时已退出，与流式相同），
+// 不是写完之后，更不是因为交出时跳过而永远不记
+func TestReplyHoldAppQuotaProbeAtArrival(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run(map[bool]string{true: "流式", false: "非流式"}[stream], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &heldTransport{script: func(int) []heldStep {
+					return []heldStep{{2 * time.Second, "[[" + heldFirstFrame}, {58 * time.Second, "," + heldStopFrame + "]]"}}
+				}}
+				env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+				env.service.setQuotaProbeLimit(1)
+				guard := env.service.quotaProbeGuard()
+				keys := []gateKey{{partition: aistudio.PoolScopeAll, model: testRuntimeModel}, {partition: aistudio.PoolScopeNormal, model: testRuntimeModel}}
+				for _, key := range keys {
+					guard.observeDaily(key)
+				}
+				learning := func() int {
+					count := 0
+					for _, status := range guard.snapshot() {
+						for _, key := range keys {
+							if status.key == key && status.state == "learning" {
+								count++
+							}
+						}
+					}
+					return count
+				}
+				if got := learning(); got != 2 {
+					t.Fatalf("学习期的键 %d 个，期望 2", got)
+				}
+				done := make(chan overloadResponse, 1)
+				go func() { done <- env.chat(t, stream) }()
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				at10 := learning()
+				response := <-done
+				if response.status != http.StatusOK || at10 != 1 {
+					t.Fatalf("10s 时学习期的键 %d 个（应已有一个按成功退出），status=%d，结束后 %d 个", at10, response.status, learning())
+				}
+			})
+		})
+	}
+}
+
+// 同一次尝试里：第 1 次发送输出中途码 14（丢弃、同账号重发，按输出中途记）、第 2 次 3s 没有输出就码 14（首事件之前的过载，计入过载耗时的
+// 估计）、第 3 次成功。“输出中途”只作用于丢弃的那一次（ObserveResend 取走），第 2 次的 3s 进过载耗时
+func TestReplyHoldAppDiscardFlagConsumedByResend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(index int) []heldStep {
+			switch index {
+			case 1:
+				return []heldStep{{time.Second, "[[" + heldFirstFrame}, {40 * time.Second, "]," + heldTrailer14 + "]"}}
+			case 2:
+				return []heldStep{{3 * time.Second, "[[]," + heldTrailer14 + "]"}}
+			}
+			return []heldStep{{time.Second, "[[" + heldTextFrame + "," + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, time.Second, switchTestIDs(3)...)
+		response := env.chat(t, false)
+		sends := transport.snapshot()
+		if response.status != http.StatusOK || len(sends) != 3 || sends[0].account != sends[1].account {
+			t.Fatalf("status=%d 发送 %d 次 body=%s", response.status, len(sends), response.body)
+		}
+		count, first := 0, time.Duration(0)
+		env.guard.mu.Lock()
+		if key := env.guard.keys[overloadKeyOf(aistudio.PoolScopeNormal)]; key != nil {
+			if count = key.durationCount; count > 0 {
+				first = key.durations[0]
+			}
+		}
+		env.guard.mu.Unlock()
+		if count != 1 || first < 2*time.Second || first > 4*time.Second {
+			t.Fatalf("过载耗时样本 %d 个（首个 %s），期望只有第 2 次发送的约 3s", count, first)
+		}
+	})
+}
+
+// 同账号重发之后那次发送的成功按重发的时刻分桶（lastSend），不按这次尝试的开始：第 1 次 1s 出正文、41s 码 14（丢弃），第 2 次 1s 写完
+func TestReplyHoldAppHeldSuccessUsesLastSend(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(index int) []heldStep {
+			if index == 1 {
+				return []heldStep{{time.Second, "[[" + heldFirstFrame}, {40 * time.Second, "]," + heldTrailer14 + "]"}}
+			}
+			return []heldStep{{time.Second, "[[" + heldTextFrame + "," + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+		response := env.chat(t, false)
+		sends := transport.snapshot()
+		if response.status != http.StatusOK || len(sends) != 2 {
+			t.Fatalf("status=%d 发送 %d 次", response.status, len(sends))
+		}
+		want := overloadBucketIndex(sends[1].at, env.guard.params.bucket)
+		found := false
+		env.guard.mu.Lock()
+		if key := env.guard.keys[overloadKeyOf(aistudio.PoolScopeNormal)]; key != nil {
+			for _, slot := range key.starts {
+				found = found || slot.index >= want-1 && slot.index <= want && slot.successes > 0
+			}
+		}
+		env.guard.mu.Unlock()
+		if !found {
+			t.Fatalf("第 2 次发送的成功样本不在重发时刻的桶 %d 里", want)
+		}
+	})
+}
+
+// full- 的排查记录照旧按放出的时刻记事件（只有非流式交出前扣住按上游到达的时刻）：首个事件 2s 到、37s 写完，full- 写完时一次放出
+func TestReplyHoldAppFullTraceKeepsReleaseTimes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(int) []heldStep {
+			return []heldStep{{2 * time.Second, "[[" + heldFirstFrame}, {25 * time.Second, "," + heldTextFrame},
+				{10 * time.Second, "," + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+		trace := aistudio.NewTrace()
+		trace.Activate()
+		request := overloadTestRequest("req-full-trace")
+		request.FullOutput, request.LongOutputDefaultTokens = true, 356
+		events, err := env.service.Generate(aistudio.ContextWithTrace(env.service.lifecycle, trace), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for event := range events {
+			if event.Kind == aistudio.EventError {
+				t.Fatalf("生成失败：%v", event.Err)
+			}
+		}
+		raw, err := trace.Finish()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var data struct {
+			Reply struct {
+				FirstEventMS float64 `json:"first_event_ms"`
+			} `json:"reply"`
+		}
+		if err := json.Unmarshal(raw, &data); err != nil {
+			t.Fatal(err)
+		}
+		if data.Reply.FirstEventMS < 30000 {
+			t.Fatalf("full- 排查记录的首个事件 %.0fms，期望按放出的时刻（约 37000）", data.Reply.FirstEventMS)
+		}
+	})
+}
+
+// 每次尝试开始时清掉上一次尝试的扣住说法：过载收紧中（OVERLOAD_PAUSE=0、分区已收紧），第 1 次尝试正文之后码 14（丢弃，收紧中不在同账号重发）、
+// 换号后第 2 次尝试只有思考（自动打开内置工具的观察器扣住等正文，没有非流式扣住提示）之后 16 分钟没有动静：到期错误按第 2 次写
+// 自动打开内置工具的说法，不沿用第 1 次的非流式扣住
+func TestReplyHoldAppWordingResetPerAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(index int) []heldStep {
+			if index == 1 {
+				return []heldStep{{time.Second, "[[" + autoGoldenThought}, {time.Second, "," + heldTextFrame}, {40 * time.Second, "]," + heldTrailer14 + "]"}}
+			}
+			return []heldStep{{time.Second, "[[" + autoGoldenThought}, {16 * time.Minute, "," + heldStopFrame + "]]"}}
+		}}
+		row := catalogTestRow(testRuntimeModel, 0.7)
+		row[6], row[64] = 8192, []int{1, 9, 10, 12, 13}
+		env := heldEnvWith(t, transport, row, 1, 0, switchTestIDs(2)...)
+		env.service.setAutoBuiltinTools("early")
+		env.guard.mu.Lock()
+		key := env.guard.keyLocked(overloadKeyOf(aistudio.PoolScopeNormal), time.Now())
+		key.hot, key.hotSince, key.lastSeen = true, time.Now(), time.Now()
+		env.guard.hotKeys.Add(1)
+		env.guard.mu.Unlock()
+		response := env.chat(t, false)
+		sends := transport.snapshot()
+		text := env.last(t, 1).Error
+		if response.status != http.StatusGatewayTimeout || len(sends) != 2 || sends[0].account == sends[1].account ||
+			!strings.Contains(text, "自动打开内置工具扣住思考") {
+			t.Fatalf("status=%d 发送 %d 次 error=%q（期望换号后按自动打开内置工具的说法到期）", response.status, len(sends), text)
+		}
+	})
 }
