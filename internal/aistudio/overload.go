@@ -140,8 +140,8 @@ type OverloadPolicy interface {
 	// 输出中途的过载与它无关）
 	ObserveDiscard()
 	// ObserveHeld 在非流式交出前扣住一次发送的第一个事件时（见 reply_hold.go）、交出 EventReplyHeld 之前同步调用：上游已经响应，这次发送在收到
-	// 首个上游事件时的成功还没交给 app 层。app 层据此保证这次发送的成功先于它自己之后的过载（ObserveResend 与 EventReplyHeld 分处两个协程，
-	// 没有别的先后）记入判定
+	// 首个上游事件时的成功还没交给 app 层。app 层据此保证这次发送的成功先于之后的重发判断（AllowSameAccountResend）与它自己的过载
+	// （ObserveResend）记入判定（这两个与 EventReplyHeld 分处两个协程，没有别的先后）
 	ObserveHeld()
 }
 

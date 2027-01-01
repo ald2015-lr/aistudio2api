@@ -6971,9 +6971,9 @@ func (service *trackedService) generateForModel(
 			attemptCtx = aistudio.ContextWithOverloadPolicy(attemptCtx, attemptPolicy)
 		}
 		// replyHeld 为这次尝试的发送已由生成服务的非流式交出前扣住（aistudio/reply_hold.go：收到过 EventReplyHeld）：交给这里的首个事件在这次发送
-		// 结束时才到，进度日志与扣住期间期限到期时的错误按它写；heldResponded 为这次尝试已按扣住时的 EventReplyHeld 记过过载判定与额度试探的
-		// 成功（收到首个事件时不再重复记）
-		replyHeld, heldResponded := false, false
+		// 结束时才到，进度日志与扣住期间期限到期时的错误按它写。最后一次发送扣住过时（attemptPolicy.finalSendHeld）它的过载判定与额度试探的
+		// 成功已在扣住时记过，收到首个事件时不再重复记
+		replyHeld := false
 		phase.setReplyHold(false)
 		regenerationsBefore = regenerations.Used()
 		// 重新生成与续写回退的重发各自重新起算首事件计时，剩余不够再来一次时不重新生成（见 aistudio/regenerate.go）
@@ -7086,9 +7086,9 @@ func (service *trackedService) generateForModel(
 				_ = firstEvent.stop()
 			}, func() {
 				// 生成服务的非流式交出前扣住了这次发送的第一个事件（上游已经响应，首事件计时已暂停）：过载判定与额度试探在这一刻按收到首个上游
-				// 事件记成功（刹车解除、试探出结论、判定样本的时刻与不扣住时相同；之后丢弃重发时那次过载另记），之后的说法按扣住写。每次发送各记一次：
-				// 同账号重发前的 ObserveResend 先到时判定的成功已由它先于那次过载记下，这里不重复（见 overloadAttemptPolicy.heldPending）
-				replyHeld, heldResponded = true, true
+				// 事件记成功（刹车解除、试探出结论、判定样本的时刻与不扣住时相同；之后丢弃重发时那次过载另记），之后的说法按扣住写。扣住的每次发送
+				// 各记一次：生成服务判断同账号重发或记重发前的过载时先到，判定的成功已由它先记下，这里不重复（见 overloadAttemptPolicy.heldPending）
+				replyHeld = true
 				phase.setReplyHold(true)
 				attemptPolicy.heldSucceeded(attemptStartedAt, func(started time.Time) {
 					overload.succeeded(leasePartition, request.AccountID, started)
@@ -7184,8 +7184,9 @@ func (service *trackedService) generateForModel(
 				pauses.succeeded(request.AccountID, accountLabel, probeAttempt)
 			}
 			// 模型过载：计入成功，该分区在刹车中即解除（试探成功、进行中的请求成功或排查请求成功）；额度试探：该键任何一次成功（借自补充池的除外）
-			// 立即退出学习期、解除暂停，占着的名额以成功出结论。非流式交出前扣住时已在扣住第一个事件的那一刻记过（见 firstGenerateEvent 的 onHeld）
-			if !heldResponded {
+			// 立即退出学习期、解除暂停，占着的名额以成功出结论。最后一次发送由非流式交出前扣住时已在扣住第一个事件的那一刻记过（见 firstGenerateEvent
+			// 的 onHeld）；丢弃重发之后最后一次发送没有扣住任何事件（只回了结束帧）时照常在这里记
+			if !attemptPolicy.finalSendHeld() {
 				overload.succeeded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt))
 				probe.succeeded()
 			}

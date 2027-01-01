@@ -305,10 +305,14 @@ type overloadAttemptPolicy struct {
 	// discarded 为最近一次发送的过载发生在输出中途（生成服务丢弃了扣住的非流式输出，见 ObserveDiscard），由记它的 ObserveResend 或 app 层取走
 	discarded atomic.Bool
 	// heldPending 为生成服务扣住了一次发送的第一个事件（ObserveHeld）、这次发送在收到首个上游事件时的成功还没记进判定：app 层收到
-	// EventReplyHeld 时（heldSucceeded）或之后同账号重发前的 ObserveResend（先于它要记的过载）谁先拿到锁谁记。EventReplyHeld 经事件流交给
-	// app 层的协程，ObserveResend 在生成服务的协程里，没有这把锁时过载可能先记（刹车误成立、随即被这个成功解除）。resentAt 也在锁下更新
+	// EventReplyHeld 时（heldSucceeded）或生成服务之后判断同账号重发（AllowSameAccountResend，先于它读判定的状态）、记重发前的过载
+	// （ObserveResend，先于它要记的过载）时谁先拿到锁谁记。EventReplyHeld 经事件流交给 app 层的协程，后两者在生成服务的协程里，没有这把锁时
+	// 过载可能先记（刹车误成立、随即被这个成功解除），重发的判断也可能读到这个成功本该解除的刹车（同样的上游，换号或以 503 结束还是同账号重发
+	// 看调度）。heldLast 为这次尝试最后一次发送扣住过（它的成功按上面记过，交出首个事件时不再重复记），ObserveResend 开始新的发送时清掉。
+	// resentAt 也在锁下更新
 	heldMu      sync.Mutex
 	heldPending bool
+	heldLast    bool
 }
 
 var _ aistudio.OverloadPolicy = (*overloadAttemptPolicy)(nil)
@@ -334,6 +338,10 @@ func (policy *overloadAttemptPolicy) AllowSameAccountResend() bool {
 	case policy.probe || policy.tightened:
 		return false
 	}
+	// 这次发送扣住时的成功还没记时先记：重发的判断与不扣住时一样，读到的状态已含这个成功（刹车中即已解除）
+	policy.heldMu.Lock()
+	policy.flushHeldLocked()
+	policy.heldMu.Unlock()
 	partitions := policy.partitions
 	if !policy.filtered && len(partitions) > 1 {
 		partitions = policy.guard.servablePartitions(partitions, policy.model)
@@ -342,19 +350,12 @@ func (policy *overloadAttemptPolicy) AllowSameAccountResend() bool {
 }
 
 // ObserveResend 记一次同账号重发前被放弃的过载（elapsed 为这次发送的耗时）：计入判定（可能就此成立刹车），次数与时刻留给 app 层。
-// 刚丢弃过扣住的非流式输出时按输出中途的过载记（不计入过载耗时的估计）；这次发送扣住时的成功 app 层还没记时先在这里记（见 heldPending）。
-// 试探请求不在同账号重发（AllowSameAccountResend），不会走到这里；万一走到，成功留给 app 层记（试探票的结论只在 app 层的协程里改）
+// 刚丢弃过扣住的非流式输出时按输出中途的过载记（不计入过载耗时的估计）；这次发送扣住时的成功还没记时先在这里记（见 heldPending）
 func (policy *overloadAttemptPolicy) ObserveResend(rpc *aistudio.RPCError, elapsed time.Duration) {
 	policy.heldMu.Lock()
 	defer policy.heldMu.Unlock()
-	if policy.heldPending && !policy.probe {
-		policy.heldPending = false
-		origin := overloadOriginInflight
-		if policy.bypass {
-			origin = overloadOriginTrace
-		}
-		policy.guard.observeSuccess(policy.partition, policy.model, policy.accountID, policy.requestID, policy.lastSend(policy.started), origin)
-	}
+	policy.flushHeldLocked()
+	policy.heldLast = false
 	now := policy.guard.clock()
 	policy.resends.Add(1)
 	policy.resentAt.Store(now.UnixNano())
@@ -368,11 +369,36 @@ func (policy *overloadAttemptPolicy) ObserveDiscard() {
 	policy.discarded.Store(true)
 }
 
-// ObserveHeld 记下生成服务扣住了一次发送的第一个事件（上游已响应）：这次发送的成功待记（见 heldPending）
+// flushHeldLocked 在生成服务的协程里记还没记的扣住时的成功（调用方持有 heldMu）：按最后一次发送的开始，来源为排查请求或进行中的请求。
+// 试探请求不在同账号重发（AllowSameAccountResend 在这之前返回），不会走到这里；万一走到，成功留给 app 层记（试探票的结论只在 app 层的协程里改）
+func (policy *overloadAttemptPolicy) flushHeldLocked() {
+	if !policy.heldPending || policy.probe {
+		return
+	}
+	policy.heldPending = false
+	origin := overloadOriginInflight
+	if policy.bypass {
+		origin = overloadOriginTrace
+	}
+	policy.guard.observeSuccess(policy.partition, policy.model, policy.accountID, policy.requestID, policy.lastSend(policy.started), origin)
+}
+
+// ObserveHeld 记下生成服务扣住了一次发送的第一个事件（上游已响应）：这次发送的成功待记（见 heldPending），这次发送扣住过（heldLast）
 func (policy *overloadAttemptPolicy) ObserveHeld() {
 	policy.heldMu.Lock()
-	policy.heldPending = true
+	policy.heldPending, policy.heldLast = true, true
 	policy.heldMu.Unlock()
+}
+
+// finalSendHeld 判断这次尝试最后一次发送扣住过：它的判定成功已在扣住时记过，交出首个事件时不再重复记。最后一次发送没有扣住任何事件
+// （比如丢弃重发之后只回了结束帧）时为假，照常记。nil 上为假
+func (policy *overloadAttemptPolicy) finalSendHeld() bool {
+	if policy == nil {
+		return false
+	}
+	policy.heldMu.Lock()
+	defer policy.heldMu.Unlock()
+	return policy.heldLast
 }
 
 // heldSucceeded 在 app 层收到 EventReplyHeld 时调用：扣住的发送的成功还没记（ObserveResend 没有先记）时按最后一次发送的开始交给 record 记

@@ -842,3 +842,156 @@ func TestReplyHoldAppWordingResetPerAttempt(t *testing.T) {
 		}
 	})
 }
+
+// seedBrake 在分区普通、模型 test-model 上记 count 个来自不同账号与请求的过载（成立刹车用）
+func seedBrake(guard *overloadGuard, count int) {
+	now := time.Now()
+	for index := range count {
+		guard.observeOverload(aistudio.PoolScopeNormal, testRuntimeModel, fmt.Sprintf("seed-%d@example.com", index),
+			fmt.Sprintf("seed-req-%d", index), now.Add(-500*time.Millisecond), overloadRPC())
+	}
+}
+
+// 生成服务判断同账号重发时，这次发送扣住时的成功还没由 app 层记（EventReplyHeld 还在事件流里）：先记这个成功再读判定的状态，
+// 与不扣住时一样看到刹车已被它解除，同账号重发；之后 app 层收到提示时不再重复记
+func TestReplyHoldAppResendDecisionSeesHeldSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		env := heldEnv(t, &heldTransport{script: func(int) []heldStep { return nil }}, 1, time.Second, switchTestIDs(2)...)
+		guard, key := env.guard, overloadKeyOf(aistudio.PoolScopeNormal)
+		run := guard.admit(aistudio.PoolScopeNormal, testRuntimeModel, "req-held-decision", false)
+		if run == nil || run.rejection() != nil {
+			t.Fatal("应放行")
+		}
+		seedBrake(guard, 5)
+		if guard.gate.State(key) == gateNormal {
+			t.Fatal("刹车应已成立")
+		}
+		now := time.Now()
+		policy := run.policy(aistudio.PoolScopeNormal, "switch-00@example.com", now)
+		policy.ObserveHeld()
+		if !policy.AllowSameAccountResend() || guard.gate.State(key) != gateNormal {
+			t.Fatalf("判断重发前应先记扣住时的成功、解除刹车：闸门 %v", guard.gate.State(key))
+		}
+		recorded := 0
+		policy.heldSucceeded(now, func(time.Time) { recorded++ })
+		if recorded != 0 || overloadLogged(env.service, "模型过载暂停解除", "进行中的请求成功") != 1 {
+			t.Fatalf("app 层又记了 %d 次，解除日志 %d 行", recorded, overloadLogged(env.service, "模型过载暂停解除", "进行中的请求成功"))
+		}
+	})
+}
+
+// 端到端：第 1 次发送期间别的请求把刹车成立，这次发送的正文与流尾码 14 同一次读到。扣住时的成功先于重发的判断记下、解除刹车，
+// 同样的上游总是同账号重发成功（不看调度：app 层先处理提示与生成服务先判断重发结果相同）
+func TestReplyHoldAppResendDecisionStable(t *testing.T) {
+	for run := range 10 {
+		synctest.Test(t, func(t *testing.T) {
+			transport := &heldTransport{script: func(index int) []heldStep {
+				if index == 1 {
+					return []heldStep{{time.Second, "[[" + heldFirstFrame + "]," + heldTrailer14 + "]"}}
+				}
+				return []heldStep{{time.Second, "[[" + heldTextFrame + "," + heldStopFrame + "]]"}}
+			}}
+			env := heldEnv(t, transport, 1, time.Second, switchTestIDs(3)...)
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				seedBrake(env.guard, 12)
+			}()
+			response := env.chat(t, false)
+			sends := transport.snapshot()
+			if response.status != http.StatusOK || len(sends) != 2 || sends[0].account != sends[1].account {
+				t.Fatalf("第 %d 次：status=%d 发送 %d 次 body=%s（应同账号重发成功）", run, response.status, len(sends), response.body)
+			}
+		})
+	}
+}
+
+// 丢弃重发之后最后一次发送只回了结束帧（没有扣住任何事件、没有提示）：它的成功在交出首个事件时照常记，判定样本为成功、过载、成功
+func TestReplyHoldAppEmptyFinalSendSucceeds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(index int) []heldStep {
+			if index == 1 {
+				return []heldStep{{time.Second, "[[" + heldFirstFrame}, {10 * time.Second, "]," + heldTrailer14 + "]"}}
+			}
+			return []heldStep{{time.Second, "[[" + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+		response := env.chat(t, false)
+		sends := transport.snapshot()
+		order := ""
+		env.guard.mu.Lock()
+		if key := env.guard.keys[overloadKeyOf(aistudio.PoolScopeNormal)]; key != nil {
+			for index := 0; index < key.recentCount; index++ {
+				order += map[bool]string{true: "O", false: "S"}[key.recent[index].overload]
+			}
+		}
+		env.guard.mu.Unlock()
+		if response.status != http.StatusOK || len(sends) != 2 || order != "SOS" {
+			t.Fatalf("status=%d 发送 %d 次，判定样本 %s，期望 SOS", response.status, len(sends), order)
+		}
+	})
+}
+
+// 生成服务的协程里先记扣住时的成功（ObserveResend 在 app 层收到提示之前）：排查请求按“排查请求成功”解除刹车、成功在过载之前；
+// 已重发过一次时按最后一次重发的时刻分桶，不按这次尝试的开始
+func TestReplyHoldAppResendRecordsHeldSuccess(t *testing.T) {
+	t.Run("排查请求", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := heldEnv(t, &heldTransport{script: func(int) []heldStep { return nil }}, 1, time.Second, switchTestIDs(2)...)
+			guard := env.guard
+			run := guard.admit(aistudio.PoolScopeNormal, testRuntimeModel, "req-held-trace", true)
+			seedBrake(guard, 5)
+			if guard.gate.State(overloadKeyOf(aistudio.PoolScopeNormal)) == gateNormal {
+				t.Fatal("刹车应已成立")
+			}
+			policy := run.policy(aistudio.PoolScopeNormal, "switch-00@example.com", time.Now())
+			policy.ObserveHeld()
+			policy.ObserveResend(overloadRPC(), time.Second)
+			// 环已写满（5 个种子之后又 2 个）：从下一次写入的位置起按时间顺序读
+			order := ""
+			guard.mu.Lock()
+			if key := guard.keys[overloadKeyOf(aistudio.PoolScopeNormal)]; key != nil {
+				for index := range key.recentCount {
+					sample := key.recent[(key.recentNext+len(key.recent)-key.recentCount+index)%len(key.recent)]
+					order += map[bool]string{true: "O", false: "S"}[sample.overload]
+				}
+			}
+			guard.mu.Unlock()
+			if overloadLogged(env.service, "模型过载暂停解除", "排查请求成功") != 1 || !strings.HasSuffix(order, "SO") {
+				t.Fatalf("解除日志（排查请求成功）%d 行，判定样本 %s（应以 SO 结尾）",
+					overloadLogged(env.service, "模型过载暂停解除", "排查请求成功"), order)
+			}
+		})
+	})
+	t.Run("按最后一次重发分桶", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := heldEnv(t, &heldTransport{script: func(int) []heldStep { return nil }}, 1, time.Second, switchTestIDs(2)...)
+			guard := env.guard
+			run := guard.admit(aistudio.PoolScopeNormal, testRuntimeModel, "req-held-bucket", false)
+			started := time.Now()
+			policy := run.policy(aistudio.PoolScopeNormal, "switch-00@example.com", started)
+			time.Sleep(30 * time.Second)
+			resent := time.Now()
+			policy.ObserveResend(overloadRPC(), 30*time.Second)
+			time.Sleep(20 * time.Second)
+			policy.ObserveHeld()
+			policy.ObserveResend(overloadRPC(), 20*time.Second)
+			want, first := overloadBucketIndex(resent, guard.params.bucket), overloadBucketIndex(started, guard.params.bucket)
+			atResent, atStart := 0, 0
+			guard.mu.Lock()
+			if key := guard.keys[overloadKeyOf(aistudio.PoolScopeNormal)]; key != nil {
+				for _, slot := range key.starts {
+					switch slot.index {
+					case want:
+						atResent += slot.successes
+					case first:
+						atStart += slot.successes
+					}
+				}
+			}
+			guard.mu.Unlock()
+			if atResent != 1 || atStart != 0 {
+				t.Fatalf("成功样本：重发时刻的桶 %d 个、尝试开始的桶 %d 个，期望 1、0", atResent, atStart)
+			}
+		})
+	})
+}
