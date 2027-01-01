@@ -328,6 +328,7 @@ func TestPoolWaitEgressOutsideLendableReturned(t *testing.T) {
 //   - 另有空闲、未受限的端口时留下；默认出口是探测序列上不受限的端口、会分到的空闲端口却受限时剔除；
 //   - C 的亲和端口空着但受限时启动会回到它，剔除（受限的是别的端口时留下）；
 //   - 唯一的端口被其他进程锁住、本进程没有持有者时启动照样共用它：PROXY 受限、C 的默认出口是 PROXY 也留下；
+//   - C 的登录租约在受限端口上时 Worker 启动加入它（同账号），剔除；端口都被外部占用时启动改用 PROXY，PROXY 受限时剔除；
 //   - 动态 IP 用自己的会话，留下
 func TestPoolWaitEgressMovableStandby(t *testing.T) {
 	const fixed, standby = poolWaitA, poolWaitC
@@ -403,6 +404,21 @@ func TestPoolWaitEgressMovableStandby(t *testing.T) {
 				if key, _ := env.pool.EgressKeyOf(standby); key != aistudio.EgressKey(global) {
 					t.Fatalf("C 的默认出口 = %q，期望退回 PROXY", key)
 				}
+				return []string{aistudio.EgressKey(global)}
+			}},
+		{name: "同账号的登录租约在受限端口上", cfg: staticProxyPool(10001, 10003), kept: false,
+			setup: func(t *testing.T, env *poolWaitEnv, ipPool *proxyPool) []string {
+				// Worker 启动时加入同一账户已有的端口（同账号），不另找空闲端口
+				login := ipPool.acquire(standby, standby, proxyPoolKindLogin, "login", "")
+				t.Cleanup(login.release)
+				return []string{portKey(ipPool, login.port)}
+			}},
+		{name: "端口都被外部占用、PROXY 受限", cfg: staticProxyPool(10001, 10001), proxy: global, kept: false,
+			setup: func(t *testing.T, env *poolWaitEnv, ipPool *proxyPool) []string {
+				// 一个端口都分不到时改用 PROXY
+				ipPool.mu.Lock()
+				ipPool.external[10001] = 1
+				ipPool.mu.Unlock()
 				return []string{aistudio.EgressKey(global)}
 			}},
 		{name: "动态 IP", cfg: dynamicProxyPool(), kept: true,

@@ -839,3 +839,42 @@ func TestModelsDefaultRouteExtraPaid(t *testing.T) {
 		t.Fatalf("合并结果 = %v", got)
 	}
 }
+
+// TestExtraWaitsForStartingWorker 只能由补充池服务的请求（默认地址的付费模型）：唯一的成员正由别的请求发起的补充池后台扩容启动着（带补充池标记、
+// 还没就绪）时等它就绪后借到，不按补充池此刻没有可借出的 Worker 立即 503（这一轮借不到它、也不再把它当冷成员：越过分界线之后的一轮原先在流内失败计费）
+func TestExtraWaitsForStartingWorker(t *testing.T) {
+	normal, member := "starting-normal@example.com", "starting-pro-m@example.com"
+	env := newBorrowEnv(t, []string{normal}, nil, []string{member}, 0, 1)
+	env.promote(t, normal)
+	env.cool(t, member)
+	env.lend(t)
+	env.mu.Lock()
+	env.gate = make(chan struct{})
+	gate := env.gate
+	env.mu.Unlock()
+	launches := len(env.launches())
+	expanding := env.manager.extraExpandInBackground(member, borrowPaidModel)
+	if !waitUntil(5*time.Second, func() bool { return len(env.launches()) > launches }) {
+		t.Fatal("后台扩容没有启动成员")
+	}
+	type result struct {
+		account string
+		err     error
+	}
+	done := make(chan result, 1)
+	go func() {
+		account, err := env.acquire(t, aistudio.ContextWithPoolScope(env.ctx, aistudio.PoolScopeNormal), borrowPaidModel, 20*time.Second)
+		done <- result{account, err}
+	}()
+	time.Sleep(1500 * time.Millisecond)
+	select {
+	case got := <-done:
+		t.Fatalf("成员还在启动就结束了选号：得到 %q、错误 %v（L=%v）", got.account, got.err, env.manager.extraLendableIDs())
+	default:
+	}
+	close(gate)
+	if got := <-done; got.err != nil || got.account != member {
+		t.Fatalf("启动就绪后：选号得到 %q、错误 %v，期望 %s", got.account, got.err, member)
+	}
+	<-expanding
+}

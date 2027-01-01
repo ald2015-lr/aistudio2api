@@ -1306,27 +1306,37 @@ func (manager *accountWorkerManager) ReadyWarmAccountIDs() []string {
 	manager.mu.RUnlock()
 	warm := make([]string, 0, len(accounts))
 	for _, account := range accounts {
-		if !account.warm.Load() {
-			continue
-		}
-		// 账户锁只在核对、发布或关闭 Worker 时持有（WAA proof 在锁外生成），拿不到锁时按 warm 标志计入。
-		// 这里不排队等锁：每个请求分配账号时都会调用本函数，关闭浏览器可能要几秒，逐个等待会让调度随并发线性变慢
-		if !account.mu.TryLock() {
-			warm = append(warm, account.id)
-			continue
-		}
-		worker := account.worker
-		matches := worker != nil
-		if matches {
-			phase := worker.State().Phase
-			matches = phase == aistudio.WorkerReady || phase == aistudio.WorkerBusy
-		}
-		account.mu.Unlock()
-		if matches {
+		if account.readyWarm() {
 			warm = append(warm, account.id)
 		}
 	}
 	return warm
+}
+
+// readyWarm 判断账户的 Worker 已就绪或忙碌（ReadyWarmAccountIDs 的口径）。账户锁只在核对、发布或关闭 Worker 时持有（WAA proof 在锁外生成），
+// 拿不到锁时按 warm 标志计入。这里不排队等锁：每个请求分配账号时都会调用，关闭浏览器可能要几秒，逐个等待会让调度随并发线性变慢
+func (account *accountWorker) readyWarm() bool {
+	if !account.warm.Load() {
+		return false
+	}
+	if !account.mu.TryLock() {
+		return true
+	}
+	defer account.mu.Unlock()
+	worker := account.worker
+	if worker == nil {
+		return false
+	}
+	phase := worker.State().Phase
+	return phase == aistudio.WorkerReady || phase == aistudio.WorkerBusy
+}
+
+// readyWarmAccount 判断一个账户现在的 Worker 已就绪或忙碌（readyWarm，不排队等账户锁）；没有这个账户时为否
+func (manager *accountWorkerManager) readyWarmAccount(accountID string) bool {
+	manager.mu.RLock()
+	account := manager.accounts[accountID]
+	manager.mu.RUnlock()
+	return account != nil && account.readyWarm()
 }
 
 func (manager *accountWorkerManager) coldAccounts(accountIDs []string) []string {

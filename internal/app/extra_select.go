@@ -768,12 +768,36 @@ func (run *extraRun) atMainExhausted(ctx context.Context, warmAvailable int, fai
 		return nil, false, ""
 	}
 	switch {
-	case run.expanding != nil:
+	case run.expanding != nil, run.starting():
 		return nil, true, waitReasonExtraExpanding
 	case len(run.hotGroups(ctx).WarmBusy) > 0:
 		return nil, true, waitReasonExtraBusy
 	}
 	return nil, false, ""
+}
+
+// starting 判断这一轮能借的账户（L 里、keep 之内、这次没启动失败）里有正在启动、或已就绪却不在这一轮热 Worker 快照（run.warm）里的：
+// 后台扩容（这次或别的请求发起的）出来的 Worker 先带补充池标记（进 L），就绪之后才算热 Worker，这一轮的快照又在 L 之前取。这之间 hotGroups
+// 借不到它、fullGroups 也不再把它当冷成员，不等就在 I6 以补充池此刻没有可借出的 Worker 结束（越过分界线之后的一轮在流内失败计费）；
+// 照扩容还没结束等，下一轮的快照里有它
+func (run *extraRun) starting() bool {
+	manager := run.service.workers
+	var warm map[string]struct{}
+	for _, accountID := range run.lendable {
+		if hasKey(run.failed, accountID) || run.keep != nil && !hasKey(run.keep, accountID) {
+			continue
+		}
+		if warm == nil {
+			warm = make(map[string]struct{}, len(run.warm))
+			for _, id := range run.warm {
+				warm[id] = struct{}{}
+			}
+		}
+		if !hasKey(warm, accountID) && (manager.opening(accountID) || manager.readyWarmAccount(accountID)) {
+			return true
+		}
+	}
+	return false
 }
 
 // expandable 返回可以为这次请求在补充池后台扩容的冷成员：各主分区首轮预热都已出结果，补充池未满、或已满但有可替换的补充池空闲 Worker
