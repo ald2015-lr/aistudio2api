@@ -401,8 +401,8 @@ func (policy *overloadAttemptPolicy) finalSendHeld() bool {
 	return policy.heldLast
 }
 
-// heldSucceeded 在 app 层收到 EventReplyHeld 时调用：扣住的发送的成功还没记（ObserveResend 没有先记）时按最后一次发送的开始交给 record 记
-// （record 在锁内运行，之后的 ObserveResend 等它记完）。nil 上直接按 started 记
+// heldSucceeded 在 app 层收到 EventReplyHeld 时调用：扣住的发送的成功还没记（AllowSameAccountResend 或 ObserveResend 没有先记）时按最后一次
+// 发送的开始交给 record 记（record 在锁内运行，之后的 AllowSameAccountResend 与 ObserveResend 等它记完）。nil 上直接按 started 记
 func (policy *overloadAttemptPolicy) heldSucceeded(started time.Time, record func(time.Time)) {
 	if policy == nil {
 		record(started)
