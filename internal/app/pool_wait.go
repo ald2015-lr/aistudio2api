@@ -385,6 +385,10 @@ func (pw *poolWait) futile(err error) bool {
 		quota.Reason == primaryQuotaReasonLimit && quota.RateHits == 0 && quota.QuotaHits > 0) {
 		return true
 	}
+	if pw.hold == nil {
+		// 非流式没有先写出的响应头，越过之后的失败照样以 HTTP 状态结束：不另看出口
+		return pw.service.rateLimits.systemicNow(pw.pool, pw.model, time.Now())
+	}
 	return pw.crossFutile(time.Now())
 }
 
@@ -392,7 +396,7 @@ func (pw *poolWait) futile(err error) bool {
 // futile 里不看这一轮失败的部分同一口径：号池级裸限流成立，或出口限流期间下一轮的候选里没有不在受限出口上、接得上的账号（egressBlocked）。
 // 等的是受限出口上的账号时，它空出或恢复之后多半又是裸 429，响应头已在等待中写出，失败在流内、照样计费；原先只在一轮结束时这样判断，
 // 等在一轮之内的直接越过。还没有选过号、只选过固定账户或 Build 试探（outside 为空）与绑定文件的选号（下一轮照样只能用那个账号，这里看不出它的出口）
-// 不按出口判断
+// 不按出口判断。只对流式请求适用（调用方看 streamFutile）：非流式没有先写出的响应头，越过之后的失败照样以 HTTP 状态结束、不计费，照旧等
 func (pw *poolWait) crossFutile(now time.Time) bool {
 	if pw.service.rateLimits.systemicNow(pw.pool, pw.model, now) {
 		return true
@@ -400,22 +404,37 @@ func (pw *poolWait) crossFutile(now time.Time) bool {
 	return pw.outside != nil && !pw.fileBound && pw.egressBlocked(now)
 }
 
-// coolingBlocked 判断响应头还没写出的工具续调（lined）原地等候选全部冷却、最早在 until 恢复时会越过分界线，而越过多半白等（crossFutile）：
+// streamFutile 为流式请求的 crossFutile；非流式为假
+func (pw *poolWait) streamFutile(now time.Time) bool {
+	return pw.hold != nil && pw.crossFutile(now)
+}
+
+// coolingBlocked 判断响应头还没写出的流式工具续调（lined）原地等候选全部冷却、最早在 until 恢复时会越过分界线，而越过多半白等（streamFutile）：
 // 这时不等，调用方按全部冷却以 HTTP 429 在响应头之前结束。原地等冷却原先只受整个请求的冷却排队上限约束，等过写出响应头的时刻之后，
 // 恢复的账号在受限出口上又是裸 429，请求在流内失败、照样计费
 func (pw *poolWait) coolingBlocked(until time.Time) bool {
-	return pw.lined() && !until.Before(pw.line) && pw.crossFutile(time.Now())
+	return pw.lined() && !until.Before(pw.line) && pw.streamFutile(time.Now())
+}
+
+// resetFutile 判断响应头还没写出的流式请求等每日额度重置（下一轮不早于 at）会越过分界线（要占位，响应头在等待中写出，见 awaitReset）、
+// 而越过多半白等（streamFutile）：出口限流期间重置只恢复账号的每日额度，受限出口照样限流，恢复的账号都在受限出口上时重置之后又是裸 429，
+// 失败在流内、照样计费（recovering 数的是全部候选，不看出口）。这时不等重置：工具续调交给越过的判断（futile 为真，以 HTTP 429 结束），
+// 新问题照常结束
+func (pw *poolWait) resetFutile(at time.Time, now time.Time) bool {
+	return !pw.committed() && !at.Add(poolWaitLineMargin).Before(pw.line) && pw.streamFutile(now)
 }
 
 // egressBlocked 判断出口限流使越过分界线多半白等：现在有判定成立的出口，这次选号的候选（号池、模型、限定的账号集合，见 outside）里又没有
 // 不在这些出口上、现在能用或在越过的等待（poolWaitCrossWait）之内恢复的账号。判定已解除时为假；多出口时未受限的出口上有接得上的候选才越过
-// （那里的裸 429 照样进号池级限流的统计），那边只有停用的、别的号池的、长冷却的账号时照原规则 HTTP 429。还没有选过号（outside 为空）时按全部受限
+// （那里的裸 429 照样进号池级限流的统计），那边只有停用的、别的号池的、长冷却的账号时照原规则 HTTP 429。还没有选过号（outside 为空）时按全部受限。
+// 越过的等待从分界线算起（分界线之前判断时不从此刻算：全部冷却的工具续调在一开始就判断原地等不等，从此刻算时分界线之后 2 分钟之内恢复的那一部分
+// 看不到，误按白等在一开始就 429）
 func (pw *poolWait) egressBlocked(now time.Time) bool {
 	limited := pw.service.egress.limitedKeys()
 	if len(limited) == 0 {
 		return false
 	}
-	return pw.outside == nil || len(pw.outside(limited, now.Add(poolWaitCrossWait))) == 0
+	return pw.outside == nil || len(pw.outside(limited, laterTime(now, pw.line).Add(poolWaitCrossWait))) == 0
 }
 
 // avoids 判断这次请求的选号避开判定限流的出口：以出口限流结束的一轮之后再来一轮（越过分界线或已回 200），
@@ -567,7 +586,7 @@ func (pw *poolWait) stay(reason string) bool {
 	limit, basis, end := pw.budget.limit, pw.basis(), pw.lastTurn
 	places, ok := "", false
 	if pw.protected() {
-		if !pw.committed() && (!pw.crossable() || pw.crossFutile(now)) {
+		if !pw.committed() && (!pw.crossable() || pw.streamFutile(now)) {
 			return false
 		}
 		if pw.followUp {
@@ -581,7 +600,7 @@ func (pw *poolWait) stay(reason string) bool {
 	} else {
 		// 出口限速照旧：重置之后同一出口照样限速
 		reset, back := pw.nearReset(now)
-		if back == 0 || poolWaitRequeues(reason) {
+		if back == 0 || poolWaitRequeues(reason) || pw.resetFutile(reset, now) {
 			return false
 		}
 		basis = resetBasis(reset, now)
@@ -824,7 +843,9 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 	reset, back, crossing, resumed := aistudio.NextQuotaDay(now), 0, false, false
 	if !committed && !(pw.followUp && pw.beforeRerunEnd(laterTime(at, until))) {
 		if cooled {
-			reset, back = pw.nearReset(now)
+			if reset, back = pw.nearReset(now); back > 0 && pw.resetFutile(laterTime(at, reset), now) {
+				back = 0
+			}
 		}
 		if back == 0 {
 			// 越过分界线只给一次机会：越过过一次（那一轮没发往上游也算），或之前已经整轮发出去、失败、再来过的，再失败说明额度普遍不够，照原规则以
@@ -833,7 +854,10 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 			switch {
 			case pw.crossed && !pw.sent && cooled && pw.avoids() && !pw.egressBlocked(now):
 				resumed = true
-			case !pw.followUp || pw.rounds > 0 || pw.crossed || !pw.crossable() || exhausted && pw.futile(err):
+			case !pw.followUp || pw.rounds > 0 || pw.crossed || !pw.crossable() || exhausted && pw.futile(err) ||
+				busy != nil && pw.streamFutile(now):
+				// 排满出口排队、驻留额度、等额度试探再排（busy）不是额度或冷却原因，同样先看越过是不是白等：排到分界线时 stay 已因此不给占位，
+				// 这里原先照样越过，出口限速排到的受限出口上的账号又是裸 429
 				return time.Time{}, false
 			default:
 				crossing = true

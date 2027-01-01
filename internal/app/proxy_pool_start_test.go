@@ -1,7 +1,9 @@
 package app
 
 import (
+	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 )
@@ -191,5 +193,141 @@ func TestProxyPoolStartPicksRepickStale(t *testing.T) {
 	pool.mu.Unlock()
 	if second == first || second == 0 {
 		t.Fatalf("缓存的空闲端口 %d 已被分走之后预测 %d，期望重挑另一个空闲端口", first, second)
+	}
+}
+
+// TestProxyPoolStartEgressReconfigureBetweenChunks 预测分段放锁时 IP 池被重新配置（端口段改了）：上一段缓存的共用端口已不在新段内，原先照样拿来
+// 算出口键，越界 panic，而且 panic 时 pool.mu 没有放开，之后 IP 池的一切操作都卡住。现在每段重算、每段 defer 放锁
+func TestProxyPoolStartEgressReconfigureBetweenChunks(t *testing.T) {
+	ids := make([]string, proxyPoolStartChunk+10)
+	for index := range ids {
+		ids[index] = fmt.Sprintf("chunk%05d@example.com", index)
+	}
+	holders := []string{"chunk-h1@example.com", "chunk-h2@example.com"}
+	all := append(append([]string(nil), ids...), holders...)
+	pool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
+	pool.configure(staticProxyPool(10001, 10002), "", len(all))
+	pool.attach(newFakeProxyOwner(all...))
+	for _, holder := range holders {
+		if lease := pool.acquire(holder, holder, proxyPoolKindWorker, "w", ""); lease.port == 0 {
+			t.Fatalf("%s 没有分到端口", holder)
+		}
+	}
+	// 第一段算共用端口时（两个端口都被占着，没有空闲端口）改端口段：configure 排在 pool.mu 上，分段之间拿到锁
+	var once sync.Once
+	reconfigured := make(chan struct{})
+	pool.setLimitedEgress(func() map[string]struct{} {
+		once.Do(func() {
+			go func() {
+				defer close(reconfigured)
+				pool.configure(staticProxyPool(20001, 20002), "", len(all))
+			}()
+			time.Sleep(20 * time.Millisecond)
+		})
+		return nil
+	})
+	var panicked any
+	func() {
+		defer func() { panicked = recover() }()
+		pool.startEgress(ids, map[string]struct{}{})
+	}()
+	<-reconfigured
+	if panicked != nil {
+		t.Fatalf("分段之间改了端口段，预测 panic：%v（pool.mu 仍锁着=%v）", panicked, !pool.mu.TryLock())
+	}
+	if !pool.mu.TryLock() {
+		t.Fatal("预测之后 pool.mu 仍锁着")
+	}
+	pool.mu.Unlock()
+}
+
+// TestProxyPoolLockProbeClearsLockedElsewhere 预测检测到别的进程锁着账户的亲和端口时与真正分配一样记下、把默认出口换走；别的进程放开之后预测
+// 检测到锁得到时同样删掉记录（原先不删，默认出口一直不回到这个端口，非固定分配时也没有定时复查）
+func TestProxyPoolLockProbeClearsLockedElsewhere(t *testing.T) {
+	clock := newProxyPoolTestClock()
+	locks := &proxyPoolForeignLock{held: map[int]bool{}}
+	pool := newProxyPool(proxyPoolOptions{
+		lockDir: "locks", requests: newRequestRegistry(t.Context()), now: clock.Now, relayLimit: func() int { return 1 << 20 },
+		tryLock: locks.tryLock,
+	})
+	ids := []string{"probe-a@example.com", "probe-b@example.com", "probe-c@example.com"}
+	pool.configure(staticProxyPool(10001, 10003), "", len(ids))
+	pool.attach(newFakeProxyOwner(ids...))
+	lease := pool.acquire(ids[0], ids[0], proxyPoolKindWorker, "w", "")
+	affinity := lease.port
+	lease.release()
+	marked := func() bool {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		_, ok := pool.lockedElsewhere[affinity]
+		return ok
+	}
+	limited := map[string]struct{}{"socks5://nobody:1": {}}
+	locks.mu.Lock()
+	locks.foreign = affinity
+	locks.mu.Unlock()
+	pool.startEgress(ids[:1], limited)
+	if !marked() {
+		t.Fatal("预测没有记下别的进程的锁")
+	}
+	locks.mu.Lock()
+	locks.foreign = 0
+	locks.mu.Unlock()
+	clock.Advance(2 * time.Minute)
+	pool.startEgress(ids[:1], limited)
+	pool.mu.Lock()
+	usable := pool.defaultUsableLocked(affinity, pool.now())
+	pool.mu.Unlock()
+	if marked() || !usable {
+		t.Fatalf("别的进程已放开、预测检测到锁得到：记录仍在=%v，能做默认出口=%v", marked(), usable)
+	}
+}
+
+// TestProxyPoolLockProbeErrorCached 端口锁出错（打开文件数用满、锁目录不可写）时预测的检测结果同样缓存 proxyPoolLockProbeFresh，
+// 不在每一轮选号对每个空闲亲和端口都再试一次
+func TestProxyPoolLockProbeErrorCached(t *testing.T) {
+	const ports = 8
+	clock := newProxyPoolTestClock()
+	failing, attempts := false, 0
+	var mu sync.Mutex
+	held := map[int]bool{}
+	pool := newProxyPool(proxyPoolOptions{
+		lockDir: "locks", requests: newRequestRegistry(t.Context()), now: clock.Now, relayLimit: func() int { return 1 << 20 },
+		tryLock: func(_, _ string, port int) (proxyPoolPortLock, bool, error) {
+			if failing {
+				attempts++
+				return nil, false, errors.New("too many open files")
+			}
+			return &fakeProxyPortLock{mu: &mu, held: held, port: port}, true, nil
+		},
+	})
+	ids := make([]string, ports)
+	for index := range ids {
+		ids[index] = fmt.Sprintf("lockerr%d@example.com", index)
+	}
+	pool.configure(staticProxyPool(10001, 10000+ports), "", len(ids))
+	pool.attach(newFakeProxyOwner(ids...))
+	leases := make([]*proxyPoolLease, 0, ports)
+	for _, accountID := range ids {
+		leases = append(leases, pool.acquire(accountID, accountID, proxyPoolKindWorker, "w", ""))
+	}
+	for _, lease := range leases {
+		lease.release()
+	}
+	failing = true
+	limited := map[string]struct{}{"socks5://nobody:1": {}}
+	pool.startEgress(ids, limited)
+	first := attempts
+	if first == 0 {
+		t.Fatal("第一轮预测没有检测端口锁")
+	}
+	pool.startEgress(ids, limited)
+	if attempts != first {
+		t.Fatalf("出错的检测结果没有缓存：第二轮又试了 %d 次", attempts-first)
+	}
+	clock.Advance(proxyPoolLockProbeFresh)
+	pool.startEgress(ids, limited)
+	if attempts == first {
+		t.Fatal("缓存过期之后没有再检测")
 	}
 }

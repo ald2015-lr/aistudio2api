@@ -1961,19 +1961,18 @@ func (pool *proxyPool) startEgress(ids []string, blocked map[string]struct{}) []
 	if pool == nil || len(ids) == 0 {
 		return nil
 	}
-	var picks proxyPoolStartPicks
 	var starts []proxyPoolStart
 	// 每 proxyPoolStartChunk 个账户放一次锁：上万个账户一次要近 1 毫秒，首个事件、裸 429 的记账与 Worker 申请出口都要这把锁，
-	// 不让它们排在整个预测后面。两段之间设置变了时以后一段为准（预测本来就是近似的，缓存的空闲端口不可分配时重挑）
-	for begin := 0; begin < len(ids); begin += proxyPoolStartChunk {
-		end := min(begin+proxyPoolStartChunk, len(ids))
+	// 不让它们排在整个预测后面。两段之间设置可能变了（端口段改了、缓存的共用端口已不在段内），与账户无关的两步每段重算（picks 不跨段）
+	chunk := func(begin, end int) bool {
 		pool.mu.Lock()
+		defer pool.mu.Unlock()
 		if !pool.poolingLocked() || pool.fixedStaticLocked() {
-			pool.mu.Unlock()
-			return nil
+			return false
 		}
 		static := pool.settings.cfg.Mode == config.ProxyPoolStatic
 		now := pool.now()
+		var picks proxyPoolStartPicks
 		for index := begin; index < end; index++ {
 			accountID := ids[index]
 			if accountID == "" || !pool.poolsAccountLocked(accountID) {
@@ -1987,7 +1986,13 @@ func (pool *proxyPool) startEgress(ids []string, blocked map[string]struct{}) []
 				starts[index] = proxyPoolStartLimited
 			}
 		}
-		pool.mu.Unlock()
+		return true
+	}
+	for begin := 0; begin < len(ids); begin += proxyPoolStartChunk {
+		end := min(begin+proxyPoolStartChunk, len(ids))
+		if !chunk(begin, end) {
+			return nil
+		}
 		if end < len(ids) {
 			// 放锁后马上再加锁多半又是自己拿到（互斥锁正常模式下刚放锁的协程优先），等着的要到饥饿模式（1 毫秒）才轮到：先让出一次
 			runtime.Gosched()
@@ -2045,7 +2050,8 @@ func (pool *proxyPool) staticStartPortLocked(accountID string, now time.Time, pi
 
 // lockFreeLocked 预测 lockPortLocked 现在能不能锁到端口（不持有）：本进程已持有或锁着、不跨进程加锁（没有锁目录、出错后的退避期内）或
 // 检测出错（lockPortLocked 照常分配）时能；否则检测一次（加锁后立即释放，同 probeLockedElsewhereLocked 的只检测、不持有），没被锁住的
-// 结果按端口缓存 proxyPoolLockProbeFresh。被其他进程锁住时与 lockPortLocked 锁不到时一样记下重试时间、把默认出口落在上面的账户换走，返回假。
+// 结果（与检测出错）按端口缓存 proxyPoolLockProbeFresh，锁得到时与 lockPortLocked 一样删掉之前记下的被其他进程锁住。被其他进程锁住时与
+// lockPortLocked 锁不到时一样记下重试时间、把默认出口落在上面的账户换走，返回假。
 // 不用于固定分配（它不预测启动出口）。调用方持有 pool.mu
 func (pool *proxyPool) lockFreeLocked(port int, now time.Time) bool {
 	if state := pool.ports[port]; state != nil && (len(state.holders) > 0 || state.lock != nil) || !pool.lockUsableLocked(now) {
@@ -2055,11 +2061,13 @@ func (pool *proxyPool) lockFreeLocked(port int, now time.Time) bool {
 		return true
 	}
 	lock, locked, err := pool.tryLock(pool.lockDir, pool.settings.key, port)
-	if err != nil {
-		return true
-	}
-	if locked {
-		_ = lock.Release()
+	if err != nil || locked {
+		if locked {
+			_ = lock.Release()
+			// 与 lockPortLocked 一样：锁得到说明其他进程已经放开，之前记下的不再避开（不删时默认出口一直不回到这个端口）
+			delete(pool.lockedElsewhere, port)
+		}
+		// 出错时同样缓存（不记出错、不退避：那由真正分配时的 lockPortLocked 记），不在每一轮选号对每个端口都再试一次
 		if pool.lockProbed == nil {
 			pool.lockProbed = make(map[int]time.Time)
 		}
