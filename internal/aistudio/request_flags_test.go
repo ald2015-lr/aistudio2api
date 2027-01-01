@@ -170,6 +170,9 @@ func TestTextToolFollowUp(t *testing.T) {
 		{name: "反馈与另附的文件同一段，结果开头单独一段", contents: []Content{ask, runCall, {Role: RoleUser, Parts: []Part{
 			{Text: "The user provided the following feedback:\n<feedback>\n看这个文件\n</feedback>\n\nFiles attached by the user:\n\n<file_content path=\"a.go\">\n[x] Result:\n</file_content>"},
 			{Text: "[execute_command for 'go test ./...'] Result:"}, {Text: "Command executed."}}}}, want: true},
+		{name: "单独一段的反馈之后又是带着反馈的开头", contents: []Content{ask, runCall, {Role: RoleUser, Parts: []Part{
+			{Text: "The user provided the following feedback:\n<feedback>\n先看这个\n</feedback>"},
+			{Text: "The user provided the following feedback:\n<feedback>\n再看这个\n</feedback>\n[execute_command for 'go test ./...'] Result:"}, {Text: "ok"}}}}, want: true},
 		{name: "只有反馈、没有结果开头", contents: []Content{ask, runCall, text(RoleUser, "<feedback>\n先别改\n</feedback>\n谢谢")}},
 		{name: "“<feedback>”不在开头附近", contents: []Content{ask, runCall,
 			text(RoleUser, strings.Repeat("说明", 100)+"<feedback>x</feedback>\n[execute_command for 'go test ./...'] Result:\nok")}},

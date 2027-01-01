@@ -334,6 +334,8 @@ type extraRun struct {
 	warm     []string
 	lendable []string
 	lendSet  map[string]struct{}
+	// keep 不为 nil 时借用只用其中的账户（出口限流期间避开受限出口，见 keepOnly）
+	keep map[string]struct{}
 	// mainStandby 为剔除之后主分组里没冷却的备用账户数（去掉正在启动、坏号与出口受限之前），overflow 判断“主号池没有能立即用的”用；
 	// mainBusy 为主分组的忙碌热 Worker 去掉 L 之后的数（L 里忙碌的留在主分组 WarmBusy 里，见 strip），overflow 判断“主号池热 Worker 都在忙”
 	// 与排队快照的热忙碌数用
@@ -374,6 +376,7 @@ func (run *extraRun) begin(warm []string) {
 	run.hotDone, run.fullDone, run.fullAny = false, false, false
 	run.hot, run.fullCold, run.fullUntil = aistudio.AccountCandidateGroups{}, nil, time.Time{}
 	run.lendable, run.lendSet, run.mainStandby, run.mainBusy = nil, nil, 0, 0
+	run.keep = nil
 	run.warm = warm
 	settings := run.service.workers.extraSettingsValue()
 	if !settings.enabled {
@@ -427,6 +430,30 @@ func (run *extraRun) strip(groups *aistudio.AccountCandidateGroups) {
 	run.mainStandby = len(groups.StandbyReady)
 }
 
+// keepOnly 让这一轮的借用只用 keep 里的账户（可借的热 Worker 与扩容的冷成员，begin 之后、借用之前调用）：出口限流期间避开受限出口
+// （见 runtime.go 的 acquireLease）。L 照常从主分组里剔除
+func (run *extraRun) keepOnly(keep map[string]struct{}) {
+	if run == nil || !run.active {
+		return
+	}
+	run.keep = keep
+}
+
+// borrowable 返回这一轮能借用时借用选号的条件与可借的账户（begin 之后调用）：只能由补充池服务的请求（only）整个补充池都可以借
+// （热 Worker 不够时借用通道冷启动），其余只借可借出的热 Worker（L）；这一轮不借用时 ok 为假。出口限流期间判断越不越过分界线用（见 poolWait.outside）
+func (run *extraRun) borrowable() (selection aistudio.AccountSelection, allowed []string, ok bool) {
+	if run == nil || !run.active {
+		return aistudio.AccountSelection{}, nil, false
+	}
+	if run.only {
+		return run.borrowSelection(), nil, true
+	}
+	if len(run.lendable) == 0 {
+		return aistudio.AccountSelection{}, nil, false
+	}
+	return run.borrowSelection(), slices.Clone(run.lendable), true
+}
+
 // borrowSelection 返回借用选号的条件：主选择的副本改为 Pool=PoolScopeExtra，通道限制、排除列表、方法与能力、出口优先原样带过来
 func (run *extraRun) borrowSelection() aistudio.AccountSelection {
 	selection := run.selection
@@ -456,7 +483,7 @@ func (run *extraRun) hotGroups(ctx context.Context) aistudio.AccountCandidateGro
 	}
 	keep := func(accountIDs []string) []string {
 		return slices.DeleteFunc(slices.Clone(accountIDs), func(accountID string) bool {
-			return !hasKey(run.lendSet, accountID) || hasKey(run.failed, accountID)
+			return !hasKey(run.lendSet, accountID) || hasKey(run.failed, accountID) || run.keep != nil && !hasKey(run.keep, accountID)
 		})
 	}
 	run.hot = aistudio.AccountCandidateGroups{
@@ -477,7 +504,16 @@ func (run *extraRun) fullGroups(ctx context.Context) {
 	}
 	manager := run.service.workers
 	manager.extraClassified.Add(1)
-	groups, err := run.service.pool.ClassifyCandidates(ctx, run.borrowSelection(), run.warm)
+	selection := run.borrowSelection()
+	if run.keep != nil {
+		// 避开受限出口时只看留下的账户：有没有没冷却的、最早恢复都按它们算（受限出口上空着的 Worker 不算能借，只能由补充池服务的请求等它们恢复）
+		selection.AllowedAccountIDs = make([]string, 0, len(run.keep))
+		for accountID := range run.keep {
+			selection.AllowedAccountIDs = append(selection.AllowedAccountIDs, accountID)
+		}
+		slices.Sort(selection.AllowedAccountIDs)
+	}
+	groups, err := run.service.pool.ClassifyCandidates(ctx, selection, run.warm)
 	if err != nil {
 		return
 	}
@@ -492,7 +528,8 @@ func (run *extraRun) fullGroups(ctx context.Context) {
 		held[accountID] = struct{}{}
 	}
 	cold := slices.DeleteFunc(slices.Clone(groups.StandbyReady), func(accountID string) bool {
-		return !hasKey(view.memberSet, accountID) || hasKey(held, accountID) || hasKey(run.failed, accountID)
+		return !hasKey(view.memberSet, accountID) || hasKey(held, accountID) || hasKey(run.failed, accountID) ||
+			run.keep != nil && !hasKey(run.keep, accountID)
 	})
 	cold, _ = manager.withoutOpening(cold)
 	cold = manager.withoutBadAccounts(cold)

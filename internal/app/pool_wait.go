@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -190,6 +191,9 @@ type poolWait struct {
 	overloadRound bool
 	fellBack      bool
 	crossed       bool
+	// crossUntil 为越过那一次等恢复的期限（越过时的时刻加 poolWaitCrossWait）：避开受限出口时，之后没发往上游、只因未受限出口上的候选还在冷却
+	// 结束的一轮在这之前接着等（见 again）
+	crossUntil time.Time
 	// sent 为上一次再来一轮之后取得过租约（发往过上游，改用的目标模型的运行同样算），rejected 不为 nil 时为那之后以出口原因在本地结束的选号所在的出口
 	// （见 noteLocalReject）：leased 与 again 更新
 	sent     bool
@@ -200,8 +204,11 @@ type poolWait struct {
 	slots func() int
 	// recovering 返回每日额度重置（参数为重置的时刻）时恢复的槽位数：已启动、对该模型冷却到那时的候选；与 slots 同时更新，要等重置时才计算
 	recovering func(reset time.Time) int
-	// outside 判断这次选号的候选里有没有不在 blocked 出口上、现在可用或在 by 之前恢复的账号（见 egressBlocked）；与 slots 同时更新
-	outside func(blocked map[string]struct{}, by time.Time) bool
+	// outside 返回下一轮选号的候选里不在 blocked 出口上、现在可用或在 by 之前恢复、接得上的账号（各号池最多 egressOutsideLimit 个，见 egressBlocked
+	// 与 runtime.go 的 acquireLease）；与 slots 同时更新，Build 试探的选号不更新
+	outside func(blocked map[string]struct{}, by time.Time) []string
+	// avoid 为以出口限流结束的一轮之后再来了一轮、当时未受限的出口上有接得上的候选（见 again）：之后的选号只用这些候选（见 avoids）
+	avoid bool
 	// note 写一行请求进度（WARN，排查记录同样记下）
 	note func(message string)
 }
@@ -385,7 +392,62 @@ func (pw *poolWait) egressBlocked(now time.Time) bool {
 	if len(limited) == 0 {
 		return false
 	}
-	return pw.outside == nil || !pw.outside(limited, now.Add(poolWaitCrossWait))
+	return pw.outside == nil || len(pw.outside(limited, now.Add(poolWaitCrossWait))) == 0
+}
+
+// avoids 判断这次请求的选号避开判定限流的出口：以出口限流结束的一轮之后再来一轮（越过分界线或已回 200），
+// 理由是未受限的出口上有接得上的候选，之后却照样选到受限出口上的账号时多半又是裸 429：热 Worker 在受限出口上的冷却很短（出口限流不升档），
+// 轮询几乎总有一个空着，未受限出口上的备用账号不会被冷启动，那边的热 Worker 要等轮询轮到，请求多半在流内失败、照样计费
+func (pw *poolWait) avoids() bool {
+	return pw != nil && pw.avoid
+}
+
+// egressOutsideLimit 为判断越不越过时从账户池取的候选数（不在受限出口上的、在上面的各最多这么多，见 aistudio.EgressCandidates）
+const egressOutsideLimit = 256
+
+// egressOutside 返回 EgressCandidates 给出的候选里下一轮接得上、不在受限出口上的账号，与 acquireLease 的筛法一致：坏号（bad_accounts.go）
+// 没启动的不算，除非没启动的候选全是坏号（withoutBadAccounts 在出口剔除之前、只在还有别的备用账号时去掉坏号）；受限出口上、由 IP 池分配出口的
+// 没启动的备用账号算（启动时池另分出口，见 filterLimitedStandby）。已启动 Worker 的账户（判断时的 WarmAccountIDs，含补充池的）出口就是现在
+// 挂着的，坏号照常用
+func (service *trackedService) egressOutside(outside []string, inside []string) []string {
+	if len(outside) == 0 && len(inside) == 0 {
+		return nil
+	}
+	started := service.workers.WarmAccountIDs()
+	startedSet := make(map[string]struct{}, len(started))
+	for _, accountID := range started {
+		startedSet[accountID] = struct{}{}
+	}
+	memory := service.workers.badAccountMemory()
+	healthy := false
+	for _, accountID := range slices.Concat(outside, inside) {
+		if _, ok := startedSet[accountID]; !ok && !memory.bad(accountID) {
+			healthy = true
+			break
+		}
+	}
+	var usable []string
+	for _, accountID := range outside {
+		if _, ok := startedSet[accountID]; ok || !healthy || !memory.bad(accountID) {
+			usable = append(usable, accountID)
+		}
+	}
+	standby := make([]string, 0, len(inside))
+	for _, accountID := range inside {
+		if _, ok := startedSet[accountID]; !ok && !memory.bad(accountID) {
+			standby = append(standby, accountID)
+		}
+	}
+	if len(standby) == 0 {
+		return usable
+	}
+	pooled := service.workers.ipPool().pooledAccounts(standby)
+	for _, accountID := range standby {
+		if _, ok := pooled[accountID]; ok {
+			usable = append(usable, accountID)
+		}
+	}
+	return usable
 }
 
 // beforeRerunEnd 判断响应头还没写出时，at 开始的一轮离分界线还有 10 秒以上
@@ -709,18 +771,23 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 	}
 	// back 不为 0 时等每日额度重置：响应头还没写出，工具续调等不到分界线前 10 秒之内的恢复，新问题只有这一种等法；crossing 为工具续调不等重置、
 	// 越过分界线等下去（要占位）
-	reset, back, crossing := aistudio.NextQuotaDay(now), 0, false
+	reset, back, crossing, resumed := aistudio.NextQuotaDay(now), 0, false, false
 	if !committed && !(pw.followUp && pw.beforeRerunEnd(laterTime(at, until))) {
 		if cooled {
 			reset, back = pw.nearReset(now)
 		}
 		if back == 0 {
 			// 越过分界线只给一次机会：越过过一次（那一轮没发往上游也算），或之前已经整轮发出去、失败、再来过的，再失败说明额度普遍不够，照原规则以
-			// HTTP 429 结束
-			if !pw.followUp || pw.rounds > 0 || pw.crossed || !pw.crossable() || exhausted && pw.futile(err) {
+			// HTTP 429 结束。越过之后避开受限出口（见 avoids）、这一轮没发往上游，只因未受限出口上的候选还在冷却结束的，仍是那一次等恢复：在越过时的
+			// 期限（crossUntil）之内接着等它们恢复（越过时按的是受限出口上账号的短冷却，那边的候选恢复得晚）
+			switch {
+			case pw.crossed && !pw.sent && cooled && pw.avoids() && !pw.egressBlocked(now):
+				resumed = true
+			case !pw.followUp || pw.rounds > 0 || pw.crossed || !pw.crossable() || exhausted && pw.futile(err):
 				return time.Time{}, false
+			default:
+				crossing = true
 			}
-			crossing = true
 		}
 	}
 	if back > 0 {
@@ -736,7 +803,7 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 		jitter = poolWaitResetJitter
 	}
 	start := at.Add(pw.service.poolWaitJitterDelay(jitter))
-	if start.After(pw.lastTurn) || crossing && start.Sub(now) > poolWaitCrossWait {
+	if start.After(pw.lastTurn) || crossing && start.Sub(now) > poolWaitCrossWait || resumed && start.After(pw.crossUntil) {
 		return time.Time{}, false
 	}
 	places, ok := "", true
@@ -753,13 +820,23 @@ func (pw *poolWait) again(err error) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	detail := ""
+	if crossing {
+		pw.crossUntil = now.Add(poolWaitCrossWait)
+	}
 	pw.crossed = pw.crossed || crossing
+	if quota != nil && quota.EgressLimited && !pw.egressBlocked(now) {
+		// 这一轮以出口限流结束、未受限的出口上有接得上的候选（越过分界线就是因为它们）：之后的选号只用它们（见 avoids）
+		pw.avoid = true
+	}
 	if crossing {
 		// 越过分界线等下去：写明占位（已持有时为“沿用”），与排队到分界线时继续等待的一行对应
 		if places == "" {
 			places = "沿用"
 		}
 		subject, detail = "工具续调，越过分界线", " | 占位="+places
+	}
+	if resumed {
+		subject = "工具续调，越过分界线之后等未受限出口上的账号恢复"
 	}
 	pw.overloadRound = pw.overloadRound || overload
 	round := "等恢复"

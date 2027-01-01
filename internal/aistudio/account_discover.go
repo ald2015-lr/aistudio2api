@@ -762,12 +762,15 @@ func (p *AccountPool) CoolingCandidatesEndingAt(selection AccountSelection, acco
 	return p.countCoolingCandidates(selection, accountIDs, at.Add(-time.Second).UnixNano(), at.Add(time.Second).UnixNano())
 }
 
-// CandidateOutsideEgress 判断选择条件的候选里有没有账户不在 blocked 的出口上、现在可用（含忙碌、未启动）或冷却在 by 之前到期：口径与
-// CoolingCandidateCount 相同（候选集：不在号池、目录或启用通道不支持、停用、未就绪的不算，号池按 selection.Pool）；allowed 不为 nil 时只看其中的
-// 账户，不看 selection 的排除账号。出口按账户现在挂着的（与 FilterAccountsByEgress 相同）。单次加锁，最坏扫一遍候选集（每个账户常数时间）
-func (p *AccountPool) CandidateOutsideEgress(selection AccountSelection, allowed []string, blocked map[string]struct{}, by time.Time) bool {
-	if p == nil {
-		return false
+// EgressCandidates 返回选择条件的候选里现在可用（含忙碌、未启动）或冷却在 by 之前到期的账户，outside 为不在 blocked 出口上的、inside 为在上面的，
+// 按账户池顺序各最多 limit 个：口径与 CoolingCandidateCount 相同（候选集：不在号池、目录或启用通道不支持、停用、未就绪的不算，号池按
+// selection.Pool）；allowed 不为 nil 时只看其中的账户，不看 selection 的排除账号。出口按账户现在挂着的（与 FilterAccountsByEgress 相同）。
+// 单次加锁，最坏扫一遍候选集（每个账户常数时间），两份都满时提前结束；坏号、IP 池分配出口一类账户池之外的状态由调用方在锁外再筛
+func (p *AccountPool) EgressCandidates(
+	selection AccountSelection, allowed []string, blocked map[string]struct{}, by time.Time, limit int,
+) (outside []string, inside []string) {
+	if p == nil || limit <= 0 {
+		return nil, nil
 	}
 	var only map[string]struct{}
 	if allowed != nil {
@@ -797,14 +800,21 @@ func (p *AccountPool) CandidateOutsideEgress(selection AccountSelection, allowed
 				continue
 			}
 		}
+		limited := false
 		if account.egress != nil {
-			if _, limited := blocked[account.egress.record.key]; limited {
-				continue
-			}
+			_, limited = blocked[account.egress.record.key]
 		}
-		return true
+		switch {
+		case !limited && len(outside) < limit:
+			outside = append(outside, account.ID)
+		case limited && len(inside) < limit:
+			inside = append(inside, account.ID)
+		}
+		if len(outside) >= limit && len(inside) >= limit {
+			break
+		}
 	}
-	return false
+	return outside, inside
 }
 
 // countCoolingCandidates 返回 accountIDs 中有几个账户是选择条件的候选、正在冷却、恢复时刻（UnixNano）在 from 到 to 之间

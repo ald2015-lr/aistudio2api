@@ -1253,44 +1253,46 @@ func TestCapacityBusyEgressText(t *testing.T) {
 	}
 }
 
-// TestCandidateOutsideEgress 候选里有没有不在受限出口上、现在可用或在期限之前恢复的账户：受限出口上的、停用的、别的号池的、期限之后才恢复的不算，
-// 限定账号集合时只看集合里的
-func TestCandidateOutsideEgress(t *testing.T) {
+// TestEgressCandidates 候选里现在可用或在期限之前恢复的账户按在不在受限出口上分成两份：停用的、别的号池的、期限之后才恢复的不算，
+// 限定账号集合时只看集合里的，各最多 limit 个
+func TestEgressCandidates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		direct := indexTestAccount("direct@example.com", BenefitTierFree, indexTestCatalog())
 		proxied := indexTestAccount("proxied@example.com", BenefitTierFree, indexTestCatalog())
 		proxied.Config.Proxy = "proxy.example:8080"
+		second := indexTestAccount("second@example.com", BenefitTierFree, indexTestCatalog())
+		second.Config.Proxy = "proxy.example:8080"
 		ultra := indexTestAccount("ultra@example.com", BenefitTierUltra, indexTestCatalog())
 		ultra.Config.Proxy = "proxy.example:8080"
-		pool := NewAccountPool([]*Account{direct, proxied, ultra}, 1)
+		pool := NewAccountPool([]*Account{direct, proxied, second, ultra}, 1)
 		selection := AccountSelection{ModelID: "models/" + indexTestModel, Method: "generateContent", Pool: PoolScopeNormal}
 		blocked := map[string]struct{}{"": {}}
 		now := time.Now()
-		if !pool.CandidateOutsideEgress(selection, nil, blocked, now) {
-			t.Fatal("代理上的账户可用，应在受限出口之外")
+		check := func(name string, allowed []string, blocked map[string]struct{}, by time.Time, limit int, wantOutside, wantInside []string) {
+			t.Helper()
+			outside, inside := pool.EgressCandidates(selection, allowed, blocked, by, limit)
+			if !slices.Equal(outside, wantOutside) || !slices.Equal(inside, wantInside) {
+				t.Errorf("%s：受限出口之外 %v、之上 %v，期望 %v、%v", name, outside, inside, wantOutside, wantInside)
+			}
 		}
-		if pool.CandidateOutsideEgress(selection, []string{"direct@example.com", "ultra@example.com"}, blocked, now) {
-			t.Fatal("限定的集合里只有受限出口上的与别的号池的账户，不应算")
-		}
-		if pool.CandidateOutsideEgress(selection, nil, map[string]struct{}{"": {}, "http://proxy.example:8080": {}}, now) {
-			t.Fatal("两个出口都受限时不应算")
-		}
+		check("都可用", nil, blocked, now, 8, []string{"proxied@example.com", "second@example.com"}, []string{"direct@example.com"})
+		check("各最多 1 个", nil, blocked, now, 1, []string{"proxied@example.com"}, []string{"direct@example.com"})
+		check("限定集合", []string{"direct@example.com", "ultra@example.com"}, blocked, now, 8, nil, []string{"direct@example.com"})
+		check("两个出口都受限", nil, map[string]struct{}{"": {}, "http://proxy.example:8080": {}}, now, 8, nil,
+			[]string{"direct@example.com", "proxied@example.com", "second@example.com"})
 		markTestCooldown(t, pool, "proxied@example.com", indexTestModel, now.Add(-time.Minute), now.Add(3*time.Minute))
-		if pool.CandidateOutsideEgress(selection, nil, blocked, now.Add(2*time.Minute)) {
-			t.Fatal("代理上的账户 3 分钟后才恢复，期限 2 分钟时不应算")
-		}
-		if !pool.CandidateOutsideEgress(selection, nil, blocked, now.Add(3*time.Minute)) {
-			t.Fatal("代理上的账户在期限那一刻恢复，应算")
-		}
-		if _, _, err := pool.SetEnabled("proxied@example.com", false); err != nil {
+		check("3 分钟后才恢复、期限 2 分钟", nil, blocked, now.Add(2*time.Minute), 8, []string{"second@example.com"}, []string{"direct@example.com"})
+		check("期限那一刻恢复", nil, blocked, now.Add(3*time.Minute), 8, []string{"proxied@example.com", "second@example.com"}, []string{"direct@example.com"})
+		if _, _, err := pool.SetEnabled("second@example.com", false); err != nil {
 			t.Fatal(err)
 		}
-		if pool.CandidateOutsideEgress(selection, nil, blocked, now.Add(time.Hour)) {
-			t.Fatal("代理上的账户停用后不应算")
-		}
+		check("停用的不算", nil, blocked, now, 8, nil, []string{"direct@example.com"})
 		var missing *AccountPool
-		if missing.CandidateOutsideEgress(selection, nil, blocked, now) {
-			t.Fatal("没有账户池时应为假")
+		if outside, inside := missing.EgressCandidates(selection, nil, blocked, now, 8); outside != nil || inside != nil {
+			t.Error("没有账户池时应为空")
+		}
+		if outside, inside := pool.EgressCandidates(selection, nil, blocked, now, 0); outside != nil || inside != nil {
+			t.Error("limit 为 0 时应为空")
 		}
 	})
 }

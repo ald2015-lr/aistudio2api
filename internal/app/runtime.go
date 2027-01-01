@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2879,6 +2880,17 @@ func excludeAccountIDs(accountIDs []string, excluded map[string]struct{}) []stri
 	return result
 }
 
+// keepAccountIDs 返回 accountIDs 里在 keep 中的账户，保持原顺序
+func keepAccountIDs(accountIDs []string, keep map[string]struct{}) []string {
+	result := make([]string, 0, min(len(accountIDs), len(keep)))
+	for _, accountID := range accountIDs {
+		if _, ok := keep[accountID]; ok {
+			result = append(result, accountID)
+		}
+	}
+	return result
+}
+
 func (manager *accountWorkerManager) waitPrewarm() {
 	manager.fillMu.Lock()
 	manager.fillMu.Unlock()
@@ -4658,8 +4670,46 @@ func (service *trackedService) acquireLease(
 				}
 				return service.pool.CoolingCandidatesEndingAt(selection, started, reset) * service.pool.PerAccountConcurrency()
 			}
-			pw.outside = func(blocked map[string]struct{}, by time.Time) bool {
-				return !fixedAccount && service.pool.CandidateOutsideEgress(selection, selection.AllowedAccountIDs, blocked, by)
+			// 出口限流期间越不越过分界线按下一轮选号的候选判断（见 poolWait.egressBlocked）：下一轮从头选号，这一次的固定账户（Worker 重建后的重放、
+			// 回到原账号；候选集本来就不看 AccountID）与换号时排除的账号不算，流式优先 Playground 不等待的那一次（候选集只含 Playground）的标志不带过去；
+			// 文件绑定的选号下一轮照样只能用那个账号。Build 试探的选号不更新，留着上一次的
+			if !selection.BuildProbe {
+				next := selection
+				next.PlaygroundFirst, next.PreferPlayground, next.ExcludedAccountIDs = false, false, nil
+				bound := strings.TrimSpace(selection.ResourceID) != ""
+				borrow, lendable, borrowing := ext.borrowable()
+				pw.outside = func(blocked map[string]struct{}, by time.Time) []string {
+					if bound {
+						return nil
+					}
+					usable := service.egressOutside(service.pool.EgressCandidates(next, next.AllowedAccountIDs, blocked, by, egressOutsideLimit))
+					if borrowing {
+						usable = append(usable, service.egressOutside(service.pool.EgressCandidates(borrow, lendable, blocked, by, egressOutsideLimit))...)
+					}
+					return usable
+				}
+			}
+		}
+		// 以出口限流结束的一轮之后再来的（见 poolWait.avoids）：未受限的出口上还有接得上的候选（现在可用或在越过的等待之内恢复、不是这次现场启动
+		// 失败的、不是这次尝试换号时排除的）时只用它们，主号池的热 Worker 与备用账号、补充池可借的热 Worker 与扩容的冷成员都一样；它们都在冷却时
+		// 按最早恢复等，不再发往受限出口（也不补覆盖）。都用不上时照常选号（例如那边唯一的账号刚在这次尝试里失败）
+		avoiding := false
+		if pw.avoids() && len(limitedEgress) > 0 && !fixedAccount && !selection.BuildProbe && pw.outside != nil {
+			keep := make(map[string]struct{})
+			for _, accountID := range pw.outside(limitedEgress, time.Now().Add(poolWaitCrossWait)) {
+				if _, failed := failedWorkers[accountID]; !failed && !slices.Contains(selection.ExcludedAccountIDs, accountID) {
+					keep[accountID] = struct{}{}
+				}
+			}
+			if len(keep) > 0 {
+				avoiding = true
+				groups.WarmReady = keepAccountIDs(groups.WarmReady, keep)
+				groups.WarmAvailable = keepAccountIDs(groups.WarmAvailable, keep)
+				groups.WarmBusy = keepAccountIDs(groups.WarmBusy, keep)
+				// 备用账号上面已按同一口径筛过（坏号、受限出口上不由 IP 池分配出口的，见 egressOutside），不再按 keep（各号池最多 egressOutsideLimit 个）截
+				ext.keepOnly(keep)
+				warmAvailable = append(append([]string(nil), groups.WarmReady...), groups.WarmAvailable...)
+				snapshot.warmIdle, snapshot.warmBusy = len(warmAvailable), len(groups.WarmBusy)
 			}
 		}
 		// 新问题让路（见 poolWait.yields）：同条件里有占着位等待的受保护请求、这一轮有空闲的热 Worker 时，新问题在到达时的第一次选号与每秒复查里
@@ -4739,7 +4789,7 @@ func (service *trackedService) acquireLease(
 		// 造成的，又没有未受限出口的备用账户时，把剔除的备用账户里按偏好排第一的放回去，按补覆盖启动（冷启动闸门另有每分钟配额，
 		// 同模型同时只启动一个）。只用已启动 Worker 与不等待的选号不放回；能服务该模型的账户正在启动时先等它
 		coverageID := ""
-		if len(removedReady) > 0 && warmCandidates == 0 && len(groups.StandbyReady) == 0 && !opening && !warmOnly && !immediate &&
+		if len(removedReady) > 0 && warmCandidates == 0 && len(groups.StandbyReady) == 0 && !opening && !warmOnly && !immediate && !avoiding &&
 			(coveragePausedAt.IsZero() || time.Since(coveragePausedAt) >= egressCoverageRetry) &&
 			(groups.EarliestCooldown.IsZero() || time.Until(groups.EarliestCooldown) > service.egress.limitedCooldown()) {
 			// 停放的疑似账户（重启前判定需要登录，见 auth_required.go）排在最后

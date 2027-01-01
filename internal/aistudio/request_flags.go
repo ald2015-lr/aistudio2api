@@ -193,8 +193,9 @@ func textToolResultName(content Content) string {
 			continue
 		}
 		if feedback {
-			if textToolNamePattern.MatchString(text) {
-				first = text
+			// 反馈之后的一段本身又带着反馈的（与开头连在一起）同样去掉
+			if rest, _ := skipToolFeedback(text); textToolNamePattern.MatchString(rest) {
+				first = rest
 				break
 			}
 			continue

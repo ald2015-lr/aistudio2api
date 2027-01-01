@@ -139,9 +139,15 @@ type borrowEnv struct {
 
 func newBorrowEnv(t *testing.T, normalIDs []string, ultraIDs []string, proIDs []string, extraWarm, extraMax int) *borrowEnv {
 	t.Helper()
+	return newBorrowEnvFor(t, 60*time.Second, normalIDs, ultraIDs, proIDs, extraWarm, extraMax)
+}
+
+// newBorrowEnvFor 与 newBorrowEnv 相同，服务的上下文 within 之后结束（要等几分钟的用例在假时钟下用更长的）
+func newBorrowEnvFor(t *testing.T, within time.Duration, normalIDs []string, ultraIDs []string, proIDs []string, extraWarm, extraMax int) *borrowEnv {
+	t.Helper()
 	manager, pool, requests := proPartitionManager(t, normalIDs, ultraIDs, proIDs, 0, len(normalIDs)+1, 0, len(proIDs)+1)
 	manager.setUltraCapacity(0, len(ultraIDs)+1)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), within)
 	t.Cleanup(cancel)
 	env := &borrowEnv{
 		extraEnv: &extraEnv{ctx: ctx, manager: manager, pool: pool, requests: requests, fail: make(map[string]error)},

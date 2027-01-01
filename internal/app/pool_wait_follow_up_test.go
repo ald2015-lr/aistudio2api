@@ -173,12 +173,12 @@ func TestPoolWaitFollowUpUncommitted(t *testing.T) {
 		{name: "出口限流判定成立，裸限流之后其余候选全部冷却，冷却的账号在未受限的另一个出口上，越过", kinds: poolWaitKinds[1:],
 			reply: replyAccount(poolWaitA, 36*s, bareRateFailure), warm: []string{poolWaitA, poolWaitB}, exact: true,
 			setup: func(t *testing.T, env *poolWaitEnv) {
-				// 多出口：A 在直连（判定成立），B 在自己的代理出口上（判定正常）、冷却 2 分钟。B 那边的裸 429 照样进号池级限流的统计，越过等它恢复
-				// （A 判定期间的裸 429 只短冷却，46 秒再试一次，照样被拒）
+				// 多出口：A 在直连（判定成立），B 在自己的代理出口上（判定正常）、冷却 2 分钟。B 那边的裸 429 照样进号池级限流的统计，越过等它恢复。
+				// 越过之后只用 B（见 poolWait.avoids）：A 判定期间的裸 429 只短冷却，不再发给它（原先 46 秒再试一次，照样被拒）
 				setAccountProxy(t, env.pool, poolWaitB, "http://203.0.113.50:3128")
 				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
 				env.cool(t, 2*time.Minute, poolWaitB)
-			}, want: []poolWaitWant{servedAt(2*time.Minute, 0, 46*s, 2*time.Minute)}},
+			}, want: []poolWaitWant{servedAt(2*time.Minute, 0, 2*time.Minute)}},
 		{name: "出口限流判定成立，裸限流之后其余候选全部冷却，冷却的账号在未受限的另一个出口上，越过（Ultra）", kinds: poolWaitKinds[:1],
 			reply: replyAccount(poolWaitA, 36*s, bareRateFailure), warm: []string{poolWaitA, poolWaitB}, exact: true,
 			setup: func(t *testing.T, env *poolWaitEnv) {
