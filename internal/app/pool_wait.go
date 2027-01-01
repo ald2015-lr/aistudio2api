@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -418,8 +419,9 @@ func (service *trackedService) egressUsable(selection aistudio.AccountSelection,
 
 // egressOutside 返回 EgressCandidates 给出的候选里下一轮接得上、不在受限出口 blocked 上的账号：已启动 Worker 的账户（判断时的 WarmAccountIDs，
 // 含补充池的）出口就是现在挂着的，坏号照常算（选号照常用）；没启动的坏号（bad_accounts.go）不算：裸限流之后同一账号下一次仍有六成以上被拒，
-// 为它越过分界线多半又在流内失败计费（选号在备用账号全是坏号时照样会启动它，那是多出来的机会，不作为越过的理由）；受限出口上没启动的账号
-// 只有由 IP 池分配出口、启动时会分到不受限出口的算（movableAccounts，与 filterLimitedStandby 同一口径）
+// 为它越过分界线多半又在流内失败计费（选号在备用账号全是坏号时照样会启动它，那是多出来的机会，不作为越过的理由）；没启动的账号由 IP 池
+// 分配出口时按启动时会分到的出口判断（movableAccounts，与 filterLimitedStandby 同一口径：现在的默认出口不在受限出口上、启动时却与受限出口
+// 上的 Worker 共用端口的不算，反过来的算），不由 IP 池分配出口的按现在的出口
 func (service *trackedService) egressOutside(outside []string, inside []string, blocked map[string]struct{}) []string {
 	if len(outside) == 0 && len(inside) == 0 {
 		return nil
@@ -430,24 +432,26 @@ func (service *trackedService) egressOutside(outside []string, inside []string, 
 		startedSet[accountID] = struct{}{}
 	}
 	memory := service.workers.badAccountMemory()
-	var usable []string
-	for _, accountID := range outside {
-		if _, ok := startedSet[accountID]; ok || !memory.bad(accountID) {
-			usable = append(usable, accountID)
-		}
-	}
-	standby := make([]string, 0, len(inside))
-	for _, accountID := range inside {
-		if _, ok := startedSet[accountID]; !ok && !memory.bad(accountID) {
+	fresh := func(accountID string) bool { return !hasKey(startedSet, accountID) && !memory.bad(accountID) }
+	standby := make([]string, 0, len(outside)+len(inside))
+	for _, accountID := range slices.Concat(outside, inside) {
+		if fresh(accountID) {
 			standby = append(standby, accountID)
 		}
 	}
-	if len(standby) == 0 {
-		return usable
+	movable, pooled := service.workers.ipPool().movableAccounts(standby, blocked)
+	var usable []string
+	for _, accountID := range outside {
+		switch {
+		case hasKey(startedSet, accountID):
+			usable = append(usable, accountID)
+		case !fresh(accountID):
+		case !hasKey(pooled, accountID) || hasKey(movable, accountID):
+			usable = append(usable, accountID)
+		}
 	}
-	movable := service.workers.ipPool().movableAccounts(standby, blocked)
-	for _, accountID := range standby {
-		if _, ok := movable[accountID]; ok {
+	for _, accountID := range inside {
+		if fresh(accountID) && hasKey(movable, accountID) {
 			usable = append(usable, accountID)
 		}
 	}

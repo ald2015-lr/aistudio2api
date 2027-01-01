@@ -66,7 +66,7 @@ func (service *trackedService) acquireStreamPlaygroundLease(
 		fallback.PreferPlayground = true
 		return service.acquireLease(ctx, fallback, false, failures)
 	}
-	lease, err := service.acquireWarmLeaseNow(ctx, playground, failures)
+	lease, err := service.acquireWarmLeaseNow(withImmediateFallback(ctx), playground, failures)
 	if err == nil {
 		return lease, nil
 	}
@@ -83,6 +83,21 @@ func (service *trackedService) acquireStreamPlaygroundLease(
 	fallback := selection
 	fallback.PreferPlayground = true
 	return service.acquireLease(ctx, fallback, false, failures)
+}
+
+// immediateFallbackKey 标记取不到时改为等待选号的不等待选号（见 withImmediateFallback）
+type immediateFallbackKey struct{}
+
+// withImmediateFallback 标记这次不等待的选号取不到时紧接着按等待的选号再选（流式优先 Playground）：出口限流期间避开受限出口时
+// 看借用一侧（acquireLease 的 borrowRun），等待的选号能借到补充池里不在受限出口上的 Worker。只加在那一次选号的 context 上
+func withImmediateFallback(ctx context.Context) context.Context {
+	return context.WithValue(ctx, immediateFallbackKey{}, true)
+}
+
+// immediateFallsBack 判断不等待的选号取不到时会改为等待的选号（withImmediateFallback）
+func immediateFallsBack(ctx context.Context) bool {
+	fallsBack, _ := ctx.Value(immediateFallbackKey{}).(bool)
+	return fallsBack
 }
 
 // streamPlaygroundSummary 为热更新日志里的一句话概况

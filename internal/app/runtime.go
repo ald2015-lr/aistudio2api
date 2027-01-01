@@ -4580,11 +4580,12 @@ func (service *trackedService) acquireLease(
 		warm := service.workers.ReadyWarmAccountIDs()
 		active := service.workers.WarmAccountIDs()
 		ext.begin(warm)
-		// borrowRun 为出口限流期间看借用一侧时用的借用状态（越不越过分界线、避开受限出口，见下）：就是 ext；不等待的选号（流式优先 Playground
-		// 的那一次等）不借用，ext 为 nil，另按等待的选号建一个只用来看的（不借用）：不然避开时看不到补充池里不在受限出口上的 Worker，
-		// 照常取受限出口上空着的热 Worker，而之后等待的选号本来会借到它
+		// borrowRun 为出口限流期间看借用一侧时用的借用状态（越不越过分界线、避开受限出口，见下）：就是 ext；不等待的选号不借用，ext 为 nil。
+		// 取不到时改为等待选号的那一次（流式优先 Playground，见 withImmediateFallback）另按等待的选号建一个只用来看的（不借用）：不然避开时
+		// 看不到补充池里不在受限出口上的 Worker，照常取受限出口上空着的热 Worker，而之后等待的选号本来会借到它。取不到就结束的不等待选号
+		// （输入超限、PROXY 生成关闭之后的 Build 再试等）不建：只因补充池里有就避开，主号池的热 Worker 被筛掉、又借不到，请求按 400 结束
 		borrowRun := ext
-		if borrowRun == nil && immediate && pw != nil && !fixedAccount {
+		if borrowRun == nil && immediate && immediateFallsBack(ctx) && pw != nil && !fixedAccount {
 			if borrowRun = service.extraRunFor(ctx, selection, false, false, failedWorkers); borrowRun != nil {
 				borrowRun.begin(warm)
 			}

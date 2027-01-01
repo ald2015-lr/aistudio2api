@@ -1874,56 +1874,108 @@ func (pool *proxyPool) pooledAccounts(ids []string) map[string]struct{} {
 	return pooled
 }
 
-// movableAccounts 返回 ids 里 poolsAccount 为真、现在启动 Worker 时多半拿到 blocked 之外出口的账户（一次加锁；blocked 为出口键，
-// 与 aistudio.EgressKey 同一口径）：动态 IP 用账户自己的会话（每个会话是独立出口，凑不够出口判定的门槛）；静态 IP 看启动时会分到的端口
-// （与 allocateStaticLocked 同一顺序：自己的亲和端口可分配时用它，否则 pickFreeLocked 选中的空闲端口，没有时与别人共用的端口），
-// 它的出口不在 blocked 里才算：只有一个端口、正被受限出口上的 Worker 占着时启动出来与它共用，同样受限。出口限流期间剔除受限出口上的备用账户
-// （filterLimitedStandby）与判断越不越过分界线（egressOutside）用。IP 池关闭、静态固定分配或一个都没有时为 nil。方法对 nil 安全
-func (pool *proxyPool) movableAccounts(ids []string, blocked map[string]struct{}) map[string]struct{} {
+// movableAccounts 预测 ids 里由 IP 池分配出口（poolsAccount 为真）的账户现在启动 Worker 时的出口（一次加锁；blocked 为出口键，与
+// aistudio.EgressKey 同一口径）：pooled 为由 IP 池分配出口的账户，movable 为其中启动时出口多半不在 blocked 里的。账户现在的默认出口
+// 说明不了启动时的出口（端口全被占用时退回的 PROXY、探测序列上的端口，启动时都另分），出口限流期间留不留备用账户（filterLimitedStandby）
+// 与越不越过分界线（egressOutside）都按这里判断。动态 IP 用账户自己的会话（每个会话是独立出口，凑不够出口判定的门槛），都算；
+// 静态 IP 按 allocateStaticLocked 的顺序看会分到的端口（staticStartPortLocked），它的出口不在 blocked 里才算，一个端口都分不到时
+// 看 PROXY（没有 PROXY 时为直连）：只有一个端口、正被受限出口上的 Worker 占着时启动出来与它共用，同样受限。
+// IP 池关闭、静态固定分配（出口就是固定端口，按现在的出口判断）或一个都没有时都为 nil。方法对 nil 安全
+func (pool *proxyPool) movableAccounts(ids []string, blocked map[string]struct{}) (movable, pooled map[string]struct{}) {
 	if pool == nil || len(ids) == 0 {
-		return nil
+		return nil, nil
 	}
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
 	if !pool.poolingLocked() || pool.fixedStaticLocked() {
-		return nil
+		return nil, nil
 	}
 	static := pool.settings.cfg.Mode == config.ProxyPoolStatic
 	now := pool.now()
-	next, nextChecked, nextOK := 0, false, false
+	var picks proxyPoolStartPicks
 	outside := func(port int) bool {
-		_, limited := blocked[aistudio.EgressKey(pool.staticURLLocked(port))]
+		url := pool.settings.global
+		if port != 0 {
+			url = pool.staticURLLocked(port)
+		}
+		_, limited := blocked[aistudio.EgressKey(url)]
 		return !limited
 	}
-	var movable map[string]struct{}
 	for _, accountID := range ids {
 		if accountID == "" || !pool.poolsAccountLocked(accountID) {
 			continue
 		}
-		if static {
-			ok := false
-			if affinity, found := pool.affinity[accountID]; found && pool.ownsLocked(accountID, affinity.port) && pool.allocatableLocked(affinity.port, now) {
-				ok = outside(affinity.port)
-			} else {
-				if !nextChecked {
-					// 没有亲和端口时分到的：空闲端口，没有时与别人共用（pickSharedLocked 的前两步；再往后的很少见，不算）
-					if next, nextChecked = pool.pickFreeLocked(now), true; next == 0 {
-						next, _ = pool.pickSharedHeldLocked(now)
-					}
-					nextOK = next != 0 && outside(next)
-				}
-				ok = nextOK
-			}
-			if !ok {
-				continue
-			}
+		if pooled == nil {
+			pooled = make(map[string]struct{}, len(ids))
+		}
+		pooled[accountID] = struct{}{}
+		if static && !outside(pool.staticStartPortLocked(accountID, now, &picks)) {
+			continue
 		}
 		if movable == nil {
 			movable = make(map[string]struct{}, len(ids))
 		}
 		movable[accountID] = struct{}{}
 	}
-	return movable
+	return movable, pooled
+}
+
+// proxyPoolStartPicks 缓存一次预测里与账户无关的两步（空闲端口、共用端口），每步最多算一次
+type proxyPoolStartPicks struct {
+	free, shared         int
+	freeDone, sharedDone bool
+}
+
+// staticStartPortLocked 只读地预测账户现在启动 Worker 时分到的静态端口，顺序同 allocateStaticLocked：同一账户已有的端口（同账号）、
+// 自己的亲和端口（可分配时）、pickFreeLocked 选中的空闲端口、同一账户正在共用的端口、与别人共用的端口（pickSharedLocked 的三步）；
+// 都没有时为 0（改用 PROXY）。加跨进程锁失败之后另找的不预测。调用方持有 pool.mu
+func (pool *proxyPool) staticStartPortLocked(accountID string, now time.Time, picks *proxyPoolStartPicks) int {
+	join, sharedFallback := pool.sameAccountLeaseLocked(&proxyPoolLease{key: accountID, accountID: accountID, kind: proxyPoolKindWorker}, now)
+	if join != nil {
+		return join.port
+	}
+	if affinity, ok := pool.affinity[accountID]; ok && pool.ownsLocked(accountID, affinity.port) && pool.allocatableLocked(affinity.port, now) {
+		return affinity.port
+	}
+	if !picks.freeDone {
+		picks.free, picks.freeDone = pool.pickFreeLocked(now), true
+	}
+	if picks.free != 0 {
+		return picks.free
+	}
+	if sharedFallback != nil {
+		return sharedFallback.port
+	}
+	if !picks.sharedDone {
+		picks.sharedDone = true
+		if picks.shared, _ = pool.pickSharedHeldLocked(now); picks.shared == 0 {
+			picks.shared = pool.pickSharedAnyLocked()
+		}
+	}
+	return picks.shared
+}
+
+// pickSharedAnyLocked 为 pickSharedLocked 第三步的只读版本：段内任意不是外部占用的端口里持有键最少的（并列取最久未用）；没有时为 0。
+// 没有记录的端口按没有持有者、从没用过算（pickSharedLocked 在那里建记录，结果相同）。调用方持有 pool.mu
+func (pool *proxyPool) pickSharedAnyLocked() int {
+	if pool.settings.size == 0 {
+		return 0
+	}
+	best, bestHolders := 0, 0
+	var bestUsed time.Time
+	for port := pool.settings.portStart; port <= pool.settings.portEnd; port++ {
+		if pool.external[port] > 0 {
+			continue
+		}
+		holders, used := 0, time.Time{}
+		if state := pool.ports[port]; state != nil {
+			holders, used = len(state.holders), state.lastUsedAt
+		}
+		if best == 0 || holders < bestHolders || holders == bestHolders && used.Before(bestUsed) {
+			best, bestHolders, bestUsed = port, holders, used
+		}
+	}
+	return best
 }
 
 // poolingLocked 判断 IP 池开启且能分出口：静态有端口段、动态有地址模板。调用方持有 pool.mu

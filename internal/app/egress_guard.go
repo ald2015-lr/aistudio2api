@@ -911,36 +911,35 @@ func (service *trackedService) withoutLimitedStandby(groups *aistudio.AccountCan
 	return len(removedReady)+len(removedBusy) > 0
 }
 
-// filterLimitedStandby 剔除受限出口上的备用账户（aistudio.FilterAccountsByEgress，返回约定相同：没有剔除时 kept 就是 ids），
-// 由 IP 池分配出口、启动时会分到不受限出口的账户（movableAccounts）留下：它们现在的默认出口可能是端口全被占用或冷却时退回的 PROXY、
-// 或与别人共用的端口，真正启动时池另分出口（静态独占一个空闲端口、动态用账户自己的会话），不经受限出口。静态 IP 没有可分配的端口、
-// 或会分到的端口本身受限时照样剔除（启动出来与别人共用受限的端口，首个请求多半被拒）；冷启动闸门只看是否由 IP 池分配出口（egressColdStartGate）。
-// 先由账户池剔除，再只对剔除的账户问一次 IP 池（锁不嵌套）
+// filterLimitedStandby 剔除受限出口上的备用账户（aistudio.FilterAccountsByEgress，返回约定相同：没有剔除时 kept 就是 ids）。
+// 由 IP 池分配出口的账户按启动时会分到的出口判断（movableAccounts），不看现在的默认出口：默认出口可能是端口全被占用或冷却时退回的 PROXY、
+// 探测序列上的端口或与别人共用的端口，真正启动时池另分出口（静态独占一个空闲端口、动态用账户自己的会话）。会分到的出口不受限时留下
+// （默认出口受限也留），受限时剔除（默认出口不受限也剔：只有一个端口、正被受限出口上的 Worker 占着时启动出来与它共用，首个请求多半被拒）；
+// 冷启动闸门只看是否由 IP 池分配出口（egressColdStartGate）。先由账户池剔除，再问一次 IP 池（锁不嵌套）
 func (service *trackedService) filterLimitedStandby(ids []string, limited map[string]struct{}) (kept []string, removed []string) {
 	kept, removed = service.pool.FilterAccountsByEgress(ids, limited)
-	if len(removed) == 0 {
-		return kept, removed
-	}
-	pooled := service.workers.ipPool().movableAccounts(removed, limited)
+	movable, pooled := service.workers.ipPool().movableAccounts(ids, limited)
 	if len(pooled) == 0 {
 		return kept, removed
 	}
-	removed = slices.DeleteFunc(removed, func(accountID string) bool {
-		_, ok := pooled[accountID]
-		return ok
-	})
-	if len(removed) == 0 {
-		return ids, nil
-	}
-	blocked := make(map[string]struct{}, len(removed))
+	out := make(map[string]struct{}, len(removed))
 	for _, accountID := range removed {
-		blocked[accountID] = struct{}{}
+		out[accountID] = struct{}{}
 	}
-	kept = make([]string, 0, len(ids)-len(removed))
+	kept, removed = make([]string, 0, len(ids)), nil
 	for _, accountID := range ids {
-		if _, ok := blocked[accountID]; !ok {
+		drop := hasKey(out, accountID)
+		if hasKey(pooled, accountID) {
+			drop = !hasKey(movable, accountID)
+		}
+		if drop {
+			removed = append(removed, accountID)
+		} else {
 			kept = append(kept, accountID)
 		}
+	}
+	if len(removed) == 0 {
+		return ids, nil
 	}
 	return kept, removed
 }

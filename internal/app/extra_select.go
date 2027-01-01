@@ -324,6 +324,8 @@ type extraRun struct {
 	startedAt time.Time
 	queueWait time.Duration
 	warmOnly  bool
+	// warmUntilPlace 为 warmOnly 只到请求取到占位为止（见 withoutColdStartAfterQuota）：越过分界线之后的下一轮照常扩容
+	warmUntilPlace bool
 	// expanding 为这次选号发起的补充池后台扩容，结束时关闭（每次选号最多一个在途）
 	expanding <-chan struct{}
 
@@ -360,10 +362,10 @@ func (service *trackedService) extraRunFor(
 		selection.Pool != plan.scope {
 		return nil
 	}
-	warmOnly, _ := coldStartBlocked(ctx)
+	warmOnly, untilPlace := coldStartBlocked(ctx)
 	return &extraRun{
 		service: service, plan: plan, selection: selection, failed: failed, startedAt: time.Now(),
-		queueWait: extraOverflowWaitFrom(ctx), warmOnly: warmOnly,
+		queueWait: extraOverflowWaitFrom(ctx), warmOnly: warmOnly, warmUntilPlace: warmOnly && untilPlace,
 	}
 }
 
@@ -448,16 +450,20 @@ func (run *extraRun) borrowable() (selection aistudio.AccountSelection, allowed 
 	if run == nil || !run.active {
 		return aistudio.AccountSelection{}, nil, false
 	}
-	manager, only := run.service.workers, run.only
-	return run.borrowSelection(), func() []string { return manager.extraBorrowableIDs(only) }, true
+	// 越不越过看的是下一轮：额度失败之后只用已启动 Worker 的那次选号（warmUntilPlace）越过之后的一轮照常扩容
+	manager, expand := run.service.workers, run.only && (!run.warmOnly || run.warmUntilPlace)
+	modelID := run.selection.ModelID
+	return run.borrowSelection(), func() []string { return manager.extraBorrowableIDs(expand, modelID) }, true
 }
 
 // extraBorrowableIDs 返回借用通道现在能用的账户（按 ID 排序，没有时为空切片、不是 nil：限定为空集合）：可借出的热 Worker（L）；
-// 只能由补充池服务的请求（only）另加还没有 Worker 的补充池成员（I6 之前的扩容从其中冷启动，见 fullGroups）。补充池按权益档圈定的候选集里
-// 不是成员的账户与在别的分区有 Worker、不可借出的账户借用通道用不上，不算
-func (manager *accountWorkerManager) extraBorrowableIDs(only bool) []string {
+// expand 为真（只能由补充池服务、下一轮可以冷启动的请求）且现在能为 modelID 扩容（与 expandable 同一条件：各主分区首轮预热都已出结果、
+// extraExpandRoom）时另加还没有 Worker 的补充池成员（I6 之前的扩容从其中冷启动，见 fullGroups）。补充池已满、没有可替换的空闲 Worker 时
+// 成员扩容不出来，下一轮在 I6 以补充池此刻没有可借出的 Worker 结束，不算。补充池按权益档圈定的候选集里不是成员的账户与在别的分区有
+// Worker、不可借出的账户借用通道用不上，不算
+func (manager *accountWorkerManager) extraBorrowableIDs(expand bool, modelID string) []string {
 	ids := manager.extraLendableIDs()
-	if only {
+	if expand && len(manager.firstWarmPendingIn(aistudio.PoolScopeAll)) == 0 && manager.extraExpandRoom(modelID) {
 		if view := manager.extraView.Load(); view != nil && len(view.memberSet) > 0 {
 			held := make(map[string]struct{})
 			for _, accountID := range manager.WarmAccountIDs() {
