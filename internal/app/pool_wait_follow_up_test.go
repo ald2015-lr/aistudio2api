@@ -186,6 +186,36 @@ func TestPoolWaitFollowUpUncommitted(t *testing.T) {
 				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
 				env.cool(t, 40*s, poolWaitB)
 			}, want: []poolWaitWant{servedAt(41*s, 0, 41*s)}},
+		// 另一个出口上的账号这次接不上（停用、这个模型冷却 3 小时、半小时、只在 Ultra 号池）：那边没有流量，越过等的只是受限出口上 A 的短冷却，
+		// 照原规则 36 秒 HTTP 429（只看还有没有未受限的出口时 50 秒回 200、3 分 4 秒在流内失败计费）
+		{name: "出口限流判定成立，另一个出口上的账号停用，不越过", kinds: poolWaitKinds[1:], reply: replyEvery(36*s, bareRateFailure),
+			warm: []string{poolWaitA}, standby: []string{poolWaitC}, setup: func(t *testing.T, env *poolWaitEnv) {
+				setAccountProxy(t, env.pool, poolWaitC, "http://203.0.113.50:3128")
+				if _, _, err := env.pool.SetEnabled(poolWaitC, false); err != nil {
+					t.Fatal(err)
+				}
+				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
+			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonNoOther, 0)}},
+		{name: "出口限流判定成立，另一个出口上的账号这个模型冷却 3 小时，不越过", kinds: poolWaitKinds[1:], reply: replyEvery(36*s, bareRateFailure),
+			warm: []string{poolWaitA, poolWaitC}, setup: func(t *testing.T, env *poolWaitEnv) {
+				setAccountProxy(t, env.pool, poolWaitC, "http://203.0.113.50:3128")
+				env.cool(t, 3*time.Hour, poolWaitC)
+				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
+			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonCooling, 0)}},
+		{name: "出口限流判定成立，其余五个在另一个出口上冷却半小时，不越过", kinds: poolWaitKinds[1:], reply: replyAccount(switchTestIDs(6)[0], 36*s, bareRateFailure),
+			warm: switchTestIDs(6), setup: func(t *testing.T, env *poolWaitEnv) {
+				for _, accountID := range switchTestIDs(6)[1:] {
+					setAccountProxy(t, env.pool, accountID, "http://203.0.113.50:3128")
+				}
+				env.cool(t, 30*time.Minute, switchTestIDs(6)[1:]...)
+				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
+			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonCooling, 0)}},
+		{name: "出口限流判定成立，另一个出口上只有 Ultra 号池的账号，普通请求不越过", kinds: []poolWaitKind{poolWaitNormal}, reply: replyEvery(36*s, bareRateFailure),
+			warm: []string{poolWaitA, poolWaitC}, setup: func(t *testing.T, env *poolWaitEnv) {
+				markUltra(t, env.pool, poolWaitC)
+				setAccountProxy(t, env.pool, poolWaitC, "http://203.0.113.50:3128")
+				forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(s)})
+			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonNoOther, 0)}},
 		{name: "越过一次之后候选又冷却，不再越过", kinds: poolWaitKinds[:1], reply: replyOK, warm: []string{poolWaitA}, setup: func(t *testing.T, env *poolWaitEnv) {
 			// 36 秒恢复之前又冷却 60 秒：第二次一轮也没发出去，同样只给一次机会
 			env.cool(t, 36*s, poolWaitA)

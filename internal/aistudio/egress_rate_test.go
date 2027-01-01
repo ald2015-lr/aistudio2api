@@ -1253,6 +1253,48 @@ func TestCapacityBusyEgressText(t *testing.T) {
 	}
 }
 
+// TestCandidateOutsideEgress 候选里有没有不在受限出口上、现在可用或在期限之前恢复的账户：受限出口上的、停用的、别的号池的、期限之后才恢复的不算，
+// 限定账号集合时只看集合里的
+func TestCandidateOutsideEgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		direct := indexTestAccount("direct@example.com", BenefitTierFree, indexTestCatalog())
+		proxied := indexTestAccount("proxied@example.com", BenefitTierFree, indexTestCatalog())
+		proxied.Config.Proxy = "proxy.example:8080"
+		ultra := indexTestAccount("ultra@example.com", BenefitTierUltra, indexTestCatalog())
+		ultra.Config.Proxy = "proxy.example:8080"
+		pool := NewAccountPool([]*Account{direct, proxied, ultra}, 1)
+		selection := AccountSelection{ModelID: "models/" + indexTestModel, Method: "generateContent", Pool: PoolScopeNormal}
+		blocked := map[string]struct{}{"": {}}
+		now := time.Now()
+		if !pool.CandidateOutsideEgress(selection, nil, blocked, now) {
+			t.Fatal("代理上的账户可用，应在受限出口之外")
+		}
+		if pool.CandidateOutsideEgress(selection, []string{"direct@example.com", "ultra@example.com"}, blocked, now) {
+			t.Fatal("限定的集合里只有受限出口上的与别的号池的账户，不应算")
+		}
+		if pool.CandidateOutsideEgress(selection, nil, map[string]struct{}{"": {}, "http://proxy.example:8080": {}}, now) {
+			t.Fatal("两个出口都受限时不应算")
+		}
+		markTestCooldown(t, pool, "proxied@example.com", indexTestModel, now.Add(-time.Minute), now.Add(3*time.Minute))
+		if pool.CandidateOutsideEgress(selection, nil, blocked, now.Add(2*time.Minute)) {
+			t.Fatal("代理上的账户 3 分钟后才恢复，期限 2 分钟时不应算")
+		}
+		if !pool.CandidateOutsideEgress(selection, nil, blocked, now.Add(3*time.Minute)) {
+			t.Fatal("代理上的账户在期限那一刻恢复，应算")
+		}
+		if _, _, err := pool.SetEnabled("proxied@example.com", false); err != nil {
+			t.Fatal(err)
+		}
+		if pool.CandidateOutsideEgress(selection, nil, blocked, now.Add(time.Hour)) {
+			t.Fatal("代理上的账户停用后不应算")
+		}
+		var missing *AccountPool
+		if missing.CandidateOutsideEgress(selection, nil, blocked, now) {
+			t.Fatal("没有账户池时应为假")
+		}
+	})
+}
+
 // TestEgressFilterAccounts 按出口剔除账户：保持原顺序、同时返回被剔除的；不在号池中的账户保留；没有剔除时原样返回
 func TestEgressFilterAccounts(t *testing.T) {
 	direct := indexTestAccount("direct@example.com", BenefitTierFree, indexTestCatalog())

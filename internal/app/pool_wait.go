@@ -200,6 +200,8 @@ type poolWait struct {
 	slots func() int
 	// recovering 返回每日额度重置（参数为重置的时刻）时恢复的槽位数：已启动、对该模型冷却到那时的候选；与 slots 同时更新，要等重置时才计算
 	recovering func(reset time.Time) int
+	// outside 判断这次选号的候选里有没有不在 blocked 出口上、现在可用或在 by 之前恢复的账号（见 egressBlocked）；与 slots 同时更新
+	outside func(blocked map[string]struct{}, by time.Time) bool
 	// note 写一行请求进度（WARN，排查记录同样记下）
 	note func(message string)
 }
@@ -364,34 +366,26 @@ func (pw *poolWait) crossable() bool {
 // futile 判断以额度或冷却原因结束的这一轮说明号池对这个模型多半已经用完、越过分界线等下去多半白等（之后的失败在流内、照样计费），这时照原规则以
 // HTTP 429 结束：号池级裸限流成立（10 分钟内至少 5 个账号裸限流、没有成功，冷却一直停在 30 秒，看起来恢复得快，见 rateLimitGuard.systemicNow），
 // 这一轮的额度失败全是每日类、达到换号上限，这一轮最近一次限流类失败时出口判定为限流（PrimaryQuotaError.EgressLimited，不论以限流换号用完、
-// 其余候选全部冷却还是没有其他可换的账号结束：号池级裸限流在这时看不见，判定成立时裸 429 不进 rateLimits）、而且现在全部出口都判定为限流
-// （egressAllLimited；多出口时还有未受限的出口，要等的账号可能在那里，那里的裸 429 照样进统计），或额度试探暂停中（冷启动出来的账号
-// 接连用完了每日额度）
+// 其余候选全部冷却还是没有其他可换的账号结束：号池级裸限流在这时看不见，判定成立时裸 429 不进 rateLimits）、而且未受限的出口上没有接得上的
+// 候选（egressBlocked），或额度试探暂停中（冷启动出来的账号接连用完了每日额度）
 func (pw *poolWait) futile(err error) bool {
 	var quota *aistudio.PrimaryQuotaError
-	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause || quota.EgressLimited && pw.service.egressAllLimited() ||
+	if errors.As(err, &quota) && (quota.Kind == aistudio.QuotaFailProbePause || quota.EgressLimited && pw.egressBlocked(time.Now()) ||
 		quota.Reason == primaryQuotaReasonLimit && quota.RateHits == 0 && quota.QuotaHits > 0) {
 		return true
 	}
 	return pw.service.rateLimits.systemicNow(pw.pool, pw.model, time.Now())
 }
 
-// egressAllLimited 判断现在判定成立的出口覆盖了账户池列出的全部出口（有账户、限速、预占或窗口内有发送，见 EgressSnapshotFor）：单出口时就是
-// 那一个判定成立；判定已解除时为假。不分号池：别的号池独占的未受限出口同样算“还有未受限的出口”，这时照常越过（每个请求只有一次、最多 2 分钟）
-func (service *trackedService) egressAllLimited() bool {
-	limited := service.egress.limitedKeys()
+// egressBlocked 判断出口限流使越过分界线多半白等：现在有判定成立的出口，这次选号的候选（号池、模型、限定的账号集合，见 outside）里又没有
+// 不在这些出口上、现在能用或在越过的等待（poolWaitCrossWait）之内恢复的账号。判定已解除时为假；多出口时未受限的出口上有接得上的候选才越过
+// （那里的裸 429 照样进号池级限流的统计），那边只有停用的、别的号池的、长冷却的账号时照原规则 HTTP 429。还没有选过号（outside 为空）时按全部受限
+func (pw *poolWait) egressBlocked(now time.Time) bool {
+	limited := pw.service.egress.limitedKeys()
 	if len(limited) == 0 {
 		return false
 	}
-	if service.pool == nil {
-		return true
-	}
-	keys := make([]string, 0, len(limited))
-	for key := range limited {
-		keys = append(keys, key)
-	}
-	statuses, total := service.pool.EgressSnapshotFor(keys)
-	return len(statuses) >= total
+	return pw.outside == nil || !pw.outside(limited, now.Add(poolWaitCrossWait))
 }
 
 // beforeRerunEnd 判断响应头还没写出时，at 开始的一轮离分界线还有 10 秒以上

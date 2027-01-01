@@ -762,6 +762,51 @@ func (p *AccountPool) CoolingCandidatesEndingAt(selection AccountSelection, acco
 	return p.countCoolingCandidates(selection, accountIDs, at.Add(-time.Second).UnixNano(), at.Add(time.Second).UnixNano())
 }
 
+// CandidateOutsideEgress 判断选择条件的候选里有没有账户不在 blocked 的出口上、现在可用（含忙碌、未启动）或冷却在 by 之前到期：口径与
+// CoolingCandidateCount 相同（候选集：不在号池、目录或启用通道不支持、停用、未就绪的不算，号池按 selection.Pool）；allowed 不为 nil 时只看其中的
+// 账户，不看 selection 的排除账号。出口按账户现在挂着的（与 FilterAccountsByEgress 相同）。单次加锁，最坏扫一遍候选集（每个账户常数时间）
+func (p *AccountPool) CandidateOutsideEgress(selection AccountSelection, allowed []string, blocked map[string]struct{}, by time.Time) bool {
+	if p == nil {
+		return false
+	}
+	var only map[string]struct{}
+	if allowed != nil {
+		only = make(map[string]struct{}, len(allowed))
+		for _, accountID := range allowed {
+			only[strings.TrimSpace(accountID)] = struct{}{}
+		}
+	}
+	selection.ModelID = strings.TrimPrefix(strings.TrimSpace(selection.ModelID), "models/")
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now := time.Now()
+	set := p.candidateSetLocked(selection, now)
+	set.expireLocked(p, now.UnixNano())
+	byNanos := by.UnixNano()
+	for position, until := range set.until {
+		// 候选集里 0 为非候选、-1 为可用、正数为冷却到期时刻
+		if until == 0 || until > byNanos || position >= len(p.accounts) {
+			continue
+		}
+		account := p.accounts[position]
+		if account == nil {
+			continue
+		}
+		if only != nil {
+			if _, ok := only[account.ID]; !ok {
+				continue
+			}
+		}
+		if account.egress != nil {
+			if _, limited := blocked[account.egress.record.key]; limited {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // countCoolingCandidates 返回 accountIDs 中有几个账户是选择条件的候选、正在冷却、恢复时刻（UnixNano）在 from 到 to 之间
 func (p *AccountPool) countCoolingCandidates(selection AccountSelection, accountIDs []string, from int64, to int64) int {
 	if p == nil || len(accountIDs) == 0 {

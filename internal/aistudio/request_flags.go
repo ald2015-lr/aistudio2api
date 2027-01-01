@@ -164,29 +164,47 @@ const textToolHeaderMax = 64 << 10
 const textToolFeedbackLead = 256
 
 // skipToolFeedback 去掉开头的用户反馈：Cline 批准时用户另写了话（以及新版里拒绝时）先送反馈说明“…<feedback>…</feedback>”，工具结果的开头
-// 排在它后面（单独一段，或者与它连在同一段里）。不是这种开头时原样返回
-func skipToolFeedback(text string) string {
+// 排在它后面（单独一段，或者与它连在同一段里），skipped 为去掉了。已经以“[工具名”开头的不动：Roo Code、Kilo Code 与旧版 Cline 先送开头，
+// 拒绝或批准时的反馈、attempt_completion 的反馈写在结果里，合成一段时“<feedback>”就在开头之后不远
+func skipToolFeedback(text string) (rest string, skipped bool) {
+	if textToolNamePattern.MatchString(text) {
+		return text, false
+	}
 	open := strings.Index(text[:min(len(text), textToolFeedbackLead)], "<feedback>")
 	if open < 0 {
-		return text
+		return text, false
 	}
 	end := strings.Index(text[open:], "</feedback>")
 	if end < 0 {
-		return text
+		return text, false
 	}
-	return strings.TrimSpace(text[open+end+len("</feedback>"):])
+	return strings.TrimSpace(text[open+end+len("</feedback>"):]), true
 }
 
-// textToolResultName 返回一条用户内容开头工具结果的工具名（见 textToolNamePattern），不是这种开头时为空串：看第一段非空的正文（开头的用户反馈
-// 不算，见 skipToolFeedback），单独一段、以“] Result:”结束的不限长，与结果连在一起的要在开头 textToolHeaderMax 字节之内有“] Result:”
+// textToolResultName 返回一条用户内容开头工具结果的工具名（见 textToolNamePattern），不是这种开头时为空串：看第一段非空的正文，单独一段、以
+// “] Result:”结束的不限长，与结果连在一起的要在开头 textToolHeaderMax 字节之内有“] Result:”。开头是用户反馈时（见 skipToolFeedback）看反馈之后
+// 第一段以“[工具名”开头的：Cline 把用户另附的图片、文件（“Files attached by the user:”）排在反馈与开头之间。反馈、文件与开头合成一段时认不出
 func textToolResultName(content Content) string {
 	var first string
+	feedback := false
 	for _, part := range content.Parts {
-		if text := strings.TrimSpace(part.Text); text != "" && !part.Thought {
-			if first = skipToolFeedback(text); first != "" {
+		text := strings.TrimSpace(part.Text)
+		if text == "" || part.Thought {
+			continue
+		}
+		if feedback {
+			if textToolNamePattern.MatchString(text) {
+				first = text
 				break
 			}
+			continue
 		}
+		rest, skipped := skipToolFeedback(text)
+		if !skipped || textToolNamePattern.MatchString(rest) {
+			first = rest
+			break
+		}
+		feedback = true
 	}
 	match := textToolNamePattern.FindStringSubmatch(first)
 	switch {

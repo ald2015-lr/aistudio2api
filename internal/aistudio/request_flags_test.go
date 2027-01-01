@@ -159,6 +159,17 @@ func TestTextToolFollowUp(t *testing.T) {
 			{Text: "[execute_command for 'go test ./...'] Result:"}, {Text: "The user denied this operation."}}}}, want: true},
 		{name: "反馈与结果开头连在同一段", contents: []Content{ask, runCall,
 			text(RoleUser, "The user provided the following feedback:\n<feedback>\nok\n</feedback>\n\n[execute_command for 'go test ./...'] Result:\nCommand executed.")}, want: true},
+		{name: "开头在前、结果里是拒绝时的反馈（Roo Code，合成一段）", contents: []Content{ask, text(RoleAssistant, "<write_to_file>\n<path>a.go</path>\n</write_to_file>"),
+			text(RoleUser, "[write_to_file for 'a.go'] Result:\nThe user denied this operation and provided the following feedback:\n<feedback>\n用 tab\n</feedback>\n<environment_details>…</environment_details>")}, want: true},
+		{name: "attempt_completion 的反馈（合成一段）", contents: []Content{ask, text(RoleAssistant, "<attempt_completion>\n<result>好了</result>\n</attempt_completion>"),
+			text(RoleUser, "[attempt_completion] Result:\nThe user has provided feedback on the results. Consider their input to continue the task, and then attempt completion again.\n<feedback>\n再改改\n</feedback>")}, want: true},
+		{name: "反馈之后先是用户另附的文件，再是结果开头", contents: []Content{ask, runCall, {Role: RoleUser, Parts: []Part{
+			{Text: "The user provided the following feedback:\n<feedback>\n看这个文件\n</feedback>"},
+			{Text: "Files attached by the user:\n\n<file_content path=\"a.go\">\npackage a\n</file_content>"},
+			{Text: "[execute_command for 'go test ./...'] Result:"}, {Text: "Command executed."}}}}, want: true},
+		{name: "反馈与另附的文件同一段，结果开头单独一段", contents: []Content{ask, runCall, {Role: RoleUser, Parts: []Part{
+			{Text: "The user provided the following feedback:\n<feedback>\n看这个文件\n</feedback>\n\nFiles attached by the user:\n\n<file_content path=\"a.go\">\n[x] Result:\n</file_content>"},
+			{Text: "[execute_command for 'go test ./...'] Result:"}, {Text: "Command executed."}}}}, want: true},
 		{name: "只有反馈、没有结果开头", contents: []Content{ask, runCall, text(RoleUser, "<feedback>\n先别改\n</feedback>\n谢谢")}},
 		{name: "“<feedback>”不在开头附近", contents: []Content{ask, runCall,
 			text(RoleUser, strings.Repeat("说明", 100)+"<feedback>x</feedback>\n[execute_command for 'go test ./...'] Result:\nok")}},

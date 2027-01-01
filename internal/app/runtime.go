@@ -4658,6 +4658,9 @@ func (service *trackedService) acquireLease(
 				}
 				return service.pool.CoolingCandidatesEndingAt(selection, started, reset) * service.pool.PerAccountConcurrency()
 			}
+			pw.outside = func(blocked map[string]struct{}, by time.Time) bool {
+				return !fixedAccount && service.pool.CandidateOutsideEgress(selection, selection.AllowedAccountIDs, blocked, by)
+			}
 		}
 		// 新问题让路（见 poolWait.yields）：同条件里有占着位等待的受保护请求、这一轮有空闲的热 Worker 时，新问题在到达时的第一次选号与每秒复查里
 		// 不直接取，先等它被唤醒取走（账号空出时调度先唤醒它，冷却到期这种没有调度信号的空出它的每秒复查也会取）。调度把唤醒交到新问题手上
