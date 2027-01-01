@@ -40,6 +40,8 @@ const (
 	overloadReplySuccess
 	// overloadReplyBare 为裸限流 429（没有额度信息）
 	overloadReplyBare
+	// overloadReplyPartialTrailer 为 HTTP 200、先交出正文 "first"、再以流尾 [14,…] 结束（非流式交出前扣住的测试用，见 reply_hold_app_test.go）
+	overloadReplyPartialTrailer
 )
 
 // overloadSend 为假上游收到的一次发送：model 为请求的模型（去掉 models/）
@@ -100,6 +102,8 @@ func (transport *overloadTransport) DoProtected(ctx context.Context, request ais
 		return playgroundResponse(http.StatusOK, io.NopCloser(strings.NewReader(`[[],[14,"`+overloadUpstreamMessage+`"]]`))), nil
 	case overloadReplySuccess:
 		return playgroundResponse(http.StatusOK, io.NopCloser(strings.NewReader(regenTestText))), nil
+	case overloadReplyPartialTrailer:
+		return playgroundResponse(http.StatusOK, io.NopCloser(strings.NewReader(`[[[[[[[[null,"first"]],"model"]]]]],[14,"`+overloadUpstreamMessage+`"]]`))), nil
 	case overloadReplyBare:
 		return playgroundResponse(http.StatusTooManyRequests, io.NopCloser(strings.NewReader(`[8,"Quota exceeded"]`))), nil
 	default:

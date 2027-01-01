@@ -928,6 +928,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 	source := request
 	var wireRequest GenerateRequest
 	request, wireRequest = playgroundWireRequest(source, entry)
+	// reply 为非流式请求在过载功能开启时的交出前扣住（见 reply_hold.go）：这次发送以模型过载结束时整段丢弃、按还没交出处理；不符合条件时为 nil。
+	// 按发往上游的请求判断会不会按官网分段（与 sendPlayground 同一个请求）
+	reply := newReplyHold(ctx, wireRequest, build, resume != nil, entry.defaults)
 	// toolHint 为这次发送加在系统指令末尾的工具说明（抗截断范围内的重新生成才有，第一次发送恒为空，见 tool_unavailable_hint.go）：
 	// 每次因结束原因重新生成时按被放弃那次的结果重新决定（MALFORMED_RESPONSE 之后一定没有），流中断原样重发与改回补用户消息的重发保留当次的
 	toolHint := ""
@@ -1225,7 +1228,8 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		var watch *autoToolWatch
 		// firstEventElapsed 为判断首事件超时够不够再来一次时用的耗时：本次发送扣住过事件（工具约束、full- 或自动工具的观察器）时为到扣住第一个事件的耗时
 		firstEventElapsed := func(elapsed time.Duration) time.Duration {
-			return min(guard.firstEventElapsed(elapsed), hold.firstEventElapsed(elapsed), watch.firstEventElapsed(elapsed))
+			return min(guard.firstEventElapsed(elapsed), hold.firstEventElapsed(elapsed), watch.firstEventElapsed(elapsed),
+				reply.firstEventElapsed(elapsed))
 		}
 		// deliverOne 交出一个通过工具约束核对的事件：full- 放进扣住缓冲（写完或救不回时再一次放出），其余交给 app 层；置 delivered、calledFunction。
 		// 观察器放出扣住与截住的事件也经它（与原来内容、顺序完全相同，只是更晚交出）
@@ -1249,7 +1253,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 				// long- 请求的第一轮据此判断这次结果还会不会被重新生成放弃（见 continuation.go 的 decodeRounds）
 				rounds.markDelivered()
 			}
-			if err := send(next); err != nil {
+			if reply.holding() {
+				// 非流式、过载功能开启（见 reply_hold.go）：放进缓冲，这次发送解码结束后按结果丢弃或原样放出
+				reply.admit(ctx, next, attemptStarted)
+			} else if err := send(next); err != nil {
 				return err
 			}
 			if next.Kind == EventToolCall && next.ToolCall != nil {
@@ -1387,6 +1394,20 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			// 自动打开内置工具（5.8）：去掉自动工具重发的那一次没有再报同类错误时记下拒绝记忆
 			settleAutoRetry(err)
+			// 非流式、过载功能开启（见 reply_hold.go）：这次发送以模型过载结束时扣住的事件整段丢弃，按客户端还没收到内容走下面的原有分支（同账号重发或把错误作为
+			// 首个事件交给 app 层换号）；其他结果把扣住的事件按原顺序放出，随后的分支与不扣住时相同
+			if reply.discardable(ctx, err, calledFunction, rounds) {
+				ReportRequestInfo(ctx, replyDiscardInfo(reply.discard(), err, time.Since(attemptStarted)))
+				delivered, autoUsed = false, false
+				rounds.undeliver()
+				trail.undeliverPending()
+				// 停止序列匹配器暂存的正文属于丢弃的这次：清掉，出口前的 flush 不再交出
+				matcher = newStopSequenceMatcher(request.Config.StopSequences)
+				matchedStopSequence = ""
+			} else if releaseErr := reply.release(send); releaseErr != nil && err == nil {
+				// 放出时客户端已断开
+				err = releaseErr
+			}
 			// resend 为决定在同一账号重发时这次发送的下一步（写进中断记录日志行，见 generationTrail.settle）
 			resend := ""
 			if err == nil && finish != nil && finish.ProviderReason == ProviderReasonPolicyFrame {
@@ -1670,6 +1691,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			autoUsed = false
 			guard.reset()
 			hold.reset()
+			reply.reset()
 			watch.reset()
 			matcher = newStopSequenceMatcher(request.Config.StopSequences)
 			matchedStopSequence = ""
@@ -1718,6 +1740,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			// full- 扣住的内容（停止序列之前的正文）先放出，再发用量与结束事件
 			heldRound.end(ctx, false)
 			if err := hold.release(send); err != nil {
+				return
+			}
+			// 非流式交出前扣住（见 reply_hold.go）：按构造每次发送解码结束时已放出或丢弃，这里只兜底（缓冲为空时不做任何事），保证扣住的事件一定在用量与结束事件之前
+			if err := reply.release(send); err != nil {
 				return
 			}
 			select {
@@ -1813,6 +1839,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			trail.settle(ctx, "交出错误")
 			if ctx.Err() == nil {
+				// 非流式交出前扣住：兜底放出（同上，按构造为空）；以模型过载丢弃的那次已清空，这时错误就是交给 app 层的首个事件
+				if err := reply.release(send); err != nil {
+					return
+				}
 				_ = send(Event{Kind: EventError, Err: err})
 			}
 			return
@@ -1841,6 +1871,10 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 		}
 		// full- 扣住的内容在用量与结束事件之前一次放出
 		if err := hold.release(send); err != nil {
+			return
+		}
+		// 非流式交出前扣住：兜底放出（同上，按构造为空）
+		if err := reply.release(send); err != nil {
 			return
 		}
 		if err := send(Event{Kind: EventUsage, Usage: usage, ProviderModel: usageModel}); err != nil {

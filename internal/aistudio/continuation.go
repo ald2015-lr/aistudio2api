@@ -853,6 +853,13 @@ func (rounds *longOutputRounds) markDelivered() {
 	}
 }
 
+// undeliver 把“已交出”改回假：非流式请求交出前扣住的事件在这次发送以模型过载结束时整段丢弃（见 reply_hold.go），这次发送按还没交出处理。nil 安全
+func (rounds *longOutputRounds) undeliver() {
+	if rounds != nil {
+		rounds.delivered.Store(false)
+	}
+}
+
 // mayRegenerate 判断只有一轮就结束的第一轮可能被 Generate 重新生成放弃：还没向下游交出任何事件，结束原因又是 Generate 因之重新生成的
 // （regenerableFinish：函数调用格式错误、意外的工具调用、响应格式异常；抗截断范围内另有空回复、只有思考与内容拦截，见 outputRegeneration），或工具约束要求必须调用
 // （扣住事件时还没交出事件就是还没有调用），或第一轮的钩子保留了自动打开内置工具的兜底信号（Generate 一定打开工具重新生成，docs/auto-tools.md 5.5）

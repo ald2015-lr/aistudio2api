@@ -127,6 +127,8 @@ type serviceDeadlineError struct {
 	held bool
 	full bool
 	auto bool
+	// reply 为扣住的是非流式请求到本次生成结束的输出（aistudio/reply_hold.go），只改写进文本的说法
+	reply bool
 	// heldFor 为首事件前期限到期时此前扣住上游事件的累计时长（不计入首事件前期限，见 endHold）
 	heldFor time.Duration
 }
@@ -146,6 +148,10 @@ func (e *serviceDeadlineError) head() string {
 		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（full- 一次性交付扣住输出，上游没有动静）", e.limit)
 	case e.held && e.full:
 		head = fmt.Sprintf("本服务总时长上限 %s 到期（full- 一次性交付扣住输出）", e.limit)
+	case e.held && e.reply && e.stage == serviceDeadlineIdle:
+		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（非流式请求扣住输出到本次生成结束，上游没有动静）", e.limit)
+	case e.held && e.reply:
+		head = fmt.Sprintf("本服务总时长上限 %s 到期（非流式请求扣住输出到本次生成结束）", e.limit)
 	case e.held && e.auto && e.stage == serviceDeadlineIdle:
 		head = fmt.Sprintf("本服务扣住期间空闲期限 %s 到期（自动打开内置工具扣住思考，上游没有动静）", e.limit)
 	case e.held && e.auto:
@@ -251,6 +257,8 @@ type generateContext struct {
 	// autoTools 为这次运行里生成服务扣住上游事件只可能来自自动打开内置工具的观察器（见 setAutoToolsHold、autoToolsHolding）：扣住期间到期时错误
 	// 文本据此换掉“等待工具调用”的说法；long- 第一轮扣住期间到期时与 full- 一样只结束这一轮（扣住的思考先放出、断点续写，与 off 相同）
 	autoTools bool
+	// replyHold 为这次尝试可能由生成服务的非流式交出前扣住（见 aistudio/reply_hold.go、setReplyHold）：只改扣住期间期限到期时错误文本的说法
+	replyHold bool
 	// held 为首事件前生成服务扣住了上游已经返回的事件（见 holdUpstream）：期限（deadline）为总时长上限，计时器按上游活动判空闲；
 	// heldSince 为这次扣住的开始时刻，heldProgress 为最近一次新的发送（扣住开始、同一尝试内重新生成，见 touchHold），
 	// heldQuiet 返回上游从 progress 起连续没有活动的时间（本次尝试的网络字节，long- 两轮之间暂停计时）；
@@ -484,7 +492,7 @@ func (c *generateContext) deadlineReached(gen uint64) {
 	cause := &serviceDeadlineError{stage: serviceDeadlineStart, limit: c.startLimit, elapsed: now.Sub(c.startedAt), heldFor: c.heldFor}
 	if c.stage == generateStarting && c.held {
 		// 扣住上游事件期间：上游仍有活动时只把检查推后；空闲或到总时长上限时到期
-		cause.held, cause.heldFor, cause.full, cause.auto = true, 0, c.fullOutput, c.autoTools
+		cause.held, cause.heldFor, cause.full, cause.auto, cause.reply = true, 0, c.fullOutput, c.autoTools, c.replyHold
 		if now.Before(c.deadline) {
 			quiet := c.heldQuietLocked(now)
 			if interrupt, ok := c.heldQuietRoundLocked(); ok && quiet >= c.quietLimit {
@@ -855,6 +863,16 @@ func (c *generateContext) setFullOutput(full bool) {
 	}
 	c.mu.Lock()
 	c.fullOutput = full
+	c.mu.Unlock()
+}
+
+// setReplyHold 记下这次尝试可能由生成服务的非流式交出前扣住（每次尝试发送之前设置，只改扣住期间期限到期时错误文本的说法）。nil 安全
+func (c *generateContext) setReplyHold(reply bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.replyHold = reply
 	c.mu.Unlock()
 }
 

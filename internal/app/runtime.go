@@ -6968,6 +6968,11 @@ func (service *trackedService) generateForModel(
 		if attemptPolicy != nil {
 			attemptCtx = aistudio.ContextWithOverloadPolicy(attemptCtx, attemptPolicy)
 		}
+		// replyHolding 为这次尝试可能由生成服务的非流式交出前扣住（aistudio/reply_hold.go：非流式、挂了过载策略、Playground、不是 long-/full-、
+		// 不会按官网分段）：那时交给这里的首个事件在本次生成结束时才到。只决定进度日志与扣住期间期限到期时错误文本的说法，不参与任何判断
+		replyHolding := !request.Stream && attemptPolicy != nil && !request.LongOutput && !request.FullOutput && !legacyRounds &&
+			lease.Channel() != aistudio.ChannelBuild
+		phase.setReplyHold(replyHolding)
 		regenerationsBefore = regenerations.Used()
 		// 重新生成与续写回退的重发各自重新起算首事件计时，剩余不够再来一次时不重新生成（见 aistudio/regenerate.go）
 		attemptCtx = aistudio.ContextWithFirstEventClock(attemptCtx, firstEvent)
@@ -7053,12 +7058,14 @@ func (service *trackedService) generateForModel(
 			first, err = firstGenerateEvent(attemptCtx, source, func() {
 				firstEventDelayed = true
 				if firstEvent.holding() {
-					// 上游早已返回事件，只是生成服务扣住到工具调用出现（见 aistudio/tool_guard.go）、full- 写完（见 aistudio/full_output.go）或
-					// 自动打开内置工具的观察器等正文开始（见 aistudio/auto_tools_watch.go），不是上游慢
+					// 上游早已返回事件，只是生成服务扣住到工具调用出现（见 aistudio/tool_guard.go）、full- 写完（见 aistudio/full_output.go）、
+					// 非流式请求本次生成结束（见 aistudio/reply_hold.go）或自动打开内置工具的观察器等正文开始（见 aistudio/auto_tools_watch.go），不是上游慢
 					head := "生成服务扣住上游事件等待工具调用"
 					switch {
 					case request.FullOutput:
 						head = fullOutputHoldNote
+					case replyHolding:
+						head = replyHoldNote
 					case autoToolsHolding(request):
 						head = autoToolsHoldNote
 					}
@@ -7079,6 +7086,8 @@ func (service *trackedService) generateForModel(
 			if firstEventDelayed && err == nil {
 				arrived := "上游首事件到达"
 				switch {
+				case firstEvent.holding() && replyHolding:
+					arrived = replyHoldReleasedNote
 				case firstEvent.holding() && autoToolsHolding(request):
 					arrived = autoToolsHoldReleasedNote
 				case firstEvent.holding():
@@ -7179,8 +7188,13 @@ func (service *trackedService) generateForModel(
 		if err == nil {
 			streamed.Store(true)
 			if relay == nil {
-				// 续写运行不覆盖首事件时间（客户端早已收到首个事件；访问日志本来也只记第一次）
-				api.SetAccessLogFirstEvent(requestCtx, time.Since(generationStartedAt))
+				// 续写运行不覆盖首事件时间（客户端早已收到首个事件；访问日志本来也只记第一次）。非流式交出前扣住的事件带 ReceivedAt（生成服务本来交出它
+				// 的时刻，见 aistudio/reply_hold.go）：按它记，与不扣住时相同；full- 照旧按放出的时刻（docs/logging.md 的首事件耗时说明）
+				firstEventAt := time.Since(generationStartedAt)
+				if !request.FullOutput && !first.ReceivedAt.IsZero() {
+					firstEventAt = max(first.ReceivedAt.Sub(generationStartedAt), 0)
+				}
+				api.SetAccessLogFirstEvent(requestCtx, firstEventAt)
 			}
 			forwardedAttempt = api.RequestAttempt{Account: accountLabel, Channel: string(lease.Channel()), Extra: borrowed}
 			if fallback != nil {
@@ -9676,3 +9690,10 @@ func (manager *accountWorkerManager) bootstrapSummary() aistudio.BootstrapSummar
 	manager.bootstrapMu.Unlock()
 	return summary
 }
+
+// replyHoldNote、replyHoldReleasedNote 为非流式请求由生成服务扣住到本次生成结束（中途模型过载时整段丢弃、同账号重发或换号，见 aistudio/reply_hold.go）
+// 超过首事件等待的提示时间时写的说明与交出时的说明（代替“等待工具调用”与“扣住的上游事件已交出”）
+const (
+	replyHoldNote         = "非流式请求：输出扣住到本次生成结束（中途模型过载时丢弃重来）"
+	replyHoldReleasedNote = "非流式请求：扣住的输出已交出"
+)

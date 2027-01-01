@@ -12,7 +12,8 @@
 #   MODELS=gemini-4-neon,gemini-4-argon bash tools/diag_overload.sh   只看这些模型
 #   RETRY=2 PAUSE=30s bash tools/diag_overload.sh    按指定设置回放（PAUSE 写时长，整数按秒）；RETRY=0 PAUSE=0 时回放结果与现网逐项相同
 #   COMMIT=35 bash tools/diag_overload.sh            假定流式请求开始后多少秒写出响应头（默认 50：带排队上限的请求扣住响应头直到首个事件或 50 秒；
-#                                                    回看扣住不到 50 秒的旧版本的账本时写排队上限加 5 秒；账本没有流式标记，0 表示全部按非流式算）
+#                                                    回看扣住不到 50 秒的旧版本的账本时写排队上限加 5 秒）。账本 stream=0 的非流式请求不写出响应头、
+#                                                    不受它与 50 秒上限约束，加列之前没有流式标记的旧记录按流式算；0 表示全部按非流式算
 #   HOURLY=1 bash tools/diag_overload.sh             另按小时（UTC）输出请求数、现网与回放的失败率、其中立即拒绝的个数
 #   CHECK=1 bash tools/diag_overload.sh              另以 RETRY=0 PAUSE=0 回放一遍，核对与现网逐项相同（回放本身的自检）
 #   SELFTEST=1 bash tools/diag_overload.sh           用合成账本（/pro 与 /ultra 两个号池）跑一遍并做上面的核对，不读程序目录
@@ -52,7 +53,9 @@ import urllib.parse
 ENV = os.environ
 OVERLOAD = "协议错误码 14"
 SUCCESS_STATES = ("completed", "tool_calls", "blocked", "limited")
-# 新版本写下的刹车拒绝（state=overload_paused）与过载快速失败（错误以“模型过载快速失败”开头）不是原始行为：跳过并计数
+# 新版本写下的刹车拒绝（state=overload_paused，没有发往上游）与过载快速失败（错误以“模型过载快速失败”开头，之后的尝试被截掉）不是原始行为：
+# 跳过并计数。“换号用尽仍过载”保留：它是按原有规则换号用尽后的包装（正常状态，或响应头已写出、RETRY=0 时按原规则继续换号），每次尝试照
+# 原有规则发生、逐条记在 attempts 里，只有错误文案不同，仍按过载结束计
 NEW_STATE = "overload_paused"
 NEW_FASTFAIL = "模型过载快速失败"
 POOL_LABELS = {"": "默认地址", "pro": "/pro", "ultra": "/ultra"}
@@ -183,10 +186,12 @@ def attempts_of(raw):
 
 class Request:
     """账本里的一个请求：按 queue_ms 把每次失败的尝试排开，估算每次尝试的结束时刻"""
-    __slots__ = ("arrival", "steps", "success_at", "success_start", "outcome", "latency", "hour")
+    __slots__ = ("arrival", "steps", "success_at", "success_start", "outcome", "latency", "hour", "stream", "broken")
 
     def __init__(self, row):
-        finished_ms, status, state, error, raw, duration, first_event, queue = row
+        finished_ms, status, state, error, raw, duration, first_event, queue, stream = row
+        # stream 为账本的 stream 列：1 流式、0 非流式、-1 未知（加列之前的旧记录、不经生成服务的请求）
+        self.stream = stream if stream in (0, 1) else -1
         duration = max(int(duration or 0), 0) / 1000.0
         first_event = max(int(first_event or 0), 0) / 1000.0
         queue = max(int(queue or 0), 0) / 1000.0
@@ -195,6 +200,9 @@ class Request:
         self.latency = duration
         items = attempts_of(raw)
         responded = state in SUCCESS_STATES or first_event > 0
+        # 首事件后失败（多为输出中途的上游过载）：过载判定在 app 层交出首个事件时已记成功（app/runtime.go 的 upstreamResponded），之后的错误
+        # 原样结束、不进判定，回放同样按首事件记成功；客户端看到的是失败，报告的成功率与失败耗时按失败计。值为 overload（上游原样过载）或 other
+        self.broken = ("overload" if OVERLOAD in (error or "") else "other") if state == "failed" and first_event > 0 else ""
         if responded:
             self.outcome = "success"
         elif status == 499 or state == "cancelled":
@@ -469,9 +477,11 @@ def replay(requests, params):
         if is_last:
             continue
         elapsed = now - req.arrival
+        # 非流式请求（stream=0）没有响应头可写出：不会“已写出响应头”，也不受 50 秒扣住上限约束；stream 未知的按流式算
+        streaming = params["commit"] > 0 and req.stream != 0
         commit = RULE["cap"] if st["pinned"] else params["commit"]
-        committed = params["commit"] > 0 and elapsed >= commit
-        cap_ok = params["commit"] <= 0 or RULE["cap"] - elapsed >= gate.estimate() + backoff(st["hard"]) + 0.2 + RULE["margin"]
+        committed = streaming and elapsed >= commit
+        cap_ok = not streaming or RULE["cap"] - elapsed >= gate.estimate() + backoff(st["hard"]) + 0.2 + RULE["margin"]
         stop = False
         if committed:
             stop = False
@@ -504,14 +514,17 @@ def quant(values, q):
 
 def report(label, requests, result, gate, hourly):
     total = len(requests)
-    old_success = sum(1 for r in requests if r.outcome == "success")
-    new_success = sum(1 for rid in range(total) if result.get(rid, ("?",))[0] == "success")
+    # 客户端看到的成功：回放的 success 按首个事件计（与过载判定的成功相同），首事件后失败的（broken）仍是失败，耗时取现网的整段耗时
+    ok = [r.outcome == "success" and not r.broken for r in requests]
+    old_success = sum(ok)
+    new_success = sum(1 for rid in range(total) if result.get(rid, ("?",))[0] == "success" and ok[rid])
     rejected = [rid for rid, v in result.items() if v[0] == "rejected"]
     fastfail = [rid for rid, v in result.items() if v[0] == "fastfail"]
-    lost_rejected = sum(1 for rid in rejected if requests[rid].outcome == "success")
-    lost_fast = sum(1 for rid in fastfail if requests[rid].outcome == "success")
-    old_fail = [r.latency for r in requests if r.outcome != "success"]
-    new_fail = [v[1] for v in result.values() if v[0] != "success"]
+    lost_rejected = sum(1 for rid in rejected if ok[rid])
+    lost_fast = sum(1 for rid in fastfail if ok[rid])
+    old_fail = [r.latency for rid, r in enumerate(requests) if not ok[rid]]
+    new_fail = [requests[rid].latency if v[0] == "success" else v[1] for rid, v in result.items() if v[0] != "success" or not ok[rid]]
+    broken = [rid for rid, r in enumerate(requests) if r.broken]
     old_over = sum(1 for r in requests for s in r.steps if s[1] == "overload")
     new_over = 0
     for rid, v in result.items():
@@ -528,14 +541,18 @@ def report(label, requests, result, gate, hourly):
     print("  失败请求耗时：现网 中位 %s / P90 %s → 回放 中位 %s / P90 %s（失败 %d → %d 个）" % (
         quant(old_fail, 0.5), quant(old_fail, 0.9), quant(new_fail, 0.5), quant(new_fail, 0.9), len(old_fail), len(new_fail)))
     print("  首事件前的过载尝试：现网 %d 次 → 回放约 %d 次" % (old_over, new_over))
+    if broken:
+        kept = sum(1 for rid in broken if result.get(rid, ("?",))[0] == "success")
+        print("  首事件后失败：%d 个（其中上游原样过载 %d 个，多为输出中途过载；过载判定按首个事件记成功，回放相同；成功率与失败耗时按失败计），"
+              "回放里被拒绝或快速失败 %d 个" % (len(broken), sum(1 for rid in broken if requests[rid].broken == "overload"), len(broken) - kept))
     if hourly:
         by_hour = collections.OrderedDict()
         for rid, r in sorted(enumerate(requests), key=lambda x: x[1].arrival):
             h = by_hour.setdefault(r.hour, [0, 0, 0, 0])
             h[0] += 1
-            h[1] += r.outcome != "success"
+            h[1] += r.outcome != "success" or bool(r.broken)
             v = result.get(rid, ("?", 0))
-            h[2] += v[0] != "success"
+            h[2] += v[0] != "success" or bool(r.broken)
             h[3] += v[0] == "rejected"
         print("  按小时（UTC，请求 / 现网失败率 / 回放失败率 / 其中立即拒绝）：")
         for hour, (n, old_f, new_f, rej) in by_hour.items():
@@ -588,9 +605,11 @@ def open_db(path, work):
 def load(connection, hours, models):
     # requests 表（internal/requestdb/requestdb.go）：time 为完成时间（Unix 毫秒），*_ms 为毫秒；attempts 为最终结果之前每次失败的上游尝试
     # （JSON 数组，元素含 account、channel、error、duration_ms，借自补充池的另有 extra，见 api/ledger.go RequestAttempt）；pool 为号池
-    # （ultra、pro，默认地址为空）。只读 pool、模型与结果，账号只用于计不同账号数，不输出
+    # （ultra、pro，默认地址为空）；stream 为客户端要求流式（1、0，加列之前的旧记录为 -1，旧账本没有这一列时同样按 -1）。只读 pool、模型与结果，
+    # 账号只用于计不同账号数，不输出
     columns = {row[1] for row in connection.execute("PRAGMA table_info(requests)")}
     pool_column = "pool" if "pool" in columns else "''"
+    stream_column = "stream" if "stream" in columns else "-1"
     since = int(time.time() * 1000 - hours * 3600 * 1000)
     if not models:
         models = [m for (m,) in connection.execute(
@@ -599,8 +618,8 @@ def load(connection, hours, models):
     groups, skipped = collections.defaultdict(list), collections.Counter()
     for model in models:
         for row in connection.execute(
-                "SELECT " + pool_column + ", time, status, state, error, attempts, duration_ms, first_event_ms, queue_ms FROM requests "
-                "WHERE model = ? AND time >= ? AND protocol != 'count_tokens'", (model, since)):
+                "SELECT " + pool_column + ", time, status, state, error, attempts, duration_ms, first_event_ms, queue_ms, " + stream_column +
+                " FROM requests WHERE model = ? AND time >= ? AND protocol != 'count_tokens'", (model, since)):
             if row[3] == NEW_STATE or (row[4] or "").startswith(NEW_FASTFAIL):
                 skipped[(row[0] or "", model)] += 1
                 continue
@@ -609,12 +628,13 @@ def load(connection, hours, models):
 
 
 def selftest_db(work):
-    """合成账本：/pro 1300 个请求、3000 个账号，/ultra 200 个请求、23 个账号；前 9 小时每小时前半小时几乎全过载（p=0.99），其余 p=0.1"""
+    """合成账本：/pro 1300 个请求、3000 个账号，/ultra 200 个请求、23 个账号；前 9 小时每小时前半小时几乎全过载（p=0.99），其余 p=0.1；
+    每 4 个有一个非流式（stream=0），热段里收到首个事件的每 7 个有一个在首事件之后上游才报过载"""
     rng = random.Random(7)
     path = os.path.join(work, "selftest-requests.db")
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE requests (id TEXT, time INTEGER, protocol TEXT, model TEXT, pool TEXT, status INTEGER, state TEXT, "
-                 "error TEXT, attempts TEXT, duration_ms INTEGER, first_event_ms INTEGER, queue_ms INTEGER)")
+                 "error TEXT, attempts TEXT, duration_ms INTEGER, first_event_ms INTEGER, queue_ms INTEGER, stream INTEGER)")
     start = time.time() - 20 * 3600
     rows = []
     for pool, count, accounts in (("pro", 1300, 3000), ("ultra", 200, 23)):
@@ -633,19 +653,23 @@ def selftest_db(work):
                 else:
                     first = 4.0 * math.exp(rng.gauss(0, 0.5))
                     ok = True
-                    rows.append(("%s-%d" % (pool, i), int((at + t + first + 20) * 1000), "openai-chat", "selftest-model", pool, 200,
-                                 "completed", "", json.dumps(attempts), int((t + first + 20) * 1000), int((t + first) * 1000), int(t * 1000)))
+                    # 热段里每 7 个有一个在首事件之后上游才报过载（输出中途过载，状态 failed、首事件时刻照记）
+                    midway = hot and i % 7 == 0
+                    rows.append(("%s-%d" % (pool, i), int((at + t + first + 20) * 1000), "openai-chat", "selftest-model", pool,
+                                 503 if midway else 200, "failed" if midway else "completed",
+                                 "AI Studio GenerateContent 返回 HTTP 503、协议错误码 14: This model is currently experiencing high demand." if midway else "",
+                                 json.dumps(attempts), int((t + first + 20) * 1000), int((t + first) * 1000), int(t * 1000), 0 if i % 4 == 0 else 1))
                     break
             if not ok:
                 last = attempts[-1]
                 rows.append(("%s-%d" % (pool, i), int((at + t) * 1000), "openai-chat", "selftest-model", pool, 503, "failed", last["error"],
-                             json.dumps(attempts), int(t * 1000), 0, int((t - last["duration_ms"] / 1000.0) * 1000)))
+                             json.dumps(attempts), int(t * 1000), 0, int((t - last["duration_ms"] / 1000.0) * 1000), 0 if i % 4 == 0 else 1))
     # 新版本写下的刹车拒绝与快速失败行：回放跳过
     rows.append(("pro-new-1", int((start + 3600) * 1000), "openai-chat", "selftest-model", "pro", 503, NEW_STATE,
-                 "模型过载刹车中，未发往上游 | 号池=/pro | 模型=selftest-model", "[]", 1, 0, 0))
+                 "模型过载刹车中，未发往上游 | 号池=/pro | 模型=selftest-model", "[]", 1, 0, 0, 1))
     rows.append(("pro-new-2", int((start + 3601) * 1000), "openai-chat", "selftest-model", "pro", 503, "failed",
-                 NEW_FASTFAIL + " | 号池=/pro | 模型=selftest-model：AI Studio GenerateContent 返回 HTTP 503、协议错误码 14: …", "[]", 9000, 0, 0))
-    conn.executemany("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+                 NEW_FASTFAIL + " | 号池=/pro | 模型=selftest-model：AI Studio GenerateContent 返回 HTTP 503、协议错误码 14: …", "[]", 9000, 0, 0, 1))
+    conn.executemany("INSERT INTO requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     conn.commit()
     conn.close()
     return path
@@ -698,7 +722,10 @@ def main():
         else:
             print("自检：RETRY=0 PAUSE=0 时回放与现网逐项相同（%d 组）" % len(groups))
     print("说明：被放行请求的每次尝试结果与耗时与现网相同；尝试结束时间按 queue_ms 估算；借自补充池的尝试不计入请求号池的键；被拒绝按 0 秒 503 计；"
-          "账本没有流式标记，COMMIT 秒后视为已写出响应头（之后按原规则换号）；快速失败的请求在那次过载结束时以 503 结束、之后的尝试不发生。"
+          "流式请求 COMMIT 秒后视为已写出响应头（之后按原规则换号；加列之前没有流式标记的旧记录按流式算），非流式请求（账本 stream=0）不写出响应头、"
+          "不受 50 秒上限约束；快速失败的请求在那次过载结束时以 503 结束、之后的尝试不发生；首事件后失败的请求（多为输出中途过载）与现网一样按首个事件"
+          "记过载判定的成功，成功率与失败耗时按失败计；同账号重发（流尾过载在同账号重新生成）不记在 attempts 里，回放看不到。"
+          "新版本功能开启时非流式请求首事件后的过载会丢弃已有输出、重发或换号，换号的那次照现网按过载尝试计，所以 RETRY=0 PAUSE=0 的回放不等于关闭功能。"
           "数字是回放口径，只输出聚合数字（不含账号、请求 ID 与提示词）。")
     if check and failures:
         sys.exit(2)

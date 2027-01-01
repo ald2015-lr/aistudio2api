@@ -646,8 +646,9 @@ type Event struct {
 	// Round 为搜索来源与引用事件所在的上游生成轮次（long- 续写从 0 计，其他事件与普通请求恒为 0）：来源的下标（ChunkIndices）只指向
 	// 这个事件自己的 Chunks，协议层的非流式累积按轮次合并多轮来源（docs/anti-truncation.md 3.10.3）
 	Round int `json:"-"`
-	// ReceivedAt 只出现在 full- 扣住后放出的内容事件上（见 full_output.go）：事件从上游到达、放进扣住缓冲的时刻。降级判定按它计算出字速度
-	// （整篇一次放出时按放出的时刻算，速度会失真，docs/anti-truncation.md 3.20）；其他事件为零值
+	// ReceivedAt 只出现在扣住后放出的事件上（full- 见 full_output.go，非流式交出前扣住见 reply_hold.go）：事件从上游到达、放进扣住缓冲的时刻。
+	// 降级判定按它计算出字速度（整篇一次放出时按放出的时刻算，速度会失真，docs/anti-truncation.md 3.20）；非流式交出前扣住的首个事件另按它记
+	// 访问日志的首事件耗时（app 层，full- 照旧按放出的时刻）；其他事件为零值
 	ReceivedAt time.Time `json:"-"`
 	// FinishUnreadable 为上游的结束原因读不出、由解码器补成 unspecified（见 event.go 的 flushPendingFinish）：可能是本服务没读懂的拦截原因，
 	// 抗截断照上游如实结束，不续写、不重新生成（docs/anti-truncation.md 3.4）

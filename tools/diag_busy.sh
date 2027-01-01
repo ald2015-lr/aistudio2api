@@ -448,8 +448,13 @@ def row_class(row):
         return "上游 429·" + quota_class(error)
     # 模型过载（app/overload_guard.go、overload_run.go；对外都是 503 The model is overloaded，原因头 model_overload_pause 或 model_overloaded）：
     # 刹车拒绝的账本状态为 overload_paused，错误以“模型过载刹车中，未发往上游”开头（没有发往上游、没有尝试记录）；到过上游的按情形以
-    # “模型过载快速失败”（刹车中或收紧时不再换号）与“换号用尽仍过载”（正常状态按原有规则换号用尽）开头，保留上游“协议错误码 14”原文；
-    # 两项设置都为 0（功能关闭）或旧版本时为上游原样的 503
+    # “模型过载快速失败”（刹车中或收紧时不再换号）与“换号用尽仍过载”（正常状态按原有规则换号用尽）开头，保留上游“协议错误码 14”原文。
+    # 上游原样（没有包装）的码 14 503 按首事件前后分开：首事件之后（first_event_ms > 0 或 delivered=1）上游才报过载的是输出中途过载，功能开启时
+    # 同样原样结束（app 层交出首个事件时过载判定已记成功，之后的错误不换号、不刹车，见 app/runtime.go 的 upstreamResponded 与 forwardEvents）：
+    # 流式的客户端已收到 200 与部分内容（账本按失败状态记 503，经中转时多已计费），非流式的客户端只收到 503。首事件之前就原样的才是
+    # 两项设置都为 0（功能关闭）、旧版本，或转写等不经过载规则的请求。功能开启的新版本里非流式请求首事件后的过载丢弃已有输出、同账号重发
+    # 或换号，仍过载时按快速失败、换号用尽仍过载结束（首事件为 0）；非流式仍落在首事件后这一类的是 long-/full-、Build 通道、按官网分段与 Interaction 等不重发的请求，
+    # 或功能关闭、旧版本
     if state == "overload_paused" or error.startswith("模型过载刹车中"):
         return "503 模型过载刹车拒绝（没有发往上游）"
     if error.startswith("模型过载快速失败"):
@@ -457,7 +462,10 @@ def row_class(row):
     if error.startswith("换号用尽仍过载"):
         return "503 换号用尽仍过载"
     if status == 503 and "协议错误码 14" in error:
-        return "503 上游过载（码 14，功能关闭或旧版）"
+        if row["first"] > 0 or row.get("delivered") == 1:
+            kind = {1: "流式，已按 200 输出", 0: "非流式，客户端只收到 503"}.get(row.get("stream"), "流式未知")
+            return f"503 首事件后上游过载（码 14，{kind}）"
+        return "503 上游过载（码 14，首事件前原样：功能关闭、旧版或转写等）"
     # 官网停用了 Build 通道的生成、请求又只能经 Build 处理（aistudio/build_pause.go BuildGenerationUnavailableError，对外 503）：
     # 不是号池不可用，单独成类。错误原文以“官网停用了 Build 通道的生成（PROXY_GENERATION_DISABLED）”开头，Playground 接不了（没有启用
     # Playground，或这次请求能用的账户的 Playground 都接不了该模型）写“Playground 通道接不了模型”，只能经 Build 调用的模型写“只能经 Build
@@ -477,6 +485,11 @@ def row_class(row):
     if status >= 500:
         return f"{status} 上游/代理错误"
     return f"HTTP {status}·" + short_text(error, 30)
+
+
+def overload_class(name):
+    # 以模型过载结束的请求（刹车拒绝、快速失败、换号用尽仍过载与上游原样的码 14 503，见 row_class）：第 1 段的时间分布与结论单列
+    return (name or "").startswith("503") and "过载" in name
 
 
 # 出口限速排队超限、驻留额度用完排队超限、出口冷启动暂停与号池繁忙同属本地返回的 429（文案见 aistudio/accounts.go CapacityBusyError，
@@ -568,15 +581,15 @@ def load_rows(connection):
     # 旧账本没有 pool 列时按空读
     columns = ("id, time, protocol, model, account, channel, status, state, duration_ms, first_event_ms, queue_ms, "
                "reasoning_tokens, reply_tokens, tool_calls, error, attempts")
-    query = f"SELECT {columns}, pool FROM requests WHERE time >= ? AND time <= ? ORDER BY time"
+    # 后加的列按实际有没有选：pool（没有时按空读），stream、delivered（客户端要求流式、已交出过内容；没有这两列时与加列之前的记录一样按 -1 未知）
+    present = {item[1] for item in connection.execute("PRAGMA table_info(requests)")}
+    later = ", ".join(name if name in present else default for name, default in (("pool", "''"), ("stream", "-1"), ("delivered", "-1")))
+    query = f"SELECT {columns}, {later} FROM requests WHERE time >= ? AND time <= ? ORDER BY time"
     bounds = (int(EARLIEST.timestamp() * 1000), int(UNTIL.timestamp() * 1000))
-    try:
-        cursor = connection.execute(query, bounds)
-    except sqlite3.OperationalError:
-        cursor = connection.execute(query.replace(", pool FROM", ", '' FROM"), bounds)
+    cursor = connection.execute(query, bounds)
     rows = []
     for (rid, at, protocol, model, account, channel, status, state, duration, first, queue,
-         reasoning, reply, tools, error, attempts, pool) in cursor:
+         reasoning, reply, tools, error, attempts, pool, stream, delivered) in cursor:
         try:
             attempts = json.loads(attempts or "[]") or []
         except ValueError:
@@ -588,6 +601,7 @@ def load_rows(connection):
             "state": state or "", "duration": (duration or 0) / 1000, "first": (first or 0) / 1000,
             "queue": (queue or 0) / 1000, "reasoning": reasoning or 0, "reply": reply or 0, "tools": tools or 0,
             "error": error or "", "attempts": [a for a in attempts if isinstance(a, dict) and not fallback_note(a)], "pool": pool or "",
+            "stream": stream, "delivered": delivered,
         })
     latest = connection.execute("SELECT max(time) FROM requests WHERE time <= ?", (bounds[1],)).fetchone()[0]
     return rows, (ms_to_time(latest) if latest else None)
@@ -737,6 +751,8 @@ if connection is None:
             "queue": (request.get("queue_ms") or 0) / 1000, "reasoning": (request.get("usage") or {}).get("reasoning_tokens") or 0,
             "reply": (request.get("usage") or {}).get("reply_tokens") or 0, "tools": request.get("tool_calls") or 0,
             "error": request.get("error") or "", "attempts": [], "pool": request.get("pool") or "",
+            # request.finished 的 stream、delivered 为假时不写，分不出假与未知：只认真
+            "stream": 1 if request.get("stream") else -1, "delivered": 1 if request.get("delivered") else -1,
         })
 for row in rows:
     row["success"] = row["state"] in SUCCESS
@@ -1034,11 +1050,11 @@ else:
     if model_rows:
         bucket = max(5, MINUTES // 12)
         print()
-        print(f"  ▶ {MODEL} 每 {bucket} 分钟：到达请求 / 成功 / 号池繁忙 / 上游 429 / 其他失败")
+        print(f"  ▶ {MODEL} 每 {bucket} 分钟：到达请求 / 成功 / 号池繁忙 / 上游 429 / 模型过载 503 / 其他失败")
         counts = collections.OrderedDict()
         start = SINCE
         while start < NOW:
-            counts[start] = [0, 0, 0, 0, 0]
+            counts[start] = [0, 0, 0, 0, 0, 0]
             start += TD(minutes=bucket)
         for row in model_rows:
             key = SINCE + TD(minutes=bucket) * int((row["end"] - SINCE).total_seconds() // (bucket * 60))
@@ -1054,10 +1070,13 @@ else:
                 cell[2] += 1
             elif "429" in row["class"]:
                 cell[3] += 1
-            else:
+            elif overload_class(row["class"]):
+                # 刹车拒绝、快速失败、换号用尽仍过载与上游原样的码 14 503（含首事件后的输出中途过载）
                 cell[4] += 1
-        for key, (total, success, busy, quota, other) in counts.items():
-            print(f"    {local(key)[6:11]}  {total:>5} / {success:>5} / {busy:>5} / {quota:>5} / {other:>5}")
+            else:
+                cell[5] += 1
+        for key, (total, success, busy, quota, overload, other) in counts.items():
+            print(f"    {local(key)[6:11]}  {total:>5} / {success:>5} / {busy:>5} / {quota:>5} / {overload:>5} / {other:>5}")
 
 # ================= 2. 号池繁忙与排队快照 =================
 section("2. 号池繁忙 429：最后等待原因、此前的失败与排队超限时的候选快照")
@@ -2183,6 +2202,25 @@ if not egress_entered and not EGRESS_PERIODS:
         VERDICTS.append(
             f"疑似出口限流但判定未成立（版本过旧或阈值未达）：账本里裸 Quota exceeded {share(len(bare_records), sent_attempts)} 次（占发出的上游尝试），"
             f"涉及 {len({a[2] for a in bare_records})} 个账号")
+# 模型过载（第 1 段的各类过载 503）占窗口内请求 5% 以上时给出结论；首事件后上游原样的是输出中途过载，换号与刹车都管不到
+overload_rows = [row for row in window_rows if overload_class(row["class"])]
+if window_rows and len(overload_rows) * 20 >= len(window_rows):
+    text = (f"窗口内以模型过载 503 结束的请求 {share(len(overload_rows), len(window_rows))}，按模型 "
+            f"{top(collections.Counter(row['model'] or '(无模型)' for row in overload_rows), 3)}；按类别 "
+            + top(collections.Counter(row["class"] for row in overload_rows), 6, len(overload_rows)))
+    midway = [row for row in overload_rows if row["class"].startswith("503 首事件后")]
+    if midway:
+        streams = collections.Counter(row["stream"] for row in midway)
+        parts = []
+        if streams[1]:
+            parts.append(f"流式 {streams[1]} 个客户端已收到 200 与部分内容（经中转时多已计费）")
+        if streams[0]:
+            parts.append(f"非流式 {streams[0]} 个客户端只收到 503（功能开启的新版本里非流式的这类过载会丢弃已有输出、重发或换号，"
+                         "仍出现的是 long-/full-、Build 通道、按官网分段与 Interaction 等不重发的请求，或功能关闭、旧版本）")
+        if len(midway) > streams[0] + streams[1]:
+            parts.append(f"流式未知 {len(midway) - streams[0] - streams[1]} 个")
+        text += f"；其中 {len(midway)} 个是首事件之后上游才报过载（输出中途过载，过载判定把那次尝试记为成功，不换号、不刹车）：" + "，".join(parts)
+    VERDICTS.append(text + "；按号池回放刹车规则、估算代价用 tools/diag_overload.sh")
 empty_rows = [row for row in window_rows if row["success"] and not row["reply"] and not row["tools"]]
 if window_rows and len(empty_rows) * 20 >= len(window_rows):
     VERDICTS.append(f"{len(empty_rows)} 个请求成功结束但没有正文也没有工具调用（客户端看到空回复），看第 1 段各模型的“空回复”数")
