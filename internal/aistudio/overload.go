@@ -135,6 +135,10 @@ type OverloadPolicy interface {
 	// ObserveResend 在决定同账号重发之后、真正重发之前调用，记一次被放弃的过载（elapsed 为这次发送的耗时）；
 	// 最后一次过载由 app 层的换号规则记，不在这里重复
 	ObserveResend(err *RPCError, elapsed time.Duration)
+	// ObserveDiscard 在非流式交出前扣住的输出因模型过载整段丢弃时调用（见 reply_hold.go），早于重发的判断：这次发送的过载发生在输出中途，
+	// 之后记它（ObserveResend，或 app 层的换号规则）时只计入过载比例，不计入过载耗时的估计（那是流式请求判断扣住响应头的时间够不够再试一次用的，
+	// 输出中途的过载与它无关）
+	ObserveDiscard()
 }
 
 type overloadPolicyKey struct{}

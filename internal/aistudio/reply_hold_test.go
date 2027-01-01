@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -38,6 +39,8 @@ type replyRun struct {
 	budget   *RegenerationBudget
 	clock    *fakeFirstEventClock
 	observed []int64
+	// held 为收到的 EventReplyHeld 个数（每次扣住的发送一个）
+	held int
 }
 
 // runReply 发一次 Generate：policy 为 nil 时不挂过载策略（功能关闭）；stream 为客户端要求流式；usedBudget 先用掉的重新生成次数
@@ -65,12 +68,37 @@ func runReply(t *testing.T, responses []func() (*RPCResponse, error), policy *fa
 	if err != nil {
 		t.Fatal(err)
 	}
-	run.events = collectEvents(t, events)
+	run.events, run.held = splitReplyHeld(collectEvents(t, events))
 	run.sends = upstream.calls()
 	if policy != nil {
 		run.observed = policy.observations()
 	}
 	return run
+}
+
+// splitReplyHeld 把 EventReplyHeld（扣住第一个事件时交给 app 层的提示，不是回复内容，每次扣住的发送一个）分出来：返回其余事件与提示的个数
+func splitReplyHeld(events []Event) ([]Event, int) {
+	out, held := make([]Event, 0, len(events)), 0
+	for index, event := range events {
+		if event.Kind != EventReplyHeld {
+			out = append(out, event)
+			continue
+		}
+		held++
+		for _, earlier := range events[:index] {
+			if earlier.Kind != EventReplyHeld {
+				panic("EventReplyHeld 出现在回复内容之后：" + string(earlier.Kind))
+			}
+		}
+	}
+	return out, held
+}
+
+// replyEvents 收齐事件并去掉 EventReplyHeld（见 splitReplyHeld）
+func replyEvents(t *testing.T, events <-chan Event) []Event {
+	t.Helper()
+	out, _ := splitReplyHeld(collectEvents(t, events))
+	return out
 }
 
 // shape 为比较用的事件摘要（不含 ReceivedAt：扣住时记下上游到达时刻，是有意的差别）
@@ -116,11 +144,16 @@ func TestReplyHoldOverloadAfterTextResends(t *testing.T) {
 		"思考和正文之后": regenStream(replyOverload14, regenThoughtFrame, replyFirstFrame),
 	} {
 		t.Run(name, func(t *testing.T) {
+			policy := &fakeOverloadPolicy{allow: true}
 			run := runReply(t, []func() (*RPCResponse, error){
 				streamResponse(first), streamResponse(regenStream("", regenTextFrame, regenStopFrame)),
-			}, &fakeOverloadPolicy{allow: true}, false, 0, nil)
+			}, policy, false, 0, nil)
 			if run.sends != 2 {
 				t.Fatalf("发送 %d 次，期望 2", run.sends)
+			}
+			// 两次发送各扣住一次、各交出一个 EventReplyHeld（app 层按收到首个上游事件记成功）；丢弃的那次告诉策略是输出中途的过载
+			if run.held != 2 || policy.discards != 1 || !slices.Equal(policy.midOutput, []bool{true}) {
+				t.Fatalf("扣住提示 %d 个，ObserveDiscard %d 次，ObserveResend 的输出中途 %v", run.held, policy.discards, policy.midOutput)
 			}
 			got := shape(run.events)
 			want := []string{"text:hi", "usage:", "finish:finish=stop"}
@@ -248,13 +281,18 @@ func TestReplyHoldHoldsUntilAttemptEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _, _ = writer.Write([]byte("[[" + replyFirstFrame + ",")) }()
+	// 扣住第一个事件时暂停首事件计时，并只交出一个 EventReplyHeld（带扣住的时刻），回复内容一个也不交出
 	deadline := time.After(time.Second)
-	for clock.pauses.Load() == 0 {
+	held := 0
+	for clock.pauses.Load() == 0 || held == 0 {
 		select {
 		case event := <-events:
-			t.Fatalf("扣住期间不应交出事件：%v", event.Kind)
+			if event.Kind != EventReplyHeld || event.ReceivedAt.IsZero() || held > 0 {
+				t.Fatalf("扣住期间只应交出一个带时刻的 EventReplyHeld：%v", event.Kind)
+			}
+			held++
 		case <-deadline:
-			t.Fatal("正文到达后应暂停首事件计时")
+			t.Fatal("正文到达后应暂停首事件计时并交出 EventReplyHeld")
 		case <-time.After(5 * time.Millisecond):
 		}
 	}
@@ -265,20 +303,9 @@ func TestReplyHoldHoldsUntilAttemptEnds(t *testing.T) {
 	}
 	_, _ = writer.Write([]byte(regenStopFrame + "]]"))
 	_ = writer.Close()
-	if got := strings.Join(shape(collectEvents(t, events)), "|"); got != "text:first|usage:|finish:finish=stop" {
+	if got := strings.Join(shape(replyEvents(t, events)), "|"); got != "text:first|usage:|finish:finish=stop" {
 		t.Fatalf("事件 %s", got)
 	}
-}
-
-// 完成帧 stop 之后流尾码 14（普通请求不在抗截断范围，原先对非流式客户端是 503、内容丢掉）：改为按没交出处理、同账号重发
-func TestReplyHoldCompletedThenOverload(t *testing.T) {
-	first := regenStream(replyOverload14, replyFirstFrame, regenStopFrame)
-	responses := func() []func() (*RPCResponse, error) {
-		return []func() (*RPCResponse, error){streamResponse(first), streamResponse(regenStream("", regenTextFrame, regenStopFrame))}
-	}
-	off := runReply(t, responses(), nil, false, 0, nil)
-	on := runReply(t, responses(), &fakeOverloadPolicy{allow: true}, false, 0, nil)
-	t.Logf("关闭：%v（%d 次）；开启：%v（%d 次）", shape(off.events), off.sends, shape(on.events), on.sends)
 }
 
 // 停止序列暂存的正文属于丢弃的这次：次数用完时只交出错误，不在出口前把暂存的片段交出
@@ -315,7 +342,7 @@ func TestReplyHoldSkipsPlainOfficial(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := collectEvents(t, events)
+	got := replyEvents(t, events)
 	if infos.count(replyDiscardMark) != 0 || clock.pauses.Load() != 0 {
 		t.Fatalf("按官网分段的请求不应扣住：%v，暂停 %d 次，事件 %v", infos.notes, clock.pauses.Load(), shape(got))
 	}
@@ -435,7 +462,7 @@ func TestReplyHoldEdgeToolGuardCallThenOverload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return collectEvents(t, events), upstream.calls()
+		return replyEvents(t, events), upstream.calls()
 	}
 	offEvents, offSends := run(nil)
 	onEvents, onSends := run(&fakeOverloadPolicy{allow: true})
@@ -463,7 +490,7 @@ func TestReplyHoldEdgeToolGuardOverloadBeforeCall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return collectEvents(t, events), upstream.calls(), infos
+		return replyEvents(t, events), upstream.calls(), infos
 	}
 	offEvents, offSends, _ := run(nil)
 	onEvents, onSends, infos := run(&fakeOverloadPolicy{allow: true})
@@ -491,8 +518,9 @@ func TestReplyHoldEdgeAutoToolsWatchThenOverload(t *testing.T) {
 			if len(off.calls) != 1 || off.events[len(off.events)-1].Kind != EventError {
 				t.Fatalf("关闭：上游 %d 次，事件 %s", len(off.calls), autoEventDigest(off.events))
 			}
-			if len(on.calls) != 2 || autoEventDigest(on.events) != "reasoning=第二次思考| ; text=回答| ; usage=10/5/15 ; finish=stop|||false" {
-				t.Fatalf("开启：上游 %d 次，事件 %s", len(on.calls), autoEventDigest(on.events))
+			onEvents, held := splitReplyHeld(on.events)
+			if len(on.calls) != 2 || held != 2 || autoEventDigest(onEvents) != "reasoning=第二次思考| ; text=回答| ; usage=10/5/15 ; finish=stop|||false" {
+				t.Fatalf("开启：上游 %d 次，扣住提示 %d 个，事件 %s", len(on.calls), held, autoEventDigest(onEvents))
 			}
 			if len(policy.observations()) != 1 || on.budget.Used() != 1 {
 				t.Fatalf("ObserveResend=%v 已用=%d", policy.observations(), on.budget.Used())
@@ -573,9 +601,100 @@ func TestReplyHoldEdgeFirstEventWindowShort(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		got := collectEvents(t, events)
+		got := replyEvents(t, events)
 		if upstream.calls() != 1 || len(got) != 1 || errCode(got[0]) != 14 || notes.count("首事件超时不到") != 1 {
 			t.Fatalf("发送 %d 次，事件 %s，说明 %v", upstream.calls(), replyShapes(got), notes.notes)
 		}
 	})
+}
+
+// 首事件超时够不够再来一次按扣住第一个事件之前的耗时判断：正文 1 秒到、流尾码 14 在 61 秒，FIRST_EVENT_TIMEOUT 30 秒，仍同账号重发
+// （按整次发送的耗时会判为不够、直接交出错误）
+func TestReplyHoldFirstEventWindowUsesHeldTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slow := func() (*RPCResponse, error) {
+			reader, writer := io.Pipe()
+			go func() {
+				time.Sleep(time.Second)
+				_, _ = writer.Write([]byte("[[" + replyFirstFrame))
+				time.Sleep(60 * time.Second)
+				_, _ = writer.Write([]byte("]," + replyOverload14 + "]"))
+				_ = writer.Close()
+			}()
+			return &RPCResponse{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {JSONProtobufContentType}}, Body: reader}, nil
+		}
+		upstream := &regenUpstream{responses: []func() (*RPCResponse, error){slow, streamResponse(regenStream("", regenTextFrame, regenStopFrame))}}
+		notes := &noteRecorder{}
+		clock := &fakeFirstEventClock{window: 30 * time.Second, restartOK: true}
+		ctx := ContextWithOverloadPolicy(ContextWithFirstEventClock(notes.context(context.Background()), clock), &fakeOverloadPolicy{allow: true})
+		events, err := regenClient(t, "test", upstream).Generate(ctx, regenRequest("test"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all []Event
+		for event := range events {
+			all = append(all, event)
+		}
+		got, _ := splitReplyHeld(all)
+		if upstream.calls() != 2 || replyShapes(got) != "text:hi|usage:|finish:finish=stop" {
+			t.Fatalf("发送 %d 次，事件 %s，说明 %v", upstream.calls(), replyShapes(got), notes.notes)
+		}
+	})
+}
+
+// 丢弃之后中断记录的这一段改回未交出：第 1 次正文之后码 14（丢弃）、第 2 次没有输出就码 14、第 3 次写完，只有第 3 段带 ",d,"
+func TestReplyHoldRoundsUndeliver(t *testing.T) {
+	upstream := &regenUpstream{responses: []func() (*RPCResponse, error){
+		streamResponse(regenStream(replyOverload14, replyFirstFrame)),
+		streamResponse(regenStream(replyOverload14)),
+		streamResponse(regenStream("", regenTextFrame, regenStopFrame)),
+	}}
+	record := NewInterruptRecord("", nil)
+	clock := &fakeFirstEventClock{window: time.Minute, restartOK: true}
+	ctx := ContextWithInterruptRecord(ContextWithFirstEventClock(context.Background(), clock), record)
+	policy := &fakeOverloadPolicy{allow: true}
+	ctx = ContextWithOverloadPolicy(ctx, policy)
+	ctx = ContextWithRegenerationBudget(ctx, NewRegenerationBudget())
+	events, err := regenClient(t, "test", upstream).Generate(ctx, regenRequest("test"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := replyEvents(t, events)
+	segments := strings.Split(record.String(), ";")
+	if upstream.calls() != 3 || replyShapes(got) != "text:hi|usage:|finish:finish=stop" || len(segments) != 3 ||
+		strings.Contains(segments[0], ",d,") || strings.Contains(segments[1], ",d,") || !strings.Contains(segments[2], ",d,") {
+		t.Fatalf("发送 %d 次，事件 %s，中断记录 %s", upstream.calls(), replyShapes(got), record.String())
+	}
+	// 第 1 次是输出中途的过载，第 2 次是首事件之前的过载（记它时计入过载耗时的估计）
+	if !slices.Equal(policy.midOutput, []bool{true, false}) {
+		t.Fatalf("ObserveResend 的输出中途 %v，期望 [true false]", policy.midOutput)
+	}
+}
+
+// 丢弃的那次用过自动打开的代码执行、之后错误交给 app 层（不允许同账号重发）：客户端什么都没收到，不记 auto_used；关闭时照旧记
+func TestReplyHoldDiscardClearsAutoUsed(t *testing.T) {
+	code := regenStream(replyOverload14, `[[[[[[null,null,null,null,null,null,null,[1,"print(2**10)"]],[null,null,null,null,null,null,null,null,[1,"1024"]]],"model"]]]]`,
+		longTextFrame("结果是 1024", false))
+	for _, test := range []struct {
+		name   string
+		policy *fakeOverloadPolicy
+		want   string
+	}{{name: "关闭", want: "no_tools,auto_code,auto_used"}, {name: "开启、不重发", policy: &fakeOverloadPolicy{allow: false}, want: "no_tools,auto_code"}} {
+		t.Run(test.name, func(t *testing.T) {
+			request := autoToolRequest("auto-test", "运行这段代码：print(2**10)")
+			setup := autoFallbackSetup{prepare: func(upstream *autoFallbackUpstream) { upstream.raw = map[int]string{0: code} }}
+			if test.policy != nil {
+				policy := test.policy
+				setup.wrap = func(ctx context.Context) context.Context { return ContextWithOverloadPolicy(ctx, policy) }
+			}
+			result := autoFallbackRun(t, request, setup)
+			events, _ := splitReplyHeld(result.events)
+			if len(result.calls) != 1 || len(events) == 0 || events[len(events)-1].Kind != EventError {
+				t.Fatalf("上游 %d 次，事件 %s", len(result.calls), autoEventDigest(events))
+			}
+			if got := result.record.requestFlags(); got != test.want {
+				t.Fatalf("标志 %s，期望 %s", got, test.want)
+			}
+		})
+	}
 }

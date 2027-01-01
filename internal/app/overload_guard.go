@@ -265,6 +265,14 @@ func slotFor(slots []overloadSlot, index int64) *overloadSlot {
 
 // add 记一次观测：started 为尝试开始时刻，end 为结束时刻（观测时刻）
 func (key *overloadKey) add(params *overloadParams, started time.Time, end time.Time, overload bool, account string, request string) {
+	key.addSample(params, started, end, overload, false, account, request)
+}
+
+// addSample 同 add；midOutput 为输出中途的过载（非流式交出前扣住后丢弃，见 aistudio/reply_hold.go）：照常计入比例，不计入过载耗时的估计
+// （estimate 给流式请求判断扣住响应头的时间够不够再试一次，输出中途的过载耗时是整段生成的时长，与它无关）
+func (key *overloadKey) addSample(params *overloadParams, started time.Time, end time.Time, overload bool, midOutput bool, account string,
+	request string,
+) {
 	bucket := max(params.bucket, time.Millisecond)
 	for _, slot := range []*overloadSlot{slotFor(key.starts, overloadBucketIndex(started, bucket)), slotFor(key.ends, overloadBucketIndex(end, bucket))} {
 		switch {
@@ -278,7 +286,7 @@ func (key *overloadKey) add(params *overloadParams, started time.Time, end time.
 	key.recent[key.recentNext] = overloadSample{end: end, overload: overload, account: account, request: request}
 	key.recentNext = (key.recentNext + 1) % len(key.recent)
 	key.recentCount = min(key.recentCount+1, len(key.recent))
-	if overload {
+	if overload && !midOutput {
 		key.durations[key.durationNext] = max(end.Sub(started), 0)
 		key.durationNext = (key.durationNext + 1) % len(key.durations)
 		key.durationCount = min(key.durationCount+1, len(key.durations))
@@ -719,6 +727,13 @@ func (guard *overloadGuard) cleanupKeysLocked(now time.Time) {
 func (guard *overloadGuard) observeOverload(partition aistudio.PoolScope, model string, account string, request string,
 	started time.Time, rpc *aistudio.RPCError,
 ) {
+	guard.observeOverloadFrom(partition, model, account, request, started, rpc, false)
+}
+
+// observeOverloadFrom 同 observeOverload；midOutput 为输出中途的过载（只计入比例，不计入过载耗时的估计，见 overloadKey.addSample）
+func (guard *overloadGuard) observeOverloadFrom(partition aistudio.PoolScope, model string, account string, request string,
+	started time.Time, rpc *aistudio.RPCError, midOutput bool,
+) {
 	if guard == nil || !guard.enabled.Load() {
 		return
 	}
@@ -733,7 +748,7 @@ func (guard *overloadGuard) observeOverload(partition aistudio.PoolScope, model 
 	key := guard.keyLocked(gk, now)
 	// 过载中、却已闲置 idleRelease 的键先按闲置退出（之前的状态已陈旧），再按这次观测重新判定
 	hotChanged := guard.expireHotLocked(gk, key, now, &batch)
-	key.add(params, started, now, true, account, request)
+	key.addSample(params, started, now, true, midOutput, account, request)
 	var result overloadCondition
 	if checkTrip {
 		// 先按较宽的下界算一次：多数观测到这里就不成立，不必再读闸门的解除记录

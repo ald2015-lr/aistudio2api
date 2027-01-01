@@ -1255,7 +1255,9 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			}
 			if reply.holding() {
 				// 非流式、过载功能开启（见 reply_hold.go）：放进缓冲，这次发送解码结束后按结果丢弃或原样放出
-				reply.admit(ctx, next, attemptStarted)
+				if err := reply.admit(ctx, next, attemptStarted, send); err != nil {
+					return err
+				}
 			} else if err := send(next); err != nil {
 				return err
 			}
@@ -1397,7 +1399,7 @@ func (c *Client) Generate(ctx context.Context, request GenerateRequest) (<-chan 
 			// 非流式、过载功能开启（见 reply_hold.go）：这次发送以模型过载结束时扣住的事件整段丢弃，按客户端还没收到内容走下面的原有分支（同账号重发或把错误作为
 			// 首个事件交给 app 层换号）；其他结果把扣住的事件按原顺序放出，随后的分支与不扣住时相同
 			if reply.discardable(ctx, err, calledFunction, rounds) {
-				ReportRequestInfo(ctx, replyDiscardInfo(reply.discard(), err, time.Since(attemptStarted)))
+				ReportRequestInfo(ctx, replyDiscardInfo(reply.discard(ctx), err, time.Since(attemptStarted)))
 				delivered, autoUsed = false, false
 				rounds.undeliver()
 				trail.undeliverPending()

@@ -379,6 +379,11 @@ func (t *Trace) TeeUpstream(body io.ReadCloser) io.ReadCloser {
 
 // RecordEvent 记录一个上游事件：正文、思考、结束原因、用量与错误
 func (t *Trace) RecordEvent(event Event) {
+	t.RecordEventAt(event, time.Now())
+}
+
+// RecordEventAt 同 RecordEvent，事件时刻为 at（非流式交出前扣住的事件按上游到达的时刻，见 reply_hold.go）
+func (t *Trace) RecordEventAt(event Event, at time.Time) {
 	if t == nil {
 		return
 	}
@@ -389,7 +394,7 @@ func (t *Trace) RecordEvent(event Event) {
 	}
 	reply := &t.data.Reply
 	reply.Events++
-	elapsed := float64(time.Since(t.data.StartedAt)) / float64(time.Millisecond)
+	elapsed := float64(at.Sub(t.data.StartedAt)) / float64(time.Millisecond)
 	if reply.FirstEventMS == 0 {
 		reply.FirstEventMS = elapsed
 	} else if gap := elapsed - reply.LastEventMS; gap > reply.MaxGapMS {

@@ -610,6 +610,9 @@ const (
 	EventFinish EventKind = "finish"
 	// EventError 表示上游错误
 	EventError EventKind = "error"
+	// EventReplyHeld 只出现在 app 层等首事件的时候（非流式交出前扣住，见 reply_hold.go）：这次发送的第一个事件刚放进扣住缓冲，上游已经响应。
+	// app 层据此按“收到首个上游事件”记过载判定与额度试探的成功、写扣住的说法，不当作首事件、不转发；ReceivedAt 为放进缓冲的时刻
+	EventReplyHeld EventKind = "reply_held"
 )
 
 // Event 表示协议核心输出的规范事件

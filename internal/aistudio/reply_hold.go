@@ -19,9 +19,11 @@ import (
 //   - 其他任何结果：缓冲按原顺序一次放出，之后这次发送的事件直接交出；随后的分支、用量与结束事件与不扣住时相同，只是更晚交给 app 层
 //
 // 放进缓冲的那一刻 delivered 照旧置真、rounds.markDelivered()（解码期间观察器、工具约束等读“已交出”的地方判断不变）。扣住第一个事件时暂停首事件
-// 计时（FirstEventClock.PauseFirstEvent：app 层仍在首事件前，请求上下文改按上游活动判空闲，期限为总时长上限），记下事件的上游到达时刻
-// （Event.ReceivedAt：降级判定按它算出字速度，访问日志的首事件耗时按它记）。三个出口（停止序列、错误、正常）在用量、结束或错误事件之前再兜底放出
-// 一次（按构造这时缓冲为空）。为 nil 时不扣住（各方法 nil 安全），与原先逐字节相同
+// 计时（FirstEventClock.PauseFirstEvent：app 层仍在首事件前，请求上下文改按上游活动判空闲，期限为总时长上限），并先交给 app 层一个
+// EventReplyHeld（按顺序、在任何真正的事件之前）：app 层在这一刻按“收到首个上游事件”记过载判定与额度试探的成功（刹车解除、试探出结论、判定样本
+// 的时刻与不扣住时相同），写扣住的说法；每个事件记下上游到达时刻（Event.ReceivedAt：降级判定按它算出字速度，访问日志的首事件耗时与排查记录的
+// 事件时刻按它记）。丢弃时先告诉过载策略（ObserveDiscard：这次过载计入比例、不计入耗时估计）。三个出口（停止序列、错误、正常）在用量、结束或
+// 错误事件之前再兜底放出一次（按构造这时缓冲为空）。为 nil 时不扣住（各方法 nil 安全），与原先逐字节相同
 type replyHold struct {
 	events []Event
 	// released 为这次发送已放出或已丢弃（之后直接交出）；paused 为这次发送已暂停首事件计时，heldAfter 为从开始到扣住第一个事件的耗时
@@ -44,18 +46,21 @@ func (hold *replyHold) holding() bool {
 	return hold != nil && !hold.released
 }
 
-// admit 把一个放行的事件放进缓冲：这次发送扣住第一个事件时暂停首事件计时
-func (hold *replyHold) admit(ctx context.Context, event Event, attemptStarted time.Time) {
+// admit 把一个放行的事件放进缓冲：这次发送扣住第一个事件时暂停首事件计时，并交给 app 层一个 EventReplyHeld（交不出时返回那个错误：
+// 请求已结束，与直接交出失败时相同）
+func (hold *replyHold) admit(ctx context.Context, event Event, attemptStarted time.Time, send func(Event) error) error {
 	now := time.Now()
-	if !hold.paused {
-		hold.paused = true
-		hold.heldAfter = now.Sub(attemptStarted)
-		if clock := firstEventClockFrom(ctx); clock != nil {
-			clock.PauseFirstEvent()
-		}
-	}
 	event.ReceivedAt = now
 	hold.events = append(hold.events, event)
+	if hold.paused {
+		return nil
+	}
+	hold.paused = true
+	hold.heldAfter = now.Sub(attemptStarted)
+	if clock := firstEventClockFrom(ctx); clock != nil {
+		clock.PauseFirstEvent()
+	}
+	return send(Event{Kind: EventReplyHeld, ReceivedAt: now})
 }
 
 // discardable 判断这次发送的结果可以整段丢弃、按还没交出处理（条件见类型说明）
@@ -67,9 +72,12 @@ func (hold *replyHold) discardable(ctx context.Context, err error, calledFunctio
 	return ModelOverloadFailure(err) && !errors.As(err, &completed) && !errors.Is(err, errStopSequenceMatched)
 }
 
-// discard 丢弃缓冲里的事件（属于被放弃的这次发送）并返回它们（只用来写日志）。这次发送之后不再扣住（按构造不会再有事件经 deliverOne；万一有，
-// 照不扣住时直接交出，不悄悄丢掉），同账号重发前的 reset 重新扣住
-func (hold *replyHold) discard() []Event {
+// discard 丢弃缓冲里的事件（属于被放弃的这次发送）并返回它们（只用来写日志），先告诉过载策略这次过载发生在输出中途（ObserveDiscard）。
+// 这次发送之后不再扣住（按构造不会再有事件经 deliverOne；万一有，照不扣住时直接交出，不悄悄丢掉），同账号重发前的 reset 重新扣住
+func (hold *replyHold) discard(ctx context.Context) []Event {
+	if policy := OverloadPolicyFromContext(ctx); policy != nil {
+		policy.ObserveDiscard()
+	}
 	events := hold.events
 	hold.events, hold.released = nil, true
 	return events

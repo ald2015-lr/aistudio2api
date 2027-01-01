@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -223,10 +224,12 @@ func TestReplyHoldAppFirstEventMetric(t *testing.T) {
 				if entry.FirstEvent < 2*time.Second || entry.FirstEvent >= 3*time.Second || entry.Latency < 32*time.Second {
 					t.Fatalf("首事件耗时 %s、总耗时 %s：首事件应约 2s", entry.FirstEvent, entry.Latency)
 				}
-				held := overloadLogged(env.service, replyHoldNote) + overloadLogged(env.service, replyHoldReleasedNote)
+				// 15 秒时写“扣住”的说法（带已等待），交出时写“已交出”（带事件），各一行
+				waiting := overloadLogged(env.service, replyHoldNote, "已等待=")
+				released := overloadLogged(env.service, replyHoldReleasedNote, "事件=")
 				misleading := overloadLogged(env.service, "等待工具调用") + overloadLogged(env.service, "扣住的上游事件已交出")
-				if mode.retry > 0 && (held != 2 || misleading != 0) || mode.retry == 0 && held+misleading != 0 {
-					t.Fatalf("进度日志：非流式扣住 %d 行，旧说法 %d 行", held, misleading)
+				if mode.retry > 0 && (waiting != 1 || released != 1 || misleading != 0) || mode.retry == 0 && waiting+released+misleading != 0 {
+					t.Fatalf("进度日志：扣住 %d 行，已交出 %d 行，旧说法 %d 行", waiting, released, misleading)
 				}
 				t.Logf("first_event=%s latency=%s first_output=%s", entry.FirstEvent, entry.Latency, entry.FirstOutput)
 			})
@@ -263,7 +266,8 @@ func TestReplyHoldAppLongGenerationDeadlines(t *testing.T) {
 				if response.status != http.StatusGatewayTimeout || len(transport.snapshot()) != 1 {
 					t.Fatalf("静默：status=%d 发送=%d elapsed=%s body=%s", response.status, len(transport.snapshot()), response.elapsed, response.body)
 				}
-				if text := env.last(t, 1).Error; strings.Contains(text, "等待工具调用") || mode.retry > 0 && !strings.Contains(text, "非流式请求扣住输出") {
+				if text := env.last(t, 1).Error; strings.Contains(text, "等待工具调用") ||
+					mode.retry > 0 && !strings.HasPrefix(text, "本服务扣住期间空闲期限 15m0s 到期（非流式请求扣住输出到本次生成结束，上游没有动静）") {
 					t.Fatalf("静默：错误文本 %q", text)
 				}
 				t.Logf("静默：status=%d elapsed=%s error=%q", response.status, response.elapsed, env.last(t, 1).Error)
@@ -302,6 +306,278 @@ func TestReplyHoldAppLateOverloadResends(t *testing.T) {
 					t.Fatalf("关闭：status=%d 发送=%d body=%s", response.status, len(sends), response.body)
 				}
 				t.Logf("status=%d 发送=%d elapsed=%s first_event=%s error=%q", response.status, len(sends), response.elapsed, entry.FirstEvent, entry.Error)
+			})
+		})
+	}
+}
+
+// 上游一直在写、总时长上限（调到 20m）到期：扣住期间按总时长上限结束，错误写总时长上限的说法
+func TestReplyHoldAppTotalLimitText(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		steady := func(int) []heldStep {
+			steps := []heldStep{{time.Second, "[[" + heldFirstFrame}}
+			for range 8 {
+				steps = append(steps, heldStep{5 * time.Minute, "," + heldTextFrame})
+			}
+			return append(steps, heldStep{time.Minute, "," + heldStopFrame + "]]"})
+		}
+		env := heldEnv(t, &heldTransport{script: steady}, 1, time.Second, switchTestIDs(2)...)
+		env.service.maxDuration.Store(int64(20 * time.Minute))
+		response := env.chat(t, false)
+		if text := env.last(t, 1).Error; response.status != http.StatusGatewayTimeout ||
+			!strings.HasPrefix(text, "本服务总时长上限 20m0s 到期（非流式请求扣住输出到本次生成结束）") {
+			t.Fatalf("status=%d 错误文本 %q", response.status, text)
+		}
+	})
+}
+
+// 说法按实际扣住与否：max_tokens 40000、模型没有官网续写能力时生成服务照样扣住（不按官网分段），进度日志与扣住期间到期的错误写非流式扣住的
+// 说法，不写“等待工具调用”
+func TestReplyHoldAppWordingFollowsActualHold(t *testing.T) {
+	body := `{"model":"` + testRuntimeModel + `","stream":false,"max_tokens":40000,"messages":[{"role":"user","content":"hi"}]}`
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(int) []heldStep {
+			return []heldStep{{2 * time.Second, "[[" + heldFirstFrame}, {30 * time.Second, "," + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+		response := env.post(t, "/v1/chat/completions", body)
+		entry := env.last(t, 1)
+		if response.status != http.StatusOK || entry.FirstEvent >= 3*time.Second {
+			t.Fatalf("status=%d 首事件耗时 %s（应扣住、按上游到达记约 2s）", response.status, entry.FirstEvent)
+		}
+		if held, misleading := overloadLogged(env.service, replyHoldNote), overloadLogged(env.service, "等待工具调用"); held != 1 || misleading != 0 {
+			t.Fatalf("进度日志：非流式扣住 %d 行，等待工具调用 %d 行", held, misleading)
+		}
+	})
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(int) []heldStep {
+			return []heldStep{{time.Second, "[[" + heldFirstFrame}, {16 * time.Minute, "," + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, time.Second, switchTestIDs(2)...)
+		response := env.post(t, "/v1/chat/completions", body)
+		if text := env.last(t, 1).Error; response.status != http.StatusGatewayTimeout || strings.Contains(text, "等待工具调用") ||
+			!strings.Contains(text, "非流式请求扣住输出") {
+			t.Fatalf("status=%d 错误文本 %q", response.status, text)
+		}
+	})
+}
+
+// 刹车中的排查请求（不拦截）上游 2s 返回首个事件、60s 写完：流式与非流式都在收到首个上游事件时解除，10s 时已是正常（扣住不推迟到写完）
+func TestReplyHoldAppTraceReleasesBrakeAtArrival(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run(map[bool]string{true: "流式", false: "非流式"}[stream], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &heldTransport{script: func(int) []heldStep {
+					return []heldStep{{2 * time.Second, "[[" + heldFirstFrame}, {58 * time.Second, "," + heldStopFrame + "]]"}}
+				}}
+				env := heldEnv(t, transport, 1, 5*time.Minute, switchTestIDs(2)...)
+				key := overloadKeyOf(aistudio.PoolScopeNormal)
+				env.guard.gate.Trip(key, 0)
+				done := make(chan overloadResponse, 1)
+				go func() {
+					path, body := overloadRequestFor("chat", stream)
+					done <- env.post(t, "/trace"+path, body)
+				}()
+				time.Sleep(10 * time.Second)
+				synctest.Wait()
+				state := env.guard.gate.State(key)
+				response := <-done
+				if state != gateNormal || response.status != http.StatusOK {
+					t.Fatalf("10s 时闸门状态 %d（应已解除），status=%d", state, response.status)
+				}
+			})
+		})
+	}
+}
+
+// 非流式试探：上游 2s 返回首个事件、60s 写完，试探在收到首个上游事件时出结论（试探成功、解除），10s 时另一个请求照常放行
+func TestReplyHoldAppProbeConcludesAtArrival(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(int) []heldStep {
+			return []heldStep{{2 * time.Second, "[[" + heldFirstFrame}, {58 * time.Second, "," + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, 5*time.Second, switchTestIDs(2)...)
+		env.guard.params.probeHardCap = defaultOverloadParams().probeHardCap
+		key := overloadKeyOf(aistudio.PoolScopeNormal)
+		env.guard.gate.Trip(key, 0)
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		done := make(chan overloadResponse, 1)
+		go func() { done <- env.chat(t, false) }()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		state := env.guard.gate.State(key)
+		concluded := overloadLogged(env.service, "模型过载暂停解除", "原因=试探成功")
+		other := make(chan overloadResponse, 1)
+		go func() { other <- env.chat(t, false) }()
+		if response := <-done; response.status != http.StatusOK || state != gateNormal || concluded != 1 {
+			t.Fatalf("试探发出 10s 后闸门状态 %d、试探成功 %d 行（应已出结论），试探 status=%d", state, concluded, response.status)
+		}
+		if response := <-other; response.status != http.StatusOK {
+			t.Fatalf("试探出结论后的请求 status=%d reason=%q", response.status, response.reason())
+		}
+	})
+}
+
+// 非流式请求输出 40 秒后流尾码 14（同账号重发两次都一样，之后换号成功）：丢弃的三次只计入过载比例，不计入过载耗时的估计（流式请求判断扣住
+// 响应头的时间够不够再试一次用它），估计与之前相同
+func TestReplyHoldAppDiscardKeepsEstimate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(index int) []heldStep {
+			if index <= 3 {
+				return []heldStep{{time.Second, "[[" + heldFirstFrame}, {40 * time.Second, "]," + heldTrailer14 + "]"}}
+			}
+			return []heldStep{{time.Second, "[[" + heldTextFrame + "," + heldStopFrame + "]]"}}
+		}}
+		env := heldEnv(t, transport, 1, time.Second, switchTestIDs(3)...)
+		before := env.guard.estimate(aistudio.PoolScopeNormal, testRuntimeModel)
+		response := env.chat(t, false)
+		after := env.guard.estimate(aistudio.PoolScopeNormal, testRuntimeModel)
+		sends := transport.snapshot()
+		if response.status != http.StatusOK || len(sends) != 4 || sends[0].account != sends[2].account || sends[3].account == sends[0].account {
+			t.Fatalf("status=%d 发送 %d 次 body=%s", response.status, len(sends), response.body)
+		}
+		if after != before {
+			t.Fatalf("过载耗时的估计 %s → %s：输出中途的过载不应计入", before, after)
+		}
+		if overloadLogged(env.service, "非流式请求：上游在输出中途报模型过载") != 3 {
+			t.Fatal("应丢弃三次")
+		}
+		// 判定样本：每次扣住的发送在扣住第一个事件时记一次成功（4 次），丢弃的三次各记一次过载；交出时不重复记成功
+		overloads, successes := 0, 0
+		env.guard.mu.Lock()
+		if key := env.guard.keys[overloadKeyOf(aistudio.PoolScopeNormal)]; key != nil {
+			for _, slot := range key.ends {
+				overloads += slot.overloads
+				successes += slot.successes
+			}
+		}
+		env.guard.mu.Unlock()
+		if overloads != 3 || successes != 4 {
+			t.Fatalf("判定样本：过载 %d、成功 %d，期望 3、4", overloads, successes)
+		}
+	})
+}
+
+// 排查记录按上游到达的时刻记事件：首个事件 2s、中途停 25s，扣住时与不扣住时相同（不按这次发送结束时放出的时刻）
+func TestReplyHoldAppTraceUsesUpstreamTimes(t *testing.T) {
+	for _, mode := range heldModes {
+		t.Run(mode.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &heldTransport{script: func(int) []heldStep {
+					return []heldStep{{2 * time.Second, "[[" + heldFirstFrame}, {25 * time.Second, "," + heldTextFrame},
+						{10 * time.Second, "," + heldStopFrame + "]]"}}
+				}}
+				env := heldEnv(t, transport, mode.retry, mode.pause, switchTestIDs(2)...)
+				trace := aistudio.NewTrace()
+				trace.Activate()
+				events, err := env.service.Generate(aistudio.ContextWithTrace(env.service.lifecycle, trace), overloadTestRequest("req-reply-trace"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				for event := range events {
+					if event.Kind == aistudio.EventError {
+						t.Fatalf("生成失败：%v", event.Err)
+					}
+				}
+				raw, err := trace.Finish()
+				if err != nil {
+					t.Fatal(err)
+				}
+				var data struct {
+					Reply struct {
+						FirstEventMS float64 `json:"first_event_ms"`
+						MaxGapMS     float64 `json:"max_gap_ms"`
+					} `json:"reply"`
+				}
+				if err := json.Unmarshal(raw, &data); err != nil {
+					t.Fatal(err)
+				}
+				if data.Reply.FirstEventMS < 2000 || data.Reply.FirstEventMS >= 3000 || data.Reply.MaxGapMS < 25000 || data.Reply.MaxGapMS >= 26000 {
+					t.Fatalf("排查记录：首个事件 %.0fms、最长停顿 %.0fms，期望约 2000、25000", data.Reply.FirstEventMS, data.Reply.MaxGapMS)
+				}
+			})
+		})
+	}
+}
+
+// brakeTransport：提示词含 slow 的请求 200（1s 正文、60s 写完），其余响应头 503、协议错误码 14
+type brakeTransport struct {
+	mu    sync.Mutex
+	sends []overloadSend
+}
+
+func (transport *brakeTransport) DoProtected(ctx context.Context, request aistudio.GenerateRequest, _ aistudio.RPCRequest) (*aistudio.RPCResponse, error) {
+	if lease, ok := aistudio.AccountLeaseFromContext(ctx); ok {
+		lease.RecordGenerationSent()
+	}
+	transport.mu.Lock()
+	transport.sends = append(transport.sends, overloadSend{at: time.Now(), account: request.AccountID, request: request.ID})
+	transport.mu.Unlock()
+	slow := false
+	for _, content := range request.Contents {
+		for _, part := range content.Parts {
+			slow = slow || strings.Contains(part.Text, "slow")
+		}
+	}
+	if !slow {
+		return playgroundResponse(http.StatusServiceUnavailable, io.NopCloser(strings.NewReader(heldTrailer14))), nil
+	}
+	return (&heldTransport{script: func(int) []heldStep {
+		return []heldStep{{time.Second, "[[" + heldFirstFrame}, {59 * time.Second, "," + heldStopFrame + "]]"}}
+	}}).DoProtected(ctx, request, aistudio.RPCRequest{})
+}
+
+// 判定按发送时刻分桶、成熟（这里调成 5s）后判断：4 个 60 秒的成功生成与几次过载，只差客户端要不要流式。扣住的非流式请求在收到首个上游事件
+// （1s）时就计入成功，与流式相同，样本里有成功、不成立刹车（成功推迟到写完时，样本里只剩过载，刹车误成立）
+func TestReplyHoldAppSuccessSampledAtArrival(t *testing.T) {
+	for _, stream := range []bool{true, false} {
+		t.Run(map[bool]string{true: "流式", false: "非流式"}[stream], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				transport := &brakeTransport{}
+				client, err := aistudio.NewClient(aistudio.ClientOptions{Transport: &catalogRPCTransport{}, Protected: transport})
+				if err != nil {
+					t.Fatal(err)
+				}
+				catalog, err := aistudio.ParseModelCatalogRaw([]byte(catalogTestRaw(t, catalogTestRow(testRuntimeModel, 0.7))))
+				if err != nil {
+					t.Fatal(err)
+				}
+				accounts := switchTestIDs(16)
+				for _, accountID := range accounts {
+					client.PrimeAccountCatalog(accountID, aistudio.BenefitTierFree, catalog)
+				}
+				service, pool := runningGenerateService(t, nil, context.Background(), 15*time.Minute, accounts...)
+				pooled, err := aistudio.NewPooledService(pool, client)
+				if err != nil {
+					t.Fatal(err)
+				}
+				service.service = pooled
+				service.egress = newEgressGuard(pool, service.requests)
+				guard := service.overloadGuard()
+				guard.params = overloadIntegrationParams()
+				guard.params.maturity = 5 * time.Second
+				service.setOverloadSettings(1, time.Second)
+				env := &overloadEnv{service: service, pool: pool, guard: guard}
+				env.serve(t, true)
+				body := func(text string, stream bool) string {
+					return `{"model":"` + testRuntimeModel + `","stream":` + map[bool]string{true: "true", false: "false"}[stream] +
+						`,"messages":[{"role":"user","content":"` + text + `"}]}`
+				}
+				var wait sync.WaitGroup
+				for range 4 {
+					wait.Go(func() { env.post(t, "/v1/chat/completions", body("slow", stream)) })
+				}
+				for range 2 {
+					wait.Go(func() { env.post(t, "/v1/chat/completions", body("fail", false)) })
+				}
+				time.Sleep(12 * time.Second)
+				env.post(t, "/v1/chat/completions", body("fail", false))
+				tripped := overloadLogged(env.service, "模型过载，暂停新请求")
+				wait.Wait()
+				if tripped != 0 {
+					t.Fatalf("样本里有 4 个成功，刹车不应成立（成立 %d 次）", tripped)
+				}
 			})
 		})
 	}

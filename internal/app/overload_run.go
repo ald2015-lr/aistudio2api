@@ -187,6 +187,11 @@ func (run *overloadRun) unpin() {
 // overloaded 记本请求的一次过载（partition 为租约账号的家分区，started 为这次发送的开始时刻）：先计入窗口（可能就此成立刹车），
 // 再在试探票所属分区的第一个过载处记试探失败（暂停翻倍）
 func (run *overloadRun) overloaded(partition aistudio.PoolScope, accountID string, started time.Time, err error) {
+	run.overloadedFrom(partition, accountID, started, err, false)
+}
+
+// overloadedFrom 同 overloaded；midOutput 为输出中途的过载（非流式交出前扣住后丢弃：只计入比例，不计入过载耗时的估计）
+func (run *overloadRun) overloadedFrom(partition aistudio.PoolScope, accountID string, started time.Time, err error, midOutput bool) {
 	if run == nil {
 		return
 	}
@@ -199,7 +204,7 @@ func (run *overloadRun) overloaded(partition aistudio.PoolScope, accountID strin
 	run.accounts[accountID] = struct{}{}
 	var rpcError *aistudio.RPCError
 	errors.As(err, &rpcError)
-	run.guard.observeOverload(partition, run.model, accountID, run.requestID, started, rpcError)
+	run.guard.observeOverloadFrom(partition, run.model, accountID, run.requestID, started, rpcError, midOutput)
 	if run.ticket != nil && !run.ticketResolved && partition == run.ticket.key.partition {
 		run.ticketResolved = true
 		_, run.probeFailed = run.guard.gate.ProbeFailed(run.ticket)
@@ -294,6 +299,8 @@ type overloadAttemptPolicy struct {
 	// resends 为这次尝试里同账号重发前被放弃的过载次数，resentAt 为最后一次重发的时刻（UnixNano，0 为没有）
 	resends  atomic.Int32
 	resentAt atomic.Int64
+	// discarded 为最近一次发送的过载发生在输出中途（生成服务丢弃了扣住的非流式输出，见 ObserveDiscard），由记它的 ObserveResend 或 app 层取走
+	discarded atomic.Bool
 }
 
 var _ aistudio.OverloadPolicy = (*overloadAttemptPolicy)(nil)
@@ -326,12 +333,25 @@ func (policy *overloadAttemptPolicy) AllowSameAccountResend() bool {
 	return policy.guard.effectiveState(partitions, policy.partition, policy.model) == overloadNormal
 }
 
-// ObserveResend 记一次同账号重发前被放弃的过载（elapsed 为这次发送的耗时）：计入判定（可能就此成立刹车），次数与时刻留给 app 层
+// ObserveResend 记一次同账号重发前被放弃的过载（elapsed 为这次发送的耗时）：计入判定（可能就此成立刹车），次数与时刻留给 app 层。
+// 刚丢弃过扣住的非流式输出时按输出中途的过载记（不计入过载耗时的估计）
 func (policy *overloadAttemptPolicy) ObserveResend(rpc *aistudio.RPCError, elapsed time.Duration) {
 	now := policy.guard.clock()
 	policy.resends.Add(1)
 	policy.resentAt.Store(now.UnixNano())
-	policy.guard.observeOverload(policy.partition, policy.model, policy.accountID, policy.requestID, now.Add(-elapsed), rpc)
+	policy.guard.observeOverloadFrom(policy.partition, policy.model, policy.accountID, policy.requestID, now.Add(-elapsed), rpc,
+		policy.discarded.Swap(false))
+}
+
+// ObserveDiscard 记下最近一次发送的过载发生在输出中途（生成服务丢弃了扣住的非流式输出）：记它的 ObserveResend 或 app 层的换号规则据此
+// 不计入过载耗时的估计
+func (policy *overloadAttemptPolicy) ObserveDiscard() {
+	policy.discarded.Store(true)
+}
+
+// takeDiscarded 取走“最近一次发送的过载发生在输出中途”（app 层记这次尝试最后的过载时用）。nil 上为假
+func (policy *overloadAttemptPolicy) takeDiscarded() bool {
+	return policy != nil && policy.discarded.Swap(false)
 }
 
 // lastSend 返回这次尝试最后一次发送的开始时刻：有同账号重发时为最后一次重发的时刻，否则为 started（这次尝试的开始）。nil 上为 started

@@ -52,6 +52,9 @@ type generationDiagnostics struct {
 	// 两者都用于请求日志的生成速度（见 forwardEvents 的 firstChunkAt）
 	hiddenThinking bool
 	firstHeldAt    time.Time
+	// replyHeld 为交出回复的那次尝试由生成服务的非流式交出前扣住（见 aistudio/reply_hold.go）：事件带上游到达时刻（ReceivedAt），排查记录的事件
+	// 时刻按它记，不按放出的时刻
+	replyHeld bool
 	// requestFlags 为请求形态标志（逗号分隔，见 aistudio.RequestFlags），startGenerate 写入，generateWithRetry 建中断记录时带上
 	requestFlags string
 	// replyStart 为客户端预填充（或“继续”）的那条模型消息的正文（aistudio.PrefillText），没有时为空：结尾形态的新口径（tail_kind）从它算起

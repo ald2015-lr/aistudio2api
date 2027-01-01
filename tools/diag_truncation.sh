@@ -160,7 +160,8 @@ TOOLISH = {"unexpected_tool_call", "malformed_function_call"}
 AUTO_TOOLS = ("search", "url", "code")              # 自动打开内置工具的标志后缀：auto_*（提前打开）、regen_*（兜底打开）、want_*（想调没打开）
 AUTO_FLAGS = {p + t for p in ("auto_", "regen_", "want_") for t in AUTO_TOOLS} | {"auto_off"}
 NOCONT = {"too_many_tool_calls", "missing_thought_signature"}   # 判定表第 16a 行：不是拦截理由，第一期不续写、只标“没写完”
-CUT = ("stream closed before finish", "协议位置", "首事件后空闲期限", "总时长上限", "等待回复超时")
+# 扣住期间空闲期限：生成服务扣着上游事件时上游卡住（过载功能开启时的非流式请求已有输出、扣着等本次生成结束的也在这里，关闭时同样的情形记为首事件后空闲期限）
+CUT = ("stream closed before finish", "协议位置", "首事件后空闲期限", "扣住期间空闲期限", "总时长上限", "等待回复超时")
 def classify(r):
     fr = str(r.get("finish_reason") or finish.get(r["id"], "")).lower()
     err, state, reply = r["err"] or "", r["state"], r["reply"] or 0

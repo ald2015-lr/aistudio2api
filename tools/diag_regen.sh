@@ -14,7 +14,9 @@
 #                                        “…到期（停在 换号退避）: <上一次错误>”，上一次错误可能是协议错误码 4、5xx 的上游原文，
 #                                        按本服务期限算，不是 Google 侧期限
 #   本服务首事件后空闲期限 … 到期      开始输出后上游连续 REQUEST_TIMEOUT 没有事件也没有网络字节
-#   本服务扣住期间空闲期限 … 到期      强制调用工具时生成服务扣住上游事件等调用，上游连续 REQUEST_TIMEOUT 没有网络字节
+#   本服务扣住期间空闲期限 … 到期      强制调用工具时生成服务扣住上游事件等调用，上游连续 REQUEST_TIMEOUT 没有网络字节；
+#                                        “（非流式请求扣住输出到本次生成结束，…）”为过载功能开启时非流式请求已有输出、扣着等本次生成结束时上游卡住
+#                                        （关闭时同样的情形记为首事件后空闲期限），“（full- 一次性交付扣住输出，…）”为 full- 扣住整篇时
 #   本服务总时长上限 … 到期            整条请求超过 max(1 小时, REQUEST_TIMEOUT)
 #   … 协议错误码 4: Deadline expired … Google 侧自己的期限。旧版本在换号退避中到期、上一次为码 4 时只留这段原文（没有本服务前缀）：
 #                                        状态 504、没有首事件（first_event_ms 为 0 或缺失）且耗时不小于 REQUEST_TIMEOUT 减 2 秒
@@ -358,12 +360,22 @@ def fields(message):
 #           可能是协议错误码 4、5xx、429、断流等，见 app/generate_context.go betweenAttemptsDeadlineError）
 # 首事件后：本服务首事件后空闲期限 <期限> 到期（已输出 推理=N 正文=M）: context deadline exceeded
 # 扣住期间：本服务扣住期间空闲期限 <期限> 到期（生成服务扣住上游事件等待工具调用，上游没有动静）: context deadline exceeded
+#           （full- 为“（full- 一次性交付扣住输出，上游没有动静）”，过载功能开启时的非流式请求为“（非流式请求扣住输出到本次生成结束，上游没有动静）”）
 # 总上限：  本服务总时长上限 <期限> 到期（已输出 推理=N 正文=M）: context deadline exceeded
 #           （扣住上游事件期间到期为“本服务总时长上限 <期限> 到期（生成服务扣住上游事件等待工具调用）: …”，同样按总时长上限算）
 CUT_RE = re.compile(r"本服务(首事件前期限|首事件后空闲期限|扣住期间空闲期限|总时长上限) (\S+) 到期")
 CUT_KIND = {"首事件前期限": "timeout_start", "首事件后空闲期限": "timeout_idle", "扣住期间空闲期限": "timeout_held",
             "总时长上限": "timeout_total"}
 SERVICE_CUT_KINDS = ("timeout_start", "timeout_idle", "timeout_held", "timeout_total")
+
+
+def held_cause(error):
+    """扣住期间到期的是哪一种扣住：按错误里的说法（旧版本只有强制调用工具一种）"""
+    if "非流式请求扣住输出" in error:
+        return "过载功能开启时非流式请求扣住输出到本次生成结束"
+    if "full- 一次性交付" in error:
+        return "full- 扣住整篇"
+    return "强制调用工具时扣住上游事件"
 # 首事件前期限之后的说明：扣住过上游事件时先有“（扣住上游事件的 <时长> 不计入）”，再有“（停在 <位置>）”（serviceDeadlineError.head），
 # 两段都可能没有；位置本身可能带括号（“首事件与期限同时到达（已丢弃，未向客户端输出）”），以紧跟的“）: ”为界
 START_DETAIL_RE = re.compile(r"(?:（扣住上游事件的 (\S+?) 不计入）)?(?:（停在 (.*?)）)?: ")
@@ -485,7 +497,7 @@ def end_class(row):
         if cut["kind"] == "timeout_idle":
             return "本服务首事件后空闲期限到期（开始输出后上游连续无事件、无字节）", "timeout_idle"
         if cut["kind"] == "timeout_held":
-            return "本服务扣住期间空闲期限到期（强制调用工具时扣住上游事件，上游连续无字节）", "timeout_held"
+            return "本服务扣住期间空闲期限到期（" + held_cause(error) + "，上游连续无字节）", "timeout_held"
         return "本服务总时长上限到期", "timeout_total"
     # 旧版本：app/queue_progress.go queueEnded "排队 X 后请求超时（最后原因=…）: context deadline exceeded"
     if "排队" in error and "后请求超时" in error:
@@ -1157,8 +1169,9 @@ else:
         if held_before:
             print(f"      其中扣住过上游事件（“扣住上游事件的 … 不计入”，扣住的时间已从首事件前期限里扣除）：{len(held_before)}")
     if held_rows:
-        print(f"    扣住期间空闲期限（强制调用工具时生成服务扣住上游事件等调用，上游连续 REQUEST_TIMEOUT 没有网络字节）："
-              f"总耗时 {dist([row['duration'] for row in held_rows])}；期限 {top(collections.Counter(row['cut']['limit_text'] for row in held_rows), 3)}；样例：")
+        print(f"    扣住期间空闲期限（生成服务扣住上游事件期间，上游连续 REQUEST_TIMEOUT 没有网络字节）："
+              f"总耗时 {dist([row['duration'] for row in held_rows])}；期限 {top(collections.Counter(row['cut']['limit_text'] for row in held_rows), 3)}；"
+              f"扣住的是 {top(collections.Counter(held_cause(row['error']) for row in held_rows), 3)}；样例：")
         for row in sorted(held_rows, key=lambda r: r["end"], reverse=True)[:max(1, SAMPLES)]:
             print(f"      {local(row['start'])} {short_id(row['id'])} 账号 {mask(row['account'])} 总 {secs(row['duration'])}  {brief(row)}")
     if idle_rows:
@@ -1269,8 +1282,12 @@ else:
                         "停在等待上游首事件的，多为隐藏思考（Anthropic thinking.type=disabled、Gemini includeThoughts=false：Build 通道上游"
                         "不返回，Playground 通道上游返回但本服务丢弃）时的长思考或单次调用整段生成，要按最长的生成调大 REQUEST_TIMEOUT")
     if held_rows:
-        VERDICTS.append(f"{len(held_rows)} 个在强制调用工具、生成服务扣住上游事件期间被本服务扣住期间空闲期限截断"
-                        "（上游连续 REQUEST_TIMEOUT 没有网络字节）：上游卡住；看请求时间线里的“工具约束要求必须调用：…”与之后的网络字节")
+        reply_held = sum(1 for row in held_rows if held_cause(row["error"]).startswith("过载功能开启时"))
+        VERDICTS.append(f"{len(held_rows)} 个在生成服务扣住上游事件期间被本服务扣住期间空闲期限截断"
+                        "（上游连续 REQUEST_TIMEOUT 没有网络字节）：上游卡住；看请求时间线里的“工具约束要求必须调用：…”"
+                        + ("或“非流式请求：输出扣住到本次生成结束…”（其中 %d 个是过载功能开启时的非流式请求，已有输出、客户端没收到，"
+                           "关闭时同样的情形记为首事件后空闲期限）" % reply_held if reply_held else "")
+                        + "与之后的网络字节")
     between_rows = [row for row in start_rows if row["cut"]["where"] in BETWEEN_ATTEMPTS] + backoff_legacy_rows
     if between_rows:
         previous = collections.Counter("Google 侧期限（协议错误码 4）" if row["kind"] == "timeout_backoff_legacy"

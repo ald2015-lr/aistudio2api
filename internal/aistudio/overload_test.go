@@ -179,6 +179,7 @@ type overloadPolicyStub struct{ allow bool }
 
 func (stub *overloadPolicyStub) AllowSameAccountResend() bool           { return stub.allow }
 func (stub *overloadPolicyStub) ObserveResend(*RPCError, time.Duration) {}
+func (stub *overloadPolicyStub) ObserveDiscard()                        {}
 
 // TestOverloadPolicyContext 策略挂在 context 上、能取回；nil 策略原样返回 context，没有挂时为 nil
 func TestOverloadPolicyContext(t *testing.T) {

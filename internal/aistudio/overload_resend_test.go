@@ -3,6 +3,7 @@ package aistudio
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -11,12 +12,23 @@ import (
 // 同账号重发遇到模型过载时的策略（OverloadPolicy，见 generate.go 的重新生成循环）：app 层挂上策略后，流尾为码 14 时按策略决定是否在同账号
 // 原样重发；允许时被放弃的那次交给 ObserveResend 计入判定；不允许时不重发、不占重新生成次数，写一行说明交出错误。没挂策略时与原先相同
 
-// fakeOverloadPolicy 为测试用的策略：allow 为是否允许同账号重发，observed 记下 ObserveResend 收到的错误码与耗时
+// fakeOverloadPolicy 为测试用的策略：allow 为是否允许同账号重发，observed 记下 ObserveResend 收到的错误码与耗时，discards 为 ObserveDiscard 的次数，
+// midOutput 为每次 ObserveResend 之前是否刚丢弃过扣住的输出
 type fakeOverloadPolicy struct {
-	mu       sync.Mutex
-	allow    bool
-	observed []int64
-	elapsed  []time.Duration
+	mu        sync.Mutex
+	allow     bool
+	observed  []int64
+	elapsed   []time.Duration
+	discards  int
+	pending   bool
+	midOutput []bool
+}
+
+func (policy *fakeOverloadPolicy) ObserveDiscard() {
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	policy.discards++
+	policy.pending = true
 }
 
 func (policy *fakeOverloadPolicy) AllowSameAccountResend() bool {
@@ -32,6 +44,8 @@ func (policy *fakeOverloadPolicy) ObserveResend(err *RPCError, elapsed time.Dura
 	}
 	policy.observed = append(policy.observed, code)
 	policy.elapsed = append(policy.elapsed, elapsed)
+	policy.midOutput = append(policy.midOutput, policy.pending)
+	policy.pending = false
 }
 
 func (policy *fakeOverloadPolicy) observations() []int64 {
@@ -70,12 +84,16 @@ func TestGenerateOverloadResendPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := collectEvents(t, events)
+			got := replyEvents(t, events)
 			if upstream.calls() != test.sends {
 				t.Fatalf("发送 %d 次，期望 %d 次", upstream.calls(), test.sends)
 			}
 			if observed := policy.observations(); len(observed) != test.observed || test.observed > 0 && observed[0] != 14 {
 				t.Fatalf("ObserveResend 收到 %v，期望 %d 次码 14", observed, test.observed)
+			}
+			// 首事件之前的过载没有扣住过输出：不是输出中途的过载（计入过载耗时的估计）
+			if policy.discards != 0 || slices.Contains(policy.midOutput, true) {
+				t.Fatalf("ObserveDiscard %d 次，输出中途 %v，期望都没有", policy.discards, policy.midOutput)
 			}
 			if notes.count(test.note) != 1 {
 				t.Fatalf("请求说明 = %v，期望 %q", notes.notes, test.note)

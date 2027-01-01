@@ -5855,8 +5855,10 @@ func (service *trackedService) generateForModel(
 	}
 	var first aistudio.Event
 	var activity *upstreamActivity
-	// firstHeldAt 为交出回复的那次发送扣住第一个上游事件的时刻（工具约束要求必须调用，见 firstEventDeadline.heldAt），没有扣住时为零值
+	// firstHeldAt 为交出回复的那次发送扣住第一个上游事件的时刻（工具约束要求必须调用，见 firstEventDeadline.heldAt），没有扣住时为零值；
+	// firstReplyHeld 为交出回复的那次尝试由生成服务的非流式交出前扣住（见 replyHeld）
 	var firstHeldAt time.Time
+	firstReplyHeld := false
 	var err error
 	if overload != nil {
 		if rejection := overload.rejection(); rejection != nil {
@@ -6968,11 +6970,11 @@ func (service *trackedService) generateForModel(
 		if attemptPolicy != nil {
 			attemptCtx = aistudio.ContextWithOverloadPolicy(attemptCtx, attemptPolicy)
 		}
-		// replyHolding 为这次尝试可能由生成服务的非流式交出前扣住（aistudio/reply_hold.go：非流式、挂了过载策略、Playground、不是 long-/full-、
-		// 不会按官网分段）：那时交给这里的首个事件在本次生成结束时才到。只决定进度日志与扣住期间期限到期时错误文本的说法，不参与任何判断
-		replyHolding := !request.Stream && attemptPolicy != nil && !request.LongOutput && !request.FullOutput && !legacyRounds &&
-			lease.Channel() != aistudio.ChannelBuild
-		phase.setReplyHold(replyHolding)
+		// replyHeld 为这次尝试的发送已由生成服务的非流式交出前扣住（aistudio/reply_hold.go：收到过 EventReplyHeld）：交给这里的首个事件在这次发送
+		// 结束时才到，进度日志与扣住期间期限到期时的错误按它写；heldResponded 为这次尝试已按扣住时的 EventReplyHeld 记过过载判定与额度试探的
+		// 成功（收到首个事件时不再重复记）
+		replyHeld, heldResponded := false, false
+		phase.setReplyHold(false)
 		regenerationsBefore = regenerations.Used()
 		// 重新生成与续写回退的重发各自重新起算首事件计时，剩余不够再来一次时不重新生成（见 aistudio/regenerate.go）
 		attemptCtx = aistudio.ContextWithFirstEventClock(attemptCtx, firstEvent)
@@ -7064,7 +7066,7 @@ func (service *trackedService) generateForModel(
 					switch {
 					case request.FullOutput:
 						head = fullOutputHoldNote
-					case replyHolding:
+					case replyHeld:
 						head = replyHoldNote
 					case autoToolsHolding(request):
 						head = autoToolsHoldNote
@@ -7082,11 +7084,18 @@ func (service *trackedService) generateForModel(
 			}, func() {
 				// 收到首个上游事件（含错误事件）即停止计时：错误流关闭得慢时不能把上游返回的错误改成首事件超时
 				_ = firstEvent.stop()
+			}, func() {
+				// 生成服务的非流式交出前扣住了这次发送的第一个事件（上游已经响应，首事件计时已暂停）：过载判定与额度试探在这一刻按收到首个上游
+				// 事件记成功（刹车解除、试探出结论、判定样本的时刻与不扣住时相同；之后丢弃重发时那次过载另记），之后的说法按扣住写。每次发送各记一次
+				replyHeld, heldResponded = true, true
+				phase.setReplyHold(true)
+				overload.succeeded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt))
+				probe.succeeded()
 			})
 			if firstEventDelayed && err == nil {
 				arrived := "上游首事件到达"
 				switch {
-				case firstEvent.holding() && replyHolding:
+				case firstEvent.holding() && replyHeld:
 					arrived = replyHoldReleasedNote
 				case firstEvent.holding() && autoToolsHolding(request):
 					arrived = autoToolsHoldReleasedNote
@@ -7171,10 +7180,12 @@ func (service *trackedService) generateForModel(
 				// Build 生成暂停中的试探成功，或暂停过的账号在 Build 上成功：解除暂停（见 build_pause.go）；没有暂停记录时不加锁
 				pauses.succeeded(request.AccountID, accountLabel, probeAttempt)
 			}
-			// 模型过载：计入成功，该分区在刹车中即解除（试探成功、进行中的请求成功或排查请求成功）
-			overload.succeeded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt))
-			// 额度试探：该键任何一次成功（借自补充池的除外）立即退出学习期、解除暂停，占着的名额以成功出结论
-			probe.succeeded()
+			// 模型过载：计入成功，该分区在刹车中即解除（试探成功、进行中的请求成功或排查请求成功）；额度试探：该键任何一次成功（借自补充池的除外）
+			// 立即退出学习期、解除暂停，占着的名额以成功出结论。非流式交出前扣住时已在扣住第一个事件的那一刻记过（见 firstGenerateEvent 的 onHeld）
+			if !heldResponded {
+				overload.succeeded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt))
+				probe.succeeded()
+			}
 		}
 		// 首事件前期限在这次尝试中到期：记下停在哪一步，写进最终错误（见 startDeadlineError）
 		if err != nil && startCutWhere == "" && phase.startExpired() &&
@@ -7191,7 +7202,7 @@ func (service *trackedService) generateForModel(
 				// 续写运行不覆盖首事件时间（客户端早已收到首个事件；访问日志本来也只记第一次）。非流式交出前扣住的事件带 ReceivedAt（生成服务本来交出它
 				// 的时刻，见 aistudio/reply_hold.go）：按它记，与不扣住时相同；full- 照旧按放出的时刻（docs/logging.md 的首事件耗时说明）
 				firstEventAt := time.Since(generationStartedAt)
-				if !request.FullOutput && !first.ReceivedAt.IsZero() {
+				if replyHeld && !first.ReceivedAt.IsZero() {
 					firstEventAt = max(first.ReceivedAt.Sub(generationStartedAt), 0)
 				}
 				api.SetAccessLogFirstEvent(requestCtx, firstEventAt)
@@ -7204,7 +7215,7 @@ func (service *trackedService) generateForModel(
 			service.requests.logRequestProgress(request.ID, accountLabel, "INFO", "收到上游首个事件")
 			api.SetAccessLogTarget(requestCtx, first.ProviderModel, accountLabel)
 			temporaryCopies = attemptCopies
-			firstHeldAt = firstEvent.heldSince()
+			firstHeldAt, firstReplyHeld = firstEvent.heldSince(), replyHeld
 			if !resumeHeldAt.IsZero() && (firstHeldAt.IsZero() || resumeHeldAt.Before(firstHeldAt)) {
 				// 救援换号接着写完（第 7 步）：交出的用量是各账号合并的，生成速度从第一个账号扣住第一个上游事件的时刻起算，不从新账号这次尝试起算
 				firstHeldAt = resumeHeldAt
@@ -7739,7 +7750,9 @@ func (service *trackedService) generateForModel(
 		// 出口判定照旧按上面的其他失败计入（不改口径）
 		overload.absorb(attemptPolicy)
 		if overload != nil && generated && requestCtx.Err() == nil && aistudio.ModelOverloadFailure(attemptErr) {
-			overload.overloaded(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt), attemptErr)
+			// 生成服务丢弃了扣住的非流式输出（输出中途的过载）：只计入比例，不计入过载耗时的估计
+			overload.overloadedFrom(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt), attemptErr,
+				attemptPolicy.takeDiscarded())
 			if retryable && overload.afterOverload(overloadAttempt{
 				partition: leasePartition, label: accountLabel, err: attemptErr, backoff: generateRetryBackoff(hardFailures + 1),
 			}) {
@@ -8208,7 +8221,7 @@ func (service *trackedService) generateForModel(
 		carry = relay.carry
 	} else if diag != nil {
 		diag.regenerations, diag.regenerationsBefore = regenerations, regenerationsBefore
-		diag.firstHeldAt = firstHeldAt
+		diag.firstHeldAt, diag.replyHeld = firstHeldAt, firstReplyHeld
 	}
 	next := service.forwardEvents(
 		clientCtx, requestCtx, cancel, request.ID,
@@ -8753,8 +8766,9 @@ var errStreamClosedBeforeFirstEvent = errors.New("AI Studio stream closed before
 var errStreamClosedBeforeFinish = errors.New("AI Studio stream closed before finish")
 
 // firstGenerateEvent 等待首事件并在请求期限内完成错误流清理；onEvent 在收到第一个上游事件（含错误事件）时调用，
-// 用于停止首事件超时，之后等待错误流结束的时间不再计入
-func firstGenerateEvent(ctx context.Context, source <-chan aistudio.Event, onWait func(), onEvent func()) (aistudio.Event, error) {
+// 用于停止首事件超时，之后等待错误流结束的时间不再计入。EventReplyHeld（生成服务的非流式交出前扣住了一次发送的第一个事件，见
+// aistudio/reply_hold.go）不是首事件：交给 onHeld（可为 nil）后接着等，不调用 onEvent
+func firstGenerateEvent(ctx context.Context, source <-chan aistudio.Event, onWait func(), onEvent func(), onHeld func()) (aistudio.Event, error) {
 	timer := time.NewTimer(streamStallThreshold)
 	defer timer.Stop()
 	wait := timer.C
@@ -8768,6 +8782,12 @@ func firstGenerateEvent(ctx context.Context, source <-chan aistudio.Event, onWai
 					return aistudio.Event{}, err
 				}
 				return aistudio.Event{}, errStreamClosedBeforeFirstEvent
+			}
+			if event.Kind == aistudio.EventReplyHeld {
+				if onHeld != nil {
+					onHeld()
+				}
+				continue
 			}
 			if onEvent != nil {
 				onEvent()
@@ -9340,7 +9360,12 @@ func (service *trackedService) forwardEvents(
 			laterOutput = true
 		}
 		api.MarkAccessLogUpstreamEvent(requestCtx)
-		trace.RecordEvent(event)
+		if diag != nil && diag.replyHeld && !event.ReceivedAt.IsZero() {
+			// 非流式交出前扣住的事件：排查记录按上游到达的时刻记（首字慢、中途停顿按上游的实际情况判断），不按这次发送结束时放出的时刻
+			trace.RecordEventAt(event, event.ReceivedAt)
+		} else {
+			trace.RecordEvent(event)
+		}
 		switch event.Kind {
 		case aistudio.EventReasoning:
 			reasoningEvents++
