@@ -430,28 +430,51 @@ func (run *extraRun) strip(groups *aistudio.AccountCandidateGroups) {
 	run.mainStandby = len(groups.StandbyReady)
 }
 
-// keepOnly 让这一轮的借用只用 keep 里的账户（可借的热 Worker 与扩容的冷成员，begin 之后、借用之前调用）：出口限流期间避开受限出口
-// （见 runtime.go 的 acquireLease）。L 照常从主分组里剔除
+// keepOnly 让这一轮的借用只用 keep 里的账户（可借的热 Worker 与扩容的冷成员，begin 之后、借用之前调用；空集合时这一轮什么都不借）：
+// 出口限流期间避开受限出口（见 runtime.go 的 acquireLease）。L 照常从主分组里剔除
 func (run *extraRun) keepOnly(keep map[string]struct{}) {
 	if run == nil || !run.active {
 		return
 	}
+	if keep == nil {
+		keep = map[string]struct{}{}
+	}
 	run.keep = keep
 }
 
-// borrowable 返回这一轮能借用时借用选号的条件与可借的账户（begin 之后调用）：只能由补充池服务的请求（only）整个补充池都可以借
-// （热 Worker 不够时借用通道冷启动），其余只借可借出的热 Worker（L）；这一轮不借用时 ok 为假。出口限流期间判断越不越过分界线用（见 poolWait.outside）
-func (run *extraRun) borrowable() (selection aistudio.AccountSelection, allowed []string, ok bool) {
+// borrowable 返回这一轮能借用时借用选号的条件与取借用通道能用的账户的函数（begin 之后调用；这一轮不借用时 ok 为假）。函数在调用时读
+// 现在的状态（extraBorrowableIDs）：出口限流期间判断越不越过分界线（见 poolWait.outside，尝试结束之后才调用）与避开受限出口用
+func (run *extraRun) borrowable() (selection aistudio.AccountSelection, allowed func() []string, ok bool) {
 	if run == nil || !run.active {
 		return aistudio.AccountSelection{}, nil, false
 	}
-	if run.only {
-		return run.borrowSelection(), nil, true
+	manager, only := run.service.workers, run.only
+	return run.borrowSelection(), func() []string { return manager.extraBorrowableIDs(only) }, true
+}
+
+// extraBorrowableIDs 返回借用通道现在能用的账户（按 ID 排序，没有时为空切片、不是 nil：限定为空集合）：可借出的热 Worker（L）；
+// 只能由补充池服务的请求（only）另加还没有 Worker 的补充池成员（I6 之前的扩容从其中冷启动，见 fullGroups）。补充池按权益档圈定的候选集里
+// 不是成员的账户与在别的分区有 Worker、不可借出的账户借用通道用不上，不算
+func (manager *accountWorkerManager) extraBorrowableIDs(only bool) []string {
+	ids := manager.extraLendableIDs()
+	if only {
+		if view := manager.extraView.Load(); view != nil && len(view.memberSet) > 0 {
+			held := make(map[string]struct{})
+			for _, accountID := range manager.WarmAccountIDs() {
+				held[accountID] = struct{}{}
+			}
+			for accountID := range view.memberSet {
+				if !hasKey(held, accountID) {
+					ids = append(ids, accountID)
+				}
+			}
+		}
 	}
-	if len(run.lendable) == 0 {
-		return aistudio.AccountSelection{}, nil, false
+	if ids == nil {
+		return []string{}
 	}
-	return run.borrowSelection(), slices.Clone(run.lendable), true
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 // borrowSelection 返回借用选号的条件：主选择的副本改为 Pool=PoolScopeExtra，通道限制、排除列表、方法与能力、出口优先原样带过来

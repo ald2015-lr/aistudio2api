@@ -2880,17 +2880,6 @@ func excludeAccountIDs(accountIDs []string, excluded map[string]struct{}) []stri
 	return result
 }
 
-// keepAccountIDs 返回 accountIDs 里在 keep 中的账户，保持原顺序
-func keepAccountIDs(accountIDs []string, keep map[string]struct{}) []string {
-	result := make([]string, 0, min(len(accountIDs), len(keep)))
-	for _, accountID := range accountIDs {
-		if _, ok := keep[accountID]; ok {
-			result = append(result, accountID)
-		}
-	}
-	return result
-}
-
 func (manager *accountWorkerManager) waitPrewarm() {
 	manager.fillMu.Lock()
 	manager.fillMu.Unlock()
@@ -4591,6 +4580,15 @@ func (service *trackedService) acquireLease(
 		warm := service.workers.ReadyWarmAccountIDs()
 		active := service.workers.WarmAccountIDs()
 		ext.begin(warm)
+		// borrowRun 为出口限流期间看借用一侧时用的借用状态（越不越过分界线、避开受限出口，见下）：就是 ext；不等待的选号（流式优先 Playground
+		// 的那一次等）不借用，ext 为 nil，另按等待的选号建一个只用来看的（不借用）：不然避开时看不到补充池里不在受限出口上的 Worker，
+		// 照常取受限出口上空着的热 Worker，而之后等待的选号本来会借到它
+		borrowRun := ext
+		if borrowRun == nil && immediate && pw != nil && !fixedAccount {
+			if borrowRun = service.extraRunFor(ctx, selection, false, false, failedWorkers); borrowRun != nil {
+				borrowRun.begin(warm)
+			}
+		}
 		groups, err := service.pool.ClassifyCandidates(ctx, selection, warm)
 		if err != nil {
 			if !ext.onlyFor(err) {
@@ -4670,46 +4668,64 @@ func (service *trackedService) acquireLease(
 				}
 				return service.pool.CoolingCandidatesEndingAt(selection, started, reset) * service.pool.PerAccountConcurrency()
 			}
-			// 出口限流期间越不越过分界线按下一轮选号的候选判断（见 poolWait.egressBlocked）：下一轮从头选号，这一次的固定账户（Worker 重建后的重放、
-			// 回到原账号；候选集本来就不看 AccountID）与换号时排除的账号不算，流式优先 Playground 不等待的那一次（候选集只含 Playground）的标志不带过去；
-			// 文件绑定的选号下一轮照样只能用那个账号。Build 试探的选号不更新，留着上一次的
-			if !selection.BuildProbe {
+			// 出口限流期间越不越过分界线按下一轮选号的候选判断（见 poolWait.egressBlocked）：下一轮从头选号，换号时排除的账号不算，流式优先
+			// Playground 不等待的那一次与降级判定的 Playground 优先（候选集只含 Playground，取不到时调用方改为不限通道）的标志不带过去；借用
+			// 一侧按借用通道现在能用的账户（extraRun.borrowable，调用时再读：尝试期间借出的 Worker 可能已归还）。固定账户的选号（Worker 重建后
+			// 的重放、回到原账号，借来的账户重放时号池是补充池）不更新，留着这次请求上一次不固定账户的选号设的；文件绑定的选号下一轮照样只能用
+			// 那个账号，不越过。Build 试探的选号同样不更新
+			bound := strings.TrimSpace(selection.ResourceID) != ""
+			if !selection.BuildProbe && (!fixedAccount || bound) {
 				next := selection
 				next.PlaygroundFirst, next.PreferPlayground, next.ExcludedAccountIDs = false, false, nil
-				bound := strings.TrimSpace(selection.ResourceID) != ""
-				borrow, lendable, borrowing := ext.borrowable()
+				borrow, borrowIDs, borrowing := borrowRun.borrowable()
+				borrow.PlaygroundFirst, borrow.PreferPlayground, borrow.ExcludedAccountIDs = false, false, nil
 				pw.outside = func(blocked map[string]struct{}, by time.Time) []string {
 					if bound {
 						return nil
 					}
-					usable := service.egressOutside(service.pool.EgressCandidates(next, next.AllowedAccountIDs, blocked, by, egressOutsideLimit))
+					usable := service.egressUsable(next, next.AllowedAccountIDs, blocked, by)
 					if borrowing {
-						usable = append(usable, service.egressOutside(service.pool.EgressCandidates(borrow, lendable, blocked, by, egressOutsideLimit))...)
+						usable = append(usable, service.egressUsable(borrow, borrowIDs(), blocked, by)...)
 					}
 					return usable
 				}
 			}
 		}
-		// 以出口限流结束的一轮之后再来的（见 poolWait.avoids）：未受限的出口上还有接得上的候选（现在可用或在越过的等待之内恢复、不是这次现场启动
-		// 失败的、不是这次尝试换号时排除的）时只用它们，主号池的热 Worker 与备用账号、补充池可借的热 Worker 与扩容的冷成员都一样；它们都在冷却时
-		// 按最早恢复等，不再发往受限出口（也不补覆盖）。都用不上时照常选号（例如那边唯一的账号刚在这次尝试里失败）
+		// 以出口限流结束的一轮之后再来的（见 poolWait.avoids）：这次选号的条件下未受限的出口上还有接得上的账号（现在可用或在越过的等待之内
+		// 恢复、不是这次现场启动失败的、不是这次尝试换号时排除的）时只用它们：主号池的热 Worker 只留不在受限出口上的（按现在挂着的出口，
+		// 备用账号上面已剔除），补充池只借不在受限出口上的（可借的热 Worker 与扩容的冷成员，extraRun.keepOnly）；它们都在冷却时按最早恢复等，
+		// 不再发往受限出口（也不补覆盖）。Playground 优先的选号在 Playground 上一个都没有、不限通道时有：按没有已启动的 Worker 返回，
+		// 调用方改为不限通道选号（不然只剩受限出口上的 Playground 账号，又被剔除，一直排到最晚一轮）。都用不上时照常选号（例如那边唯一的账号
+		// 刚在这次尝试里失败）
 		avoiding := false
 		if pw.avoids() && len(limitedEgress) > 0 && !fixedAccount && !selection.BuildProbe && pw.outside != nil {
-			keep := make(map[string]struct{})
-			for _, accountID := range pw.outside(limitedEgress, time.Now().Add(poolWaitCrossWait)) {
-				if _, failed := failedWorkers[accountID]; !failed && !slices.Contains(selection.ExcludedAccountIDs, accountID) {
-					keep[accountID] = struct{}{}
+			by := time.Now().Add(poolWaitCrossWait)
+			usable := func(accountIDs []string) []string {
+				return slices.DeleteFunc(accountIDs, func(accountID string) bool {
+					_, failed := failedWorkers[accountID]
+					return failed || slices.Contains(selection.ExcludedAccountIDs, accountID)
+				})
+			}
+			here := usable(service.egressUsable(selection, selection.AllowedAccountIDs, limitedEgress, by))
+			var lent map[string]struct{}
+			if borrow, borrowIDs, ok := borrowRun.borrowable(); ok {
+				ids := usable(service.egressUsable(borrow, borrowIDs(), limitedEgress, by))
+				lent = make(map[string]struct{}, len(ids))
+				for _, accountID := range ids {
+					lent[accountID] = struct{}{}
 				}
 			}
-			if len(keep) > 0 {
+			switch {
+			case len(here) > 0 || len(lent) > 0:
 				avoiding = true
-				groups.WarmReady = keepAccountIDs(groups.WarmReady, keep)
-				groups.WarmAvailable = keepAccountIDs(groups.WarmAvailable, keep)
-				groups.WarmBusy = keepAccountIDs(groups.WarmBusy, keep)
-				// 备用账号上面已按同一口径筛过（坏号、受限出口上不由 IP 池分配出口的，见 egressOutside），不再按 keep（各号池最多 egressOutsideLimit 个）截
-				ext.keepOnly(keep)
+				groups.WarmReady, _ = service.pool.FilterAccountsByEgress(groups.WarmReady, limitedEgress)
+				groups.WarmAvailable, _ = service.pool.FilterAccountsByEgress(groups.WarmAvailable, limitedEgress)
+				groups.WarmBusy, _ = service.pool.FilterAccountsByEgress(groups.WarmBusy, limitedEgress)
+				ext.keepOnly(lent)
 				warmAvailable = append(append([]string(nil), groups.WarmReady...), groups.WarmAvailable...)
 				snapshot.warmIdle, snapshot.warmBusy = len(warmAvailable), len(groups.WarmBusy)
+			case selection.PlaygroundFirst && len(usable(pw.outside(limitedEgress, by))) > 0:
+				return nil, &noImmediateLeaseError{reason: primaryQuotaReasonNoWarm}
 			}
 		}
 		// 新问题让路（见 poolWait.yields）：同条件里有占着位等待的受保护请求、这一轮有空闲的热 Worker 时，新问题在到达时的第一次选号与每秒复查里

@@ -29,8 +29,8 @@ func markBadAccounts(env *poolWaitEnv, accountIDs ...string) {
 	env.service.workers.badAccounts.Store(memory)
 }
 
-// TestPoolWaitEgressOutside 另一个出口上的候选下一轮接不接得上：坏号的备用账号在还有别的备用账号时不启动，不算；由 IP 池分配出口的备用账号
-// 启动时池另分出口，算；Worker 重建后在原账号上的重放是固定账户的选号，下一轮照样从头选号，不因它不越过
+// TestPoolWaitEgressOutside 另一个出口上的候选下一轮接不接得上：没启动的坏号不算（下一次多半仍被拒，为它越过多半在流内失败计费）；
+// 由 IP 池分配出口的备用账号启动时池另分出口，算；Worker 重建后在原账号上的重放是固定账户的选号，下一轮照样从头选号，不因它不越过
 func TestPoolWaitEgressOutside(t *testing.T) {
 	const s = time.Second
 	const otherStandby = "wait-d@example.com"
@@ -42,18 +42,26 @@ func TestPoolWaitEgressOutside(t *testing.T) {
 				setAccountProxy(t, env.pool, poolWaitC, egressTestProxy)
 				limitDirect(env)
 			}, want: []poolWaitWant{servedAt(41*s, 0, 41*s)}},
-		{name: "另一个出口上的备用账号是坏号、是唯一的备用账号，越过、冷启动它", kinds: poolWaitKinds[1:], reply: switchA, warm: []string{poolWaitA},
+		{name: "另一个出口上的备用账号是坏号、是唯一的备用账号，不越过", kinds: poolWaitKinds[1:], reply: switchA, warm: []string{poolWaitA},
 			standby: []string{poolWaitC}, launch: 2 * s, exact: true, setup: func(t *testing.T, env *poolWaitEnv) {
-				// 备用账号全是坏号时选号照常用它们（withoutBadAccounts 原样返回）
+				// 备用账号全是坏号时选号照常会启动它（withoutBadAccounts 原样返回），但它下一次多半仍被拒：不作为越过的理由，照原规则 HTTP 429
 				setAccountProxy(t, env.pool, poolWaitC, egressTestProxy)
 				markBadAccounts(env, poolWaitC)
 				limitDirect(env)
-			}, want: []poolWaitWant{servedAt(41*s, 0, 41*s)}},
+			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonNoWarm, 0)}},
 		{name: "另一个出口上的备用账号是坏号、直连上还有别的备用账号，不越过", kinds: poolWaitKinds[1:], reply: switchA, warm: []string{poolWaitA},
 			standby: []string{poolWaitC, otherStandby}, launch: 2 * s, exact: true, setup: func(t *testing.T, env *poolWaitEnv) {
 				// 选号时坏号在还有别的备用账号时去掉（withoutBadAccounts），直连上的备用账号又因出口受限去掉：越过之后只剩 A，3 分钟后在流内失败计费
 				setAccountProxy(t, env.pool, poolWaitC, egressTestProxy)
 				markBadAccounts(env, poolWaitC)
+				limitDirect(env)
+			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonNoWarm, 0)}},
+		{name: "另一个出口上的备用账号是坏号、直连上的备用账号在冷却，不越过", kinds: poolWaitKinds[1:], reply: switchA, warm: []string{poolWaitA},
+			standby: []string{poolWaitC, otherStandby}, launch: 2 * s, exact: true, setup: func(t *testing.T, env *poolWaitEnv) {
+				// 直连上的备用账号冷却 60 秒：下一轮选号时备用账号只剩坏号，会启动它，但与上一行一样不作为越过的理由（与冷却多久无关）
+				setAccountProxy(t, env.pool, poolWaitC, egressTestProxy)
+				markBadAccounts(env, poolWaitC)
+				env.cool(t, time.Minute, otherStandby)
 				limitDirect(env)
 			}, want: []poolWaitWant{httpEnd(429, 36*s, primaryQuotaReasonNoWarm, 0)}},
 		{name: "Worker 重建后在原账号上重放、重放以限流结束这一轮，越过、等另一个出口上的账号恢复", kinds: poolWaitKinds[1:], warm: []string{switchTestIDs(2)[0], switchTestIDs(2)[1], poolWaitA, poolWaitB},

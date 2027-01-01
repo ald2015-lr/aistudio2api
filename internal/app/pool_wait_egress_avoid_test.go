@@ -1,0 +1,363 @@
+package app
+
+import (
+	"fmt"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
+	"github.com/Mag1cFall/AIStudio2API/internal/config"
+)
+
+// 出口限流判定成立期间越过分界线之后避开受限出口（poolWait.avoids、acquireLease 里的 avoiding）与越不越过的候选口径的边界：
+// Playground 优先的选号、IP 池只剩共用端口、不在受限出口上的候选很多、只能由补充池服务的请求、借来的账户重放、不等待的选号、尝试期间归还的借出 Worker
+
+// avoidEnv 把补充池测试的环境接成会走续调等待的请求：回复、请求超时、抖动、排队上限与直连出口判定成立
+func avoidEnv(t *testing.T, env *borrowEnv, model string, reply func(call poolWaitCall) (time.Duration, error)) *poolWaitEnv {
+	t.Helper()
+	waitEnv := &poolWaitEnv{service: env.service, pool: env.pool, kind: poolWaitOther, model: model,
+		upstream: &poolWaitUpstream{reply: reply, startedAt: time.Now()}}
+	env.service.service = waitEnv.upstream
+	env.service.timeout.Store(int64(poolWaitTimeout))
+	env.service.quotaJitter = func() time.Duration { return 0 }
+	env.service.waitJitter = func(time.Duration) time.Duration { return 0 }
+	env.service.setOtherQueueWait(poolWaitLimit)
+	env.service.egress = newEgressGuard(env.pool, env.service.requests)
+	limitDirect(waitEnv)
+	return waitEnv
+}
+
+// TestPoolWaitEgressAvoidPlaygroundFirst 降级判定覆盖的模型（每次选号带 PlaygroundFirst、会等待）：A 只有 Playground、在受限直连上，5 秒裸 429；
+// B 只有 Build、在另一个出口上，70 秒恢复。以出口限流结束的一轮之后避开受限出口，Playground 上一个接得上的都没有、不限通道时有 B：
+// 按没有已启动的 Worker 返回，调用方改为不限通道，等到 B 恢复接上（原先 keep 只有 B、又不在 Playground 候选里，按没有空闲槽位一直等到最晚一轮）
+func TestPoolWaitEgressAvoidPlaygroundFirst(t *testing.T) {
+	const s = time.Second
+	synctest.Test(t, func(t *testing.T) {
+		saved := conversationMemory
+		conversationMemory = &downgradeMemory{entries: make(map[string][]downgradeMemoryEntry)}
+		t.Cleanup(func() { conversationMemory = saved })
+		service, pool, _ := streamChannelService(t, []string{streamPlaygroundA}, []string{streamBuildA}, nil)
+		setAccountProxy(t, pool, streamBuildA, egressTestProxy)
+		guard := config.DefaultDowngradeGuard()
+		guard.Models = []string{streamTestModel}
+		guard.MemoryMinutes = 0
+		service.setDowngradeGuard(guard)
+		env := &poolWaitEnv{service: service, pool: pool, kind: poolWaitOther, model: streamTestModel,
+			upstream: &poolWaitUpstream{reply: replyAccount(streamPlaygroundA, 5*s, bareRateFailure), startedAt: time.Now()}}
+		service.service = env.upstream
+		noReplacement := func() bool { return false }
+		service.workers.serviceActive.Store(&noReplacement)
+		service.state.Store(serviceRunning)
+		service.dataContext = service.lifecycle
+		service.timeout.Store(int64(poolWaitTimeout))
+		service.quotaJitter = func() time.Duration { return 0 }
+		service.waitJitter = func(time.Duration) time.Duration { return 0 }
+		service.setOtherQueueWait(poolWaitLimit)
+		service.egress = newEgressGuard(pool, service.requests)
+		limitDirect(env)
+		if err := pool.MarkCooldownIfGeneration(streamBuildA, aistudio.ChannelCooldownScope(aistudio.ChannelBuild, streamTestModel),
+			pool.ModelAccessGeneration(streamBuildA), time.Now().Add(2*time.Hour), time.Now().Add(70*s), "每日限额"); err != nil {
+			t.Fatal(err)
+		}
+		result := env.post(t, t.Context(), "gemini+tool")
+		want := servedAt(70*s, 0, 70*s)
+		want.check(t, env, result)
+	})
+}
+
+// TestPoolWaitEgressOutsideSharedPort 没有 PROXY：IP 池只有一个端口、A 的 Worker 挂在上面、端口判定限流。由 IP 池分配出口、没启动的备用账号 C
+// 启动时只能与 A 共用这个端口，同样受限：不算，不越过（原先按“由 IP 池分配出口”算，越过之后它在受限端口上启动，3 分钟后在流内失败计费）。
+// 另有一个空闲、未受限的端口时 C 启动在那里，越过、接上
+func TestPoolWaitEgressOutsideSharedPort(t *testing.T) {
+	const s = time.Second
+	const fixed, standby = poolWaitA, poolWaitC
+	for _, ports := range []int{1, 2} {
+		for _, kind := range poolWaitKinds[1:] {
+			t.Run(fmt.Sprintf("%d 个端口/%s", ports, kind), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var env *poolWaitEnv
+					limited := map[string]bool{}
+					reply := func(call poolWaitCall) (time.Duration, error) {
+						if call.account == fixed {
+							return 36 * s, bareRateFailure()
+						}
+						if key, _ := env.pool.EgressKeyOf(call.account); limited[key] {
+							return s, bareRateFailure()
+						}
+						return 0, nil
+					}
+					env = newPoolWaitEnv(t, kind, reply, []string{fixed}, []string{standby}, 2*s)
+					ipPool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
+					ipPool.configure(staticProxyPool(10001, 10000+ports), "", 2)
+					ipPool.attach(env.pool)
+					env.service.workers.proxyPool = ipPool
+					worker := ipPool.acquire(fixed, fixed, proxyPoolKindWorker, "fixed", "")
+					worker.attach(&fakeProxyCloser{})
+					defer worker.release()
+					portKey, _ := env.pool.EgressKeyOf(fixed)
+					limited[portKey] = true
+					env.service.egress = newEgressGuard(env.pool, env.service.requests)
+					env.service.egress.forceVerdictForTest(portKey, egressVerdict{
+						Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "端口", RetryAt: time.Now().Add(s),
+					})
+					result := env.post(t, t.Context(), "gemini+tool")
+					want := httpEnd(429, 36*s, primaryQuotaReasonNoWarm, 0)
+					if ports == 2 {
+						want = servedAt(41*s, 0, 41*s)
+					}
+					want.check(t, env, result)
+				})
+			})
+		}
+	}
+}
+
+// TestPoolWaitEgressAvoidManyOutside 另一个出口上有 260 个没启动的备用账号（账户池顺序在前、启动都会失败）与一个空闲的热 Worker W（在最后）：
+// 避开受限出口时热 Worker 按现在挂着的出口筛，不按取候选时的个数上限截，W 接上（原先只留前 256 个备用账号，W 被筛掉，挨个冷启动备用账号，
+// 一直排到首事件前期限在流内失败）
+func TestPoolWaitEgressAvoidManyOutside(t *testing.T) {
+	const s = time.Second
+	synctest.Test(t, func(t *testing.T) {
+		standby := make([]string, 260)
+		for index := range standby {
+			standby[index] = fmt.Sprintf("many-p-%03d@example.com", index)
+		}
+		const w = "zzz-w@example.com"
+		env := newPoolWaitEnv(t, poolWaitNormal, replyAccount(poolWaitA, 36*s, bareRateFailure), []string{poolWaitA}, append(standby, w), 20*s, standby...)
+		worker, _ := aistudio.NewStubWorker(w, 0)
+		env.service.workers.accounts[w].worker = worker
+		env.service.workers.accounts[w].warm.Store(true)
+		for _, accountID := range append(standby, w) {
+			setAccountProxy(t, env.pool, accountID, egressTestProxy)
+		}
+		env.cool(t, 40*s, w)
+		env.service.workers.warmTarget.Store(2)
+		env.service.workers.maxActive.Store(2)
+		limitDirect(env)
+		result := env.post(t, t.Context(), "gemini+tool")
+		servedAt(41*s, 0, 41*s).check(t, env, result)
+		if len(env.upstream.calls) != 2 || env.upstream.calls[1].account != w || len(env.launches) != 0 {
+			t.Fatalf("calls=%v launches=%v, want the second call on %s and no launch", env.upstream.calls, env.launches, w)
+		}
+	})
+}
+
+// TestPoolWaitEgressOutsideExtraNonMember 只能由补充池服务的请求：借出的三个 Worker 在受限直连上各 15 秒裸 429、限流换号用完；另一个出口上
+// 唯一的账号借用通道用不上：不是补充池成员的 Pro 账号（没冷却、没借出），或是成员、却在本号池里有 Worker（没借出，也不能再冷启动）。
+// 都不算，照原规则 45 秒 HTTP 429（原先按补充池圈定的整个候选集算，越过之后借不到，在流内以补充池此刻没有可借出的 Worker 失败计费）
+func TestPoolWaitEgressOutsideExtraNonMember(t *testing.T) {
+	const s = time.Second
+	for _, member := range []bool{false, true} {
+		t.Run(fmt.Sprintf("成员、在本号池有 Worker=%v", member), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				lent := []string{"egress-pro-x1@example.com", "egress-pro-x2@example.com", "egress-pro-x3@example.com"}
+				healthy := "egress-pro-h@example.com"
+				env := newBorrowEnvFor(t, 20*time.Minute, []string{"egress-n-a@example.com"}, nil, append(slices.Clone(lent), healthy), 3, 6)
+				setAccountProxy(t, env.pool, healthy, egressTestProxy)
+				env.cool(t, lent...)
+				env.promote(t, "egress-n-a@example.com")
+				if member {
+					env.promote(t, healthy)
+				}
+				env.lend(t, lent...)
+				if member {
+					// 成员：对补充池判定用的模型冷却（拿到 Worker 之后才冷却，补充池不接手已在本号池服务的 Worker）
+					env.cool(t, healthy)
+					env.pass(t)
+					if view := env.manager.extraView.Load(); view == nil || !hasKey(view.memberSet, healthy) {
+						t.Fatalf("%s 应是补充池成员", healthy)
+					}
+					if slices.Contains(env.manager.extraLendableIDs(), healthy) {
+						t.Fatalf("%s 不应可借出", healthy)
+					}
+				}
+				waitEnv := avoidEnv(t, env, borrowPaidModel, func(poolWaitCall) (time.Duration, error) { return 15 * s, bareRateFailure() })
+				result := waitEnv.post(t, t.Context(), "gemini+tool")
+				httpEnd(429, 45*s, "正在限流", 0, 15*s, 30*s).check(t, waitEnv, result)
+			})
+		})
+	}
+}
+
+// TestPoolWaitEgressOutsideCrossPoolReplay 一起分担：n1、n2 在受限直连上各 12 秒裸 429；借来的 Pro 账户 x（跨号池）也在直连上，24 秒空出，
+// 第一次是 Worker 运行时失败、重建后在 x 上重放（固定账户、号池为补充池）又是裸 429，限流换号用完。另一个出口上只有不是成员的 Pro 账号 h：
+// 重放的选号不更新越不越过的候选，按这次请求上一次不固定账户的选号（本路由加可借的 Worker）判断，h 不算，37 秒 HTTP 429
+// （原先按补充池圈定的整个候选集算，越过之后又发往受限直连，3 分钟后在流内失败计费）
+func TestPoolWaitEgressOutsideCrossPoolReplay(t *testing.T) {
+	const s = time.Second
+	for _, proxied := range []bool{false, true} {
+		t.Run(fmt.Sprintf("h 在另一个出口上=%v", proxied), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n1, n2, x, h := "cross-n1@example.com", "cross-n2@example.com", "cross-pro-x@example.com", "cross-pro-h@example.com"
+				env := newBorrowEnvFor(t, 20*time.Minute, []string{n1, n2}, nil, []string{x, h}, 1, 3)
+				if proxied {
+					setAccountProxy(t, env.pool, h, egressTestProxy)
+				}
+				env.cool(t, x)
+				env.promote(t, n1, n2)
+				env.lend(t, x)
+				freeX := occupy(t, env.pool, x)
+				go func() {
+					time.Sleep(24 * s)
+					freeX()
+				}()
+				xCalls := 0
+				waitEnv := avoidEnv(t, env, testRuntimeModel, func(call poolWaitCall) (time.Duration, error) {
+					if call.account == x {
+						if xCalls++; xCalls == 1 {
+							return s, waaRuntimeFailure("GenerateContent")
+						}
+					}
+					return 12 * s, bareRateFailure()
+				})
+				result := waitEnv.post(t, t.Context(), "gemini+tool")
+				httpEnd(429, 37*s, "正在限流", 0, 12*s, 24*s, 25*s).check(t, waitEnv, result)
+			})
+		})
+	}
+}
+
+// TestPoolWaitEgressAvoidImmediate 避开受限出口时，流式优先 Playground 不等待的那一次（不借用）同样看补充池：另一个出口上可借的 Worker 空着时
+// 不取受限直连上空着的本路由 Worker，取不到、改为等待的选号借到它（原先不等待的选号看不到补充池，照常取了受限直连上的 Worker）
+func TestPoolWaitEgressAvoidImmediate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		normal, lent := "imm-n@example.com", "imm-pro-x@example.com"
+		env := newBorrowEnvFor(t, 20*time.Minute, []string{normal}, nil, []string{lent}, 1, 3)
+		setAccountProxy(t, env.pool, lent, egressTestProxy)
+		env.cool(t, lent)
+		env.promote(t, normal)
+		env.lend(t, lent)
+		env.service.egress = newEgressGuard(env.pool, env.service.requests)
+		forceEgress(env.service, egressVerdict{Mode: egressLimited, Limited: true, Throttled: true, Limit: 24, Label: "直连", RetryAt: time.Now().Add(time.Second)})
+		env.service.setOtherQueueWait(time.Minute)
+		request := aistudio.GenerateRequest{ID: "imm", Model: testRuntimeModel, Stream: true, Contents: []aistudio.Content{{Role: aistudio.RoleUser, Parts: []aistudio.Part{{Text: "hi"}}}}}
+		base := aistudio.ContextWithPoolScope(env.ctx, aistudio.PoolScopeNormal)
+		ctx, release := env.service.withPoolWait(base, base, request)
+		defer release()
+		pw := poolWaitFrom(ctx)
+		budget := pw.requestBudget(func() *leaseWaitBudget { return env.service.requestBudget(testRuntimeModel, aistudio.PoolScopeNormal) })
+		pw.attach(budget)
+		ctx = withLeaseWaitBudget(ctx, budget)
+		ctx = withExtraPlan(ctx, env.service.newExtraPlan(ctx, aistudio.PoolScopeNormal, testRuntimeModel, true))
+		// 以出口限流结束的一轮之后
+		pw.avoid = true
+		selection := aistudio.AccountSelection{ModelID: testRuntimeModel, Method: "generateContent", Pool: aistudio.PoolScopeNormal}
+		for name, acquire := range map[string]func() (*aistudio.AccountLease, error){
+			"等待的选号": func() (*aistudio.AccountLease, error) { return env.service.acquireWarmLease(ctx, selection) },
+			"流式优先 Playground 的选号": func() (*aistudio.AccountLease, error) {
+				return env.service.acquireStreamPlaygroundLease(ctx, "imm", selection)
+			},
+		} {
+			lease, err := acquire()
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			got := lease.Account().ID
+			_ = lease.Release()
+			if got != lent {
+				t.Fatalf("%s 取到 %s，want 另一个出口上可借的 %s", name, got, lent)
+			}
+		}
+	})
+}
+
+// TestPoolWaitEgressOutsideLendableReturned 一起分担：n1～n3 在受限直连上各 12 秒裸 429；借出的 Pro Worker x 在另一个出口上、忙到 90 秒。
+// x 一直可借时越过、等它空出接上；最后一次尝试期间 x 的补充池冷却结束、被标为归还时，越不越过按调用时可借的 Worker 判断，x 不算，
+// 36 秒 HTTP 429（原先按选号时记下的可借列表算，越过之后借不到，又发往受限直连，3 分钟后在流内失败计费）
+func TestPoolWaitEgressOutsideLendableReturned(t *testing.T) {
+	const s = time.Second
+	for _, returned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("尝试期间归还=%v", returned), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n1, n2, n3, x := "ret-n1@example.com", "ret-n2@example.com", "ret-n3@example.com", "ret-pro-x@example.com"
+				env := newBorrowEnvFor(t, 20*time.Minute, []string{n1, n2, n3}, nil, []string{x}, 1, 3)
+				env.manager.setProCapacity(0, 1)
+				setAccountProxy(t, env.pool, x, egressTestProxy)
+				env.cool(t, x)
+				env.promote(t, n1, n2, n3)
+				env.lend(t, x)
+				freeX := occupy(t, env.pool, x)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					if returned {
+						time.Sleep(30 * s)
+						env.recover(t, x)
+						env.service.extraPass(env.ctx)
+						time.Sleep(60 * s)
+					} else {
+						time.Sleep(90 * s)
+					}
+					freeX()
+				}()
+				waitEnv := avoidEnv(t, env, testRuntimeModel, func(call poolWaitCall) (time.Duration, error) {
+					if call.account == x {
+						return 0, nil
+					}
+					return 12 * s, bareRateFailure()
+				})
+				result := waitEnv.post(t, t.Context(), "gemini+tool")
+				<-done
+				want := servedAt(90*s, 0, 12*s, 24*s, 90*s)
+				if returned {
+					want = httpEnd(429, 36*s, "正在限流", 0, 12*s, 24*s)
+				}
+				want.check(t, waitEnv, result)
+			})
+		})
+	}
+}
+
+// TestPoolWaitEgressMovableStandby 由 IP 池分配出口的备用账号 C 在出口限流期间留不留（filterLimitedStandby）、算不算越过的理由（egressOutside）
+// 看它现在启动时会分到的出口（movableAccounts，顺序同 allocateStaticLocked）：静态 IP 只有一个端口、被受限出口上的 A 占着时只能共用它，剔除；
+// 另有空闲、未受限的端口时留下；C 的亲和端口空着但受限时启动会回到它，剔除（受限的是别的端口时留下）；动态 IP 用自己的会话，留下
+func TestPoolWaitEgressMovableStandby(t *testing.T) {
+	const fixed, standby = poolWaitA, poolWaitC
+	for _, row := range []struct {
+		name    string
+		cfg     config.ProxyPool
+		prepare func(t *testing.T, ipPool *proxyPool) (limitedPort int)
+		kept    bool
+	}{
+		{name: "单端口被受限出口上的 Worker 占着", cfg: staticProxyPool(10001, 10001), kept: false},
+		{name: "另有空闲未受限的端口", cfg: staticProxyPool(10001, 10002), kept: true},
+		{name: "亲和端口空着但受限", cfg: staticProxyPool(10001, 10003), kept: false, prepare: func(t *testing.T, ipPool *proxyPool) int {
+			ipPool.acquire(standby, standby, proxyPoolKindWorker, "standby", "").release()
+			return 10001
+		}},
+		{name: "受限的不是亲和端口", cfg: staticProxyPool(10001, 10003), kept: true, prepare: func(t *testing.T, ipPool *proxyPool) int {
+			ipPool.acquire(standby, standby, proxyPoolKindWorker, "standby", "").release()
+			return 0
+		}},
+		{name: "动态 IP", cfg: dynamicProxyPool(), kept: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := newPoolWaitEnv(t, poolWaitNormal, nil, []string{fixed}, []string{standby}, time.Second)
+				ipPool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
+				ipPool.configure(row.cfg, "", 2)
+				ipPool.attach(env.pool)
+				env.service.workers.proxyPool = ipPool
+				limitedPort := 0
+				if row.prepare != nil {
+					limitedPort = row.prepare(t, ipPool)
+				}
+				worker := ipPool.acquire(fixed, fixed, proxyPoolKindWorker, "fixed", "")
+				worker.attach(&fakeProxyCloser{})
+				defer worker.release()
+				key, _ := env.pool.EgressKeyOf(fixed)
+				if limitedPort != 0 {
+					key = aistudio.EgressKey(ipPool.staticURLLocked(limitedPort))
+				}
+				limited := map[string]struct{}{key: {}}
+				kept, _ := env.service.filterLimitedStandby([]string{standby}, limited)
+				counted := slices.Contains(env.service.egressOutside(nil, []string{standby}, limited), standby)
+				if got := slices.Contains(kept, standby); got != row.kept || counted != row.kept {
+					t.Fatalf("留下=%v 算作接得上=%v，期望都是 %v（A 的出口 %q，受限 %v）", got, counted, row.kept, func() string { k, _ := env.pool.EgressKeyOf(fixed); return k }(), limited)
+				}
+			})
+		})
+	}
+}

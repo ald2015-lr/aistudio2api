@@ -912,15 +912,16 @@ func (service *trackedService) withoutLimitedStandby(groups *aistudio.AccountCan
 }
 
 // filterLimitedStandby 剔除受限出口上的备用账户（aistudio.FilterAccountsByEgress，返回约定相同：没有剔除时 kept 就是 ids），
-// 由 IP 池分配出口的账户（poolsAccount）留下：与冷启动闸门一致（见 egressColdStartGate），它们现在的默认出口可能是端口全被占用或冷却时
-// 退回的 PROXY、或与别人共用的端口，真正启动时池另分出口（静态独占一个端口、动态用账户自己的会话），不经受限出口。
+// 由 IP 池分配出口、启动时会分到不受限出口的账户（movableAccounts）留下：它们现在的默认出口可能是端口全被占用或冷却时退回的 PROXY、
+// 或与别人共用的端口，真正启动时池另分出口（静态独占一个空闲端口、动态用账户自己的会话），不经受限出口。静态 IP 没有可分配的端口、
+// 或会分到的端口本身受限时照样剔除（启动出来与别人共用受限的端口，首个请求多半被拒）；冷启动闸门只看是否由 IP 池分配出口（egressColdStartGate）。
 // 先由账户池剔除，再只对剔除的账户问一次 IP 池（锁不嵌套）
 func (service *trackedService) filterLimitedStandby(ids []string, limited map[string]struct{}) (kept []string, removed []string) {
 	kept, removed = service.pool.FilterAccountsByEgress(ids, limited)
 	if len(removed) == 0 {
 		return kept, removed
 	}
-	pooled := service.workers.ipPool().pooledAccounts(removed)
+	pooled := service.workers.ipPool().movableAccounts(removed, limited)
 	if len(pooled) == 0 {
 		return kept, removed
 	}

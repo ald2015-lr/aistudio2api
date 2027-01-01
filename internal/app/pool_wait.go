@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -402,14 +401,26 @@ func (pw *poolWait) avoids() bool {
 	return pw != nil && pw.avoid
 }
 
-// egressOutsideLimit 为判断越不越过时从账户池取的候选数（不在受限出口上的、在上面的各最多这么多，见 aistudio.EgressCandidates）
+// egressOutsideLimit 为只看有没有时从账户池取的候选数（不在受限出口上的、在上面的各最多这么多，见 aistudio.EgressCandidates）：
+// 有没有接得上的与取多少无关（取到的不在受限出口上的都算，除了没启动的坏号），只在全是没启动的坏号时少数一些；限定账号集合时取全
 const egressOutsideLimit = 256
 
-// egressOutside 返回 EgressCandidates 给出的候选里下一轮接得上、不在受限出口上的账号，与 acquireLease 的筛法一致：坏号（bad_accounts.go）
-// 没启动的不算，除非没启动的候选全是坏号（withoutBadAccounts 在出口剔除之前、只在还有别的备用账号时去掉坏号）；受限出口上、由 IP 池分配出口的
-// 没启动的备用账号算（启动时池另分出口，见 filterLimitedStandby）。已启动 Worker 的账户（判断时的 WarmAccountIDs，含补充池的）出口就是现在
-// 挂着的，坏号照常用
-func (service *trackedService) egressOutside(outside []string, inside []string) []string {
+// egressUsable 返回选择条件 selection（allowed 不为 nil 时只看其中的账户，见 aistudio.EgressCandidates）的候选里下一轮接得上、
+// 不在 blocked 出口上的账号（现在能用或在 by 之前恢复，按 egressOutside 筛）。allowed 为 nil 时最多取 egressOutsideLimit 个，只用来看有没有
+func (service *trackedService) egressUsable(selection aistudio.AccountSelection, allowed []string, blocked map[string]struct{}, by time.Time) []string {
+	limit := egressOutsideLimit
+	if allowed != nil {
+		limit = len(allowed)
+	}
+	outside, inside := service.pool.EgressCandidates(selection, allowed, blocked, by, limit)
+	return service.egressOutside(outside, inside, blocked)
+}
+
+// egressOutside 返回 EgressCandidates 给出的候选里下一轮接得上、不在受限出口 blocked 上的账号：已启动 Worker 的账户（判断时的 WarmAccountIDs，
+// 含补充池的）出口就是现在挂着的，坏号照常算（选号照常用）；没启动的坏号（bad_accounts.go）不算：裸限流之后同一账号下一次仍有六成以上被拒，
+// 为它越过分界线多半又在流内失败计费（选号在备用账号全是坏号时照样会启动它，那是多出来的机会，不作为越过的理由）；受限出口上没启动的账号
+// 只有由 IP 池分配出口、启动时会分到不受限出口的算（movableAccounts，与 filterLimitedStandby 同一口径）
+func (service *trackedService) egressOutside(outside []string, inside []string, blocked map[string]struct{}) []string {
 	if len(outside) == 0 && len(inside) == 0 {
 		return nil
 	}
@@ -419,16 +430,9 @@ func (service *trackedService) egressOutside(outside []string, inside []string) 
 		startedSet[accountID] = struct{}{}
 	}
 	memory := service.workers.badAccountMemory()
-	healthy := false
-	for _, accountID := range slices.Concat(outside, inside) {
-		if _, ok := startedSet[accountID]; !ok && !memory.bad(accountID) {
-			healthy = true
-			break
-		}
-	}
 	var usable []string
 	for _, accountID := range outside {
-		if _, ok := startedSet[accountID]; ok || !healthy || !memory.bad(accountID) {
+		if _, ok := startedSet[accountID]; ok || !memory.bad(accountID) {
 			usable = append(usable, accountID)
 		}
 	}
@@ -441,9 +445,9 @@ func (service *trackedService) egressOutside(outside []string, inside []string) 
 	if len(standby) == 0 {
 		return usable
 	}
-	pooled := service.workers.ipPool().pooledAccounts(standby)
+	movable := service.workers.ipPool().movableAccounts(standby, blocked)
 	for _, accountID := range standby {
-		if _, ok := pooled[accountID]; ok {
+		if _, ok := movable[accountID]; ok {
 			usable = append(usable, accountID)
 		}
 	}
