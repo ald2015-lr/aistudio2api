@@ -18,7 +18,8 @@ import (
 // （原项目那时还同时设了这里不加的 media.rdd-process.enabled=false 与 browser.opaqueResponseBlocking.javascriptValidator=false）。
 // 金样 testdata/launch_before_t3.json 是加这 6 项之前（main 37975fb）的代码生成的：Worker、验证与可见登录几种启动
 // （不带代理、http、https、socks4、socks5 代理，带账户磁盘缓存）实际写进临时 profile 的 user.js、启动参数与指纹环境变量
-// CAMOU_CONFIG_*。测试从现在的 user.js 里逐条去掉这 6 行（每行必须恰好出现一次、值逐字相同），剩下的必须与金样逐字节相同，
+// CAMOU_CONFIG_*。测试从现在的 user.js 里逐条去掉这 6 行（每行必须恰好出现一次、值逐字相同），带代理的启动再去掉 HTTP/2 保活的
+// 2 行（用户 01-02 特批，见 keepalivePreferences），剩下的必须与金样逐字节相同（不带代理时因此没有保活的两项），
 // 启动参数与指纹环境变量也必须逐字节相同；不许出现的首选项一项都不能有。金样不要重新生成：以后要改启动首选项，连同这份测试一起改
 
 // t3Preferences 为 T3 批准的首选项在 user.js 里的字面值
@@ -29,6 +30,12 @@ var t3Preferences = []struct{ key, literal string }{
 	{"javascript.options.mem.nursery.max_kb", "4096"},
 	{"gfx.webrender.max-shared-surface-size", "512"},
 	{"media.sanity-test.disabled", "true"},
+}
+
+// keepalivePreferences 为经代理时 HTTP/2 保活的两项（用户 01-02 特批）在 user.js 里的字面值：只有带代理的启动才写，不带代理时一项都没有
+var keepalivePreferences = []struct{ key, literal string }{
+	{"network.http.http2.ping-threshold", "40"},
+	{"network.http.http2.ping-timeout", "26"},
 }
 
 // t3ForbiddenFragments 为不许写进 user.js 的首选项（按名字片段查，任何值都不行）：
@@ -222,8 +229,8 @@ func runLaunchCaptures(t *testing.T) []launchCapture {
 	return captures
 }
 
-// TestLaunchPreferencesT3 各种启动的 user.js 恰好多出 T3 批准的 6 行（值逐字相同），其余首选项、启动参数与指纹环境变量
-// 与加这 6 项之前逐字节相同，账户磁盘缓存仍是 256 MB，不许出现的首选项（含 JS 校验一项）一项都没有
+// TestLaunchPreferencesT3 各种启动的 user.js 恰好多出 T3 批准的 6 行，带代理的启动另外恰好多出 HTTP/2 保活的 2 行（值逐字相同），
+// 其余首选项、启动参数与指纹环境变量与加这些之前逐字节相同，账户磁盘缓存仍是 256 MB，不许出现的首选项（含 JS 校验一项）一项都没有
 func TestLaunchPreferencesT3(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join("testdata", launchCaptureFile))
 	if err != nil {
@@ -256,7 +263,11 @@ func TestLaunchPreferencesT3(t *testing.T) {
 			}
 		}
 		rest := capture.UserJS
-		for _, preference := range t3Preferences {
+		approved := slices.Clone(t3Preferences)
+		if strings.Contains(capture.Name, "proxy") {
+			approved = append(approved, keepalivePreferences...)
+		}
+		for _, preference := range approved {
 			want := "user_pref(" + strconv.Quote(preference.key) + ", " + preference.literal + ");"
 			count := 0
 			for _, line := range rest {
@@ -273,7 +284,7 @@ func TestLaunchPreferencesT3(t *testing.T) {
 			rest = slices.DeleteFunc(slices.Clone(rest), func(line string) bool { return line == want })
 		}
 		if !slices.Equal(rest, golden.UserJS) {
-			t.Errorf("%s: 去掉 T3 的 6 行后 user.js 与之前不同\n现在 %q\n之前 %q", capture.Name, rest, golden.UserJS)
+			t.Errorf("%s: 去掉批准的 %d 行后 user.js 与之前不同\n现在 %q\n之前 %q", capture.Name, len(approved), rest, golden.UserJS)
 		}
 		if strings.HasPrefix(capture.Name, "worker") && !slices.Contains(capture.UserJS, `user_pref("browser.cache.disk.capacity", 262144);`) {
 			t.Errorf("%s: 账户磁盘缓存应仍是 256 MB（262144 KB）: %q", capture.Name, capture.UserJS)
@@ -319,5 +330,43 @@ func TestFirefoxPreferencesT3Values(t *testing.T) {
 		} else if prefs["network.proxy.type"] != 1 || prefs["network.proxy.no_proxies_on"] != "localhost" {
 			t.Errorf("%q: 代理首选项变了: %v", proxy, prefs)
 		}
+	}
+}
+
+// TestFirefoxPreferencesHTTP2Keepalive 经代理时写 HTTP/2 保活的两项，不带代理时不写。取值的三条约束：间隔短于代理约 50 秒的空闲断开；
+// 谷歌前端嫌 PING 太密时在第 23 个断开连接（实测 28 秒以内才会），保守地按不论间隔都会，这一刻也要晚于 15 分钟（服务器上的
+// REQUEST_TIMEOUT）；间隔与等回应之和保持
+// Firefox 默认的 66 秒（58+8），更短会误断上行慢的大请求，更长则隧道已死时要多等
+func TestFirefoxPreferencesHTTP2Keepalive(t *testing.T) {
+	for _, proxy := range []string{"", "http://proxy.example.com:8080", "https://proxy.example.com:8443", "socks4://proxy.example.com:1080", "socks5://proxy.example.com:1080"} {
+		prefs, err := firefoxPreferences(proxy, "")
+		if err != nil {
+			t.Fatalf("%q: %v", proxy, err)
+		}
+		for key := range prefs {
+			if strings.HasPrefix(key, "network.http.") && key != "network.http.http2.ping-threshold" && key != "network.http.http2.ping-timeout" {
+				t.Errorf("%q: 只批准了保活的两项，不许有 %s", proxy, key)
+			}
+		}
+		threshold, hasThreshold := prefs["network.http.http2.ping-threshold"]
+		timeout, hasTimeout := prefs["network.http.http2.ping-timeout"]
+		if proxy == "" {
+			if hasThreshold || hasTimeout {
+				t.Errorf("不带代理时不应设置 HTTP/2 保活: %v %v", threshold, timeout)
+			}
+			continue
+		}
+		if threshold != 40 || timeout != 26 {
+			t.Errorf("%q: HTTP/2 保活 = %#v、%#v，应为 40、26", proxy, threshold, timeout)
+		}
+	}
+	if http2PingThresholdSeconds > 45 {
+		t.Errorf("间隔 %d 秒离代理约 50 秒的空闲断开太近", http2PingThresholdSeconds)
+	}
+	if last := 23 * http2PingThresholdSeconds; last <= 15*60 {
+		t.Errorf("第 23 个 PING 在 %d 秒，最坏情况下谷歌前端会在 15 分钟之内断开还在等的请求", last)
+	}
+	if total := http2PingThresholdSeconds + http2PingTimeoutSeconds; total != 58+8 {
+		t.Errorf("间隔与等回应之和 = %d 秒，应保持 Firefox 默认的 66 秒", total)
 	}
 }

@@ -518,7 +518,7 @@ Google Workspace 账号所属组织（或 Google）关闭了 AI Studio 时，载
 - 基本 4 项：`remote.active-protocols=1`、`devtools.chrome.enabled=true`、`devtools.debugger.remote-enabled=true`、`browser.shell.checkDefaultBrowser=false`。
 - 无头时 `layout.frame_rate=1`。
 - Worker 用上账户磁盘缓存时：`browser.cache.disk.parent_directory`、`browser.cache.disk.smart_size.enabled=false`、`browser.cache.disk.capacity=262144`（256 MB，见[账户浏览器缓存](#账户浏览器缓存)）。
-- 有代理时：`network.proxy.*`（见[代理写法与规范化](#代理写法与规范化)与[本机代理中转](#本机代理中转)）。
+- 有代理时：`network.proxy.*`（见[代理写法与规范化](#代理写法与规范化)与[本机代理中转](#本机代理中转)），以及 HTTP/2 保活的两项 `network.http.http2.ping-threshold=40`、`network.http.http2.ping-timeout=26`（用户 01-02 特批，见本节末尾“经代理时的 HTTP/2 保活”）。
 - 少开辅助进程、少占内存的 6 项（T3，用户 12-10 特批，是 camoufoxnative 只做页面适配这条规定的例外；用户 12-10 回复“按推荐”选 B：只批这 6 项，原项目同时设的 JS 校验一项不加，见下面“为什么不加 JS 校验一项”）。原项目 v0.2.15～v0.3.6 用的正是分叉现在的 Camoufox 152.0.4-beta.29，这 6 项每项都在那时的启动首选项里（自下表的版本起），到 v0.3.19 仍保留。原项目在 152 上还同时设了 `media.rdd-process.enabled=false` 与 `browser.opaqueResponseBlocking.javascriptValidator=false`，这里都不加；RDD 开着、媒体 utility 关掉的组合，原项目到 v0.3.19（Camoufox 159）才这样跑，分叉在 152 上的音视频解码见下面的沙箱实测：
 
 | 首选项 | 值 | 作用 | 原项目从哪版起 |
@@ -535,14 +535,44 @@ Google Workspace 账号所属组织（或 Google）关闭了 AI Studio 时，载
 - 页面看得到的变化：据我们所知，这 6 项一项都没有。网络与内置扩展并入主进程、nursery 与共享渲染目标的上限只改进程归属与内存，页面能用的 API、发出的请求与渲染结果不变（nursery 只让小 GC 更频繁，最多从耗时上间接感到）；`media.utility-process.enabled` 在 152 上不起作用；图形自检只在浏览器启动时跑，Linux 版没有。沙箱核对过 ClientHello、代理连不上时的错误页、音视频解码结果与 ORB 的表现改前改后相同（见下面的沙箱实测），没有核对 HTTP/2 与 H.264、AAC。
 - 为什么不加 JS 校验一项（`browser.opaqueResponseBlocking.javascriptValidator=false`，原项目 v0.3.4 起设了，用户 12-10 选 B 明确去掉）：页面看得到。Firefox 的不透明响应拦截（ORB）把需要嗅探的跨源 no-cors 响应送去 JS 校验，不是 JS 的就挡下；关掉校验后这类响应一律放行。例如 `<script src>` 指向别的源、`Content-Type: text/plain` 的 JSON 或文字：原版 Firefox 触发 `error`，关掉后触发 `load`，再因解析失败触发 `window.onerror`（“Script error.”），页面能据此认出不是原版 Firefox。沙箱用真 Camoufox 152.0.4-beta.29 核对过（JSON、文字、JS 三种 text/plain 响应：只设这 6 项时与改前相同，都是 error、error、load；再设 JS 校验一项变成 load、load、load）。代价是每个浏览器仍常驻一个 utility 进程（见上面“为什么”）。
 - 不加的（以后搬启动首选项同样不带）：`browser.opaqueResponseBlocking.javascriptValidator=false`（页面看得到，见上一条；ORB 的其他首选项也不动）；`media.rdd-process.enabled=false`（会坏视频解码，原项目 v0.3.19 已撤回）；`remote.prefs.recommended=false`（原项目 v0.3.18 加的，疑与其升级后成批登录失效有关）；`browser.cache.memory.enable=false`（原项目 v0.3.18 才加，没在 152 上跑过）；字节码缓存压缩 `jsbc_compression_level`（省磁盘、多花 CPU）；`media.gmp-manager.updateEnabled=false`（原项目 v0.3.17 才加，那时已是 158，没在 152 上跑过）。
-- 测试（`launcher_prefs_test.go`）：假 Camoufox 记下 5 种启动（Worker 不带代理、带 http 代理、带 socks4 代理，验证带 https 代理，可见登录带 socks5 代理）实际写进 profile 的 `user.js`、启动参数与 `CAMOU_CONFIG_*`，与加这 6 项之前（main `37975fb`）生成的金样 `testdata/launch_before_t3.json` 比较：每项恰好一行、值逐字相同，去掉这 6 行后 `user.js` 逐字节相同，启动参数与指纹环境变量逐字节相同，不加的几项一项都没有（JS 校验一项按 `browser.opaqueResponseBlocking` 查，ORB 的首选项一项都不许有），账户磁盘缓存仍是 262144 KB。金样不要重新生成，以后改启动首选项时连同这份测试一起改。
+- 测试（`launcher_prefs_test.go`）：假 Camoufox 记下 5 种启动（Worker 不带代理、带 http 代理、带 socks4 代理，验证带 https 代理，可见登录带 socks5 代理）实际写进 profile 的 `user.js`、启动参数与 `CAMOU_CONFIG_*`，与加这 6 项之前（main `37975fb`）生成的金样 `testdata/launch_before_t3.json` 比较：每项恰好一行、值逐字相同，去掉这 6 行（带代理的启动再去掉 HTTP/2 保活的 2 行）后 `user.js` 逐字节相同，启动参数与指纹环境变量逐字节相同，不加的几项一项都没有（JS 校验一项按 `browser.opaqueResponseBlocking` 查，ORB 的首选项一项都不许有），账户磁盘缓存仍是 262144 KB。金样不要重新生成，以后改启动首选项时连同这份测试一起改。
 - 沙箱实测（4 核容器，同一个 Camoufox 152.0.4-beta.29 无头，前后各跑两次，只作参考）：
   - 进程（经 `launchBrowser` 启动，分别打开只有同源内容、带跨源 no-cors 脚本与 fetch、再加音频的三种本机页面，三种结果相同）：改前主进程之外有 forkserver、Socket Process、WebExtensions、RDD Process、Web Content、Utility Process 6 个（B1：forkserver、socket、rdd、utility 各 1，tab 2）；改后是 forkserver、Web Content、RDD Process、Utility Process 4 个（B1：forkserver、rdd、utility 各 1，tab 1）。utility 改前改后都是启动后 2～4 秒出现的通用 utility，只打开 `about:blank` 也有；只有再设 JS 校验一项时，`about:blank` 上才没有它（放音频时才启动）。
   - 内存：全部进程的 PSS 合计 367～398 MB → 349～359 MB，其中主进程 236～253 MB → 261～271 MB（网络与扩展并进主进程，多约 25 MB）。沙箱里只有一个浏览器、开的不是 AI Studio，服务器上的效果以 B1、B2 为准（命令见 docs/handoff.md 第 7 节）。
-  - 网络：经本机假代理（http CONNECT 与 socks5）连 `https://example.com/` 时，ClientHello 的版本、密码套件、扩展的顺序与内容（随机数、会话 ID、密钥份额、ECH GREASE、padding 只比长度）改前改后相同；socks5、http 代理连不上时都是 `NS_ERROR_PROXY_CONNECTION_REFUSED`、错误页 `about:neterror?e=proxyConnectFailure`，约 0.1 秒，改前改后相同。HTTP/2 的帧没有核对（要让浏览器信任一张假证书），上线前后各抓一次包对照（见 docs/handoff.md 第 7 节）。
+  - 网络：经本机假代理（http CONNECT 与 socks5）连 `https://example.com/` 时，ClientHello 的版本、密码套件、扩展的顺序与内容（随机数、会话 ID、密钥份额、ECH GREASE、padding 只比长度）改前改后相同；socks5、http 代理连不上时都是 `NS_ERROR_PROXY_CONNECTION_REFUSED`、错误页 `about:neterror?e=proxyConnectFailure`，约 0.1 秒，改前改后相同。T3 改前改后没有比较 HTTP/2 的帧，上线前后各抓一次包对照（见 docs/handoff.md 第 7 节；经代理的连接静默时 PING 由每 58 秒变成每 40 秒是后来的保活改动，预期如此）。
   - ORB：本机两个源，`<script src>` 跨源载入 text/plain 的 JSON、文字、JS，改前改后都是 error、error、load（各两次），与原版 Firefox 相同。
   - 音视频：本机页面用 `<audio>`、`<video>` 与 WebAudio `decodeAudioData` 解码、播放 WAV、Opus、Vorbis、MP3、FLAC 音频与 VP8、VP9、AV1、VP9+Opus 视频，改前改后结果相同（时长、播放进度、解码出的采样数与峰值、画面像素与帧数；改后按这 6 项跑过一次，按多设 JS 校验一项的 7 项前后各跑过三次）；解码位置也相同（媒体解码日志）：音频在 utility 进程（RDD 不接音频），视频在 RDD 进程。沙箱没有系统的 FFmpeg 库，H.264、AAC 改前改后都解不了，没有核对；上线后在可见登录浏览器里留意音视频。
 - 观察：nursery 上限可能让 CPU 略升。B2 改后明显高于改前时，单独去掉 `javascript.options.mem.nursery.max_kb` 这一项。
+
+**经代理时的 HTTP/2 保活**（用户 01-02 特批，是不动 TLS/HTTP2 这条规定的例外，只批这两项）：
+
+| 首选项 | 值 | Firefox 默认 | 作用 |
+|---|---|---|---|
+| `network.http.http2.ping-threshold` | `40` | `58` | 一条 HTTP/2 连接这么多秒没有读到字节就发一个 PING 帧（空闲连接同样） |
+| `network.http.http2.ping-timeout` | `26` | `8` | PING 发出后这么多秒读不到任何字节就以 `NS_ERROR_NET_TIMEOUT` 断开整条连接 |
+
+- 为什么：现网一个额度日里 gemini-4-carbon 的 14399 次发送有 2463 次（17.1%）在响应头之前以 `NetworkError when attempting to fetch resource` 失败；运行日志里能对上发送时刻的 90 次有 62 次在发送后 50～57 秒，没有一次在 30～50 秒。程序与本机代理中转都没有这样的超时（隧道阶段不设空闲超时），Firefox 自己最早在 58+8 秒才断，与代理把两个方向都没有字节约 50 秒的隧道断开相符（推断，没有在代理商一侧核实）。carbon 常常几十秒才有第一个字节，其他模型很少等这么久，所以几乎只有它撞上。在代理断开之前发一个 PING，对端按协议回 ACK，隧道两个方向就都有字节。
+- 间隔为什么是 40 秒：一头是代理的约 50 秒，另一头是谷歌前端嫌 PING 太密。沙箱经 CONNECT 代理连谷歌前端实测（01-02，TLS 端到端，原始 HTTP/2 帧；`alkalimakersuite-pa.googleapis.com`、`www.googleapis.com`、`generativelanguage.googleapis.com`）：一直没有新请求时，每 2、10、15、20、25、26、27 秒一个都断在第 23 个，28 秒一个断在第 23 或 24 个（644～672 秒）：回 GOAWAY `ENHANCE_YOUR_CALM`（`too_many_pings`）并立即断开整条连接，进行中的请求一起失败；中间停 3 分钟不恢复，客户端发出 PING 以外的帧（新请求、请求体、WINDOW_UPDATE）才清零，服务端的输出看来不清零（每 2 秒一个 PING、每 30 秒一个 GET 时 5 分钟 150 个都没有断）。每 30 秒一个到 33 个（1010 秒）、每 40 秒一个到 24～25 个（1000 秒以上）都照常 ACK、没有断，像是约 11 分钟内的计数，确切规则没有查清。30 秒离会断的 28 秒太近，取 40 秒；即使不论间隔都只许 22 个，第 23 个也在 920 秒，晚于服务器上的 `REQUEST_TIMEOUT=15m`。页面实际连的是 `alkalimakersuite-pa.clients6.google.com`，沙箱连不上，按同一种前端推断。谷歌官方的 Java Bigtable 客户端用 30 秒。
+- 等回应为什么跟着改成 26 秒：两项之和保持默认的 66 秒，即最后一次读到字节之后最多等多久不变，默认值下活得下来的连接现在也活得下来。只改间隔会误断上行慢的大请求：PING 排在还没传完的请求体后面，8 秒内等不到 ACK。隧道已经死掉（代理静默丢包）时发现得也和原来一样慢，约 66 秒。本机网络变化（网卡地址增减）时 Firefox 对已有连接只补发一个 PING，随后把它们移出计时列表（`network.http.move_to_pending_list_after_network_change` 默认开），之后不再发 PING，也不再按等回应超时断开，改前改后相同。
+- 只在有代理时设置：直连没有这个问题，不带代理的启动与改前逐字节相同。纯 Go 的 WAA runtime（`WAA_BACKEND=go`）不经浏览器，不受影响。
+- 对端看得到的变化：连接静默时 PING 由每 58 秒一个变成每 40 秒一个；静默不到 40 秒的连接没有变化。空闲的隧道原先约 50 秒被代理断开，现在留到 Firefox 自己关闭空闲连接（约 170 秒），代理与本机中转上同时存在的隧道会多一些，离中转的上限还远。页面脚本看不到。TLS、SETTINGS、窗口、请求头与它们的顺序不变。
+- 真 Camoufox 152.0.4-beta.29 实测（沙箱，经 `launchBrowser` 启动，本机 HTTP/2 服务端按最坏情况模拟：没有新请求时不论间隔，第 23 个 PING 就断开；假代理在两个方向都没有字节 50 秒时断开）：
+
+  | 场景 | 改前（58+8） | 只改间隔（30+8） | 现在（40+26） |
+  |---|---|---|---|
+  | 代理空闲 50 秒断开，75 秒后才有响应头 | 50 秒 `NetworkError` | 成功 | 成功 |
+  | 同上，200 秒后才有响应头 | 50 秒 `NetworkError` | 成功 | 成功 |
+  | 同上，交出第一段后静默 90 秒 | 51 秒读流报错 | 成功 | 成功 |
+  | 同上，限速上传 600 KB 后再等 80 秒 | 109 秒 `NetworkError` | 没有测 | 成功 |
+  | 限速上传 1 MB（约 62 秒传完），代理不断开 | 成功 | 39 秒 `NetworkError` | 成功 |
+  | 限速上传 1.5 MB，代理不断开 | 66 秒 `NetworkError` | 39 秒 `NetworkError` | 67 秒 `NetworkError` |
+  | 隧道静默 20 秒后丢包不断开 | 66 秒 `NetworkError` | 38 秒 `NetworkError` | 67 秒 `NetworkError` |
+  | 空闲连接 200 秒内的 PING | 第 59、118 秒 | 第 31、61、91、121、152 秒 | 第 42、82、122、162 秒 |
+  | 代理空闲 50 秒断开，880 秒后才有响应头，期间没有新请求 | 没有测（按上面几行会在 50 秒断） | 没有测；30+36 在第 23 个 PING（691 秒）被模拟的最坏规则断开 | 成功 |
+
+  连接开头的 SETTINGS、WINDOW_UPDATE、各请求的 HEADERS（字段、顺序、优先级、编码后长度）改前改后逐帧相同，只多了 PING。
+- 测试（`launcher_prefs_test.go`）：带代理的启动恰好多这两行、不带代理时没有；`TestFirefoxPreferencesHTTP2Keepalive` 核对取值的三条约束（间隔不超过 45 秒、第 23 个 PING 晚于 15 分钟、两项之和为 66 秒）。升级 Camoufox 时重新核对这两项的名字、默认值与含义（Firefox 源码 `netwerk/protocol/http/` 下 `Http2Session.cpp` 的 `ReadTimeoutTick` 与 `ConnectionEntry.cpp` 的 `TimeoutTick`、`VerifyTraffic`）。
+- 管不到的：代理的空闲断开短于约 42 秒、代理按隧道总时长断开、隧道已经静默丢包、等待期间本机网络变化（见上，这条连接之后不再保活；之后的新请求用新连接，不受影响）。不要为此把 `network.http.move_to_pending_list_after_network_change` 设成 `false`：按源码，网络变化之后间隔会一直停在 5 秒，约 2 分钟就会被谷歌前端断开。
 
 ### Camoufox 退出时的诊断
 

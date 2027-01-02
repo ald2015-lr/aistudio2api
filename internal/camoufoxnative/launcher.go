@@ -263,6 +263,23 @@ func normalizeBiDiEndpoint(endpoint string) string {
 // headlessFrameRate 为无头 Worker 的页面刷新帧率
 const headlessFrameRate = 1
 
+// 经代理时浏览器 HTTP/2 连接的保活（用户 01-02 特批，是不动 TLS/HTTP2 这条规定的例外，只批这两项，只在有代理时设置）。
+//
+// http2PingThresholdSeconds 为连接多久没有读到字节就发一个 PING 帧（network.http.http2.ping-threshold，Firefox 默认 58 秒）。思考久的模型在
+// 首个字节之前或中途常静默几十秒，有的代理把两个方向都没有字节约 50 秒的隧道断开，请求以 “NetworkError when attempting to fetch resource”
+// 失败、换号重来；在那之前发一个 PING（对端按协议回 ACK），隧道两个方向就都有字节。不能太短：谷歌前端嫌 PING 太密时以
+// ENHANCE_YOUR_CALM（too_many_pings）断开整条连接，实测没有新请求时每 2～28 秒一个都断在第 23 个，30、40 秒一个没有断。取 40 秒离两头
+// 都有余量：即使不论间隔都只许 22 个，第 23 个也在 920 秒，晚于服务器上一个请求最多连续静默的时间（REQUEST_TIMEOUT=15m）。
+//
+// http2PingTimeoutSeconds 为 PING 发出后多久读不到任何字节就断开连接（network.http.http2.ping-timeout，默认 8 秒）：两项之和保持默认的
+// 58+8=66 秒，即最后一次读到字节之后最多等多久不变。只改前一项会误断上行慢的大请求：PING 排在还没传完的请求体后面，8 秒内等不到 ACK
+// （真 Camoufox 实测慢速上传 1 MB 请求体：默认值 62 秒成功，只把间隔改成 30 秒时 39 秒断开，两项之和保持 66 秒时照旧 62 秒成功）。
+// 说明与实测见 docs/development.md“Camoufox 启动首选项”
+const (
+	http2PingThresholdSeconds = 40
+	http2PingTimeoutSeconds   = 26
+)
+
 func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 	prefs := map[string]any{
 		"remote.active-protocols":           1,
@@ -314,6 +331,8 @@ func firefoxPreferences(proxyValue, bypass string) (map[string]any, error) {
 	if err != nil || port <= 0 {
 		return nil, fmt.Errorf("Camoufox 代理缺少有效端口")
 	}
+	prefs["network.http.http2.ping-threshold"] = http2PingThresholdSeconds
+	prefs["network.http.http2.ping-timeout"] = http2PingTimeoutSeconds
 	prefs["network.proxy.type"] = 1
 	prefs["network.proxy.no_proxies_on"] = bypass
 	switch strings.ToLower(parsed.Scheme) {

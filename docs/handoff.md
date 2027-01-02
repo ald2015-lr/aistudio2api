@@ -16,9 +16,10 @@
 - **（12-11 的状态，这些提交之后已随 `85bbd87` 进 main）开发分支 `claude/affectionate-hawking-7bf2l3` = main（`6893ec9`）+ 多服务器 C2（`256f310` `CLUSTER_MODE` 配置键、`a89664b` 身份与协议类型、`6b83e86` 模式接线、`5342a2f` 主控启动、`2771dc7` 单机与主控之间的热切换与设置接口、`bebfae2` 节点惰性启动、`2728936` 认领，加一个文档提交（含本文档更新）；规格的提交 7 推迟到 C4）。** 新配置项 `CLUSTER_MODE` 已同步 README.md、README_en.md 与 `.env.example`，管理页没有它的控件、不改前端（用户 12-11 的 Q3）；集群模式关闭（没有设置这一项）时与 `6893ec9` 逐字节相同：`/api/status` 与 AdminStatus 不变，第 3.4 节的金样测试（另加 `TestProxyPoolFixedDormantNoEffect`）通过，`internal/app/testdata` 不变；不碰 waa、chromeauth、proxydial*、proxyrelay、camoufoxnative、setup、`internal/aistudio` 与 `web/`。第 3.2～3.4 节的全部门禁与金样通过后按 3.6 快进进 main，看 CI。要点见第 5 节第 7 项，留给 C3～C5 的事见第 4 节第 6 条。
 - **多服务器 C3（12-24 更新）**：C2 已随 `85bbd87` 进 main。C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签）的 10 个提交在开发分支 `claude/affectionate-hawking-7bf2l3` 上做完，期间六次把 main 合并进来（`2d3672a`、`715e230`、`8a30cba`、`458be89`、`001cff9`，最后一次到 main `fb22db7`，带进第 5 节第 9 项的四个提交），见第 1.3 节。最后那个合并提交跑过第 3 节的全部门禁之后，main 从 `fb22db7` 快进到它（第 3.6 节，不能 rebase）。要看有没有并进：`git fetch origin && git merge-base --is-ancestor 78ae9be origin/main && echo 已在 main`，没有输出就是还没有；那时 main 又前进了的话要再合并一次、重跑门禁。四个新配置键（`CLUSTER_BROWSERS_PER_CORE` 等）在服务器页改，已同步 README.md、README_en.md 与 `.env.example`；集群模式关闭时与 `fb22db7` 逐字节相同。**还没有在真机上装过节点**：真机验收见第 6 节。（12-28 补记：已随 `b69e539` 进 main，main 之后到 `c7a57c3`。）
 - **工具连续调用中途 429（12-28）**：四个提交（`d252361`、`afc36c6`、`6c6d578`、`484260f`）加本文档更新，从 main `c7a57c3` 起，见第 1.4 节与第 5 节第 10 项。要看有没有并进：`git fetch origin && git merge-base --is-ancestor 484260f origin/main && echo 已在 main`。
-- **工具续调 429 补齐（12-31）**：开发分支 `claude/friendly-carson-9jkop1` 上从 main `281e2d1` 起：`d170e79` Go 版本固定，`f22039c`、`558a7d6`、`c7db4e2`、`f9370b4`、`b9e9061` 补齐续调 429，本文档更新 `59e18f8`，之后对抗式复查（5 个方面、32 条全部确认）的修正 `d872280`、`9f44a38`、`641b7b9`、`26633b3`、`9598f34`、本文档的再次更新 `daf97c4` 与 `72f9e89`（文字协议开头的越界），第二轮独立复查（4 个方面、13 条，12 条确认）的修正 `15d6f09`、`69e1d21`、`a876c6e` 与本文档的第三次更新 `a4fd5f9`，第三轮独立复查（3 个方面、6 条，5 条确认）的修正 `d4b85b1` 与本文档的第四次更新 `6c7fcbc`，第四轮独立复查（3 个方面、4 条，3 条确认）的修正 `898faa5` 与本文档的第五次更新 `2976d95`，第五轮独立复查（5 条，全部确认，另找出越过之后照样用受限出口上热 Worker 的问题）的修正 `83f41d5`，第六轮独立复查（3 个方面、10 条，全部确认，合并为 6 个问题）的修正 `477d952` 与本文档的第六次更新 `0fc91ed`，第七轮独立复查（3 个方面、5 条，全部确认，合并为 4 个问题，其中 2 个是第六轮的修正带出来的）的修正 `2fdabb2` 与本文档的第七次更新 `a65c61d`，补充池 Worker 正在启动时的竞态 `cc01faf`，第八轮独立复查（3 个方面、9 条，全部确认，合并为 7 个问题，其中 3 个是第七轮的修正带出来的，1 个即 `cc01faf`）的修正 `dc338e2` 与本文档的第八次更新 `42ba6bf`，第九轮独立复查（3 个方面、10 条，确认 7 条，其中 3 条是第八轮的修正带出来的）的修正 `18bb60c` 与本文档的第九次更新，还没有并进 main，见第 1.5 节与第 5 节第 12 项。要看有没有并进：`git fetch origin && git merge-base --is-ancestor 18bb60c origin/main && echo 已在 main`。
-- **模型过载：非流式中途过载与诊断口径（01-01）**：同一开发分支上接着 `c0d0a33`：`5fe141c` 功能与诊断工具，之后三轮独立复查的修正 `ef6e870`、`9eb6f1b`、`8247f4a`，本文档的更新 `bd51489`，第四轮复查（只有两处文档）的修正与本文档的补记，还没有并进 main，见第 1.6 节与第 5 节第 13 项；用户没定的其余几项见第 6 节。要看有没有并进：`git fetch origin && git merge-base --is-ancestor 8247f4a origin/main && echo 已在 main`。
-- **模型过载：刹车试探提前判定与多个试探（01-02）**：同一开发分支上接着第 1.6 节：`78723f9` 功能、测试、回放脚本与文档，本文档更新 `ff6c908`，之后第一轮复查（4 个方面、37 条，确认或可能成立 34 条）的修正 `f56ed78`、核查补出的修正与测试 `f9046c7`、第二轮补测试与文档 `dd0efbf`，第二轮独立复查（4 个方面、12 条，全部确认，合并为 10 个问题）的修正 `0d25e50`，还没有并进 main，见第 1.7 节与第 5 节第 14 项。01-02 在 `0d25e50` 上本机跑过第 3.2 节的全部门禁（整仓 `-race`、前端 lint/test/build、三平台与 go1.25.0 构建），全部通过；从 main `281e2d1` 快进到开发分支之后 CI 会再跑一次。要看有没有并进：`git fetch origin && git merge-base --is-ancestor 78723f9 origin/main && echo 已在 main`。
+- **工具续调 429 补齐（12-31）**：开发分支 `claude/friendly-carson-9jkop1` 上从 main `281e2d1` 起：`d170e79` Go 版本固定，`f22039c`、`558a7d6`、`c7db4e2`、`f9370b4`、`b9e9061` 补齐续调 429，本文档更新 `59e18f8`，之后对抗式复查（5 个方面、32 条全部确认）的修正 `d872280`、`9f44a38`、`641b7b9`、`26633b3`、`9598f34`、本文档的再次更新 `daf97c4` 与 `72f9e89`（文字协议开头的越界），第二轮独立复查（4 个方面、13 条，12 条确认）的修正 `15d6f09`、`69e1d21`、`a876c6e` 与本文档的第三次更新 `a4fd5f9`，第三轮独立复查（3 个方面、6 条，5 条确认）的修正 `d4b85b1` 与本文档的第四次更新 `6c7fcbc`，第四轮独立复查（3 个方面、4 条，3 条确认）的修正 `898faa5` 与本文档的第五次更新 `2976d95`，第五轮独立复查（5 条，全部确认，另找出越过之后照样用受限出口上热 Worker 的问题）的修正 `83f41d5`，第六轮独立复查（3 个方面、10 条，全部确认，合并为 6 个问题）的修正 `477d952` 与本文档的第六次更新 `0fc91ed`，第七轮独立复查（3 个方面、5 条，全部确认，合并为 4 个问题，其中 2 个是第六轮的修正带出来的）的修正 `2fdabb2` 与本文档的第七次更新 `a65c61d`，补充池 Worker 正在启动时的竞态 `cc01faf`，第八轮独立复查（3 个方面、9 条，全部确认，合并为 7 个问题，其中 3 个是第七轮的修正带出来的，1 个即 `cc01faf`）的修正 `dc338e2` 与本文档的第八次更新 `42ba6bf`，第九轮独立复查（3 个方面、10 条，确认 7 条，其中 3 条是第八轮的修正带出来的）的修正 `18bb60c` 与本文档的第九次更新，用户 01-02 同意并进 main（见下面“HTTP/2 保活”一条），见第 1.5 节与第 5 节第 12 项。要看有没有并进：`git fetch origin && git merge-base --is-ancestor 18bb60c origin/main && echo 已在 main`。
+- **模型过载：非流式中途过载与诊断口径（01-01）**：同一开发分支上接着 `c0d0a33`：`5fe141c` 功能与诊断工具，之后三轮独立复查的修正 `ef6e870`、`9eb6f1b`、`8247f4a`，本文档的更新 `bd51489`，第四轮复查（只有两处文档）的修正与本文档的补记，用户 01-02 同意并进 main（见下面“HTTP/2 保活”一条），见第 1.6 节与第 5 节第 13 项；用户没定的其余几项见第 6 节。要看有没有并进：`git fetch origin && git merge-base --is-ancestor 8247f4a origin/main && echo 已在 main`。
+- **模型过载：刹车试探提前判定与多个试探（01-02）**：同一开发分支上接着第 1.6 节：`78723f9` 功能、测试、回放脚本与文档，本文档更新 `ff6c908`，之后第一轮复查（4 个方面、37 条，确认或可能成立 34 条）的修正 `f56ed78`、核查补出的修正与测试 `f9046c7`、第二轮补测试与文档 `dd0efbf`，第二轮独立复查（4 个方面、12 条，全部确认，合并为 10 个问题）的修正 `0d25e50`，用户 01-02 同意并进 main（见下面“HTTP/2 保活”一条），见第 1.7 节与第 5 节第 14 项。01-02 在 `0d25e50` 上本机跑过第 3.2 节的全部门禁（整仓 `-race`、前端 lint/test/build、三平台与 go1.25.0 构建），全部通过；从 main `281e2d1` 快进到开发分支之后 CI 会再跑一次。要看有没有并进：`git fetch origin && git merge-base --is-ancestor 78723f9 origin/main && echo 已在 main`。
+- **经代理时浏览器的 HTTP/2 保活（01-02）**：同一开发分支上接着第 1.7 节，用户在 carbon 变慢的诊断之后选的“1、b”，见第 1.8 节与第 5 节第 15 项，用户 01-02 同意后与前三项一起快进进 main（核对：`git fetch origin && git merge-base --is-ancestor ee7554d origin/main && echo 已并进`；CI 结果看那个提交的 check-runs）。另有“检查全部端口”误报的修复，见第 1.9 节。
 - CI（`.github/workflows/build.yml`）只在推送 main、打 `v*` 标签、PR 和手动触发时运行，**推送开发分支不会跑 CI**。
 - 用户 12-08 决定：服务器等这一轮工作全部做完后统一更新（更新命令与批 4 之后第一次更新的说明见第 7 节）。
 - 运维脚本 `tools/split-migrate.sh` 只在分支 `claude/split-migrate`（`17fdc70`），不进 main，见第 9 节。
@@ -160,6 +161,28 @@
 | `dd0efbf` | 测试补齐（闸门 `engaged` 预置的各条路径含先做到时解除、设置两次保存落在核对之间、更新的提前判定之后旧请求的过载、撤回在计入过载之前的真实链路顺序、`header_ms` 对三种上游已响应错误的排除）；回放脚本的跨尝试撤回、旧记录估计范围与 `SELFTEST` 场景自检（26 项，不受 `HOURS`、`MODELS` 影响）；README 两份、logging、development 的说法对齐代码 |
 | `0d25e50` | 较早的提前判定那次发送收到首个事件（确认）按真实的成功处理：与 `observeSuccess` 一样清掉键上的撤回记录（不论是不是自己的）、递增 `successes`，同一键更新的提前判定随后过载不再撤回；回放脚本的版本分界按整张表第一条带 `header_ms` 的记录（不随 `HOURS` 变），确认同样清掉任何撤回记录；补测试（确认让更新的撤回不处理、确认解除再次成立的暂停、撤回升级时记为试探失败、升级交回多票名额、普通的延长行照旧限频）；文档写明多张票的一轮里的三处不同、纠正“只有一个试探时所有日志与原先逐字相同”，代码注释按多票的规则改正 |
 
+### 1.8 经代理时浏览器的 HTTP/2 保活（01-02）
+
+用户 01-02 报告 gemini-4-carbon 慢、常失败。在服务器上跑了四条只读命令（不进仓库），结论：
+
+- 每天 UTC 06:40～08:00 全部失败是每日额度真的用完：一个额度日里 251 次 429 的 `retry in` 全部指到太平洋时间零点，225 个 Ultra 账号中位发 58 次就用完（单个请求输入中位 8.4 万 token；36 个账号撞上每天 150 次，其余多为 `generate_content_tokens_per_model_per_user`）。程序冷却到零点是对的，不改。
+- 本来就慢：上游输出约 75 token/秒，74% 的请求是高思考（客户端没写思考级别时服务端按 high 发）。
+- 17.1% 的发送（14399 次里 2463 次）在响应头之前被断开，能对上发送时刻的多在 50～57 秒，与代理断开静默约 50 秒的隧道相符。
+
+给了三项办法，用户回复“1、b；2、不用变；3、不用变”：只做浏览器的 HTTP/2 保活；carbon 的默认思考级别、`MODEL_FALLBACKS` 与加账号都不动。
+
+| 提交 | 内容 |
+|---|---|
+| 本文档同一提交 | `camoufoxnative` 有代理时写 `network.http.http2.ping-threshold=40`、`network.http.http2.ping-timeout=26`；测试、docs/development.md“经代理时的 HTTP/2 保活”与本文档。对用户说的是“每 30 秒左右”，实测后改为 40 秒：没有新请求时每 28 秒以内一个 PING，谷歌前端会在第 23 个断开整条连接，30 秒离它太近（30、40 秒实测都没有断）；等回应从 8 秒放宽到 26 秒，否则会误断上行慢的大请求 |
+
+### 1.9 “检查全部端口”的误报（01-02）
+
+用户贴图问 IP 池检查里 609 个失败的端口是不是代理坏了。2000 个端口、并发 10，5 分钟的总期限只够查 1391 个（日志 `耗时=5m0s`），之后的端口都用已到期的上下文去查，立刻记成“连接上游代理超时”，列表旁还有“换 IP”按钮，点了会停用好端口。用户说“修这个误报”。
+
+| 提交 | 内容 |
+|---|---|
+| `ee7554d` | 到时还没有结论的端口记为未检查（`unchecked`、`unchecked_from`），不算失败；每个端口另有 40 秒的期限，接受隧道后不回应的坏端口按失败记；页面加“从 … 接着查”，只在这次请求里改起始端口，不动输入框（端口输入框失焦就会保存）；日志、README 两份、protocol.md、logging.md 与 `tools/diag_start.sh` 同步 |
+
 ## 2. 各项任务状态
 
 | 任务 | 状态 |
@@ -186,9 +209,10 @@
 | 多服务器 C2（模式、节点身份与认领闸门） | 完成（7 个代码提交与文档，规格的提交 7 推迟到 C4），在 main（`85bbd87`）。用户 12-11 对规格的 6 个问题回“按推荐”，见第 5 节第 7 项；设计、锁序与已知限制见 docs/development.md“多服务器模式与认领闸门（C2）”，与计划不同的地方见 `docs/cluster-plan.md` 开头的进度说明 |
 | 多服务器 C3（SSH 通道、装机、状态与设置同步、查看节点、服务器页签） | 代码与文档做完（第 1.3 节），最后一次合并的是 main `fb22db7`，跑过全部门禁后随那个合并提交进 main（怎么看有没有进见第 0 节）；还没做的是真机验收（第 6 节）。设计、锁序与已知限制见 docs/development.md“多服务器 SSH 通道、装机与节点查看（C3）”，与计划不同的地方见 `docs/cluster-plan.md` 开头的进度说明 |
 | 工具连续调用中途 429 | 代码与文档做完（第 1.4 节）。并进 main 之前要跑过第 3 节的全部门禁（有没有并进见第 0 节）；上线前的设置、上线后看什么与退回的顺序见第 5 节第 10 项，改这部分代码之前先看第 4 节第 16 条 |
-| 工具续调 429 补齐（12-31） | 代码与文档做完（第 1.5 节），四轮独立复查（32 条、13 条、6 条与 4 条）确认的问题都已修正或写进已知缺口，在开发分支上，还没有并进 main；并进之前跑第 3 节的全部门禁，上线后看什么见第 5 节第 12 项 |
-| 模型过载：非流式中途过载与诊断口径（01-01） | 代码与文档做完（第 1.6 节），四轮独立复查（第四轮只有两处文档）确认的都已修正（第一轮 4 个代码问题加测试与文档缺口，第二轮 1 个代码问题加 6 处测试缺口与 3 处文档，第三轮 2 个代码问题加 1 处测试缺口与 1 处文档），在开发分支上，还没有并进 main；上线后看什么见第 5 节第 13 项；其余几项等用户决定（第 6 节） |
-| 模型过载：刹车试探提前判定与多个试探（01-02） | 代码与文档做完（第 1.7 节），在开发分支上，还没有并进 main；上线前可选的核对与上线后看什么见第 5 节第 14 项 |
+| 工具续调 429 补齐（12-31） | 代码与文档做完（第 1.5 节），四轮独立复查（32 条、13 条、6 条与 4 条）确认的问题都已修正或写进已知缺口，用户 01-02 同意并进 main（见第 0 节），上线后看什么见第 5 节第 12 项 |
+| 模型过载：非流式中途过载与诊断口径（01-01） | 代码与文档做完（第 1.6 节），四轮独立复查（第四轮只有两处文档）确认的都已修正（第一轮 4 个代码问题加测试与文档缺口，第二轮 1 个代码问题加 6 处测试缺口与 3 处文档，第三轮 2 个代码问题加 1 处测试缺口与 1 处文档），用户 01-02 同意并进 main（见第 0 节）；上线后看什么见第 5 节第 13 项；其余几项等用户决定（第 6 节） |
+| 模型过载：刹车试探提前判定与多个试探（01-02） | 代码与文档做完（第 1.7 节），用户 01-02 同意并进 main（见第 0 节）；上线前可选的核对与上线后看什么见第 5 节第 14 项 |
+| 经代理时浏览器的 HTTP/2 保活（01-02） | 代码与文档做完（第 1.8 节），用户 01-02 同意并进 main（见第 0 节）；上线后看什么见第 5 节第 15 项 |
 | 多服务器 C4、C5 | 没开始。计划见 `docs/cluster-plan.md` §8、§9；要做的事见第 4 节第 6 条 |
 | 多服务器 1b、2、3 | 没开始 |
 
@@ -402,6 +426,38 @@ gh api -X POST repos/ald2015-lr/aistudio2api/actions/workflows/build.yml/dispatc
     - 调整：5 秒与 3 个都是 `internal/app/overload_guard.go` `defaultOverloadParams` 里的常量（`probeAcceptGrace`、`probeConcurrency`），改了同步 README 两份、docs/logging.md、docs/development.md、`.env.example`、config.go 注释、管理页文案与 `tools/diag_overload.sh` 的 `RULE`。
     - 已知偏差（复查之后留下，文档里写明，见 docs/development.md 的“刹车”）：提前判定时记的成功样本从不收回（撤回时、那次发送没有收到首个事件就结束时都留在窗口里，多一个成功）；一轮有多张票时提前判定的解除让其余票作废，之后与原规则有三处不同：那次发送没有收到首个事件而请求就此结束时这一轮别的票的过载不再翻倍，那次发送随后过载而其余票仍在途时撤回立即按 +1 重新暂停（原规则只记下、等其余票；之后别的票成功解除但保留 +1 之后的级别，期间 `Retry-After` 为暂停的剩余而不是 5 秒），这一轮已有别的票过载而那次发送到兜底时刻还没有首个事件时原规则在兜底时刻翻倍、现在不翻倍；闸门的事件在放锁之后交给 notify，两个并发的操作的日志行先后可能与发生的先后相反（只影响日志顺序，状态不受影响）。
     - 退回：没有数据格式与配置的变化，`header_ms` 是 omitempty，旧版本读到会忽略。从最新的往回连着撤到 `78723f9`（`git revert --no-edit <本文档最近一次更新> dd0efbf f9046c7 f56ed78 ff6c908 78723f9`），撤完与 `9df1591` 逐字节相同。
+15. **经代理时浏览器的 HTTP/2 保活（第 1.8 节的提交）**：carbon 的发送有 17.1% 在响应头之前被断开，多数（对得上时刻的 90 次里 62 次）白等 50 多秒再换号，上游多半已经开始处理，可能还多扣一次额度（没有证实）。
+    - 做法、取值的理由与实测见 docs/development.md“经代理时的 HTTP/2 保活”。没有新配置项；只对更新之后启动的浏览器生效（重启服务即全部生效）。
+    - 预期：发送后 50～57 秒的那一批（对得上时刻的 90 次里 62 次）应基本消失；其余的时长分散，原因不全清楚，不一定都消失。代理的断开是推断，没有在代理商一侧核实：更新后比例没有明显下降就说明推断不对，按下面退回。
+    - 更新后 1～2 天在服务器的程序目录里跑（只读，只输出个数；以最近一次启动为界；打印的“程序最近一次启动”不是更新那次时，守护自动拉起也会改它，前后两段都是新版本，不能比）：
+
+      ```bash
+      python3 -I - <<'PY'
+      import sqlite3, json, os, time, collections
+      start = os.path.getmtime("run/aistudio2api.pid") * 1000
+      c = sqlite3.connect("file:runtime/requests.db?mode=ro", uri=True)
+      n = collections.defaultdict(collections.Counter)
+      for t, d, model, f, err, att in c.execute("SELECT time,duration_ms,model,first_event_ms,error,attempts FROM requests WHERE time>=? AND protocol IN "
+              "('openai-chat','openai-responses','anthropic','gemini','interactions')", (min(start, time.time() * 1000) - 86400000,)):
+          side = "启动之后" if t - d >= start else "启动前 24 小时"
+          name = lambda m: m if m == "gemini-4-carbon" else "其他模型"
+          for a in json.loads(att or "[]"):  # 改用其他模型的请求，每次尝试各记各的模型
+              if a.get("account") and a.get("error"):
+                  key = (side, name(a.get("model") or model))
+                  n[key]["发送"] += 1
+                  n[key]["响应头前断开"] += "NetworkError when attempting" in a["error"]
+          key = (side, name(model))
+          n[key]["发送"] += f > 0
+          n[key]["中途断开"] += f > 0 and "Error in input stream" in (err or "")
+      print("程序最近一次启动：" + time.strftime("%m-%d %H:%M", time.localtime(start / 1000)))
+      for key in sorted(n, reverse=True):
+          v = n[key]
+          print("%s | %s：发送 %d，响应头前断开 %d（%.1f%%），中途断开 %d" % (key + (v["发送"], v["响应头前断开"], 100.0 * v["响应头前断开"] / max(v["发送"], 1), v["中途断开"])))
+      PY
+      ```
+
+    - 要留意的坏迹象：其他模型的“响应头前断开”比更新前高，或 carbon 的没有降反而升。
+    - 退回：`git revert` 这一个提交即可，没有数据格式与配置的变化。
 
 12-09 告诉用户的顺序就是 2～7（第 8、11 项是第 7 项的后续，第 9、10、12 项是期间另做的；用户 12-10 定了批 5 排在多服务器 C2 之前）。C2 并进 main 之后接 C3。
 
@@ -489,6 +545,7 @@ Drive 授权的账户比例、移植计划附二第 3 条的输出与 Plus 账�
 
 - 不改 `internal/waa`、`internal/chromeauth`、`internal/proxydial*`、`internal/proxyrelay`，不动浏览器指纹、TLS/HTTP2、网络形态与 WAA 模拟；`internal/camoufoxnative` 只做用户批准过的页面诊断与适配类改动。
 - `internal/camoufoxnative` 的启动首选项例外（用户 12-10 特批 T3，见 docs/development.md“Camoufox 启动首选项”与 `docs/upstream-port.md` 3.7）：用户 12-10 选 B，只批了这 6 项，`network.process.enabled=false`、`extensions.webextensions.remote=false`、`media.utility-process.enabled=false`、`javascript.options.mem.nursery.max_kb=4096`、`gfx.webrender.max-shared-surface-size=512`、`media.sanity-test.disabled=true`，据我们所知页面都看不到。`browser.opaqueResponseBlocking.javascriptValidator=false` 明确不批：原项目在 152 上设了，但页面看得到（跨源 no-cors 载入的非 JS 内容由 `error` 变成 `load`，与原版 Firefox 不同），以后也不得加，ORB 的其他首选项也不动。`media.utility-process.enabled=false` 在 152 上实测不起作用，照原项目保留。详见 development.md 同一节。不得顺带加 `media.rdd-process.enabled=false`、`remote.prefs.recommended=false`、`browser.cache.memory.enable=false`、字节码缓存压缩或 `media.gmp-manager.updateEnabled`，磁盘缓存保持 256 MB；其他启动首选项仍要另行特批。
+- 同一处的第二个例外（用户 01-02 特批“1、b”）：只在有代理时写 HTTP/2 保活的两项，`network.http.http2.ping-threshold=40` 与 `network.http.http2.ping-timeout=26`（见 docs/development.md“经代理时的 HTTP/2 保活”）。两个值有实测的约束，不要单独改其中一个，也不要把间隔改到 40 秒以下（谷歌前端嫌 PING 太密时断开整条连接）。TLS、SETTINGS 与其余 HTTP/2 行为仍不动。
 - 尽量不改 `internal/aistudio/runtime_go.go`、`runtime_native.go`；`upload.go` 不改并发与请求形态；`service.go` 的 bindingPrompt 只做用户批准的 3.1。
 - 新配置项必须能热更新，并同步 README.md、README_en.md、.env.example 与管理页。
 - 对外错误文案用 `official_errors.go` 的英文写法，不引入 new-api 自动禁用渠道的关键词。
@@ -522,7 +579,7 @@ Drive 授权的账户比例、移植计划附二第 3 条的输出与 Plus 账�
   - 预期：更新后 socket 行没有了；utility、rdd、forkserver 行照旧（每个浏览器各 1 个；JS 校验开着时 utility 进程在浏览器启动后几秒就起，这一项没批，T3 不再省这个进程）；tab 行（扩展进程算在里面）不会比更新前多。RSS 会把共享页面重复计入，装了 smem 的话看 PSS 更准。
   - 更新后在可见登录浏览器里留意音视频是否正常（沙箱核对过 WAV、Opus、Vorbis、MP3、FLAC、VP8、VP9、AV1，没核对 H.264、AAC）。据我们所知 T3 的 6 项页面都看不到（见 docs/development.md“Camoufox 启动首选项”的“页面看得到的变化”）；检测方面有变化时，先按最后一条抓包对照 TLS 与 HTTP/2。
   - B2 比更新前明显高时，单独去掉 `javascript.options.mem.nursery.max_kb` 这一项（T3 里唯一用 CPU 换内存的一项）。
-  - 上线前后各抓一次包，核对 TLS 与 HTTP/2 的字节不变；沙箱里只核对过 ClientHello 与代理连不上时的错误页（见 docs/development.md“Camoufox 启动首选项”），没有核对 HTTP/2。
+  - 上线前后各抓一次包，核对 TLS 与 HTTP/2 的字节不变（经代理的连接静默时 PING 由每 58 秒变成每 40 秒除外，是预期的，见 docs/development.md“经代理时的 HTTP/2 保活”）；沙箱里只核对过 ClientHello 与代理连不上时的错误页（见 docs/development.md“Camoufox 启动首选项”），没有核对 HTTP/2。
 
 ## 8. 墙钟测试加固（`a9d8c75`～`278e5c1`）
 
