@@ -402,7 +402,7 @@ func TestProbeGateStaleTicket(t *testing.T) {
 		t.Fatal("上一段的旧票不应解除新的一段")
 	}
 	gate.mu.Lock()
-	changed := entry.level != level || !entry.until.Equal(until) || entry.ticket == 0 || !entry.braking
+	changed := entry.level != level || !entry.until.Equal(until) || len(entry.pending) == 0 || !entry.braking
 	gate.mu.Unlock()
 	if changed || gate.State(gateKeyNormal) != gateProbing {
 		t.Fatal("旧票不应改变新的一段")

@@ -11,6 +11,8 @@
 #   HOURS=72 bash tools/diag_overload.sh             回看的小时数（默认 24）
 #   MODELS=gemini-4-neon,gemini-4-argon bash tools/diag_overload.sh   只看这些模型
 #   RETRY=2 PAUSE=30s bash tools/diag_overload.sh    按指定设置回放（PAUSE 写时长，整数按秒）；RETRY=0 PAUSE=0 时回放结果与现网逐项相同
+#   PROBES=1 PROBE_EARLY=0 bash tools/diag_overload.sh  按旧的试探规则回放（一次只放 1 个试探、不提前判定），与新规则（默认 PROBES=3、
+#                                                    PROBE_EARLY=5，与 app/overload_guard.go 相同）对照；PROBES 为 1 到 5 的整数，PROBE_EARLY 为秒数（0 为不提前判定）
 #   COMMIT=35 bash tools/diag_overload.sh            假定流式请求开始后多少秒写出响应头（默认 50：带排队上限的请求扣住响应头直到首个事件或 50 秒；
 #                                                    回看扣住不到 50 秒的旧版本的账本时写排队上限加 5 秒）。账本 stream=0 的非流式请求不写出响应头、
 #                                                    不受它与 50 秒上限约束，加列之前没有流式标记的旧记录按流式算；0 表示全部按非流式算
@@ -64,10 +66,17 @@ POOL_LABELS = {"": "默认地址", "pro": "/pro", "ultra": "/ultra"}
 # 一分钟以前的最近 6 个 10 秒桶（成熟延迟 60s，不取包含 now−60s 的那一桶），不足 40 个时往前补到 40 个、不早于 30 分钟，遇到连续 5 分钟
 # 没有任何尝试开始即停（空档以前的样本不再参与）；成立要求样本 ≥40、过载 ≥5、比例 ≥0.9、
 # 最近 40 个样本的过载来自 ≥2 个账号与 ≥2 个请求、Wilson 下界（z=2.576）≥0.82（解除后 10 分钟内 0.75），以及按结束时刻最近 60 秒
-# 过载比例 ≥0.9；暂停 PAUSE·2^级别（最多 3 级）；试探认领后 30 秒没有结论放开，到期后 10 分钟没有请求解除（级别清掉，之后再成立从
-# 第 0 级、按 0.82 起算）；只收紧时闲置 10 分钟退出同样不保留 10 分钟内按 0.75 再次进入；流式扣住响应头最多 50 秒，余量 5 秒
+# 过载比例 ≥0.9；暂停 PAUSE·2^级别（最多 3 级）；到期后同时最多放 probes（3）个试探：一个过载时其余仍在途就先记下、不再放新的，有成功即解除，
+# 都过载、其余结束而没有成功或到兜底上限时才翻倍；试探的尝试上游接下后 early（5）秒内既没有过载也没有首个事件即提前判定成功（解除、记一个
+# 成功样本），这次尝试随后以过载结束时撤回（兜底时刻之前、期间没有别的成功时按解除时的级别 +1 暂停）；第一张票认领后 30 秒没有结论放开
+# （这一轮有过载时翻倍），到期后 10 分钟没有请求解除（级别清掉，之后再成立从第 0 级、按 0.82 起算）；只收紧时闲置 10 分钟退出同样不保留
+# 10 分钟内按 0.75 再次进入；流式扣住响应头最多 50 秒，余量 5 秒
 RULE = dict(maturity=60.0, window=60.0, max_age=1800.0, gap=300.0, min_samples=40, min_overloads=5, ratio=0.9, z=2.576, l_trip=0.82,
-            l_retrip=0.75, level_hold=600.0, max_level=3, hard_cap=30.0, idle_release=600.0, cap=50.0, margin=5.0)
+            l_retrip=0.75, level_hold=600.0, max_level=3, hard_cap=30.0, idle_release=600.0, cap=50.0, margin=5.0, probes=3, early=5.0)
+# 账本里最早一条尝试记录带 header_ms 的请求的完成时刻（Unix 毫秒，升级后的版本才记：上游接下之后才失败的尝试带它；没有时为 None）：
+# 不早于它完成的请求按新版本的记录处理（没带 header_ms 的失败尝试是响应头就是错误、没有接下），更早的按“超过 early 秒才结束的失败尝试
+# 是接下之后才失败的（接下耗时按 0）”估计，见 accept_offset
+HEADER_SINCE = [None]
 
 
 def fail(message):
@@ -156,7 +165,11 @@ def settings():
     elif (ENV.get("ENV_PAUSE") or "").strip():
         pause, note = env_pause(ENV.get("ENV_PAUSE"))
         pause_source = " .env" + note
-    params = dict(retry=retry, pause=pause, commit=parse_seconds("COMMIT", ENV.get("COMMIT"), 50.0))
+    probes_text = (ENV.get("PROBES") or "").strip()
+    if probes_text and not re.fullmatch(r"[1-5]", probes_text):
+        fail("PROBES 必须是 1 到 5 的整数：%r" % probes_text)
+    params = dict(retry=retry, pause=pause, commit=parse_seconds("COMMIT", ENV.get("COMMIT"), 50.0),
+                  probes=int(probes_text) if probes_text else RULE["probes"], early=parse_seconds("PROBE_EARLY", ENV.get("PROBE_EARLY"), RULE["early"]))
     return params, "OVERLOAD_RETRY 取%s，OVERLOAD_PAUSE 取%s" % (retry_source, pause_source)
 
 
@@ -186,7 +199,7 @@ def attempts_of(raw):
 
 class Request:
     """账本里的一个请求：按 queue_ms 把每次失败的尝试排开，估算每次尝试的结束时刻"""
-    __slots__ = ("arrival", "steps", "success_at", "success_start", "outcome", "latency", "hour", "stream", "broken")
+    __slots__ = ("arrival", "steps", "success_at", "success_start", "outcome", "latency", "hour", "stream", "broken", "headers")
 
     def __init__(self, row):
         finished_ms, status, state, error, raw, duration, first_event, queue, stream = row
@@ -198,6 +211,8 @@ class Request:
         self.arrival = finished_ms / 1000.0 - duration
         self.hour = time.strftime("%m-%d %H:00", time.gmtime(self.arrival))
         self.latency = duration
+        # 这个请求的尝试记录是否由记 header_ms 的版本写的（见 HEADER_SINCE）
+        self.headers = HEADER_SINCE[0] is not None and finished_ms >= HEADER_SINCE[0]
         items = attempts_of(raw)
         responded = state in SUCCESS_STATES or first_event > 0
         # 首事件后失败（多为输出中途的上游过载）：过载判定在 app 层交出首个事件时已记成功（app/runtime.go 的 upstreamResponded），之后的错误
@@ -227,15 +242,21 @@ class Request:
             if a.get("extra"):
                 return "borrowed"
             return "overload" if OVERLOAD in (a.get("error") or "") else "neutral"
+        def header(a):
+            # 上游接下这次尝试的秒数（账本 header_ms，升级后的版本才记；没有时为 None）
+            value = a.get("header_ms")
+            if isinstance(value, (int, float)) and value > 0:
+                return value / 1000.0
+            return None
         steps = []
         cursor = self.arrival
         for index, a in enumerate(failed):
             cursor += share + durations[index]
-            steps.append((cursor, kind(a), durations[index], a.get("account") or ""))
+            steps.append((cursor, kind(a), durations[index], a.get("account") or "", header(a)))
             cursor += backoffs[index]
         if last is not None:
             d = max(int(last.get("duration_ms") or 0), 0) / 1000.0
-            steps.append((max(self.arrival + queue + d, cursor), kind(last), d, last.get("account") or ""))
+            steps.append((max(self.arrival + queue + d, cursor), kind(last), d, last.get("account") or "", header(last)))
         self.success_at = self.arrival + first_event if responded and first_event > 0 else (self.arrival + duration if responded else None)
         # 成功那次尝试的开始时刻：取得最后一个账号的时刻（queue_ms 的定义）
         self.success_start = self.arrival + queue if responded else None
@@ -256,7 +277,11 @@ class Gate:
         self.until = self.started = self.claimed_at = 0.0
         self.level = self.saved_level = 0
         self.released_at = -1e18
-        self.probe = None
+        # pending 为在途的试探（请求序号）；failed 为这一轮已过载、其余试探仍在途时暂不翻倍的试探数；marker 为最近一次提前判定成功
+        # （请求序号、解除时的级别、这一轮的兜底时刻），任何真实的成功清掉它（与 overloadKey.accepted 相同）
+        self.pending = set()
+        self.failed = 0
+        self.marker = None
         self.epoch = 0
         # 只收紧（PAUSE=0）时的过载中：hot_released_at 为最近一次退出（10 分钟内再次进入按 0.75），last_seen 为最近一次观测（闲置 10 分钟即退出）
         self.hot = False
@@ -266,6 +291,11 @@ class Gate:
         self.paused_total = 0.0
         self.releases = collections.Counter()
         self.unknown = 0
+        # 试探的统计：暂停中与试探中被拒的请求序号、一轮从第一张票认领到出结论的时长、暂缓的试探过载、提前判定的撤回（按处理）
+        self.rejected_paused, self.rejected_probing = [], []
+        self.rounds = []
+        self.deferred = 0
+        self.misjudged = collections.Counter()
 
     def _prune(self, now):
         while self.window and self.window[0][0] < now - RULE["window"]:
@@ -360,15 +390,40 @@ class Gate:
         if self.state == "normal":
             return
         self.paused_total += now - self.started
-        self.state, self.saved_level, self.released_at, self.probe = "normal", self.level, now, None
+        self._round_end(now)
+        self.state, self.saved_level, self.released_at = "normal", self.level, now
+        self.pending, self.failed = set(), 0
         if not keep:
             self.saved_level, self.released_at = 0, -1e18
         self.epoch += 1
         self.releases[why] += 1
 
+    def _round_end(self, now):
+        # 这一轮试探出结论（解除或重新暂停）：记从第一张票认领到现在的时长
+        if self.state == "probing":
+            self.rounds.append(now - self.claimed_at)
+
+    def repause(self, now, level):
+        # 这一轮按失败翻倍（或撤回提前判定时升级）：级别改为 level（不超过 3），从现在起重新暂停，在途的试探作废（与 probe_gate.go 的 repauseLocked 相同）
+        self._round_end(now)
+        self.level = min(max(level, 0), RULE["max_level"])
+        self.until, self.state = now + self.params["pause"] * (2 ** self.level), "paused"
+        self.pending, self.failed = set(), 0
+        self.epoch += 1
+
+    def trip(self, now, level):
+        self.state, self.level = "paused", min(max(level, 0), RULE["max_level"])
+        self.until, self.started = now + self.params["pause"] * (2 ** self.level), now
+        self.pending, self.failed = set(), 0
+        self.epoch += 1
+        self.episodes += 1
+
     def tick(self, now):
         if self.state == "probing" and now >= max(self.until, self.claimed_at) + RULE["hard_cap"]:
-            self.release(now, "试探超时放开")
+            if self.failed > 0 and self.params["pause"] > 0:
+                self.repause(now, self.level + 1)
+            else:
+                self.release(now, "试探超时放开")
         elif self.state == "paused" and now >= self.until + RULE["idle_release"]:
             self.release(now, "到期后 10 分钟没有请求", keep=False)
 
@@ -376,16 +431,18 @@ class Gate:
         self.tick(now)
         if self.state == "normal":
             return "pass", None
-        if self.state == "paused" and now < self.until:
-            return "reject", None
-        if self.state == "paused":
-            self.state, self.probe, self.claimed_at = "probing", rid, now
+        if now >= self.until and self.failed == 0 and len(self.pending) < self.params["probes"]:
+            if not self.pending:
+                self.claimed_at = now
+            self.state = "probing"
+            self.pending.add(rid)
             self.probes += 1
             return "probe", self.epoch
+        (self.rejected_paused if self.state == "paused" else self.rejected_probing).append(rid)
         return "reject", None
 
     def valid(self, rid, epoch):
-        return self.state == "probing" and self.probe == rid and self.epoch == epoch
+        return self.state == "probing" and rid in self.pending and self.epoch == epoch
 
     def overload(self, now, duration, account, rid):
         self.tick(now)
@@ -395,11 +452,7 @@ class Gate:
         if self.state == "normal":
             cond = self.condition(now)
             if self.params["pause"] > 0 and cond:
-                self.state = "paused"
-                self.level = self.saved_level if now - self.released_at < RULE["level_hold"] else 0
-                self.until, self.started = now + self.params["pause"] * (2 ** self.level), now
-                self.epoch += 1
-                self.episodes += 1
+                self.trip(now, self.saved_level if now - self.released_at < RULE["level_hold"] else 0)
             elif self.params["pause"] <= 0:
                 self.set_hot(now, self.condition(now, self.hot_lower(now)))
 
@@ -407,18 +460,83 @@ class Gate:
         self.tick(now)
         self.hot_at(now)
         self._add(now, False, account, rid, start)
+        self.marker = None
         if self.state != "normal":
             self.release(now, "成功")
         if self.params["pause"] <= 0 and self.hot:
             self.set_hot(now, self.condition(now, RULE["l_retrip"]))
 
-    def probe_failed(self, now):
-        self.level = min(self.level + 1, RULE["max_level"])
-        self.until, self.state, self.probe = now + self.params["pause"] * (2 ** self.level), "paused", None
+    def probe_failed(self, now, rid):
+        # 票仍有效（调用方已核对）：其余试探仍在途时只记下、不再放新的（暂缓），否则级别 +1 重新暂停
+        self.pending.discard(rid)
+        self.failed += 1
+        if self.pending:
+            self.deferred += 1
+            return
+        self.repause(now, self.level + 1)
+
+    def inconclusive(self, now, rid):
+        # 试探请求结束而没有过载证据：只交还这一张；最后一张时这一轮有过载即翻倍，否则解除（级别保留）
+        self.pending.discard(rid)
+        if self.pending:
+            return
+        if self.failed > 0 and self.params["pause"] > 0:
+            self.repause(now, self.level + 1)
+        else:
+            self.release(now, "试探没有过载证据")
+
+    def accepted(self, now, rid, account, start):
+        # 提前判定成功（票仍有效，调用方已核对）：解除（级别保留）、记一个成功样本与撤回用的记录（与 overloadGuard.observeAccepted 相同）
+        level, deadline = self.level, max(self.until, self.claimed_at) + RULE["hard_cap"]
+        self.release(now, "试探提前判定成功")
+        self._add(now, False, account, rid, start)
+        self.marker = (rid, level, deadline)
+
+    def confirm(self, now, rid):
+        # 提前判定成功的那次尝试收到首个事件：不再记样本，清掉撤回用的记录，这期间又成立的暂停按试探成功解除
+        self.tick(now)
+        if self.marker is not None and self.marker[0] == rid:
+            self.marker = None
+        if self.state != "normal":
+            self.release(now, "成功")
+
+    def retract(self, now, rid):
+        # 提前判定成功的那次尝试随后以过载结束（在计入这次过载之前调用）：记录还在、没过兜底时刻时按解除时的级别 +1 暂停
+        self.tick(now)
+        marker, self.marker = self.marker, (None if self.marker is not None and self.marker[0] == rid else self.marker)
+        if marker is None or marker[0] != rid:
+            self.misjudged["之后已有请求成功"] += 1
+        elif now >= marker[2]:
+            self.misjudged["已过兜底时刻"] += 1
+        else:
+            level = min(marker[1] + 1, RULE["max_level"])
+            if self.state == "normal":
+                self.trip(now, level)
+                self.misjudged["重新暂停"] += 1
+            elif self.level < level:
+                self.repause(now, level)
+                self.misjudged["暂停升级"] += 1
+            else:
+                self.misjudged["已在该级别或以上"] += 1
 
     def close(self, now):
         if self.state != "normal":
             self.paused_total += now - self.started
+
+
+def accept_offset(duration, header, early, recorded):
+    """试探的一次尝试从开始到提前判定成功的秒数，不会提前判定时为 None：上游接下（header，秒）后 early 秒内这次尝试没有结束。recorded 为
+    这个请求由记 header_ms 的版本写（没带它的失败尝试是响应头就是错误、没有接下）；更早的记录没有 header_ms，超过 early 秒才结束的按接下
+    耗时 0 估计（响应头 503 约 1.5 秒就回，不会算进来；真实的接下耗时更长，提前判定的时刻偏早、误判偏多）。成功的尝试账本里没有接下耗时，
+    调用方按 0 传入（偏乐观）"""
+    if early <= 0:
+        return None
+    if header is None:
+        if recorded:
+            return None
+        header = 0.0
+    offset = header + early
+    return offset if offset < duration else None
 
 
 def replay(requests, params):
@@ -441,10 +559,20 @@ def replay(requests, params):
                 continue
             pinned = decision == "probe" or (gate.hot_at(now) and params["retry"] > 0 and params["pause"] <= 0)
             state[rid] = dict(probe=decision == "probe", epoch=epoch, evidence=False, tight=pinned, pinned=pinned, after=0, hard=0,
-                              done=False)
+                              done=False, accepted=None)
             for i, step in enumerate(req.steps):
                 heapq.heappush(heap, (step[0], seq, "step", rid, i))
                 seq += 1
+                # 试探的尝试：上游接下后 early 秒内没有结束即提前判定（借自补充池的不算：试探不借补充池）
+                offset = accept_offset(step[2], step[4], params["early"], req.headers) if decision == "probe" and step[1] != "borrowed" else None
+                if offset is not None:
+                    heapq.heappush(heap, (step[0] - step[2] + offset, seq, "early", rid, i))
+                    seq += 1
+            if decision == "probe" and req.success_at is not None and req.success_start is not None:
+                offset = accept_offset(req.success_at - req.success_start, 0.0, params["early"], req.headers)
+                if offset is not None:
+                    heapq.heappush(heap, (req.success_start + offset, seq, "early", rid, len(req.steps)))
+                    seq += 1
             end = req.success_at if req.success_at is not None else req.arrival + req.latency
             heapq.heappush(heap, (end, seq, "success" if req.success_at is not None else "end", rid, -1))
             seq += 1
@@ -452,8 +580,19 @@ def replay(requests, params):
         st = state.get(rid)
         if st is None or st["done"]:
             continue
+        if kind == "early":
+            gate.tick(now)
+            if st["probe"] and not st["evidence"] and gate.valid(rid, st["epoch"]):
+                start = req.success_start if index == len(req.steps) else req.steps[index][0] - req.steps[index][2]
+                account = "" if index == len(req.steps) else req.steps[index][3]
+                gate.accepted(now, rid, account, start)
+                st["evidence"], st["accepted"] = True, index
+            continue
         if kind == "success":
-            if enabled:
+            if enabled and st["accepted"] == len(req.steps):
+                st["accepted"] = None
+                gate.confirm(now, rid)
+            elif enabled:
                 gate.success(now, "", rid, req.success_start if req.success_start is not None else now)
             st["done"] = True
             result[rid] = ("success", now - req.arrival)
@@ -461,16 +600,24 @@ def replay(requests, params):
         if kind == "end":
             st["done"] = True
             result[rid] = (req.outcome, req.latency)
-            if enabled and st["probe"] and not st["evidence"] and gate.valid(rid, st["epoch"]):
-                gate.release(now, "试探没有过载证据")
+            if enabled:
+                gate.tick(now)
+                if st["probe"] and not st["evidence"] and gate.valid(rid, st["epoch"]):
+                    gate.inconclusive(now, rid)
             continue
         step = req.steps[index]
+        accepted_here = st["accepted"] == index
+        if accepted_here:
+            st["accepted"] = None
         if step[1] != "overload" or not enabled:
             continue
         st["hard"] += 1
+        if accepted_here:
+            # 提前判定成功的这次尝试以过载结束：先撤回，再计入这次过载（与 overloadRun.acceptEnd 相同）
+            gate.retract(now, rid)
         gate.overload(now, step[2], step[3], rid)
         if st["probe"] and not st["evidence"] and gate.valid(rid, st["epoch"]):
-            gate.probe_failed(now)
+            gate.probe_failed(now, rid)
         if st["probe"]:
             st["evidence"] = True
         is_last = index == len(req.steps) - 1 and req.success_at is None
@@ -538,6 +685,13 @@ def report(label, requests, result, gate, hourly):
     releases = "、".join("%s %d" % item for item in gate.releases.most_common()) or "无"
     print("  刹车：%d 段，试探 %d 次，暂停合计 %.1f 分钟，解除（%s）；立即拒绝 %d 个（其中现网本来就失败的 %d 个）；快速失败 %d 个" % (
         gate.episodes, gate.probes, gate.paused_total / 60.0, releases, len(rejected), len(rejected) - lost_rejected, len(fastfail)))
+    if gate.probes:
+        probing_ok = sum(1 for rid in gate.rejected_probing if ok[rid])
+        misjudged = "、".join("%s %d" % item for item in gate.misjudged.most_common()) or "无"
+        print("  试探：立即拒绝里暂停中 %d 个、试探中 %d 个（其中现网成功的 %d 个）；一轮从第一张票认领到出结论 中位 %s / P90 %s / 最长 %s；"
+              "提前判定成功 %d 次，撤回 %d 次（%s）；暂缓的试探过载 %d 次" % (
+                  len(gate.rejected_paused), len(gate.rejected_probing), probing_ok, quant(gate.rounds, 0.5), quant(gate.rounds, 0.9),
+                  quant(gate.rounds, 1.0), gate.releases.get("试探提前判定成功", 0), sum(gate.misjudged.values()), misjudged, gate.deferred))
     print("  失败请求耗时：现网 中位 %s / P90 %s → 回放 中位 %s / P90 %s（失败 %d → %d 个）" % (
         quant(old_fail, 0.5), quant(old_fail, 0.9), quant(new_fail, 0.5), quant(new_fail, 0.9), len(old_fail), len(new_fail)))
     print("  首事件前的过载尝试：现网 %d 次 → 回放约 %d 次" % (old_over, new_over))
@@ -615,22 +769,34 @@ def load(connection, hours, models):
         models = [m for (m,) in connection.execute(
             "SELECT DISTINCT model FROM requests WHERE time >= ? AND (attempts LIKE ? OR error LIKE ?)",
             (since, "%" + OVERLOAD + "%", "%" + OVERLOAD + "%"))]
+    first = connection.execute("SELECT MIN(time) FROM requests WHERE time >= ? AND attempts LIKE ?", (since, '%"header_ms"%')).fetchone()
+    HEADER_SINCE[0] = first[0] if first and first[0] is not None else None
     groups, skipped = collections.defaultdict(list), collections.Counter()
+    # 码 14 尝试里上游接下之后才报的（带 header_ms）与接下到过载的间隔（duration_ms−header_ms，秒）：核对提前判定的等待够不够
+    headers = {"overload": 0, "gaps": []}
     for model in models:
         for row in connection.execute(
                 "SELECT " + pool_column + ", time, status, state, error, attempts, duration_ms, first_event_ms, queue_ms, " + stream_column +
                 " FROM requests WHERE model = ? AND time >= ? AND protocol != 'count_tokens'", (model, since)):
+            for a in attempts_of(row[5]):
+                if OVERLOAD in (a.get("error") or ""):
+                    headers["overload"] += 1
+                    value = a.get("header_ms")
+                    if isinstance(value, (int, float)) and value > 0:
+                        headers["gaps"].append(max(int(a.get("duration_ms") or 0) - value, 0) / 1000.0)
             if row[3] == NEW_STATE or (row[4] or "").startswith(NEW_FASTFAIL):
                 skipped[(row[0] or "", model)] += 1
                 continue
             groups[(row[0] or "", model)].append(Request(row[1:]))
-    return groups, skipped
+    return groups, skipped, headers
 
 
 def selftest_db(work):
     """合成账本：/pro 1300 个请求、3000 个账号，/ultra 200 个请求、23 个账号；前 9 小时每小时前半小时几乎全过载（p=0.99），其余 p=0.1；
-    每 4 个有一个非流式（stream=0），热段里收到首个事件的每 7 个有一个在首事件之后上游才报过载"""
+    每 4 个有一个非流式（stream=0），热段里收到首个事件的每 7 个有一个在首事件之后上游才报过载；/pro 第 4 小时起的过载尝试约三成带
+    header_ms（升级后的版本、HTTP 200 之后才报的过载），之前的按旧版本没有 header_ms，两种回放口径都走到（另用一个随机数序列，不改变其余数据）"""
     rng = random.Random(7)
+    headers = random.Random(11)
     path = os.path.join(work, "selftest-requests.db")
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE requests (id TEXT, time INTEGER, protocol TEXT, model TEXT, pool TEXT, status INTEGER, state TEXT, "
@@ -649,6 +815,8 @@ def selftest_db(work):
                     d = 9.0 * math.exp(rng.gauss(0, 0.6))
                     attempts.append({"account": "a%d" % rng.randrange(accounts), "channel": "playground", "duration_ms": int(d * 1000),
                                      "error": "AI Studio GenerateContent 返回 HTTP 503、协议错误码 14: This model is currently experiencing high demand."})
+                    if pool == "pro" and at - start >= 4 * 3600 and headers.random() < 0.3:
+                        attempts[-1]["header_ms"] = min(int(headers.uniform(300, 1500)), int(d * 1000))
                     t += d + (backoff(k + 1) if k < 4 else 0)
                 else:
                     first = 4.0 * math.exp(rng.gauss(0, 0.5))
@@ -696,11 +864,23 @@ def main():
         source = db
     connection, note = open_db(db, work)
     models = [m.strip() for m in (ENV.get("MODELS") or "").split(",") if m.strip()]
-    groups, skipped = load(connection, hours, models)
+    groups, skipped, headers = load(connection, hours, models)
     connection.close()
     print("用量账本：%s%s；最近 %g 小时" % (source, "（%s）" % note if note else "", hours))
-    print("回放设置：OVERLOAD_RETRY=%d OVERLOAD_PAUSE=%gs（最长 %gs；%s）COMMIT=%gs；判定常量与 app/overload_guard.go 相同" % (
-        params["retry"], params["pause"], params["pause"] * 8, origin, params["commit"]))
+    print("回放设置：OVERLOAD_RETRY=%d OVERLOAD_PAUSE=%gs（最长 %gs；%s）COMMIT=%gs PROBES=%d PROBE_EARLY=%gs；判定常量与 app/overload_guard.go 相同" % (
+        params["retry"], params["pause"], params["pause"] * 8, origin, params["commit"], params["probes"], params["early"]))
+    gaps = headers["gaps"]
+    if gaps:
+        late = sum(1 for g in gaps if g > RULE["early"])
+        print("接下之后才报的过载（尝试记录的 header_ms）：码 14 尝试 %d 次，其中 HTTP 200 之后才报 %d 次（%.1f%%）；接下到过载 中位 %s / P90 %s / 最长 %s，"
+              "超过 %gs 的 %d 次（%.1f%%，约为提前判定会误判的比例）" % (
+                  headers["overload"], len(gaps), 100.0 * len(gaps) / max(headers["overload"], 1), quant(gaps, 0.5), quant(gaps, 0.9),
+                  quant(gaps, 1.0), RULE["early"], late, 100.0 * late / len(gaps)))
+    if headers["overload"] and HEADER_SINCE[0] is None:
+        print("接下之后才报的过载：账本的尝试记录没有 header_ms（升级前的版本没有记），提前判定按“超过 %gs 才以过载结束的尝试都是接下之后才报”"
+              "估计误判（偏多），成功按接下耗时 0 估计（偏乐观）" % RULE["early"])
+    elif headers["overload"] and HEADER_SINCE[0] > int(time.time() * 1000 - hours * 3600 * 1000) + 60000:
+        print("  %s 以前完成的请求没有 header_ms（升级前的版本），这部分按上面同样的估计回放" % time.strftime("%m-%d %H:%M", time.localtime(HEADER_SINCE[0] / 1000.0)))
     if not groups:
         print("最近 %g 小时没有出现过“%s”的请求（或 MODELS 指定的模型没有请求），没有可回放的内容" % (hours, OVERLOAD))
     failures = []

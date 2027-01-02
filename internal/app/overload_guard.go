@@ -95,6 +95,10 @@ type overloadParams struct {
 	// 也是只收紧时过载中的键没有任何观测即退出的时长
 	probeHardCap time.Duration
 	idleRelease  time.Duration
+	// probeConcurrency 为暂停到期后同时在途的试探数上限（闸门的 maxProbes）；probeAcceptGrace 为试探提前判定成功的等待：上游接下这次发送
+	// （HTTP 200）后这么久既没有报过载、也还没有首个事件即按成功出结论（见 overloadRun.acceptGrace），不大于 0 时不提前判定
+	probeConcurrency int
+	probeAcceptGrace time.Duration
 	// holdMargin 为流式请求距 API 层扣住上限的余量（与 primaryStreamStartGrace 相同）
 	holdMargin time.Duration
 	// estimateDefault 为键没有过载耗时样本时估计的下一次尝试耗时
@@ -121,7 +125,7 @@ func defaultOverloadParams() overloadParams {
 		minOverloads: 5, minAccounts: 2, minRequests: 2,
 		ratio: 0.9, wilsonZ: 2.576, lowerTrip: 0.82, lowerRetrip: 0.75,
 		levelHold: 10 * time.Minute, maxLevel: 3,
-		probeHardCap: 30 * time.Second, idleRelease: 10 * time.Minute,
+		probeHardCap: 30 * time.Second, idleRelease: 10 * time.Minute, probeConcurrency: 3, probeAcceptGrace: 5 * time.Second,
 		holdMargin: primaryStreamStartGrace, estimateDefault: 10 * time.Second,
 		retryHintExhausted: 5 * time.Second, retryHintHot: 15 * time.Second, retryHintProbing: 5 * time.Second,
 		upstreamRetryCap: time.Minute, logInterval: 10 * time.Second,
@@ -227,6 +231,11 @@ type overloadKey struct {
 	tripSample    string
 	tripUpstream  string
 	tripInherited bool
+	// accepted 为最近一次提前判定成功、闸门因它解除的试探票号（0 为没有），acceptedLevel 为那次解除时的级别，acceptedDeadline 为那一轮试探的
+	// 兜底时刻（零值为不设）：那次发送随后在首个事件之前过载时按 acceptedLevel+1 撤回（见 retractAccepted）；任何一次真实的成功清掉它
+	accepted         uint64
+	acceptedLevel    int
+	acceptedDeadline time.Time
 }
 
 // overloadBucketIndex 返回 at 所在的桶序号
@@ -564,7 +573,89 @@ func (guard *overloadGuard) gateParams() gateParams {
 	return gateParams{
 		base: guard.pauseValue(), maxLevel: guard.params.maxLevel, hardCap: guard.params.probeHardCap,
 		levelHold: guard.params.levelHold, idleRelease: guard.params.idleRelease, probeRetry: guard.params.retryHintProbing,
+		maxProbes: guard.params.probeConcurrency,
 	}
+}
+
+// probeAcceptWhy 返回试探提前判定成功的解除原因
+func (guard *overloadGuard) probeAcceptWhy() string {
+	return "试探提前判定成功（上游已接下，" + gateSpanText(guard.params.probeAcceptGrace) + "内没有报过载）"
+}
+
+// observeAccepted 记试探提前判定成功（上游接下这次发送后 probeAcceptGrace 内既没有报过载、也还没有首个事件，见 overloadRun.accepted）：
+// 票仍有效时闸门解除（级别保留），随后把这次发送的成功计入样本（结束时刻为现在；收到首个事件时不再重复记，见 confirmAccepted）并记下撤回用的
+// 记录；票已作废（这一段已由别的结论解除或重新暂停）时什么都不记，返回假
+func (guard *overloadGuard) observeAccepted(account string, request string, started time.Time, ticket *gateTicket) bool {
+	if guard == nil || !guard.enabled.Load() || ticket == nil {
+		return false
+	}
+	level, deadline, ok := guard.gate.ProbeAccepted(ticket, guard.probeAcceptWhy())
+	if !ok {
+		return false
+	}
+	now := guard.clock()
+	guard.mu.Lock()
+	key := guard.keyLocked(ticket.key, now)
+	key.add(&guard.params, started, now, false, account, request)
+	key.accepted, key.acceptedLevel, key.acceptedDeadline = ticket.id, level, deadline
+	guard.mu.Unlock()
+	return true
+}
+
+// confirmAccepted 记提前判定成功的那次发送收到首个上游事件（或被非流式交出前扣住）：样本已在提前判定时记过，这里只清掉撤回用的记录，
+// 并按试探成功让闸门处理（这期间又成立的暂停随之解除）
+func (guard *overloadGuard) confirmAccepted(ticket *gateTicket) {
+	if guard == nil || !guard.enabled.Load() || ticket == nil {
+		return
+	}
+	guard.mu.Lock()
+	if key := guard.keys[ticket.key]; key != nil && key.accepted == ticket.id {
+		key.accepted = 0
+	}
+	guard.mu.Unlock()
+	guard.gate.Succeeded(ticket.key, overloadReleaseWhy(overloadOriginProbe))
+}
+
+// retractAccepted 撤回一次提前判定成功：那次发送随后在首个事件之前以过载结束（after 为上游接下到过载的时长）。记录仍在（之后没有真实的成功、
+// 没有更新的提前判定）且没过那一轮试探的兜底时刻时，按解除时的级别 +1 暂停（键正常时进入新的一段，已因窗口再次成立、级别更低时升上去，
+// 见 probeGate.Escalate），与这张票没有提前判定、按试探失败翻倍的结果相同；否则不处理。写一行运行日志（logDurable），返回处理的说法与是否暂停了
+func (guard *overloadGuard) retractAccepted(ticket *gateTicket, request string, after time.Duration) (string, bool) {
+	if guard == nil || !guard.enabled.Load() || ticket == nil {
+		return "", false
+	}
+	now := guard.clock()
+	outcome, level := "", 0
+	guard.mu.Lock()
+	key := guard.keys[ticket.key]
+	switch {
+	case key == nil || key.accepted != ticket.id:
+		outcome = "不处理（之后已有请求成功）"
+	case !key.acceptedDeadline.IsZero() && !now.Before(key.acceptedDeadline):
+		outcome = "不处理（已过兜底时刻）"
+	default:
+		level = min(key.acceptedLevel+1, guard.params.maxLevel)
+	}
+	if key != nil && key.accepted == ticket.id {
+		key.accepted = 0
+	}
+	guard.mu.Unlock()
+	paused := false
+	if outcome == "" {
+		why := fmt.Sprintf("试探提前判定有误（上游接下后 %s 报过载）", overloadSpan(after))
+		switch guard.gate.Escalate(ticket.key, level, why) {
+		case gateEscalateTripped:
+			outcome, paused = fmt.Sprintf("重新暂停（级别 %d）", level), true
+		case gateEscalateRaised:
+			outcome, paused = fmt.Sprintf("暂停升到级别 %d", level), true
+		case gateEscalateAlready:
+			outcome = fmt.Sprintf("不处理（已在级别 %d 或以上）", level)
+		default:
+			outcome = "不处理（设置关闭）"
+		}
+	}
+	guard.emitLog("WARN", fmt.Sprintf("模型过载试探提前判定有误 | %s | 接下后=%s | 处理=%s | 请求=%s",
+		keyText(ticket.key), overloadSpan(after), outcome, request))
+	return outcome, paused
 }
 
 // overloadModelKey 返回键里的模型：目录模型 ID（去掉 models/、小写）
@@ -809,6 +900,8 @@ func (guard *overloadGuard) observeSuccess(partition aistudio.PoolScope, model s
 	key := guard.keyLocked(gk, now)
 	hotChanged := guard.expireHotLocked(gk, key, now, &batch)
 	key.add(&guard.params, started, now, false, account, request)
+	// 真实的成功：之前的提前判定不再撤回（见 retractAccepted）
+	key.accepted = 0
 	if key.hot && guard.updateHotLocked(gk, key, now, false, &batch) {
 		hotChanged = true
 	}
@@ -1124,6 +1217,10 @@ func (guard *overloadGuard) gateEventLineLocked(event gateEvent) (overloadLogLin
 			sample, upstream, inherited = key.tripSample, key.tripUpstream, key.tripInherited
 			key.tripSample, key.tripUpstream, key.tripInherited = "", "", false
 		}
+		if event.why != "" {
+			// 撤回提前判定成功进入的暂停（见 retractAccepted）：写撤回的缘由，不写样本、上游与沿用
+			sample, upstream, inherited = event.why, "", false
+		}
 		levelNote := ""
 		if inherited {
 			levelNote = fmt.Sprintf("，%s内再次成立沿用", gateSpanText(guard.params.levelHold))
@@ -1138,12 +1235,21 @@ func (guard *overloadGuard) gateEventLineLocked(event gateEvent) (overloadLogLin
 		}
 		return overloadLogLine{level: "WARN", change: overloadChangeTrip, message: message}, true
 	case gateProbeFailed:
-		return overloadLogLine{level: "WARN", change: overloadChangeExtend, message: fmt.Sprintf(
-			"模型过载试探失败，暂停延长 | %s | 级别=%d（暂停 %s）| 恢复=%s | 本段已拒绝=%d | 试探=%d",
-			keyText(event.key), event.level, pause, overloadClockText(event.until), event.rejected, event.probes)}, true
+		message := fmt.Sprintf("模型过载试探失败，暂停延长 | %s | 级别=%d（暂停 %s）| 恢复=%s | 本段已拒绝=%d | 试探=%d",
+			keyText(event.key), event.level, pause, overloadClockText(event.until), event.rejected, event.probes)
+		if event.why != "" {
+			// 多张票时按失败翻倍的缘由（兜底上限、其余票没有结论），或撤回提前判定成功（见 retractAccepted）；单张票的普通失败没有这一项
+			message += " | 原因=" + event.why
+		}
+		return overloadLogLine{level: "WARN", change: overloadChangeExtend, message: message}, true
 	case gateReleased:
-		message := fmt.Sprintf("模型过载暂停解除 | %s | 原因=%s | 共暂停=%s | 试探=%d 次 | 拒绝=%d 个请求 | 级别=%d",
-			keyText(event.key), event.why, overloadSpan(event.at.Sub(event.since)), event.probes, event.rejected, event.level)
+		probes := fmt.Sprintf("%d 次", event.probes)
+		if event.failed > 0 {
+			// 多张票同时在途：其中已过载的票没有让暂停翻倍（其余票有成功，或到兜底上限）
+			probes += fmt.Sprintf("（其中 %d 次过载）", event.failed)
+		}
+		message := fmt.Sprintf("模型过载暂停解除 | %s | 原因=%s | 共暂停=%s | 试探=%s | 拒绝=%d 个请求 | 级别=%d",
+			keyText(event.key), event.why, overloadSpan(event.at.Sub(event.since)), probes, event.rejected, event.level)
 		// 设置关闭与到期后空闲解除不保留级别，不写沿用
 		if event.level > 0 && event.levelKept {
 			message += fmt.Sprintf("（%s内再次成立沿用）", gateSpanText(guard.params.levelHold))

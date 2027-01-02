@@ -375,7 +375,7 @@ type Config struct {
 	// （响应头还没写出）遇到过载即停。0 表示不收紧，照旧换号（刹车仍按 OverloadPause 拒绝新请求）
 	OverloadRetry int `json:"overload_retry"`
 	// OverloadPause 为模型过载刹车的起始暂停（OVERLOAD_PAUSE，默认 15s，0 或 5s 到 5m，保存后立即生效）：某个模型在一个分区里持续过载时
-	// 暂停这么久不往上游发新请求（直接返回 503 与 Retry-After），到期后放一个请求试探，试探失败暂停翻倍（最长 8 倍），任何成功立即解除。
+	// 暂停这么久不往上游发新请求（直接返回 503 与 Retry-After），到期后最多同时放 3 个请求试探（上游接下、5 秒内没有报过载即算成功），试探都过载暂停翻倍（最长 8 倍），任何成功立即解除。
 	// 0 表示不刹车（只按 OverloadRetry 收紧）；两项都为 0 时与没有这项功能时完全相同（见 app/overload_guard.go）
 	OverloadPause time.Duration `json:"-"`
 	// QuotaProbeLimit 为额度试探（冷启动学习期）每个号池每个模型同时最多几个冷启动试探（QUOTA_PROBE_LIMIT，默认 1，0 到 4，0 关闭，

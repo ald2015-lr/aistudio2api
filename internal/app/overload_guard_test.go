@@ -398,6 +398,8 @@ func containsDuration(values []time.Duration, want time.Duration) bool {
 func TestOverloadReleaseLines(t *testing.T) {
 	params := defaultOverloadParams()
 	params.logInterval = time.Millisecond
+	// 单张试探票时的两行（多张票见 TestOverloadMultiProbeLines）
+	params.probeConcurrency = 1
 	harness := newOverloadHarness(t, params, 1, 15*time.Second)
 	guard := harness.guard
 	pro := aistudio.PoolScopePro
@@ -768,6 +770,11 @@ func TestOverloadAdmit(t *testing.T) {
 	if partition, ok := probe.probePartition(); !probe.isProbe() || !ok || partition != aistudio.PoolScopePro || probe.rejection() != nil {
 		t.Fatal("到期后的第一个请求应领到试探票")
 	}
+	for index := 1; index < guard.params.probeConcurrency; index++ {
+		if more := guard.admit(aistudio.PoolScopePro, overloadTestModel, fmt.Sprintf("req-3-%d", index), false); !more.isProbe() {
+			t.Fatalf("到期后同时在途最多 %d 个试探：第 %d 个没有领到", guard.params.probeConcurrency, index+1)
+		}
+	}
 	rejected := guard.admit(aistudio.PoolScopePro, overloadTestModel, "req-4", false).rejection()
 	if !strings.Contains(rejected.Error(), "分区=Pro（试探中，级别 1）| 本段已拒绝=2") {
 		t.Fatalf("试探中的拒绝文案=%q", rejected.Error())
@@ -1066,7 +1073,9 @@ func TestOverloadSnapshot(t *testing.T) {
 	harness.clock.Advance(time.Second)
 	guard.gate.Trip(overloadTestKey(aistudio.PoolScopeNormal), 0)
 	harness.clock.Set(gateTestStart.Add(16 * time.Second))
-	guard.admit(aistudio.PoolScopeUltra, overloadTestModel, "req-probe", false)
+	for index := range guard.params.probeConcurrency {
+		guard.admit(aistudio.PoolScopeUltra, overloadTestModel, fmt.Sprintf("req-probe-%d", index), false)
+	}
 	guard.admit(aistudio.PoolScopeUltra, overloadTestModel, "req-rejected", false)
 	guard.noteEnd(aistudio.ModelOverloadKindPaused)
 	guard.noteEnd(aistudio.ModelOverloadKindFastFail)
@@ -1077,7 +1086,7 @@ func TestOverloadSnapshot(t *testing.T) {
 		t.Fatalf("设置=%+v", status)
 	}
 	if len(status.keys) != 2 || status.keys[0].partition != aistudio.PoolScopePro || status.keys[0].state != "paused" || status.keys[0].level != 1 ||
-		status.keys[1].partition != aistudio.PoolScopeUltra || status.keys[1].state != "probing" || status.keys[1].probes != 1 || status.keys[1].rejected != 1 {
+		status.keys[1].partition != aistudio.PoolScopeUltra || status.keys[1].state != "probing" || status.keys[1].probes != guard.params.probeConcurrency || status.keys[1].rejected != 1 {
 		t.Fatalf("键=%+v", status.keys)
 	}
 	if status.hour != (overloadHourCounts{trips: 3, rejected: 1, fastFailed: 1, exhausted: 2}) {

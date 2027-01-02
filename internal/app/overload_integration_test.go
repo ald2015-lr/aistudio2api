@@ -635,8 +635,8 @@ func TestOverloadBypassRetryHint(t *testing.T) {
 	}
 }
 
-// TestOverloadConcurrentProbe 暂停到期时 200 个请求同时到达：只有 1 个作为试探发往上游，其余立即以 model_overload_pause 拒绝
-// （试探的发送一直扣到其余 199 个都返回之后，不依赖机器快慢）
+// TestOverloadConcurrentProbe 暂停到期时 200 个请求同时到达：只有 probeConcurrency（3）个作为试探发往上游，其余立即以 model_overload_pause 拒绝
+// （试探的发送一直扣到其余 197 个都返回之后，不依赖机器快慢）
 func TestOverloadConcurrentProbe(t *testing.T) {
 	block := make(chan struct{})
 	transport := &overloadTransport{block: block}
@@ -665,16 +665,18 @@ func TestOverloadConcurrentProbe(t *testing.T) {
 		})
 	}
 	close(start)
-	if !waitUntil(30*time.Second, func() bool { return paused.Load()+other.Load() >= total-1 }) {
+	probes := int32(params.probeConcurrency)
+	if !waitUntil(30*time.Second, func() bool { return paused.Load()+other.Load() >= total-probes }) {
+		close(block)
 		t.Fatalf("其余请求没有立即返回：拒绝 %d、其他 %d", paused.Load(), other.Load())
 	}
 	close(block)
 	group.Wait()
-	if requests := transport.requests(); requests != 1 {
-		t.Fatalf("应只有 1 个请求到达上游，实际 %d 个（发送 %d 次）", requests, transport.count())
+	if requests := transport.requests(); requests != int(probes) {
+		t.Fatalf("应只有 %d 个请求到达上游，实际 %d 个（发送 %d 次）", probes, requests, transport.count())
 	}
-	if paused.Load() != total-1 || overloaded.Load() != 1 || other.Load() != 0 {
-		t.Fatalf("拒绝 %d、过载 %d、其他 %d，期望 %d、1、0", paused.Load(), overloaded.Load(), other.Load(), total-1)
+	if paused.Load() != total-probes || overloaded.Load() != probes || other.Load() != 0 {
+		t.Fatalf("拒绝 %d、过载 %d、其他 %d，期望 %d、%d、0", paused.Load(), overloaded.Load(), other.Load(), total-probes, probes)
 	}
 }
 

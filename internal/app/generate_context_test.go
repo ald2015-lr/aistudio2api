@@ -458,13 +458,13 @@ func TestFirstGenerateEventClosedAfterContextEnds(t *testing.T) {
 		cancel()
 		source := make(chan aistudio.Event)
 		close(source)
-		if _, err := firstGenerateEvent(ctx, source, nil, nil, nil); err != context.Canceled {
+		if _, err := firstGenerateEvent(ctx, source, nil, nil, nil, firstEventGrace{}); err != context.Canceled {
 			t.Fatalf("第 %d 次：err = %v，期望 ctx 的错误", i, err)
 		}
 	}
 	source := make(chan aistudio.Event)
 	close(source)
-	if _, err := firstGenerateEvent(context.Background(), source, nil, nil, nil); !errors.Is(err, errStreamClosedBeforeFirstEvent) {
+	if _, err := firstGenerateEvent(context.Background(), source, nil, nil, nil, firstEventGrace{}); !errors.Is(err, errStreamClosedBeforeFirstEvent) {
 		t.Fatalf("err = %v，期望首事件前断流", err)
 	}
 }

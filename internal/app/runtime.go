@@ -7009,6 +7009,7 @@ func (service *trackedService) generateForModel(
 		}
 		// generated 表示本次尝试已经向上游发出生成请求：之后的错误来自生成本身，不是文件复制或附件上传
 		generated := false
+		sentSync, headerElapsed := false, time.Duration(0)
 		if err == nil {
 			generated = true
 			if request.LongOutput || request.FullOutput {
@@ -7017,6 +7018,12 @@ func (service *trackedService) generateForModel(
 				request.ResumeSwitch = resumeSwitchAllowed(unbound, interactionModel, borrowed, cross) && !buildOnly
 			}
 			source, err = service.service.Generate(attemptCtx, request)
+			// sentSync：这次尝试的第一次发送在 Generate 的同步部分发出且上游接下（HTTP 200 与正确的内容类型）；long- 续写运行与救援换号的占位
+			// （带续写状态、第 0 轮由续写循环发出）不在这里发送。headerElapsed 为从尝试开始到接下的时长（失败的尝试记进账本的 header_ms）
+			sentSync = err == nil && relay == nil && request.Resume == nil
+			if sentSync {
+				headerElapsed = time.Since(attemptStartedAt)
+			}
 			// 发送时 Worker 不在了、在这个租约内重新启动时可能换了端口：租约在发送前已跟到实际出口（见 RebindEgress），重读一次
 			egressKey, egressUltra = lease.EgressKey(), lease.EgressLane() == aistudio.EgressLaneUltra
 		}
@@ -7094,7 +7101,9 @@ func (service *trackedService) generateForModel(
 					overload.succeeded(leasePartition, request.AccountID, started)
 				})
 				probe.succeeded()
-			})
+			}, overload.acceptGrace(leasePartition, request.AccountID, attemptStartedAt, sentSync))
+			// 模型过载试探提前判定成功之后，这次发送在首个事件之前以过载结束：撤回（见 overloadRun.acceptEnd，先于下面计入这次过载）
+			overload.acceptEnd(err, requestCtx.Err() == nil)
 			if firstEventDelayed && err == nil {
 				arrived := "上游首事件到达"
 				switch {
@@ -7299,6 +7308,9 @@ func (service *trackedService) generateForModel(
 		failedAttempt := api.RequestAttempt{
 			Account: accountLabel, Channel: string(lease.Channel()), Error: err.Error(),
 			DurationMS: time.Since(attemptStartedAt).Milliseconds(), Extra: borrowed,
+		}
+		if sentSync {
+			failedAttempt.HeaderMS = max(headerElapsed.Milliseconds(), 1)
 		}
 		if fallback != nil {
 			// 额度用完改用了其他模型：目标模型的尝试记上模型（改用前源模型的尝试在改用时补记，见 model_fallback.go）
@@ -8772,51 +8784,81 @@ var errStreamClosedBeforeFinish = errors.New("AI Studio stream closed before fin
 // firstGenerateEvent 等待首事件并在请求期限内完成错误流清理；onEvent 在收到第一个上游事件（含错误事件）时调用，
 // 用于停止首事件超时，之后等待错误流结束的时间不再计入。EventReplyHeld（生成服务的非流式交出前扣住了一次发送的第一个事件，见
 // aistudio/reply_hold.go）不是首事件：交给 onHeld（可为 nil）后接着等，不调用 onEvent
-func firstGenerateEvent(ctx context.Context, source <-chan aistudio.Event, onWait func(), onEvent func(), onHeld func()) (aistudio.Event, error) {
+// firstEventGrace 为等首个事件期间到时在本请求的协程里调用一次的回调：wait 不大于 0 或 fire 为 nil 时不计时（模型过载试探的提前判定，
+// 见 overloadRun.acceptGrace）；收到首个事件（含错误事件）之前到时才调用
+type firstEventGrace struct {
+	wait time.Duration
+	fire func()
+}
+
+func firstGenerateEvent(ctx context.Context, source <-chan aistudio.Event, onWait func(), onEvent func(), onHeld func(), grace firstEventGrace) (aistudio.Event, error) {
 	timer := time.NewTimer(streamStallThreshold)
 	defer timer.Stop()
 	wait := timer.C
+	var graceC <-chan time.Time
+	if grace.wait > 0 && grace.fire != nil {
+		graceTimer := time.NewTimer(grace.wait)
+		defer graceTimer.Stop()
+		graceC = graceTimer.C
+	}
+	// take 处理读到的一个事件（ok 为假是事件流已关闭）：done 为真时返回 event、err
+	take := func(event aistudio.Event, ok bool) (aistudio.Event, bool, error) {
+		if !ok {
+			// 本次尝试的上下文已结束时上游不再发错误事件、直接关闭事件流（aistudio/generate.go），与 ctx.Done 同时就绪时
+			// select 可能先读到关闭：按 ctx 的错误返回（首事件超时、本服务期限、请求取消照常识别），不当成上游在首事件前断流
+			if err := ctx.Err(); err != nil {
+				return aistudio.Event{}, true, err
+			}
+			return aistudio.Event{}, true, errStreamClosedBeforeFirstEvent
+		}
+		if event.Kind == aistudio.EventReplyHeld {
+			if onHeld != nil {
+				onHeld()
+			}
+			return aistudio.Event{}, false, nil
+		}
+		if onEvent != nil {
+			onEvent()
+		}
+		if event.Kind != aistudio.EventError {
+			return event, true, nil
+		}
+		if event.Err == nil {
+			event.Err = errors.New("AI Studio stream returned an empty error event")
+		}
+		for {
+			select {
+			case _, ok := <-source:
+				if !ok {
+					return aistudio.Event{}, true, event.Err
+				}
+			case <-ctx.Done():
+				return aistudio.Event{}, true, ctx.Err()
+			}
+		}
+	}
 	for {
 		select {
 		case event, ok := <-source:
-			if !ok {
-				// 本次尝试的上下文已结束时上游不再发错误事件、直接关闭事件流（aistudio/generate.go），与 ctx.Done 同时就绪时
-				// select 可能先读到关闭：按 ctx 的错误返回（首事件超时、本服务期限、请求取消照常识别），不当成上游在首事件前断流
-				if err := ctx.Err(); err != nil {
-					return aistudio.Event{}, err
-				}
-				return aistudio.Event{}, errStreamClosedBeforeFirstEvent
-			}
-			if event.Kind == aistudio.EventReplyHeld {
-				if onHeld != nil {
-					onHeld()
-				}
-				continue
-			}
-			if onEvent != nil {
-				onEvent()
-			}
-			if event.Kind != aistudio.EventError {
-				return event, nil
-			}
-			if event.Err == nil {
-				event.Err = errors.New("AI Studio stream returned an empty error event")
-			}
-			for {
-				select {
-				case _, ok := <-source:
-					if !ok {
-						return aistudio.Event{}, event.Err
-					}
-				case <-ctx.Done():
-					return aistudio.Event{}, ctx.Err()
-				}
+			if result, done, err := take(event, ok); done {
+				return result, err
 			}
 		case <-wait:
 			if onWait != nil {
 				onWait()
 			}
 			wait = nil
+		case <-graceC:
+			graceC = nil
+			// 同一时刻已经到了的上游事件（含流尾的过载）优先：先不阻塞地读一次，读到的按上面处理，之后才按到时调用
+			select {
+			case event, ok := <-source:
+				if result, done, err := take(event, ok); done {
+					return result, err
+				}
+			default:
+			}
+			grace.fire()
 		case <-ctx.Done():
 			return aistudio.Event{}, ctx.Err()
 		}
