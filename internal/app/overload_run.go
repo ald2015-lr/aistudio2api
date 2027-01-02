@@ -20,10 +20,13 @@ import (
 //   - 入口（选号之前）：请求号池能用到的分区对该模型都在刹车中时拒绝（503，没有发往上游）或领试探票；试探与入口时就在收紧中的请求从放行起
 //     扣住流式响应头（aistudio.StreamStartHold.Pin），保证之后的 503 以 HTTP 状态返回
 //   - 每次尝试：同账号重发挂上策略（过载收紧中、刹车中或试探时流尾过载不在同账号重发，交给换号规则）；收到首个上游事件记成功（刹车中即解除）
-//   - 尝试以码 14 结束：先计入判定（可能就此成立刹车），试探在票所属分区的第一个过载处出结论，再按 decideAfterOverload 决定是否不再换号。
+//   - 试探这次发送上游接下（HTTP 200）后 probeAcceptGrace 内没有首个事件、也没有报过载：提前判定成功（acceptGrace、accepted）
+//   - 尝试以码 14 结束：提前判定成功的这次发送在首个事件之前以它结束（或那次发送以别的错误结束之后本请求在票所属分区的第一个过载）时先撤回
+//     （acceptEnd、retract），再计入判定（可能就此成立刹车），试探在票所属分区的第一个过载处出结论（其余票在途时只记下），再按
+//     decideAfterOverload 决定是否不再换号。
 //     响应头还没写出时刹车中遇过载即停（OVERLOAD_RETRY>0）；已写出（已是 200 流）时按原有规则继续换号，不截停
 //   - 循环结束：以过载结束的错误包装为过载快速失败或换号用尽仍过载（对外 503、Retry-After 与原因头）；试探请求没有过载证据就结束
-//     （额度不足、全部冷却、号池繁忙、客户端取消、改用其他模型等）时解除刹车、不翻倍
+//     （额度不足、全部冷却、号池繁忙、客户端取消、改用其他模型等）时交还这张票：最后一张时这一轮有过载即翻倍，否则解除刹车、不翻倍
 type overloadRun struct {
 	guard *overloadGuard
 	model string
@@ -196,8 +199,8 @@ func (run *overloadRun) unpin() {
 	}
 }
 
-// overloaded 记本请求的一次过载（partition 为租约账号的家分区，started 为这次发送的开始时刻）：先计入窗口（可能就此成立刹车），
-// 再在试探票所属分区的第一个过载处记试探失败（暂停翻倍）
+// overloaded 记本请求的一次过载（partition 为租约账号的家分区，started 为这次发送的开始时刻）：提前判定没有得到证实时先撤回，再计入窗口
+// （可能就此成立刹车），再在试探票所属分区的第一个过载处记试探失败（其余票在途时只记下，否则暂停翻倍）
 func (run *overloadRun) overloaded(partition aistudio.PoolScope, accountID string, started time.Time, err error) {
 	run.overloadedFrom(partition, accountID, started, err, false)
 }
@@ -333,7 +336,8 @@ func (run *overloadRun) retract(carried bool) {
 	run.note("service", "WARN", fmt.Sprintf("%s（上游接下后 %s）| 处理=%s", head, overloadSpan(after), outcome))
 }
 
-// settle 在本请求结束（或改用其他模型）时给还没出结论的试探票记“没有过载证据”：解除刹车、不翻倍（why 为结束原因摘要）；幂等
+// settle 在本请求结束（或改用其他模型）时给还没出结论的试探票记“没有过载证据”：交还这张票，最后一张时这一轮有过载即翻倍，否则解除刹车、
+// 不翻倍（why 为结束原因摘要）；幂等
 func (run *overloadRun) settle(why string) {
 	if run == nil || run.ticket == nil || run.ticketResolved {
 		return

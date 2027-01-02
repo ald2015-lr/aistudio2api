@@ -77,7 +77,8 @@ POOL_LABELS = {"": "默认地址", "pro": "/pro", "ultra": "/ultra"}
 # 10 分钟退出同样不保留 10 分钟内按 0.75 再次进入；流式扣住响应头最多 50 秒，余量 5 秒
 RULE = dict(maturity=60.0, window=60.0, max_age=1800.0, gap=300.0, min_samples=40, min_overloads=5, ratio=0.9, z=2.576, l_trip=0.82,
             l_retrip=0.75, level_hold=600.0, max_level=3, hard_cap=30.0, idle_release=600.0, cap=50.0, margin=5.0, probes=3, early=5.0)
-# 账本里最早一条尝试记录带 header_ms 的请求的完成时刻（Unix 毫秒，升级后的版本才记；没有时为 None）：不早于它完成的请求按新版本的记录处理
+# 账本里最早一条尝试记录带 header_ms 的请求的完成时刻（整张表，不只 HOURS 之内：回放结果不随 HOURS 变；Unix 毫秒，升级后的版本才记；没有时为
+# None。升级以来没有接下之后才失败的尝试时也没有，这时按升级前的版本估计）：不早于它完成的请求按新版本的记录处理
 # （没带 header_ms 的失败尝试不会提前判定），更早的只对以过载结束的尝试按“超过 early 秒才结束的是接下之后才报的（接下耗时按 0）”估计，见
 # accept_offset。header_ms 只写在上游接下之后、首个事件之前才失败的尝试上；已有上游输出的失败不写：非流式交出前扣住过的发送（失败是输出
 # 中途），以及按上游已响应处理的错误（抗截断救不回、带已写输出的续写状态、工具约束违约，见 app/runtime.go 的 heldOutput）。这两类的
@@ -513,10 +514,10 @@ class Gate:
         self.marker = (rid, level, deadline)
 
     def confirm(self, now, rid):
-        # 提前判定成功的那次尝试收到首个事件：不再记样本，清掉撤回用的记录，这期间又成立的暂停按试探成功解除
+        # 提前判定成功的那次尝试收到首个事件：不再记样本；这是真实的成功，与 success 一样清掉撤回用的记录（不论是不是这个请求的，与
+        # overloadGuard.confirmAccepted 相同），这期间又成立的暂停按试探成功解除
         self.tick(now)
-        if self.marker is not None and self.marker[0] == rid:
-            self.marker = None
+        self.marker = None
         if self.state != "normal":
             self.release(now, "成功")
 
@@ -806,7 +807,7 @@ def load(connection, hours, models):
         models = [m for (m,) in connection.execute(
             "SELECT DISTINCT model FROM requests WHERE time >= ? AND (attempts LIKE ? OR error LIKE ?)",
             (since, "%" + OVERLOAD + "%", "%" + OVERLOAD + "%"))]
-    first = connection.execute("SELECT MIN(time) FROM requests WHERE time >= ? AND attempts LIKE ?", (since, '%"header_ms"%')).fetchone()
+    first = connection.execute("SELECT MIN(time) FROM requests WHERE attempts LIKE ?", ('%"header_ms"%',)).fetchone()
     HEADER_SINCE[0] = first[0] if first and first[0] is not None else None
     groups, skipped = collections.defaultdict(list), collections.Counter()
     # 码 14 尝试的次数（overload 为全部，recorded 为不早于 HEADER_SINCE 完成、由记 header_ms 的版本写下的请求里的，即下面比例的分母）、
@@ -929,9 +930,9 @@ def header_lines(headers, early, hours):
         guess = ("以过载结束、超过 %gs 的尝试按“上游接下之后才报（接下耗时按 0）”估计提前判定与撤回（偏多；非流式请求输出中途过载后丢弃重发的"
                  "尝试分不出来，同样估计），其他失败的尝试（429、连接断开、首事件超时等）不估计、不提前判定" % early)
         if HEADER_SINCE[0] is None:
-            scope = "账本的尝试记录没有 header_ms（升级前的版本没有记），" + guess
+            scope = "账本里没有带 header_ms 的尝试记录（升级前的版本没有记，或升级以来没有接下之后才失败的尝试），按升级前的版本处理：" + guess
         elif HEADER_SINCE[0] > int(time.time() * 1000 - hours * 3600 * 1000) + 60000:
-            scope = "%s 以前完成的请求没有 header_ms（升级前的版本），其中%s；之后完成的请求按 header_ms" % (since_text, guess)
+            scope = "%s（账本里第一条带 header_ms 的记录）以前完成的请求按升级前的版本处理，其中%s；之后完成的请求按 header_ms" % (since_text, guess)
         else:
             scope = "失败的尝试按 header_ms"
         lines.append("提前判定的估计：%s；成功的尝试账本里没有接下耗时，按 0 估计（偏乐观）" % scope)
@@ -1079,6 +1080,18 @@ def scenarios(requests, headers, hours):
         gate.retract(62.0, 1, carried=True)
         check("更新的提前判定之后较早的请求过载：不撤回、记录留着", dict(gate.carried) == {"之后已有请求成功": 1} and
               gate.state == "normal" and gate.marker is not None and gate.marker[0] == 2)
+        # 较早的提前判定收到首个事件（真实的成功）之后，更新的那个提前判定随后过载：记录已清掉，不撤回
+        gate = Gate(defaults)
+        gate.trip(0.0, 0)
+        gate.admit(16.0, 1)
+        gate.accepted(21.0, 1, "a", 16.0)
+        gate.trip(25.0, 0)
+        gate.admit(41.0, 2)
+        gate.accepted(46.0, 2, "b", 41.0)
+        gate.confirm(47.0, 1)
+        gate.retract(48.0, 2)
+        check("较早的提前判定收到首个事件之后更新的那个过载：不撤回、正常", dict(gate.misjudged) == {"之后已有请求成功": 1} and
+              gate.state == "normal")
     finally:
         HEADER_SINCE[0] = saved
     # 合成账本的 /pro（第 5 到 8 小时的热段有 429 之后过载的请求）按默认的试探规则回放

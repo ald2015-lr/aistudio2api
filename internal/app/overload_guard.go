@@ -48,9 +48,11 @@ import (
 //     默认 15s 最长 2 分钟不会）时暂停期间同样没有尝试，解除后要按解除后的样本重新攒够数才再次成立（levelHold 内级别照旧沿用）；只收紧时
 //     过载中的键遇到这样的空档，下一次观测按样本不够退出
 //
-// 刹车（OVERLOAD_PAUSE>0，闸门见 probe_gate.go）：条件成立即暂停新请求 PAUSE·2^级别（级别 0～maxLevel），到期后第一个请求做试探，
-// 失败翻倍、成功解除、没有过载证据就结束即解除不翻倍，认领后 probeHardCap 没有结论即解除，到期后 idleRelease 没有请求即解除（级别清掉，
-// 之后再成立从第 0 级、按 lowerTrip 起算）；任何成功立即解除。
+// 刹车（OVERLOAD_PAUSE>0，闸门见 probe_gate.go）：条件成立即暂停新请求 PAUSE·2^级别（级别 0～maxLevel），到期后的请求领票试探（同时最多
+// probeConcurrency 个）：有成功即解除；一个过载时其余仍在途就先记下、不再发票，都过载、其余都没有过载证据就结束或认领后 probeHardCap 仍没有
+// 结论时，这一轮有过载即翻倍、没有即解除不翻倍；试探这次发送上游接下后 probeAcceptGrace 内没有报过载即提前判定成功（observeAccepted），
+// 之后在首个事件之前过载时撤回（retractAccepted）。到期后 idleRelease 没有请求即解除（级别清掉，之后再成立从第 0 级、按 lowerTrip 起算）；
+// 任何成功立即解除。
 // 只收紧（OVERLOAD_PAUSE=0、OVERLOAD_RETRY>0）：条件成立时键进入“过载中”（hot），不拒绝请求，只让请求过载后最多再换 OVERLOAD_RETRY 个账号；
 // 之后任一观测后条件（下界 lowerRetrip）不成立即退出，idleRelease 内没有任何观测（客户端因持续失败停止调用等）也退出（之后再进入按 lowerTrip，
 // 与刹车的空闲解除相同），不一直停在过载中。
@@ -233,7 +235,7 @@ type overloadKey struct {
 	tripInherited bool
 	// accepted 为最近一次提前判定成功、闸门因它解除的试探票号（0 为没有），acceptedLevel 为那次解除时的级别，acceptedDeadline 为那一轮试探的
 	// 兜底时刻（零值为不设）：那次发送随后在首个事件之前过载时按 acceptedLevel+1 撤回（见 retractAccepted）；任何一次真实的成功清掉它。
-	// successes 为真实成功的次数（observeSuccess 递增，在它调用闸门的 Succeeded 之前）：提前判定与撤回在闸门的锁内核对它，期间有真实的成功
+	// successes 为真实成功的次数（observeSuccess 与 confirmAccepted 递增，在它们调用闸门的 Succeeded 之前）：提前判定与撤回在闸门的锁内核对它，期间有真实的成功
 	// （它的 Succeeded 可能还没轮到）时不记撤回用的记录、不撤回
 	accepted         uint64
 	acceptedLevel    int
@@ -625,15 +627,17 @@ func (guard *overloadGuard) observeAccepted(account string, request string, star
 	return clears, ok
 }
 
-// confirmAccepted 记提前判定成功的那次发送收到首个上游事件（或被非流式交出前扣住）：样本已在提前判定时记过，这里只清掉撤回用的记录，
-// 并按试探成功让闸门处理（这期间又成立的暂停随之解除）
+// confirmAccepted 记提前判定成功的那次发送收到首个上游事件（或被非流式交出前扣住）：样本已在提前判定时记过，不再记；这是一次真实的成功，
+// 与 observeSuccess 一样清掉撤回用的记录（不论是不是这张票的：同一键更新的提前判定也不再撤回）、递增 successes（撤回在闸门里的核对看得到），
+// 再按试探成功让闸门处理（这期间又成立的暂停随之解除）
 func (guard *overloadGuard) confirmAccepted(ticket *gateTicket) {
 	if guard == nil || !guard.enabled.Load() || ticket == nil {
 		return
 	}
 	guard.mu.Lock()
-	if key := guard.keys[ticket.key]; key != nil && key.accepted == ticket.id {
+	if key := guard.keys[ticket.key]; key != nil {
 		key.accepted = 0
+		key.successes++
 	}
 	guard.mu.Unlock()
 	guard.gate.Succeeded(ticket.key, overloadReleaseWhy(overloadOriginProbe))
@@ -642,8 +646,9 @@ func (guard *overloadGuard) confirmAccepted(ticket *gateTicket) {
 // retractAccepted 撤回一次提前判定成功：那次发送随后在首个事件之前以过载结束，或它没有收到首个事件就以别的错误结束、本请求之后在票所属
 // 分区的第一个过载（after 为那次发送上游接下到这次过载的时长；clears 为提前判定时 observeAccepted 返回的）。刹车设置没有改过（clears 相同）、
 // 记录仍在（之后没有真实的成功、没有更新的提前判定）且没过那一轮试探的兜底时刻时，按解除时的级别 +1 暂停（键正常时进入新的一段，已因窗口
-// 再次成立、级别更低时升上去，见 probeGate.Escalate；在闸门的锁内再核对一次期间没有真实的成功、刹车设置没有改过），与这张票没有提前判定、按试探失败翻倍的
-// 结果相同；否则不处理。写一行运行日志（logDurable），返回处理的说法与是否暂停了
+// 再次成立、级别更低时升上去，见 probeGate.Escalate；在闸门的锁内再核对一次期间没有真实的成功、刹车设置没有改过），一轮只有这一张票时与
+// 它没有提前判定、按试探失败翻倍的结果相同（多张票时的不同见 docs/development.md 的“刹车”）；否则不处理。写一行运行日志（logDurable），
+// 返回处理的说法与是否暂停了
 func (guard *overloadGuard) retractAccepted(ticket *gateTicket, request string, after time.Duration, clears uint64) (string, bool) {
 	if guard == nil || !guard.enabled.Load() || ticket == nil {
 		return "", false
