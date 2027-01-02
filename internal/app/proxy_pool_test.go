@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Mag1cFall/AIStudio2API/internal/aistudio"
@@ -1534,6 +1535,95 @@ func TestProxyPoolCheck(t *testing.T) {
 	}) {
 		t.Fatal("上一次结束后应能再次检查")
 	}
+}
+
+// TestProxyPoolCheckUnchecked 端口多、总期限 5 分钟内查不完时，还没轮到与到时正在检查的端口记为未检查：不算失败、不计入已检查数，
+// 期限之内真正失败的端口照旧列为失败（按假时钟走）
+func TestProxyPoolCheckUnchecked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, registry := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
+		pool.configure(staticProxyPool(10001, 12000), "", 10)
+		var probes atomic.Int32
+		// 每个端口 2.1 秒：10 个并发在 5 分钟里查完 142 轮（1420 个），第 143 轮的 10 个查到一半到时
+		probe := func(ctx context.Context, upstream string) api.ProxyTestProbe {
+			probes.Add(1)
+			select {
+			case <-ctx.Done():
+				return api.ProxyTestProbe{Error: "连接上游代理超时"}
+			case <-time.After(2100 * time.Millisecond):
+			}
+			if strings.HasSuffix(upstream, ":10007") {
+				return api.ProxyTestProbe{Error: "连接上游代理超时"}
+			}
+			return api.ProxyTestProbe{IP: upstream[strings.LastIndex(upstream, ":")+1:]}
+		}
+		if !pool.startCheck(t.Context(), staticProxyPool(10001, 12000), probe) {
+			t.Fatal("应启动检查")
+		}
+		time.Sleep(proxyPoolCheckBudget + time.Second)
+		synctest.Wait()
+		check := pool.status().Check
+		if check.Running || check.Total != 2000 || check.Done != 1420 || check.OK != 1419 || check.DistinctIPs != 1419 ||
+			check.Unchecked != 580 || check.UncheckedFrom != 11421 {
+			t.Fatalf("检查结果 = %+v", check)
+		}
+		if len(check.Failed) != 1 || check.Failed[0].Port != 10007 {
+			t.Fatalf("只有真正失败的端口算失败：%+v", check.Failed)
+		}
+		if probes.Load() != 1430 {
+			t.Fatalf("到时之后不应再检查：检查了 %d 个端口", probes.Load())
+		}
+		if countProxyPoolLogs(registry, "IP 池检查完成 | 出口=http://isp.example.com | 端口=2000 | 成功=1419 | 不同 IP=1419 | 重复=0 组 | 失败=1 | 未检查=580（从端口 11421 起） | 耗时=") != 1 {
+			t.Fatalf("检查日志：%v", proxyPoolLogLines(registry))
+		}
+	})
+}
+
+// TestProxyPoolCheckHungPort 接受连接之后一直没有回应的坏端口到自己的期限就按失败记：不占着并发到总期限，也不混进未检查
+func TestProxyPoolCheckHungPort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
+		pool.configure(staticProxyPool(10001, 10100), "", 10)
+		// 10003～10012 共 10 个端口没有回应，正好占满并发
+		probe := func(ctx context.Context, upstream string) api.ProxyTestProbe {
+			port := upstream[strings.LastIndex(upstream, ":")+1:]
+			if port >= "10003" && port <= "10012" {
+				<-ctx.Done()
+				return api.ProxyTestProbe{Error: "连接上游代理超时"}
+			}
+			return api.ProxyTestProbe{IP: port}
+		}
+		if !pool.startCheck(t.Context(), staticProxyPool(10001, 10100), probe) {
+			t.Fatal("应启动检查")
+		}
+		time.Sleep(proxyProbeTimeout + time.Second)
+		synctest.Wait()
+		check := pool.status().Check
+		if check.Running || check.Done != 100 || check.OK != 90 || len(check.Failed) != 10 || check.Failed[0].Port != 10003 || check.Unchecked != 0 {
+			t.Fatalf("检查结果 = %+v", check)
+		}
+	})
+}
+
+// TestProxyPoolCheckLateResult 总期限刚过、正在检查的端口拿到了出口 IP：照常算成功，不算未检查
+func TestProxyPoolCheckLateResult(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool, _ := newTestProxyPool(t, newProxyPoolTestClock(), "", "")
+		pool.configure(staticProxyPool(10001, 10012), "", 10)
+		probe := func(_ context.Context, upstream string) api.ProxyTestProbe {
+			time.Sleep(proxyPoolCheckBudget + time.Millisecond)
+			return api.ProxyTestProbe{IP: upstream[strings.LastIndex(upstream, ":")+1:]}
+		}
+		if !pool.startCheck(t.Context(), staticProxyPool(10001, 10012), probe) {
+			t.Fatal("应启动检查")
+		}
+		time.Sleep(proxyPoolCheckBudget + time.Second)
+		synctest.Wait()
+		check := pool.status().Check
+		if check.Running || check.Done != 10 || check.OK != 10 || len(check.Failed) != 0 || check.Unchecked != 2 || check.UncheckedFrom != 10011 {
+			t.Fatalf("检查结果 = %+v", check)
+		}
+	})
 }
 
 // checkProxyPoolInvariants 断言 IP 池的不变量（P20）：持有计数等于活动租约数；同一端口不同账户只在共用时同时持有；

@@ -152,7 +152,8 @@ type AdminProxyPoolAssignment struct {
 }
 
 // AdminProxyPoolCheck 为最近一次“检查全部端口”（只走后台请求路径）：Done 为已检查的端口数，OK 为拿到出口 IP 的端口数，
-// DistinctIPs 为其中不同 IP 的个数；Duplicates 为出口 IP 相同的端口组（最多 20 组），Failed 为失败的端口（最多 50 个，错误已脱敏）
+// DistinctIPs 为其中不同 IP 的个数；Duplicates 为出口 IP 相同的端口组（最多 20 组），Failed 为失败的端口（最多 50 个，错误已脱敏）。
+// Unchecked 为总期限（5 分钟）到时还没轮到或正在检查、没有结论的端口数，UncheckedFrom 为其中最小的端口：不计入 Done，也不算失败
 type AdminProxyPoolCheck struct {
 	Running     bool                      `json:"running"`
 	StartedAt   time.Time                 `json:"started_at"`
@@ -163,6 +164,9 @@ type AdminProxyPoolCheck struct {
 	DistinctIPs int                       `json:"distinct_ips"`
 	Duplicates  []AdminProxyPoolDuplicate `json:"duplicates,omitempty"`
 	Failed      []AdminProxyPoolFailure   `json:"failed,omitempty"`
+
+	Unchecked     int `json:"unchecked,omitempty"`
+	UncheckedFrom int `json:"unchecked_from,omitempty"`
 }
 
 // AdminProxyPoolDuplicate 为出口 IP 相同的一组端口

@@ -53,12 +53,15 @@ func (pool *proxyPool) startCheck(ctx context.Context, cfg config.ProxyPool, pro
 	return true
 }
 
-// runCheck 执行一次检查：结果按端口记下出口 IP，出口 IP 相同的端口归为重复组；错误按该端口的上游脱敏
+// runCheck 执行一次检查：结果按端口记下出口 IP，出口 IP 相同的端口归为重复组；错误按该端口的上游脱敏。总期限到时之后
+// 不再检查，还没轮到与正在检查、没有拿到出口 IP 的端口记为未检查：它们没有结论，不算失败（端口多时 5 分钟查不完，原先会被逐个记成连接超时）。
+// 每个端口另有自己的期限（proxyProbeTimeout）：接受隧道之后一直没有回应的坏端口按失败记，不会占着一个并发到总期限、最后混进未检查
 func (pool *proxyPool) runCheck(ctx context.Context, check *api.AdminProxyPoolCheck, endpoint string, start int, urls []string,
 	probe func(context.Context, string) api.ProxyTestProbe) {
 	ctx, cancel := context.WithTimeout(ctx, proxyPoolCheckBudget)
 	defer cancel()
 	results := make([]api.ProxyTestProbe, len(urls))
+	checked := make([]bool, len(urls))
 	indexes := make(chan int)
 	var wait sync.WaitGroup
 	for worker := 0; worker < min(proxyPoolCheckConcurrency, len(urls)); worker++ {
@@ -66,12 +69,20 @@ func (pool *proxyPool) runCheck(ctx context.Context, check *api.AdminProxyPoolCh
 		go func() {
 			defer wait.Done()
 			for index := range indexes {
-				result := probe(ctx, urls[index])
+				if ctx.Err() != nil {
+					continue
+				}
+				probeCtx, cancelProbe := context.WithTimeout(ctx, proxyProbeTimeout)
+				result := probe(probeCtx, urls[index])
+				cancelProbe()
+				if result.IP == "" && ctx.Err() != nil {
+					continue
+				}
 				result.Error = limitProbeError(proxyrelay.Scrub(result.Error, urls[index]))
 				if result.IP == "" && result.Error == "" {
 					result.Error = "没有拿到出口 IP"
 				}
-				results[index] = result
+				results[index], checked[index] = result, true
 				pool.mu.Lock()
 				check.Done++
 				if result.IP != "" {
@@ -89,8 +100,16 @@ func (pool *proxyPool) runCheck(ctx context.Context, check *api.AdminProxyPoolCh
 
 	byIP := make(map[string][]int)
 	var failed []api.AdminProxyPoolFailure
+	unchecked, uncheckedFrom := 0, 0
 	for index, result := range results {
 		port := start + index
+		if !checked[index] {
+			if unchecked == 0 {
+				uncheckedFrom = port
+			}
+			unchecked++
+			continue
+		}
 		if result.IP == "" {
 			failed = append(failed, api.AdminProxyPoolFailure{Port: port, Error: result.Error})
 			continue
@@ -120,16 +139,20 @@ func (pool *proxyPool) runCheck(ctx context.Context, check *api.AdminProxyPoolCh
 	check.DistinctIPs = len(byIP)
 	check.Duplicates = duplicates
 	check.Failed = failed
+	check.Unchecked, check.UncheckedFrom = unchecked, uncheckedFrom
 	elapsed := finished.Sub(check.StartedAt).Round(time.Second)
 	total, ok := check.Total, check.OK
 	pool.checkRunning = false
 	pool.mu.Unlock()
 
-	level := "INFO"
-	if duplicateGroups > 0 || failedCount > 0 {
+	level, rest := "INFO", ""
+	if duplicateGroups > 0 || failedCount > 0 || unchecked > 0 {
 		level = "WARN"
 	}
+	if unchecked > 0 {
+		rest = fmt.Sprintf(" | 未检查=%d（从端口 %d 起）", unchecked, uncheckedFrom)
+	}
 	pool.emit([]proxyPoolLog{{source: "service", level: level, message: fmt.Sprintf(
-		"IP 池检查完成 | 出口=%s | 端口=%d | 成功=%d | 不同 IP=%d | 重复=%d 组 | 失败=%d | 耗时=%s",
-		endpoint, total, ok, len(byIP), duplicateGroups, failedCount, elapsed)}})
+		"IP 池检查完成 | 出口=%s | 端口=%d | 成功=%d | 不同 IP=%d | 重复=%d 组 | 失败=%d%s | 耗时=%s",
+		endpoint, total, ok, len(byIP), duplicateGroups, failedCount, rest, elapsed)}})
 }

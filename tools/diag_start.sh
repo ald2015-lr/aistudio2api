@@ -105,7 +105,10 @@ if pool:
         print(f"  裸 429 多的端口 {port.get('port')}：{port.get('rate_limited')} 次 / {port.get('accounts')} 个账号")
     check = pool.get("check")
     if check:
-        print("  最近一次检查全部端口：" + json.dumps(check, ensure_ascii=False)[:300])
+        print("  最近一次检查全部端口：" + json.dumps({k: v for k, v in check.items() if k not in ("duplicates", "failed")}, ensure_ascii=False))
+        for key, name in (("failed", "失败的端口"), ("duplicates", "出口 IP 相同的端口")):
+            if check.get(key):
+                print(f"    {name}：" + json.dumps(check[key], ensure_ascii=False)[:300])
     # fixed 为 IP 池固定分配（PROXY_POOL_FIXED=true）的状态：开启且模式不为关闭时才有，只有端口号与计数
     fixed = pool.get("fixed")
     if isinstance(fixed, dict) and fixed.get("mode") == "static":

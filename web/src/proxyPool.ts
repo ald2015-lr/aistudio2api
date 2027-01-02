@@ -1,6 +1,7 @@
 // IP 池的界面辅助：组合校验与容量估算只用于设置页提示与提交前的检查，最终以服务端 ProxyPool.Validate 为准
 import type { TranslationKey } from '@/i18n'
 import type {
+  ProxyPoolCheck,
   ProxyPoolConfig,
   ProxyPoolFixedAuto,
   ProxyPoolFixedStatus,
@@ -256,4 +257,14 @@ export function fixedPerPort(
   }
   const base = Math.floor(accounts / ports)
   return { min: base, max: accounts % ports === 0 ? base : base + 1 }
+}
+
+// uncheckedStart 返回上次“检查全部端口”没查完时接着查的起始端口：没有没查到的端口、或它已不在现在填的端口段里时为 0
+export function uncheckedStart(
+  check: ProxyPoolCheck | null,
+  pool: Pick<ProxyPoolConfig, 'port_start' | 'port_end'>,
+): number {
+  if (check === null || check.running || (check.unchecked ?? 0) <= 0) return 0
+  const from = check.unchecked_from ?? 0
+  return from >= pool.port_start && from <= pool.port_end ? from : 0
 }

@@ -1755,7 +1755,10 @@ const zhCN = {
   'settings.proxyPoolCheckBusy': '上一次检查还没有结束，进度见下方',
   'settings.proxyPoolCheckDone':
     '检查完成（{time}）：{total} 个端口，成功 {ok}，不同 IP {distinct}，失败 {failed}',
-  'settings.proxyPoolCheckAllDistinct': '全部端口的出口 IP 互不相同',
+  'settings.proxyPoolCheckUnchecked':
+    '另有 {count} 个端口没有检查到（从 {port} 起），不算失败：一次最长检查 5 分钟。接着查只查剩下的端口，结果会换成那一段的。',
+  'settings.proxyPoolCheckContinue': '从 {port} 接着查',
+  'settings.proxyPoolCheckAllDistinct': '这次检查的端口出口 IP 互不相同',
   'settings.proxyPoolCheckDuplicates': '出口 IP 相同的端口（{count} 组）：',
   'settings.proxyPoolCheckFailed': '失败的端口（{count} 个）：',
   'settings.proxyPoolStatusStatic':
@@ -4384,7 +4387,10 @@ const en: Record<TranslationKey, string> = {
   'settings.proxyPoolCheckBusy': 'The previous check is still running; see its progress below',
   'settings.proxyPoolCheckDone':
     'Check finished ({time}): {total} ports, {ok} succeeded, {distinct} distinct IPs, {failed} failed',
-  'settings.proxyPoolCheckAllDistinct': 'Every port has a different exit IP',
+  'settings.proxyPoolCheckUnchecked':
+    '{count} more ports were not checked (from {port} on) and do not count as failed: one check runs for up to 5 minutes. Continuing checks only the remaining ports and replaces this result with theirs.',
+  'settings.proxyPoolCheckContinue': 'Continue from {port}',
+  'settings.proxyPoolCheckAllDistinct': 'The ports checked this time all have different exit IPs',
   'settings.proxyPoolCheckDuplicates': 'Ports sharing an exit IP ({count} groups):',
   'settings.proxyPoolCheckFailed': 'Failed ports ({count}):',
   'settings.proxyPoolStatusStatic':

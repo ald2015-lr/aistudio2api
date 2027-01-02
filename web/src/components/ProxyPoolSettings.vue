@@ -24,6 +24,7 @@ import {
   proxyPoolProblem,
   proxyPoolProblemKey,
   slotLabel,
+  uncheckedStart,
 } from '@/proxyPool'
 import type {
   ProxyPoolAutoReplaced,
@@ -794,14 +795,20 @@ const checkAllDistinct = computed(() => {
   )
 })
 
-// startCheck 让服务端在后台逐个检查端口段里每个端口的出口 IP；进度与结果经状态接口更新
-async function startCheck(): Promise<void> {
+// continuePort 为上次没查完时接着查的起始端口（0 表示不能接着查）
+const continuePort = computed(() => uncheckedStart(check.value, model.value))
+
+// startCheck 让服务端在后台逐个检查端口段里每个端口的出口 IP；进度与结果经状态接口更新。from 为接着上次没查完的地方查时的起始端口：
+// 只用在这次检查的请求里，不改输入框（端口输入框失焦就会保存，改了会缩小正在用的端口段）
+async function startCheck(from = 0): Promise<void> {
   if (checkDisabled.value) return
   checkError.value = ''
   checkStarting.value = true
   const previous = check.value?.started_at ?? ''
   try {
-    await api.checkProxyPool(cloneProxyPool(model.value))
+    const pool = cloneProxyPool(model.value)
+    if (from > 0) pool.port_start = from
+    await api.checkProxyPool(pool)
     clearPending()
     // 状态接口可能在请求返回前就已经带上了新的检查
     if ((check.value?.started_at ?? '') === previous) {
@@ -1072,7 +1079,7 @@ onBeforeUnmount(clearPending)
           :disabled="checkDisabled"
           :aria-busy="checkRunning"
           @mousedown.prevent
-          @click="startCheck"
+          @click="startCheck()"
         >
           <UiIcon v-if="checkRunning" name="spinner" :size="12" />
           {{ t('settings.proxyPoolCheck') }}
@@ -1138,6 +1145,25 @@ onBeforeUnmount(clearPending)
                 failed: Math.max(0, check.done - check.ok),
               })
             }}
+          </div>
+          <div v-if="(check.unchecked ?? 0) > 0" class="mt-1 text-xs text-yellow-400">
+            {{
+              tf('settings.proxyPoolCheckUnchecked', {
+                count: check.unchecked ?? 0,
+                port: check.unchecked_from ?? 0,
+              })
+            }}
+            <button
+              v-if="continuePort > 0"
+              class="btn btn-sm ml-2"
+              type="button"
+              :disabled="checkDisabled"
+              :aria-busy="checkRunning"
+              @mousedown.prevent
+              @click="startCheck(continuePort)"
+            >
+              {{ tf('settings.proxyPoolCheckContinue', { port: continuePort }) }}
+            </button>
           </div>
           <div v-if="checkAllDistinct" class="mt-1 text-xs text-green-400">
             {{ t('settings.proxyPoolCheckAllDistinct') }}

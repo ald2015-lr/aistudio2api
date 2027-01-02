@@ -843,7 +843,8 @@ export interface ProxyPoolFailure {
 }
 
 // ProxyPoolCheck 为最近一次“检查全部端口”（只走后台请求路径）：done 为已检查的端口数，ok 为拿到出口 IP 的端口数，
-// distinct_ips 为其中不同 IP 的个数；duplicates 最多 20 组，failed 最多 50 个
+// distinct_ips 为其中不同 IP 的个数；duplicates 最多 20 组，failed 最多 50 个。unchecked 为 5 分钟到时还没有结论的端口数（不计入 done，
+// 不算失败），unchecked_from 为其中最小的端口
 export interface ProxyPoolCheck {
   running: boolean
   started_at: string
@@ -854,6 +855,8 @@ export interface ProxyPoolCheck {
   distinct_ips: number
   duplicates?: ProxyPoolDuplicate[]
   failed?: ProxyPoolFailure[]
+  unchecked?: number
+  unchecked_from?: number
 }
 
 // ProxyPoolPauseReason 为固定分配下端口暂停使用的原因：cooling_upstream（连续出口连不通的冷却）、cooling_rate_limited（不同账号返回
