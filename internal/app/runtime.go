@@ -6735,6 +6735,8 @@ func (service *trackedService) generateForModel(
 		}
 		trace.StartAttempt(accountLabel, string(lease.Channel()))
 		attemptStartedAt := time.Now()
+		// 模型过载试探：上一次尝试提前判定成功之后没有得到结论就结束的，留给之后的尝试（见 overloadRun.beginAttempt）
+		overload.beginAttempt()
 		api.SetAccessLogChannel(requestCtx, string(lease.Channel()))
 		api.SetAccessLogTarget(requestCtx, modelID, accountLabel)
 		if relay == nil {
@@ -7102,8 +7104,6 @@ func (service *trackedService) generateForModel(
 				})
 				probe.succeeded()
 			}, overload.acceptGrace(leasePartition, request.AccountID, attemptStartedAt, sentSync))
-			// 模型过载试探提前判定成功之后，这次发送在首个事件之前以过载结束：撤回（见 overloadRun.acceptEnd，先于下面计入这次过载）
-			overload.acceptEnd(err, requestCtx.Err() == nil)
 			if firstEventDelayed && err == nil {
 				arrived := "上游首事件到达"
 				switch {
@@ -7309,7 +7309,8 @@ func (service *trackedService) generateForModel(
 			Account: accountLabel, Channel: string(lease.Channel()), Error: err.Error(),
 			DurationMS: time.Since(attemptStartedAt).Milliseconds(), Extra: borrowed,
 		}
-		if sentSync {
+		if sentSync && !replyHeld {
+			// 上游接下之后、首个事件之前失败（非流式交出前扣住过的发送已有事件，它的失败是输出中途，不记）
 			failedAttempt.HeaderMS = max(headerElapsed.Milliseconds(), 1)
 		}
 		if fallback != nil {
@@ -7765,7 +7766,11 @@ func (service *trackedService) generateForModel(
 		// 过载处出结论；再按收紧与刹车的规则决定是否不再换号：不再换号时不回原账号、不退避，循环后包装为过载快速失败。功能关闭时不做任何事；
 		// 出口判定照旧按上面的其他失败计入（不改口径）
 		overload.absorb(attemptPolicy)
-		if overload != nil && generated && requestCtx.Err() == nil && aistudio.ModelOverloadFailure(attemptErr) {
+		// countedOverload：这次失败计入过载判定。模型过载试探提前判定成功之后这次发送以它结束（还没有收到首个事件）时先撤回，以别的错误结束时
+		// 留给之后的尝试（见 overloadRun.acceptEnd；按上游已响应处理的错误已在上面由成功侧确认）
+		countedOverload := overload != nil && generated && requestCtx.Err() == nil && aistudio.ModelOverloadFailure(attemptErr)
+		overload.acceptEnd(countedOverload)
+		if countedOverload {
 			// 生成服务丢弃了扣住的非流式输出（输出中途的过载）：只计入比例，不计入过载耗时的估计
 			overload.overloadedFrom(leasePartition, request.AccountID, attemptPolicy.lastSend(attemptStartedAt), attemptErr,
 				attemptPolicy.takeDiscarded())

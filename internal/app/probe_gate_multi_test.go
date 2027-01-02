@@ -68,13 +68,13 @@ func TestProbeGateMultiDeferredFailure(t *testing.T) {
 			t.Fatal("已有失败后不再发新票")
 		}
 		deadline := harness.clock.Now().Add(30 * time.Second)
-		if level, at, ok := gate.ProbeAccepted(tickets[1], "试探提前判定成功"); !ok || level != 0 || !at.Equal(deadline) {
+		if level, at, ok := gate.ProbeAccepted(tickets[1], "试探提前判定成功", nil); !ok || level != 0 || !at.Equal(deadline) {
 			t.Fatalf("提前成功应解除并交回级别与兜底时刻：%d %v %v", level, at, ok)
 		}
 		if event := harness.lastEvent(); event.kind != gateReleased || event.level != 0 || event.failed != 1 || event.probes != 3 {
 			t.Fatalf("解除应保留级别 0、记下 1 次失败：%+v", event)
 		}
-		if _, _, ok := gate.ProbeAccepted(tickets[2], "旧票"); ok || gate.ProbeInconclusive(tickets[2], "旧票") {
+		if _, _, ok := gate.ProbeAccepted(tickets[2], "旧票", nil); ok || gate.ProbeInconclusive(tickets[2], "旧票") {
 			t.Fatal("解除之后的旧票不应再认")
 		}
 	})
@@ -126,10 +126,10 @@ func TestProbeGateAcceptedStale(t *testing.T) {
 	ticket := harness.claim(gateKeyNormal)
 	gate.Succeeded(gateKeyNormal, "进行中的请求成功")
 	gate.Trip(gateKeyNormal, 0)
-	if _, _, ok := gate.ProbeAccepted(ticket, "试探提前判定成功"); ok || gate.State(gateKeyNormal) != gatePaused {
+	if _, _, ok := gate.ProbeAccepted(ticket, "试探提前判定成功", nil); ok || gate.State(gateKeyNormal) != gatePaused {
 		t.Fatal("上一段的票不应解除新的一段")
 	}
-	if _, _, ok := gate.ProbeAccepted(nil, "nil"); ok {
+	if _, _, ok := gate.ProbeAccepted(nil, "nil", nil); ok {
 		t.Fatal("nil 票")
 	}
 }
@@ -138,21 +138,21 @@ func TestProbeGateAcceptedStale(t *testing.T) {
 func TestProbeGateEscalate(t *testing.T) {
 	harness := newGateHarness(t)
 	gate := harness.gate
-	if result := gate.Escalate(gateKeyNormal, 1, "撤回"); result != gateEscalateTripped || gate.State(gateKeyNormal) != gatePaused {
+	if result := gate.Escalate(gateKeyNormal, 1, "撤回", nil); result != gateEscalateTripped || gate.State(gateKeyNormal) != gatePaused {
 		t.Fatalf("正常时应进入新的一段：%d", result)
 	}
 	if event := harness.lastEvent(); event.kind != gateTripped || event.level != 1 || event.why != "撤回" ||
 		!event.until.Equal(harness.clock.Now().Add(30*time.Second)) {
 		t.Fatalf("成立事件：%+v", event)
 	}
-	if result := gate.Escalate(gateKeyNormal, 1, "撤回"); result != gateEscalateAlready {
+	if result := gate.Escalate(gateKeyNormal, 1, "撤回", nil); result != gateEscalateAlready {
 		t.Fatalf("已在级别 1：%d", result)
 	}
 	gate.Succeeded(gateKeyNormal, "进行中的请求成功")
 	gate.Trip(gateKeyNormal, 0)
 	harness.clock.Advance(15 * time.Second)
 	ticket := harness.claim(gateKeyNormal)
-	if result := gate.Escalate(gateKeyNormal, 2, "撤回"); result != gateEscalateRaised {
+	if result := gate.Escalate(gateKeyNormal, 2, "撤回", nil); result != gateEscalateRaised {
 		t.Fatalf("级别更低时应升上去：%d", result)
 	}
 	if event := harness.lastEvent(); event.kind != gateProbeFailed || event.level != 2 || event.why != "撤回" ||
@@ -162,12 +162,12 @@ func TestProbeGateEscalate(t *testing.T) {
 	if _, ok := gate.ProbeFailed(ticket); ok {
 		t.Fatal("升级后在途的票应作废")
 	}
-	if result := gate.Escalate(gateKeyNormal, 9, "撤回"); result != gateEscalateRaised || harness.lastEvent().level != defaultGateTestParams().maxLevel {
+	if result := gate.Escalate(gateKeyNormal, 9, "撤回", nil); result != gateEscalateRaised || harness.lastEvent().level != defaultGateTestParams().maxLevel {
 		t.Fatalf("级别不超过 maxLevel：%d %+v", result, harness.lastEvent())
 	}
 	harness.setParams(func(params *gateParams) { params.base = 0 })
 	gate.ClearAll("设置关闭")
-	if result := gate.Escalate(gateKeyNormal, 1, "撤回"); result != gateEscalateOff || gate.State(gateKeyNormal) != gateNormal {
+	if result := gate.Escalate(gateKeyNormal, 1, "撤回", nil); result != gateEscalateOff || gate.State(gateKeyNormal) != gateNormal {
 		t.Fatalf("闸门关闭时不变：%d", result)
 	}
 }

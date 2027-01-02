@@ -173,7 +173,7 @@ func TestOverloadAcceptStaleTicket(t *testing.T) {
 }
 
 // 3 个试探同时在途：第 4 个请求被拒绝；一个 1s 流尾码 14（只记下、不翻倍，换号再试），另两个 20s 才出正文：5s 时按提前判定解除，
-// 解除行写明其中 1 次过载，没有翻倍
+// 解除行写明最后一轮 1 次过载，没有翻倍
 func TestOverloadMultiProbeAccepted(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		transport := &heldTransport{script: func(index int) []heldStep {
@@ -201,7 +201,7 @@ func TestOverloadMultiProbeAccepted(t *testing.T) {
 				t.Fatalf("试探 status=%d", response.status)
 			}
 		}
-		if state != gateNormal || overloadLogged(env.service, "原因=试探提前判定成功", "试探=3 次（其中 1 次过载）") != 1 ||
+		if state != gateNormal || overloadLogged(env.service, "原因=试探提前判定成功", "试探=3 次（最后一轮 1 次过载）") != 1 ||
 			overloadLogged(env.service, "模型过载试探失败") != 0 || overloadLogged(env.service, "模型过载暂停解除") != 1 {
 			t.Fatalf("状态 %d；解除 %d 行；失败 %d 行", state, overloadLogged(env.service, "模型过载暂停解除"), overloadLogged(env.service, "模型过载试探失败"))
 		}
@@ -289,7 +289,7 @@ func TestOverloadAcceptRetract(t *testing.T) {
 		harness := newOverloadHarness(t, params, 1, 15*time.Second)
 		probe := acceptProbe(t, harness, 1)
 		harness.clock.Advance(3 * time.Second)
-		probe.acceptEnd(overloadRPC(), true)
+		probe.acceptEnd(true)
 		if state := harness.guard.gate.State(key); state != gatePaused || !probe.probeFailed || probe.acceptOpen {
 			t.Fatalf("应重新暂停：%d %v", state, probe.probeFailed)
 		}
@@ -305,7 +305,7 @@ func TestOverloadAcceptRetract(t *testing.T) {
 		harness.clock.Advance(time.Second)
 		harness.guard.gate.Trip(key, 0)
 		harness.clock.Advance(time.Second)
-		probe.acceptEnd(overloadRPC(), true)
+		probe.acceptEnd(true)
 		logs := harness.takeLogs()
 		if len(logsContaining(logs, "处理=暂停升到级别 1")) != 1 || len(logsContaining(logs, "模型过载试探失败，暂停延长")) != 1 ||
 			len(logsContaining(logs, "原因=试探提前判定有误")) != 1 {
@@ -316,7 +316,7 @@ func TestOverloadAcceptRetract(t *testing.T) {
 		harness := newOverloadHarness(t, params, 1, 15*time.Second)
 		probe := acceptProbe(t, harness, 0)
 		harness.guard.observeSuccess(pro, overloadTestModel, "ov-002@example.com", "req-other", harness.clock.Now(), overloadOriginInflight)
-		probe.acceptEnd(overloadRPC(), true)
+		probe.acceptEnd(true)
 		if harness.guard.gate.State(key) != gateNormal || probe.probeFailed ||
 			len(logsContaining(harness.takeLogs(), "处理=不处理（之后已有请求成功）")) != 1 {
 			t.Fatal("之后已有真实的成功时不撤回")
@@ -326,25 +326,34 @@ func TestOverloadAcceptRetract(t *testing.T) {
 		harness := newOverloadHarness(t, params, 1, 15*time.Second)
 		probe := acceptProbe(t, harness, 0)
 		harness.clock.Advance(harness.guard.params.probeHardCap)
-		probe.acceptEnd(overloadRPC(), true)
+		probe.acceptEnd(true)
 		if harness.guard.gate.State(key) != gateNormal || len(logsContaining(harness.takeLogs(), "处理=不处理（已过兜底时刻）")) != 1 {
 			t.Fatal("过了兜底时刻不撤回")
 		}
 	})
-	t.Run("不计入或不是过载", func(t *testing.T) {
+	t.Run("以别的错误结束", func(t *testing.T) {
+		// 那次发送以不计入判定的错误结束（不是过载、或请求已结束）：这时不撤回，留给本请求之后在票所属分区的第一个过载
 		harness := newOverloadHarness(t, params, 1, 15*time.Second)
 		probe := acceptProbe(t, harness, 0)
-		probe.acceptEnd(overloadRPC(), false)
-		probe.acceptEnd(overloadRPC(), true)
-		if harness.guard.gate.State(key) != gateNormal || len(logsContaining(harness.takeLogs(), "提前判定有误")) != 0 {
-			t.Fatal("请求已结束时不撤回，之后不再处理")
+		probe.acceptEnd(false)
+		probe.acceptEnd(true)
+		if harness.guard.gate.State(key) != gateNormal || !probe.acceptCarry || len(logsContaining(harness.takeLogs(), "提前判定有误")) != 0 {
+			t.Fatal("以别的错误结束时不撤回")
+		}
+		probe.overloaded(aistudio.PoolScopeUltra, "ov-009@example.com", harness.clock.Now(), overloadRPC())
+		if !probe.acceptCarry || harness.guard.gate.State(key) != gateNormal {
+			t.Fatal("别的分区的过载不撤回")
+		}
+		probe.overloaded(pro, "ov-002@example.com", harness.clock.Now(), overloadRPC())
+		if harness.guard.gate.State(key) != gatePaused || probe.acceptCarry || !probe.probeFailed ||
+			len(logsContaining(harness.takeLogs(), "处理=重新暂停（级别 1）")) != 1 {
+			t.Fatal("之后在票所属分区的第一个过载应撤回")
 		}
 	})
 	t.Run("确认", func(t *testing.T) {
 		harness := newOverloadHarness(t, params, 1, 15*time.Second)
 		probe := acceptProbe(t, harness, 0)
 		harness.guard.gate.Trip(key, 0)
-		probe.acceptEnd(nil, true)
 		probe.succeeded(pro, "ov-001@example.com", harness.clock.Now())
 		if harness.guard.gate.State(key) != gateNormal || probe.acceptOpen {
 			t.Fatal("确认应解除期间再次成立的暂停")

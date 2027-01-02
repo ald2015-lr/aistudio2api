@@ -42,11 +42,16 @@ type overloadRun struct {
 	ticket         *gateTicket
 	ticketResolved bool
 	probeFailed    bool
-	// headerAt 为这次尝试的 Generate 同步返回（上游接下：HTTP 200）的时刻，只在提前判定计时的尝试上有意义（见 acceptGrace）；acceptOpen 为这次
-	// 尝试的试探已提前判定成功（闸门已解除、样本已记），还没收到首个事件：收到时按确认处理（succeeded，不重复记样本），在首个事件之前以过载
-	// 结束时撤回（acceptEnd）
-	headerAt   time.Time
-	acceptOpen bool
+	// headerAt 为这次尝试的 Generate 同步返回（上游接下：HTTP 200）的时刻，只在提前判定计时的尝试上有意义（见 acceptGrace），acceptBase 为
+	// 那时键的真实成功次数（提前判定时核对，见 observeAccepted）；acceptOpen 为这次尝试的试探已提前判定成功（闸门已解除、样本已记），还没收到
+	// 首个事件：收到时按确认处理（succeeded，不重复记样本），在首个事件之前以过载结束时撤回（acceptEnd）。acceptCarry 为提前判定成功的那次
+	// 尝试没有收到首个事件、也不是以计入判定的过载结束（429、连接断开、首事件超时等，或之后改判为失败）：判定没有被证实，本请求之后在票所属
+	// 分区的第一个过载按撤回处理、第一个成功按试探成功（与这张票没有提前判定时相同）。acceptClears 为提前判定时的 clears（撤回时核对）
+	headerAt     time.Time
+	acceptBase   uint64
+	acceptOpen   bool
+	acceptCarry  bool
+	acceptClears uint64
 	// fallbackTarget 为按 MODEL_FALLBACKS 改用过来的目标模型的运行：被刹车挡下、过载快速失败或换号用尽仍过载时记为目标“不可用”，之后试下一个
 	// 目标或按源模型的错误结束（不是这个模型的 503），请求时间线照此写；最近一小时的计数不算它（见 overloadGuard.noteEnd）
 	fallbackTarget bool
@@ -208,6 +213,11 @@ func (run *overloadRun) overloadedFrom(partition aistudio.PoolScope, accountID s
 		run.accounts = make(map[string]struct{})
 	}
 	run.accounts[accountID] = struct{}{}
+	if run.acceptCarry && partition == run.ticket.key.partition {
+		// 提前判定成功的那次尝试没有收到首个事件就结束（不是过载）：这是这张票在所属分区的第一个过载，先撤回（在计入之前，与 acceptEnd 相同）
+		run.acceptCarry = false
+		run.retract(true)
+	}
 	var rpcError *aistudio.RPCError
 	errors.As(err, &rpcError)
 	run.guard.observeOverloadFrom(partition, run.model, accountID, run.requestID, started, rpcError, midOutput)
@@ -236,6 +246,10 @@ func (run *overloadRun) succeeded(partition aistudio.PoolScope, accountID string
 	case run.ticket != nil && !run.ticketResolved && partition == run.ticket.key.partition:
 		run.ticketResolved = true
 		origin = overloadOriginProbe
+	case run.acceptCarry && partition == run.ticket.key.partition:
+		// 提前判定成功的那次尝试没有收到首个事件就结束：这是这张票第一个真实的成功证据，按试探成功（记样本）
+		run.acceptCarry = false
+		origin = overloadOriginProbe
 	case run.probeFailed && partition == run.ticket.key.partition:
 		origin = overloadOriginProbeRetry
 	case run.bypass:
@@ -257,39 +271,65 @@ func (run *overloadRun) acceptGrace(partition aistudio.PoolScope, accountID stri
 		return firstEventGrace{}
 	}
 	run.headerAt = run.guard.clock()
+	run.acceptBase = run.guard.successCount(run.ticket.key)
 	return firstEventGrace{wait: grace, fire: func() { run.accepted(accountID, started) }}
+}
+
+// beginAttempt 在每次尝试开始时调用（本请求的协程）：上一次尝试提前判定成功之后既没有收到首个事件、也没有走到计入过载的地方（比如首个事件
+// 与首事件超时同时到、之后按超时失败，或失败后提前结束了那次尝试的处理）就结束了，转为 acceptCarry（判定没有被证实，留给之后的尝试）
+func (run *overloadRun) beginAttempt() {
+	if run != nil && run.acceptOpen {
+		run.acceptOpen, run.acceptCarry = false, true
+	}
 }
 
 // accepted 在本请求的协程里调用（firstGenerateEvent 等首个事件时到时）：上游接下这次发送后 probeAcceptGrace 内既没有报过载、也还没有
 // 首个事件，按试探成功出结论：票仍有效时闸门解除（级别保留）、这次发送的成功计入样本；票已作废时不记任何东西（之后照原规则）
 func (run *overloadRun) accepted(accountID string, started time.Time) {
-	if run.ticket == nil || run.ticketResolved || !run.guard.observeAccepted(accountID, run.requestID, started, run.ticket) {
+	if run.ticket == nil || run.ticketResolved {
 		return
 	}
-	run.ticketResolved, run.acceptOpen = true, true
+	clears, ok := run.guard.observeAccepted(accountID, run.requestID, started, run.ticket, run.acceptBase)
+	if !ok {
+		return
+	}
+	run.ticketResolved, run.acceptOpen, run.acceptClears = true, true, clears
 	run.note("service", "INFO", fmt.Sprintf("模型过载试探提前判定成功（上游已接下，%s内没有报过载），刹车解除 | 分区=%s",
 		gateSpanText(run.guard.params.probeAcceptGrace), overloadPartitionLabel(run.ticket.key.partition)))
 }
 
-// acceptEnd 在这次尝试等首个事件结束后调用（本请求的协程，err 为 firstGenerateEvent 的错误，counted 为请求仍在进行、这次的过载会计入判定）：
-// 提前判定成功的这次发送在首个事件之前以过载结束时撤回（见 overloadGuard.retractAccepted，在计入这次过载之前：窗口不会先按沿用的级别再次
-// 成立），撤回暂停了时之后再换的账号成功按“试探请求换号后成功”解除；收到首个事件（err 为 nil）时留给 succeeded 确认
-func (run *overloadRun) acceptEnd(err error, counted bool) {
-	if run == nil || !run.acceptOpen || err == nil {
+// acceptEnd 在这次尝试失败、按这次的错误计入过载判定之前调用（本请求的协程；overload 为这次失败计入判定的过载：请求仍在进行、这次已发往上游、
+// 错误是模型过载，与随后调用 overloadedFrom 的条件相同）。提前判定成功的这次发送以过载结束（还没有收到首个事件）时撤回（见
+// overloadGuard.retractAccepted，在计入这次过载之前：窗口不会先按沿用的级别再次成立），撤回暂停了时之后再换的账号成功按“试探请求换号后
+// 成功”解除；以别的错误结束时转为 acceptCarry。收到首个事件、或首个事件就是按上游已响应处理的错误（抗截断救不回、带已写输出的续写状态、
+// 工具约束违约）时已由 succeeded 确认，这里什么都不做
+func (run *overloadRun) acceptEnd(overload bool) {
+	if run == nil || !run.acceptOpen {
 		return
 	}
 	run.acceptOpen = false
-	if !counted || !aistudio.ModelOverloadFailure(err) {
+	if !overload {
+		run.acceptCarry = true
 		return
 	}
+	run.retract(false)
+}
+
+// retract 按撤回处理提前判定成功（carried 为那次发送以别的错误结束、这是本请求之后在票所属分区的第一个过载）：写请求时间线，撤回暂停了时
+// 之后再换的账号成功按“试探请求换号后成功”解除
+func (run *overloadRun) retract(carried bool) {
 	after := run.guard.clock().Sub(run.headerAt)
-	outcome, paused := run.guard.retractAccepted(run.ticket, run.requestID, after)
+	outcome, paused := run.guard.retractAccepted(run.ticket, run.requestID, after, run.acceptClears)
 	if outcome == "" {
-		// 刹车已关闭（设置为 0）：不撤回、不写
+		// 刹车已关闭（两项都为 0）：不撤回、不写
 		return
 	}
 	run.probeFailed = paused
-	run.note("service", "WARN", fmt.Sprintf("提前判定成功的试探随后过载（上游接下后 %s）| 处理=%s", overloadSpan(after), outcome))
+	head := "提前判定成功的试探随后过载"
+	if carried {
+		head = "提前判定成功的试探没有收到首个事件就结束，本请求随后又过载"
+	}
+	run.note("service", "WARN", fmt.Sprintf("%s（上游接下后 %s）| 处理=%s", head, overloadSpan(after), outcome))
 }
 
 // settle 在本请求结束（或改用其他模型）时给还没出结论的试探票记“没有过载证据”：解除刹车、不翻倍（why 为结束原因摘要）；幂等
