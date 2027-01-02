@@ -170,8 +170,8 @@ type RequestAttempt struct {
 	// Extra 为这次尝试的租约借自补充池（EXTRA_POOL）；其余尝试不出现（attempts 列按 JSON 存，不需要迁移）
 	Extra bool `json:"extra,omitempty"`
 	// HeaderMS 为从这次尝试开始到上游接下第一次发送（HTTP 200 与正确的内容类型，Generate 同步返回）的毫秒数：只在接下之后才失败的尝试里写
-	// （流尾的过载、首事件超时等），响应头就是错误（例如响应头 503）、没有发出或由续写循环发送的尝试不出现。DurationMS−HeaderMS 约为接下到
-	// 失败的间隔（含同账号重发）
+	// （流尾的过载、首事件超时等），响应头就是错误（例如响应头 503）、没有发出或由续写循环发送的尝试不出现；已有上游输出的失败（非流式交出前
+	// 扣住过的发送，抗截断救不回、带已写输出的续写状态、工具约束违约）也不出现。DurationMS−HeaderMS 约为接下到失败的间隔（含同账号重发）
 	HeaderMS int64 `json:"header_ms,omitempty"`
 }
 

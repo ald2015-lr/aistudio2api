@@ -38,7 +38,8 @@ type overloadRun struct {
 	// decision 为入口判断（刹车中时闸门给出的结果：拒绝或领票时写请求时间线）
 	decision gateDecision
 	// ticket 为本请求领到的试探票，ticketResolved 为已出结论（票所属分区的第一个过载或成功，或结束时没有证据）；probeFailed 为结论是
-	// 过载（闸门已按试探失败让暂停翻倍）：之后本请求按收紧规则再换的账号在票所属分区成功时，解除原因写“试探请求换号后成功”
+	// 过载（闸门已记下这次试探失败：其余票在途时只记下，否则已让暂停翻倍；提前判定被撤回、重新暂停时也是）：之后本请求按收紧规则再换的账号在
+	// 票所属分区成功时，解除原因写“试探请求换号后成功”
 	ticket         *gateTicket
 	ticketResolved bool
 	probeFailed    bool
@@ -227,9 +228,9 @@ func (run *overloadRun) overloadedFrom(partition aistudio.PoolScope, accountID s
 	}
 }
 
-// succeeded 记本请求的一次成功（收到首个上游事件）：该分区在刹车中即解除，原因按来源（试探票所属分区的第一个证据为试探成功；试探的第一个
-// 过载已让暂停翻倍、按收紧规则再换的账号在票所属分区成功为试探请求换号后成功，级别照旧保留；排查或指定账号的请求为排查请求成功，其余为
-// 进行中的请求成功）；试探票随之出结论
+// succeeded 记本请求的一次成功（收到首个上游事件）：该分区在刹车中即解除，原因按来源（试探票所属分区的第一个证据为试探成功，提前判定没有
+// 得到证实之后的第一个成功也是；试探的过载已记下或已让暂停翻倍、按收紧规则再换的账号在票所属分区成功为试探请求换号后成功，级别照旧保留；
+// 排查或指定账号的请求为排查请求成功，其余为进行中的请求成功）；试探票随之出结论
 func (run *overloadRun) succeeded(partition aistudio.PoolScope, accountID string, started time.Time) {
 	if run == nil {
 		return

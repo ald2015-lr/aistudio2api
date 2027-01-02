@@ -557,7 +557,8 @@ const (
 // overloadGuard.retractAccepted）：键正常时按 level 进入新的一段（与 Trip 相同）；键在刹车中、级别低于 level 时这一段升到 level、从现在起
 // 重新暂停 base·2^level（在途的票作废）；已不低于 level 或闸门关闭（base 为 0）时不变。why 写进事件（运行日志的原因），事件带 escalated。
 // still 不为 nil 时在持有 mu 时、改变之前调用，返回假即不改变（gateEscalateSuperseded）：使用方在这里核对撤回的依据仍成立，与改变不可分
-// （使用方的成功先记下自己的记录再调用 Succeeded：核对之前记下的成功让这里不暂停，核对之后记下的成功随后的 Succeeded 把这里的暂停解除）
+// （使用方的成功先记下自己的记录再调用 Succeeded：核对之前记下的成功让这里不暂停，核对之后记下的成功随后的 Succeeded 把这里的暂停解除；
+// 键正常时核对之前先把 engaged 置真，那个 Succeeded 不会不加锁就返回）
 func (g *probeGate) Escalate(key gateKey, level int, why string, still func() bool) gateEscalation {
 	g.mu.Lock()
 	params := g.params()
@@ -574,6 +575,12 @@ func (g *probeGate) Escalate(key gateKey, level int, why string, still func() bo
 	}
 	events := g.settleLocked(key, entry, now, params, nil)
 	result := gateEscalateAlready
+	preset := still != nil && !entry.braking
+	if preset {
+		// 键正常时先把 engaged 置真再核对：核对之后记下的成功随后调用的 Succeeded 走加锁的路径，等这里进入暂停之后把它解除（不然没有别的键
+		// 在刹车中时它不加锁直接返回，这里的暂停留下）；没有进入时下面按 braking 改回
+		g.engaged.Store(true)
+	}
 	switch {
 	case still != nil && !still():
 		result = gateEscalateSuperseded
@@ -587,6 +594,9 @@ func (g *probeGate) Escalate(key gateKey, level int, why string, still func() bo
 		event.escalated = true
 		events = append(events, event)
 		result = gateEscalateRaised
+	}
+	if preset {
+		g.engaged.Store(g.braking > 0)
 	}
 	g.mu.Unlock()
 	g.emit(events)

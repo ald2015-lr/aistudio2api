@@ -642,7 +642,7 @@ func (guard *overloadGuard) confirmAccepted(ticket *gateTicket) {
 // retractAccepted 撤回一次提前判定成功：那次发送随后在首个事件之前以过载结束，或它没有收到首个事件就以别的错误结束、本请求之后在票所属
 // 分区的第一个过载（after 为那次发送上游接下到这次过载的时长；clears 为提前判定时 observeAccepted 返回的）。刹车设置没有改过（clears 相同）、
 // 记录仍在（之后没有真实的成功、没有更新的提前判定）且没过那一轮试探的兜底时刻时，按解除时的级别 +1 暂停（键正常时进入新的一段，已因窗口
-// 再次成立、级别更低时升上去，见 probeGate.Escalate；在闸门的锁内再核对一次期间没有真实的成功），与这张票没有提前判定、按试探失败翻倍的
+// 再次成立、级别更低时升上去，见 probeGate.Escalate；在闸门的锁内再核对一次期间没有真实的成功、刹车设置没有改过），与这张票没有提前判定、按试探失败翻倍的
 // 结果相同；否则不处理。写一行运行日志（logDurable），返回处理的说法与是否暂停了
 func (guard *overloadGuard) retractAccepted(ticket *gateTicket, request string, after time.Duration, clears uint64) (string, bool) {
 	if guard == nil || !guard.enabled.Load() || ticket == nil {
@@ -669,11 +669,12 @@ func (guard *overloadGuard) retractAccepted(ticket *gateTicket, request string, 
 	paused := false
 	if outcome == "" {
 		why := fmt.Sprintf("试探提前判定有误（上游接下后 %s 报过载）", overloadSpan(after))
+		// 在闸门里核对（与暂停不可分）：期间有真实的成功、或刹车设置改过（两次保存都落在上面的核对与这里之间）时不暂停
 		still := func() bool {
 			guard.mu.Lock()
 			defer guard.mu.Unlock()
 			key := guard.keys[ticket.key]
-			return key != nil && key.successes == base
+			return key != nil && key.successes == base && guard.clears.Load() == clears
 		}
 		switch guard.gate.Escalate(ticket.key, level, why, still) {
 		case gateEscalateTripped:
@@ -684,6 +685,9 @@ func (guard *overloadGuard) retractAccepted(ticket *gateTicket, request string, 
 			outcome = fmt.Sprintf("不处理（已在级别 %d 或以上）", level)
 		case gateEscalateSuperseded:
 			outcome = "不处理（之后已有请求成功）"
+			if guard.clears.Load() != clears {
+				outcome = "不处理（刹车设置改过）"
+			}
 		default:
 			outcome = "不处理（设置关闭）"
 		}

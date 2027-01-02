@@ -7275,8 +7275,10 @@ func (service *trackedService) generateForModel(
 		// docs/anti-truncation.md 3.12.2、3.14.6），不是账号失败：照常换号（retryableGenerateAccountError 认它），旧账号不冷却、不复核、不记 4xx 证据
 		// （错误链上没有上游错误，下面的处理本来就不动它），不计连续失败、不退避，只用已启动的 Worker，运行日志不写“账号切换”
 		blockedSwitch := resumed && aistudio.BlockedSwitch(attemptErr)
-		if generated && requestCtx.Err() == nil && (antiTruncationFailed || resumeOutput || errors.As(attemptErr, &contractErr)) &&
-			!resumeNoOutput(request, signals) {
+		// heldOutput：这次的错误按上游已响应处理（抗截断救不回、带已写输出的续写状态、工具约束违约）：上游这次有过输出
+		toolContract := errors.As(attemptErr, &contractErr)
+		heldOutput := antiTruncationFailed || resumeOutput || toolContract
+		if generated && requestCtx.Err() == nil && heldOutput && !resumeNoOutput(request, signals) {
 			upstreamResponded()
 		}
 		// 上游返回的 4xx（不只 429）在请求日志记一行证据：方法、状态、文案、details 类型与原文（见 upstream_error_log.go）；
@@ -7309,8 +7311,8 @@ func (service *trackedService) generateForModel(
 			Account: accountLabel, Channel: string(lease.Channel()), Error: err.Error(),
 			DurationMS: time.Since(attemptStartedAt).Milliseconds(), Extra: borrowed,
 		}
-		if sentSync && !replyHeld {
-			// 上游接下之后、首个事件之前失败（非流式交出前扣住过的发送已有事件，它的失败是输出中途，不记）
+		if sentSync && !replyHeld && !heldOutput {
+			// 上游接下之后、首个事件之前失败（非流式交出前扣住过的发送、按上游已响应处理的错误都已有上游输出，它们的失败不在首个事件之前，不记）
 			failedAttempt.HeaderMS = max(headerElapsed.Milliseconds(), 1)
 		}
 		if fallback != nil {
