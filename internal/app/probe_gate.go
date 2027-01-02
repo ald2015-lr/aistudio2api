@@ -34,7 +34,7 @@ import (
 //   - ProbeAccepted 与 Escalate 另带使用方的回调，在持有 mu 时调用（记下或核对使用方自己的记录，与闸门的变化不可分）：回调里可以取使用方的锁，
 //     但使用方在持有那把锁时不得调用闸门的方法（过载刹车即如此：持有 guard.mu 时不调闸门，唯一的嵌套是闸门的 mu → guard.mu）
 //
-// 并发：mu 保护全部条目；没有任何键在刹车中时（engaged 为假）AdmitAny、Succeeded、State 与 RetryAt 不加锁直接返回。状态变化以事件交给 notify，
+// 并发：mu 保护全部条目；没有任何键在刹车中、也没有 Escalate 在为正常的键核对时（engaged 为假）AdmitAny、Succeeded、State 与 RetryAt 不加锁直接返回。状态变化以事件交给 notify，
 // 在释放 mu 之后、在调用方的协程里调用；notify 里可以再调用闸门的方法。params 每次使用时在持有 mu 时读取（热更新：进行中的暂停不变，下一次
 // 按新值）：关闭闸门的一方先把 base 改为 0 再 ClearAll，之后取到锁的 Trip 一定读到 0，不会在 ClearAll 之后又建立一段暂停。params 回调因此
 // 不得调用闸门的方法，也不得取会与闸门相互等待的锁

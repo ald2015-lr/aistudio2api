@@ -18,7 +18,8 @@
 #                                                    不受它与 50 秒上限约束，加列之前没有流式标记的旧记录按流式算；0 表示全部按非流式算
 #   HOURLY=1 bash tools/diag_overload.sh             另按小时（UTC）输出请求数、现网与回放的失败率、其中立即拒绝的个数
 #   CHECK=1 bash tools/diag_overload.sh              另以 RETRY=0 PAUSE=0 回放一遍，核对与现网逐项相同（回放本身的自检）
-#   SELFTEST=1 bash tools/diag_overload.sh           用合成账本（/pro 与 /ultra 两个号池）跑一遍并做上面的核对，不读程序目录
+#   SELFTEST=1 bash tools/diag_overload.sh           用合成账本（/pro 与 /ultra 两个号池）跑一遍并做上面的核对，另核对固定的回放场景
+#                                                    （提前判定与两种撤回、旧记录的估计、兜底上限、PROBE_EARLY=0 的输出），不读程序目录
 #   APP_DIR=/path/to/app bash tools/diag_overload.sh 指定程序目录（含 .env、runtime/ 的目录）；LEDGER_DB=… 指定账本副本
 set -u
 script_dir="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
@@ -40,7 +41,9 @@ trap 'rm -rf "$WORK"' EXIT
 
 cat > "$WORK/diag_overload.py" <<'PY'
 import collections
+import contextlib
 import heapq
+import io
 import json
 import math
 import os
@@ -68,14 +71,17 @@ POOL_LABELS = {"": "默认地址", "pro": "/pro", "ultra": "/ultra"}
 # 最近 40 个样本的过载来自 ≥2 个账号与 ≥2 个请求、Wilson 下界（z=2.576）≥0.82（解除后 10 分钟内 0.75），以及按结束时刻最近 60 秒
 # 过载比例 ≥0.9；暂停 PAUSE·2^级别（最多 3 级）；到期后同时最多放 probes（3）个试探：一个过载时其余仍在途就先记下、不再放新的，有成功即解除，
 # 都过载、其余结束而没有成功或到兜底上限时才翻倍；试探的尝试上游接下后 early（5）秒内既没有过载也没有首个事件即提前判定成功（解除、记一个
-# 成功样本），这次尝试随后以过载结束时撤回（兜底时刻之前、期间没有别的成功时按解除时的级别 +1 暂停）；第一张票认领后 30 秒没有结论放开
-# （这一轮有过载时翻倍），到期后 10 分钟没有请求解除（级别清掉，之后再成立从第 0 级、按 0.82 起算）；只收紧时闲置 10 分钟退出同样不保留
-# 10 分钟内按 0.75 再次进入；流式扣住响应头最多 50 秒，余量 5 秒
+# 成功样本），这次尝试随后以过载结束时撤回（兜底时刻之前、期间没有别的成功时按解除时的级别 +1 暂停），以别的错误结束（没有首个事件，
+# 429、连接断开等）时留给本请求之后的第一个过载（同样撤回）或成功（按真实的成功），提前判定记的成功样本留在窗口里；第一张票认领后 30 秒
+# 没有结论放开（这一轮有过载时从那一刻起翻倍），到期后 10 分钟没有请求解除（级别清掉，之后再成立从第 0 级、按 0.82 起算）；只收紧时闲置
+# 10 分钟退出同样不保留 10 分钟内按 0.75 再次进入；流式扣住响应头最多 50 秒，余量 5 秒
 RULE = dict(maturity=60.0, window=60.0, max_age=1800.0, gap=300.0, min_samples=40, min_overloads=5, ratio=0.9, z=2.576, l_trip=0.82,
             l_retrip=0.75, level_hold=600.0, max_level=3, hard_cap=30.0, idle_release=600.0, cap=50.0, margin=5.0, probes=3, early=5.0)
-# 账本里最早一条尝试记录带 header_ms 的请求的完成时刻（Unix 毫秒，升级后的版本才记：上游接下之后才失败的尝试带它；没有时为 None）：
-# 不早于它完成的请求按新版本的记录处理（没带 header_ms 的失败尝试是响应头就是错误、没有接下），更早的按“超过 early 秒才结束的失败尝试
-# 是接下之后才失败的（接下耗时按 0）”估计，见 accept_offset
+# 账本里最早一条尝试记录带 header_ms 的请求的完成时刻（Unix 毫秒，升级后的版本才记；没有时为 None）：不早于它完成的请求按新版本的记录处理
+# （没带 header_ms 的失败尝试不会提前判定），更早的只对以过载结束的尝试按“超过 early 秒才结束的是接下之后才报的（接下耗时按 0）”估计，见
+# accept_offset。header_ms 只写在上游接下之后、首个事件之前才失败的尝试上；已有上游输出的失败不写：非流式交出前扣住过的发送（失败是输出
+# 中途），以及按上游已响应处理的错误（抗截断救不回、带已写输出的续写状态、工具约束违约，见 app/runtime.go 的 heldOutput）。这两类的
+# 排除晚于 header_ms 本身，较早的升级版本写下的记录里它们仍可能带 header_ms：回放与开头的间隔统计把它们当作接下之后、首个事件之前的失败
 HEADER_SINCE = [None]
 
 
@@ -248,15 +254,22 @@ class Request:
             if isinstance(value, (int, float)) and value > 0:
                 return value / 1000.0
             return None
+
+        def guess(a):
+            # 旧记录（没有 header_ms 的版本）可以估计提前判定的尝试：只有以过载结束的。首事件后失败的请求不另外排除：客户端看到的输出中途
+            # 的失败记在 error、不在 attempts 里（attempts 记的是没有交出首个事件就失败的尝试，另有 long- 交出后换号续写时旧账号的那一次，
+            # 它不一定是最后一次）
+            return kind(a) == "overload"
+        # 每一步为（结束时刻、类别、耗时、账号、接下耗时、旧记录可估计提前判定）
         steps = []
         cursor = self.arrival
         for index, a in enumerate(failed):
             cursor += share + durations[index]
-            steps.append((cursor, kind(a), durations[index], a.get("account") or "", header(a)))
+            steps.append((cursor, kind(a), durations[index], a.get("account") or "", header(a), guess(a)))
             cursor += backoffs[index]
         if last is not None:
             d = max(int(last.get("duration_ms") or 0), 0) / 1000.0
-            steps.append((max(self.arrival + queue + d, cursor), kind(last), d, last.get("account") or "", header(last)))
+            steps.append((max(self.arrival + queue + d, cursor), kind(last), d, last.get("account") or "", header(last), guess(last)))
         self.success_at = self.arrival + first_event if responded and first_event > 0 else (self.arrival + duration if responded else None)
         # 成功那次尝试的开始时刻：取得最后一个账号的时刻（queue_ms 的定义）
         self.success_start = self.arrival + queue if responded else None
@@ -291,11 +304,13 @@ class Gate:
         self.paused_total = 0.0
         self.releases = collections.Counter()
         self.unknown = 0
-        # 试探的统计：暂停中与试探中被拒的请求序号、一轮从第一张票认领到出结论的时长、暂缓的试探过载、提前判定的撤回（按处理）
+        # 试探的统计：暂停中与试探中被拒的请求序号、一轮从第一张票认领到出结论的时长（到兜底上限的按兜底时刻）、暂缓的试探过载、提前判定的
+        # 撤回（按处理；carried 为那次尝试以别的错误结束、本请求之后又过载时的撤回，另计）
         self.rejected_paused, self.rejected_probing = [], []
         self.rounds = []
         self.deferred = 0
         self.misjudged = collections.Counter()
+        self.carried = collections.Counter()
 
     def _prune(self, now):
         while self.window and self.window[0][0] < now - RULE["window"]:
@@ -385,12 +400,13 @@ class Gate:
     def braking(self):
         return self.state != "normal"
 
-    def release(self, now, why, keep=True):
-        # keep 为假（到期后 10 分钟没有请求）时级别清掉：之后再成立从第 0 级、按 0.82 起算（与 probe_gate.go 的 overdue 相同）
+    def release(self, now, why, keep=True, round_end=None):
+        # keep 为假（到期后 10 分钟没有请求）时级别清掉：之后再成立从第 0 级、按 0.82 起算（与 probe_gate.go 的 overdue 相同）；round_end 为
+        # 这一轮出结论的时刻（到兜底上限时为兜底时刻，其余为 now）
         if self.state == "normal":
             return
         self.paused_total += now - self.started
-        self._round_end(now)
+        self._round_end(now if round_end is None else round_end)
         self.state, self.saved_level, self.released_at = "normal", self.level, now
         self.pending, self.failed = set(), 0
         if not keep:
@@ -419,12 +435,16 @@ class Gate:
         self.episodes += 1
 
     def tick(self, now):
-        if self.state == "probing" and now >= max(self.until, self.claimed_at) + RULE["hard_cap"]:
-            if self.failed > 0 and self.params["pause"] > 0:
-                self.repause(now, self.level + 1)
-            else:
-                self.release(now, "试探超时放开")
-        elif self.state == "paused" and now >= self.until + RULE["idle_release"]:
+        # 到时的结论在下一个事件处补做（Go 的 Sweep 按时做）：试探到兜底上限时这一轮有过载即从兜底时刻起翻倍重新暂停（之后到期 10 分钟没有
+        # 请求时接着解除），否则放开（解除的时刻照旧按 now、暂停合计不变，一轮的时长按兜底时刻）
+        if self.state == "probing":
+            deadline = max(self.until, self.claimed_at) + RULE["hard_cap"]
+            if now >= deadline:
+                if self.failed > 0 and self.params["pause"] > 0:
+                    self.repause(deadline, self.level + 1)
+                else:
+                    self.release(now, "试探超时放开", round_end=deadline)
+        if self.state == "paused" and now >= self.until + RULE["idle_release"]:
             self.release(now, "到期后 10 分钟没有请求", keep=False)
 
     def admit(self, now, rid):
@@ -500,39 +520,44 @@ class Gate:
         if self.state != "normal":
             self.release(now, "成功")
 
-    def retract(self, now, rid):
-        # 提前判定成功的那次尝试随后以过载结束（在计入这次过载之前调用）：记录还在、没过兜底时刻时按解除时的级别 +1 暂停
+    def retract(self, now, rid, carried=False):
+        # 提前判定成功的那次尝试随后以过载结束，或它没有收到首个事件就以别的错误结束、这是本请求之后的第一个过载（carried，另计；与
+        # overloadRun.retract 相同，都在计入这次过载之前调用）：记录还在、没过兜底时刻时按解除时的级别 +1 暂停
         self.tick(now)
+        counts = self.carried if carried else self.misjudged
         marker, self.marker = self.marker, (None if self.marker is not None and self.marker[0] == rid else self.marker)
         if marker is None or marker[0] != rid:
-            self.misjudged["之后已有请求成功"] += 1
+            counts["之后已有请求成功"] += 1
         elif now >= marker[2]:
-            self.misjudged["已过兜底时刻"] += 1
+            counts["已过兜底时刻"] += 1
         else:
             level = min(marker[1] + 1, RULE["max_level"])
             if self.state == "normal":
                 self.trip(now, level)
-                self.misjudged["重新暂停"] += 1
+                counts["重新暂停"] += 1
             elif self.level < level:
                 self.repause(now, level)
-                self.misjudged["暂停升级"] += 1
+                counts["暂停升级"] += 1
             else:
-                self.misjudged["已在该级别或以上"] += 1
+                counts["已在该级别或以上"] += 1
 
     def close(self, now):
         if self.state != "normal":
             self.paused_total += now - self.started
 
 
-def accept_offset(duration, header, early, recorded):
+def accept_offset(duration, header, early, recorded, guess):
     """试探的一次尝试从开始到提前判定成功的秒数，不会提前判定时为 None：上游接下（header，秒）后 early 秒内这次尝试没有结束。recorded 为
-    这个请求由记 header_ms 的版本写（没带它的失败尝试是响应头就是错误、没有接下）；更早的记录没有 header_ms，超过 early 秒才结束的按接下
-    耗时 0 估计（响应头 503 约 1.5 秒就回，不会算进来；真实的接下耗时更长，提前判定的时刻偏早、误判偏多）。成功的尝试账本里没有接下耗时，
-    调用方按 0 传入（偏乐观）"""
+    这个请求由记 header_ms 的版本写（没带它的失败尝试是响应头就是错误、没有接下，或已有上游输出：非流式交出前扣住过的发送、按上游已响应
+    处理的错误（抗截断救不回、带已写输出的续写状态、工具约束违约）；这两类的排除晚于 header_ms 本身，较早的升级版本写下的记录里它们仍可能
+    带 header_ms，回放照样提前判定，见 HEADER_SINCE）；更早的记录没有 header_ms，只对 guess 为真的尝试（以过载结束，见 Request）估计：
+    超过 early 秒才结束的按接下耗时 0 估计（响应头 503 约 1.5 秒就回，不会算进来；真实的接下耗时更长，提前判定的时刻偏早、回放的撤回
+    偏多；非流式输出中途过载后丢弃的发送分不出来，同样估计）。其他失败的尝试（429、连接断开、首事件超时等）不估计，它们的提前判定与之后
+    的撤回回放不到。成功的尝试账本里没有接下耗时，调用方按 0 传入（偏乐观）"""
     if early <= 0:
         return None
     if header is None:
-        if recorded:
+        if recorded or not guess:
             return None
         header = 0.0
     offset = header + early
@@ -558,18 +583,19 @@ def replay(requests, params):
                 result[rid] = ("rejected", 0.0)
                 continue
             pinned = decision == "probe" or (gate.hot_at(now) and params["retry"] > 0 and params["pause"] <= 0)
+            # accepted 为提前判定成功、还没结束的那一步；carry 为那一步没有收到首个事件就以别的错误结束（见 overloadRun.acceptCarry）
             state[rid] = dict(probe=decision == "probe", epoch=epoch, evidence=False, tight=pinned, pinned=pinned, after=0, hard=0,
-                              done=False, accepted=None)
+                              done=False, accepted=None, carry=False)
             for i, step in enumerate(req.steps):
                 heapq.heappush(heap, (step[0], seq, "step", rid, i))
                 seq += 1
                 # 试探的尝试：上游接下后 early 秒内没有结束即提前判定（借自补充池的不算：试探不借补充池）
-                offset = accept_offset(step[2], step[4], params["early"], req.headers) if decision == "probe" and step[1] != "borrowed" else None
+                offset = accept_offset(step[2], step[4], params["early"], req.headers, step[5]) if decision == "probe" and step[1] != "borrowed" else None
                 if offset is not None:
                     heapq.heappush(heap, (step[0] - step[2] + offset, seq, "early", rid, i))
                     seq += 1
             if decision == "probe" and req.success_at is not None and req.success_start is not None:
-                offset = accept_offset(req.success_at - req.success_start, 0.0, params["early"], req.headers)
+                offset = accept_offset(req.success_at - req.success_start, 0.0, params["early"], req.headers, True)
                 if offset is not None:
                     heapq.heappush(heap, (req.success_start + offset, seq, "early", rid, len(req.steps)))
                     seq += 1
@@ -593,8 +619,9 @@ def replay(requests, params):
                 st["accepted"] = None
                 gate.confirm(now, rid)
             elif enabled:
+                # 真实的成功：提前判定成功的那一步以别的错误结束之后（carry）同样按试探成功记样本（与 overloadRun.succeeded 相同）
                 gate.success(now, "", rid, req.success_start if req.success_start is not None else now)
-            st["done"] = True
+            st["done"], st["carry"] = True, False
             result[rid] = ("success", now - req.arrival)
             continue
         if kind == "end":
@@ -610,11 +637,17 @@ def replay(requests, params):
         if accepted_here:
             st["accepted"] = None
         if step[1] != "overload" or not enabled:
+            if accepted_here and enabled:
+                # 提前判定成功的这次尝试没有收到首个事件就以别的错误结束（429、连接断开等）：判定没有被证实，留给本请求之后的第一个过载（撤回）
+                # 或成功（真实的成功），提前判定记的成功样本留在窗口里（与 overloadRun.acceptEnd 的 acceptCarry 相同）
+                st["carry"] = True
             continue
         st["hard"] += 1
-        if accepted_here:
-            # 提前判定成功的这次尝试以过载结束：先撤回，再计入这次过载（与 overloadRun.acceptEnd 相同）
-            gate.retract(now, rid)
+        if accepted_here or st["carry"]:
+            # 提前判定成功的这次尝试以过载结束，或它以别的错误结束之后本请求的第一个过载：先撤回，再计入这次过载（与 overloadRun.acceptEnd、
+            # overloadedFrom 相同）
+            gate.retract(now, rid, carried=not accepted_here)
+            st["carry"] = False
         gate.overload(now, step[2], step[3], rid)
         if st["probe"] and not st["evidence"] and gate.valid(rid, st["epoch"]):
             gate.probe_failed(now, rid)
@@ -687,11 +720,15 @@ def report(label, requests, result, gate, hourly):
         gate.episodes, gate.probes, gate.paused_total / 60.0, releases, len(rejected), len(rejected) - lost_rejected, len(fastfail)))
     if gate.probes:
         probing_ok = sum(1 for rid in gate.rejected_probing if ok[rid])
-        misjudged = "、".join("%s %d" % item for item in gate.misjudged.most_common()) or "无"
-        print("  试探：立即拒绝里暂停中 %d 个、试探中 %d 个（其中现网成功的 %d 个）；一轮从第一张票认领到出结论 中位 %s / P90 %s / 最长 %s；"
-              "提前判定成功 %d 次，撤回 %d 次（%s）；暂缓的试探过载 %d 次" % (
-                  len(gate.rejected_paused), len(gate.rejected_probing), probing_ok, quant(gate.rounds, 0.5), quant(gate.rounds, 0.9),
-                  quant(gate.rounds, 1.0), gate.releases.get("试探提前判定成功", 0), sum(gate.misjudged.values()), misjudged, gate.deferred))
+        line = "  试探：立即拒绝里暂停中 %d 个、试探中 %d 个（其中现网成功的 %d 个）；一轮从第一张票认领到出结论 中位 %s / P90 %s / 最长 %s" % (
+            len(gate.rejected_paused), len(gate.rejected_probing), probing_ok, quant(gate.rounds, 0.5), quant(gate.rounds, 0.9), quant(gate.rounds, 1.0))
+        if gate.params["early"] > 0:
+            # 撤回按处理列出；那次尝试没有收到首个事件就以别的错误结束、本请求之后又过载时的撤回另计
+            misjudged = "、".join("%s %d" % item for item in gate.misjudged.most_common()) or "无"
+            carried = "、".join("%s %d" % item for item in gate.carried.most_common()) or "无"
+            line += "；提前判定成功 %d 次，撤回 %d 次（%s），以别的错误结束（没有首个事件）、本请求随后又过载的撤回 %d 次（%s）" % (
+                gate.releases.get("试探提前判定成功", 0), sum(gate.misjudged.values()), misjudged, sum(gate.carried.values()), carried)
+        print(line + "；暂缓的试探过载 %d 次" % gate.deferred)
     print("  失败请求耗时：现网 中位 %s / P90 %s → 回放 中位 %s / P90 %s（失败 %d → %d 个）" % (
         quant(old_fail, 0.5), quant(old_fail, 0.9), quant(new_fail, 0.5), quant(new_fail, 0.9), len(old_fail), len(new_fail)))
     print("  首事件前的过载尝试：现网 %d 次 → 回放约 %d 次" % (old_over, new_over))
@@ -772,8 +809,9 @@ def load(connection, hours, models):
     first = connection.execute("SELECT MIN(time) FROM requests WHERE time >= ? AND attempts LIKE ?", (since, '%"header_ms"%')).fetchone()
     HEADER_SINCE[0] = first[0] if first and first[0] is not None else None
     groups, skipped = collections.defaultdict(list), collections.Counter()
-    # 码 14 尝试里上游接下之后才报的（带 header_ms）与接下到过载的间隔（duration_ms−header_ms，秒）：核对提前判定的等待够不够
-    headers = {"overload": 0, "gaps": []}
+    # 码 14 尝试的次数（overload 为全部，recorded 为不早于 HEADER_SINCE 完成、由记 header_ms 的版本写下的请求里的，即下面比例的分母）、
+    # 其中上游接下之后才报的（带 header_ms）与接下到过载的间隔（duration_ms−header_ms，秒）：核对提前判定的等待够不够
+    headers = {"overload": 0, "recorded": 0, "gaps": []}
     for model in models:
         for row in connection.execute(
                 "SELECT " + pool_column + ", time, status, state, error, attempts, duration_ms, first_event_ms, queue_ms, " + stream_column +
@@ -781,6 +819,8 @@ def load(connection, hours, models):
             for a in attempts_of(row[5]):
                 if OVERLOAD in (a.get("error") or ""):
                     headers["overload"] += 1
+                    if HEADER_SINCE[0] is not None and row[1] >= HEADER_SINCE[0]:
+                        headers["recorded"] += 1
                     value = a.get("header_ms")
                     if isinstance(value, (int, float)) and value > 0:
                         headers["gaps"].append(max(int(a.get("duration_ms") or 0) - value, 0) / 1000.0)
@@ -794,9 +834,12 @@ def load(connection, hours, models):
 def selftest_db(work):
     """合成账本：/pro 1300 个请求、3000 个账号，/ultra 200 个请求、23 个账号；前 9 小时每小时前半小时几乎全过载（p=0.99），其余 p=0.1；
     每 4 个有一个非流式（stream=0），热段里收到首个事件的每 7 个有一个在首事件之后上游才报过载；/pro 第 4 小时起的过载尝试约三成带
-    header_ms（升级后的版本、HTTP 200 之后才报的过载），之前的按旧版本没有 header_ms，两种回放口径都走到（另用一个随机数序列，不改变其余数据）"""
+    header_ms（升级后的版本、HTTP 200 之后才报的过载），之前的按旧版本没有 header_ms，两种回放口径都走到（另用一个随机数序列，不改变其余数据）；
+    /pro 第 5 到 8 小时的热段另有 60 个请求：第一次尝试上游接下后过了 5 秒多才以 429 结束（带 header_ms），换号后过载，之后一半成功，试探遇到
+    时提前判定成功、随后在那次过载处撤回（以别的错误结束之后的撤回；同样另用一个随机数序列，只追加行）"""
     rng = random.Random(7)
     headers = random.Random(11)
+    carry = random.Random(13)
     path = os.path.join(work, "selftest-requests.db")
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE requests (id TEXT, time INTEGER, protocol TEXT, model TEXT, pool TEXT, status INTEGER, state TEXT, "
@@ -832,6 +875,26 @@ def selftest_db(work):
                 last = attempts[-1]
                 rows.append(("%s-%d" % (pool, i), int((at + t) * 1000), "openai-chat", "selftest-model", pool, 503, "failed", last["error"],
                              json.dumps(attempts), int(t * 1000), 0, int((t - last["duration_ms"] / 1000.0) * 1000), 0 if i % 4 == 0 else 1))
+    # 以别的错误结束之后的撤回：第一次尝试接下（header_ms）后 6 到 15 秒流尾 429，换号后过载，一半随后成功
+    overload = "AI Studio GenerateContent 返回 HTTP 503、协议错误码 14: This model is currently experiencing high demand."
+    for i in range(60):
+        at = start + carry.randrange(5, 9) * 3600 + carry.random() * 1800
+        header = carry.uniform(0.3, 1.5)
+        d = header + carry.uniform(6.0, 15.0)
+        attempts = [{"account": "a%d" % carry.randrange(3000), "channel": "playground", "duration_ms": int(d * 1000), "header_ms": int(header * 1000),
+                     "error": "AI Studio GenerateContent 返回 HTTP 429、协议错误码 8: Resource has been exhausted (e.g. check quota)."}]
+        t = 0.3 + d + backoff(1) + 0.3
+        d = 9.0 * math.exp(carry.gauss(0, 0.6))
+        attempts.append({"account": "a%d" % carry.randrange(3000), "channel": "playground", "duration_ms": int(d * 1000), "error": overload})
+        t += d
+        if i % 2 == 0:
+            t += backoff(2) + 0.3
+            first = 4.0 * math.exp(carry.gauss(0, 0.5))
+            rows.append(("pro-carry-%d" % i, int((at + t + first + 20) * 1000), "openai-chat", "selftest-model", "pro", 200, "completed", "",
+                         json.dumps(attempts), int((t + first + 20) * 1000), int((t + first) * 1000), int(t * 1000), 1))
+        else:
+            rows.append(("pro-carry-%d" % i, int((at + t) * 1000), "openai-chat", "selftest-model", "pro", 503, "failed", overload,
+                         json.dumps(attempts), int(t * 1000), 0, int((t - d) * 1000), 1))
     # 新版本写下的刹车拒绝与快速失败行：回放跳过
     rows.append(("pro-new-1", int((start + 3600) * 1000), "openai-chat", "selftest-model", "pro", 503, NEW_STATE,
                  "模型过载刹车中，未发往上游 | 号池=/pro | 模型=selftest-model", "[]", 1, 0, 0, 1))
@@ -841,6 +904,199 @@ def selftest_db(work):
     conn.commit()
     conn.close()
     return path
+
+
+def header_lines(headers, early, hours):
+    """输出开头按 header_ms 的两行（load 的 headers，含义与较早版本的例外见 HEADER_SINCE）：接下之后才报的过载与接下到过载的间隔、提前
+    判定的估计口径；early 为 0 时不写超过几秒的比例与估计口径"""
+    lines = []
+    gaps = headers["gaps"]
+    since_text = time.strftime("%m-%d %H:%M", time.localtime(HEADER_SINCE[0] / 1000.0)) if HEADER_SINCE[0] is not None else ""
+    if gaps:
+        # 比例的分母只数记 header_ms 的版本写下的请求里的码 14 尝试（更早的记录不会带它）；超过 early 的是提前判定等不到的（不是误判率：
+        # 误判率的分母还有 early 内没有首个事件、后来成功的尝试）
+        line = ("接下之后才报的过载（尝试记录的 header_ms）：码 14 尝试 %d 次，其中 %s 以后完成的（记 header_ms 的版本写下）%d 次里 HTTP 200 之后才报 %d 次"
+                "（%.1f%%）；接下到过载 中位 %s / P90 %s / 最长 %s" % (
+                    headers["overload"], since_text, headers["recorded"], len(gaps), 100.0 * len(gaps) / max(headers["recorded"], 1),
+                    quant(gaps, 0.5), quant(gaps, 0.9), quant(gaps, 1.0)))
+        if early > 0:
+            late = sum(1 for g in gaps if g > early)
+            line += "，超过 %gs 的 %d 次（%.1f%%：%gs 的等待没有等到、提前判定之后才报，试探遇到时先判成功、随后撤回；不是误判率）" % (
+                early, late, 100.0 * late / len(gaps), early)
+        lines.append(line)
+    if early > 0 and headers["overload"]:
+        # 提前判定的估计口径（每个分支各自写全）：旧记录只估计以过载结束的尝试；成功的尝试不论新旧都按接下耗时 0
+        guess = ("以过载结束、超过 %gs 的尝试按“上游接下之后才报（接下耗时按 0）”估计提前判定与撤回（偏多；非流式请求输出中途过载后丢弃重发的"
+                 "尝试分不出来，同样估计），其他失败的尝试（429、连接断开、首事件超时等）不估计、不提前判定" % early)
+        if HEADER_SINCE[0] is None:
+            scope = "账本的尝试记录没有 header_ms（升级前的版本没有记），" + guess
+        elif HEADER_SINCE[0] > int(time.time() * 1000 - hours * 3600 * 1000) + 60000:
+            scope = "%s 以前完成的请求没有 header_ms（升级前的版本），其中%s；之后完成的请求按 header_ms" % (since_text, guess)
+        else:
+            scope = "失败的尝试按 header_ms"
+        lines.append("提前判定的估计：%s；成功的尝试账本里没有接下耗时，按 0 估计（偏乐观）" % scope)
+    return lines
+
+
+def scenarios(requests, headers, hours):
+    """SELFTEST 的回放自检：一段合成的过载让刹车成立之后放一个试探请求，逐项核对提前判定与两种撤回、旧记录的估计、兜底上限；另按默认的
+    试探规则回放合成账本的 /pro（requests，headers 为 load 的统计），核对走到了以别的错误结束之后的撤回、PROBE_EARLY=0 时输出里没有提前
+    判定与撤回。返回（核对的项数、不符的项、/pro 以别的错误结束之后的撤回次数）；HEADER_SINCE 事后恢复"""
+    overload = "AI Studio GenerateContent 返回 HTTP 503、协议错误码 14: This model is currently experiencing high demand."
+    quota = "AI Studio GenerateContent 返回 HTTP 429、协议错误码 8: Resource has been exhausted (e.g. check quota)."
+    timeout = "本服务首事件超时"
+    base = 1000000.0
+    # 默认设置（与 settings 的默认值相同，不受 RETRY、PAUSE、PROBES 等环境变量影响）
+    defaults = dict(retry=1, pause=15.0, commit=50.0, probes=RULE["probes"], early=RULE["early"])
+    checked, problems = [0], []
+
+    def check(name, ok):
+        checked[0] += 1
+        if not ok:
+            problems.append(name)
+
+    def probe_row(attempts, success):
+        # base+400 到达的请求：attempts 为（错误、耗时秒、接下秒或 None、借自补充池），依次失败；success 时之后换号成功（3 秒后首个事件）
+        items, t = [], 0.0
+        for k, (error, d, header, extra) in enumerate(attempts):
+            t += 0.3
+            a = {"account": "p%d" % k, "duration_ms": int(d * 1000), "error": error}
+            if header is not None:
+                a["header_ms"] = int(header * 1000)
+            if extra:
+                a["extra"] = True
+            items.append(a)
+            t += d + (backoff(k + 1) if k < len(attempts) - 1 or success else 0)
+        arrival = base + 400
+        if success:
+            t += 0.3
+            return (int((arrival + t + 23) * 1000), 200, "completed", "", json.dumps(items), int((t + 23) * 1000), int((t + 3) * 1000),
+                    int(t * 1000), 1)
+        last = items[-1]
+        return (int((arrival + t) * 1000), 503, "failed", last["error"], json.dumps(items), int(t * 1000), 0,
+                int((t - last["duration_ms"] / 1000.0) * 1000), 1)
+
+    def run(rows, **changes):
+        # 前面 120 个请求每 1.5 秒一个、各一次 2 秒的过载（账号各不相同）让刹车成立，试探请求到达时暂停已到期；返回（试探请求的序号、闸门）
+        background = [(int((base + i * 1.5 + 2.3) * 1000), 503, "failed", overload,
+                       json.dumps([{"account": "b%d" % i, "duration_ms": 2000, "error": overload}]), 2300, 0, 300, 1) for i in range(120)]
+        replayed = sorted([Request(row) for row in background + rows], key=lambda r: r.arrival)
+        _, gate = replay(replayed, dict(defaults, **changes))
+        return next((rid for rid, r in enumerate(replayed) if abs(r.arrival - (base + 400)) < 0.01), -1), gate
+
+    def offsets(req):
+        return [accept_offset(s[2], s[4], RULE["early"], req.headers, s[5]) for s in req.steps]
+
+    saved = HEADER_SINCE[0]
+    try:
+        HEADER_SINCE[0] = 0
+        _, before = run([])
+        level = min(before.level + 1, RULE["max_level"])
+        # 429（接下后 10 秒才结束）提前判定成功，换号后过载：以别的错误结束之后的撤回，按解除时的级别 +1 重新暂停
+        _, gate = run([probe_row([(quota, 10.0, 1.0, False), (overload, 3.0, None, False)], False)])
+        check("前提：试探请求按试探放行", gate.probes == before.probes + 1)
+        check("429 之后过载：提前判定成功一次", gate.releases.get("试探提前判定成功", 0) == 1)
+        check("429 之后过载：另计的撤回、重新暂停", dict(gate.carried) == {"重新暂停": 1} and not gate.misjudged)
+        check("429 之后过载：级别 +1、暂停中", gate.state == "paused" and gate.level == level)
+        # 撤回之后记录已清掉：同一请求再过载不再撤回
+        _, gate = run([probe_row([(quota, 10.0, 1.0, False), (overload, 3.0, None, False), (overload, 3.0, None, False)], False)])
+        check("429 之后过载两次：只撤回一次", dict(gate.carried) == {"重新暂停": 1} and not gate.misjudged)
+        # 借自补充池的过载不属于这个键：不撤回，之后键内的过载才撤回
+        _, gate = run([probe_row([(quota, 10.0, 1.0, False), (overload, 3.0, None, True)], False)])
+        check("429 之后借来的过载：不撤回、正常", not gate.carried and not gate.misjudged and gate.state == "normal")
+        _, gate = run([probe_row([(quota, 10.0, 1.0, False), (overload, 3.0, None, True), (overload, 3.0, None, False)], False)])
+        check("429 之后借来的过载不算、之后键内的过载撤回", dict(gate.carried) == {"重新暂停": 1})
+        # 429 之后换号成功：真实的成功，不撤回；提前判定与这次成功各记一个成功样本
+        rid, gate = run([probe_row([(quota, 10.0, 1.0, False)], True)])
+        check("429 之后成功：不撤回、记录清掉、正常", not gate.carried and not gate.misjudged and gate.marker is None and gate.state == "normal")
+        check("429 之后成功：这个请求的成功样本 2 个", sum(1 for e in gate.recent if e[3] == rid and not e[1]) == 2)
+        # 429 之后再 429（不是过载，不用掉留给之后的撤回）、之后换号成功：不撤回
+        _, gate = run([probe_row([(quota, 10.0, 1.0, False), (quota, 3.0, None, False)], True)])
+        check("429 之后再 429、之后成功：不撤回、正常", not gate.carried and not gate.misjudged and gate.state == "normal")
+        # 兜底时刻按这一轮第一张票认领起算（不是提前判定的时刻）：提前判定后 30 秒内、认领后 30 秒以外的过载不撤回
+        _, gate = run([probe_row([(quota, 10.0, 1.0, False), (timeout, 18.0, None, False), (overload, 3.0, None, False)], False)])
+        check("兜底时刻从认领起算：提前判定后 30 秒内、认领后 30 秒以外的过载不撤回", dict(gate.carried) == {"已过兜底时刻": 1})
+        # 提前判定成功的那次尝试以过载结束：直接撤回
+        _, gate = run([probe_row([(overload, 10.0, 1.0, False)], False)])
+        check("提前判定的尝试以过载结束：直接撤回、重新暂停", dict(gate.misjudged) == {"重新暂停": 1} and not gate.carried)
+        # 撤回在计入这次过载之前：提前判定之后别的请求又有 8 次过载（按结束时刻最近 60 秒 8 次过载、1 个成功，不成立），计入这次过载才成立；
+        # 撤回仍按解除时的级别 +1 重新暂停，不是这次过载先让刹车成立、撤回再升级
+        others = [(int((base + 406.6 + 0.3 * k + 1.3) * 1000), 503, "failed", overload,
+                   json.dumps([{"account": "e%d" % k, "duration_ms": 1000, "error": overload}]), 1300, 0, 300, 1) for k in range(8)]
+        _, gate = run([probe_row([(overload, 10.0, 1.0, False)], False)] + others)
+        check("撤回在计入这次过载之前：重新暂停（不是暂停升级）", dict(gate.misjudged) == {"重新暂停": 1} and gate.level == level)
+        # 没有提前判定的试探：先过载（试探失败），之后的 429 不留给之后的过载，再过载不撤回
+        _, gate = run([probe_row([(overload, 3.0, None, False), (quota, 3.0, None, False), (overload, 3.0, None, False)], False)])
+        check("试探先过载、之后 429 再过载：没有提前判定与撤回", gate.releases.get("试探提前判定成功", 0) == 0 and not gate.carried and
+              not gate.misjudged)
+        # 过了兜底时刻（第一张票认领后 30 秒）的撤回不处理
+        _, gate = run([probe_row([(quota, 10.0, 1.0, False), (timeout, 25.0, None, False), (overload, 3.0, None, False)], False)])
+        check("过了兜底时刻：不撤回、正常", dict(gate.carried) == {"已过兜底时刻": 1} and gate.state == "normal")
+        _, gate = run([probe_row([(quota, 10.0, 1.0, False), (overload, 3.0, None, False)], False)], early=0.0)
+        check("PROBE_EARLY=0：没有提前判定与撤回", gate.releases.get("试探提前判定成功", 0) == 0 and not gate.carried and not gate.misjudged)
+        # 旧记录（没有 header_ms）只估计以过载结束的尝试，首事件后失败的请求里的也估计；新记录按 header_ms
+        HEADER_SINCE[0] = None
+        req = Request(probe_row([(timeout, 12.0, None, False), (overload, 12.0, None, False)], False))
+        check("旧记录：中性失败不估计、过载按接下耗时 0 估计", offsets(req) == [None, RULE["early"]])
+        items = json.dumps([{"account": "x", "duration_ms": 9000, "error": overload}, {"account": "y", "duration_ms": 12000, "error": overload}])
+        req = Request((int((base + 80) * 1000), 503, "failed", overload, items, 80000, 40000, 22000, 1))
+        check("旧记录：首事件后失败的请求的过载尝试都估计（含最后一次）", req.broken == "overload" and offsets(req) == [RULE["early"]] * 2)
+        HEADER_SINCE[0] = 0
+        req = Request(probe_row([(quota, 12.0, 1.0, False), (overload, 12.0, None, False)], False))
+        check("新记录：带 header_ms 的中性失败提前判定、没带 header_ms 的过载不提前判定", offsets(req) == [1.0 + RULE["early"], None])
+        # 兜底上限：这一轮有过载时从兜底时刻起翻倍，之后到期 10 分钟没有请求接着解除；没有过载时放开的时刻照旧、一轮的时长按兜底时刻
+        deadline = 17.0 + RULE["hard_cap"]
+        gate = Gate(defaults)
+        gate.trip(0.0, 0)
+        for rid in (1, 2, 3):
+            gate.admit(16.0 + rid, rid)
+        gate.probe_failed(20.0, 1)
+        gate.tick(deadline + 7.0)
+        check("兜底上限有过载：从兜底时刻起重新暂停、一轮 30 秒", gate.state == "paused" and gate.level == 1 and
+              abs(gate.until - (deadline + 30.0)) < 1e-9 and gate.rounds == [RULE["hard_cap"]])
+        gate = Gate(defaults)
+        gate.trip(0.0, 0)
+        for rid in (1, 2):
+            gate.admit(16.0 + rid, rid)
+        gate.probe_failed(20.0, 1)
+        gate.tick(deadline + 30.0 + RULE["idle_release"] + 5.0)
+        check("兜底上限有过载、之后到期 10 分钟没有请求：接着解除、级别清掉", gate.state == "normal" and gate.saved_level == 0 and
+              dict(gate.releases) == {"到期后 10 分钟没有请求": 1} and gate.rounds == [RULE["hard_cap"]])
+        gate = Gate(defaults)
+        gate.trip(0.0, 0)
+        gate.admit(17.0, 1)
+        gate.tick(deadline + 9.0)
+        check("兜底上限没有过载：放开的时刻照旧、一轮按兜底时刻", gate.state == "normal" and abs(gate.paused_total - (deadline + 9.0)) < 1e-9 and
+              gate.rounds == [RULE["hard_cap"]])
+        # 同一键有更新的提前判定之后，较早的那个请求再过载：记录已不是它的，不撤回，更新的记录留着
+        gate = Gate(defaults)
+        gate.trip(0.0, 0)
+        gate.admit(16.0, 1)
+        gate.accepted(21.0, 1, "a", 16.0)
+        gate.trip(25.0, 1)
+        gate.admit(56.0, 2)
+        gate.accepted(61.0, 2, "b", 56.0)
+        gate.retract(62.0, 1, carried=True)
+        check("更新的提前判定之后较早的请求过载：不撤回、记录留着", dict(gate.carried) == {"之后已有请求成功": 1} and
+              gate.state == "normal" and gate.marker is not None and gate.marker[0] == 2)
+    finally:
+        HEADER_SINCE[0] = saved
+    # 合成账本的 /pro（第 5 到 8 小时的热段有 429 之后过载的请求）按默认的试探规则回放
+    _, gate = replay(requests, defaults)
+    carried = sum(gate.carried.values())
+    check("合成账本 /pro：有提前判定成功与以别的错误结束之后的撤回", gate.releases.get("试探提前判定成功", 0) > 0 and carried > 0)
+    result, gate = replay(requests, dict(defaults, probes=1, early=0.0))
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        for line in header_lines(headers, 0.0, hours):
+            print(line)
+        report("", requests, result, gate, False)
+    text = buffer.getvalue()
+    check("PROBE_EARLY=0：输出没有超过几秒的比例、估计口径与提前判定、撤回次数",
+          bool(text) and "提前判定" not in text and "撤回" not in text and "超过" not in text)
+    late = sum(1 for g in headers["gaps"] if g > 8.0)
+    check("PROBE_EARLY=8：超过几秒按 8 秒数", bool(headers["gaps"]) and any("超过 8s 的 %d 次" % late in line for line in header_lines(headers, 8.0, hours)))
+    return checked[0], problems, carried
 
 
 def main():
@@ -869,18 +1125,8 @@ def main():
     print("用量账本：%s%s；最近 %g 小时" % (source, "（%s）" % note if note else "", hours))
     print("回放设置：OVERLOAD_RETRY=%d OVERLOAD_PAUSE=%gs（最长 %gs；%s）COMMIT=%gs PROBES=%d PROBE_EARLY=%gs；判定常量与 app/overload_guard.go 相同" % (
         params["retry"], params["pause"], params["pause"] * 8, origin, params["commit"], params["probes"], params["early"]))
-    gaps = headers["gaps"]
-    if gaps:
-        late = sum(1 for g in gaps if g > RULE["early"])
-        print("接下之后才报的过载（尝试记录的 header_ms）：码 14 尝试 %d 次，其中 HTTP 200 之后才报 %d 次（%.1f%%）；接下到过载 中位 %s / P90 %s / 最长 %s，"
-              "超过 %gs 的 %d 次（%.1f%%，约为提前判定会误判的比例）" % (
-                  headers["overload"], len(gaps), 100.0 * len(gaps) / max(headers["overload"], 1), quant(gaps, 0.5), quant(gaps, 0.9),
-                  quant(gaps, 1.0), RULE["early"], late, 100.0 * late / len(gaps)))
-    if headers["overload"] and HEADER_SINCE[0] is None:
-        print("接下之后才报的过载：账本的尝试记录没有 header_ms（升级前的版本没有记），提前判定按“超过 %gs 才以过载结束的尝试都是接下之后才报”"
-              "估计误判（偏多），成功按接下耗时 0 估计（偏乐观）" % RULE["early"])
-    elif headers["overload"] and HEADER_SINCE[0] > int(time.time() * 1000 - hours * 3600 * 1000) + 60000:
-        print("  %s 以前完成的请求没有 header_ms（升级前的版本），这部分按上面同样的估计回放" % time.strftime("%m-%d %H:%M", time.localtime(HEADER_SINCE[0] / 1000.0)))
+    for line in header_lines(headers, params["early"], hours):
+        print(line)
     if not groups:
         print("最近 %g 小时没有出现过“%s”的请求（或 MODELS 指定的模型没有请求），没有可回放的内容" % (hours, OVERLOAD))
     failures = []
@@ -901,13 +1147,26 @@ def main():
             print("自检：RETRY=0 PAUSE=0 时回放与现网不一致：" + "；".join(failures))
         else:
             print("自检：RETRY=0 PAUSE=0 时回放与现网逐项相同（%d 组）" % len(groups))
+    problems = []
+    if selftest:
+        # 场景按整份合成账本核对（不受 HOURS、MODELS 的筛选影响）
+        connection, _ = open_db(db, work)
+        full, _, full_headers = load(connection, 24.0, [])
+        connection.close()
+        pro = sorted(full.get(("pro", "selftest-model"), []), key=lambda r: r.arrival)
+        count, problems, carried = scenarios(pro, full_headers, 24.0)
+        if problems:
+            print("自检：回放场景不符：" + "；".join(problems))
+        else:
+            print("自检：回放场景 %d 项逐项符合（提前判定与两种撤回、旧记录的估计、兜底上限、PROBE_EARLY=0 的输出；合成账本 /pro 按默认规则"
+                  "以别的错误结束之后的撤回 %d 次）" % (count, carried))
     print("说明：被放行请求的每次尝试结果与耗时与现网相同；尝试结束时间按 queue_ms 估算；借自补充池的尝试不计入请求号池的键；被拒绝按 0 秒 503 计；"
           "流式请求 COMMIT 秒后视为已写出响应头（之后按原规则换号；加列之前没有流式标记的旧记录按流式算），非流式请求（账本 stream=0）不写出响应头、"
           "不受 50 秒上限约束；快速失败的请求在那次过载结束时以 503 结束、之后的尝试不发生；首事件后失败的请求（多为输出中途过载）与现网一样按首个事件"
           "记过载判定的成功，成功率与失败耗时按失败计；同账号重发（流尾过载在同账号重新生成）不记在 attempts 里，回放看不到。"
           "新版本功能开启时非流式请求首事件后的过载会丢弃已有输出、重发或换号，换号的那次照现网按过载尝试计，所以 RETRY=0 PAUSE=0 的回放不等于关闭功能。"
           "数字是回放口径，只输出聚合数字（不含账号、请求 ID 与提示词）。")
-    if check and failures:
+    if (check and failures) or problems:
         sys.exit(2)
 
 

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -132,9 +133,10 @@ func runtimeLevel(env *overloadEnv, key gateKey) int {
 	return level
 }
 
-// full- 失败方式 error 的试探（级别 1）：上游接下后 5s 提前判定成功；8s 时已有可见正文、流尾码 14，生成服务救不回，首个事件就是包着码 14 的
-// *AntiTruncationFailedError（按上游已响应处理）：确认提前判定，不撤回、不记第二个样本、不按“试探请求换号后成功”再解除，级别仍为 1（旧规则同样
-// 按试探成功）
+// full- 失败方式 error 的试探（级别 1）：上游接下后 5s 提前判定成功；6s 时窗口再次成立（级别 1）；8s 时已有可见正文、流尾码 14，生成服务
+// 救不回，首个事件就是包着码 14 的 *AntiTruncationFailedError（按上游已响应处理）：确认提前判定，解除原因为“试探成功”（不是“进行中的请求
+// 成功”），不撤回、不记第二个样本、不按“试探请求换号后成功”再解除，级别仍为 1（旧规则同样按试探成功）；账本里这次尝试不带 header_ms（已有上游
+// 输出，不是首个事件之前的失败）
 func TestOverloadProbeAcceptedFullFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		transport := &heldTransport{script: func(int) []heldStep {
@@ -147,26 +149,44 @@ func TestOverloadProbeAcceptedFullFailure(t *testing.T) {
 		settings.failureError = true
 		env.service.setAntiTruncation(settings)
 		key := runtimeBrake(t, env, 1)
-		response := env.post(t, "/v1/chat/completions", `{"model":"full-`+testRuntimeModel+`","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+		done := make(chan overloadResponse, 1)
+		go func() {
+			done <- env.post(t, "/v1/chat/completions", `{"model":"full-`+testRuntimeModel+`","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
+		}()
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		if state := env.guard.gate.State(key); state != gateNormal || overloadLogged(env.service, "原因=试探提前判定成功") != 1 {
+			t.Fatalf("5s 时应已提前判定成功：状态 %d、提前判定 %d 行", state, overloadLogged(env.service, "原因=试探提前判定成功"))
+		}
+		env.guard.gate.Trip(key, 1)
+		response := <-done
 		if response.status != http.StatusBadGateway || len(transport.snapshot()) != 1 ||
 			overloadLogged(env.service, "第 1 轮输出中断，按配置返回错误", "协议错误码 14") != 1 {
 			t.Fatalf("应为救不回的 502（首个事件包着码 14）：status=%d 上游 %d 次 body=%s", response.status, len(transport.snapshot()), response.body)
 		}
-		if overloadLogged(env.service, "原因=试探提前判定成功") != 1 || overloadLogged(env.service, "模型过载暂停解除") != 1 ||
+		if overloadLogged(env.service, "原因=试探提前判定成功") != 1 || overloadLogged(env.service, "模型过载暂停解除", "原因=试探成功 |") != 1 ||
+			overloadLogged(env.service, "模型过载暂停解除") != 2 || overloadLogged(env.service, "原因=进行中的请求成功") != 0 ||
 			overloadLogged(env.service, "提前判定有误") != 0 || overloadLogged(env.service, "提前判定成功的试探") != 0 ||
 			overloadLogged(env.service, "原因=试探请求换号后成功") != 0 {
-			t.Fatalf("提前判定 %d 行、解除 %d 行、误判 %d 行、换号成功 %d 行", overloadLogged(env.service, "原因=试探提前判定成功"),
-				overloadLogged(env.service, "模型过载暂停解除"), overloadLogged(env.service, "提前判定有误"), overloadLogged(env.service, "原因=试探请求换号后成功"))
+			t.Fatalf("提前判定 %d 行、试探成功 %d 行、解除 %d 行、进行中的请求成功 %d 行、误判 %d 行、换号成功 %d 行",
+				overloadLogged(env.service, "原因=试探提前判定成功"), overloadLogged(env.service, "模型过载暂停解除", "原因=试探成功 |"),
+				overloadLogged(env.service, "模型过载暂停解除"), overloadLogged(env.service, "原因=进行中的请求成功"),
+				overloadLogged(env.service, "提前判定有误"), overloadLogged(env.service, "原因=试探请求换号后成功"))
 		}
 		successes, overloads := runtimeSamples(env, key)
 		if state := env.guard.gate.State(key); state != gateNormal || runtimeLevel(env, key) != 1 || successes != 1 || overloads != 0 {
 			t.Fatalf("状态 %d、级别 %d、样本 成功 %d 过载 %d：应为正常、级别 1、只有提前判定的一个成功", state, runtimeLevel(env, key), successes, overloads)
 		}
+		if attempts := env.last(t, 1).Attempts; len(attempts) != 1 || !strings.Contains(attempts[0].Error, "抗截断未能补全回复") ||
+			!strings.Contains(attempts[0].Error, "协议错误码 14") || attempts[0].HeaderMS != 0 {
+			t.Fatalf("救不回的尝试应记一次、不带 header_ms：%+v", attempts)
+		}
 	})
 }
 
 // 必须调用工具的试探（级别 1）：上游每次 8s 才出正文（工具约束扣住），5s 时提前判定成功；10s 时窗口再次成立（级别 1）；同账号重新生成一次后
-// 首个事件就是工具约束违约（按上游已响应处理）：确认提前判定，解除原因为“试探成功”，不撤回、不记第二个样本
+// 首个事件就是工具约束违约（按上游已响应处理）：确认提前判定，解除原因为“试探成功”，不撤回、不记第二个样本；账本里以违约结束的那次尝试
+// （同账号的两次生成在生成服务里，只记一次）不带 header_ms
 func TestOverloadProbeAcceptedToolContract(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		transport := &heldTransport{script: func(int) []heldStep {
@@ -200,15 +220,20 @@ func TestOverloadProbeAcceptedToolContract(t *testing.T) {
 		if state := env.guard.gate.State(key); state != gateNormal || runtimeLevel(env, key) != 1 || successes != 1 || overloads != 0 {
 			t.Fatalf("状态 %d、级别 %d、样本 成功 %d 过载 %d：应为正常、级别 1、只有提前判定的一个成功", state, runtimeLevel(env, key), successes, overloads)
 		}
+		if attempts := env.last(t, 1).Attempts; len(attempts) != 1 || !strings.Contains(attempts[0].Error, "上游回复不满足工具约束") ||
+			attempts[0].HeaderMS != 0 {
+			t.Fatalf("以工具约束违约结束的尝试应记一次、不带 header_ms：%+v", attempts)
+		}
 	})
 }
 
-// 提前判定成功的那次尝试以别的错误结束（7s 流尾额度 429，没有首个事件）：这时不撤回（闸门正常、不写误判）；换到的第 2 个账号 2s 流尾码 14
-// （本请求在票所属分区的第一个过载）：按撤回处理，级别 0+1 重新暂停，时间线写“没有收到首个事件就结束，本请求随后又过载”（接下后按第 1 个账号
-// 的响应头算，9s）；第 3 个账号成功按“试探请求换号后成功”解除，级别 1 保留
+// 提前判定成功的那次尝试以别的错误结束：第 1 个账号的响应头 3s 才到（排队、WAA），接下后 5s（8s）提前判定成功，接下后 7s（10s）流尾额度 429、
+// 没有首个事件：这时不撤回（闸门正常、不写误判）；换到的第 2 个账号 2s 流尾码 14（本请求在票所属分区的第一个过载）：按撤回处理，级别 0+1
+// 重新暂停，时间线写“没有收到首个事件就结束，本请求随后又过载”（接下后从第 1 个账号的 HTTP 200 算起，9s；不从尝试开始算，那是 12s）；
+// 第 3 个账号成功按“试探请求换号后成功”解除，级别 1 保留。账本里两次失败的尝试都在接下之后、首个事件之前失败，都带 header_ms（第 1 次 3000ms）
 func TestOverloadProbeAcceptedCarriedRetract(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		transport := &heldTransport{script: func(index int) []heldStep {
+		held := &heldTransport{script: func(index int) []heldStep {
 			switch index {
 			case 1:
 				return []heldStep{{7 * time.Second, "[[]," + runtimeQuotaTrailer + "]"}}
@@ -217,20 +242,33 @@ func TestOverloadProbeAcceptedCarriedRetract(t *testing.T) {
 			}
 			return []heldStep{{time.Second, "[[" + heldTextFrame + "," + heldStopFrame + "]]"}}
 		}}
+		transport := &slowHeaderTransport{held: held, header: func(index int) time.Duration {
+			if index == 1 {
+				return 3 * time.Second
+			}
+			return 0
+		}}
 		env := runtimeService(t, transport, catalogTestRow(testRuntimeModel, 0.7))
 		key := runtimeBrake(t, env, 0)
 		done := make(chan overloadResponse, 1)
 		go func() { done <- env.chat(t, true) }()
-		time.Sleep(7*time.Second + 500*time.Millisecond)
+		time.Sleep(7 * time.Second)
 		synctest.Wait()
-		if state := env.guard.gate.State(key); state != gateNormal || overloadLogged(env.service, "提前判定有误") != 0 ||
-			overloadLogged(env.service, "模型过载，暂停新请求") != 1 || len(transport.snapshot()) != 2 {
-			t.Fatalf("以额度 429 结束时不应撤回：状态 %d、误判 %d 行、上游 %d 次", state, overloadLogged(env.service, "提前判定有误"), len(transport.snapshot()))
+		if state := env.guard.gate.State(key); state != gateProbing || overloadLogged(env.service, "原因=试探提前判定成功") != 0 {
+			t.Fatalf("接下后 4s（7s）还不应提前判定：状态 %d、提前判定 %d 行", state, overloadLogged(env.service, "原因=试探提前判定成功"))
+		}
+		time.Sleep(3*time.Second + 500*time.Millisecond)
+		synctest.Wait()
+		if state := env.guard.gate.State(key); state != gateNormal || overloadLogged(env.service, "原因=试探提前判定成功") != 1 ||
+			overloadLogged(env.service, "提前判定有误") != 0 || overloadLogged(env.service, "模型过载，暂停新请求") != 1 || len(held.snapshot()) != 2 {
+			t.Fatalf("以额度 429 结束时不应撤回：状态 %d、提前判定 %d 行、误判 %d 行、上游 %d 次", state,
+				overloadLogged(env.service, "原因=试探提前判定成功"), overloadLogged(env.service, "提前判定有误"), len(held.snapshot()))
 		}
 		response := <-done
-		sends := transport.snapshot()
-		if response.status != http.StatusOK || len(sends) != 3 || sends[0].account == sends[1].account || sends[1].account == sends[2].account {
-			t.Fatalf("status=%d 上游=%+v", response.status, sends)
+		sends := held.snapshot()
+		if response.status != http.StatusOK || len(sends) != 3 || sends[0].account == sends[1].account || sends[1].account == sends[2].account ||
+			sends[0].account == sends[2].account {
+			t.Fatalf("应换到 3 个不同的账号：status=%d 上游=%+v", response.status, sends)
 		}
 		carried := overloadLogged(env.service, "提前判定成功的试探没有收到首个事件就结束，本请求随后又过载（上游接下后 9s）| 处理=重新暂停（级别 1）")
 		misjudged := overloadLogged(env.service, "模型过载试探提前判定有误 | 分区=普通 | 模型="+testRuntimeModel+" | 接下后=9s | 处理=重新暂停（级别 1）")
@@ -243,6 +281,12 @@ func TestOverloadProbeAcceptedCarriedRetract(t *testing.T) {
 		successes, overloads := runtimeSamples(env, key)
 		if state := env.guard.gate.State(key); state != gateNormal || runtimeLevel(env, key) != 1 || successes != 2 || overloads != 1 {
 			t.Fatalf("状态 %d、级别 %d、样本 成功 %d 过载 %d", state, runtimeLevel(env, key), successes, overloads)
+		}
+		attempts := env.last(t, 1).Attempts
+		if len(attempts) != 2 || attempts[0].Account != sends[0].account || !strings.Contains(attempts[0].Error, "exhausted") ||
+			attempts[0].HeaderMS != 3000 || attempts[0].DurationMS != 10000 || !strings.Contains(attempts[1].Error, "协议错误码 14") ||
+			attempts[1].HeaderMS <= 0 {
+			t.Fatalf("两次失败的尝试都应带 header_ms（第 1 次 3000ms，共 10000ms）：%+v", attempts)
 		}
 	})
 }
@@ -385,6 +429,50 @@ func TestOverloadProbeMisjudgedLogOrder(t *testing.T) {
 		misjudged := runtimeLogIndex(env.service, "模型过载试探提前判定有误 | 分区=普通", "处理=重新暂停（级别 1）")
 		if released < 0 || tripped <= released || misjudged <= tripped || overloadLogged(env.service, "秒内合并") != 0 {
 			t.Fatalf("解除行 %d、成立行 %d、误判行 %d、合并说明 %d 行：应依次写出、不合并", released, tripped, misjudged, overloadLogged(env.service, "秒内合并"))
+		}
+	})
+}
+
+// 提前判定成功之后窗口仍满足成立条件（暂停到期、试探之前已有 6 个账号与 6 个请求的 60 个过载，刹车中只记样本）：试探在接下后 8s 流尾码 14，
+// 先撤回、再计入这次过载（见 overloadRun.acceptEnd）：撤回按级别 0+1 重新暂停，只写一行撤回的成立；窗口不会先按沿用的级别再次成立、撤回
+// 再把它升上去（多一行成立与“试探失败，暂停延长”）。换号成功按“试探请求换号后成功”解除，级别 1 保留
+func TestOverloadProbeRetractBeforeWindowTrip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		transport := &heldTransport{script: func(index int) []heldStep {
+			if index == 1 {
+				return []heldStep{{8 * time.Second, "[[]," + heldTrailer14 + "]"}}
+			}
+			return []heldStep{{time.Second, "[[" + heldTextFrame + "," + heldStopFrame + "]]"}}
+		}}
+		env := runtimeService(t, transport, catalogTestRow(testRuntimeModel, 0.7))
+		key := runtimeBrake(t, env, 0)
+		now := env.guard.clock()
+		for index := range 60 {
+			env.guard.observeOverloadFrom(aistudio.PoolScopeNormal, testRuntimeModel, fmt.Sprintf("window-%d@example.com", index%6),
+				fmt.Sprintf("req-window-%d", index%6), now.Add(-time.Second), overloadRPC(), false)
+		}
+		if state := env.guard.gate.State(key); state != gateExpired || overloadLogged(env.service, "模型过载，暂停新请求") != 1 {
+			t.Fatalf("刹车中的键只记样本、不再成立：状态 %d、成立 %d 行", state, overloadLogged(env.service, "模型过载，暂停新请求"))
+		}
+		response := env.chat(t, true)
+		sends := transport.snapshot()
+		if response.status != http.StatusOK || len(sends) != 2 || sends[0].account == sends[1].account {
+			t.Fatalf("应换号后成功：status=%d 上游=%+v", response.status, sends)
+		}
+		// 前提：撤回之后窗口仍满足（解除后的）成立条件，键正常时这次过载本会让它成立
+		env.guard.mu.Lock()
+		holds := env.guard.keys[key].condition(&env.guard.params, env.guard.clock(), env.guard.params.lowerRetrip).holds
+		env.guard.mu.Unlock()
+		trips := overloadLogged(env.service, "模型过载，暂停新请求")
+		retracted := overloadLogged(env.service, "模型过载，暂停新请求", "试探提前判定有误（上游接下后 8s 报过载）", "级别=1")
+		misjudged := overloadLogged(env.service, "模型过载试探提前判定有误 | 分区=普通 | 模型="+testRuntimeModel+" | 接下后=8s | 处理=重新暂停（级别 1）")
+		retried := overloadLogged(env.service, "模型过载暂停解除", "原因=试探请求换号后成功", "级别=1")
+		if !holds || trips != 2 || retracted != 1 || misjudged != 1 || retried != 1 || overloadLogged(env.service, "模型过载试探失败，暂停延长") != 0 {
+			t.Fatalf("窗口成立 %v；成立 %d 行（应为到期前的 1 行与撤回的 1 行）、撤回的成立 %d 行、误判 %d 行、换号成功 %d 行、暂停延长 %d 行", holds, trips,
+				retracted, misjudged, retried, overloadLogged(env.service, "模型过载试探失败，暂停延长"))
+		}
+		if state := env.guard.gate.State(key); state != gateNormal || runtimeLevel(env, key) != 1 {
+			t.Fatalf("状态 %d、级别 %d：应为正常、级别 1", state, runtimeLevel(env, key))
 		}
 	})
 }

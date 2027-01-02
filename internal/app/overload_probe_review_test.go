@@ -14,7 +14,8 @@ import (
 
 // 试探提前判定的复查（第一轮）在判定层与请求运行层的测试：撤回的时机（acceptEnd、acceptCarry、beginAttempt）、刹车设置改过、
 // 真实的成功与提前判定、撤回的竞态、兜底时刻的边界、撤回与窗口再次成立的先后、多张票的运行日志全文与撤回行不受限频。全部用假时钟
-// （newOverloadHarness）；竞态用闸门的时钟（probeGate.now 只在持有闸门的锁时调用）做钩子，让另一个请求的成功确定地落在要测的窗口里
+// （newOverloadHarness）；竞态用闸门的时钟（probeGate.now 只在持有闸门的锁时调用）做钩子，让另一个请求的成功（或刹车设置的两次保存）
+// 确定地落在要测的窗口里
 
 // probeReviewNotes 记下一个运行的请求时间线（来源、级别、内容）
 type probeReviewNotes struct {
@@ -95,11 +96,30 @@ func probeReviewLevel(guard *overloadGuard, gk gateKey) int {
 }
 
 // probeReviewHook 把另一个请求（req-other）在 partition 的成功插进闸门的锁内：armed 时闸门下一次读时钟（持有闸门的锁）起一个协程调用
-// observeSuccess，等它在 guard.mu 内记下这次成功（样本已加）再继续；它随后的 Succeeded 等闸门的锁放开（闸门没有键在刹车中时直接返回）
+// observeSuccess，等它在 guard.mu 内记下这次成功（样本已加）再继续；它随后的 Succeeded 等闸门的锁放开（闸门没有键在刹车中时直接返回）。
+// 刹车设置的两次保存也用它（见 hookProbeReviewSettings）。timedOut 为防挂死的上限到了、没等到就放闸门继续了（wait 判失败），escalate 为
+// 触发时读时钟的是 probeGate.Escalate
 type probeReviewHook struct {
-	armed atomic.Bool
-	fired atomic.Bool
-	done  chan struct{}
+	armed    atomic.Bool
+	fired    atomic.Bool
+	timedOut atomic.Bool
+	escalate atomic.Bool
+	done     chan struct{}
+}
+
+// probeReviewInEscalate 判断钩子（闸门的时钟）是在 probeGate.Escalate 里被调用的：跳过这里与钩子自己，看调用钩子的那一层
+func probeReviewInEscalate() bool {
+	pcs := make([]uintptr, 16)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs)])
+	for {
+		frame, more := frames.Next()
+		if !strings.Contains(frame.Function, "probeReviewInEscalate") && !strings.Contains(frame.Function, "hookProbeReview") {
+			return strings.HasSuffix(frame.Function, ".(*probeGate).Escalate")
+		}
+		if !more {
+			return false
+		}
+	}
 }
 
 func hookProbeReviewSuccess(harness *overloadTestHarness, partition aistudio.PoolScope) *probeReviewHook {
@@ -110,14 +130,18 @@ func hookProbeReviewSuccess(harness *overloadTestHarness, partition aistudio.Poo
 	guard.gate.now = func() time.Time {
 		if hook.armed.CompareAndSwap(true, false) {
 			hook.fired.Store(true)
+			hook.escalate.Store(probeReviewInEscalate())
 			before := probeReviewSuccesses(guard, gk)
 			go func() {
 				defer close(hook.done)
 				guard.observeSuccess(partition, overloadTestModel, "ov-002@example.com", "req-other", harness.clock.Now(), overloadOriginInflight)
 			}()
-			// 真实时钟的上限只防挂死：样本记下之后才放闸门继续
-			for limit := time.Now().Add(10 * time.Second); probeReviewSuccesses(guard, gk) == before && time.Now().Before(limit); {
-				runtime.Gosched()
+			// 样本记下之后才放闸门继续；真实时钟的上限只防挂死（到了记下 timedOut，wait 判失败，不让测试按没插进去的成功往下走）
+			for limit := time.Now().Add(10 * time.Second); probeReviewSuccesses(guard, gk) == before; runtime.Gosched() {
+				if !time.Now().Before(limit) {
+					hook.timedOut.Store(true)
+					break
+				}
 			}
 		}
 		return inner()
@@ -125,11 +149,36 @@ func hookProbeReviewSuccess(harness *overloadTestHarness, partition aistudio.Poo
 	return hook
 }
 
-// wait 等插进去的成功做完（Succeeded 已返回）
+// hookProbeReviewSettings 让刹车设置的两次保存（OVERLOAD_PAUSE 改为 0 再改回 pause：闸门 ClearAll、clears 递增）落在撤回在 guard.mu 内的
+// 核对之后、Escalate 改变任何东西之前：armed 时闸门下一次读时钟（Escalate 持有闸门的锁，这之前只读过参数）先放开闸门的锁（ClearAll 要取它），
+// 做完两次保存再取回，等于两次保存都在 Escalate 取锁之前做完（两次保存前后的参数相同）
+func hookProbeReviewSettings(harness *overloadTestHarness, retry int, pause time.Duration) *probeReviewHook {
+	guard := harness.guard
+	hook := &probeReviewHook{done: make(chan struct{})}
+	inner := guard.gate.now
+	guard.gate.now = func() time.Time {
+		if hook.armed.CompareAndSwap(true, false) {
+			hook.fired.Store(true)
+			hook.escalate.Store(probeReviewInEscalate())
+			guard.gate.mu.Unlock()
+			guard.setSettings(retry, 0)
+			guard.setSettings(retry, pause)
+			guard.gate.mu.Lock()
+			close(hook.done)
+		}
+		return inner()
+	}
+	return hook
+}
+
+// wait 等插进去的成功做完（Succeeded 已返回；两次保存的钩子为两次保存已做完）
 func (hook *probeReviewHook) wait(t *testing.T) {
 	t.Helper()
 	if !hook.fired.Load() {
 		t.Fatal("钩子没有触发")
+	}
+	if hook.timedOut.Load() {
+		t.Fatal("插进去的成功 10 秒内没有记下：钩子没等到就放闸门继续了")
 	}
 	select {
 	case <-hook.done:
@@ -248,7 +297,9 @@ func TestOverloadProbeReviewBeginAttempt(t *testing.T) {
 }
 
 // 刹车设置改过（OVERLOAD_PAUSE 改为 0，闸门 ClearAll 清掉级别）之后不撤回：只关刹车再改回（窗口保留）、两项都关再改回（窗口清空，关闭时
-// 不处理也不写）；提前判定读到的次数与 ClearAll 时相同（它的解除先于 ClearAll）时同样不撤回，次数在 ClearAll 之后才递增
+// 不处理也不写）；提前判定读到的次数与 ClearAll 时相同（它的解除先于 ClearAll）时同样不撤回，次数在 ClearAll 之后才递增；提前判定先读次数
+// 再解除（改动落在解除的通知里时读到的是改动之前的）；两次保存落在撤回的核对与闸门之间时由闸门锁内的核对挡下。不清掉级别的改动（只改
+// OVERLOAD_RETRY、OVERLOAD_PAUSE 改为别的非 0 值）照常撤回
 func TestOverloadProbeReviewSettingsChanged(t *testing.T) {
 	pro := aistudio.PoolScopePro
 	key := overloadTestKey(pro)
@@ -318,9 +369,105 @@ func TestOverloadProbeReviewSettingsChanged(t *testing.T) {
 			t.Fatalf("ClearAll 之后才递增：%q %v（ClearAll 时 %d，现在 %d）", outcome, paused, seen[0], guard.clears.Load())
 		}
 	})
+	t.Run("解除的通知里改为 0 再改回", func(t *testing.T) {
+		// 提前判定的解除写解除行（闸门的通知）期间两次保存：提前判定在解除之前读的次数，撤回时次数不同，不按清掉之前的级别 +1 暂停
+		harness := newOverloadHarness(t, params, 1, 15*time.Second)
+		guard := harness.guard
+		guard.gate.Trip(key, 2)
+		harness.clock.Advance(guard.gateParams().base << 2)
+		probe := guard.admit(pro, overloadTestModel, "req-probe", false)
+		notes := &probeReviewNotes{}
+		probe.progress = notes.add
+		inner := guard.gate.notify
+		changed := 0
+		guard.gate.notify = func(events []gateEvent) {
+			inner(events)
+			if changed == 0 && len(events) > 0 && events[0].kind == gateReleased && strings.Contains(events[0].why, "提前判定") {
+				changed++
+				guard.setSettings(1, 0)
+				guard.setSettings(1, 15*time.Second)
+			}
+		}
+		grace := probe.acceptGrace(pro, "ov-001@example.com", harness.clock.Now(), true)
+		harness.clock.Advance(grace.wait)
+		grace.fire()
+		if changed != 1 || !probe.acceptOpen || probeReviewMarker(guard, key) != probe.ticket.id {
+			t.Fatal("前提：提前判定成功、解除的通知里两次保存")
+		}
+		if _, _, ok := guard.gate.LastRelease(key); ok {
+			t.Fatal("前提：ClearAll 清掉级别")
+		}
+		if probe.acceptClears == guard.clears.Load() {
+			t.Errorf("提前判定应在解除之前读次数：读到 %d，现在 %d", probe.acceptClears, guard.clears.Load())
+		}
+		harness.takeLogs()
+		harness.clock.Advance(3 * time.Second)
+		probe.acceptEnd(true)
+		logs := harness.takeLogs()
+		note := "service WARN 提前判定成功的试探随后过载（上游接下后 8s）| 处理=不处理（刹车设置改过）"
+		if guard.gate.State(key) != gateNormal || probe.probeFailed || !slices.Equal(logs, []string{misjudged}) ||
+			!slices.Equal(notes.warnings(), []string{note}) {
+			t.Fatalf("解除之后改过设置不撤回：日志=%q 时间线=%q", logs, notes.lines)
+		}
+	})
+	t.Run("不清掉级别的改动", func(t *testing.T) {
+		// 只改 OVERLOAD_RETRY、把 OVERLOAD_PAUSE 改为别的非 0 值：不 ClearAll，次数不变，照常撤回（级别 1 按新的起始暂停 20s）
+		harness := newOverloadHarness(t, params, 1, 15*time.Second)
+		guard := harness.guard
+		probe, notes, _ := probeReviewAccept(t, harness, 0, 0)
+		clears := guard.clears.Load()
+		guard.setSettings(2, 15*time.Second)
+		guard.setSettings(2, 20*time.Second)
+		if _, _, ok := guard.gate.LastRelease(key); !ok || probeReviewMarker(guard, key) != probe.ticket.id {
+			t.Fatal("前提：没有 ClearAll，级别与撤回记录保留")
+		}
+		if guard.clears.Load() != clears {
+			t.Errorf("不清掉级别的改动不应让次数递增：%d → %d", clears, guard.clears.Load())
+		}
+		harness.takeLogs()
+		harness.clock.Advance(3 * time.Second)
+		now := harness.clock.Now()
+		probe.acceptEnd(true)
+		logs := harness.takeLogs()
+		head := " | 分区=Pro | 模型=" + overloadTestModel
+		want := []string{
+			"WARN 模型过载，暂停新请求" + head + " | 试探提前判定有误（上游接下后 8s 报过载） | 级别=1（暂停 40s）| 恢复=" + overloadClockText(now.Add(40*time.Second)),
+			"WARN 模型过载试探提前判定有误" + head + " | 接下后=8s | 处理=重新暂停（级别 1） | 请求=req-probe",
+		}
+		if guard.gate.State(key) != gatePaused || !probe.probeFailed || probeReviewLevel(guard, key) != 1 || !slices.Equal(logs, want) ||
+			!slices.Equal(notes.warnings(), []string{"service WARN 提前判定成功的试探随后过载（上游接下后 8s）| 处理=重新暂停（级别 1）"}) {
+			t.Fatalf("不清掉级别的改动照常撤回：日志=%q\n应为=%q\n时间线=%q", logs, want, notes.lines)
+		}
+	})
+	t.Run("撤回的核对之后、闸门改变之前两次保存", func(t *testing.T) {
+		// 撤回已在 guard.mu 内核对过（次数相同、记录仍在、记录已清掉），两次保存（改为 0 再改回）在闸门改变之前做完：闸门锁内的核对（still）
+		// 看到次数不同，不暂停，处理写刹车设置改过（不写之后已有请求成功），不按试探失败记
+		harness := newOverloadHarness(t, params, 1, 15*time.Second)
+		guard := harness.guard
+		probe, notes, _ := probeReviewAccept(t, harness, 2, 0)
+		harness.takeLogs()
+		harness.clock.Advance(3 * time.Second)
+		hook := hookProbeReviewSettings(harness, 1, 15*time.Second)
+		hook.armed.Store(true)
+		probe.acceptEnd(true)
+		hook.wait(t)
+		if !hook.escalate.Load() {
+			t.Fatal("前提：两次保存应落在 Escalate 里（撤回在 guard.mu 内的核对之后）")
+		}
+		if _, _, ok := guard.gate.LastRelease(key); ok || probe.acceptClears == guard.clears.Load() || probeReviewMarker(guard, key) != 0 {
+			t.Fatalf("前提：ClearAll 清掉级别、次数递增（%d → %d）、撤回记录已由核对清掉", probe.acceptClears, guard.clears.Load())
+		}
+		logs := harness.takeLogs()
+		note := "service WARN 提前判定成功的试探随后过载（上游接下后 8s）| 处理=不处理（刹车设置改过）"
+		if guard.gate.State(key) != gateNormal || probe.probeFailed || guard.gate.engaged.Load() || len(guard.gate.Snapshot()) != 0 ||
+			!slices.Equal(logs, []string{misjudged}) || !slices.Equal(notes.warnings(), []string{note}) {
+			t.Fatalf("闸门改变之前改过设置不暂停：日志=%q 时间线=%q", logs, notes.lines)
+		}
+	})
 }
 
-// 真实的成功与提前判定、撤回的竞态（另一个请求的成功确定地插进窗口，见 probeReviewHook）：成功之后不撤回
+// 真实的成功与提前判定、撤回的竞态（另一个请求的成功确定地插进窗口，见 probeReviewHook）：成功之后不撤回，撤回是升级已再次成立的一段时
+// 同样；同一键有更新的提前判定之后，旧的那次随后过载不撤回（记录是新的那次的）
 func TestOverloadProbeReviewSuccessRaces(t *testing.T) {
 	pro := aistudio.PoolScopePro
 	key := overloadTestKey(pro)
@@ -414,9 +561,70 @@ func TestOverloadProbeReviewSuccessRaces(t *testing.T) {
 		}
 		harness.takeLogs()
 		harness.clock.Advance(3 * time.Second)
+		// 旧的那次先过载：记录不是它的，不处理，也不清掉新的那次的记录
+		first.acceptEnd(true)
+		if logs := harness.takeLogs(); guard.gate.State(key) != gateNormal || first.probeFailed ||
+			!slices.Equal(logs, []string{"WARN 模型过载试探提前判定有误 | 分区=Pro | 模型=" + overloadTestModel +
+				" | 接下后=28s | 处理=不处理（之后已有请求成功） | 请求=req-first"}) || probeReviewMarker(guard, key) != second.ticket.id {
+			t.Fatalf("旧的那次随后过载不撤回：%q（记录 %d）", logs, probeReviewMarker(guard, key))
+		}
 		second.acceptEnd(true)
 		if logs := harness.takeLogs(); guard.gate.State(key) != gatePaused || len(logsContaining(logs, "处理=重新暂停（级别 1） | 请求=req-probe")) != 1 {
 			t.Fatalf("新的那次随后过载应撤回：%q", logs)
+		}
+	})
+	t.Run("更新的提前判定之后旧的那次过载", func(t *testing.T) {
+		// 第一次提前判定解除之后这个键又进入新的一段，另一个试探提前判定成功、盖掉记录：第一次的那次发送随后过载不撤回（不按新的那次的
+		// 级别与兜底时刻暂停）
+		harness := newOverloadHarness(t, params, 1, 15*time.Second)
+		guard := harness.guard
+		first, notes, _ := probeReviewAccept(t, harness, 0, 0)
+		harness.clock.Advance(time.Second)
+		guard.gate.Trip(key, 0)
+		harness.clock.Advance(guard.gateParams().base)
+		second := guard.admit(pro, overloadTestModel, "req-second", false)
+		grace := second.acceptGrace(pro, "ov-002@example.com", harness.clock.Now(), true)
+		harness.clock.Advance(grace.wait)
+		grace.fire()
+		if !second.acceptOpen || probeReviewMarker(guard, key) != second.ticket.id {
+			t.Fatalf("前提：记录是新的那次的：%d", probeReviewMarker(guard, key))
+		}
+		harness.takeLogs()
+		first.acceptEnd(true)
+		logs := harness.takeLogs()
+		misjudged := "WARN 模型过载试探提前判定有误 | 分区=Pro | 模型=" + overloadTestModel + " | 接下后=26s | 处理=不处理（之后已有请求成功） | 请求=req-probe"
+		if guard.gate.State(key) != gateNormal || first.probeFailed || !slices.Equal(logs, []string{misjudged}) ||
+			!slices.Equal(notes.warnings(), []string{"service WARN 提前判定成功的试探随后过载（上游接下后 26s）| 处理=不处理（之后已有请求成功）"}) ||
+			probeReviewMarker(guard, key) != second.ticket.id {
+			t.Fatalf("旧的那次随后过载不撤回：日志=%q 时间线=%q", logs, notes.lines)
+		}
+	})
+	t.Run("再次成立之后撤回、闸门升级之前", func(t *testing.T) {
+		// 提前判定解除之后窗口按沿用的级别 0 再次成立，撤回要把这一段升到级别 1；撤回已在 guard.mu 内读过记录，闸门升级之前另一个请求的成功
+		// 在 guard.mu 内记下：闸门锁内的核对（升级也核对）返回假，不升级、不按试探失败记；那次成功的 Succeeded 随后解除这一段，级别仍为 0
+		harness := newOverloadHarness(t, params, 1, 15*time.Second)
+		guard := harness.guard
+		probe, notes, _ := probeReviewAccept(t, harness, 0, 0)
+		harness.clock.Advance(time.Second)
+		guard.gate.Trip(key, 0)
+		harness.takeLogs()
+		harness.clock.Advance(2 * time.Second)
+		hook := hookProbeReviewSuccess(harness, pro)
+		hook.armed.Store(true)
+		probe.acceptEnd(true)
+		hook.wait(t)
+		if !hook.escalate.Load() {
+			t.Fatal("前提：成功应插在 Escalate 里（撤回读过记录之后）")
+		}
+		logs := harness.takeLogs()
+		misjudged := "WARN 模型过载试探提前判定有误 | 分区=Pro | 模型=" + overloadTestModel + " | 接下后=8s | 处理=不处理（之后已有请求成功） | 请求=req-probe"
+		if probe.probeFailed || guard.gate.State(key) != gateNormal || len(logsContaining(logs, misjudged)) != 1 ||
+			len(logsContaining(logs, "暂停延长")) != 0 || len(logsContaining(logs, "模型过载暂停解除 | 分区=Pro | 模型="+overloadTestModel+" | 原因=进行中的请求成功 |")) != 1 ||
+			!slices.Equal(notes.warnings(), []string{"service WARN 提前判定成功的试探随后过载（上游接下后 8s）| 处理=不处理（之后已有请求成功）"}) {
+			t.Fatalf("闸门升级之前已有真实的成功不升级：日志=%q 时间线=%q", logs, notes.lines)
+		}
+		if level, _, ok := guard.gate.LastRelease(key); !ok || level != 0 {
+			t.Fatalf("那次成功按沿用的级别 0 解除：%d %v", level, ok)
 		}
 	})
 	for _, engaged := range []bool{false, true} {
@@ -435,6 +643,9 @@ func TestOverloadProbeReviewSuccessRaces(t *testing.T) {
 			hook.armed.Store(true)
 			probe.acceptEnd(true)
 			hook.wait(t)
+			if !hook.escalate.Load() {
+				t.Fatal("前提：成功应插在 Escalate 里（撤回读过记录之后）")
+			}
 			logs := harness.takeLogs()
 			misjudged := "WARN 模型过载试探提前判定有误 | 分区=Pro | 模型=" + overloadTestModel + " | 接下后=8s | 处理=不处理（之后已有请求成功） | 请求=req-probe"
 			if guard.gate.State(key) != gateNormal || probe.probeFailed || !slices.Equal(logs, []string{misjudged}) ||

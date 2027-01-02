@@ -165,7 +165,8 @@ func TestResumeSwitchFullOutput(t *testing.T) {
 				t.Fatalf("新租约发送时旧租约还占着: %v", overlap)
 			}
 			overlapMu.Unlock()
-			if entry.Account != resumeTestBob || len(entry.Attempts) != 1 || entry.Attempts[0].Account != resumeTestAlice ||
+			// alice 那次尝试已有上游输出（带已写输出的续写状态）：不是首个事件之前的失败，不记 header_ms
+			if entry.Account != resumeTestBob || len(entry.Attempts) != 1 || entry.Attempts[0].Account != resumeTestAlice || entry.Attempts[0].HeaderMS != 0 ||
 				!strings.Contains(entry.Recovery, "switch") || entry.Usage == nil || entry.Usage.OutputTokens < 5 || entry.FinishReason != "stop" {
 				t.Fatalf("访问日志 = account %q attempts %+v recovery %q usage %+v finish %q", entry.Account, entry.Attempts, entry.Recovery, entry.Usage, entry.FinishReason)
 			}

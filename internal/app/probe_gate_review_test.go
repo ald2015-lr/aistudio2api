@@ -1,12 +1,17 @@
 package app
 
 import (
+	"cmp"
+	"runtime"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
 
-// 通用试探闸门（probe_gate.go）复查第一轮补的测试：Escalate 的计数与核对回调、ProbeAccepted 的兜底时刻与记录回调、两种按失败翻倍的原因、
-// 额度试探只发一张票。全部用假时钟，直接调用闸门
+// 通用试探闸门（probe_gate.go）复查第一轮补的测试：Escalate 的计数、核对回调与 engaged（核对之后的成功不走不加锁的快速路径）、ProbeAccepted
+// 的兜底时刻与记录回调、两种按失败翻倍的原因、额度试探只发一张票。全部用假时钟，直接调用闸门；另一个请求的调用在另一个协程里，等它停在
+// 闸门的取锁上（见 gateLateCall）
 
 // gateBrakingCount 返回闸门记下的刹车中的键数（在 mu 内读）
 func gateBrakingCount(gate *probeGate) int {
@@ -365,6 +370,227 @@ func TestProbeGateEscalateStill(t *testing.T) {
 		}
 		if gate.State(gateKeyNormal) != gateNormal {
 			t.Fatal("闸门关闭时键应正常")
+		}
+	})
+}
+
+// gateLateCall 在另一个协程里调用 call（另一个请求），等它要么已返回（没有等闸门的锁）、要么停在取锁上（这个协程的栈里有 frame 与调用它的
+// 测试），返回是否已返回与等它做完的函数（锁放开之后调用）。就绪轮询；真实时钟的上限只防挂死，到时即失败
+func gateLateCall(t *testing.T, frame string, call func()) (returned bool, join func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		call()
+	}()
+	join = func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("另一个协程的调用 10 秒内没有做完")
+		}
+	}
+	test, _, _ := strings.Cut(t.Name(), "/")
+	buf := make([]byte, 1<<20)
+	for limit := time.Now().Add(10 * time.Second); time.Now().Before(limit); time.Sleep(time.Millisecond) {
+		select {
+		case <-done:
+			return true, join
+		default:
+		}
+		n := runtime.Stack(buf, true)
+		for n == len(buf) {
+			buf = make([]byte, 2*len(buf))
+			n = runtime.Stack(buf, true)
+		}
+		for _, goroutine := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(goroutine, "[sync.Mutex.Lock") && strings.Contains(goroutine, frame) && strings.Contains(goroutine, test) {
+				return false, join
+			}
+		}
+	}
+	// 不在这里 Fatal：调用方可能在持有闸门的锁时（核对回调里）调用，先让它放开
+	t.Errorf("10 秒内 %s 既没有返回、也没有停在闸门的取锁上", frame)
+	return false, join
+}
+
+// TestProbeGateEscalateEngaged Escalate 与不加锁的快速路径（engaged）：键正常时核对之前 engaged 已置真，核对之后另一个请求的 Succeeded
+// （没有别的键在刹车中）等闸门的锁，在进入之后把这一段解除；核对返回假时按刹车中的键数改回（没有别的键时为假，AdmitAny 又不加锁；别的键
+// 在刹车中时仍为真）；键已在刹车中时（升级、已不低于）engaged 本来为真，不受影响
+func TestProbeGateEscalateEngaged(t *testing.T) {
+	t.Run("进入：核对之后的成功等锁", func(t *testing.T) {
+		harness := newGateHarness(t)
+		gate := harness.gate
+		released, returned := false, false
+		join := func() {}
+		result := gate.Escalate(gateKeyNormal, 1, "撤回", func() bool {
+			if !gate.engaged.Load() {
+				t.Error("键正常时核对之前 engaged 应已置真")
+			}
+			// 核对已做完（依据仍成立）；另一个请求的成功在这之后记下、调用 Succeeded（闸门没有别的键在刹车中）
+			returned, join = gateLateCall(t, "(*probeGate).Succeeded", func() {
+				released = gate.Succeeded(gateKeyNormal, "进行中的请求成功")
+			})
+			return true
+		})
+		join()
+		if returned {
+			t.Error("核对之后的 Succeeded 应等闸门的锁，不应不加锁就返回")
+		}
+		if result != gateEscalateTripped || !released {
+			t.Fatalf("应进入，随后的 Succeeded 解除这一段：result=%d released=%v", result, released)
+		}
+		if gate.State(gateKeyNormal) != gateNormal || gateBrakingCount(gate) != 0 || gate.engaged.Load() {
+			t.Fatalf("解除之后键正常：braking=%d engaged=%v", gateBrakingCount(gate), gate.engaged.Load())
+		}
+		// 两边都在放开闸门的锁之后交给 notify，先后不定：只看各有一个
+		events := harness.takeEvents()
+		slices.SortFunc(events, func(a, b gateEvent) int { return cmp.Compare(a.kind, b.kind) })
+		if len(events) != 2 || events[0].kind != gateTripped || !events[0].escalated || events[0].level != 1 ||
+			events[1].kind != gateReleased || events[1].why != "进行中的请求成功" || events[1].level != 1 || !events[1].levelKept {
+			t.Fatalf("进入（级别 1）与按成功解除各一个：%+v", events)
+		}
+		if level, _, ok := gate.LastRelease(gateKeyNormal); !ok || level != 1 {
+			t.Fatalf("解除记下级别 1：%d %v", level, ok)
+		}
+	})
+	t.Run("进入：核对之后没有成功", func(t *testing.T) {
+		harness := newGateHarness(t)
+		gate := harness.gate
+		if result := gate.Escalate(gateKeyNormal, 1, "撤回", func() bool { return true }); result != gateEscalateTripped {
+			t.Fatalf("应进入：%d", result)
+		}
+		if !gate.engaged.Load() || gateBrakingCount(gate) != 1 {
+			t.Fatalf("进入之后 engaged 为真：engaged=%v braking=%d", gate.engaged.Load(), gateBrakingCount(gate))
+		}
+		if decision := gate.AdmitAny([]gateKey{gateKeyNormal}); decision.pass || decision.state != gatePaused || decision.level != 1 {
+			t.Fatalf("进入的暂停应拒绝请求：%+v", decision)
+		}
+	})
+	t.Run("核对返回假：没有别的键在刹车中", func(t *testing.T) {
+		harness := newGateHarness(t)
+		gate := harness.gate
+		result := gate.Escalate(gateKeyNormal, 1, "撤回", func() bool {
+			if !gate.engaged.Load() {
+				t.Error("键正常时核对之前 engaged 应已置真")
+			}
+			return false
+		})
+		if result != gateEscalateSuperseded || gate.engaged.Load() || gateBrakingCount(gate) != 0 {
+			t.Fatalf("核对返回假时 engaged 改回假：result=%d engaged=%v braking=%d", result, gate.engaged.Load(), gateBrakingCount(gate))
+		}
+		// AdmitAny 又不加锁：测试持有闸门的锁时它照样放行、直接返回
+		var decision gateDecision
+		gate.mu.Lock()
+		returned, join := gateLateCall(t, "(*probeGate).AdmitAny", func() { decision = gate.AdmitAny([]gateKey{gateKeyNormal}) })
+		gate.mu.Unlock()
+		join()
+		if !returned || !decision.pass {
+			t.Fatalf("没有键在刹车中时 AdmitAny 应不加锁直接放行：returned=%v %+v", returned, decision)
+		}
+		if events := harness.takeEvents(); len(events) != 0 {
+			t.Fatalf("核对返回假时不应有事件：%+v", events)
+		}
+	})
+	t.Run("核对返回假：别的键在刹车中", func(t *testing.T) {
+		harness := newGateHarness(t)
+		gate := harness.gate
+		gate.Trip(gateKeyPro, 0)
+		harness.takeEvents()
+		if result := gate.Escalate(gateKeyNormal, 1, "撤回", func() bool { return false }); result != gateEscalateSuperseded {
+			t.Fatalf("核对返回假应不改变：%d", result)
+		}
+		if !gate.engaged.Load() || gateBrakingCount(gate) != 1 {
+			t.Fatalf("别的键仍在刹车中，engaged 为真：engaged=%v braking=%d", gate.engaged.Load(), gateBrakingCount(gate))
+		}
+		if decision := gate.AdmitAny([]gateKey{gateKeyPro}); decision.pass || decision.state != gatePaused {
+			t.Fatalf("别的键的暂停仍拒绝请求：%+v", decision)
+		}
+		if !gate.AdmitAny([]gateKey{gateKeyNormal}).pass || gate.State(gateKeyNormal) != gateNormal {
+			t.Fatal("核对返回假的键保持正常")
+		}
+		if !gate.Succeeded(gateKeyPro, "进行中的请求成功") || gate.engaged.Load() {
+			t.Fatal("别的键的成功照常解除，之后没有键在刹车中")
+		}
+	})
+	t.Run("升级与已不低于", func(t *testing.T) {
+		harness := newGateHarness(t)
+		gate := harness.gate
+		gate.Trip(gateKeyNormal, 0)
+		harness.clock.Advance(2 * time.Second)
+		harness.takeEvents()
+		inBraking := func() bool {
+			if !gate.engaged.Load() {
+				t.Error("键在刹车中时 engaged 本来为真")
+			}
+			return true
+		}
+		if result := gate.Escalate(gateKeyNormal, 2, "撤回", inBraking); result != gateEscalateRaised {
+			t.Fatalf("级别更低时应升上去：%d", result)
+		}
+		if !gate.engaged.Load() || gateBrakingCount(gate) != 1 {
+			t.Fatalf("升级之后 engaged 仍为真：engaged=%v braking=%d", gate.engaged.Load(), gateBrakingCount(gate))
+		}
+		if decision := gate.AdmitAny([]gateKey{gateKeyNormal}); decision.pass || decision.state != gatePaused || decision.level != 2 {
+			t.Fatalf("升级的暂停应拒绝请求：%+v", decision)
+		}
+		if result := gate.Escalate(gateKeyNormal, 1, "撤回", inBraking); result != gateEscalateAlready {
+			t.Fatalf("已不低于时不变：%d", result)
+		}
+		if !gate.engaged.Load() || gateBrakingCount(gate) != 1 || gate.State(gateKeyNormal) != gatePaused {
+			t.Fatalf("已不低于之后 engaged 仍为真：engaged=%v braking=%d", gate.engaged.Load(), gateBrakingCount(gate))
+		}
+		harness.takeEvents()
+		// 升级之前的成功同样等锁（engaged 本来为真），在升级之后解除
+		released, returned := false, false
+		join := func() {}
+		result := gate.Escalate(gateKeyNormal, 3, "撤回", func() bool {
+			returned, join = gateLateCall(t, "(*probeGate).Succeeded", func() {
+				released = gate.Succeeded(gateKeyNormal, "进行中的请求成功")
+			})
+			return true
+		})
+		join()
+		if result != gateEscalateRaised || returned || !released || gate.State(gateKeyNormal) != gateNormal || gate.engaged.Load() {
+			t.Fatalf("升级之后由那次成功解除：result=%d returned=%v released=%v", result, returned, released)
+		}
+		if level, _, ok := gate.LastRelease(gateKeyNormal); !ok || level != 3 {
+			t.Fatalf("解除记下升到的级别 3：%d %v", level, ok)
+		}
+	})
+	t.Run("到时解除之后进入：核对之后的成功等锁", func(t *testing.T) {
+		// Escalate 先做到时的解除（试探超过兜底上限、这一轮没有失败）：唯一在刹车中的键随之正常，核对时 engaged 仍应已置真
+		harness := newGateHarness(t)
+		gate := harness.gate
+		gate.Trip(gateKeyNormal, 0)
+		harness.claim(gateKeyNormal)
+		harness.clock.Advance(30 * time.Second)
+		harness.takeEvents()
+		released, returned := false, false
+		join := func() {}
+		result := gate.Escalate(gateKeyNormal, 1, "撤回", func() bool {
+			if !gate.engaged.Load() {
+				t.Error("到时解除之后键正常，核对之前 engaged 应已置真")
+			}
+			returned, join = gateLateCall(t, "(*probeGate).Succeeded", func() {
+				released = gate.Succeeded(gateKeyNormal, "进行中的请求成功")
+			})
+			return true
+		})
+		join()
+		if returned || result != gateEscalateTripped || !released || gate.State(gateKeyNormal) != gateNormal || gate.engaged.Load() {
+			t.Fatalf("应进入、随后由那次成功解除：returned=%v result=%d released=%v state=%v",
+				returned, result, released, gate.State(gateKeyNormal))
+		}
+		events := harness.takeEvents()
+		kinds := make([]gateEventKind, 0, len(events))
+		for _, event := range events {
+			kinds = append(kinds, event.kind)
+		}
+		slices.Sort(kinds)
+		if !slices.Equal(kinds, []gateEventKind{gateTripped, gateReleased, gateReleased}) {
+			t.Fatalf("到时解除、进入、那次成功的解除各一个：%v", kinds)
 		}
 	})
 }
